@@ -1,5 +1,17 @@
 # Blue Mail
 
+[![CI](https://github.com/AL-XJH/blue-mail/actions/workflows/ci.yml/badge.svg)](https://github.com/AL-XJH/blue-mail/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/AL-XJH/blue-mail)](https://github.com/AL-XJH/blue-mail/releases/latest)
+[![License](https://img.shields.io/badge/License-GPLv3-blue.svg)](./LICENSE)
+![Go](https://img.shields.io/badge/Go-1.27.4-00ADD8?logo=go)
+![React](https://img.shields.io/badge/React-19.3.1-61DAFB?logo=react)
+![TypeScript](https://img.shields.io/badge/TypeScript-6.0.2-3178C6?logo=typescript)
+![SQLite](https://img.shields.io/badge/SQLite-003B57?logo=sqlite)
+![Docker](https://img.shields.io/badge/Docker-2496ED?logo=docker)
+![Postfix](https://img.shields.io/badge/Postfix-5E3C2B?logo=maildotru)
+![Dovecot](https://img.shields.io/badge/Dovecot-4B8BBE)
+![Rspamd](https://img.shields.io/badge/Rspamd-FFD045)
+
 个人自建邮箱：网页客户端 + 管理后台 + 开放 API，单容器可完整跑起来（Web、API、Postfix、Dovecot、Rspamd、Redis、Unbound 递归 DNS 全在一个镜像里）。
 
 - 前端：React 19 + TypeScript + Vite + Tailwind 4 + shadcn/ui + React Query + Tiptap
