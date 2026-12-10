@@ -20,7 +20,7 @@ BLUE_MAIL_ADMIN_PASSWORD='改成你的强密码' \
 curl -fsSL https://raw.githubusercontent.com/AL-XJH/blue-mail/main/install.sh | bash
 ```
 
-默认装到 `/opt/blue-mail`（`BLUE_MAIL_DIR` 可改），默认版本为脚本内 `v1.0.0`（`BLUE_MAIL_VERSION` 可改）。
+默认装到 `/opt/blue-mail`（`BLUE_MAIL_DIR` 可改），默认版本为脚本内 `v1.0.1`（`BLUE_MAIL_VERSION` 可改）。
 宿主 80/443 被占用时用 `BLUE_MAIL_HTTP_PORT` / `BLUE_MAIL_HTTPS_PORT` 换端口。
 
 也可以完全手工：

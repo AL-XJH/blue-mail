@@ -474,12 +474,39 @@ func (a *App) crossSiteRequestGuard(next http.Handler) http.Handler {
 			respondError(w, http.StatusForbidden, "cross-site request rejected")
 			return
 		}
-		if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" && !a.allowedCORSOrigin(origin) {
+		if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" && !a.allowedCORSOrigin(origin) && !originHostMatchesRequest(origin, r.Host) {
 			respondError(w, http.StatusForbidden, "cross-site request rejected")
 			return
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// originHostMatchesRequest reports whether a browser Origin names the same host
+// as the request. A page served by this instance sends exactly that Origin, so
+// it is not a cross-site write. Without this, login fails with 403 whenever the
+// configured publicBaseUrl differs from the address the browser uses (IP access,
+// or a hostname other than the one entered at install time). Only the host is
+// compared, because the reverse proxy sets Host from $host, which has no port.
+// Sibling subdomains and other hosts still fail and stay rejected.
+func originHostMatchesRequest(origin, requestHost string) bool {
+	parsed, err := url.Parse(strings.TrimSpace(origin))
+	if err != nil || parsed.Host == "" {
+		return false
+	}
+	if parsed.Scheme != "http" && parsed.Scheme != "https" {
+		return false
+	}
+	if (parsed.Path != "" && parsed.Path != "/") || parsed.RawQuery != "" || parsed.Fragment != "" || parsed.User != nil {
+		return false
+	}
+	originHost := strings.ToLower(parsed.Hostname())
+	host := strings.TrimSpace(requestHost)
+	if h, _, splitErr := net.SplitHostPort(host); splitErr == nil {
+		host = h
+	}
+	host = strings.ToLower(strings.Trim(host, "[]"))
+	return originHost != "" && originHost == host
 }
 
 func (a *App) requireAuth(next http.Handler) http.Handler {

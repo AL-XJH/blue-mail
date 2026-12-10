@@ -10,7 +10,7 @@
 #   curl -fsSL https://raw.githubusercontent.com/AL-XJH/blue-mail/main/install.sh | bash
 #
 # 主要环境变量：
-#   BLUE_MAIL_VERSION        镜像版本（默认 v1.0.0），决定拉取 COMPOSE/ENV 与镜像 tag
+#   BLUE_MAIL_VERSION        镜像版本（默认 v1.0.1），决定拉取 COMPOSE/ENV 与镜像 tag
 #   BLUE_MAIL_DIR            安装目录（默认 /opt/blue-mail）
 #   BLUE_MAIL_HOSTNAME       邮件服务器主机名（如 mail.example.com，必填）
 #   BLUE_MAIL_PUBLIC_BASE_URL Webmail 对外地址（默认 http://$BLUE_MAIL_HOSTNAME）
@@ -24,7 +24,7 @@ set -euo pipefail
 umask 077
 
 REPO="AL-XJH/blue-mail"
-VERSION="${BLUE_MAIL_VERSION:-v1.0.0}"
+VERSION="${BLUE_MAIL_VERSION:-v1.0.1}"
 DIR="${BLUE_MAIL_DIR:-/opt/blue-mail}"
 HTTP_PORT="${BLUE_MAIL_HTTP_PORT:-80}"
 HTTPS_PORT="${BLUE_MAIL_HTTPS_PORT:-443}"
@@ -135,6 +135,9 @@ if [ -z "$HOSTNAME_V" ]; then
 	ask HOSTNAME_V "邮件服务器主机名（会用作 MX/主机名，如 mail.example.com）" ""
 fi
 [ -n "$HOSTNAME_V" ] || die "必须提供 BLUE_MAIL_HOSTNAME"
+if printf '%s' "$HOSTNAME_V" | grep -Eq '^[0-9]{1,3}(\.[0-9]{1,3}){3}$'; then
+	die "主机名不能是 IP（Postfix 会拒绝启动）。请填域名，例如 mail.example.com；用 IP 访问时仍填域名，访问地址写 http://IP:端口 即可"
+fi
 if [ -z "$BASE_URL_V" ]; then
 	ask BASE_URL_V "Webmail 对外访问地址（须与浏览器地址完全一致，否则登录 403）" "http://${HOSTNAME_V}"
 fi

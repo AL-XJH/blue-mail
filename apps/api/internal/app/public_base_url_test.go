@@ -3,6 +3,7 @@ package app
 import (
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -203,5 +204,32 @@ func TestCrossSiteGuardAcceptsLegacyBaseURLWithDefaultPort(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode == http.StatusForbidden {
 		t.Fatal("same-origin login rejected with a legacy :443 base URL")
+	}
+}
+
+// 访问地址没有写进 publicBaseUrl（例如用 IP 打开，或安装时填的域名与实际访问不同）时，
+// 与请求 Host 同主机名的 Origin 不是跨站请求，登录不能被挡成 403。兄弟子域名仍然拒绝。
+func TestCrossSiteGuardAcceptsOriginMatchingRequestHost(t *testing.T) {
+	a := newTestApp(t)
+	a.updateConfig(func(cfg *Config) { cfg.PublicBaseURL = "http://mail.example.test" })
+	ts := httptest.NewServer(a.Router())
+	defer ts.Close()
+	send := func(host, origin string) int {
+		req, _ := http.NewRequest("POST", ts.URL+"/api/auth/login", strings.NewReader("{}"))
+		req.Host = host
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", origin)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	if code := send("203.0.113.9", "http://203.0.113.9:18099"); code == http.StatusForbidden {
+		t.Fatal("same-host origin with a port was rejected")
+	}
+	if code := send("mail.example.test", "https://www.mail.example.test"); code != http.StatusForbidden {
+		t.Fatalf("sibling origin code=%d, want 403", code)
 	}
 }

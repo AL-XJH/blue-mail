@@ -1,4 +1,5 @@
 const knownErrors: Record<string, string> = {
+  "cross-site request rejected": "访问地址与服务器设置不一致，请用管理员设置的访问地址打开",
   backup_encryption_invalid: "备份加密设置无效，请检查密码与加密方式",
   backup_encryption_conflict: "备份加密设置已变化，请关闭窗口重新打开后重试",
   backup_encryption_unavailable: "无法读取或保存备份加密设置，请检查服务器加密配置",
