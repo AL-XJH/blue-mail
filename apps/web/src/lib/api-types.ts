@@ -663,7 +663,7 @@ export type MaildirSyncHealth = {
 export type DomainCertificateSource = "none" | "manual" | "acme_dns"
 
 // DNS-01 服务商名称，与后端 acmedns 注册表一致。
-export type DomainDNSProvider = "cloudflare" | "alidns" | "dnspod" | "huaweidns" | "route53"
+export type DomainDNSProvider = "cloudflare" | "alidns" | "dnspod"
 
 export type DomainCertificateStatus = {
   accessUrl: string

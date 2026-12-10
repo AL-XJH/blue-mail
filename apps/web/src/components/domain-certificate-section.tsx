@@ -40,8 +40,6 @@ const dnsProviderOptions: [DomainDNSProvider, string][] = [
   ["cloudflare", "Cloudflare"],
   ["alidns", "阿里云 DNS"],
   ["dnspod", "腾讯云 DNSPod"],
-  ["huaweidns", "华为云 DNS"],
-  ["route53", "AWS Route53"],
 ]
 
 // 各服务商 API Token 的格式，显示在 Token 输入框的占位符里。
@@ -49,8 +47,6 @@ const dnsTokenFormats: Record<DomainDNSProvider, string> = {
   cloudflare: "请输入 API Token",
   alidns: "AccessKeyId:AccessKeySecret",
   dnspod: "SecretId:SecretKey",
-  huaweidns: "AK:SK",
-  route53: "AccessKeyId:SecretAccessKey",
 }
 
 type CertificateDraft = {

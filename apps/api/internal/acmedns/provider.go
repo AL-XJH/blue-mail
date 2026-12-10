@@ -20,8 +20,6 @@ const (
 	providerCloudflare = "cloudflare"
 	providerAliDNS     = "alidns"
 	providerDNSPod     = "dnspod"
-	providerHuaweiDNS  = "huaweidns"
-	providerRoute53    = "route53"
 )
 
 // dnsProvider writes the _acme-challenge TXT record for one domain. present
@@ -37,8 +35,6 @@ var providerRegistry = map[string]func(token string) (dnsProvider, error){
 	providerCloudflare: newCloudflareProvider,
 	providerAliDNS:     newAliDNS,
 	providerDNSPod:     newDNSPod,
-	providerHuaweiDNS:  newHuaweiDNS,
-	providerRoute53:    newRoute53,
 }
 
 // ProviderNames returns the supported DNS-01 provider names in sorted order.

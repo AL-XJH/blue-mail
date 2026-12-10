@@ -14,7 +14,7 @@ import (
 // with an error that lists the registered names.
 func TestDomainCertificateProviderWhitelistMatchesRegistry(t *testing.T) {
 	names := acmedns.ProviderNames()
-	if want := []string{"alidns", "cloudflare", "dnspod", "huaweidns", "route53"}; !slices.Equal(names, want) {
+	if want := []string{"alidns", "cloudflare", "dnspod"}; !slices.Equal(names, want) {
 		t.Fatalf("注册的服务商 = %v, want %v", names, want)
 	}
 	for _, name := range names {

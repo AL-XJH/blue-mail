@@ -7,7 +7,7 @@ import (
 )
 
 func TestProviderRegistryNames(t *testing.T) {
-	want := []string{"alidns", "cloudflare", "dnspod", "huaweidns", "route53"}
+	want := []string{"alidns", "cloudflare", "dnspod"}
 	if got := ProviderNames(); !slices.Equal(got, want) {
 		t.Fatalf("ProviderNames() = %v, want %v", got, want)
 	}
@@ -16,7 +16,7 @@ func TestProviderRegistryNames(t *testing.T) {
 			t.Errorf("IsProvider(%q) = false", name)
 		}
 	}
-	for _, bad := range []string{"", "aliyun", "tencent", "cloud flare"} {
+	for _, bad := range []string{"", "aliyun", "tencent", "cloud flare", "huaweidns", "route53"} {
 		if IsProvider(bad) {
 			t.Errorf("IsProvider(%q) = true", bad)
 		}
@@ -31,8 +31,6 @@ func TestKeyPairTokenFormat(t *testing.T) {
 	}{
 		{providerAliDNS, "LTAIexample:secretvalue"},
 		{providerDNSPod, "AKIDexample:keyvalue"},
-		{providerHuaweiDNS, "AKexample:SKvalue"},
-		{providerRoute53, "AKIDEXAMPLE:wJalrXUtnFEMI"},
 	}
 	for _, c := range cases {
 		if _, err := newDNSProvider(c.provider, c.valid); err != nil {
