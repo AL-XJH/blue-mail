@@ -1,0 +1,121 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "LanQin Email Open API",
+    "version": "1.0.0",
+    "description": "Versioned integration API. The unversioned /api/open routes are compatibility aliases for /api/open/v1."
+  },
+  "servers": [{ "url": "/api/open/v1" }],
+  "paths": {
+    "/domains/{id}/collection": {"parameters": [{"$ref": "#/components/parameters/ResourceId"}], "get": {"security": [{ "bearerAuth": ["domains:read"] }], "description": "Administrator with domain view permission and domains:read scope. Unconfigured domains return disabled.", "responses": {"200": {"description": "Domain collection configuration", "content": {"application/json": {"schema": {"type": "object", "required": ["enabled", "targetMailboxId"], "properties": {"enabled": {"type": "boolean"}, "targetMailboxId": {"type": "string", "description": "Active mailbox ID on this server; may be in another local domain. Empty when disabled."}}}}}}, "403": {"description": "Forbidden"}, "404": {"description": "Domain not found"}}}, "post": {"security": [{ "bearerAuth": ["domains:write"] }], "description": "Administrator with domain update permission and domains:write scope. Retains originals. Audits actor and previous/new mailbox IDs.", "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "required": ["enabled", "targetMailboxId"], "properties": {"enabled": {"type": "boolean"}, "targetMailboxId": {"type": "string", "description": "Active mailbox ID on this server; may be in another local domain. Empty when disabled."}}}}}}, "responses": {"200": {"description": "Domain collection configuration", "content": {"application/json": {"schema": {"type": "object", "required": ["enabled", "targetMailboxId"], "properties": {"enabled": {"type": "boolean"}, "targetMailboxId": {"type": "string", "description": "Active mailbox ID on this server; may be in another local domain. Empty when disabled."}}}}}}, "400": {"description": "Inactive/non-local target or forwarding alias"}, "403": {"description": "Forbidden"}, "404": {"description": "Domain not found"}}}},
+    "/domain-collection-targets": {"get": {"security": [{ "bearerAuth": ["domains:read"] }], "description": "Administrator, domain view permission and domains:read. Up to 1000 eligible active local mailbox IDs and addresses, ordered by address, across local domains.", "responses": {"200": {"description": "Target list: items with id and address"}}}},
+    "/local-delivery-jobs": {"get": {"security": [{ "bearerAuth": ["domains:read"] }], "description": "Administrator, domain view permission and domains:read. Latest 100 local delivery jobs. Does not include Postfix delivery status or message content. Terminal metadata retained for 30 days.", "responses": {"200": {"description": "items: id, targetMailboxId, status (queued/sending/delivered/failed), attempts, lastError, createdAt, updatedAt"}}}},
+    "/domains": { "get": {"security": [{ "bearerAuth": ["domains:read"] }],  "parameters": [{ "$ref": "#/components/parameters/Limit" }, { "$ref": "#/components/parameters/Cursor" }], "responses": { "200": { "description": "Paginated domains" } } }, "post": {"security": [{ "bearerAuth": ["domains:write"] }],  "responses": { "201": { "description": "Domain created" } } } },
+    "/domains/{id}": { "parameters": [{ "$ref": "#/components/parameters/ResourceId" }], "get": {"security": [{ "bearerAuth": ["domains:read"] }],  "responses": { "200": { "description": "Domain" }, "404": { "$ref": "#/components/responses/NotFound" } } }, "post": {"security": [{ "bearerAuth": ["domains:write"] }],  "responses": { "200": { "description": "Domain updated" } } }, "delete": {"security": [{ "bearerAuth": ["domains:write"] }],  "responses": { "200": { "description": "Domain deleted" }, "404": { "$ref": "#/components/responses/NotFound" } } } },
+    "/domains/{id}/dns-records": { "parameters": [{ "$ref": "#/components/parameters/ResourceId" }], "get": {"security": [{ "bearerAuth": ["dns:read"] }],  "responses": { "200": { "description": "Required DNS records" }, "404": { "$ref": "#/components/responses/NotFound" } } } },
+    "/domains/{id}/dns-check": { "parameters": [{ "$ref": "#/components/parameters/ResourceId" }], "post": {"security": [{ "bearerAuth": ["dns:check"] }],  "responses": { "200": { "description": "DNS check result" } } } },
+    "/mailboxes": { "get": {"security": [{ "bearerAuth": ["mailboxes:read"] }],  "parameters": [{ "$ref": "#/components/parameters/Limit" }, { "$ref": "#/components/parameters/Cursor" }], "responses": { "200": { "description": "Paginated mailboxes" } } }, "post": {"security": [{ "bearerAuth": ["mailboxes:write"] }],  "responses": { "201": { "description": "Mailbox created" } } } },
+    "/mailboxes/{id}": { "parameters": [{ "$ref": "#/components/parameters/ResourceId" }], "get": {"security": [{ "bearerAuth": ["mailboxes:read"] }],  "responses": { "200": { "description": "Mailbox" }, "404": { "$ref": "#/components/responses/NotFound" } } }, "post": {"security": [{ "bearerAuth": ["mailboxes:write"] }],  "responses": { "200": { "description": "Mailbox updated" } } }, "delete": {"security": [{ "bearerAuth": ["mailboxes:write"] }],  "responses": { "200": { "description": "Mailbox deleted" }, "404": { "$ref": "#/components/responses/NotFound" } } } },
+    "/mailboxes/{id}/password": { "parameters": [{ "$ref": "#/components/parameters/ResourceId" }], "post": {"security": [{ "bearerAuth": ["users:reset-password"] }],  "description": "Resets the owner user's password and every mailbox password they own. Also ends all of that user's sessions and disables their API tokens.", "responses": { "200": { "description": "Owner and mailbox passwords reset; sessions and API tokens revoked" } } } },
+    "/mailboxes/{id}/messages": { "parameters": [{ "$ref": "#/components/parameters/ResourceId" }, { "$ref": "#/components/parameters/Limit" }, { "$ref": "#/components/parameters/Cursor" }], "get": {"security": [{ "bearerAuth": ["messages:read"] }],  "responses": { "200": { "description": "Paginated messages" } } } },
+    "/messages/{id}": { "parameters": [{ "$ref": "#/components/parameters/ResourceId" }], "get": {"security": [{ "bearerAuth": ["messages:read"] }],  "responses": { "200": { "description": "Message detail" }, "404": { "$ref": "#/components/responses/NotFound" } } } },
+    "/attachments/{id}": {
+      "parameters": [{ "$ref": "#/components/parameters/ResourceId" }],
+      "get": {
+        "security": [{ "bearerAuth": ["messages:read"] }],
+        "description": "Attachment bytes. Requires the mail.attachments permission in addition to messages:read.",
+        "responses": { "200": { "description": "Attachment bytes", "content": { "application/octet-stream": {} } }, "404": { "$ref": "#/components/responses/NotFound" } }
+      },
+      "head": {
+        "security": [{ "bearerAuth": ["messages:read"] }],
+        "description": "Same lookup as GET, without the body. Use it to probe size via Content-Length before downloading.",
+        "responses": { "200": { "description": "Attachment exists; headers only (Content-Length, Content-Type, Content-Disposition)", "content": {} }, "404": { "$ref": "#/components/responses/NotFound" } }
+      }
+    },
+    "/send": {
+      "get": {"security": [{ "bearerAuth": ["messages:read"] }],  "parameters": [{ "$ref": "#/components/parameters/Limit" }, { "$ref": "#/components/parameters/Cursor" }], "responses": { "200": { "description": "Paginated sends" } } },
+      "post": {"security": [{ "bearerAuth": ["messages:send"] }], 
+        "parameters": [{ "$ref": "#/components/parameters/IdempotencyKey" }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SendRequest" } } } },
+        "responses": { "200": { "description": "Idempotent replay", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SendStatus" } } } }, "201": { "description": "Queued", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SendStatus" } } } }, "409": { "$ref": "#/components/responses/Conflict" } }
+      }
+    },
+    "/send/{id}": { "parameters": [{ "$ref": "#/components/parameters/ResourceId" }], "get": {"security": [{ "bearerAuth": ["messages:read"] }],  "responses": { "200": { "description": "Send status", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SendStatus" } } } }, "404": { "$ref": "#/components/responses/NotFound" } } } },
+    "/send/{id}/events": { "parameters": [{ "$ref": "#/components/parameters/ResourceId" }], "get": {"security": [{ "bearerAuth": ["messages:read"] }],  "responses": { "200": { "description": "Queue audit and delivery events" }, "404": { "$ref": "#/components/responses/NotFound" } } } },
+    "/send/{id}/retry": { "parameters": [{ "$ref": "#/components/parameters/ResourceId" }], "post": {"security": [{ "bearerAuth": ["messages:manage"] }],  "responses": { "200": { "description": "Send requeued" }, "409": { "$ref": "#/components/responses/Conflict" } } } },
+    "/send/{id}/cancel": { "parameters": [{ "$ref": "#/components/parameters/ResourceId" }], "post": {"security": [{ "bearerAuth": ["messages:manage"] }],  "responses": { "200": { "description": "Send canceled" }, "409": { "$ref": "#/components/responses/Conflict" } } } },
+    "/aliases": { "get": {"security": [{ "bearerAuth": ["aliases:read"] }],  "parameters": [{ "$ref": "#/components/parameters/Limit" }, { "$ref": "#/components/parameters/Cursor" }], "responses": { "200": { "description": "Paginated aliases" } } }, "post": {"security": [{ "bearerAuth": ["aliases:write"] }],  "responses": { "201": { "description": "Alias created" } } } },
+    "/aliases/{id}": { "parameters": [{ "$ref": "#/components/parameters/ResourceId" }], "get": {"security": [{ "bearerAuth": ["aliases:read"] }],  "responses": { "200": { "description": "Alias" }, "404": { "$ref": "#/components/responses/NotFound" } } }, "post": {"security": [{ "bearerAuth": ["aliases:write"] }],  "responses": { "200": { "description": "Alias updated" } } }, "delete": {"security": [{ "bearerAuth": ["aliases:write"] }],  "responses": { "200": { "description": "Alias deleted" }, "404": { "$ref": "#/components/responses/NotFound" } } } },
+    "/delivery-events": {
+      "post": {
+        "security": [],
+        "description": "HMAC-SHA256 signed delivery event callback. Sign timestamp + '.' + raw body.",
+        "parameters": [
+          { "name": "X-LanQin-Timestamp", "in": "header", "required": true, "schema": { "type": "string" } },
+          { "name": "X-LanQin-Signature", "in": "header", "required": true, "schema": { "type": "string", "pattern": "^sha256=[a-f0-9]{64}$" } }
+        ],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object", "required": ["events"], "properties": { "events": { "type": "array", "minItems": 1, "maxItems": 100, "items": { "$ref": "#/components/schemas/DeliveryEventInput" } } } } } } },
+        "responses": { "200": { "description": "Events stored or deduplicated" }, "401": { "$ref": "#/components/responses/Unauthorized" } }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "bearerAuth": {
+        "type": "http",
+        "scheme": "bearer",
+        "bearerFormat": "lq_* API Token",
+        "description": "API Token from the account page. Each endpoint requires one scope (declared per operation); a token may hold several, or \"*\". Available scopes: domains:read, domains:write, dns:read, dns:check, mailboxes:read, mailboxes:write, messages:read, messages:send, messages:manage, users:reset-password, aliases:read, aliases:write. Missing scope returns 403 \"api token scope required: <scope>\"."
+      }
+    },
+    "parameters": {
+      "IdempotencyKey": { "name": "Idempotency-Key", "in": "header", "required": false, "description": "Up to 128 characters; retained for 24 hours.", "schema": { "type": "string", "maxLength": 128 } },
+      "ResourceId": { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } },
+      "Limit": { "name": "limit", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "maximum": 100 } },
+      "Cursor": { "name": "cursor", "in": "query", "required": false, "schema": { "type": "string" } }
+    },
+    "responses": {
+      "Unauthorized": { "description": "Missing or invalid authentication" },
+      "NotFound": { "description": "Resource not found or not owned by the token user" },
+      "Conflict": { "description": "Idempotency key conflict or concurrent state change" }
+    },
+    "schemas": {
+      "SendRequest": {
+        "type": "object", "required": ["mailboxId"],
+        "description": "to, cc and bcc together must resolve to at least 1 and at most 100 distinct recipients.",
+        "properties": {
+          "mailboxId": { "type": "string" }, "from": { "type": "string" }, "fromName": { "type": "string" },
+          "to": { "type": "array", "maxItems": 100, "items": { "type": "string", "format": "email" } },
+          "cc": { "type": "array", "maxItems": 100, "items": { "type": "string", "format": "email" } },
+          "bcc": { "type": "array", "maxItems": 100, "items": { "type": "string", "format": "email" } },
+          "subject": { "type": "string" }, "text": { "type": "string" }, "html": { "type": "string" },
+          "attachments": { "type": "array", "maxItems": 20, "items": { "$ref": "#/components/schemas/AttachmentInput" } }
+        }
+      },
+      "AttachmentInput": { "type": "object", "required": ["filename", "contentBase64"], "properties": { "filename": { "type": "string" }, "contentType": { "type": "string" }, "contentBase64": { "type": "string", "contentEncoding": "base64" } } },
+      "SendStatus": {
+        "type": "object", "required": ["id", "status", "messageId", "rfcMessageId", "mailboxId", "createdAt"],
+        "properties": {
+          "id": { "type": "string", "description": "Stable sent message id (mail_*)." },
+          "queueId": { "type": "string", "description": "Internal queue id (snd_*)." },
+          "status": { "type": "string", "enum": ["accepted", "queued", "sending", "relayed", "failed", "canceled", "delivered", "bounced", "complained", "rejected", "deferred", "partial"] },
+          "queueStatus": { "type": "string", "enum": ["queued", "sending", "delivered", "failed", "canceled"] },
+          "messageId": { "type": "string" }, "rfcMessageId": { "type": "string" }, "mailboxId": { "type": "string" },
+          "mailboxAddress": { "type": "string" }, "subject": { "type": "string" }, "recipients": { "type": "array", "items": { "type": "string" } },
+          "recipientStatuses": { "type": "array", "items": { "$ref": "#/components/schemas/RecipientStatus" } },
+          "createdAt": { "type": "string", "format": "date-time" }
+        }
+      },
+      "RecipientStatus": { "type": "object", "required": ["recipient", "status", "occurredAt"], "properties": { "recipient": { "type": "string" }, "status": { "type": "string" }, "reason": { "type": "string" }, "provider": { "type": "string" }, "occurredAt": { "type": "string", "format": "date-time" } } },
+      "DeliveryEventInput": {
+        "type": "object", "required": ["id", "provider", "recipient", "status", "occurredAt"],
+        "properties": {
+          "id": { "type": "string" }, "provider": { "type": "string" }, "queueId": { "type": "string" }, "messageId": { "type": "string" }, "rfcMessageId": { "type": "string" },
+          "recipient": { "type": "string", "format": "email" }, "status": { "type": "string", "enum": ["delivered", "bounced", "complained", "rejected", "deferred"] },
+          "reason": { "type": "string" }, "occurredAt": { "type": "string", "format": "date-time" }
+        }
+      },
+      "Error": { "type": "object", "required": ["error"], "properties": { "error": { "type": "string" } } }
+    }
+  }
+}

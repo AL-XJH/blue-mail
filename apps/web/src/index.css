@@ -1,0 +1,659 @@
+@import "tailwindcss" source(none);
+@import "tw-animate-css";
+
+@source "../index.html";
+@source "./**/*.{ts,tsx}";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme inline {
+  --color-border: hsl(var(--border));
+  --color-input: hsl(var(--input));
+  --color-ring: hsl(var(--ring));
+  --color-background: hsl(var(--background));
+  --color-foreground: hsl(var(--foreground));
+  --color-primary: hsl(var(--primary));
+  --color-primary-foreground: hsl(var(--primary-foreground));
+  --color-secondary: hsl(var(--secondary));
+  --color-secondary-foreground: hsl(var(--secondary-foreground));
+  --color-destructive: hsl(var(--destructive));
+  --color-destructive-foreground: hsl(var(--destructive-foreground));
+  --color-muted: hsl(var(--muted));
+  --color-muted-foreground: hsl(var(--muted-foreground));
+  --color-accent: hsl(var(--accent));
+  --color-accent-foreground: hsl(var(--accent-foreground));
+  --color-popover: hsl(var(--popover));
+  --color-popover-foreground: hsl(var(--popover-foreground));
+  --color-card: hsl(var(--card));
+  --color-card-foreground: hsl(var(--card-foreground));
+  --color-brand: hsl(var(--brand));
+  --color-brand-foreground: hsl(var(--brand-foreground));
+  --color-brand-soft: hsl(var(--brand-soft));
+  --color-brand-strong: hsl(var(--brand-strong));
+  --color-stats: hsl(var(--stats));
+  --color-stats-soft: hsl(var(--stats-soft));
+  --color-stats-strong: hsl(var(--stats-strong));
+  --color-success: hsl(var(--success));
+  --color-success-soft: hsl(var(--success-soft));
+  --color-success-strong: hsl(var(--success-strong));
+  --color-success-border: hsl(var(--success-border));
+  --color-warning: hsl(var(--warning));
+  --color-warning-soft: hsl(var(--warning-soft));
+  --color-warning-strong: hsl(var(--warning-strong));
+  --color-warning-border: hsl(var(--warning-border));
+  --color-sidebar: hsl(var(--sidebar-background));
+  --color-sidebar-foreground: hsl(var(--sidebar-foreground));
+  --color-sidebar-primary: hsl(var(--sidebar-primary));
+  --color-sidebar-primary-foreground: hsl(var(--sidebar-primary-foreground));
+  --color-sidebar-accent: hsl(var(--sidebar-accent));
+  --color-sidebar-accent-foreground: hsl(var(--sidebar-accent-foreground));
+  --color-sidebar-border: hsl(var(--sidebar-border));
+  --color-sidebar-ring: hsl(var(--sidebar-ring));
+}
+
+/* App chrome uses one radius at every Tailwind size, including former circles.
+   Mail HTML/iframe styles are intentionally independent of these utilities. */
+@theme inline {
+  --radius-xs: var(--radius);
+  --radius-sm: var(--radius);
+  --radius-md: var(--radius);
+  --radius-lg: var(--radius);
+  --radius-xl: var(--radius);
+  --radius-2xl: var(--radius);
+  --radius-3xl: var(--radius);
+  --radius-4xl: var(--radius);
+}
+
+/* 全站统一 4px 圆角：v4 内建的 rounded-full 是 calc(infinity*1px)，
+   会盖掉这条自定义 utility，所以必须 !important 才能压住。 */
+@utility rounded-full {
+  border-radius: var(--radius) !important;
+}
+
+/* One motion curve for every Tailwind transition; hand-written CSS reuses the
+   same tokens so hovers, reveals and overlays decelerate together. */
+@theme {
+  --ease-out-quart: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-spring: cubic-bezier(0.34, 1.4, 0.64, 1);
+  --default-transition-duration: 200ms;
+  --default-transition-timing-function: var(--ease-out-quart);
+}
+
+@layer base {
+  :root {
+    --background: 210 25% 98%;
+    --foreground: 222 32% 12%;
+    --card: 0 0% 100%;
+    --card-foreground: 222 32% 12%;
+    --popover: 0 0% 100%;
+    --popover-foreground: 222 32% 12%;
+    --primary: 222 36% 15%;
+    --primary-foreground: 210 40% 98%;
+    --secondary: 214 26% 95%;
+    --secondary-foreground: 222 28% 18%;
+    --muted: 214 25% 95.5%;
+    --muted-foreground: 215 15% 40%;
+    --accent: 214 55% 95%;
+    --accent-foreground: 222 30% 16%;
+    --destructive: 345.8 45.6% 38.2%;
+    --destructive-foreground: 0 0% 98%;
+    --destructive-hover: 350 42.5% 49.8%;
+    --destructive-active: 345.4 47% 32.5%;
+    --star: 49.5 91.4% 63.3%;
+    --star-hover: 49.5 95% 70%;
+    --border: 215 20% 89%;
+    --input: 215 20% 86%;
+    --ring: 221 83% 58%;
+    --brand: 221 83% 58%;
+    --brand-foreground: 0 0% 100%;
+    --brand-soft: 221 90% 96%;
+    --brand-strong: 221 72% 42%;
+    /* 数据统计专用强调色：#51A8DD（hsl 202 67% 59%），文字用深一档的 #1F5E80。 */
+    --stats: 202 67% 59%;
+    --stats-strong: 202 68% 35%;
+    --stats-soft: 202 70% 95%;
+    /* 全站统一的「成功/已复制」绿：NIPPON COLORS 常磐緑 #1B813E。 */
+    --success: 140 65% 31%;
+    --success-strong: 140 70% 24%;
+    --success-soft: 140 45% 95%;
+    --success-border: 140 35% 78%;
+    --warning: 26 90% 37%;
+    --warning-strong: 26 90% 37%;
+    --warning-soft: 48 100% 96%;
+    --warning-border: 48 97% 77%;
+    --radius: 4px;
+    --button-ink: 222 30% 13%;
+    --button-ink-hover: 222 26% 24%;
+    --button-ink-active: 222 28% 19%;
+    --button-ink-foreground: 210 40% 98%;
+    --button-ink-shadow: 0 1px 2px hsl(222 32% 12% / 0.16);
+    --button-ink-shadow-hover: 0 3px 8px -2px hsl(222 32% 12% / 0.26);
+    --sidebar-background: 210 25% 97%;
+    --sidebar-foreground: 222 22% 30%;
+    --sidebar-primary: 222 36% 15%;
+    --sidebar-primary-foreground: 210 40% 98%;
+    --sidebar-accent: 214 45% 94%;
+    --sidebar-accent-foreground: 222 32% 15%;
+    --sidebar-border: 214 20% 89%;
+    --sidebar-ring: 221 83% 58%;
+    --table-row-hover: hsl(214 32% 97.4%);
+    --control-shadow: inset 0 1px 0 hsl(0 0% 100% / 0.55), 0 1px 2px hsl(222 32% 12% / 0.07);
+    --control-shadow-hover:
+      inset 0 1px 0 hsl(0 0% 100% / 0.6), 0 4px 12px -6px hsl(222 32% 12% / 0.22);
+    --panel-shadow:
+      inset 0 1px 0 hsl(0 0% 100% / 0.6), 0 1px 2px hsl(222 32% 12% / 0.04),
+      0 16px 40px -30px hsl(222 32% 12% / 0.28);
+    --overlay-shadow:
+      inset 0 1px 0 hsl(0 0% 100% / 0.8), 0 1px 2px hsl(222 32% 12% / 0.06),
+      0 16px 40px -24px hsl(222 32% 12% / 0.35);
+  }
+
+  * {
+    @apply border-border;
+  }
+  body {
+    @apply bg-background text-foreground antialiased;
+    font-feature-settings:
+      "cv02" 1,
+      "cv03" 1,
+      "cv04" 1,
+      "cv11" 1;
+    background-image:
+      radial-gradient(ellipse 70% 55% at 8% -10%, hsl(var(--brand) / 0.06), transparent 60%),
+      radial-gradient(ellipse 55% 45% at 100% 0%, hsl(190 80% 55% / 0.04), transparent 65%);
+    background-attachment: fixed;
+  }
+  html,
+  body,
+  #root {
+    min-height: 100%;
+  }
+  html {
+    color-scheme: light;
+  }
+  html.dark {
+    color-scheme: dark;
+  }
+
+  .dark {
+    --background: 224 24% 8.5%;
+    --foreground: 210 25% 96%;
+    --card: 224 22% 10.5%;
+    --card-foreground: 210 25% 96%;
+    --popover: 224 22% 10%;
+    --popover-foreground: 210 25% 96%;
+    --primary: 210 30% 96%;
+    --primary-foreground: 224 30% 12%;
+    --secondary: 224 18% 16%;
+    --secondary-foreground: 210 25% 94%;
+    --muted: 224 18% 15%;
+    --muted-foreground: 215 16% 70%;
+    --accent: 224 22% 17%;
+    --accent-foreground: 210 30% 96%;
+    --destructive: 346 42% 48%;
+    --destructive-foreground: 0 0% 98%;
+    --destructive-hover: 350 43% 55%;
+    --destructive-active: 346 45% 40%;
+    --star: 49.5 91.4% 63.3%;
+    --star-hover: 49.5 95% 70%;
+    --border: 224 16% 20%;
+    --input: 224 16% 24%;
+    --ring: 217 91% 65%;
+    --brand: 217 91% 65%;
+    --brand-foreground: 224 30% 10%;
+    --brand-soft: 221 40% 18%;
+    --brand-strong: 217 91% 72%;
+    --stats: 202 55% 66%;
+    --stats-strong: 202 60% 82%;
+    --stats-soft: 202 40% 17%;
+    --success: 140 45% 55%;
+    --success-strong: 140 50% 72%;
+    --success-soft: 145 28% 15%;
+    --success-border: 142 30% 30%;
+    --warning: 46 97% 65%;
+    --warning-strong: 46 97% 65%;
+    --warning-soft: 21 92% 15%;
+    --warning-border: 22 78% 27%;
+    --button-ink: 220 14% 20%;
+    --button-ink-hover: 220 12% 31%;
+    --button-ink-active: 220 14% 25%;
+    --button-ink-foreground: 210 25% 96%;
+    --button-ink-shadow: 0 1px 2px hsl(0 0% 0% / 0.5);
+    --button-ink-shadow-hover: 0 3px 10px -2px hsl(0 0% 0% / 0.6);
+    --sidebar-background: 224 24% 9.5%;
+    --sidebar-foreground: 210 20% 88%;
+    --sidebar-primary: 0 0% 98%;
+    --sidebar-primary-foreground: 240 5.9% 10%;
+    --sidebar-accent: 224 22% 16%;
+    --sidebar-accent-foreground: 210 25% 96%;
+    --sidebar-border: 224 16% 18%;
+    --sidebar-ring: 217 91% 65%;
+    --table-row-hover: hsl(224 20% 13.2%);
+    --control-shadow: inset 0 1px 0 hsl(210 25% 96% / 0.06), 0 1px 2px hsl(0 0% 0% / 0.45);
+    --control-shadow-hover:
+      inset 0 1px 0 hsl(210 25% 96% / 0.08), 0 4px 14px -8px hsl(0 0% 0% / 0.7);
+    --panel-shadow:
+      inset 0 1px 0 hsl(210 25% 96% / 0.04), 0 1px 2px hsl(0 0% 0% / 0.4),
+      0 18px 44px -30px hsl(0 0% 0% / 0.8);
+    --overlay-shadow:
+      inset 0 1px 0 hsl(210 25% 96% / 0.05), 0 1px 2px hsl(0 0% 0% / 0.4),
+      0 18px 44px -22px hsl(0 0% 0% / 0.8);
+  }
+}
+
+html.theme-transition body {
+  transition:
+    background-color 180ms ease,
+    color 180ms ease;
+}
+
+html.theme-transition::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: 2147483647;
+  pointer-events: none;
+  background: var(--theme-fade-bg, hsl(var(--background)));
+  animation: theme-fade-out 180ms ease-out both;
+  will-change: opacity;
+}
+
+@keyframes theme-fade-out {
+  from {
+    opacity: 0.28;
+  }
+  to {
+    opacity: 0;
+  }
+}
+
+/* ===== 统一的动效节奏 ===== */
+@keyframes ui-rise-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.995);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes ui-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes ui-shimmer {
+  from {
+    background-position: 200% 0;
+  }
+  to {
+    background-position: -200% 0;
+  }
+}
+
+.auth-card {
+  animation: ui-rise-in 200ms var(--ease-out-quart) both;
+  box-shadow: var(--panel-shadow);
+}
+
+/* 侧栏当前项：细品牌色指示条，不改变任何盒模型尺寸 */
+[data-sidebar="menu-button"] {
+  position: relative;
+}
+
+[data-sidebar="menu-button"]::before {
+  content: "";
+  position: absolute;
+  left: 1px;
+  top: 50%;
+  width: 2px;
+  height: 0;
+  border-radius: 9999px;
+  background: hsl(var(--brand));
+  opacity: 0;
+  transform: translateY(-50%);
+  transition:
+    height 180ms var(--ease-out-quart),
+    opacity 180ms ease;
+}
+
+[data-sidebar="menu-button"][data-active="true"]::before {
+  height: 16px;
+  opacity: 1;
+}
+
+/* 邮件行：hover 只加底色与左侧细线，不占布局 */
+.mail-star-color {
+  color: hsl(var(--star));
+}
+
+.mail-star-hover:hover {
+  color: hsl(var(--star));
+}
+
+.mail-star-active {
+  color: hsl(var(--star));
+  fill: hsl(var(--star));
+}
+
+.mail-list-row::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 8px;
+  bottom: 8px;
+  width: 2px;
+  border-radius: 9999px;
+  background: hsl(var(--brand));
+  opacity: 0;
+  transform: scaleY(0.35);
+  transition:
+    opacity 180ms ease,
+    transform 220ms var(--ease-out-quart);
+}
+
+.mail-list-row:hover::before {
+  opacity: 0.35;
+  transform: scaleY(0.75);
+}
+
+.mail-list-row[data-active="true"]::before {
+  opacity: 1;
+  transform: scaleY(1);
+}
+
+.mail-list-row[data-active="true"] {
+  background-image: linear-gradient(90deg, hsl(var(--brand) / 0.08), transparent 72%);
+}
+
+/* Shift 单独按下时 Chromium 会把已有点击焦点当成键盘焦点；
+   只有 Tab/方向键/Enter 等导航键才画 ring。 */
+html[data-input="keyboard"] .mail-focus-row:focus-visible {
+  box-shadow: inset 0 0 0 2px hsl(var(--ring));
+}
+
+html[data-input="pointer"] .mail-focus-row:focus-visible {
+  box-shadow: none;
+}
+
+.skeleton-shimmer {
+  background-image: linear-gradient(
+    100deg,
+    hsl(var(--muted)) 20%,
+    hsl(var(--muted-foreground) / 0.12) 40%,
+    hsl(var(--muted)) 60%
+  );
+  background-size: 220% 100%;
+  animation: ui-shimmer 1.6s ease-in-out infinite;
+}
+
+/* 自绘浮层（右键菜单 / 下拉）：只做一下很短的上浮，关掉也不影响定位与交互 */
+@keyframes ui-pop-in {
+  from {
+    opacity: 0;
+    transform: scale(0.975) translateY(-2px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.ui-popover-enter {
+  animation: ui-pop-in 140ms var(--ease-out-quart) both;
+}
+
+/* 空状态：列表空掉时给图标一点浮入，避免整块留白显得像加载失败 */
+.mail-empty {
+  animation: mail-empty-in 260ms var(--ease-out-quart) both;
+}
+
+@keyframes mail-empty-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+/* 详情占位：右侧大留白时给一个安静的落点，避免整块像没加载出来 */
+.mail-detail-empty::before {
+  content: "";
+  position: absolute;
+  width: min(26rem, 60%);
+  aspect-ratio: 1;
+  border-radius: 9999px;
+  background: radial-gradient(closest-side, hsl(var(--brand) / 0.055), transparent 72%);
+  pointer-events: none;
+}
+
+.dark .mail-detail-empty::before {
+  background: radial-gradient(closest-side, hsl(var(--brand) / 0.032), transparent 72%);
+}
+
+.mail-detail-empty-inner {
+  animation: mail-empty-in 320ms var(--ease-out-quart) both;
+}
+
+.mail-detail-empty-icon {
+  box-shadow:
+    0 1px 2px hsl(var(--foreground) / 0.04),
+    0 22px 44px -32px hsl(var(--brand) / 0.55);
+}
+
+/* 管理端数据表格：表头做成安静的分隔带，悬停只提亮整行，右侧操作列同步底色 */
+.data-table {
+  font-variant-numeric: tabular-nums;
+}
+
+.data-table tbody tr {
+  transition: background-color 160ms var(--ease-out-quart);
+}
+
+.data-table tbody tr:hover {
+  background-color: var(--table-row-hover);
+}
+
+.data-table tbody td[data-sticky-column] {
+  background-color: hsl(var(--card));
+}
+
+.data-table tbody tr:hover td[data-sticky-column] {
+  background-color: var(--table-row-hover);
+}
+
+/* ===== 邮件 HTML 内容渲染 ===== */
+.mail-html {
+  line-height: 1.75;
+  color: hsl(var(--foreground));
+}
+.mail-html a {
+  color: hsl(var(--primary));
+  text-decoration: underline;
+}
+.mail-html a:hover {
+  opacity: 0.85;
+}
+.mail-html blockquote {
+  border-left: 3px solid hsl(var(--border));
+  padding-left: 1rem;
+  color: hsl(var(--muted-foreground));
+  margin: 1rem 0;
+}
+.mail-html table {
+  border-collapse: collapse;
+  max-width: 100%;
+  width: 100%;
+}
+.mail-html td,
+.mail-html th {
+  border: 1px solid hsl(var(--border));
+  padding: 0.5rem 0.75rem;
+  text-align: left;
+}
+.mail-html th {
+  background-color: hsl(var(--muted));
+  font-weight: 600;
+}
+.mail-html img {
+  max-width: 100%;
+  height: auto;
+  border-radius: 0.5rem;
+}
+.mail-html p {
+  margin: 0.75rem 0;
+}
+.mail-html ul,
+.mail-html ol {
+  padding-left: 1.5rem;
+  margin: 0.75rem 0;
+}
+.mail-html h1,
+.mail-html h2,
+.mail-html h3,
+.mail-html h4 {
+  margin: 1.25rem 0 0.5rem;
+  font-weight: 600;
+}
+.mail-html h1 {
+  font-size: 1.5rem;
+}
+.mail-html h2 {
+  font-size: 1.25rem;
+}
+.mail-html h3 {
+  font-size: 1.125rem;
+}
+.mail-html pre {
+  background-color: hsl(var(--muted));
+  border-radius: 0.5rem;
+  padding: 1rem;
+  overflow-x: auto;
+  font-size: 0.875rem;
+  line-height: 1.5;
+}
+.mail-html hr {
+  border: none;
+  border-top: 1px solid hsl(var(--border));
+  margin: 1.5rem 0;
+}
+
+/* ===== 滚动条美化 ===== */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: hsl(var(--border)) transparent;
+}
+
+/* ===== 选中文本 ===== */
+::selection {
+  background-color: hsl(var(--primary) / 0.15);
+  color: hsl(var(--foreground));
+}
+
+/* ===== 隐藏调试工具浮层 ===== */
+#__vue-devtools-container__,
+#__vue-devtools-overlay__,
+#__vue-devtools-frame__,
+#__nuxt-devtools__,
+vue-devtools,
+vue-devtools-anchor,
+[data-vue-devtools],
+[id*="vue-devtools"],
+[class*="vue-devtools"] {
+  display: none !important;
+}
+
+/* Label badge: hide delete button by default, show on hover/focus (desktop) */
+.label-badge-delete {
+  width: 0;
+  padding: 0;
+  overflow: hidden;
+  opacity: 0;
+  transition:
+    width 0.1s,
+    padding 0.1s,
+    opacity 0.15s;
+}
+.label-badge:hover .label-badge-delete,
+.label-badge:focus-within .label-badge-delete {
+  width: 1rem;
+  padding: 0;
+  opacity: 1;
+}
+
+/* Touch devices: always show the delete button inside label badges */
+@media (hover: none) and (pointer: coarse) {
+  .label-badge-delete {
+    width: 1rem;
+    padding: 0;
+    opacity: 1;
+  }
+}
+
+/* 复制验证码按钮：点下去弹一下勾，给出明确的「已复制」反馈 */
+@keyframes verification-code-pop {
+  0% {
+    transform: scale(0.4);
+    opacity: 0;
+  }
+  60% {
+    transform: scale(1.2);
+    opacity: 1;
+  }
+  100% {
+    transform: scale(1);
+    opacity: 1;
+  }
+}
+
+/* 统计条每次切换指标都从左侧重新生长：仅靠 width 过渡时，占比 100% 的条
+   （通常是收件箱/归档）宽度不变，看起来像没动效。 */
+@keyframes stats-bar-grow {
+  from {
+    transform: scaleX(0);
+  }
+  to {
+    transform: scaleX(1);
+  }
+}
+
+.stats-bar-grow {
+  transform-origin: left center;
+  animation: stats-bar-grow 480ms cubic-bezier(0.25, 1, 0.5, 1) both;
+}
+
+.verification-code-chip[data-copied="true"] svg {
+  animation: verification-code-pop 200ms cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+
+  html.theme-transition body {
+    transition-duration: 0ms !important;
+  }
+
+  html.theme-transition::before {
+    animation-duration: 0ms !important;
+  }
+
+  .verification-code-chip[data-copied="true"] svg {
+    animation: none !important;
+  }
+}

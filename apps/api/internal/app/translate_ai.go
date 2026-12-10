@@ -1,0 +1,270 @@
+package app
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"sync/atomic"
+	"time"
+)
+
+// 翻译引擎：内置免费接口（Google dict/gtx + MyMemory 兜底）或 AI（OpenAI 兼容）。
+// 网页翻译按钮和 Telegram 推送共用同一套引擎选择，避免两边译文风格不一致。
+const (
+	translateProviderBuiltin = "builtin"
+	translateProviderAI      = "ai"
+
+	translateAIDefaultBaseURL = "https://api.openai.com/v1"
+	translateAIBatchItems     = 8
+	translateAIBatchRunes     = 3000
+	translateAITimeout        = 30 * time.Second
+
+	translateAIMaxResponseBytes = 1 << 20
+
+	translateAIThinkingDefault = "default"
+	translateAIThinkingOn      = "on"
+	translateAIThinkingOff     = "off"
+)
+
+const translateAIDefaultPrompt = `你是邮件翻译引擎。用户会给你一个 JSON 字符串数组，请把每个元素翻译成目标语言。
+要求：
+1. 只输出一个 JSON 字符串数组，长度和顺序与输入完全一致，不要输出任何解释或代码块标记。
+2. 链接、邮箱地址、验证码、订单号、占位符（如 {{name}}、%s）保持原样。
+3. 已经是目标语言的元素原样返回，不要改写。`
+
+var translateAIHTTPClient = &http.Client{Timeout: translateAITimeout}
+
+// 冷却窗口：AI 端点失败（密钥错、限流、网络不通）后的一段时间里直接走内置
+// 免费接口。没有这个冷却，每个请求都要先白等 translateAITimeout 才退回。
+const translateAICooldownWindow = 5 * time.Minute
+
+var translateAICooldownUntil atomic.Int64 // unix nano
+
+func translateAIStartCooldown(now time.Time) {
+	translateAICooldownUntil.Store(now.Add(translateAICooldownWindow).UnixNano())
+}
+
+func translateAIInCooldown(now time.Time) bool {
+	until := translateAICooldownUntil.Load()
+	return until > 0 && now.UnixNano() < until
+}
+
+type translateAIChatRequest struct {
+	Model       string               `json:"model"`
+	Temperature float64              `json:"temperature"`
+	Messages    []translateAIMessage `json:"messages"`
+	// Thinking 只在显式开/关时出现：不带这个字段就是「接口默认」。
+	Thinking *translateAIThinking `json:"thinking,omitempty"`
+}
+
+type translateAIThinking struct {
+	Type string `json:"type"`
+}
+
+type translateAIMessage struct {
+	Role    string `json:"role"`
+	Content string `json:"content"`
+}
+
+type translateAIChatResponse struct {
+	Choices []struct {
+		Message struct {
+			Content string `json:"content"`
+		} `json:"message"`
+	} `json:"choices"`
+	Error *struct {
+		Message string `json:"message"`
+	} `json:"error"`
+}
+
+// normalizeTranslateProvider 把前端/环境变量的写法收敛成两个已知值。
+// 未知值一律退回内置引擎：配错模型名不该让整站翻译直接不可用。
+func normalizeTranslateProvider(value string) string {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case translateProviderAI, "openai", "llm", "ai-translate":
+		return translateProviderAI
+	default:
+		return translateProviderBuiltin
+	}
+}
+
+// normalizeTranslateAIThinking 收敛思考模式写法，未知值按「接口默认」处理：
+// 网关不认某个写法时，宁可交给上游默认，也不要给每封邮件都塞一个坏参数。
+func normalizeTranslateAIThinking(value string) string {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case translateAIThinkingOn, "enabled", "enable", "true", "thinking":
+		return translateAIThinkingOn
+	case translateAIThinkingOff, "disabled", "disable", "false", "no-thinking":
+		return translateAIThinkingOff
+	default:
+		return translateAIThinkingDefault
+	}
+}
+
+func translateAIThinkingPayload(mode string) *translateAIThinking {
+	switch normalizeTranslateAIThinking(mode) {
+	case translateAIThinkingOn:
+		return &translateAIThinking{Type: "enabled"}
+	case translateAIThinkingOff:
+		return &translateAIThinking{Type: "disabled"}
+	default:
+		return nil
+	}
+}
+
+func translateTargetName(target string) string {
+	switch strings.ToLower(strings.TrimSpace(target)) {
+	case "zh-cn", "zh", "zh-hans":
+		return "简体中文"
+	case "zh-tw", "zh-hant":
+		return "繁体中文"
+	case "en", "en-us", "en-gb":
+		return "English"
+	case "ja":
+		return "日本語"
+	case "ko":
+		return "한국어"
+	default:
+		return target
+	}
+}
+
+// aiTranslateConfigured 判断 AI 引擎是否可用：缺密钥或模型名时静默退回内置引擎。
+func (a *App) aiTranslateConfigured() bool {
+	cfg := a.config()
+	return strings.TrimSpace(cfg.TranslateAIKey) != "" && strings.TrimSpace(cfg.TranslateAIModel) != ""
+}
+
+func (a *App) aiTranslateTexts(ctx context.Context, texts []string, target string) ([]string, error) {
+	cfg := a.config()
+	endpoint := strings.TrimRight(strings.TrimSpace(cfg.TranslateAIBaseURL), "/")
+	if endpoint == "" {
+		endpoint = translateAIDefaultBaseURL
+	}
+	if !strings.HasSuffix(endpoint, "/chat/completions") {
+		endpoint += "/chat/completions"
+	}
+	system := strings.TrimSpace(cfg.TranslateAIPrompt)
+	if system == "" {
+		system = translateAIDefaultPrompt
+	}
+	system += "\n目标语言：" + translateTargetName(target)
+
+	out := make([]string, len(texts))
+	for start := 0; start < len(texts); {
+		end := translateAIBatchEnd(texts, start)
+		translated, err := a.aiTranslateChunk(ctx, endpoint, cfg.TranslateAIKey, cfg.TranslateAIModel, system, cfg.TranslateAIThinking, texts[start:end])
+		if err != nil {
+			// 保留本次调用已完成的批次，调用方回退内置引擎时只需补失败及后续批次。
+			return out, err
+		}
+		copy(out[start:end], translated)
+		start = end
+	}
+	return out, nil
+}
+
+// translateAIBatchEnd 按条数和字符数切批：一封 HTML 邮件能切出上千个文本节点，
+// 一次全塞给模型既超上下文也慢；超过单批上限的单个节点仍然单独一批发。
+func translateAIBatchEnd(texts []string, start int) int {
+	end := start
+	runes := 0
+	for end < len(texts) {
+		size := len([]rune(texts[end]))
+		if end > start && (end-start >= translateAIBatchItems || runes+size > translateAIBatchRunes) {
+			break
+		}
+		runes += size
+		end++
+	}
+	return end
+}
+
+func (a *App) aiTranslateChunk(ctx context.Context, endpoint, key, model, system, thinking string, chunk []string) ([]string, error) {
+	payloadBytes, err := json.Marshal(chunk)
+	if err != nil {
+		return nil, err
+	}
+	body, err := json.Marshal(translateAIChatRequest{
+		Model:       model,
+		Temperature: 0,
+		Messages: []translateAIMessage{
+			{Role: "system", Content: system},
+			{Role: "user", Content: string(payloadBytes)},
+		},
+		Thinking: translateAIThinkingPayload(thinking),
+	})
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(key))
+	resp, err := translateAIHTTPClient.Do(req)
+	if err != nil {
+		// 调用方请求上下文结束（客户端断开、总预算耗尽）不代表上游故障。
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, fmt.Errorf("ai translate: request context done: %w", ctxErr)
+		}
+		return nil, err
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, translateAIMaxResponseBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) > translateAIMaxResponseBytes {
+		// 超限时连接反正要丢弃，不再无界排空剩余 body。
+		return nil, fmt.Errorf("ai translate: response too large (> %d bytes)", translateAIMaxResponseBytes)
+	}
+	// 读完剩余 body，保持 keep-alive 连接可复用；超过上限的部分不再解析。
+	_, _ = io.Copy(io.Discard, resp.Body)
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		message := strings.TrimSpace(string(raw))
+		var parsedErr translateAIChatResponse
+		if json.Unmarshal(raw, &parsedErr) == nil && parsedErr.Error != nil && strings.TrimSpace(parsedErr.Error.Message) != "" {
+			message = parsedErr.Error.Message
+		}
+		return nil, fmt.Errorf("ai translate: http %d: %s", resp.StatusCode, truncateForError([]byte(message)))
+	}
+	var parsed translateAIChatResponse
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return nil, fmt.Errorf("ai translate: invalid response: %s", truncateForError(raw))
+	}
+	if len(parsed.Choices) == 0 {
+		return nil, errors.New("ai translate: empty response")
+	}
+	content := strings.TrimSpace(parsed.Choices[0].Message.Content)
+	content = strings.TrimPrefix(content, "```json")
+	content = strings.TrimPrefix(content, "```")
+	content = strings.TrimSuffix(strings.TrimSpace(content), "```")
+	var translated []string
+	if err := json.Unmarshal([]byte(strings.TrimSpace(content)), &translated); err != nil {
+		return nil, fmt.Errorf("ai translate: response is not a string array (content length %d bytes)", len(content))
+	}
+	if len(translated) != len(chunk) {
+		return nil, fmt.Errorf("ai translate: expected %d segments, got %d", len(chunk), len(translated))
+	}
+	for i := range translated {
+		if strings.TrimSpace(translated[i]) == "" {
+			translated[i] = chunk[i]
+		}
+	}
+	return translated, nil
+}
+
+func truncateForError(raw []byte) string {
+	value := strings.Join(strings.Fields(string(raw)), " ")
+	if runes := []rune(value); len(runes) > 200 {
+		return string(runes[:200]) + "…"
+	}
+	return value
+}

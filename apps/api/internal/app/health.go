@@ -1,0 +1,210 @@
+package app
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+const healthCheckTimeout = 3 * time.Second
+
+type appHealthState struct {
+	schemaInitialized atomic.Bool
+	workersExpected   atomic.Int64
+	workersRunning    atomic.Int64
+	storageCheckMu    sync.Mutex
+	storageCheckCall  *storageCheckCall
+}
+
+type storageCheckCall struct {
+	done chan struct{}
+	err  error
+}
+
+type healthCheckResponse struct {
+	OK     bool              `json:"ok"`
+	Time   time.Time         `json:"time"`
+	Status string            `json:"status"`
+	Checks map[string]string `json:"checks,omitempty"`
+}
+
+func (a *App) handleLiveness(w http.ResponseWriter, _ *http.Request) {
+	respondJSON(w, http.StatusOK, healthCheckResponse{
+		OK:     true,
+		Time:   a.now().UTC(),
+		Status: "alive",
+	})
+}
+
+func (a *App) handleReadiness(w http.ResponseWriter, r *http.Request) {
+	started := time.Now()
+	ctx, cancel := context.WithTimeout(r.Context(), healthCheckTimeout)
+	defer cancel()
+
+	checks := map[string]string{
+		"database": "ready",
+		"schema":   "ready",
+		"storage":  "ready",
+		"workers":  "ready",
+	}
+	ready := true
+	errs := map[string]string{}
+	if err := a.checkDatabaseReady(ctx); err != nil {
+		checks["database"] = "unavailable"
+		errs["database"] = err.Error()
+		ready = false
+	}
+	if err := a.checkSchemaReady(ctx); err != nil {
+		checks["schema"] = "unavailable"
+		errs["schema"] = err.Error()
+		ready = false
+	}
+	if err := a.checkStorageReady(ctx); err != nil {
+		checks["storage"] = "unavailable"
+		errs["storage"] = err.Error()
+		ready = false
+	}
+	if !a.workersReady() {
+		checks["workers"] = "unavailable"
+		ready = false
+	}
+
+	statusCode := http.StatusOK
+	status := "ready"
+	if !ready {
+		statusCode = http.StatusServiceUnavailable
+		status = "not_ready"
+		a.log.Warn("readiness check failed", "checks", checks, "errors", errs, "duration", time.Since(started))
+	}
+	respondJSON(w, statusCode, healthCheckResponse{
+		OK:     ready,
+		Time:   a.now().UTC(),
+		Status: status,
+		Checks: checks,
+	})
+}
+
+func (a *App) checkDatabaseReady(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if a == nil {
+		return errors.New("app health state not initialized")
+	}
+	if a.db == nil {
+		return errors.New("database not configured")
+	}
+	return a.db.PingContext(ctx)
+}
+
+func (a *App) checkSchemaReady(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if a == nil || a.health == nil {
+		return errors.New("app health state not initialized")
+	}
+	if a.db == nil {
+		return errors.New("database not configured")
+	}
+	if !a.health.schemaInitialized.Load() {
+		return errors.New("schema not initialized")
+	}
+	for _, table := range []string{"users", "messages", "send_queue", "system_settings", "telegram_notification_outbox"} {
+		rows, err := a.db.QueryContext(ctx, "SELECT 1 FROM "+table+" WHERE 1=0")
+		if err != nil {
+			return err
+		}
+		if err := rows.Close(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (a *App) checkStorageReady(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if a == nil || a.health == nil {
+		return errors.New("app health state not initialized")
+	}
+	attachmentsDir := filepath.Join(a.config().DataDir, "attachments")
+	maildirRoot := strings.TrimSpace(a.config().MaildirRoot)
+
+	// 文件系统调用不可取消，放到共享的后台探测里执行；并发请求复用同一次
+	// 探测，挂死的 NFS/FUSE 最多只占用一个协程，也不会无限期拖住处理协程。
+	health := a.health
+	health.storageCheckMu.Lock()
+	call := health.storageCheckCall
+	if call == nil {
+		call = &storageCheckCall{done: make(chan struct{})}
+		health.storageCheckCall = call
+		go func() {
+			err := checkStoragePaths(attachmentsDir, maildirRoot)
+			health.storageCheckMu.Lock()
+			call.err = err
+			health.storageCheckCall = nil
+			health.storageCheckMu.Unlock()
+			close(call.done)
+		}()
+	}
+	health.storageCheckMu.Unlock()
+
+	select {
+	case <-call.done:
+		return call.err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func checkStoragePaths(attachmentsDir, maildirRoot string) error {
+	if err := checkDirectoryWritable(attachmentsDir); err != nil {
+		return err
+	}
+	if maildirRoot == "" {
+		return nil
+	}
+	if err := checkDirectoryWritable(maildirRoot); err != nil {
+		return err
+	}
+	dir, err := os.Open(maildirRoot)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	_, err = dir.Readdirnames(1)
+	if err == io.EOF {
+		return nil
+	}
+	return err
+}
+
+func checkDirectoryWritable(dir string) error {
+	file, err := os.CreateTemp(dir, ".lanqin-health-*")
+	if err != nil {
+		return err
+	}
+	name := file.Name()
+	if err := file.Close(); err != nil {
+		_ = os.Remove(name)
+		return err
+	}
+	return os.Remove(name)
+}
+
+func (a *App) workersReady() bool {
+	if a == nil || a.health == nil {
+		return false
+	}
+	expected := a.health.workersExpected.Load()
+	return expected > 0 && a.health.workersRunning.Load() == expected
+}

@@ -1,0 +1,264 @@
+import { errorMessage } from "@/lib/ui-errors"
+import { getInitialLanguage, uiText } from "@/lib/language"
+
+import * as React from "react"
+import { Bot, RefreshCcw, Trash2 } from "lucide-react"
+import type { TelegramSettings } from "@/lib/api"
+import { StatusBadge } from "@/components/status-badge"
+import { Button } from "@/components/ui/button"
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
+import { Input } from "@/components/ui/input"
+import { Label } from "@/components/ui/label"
+import { PasswordInput } from "@/components/ui/password-input"
+import { Switch } from "@/components/ui/switch"
+import { ConfirmDialog } from "@/components/confirm-dialog"
+
+type TelegramSettingsCardProps = {
+  item?: TelegramSettings
+  pending: boolean
+  onSave: (payload: {
+    botToken?: string
+    chatId: string
+    enabled: boolean
+    currentPassword?: string
+  }) => Promise<TelegramSettings>
+  onTest: () => Promise<void>
+  onDelete: () => Promise<void>
+}
+
+export function TelegramSettingsCard({
+  item,
+  pending,
+  onSave,
+  onTest,
+  onDelete,
+}: TelegramSettingsCardProps) {
+  const [botToken, setBotToken] = React.useState("")
+  const [chatId, setChatId] = React.useState(() => item?.chatId || "")
+  const [enabled, setEnabled] = React.useState(() => (item?.configured ? item.enabled : true))
+  const [currentPassword, setCurrentPassword] = React.useState("")
+  const [confirmOpen, setConfirmOpen] = React.useState(false)
+  const previousItemRef = React.useRef(item)
+  const chatIdEditedRef = React.useRef(false)
+  const enabledEditedRef = React.useRef(false)
+  const fieldId = React.useId()
+  const botTokenId = `${fieldId}-bot-token`
+  const chatIdFieldId = `${fieldId}-chat-id`
+  const currentPasswordId = `${fieldId}-current-password`
+
+  React.useEffect(() => {
+    if (!item) return
+    const previous = previousItemRef.current
+    previousItemRef.current = item
+    if (!previous) {
+      // 首次拿到服务端数据时只填充用户尚未改动的字段，保留正在输入的内容。
+      if (!chatIdEditedRef.current) setChatId(item.chatId || "")
+      if (!enabledEditedRef.current) setEnabled(item.configured ? item.enabled : true)
+      return
+    }
+    if (previous.chatId !== item.chatId) {
+      setChatId(item.chatId || "")
+      chatIdEditedRef.current = false
+    }
+    if (previous.configured !== item.configured || previous.enabled !== item.enabled) {
+      setEnabled(item.configured ? item.enabled : true)
+      enabledEditedRef.current = false
+    }
+  }, [item])
+
+  // 改令牌/聊天 ID 或启用通知等于重新指定「把邮件外发到哪里」，
+  // 需要当前密码确认；单纯停用不用密码，好让发现被篡改时能立刻掐断。
+  const targetChanged =
+    botToken.trim() !== "" || chatId.trim() !== (item?.configured ? item.chatId : "")
+  const needsPassword = targetChanged || (enabled && !(item?.configured ? item.enabled : false))
+
+  React.useEffect(() => {
+    if (!needsPassword) setCurrentPassword("")
+  }, [needsPassword])
+
+  async function submit(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    try {
+      await onSave({
+        botToken: botToken.trim() || undefined,
+        chatId: chatId.trim(),
+        enabled,
+        currentPassword: needsPassword ? currentPassword || undefined : undefined,
+      })
+      setBotToken("")
+      setCurrentPassword("")
+    } catch {
+      // Mutation-level error handling keeps the entered credentials available for correction.
+    }
+  }
+
+  const unavailable = item?.available === false
+  return (
+    <Card>
+      <CardHeader className="gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <CardTitle className="flex items-center gap-2">
+            <Bot className="h-5 w-5" />
+            {uiText("Telegram 通知")}
+          </CardTitle>
+          <StatusBadge tone={item?.configured && item.enabled ? "success" : "muted"}>
+            {item?.configured
+              ? item.enabled
+                ? uiText("已启用")
+                : uiText("已停用")
+              : uiText("未配置")}
+          </StatusBadge>
+        </div>
+        {item?.botUsername && <p className="text-sm text-muted-foreground">@{item.botUsername}</p>}
+      </CardHeader>
+      <CardContent className="space-y-4">
+        {unavailable && (
+          <div className="rounded-lg border border-destructive/30 bg-destructive/5 px-3 py-2 text-sm text-destructive">
+            {uiText("服务端尚未配置通知加密密钥。")}
+          </div>
+        )}
+        <form className="grid gap-4 md:grid-cols-2" onSubmit={submit}>
+          <Field label="机器人令牌" htmlFor={botTokenId}>
+            <PasswordInput
+              id={botTokenId}
+              value={botToken}
+              onChange={(event) => setBotToken(event.target.value)}
+              placeholder={item?.tokenSet ? uiText("留空以保留当前 Token") : "123456789:AA..."}
+              disabled={unavailable}
+              autoComplete="new-password"
+            />
+          </Field>
+          <Field label="聊天 ID" htmlFor={chatIdFieldId}>
+            <Input
+              id={chatIdFieldId}
+              value={chatId}
+              onChange={(event) => {
+                chatIdEditedRef.current = true
+                setChatId(event.target.value)
+              }}
+              placeholder={uiText("-1001234567890 或 @channel")}
+              disabled={unavailable}
+              required
+            />
+          </Field>
+          {needsPassword && (
+            <Field label="当前密码" htmlFor={currentPasswordId} className="md:col-span-2">
+              <PasswordInput
+                id={currentPasswordId}
+                value={currentPassword}
+                onChange={(event) => setCurrentPassword(event.target.value)}
+                placeholder={uiText("修改令牌 / 聊天 ID 或启用通知时需要验证")}
+                disabled={unavailable}
+                autoComplete="current-password"
+                required
+              />
+            </Field>
+          )}
+          <div className="flex items-center gap-3 md:col-span-2">
+            <Switch
+              checked={enabled}
+              onCheckedChange={(checked) => {
+                enabledEditedRef.current = true
+                setEnabled(checked)
+              }}
+              disabled={unavailable || pending}
+              aria-label={uiText("启用 Telegram 通知")}
+            />
+            <span className="text-sm">{uiText("启用通知渠道")}</span>
+          </div>
+          <div className="flex flex-wrap gap-2 md:col-span-2">
+            <Button
+              type="submit"
+              disabled={
+                unavailable ||
+                pending ||
+                !chatId.trim() ||
+                (!item?.tokenSet && !botToken.trim()) ||
+                (needsPassword && !currentPassword)
+              }
+            >
+              {pending ? uiText("处理中...") : uiText("保存")}
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              disabled={unavailable || pending || !item?.configured}
+              onClick={() => {
+                onTest().catch(() => {})
+              }}
+            >
+              <RefreshCcw className="h-4 w-4" />
+              {uiText("发送测试")}
+            </Button>
+            {item?.configured && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                className="ml-auto size-9 text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+                aria-label={uiText("删除 Telegram 配置")}
+                title={uiText("删除 Telegram 配置")}
+                disabled={pending}
+                onClick={() => setConfirmOpen(true)}
+              >
+                <Trash2 className="h-4 w-4" />
+              </Button>
+            )}
+          </div>
+        </form>
+        {(item?.lastDeliveredAt || item?.lastError) && (
+          <div className="border-t pt-3 text-xs text-muted-foreground">
+            {item.lastDeliveredAt && (
+              <div>
+                {uiText("最近送达：{0}", [
+                  new Date(item.lastDeliveredAt).toLocaleString(getInitialLanguage()),
+                ])}
+              </div>
+            )}
+            {item.lastError && (
+              <div className="mt-1 break-words text-destructive">
+                {uiText("最近错误：{0}", [uiText(errorMessage(item.lastError))])}
+              </div>
+            )}
+          </div>
+        )}
+      </CardContent>
+      <ConfirmDialog
+        open={confirmOpen}
+        title={uiText("删除 Telegram 配置？")}
+        description={uiText("待发送的 Telegram 通知也会一并取消。")}
+        confirmText={uiText("删除配置")}
+        destructive
+        pending={pending}
+        onOpenChange={setConfirmOpen}
+        onConfirm={async () => {
+          try {
+            await onDelete()
+            setConfirmOpen(false)
+          } catch {
+            // 失败提示由 mutation 的 onError 统一处理。
+          }
+        }}
+      />
+    </Card>
+  )
+}
+
+function Field({
+  label,
+  htmlFor,
+  children,
+  className,
+}: {
+  label: string
+  htmlFor: string
+  children: React.ReactNode
+  className?: string
+}) {
+  return (
+    <div className={className ? `space-y-2 ${className}` : "space-y-2"}>
+      <Label htmlFor={htmlFor}>{uiText(label)}</Label>
+      {children}
+    </div>
+  )
+}

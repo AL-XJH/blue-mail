@@ -1,0 +1,85 @@
+# .dockerignore - 减少 Docker 构建上下文大小
+
+# Git 相关
+.git
+.gitignore
+.gitattributes
+.github
+
+# 文档
+*.md
+docs/
+LICENSE
+CONTRIBUTING.md
+
+# IDE 和编辑器
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# 开发环境配置
+.env
+.env.local
+.env.*.local
+docker-compose.dev.yml
+Dockerfile.dev
+
+# 依赖和构建产物
+**/node_modules/
+**/dist/
+**/build/
+**/tmp/
+**/.next/
+**/.cache/
+**/coverage/
+
+# Go 相关
+**/vendor/
+**/*.test
+**/*.out
+apps/api/tmp/
+
+# 测试文件
+**/*_test.go
+**/testdata/
+apps/web/src/**/*.test.ts
+apps/web/src/**/*.test.tsx
+apps/web/src/**/*.spec.ts
+apps/web/src/**/*.spec.tsx
+
+# 数据文件
+*.db
+*.db-shm
+*.db-wal
+**/data/
+**/mail/
+**/dkim/
+
+# 日志
+*.log
+logs/
+
+# 部署相关（不需要在镜像中）
+deploy/.env
+deploy/.env.example
+deploy/data/
+deploy/mail/
+deploy/dkim/
+
+# 品牌图标包：镜像不内置，后台从 GitHub 下载到挂载目录
+/assets/logos/
+
+# CI/CD
+.ai-reviewignore
+
+# 包管理器锁文件（已在 Dockerfile 中单独 COPY）
+# pnpm-lock.yaml
+# go.sum
+
+# 其他
+*.bak
+*.tmp
+*.temp

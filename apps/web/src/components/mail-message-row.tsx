@@ -1,0 +1,518 @@
+import * as React from "react"
+import { Check, Copy, Paperclip, Star } from "lucide-react"
+
+import { Badge } from "@/components/ui/badge"
+import { Button } from "@/components/ui/button"
+import { Checkbox } from "@/components/ui/checkbox"
+import { useToast } from "@/hooks/use-toast"
+import type { MailLabel, MailMessage } from "@/lib/api-types"
+import { uiText, useLanguage as useUiLanguage } from "@/lib/language"
+import { copyToClipboard } from "@/lib/clipboard"
+import { labelDotColor, senderDisplayName, senderTitle } from "@/lib/mail-format"
+import { cn, formatDate, formatListDate } from "@/lib/utils"
+import { extractVerificationCode } from "@/lib/verification-code"
+
+type MessageRowProps = {
+  message: MailMessage
+  active: boolean
+  checked: boolean
+  scheduled?: boolean
+  onCheckedChange: (checked: boolean) => void
+  onClick: () => void
+  onContextMenu: (event: React.MouseEvent) => void
+  onStar: () => void
+  canOrganize: boolean
+  onLongPress?: (x: number, y: number) => void
+}
+
+// 长按菜单：计时器到点后置 fired，由随后的合成 click 消费，避免长按松手
+// 同时触发「打开邮件」。
+function useLongPressMenu(onLongPress?: (x: number, y: number) => void) {
+  const timer = React.useRef<number | undefined>(undefined)
+  const origin = React.useRef({ x: 0, y: 0 })
+  const fired = React.useRef(false)
+  const clear = () => {
+    if (timer.current !== undefined) window.clearTimeout(timer.current)
+    timer.current = undefined
+  }
+  React.useEffect(() => () => clear(), [])
+  return {
+    handlers: {
+      onTouchStart: (event: React.TouchEvent) => {
+        // 第二根手指落下（双指缩放/双指点击）要取消尚未触发的长按计时器，
+        // 否则计时器到点仍然弹菜单。只清 timer，不动 fired：菜单已经打开时
+        // 再落第二指不能把「消费这次 click」的保护也清掉。
+        if (event.touches.length !== 1) {
+          clear()
+          return
+        }
+        if (!onLongPress) return
+        const target = event.target instanceof Element ? event.target : null
+        if (target?.closest("button,a,input,textarea,[role=menu]")) return
+        clear()
+        fired.current = false
+        const touch = event.touches[0]
+        origin.current = { x: touch.clientX, y: touch.clientY }
+        timer.current = window.setTimeout(() => {
+          fired.current = true
+          onLongPress(origin.current.x, origin.current.y)
+        }, 500)
+      },
+      onTouchMove: (event: React.TouchEvent) => {
+        if (event.touches.length !== 1) {
+          clear()
+          return
+        }
+        if (!timer.current) return
+        const touch = event.touches[0]
+        if (Math.hypot(touch.clientX - origin.current.x, touch.clientY - origin.current.y) > 14) {
+          clear()
+        }
+      },
+      onTouchEnd: (event: React.TouchEvent) => {
+        clear()
+        if (fired.current) {
+          event.preventDefault()
+          // 这里不能清 fired：合成 click 在 touchend 之后才派发，提前清零会让
+          // consumeClick() 永远返回 false，长按松手仍会打开邮件。交给
+          // consumeClick() 或下一次 onTouchStart 清除。
+        }
+      },
+      onTouchCancel: () => {
+        clear()
+        fired.current = false
+      },
+    },
+    consumeClick: () => {
+      if (!fired.current) return false
+      fired.current = false
+      return true
+    },
+  }
+}
+
+// 行组件的派生展示值，桌面 MessageRow 与手机 CompactMessageRow 共用。
+function useRowDerived(message: MailMessage) {
+  useUiLanguage()
+  const visibleLabels = (message.labels || []).slice(0, 2)
+  const hiddenLabelCount = Math.max((message.labels?.length || 0) - visibleLabels.length, 0)
+  const senderName = senderDisplayName(message)
+  const readStateLabel = message.isRead ? uiText("已读") : uiText("未读")
+  const verificationCode =
+    message.verificationCode || extractVerificationCode(message.subject, message.snippet)
+  return { visibleLabels, hiddenLabelCount, senderName, readStateLabel, verificationCode }
+}
+
+// 行交互（长按菜单、键盘打开）桌面与手机共用，避免两处守卫逻辑漂移。
+function useRowInteraction({
+  ariaLabel,
+  onClick,
+  onContextMenu,
+  onLongPress,
+}: {
+  ariaLabel: string
+  onClick: () => void
+  onContextMenu: (event: React.MouseEvent) => void
+  onLongPress?: (x: number, y: number) => void
+}) {
+  const longPress = useLongPressMenu(onLongPress)
+  return {
+    role: "button" as const,
+    tabIndex: 0,
+    "aria-label": ariaLabel,
+    ...longPress.handlers,
+    onClick: () => {
+      if (longPress.consumeClick()) return
+      onClick()
+    },
+    onKeyDown: (event: React.KeyboardEvent<HTMLDivElement>) => {
+      // 事件从星标/验证码按钮冒泡上来时不能抢 Enter/Space，否则按钮点了没反应。
+      if (event.target !== event.currentTarget) return
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault()
+        onClick()
+      }
+    },
+    onContextMenu,
+  }
+}
+
+export function CompactMessageRow({
+  message,
+  active,
+  checked,
+  scheduled,
+  onCheckedChange,
+  onClick,
+  onContextMenu,
+  onStar,
+  canOrganize,
+  onLongPress,
+}: MessageRowProps) {
+  const { visibleLabels, hiddenLabelCount, senderName, readStateLabel, verificationCode } =
+    useRowDerived(message)
+  const rowInteraction = useRowInteraction({
+    ariaLabel: `${senderName} ${message.subject} ${readStateLabel}`.trim(),
+    onClick,
+    onContextMenu,
+    onLongPress,
+  })
+  return (
+    <div
+      {...rowInteraction}
+      className={cn(
+        "cursor-pointer select-none border-b border-border/60 px-2 py-3 text-sm transition-colors mail-focus-row [-webkit-touch-callout:none] focus-visible:outline-none sm:grid sm:items-center sm:gap-2 sm:px-4 sm:py-2",
+        canOrganize
+          ? "sm:grid-cols-[32px_minmax(140px,220px)_minmax(0,1fr)_104px_36px]"
+          : "sm:grid-cols-[28px_minmax(140px,220px)_minmax(0,1fr)_104px]",
+        active
+          ? "bg-accent"
+          : checked
+            ? "bg-brand-soft/70 hover:bg-brand-soft"
+            : "hover:bg-accent/40"
+      )}
+    >
+      <div className="flex gap-2 sm:contents">
+        <div className="relative flex min-h-4 w-4 shrink-0 flex-col items-center self-start sm:self-center sm:w-full">
+          {canOrganize && (
+            <Checkbox
+              aria-label={uiText("选择邮件")}
+              checked={checked}
+              onCheckedChange={(value) => onCheckedChange(value === true)}
+              onClick={(event) => event.stopPropagation()}
+              className="mt-1.5 shrink-0 sm:mt-0"
+            />
+          )}
+          <span
+            className="absolute left-1/2 top-full mt-3 flex h-4 w-4 -translate-x-1/2 items-center justify-center sm:top-1/2 sm:mt-0 sm:-translate-y-1/2"
+            aria-hidden="true"
+          >
+            <span
+              className={cn(
+                "h-1.5 w-1.5 rounded-full transition-colors",
+                message.isRead ? "bg-transparent" : "bg-brand"
+              )}
+            />
+          </span>
+        </div>
+        <div className="min-w-0 flex-1 sm:contents">
+          <div className="flex min-w-0 items-center justify-between gap-2 sm:block">
+            <div
+              className={cn(
+                "min-w-0 truncate",
+                message.isRead ? "font-normal text-foreground/75" : "font-semibold text-foreground"
+              )}
+              title={senderTitle(message)}
+            >
+              {senderName}
+            </div>
+            <div className="flex shrink-0 items-center gap-1 sm:hidden">
+              <span
+                className={cn(
+                  "text-xs tabular-nums",
+                  message.isRead ? "text-muted-foreground" : "text-foreground/75"
+                )}
+              >
+                {formatDate(message.receivedAt)}
+              </span>
+              {canOrganize && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon"
+                  aria-label={message.isStarred ? uiText("取消星标") : uiText("添加星标")}
+                  className="h-7 w-7 text-muted-foreground mail-star-hover"
+                  onClick={(event) => {
+                    event.stopPropagation()
+                    onStar()
+                  }}
+                >
+                  <Star className={cn("h-4 w-4", message.isStarred && "mail-star-active")} />
+                </Button>
+              )}
+            </div>
+          </div>
+          <div className="mt-1 flex min-w-0 items-center gap-2 sm:mt-0">
+            <span className={cn("truncate", message.isRead ? "font-normal" : "font-semibold")}>
+              {message.subject}
+            </span>
+            <VerificationCodeChip code={verificationCode} />
+            {(message.threadCount || 0) > 1 && (
+              <Badge
+                variant="outline"
+                className="h-5 shrink-0 rounded-lg px-1.5 text-[11px] font-normal text-muted-foreground"
+                title={uiText("会话邮件数")}
+              >
+                {uiText("会话 {0} 封", [message.threadCount || 0])}
+              </Badge>
+            )}
+            <span className="hidden min-w-0 truncate text-muted-foreground sm:block">
+              {message.snippet}
+            </span>
+            {scheduled && (
+              <Badge
+                variant="secondary"
+                className="h-5 shrink-0 rounded-lg px-1.5 text-[11px] font-normal"
+              >
+                {uiText("已定时")}
+              </Badge>
+            )}
+            {visibleLabels.map((label) => (
+              <MailLabelBadge key={label.id} label={label} />
+            ))}
+            {hiddenLabelCount > 0 && (
+              <Badge
+                variant="outline"
+                className="h-5 shrink-0 rounded-lg px-1.5 text-[11px] font-normal text-muted-foreground"
+              >
+                +{uiText("{0}", [hiddenLabelCount])}
+              </Badge>
+            )}
+            {message.hasAttachments && (
+              <Paperclip className="h-3 w-3 shrink-0 text-muted-foreground" />
+            )}
+          </div>
+          <div className="mt-1 line-clamp-2 text-xs text-muted-foreground sm:hidden">
+            {message.snippet}
+          </div>
+        </div>
+      </div>
+      <div
+        className={cn(
+          "hidden shrink-0 text-right text-xs tabular-nums sm:block",
+          message.isRead ? "text-muted-foreground" : "text-foreground/75"
+        )}
+      >
+        {formatDate(message.receivedAt)}
+      </div>
+      {canOrganize && (
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon"
+          aria-label={message.isStarred ? uiText("取消星标") : uiText("添加星标")}
+          className="hidden h-7 w-7 text-muted-foreground mail-star-hover sm:inline-flex"
+          onClick={(event) => {
+            event.stopPropagation()
+            onStar()
+          }}
+        >
+          <Star className={cn("h-4 w-4", message.isStarred && "mail-star-active")} />
+        </Button>
+      )}
+    </div>
+  )
+}
+
+// 验证码徽标：列表行（桌面 MessageRow / 手机 CompactMessageRow）共用同一份复制逻辑。
+// 手机端走 CompactMessageRow，之前压根没渲染这个徽标，所以「电脑能看到、手机看不到」。
+function VerificationCodeChip({ code }: { code: string }) {
+  useUiLanguage()
+  const { toast } = useToast()
+  const [copied, setCopied] = React.useState(false)
+  const timer = React.useRef<number | undefined>(undefined)
+  const mounted = React.useRef(true)
+  React.useEffect(() => {
+    mounted.current = true
+    return () => {
+      mounted.current = false
+      window.clearTimeout(timer.current)
+    }
+  }, [])
+  if (!code) return null
+  return (
+    <Button
+      type="button"
+      variant="ghost"
+      data-copied={copied ? "true" : undefined}
+      className={cn(
+        "verification-code-chip inline-flex h-[18px] shrink-0 cursor-pointer items-center gap-1.5 rounded-lg border px-1.5 py-0 text-xs font-normal leading-4 [&_svg]:size-3",
+        "transition-[background-color,border-color,color,box-shadow,transform] duration-150 ease-out-quart",
+        "active:scale-[0.94]",
+        copied
+          ? "border-success-border bg-success-soft text-success-strong ring-1 ring-success-border/60 dark:text-success"
+          : "border-brand/25 bg-brand-soft/60 text-brand-strong hover:border-brand/40 hover:bg-brand-soft"
+      )}
+      title={uiText("复制验证码")}
+      onClick={(event) => {
+        event.stopPropagation()
+        const finish = (ok: boolean) => {
+          if (!mounted.current) return
+          if (!ok) {
+            toast({ title: uiText("复制失败"), variant: "destructive" })
+            return
+          }
+          setCopied(true)
+          window.clearTimeout(timer.current)
+          timer.current = window.setTimeout(() => setCopied(false), 1400)
+        }
+        void copyToClipboard(code).then(finish)
+      }}
+    >
+      <span className={cn("hidden font-medium sm:inline", copied ? "" : "text-brand-strong/80")}>
+        {copied ? uiText("已复制") : uiText("验证码")}
+      </span>
+      <code className="font-mono font-semibold">{code}</code>
+      {copied ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3 opacity-60" />}
+    </Button>
+  )
+}
+
+export function MessageRow({
+  message,
+  active,
+  checked,
+  scheduled,
+  onCheckedChange,
+  onClick,
+  onContextMenu,
+  onStar,
+  canOrganize,
+  onLongPress,
+}: MessageRowProps) {
+  const { visibleLabels, hiddenLabelCount, senderName, readStateLabel, verificationCode } =
+    useRowDerived(message)
+  const rowInteraction = useRowInteraction({
+    ariaLabel: `${senderName} ${message.subject} ${readStateLabel}`.trim(),
+    onClick,
+    onContextMenu,
+    onLongPress,
+  })
+  return (
+    <div
+      {...rowInteraction}
+      data-active={active ? "true" : undefined}
+      className={cn(
+        "mail-list-row group relative w-full cursor-pointer select-none border-b border-border/60 px-3 py-1.5 transition-colors mail-focus-row [-webkit-touch-callout:none] focus-visible:outline-none sm:px-4",
+        active
+          ? "bg-accent"
+          : checked
+            ? "bg-brand-soft/70 hover:bg-brand-soft"
+            : "hover:bg-accent/40"
+      )}
+    >
+      <div className="relative z-10 flex items-start gap-3">
+        <div className="relative flex min-h-4 w-5 shrink-0 flex-col items-center pt-0.5">
+          {canOrganize && (
+            <Checkbox
+              aria-label={uiText("选择邮件")}
+              checked={checked}
+              onCheckedChange={(value) => onCheckedChange(value === true)}
+              onClick={(event) => event.stopPropagation()}
+              className={cn(
+                "hidden h-4 w-4 transition-opacity duration-150 focus-visible:opacity-100 md:block",
+                checked ? "opacity-100" : "opacity-0 group-hover:opacity-100"
+              )}
+            />
+          )}
+          <span
+            className="absolute left-1/2 top-full mt-[5px] flex h-4 w-4 -translate-x-1/2 items-center justify-center"
+            aria-hidden="true"
+          >
+            <span
+              className={cn(
+                "h-1.5 w-1.5 rounded-full transition-colors",
+                message.isRead ? "bg-transparent" : "bg-brand"
+              )}
+            />
+          </span>
+        </div>
+        <div className="min-w-0 flex-1">
+          <div className="mb-0.5 flex items-center justify-between gap-2">
+            <div className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden">
+              <span
+                className={cn(
+                  "max-w-[140px] truncate text-sm md:max-w-[180px]",
+                  message.isRead
+                    ? "font-normal text-foreground/75"
+                    : "font-semibold text-foreground"
+                )}
+                title={senderTitle(message)}
+              >
+                {senderName}
+              </span>
+              {message.hasAttachments && (
+                <Paperclip className="h-3 w-3 shrink-0 text-muted-foreground" />
+              )}
+            </div>
+            <div className="flex h-5 flex-shrink-0 items-center justify-end gap-0.5">
+              <span
+                className={cn(
+                  "w-[68px] shrink-0 text-right text-xs tabular-nums",
+                  message.isRead ? "text-muted-foreground" : "text-foreground/75"
+                )}
+              >
+                {formatListDate(message.receivedAt)}
+              </span>
+              {canOrganize && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon"
+                  aria-label={message.isStarred ? uiText("取消星标") : uiText("添加星标")}
+                  className={cn(
+                    "h-5 w-5 shrink-0 text-muted-foreground mail-star-hover",
+                    message.isStarred
+                      ? "opacity-100"
+                      : "opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
+                  )}
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    onStar()
+                  }}
+                >
+                  <Star className={cn("h-3.5 w-3.5", message.isStarred && "mail-star-active")} />
+                </Button>
+              )}
+            </div>
+          </div>
+          <div className="mb-0.5 flex items-center gap-1.5 truncate text-sm leading-[18px]">
+            <span className={cn("truncate", message.isRead ? "font-normal" : "font-semibold")}>
+              {message.subject}
+            </span>
+            {scheduled && (
+              <Badge
+                variant="secondary"
+                className="h-4 shrink-0 rounded px-1 text-[10px] font-normal"
+              >
+                {uiText("已定时")}
+              </Badge>
+            )}
+          </div>
+          <div className="flex items-center justify-between">
+            <div className="mail-list-row-preview flex min-w-0 flex-1 items-center gap-2 text-[13px] leading-[18px] text-muted-foreground">
+              <VerificationCodeChip code={verificationCode} />
+              {message.snippet && <span className="min-w-0 truncate">{message.snippet}</span>}
+            </div>
+            {(visibleLabels.length > 0 || hiddenLabelCount > 0) && (
+              <div className="ml-2 flex flex-shrink-0 items-center gap-1">
+                {visibleLabels.map((label) => (
+                  <MailLabelBadge key={label.id} label={label} />
+                ))}
+                {hiddenLabelCount > 0 && (
+                  <span className="text-[11px] text-muted-foreground">
+                    +{uiText("{0}", [hiddenLabelCount])}
+                  </span>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+function MailLabelBadge({ label }: { label: MailLabel }) {
+  useUiLanguage()
+
+  return (
+    <Badge variant="outline" className="shrink-0 gap-1.5 rounded-lg font-normal">
+      <span
+        className="h-2.5 w-2.5 shrink-0 rounded-[2px]"
+        style={{ backgroundColor: labelDotColor(label) }}
+      />
+      {label.name}
+    </Badge>
+  )
+}

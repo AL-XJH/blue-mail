@@ -1,0 +1,351 @@
+package app
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+// externalReadSyncClient 记录批量已读写远端调用，并能返回预设的未读集合。
+// 嵌入 externalIMAPSyncTestClient 复用其它方法；sync_read_state 关闭时
+// 这些调用必须一次都不发生。
+type externalReadSyncClient struct {
+	externalIMAPSyncTestClient
+	reads     []externalReadSyncCall
+	unseen    map[uint32]bool
+	unseenN   int
+	readErr   error
+	unseenErr error
+}
+
+type externalReadSyncCall struct {
+	Folder string
+	UIDs   []uint32
+	Read   bool
+}
+
+func (c *externalReadSyncClient) SetReadMany(_ context.Context, folder string, uids []uint32, read bool) error {
+	if c.readErr != nil {
+		return c.readErr
+	}
+	c.reads = append(c.reads, externalReadSyncCall{Folder: folder, UIDs: append([]uint32(nil), uids...), Read: read})
+	return nil
+}
+
+func (c *externalReadSyncClient) FetchUnseenUIDs(context.Context, string) (map[uint32]bool, error) {
+	c.unseenN++
+	if c.unseenErr != nil {
+		return nil, c.unseenErr
+	}
+	out := map[uint32]bool{}
+	for uid := range c.unseen {
+		out[uid] = true
+	}
+	return out, nil
+}
+
+type externalReadSyncFactory struct {
+	opens  int
+	client *externalReadSyncClient
+}
+
+func (f *externalReadSyncFactory) openExternalIMAPClient(context.Context, externalIMAPAccountRecord) (externalIMAPClient, error) {
+	f.opens++
+	return f.client, nil
+}
+
+func newExternalReadSyncTestApp(t *testing.T) (*App, *httptest.Server, *testClient) {
+	t.Helper()
+	dir := newTestDir(t)
+	a := newTestAppWithConfig(t, Config{
+		Addr:                          ":0",
+		DBPath:                        filepath.Join(dir, "lanqin.db"),
+		DataDir:                       filepath.Join(dir, "data"),
+		MaildirRoot:                   filepath.Join(dir, "mail"),
+		CookieName:                    "lanqin_test",
+		SessionTTLHours:               24,
+		AdminEmail:                    "admin@lanqin.local",
+		AdminPassword:                 "ChangeMe123!",
+		PublicHostname:                "mail.example.test",
+		PublicBaseURL:                 "http://localhost:5173",
+		AllowInsecureHTTP:             true,
+		ExternalIMAPEnabled:           true,
+		ExternalIMAPSecretKey:         "test-secret",
+		ExternalIMAPAllowPrivateHosts: true,
+	})
+	stopTestWorkers(a)
+	ts := httptest.NewServer(a.Router())
+	t.Cleanup(ts.Close)
+	admin := &testClient{t: t, server: ts}
+	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
+		t.Fatalf("login code=%d", code)
+	}
+	return a, ts, admin
+}
+
+// seedExternalReadSyncAccount 建一个本地存储模式的账号 + INBOX 镜像文件夹，
+// 每封邮件写一条映射。返回账号 ID 与镜像文件夹 ID。
+func seedExternalReadSyncAccount(t *testing.T, a *App, mailboxID, userID string, syncRead bool, uids []uint32) (string, string, []string) {
+	t.Helper()
+	ctx := context.Background()
+	now := a.now().UTC().Format(time.RFC3339Nano)
+	accountID := "ximap_read_sync_" + newID("t")
+	if _, err := a.db.Exec(`INSERT INTO external_imap_accounts(id,user_id,mailbox_id,name,host,port,tls_mode,username,password_ciphertext,storage_mode,sync_read_state,enabled,last_status,created_at,updated_at)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, accountID, userID, mailboxID, "Gmail", "imap.example.test", 993, externalIMAPTLS, "remote@example.test", "ciphertext", externalIMAPStorageLocal, boolInt(syncRead), 1, "idle", now, now); err != nil {
+		t.Fatal(err)
+	}
+	folderID, err := a.ensureFolder(ctx, mailboxID, "外部 · Gmail · 收件箱")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.db.Exec(`INSERT INTO external_imap_folder_states(account_id,remote_folder,local_folder_id,uid_validity,last_uid,last_sync_at,created_at,updated_at)
+		VALUES(?,?,?,?,?,?,?,?)`, accountID, "INBOX", folderID, 7, 100, now, now, now); err != nil {
+		t.Fatal(err)
+	}
+	a.saveExternalIMAPFolderSnapshot(ctx, accountID, []externalIMAPRemoteFolder{{Name: "INBOX", Role: "Inbox"}})
+	ids := make([]string, 0, len(uids))
+	for i, uid := range uids {
+		msgID := "<read-sync-" + newID("m") + "@example.test>"
+		id, err := a.insertMessage(ctx, storedMessage{
+			MailboxID:  mailboxID,
+			FolderID:   folderID,
+			MessageUID: newID("uid"),
+			MessageID:  msgID,
+			Subject:    "imported " + string(rune('a'+i)),
+			From:       "sender@example.test",
+			To:         []string{"admin@lanqin.local"},
+			SentAt:     a.now(),
+			ReceivedAt: a.now(),
+			Snippet:    "synthetic",
+			BodyText:   "synthetic",
+			IsRead:     false,
+		}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.db.Exec(`INSERT INTO external_imap_messages(account_id,remote_folder,uid_validity,uid,message_id,local_message_id,is_read,created_at,updated_at)
+			VALUES(?,?,?,?,?,?,?,?,?)`, accountID, "INBOX", 7, uid, msgID, id, 0, now, now); err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, id)
+	}
+	return accountID, folderID, ids
+}
+
+func mappingRead(t *testing.T, a *App, messageID string) int {
+	t.Helper()
+	var read int
+	if err := a.db.QueryRow(`SELECT is_read FROM external_imap_messages WHERE local_message_id=?`, messageID).Scan(&read); err != nil {
+		t.Fatalf("mapping read query %q: %T %+v", messageID, err, err)
+	}
+	return read
+}
+
+func localRead(t *testing.T, a *App, messageID string) int {
+	t.Helper()
+	var read int
+	if err := a.db.QueryRow(`SELECT is_read FROM messages WHERE id=?`, messageID).Scan(&read); err != nil {
+		t.Fatalf("local read query %q: %T %+v", messageID, err, err)
+	}
+	return read
+}
+
+// 本地存储模式下网页标记已读：接口只改本地是旧行为，手机上永远看不到。
+func TestMarkReadSyncsSeenToExternalMailbox(t *testing.T) {
+	a, _, admin := newExternalReadSyncTestApp(t)
+	user, mailbox := defaultAdminUserAndMailbox(t, a)
+	_, _, ids := seedExternalReadSyncAccount(t, a, mailbox.ID, user.ID, true, []uint32{41})
+	factory := &externalReadSyncFactory{client: &externalReadSyncClient{}}
+	a.externalIMAP = factory
+
+	var resp struct {
+		OK   bool `json:"ok"`
+		Read bool `json:"read"`
+	}
+	if code := admin.do("POST", "/api/mail/messages/"+ids[0]+"/mark-read", map[string]bool{"read": true}, &resp); code != http.StatusOK || !resp.Read {
+		t.Fatalf("mark-read code=%d resp=%+v", code, resp)
+	}
+	if factory.opens != 1 {
+		t.Fatalf("mark-read opened %d IMAP connections, want 1", factory.opens)
+	}
+	calls := factory.client.reads
+	if len(calls) != 1 || calls[0].Folder != "INBOX" || len(calls[0].UIDs) != 1 || calls[0].UIDs[0] != 41 || !calls[0].Read {
+		t.Fatalf("remote read calls=%+v, want INBOX uid 41 read=true", calls)
+	}
+	if got := mappingRead(t, a, ids[0]); got != 1 {
+		t.Fatalf("mapping is_read=%d, want 1", got)
+	}
+	if got := localRead(t, a, ids[0]); got != 1 {
+		t.Fatalf("local is_read=%d, want 1", got)
+	}
+
+	// 标回未读同样要推远端，映射一起回到 0。
+	if code := admin.do("POST", "/api/mail/messages/"+ids[0]+"/mark-read", map[string]bool{"read": false}, nil); code != http.StatusOK {
+		t.Fatalf("mark unread code=%d", code)
+	}
+	if len(factory.client.reads) != 2 || factory.client.reads[1].Read {
+		t.Fatalf("remote read calls=%+v, want second call read=false", factory.client.reads)
+	}
+	if got := mappingRead(t, a, ids[0]); got != 0 {
+		t.Fatalf("mapping is_read=%d, want 0 after unread", got)
+	}
+}
+
+// 批量标记已读必须合并成一条连接、一条 STORE；逐封开会超时，用户重试会
+// 让后续操作落到不同的远端状态上。
+func TestBulkReadSyncsSeenWithOneConnection(t *testing.T) {
+	a, _, admin := newExternalReadSyncTestApp(t)
+	user, mailbox := defaultAdminUserAndMailbox(t, a)
+	_, _, ids := seedExternalReadSyncAccount(t, a, mailbox.ID, user.ID, true, []uint32{51, 52, 53})
+	factory := &externalReadSyncFactory{client: &externalReadSyncClient{}}
+	a.externalIMAP = factory
+
+	var resp struct {
+		Updated int      `json:"updated"`
+		Failed  []string `json:"failed"`
+	}
+	code := admin.do("POST", "/api/mail/messages/bulk", map[string]any{"ids": ids, "action": "read"}, &resp)
+	if code != http.StatusOK || resp.Updated != 3 || len(resp.Failed) != 0 {
+		t.Fatalf("bulk read code=%d resp=%+v", code, resp)
+	}
+	if factory.opens != 1 {
+		t.Fatalf("bulk read opened %d IMAP connections, want 1", factory.opens)
+	}
+	if len(factory.client.reads) != 1 || len(factory.client.reads[0].UIDs) != 3 || !factory.client.reads[0].Read {
+		t.Fatalf("remote read calls=%+v, want one call with three UIDs", factory.client.reads)
+	}
+	for _, id := range ids {
+		if got := mappingRead(t, a, id); got != 1 {
+			t.Fatalf("mapping %s is_read=%d, want 1", id, got)
+		}
+	}
+}
+
+// 「全部已读」走的是 markFolderRead（直接改 SQL，不经过 applyMessageRead），
+// 这条路径也要推远端，否则按钮只改了自己这一侧。
+func TestReadAllSyncsSeenToExternalMailbox(t *testing.T) {
+	a, _, admin := newExternalReadSyncTestApp(t)
+	user, mailbox := defaultAdminUserAndMailbox(t, a)
+	_, folderID, ids := seedExternalReadSyncAccount(t, a, mailbox.ID, user.ID, true, []uint32{61, 62})
+	factory := &externalReadSyncFactory{client: &externalReadSyncClient{}}
+	a.externalIMAP = factory
+
+	var folderName string
+	if err := a.db.QueryRow(`SELECT name FROM folders WHERE id=?`, folderID).Scan(&folderName); err != nil {
+		t.Fatal(err)
+	}
+	var resp struct {
+		Updated   int `json:"updated"`
+		Remaining int `json:"remaining"`
+	}
+	if code := admin.do("POST", "/api/mail/read-all", map[string]string{"mailboxId": mailbox.ID, "folder": folderName}, &resp); code != http.StatusOK || resp.Updated != 2 {
+		t.Fatalf("read-all code=%d resp=%+v", code, resp)
+	}
+	if factory.opens != 1 {
+		t.Fatalf("read-all opened %d IMAP connections, want 1", factory.opens)
+	}
+	if len(factory.client.reads) != 1 || len(factory.client.reads[0].UIDs) != 2 {
+		t.Fatalf("remote read calls=%+v, want one call with two UIDs", factory.client.reads)
+	}
+	for _, id := range ids {
+		if got := mappingRead(t, a, id); got != 1 {
+			t.Fatalf("mapping %s is_read=%d, want 1", id, got)
+		}
+	}
+}
+
+// 关掉「同步已读状态」的账号不能被远端写入；本地状态照旧。
+func TestMarkReadSkipsRemoteWhenSyncReadStateDisabled(t *testing.T) {
+	a, _, admin := newExternalReadSyncTestApp(t)
+	user, mailbox := defaultAdminUserAndMailbox(t, a)
+	_, _, ids := seedExternalReadSyncAccount(t, a, mailbox.ID, user.ID, false, []uint32{71})
+	factory := &externalReadSyncFactory{client: &externalReadSyncClient{}}
+	a.externalIMAP = factory
+
+	if code := admin.do("POST", "/api/mail/messages/"+ids[0]+"/mark-read", map[string]bool{"read": true}, nil); code != http.StatusOK {
+		t.Fatalf("mark-read code=%d", code)
+	}
+	if factory.opens != 0 || len(factory.client.reads) != 0 {
+		t.Fatalf("sync disabled but remote touched: opens=%d calls=%+v", factory.opens, factory.client.reads)
+	}
+	if got := localRead(t, a, ids[0]); got != 1 {
+		t.Fatalf("local is_read=%d, want 1", got)
+	}
+}
+
+// 手机/其它客户端读过的邮件，同步要把本地改成已读；本地刚改过的状态先别
+// 覆盖（给推远端留时间），避免「刚点已读又变未读」。
+func TestExternalIMAPSyncAdoptsRemoteReadState(t *testing.T) {
+	a := newTestApp(t)
+	user, mailbox := defaultAdminUserAndMailbox(t, a)
+	accountID, folderID, ids := seedExternalReadSyncAccount(t, a, mailbox.ID, user.ID, true, []uint32{81, 82, 83, 84})
+	ctx := context.Background()
+	old := a.now().Add(-time.Hour).UTC().Format(time.RFC3339Nano)
+	if _, err := a.db.Exec(`UPDATE messages SET updated_at=? WHERE id IN (?,?,?)`, old, ids[0], ids[1], ids[3]); err != nil {
+		t.Fatal(err)
+	}
+	// 82 本地已读，远端未读；83 本地已读、刚改过且远端未读；84 两边都
+	// 已读但映射还是旧值 0（历史网页标记已读没回写映射）。
+	if _, err := a.db.Exec(`UPDATE messages SET is_read=1 WHERE id IN (?,?,?)`, ids[1], ids[2], ids[3]); err != nil {
+		t.Fatal(err)
+	}
+	factory := &externalReadSyncFactory{client: &externalReadSyncClient{unseen: map[uint32]bool{82: true, 83: true}}}
+	client := factory.client
+	account := externalIMAPAccountRecord{ExternalIMAPAccount: ExternalIMAPAccount{
+		ID: accountID, UserID: user.ID, MailboxID: mailbox.ID, Username: "remote@example.test",
+		StorageMode: externalIMAPStorageLocal, SyncReadState: true,
+	}}
+	if _, _, _, err := a.syncExternalIMAPFolder(ctx, account, client, externalIMAPRemoteFolder{Name: "INBOX", UIDValidity: 7}); err != nil {
+		t.Fatalf("sync folder: %v", err)
+	}
+	if client.unseenN != 1 {
+		t.Fatalf("FetchUnseenUIDs calls=%d, want 1", client.unseenN)
+	}
+	// 81：远端已读（不在 unseen）→ 本地变已读，映射同步。
+	if got := localRead(t, a, ids[0]); got != 1 {
+		t.Fatalf("message 81 local is_read=%d, want 1", got)
+	}
+	if got := mappingRead(t, a, ids[0]); got != 1 {
+		t.Fatalf("message 81 mapping is_read=%d, want 1", got)
+	}
+	// 82：远端未读 → 本地变未读。
+	if got := localRead(t, a, ids[1]); got != 0 {
+		t.Fatalf("message 82 local is_read=%d, want 0", got)
+	}
+	if got := mappingRead(t, a, ids[1]); got != 0 {
+		t.Fatalf("message 82 mapping is_read=%d, want 0", got)
+	}
+	// 83：本地刚改过，守卫窗口内不覆盖。
+	if got := localRead(t, a, ids[2]); got != 1 {
+		t.Fatalf("recent local read change was overwritten: is_read=%d, want 1", got)
+	}
+	// 84：本地与远端都已读，映射行要收敛到 1（只改映射，不动本地）。
+	if got := localRead(t, a, ids[3]); got != 1 {
+		t.Fatalf("message 84 local is_read=%d, want 1", got)
+	}
+	if got := mappingRead(t, a, ids[3]); got != 1 {
+		t.Fatalf("message 84 mapping is_read=%d, want 1 after convergence", got)
+	}
+	_ = folderID
+}
+
+// 关掉同步的账号连 SEARCH UNSEEN 都不该发。
+func TestExternalIMAPSyncSkipsReadReconcileWhenDisabled(t *testing.T) {
+	a := newTestApp(t)
+	user, mailbox := defaultAdminUserAndMailbox(t, a)
+	accountID, _, _ := seedExternalReadSyncAccount(t, a, mailbox.ID, user.ID, false, []uint32{91})
+	client := &externalReadSyncClient{unseen: map[uint32]bool{91: true}}
+	account := externalIMAPAccountRecord{ExternalIMAPAccount: ExternalIMAPAccount{
+		ID: accountID, UserID: user.ID, MailboxID: mailbox.ID, Username: "remote@example.test",
+		StorageMode: externalIMAPStorageLocal, SyncReadState: false,
+	}}
+	if _, _, _, err := a.syncExternalIMAPFolder(context.Background(), account, client, externalIMAPRemoteFolder{Name: "INBOX", UIDValidity: 7}); err != nil {
+		t.Fatalf("sync folder: %v", err)
+	}
+	if client.unseenN != 0 {
+		t.Fatalf("FetchUnseenUIDs called %d times with sync disabled", client.unseenN)
+	}
+}

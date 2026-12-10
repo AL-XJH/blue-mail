@@ -1,0 +1,120 @@
+// 验证码识别。
+//
+// 旧实现是「含关键词的那一行里找第一个 4-8 位数字」。遇到营销邮件就完蛋：
+// NVIDIA 的新闻邮件整封正文是一行 2600 字的段落，里面有 "promo code PERPLEXITYRTX"，
+// 也有 "GeForce 8800 GTX"，于是 8800 被当成验证码。
+//
+// 改成「关键词后面一小段窗口内」取值：真验证码永远紧跟在关键词后面
+// （验证码：857149 / code is 638204 / passcode 5521），而营销文里的数字离关键词很远。
+const VERIFICATION_KEYWORD =
+  /(验证码|校验码|动态码|安全码|确认码|一次性(?:代码|密码|验证码|口令)|临时(?:代码|密码|验证码|口令)|登录(?:代码|密码|码)|认证代码|verification\s*code|verify\s*code|single[\s-]?use\s*code|security\s*code|login\s*code|sign[\s-]?in\s*code|authentication\s*code|passcode|one[\s-]?time\s*(?:code|password)|\botp\b|\bcode\b)/gi
+
+// 有些服务把说明写成一句话，验证码放在句末：
+// "Please enter the code to verify your account. 264248"
+// 通用窗口只有 24 字，够不到句末数字；只在明确的
+// enter ... code ... verify/account 结构里放宽窗口，避免营销邮件误判。
+const VERIFICATION_INSTRUCTION =
+  /\b(?:enter|input|type|use|submit)\b[^\n]{0,40}?\bcode\b[^\n]{0,80}?\b(?:verify|verification|confirm|account|login|sign[\s-]?in)\b[^\n]{0,40}?\b(\d{4,8})\b/i
+
+// 「promo code」「coupon code」后面的内容是优惠码，不是验证码
+const PROMO_CODE = /(?:promo(?:tional|tion)?|coupon|discount)\s+code\s*[:：]?\s*$/i
+
+function hasVerificationKeyword(line: string): boolean {
+  VERIFICATION_KEYWORD.lastIndex = 0
+  let keyword: RegExpExecArray | null
+  while ((keyword = VERIFICATION_KEYWORD.exec(line))) {
+    if (!PROMO_CODE.test(line.slice(0, keyword.index + keyword[0].length))) {
+      VERIFICATION_KEYWORD.lastIndex = 0
+      return true
+    }
+  }
+  return false
+}
+
+// 关键词之后最多看这么多个字符
+const VERIFICATION_WINDOW = 24
+
+// 独立成行的验证码：Spaceship 这类模板把码单独放一行、与「临时验证码」那句
+// 隔了上百字符，24 字窗口够不到（实测 e24df7）。关键词之后最多再看 8 行。
+const VERIFICATION_STANDALONE_LINES = 8
+const STANDALONE_CODE = /^[0-9A-Za-z]{4,8}$/
+
+// URL 参数里的数字不算验证码（?code=8800 / /8800.html）。只有紧挨着分隔符、
+// 且确实处在 URL 上下文里时才跳过，避免漏掉 "验证码=857149"、"code-1234"。
+const GLUE_CHARS = "/=-_.%&?"
+
+function gluedToUrl(line: string, index: number): boolean {
+  if (index <= 0 || !GLUE_CHARS.includes(line[index - 1])) return false
+  const tokenPrefix = line.slice(0, index).match(/[^\s<>"'()]+$/)?.[0] ?? ""
+  if (
+    /(?:[a-z][a-z0-9+.-]*:\/\/|www\.|[?&]|%[0-9a-f]{2}|^\/)/i.test(tokenPrefix) ||
+    /^[^\s/]+\.[a-z]{2,}\//i.test(tokenPrefix)
+  ) {
+    return true
+  }
+  return line[index - 1] === "/" && /\.(?:html?|php|aspx?|jsp)(?:[/?#]|$)/i.test(line.slice(index))
+}
+
+function codeInWindow(line: string, start: number): string {
+  const rest = line.slice(start)
+  const numeric = /\b(\d{4,8})\b/g
+  let match: RegExpExecArray | null
+  while ((match = numeric.exec(rest))) {
+    if (Array.from(rest.slice(0, match.index)).length > VERIFICATION_WINDOW) break
+    if (!gluedToUrl(line, start + match.index)) return match[1]
+  }
+  const mixed = /\b(?=[A-Za-z]*\d)([0-9A-Za-z]{5,8})\b/g
+  while ((match = mixed.exec(rest))) {
+    if (Array.from(rest.slice(0, match.index)).length > VERIFICATION_WINDOW) break
+    if (!gluedToUrl(line, start + match.index)) return match[1]
+  }
+  return ""
+}
+
+function standaloneCode(line: string): string {
+  const trimmed = line.trim().replace(/^[*·•\-—|]+|[*·•\-—|]+$/g, "")
+  if (!STANDALONE_CODE.test(trimmed)) return ""
+  const digits = (trimmed.match(/\d/g) || []).length
+  if (digits === 0) return ""
+  const letters = (trimmed.match(/[A-Za-z]/g) || []).length
+  if (letters === 0 && trimmed.length < 5) return ""
+  return trimmed
+}
+
+// 正文优先、主题兜底：主题里常出现日期、期号这类数字，
+// 真正的验证码基本都在正文那句「验证码：xxxx」里。
+export function extractVerificationCode(subject: string, text: string): string {
+  const body = `${text || ""}\n${subject || ""}`.trim()
+  if (!body) return ""
+  let keywordLine = -1
+  const lines = body.split(/\r?\n/)
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index]
+    if (hasVerificationKeyword(line)) keywordLine = index
+    if (!/\d/.test(line)) continue
+    const instruction = line.match(VERIFICATION_INSTRUCTION)
+    if (instruction) {
+      const codeIndex = (instruction.index ?? 0) + instruction[0].length - instruction[1].length
+      if (!gluedToUrl(line, codeIndex) && !PROMO_CODE.test(line.slice(0, codeIndex))) {
+        return instruction[1]
+      }
+    }
+    VERIFICATION_KEYWORD.lastIndex = 0
+    let keyword: RegExpExecArray | null
+    while ((keyword = VERIFICATION_KEYWORD.exec(line))) {
+      if (PROMO_CODE.test(line.slice(0, keyword.index + keyword[0].length))) continue
+      const start = keyword.index + keyword[0].length
+      const code = codeInWindow(line, start)
+      if (code) return code
+    }
+    if (
+      keywordLine >= 0 &&
+      index > keywordLine &&
+      index - keywordLine <= VERIFICATION_STANDALONE_LINES
+    ) {
+      const code = standaloneCode(line)
+      if (code) return code
+    }
+  }
+  return ""
+}

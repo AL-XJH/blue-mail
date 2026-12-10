@@ -1,0 +1,35 @@
+services:
+  lanqin-email:
+    image: ${LANQIN_IMAGE:-ghcr.io/al-xjh/lanqin-email:latest}
+    env_file: .env
+    ports:
+      - "80:80"
+      - "443:443"
+      - "25:25"
+      - "465:465"
+      - "587:587"
+      - "993:993"
+      - "995:995"
+    # 生产环境如需第三方客户端校验证书，请取消下面挂载，并在 .env 配置：
+    # - /etc/letsencrypt:/etc/letsencrypt:ro
+    volumes:
+      - ./data:/data
+      - ./mail:/var/mail/vhosts
+      - ./dkim:/var/lib/rspamd/dkim
+      - ./logos:/app/logos
+    environment:
+      LANQIN_SENDER_LOGO_DIR: /app/logos
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/lanqin-healthcheck"]
+      interval: 10s
+      timeout: 8s
+      retries: 6
+      start_period: 30s
+    restart: unless-stopped
+    # 日志默认无限增长，长期跑会把 / 撑满（mail、rspamd、postfix 都在往 stdout 写）。
+    # 每份 10MB 留 3 份，排障够用，最多占 30MB。
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

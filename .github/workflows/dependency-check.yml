@@ -1,0 +1,38 @@
+name: Dependency Check
+
+on:
+  schedule:
+    - cron: '0 0 * * 1' # 每周一运行
+  workflow_dispatch:
+
+jobs:
+  check-dependencies:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: apps/api/go.mod
+
+      - name: Check Go vulnerabilities
+        run: |
+          cd apps/api
+          go install golang.org/x/vuln/cmd/govulncheck@latest
+          govulncheck ./...
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+
+      - name: Install pnpm
+        run: npm install --global pnpm@12.23.0
+
+      - name: Check npm vulnerabilities
+        run: |
+          cd apps/web
+          pnpm install
+          pnpm audit --audit-level moderate
