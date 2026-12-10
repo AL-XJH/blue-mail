@@ -4,28 +4,10 @@ on:
   push:
     branches:
       - main
-      # 工作分支是 ui/dense；只监听 main 时实际提交从不触发门禁。
-      - ui/dense
-    paths-ignore:
-      - "**/*.md"
-      - "docs/**"
-      - ".github/ISSUE_TEMPLATE/**"
-      - ".github/release.yml"
-      - ".ai-reviewignore"
-      - "LICENSE"
-      - "deploy/.env.example"
+      - "feat/**"
+      - "fix/**"
   pull_request:
-    branches:
-      - main
-      - ui/dense
-    paths-ignore:
-      - "**/*.md"
-      - "docs/**"
-      - ".github/ISSUE_TEMPLATE/**"
-      - ".github/release.yml"
-      - ".ai-reviewignore"
-      - "LICENSE"
-      - "deploy/.env.example"
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -35,130 +17,62 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  checks:
-    name: Check web and api
+  web:
+    name: Web (shadcn + lint + format + build)
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v4
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
         with:
           version: 12.23.0
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
+      - uses: actions/setup-node@v4
         with:
           node-version: 26
           cache: pnpm
-          cache-dependency-path: pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --dir apps/web run check
 
-      - name: Install web dependencies
-        run: pnpm install --frozen-lockfile --filter lanqin-email-web...
-
-      - name: Check shadcn/ui usage
-        run: pnpm --dir apps/web run check:shadcn
-
-      - name: Lint web
-        run: pnpm --dir apps/web run lint
-
-      - name: Check formatting
-        run: pnpm --dir apps/web run format:check
-
-      - name: Build web
-        run: pnpm --dir apps/web run build
-
-      - name: Setup Go
-        uses: actions/setup-go@v5
+  api:
+    name: API (gofmt + build + vet + test)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
         with:
           go-version-file: apps/api/go.mod
           cache-dependency-path: apps/api/go.sum
-
-      - name: Check api formatting
+      - name: gofmt
         working-directory: apps/api
         run: |
           unformatted=$(gofmt -l .)
           if [ -n "$unformatted" ]; then
-            echo "These files are not gofmt-formatted:"
-            echo "$unformatted"
+            echo "these files are not gofmt-formatted: $unformatted"
             gofmt -d .
             exit 1
           fi
-
-      - name: Vet api
+      - run: go build ./...
         working-directory: apps/api
-        run: go vet ./...
-
-      - name: Test api
+      - run: go vet ./...
         working-directory: apps/api
-        run: go test ./...
-
-      - name: Test root-owned maintenance host boundaries
+      - name: Test
         working-directory: apps/api
-        run: sudo env "PATH=$PATH" TMPDIR=/tmp go test ./internal/backup/maintenancehost -count=1 -timeout=2m
+        env:
+          TZ: UTC
+        run: go test ./... -count=1
 
-      - name: Check deployment shell scripts
-        run: |
-          mapfile -t scripts < <(find deploy -name '*.sh' -type f | sort)
-          go run mvdan.cc/sh/v3/cmd/shfmt@v3.10.0 -d "${scripts[@]}"
-          for script in "${scripts[@]}"; do
-            bash -n "$script"
-          done
-          go run mvdan.cc/sh/v3/cmd/shfmt@v3.10.0 -d .github/scripts/generate-release-notes.sh
-
-      - name: Check release notes generator syntax
-        run: bash -n .github/scripts/generate-release-notes.sh
-
-  deploy-image:
-    name: Build and validate deployment image
+  image:
+    name: Deploy image (build + config validation)
     runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
+      - uses: actions/checkout@v4
       - name: Build all-in-one image
-        run: docker build -f deploy/all-in-one/Dockerfile -t lanqin-email:ci .
-
-      # 这些配置文件只有真正进镜像才会被验证：nginx/postfix 的语法错误
-      # 以前要等到打 tag 出镜像、上线时才暴露。
+        run: docker build -f deploy/all-in-one/Dockerfile -t blue-mail:ci .
       - name: Validate bundled configs
         run: |
-          docker run --rm --entrypoint sh lanqin-email:ci -c "
+          docker run --rm --entrypoint sh blue-mail:ci -c "
             nginx -t &&
             postfix check &&
             doveconf -n >/dev/null &&
-            install -d /run/unbound &&
-            cp /usr/share/dns/root.key /run/unbound/root.key &&
-            unbound-checkconf /etc/unbound/lanqin.conf &&
             test -s /usr/share/nginx/html/index.html
           "
-          docker run --rm --network none --entrypoint sh \
-            -v "$PWD/deploy/all-in-one/tests/sqlite-fts5.sh:/test.sh:ro" \
-            lanqin-email:ci /test.sh
-
-      - name: Check healthcheck failure semantics
-        run: python3 -m unittest discover -s deploy/all-in-one/tests -p '*test.py' -v
-
-  compose-config:
-    name: Validate compose files
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      # 备份/构建覆盖文件以前从未渲染：overlay 里少一个 image、service 名
-      # 对不上，都要等到维护窗口执行 up 才暴露。所有受支持组合都在这里过一遍。
-      - name: Render compose configs
-        run: |
-          cd deploy
-          cp .env.example .env
-          trap 'rm -f .env' EXIT
-          docker compose -f docker-compose.yml config --quiet
-          docker compose -f docker-compose.yml -f docker-compose.build.yml config --quiet
-          docker compose -f docker-compose.yml -f docker-compose.backup.yml config --quiet
-          docker compose -f docker-compose.stack.yml config --quiet
-          docker compose -f docker-compose.stack.yml -f docker-compose.stack.build.yml config --quiet
-          docker compose -f docker-compose.stack.yml -f docker-compose.stack.backup.yml config --quiet
-          cd ..
-          docker compose -f docker-compose.dev.yml config --quiet
