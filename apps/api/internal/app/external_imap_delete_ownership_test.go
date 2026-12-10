@@ -16,11 +16,11 @@ func TestDeleteExternalIMAPAccountRejectsOtherOwnerWithoutTouchingData(t *testin
 	dir := newTestDir(t)
 	a := newTestAppWithConfig(t, Config{
 		Addr:                ":0",
-		DBPath:              filepath.Join(dir, "lanqin.db"),
+		DBPath:              filepath.Join(dir, "blue-mail.db"),
 		DataDir:             filepath.Join(dir, "data"),
-		CookieName:          "lanqin_test",
+		CookieName:          "blue_mail_test",
 		SessionTTLHours:     24,
-		AdminEmail:          "admin@lanqin.local",
+		AdminEmail:          "admin@blue-mail.local",
 		AdminPassword:       "ChangeMe123!",
 		PublicHostname:      "mail.example.test",
 		PublicBaseURL:       "http://localhost:5173",
@@ -30,7 +30,7 @@ func TestDeleteExternalIMAPAccountRejectsOtherOwnerWithoutTouchingData(t *testin
 	ts := httptest.NewServer(a.Router())
 	defer ts.Close()
 	adminClient := &testClient{t: t, server: ts}
-	if code := adminClient.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
+	if code := adminClient.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
 		t.Fatalf("login code=%d", code)
 	}
 	adminUser, adminMailbox := defaultAdminUserAndMailbox(t, a)
@@ -47,12 +47,12 @@ func TestDeleteExternalIMAPAccountRejectsOtherOwnerWithoutTouchingData(t *testin
 	}
 	otherUserID := newID("usr")
 	if _, err := a.db.Exec(`INSERT INTO users(id,email,display_name,role,password_hash,disabled,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)`,
-		otherUserID, "other@lanqin.local", "Other", "user", passwordHash, 0, nowText, nowText); err != nil {
+		otherUserID, "other@blue-mail.local", "Other", "user", passwordHash, 0, nowText, nowText); err != nil {
 		t.Fatal(err)
 	}
 	otherMailboxID := newID("mbx")
 	if _, err := a.db.Exec(`INSERT INTO mailboxes(id,user_id,domain_id,local_part,address,display_name,password_hash,quota_mb,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
-		otherMailboxID, otherUserID, domainID, "other", "other@lanqin.local", "Other", passwordHash, 1024, "active", nowText, nowText); err != nil {
+		otherMailboxID, otherUserID, domainID, "other", "other@blue-mail.local", "Other", passwordHash, 1024, "active", nowText, nowText); err != nil {
 		t.Fatal(err)
 	}
 	accountID := "ximap_other_owner"
@@ -71,7 +71,7 @@ func TestDeleteExternalIMAPAccountRejectsOtherOwnerWithoutTouchingData(t *testin
 	messageID, err := a.insertMessage(ctx, storedMessage{
 		MailboxID: otherMailboxID, FolderID: folderID, MessageUID: newID("uid"),
 		MessageID: "<other-owner@example.test>", Subject: "other owner's mail",
-		From: "sender@example.test", To: []string{"other@lanqin.local"},
+		From: "sender@example.test", To: []string{"other@blue-mail.local"},
 		SentAt: now, ReceivedAt: now, BodyText: "body", Snippet: "body",
 	}, nil)
 	if err != nil {

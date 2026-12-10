@@ -85,12 +85,12 @@ func TestCancelScheduledSendsScopedToDraftOwner(t *testing.T) {
 	}
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	if _, err := a.db.ExecContext(ctx, `INSERT INTO users(id,email,display_name,role,password_hash,disabled,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)`,
-		"usr_other", "other@lanqin.local", "Other", "user", "x", 0, now, now); err != nil {
+		"usr_other", "other@blue-mail.local", "Other", "user", "x", 0, now, now); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := a.db.ExecContext(ctx, `INSERT INTO messages(id,mailbox_id,folder_id,recipient_addr,message_uid,message_id,subject,from_addr,from_name,to_addrs,cc_addrs,bcc_addrs,sent_at,received_at,snippet,body_text,body_html,is_read,is_starred,has_attachments,size_bytes,created_at,updated_at)
 		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-		"msg_draft", mailboxID, folderID, "", "uid-draft", "<draft@example.test>", "draft", "admin@lanqin.local", "", "[]", "[]", "[]", now, now, "", "", "", 0, 0, 0, 0, now, now); err != nil {
+		"msg_draft", mailboxID, folderID, "", "uid-draft", "<draft@example.test>", "draft", "admin@blue-mail.local", "", "[]", "[]", "[]", now, now, "", "", "", 0, 0, 0, 0, now, now); err != nil {
 		t.Fatal(err)
 	}
 	insertScheduled := func(id, userID, draft any) {
@@ -134,7 +134,7 @@ func TestUpdateUserWithoutRoleKeepsAdministrator(t *testing.T) {
 		ID string `json:"id"`
 	}
 	if code := admin.do("POST", "/api/admin/users", map[string]any{
-		"email": "second-admin@lanqin.local", "displayName": "Second Admin", "password": "Password123!", "role": "admin",
+		"email": "second-admin@blue-mail.local", "displayName": "Second Admin", "password": "Password123!", "role": "admin",
 	}, &created); code != http.StatusCreated && code != http.StatusOK {
 		t.Fatalf("create second admin=%d", code)
 	}

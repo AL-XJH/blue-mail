@@ -112,7 +112,7 @@ func TestResumeRejectsChangedSourceAndCredentialsBeforeNetwork(t *testing.T) {
 			defer store.Close()
 			d := s3Destination("resume")
 			c := Credentials{AccessKeyID: "synthetic-credential", SecretAccessKey: "synthetic-credential"}
-			state := Checkpoint{Version: 1, Type: "s3", SHA256: receipt, Bytes: int64(len(data)), Name: "lanqin-0123456789abcdef0123456789abcdef.age", Phase: "prepared", Binding: transferBinding(d, c)}
+			state := Checkpoint{Version: 1, Type: "s3", SHA256: receipt, Bytes: int64(len(data)), Name: "blue-mail-0123456789abcdef0123456789abcdef.age", Phase: "prepared", Binding: transferBinding(d, c)}
 			switch scenario {
 			case "source":
 				state.SHA256 = hex.EncodeToString(make([]byte, 32))
@@ -149,12 +149,12 @@ func TestDriveOwnedPlaceholderIsNotMistakenForCompletedOrConflictingFile(t *test
 		t.Fatal(err)
 	}
 	defer func() { a.file.Close(); os.Remove(a.file.Name()) }()
-	state := &Checkpoint{Phase: "completing", FileID: "saved-file", Name: "lanqin-0123456789abcdef0123456789abcdef.age", Session: driveUploadEndpoint + "?upload_id=synthetic-session"}
+	state := &Checkpoint{Phase: "completing", FileID: "saved-file", Name: "blue-mail-0123456789abcdef0123456789abcdef.age", Session: driveUploadEndpoint + "?upload_id=synthetic-session"}
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Query().Get("alt") == "media" {
 			t.Error("placeholder caused unverified media read")
 		}
-		json.NewEncoder(w).Encode(map[string]any{"id": state.FileID, "size": "0", "parents": []string{"folder_resume"}, "appProperties": map[string]string{"lanqinSHA256": receipt, "lanqinDestination": "resume", "lanqinTransfer": state.Name}})
+		json.NewEncoder(w).Encode(map[string]any{"id": state.FileID, "size": "0", "parents": []string{"folder_resume"}, "appProperties": map[string]string{"blueMailSHA256": receipt, "blueMailDestination": "resume", "blueMailTransfer": state.Name}})
 	}))
 	defer server.Close()
 	d := &driveUploader{client: testClient(t, server), folder: "folder_resume", destination: "resume", token: "synthetic-token"}

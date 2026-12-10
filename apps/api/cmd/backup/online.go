@@ -13,9 +13,9 @@ import (
 	"regexp"
 	"strings"
 
+	"blue-mail-api/internal/app"
+	"blue-mail-api/internal/backup"
 	"filippo.io/age"
-	"lanqin-email-api/internal/app"
-	"lanqin-email-api/internal/backup"
 )
 
 // runCreateOnline invokes only the read-only collectors. In particular, it must

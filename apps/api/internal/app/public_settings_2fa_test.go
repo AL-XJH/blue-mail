@@ -27,7 +27,7 @@ func TestPublicSettingsReportsTwoFactorSwitch(t *testing.T) {
 	}
 
 	var login map[string]any
-	if code := client.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
+	if code := client.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
 		t.Fatalf("login=%d", code)
 	}
 	var body map[string]any

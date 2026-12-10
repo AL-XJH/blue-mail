@@ -6,7 +6,7 @@ import (
 	"os"
 	"strings"
 
-	"lanqin-email-api/internal/backup/storage"
+	"blue-mail-api/internal/backup/storage"
 )
 
 // Only an explicit operator flag selects an environment variable. Destination

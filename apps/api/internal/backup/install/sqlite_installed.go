@@ -8,7 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"lanqin-email-api/internal/backup"
+	"blue-mail-api/internal/backup"
 )
 
 // VerifySQLiteInstalled is an offline, read-only post-switch check. The caller
@@ -36,7 +36,7 @@ func verifySQLiteCurrent(ctx context.Context, journal string, targets Targets, p
 	if _, err := VerifyPlanTransaction(ctx, journal, targets, planSHA256); err != nil {
 		return err
 	}
-	database := filepath.Join(targets.Data, "lanqin.db")
+	database := filepath.Join(targets.Data, "blue-mail.db")
 	before, err := pinnedInfo(database, false)
 	if err != nil || !before.Mode().IsRegular() {
 		return ErrSwitchUnsafe

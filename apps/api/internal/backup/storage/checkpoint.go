@@ -84,7 +84,7 @@ func loadTransfer(ctx context.Context, store CheckpointStore, d Destination, bin
 		if _, err := rand.Read(nonce[:]); err != nil {
 			return nil, &uploadError{code: "random_source_failed"}
 		}
-		state = &Checkpoint{Version: 1, Type: d.Type, Binding: binding, SHA256: a.sha256, Bytes: a.size, Name: "lanqin-" + hex.EncodeToString(nonce[:]) + ".age", Phase: "prepared"}
+		state = &Checkpoint{Version: 1, Type: d.Type, Binding: binding, SHA256: a.sha256, Bytes: a.size, Name: "blue-mail-" + hex.EncodeToString(nonce[:]) + ".age", Phase: "prepared"}
 		if err := saveTransfer(ctx, store, d.ID, *state); err != nil {
 			return nil, err
 		}

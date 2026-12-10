@@ -19,7 +19,7 @@ func TestSQLiteGroupAccessLinuxRejectsLinksAndRuntimeModeDrift(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			db := filepath.Join(f.targets.Data, "lanqin.db")
+			db := filepath.Join(f.targets.Data, "blue-mail.db")
 			wal := db + "-wal"
 			shm := db + "-shm"
 			for _, name := range []string{wal, shm} {
@@ -87,7 +87,7 @@ func TestSQLiteGroupAccessLinuxDoesNotAlterSourceOldOrUnrelatedModes(t *testing.
 	if err := os.Chmod(old, 0o640); err != nil {
 		t.Fatal(err)
 	}
-	sourceDB := filepath.Join(f.source, "data/lanqin.db")
+	sourceDB := filepath.Join(f.source, "data/blue-mail.db")
 	sourceBefore, _ := os.Stat(sourceDB)
 	info, err := applyWithOps(t.Context(), f.source, f.targets, f.owners, f.journal, true, f.ops, Access{true})
 	if err != nil {
@@ -125,7 +125,7 @@ func TestSQLiteGroupAccessLinuxDoesNotAlterSourceOldOrUnrelatedModes(t *testing.
 
 func TestSQLiteGroupAccessLinuxRejectsPreparedDatabaseHardlink(t *testing.T) {
 	f := sqliteAccessFixture(t)
-	if err := os.Link(filepath.Join(f.source, "data/lanqin.db"), filepath.Join(f.source, "data/copy.db")); err != nil {
+	if err := os.Link(filepath.Join(f.source, "data/blue-mail.db"), filepath.Join(f.source, "data/copy.db")); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := applyWithOps(t.Context(), f.source, f.targets, f.owners, f.journal, true, f.ops, Access{true}); err == nil {

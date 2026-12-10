@@ -8,7 +8,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"lanqin-email-api/internal/backup/online"
+	"blue-mail-api/internal/backup/online"
 )
 
 // ErrUnsafeRestore marks restore staging whose references cannot be safely

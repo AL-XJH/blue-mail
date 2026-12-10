@@ -1,20 +1,20 @@
 services:
   api:
-    image: ${LANQIN_API_IMAGE:-ghcr.io/lanqin996/lanqin-email-api:latest}
+    image: ${BLUE_MAIL_API_IMAGE:-ghcr.io/blue-mail996/blue-mail-api:latest}
     env_file: .env
     environment:
-      LANQIN_SMTP_HOST: ${LANQIN_STACK_SMTP_HOST:-postfix}
-      LANQIN_SMTP_PORT: ${LANQIN_STACK_SMTP_PORT:-25}
-      LANQIN_SUBMISSION_ADDR: ${LANQIN_SUBMISSION_ADDR:-}
-      LANQIN_SUBMISSION_TLS_ADDR: ${LANQIN_SUBMISSION_TLS_ADDR:-}
+      BLUE_MAIL_SMTP_HOST: ${BLUE_MAIL_STACK_SMTP_HOST:-postfix}
+      BLUE_MAIL_SMTP_PORT: ${BLUE_MAIL_STACK_SMTP_PORT:-25}
+      BLUE_MAIL_SUBMISSION_ADDR: ${BLUE_MAIL_SUBMISSION_ADDR:-}
+      BLUE_MAIL_SUBMISSION_TLS_ADDR: ${BLUE_MAIL_SUBMISSION_TLS_ADDR:-}
     volumes:
       - ./data:/data
       # 不能只读：API 要写已发送副本、草稿、移动/删除邮件。
       - ./mail:/var/mail/vhosts
       # 生产环境如需第三方客户端校验证书，请取消下面挂载的注释，并在 .env 配置：
-      # LANQIN_TLS_CERT_FILE=/certs/fullchain.pem
-      # LANQIN_TLS_KEY_FILE=/certs/privkey.pem
-      # - /etc/letsencrypt/live/${LANQIN_PUBLIC_HOSTNAME}:/certs:ro
+      # BLUE_MAIL_TLS_CERT_FILE=/certs/fullchain.pem
+      # BLUE_MAIL_TLS_KEY_FILE=/certs/privkey.pem
+      # - /etc/letsencrypt/live/${BLUE_MAIL_PUBLIC_HOSTNAME}:/certs:ro
     ports:
       - "465:465"
       - "587:587"
@@ -34,7 +34,7 @@ services:
     restart: unless-stopped
 
   web:
-    image: ${LANQIN_WEB_IMAGE:-ghcr.io/lanqin996/lanqin-email-web:latest}
+    image: ${BLUE_MAIL_WEB_IMAGE:-ghcr.io/blue-mail996/blue-mail-web:latest}
     healthcheck:
       test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1/"]
       interval: 10s
@@ -65,7 +65,7 @@ services:
     restart: unless-stopped
 
   postfix:
-    image: ${LANQIN_POSTFIX_IMAGE:-ghcr.io/lanqin996/lanqin-email-postfix:latest}
+    image: ${BLUE_MAIL_POSTFIX_IMAGE:-ghcr.io/blue-mail996/blue-mail-postfix:latest}
     env_file: .env
     volumes:
       - ./data:/data
@@ -88,18 +88,18 @@ services:
     restart: unless-stopped
 
   dovecot:
-    image: ${LANQIN_DOVECOT_IMAGE:-ghcr.io/lanqin996/lanqin-email-dovecot:latest}
+    image: ${BLUE_MAIL_DOVECOT_IMAGE:-ghcr.io/blue-mail996/blue-mail-dovecot:latest}
     env_file: .env
     environment:
       # The API is a separate service here, so the default 127.0.0.1 would resolve to
       # this container and the IMAP/POP3 rate limits would never be enforced.
-      LANQIN_AUTH_POLICY_URL: http://api:8080/auth-policy
+      BLUE_MAIL_AUTH_POLICY_URL: http://api:8080/auth-policy
     volumes:
       - ./data:/data
       - ./mail:/var/mail/vhosts
       # 生产环境如需第三方客户端校验证书，请取消下面挂载，并在 .env 配置：
-      # LANQIN_TLS_CERT_FILE=/etc/letsencrypt/live/mail.example.com/fullchain.pem
-      # LANQIN_TLS_KEY_FILE=/etc/letsencrypt/live/mail.example.com/privkey.pem
+      # BLUE_MAIL_TLS_CERT_FILE=/etc/letsencrypt/live/mail.example.com/fullchain.pem
+      # BLUE_MAIL_TLS_KEY_FILE=/etc/letsencrypt/live/mail.example.com/privkey.pem
       # - /etc/letsencrypt:/etc/letsencrypt:ro
     ports:
       - "993:993"
@@ -113,12 +113,12 @@ services:
     restart: unless-stopped
 
   rspamd:
-    image: ${LANQIN_RSPAMD_IMAGE:-ghcr.io/lanqin996/lanqin-email-rspamd:latest}
+    image: ${BLUE_MAIL_RSPAMD_IMAGE:-ghcr.io/blue-mail996/blue-mail-rspamd:latest}
     environment:
       # .env 里的 127.0.0.1 在 rspamd 容器里指向它自己；split 部署必须显式指到服务名。
-      LANQIN_REDIS_ADDR: redis:6379
-      LANQIN_RSPAMD_DNS: ${LANQIN_STACK_RSPAMD_DNS:-127.0.0.11:53}
-      LANQIN_DB_PATH: /data/lanqin.db
+      BLUE_MAIL_REDIS_ADDR: redis:6379
+      BLUE_MAIL_RSPAMD_DNS: ${BLUE_MAIL_STACK_RSPAMD_DNS:-127.0.0.11:53}
+      BLUE_MAIL_DB_PATH: /data/blue-mail.db
     depends_on:
       redis:
         condition: service_healthy
@@ -140,7 +140,7 @@ services:
   # 没有它 rspamd 会在启动日志里刷 cannot init redis backend，然后静默降级。
   # 不映射端口，只在 compose 网络内给 rspamd 用。
   redis:
-    image: ${LANQIN_REDIS_IMAGE:-redis:8-alpine}
+    image: ${BLUE_MAIL_REDIS_IMAGE:-redis:8-alpine}
     # appendonly 落盘：不然重建容器时 Bayes 攒的学习样本全丢，又得从 200 封重新数
     command: ["redis-server", "--appendonly", "yes", "--save", ""]
     volumes:

@@ -222,7 +222,7 @@ func uploadDestination(ctx context.Context, d Destination, data *artifact, opts 
 			result.ErrorCode = "random_source_failed"
 			return result
 		}
-		key := "lanqin-" + hex.EncodeToString(nonce[:]) + ".age"
+		key := "blue-mail-" + hex.EncodeToString(nonce[:]) + ".age"
 		attemptCtx, cancel := context.WithTimeout(ctx, opts.AttemptTimeout)
 		result.Attempts = attempt
 		completedObject := ""
@@ -351,7 +351,7 @@ func stageFile(ctx context.Context, in *os.File, expected string, opts Options) 
 	if err != nil || !opened.Mode().IsRegular() || opened.Size() > opts.MaxBytes {
 		return nil, errors.New("invalid artifact handle or size limit")
 	}
-	file, err := os.CreateTemp(opts.SpoolDir, ".lanqin-upload-*")
+	file, err := os.CreateTemp(opts.SpoolDir, ".blue-mail-upload-*")
 	if err != nil {
 		return nil, errors.New("cannot create private ciphertext spool")
 	}

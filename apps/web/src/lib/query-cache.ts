@@ -8,7 +8,7 @@ import { dehydrate, hydrate, type QueryClient } from "@tanstack/react-query"
 // 只能用 sessionStorage：快照里有文件夹、标签和邮件列表（含主题与摘要），
 // 都是账号数据。写进 localStorage 会跨浏览器会话长期留存，崩溃或硬关页面时
 // 来不及清理，同一浏览器的下一位使用者打开 devtools 就能读到上一个账号的邮箱。
-const QUERY_CACHE_KEY = "lanqin:query-cache"
+const QUERY_CACHE_KEY = "blue-mail:query-cache"
 const MAX_AGE_MS = 24 * 60 * 60 * 1000
 
 // 邮件正文查询的 key 前缀。查询定义与持久化过滤共用这份清单，

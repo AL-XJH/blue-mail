@@ -22,7 +22,7 @@ import (
 	"unicode/utf8"
 )
 
-const Filename = "data/lanqin-native.jsonl"
+const Filename = "data/blue-mail-native.jsonl"
 
 var ErrInvalid = errors.New("native database snapshot is invalid, incomplete, unsupported or exceeds limits")
 var identifier = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)

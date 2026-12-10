@@ -964,7 +964,7 @@ export function ProfilePage() {
       >
         <AccountHeader
           collapsed={sidebarCollapsed}
-          name={user.displayName || selectedMailbox?.address || "LanQin"}
+          name={user.displayName || selectedMailbox?.address || "BlueMail"}
           email={user.email || selectedMailbox?.address}
           avatarUrl={user.avatarUrl}
           darkMode={darkMode}
@@ -6207,7 +6207,7 @@ function StatsSection({
     }
   }
   return (
-    <div className="space-y-4" data-lanqin-i18n-ignore>
+    <div className="space-y-4" data-blue-mail-i18n-ignore>
       <div className="flex items-center gap-2">
         <Select
           value={mailbox?.id || ""}
@@ -6220,7 +6220,7 @@ function StatsSection({
           >
             <SelectValue placeholder={uiText("未选择邮箱")} />
           </SelectTrigger>
-          <SelectContent data-lanqin-i18n-ignore>
+          <SelectContent data-blue-mail-i18n-ignore>
             {mailboxes.map((item) => (
               <SelectItem key={item.id} value={item.id}>
                 {item.address}

@@ -18,7 +18,7 @@ import (
 	"time"
 	"unicode"
 
-	"lanqin-email-api/internal/backup/maintenance"
+	"blue-mail-api/internal/backup/maintenance"
 )
 
 var (

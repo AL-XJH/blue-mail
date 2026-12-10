@@ -9,8 +9,8 @@ import (
 	"os"
 	"strings"
 
-	"lanqin-email-api/internal/app"
-	"lanqin-email-api/internal/backup"
+	"blue-mail-api/internal/app"
+	"blue-mail-api/internal/backup"
 )
 
 func runImportNative(ctx context.Context, args []string, stdout, stderr io.Writer) error {
@@ -53,9 +53,9 @@ func runImportNative(ctx context.Context, args []string, stdout, stderr io.Write
 		if !ok || stateDSN == "" || len(stateDSN) > 16384 || stateDSN == value {
 			return errors.New("native Web task DSN unavailable or not separate from the empty target")
 		}
-		masterKey, ok := os.LookupEnv("LANQIN_BACKUP_SECRET_KEY")
+		masterKey, ok := os.LookupEnv("BLUE_MAIL_BACKUP_SECRET_KEY")
 		if !ok || masterKey == "" || len(masterKey) > 4096 {
-			return errors.New("native Web import requires the LANQIN_BACKUP_SECRET_KEY environment variable")
+			return errors.New("native Web import requires the BLUE_MAIL_BACKUP_SECRET_KEY environment variable")
 		}
 		result, err := app.ImportWebNativeBackupAt(ctx, app.Config{DBDriver: *driver, DBDSN: value}, stateDSN, *webRoot, *webRecordedRoot, masterKey, *webJob, *workspace, limits)
 		return writeNativeImportReceipt(stdout, result, err)

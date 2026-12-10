@@ -14,7 +14,7 @@ func TestComposeNativeHelperRejectsBuildDefinitionsBeforeStoppingWriters(t *test
 			fake.setDeployment("postgres", composeDatabaseIdentity{"database", "5432", "old", "old", "synthetic-old-secret"})
 			api := "api"
 			if mode == "all-in-one" {
-				api = "lanqin-email"
+				api = "blue-mail"
 			}
 			service := fake.deployment.Services[api]
 			service.Build = json.RawMessage(`{"context":"/unselected/build-context"}`)

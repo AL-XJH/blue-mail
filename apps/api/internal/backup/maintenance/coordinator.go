@@ -10,7 +10,7 @@ import (
 	"path/filepath"
 	"time"
 
-	"lanqin-email-api/internal/backup/install"
+	"blue-mail-api/internal/backup/install"
 )
 
 type Controller interface {
@@ -463,7 +463,7 @@ func lockProject(cfg Config) (func(), error) {
 		return nil, ErrConfig
 	}
 	defer root.Close()
-	const name = ".lanqin-maintenance.lock"
+	const name = ".blue-mail-maintenance.lock"
 	file, err := root.OpenFile(name, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, fmt.Errorf("%w: cannot open project maintenance lock: %w", ErrState, err)

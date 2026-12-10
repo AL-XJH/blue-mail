@@ -19,7 +19,7 @@ func setupQuotaTest(t *testing.T) (*App, *testClient, *testClient, AdminUser, Do
 	admin := &testClient{t: t, server: ts}
 
 	var login map[string]any
-	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
+	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
 		t.Fatalf("admin login code=%d", code)
 	}
 	domain := createTestDomain(t, admin, "quota.test")

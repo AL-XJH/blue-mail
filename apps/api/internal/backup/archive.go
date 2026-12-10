@@ -22,13 +22,13 @@ import (
 	"time"
 	"unicode"
 
+	"blue-mail-api/internal/backup/nativedb"
 	"filippo.io/age"
-	"lanqin-email-api/internal/backup/nativedb"
 	_ "modernc.org/sqlite"
 )
 
 const (
-	manifestName         = "lanqin-backup.json"
+	manifestName         = "blue-mail-backup.json"
 	onlineMarkerName     = "data/" + RestoreOnlineReportName
 	maxOnlineMarkerBytes = 64 << 20
 )
@@ -105,17 +105,17 @@ func checkSnapshot(ctx context.Context, root *os.Root) ([sha256.Size]byte, error
 		}
 	}
 	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
-		if _, err := root.Lstat("data/lanqin.db" + suffix); !errors.Is(err, fs.ErrNotExist) {
+		if _, err := root.Lstat("data/blue-mail.db" + suffix); !errors.Is(err, fs.ErrNotExist) {
 			return digest, errors.New("snapshot database must be closed and checkpointed without sidecar files")
 		}
 	}
-	info, err := root.Lstat("data/lanqin.db")
+	info, err := root.Lstat("data/blue-mail.db")
 	if err != nil || !info.Mode().IsRegular() {
-		return digest, errors.New("snapshot requires a regular SQLite data/lanqin.db")
+		return digest, errors.New("snapshot requires a regular SQLite data/blue-mail.db")
 	}
 	// Pin the file inside the snapshot root and bind its identity before the
 	// path is handed to the driver, which cannot open through *os.Root.
-	databaseFile, err := root.Open("data/lanqin.db")
+	databaseFile, err := root.Open("data/blue-mail.db")
 	if err != nil {
 		return digest, errors.New("cannot open snapshot database")
 	}
@@ -126,7 +126,7 @@ func checkSnapshot(ctx context.Context, root *os.Root) ([sha256.Size]byte, error
 	}
 	// Read-only immutable mode is appropriate only for a prepared closed copy.
 	// Its use here is NOT evidence that the operator stopped the original writers.
-	databasePath, err := filepath.Abs(filepath.Join(root.Name(), "data", "lanqin.db"))
+	databasePath, err := filepath.Abs(filepath.Join(root.Name(), "data", "blue-mail.db"))
 	if err != nil {
 		return digest, errors.New("cannot resolve snapshot database")
 	}
@@ -159,7 +159,7 @@ func checkSnapshot(ctx context.Context, root *os.Root) ([sha256.Size]byte, error
 	if result != "ok" {
 		return digest, errors.New("snapshot database failed integrity check")
 	}
-	current, err := root.Lstat("data/lanqin.db")
+	current, err := root.Lstat("data/blue-mail.db")
 	if err != nil || !current.Mode().IsRegular() || !os.SameFile(opened, current) || current.Size() != opened.Size() {
 		return digest, errors.New("snapshot database changed during inspection")
 	}
@@ -179,7 +179,7 @@ func checkSnapshot(ctx context.Context, root *os.Root) ([sha256.Size]byte, error
 	if err != nil || final.Size() != opened.Size() || !final.ModTime().Equal(opened.ModTime()) {
 		return digest, errors.New("snapshot database changed during inspection")
 	}
-	current, err = root.Lstat("data/lanqin.db")
+	current, err = root.Lstat("data/blue-mail.db")
 	if err != nil || !current.Mode().IsRegular() || !os.SameFile(opened, current) || current.Size() != opened.Size() {
 		return digest, errors.New("snapshot database changed during inspection")
 	}
@@ -202,7 +202,7 @@ func checkSnapshotForDriver(ctx context.Context, root *os.Root, driver string, l
 			return digest, invalid
 		}
 	}
-	if _, err := root.Lstat("data/lanqin.db"); !errors.Is(err, os.ErrNotExist) {
+	if _, err := root.Lstat("data/blue-mail.db"); !errors.Is(err, os.ErrNotExist) {
 		return digest, invalid
 	}
 	info, err := root.Lstat(nativedb.Filename)
@@ -404,7 +404,7 @@ func writeSnapshotRecipient(ctx context.Context, snapshot string, dst io.Writer,
 			actualMarker = sha256.New()
 			targets = append(targets, actualMarker)
 		}
-		if driver == "sqlite" && name == "data/lanqin.db" {
+		if driver == "sqlite" && name == "data/blue-mail.db" {
 			// Bind the archive to the exact database bytes that passed
 			// quick_check before this function returned.
 			actualDatabase = sha256.New()

@@ -10,7 +10,7 @@ import (
 	"io"
 	"os"
 
-	"lanqin-email-api/internal/app"
+	"blue-mail-api/internal/app"
 )
 
 func runVerifyNative(ctx context.Context, args []string, stdout, stderr io.Writer) error {

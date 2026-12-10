@@ -10,8 +10,8 @@ import (
 	"strings"
 	"testing"
 
+	"blue-mail-api/internal/backup/nativedb"
 	"filippo.io/age"
-	"lanqin-email-api/internal/backup/nativedb"
 )
 
 func TestNativeVersionedEncryptedArchivePreservesPayloadAndDriver(t *testing.T) {

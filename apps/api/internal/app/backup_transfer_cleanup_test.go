@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"lanqin-email-api/internal/backup/storage"
+	"blue-mail-api/internal/backup/storage"
 )
 
 func TestBackupCancellationClosesOnlyKnownIncompleteMultipartSessions(t *testing.T) {
@@ -39,13 +39,13 @@ func TestBackupCancellationClosesOnlyKnownIncompleteMultipartSessions(t *testing
 			a.backupUploadFile = func(ctx context.Context, _ *os.File, _ string, cfg storage.Config, opts storage.Options, _ func(string) (storage.Credentials, error)) (storage.Report, error) {
 				results := []storage.Result{}
 				for _, d := range cfg.Destinations {
-					state := storage.Checkpoint{Version: 1, Type: d.Type, SHA256: entry.SHA256, Bytes: entry.Bytes, Name: "lanqin-0123456789abcdef0123456789abcdef.age", Phase: "uploading", UploadID: "synthetic-cleanup-session", Offset: entry.Bytes / 2}
+					state := storage.Checkpoint{Version: 1, Type: d.Type, SHA256: entry.SHA256, Bytes: entry.Bytes, Name: "blue-mail-0123456789abcdef0123456789abcdef.age", Phase: "uploading", UploadID: "synthetic-cleanup-session", Offset: entry.Bytes / 2}
 					result := storage.Result{DestinationID: d.ID, State: "cancelled", ErrorCode: "cancelled"}
 					if d.Type == "webdav" || scenario == "completed-session" {
 						state.Phase = "completed"
 						state.Offset = entry.Bytes
 						now := a.now().UTC()
-						result.State, result.ErrorCode, result.ObjectKey, result.CompletedAt = "succeeded", "", "lanqin-0123456789abcdef0123456789abcdef.age", &now
+						result.State, result.ErrorCode, result.ObjectKey, result.CompletedAt = "succeeded", "", "blue-mail-0123456789abcdef0123456789abcdef.age", &now
 					}
 					if err := opts.Checkpoints.Save(ctx, d.ID, state); err != nil {
 						t.Fatal(err)

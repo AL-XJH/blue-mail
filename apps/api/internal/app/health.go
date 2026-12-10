@@ -189,7 +189,7 @@ func checkStoragePaths(attachmentsDir, maildirRoot string) error {
 }
 
 func checkDirectoryWritable(dir string) error {
-	file, err := os.CreateTemp(dir, ".lanqin-health-*")
+	file, err := os.CreateTemp(dir, ".blue-mail-health-*")
 	if err != nil {
 		return err
 	}

@@ -1,6 +1,6 @@
 services:
-  lanqin-email:
-    image: ${LANQIN_IMAGE:-ghcr.io/al-xjh/lanqin-email:latest}
+  blue-mail:
+    image: ${BLUE_MAIL_IMAGE:-ghcr.io/al-xjh/blue-mail:latest}
     env_file: .env
     ports:
       - "80:80"
@@ -18,9 +18,9 @@ services:
       - ./dkim:/var/lib/rspamd/dkim
       - ./logos:/app/logos
     environment:
-      LANQIN_SENDER_LOGO_DIR: /app/logos
+      BLUE_MAIL_SENDER_LOGO_DIR: /app/logos
     healthcheck:
-      test: ["CMD", "/usr/local/bin/lanqin-healthcheck"]
+      test: ["CMD", "/usr/local/bin/blue-mail-healthcheck"]
       interval: 10s
       timeout: 8s
       retries: 6

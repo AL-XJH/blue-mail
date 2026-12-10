@@ -1,5 +1,5 @@
 services:
-  lanqin-email:
+  blue-mail:
     build:
       context: ..
       dockerfile: deploy/all-in-one/Dockerfile

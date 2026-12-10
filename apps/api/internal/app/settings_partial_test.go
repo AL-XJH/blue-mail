@@ -19,7 +19,7 @@ func TestPartialSettingsUpdatePreservesOmittedFields(t *testing.T) {
 	defer ts.Close()
 
 	admin := &testClient{t: t, server: ts}
-	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
+	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
 		t.Fatalf("login=%d", code)
 	}
 	if code := admin.do("POST", "/api/admin/settings", map[string]string{"siteTitle": "Renamed"}, nil); code != http.StatusOK {

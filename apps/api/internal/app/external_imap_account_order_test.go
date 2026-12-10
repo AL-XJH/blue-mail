@@ -12,7 +12,7 @@ func TestExternalIMAPAccountOrderPersists(t *testing.T) {
 	a.updateConfig(func(cfg *Config) { cfg.ExternalIMAPEnabled = true })
 	ts := httptest.NewServer(a.Router())
 	defer ts.Close()
-	admin := loginAs(t, ts, "admin@lanqin.local", "ChangeMe123!")
+	admin := loginAs(t, ts, "admin@blue-mail.local", "ChangeMe123!")
 	_, mailbox := defaultAdminUserAndMailbox(t, a)
 	now := a.now().UTC().Format(time.RFC3339Nano)
 	for _, account := range []struct{ id, name string }{

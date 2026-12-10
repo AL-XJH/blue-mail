@@ -1,7 +1,7 @@
 import * as React from "react"
 
-const STORAGE_KEY = "lanqin.show-sender-avatars"
-const CHANGE_EVENT = "lanqin:sender-avatars-change"
+const STORAGE_KEY = "blue-mail.show-sender-avatars"
+const CHANGE_EVENT = "blue-mail:sender-avatars-change"
 
 function getShowSenderAvatars(): boolean {
   try {

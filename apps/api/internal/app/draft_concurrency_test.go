@@ -35,7 +35,7 @@ func TestDraftStaleTabWriteIsRejected(t *testing.T) {
 	defer ts.Close()
 	client := &testClient{t: t, server: ts}
 	var login map[string]any
-	if code := client.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
+	if code := client.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
 		t.Fatalf("login code=%d", code)
 	}
 	mailboxID := adminMailboxIDForTest(t, a)
@@ -112,7 +112,7 @@ func TestDraftSaveWithoutBaseModseqKeepsLegacyBehavior(t *testing.T) {
 	defer ts.Close()
 	client := &testClient{t: t, server: ts}
 	var login map[string]any
-	if code := client.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
+	if code := client.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
 		t.Fatalf("login code=%d", code)
 	}
 	mailboxID := adminMailboxIDForTest(t, a)
@@ -138,7 +138,7 @@ func TestDraftConflictOverrideWithFreshBaseSucceeds(t *testing.T) {
 	defer ts.Close()
 	client := &testClient{t: t, server: ts}
 	var login map[string]any
-	if code := client.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
+	if code := client.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
 		t.Fatalf("login code=%d", code)
 	}
 	mailboxID := adminMailboxIDForTest(t, a)

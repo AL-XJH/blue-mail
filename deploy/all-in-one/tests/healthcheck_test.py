@@ -11,7 +11,7 @@ SCRIPT = Path(__file__).resolve().parents[1] / "healthcheck.sh"
 
 class HealthcheckTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="lanqin-health-test-")
+        self.tmp = tempfile.TemporaryDirectory(prefix="blue-mail-health-test-")
         self.addCleanup(self.tmp.cleanup)
         self.bin = Path(self.tmp.name)
         self.stub("curl", """#!/bin/sh
@@ -35,7 +35,7 @@ exit "$rc"
         for cmd in ("doveadm", "rspamadm"):
             self.stub(cmd, "#!/bin/sh\nexit 0\n")
         self.stub("redis-cli", "#!/bin/sh\nprintf '%s\\n' \"${TEST_REDIS_REPLY:-PONG}\"\n")
-        self.stub("lanqin-dns-check", "#!/bin/sh\nexit \"${TEST_DNS_EXIT:-0}\"\n")
+        self.stub("blue-mail-dns-check", "#!/bin/sh\nexit \"${TEST_DNS_EXIT:-0}\"\n")
 
     def stub(self, name, content):
         p = self.bin / name

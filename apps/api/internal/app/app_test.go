@@ -59,11 +59,11 @@ func newTestApp(t *testing.T) *App {
 	dir := newTestDir(t)
 	cfg := Config{
 		Addr:              ":0",
-		DBPath:            filepath.Join(dir, "lanqin.db"),
+		DBPath:            filepath.Join(dir, "blue-mail.db"),
 		DataDir:           filepath.Join(dir, "data"),
-		CookieName:        "lanqin_test",
+		CookieName:        "blue_mail_test",
 		SessionTTLHours:   24,
-		AdminEmail:        "admin@lanqin.local",
+		AdminEmail:        "admin@blue-mail.local",
 		AdminPassword:     "ChangeMe123!",
 		PublicHostname:    "mail.example.test",
 		PublicBaseURL:     "http://localhost:5173",
@@ -127,7 +127,7 @@ func releaseTestDBFiles(t *testing.T, dbPath string) {
 // suite that hides real failures. Removal is attempted the same way but only logged.
 func newTestDir(t *testing.T) string {
 	t.Helper()
-	dir, err := os.MkdirTemp("", "lanqin-test-*")
+	dir, err := os.MkdirTemp("", "blue-mail-test-*")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -153,11 +153,11 @@ func stopTestWorkers(a *App) {
 func defaultAdminUserAndMailbox(t *testing.T, a *App) (*User, *Mailbox) {
 	t.Helper()
 	ctx := context.Background()
-	user, _, err := a.userByEmail(ctx, "admin@lanqin.local")
+	user, _, err := a.userByEmail(ctx, "admin@blue-mail.local")
 	if err != nil {
 		t.Fatal(err)
 	}
-	mb, err := a.mailboxByAddress(ctx, "admin@lanqin.local")
+	mb, err := a.mailboxByAddress(ctx, "admin@blue-mail.local")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -258,7 +258,7 @@ func startCapturingSMTP(t *testing.T, capacity int) (string, string, <-chan stri
 func handleFakeSMTPConn(conn net.Conn, received chan<- string) {
 	defer conn.Close()
 	reader := bufio.NewReader(conn)
-	_, _ = io.WriteString(conn, "220 lanqin.test ESMTP\r\n")
+	_, _ = io.WriteString(conn, "220 blue-mail.test ESMTP\r\n")
 	for {
 		line, err := reader.ReadString('\n')
 		if err != nil {
@@ -267,7 +267,7 @@ func handleFakeSMTPConn(conn net.Conn, received chan<- string) {
 		cmd := strings.ToUpper(strings.TrimSpace(line))
 		switch {
 		case strings.HasPrefix(cmd, "EHLO") || strings.HasPrefix(cmd, "HELO"):
-			_, _ = io.WriteString(conn, "250-lanqin.test\r\n250 OK\r\n")
+			_, _ = io.WriteString(conn, "250-blue-mail.test\r\n250 OK\r\n")
 		case strings.HasPrefix(cmd, "DATA"):
 			_, _ = io.WriteString(conn, "354 End data with <CR><LF>.<CR><LF>\r\n")
 			var data strings.Builder
@@ -378,7 +378,7 @@ func (c *testClient) doWithHeaders(method, path string, body any, headers map[st
 	}
 	defer resp.Body.Close()
 	for _, cookie := range resp.Cookies() {
-		if strings.Contains(cookie.Name, "lanqin") && cookie.Value != "" {
+		if strings.HasPrefix(cookie.Name, "blue_mail") && cookie.Value != "" {
 			c.cookie = cookie
 		}
 	}
@@ -564,7 +564,7 @@ func TestAuthAdminAndLocalDeliveryFlow(t *testing.T) {
 	admin := &testClient{t: t, server: ts}
 
 	var login map[string]any
-	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
+	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
 		t.Fatalf("login code=%d body=%v", code, login)
 	}
 
@@ -666,7 +666,7 @@ func TestMailboxSharingCustomScopeIsReadOnlyAndRevocable(t *testing.T) {
 	ts := httptest.NewServer(a.Router())
 	defer ts.Close()
 	admin := &testClient{t: t, server: ts}
-	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
+	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
 		t.Fatalf("admin login code=%d", code)
 	}
 	var domains struct {
@@ -949,11 +949,11 @@ func TestExternalIMAPAccountEncryptsPasswordAndDoesNotReturnSecret(t *testing.T)
 	dir := newTestDir(t)
 	a := newTestAppWithConfig(t, Config{
 		Addr:                          ":0",
-		DBPath:                        filepath.Join(dir, "lanqin.db"),
+		DBPath:                        filepath.Join(dir, "blue-mail.db"),
 		DataDir:                       filepath.Join(dir, "data"),
-		CookieName:                    "lanqin_test",
+		CookieName:                    "blue_mail_test",
 		SessionTTLHours:               24,
-		AdminEmail:                    "admin@lanqin.local",
+		AdminEmail:                    "admin@blue-mail.local",
 		AdminPassword:                 "ChangeMe123!",
 		PublicHostname:                "mail.example.test",
 		PublicBaseURL:                 "http://localhost:5173",
@@ -965,7 +965,7 @@ func TestExternalIMAPAccountEncryptsPasswordAndDoesNotReturnSecret(t *testing.T)
 	ts := httptest.NewServer(a.Router())
 	defer ts.Close()
 	admin := &testClient{t: t, server: ts}
-	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
+	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
 		t.Fatalf("login code=%d", code)
 	}
 	_, mb := defaultAdminUserAndMailbox(t, a)
@@ -1008,7 +1008,7 @@ func TestExternalIMAPDisabledByDefaultAndAdminSettings(t *testing.T) {
 	ts := httptest.NewServer(a.Router())
 	defer ts.Close()
 	admin := &testClient{t: t, server: ts}
-	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
+	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
 		t.Fatalf("login code=%d", code)
 	}
 	_, mb := defaultAdminUserAndMailbox(t, a)
@@ -1037,7 +1037,7 @@ func TestExternalIMAPDisabledByDefaultAndAdminSettings(t *testing.T) {
 	update["externalImapGmailClientSecret"] = "gmail-secret"
 	update["externalImapOutlookClientId"] = "outlook-client"
 	update["externalImapOutlookClientSecret"] = "outlook-secret"
-	// 决策3 fail-closed：未配置 LANQIN_NOTIFICATION_SECRET_KEY 时拒绝保存敏感密钥。
+	// 决策3 fail-closed：未配置 BLUE_MAIL_NOTIFICATION_SECRET_KEY 时拒绝保存敏感密钥。
 	a.updateConfig(func(c *Config) { c.NotificationSecretKey = "" })
 	if code := admin.do("POST", "/api/admin/settings", update, &body); code != http.StatusBadRequest {
 		t.Fatalf("saving secrets without notification key should be 400, got code=%d body=%v", code, body)
@@ -1072,7 +1072,7 @@ func TestExternalIMAPRejectsPrivateHostsByDefault(t *testing.T) {
 	ts := httptest.NewServer(a.Router())
 	defer ts.Close()
 	admin := &testClient{t: t, server: ts}
-	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
+	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
 		t.Fatalf("login code=%d", code)
 	}
 	_, mb := defaultAdminUserAndMailbox(t, a)
@@ -1087,11 +1087,11 @@ func TestExternalIMAPOAuthStateDoesNotDefaultToLocalMailbox(t *testing.T) {
 	dir := newTestDir(t)
 	a := newTestAppWithConfig(t, Config{
 		Addr:                            ":0",
-		DBPath:                          filepath.Join(dir, "lanqin.db"),
+		DBPath:                          filepath.Join(dir, "blue-mail.db"),
 		DataDir:                         filepath.Join(dir, "data"),
-		CookieName:                      "lanqin_test",
+		CookieName:                      "blue_mail_test",
 		SessionTTLHours:                 24,
-		AdminEmail:                      "admin@lanqin.local",
+		AdminEmail:                      "admin@blue-mail.local",
 		AdminPassword:                   "ChangeMe123!",
 		PublicHostname:                  "mail.example.test",
 		PublicBaseURL:                   "http://localhost:5173",
@@ -1104,7 +1104,7 @@ func TestExternalIMAPOAuthStateDoesNotDefaultToLocalMailbox(t *testing.T) {
 	ts := httptest.NewServer(a.Router())
 	defer ts.Close()
 	admin := &testClient{t: t, server: ts}
-	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
+	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
 		t.Fatalf("login code=%d", code)
 	}
 	_, mb := defaultAdminUserAndMailbox(t, a)
@@ -1199,11 +1199,11 @@ func TestExternalIMAPAccountOwnershipIsolation(t *testing.T) {
 	dir := newTestDir(t)
 	a := newTestAppWithConfig(t, Config{
 		Addr:                          ":0",
-		DBPath:                        filepath.Join(dir, "lanqin.db"),
+		DBPath:                        filepath.Join(dir, "blue-mail.db"),
 		DataDir:                       filepath.Join(dir, "data"),
-		CookieName:                    "lanqin_test",
+		CookieName:                    "blue_mail_test",
 		SessionTTLHours:               24,
-		AdminEmail:                    "admin@lanqin.local",
+		AdminEmail:                    "admin@blue-mail.local",
 		AdminPassword:                 "ChangeMe123!",
 		PublicHostname:                "mail.example.test",
 		PublicBaseURL:                 "http://localhost:5173",
@@ -1215,7 +1215,7 @@ func TestExternalIMAPAccountOwnershipIsolation(t *testing.T) {
 	ts := httptest.NewServer(a.Router())
 	defer ts.Close()
 	admin := &testClient{t: t, server: ts}
-	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
+	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
 		t.Fatalf("login admin code=%d", code)
 	}
 	domainID := mustDefaultDomainID(t, a)
@@ -1374,7 +1374,7 @@ func TestMailRulesConditionGroupsAndActions(t *testing.T) {
 	admin := &testClient{t: t, server: ts}
 
 	var login map[string]any
-	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
+	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
 		t.Fatalf("admin login code=%d", code)
 	}
 	domainID := mustDefaultDomainID(t, a)
@@ -1437,7 +1437,7 @@ func TestMailRuleAutomaticForwardQueuesOnceAndKeepsInboxCopy(t *testing.T) {
 	admin := &testClient{t: t, server: ts}
 
 	var login map[string]any
-	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
+	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
 		t.Fatalf("admin login code=%d", code)
 	}
 	domainID := mustDefaultDomainID(t, a)
@@ -1552,7 +1552,7 @@ func TestMailRuleAutomaticForwardQueuesOnceAndKeepsInboxCopy(t *testing.T) {
 		t.Fatal(err)
 	}
 	forwardedText := string(forwardedRaw)
-	if !strings.Contains(forwardedText, "Auto-Submitted: auto-generated") || !strings.Contains(forwardedText, "X-LanQin-Auto-Forwarded: "+recipient.Address) || !strings.Contains(forwardedText, "Subject: forward this") {
+	if !strings.Contains(forwardedText, "Auto-Submitted: auto-generated") || !strings.Contains(forwardedText, "X-BlueMail-Auto-Forwarded: "+recipient.Address) || !strings.Contains(forwardedText, "Subject: forward this") {
 		t.Fatalf("unexpected forwarded MIME: %s", forwardedText)
 	}
 
@@ -1596,7 +1596,7 @@ func TestPrepareRuleForwardMIMESuppressesLoops(t *testing.T) {
 	if err != nil || suppressed || !bytes.HasPrefix(forwarded, []byte("Auto-Submitted: auto-generated\r\n")) {
 		t.Fatalf("prepare forward suppressed=%v err=%v raw=%q", suppressed, err, forwarded)
 	}
-	for _, header := range []string{"Auto-Submitted: auto-generated", "X-LanQin-Auto-Forwarded: user@example.test"} {
+	for _, header := range []string{"Auto-Submitted: auto-generated", "X-BlueMail-Auto-Forwarded: user@example.test"} {
 		loopRaw := []byte("From: sender@example.test\r\n" + header + "\r\n\r\nbody")
 		if _, suppressed, err := prepareRuleForwardMIME(loopRaw, "user@example.test"); err != nil || !suppressed {
 			t.Fatalf("loop header %q suppressed=%v err=%v", header, suppressed, err)
@@ -1611,7 +1611,7 @@ func TestMailRulesMailboxIsolation(t *testing.T) {
 	admin := &testClient{t: t, server: ts}
 
 	var login map[string]any
-	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
+	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
 		t.Fatalf("admin login code=%d", code)
 	}
 	domainID := mustDefaultDomainID(t, a)
@@ -1666,7 +1666,7 @@ func TestBlockedSenderMovesInboundToSpamAndIsolatesUsers(t *testing.T) {
 	admin := &testClient{t: t, server: ts}
 
 	var login map[string]any
-	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
+	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
 		t.Fatalf("admin login code=%d", code)
 	}
 	var domains struct {
@@ -1727,7 +1727,7 @@ func TestScheduleSendQueuesFutureMessage(t *testing.T) {
 	admin := &testClient{t: t, server: ts}
 
 	var login map[string]any
-	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
+	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
 		t.Fatalf("admin login code=%d", code)
 	}
 	var domains struct {
@@ -1793,7 +1793,7 @@ func TestPermissionGroupMailLimits(t *testing.T) {
 	admin := &testClient{t: t, server: ts}
 
 	var login map[string]any
-	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
+	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
 		t.Fatalf("admin login code=%d body=%v", code, login)
 	}
 	updateRegularPermissionGroupWithLimits(t, admin, regularUserDefaultPermissions(), PermissionLimits{MaxAttachmentMB: 1, SMTPDailyLimit: 10, SMTPMinuteLimit: 1, IMAPMinuteLimit: 1, POP3MinuteLimit: 1})
@@ -1894,7 +1894,7 @@ func TestUserMailboxApplicationUsesAllowedDomainsAndReservedPrefixes(t *testing.
 	admin := &testClient{t: t, server: ts}
 
 	var login map[string]any
-	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
+	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
 		t.Fatalf("admin login code=%d body=%v", code, login)
 	}
 	allowedDomain := createTestDomain(t, admin, "a.com")
@@ -1958,11 +1958,11 @@ func TestUserCanSelectMultipleMailboxes(t *testing.T) {
 	admin := &testClient{t: t, server: ts}
 
 	var login map[string]any
-	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
+	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
 		t.Fatalf("login code=%d body=%v", code, login)
 	}
 
-	// seed() already created domain lanqin.local and mailbox admin@lanqin.local
+	// seed() already created domain blue-mail.local and mailbox admin@blue-mail.local
 	var domainList = struct {
 		Items []Domain `json:"items"`
 	}{}
@@ -1994,7 +1994,7 @@ func TestUserCanSelectMultipleMailboxes(t *testing.T) {
 	var sent MailMessage
 	payload := map[string]any{
 		"mailboxId": secondary.ID,
-		"to":        []string{"admin@lanqin.local"},
+		"to":        []string{"admin@blue-mail.local"},
 		"subject":   "selected mailbox sender",
 		"text":      "hello from selected mailbox",
 	}
@@ -2016,7 +2016,7 @@ func TestCustomMailFoldersCreateAndMove(t *testing.T) {
 	admin := &testClient{t: t, server: ts}
 
 	var login map[string]any
-	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
+	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
 		t.Fatalf("login code=%d body=%v", code, login)
 	}
 
@@ -2065,7 +2065,7 @@ func TestCustomMailFoldersDeleteMovesMessagesToInbox(t *testing.T) {
 	admin := &testClient{t: t, server: ts}
 
 	var login map[string]any
-	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
+	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
 		t.Fatalf("login code=%d body=%v", code, login)
 	}
 	var custom MailFolder
@@ -2118,7 +2118,7 @@ func TestCustomMailFoldersReorder(t *testing.T) {
 	admin := &testClient{t: t, server: ts}
 
 	var login map[string]any
-	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
+	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
 		t.Fatalf("login code=%d body=%v", code, login)
 	}
 
@@ -2192,10 +2192,10 @@ func TestCatchAllStoresUnregisteredMailForAdminOnly(t *testing.T) {
 	admin := &testClient{t: t, server: ts}
 
 	var login map[string]any
-	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
+	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
 		t.Fatalf("login code=%d body=%v", code, login)
 	}
-	// seed() already created domain lanqin.local and mailbox admin@lanqin.local
+	// seed() already created domain blue-mail.local and mailbox admin@blue-mail.local
 	var domainList = struct {
 		Items []Domain `json:"items"`
 	}{}
@@ -2203,7 +2203,7 @@ func TestCatchAllStoresUnregisteredMailForAdminOnly(t *testing.T) {
 		t.Fatalf("list domains code=%d items=%+v", code, domainList.Items)
 	}
 	payload := map[string]any{
-		"to":      []string{"ghost@lanqin.local"},
+		"to":      []string{"ghost@blue-mail.local"},
 		"subject": "should be rejected by default",
 		"text":    "default disabled",
 	}
@@ -2229,7 +2229,7 @@ func TestCatchAllStoresUnregisteredMailForAdminOnly(t *testing.T) {
 	}
 
 	payload = map[string]any{
-		"to":      []string{"ghost@lanqin.local"},
+		"to":      []string{"ghost@blue-mail.local"},
 		"subject": "stored for admin only",
 		"text":    "unregistered mailbox content",
 	}
@@ -2239,7 +2239,7 @@ func TestCatchAllStoresUnregisteredMailForAdminOnly(t *testing.T) {
 	if code := admin.do("GET", "/api/admin/messages?mailboxId=unregistered&q=stored%20for%20admin", nil, &list); code != http.StatusOK || len(list.Items) != 1 {
 		t.Fatalf("enabled catch-all admin list code=%d items=%+v", code, list.Items)
 	}
-	if got := list.Items[0].RecipientAddr; got != "ghost@lanqin.local" {
+	if got := list.Items[0].RecipientAddr; got != "ghost@blue-mail.local" {
 		t.Fatalf("recipientAddress=%q", got)
 	}
 }
@@ -2277,7 +2277,7 @@ func TestMailSendQueuesSMTPFailureForRetry(t *testing.T) {
 	admin := &testClient{t: t, server: ts}
 
 	var login map[string]any
-	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
+	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
 		t.Fatalf("login code=%d body=%v", code, login)
 	}
 	payload := map[string]any{
@@ -2315,7 +2315,7 @@ func TestMailSendRejectsUnauthorizedFrom(t *testing.T) {
 	admin := &testClient{t: t, server: ts}
 
 	var login map[string]any
-	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
+	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
 		t.Fatalf("login code=%d body=%v", code, login)
 	}
 	var errBody map[string]any
@@ -2360,7 +2360,7 @@ func TestAPITokenManagementStoresHashAndRevokes(t *testing.T) {
 	defer ts.Close()
 	admin := &testClient{t: t, server: ts}
 
-	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
+	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
 		t.Fatalf("login code=%d", code)
 	}
 	var created struct {
@@ -2452,7 +2452,7 @@ func TestOpenAPIDomainAndMailboxCRUD(t *testing.T) {
 	admin := &testClient{t: t, server: ts}
 
 	var login map[string]any
-	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
+	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
 		t.Fatalf("login code=%d body=%v", code, login)
 	}
 	adminToken := createTestAPIToken(t, admin, "admin-open-api")
@@ -2538,7 +2538,7 @@ func TestOpenAPISendStatusAndMailboxMessages(t *testing.T) {
 	admin := &testClient{t: t, server: ts}
 
 	var login map[string]any
-	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
+	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
 		t.Fatalf("admin login code=%d body=%v", code, login)
 	}
 	domainID := mustDefaultDomainID(t, a)
@@ -2658,7 +2658,7 @@ func TestOpenAPIV1ScopesIdempotencyAndDeliveryEvents(t *testing.T) {
 
 	admin := &testClient{t: t, server: ts}
 	var login map[string]any
-	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
+	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
 		t.Fatalf("admin login code=%d", code)
 	}
 	domainID := mustDefaultDomainID(t, a)
@@ -2737,8 +2737,8 @@ func TestOpenAPIV1ScopesIdempotencyAndDeliveryEvents(t *testing.T) {
 	mac := hmac.New(sha256.New, []byte(a.config().DeliveryWebhookSecret))
 	_, _ = mac.Write([]byte(timestamp + "."))
 	_, _ = mac.Write(body)
-	webhookHeaders := map[string]string{"X-LanQin-Timestamp": timestamp, "X-LanQin-Signature": "sha256=" + hex.EncodeToString(mac.Sum(nil))}
-	badSignatureHeaders := map[string]string{"X-LanQin-Timestamp": timestamp, "X-LanQin-Signature": "sha256=" + strings.Repeat("0", 64)}
+	webhookHeaders := map[string]string{"X-BlueMail-Timestamp": timestamp, "X-BlueMail-Signature": "sha256=" + hex.EncodeToString(mac.Sum(nil))}
+	badSignatureHeaders := map[string]string{"X-BlueMail-Timestamp": timestamp, "X-BlueMail-Signature": "sha256=" + strings.Repeat("0", 64)}
 	if code := admin.doWithHeaders("POST", "/api/open/v1/delivery-events", eventPayload, badSignatureHeaders, &map[string]any{}); code != http.StatusUnauthorized {
 		t.Fatalf("invalid delivery webhook signature code=%d", code)
 	}
@@ -2746,7 +2746,7 @@ func TestOpenAPIV1ScopesIdempotencyAndDeliveryEvents(t *testing.T) {
 	oldMAC := hmac.New(sha256.New, []byte(a.config().DeliveryWebhookSecret))
 	_, _ = oldMAC.Write([]byte(oldTimestamp + "."))
 	_, _ = oldMAC.Write(body)
-	oldHeaders := map[string]string{"X-LanQin-Timestamp": oldTimestamp, "X-LanQin-Signature": "sha256=" + hex.EncodeToString(oldMAC.Sum(nil))}
+	oldHeaders := map[string]string{"X-BlueMail-Timestamp": oldTimestamp, "X-BlueMail-Signature": "sha256=" + hex.EncodeToString(oldMAC.Sum(nil))}
 	if code := admin.doWithHeaders("POST", "/api/open/v1/delivery-events", eventPayload, oldHeaders, &map[string]any{}); code != http.StatusUnauthorized {
 		t.Fatalf("expired delivery webhook signature code=%d", code)
 	}
@@ -2796,7 +2796,7 @@ func TestOpenAPIPaginationAndMailboxCreateRollback(t *testing.T) {
 	defer ts.Close()
 	admin := &testClient{t: t, server: ts}
 	var login map[string]any
-	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
+	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
 		t.Fatalf("login code=%d", code)
 	}
 	token := createTestAPITokenWithScopes(t, admin, "admin-v1", []string{"domains:read", "mailboxes:write"})
@@ -2905,11 +2905,11 @@ func TestStatusWebhookOutboxDeliveryRetryAndSSRFProtection(t *testing.T) {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		timestamp := r.Header.Get("X-LanQin-Timestamp")
+		timestamp := r.Header.Get("X-BlueMail-Timestamp")
 		mac := hmac.New(sha256.New, []byte("outbound-test-secret"))
 		_, _ = mac.Write([]byte(timestamp + "."))
 		_, _ = mac.Write(body)
-		if r.Header.Get("X-LanQin-Webhook-Id") == "" || r.Header.Get("X-LanQin-Signature") != "sha256="+hex.EncodeToString(mac.Sum(nil)) {
+		if r.Header.Get("X-BlueMail-Webhook-Id") == "" || r.Header.Get("X-BlueMail-Signature") != "sha256="+hex.EncodeToString(mac.Sum(nil)) {
 			t.Error("invalid outbound webhook signature headers")
 		}
 		var envelope statusWebhookEnvelope
@@ -2976,7 +2976,7 @@ func TestSendQueueRecoversStaleSendingItems(t *testing.T) {
 	a.updateConfig(func(cfg *Config) { cfg.SMTPPort = port })
 	user, mb := defaultAdminUserAndMailbox(t, a)
 	now := a.now().UTC()
-	mimeBytes := []byte("From: admin@lanqin.local\r\nTo: person@example.com\r\nSubject: stale\r\n\r\nbody")
+	mimeBytes := []byte("From: admin@blue-mail.local\r\nTo: person@example.com\r\nSubject: stale\r\n\r\nbody")
 	queueID, err := a.enqueueSend(context.Background(), sendQueueInput{
 		UserID:     user.ID,
 		MailboxID:  mb.ID,
@@ -3026,7 +3026,7 @@ func TestSendQueueStaleDeliveredMarkerDoesNotRedeliver(t *testing.T) {
 	a.updateConfig(func(cfg *Config) { cfg.SMTPPort = port })
 	user, mb := defaultAdminUserAndMailbox(t, a)
 	now := a.now().UTC()
-	mimeBytes := []byte("From: admin@lanqin.local\r\nTo: person@example.com\r\nSubject: marker\r\n\r\nbody")
+	mimeBytes := []byte("From: admin@blue-mail.local\r\nTo: person@example.com\r\nSubject: marker\r\n\r\nbody")
 	queueID, err := a.enqueueSend(context.Background(), sendQueueInput{
 		UserID:     user.ID,
 		MailboxID:  mb.ID,
@@ -3083,7 +3083,7 @@ func TestSendQueueAPIPermissionIsolation(t *testing.T) {
 	admin := &testClient{t: t, server: ts}
 
 	var login map[string]any
-	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
+	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
 		t.Fatalf("admin login code=%d", code)
 	}
 	domainID := mustDefaultDomainID(t, a)
@@ -3158,7 +3158,7 @@ func TestSendQueueAPIFiltersStableCursorAndMessageDetailLink(t *testing.T) {
 	client := &testClient{t: t, server: ts}
 
 	var login map[string]any
-	if code := client.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
+	if code := client.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
 		t.Fatalf("login code=%d", code)
 	}
 	user, mb := defaultAdminUserAndMailbox(t, a)
@@ -3290,7 +3290,7 @@ func TestSendQueueAPIRetryAndCancel(t *testing.T) {
 	client := &testClient{t: t, server: ts}
 
 	var login map[string]any
-	if code := client.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
+	if code := client.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
 		t.Fatalf("login code=%d", code)
 	}
 	user, mb := defaultAdminUserAndMailbox(t, a)
@@ -3303,7 +3303,7 @@ func TestSendQueueAPIRetryAndCancel(t *testing.T) {
 		MailFrom:   mb.Address,
 		HeaderFrom: mb.Address,
 		Recipients: []string{"person@example.test"},
-		MIMEBytes:  []byte("From: admin@lanqin.local\r\nTo: person@example.test\r\nSubject: retry\r\n\r\nbody"),
+		MIMEBytes:  []byte("From: admin@blue-mail.local\r\nTo: person@example.test\r\nSubject: retry\r\n\r\nbody"),
 		Now:        now,
 	})
 	if err != nil {
@@ -3339,7 +3339,7 @@ func TestSendQueueAPIRetryAndCancel(t *testing.T) {
 		MailFrom:   mb.Address,
 		HeaderFrom: mb.Address,
 		Recipients: []string{"person@example.test"},
-		MIMEBytes:  []byte("From: admin@lanqin.local\r\nTo: person@example.test\r\nSubject: delivered\r\n\r\nbody"),
+		MIMEBytes:  []byte("From: admin@blue-mail.local\r\nTo: person@example.test\r\nSubject: delivered\r\n\r\nbody"),
 		Now:        now,
 	})
 	if err != nil {
@@ -3360,7 +3360,7 @@ func TestSendQueueAPIRetryAndCancel(t *testing.T) {
 		MailFrom:   mb.Address,
 		HeaderFrom: mb.Address,
 		Recipients: []string{"person@example.test"},
-		MIMEBytes:  []byte("From: admin@lanqin.local\r\nTo: person@example.test\r\nSubject: cancel\r\n\r\nbody"),
+		MIMEBytes:  []byte("From: admin@blue-mail.local\r\nTo: person@example.test\r\nSubject: cancel\r\n\r\nbody"),
 		Now:        now,
 	})
 	if err != nil {
@@ -3399,7 +3399,7 @@ func TestAdminSendAuditAccessAndFilters(t *testing.T) {
 	admin := &testClient{t: t, server: ts}
 
 	var login map[string]any
-	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
+	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
 		t.Fatalf("admin login code=%d", code)
 	}
 	user, mb := defaultAdminUserAndMailbox(t, a)
@@ -3496,14 +3496,14 @@ func TestAdminSendAuditAccessAndFilters(t *testing.T) {
 
 func TestSubmissionAuthRequiresMailboxPasswordAndSendPermission(t *testing.T) {
 	a := newTestApp(t)
-	user, mailbox, err := a.authenticateSubmission(context.Background(), "admin@lanqin.local", "ChangeMe123!")
+	user, mailbox, err := a.authenticateSubmission(context.Background(), "admin@blue-mail.local", "ChangeMe123!")
 	if err != nil {
 		t.Fatalf("authenticate submission: %v", err)
 	}
-	if user.Email != "admin@lanqin.local" || mailbox.Address != "admin@lanqin.local" {
+	if user.Email != "admin@blue-mail.local" || mailbox.Address != "admin@blue-mail.local" {
 		t.Fatalf("unexpected auth user=%+v mailbox=%+v", user, mailbox)
 	}
-	if _, _, err := a.authenticateSubmission(context.Background(), "admin@lanqin.local", "wrong-password"); err == nil {
+	if _, _, err := a.authenticateSubmission(context.Background(), "admin@blue-mail.local", "wrong-password"); err == nil {
 		t.Fatal("wrong password should fail")
 	}
 
@@ -3515,22 +3515,22 @@ func TestSubmissionAuthRequiresMailboxPasswordAndSendPermission(t *testing.T) {
 	userID := newID("usr")
 	domainID := mustDefaultDomainID(t, a)
 	now := a.now().UTC().Format(time.RFC3339Nano)
-	if _, err := a.db.ExecContext(ctx, `INSERT INTO users(id,email,display_name,role,password_hash,disabled,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)`, userID, "nosend@lanqin.local", "No Send", "user", string(hash), 0, now, now); err != nil {
+	if _, err := a.db.ExecContext(ctx, `INSERT INTO users(id,email,display_name,role,password_hash,disabled,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)`, userID, "nosend@blue-mail.local", "No Send", "user", string(hash), 0, now, now); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := a.db.ExecContext(ctx, `INSERT INTO mailboxes(id,user_id,domain_id,local_part,address,display_name,password_hash,quota_mb,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)`, newID("mb"), userID, domainID, "nosend", "nosend@lanqin.local", "No Send", string(hash), 1024, "active", now, now); err != nil {
+	if _, err := a.db.ExecContext(ctx, `INSERT INTO mailboxes(id,user_id,domain_id,local_part,address,display_name,password_hash,quota_mb,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)`, newID("mb"), userID, domainID, "nosend", "nosend@blue-mail.local", "No Send", string(hash), 1024, "active", now, now); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := a.db.ExecContext(ctx, `UPDATE permission_groups SET permissions_json=?, updated_at=? WHERE id=?`, encodePermissions(withoutPermissions(regularUserDefaultPermissions(), PermissionMailSend)), now, PermissionGroupRegular); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := a.authenticateSubmission(ctx, "nosend@lanqin.local", "Password123!"); err == nil {
+	if _, _, err := a.authenticateSubmission(ctx, "nosend@blue-mail.local", "Password123!"); err == nil {
 		t.Fatal("missing send permission should fail")
 	}
 	if _, err := a.db.ExecContext(ctx, `UPDATE users SET disabled=1 WHERE id=?`, userID); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := a.authenticateSubmission(ctx, "nosend@lanqin.local", "Password123!"); err == nil {
+	if _, _, err := a.authenticateSubmission(ctx, "nosend@blue-mail.local", "Password123!"); err == nil {
 		t.Fatal("disabled owner should fail")
 	}
 }
@@ -3541,7 +3541,7 @@ func TestSubmissionSendsRelayAndStoresSentCopy(t *testing.T) {
 	a.updateConfig(func(cfg *Config) { cfg.SMTPHost = host })
 	a.updateConfig(func(cfg *Config) { cfg.SMTPPort = port })
 	raw := strings.Join([]string{
-		"From: Admin <admin@lanqin.local>",
+		"From: Admin <admin@blue-mail.local>",
 		"To: person@example.com",
 		"Bcc: hidden@example.com",
 		"Subject: Submission sent",
@@ -3552,7 +3552,7 @@ func TestSubmissionSendsRelayAndStoresSentCopy(t *testing.T) {
 		"",
 		"hello from submission",
 	}, "\r\n")
-	user, mb, err := a.authenticateSubmission(context.Background(), "admin@lanqin.local", "ChangeMe123!")
+	user, mb, err := a.authenticateSubmission(context.Background(), "admin@blue-mail.local", "ChangeMe123!")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -3605,7 +3605,7 @@ func TestSubmissionKeepsLargeBodyIntact(t *testing.T) {
 	const marker = "END-OF-BODY-MARKER"
 	body := strings.Repeat("0123456789abcdef", 4096) + "\r\n" + marker
 	raw := strings.Join([]string{
-		"From: Admin <admin@lanqin.local>",
+		"From: Admin <admin@blue-mail.local>",
 		"To: person@example.com",
 		"Subject: large submission",
 		"Message-ID: <large-submission@example.test>",
@@ -3618,7 +3618,7 @@ func TestSubmissionKeepsLargeBodyIntact(t *testing.T) {
 	if len(raw) < 64*1024 {
 		t.Fatalf("payload too small: %d bytes", len(raw))
 	}
-	user, mb, err := a.authenticateSubmission(context.Background(), "admin@lanqin.local", "ChangeMe123!")
+	user, mb, err := a.authenticateSubmission(context.Background(), "admin@blue-mail.local", "ChangeMe123!")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -3651,7 +3651,7 @@ func TestSubmissionKeepsLargeBodyIntact(t *testing.T) {
 
 func TestSubmissionRejectsMismatchedSender(t *testing.T) {
 	a := newTestApp(t)
-	user, mb, err := a.authenticateSubmission(context.Background(), "admin@lanqin.local", "ChangeMe123!")
+	user, mb, err := a.authenticateSubmission(context.Background(), "admin@blue-mail.local", "ChangeMe123!")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -3659,11 +3659,11 @@ func TestSubmissionRejectsMismatchedSender(t *testing.T) {
 	if err := a.submitSMTPMessage(context.Background(), user, mb, mb.Address, []string{"person@example.com"}, strings.NewReader(raw)); err == nil {
 		t.Fatal("mismatched header From should fail")
 	}
-	raw = "From: admin@lanqin.local, attacker@example.com\r\nTo: person@example.com\r\nSubject: nope\r\n\r\nbody"
+	raw = "From: admin@blue-mail.local, attacker@example.com\r\nTo: person@example.com\r\nSubject: nope\r\n\r\nbody"
 	if err := a.submitSMTPMessage(context.Background(), user, mb, mb.Address, []string{"person@example.com"}, strings.NewReader(raw)); err == nil {
 		t.Fatal("multiple header From addresses should fail")
 	}
-	raw = "From: admin@lanqin.local\r\nTo: person@example.com\r\nSubject: nope\r\n\r\nbody"
+	raw = "From: admin@blue-mail.local\r\nTo: person@example.com\r\nSubject: nope\r\n\r\nbody"
 	if err := a.submitSMTPMessage(context.Background(), user, mb, "attacker@example.com", []string{"person@example.com"}, strings.NewReader(raw)); err == nil {
 		t.Fatal("mismatched MAIL FROM should fail")
 	}
@@ -3672,7 +3672,7 @@ func TestSubmissionRejectsMismatchedSender(t *testing.T) {
 func TestSerializeMessageUsesStableHeaderOrder(t *testing.T) {
 	header := textproto.MIMEHeader{
 		"Subject":  {"stable"},
-		"From":     {"admin@lanqin.local"},
+		"From":     {"admin@blue-mail.local"},
 		"Message":  {"custom"},
 		"X-Zebra":  {"z"},
 		"X-Answer": {"a"},
@@ -3683,7 +3683,7 @@ func TestSerializeMessageUsesStableHeaderOrder(t *testing.T) {
 			t.Fatalf("serializeMessage is not stable:\nfirst=%q\ngot=%q", first, got)
 		}
 	}
-	if !strings.HasPrefix(first, "From: admin@lanqin.local\r\n") {
+	if !strings.HasPrefix(first, "From: admin@blue-mail.local\r\n") {
 		t.Fatalf("unexpected header order: %q", first)
 	}
 }
@@ -3692,11 +3692,11 @@ func TestSubmissionRelayFailureKeepsSentCopyAndRetries(t *testing.T) {
 	a := newTestApp(t)
 	a.updateConfig(func(cfg *Config) { cfg.SMTPHost = "127.0.0.1" })
 	a.updateConfig(func(cfg *Config) { cfg.SMTPPort = "1" })
-	user, mb, err := a.authenticateSubmission(context.Background(), "admin@lanqin.local", "ChangeMe123!")
+	user, mb, err := a.authenticateSubmission(context.Background(), "admin@blue-mail.local", "ChangeMe123!")
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw := "From: admin@lanqin.local\r\nTo: person@example.com\r\nSubject: relay fail\r\nMessage-ID: <relay-fail@example.test>\r\n\r\nbody"
+	raw := "From: admin@blue-mail.local\r\nTo: person@example.com\r\nSubject: relay fail\r\nMessage-ID: <relay-fail@example.test>\r\n\r\nbody"
 	if err := a.submitSMTPMessage(context.Background(), user, mb, mb.Address, []string{"person@example.com"}, strings.NewReader(raw)); err != nil {
 		t.Fatalf("submission should queue relay failure for retry: %v", err)
 	}
@@ -3724,11 +3724,11 @@ func TestSubmissionSentCopyDedupesByMessageID(t *testing.T) {
 	host, port, _ := startCapturingSMTP(t, 4)
 	a.updateConfig(func(cfg *Config) { cfg.SMTPHost = host })
 	a.updateConfig(func(cfg *Config) { cfg.SMTPPort = port })
-	user, mb, err := a.authenticateSubmission(context.Background(), "admin@lanqin.local", "ChangeMe123!")
+	user, mb, err := a.authenticateSubmission(context.Background(), "admin@blue-mail.local", "ChangeMe123!")
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw := "From: admin@lanqin.local\r\nTo: person@example.com\r\nSubject: dedupe\r\nMessage-ID: <dedupe@example.test>\r\n\r\nbody"
+	raw := "From: admin@blue-mail.local\r\nTo: person@example.com\r\nSubject: dedupe\r\nMessage-ID: <dedupe@example.test>\r\n\r\nbody"
 	for i := 0; i < 2; i++ {
 		if err := a.submitSMTPMessage(context.Background(), user, mb, mb.Address, []string{"person@example.com"}, strings.NewReader(raw)); err != nil {
 			t.Fatalf("submit %d: %v", i, err)
@@ -3793,11 +3793,11 @@ func TestSubmissionRequeuesTerminalFailedDuplicateMessageID(t *testing.T) {
 	a := newTestApp(t)
 	a.updateConfig(func(cfg *Config) { cfg.SMTPHost = "127.0.0.1" })
 	a.updateConfig(func(cfg *Config) { cfg.SMTPPort = "1" })
-	user, mb, err := a.authenticateSubmission(context.Background(), "admin@lanqin.local", "ChangeMe123!")
+	user, mb, err := a.authenticateSubmission(context.Background(), "admin@blue-mail.local", "ChangeMe123!")
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw := "From: admin@lanqin.local\r\nTo: person@example.com\r\nSubject: requeue\r\nMessage-ID: <requeue@example.test>\r\n\r\nbody"
+	raw := "From: admin@blue-mail.local\r\nTo: person@example.com\r\nSubject: requeue\r\nMessage-ID: <requeue@example.test>\r\n\r\nbody"
 	if err := a.submitSMTPMessage(context.Background(), user, mb, mb.Address, []string{"person@example.com"}, strings.NewReader(raw)); err != nil {
 		t.Fatal(err)
 	}
@@ -3834,11 +3834,11 @@ func TestSubmissionIgnoresDeliveredDuplicateMessageID(t *testing.T) {
 	host, port, received := startCapturingSMTP(t, 2)
 	a.updateConfig(func(cfg *Config) { cfg.SMTPHost = host })
 	a.updateConfig(func(cfg *Config) { cfg.SMTPPort = port })
-	user, mb, err := a.authenticateSubmission(context.Background(), "admin@lanqin.local", "ChangeMe123!")
+	user, mb, err := a.authenticateSubmission(context.Background(), "admin@blue-mail.local", "ChangeMe123!")
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw := "From: admin@lanqin.local\r\nTo: person@example.com\r\nSubject: resend\r\nMessage-ID: <delivered-requeue@example.test>\r\n\r\nbody"
+	raw := "From: admin@blue-mail.local\r\nTo: person@example.com\r\nSubject: resend\r\nMessage-ID: <delivered-requeue@example.test>\r\n\r\nbody"
 	if err := a.submitSMTPMessage(context.Background(), user, mb, mb.Address, []string{"person@example.com"}, strings.NewReader(raw)); err != nil {
 		t.Fatal(err)
 	}
@@ -3877,11 +3877,11 @@ func TestSubmissionRequeuesCanceledDuplicateMessageID(t *testing.T) {
 	host, port, received := startCapturingSMTP(t, 1)
 	a.updateConfig(func(cfg *Config) { cfg.SMTPHost = host })
 	a.updateConfig(func(cfg *Config) { cfg.SMTPPort = port })
-	user, mb, err := a.authenticateSubmission(context.Background(), "admin@lanqin.local", "ChangeMe123!")
+	user, mb, err := a.authenticateSubmission(context.Background(), "admin@blue-mail.local", "ChangeMe123!")
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw := "From: admin@lanqin.local\r\nTo: person@example.com\r\nSubject: canceled resend\r\nMessage-ID: <canceled-requeue@example.test>\r\n\r\nbody"
+	raw := "From: admin@blue-mail.local\r\nTo: person@example.com\r\nSubject: canceled resend\r\nMessage-ID: <canceled-requeue@example.test>\r\n\r\nbody"
 	if err := a.submitSMTPMessage(context.Background(), user, mb, mb.Address, []string{"person@example.com"}, strings.NewReader(raw)); err != nil {
 		t.Fatal(err)
 	}
@@ -3912,15 +3912,15 @@ func TestSubmissionRequeuesCanceledDuplicateMessageID(t *testing.T) {
 func TestSubmissionAllowsAuthorizedAliasSendAs(t *testing.T) {
 	a := newTestApp(t)
 	ctx := context.Background()
-	if _, err := a.db.ExecContext(ctx, `INSERT INTO aliases(id,domain_id,source,destination,enabled,created_at,updated_at) VALUES(?,?,?,?,?,?,?)`, newID("als"), mustDefaultDomainID(t, a), "team@lanqin.local", "admin@lanqin.local", 1, a.now().UTC().Format(time.RFC3339Nano), a.now().UTC().Format(time.RFC3339Nano)); err != nil {
+	if _, err := a.db.ExecContext(ctx, `INSERT INTO aliases(id,domain_id,source,destination,enabled,created_at,updated_at) VALUES(?,?,?,?,?,?,?)`, newID("als"), mustDefaultDomainID(t, a), "team@blue-mail.local", "admin@blue-mail.local", 1, a.now().UTC().Format(time.RFC3339Nano), a.now().UTC().Format(time.RFC3339Nano)); err != nil {
 		t.Fatal(err)
 	}
-	user, mb, err := a.authenticateSubmission(ctx, "admin@lanqin.local", "ChangeMe123!")
+	user, mb, err := a.authenticateSubmission(ctx, "admin@blue-mail.local", "ChangeMe123!")
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw := "From: Team <team@lanqin.local>\r\nTo: person@example.com\r\nSubject: alias send-as\r\nMessage-ID: <alias-send-as@example.test>\r\n\r\nbody"
-	if err := a.submitSMTPMessage(ctx, user, mb, "team@lanqin.local", []string{"person@example.com"}, strings.NewReader(raw)); err != nil {
+	raw := "From: Team <team@blue-mail.local>\r\nTo: person@example.com\r\nSubject: alias send-as\r\nMessage-ID: <alias-send-as@example.test>\r\n\r\nbody"
+	if err := a.submitSMTPMessage(ctx, user, mb, "team@blue-mail.local", []string{"person@example.com"}, strings.NewReader(raw)); err != nil {
 		t.Fatalf("authorized alias send-as should submit: %v", err)
 	}
 	sentFolderID, err := a.ensureFolder(ctx, mb.ID, "Sent")
@@ -3931,7 +3931,7 @@ func TestSubmissionAllowsAuthorizedAliasSendAs(t *testing.T) {
 	if err := a.db.QueryRow(`SELECT from_addr FROM messages WHERE mailbox_id=? AND folder_id=? AND message_id=?`, mb.ID, sentFolderID, "<alias-send-as@example.test>").Scan(&fromAddr); err != nil {
 		t.Fatal(err)
 	}
-	if fromAddr != "team@lanqin.local" {
+	if fromAddr != "team@blue-mail.local" {
 		t.Fatalf("from_addr=%q, want alias", fromAddr)
 	}
 }
@@ -3939,15 +3939,15 @@ func TestSubmissionAllowsAuthorizedAliasSendAs(t *testing.T) {
 func TestSubmissionAllowsMultiDestinationAliasSendAs(t *testing.T) {
 	a := newTestApp(t)
 	ctx := context.Background()
-	if _, err := a.db.ExecContext(ctx, `INSERT INTO aliases(id,domain_id,source,destination,enabled,created_at,updated_at) VALUES(?,?,?,?,?,?,?)`, newID("als"), mustDefaultDomainID(t, a), "team-many@lanqin.local", "other@lanqin.local, admin@lanqin.local", 1, a.now().UTC().Format(time.RFC3339Nano), a.now().UTC().Format(time.RFC3339Nano)); err != nil {
+	if _, err := a.db.ExecContext(ctx, `INSERT INTO aliases(id,domain_id,source,destination,enabled,created_at,updated_at) VALUES(?,?,?,?,?,?,?)`, newID("als"), mustDefaultDomainID(t, a), "team-many@blue-mail.local", "other@blue-mail.local, admin@blue-mail.local", 1, a.now().UTC().Format(time.RFC3339Nano), a.now().UTC().Format(time.RFC3339Nano)); err != nil {
 		t.Fatal(err)
 	}
-	user, mb, err := a.authenticateSubmission(ctx, "admin@lanqin.local", "ChangeMe123!")
+	user, mb, err := a.authenticateSubmission(ctx, "admin@blue-mail.local", "ChangeMe123!")
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw := "From: Team <team-many@lanqin.local>\r\nTo: person@example.com\r\nSubject: alias send-as\r\nMessage-ID: <multi-alias-send-as@example.test>\r\n\r\nbody"
-	if err := a.submitSMTPMessage(ctx, user, mb, "team-many@lanqin.local", []string{"person@example.com"}, strings.NewReader(raw)); err != nil {
+	raw := "From: Team <team-many@blue-mail.local>\r\nTo: person@example.com\r\nSubject: alias send-as\r\nMessage-ID: <multi-alias-send-as@example.test>\r\n\r\nbody"
+	if err := a.submitSMTPMessage(ctx, user, mb, "team-many@blue-mail.local", []string{"person@example.com"}, strings.NewReader(raw)); err != nil {
 		t.Fatalf("authorized multi-destination alias send-as should submit: %v", err)
 	}
 }
@@ -3955,7 +3955,7 @@ func TestSubmissionAllowsMultiDestinationAliasSendAs(t *testing.T) {
 func TestSubmissionAllowsExplicitSendAsGrant(t *testing.T) {
 	a := newTestApp(t)
 	ctx := context.Background()
-	user, mb, err := a.authenticateSubmission(ctx, "admin@lanqin.local", "ChangeMe123!")
+	user, mb, err := a.authenticateSubmission(ctx, "admin@blue-mail.local", "ChangeMe123!")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -3998,11 +3998,11 @@ func TestSendQueueMessageIDMigrationDropsDuplicatesBeforeUniqueIndex(t *testing.
 		t.Fatal(err)
 	}
 	if _, err := a.db.Exec(`INSERT INTO send_queue(id,user_id,mailbox_id,sent_message_id,message_id,source,mail_from,header_from,recipients_json,mime_base64,status,next_attempt_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-		"dup_old", user.ID, mb.ID, "sent1", "<dup@example.test>", sendSourceSubmission, "admin@lanqin.local", "admin@lanqin.local", "[]", "bWVzc2FnZQ==", sendQueueStatusDelivered, a.now().UTC().Format(time.RFC3339Nano), "2026-06-24T00:00:00Z", "2026-06-24T00:00:00Z"); err != nil {
+		"dup_old", user.ID, mb.ID, "sent1", "<dup@example.test>", sendSourceSubmission, "admin@blue-mail.local", "admin@blue-mail.local", "[]", "bWVzc2FnZQ==", sendQueueStatusDelivered, a.now().UTC().Format(time.RFC3339Nano), "2026-06-24T00:00:00Z", "2026-06-24T00:00:00Z"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := a.db.Exec(`INSERT INTO send_queue(id,user_id,mailbox_id,sent_message_id,message_id,source,mail_from,header_from,recipients_json,mime_base64,status,next_attempt_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-		"dup_keep", user.ID, mb.ID, "sent2", "<dup@example.test>", sendSourceSubmission, "admin@lanqin.local", "admin@lanqin.local", "[]", "bWVzc2FnZQ==", sendQueueStatusQueued, a.now().UTC().Format(time.RFC3339Nano), "2026-06-24T00:01:00Z", "2026-06-24T00:01:00Z"); err != nil {
+		"dup_keep", user.ID, mb.ID, "sent2", "<dup@example.test>", sendSourceSubmission, "admin@blue-mail.local", "admin@blue-mail.local", "[]", "bWVzc2FnZQ==", sendQueueStatusQueued, a.now().UTC().Format(time.RFC3339Nano), "2026-06-24T00:01:00Z", "2026-06-24T00:01:00Z"); err != nil {
 		t.Fatal(err)
 	}
 	if err := a.migrateSendQueueMessageID(context.Background()); err != nil {
@@ -4109,16 +4109,16 @@ func TestSubmissionServersAcceptStartTLSAndImplicitTLS(t *testing.T) {
 		return ln.Addr().String()
 	}
 
-	raw := "From: admin@lanqin.local\r\nTo: person@example.com\r\nSubject: starttls\r\nMessage-ID: <starttls@example.test>\r\n\r\nbody"
+	raw := "From: admin@blue-mail.local\r\nTo: person@example.com\r\nSubject: starttls\r\nMessage-ID: <starttls@example.test>\r\n\r\nbody"
 	addr := startServer(t, false)
 	client, err := smtpclient.DialStartTLS(addr, &tls.Config{InsecureSkipVerify: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := client.Auth(sasl.NewPlainClient("", "admin@lanqin.local", "ChangeMe123!")); err != nil {
+	if err := client.Auth(sasl.NewPlainClient("", "admin@blue-mail.local", "ChangeMe123!")); err != nil {
 		t.Fatal(err)
 	}
-	if err := client.SendMail("admin@lanqin.local", []string{"person@example.com"}, strings.NewReader(raw)); err != nil {
+	if err := client.SendMail("admin@blue-mail.local", []string{"person@example.com"}, strings.NewReader(raw)); err != nil {
 		t.Fatal(err)
 	}
 	_ = client.Close()
@@ -4131,16 +4131,16 @@ func TestSubmissionServersAcceptStartTLSAndImplicitTLS(t *testing.T) {
 		t.Fatal("starttls relay not received")
 	}
 
-	raw = "From: admin@lanqin.local\r\nTo: person@example.com\r\nSubject: smtps\r\nMessage-ID: <smtps@example.test>\r\n\r\nbody"
+	raw = "From: admin@blue-mail.local\r\nTo: person@example.com\r\nSubject: smtps\r\nMessage-ID: <smtps@example.test>\r\n\r\nbody"
 	addr = startServer(t, true)
 	client, err = smtpclient.DialTLS(addr, &tls.Config{InsecureSkipVerify: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := client.Auth(sasl.NewPlainClient("", "admin@lanqin.local", "ChangeMe123!")); err != nil {
+	if err := client.Auth(sasl.NewPlainClient("", "admin@blue-mail.local", "ChangeMe123!")); err != nil {
 		t.Fatal(err)
 	}
-	if err := client.SendMail("admin@lanqin.local", []string{"person@example.com"}, strings.NewReader(raw)); err != nil {
+	if err := client.SendMail("admin@blue-mail.local", []string{"person@example.com"}, strings.NewReader(raw)); err != nil {
 		t.Fatal(err)
 	}
 	_ = client.Close()
@@ -4164,7 +4164,7 @@ func TestAdminSMTPTestEndpoint(t *testing.T) {
 	admin := &testClient{t: t, server: ts}
 
 	var login map[string]any
-	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
+	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
 		t.Fatalf("login code=%d body=%v", code, login)
 	}
 
@@ -4188,7 +4188,7 @@ func TestAdminSMTPTestEndpoint(t *testing.T) {
 	}
 	select {
 	case body := <-received:
-		if !strings.Contains(body, "From: admin@lanqin.local") || !strings.Contains(body, "To: test@example.com") || !strings.Contains(body, "=?utf-8?q?=E8=87=AA=E5=AE=9A=E4=B9=89_SMTP_=E6=B5=8B=E8=AF=95?=") {
+		if !strings.Contains(body, "From: admin@blue-mail.local") || !strings.Contains(body, "To: test@example.com") || !strings.Contains(body, "=?utf-8?q?=E8=87=AA=E5=AE=9A=E4=B9=89_SMTP_=E6=B5=8B=E8=AF=95?=") {
 			t.Fatalf("unexpected smtp body: %s", body)
 		}
 	case <-time.After(2 * time.Second):
@@ -4203,7 +4203,7 @@ func TestAuthPolicyDovecotResponseFormat(t *testing.T) {
 	client := &testClient{t: t, server: ts}
 
 	var allowed map[string]any
-	if code := client.do("POST", "/auth-policy?command=allow&key=test-auth-policy-secret", map[string]string{"login": "admin@lanqin.local", "protocol": "smtp"}, &allowed); code != http.StatusOK {
+	if code := client.do("POST", "/auth-policy?command=allow&key=test-auth-policy-secret", map[string]string{"login": "admin@blue-mail.local", "protocol": "smtp"}, &allowed); code != http.StatusOK {
 		t.Fatalf("auth policy allow code=%d body=%v", code, allowed)
 	}
 	if allowed["status"] != float64(0) {
@@ -4211,7 +4211,7 @@ func TestAuthPolicyDovecotResponseFormat(t *testing.T) {
 	}
 
 	var denied map[string]any
-	if code := client.do("POST", "/auth-policy?command=allow&key=test-auth-policy-secret", map[string]string{"login": "missing@lanqin.local", "protocol": "imap"}, &denied); code != http.StatusOK {
+	if code := client.do("POST", "/auth-policy?command=allow&key=test-auth-policy-secret", map[string]string{"login": "missing@blue-mail.local", "protocol": "imap"}, &denied); code != http.StatusOK {
 		t.Fatalf("auth policy deny code=%d body=%v", code, denied)
 	}
 	if denied["status"] != float64(-1) {
@@ -4221,7 +4221,7 @@ func TestAuthPolicyDovecotResponseFormat(t *testing.T) {
 	// Dovecot 实际拼接出来的是 ?key=<secret>?command=allow，第二个问号
 	// 会落在 key 的值里；认证必须仍能通过。
 	var dovecotStyle map[string]any
-	if code := client.do("POST", "/auth-policy?key=test-auth-policy-secret?command=allow", map[string]string{"login": "admin@lanqin.local", "protocol": "imap"}, &dovecotStyle); code != http.StatusOK {
+	if code := client.do("POST", "/auth-policy?key=test-auth-policy-secret?command=allow", map[string]string{"login": "admin@blue-mail.local", "protocol": "imap"}, &dovecotStyle); code != http.StatusOK {
 		t.Fatalf("dovecot-style auth policy code=%d body=%v", code, dovecotStyle)
 	}
 	if dovecotStyle["status"] != float64(0) {
@@ -4236,7 +4236,7 @@ func TestProfileAndPasswordUpdate(t *testing.T) {
 	client := &testClient{t: t, server: ts}
 
 	var login map[string]any
-	if code := client.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
+	if code := client.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
 		t.Fatalf("login code=%d body=%v", code, login)
 	}
 
@@ -4256,10 +4256,10 @@ func TestProfileAndPasswordUpdate(t *testing.T) {
 	}
 
 	fresh := &testClient{t: t, server: ts}
-	if code := fresh.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, nil); code != http.StatusUnauthorized {
+	if code := fresh.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, nil); code != http.StatusUnauthorized {
 		t.Fatalf("old password login code=%d", code)
 	}
-	if code := fresh.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "NewPassword123!"}, &login); code != http.StatusOK {
+	if code := fresh.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "NewPassword123!"}, &login); code != http.StatusOK {
 		t.Fatalf("new password login code=%d", code)
 	}
 }
@@ -4271,7 +4271,7 @@ func TestUserMailSignaturesDefaultResolution(t *testing.T) {
 	admin := &testClient{t: t, server: ts}
 
 	var login map[string]any
-	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
+	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
 		t.Fatalf("admin login code=%d body=%v", code, login)
 	}
 	domainID := mustDefaultDomainID(t, a)
@@ -4326,7 +4326,7 @@ func TestUserTwoFactorSetupAndLogin(t *testing.T) {
 	client := &testClient{t: t, server: ts}
 
 	var login map[string]any
-	if code := client.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
+	if code := client.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
 		t.Fatalf("login code=%d body=%v", code, login)
 	}
 
@@ -4363,7 +4363,7 @@ func TestUserTwoFactorSetupAndLogin(t *testing.T) {
 		TwoFactorRequired bool   `json:"twoFactorRequired"`
 		ChallengeToken    string `json:"challengeToken"`
 	}
-	if status := fresh.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, &challenge); status != http.StatusOK || !challenge.TwoFactorRequired || challenge.ChallengeToken == "" || fresh.cookie != nil {
+	if status := fresh.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, &challenge); status != http.StatusOK || !challenge.TwoFactorRequired || challenge.ChallengeToken == "" || fresh.cookie != nil {
 		t.Fatalf("challenge status=%d challenge=%+v cookie=%v", status, challenge, fresh.cookie)
 	}
 	if status := fresh.do("POST", "/api/auth/login", map[string]string{"challengeToken": challenge.ChallengeToken, "twoFactorCode": "000000"}, &out); status != http.StatusUnauthorized {
@@ -4397,7 +4397,7 @@ func TestUserTwoFactorSetupAndLogin(t *testing.T) {
 func TestDNSRecords(t *testing.T) {
 	a := newTestApp(t)
 	var domainID string
-	if err := a.db.QueryRowContext(context.Background(), `SELECT id FROM domains WHERE name=?`, "lanqin.local").Scan(&domainID); err != nil {
+	if err := a.db.QueryRowContext(context.Background(), `SELECT id FROM domains WHERE name=?`, "blue-mail.local").Scan(&domainID); err != nil {
 		t.Fatal(err)
 	}
 	d, err := a.domainByID(context.Background(), domainID)
@@ -4425,15 +4425,15 @@ func TestDNSRecordValidation(t *testing.T) {
 		return &spfLookup{
 			txt: func(context.Context, string) ([]string, error) { return nil, nil },
 			mx: func(context.Context, string) ([]*net.MX, error) {
-				return []*net.MX{{Host: "mx.lanqin.local."}}, nil
+				return []*net.MX{{Host: "mx.blue-mail.local."}}, nil
 			},
 			ips: func(context.Context, string) ([]net.IP, error) { return localIPs, nil },
 		}
 	}
-	if status := spfCheckStatus(ctx, authorizingLookups(), []string{"google-site-verification=test", "v=spf1 mx -all"}, "域名 SPF", "mail.lanqin.local", "mail.lanqin.local", localIPs); !status.OK {
+	if status := spfCheckStatus(ctx, authorizingLookups(), []string{"google-site-verification=test", "v=spf1 mx -all"}, "域名 SPF", "mail.blue-mail.local", "mail.blue-mail.local", localIPs); !status.OK {
 		t.Fatalf("valid SPF status=%+v", status)
 	}
-	if status := spfCheckStatus(ctx, authorizingLookups(), []string{"v=spf1 mx -all", "v=spf1 a -all"}, "域名 SPF", "mail.lanqin.local", "mail.lanqin.local", localIPs); status.OK || !strings.Contains(status.Message, "多条") {
+	if status := spfCheckStatus(ctx, authorizingLookups(), []string{"v=spf1 mx -all", "v=spf1 a -all"}, "域名 SPF", "mail.blue-mail.local", "mail.blue-mail.local", localIPs); status.OK || !strings.Contains(status.Message, "多条") {
 		t.Fatalf("duplicate SPF status=%+v", status)
 	}
 	if status := dkimCheckStatus([]string{"v=DKIM1; k=rsa; p=abc123"}, "abc123"); !status.OK {
@@ -4451,7 +4451,7 @@ func TestFixedRolesProtectAdminRoutesAndDefaultAdmin(t *testing.T) {
 	admin := &testClient{t: t, server: ts}
 
 	var login map[string]any
-	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
+	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
 		t.Fatalf("admin login code=%d body=%v", code, login)
 	}
 
@@ -4514,7 +4514,7 @@ func TestFixedRolesProtectAdminRoutesAndDefaultAdmin(t *testing.T) {
 		t.Fatalf("regular user group delete should be forbidden code=%d body=%v", code, errBody)
 	}
 	if code := admin.do("POST", "/api/admin/users", map[string]any{
-		"email":              "invalid-group@lanqin.local",
+		"email":              "invalid-group@blue-mail.local",
 		"displayName":        "Invalid Group",
 		"role":               "user",
 		"password":           "Password123!",
@@ -4560,7 +4560,7 @@ func TestFixedRolesProtectAdminRoutesAndDefaultAdmin(t *testing.T) {
 
 	var mailboxUser AdminUser
 	if code := admin.do("POST", "/api/admin/users", map[string]any{
-		"email":              "mailbox-admin@lanqin.local",
+		"email":              "mailbox-admin@blue-mail.local",
 		"displayName":        "Mailbox Admin",
 		"role":               "user",
 		"password":           "Password123!",
@@ -4575,7 +4575,7 @@ func TestFixedRolesProtectAdminRoutesAndDefaultAdmin(t *testing.T) {
 
 	var plainUser AdminUser
 	if code := admin.do("POST", "/api/admin/users", map[string]any{
-		"email":              "plain-user@lanqin.local",
+		"email":              "plain-user@blue-mail.local",
 		"displayName":        "Plain User",
 		"role":               "user",
 		"password":           "Password123!",
@@ -4590,7 +4590,7 @@ func TestFixedRolesProtectAdminRoutesAndDefaultAdmin(t *testing.T) {
 
 	var customUser AdminUser
 	if code := admin.do("POST", "/api/admin/users", map[string]any{
-		"email":              "mailbox-viewer@lanqin.local",
+		"email":              "mailbox-viewer@blue-mail.local",
 		"displayName":        "Mailbox Viewer",
 		"role":               "user",
 		"password":           "Password123!",
@@ -4607,7 +4607,7 @@ func TestFixedRolesProtectAdminRoutesAndDefaultAdmin(t *testing.T) {
 	}
 
 	mailboxAdmin := &testClient{t: t, server: ts}
-	if code := mailboxAdmin.do("POST", "/api/auth/login", map[string]string{"email": "mailbox-admin@lanqin.local", "password": "Password123!"}, &login); code != http.StatusOK {
+	if code := mailboxAdmin.do("POST", "/api/auth/login", map[string]string{"email": "mailbox-admin@blue-mail.local", "password": "Password123!"}, &login); code != http.StatusOK {
 		t.Fatalf("mailbox admin login code=%d", code)
 	}
 	var mailboxList struct {
@@ -4623,7 +4623,7 @@ func TestFixedRolesProtectAdminRoutesAndDefaultAdmin(t *testing.T) {
 		t.Fatalf("mailbox admin should read users for mailbox ownership code=%d body=%v", code, errBody)
 	}
 	viewer := &testClient{t: t, server: ts}
-	if code := viewer.do("POST", "/api/auth/login", map[string]string{"email": "mailbox-viewer@lanqin.local", "password": "Password123!"}, &login); code != http.StatusOK {
+	if code := viewer.do("POST", "/api/auth/login", map[string]string{"email": "mailbox-viewer@blue-mail.local", "password": "Password123!"}, &login); code != http.StatusOK {
 		t.Fatalf("mailbox viewer login code=%d", code)
 	}
 	if code := viewer.do("GET", "/api/admin/mailboxes", nil, &mailboxList); code != http.StatusOK {
@@ -4640,7 +4640,7 @@ func TestFixedRolesProtectAdminRoutesAndDefaultAdmin(t *testing.T) {
 		t.Fatalf("mailbox viewer should not create mailboxes code=%d body=%v", code, errBody)
 	}
 	if code := mailboxAdmin.do("POST", "/api/admin/users", map[string]any{
-		"email":              "blocked-by-mailbox-admin@lanqin.local",
+		"email":              "blocked-by-mailbox-admin@blue-mail.local",
 		"displayName":        "Blocked",
 		"role":               "user",
 		"password":           "Password123!",
@@ -4652,7 +4652,7 @@ func TestFixedRolesProtectAdminRoutesAndDefaultAdmin(t *testing.T) {
 
 	var userManager AdminUser
 	if code := admin.do("POST", "/api/admin/users", map[string]any{
-		"email":              "user-admin@lanqin.local",
+		"email":              "user-admin@blue-mail.local",
 		"displayName":        "User Admin",
 		"role":               "user",
 		"password":           "Password123!",
@@ -4662,14 +4662,14 @@ func TestFixedRolesProtectAdminRoutesAndDefaultAdmin(t *testing.T) {
 		t.Fatalf("create user admin code=%d user=%+v", code, userManager)
 	}
 	userAdmin := &testClient{t: t, server: ts}
-	if code := userAdmin.do("POST", "/api/auth/login", map[string]string{"email": "user-admin@lanqin.local", "password": "Password123!"}, &login); code != http.StatusOK {
+	if code := userAdmin.do("POST", "/api/auth/login", map[string]string{"email": "user-admin@blue-mail.local", "password": "Password123!"}, &login); code != http.StatusOK {
 		t.Fatalf("user admin login code=%d", code)
 	}
 	if code := userAdmin.do("GET", "/api/admin/users", nil, &users); code != http.StatusOK {
 		t.Fatalf("user admin users code=%d body=%v", code, users)
 	}
 	if code := userAdmin.do("POST", "/api/admin/users", map[string]any{
-		"email":              "delegated-mailbox@lanqin.local",
+		"email":              "delegated-mailbox@blue-mail.local",
 		"displayName":        "Delegated Mailbox",
 		"role":               "user",
 		"password":           "Password123!",
@@ -4680,7 +4680,7 @@ func TestFixedRolesProtectAdminRoutesAndDefaultAdmin(t *testing.T) {
 	}
 	var regularUser AdminUser
 	if code := userAdmin.do("POST", "/api/admin/users", map[string]any{
-		"email":              "delegated-user@lanqin.local",
+		"email":              "delegated-user@blue-mail.local",
 		"displayName":        "Delegated User",
 		"role":               "user",
 		"password":           "Password123!",
@@ -4690,7 +4690,7 @@ func TestFixedRolesProtectAdminRoutesAndDefaultAdmin(t *testing.T) {
 		t.Fatalf("user admin should assign own group code=%d user=%+v", code, regularUser)
 	}
 	if code := userAdmin.do("POST", "/api/admin/users", map[string]any{
-		"email":              "delegated-super@lanqin.local",
+		"email":              "delegated-super@blue-mail.local",
 		"displayName":        "Delegated Super",
 		"role":               "admin",
 		"password":           "Password123!",
@@ -4705,7 +4705,7 @@ func TestFixedRolesProtectAdminRoutesAndDefaultAdmin(t *testing.T) {
 	}
 	var defaultAdmin AdminUser
 	for _, user := range users.Items {
-		if user.Email == "admin@lanqin.local" {
+		if user.Email == "admin@blue-mail.local" {
 			defaultAdmin = user
 			break
 		}
@@ -4714,14 +4714,14 @@ func TestFixedRolesProtectAdminRoutesAndDefaultAdmin(t *testing.T) {
 		t.Fatalf("default admin should be protected super admin: %+v", defaultAdmin.User)
 	}
 	if code := admin.do("POST", "/api/admin/users/"+defaultAdmin.ID, map[string]any{
-		"displayName": "LanQin Admin",
+		"displayName": "BlueMail Admin",
 		"role":        "user",
 		"disabled":    false,
 	}, &errBody); code != http.StatusBadRequest {
 		t.Fatalf("default admin downgrade should be rejected code=%d body=%v", code, errBody)
 	}
 	if code := admin.do("POST", "/api/admin/users/"+defaultAdmin.ID, map[string]any{
-		"displayName": "LanQin Admin",
+		"displayName": "BlueMail Admin",
 		"role":        "admin",
 		"disabled":    true,
 	}, &errBody); code != http.StatusBadRequest {
@@ -4770,7 +4770,7 @@ func TestRegularUserMailPermissionsAreEnforced(t *testing.T) {
 	admin := &testClient{t: t, server: ts}
 
 	var login map[string]any
-	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
+	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
 		t.Fatalf("admin login code=%d body=%v", code, login)
 	}
 	mb := createTestMailbox(t, admin, mustDefaultDomainID(t, a), "front-perm", "Front Permissions", "Password123!", nil)
@@ -4838,16 +4838,16 @@ func TestMaildirSyncImportsRFC822(t *testing.T) {
 	root := t.TempDir()
 	a.updateConfig(func(cfg *Config) { cfg.MaildirRoot = root })
 	var domainID string
-	if err := a.db.QueryRowContext(ctx, `SELECT id FROM domains WHERE name=?`, "lanqin.local").Scan(&domainID); err != nil {
+	if err := a.db.QueryRowContext(ctx, `SELECT id FROM domains WHERE name=?`, "blue-mail.local").Scan(&domainID); err != nil {
 		t.Fatal(err)
 	}
-	adminUser, _, err := a.userByEmail(ctx, "admin@lanqin.local")
+	adminUser, _, err := a.userByEmail(ctx, "admin@blue-mail.local")
 	if err != nil {
 		t.Fatal(err)
 	}
-	// seed() already created mailbox admin@lanqin.local
+	// seed() already created mailbox admin@blue-mail.local
 	var mailboxID string
-	if err := a.db.QueryRowContext(ctx, `SELECT id FROM mailboxes WHERE user_id=? AND address=?`, adminUser.ID, "admin@lanqin.local").Scan(&mailboxID); err != nil {
+	if err := a.db.QueryRowContext(ctx, `SELECT id FROM mailboxes WHERE user_id=? AND address=?`, adminUser.ID, "admin@blue-mail.local").Scan(&mailboxID); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := a.db.ExecContext(ctx, `DELETE FROM messages WHERE mailbox_id=?`, mailboxID); err != nil {
@@ -4860,7 +4860,7 @@ func TestMaildirSyncImportsRFC822(t *testing.T) {
 	}
 	var admin maildirMailbox
 	for _, mb := range mailboxes {
-		if mb.Address == "admin@lanqin.local" {
+		if mb.Address == "admin@blue-mail.local" {
 			admin = mb
 			break
 		}
@@ -4875,7 +4875,7 @@ func TestMaildirSyncImportsRFC822(t *testing.T) {
 	}
 	raw := strings.Join([]string{
 		"From: sender@example.test",
-		"To: admin@lanqin.local",
+		"To: admin@blue-mail.local",
 		"Subject: Maildir import test",
 		"Message-Id: <maildir-import@example.test>",
 		"Date: Sat, 13 Jun 2026 13:00:00 +0000",
@@ -4921,12 +4921,12 @@ func TestMaildirImportStoresAuthenticationResults(t *testing.T) {
 	ts := httptest.NewServer(a.Router())
 	defer ts.Close()
 
-	adminUser, _, err := a.userByEmail(ctx, "admin@lanqin.local")
+	adminUser, _, err := a.userByEmail(ctx, "admin@blue-mail.local")
 	if err != nil {
 		t.Fatal(err)
 	}
 	var mailboxID string
-	if err := a.db.QueryRowContext(ctx, `SELECT id FROM mailboxes WHERE user_id=? AND address=?`, adminUser.ID, "admin@lanqin.local").Scan(&mailboxID); err != nil {
+	if err := a.db.QueryRowContext(ctx, `SELECT id FROM mailboxes WHERE user_id=? AND address=?`, adminUser.ID, "admin@blue-mail.local").Scan(&mailboxID); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := a.db.ExecContext(ctx, `DELETE FROM messages WHERE mailbox_id=?`, mailboxID); err != nil {
@@ -4939,7 +4939,7 @@ func TestMaildirImportStoresAuthenticationResults(t *testing.T) {
 	}
 	var admin maildirMailbox
 	for _, mb := range mailboxes {
-		if mb.Address == "admin@lanqin.local" {
+		if mb.Address == "admin@blue-mail.local" {
 			admin = mb
 			break
 		}
@@ -4953,12 +4953,12 @@ func TestMaildirImportStoresAuthenticationResults(t *testing.T) {
 	}
 	raw := strings.Join([]string{
 		"From: sender@example.test",
-		"To: admin@lanqin.local",
+		"To: admin@blue-mail.local",
 		"Subject: auth import test",
 		"Message-Id: <auth-import@example.test>",
 		"Date: Sat, 13 Jun 2026 13:00:00 +0000",
-		"Authentication-Results: mx.lanqin.local; spf=pass smtp.mailfrom=example.test; dkim=fail header.d=example.test; dmarc=temperror",
-		"Received-SPF: pass (mx.lanqin.local: domain of sender@example.test designates 192.0.2.1 as permitted sender)",
+		"Authentication-Results: mx.blue-mail.local; spf=pass smtp.mailfrom=example.test; dkim=fail header.d=example.test; dmarc=temperror",
+		"Received-SPF: pass (mx.blue-mail.local: domain of sender@example.test designates 192.0.2.1 as permitted sender)",
 		"MIME-Version: 1.0",
 		"Content-Type: text/plain; charset=utf-8",
 		"",
@@ -4973,7 +4973,7 @@ func TestMaildirImportStoresAuthenticationResults(t *testing.T) {
 
 	client := &testClient{t: t, server: ts}
 	var login map[string]any
-	if code := client.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
+	if code := client.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
 		t.Fatalf("login code=%d body=%v", code, login)
 	}
 	var list struct {
@@ -5022,7 +5022,7 @@ func TestMaildirSyncDoesNotRewriteUnchangedFiles(t *testing.T) {
 	}
 	raw := strings.Join([]string{
 		"From: sender@example.test",
-		"To: admin@lanqin.local",
+		"To: admin@blue-mail.local",
 		"Subject: unchanged mail",
 		"Message-Id: <unchanged-mail@example.test>",
 		"Date: Sat, 13 Jun 2026 13:00:00 +0000",
@@ -5060,7 +5060,7 @@ func TestMaildirSyncHealthDisabled(t *testing.T) {
 	defer ts.Close()
 	admin := &testClient{t: t, server: ts}
 	var login map[string]any
-	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
+	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
 		t.Fatalf("login code=%d body=%v", code, login)
 	}
 
@@ -5119,12 +5119,12 @@ func TestMaildirSyncHealthAfterTrackedSync(t *testing.T) {
 	root := t.TempDir()
 	a.updateConfig(func(cfg *Config) { cfg.MaildirRoot = root })
 	a.updateConfig(func(cfg *Config) { cfg.MaildirScanSeconds = 45 })
-	adminUser, _, err := a.userByEmail(ctx, "admin@lanqin.local")
+	adminUser, _, err := a.userByEmail(ctx, "admin@blue-mail.local")
 	if err != nil {
 		t.Fatal(err)
 	}
 	var mailboxID string
-	if err := a.db.QueryRowContext(ctx, `SELECT id FROM mailboxes WHERE user_id=? AND address=?`, adminUser.ID, "admin@lanqin.local").Scan(&mailboxID); err != nil {
+	if err := a.db.QueryRowContext(ctx, `SELECT id FROM mailboxes WHERE user_id=? AND address=?`, adminUser.ID, "admin@blue-mail.local").Scan(&mailboxID); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := a.db.ExecContext(ctx, `DELETE FROM messages WHERE mailbox_id=?`, mailboxID); err != nil {
@@ -5136,7 +5136,7 @@ func TestMaildirSyncHealthAfterTrackedSync(t *testing.T) {
 	}
 	var admin maildirMailbox
 	for _, mb := range mailboxes {
-		if mb.Address == "admin@lanqin.local" {
+		if mb.Address == "admin@blue-mail.local" {
 			admin = mb
 			break
 		}
@@ -5150,7 +5150,7 @@ func TestMaildirSyncHealthAfterTrackedSync(t *testing.T) {
 	}
 	raw := strings.Join([]string{
 		"From: sender@example.test",
-		"To: admin@lanqin.local",
+		"To: admin@blue-mail.local",
 		"Subject: Maildir health import",
 		"Message-Id: <maildir-health@example.test>",
 		"Date: Sat, 13 Jun 2026 15:00:00 +0000",
@@ -5193,12 +5193,12 @@ func TestMaildirSyncImportsSentFolder(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
 	a.updateConfig(func(cfg *Config) { cfg.MaildirRoot = root })
-	adminUser, _, err := a.userByEmail(ctx, "admin@lanqin.local")
+	adminUser, _, err := a.userByEmail(ctx, "admin@blue-mail.local")
 	if err != nil {
 		t.Fatal(err)
 	}
 	var mailboxID string
-	if err := a.db.QueryRowContext(ctx, `SELECT id FROM mailboxes WHERE user_id=? AND address=?`, adminUser.ID, "admin@lanqin.local").Scan(&mailboxID); err != nil {
+	if err := a.db.QueryRowContext(ctx, `SELECT id FROM mailboxes WHERE user_id=? AND address=?`, adminUser.ID, "admin@blue-mail.local").Scan(&mailboxID); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := a.db.ExecContext(ctx, `DELETE FROM messages WHERE mailbox_id=?`, mailboxID); err != nil {
@@ -5215,7 +5215,7 @@ func TestMaildirSyncImportsSentFolder(t *testing.T) {
 	}
 	var admin maildirMailbox
 	for _, mb := range mailboxes {
-		if mb.Address == "admin@lanqin.local" {
+		if mb.Address == "admin@blue-mail.local" {
 			admin = mb
 			break
 		}
@@ -5229,7 +5229,7 @@ func TestMaildirSyncImportsSentFolder(t *testing.T) {
 		t.Fatal(err)
 	}
 	raw := strings.Join([]string{
-		"From: admin@lanqin.local",
+		"From: admin@blue-mail.local",
 		"To: recipient@example.test",
 		"Subject: SMTP sent archive",
 		"Message-Id: <smtp-sent-archive@example.test>",
@@ -5353,7 +5353,7 @@ func TestDraftWritesAndUpdatesMaildirDrafts(t *testing.T) {
 	defer srv.Close()
 	client := &testClient{t: t, server: srv}
 	var login map[string]any
-	if code := client.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
+	if code := client.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
 		t.Fatalf("login code=%d body=%v", code, login)
 	}
 	_, mb := defaultAdminUserAndMailbox(t, a)
@@ -5406,7 +5406,7 @@ func TestMoveAndDeleteMessageUpdateMaildir(t *testing.T) {
 	defer srv.Close()
 	client := &testClient{t: t, server: srv}
 	var login map[string]any
-	if code := client.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
+	if code := client.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
 		t.Fatalf("login code=%d body=%v", code, login)
 	}
 	user, mb := defaultAdminUserAndMailbox(t, a)
@@ -5459,7 +5459,7 @@ func TestMessageFlagsUpdateMaildir(t *testing.T) {
 	defer srv.Close()
 	client := &testClient{t: t, server: srv}
 	var login map[string]any
-	if code := client.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
+	if code := client.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
 		t.Fatalf("login code=%d body=%v", code, login)
 	}
 	user, mb := defaultAdminUserAndMailbox(t, a)
@@ -5467,7 +5467,7 @@ func TestMessageFlagsUpdateMaildir(t *testing.T) {
 
 	msg, err := a.sendMailNow(ctx, user, mb, mailComposeInput{
 		MailboxID: mb.ID,
-		To:        []string{"admin@lanqin.local"},
+		To:        []string{"admin@blue-mail.local"},
 		Subject:   "flag me",
 		Text:      "flag body",
 		HTML:      "<p>flag body</p>",
@@ -5513,7 +5513,7 @@ func TestIMAPUIDAndModSeqProgression(t *testing.T) {
 	defer srv.Close()
 	client := &testClient{t: t, server: srv}
 	var login map[string]any
-	if code := client.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
+	if code := client.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
 		t.Fatalf("login code=%d body=%v", code, login)
 	}
 	user, mb := defaultAdminUserAndMailbox(t, a)
@@ -5653,7 +5653,7 @@ func TestMaildirSyncKeepsDistinctCopiesWithSameMessageID(t *testing.T) {
 
 	msg, err := a.sendMailNow(ctx, user, mb, mailComposeInput{
 		MailboxID: mb.ID,
-		To:        []string{"admin@lanqin.local"},
+		To:        []string{"admin@blue-mail.local"},
 		Subject:   "self copy",
 		Text:      "self body",
 		HTML:      "<p>self body</p>",
@@ -5776,7 +5776,7 @@ func TestMailboxQuotaRejectsNewMessage(t *testing.T) {
 	defer ts.Close()
 	client := &testClient{t: t, server: ts}
 	var login map[string]any
-	if code := client.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
+	if code := client.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
 		t.Fatalf("login code=%d", code)
 	}
 	var errBody map[string]any
@@ -5797,7 +5797,7 @@ func TestMailStatsQuotaAndCleanupIsolation(t *testing.T) {
 	defer ts.Close()
 	admin := &testClient{t: t, server: ts}
 	var login map[string]any
-	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
+	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
 		t.Fatalf("login code=%d", code)
 	}
 	domainID := mustDefaultDomainID(t, a)
@@ -5917,11 +5917,11 @@ func TestMoveMessageMaildirRewritesStaleFlags(t *testing.T) {
 	a := newTestApp(t)
 	ctx := context.Background()
 	a.updateConfig(func(cfg *Config) { cfg.MaildirRoot = t.TempDir() })
-	user, _, err := a.userByEmail(ctx, "admin@lanqin.local")
+	user, _, err := a.userByEmail(ctx, "admin@blue-mail.local")
 	if err != nil {
 		t.Fatal(err)
 	}
-	mb, err := a.mailboxByAddress(ctx, "admin@lanqin.local")
+	mb, err := a.mailboxByAddress(ctx, "admin@blue-mail.local")
 	if err != nil {
 		t.Fatal(err)
 	}

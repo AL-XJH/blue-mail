@@ -110,7 +110,7 @@ func recoveryIndexMAC(entry RecoveryIndexEntry, key []byte) ([]byte, error) {
 		return nil, errRecoveryIndex
 	}
 	derived := make([]byte, sha256.Size)
-	if _, err := io.ReadFull(hkdf.New(sha256.New, key, nil, []byte("lanqin/backup/recovery-index/v1")), derived); err != nil {
+	if _, err := io.ReadFull(hkdf.New(sha256.New, key, nil, []byte("blue-mail/backup/recovery-index/v1")), derived); err != nil {
 		return nil, errRecoveryIndex
 	}
 	defer clear(derived)

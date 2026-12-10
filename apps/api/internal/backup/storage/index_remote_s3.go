@@ -47,7 +47,7 @@ func (c recoveryS3HTTP) Do(request *http.Request) (*http.Response, error) {
 
 func recoveryS3(d Destination, c Credentials, client *http.Client) *s3.Client {
 	return s3.New(s3.Options{BaseEndpoint: aws.String(d.S3.Endpoint), Region: d.S3.Region, UsePathStyle: d.S3.PathStyle, HTTPClient: recoveryS3HTTP{client}, RetryMaxAttempts: 1, Logger: logging.Nop{}, RequestChecksumCalculation: aws.RequestChecksumCalculationWhenRequired, Credentials: aws.CredentialsProviderFunc(func(context.Context) (aws.Credentials, error) {
-		return aws.Credentials{AccessKeyID: c.AccessKeyID, SecretAccessKey: c.SecretAccessKey, SessionToken: c.SessionToken, Source: "LanQinRecoveryIndex"}, nil
+		return aws.Credentials{AccessKeyID: c.AccessKeyID, SecretAccessKey: c.SecretAccessKey, SessionToken: c.SessionToken, Source: "BlueMailRecoveryIndex"}, nil
 	})})
 }
 
@@ -92,13 +92,13 @@ func discoverS3RecoveryIndexes(ctx context.Context, d Destination, key []byte, c
 	seen := map[string]bool{}
 	keys := []string{}
 	for page := 0; page < maxRecoveryPages; page++ {
-		result, err := api.ListObjectsV2(ctx, &s3.ListObjectsV2Input{Bucket: aws.String(d.S3.Bucket), Prefix: aws.String(prefix + "lanqin-"), MaxKeys: aws.Int32(maxRecoveryIndexes), ContinuationToken: token})
+		result, err := api.ListObjectsV2(ctx, &s3.ListObjectsV2Input{Bucket: aws.String(d.S3.Bucket), Prefix: aws.String(prefix + "blue-mail-"), MaxKeys: aws.Int32(maxRecoveryIndexes), ContinuationToken: token})
 		if err != nil || len(result.Contents) > maxRecoveryIndexes {
 			return nil, errRecoveryRemote
 		}
 		for _, item := range result.Contents {
 			name := aws.ToString(item.Key)
-			if !strings.HasPrefix(name, prefix+"lanqin-") {
+			if !strings.HasPrefix(name, prefix+"blue-mail-") {
 				return nil, errRecoveryRemote
 			}
 			if !strings.HasSuffix(name, recoveryIndexSuffix) {

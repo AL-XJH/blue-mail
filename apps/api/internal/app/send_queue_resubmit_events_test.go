@@ -23,8 +23,8 @@ func TestResubmittedQueueRowClearsStaleDeliveryEvents(t *testing.T) {
 	base := sendQueueInput{
 		UserID: userID, MailboxID: mailboxID, SentMessageID: "sent-resubmit",
 		MessageID: "<resubmit-events@example.test>", Source: sendSourceSubmission,
-		MailFrom: "admin@lanqin.local", HeaderFrom: "admin@lanqin.local",
-		MIMEBytes: []byte("From: admin@lanqin.local\r\n\r\nbody"), Now: now,
+		MailFrom: "admin@blue-mail.local", HeaderFrom: "admin@blue-mail.local",
+		MIMEBytes: []byte("From: admin@blue-mail.local\r\n\r\nbody"), Now: now,
 	}
 	first := base
 	first.Recipients = []string{"bad@example.test"}
@@ -40,7 +40,7 @@ func TestResubmittedQueueRowClearsStaleDeliveryEvents(t *testing.T) {
 
 	second := base
 	second.Recipients = []string{"good@example.test"}
-	second.MIMEBytes = []byte("From: admin@lanqin.local\r\n\r\nnew body")
+	second.MIMEBytes = []byte("From: admin@blue-mail.local\r\n\r\nnew body")
 	againID, err := a.enqueueSend(ctx, second)
 	if err != nil {
 		t.Fatalf("second enqueue: %v", err)

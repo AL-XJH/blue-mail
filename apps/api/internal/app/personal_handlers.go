@@ -1968,7 +1968,7 @@ func parseRuleSizeValue(raw string) (int64, bool) {
 	return n * multiplier, true
 }
 
-// ruleDateZone 是规则「日期」条件的解释时区，由 LANQIN_RULE_TIMEZONE 配置；
+// ruleDateZone 是规则「日期」条件的解释时区，由 BLUE_MAIL_RULE_TIMEZONE 配置；
 // 未配置时跟随进程时区。容器默认 TZ=UTC，用 UTC 解释日历日会把 CST 凌晨
 // 00:00–08:00 的信算到前一天，"on 2026-12-02" 这类规则整天错位。
 var ruleDateZone atomic.Pointer[time.Location]

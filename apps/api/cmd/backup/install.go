@@ -12,9 +12,9 @@ import (
 	"path/filepath"
 	"runtime"
 
-	"lanqin-email-api/internal/app"
-	"lanqin-email-api/internal/backup"
-	"lanqin-email-api/internal/backup/install"
+	"blue-mail-api/internal/app"
+	"blue-mail-api/internal/backup"
+	"blue-mail-api/internal/backup/install"
 )
 
 // Private callbacks exercise CLI validation on Windows without exposing a
@@ -157,9 +157,9 @@ func runInstallWithActions(ctx context.Context, args []string, stdout, _ io.Writ
 		}
 		var resolved, receipt string
 		if *webRecordedRoot == "" {
-			resolved, receipt, err = actions.resolve(ctx, *webDatabase, *webRoot, os.Getenv("LANQIN_BACKUP_SECRET_KEY"), *webJob)
+			resolved, receipt, err = actions.resolve(ctx, *webDatabase, *webRoot, os.Getenv("BLUE_MAIL_BACKUP_SECRET_KEY"), *webJob)
 		} else {
-			resolved, receipt, err = actions.resolveMapped(ctx, *webDatabase, *webRoot, *webRecordedRoot, os.Getenv("LANQIN_BACKUP_SECRET_KEY"), *webJob)
+			resolved, receipt, err = actions.resolveMapped(ctx, *webDatabase, *webRoot, *webRecordedRoot, os.Getenv("BLUE_MAIL_BACKUP_SECRET_KEY"), *webJob)
 		}
 		if err != nil {
 			return errors.New("cannot verify Web recovery handoff; no live directory changes made")

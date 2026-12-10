@@ -53,7 +53,7 @@ func NewComposeController() *ComposeController { return &ComposeController{run: 
 
 func composeServices(mode string) []string {
 	if mode == "all-in-one" {
-		return []string{"lanqin-email"}
+		return []string{"blue-mail"}
 	}
 	if mode == "stack" {
 		return []string{"api", "postfix", "dovecot", "rspamd", "web", "nginx"}
@@ -144,7 +144,7 @@ func expectedComposeMounts(cfg Config, service string) []expectedComposeMount {
 	mail := expectedComposeMount{cfg.Targets.Mail, cfg.RuntimeMailRoot, false}
 	dkim := expectedComposeMount{cfg.Targets.DKIM, cfg.RuntimeDKIMRoot, false}
 	switch service {
-	case "lanqin-email":
+	case "blue-mail":
 		return []expectedComposeMount{data, mail, dkim}
 	case "api":
 		mail.readOnly = true
@@ -166,13 +166,13 @@ func allowedComposeExtraMount(cfg Config, service string, volume composeVolume) 
 	}
 	switch volume.Target {
 	case "/app/logos":
-		return service == "lanqin-email" && volume.ReadOnly && volume.Source == filepath.Join(cfg.ProjectDirectory, "logos")
+		return service == "blue-mail" && volume.ReadOnly && volume.Source == filepath.Join(cfg.ProjectDirectory, "logos")
 	case "/etc/nginx/conf.d/default.conf":
 		return service == "nginx" && volume.ReadOnly && volume.Source == filepath.Join(cfg.ProjectDirectory, "nginx", "default.conf")
 	case "/certs", "/etc/letsencrypt":
-		return (service == "lanqin-email" || service == "api" || service == "postfix" || service == "dovecot") && volume.ReadOnly && (volume.Source == "/etc/letsencrypt" || strings.HasPrefix(volume.Source, "/etc/letsencrypt/"))
+		return (service == "blue-mail" || service == "api" || service == "postfix" || service == "dovecot") && volume.ReadOnly && (volume.Source == "/etc/letsencrypt" || strings.HasPrefix(volume.Source, "/etc/letsencrypt/"))
 	case "/backups/work", "/backups/artifacts", "/backups/restore":
-		return (service == "lanqin-email" || service == "api") && !volume.ReadOnly && volume.Source == filepath.Join(cfg.ProjectDirectory, "backups", strings.TrimPrefix(volume.Target, "/backups/"))
+		return (service == "blue-mail" || service == "api") && !volume.ReadOnly && volume.Source == filepath.Join(cfg.ProjectDirectory, "backups", strings.TrimPrefix(volume.Target, "/backups/"))
 	}
 	return false
 }
@@ -309,7 +309,7 @@ func (c *ComposeController) deploymentMode(ctx context.Context, cfg Config, meta
 		if name != "mysql" && name != "postgres" && (len(service.Command) > 0 && !bytes.Equal(service.Command, []byte("null")) || len(service.Entrypoint) > 0 && !bytes.Equal(service.Entrypoint, []byte("null"))) {
 			return deployment, errCompose
 		}
-		if cfg.Driver != "sqlite" && (name == "api" || name == "lanqin-email") && len(service.Build) > 0 && !bytes.Equal(service.Build, []byte("null")) {
+		if cfg.Driver != "sqlite" && (name == "api" || name == "blue-mail") && len(service.Build) > 0 && !bytes.Equal(service.Build, []byte("null")) {
 			return deployment, errCompose
 		}
 		for _, value := range service.Environment {
@@ -827,7 +827,7 @@ func composeRoleChecks(service string) [][]string {
 	dovecot := []string{"doveadm", "service", "status"}
 	rspamd := []string{"rspamadm", "control", "stat"}
 	switch service {
-	case "lanqin-email":
+	case "blue-mail":
 		api[len(api)-1] = "http://127.0.0.1/readyz"
 		return [][]string{api, postfix, dovecot, rspamd}
 	case "api":
@@ -857,10 +857,10 @@ func composeAPIIdentity(driver string, environment map[string]*string) (composeD
 		}
 		return ""
 	}
-	reference := "LANQIN_DATABASE_URL"
+	reference := "BLUE_MAIL_DATABASE_URL"
 	dsn := get(reference)
 	if dsn == "" {
-		reference = "LANQIN_DB_DSN"
+		reference = "BLUE_MAIL_DB_DSN"
 		dsn = get(reference)
 	}
 	if dsn == "" {
@@ -916,7 +916,7 @@ func validateComposeRuntime(cfg Config, deployment composeDeployment, newDatabas
 	apiName := "api"
 	roles := []string{"api", "postfix", "dovecot", "rspamd"}
 	if cfg.Mode == "all-in-one" {
-		apiName = "lanqin-email"
+		apiName = "blue-mail"
 		roles = []string{apiName}
 	}
 	get := func(environment map[string]*string, key string) string {
@@ -941,29 +941,29 @@ func validateComposeRuntime(cfg Config, deployment composeDeployment, newDatabas
 				}
 			}
 		}
-		driver := get(environment, "LANQIN_DB_DRIVER")
+		driver := get(environment, "BLUE_MAIL_DB_DRIVER")
 		if driver == "" {
 			driver = "sqlite"
 		}
 		if driver != cfg.Driver {
 			return errCompose
 		}
-		if root := get(environment, "LANQIN_DB_PATH"); root != "" && root != cfg.RuntimeDataRoot+"/lanqin.db" {
+		if root := get(environment, "BLUE_MAIL_DB_PATH"); root != "" && root != cfg.RuntimeDataRoot+"/blue-mail.db" {
 			return errCompose
 		}
 	}
-	if get(apiEnvironment, "LANQIN_DATA_DIR") != cfg.RuntimeDataRoot || get(apiEnvironment, "LANQIN_MAILDIR_ROOT") != cfg.RuntimeMailRoot {
+	if get(apiEnvironment, "BLUE_MAIL_DATA_DIR") != cfg.RuntimeDataRoot || get(apiEnvironment, "BLUE_MAIL_MAILDIR_ROOT") != cfg.RuntimeMailRoot {
 		return errCompose
 	}
 	rspamdName := "rspamd"
 	if cfg.Mode == "all-in-one" {
 		rspamdName = apiName
 	}
-	if root := get(deployment.Services[rspamdName].Environment, "LANQIN_RSPAMD_DKIM_DIR"); root != "" && root != cfg.RuntimeDKIMRoot {
+	if root := get(deployment.Services[rspamdName].Environment, "BLUE_MAIL_RSPAMD_DKIM_DIR"); root != "" && root != cfg.RuntimeDKIMRoot {
 		return errCompose
 	}
 	if cfg.Driver == "sqlite" {
-		if get(apiEnvironment, "LANQIN_DATABASE_URL") != "" || get(apiEnvironment, "LANQIN_DB_DSN") != "" {
+		if get(apiEnvironment, "BLUE_MAIL_DATABASE_URL") != "" || get(apiEnvironment, "BLUE_MAIL_DB_DSN") != "" {
 			return errCompose
 		}
 		return nil
@@ -977,7 +977,7 @@ func validateComposeRuntime(cfg Config, deployment composeDeployment, newDatabas
 			continue
 		}
 		environment := deployment.Services[role].Environment
-		other := composeDatabaseIdentity{get(environment, "LANQIN_DB_HOST"), get(environment, "LANQIN_DB_PORT"), get(environment, "LANQIN_DB_NAME"), get(environment, "LANQIN_DB_USER"), get(environment, "LANQIN_DB_PASSWORD")}
+		other := composeDatabaseIdentity{get(environment, "BLUE_MAIL_DB_HOST"), get(environment, "BLUE_MAIL_DB_PORT"), get(environment, "BLUE_MAIL_DB_NAME"), get(environment, "BLUE_MAIL_DB_USER"), get(environment, "BLUE_MAIL_DB_PASSWORD")}
 		if !strings.EqualFold(identity.host, other.host) || identity.port != other.port || identity.database != other.database || identity.user != other.user || identity.password != other.password {
 			return errCompose
 		}
@@ -1009,7 +1009,7 @@ func (c *ComposeController) ValidateNativeRuntime(ctx context.Context, cfg Confi
 	}
 	service := "api"
 	if cfg.Mode == "all-in-one" {
-		service = "lanqin-email"
+		service = "blue-mail"
 	}
 	_, reference, err := composeAPIIdentity(cfg.Driver, deployment.Services[service].Environment)
 	if err != nil {
@@ -1019,7 +1019,7 @@ func (c *ComposeController) ValidateNativeRuntime(ctx context.Context, cfg Confi
 	if _, err := rand.Read(nonce[:]); err != nil {
 		return errCompose
 	}
-	args := []string{"run", "--rm", "--no-deps", "--no-TTY", "--pull", "never", "--name", cfg.ProjectName + "-lanqin-verify-" + hex.EncodeToString(nonce[:]), "--label", "lanqin.backup.maintenance=verify-native", "--entrypoint", "/usr/local/bin/lanqin-backup", service, "verify-native", "--driver", cfg.Driver, "--dsn-env", reference, "--data-root", cfg.RuntimeDataRoot, "--mail-root", cfg.RuntimeMailRoot, "--expected-plan-sha256", planSHA}
+	args := []string{"run", "--rm", "--no-deps", "--no-TTY", "--pull", "never", "--name", cfg.ProjectName + "-blue-mail-verify-" + hex.EncodeToString(nonce[:]), "--label", "blue-mail.backup.maintenance=verify-native", "--entrypoint", "/usr/local/bin/blue-mail-backup", service, "verify-native", "--driver", cfg.Driver, "--dsn-env", reference, "--data-root", cfg.RuntimeDataRoot, "--mail-root", cfg.RuntimeMailRoot, "--expected-plan-sha256", planSHA}
 	if _, err := c.compose(ctx, cfg, args...); err != nil {
 		return err
 	}

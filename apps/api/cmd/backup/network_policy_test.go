@@ -8,13 +8,13 @@ import (
 	"strings"
 	"testing"
 
-	"lanqin-email-api/internal/backup/storage"
+	"blue-mail-api/internal/backup/storage"
 )
 
 const cliNetworkPolicyFixture = `{"version":1,"targets":[{"host":"192.168.1.10","port":8443,"ips":["192.168.1.10"]}]}`
 
 func TestBackupCLINetworkPolicyRequiresExplicitValidEnvironmentReference(t *testing.T) {
-	t.Setenv("LANQIN_BACKUP_NETWORK_ALLOWLIST_JSON", cliNetworkPolicyFixture)
+	t.Setenv("BLUE_MAIL_BACKUP_NETWORK_ALLOWLIST_JSON", cliNetworkPolicyFixture)
 	if policy, err := backupNetworkPolicyFromEnv(""); err != nil || policy != nil {
 		t.Fatal("CLI implicitly consumed deployment allowlist")
 	}

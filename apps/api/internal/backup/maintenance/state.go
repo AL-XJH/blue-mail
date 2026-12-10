@@ -11,7 +11,7 @@ import (
 	"path/filepath"
 	"time"
 
-	"lanqin-email-api/internal/backup/install"
+	"blue-mail-api/internal/backup/install"
 )
 
 const stateJournalName = "state.journal"

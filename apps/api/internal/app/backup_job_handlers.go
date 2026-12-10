@@ -9,8 +9,8 @@ import (
 	"strings"
 	"time"
 
+	"blue-mail-api/internal/backup/catalog"
 	"github.com/go-chi/chi/v5"
-	"lanqin-email-api/internal/backup/catalog"
 )
 
 func (a *App) handleBackupArtifacts(w http.ResponseWriter, r *http.Request) {

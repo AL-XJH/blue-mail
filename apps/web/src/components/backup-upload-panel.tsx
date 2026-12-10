@@ -418,7 +418,7 @@ export function BackupUploadPanel({
   return (
     <section
       className="min-w-0 overflow-hidden rounded-lg border border-border/80 bg-card shadow-[var(--panel-shadow)]"
-      data-lanqin-i18n-ignore
+      data-blue-mail-i18n-ignore
     >
       <header className="flex flex-wrap items-center justify-between gap-3 border-b border-border/70 px-4 py-3 sm:px-5">
         <div className="flex items-center gap-2 text-sm font-medium">
@@ -504,7 +504,7 @@ export function BackupUploadPanel({
         )}
         {artifacts.data && !artifacts.data.available && (
           <div role="status" className="text-sm text-muted-foreground">
-            {uiText("请先配置 LANQIN_BACKUP_ARTIFACT_DIR 并由宿主机发布加密归档")}
+            {uiText("请先配置 BLUE_MAIL_BACKUP_ARTIFACT_DIR 并由宿主机发布加密归档")}
           </div>
         )}
         {artifacts.data?.available && !artifacts.data.items.length && (
@@ -642,7 +642,7 @@ export function BackupUploadPanel({
         <DialogContent
           className="max-h-[90svh] overflow-y-auto"
           aria-describedby={undefined}
-          data-lanqin-i18n-ignore
+          data-blue-mail-i18n-ignore
         >
           <form onSubmit={submit} className="space-y-4">
             <DialogHeader>
@@ -672,7 +672,7 @@ export function BackupUploadPanel({
                   <SelectTrigger id="backup-artifact">
                     <SelectValue />
                   </SelectTrigger>
-                  <SelectContent data-lanqin-i18n-ignore>
+                  <SelectContent data-blue-mail-i18n-ignore>
                     {artifacts.data?.items.map((item) => (
                       <SelectItem key={item.id} value={item.id}>
                         {formatDateTime(item.publishedAt)} · {formatBytes(item.bytes)} ·{" "}
@@ -764,7 +764,7 @@ export function BackupUploadPanel({
         <DialogContent
           className="max-h-[90svh] overflow-y-auto sm:max-w-2xl"
           aria-describedby={undefined}
-          data-lanqin-i18n-ignore
+          data-blue-mail-i18n-ignore
         >
           <DialogHeader>
             <DialogTitle>

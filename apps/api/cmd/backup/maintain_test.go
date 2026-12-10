@@ -14,9 +14,9 @@ import (
 	"strings"
 	"testing"
 
-	"lanqin-email-api/internal/app"
-	"lanqin-email-api/internal/backup/install"
-	"lanqin-email-api/internal/backup/maintenance"
+	"blue-mail-api/internal/app"
+	"blue-mail-api/internal/backup/install"
+	"blue-mail-api/internal/backup/maintenance"
 )
 
 func maintenanceCLIFixture(t *testing.T) (maintenance.Config, string) {
@@ -40,7 +40,7 @@ func maintenanceCLIFixture(t *testing.T) (maintenance.Config, string) {
 		t.Fatal(err)
 	}
 	owners := install.Owner{UID: 0, GID: 0}
-	cfg := maintenance.Config{Version: 1, Mode: "all-in-one", DockerPath: executable, ProjectDirectory: filepath.Join(root, "project"), ProjectName: "synthetic-maintenance-cli", ComposeFiles: []maintenance.PathDigest{pin("compose.yml", "services:\n  lanqin-email:\n    image: synthetic.example.invalid/mail:fixture\n")}, EnvironmentFile: pin("private.env", "LANQIN_DB_DRIVER=sqlite\nSYNTHETIC_SECRET=never-echo-maintenance-env\n"), StateDir: filepath.Join(root, "state"), Targets: install.Targets{Data: filepath.Join(root, "data"), Mail: filepath.Join(root, "mail"), DKIM: filepath.Join(root, "dkim")}, Owners: install.Owners{Data: owners, Mail: owners, DKIM: owners}, RuntimeDataRoot: "/data", RuntimeMailRoot: "/var/mail/vhosts", RuntimeDKIMRoot: "/var/lib/rspamd/dkim", Workspace: filepath.Join(root, "work"), Staged: filepath.Join(root, "staged"), ExpectedReportSHA256: strings.Repeat("a", 64), Driver: "sqlite"}
+	cfg := maintenance.Config{Version: 1, Mode: "all-in-one", DockerPath: executable, ProjectDirectory: filepath.Join(root, "project"), ProjectName: "synthetic-maintenance-cli", ComposeFiles: []maintenance.PathDigest{pin("compose.yml", "services:\n  blue-mail:\n    image: synthetic.example.invalid/mail:fixture\n")}, EnvironmentFile: pin("private.env", "BLUE_MAIL_DB_DRIVER=sqlite\nSYNTHETIC_SECRET=never-echo-maintenance-env\n"), StateDir: filepath.Join(root, "state"), Targets: install.Targets{Data: filepath.Join(root, "data"), Mail: filepath.Join(root, "mail"), DKIM: filepath.Join(root, "dkim")}, Owners: install.Owners{Data: owners, Mail: owners, DKIM: owners}, RuntimeDataRoot: "/data", RuntimeMailRoot: "/var/mail/vhosts", RuntimeDKIMRoot: "/var/lib/rspamd/dkim", Workspace: filepath.Join(root, "work"), Staged: filepath.Join(root, "staged"), ExpectedReportSHA256: strings.Repeat("a", 64), Driver: "sqlite"}
 	path := filepath.Join(root, "private-plan.json")
 	writeMaintenanceCLIPlan(t, path, cfg)
 	return cfg, path
@@ -208,7 +208,7 @@ func TestMaintenanceCLIPlanAndStatusNeverExecuteDockerOrReadNativeDSN(t *testing
 	// A native plan can be reviewed without retrieving its host target DSN or
 	// constructing a Compose controller. Only the pinned file metadata is read.
 	next := filepath.Join(t.TempDir(), "next-private.env")
-	content := []byte("LANQIN_DB_DRIVER=postgres\nLANQIN_DB_NAME=new\n")
+	content := []byte("BLUE_MAIL_DB_DRIVER=postgres\nBLUE_MAIL_DB_NAME=new\n")
 	if err := os.WriteFile(next, content, 0o600); err != nil {
 		t.Fatal(err)
 	}

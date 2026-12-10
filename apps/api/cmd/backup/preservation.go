@@ -11,9 +11,9 @@ import (
 	"path/filepath"
 	"strings"
 
+	"blue-mail-api/internal/backup/maintenance"
+	"blue-mail-api/internal/backup/preservation"
 	"filippo.io/age"
-	"lanqin-email-api/internal/backup/maintenance"
-	"lanqin-email-api/internal/backup/preservation"
 )
 
 type preservationReceipt struct {

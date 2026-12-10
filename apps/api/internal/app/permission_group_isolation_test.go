@@ -62,14 +62,14 @@ func TestPermissionGroupMemberCannotStripTeamPermissions(t *testing.T) {
 	a := newTestApp(t)
 	ts := httptest.NewServer(a.Router())
 	defer ts.Close()
-	admin := loginAs(t, ts, "admin@lanqin.local", "ChangeMe123!")
+	admin := loginAs(t, ts, "admin@blue-mail.local", "ChangeMe123!")
 
 	teamGroup := createPermissionGroupAsAdmin(t, admin, "邮件团队", []string{PermissionMailAccess, PermissionAdminOverview})
 	leadGroup := createPermissionGroupAsAdmin(t, admin, "团队管理员", []string{PermissionGroupsUpdate})
-	createUserWithGroups(t, admin, "lead@lanqin.local", []string{teamGroup, leadGroup})
-	createUserWithGroups(t, admin, "member@lanqin.local", []string{teamGroup})
+	createUserWithGroups(t, admin, "lead@blue-mail.local", []string{teamGroup, leadGroup})
+	createUserWithGroups(t, admin, "member@blue-mail.local", []string{teamGroup})
 
-	lead := loginAs(t, ts, "lead@lanqin.local", "Password123!")
+	lead := loginAs(t, ts, "lead@blue-mail.local", "Password123!")
 
 	var body map[string]any
 	if code := lead.do("POST", "/api/admin/permission-groups/"+teamGroup, map[string]any{
@@ -83,7 +83,7 @@ func TestPermissionGroupMemberCannotStripTeamPermissions(t *testing.T) {
 	}
 
 	// 成员仍能读写邮件：被清空的组不会回落到普通用户组，权限是真的丢了。
-	member := loginAs(t, ts, "member@lanqin.local", "Password123!")
+	member := loginAs(t, ts, "member@blue-mail.local", "Password123!")
 	var me struct {
 		User User `json:"user"`
 	}
@@ -96,8 +96,8 @@ func TestPermissionGroupMemberCannotStripTeamPermissions(t *testing.T) {
 
 	// 只删「在别的分组里也持有」的权限是允许的（lead 通过 leadGroup 持有 mail.access）。
 	leadGroupTwo := createPermissionGroupAsAdmin(t, admin, "团队管理员2", []string{PermissionGroupsUpdate, PermissionMailAccess})
-	createUserWithGroups(t, admin, "lead2@lanqin.local", []string{teamGroup, leadGroupTwo})
-	lead2 := loginAs(t, ts, "lead2@lanqin.local", "Password123!")
+	createUserWithGroups(t, admin, "lead2@blue-mail.local", []string{teamGroup, leadGroupTwo})
+	lead2 := loginAs(t, ts, "lead2@blue-mail.local", "Password123!")
 	if code := lead2.do("POST", "/api/admin/permission-groups/"+teamGroup, map[string]any{
 		"name": "邮件团队", "permissions": []string{PermissionAdminOverview},
 	}, &body); code != http.StatusOK {
@@ -115,13 +115,13 @@ func TestDeletePermissionGroupRequiresHoldingItsPermissions(t *testing.T) {
 	a := newTestApp(t)
 	ts := httptest.NewServer(a.Router())
 	defer ts.Close()
-	admin := loginAs(t, ts, "admin@lanqin.local", "ChangeMe123!")
+	admin := loginAs(t, ts, "admin@blue-mail.local", "ChangeMe123!")
 
 	highGroup := createPermissionGroupAsAdmin(t, admin, "域名管理员组", []string{PermissionDomainsUpdate})
 	deskGroup := createPermissionGroupAsAdmin(t, admin, "组管理台", []string{PermissionGroupsDelete})
-	createUserWithGroups(t, admin, "group-desk@lanqin.local", []string{deskGroup})
+	createUserWithGroups(t, admin, "group-desk@blue-mail.local", []string{deskGroup})
 
-	desk := loginAs(t, ts, "group-desk@lanqin.local", "Password123!")
+	desk := loginAs(t, ts, "group-desk@blue-mail.local", "Password123!")
 	var body map[string]any
 	if code := desk.do("DELETE", "/api/admin/permission-groups/"+highGroup, nil, &body); code != http.StatusForbidden {
 		t.Fatalf("delegated delete of high-privilege group code=%d body=%v, want 403", code, body)
@@ -132,7 +132,7 @@ func TestDeletePermissionGroupRequiresHoldingItsPermissions(t *testing.T) {
 
 	// 已分配成员的组不能被删（数与删现在是一条语句，不会把并发分配级联掉）。
 	deskGroup2 := createPermissionGroupAsAdmin(t, admin, "组管理台2", []string{PermissionGroupsDelete})
-	createUserWithGroups(t, admin, "group-desk2@lanqin.local", []string{deskGroup2})
+	createUserWithGroups(t, admin, "group-desk2@blue-mail.local", []string{deskGroup2})
 	if code := admin.do("DELETE", "/api/admin/permission-groups/"+deskGroup2, nil, &body); code != http.StatusBadRequest {
 		t.Fatalf("delete of assigned group code=%d body=%v, want 400", code, body)
 	}
@@ -150,11 +150,11 @@ func TestMailboxViewerCannotEnumerateUserPermissions(t *testing.T) {
 	a := newTestApp(t)
 	ts := httptest.NewServer(a.Router())
 	defer ts.Close()
-	admin := loginAs(t, ts, "admin@lanqin.local", "ChangeMe123!")
+	admin := loginAs(t, ts, "admin@blue-mail.local", "ChangeMe123!")
 
 	viewerGroup := createPermissionGroupAsAdmin(t, admin, "邮箱管理员", []string{PermissionMailboxesView})
-	createUserWithGroups(t, admin, "mailbox-viewer@lanqin.local", []string{viewerGroup})
-	viewer := loginAs(t, ts, "mailbox-viewer@lanqin.local", "Password123!")
+	createUserWithGroups(t, admin, "mailbox-viewer@blue-mail.local", []string{viewerGroup})
+	viewer := loginAs(t, ts, "mailbox-viewer@blue-mail.local", "Password123!")
 
 	var listing struct {
 		Items []AdminUser `json:"items"`
@@ -179,8 +179,8 @@ func TestMailboxViewerCannotEnumerateUserPermissions(t *testing.T) {
 
 	// 有 admin.users.view 的账号仍然拿到完整明细。
 	usersViewerGroup := createPermissionGroupAsAdmin(t, admin, "用户查看", []string{PermissionUsersView})
-	createUserWithGroups(t, admin, "users-viewer@lanqin.local", []string{usersViewerGroup})
-	usersViewer := loginAs(t, ts, "users-viewer@lanqin.local", "Password123!")
+	createUserWithGroups(t, admin, "users-viewer@blue-mail.local", []string{usersViewerGroup})
+	usersViewer := loginAs(t, ts, "users-viewer@blue-mail.local", "Password123!")
 	var full struct {
 		Items []AdminUser `json:"items"`
 	}
@@ -189,7 +189,7 @@ func TestMailboxViewerCannotEnumerateUserPermissions(t *testing.T) {
 	}
 	found := false
 	for _, item := range full.Items {
-		if item.Email == "admin@lanqin.local" {
+		if item.Email == "admin@blue-mail.local" {
 			found = true
 			if len(item.Permissions) == 0 {
 				t.Fatal("users.view actor did not receive permissions")
@@ -206,15 +206,15 @@ func TestDelegatedUserManagerCannotRenameHigherPrivilegeUser(t *testing.T) {
 	a := newTestApp(t)
 	ts := httptest.NewServer(a.Router())
 	defer ts.Close()
-	admin := loginAs(t, ts, "admin@lanqin.local", "ChangeMe123!")
+	admin := loginAs(t, ts, "admin@blue-mail.local", "ChangeMe123!")
 
 	managerGroup := createPermissionGroupAsAdmin(t, admin, "用户维护", []string{PermissionUsersView, PermissionUsersUpdate})
 	highGroup := createPermissionGroupAsAdmin(t, admin, "域名高级", []string{PermissionDomainsUpdate})
-	createUserWithGroups(t, admin, "user-manager@lanqin.local", []string{managerGroup})
-	targetID := createUserWithGroups(t, admin, "high-target@lanqin.local", []string{highGroup})
-	plainID := createUserWithGroups(t, admin, "plain-target@lanqin.local", nil)
+	createUserWithGroups(t, admin, "user-manager@blue-mail.local", []string{managerGroup})
+	targetID := createUserWithGroups(t, admin, "high-target@blue-mail.local", []string{highGroup})
+	plainID := createUserWithGroups(t, admin, "plain-target@blue-mail.local", nil)
 
-	manager := loginAs(t, ts, "user-manager@lanqin.local", "Password123!")
+	manager := loginAs(t, ts, "user-manager@blue-mail.local", "Password123!")
 	var body map[string]any
 	if code := manager.do("POST", "/api/admin/users/"+targetID, map[string]any{
 		"displayName": "hijacked", "role": "user",

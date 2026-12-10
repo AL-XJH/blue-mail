@@ -24,7 +24,7 @@ func TestSettingsNullValuesAreTreatedAsOmitted(t *testing.T) {
 	ts := httptest.NewServer(a.Router())
 	defer ts.Close()
 	admin := &testClient{t: t, server: ts}
-	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
+	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
 		t.Fatalf("login=%d", code)
 	}
 	body := json.RawMessage(`{"siteTitle":"Null Test","twoFactorEnabled":null,"maildirRoot":null}`)
@@ -52,7 +52,7 @@ func TestSettingsRejectsUnusableMaildirRoot(t *testing.T) {
 	ts := httptest.NewServer(a.Router())
 	defer ts.Close()
 	admin := &testClient{t: t, server: ts}
-	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
+	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
 		t.Fatalf("login=%d", code)
 	}
 
@@ -117,7 +117,7 @@ func TestRuleForwardSkipsBackfilledOldMail(t *testing.T) {
 	ts := httptest.NewServer(a.Router())
 	defer ts.Close()
 	admin := &testClient{t: t, server: ts}
-	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
+	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
 		t.Fatalf("login=%d", code)
 	}
 	ctx := context.Background()
@@ -209,7 +209,7 @@ func TestCancelSendQueueClearsStoredPayload(t *testing.T) {
 	ts := httptest.NewServer(a.Router())
 	defer ts.Close()
 	admin := &testClient{t: t, server: ts}
-	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
+	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
 		t.Fatalf("login=%d", code)
 	}
 	mailboxID := adminMailboxIDForTest(t, a)

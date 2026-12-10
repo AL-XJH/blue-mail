@@ -9,9 +9,9 @@ import (
 	"strings"
 	"testing"
 
+	"blue-mail-api/internal/backup"
+	"blue-mail-api/internal/backup/install"
 	"filippo.io/age"
-	"lanqin-email-api/internal/backup"
-	"lanqin-email-api/internal/backup/install"
 )
 
 func TestRestorePrepareAcceptsCurrentApplicationSchemaAndRuntimeMapping(t *testing.T) {
@@ -47,7 +47,7 @@ func TestRestorePrepareAcceptsCurrentApplicationSchemaAndRuntimeMapping(t *testi
 		t.Fatal("healthy current application schema rejected", err)
 	}
 	defer prepared.Close()
-	db, err := openFrozenBackupDB(filepath.Join(prepared.Path, "data", "lanqin.db"))
+	db, err := openFrozenBackupDB(filepath.Join(prepared.Path, "data", "blue-mail.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

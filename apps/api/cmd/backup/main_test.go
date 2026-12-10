@@ -11,8 +11,8 @@ import (
 	"strings"
 	"testing"
 
+	"blue-mail-api/internal/backup/catalog"
 	"filippo.io/age"
-	"lanqin-email-api/internal/backup/catalog"
 )
 
 func TestKeygenDoesNotPrintPrivateKeyOrOverwrite(t *testing.T) {
@@ -86,7 +86,7 @@ func TestCLIEncryptedSnapshotRoundTrip(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	db, err := sql.Open("sqlite", filepath.Join(source, "data", "lanqin.db"))
+	db, err := sql.Open("sqlite", filepath.Join(source, "data", "blue-mail.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -114,7 +114,7 @@ func TestCLIEncryptedSnapshotRoundTrip(t *testing.T) {
 	}
 	catalogDir := t.TempDir()
 	key := bytes.Repeat([]byte{42}, 32) // Synthetic catalog key, not recovery material.
-	t.Setenv("LANQIN_BACKUP_SECRET_KEY", base64.StdEncoding.EncodeToString(key))
+	t.Setenv("BLUE_MAIL_BACKUP_SECRET_KEY", base64.StdEncoding.EncodeToString(key))
 	var published bytes.Buffer
 	if err := run(t.Context(), []string{"publish", "--catalog", catalogDir, "--in", archive, "--expected-sha256", receipt}, &published, &stderr); err != nil {
 		t.Fatal(err)
@@ -135,7 +135,7 @@ func TestCLIEncryptedSnapshotRoundTrip(t *testing.T) {
 	if err := run(t.Context(), []string{"restore", "--in", archive, "--identity-file", keyFile, "--expected-sha256", receipt, "--out", output}, &stdout, &stderr); err != nil {
 		t.Fatal(err)
 	}
-	restored, err := sql.Open("sqlite", filepath.Join(output, "snapshot", "data", "lanqin.db"))
+	restored, err := sql.Open("sqlite", filepath.Join(output, "snapshot", "data", "blue-mail.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -373,7 +373,7 @@ func lockExternalSchema(ctx context.Context, conn *sql.Conn, driver string) (fun
 		}, nil
 	case databaseDriverMySQL:
 		var acquired sql.NullInt64
-		if err := conn.QueryRowContext(ctx, `SELECT GET_LOCK('lanqin_email_external_schema_v1', 30)`).Scan(&acquired); err != nil {
+		if err := conn.QueryRowContext(ctx, `SELECT GET_LOCK('blue_mail_external_schema_v1', 30)`).Scan(&acquired); err != nil {
 			return nil, fmt.Errorf("external schema: acquire MySQL lock: %w", err)
 		}
 		if !acquired.Valid || acquired.Int64 != 1 {
@@ -382,7 +382,7 @@ func lockExternalSchema(ctx context.Context, conn *sql.Conn, driver string) (fun
 		return func() {
 			unlockCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			if _, err := conn.ExecContext(unlockCtx, `SELECT RELEASE_LOCK('lanqin_email_external_schema_v1')`); err != nil {
+			if _, err := conn.ExecContext(unlockCtx, `SELECT RELEASE_LOCK('blue_mail_external_schema_v1')`); err != nil {
 				slog.Error("external schema: release MySQL lock", "err", err)
 				discardExternalSchemaConn(conn)
 			}
@@ -428,7 +428,7 @@ func cleanupIncompleteMySQLFreshSchema(ctx context.Context, conn *sql.Conn) erro
 	return nil
 }
 
-// incompleteMySQLFreshSchema reports whether the database holds only LanQin
+// incompleteMySQLFreshSchema reports whether the database holds only BlueMail
 // tables but no recorded migration. MySQL commits DDL immediately, so a crash
 // during a fresh installation leaves those tables behind without a marker; the
 // next startup must recognize and clean them instead of rejecting the database.
@@ -495,7 +495,7 @@ func validateExternalSchema(ctx context.Context, conn dbQueryer, actual []string
 	sort.Strings(actual)
 	if strings.Join(actual, "\x00") != strings.Join(expected, "\x00") {
 		return fmt.Errorf(
-			"external schema: database is not empty and does not match LanQin schema v%d; use a new empty database or run an explicit import (found tables: %s)",
+			"external schema: database is not empty and does not match BlueMail schema v%d; use a new empty database or run an explicit import (found tables: %s)",
 			externalSchemaVersion,
 			strings.Join(actual, ", "),
 		)
@@ -608,7 +608,7 @@ func migrateExternalSchemaV2(ctx context.Context, conn *sql.Conn, driver string,
 	got := append([]string(nil), actual...)
 	sort.Strings(got)
 	if !externalSchemaTablesMatch(got, legacy, "oauth_identities", "oauth_login_states", "oauth_registration_challenges") {
-		return fmt.Errorf("external schema: database does not match LanQin schema v1 (found tables: %s)", strings.Join(got, ", "))
+		return fmt.Errorf("external schema: database does not match BlueMail schema v1 (found tables: %s)", strings.Join(got, ", "))
 	}
 	var name string
 	if err := conn.QueryRowContext(ctx, `SELECT name FROM schema_migrations WHERE version=1`).Scan(&name); err != nil || name != migrationName {
@@ -673,7 +673,7 @@ func migrateExternalSchemaV3(ctx context.Context, conn *sql.Conn, driver string,
 	got := append([]string(nil), actual...)
 	sort.Strings(got)
 	if !externalSchemaTablesMatch(got, legacy, "registration_invites") {
-		return fmt.Errorf("external schema: database does not match LanQin schema v2 (found tables: %s)", strings.Join(got, ", "))
+		return fmt.Errorf("external schema: database does not match BlueMail schema v2 (found tables: %s)", strings.Join(got, ", "))
 	}
 	statements := registrationInviteExternalSchemaStatements()
 	if driver == databaseDriverMySQL {
@@ -767,7 +767,7 @@ func migrateExternalSchemaV4(ctx context.Context, conn *sql.Conn, driver string,
 	got := append([]string(nil), actual...)
 	sort.Strings(got)
 	if !externalSchemaTablesMatch(got, legacy, "telegram_notification_settings", "telegram_notification_outbox") {
-		return fmt.Errorf("external schema: database does not match LanQin schema v3 (found tables: %s)", strings.Join(got, ", "))
+		return fmt.Errorf("external schema: database does not match BlueMail schema v3 (found tables: %s)", strings.Join(got, ", "))
 	}
 	statements := telegramNotificationExternalSchemaStatements()
 	if driver == databaseDriverMySQL {
@@ -845,7 +845,7 @@ func migrateExternalSchemaV5(ctx context.Context, conn *sql.Conn, driver string,
 	got := append([]string(nil), actual...)
 	sort.Strings(got)
 	if !externalSchemaTablesMatch(got, legacy, "login_rate_limits") {
-		return fmt.Errorf("external schema: database does not match LanQin schema v4 (found tables: %s)", strings.Join(got, ", "))
+		return fmt.Errorf("external schema: database does not match BlueMail schema v4 (found tables: %s)", strings.Join(got, ", "))
 	}
 	statements := loginRateLimitExternalSchemaStatements()
 	if driver == databaseDriverMySQL {
@@ -1023,7 +1023,7 @@ func migrateExternalSchemaV9(ctx context.Context, conn *sql.Conn, driver string,
 		matches = strings.Join(got, "\x00") == strings.Join(partial, "\x00")
 	}
 	if !matches {
-		return fmt.Errorf("external schema: database does not match LanQin schema v8 (found tables: %s)", strings.Join(got, ", "))
+		return fmt.Errorf("external schema: database does not match BlueMail schema v8 (found tables: %s)", strings.Join(got, ", "))
 	}
 	statements := []string{
 		// MySQL requires expression defaults for TEXT; parentheses also work in PostgreSQL.

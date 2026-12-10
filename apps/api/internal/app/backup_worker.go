@@ -5,8 +5,8 @@ import (
 	"errors"
 	"time"
 
-	"lanqin-email-api/internal/backup/catalog"
-	"lanqin-email-api/internal/backup/storage"
+	"blue-mail-api/internal/backup/catalog"
+	"blue-mail-api/internal/backup/storage"
 )
 
 func (a *App) backupUploadWorker(ctx context.Context) {

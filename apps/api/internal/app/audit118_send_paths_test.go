@@ -21,7 +21,7 @@ func audit118Client(t *testing.T, a *App) *testClient {
 	s := httptest.NewServer(a.Router())
 	t.Cleanup(s.Close)
 	c := &testClient{t: t, server: s}
-	if code := c.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
+	if code := c.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
 		t.Fatalf("login=%d", code)
 	}
 	return c
@@ -117,11 +117,11 @@ func TestAudit118InboundReplyToSurvivesImport(t *testing.T) {
 	a.updateConfig(func(c *Config) { c.MaildirRoot = root })
 	client := audit118Client(t, a)
 	_, mb := defaultAdminUserAndMailbox(t, a)
-	path := filepath.Join(root, "lanqin.local", "admin", "Maildir", "new", "audit-replyto.eml")
+	path := filepath.Join(root, "blue-mail.local", "admin", "Maildir", "new", "audit-replyto.eml")
 	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
 		t.Fatal(err)
 	}
-	raw := []byte("From: no-reply@example.test\r\nReply-To: support@example.test\r\nTo: admin@lanqin.local\r\nMessage-ID: <audit-reply-to@example.test>\r\nSubject: Please reply to support\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nSmall normal message\r\n")
+	raw := []byte("From: no-reply@example.test\r\nReply-To: support@example.test\r\nTo: admin@blue-mail.local\r\nMessage-ID: <audit-reply-to@example.test>\r\nSubject: Please reply to support\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nSmall normal message\r\n")
 	parsed, _, parseErr := a.parseMaildirMessage(raw, mb.Address)
 	if parseErr != nil || parsed.ReplyTo != "support@example.test" {
 		t.Fatalf("parser ReplyTo=%q err=%v", parsed.ReplyTo, parseErr)

@@ -12,11 +12,11 @@ import (
 	"strings"
 	"testing"
 
-	"lanqin-email-api/internal/backup/install"
+	"blue-mail-api/internal/backup/install"
 )
 
-const originalEnvironmentFixture = "LANQIN_DB_DRIVER=postgres\nLANQIN_DATABASE_URL=postgres://old:synthetic-old-secret@database/old\nLANQIN_DB_NAME=old\n"
-const nextEnvironmentFixture = "LANQIN_DB_DRIVER=postgres\nLANQIN_DATABASE_URL=postgres://new:synthetic-next-secret@database/new\nLANQIN_DB_NAME=new\n"
+const originalEnvironmentFixture = "BLUE_MAIL_DB_DRIVER=postgres\nBLUE_MAIL_DATABASE_URL=postgres://old:synthetic-old-secret@database/old\nBLUE_MAIL_DB_NAME=old\n"
+const nextEnvironmentFixture = "BLUE_MAIL_DB_DRIVER=postgres\nBLUE_MAIL_DATABASE_URL=postgres://new:synthetic-next-secret@database/new\nBLUE_MAIL_DB_NAME=new\n"
 
 func environmentConfig(t *testing.T) Config {
 	t.Helper()

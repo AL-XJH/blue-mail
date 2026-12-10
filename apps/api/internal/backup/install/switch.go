@@ -18,8 +18,8 @@ import (
 	"strings"
 	"time"
 
-	"lanqin-email-api/internal/backup"
-	"lanqin-email-api/internal/backup/online"
+	"blue-mail-api/internal/backup"
+	"blue-mail-api/internal/backup/online"
 )
 
 // Targets must be existing, stopped-service directories, not mount points.
@@ -264,7 +264,7 @@ func applyWithOps(ctx context.Context, preparedPath string, targets Targets, own
 		if err := createSwitchMarker(clone, txn, "new", root.NewToken, ops); err != nil {
 			return info, err
 		}
-		if err := ownSwitchMetadata(filepath.Join(clone, ".lanqin-restore-"+txn), ownerList[i], ops); err != nil {
+		if err := ownSwitchMetadata(filepath.Join(clone, ".blue-mail-restore-"+txn), ownerList[i], ops); err != nil {
 			return info, err
 		}
 		if root.Name == "data" {
@@ -435,7 +435,7 @@ func clonePreparedTree(ctx context.Context, source, output string, owner Owner, 
 		}
 		rel, err := filepath.Rel(source, path)
 		allowedGuard := allowActivation && rel == switchActivationName
-		if err != nil || len(rel) > 4096 || strings.Count(filepath.ToSlash(rel), "/") > 64 || (strings.HasPrefix(entry.Name(), ".lanqin-restore-") && !allowedGuard) {
+		if err != nil || len(rel) > 4096 || strings.Count(filepath.ToSlash(rel), "/") > 64 || (strings.HasPrefix(entry.Name(), ".blue-mail-restore-") && !allowedGuard) {
 			return ErrSwitchUnsafe
 		}
 		info, err := entry.Info()
@@ -674,7 +674,7 @@ func createSwitchMarker(root, txn, role, token string, ops switchOps) error {
 	if _, err := switchRealDirectory(root); err != nil {
 		return err
 	}
-	f, err := os.OpenFile(filepath.Join(root, ".lanqin-restore-"+txn), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	f, err := os.OpenFile(filepath.Join(root, ".blue-mail-restore-"+txn), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return err
 	}
@@ -776,7 +776,7 @@ func switchMarkerState(root, txn string, record switchRoot) (string, error) {
 		}
 		return "", err
 	}
-	marker := filepath.Join(root, ".lanqin-restore-"+txn)
+	marker := filepath.Join(root, ".blue-mail-restore-"+txn)
 	identity, err := pinnedInfo(marker, false)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {

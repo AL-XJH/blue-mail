@@ -10,9 +10,9 @@ import (
 	"runtime"
 	"strings"
 
-	"lanqin-email-api/internal/backup"
-	"lanqin-email-api/internal/backup/nativedb"
-	"lanqin-email-api/internal/backup/online"
+	"blue-mail-api/internal/backup"
+	"blue-mail-api/internal/backup/nativedb"
+	"blue-mail-api/internal/backup/online"
 )
 
 // VerifyNativeStaged verifies every actual staged file against the previously
@@ -55,7 +55,7 @@ func VerifyNativeStaged(ctx context.Context, container, driver, expectedReportSH
 	if err != nil {
 		return empty, err
 	}
-	if _, ok := files["data/lanqin.db"]; ok {
+	if _, ok := files["data/blue-mail.db"]; ok {
 		return empty, errInvalid
 	}
 	reportInfo := files[reportName]

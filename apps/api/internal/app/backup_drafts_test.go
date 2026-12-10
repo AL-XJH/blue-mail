@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"lanqin-email-api/internal/backup/online"
+	"blue-mail-api/internal/backup/online"
 )
 
 const backupDraftFixtureID = "msg_backup_draft"

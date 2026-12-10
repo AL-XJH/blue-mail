@@ -8,7 +8,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
-	"lanqin-email-api/internal/backup/storage"
+	"blue-mail-api/internal/backup/storage"
 )
 
 var (

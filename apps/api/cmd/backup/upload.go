@@ -10,7 +10,7 @@ import (
 	"os"
 	"strings"
 
-	"lanqin-email-api/internal/backup/storage"
+	"blue-mail-api/internal/backup/storage"
 )
 
 func runUpload(ctx context.Context, args []string, stdout, stderr io.Writer) error {
@@ -52,9 +52,9 @@ func runUpload(ctx context.Context, args []string, stdout, stderr io.Writer) err
 		return err
 	}
 	if *resumeDir != "" {
-		key, err := base64.StdEncoding.Strict().DecodeString(strings.TrimSpace(os.Getenv("LANQIN_BACKUP_SECRET_KEY")))
+		key, err := base64.StdEncoding.Strict().DecodeString(strings.TrimSpace(os.Getenv("BLUE_MAIL_BACKUP_SECRET_KEY")))
 		if err != nil || len(key) != 32 {
-			return errors.New("upload checkpoints require LANQIN_BACKUP_SECRET_KEY as a Base64-encoded 32-byte key")
+			return errors.New("upload checkpoints require BLUE_MAIL_BACKUP_SECRET_KEY as a Base64-encoded 32-byte key")
 		}
 		store, err := storage.OpenFileCheckpointStore(*resumeDir, *resumeID, key)
 		clear(key)

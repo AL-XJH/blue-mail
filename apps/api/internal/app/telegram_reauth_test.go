@@ -16,7 +16,7 @@ func TestTelegramSettingsChangeRequiresCurrentPassword(t *testing.T) {
 	telegram := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if strings.HasSuffix(r.URL.Path, "/getMe") {
-			_, _ = io.WriteString(w, `{"ok":true,"result":{"username":"lanqin_test_bot"}}`)
+			_, _ = io.WriteString(w, `{"ok":true,"result":{"username":"blue_mail_test_bot"}}`)
 			return
 		}
 		_, _ = io.WriteString(w, `{"ok":true,"result":{}}`)

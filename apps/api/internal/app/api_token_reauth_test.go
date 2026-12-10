@@ -15,7 +15,7 @@ func TestAPITokenCreationRequiresCurrentPassword(t *testing.T) {
 	defer ts.Close()
 
 	admin := &testClient{t: t, server: ts}
-	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
+	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
 		t.Fatalf("login code=%d", code)
 	}
 	countTokens := func() int {
@@ -55,7 +55,7 @@ func TestAPITokenCreationRequiresCurrentPassword(t *testing.T) {
 		t.Fatalf("created token=%+v", created)
 	}
 	// 成功后再认证失败计数被清零，不会因为一次输错就把自己锁住。
-	if retryAfter, err := a.checkLoginRateLimit(t.Context(), "admin@lanqin.local", "127.0.0.1"); err != nil || retryAfter > 0 {
+	if retryAfter, err := a.checkLoginRateLimit(t.Context(), "admin@blue-mail.local", "127.0.0.1"); err != nil || retryAfter > 0 {
 		t.Fatalf("rate limit after success retryAfter=%v err=%v", retryAfter, err)
 	}
 
@@ -84,7 +84,7 @@ func TestAuthEndpointsRejectOversizedBody(t *testing.T) {
 
 	client := &testClient{t: t, server: ts}
 	// 正常大小的错口令走完整登录逻辑，返回 401（不是 400）。
-	if code := client.do("POST", "/api/auth/login", map[string]any{"email": "admin@lanqin.local", "password": "wrong"}, &map[string]any{}); code != http.StatusUnauthorized {
+	if code := client.do("POST", "/api/auth/login", map[string]any{"email": "admin@blue-mail.local", "password": "wrong"}, &map[string]any{}); code != http.StatusUnauthorized {
 		t.Fatalf("normal-size login code=%d, want 401", code)
 	}
 	huge := strings.Repeat("a", int(maxAuthRequestBodyBytes)+1024)

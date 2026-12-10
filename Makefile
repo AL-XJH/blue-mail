@@ -78,7 +78,7 @@ dev-clean: ## 停止并清理开发环境（删除数据卷）
 	@echo "开发环境已清理"
 
 docker-build: ## 构建 Docker 镜像
-	docker build -f deploy/all-in-one/Dockerfile -t lanqin-email:latest .
+	docker build -f deploy/all-in-one/Dockerfile -t blue-mail:latest .
 
 docker-build-dev: ## 构建开发 Docker 镜像
-	docker build -f Dockerfile.dev -t lanqin-email:dev .
+	docker build -f Dockerfile.dev -t blue-mail:dev .

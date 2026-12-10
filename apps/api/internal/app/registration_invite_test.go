@@ -13,7 +13,7 @@ func TestInvitationRegistrationLifecycle(t *testing.T) {
 	ts := httptest.NewServer(a.Router())
 	defer ts.Close()
 	admin := &testClient{t: t, server: ts}
-	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
+	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
 		t.Fatalf("admin login code=%d", code)
 	}
 
@@ -41,7 +41,7 @@ func TestInvitationRegistrationLifecycle(t *testing.T) {
 	if code, body := register(&testClient{t: t, server: ts}, "invalid@example.test", "WRONG-CODE"); code != http.StatusForbidden {
 		t.Fatalf("invalid invite code=%d body=%v", code, body)
 	}
-	if code, body := register(&testClient{t: t, server: ts}, "admin@lanqin.local", "WRONG-CODE"); code != http.StatusForbidden {
+	if code, body := register(&testClient{t: t, server: ts}, "admin@blue-mail.local", "WRONG-CODE"); code != http.StatusForbidden {
 		t.Fatalf("invalid invite must not reveal existing email code=%d body=%v", code, body)
 	}
 	var reservedBody map[string]any
@@ -91,7 +91,7 @@ func TestInvitationRegistrationPublicSettings(t *testing.T) {
 	ts := httptest.NewServer(a.Router())
 	defer ts.Close()
 	client := &testClient{t: t, server: ts}
-	if code := client.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
+	if code := client.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
 		t.Fatalf("admin login code=%d", code)
 	}
 	var systemSettings SystemSettings

@@ -158,7 +158,7 @@ func TestTelegramQueuedNotificationNotSentAfterUserDisabled(t *testing.T) {
 	telegram := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if strings.HasSuffix(r.URL.Path, "/getMe") {
-			_, _ = io.WriteString(w, `{"ok":true,"result":{"username":"lanqin_test_bot"}}`)
+			_, _ = io.WriteString(w, `{"ok":true,"result":{"username":"blue_mail_test_bot"}}`)
 			return
 		}
 		if strings.HasSuffix(r.URL.Path, "/setWebhook") || strings.HasSuffix(r.URL.Path, "/setChatMenuButton") {
@@ -323,7 +323,7 @@ func TestSendQueueLeaseRenewalKeepsActiveDelivery(t *testing.T) {
 		UserID: user.ID, MailboxID: mb.ID, Source: sendSourceWebmail,
 		MailFrom: mb.Address, HeaderFrom: mb.Address,
 		Recipients: []string{"person@example.com"},
-		MIMEBytes:  []byte("From: admin@lanqin.local\r\nTo: person@example.com\r\nSubject: slow\r\n\r\nbody"),
+		MIMEBytes:  []byte("From: admin@blue-mail.local\r\nTo: person@example.com\r\nSubject: slow\r\n\r\nbody"),
 		Now:        now,
 	})
 	if err != nil {
@@ -583,7 +583,7 @@ func TestMailParseTreatsNamedHTMLAsBody(t *testing.T) {
 	a := newTestApp(t)
 	raw := strings.Join([]string{
 		"From: sender@example.test",
-		"To: admin@lanqin.local",
+		"To: admin@blue-mail.local",
 		"Subject: named body",
 		"Message-ID: <named-body@example.test>",
 		"MIME-Version: 1.0",
@@ -614,7 +614,7 @@ func TestMailParseSurvivesBrokenPartEncoding(t *testing.T) {
 	a := newTestApp(t)
 	raw := strings.Join([]string{
 		"From: sender@example.test",
-		"To: admin@lanqin.local",
+		"To: admin@blue-mail.local",
 		"Subject: broken part",
 		"Message-ID: <broken-part@example.test>",
 		"MIME-Version: 1.0",

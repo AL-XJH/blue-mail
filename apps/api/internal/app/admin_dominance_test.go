@@ -14,7 +14,7 @@ func TestDelegatedAdminCannotResetSuperAdminPassword(t *testing.T) {
 	defer ts.Close()
 	admin := &testClient{t: t, server: ts}
 	var login map[string]any
-	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
+	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
 		t.Fatalf("admin login=%d", code)
 	}
 	var group struct {
@@ -29,7 +29,7 @@ func TestDelegatedAdminCannotResetSuperAdminPassword(t *testing.T) {
 		ID string `json:"id"`
 	}
 	if code := admin.do("POST", "/api/admin/users", map[string]any{
-		"email": "desk@lanqin.local", "displayName": "Desk", "password": "Password123!", "role": "user", "permissionGroupIds": []string{group.ID},
+		"email": "desk@blue-mail.local", "displayName": "Desk", "password": "Password123!", "role": "user", "permissionGroupIds": []string{group.ID},
 	}, &desk); code != http.StatusCreated && code != http.StatusOK {
 		t.Fatalf("create desk=%d", code)
 	}
@@ -37,12 +37,12 @@ func TestDelegatedAdminCannotResetSuperAdminPassword(t *testing.T) {
 		ID string `json:"id"`
 	}
 	if code := admin.do("POST", "/api/admin/users", map[string]any{
-		"email": "target-admin@lanqin.local", "displayName": "Target Admin", "password": "Password123!", "role": "admin",
+		"email": "target-admin@blue-mail.local", "displayName": "Target Admin", "password": "Password123!", "role": "admin",
 	}, &target); code != http.StatusCreated && code != http.StatusOK {
 		t.Fatalf("create target admin=%d", code)
 	}
 	deskClient := &testClient{t: t, server: ts}
-	if code := deskClient.do("POST", "/api/auth/login", map[string]string{"email": "desk@lanqin.local", "password": "Password123!"}, &login); code != http.StatusOK {
+	if code := deskClient.do("POST", "/api/auth/login", map[string]string{"email": "desk@blue-mail.local", "password": "Password123!"}, &login); code != http.StatusOK {
 		t.Fatalf("desk login=%d", code)
 	}
 	var body map[string]any
@@ -57,7 +57,7 @@ func TestOpenAPIDelegatedAdminCannotDeleteSuperAdminMailbox(t *testing.T) {
 	defer ts.Close()
 	admin := &testClient{t: t, server: ts}
 	var login map[string]any
-	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
+	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
 		t.Fatalf("admin login=%d", code)
 	}
 	var group struct {
@@ -72,16 +72,16 @@ func TestOpenAPIDelegatedAdminCannotDeleteSuperAdminMailbox(t *testing.T) {
 		ID string `json:"id"`
 	}
 	if code := admin.do("POST", "/api/admin/users", map[string]any{
-		"email": "delete-desk@lanqin.local", "displayName": "Delete Desk", "password": "Password123!", "role": "user", "permissionGroupIds": []string{group.ID},
+		"email": "delete-desk@blue-mail.local", "displayName": "Delete Desk", "password": "Password123!", "role": "user", "permissionGroupIds": []string{group.ID},
 	}, &desk); code != http.StatusCreated && code != http.StatusOK {
 		t.Fatalf("create desk=%d", code)
 	}
-	target, err := a.mailboxByAddress(context.Background(), "admin@lanqin.local")
+	target, err := a.mailboxByAddress(context.Background(), "admin@blue-mail.local")
 	if err != nil {
 		t.Fatalf("load admin mailbox: %v", err)
 	}
 	deskClient := &testClient{t: t, server: ts}
-	if code := deskClient.do("POST", "/api/auth/login", map[string]string{"email": "delete-desk@lanqin.local", "password": "Password123!"}, &login); code != http.StatusOK {
+	if code := deskClient.do("POST", "/api/auth/login", map[string]string{"email": "delete-desk@blue-mail.local", "password": "Password123!"}, &login); code != http.StatusOK {
 		t.Fatalf("desk login=%d", code)
 	}
 	token := createTestAPITokenWithScopes(t, deskClient, "delete-desk", []string{"mailboxes:write"})
@@ -101,7 +101,7 @@ func TestOpenAPIMailboxPasswordResetRequiresDedicatedScope(t *testing.T) {
 	defer ts.Close()
 	admin := &testClient{t: t, server: ts}
 	var login map[string]any
-	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
+	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
 		t.Fatalf("admin login=%d", code)
 	}
 	var group struct {
@@ -116,7 +116,7 @@ func TestOpenAPIMailboxPasswordResetRequiresDedicatedScope(t *testing.T) {
 		ID string `json:"id"`
 	}
 	if code := admin.do("POST", "/api/admin/users", map[string]any{
-		"email": "password-desk@lanqin.local", "displayName": "Password Desk", "password": "Password123!", "role": "user", "permissionGroupIds": []string{group.ID},
+		"email": "password-desk@blue-mail.local", "displayName": "Password Desk", "password": "Password123!", "role": "user", "permissionGroupIds": []string{group.ID},
 	}, &desk); code != http.StatusCreated && code != http.StatusOK {
 		t.Fatalf("create desk=%d", code)
 	}
@@ -124,7 +124,7 @@ func TestOpenAPIMailboxPasswordResetRequiresDedicatedScope(t *testing.T) {
 		ID string `json:"id"`
 	}
 	if code := admin.do("POST", "/api/admin/users", map[string]any{
-		"email": "reset-target@lanqin.local", "displayName": "Reset Target", "password": "Password123!", "role": "user",
+		"email": "reset-target@blue-mail.local", "displayName": "Reset Target", "password": "Password123!", "role": "user",
 	}, &targetUser); code != http.StatusCreated && code != http.StatusOK {
 		t.Fatalf("create target=%d", code)
 	}
@@ -134,7 +134,7 @@ func TestOpenAPIMailboxPasswordResetRequiresDedicatedScope(t *testing.T) {
 	}
 	target := createTestMailbox(t, admin, domainID, "reset-target", "Reset Target", "Password123!", map[string]any{"userId": targetUser.ID})
 	deskClient := &testClient{t: t, server: ts}
-	if code := deskClient.do("POST", "/api/auth/login", map[string]string{"email": "password-desk@lanqin.local", "password": "Password123!"}, &login); code != http.StatusOK {
+	if code := deskClient.do("POST", "/api/auth/login", map[string]string{"email": "password-desk@blue-mail.local", "password": "Password123!"}, &login); code != http.StatusOK {
 		t.Fatalf("desk login=%d", code)
 	}
 	mailboxToken := createTestAPITokenWithScopes(t, deskClient, "mailbox-write", []string{"mailboxes:write"})
@@ -149,7 +149,7 @@ func TestOpenAPIMailboxPasswordResetRequiresDedicatedScope(t *testing.T) {
 		t.Fatalf("users:reset-password reset=%d body=%v", code, body)
 	}
 	loginClient := &testClient{t: t, server: ts}
-	if code := loginClient.do("POST", "/api/auth/login", map[string]string{"email": "reset-target@lanqin.local", "password": "Reset12345!"}, &login); code != http.StatusOK {
+	if code := loginClient.do("POST", "/api/auth/login", map[string]string{"email": "reset-target@blue-mail.local", "password": "Reset12345!"}, &login); code != http.StatusOK {
 		t.Fatalf("target login with new password=%d", code)
 	}
 }

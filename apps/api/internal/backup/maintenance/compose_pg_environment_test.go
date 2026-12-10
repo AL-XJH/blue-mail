@@ -27,7 +27,7 @@ func TestComposePGSessionOverridesRejectedInEveryRenderedApplicationRole(t *test
 		cfg.Mode = mode
 		roles := []string{"api", "postfix", "dovecot", "rspamd"}
 		if mode == "all-in-one" {
-			roles = []string{"lanqin-email"}
+			roles = []string{"blue-mail"}
 		}
 		for _, role := range roles {
 			for key, value := range values {
@@ -36,10 +36,10 @@ func TestComposePGSessionOverridesRejectedInEveryRenderedApplicationRole(t *test
 					fake.setDeployment("postgres", composeDatabaseIdentity{"database", "5432", "new", "new", "synthetic-next-secret"})
 					service := fake.deployment.Services[role]
 					// Official deployment variables remain supported.
-					service.Environment["LANQIN_POSTGRES_DATABASE"] = composeString("new")
+					service.Environment["BLUE_MAIL_POSTGRES_DATABASE"] = composeString("new")
 					fake.deployment.Services[role] = service
 					if err := validateComposeRuntime(cfg, fake.deployment, true); err != nil {
-						t.Fatal("official LANQIN_POSTGRES variables were rejected", err)
+						t.Fatal("official BLUE_MAIL_POSTGRES variables were rejected", err)
 					}
 					service.Environment[key] = composeString(value)
 					if err := validateComposeRuntime(cfg, fake.deployment, true); err == nil {

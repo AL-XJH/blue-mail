@@ -27,21 +27,21 @@ pnpm --dir apps/web dev          # http://localhost:5173
 
 # 后端
 cd apps/api
-LANQIN_ADDR=:8080 \
-LANQIN_DB_PATH=/tmp/bluemail/lanqin.db \
-LANQIN_DATA_DIR=/tmp/bluemail \
-LANQIN_ADMIN_EMAIL=admin@local.test \
-LANQIN_ADMIN_PASSWORD='DevPassword123!' \
-LANQIN_PUBLIC_HOSTNAME=localhost \
-LANQIN_PUBLIC_BASE_URL=http://localhost:5173 \
-LANQIN_ALLOW_INSECURE_HTTP=true \
+BLUE_MAIL_ADDR=:8080 \
+BLUE_MAIL_DB_PATH=/tmp/bluemail/blue-mail.db \
+BLUE_MAIL_DATA_DIR=/tmp/bluemail \
+BLUE_MAIL_ADMIN_EMAIL=admin@local.test \
+BLUE_MAIL_ADMIN_PASSWORD='DevPassword123!' \
+BLUE_MAIL_PUBLIC_HOSTNAME=localhost \
+BLUE_MAIL_PUBLIC_BASE_URL=http://localhost:5173 \
+BLUE_MAIL_ALLOW_INSECURE_HTTP=true \
 go run ./cmd/server            # 健康检查 GET /healthz，就绪 GET /readyz
 
 # 或者整栈进容器
 make dev-up                     # Web 5173 / API 8080
 ```
 
-`LANQIN_PUBLIC_BASE_URL` 必须和浏览器实际访问的 Origin 一致，否则登录会被跨站防护拒掉（403）。本地 http 需同时开 `LANQIN_ALLOW_INSECURE_HTTP=true`。
+`BLUE_MAIL_PUBLIC_BASE_URL` 必须和浏览器实际访问的 Origin 一致，否则登录会被跨站防护拒掉（403）。本地 http 需同时开 `BLUE_MAIL_ALLOW_INSECURE_HTTP=true`。
 
 ## 门禁
 
@@ -64,16 +64,16 @@ docker compose -f deploy/docker-compose.yml up -d
 curl -sk https://<你的域名>/readyz
 ```
 
-关键环境变量：`LANQIN_PUBLIC_HOSTNAME`、`LANQIN_PUBLIC_BASE_URL`、`LANQIN_ADMIN_EMAIL`、`LANQIN_ADMIN_PASSWORD`、`LANQIN_TLS_CERT_FILE` / `LANQIN_TLS_KEY_FILE`、`LANQIN_DATA_DIR`（默认 `/data`）。
+关键环境变量：`BLUE_MAIL_PUBLIC_HOSTNAME`、`BLUE_MAIL_PUBLIC_BASE_URL`、`BLUE_MAIL_ADMIN_EMAIL`、`BLUE_MAIL_ADMIN_PASSWORD`、`BLUE_MAIL_TLS_CERT_FILE` / `BLUE_MAIL_TLS_KEY_FILE`、`BLUE_MAIL_DATA_DIR`（默认 `/data`）。
 
-对外只开 80/443、25、465、587、993、995；8080 与 DNS 端口留在容器内部。第三方客户端走 SMTP 465/587、IMAP 993、POP3 995，证书须匹配 `LANQIN_PUBLIC_HOSTNAME`。
+对外只开 80/443、25、465、587、993、995；8080 与 DNS 端口留在容器内部。第三方客户端走 SMTP 465/587、IMAP 993、POP3 995，证书须匹配 `BLUE_MAIL_PUBLIC_HOSTNAME`。
 
 备份与恢复、原生机部署、镜像构建分别见 [`deploy/README.md`](./deploy/README.md)、[`docs/native-deployment.md`](./docs/native-deployment.md)、[`docs/docker-release-build.md`](./docs/docker-release-build.md)。
 
 ## 运维要点
 
-- 备份包含 SQLite 一致快照、`.env`、DKIM 私钥、Maildir、附件和 TOTP 种子，默认落 `/root/lanqin-backups/<时间戳>/`，保留 14 天。
-- 恢复前先停容器，并删掉 `data/lanqin.db-wal` / `data/lanqin.db-shm`，否则旧 WAL 会回放到恢复的库上。
+- 备份包含 SQLite 一致快照、`.env`、DKIM 私钥、Maildir、附件和 TOTP 种子，默认落 `/root/blue-mail-backups/<时间戳>/`，保留 14 天。
+- 恢复前先停容器，并删掉 `data/blue-mail.db-wal` / `data/blue-mail.db-shm`，否则旧 WAL 会回放到恢复的库上。
 - `/auth-policy` 用 `/data/auth-policy-secret` 共享密钥，secret 为空直接拒绝。
 - 生产必须改掉默认管理员密码；`.env`、SQLite、Maildir、DKIM 私钥只给必要用户读权限。
 
@@ -86,4 +86,4 @@ curl -sk https://<你的域名>/readyz
 
 ## 许可
 
-代码派生自 GPLv3 项目 LanQin-Email，按 [GNU GPL v3 only](./LICENSE) 发布；第三方组件保留各自许可证与版权声明。
+代码派生自 GPLv3 项目 BlueMail，按 [GNU GPL v3 only](./LICENSE) 发布；第三方组件保留各自许可证与版权声明。

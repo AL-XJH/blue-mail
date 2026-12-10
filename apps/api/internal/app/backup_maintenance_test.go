@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"lanqin-email-api/internal/backup/maintenancehost"
-	"lanqin-email-api/internal/backup/storage"
+	"blue-mail-api/internal/backup/maintenancehost"
+	"blue-mail-api/internal/backup/storage"
 )
 
 type fakeBackupMaintenanceClient struct {
@@ -237,12 +237,12 @@ func TestBackupMaintenanceHTTPSourcePlanAndInputBoundaries(t *testing.T) {
 }
 
 func TestBackupMaintenanceSocketConfigAndStatusSanitization(t *testing.T) {
-	t.Setenv("LANQIN_BACKUP_MAINTENANCE_SOCKET", "")
+	t.Setenv("BLUE_MAIL_BACKUP_MAINTENANCE_SOCKET", "")
 	if cfg := LoadConfig(); cfg.BackupMaintenanceSocket != "" {
 		t.Fatal("maintenance helper enabled by default")
 	}
 	socket := filepath.Join(t.TempDir(), "fixed-helper.sock")
-	t.Setenv("LANQIN_BACKUP_MAINTENANCE_SOCKET", socket)
+	t.Setenv("BLUE_MAIL_BACKUP_MAINTENANCE_SOCKET", socket)
 	if cfg := LoadConfig(); cfg.BackupMaintenanceSocket != socket {
 		t.Fatal("explicit helper socket not loaded")
 	}

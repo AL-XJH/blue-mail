@@ -23,7 +23,7 @@ type driveRecoveryFile struct {
 }
 
 func validDriveRecoveryFile(d Destination, item driveRecoveryFile) bool {
-	name := strings.TrimSuffix(strings.TrimPrefix(item.Name, "lanqin-recovery-"), recoveryIndexSuffix)
+	name := strings.TrimSuffix(strings.TrimPrefix(item.Name, "blue-mail-recovery-"), recoveryIndexSuffix)
 	size, err := strconv.ParseInt(item.Size, 10, 64)
 	parent := false
 	for _, id := range item.Parents {
@@ -31,7 +31,7 @@ func validDriveRecoveryFile(d Destination, item driveRecoveryFile) bool {
 			parent = true
 		}
 	}
-	return ValidDriveID(item.ID) && strings.HasPrefix(item.Name, "lanqin-recovery-") && strings.HasSuffix(item.Name, recoveryIndexSuffix) && ValidDriveID(name) && err == nil && size > 0 && size <= MaxRecoveryIndexBytes && item.MIME == "application/json" && !item.Trashed && parent && identifierPattern.MatchString(item.Properties["lanqinDestination"]) && item.Properties["lanqinRecoveryIndex"] == "1"
+	return ValidDriveID(item.ID) && strings.HasPrefix(item.Name, "blue-mail-recovery-") && strings.HasSuffix(item.Name, recoveryIndexSuffix) && ValidDriveID(name) && err == nil && size > 0 && size <= MaxRecoveryIndexBytes && item.MIME == "application/json" && !item.Trashed && parent && identifierPattern.MatchString(item.Properties["blueMailDestination"]) && item.Properties["blueMailRecoveryIndex"] == "1"
 }
 
 func getDriveRecoveryIndex(ctx context.Context, d Destination, id string, c Credentials, client *http.Client) ([]byte, driveRecoveryFile, error) {
@@ -68,7 +68,7 @@ func getDriveRecoveryIndex(ctx context.Context, d Destination, id string, c Cred
 }
 
 func publishDriveRecoveryIndex(ctx context.Context, d Destination, object string, document, key []byte, c Credentials, client *http.Client, guard func() error) ([]byte, error) {
-	name := "lanqin-recovery-" + object + recoveryIndexSuffix
+	name := "blue-mail-recovery-" + object + recoveryIndexSuffix
 	existing, err := findDriveRecoveryIndex(ctx, d, object, name, document, key, c, client)
 	if err != nil || existing != nil {
 		return existing, err
@@ -91,7 +91,7 @@ func publishDriveRecoveryIndex(ctx context.Context, d Destination, object string
 	if err != nil || recoveryJSON(idsBody, &ids) != nil || len(ids.IDs) != 1 || !ValidDriveID(ids.IDs[0]) || ids.IDs[0] == object {
 		return nil, errRecoveryRemote
 	}
-	metadata, _ := json.Marshal(map[string]any{"id": ids.IDs[0], "name": name, "mimeType": "application/json", "parents": []string{d.Drive.FolderID}, "appProperties": map[string]string{"lanqinRecoveryIndex": "1", "lanqinDestination": d.ID}})
+	metadata, _ := json.Marshal(map[string]any{"id": ids.IDs[0], "name": name, "mimeType": "application/json", "parents": []string{d.Drive.FolderID}, "appProperties": map[string]string{"blueMailRecoveryIndex": "1", "blueMailDestination": d.ID}})
 	var body bytes.Buffer
 	writer := multipart.NewWriter(&body)
 	for _, part := range []struct {
@@ -137,14 +137,14 @@ func publishDriveRecoveryIndex(ctx context.Context, d Destination, object string
 		return nil, errRecoveryRemote
 	}
 	actual, item, err := getDriveRecoveryIndex(ctx, d, result.ID, c, client)
-	if err != nil || item.Name != name || item.Properties["lanqinDestination"] != d.ID {
+	if err != nil || item.Name != name || item.Properties["blueMailDestination"] != d.ID {
 		return nil, errRecoveryRemote
 	}
 	return actual, nil
 }
 
 func findDriveRecoveryIndex(ctx context.Context, d Destination, object, name string, document, key []byte, c Credentials, client *http.Client) ([]byte, error) {
-	query := "'" + d.Drive.FolderID + "' in parents and trashed = false and name = '" + name + "' and appProperties has { key='lanqinRecoveryIndex' and value='1' }"
+	query := "'" + d.Drive.FolderID + "' in parents and trashed = false and name = '" + name + "' and appProperties has { key='blueMailRecoveryIndex' and value='1' }"
 	values := url.Values{"q": {query}, "fields": {"nextPageToken,incompleteSearch,files(id,name,size,mimeType,trashed,parents,appProperties)"}, "pageSize": {strconv.Itoa(maxRecoveryIndexes)}, "spaces": {"drive"}}
 	response, err := driveRequest(ctx, client, http.MethodGet, driveFiles+"?"+values.Encode(), c.DriveAccessToken, nil)
 	if err != nil {
@@ -175,7 +175,7 @@ func findDriveRecoveryIndex(ctx context.Context, d Destination, object, name str
 		}
 		seen[hint.ID] = true
 		actual, item, err := getDriveRecoveryIndex(ctx, d, hint.ID, c, client)
-		if err != nil || item.Name != name || item.Properties["lanqinDestination"] != d.ID {
+		if err != nil || item.Name != name || item.Properties["blueMailDestination"] != d.ID {
 			return nil, errRecoveryRemote
 		}
 		entry, err := OpenRecoveryIndex(d, actual, key)
@@ -188,7 +188,7 @@ func findDriveRecoveryIndex(ctx context.Context, d Destination, object, name str
 }
 
 func discoverDriveRecoveryIndexes(ctx context.Context, d Destination, key []byte, c Credentials, client *http.Client) ([][]byte, error) {
-	query := "'" + d.Drive.FolderID + "' in parents and trashed = false and appProperties has { key='lanqinRecoveryIndex' and value='1' }"
+	query := "'" + d.Drive.FolderID + "' in parents and trashed = false and appProperties has { key='blueMailRecoveryIndex' and value='1' }"
 	next := ""
 	seenTokens, seenFiles := map[string]bool{}, map[string]bool{}
 	items := []driveRecoveryFile{}
@@ -236,11 +236,11 @@ func discoverDriveRecoveryIndexes(ctx context.Context, d Destination, key []byte
 	documents := make([][]byte, 0, len(items))
 	for _, hint := range items {
 		document, item, err := getDriveRecoveryIndex(ctx, d, hint.ID, c, client)
-		if err != nil || item.Properties["lanqinDestination"] != hint.Properties["lanqinDestination"] {
+		if err != nil || item.Properties["blueMailDestination"] != hint.Properties["blueMailDestination"] {
 			return nil, errRecoveryRemote
 		}
 		entry, err := OpenRecoveryIndex(d, document, key)
-		if err != nil || entry.DestinationID != item.Properties["lanqinDestination"] || item.Name != "lanqin-recovery-"+entry.ObjectKey+recoveryIndexSuffix {
+		if err != nil || entry.DestinationID != item.Properties["blueMailDestination"] || item.Name != "blue-mail-recovery-"+entry.ObjectKey+recoveryIndexSuffix {
 			return nil, errRecoveryRemote
 		}
 		documents = append(documents, document)

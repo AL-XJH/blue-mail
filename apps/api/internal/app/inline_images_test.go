@@ -13,7 +13,7 @@ import (
 )
 
 const inlineImageRawMail = `From: Sender <sender@example.test>
-To: admin@lanqin.local
+To: admin@blue-mail.local
 Subject: inline logo
 MIME-Version: 1.0
 Content-Type: multipart/related; boundary="rel-boundary"
@@ -36,7 +36,7 @@ iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAA
 // 读取路径改由附件接口按 cid 映射，所以入库必须保留 cid: 引用。
 func TestParseInlineImageKeepsCIDReference(t *testing.T) {
 	a := newTestApp(t)
-	msg, attachments, err := a.parseMaildirMessage([]byte(inlineImageRawMail), "admin@lanqin.local")
+	msg, attachments, err := a.parseMaildirMessage([]byte(inlineImageRawMail), "admin@blue-mail.local")
 	if err != nil {
 		t.Fatal(err)
 	}

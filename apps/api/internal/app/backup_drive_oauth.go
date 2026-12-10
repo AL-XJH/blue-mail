@@ -13,9 +13,9 @@ import (
 	"strings"
 	"time"
 
+	"blue-mail-api/internal/backup/storage"
 	"github.com/go-chi/chi/v5"
 	"golang.org/x/oauth2"
-	"lanqin-email-api/internal/backup/storage"
 )
 
 const backupDriveScope = "https://www.googleapis.com/auth/drive.file"

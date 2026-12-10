@@ -9,7 +9,7 @@
         "endpoint": "https://r2.example.invalid",
         "region": "auto",
         "bucket": "mail-backups",
-        "prefix": "lanqin",
+        "prefix": "blue-mail",
         "path_style": true,
         "access_key_id_env": "BACKUP_R2_ACCESS_KEY_ID",
         "secret_access_key_env": "BACKUP_R2_SECRET_ACCESS_KEY"
@@ -23,7 +23,7 @@
         "endpoint": "https://b2.example.invalid",
         "region": "replace-with-region",
         "bucket": "mail-backups",
-        "prefix": "lanqin",
+        "prefix": "blue-mail",
         "path_style": true,
         "access_key_id_env": "BACKUP_B2_ACCESS_KEY_ID",
         "secret_access_key_env": "BACKUP_B2_SECRET_ACCESS_KEY"
@@ -37,7 +37,7 @@
         "endpoint": "https://s3.example.invalid",
         "region": "replace-with-region",
         "bucket": "mail-backups",
-        "prefix": "lanqin",
+        "prefix": "blue-mail",
         "path_style": true,
         "access_key_id_env": "BACKUP_S3_3_ACCESS_KEY_ID",
         "secret_access_key_env": "BACKUP_S3_3_SECRET_ACCESS_KEY",

@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"lanqin-email-api/internal/backup/storage"
+	"blue-mail-api/internal/backup/storage"
 )
 
 func TestPublishIndexCLIRequiresTrustedReceiptAndExplicitKeyBeforeRemoteWork(t *testing.T) {

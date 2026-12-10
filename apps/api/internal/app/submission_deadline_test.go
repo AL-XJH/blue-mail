@@ -16,14 +16,14 @@ func TestSubmissionDatabaseWorkOutlivesUploadDeadline(t *testing.T) {
 	stopTestWorkers(a)
 	a.updateConfig(func(cfg *Config) { cfg.SMTPHost = "smtp.example.test" })
 
-	user, mb, err := a.authenticateSubmission(context.Background(), "admin@lanqin.local", "ChangeMe123!")
+	user, mb, err := a.authenticateSubmission(context.Background(), "admin@blue-mail.local", "ChangeMe123!")
 	if err != nil {
 		t.Fatalf("authenticateSubmission: %v", err)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
 	defer cancel()
 	time.Sleep(25 * time.Millisecond) // 模拟正文传输吃掉了命令预算
-	raw := submissionRaw("admin@lanqin.local", "person@example.test", "<slow-upload@example.test>")
+	raw := submissionRaw("admin@blue-mail.local", "person@example.test", "<slow-upload@example.test>")
 	if err := a.submitSMTPMessage(ctx, user, mb, mb.Address, []string{"person@example.test"}, strings.NewReader(raw)); err != nil {
 		t.Fatalf("submit after long body read: %v", err)
 	}

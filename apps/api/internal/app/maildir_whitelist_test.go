@@ -22,7 +22,7 @@ func TestWhitelistRescuesFirstImportFromSpam(t *testing.T) {
 			ts := httptest.NewServer(a.Router())
 			defer ts.Close()
 			client := &testClient{t: t, server: ts}
-			if code := client.do(http.MethodPost, "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
+			if code := client.do(http.MethodPost, "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
 				t.Fatal(code)
 			}
 			mailboxID := mb.ID
@@ -32,12 +32,12 @@ func TestWhitelistRescuesFirstImportFromSpam(t *testing.T) {
 			if code := client.do(http.MethodPost, "/api/me/allowed-senders", map[string]string{"mailboxId": mailboxID, "email": "trusted@example.test"}, nil); code != http.StatusCreated {
 				t.Fatal(code)
 			}
-			spam := filepath.Join(root, "lanqin.local", "admin", "Maildir", ".Spam", "new")
+			spam := filepath.Join(root, "blue-mail.local", "admin", "Maildir", ".Spam", "new")
 			if err := os.MkdirAll(spam, 0755); err != nil {
 				t.Fatal(err)
 			}
 			for i, from := range []string{"trusted@example.test", "unknown@example.test"} {
-				raw := fmt.Sprintf("From: %s\r\nTo: admin@lanqin.local\r\nMessage-ID: <whitelist-spam-%d@example.test>\r\nSubject: safe synthetic fixture\r\nX-Spam-Status: Yes, score=8 required=6\r\n\r\nBody.\r\n", from, i)
+				raw := fmt.Sprintf("From: %s\r\nTo: admin@blue-mail.local\r\nMessage-ID: <whitelist-spam-%d@example.test>\r\nSubject: safe synthetic fixture\r\nX-Spam-Status: Yes, score=8 required=6\r\n\r\nBody.\r\n", from, i)
 				if err := os.WriteFile(filepath.Join(spam, fmt.Sprintf("fixture-%d", i)), []byte(raw), 0600); err != nil {
 					t.Fatal(err)
 				}

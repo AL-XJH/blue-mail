@@ -69,7 +69,7 @@ function splitRecipients(value: string) {
     .filter(Boolean)
 }
 
-const MINI_MAILBOX_STORAGE_KEY = "lanqin.mini.mailbox"
+const MINI_MAILBOX_STORAGE_KEY = "blue-mail.mini.mailbox"
 
 function readStoredMailboxId() {
   try {

@@ -28,11 +28,11 @@ func newTestAppBehindProxy(t *testing.T) *App {
 	dir := newTestDir(t)
 	return newTestAppWithConfig(t, Config{
 		Addr:              ":0",
-		DBPath:            filepath.Join(dir, "lanqin.db"),
+		DBPath:            filepath.Join(dir, "blue-mail.db"),
 		DataDir:           filepath.Join(dir, "data"),
-		CookieName:        "lanqin_test",
+		CookieName:        "blue_mail_test",
 		SessionTTLHours:   24,
-		AdminEmail:        "admin@lanqin.local",
+		AdminEmail:        "admin@blue-mail.local",
 		AdminPassword:     "ChangeMe123!",
 		PublicHostname:    "mail.example.test",
 		PublicBaseURL:     "http://localhost:5173",
@@ -73,10 +73,10 @@ func TestLoginRateLimitPasswordAccountAndSuccessReset(t *testing.T) {
 	defer server.Close()
 
 	known := doLoginTestRequest(t, server.URL, "198.51.100.10", map[string]string{
-		"email": "admin@lanqin.local", "password": "wrong-password",
+		"email": "admin@blue-mail.local", "password": "wrong-password",
 	})
 	unknown := doLoginTestRequest(t, server.URL, "198.51.100.11", map[string]string{
-		"email": "missing@lanqin.local", "password": "wrong-password",
+		"email": "missing@blue-mail.local", "password": "wrong-password",
 	})
 	if known.status != http.StatusUnauthorized || unknown.status != http.StatusUnauthorized || known.body["error"] != unknown.body["error"] {
 		t.Fatalf("known=%+v unknown=%+v", known, unknown)
@@ -84,20 +84,20 @@ func TestLoginRateLimitPasswordAccountAndSuccessReset(t *testing.T) {
 
 	for attempt := 2; attempt <= 4; attempt++ {
 		response := doLoginTestRequest(t, server.URL, "198.51.100.10", map[string]string{
-			"email": "ADMIN@lanqin.local", "password": "wrong-password",
+			"email": "ADMIN@blue-mail.local", "password": "wrong-password",
 		})
 		if response.status != http.StatusUnauthorized {
 			t.Fatalf("attempt %d status=%d body=%v", attempt, response.status, response.body)
 		}
 	}
 	response := doLoginTestRequest(t, server.URL, "198.51.100.10", map[string]string{
-		"email": "admin@lanqin.local", "password": "ChangeMe123!",
+		"email": "admin@blue-mail.local", "password": "ChangeMe123!",
 	})
 	if response.status != http.StatusOK {
 		t.Fatalf("successful login status=%d body=%v", response.status, response.body)
 	}
 
-	accountHash := loginRateLimitHash(loginRateLimitAccountScope, "admin@lanqin.local")
+	accountHash := loginRateLimitHash(loginRateLimitAccountScope, "admin@blue-mail.local")
 	var accountRows int
 	if err := a.db.QueryRow(`SELECT COUNT(*) FROM login_rate_limits WHERE scope=? AND subject_hash=?`, loginRateLimitAccountScope, accountHash).Scan(&accountRows); err != nil {
 		t.Fatal(err)
@@ -116,7 +116,7 @@ func TestLoginRateLimitPasswordAccountAndSuccessReset(t *testing.T) {
 
 	for attempt := 1; attempt <= loginRateLimitAccountFailures; attempt++ {
 		response = doLoginTestRequest(t, server.URL, "198.51.100.12", map[string]string{
-			"email": "admin@lanqin.local", "password": "wrong-again",
+			"email": "admin@blue-mail.local", "password": "wrong-again",
 		})
 		want := http.StatusUnauthorized
 		if attempt == loginRateLimitAccountFailures {
@@ -141,7 +141,7 @@ func TestLoginRateLimitIPAddressAcrossAccounts(t *testing.T) {
 	var response loginTestResponse
 	for attempt := 1; attempt <= loginRateLimitIPFailures; attempt++ {
 		response = doLoginTestRequest(t, server.URL, "203.0.113.20", map[string]string{
-			"email":    "missing" + string(rune('a'+attempt)) + "@lanqin.local",
+			"email":    "missing" + string(rune('a'+attempt)) + "@blue-mail.local",
 			"password": "wrong-password",
 		})
 		want := http.StatusUnauthorized
@@ -157,14 +157,14 @@ func TestLoginRateLimitIPAddressAcrossAccounts(t *testing.T) {
 	}
 
 	response = doLoginTestRequest(t, server.URL, "203.0.113.20", map[string]string{
-		"email": "admin@lanqin.local", "password": "ChangeMe123!",
+		"email": "admin@blue-mail.local", "password": "ChangeMe123!",
 	})
 	if response.status != http.StatusTooManyRequests {
 		t.Fatalf("blocked IP bypassed with valid account: status=%d body=%v", response.status, response.body)
 	}
 	now = now.Add(loginRateLimitLockDuration + time.Second)
 	response = doLoginTestRequest(t, server.URL, "203.0.113.20", map[string]string{
-		"email": "admin@lanqin.local", "password": "ChangeMe123!",
+		"email": "admin@blue-mail.local", "password": "ChangeMe123!",
 	})
 	if response.status != http.StatusOK {
 		t.Fatalf("login after lock expiry status=%d body=%v", response.status, response.body)
@@ -180,14 +180,14 @@ func TestLoginRateLimitTOTPAndSuccessfulCleanup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := a.db.Exec(`UPDATE users SET two_factor_secret=?, two_factor_enabled=1 WHERE email=?`, secret, "admin@lanqin.local"); err != nil {
+	if _, err := a.db.Exec(`UPDATE users SET two_factor_secret=?, two_factor_enabled=1 WHERE email=?`, secret, "admin@blue-mail.local"); err != nil {
 		t.Fatal(err)
 	}
 	server := httptest.NewServer(a.Router())
 	defer server.Close()
 
 	challenge := doLoginTestRequest(t, server.URL, "192.0.2.30", map[string]string{
-		"email": "admin@lanqin.local", "password": "ChangeMe123!",
+		"email": "admin@blue-mail.local", "password": "ChangeMe123!",
 	})
 	challengeToken, _ := challenge.body["challengeToken"].(string)
 	if challenge.status != http.StatusOK || challengeToken == "" {
@@ -213,7 +213,7 @@ func TestLoginRateLimitTOTPAndSuccessfulCleanup(t *testing.T) {
 	}
 	var accountRows int
 	if err := a.db.QueryRow(`SELECT COUNT(*) FROM login_rate_limits WHERE scope=? AND subject_hash=?`,
-		loginRateLimitAccountScope, loginRateLimitHash(loginRateLimitAccountScope, "admin@lanqin.local")).Scan(&accountRows); err != nil {
+		loginRateLimitAccountScope, loginRateLimitHash(loginRateLimitAccountScope, "admin@blue-mail.local")).Scan(&accountRows); err != nil {
 		t.Fatal(err)
 	}
 	if accountRows != 0 {
@@ -221,7 +221,7 @@ func TestLoginRateLimitTOTPAndSuccessfulCleanup(t *testing.T) {
 	}
 
 	challenge = doLoginTestRequest(t, server.URL, "192.0.2.31", map[string]string{
-		"email": "admin@lanqin.local", "password": "ChangeMe123!",
+		"email": "admin@blue-mail.local", "password": "ChangeMe123!",
 	})
 	challengeToken, _ = challenge.body["challengeToken"].(string)
 	if challengeToken == "" {
@@ -249,11 +249,11 @@ func TestLoginAuditDoesNotLogCredentialsOrTokens(t *testing.T) {
 	dir := newTestDir(t)
 	a, err := New(Config{
 		Addr:              ":0",
-		DBPath:            filepath.Join(dir, "lanqin.db"),
+		DBPath:            filepath.Join(dir, "blue-mail.db"),
 		DataDir:           filepath.Join(dir, "data"),
-		CookieName:        "lanqin_test",
+		CookieName:        "blue_mail_test",
 		SessionTTLHours:   24,
-		AdminEmail:        "admin@lanqin.local",
+		AdminEmail:        "admin@blue-mail.local",
 		AdminPassword:     "ChangeMe123!",
 		PublicHostname:    "mail.example.test",
 		PublicBaseURL:     "http://localhost:5173",
@@ -275,7 +275,7 @@ func TestLoginAuditDoesNotLogCredentialsOrTokens(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := a.db.Exec(`UPDATE users SET two_factor_secret=?, two_factor_enabled=1 WHERE email=?`, secret, "admin@lanqin.local"); err != nil {
+	if _, err := a.db.Exec(`UPDATE users SET two_factor_secret=?, two_factor_enabled=1 WHERE email=?`, secret, "admin@blue-mail.local"); err != nil {
 		t.Fatal(err)
 	}
 	a.updateConfig(func(cfg *Config) { cfg.TwoFactorEnabled = true })
@@ -302,7 +302,7 @@ func TestLoginAuditDoesNotLogCredentialsOrTokens(t *testing.T) {
 func mustAdminUserID(t *testing.T, a *App) string {
 	t.Helper()
 	var userID string
-	if err := a.db.QueryRow(`SELECT id FROM users WHERE email=?`, "admin@lanqin.local").Scan(&userID); err != nil {
+	if err := a.db.QueryRow(`SELECT id FROM users WHERE email=?`, "admin@blue-mail.local").Scan(&userID); err != nil {
 		t.Fatal(err)
 	}
 	return userID

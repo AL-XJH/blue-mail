@@ -15,14 +15,14 @@ import (
 	"testing"
 	"time"
 
+	"blue-mail-api/internal/backup"
+	"blue-mail-api/internal/backup/online"
 	"filippo.io/age"
-	"lanqin-email-api/internal/backup"
-	"lanqin-email-api/internal/backup/online"
 )
 
 func TestPrepareIndependentlyExcludesRestoredBackupRuntime(t *testing.T) {
 	f := newMaterializeFixture(t)
-	db, err := sql.Open("sqlite", filepath.Join(f.stage, "data", "lanqin.db"))
+	db, err := sql.Open("sqlite", filepath.Join(f.stage, "data", "blue-mail.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -39,7 +39,7 @@ func TestPrepareIndependentlyExcludesRestoredBackupRuntime(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer p.Close()
-	copy, err := sql.Open("sqlite", filepath.Join(p.Path, "data", "lanqin.db"))
+	copy, err := sql.Open("sqlite", filepath.Join(p.Path, "data", "blue-mail.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -107,7 +107,7 @@ func newMaterializeFixture(t *testing.T) materializeFixture {
 	if err := os.WriteFile(filepath.Join(f.container, "READY"), []byte("Synthetic authenticated restore fixture\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	db, err := sql.Open("sqlite", filepath.Join(f.stage, "data", "lanqin.db"))
+	db, err := sql.Open("sqlite", filepath.Join(f.stage, "data", "blue-mail.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -147,7 +147,7 @@ func newMaterializeFixture(t *testing.T) materializeFixture {
 		kind, name, message, attachment, data string
 		date                                  *time.Time
 	}{
-		{"database", "data/lanqin.db", "", "", "", nil},
+		{"database", "data/blue-mail.db", "", "", "", nil},
 		{"attachment", "data/attachments/m/a_file.txt", "m", "a", "example", nil},
 		{"message", "mail/example.test/user/Maildir/cur/m.eml", "m", "", "Subject: Synthetic\r\n\r\nMail\r\n", &date},
 		{"reconstructed-draft", "mail/example.test/user/Maildir/.Drafts/cur/d.eml", "draft", "", "Subject: Synthetic draft\r\n\r\nDraft\r\n", nil},
@@ -195,7 +195,7 @@ func (f materializeFixture) digest(t *testing.T) string {
 
 func (f *materializeFixture) rehashDatabase(t *testing.T) {
 	t.Helper()
-	data, err := os.ReadFile(filepath.Join(f.stage, "data", "lanqin.db"))
+	data, err := os.ReadFile(filepath.Join(f.stage, "data", "blue-mail.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -206,7 +206,7 @@ func (f *materializeFixture) rehashDatabase(t *testing.T) {
 
 func (f *materializeFixture) addRuntimeTables(t *testing.T) {
 	t.Helper()
-	db, err := sql.Open("sqlite", filepath.Join(f.stage, "data", "lanqin.db"))
+	db, err := sql.Open("sqlite", filepath.Join(f.stage, "data", "blue-mail.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -257,7 +257,7 @@ func TestPrepareRevokesAuthenticationAndHoldsRuntimeWork(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer p.Close()
-	db, err := sql.Open("sqlite", filepath.Join(p.Path, "data", "lanqin.db"))
+	db, err := sql.Open("sqlite", filepath.Join(p.Path, "data", "blue-mail.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -318,7 +318,7 @@ func TestPrepareRevokesAuthenticationAndHoldsRuntimeWork(t *testing.T) {
 	if bytes.Contains(data, []byte("synthetic-token-hash")) || bytes.Contains(data, []byte("synthetic-local")) {
 		t.Fatal("private payload leaked into plan")
 	}
-	source, err := sql.Open("sqlite", filepath.Join(f.stage, "data", "lanqin.db"))
+	source, err := sql.Open("sqlite", filepath.Join(f.stage, "data", "blue-mail.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -344,7 +344,7 @@ func TestPrepareRuntimeTablesRejectUnknownTriggersWithoutWrites(t *testing.T) {
 		t.Run(item.table, func(t *testing.T) {
 			f := newMaterializeFixture(t)
 			f.addRuntimeTables(t)
-			file := filepath.Join(f.stage, "data", "lanqin.db")
+			file := filepath.Join(f.stage, "data", "blue-mail.db")
 			db, err := sql.Open("sqlite", file)
 			if err != nil {
 				t.Fatal(err)
@@ -381,7 +381,7 @@ func TestPrepareRuntimeTablesRejectUnknownTriggersWithoutWrites(t *testing.T) {
 func TestPrepareRuntimeTablesRejectUnknownLocalStatus(t *testing.T) {
 	f := newMaterializeFixture(t)
 	f.addRuntimeTables(t)
-	db, err := sql.Open("sqlite", filepath.Join(f.stage, "data", "lanqin.db"))
+	db, err := sql.Open("sqlite", filepath.Join(f.stage, "data", "blue-mail.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -439,7 +439,7 @@ func TestPrepareAuthenticatedOnlineArchive(t *testing.T) {
 	if prepared.Path == f.stage || !within(f.workspace, prepared.Path) {
 		t.Fatal("not an isolated preparation")
 	}
-	db, err := sql.Open("sqlite", filepath.Join(prepared.Path, "data", "lanqin.db"))
+	db, err := sql.Open("sqlite", filepath.Join(prepared.Path, "data", "blue-mail.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -484,7 +484,7 @@ func TestPrepareAuthenticatedOnlineArchive(t *testing.T) {
 	if bytes.Contains(data, []byte("old/data")) || bytes.Contains(data, []byte("synthetic-payload")) {
 		t.Fatal("plan leaked private source/payload")
 	}
-	sourceDB, err := sql.Open("sqlite", filepath.Join(f.stage, "data", "lanqin.db"))
+	sourceDB, err := sql.Open("sqlite", filepath.Join(f.stage, "data", "blue-mail.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -599,12 +599,12 @@ func TestPrepareRejectsUnsafeOrIncompleteStaging(t *testing.T) {
 		"wrong-root":    func(t *testing.T, f *materializeFixture) { f.report.Sources.Data = "/old/dat"; f.writeReport(t) },
 		"wrong-message": func(t *testing.T, f *materializeFixture) { f.report.Files[2].MessageID = "absent"; f.writeReport(t) },
 		"sidecar": func(t *testing.T, f *materializeFixture) {
-			if err := os.WriteFile(filepath.Join(f.stage, "data", "lanqin.db-wal"), nil, 0o600); err != nil {
+			if err := os.WriteFile(filepath.Join(f.stage, "data", "blue-mail.db-wal"), nil, 0o600); err != nil {
 				t.Fatal(err)
 			}
 		},
 		"trigger": func(t *testing.T, f *materializeFixture) {
-			db, err := sql.Open("sqlite", filepath.Join(f.stage, "data", "lanqin.db"))
+			db, err := sql.Open("sqlite", filepath.Join(f.stage, "data", "blue-mail.db"))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -616,7 +616,7 @@ func TestPrepareRejectsUnsafeOrIncompleteStaging(t *testing.T) {
 			f.rehashDatabase(t)
 		},
 		"spoofed-known-trigger": func(t *testing.T, f *materializeFixture) {
-			db, err := sql.Open("sqlite", filepath.Join(f.stage, "data", "lanqin.db"))
+			db, err := sql.Open("sqlite", filepath.Join(f.stage, "data", "blue-mail.db"))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -628,7 +628,7 @@ func TestPrepareRejectsUnsafeOrIncompleteStaging(t *testing.T) {
 			f.rehashDatabase(t)
 		},
 		"unknown-work-state": func(t *testing.T, f *materializeFixture) {
-			db, err := sql.Open("sqlite", filepath.Join(f.stage, "data", "lanqin.db"))
+			db, err := sql.Open("sqlite", filepath.Join(f.stage, "data", "blue-mail.db"))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -681,7 +681,7 @@ func TestPrepareRuntimeRootsLimitsAndCancellation(t *testing.T) {
 func TestPrepareRejectsSymlinksAndMaterializesHardlinksAsBytes(t *testing.T) {
 	t.Run("symlink", func(t *testing.T) {
 		f := newMaterializeFixture(t)
-		if err := os.Symlink(filepath.Join(f.stage, "data", "lanqin.db"), filepath.Join(f.stage, "data", "link")); err != nil {
+		if err := os.Symlink(filepath.Join(f.stage, "data", "blue-mail.db"), filepath.Join(f.stage, "data", "link")); err != nil {
 			t.Skipf("symlink unavailable: %v", err)
 		}
 		if p, err := Prepare(t.Context(), f.container, f.workspace, "/runtime/data", "/runtime/mail", backup.DefaultLimits(), f.digest(t)); err == nil {
@@ -902,7 +902,7 @@ func TestPrepareLinuxMaildirFlagsSurviveArchiveAndPathRemapping(t *testing.T) {
 	if err := os.Rename(filepath.Join(f.stage, filepath.FromSlash(old)), filepath.Join(f.stage, filepath.FromSlash(flagged))); err != nil {
 		t.Fatal(err)
 	}
-	db, err := sql.Open("sqlite", filepath.Join(f.stage, "data", "lanqin.db"))
+	db, err := sql.Open("sqlite", filepath.Join(f.stage, "data", "blue-mail.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -942,7 +942,7 @@ func TestPrepareLinuxMaildirFlagsSurviveArchiveAndPathRemapping(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(prepared.Path, filepath.FromSlash(flagged))); err != nil {
 		t.Fatal(err)
 	}
-	copy, err := sql.Open("sqlite", filepath.Join(prepared.Path, "data", "lanqin.db"))
+	copy, err := sql.Open("sqlite", filepath.Join(prepared.Path, "data", "blue-mail.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

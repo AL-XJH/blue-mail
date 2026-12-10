@@ -12,9 +12,9 @@ import (
 	"runtime"
 	"time"
 
-	"lanqin-email-api/internal/app"
-	"lanqin-email-api/internal/backup"
-	"lanqin-email-api/internal/backup/install"
+	"blue-mail-api/internal/app"
+	"blue-mail-api/internal/backup"
+	"blue-mail-api/internal/backup/install"
 )
 
 type nativeMaintenanceActions struct {
@@ -130,9 +130,9 @@ func runNativeMaintenanceWithActions(ctx context.Context, mode string, args []st
 		}
 		var err error
 		if webRecordedRoot == "" {
-			staged, reportSHA, err = actions.resolve(ctx, *driver, stateDSN, webRoot, os.Getenv("LANQIN_BACKUP_SECRET_KEY"), webJob)
+			staged, reportSHA, err = actions.resolve(ctx, *driver, stateDSN, webRoot, os.Getenv("BLUE_MAIL_BACKUP_SECRET_KEY"), webJob)
 		} else {
-			staged, reportSHA, err = actions.resolveMapped(ctx, *driver, stateDSN, webRoot, webRecordedRoot, os.Getenv("LANQIN_BACKUP_SECRET_KEY"), webJob)
+			staged, reportSHA, err = actions.resolveMapped(ctx, *driver, stateDSN, webRoot, webRecordedRoot, os.Getenv("BLUE_MAIL_BACKUP_SECRET_KEY"), webJob)
 		}
 		if err != nil {
 			return errors.New("cannot authenticate native Web recovery handoff; no target database or directory changes made")

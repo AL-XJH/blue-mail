@@ -11,9 +11,9 @@ import (
 	"strings"
 	"testing"
 
-	"lanqin-email-api/internal/backup"
-	"lanqin-email-api/internal/backup/install"
-	"lanqin-email-api/internal/backup/maintenance"
+	"blue-mail-api/internal/backup"
+	"blue-mail-api/internal/backup/install"
+	"blue-mail-api/internal/backup/maintenance"
 )
 
 type maintenanceLinuxTestController struct {
@@ -108,7 +108,7 @@ func TestMaintenanceLinuxRealSQLiteActionsNeverReplayCommittedData(t *testing.T)
 	if got, err := os.ReadFile(filepath.Join(cfg.Targets.Mail, f.relative)); err != nil || !bytes.Equal(got, f.raw) {
 		t.Fatal("installed actual MIME changed", err)
 	}
-	current, err := sql.Open("sqlite", filepath.Join(cfg.Targets.Data, "lanqin.db"))
+	current, err := sql.Open("sqlite", filepath.Join(cfg.Targets.Data, "blue-mail.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

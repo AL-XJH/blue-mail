@@ -107,7 +107,7 @@ func TestCreateRuleRejectsUnknownLabelID(t *testing.T) {
 	ts := httptest.NewServer(a.Router())
 	defer ts.Close()
 	_, mailbox := defaultAdminUserAndMailbox(t, a)
-	admin := loginAs(t, ts, "admin@lanqin.local", "ChangeMe123!")
+	admin := loginAs(t, ts, "admin@blue-mail.local", "ChangeMe123!")
 	var body map[string]any
 	if code := admin.do("POST", "/api/me/rules", map[string]any{
 		"mailboxId": mailbox.ID,

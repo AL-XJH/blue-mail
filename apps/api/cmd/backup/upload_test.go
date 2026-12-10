@@ -11,8 +11,8 @@ import (
 	"strings"
 	"testing"
 
+	"blue-mail-api/internal/backup/storage"
 	"filippo.io/age"
-	"lanqin-email-api/internal/backup/storage"
 )
 
 func TestUploadCLISelectionReportsAndSecretRedaction(t *testing.T) {
@@ -85,7 +85,7 @@ func TestUploadCLISelectionReportsAndSecretRedaction(t *testing.T) {
 	if err == nil || strings.Contains(err.Error()+stdout.String()+stderr.String(), "NEVER-ECHO-THIS") {
 		t.Fatal("misplaced credential accepted or leaked")
 	}
-	spool, _ := filepath.Glob(filepath.Join(directory, ".lanqin-upload-*"))
+	spool, _ := filepath.Glob(filepath.Join(directory, ".blue-mail-upload-*"))
 	if len(spool) != 0 {
 		t.Fatal("CLI left private ciphertext spool behind")
 	}

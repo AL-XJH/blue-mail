@@ -23,8 +23,8 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"lanqin-email-api/internal/backup"
-	"lanqin-email-api/internal/backup/online"
+	"blue-mail-api/internal/backup"
+	"blue-mail-api/internal/backup/online"
 )
 
 var errInvalid = errors.New("restore staging is unsafe, incomplete, changed, or unsupported")
@@ -173,17 +173,17 @@ func Prepare(ctx context.Context, restoredContainer, workspace, runtimeDataRoot,
 		return nil, err
 	}
 	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
-		if _, ok := files["data/lanqin.db"+suffix]; ok {
+		if _, ok := files["data/blue-mail.db"+suffix]; ok {
 			return nil, errInvalid
 		}
 	}
 	if _, ok := files[reportName]; !ok || files[reportName].Size() > 64<<20 {
 		return nil, errInvalid
 	}
-	if _, ok := files["data/lanqin.db"]; !ok {
+	if _, ok := files["data/blue-mail.db"]; !ok {
 		return nil, errInvalid
 	}
-	directory, err := os.MkdirTemp(workPath, ".lanqin-install-*")
+	directory, err := os.MkdirTemp(workPath, ".blue-mail-install-*")
 	if err != nil {
 		return nil, errInvalid
 	}
@@ -267,7 +267,7 @@ func Prepare(ctx context.Context, restoredContainer, workspace, runtimeDataRoot,
 	if err != nil || snapshotErr != nil || !os.SameFile(ready, currentReady) || !currentReady.Mode().IsRegular() || !os.SameFile(si, currentSnapshot) || !currentSnapshot.IsDir() || currentSnapshot.Mode()&os.ModeSymlink != 0 {
 		return nil, errInvalid
 	}
-	plan, err := remapDatabase(ctx, filepath.Join(directory, "data", "lanqin.db"), report, runtimeDataRoot, runtimeMailRoot, limits)
+	plan, err := remapDatabase(ctx, filepath.Join(directory, "data", "blue-mail.db"), report, runtimeDataRoot, runtimeMailRoot, limits)
 	if err != nil {
 		return nil, err
 	}
@@ -444,13 +444,13 @@ func inventory(ctx context.Context, root *os.Root, limits backup.Limits) (map[st
 func validateReport(data []byte, copied []online.CollectedFile, drivers ...string) (collectionReport, map[string]reportFile, error) {
 	driver := "sqlite"
 	version := 1
-	databaseName := "data/lanqin.db"
+	databaseName := "data/blue-mail.db"
 	if len(drivers) > 0 {
 		driver = drivers[0]
 	}
 	if driver == "mysql" || driver == "postgres" {
 		version = 2
-		databaseName = "data/lanqin-native.jsonl"
+		databaseName = "data/blue-mail-native.jsonl"
 	} else if driver != "sqlite" {
 		return collectionReport{}, nil, errInvalid
 	}

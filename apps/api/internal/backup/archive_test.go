@@ -27,7 +27,7 @@ func snapshotFixture(t *testing.T) string {
 			t.Fatal(err)
 		}
 	}
-	db, err := sql.Open("sqlite", filepath.Join(root, "data", "lanqin.db"))
+	db, err := sql.Open("sqlite", filepath.Join(root, "data", "blue-mail.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -84,7 +84,7 @@ func TestSnapshotRoundTrip(t *testing.T) {
 	if manifest != restored {
 		t.Fatal("manifest changed during round trip")
 	}
-	for _, name := range []string{"data/lanqin.db", "mail/synthetic.eml", "dkim/synthetic.txt"} {
+	for _, name := range []string{"data/blue-mail.db", "mail/synthetic.eml", "dkim/synthetic.txt"} {
 		want, err := os.ReadFile(filepath.Join(source, name))
 		if err != nil {
 			t.Fatal(err)
@@ -226,7 +226,7 @@ func TestSnapshotPreflightLimitsAndCancellation(t *testing.T) {
 	if _, err := Write(ctx, source, io.Discard, key.Recipient().String(), DefaultLimits()); err == nil {
 		t.Fatal("cancelled export succeeded")
 	}
-	if err := os.WriteFile(filepath.Join(source, "data", "lanqin.db-wal"), nil, 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(source, "data", "blue-mail.db-wal"), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := Write(t.Context(), source, io.Discard, key.Recipient().String(), DefaultLimits()); err == nil {
@@ -247,7 +247,7 @@ func TestSnapshotRejectsUnscopedFilesAndInvalidDatabase(t *testing.T) {
 	})
 	t.Run("invalid SQLite", func(t *testing.T) {
 		source := snapshotFixture(t)
-		if err := os.WriteFile(filepath.Join(source, "data", "lanqin.db"), []byte("not a SQLite database"), 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(source, "data", "blue-mail.db"), []byte("not a SQLite database"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := Write(t.Context(), source, io.Discard, key.Recipient().String(), DefaultLimits()); err == nil {

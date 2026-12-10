@@ -59,7 +59,7 @@ func TestUploadPublishesIndependentIndexWithoutLosingSuccessfulCiphertext(t *tes
 			publisher := recoveryIndexStub{putFn: put, indexFn: func(ctx context.Context, object, digest string, size int64, at time.Time, key []byte, guard func(context.Context) error) error {
 				indexes++
 				privateKey = key
-				if puts != 1 || digest != sha || size != int64(len(ciphertext)) || at.IsZero() || !strings.HasPrefix(object, d.S3.Prefix+"/lanqin-") || !bytes.Equal(key, callerKey) {
+				if puts != 1 || digest != sha || size != int64(len(ciphertext)) || at.IsZero() || !strings.HasPrefix(object, d.S3.Prefix+"/blue-mail-") || !bytes.Equal(key, callerKey) {
 					t.Fatal("index was not bound to successful ciphertext receipt")
 				}
 				if _, ok := ctx.Deadline(); !ok {

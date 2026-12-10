@@ -31,7 +31,7 @@ func TestFileCheckpointsEncryptedExclusiveAndBoundToNamespace(t *testing.T) {
 		other.Close()
 		t.Fatal("two processes may write the same upload checkpoint")
 	}
-	state := Checkpoint{Version: 1, Type: "drive", Name: "lanqin-0123456789abcdef0123456789abcdef.age", Phase: "uploading", Session: "https://www.googleapis.com/upload/drive/v3/files?upload_id=synthetic-sensitive-session", FileID: "synthetic-file", Offset: 123}
+	state := Checkpoint{Version: 1, Type: "drive", Name: "blue-mail-0123456789abcdef0123456789abcdef.age", Phase: "uploading", Session: "https://www.googleapis.com/upload/drive/v3/files?upload_id=synthetic-sensitive-session", FileID: "synthetic-file", Offset: 123}
 	if err := store.Save(t.Context(), "first", state); err != nil {
 		t.Fatal(err)
 	}

@@ -1,6 +1,6 @@
 // Preflight budget; the server checks the exact serialized MIME length.
 export const MAX_TOTAL_ATTACHMENT_BYTES = 25 * 1024 * 1024
-// 服务端上限可通过 LANQIN_SUBMISSION_MAX_MESSAGE_MB 调整（并以 Postfix 的
+// 服务端上限可通过 BLUE_MAIL_SUBMISSION_MAX_MESSAGE_MB 调整（并以 Postfix 的
 // 37748736 字节封顶）。这里只是拿不到公开配置时的回退值；发送前应优先使用
 // /api/public/settings 返回的 maxOutboundMessageBytes。
 const MAX_ENCODED_MESSAGE_BYTES = 35 * 1024 * 1024

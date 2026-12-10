@@ -11,7 +11,7 @@ import (
 	"os"
 	"time"
 
-	"lanqin-email-api/internal/backup/storage"
+	"blue-mail-api/internal/backup/storage"
 )
 
 type backupIndexPublisher func(context.Context, storage.Destination, string, string, int64, time.Time, []byte, storage.Credentials) error

@@ -16,8 +16,8 @@ import (
 	"testing"
 	"time"
 
+	"blue-mail-api/internal/backup/preservation"
 	"filippo.io/age"
-	"lanqin-email-api/internal/backup/preservation"
 )
 
 type composePreservationFixture struct {
@@ -389,7 +389,7 @@ func TestComposePreservationChangedAssetAndCapacityFailBeforeReplacement(t *test
 	}
 }
 
-var preservationEnvHelper = flag.Bool("lanqin-preservation-env-helper", false, "private test subprocess only")
+var preservationEnvHelper = flag.Bool("blue-mail-preservation-env-helper", false, "private test subprocess only")
 
 func TestComposePreservationDockerEnvironmentHelper(t *testing.T) {
 	if !*preservationEnvHelper {
@@ -414,7 +414,7 @@ func TestComposePreservationIdentityWhitelistAliasNotPassedToDocker(t *testing.T
 	t.Setenv("HOME", identity.String())
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
-	output, err := runComposeDocker(ctx, cfg, []string{"-test.run=^TestComposePreservationDockerEnvironmentHelper$", "-lanqin-preservation-env-helper=true"})
+	output, err := runComposeDocker(ctx, cfg, []string{"-test.run=^TestComposePreservationDockerEnvironmentHelper$", "-blue-mail-preservation-env-helper=true"})
 	if err != nil || !bytes.Contains(output, []byte("PRESERVATION_IDENTITY_NOT_INHERITED")) || bytes.Contains(output, []byte(identity.String())) {
 		t.Fatal("explicit identity env alias was passed to Docker or helper failed", err)
 	}

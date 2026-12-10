@@ -22,7 +22,7 @@ func insertStuckSendQueueRow(t *testing.T, a *App, id string, attempts, maxAttem
 	now := a.now().UTC()
 	old := now.Add(-2 * sendQueueStaleAfter).Format(time.RFC3339Nano)
 	_, err := a.db.ExecContext(ctx, `INSERT INTO send_queue(id,user_id,mailbox_id,sent_message_id,message_id,source,mail_from,header_from,recipients_json,mime_base64,status,attempt_count,max_attempts,next_attempt_at,last_error,lease_owner,lease_token,lease_until,created_at,updated_at)
-		VALUES(?,?,?,'','','webmail','admin@lanqin.local','admin@lanqin.local','["person@example.com"]',?,?,?,?,?,?,?,?,?,?,?)`,
+		VALUES(?,?,?,'','','webmail','admin@blue-mail.local','admin@blue-mail.local','["person@example.com"]',?,?,?,?,?,?,?,?,?,?,?)`,
 		id, userID, mailboxID, payload, sendQueueStatusSending, attempts, maxAttempts, old, "", "test-worker", "lease-"+id, old, old, old)
 	if err != nil {
 		t.Fatalf("insert send queue row: %v", err)
@@ -138,7 +138,7 @@ func insertQueuedSendQueueRow(t *testing.T, a *App, id string) {
 	}
 	now := a.now().UTC().Format(time.RFC3339Nano)
 	_, err := a.db.ExecContext(ctx, `INSERT INTO send_queue(id,user_id,mailbox_id,sent_message_id,message_id,source,mail_from,header_from,recipients_json,mime_base64,status,attempt_count,max_attempts,next_attempt_at,last_error,created_at,updated_at)
-		VALUES(?,?,?,'','','webmail','admin@lanqin.local','admin@lanqin.local','["person@example.com"]',?,?,0,5,?,'',?,?)`,
+		VALUES(?,?,?,'','','webmail','admin@blue-mail.local','admin@blue-mail.local','["person@example.com"]',?,?,0,5,?,'',?,?)`,
 		id, userID, mailboxID, base64.StdEncoding.EncodeToString([]byte("Subject: x\r\n\r\nbody")), sendQueueStatusQueued, now, now, now)
 	if err != nil {
 		t.Fatalf("insert queued row: %v", err)

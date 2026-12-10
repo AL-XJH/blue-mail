@@ -13,7 +13,7 @@ import (
 // AUTH, without spinning up a listener.
 func submissionEnvelopeSession(t *testing.T, a *App) *submissionSession {
 	t.Helper()
-	user, mb, err := a.authenticateSubmission(context.Background(), "admin@lanqin.local", "ChangeMe123!")
+	user, mb, err := a.authenticateSubmission(context.Background(), "admin@blue-mail.local", "ChangeMe123!")
 	if err != nil {
 		t.Fatalf("authenticateSubmission: %v", err)
 	}
@@ -53,11 +53,11 @@ func TestSubmissionRejectsDuplicateFromHeader(t *testing.T) {
 	a := newTestApp(t)
 	a.updateConfig(func(cfg *Config) { cfg.SMTPHost = "smtp.example.test" })
 	ctx := context.Background()
-	user, mb, err := a.authenticateSubmission(ctx, "admin@lanqin.local", "ChangeMe123!")
+	user, mb, err := a.authenticateSubmission(ctx, "admin@blue-mail.local", "ChangeMe123!")
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw := submissionRaw("admin@lanqin.local", "person@example.test", "<dup-from@example.test>",
+	raw := submissionRaw("admin@blue-mail.local", "person@example.test", "<dup-from@example.test>",
 		"From: CEO <ceo@victim.example>")
 	err = a.submitSMTPMessage(ctx, user, mb, mb.Address, []string{"person@example.test"}, strings.NewReader(raw))
 	if err == nil {
@@ -82,11 +82,11 @@ func TestSubmissionKeepsExternalRecipientLocalPart(t *testing.T) {
 	a := newTestApp(t)
 	a.updateConfig(func(cfg *Config) { cfg.SMTPHost = "smtp.example.test" })
 	ctx := context.Background()
-	user, mb, err := a.authenticateSubmission(ctx, "admin@lanqin.local", "ChangeMe123!")
+	user, mb, err := a.authenticateSubmission(ctx, "admin@blue-mail.local", "ChangeMe123!")
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw := submissionRaw("admin@lanqin.local", "o'brien@example.test", "<quoted-local-part@example.test>")
+	raw := submissionRaw("admin@blue-mail.local", "o'brien@example.test", "<quoted-local-part@example.test>")
 	if err := a.submitSMTPMessage(ctx, user, mb, mb.Address, []string{"o'brien@example.test"}, strings.NewReader(raw)); err != nil {
 		t.Fatalf("submit to external local part: %v", err)
 	}
@@ -96,7 +96,7 @@ func TestSubmissionKeepsExternalRecipientLocalPart(t *testing.T) {
 	}
 
 	// The domain is still normalized; local-part case is preserved.
-	raw = submissionRaw("admin@lanqin.local", "John.Doe@Example.TEST", "<mixed-case@example.test>")
+	raw = submissionRaw("admin@blue-mail.local", "John.Doe@Example.TEST", "<mixed-case@example.test>")
 	if err := a.submitSMTPMessage(ctx, user, mb, mb.Address, []string{"John.Doe@Example.TEST"}, strings.NewReader(raw)); err != nil {
 		t.Fatalf("submit mixed-case recipient: %v", err)
 	}
@@ -153,14 +153,14 @@ func TestSubmissionDuplicateResubmitSkipsRateLimit(t *testing.T) {
 	a := newTestApp(t)
 	a.updateConfig(func(cfg *Config) { cfg.SMTPHost = "smtp.example.test" })
 	ctx := context.Background()
-	user, mb, err := a.authenticateSubmission(ctx, "admin@lanqin.local", "ChangeMe123!")
+	user, mb, err := a.authenticateSubmission(ctx, "admin@blue-mail.local", "ChangeMe123!")
 	if err != nil {
 		t.Fatal(err)
 	}
 	// Rate limiting only applies to non-admins.
 	user.Role = "user"
 	user.Limits.SMTPDailyLimit = 1
-	raw := submissionRaw("admin@lanqin.local", "person@example.test", "<retry-quota@example.test>")
+	raw := submissionRaw("admin@blue-mail.local", "person@example.test", "<retry-quota@example.test>")
 	if err := a.submitSMTPMessage(ctx, user, mb, mb.Address, []string{"person@example.test"}, strings.NewReader(raw)); err != nil {
 		t.Fatalf("first submit: %v", err)
 	}
@@ -168,7 +168,7 @@ func TestSubmissionDuplicateResubmitSkipsRateLimit(t *testing.T) {
 		t.Fatalf("duplicate resubmit was charged quota: %v", err)
 	}
 	// The allowance is still enforced for a genuinely new message.
-	fresh := submissionRaw("admin@lanqin.local", "other@example.test", "<fresh-after-limit@example.test>")
+	fresh := submissionRaw("admin@blue-mail.local", "other@example.test", "<fresh-after-limit@example.test>")
 	err = a.submitSMTPMessage(ctx, user, mb, mb.Address, []string{"other@example.test"}, strings.NewReader(fresh))
 	var smtpErr *smtpserver.SMTPError
 	if !errors.As(err, &smtpErr) || smtpErr.Code != 452 {

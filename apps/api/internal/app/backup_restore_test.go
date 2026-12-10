@@ -13,11 +13,11 @@ import (
 	"testing"
 	"time"
 
+	"blue-mail-api/internal/backup"
+	"blue-mail-api/internal/backup/catalog"
+	"blue-mail-api/internal/backup/install"
+	"blue-mail-api/internal/backup/storage"
 	"filippo.io/age"
-	"lanqin-email-api/internal/backup"
-	"lanqin-email-api/internal/backup/catalog"
-	"lanqin-email-api/internal/backup/install"
-	"lanqin-email-api/internal/backup/storage"
 )
 
 // TempDir's numbered directory follows the process umask. Private backup
@@ -72,7 +72,7 @@ func restoreJobFixture(t *testing.T, a *App) (backupJob, backupRestoreRequest, [
 		t.Fatal(err)
 	}
 	now := a.now().UTC()
-	if err := a.finishBackupUpload(t.Context(), *lease, []storage.Result{{DestinationID: records[0].Config.ID, State: "succeeded", CompletedAt: &now, ObjectKey: records[0].Config.S3.Prefix + "/lanqin-0123456789abcdef0123456789abcdef.age"}}, ""); err != nil {
+	if err := a.finishBackupUpload(t.Context(), *lease, []storage.Result{{DestinationID: records[0].Config.ID, State: "succeeded", CompletedAt: &now, ObjectKey: records[0].Config.S3.Prefix + "/blue-mail-0123456789abcdef0123456789abcdef.age"}}, ""); err != nil {
 		t.Fatal(err)
 	}
 	_, raw, _ := a.loadBackupDestinationState(t.Context())
@@ -136,7 +136,7 @@ func TestBackupRestoreMappedPrivateRootBindsAuthenticatedRecordAndCopiedPayload(
 	}
 	// Resolving authenticates the report. Final installer preparation must still
 	// validate the copied payload; mapping never grants permission to skip it.
-	databasePath := filepath.Join(container, "snapshot", "data", "lanqin.db")
+	databasePath := filepath.Join(container, "snapshot", "data", "blue-mail.db")
 	database, err := os.ReadFile(databasePath)
 	if err != nil || len(database) == 0 {
 		t.Fatal("missing recovered SQLite fixture", err)
@@ -227,7 +227,7 @@ func TestBackupRestoreRealArchiveAdmissionRecoveryAndPrivacy(t *testing.T) {
 		t.Fatal("actual age/SQLite/installer verification failed", stored.Status, stored.ErrorCode, err)
 	}
 	path := filepath.Join(a.config().BackupRestoreDir, stored.Restore.Directory)
-	for _, name := range []string{"recovered/READY", "recovered/snapshot/data/lanqin.db", "recovered/snapshot/data/backup-online.json"} {
+	for _, name := range []string{"recovered/READY", "recovered/snapshot/data/blue-mail.db", "recovered/snapshot/data/backup-online.json"} {
 		if _, err := os.Stat(filepath.Join(path, name)); err != nil {
 			t.Fatal("verified recovery missing", name, err)
 		}
@@ -460,7 +460,7 @@ func assertBackupRestoreDatabaseContract(t *testing.T, a *App) {
 		t.Fatal(err)
 	}
 	now := a.now().UTC()
-	if err := a.finishBackupUpload(t.Context(), *lease, []storage.Result{{DestinationID: records[0].Config.ID, State: "succeeded", CompletedAt: &now, ObjectKey: records[0].Config.S3.Prefix + "/lanqin-0123456789abcdef0123456789abcdef.age"}}, ""); err != nil {
+	if err := a.finishBackupUpload(t.Context(), *lease, []storage.Result{{DestinationID: records[0].Config.ID, State: "succeeded", CompletedAt: &now, ObjectKey: records[0].Config.S3.Prefix + "/blue-mail-0123456789abcdef0123456789abcdef.age"}}, ""); err != nil {
 		t.Fatal(err)
 	}
 	identity, _ := age.GenerateX25519Identity()

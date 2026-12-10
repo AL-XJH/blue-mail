@@ -19,11 +19,11 @@ func TestExternalIMAPReadRequiresActiveMailbox(t *testing.T) {
 	dir := newTestDir(t)
 	a := newTestAppWithConfig(t, Config{
 		Addr:                          ":0",
-		DBPath:                        filepath.Join(dir, "lanqin.db"),
+		DBPath:                        filepath.Join(dir, "blue-mail.db"),
 		DataDir:                       filepath.Join(dir, "data"),
-		CookieName:                    "lanqin_test",
+		CookieName:                    "blue_mail_test",
 		SessionTTLHours:               24,
-		AdminEmail:                    "admin@lanqin.local",
+		AdminEmail:                    "admin@blue-mail.local",
 		AdminPassword:                 "ChangeMe123!",
 		PublicHostname:                "mail.example.test",
 		PublicBaseURL:                 "http://localhost:5173",
@@ -80,11 +80,11 @@ func TestDueExternalIMAPSkipsInactiveMailboxOrDomain(t *testing.T) {
 	dir := newTestDir(t)
 	a := newTestAppWithConfig(t, Config{
 		Addr:                          ":0",
-		DBPath:                        filepath.Join(dir, "lanqin.db"),
+		DBPath:                        filepath.Join(dir, "blue-mail.db"),
 		DataDir:                       filepath.Join(dir, "data"),
-		CookieName:                    "lanqin_test",
+		CookieName:                    "blue_mail_test",
 		SessionTTLHours:               24,
-		AdminEmail:                    "admin@lanqin.local",
+		AdminEmail:                    "admin@blue-mail.local",
 		AdminPassword:                 "ChangeMe123!",
 		PublicHostname:                "mail.example.test",
 		PublicBaseURL:                 "http://localhost:5173",

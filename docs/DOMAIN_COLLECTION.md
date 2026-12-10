@@ -42,15 +42,15 @@ SQLite 路由/SQL 映射单元测试与浏览器模拟响应测试不能替代�
 
 旧配置未显式设置 `virtual_alias_domains`，Postfix 默认继承 `virtual_alias_maps`；统一收件 SQL 又会对纯域名查询返回目标，导致开启规则的邮箱域被误判为别名域。同域原邮箱和统一目标均可能退信，日志可能包含 `User unknown in virtual alias table` 或域名同时出现在 `virtual_alias_domains` 和 `virtual_mailbox_domains` 的警告。
 
-一体化 Docker 实例应更新为包含本次修复的镜像，并按现有部署流程重建 `lanqin-email` 服务，使 `main.cf`、SQLite 映射及数据库配置脚本一起更新。仅重启旧镜像不会获得修复。更新前记录镜像版本并备份配置；沿用现有 `.env` 和数据挂载。
+一体化 Docker 实例应更新为包含本次修复的镜像，并按现有部署流程重建 `blue-mail` 服务，使 `main.cf`、SQLite 映射及数据库配置脚本一起更新。仅重启旧镜像不会获得修复。更新前记录镜像版本并备份配置；沿用现有 `.env` 和数据挂载。
 
 需要先恢复旧实例的域名分类时，可在服务器的 `deploy` 目录执行以下命令；这只修正当前容器配置，后续仍需更新镜像以持久保留修复：
 
 ```text
-docker compose exec lanqin-email postconf -e "virtual_alias_domains ="
-docker compose exec lanqin-email postfix check
-docker compose exec lanqin-email postfix reload
-docker compose exec lanqin-email postconf virtual_alias_domains virtual_mailbox_domains virtual_alias_maps
+docker compose exec blue-mail postconf -e "virtual_alias_domains ="
+docker compose exec blue-mail postfix check
+docker compose exec blue-mail postfix reload
+docker compose exec blue-mail postconf virtual_alias_domains virtual_mailbox_domains virtual_alias_maps
 ```
 
 确认 `virtual_alias_domains` 为空，并保持原有 `virtual_mailbox_domains`、`virtual_alias_maps`。使用合成邮件验证真实邮箱和不存在地址均进入预期邮箱，检查原件、副本数量、别名及加号地址，再分别验证关闭统一收件后无人收件开启和关闭的行为。已经退信的邮件需要发送方重新发送；仍在队列中的邮件应先检查状态，不能假定配置修复会恢复所有历史邮件。

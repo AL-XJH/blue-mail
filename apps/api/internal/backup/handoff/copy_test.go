@@ -14,9 +14,9 @@ import (
 	"strings"
 	"testing"
 
-	"lanqin-email-api/internal/backup"
-	"lanqin-email-api/internal/backup/install"
-	"lanqin-email-api/internal/backup/nativedb"
+	"blue-mail-api/internal/backup"
+	"blue-mail-api/internal/backup/install"
+	"blue-mail-api/internal/backup/nativedb"
 )
 
 func nativeFixture(t *testing.T) (string, string) {
@@ -37,7 +37,7 @@ func nativeFixture(t *testing.T) (string, string) {
 	for _, item := range []struct {
 		name, kind string
 		data       []byte
-	}{{"data/lanqin-native.jsonl", "database", native.Bytes()}, {"mail/synthetic.eml", "message", []byte("Subject: Synthetic\r\n\r\nData\r\n")}, {"dkim/synthetic.key", "dkim", []byte("not-a-real-key")}} {
+	}{{"data/blue-mail-native.jsonl", "database", native.Bytes()}, {"mail/synthetic.eml", "message", []byte("Subject: Synthetic\r\n\r\nData\r\n")}, {"dkim/synthetic.key", "dkim", []byte("not-a-real-key")}} {
 		if err := os.WriteFile(filepath.Join(source, "snapshot", filepath.FromSlash(item.name)), item.data, 0o600); err != nil {
 			t.Fatal(err)
 		}

@@ -13,7 +13,7 @@ import (
 func sqliteAccessFixture(t *testing.T) switchFixture {
 	t.Helper()
 	f := newSwitchFixture(t)
-	mustSwitchWrite(t, filepath.Join(f.source, "data", "lanqin.db"), "synthetic SQLite data")
+	mustSwitchWrite(t, filepath.Join(f.source, "data", "blue-mail.db"), "synthetic SQLite data")
 	if runtime.GOOS == "linux" {
 		uid, gid := os.Geteuid(), os.Getegid()
 		if uid == 0 {
@@ -63,7 +63,7 @@ func TestSQLiteGroupAccessExplicitPolicyAndLegacyJournal(t *testing.T) {
 			}
 			if runtime.GOOS == "linux" {
 				data, _ := os.Stat(f.targets.Data)
-				db, _ := os.Stat(filepath.Join(f.targets.Data, "lanqin.db"))
+				db, _ := os.Stat(filepath.Join(f.targets.Data, "blue-mail.db"))
 				if enabled {
 					if data.Mode().Perm() != 0o750 || data.Mode()&os.ModeSetgid == 0 || db.Mode().Perm() != 0o640 {
 						t.Fatal("incorrect explicit modes")
@@ -96,11 +96,11 @@ func TestSQLiteGroupAccessRejectsAmbiguousOrNonSQLiteInputs(t *testing.T) {
 			case "negative-gid":
 				f.owners.Data.GID = -1
 			case "native":
-				mustSwitchWrite(t, filepath.Join(f.source, "data/lanqin-native.jsonl"), "native")
+				mustSwitchWrite(t, filepath.Join(f.source, "data/blue-mail-native.jsonl"), "native")
 			case "wal", "shm", "journal":
-				mustSwitchWrite(t, filepath.Join(f.source, "data/lanqin.db-"+damage), "sidecar")
+				mustSwitchWrite(t, filepath.Join(f.source, "data/blue-mail.db-"+damage), "sidecar")
 			case "missing-db":
-				if err := os.Remove(filepath.Join(f.source, "data/lanqin.db")); err != nil {
+				if err := os.Remove(filepath.Join(f.source, "data/blue-mail.db")); err != nil {
 					t.Fatal(err)
 				}
 			}

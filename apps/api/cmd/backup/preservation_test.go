@@ -13,8 +13,8 @@ import (
 	"strings"
 	"testing"
 
+	"blue-mail-api/internal/backup/preservation"
 	"filippo.io/age"
-	"lanqin-email-api/internal/backup/preservation"
 )
 
 type preservationCLIFixture struct {

@@ -105,7 +105,7 @@ func (f *fakeComposeDocker) setDeployment(driver string, identity composeDatabas
 		}
 		if name != "web" && name != "nginx" && name != "mysql" && name != "postgres" {
 			service.EnvFile, _ = json.Marshal([]map[string]any{{"path": f.cfg.EnvironmentFile.Path, "required": true}})
-			for key, value := range map[string]string{"LANQIN_DB_DRIVER": driver, "LANQIN_DATA_DIR": f.cfg.RuntimeDataRoot, "LANQIN_DB_PATH": f.cfg.RuntimeDataRoot + "/lanqin.db", "LANQIN_MAILDIR_ROOT": f.cfg.RuntimeMailRoot, "LANQIN_RSPAMD_DKIM_DIR": f.cfg.RuntimeDKIMRoot} {
+			for key, value := range map[string]string{"BLUE_MAIL_DB_DRIVER": driver, "BLUE_MAIL_DATA_DIR": f.cfg.RuntimeDataRoot, "BLUE_MAIL_DB_PATH": f.cfg.RuntimeDataRoot + "/blue-mail.db", "BLUE_MAIL_MAILDIR_ROOT": f.cfg.RuntimeMailRoot, "BLUE_MAIL_RSPAMD_DKIM_DIR": f.cfg.RuntimeDKIMRoot} {
 				service.Environment[key] = composeString(value)
 			}
 			if driver != "sqlite" {
@@ -113,7 +113,7 @@ func (f *fakeComposeDocker) setDeployment(driver string, identity composeDatabas
 				if driver == "mysql" {
 					dsn = identity.user + ":" + identity.password + "@tcp(" + identity.host + ":" + identity.port + ")/" + identity.database + "?parseTime=true"
 				}
-				for key, value := range map[string]string{"LANQIN_DATABASE_URL": dsn, "LANQIN_DB_HOST": identity.host, "LANQIN_DB_PORT": identity.port, "LANQIN_DB_NAME": identity.database, "LANQIN_DB_USER": identity.user, "LANQIN_DB_PASSWORD": identity.password} {
+				for key, value := range map[string]string{"BLUE_MAIL_DATABASE_URL": dsn, "BLUE_MAIL_DB_HOST": identity.host, "BLUE_MAIL_DB_PORT": identity.port, "BLUE_MAIL_DB_NAME": identity.database, "BLUE_MAIL_DB_USER": identity.user, "BLUE_MAIL_DB_PASSWORD": identity.password} {
 					service.Environment[key] = composeString(value)
 				}
 			}
@@ -535,18 +535,18 @@ func TestComposeControllerRefusesUnprovenConfigContainersAndBindings(t *testing.
 				service.Healthcheck.Test = nil
 				fake.deployment.Services["api"] = service
 			case "stale-env":
-				fake.containers[containerIndex].Config.Env = []string{"LANQIN_DB_DRIVER=sqlite"}
+				fake.containers[containerIndex].Config.Env = []string{"BLUE_MAIL_DB_DRIVER=sqlite"}
 			case "image-db-path":
 				service := fake.deployment.Services["api"]
-				delete(service.Environment, "LANQIN_DB_PATH")
+				delete(service.Environment, "BLUE_MAIL_DB_PATH")
 				fake.deployment.Services["api"] = service
 				actual := []string{}
 				for _, value := range fake.containers[containerIndex].Config.Env {
-					if !strings.HasPrefix(value, "LANQIN_DB_PATH=") {
+					if !strings.HasPrefix(value, "BLUE_MAIL_DB_PATH=") {
 						actual = append(actual, value)
 					}
 				}
-				fake.containers[containerIndex].Config.Env = append(actual, "LANQIN_DB_PATH=/unrelated/image-default.db")
+				fake.containers[containerIndex].Config.Env = append(actual, "BLUE_MAIL_DB_PATH=/unrelated/image-default.db")
 			case "image-missing":
 				fake.commandFailure = "image"
 			case "image-changed":
@@ -592,10 +592,10 @@ func TestComposeControllerRefusesUnprovenConfigContainersAndBindings(t *testing.
 func TestComposeControllerFindsAndStopsRemainingOrphanWriterIDs(t *testing.T) {
 	cfg, controller, fake := newFakeComposeDocker(t, "all-in-one")
 	fake.leaveComposeRunning = true
-	orphan := fake.container("lanqin-email", 99)
+	orphan := fake.container("blue-mail", 99)
 	orphan.Config.Labels["com.docker.compose.oneoff"] = "True"
 	fake.containers = append(fake.containers, orphan)
-	replica := fake.container("lanqin-email", 98)
+	replica := fake.container("blue-mail", 98)
 	fake.containers = append(fake.containers, replica)
 	if err := controller.Stop(t.Context(), cfg); err != nil {
 		t.Fatal(err)
@@ -694,7 +694,7 @@ func TestComposeControllerNativeRuntimeUsesNewIdentityAndReadOnlyOneoff(t *testi
 				if len(call) > len(composePrefix(cfg)) && call[0] == "compose" && call[len(composePrefix(cfg))] == "run" {
 					seen = true
 					arguments := strings.Join(call, " ")
-					for _, required := range []string{"--rm", "--no-deps", "--no-TTY", "--pull never", "--entrypoint /usr/local/bin/lanqin-backup", "verify-native --driver postgres --dsn-env LANQIN_DATABASE_URL", "--expected-plan-sha256 " + planSHA} {
+					for _, required := range []string{"--rm", "--no-deps", "--no-TTY", "--pull never", "--entrypoint /usr/local/bin/blue-mail-backup", "verify-native --driver postgres --dsn-env BLUE_MAIL_DATABASE_URL", "--expected-plan-sha256 " + planSHA} {
 						if !strings.Contains(arguments, required) {
 							t.Fatal("native helper lost fixed readonly argv")
 						}
@@ -743,30 +743,30 @@ func TestComposeNativeRuntimeRejectsCrossServiceOrTargetDatabaseDrift(t *testing
 					}
 					role, api := "postfix", "api"
 					if mode == "all-in-one" {
-						role, api = "lanqin-email", "lanqin-email"
+						role, api = "blue-mail", "blue-mail"
 					}
 					service := fake.deployment.Services[role]
 					switch damage {
 					case "password":
-						service.Environment["LANQIN_DB_PASSWORD"] = composeString("other-synthetic-secret")
+						service.Environment["BLUE_MAIL_DB_PASSWORD"] = composeString("other-synthetic-secret")
 					case "mail-host":
-						service.Environment["LANQIN_DB_HOST"] = composeString("other-database")
+						service.Environment["BLUE_MAIL_DB_HOST"] = composeString("other-database")
 					case "target":
 						cfg.RuntimeDatabase.Database = "not-installed-target"
 					case "driver":
-						service.Environment["LANQIN_DB_DRIVER"] = composeString("sqlite")
+						service.Environment["BLUE_MAIL_DB_DRIVER"] = composeString("sqlite")
 					case "dsn-override":
 						service = fake.deployment.Services[api]
 						if driver == "postgres" {
-							service.Environment["LANQIN_DATABASE_URL"] = composeString("postgres://new:synthetic-next-secret@database:5432/new?host=unrelated")
+							service.Environment["BLUE_MAIL_DATABASE_URL"] = composeString("postgres://new:synthetic-next-secret@database:5432/new?host=unrelated")
 						} else {
-							service.Environment["LANQIN_DATABASE_URL"] = composeString("new:synthetic-next-secret@tcp(unrelated:3306)/new")
+							service.Environment["BLUE_MAIL_DATABASE_URL"] = composeString("new:synthetic-next-secret@tcp(unrelated:3306)/new")
 						}
 						role = api
 					case "search-path", "role", "session-authorization":
 						key := map[string]string{"search-path": "search_path", "role": "role", "session-authorization": "session_authorization"}[damage]
 						service = fake.deployment.Services[api]
-						service.Environment["LANQIN_DATABASE_URL"] = composeString("postgres://new:synthetic-next-secret@database:5432/new?sslmode=disable&" + key + "=unrelated")
+						service.Environment["BLUE_MAIL_DATABASE_URL"] = composeString("postgres://new:synthetic-next-secret@database:5432/new?sslmode=disable&" + key + "=unrelated")
 						role = api
 					}
 					fake.deployment.Services[role] = service
@@ -791,10 +791,10 @@ func TestComposeNativeRuntimeRejectsUnquotedLibpqCredentialEscapes(t *testing.T)
 			// backslash escapes or enclosing quotes. Do not claim those match.
 			for _, role := range []string{"api", "postfix", "dovecot", "rspamd"} {
 				service := fake.deployment.Services[role]
-				service.Environment["LANQIN_DB_PASSWORD"] = composeString(password)
+				service.Environment["BLUE_MAIL_DB_PASSWORD"] = composeString(password)
 				if role == "api" {
 					dsn := (&url.URL{Scheme: "postgres", Host: "database:5432", Path: "/new", User: url.UserPassword("new", password), RawQuery: "sslmode=disable"}).String()
-					service.Environment["LANQIN_DATABASE_URL"] = composeString(dsn)
+					service.Environment["BLUE_MAIL_DATABASE_URL"] = composeString(dsn)
 				}
 				fake.deployment.Services[role] = service
 			}

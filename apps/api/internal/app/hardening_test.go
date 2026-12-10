@@ -25,7 +25,7 @@ func TestTOTPCannotBeReplayed(t *testing.T) {
 		t.Fatal(err)
 	}
 	var userID string
-	if err := a.db.QueryRow(`SELECT id FROM users WHERE email=?`, "admin@lanqin.local").Scan(&userID); err != nil {
+	if err := a.db.QueryRow(`SELECT id FROM users WHERE email=?`, "admin@blue-mail.local").Scan(&userID); err != nil {
 		t.Fatal(err)
 	}
 	code, err := generateTOTP(secret, clock)
@@ -109,7 +109,7 @@ func TestRecipientCapRejectsOversizedSend(t *testing.T) {
 	defer ts.Close()
 	admin := &testClient{t: t, server: ts}
 	var login map[string]any
-	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
+	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
 		t.Fatalf("login code=%d", code)
 	}
 	var boxes struct {
@@ -139,7 +139,7 @@ func TestSessionCleanupRemovesExpiredRows(t *testing.T) {
 	a := newTestApp(t)
 	now := a.now().UTC()
 	var userID string
-	if err := a.db.QueryRow(`SELECT id FROM users WHERE email=?`, "admin@lanqin.local").Scan(&userID); err != nil {
+	if err := a.db.QueryRow(`SELECT id FROM users WHERE email=?`, "admin@blue-mail.local").Scan(&userID); err != nil {
 		t.Fatal(err)
 	}
 	long := now.Add(-sessionRetentionAfterExpiry - time.Hour).Format(time.RFC3339Nano)
@@ -190,7 +190,7 @@ func TestInactiveDomainRejectedByCreationFunnel(t *testing.T) {
 	defer ts.Close()
 	admin := &testClient{t: t, server: ts}
 	var login map[string]any
-	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
+	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
 		t.Fatalf("login code=%d", code)
 	}
 	domain := createTestDomain(t, admin, "disabled.test")
@@ -221,7 +221,7 @@ func TestFailedRegistrationLeavesNoUserOrConsumedInvite(t *testing.T) {
 	ts := httptest.NewServer(a.Router())
 	defer ts.Close()
 	admin := &testClient{t: t, server: ts}
-	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
+	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
 		t.Fatalf("admin login code=%d", code)
 	}
 	var invite RegistrationInvite
@@ -268,7 +268,7 @@ func TestSMTPDailyQuotaChargesPerRecipient(t *testing.T) {
 	ts := httptest.NewServer(a.Router())
 	defer ts.Close()
 	admin := &testClient{t: t, server: ts}
-	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
+	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
 		t.Fatalf("admin login code=%d", code)
 	}
 	// A daily allowance of 5 with the per-minute cap left unlimited isolates the
@@ -370,7 +370,7 @@ func TestSyncEventsReachOnlyTheAffectedAudience(t *testing.T) {
 	ts := httptest.NewServer(a.Router())
 	defer ts.Close()
 	admin := &testClient{t: t, server: ts}
-	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
+	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
 		t.Fatalf("admin login code=%d", code)
 	}
 	domainID := mustDefaultDomainID(t, a)
@@ -390,7 +390,7 @@ func TestSyncEventsReachOnlyTheAffectedAudience(t *testing.T) {
 	bobEvents, stopBob := a.subscribeSyncEvents(bobUser.ID)
 	defer stopBob()
 
-	dir := filepath.Join(a.config().MaildirRoot, "lanqin.local", "sse-alice", "Maildir", "new")
+	dir := filepath.Join(a.config().MaildirRoot, "blue-mail.local", "sse-alice", "Maildir", "new")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -423,7 +423,7 @@ func TestSyncEventAudienceFollowsLiveSharesOnly(t *testing.T) {
 	ts := httptest.NewServer(a.Router())
 	defer ts.Close()
 	admin := &testClient{t: t, server: ts}
-	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
+	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
 		t.Fatalf("admin login code=%d", code)
 	}
 	domainID := mustDefaultDomainID(t, a)
@@ -468,7 +468,7 @@ func TestAttachmentCountCapRejectsOversizedSend(t *testing.T) {
 	ts := httptest.NewServer(a.Router())
 	defer ts.Close()
 	admin := &testClient{t: t, server: ts}
-	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
+	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
 		t.Fatalf("admin login code=%d", code)
 	}
 	var boxes struct {
@@ -510,7 +510,7 @@ func TestAdminPasswordResetDisablesAPITokens(t *testing.T) {
 	ts := httptest.NewServer(a.Router())
 	defer ts.Close()
 	admin := &testClient{t: t, server: ts}
-	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
+	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
 		t.Fatalf("admin login code=%d", code)
 	}
 	domainID := mustDefaultDomainID(t, a)
@@ -550,7 +550,7 @@ func TestOpenAPIPasswordResetAlsoContainsTheAccount(t *testing.T) {
 	ts := httptest.NewServer(a.Router())
 	defer ts.Close()
 	admin := &testClient{t: t, server: ts}
-	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
+	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
 		t.Fatalf("admin login code=%d", code)
 	}
 	domainID := mustDefaultDomainID(t, a)
@@ -590,7 +590,7 @@ func TestTOTPSecretIsEncryptedAtRestWhenKeyConfigured(t *testing.T) {
 	ts := httptest.NewServer(a.Router())
 	defer ts.Close()
 	client := &testClient{t: t, server: ts}
-	if code := client.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
+	if code := client.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
 		t.Fatalf("login code=%d", code)
 	}
 
@@ -602,7 +602,7 @@ func TestTOTPSecretIsEncryptedAtRestWhenKeyConfigured(t *testing.T) {
 	}
 
 	var stored string
-	if err := a.db.QueryRow(`SELECT two_factor_secret FROM users WHERE email=?`, "admin@lanqin.local").Scan(&stored); err != nil {
+	if err := a.db.QueryRow(`SELECT two_factor_secret FROM users WHERE email=?`, "admin@blue-mail.local").Scan(&stored); err != nil {
 		t.Fatal(err)
 	}
 	if strings.Contains(stored, setup.Secret) {
@@ -636,7 +636,7 @@ func TestTOTPPlaintextSecretsKeepWorking(t *testing.T) {
 		t.Fatal(err)
 	}
 	var userID string
-	if err := a.db.QueryRow(`SELECT id FROM users WHERE email=?`, "admin@lanqin.local").Scan(&userID); err != nil {
+	if err := a.db.QueryRow(`SELECT id FROM users WHERE email=?`, "admin@blue-mail.local").Scan(&userID); err != nil {
 		t.Fatal(err)
 	}
 	// Written the way the pre-encryption code did: no marker, no ciphertext.
@@ -690,7 +690,7 @@ func TestAdminCanResetAnotherUsersTwoFactor(t *testing.T) {
 	ts := httptest.NewServer(a.Router())
 	defer ts.Close()
 	admin := &testClient{t: t, server: ts}
-	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
+	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
 		t.Fatalf("admin login code=%d", code)
 	}
 	domainID := mustDefaultDomainID(t, a)

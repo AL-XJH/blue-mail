@@ -16,7 +16,7 @@ import (
 	"time"
 	"unicode"
 
-	"lanqin-email-api/internal/backup/storage"
+	"blue-mail-api/internal/backup/storage"
 )
 
 const backupDestinationSetting = "backup.destinations.v1"

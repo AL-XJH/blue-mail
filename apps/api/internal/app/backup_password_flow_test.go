@@ -9,8 +9,8 @@ import (
 	"strings"
 	"testing"
 
-	"lanqin-email-api/internal/backup/catalog"
-	"lanqin-email-api/internal/backup/storage"
+	"blue-mail-api/internal/backup/catalog"
+	"blue-mail-api/internal/backup/storage"
 )
 
 func TestBackupPasswordCaptureAndRealRestoreWithoutAgeEnvironmentKey(t *testing.T) {
@@ -54,7 +54,7 @@ func TestBackupPasswordCaptureAndRealRestoreWithoutAgeEnvironmentKey(t *testing.
 		t.Fatal("invalid encrypted password artifact", err)
 	}
 	now := a.now().UTC()
-	if err := a.finishBackupUpload(t.Context(), *lease, []storage.Result{{DestinationID: ids[0], State: "succeeded", ObjectKey: "synthetic/lanqin-0123456789abcdef0123456789abcdef.age", CompletedAt: &now}}, ""); err != nil {
+	if err := a.finishBackupUpload(t.Context(), *lease, []storage.Result{{DestinationID: ids[0], State: "succeeded", ObjectKey: "synthetic/blue-mail-0123456789abcdef0123456789abcdef.age", CompletedAt: &now}}, ""); err != nil {
 		t.Fatal(err)
 	}
 	request := backupRestoreRequest{SourceJobID: source.ID, DestinationID: ids[0], ExpectedSHA256: artifact.SHA256, DestinationsRevision: revision, RequestID: "password-recovery-request", EncryptionMode: "password", BackupPassword: password, Confirm: true}

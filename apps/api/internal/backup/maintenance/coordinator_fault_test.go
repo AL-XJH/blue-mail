@@ -11,7 +11,7 @@ import (
 	"strings"
 	"testing"
 
-	"lanqin-email-api/internal/backup/install"
+	"blue-mail-api/internal/backup/install"
 )
 
 func faultConfig(t *testing.T) Config {
@@ -34,7 +34,7 @@ func faultConfig(t *testing.T) Config {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return Config{Version: 1, Mode: "all-in-one", Driver: "sqlite", DockerPath: executable, ProjectDirectory: filepath.Join(root, "project"), ProjectName: "synthetic-maintenance-fault", ComposeFiles: []PathDigest{pin("compose.yml", "services:\n  lanqin-email:\n    image: synthetic.example.invalid/mail:fixture\n")}, EnvironmentFile: pin("fixture.env", "LANQIN_DB_DRIVER=sqlite\nSYNTHETIC_SECRET=never-echo-coordinator-secret\n"), StateDir: filepath.Join(root, "state"), Targets: install.Targets{Data: filepath.Join(root, "data"), Mail: filepath.Join(root, "mail"), DKIM: filepath.Join(root, "dkim")}, Owners: install.Owners{Data: install.Owner{UID: 0, GID: 0}, Mail: install.Owner{UID: 0, GID: 0}, DKIM: install.Owner{UID: 0, GID: 0}}, RuntimeDataRoot: "/data", RuntimeMailRoot: "/var/mail/vhosts", RuntimeDKIMRoot: "/var/lib/rspamd/dkim", Workspace: filepath.Join(root, "workspace"), Staged: filepath.Join(root, "staged"), ExpectedReportSHA256: strings.Repeat("a", 64), StepTimeoutSeconds: 1, HealthTimeoutSeconds: 1}
+	return Config{Version: 1, Mode: "all-in-one", Driver: "sqlite", DockerPath: executable, ProjectDirectory: filepath.Join(root, "project"), ProjectName: "synthetic-maintenance-fault", ComposeFiles: []PathDigest{pin("compose.yml", "services:\n  blue-mail:\n    image: synthetic.example.invalid/mail:fixture\n")}, EnvironmentFile: pin("fixture.env", "BLUE_MAIL_DB_DRIVER=sqlite\nSYNTHETIC_SECRET=never-echo-coordinator-secret\n"), StateDir: filepath.Join(root, "state"), Targets: install.Targets{Data: filepath.Join(root, "data"), Mail: filepath.Join(root, "mail"), DKIM: filepath.Join(root, "dkim")}, Owners: install.Owners{Data: install.Owner{UID: 0, GID: 0}, Mail: install.Owner{UID: 0, GID: 0}, DKIM: install.Owner{UID: 0, GID: 0}}, RuntimeDataRoot: "/data", RuntimeMailRoot: "/var/mail/vhosts", RuntimeDKIMRoot: "/var/lib/rspamd/dkim", Workspace: filepath.Join(root, "workspace"), Staged: filepath.Join(root, "staged"), ExpectedReportSHA256: strings.Repeat("a", 64), StepTimeoutSeconds: 1, HealthTimeoutSeconds: 1}
 }
 
 type faultController struct {

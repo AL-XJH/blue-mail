@@ -63,7 +63,7 @@ func buildUploader(d Destination, env func(string) (string, bool), client *http.
 			}
 			client, cleanup = secureClientWithPolicy(d.NetworkPolicy, hosts...)
 		}
-		credentials := aws.Credentials{AccessKeyID: key, SecretAccessKey: password, SessionToken: token, Source: "LanQinBackupDestination"}
+		credentials := aws.Credentials{AccessKeyID: key, SecretAccessKey: password, SessionToken: token, Source: "BlueMailBackupDestination"}
 		api := s3.New(s3.Options{
 			BaseEndpoint: aws.String(cfg.Endpoint), Region: cfg.Region,
 			UsePathStyle: cfg.PathStyle, HTTPClient: s3HTTPClient{client},

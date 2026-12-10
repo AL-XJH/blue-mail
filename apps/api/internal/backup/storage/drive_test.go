@@ -54,8 +54,8 @@ func TestDriveMultipleDestinationsIsolationRetriesAndProviderObjectIDs(t *testin
 			if err := json.NewDecoder(r.Body).Decode(&metadata); err != nil {
 				t.Error(err)
 			}
-			id := metadata.AppProperties["lanqinDestination"]
-			if metadata.AppProperties["lanqinSHA256"] != receipt || len(metadata.Parents) != 1 || metadata.Parents[0] != "folder_"+id || r.Header.Get("Authorization") != "Bearer "+id+"-synthetic-token" || r.Header.Get("X-Upload-Content-Length") != strconv.Itoa(len(data)) || r.Header.Get("X-Upload-Content-Type") != "application/octet-stream" || r.URL.Query().Get("uploadType") != "resumable" {
+			id := metadata.AppProperties["blueMailDestination"]
+			if metadata.AppProperties["blueMailSHA256"] != receipt || len(metadata.Parents) != 1 || metadata.Parents[0] != "folder_"+id || r.Header.Get("Authorization") != "Bearer "+id+"-synthetic-token" || r.Header.Get("X-Upload-Content-Length") != strconv.Itoa(len(data)) || r.Header.Get("X-Upload-Content-Type") != "application/octet-stream" || r.URL.Query().Get("uploadType") != "resumable" {
 				t.Error("cross-target credentials/folder or invalid resumable metadata")
 			}
 			mu.Lock()
@@ -75,7 +75,7 @@ func TestDriveMultipleDestinationsIsolationRetriesAndProviderObjectIDs(t *testin
 		session := r.URL.Query().Get("upload_id")
 		mu.Lock()
 		metadata, ok := sessions[session]
-		id := metadata.AppProperties["lanqinDestination"]
+		id := metadata.AppProperties["blueMailDestination"]
 		puts[id]++
 		attempt := puts[id]
 		mu.Unlock()
@@ -182,9 +182,9 @@ func TestDriveRejectsUntrustedSessionsAndInvalidCompletion(t *testing.T) {
 				case "wrong-size":
 					result["size"] = "1"
 				case "wrong-sha":
-					metadata.AppProperties["lanqinSHA256"] = "wrong"
+					metadata.AppProperties["blueMailSHA256"] = "wrong"
 				case "wrong-destination":
-					metadata.AppProperties["lanqinDestination"] = "different-target"
+					metadata.AppProperties["blueMailDestination"] = "different-target"
 				case "missing-object-id":
 					result["id"] = ""
 				}
@@ -229,7 +229,7 @@ func TestDriveFolderCreationIsScopedAndBounded(t *testing.T) {
 				if err := json.NewDecoder(r.Body).Decode(&metadata); err != nil {
 					t.Error(err)
 				}
-				if r.Host != "www.googleapis.com" || r.URL.Path != "/drive/v3/files" || r.Method != "POST" || r.URL.Query().Get("fields") != "id" || metadata.Name != "LanQin Backups - Synthetic" || metadata.MIME != "application/vnd.google-apps.folder" || metadata.Properties["lanqinDestination"] != "first" || r.Header.Get("Authorization") != "Bearer synthetic-access-token" {
+				if r.Host != "www.googleapis.com" || r.URL.Path != "/drive/v3/files" || r.Method != "POST" || r.URL.Query().Get("fields") != "id" || metadata.Name != "BlueMail Backups - Synthetic" || metadata.MIME != "application/vnd.google-apps.folder" || metadata.Properties["blueMailDestination"] != "first" || r.Header.Get("Authorization") != "Bearer synthetic-access-token" {
 					t.Error("folder request crossed provider/destination boundary")
 				}
 				switch scenario {

@@ -33,7 +33,7 @@ func TestTelegramWebhookPreviewEditsMessage(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		switch method {
 		case "getMe":
-			_, _ = io.WriteString(w, `{"ok":true,"result":{"username":"lanqin_test_bot"}}`)
+			_, _ = io.WriteString(w, `{"ok":true,"result":{"username":"blue_mail_test_bot"}}`)
 		case "sendMessage", "editMessageText":
 			_, _ = io.WriteString(w, `{"ok":true,"result":{"message_id":77}}`)
 		default:

@@ -17,7 +17,7 @@ import (
 	smtpserver "github.com/emersion/go-smtp"
 	"golang.org/x/net/netutil"
 
-	"lanqin-email-api/internal/app"
+	"blue-mail-api/internal/app"
 )
 
 func main() {
@@ -55,7 +55,7 @@ func main() {
 	}
 
 	go func() {
-		logger.Info("LanQin API listening", "addr", cfg.Addr)
+		logger.Info("BlueMail API listening", "addr", cfg.Addr)
 		if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			logger.Error("server stopped unexpectedly", "error", err)
 			os.Exit(1)
@@ -74,7 +74,7 @@ func main() {
 		}
 		listener = netutil.LimitListener(listener, submissionConnectionLimit)
 		go func() {
-			logger.Info("LanQin SMTP submission listening", "addr", cfg.SubmissionAddr)
+			logger.Info("BlueMail SMTP submission listening", "addr", cfg.SubmissionAddr)
 			if err := submissionServers.Plain.Serve(listener); err != nil && !errors.Is(err, smtpserver.ErrServerClosed) {
 				logger.Error("smtp submission server stopped unexpectedly", "error", err)
 				os.Exit(1)
@@ -91,7 +91,7 @@ func main() {
 		// 拒绝 AUTH（523 TLS is required）。必须先限流再套 TLS。
 		listener = tls.NewListener(netutil.LimitListener(listener, submissionConnectionLimit), submissionTLSConfig)
 		go func() {
-			logger.Info("LanQin SMTP implicit TLS submission listening", "addr", cfg.SubmissionTLSAddr)
+			logger.Info("BlueMail SMTP implicit TLS submission listening", "addr", cfg.SubmissionTLSAddr)
 			if err := submissionServers.TLS.Serve(listener); err != nil && !errors.Is(err, smtpserver.ErrServerClosed) {
 				logger.Error("smtp tls submission server stopped unexpectedly", "error", err)
 				os.Exit(1)

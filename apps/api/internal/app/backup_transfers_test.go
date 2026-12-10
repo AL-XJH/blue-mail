@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"lanqin-email-api/internal/backup/storage"
+	"blue-mail-api/internal/backup/storage"
 )
 
 func assertBackupTransferDatabaseContract(t *testing.T, a *App) {
@@ -24,7 +24,7 @@ func assertBackupTransferDatabaseContract(t *testing.T, a *App) {
 		t.Fatal(err)
 	}
 	store := &backupTransferStore{app: a, lease: *lease}
-	checkpoint := storage.Checkpoint{Version: 1, Type: "s3", SHA256: entry.SHA256, Bytes: entry.Bytes, Name: "lanqin-0123456789abcdef0123456789abcdef.age", Phase: "uploading", UploadID: "synthetic-sensitive-multipart-session", Offset: 1, Binding: "synthetic-source-binding"}
+	checkpoint := storage.Checkpoint{Version: 1, Type: "s3", SHA256: entry.SHA256, Bytes: entry.Bytes, Name: "blue-mail-0123456789abcdef0123456789abcdef.age", Phase: "uploading", UploadID: "synthetic-sensitive-multipart-session", Offset: 1, Binding: "synthetic-source-binding"}
 	if err := store.Save(t.Context(), records[0].Config.ID, checkpoint); err != nil {
 		t.Fatal("checkpoint contract save", err)
 	}
@@ -76,7 +76,7 @@ func TestBackupResumeDoesNotPretendToRetryOnlyFailedRecoveryIndexes(t *testing.T
 				t.Fatal(err)
 			}
 			store := &backupTransferStore{app: a, lease: *lease}
-			completed := storage.Checkpoint{Version: 1, Type: records[0].Config.Type, SHA256: entry.SHA256, Bytes: entry.Bytes, Name: "lanqin-0123456789abcdef0123456789abcdef.age", Phase: "completed", Offset: entry.Bytes}
+			completed := storage.Checkpoint{Version: 1, Type: records[0].Config.Type, SHA256: entry.SHA256, Bytes: entry.Bytes, Name: "blue-mail-0123456789abcdef0123456789abcdef.age", Phase: "completed", Offset: entry.Bytes}
 			if err := store.Save(t.Context(), records[0].Config.ID, completed); err != nil {
 				t.Fatal(err)
 			}
@@ -170,7 +170,7 @@ func TestBackupResumeSkipsSuccessfulTargetsAndPreservesNewerSuccess(t *testing.T
 	a.backupUploadFile = func(ctx context.Context, _ *os.File, hash string, cfg storage.Config, opts storage.Options, _ func(string) (storage.Credentials, error)) (storage.Report, error) {
 		results := []storage.Result{}
 		for _, destination := range cfg.Destinations {
-			state := storage.Checkpoint{Version: 1, Type: destination.Type, SHA256: entry.SHA256, Bytes: entry.Bytes, Name: "lanqin-0123456789abcdef0123456789abcdef.age", Phase: "uploading", Offset: entry.Bytes / 2, UploadID: "synthetic-private-session"}
+			state := storage.Checkpoint{Version: 1, Type: destination.Type, SHA256: entry.SHA256, Bytes: entry.Bytes, Name: "blue-mail-0123456789abcdef0123456789abcdef.age", Phase: "uploading", Offset: entry.Bytes / 2, UploadID: "synthetic-private-session"}
 			result := storage.Result{DestinationID: destination.ID, State: "failed", ErrorCode: "network_error"}
 			if destination.Type == "webdav" {
 				state.Phase = "completed"
@@ -178,7 +178,7 @@ func TestBackupResumeSkipsSuccessfulTargetsAndPreservesNewerSuccess(t *testing.T
 				result.State = "succeeded"
 				result.ErrorCode = ""
 				result.CompletedAt = &oldTime
-				result.ObjectKey = "lanqin-0123456789abcdef0123456789abcdef.age"
+				result.ObjectKey = "blue-mail-0123456789abcdef0123456789abcdef.age"
 			}
 			if err := opts.Checkpoints.Save(ctx, destination.ID, state); err != nil {
 				t.Fatal(err)
@@ -212,7 +212,7 @@ func TestBackupResumeSkipsSuccessfulTargetsAndPreservesNewerSuccess(t *testing.T
 	if err != nil || newLease == nil {
 		t.Fatal(err)
 	}
-	if err := a.finishBackupUpload(t.Context(), *newLease, []storage.Result{{DestinationID: records[0].Config.ID, State: "succeeded", CompletedAt: &newerTime, ObjectKey: "s3/lanqin-11111111111111111111111111111111.age"}, {DestinationID: records[1].Config.ID, State: "succeeded", CompletedAt: &newerTime, ObjectKey: "lanqin-11111111111111111111111111111111.age"}}, ""); err != nil {
+	if err := a.finishBackupUpload(t.Context(), *newLease, []storage.Result{{DestinationID: records[0].Config.ID, State: "succeeded", CompletedAt: &newerTime, ObjectKey: "s3/blue-mail-11111111111111111111111111111111.age"}, {DestinationID: records[1].Config.ID, State: "succeeded", CompletedAt: &newerTime, ObjectKey: "blue-mail-11111111111111111111111111111111.age"}}, ""); err != nil {
 		t.Fatal(err)
 	}
 	vault, vaultRaw, _ := a.loadBackupDestinationState(t.Context())
@@ -265,7 +265,7 @@ func TestBackupResumeSkipsSuccessfulTargetsAndPreservesNewerSuccess(t *testing.T
 			t.Fatal(err)
 		}
 		now := a.now().UTC()
-		return storage.Report{Destinations: []storage.Result{{DestinationID: records[0].Config.ID, State: "succeeded", CompletedAt: &now, ObjectKey: "s3/lanqin-22222222222222222222222222222222.age"}}}, nil
+		return storage.Report{Destinations: []storage.Result{{DestinationID: records[0].Config.ID, State: "succeeded", CompletedAt: &now, ObjectKey: "s3/blue-mail-22222222222222222222222222222222.age"}}}, nil
 	}
 	restarted.runBackupUpload(t.Context(), *second)
 	finished, _, err := a.backupReadJob(t.Context(), job.ID)

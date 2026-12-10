@@ -1,6 +1,6 @@
-# LanQin Email API
+# BlueMail Email API
 
-LanQin Email exposes versioned integration APIs under `/api/open/v1`. The original `/api/open` paths remain compatibility aliases.
+BlueMail Email exposes versioned integration APIs under `/api/open/v1`. The original `/api/open` paths remain compatibility aliases.
 
 这些接口用于外部系统集成，稳定版本入口为 `/api/open/v1`。原 `/api/open` 路径继续作为兼容别名。它们不是匿名公开接口，只接受 API Token，不接受浏览器登录 Session Cookie。
 
@@ -10,9 +10,9 @@ Machine-readable OpenAPI 3.1 contract: [`docs/openapi.json`](./openapi.json).
 
 ## Base URL
 
-All API endpoints are relative to your LanQin Email instance:
+All API endpoints are relative to your BlueMail Email instance:
 
-所有接口地址都相对于你的 LanQin Email 实例：
+所有接口地址都相对于你的 BlueMail Email 实例：
 
 ```
 https://your-instance.example.com
@@ -90,7 +90,7 @@ These session-authenticated routes require an actual super administrator (`user.
 
 并发修改返回 `409`，错误/缺失加密密钥返回 `503`，无效配置返回 `400`，数量或配置体积达到上限返回 `413`。改变远端地址须重新填写完整凭据；更新 S3 密钥对时不会保留旧会话令牌。
 
-备份新密码须为 8–128 个 Unicode 字符（按码点计数）、非全空白且不含控制字符，首尾空格不修剪；当前备份密码错误返回 `403`。密码通过 `LANQIN_BACKUP_SECRET_KEY` 加密后保存在既有 `system_settings`；GET 仅返回状态与不透明配置代。未设置密码时不能新建或启用计划备份，即使旧 `.env` 仍有 `LANQIN_BACKUP_RECIPIENT` 也不会自动启用或生成密码。更换密码只影响新归档，旧归档不会自动改密，仍需当时的历史密码或 age 私钥；历史公钥归档恢复及原始 CLI 显式公钥参数仍兼容。密码归档可用 CLI `restore --password-file` 跨服务器离线解密，但云端自动发现仍要求原索引主密钥与云端访问权限；`LANQIN_BACKUP_SECRET_KEY` 是加密配置/索引认证主密钥，不是归档恢复密码，备份密码不能替代索引信任。
+备份新密码须为 8–128 个 Unicode 字符（按码点计数）、非全空白且不含控制字符，首尾空格不修剪；当前备份密码错误返回 `403`。密码通过 `BLUE_MAIL_BACKUP_SECRET_KEY` 加密后保存在既有 `system_settings`；GET 仅返回状态与不透明配置代。未设置密码时不能新建或启用计划备份，即使旧 `.env` 仍有 `BLUE_MAIL_BACKUP_RECIPIENT` 也不会自动启用或生成密码。更换密码只影响新归档，旧归档不会自动改密，仍需当时的历史密码或 age 私钥；历史公钥归档恢复及原始 CLI 显式公钥参数仍兼容。密码归档可用 CLI `restore --password-file` 跨服务器离线解密，但云端自动发现仍要求原索引主密钥与云端访问权限；`BLUE_MAIL_BACKUP_SECRET_KEY` 是加密配置/索引认证主密钥，不是归档恢复密码，备份密码不能替代索引信任。
 
 8–128 字符限制仅用于新设置或修改的密码；旧规则下已保存的密码继续可读、可执行备份及验证旧密码，历史归档恢复也不受新长度限制影响。字符按 Unicode 码点计数，不按 UTF-8 字节或浏览器 UTF-16 长度计数，不进行 Unicode 归一化。
 
@@ -255,7 +255,7 @@ Authorization: Bearer lq_xxx
       "id": "dom_xxx",
       "name": "example.com",
       "status": "active",
-      "dkimSelector": "lanqin",
+      "dkimSelector": "blue-mail",
       "dkimPublicKey": "v=DKIM1; k=rsa; p=MIIBIjANBgkq...",
       "dnsStatus": "unchecked",
       "dnsCheckedAt": null,
@@ -302,7 +302,7 @@ Content-Type: application/json
   "id": "dom_xxx",
   "name": "example.com",
   "status": "active",
-  "dkimSelector": "lanqin",
+  "dkimSelector": "blue-mail",
   "dkimPublicKey": "v=DKIM1; k=rsa; p=MIIBIjANBgkq...",
   "dnsStatus": "unchecked",
   "dnsCheckedAt": null,
@@ -459,7 +459,7 @@ Content-Type: application/json
 
 **Owner resolution:**
 - If `userId` is provided, the mailbox is bound to that existing user (must be an active user).
-- Otherwise, if `ownerEmail` is provided, LanQin Email looks up an active user with that email.
+- Otherwise, if `ownerEmail` is provided, BlueMail Email looks up an active user with that email.
 - If `ownerEmail` is omitted, the mailbox address is used as the owner email.
 - If no active user with that email exists, a new user is created automatically.
 
@@ -764,25 +764,25 @@ Domain names and mailbox addresses are immutable. Renaming them requires a stora
 
 ## Delivery Event Webhook / 投递事件回调
 
-Configure `LANQIN_DELIVERY_WEBHOOK_SECRET`, then post up to 100 events to `POST /api/open/v1/delivery-events`. This endpoint does not accept an API Token. Set the Unix timestamp in `X-LanQin-Timestamp`, compute `HMAC-SHA256(secret, timestamp + "." + rawBody)`, and send the lowercase hexadecimal digest as `X-LanQin-Signature: sha256=<digest>`. Timestamps outside five minutes are rejected. `(provider, event id)` is idempotent.
+Configure `BLUE_MAIL_DELIVERY_WEBHOOK_SECRET`, then post up to 100 events to `POST /api/open/v1/delivery-events`. This endpoint does not accept an API Token. Set the Unix timestamp in `X-BlueMail-Timestamp`, compute `HMAC-SHA256(secret, timestamp + "." + rawBody)`, and send the lowercase hexadecimal digest as `X-BlueMail-Signature: sha256=<digest>`. Timestamps outside five minutes are rejected. `(provider, event id)` is idempotent.
 
-配置 `LANQIN_DELIVERY_WEBHOOK_SECRET` 后，可向 `POST /api/open/v1/delivery-events` 一次提交最多 100 条事件。该接口不接受 API Token。将 Unix 时间戳放入 `X-LanQin-Timestamp`，计算 `HMAC-SHA256(secret, timestamp + "." + 原始请求体)`，再以 `X-LanQin-Signature: sha256=<小写十六进制>` 发送。超过五分钟的时间戳会被拒绝；`(provider, event id)` 具备幂等性。
+配置 `BLUE_MAIL_DELIVERY_WEBHOOK_SECRET` 后，可向 `POST /api/open/v1/delivery-events` 一次提交最多 100 条事件。该接口不接受 API Token。将 Unix 时间戳放入 `X-BlueMail-Timestamp`，计算 `HMAC-SHA256(secret, timestamp + "." + 原始请求体)`，再以 `X-BlueMail-Signature: sha256=<小写十六进制>` 发送。超过五分钟的时间戳会被拒绝；`(provider, event id)` 具备幂等性。
 
 Accepted event statuses: `delivered`, `bounced`, `complained`, `rejected`, `deferred`. Every event must identify an existing send using `queueId`, `messageId`, or `rfcMessageId`, and its recipient must belong to that send.
 
 ## Outbound Status Webhook / 主动状态推送
 
-Set `LANQIN_STATUS_WEBHOOK_URL` and `LANQIN_STATUS_WEBHOOK_SECRET` to receive status changes proactively. Events are persisted in a SQLite outbox before delivery. Non-2xx responses are retried with backoff up to 10 attempts. Delivered and retry-exhausted records are removed after 30 days.
+Set `BLUE_MAIL_STATUS_WEBHOOK_URL` and `BLUE_MAIL_STATUS_WEBHOOK_SECRET` to receive status changes proactively. Events are persisted in a SQLite outbox before delivery. Non-2xx responses are retried with backoff up to 10 attempts. Delivered and retry-exhausted records are removed after 30 days.
 
-设置 `LANQIN_STATUS_WEBHOOK_URL` 和 `LANQIN_STATUS_WEBHOOK_SECRET` 后，可主动接收状态变化。事件会先持久化到 SQLite outbox，非 2xx 响应会按退避策略重试，最多 10 次；已送达和重试耗尽的记录会在 30 天后清理。
+设置 `BLUE_MAIL_STATUS_WEBHOOK_URL` 和 `BLUE_MAIL_STATUS_WEBHOOK_SECRET` 后，可主动接收状态变化。事件会先持久化到 SQLite outbox，非 2xx 响应会按退避策略重试，最多 10 次；已送达和重试耗尽的记录会在 30 天后清理。
 
-Outbound requests include `X-LanQin-Webhook-Id`, `X-LanQin-Timestamp`, and `X-LanQin-Signature`. Signature calculation is the same HMAC-SHA256 construction used by the inbound delivery-event endpoint: `HMAC(secret, timestamp + "." + rawBody)`. Event types include `send.accepted`, `send.queued`, `send.retry`, `send.delivered` (upstream SMTP accepted), `send.failed`, `send.canceled`, and `delivery.<final-status>`.
+Outbound requests include `X-BlueMail-Webhook-Id`, `X-BlueMail-Timestamp`, and `X-BlueMail-Signature`. Signature calculation is the same HMAC-SHA256 construction used by the inbound delivery-event endpoint: `HMAC(secret, timestamp + "." + rawBody)`. Event types include `send.accepted`, `send.queued`, `send.retry`, `send.delivered` (upstream SMTP accepted), `send.failed`, `send.canceled`, and `delivery.<final-status>`.
 
-出站请求包含 `X-LanQin-Webhook-Id`、`X-LanQin-Timestamp` 和 `X-LanQin-Signature`。签名算法与入站投递事件相同：`HMAC(secret, timestamp + "." + 原始请求体)`。事件类型包括 `send.accepted`、`send.queued`、`send.retry`、`send.delivered`（上游 SMTP 接受）、`send.failed`、`send.canceled` 和 `delivery.<最终状态>`。
+出站请求包含 `X-BlueMail-Webhook-Id`、`X-BlueMail-Timestamp` 和 `X-BlueMail-Signature`。签名算法与入站投递事件相同：`HMAC(secret, timestamp + "." + 原始请求体)`。事件类型包括 `send.accepted`、`send.queued`、`send.retry`、`send.delivered`（上游 SMTP 接受）、`send.failed`、`send.canceled` 和 `delivery.<最终状态>`。
 
-The target must be a public HTTPS URL by default. Redirects, URL credentials, loopback, private, link-local, and unspecified addresses are rejected. `LANQIN_STATUS_WEBHOOK_ALLOW_PRIVATE_HOSTS=true` relaxes this for explicitly trusted private deployments and also permits HTTP.
+The target must be a public HTTPS URL by default. Redirects, URL credentials, loopback, private, link-local, and unspecified addresses are rejected. `BLUE_MAIL_STATUS_WEBHOOK_ALLOW_PRIVATE_HOSTS=true` relaxes this for explicitly trusted private deployments and also permits HTTP.
 
-目标地址默认必须是公网 HTTPS。重定向、URL 用户信息、loopback、私网、链路本地和未指定地址都会被拒绝。只有明确可信的私有部署才应设置 `LANQIN_STATUS_WEBHOOK_ALLOW_PRIVATE_HOSTS=true`；开启后也允许 HTTP。
+目标地址默认必须是公网 HTTPS。重定向、URL 用户信息、loopback、私网、链路本地和未指定地址都会被拒绝。只有明确可信的私有部署才应设置 `BLUE_MAIL_STATUS_WEBHOOK_ALLOW_PRIVATE_HOSTS=true`；开启后也允许 HTTP。
 
 ## Webmail Message Threads / Webmail 邮件会话
 
@@ -795,14 +795,14 @@ Authenticated Webmail users with `mail.read` can list one representative message
 
 ## Telegram Incoming Mail Notifications / Telegram 收件通知
 
-Set `LANQIN_NOTIFICATION_SECRET_KEY` to enable per-user Telegram notification settings. The following authenticated endpoints require the `mail.rules.manage` permission:
+Set `BLUE_MAIL_NOTIFICATION_SECRET_KEY` to enable per-user Telegram notification settings. The following authenticated endpoints require the `mail.rules.manage` permission:
 
 - `GET /api/me/telegram`: read availability and the current non-secret settings.
 - `POST /api/me/telegram`: save `{ "botToken": "...", "chatId": "...", "enabled": true }`. An empty `botToken` keeps the existing encrypted token.
 - `DELETE /api/me/telegram`: delete the user's settings and pending notifications.
 - `POST /api/me/telegram/test`: send one test message; requests are limited to one per user every 10 seconds.
 
-配置 `LANQIN_NOTIFICATION_SECRET_KEY` 后，可启用用户级 Telegram 通知。以上接口均要求登录并具备 `mail.rules.manage` 权限；响应只返回 `tokenSet`，不会返回 Bot Token 明文。
+配置 `BLUE_MAIL_NOTIFICATION_SECRET_KEY` 后，可启用用户级 Telegram 通知。以上接口均要求登录并具备 `mail.rules.manage` 权限；响应只返回 `tokenSet`，不会返回 Bot Token 明文。
 
 Add `{ "type": "telegram" }` to a mail rule's `actions` array. Matching new Inbox messages are written to a persistent outbox and delivered asynchronously. The event key is unique per rule and message. Telegram rate-limit responses honor `retry_after`; other transient failures use exponential backoff, up to 10 attempts. Applying a rule to existing messages never sends Telegram notifications.
 

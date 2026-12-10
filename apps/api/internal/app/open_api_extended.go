@@ -38,8 +38,8 @@ func (a *App) handleOpenAPIDeliveryWebhook(w http.ResponseWriter, r *http.Reques
 		respondError(w, http.StatusServiceUnavailable, "delivery webhook is not configured")
 		return
 	}
-	timestamp := strings.TrimSpace(r.Header.Get("X-LanQin-Timestamp"))
-	signature := strings.TrimPrefix(strings.TrimSpace(r.Header.Get("X-LanQin-Signature")), "sha256=")
+	timestamp := strings.TrimSpace(r.Header.Get("X-BlueMail-Timestamp"))
+	signature := strings.TrimPrefix(strings.TrimSpace(r.Header.Get("X-BlueMail-Signature")), "sha256=")
 	unix, err := strconv.ParseInt(timestamp, 10, 64)
 	if err != nil || signature == "" {
 		respondError(w, http.StatusUnauthorized, "invalid webhook signature")

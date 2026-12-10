@@ -12,10 +12,10 @@ import (
 	"strings"
 	"testing"
 
-	"lanqin-email-api/internal/backup"
-	"lanqin-email-api/internal/backup/handoff"
-	"lanqin-email-api/internal/backup/install"
-	"lanqin-email-api/internal/backup/storage"
+	"blue-mail-api/internal/backup"
+	"blue-mail-api/internal/backup/handoff"
+	"blue-mail-api/internal/backup/install"
+	"blue-mail-api/internal/backup/storage"
 )
 
 func maintenanceSourceFixture(t *testing.T) (*App, backupJob, string) {
@@ -103,7 +103,7 @@ func TestResolveWebMaintenanceSourceCurrentActorAndIndependentSQLiteCopy(t *test
 	}
 	// Copy must not promote changed data even if the authenticated task and
 	// plaintext report still match; report-only resolution is not final trust.
-	payload := filepath.Join(source.Directory, "snapshot/data/lanqin.db")
+	payload := filepath.Join(source.Directory, "snapshot/data/blue-mail.db")
 	data, err := os.ReadFile(payload)
 	if err != nil {
 		t.Fatal(err)
@@ -225,7 +225,7 @@ func TestImportVerifiedNativeStageRejectsBeforeDatabaseConnection(t *testing.T) 
 // host target has explicitly been provisioned, independently of the CLI target.
 func assertNativeMaintenanceSourceImport(t *testing.T, a *App, jobID, recordedRoot string) {
 	t.Helper()
-	targetDSN := os.Getenv("LANQIN_TEST_NATIVE_" + strings.ToUpper(a.config().DBDriver) + "_HOST_DSN")
+	targetDSN := os.Getenv("BLUE_MAIL_TEST_NATIVE_" + strings.ToUpper(a.config().DBDriver) + "_HOST_DSN")
 	if targetDSN == "" {
 		t.Log("isolated HOST target DSN absent; host native source/import positive path not exercised")
 		return
@@ -286,7 +286,7 @@ func assertNativeMaintenanceSourceImport(t *testing.T, a *App, jobID, recordedRo
 	os.Chmod(workspace, 0o700)
 	target := Config{DBDriver: a.config().DBDriver, DBDSN: targetDSN}
 	// Changed copied payload must fail before creating any target table.
-	payload := filepath.Join(staged, "snapshot/data/lanqin-native.jsonl")
+	payload := filepath.Join(staged, "snapshot/data/blue-mail-native.jsonl")
 	data, err := os.ReadFile(payload)
 	if err != nil {
 		t.Fatal(err)
@@ -326,7 +326,7 @@ func assertNativeMaintenanceSourceImport(t *testing.T, a *App, jobID, recordedRo
 	if entries, err := os.ReadDir(workspace); err != nil || len(entries) != 0 {
 		t.Fatal("host import retained temporary plaintext", err)
 	}
-	if original, err := os.ReadFile(filepath.Join(source.Directory, "snapshot/data/lanqin-native.jsonl")); err != nil || !bytes.Equal(original, data) {
+	if original, err := os.ReadFile(filepath.Join(source.Directory, "snapshot/data/blue-mail-native.jsonl")); err != nil || !bytes.Equal(original, data) {
 		t.Fatal("host import changed API source")
 	}
 	t.Log("Native maintenance source current-role check, independent handoff, full copied-payload validation and guarded EMPTY host database import passed; no service control")

@@ -8,9 +8,9 @@ import (
 	"net/http"
 	"time"
 
+	"blue-mail-api/internal/backup/catalog"
+	"blue-mail-api/internal/backup/storage"
 	"github.com/go-chi/chi/v5"
-	"lanqin-email-api/internal/backup/catalog"
-	"lanqin-email-api/internal/backup/storage"
 )
 
 const backupTransferPrefix = "backup.transfer.v1."

@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"lanqin-email-api/internal/backup/maintenance"
+	"blue-mail-api/internal/backup/maintenance"
 )
 
 // Resolve only clears the host's quarantine after an operator has separately

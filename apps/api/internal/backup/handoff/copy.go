@@ -17,9 +17,9 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"lanqin-email-api/internal/backup"
-	"lanqin-email-api/internal/backup/install"
-	"lanqin-email-api/internal/backup/online"
+	"blue-mail-api/internal/backup"
+	"blue-mail-api/internal/backup/install"
+	"blue-mail-api/internal/backup/online"
 )
 
 var errInvalid = errors.New("authenticated recovery handoff could not be verified or safely published")

@@ -69,7 +69,7 @@ func TestBulkMessageActionSkipsForeignAndUnknownIDs(t *testing.T) {
 
 	// 另一封属于管理员邮箱的邮件：批量操作不能碰它。
 	var adminMailboxID, adminFolderID string
-	if err := a.db.QueryRow(`SELECT id FROM mailboxes WHERE user_id=(SELECT id FROM users WHERE email='admin@lanqin.local') LIMIT 1`).Scan(&adminMailboxID); err != nil {
+	if err := a.db.QueryRow(`SELECT id FROM mailboxes WHERE user_id=(SELECT id FROM users WHERE email='admin@blue-mail.local') LIMIT 1`).Scan(&adminMailboxID); err != nil {
 		t.Fatalf("load admin mailbox: %v", err)
 	}
 	if err := a.db.QueryRow(`SELECT id FROM folders WHERE mailbox_id=? AND role='inbox'`, adminMailboxID).Scan(&adminFolderID); err != nil {

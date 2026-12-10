@@ -264,7 +264,7 @@ func TestOutboundConfiguredLimitBoundary(t *testing.T) {
 	a.updateConfig(func(c *Config) { c.SubmissionMaxMessageMB = 1; c.SMTPHost = "127.0.0.1"; c.SMTPPort = "1" })
 	user, mb := defaultAdminUserAndMailbox(t, a)
 	req := mailComposeInput{To: []string{"recipient@example.test"}, Subject: "boundary", Text: strings.Repeat("x", 700000), HTML: "<p>x</p>"}
-	raw, err := BuildMIME(MIMEMessage{From: mb.Address, FromName: mb.DisplayName, To: req.To, Subject: req.Subject, Text: req.Text, HTML: req.HTML, MessageID: "<" + "msg_" + strings.Repeat("x", 22) + "@lanqin.local>", Date: a.now()})
+	raw, err := BuildMIME(MIMEMessage{From: mb.Address, FromName: mb.DisplayName, To: req.To, Subject: req.Subject, Text: req.Text, HTML: req.HTML, MessageID: "<" + "msg_" + strings.Repeat("x", 22) + "@blue-mail.local>", Date: a.now()})
 	if err != nil {
 		t.Fatal(err)
 	}

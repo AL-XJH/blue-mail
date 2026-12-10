@@ -128,7 +128,7 @@ async function request<T>(
       if (
         res.status === 401 &&
         !path.startsWith("/api/auth/") &&
-        res.headers.get("X-Lanqin-Session") !== "valid"
+        res.headers.get("X-BlueMail-Session") !== "valid"
       ) {
         expireAuthSession(generation, () => unauthorizedHandler?.())
       }

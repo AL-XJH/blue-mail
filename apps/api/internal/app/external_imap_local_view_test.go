@@ -13,11 +13,11 @@ func TestLocalExternalIMAPMessagesAreHiddenFromMailboxAndVisibleInAccount(t *tes
 	dir := newTestDir(t)
 	a := newTestAppWithConfig(t, Config{
 		Addr:                          ":0",
-		DBPath:                        filepath.Join(dir, "lanqin.db"),
+		DBPath:                        filepath.Join(dir, "blue-mail.db"),
 		DataDir:                       filepath.Join(dir, "data"),
-		CookieName:                    "lanqin_test",
+		CookieName:                    "blue_mail_test",
 		SessionTTLHours:               24,
-		AdminEmail:                    "admin@lanqin.local",
+		AdminEmail:                    "admin@blue-mail.local",
 		AdminPassword:                 "ChangeMe123!",
 		PublicHostname:                "mail.example.test",
 		PublicBaseURL:                 "http://localhost:5173",
@@ -29,7 +29,7 @@ func TestLocalExternalIMAPMessagesAreHiddenFromMailboxAndVisibleInAccount(t *tes
 	ts := httptest.NewServer(a.Router())
 	defer ts.Close()
 	admin := &testClient{t: t, server: ts}
-	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
+	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
 		t.Fatalf("login code=%d", code)
 	}
 	user, mailbox := defaultAdminUserAndMailbox(t, a)

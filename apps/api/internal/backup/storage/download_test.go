@@ -17,11 +17,11 @@ import (
 	"testing"
 	"time"
 
+	"blue-mail-api/internal/backup"
 	"filippo.io/age"
-	"lanqin-email-api/internal/backup"
 )
 
-const downloadName = "lanqin-0123456789abcdef0123456789abcdef.age"
+const downloadName = "blue-mail-0123456789abcdef0123456789abcdef.age"
 
 func downloadDestination(kind string) (Destination, Credentials, string) {
 	switch kind {
@@ -43,7 +43,7 @@ func downloadArchiveFixture(t *testing.T) ([]byte, string, string, []byte) {
 			t.Fatal(err)
 		}
 	}
-	db, err := sql.Open("sqlite", filepath.Join(root, "data", "lanqin.db"))
+	db, err := sql.Open("sqlite", filepath.Join(root, "data", "blue-mail.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -97,7 +97,7 @@ func TestDownloadCloudProtocolsActualEncryptedRecovery(t *testing.T) {
 						t.Error("Drive used wrong target/credentials")
 					}
 					if r.URL.Query().Get("alt") == "" {
-						json.NewEncoder(w).Encode(map[string]any{"parents": []string{d.Drive.FolderID}, "appProperties": map[string]string{"lanqinDestination": d.ID, "lanqinSHA256": receipt}})
+						json.NewEncoder(w).Encode(map[string]any{"parents": []string{d.Drive.FolderID}, "appProperties": map[string]string{"blueMailDestination": d.ID, "blueMailSHA256": receipt}})
 						return
 					}
 					if r.URL.Query().Get("alt") != "media" {
@@ -132,7 +132,7 @@ func TestDownloadCloudProtocolsActualEncryptedRecovery(t *testing.T) {
 			if err != nil || !bytes.Equal(body, mail) {
 				t.Fatal("recovered mail differs", err)
 			}
-			db, err := sql.Open("sqlite", filepath.Join(stage, "snapshot", "data", "lanqin.db"))
+			db, err := sql.Open("sqlite", filepath.Join(stage, "snapshot", "data", "blue-mail.db"))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -268,7 +268,7 @@ func TestDownloadDriveRequiresMatchingFolderDestinationAndReceipt(t *testing.T) 
 					w.WriteHeader(302)
 					return
 				}
-				json.NewEncoder(w).Encode(map[string]any{"parents": []string{folder}, "appProperties": map[string]string{"lanqinDestination": destination, "lanqinSHA256": sha}})
+				json.NewEncoder(w).Encode(map[string]any{"parents": []string{folder}, "appProperties": map[string]string{"blueMailDestination": destination, "blueMailSHA256": sha}})
 			}))
 			defer server.Close()
 			out := filepath.Join(t.TempDir(), "out.age")

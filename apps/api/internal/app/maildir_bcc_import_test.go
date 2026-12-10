@@ -16,11 +16,11 @@ func TestMaildirPrivateDraftRetainsBCCOnImport(t *testing.T) {
 	root := t.TempDir()
 	a.updateConfig(func(c *Config) { c.MaildirRoot = root })
 	_, mb := defaultAdminUserAndMailbox(t, a)
-	dir := filepath.Join(root, "lanqin.local", "admin", "Maildir", ".Drafts", "cur")
+	dir := filepath.Join(root, "blue-mail.local", "admin", "Maildir", ".Drafts", "cur")
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		t.Fatal(err)
 	}
-	raw := []byte("From: admin@lanqin.local\r\nTo: visible@example.test\r\nCc: copy@example.test\r\nBcc: Hidden Person <hidden@example.test>, second@example.test\r\nMessage-ID: <private-bcc-import@example.test>\r\nSubject: private draft\r\n\r\nSynthetic private draft body.\r\n")
+	raw := []byte("From: admin@blue-mail.local\r\nTo: visible@example.test\r\nCc: copy@example.test\r\nBcc: Hidden Person <hidden@example.test>, second@example.test\r\nMessage-ID: <private-bcc-import@example.test>\r\nSubject: private draft\r\n\r\nSynthetic private draft body.\r\n")
 	if err := os.WriteFile(filepath.Join(dir, "private-bcc:2,DS"), raw, 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -34,7 +34,7 @@ func TestMaildirPrivateDraftRetainsBCCOnImport(t *testing.T) {
 	ts := httptest.NewServer(a.Router())
 	defer ts.Close()
 	client := &testClient{t: t, server: ts}
-	if code := client.do(http.MethodPost, "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
+	if code := client.do(http.MethodPost, "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
 		t.Fatal(code)
 	}
 	var detail MailMessage
@@ -48,7 +48,7 @@ func TestMaildirPrivateDraftRetainsBCCOnImport(t *testing.T) {
 		t.Fatalf("visible recipients changed: To=%v Cc=%v", detail.To, detail.CC)
 	}
 	// A private Bcc-only draft must not gain the owner's address as a new To.
-	parsed, _, err := a.parseMaildirMessage([]byte("From: admin@lanqin.local\r\nTo: undisclosed-recipients:;\r\nBcc: hidden@example.test\r\nSubject: private Bcc only\r\n\r\nSynthetic.\r\n"), mb.Address)
+	parsed, _, err := a.parseMaildirMessage([]byte("From: admin@blue-mail.local\r\nTo: undisclosed-recipients:;\r\nBcc: hidden@example.test\r\nSubject: private Bcc only\r\n\r\nSynthetic.\r\n"), mb.Address)
 	if err != nil {
 		t.Fatal(err)
 	}

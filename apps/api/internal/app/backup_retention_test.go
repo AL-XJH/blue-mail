@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"lanqin-email-api/internal/backup/catalog"
-	"lanqin-email-api/internal/backup/storage"
+	"blue-mail-api/internal/backup/catalog"
+	"blue-mail-api/internal/backup/storage"
 )
 
 func assertBackupRetentionDatabaseContract(t *testing.T, a *App) {
@@ -85,7 +85,7 @@ func retentionHistoryFixture(t *testing.T, a *App, entry catalog.Entry, records 
 	at := a.now().UTC().Add(time.Duration(index-100) * time.Hour)
 	results := []storage.Result{}
 	for _, r := range records {
-		object := fmt.Sprintf("lanqin-%032x.age", index)
+		object := fmt.Sprintf("blue-mail-%032x.age", index)
 		if r.Config.S3 != nil {
 			object = r.Config.S3.Prefix + "/" + object
 		}
@@ -139,7 +139,7 @@ func TestBackupRetentionWorkerProtectsSuccessAndIsolatesFailures(t *testing.T) {
 				now := a.now().UTC()
 				report := storage.Report{}
 				for _, record := range records {
-					r := storage.Result{DestinationID: record.Config.ID, State: "succeeded", ObjectKey: "lanqin-ffffffffffffffffffffffffffffffff.age", CompletedAt: &now}
+					r := storage.Result{DestinationID: record.Config.ID, State: "succeeded", ObjectKey: "blue-mail-ffffffffffffffffffffffffffffffff.age", CompletedAt: &now}
 					if record.Config.S3 != nil {
 						r.ObjectKey = record.Config.S3.Prefix + "/" + r.ObjectKey
 					}

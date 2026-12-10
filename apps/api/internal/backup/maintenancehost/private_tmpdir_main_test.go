@@ -24,7 +24,7 @@ func TestMain(m *testing.M) {
 	if info, err := os.Stat(parent); parent == "" || err != nil || !info.IsDir() {
 		parent = os.TempDir()
 	}
-	dir, err := os.MkdirTemp(parent, ".lanqin-gotest-")
+	dir, err := os.MkdirTemp(parent, ".blue-mail-gotest-")
 	if err != nil {
 		panic(err)
 	}

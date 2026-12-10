@@ -21,7 +21,10 @@ function errorTitle(error: unknown): string {
 
 function ErrorPanel({ error }: { error: unknown }) {
   return (
-    <div className="grid min-h-screen place-items-center bg-muted/20 px-4" data-lanqin-i18n-ignore>
+    <div
+      className="grid min-h-screen place-items-center bg-muted/20 px-4"
+      data-blue-mail-i18n-ignore
+    >
       <div className="w-full max-w-sm text-center">
         <div className="mb-6 flex justify-center">
           <div className="flex size-16 items-center justify-center rounded-xl border border-border/70 bg-muted/80">

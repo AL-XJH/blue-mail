@@ -377,7 +377,7 @@ func (a *App) enqueueForwardVerification(ctx context.Context, user *User, mb *Ma
 	}
 	messageID := fmt.Sprintf("<%s@%s>", newID("forward-verify"), domain)
 	mimeBytes, err := BuildMIME(MIMEMessage{
-		From: mb.Address, FromName: "LanQin Email", To: []string{email}, Subject: "LanQin Email 自动转发验证",
+		From: mb.Address, FromName: "BlueMail Email", To: []string{email}, Subject: "BlueMail Email 自动转发验证",
 		Text:      "你正在验证此邮箱作为自动转发目标。\n\n验证码：" + code + "\n\n验证码 10 分钟内有效。若非本人操作，请忽略此邮件。",
 		HTML:      "<p>你正在验证此邮箱作为自动转发目标。</p><p>验证码：<strong>" + code + "</strong></p><p>验证码 10 分钟内有效。若非本人操作，请忽略此邮件。</p>",
 		MessageID: messageID, Date: now,
@@ -578,7 +578,7 @@ func (a *App) ruleForwardAddressesVerified(ctx context.Context, userID string, r
 }
 
 // ruleDeliveryTooOld 判断这封信是否「补同步进来的旧邮件」。阈值与 Telegram
-// 推送共用 LANQIN_TELEGRAM_NOTIFY_MAX_AGE_MINUTES（0 = 不限制）；时间解析不出来
+// 推送共用 BLUE_MAIL_TELEGRAM_NOTIFY_MAX_AGE_MINUTES（0 = 不限制）；时间解析不出来
 // 时按新邮件处理，宁可多发一封也不吞掉。
 func (a *App) ruleDeliveryTooOld(receivedAt time.Time) bool {
 	maxAge := a.config().TelegramNotifyMaxAgeMinutes
@@ -712,10 +712,10 @@ func prepareRuleForwardMIME(raw []byte, forwardedBy string) ([]byte, bool, error
 	if value := strings.ToLower(strings.TrimSpace(message.Header.Get("Auto-Submitted"))); value != "" && value != "no" {
 		return nil, true, nil
 	}
-	if strings.TrimSpace(message.Header.Get("X-LanQin-Auto-Forwarded")) != "" {
+	if strings.TrimSpace(message.Header.Get("X-BlueMail-Auto-Forwarded")) != "" {
 		return nil, true, nil
 	}
-	prefix := fmt.Sprintf("Auto-Submitted: auto-generated\r\nX-LanQin-Auto-Forwarded: %s\r\nX-Auto-Response-Suppress: All\r\n", normalizeEmail(forwardedBy))
+	prefix := fmt.Sprintf("Auto-Submitted: auto-generated\r\nX-BlueMail-Auto-Forwarded: %s\r\nX-Auto-Response-Suppress: All\r\n", normalizeEmail(forwardedBy))
 	forwarded := make([]byte, 0, len(prefix)+len(raw))
 	forwarded = append(forwarded, prefix...)
 	forwarded = append(forwarded, raw...)

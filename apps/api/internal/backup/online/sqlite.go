@@ -82,7 +82,7 @@ func snapshotSQLite(ctx context.Context, source, destination string, maxBytes in
 	}
 	// A private directory prevents other local users swapping the destination
 	// between the driver's open and the final no-replace publication.
-	tmp, err := os.MkdirTemp(filepath.Dir(destination), ".lanqin-sqlite-*")
+	tmp, err := os.MkdirTemp(filepath.Dir(destination), ".blue-mail-sqlite-*")
 	if err != nil {
 		return errors.New("cannot create private SQLite export workspace")
 	}

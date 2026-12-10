@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"lanqin-email-api/internal/backup"
+	"blue-mail-api/internal/backup"
 )
 
 func passwordFileFixture(t *testing.T, value string) string {
@@ -68,7 +68,7 @@ func TestPasswordCLIOnlineCreateAndIndependentRestore(t *testing.T) {
 	output.Reset()
 	// This independent invocation receives only the downloaded archive,
 	// separately saved hash and password file. No application env key is used.
-	t.Setenv("LANQIN_BACKUP_SECRET_KEY", "invalid-unrelated-server-key")
+	t.Setenv("BLUE_MAIL_BACKUP_SECRET_KEY", "invalid-unrelated-server-key")
 	if err := run(t.Context(), []string{"restore", "--in", f.out, "--out", recovered, "--password-file", passwordFile, "--expected-sha256", receipt}, &output, &diagnostics); err != nil {
 		t.Fatal("independent password CLI recovery failed", err)
 	}
@@ -153,7 +153,7 @@ func TestPasswordCLIRestoreHistoricalShortPassword(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(source, "data", "lanqin.db"), database, 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(source, "data", "blue-mail.db"), database, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	const password = "old"

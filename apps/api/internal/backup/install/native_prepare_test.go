@@ -13,9 +13,9 @@ import (
 	"testing"
 	"time"
 
-	"lanqin-email-api/internal/backup"
-	"lanqin-email-api/internal/backup/nativedb"
-	"lanqin-email-api/internal/backup/online"
+	"blue-mail-api/internal/backup"
+	"blue-mail-api/internal/backup/nativedb"
+	"blue-mail-api/internal/backup/online"
 )
 
 func newNativeMaterializeFixture(t *testing.T) (materializeFixture, string) {
@@ -193,7 +193,7 @@ func TestNativeInstalledRejectsTamperingAndIncompleteJournal(t *testing.T) {
 			case "report":
 				mustSwitchWrite(t, filepath.Join(switcher.targets.Data, "restore-source-report.json"), `{}`)
 			case "marker":
-				mustSwitchWrite(t, filepath.Join(switcher.targets.Data, ".lanqin-restore-"+info.TransactionID), "incorrect marker")
+				mustSwitchWrite(t, filepath.Join(switcher.targets.Data, ".blue-mail-restore-"+info.TransactionID), "incorrect marker")
 			case "date":
 				if err := os.Chtimes(filepath.Join(switcher.targets.Mail, "synthetic.eml"), time.Now(), time.Now()); err != nil {
 					t.Fatal(err)

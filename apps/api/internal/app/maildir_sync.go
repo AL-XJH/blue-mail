@@ -873,7 +873,7 @@ func (a *App) syncUnregisteredMaildirFile(ctx context.Context, mb maildirMailbox
 		// 用原文哈希做稳定合成 id：MUA 把 new/x 改名成 cur/x:2,S 时，
 		// 随机 id 会让同一条消息匹配不到旧行、被当成新邮件再导入一份。
 		sum := sha256.Sum256(raw)
-		msg.MessageID = fmt.Sprintf("<%x@lanqin.local>", sum[:16])
+		msg.MessageID = fmt.Sprintf("<%x@blue-mail.local>", sum[:16])
 	}
 	if msg.ReceivedAt.IsZero() {
 		msg.ReceivedAt = a.now().UTC()
@@ -944,7 +944,7 @@ func (a *App) syncMaildirFile(ctx context.Context, mb maildirMailbox, folder mai
 		// 合成 id 必须只由原文决定：MUA 把 new/x 改名成 cur/x:2,S 时，
 		// 随机 id 会让同一封邮件匹配不到旧行、被重复导入并丢掉标签/线程。
 		sum := sha256.Sum256(raw)
-		msg.MessageID = fmt.Sprintf("<%x@lanqin.local>", sum[:16])
+		msg.MessageID = fmt.Sprintf("<%x@blue-mail.local>", sum[:16])
 	}
 	if msg.ReceivedAt.IsZero() {
 		msg.ReceivedAt = a.now().UTC()

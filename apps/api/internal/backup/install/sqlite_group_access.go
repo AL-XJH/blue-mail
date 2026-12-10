@@ -7,11 +7,11 @@ import (
 )
 
 func validateSQLiteGroupSource(data string) (os.FileInfo, error) {
-	info, err := pinnedInfo(filepath.Join(data, "lanqin.db"), false)
+	info, err := pinnedInfo(filepath.Join(data, "blue-mail.db"), false)
 	if err != nil || !sqliteSingleFile(info) {
 		return nil, ErrSwitchUnsafe
 	}
-	for _, name := range []string{"lanqin-native.jsonl", "lanqin.db-wal", "lanqin.db-shm", "lanqin.db-journal"} {
+	for _, name := range []string{"blue-mail-native.jsonl", "blue-mail.db-wal", "blue-mail.db-shm", "blue-mail.db-journal"} {
 		if requireAbsent(filepath.Join(data, name)) != nil {
 			return nil, ErrSwitchUnsafe
 		}
@@ -24,7 +24,7 @@ func setSQLiteGroupAccess(data string, owner Owner, ops switchOps) error {
 	if err != nil {
 		return err
 	}
-	db, err := os.OpenFile(filepath.Join(data, "lanqin.db"), os.O_RDWR, 0)
+	db, err := os.OpenFile(filepath.Join(data, "blue-mail.db"), os.O_RDWR, 0)
 	if err != nil {
 		return ErrSwitchUnsafe
 	}
@@ -67,7 +67,7 @@ func setSQLiteGroupAccess(data string, owner Owner, ops switchOps) error {
 	// The opened objects were changed; the paths must still name those objects
 	// before the clone is published.
 	endDir, dirErr := pinnedInfo(data, true)
-	endDB, dbErr := pinnedInfo(filepath.Join(data, "lanqin.db"), false)
+	endDB, dbErr := pinnedInfo(filepath.Join(data, "blue-mail.db"), false)
 	if dirErr != nil || dbErr != nil || !os.SameFile(parent, endDir) || !os.SameFile(current, endDB) {
 		return ErrSwitchUnsafe
 	}
@@ -103,12 +103,12 @@ func VerifySQLiteGroupAccess(ctx context.Context, journalFile string, targets Ta
 	if err != nil || !sqliteGroupDirectory(data, j.DataReadGID) {
 		return ErrSwitchUnsafe
 	}
-	for _, name := range []string{"lanqin.db", "lanqin.db-wal", "lanqin.db-shm"} {
+	for _, name := range []string{"blue-mail.db", "blue-mail.db-wal", "blue-mail.db-shm"} {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 		before, err := root.Lstat(name)
-		if os.IsNotExist(err) && name != "lanqin.db" {
+		if os.IsNotExist(err) && name != "blue-mail.db" {
 			continue
 		}
 		if err != nil || !sqliteGroupFile(before, data, j.DataReadGID) {

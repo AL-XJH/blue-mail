@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"lanqin-email-api/internal/backup"
+	"blue-mail-api/internal/backup"
 )
 
 func TestOfflineSQLiteInstalledValidationBindsPlanAndActualDatabase(t *testing.T) {
@@ -34,7 +34,7 @@ func TestOfflineSQLiteInstalledValidationBindsPlanAndActualDatabase(t *testing.T
 			}
 			reportSum := sha256.Sum256(report)
 			reportSHA := hex.EncodeToString(reportSum[:])
-			preparedDB, err := os.ReadFile(filepath.Join(p.Path, "data", "lanqin.db"))
+			preparedDB, err := os.ReadFile(filepath.Join(p.Path, "data", "blue-mail.db"))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -52,7 +52,7 @@ func TestOfflineSQLiteInstalledValidationBindsPlanAndActualDatabase(t *testing.T
 			if err := VerifySQLiteInstalled(t.Context(), info.Path, switcher.targets, strings.Repeat("0", 64), reportSHA, dbSHA); err == nil {
 				t.Fatal("wrong plan accepted")
 			}
-			db := filepath.Join(switcher.targets.Data, "lanqin.db")
+			db := filepath.Join(switcher.targets.Data, "blue-mail.db")
 			mail := filepath.Join(switcher.targets.Mail, "example.test", "user", "Maildir", "cur", "m.eml")
 			switch damage {
 			case "database":

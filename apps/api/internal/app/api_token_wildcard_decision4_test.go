@@ -12,17 +12,17 @@ func TestAPITokenWildcardScopeRequiresAdmin(t *testing.T) {
 	ts := httptest.NewServer(a.Router())
 	defer ts.Close()
 	admin := &testClient{t: t, server: ts}
-	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
+	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
 		t.Fatalf("admin login code=%d", code)
 	}
 	if code := admin.do("POST", "/api/me/api-tokens", map[string]any{"name": "admin-star", "scopes": []string{"*"}, "currentPassword": "ChangeMe123!"}, &map[string]any{}); code != http.StatusCreated {
 		t.Fatalf("admin * token code=%d, want 201", code)
 	}
-	if code := admin.do("POST", "/api/admin/users", map[string]any{"email": "plain@lanqin.local", "displayName": "Plain", "password": "Password123!", "role": "user"}, &map[string]any{}); code != http.StatusCreated && code != http.StatusOK {
+	if code := admin.do("POST", "/api/admin/users", map[string]any{"email": "plain@blue-mail.local", "displayName": "Plain", "password": "Password123!", "role": "user"}, &map[string]any{}); code != http.StatusCreated && code != http.StatusOK {
 		t.Fatalf("create user code=%d", code)
 	}
 	user := &testClient{t: t, server: ts}
-	if code := user.do("POST", "/api/auth/login", map[string]string{"email": "plain@lanqin.local", "password": "Password123!"}, nil); code != http.StatusOK {
+	if code := user.do("POST", "/api/auth/login", map[string]string{"email": "plain@blue-mail.local", "password": "Password123!"}, nil); code != http.StatusOK {
 		t.Fatalf("user login code=%d", code)
 	}
 	if code := user.do("POST", "/api/me/api-tokens", map[string]any{"name": "star", "scopes": []string{"*"}, "currentPassword": "Password123!"}, &map[string]any{}); code != http.StatusForbidden {

@@ -17,11 +17,11 @@ func newExternalOAuthTestApp(t *testing.T) *App {
 	dir := newTestDir(t)
 	return newTestAppWithConfig(t, Config{
 		Addr:                            ":0",
-		DBPath:                          filepath.Join(dir, "lanqin.db"),
+		DBPath:                          filepath.Join(dir, "blue-mail.db"),
 		DataDir:                         filepath.Join(dir, "data"),
-		CookieName:                      "lanqin_test",
+		CookieName:                      "blue_mail_test",
 		SessionTTLHours:                 24,
-		AdminEmail:                      "admin@lanqin.local",
+		AdminEmail:                      "admin@blue-mail.local",
 		AdminPassword:                   "ChangeMe123!",
 		PublicHostname:                  "mail.example.test",
 		PublicBaseURL:                   "http://localhost:5173",
@@ -211,7 +211,7 @@ func TestExternalIMAPAccountUpdateRejectsOAuthCredentialChange(t *testing.T) {
 	ts := httptest.NewServer(a.Router())
 	defer ts.Close()
 	client := &testClient{t: t, server: ts}
-	if code := client.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
+	if code := client.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
 		t.Fatalf("login code=%d", code)
 	}
 	base := map[string]any{
@@ -262,7 +262,7 @@ func TestExternalIMAPOAuthStartReauthorizationUsesStoredAccount(t *testing.T) {
 	ts := httptest.NewServer(a.Router())
 	defer ts.Close()
 	client := &testClient{t: t, server: ts}
-	if code := client.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
+	if code := client.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
 		t.Fatalf("login code=%d", code)
 	}
 	var start struct {

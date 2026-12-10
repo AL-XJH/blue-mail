@@ -131,7 +131,7 @@ func retainRemote(ctx context.Context, d Destination, object, expected string, s
 		api := s3.New(s3.Options{BaseEndpoint: aws.String(d.S3.Endpoint), Region: d.S3.Region, UsePathStyle: d.S3.PathStyle,
 			HTTPClient: retentionS3Client{client}, RetryMaxAttempts: 1, Logger: logging.Nop{},
 			Credentials: aws.CredentialsProviderFunc(func(context.Context) (aws.Credentials, error) {
-				return aws.Credentials{AccessKeyID: c.AccessKeyID, SecretAccessKey: c.SecretAccessKey, SessionToken: c.SessionToken, Source: "LanQinBackupRetention"}, nil
+				return aws.Credentials{AccessKeyID: c.AccessKeyID, SecretAccessKey: c.SecretAccessKey, SessionToken: c.SessionToken, Source: "BlueMailBackupRetention"}, nil
 			})})
 		_, err := api.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: aws.String(d.S3.Bucket), Key: aws.String(object), IfMatch: aws.String(tag)})
 		// #55：删除已成功就是成功，ctx 恰好到期不应改判失败。

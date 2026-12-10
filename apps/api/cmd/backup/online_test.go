@@ -13,9 +13,9 @@ import (
 	"testing"
 	"time"
 
+	"blue-mail-api/internal/app"
+	"blue-mail-api/internal/backup"
 	"filippo.io/age"
-	"lanqin-email-api/internal/app"
-	"lanqin-email-api/internal/backup"
 )
 
 type onlineCLITestFixture struct {
@@ -35,7 +35,7 @@ func newOnlineCLIFixture(t *testing.T) onlineCLITestFixture {
 			t.Fatal(err)
 		}
 	}
-	f.database = filepath.Join(f.data, "lanqin.db")
+	f.database = filepath.Join(f.data, "blue-mail.db")
 	f.relative = filepath.Join("example.test", "synthetic", "Maildir", "new", "1700000000.msg-fixture")
 	f.unindexed = filepath.Join("example.test", "synthetic", "Maildir", "new", "1700000001.unindexed")
 	f.raw = []byte("From: sender@example.test\r\nTo: synthetic@example.test\r\nSubject: Synthetic online CLI message\r\nMessage-ID: <fixture@example.test>\r\n\r\nSynthetic source mail body\r\n")
@@ -93,9 +93,9 @@ func (f onlineCLITestFixture) args(extra ...string) []string {
 func TestCreateOnlineCLIActualSQLiteEncryptionAndStagedRecovery(t *testing.T) {
 	f := newOnlineCLIFixture(t)
 	// An explicit online CLI must not use service configuration or start App.
-	t.Setenv("LANQIN_DB_DRIVER", "postgres")
-	t.Setenv("LANQIN_DATABASE_URL", "postgres://synthetic-env-secret@unreachable.invalid/never-used")
-	t.Setenv("LANQIN_ADMIN_PASSWORD", "synthetic-env-admin-secret")
+	t.Setenv("BLUE_MAIL_DB_DRIVER", "postgres")
+	t.Setenv("BLUE_MAIL_DATABASE_URL", "postgres://synthetic-env-secret@unreachable.invalid/never-used")
+	t.Setenv("BLUE_MAIL_ADMIN_PASSWORD", "synthetic-env-admin-secret")
 	var stdout, stderr bytes.Buffer
 	if err := run(t.Context(), f.args(), &stdout, &stderr); err != nil {
 		t.Fatal(err)
@@ -214,7 +214,7 @@ func TestCreateOnlineCLIExternalCachedOnlyRecordPreservesLocalDataWithoutInventi
 			t.Fatal("backup invented original MIME for a cached-only external message")
 		}
 	}
-	db, err := sql.Open("sqlite", filepath.Join(staged, "data", "lanqin.db"))
+	db, err := sql.Open("sqlite", filepath.Join(staged, "data", "blue-mail.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"lanqin-email-api/internal/backup/storage"
+	"blue-mail-api/internal/backup/storage"
 )
 
 func TestUploadCheckpointFlagsRequirePairsAndKeepSecretsOutOfDiagnostics(t *testing.T) {
@@ -25,7 +25,7 @@ func TestUploadCheckpointFlagsRequirePairsAndKeepSecretsOutOfDiagnostics(t *test
 
 func TestUploadCheckpointNamespaceLockReleasedAfterConfigFailure(t *testing.T) {
 	key := bytes.Repeat([]byte{0x53}, 32)
-	t.Setenv("LANQIN_BACKUP_SECRET_KEY", base64.StdEncoding.EncodeToString(key))
+	t.Setenv("BLUE_MAIL_BACKUP_SECRET_KEY", base64.StdEncoding.EncodeToString(key))
 	root := t.TempDir()
 	if err := os.Chmod(root, 0o700); err != nil {
 		t.Fatal(err)

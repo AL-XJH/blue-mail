@@ -407,7 +407,7 @@ func TestLinuxDoSettingsHideAndPreserveClientSecret(t *testing.T) {
 	defer server.Close()
 	admin := &testClient{t: t, server: server}
 	var login map[string]any
-	if code := admin.do(http.MethodPost, "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
+	if code := admin.do(http.MethodPost, "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
 		t.Fatalf("login status=%d body=%v", code, login)
 	}
 	var settings SystemSettings

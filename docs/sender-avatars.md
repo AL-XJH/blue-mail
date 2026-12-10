@@ -54,24 +54,24 @@ Gate、AdsPower、Ciallo 等大牌做手工覆盖。新增品牌时优先改脚�
 
 ## 同步图标
 
-运行机（当前 US-搬瓦工 /opt/lanqin-email）本地已有 `logos/`；生产容器通过 compose 挂载该目录。后台「设置 → 基础 → 品牌图标库 → 从 GitHub 下载并应用」会把压缩包解到该目录，因此挂载必须可写，不能加 `:ro`：
+运行机（当前 US-搬瓦工 /opt/blue-mail）本地已有 `logos/`；生产容器通过 compose 挂载该目录。后台「设置 → 基础 → 品牌图标库 → 从 GitHub 下载并应用」会把压缩包解到该目录，因此挂载必须可写，不能加 `:ro`：
 
 ```yaml
 volumes:
   - ./logos:/app/logos
 environment:
-  LANQIN_SENDER_LOGO_DIR: /app/logos
+  BLUE_MAIL_SENDER_LOGO_DIR: /app/logos
 ```
 
 部署新机器时把 `logos/` 放到 compose 同级目录即可，不需要打进镜像：
 
 ```bash
 # 目标机有 rsync 时
-rsync -a --delete logos/ user@host:/opt/lanqin-email/logos/
+rsync -a --delete logos/ user@host:/opt/blue-mail/logos/
 
 # BWG 生产机没有 rsync（2026-12-01 实测），用 tar 流
 tar -C logos -cf - . | gzip -1 | \
-  sshpass -e ssh ... 'tar -xzf - -C /opt/lanqin-email/logos'
+  sshpass -e ssh ... 'tar -xzf - -C /opt/blue-mail/logos'
 ```
 
 ## 验证

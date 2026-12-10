@@ -83,7 +83,7 @@ export function BackupEncryptionSettings({
   return (
     <section
       className="space-y-3 rounded-lg border border-border/70 bg-muted/40 p-4"
-      data-lanqin-i18n-ignore
+      data-blue-mail-i18n-ignore
     >
       <header className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-2">
@@ -147,7 +147,7 @@ export function BackupEncryptionSettings({
         <DialogContent
           className="max-h-[90svh] overflow-y-auto"
           aria-describedby={undefined}
-          data-lanqin-i18n-ignore
+          data-blue-mail-i18n-ignore
         >
           <DialogHeader>
             <DialogTitle>

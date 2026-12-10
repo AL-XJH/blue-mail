@@ -16,11 +16,11 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"blue-mail-api/internal/backup"
+	"blue-mail-api/internal/backup/catalog"
+	"blue-mail-api/internal/backup/install"
+	"blue-mail-api/internal/backup/storage"
 	"filippo.io/age"
-	"lanqin-email-api/internal/backup"
-	"lanqin-email-api/internal/backup/catalog"
-	"lanqin-email-api/internal/backup/install"
-	"lanqin-email-api/internal/backup/storage"
 )
 
 var errBackupRestoreBusy = errors.New("backup_restore_busy")

@@ -15,8 +15,8 @@ import (
 	"testing"
 	"time"
 
+	"blue-mail-api/internal/backup"
 	"filippo.io/age"
-	"lanqin-email-api/internal/backup"
 )
 
 type onlineSnapshotFixture struct {
@@ -46,7 +46,7 @@ func snapshotFixture(t *testing.T) onlineSnapshotFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Exec(`INSERT INTO domains VALUES('domain_fixture','capture.example.test','active','lanqin',?,?)`, public, private); err != nil {
+	if _, err := db.Exec(`INSERT INTO domains VALUES('domain_fixture','capture.example.test','active','blue-mail',?,?)`, public, private); err != nil {
 		t.Fatal(err)
 	}
 	mail := t.TempDir()
@@ -174,7 +174,7 @@ func TestPrepareOnlineBackupConcurrentMoveDraftAndRealEncryptedRecovery(t *testi
 			}
 		}
 	}
-	key, err := os.ReadFile(filepath.Join(root, "dkim", "capture.example.test.lanqin.key"))
+	key, err := os.ReadFile(filepath.Join(root, "dkim", "capture.example.test.blue-mail.key"))
 	if err != nil || !bytes.Equal(key, f.privateKey) {
 		t.Fatal("live key rotation changed frozen DKIM material", err)
 	}
@@ -185,7 +185,7 @@ func TestPrepareOnlineBackupConcurrentMoveDraftAndRealEncryptedRecovery(t *testi
 	if _, err := os.Stat(filepath.Join(root, "mail", filepath.FromSlash(rel))); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("unindexed candidate was automatically activated")
 	}
-	frozen, err := openFrozenBackupDB(filepath.Join(root, "data", "lanqin.db"))
+	frozen, err := openFrozenBackupDB(filepath.Join(root, "data", "blue-mail.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -451,7 +451,7 @@ func TestPreparedOnlineBackupCloseRefusesReplacementDirectory(t *testing.T) {
 	if data, err := os.ReadFile(file); err != nil || string(data) != "do not delete" {
 		t.Fatal("cleanup deleted data it did not create", err)
 	}
-	if _, err := os.Stat(filepath.Join(moved, "data", "lanqin.db")); err != nil {
+	if _, err := os.Stat(filepath.Join(moved, "data", "blue-mail.db")); err != nil {
 		t.Fatal("original private staging directory was altered", err)
 	}
 }

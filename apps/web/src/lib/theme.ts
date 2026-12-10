@@ -5,7 +5,7 @@ let themeFrame: number | undefined
 export function getInitialTheme() {
   try {
     return (
-      localStorage.getItem("lanqin:theme") === "dark" ||
+      localStorage.getItem("blue-mail:theme") === "dark" ||
       document.documentElement.classList.contains("dark")
     )
   } catch {
@@ -21,7 +21,7 @@ export function applyTheme(dark: boolean, animated = false) {
     root.classList.toggle("dark", dark)
     root.style.colorScheme = dark ? "dark" : "light"
     try {
-      localStorage.setItem("lanqin:theme", dark ? "dark" : "light")
+      localStorage.setItem("blue-mail:theme", dark ? "dark" : "light")
     } catch {
       /* 存储被禁用时只保留当前会话内的主题 */
     }

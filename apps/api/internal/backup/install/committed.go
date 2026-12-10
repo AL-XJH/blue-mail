@@ -9,7 +9,7 @@ import (
 	"os"
 	"path/filepath"
 
-	"lanqin-email-api/internal/backup"
+	"blue-mail-api/internal/backup"
 )
 
 func CheckTargets(targets Targets) (Targets, error) {

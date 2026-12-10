@@ -1,14 +1,14 @@
 package app
 
 import (
+	"blue-mail-api/internal/backup"
+	"blue-mail-api/internal/backup/catalog"
+	"blue-mail-api/internal/backup/online"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"io"
-	"lanqin-email-api/internal/backup"
-	"lanqin-email-api/internal/backup/catalog"
-	"lanqin-email-api/internal/backup/online"
 	"net/http"
 	"os"
 	"runtime"
@@ -219,7 +219,7 @@ func (a *App) createBackupArtifact(ctx context.Context, lease backupLease, job b
 	if err != nil {
 		return job, "capture_interrupted"
 	}
-	file, err := os.CreateTemp(a.config().BackupWorkspace, ".lanqin-encrypted-*")
+	file, err := os.CreateTemp(a.config().BackupWorkspace, ".blue-mail-encrypted-*")
 	if err != nil {
 		return job, "encryption_failed"
 	}

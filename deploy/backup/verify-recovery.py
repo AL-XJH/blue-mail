@@ -36,7 +36,7 @@ def checksum_set(directory):
 
 
 def image_identity_cases(root, backup, tools, image):
-    spec = importlib.util.spec_from_file_location("backup_identity", tools / "lanqin-backup.py")
+    spec = importlib.util.spec_from_file_location("backup_identity", tools / "blue-mail-backup.py")
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -59,7 +59,7 @@ def image_identity_cases(root, backup, tools, image):
     # manifest ID. Keep registry identity unchanged and exercise real workers.
     cross = recovery_set("classic-engine-set", lambda m: m.update(image_id=config_id))
     destination = root / "classic-to-containerd-restore"
-    print(command(["bash", str(tools / "lanqin-restore.sh"), "--backup-dir", str(cross),
+    print(command(["bash", str(tools / "blue-mail-restore.sh"), "--backup-dir", str(cross),
                    "--app-dir", str(destination)]))
     assert (destination / "data/redis/appendonly").is_dir()
     print("PASS classic config-ID -> containerd manifest-ID recovery by stable RepoDigest; real Redis/SQLite workers")
@@ -75,18 +75,18 @@ def image_identity_cases(root, backup, tools, image):
         manifest["image_id"] = "sha256:" + "0" * 64
     unknown = recovery_set("legacy-unprovable-set", unverifiable_edit)
     rejected = root / "image-must-stay-absent"
-    command(["bash", str(tools / "lanqin-restore.sh"), "--backup-dir", str(unknown),
+    command(["bash", str(tools / "blue-mail-restore.sh"), "--backup-dir", str(unknown),
              "--app-dir", str(rejected)], fail=True, expected="legacy v2 image identity cannot be proven")
     assert not rejected.exists()
 
     # Retag only a private test alias; never mutate the build/demo/production tag.
-    alias = "lanqin-backup-identity-test:" + str(os.getpid())
+    alias = "blue-mail-backup-identity-test:" + str(os.getpid())
     command(["docker", "tag", image, alias])
     try:
         changed = recovery_set("retagged-set", lambda m: m.update(image=alias))
         assert module.recovery_image(json.loads((changed / "manifest.json").read_text())) == actual["Id"]
         command(["docker", "tag", "debian:trixie-slim", alias])
-        command(["bash", str(tools / "lanqin-restore.sh"), "--backup-dir", str(changed),
+        command(["bash", str(tools / "blue-mail-restore.sh"), "--backup-dir", str(changed),
                  "--app-dir", str(rejected)], fail=True, expected="stable registry digest mismatch")
         assert not rejected.exists()
         # Cover local-only config identity fallback without relying on RepoDigests.
@@ -108,13 +108,13 @@ def image_identity_cases(root, backup, tools, image):
 
 
 def redis_expiry_cases(root, tools, image):
-    spec = importlib.util.spec_from_file_location("backup_expiry", tools / "lanqin-backup.py")
+    spec = importlib.util.spec_from_file_location("backup_expiry", tools / "blue-mail-backup.py")
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     seed = r'''set -eu
 mkdir -p /data/redis /restore
-redis-server /etc/redis-lanqin.conf --dir /restore --port 17379 --bind 127.0.0.1 --daemonize yes --logfile /restore/seed.log --pidfile /restore/seed.pid --appendonly no
+redis-server /etc/redis-blue-mail.conf --dir /restore --port 17379 --bind 127.0.0.1 --daemonize yes --logfile /restore/seed.log --pidfile /restore/seed.pid --appendonly no
 trap 'redis-cli -p 17379 shutdown nosave >/dev/null 2>&1 || true' EXIT
 until test "$(redis-cli -p 17379 ping 2>/dev/null)" = PONG; do sleep .01; done
 redis-cli -p 17379 hset BAYES_SYNTHETIC token 123 >/dev/null
@@ -173,7 +173,7 @@ rm -f /restore/seed.log /restore/seed.pid
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--work-dir", default="/srv/fix117-backup")
-    parser.add_argument("--image", default="lanqin-email:latest-stack")
+    parser.add_argument("--image", default="blue-mail:latest-stack")
     args = parser.parse_args()
     os.umask(0o077)
     root = Path(args.work_dir)
@@ -187,31 +187,31 @@ def main():
     source_dir = Path(__file__).resolve().parent
     tools = root / "tools"
     tools.mkdir()
-    for name in ("lanqin-backup.py", "lanqin-backup.sh", "lanqin-restore.sh"):
+    for name in ("blue-mail-backup.py", "blue-mail-backup.sh", "blue-mail-restore.sh"):
         shutil.copyfile(source_dir / name, tools / name)
-    env_text = ("LANQIN_NOTIFICATION_SECRET_KEY='synthetic-$secret$$pair${name} space'\n"
-                "LANQIN_BACKUP_SECRET_KEY=synthetic-backup-secret\n"
-                "LANQIN_TEST_ENV_SINGLE='single$dollar'\n"
-                "LANQIN_TEST_ENV_DOUBLE='double$$dollar'\n"
-                "LANQIN_TEST_ENV_BRACED='literal${name}'\n"
-                "LANQIN_TEST_ENV_SPACES='  two words  '\n"
-                "LANQIN_TEST_ENV_QUOTE=\"one's value\"\n"
-                "LANQIN_TEST_ENV_ESCAPED=escaped$$dollar\n"
-                "LANQIN_TEST_ENV_UNSET\n")
+    env_text = ("BLUE_MAIL_NOTIFICATION_SECRET_KEY='synthetic-$secret$$pair${name} space'\n"
+                "BLUE_MAIL_BACKUP_SECRET_KEY=synthetic-backup-secret\n"
+                "BLUE_MAIL_TEST_ENV_SINGLE='single$dollar'\n"
+                "BLUE_MAIL_TEST_ENV_DOUBLE='double$$dollar'\n"
+                "BLUE_MAIL_TEST_ENV_BRACED='literal${name}'\n"
+                "BLUE_MAIL_TEST_ENV_SPACES='  two words  '\n"
+                "BLUE_MAIL_TEST_ENV_QUOTE=\"one's value\"\n"
+                "BLUE_MAIL_TEST_ENV_ESCAPED=escaped$$dollar\n"
+                "BLUE_MAIL_TEST_ENV_UNSET\n")
     expected_environment = {
-        "LANQIN_NOTIFICATION_SECRET_KEY": "synthetic-$secret$$pair${name} space",
-        "LANQIN_BACKUP_SECRET_KEY": "synthetic-backup-secret",
-        "LANQIN_TEST_ENV_SINGLE": "single$dollar",
-        "LANQIN_TEST_ENV_DOUBLE": "double$$dollar",
-        "LANQIN_TEST_ENV_BRACED": "literal${name}",
-        "LANQIN_TEST_ENV_SPACES": "  two words  ",
-        "LANQIN_TEST_ENV_QUOTE": "one's value",
-        "LANQIN_TEST_ENV_ESCAPED": "escaped$dollar",
-        "LANQIN_TEST_DIRECT": "direct$dollar$$pair${name} one's value",
-        "LANQIN_TEST_EMPTY": "",
+        "BLUE_MAIL_NOTIFICATION_SECRET_KEY": "synthetic-$secret$$pair${name} space",
+        "BLUE_MAIL_BACKUP_SECRET_KEY": "synthetic-backup-secret",
+        "BLUE_MAIL_TEST_ENV_SINGLE": "single$dollar",
+        "BLUE_MAIL_TEST_ENV_DOUBLE": "double$$dollar",
+        "BLUE_MAIL_TEST_ENV_BRACED": "literal${name}",
+        "BLUE_MAIL_TEST_ENV_SPACES": "  two words  ",
+        "BLUE_MAIL_TEST_ENV_QUOTE": "one's value",
+        "BLUE_MAIL_TEST_ENV_ESCAPED": "escaped$dollar",
+        "BLUE_MAIL_TEST_DIRECT": "direct$dollar$$pair${name} one's value",
+        "BLUE_MAIL_TEST_EMPTY": "",
     }
     # Prevent the test runner's environment from resolving deliberately unset keys.
-    absent_environment = ("LANQIN_TEST_ENV_UNSET", "LANQIN_TEST_NULL")
+    absent_environment = ("BLUE_MAIL_TEST_ENV_UNSET", "BLUE_MAIL_TEST_NULL")
     for key in absent_environment:
         os.environ.pop(key, None)
 
@@ -246,38 +246,38 @@ def main():
     (app / "certs/privkey.pem").symlink_to(certstore / "key.pem")
     for name in ("work", "artifacts", "restore"):
         (app / "backups" / name / "must-not-be-backed-up").write_bytes(b"native artifact")
-    (app / "data/lanqin.db.before-116").write_bytes(b"historical rollback must not recurse")
+    (app / "data/blue-mail.db.before-116").write_bytes(b"historical rollback must not recurse")
     external_file = root / "external-runtime.conf"
     external_file.write_text("external dependency fixture")
     name = "fix117-backup-fixture-" + str(os.getpid())
     service = {"image": args.image, "network_mode": "none", "entrypoint": ["/bin/sh", "-c"],
-               "command": ["exec redis-server /etc/redis-lanqin.conf"], "env_file": ".env",
-               "environment": {"LANQIN_TEST_DIRECT": "direct$$dollar$$$$pair$${name} one's value",
-                               "LANQIN_TEST_EMPTY": "", "LANQIN_TEST_NULL": None},
+               "command": ["exec redis-server /etc/redis-blue-mail.conf"], "env_file": ".env",
+               "environment": {"BLUE_MAIL_TEST_DIRECT": "direct$$dollar$$$$pair$${name} one's value",
+                               "BLUE_MAIL_TEST_EMPTY": "", "BLUE_MAIL_TEST_NULL": None},
                "volumes": ["./data:/data", "./mail:/var/mail/vhosts", "./dkim:/var/lib/rspamd/dkim",
                            "./nginx/site-80.conf:/etc/nginx/conf.d/default.conf:ro",
                            "./nginx/ssl-443.conf:/etc/nginx/conf.d/ssl-443.conf:ro",
                            "./certs:/certs:ro", "./acme-webroot:/srv/acme:ro",
                            f"{external_file}:/runtime.conf:ro"]}
     # JSON is valid YAML; avoid requiring PyYAML on the recovery host.
-    (app / "docker-compose.yml").write_text(json.dumps({"services": {"lanqin-email": service}}))
-    (app / "docker-compose.override.yml").write_text(json.dumps({"services": {"lanqin-email": {
+    (app / "docker-compose.yml").write_text(json.dumps({"services": {"blue-mail": service}}))
+    (app / "docker-compose.override.yml").write_text(json.dumps({"services": {"blue-mail": {
         "volumes": [f"./backups/{part}:/backups/{part}" for part in ("work", "artifacts", "restore")]}}}))
     command(["docker", "run", "--rm", "--network", "none", "--mount",
              f"type=bind,source={app / 'data'},target=/data", "--entrypoint", "/bin/sh", args.image,
-             "-c", "sqlite3 /data/lanqin.db 'CREATE TABLE fixture(id INTEGER PRIMARY KEY,value TEXT); INSERT INTO fixture VALUES(1,char(112,114,101,115,101,114,118,101,100));'"])
+             "-c", "sqlite3 /data/blue-mail.db 'CREATE TABLE fixture(id INTEGER PRIMARY KEY,value TEXT); INSERT INTO fixture VALUES(1,char(112,114,101,115,101,114,118,101,100));'"])
     # Leave committed rows in WAL with no live SQLite connection: reproduces
     # production's stopped DB. The snapshot worker sees /data read-only and must
     # rebuild SHM only in its private writable copy.
-    command([sys.executable, "-c", "import os,sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute('PRAGMA journal_mode=WAL'); c.execute('PRAGMA wal_autocheckpoint=0'); c.execute('CREATE TABLE wal_fixture(value TEXT)'); c.execute(\"INSERT INTO wal_fixture VALUES('wal-preserved')\"); c.commit(); os._exit(0)", str(app / "data/lanqin.db")])
-    assert (app / "data/lanqin.db-wal").is_file()
+    command([sys.executable, "-c", "import os,sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute('PRAGMA journal_mode=WAL'); c.execute('PRAGMA wal_autocheckpoint=0'); c.execute('CREATE TABLE wal_fixture(value TEXT)'); c.execute(\"INSERT INTO wal_fixture VALUES('wal-preserved')\"); c.commit(); os._exit(0)", str(app / "data/blue-mail.db")])
+    assert (app / "data/blue-mail.db-wal").is_file()
     compose = ["docker", "compose", "--project-name", name, "--project-directory", str(app),
                "-f", str(app / "docker-compose.yml"), "-f", str(app / "docker-compose.override.yml")]
     cid = ""
     restored_cid = ""
     try:
         command(compose + ["up", "-d", "--pull", "never"])
-        cid = command(compose + ["ps", "-q", "lanqin-email"])
+        cid = command(compose + ["ps", "-q", "blue-mail"])
         assert_environment(cid)
         source_environment = container_environment(cid)
         for _ in range(100):
@@ -290,11 +290,11 @@ def main():
         assert command(["docker", "exec", cid, "redis-cli", "set", "audit:recovery", "preserved"]) == "OK"
         command(["docker", "exec", cid, "redis-cli", "-n", "3", "hset", "audit:hash", "field", "preserved"])
         env = dict(os.environ, APP_DIR=str(app), BACKUP_DIR=str(root / "sets"), CONTAINER=cid)
-        print(command(["bash", str(tools / "lanqin-backup.sh")], env=env))
+        print(command(["bash", str(tools / "blue-mail-backup.sh")], env=env))
         sets = [p for p in (root / "sets").iterdir() if p.is_dir()]
         assert len(sets) == 1
         backup = sets[0]
-        print(command(["python3", str(tools / "lanqin-backup.py"), "verify", "--backup-dir", str(backup)]))
+        print(command(["python3", str(tools / "blue-mail-backup.py"), "verify", "--backup-dir", str(backup)]))
         # Use cwd so sha256sum resolves strict relative component names.
         hashes = subprocess.run(["sha256sum", "-c", "SHA256SUMS"], cwd=backup, text=True, capture_output=True)
         assert hashes.returncode == 0, hashes.stderr
@@ -308,7 +308,7 @@ def main():
         image_identity_cases(root, backup, tools, args.image)
         print("PASS private permissions, symlink materialization, no native artifact recursion or historical DB")
         restored = root / "restored-on-new-host"
-        print(command(["bash", str(backup / "lanqin-restore.sh"), "--backup-dir", str(backup), "--app-dir", str(restored)]))
+        print(command(["bash", str(backup / "blue-mail-restore.sh"), "--backup-dir", str(backup), "--app-dir", str(restored)]))
         for path in ("nginx/site-80.conf", "nginx/ssl-443.conf", "certs/fullchain.pem", "certs/privkey.pem",
                      "docker-compose.override.yml", "data/avatars/user", "data/attachments/fixture", "dkim/example.test.key"):
             assert (restored / path).is_file(), path
@@ -318,7 +318,7 @@ def main():
         restored_compose = ["docker", "compose", "--project-name", name + "-restored", "-f", str(restored / "docker-compose.restore.json")]
         # Actually create/start all restored mounts; config -q alone cannot catch not-directory.
         command(restored_compose + ["up", "-d", "--pull", "never"])
-        restored_cid = command(restored_compose + ["ps", "-q", "lanqin-email"])
+        restored_cid = command(restored_compose + ["ps", "-q", "blue-mail"])
         assert_environment(restored_cid)
         assert container_environment(restored_cid) == source_environment, "restored environment differs byte-for-byte (private values suppressed)"
         print("PASS literal $/$$/${name}, spaces, quotes, direct values, empty and unset/null environment: real Compose → backup → restore → identical container environment")
@@ -332,8 +332,8 @@ def main():
         assert command(["docker", "exec", restored_cid, "redis-cli", "get", "audit:recovery"]) == "preserved"
         assert command(["docker", "exec", restored_cid, "redis-cli", "-n", "3", "hget", "audit:hash", "field"]) == "preserved"
         assert command(["docker", "exec", restored_cid, "nginx", "-t"]) == ""
-        assert command(["docker", "exec", restored_cid, "sqlite3", "/data/lanqin.db", "SELECT value FROM fixture;"]) == "preserved"
-        assert command(["docker", "exec", restored_cid, "sqlite3", "/data/lanqin.db", "SELECT value FROM wal_fixture;"]) == "wal-preserved"
+        assert command(["docker", "exec", restored_cid, "sqlite3", "/data/blue-mail.db", "SELECT value FROM fixture;"]) == "preserved"
+        assert command(["docker", "exec", restored_cid, "sqlite3", "/data/blue-mail.db", "SELECT value FROM wal_fixture;"]) == "wal-preserved"
         print("PASS real bind mounts, nginx TLS config, avatar/key files, SQLite WAL row, Redis string+hash (DB0/DB3) after normal AOF=yes startup")
         command(["docker", "rm", "-f", restored_cid])
         restored_cid = ""
@@ -343,7 +343,7 @@ def main():
         with (tampered / "runtime.tar.gz").open("ab") as out:
             out.write(b"corrupt")
         rejected = root / "must-stay-absent"
-        command(["bash", str(tools / "lanqin-restore.sh"), "--backup-dir", str(tampered), "--app-dir", str(rejected)], fail=True)
+        command(["bash", str(tools / "blue-mail-restore.sh"), "--backup-dir", str(tampered), "--app-dir", str(rejected)], fail=True)
         assert not rejected.exists()
         # Rehashing does not make path traversal/link archives acceptable.
         malicious = root / "malicious"
@@ -358,24 +358,24 @@ def main():
                     item.size = 1
                     tar.addfile(item, io.BytesIO(b"x"))
             checksum_set(malicious)
-            command(["bash", str(tools / "lanqin-restore.sh"), "--backup-dir", str(malicious), "--app-dir", str(rejected)], fail=True)
+            command(["bash", str(tools / "blue-mail-restore.sh"), "--backup-dir", str(malicious), "--app-dir", str(rejected)], fail=True)
             assert not rejected.exists()
-        command(["bash", str(tools / "lanqin-restore.sh"), "--backup-dir", str(backup), "--app-dir", str(app)], fail=True)
+        command(["bash", str(tools / "blue-mail-restore.sh"), "--backup-dir", str(backup), "--app-dir", str(app)], fail=True)
         # A changed root key in .env must not silently be paired with an old live DB.
         with (app / ".env").open("a") as stream:
-            stream.write("LANQIN_NOTIFICATION_SECRET_KEY=changed-fixture-key\n")
-        command(["bash", str(tools / "lanqin-backup.sh")], env=env, fail=True,
+            stream.write("BLUE_MAIL_NOTIFICATION_SECRET_KEY=changed-fixture-key\n")
+        command(["bash", str(tools / "blue-mail-backup.sh")], env=env, fail=True,
                 expected="compose environment differs")
         (app / ".env").write_text(env_text)
         # A real one-dollar/two-dollar change must not be collapsed by comparison.
         for key, before, after in (
             ("root-key", "synthetic-$secret$$pair${name} space", "synthetic-$$secret$$pair${name} space"),
             ("ordinary-env", "single$dollar", "single$$dollar"),
-            ("unset-to-empty", "LANQIN_TEST_ENV_UNSET\n", "LANQIN_TEST_ENV_UNSET=\n"),
-            ("null-to-set", "LANQIN_TEST_ENV_UNSET\n", "LANQIN_TEST_ENV_UNSET\nLANQIN_TEST_NULL=changed\n"),
+            ("unset-to-empty", "BLUE_MAIL_TEST_ENV_UNSET\n", "BLUE_MAIL_TEST_ENV_UNSET=\n"),
+            ("null-to-set", "BLUE_MAIL_TEST_ENV_UNSET\n", "BLUE_MAIL_TEST_ENV_UNSET\nBLUE_MAIL_TEST_NULL=changed\n"),
         ):
             (app / ".env").write_text(env_text.replace(before, after))
-            command(["bash", str(tools / "lanqin-backup.sh")], env=env, fail=True,
+            command(["bash", str(tools / "blue-mail-backup.sh")], env=env, fail=True,
                     expected="compose environment differs")
             assert command(["docker", "inspect", cid, "--format", "{{.State.Running}}"] ) == "true"
             print("PASS genuine", key, "drift rejected before stopping source")
@@ -383,36 +383,36 @@ def main():
         compose_path = app / "docker-compose.yml"
         original_compose = compose_path.read_text()
         changed_compose = json.loads(original_compose)
-        changed_compose["services"]["lanqin-email"]["environment"]["LANQIN_TEST_DIRECT"] += "$$"
+        changed_compose["services"]["blue-mail"]["environment"]["BLUE_MAIL_TEST_DIRECT"] += "$$"
         compose_path.write_text(json.dumps(changed_compose))
-        command(["bash", str(tools / "lanqin-backup.sh")], env=env, fail=True,
+        command(["bash", str(tools / "blue-mail-backup.sh")], env=env, fail=True,
                 expected="compose environment differs")
         compose_path.write_text(original_compose)
         print("PASS genuine direct environment drift rejected")
         # A missing bind file must fail discovery before the live container is stopped.
         external_file.unlink()
-        command(["bash", str(tools / "lanqin-backup.sh")], env=env, fail=True)
+        command(["bash", str(tools / "blue-mail-backup.sh")], env=env, fail=True)
         assert command(["docker", "inspect", cid, "--format", "{{.State.Running}}"] ) == "true"
         external_file.write_text("external dependency fixture")
         # A newly written inode at the same host path is NOT the mounted file.
-        command(["bash", str(tools / "lanqin-backup.sh")], env=env, fail=True,
+        command(["bash", str(tools / "blue-mail-backup.sh")], env=env, fail=True,
                 expected="single-file bind inode differs")
         command(compose + ["up", "-d", "--force-recreate", "--pull", "never"])
-        cid = command(compose + ["ps", "-q", "lanqin-email"])
+        cid = command(compose + ["ps", "-q", "blue-mail"])
         env["CONTAINER"] = cid
         # Worker failure must resume the source and publish no incomplete date-named set.
         time.sleep(1.1)
         broken = root / "broken-tools"
         shutil.copytree(tools, broken)
-        helper = broken / "lanqin-backup.py"
+        helper = broken / "blue-mail-backup.py"
         helper.write_text(helper.read_text().replace("SNAPSHOT_WORKER = r'''set -eu", "SNAPSHOT_WORKER = r'''exit 73\nset -eu", 1))
-        command(["bash", str(broken / "lanqin-backup.sh")], env=env, fail=True)
+        command(["bash", str(broken / "blue-mail-backup.sh")], env=env, fail=True)
         assert command(["docker", "inspect", cid, "--format", "{{.State.Running}}"] ) == "true"
         assert len([p for p in (root / "sets").iterdir() if p.is_dir()]) == 1
         command(["docker", "exec", cid, "/bin/sh", "-c",
                  "mkdir -p /var/spool/postfix/deferred; printf queued-fixture > /var/spool/postfix/deferred/synthetic"])
         time.sleep(1.1)
-        command(["bash", str(tools / "lanqin-backup.sh")], env=env, fail=True,
+        command(["bash", str(tools / "blue-mail-backup.sh")], env=env, fail=True,
                 expected="Postfix has queued mail")
         assert command(["docker", "inspect", cid, "--format", "{{.State.Running}}"] ) == "true"
         assert len([p for p in (root / "sets").iterdir() if p.is_dir()]) == 1

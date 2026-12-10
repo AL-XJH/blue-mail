@@ -12,8 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"blue-mail-api/internal/backup/storage"
 	"golang.org/x/oauth2"
-	"lanqin-email-api/internal/backup/storage"
 )
 
 func backupDriveOAuthFixture(t *testing.T) (*App, string, string) {

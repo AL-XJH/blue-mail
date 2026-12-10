@@ -18,13 +18,13 @@ import tempfile
 import time
 import uuid
 
-FORMAT = b"lanqin-shell-backup-v2\n"
+FORMAT = b"blue-mail-shell-backup-v2\n"
 PAYLOAD = {"FORMAT", "manifest.json", "compose.json", "runtime.tar.gz",
-           "lanqin-backup.py", "lanqin-backup.sh", "lanqin-restore.sh"}
+           "blue-mail-backup.py", "blue-mail-backup.sh", "blue-mail-restore.sh"}
 WRAPPER = '''#!/usr/bin/env bash
 set -euo pipefail
 umask 077
-exec python3 "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lanqin-backup.py" %s "$@"
+exec python3 "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/blue-mail-backup.py" %s "$@"
 '''
 
 
@@ -50,7 +50,7 @@ def run(args, *, stdin=None, timeout=180):
 
 
 def worker(image, mounts, script):
-    name = "lanqin-shell-worker-" + uuid.uuid4().hex
+    name = "blue-mail-shell-worker-" + uuid.uuid4().hex
     try:
         return run(["docker", "run", "--rm", "-i", "--name", name, "--network", "none",
                     *mounts, "--entrypoint", "/bin/sh", image, "-s"], stdin=script, timeout=180)
@@ -191,11 +191,11 @@ def compose_command(app, files):
 
 
 def check_config(config):
-    require(set(config.get("services", {})) == {"lanqin-email"},
-            "only the single-container lanqin-email deployment is supported")
+    require(set(config.get("services", {})) == {"blue-mail"},
+            "only the single-container blue-mail deployment is supported")
     for network in config.get("networks", {}).values():
         require(not network.get("external"), "external networks require a separate recovery plan")
-    service = config["services"]["lanqin-email"]
+    service = config["services"]["blue-mail"]
     for mount in service.get("volumes", []):
         require(mount.get("type") in ("bind", "tmpfs"),
                 "volume/anonymous persistent volumes are unsupported; refusing an incomplete set")
@@ -207,27 +207,27 @@ def check_config(config):
 # These workers run only against stopped source mounts or private restored files.
 SNAPSHOT_WORKER = r'''set -eu
 umask 077
-test -f /data/lanqin.db
+test -f /data/blue-mail.db
 # A stopped source can retain an uncheckpointed WAL. SQLite may need to create
 # SHM even for reads; never open the live read-only bind directly. Copy the
 # stopped DB/WAL into private writable scratch and ignore the rebuildable SHM.
 mkdir -p /snapshot/sqlite-work
-cp /data/lanqin.db /snapshot/sqlite-work/lanqin.db
-if test -f /data/lanqin.db-wal; then
- cp /data/lanqin.db-wal /snapshot/sqlite-work/lanqin.db-wal
+cp /data/blue-mail.db /snapshot/sqlite-work/blue-mail.db
+if test -f /data/blue-mail.db-wal; then
+ cp /data/blue-mail.db-wal /snapshot/sqlite-work/blue-mail.db-wal
 fi
-sqlite3 /snapshot/sqlite-work/lanqin.db ".backup '/snapshot/lanqin.db'"
+sqlite3 /snapshot/sqlite-work/blue-mail.db ".backup '/snapshot/blue-mail.db'"
 # Recovery artifact is standalone: remove the WAL header so a read-only
 # integrity check does not need to create a fresh -shm file beside it.
-test "$(sqlite3 /snapshot/lanqin.db 'PRAGMA journal_mode=DELETE;')" = delete
+test "$(sqlite3 /snapshot/blue-mail.db 'PRAGMA journal_mode=DELETE;')" = delete
 rm -rf /snapshot/sqlite-work
-chmod 600 /snapshot/lanqin.db
-test "$(sqlite3 /snapshot/lanqin.db 'PRAGMA quick_check;')" = ok
-test "$(sqlite3 /snapshot/lanqin.db "SELECT count(*) FROM sqlite_master WHERE type='table';")" -gt 0
+chmod 600 /snapshot/blue-mail.db
+test "$(sqlite3 /snapshot/blue-mail.db 'PRAGMA quick_check;')" = ok
+test "$(sqlite3 /snapshot/blue-mail.db "SELECT count(*) FROM sqlite_master WHERE type='table';")" -gt 0
 cp -a /data/redis /snapshot/redis-work
 cleanup() { redis-cli -p 16379 shutdown nosave >/dev/null 2>&1 || true; }
 trap cleanup EXIT
-redis-server /etc/redis-lanqin.conf --dir /snapshot/redis-work --port 16379 --bind 127.0.0.1 --daemonize yes --logfile /snapshot/redis.log --pidfile /snapshot/redis.pid --dbfilename snapshot.rdb
+redis-server /etc/redis-blue-mail.conf --dir /snapshot/redis-work --port 16379 --bind 127.0.0.1 --daemonize yes --logfile /snapshot/redis.log --pidfile /snapshot/redis.pid --dbfilename snapshot.rdb
 n=0
 until test "$(redis-cli -p 16379 ping 2>/dev/null)" = PONG; do
  n=$((n+1)); test "$n" -lt 100; sleep .1
@@ -331,7 +331,7 @@ redis-check-rdb /restore/dump.rdb >/dev/null
 cleanup() { redis-cli -p 16379 shutdown nosave >/dev/null 2>&1 || true; }
 trap cleanup EXIT
 start() {
- redis-server /etc/redis-lanqin.conf --dir /restore --port 16379 --bind 127.0.0.1 --daemonize yes --logfile /restore/recovery.log --pidfile /restore/recovery.pid --appendonly "$1" --enable-debug-command yes
+ redis-server /etc/redis-blue-mail.conf --dir /restore --port 16379 --bind 127.0.0.1 --daemonize yes --logfile /restore/recovery.log --pidfile /restore/recovery.pid --appendonly "$1" --enable-debug-command yes
  n=0
  until test "$(redis-cli -p 16379 ping 2>/dev/null)" = PONG; do
   n=$((n+1)); test "$n" -lt 100; sleep .1
@@ -368,8 +368,8 @@ rm -f /restore/.expected /restore/recovery.pid /restore/recovery.log
 
 
 def backup():
-    app = absolute(os.environ.get("APP_DIR", "/opt/lanqin-email"))
-    base = absolute(os.environ.get("BACKUP_DIR", "/root/lanqin-backups"))
+    app = absolute(os.environ.get("APP_DIR", "/opt/blue-mail"))
+    base = absolute(os.environ.get("BACKUP_DIR", "/root/blue-mail-backups"))
     keep = int(os.environ.get("KEEP_DAYS", "14"))
     require(keep >= 1, "KEEP_DAYS must be at least 1")
     require(app.is_dir() and (app / ".env").is_file(), "APP_DIR/.env is required")
@@ -382,7 +382,7 @@ def backup():
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         raise Failure("another backup is running") from None
-    container = os.environ.get("CONTAINER", "lanqin-email-lanqin-email-1")
+    container = os.environ.get("CONTAINER", "blue-mail-blue-mail-1")
     source = inspect(container)
     require(source["State"]["Running"] and not source["State"].get("Paused"),
             "source container must be running and unpaused")
@@ -448,7 +448,7 @@ def backup():
             "/var/lib/rspamd/dkim" in mapping, "required data/mail/DKIM bind mounts are missing")
     require(Path(next(p for p, r in roots.items() if r == mapping["/data"])) == app / "data",
             "this recovery format requires APP_DIR/data mounted at /data")
-    require((app / "data/lanqin.db").is_file() and (app / "data/redis").is_dir(),
+    require((app / "data/blue-mail.db").is_file() and (app / "data/redis").is_dir(),
             "SQLite/Redis runtime data is missing")
     # Only the standard embedded Redis layout/config is supported, fail closed otherwise.
     redis_dir = run(["docker", "exec", container, "redis-cli", "--raw", "config", "get", "dir"]).splitlines()
@@ -509,14 +509,14 @@ def backup():
         native_paths = set(excluded_native.values())
 
         def skip(name):
-            if name in (data + "/lanqin.db", data + "/lanqin.db-wal", data + "/lanqin.db-shm"):
+            if name in (data + "/blue-mail.db", data + "/blue-mail.db-wal", data + "/blue-mail.db-shm"):
                 return True
             if name.startswith(redis_path + "/"):
                 return True
             if any(name.startswith(p + "/") for p in native_paths):
                 return True
             # Historical rollback databases are not runtime dependencies.
-            if name.startswith(data + "/lanqin.db.") or name.startswith(data + "/.lanqin-backup-"):
+            if name.startswith(data + "/blue-mail.db.") or name.startswith(data + "/.blue-mail-backup-"):
                 return True
             return False
 
@@ -552,10 +552,10 @@ def backup():
         with tarfile.open(partial / "runtime.tar.gz", "w:gz", dereference=True) as tar:
             for path, relative in sorted(roots.items(), key=lambda item: (len(Path(item[0]).parts), item[0])):
                 add(tar, Path(path), relative)
-            for path, relative in ((snapshot / "lanqin.db", data + "/lanqin.db"),
+            for path, relative in ((snapshot / "blue-mail.db", data + "/blue-mail.db"),
                                    (snapshot / "redis-dump.rdb", redis_path + "/dump.rdb")):
                 info = tar.gettarinfo(str(path), "root/" + relative)
-                original = app / "data" / ("redis" if relative.endswith("dump.rdb") else "lanqin.db")
+                original = app / "data" / ("redis" if relative.endswith("dump.rdb") else "blue-mail.db")
                 meta = original.stat()
                 info.uid, info.gid, info.mode = meta.st_uid, meta.st_gid, 0o600
                 with path.open("rb") as stream:
@@ -576,14 +576,14 @@ def backup():
                     "mounts": mounts, "paths": roots, "data_path": data,
                     "redis_path": redis_path, "native_empty_paths": sorted(native_paths),
                     "excluded": ["live SQLite WAL/SHM", "live Redis AOF (replaced by consistent RDB)",
-                                 "historical lanqin.db.* rollback files", "native backup work/artifacts/restore contents"],
+                                 "historical blue-mail.db.* rollback files", "native backup work/artifacts/restore contents"],
                     "redis_snapshot_keyspace": (snapshot / "redis-keyspace.txt").read_text()}
         dump(partial / "manifest.json", manifest)
         dump(partial / "compose.json", config)
         (partial / "FORMAT").write_bytes(FORMAT)
-        shutil.copyfile(Path(__file__), partial / "lanqin-backup.py")
+        shutil.copyfile(Path(__file__), partial / "blue-mail-backup.py")
         for command in ("backup", "restore"):
-            (partial / f"lanqin-{command}.sh").write_text(WRAPPER % command)
+            (partial / f"blue-mail-{command}.sh").write_text(WRAPPER % command)
         shutil.rmtree(snapshot)
         for file in partial.iterdir():
             file.chmod(0o600)
@@ -673,10 +673,10 @@ def restore(backup_dir, app):
             require(member.isdir() or member.isfile(), "archive links/devices are forbidden")
             require(member.isdir() or not member.mode & 0o7000,
                     "setuid/setgid file mode is forbidden")
-        require(data + "/lanqin.db" in names and redis_path + "/dump.rdb" in names and ".env" in names,
+        require(data + "/blue-mail.db" in names and redis_path + "/dump.rdb" in names and ".env" in names,
                 "missing database/Redis/environment snapshot")
         app.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        staging = Path(tempfile.mkdtemp(prefix=".lanqin-restore-", dir=app.parent))
+        staging = Path(tempfile.mkdtemp(prefix=".blue-mail-restore-", dir=app.parent))
         staging.chmod(0o700)
         try:
             # Extract manually: no tar symlink following, no absolute names, no overwrite.
@@ -721,7 +721,7 @@ def restore(backup_dir, app):
             worker(image_id, ["--mount", f"type=bind,source={redis},target=/restore"], RESTORE_WORKER)
             # Full SQLite integrity check in the original image (no host SQLite dependency).
             worker(image_id, ["--mount", f"type=bind,source={staging / data},target=/check,readonly"],
-                   "test \"$(sqlite3 /check/lanqin.db 'PRAGMA integrity_check;')\" = ok")
+                   "test \"$(sqlite3 /check/blue-mail.db 'PRAGMA integrity_check;')\" = ok")
             redis_meta = next(m for out, m in directories if out == redis)
             for path in redis.rglob("*"):
                 os.chown(path, redis_meta.uid, redis_meta.gid)
@@ -730,7 +730,7 @@ def restore(backup_dir, app):
                 path.chmod(meta.mode)
             (staging / ".env").chmod(0o600)
             # Keep a private provenance/checksum record outside the Compose runtime.
-            dump(staging / ".lanqin-recovery.json", manifest)
+            dump(staging / ".blue-mail-recovery.json", manifest)
             if app.exists():
                 app.rmdir()  # empty only; never delete/overlay existing application files
             staging.rename(app)

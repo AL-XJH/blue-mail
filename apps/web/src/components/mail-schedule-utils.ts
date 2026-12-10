@@ -85,11 +85,11 @@ export function scheduleToFile(schedule: ScheduleDraft) {
 function scheduleToIcs(schedule: ScheduleDraft) {
   const start = parseScheduleStart(schedule)
   const end = scheduleEndDate(schedule, start)
-  const uid = `${Date.now()}-${Math.random().toString(36).slice(2)}@lanqin-email`
+  const uid = `${Date.now()}-${Math.random().toString(36).slice(2)}@blue-mail`
   const lines = [
     "BEGIN:VCALENDAR",
     "VERSION:2.0",
-    "PRODID:-//LanQin Email//Webmail//CN",
+    "PRODID:-//BlueMail Email//Webmail//CN",
     "CALSCALE:GREGORIAN",
     "METHOD:PUBLISH",
     "BEGIN:VEVENT",

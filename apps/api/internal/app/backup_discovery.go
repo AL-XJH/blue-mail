@@ -14,8 +14,8 @@ import (
 	"strings"
 	"time"
 
+	"blue-mail-api/internal/backup/storage"
 	"github.com/go-chi/chi/v5"
-	"lanqin-email-api/internal/backup/storage"
 )
 
 const backupDiscoveryPrefix = "backup.discovery.v1."

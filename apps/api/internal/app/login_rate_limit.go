@@ -89,7 +89,7 @@ func normalizeLoginClientIP(remoteAddr string) string {
 }
 
 func loginRateLimitHash(scope, value string) string {
-	sum := sha256.Sum256([]byte("lanqin-login-rate-limit\x00" + scope + ":" + value))
+	sum := sha256.Sum256([]byte("blue-mail-login-rate-limit\x00" + scope + ":" + value))
 	return hex.EncodeToString(sum[:])
 }
 
@@ -109,7 +109,7 @@ func loginRateLimitRefWithKey(key []byte, scope, value string) string {
 		return ""
 	}
 	mac := hmac.New(sha256.New, key)
-	_, _ = mac.Write([]byte("lanqin-login-rate-limit-audit\x00" + scope + ":" + value))
+	_, _ = mac.Write([]byte("blue-mail-login-rate-limit-audit\x00" + scope + ":" + value))
 	return hex.EncodeToString(mac.Sum(nil)[:8])
 }
 

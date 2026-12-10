@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"lanqin-email-api/internal/app"
+	"blue-mail-api/internal/app"
 )
 
 func TestVerifyNativeUsesOnlyExplicitRuntimeAuthorityWithoutStartup(t *testing.T) {

@@ -40,7 +40,7 @@ func TestInlineImageMigrationMatchesAttachmentsByContent(t *testing.T) {
 		}
 	}
 
-	raw := "From: Sender <sender@example.test>\r\nTo: admin@lanqin.local\r\nSubject: dup inline\r\nMIME-Version: 1.0\r\n" +
+	raw := "From: Sender <sender@example.test>\r\nTo: admin@blue-mail.local\r\nSubject: dup inline\r\nMIME-Version: 1.0\r\n" +
 		"Content-Type: multipart/related; boundary=\"rel-dup\"\r\n\r\n" +
 		"--rel-dup\r\nContent-Type: text/html; charset=utf-8\r\n\r\n" +
 		`<html><body><p>two</p><img src="cid:img-x@example.test"><img src="cid:img-y@example.test"></body></html>` + "\r\n" +

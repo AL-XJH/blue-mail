@@ -283,7 +283,7 @@ export function BackupDestinationsSection() {
   const editable =
     !!data?.encryptionConfigured && !destinations.isError && !pending && !destinations.isFetching
   return (
-    <div className="space-y-4" data-lanqin-i18n-ignore>
+    <div className="space-y-4" data-blue-mail-i18n-ignore>
       <BackupEncryptionSettings
         key={me.data?.user.id || ""}
         userId={me.data?.user.id || ""}
@@ -351,7 +351,7 @@ export function BackupDestinationsSection() {
           )}
           {data && !data.encryptionConfigured && (
             <div role="alert" className="px-5 py-4 text-sm text-destructive">
-              {uiText("请在服务器设置 LANQIN_BACKUP_SECRET_KEY：Base64 编码的 32 字节随机密钥")}
+              {uiText("请在服务器设置 BLUE_MAIL_BACKUP_SECRET_KEY：Base64 编码的 32 字节随机密钥")}
             </div>
           )}
           {error && !editor && !deletion && (
@@ -438,7 +438,7 @@ export function BackupDestinationsSection() {
                 <SelectTrigger id="backup-selected">
                   <SelectValue placeholder={uiText("暂无备份地点")} />
                 </SelectTrigger>
-                <SelectContent data-lanqin-i18n-ignore>
+                <SelectContent data-blue-mail-i18n-ignore>
                   {data.items.map((item) => (
                     <SelectItem key={item.id} value={item.id}>
                       {item.name}
@@ -506,7 +506,7 @@ export function BackupDestinationsSection() {
                             <MoreHorizontal />
                           </Button>
                         </DropdownMenuTrigger>
-                        <DropdownMenuContent align="end" data-lanqin-i18n-ignore>
+                        <DropdownMenuContent align="end" data-blue-mail-i18n-ignore>
                           <DropdownMenuItem
                             className="text-destructive focus:text-destructive"
                             onSelect={() => {
@@ -672,7 +672,7 @@ export function BackupDestinationsSection() {
         <DialogContent
           className="max-h-[90svh] overflow-y-auto"
           aria-describedby={undefined}
-          data-lanqin-i18n-ignore
+          data-blue-mail-i18n-ignore
         >
           <form onSubmit={submit} className="space-y-4">
             <DialogHeader>
@@ -883,7 +883,7 @@ export function BackupDestinationsSection() {
           }
         }}
       >
-        <DialogContent aria-describedby={undefined} data-lanqin-i18n-ignore>
+        <DialogContent aria-describedby={undefined} data-blue-mail-i18n-ignore>
           <DialogHeader>
             <DialogTitle>
               {uiText(uiMessage("删除备份地点 {0}", [deletion?.item.name || ""]))}

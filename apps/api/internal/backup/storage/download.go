@@ -32,7 +32,7 @@ type remoteDownload struct {
 	etag string
 }
 
-var backupObjectName = regexp.MustCompile(`^lanqin-[a-f0-9]{32}\.age$`)
+var backupObjectName = regexp.MustCompile(`^blue-mail-[a-f0-9]{32}\.age$`)
 
 // Download fetches one explicitly selected encrypted backup, validates its
 // separately trusted ciphertext receipt and publishes a NEW local file. It does
@@ -86,7 +86,7 @@ func download(ctx context.Context, d Destination, object, expected, output strin
 		return empty, err
 	}
 	defer body.Close()
-	file, err := os.CreateTemp(filepath.Dir(output), ".lanqin-download-*")
+	file, err := os.CreateTemp(filepath.Dir(output), ".blue-mail-download-*")
 	if err != nil {
 		return empty, errors.New("cannot create private ciphertext download")
 	}
@@ -219,7 +219,7 @@ func openDownload(ctx context.Context, d Destination, object, expected string, c
 		api := s3.New(s3.Options{BaseEndpoint: aws.String(d.S3.Endpoint), Region: d.S3.Region, UsePathStyle: d.S3.PathStyle,
 			HTTPClient: downloadS3Client{client}, RetryMaxAttempts: 1, Logger: logging.Nop{},
 			Credentials: aws.CredentialsProviderFunc(func(context.Context) (aws.Credentials, error) {
-				return aws.Credentials{AccessKeyID: c.AccessKeyID, SecretAccessKey: c.SecretAccessKey, SessionToken: c.SessionToken, Source: "LanQinBackupDownload"}, nil
+				return aws.Credentials{AccessKeyID: c.AccessKeyID, SecretAccessKey: c.SecretAccessKey, SessionToken: c.SessionToken, Source: "BlueMailBackupDownload"}, nil
 			})})
 		result, err := api.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(d.S3.Bucket), Key: aws.String(object)})
 		if err != nil {
@@ -262,7 +262,7 @@ func openDownload(ctx context.Context, d Destination, object, expected string, c
 				parent = true
 			}
 		}
-		if !parent || metadata.AppProperties["lanqinDestination"] != d.ID || metadata.AppProperties["lanqinSHA256"] != expected {
+		if !parent || metadata.AppProperties["blueMailDestination"] != d.ID || metadata.AppProperties["blueMailSHA256"] != expected {
 			return nil, errors.New("Drive object is outside the selected backup destination")
 		}
 		endpoint += "?alt=media"

@@ -18,9 +18,9 @@ import (
 	"testing"
 	"time"
 
+	"blue-mail-api/internal/backup"
+	"blue-mail-api/internal/backup/storage"
 	"filippo.io/age"
-	"lanqin-email-api/internal/backup"
-	"lanqin-email-api/internal/backup/storage"
 )
 
 type discoveryFixture struct {
@@ -115,7 +115,7 @@ func newDiscoveryFixture(t *testing.T, kind string) discoveryFixture {
 	sha := sha256.Sum256(ciphertext.Bytes())
 	original := record.Config
 	original.ID = "bkd_original_instance"
-	object := "lanqin-0123456789abcdef0123456789abcdef.age"
+	object := "blue-mail-0123456789abcdef0123456789abcdef.age"
 	if original.S3 != nil {
 		object = original.S3.Prefix + "/" + object
 	}
@@ -263,7 +263,7 @@ func TestBackupDiscoveryNewInstanceAuthenticatedRestoreWithoutUploadHistoryOrCat
 			if err != nil || restored.Status != "succeeded" || restored.Restore == nil || !restored.Restore.Ready || restored.Restore.Manifest.Scope != "online-data" {
 				t.Fatal("discovery to actual age/SQLite restore failed", restored.ErrorCode, err)
 			}
-			frozen, err := openFrozenBackupDB(filepath.Join(f.a.config().BackupRestoreDir, restored.Restore.Directory, "recovered", "snapshot", "data", "lanqin.db"))
+			frozen, err := openFrozenBackupDB(filepath.Join(f.a.config().BackupRestoreDir, restored.Restore.Directory, "recovered", "snapshot", "data", "blue-mail.db"))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -303,7 +303,7 @@ func discoveryFixtureEntries(t *testing.T, f discoveryFixture, count int) []stor
 	defer clear(key)
 	entries := make([]storage.RecoveryIndexEntry, 0, count)
 	for i := 0; i < count; i++ {
-		object := fmt.Sprintf("lanqin-%032x.age", i+1)
+		object := fmt.Sprintf("blue-mail-%032x.age", i+1)
 		if d.S3 != nil {
 			object = d.S3.Prefix + "/" + object
 		}
@@ -637,7 +637,7 @@ func assertBackupDiscoveryDatabaseContract(t *testing.T, a *App) {
 	original.ID = "bkd_previous_instance"
 	key, _ := a.backupMasterKey()
 	defer clear(key)
-	document, err := storage.SealRecoveryIndex(original, original.S3.Prefix+"/lanqin-0123456789abcdef0123456789abcdef.age", strings.Repeat("a", 64), 12345, time.Now().UTC(), key)
+	document, err := storage.SealRecoveryIndex(original, original.S3.Prefix+"/blue-mail-0123456789abcdef0123456789abcdef.age", strings.Repeat("a", 64), 12345, time.Now().UTC(), key)
 	if err != nil {
 		t.Fatal(err)
 	}

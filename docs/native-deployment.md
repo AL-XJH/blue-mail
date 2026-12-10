@@ -1,6 +1,6 @@
 # 非 Docker 完整邮件服务部署（Debian 12 / SQLite）
 
-本指南对应 [Issue #15](https://github.com/LanQin996/LanQin-Email/issues/15)，在宿主机运行 Nginx、LanQin API、Postfix、Dovecot 和 Rspamd，由 systemd 管理。入站链路为 Postfix → Rspamd → Dovecot LMTP → Maildir → API 同步；出站链路为 Webmail 或 API SMTP submission → API 队列 → 本机 Postfix → 收件服务器。
+本指南对应 [Issue #15](https://github.com/BlueMail996/BlueMail/issues/15)，在宿主机运行 Nginx、BlueMail API、Postfix、Dovecot 和 Rspamd，由 systemd 管理。入站链路为 Postfix → Rspamd → Dovecot LMTP → Maildir → API 同步；出站链路为 Webmail 或 API SMTP submission → API 队列 → 本机 Postfix → 收件服务器。
 
 适用范围是**全新、专用的 Debian 12 主机和 SQLite 数据库**，配置基于仓库的 Debian bookworm 镜像与 Dovecot 2.3。不要直接覆盖已有邮件服务器、宝塔/Hestia 邮件服务或生产数据库的配置。Ubuntu、Debian 13 / Dovecot 2.4、MySQL/PostgreSQL 需要另行适配；外部数据库不能只修改 API 的 DSN，邮件映射和 DKIM 导出也必须同步修改。
 
@@ -36,13 +36,13 @@ systemctl stop postfix dovecot rspamd
 
 ```bash
 git clone https://github.com/AL-XJH/Email.git
-cd LanQin-Email
+cd BlueMail
 # 首次构建前：git checkout <发布 tag 或提交>
 git rev-parse HEAD
 go version
 node --version
 npm install -g pnpm@12.23.0
-pnpm install --frozen-lockfile --filter lanqin-email-web...
+pnpm install --frozen-lockfile --filter blue-mail-web...
 pnpm --dir apps/web run check
 mkdir -p build
 (
@@ -50,7 +50,7 @@ mkdir -p build
   go mod download
   go vet ./...
   go test ./...
-  CGO_ENABLED=0 go build -trimpath -o ../../build/lanqin-api ./cmd/server
+  CGO_ENABLED=0 go build -trimpath -o ../../build/blue-mail-api ./cmd/server
 )
 ```
 
@@ -78,16 +78,16 @@ useradd --uid 5000 --gid vmail --system --home-dir /var/mail/vhosts \
 install -d -o vmail -g postfix -m 2770 /data
 install -d -o vmail -g vmail -m 0700 /data/attachments
 install -d -o vmail -g vmail -m 0700 /var/mail/vhosts
-install -d -o root -g root -m 0755 /opt/lanqin/web /etc/lanqin
-install -d -o root -g postfix -m 0750 /etc/lanqin/tls
-install -o root -g root -m 0755 build/lanqin-api /usr/local/bin/lanqin-api
-cp -a apps/web/dist/. /opt/lanqin/web/
-chown -R root:root /opt/lanqin/web
-find /opt/lanqin/web -type d -exec chmod 0755 {} +
-find /opt/lanqin/web -type f -exec chmod 0644 {} +
+install -d -o root -g root -m 0755 /opt/blue-mail/web /etc/blue-mail
+install -d -o root -g postfix -m 0750 /etc/blue-mail/tls
+install -o root -g root -m 0755 build/blue-mail-api /usr/local/bin/blue-mail-api
+cp -a apps/web/dist/. /opt/blue-mail/web/
+chown -R root:root /opt/blue-mail/web
+find /opt/blue-mail/web -type d -exec chmod 0755 {} +
+find /opt/blue-mail/web -type f -exec chmod 0644 {} +
 ```
 
-保留 `/data/lanqin.db` 和 `/var/mail/vhosts`，现有 SQLite 映射及 Dovecot 生成脚本使用这些固定路径。SQLite 采用 WAL，Postfix 需要访问数据库及其 `-wal` / `-shm` 文件。Postfix 降权时清除附加组，因此这里使用它的主组 `postfix`，不能依赖 `usermod -aG` 给 Postfix 增加数据库权限。`2770` 目录及 API 的 `UMask=0007` 使数据库文件和 WAL 继承该组；附件目录单独限制为 `0700`。`postfix` 组成员可访问数据库和 TLS 私钥，API 仅通过下文 systemd 单元取得该组权限；不能加入交互用户或无关服务。不要使用 `chmod 777` 或把数据库放入 Web 根目录。
+保留 `/data/blue-mail.db` 和 `/var/mail/vhosts`，现有 SQLite 映射及 Dovecot 生成脚本使用这些固定路径。SQLite 采用 WAL，Postfix 需要访问数据库及其 `-wal` / `-shm` 文件。Postfix 降权时清除附加组，因此这里使用它的主组 `postfix`，不能依赖 `usermod -aG` 给 Postfix 增加数据库权限。`2770` 目录及 API 的 `UMask=0007` 使数据库文件和 WAL 继承该组；附件目录单独限制为 `0700`。`postfix` 组成员可访问数据库和 TLS 私钥，API 仅通过下文 systemd 单元取得该组权限；不能加入交互用户或无关服务。不要使用 `chmod 777` 或把数据库放入 Web 根目录。
 
 ## 4. 获取并安装真实 TLS 证书
 
@@ -97,50 +97,50 @@ find /opt/lanqin/web -type f -exec chmod 0644 {} +
 systemctl stop nginx
 certbot certonly --standalone -d mail.example.com
 install -o root -g postfix -m 0644 \
-  /etc/letsencrypt/live/mail.example.com/fullchain.pem /etc/lanqin/tls/fullchain.pem
+  /etc/letsencrypt/live/mail.example.com/fullchain.pem /etc/blue-mail/tls/fullchain.pem
 install -o root -g postfix -m 0640 \
-  /etc/letsencrypt/live/mail.example.com/privkey.pem /etc/lanqin/tls/privkey.pem
+  /etc/letsencrypt/live/mail.example.com/privkey.pem /etc/blue-mail/tls/privkey.pem
 ```
 
 API、Postfix 和 Dovecot 使用同一份证书副本；Nginx 也引用该目录。不要全局放宽 `/etc/letsencrypt` 私钥权限。第 9 节配置自动续期和副本更新。
 
 ## 5. API 环境变量与 systemd
 
-创建 `/etc/lanqin/lanqin.env`，owner 为 `root:root`、权限 `0600`，填写以下内容。API 只读取进程环境变量，**不会自动加载源码目录或 deploy 下的 `.env`**，这里由 systemd 的 `EnvironmentFile` 注入。文件不是 shell 脚本，不写 `export` 或命令替换；密码和密钥填写实际值。
+创建 `/etc/blue-mail/blue-mail.env`，owner 为 `root:root`、权限 `0600`，填写以下内容。API 只读取进程环境变量，**不会自动加载源码目录或 deploy 下的 `.env`**，这里由 systemd 的 `EnvironmentFile` 注入。文件不是 shell 脚本，不写 `export` 或命令替换；密码和密钥填写实际值。
 
 ```ini
-LANQIN_ADDR=127.0.0.1:8080
-LANQIN_DATA_DIR=/data
-LANQIN_DB_DRIVER=sqlite
-LANQIN_DB_PATH=/data/lanqin.db
-LANQIN_PUBLIC_HOSTNAME=mail.example.com
-LANQIN_PUBLIC_BASE_URL=https://mail.example.com
-LANQIN_ADMIN_EMAIL=admin@example.com
-LANQIN_ADMIN_PASSWORD=REPLACE_WITH_A_UNIQUE_STRONG_PASSWORD
-LANQIN_ALLOW_INSECURE_HTTP=false
-LANQIN_TRUSTED_PROXY_COUNT=1
-LANQIN_OPEN_REGISTRATION=false
-LANQIN_SMTP_HOST=127.0.0.1
-LANQIN_SMTP_PORT=25
-LANQIN_SMTP_REQUIRE_TLS=false
-LANQIN_SUBMISSION_ADDR=:587
-LANQIN_SUBMISSION_TLS_ADDR=:465
-LANQIN_SUBMISSION_MAX_MESSAGE_MB=35
-LANQIN_TLS_CERT_FILE=/etc/lanqin/tls/fullchain.pem
-LANQIN_TLS_KEY_FILE=/etc/lanqin/tls/privkey.pem
-LANQIN_MAILDIR_ROOT=/var/mail/vhosts
-LANQIN_MAILDIR_SCAN_SECONDS=5
-LANQIN_NOTIFICATION_SECRET_KEY=REPLACE_WITH_A_RANDOM_PERSISTENT_SECRET
-LANQIN_EXTERNAL_IMAP_ENABLED=false
+BLUE_MAIL_ADDR=127.0.0.1:8080
+BLUE_MAIL_DATA_DIR=/data
+BLUE_MAIL_DB_DRIVER=sqlite
+BLUE_MAIL_DB_PATH=/data/blue-mail.db
+BLUE_MAIL_PUBLIC_HOSTNAME=mail.example.com
+BLUE_MAIL_PUBLIC_BASE_URL=https://mail.example.com
+BLUE_MAIL_ADMIN_EMAIL=admin@example.com
+BLUE_MAIL_ADMIN_PASSWORD=REPLACE_WITH_A_UNIQUE_STRONG_PASSWORD
+BLUE_MAIL_ALLOW_INSECURE_HTTP=false
+BLUE_MAIL_TRUSTED_PROXY_COUNT=1
+BLUE_MAIL_OPEN_REGISTRATION=false
+BLUE_MAIL_SMTP_HOST=127.0.0.1
+BLUE_MAIL_SMTP_PORT=25
+BLUE_MAIL_SMTP_REQUIRE_TLS=false
+BLUE_MAIL_SUBMISSION_ADDR=:587
+BLUE_MAIL_SUBMISSION_TLS_ADDR=:465
+BLUE_MAIL_SUBMISSION_MAX_MESSAGE_MB=35
+BLUE_MAIL_TLS_CERT_FILE=/etc/blue-mail/tls/fullchain.pem
+BLUE_MAIL_TLS_KEY_FILE=/etc/blue-mail/tls/privkey.pem
+BLUE_MAIL_MAILDIR_ROOT=/var/mail/vhosts
+BLUE_MAIL_MAILDIR_SCAN_SECONDS=5
+BLUE_MAIL_NOTIFICATION_SECRET_KEY=REPLACE_WITH_A_RANDOM_PERSISTENT_SECRET
+BLUE_MAIL_EXTERNAL_IMAP_ENABLED=false
 ```
 
-使用 `openssl rand -hex 32` 生成通知/TOTP 加密主密钥，妥善保存并备份；启用外部 IMAP 时另行生成 `LANQIN_EXTERNAL_IMAP_SECRET_KEY`。不要重复生成已有部署的密钥。管理员初始密码只用于首次建库，后续通过应用修改；已有数据库中的系统设置会覆盖部分环境配置，应同时在管理后台核对 SMTP、Maildir 和站点设置。
+使用 `openssl rand -hex 32` 生成通知/TOTP 加密主密钥，妥善保存并备份；启用外部 IMAP 时另行生成 `BLUE_MAIL_EXTERNAL_IMAP_SECRET_KEY`。不要重复生成已有部署的密钥。管理员初始密码只用于首次建库，后续通过应用修改；已有数据库中的系统设置会覆盖部分环境配置，应同时在管理后台核对 SMTP、Maildir 和站点设置。
 
-创建 `/etc/systemd/system/lanqin-api.service`：
+创建 `/etc/systemd/system/blue-mail-api.service`：
 
 ```ini
 [Unit]
-Description=LanQin Email API and SMTP submission
+Description=BlueMail Email API and SMTP submission
 Wants=network-online.target
 After=network-online.target
 
@@ -148,9 +148,9 @@ After=network-online.target
 User=vmail
 Group=vmail
 SupplementaryGroups=postfix
-WorkingDirectory=/opt/lanqin
-EnvironmentFile=/etc/lanqin/lanqin.env
-ExecStart=/usr/local/bin/lanqin-api
+WorkingDirectory=/opt/blue-mail
+EnvironmentFile=/etc/blue-mail/blue-mail.env
+ExecStart=/usr/local/bin/blue-mail-api
 Restart=on-failure
 RestartSec=5
 TimeoutStopSec=30
@@ -167,18 +167,18 @@ ReadWritePaths=/data /var/mail/vhosts
 WantedBy=multi-user.target
 ```
 
-API 只获准绑定低端口，不以 root 运行。8080 只监听回环，Nginx 只代理 `/api/` 和健康检查；`/auth-policy` 不对公网代理，因此本方案不设置 `LANQIN_AUTH_POLICY_SECRET`。代理层数 `1` 对应直接连接的 Nginx；增加其他代理时必须重新核对真实客户端 IP 的信任链。
+API 只获准绑定低端口，不以 root 运行。8080 只监听回环，Nginx 只代理 `/api/` 和健康检查；`/auth-policy` 不对公网代理，因此本方案不设置 `BLUE_MAIL_AUTH_POLICY_SECRET`。代理层数 `1` 对应直接连接的 Nginx；增加其他代理时必须重新核对真实客户端 IP 的信任链。
 
 ```bash
-chown root:root /etc/lanqin/lanqin.env
-chmod 0600 /etc/lanqin/lanqin.env
+chown root:root /etc/blue-mail/blue-mail.env
+chmod 0600 /etc/blue-mail/blue-mail.env
 systemctl daemon-reload
-systemctl enable --now lanqin-api
+systemctl enable --now blue-mail-api
 curl --fail --silent --show-error http://127.0.0.1:8080/readyz
-stat -c '%U %G %a %n' /data /data/lanqin.db /data/lanqin.db-wal /data/lanqin.db-shm
+stat -c '%U %G %a %n' /data /data/blue-mail.db /data/blue-mail.db-wal /data/blue-mail.db-shm
 ```
 
-只有 `/readyz` 返回 200 后继续配置邮件服务。数据库文件预期为 `vmail:postfix` 且没有 other 权限；WAL/SHM 可能在进程退出后消失。首次启动会自动迁移表、创建管理员域名、邮箱和 DKIM 材料。若 API 启动失败，用 `journalctl -u lanqin-api -n 100` 定位，不要清空数据库重新尝试。
+只有 `/readyz` 返回 200 后继续配置邮件服务。数据库文件预期为 `vmail:postfix` 且没有 other 权限；WAL/SHM 可能在进程退出后消失。首次启动会自动迁移表、创建管理员域名、邮箱和 DKIM 材料。若 API 启动失败，用 `journalctl -u blue-mail-api -n 100` 定位，不要清空数据库重新尝试。
 
 ## 6. Postfix：25 入站和本机投递
 
@@ -197,8 +197,8 @@ postconf -e 'mynetworks = 127.0.0.0/8 [::1]/128'
 postconf -e 'virtual_transport = lmtp:inet:127.0.0.1:24'
 postconf -e 'smtpd_milters = inet:127.0.0.1:11332'
 postconf -e 'non_smtpd_milters = inet:127.0.0.1:11332'
-postconf -e 'smtpd_tls_cert_file = /etc/lanqin/tls/fullchain.pem'
-postconf -e 'smtpd_tls_key_file = /etc/lanqin/tls/privkey.pem'
+postconf -e 'smtpd_tls_cert_file = /etc/blue-mail/tls/fullchain.pem'
+postconf -e 'smtpd_tls_key_file = /etc/blue-mail/tls/privkey.pem'
 postconf -e 'message_size_limit = 36700160'
 postfix check
 ```
@@ -211,21 +211,21 @@ postfix check
 
 ```bash
 install -o root -g root -m 0644 deploy/dovecot/dovecot.conf /etc/dovecot/dovecot.conf
-LANQIN_DB_DRIVER=sqlite sh deploy/dovecot/configure-db.sh
+BLUE_MAIL_DB_DRIVER=sqlite sh deploy/dovecot/configure-db.sh
 policy_nonce=$(openssl rand -hex 32)
-sed -i "s/__LANQIN_AUTH_POLICY_HASH_NONCE__/$policy_nonce/" /etc/dovecot/dovecot.conf
+sed -i "s/__BLUE_MAIL_AUTH_POLICY_HASH_NONCE__/$policy_nonce/" /etc/dovecot/dovecot.conf
 unset policy_nonce
 ```
 
-生成脚本将 SQL 配置写入 `/etc/dovecot/dovecot-sql.conf.ext`，保留 `0600` 和 root ownership。它读取同一 `/data/lanqin.db`，返回 UID/GID 5000 及数据库中的邮箱配额。认证策略调用 API 以检查停用用户和协议限制，不要删除该调用。
+生成脚本将 SQL 配置写入 `/etc/dovecot/dovecot-sql.conf.ext`，保留 `0600` 和 root ownership。它读取同一 `/data/blue-mail.db`，返回 UID/GID 5000 及数据库中的邮箱配额。认证策略调用 API 以检查停用用户和协议限制，不要删除该调用。
 
 编辑 `/etc/dovecot/dovecot.conf`，完成以下调整：
 
 ```text
 # 替换原有 ssl / ssl_cert / ssl_key 值。
 ssl = required
-ssl_cert = </etc/lanqin/tls/fullchain.pem
-ssl_key = </etc/lanqin/tls/privkey.pem
+ssl_cert = </etc/blue-mail/tls/fullchain.pem
+ssl_key = </etc/blue-mail/tls/privkey.pem
 disable_plaintext_auth = yes
 # 替换原有 /dev/stdout、/dev/stderr，使用宿主机日志。
 log_path = syslog
@@ -279,26 +279,26 @@ install -d -o _rspamd -g _rspamd -m 0750 /var/lib/rspamd/dkim
 install -o root -g root -m 0644 deploy/rspamd/local.d/dkim_signing.conf /etc/rspamd/local.d/dkim_signing.conf
 install -o root -g root -m 0644 deploy/rspamd/local.d/actions.conf /etc/rspamd/local.d/actions.conf
 install -o root -g root -m 0644 deploy/rspamd/local.d/worker-proxy.inc /etc/rspamd/local.d/worker-proxy.inc
-install -o root -g root -m 0755 deploy/rspamd/sync-dkim.sh /usr/local/bin/lanqin-rspamd-sync-dkim
+install -o root -g root -m 0755 deploy/rspamd/sync-dkim.sh /usr/local/bin/blue-mail-rspamd-sync-dkim
 ```
 
 Debian 12 软件包使用 `_rspamd`；先用 `id _rspamd` 确认。编辑 `/etc/rspamd/local.d/worker-proxy.inc`，将 `bind_socket` 改为 `"127.0.0.1:11332"`。创建 `/etc/rspamd/local.d/worker-normal.inc`，内容为 `bind_socket = "127.0.0.1:11333";`；创建 `/etc/rspamd/local.d/worker-controller.inc`，内容为 `bind_socket = "127.0.0.1:11334";`。这些端口不开放到公网。
 
 创建 `/etc/rspamd/local.d/sign_networks.map`，仅包含两行 `127.0.0.0/8` 和 `::1`，不要复用容器示例中宽泛的私网信任网段。现有 `actions.conf` 以垃圾邮件标记和 DKIM 签名为主，不直接拒收垃圾邮件；需要更严格策略时应独立测试后配置。
 
-创建 `/etc/systemd/system/lanqin-dkim-sync.service`：
+创建 `/etc/systemd/system/blue-mail-dkim-sync.service`：
 
 ```ini
 [Unit]
-Description=Export LanQin DKIM keys for Rspamd
-After=lanqin-api.service
+Description=Export BlueMail DKIM keys for Rspamd
+After=blue-mail-api.service
 
 [Service]
 Type=oneshot
 User=root
-Environment=LANQIN_DB_DRIVER=sqlite
-Environment=LANQIN_DB_PATH=/data/lanqin.db
-ExecStart=/usr/local/bin/lanqin-rspamd-sync-dkim --once
+Environment=BLUE_MAIL_DB_DRIVER=sqlite
+Environment=BLUE_MAIL_DB_PATH=/data/blue-mail.db
+ExecStart=/usr/local/bin/blue-mail-rspamd-sync-dkim --once
 UMask=0077
 NoNewPrivileges=true
 PrivateTmp=true
@@ -309,16 +309,16 @@ ReadWritePaths=/data /var/lib/rspamd/dkim
 
 导出程序需要读取 SQLite WAL，并把私钥属主改为 `_rspamd`，该独立任务以 root 执行，不向它注入 API 的密码或加密密钥。
 
-创建 `/etc/systemd/system/lanqin-dkim-sync.timer`：
+创建 `/etc/systemd/system/blue-mail-dkim-sync.timer`：
 
 ```ini
 [Unit]
-Description=Periodically export LanQin DKIM keys
+Description=Periodically export BlueMail DKIM keys
 
 [Timer]
 OnBootSec=30s
 OnUnitActiveSec=60s
-Unit=lanqin-dkim-sync.service
+Unit=blue-mail-dkim-sync.service
 
 [Install]
 WantedBy=timers.target
@@ -326,8 +326,8 @@ WantedBy=timers.target
 
 ```bash
 systemctl daemon-reload
-systemctl start lanqin-dkim-sync.service
-systemctl enable --now lanqin-dkim-sync.timer
+systemctl start blue-mail-dkim-sync.service
+systemctl enable --now blue-mail-dkim-sync.timer
 rspamadm configtest
 systemctl enable --now rspamd dovecot postfix
 ```
@@ -336,10 +336,10 @@ systemctl enable --now rspamd dovecot postfix
 
 ## 9. Nginx、HTTPS 和证书续期
 
-在专用新服务器将 `deploy/all-in-one/nginx.conf` 安装为 `/etc/nginx/sites-available/lanqin`，保留其 CSP、安全头、`/api/` 代理、健康检查和 SPA `try_files`。调整主 server：
+在专用新服务器将 `deploy/all-in-one/nginx.conf` 安装为 `/etc/nginx/sites-available/blue-mail`，保留其 CSP、安全头、`/api/` 代理、健康检查和 SPA `try_files`。调整主 server：
 
-- 将 `listen 80;` 替换为 `listen 443 ssl;`，`server_name` 替换为 `mail.example.com`，`root` 替换为 `/opt/lanqin/web`。
-- 添加 `ssl_certificate /etc/lanqin/tls/fullchain.pem;`、`ssl_certificate_key /etc/lanqin/tls/privkey.pem;`、`ssl_protocols TLSv1.2 TLSv1.3;`。
+- 将 `listen 80;` 替换为 `listen 443 ssl;`，`server_name` 替换为 `mail.example.com`，`root` 替换为 `/opt/blue-mail/web`。
+- 添加 `ssl_certificate /etc/blue-mail/tls/fullchain.pem;`、`ssl_certificate_key /etc/blue-mail/tls/privkey.pem;`、`ssl_protocols TLSv1.2 TLSv1.3;`。
 - 保留清空 `True-Client-IP` 的设置。直接面向公网的 Nginx 将 `X-Forwarded-For` 设置为 `$remote_addr`；`X-Real-IP` 仍为 `$remote_addr`，`X-Forwarded-Proto` 仍为 `$scheme`。
 - 在 `/api/` 内添加 `proxy_buffering off;` 和 `proxy_read_timeout 300s;`，支持邮件事件流和较慢请求。
 
@@ -361,7 +361,7 @@ server {
 
 ```bash
 install -d -o root -g root -m 0755 /var/www/letsencrypt
-ln -s /etc/nginx/sites-available/lanqin /etc/nginx/sites-enabled/lanqin
+ln -s /etc/nginx/sites-available/blue-mail /etc/nginx/sites-enabled/blue-mail
 # 仅在此专用新服务器禁用发行版默认站点。
 unlink /etc/nginx/sites-enabled/default
 nginx -t
@@ -379,16 +379,16 @@ certbot renew --dry-run
 
 Debian 的 Certbot 版本若不支持 `reconfigure`，使用 `certbot certonly --webroot -w /var/www/letsencrypt -d mail.example.com --cert-name mail.example.com --force-renewal` 完成一次更新并保存认证方式；避免反复强制签发触发 CA 限额。`dry-run` 不会默认执行 deploy hook，不能据此认定证书副本已更新。
 
-创建可执行的 `/etc/letsencrypt/renewal-hooks/deploy/lanqin.sh`（root owner、`0700`）：
+创建可执行的 `/etc/letsencrypt/renewal-hooks/deploy/blue-mail.sh`（root owner、`0700`）：
 
 ```bash
 #!/bin/sh
 set -eu
 [ "${RENEWED_LINEAGE:-}" = /etc/letsencrypt/live/mail.example.com ] || exit 0
-install -o root -g postfix -m 0644 "$RENEWED_LINEAGE/fullchain.pem" /etc/lanqin/tls/fullchain.pem.new
-install -o root -g postfix -m 0640 "$RENEWED_LINEAGE/privkey.pem" /etc/lanqin/tls/privkey.pem.new
-mv /etc/lanqin/tls/fullchain.pem.new /etc/lanqin/tls/fullchain.pem
-mv /etc/lanqin/tls/privkey.pem.new /etc/lanqin/tls/privkey.pem
+install -o root -g postfix -m 0644 "$RENEWED_LINEAGE/fullchain.pem" /etc/blue-mail/tls/fullchain.pem.new
+install -o root -g postfix -m 0640 "$RENEWED_LINEAGE/privkey.pem" /etc/blue-mail/tls/privkey.pem.new
+mv /etc/blue-mail/tls/fullchain.pem.new /etc/blue-mail/tls/fullchain.pem
+mv /etc/blue-mail/tls/privkey.pem.new /etc/blue-mail/tls/privkey.pem
 nginx -t
 systemctl reload nginx
 systemctl reload postfix
@@ -399,7 +399,7 @@ API 在新 TLS 握手时重新读取证书，无需为了证书续期重启。�
 
 ```bash
 RENEWED_LINEAGE=/etc/letsencrypt/live/mail.example.com \
-  /etc/letsencrypt/renewal-hooks/deploy/lanqin.sh
+  /etc/letsencrypt/renewal-hooks/deploy/blue-mail.sh
 systemctl enable --now certbot.timer
 ```
 
@@ -414,13 +414,13 @@ systemctl enable --now certbot.timer
 | IP 的 PTR | `mail.example.com`，由服务器供应商设置，并能正向解析回该 IP |
 | `example.com TXT` SPF | 仅本机发信时可使用 `v=spf1 mx -all`；已有发信服务需合并为一个 SPF 记录 |
 | `mail.example.com TXT` HELO SPF | 按后台建议填写实际 IPv4/IPv6，不能保留示例 IP |
-| `lanqin._domainkey.example.com TXT` | 后台生成的 DKIM 公钥，不能发布私钥 |
+| `blue-mail._domainkey.example.com TXT` | 后台生成的 DKIM 公钥，不能发布私钥 |
 | `_dmarc.example.com TXT` | 先监控并确认 SPF/DKIM 对齐，再逐步收紧到 quarantine/reject |
 
 检查服务及监听范围：
 
 ```bash
-systemctl --no-pager --full status lanqin-api postfix dovecot rspamd lanqin-dkim-sync.timer
+systemctl --no-pager --full status blue-mail-api postfix dovecot rspamd blue-mail-dkim-sync.timer
 curl --fail --silent --show-error https://mail.example.com/readyz
 ss -lntp
 postconf -n
@@ -451,19 +451,19 @@ RCPT 必须被拒绝（例如 Relay access denied）；不能在同服务器或�
 5. 在 Webmail 和 IMAP 分别标记已读、移动、删除，并检查另一端同步；确认 vmail 可以读取两端创建的 Maildir 文件。
 6. 重启主机后重复健康、监听、收发和 DKIM 检查，并验证 ACME 续期 hook。
 
-常用排查命令为 `journalctl -u lanqin-api -u dovecot -u rspamd -u lanqin-dkim-sync -n 100`、`journalctl --since '10 minutes ago' | grep postfix` 和 `postqueue -p`。根据主机日志配置，Postfix/Dovecot 也可能写入 `/var/log/mail.log`；不要把真实邮件、账号密码、DSN、密钥或完整数据库查询结果复制到公开 Issue。
+常用排查命令为 `journalctl -u blue-mail-api -u dovecot -u rspamd -u blue-mail-dkim-sync -n 100`、`journalctl --since '10 minutes ago' | grep postfix` 和 `postqueue -p`。根据主机日志配置，Postfix/Dovecot 也可能写入 `/var/log/mail.log`；不要把真实邮件、账号密码、DSN、密钥或完整数据库查询结果复制到公开 Issue。
 
 ## 11. 备份、升级与回滚
 
-备份必须同时包括 `/data`（数据库及附件）、`/var/mail/vhosts`、`/var/lib/rspamd/dkim`、`/etc/lanqin`（加密主密钥和 TLS 副本）、ACME 配置、邮件/Nginx/systemd 配置以及 Postfix 未投递队列 `/var/spool/postfix`。备份含私密数据，限制访问并加密异地保存；制定保留策略并演练恢复。
+备份必须同时包括 `/data`（数据库及附件）、`/var/mail/vhosts`、`/var/lib/rspamd/dkim`、`/etc/blue-mail`（加密主密钥和 TLS 副本）、ACME 配置、邮件/Nginx/systemd 配置以及 Postfix 未投递队列 `/var/spool/postfix`。备份含私密数据，限制访问并加密异地保存；制定保留策略并演练恢复。
 
 为了得到数据库、附件和 Maildir 一致的快照，在维护窗口先停止接受新请求和投递，再停 API、Dovecot、Rspamd 及 DKIM timer；可从以下顺序开始安排：
 
 ```bash
-systemctl stop nginx postfix lanqin-dkim-sync.timer lanqin-dkim-sync.service
-systemctl stop lanqin-api dovecot rspamd
+systemctl stop nginx postfix blue-mail-dkim-sync.timer blue-mail-dkim-sync.service
+systemctl stop blue-mail-api dovecot rspamd
 ```
 
-确认服务已退出后再做文件系统快照/备份，包括可能尚存的 SQLite WAL/SHM；不能在运行中只复制 `lanqin.db`。不停机的数据库备份需使用 SQLite backup API，并另行协调附件/Maildir 快照。恢复或维护完成后先启动 API，等待 `/readyz`，导出 DKIM，再启动 Rspamd、Dovecot、Postfix、Nginx 和 timer。
+确认服务已退出后再做文件系统快照/备份，包括可能尚存的 SQLite WAL/SHM；不能在运行中只复制 `blue-mail.db`。不停机的数据库备份需使用 SQLite backup API，并另行协调附件/Maildir 快照。恢复或维护完成后先启动 API，等待 `/readyz`，导出 DKIM，再启动 Rspamd、Dovecot、Postfix、Nginx 和 timer。
 
 升级前记录旧提交并备份完整状态，在隔离环境构建和验证新版本；维护窗口安装同版本 API/Web/邮件配置，不运行容器 entrypoint，也不在宿主机运行 `supervisord`。API 启动会自动迁移数据库，**不能假设换回旧二进制即可回滚 schema**。需要退回时恢复配套数据库、Maildir、附件、密钥和配置的快照；明确快照后的新邮件与排队邮件如何保留/重放，避免丢信或重复发送。上线前确认回滚窗口和数据保留方案。

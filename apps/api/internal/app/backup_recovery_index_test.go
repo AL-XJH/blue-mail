@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"lanqin-email-api/internal/backup/storage"
+	"blue-mail-api/internal/backup/storage"
 )
 
 func TestBackupWorkerKeepsCipherReceiptWhenRecoveryIndexFails(t *testing.T) {
@@ -51,7 +51,7 @@ func TestBackupWorkerKeepsCipherReceiptWhenRecoveryIndexFails(t *testing.T) {
 			t.Fatal("index upload lost per-destination credentials", err)
 		}
 		now := time.Now().UTC()
-		return storage.Report{SHA256: sha, Bytes: entry.Bytes, Destinations: []storage.Result{{DestinationID: records[0].Config.ID, State: "succeeded", ObjectKey: records[0].Config.S3.Prefix + "/lanqin-0123456789abcdef0123456789abcdef.age", CompletedAt: &now, RecoveryIndexState: "failed", RecoveryIndexErrorCode: "recovery_index_publish_failed"}}}, errors.Join(storage.ErrPartialFailure, storage.ErrRecoveryIndexFailure)
+		return storage.Report{SHA256: sha, Bytes: entry.Bytes, Destinations: []storage.Result{{DestinationID: records[0].Config.ID, State: "succeeded", ObjectKey: records[0].Config.S3.Prefix + "/blue-mail-0123456789abcdef0123456789abcdef.age", CompletedAt: &now, RecoveryIndexState: "failed", RecoveryIndexErrorCode: "recovery_index_publish_failed"}}}, errors.Join(storage.ErrPartialFailure, storage.ErrRecoveryIndexFailure)
 	}
 	a.backupVerifyRemote = func(context.Context, storage.Destination, string, string, int64, storage.Credentials) error {
 		t.Fatal("unindexed new backup triggered old-backup deletion/readback")

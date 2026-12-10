@@ -2,7 +2,7 @@ export const SIDEBAR_MIN_WIDTH = 231
 export const SIDEBAR_MAX_WIDTH = 367
 const SIDEBAR_DEFAULT_WIDTH = 255
 
-const STORAGE_KEY = "lanqin:sidebar-width"
+const STORAGE_KEY = "blue-mail:sidebar-width"
 
 export function getSidebarWidth(): number {
   try {

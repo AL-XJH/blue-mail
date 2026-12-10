@@ -83,7 +83,7 @@ func (w *webdavUploader) rotateTransfer(ctx context.Context, state *Checkpoint, 
 	if _, err := rand.Read(nonce[:]); err != nil {
 		return &uploadError{code: "random_source_failed"}
 	}
-	state.Name, state.ObjectKey = "lanqin-"+hex.EncodeToString(nonce[:])+".age", ""
+	state.Name, state.ObjectKey = "blue-mail-"+hex.EncodeToString(nonce[:])+".age", ""
 	if err := saveTransfer(ctx, store, w.destination.ID, *state); err != nil {
 		return err
 	}

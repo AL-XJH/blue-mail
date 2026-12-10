@@ -11,9 +11,9 @@ import (
 	"strings"
 	"testing"
 
-	"lanqin-email-api/internal/app"
-	"lanqin-email-api/internal/backup"
-	"lanqin-email-api/internal/backup/install"
+	"blue-mail-api/internal/app"
+	"blue-mail-api/internal/backup"
+	"blue-mail-api/internal/backup/install"
 )
 
 func nativeInstallArguments() []string {
@@ -177,7 +177,7 @@ func TestNativeMaintenanceWebHandoffValidationAndBinding(t *testing.T) {
 	}
 	t.Setenv("NATIVE_SYNTHETIC_NEW_DSN", "synthetic-new-private-dsn")
 	t.Setenv("NATIVE_SYNTHETIC_STATE_DSN", "synthetic-state-private-dsn")
-	t.Setenv("LANQIN_BACKUP_SECRET_KEY", "synthetic-master-key")
+	t.Setenv("BLUE_MAIL_BACKUP_SECRET_KEY", "synthetic-master-key")
 	for _, scenario := range []string{"valid", "resolve-failed", "same-dsn", "missing-state"} {
 		t.Run(scenario, func(t *testing.T) {
 			if scenario == "same-dsn" {
@@ -229,7 +229,7 @@ func TestNativeMaintenanceMappedWebRootPassesExplicitAuthority(t *testing.T) {
 	args = append(args, "--web-job=bkj_0123456789abcdef0123456789abcdef", "--web-state-dsn-env=NATIVE_SYNTHETIC_STATE_DSN", "--web-restore-root=/host/private-recovery", "--web-recorded-root=/backups/restore")
 	t.Setenv("NATIVE_SYNTHETIC_NEW_DSN", "synthetic-new-private-dsn")
 	t.Setenv("NATIVE_SYNTHETIC_STATE_DSN", "synthetic-state-private-dsn")
-	t.Setenv("LANQIN_BACKUP_SECRET_KEY", "synthetic-mapped-master")
+	t.Setenv("BLUE_MAIL_BACKUP_SECRET_KEY", "synthetic-mapped-master")
 	for _, scenario := range []string{"valid", "resolve-failed", "mapped-resolver-missing"} {
 		t.Run(scenario, func(t *testing.T) {
 			resolved, prepared := false, false

@@ -1,1 +1,1 @@
-export const DEFAULT_SITE_TITLE = "LanQin Email"
+export const DEFAULT_SITE_TITLE = "BlueMail Email"

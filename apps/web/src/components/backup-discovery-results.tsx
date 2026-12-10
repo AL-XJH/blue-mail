@@ -39,7 +39,7 @@ export function BackupDiscoveryResults({
   if (!ready) return null
 
   return (
-    <section className="min-w-0 space-y-4" data-lanqin-i18n-ignore>
+    <section className="min-w-0 space-y-4" data-blue-mail-i18n-ignore>
       <h4 className="text-sm font-medium">
         {uiText("已认证云端索引 {0} 份", [source.discovery?.count || 0])}
       </h4>

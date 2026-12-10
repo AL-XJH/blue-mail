@@ -19,7 +19,7 @@ func insertSearchProbeMessage(t *testing.T, a *App, mailboxID, folderID, message
 		MessageID:  messageID,
 		Subject:    subject,
 		From:       "sender@example.test",
-		To:         []string{"admin@lanqin.local"},
+		To:         []string{"admin@blue-mail.local"},
 		CC:         cc,
 		SentAt:     now,
 		ReceivedAt: now,
@@ -49,7 +49,7 @@ func TestAdminSearchMatchesShortCCAndAttachmentName(t *testing.T) {
 	server := httptest.NewServer(a.Router())
 	defer server.Close()
 	client := &testClient{t: t, server: server}
-	if code := client.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
+	if code := client.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
 		t.Fatalf("login=%d", code)
 	}
 	_, mailbox := defaultAdminUserAndMailbox(t, a)
@@ -80,7 +80,7 @@ func TestOpenAPISearchMatchesEnvelopeRecipientAndAttachmentName(t *testing.T) {
 	server := httptest.NewServer(a.Router())
 	defer server.Close()
 	client := &testClient{t: t, server: server}
-	if code := client.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
+	if code := client.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
 		t.Fatalf("login=%d", code)
 	}
 	_, mailbox := defaultAdminUserAndMailbox(t, a)
@@ -149,7 +149,7 @@ func TestMessageSearchRejectsNULByte(t *testing.T) {
 	server := httptest.NewServer(a.Router())
 	defer server.Close()
 	client := &testClient{t: t, server: server}
-	if code := client.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
+	if code := client.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
 		t.Fatalf("login=%d", code)
 	}
 	_, mailbox := defaultAdminUserAndMailbox(t, a)

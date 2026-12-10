@@ -2,8 +2,8 @@ import * as React from "react"
 
 export type DisplayMode = "detailed" | "compact"
 
-const DISPLAY_MODE_KEY = "lanqin:display-mode"
-const DISPLAY_MODE_EVENT = "lanqin:display-mode"
+const DISPLAY_MODE_KEY = "blue-mail:display-mode"
+const DISPLAY_MODE_EVENT = "blue-mail:display-mode"
 
 function getInitialDisplayMode(): DisplayMode {
   if (typeof window === "undefined") return "detailed"

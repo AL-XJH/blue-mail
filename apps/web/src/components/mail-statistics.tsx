@@ -51,7 +51,7 @@ export function MailStatistics({
     )
   }
   return (
-    <div className="space-y-4" data-lanqin-i18n-ignore>
+    <div className="space-y-4" data-blue-mail-i18n-ignore>
       <div className="grid gap-4 xl:grid-cols-3" data-stats-split>
         <Card className="xl:col-span-2">
           <CardHeader className="flex-row flex-wrap items-center justify-between gap-3 space-y-0">

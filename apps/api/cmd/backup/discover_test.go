@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"lanqin-email-api/internal/backup/storage"
+	"blue-mail-api/internal/backup/storage"
 )
 
 const discoveryTestKeyEnv = "BACKUP_SYNTHETIC_DISCOVERY_KEY"
@@ -299,7 +299,7 @@ func TestIndexedFetchRejectsInvalidBundlesBeforeDownload(t *testing.T) {
 			case "wrong-object":
 				for i := 0; i < len(args)-1; i++ {
 					if args[i] == "--object-key" {
-						args[i+1] = "lanqin-" + strings.Repeat("b", 32) + ".age"
+						args[i+1] = "blue-mail-" + strings.Repeat("b", 32) + ".age"
 					}
 				}
 			case "mixed-expected-hash":

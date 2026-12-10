@@ -45,7 +45,7 @@ func insertCrashFixtureMessage(t *testing.T, a *App, mailboxID, folderID, messag
 		MessageID:  messageID,
 		Subject:    "crash window",
 		From:       "sender@example.test",
-		To:         []string{"admin@lanqin.local"},
+		To:         []string{"admin@blue-mail.local"},
 		SentAt:     now,
 		ReceivedAt: now,
 		BodyText:   "hello",
@@ -161,7 +161,7 @@ func TestMaildirSyncIgnoresHalfWrittenTmpFiles(t *testing.T) {
 		t.Fatalf("mkdir tmp: %v", err)
 	}
 	half := filepath.Join(tmpDir, fmt.Sprintf("%d.%s.half", time.Now().UnixNano(), newID("mail")))
-	body := "From: sender@example.test\r\nTo: admin@lanqin.local\r\nSubject: half\r\n\r\nhalf written"
+	body := "From: sender@example.test\r\nTo: admin@blue-mail.local\r\nSubject: half\r\n\r\nhalf written"
 	if err := os.WriteFile(half, []byte(body), 0o600); err != nil {
 		t.Fatalf("write tmp file: %v", err)
 	}

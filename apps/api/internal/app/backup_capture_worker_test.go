@@ -14,10 +14,10 @@ import (
 	"testing"
 	"time"
 
+	"blue-mail-api/internal/backup"
+	"blue-mail-api/internal/backup/catalog"
+	"blue-mail-api/internal/backup/storage"
 	"filippo.io/age"
-	"lanqin-email-api/internal/backup"
-	"lanqin-email-api/internal/backup/catalog"
-	"lanqin-email-api/internal/backup/storage"
 )
 
 func TestBackupCaptureWorkerRealArchiveUploadAndRecoveryRuntimeIsolation(t *testing.T) {
@@ -91,7 +91,7 @@ func TestBackupCaptureWorkerRealArchiveUploadAndRecoveryRuntimeIsolation(t *test
 	if _, err := backup.RestorePassword(t.Context(), bytes.NewReader(encrypted), out, backupTestEncryption(t, a).Password, entry.SHA256, backup.DefaultLimits()); err != nil {
 		t.Fatal(err)
 	}
-	frozen, err := openFrozenBackupDB(filepath.Join(out, "snapshot", "data", "lanqin.db"))
+	frozen, err := openFrozenBackupDB(filepath.Join(out, "snapshot", "data", "blue-mail.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

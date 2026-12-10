@@ -11,7 +11,7 @@
 
 ## 未完成与环境限制
 
-- TestExternalDatabaseContract 已执行，但 PostgreSQL/MySQL 子测试均因未配置 LANQIN_TEST_POSTGRES_DSN / LANQIN_TEST_MYSQL_DSN 跳过，不算跨数据库通过。测试中已接入统一收件的外键、幂等任务和真实数据库投递契约，供隔离服务环境运行。
+- TestExternalDatabaseContract 已执行，但 PostgreSQL/MySQL 子测试均因未配置 BLUE_MAIL_TEST_POSTGRES_DSN / BLUE_MAIL_TEST_MYSQL_DSN 跳过，不算跨数据库通过。测试中已接入统一收件的外键、幂等任务和真实数据库投递契约，供隔离服务环境运行。
 - 本机没有 Docker、Postfix/Dovecot、PostgreSQL/MySQL 客户端与隔离实例，因此未完成真实 SMTP/IMAP 数量、Postfix 失败/重试/隐私验证及 Compose 数据库组合检查。未部署或开启生产规则；未覆盖 deploy/.env。生产验收清单和回滚步骤见 DOMAIN_COLLECTION.md。
 - 全局 gofmt -l . 仍列出下列未修改文件；没有为消除检查输出而格式化无关代码。
 

@@ -1,7 +1,7 @@
 package install
 
 import (
-	"lanqin-email-api/internal/backup"
+	"blue-mail-api/internal/backup"
 )
 
 // Test-only helpers kept out of the production binary.

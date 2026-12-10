@@ -67,7 +67,7 @@ func TestOnlineSnapshotRoundTripKeepsUnindexedMailQuarantined(t *testing.T) {
 	if err != nil || !bytes.Contains(ready, []byte("no automatic promotion")) {
 		t.Fatal("READY misrepresented online staging as activation", err)
 	}
-	db, err := sql.Open("sqlite", filepath.Join(destination, "snapshot", "data", "lanqin.db"))
+	db, err := sql.Open("sqlite", filepath.Join(destination, "snapshot", "data", "blue-mail.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -144,7 +144,7 @@ func purportedOnlineArchive(t *testing.T, source string, key *age.X25519Identity
 		name string
 		data []byte
 	}{{manifestName, manifest}}
-	for _, name := range []string{"data/lanqin.db", "mail/synthetic.eml", "dkim/synthetic.txt"} {
+	for _, name := range []string{"data/blue-mail.db", "mail/synthetic.eml", "dkim/synthetic.txt"} {
 		data, err := os.ReadFile(filepath.Join(source, filepath.FromSlash(name)))
 		if err != nil {
 			t.Fatal(err)

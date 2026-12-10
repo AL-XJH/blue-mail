@@ -12,7 +12,7 @@ func TestAdminSensitiveActionsRequireCurrentPassword(t *testing.T) {
 	a := newTestApp(t)
 	ts := httptest.NewServer(a.Router())
 	defer ts.Close()
-	admin := loginAs(t, ts, "admin@lanqin.local", "ChangeMe123!")
+	admin := loginAs(t, ts, "admin@blue-mail.local", "ChangeMe123!")
 
 	// 无 currentPassword 的原始客户端（不经过测试辅助自动注入）。
 	raw := &testClient{t: t, server: ts, cookie: admin.cookie}

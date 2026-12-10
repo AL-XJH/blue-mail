@@ -35,7 +35,7 @@ type resumeChildConfig struct {
 // Invoked in separate OS processes by the parent test. The TLS route injection
 // exists ONLY in tests; production has no private-IP or certificate bypass flag.
 func TestResumeProcessHelper(t *testing.T) {
-	path := os.Getenv("LANQIN_SYNTHETIC_RESUME_HELPER")
+	path := os.Getenv("BLUE_MAIL_SYNTHETIC_RESUME_HELPER")
 	if path == "" {
 		t.Skip("subprocess helper")
 	}
@@ -132,7 +132,7 @@ func (s *processProtocolServer) block(r *http.Request) bool {
 
 func (s *processProtocolServer) metadata() map[string]any {
 	digest := md5.Sum(s.data)
-	return map[string]any{"id": s.fileID, "size": strconv.Itoa(len(s.data)), "md5Checksum": hex.EncodeToString(digest[:]), "parents": []string{"folder_resume"}, "appProperties": map[string]string{"lanqinDestination": "resume", "lanqinSHA256": s.hash, "lanqinTransfer": s.name}}
+	return map[string]any{"id": s.fileID, "size": strconv.Itoa(len(s.data)), "md5Checksum": hex.EncodeToString(digest[:]), "parents": []string{"folder_resume"}, "appProperties": map[string]string{"blueMailDestination": "resume", "blueMailSHA256": s.hash, "blueMailTransfer": s.name}}
 }
 
 func (s *processProtocolServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -242,7 +242,7 @@ func (s *processProtocolServer) drive(w http.ResponseWriter, r *http.Request) {
 			Parents       []string
 			AppProperties map[string]string
 		}
-		if json.NewDecoder(r.Body).Decode(&metadata) != nil || metadata.ID != s.fileID || len(metadata.Parents) != 1 || metadata.Parents[0] != "folder_resume" || metadata.AppProperties["lanqinSHA256"] != s.hash || metadata.AppProperties["lanqinTransfer"] != metadata.Name {
+		if json.NewDecoder(r.Body).Decode(&metadata) != nil || metadata.ID != s.fileID || len(metadata.Parents) != 1 || metadata.Parents[0] != "folder_resume" || metadata.AppProperties["blueMailSHA256"] != s.hash || metadata.AppProperties["blueMailTransfer"] != metadata.Name {
 			s.t.Error("invalid preallocated Drive session metadata")
 		}
 		s.creates++
@@ -304,7 +304,7 @@ func (s *processProtocolServer) s3(w http.ResponseWriter, r *http.Request) {
 		s.creates++
 		s.name = strings.TrimPrefix(r.URL.Path, "/backup-bucket/resume/")
 		s.uploadID = "synthetic-sensitive-s3-session"
-		if r.Header.Get("X-Amz-Meta-Lanqin-Sha256") != s.hash || r.Header.Get("X-Amz-Meta-Lanqin-Transfer") != s.name {
+		if r.Header.Get("X-Amz-Meta-Bluemail-Sha256") != s.hash || r.Header.Get("X-Amz-Meta-Bluemail-Transfer") != s.name {
 			s.t.Error("S3 session metadata not bound to receipt")
 		}
 		fmt.Fprintf(w, "<InitiateMultipartUploadResult><Bucket>backup-bucket</Bucket><Key>resume/%s</Key><UploadId>%s</UploadId></InitiateMultipartUploadResult>", s.name, s.uploadID)
@@ -321,9 +321,9 @@ func (s *processProtocolServer) s3(w http.ResponseWriter, r *http.Request) {
 			io.WriteString(w, "<Error><Code>NoSuchKey</Code></Error>")
 			return
 		}
-		w.Header().Set("X-Amz-Meta-Lanqin-Sha256", s.hash)
-		w.Header().Set("X-Amz-Meta-Lanqin-Destination", "resume")
-		w.Header().Set("X-Amz-Meta-Lanqin-Transfer", s.name)
+		w.Header().Set("X-Amz-Meta-Bluemail-Sha256", s.hash)
+		w.Header().Set("X-Amz-Meta-Bluemail-Destination", "resume")
+		w.Header().Set("X-Amz-Meta-Bluemail-Transfer", s.name)
 		// A reverse proxy may stream GetObject without Content-Length. Actual
 		// bounded readback/hash, rather than that optional header, proves size.
 		w.WriteHeader(http.StatusOK)
@@ -441,7 +441,7 @@ func TestResumableUploadsSurviveActualProcessDeath(t *testing.T) {
 				ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 				defer cancel()
 				child := exec.CommandContext(ctx, executable, "-test.run=^TestResumeProcessHelper$", "-test.count=1")
-				child.Env = append(os.Environ(), "LANQIN_SYNTHETIC_RESUME_HELPER="+cfgPath)
+				child.Env = append(os.Environ(), "BLUE_MAIL_SYNTHETIC_RESUME_HELPER="+cfgPath)
 				var output bytes.Buffer
 				child.Stdout = &output
 				child.Stderr = &output
@@ -469,7 +469,7 @@ func TestResumableUploadsSurviveActualProcessDeath(t *testing.T) {
 				}
 				protocol.releaseOnce.Do(func() { close(protocol.release) })
 				resumed := exec.CommandContext(ctx, executable, "-test.run=^TestResumeProcessHelper$", "-test.count=1")
-				resumed.Env = append(os.Environ(), "LANQIN_SYNTHETIC_RESUME_HELPER="+cfgPath)
+				resumed.Env = append(os.Environ(), "BLUE_MAIL_SYNTHETIC_RESUME_HELPER="+cfgPath)
 				if output, err := resumed.CombinedOutput(); err != nil {
 					t.Fatal("new process could not resume upload", err, string(output))
 				}

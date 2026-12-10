@@ -9,7 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"lanqin-email-api/internal/backup"
+	"blue-mail-api/internal/backup"
 )
 
 // ResolveWebRestore reads one authenticated completed Web task without App.New,

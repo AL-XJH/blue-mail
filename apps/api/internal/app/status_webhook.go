@@ -60,7 +60,7 @@ func (a *App) statusWebhookWorker(ctx context.Context) {
 		if strings.TrimSpace(a.config().StatusWebhookURL) != "" && a.log != nil {
 			// 启动时就把「配了 URL 却没配 secret」显式暴露出来，避免运维以为
 			// 投递已经生效，实际却在静默堆积或失败。
-			a.log.Warn("status webhook worker not started: LANQIN_STATUS_WEBHOOK_SECRET is required")
+			a.log.Warn("status webhook worker not started: BLUE_MAIL_STATUS_WEBHOOK_SECRET is required")
 		}
 		return
 	}
@@ -192,10 +192,10 @@ func (a *App) deliverStatusWebhook(ctx context.Context, eventID string, payload 
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", "LanQin-Email-Webhook/1.0")
-	req.Header.Set("X-LanQin-Webhook-Id", eventID)
-	req.Header.Set("X-LanQin-Timestamp", timestamp)
-	req.Header.Set("X-LanQin-Signature", "sha256="+hex.EncodeToString(mac.Sum(nil)))
+	req.Header.Set("User-Agent", "BlueMail-Webhook/1.0")
+	req.Header.Set("X-BlueMail-Webhook-Id", eventID)
+	req.Header.Set("X-BlueMail-Timestamp", timestamp)
+	req.Header.Set("X-BlueMail-Signature", "sha256="+hex.EncodeToString(mac.Sum(nil)))
 	resp, err := a.statusWebhookHTTPClient().Do(req)
 	if err != nil {
 		return err
@@ -237,7 +237,7 @@ func (a *App) statusWebhookHTTPClient() *http.Client {
 
 func (a *App) validatedStatusWebhookURL(ctx context.Context) (*url.URL, error) {
 	if strings.TrimSpace(a.config().StatusWebhookSecret) == "" {
-		return nil, errors.New("LANQIN_STATUS_WEBHOOK_SECRET is required")
+		return nil, errors.New("BLUE_MAIL_STATUS_WEBHOOK_SECRET is required")
 	}
 	target, err := url.Parse(strings.TrimSpace(a.config().StatusWebhookURL))
 	if err != nil || target.Hostname() == "" || target.User != nil || target.Fragment != "" {

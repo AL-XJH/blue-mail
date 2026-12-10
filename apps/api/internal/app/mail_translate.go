@@ -552,7 +552,7 @@ func myMemoryTranslate(ctx context.Context, text, target string) (string, error)
 	params := url.Values{}
 	params.Set("q", text)
 	params.Set("langpair", "autodetect|"+myMemoryLang(target))
-	params.Set("de", "lanqin@localhost")
+	params.Set("de", "blue-mail@localhost")
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, myMemoryEndpoint+"?"+params.Encode(), nil)
 	if err != nil {
 		return "", err

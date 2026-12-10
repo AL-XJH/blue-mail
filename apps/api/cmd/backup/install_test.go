@@ -10,8 +10,8 @@ import (
 	"strings"
 	"testing"
 
-	"lanqin-email-api/internal/backup"
-	"lanqin-email-api/internal/backup/install"
+	"blue-mail-api/internal/backup"
+	"blue-mail-api/internal/backup/install"
 )
 
 func validInstallArgs() []string {
@@ -60,9 +60,9 @@ func TestInstallCLIExplicitSQLiteGroupReadReachesOnlyAccessAwareInstaller(t *tes
 }
 
 func TestInstallCLIWebHandoffBindsReceiptAndRejectsMixedInputs(t *testing.T) {
-	t.Setenv("LANQIN_BACKUP_SECRET_KEY", "synthetic-master-from-environment")
+	t.Setenv("BLUE_MAIL_BACKUP_SECRET_KEY", "synthetic-master-from-environment")
 	args := append([]string{}, validInstallArgs()[2:]...)
-	args = append(args, "--web-job=bkj_0123456789abcdef0123456789abcdef", "--web-state-db=/original/lanqin.db", "--web-restore-root=/private/recovery")
+	args = append(args, "--web-job=bkj_0123456789abcdef0123456789abcdef", "--web-state-db=/original/blue-mail.db", "--web-restore-root=/private/recovery")
 	for _, values := range [][]string{
 		append(append([]string{}, args...), "--staged=other"),
 		append(append([]string{}, args...), "--expected-report-sha256="+strings.Repeat("a", 64)),
@@ -79,7 +79,7 @@ func TestInstallCLIWebHandoffBindsReceiptAndRejectsMixedInputs(t *testing.T) {
 		preflight: func() error { steps = append(steps, "preflight"); return nil },
 		resolve: func(_ context.Context, database, root, master, id string) (string, string, error) {
 			steps = append(steps, "resolve")
-			if database != "/original/lanqin.db" || root != "/private/recovery" || master != "synthetic-master-from-environment" || id != "bkj_0123456789abcdef0123456789abcdef" {
+			if database != "/original/blue-mail.db" || root != "/private/recovery" || master != "synthetic-master-from-environment" || id != "bkj_0123456789abcdef0123456789abcdef" {
 				t.Fatal("handoff configuration changed")
 			}
 			return "verified-container", strings.Repeat("a", 64), nil
@@ -105,9 +105,9 @@ func TestInstallCLIWebHandoffBindsReceiptAndRejectsMixedInputs(t *testing.T) {
 }
 
 func TestInstallCLIMappedWebRootPassesSeparateNamespacesAndKeepsFailuresPrivate(t *testing.T) {
-	t.Setenv("LANQIN_BACKUP_SECRET_KEY", "synthetic-mapped-master")
+	t.Setenv("BLUE_MAIL_BACKUP_SECRET_KEY", "synthetic-mapped-master")
 	args := append([]string{}, validInstallArgs()[2:]...)
-	args = append(args, "--web-job=bkj_0123456789abcdef0123456789abcdef", "--web-state-db=/original/lanqin.db", "--web-restore-root=/host/private-recovery", "--web-recorded-root=/backups/restore")
+	args = append(args, "--web-job=bkj_0123456789abcdef0123456789abcdef", "--web-state-db=/original/blue-mail.db", "--web-restore-root=/host/private-recovery", "--web-recorded-root=/backups/restore")
 	for _, scenario := range []string{"valid", "resolve-failed", "mapped-resolver-missing"} {
 		t.Run(scenario, func(t *testing.T) {
 			resolved, prepared := false, false
@@ -119,7 +119,7 @@ func TestInstallCLIMappedWebRootPassesSeparateNamespacesAndKeepsFailuresPrivate(
 				},
 				resolveMapped: func(_ context.Context, database, root, recorded, master, job string) (string, string, error) {
 					resolved = true
-					if database != "/original/lanqin.db" || root != "/host/private-recovery" || recorded != "/backups/restore" || master != "synthetic-mapped-master" || job != "bkj_0123456789abcdef0123456789abcdef" {
+					if database != "/original/blue-mail.db" || root != "/host/private-recovery" || recorded != "/backups/restore" || master != "synthetic-mapped-master" || job != "bkj_0123456789abcdef0123456789abcdef" {
 						t.Fatal("mapped namespace authority changed")
 					}
 					if scenario == "resolve-failed" {
@@ -150,7 +150,7 @@ func TestInstallCLIMappedWebRootPassesSeparateNamespacesAndKeepsFailuresPrivate(
 				t.Fatal("wrong mapped CLI outcome", scenario, err)
 			}
 			if err != nil {
-				for _, private := range []string{"synthetic-mapped-master", "/host/private-recovery", "/backups/restore", "/original/lanqin.db"} {
+				for _, private := range []string{"synthetic-mapped-master", "/host/private-recovery", "/backups/restore", "/original/blue-mail.db"} {
 					if strings.Contains(err.Error(), private) || strings.Contains(out.String(), private) {
 						t.Fatal("mapped CLI failure leaked configuration")
 					}

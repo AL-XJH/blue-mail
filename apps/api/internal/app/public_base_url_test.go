@@ -13,7 +13,7 @@ func TestSettingsNormalizesPublicBaseURL(t *testing.T) {
 	ts := httptest.NewServer(a.Router())
 	defer ts.Close()
 	admin := &testClient{t: t, server: ts}
-	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
+	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
 		t.Fatalf("login=%d", code)
 	}
 	if code := admin.do("POST", "/api/admin/settings", map[string]string{"publicBaseUrl": "https://mail.example.test/"}, nil); code != http.StatusOK {
@@ -45,7 +45,7 @@ func TestClearingPublicBaseURLKeepsExistingOrigin(t *testing.T) {
 	ts := httptest.NewServer(a.Router())
 	defer ts.Close()
 	admin := &testClient{t: t, server: ts}
-	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
+	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
 		t.Fatalf("login=%d", code)
 	}
 	if code := admin.do("POST", "/api/admin/settings", map[string]string{"publicBaseUrl": "  "}, nil); code != http.StatusOK {
@@ -134,7 +134,7 @@ func TestSettingsNormalizesDefaultPortInPublicBaseURL(t *testing.T) {
 	ts := httptest.NewServer(a.Router())
 	defer ts.Close()
 	admin := &testClient{t: t, server: ts}
-	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
+	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
 		t.Fatalf("login=%d", code)
 	}
 	if code := admin.do("POST", "/api/admin/settings", map[string]string{"publicBaseUrl": "https://mail.example.test:443"}, nil); code != http.StatusOK {

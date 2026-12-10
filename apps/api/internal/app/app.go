@@ -21,8 +21,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"blue-mail-api/internal/backup/storage"
 	"golang.org/x/crypto/bcrypt"
-	"lanqin-email-api/internal/backup/storage"
 )
 
 // config 返回当前配置快照。配置在运行期只有「管理员改设置」这一处会整体替换，
@@ -162,14 +162,14 @@ func New(cfg Config, logger *slog.Logger) (*App, error) {
 	}
 
 	if strings.TrimSpace(cfg.SiteTitle) == "" {
-		cfg.SiteTitle = "LanQin Email"
+		cfg.SiteTitle = "BlueMail Email"
 	}
 	// 规则「日期」条件的解释时区：容器里进程时区多为 UTC，不显式指定就会
 	// 把用户本地凌晨的邮件算到前一天。空值表示跟随进程时区。
 	if zone := strings.TrimSpace(cfg.RuleTimezone); zone == "" {
 		ruleDateZone.Store(nil)
 	} else if location, err := time.LoadLocation(zone); err != nil {
-		logger.Warn("ignoring invalid LANQIN_RULE_TIMEZONE; falling back to the process time zone", "value", zone, "err", err)
+		logger.Warn("ignoring invalid BLUE_MAIL_RULE_TIMEZONE; falling back to the process time zone", "value", zone, "err", err)
 		ruleDateZone.Store(nil)
 	} else {
 		ruleDateZone.Store(location)
@@ -177,7 +177,7 @@ func New(cfg Config, logger *slog.Logger) (*App, error) {
 	if cfg.AllowInsecureHTTP {
 		// Session and OAuth state cookies lose their Secure attribute in this mode,
 		// so anyone on the path can lift a login. It exists for local development.
-		logger.Warn("LANQIN_ALLOW_INSECURE_HTTP is enabled: session cookies are sent without Secure and non-HTTPS callbacks are accepted; do not use this in production")
+		logger.Warn("BLUE_MAIL_ALLOW_INSECURE_HTTP is enabled: session cookies are sent without Secure and non-HTTPS callbacks are accepted; do not use this in production")
 	}
 	if err := os.MkdirAll(filepath.Dir(cfg.DBPath), 0o755); err != nil {
 		return nil, fmt.Errorf("create db dir: %w", err)
@@ -1143,7 +1143,7 @@ func (a *App) migrate(ctx context.Context) error {
 	if err := a.migrateMailRulesBuilder(ctx); err != nil {
 		return err
 	}
-	// 不再自动删除旧版 seed 建的 "LanQin Admin" 邮箱：这个匹配条件在真实
+	// 不再自动删除旧版 seed 建的 "BlueMail Admin" 邮箱：这个匹配条件在真实
 	// 升级库里可能命中的就是管理员唯一邮箱，删掉等于清空管理员全部邮件。
 	// 保留旧邮箱无害，绝不能每次启动都执行这种破坏性迁移。
 	if err := a.migratePermissionGroupLimits(ctx); err != nil {
@@ -2390,10 +2390,10 @@ func (a *App) seed(ctx context.Context) error {
 		pwPath := filepath.Join(a.config().DataDir, "initial-admin-password.txt")
 		if err := os.WriteFile(pwPath, []byte(adminPassword+"\n"), 0o600); err != nil {
 			// 口令没落盘 = 建了一个没人知道密码的超管，而且下次启动 users 非空
-			// 不会再生成。宁可启动失败，让运维补 LANQIN_ADMIN_PASSWORD 或修权限。
+			// 不会再生成。宁可启动失败，让运维补 BLUE_MAIL_ADMIN_PASSWORD 或修权限。
 			return fmt.Errorf("failed to persist generated admin password to %s: %w", pwPath, err)
 		}
-		a.log.Warn("LANQIN_ADMIN_PASSWORD not set; generated random password", "path", pwPath)
+		a.log.Warn("BLUE_MAIL_ADMIN_PASSWORD not set; generated random password", "path", pwPath)
 	}
 	passwordHash, err := bcrypt.GenerateFromPassword([]byte(adminPassword), bcrypt.DefaultCost)
 	if err != nil {
@@ -2406,10 +2406,10 @@ func (a *App) seed(ctx context.Context) error {
 		return errors.New("invalid admin email")
 	}
 	if _, err := a.db.ExecContext(ctx, `INSERT INTO users(id,email,display_name,role,password_hash,disabled,created_at,updated_at)
-		VALUES(?,?,?,?,?,?,?,?)`, userID, adminEmail, "LanQin Admin", "admin", string(passwordHash), 0, now, now); err != nil {
+		VALUES(?,?,?,?,?,?,?,?)`, userID, adminEmail, "BlueMail Admin", "admin", string(passwordHash), 0, now, now); err != nil {
 		return err
 	}
-	a.log.Warn("created default administrator; change LANQIN_ADMIN_PASSWORD in production", "email", adminEmail)
+	a.log.Warn("created default administrator; change BLUE_MAIL_ADMIN_PASSWORD in production", "email", adminEmail)
 
 	// Create domain from admin email
 	parts := strings.SplitN(adminEmail, "@", 2)
@@ -2461,7 +2461,7 @@ func (a *App) createDomainTx(ctx context.Context, tx *sql.Tx, name string) (stri
 	if !validDomainName(name) || !strings.Contains(name, ".") {
 		return "", errInvalidDomain
 	}
-	selector := "lanqin"
+	selector := "blue-mail"
 	publicKey, privateKey, err := generateDKIMMaterial()
 	if err != nil {
 		return "", err
@@ -2749,13 +2749,13 @@ func (a *App) seedWelcomeMessage(ctx context.Context, mailboxID string) error {
 		return err
 	}
 	now := a.now().UTC()
-	subject := "欢迎使用 LanQin Email"
+	subject := "欢迎使用 BlueMail Email"
 	bodyText := "你的自建邮箱 Webmail 已经初始化完成。请尽快修改默认管理员密码，并配置 MX/SPF/DKIM/DMARC。"
 	bodyHTML := "<p>你的自建邮箱 Webmail 已经初始化完成。</p><p>请尽快修改默认管理员密码，并配置 MX/SPF/DKIM/DMARC。</p>"
 	if tpl, err := a.mailTemplate(ctx, "welcome"); err == nil {
 		rendered := renderMailTemplate(tpl, templateRenderData{
 			To:             a.config().AdminEmail,
-			From:           "system@lanqin.local",
+			From:           "system@blue-mail.local",
 			PublicHostname: a.config().PublicHostname,
 			PublicBaseURL:  a.config().PublicBaseURL,
 			Time:           now,
@@ -2766,10 +2766,10 @@ func (a *App) seedWelcomeMessage(ctx context.Context, mailboxID string) error {
 		MailboxID:  mailboxID,
 		FolderID:   folderID,
 		MessageUID: newID("uid"),
-		MessageID:  fmt.Sprintf("<%s@lanqin.local>", newID("msg")),
+		MessageID:  fmt.Sprintf("<%s@blue-mail.local>", newID("msg")),
 		Subject:    subject,
-		From:       "system@lanqin.local",
-		FromName:   "LanQin Email",
+		From:       "system@blue-mail.local",
+		FromName:   "BlueMail Email",
 		To:         []string{a.config().AdminEmail},
 		SentAt:     now,
 		ReceivedAt: now,

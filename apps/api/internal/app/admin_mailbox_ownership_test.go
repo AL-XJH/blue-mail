@@ -14,7 +14,7 @@ import (
 func TestAdminMailboxOwnershipChangeRevokesAttachments(t *testing.T) {
 	a, admin, _, owner, domain := setupQuotaTest(t)
 	userID := createHandoverUser(t, admin)
-	adminID := testUserIDByEmail(t, a, "admin@lanqin.local")
+	adminID := testUserIDByEmail(t, a, "admin@blue-mail.local")
 	mailbox := createTestMailbox(t, admin, domain.ID, "handover", "Handover", "", map[string]any{
 		"userId": owner.ID,
 	})

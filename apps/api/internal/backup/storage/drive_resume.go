@@ -101,7 +101,7 @@ func (d *driveUploader) resume(ctx context.Context, a *artifact, store Checkpoin
 		if err := saveTransfer(ctx, store, d.destination, *state); err != nil {
 			return "", err
 		}
-		metadata, _ := json.Marshal(map[string]any{"id": state.FileID, "name": state.Name, "parents": []string{d.folder}, "appProperties": map[string]string{"lanqinDestination": d.destination, "lanqinSHA256": a.sha256, "lanqinTransfer": state.Name}})
+		metadata, _ := json.Marshal(map[string]any{"id": state.FileID, "name": state.Name, "parents": []string{d.folder}, "appProperties": map[string]string{"blueMailDestination": d.destination, "blueMailSHA256": a.sha256, "blueMailTransfer": state.Name}})
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, driveUploadEndpoint+"?uploadType=resumable&fields=id,size,md5Checksum,appProperties", bytes.NewReader(metadata))
 		if err != nil {
 			return "", &uploadError{code: "invalid_request"}
@@ -259,7 +259,7 @@ func (d *driveUploader) transferPut(ctx context.Context, endpoint, contentRange 
 
 func (d *driveUploader) validTransferResult(result driveTransferResult, state *Checkpoint, a *artifact) bool {
 	md, err := base64.StdEncoding.DecodeString(a.md5)
-	return err == nil && result.ID == state.FileID && result.Size == strconv.FormatInt(a.size, 10) && strings.EqualFold(result.MD5, hex.EncodeToString(md)) && result.AppProperties["lanqinSHA256"] == a.sha256 && result.AppProperties["lanqinDestination"] == d.destination && result.AppProperties["lanqinTransfer"] == state.Name
+	return err == nil && result.ID == state.FileID && result.Size == strconv.FormatInt(a.size, 10) && strings.EqualFold(result.MD5, hex.EncodeToString(md)) && result.AppProperties["blueMailSHA256"] == a.sha256 && result.AppProperties["blueMailDestination"] == d.destination && result.AppProperties["blueMailTransfer"] == state.Name
 }
 
 func (d *driveUploader) finishResumable(ctx context.Context, r *http.Response, state *Checkpoint, a *artifact, store CheckpointStore) (string, error) {
@@ -309,7 +309,7 @@ func (d *driveUploader) verifyTransferObject(ctx context.Context, state *Checkpo
 	for _, id := range result.Parents {
 		parent = parent || id == d.folder
 	}
-	owned := parent && result.ID == state.FileID && result.AppProperties["lanqinSHA256"] == a.sha256 && result.AppProperties["lanqinDestination"] == d.destination && result.AppProperties["lanqinTransfer"] == state.Name
+	owned := parent && result.ID == state.FileID && result.AppProperties["blueMailSHA256"] == a.sha256 && result.AppProperties["blueMailDestination"] == d.destination && result.AppProperties["blueMailTransfer"] == state.Name
 	if !owned {
 		return false, &uploadError{code: "remote_verification_failed"}
 	}

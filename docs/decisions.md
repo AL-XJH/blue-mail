@@ -4,7 +4,7 @@
 
 ## D1 界面单语（2026-12-10）
 
-界面语言固定 `zh-CN`，不保留多语言词条表与语言切换控件。`apps/web/src/lib/language.tsx` 锁定 zh-CN，`translateUiText` 原样返回，启动时清掉 `localStorage["lanqin:language"]`。
+界面语言固定 `zh-CN`，不保留多语言词条表与语言切换控件。`apps/web/src/lib/language.tsx` 锁定 zh-CN，`translateUiText` 原样返回，启动时清掉 `localStorage["blue-mail:language"]`。
 
 后果：所有"缺 en / zh-TW 支持""没有语言切换器""文案未走 uiText"的报告一律 wontfix。
 
@@ -52,4 +52,4 @@
 
 ## D12 与上游脱钩（2026-12-10）
 
-本仓库独立演进，不再 `rebase` / 合并上游 LanQin996。旧上游规范与门禁已删除，规范以本仓库 `AGENTS.md` 为准。
+本仓库独立演进，不再 `rebase` / 合并上游 BlueMail996。旧上游规范与门禁已删除，规范以本仓库 `AGENTS.md` 为准。

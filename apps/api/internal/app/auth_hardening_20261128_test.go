@@ -14,7 +14,7 @@ func TestCrossSiteRequestGuardRejectsSiblingSubdomain(t *testing.T) {
 	ts := httptest.NewServer(a.Router())
 	defer ts.Close()
 	client := &testClient{t: t, server: ts}
-	if code := client.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
+	if code := client.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
 		t.Fatalf("login code=%d", code)
 	}
 	if code := client.doWithHeaders("POST", "/api/auth/logout", nil, map[string]string{"Origin": "https://www.example.test"}, nil); code != http.StatusForbidden {
@@ -40,7 +40,7 @@ func TestDuplicateSessionCookieRejected(t *testing.T) {
 	ts := httptest.NewServer(a.Router())
 	defer ts.Close()
 	client := &testClient{t: t, server: ts}
-	if code := client.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
+	if code := client.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
 		t.Fatalf("login code=%d", code)
 	}
 	if client.cookie == nil {
@@ -66,7 +66,7 @@ func TestDuplicateSessionCookieRejected(t *testing.T) {
 		t.Fatalf("single cookie code=%d, want 200", code)
 	}
 	// 子域可以种一条 Domain 同名 Cookie；服务端不能替用户猜哪条是真的。
-	if code := do(client.cookie, &http.Cookie{Name: "lanqin_test", Value: "forged"}); code != http.StatusUnauthorized {
+	if code := do(client.cookie, &http.Cookie{Name: "blue_mail_test", Value: "forged"}); code != http.StatusUnauthorized {
 		t.Fatalf("duplicate cookie code=%d, want 401", code)
 	}
 }
@@ -118,14 +118,14 @@ func TestSelfPasswordChangeRevokesLinkedSSO(t *testing.T) {
 	ts := httptest.NewServer(a.Router())
 	defer ts.Close()
 	admin := &testClient{t: t, server: ts}
-	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
+	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
 		t.Fatalf("admin login code=%d", code)
 	}
 	var created struct {
 		ID string `json:"id"`
 	}
 	if code := admin.do("POST", "/api/admin/users", map[string]any{
-		"email": "sso@lanqin.local", "displayName": "SSO", "password": "Password123!", "role": "user",
+		"email": "sso@blue-mail.local", "displayName": "SSO", "password": "Password123!", "role": "user",
 	}, &created); code != http.StatusCreated && code != http.StatusOK {
 		t.Fatalf("create user code=%d", code)
 	}
@@ -140,7 +140,7 @@ func TestSelfPasswordChangeRevokesLinkedSSO(t *testing.T) {
 	}
 
 	victim := &testClient{t: t, server: ts}
-	if code := victim.do("POST", "/api/auth/login", map[string]string{"email": "sso@lanqin.local", "password": "Password123!"}, nil); code != http.StatusOK {
+	if code := victim.do("POST", "/api/auth/login", map[string]string{"email": "sso@blue-mail.local", "password": "Password123!"}, nil); code != http.StatusOK {
 		t.Fatalf("victim login code=%d", code)
 	}
 	if code := victim.do("POST", "/api/me/password", map[string]string{
@@ -173,7 +173,7 @@ func TestEnablingTwoFactorRevokesOtherSessions(t *testing.T) {
 	owner := &testClient{t: t, server: ts}
 	other := &testClient{t: t, server: ts}
 	for _, client := range []*testClient{owner, other} {
-		if code := client.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
+		if code := client.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
 			t.Fatalf("login code=%d", code)
 		}
 	}
@@ -204,14 +204,14 @@ func TestDisablingUserRevokesSessionsAndTokens(t *testing.T) {
 	ts := httptest.NewServer(a.Router())
 	defer ts.Close()
 	admin := &testClient{t: t, server: ts}
-	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
+	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
 		t.Fatalf("admin login code=%d", code)
 	}
 	var created struct {
 		ID string `json:"id"`
 	}
 	if code := admin.do("POST", "/api/admin/users", map[string]any{
-		"email": "victim@lanqin.local", "displayName": "Victim", "password": "Password123!", "role": "user",
+		"email": "victim@blue-mail.local", "displayName": "Victim", "password": "Password123!", "role": "user",
 	}, &created); code != http.StatusCreated && code != http.StatusOK {
 		t.Fatalf("create user code=%d", code)
 	}
@@ -219,7 +219,7 @@ func TestDisablingUserRevokesSessionsAndTokens(t *testing.T) {
 		t.Fatal("created user has no id")
 	}
 	victim := &testClient{t: t, server: ts}
-	if code := victim.do("POST", "/api/auth/login", map[string]string{"email": "victim@lanqin.local", "password": "Password123!"}, nil); code != http.StatusOK {
+	if code := victim.do("POST", "/api/auth/login", map[string]string{"email": "victim@blue-mail.local", "password": "Password123!"}, nil); code != http.StatusOK {
 		t.Fatalf("victim login code=%d", code)
 	}
 	var tokenResp struct {

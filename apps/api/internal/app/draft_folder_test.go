@@ -13,7 +13,7 @@ import (
 func adminMailboxIDForTest(t *testing.T, a *App) string {
 	t.Helper()
 	var id string
-	if err := a.db.QueryRow(`SELECT id FROM mailboxes WHERE address='admin@lanqin.local'`).Scan(&id); err != nil {
+	if err := a.db.QueryRow(`SELECT id FROM mailboxes WHERE address='admin@blue-mail.local'`).Scan(&id); err != nil {
 		t.Fatalf("lookup admin mailbox: %v", err)
 	}
 	return id
@@ -27,7 +27,7 @@ func TestUpdateDraftReplacesAttachmentsWithoutLosingOldOnSuccess(t *testing.T) {
 	defer ts.Close()
 	client := &testClient{t: t, server: ts}
 	var login map[string]any
-	if code := client.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
+	if code := client.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
 		t.Fatalf("login code=%d", code)
 	}
 	mailboxID := adminMailboxIDForTest(t, a)
@@ -101,7 +101,7 @@ func TestDeleteMailFolderRelocatesMaildirFiles(t *testing.T) {
 	defer ts.Close()
 	client := &testClient{t: t, server: ts}
 	var login map[string]any
-	if code := client.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
+	if code := client.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
 		t.Fatalf("login code=%d", code)
 	}
 	mailboxID := adminMailboxIDForTest(t, a)
@@ -110,11 +110,11 @@ func TestDeleteMailFolderRelocatesMaildirFiles(t *testing.T) {
 	if code := client.do("POST", "/api/mail/folders", map[string]any{"name": "TempFolder"}, &folder); code != http.StatusCreated {
 		t.Fatalf("create folder code=%d", code)
 	}
-	user, _, err := a.userByEmail(t.Context(), "admin@lanqin.local")
+	user, _, err := a.userByEmail(t.Context(), "admin@blue-mail.local")
 	if err != nil {
 		t.Fatalf("load user: %v", err)
 	}
-	mb, err := a.mailboxByAddress(t.Context(), "admin@lanqin.local")
+	mb, err := a.mailboxByAddress(t.Context(), "admin@blue-mail.local")
 	if err != nil {
 		t.Fatalf("load mailbox: %v", err)
 	}
@@ -165,7 +165,7 @@ func TestCreateMailFolderRejectsDotPrefixedNames(t *testing.T) {
 	defer ts.Close()
 	client := &testClient{t: t, server: ts}
 	var login map[string]any
-	if code := client.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
+	if code := client.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
 		t.Fatalf("login code=%d", code)
 	}
 	for _, name := range []string{".", ".Sent", ".hidden"} {

@@ -167,7 +167,7 @@ func TestTelegramWorkerSendsTranslatedText(t *testing.T) {
 	}
 	nowText := a.now().UTC().Format(time.RFC3339Nano)
 	if _, err := a.db.Exec(`INSERT INTO telegram_notification_settings(user_id,bot_token_ciphertext,bot_username,chat_id,enabled,created_at,updated_at)
-		VALUES(?,?,?,?,?,?,?)`, user.ID, ciphertext, "lanqin_test_bot", "123456789", 1, nowText, nowText); err != nil {
+		VALUES(?,?,?,?,?,?,?)`, user.ID, ciphertext, "blue_mail_test_bot", "123456789", 1, nowText, nowText); err != nil {
 		t.Fatal(err)
 	}
 	payload := telegramNotificationPayload{

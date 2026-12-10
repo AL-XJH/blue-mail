@@ -119,7 +119,7 @@ func TestSwitchSuccessAndRollback(t *testing.T) {
 			t.Fatalf("incorrect ownership: %v", owners)
 		}
 	}
-	if err := requireAbsent(filepath.Join(f.targets.Data, ".lanqin-restore-incomplete")); err != nil {
+	if err := requireAbsent(filepath.Join(f.targets.Data, ".blue-mail-restore-incomplete")); err != nil {
 		t.Fatal(err)
 	}
 	if err := rollbackWithOps(context.Background(), info.Path, f.targets, true, f.ops); err != nil {
@@ -141,7 +141,7 @@ func TestSwitchSecondPublishFailureRollsBack(t *testing.T) {
 	injected := errors.New("injected second publish failure")
 	f.ops.beforeStep = func(event string) error {
 		if event == "publish-new:mail" {
-			data, err := os.ReadFile(filepath.Join(f.targets.Data, ".lanqin-restore-incomplete"))
+			data, err := os.ReadFile(filepath.Join(f.targets.Data, ".blue-mail-restore-incomplete"))
 			if err != nil || !switchIDPattern.MatchString(strings.TrimSpace(string(data))) {
 				t.Fatalf("partial switch lacks startup sentinel: %q %v", data, err)
 			}
@@ -154,7 +154,7 @@ func TestSwitchSecondPublishFailureRollsBack(t *testing.T) {
 		t.Fatalf("got %v", err)
 	}
 	assertOldSwitchRoots(t, f)
-	if err := requireAbsent(filepath.Join(f.targets.Data, ".lanqin-restore-incomplete")); err != nil {
+	if err := requireAbsent(filepath.Join(f.targets.Data, ".blue-mail-restore-incomplete")); err != nil {
 		t.Fatal("rollback left active sentinel on original data root", err)
 	}
 	if _, err := os.Stat(info.Path); err != nil {
@@ -205,7 +205,7 @@ func TestSwitchJournalAndMarkerTamperingRejected(t *testing.T) {
 			case "transaction":
 				j.Txn = "../../escape"
 			case "marker":
-				mustSwitchWrite(t, filepath.Join(switchSibling(f.targets.Data, "rollback", j.Txn), ".lanqin-restore-"+j.Txn), "old\nforged\n")
+				mustSwitchWrite(t, filepath.Join(switchSibling(f.targets.Data, "rollback", j.Txn), ".blue-mail-restore-"+j.Txn), "old\nforged\n")
 			}
 			if which == "journal-target" || which == "transaction" {
 				data, err := json.Marshal(j)
@@ -244,7 +244,7 @@ func TestSwitchUnsafePathsAndConfirmation(t *testing.T) {
 	if _, err := applyWithOps(context.Background(), f.source, f.targets, f.owners, f.source, true, f.ops); err == nil {
 		t.Fatal("accepted nested journal")
 	}
-	mustSwitchWrite(t, filepath.Join(f.targets.Data, ".lanqin-restore-incomplete"), "unrelated maintenance state\n")
+	mustSwitchWrite(t, filepath.Join(f.targets.Data, ".blue-mail-restore-incomplete"), "unrelated maintenance state\n")
 	if _, err := f.apply(context.Background()); err == nil {
 		t.Fatal("accepted preexisting startup sentinel")
 	}
@@ -491,14 +491,14 @@ func TestSwitchPreparedActivationGuard(t *testing.T) {
 				assertOldSwitchRoots(t, f)
 				failedData := switchSibling(f.targets.Data, "failed", info.TransactionID)
 				assertSwitchContent(t, filepath.Join(failedData, switchActivationName), switchActivationValue)
-				assertSwitchContent(t, filepath.Join(failedData, ".lanqin-restore-incomplete"), info.TransactionID+"\n")
+				assertSwitchContent(t, filepath.Join(failedData, ".blue-mail-restore-incomplete"), info.TransactionID+"\n")
 			} else if err != nil {
 				t.Fatal(err)
 			}
 			if err := requireAbsent(filepath.Join(f.targets.Data, switchActivationName)); err != nil {
 				t.Fatal("activation guard remains on active/original target", err)
 			}
-			if err := requireAbsent(filepath.Join(f.targets.Data, ".lanqin-restore-incomplete")); err != nil {
+			if err := requireAbsent(filepath.Join(f.targets.Data, ".blue-mail-restore-incomplete")); err != nil {
 				t.Fatal("transaction sentinel remains on active/original target", err)
 			}
 			assertSwitchContent(t, sourceGuard, switchActivationValue)
@@ -527,7 +527,7 @@ func TestSwitchActivationCleanupMismatchRollsBack(t *testing.T) {
 			}
 			assertOldSwitchRoots(t, f)
 			failedData := switchSibling(f.targets.Data, "failed", info.TransactionID)
-			assertSwitchContent(t, filepath.Join(failedData, ".lanqin-restore-incomplete"), info.TransactionID+"\n")
+			assertSwitchContent(t, filepath.Join(failedData, ".blue-mail-restore-incomplete"), info.TransactionID+"\n")
 			if mutation == "wrong-content" {
 				assertSwitchContent(t, filepath.Join(failedData, switchActivationName), "unrelated state\n")
 			}

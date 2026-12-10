@@ -63,7 +63,7 @@ def probe(value):
 
 
 def main():
-    configured = os.environ.get("LANQIN_RSPAMD_DNS", LOCAL).strip() or LOCAL
+    configured = os.environ.get("BLUE_MAIL_RSPAMD_DNS", LOCAL).strip() or LOCAL
     # An override must not hide failure of the bundled resolver, or vice versa.
     for value in dict.fromkeys((LOCAL, configured)):
         try:

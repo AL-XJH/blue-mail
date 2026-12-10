@@ -209,7 +209,7 @@ export function BackupRestoreDialog({
         <DialogContent
           className="max-h-[90svh] overflow-y-auto"
           aria-describedby={undefined}
-          data-lanqin-i18n-ignore
+          data-blue-mail-i18n-ignore
         >
           <DialogHeader>
             <DialogTitle>
@@ -231,7 +231,7 @@ export function BackupRestoreDialog({
                   <SelectTrigger id={`${id}-destination`}>
                     <SelectValue />
                   </SelectTrigger>
-                  <SelectContent data-lanqin-i18n-ignore>
+                  <SelectContent data-blue-mail-i18n-ignore>
                     {choices.map((result) => (
                       <SelectItem key={result.destination_id} value={result.destination_id}>
                         {source.locations.find((l) => l.id === result.destination_id)?.name ||
@@ -305,7 +305,7 @@ export function BackupRestoreDialog({
                   <SelectTrigger id={`${id}-encryption-mode`}>
                     <SelectValue placeholder={uiText("请选择")} />
                   </SelectTrigger>
-                  <SelectContent data-lanqin-i18n-ignore>
+                  <SelectContent data-blue-mail-i18n-ignore>
                     <SelectItem value="password">{uiText("管理员自设备份密码")}</SelectItem>
                     <SelectItem value="key">{uiText("历史私钥加密备份")}</SelectItem>
                   </SelectContent>

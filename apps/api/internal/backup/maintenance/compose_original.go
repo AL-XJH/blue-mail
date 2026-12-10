@@ -28,7 +28,7 @@ type composeOriginalBaseline struct {
 
 func postfixService(cfg Config) string {
 	if cfg.Mode == "all-in-one" {
-		return "lanqin-email"
+		return "blue-mail"
 	}
 	return "postfix"
 }

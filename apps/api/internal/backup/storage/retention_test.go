@@ -63,7 +63,7 @@ func TestRetentionProtocolsVerifyBeforeConditionalDelete(t *testing.T) {
 						if scenario == "wrong-parent" {
 							folder = "unrelated-folder"
 						}
-						json.NewEncoder(w).Encode(map[string]any{"parents": []string{folder}, "appProperties": map[string]string{"lanqinDestination": d.ID, "lanqinSHA256": hash}})
+						json.NewEncoder(w).Encode(map[string]any{"parents": []string{folder}, "appProperties": map[string]string{"blueMailDestination": d.ID, "blueMailSHA256": hash}})
 						return
 					}
 					if scenario == "wrong-hash" {
@@ -103,7 +103,7 @@ func TestRetentionRejectsUnownedObjectsBeforeNetwork(t *testing.T) {
 		d, c, _ := downloadDestination(kind)
 		server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { t.Error("invalid object reached network") }))
 		defer server.Close()
-		for _, object := range []string{"../lanqin-0123456789abcdef0123456789abcdef.age", "other/lanqin-0123456789abcdef0123456789abcdef.age", "unrelated.age", "", "/"} {
+		for _, object := range []string{"../blue-mail-0123456789abcdef0123456789abcdef.age", "other/blue-mail-0123456789abcdef0123456789abcdef.age", "unrelated.age", "", "/"} {
 			if err := retainRemote(t.Context(), d, object, hash, int64(len(data)), c, true, testClient(t, server)); err == nil {
 				t.Fatal("unowned object accepted")
 			}

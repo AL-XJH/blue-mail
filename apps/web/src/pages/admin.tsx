@@ -120,7 +120,7 @@ type PendingConfirm = {
   action?: "update" | "remove"
   onConfirm: (password?: string) => void
 }
-const projectRepositoryUrl = "https://github.com/LanQin996/LanQin-Email"
+const projectRepositoryUrl = "https://github.com/BlueMail996/BlueMail"
 const projectTag = import.meta.env.VITE_APP_VERSION || ""
 const projectReleaseUrl = import.meta.env.VITE_RELEASE_URL || `${projectRepositoryUrl}/releases`
 const projectRepositorySlug = new URL(projectRepositoryUrl).pathname.replace(/^\/+/, "")
@@ -543,7 +543,7 @@ function UsersSection({
     onError: (e) => toast({ title: uiText("删除失败"), description: errorMessage(e) }),
   })
   return (
-    <div className="space-y-4" data-lanqin-i18n-ignore>
+    <div className="space-y-4" data-blue-mail-i18n-ignore>
       {!loading && !failed && (
         <div className="grid auto-rows-fr grid-cols-2 gap-3 xl:grid-cols-4">
           <Stat icon={<Users />} label={uiText("用户总数")} value={uiText("{0}", [users.length])} />
@@ -3612,7 +3612,10 @@ function SystemSettingsSection({
                   <CardContent className="space-y-4">
                     <p className="text-xs text-muted-foreground">
                       {uiText("回调地址：{0}/api/external-imap-oauth/gmail/callback", [
-                        (settings?.publicBaseUrl || "${LANQIN_PUBLIC_BASE_URL}").replace(/\/$/, ""),
+                        (settings?.publicBaseUrl || "${BLUE_MAIL_PUBLIC_BASE_URL}").replace(
+                          /\/$/,
+                          ""
+                        ),
                       ])}
                     </p>
                     <div className="grid gap-4 md:grid-cols-2">
@@ -3640,7 +3643,10 @@ function SystemSettingsSection({
                   <CardContent className="space-y-4">
                     <p className="text-xs text-muted-foreground">
                       {uiText("回调地址：{0}/api/external-imap-oauth/outlook/callback", [
-                        (settings?.publicBaseUrl || "${LANQIN_PUBLIC_BASE_URL}").replace(/\/$/, ""),
+                        (settings?.publicBaseUrl || "${BLUE_MAIL_PUBLIC_BASE_URL}").replace(
+                          /\/$/,
+                          ""
+                        ),
                       ])}
                     </p>
                     <div className="grid gap-4 md:grid-cols-2">
@@ -5032,7 +5038,7 @@ function UserDetailsDialog({
       <DialogContent
         className="max-h-[90svh] overflow-y-auto sm:max-w-2xl"
         aria-describedby={undefined}
-        data-lanqin-i18n-ignore
+        data-blue-mail-i18n-ignore
         onCloseAutoFocus={(event) => {
           event.preventDefault()
           onRestoreFocus()
@@ -6023,7 +6029,7 @@ function CreateMailboxDialog({ domains, users }: { domains: Domain[]; users: Adm
           {uiText("添加邮箱")}
         </Button>
       </DialogTrigger>
-      <DialogContent aria-describedby={undefined} data-lanqin-i18n-ignore>
+      <DialogContent aria-describedby={undefined} data-blue-mail-i18n-ignore>
         <DialogHeader>
           <DialogTitle>{uiText("添加邮箱")}</DialogTitle>
         </DialogHeader>

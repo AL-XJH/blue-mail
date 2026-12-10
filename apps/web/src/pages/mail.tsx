@@ -318,7 +318,7 @@ function useReorderableDrag<TItem, TTarget extends { edge: string }>(
   return { start, over, drop }
 }
 
-const MAIL_PAGE_SIZE_KEY = "lanqin:mail-page-size"
+const MAIL_PAGE_SIZE_KEY = "blue-mail:mail-page-size"
 
 function readMailStorage(key: string): string {
   try {
@@ -467,17 +467,17 @@ export function MailPage() {
     if (!isMobile || !selectedId) return
     if (
       readerHistoryPushed.current ||
-      (window.history.state as { lanqinReader?: boolean } | null)?.lanqinReader
+      (window.history.state as { blueMailReader?: boolean } | null)?.blueMailReader
     )
       return
-    window.history.pushState({ ...(window.history.state || {}), lanqinReader: true }, "")
+    window.history.pushState({ ...(window.history.state || {}), blueMailReader: true }, "")
     readerHistoryPushed.current = true
   }, [isMobile, selectedId])
 
   React.useEffect(() => {
     if (!isMobile) return
     function handleReaderPopState() {
-      if ((window.history.state as { lanqinReader?: boolean } | null)?.lanqinReader) return
+      if ((window.history.state as { blueMailReader?: boolean } | null)?.blueMailReader) return
       // 我们压的那条被弹掉了 —— 回到列表，页面不离开。
       readerHistoryPushed.current = false
       setSelectedId(null)
@@ -488,7 +488,7 @@ export function MailPage() {
 
   // 点左上角返回也走 history，避免留下一条「幽灵」记录让下次返回卡住。
   function closeReader() {
-    if (isMobile && (window.history.state as { lanqinReader?: boolean } | null)?.lanqinReader) {
+    if (isMobile && (window.history.state as { blueMailReader?: boolean } | null)?.blueMailReader) {
       window.history.back()
       return
     }
@@ -1807,7 +1807,7 @@ export function MailPage() {
     playIncomingMailSound(mailAudioContextRef)
     const notification = showSystemNotification(uiText(title), {
       body: uiText(description),
-      tag: `lanqin-mail-${activeMailboxId}`,
+      tag: `blue-mail-mail-${activeMailboxId}`,
     })
     if (notification) {
       notification.onclick = () => {
@@ -3385,7 +3385,7 @@ export function MailPage() {
       >
         <AccountHeader
           collapsed={sidebarCollapsed}
-          name={me.data?.user.displayName || selectedMailbox?.address || "LanQin"}
+          name={me.data?.user.displayName || selectedMailbox?.address || "BlueMail"}
           email={me.data?.user.email || selectedMailbox?.address}
           avatarUrl={me.data?.user.avatarUrl}
           darkMode={darkMode}

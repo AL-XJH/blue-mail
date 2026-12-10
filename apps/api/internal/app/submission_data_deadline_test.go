@@ -83,19 +83,19 @@ func TestSubmissionSlowDataBodyOutlivesServerReadTimeout(t *testing.T) {
 	expect("220")
 	send("EHLO test")
 	expect("250")
-	token := base64.StdEncoding.EncodeToString([]byte("\x00admin@lanqin.local\x00ChangeMe123!"))
+	token := base64.StdEncoding.EncodeToString([]byte("\x00admin@blue-mail.local\x00ChangeMe123!"))
 	send("AUTH PLAIN " + token)
 	expect("235")
-	send("MAIL FROM:<admin@lanqin.local>")
+	send("MAIL FROM:<admin@blue-mail.local>")
 	expect("250")
-	send("RCPT TO:<admin@lanqin.local>")
+	send("RCPT TO:<admin@blue-mail.local>")
 	expect("250")
 	send("DATA")
 	expect("354")
 
 	header := strings.Join([]string{
-		"From: admin@lanqin.local",
-		"To: admin@lanqin.local",
+		"From: admin@blue-mail.local",
+		"To: admin@blue-mail.local",
 		"Subject: slow upload",
 		"Message-ID: <slow-data-deadline@example.test>",
 		"Date: Sat, 29 Nov 2026 10:00:00 +0000",

@@ -9,7 +9,7 @@ import (
 	"testing"
 )
 
-const policyTestLogin = "admin@lanqin.local"
+const policyTestLogin = "admin@blue-mail.local"
 
 func policyRequest(t *testing.T, a *App, command, body string) int {
 	t.Helper()
@@ -32,7 +32,7 @@ func policyRequestURL(t *testing.T, a *App, target, body string) int {
 }
 
 func policyBody(extra string) string {
-	return `{"login":"admin@lanqin.local","protocol":"imap","remote":"198.51.100.25"` + extra + `}`
+	return `{"login":"admin@blue-mail.local","protocol":"imap","remote":"198.51.100.25"` + extra + `}`
 }
 
 func policyFailures(t *testing.T, a *App, scope, value string) int {

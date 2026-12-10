@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-# 只支持 SQLite：Postfix 通过 sqlite map 直接读 /data/lanqin.db。
+# 只支持 SQLite：Postfix 通过 sqlite map 直接读 /data/blue-mail.db。
 postconf -e 'virtual_mailbox_domains = sqlite:/etc/postfix/sqlite-domains.cf'
 postconf -e 'virtual_mailbox_maps = sqlite:/etc/postfix/sqlite-mailboxes.cf'
 postconf -e 'virtual_alias_maps = sqlite:/etc/postfix/sqlite-aliases.cf'

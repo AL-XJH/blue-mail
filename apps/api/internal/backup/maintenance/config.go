@@ -20,8 +20,8 @@ import (
 	"time"
 	"unicode"
 
+	"blue-mail-api/internal/backup/install"
 	"filippo.io/age"
-	"lanqin-email-api/internal/backup/install"
 )
 
 type PathDigest struct {

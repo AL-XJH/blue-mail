@@ -14,7 +14,7 @@ import (
 	"strings"
 	"time"
 
-	"lanqin-email-api/internal/backup/nativedb"
+	"blue-mail-api/internal/backup/nativedb"
 )
 
 type nativeForeignKey struct {

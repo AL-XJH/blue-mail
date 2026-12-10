@@ -265,7 +265,7 @@ func (a *App) handleUpdateSystemSettings(w http.ResponseWriter, r *http.Request)
 		badRequest(w, err)
 		return
 	}
-	// 决策3 fail-closed：未配置 LANQIN_NOTIFICATION_SECRET_KEY 时拒绝写入任何新的敏感密钥，
+	// 决策3 fail-closed：未配置 BLUE_MAIL_NOTIFICATION_SECRET_KEY 时拒绝写入任何新的敏感密钥，
 	// 避免 sealSettingSecret 原样落明文。未提交的字段沿用旧值（含历史明文）不受影响。
 	if strings.TrimSpace(a.config().NotificationSecretKey) == "" {
 		submitted := map[string]string{
@@ -462,7 +462,7 @@ func (a *App) handleUpdateSystemSettings(w http.ResponseWriter, r *http.Request)
 	}
 	next.SiteTitle = strings.TrimSpace(req.SiteTitle)
 	if next.SiteTitle == "" {
-		next.SiteTitle = "LanQin Email"
+		next.SiteTitle = "BlueMail Email"
 	}
 	if len([]rune(next.SiteTitle)) > 80 {
 		badRequest(w, errors.New("siteTitle must be 80 characters or fewer"))
@@ -471,7 +471,7 @@ func (a *App) handleUpdateSystemSettings(w http.ResponseWriter, r *http.Request)
 	next.SMTPHost = strings.TrimSpace(req.SMTPHost)
 	// 清空中继主机等于让所有外域邮件静默消失：enqueueSend 见 SMTPHost 为空
 	// 就直接返回，不入队，webmail/OpenAPI 仍然 201 并留一份 Sent 副本。
-	// 纯本地投递模式请用环境变量 LANQIN_SMTP_HOST（不走这段保存路径）。
+	// 纯本地投递模式请用环境变量 BLUE_MAIL_SMTP_HOST（不走这段保存路径）。
 	if req.has("smtpHost") && next.SMTPHost == "" && strings.TrimSpace(snapshot.SMTPHost) != "" {
 		badRequest(w, errors.New("smtpHost 不能留空：清空后外域邮件无法投递"))
 		return
@@ -922,10 +922,10 @@ func (a *App) handleTestSMTP(w http.ResponseWriter, r *http.Request) {
 		domain = parts[1]
 	}
 	if domain == "" {
-		domain = "lanqin.local"
+		domain = "blue-mail.local"
 	}
 	now := a.now().UTC()
-	subject := "LanQin Email SMTP 测试"
+	subject := "BlueMail Email SMTP 测试"
 	bodyText := "这是一封 SMTP 测试邮件。"
 	bodyHTML := "<p>这是一封 SMTP 测试邮件。</p>"
 	if tpl, err := a.mailTemplate(r.Context(), smtpTestTemplateKey); err == nil {
@@ -1168,7 +1168,7 @@ func maskSettingSecret(value string) string {
 }
 
 // sealSettingSecret 加密设置密钥。决策3 fail-closed：加密失败返回错误，绝不回退成明文。
-// 未配置 LANQIN_NOTIFICATION_SECRET_KEY 时原样返回：此时能走到这里的明文只可能是
+// 未配置 BLUE_MAIL_NOTIFICATION_SECRET_KEY 时原样返回：此时能走到这里的明文只可能是
 // 未改动的历史值（新提交的明文已在 handleUpdateSystemSettings 入口被 400 拒绝）。
 func (a *App) sealSettingSecret(value string) (string, error) {
 	if strings.TrimSpace(value) == "" || strings.HasPrefix(value, "enc:v1:") {
@@ -1218,7 +1218,7 @@ func (a *App) sealPersistedSettingSecrets(ctx context.Context) error {
 		}
 		if sealed == value {
 			if strings.TrimSpace(value) != "" && !strings.HasPrefix(value, "enc:v1:") {
-				a.log.Warn("setting secret stored in plaintext; configure LANQIN_NOTIFICATION_SECRET_KEY to encrypt it", "key", key)
+				a.log.Warn("setting secret stored in plaintext; configure BLUE_MAIL_NOTIFICATION_SECRET_KEY to encrypt it", "key", key)
 			}
 			continue
 		}

@@ -7,22 +7,22 @@ services:
       dockerfile: Dockerfile.dev
       cache_from:
         - golang:1.27.4-bookworm
-    container_name: lanqin-api-dev
+    container_name: blue-mail-api-dev
     working_dir: /workspace/apps/api
     ports:
       - "8080:8080"
     environment:
-      - LANQIN_ADDR=:8080
-      - LANQIN_DB_DRIVER=sqlite
-      - LANQIN_DB_PATH=/data/lanqin.db
-      - LANQIN_DATA_DIR=/data
-      - LANQIN_ADMIN_EMAIL=admin@lanqin.local
-      - LANQIN_ADMIN_PASSWORD=DevPassword123!
-      - LANQIN_PUBLIC_HOSTNAME=localhost
-      - LANQIN_PUBLIC_BASE_URL=http://localhost:5173
-      - LANQIN_ALLOW_INSECURE_HTTP=true
-      - LANQIN_LOG_LEVEL=debug
-      - LANQIN_SENDER_LOGO_DIR=/app/logos
+      - BLUE_MAIL_ADDR=:8080
+      - BLUE_MAIL_DB_DRIVER=sqlite
+      - BLUE_MAIL_DB_PATH=/data/blue-mail.db
+      - BLUE_MAIL_DATA_DIR=/data
+      - BLUE_MAIL_ADMIN_EMAIL=admin@blue-mail.local
+      - BLUE_MAIL_ADMIN_PASSWORD=DevPassword123!
+      - BLUE_MAIL_PUBLIC_HOSTNAME=localhost
+      - BLUE_MAIL_PUBLIC_BASE_URL=http://localhost:5173
+      - BLUE_MAIL_ALLOW_INSECURE_HTTP=true
+      - BLUE_MAIL_LOG_LEVEL=debug
+      - BLUE_MAIL_SENDER_LOGO_DIR=/app/logos
     volumes:
       - ./apps/api:/workspace/apps/api
       - ./logos:/app/logos
@@ -36,12 +36,12 @@ services:
       retries: 3
       start_period: 10s
     networks:
-      - lanqin-dev
+      - blue-mail-dev
 
   # Web 前端服务 - Vite 开发服务器
   web:
     image: node:26-bookworm-slim
-    container_name: lanqin-web-dev
+    container_name: blue-mail-web-dev
     working_dir: /workspace/apps/web
     volumes:
       - ./apps/web:/workspace/apps/web
@@ -64,23 +64,23 @@ services:
       api:
         condition: service_healthy
     networks:
-      - lanqin-dev
+      - blue-mail-dev
 
 
   # Mailhog - 邮件测试工具（捕获所有发出的邮件）
   mailhog:
     image: mailhog/mailhog:latest
-    container_name: lanqin-mailhog-dev
+    container_name: blue-mail-mailhog-dev
     ports:
       - "1025:1025"  # SMTP 端口
       - "8025:8025"  # Web UI 端口
     networks:
-      - lanqin-dev
+      - blue-mail-dev
     profiles:
       - mail-testing
 
 networks:
-  lanqin-dev:
+  blue-mail-dev:
     driver: bridge
 
 volumes:

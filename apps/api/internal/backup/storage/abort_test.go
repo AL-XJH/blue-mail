@@ -13,7 +13,7 @@ func TestMultipartAbortNeverDeletesCompletedObjects(t *testing.T) {
 			requests := 0
 			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				requests++
-				if r.Method != http.MethodDelete || r.URL.Query().Get("uploadId") != "synthetic-multipart-secret" || r.URL.Path != "/backup-bucket/resume/lanqin-0123456789abcdef0123456789abcdef.age" {
+				if r.Method != http.MethodDelete || r.URL.Query().Get("uploadId") != "synthetic-multipart-secret" || r.URL.Path != "/backup-bucket/resume/blue-mail-0123456789abcdef0123456789abcdef.age" {
 					t.Error("cleanup issued an object delete or wrong session request")
 				}
 				w.Header().Set("Location", "https://foreign.example.invalid/")
@@ -29,7 +29,7 @@ func TestMultipartAbortNeverDeletesCompletedObjects(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer uploader.close()
-			err = uploader.(*s3Uploader).abort(t.Context(), Checkpoint{Name: "lanqin-0123456789abcdef0123456789abcdef.age", UploadID: "synthetic-multipart-secret"})
+			err = uploader.(*s3Uploader).abort(t.Context(), Checkpoint{Name: "blue-mail-0123456789abcdef0123456789abcdef.age", UploadID: "synthetic-multipart-secret"})
 			wantSuccess := status == 204 || status == 404
 			if (err == nil) != wantSuccess || requests != 1 {
 				t.Fatal("unexpected cleanup response or retry", status, requests, err)
@@ -44,7 +44,7 @@ func TestMultipartAbortNeverDeletesCompletedObjects(t *testing.T) {
 func TestMultipartAbortRejectsUnboundCheckpointBeforeNetworking(t *testing.T) {
 	d := s3Destination("resume")
 	c := Credentials{AccessKeyID: "synthetic-key", SecretAccessKey: "synthetic-secret"}
-	state := Checkpoint{Version: 1, Type: "s3", SHA256: strings.Repeat("a", 64), Bytes: 100, Name: "lanqin-0123456789abcdef0123456789abcdef.age", Phase: "uploading", UploadID: "synthetic-session", Binding: transferBinding(d, c)}
+	state := Checkpoint{Version: 1, Type: "s3", SHA256: strings.Repeat("a", 64), Bytes: 100, Name: "blue-mail-0123456789abcdef0123456789abcdef.age", Phase: "uploading", UploadID: "synthetic-session", Binding: transferBinding(d, c)}
 	for _, mutate := range []func(*Checkpoint){
 		func(s *Checkpoint) { s.Binding = "different-target" },
 		func(s *Checkpoint) { s.Name = "../unrelated" },
@@ -72,7 +72,7 @@ func TestMultipartAbortCompletingPhaseReportsUncertainCompletion(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer uploader.close()
-	err = uploader.(*s3Uploader).abort(t.Context(), Checkpoint{Name: "lanqin-0123456789abcdef0123456789abcdef.age", UploadID: "synthetic-multipart-secret", Phase: "completing"})
+	err = uploader.(*s3Uploader).abort(t.Context(), Checkpoint{Name: "blue-mail-0123456789abcdef0123456789abcdef.age", UploadID: "synthetic-multipart-secret", Phase: "completing"})
 	if err == nil || CleanupErrorCode(err) != "upload_completion_uncertain" {
 		t.Fatal("completing phase reported successful cleanup for an uncertain object", err)
 	}

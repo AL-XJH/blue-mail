@@ -11,8 +11,8 @@ import (
 	"runtime"
 	"strings"
 
-	"lanqin-email-api/internal/backup"
-	"lanqin-email-api/internal/backup/install"
+	"blue-mail-api/internal/backup"
+	"blue-mail-api/internal/backup/install"
 )
 
 type NativeImportResult struct {
@@ -92,7 +92,7 @@ func importNativeBackup(ctx context.Context, cfg Config, input, secret, expected
 	if err != nil || !os.SameFile(inputInfo, opened) {
 		return result, errNativeImportInvalid
 	}
-	directory, err := os.MkdirTemp(work, ".lanqin-native-import-")
+	directory, err := os.MkdirTemp(work, ".blue-mail-native-import-")
 	if err != nil {
 		return result, errNativeImportInvalid
 	}
@@ -185,14 +185,14 @@ func importNativeSnapshot(ctx context.Context, cfg Config, snapshot, reportSHA, 
 	}
 	databaseSHA := ""
 	for _, file := range report.Files {
-		if file.Kind == "database" && file.Destination == "data/lanqin-native.jsonl" {
+		if file.Kind == "database" && file.Destination == "data/blue-mail-native.jsonl" {
 			databaseSHA = file.SHA256
 		}
 	}
 	if len(databaseSHA) != 64 {
 		return result, errNativeImportSnapshot
 	}
-	_, rows, err := restoreNativeDatabaseRows(ctx, cfg, filepath.Join(snapshot, "data", "lanqin-native.jsonl"), limits.MaxBytes, databaseSHA)
+	_, rows, err := restoreNativeDatabaseRows(ctx, cfg, filepath.Join(snapshot, "data", "blue-mail-native.jsonl"), limits.MaxBytes, databaseSHA)
 	if err != nil {
 		return result, nativeImportFailure(ctx, err, errNativeImportSnapshot)
 	}

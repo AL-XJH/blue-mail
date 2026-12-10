@@ -39,7 +39,7 @@ func TestHTTPLoginCookieAuthenticatesMe(t *testing.T) {
 		t.Fatal(err)
 	}
 	client := &http.Client{Jar: jar}
-	response, err := client.Post(ts.URL+"/api/auth/login", "application/json", strings.NewReader(`{"email":"admin@lanqin.local","password":"ChangeMe123!"}`))
+	response, err := client.Post(ts.URL+"/api/auth/login", "application/json", strings.NewReader(`{"email":"admin@blue-mail.local","password":"ChangeMe123!"}`))
 	if err != nil {
 		t.Fatal(err)
 	}

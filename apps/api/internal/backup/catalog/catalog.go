@@ -56,7 +56,7 @@ func tag(entry Entry, key []byte) ([]byte, error) {
 		return nil, ErrInvalid
 	}
 	derived := make([]byte, 32)
-	if _, err := io.ReadFull(hkdf.New(sha256.New, key, nil, []byte("lanqin/backup/artifact-catalog/v1")), derived); err != nil {
+	if _, err := io.ReadFull(hkdf.New(sha256.New, key, nil, []byte("blue-mail/backup/artifact-catalog/v1")), derived); err != nil {
 		return nil, ErrInvalid
 	}
 	data, err := json.Marshal(entry)

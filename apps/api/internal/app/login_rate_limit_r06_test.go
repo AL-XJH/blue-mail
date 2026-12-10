@@ -18,20 +18,20 @@ func TestLoginRateLimitAccountLockIsPerClientIP(t *testing.T) {
 	var response loginTestResponse
 	for attempt := 1; attempt <= loginRateLimitAccountFailures+3; attempt++ {
 		response = doLoginTestRequest(t, server.URL, "198.51.100.60", map[string]string{
-			"email": "admin@lanqin.local", "password": "wrong-password",
+			"email": "admin@blue-mail.local", "password": "wrong-password",
 		})
 	}
 	if response.status != http.StatusTooManyRequests {
 		t.Fatalf("attacker IP not limited: status=%d", response.status)
 	}
 	response = doLoginTestRequest(t, server.URL, "198.51.100.60", map[string]string{
-		"email": "admin@lanqin.local", "password": "ChangeMe123!",
+		"email": "admin@blue-mail.local", "password": "ChangeMe123!",
 	})
 	if response.status != http.StatusTooManyRequests {
 		t.Fatalf("locked (account,IP) accepted correct password: status=%d", response.status)
 	}
 	response = doLoginTestRequest(t, server.URL, "198.51.100.61", map[string]string{
-		"email": "ADMIN@lanqin.local", "password": "ChangeMe123!",
+		"email": "ADMIN@blue-mail.local", "password": "ChangeMe123!",
 	})
 	if response.status != http.StatusOK {
 		t.Fatalf("owner from other IP blocked: status=%d body=%v", response.status, response.body)

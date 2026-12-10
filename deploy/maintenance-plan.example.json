@@ -3,24 +3,24 @@
   "mode": "all-in-one",
   "driver": "sqlite",
   "dockerPath": "/usr/bin/docker",
-  "projectDirectory": "/srv/lanqin",
-  "projectName": "lanqin",
+  "projectDirectory": "/srv/blue-mail",
+  "projectName": "blue-mail",
   "composeFiles": [
     {
-      "path": "/srv/lanqin/docker-compose.yml",
+      "path": "/srv/blue-mail/docker-compose.yml",
       "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
     }
   ],
   "environmentFile": {
-    "path": "/srv/lanqin/.env",
+    "path": "/srv/blue-mail/.env",
     "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
   },
-  "stateDir": "/srv/lanqin-maintenance/restore-001",
-  "workspace": "/srv/lanqin-maintenance/work-001",
+  "stateDir": "/srv/blue-mail-maintenance/restore-001",
+  "workspace": "/srv/blue-mail-maintenance/work-001",
   "targets": {
-    "data": "/srv/lanqin/data",
-    "mail": "/srv/lanqin/mail",
-    "dkim": "/srv/lanqin/dkim"
+    "data": "/srv/blue-mail/data",
+    "mail": "/srv/blue-mail/mail",
+    "dkim": "/srv/blue-mail/dkim"
   },
   "owners": {
     "data": { "uid": -1, "gid": -1 },
@@ -30,7 +30,7 @@
   "runtimeDataRoot": "/data",
   "runtimeMailRoot": "/var/mail/vhosts",
   "runtimeDKIMRoot": "/var/lib/rspamd/dkim",
-  "staged": "/srv/lanqin-recovery/attempt-001",
+  "staged": "/srv/blue-mail-recovery/attempt-001",
   "expectedReportSHA256": "0000000000000000000000000000000000000000000000000000000000000000",
   "stepTimeoutSeconds": 120,
   "healthTimeoutSeconds": 180

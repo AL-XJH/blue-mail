@@ -310,7 +310,7 @@ func (a *App) handleCreateExternalIMAPAccount(w http.ResponseWriter, r *http.Req
 		return
 	}
 	// 先真连一次再落库：账号存进去才发现连不上，用户看到的是「添加成功但用不了」。
-	// LANQIN_EXTERNAL_IMAP_VERIFY_ON_CREATE=0 可关掉（测试/内网环境）。
+	// BLUE_MAIL_EXTERNAL_IMAP_VERIFY_ON_CREATE=0 可关掉（测试/内网环境）。
 	var createdProbeFolders []externalIMAPRemoteFolder
 	if a.config().ExternalIMAPVerifyOnCreate {
 		probeCtx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
@@ -1530,7 +1530,7 @@ func (a *App) normalizeExternalIMAPPayload(ctx context.Context, req externalIMAP
 	}
 	// 明文 IMAP 等于把邮箱口令和整箱邮件交给同一网段：只允许回环地址
 	// （测试用），自建服务器请用 TLS 或 STARTTLS，确需放开时显式设
-	// LANQIN_EXTERNAL_IMAP_ALLOW_INSECURE=true。
+	// BLUE_MAIL_EXTERNAL_IMAP_ALLOW_INSECURE=true。
 	if req.TLSMode == externalIMAPPlain && !a.plaintextIMAPAllowed(req.Host) {
 		return req, errors.New("plaintext IMAP is only allowed for loopback hosts; use TLS or STARTTLS")
 	}
@@ -1667,7 +1667,7 @@ func (a *App) decryptExternalIMAPPassword(ciphertext string) (string, error) {
 func (a *App) externalIMAPKey() ([]byte, error) {
 	secret := strings.TrimSpace(a.config().ExternalIMAPSecretKey)
 	if secret == "" {
-		return nil, errors.New("LANQIN_EXTERNAL_IMAP_SECRET_KEY is required")
+		return nil, errors.New("BLUE_MAIL_EXTERNAL_IMAP_SECRET_KEY is required")
 	}
 	sum := sha256.Sum256([]byte(secret))
 	return sum[:], nil

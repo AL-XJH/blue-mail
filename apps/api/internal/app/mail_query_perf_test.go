@@ -44,11 +44,11 @@ func benchNewApp(tb testing.TB) *App {
 	dir := tb.TempDir()
 	cfg := Config{
 		Addr:              ":0",
-		DBPath:            filepath.Join(dir, "lanqin.db"),
+		DBPath:            filepath.Join(dir, "blue-mail.db"),
 		DataDir:           filepath.Join(dir, "data"),
-		CookieName:        "lanqin_test",
+		CookieName:        "blue_mail_test",
 		SessionTTLHours:   24,
-		AdminEmail:        "admin@lanqin.local",
+		AdminEmail:        "admin@blue-mail.local",
 		AdminPassword:     "ChangeMe123!",
 		PublicHostname:    "mail.example.test",
 		PublicBaseURL:     "http://localhost:5173",
@@ -103,7 +103,7 @@ func benchSeed(tb testing.TB, n int) (*App, context.Context, string) {
 		if _, err := stmt.ExecContext(ctx,
 			fmt.Sprintf("bench-msg-%d", i), mailboxID, folderIDs[i%len(folderIDs)],
 			fmt.Sprintf("uid-%d", i), fmt.Sprintf("<bench-%d@example.test>", i), thread,
-			fmt.Sprintf("subject %d", i), "sender@example.test", `["admin@lanqin.local"]`,
+			fmt.Sprintf("subject %d", i), "sender@example.test", `["admin@blue-mail.local"]`,
 			stamp, stamp, "snippet text", "body text", "<p>body</p>", read, i%11 == 0, 0, 2048, stamp, stamp,
 		); err != nil {
 			tb.Fatal(err)
@@ -261,7 +261,7 @@ func benchUser(tb testing.TB, a *App) *User {
 	if err := a.db.QueryRow(`SELECT user_id FROM mailboxes ORDER BY created_at LIMIT 1`).Scan(&uid); err != nil {
 		tb.Fatal(err)
 	}
-	return &User{ID: uid, Role: "admin", Email: "admin@lanqin.local"}
+	return &User{ID: uid, Role: "admin", Email: "admin@blue-mail.local"}
 }
 
 func benchHandlerReq(tb testing.TB, user *User, target string) *http.Request {

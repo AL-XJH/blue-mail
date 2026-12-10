@@ -14,7 +14,7 @@ func TestMailboxShareRenewalRequiresNewExpiry(t *testing.T) {
 	a := newTestApp(t)
 	ts := httptest.NewServer(a.Router())
 	defer ts.Close()
-	admin := loginAs(t, ts, "admin@lanqin.local", "ChangeMe123!")
+	admin := loginAs(t, ts, "admin@blue-mail.local", "ChangeMe123!")
 	domainID := mustDefaultDomainID(t, a)
 	ownerMailbox := createTestMailbox(t, admin, domainID, "renew-owner", "Renew Owner", "Password123!", nil)
 	targetMailbox := createTestMailbox(t, admin, domainID, "renew-target", "Renew Target", "Password123!", nil)

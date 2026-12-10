@@ -55,7 +55,7 @@ type logoPackStatus struct {
 var logoPackUpdateMu sync.Mutex
 
 func logoPackManifestURL() string {
-	return getenv("LANQIN_LOGO_MANIFEST_URL", defaultLogoPackManifestURL)
+	return getenv("BLUE_MAIL_LOGO_MANIFEST_URL", defaultLogoPackManifestURL)
 }
 
 func allowedLogoPackHost(host string) bool {
@@ -246,7 +246,7 @@ func downloadLogoPack(ctx context.Context, manifest logoPackManifest) (string, e
 		return "", errors.New("logo pack is too large")
 	}
 
-	tmp, err := os.CreateTemp("", "lanqin-logo-pack-*.tar.gz")
+	tmp, err := os.CreateTemp("", "blue-mail-logo-pack-*.tar.gz")
 	if err != nil {
 		return "", err
 	}

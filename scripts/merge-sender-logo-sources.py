@@ -525,7 +525,7 @@ def main() -> None:
             if dest.is_file() and dest.stat().st_size > 0:
                 return dom, slug, row, dest
             try:
-                req = urllib.request.Request(row["svg"], headers={"User-Agent": "lanqin-email logo sync"})
+                req = urllib.request.Request(row["svg"], headers={"User-Agent": "blue-mail logo sync"})
                 with urllib.request.urlopen(req, timeout=25) as resp:
                     data = resp.read()
                 if not data.lstrip().startswith(b"<svg") and b"<svg" not in data[:400]:
@@ -653,7 +653,7 @@ def main() -> None:
             for rel_try in (rel, rel.replace("/default.svg", "/color.svg")):
                 try:
                     req = urllib.request.Request(f"{args.thesvg_remote}/{rel_try}",
-                                                 headers={"User-Agent": "lanqin-email logo sync"})
+                                                 headers={"User-Agent": "blue-mail logo sync"})
                     with urllib.request.urlopen(req, timeout=25) as resp:
                         data = resp.read()
                     if b"<svg" not in data[:600]:
@@ -733,7 +733,7 @@ def main() -> None:
                 return stem, title, targets, dest
             try:
                 req = urllib.request.Request(f"{args.svgl_remote}/{rel}",
-                                             headers={"User-Agent": "lanqin-email logo sync"})
+                                             headers={"User-Agent": "blue-mail logo sync"})
                 with urllib.request.urlopen(req, timeout=25) as resp:
                     data = resp.read()
                 if b"<svg" not in data[:600]:

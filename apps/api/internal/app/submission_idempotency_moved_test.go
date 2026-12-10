@@ -15,7 +15,7 @@ func TestResubmissionAfterSentCopyMovedDoesNotResend(t *testing.T) {
 	stopTestWorkers(a)
 	a.updateConfig(func(cfg *Config) { cfg.SMTPHost = "smtp.example.test" })
 	ctx := context.Background()
-	user, mb, err := a.authenticateSubmission(ctx, "admin@lanqin.local", "ChangeMe123!")
+	user, mb, err := a.authenticateSubmission(ctx, "admin@blue-mail.local", "ChangeMe123!")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -8,7 +8,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"lanqin-email-api/internal/backup/online"
+	"blue-mail-api/internal/backup/online"
 )
 
 func exportRuntimeFixture(t *testing.T, schema string) (*sql.DB, string, string) {

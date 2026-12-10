@@ -10,7 +10,7 @@ import (
 	"os"
 	"strings"
 
-	"lanqin-email-api/internal/backup/catalog"
+	"blue-mail-api/internal/backup/catalog"
 )
 
 func runPublish(ctx context.Context, args []string, stdout, stderr io.Writer) error {
@@ -29,9 +29,9 @@ func runPublish(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	if *maxBytes < 1 || *maxBytes > catalog.MaxArtifactBytes {
 		return errors.New("--max-bytes must be between 1 byte and the API limit")
 	}
-	key, err := base64.StdEncoding.Strict().DecodeString(strings.TrimSpace(os.Getenv("LANQIN_BACKUP_SECRET_KEY")))
+	key, err := base64.StdEncoding.Strict().DecodeString(strings.TrimSpace(os.Getenv("BLUE_MAIL_BACKUP_SECRET_KEY")))
 	if err != nil || len(key) != 32 {
-		return errors.New("LANQIN_BACKUP_SECRET_KEY must be a Base64-encoded 32-byte key")
+		return errors.New("BLUE_MAIL_BACKUP_SECRET_KEY must be a Base64-encoded 32-byte key")
 	}
 	entry, err := catalog.Publish(ctx, *dir, *input, *digest, key, *maxBytes)
 	if err != nil {

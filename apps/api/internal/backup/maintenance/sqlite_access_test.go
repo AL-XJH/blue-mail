@@ -64,7 +64,7 @@ func TestComposePreflightProvesActualSQLiteReaderBeforeStopping(t *testing.T) {
 				t.Fatal("reader proof incorrect", scenario, err)
 			}
 			for _, call := range fake.calls {
-				if len(call) > len(composePrefix(cfg)) && call[0] == "compose" && strings.Join(call[len(composePrefix(cfg)):], " ") == "stop --timeout 30 lanqin-email" {
+				if len(call) > len(composePrefix(cfg)) && call[0] == "compose" && strings.Join(call[len(composePrefix(cfg)):], " ") == "stop --timeout 30 blue-mail" {
 					t.Fatal("preflight reader rejection stopped services")
 				}
 			}

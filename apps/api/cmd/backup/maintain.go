@@ -14,10 +14,10 @@ import (
 	"runtime"
 	"time"
 
-	"lanqin-email-api/internal/app"
-	"lanqin-email-api/internal/backup"
-	"lanqin-email-api/internal/backup/install"
-	"lanqin-email-api/internal/backup/maintenance"
+	"blue-mail-api/internal/app"
+	"blue-mail-api/internal/backup"
+	"blue-mail-api/internal/backup/install"
+	"blue-mail-api/internal/backup/maintenance"
 )
 
 type maintenanceCLIRequest struct {
@@ -105,7 +105,7 @@ func runMaintenanceWithExecutor(ctx context.Context, mode string, args []string,
 		if err != nil {
 			return errors.New("cannot calculate maintenance plan binding")
 		}
-		services := []string{"lanqin-email"}
+		services := []string{"blue-mail"}
 		if cfg.Mode == "stack" {
 			services = []string{"api", "postfix", "dovecot", "rspamd", "web", "nginx"}
 		}
@@ -243,7 +243,7 @@ func newMaintenanceInstallActions(cfg maintenance.Config, verifyRuntime func(con
 			configSHA, _ := maintenance.ConfigHash(cfg)
 			binding := maintenancePlanBinding{Version: 1, ConfigSHA256: configSHA, PlanSHA256: hex.EncodeToString(digest[:]), ReportSHA256: reportSHA}
 			if cfg.Driver == "sqlite" {
-				binding.DatabaseSHA256, err = maintenanceFileSHA256(ctx, filepath.Join(prepared.Path, "data", "lanqin.db"), limits.MaxBytes)
+				binding.DatabaseSHA256, err = maintenanceFileSHA256(ctx, filepath.Join(prepared.Path, "data", "blue-mail.db"), limits.MaxBytes)
 				if err != nil {
 					return install.JournalInfo{}, err
 				}
@@ -344,14 +344,14 @@ func resolveMaintenanceSource(ctx context.Context, cfg maintenance.Config) (stri
 		return cfg.Staged, hex.EncodeToString(digest), nil
 	}
 	if cfg.Driver == "sqlite" {
-		return app.ResolveWebRestoreAt(ctx, cfg.WebStateDB, cfg.WebRestoreRoot, cfg.WebRecordedRoot, os.Getenv("LANQIN_BACKUP_SECRET_KEY"), cfg.WebJob)
+		return app.ResolveWebRestoreAt(ctx, cfg.WebStateDB, cfg.WebRestoreRoot, cfg.WebRecordedRoot, os.Getenv("BLUE_MAIL_BACKUP_SECRET_KEY"), cfg.WebJob)
 	}
 	stateDSN, ok := os.LookupEnv(cfg.WebStateDSNEnv)
 	targetDSN, targetOK := os.LookupEnv(cfg.TargetDSNEnv)
 	if !ok || !targetOK || stateDSN == "" || targetDSN == "" || len(stateDSN) > 16384 || len(targetDSN) > 16384 || stateDSN == targetDSN {
 		return "", "", maintenance.ErrConfig
 	}
-	return app.ResolveWebNativeRestoreAt(ctx, cfg.Driver, stateDSN, cfg.WebRestoreRoot, cfg.WebRecordedRoot, os.Getenv("LANQIN_BACKUP_SECRET_KEY"), cfg.WebJob)
+	return app.ResolveWebNativeRestoreAt(ctx, cfg.Driver, stateDSN, cfg.WebRestoreRoot, cfg.WebRecordedRoot, os.Getenv("BLUE_MAIL_BACKUP_SECRET_KEY"), cfg.WebJob)
 }
 
 func readMaintenanceFile(name string, limit int64) ([]byte, error) {

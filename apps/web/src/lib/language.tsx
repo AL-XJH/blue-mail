@@ -2,7 +2,7 @@ import * as React from "react"
 
 export type Language = "zh-CN" | "zh-TW" | "en"
 
-const LANGUAGE_STORAGE_KEY = "lanqin:language"
+const LANGUAGE_STORAGE_KEY = "blue-mail:language"
 
 /**
  * 界面锁定为简体中文：不再根据浏览器语言或本地存储切换。
@@ -41,7 +41,7 @@ function initialActiveLanguage(): Language {
 const activeLanguage: Language = initialActiveLanguage()
 
 export function useLanguage() {
-  // 语言已锁定，不再订阅 storage / lanqin:language 事件。
+  // 语言已锁定，不再订阅 storage / blue-mail:language 事件。
   const [language] = React.useState<Language>(() => LOCKED_LANGUAGE)
   const setLanguage = React.useCallback((_nextLanguage: Language) => {
     /* 语言已锁定，忽略切换请求。 */

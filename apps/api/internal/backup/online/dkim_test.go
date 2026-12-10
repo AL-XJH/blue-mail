@@ -59,7 +59,7 @@ func TestDKIMCollectedFromFrozenOnlineDatabaseNotRotatedLiveState(t *testing.T) 
 	if err != nil || count != 1 {
 		t.Fatal("frozen keys not collected", count, err)
 	}
-	key, err := os.ReadFile(filepath.Join(dir, "mail.example.test.lanqin.key"))
+	key, err := os.ReadFile(filepath.Join(dir, "mail.example.test.blue-mail.key"))
 	if err != nil || !bytes.Equal(key, pemBytes) {
 		t.Fatal("collector used live rotation / wrong key", err)
 	}
@@ -67,7 +67,7 @@ func TestDKIMCollectedFromFrozenOnlineDatabaseNotRotatedLiveState(t *testing.T) 
 	if _, err := CollectDKIM(t.Context(), snapshot, root, 10); err == nil {
 		t.Fatal("collector overwrote an existing key")
 	}
-	after, _ := os.ReadFile(filepath.Join(dir, "mail.example.test.lanqin.key"))
+	after, _ := os.ReadFile(filepath.Join(dir, "mail.example.test.blue-mail.key"))
 	if !bytes.Equal(after, pemBytes) {
 		t.Fatal("existing key changed during failed attempt")
 	}
@@ -84,7 +84,7 @@ func TestDKIMCollectionRejectsUnsafeNamesMismatchAndPartialResults(t *testing.T)
 				t.Fatal(err)
 			}
 			dkimSchema(t, db)
-			domain, selector, public, private, limit := "z.example.test", "lanqin", pub, priv, 10
+			domain, selector, public, private, limit := "z.example.test", "blue-mail", pub, priv, 10
 			switch scenario {
 			case "domain-traversal":
 				domain = "z/../../escape"
@@ -99,7 +99,7 @@ func TestDKIMCollectionRejectsUnsafeNamesMismatchAndPartialResults(t *testing.T)
 			case "count-limit":
 				limit = 1
 			}
-			if _, err := db.Exec(`INSERT INTO domains VALUES('a.example.test','active','lanqin',?,?),(?,'active',?,?,?)`, pub, priv, domain, selector, public, private); err != nil {
+			if _, err := db.Exec(`INSERT INTO domains VALUES('a.example.test','active','blue-mail',?,?),(?,'active',?,?,?)`, pub, priv, domain, selector, public, private); err != nil {
 				db.Close()
 				t.Fatal(err)
 			}
@@ -145,7 +145,7 @@ func TestDKIMCollectionWholeSnapshotByteBudget(t *testing.T) {
 		t.Fatal(err)
 	}
 	dkimSchema(t, db)
-	if _, err := db.Exec(`INSERT INTO domains VALUES('a.example.test','active','lanqin',?,?),('b.example.test','active','lanqin',?,?)`, public, private, public, private); err != nil {
+	if _, err := db.Exec(`INSERT INTO domains VALUES('a.example.test','active','blue-mail',?,?),('b.example.test','active','blue-mail',?,?)`, public, private, public, private); err != nil {
 		db.Close()
 		t.Fatal(err)
 	}

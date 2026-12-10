@@ -10,7 +10,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"lanqin-email-api/internal/backup/maintenance"
+	"blue-mail-api/internal/backup/maintenance"
 )
 
 // Passwords are supplied through a private file, never a command-line value.

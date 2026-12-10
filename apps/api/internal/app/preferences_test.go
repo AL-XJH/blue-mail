@@ -13,7 +13,7 @@ func TestUserPreferenceShowRemoteImages(t *testing.T) {
 	client := &testClient{t: t, server: ts}
 
 	if code := client.do("POST", "/api/auth/login", map[string]string{
-		"email": "admin@lanqin.local", "password": "ChangeMe123!",
+		"email": "admin@blue-mail.local", "password": "ChangeMe123!",
 	}, nil); code != http.StatusOK {
 		t.Fatalf("login code=%d", code)
 	}

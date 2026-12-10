@@ -1,5 +1,5 @@
 compatibility_level = 3.6
-# 与 API 的 LANQIN_MAX_MESSAGE_MB（默认 35MB）对齐：Debian 默认 10MB，
+# 与 API 的 BLUE_MAIL_MAX_MESSAGE_MB（默认 35MB）对齐：Debian 默认 10MB，
 # 会让 API 接受、Postfix 拒收（552 5.3.4），10–35MB 的邮件发不出去。
 message_size_limit = 37748736
 # 容器里没有 /dev/log；写到 stdout 才能被 docker logs 收到。
@@ -11,7 +11,7 @@ inet_interfaces = all
 inet_protocols = all
 recipient_delimiter = +
 
-# SQLite maps read the same LanQin DB created by the Go API.
+# SQLite maps read the same BlueMail DB created by the Go API.
 virtual_mailbox_domains = sqlite:/etc/postfix/sqlite-domains.cf
 virtual_mailbox_maps = sqlite:/etc/postfix/sqlite-mailboxes.cf
 # 本服务使用邮箱域；显式清空，避免默认继承地址别名映射并误判统一收件域。
@@ -24,11 +24,11 @@ enable_original_recipient = no
 virtual_transport = lmtp:inet:dovecot:24
 virtual_mailbox_base = /var/mail/vhosts
 
-smtpd_banner = $myhostname ESMTP LanQin Email
+smtpd_banner = $myhostname ESMTP BlueMail Email
 smtpd_relay_restrictions = permit_mynetworks, reject_unauth_destination
 smtpd_recipient_restrictions = permit_mynetworks, reject_unauth_destination
 
-# 465/587 提交由 LanQin API 处理；Postfix 25 只负责入站和内部 relay。
+# 465/587 提交由 BlueMail API 处理；Postfix 25 只负责入站和内部 relay。
 smtpd_sasl_auth_enable = no
 smtpd_tls_cert_file = /etc/ssl/certs/ssl-cert-snakeoil.pem
 smtpd_tls_key_file = /etc/ssl/private/ssl-cert-snakeoil.key

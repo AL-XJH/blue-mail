@@ -15,7 +15,7 @@ func TestExplicitPermissionGroupsReplaceRegularFallback(t *testing.T) {
 	defer ts.Close()
 	admin := &testClient{t: t, server: ts}
 	var body map[string]any
-	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, &body); code != http.StatusOK {
+	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, &body); code != http.StatusOK {
 		t.Fatalf("admin login: %d", code)
 	}
 	limits := minimalLimits()

@@ -32,7 +32,7 @@ func TestInsertMessageAttachmentFailureRollbackDoesNotDeadlock(t *testing.T) {
 		MessageID:  "<attach-rollback@example.test>",
 		Subject:    "with attachment",
 		From:       "a@example.test",
-		To:         []string{"admin@lanqin.local"},
+		To:         []string{"admin@blue-mail.local"},
 		SentAt:     now,
 		ReceivedAt: now,
 		BodyText:   "body",
@@ -71,7 +71,7 @@ func TestMaildirSyncKeepsDuplicateMessageIDFiles(t *testing.T) {
 	a := newTestApp(t)
 	root := t.TempDir()
 	a.updateConfig(func(cfg *Config) { cfg.MaildirRoot = root })
-	mb, err := a.mailboxByAddress(context.Background(), "admin@lanqin.local")
+	mb, err := a.mailboxByAddress(context.Background(), "admin@blue-mail.local")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -173,7 +173,7 @@ func TestMaildirRenameKeepsSyntheticMessageID(t *testing.T) {
 	root := t.TempDir()
 	a.updateConfig(func(cfg *Config) { cfg.MaildirRoot = root })
 	ctx := context.Background()
-	mb, err := a.mailboxByAddress(ctx, "admin@lanqin.local")
+	mb, err := a.mailboxByAddress(ctx, "admin@blue-mail.local")
 	if err != nil {
 		t.Fatal(err)
 	}

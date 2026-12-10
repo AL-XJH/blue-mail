@@ -124,7 +124,7 @@ func checkedEnvironmentPaths(cfg Config) (environmentPaths, error) {
 	if err != nil {
 		return empty, ErrEnvironment
 	}
-	name := filepath.Base(cfg.EnvironmentFile.Path) + ".lanqin-" + configSHA[:16]
+	name := filepath.Base(cfg.EnvironmentFile.Path) + ".blue-mail-" + configSHA[:16]
 	return environmentPaths{live: cfg.EnvironmentFile.Path, old: filepath.Join(parent, name+".old"), staged: filepath.Join(parent, name+".new"), nextSaved: filepath.Join(parent, name+".next"), journal: filepath.Join(cfg.StateDir, "env.journal"), parent: parent, configSHA: configSHA}, nil
 }
 

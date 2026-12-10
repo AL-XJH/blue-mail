@@ -93,7 +93,7 @@ export function BackupDiscoveryPanel({
   return (
     <section
       className="min-w-0 space-y-4 rounded-lg border border-border/70 bg-muted/40 p-4 sm:p-5"
-      data-lanqin-i18n-ignore
+      data-blue-mail-i18n-ignore
     >
       <h3 className="text-sm font-medium">{uiText("从云端发现备份")}</h3>
       <form onSubmit={submit} className="space-y-4">
@@ -112,7 +112,7 @@ export function BackupDiscoveryPanel({
               <SelectTrigger id={`${id}-destination`} className="min-w-0">
                 <SelectValue placeholder={uiText("选择备份地点")} />
               </SelectTrigger>
-              <SelectContent data-lanqin-i18n-ignore>
+              <SelectContent data-blue-mail-i18n-ignore>
                 {choices.map((d) => (
                   <SelectItem key={d.id} value={d.id}>
                     {d.name}

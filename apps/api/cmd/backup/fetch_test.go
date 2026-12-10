@@ -13,7 +13,7 @@ import (
 	"strings"
 	"testing"
 
-	"lanqin-email-api/internal/backup/storage"
+	"blue-mail-api/internal/backup/storage"
 )
 
 type fetchFixture struct {
@@ -44,7 +44,7 @@ func newFetchFixture(t *testing.T) fetchFixture {
 	}
 	content := []byte("age-encryption.org/v1\nsynthetic test ciphertext bytes")
 	hash := sha256.Sum256(content)
-	return fetchFixture{config: config, output: filepath.Join(dir, "fetched.age"), receipt: hex.EncodeToString(hash[:]), object: "lanqin-" + strings.Repeat("a", 32) + ".age", data: content, cfg: cfg}
+	return fetchFixture{config: config, output: filepath.Join(dir, "fetched.age"), receipt: hex.EncodeToString(hash[:]), object: "blue-mail-" + strings.Repeat("a", 32) + ".age", data: content, cfg: cfg}
 }
 
 func (f fetchFixture) args(destination string) []string {

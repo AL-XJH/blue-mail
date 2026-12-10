@@ -316,7 +316,7 @@ func (a *App) handleTestTelegramSettings(w http.ResponseWriter, r *http.Request)
 		respondError(w, http.StatusTooManyRequests, "please wait before testing Telegram again")
 		return
 	}
-	if err := a.deliverTelegramMessage(r.Context(), settings, telegramNotificationPayload{Text: "LanQin Email Telegram 通知测试成功。"}, "", "", 0); err != nil {
+	if err := a.deliverTelegramMessage(r.Context(), settings, telegramNotificationPayload{Text: "BlueMail Email Telegram 通知测试成功。"}, "", "", 0); err != nil {
 		a.recordTelegramSettingsError(r.Context(), user.ID, err)
 		respondError(w, http.StatusBadGateway, err.Error())
 		return
@@ -546,7 +546,7 @@ func telegramDisplayName(from string) string {
 
 // telegramReceivedStamp 收信时间：固定写绝对时间「12/04 17:41」。
 // 不用「今天」这种相对说法——消息留在聊天里，第二天再看就是错的。
-// 时间按 LANQIN_RULE_TIMEZONE 折算，和规则里的日期条件保持同一个时区。
+// 时间按 BLUE_MAIL_RULE_TIMEZONE 折算，和规则里的日期条件保持同一个时区。
 func telegramReceivedStamp(receivedAt string) string {
 	received := parseTime(strings.TrimSpace(receivedAt))
 	if received.IsZero() {
@@ -1166,7 +1166,7 @@ func (a *App) callTelegramAPI(ctx context.Context, token, method string, payload
 		return telegramAPIResponse{}, &telegramDeliveryError{message: "failed to create Telegram request", permanent: true}
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", "LanQin-Email-Telegram/1.0")
+	req.Header.Set("User-Agent", "BlueMail-Telegram/1.0")
 	resp, err := telegramAPIClient.Do(req)
 	if err != nil {
 		return telegramAPIResponse{}, &telegramDeliveryError{message: "Telegram request failed"}
@@ -1252,7 +1252,7 @@ func (a *App) decryptNotificationSecret(value string) (string, error) {
 func (a *App) notificationEncryptionKey() ([]byte, error) {
 	secret := strings.TrimSpace(a.config().NotificationSecretKey)
 	if secret == "" {
-		return nil, errors.New("LANQIN_NOTIFICATION_SECRET_KEY is required")
+		return nil, errors.New("BLUE_MAIL_NOTIFICATION_SECRET_KEY is required")
 	}
 	sum := sha256.Sum256([]byte(secret))
 	return sum[:], nil

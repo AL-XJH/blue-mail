@@ -19,8 +19,8 @@ import (
 	"time"
 	"unicode"
 
-	"lanqin-email-api/internal/backup"
-	"lanqin-email-api/internal/backup/online"
+	"blue-mail-api/internal/backup"
+	"blue-mail-api/internal/backup/online"
 )
 
 var errBackupSnapshotInvalid = errors.New("online backup contains unsupported or inconsistent references")
@@ -162,7 +162,7 @@ func prepareOnlineBackup(ctx context.Context, cfg Config, workspace string, opts
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		createdDirectory, err := os.MkdirTemp(workspace, ".lanqin-online-*")
+		createdDirectory, err := os.MkdirTemp(workspace, ".blue-mail-online-*")
 		if err != nil {
 			return nil, online.ErrFileIO
 		}
@@ -378,9 +378,9 @@ func collectOnlineBackup(ctx context.Context, cfg Config, directory string, data
 		return report, online.ErrFileIO
 	}
 	defer root.Close()
-	databaseName := "data/lanqin.db"
+	databaseName := "data/blue-mail.db"
 	if cfg.DBDriver != databaseDriverSQLite {
-		databaseName = "data/lanqin-native.jsonl"
+		databaseName = "data/blue-mail-native.jsonl"
 	}
 	for _, name := range []string{databaseName, "mail/.placeholder", "dkim/.placeholder"} {
 		if err := budget.parents(root, name); err != nil {

@@ -1,4 +1,4 @@
-module lanqin-email-api
+module blue-mail-api
 
 go 1.27.4
 

@@ -15,7 +15,7 @@ func TestApplyRuleToExistingMatchesWholeMailboxInBatches(t *testing.T) {
 	defer ts.Close()
 	client := &testClient{t: t, server: ts}
 	var login map[string]any
-	if code := client.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
+	if code := client.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
 		t.Fatalf("login code=%d", code)
 	}
 	ctx := context.Background()
@@ -96,7 +96,7 @@ func TestApplyRuleToExistingHonorsAddressOperators(t *testing.T) {
 	defer ts.Close()
 	client := &testClient{t: t, server: ts}
 	var login map[string]any
-	if code := client.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
+	if code := client.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
 		t.Fatalf("login code=%d", code)
 	}
 	ctx := context.Background()
@@ -155,7 +155,7 @@ func TestApplyRuleToExistingHonorsAddressOperators(t *testing.T) {
 		return read
 	}
 
-	// newTestApp 自带一封系统欢迎信（system@lanqin.local，To 是本邮箱），
+	// newTestApp 自带一封系统欢迎信（system@blue-mail.local，To 是本邮箱），
 	// 计数用总数而不是我们自己插入的 3 封。
 	var total int
 	if err := a.db.QueryRow(`SELECT COUNT(*) FROM messages WHERE mailbox_id=?`, mailboxID).Scan(&total); err != nil {

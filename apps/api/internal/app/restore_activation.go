@@ -6,7 +6,7 @@ import (
 	"os"
 	"path/filepath"
 
-	"lanqin-email-api/internal/backup"
+	"blue-mail-api/internal/backup"
 )
 
 var errRestoreIncomplete = errors.New("restore data is not activated; complete explicit install or rollback before starting services")

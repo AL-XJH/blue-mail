@@ -12,8 +12,8 @@ import (
 	"path/filepath"
 	"strings"
 
-	"lanqin-email-api/internal/backup"
-	"lanqin-email-api/internal/backup/install"
+	"blue-mail-api/internal/backup"
+	"blue-mail-api/internal/backup/install"
 )
 
 type WebMaintenanceSource struct {

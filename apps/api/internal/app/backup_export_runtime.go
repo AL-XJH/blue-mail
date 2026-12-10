@@ -7,7 +7,7 @@ import (
 	"io/fs"
 	"os"
 
-	"lanqin-email-api/internal/backup/online"
+	"blue-mail-api/internal/backup/online"
 )
 
 var errBackupExportRuntime = errors.New("cannot safely exclude runtime backup jobs from export")

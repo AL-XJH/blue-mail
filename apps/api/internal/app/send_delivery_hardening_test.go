@@ -57,7 +57,7 @@ func TestSettingsRejectsClearingSMTPHost(t *testing.T) {
 	ts := httptest.NewServer(a.Router())
 	defer ts.Close()
 	client := &testClient{t: t, server: ts}
-	if code := client.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
+	if code := client.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
 		t.Fatalf("login code=%d", code)
 	}
 	var body map[string]any
@@ -86,7 +86,7 @@ func TestRetrySendQueueRejectsUnknownDeliveryOutcome(t *testing.T) {
 	ts := httptest.NewServer(a.Router())
 	defer ts.Close()
 	client := &testClient{t: t, server: ts}
-	if code := client.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
+	if code := client.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
 		t.Fatalf("login code=%d", code)
 	}
 	user, mb := defaultAdminUserAndMailbox(t, a)
@@ -94,7 +94,7 @@ func TestRetrySendQueueRejectsUnknownDeliveryOutcome(t *testing.T) {
 	id, err := a.enqueueSend(context.Background(), sendQueueInput{
 		UserID: user.ID, MailboxID: mb.ID, MessageID: "<unknown-outcome@example.test>", Source: sendSourceWebmail,
 		MailFrom: mb.Address, HeaderFrom: mb.Address, Recipients: []string{"person@example.test"},
-		MIMEBytes: []byte("From: admin@lanqin.local\r\nTo: person@example.test\r\nSubject: unknown\r\n\r\nbody"), Now: now,
+		MIMEBytes: []byte("From: admin@blue-mail.local\r\nTo: person@example.test\r\nSubject: unknown\r\n\r\nbody"), Now: now,
 	})
 	if err != nil {
 		t.Fatal(err)

@@ -14,7 +14,7 @@ func testServerClient(t *testing.T, a *App) (*httptest.Server, *testClient) {
 	ts := httptest.NewServer(a.Router())
 	t.Cleanup(ts.Close)
 	client := &testClient{t: t, server: ts}
-	if code := client.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
+	if code := client.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
 		t.Fatalf("login code=%d", code)
 	}
 	return ts, client

@@ -7,8 +7,8 @@ import (
 )
 
 func TestLiveLogoPackFromGitHub(t *testing.T) {
-	if os.Getenv("LANQIN_LIVE_LOGO_TEST") == "" {
-		t.Skip("set LANQIN_LIVE_LOGO_TEST=1 to download the live GitHub logo pack")
+	if os.Getenv("BLUE_MAIL_LIVE_LOGO_TEST") == "" {
+		t.Skip("set BLUE_MAIL_LIVE_LOGO_TEST=1 to download the live GitHub logo pack")
 	}
 	manifest, err := fetchLogoPackManifest(context.Background())
 	if err != nil {

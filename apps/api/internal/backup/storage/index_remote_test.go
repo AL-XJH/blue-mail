@@ -19,7 +19,7 @@ import (
 	"testing"
 	"time"
 
-	"lanqin-email-api/internal/backup"
+	"blue-mail-api/internal/backup"
 )
 
 type recoveryProtocolFixture struct {
@@ -63,7 +63,7 @@ func newRecoveryProtocolFixture(t *testing.T, kind string, data []byte, sha stri
 			base = "/backup-bucket/"
 		}
 		if kind == "s3" && r.URL.Query().Get("list-type") == "2" {
-			if r.Method != "GET" || r.URL.Query().Get("prefix") != d.S3.Prefix+"/lanqin-" {
+			if r.Method != "GET" || r.URL.Query().Get("prefix") != d.S3.Prefix+"/blue-mail-" {
 				t.Error("S3 discovery escaped selected prefix")
 			}
 			w.Header().Set("Content-Type", "application/xml")
@@ -142,7 +142,7 @@ func (f *recoveryProtocolFixture) serveDrive(t *testing.T, w http.ResponseWriter
 	t.Helper()
 	if r.Method == "GET" && r.URL.Path == "/drive/v3/files" {
 		q := r.URL.Query().Get("q")
-		if !strings.Contains(q, "'"+f.d.Drive.FolderID+"' in parents") || !strings.Contains(q, "lanqinRecoveryIndex") || r.URL.Query().Get("spaces") != "drive" {
+		if !strings.Contains(q, "'"+f.d.Drive.FolderID+"' in parents") || !strings.Contains(q, "blueMailRecoveryIndex") || r.URL.Query().Get("spaces") != "drive" {
 			t.Error("Drive discovery escaped bound folder")
 		}
 		files := []driveRecoveryFile{}
@@ -209,7 +209,7 @@ func (f *recoveryProtocolFixture) serveDrive(t *testing.T, w http.ResponseWriter
 				w.Write(f.data)
 				return
 			}
-			json.NewEncoder(w).Encode(map[string]any{"parents": []string{f.d.Drive.FolderID}, "appProperties": map[string]string{"lanqinDestination": f.d.ID, "lanqinSHA256": f.sha}})
+			json.NewEncoder(w).Encode(map[string]any{"parents": []string{f.d.Drive.FolderID}, "appProperties": map[string]string{"blueMailDestination": f.d.ID, "blueMailSHA256": f.sha}})
 			return
 		}
 		file, exists := f.files[id]
@@ -397,9 +397,9 @@ func TestRecoveryRemoteRejectsDriveScopeChangesAndConflictingDuplicates(t *testi
 				case "wrong-folder":
 					item.Parents = []string{"foreign-folder"}
 				case "foreign-id":
-					item.Properties["lanqinDestination"] = "foreign-original-id"
+					item.Properties["blueMailDestination"] = "foreign-original-id"
 				case "foreign-name":
-					item.Name = "lanqin-recovery-other-object" + recoveryIndexSuffix
+					item.Name = "blue-mail-recovery-other-object" + recoveryIndexSuffix
 				case "duplicate-valid", "duplicate-conflict", "duplicate-size-mismatch":
 					duplicate := item
 					duplicate.ID = "duplicate-sidecar"

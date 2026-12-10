@@ -20,17 +20,17 @@ import (
 	"testing"
 	"time"
 
+	"blue-mail-api/internal/backup"
+	"blue-mail-api/internal/backup/install"
+	"blue-mail-api/internal/backup/nativedb"
+	"blue-mail-api/internal/backup/storage"
 	"filippo.io/age"
-	"lanqin-email-api/internal/backup"
-	"lanqin-email-api/internal/backup/install"
-	"lanqin-email-api/internal/backup/nativedb"
-	"lanqin-email-api/internal/backup/storage"
 )
 
 func TestNativeDatabaseBackupRestoreContract(t *testing.T) {
 	for _, driver := range []string{databaseDriverMySQL, databaseDriverPostgres} {
 		t.Run(driver, func(t *testing.T) {
-			prefix := "LANQIN_TEST_NATIVE_" + strings.ToUpper(driver)
+			prefix := "BLUE_MAIL_TEST_NATIVE_" + strings.ToUpper(driver)
 			sourceDSN, targetDSN := os.Getenv(prefix+"_SOURCE_DSN"), os.Getenv(prefix+"_TARGET_DSN")
 			if sourceDSN == "" || targetDSN == "" {
 				t.Skip("isolated native source and EMPTY target DSNs not configured")
@@ -40,7 +40,7 @@ func TestNativeDatabaseBackupRestoreContract(t *testing.T) {
 			}
 			root := t.TempDir()
 			cfg := Config{DBDriver: driver, DBDSN: sourceDSN, DataDir: filepath.Join(root, "source-data"), MaildirRoot: filepath.Join(root, "source-mail"), AdminEmail: "admin@native.test", AdminPassword: "SyntheticNative123!", PublicHostname: "native.test", PublicBaseURL: "http://localhost:18034", AllowInsecureHTTP: true}
-			cfg.CookieName, cfg.SessionTTLHours = "lanqin_test", 24
+			cfg.CookieName, cfg.SessionTTLHours = "blue_mail_test", 24
 			if err := os.MkdirAll(cfg.MaildirRoot, 0o700); err != nil {
 				t.Fatal(err)
 			}
@@ -277,7 +277,7 @@ func TestNativeDatabaseBackupRestoreContract(t *testing.T) {
 				bad.Close()
 			}
 			assertNativeInstallationPreparation(t, a, targetCfg, root, encrypted.Bytes(), identity.String(), hex.EncodeToString(digest[:]), draft.ID)
-			if executable, cliTarget := os.Getenv("LANQIN_TEST_BACKUP_CLI"), os.Getenv(prefix+"_CLI_DSN"); executable != "" && cliTarget != "" {
+			if executable, cliTarget := os.Getenv("BLUE_MAIL_TEST_BACKUP_CLI"), os.Getenv(prefix+"_CLI_DSN"); executable != "" && cliTarget != "" {
 				archive := filepath.Join(root, "public-cli.age")
 				keyFile := filepath.Join(root, "public-identity.txt")
 				if err := os.WriteFile(keyFile, []byte(identity.String()), 0o600); err != nil {
@@ -286,7 +286,7 @@ func TestNativeDatabaseBackupRestoreContract(t *testing.T) {
 				workspace := privateBackupTestDir(t)
 				environment := []string{}
 				for _, item := range os.Environ() {
-					if !strings.HasPrefix(item, "LANQIN_") {
+					if !strings.HasPrefix(item, "BLUE_MAIL_") {
 						environment = append(environment, item)
 					}
 				}
@@ -407,7 +407,7 @@ func assertNativeInstallationPreparation(t *testing.T, source *App, cfg Config, 
 	if err := source.db.QueryRowContext(t.Context(), "SELECT status FROM send_queue WHERE id='native-send'").Scan(&status); err != nil || status != "queued" {
 		t.Fatal("preparation changed original database", err)
 	}
-	if _, err := os.Lstat(filepath.Join(p.Path, "data", "lanqin-native.jsonl")); !os.IsNotExist(err) {
+	if _, err := os.Lstat(filepath.Join(p.Path, "data", "blue-mail-native.jsonl")); !os.IsNotExist(err) {
 		t.Fatal("old runtime database dump was shipped as live data")
 	}
 	if _, err := ActivateNativeInstallation(t.Context(), cfg, "nonexistent-journal", targets, true); err == nil {
@@ -670,7 +670,7 @@ func simulateNativeCommittedTrees(t *testing.T, prepared string, targets install
 	for i, directory := range []string{targets.Data, targets.Mail, targets.DKIM} {
 		name := []string{"data", "mail", "dkim"}[i]
 		old, new := strings.Repeat("a", 32), strings.Repeat("b", 32)
-		if err := os.WriteFile(filepath.Join(directory, ".lanqin-restore-"+txn), []byte("old\n"+old+"\n"), 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(directory, ".blue-mail-restore-"+txn), []byte("old\n"+old+"\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.Rename(directory, directory+".rollback-"+txn); err != nil {
@@ -697,11 +697,11 @@ func simulateNativeCommittedTrees(t *testing.T, prepared string, targets install
 			t.Fatal(err)
 		}
 		if name == "data" {
-			if err := os.Remove(filepath.Join(directory, ".lanqin-restore-not-activated")); err != nil {
+			if err := os.Remove(filepath.Join(directory, ".blue-mail-restore-not-activated")); err != nil {
 				t.Fatal(err)
 			}
 		}
-		if err := os.WriteFile(filepath.Join(directory, ".lanqin-restore-"+txn), []byte("new\n"+new+"\n"), 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(directory, ".blue-mail-restore-"+txn), []byte("new\n"+new+"\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		roots = append(roots, map[string]string{"Name": name, "Target": directory, "OldToken": old, "NewToken": new})
@@ -853,8 +853,8 @@ func assertNativeWebBackup(t *testing.T, a *App, identity *age.X25519Identity) {
 
 func assertNativeWebImportCLI(t *testing.T, a *App, jobID, container, reportSHA, ciphertextSHA, recordedRoot string) {
 	t.Helper()
-	targetDSN := os.Getenv("LANQIN_TEST_NATIVE_" + strings.ToUpper(a.config().DBDriver) + "_WEB_DSN")
-	executable := os.Getenv("LANQIN_TEST_BACKUP_CLI")
+	targetDSN := os.Getenv("BLUE_MAIL_TEST_NATIVE_" + strings.ToUpper(a.config().DBDriver) + "_WEB_DSN")
+	executable := os.Getenv("BLUE_MAIL_TEST_BACKUP_CLI")
 	if targetDSN == "" || executable == "" {
 		t.Log("isolated WEB target DSN/CLI absent; Web import subprocess not exercised")
 		return
@@ -866,7 +866,7 @@ func assertNativeWebImportCLI(t *testing.T, a *App, jobID, container, reportSHA,
 	cfg := Config{DBDriver: a.config().DBDriver, DBDSN: targetDSN}
 	// A report can remain authenticated while a later payload changes. Both
 	// original and copied-byte validation must run before creating target tables.
-	dumpPath := filepath.Join(container, "snapshot", "data", "lanqin-native.jsonl")
+	dumpPath := filepath.Join(container, "snapshot", "data", "blue-mail-native.jsonl")
 	dump, err := os.ReadFile(dumpPath)
 	if err != nil {
 		t.Fatal(err)
@@ -895,11 +895,11 @@ func assertNativeWebImportCLI(t *testing.T, a *App, jobID, container, reportSHA,
 	}
 	environment := []string{}
 	for _, item := range os.Environ() {
-		if !strings.HasPrefix(item, "LANQIN_") && !strings.HasPrefix(item, "NATIVE_SYNTHETIC_") {
+		if !strings.HasPrefix(item, "BLUE_MAIL_") && !strings.HasPrefix(item, "NATIVE_SYNTHETIC_") {
 			environment = append(environment, item)
 		}
 	}
-	environment = append(environment, "NATIVE_SYNTHETIC_TARGET_DSN="+targetDSN, "NATIVE_SYNTHETIC_STATE_DSN="+a.config().DBDSN, "LANQIN_BACKUP_SECRET_KEY="+a.config().BackupSecretKey)
+	environment = append(environment, "NATIVE_SYNTHETIC_TARGET_DSN="+targetDSN, "NATIVE_SYNTHETIC_STATE_DSN="+a.config().DBDSN, "BLUE_MAIL_BACKUP_SECRET_KEY="+a.config().BackupSecretKey)
 	run := func(args ...string) []byte {
 		command := exec.CommandContext(t.Context(), executable, args...)
 		command.Env = environment

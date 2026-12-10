@@ -33,7 +33,7 @@ func insertInboxMessage(t *testing.T, a *App, ctx context.Context, mailboxID, me
 		MessageID:  messageID,
 		Subject:    "invariant",
 		From:       "sender@example.test",
-		To:         []string{"admin@lanqin.local"},
+		To:         []string{"admin@blue-mail.local"},
 		SentAt:     now,
 		ReceivedAt: now,
 		BodyText:   "body",
@@ -144,7 +144,7 @@ func TestTrashDeleteRemovesRowFilesAndAttachments(t *testing.T) {
 	msg := storedMessage{
 		MailboxID: mailboxID, FolderID: trashID, MessageUID: newID("uid"),
 		MessageID: "<inv-trash@example.test>", Subject: "with attachment",
-		From: "sender@example.test", To: []string{"admin@lanqin.local"},
+		From: "sender@example.test", To: []string{"admin@blue-mail.local"},
 		SentAt: now, ReceivedAt: now, BodyText: "body",
 	}
 	attachments := []AttachmentInput{{Filename: "a.txt", ContentType: "text/plain", ContentBase64: "aGVsbG8="}}

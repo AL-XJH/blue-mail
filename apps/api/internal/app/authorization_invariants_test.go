@@ -18,14 +18,14 @@ func TestCreateMailboxRejectsAnotherUsersLoginAddress(t *testing.T) {
 	defer ts.Close()
 	admin := &testClient{t: t, server: ts}
 	var login map[string]any
-	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
+	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
 		t.Fatalf("admin login=%d", code)
 	}
 	domainID := mustDefaultDomainID(t, a)
 	// victim 只有登录账号，还没有邮箱（这正是可从创建接口绕过的窗口）。
 	var victim AdminUser
 	if code := admin.do("POST", "/api/admin/users", map[string]any{
-		"email": "ceo@lanqin.local", "displayName": "CEO", "role": "user", "password": "Password123!",
+		"email": "ceo@blue-mail.local", "displayName": "CEO", "role": "user", "password": "Password123!",
 	}, &victim); code != http.StatusCreated {
 		t.Fatalf("create victim user=%d", code)
 	}
@@ -38,7 +38,7 @@ func TestCreateMailboxRejectsAnotherUsersLoginAddress(t *testing.T) {
 		t.Fatalf("mailbox reusing another user's login address=%d body=%v, want 400", code, body)
 	}
 	var count int
-	if err := a.db.QueryRow(`SELECT COUNT(*) FROM mailboxes WHERE address=?`, "ceo@lanqin.local").Scan(&count); err != nil {
+	if err := a.db.QueryRow(`SELECT COUNT(*) FROM mailboxes WHERE address=?`, "ceo@blue-mail.local").Scan(&count); err != nil {
 		t.Fatal(err)
 	}
 	if count != 0 {
@@ -64,12 +64,12 @@ func TestAliasSourceCannotShadowMailboxAddress(t *testing.T) {
 	defer ts.Close()
 	admin := &testClient{t: t, server: ts}
 	var login map[string]any
-	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@lanqin.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
+	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, &login); code != http.StatusOK {
 		t.Fatalf("admin login=%d", code)
 	}
 	domainID := mustDefaultDomainID(t, a)
 	box := createTestMailbox(t, admin, domainID, "sales", "Sales", "Password123!", nil)
-	adminBox, err := a.mailboxByAddress(t.Context(), "admin@lanqin.local")
+	adminBox, err := a.mailboxByAddress(t.Context(), "admin@blue-mail.local")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -135,7 +135,7 @@ func (c *ComposeController) inspectPostfixArchives(ctx context.Context, cfg Conf
 		if environment["MAIL_CONFIG"] != "" && environment["MAIL_CONFIG"] != "/etc/postfix" {
 			return nil, nil, postfixInspectionError("verify Postfix container environment", errors.New("MAIL_CONFIG is not /etc/postfix"))
 		}
-		if strings.EqualFold(container.Config.Labels["com.docker.compose.oneoff"], "true") && (container.Config.Labels["lanqin.backup.maintenance"] != "verify-native" || len(container.Config.Entrypoint) != 1 || container.Config.Entrypoint[0] != "/usr/local/bin/lanqin-backup" || len(container.Config.Cmd) == 0 || container.Config.Cmd[0] != "verify-native") {
+		if strings.EqualFold(container.Config.Labels["com.docker.compose.oneoff"], "true") && (container.Config.Labels["blue-mail.backup.maintenance"] != "verify-native" || len(container.Config.Entrypoint) != 1 || container.Config.Entrypoint[0] != "/usr/local/bin/blue-mail-backup" || len(container.Config.Cmd) == 0 || container.Config.Cmd[0] != "verify-native") {
 			return nil, nil, ErrPostfixQueue
 		}
 		archive, err := c.invoke(ctx, cfg, []string{"cp", container.ID + ":/var/spool/postfix", "-"})
