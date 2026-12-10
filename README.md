@@ -29,10 +29,11 @@ curl -fsSL https://raw.githubusercontent.com/AL-XJH/blue-mail/main/install.sh | 
 脚本会检查/安装 Docker、生成 `.env` 与各类密钥、拉取发布镜像、启动并等到 `/readyz` 通过，
 最后打印访问地址与管理员账号密码。默认装到 `/opt/blue-mail`。
 
+默认不需要域名。装完用 `http://<服务器IP>:28369` 访问并登录。域名、证书与证书续期在后台 `/admin` 的「域名证书」里配置。
+
 非交互示例：
 
 ```bash
-BLUE_MAIL_HOSTNAME=mail.example.com \
 BLUE_MAIL_ADMIN_EMAIL=admin@example.com \
 BLUE_MAIL_ADMIN_PASSWORD='改成你的强密码' \
 curl -fsSL https://raw.githubusercontent.com/AL-XJH/blue-mail/main/install.sh | bash
@@ -79,14 +80,14 @@ cd apps/api && gofmt -l . && go build ./... && go vet ./... && TZ=UTC go test ./
 
 ```bash
 # 单容器
-cp deploy/.env.example .env      # 填域名、管理员、TLS 证书路径
+cp deploy/.env.example .env      # 填管理员邮箱与密码；域名不是必填
 docker compose -f deploy/docker-compose.yml up -d
-curl -sk https://<你的域名>/readyz
+curl -s http://<服务器IP>:28369/readyz
 ```
 
-关键环境变量：`BLUE_MAIL_PUBLIC_HOSTNAME`、`BLUE_MAIL_PUBLIC_BASE_URL`、`BLUE_MAIL_ADMIN_EMAIL`、`BLUE_MAIL_ADMIN_PASSWORD`、`BLUE_MAIL_TLS_CERT_FILE` / `BLUE_MAIL_TLS_KEY_FILE`、`BLUE_MAIL_DATA_DIR`（默认 `/data`）。
+关键环境变量：`BLUE_MAIL_ADMIN_EMAIL`、`BLUE_MAIL_ADMIN_PASSWORD`、`BLUE_MAIL_HTTP_PORT`（默认 28369）、`BLUE_MAIL_PUBLIC_BASE_URL`（浏览器访问地址，IP 访问写 `http://<IP>:28369`）、`BLUE_MAIL_DATA_DIR`（默认 `/data`）。域名与证书在后台配置；`BLUE_MAIL_PUBLIC_HOSTNAME` 可选。
 
-对外只开 80/443、25、465、587、993、995；8080 与 DNS 端口留在容器内部。第三方客户端走 SMTP 465/587、IMAP 993、POP3 995，证书须匹配 `BLUE_MAIL_PUBLIC_HOSTNAME`。
+对外默认开放 28369（Web，映射容器 80）、25、465、587、993、995；443 默认不发布，启用方法见 [`deploy/README.md`](./deploy/README.md) 的「域名与证书」。8080 与 DNS 端口留在容器内部。第三方客户端走 SMTP 465/587、IMAP 993、POP3 995，证书由 `BLUE_MAIL_TLS_CERT_FILE` / `BLUE_MAIL_TLS_KEY_FILE` 指定，须匹配 `BLUE_MAIL_PUBLIC_HOSTNAME`。
 
 备份与恢复、原生机部署、镜像构建分别见 [`deploy/README.md`](./deploy/README.md)、[`docs/native-deployment.md`](./docs/native-deployment.md)、[`docs/docker-release-build.md`](./docs/docker-release-build.md)。
 

@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-: "${BLUE_MAIL_PUBLIC_HOSTNAME:=mail.example.com}"
+: "${BLUE_MAIL_PUBLIC_HOSTNAME:=}"
 : "${BLUE_MAIL_DATA_DIR:=/data}"
 : "${BLUE_MAIL_DB_PATH:=/data/blue-mail.db}"
 : "${BLUE_MAIL_DB_DRIVER:=sqlite}"
@@ -98,8 +98,15 @@ if [ -n "$BLUE_MAIL_SUBMISSION_ADDR$BLUE_MAIL_SUBMISSION_TLS_ADDR" ] && { [ "$TL
 fi
 export BLUE_MAIL_SUBMISSION_ADDR BLUE_MAIL_SUBMISSION_TLS_ADDR
 
-postconf -e "myhostname = ${BLUE_MAIL_PUBLIC_HOSTNAME}"
-postconf -e "myorigin = ${BLUE_MAIL_PUBLIC_HOSTNAME}"
+# Postfix 的 myhostname 必须是域名。未配置域名或填了 IP 时 postfix 会启动失败，
+# 所以这里改用占位名；IP:端口 访问仍然可用，只是外部收信要等配置域名后才生效。
+POSTFIX_HOSTNAME="${BLUE_MAIL_PUBLIC_HOSTNAME}"
+if [ -z "$POSTFIX_HOSTNAME" ] || printf '%s' "$POSTFIX_HOSTNAME" | grep -Eq '^[0-9]{1,3}(\.[0-9]{1,3}){3}$' || printf '%s' "$POSTFIX_HOSTNAME" | grep -q ':'; then
+	POSTFIX_HOSTNAME="localhost.localdomain"
+	echo "warning: 未配置域名，外部收信不可用（BLUE_MAIL_PUBLIC_HOSTNAME 为空或为 IP，Postfix 使用占位名 localhost.localdomain）" >&2
+fi
+postconf -e "myhostname = ${POSTFIX_HOSTNAME}"
+postconf -e "myorigin = ${POSTFIX_HOSTNAME}"
 postconf -e "smtpd_tls_cert_file = ${TLS_CERT}"
 postconf -e "smtpd_tls_key_file = ${TLS_KEY}"
 postconf -e "virtual_transport = lmtp:inet:127.0.0.1:24"

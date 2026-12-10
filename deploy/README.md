@@ -10,25 +10,24 @@
 curl -fsSL https://raw.githubusercontent.com/AL-XJH/blue-mail/main/install.sh | bash
 ```
 
-交互式会问三件事：邮件服务器主机名、Webmail 对外地址、管理员邮箱。密码不给就随机生成并回显一次。
+交互式会问两件事：Webmail 访问地址（默认 `http://<本机IP>:28369`）和管理员邮箱。域名不需要，密码不给就随机生成并回显一次。
 非交互（脚本化）时全部走环境变量：
 
 ```bash
-BLUE_MAIL_HOSTNAME=mail.example.com \
 BLUE_MAIL_ADMIN_EMAIL=admin@example.com \
 BLUE_MAIL_ADMIN_PASSWORD='改成你的强密码' \
 curl -fsSL https://raw.githubusercontent.com/AL-XJH/blue-mail/main/install.sh | bash
 ```
 
 默认装到 `/opt/blue-mail`（`BLUE_MAIL_DIR` 可改），默认版本为脚本内 `v1.0.1`（`BLUE_MAIL_VERSION` 可改）。
-宿主 80/443 被占用时用 `BLUE_MAIL_HTTP_PORT` / `BLUE_MAIL_HTTPS_PORT` 换端口。
+Web 默认映射到宿主 28369（容器 80），改端口用 `BLUE_MAIL_HTTP_PORT`。443 默认不发布，启用方法见下文「域名与证书」。
 
 也可以完全手工：
 
 ```bash
 cd deploy
 cp .env.example .env
-# 修改 BLUE_MAIL_PUBLIC_HOSTNAME / BLUE_MAIL_PUBLIC_BASE_URL / BLUE_MAIL_ADMIN_EMAIL / BLUE_MAIL_ADMIN_PASSWORD
+# 修改 BLUE_MAIL_PUBLIC_BASE_URL（http://<服务器IP>:28369）/ BLUE_MAIL_ADMIN_EMAIL / BLUE_MAIL_ADMIN_PASSWORD；域名不必填
 docker compose pull
 docker compose up -d
 ```
@@ -377,7 +376,26 @@ Client Secret 保存在现有 `system_settings` 中，接口和前端只显示�
 - 用户可在个人邮箱管理中接入外部 IMAP 账号；默认关闭，可在后台“系统设置 > 外部 IMAP”开启并配置密钥/OAuth。本地存储模式会同步到 BlueMail，远端直连模式每次从远端读取。启用前必须配置外部 IMAP 密码加密密钥，默认不允许连接 localhost / 内网 / link-local IMAP 主机。Gmail / Microsoft 365 / Outlook OAuth2 需要在对应控制台配置回调地址：`/api/external-imap-oauth/gmail/callback` 或 `/api/external-imap-oauth/outlook/callback`。
 - send-as v1 支持本人邮箱、启用的别名转发 source 指向本人邮箱，或数据库表 `send_as_grants` 中显式授权的地址。
 
-## 邮件客户端 TLS 证书
+## 域名与证书（后台配置）
+
+首次安装不需要域名。域名、证书和续期都在管理后台 `/admin` 的「域名证书」里配置，不写进 `.env`。
+
+- 访问地址：IP 访问写 `http://<IP>:28369`；配了域名后改成 `https://域名`。
+- 证书来源三选一：「无（仅 HTTP）」、「手动上传 PEM」（证书链叶子证书在前，加私钥）、「ACME DNS-01」（选 DNS 服务商，目前只有 Cloudflare，填 API Token、注册邮箱和域名）。
+- 续期：勾选「到期前 30 天自动续期」后，容器每天检查一次到期时间并续期。页面上的「续期」按钮可立即执行。ACME 只能签发给域名，不能给 IP。
+- 证书私钥与 DNS Token 需要 `BLUE_MAIL_NOTIFICATION_SECRET_KEY`。未配置时保存会被 400 拒绝。
+- 手动上传或签发成功后，证书链与私钥文件写到宿主机 `./data/tls/fullchain.pem` 与 `./data/tls/privkey.pem`（私钥权限 0600）。
+
+### 启用 443
+
+默认不发布 443。all-in-one 镜像里的 nginx 只监听容器 80，所以只在 compose 里加 443 映射，不会得到 HTTPS 服务。两种做法：
+
+1. 推荐：宿主机用 Nginx、宝塔或 Caddy 终止 TLS，证书使用 `./data/tls/` 下的文件，并反代到 `http://127.0.0.1:28369`。反代要保留 `X-Forwarded-Proto: https`，API 据此给会话 Cookie 加 `Secure`（需要 `BLUE_MAIL_TRUSTED_PROXY_COUNT=1`，`.env.example` 默认即是）。
+2. 容器内直接 HTTPS：自备带 `listen 443 ssl` 的 nginx 配置，挂载替换 `/etc/nginx/conf.d/default.conf`，再在 `docker-compose.yml` 的 `ports` 下加 `- "${BLUE_MAIL_HTTPS_PORT:-443}:443"`。仓库没有提供这份配置，该做法未验证。
+
+## 邮件客户端 TLS 证书（环境变量）
+
+后台「域名证书」保存的证书不接入 SMTP/IMAP/POP3 端口，这些端口仍由下面的环境变量决定。
 
 Web 站点可以由宿主机 Nginx / 宝塔反代到容器 `80`，但 SMTP/IMAP/POP3 端口不会使用 Web 反代的证书。
 如果第三方客户端连接 `993/995` 时提示证书是 `localhost`，说明 Dovecot 仍在使用容器自带的测试证书。BlueMail API 的 SMTP `465/587` submission 不会使用自签测试证书；启用前必须配置可读的真实证书。

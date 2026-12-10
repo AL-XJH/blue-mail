@@ -74,6 +74,7 @@ func newAppWithConfigOnly(cfg Config) *App {
 type App struct {
 	collectionMu                   sync.Mutex
 	settingsUpdateMu               sync.Mutex
+	certRenewMu                    sync.Mutex
 	cfgPtr                         atomic.Pointer[Config]
 	db                             *sql.DB
 	log                            *slog.Logger
@@ -255,6 +256,7 @@ func New(cfg Config, logger *slog.Logger) (*App, error) {
 	a.startWorker(func() { a.externalIMAPWorker(workerCtx) })
 	a.startWorker(func() { a.smtpEventsCleanupWorker(workerCtx) })
 	a.startWorker(func() { a.sessionCleanupWorker(workerCtx) })
+	a.startWorker(func() { a.domainCertificateWorker(workerCtx) })
 	if _, err := a.backupCipher(); err != nil {
 		// 静默跳过会让「备份计划从此不执行」变成没人发现的故障。
 		if a.log != nil {

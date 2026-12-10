@@ -1,0 +1,534 @@
+package app
+
+import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/pem"
+	"errors"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Domain certificate settings live under /admin ("域名证书"), not in .env. They
+// are stored in system_settings with the other instance settings, so they
+// survive restarts. A fresh install serves plain HTTP on the host IP, and a
+// domain plus certificate can be added later without touching the environment.
+const (
+	certSourceNone    = "none"
+	certSourceManual  = "manual"
+	certSourceACMEDNS = "acme_dns"
+
+	certKeySource       = "tlsCertificateSource"
+	certKeyChainPEM     = "tlsCertificatePem"
+	certKeyPrivateKey   = "tlsPrivateKeyPem"
+	certKeyACMEProvider = "acmeDnsProvider"
+	certKeyACMEToken    = "acmeDnsApiToken"
+	certKeyACMEDomain   = "acmeDomain"
+	certKeyACMEEmail    = "acmeEmail"
+	certKeyACMEAccount  = "acmeAccountKeyPem"
+	certKeyAutoRenew    = "acmeAutoRenew"
+	certKeyLastRenewed  = "acmeLastRenewedAt"
+	certKeyLastError    = "acmeLastError"
+
+	// certRenewBefore is the window the daily worker renews in.
+	certRenewBefore = 30 * 24 * time.Hour
+	// certCheckInterval is how often the worker checks the expiry date.
+	certCheckInterval = 24 * time.Hour
+	// certFilesDirName is the directory under DataDir that nginx reads from.
+	certFilesDirName = "tls"
+	certLastErrorMax = 500
+)
+
+type domainCertificateUpdate struct {
+	AccessURL      string `json:"accessUrl"`
+	PublicHostname string `json:"publicHostname"`
+	Source         string `json:"source"`
+	CertificatePEM string `json:"certificatePem"`
+	PrivateKeyPEM  string `json:"privateKeyPem"`
+	DNSProvider    string `json:"dnsProvider"`
+	DNSAPIToken    string `json:"dnsApiToken"`
+	Domain         string `json:"domain"`
+	ACMEEmail      string `json:"acmeEmail"`
+	AutoRenew      *bool  `json:"autoRenew"`
+}
+
+type domainCertificateView struct {
+	AccessURL           string                 `json:"accessUrl"`
+	PublicHostname      string                 `json:"publicHostname"`
+	Source              string                 `json:"source"`
+	Certificate         *domainCertificateInfo `json:"certificate"`
+	ACME                domainCertificateACME  `json:"acme"`
+	SecretKeyConfigured bool                   `json:"secretKeyConfigured"`
+}
+
+type domainCertificateInfo struct {
+	Subject  string    `json:"subject"`
+	DNSNames []string  `json:"dnsNames"`
+	NotAfter time.Time `json:"notAfter"`
+}
+
+// domainCertificateACME never carries the DNS API token or the account key. The
+// token is reported only as "configured" plus its last four characters.
+type domainCertificateACME struct {
+	DNSProvider        string `json:"dnsProvider"`
+	Domain             string `json:"domain"`
+	Email              string `json:"email"`
+	APITokenConfigured bool   `json:"apiTokenConfigured"`
+	APITokenHint       string `json:"apiTokenHint"`
+	AutoRenew          bool   `json:"autoRenew"`
+	LastRenewedAt      string `json:"lastRenewedAt"`
+	LastError          string `json:"lastError"`
+}
+
+func (a *App) handleGetDomainCertificate(w http.ResponseWriter, r *http.Request) {
+	view, err := a.domainCertificateSnapshot(r.Context())
+	if err != nil {
+		respondError(w, http.StatusInternalServerError, "读取域名证书设置失败")
+		return
+	}
+	respondJSON(w, http.StatusOK, view)
+}
+
+// handleUpdateDomainCertificate validates the whole request first and only then
+// writes anything: certificate files, then system_settings, then the in-memory
+// config. A rejected request leaves the stored state and the running config
+// unchanged.
+func (a *App) handleUpdateDomainCertificate(w http.ResponseWriter, r *http.Request) {
+	var req domainCertificateUpdate
+	if err := decodeJSON(r, &req); err != nil {
+		badRequest(w, err)
+		return
+	}
+	a.settingsUpdateMu.Lock()
+	defer a.settingsUpdateMu.Unlock()
+	ctx := r.Context()
+	cfg := *a.config()
+	secretKey := strings.TrimSpace(cfg.NotificationSecretKey)
+	stored, err := a.readSystemSettingMap(ctx)
+	if err != nil {
+		respondError(w, http.StatusInternalServerError, "读取域名证书设置失败")
+		return
+	}
+
+	// Access address, domain, and plain-http flag are instance-level boundaries.
+	// handleUpdateSystemSettings already restricts them to super administrators,
+	// and this endpoint must not be a way around that rule.
+	currentBaseURL := currentPublicBaseURLOrigin(cfg.PublicBaseURL)
+	currentHostname := normalizeHostname(cfg.PublicHostname)
+	nextBaseURL, nextHostname, nextAllowInsecure := currentBaseURL, currentHostname, cfg.AllowInsecureHTTP
+	if raw := strings.TrimSpace(req.AccessURL); raw != "" {
+		origin, err := normalizeAccessURL(raw)
+		if err != nil {
+			badRequest(w, err)
+			return
+		}
+		nextBaseURL = origin
+		// IP access is plain http. The cookie flag follows the request protocol,
+		// so turning this on only affects CORS and the other publicBaseUrl checks.
+		if strings.HasPrefix(origin, "http://") {
+			nextAllowInsecure = true
+		}
+	}
+	if raw := strings.TrimSpace(req.PublicHostname); raw != "" {
+		hostname := normalizeHostname(raw)
+		if problem := publicHostnameProblem(hostname); problem != "" {
+			badRequest(w, errors.New(problem))
+			return
+		}
+		nextHostname = hostname
+	}
+	transportChanged := nextBaseURL != currentBaseURL || nextHostname != currentHostname || nextAllowInsecure != cfg.AllowInsecureHTTP
+	if transportChanged {
+		actor := currentUser(r)
+		if actor == nil || actor.Role != "admin" {
+			respondError(w, http.StatusForbidden, "只有超级管理员可以修改访问地址、域名与明文 HTTP 设置")
+			return
+		}
+	}
+
+	source := strings.TrimSpace(req.Source)
+	if source == "" {
+		source = certificateSourceOf(stored)
+	}
+	now := a.now().UTC()
+	values := map[string]string{}
+	if transportChanged {
+		if nextBaseURL != "" {
+			values["publicBaseUrl"] = nextBaseURL
+		}
+		if nextHostname != "" {
+			values["publicHostname"] = nextHostname
+		}
+		values["allowInsecureHttp"] = strconv.FormatBool(nextAllowInsecure)
+	}
+	autoRenew := stored[certKeyAutoRenew] == "true"
+	if req.AutoRenew != nil {
+		autoRenew = *req.AutoRenew
+	}
+	values[certKeyAutoRenew] = strconv.FormatBool(autoRenew)
+
+	// Files written to disk for nginx. Written before the database update so a
+	// failed write does not leave settings that claim a certificate is in place.
+	var fileWrite func() error
+
+	switch source {
+	case certSourceNone:
+		values[certKeySource] = certSourceNone
+		values[certKeyChainPEM] = ""
+		values[certKeyPrivateKey] = ""
+		values[certKeyLastError] = ""
+		fileWrite = func() error { return removeTLSFiles(cfg.DataDir) }
+	case certSourceManual:
+		if secretKey == "" {
+			badRequest(w, errors.New("未配置 BLUE_MAIL_NOTIFICATION_SECRET_KEY，拒绝保存证书私钥"))
+			return
+		}
+		leaf, err := parseCertificateChain(req.CertificatePEM, req.PrivateKeyPEM, now)
+		if err != nil {
+			badRequest(w, err)
+			return
+		}
+		if nextHostname != "" && leaf.VerifyHostname(nextHostname) != nil {
+			badRequest(w, errors.New("证书不包含域名 "+nextHostname+"，请上传覆盖该域名的证书"))
+			return
+		}
+		chainPEM := strings.TrimSpace(req.CertificatePEM)
+		keyPEM := strings.TrimSpace(req.PrivateKeyPEM)
+		sealedKey, err := a.sealSettingSecret(keyPEM)
+		if err != nil {
+			respondError(w, http.StatusInternalServerError, "加密证书私钥失败")
+			return
+		}
+		values[certKeySource] = certSourceManual
+		values[certKeyChainPEM] = chainPEM
+		values[certKeyPrivateKey] = sealedKey
+		values[certKeyLastError] = ""
+		fileWrite = func() error { return writeTLSFiles(cfg.DataDir, chainPEM, keyPEM) }
+	case certSourceACMEDNS:
+		if secretKey == "" {
+			badRequest(w, errors.New("未配置 BLUE_MAIL_NOTIFICATION_SECRET_KEY，拒绝保存 DNS API Token"))
+			return
+		}
+		provider := strings.ToLower(strings.TrimSpace(req.DNSProvider))
+		if provider == "" {
+			provider = stored[certKeyACMEProvider]
+		}
+		if provider != "cloudflare" {
+			badRequest(w, errors.New("当前只支持 Cloudflare 作为 DNS-01 服务商"))
+			return
+		}
+		domain := normalizeHostname(req.Domain)
+		if domain == "" {
+			domain = normalizeHostname(stored[certKeyACMEDomain])
+		}
+		if domain == "" {
+			badRequest(w, errors.New("请填写用于证书的域名"))
+			return
+		}
+		if net.ParseIP(domain) != nil {
+			badRequest(w, errors.New("ACME 证书不能签发给 IP 地址，请填写域名"))
+			return
+		}
+		if problem := publicHostnameProblem(domain); problem != "" {
+			badRequest(w, errors.New("证书域名无效："+problem))
+			return
+		}
+		email := strings.TrimSpace(req.ACMEEmail)
+		if email == "" {
+			email = stored[certKeyACMEEmail]
+		}
+		if !strings.Contains(email, "@") {
+			badRequest(w, errors.New("ACME 注册邮箱格式不正确"))
+			return
+		}
+		token := strings.TrimSpace(req.DNSAPIToken)
+		if token != "" {
+			sealedToken, err := a.sealSettingSecret(token)
+			if err != nil {
+				respondError(w, http.StatusInternalServerError, "加密 DNS API Token 失败")
+				return
+			}
+			values[certKeyACMEToken] = sealedToken
+		} else if a.openSettingSecret(stored[certKeyACMEToken]) == "" {
+			badRequest(w, errors.New("请填写 DNS API Token"))
+			return
+		}
+		values[certKeySource] = certSourceACMEDNS
+		values[certKeyACMEProvider] = provider
+		values[certKeyACMEDomain] = domain
+		values[certKeyACMEEmail] = email
+		values[certKeyLastError] = ""
+	default:
+		badRequest(w, errors.New("证书来源只能是 none、manual 或 acme_dns"))
+		return
+	}
+
+	if fileWrite != nil {
+		if err := fileWrite(); err != nil {
+			respondError(w, http.StatusInternalServerError, "写入证书文件失败")
+			return
+		}
+	}
+	if err := a.saveDomainCertificateValues(ctx, values, now); err != nil {
+		respondError(w, http.StatusInternalServerError, "保存域名证书设置失败")
+		return
+	}
+	if transportChanged {
+		a.updateConfig(func(c *Config) {
+			c.PublicBaseURL = nextBaseURL
+			c.PublicHostname = nextHostname
+			c.AllowInsecureHTTP = nextAllowInsecure
+		})
+	}
+	view, err := a.domainCertificateSnapshot(ctx)
+	if err != nil {
+		respondError(w, http.StatusInternalServerError, "读取域名证书设置失败")
+		return
+	}
+	respondJSON(w, http.StatusOK, view)
+}
+
+// handleRenewDomainCertificate runs an ACME DNS-01 issuance now, without waiting
+// for the daily worker.
+func (a *App) handleRenewDomainCertificate(w http.ResponseWriter, r *http.Request) {
+	if err := a.renewDomainCertificate(r.Context()); err != nil {
+		badRequest(w, err)
+		return
+	}
+	view, err := a.domainCertificateSnapshot(r.Context())
+	if err != nil {
+		respondError(w, http.StatusInternalServerError, "读取域名证书设置失败")
+		return
+	}
+	respondJSON(w, http.StatusOK, view)
+}
+
+// normalizeAccessURL accepts only an origin (scheme://host[:port]), which is the
+// form the browser sends as Origin. Plain http is allowed for IP access.
+func normalizeAccessURL(raw string) (string, error) {
+	parsed, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || parsed.Host == "" || parsed.User != nil {
+		return "", errors.New("访问地址必须是 http(s)://主机[:端口]，例如 http://203.0.113.5:28369")
+	}
+	if parsed.Scheme != "http" && parsed.Scheme != "https" {
+		return "", errors.New("访问地址只能是 http 或 https")
+	}
+	if parsed.RawQuery != "" || parsed.Fragment != "" || strings.Trim(parsed.Path, "/") != "" {
+		return "", errors.New("访问地址只接受源地址，不能带路径、查询参数或结尾斜杠")
+	}
+	return publicBaseURLOrigin(parsed), nil
+}
+
+func currentPublicBaseURLOrigin(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed == nil {
+		return raw
+	}
+	return publicBaseURLOrigin(parsed)
+}
+
+// parseCertificateChain checks that the PEM chain and private key pair up, and
+// that the leaf certificate is not expired. The leaf must come first in the chain.
+func parseCertificateChain(chainPEM, keyPEM string, now time.Time) (*x509.Certificate, error) {
+	chainPEM = strings.TrimSpace(chainPEM)
+	keyPEM = strings.TrimSpace(keyPEM)
+	if chainPEM == "" || keyPEM == "" {
+		return nil, errors.New("手动上传需要同时提供证书链和私钥")
+	}
+	pair, err := tls.X509KeyPair([]byte(chainPEM), []byte(keyPEM))
+	if err != nil {
+		return nil, errors.New("证书链与私钥无法配对，请检查 PEM 内容（叶子证书需在最前）")
+	}
+	leaf, err := x509.ParseCertificate(pair.Certificate[0])
+	if err != nil {
+		return nil, errors.New("证书 PEM 无法解析")
+	}
+	if now.After(leaf.NotAfter) {
+		return nil, errors.New("证书已过期，请上传有效证书")
+	}
+	return leaf, nil
+}
+
+// parseLeafCertificate returns the first CERTIFICATE block in a stored chain.
+func parseLeafCertificate(chainPEM string) (*x509.Certificate, error) {
+	rest := []byte(chainPEM)
+	for {
+		var block *pem.Block
+		block, rest = pem.Decode(rest)
+		if block == nil {
+			return nil, errors.New("no certificate")
+		}
+		if block.Type == "CERTIFICATE" {
+			return x509.ParseCertificate(block.Bytes)
+		}
+	}
+}
+
+// certificateNeedsRenewal reports whether the certificate expires within the
+// renewal window. A missing certificate always needs issuance.
+func certificateNeedsRenewal(notAfter, now time.Time) bool {
+	if notAfter.IsZero() {
+		return true
+	}
+	return !now.Add(certRenewBefore).Before(notAfter)
+}
+
+func certificateSourceOf(stored map[string]string) string {
+	if source := stored[certKeySource]; source != "" {
+		return source
+	}
+	return certSourceNone
+}
+
+// readSystemSettingMap loads every system_settings row. Certificate settings
+// are read together so one request sees a consistent set of values.
+func (a *App) readSystemSettingMap(ctx context.Context) (map[string]string, error) {
+	rows, err := a.db.QueryContext(ctx, `SELECT key,value FROM system_settings`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]string{}
+	for rows.Next() {
+		var key, value string
+		if err := rows.Scan(&key, &value); err != nil {
+			return nil, err
+		}
+		out[key] = value
+	}
+	return out, rows.Err()
+}
+
+// saveDomainCertificateValues upserts the given keys in one transaction, using
+// the same upsert form as the instance settings writer.
+func (a *App) saveDomainCertificateValues(ctx context.Context, values map[string]string, now time.Time) error {
+	if len(values) == 0 {
+		return nil
+	}
+	keyColumn := keyColumnSQL(databaseDriverSQLite)
+	stamp := now.Format(time.RFC3339Nano)
+	tx, err := a.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for key, value := range values {
+		query := upsertSQL(databaseDriverSQLite, `INSERT INTO system_settings(`+keyColumn+`,value,updated_at) VALUES(?,?,?)`, `(`+keyColumn+`)`,
+			`value=excluded.value,updated_at=excluded.updated_at`,
+			`value=VALUES(value),updated_at=VALUES(updated_at)`)
+		if _, err := tx.ExecContext(ctx, query, key, value, stamp); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func (a *App) domainCertificateSnapshot(ctx context.Context) (domainCertificateView, error) {
+	cfg := a.config()
+	stored, err := a.readSystemSettingMap(ctx)
+	if err != nil {
+		return domainCertificateView{}, err
+	}
+	token := a.openSettingSecret(stored[certKeyACMEToken])
+	view := domainCertificateView{
+		AccessURL:           cfg.PublicBaseURL,
+		PublicHostname:      cfg.PublicHostname,
+		Source:              certificateSourceOf(stored),
+		SecretKeyConfigured: strings.TrimSpace(cfg.NotificationSecretKey) != "",
+		ACME: domainCertificateACME{
+			DNSProvider:        stored[certKeyACMEProvider],
+			Domain:             stored[certKeyACMEDomain],
+			Email:              stored[certKeyACMEEmail],
+			APITokenConfigured: stored[certKeyACMEToken] != "",
+			APITokenHint:       tokenHint(token),
+			AutoRenew:          stored[certKeyAutoRenew] == "true",
+			LastRenewedAt:      stored[certKeyLastRenewed],
+			LastError:          stored[certKeyLastError],
+		},
+	}
+	if leaf, err := parseLeafCertificate(stored[certKeyChainPEM]); err == nil {
+		view.Certificate = &domainCertificateInfo{
+			Subject:  leaf.Subject.CommonName,
+			DNSNames: leaf.DNSNames,
+			NotAfter: leaf.NotAfter.UTC(),
+		}
+	}
+	return view, nil
+}
+
+// tokenHint shows the last four characters of a DNS token. A token that could
+// not be decrypted (the key is missing or wrong) gets no hint, because the
+// ciphertext tail would say nothing useful.
+func tokenHint(token string) string {
+	if token == "" || strings.HasPrefix(token, "enc:v1:") {
+		return ""
+	}
+	runes := []rune(token)
+	if len(runes) <= 8 {
+		return "****"
+	}
+	return "****" + string(runes[len(runes)-4:])
+}
+
+// writeTLSFiles puts the chain and key where nginx can read them. The key is
+// written with mode 0600. The directory is refused when DataDir is empty, so a
+// relative path cannot send the key into the working directory.
+func writeTLSFiles(dataDir, chainPEM, keyPEM string) error {
+	if strings.TrimSpace(dataDir) == "" {
+		return errors.New("数据目录未配置，无法写入证书文件")
+	}
+	dir := filepath.Join(dataDir, certFilesDirName)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	if err := writeFileReplace(filepath.Join(dir, "fullchain.pem"), []byte(chainPEM+"\n"), 0o644); err != nil {
+		return err
+	}
+	return writeFileReplace(filepath.Join(dir, "privkey.pem"), []byte(keyPEM+"\n"), 0o600)
+}
+
+func removeTLSFiles(dataDir string) error {
+	if strings.TrimSpace(dataDir) == "" {
+		return errors.New("数据目录未配置，无法删除证书文件")
+	}
+	dir := filepath.Join(dataDir, certFilesDirName)
+	for _, name := range []string{"fullchain.pem", "privkey.pem"} {
+		if err := os.Remove(filepath.Join(dir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
+}
+
+// writeFileReplace writes through a temp file in the same directory and renames
+// it into place, so a reader never sees a half-written PEM.
+func writeFileReplace(path string, data []byte, mode os.FileMode) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".tls-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmpName, mode); err != nil {
+		return err
+	}
+	return os.Rename(tmpName, path)
+}

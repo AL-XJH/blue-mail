@@ -1,5 +1,6 @@
 import { DomainCollectionDialog } from "@/components/domain-collection-dialog"
 import { BackupDestinationsSection } from "@/components/backup-destinations-section"
+import { DomainCertificateSection } from "@/components/domain-certificate-section"
 import { localizePermissionInfo, permissionMessages } from "@/lib/permission-translations"
 import { dnsCheckMessage, dnsStatusLabel } from "@/lib/diagnostic-messages"
 import { uiMessage, type UiText, uiText, useLanguage as useUiLanguage } from "@/lib/language"
@@ -259,6 +260,7 @@ export function AdminPage() {
             />
           )}
           {section === "domains" && <DomainsSection domains={domainItems} />}
+          {section === "domainCertificate" && <DomainCertificateSection />}
           {section === "mailboxes" && (
             <MailboxesSection mailboxes={mailboxItems} users={userItems} domains={domainItems} />
           )}

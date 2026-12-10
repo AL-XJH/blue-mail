@@ -2,9 +2,11 @@ services:
   blue-mail:
     image: ${BLUE_MAIL_IMAGE:-ghcr.io/al-xjh/blue-mail:latest}
     env_file: .env
+    # Web 默认映射到宿主 28369（IP:28369 直接访问，不需要域名）。改端口改 .env 的
+    # BLUE_MAIL_HTTP_PORT。443 默认不发布：配好证书并确认容器内 443 可用后，再加一行
+    # "${BLUE_MAIL_HTTPS_PORT:-443}:443"，见 deploy/README.md。
     ports:
-      - "80:80"
-      - "443:443"
+      - "${BLUE_MAIL_HTTP_PORT:-28369}:80"
       - "25:25"
       - "465:465"
       - "587:587"

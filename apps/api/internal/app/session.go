@@ -26,6 +26,29 @@ func (a *App) secureCookies() bool {
 	return !a.config().AllowInsecureHTTP
 }
 
+// secureCookieFor decides the Secure flag of the session cookie from the protocol
+// this request actually arrived on. Judging by publicBaseUrl alone breaks IP
+// access: a browser on http://IP:port refuses to store a Secure cookie, so login
+// returns 200 and the page silently stays on the login form.
+//
+// A request counts as HTTPS when it terminated TLS here, or when a configured
+// trusted reverse proxy (TrustedProxyCount > 0) reports X-Forwarded-Proto: https.
+// The header is only honored behind a trusted proxy because a direct client could
+// otherwise send it. The rightmost value is the one the nearest proxy appended.
+func (a *App) secureCookieFor(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	if r.TLS != nil {
+		return true
+	}
+	if a.config().TrustedProxyCount > 0 {
+		values := strings.Split(r.Header.Get("X-Forwarded-Proto"), ",")
+		return strings.EqualFold(strings.TrimSpace(values[len(values)-1]), "https")
+	}
+	return false
+}
+
 func (a *App) issueSession(w http.ResponseWriter, r *http.Request, userID string) error {
 	token := randomToken()
 	sessionID := newID("ses")
@@ -44,7 +67,7 @@ func (a *App) issueSession(w http.ResponseWriter, r *http.Request, userID string
 		MaxAge:   int(time.Until(expires).Seconds()),
 		HttpOnly: true,
 		SameSite: http.SameSiteLaxMode,
-		Secure:   a.secureCookies(),
+		Secure:   a.secureCookieFor(r),
 	})
 	return nil
 }
