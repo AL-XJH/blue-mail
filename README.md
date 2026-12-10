@@ -21,6 +21,25 @@
 
 </div>
 
+## 界面预览
+
+<table>
+<tr>
+<td align="center"><img src="docs/screenshots/webmail-inbox.png" width="480" alt="收件箱：未读邮件加粗并带蓝点，已读邮件保持常规字重"><br>收件箱：未读与已读混排</td>
+<td align="center"><img src="docs/screenshots/webmail-detail.png" width="480" alt="邮件详情：正文与附件"><br>邮件详情与附件</td>
+</tr>
+<tr>
+<td align="center"><img src="docs/screenshots/webmail-folder.png" width="480" alt="自定义文件夹：财务"><br>自定义文件夹</td>
+<td align="center"><img src="docs/screenshots/webmail-label.png" width="480" alt="标签筛选：重要"><br>标签筛选</td>
+</tr>
+<tr>
+<td align="center"><img src="docs/screenshots/webmail-external-settings.png" width="480" alt="个人设置中的外部 IMAP 接入"><br>外部 IMAP 接入（个人设置 · 邮箱管理）</td>
+<td align="center"><img src="docs/screenshots/admin-overview.png" width="480" alt="管理后台概览"><br>管理后台概览</td>
+</tr>
+</table>
+
+截图由预览实例生成，数据为示例邮件，域名为保留的 `.test`。
+
 ## 功能
 
 **收信与反垃圾**：Postfix 收信，Rspamd 评分，Dovecot 写入 Maildir，API worker 同步到 SQLite。超过阈值的邮件直接进垃圾箱。支持发件人白名单与黑名单。验证码识别结果可一键复制。HTML 邮件先经 DOMPurify 消毒，再放进无脚本的 sandbox iframe 显示。
