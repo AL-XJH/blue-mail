@@ -18,6 +18,26 @@
 
 **开放 API**：`/api/open/v1`，带 scope 的 API Token（`*` 仅限管理员签发）。契约见 [`docs/API.md`](./docs/API.md) 与 [`docs/openapi.json`](./docs/openapi.json)。
 
+## 一键安装
+
+干净 Linux 主机，root 执行：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/AL-XJH/blue-mail/main/install.sh | bash
+```
+
+脚本会检查/安装 Docker、生成 `.env` 与各类密钥、拉取发布镜像、启动并等到 `/readyz` 通过，
+最后打印访问地址与管理员账号密码。默认装到 `/opt/blue-mail`。
+
+非交互示例：
+
+```bash
+BLUE_MAIL_HOSTNAME=mail.example.com \
+BLUE_MAIL_ADMIN_EMAIL=admin@example.com \
+BLUE_MAIL_ADMIN_PASSWORD='改成你的强密码' \
+curl -fsSL https://raw.githubusercontent.com/AL-XJH/blue-mail/main/install.sh | bash
+```
+
 ## 本地开发
 
 ```bash

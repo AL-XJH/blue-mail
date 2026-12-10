@@ -1,6 +1,6 @@
 services:
   api:
-    image: ${BLUE_MAIL_API_IMAGE:-ghcr.io/blue-mail996/blue-mail-api:latest}
+    image: ${BLUE_MAIL_API_IMAGE:-ghcr.io/al-xjh/blue-mail-api:latest}
     env_file: .env
     environment:
       BLUE_MAIL_SMTP_HOST: ${BLUE_MAIL_STACK_SMTP_HOST:-postfix}
@@ -34,7 +34,7 @@ services:
     restart: unless-stopped
 
   web:
-    image: ${BLUE_MAIL_WEB_IMAGE:-ghcr.io/blue-mail996/blue-mail-web:latest}
+    image: ${BLUE_MAIL_WEB_IMAGE:-ghcr.io/al-xjh/blue-mail-web:latest}
     healthcheck:
       test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1/"]
       interval: 10s
@@ -65,7 +65,7 @@ services:
     restart: unless-stopped
 
   postfix:
-    image: ${BLUE_MAIL_POSTFIX_IMAGE:-ghcr.io/blue-mail996/blue-mail-postfix:latest}
+    image: ${BLUE_MAIL_POSTFIX_IMAGE:-ghcr.io/al-xjh/blue-mail-postfix:latest}
     env_file: .env
     volumes:
       - ./data:/data
@@ -88,7 +88,7 @@ services:
     restart: unless-stopped
 
   dovecot:
-    image: ${BLUE_MAIL_DOVECOT_IMAGE:-ghcr.io/blue-mail996/blue-mail-dovecot:latest}
+    image: ${BLUE_MAIL_DOVECOT_IMAGE:-ghcr.io/al-xjh/blue-mail-dovecot:latest}
     env_file: .env
     environment:
       # The API is a separate service here, so the default 127.0.0.1 would resolve to
@@ -113,7 +113,7 @@ services:
     restart: unless-stopped
 
   rspamd:
-    image: ${BLUE_MAIL_RSPAMD_IMAGE:-ghcr.io/blue-mail996/blue-mail-rspamd:latest}
+    image: ${BLUE_MAIL_RSPAMD_IMAGE:-ghcr.io/al-xjh/blue-mail-rspamd:latest}
     environment:
       # .env 里的 127.0.0.1 在 rspamd 容器里指向它自己；split 部署必须显式指到服务名。
       BLUE_MAIL_REDIS_ADDR: redis:6379

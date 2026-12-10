@@ -120,7 +120,7 @@ type PendingConfirm = {
   action?: "update" | "remove"
   onConfirm: (password?: string) => void
 }
-const projectRepositoryUrl = "https://github.com/BlueMail996/BlueMail"
+const projectRepositoryUrl = "https://github.com/AL-XJH/blue-mail"
 const projectTag = import.meta.env.VITE_APP_VERSION || ""
 const projectReleaseUrl = import.meta.env.VITE_RELEASE_URL || `${projectRepositoryUrl}/releases`
 const projectRepositorySlug = new URL(projectRepositoryUrl).pathname.replace(/^\/+/, "")

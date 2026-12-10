@@ -4,7 +4,26 @@
 
 ## 最简单部署：单容器镜像版
 
-服务器上不需要源码构建，只要 `docker-compose.yml` 和 `.env` 即可。
+服务器上不需要源码构建，一条命令装完（自动装缺少的 Docker、生成 `.env` 与密钥、拉镜像、等就绪）：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/AL-XJH/blue-mail/main/install.sh | bash
+```
+
+交互式会问三件事：邮件服务器主机名、Webmail 对外地址、管理员邮箱。密码不给就随机生成并回显一次。
+非交互（脚本化）时全部走环境变量：
+
+```bash
+BLUE_MAIL_HOSTNAME=mail.example.com \
+BLUE_MAIL_ADMIN_EMAIL=admin@example.com \
+BLUE_MAIL_ADMIN_PASSWORD='改成你的强密码' \
+curl -fsSL https://raw.githubusercontent.com/AL-XJH/blue-mail/main/install.sh | bash
+```
+
+默认装到 `/opt/blue-mail`（`BLUE_MAIL_DIR` 可改），默认版本为脚本内 `v1.0.0`（`BLUE_MAIL_VERSION` 可改）。
+宿主 80/443 被占用时用 `BLUE_MAIL_HTTP_PORT` / `BLUE_MAIL_HTTPS_PORT` 换端口。
+
+也可以完全手工：
 
 ```bash
 cd deploy
@@ -13,15 +32,6 @@ cp .env.example .env
 docker compose pull
 docker compose up -d
 ```
-
-也可以使用脚本：
-
-```bash
-cd deploy
-bash install.sh
-```
-
-第一次执行会生成 `.env` 并提示你修改配置；修改完成后再次执行 `bash install.sh`。
 
 默认只启动一个业务容器：
 
@@ -164,12 +174,12 @@ python3 -u /srv/fix117-backup-code/verify-recovery.py \
 默认镜像：
 
 ```text
-ghcr.io/blue-mail996/blue-mail:latest
-ghcr.io/blue-mail996/blue-mail-api:latest
-ghcr.io/blue-mail996/blue-mail-web:latest
-ghcr.io/blue-mail996/blue-mail-postfix:latest
-ghcr.io/blue-mail996/blue-mail-dovecot:latest
-ghcr.io/blue-mail996/blue-mail-rspamd:latest
+ghcr.io/al-xjh/blue-mail:latest
+ghcr.io/al-xjh/blue-mail-api:latest
+ghcr.io/al-xjh/blue-mail-web:latest
+ghcr.io/al-xjh/blue-mail-postfix:latest
+ghcr.io/al-xjh/blue-mail-dovecot:latest
+ghcr.io/al-xjh/blue-mail-rspamd:latest
 ```
 
 如果拉取时报：
