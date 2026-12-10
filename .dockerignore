@@ -10,7 +10,6 @@
 *.md
 docs/
 LICENSE
-CONTRIBUTING.md
 
 # IDE 和编辑器
 .vscode/
@@ -72,8 +71,6 @@ deploy/dkim/
 # 品牌图标包：镜像不内置，后台从 GitHub 下载到挂载目录
 /assets/logos/
 
-# CI/CD
-.ai-reviewignore
 
 # 包管理器锁文件（已在 Dockerfile 中单独 COPY）
 # pnpm-lock.yaml
