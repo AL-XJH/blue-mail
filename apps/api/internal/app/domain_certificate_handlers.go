@@ -14,6 +14,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"blue-mail-api/internal/acmedns"
 )
 
 // Domain certificate settings live under /admin ("域名证书"), not in .env. They
@@ -216,14 +218,19 @@ func (a *App) handleUpdateDomainCertificate(w http.ResponseWriter, r *http.Reque
 			badRequest(w, errors.New("未配置 BLUE_MAIL_NOTIFICATION_SECRET_KEY，拒绝保存 DNS API Token"))
 			return
 		}
-		provider := strings.ToLower(strings.TrimSpace(req.DNSProvider))
-		if provider == "" {
-			provider = stored[certKeyACMEProvider]
+		providerInput := req.DNSProvider
+		if strings.TrimSpace(providerInput) == "" {
+			providerInput = stored[certKeyACMEProvider]
 		}
-		if provider != "cloudflare" {
-			badRequest(w, errors.New("当前只支持 Cloudflare 作为 DNS-01 服务商"))
+		provider, err := dnsProviderName(providerInput)
+		if err != nil {
+			badRequest(w, err)
 			return
 		}
+		storedProvider := strings.ToLower(strings.TrimSpace(stored[certKeyACMEProvider]))
+		// A stored token belongs to the provider it was saved for, so switching the
+		// provider requires a new token.
+		providerChanged := storedProvider != "" && provider != storedProvider
 		domain := normalizeHostname(req.Domain)
 		if domain == "" {
 			domain = normalizeHostname(stored[certKeyACMEDomain])
@@ -250,12 +257,19 @@ func (a *App) handleUpdateDomainCertificate(w http.ResponseWriter, r *http.Reque
 		}
 		token := strings.TrimSpace(req.DNSAPIToken)
 		if token != "" {
+			if err := acmedns.CheckToken(provider, token); err != nil {
+				badRequest(w, err)
+				return
+			}
 			sealedToken, err := a.sealSettingSecret(token)
 			if err != nil {
 				respondError(w, http.StatusInternalServerError, "加密 DNS API Token 失败")
 				return
 			}
 			values[certKeyACMEToken] = sealedToken
+		} else if providerChanged {
+			badRequest(w, errors.New("切换 DNS 服务商后请重新填写 API Token"))
+			return
 		} else if a.openSettingSecret(stored[certKeyACMEToken]) == "" {
 			badRequest(w, errors.New("请填写 DNS API Token"))
 			return

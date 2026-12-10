@@ -662,6 +662,9 @@ export type MaildirSyncHealth = {
 // 私钥与 DNS Token 服务端不回显，因此这里没有对应的读取字段。
 export type DomainCertificateSource = "none" | "manual" | "acme_dns"
 
+// DNS-01 服务商名称，与后端 acmedns 注册表一致。
+export type DomainDNSProvider = "cloudflare" | "alidns" | "dnspod" | "huaweidns" | "route53"
+
 export type DomainCertificateStatus = {
   accessUrl: string
   publicHostname: string
@@ -672,7 +675,7 @@ export type DomainCertificateStatus = {
     notAfter: string
   } | null
   acme: {
-    dnsProvider: "cloudflare" | ""
+    dnsProvider: DomainDNSProvider | ""
     domain: string
     email: string
     apiTokenConfigured: boolean
@@ -690,7 +693,7 @@ export type DomainCertificatePayload = {
   source?: DomainCertificateSource
   certificatePem?: string
   privateKeyPem?: string
-  dnsProvider?: "cloudflare"
+  dnsProvider?: DomainDNSProvider
   dnsApiToken?: string
   domain?: string
   acmeEmail?: string

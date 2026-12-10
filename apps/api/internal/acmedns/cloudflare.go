@@ -24,6 +24,16 @@ type cloudflareDNS struct {
 	client  *http.Client
 }
 
+// newCloudflareProvider takes a Cloudflare API token with Zone:Read and DNS:Edit
+// permission. Cloudflare tokens have no key-pair format, so only emptiness is
+// checked here.
+func newCloudflareProvider(token string) (dnsProvider, error) {
+	if token == "" {
+		return nil, errors.New("DNS API Token 为空")
+	}
+	return newCloudflareDNS(token), nil
+}
+
 func newCloudflareDNS(token string) *cloudflareDNS {
 	return &cloudflareDNS{
 		token:   token,

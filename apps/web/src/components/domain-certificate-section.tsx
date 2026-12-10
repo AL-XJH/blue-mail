@@ -6,6 +6,7 @@ import type {
   DomainCertificatePayload,
   DomainCertificateSource,
   DomainCertificateStatus,
+  DomainDNSProvider,
 } from "@/lib/api-types"
 import { useMe } from "@/hooks/use-me"
 import { useToast } from "@/hooks/use-toast"
@@ -35,6 +36,23 @@ const sourceOptions: [DomainCertificateSource, string][] = [
 ]
 const sourceLabels = Object.fromEntries(sourceOptions) as Record<DomainCertificateSource, string>
 
+const dnsProviderOptions: [DomainDNSProvider, string][] = [
+  ["cloudflare", "Cloudflare"],
+  ["alidns", "阿里云 DNS"],
+  ["dnspod", "腾讯云 DNSPod"],
+  ["huaweidns", "华为云 DNS"],
+  ["route53", "AWS Route53"],
+]
+
+// 各服务商 API Token 的格式，显示在 Token 输入框的占位符里。
+const dnsTokenFormats: Record<DomainDNSProvider, string> = {
+  cloudflare: "请输入 API Token",
+  alidns: "AccessKeyId:AccessKeySecret",
+  dnspod: "SecretId:SecretKey",
+  huaweidns: "AK:SK",
+  route53: "AccessKeyId:SecretAccessKey",
+}
+
 type CertificateDraft = {
   accessUrl: string
   publicHostname: string
@@ -42,6 +60,7 @@ type CertificateDraft = {
   certificatePem: string
   privateKeyPem: string
   dnsApiToken: string
+  dnsProvider: DomainDNSProvider
   domain: string
   acmeEmail: string
   autoRenew: boolean
@@ -55,6 +74,7 @@ function draftFromStatus(status: DomainCertificateStatus): CertificateDraft {
     certificatePem: "",
     privateKeyPem: "",
     dnsApiToken: "",
+    dnsProvider: status.acme.dnsProvider || "cloudflare",
     domain: status.acme.domain,
     acmeEmail: status.acme.email,
     autoRenew: status.acme.autoRenew,
@@ -76,7 +96,7 @@ function buildPayload(draft: CertificateDraft): DomainCertificatePayload {
     const token = draft.dnsApiToken.trim()
     return {
       ...base,
-      dnsProvider: "cloudflare",
+      dnsProvider: draft.dnsProvider,
       domain: draft.domain.trim(),
       acmeEmail: draft.acmeEmail.trim(),
       autoRenew: draft.autoRenew,
@@ -151,6 +171,9 @@ export function DomainCertificateSection() {
   const locked = !canUpdate || save.isPending
   const needsSecret = draft.source === "manual" || draft.source === "acme_dns"
   const saveBlocked = locked || (needsSecret && !current.secretKeyConfigured)
+  // 已保存的 Token 属于原服务商，切换服务商后必须重新填写。
+  const providerChanged =
+    !!current.acme.dnsProvider && draft.dnsProvider !== current.acme.dnsProvider
   const mutationError = save.isError ? save.error : renew.isError ? renew.error : null
   const expiry = current.certificate ? formatLocalDate(current.certificate.notAfter) : "未配置"
   const lastRenewed = current.acme.lastRenewedAt
@@ -304,25 +327,37 @@ export function DomainCertificateSection() {
               <div className="grid gap-4 md:grid-cols-2">
                 <div className="space-y-2">
                   <Label htmlFor={`${id}-dns-provider`}>DNS 服务商</Label>
-                  <Select value="cloudflare" disabled={locked}>
+                  <Select
+                    value={draft.dnsProvider}
+                    disabled={locked}
+                    onValueChange={(value) => update({ dnsProvider: value as DomainDNSProvider })}
+                  >
                     <SelectTrigger id={`${id}-dns-provider`}>
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
-                      <SelectItem value="cloudflare">Cloudflare</SelectItem>
+                      {dnsProviderOptions.map(([value, label]) => (
+                        <SelectItem key={value} value={value}>
+                          {label}
+                        </SelectItem>
+                      ))}
                     </SelectContent>
                   </Select>
                 </div>
                 <div className="space-y-2">
-                  <Label htmlFor={`${id}-token`}>API Token（留空则保持不变）</Label>
+                  <Label htmlFor={`${id}-token`}>
+                    {providerChanged
+                      ? "API Token（切换服务商后必须重新填写）"
+                      : "API Token（留空则保持不变）"}
+                  </Label>
                   <Input
                     id={`${id}-token`}
                     type="password"
                     autoComplete="off"
                     placeholder={
-                      current.acme.apiTokenConfigured
+                      current.acme.apiTokenConfigured && !providerChanged
                         ? current.acme.apiTokenHint || "已配置"
-                        : "请输入 API Token"
+                        : dnsTokenFormats[draft.dnsProvider]
                     }
                     value={draft.dnsApiToken}
                     disabled={locked}

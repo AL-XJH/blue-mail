@@ -1,7 +1,8 @@
 // Package acmedns issues certificates from an ACME CA with the DNS-01
-// challenge. Cloudflare is the only DNS provider, and it is called directly
-// over HTTP with an API token. The package depends on the standard library and
-// golang.org/x/crypto/acme only.
+// challenge. The challenge TXT record is written through the API of one DNS
+// provider, chosen by name (see provider.go). Each provider is called directly
+// over HTTP with its own credentials. The package depends on the standard
+// library and golang.org/x/crypto/acme only.
 package acmedns
 
 import (
@@ -31,8 +32,6 @@ const (
 	// cleanupTimeout bounds the removal of challenge TXT records. Removal runs
 	// after the request context may already be done, so it gets its own deadline.
 	cleanupTimeout = 30 * time.Second
-	// providerCloudflare is the only supported DNS provider name.
-	providerCloudflare = "cloudflare"
 )
 
 // Options describes one issuance request.
@@ -41,9 +40,10 @@ type Options struct {
 	Domain string
 	// Email is the ACME account contact address.
 	Email string
-	// Provider names the DNS provider. Only "cloudflare" is accepted.
+	// Provider names the DNS provider. It must be one of ProviderNames().
 	Provider string
-	// APIToken is a Cloudflare API token with Zone:Read and DNS:Edit permission.
+	// APIToken is the credential for Provider, in the format that provider
+	// expects. See the token format in each provider's file.
 	APIToken string
 	// AccountKeyPEM is the ACME account key from an earlier issuance. When it is
 	// empty, a new key is generated and returned in Result.AccountKeyPEM.
@@ -76,9 +76,9 @@ func NeedsRenewal(notAfter, now time.Time) bool {
 }
 
 // Issue runs one DNS-01 issuance for opts.Domain. It registers or reuses the
-// ACME account, creates the _acme-challenge TXT record through Cloudflare, has
-// the CA validate it, finalizes an order with a new EC P-256 key, and removes
-// the TXT records before it returns.
+// ACME account, creates the _acme-challenge TXT record through the chosen DNS
+// provider, has the CA validate it, finalizes an order with a new EC P-256 key,
+// and removes the TXT records before it returns.
 //
 // Registering the account and ordering the certificate both accept the CA's
 // terms of service. The administrator starts the issuance on purpose, so the
@@ -86,8 +86,13 @@ func NeedsRenewal(notAfter, now time.Time) bool {
 func Issue(ctx context.Context, opts Options) (*Result, error) {
 	domain := strings.ToLower(strings.TrimSpace(opts.Domain))
 	email := strings.TrimSpace(opts.Email)
-	token := strings.TrimSpace(opts.APIToken)
-	if err := validate(domain, email, opts.Provider, token); err != nil {
+	if err := validate(domain, email); err != nil {
+		return nil, err
+	}
+	// The provider check runs before the ACME account is touched, so a bad
+	// provider name or token format fails without a network call to the CA.
+	dns, err := newDNSProvider(opts.Provider, opts.APIToken)
+	if err != nil {
 		return nil, err
 	}
 	accountKey, accountPEM, err := accountKeyFromPEM(opts.AccountKeyPEM)
@@ -109,7 +114,6 @@ func Issue(ctx context.Context, opts Options) (*Result, error) {
 		return nil, fmt.Errorf("创建 ACME 订单失败: %w", err)
 	}
 
-	dns := newCloudflareDNS(token)
 	var removals []func(context.Context) error
 	defer func() {
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
@@ -202,7 +206,9 @@ func Issue(ctx context.Context, opts Options) (*Result, error) {
 	}, nil
 }
 
-func validate(domain, email, provider, token string) error {
+// validate checks the domain and the contact address. The DNS provider and its
+// token are checked by newDNSProvider.
+func validate(domain, email string) error {
 	if domain == "" {
 		return errors.New("请填写用于证书的域名")
 	}
@@ -211,12 +217,6 @@ func validate(domain, email, provider, token string) error {
 	}
 	if !strings.Contains(email, "@") {
 		return errors.New("ACME 注册邮箱格式不正确")
-	}
-	if strings.ToLower(strings.TrimSpace(provider)) != providerCloudflare {
-		return errors.New("当前只支持 Cloudflare 作为 DNS-01 服务商")
-	}
-	if token == "" {
-		return errors.New("DNS API Token 为空")
 	}
 	return nil
 }

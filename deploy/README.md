@@ -381,7 +381,7 @@ Client Secret 保存在现有 `system_settings` 中，接口和前端只显示�
 首次安装不需要域名。域名、证书和续期都在管理后台 `/admin` 的「域名证书」里配置，不写进 `.env`。
 
 - 访问地址：IP 访问写 `http://<IP>:28369`；配了域名后改成 `https://域名`。
-- 证书来源三选一：「无（仅 HTTP）」、「手动上传 PEM」（证书链叶子证书在前，加私钥）、「ACME DNS-01」（选 DNS 服务商，目前只有 Cloudflare，填 API Token、注册邮箱和域名）。
+- 证书来源三选一：「无（仅 HTTP）」、「手动上传 PEM」（证书链叶子证书在前，加私钥）、「ACME DNS-01」（选 DNS 服务商，支持 Cloudflare、阿里云 DNS、腾讯云 DNSPod、华为云 DNS、AWS Route53，填对应格式的 API Token、注册邮箱和域名。Token 格式：Cloudflare 为 API Token；阿里云为 `AccessKeyId:AccessKeySecret`；DNSPod 为 `SecretId:SecretKey`；华为云为 `AK:SK`；Route53 为 `AccessKeyId:SecretAccessKey`）。
 - 续期：勾选「到期前 30 天自动续期」后，容器每天检查一次到期时间并续期。页面上的「续期」按钮可立即执行。ACME 只能签发给域名，不能给 IP。
 - 证书私钥与 DNS Token 需要 `BLUE_MAIL_NOTIFICATION_SECRET_KEY`。未配置时保存会被 400 拒绝。
 - 手动上传或签发成功后，证书链与私钥文件写到宿主机 `./data/tls/fullchain.pem` 与 `./data/tls/privkey.pem`（私钥权限 0600）。
