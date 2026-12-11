@@ -12,7 +12,7 @@
 
 <img alt="Go" src="https://img.shields.io/badge/Go-1.27.4-00ADD8?logo=go">
 <img alt="React" src="https://img.shields.io/badge/React-19.3.1-61DAFB?logo=react">
-<img alt="TypeScript" src="https://img.shields.io/badge/TypeScript-6.0.2-3178C6?logo=typescript">
+<img alt="TypeScript" src="https://img.shields.io/badge/TypeScript-7.0.2-3178C6?logo=typescript">
 <img alt="SQLite" src="https://img.shields.io/badge/SQLite-003B57?logo=sqlite">
 <img alt="Docker" src="https://img.shields.io/badge/Docker-2496ED?logo=docker">
 <img alt="Postfix" src="https://img.shields.io/badge/Postfix-5E3C2B?logo=maildotru">
