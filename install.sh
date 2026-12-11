@@ -13,7 +13,7 @@
 # 签好证书后同一个 443 端口直接提供 https，邮件服务（Postfix/Dovecot/提交端口）共用同一份证书。
 #
 # 主要环境变量：
-#   BLUE_MAIL_VERSION        镜像版本（默认 v1.0.1），决定拉取 COMPOSE/ENV 与镜像 tag
+#   BLUE_MAIL_VERSION        镜像版本（默认 v1.1.0），决定拉取 COMPOSE/ENV 与镜像 tag
 #   BLUE_MAIL_DIR            安装目录（默认 /opt/blue-mail）
 #   BLUE_MAIL_HOSTNAME       邮件域名（可选，如 mail.example.com；不填则之后在后台配置）
 #   BLUE_MAIL_PUBLIC_BASE_URL 访问地址（默认 http://<本机IP>，端口非 80 时自动带上）
@@ -27,7 +27,7 @@ set -euo pipefail
 umask 077
 
 REPO="AL-XJH/blue-mail"
-VERSION="${BLUE_MAIL_VERSION:-v1.0.1}"
+VERSION="${BLUE_MAIL_VERSION:-v1.1.0}"
 DIR="${BLUE_MAIL_DIR:-/opt/blue-mail}"
 HTTP_PORT="${BLUE_MAIL_HTTP_PORT:-80}"
 HTTPS_PORT="${BLUE_MAIL_HTTPS_PORT:-443}"
