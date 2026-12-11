@@ -21,7 +21,7 @@ export const adminSectionLabels: Record<AdminSection, string> = {
   overview: "概览",
   users: "用户",
   permissionGroups: "权限组",
-  domains: "域名",
+  domains: "邮箱域名",
   domainCertificate: "域名证书",
   mailboxes: "邮箱账号",
   aliases: "别名转发",
