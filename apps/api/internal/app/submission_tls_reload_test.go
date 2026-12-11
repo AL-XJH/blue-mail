@@ -49,6 +49,19 @@ func writeSelfSignedPair(t *testing.T, certPath, keyPath, cn string) {
 	}
 }
 
+// snakeoilUsable 判断能否真正读到 snakeoil 证书与私钥：只 stat 不够，CI 上
+// runner 用户能看到文件但读不了私钥（0600 root），LoadServerTLSConfig 会直接失败。
+func snakeoilUsable() bool {
+	for _, p := range []string{snakeoilCertFile, snakeoilKeyFile} {
+		f, err := os.Open(p)
+		if err != nil {
+			return false
+		}
+		f.Close()
+	}
+	return true
+}
+
 func servedCommonName(t *testing.T, cfg *tls.Config) string {
 	t.Helper()
 	cert, err := cfg.GetCertificate(nil)
@@ -69,8 +82,8 @@ func servedCommonName(t *testing.T, cfg *tls.Config) string {
 // 之后 /admin 把证书写进同一路径，握手要能自动换成新证书 —— 这正是
 // 「网页证书与邮件证书同一份文件、签发后不用重启」的实现前提。
 func TestLoadServerTLSConfigPicksUpCertificateWrittenLater(t *testing.T) {
-	if _, err := os.Stat(snakeoilCertFile); err != nil {
-		t.Skip("本机没有 snakeoil 证书，跳过")
+	if !snakeoilUsable() {
+		t.Skip("本机没有可读的 snakeoil 证书，跳过（CI 上 runner 用户读不到 /etc/ssl/private）")
 	}
 	dir := t.TempDir()
 	certPath := filepath.Join(dir, "fullchain.pem")
@@ -109,8 +122,8 @@ func TestLoadServerTLSConfigPicksUpCertificateWrittenLater(t *testing.T) {
 // 才调 GetCertificate。465 隐式 TLS 的邮件客户端基本不发 SNI，所以 TLS 配置里
 // 预置 Certificates 会让证书热载永远失效（一直发 snakeoil）。
 func TestLoadServerTLSConfigDefersToGetCertificate(t *testing.T) {
-	if _, err := os.Stat(snakeoilCertFile); err != nil {
-		t.Skip("本机没有 snakeoil 证书，跳过")
+	if !snakeoilUsable() {
+		t.Skip("本机没有可读的 snakeoil 证书，跳过（CI 上 runner 用户读不到 /etc/ssl/private）")
 	}
 	dir := t.TempDir()
 	cfg, err := LoadServerTLSConfig(Config{
@@ -129,8 +142,8 @@ func TestLoadServerTLSConfigDefersToGetCertificate(t *testing.T) {
 }
 
 func TestSubmissionTLSHandshakeWithoutSNI(t *testing.T) {
-	if _, err := os.Stat(snakeoilCertFile); err != nil {
-		t.Skip("本机没有 snakeoil 证书，跳过")
+	if !snakeoilUsable() {
+		t.Skip("本机没有可读的 snakeoil 证书，跳过（CI 上 runner 用户读不到 /etc/ssl/private）")
 	}
 	dir := t.TempDir()
 	certPath := filepath.Join(dir, "fullchain.pem")

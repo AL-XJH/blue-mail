@@ -816,7 +816,7 @@ func TestDeploymentCSPAllowsTurnstile(t *testing.T) {
 	header := regexp.MustCompile("add_header\\s+Content-Security-Policy\\s+\"([^\"]+)\"\\s+always;")
 	// all-in-one 的安全头抽到了 snippet：配置里只剩 include，顺着它去查真正定义这一处。
 	const snippetInclude = "include /etc/nginx/snippets/security-headers.conf;"
-	for _, name := range []string{"nginx/default.conf", "all-in-one/nginx.conf"} {
+	for _, name := range []string{"nginx/default.conf", "all-in-one/nginx-app.conf"} {
 		t.Run(name, func(t *testing.T) {
 			content, err := os.ReadFile(filepath.Join("..", "..", "..", "..", "deploy", name))
 			if err != nil {

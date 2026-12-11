@@ -9,7 +9,7 @@
 
 所以：
 
-- **改 `deploy/all-in-one/nginx.conf` 不会影响生产**，它只服务「没有这两个挂载」的全新安装/测试 runtime。
+- **改 `deploy/all-in-one/nginx-app.conf`（server 体）或 `nginx-http/https.conf`（模板）不会影响生产**，它们只服务「没有这两个挂载」的全新安装/测试 runtime。
 - 要在生产改压缩、缓存、CSP 这类 nginx 行为，改的是宿主上这两个文件，然后
   `docker exec blue-mail-blue-mail-1 nginx -t && docker exec blue-mail-blue-mail-1 nginx -s reload`
   （reload 是平滑的，不用重启容器、不断连接）。

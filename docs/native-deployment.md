@@ -336,10 +336,9 @@ systemctl enable --now rspamd dovecot postfix
 
 ## 9. Nginx、HTTPS 和证书续期
 
-在专用新服务器将 `deploy/all-in-one/nginx.conf` 安装为 `/etc/nginx/sites-available/blue-mail`，保留其 CSP、安全头、`/api/` 代理、健康检查和 SPA `try_files`。调整主 server：
+在专用新服务器上用 `deploy/all-in-one/nginx-https.conf` 作为站点配置骨架（无证书阶段用 `nginx-http.conf`）：它 include 的 `deploy/all-in-one/nginx-app.conf` 提供 CSP、安全头、`/api/` 代理、健康检查和 SPA `try_files`，`nginx-app.conf` 只有 server 级指令、不带 `server { }` 外壳。安装时把 `__BLUE_MAIL_CERT__`、`__BLUE_MAIL_KEY__`、`__BLUE_MAIL_ACME_ROOT__`、`__BLUE_MAIL_HOSTNAME__` 占位符替换成实际路径与域名，并调整主 server：
 
-- 将 `listen 80;` 替换为 `listen 443 ssl;`，`server_name` 替换为 `mail.example.com`，`root` 替换为 `/opt/blue-mail/web`。
-- 添加 `ssl_certificate /etc/blue-mail/tls/fullchain.pem;`、`ssl_certificate_key /etc/blue-mail/tls/privkey.pem;`、`ssl_protocols TLSv1.2 TLSv1.3;`。
+- 443 模板里已经写好 `listen 443 ssl`、证书指令与 TLS 版本，只需按上面替换占位符；`root` 指向 `/opt/blue-mail/web`，`server_name` 用 `__BLUE_MAIL_HOSTNAME__`。
 - 保留清空 `True-Client-IP` 的设置。直接面向公网的 Nginx 将 `X-Forwarded-For` 设置为 `$remote_addr`；`X-Real-IP` 仍为 `$remote_addr`，`X-Forwarded-Proto` 仍为 `$scheme`。
 - 在 `/api/` 内添加 `proxy_buffering off;` 和 `proxy_read_timeout 300s;`，支持邮件事件流和较慢请求。
 
