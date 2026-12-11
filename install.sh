@@ -5,19 +5,20 @@
 #   curl -fsSL https://raw.githubusercontent.com/AL-XJH/blue-mail/main/install.sh | bash
 #
 # 非交互安装（所有参数走环境变量，适合脚本化/自动化）：
-#   BLUE_MAIL_HOSTNAME=mail.example.com \
 #   BLUE_MAIL_ADMIN_EMAIL=admin@example.com \
 #   curl -fsSL https://raw.githubusercontent.com/AL-XJH/blue-mail/main/install.sh | bash
+#
+# 默认不需要域名：安装后用 http://<本机IP>:28369 访问即可登录。
+# 域名、证书与证书续期在后台 /admin「域名证书」里配置。
 #
 # 主要环境变量：
 #   BLUE_MAIL_VERSION        镜像版本（默认 v1.0.1），决定拉取 COMPOSE/ENV 与镜像 tag
 #   BLUE_MAIL_DIR            安装目录（默认 /opt/blue-mail）
-#   BLUE_MAIL_HOSTNAME       邮件服务器主机名（如 mail.example.com，必填）
-#   BLUE_MAIL_PUBLIC_BASE_URL Webmail 对外地址（默认 http://$BLUE_MAIL_HOSTNAME）
-#   BLUE_MAIL_ADMIN_EMAIL    初始管理员邮箱（必填）
+#   BLUE_MAIL_HOSTNAME       邮件域名（可选，如 mail.example.com；不填则之后在后台配置）
+#   BLUE_MAIL_PUBLIC_BASE_URL 访问地址（默认 http://<本机IP>:$BLUE_MAIL_HTTP_PORT）
+#   BLUE_MAIL_ADMIN_EMAIL    初始管理员邮箱（默认 admin@blue-mail.local）
 #   BLUE_MAIL_ADMIN_PASSWORD 初始管理员密码（留空则随机生成并回显一次）
-#   BLUE_MAIL_HTTP_PORT      宿主 Web 端口（默认 80，非 80 时自动写 override）
-#   BLUE_MAIL_HTTPS_PORT     宿主 HTTPS 端口（默认 443）
+#   BLUE_MAIL_HTTP_PORT      宿主 Web 端口（默认 28369，映射到容器 80）
 #   BLUE_MAIL_RAW_BASE       下载源前缀（调试用，默认 GitHub raw）
 #   BLUE_MAIL_IMAGE          直接指定镜像（默认 ghcr.io/al-xjh/blue-mail:$BLUE_MAIL_VERSION）
 set -euo pipefail
@@ -26,8 +27,7 @@ umask 077
 REPO="AL-XJH/blue-mail"
 VERSION="${BLUE_MAIL_VERSION:-v1.0.1}"
 DIR="${BLUE_MAIL_DIR:-/opt/blue-mail}"
-HTTP_PORT="${BLUE_MAIL_HTTP_PORT:-80}"
-HTTPS_PORT="${BLUE_MAIL_HTTPS_PORT:-443}"
+HTTP_PORT="${BLUE_MAIL_HTTP_PORT:-28369}"
 IMAGE="${BLUE_MAIL_IMAGE:-ghcr.io/al-xjh/blue-mail:${VERSION}}"
 RAW="${BLUE_MAIL_RAW_BASE:-https://raw.githubusercontent.com/${REPO}/${VERSION}}"
 
@@ -64,7 +64,6 @@ if ! docker info >/dev/null 2>&1; then
 fi
 
 $SUDO docker compose version >/dev/null 2>&1 || die "未检测到 Docker Compose v2 插件（docker compose）"
-COMPOSE_V="$($SUDO docker compose version --short 2>/dev/null | sed 's/^v//')"
 
 # ---------- 2. 取文件（本地仓库 or 远程 tag） ----------
 step "准备安装目录 ${DIR}"
@@ -116,6 +115,9 @@ ask() { # VARNAME "提示" "默认值"
 	printf -v "$__name" '%s' "$__ans"
 }
 
+LOCAL_IP="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{print $7; exit}' || true)"
+DEFAULT_BASE_URL="http://${LOCAL_IP:-127.0.0.1}:${HTTP_PORT}"
+
 if [ -f .env ]; then
 	# 已有配置：缺什么补什么，不覆盖用户已填内容
 	get_env() { sed -n "s/^$1=//p" .env | head -n1; }
@@ -131,18 +133,16 @@ else
 	ADMIN_PW_V="${BLUE_MAIL_ADMIN_PASSWORD:-}"
 fi
 
-if [ -z "$HOSTNAME_V" ]; then
-	ask HOSTNAME_V "邮件服务器主机名（会用作 MX/主机名，如 mail.example.com）" ""
-fi
-[ -n "$HOSTNAME_V" ] || die "必须提供 BLUE_MAIL_HOSTNAME"
-if printf '%s' "$HOSTNAME_V" | grep -Eq '^[0-9]{1,3}(\.[0-9]{1,3}){3}$'; then
-	die "主机名不能是 IP（Postfix 会拒绝启动）。请填域名，例如 mail.example.com；用 IP 访问时仍填域名，访问地址写 http://IP:端口 即可"
+# 域名可选。填了 IP 或其它非域名的值时清空：Postfix 只接受域名，域名之后在后台配置。
+if [ -n "$HOSTNAME_V" ] && printf '%s' "$HOSTNAME_V" | grep -Eq '^[0-9.]+$|:'; then
+	say "提示：BLUE_MAIL_HOSTNAME=${HOSTNAME_V} 不是域名，本次忽略。外部收信需要域名，请在后台「域名证书」配置。"
+	HOSTNAME_V=""
 fi
 if [ -z "$BASE_URL_V" ]; then
-	ask BASE_URL_V "Webmail 对外访问地址（须与浏览器地址完全一致，否则登录 403）" "http://${HOSTNAME_V}"
+	ask BASE_URL_V "Webmail 访问地址（须与浏览器地址完全一致）" "$DEFAULT_BASE_URL"
 fi
 if [ -z "$ADMIN_EMAIL_V" ]; then
-	ask ADMIN_EMAIL_V "初始管理员邮箱" "admin@${HOSTNAME_V#mail.}"
+	ask ADMIN_EMAIL_V "初始管理员邮箱" "admin@blue-mail.local"
 fi
 [ -n "$ADMIN_EMAIL_V" ] || die "必须提供 BLUE_MAIL_ADMIN_EMAIL"
 if [ -z "$ADMIN_PW_V" ]; then
@@ -168,6 +168,7 @@ set_env() { # KEY VALUE（值按字面写入，不做替换）
 is_empty() { [ -z "$(sed -n "s/^$1=//p" .env | head -n1)" ]; }
 
 set_env BLUE_MAIL_IMAGE "$IMAGE"
+set_env BLUE_MAIL_HTTP_PORT "$HTTP_PORT"
 set_env BLUE_MAIL_PUBLIC_HOSTNAME "$HOSTNAME_V"
 set_env BLUE_MAIL_PUBLIC_BASE_URL "$BASE_URL_V"
 set_env BLUE_MAIL_ADMIN_EMAIL "$ADMIN_EMAIL_V"
@@ -184,25 +185,11 @@ for k in BLUE_MAIL_NOTIFICATION_SECRET_KEY BLUE_MAIL_BACKUP_SECRET_KEY BLUE_MAIL
 done
 chmod 600 .env
 
-# ---------- 5. 端口 override ----------
-if [ "$HTTP_PORT" != "80" ] || [ "$HTTPS_PORT" != "443" ]; then
-	step "宿主端口非默认（${HTTP_PORT}/${HTTPS_PORT}），生成 docker-compose.override.yml"
-	cat > docker-compose.override.yml <<EOF
-# 由 install.sh 生成：把 80/443 换到 ${HTTP_PORT}/${HTTPS_PORT}，其余端口不变。
-services:
-  blue-mail:
-    ports: !override
-      - "${HTTP_PORT}:80"
-      - "${HTTPS_PORT}:443"
-      - "25:25"
-      - "465:465"
-      - "587:587"
-      - "993:993"
-      - "995:995"
-EOF
-	case "$COMPOSE_V" in
-		2.2[0-3].*|2.[01].*|1.*) say "提示：Compose ${COMPOSE_V} 不支持 !override，如报错请升级 compose 或手工改端口" ;;
-	esac
+# ---------- 5. 端口 ----------
+# Web 端口由 .env 里的 BLUE_MAIL_HTTP_PORT 决定（compose 读取 .env 做变量替换），
+# 不再生成 override 文件。443 默认不发布。
+if [ -f docker-compose.override.yml ]; then
+	say "提示：${DIR}/docker-compose.override.yml 来自旧版安装，可能仍把端口映射到 80/443。确认不再需要后手动删除。"
 fi
 
 $SUDO docker compose config >/dev/null || die "docker compose config 校验失败，检查 ${DIR}/.env"
@@ -230,7 +217,6 @@ if [ -z "$ok" ]; then
 fi
 
 # ---------- 7. 汇总 ----------
-IP="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{print $7; exit}' || true)"
 cat <<EOF
 
 安装完成。
@@ -249,13 +235,20 @@ else
   管理员密码  （沿用 .env 中的 BLUE_MAIL_ADMIN_PASSWORD）
 EOF
 fi
+if [ -z "$HOSTNAME_V" ]; then
+	cat <<EOF
+
+未配置域名：可以用上面的访问地址登录，外部收信不可用。
+域名、证书（手动上传 PEM 或 ACME DNS-01）与证书续期，在后台 ${BASE_URL_V}/admin 的「域名证书」里配置。
+EOF
+else
+	cat <<EOF
+
+域名 ${HOSTNAME_V}：配置 MX / SPF / DKIM / DMARC 后才能收发外部邮件，检查项见后台「域名与 DNS 检查」。
+证书在后台 ${BASE_URL_V}/admin 的「域名证书」里配置。
+EOF
+fi
 cat <<EOF
-
-DNS 还没指过来时，可以先用 http://${IP:-<服务器IP>}:${HTTP_PORT} 访问，
-但必须先把 BLUE_MAIL_PUBLIC_BASE_URL 改成该地址，否则登录会被跨站防护拒绝（403）。
-
-后续要配置 MX / SPF / DKIM / DMARC 才能收发外部邮件，
-地址：${BASE_URL_V}/ 后台 → 域名与 DNS 检查。
 
 常用命令（都在 ${DIR} 下执行）：
   docker compose logs -f blue-mail      # 日志

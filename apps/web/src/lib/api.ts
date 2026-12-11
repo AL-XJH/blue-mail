@@ -79,6 +79,8 @@ import type {
   BackupDriveClientConfiguration,
   BackupDriveClientPayload,
   BackupEncryptionConfiguration,
+  DomainCertificatePayload,
+  DomainCertificateStatus,
 } from "./api-types"
 
 let unauthorizedHandler: (() => void) | null = null
@@ -843,6 +845,19 @@ export const api = {
     request<SystemSettings>("/api/admin/settings", {
       method: "POST",
       body: JSON.stringify(payload),
+    }),
+  domainCertificate: () => request<DomainCertificateStatus>("/api/admin/domain-certificate"),
+  // 后端同步签发或续期 ACME 证书，沿用较长的请求超时。
+  saveDomainCertificate: (payload: DomainCertificatePayload) =>
+    request<DomainCertificateStatus>("/api/admin/domain-certificate", {
+      method: "POST",
+      body: JSON.stringify(payload),
+      timeoutMs: MAIL_DELIVERY_TIMEOUT_MS,
+    }),
+  renewDomainCertificate: () =>
+    request<DomainCertificateStatus>("/api/admin/domain-certificate/renew", {
+      method: "POST",
+      timeoutMs: MAIL_DELIVERY_TIMEOUT_MS,
     }),
   // overrides 只在设置页有未保存改动时传：让测试发送使用屏幕上的 SMTP 参数，
   // 而不是已保存的旧参数。全部字段可省略，省略即用服务端已保存的值。

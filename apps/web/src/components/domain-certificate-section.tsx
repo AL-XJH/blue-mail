@@ -1,0 +1,415 @@
+import * as React from "react"
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
+import { RefreshCcw } from "lucide-react"
+import { api } from "@/lib/api"
+import type {
+  DomainCertificatePayload,
+  DomainCertificateSource,
+  DomainCertificateStatus,
+  DomainDNSProvider,
+} from "@/lib/api-types"
+import { useMe } from "@/hooks/use-me"
+import { useToast } from "@/hooks/use-toast"
+import { hasPermission } from "@/lib/permissions"
+import { errorMessage } from "@/lib/ui-errors"
+import { cn, formatDateTime } from "@/lib/utils"
+import { Button } from "@/components/ui/button"
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
+import { Input } from "@/components/ui/input"
+import { Label } from "@/components/ui/label"
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select"
+import { Switch } from "@/components/ui/switch"
+import { Textarea } from "@/components/ui/textarea"
+
+const certificateQueryKey = ["admin", "domain-certificate"]
+
+const sourceOptions: [DomainCertificateSource, string][] = [
+  ["none", "无（仅 HTTP）"],
+  ["manual", "手动上传 PEM"],
+  ["acme_dns", "ACME DNS-01 自动签发"],
+]
+const sourceLabels = Object.fromEntries(sourceOptions) as Record<DomainCertificateSource, string>
+
+const dnsProviderOptions: [DomainDNSProvider, string][] = [
+  ["cloudflare", "Cloudflare"],
+  ["alidns", "阿里云 DNS"],
+  ["dnspod", "腾讯云 DNSPod"],
+]
+
+// 各服务商 API Token 的格式，显示在 Token 输入框的占位符里。
+const dnsTokenFormats: Record<DomainDNSProvider, string> = {
+  cloudflare: "请输入 API Token",
+  alidns: "AccessKeyId:AccessKeySecret",
+  dnspod: "SecretId:SecretKey",
+}
+
+type CertificateDraft = {
+  accessUrl: string
+  publicHostname: string
+  source: DomainCertificateSource
+  certificatePem: string
+  privateKeyPem: string
+  dnsApiToken: string
+  dnsProvider: DomainDNSProvider
+  domain: string
+  acmeEmail: string
+  autoRenew: boolean
+}
+
+function draftFromStatus(status: DomainCertificateStatus): CertificateDraft {
+  return {
+    accessUrl: status.accessUrl,
+    publicHostname: status.publicHostname,
+    source: status.source,
+    certificatePem: "",
+    privateKeyPem: "",
+    dnsApiToken: "",
+    dnsProvider: status.acme.dnsProvider || "cloudflare",
+    domain: status.acme.domain,
+    acmeEmail: status.acme.email,
+    autoRenew: status.acme.autoRenew,
+  }
+}
+
+// 服务端约定：accessUrl / publicHostname 传空串表示保持原值，因此这两项按输入原样提交。
+// Token 只在用户输入了新值时才随请求发送。
+function buildPayload(draft: CertificateDraft): DomainCertificatePayload {
+  const base: DomainCertificatePayload = {
+    accessUrl: draft.accessUrl.trim(),
+    publicHostname: draft.publicHostname.trim(),
+    source: draft.source,
+  }
+  if (draft.source === "manual") {
+    return { ...base, certificatePem: draft.certificatePem, privateKeyPem: draft.privateKeyPem }
+  }
+  if (draft.source === "acme_dns") {
+    const token = draft.dnsApiToken.trim()
+    return {
+      ...base,
+      dnsProvider: draft.dnsProvider,
+      domain: draft.domain.trim(),
+      acmeEmail: draft.acmeEmail.trim(),
+      autoRenew: draft.autoRenew,
+      ...(token ? { dnsApiToken: token } : {}),
+    }
+  }
+  return base
+}
+
+function formatLocalDate(value: string) {
+  const date = new Date(value)
+  if (Number.isNaN(date.getTime())) return "-"
+  return date.toLocaleDateString("zh-CN", { year: "numeric", month: "2-digit", day: "2-digit" })
+}
+
+function StatusRow({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="flex items-center justify-between gap-3 rounded-lg bg-muted/30 px-3 py-2 text-sm">
+      <span className="shrink-0 text-muted-foreground">{label}</span>
+      <span className="min-w-0 truncate font-medium tabular-nums text-foreground">{value}</span>
+    </div>
+  )
+}
+
+export function DomainCertificateSection() {
+  const me = useMe()
+  const user = me.data?.user
+  const qc = useQueryClient()
+  const { toast } = useToast()
+  const id = React.useId()
+  const canView = hasPermission(user, "admin.settings.view")
+  const canUpdate = hasPermission(user, "admin.settings.update")
+  const status = useQuery({
+    queryKey: certificateQueryKey,
+    queryFn: api.domainCertificate,
+    enabled: !!user && canView,
+  })
+  const [draft, setDraft] = React.useState<CertificateDraft | null>(null)
+  // 表单只在首次加载和保存成功时按服务端快照回填。后台刷新（窗口聚焦等）只更新顶部只读区，
+  // 不覆盖管理员正在编辑的内容。私钥和 Token 服务端不回显，保存后回填会清空这两个输入。
+  React.useEffect(() => {
+    if (status.data && !draft) setDraft(draftFromStatus(status.data))
+  }, [status.data, draft])
+  const save = useMutation({
+    mutationFn: (payload: DomainCertificatePayload) => api.saveDomainCertificate(payload),
+    onSuccess: (next) => {
+      qc.setQueryData(certificateQueryKey, next)
+      setDraft(draftFromStatus(next))
+      // 访问地址同时是系统设置里的 publicBaseUrl，系统设置与概览需要同步刷新。
+      qc.invalidateQueries({ queryKey: ["admin", "settings"] })
+      toast({ title: "域名证书设置已保存" })
+    },
+  })
+  const renew = useMutation({
+    mutationFn: () => api.renewDomainCertificate(),
+    onSuccess: (next) => {
+      qc.setQueryData(certificateQueryKey, next)
+      toast({ title: "证书已续期" })
+    },
+  })
+
+  if (!canView) return null
+  if (!status.data || !draft) {
+    return (
+      <p className="text-sm text-muted-foreground">
+        {status.isError ? errorMessage(status.error) : "加载中..."}
+      </p>
+    )
+  }
+
+  const current = status.data
+  const locked = !canUpdate || save.isPending
+  const needsSecret = draft.source === "manual" || draft.source === "acme_dns"
+  const saveBlocked = locked || (needsSecret && !current.secretKeyConfigured)
+  // 已保存的 Token 属于原服务商，切换服务商后必须重新填写。
+  const providerChanged =
+    !!current.acme.dnsProvider && draft.dnsProvider !== current.acme.dnsProvider
+  const mutationError = save.isError ? save.error : renew.isError ? renew.error : null
+  const expiry = current.certificate ? formatLocalDate(current.certificate.notAfter) : "未配置"
+  const lastRenewed = current.acme.lastRenewedAt
+    ? formatDateTime(current.acme.lastRenewedAt) || "-"
+    : "-"
+
+  const update = (patch: Partial<CertificateDraft>) =>
+    setDraft((prev) => (prev ? { ...prev, ...patch } : prev))
+  const onSubmit = (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    if (saveBlocked) return
+    save.reset()
+    renew.reset()
+    save.mutate(buildPayload(draft))
+  }
+  const onRenew = () => {
+    save.reset()
+    renew.reset()
+    renew.mutate()
+  }
+
+  return (
+    <div className="space-y-6">
+      <Card>
+        <CardHeader className="flex-row items-center justify-between space-y-0">
+          <CardTitle>当前状态</CardTitle>
+          {current.source === "acme_dns" && canUpdate && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={renew.isPending || save.isPending}
+              onClick={onRenew}
+            >
+              <RefreshCcw className={cn(renew.isPending && "animate-spin")} />
+              {renew.isPending ? "续期中..." : "手动续期"}
+            </Button>
+          )}
+        </CardHeader>
+        <CardContent className="space-y-3">
+          <StatusRow label="访问地址" value={current.accessUrl || "-"} />
+          <StatusRow label="域名" value={current.publicHostname || "-"} />
+          <StatusRow label="证书来源" value={sourceLabels[current.source] ?? "-"} />
+          <StatusRow label="到期时间" value={expiry} />
+          <StatusRow label="最近续期" value={lastRenewed} />
+          {current.acme.lastError ? (
+            <div className="rounded-lg border border-warning-border bg-warning-soft px-3 py-2 text-sm text-warning-strong">
+              <p className="font-medium">最近一次续期失败</p>
+              <p className="break-words">{current.acme.lastError}</p>
+            </div>
+          ) : null}
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader>
+          <CardTitle>证书配置</CardTitle>
+        </CardHeader>
+        <CardContent>
+          <form className="space-y-5" onSubmit={onSubmit}>
+            {mutationError ? (
+              <div
+                role="alert"
+                className="rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-sm text-destructive"
+              >
+                {errorMessage(mutationError)}
+              </div>
+            ) : null}
+
+            <div className="grid gap-4 md:grid-cols-2">
+              <div className="space-y-2">
+                <Label htmlFor={`${id}-access-url`}>访问地址</Label>
+                <Input
+                  id={`${id}-access-url`}
+                  type="url"
+                  placeholder="http://203.0.113.5:28369"
+                  value={draft.accessUrl}
+                  disabled={locked}
+                  onChange={(event) => update({ accessUrl: event.target.value })}
+                />
+              </div>
+              <div className="space-y-2">
+                <Label htmlFor={`${id}-hostname`}>域名（可选）</Label>
+                <Input
+                  id={`${id}-hostname`}
+                  aria-describedby={`${id}-hostname-hint`}
+                  placeholder="mail.example.com"
+                  value={draft.publicHostname}
+                  disabled={locked}
+                  onChange={(event) => update({ publicHostname: event.target.value })}
+                />
+                <p id={`${id}-hostname-hint`} className="text-xs text-muted-foreground">
+                  不填域名时用 http://IP:端口 访问。
+                </p>
+              </div>
+            </div>
+
+            <div className="space-y-2">
+              <Label htmlFor={`${id}-source`}>证书来源</Label>
+              <Select
+                value={draft.source}
+                disabled={locked}
+                onValueChange={(value) => update({ source: value as DomainCertificateSource })}
+              >
+                <SelectTrigger id={`${id}-source`}>
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {sourceOptions.map(([value, label]) => (
+                    <SelectItem key={value} value={value}>
+                      {label}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+
+            {draft.source === "manual" ? (
+              <div className="space-y-4">
+                <div className="space-y-2">
+                  <Label htmlFor={`${id}-cert-pem`}>证书链 PEM（叶子证书在前）</Label>
+                  <Textarea
+                    id={`${id}-cert-pem`}
+                    required
+                    spellCheck={false}
+                    className="min-h-40 font-mono text-xs"
+                    placeholder="-----BEGIN CERTIFICATE-----"
+                    value={draft.certificatePem}
+                    disabled={locked}
+                    onChange={(event) => update({ certificatePem: event.target.value })}
+                  />
+                </div>
+                <div className="space-y-2">
+                  <Label htmlFor={`${id}-key-pem`}>私钥 PEM（保存时需重新粘贴）</Label>
+                  <Textarea
+                    id={`${id}-key-pem`}
+                    required
+                    autoComplete="off"
+                    spellCheck={false}
+                    className="min-h-40 font-mono text-xs"
+                    placeholder="-----BEGIN PRIVATE KEY-----"
+                    value={draft.privateKeyPem}
+                    disabled={locked}
+                    onChange={(event) => update({ privateKeyPem: event.target.value })}
+                  />
+                </div>
+              </div>
+            ) : null}
+
+            {draft.source === "acme_dns" ? (
+              <div className="grid gap-4 md:grid-cols-2">
+                <div className="space-y-2">
+                  <Label htmlFor={`${id}-dns-provider`}>DNS 服务商</Label>
+                  <Select
+                    value={draft.dnsProvider}
+                    disabled={locked}
+                    onValueChange={(value) => update({ dnsProvider: value as DomainDNSProvider })}
+                  >
+                    <SelectTrigger id={`${id}-dns-provider`}>
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {dnsProviderOptions.map(([value, label]) => (
+                        <SelectItem key={value} value={value}>
+                          {label}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+                <div className="space-y-2">
+                  <Label htmlFor={`${id}-token`}>
+                    {providerChanged
+                      ? "API Token（切换服务商后必须重新填写）"
+                      : "API Token（留空则保持不变）"}
+                  </Label>
+                  <Input
+                    id={`${id}-token`}
+                    type="password"
+                    autoComplete="off"
+                    placeholder={
+                      current.acme.apiTokenConfigured && !providerChanged
+                        ? current.acme.apiTokenHint || "已配置"
+                        : dnsTokenFormats[draft.dnsProvider]
+                    }
+                    value={draft.dnsApiToken}
+                    disabled={locked}
+                    onChange={(event) => update({ dnsApiToken: event.target.value })}
+                  />
+                </div>
+                <div className="space-y-2">
+                  <Label htmlFor={`${id}-acme-domain`}>证书域名（必填）</Label>
+                  <Input
+                    id={`${id}-acme-domain`}
+                    required
+                    placeholder="mail.example.com"
+                    value={draft.domain}
+                    disabled={locked}
+                    onChange={(event) => update({ domain: event.target.value })}
+                  />
+                </div>
+                <div className="space-y-2">
+                  <Label htmlFor={`${id}-acme-email`}>ACME 注册邮箱（必填）</Label>
+                  <Input
+                    id={`${id}-acme-email`}
+                    type="email"
+                    required
+                    value={draft.acmeEmail}
+                    disabled={locked}
+                    onChange={(event) => update({ acmeEmail: event.target.value })}
+                  />
+                </div>
+                <div className="flex items-center justify-between gap-3 rounded-lg border border-border/70 px-3 py-2 md:col-span-2">
+                  <Label htmlFor={`${id}-auto-renew`}>到期前 30 天自动续期</Label>
+                  <Switch
+                    id={`${id}-auto-renew`}
+                    checked={draft.autoRenew}
+                    disabled={locked}
+                    onCheckedChange={(checked) => update({ autoRenew: checked })}
+                  />
+                </div>
+              </div>
+            ) : null}
+
+            {!current.secretKeyConfigured ? (
+              <p className="rounded-lg border border-warning-border bg-warning-soft px-3 py-2 text-sm text-warning-strong">
+                服务端未配置 BLUE_MAIL_NOTIFICATION_SECRET_KEY，无法保存证书私钥与 DNS Token
+              </p>
+            ) : null}
+
+            {canUpdate ? (
+              <div className="flex justify-end">
+                <Button type="submit" disabled={saveBlocked}>
+                  {save.isPending ? "保存中..." : "保存设置"}
+                </Button>
+              </div>
+            ) : null}
+          </form>
+        </CardContent>
+      </Card>
+    </div>
+  )
+}

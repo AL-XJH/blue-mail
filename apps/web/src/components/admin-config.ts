@@ -15,12 +15,14 @@ export type AdminSection =
   | "deliveryQueue"
   | "backups"
   | "settings"
+  | "domainCertificate"
 
 export const adminSectionLabels: Record<AdminSection, string> = {
   overview: "概览",
   users: "用户",
   permissionGroups: "权限组",
   domains: "域名",
+  domainCertificate: "域名证书",
   mailboxes: "邮箱账号",
   aliases: "别名转发",
   messages: "全部邮件",
@@ -37,6 +39,7 @@ export const adminSectionPermissions: Record<AdminSection, PermissionKey[]> = {
   users: ["admin.users.view"],
   permissionGroups: ["admin.permission_groups.view"],
   domains: ["admin.domains.view", "admin.dns.view"],
+  domainCertificate: ["admin.settings.view"],
   mailboxes: ["admin.mailboxes.view"],
   aliases: ["admin.aliases.view"],
   messages: ["admin.messages.view"],

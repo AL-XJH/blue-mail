@@ -658,6 +658,48 @@ export type MaildirSyncHealth = {
   recentErrors: string[]
   summary: MaildirSyncCounts
 }
+// 域名证书：与后端 GET/POST /api/admin/domain-certificate 的契约一致。
+// 私钥与 DNS Token 服务端不回显，因此这里没有对应的读取字段。
+export type DomainCertificateSource = "none" | "manual" | "acme_dns"
+
+// DNS-01 服务商名称，与后端 acmedns 注册表一致。
+export type DomainDNSProvider = "cloudflare" | "alidns" | "dnspod"
+
+export type DomainCertificateStatus = {
+  accessUrl: string
+  publicHostname: string
+  source: DomainCertificateSource
+  certificate: {
+    subject: string
+    dnsNames: string[]
+    notAfter: string
+  } | null
+  acme: {
+    dnsProvider: DomainDNSProvider | ""
+    domain: string
+    email: string
+    apiTokenConfigured: boolean
+    apiTokenHint: string
+    autoRenew: boolean
+    lastRenewedAt: string
+    lastError: string
+  }
+  secretKeyConfigured: boolean
+}
+
+export type DomainCertificatePayload = {
+  accessUrl?: string
+  publicHostname?: string
+  source?: DomainCertificateSource
+  certificatePem?: string
+  privateKeyPem?: string
+  dnsProvider?: DomainDNSProvider
+  dnsApiToken?: string
+  domain?: string
+  acmeEmail?: string
+  autoRenew?: boolean
+}
+
 export type SystemSettings = {
   publicHostname: string
   publicBaseUrl: string
