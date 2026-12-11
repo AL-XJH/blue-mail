@@ -28,6 +28,10 @@ import (
 
 const (
 	defaultSubmissionMaxRecipients = 200
+
+	// 证书还没申请时使用的本机自签证书，随镜像一起提供。
+	snakeoilCertFile = "/etc/ssl/certs/ssl-cert-snakeoil.pem"
+	snakeoilKeyFile  = "/etc/ssl/private/ssl-cert-snakeoil.key"
 )
 
 type SubmissionServers struct {
@@ -83,6 +87,21 @@ func LoadServerTLSConfig(cfg Config) (*tls.Config, error) {
 	if certFile == "" || keyFile == "" {
 		return nil, errors.New("BLUE_MAIL_TLS_CERT_FILE and BLUE_MAIL_TLS_KEY_FILE are required when SMTP submission is enabled")
 	}
+	// 这两条路径是从头到尾盯着的目标：证书写进来后握手就用它。
+	watchCert, watchKey := certFile, keyFile
+	// 首次安装或还没在 /admin 申请证书时目标文件并不存在，先用镜像自带的 snakeoil
+	// 保证 465/587 仍在监听；证书写进 /data/tls 后下面的 GetCertificate 自动换新的。
+	certMissing := false
+	if _, err := os.Stat(certFile); err != nil {
+		certMissing = true
+	}
+	if _, err := os.Stat(keyFile); err != nil {
+		certMissing = true
+	}
+	if certMissing {
+		fmt.Fprintf(os.Stderr, "warning: TLS certificate %s is not readable yet; using snakeoil until a certificate is issued\n", certFile)
+		certFile, keyFile = snakeoilCertFile, snakeoilKeyFile
+	}
 	// GetCertificate 每次 TLS 握手都会调用。证书启动时先读一次，之后只在
 	// 证书或私钥文件的 mtime/大小变化时重新读取，避免每个连接都解析一遍。
 	certInfo, err := os.Stat(certFile)
@@ -104,22 +123,26 @@ func LoadServerTLSConfig(cfg Config) (*tls.Config, error) {
 	getCertificate := func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
 		certMu.Lock()
 		defer certMu.Unlock()
-		nextCertInfo, err := os.Stat(certFile)
+		nextCertInfo, err := os.Stat(watchCert)
 		if err != nil {
-			return nil, err
+			// 证书暂时读不到（还没签发、正在被替换、或被误删）时继续用上一份。
+			cert := cachedCert
+			return &cert, nil
 		}
-		nextKeyInfo, err := os.Stat(keyFile)
+		nextKeyInfo, err := os.Stat(watchKey)
 		if err != nil {
-			return nil, err
+			cert := cachedCert
+			return &cert, nil
 		}
 		if nextCertInfo.ModTime().Equal(certModTime) && nextCertInfo.Size() == certSize &&
 			nextKeyInfo.ModTime().Equal(keyModTime) && nextKeyInfo.Size() == keySize {
 			cert := cachedCert
 			return &cert, nil
 		}
-		next, err := tls.LoadX509KeyPair(certFile, keyFile)
+		next, err := tls.LoadX509KeyPair(watchCert, watchKey)
 		if err != nil {
-			return nil, err
+			cert := cachedCert
+			return &cert, nil
 		}
 		cachedCert = next
 		certModTime, keyModTime = nextCertInfo.ModTime(), nextKeyInfo.ModTime()
@@ -127,9 +150,12 @@ func LoadServerTLSConfig(cfg Config) (*tls.Config, error) {
 		cert := cachedCert
 		return &cert, nil
 	}
+	// 故意不填 Certificates：crypto/tls 的 getCertificate 只在
+	// len(Certificates)==0 或客户端带了 SNI 时才调用 GetCertificate。
+	// 走 465 隐式 TLS 的邮件客户端几乎都不发 SNI，一旦预置 Certificates，
+	// 握手就会永远返回启动时那一份（通常还是 snakeoil），热载失效。
 	return &tls.Config{
 		MinVersion:     tls.VersionTLS12,
-		Certificates:   []tls.Certificate{cert},
 		GetCertificate: getCertificate,
 	}, nil
 }

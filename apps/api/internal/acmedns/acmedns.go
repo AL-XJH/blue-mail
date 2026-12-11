@@ -43,8 +43,18 @@ type Options struct {
 	// Provider names the DNS provider. It must be one of ProviderNames().
 	Provider string
 	// APIToken is the credential for Provider, in the format that provider
-	// expects. See the token format in each provider's file.
+	// expects. See the token format in each provider's file. It is unused for
+	// the HTTP-01 challenge.
 	APIToken string
+	// Challenge selects the validation method, "dns-01" or "http-01". An empty
+	// value means DNS-01, so settings written before HTTP-01 existed keep working.
+	Challenge string
+	// WebrootDir is the directory nginx serves on port 80. HTTP-01 writes the
+	// key authorization under <WebrootDir>/.well-known/acme-challenge/.
+	WebrootDir string
+	// Logf receives non-fatal warnings, such as a failed HTTP-01 reachability
+	// probe. It may be nil.
+	Logf func(string, ...any)
 	// AccountKeyPEM is the ACME account key from an earlier issuance. When it is
 	// empty, a new key is generated and returned in Result.AccountKeyPEM.
 	AccountKeyPEM []byte
@@ -75,10 +85,11 @@ func NeedsRenewal(notAfter, now time.Time) bool {
 	return !now.Add(renewBefore).Before(notAfter)
 }
 
-// Issue runs one DNS-01 issuance for opts.Domain. It registers or reuses the
-// ACME account, creates the _acme-challenge TXT record through the chosen DNS
-// provider, has the CA validate it, finalizes an order with a new EC P-256 key,
-// and removes the TXT records before it returns.
+// Issue runs one ACME issuance for opts.Domain. It completes the challenge
+// named by opts.Challenge: DNS-01 writes the _acme-challenge TXT record through
+// the chosen DNS provider, HTTP-01 writes a file under opts.WebrootDir that the
+// same host serves on port 80. Each challenge artifact is removed before it
+// returns.
 //
 // Registering the account and ordering the certificate both accept the CA's
 // terms of service. The administrator starts the issuance on purpose, so the
@@ -89,11 +100,22 @@ func Issue(ctx context.Context, opts Options) (*Result, error) {
 	if err := validate(domain, email); err != nil {
 		return nil, err
 	}
-	// The provider check runs before the ACME account is touched, so a bad
-	// provider name or token format fails without a network call to the CA.
-	dns, err := newDNSProvider(opts.Provider, opts.APIToken)
+	challenge, err := NormalizeChallenge(opts.Challenge)
 	if err != nil {
 		return nil, err
+	}
+	if challenge == ChallengeHTTP01 && strings.HasPrefix(domain, "*.") {
+		return nil, errors.New("HTTP-01 不支持通配符域名，请改用 DNS-01 或填写具体域名")
+	}
+	// The provider check runs before the ACME account is touched, so a bad
+	// provider name or token format fails without a network call to the CA.
+	// HTTP-01 does not use a DNS provider at all.
+	var dns dnsProvider
+	if challenge == ChallengeDNS01 {
+		dns, err = newDNSProvider(opts.Provider, opts.APIToken)
+		if err != nil {
+			return nil, err
+		}
 	}
 	accountKey, accountPEM, err := accountKeyFromPEM(opts.AccountKeyPEM)
 	if err != nil {
@@ -136,24 +158,37 @@ func Issue(ctx context.Context, opts Options) (*Result, error) {
 		if authz.Status != acme.StatusPending {
 			return nil, fmt.Errorf("域名授权状态异常：%s", authz.Status)
 		}
-		chal := findChallenge(authz, "dns-01")
+		chal := findChallenge(authz, challenge)
 		if chal == nil {
-			return nil, errors.New("CA 没有提供 dns-01 挑战")
+			return nil, fmt.Errorf("CA 没有提供 %s 挑战", challenge)
 		}
-		value, err := client.DNS01ChallengeRecord(chal.Token)
-		if err != nil {
-			return nil, fmt.Errorf("计算 DNS-01 记录值失败: %w", err)
-		}
-		remove, err := dns.present(ctx, domain, value)
-		if err != nil {
-			return nil, err
+		var remove func(context.Context) error
+		switch challenge {
+		case ChallengeDNS01:
+			value, err := client.DNS01ChallengeRecord(chal.Token)
+			if err != nil {
+				return nil, fmt.Errorf("计算 DNS-01 记录值失败: %w", err)
+			}
+			remove, err = dns.present(ctx, domain, value)
+			if err != nil {
+				return nil, err
+			}
+		default:
+			keyAuth, err := client.HTTP01ChallengeResponse(chal.Token)
+			if err != nil {
+				return nil, fmt.Errorf("计算 HTTP-01 校验内容失败: %w", err)
+			}
+			remove, err = presentHTTP01(ctx, opts.WebrootDir, domain, chal.Token, keyAuth, opts.Logf)
+			if err != nil {
+				return nil, err
+			}
 		}
 		removals = append(removals, remove)
-		// There is no wait for the TXT record to become visible before Accept.
+		// There is no wait for the challenge to become visible before Accept.
 		// If the CA looks too early, the authorization fails and a retry starts
 		// a new order.
 		if _, err := client.Accept(ctx, chal); err != nil {
-			return nil, fmt.Errorf("提交 DNS-01 挑战失败: %w", err)
+			return nil, fmt.Errorf("提交 %s 挑战失败: %w", challenge, err)
 		}
 		if _, err := client.WaitAuthorization(ctx, authzURL); err != nil {
 			return nil, fmt.Errorf("域名验证失败: %w", err)

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -27,17 +28,18 @@ const (
 	certSourceManual  = "manual"
 	certSourceACMEDNS = "acme_dns"
 
-	certKeySource       = "tlsCertificateSource"
-	certKeyChainPEM     = "tlsCertificatePem"
-	certKeyPrivateKey   = "tlsPrivateKeyPem"
-	certKeyACMEProvider = "acmeDnsProvider"
-	certKeyACMEToken    = "acmeDnsApiToken"
-	certKeyACMEDomain   = "acmeDomain"
-	certKeyACMEEmail    = "acmeEmail"
-	certKeyACMEAccount  = "acmeAccountKeyPem"
-	certKeyAutoRenew    = "acmeAutoRenew"
-	certKeyLastRenewed  = "acmeLastRenewedAt"
-	certKeyLastError    = "acmeLastError"
+	certKeySource        = "tlsCertificateSource"
+	certKeyChainPEM      = "tlsCertificatePem"
+	certKeyPrivateKey    = "tlsPrivateKeyPem"
+	certKeyACMEProvider  = "acmeDnsProvider"
+	certKeyACMEToken     = "acmeDnsApiToken"
+	certKeyACMEChallenge = "acmeChallenge"
+	certKeyACMEDomain    = "acmeDomain"
+	certKeyACMEEmail     = "acmeEmail"
+	certKeyACMEAccount   = "acmeAccountKeyPem"
+	certKeyAutoRenew     = "acmeAutoRenew"
+	certKeyLastRenewed   = "acmeLastRenewedAt"
+	certKeyLastError     = "acmeLastError"
 
 	// certRenewBefore is the window the daily worker renews in.
 	certRenewBefore = 30 * 24 * time.Hour
@@ -56,6 +58,7 @@ type domainCertificateUpdate struct {
 	PrivateKeyPEM  string `json:"privateKeyPem"`
 	DNSProvider    string `json:"dnsProvider"`
 	DNSAPIToken    string `json:"dnsApiToken"`
+	Challenge      string `json:"challenge"`
 	Domain         string `json:"domain"`
 	ACMEEmail      string `json:"acmeEmail"`
 	AutoRenew      *bool  `json:"autoRenew"`
@@ -80,6 +83,7 @@ type domainCertificateInfo struct {
 // token is reported only as "configured" plus its last four characters.
 type domainCertificateACME struct {
 	DNSProvider        string `json:"dnsProvider"`
+	Challenge          string `json:"challenge"`
 	Domain             string `json:"domain"`
 	Email              string `json:"email"`
 	APITokenConfigured bool   `json:"apiTokenConfigured"`
@@ -214,23 +218,6 @@ func (a *App) handleUpdateDomainCertificate(w http.ResponseWriter, r *http.Reque
 		values[certKeyLastError] = ""
 		fileWrite = func() error { return writeTLSFiles(cfg.DataDir, chainPEM, keyPEM) }
 	case certSourceACMEDNS:
-		if secretKey == "" {
-			badRequest(w, errors.New("未配置 BLUE_MAIL_NOTIFICATION_SECRET_KEY，拒绝保存 DNS API Token"))
-			return
-		}
-		providerInput := req.DNSProvider
-		if strings.TrimSpace(providerInput) == "" {
-			providerInput = stored[certKeyACMEProvider]
-		}
-		provider, err := dnsProviderName(providerInput)
-		if err != nil {
-			badRequest(w, err)
-			return
-		}
-		storedProvider := strings.ToLower(strings.TrimSpace(stored[certKeyACMEProvider]))
-		// A stored token belongs to the provider it was saved for, so switching the
-		// provider requires a new token.
-		providerChanged := storedProvider != "" && provider != storedProvider
 		domain := normalizeHostname(req.Domain)
 		if domain == "" {
 			domain = normalizeHostname(stored[certKeyACMEDomain])
@@ -255,30 +242,58 @@ func (a *App) handleUpdateDomainCertificate(w http.ResponseWriter, r *http.Reque
 			badRequest(w, errors.New("ACME 注册邮箱格式不正确"))
 			return
 		}
-		token := strings.TrimSpace(req.DNSAPIToken)
-		if token != "" {
-			if err := acmedns.CheckToken(provider, token); err != nil {
-				badRequest(w, err)
-				return
-			}
-			sealedToken, err := a.sealSettingSecret(token)
-			if err != nil {
-				respondError(w, http.StatusInternalServerError, "加密 DNS API Token 失败")
-				return
-			}
-			values[certKeyACMEToken] = sealedToken
-		} else if providerChanged {
-			badRequest(w, errors.New("切换 DNS 服务商后请重新填写 API Token"))
-			return
-		} else if a.openSettingSecret(stored[certKeyACMEToken]) == "" {
-			badRequest(w, errors.New("请填写 DNS API Token"))
+		challenge, err := acmedns.NormalizeChallenge(certificateChallengeInput(req.Challenge, stored))
+		if err != nil {
+			badRequest(w, err)
 			return
 		}
+		if challenge == acmedns.ChallengeHTTP01 && strings.HasPrefix(domain, "*.") {
+			badRequest(w, errors.New("HTTP-01 不支持通配符域名，请改用 DNS-01 或填写具体域名"))
+			return
+		}
+		values[certKeyACMEChallenge] = challenge
 		values[certKeySource] = certSourceACMEDNS
-		values[certKeyACMEProvider] = provider
 		values[certKeyACMEDomain] = domain
 		values[certKeyACMEEmail] = email
 		values[certKeyLastError] = ""
+		if challenge == acmedns.ChallengeHTTP01 {
+			// HTTP-01 靠 80 端口的文件验证，不经过任何 DNS 服务商，也不保存 API Token。
+			values[certKeyACMEProvider] = ""
+		} else {
+			providerInput := req.DNSProvider
+			if strings.TrimSpace(providerInput) == "" {
+				providerInput = stored[certKeyACMEProvider]
+			}
+			provider, err := dnsProviderName(providerInput)
+			if err != nil {
+				badRequest(w, err)
+				return
+			}
+			storedProvider := strings.ToLower(strings.TrimSpace(stored[certKeyACMEProvider]))
+			// A stored token belongs to the provider it was saved for, so switching the
+			// provider requires a new token.
+			providerChanged := storedProvider != "" && provider != storedProvider
+			token := strings.TrimSpace(req.DNSAPIToken)
+			if token != "" {
+				if err := acmedns.CheckToken(provider, token); err != nil {
+					badRequest(w, err)
+					return
+				}
+				sealedToken, err := a.sealSettingSecret(token)
+				if err != nil {
+					respondError(w, http.StatusInternalServerError, "加密 DNS API Token 失败")
+					return
+				}
+				values[certKeyACMEToken] = sealedToken
+			} else if providerChanged {
+				badRequest(w, errors.New("切换 DNS 服务商后请重新填写 API Token"))
+				return
+			} else if a.openSettingSecret(stored[certKeyACMEToken]) == "" {
+				badRequest(w, errors.New("请填写 DNS API Token"))
+				return
+			}
+			values[certKeyACMEProvider] = provider
+		}
 	default:
 		badRequest(w, errors.New("证书来源只能是 none、manual 或 acme_dns"))
 		return
@@ -300,6 +315,10 @@ func (a *App) handleUpdateDomainCertificate(w http.ResponseWriter, r *http.Reque
 			c.PublicHostname = nextHostname
 			c.AllowInsecureHTTP = nextAllowInsecure
 		})
+	}
+	// 证书文件或访问地址变了才需要让 nginx 重新加载；纯改自动续期开关不需要。
+	if fileWrite != nil || transportChanged {
+		a.applyTLSCertificate(ctx)
 	}
 	view, err := a.domainCertificateSnapshot(ctx)
 	if err != nil {
@@ -329,7 +348,7 @@ func (a *App) handleRenewDomainCertificate(w http.ResponseWriter, r *http.Reques
 func normalizeAccessURL(raw string) (string, error) {
 	parsed, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil || parsed.Host == "" || parsed.User != nil {
-		return "", errors.New("访问地址必须是 http(s)://主机[:端口]，例如 http://203.0.113.5:28369")
+		return "", errors.New("访问地址必须是 http(s)://主机[:端口]，例如 http://203.0.113.5 或 https://mail.example.com")
 	}
 	if parsed.Scheme != "http" && parsed.Scheme != "https" {
 		return "", errors.New("访问地址只能是 http 或 https")
@@ -405,6 +424,64 @@ func certificateSourceOf(stored map[string]string) string {
 	return certSourceNone
 }
 
+// certificateChallengeInput resolves which challenge a request wants. An
+// explicit value wins, then the stored one, then a provider-based guess: a
+// saved DNS provider means DNS-01, everything else means HTTP-01.
+func certificateChallengeInput(requested string, stored map[string]string) string {
+	if v := strings.TrimSpace(requested); v != "" {
+		return v
+	}
+	if v := strings.TrimSpace(stored[certKeyACMEChallenge]); v != "" {
+		return v
+	}
+	if strings.TrimSpace(stored[certKeyACMEProvider]) != "" {
+		return acmedns.ChallengeDNS01
+	}
+	return acmedns.ChallengeHTTP01
+}
+
+// certificateChallengeOf returns the stored challenge, defaulting to DNS-01 for
+// settings written before the challenge field existed.
+func certificateChallengeOf(stored map[string]string) string {
+	challenge, err := acmedns.NormalizeChallenge(certificateChallengeInput("", stored))
+	if err != nil {
+		return acmedns.ChallengeDNS01
+	}
+	return challenge
+}
+
+// acmeWebroot is the directory nginx serves on port 80 from. HTTP-01 writes its
+// key authorization here.
+func (a *App) acmeWebroot() string {
+	return filepath.Join(a.config().DataDir, "acme")
+}
+
+// tlsApplyCommand is the in-image helper that selects the nginx config (HTTP or
+// HTTPS), reloads nginx, and points Postfix and Dovecot at the same certificate
+// files. It is absent when the API runs outside the container, so a missing
+// binary is logged and ignored rather than failing the request.
+var tlsApplyCommand = "/usr/local/bin/blue-mail-tls-apply"
+
+// applyTLSCertificate makes a freshly written certificate take effect. nginx
+// holds the certificate in memory until it reloads; Postfix and Dovecot read it
+// on reload as well.
+func (a *App) applyTLSCertificate(ctx context.Context) {
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, tlsApplyCommand).CombinedOutput()
+	output := strings.TrimSpace(string(out))
+	if err != nil {
+		var missing *exec.Error
+		if errors.As(err, &missing) {
+			a.log.Warn("tls apply helper not found, skipped", "path", tlsApplyCommand)
+			return
+		}
+		a.log.Warn("tls apply failed", "error", err, "output", output)
+		return
+	}
+	a.log.Info("tls applied", "output", output)
+}
+
 // readSystemSettingMap loads every system_settings row. Certificate settings
 // are read together so one request sees a consistent set of values.
 func (a *App) readSystemSettingMap(ctx context.Context) (map[string]string, error) {
@@ -462,6 +539,7 @@ func (a *App) domainCertificateSnapshot(ctx context.Context) (domainCertificateV
 		SecretKeyConfigured: strings.TrimSpace(cfg.NotificationSecretKey) != "",
 		ACME: domainCertificateACME{
 			DNSProvider:        stored[certKeyACMEProvider],
+			Challenge:          certificateChallengeOf(stored),
 			Domain:             stored[certKeyACMEDomain],
 			Email:              stored[certKeyACMEEmail],
 			APITokenConfigured: stored[certKeyACMEToken] != "",

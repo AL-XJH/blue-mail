@@ -54,7 +54,7 @@
 
 ## 快速安装
 
-要求：干净的 Linux 主机，以 root 执行。域名不是必填——装完先用 `http://<服务器IP>:28369` 访问并登录，域名与证书在后台 `/admin` 的「域名证书」里配置。对外需放行 28369、25、465、587、993、995（443 按需开启）。
+要求：干净的 Linux 主机，以 root 执行。域名不是必填——装完先用 `http://<服务器IP>` 访问并登录，域名与证书在后台 `/admin` 的「域名证书」里配置。对外需放行 80、443、25、465、587、993、995。签好证书后网页与邮件端口共用同一份 TLS 证书，不用再单独配置。
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/AL-XJH/blue-mail/main/install.sh | bash
@@ -72,7 +72,7 @@ curl -fsSL https://raw.githubusercontent.com/AL-XJH/blue-mail/main/install.sh | 
   bash
 ```
 
-可选变量：`BLUE_MAIL_DIR`（安装目录）、`BLUE_MAIL_VERSION`（默认 v1.0.1）、`BLUE_MAIL_HTTP_PORT`（默认 28369）、`BLUE_MAIL_HTTPS_PORT`（默认 443，默认不发布）、`BLUE_MAIL_PUBLIC_HOSTNAME`（可选，配好域名后填写）。
+可选变量：`BLUE_MAIL_DIR`（安装目录）、`BLUE_MAIL_VERSION`（默认 v1.0.1）、`BLUE_MAIL_HTTP_PORT`（默认 80）、`BLUE_MAIL_HTTPS_PORT`（默认 443）、`BLUE_MAIL_PUBLIC_HOSTNAME`（可选，配好域名后填写）。宿主 80/443 被别的服务占用时改这两个端口，脚本会生成 override 覆盖端口映射。
 
 ## 手动部署（Docker Compose）
 
@@ -81,14 +81,14 @@ git clone https://github.com/AL-XJH/blue-mail.git
 cd blue-mail
 cp deploy/.env.example deploy/.env      # 填管理员账号与密码；域名与证书可在后台配置
 docker compose -f deploy/docker-compose.yml up -d
-curl -s http://<服务器IP>:28369/readyz
+curl -s http://<服务器IP>/readyz
 ```
 
 变量文件必须放在 `deploy/.env`。`deploy/docker-compose.yml` 的 `env_file: .env` 按 compose 文件所在目录读取。
 
-关键环境变量：`BLUE_MAIL_ADMIN_EMAIL`、`BLUE_MAIL_ADMIN_PASSWORD`、`BLUE_MAIL_HTTP_PORT`（默认 28369）、`BLUE_MAIL_PUBLIC_BASE_URL`（浏览器访问地址，IP 访问写 `http://<IP>:28369`）、`BLUE_MAIL_DATA_DIR`（默认 `/data`）。
+关键环境变量：`BLUE_MAIL_ADMIN_EMAIL`、`BLUE_MAIL_ADMIN_PASSWORD`、`BLUE_MAIL_HTTP_PORT`（默认 80）、`BLUE_MAIL_HTTPS_PORT`（默认 443）、`BLUE_MAIL_PUBLIC_BASE_URL`（浏览器访问地址，IP 访问写 `http://<IP>`）、`BLUE_MAIL_DATA_DIR`（默认 `/data`）。
 
-第三方客户端使用 SMTP 465 或 587、IMAP 993、POP3 995，证书须匹配 `BLUE_MAIL_PUBLIC_HOSTNAME`。
+第三方客户端使用 SMTP 465 或 587、IMAP 993、POP3 995；TLS 证书与网页是同一份（`/data/tls/`），在 `/admin` 申请或上传后自动生效，无需重启容器。
 
 ## 本地开发
 
@@ -147,8 +147,8 @@ docker build -f deploy/all-in-one/Dockerfile -t blue-mail:test .
 - 备份：`BACKUP_DIR=/root/blue-mail-backups KEEP_DAYS=14 /usr/local/bin/blue-mail-backup`，默认保留 14 天。备份集合包含明文密钥与全部邮件，应整体复制到受保护的异机位置。同机副本无法防御宿主磁盘丢失。
 - 恢复：恢复到一个新目录，不覆盖旧目录。步骤见 [deploy/README.md](deploy/README.md) 的「丢主机后恢复到新目录」。
 - `/auth-policy` 共享密钥默认读取 `/data/auth-policy-secret`，可用 `BLUE_MAIL_AUTH_POLICY_SECRET` 或 `BLUE_MAIL_AUTH_POLICY_SECRET_FILE` 覆盖。密钥为空时，SMTP 提交与 IMAP 认证全部拒绝（fail-closed）。
-- 对外默认开放 28369（Web）、25、465、587、993、995；443 默认不发布，启用方法见 [deploy/README.md](deploy/README.md) 的「域名与证书」。8080 与 DNS 端口留在容器内部。
-- 域名与证书：后台 `/admin` 的「域名证书」页配置，续期走 DNS-01，支持 Cloudflare、阿里云、DNSPod。
+- 对外默认开放 80、443（Web 与 ACME 验证）、25、465、587、993、995。8080 与 DNS 端口留在容器内部。
+- 域名与证书：后台 `/admin` 的「域名证书」页配置。自动签发支持 HTTP-01（80 端口文件验证，无需 DNS 凭据）与 DNS-01（Cloudflare、阿里云、DNSPod），证书同时用于网页、SMTP、IMAP、POP3；换证书后 nginx 与邮件服务自动 reload，提交端口 465/587 热载新证书。
 - 生产环境必须修改默认管理员密码。`.env`、SQLite 数据库、Maildir 与 DKIM 私钥只授予必要用户读权限。
 - 已知取舍：DKIM 私钥与 TOTP 种子以明文存储，见 [docs/decisions.md](docs/decisions.md) 的 D9、D10。
 

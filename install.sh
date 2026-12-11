@@ -8,17 +8,19 @@
 #   BLUE_MAIL_ADMIN_EMAIL=admin@example.com \
 #   curl -fsSL https://raw.githubusercontent.com/AL-XJH/blue-mail/main/install.sh | bash
 #
-# 默认不需要域名：安装后用 http://<本机IP>:28369 访问即可登录。
-# 域名、证书与证书续期在后台 /admin「域名证书」里配置。
+# 默认占用宿主 80 与 443：装完用 http://<本机IP> 访问即可登录。
+# 域名、证书（HTTP-01 或 DNS-01 自动签发）与续期在后台 /admin「域名证书」里配置；
+# 签好证书后同一个 443 端口直接提供 https，邮件服务（Postfix/Dovecot/提交端口）共用同一份证书。
 #
 # 主要环境变量：
 #   BLUE_MAIL_VERSION        镜像版本（默认 v1.0.1），决定拉取 COMPOSE/ENV 与镜像 tag
 #   BLUE_MAIL_DIR            安装目录（默认 /opt/blue-mail）
 #   BLUE_MAIL_HOSTNAME       邮件域名（可选，如 mail.example.com；不填则之后在后台配置）
-#   BLUE_MAIL_PUBLIC_BASE_URL 访问地址（默认 http://<本机IP>:$BLUE_MAIL_HTTP_PORT）
+#   BLUE_MAIL_PUBLIC_BASE_URL 访问地址（默认 http://<本机IP>，端口非 80 时自动带上）
 #   BLUE_MAIL_ADMIN_EMAIL    初始管理员邮箱（默认 admin@blue-mail.local）
 #   BLUE_MAIL_ADMIN_PASSWORD 初始管理员密码（留空则随机生成并回显一次）
-#   BLUE_MAIL_HTTP_PORT      宿主 Web 端口（默认 28369，映射到容器 80）
+#   BLUE_MAIL_HTTP_PORT      宿主 HTTP 端口（默认 80，映射到容器 80；被占用时改成别的）
+#   BLUE_MAIL_HTTPS_PORT     宿主 HTTPS 端口（默认 443，映射到容器 443）
 #   BLUE_MAIL_RAW_BASE       下载源前缀（调试用，默认 GitHub raw）
 #   BLUE_MAIL_IMAGE          直接指定镜像（默认 ghcr.io/al-xjh/blue-mail:$BLUE_MAIL_VERSION）
 set -euo pipefail
@@ -27,7 +29,8 @@ umask 077
 REPO="AL-XJH/blue-mail"
 VERSION="${BLUE_MAIL_VERSION:-v1.0.1}"
 DIR="${BLUE_MAIL_DIR:-/opt/blue-mail}"
-HTTP_PORT="${BLUE_MAIL_HTTP_PORT:-28369}"
+HTTP_PORT="${BLUE_MAIL_HTTP_PORT:-80}"
+HTTPS_PORT="${BLUE_MAIL_HTTPS_PORT:-443}"
 IMAGE="${BLUE_MAIL_IMAGE:-ghcr.io/al-xjh/blue-mail:${VERSION}}"
 RAW="${BLUE_MAIL_RAW_BASE:-https://raw.githubusercontent.com/${REPO}/${VERSION}}"
 
@@ -116,7 +119,11 @@ ask() { # VARNAME "提示" "默认值"
 }
 
 LOCAL_IP="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{print $7; exit}' || true)"
-DEFAULT_BASE_URL="http://${LOCAL_IP:-127.0.0.1}:${HTTP_PORT}"
+if [ "$HTTP_PORT" = "80" ]; then
+	DEFAULT_BASE_URL="http://${LOCAL_IP:-127.0.0.1}"
+else
+	DEFAULT_BASE_URL="http://${LOCAL_IP:-127.0.0.1}:${HTTP_PORT}"
+fi
 
 if [ -f .env ]; then
 	# 已有配置：缺什么补什么，不覆盖用户已填内容
@@ -169,6 +176,7 @@ is_empty() { [ -z "$(sed -n "s/^$1=//p" .env | head -n1)" ]; }
 
 set_env BLUE_MAIL_IMAGE "$IMAGE"
 set_env BLUE_MAIL_HTTP_PORT "$HTTP_PORT"
+set_env BLUE_MAIL_HTTPS_PORT "$HTTPS_PORT"
 set_env BLUE_MAIL_PUBLIC_HOSTNAME "$HOSTNAME_V"
 set_env BLUE_MAIL_PUBLIC_BASE_URL "$BASE_URL_V"
 set_env BLUE_MAIL_ADMIN_EMAIL "$ADMIN_EMAIL_V"
@@ -186,10 +194,31 @@ done
 chmod 600 .env
 
 # ---------- 5. 端口 ----------
-# Web 端口由 .env 里的 BLUE_MAIL_HTTP_PORT 决定（compose 读取 .env 做变量替换），
-# 不再生成 override 文件。443 默认不发布。
-if [ -f docker-compose.override.yml ]; then
-	say "提示：${DIR}/docker-compose.override.yml 来自旧版安装，可能仍把端口映射到 80/443。确认不再需要后手动删除。"
+# compose 里默认发布 80/443。宿主端口不是 80/443 时（例如 80 已被 nginx 占用）
+# 写一份 override 用 !override 覆盖整个 ports 列表，避免 compose 的「追加」语义把
+# 两个映射都留下来。
+OVERRIDE=./docker-compose.override.yml
+if [ "$HTTP_PORT" = "80" ] && [ "$HTTPS_PORT" = "443" ]; then
+	if [ -f "$OVERRIDE" ]; then
+		mv "$OVERRIDE" "${OVERRIDE}.bak-$(date +%Y%m%d%H%M%S)"
+		say "已把旧的 docker-compose.override.yml 改名为 .bak-*（端口回到默认 80/443）。"
+	fi
+else
+	cat >"$OVERRIDE" <<EOF
+# 由 install.sh 生成：宿主端口 ${HTTP_PORT}/${HTTPS_PORT}（默认 80/443 被占用时）。
+# 需要回到默认端口就删掉这个文件再 docker compose up -d。
+services:
+  blue-mail:
+    ports: !override
+      - "${HTTP_PORT}:80"
+      - "${HTTPS_PORT}:443"
+      - "25:25"
+      - "465:465"
+      - "587:587"
+      - "993:993"
+      - "995:995"
+EOF
+	say "生成 docker-compose.override.yml：HTTP ${HTTP_PORT} → 80，HTTPS ${HTTPS_PORT} → 443"
 fi
 
 $SUDO docker compose config >/dev/null || die "docker compose config 校验失败，检查 ${DIR}/.env"
@@ -239,13 +268,14 @@ if [ -z "$HOSTNAME_V" ]; then
 	cat <<EOF
 
 未配置域名：可以用上面的访问地址登录，外部收信不可用。
-域名、证书（手动上传 PEM 或 ACME DNS-01）与证书续期，在后台 ${BASE_URL_V}/admin 的「域名证书」里配置。
+域名、证书（HTTP-01 或 DNS-01 自动签发、也可手动上传 PEM）与续期，在后台 ${BASE_URL_V}/admin 的「域名证书」里配置；
+证书签好后网页与邮件（25/465/587/993/995 之外的 443）自动切到 https，无需重启容器。
 EOF
 else
 	cat <<EOF
 
 域名 ${HOSTNAME_V}：配置 MX / SPF / DKIM / DMARC 后才能收发外部邮件，检查项见后台「域名与 DNS 检查」。
-证书在后台 ${BASE_URL_V}/admin 的「域名证书」里配置。
+证书在后台 ${BASE_URL_V}/admin 的「域名证书」里配置（推荐 HTTP-01，只需 A 记录与放行 80）。
 EOF
 fi
 cat <<EOF
