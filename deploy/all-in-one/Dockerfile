@@ -80,12 +80,18 @@ COPY --from=web-build /src/apps/web/dist /usr/share/nginx/html
 RUN find /usr/share/nginx/html -type f \( -name '*.js' -o -name '*.css' -o -name '*.html' -o -name '*.svg' -o -name '*.json' -o -name '*.txt' \) -exec gzip -9 -k {} +
 
 COPY deploy/all-in-one/supervisord.conf /etc/supervisor/conf.d/blue-mail.conf
-COPY deploy/all-in-one/nginx.conf /etc/nginx/conf.d/default.conf
+# nginx 配置按「有没有证书」在启动时二选一，模板放 /etc/nginx/templates，
+# 由 blue-mail-tls-apply 渲染到 conf.d/default.conf。
+COPY deploy/all-in-one/nginx-http.conf /etc/nginx/templates/nginx-http.conf
+COPY deploy/all-in-one/nginx-https.conf /etc/nginx/templates/nginx-https.conf
+COPY deploy/all-in-one/nginx-app.conf /etc/nginx/snippets/nginx-app.conf
+COPY deploy/all-in-one/nginx-map.conf /etc/nginx/conf.d/00-map.conf
 COPY deploy/all-in-one/security-headers.conf /etc/nginx/snippets/security-headers.conf
 COPY deploy/all-in-one/redis.conf /etc/redis-blue-mail.conf
 COPY deploy/all-in-one/unbound.conf /etc/unbound/blue-mail.conf
 COPY deploy/all-in-one/dns-check.py /usr/local/bin/blue-mail-dns-check
 COPY deploy/all-in-one/entrypoint.sh /entrypoint.sh
+COPY deploy/all-in-one/tls-apply.sh /usr/local/bin/blue-mail-tls-apply
 COPY deploy/all-in-one/healthcheck.sh /usr/local/bin/blue-mail-healthcheck
 
 COPY deploy/postfix/main.cf /etc/postfix/main.cf
@@ -103,7 +109,7 @@ COPY deploy/rspamd/sync-dkim.sh /usr/local/bin/blue-mail-rspamd-sync-dkim
 RUN sievec /etc/dovecot/sieve/spam.sieve && \
     chmod 644 /etc/dovecot/sieve/spam.sieve /etc/dovecot/sieve/spam.svbin
 
-RUN chmod +x /entrypoint.sh /usr/local/bin/blue-mail-healthcheck /usr/local/bin/blue-mail-dns-check /usr/local/bin/blue-mail-rspamd-sync-dkim /usr/local/bin/blue-mail-postfix-configure-db /usr/local/bin/blue-mail-dovecot-configure-db && mkdir -p /run/nginx /run/rspamd /var/mail/vhosts /data /var/lib/rspamd/dkim
+RUN chmod +x /entrypoint.sh /usr/local/bin/blue-mail-tls-apply /usr/local/bin/blue-mail-healthcheck /usr/local/bin/blue-mail-dns-check /usr/local/bin/blue-mail-rspamd-sync-dkim /usr/local/bin/blue-mail-postfix-configure-db /usr/local/bin/blue-mail-dovecot-configure-db && mkdir -p /run/nginx /etc/nginx/templates /run/rspamd /var/mail/vhosts /data /var/lib/rspamd/dkim
 
 # 规则「日期」条件按用户时区解释；容器进程时区是 UTC，不设会把凌晨邮件算到前一天。
 ENV BLUE_MAIL_RULE_TIMEZONE=Asia/Shanghai

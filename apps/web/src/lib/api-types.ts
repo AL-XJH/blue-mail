@@ -665,6 +665,9 @@ export type DomainCertificateSource = "none" | "manual" | "acme_dns"
 // DNS-01 服务商名称，与后端 acmedns 注册表一致。
 export type DomainDNSProvider = "cloudflare" | "alidns" | "dnspod"
 
+// ACME 验证方式：http-01 走 80 端口文件，不需要任何 DNS 凭据；dns-01 走服务商 API。
+export type DomainACMEChallenge = "http-01" | "dns-01"
+
 export type DomainCertificateStatus = {
   accessUrl: string
   publicHostname: string
@@ -676,6 +679,7 @@ export type DomainCertificateStatus = {
   } | null
   acme: {
     dnsProvider: DomainDNSProvider | ""
+    challenge: DomainACMEChallenge
     domain: string
     email: string
     apiTokenConfigured: boolean
@@ -694,6 +698,7 @@ export type DomainCertificatePayload = {
   certificatePem?: string
   privateKeyPem?: string
   dnsProvider?: DomainDNSProvider
+  challenge?: DomainACMEChallenge
   dnsApiToken?: string
   domain?: string
   acmeEmail?: string

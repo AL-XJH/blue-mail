@@ -1,0 +1,111 @@
+#!/bin/sh
+# 让 /data/tls 下的证书同时生效到网页（nginx）与邮件（Postfix / Dovecot）。
+#
+# 调用时机：
+#   - 容器启动时由 entrypoint 调用：只写配置，服务还没起来，不需要 reload；
+#   - 证书保存/签发成功后由 API 调用：写配置并 reload 正在运行的服务。
+#
+# 判定有证书的条件是 $BLUE_MAIL_DATA_DIR/tls/fullchain.pem 与 privkey.pem 都可读，
+# 或 .env 里显式指定的两个路径可读。都没有时退回镜像自带的 snakeoil，网页走纯 HTTP。
+set -eu
+
+DATA_DIR="${BLUE_MAIL_DATA_DIR:-/data}"
+TLS_DIR="$DATA_DIR/tls"
+HOSTNAME="${BLUE_MAIL_PUBLIC_HOSTNAME:-}"
+TEMPLATES="${BLUE_MAIL_NGINX_TEMPLATES:-/etc/nginx/templates}"
+TARGET="${BLUE_MAIL_NGINX_CONF:-/etc/nginx/conf.d/default.conf}"
+
+SNAKEOIL_CERT=/etc/ssl/certs/ssl-cert-snakeoil.pem
+SNAKEOIL_KEY=/etc/ssl/private/ssl-cert-snakeoil.key
+
+CERT=""
+KEY=""
+if [ -r "$TLS_DIR/fullchain.pem" ] && [ -r "$TLS_DIR/privkey.pem" ]; then
+	CERT="$TLS_DIR/fullchain.pem"
+	KEY="$TLS_DIR/privkey.pem"
+elif [ -n "${BLUE_MAIL_TLS_CERT_FILE:-}" ] && [ -n "${BLUE_MAIL_TLS_KEY_FILE:-}" ] &&
+	[ -r "$BLUE_MAIL_TLS_CERT_FILE" ] && [ -r "$BLUE_MAIL_TLS_KEY_FILE" ] &&
+	[ "$BLUE_MAIL_TLS_CERT_FILE" != "$SNAKEOIL_CERT" ]; then
+	CERT="$BLUE_MAIL_TLS_CERT_FILE"
+	KEY="$BLUE_MAIL_TLS_KEY_FILE"
+fi
+
+TMP_CONF="$(mktemp)"
+BACKUP=""
+if [ -s "$TARGET" ]; then
+	BACKUP="$(mktemp)"
+	cp "$TARGET" "$BACKUP"
+fi
+cleanup() {
+	rm -f "$TMP_CONF"
+	[ -n "$BACKUP" ] && rm -f "$BACKUP"
+}
+trap cleanup EXIT
+
+ACME_ROOT="$DATA_DIR/acme"
+mkdir -p "$ACME_ROOT"
+
+MODE=http
+if [ -n "$CERT" ]; then
+	MODE=https
+	sed -e "s#__BLUE_MAIL_CERT__#$CERT#g" -e "s#__BLUE_MAIL_KEY__#$KEY#g" \
+		-e "s#__BLUE_MAIL_ACME_ROOT__#$ACME_ROOT#g" \
+		"$TEMPLATES/nginx-https.conf" >"$TMP_CONF"
+	if [ -n "$HOSTNAME" ]; then
+		sed -i "s#__BLUE_MAIL_HOSTNAME__#$HOSTNAME#g" "$TMP_CONF"
+	else
+		# 没配域名：删掉「80 跳 443」那段，IP 继续用 http 访问。
+		sed -i '/# BEGIN BLUE-MAIL-REDIRECT/,/# END BLUE-MAIL-REDIRECT/d' "$TMP_CONF"
+		sed -i "s#__BLUE_MAIL_HOSTNAME__#_#g" "$TMP_CONF"
+	fi
+else
+	sed -e "s#__BLUE_MAIL_ACME_ROOT__#$ACME_ROOT#g" \
+		"$TEMPLATES/nginx-http.conf" >"$TMP_CONF"
+fi
+
+mkdir -p "$(dirname "$TARGET")"
+cp "$TMP_CONF" "$TARGET"
+
+if ! nginx -t >/tmp/blue-mail-nginx-test.log 2>&1; then
+	echo "error: nginx 配置校验失败，保留原来的配置" >&2
+	cat /tmp/blue-mail-nginx-test.log >&2
+	if [ -n "$BACKUP" ]; then
+		cp "$BACKUP" "$TARGET"
+	fi
+	exit 1
+fi
+
+NGINX_PID="$(cat /run/nginx.pid 2>/dev/null || true)"
+if [ -n "$NGINX_PID" ] && kill -0 "$NGINX_PID" 2>/dev/null; then
+	nginx -s reload || echo "warning: nginx reload 失败" >&2
+fi
+
+if [ "$MODE" = https ]; then
+	postconf -e "smtpd_tls_cert_file = $CERT"
+	postconf -e "smtpd_tls_key_file = $KEY"
+	sed -i "s#^ssl_server_cert_file = .*#ssl_server_cert_file = $CERT#" /etc/dovecot/dovecot.conf
+	sed -i "s#^ssl_server_key_file = .*#ssl_server_key_file = $KEY#" /etc/dovecot/dovecot.conf
+
+	if [ -s /var/spool/postfix/pid/master.pid ]; then
+		postfix reload >/dev/null 2>&1 || echo "warning: postfix reload 失败" >&2
+	fi
+	if [ -s /var/run/dovecot/master.pid ] || [ -s /run/dovecot/master.pid ]; then
+		if ! doveadm reload >/dev/null 2>&1; then
+			PID_FILE=/var/run/dovecot/master.pid
+			[ -s "$PID_FILE" ] || PID_FILE=/run/dovecot/master.pid
+			kill -HUP "$(cat "$PID_FILE")" 2>/dev/null || true
+		fi
+	fi
+else
+	postconf -e "smtpd_tls_cert_file = $SNAKEOIL_CERT"
+	postconf -e "smtpd_tls_key_file = $SNAKEOIL_KEY"
+	sed -i "s#^ssl_server_cert_file = .*#ssl_server_cert_file = $SNAKEOIL_CERT#" /etc/dovecot/dovecot.conf
+	sed -i "s#^ssl_server_key_file = .*#ssl_server_key_file = $SNAKEOIL_KEY#" /etc/dovecot/dovecot.conf
+fi
+
+if [ "$MODE" = https ]; then
+	EXPIRES="$(openssl x509 -enddate -noout -in "$CERT" 2>/dev/null | cut -d= -f2 || true)"
+	echo "tls: 模式=https 证书=$CERT 私钥=$KEY 域名=${HOSTNAME:-未配置} 到期=${EXPIRES:-未知}"
+else
+	echo "tls: 模式=http（未找到证书，网页走 http；snakeoil 仅用于内部服务）"
+fi

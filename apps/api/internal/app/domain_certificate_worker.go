@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -22,9 +23,15 @@ func (a *App) renewDomainCertificate(ctx context.Context) error {
 	if certificateSourceOf(stored) != certSourceACMEDNS {
 		return errors.New("只有来源为 ACME DNS-01 时才能续期")
 	}
+	challenge := certificateChallengeOf(stored)
 	token := a.openSettingSecret(stored[certKeyACMEToken])
-	if token == "" || strings.HasPrefix(token, "enc:v1:") {
-		return errors.New("DNS API Token 不可用，请在「域名证书」里重新填写并保存")
+	if challenge == acmedns.ChallengeDNS01 {
+		if token == "" || strings.HasPrefix(token, "enc:v1:") {
+			return errors.New("DNS API Token 不可用，请在「域名证书」里重新填写并保存")
+		}
+	} else {
+		// HTTP-01 不需要任何 DNS 凭据。
+		token = ""
 	}
 	accountKey := a.openSettingSecret(stored[certKeyACMEAccount])
 	if strings.HasPrefix(accountKey, "enc:v1:") {
@@ -38,6 +45,11 @@ func (a *App) renewDomainCertificate(ctx context.Context) error {
 		AccountKeyPEM: []byte(accountKey),
 		Provider:      stored[certKeyACMEProvider],
 		APIToken:      token,
+		Challenge:     challenge,
+		WebrootDir:    a.acmeWebroot(),
+		Logf: func(format string, args ...any) {
+			a.log.Warn(fmt.Sprintf(format, args...))
+		},
 	})
 	if err != nil {
 		return a.recordCertificateError(ctx, token, err)
@@ -54,6 +66,8 @@ func (a *App) renewDomainCertificate(ctx context.Context) error {
 	if err := writeTLSFiles(a.config().DataDir, chainPEM, strings.TrimSpace(string(result.PrivateKeyPEM))); err != nil {
 		return a.recordCertificateError(ctx, token, err)
 	}
+	// 新证书写到 /data/tls 后让 nginx/Postfix/Dovecot 立刻用上，续期不需要重启容器。
+	a.applyTLSCertificate(ctx)
 	now := a.now().UTC()
 	if err := a.saveDomainCertificateValues(ctx, map[string]string{
 		certKeyChainPEM:    chainPEM,

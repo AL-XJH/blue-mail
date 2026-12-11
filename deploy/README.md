@@ -10,7 +10,7 @@
 curl -fsSL https://raw.githubusercontent.com/AL-XJH/blue-mail/main/install.sh | bash
 ```
 
-交互式会问两件事：Webmail 访问地址（默认 `http://<本机IP>:28369`）和管理员邮箱。域名不需要，密码不给就随机生成并回显一次。
+交互式会问两件事：Webmail 访问地址（默认 `http://<本机IP>`）和管理员邮箱。域名不需要，密码不给就随机生成并回显一次。
 非交互（脚本化）时全部走环境变量：
 
 ```bash
@@ -20,14 +20,14 @@ curl -fsSL https://raw.githubusercontent.com/AL-XJH/blue-mail/main/install.sh | 
 ```
 
 默认装到 `/opt/blue-mail`（`BLUE_MAIL_DIR` 可改），默认版本为脚本内 `v1.0.1`（`BLUE_MAIL_VERSION` 可改）。
-Web 默认映射到宿主 28369（容器 80），改端口用 `BLUE_MAIL_HTTP_PORT`。443 默认不发布，启用方法见下文「域名与证书」。
+Web 默认占用宿主 `80` 与 `443`：80 既是网页也是 ACME HTTP-01 的验证入口，443 在证书签好后自动提供 https。宿主端口被占用时用 `BLUE_MAIL_HTTP_PORT` / `BLUE_MAIL_HTTPS_PORT` 改，安装脚本会生成 override 覆盖端口映射（不是追加）。
 
 也可以完全手工：
 
 ```bash
 cd deploy
 cp .env.example .env
-# 修改 BLUE_MAIL_PUBLIC_BASE_URL（http://<服务器IP>:28369）/ BLUE_MAIL_ADMIN_EMAIL / BLUE_MAIL_ADMIN_PASSWORD；域名不必填
+# 修改 BLUE_MAIL_PUBLIC_BASE_URL（http://<服务器IP>）/ BLUE_MAIL_ADMIN_EMAIL / BLUE_MAIL_ADMIN_PASSWORD；域名不必填
 docker compose pull
 docker compose up -d
 ```
@@ -380,52 +380,25 @@ Client Secret 保存在现有 `system_settings` 中，接口和前端只显示�
 
 首次安装不需要域名。域名、证书和续期都在管理后台 `/admin` 的「域名证书」里配置，不写进 `.env`。
 
-- 访问地址：IP 访问写 `http://<IP>:28369`；配了域名后改成 `https://域名`。
-- 证书来源三选一：「无（仅 HTTP）」、「手动上传 PEM」（证书链叶子证书在前，加私钥）、「ACME DNS-01」（选 DNS 服务商，支持 Cloudflare、阿里云 DNS、腾讯云 DNSPod，填对应格式的 API Token、注册邮箱和域名。Token 格式：Cloudflare 为 API Token；阿里云为 `AccessKeyId:AccessKeySecret`；DNSPod 为 `SecretId:SecretKey`）。
+- 访问地址：没证书时写 `http://<IP>`；签好证书后改成 `https://域名`（80 会自动 301 到 443）。
+- 证书来源三选一：「无（仅 HTTP）」、「手动上传 PEM」（证书链叶子证书在前，加私钥）、「ACME 自动签发（Let's Encrypt）」。ACME 选验证方式：
+  - **HTTP-01**（推荐，不需要任何 DNS 凭据）：要求证书域名的 A/AAAA 记录已指向本机，且 80 端口从公网可达。签发时 API 把校验文件写进 `./data/acme/.well-known/acme-challenge/`，由同一容器的 nginx 在 80 端口给出。
+  - **DNS-01**：选服务商（Cloudflare、阿里云 DNS、腾讯云 DNSPod）填 API Token。Token 格式：Cloudflare 为 API Token；阿里云为 `AccessKeyId:AccessKeySecret`；DNSPod 为 `SecretId:SecretKey`。适合 80 端口不通或需要通配符的场景（HTTP-01 不支持通配符）。
 - 续期：勾选「到期前 30 天自动续期」后，容器每天检查一次到期时间并续期。页面上的「续期」按钮可立即执行。ACME 只能签发给域名，不能给 IP。
 - 证书私钥与 DNS Token 需要 `BLUE_MAIL_NOTIFICATION_SECRET_KEY`。未配置时保存会被 400 拒绝。
-- 手动上传或签发成功后，证书链与私钥文件写到宿主机 `./data/tls/fullchain.pem` 与 `./data/tls/privkey.pem`（私钥权限 0600）。
+- 手动上传或签发成功后，证书链与私钥写到宿主机 `./data/tls/fullchain.pem` 与 `./data/tls/privkey.pem`（私钥权限 0600），随即由容器内的 `blue-mail-tls-apply` 渲染 nginx 配置、reload nginx，并把同一份证书写给 Postfix 与 Dovecot。
 
-### 启用 443
+### 443 与证书的生效方式
 
-默认不发布 443。all-in-one 镜像里的 nginx 只监听容器 80，所以只在 compose 里加 443 映射，不会得到 HTTPS 服务。两种做法：
+网页证书和邮件证书是同一份文件（`./data/tls/`），不需要两处分别配置：
 
-1. 推荐：宿主机用 Nginx、宝塔或 Caddy 终止 TLS，证书使用 `./data/tls/` 下的文件，并反代到 `http://127.0.0.1:28369`。反代要保留 `X-Forwarded-Proto: https`，API 据此给会话 Cookie 加 `Secure`（需要 `BLUE_MAIL_TRUSTED_PROXY_COUNT=1`，`.env.example` 默认即是）。
-2. 容器内直接 HTTPS：自备带 `listen 443 ssl` 的 nginx 配置，挂载替换 `/etc/nginx/conf.d/default.conf`，再在 `docker-compose.yml` 的 `ports` 下加 `- "${BLUE_MAIL_HTTPS_PORT:-443}:443"`。仓库没有提供这份配置，该做法未验证。
+- 容器启动时，`blue-mail-tls-apply` 检查 `./data/tls/` 有没有证书。没有就用「仅 HTTP」的 nginx 配置，网页只走 80，邮件端口退回镜像自带的 snakeoil（客户端会提示证书不受信，但端口是通的）。
+- 在 `/admin` 保存证书或签发成功后，API 调用同一个脚本：切到 `nginx-https.conf`（443 ssl + 80 跳转）、`nginx -s reload`、`postconf smtpd_tls_*`、`dovecot ssl_server_*` 并 reload。**不需要重启容器**。
+- 提交端口 465/587 由 API 自己监听，证书按 mtime 热载，证书换掉后下一个连接就是新证书。
+- 想把证书放在别处（例如宿主 `/etc/letsencrypt`）：挂载进容器并在 `.env` 填 `BLUE_MAIL_TLS_CERT_FILE` / `BLUE_MAIL_TLS_KEY_FILE`。留空则固定用 `./data/tls/`。
+- 宿主 nginx/Caddy 反代容器 80 的老做法仍然可用（保留 `X-Forwarded-Proto: https` 并设 `BLUE_MAIL_TRUSTED_PROXY_COUNT=1`），但现在不是必需的了。
 
-## 邮件客户端 TLS 证书（环境变量）
-
-后台「域名证书」保存的证书不接入 SMTP/IMAP/POP3 端口，这些端口仍由下面的环境变量决定。
-
-Web 站点可以由宿主机 Nginx / 宝塔反代到容器 `80`，但 SMTP/IMAP/POP3 端口不会使用 Web 反代的证书。
-如果第三方客户端连接 `993/995` 时提示证书是 `localhost`，说明 Dovecot 仍在使用容器自带的测试证书。BlueMail API 的 SMTP `465/587` submission 不会使用自签测试证书；启用前必须配置可读的真实证书。
-
-生产环境请把域名证书挂载进容器，并在 `.env` 指向证书文件：
-
-```env
-BLUE_MAIL_TLS_CERT_FILE=/certs/fullchain.pem
-BLUE_MAIL_TLS_KEY_FILE=/certs/privkey.pem
-BLUE_MAIL_SUBMISSION_ADDR=:587
-BLUE_MAIL_SUBMISSION_TLS_ADDR=:465
-```
-
-单容器示例：
-
-```yaml
-services:
-  blue-mail:
-    volumes:
-      - ./data:/data
-      - ./mail:/var/mail/vhosts
-      - ./dkim:/var/lib/rspamd/dkim
-      - /etc/letsencrypt:/etc/letsencrypt:ro
-```
-
-证书域名必须覆盖 `BLUE_MAIL_PUBLIC_HOSTNAME`。更新后执行：
-
-```bash
-docker compose up -d --force-recreate
-```
+排查：容器内 `docker exec blue-mail blue-mail-tls-apply` 会打印当前模式、证书路径与到期时间；`docker logs blue-mail | grep tls:` 能看到启动时的判定。
 
 ## SMTP 发信排查
 

@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { RefreshCcw } from "lucide-react"
 import { api } from "@/lib/api"
 import type {
+  DomainACMEChallenge,
   DomainCertificatePayload,
   DomainCertificateSource,
   DomainCertificateStatus,
@@ -32,9 +33,14 @@ const certificateQueryKey = ["admin", "domain-certificate"]
 const sourceOptions: [DomainCertificateSource, string][] = [
   ["none", "无（仅 HTTP）"],
   ["manual", "手动上传 PEM"],
-  ["acme_dns", "ACME DNS-01 自动签发"],
+  ["acme_dns", "ACME 自动签发（Let's Encrypt）"],
 ]
 const sourceLabels = Object.fromEntries(sourceOptions) as Record<DomainCertificateSource, string>
+
+const challengeOptions: [DomainACMEChallenge, string][] = [
+  ["http-01", "HTTP-01 文件验证（80 端口，无需 DNS 凭据）"],
+  ["dns-01", "DNS-01 接口验证（需要 DNS 服务商 API Token）"],
+]
 
 const dnsProviderOptions: [DomainDNSProvider, string][] = [
   ["cloudflare", "Cloudflare"],
@@ -57,6 +63,7 @@ type CertificateDraft = {
   privateKeyPem: string
   dnsApiToken: string
   dnsProvider: DomainDNSProvider
+  challenge: DomainACMEChallenge
   domain: string
   acmeEmail: string
   autoRenew: boolean
@@ -71,6 +78,7 @@ function draftFromStatus(status: DomainCertificateStatus): CertificateDraft {
     privateKeyPem: "",
     dnsApiToken: "",
     dnsProvider: status.acme.dnsProvider || "cloudflare",
+    challenge: status.acme.challenge || "http-01",
     domain: status.acme.domain,
     acmeEmail: status.acme.email,
     autoRenew: status.acme.autoRenew,
@@ -90,12 +98,17 @@ function buildPayload(draft: CertificateDraft): DomainCertificatePayload {
   }
   if (draft.source === "acme_dns") {
     const token = draft.dnsApiToken.trim()
-    return {
-      ...base,
-      dnsProvider: draft.dnsProvider,
+    const acme = {
+      challenge: draft.challenge,
       domain: draft.domain.trim(),
       acmeEmail: draft.acmeEmail.trim(),
       autoRenew: draft.autoRenew,
+    }
+    if (draft.challenge === "http-01") return { ...base, ...acme }
+    return {
+      ...base,
+      ...acme,
+      dnsProvider: draft.dnsProvider,
       ...(token ? { dnsApiToken: token } : {}),
     }
   }
@@ -213,6 +226,15 @@ export function DomainCertificateSection() {
           <StatusRow label="访问地址" value={current.accessUrl || "-"} />
           <StatusRow label="域名" value={current.publicHostname || "-"} />
           <StatusRow label="证书来源" value={sourceLabels[current.source] ?? "-"} />
+          {current.source === "acme_dns" ? (
+            <StatusRow
+              label="验证方式"
+              value={
+                challengeOptions.find(([value]) => value === current.acme.challenge)?.[1] ??
+                current.acme.challenge
+              }
+            />
+          ) : null}
           <StatusRow label="到期时间" value={expiry} />
           <StatusRow label="最近续期" value={lastRenewed} />
           {current.acme.lastError ? (
@@ -245,7 +267,7 @@ export function DomainCertificateSection() {
                 <Input
                   id={`${id}-access-url`}
                   type="url"
-                  placeholder="http://203.0.113.5:28369"
+                  placeholder="http://203.0.113.5"
                   value={draft.accessUrl}
                   disabled={locked}
                   onChange={(event) => update({ accessUrl: event.target.value })}
@@ -321,44 +343,29 @@ export function DomainCertificateSection() {
 
             {draft.source === "acme_dns" ? (
               <div className="grid gap-4 md:grid-cols-2">
-                <div className="space-y-2">
-                  <Label htmlFor={`${id}-dns-provider`}>DNS 服务商</Label>
+                <div className="space-y-2 md:col-span-2">
+                  <Label htmlFor={`${id}-challenge`}>验证方式</Label>
                   <Select
-                    value={draft.dnsProvider}
+                    value={draft.challenge}
                     disabled={locked}
-                    onValueChange={(value) => update({ dnsProvider: value as DomainDNSProvider })}
+                    onValueChange={(value) => update({ challenge: value as DomainACMEChallenge })}
                   >
-                    <SelectTrigger id={`${id}-dns-provider`}>
+                    <SelectTrigger id={`${id}-challenge`}>
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
-                      {dnsProviderOptions.map(([value, label]) => (
+                      {challengeOptions.map(([value, label]) => (
                         <SelectItem key={value} value={value}>
                           {label}
                         </SelectItem>
                       ))}
                     </SelectContent>
                   </Select>
-                </div>
-                <div className="space-y-2">
-                  <Label htmlFor={`${id}-token`}>
-                    {providerChanged
-                      ? "API Token（切换服务商后必须重新填写）"
-                      : "API Token（留空则保持不变）"}
-                  </Label>
-                  <Input
-                    id={`${id}-token`}
-                    type="password"
-                    autoComplete="off"
-                    placeholder={
-                      current.acme.apiTokenConfigured && !providerChanged
-                        ? current.acme.apiTokenHint || "已配置"
-                        : dnsTokenFormats[draft.dnsProvider]
-                    }
-                    value={draft.dnsApiToken}
-                    disabled={locked}
-                    onChange={(event) => update({ dnsApiToken: event.target.value })}
-                  />
+                  <p className="text-xs text-muted-foreground">
+                    {draft.challenge === "http-01"
+                      ? "需要域名的 A 记录指向本机，且 80 端口从公网可达；签发和续期时会访问 /.well-known/acme-challenge/。"
+                      : "在 DNS 服务商侧自动写入 _acme-challenge 记录，适合没有公网 80 端口或需要通配符的场景。"}
+                  </p>
                 </div>
                 <div className="space-y-2">
                   <Label htmlFor={`${id}-acme-domain`}>证书域名（必填）</Label>
@@ -382,6 +389,51 @@ export function DomainCertificateSection() {
                     onChange={(event) => update({ acmeEmail: event.target.value })}
                   />
                 </div>
+                {draft.challenge === "dns-01" ? (
+                  <>
+                    <div className="space-y-2">
+                      <Label htmlFor={`${id}-dns-provider`}>DNS 服务商</Label>
+                      <Select
+                        value={draft.dnsProvider}
+                        disabled={locked}
+                        onValueChange={(value) =>
+                          update({ dnsProvider: value as DomainDNSProvider })
+                        }
+                      >
+                        <SelectTrigger id={`${id}-dns-provider`}>
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          {dnsProviderOptions.map(([value, label]) => (
+                            <SelectItem key={value} value={value}>
+                              {label}
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    </div>
+                    <div className="space-y-2">
+                      <Label htmlFor={`${id}-token`}>
+                        {providerChanged
+                          ? "API Token（切换服务商后必须重新填写）"
+                          : "API Token（留空则保持不变）"}
+                      </Label>
+                      <Input
+                        id={`${id}-token`}
+                        type="password"
+                        autoComplete="off"
+                        placeholder={
+                          current.acme.apiTokenConfigured && !providerChanged
+                            ? current.acme.apiTokenHint || "已配置"
+                            : dnsTokenFormats[draft.dnsProvider]
+                        }
+                        value={draft.dnsApiToken}
+                        disabled={locked}
+                        onChange={(event) => update({ dnsApiToken: event.target.value })}
+                      />
+                    </div>
+                  </>
+                ) : null}
                 <div className="flex items-center justify-between gap-3 rounded-lg border border-border/70 px-3 py-2 md:col-span-2">
                   <Label htmlFor={`${id}-auto-renew`}>到期前 30 天自动续期</Label>
                   <Switch

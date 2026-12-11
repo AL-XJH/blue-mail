@@ -79,24 +79,15 @@ AUTH_POLICY_SECRET_SED="$(printf '%s' "$AUTH_POLICY_SECRET" | sed 's/[&#]/\\&/g'
 /usr/local/bin/blue-mail-postfix-configure-db
 /usr/local/bin/blue-mail-dovecot-configure-db
 
-TLS_CERT=/etc/ssl/certs/ssl-cert-snakeoil.pem
-TLS_KEY=/etc/ssl/private/ssl-cert-snakeoil.key
-if [ -n "$BLUE_MAIL_TLS_CERT_FILE" ] || [ -n "$BLUE_MAIL_TLS_KEY_FILE" ]; then
-	if [ -f "$BLUE_MAIL_TLS_CERT_FILE" ] && [ -f "$BLUE_MAIL_TLS_KEY_FILE" ]; then
-		TLS_CERT="$BLUE_MAIL_TLS_CERT_FILE"
-		TLS_KEY="$BLUE_MAIL_TLS_KEY_FILE"
-		: "${BLUE_MAIL_SUBMISSION_ADDR:=:587}"
-		: "${BLUE_MAIL_SUBMISSION_TLS_ADDR:=:465}"
-	else
-		echo "warning: BLUE_MAIL_TLS_CERT_FILE/BLUE_MAIL_TLS_KEY_FILE not readable; using snakeoil localhost certificate" >&2
-	fi
-fi
-if [ -n "$BLUE_MAIL_SUBMISSION_ADDR$BLUE_MAIL_SUBMISSION_TLS_ADDR" ] && { [ "$TLS_CERT" = "/etc/ssl/certs/ssl-cert-snakeoil.pem" ] || [ "$TLS_KEY" = "/etc/ssl/private/ssl-cert-snakeoil.key" ]; }; then
-	echo "warning: SMTP submission disabled because BLUE_MAIL_TLS_CERT_FILE/BLUE_MAIL_TLS_KEY_FILE are not configured with readable certificate files" >&2
-	BLUE_MAIL_SUBMISSION_ADDR=""
-	BLUE_MAIL_SUBMISSION_TLS_ADDR=""
-fi
-export BLUE_MAIL_SUBMISSION_ADDR BLUE_MAIL_SUBMISSION_TLS_ADDR
+# 465/587 提交端口常开。证书由 API 在 TLS 握手里按文件 mtime 热载，
+# 所以运行期在 /admin 申请到证书后不需要重启容器。
+: "${BLUE_MAIL_SUBMISSION_ADDR:=:587}"
+: "${BLUE_MAIL_SUBMISSION_TLS_ADDR:=:465}"
+# 证书路径固定指向数据目录：网页（nginx）与邮件（Postfix/Dovecot/API）共用同一份。
+# 文件不存在时 API 退回 snakeoil，网页保持纯 HTTP —— 具体模式由 blue-mail-tls-apply 决定。
+: "${BLUE_MAIL_TLS_CERT_FILE:=${BLUE_MAIL_DATA_DIR}/tls/fullchain.pem}"
+: "${BLUE_MAIL_TLS_KEY_FILE:=${BLUE_MAIL_DATA_DIR}/tls/privkey.pem}"
+export BLUE_MAIL_SUBMISSION_ADDR BLUE_MAIL_SUBMISSION_TLS_ADDR BLUE_MAIL_TLS_CERT_FILE BLUE_MAIL_TLS_KEY_FILE
 
 # Postfix 的 myhostname 必须是域名。未配置域名或填了 IP 时 postfix 会启动失败，
 # 所以这里改用占位名；IP:端口 访问仍然可用，只是外部收信要等配置域名后才生效。
@@ -107,16 +98,13 @@ if [ -z "$POSTFIX_HOSTNAME" ] || printf '%s' "$POSTFIX_HOSTNAME" | grep -Eq '^[0
 fi
 postconf -e "myhostname = ${POSTFIX_HOSTNAME}"
 postconf -e "myorigin = ${POSTFIX_HOSTNAME}"
-postconf -e "smtpd_tls_cert_file = ${TLS_CERT}"
-postconf -e "smtpd_tls_key_file = ${TLS_KEY}"
+# TLS 证书路径由 blue-mail-tls-apply 统一写入（与 nginx 同源）。
 postconf -e "virtual_transport = lmtp:inet:127.0.0.1:24"
 postconf -e "milter_mail_macros = i {mail_addr} {client_addr} {client_name} {auth_authen}"
 postconf -e "smtpd_milters = inet:127.0.0.1:11332"
 postconf -e "non_smtpd_milters = inet:127.0.0.1:11332"
 # 与 API 的 35MB 上限对齐（Postfix 默认只有 10MB）。
 postconf -e "message_size_limit = 37748736"
-sed -i "s#^ssl_server_cert_file = .*#ssl_server_cert_file = ${TLS_CERT}#" /etc/dovecot/dovecot.conf
-sed -i "s#^ssl_server_key_file = .*#ssl_server_key_file = ${TLS_KEY}#" /etc/dovecot/dovecot.conf
 sed -i "s#^auth_policy_hash_nonce = .*#auth_policy_hash_nonce = ${AUTH_POLICY_HASH_NONCE}#" /etc/dovecot/dovecot.conf
 sed -i "s#^auth_policy_server_url = .*#auth_policy_server_url = ${AUTH_POLICY_URL}${AUTH_POLICY_SEP}key=${AUTH_POLICY_SECRET_SED}#" /etc/dovecot/dovecot.conf
 if [ -f /etc/rspamd/local.d/options.inc ]; then
@@ -151,6 +139,10 @@ kill "$bootstrap_pid" 2>/dev/null || true
 wait "$bootstrap_pid" 2>/dev/null || true
 
 /usr/local/bin/blue-mail-rspamd-sync-dkim --once || true
+
+# 选定 nginx 配置（http / https）并把证书路径写进 Postfix 与 Dovecot。
+# 此时服务都还没启动，脚本只落配置不 reload。
+/usr/local/bin/blue-mail-tls-apply
 
 postfix check
 rm -f /var/spool/postfix/pid/master.pid
