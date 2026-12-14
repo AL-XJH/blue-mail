@@ -52,7 +52,7 @@ func writeLogoPack(t *testing.T, entries []tar.Header, bodies map[string]string)
 	}
 	manifest := logoPackManifest{
 		Version: "test-1",
-		URL:     "https://raw.githubusercontent.com/AL-XJH/Email/ui/dense/assets/logos/test.tar.gz",
+		URL:     "https://raw.githubusercontent.com/AL-XJH/blue-mail/main/assets/logos/test.tar.gz",
 		SHA256:  hex.EncodeToString(hash.Sum(nil)),
 		Files:   files,
 		Bytes:   bytes,

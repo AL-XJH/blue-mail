@@ -20,7 +20,7 @@ import (
 )
 
 const (
-	defaultLogoPackManifestURL = "https://raw.githubusercontent.com/AL-XJH/Email/ui/dense/assets/logos/manifest.json"
+	defaultLogoPackManifestURL = "https://raw.githubusercontent.com/AL-XJH/blue-mail/main/assets/logos/manifest.json"
 	maxLogoPackManifestBytes   = 1 << 20
 	maxLogoPackDownloadBytes   = 128 << 20
 	maxLogoPackUnpackedBytes   = 512 << 20

@@ -1,6 +1,6 @@
 # 非 Docker 完整邮件服务部署（Debian 12 / SQLite）
 
-本指南对应 [Issue #15](https://github.com/BlueMail996/BlueMail/issues/15)，在宿主机运行 Nginx、BlueMail API、Postfix、Dovecot 和 Rspamd，由 systemd 管理。入站链路为 Postfix → Rspamd → Dovecot LMTP → Maildir → API 同步；出站链路为 Webmail 或 API SMTP submission → API 队列 → 本机 Postfix → 收件服务器。
+本指南说明在宿主机运行 Nginx、BlueMail API、Postfix、Dovecot 和 Rspamd，由 systemd 管理。入站链路为 Postfix → Rspamd → Dovecot LMTP → Maildir → API 同步；出站链路为 Webmail 或 API SMTP submission → API 队列 → 本机 Postfix → 收件服务器。
 
 适用范围是**全新、专用的 Debian 12 主机和 SQLite 数据库**，配置基于仓库的 Debian bookworm 镜像与 Dovecot 2.3。不要直接覆盖已有邮件服务器、宝塔/Hestia 邮件服务或生产数据库的配置。Ubuntu、Debian 13 / Dovecot 2.4、MySQL/PostgreSQL 需要另行适配；外部数据库不能只修改 API 的 DSN，邮件映射和 DKIM 导出也必须同步修改。
 
@@ -35,8 +35,8 @@ systemctl stop postfix dovecot rspamd
 普通用户在源码根目录执行，先检出准备部署的发布 tag 或确定的提交；不要把不同版本的 API、Web 和邮件配置混用：
 
 ```bash
-git clone https://github.com/AL-XJH/Email.git
-cd BlueMail
+git clone https://github.com/AL-XJH/blue-mail.git
+cd blue-mail
 # 首次构建前：git checkout <发布 tag 或提交>
 git rev-parse HEAD
 go version
