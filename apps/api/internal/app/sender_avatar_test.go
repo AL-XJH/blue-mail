@@ -1,6 +1,9 @@
 package app
 
 import (
+	"encoding/xml"
+	"errors"
+	"io"
 	"strings"
 	"testing"
 )
@@ -52,5 +55,48 @@ func TestSanitizeSenderLogoSVG(t *testing.T) {
 	}
 	if !strings.Contains(out, `href="#g"`) {
 		t.Fatalf("sanitized svg lost fragment href: %s", out)
+	}
+	assertWellFormedSVG(t, out)
+}
+
+// TestSanitizeSenderLogoSVGWellFormedNamespaces 覆盖真实图标包里的形状：
+// 根元素和子元素都自带 xmlns。清洗时若把原声明原样保留，Go 的 encoder 会再补
+// 一份，拼出重复属性，浏览器按严格 XML 解析失败 → 图标整张不渲染。
+func TestSanitizeSenderLogoSVGWellFormedNamespaces(t *testing.T) {
+	input := `<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><path xmlns="http://www.w3.org/2000/svg" d="M0 0h10v10z" style="fill:#24292e"></path></svg>`
+	clean, err := sanitizeSenderLogoSVG([]byte(input))
+	if err != nil {
+		t.Fatalf("sanitizeSenderLogoSVG: %v", err)
+	}
+	out := string(clean)
+	if !strings.Contains(out[:min(len(out), 64)], `xmlns="http://www.w3.org/2000/svg"`) {
+		t.Fatalf("sanitized svg lost root namespace: %s", out)
+	}
+	assertWellFormedSVG(t, out)
+}
+
+// assertWellFormedSVG 用严格解析器校验清洗结果，并逐元素检查属性不重复。
+func assertWellFormedSVG(t *testing.T, svg string) {
+	t.Helper()
+	decoder := xml.NewDecoder(strings.NewReader(svg))
+	for {
+		token, err := decoder.Token()
+		if errors.Is(err, io.EOF) {
+			return
+		}
+		if err != nil {
+			t.Fatalf("sanitized svg is not well-formed XML: %v\n%s", err, svg)
+		}
+		start, ok := token.(xml.StartElement)
+		if !ok {
+			continue
+		}
+		seen := make(map[xml.Name]struct{}, len(start.Attr))
+		for _, attr := range start.Attr {
+			if _, dup := seen[attr.Name]; dup {
+				t.Fatalf("duplicate attribute %q on <%s>: %s", attr.Name.Local, start.Name.Local, svg)
+			}
+			seen[attr.Name] = struct{}{}
+		}
 	}
 }

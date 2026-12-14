@@ -350,6 +350,12 @@ func sanitizeSenderLogoSVG(data []byte) ([]byte, error) {
 			}
 			clean := xml.StartElement{Name: t.Name}
 			for _, attr := range t.Attr {
+				// Go 的 xml.Encoder 会按 Name.Space 自动补命名空间声明；原文件里的
+				// xmlns 再保留一份就会拼出重复属性，浏览器判定 XML 非法后整张图标
+				// 都不渲染（表现为接口 200 但全是首字母头像）。
+				if attr.Name.Local == "xmlns" || attr.Name.Space == "xmlns" {
+					continue
+				}
 				if !isAllowedSVGAttribute(attr) {
 					continue
 				}
