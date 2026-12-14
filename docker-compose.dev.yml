@@ -6,7 +6,7 @@ services:
       context: .
       dockerfile: Dockerfile.dev
       cache_from:
-        - golang:1.27.4-bookworm
+        - golang:1.27.5-bookworm
     container_name: blue-mail-api-dev
     working_dir: /workspace/apps/api
     ports:
@@ -56,7 +56,7 @@ services:
       - VITE_API_URL=http://localhost:8080
     command: >
       sh -c "
-        npm install -g pnpm@12.23.0 &&
+        npm install -g pnpm@12.29.0 &&
         pnpm install &&
         pnpm run dev
       "

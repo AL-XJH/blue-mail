@@ -28,7 +28,7 @@ apt-get install -y ca-certificates curl git openssl sqlite3 nginx certbot \
 systemctl stop postfix dovecot rspamd
 ```
 
-构建工具版本以所检出的源码为准：当前 `apps/api/go.mod` 要求 Go **1.27.4**，`apps/web/package.json` 使用 pnpm **12.23.0**，CI 使用 Node **26**；Node 26 起不再内置 corepack，请用 `npm install -g pnpm@12.23.0` 安装 pnpm。Debian 默认的 Go/Node 软件包版本可能不足，请通过官方发行渠道安装并核验下载。运行阶段不需要 Go、Node 或 pnpm。
+构建工具版本以所检出的源码为准：当前 `apps/api/go.mod` 要求 Go **1.27.5**，`apps/web/package.json` 使用 pnpm **12.29.0**，CI 使用 Node **26**；Node 26 起不再内置 corepack，请用 `npm install -g pnpm@12.29.0` 安装 pnpm。Debian 默认的 Go/Node 软件包版本可能不足，请通过官方发行渠道安装并核验下载。运行阶段不需要 Go、Node 或 pnpm。
 
 ## 2. 构建同一版本的 API 与 Web
 
@@ -41,7 +41,7 @@ cd blue-mail
 git rev-parse HEAD
 go version
 node --version
-npm install -g pnpm@12.23.0
+npm install -g pnpm@12.29.0
 pnpm install --frozen-lockfile --filter blue-mail-web...
 pnpm --dir apps/web run check
 mkdir -p build
