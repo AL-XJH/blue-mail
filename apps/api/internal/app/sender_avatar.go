@@ -105,6 +105,15 @@ var allowedSVGElements = map[string]bool{
 	"fefunca": true, "fefuncb": true, "fefuncg": true, "fefuncr": true,
 }
 
+// drawableSVGElements 列出真正会画出东西的元素。清洗后一个都没有（例如
+// 整张图只是 <image> 包着 base64 PNG，或只有 <defs>）时浏览器得到空白，
+// 这里按错误处理，让处理器可以回退到同名的 .png/.ico。
+var drawableSVGElements = map[string]bool{
+	"path": true, "rect": true, "circle": true, "ellipse": true,
+	"line": true, "polyline": true, "polygon": true,
+	"text": true, "tspan": true, "textpath": true, "use": true,
+}
+
 var allowedSVGAttributes = map[string]bool{
 	"id": true, "class": true, "style": true, "transform": true,
 	"version": true, "baseprofile": true, "viewbox": true,
@@ -330,6 +339,7 @@ func sanitizeSenderLogoSVG(data []byte) ([]byte, error) {
 	var out bytes.Buffer
 	encoder := xml.NewEncoder(&out)
 	skipDepth := 0
+	hasDrawable := false
 	for {
 		token, err := decoder.Token()
 		if errors.Is(err, io.EOF) {
@@ -347,6 +357,9 @@ func sanitizeSenderLogoSVG(data []byte) ([]byte, error) {
 			if !allowedSVGElements[strings.ToLower(t.Name.Local)] {
 				skipDepth = 1
 				continue
+			}
+			if drawableSVGElements[strings.ToLower(t.Name.Local)] {
+				hasDrawable = true
 			}
 			clean := xml.StartElement{Name: t.Name}
 			for _, attr := range t.Attr {
@@ -387,6 +400,9 @@ func sanitizeSenderLogoSVG(data []byte) ([]byte, error) {
 	}
 	if out.Len() == 0 {
 		return nil, errors.New("empty svg")
+	}
+	if !hasDrawable {
+		return nil, errors.New("svg has no drawable content")
 	}
 	return out.Bytes(), nil
 }

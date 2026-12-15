@@ -75,6 +75,24 @@ func TestSanitizeSenderLogoSVGWellFormedNamespaces(t *testing.T) {
 	assertWellFormedSVG(t, out)
 }
 
+// TestSanitizeSenderLogoSVGRejectsInvisibleSVG：清洗后不含任何可绘制元素的
+// SVG 会渲染成空白（真实图标包里有 4 个只是 <image> 包 base64 PNG 的壳），
+// 必须返回错误，处理器才会回退到同名 .png/.ico。
+func TestSanitizeSenderLogoSVGRejectsInvisibleSVG(t *testing.T) {
+	cases := map[string]string{
+		"raster wrapper": `<svg xmlns="http://www.w3.org/2000/svg"><image href="data:image/png;base64,iVBORw0KGgo="/></svg>`,
+		"defs only":      `<svg xmlns="http://www.w3.org/2000/svg"><defs><linearGradient id="g"></linearGradient></defs></svg>`,
+		"empty svg":      `<svg xmlns="http://www.w3.org/2000/svg"></svg>`,
+	}
+	for name, input := range cases {
+		t.Run(name, func(t *testing.T) {
+			if out, err := sanitizeSenderLogoSVG([]byte(input)); err == nil {
+				t.Fatalf("expected error for %s, got %s", name, out)
+			}
+		})
+	}
+}
+
 // assertWellFormedSVG 用严格解析器校验清洗结果，并逐元素检查属性不重复。
 func assertWellFormedSVG(t *testing.T, svg string) {
 	t.Helper()
