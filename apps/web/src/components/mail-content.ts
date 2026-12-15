@@ -469,7 +469,10 @@ function mailFrameBaseStyle() {
   html, body { margin: 0; padding: 0; background: #fff; color: #111827; }
   body {
     box-sizing: border-box;
-    overflow-wrap: anywhere;
+    /* 不能写 anywhere：它会参与 min-content 计算，让邮件里的自动布局表格（GitHub
+       通知的三列表）把 Status / Annotations 列压成一个字符宽；break-word 只在
+       溢出时断长链接，不影响表格列宽。 */
+    overflow-wrap: break-word;
     -webkit-text-size-adjust: 100%;
     font-family: Arial, "Helvetica Neue", Helvetica, sans-serif;
     font-size: 14px;
