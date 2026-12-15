@@ -7,6 +7,10 @@
  * 汉字才 122，于是被当成「英文邮件」推出了翻译按钮。
  *
  * 所以先把 URL、邮箱地址、base64/追踪令牌这些「不是人话的字母」去掉，再比较。
+ * 判断按 Unicode script 分类而不是逐语言白名单：汉字、假名（含 ー）、韩文、
+ * 拉丁字母、其他文字（西里尔/阿拉伯/泰文/希腊…）分别计数。中文界面下只要
+ * 邮件不是汉字为主、且确实有成篇的外文文字就提供翻译入口；英文界面反过来看
+ * 非拉丁文字是否占优。
  */
 
 const NON_PROSE_PATTERNS: RegExp[] = [
@@ -21,9 +25,12 @@ const NON_PROSE_PATTERNS: RegExp[] = [
 
 const TRANSLATION_SAMPLE_CHARS = 6000
 
-// 日语假名：平假名、片假名、片假名扩展与半角片假名。汉字与假名在 CJK 区间重叠，
-// 只数汉字会把日文邮件当成中文邮件，所以假名必须单独计数。
+// 假名单独计数（含片假名长音符 ー，它是 Common 脚本，不算进 Unicode 的 Kana）。
 const KANA_PATTERN = /[\u3040-\u30ff\u31f0-\u31ff\uff66-\uff9f]/g
+const SCRIPT_HAN = /\p{Script=Han}/gu
+const SCRIPT_HANGUL = /\p{Script=Hangul}/gu
+const SCRIPT_LATIN = /\p{Script=Latin}/gu
+const ALL_LETTERS = /\p{L}/gu
 
 function stripNonProse(value: string): string {
   let out = value
@@ -33,18 +40,33 @@ function stripNonProse(value: string): string {
   return out
 }
 
-function countProseLetters(value: string): { cjk: number; latin: number; kana: number } {
+type ProseScripts = {
+  han: number
+  kana: number
+  hangul: number
+  latin: number
+  other: number
+  letters: number
+}
+
+function countProseLetters(value: string): ProseScripts {
   const prose = stripNonProse(value)
-  const cjk = (prose.match(/[\u4e00-\u9fff]/g) || []).length
+  const han = (prose.match(SCRIPT_HAN) || []).length
   const kana = (prose.match(KANA_PATTERN) || []).length
-  const latin = (prose.match(/[A-Za-z]/g) || []).length
-  return { cjk, latin, kana }
+  const hangul = (prose.match(SCRIPT_HANGUL) || []).length
+  const latin = (prose.match(SCRIPT_LATIN) || []).length
+  const letters = (prose.match(ALL_LETTERS) || []).length
+  const other = Math.max(0, letters - han - kana - hangul - latin)
+  return { han, kana, hangul, latin, other, letters }
 }
 
 /**
- * 界面语言是中文时：去掉链接后仍有 80 个以上字母且超过汉字两倍（英文等拉丁文邮件），
- * 或假名达到 6 个且不少于汉字的一半（日文邮件）才认为主要不是中文；
- * 英文界面反向判断，东亚文字（汉字 + 假名）一起计数。
+ * 中文界面：没有汉字且至少有 4 个字母 → 纯外文；有汉字时按文字类型判断是否「外文为主」：
+ *  - 拉丁文：80 字母以上且超过汉字两倍（挡住只带英文签名的中文邮件）
+ *  - 日文：假名 3 个以上且不少于汉字的 1/4（短信式正文「認証コード: 482913」也覆盖）
+ *  - 韩文：谚文 10 个以上且不少于汉字的一半
+ *  - 其他文字（西里尔/阿拉伯/泰文/希腊/希伯来…）：10 个以上且不少于汉字的一半
+ * 英文界面：非拉丁文字（东亚 + 其他）20 个以上且超过拉丁字母的一半。
  */
 export function shouldOfferTranslation(text: string, language: string): boolean {
   const trimmed = text.trim()
@@ -52,17 +74,18 @@ export function shouldOfferTranslation(text: string, language: string): boolean 
   // 先去掉链接和令牌再截取窗口：纯文本邮件开头可能整段都是追踪链接，
   // 先截断会让 6000 字符预算全部被 URL 吃掉，漏掉后面的正文。
   const sample = stripNonProse(trimmed).slice(0, TRANSLATION_SAMPLE_CHARS)
-  const { cjk, latin, kana } = countProseLetters(sample)
+  const { han, kana, hangul, latin, other, letters } = countProseLetters(sample)
   if (language === "zh-CN" || language === "zh-TW") {
-    const latinMail = latin >= 80 && latin > cjk * 2
-    // 正常日文假名数多于或接近汉字数；短信类通知（認証コード: 482913 有効期限10分）
-    // 假名偏少，给一条更低的兜底但要求假名占比不低，避免中文夹日语词误判。
-    const japaneseMail = (kana >= 6 && kana >= cjk * 0.5) || (kana >= 3 && kana >= cjk * 0.25)
-    return latinMail || japaneseMail
+    if (han === 0) return letters >= 4
+    const latinMail = latin >= 80 && latin > han * 2
+    const japaneseMail = kana >= 3 && kana >= han * 0.25
+    const hangulMail = hangul >= 10 && hangul >= han * 0.5
+    const otherScriptMail = other >= 10 && other >= han * 0.5
+    return latinMail || japaneseMail || hangulMail || otherScriptMail
   }
   if (language === "en") {
-    const eastAsian = cjk + kana
-    return eastAsian >= 20 && eastAsian > latin * 0.5
+    const nonLatin = han + kana + hangul + other
+    return nonLatin >= 20 && nonLatin > latin * 0.5
   }
   return false
 }
