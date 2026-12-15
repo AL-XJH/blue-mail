@@ -137,6 +137,24 @@ func TestExtractVerificationCode(t *testing.T) {
 			want:    "",
 		},
 		{
+			name:    "日语 コード「」",
+			subject: "ログイン",
+			text:    "ログインするにはコード「208853」を使用してください",
+			want:    "208853",
+		},
+		{
+			name:    "日语 認証コード",
+			subject: "認証コードのお知らせ",
+			text:    "認証コード: 482913 有効期限は10分です。",
+			want:    "482913",
+		},
+		{
+			name:    "日语 クーポンコード不当验证码",
+			subject: "キャンペーンのお知らせ",
+			text:    "クーポンコード「208853」を使用して割引を受けましょう",
+			want:    "",
+		},
+		{
 			name:    "空内容",
 			subject: "",
 			text:    "",
