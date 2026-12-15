@@ -15,9 +15,11 @@
 <img alt="TypeScript" src="https://img.shields.io/badge/TypeScript-7.0.2-3178C6?logo=typescript">
 <img alt="SQLite" src="https://img.shields.io/badge/SQLite-003B57?logo=sqlite">
 <img alt="Docker" src="https://img.shields.io/badge/Docker-2496ED?logo=docker">
-<img alt="Postfix" src="https://img.shields.io/badge/Postfix-5E3C2B?logo=maildotru">
-<img alt="Dovecot" src="https://img.shields.io/badge/Dovecot-4B8BBE">
+<img alt="Nginx" src="https://img.shields.io/badge/Nginx-009639?logo=nginx">
+<img alt="Postfix" src="https://img.shields.io/badge/Postfix-5E3C2B">
+<img alt="Dovecot" src="https://img.shields.io/badge/Dovecot-4B8BBE?logo=dovecot">
 <img alt="Rspamd" src="https://img.shields.io/badge/Rspamd-FFD045">
+<img alt="Redis" src="https://img.shields.io/badge/Redis-DC382D?logo=redis">
 
 </div>
 
