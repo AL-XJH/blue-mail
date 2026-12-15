@@ -52,6 +52,39 @@ func TestPartialSettingsPostKeepsTranslationSettings(t *testing.T) {
 	}
 }
 
+// mailTranslateAuto 默认关闭；打开后部分更新不能把它写回 false，且公共设置要暴露给前端。
+func TestMailTranslateAutoDefaultsOffAndPersists(t *testing.T) {
+	a, admin, _ := newAdminPaginationTest(t)
+	var settings SystemSettings
+	if code := admin.do("GET", "/api/admin/settings", nil, &settings); code != http.StatusOK {
+		t.Fatalf("get settings=%d", code)
+	}
+	if settings.MailTranslateAuto {
+		t.Fatal("mailTranslateAuto should default to false")
+	}
+	update := systemSettingsPayload(settings)
+	update["mailTranslateAuto"] = true
+	if code := admin.do("POST", "/api/admin/settings", update, &settings); code != http.StatusOK {
+		t.Fatalf("save mailTranslateAuto=%d", code)
+	}
+	if !settings.MailTranslateAuto || !a.config().MailTranslateAuto {
+		t.Fatalf("mailTranslateAuto not applied: settings=%+v cfg=%v", settings.MailTranslateAuto, a.config().MailTranslateAuto)
+	}
+	if code := admin.do("POST", "/api/admin/settings", map[string]any{"siteTitle": "部分更新"}, &settings); code != http.StatusOK {
+		t.Fatalf("partial update=%d", code)
+	}
+	if !settings.MailTranslateAuto {
+		t.Fatal("partial update dropped mailTranslateAuto")
+	}
+	var pub PublicSettings
+	if code := admin.do("GET", "/api/public/settings", nil, &pub); code != http.StatusOK {
+		t.Fatalf("public settings=%d", code)
+	}
+	if !pub.MailTranslateAuto {
+		t.Fatal("public settings missing mailTranslateAuto")
+	}
+}
+
 // R2-040：同一次请求里把引擎切到 AI 又清掉 key，必须被拒——否则运行时
 // aiTranslateConfigured() 为假，翻译会静默退回内置引擎。
 func TestSettingsClearingAIKeyWithAIProviderIsRejected(t *testing.T) {

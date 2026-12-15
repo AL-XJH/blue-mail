@@ -2706,6 +2706,7 @@ function SystemSettingsSection({
   const [externalImapEnabled, setExternalImapEnabled] = React.useState(false)
   const [externalImapAllowPrivateHosts, setExternalImapAllowPrivateHosts] = React.useState(false)
   const [mailTranslateEnabled, setMailTranslateEnabled] = React.useState(true)
+  const [mailTranslateAuto, setMailTranslateAuto] = React.useState(false)
   const [telegramTranslateEnabled, setTelegramTranslateEnabled] = React.useState(true)
   const [translateProvider, setTranslateProvider] = React.useState("builtin")
   const [translateAiThinking, setTranslateAiThinking] =
@@ -2775,6 +2776,7 @@ function SystemSettingsSection({
     setExternalImapEnabled(value.externalImapEnabled)
     setExternalImapAllowPrivateHosts(value.externalImapAllowPrivateHosts)
     setMailTranslateEnabled(value.mailTranslateEnabled)
+    setMailTranslateAuto(value.mailTranslateAuto ?? false)
     setTelegramTranslateEnabled(value.telegramTranslateEnabled)
     setTranslateProvider(value.translateProvider || "builtin")
     setTranslateAiThinking(value.translateAiThinking || "default")
@@ -2856,6 +2858,7 @@ function SystemSettingsSection({
         ),
         externalImapOutlookClientSecret: fieldValue(form, "externalImapOutlookClientSecret", ""),
         mailTranslateEnabled,
+        mailTranslateAuto,
         telegramTranslateEnabled,
         translateProvider,
         translateAiBaseUrl: fieldValue(form, "translateAiBaseUrl", base?.translateAiBaseUrl || ""),
@@ -2926,6 +2929,7 @@ function SystemSettingsSection({
         settings.externalImapOutlookClientId,
         settings.externalImapOutlookClientSecretSet,
         settings.mailTranslateEnabled,
+        settings.mailTranslateAuto,
         settings.telegramTranslateEnabled,
         settings.translateProvider,
         settings.translateAiBaseUrl,
@@ -3409,6 +3413,15 @@ function SystemSettingsSection({
                   checked={mailTranslateEnabled}
                   onCheckedChange={setMailTranslateEnabled}
                 />
+                {mailTranslateEnabled && (
+                  <SwitchRow
+                    bare
+                    label={uiText("外文邮件自动翻译")}
+                    description={uiText("打开邮件详情时自动翻译为界面语言；默认关闭。")}
+                    checked={mailTranslateAuto}
+                    onCheckedChange={setMailTranslateAuto}
+                  />
+                )}
                 {mailTranslateEnabled && (
                   <div className="space-y-5 rounded-lg bg-muted/30 p-4">
                     <SwitchRow

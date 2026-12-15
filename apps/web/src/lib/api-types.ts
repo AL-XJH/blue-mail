@@ -751,6 +751,7 @@ export type SystemSettings = {
   externalImapOutlookClientSecretSet: boolean
   externalImapOutlookClientSecretHint: string
   mailTranslateEnabled: boolean
+  mailTranslateAuto: boolean
   telegramTranslateEnabled: boolean
   translateProvider: string
   translateAiBaseUrl: string
@@ -815,6 +816,7 @@ export type PublicSettings = {
   siteTitle: string
   mailAutoRefresh: boolean
   mailRefreshMs: number
+  mailTranslateAuto?: boolean
   maxOutboundMessageBytes?: number
   externalImapEnabled: boolean
   externalImapGmailOAuth: boolean

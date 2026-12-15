@@ -19,7 +19,7 @@ import {
   X,
 } from "lucide-react"
 
-import { useMutation } from "@tanstack/react-query"
+import { useMutation, useQuery } from "@tanstack/react-query"
 
 import { MailAttachment } from "@/components/mail-attachment"
 import { MailHtmlFrame } from "@/components/mail-html-frame"
@@ -578,6 +578,8 @@ export function TranslatableMailBody({
     [message.bodyHtml, message.bodyText, message.snippet]
   )
   const shouldShow = targetLanguage && shouldOfferTranslation(sourceText, language)
+  const publicSettings = useQuery({ queryKey: ["public-settings"], queryFn: api.publicSettings })
+  const autoTranslateEnabled = publicSettings.data?.mailTranslateAuto === true
   const cidImages = React.useMemo(() => inlineImageSources(message), [message])
   const translatedMessage = React.useMemo<MailMessage>(
     () => ({ ...message, bodyText: translatedText, bodyHtml: translatedHtml }),
@@ -604,6 +606,27 @@ export function TranslatableMailBody({
         description: errorMessage(error),
       }),
   })
+
+  // 管理员打开「外文邮件自动翻译」后，进入一封外文邮件就自动翻一次；同一封
+  // 邮件同一界面语言只自动尝试一次，失败后不自动重试（还可用按钮手动重试）。
+  const autoTranslateAttemptRef = React.useRef("")
+  React.useEffect(() => {
+    if (!autoTranslateEnabled || !shouldShow || !targetLanguage) return
+    if (translatedText || translationPending) return
+    const attemptKey = `${message.id}:${language}`
+    if (autoTranslateAttemptRef.current === attemptKey) return
+    autoTranslateAttemptRef.current = attemptKey
+    translate()
+  }, [
+    autoTranslateEnabled,
+    shouldShow,
+    targetLanguage,
+    translatedText,
+    translationPending,
+    message.id,
+    language,
+    translate,
+  ])
 
   React.useEffect(() => {
     setTranslatedText("")

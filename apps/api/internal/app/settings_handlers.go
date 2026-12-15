@@ -63,6 +63,7 @@ type SystemSettings struct {
 	ExternalIMAPOutlookClientSecretSet  bool     `json:"externalImapOutlookClientSecretSet"`
 	ExternalIMAPOutlookClientSecretHint string   `json:"externalImapOutlookClientSecretHint"`
 	MailTranslateEnabled                bool     `json:"mailTranslateEnabled"`
+	MailTranslateAuto                   bool     `json:"mailTranslateAuto"`
 	TelegramTranslateEnabled            bool     `json:"telegramTranslateEnabled"`
 	TranslateProvider                   string   `json:"translateProvider"`
 	TranslateAIBaseURL                  string   `json:"translateAiBaseUrl"`
@@ -121,6 +122,7 @@ type systemSettingsUpdate struct {
 	ExternalIMAPOutlookClientID     string   `json:"externalImapOutlookClientId"`
 	ExternalIMAPOutlookClientSecret string   `json:"externalImapOutlookClientSecret"`
 	MailTranslateEnabled            bool     `json:"mailTranslateEnabled"`
+	MailTranslateAuto               bool     `json:"mailTranslateAuto"`
 	TelegramTranslateEnabled        bool     `json:"telegramTranslateEnabled"`
 	TranslateProvider               string   `json:"translateProvider"`
 	TranslateAIBaseURL              string   `json:"translateAiBaseUrl"`
@@ -182,6 +184,7 @@ type PublicSettings struct {
 	SiteTitle                  string `json:"siteTitle"`
 	MailAutoRefresh            bool   `json:"mailAutoRefresh"`
 	MailRefreshMs              int    `json:"mailRefreshMs"`
+	MailTranslateAuto          bool   `json:"mailTranslateAuto"`
 	MaxOutboundMessageBytes    int64  `json:"maxOutboundMessageBytes"`
 	ExternalIMAPEnabled        bool   `json:"externalImapEnabled"`
 	ExternalIMAPGmailOAuth     bool   `json:"externalImapGmailOAuth"`
@@ -236,7 +239,7 @@ func (a *App) handlePublicSettings(w http.ResponseWriter, r *http.Request) {
 	// OAuth 未配置时按钮仍应可见，否则管理员看不出还需要配什么。
 	gmailOAuthConfigured := strings.TrimSpace(snap.ExternalIMAPGmailClientID) != "" && strings.TrimSpace(snap.ExternalIMAPGmailClientSecret) != ""
 	outlookOAuthConfigured := strings.TrimSpace(snap.ExternalIMAPOutlookClientID) != "" && strings.TrimSpace(snap.ExternalIMAPOutlookClientSecret) != ""
-	settings := PublicSettings{OpenRegistration: snap.OpenRegistration, InviteRegistrationEnabled: snap.InviteRegistrationEnabled, TurnstileEnabled: enabled, TurnstileSiteKey: snap.TurnstileSiteKey, PublicHostname: snap.PublicHostname, SiteTitle: snap.SiteTitle, MailAutoRefresh: snap.MailAutoRefresh, MailRefreshMs: refreshSeconds * 1000, MaxOutboundMessageBytes: outboundMessageSizeLimit(snap), ExternalIMAPEnabled: snap.ExternalIMAPEnabled, ExternalIMAPGmailOAuth: gmailOAuthConfigured, ExternalIMAPOutlookOAuth: outlookOAuthConfigured, LinuxDoSSOEnabled: linuxDoEnabled, LinuxDoRegistrationEnabled: linuxDoEnabled && snap.LinuxDoRegistrationEnabled, TwoFactorEnabled: snap.TwoFactorEnabled, TelegramMiniAppEnabled: snap.TelegramMiniAppEnabled}
+	settings := PublicSettings{OpenRegistration: snap.OpenRegistration, InviteRegistrationEnabled: snap.InviteRegistrationEnabled, TurnstileEnabled: enabled, TurnstileSiteKey: snap.TurnstileSiteKey, PublicHostname: snap.PublicHostname, SiteTitle: snap.SiteTitle, MailAutoRefresh: snap.MailAutoRefresh, MailRefreshMs: refreshSeconds * 1000, MailTranslateAuto: snap.MailTranslateAuto, MaxOutboundMessageBytes: outboundMessageSizeLimit(snap), ExternalIMAPEnabled: snap.ExternalIMAPEnabled, ExternalIMAPGmailOAuth: gmailOAuthConfigured, ExternalIMAPOutlookOAuth: outlookOAuthConfigured, LinuxDoSSOEnabled: linuxDoEnabled, LinuxDoRegistrationEnabled: linuxDoEnabled && snap.LinuxDoRegistrationEnabled, TwoFactorEnabled: snap.TwoFactorEnabled, TelegramMiniAppEnabled: snap.TelegramMiniAppEnabled}
 
 	// Include available domains for mailbox creation during registration
 	if snap.OpenRegistration || snap.InviteRegistrationEnabled || (linuxDoEnabled && snap.LinuxDoRegistrationEnabled) {
@@ -391,6 +394,9 @@ func (a *App) handleUpdateSystemSettings(w http.ResponseWriter, r *http.Request)
 	// 写成 false、把引擎写回 builtin，否则站点会无声退回内置引擎。
 	if !req.has("mailTranslateEnabled") {
 		req.MailTranslateEnabled = next.MailTranslateEnabled
+	}
+	if !req.has("mailTranslateAuto") {
+		req.MailTranslateAuto = next.MailTranslateAuto
 	}
 	if !req.has("telegramTranslateEnabled") {
 		req.TelegramTranslateEnabled = next.TelegramTranslateEnabled
@@ -669,6 +675,7 @@ func (a *App) handleUpdateSystemSettings(w http.ResponseWriter, r *http.Request)
 	// 翻译：引擎只有内置免费接口和 AI（OpenAI 兼容）两种。切到 AI 却没填
 	// 密钥/模型时直接拒绝——不然会静默退回内置引擎，管理员以为在用自己的模型。
 	next.MailTranslateEnabled = req.MailTranslateEnabled
+	next.MailTranslateAuto = req.MailTranslateAuto
 	next.TelegramTranslateEnabled = req.TelegramTranslateEnabled
 	next.TranslateProvider = normalizeTranslateProvider(req.TranslateProvider)
 	next.TranslateAIBaseURL = strings.TrimSpace(req.TranslateAIBaseURL)
@@ -1010,6 +1017,7 @@ func (a *App) systemSettingsSnapshot() SystemSettings {
 		ExternalIMAPOutlookClientSecretSet:  strings.TrimSpace(snap.ExternalIMAPOutlookClientSecret) != "",
 		ExternalIMAPOutlookClientSecretHint: maskSettingSecret(snap.ExternalIMAPOutlookClientSecret),
 		MailTranslateEnabled:                snap.MailTranslateEnabled,
+		MailTranslateAuto:                   snap.MailTranslateAuto,
 		TelegramTranslateEnabled:            snap.TelegramTranslateEnabled,
 		TranslateProvider:                   normalizeTranslateProvider(snap.TranslateProvider),
 		TranslateAIBaseURL:                  snap.TranslateAIBaseURL,
@@ -1124,6 +1132,8 @@ func (a *App) loadPersistedSystemSettings(ctx context.Context) error {
 			a.updateConfig(func(cfg *Config) { cfg.ExternalIMAPOutlookClientSecret = a.openSettingSecret(value) })
 		case "mailTranslateEnabled":
 			a.updateConfig(func(cfg *Config) { cfg.MailTranslateEnabled = value == "true" })
+		case "mailTranslateAuto":
+			a.updateConfig(func(cfg *Config) { cfg.MailTranslateAuto = value == "true" })
 		case "telegramTranslateEnabled":
 			a.updateConfig(func(cfg *Config) { cfg.TelegramTranslateEnabled = value == "true" })
 		case "translateProvider":
@@ -1331,6 +1341,7 @@ func (a *App) saveSystemSettings(ctx context.Context, cfg Config) error {
 		"externalImapOutlookClientId":     cfg.ExternalIMAPOutlookClientID,
 		"externalImapOutlookClientSecret": seal(cfg.ExternalIMAPOutlookClientSecret),
 		"mailTranslateEnabled":            strconv.FormatBool(cfg.MailTranslateEnabled),
+		"mailTranslateAuto":               strconv.FormatBool(cfg.MailTranslateAuto),
 		"telegramTranslateEnabled":        strconv.FormatBool(cfg.TelegramTranslateEnabled),
 		"translateProvider":               normalizeTranslateProvider(cfg.TranslateProvider),
 		"translateAiBaseUrl":              cfg.TranslateAIBaseURL,

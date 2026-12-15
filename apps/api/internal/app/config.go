@@ -76,6 +76,7 @@ type Config struct {
 	ExternalIMAPOutlookClientID     string
 	ExternalIMAPOutlookClientSecret string
 	MailTranslateEnabled            bool
+	MailTranslateAuto               bool
 	MailTranslateMaxChars           int
 	// TelegramTranslateEnabled 只控推送自动翻译，关掉不影响网页上的翻译按钮。
 	TelegramTranslateEnabled bool
@@ -185,6 +186,7 @@ func LoadConfig() Config {
 		ExternalIMAPOutlookClientID:     getenv("BLUE_MAIL_EXTERNAL_IMAP_OUTLOOK_CLIENT_ID", ""),
 		ExternalIMAPOutlookClientSecret: getenv("BLUE_MAIL_EXTERNAL_IMAP_OUTLOOK_CLIENT_SECRET", ""),
 		MailTranslateEnabled:            getenvBool("BLUE_MAIL_MAIL_TRANSLATE_ENABLED", true),
+		MailTranslateAuto:               getenvBool("BLUE_MAIL_MAIL_TRANSLATE_AUTO", false),
 		MailTranslateMaxChars:           getenvInt("BLUE_MAIL_MAIL_TRANSLATE_MAX_CHARS", 8000),
 		TelegramTranslateEnabled:        getenvBool("BLUE_MAIL_TELEGRAM_TRANSLATE_ENABLED", true),
 		TranslateProvider:               normalizeTranslateProvider(getenv("BLUE_MAIL_TRANSLATE_PROVIDER", translateProviderBuiltin)),

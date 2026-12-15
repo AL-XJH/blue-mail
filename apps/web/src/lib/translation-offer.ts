@@ -21,6 +21,10 @@ const NON_PROSE_PATTERNS: RegExp[] = [
 
 const TRANSLATION_SAMPLE_CHARS = 6000
 
+// 日语假名：平假名、片假名、片假名扩展与半角片假名。汉字与假名在 CJK 区间重叠，
+// 只数汉字会把日文邮件当成中文邮件，所以假名必须单独计数。
+const KANA_PATTERN = /[\u3040-\u30ff\u31f0-\u31ff\uff66-\uff9f]/g
+
 function stripNonProse(value: string): string {
   let out = value
   for (const pattern of NON_PROSE_PATTERNS) {
@@ -29,16 +33,18 @@ function stripNonProse(value: string): string {
   return out
 }
 
-function countProseLetters(value: string): { cjk: number; latin: number } {
+function countProseLetters(value: string): { cjk: number; latin: number; kana: number } {
   const prose = stripNonProse(value)
   const cjk = (prose.match(/[\u4e00-\u9fff]/g) || []).length
+  const kana = (prose.match(KANA_PATTERN) || []).length
   const latin = (prose.match(/[A-Za-z]/g) || []).length
-  return { cjk, latin }
+  return { cjk, latin, kana }
 }
 
 /**
- * 界面语言是中文时，只有「去掉链接之后仍然有 80 个以上字母，且字母数超过汉字数的两倍」
- * 才认为这封邮件主要不是中文；英文界面反向判断。
+ * 界面语言是中文时：去掉链接后仍有 80 个以上字母且超过汉字两倍（英文等拉丁文邮件），
+ * 或假名达到 6 个且不少于汉字的一半（日文邮件）才认为主要不是中文；
+ * 英文界面反向判断，东亚文字（汉字 + 假名）一起计数。
  */
 export function shouldOfferTranslation(text: string, language: string): boolean {
   const trimmed = text.trim()
@@ -46,12 +52,17 @@ export function shouldOfferTranslation(text: string, language: string): boolean 
   // 先去掉链接和令牌再截取窗口：纯文本邮件开头可能整段都是追踪链接，
   // 先截断会让 6000 字符预算全部被 URL 吃掉，漏掉后面的正文。
   const sample = stripNonProse(trimmed).slice(0, TRANSLATION_SAMPLE_CHARS)
-  const { cjk, latin } = countProseLetters(sample)
+  const { cjk, latin, kana } = countProseLetters(sample)
   if (language === "zh-CN" || language === "zh-TW") {
-    return latin >= 80 && latin > cjk * 2
+    const latinMail = latin >= 80 && latin > cjk * 2
+    // 正常日文假名数多于或接近汉字数；短信类通知（認証コード: 482913 有効期限10分）
+    // 假名偏少，给一条更低的兜底但要求假名占比不低，避免中文夹日语词误判。
+    const japaneseMail = (kana >= 6 && kana >= cjk * 0.5) || (kana >= 3 && kana >= cjk * 0.25)
+    return latinMail || japaneseMail
   }
   if (language === "en") {
-    return cjk >= 20 && cjk > latin * 0.5
+    const eastAsian = cjk + kana
+    return eastAsian >= 20 && eastAsian > latin * 0.5
   }
   return false
 }
