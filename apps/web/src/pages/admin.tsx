@@ -3414,16 +3414,14 @@ function SystemSettingsSection({
                   onCheckedChange={setMailTranslateEnabled}
                 />
                 {mailTranslateEnabled && (
-                  <SwitchRow
-                    bare
-                    label={uiText("外文邮件自动翻译")}
-                    description={uiText("打开邮件详情时自动翻译为界面语言；默认关闭。")}
-                    checked={mailTranslateAuto}
-                    onCheckedChange={setMailTranslateAuto}
-                  />
-                )}
-                {mailTranslateEnabled && (
                   <div className="space-y-5 rounded-lg bg-muted/30 p-4">
+                    <SwitchRow
+                      bare
+                      label={uiText("外文邮件自动翻译")}
+                      description={uiText("打开邮件详情时自动翻译为界面语言；默认关闭。")}
+                      checked={mailTranslateAuto}
+                      onCheckedChange={setMailTranslateAuto}
+                    />
                     <SwitchRow
                       bare
                       label={uiText("Telegram 推送自动翻译")}
