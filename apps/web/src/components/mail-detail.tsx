@@ -567,6 +567,7 @@ export function TranslatableMailBody({
 
   const [translatedText, setTranslatedText] = React.useState("")
   const [translatedHtml, setTranslatedHtml] = React.useState("")
+  const [translatedProvider, setTranslatedProvider] = React.useState<"ai" | "builtin" | "">("")
   const [showTranslated, setShowTranslated] = React.useState(false)
   const [truncated, setTruncated] = React.useState(false)
   const { toast } = useToast()
@@ -597,6 +598,7 @@ export function TranslatableMailBody({
     onSuccess: (result) => {
       setTranslatedText(result.translatedText)
       setTranslatedHtml(result.translatedHtml || "")
+      setTranslatedProvider(result.provider || "builtin")
       setTruncated(result.truncated)
       setShowTranslated(true)
     },
@@ -631,6 +633,7 @@ export function TranslatableMailBody({
   React.useEffect(() => {
     setTranslatedText("")
     setTranslatedHtml("")
+    setTranslatedProvider("")
     setShowTranslated(false)
     setTruncated(false)
     resetTranslation()
@@ -643,9 +646,9 @@ export function TranslatableMailBody({
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="text-muted-foreground">
               {translatedText
-                ? uiText("已翻译为 {0}，当前{1}", [
+                ? uiText("已翻译为 {0}，当前使用{1}", [
                     uiText(translationTargetLabel(language)),
-                    showTranslated ? "显示译文" : "显示原文",
+                    translatedProvider === "ai" ? uiText("AI翻译") : uiText("谷歌翻译"),
                   ])
                 : uiText("可翻译为中文")}
               {truncated && <span className="ml-1">{uiText("（内容较长，仅翻译前半部分）")}</span>}

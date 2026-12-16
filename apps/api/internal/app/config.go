@@ -99,8 +99,11 @@ type Config struct {
 	SummaryAIBaseURL       string
 	SummaryAIKey           string
 	SummaryAIModel         string
-	SenderLogoDir          string
-	NotificationSecretKey  string
+	// SummaryAIThinking 控制摘要请求里的思考开关，取值同 TranslateAIThinking。
+	// 默认 off：与加入该设置前的固定行为保持一致。
+	SummaryAIThinking     string
+	SenderLogoDir         string
+	NotificationSecretKey string
 	// 补同步/历史导入进来的旧邮件不该再推 Telegram；0 表示不限制。
 	TelegramNotifyMaxAgeMinutes int
 	// 新建外部 IMAP 账号前先真连一次，避免存进去才发现连不上。
@@ -200,6 +203,7 @@ func LoadConfig() Config {
 		SummaryAIBaseURL:                getenv("BLUE_MAIL_SUMMARY_AI_BASE_URL", ""),
 		SummaryAIKey:                    getenv("BLUE_MAIL_SUMMARY_AI_KEY", ""),
 		SummaryAIModel:                  getenv("BLUE_MAIL_SUMMARY_AI_MODEL", ""),
+		SummaryAIThinking:               normalizeTranslateAIThinking(getenv("BLUE_MAIL_SUMMARY_AI_THINKING", translateAIThinkingOff)),
 		SenderLogoDir:                   getenv("BLUE_MAIL_SENDER_LOGO_DIR", filepath.Join(dataDir, "logos")),
 		NotificationSecretKey:           getenv("BLUE_MAIL_NOTIFICATION_SECRET_KEY", ""),
 		TelegramNotifyMaxAgeMinutes:     getenvIntAllowZero("BLUE_MAIL_TELEGRAM_NOTIFY_MAX_AGE_MINUTES", 60),

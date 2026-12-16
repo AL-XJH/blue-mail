@@ -51,6 +51,7 @@ import type {
   MailTemplate,
   MaildirSyncHealth,
   SmtpTestOverrides,
+  TranslateTestOverrides,
   SystemSettings,
   SystemSettingsPayload,
   SenderLogoPack,
@@ -867,6 +868,16 @@ export const api = {
       body: JSON.stringify({ to, ...overrides }),
       timeoutMs: MAIL_DELIVERY_TIMEOUT_MS,
     }),
+  // overrides 只在设置页有未保存改动时传：用屏幕上的参数测翻译引擎。
+  testTranslate: (overrides?: TranslateTestOverrides) =>
+    request<{ ok: boolean; provider: string; translatedText: string }>(
+      "/api/admin/settings/test-translate",
+      {
+        method: "POST",
+        body: JSON.stringify(overrides ?? {}),
+        timeoutMs: MAIL_DELIVERY_TIMEOUT_MS,
+      }
+    ),
   mailTemplates: () => request<ListResponse<MailTemplate>>("/api/admin/mail-templates"),
   updateMailTemplate: (
     key: string,

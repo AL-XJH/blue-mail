@@ -52,6 +52,7 @@ import {
   PermissionLimits,
   RegistrationInvite,
   SmtpTestOverrides,
+  TranslateTestOverrides,
   SystemSettings,
 } from "@/lib/api"
 import { cn, decodeMimeHeader, formatBytes, formatDate, formatDateTime } from "@/lib/utils"
@@ -2713,6 +2714,8 @@ function SystemSettingsSection({
     React.useState<SystemSettings["translateAiThinking"]>("default")
   const [telegramMiniAppEnabled, setTelegramMiniAppEnabled] = React.useState(true)
   const [telegramSummaryEnabled, setTelegramSummaryEnabled] = React.useState(false)
+  const [summaryAiThinking, setSummaryAiThinking] =
+    React.useState<SystemSettings["summaryAiThinking"]>("off")
   const faviconInput = React.useRef<HTMLInputElement>(null)
   const refreshFavicon = React.useCallback(() => {
     const icon = document.querySelector<HTMLLinkElement>('link[rel="icon"]')
@@ -2782,6 +2785,7 @@ function SystemSettingsSection({
     setTranslateAiThinking(value.translateAiThinking || "default")
     setTelegramMiniAppEnabled(value.telegramMiniAppEnabled ?? true)
     setTelegramSummaryEnabled(value.telegramSummaryEnabled ?? false)
+    setSummaryAiThinking(value.summaryAiThinking || "off")
   }, [])
   React.useEffect(() => {
     applySettingsState(settings)
@@ -2871,6 +2875,7 @@ function SystemSettingsSection({
         summaryAiBaseUrl: fieldValue(form, "summaryAiBaseUrl", base?.summaryAiBaseUrl || ""),
         summaryAiKey: fieldValue(form, "summaryAiKey", ""),
         summaryAiModel: fieldValue(form, "summaryAiModel", base?.summaryAiModel || ""),
+        summaryAiThinking,
         clearSecrets: form.getAll("clearSecrets").map(String),
       })
     },
@@ -2942,6 +2947,7 @@ function SystemSettingsSection({
         settings.summaryAiBaseUrl,
         settings.summaryAiKeySet,
         settings.summaryAiModel,
+        settings.summaryAiThinking,
       ].join("|")
     : "loading"
   const tabs = React.useMemo<{ key: typeof settingsTab; label: string }[]>(
@@ -3422,13 +3428,6 @@ function SystemSettingsSection({
                       checked={mailTranslateAuto}
                       onCheckedChange={setMailTranslateAuto}
                     />
-                    <SwitchRow
-                      bare
-                      label={uiText("Telegram 推送自动翻译")}
-                      description={uiText("推送到 Telegram 的通知自动翻译。")}
-                      checked={telegramTranslateEnabled}
-                      onCheckedChange={setTelegramTranslateEnabled}
-                    />
                     <SelectField
                       label="翻译引擎"
                       value={translateProvider}
@@ -3484,11 +3483,24 @@ function SystemSettingsSection({
                         </div>
                       </div>
                     )}
-                    <p className="text-sm text-muted-foreground">
-                      {uiText(
-                        "内置引擎走公共免费接口，可能限流；AI 引擎用自己的模型，质量与速度更稳。AI 未配置好时会自动退回内置引擎。"
-                      )}
-                    </p>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <p className="text-sm text-muted-foreground">
+                        {uiText(
+                          "内置引擎走公共免费接口，可能限流；AI 引擎用自己的模型，质量与速度更稳。AI 未配置好时会自动退回内置引擎。"
+                        )}
+                      </p>
+                      <TestTranslateButton
+                        disabled={!settings}
+                        overrides={() =>
+                          translateTestOverrides(
+                            settingsFormRef.current,
+                            settings,
+                            translateProvider,
+                            translateAiThinking
+                          )
+                        }
+                      />
+                    </div>
                   </div>
                 )}
               </CardContent>
@@ -3516,6 +3528,22 @@ function SystemSettingsSection({
                     "启用前需要在 BotFather 里为机器人配置 Mini App 域名（例如 mail.example.com），否则 Telegram 会拒绝打开 /tg。"
                   )}
                 </p>
+              </CardContent>
+            </Card>
+
+            <Card>
+              <CardHeader>
+                <CardTitle>{uiText("推送翻译")}</CardTitle>
+              </CardHeader>
+              <CardContent className="space-y-3">
+                <SwitchRow
+                  label={uiText("Telegram 推送自动翻译")}
+                  description={uiText(
+                    "推送到 Telegram 的通知自动翻译。需先在「邮件」页开启「启用邮件翻译」。"
+                  )}
+                  checked={telegramTranslateEnabled}
+                  onCheckedChange={setTelegramTranslateEnabled}
+                />
               </CardContent>
             </Card>
 
@@ -3554,6 +3582,18 @@ function SystemSettingsSection({
                       placeholder="gpt-4o-mini"
                       defaultValue={settings?.summaryAiModel || ""}
                       required={false}
+                    />
+                    <SelectField
+                      label="思考模式"
+                      value={summaryAiThinking}
+                      onValueChange={(value) =>
+                        setSummaryAiThinking(value as SystemSettings["summaryAiThinking"])
+                      }
+                      items={[
+                        ["default", "接口默认"],
+                        ["on", "开启思考"],
+                        ["off", "关闭思考"],
+                      ]}
                     />
                     <p className="text-sm text-muted-foreground">
                       {uiText(
@@ -4472,6 +4512,65 @@ function smtpTestOverrides(
   if (password !== "") overrides.smtpPassword = password
   if (requireTls !== settings.smtpRequireTls) overrides.smtpRequireTls = requireTls
   return overrides
+}
+
+// 把设置页里尚未保存的翻译改动摘出来：只有真的和已保存值不同的字段才传，
+// 普通管理员（无覆盖权限）连「没改任何东西的测试翻译」都不会被拒。
+function translateTestOverrides(
+  form: HTMLFormElement | null,
+  settings: SystemSettings | null | undefined,
+  provider: string,
+  thinking: SystemSettings["translateAiThinking"]
+): TranslateTestOverrides {
+  if (!form || !settings) return {}
+  const data = new FormData(form)
+  const read = (name: string) => String(data.get(name) ?? "").trim()
+  const overrides: TranslateTestOverrides = {}
+  if (provider !== (settings.translateProvider || "builtin")) overrides.provider = provider
+  const baseUrl = read("translateAiBaseUrl")
+  if (baseUrl !== (settings.translateAiBaseUrl || "")) overrides.translateAiBaseUrl = baseUrl
+  const key = String(data.get("translateAiKey") ?? "")
+  if (key.trim() !== "") overrides.translateAiKey = key.trim()
+  const model = read("translateAiModel")
+  if (model !== (settings.translateAiModel || "")) overrides.translateAiModel = model
+  const prompt = String(data.get("translateAiPrompt") ?? "")
+  if (prompt !== (settings.translateAiPrompt || "")) overrides.translateAiPrompt = prompt
+  if (thinking !== (settings.translateAiThinking || "default"))
+    overrides.translateAiThinking = thinking
+  return overrides
+}
+
+function TestTranslateButton({
+  disabled,
+  overrides,
+}: {
+  disabled?: boolean
+  overrides: () => TranslateTestOverrides
+}) {
+  useUiLanguage()
+
+  const { toast } = useToast()
+  const test = useMutation({
+    mutationFn: () => api.testTranslate(overrides()),
+    onSuccess: (result) => {
+      toast({
+        title: uiText("翻译测试成功"),
+        description: `${result.provider === "ai" ? uiText("AI翻译") : uiText("谷歌翻译")}：${result.translatedText}`,
+      })
+    },
+    onError: (e) => toast({ title: uiText("翻译测试失败"), description: errorMessage(e) }),
+  })
+  return (
+    <Button
+      type="button"
+      variant="outline"
+      size="sm"
+      disabled={disabled || test.isPending}
+      onClick={() => test.mutate()}
+    >
+      {test.isPending ? uiText("测试中...") : uiText("测试翻译")}
+    </Button>
+  )
 }
 
 function TestSMTPDialog({

@@ -271,6 +271,7 @@ func (a *App) Router() http.Handler {
 			r.With(a.requirePermission(PermissionSettingsUpdate)).Post("/admin/settings/favicon", a.handleUploadFavicon)
 			r.With(a.requirePermission(PermissionSettingsUpdate)).Delete("/admin/settings/favicon", a.handleDeleteFavicon)
 			r.With(a.requirePermission(PermissionSettingsTestSMTP)).Post("/admin/settings/test-smtp", a.handleTestSMTP)
+			r.With(a.requirePermission(PermissionSettingsUpdate)).Post("/admin/settings/test-translate", a.handleTestTranslate)
 			r.With(a.requirePermission(PermissionSettingsView)).Get("/admin/domain-certificate", a.handleGetDomainCertificate)
 			r.With(a.requirePermission(PermissionSettingsUpdate)).Post("/admin/domain-certificate", a.handleUpdateDomainCertificate)
 			r.With(a.requirePermission(PermissionSettingsUpdate)).Post("/admin/domain-certificate/renew", a.handleRenewDomainCertificate)

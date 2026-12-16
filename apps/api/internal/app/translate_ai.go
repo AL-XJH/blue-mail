@@ -140,20 +140,29 @@ func (a *App) aiTranslateConfigured() bool {
 	return strings.TrimSpace(cfg.TranslateAIKey) != "" && strings.TrimSpace(cfg.TranslateAIModel) != ""
 }
 
-func (a *App) aiTranslateTexts(ctx context.Context, texts []string, target string) ([]string, error) {
-	cfg := a.config()
-	endpoint := strings.TrimRight(strings.TrimSpace(cfg.TranslateAIBaseURL), "/")
+func translateAIEndpoint(baseURL string) string {
+	endpoint := strings.TrimRight(strings.TrimSpace(baseURL), "/")
 	if endpoint == "" {
 		endpoint = translateAIDefaultBaseURL
 	}
 	if !strings.HasSuffix(endpoint, "/chat/completions") {
 		endpoint += "/chat/completions"
 	}
-	system := strings.TrimSpace(cfg.TranslateAIPrompt)
+	return endpoint
+}
+
+func translateAISystemPrompt(prompt, target string) string {
+	system := strings.TrimSpace(prompt)
 	if system == "" {
 		system = translateAIDefaultPrompt
 	}
-	system += "\n目标语言：" + translateTargetName(target)
+	return system + "\n目标语言：" + translateTargetName(target)
+}
+
+func (a *App) aiTranslateTexts(ctx context.Context, texts []string, target string) ([]string, error) {
+	cfg := a.config()
+	endpoint := translateAIEndpoint(cfg.TranslateAIBaseURL)
+	system := translateAISystemPrompt(cfg.TranslateAIPrompt, target)
 
 	out := make([]string, len(texts))
 	for start := 0; start < len(texts); {

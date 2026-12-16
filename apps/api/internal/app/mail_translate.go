@@ -54,6 +54,9 @@ type translateMailMessageResponse struct {
 	SourceLanguage string `json:"sourceLanguage,omitempty"`
 	TargetLanguage string `json:"targetLanguage"`
 	Truncated      bool   `json:"truncated"`
+	// Provider 是本次译文实际使用的引擎：ai 或 builtin。AI 调用失败退回内置
+	// 引擎时这里必须报 builtin，界面才能如实显示「谷歌翻译」。
+	Provider string `json:"provider,omitempty"`
 }
 
 // 译文缓存：同一封邮件来回切原文/译文、或多人看同一封时不用重复打上游。
@@ -127,7 +130,7 @@ func (a *App) translateMailContent(w http.ResponseWriter, r *http.Request, bodyT
 		maxChars = 8000
 	}
 	text, truncated := truncateRunes(text, maxChars)
-	translated, source, err := a.translateTexts(r.Context(), []string{text}, target)
+	translated, source, provider, err := a.translateTexts(r.Context(), []string{text}, target)
 	if err != nil || len(translated) == 0 {
 		if a.log != nil {
 			a.log.Warn("mail translation failed", "target", target, "error", err)
@@ -148,6 +151,7 @@ func (a *App) translateMailContent(w http.ResponseWriter, r *http.Request, bodyT
 		SourceLanguage: source,
 		TargetLanguage: target,
 		Truncated:      truncated,
+		Provider:       provider,
 	})
 }
 
@@ -223,7 +227,7 @@ func (a *App) handleTranslateExternalIMAPMessage(w http.ResponseWriter, r *http.
 //
 // 引擎由后台设置决定：ai 走 OpenAI 兼容接口，配不全或调用失败时自动退回
 // 内置免费接口，翻译按钮不能因为模型配额用完就整站不可用。
-func (a *App) translateTexts(ctx context.Context, texts []string, target string) ([]string, string, error) {
+func (a *App) translateTexts(ctx context.Context, texts []string, target string) ([]string, string, string, error) {
 	ctx, cancel := context.WithTimeout(ctx, translateTotalBudget)
 	defer cancel()
 
@@ -250,7 +254,7 @@ func (a *App) translateTexts(ctx context.Context, texts []string, target string)
 		pending = append(pending, i)
 	}
 	if len(pending) == 0 {
-		return out, source, nil
+		return out, source, provider, nil
 	}
 
 	if provider == translateProviderAI {
@@ -262,7 +266,7 @@ func (a *App) translateTexts(ctx context.Context, texts []string, target string)
 					translateCachePut(provider, target, strings.TrimSpace(texts[i]), translated[n])
 				}
 			}
-			return out, "ai", nil
+			return out, "ai", translateProviderAI, nil
 		}
 		// 失败前已完成的批次仍然有效，先写入结果和 AI 缓存，内置引擎只补剩余部分。
 		remainingAI := pending[:0]
@@ -276,7 +280,7 @@ func (a *App) translateTexts(ctx context.Context, texts []string, target string)
 		}
 		pending = remainingAI
 		if len(pending) == 0 {
-			return out, "ai", nil
+			return out, "ai", translateProviderAI, nil
 		}
 		// 退回内置引擎时用 builtin 的缓存键，别把免费接口的译文写进 AI 的缓存位。
 		if a.log != nil {
@@ -301,7 +305,7 @@ func (a *App) translateTexts(ctx context.Context, texts []string, target string)
 		}
 		pending = remaining
 		if len(pending) == 0 {
-			return out, "", nil
+			return out, "", translateProviderBuiltin, nil
 		}
 	}
 
@@ -315,7 +319,7 @@ func (a *App) translateTexts(ctx context.Context, texts []string, target string)
 				translateCachePut(provider, target, strings.TrimSpace(texts[i]), translated[n])
 			}
 		}
-		return out, source, nil
+		return out, source, translateProviderBuiltin, nil
 	}
 	var failures []string
 	failures = append(failures, "dict: "+err.Error())
@@ -345,7 +349,7 @@ func (a *App) translateTexts(ctx context.Context, texts []string, target string)
 		gtxDone[i] = true
 		translateCachePut(provider, target, strings.TrimSpace(texts[i]), value)
 		if n == len(pending)-1 {
-			return out, source, nil
+			return out, source, translateProviderBuiltin, nil
 		}
 	}
 
@@ -380,9 +384,9 @@ func (a *App) translateTexts(ctx context.Context, texts []string, target string)
 	}
 	// 只要有一段真的翻出来了就算成功（按调用成功计数，不比较译文与原文）。
 	if succeeded == 0 {
-		return out, source, fmt.Errorf("%s", strings.Join(failures, "; "))
+		return out, source, translateProviderBuiltin, fmt.Errorf("%s", strings.Join(failures, "; "))
 	}
-	return out, source, nil
+	return out, source, translateProviderBuiltin, nil
 }
 
 func gather(texts []string, indexes []int) []string {
@@ -637,7 +641,7 @@ func (a *App) translateHTMLTextNodes(ctx context.Context, policy *HTMLPolicy, bo
 		walk(n)
 	}
 	if len(snippets) > 0 {
-		translated, _, err := a.translateTexts(ctx, snippets, target)
+		translated, _, _, err := a.translateTexts(ctx, snippets, target)
 		if err != nil {
 			return "", err
 		}

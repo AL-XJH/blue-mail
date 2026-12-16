@@ -99,7 +99,7 @@ func (a *App) translateTelegramPayload(ctx context.Context, payload telegramNoti
 	}
 	tctx, cancel := context.WithTimeout(ctx, telegramTranslateTimeout)
 	defer cancel()
-	out, _, err := a.translateTexts(tctx, texts, "zh-CN")
+	out, _, _, err := a.translateTexts(tctx, texts, "zh-CN")
 	if err != nil {
 		// translateTexts 失败时可能已填入部分译文（例如主题命中缓存），
 		// 不能只改一半；按契约整体原样发原文。

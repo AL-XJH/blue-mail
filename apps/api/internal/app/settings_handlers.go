@@ -81,6 +81,7 @@ type SystemSettings struct {
 	SummaryAIKeySet        bool   `json:"summaryAiKeySet"`
 	SummaryAIKeyHint       string `json:"summaryAiKeyHint"`
 	SummaryAIModel         string `json:"summaryAiModel"`
+	SummaryAIThinking      string `json:"summaryAiThinking"`
 }
 
 type systemSettingsUpdate struct {
@@ -135,6 +136,7 @@ type systemSettingsUpdate struct {
 	SummaryAIBaseURL                string   `json:"summaryAiBaseUrl"`
 	SummaryAIKey                    string   `json:"summaryAiKey"`
 	SummaryAIModel                  string   `json:"summaryAiModel"`
+	SummaryAIThinking               string   `json:"summaryAiThinking"`
 
 	// ClearSecrets 显式删除已存密钥。空串仍然表示「不修改」：一个只改了站点
 	// 标题的部分更新不能把 SMTP 口令清掉，但没有清除入口又会让退役凭据
@@ -428,6 +430,9 @@ func (a *App) handleUpdateSystemSettings(w http.ResponseWriter, r *http.Request)
 	if !req.has("summaryAiModel") {
 		req.SummaryAIModel = next.SummaryAIModel
 	}
+	if !req.has("summaryAiThinking") {
+		req.SummaryAIThinking = next.SummaryAIThinking
+	}
 	next.PublicHostname = normalizeHostname(req.PublicHostname)
 	if next.PublicHostname == "" {
 		badRequest(w, errors.New("publicHostname is required"))
@@ -692,6 +697,7 @@ func (a *App) handleUpdateSystemSettings(w http.ResponseWriter, r *http.Request)
 		next.SummaryAIKey = strings.TrimSpace(req.SummaryAIKey)
 	}
 	next.SummaryAIModel = strings.TrimSpace(req.SummaryAIModel)
+	next.SummaryAIThinking = normalizeTranslateAIThinking(req.SummaryAIThinking)
 	// 三条实例级边界，只持 admin.settings.update 的委派管理员不能碰：
 	//  1) externalImapAllowPrivateHosts 打开后任何用户都能用 IMAP 探内网主机；
 	//  2) translateAiBaseUrl / summaryAiBaseUrl 决定把已存的 AI key 作为
@@ -1032,6 +1038,7 @@ func (a *App) systemSettingsSnapshot() SystemSettings {
 		SummaryAIKeySet:                     strings.TrimSpace(snap.SummaryAIKey) != "",
 		SummaryAIKeyHint:                    maskSettingSecret(snap.SummaryAIKey),
 		SummaryAIModel:                      snap.SummaryAIModel,
+		SummaryAIThinking:                   normalizeTranslateAIThinking(snap.SummaryAIThinking),
 	}
 }
 
@@ -1158,6 +1165,8 @@ func (a *App) loadPersistedSystemSettings(ctx context.Context) error {
 			a.updateConfig(func(cfg *Config) { cfg.SummaryAIKey = a.openSettingSecret(value) })
 		case "summaryAiModel":
 			a.updateConfig(func(cfg *Config) { cfg.SummaryAIModel = value })
+		case "summaryAiThinking":
+			a.updateConfig(func(cfg *Config) { cfg.SummaryAIThinking = normalizeTranslateAIThinking(value) })
 		}
 	}
 	return rows.Err()
@@ -1354,6 +1363,7 @@ func (a *App) saveSystemSettings(ctx context.Context, cfg Config) error {
 		"summaryAiBaseUrl":                cfg.SummaryAIBaseURL,
 		"summaryAiKey":                    seal(cfg.SummaryAIKey),
 		"summaryAiModel":                  cfg.SummaryAIModel,
+		"summaryAiThinking":               normalizeTranslateAIThinking(cfg.SummaryAIThinking),
 	}
 	if sealErr != nil {
 		return sealErr

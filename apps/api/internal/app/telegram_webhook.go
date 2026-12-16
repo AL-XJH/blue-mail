@@ -515,7 +515,7 @@ func (a *App) telegramSummarize(ctx context.Context, body string) (string, error
 			{Role: "system", Content: "你是邮件摘要助手。用中文给出 2-4 行要点，只讲这封邮件要做什么、有什么时间点或金额，不复述原文，不用 Markdown 标记。"},
 			{Role: "user", Content: telegramTruncateRunes(body, 6000)},
 		},
-		Thinking: translateAIThinkingPayload("off"),
+		Thinking: translateAIThinkingPayload(cfg.SummaryAIThinking),
 	})
 	if err != nil {
 		return "", err

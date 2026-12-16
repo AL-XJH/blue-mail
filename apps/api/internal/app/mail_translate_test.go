@@ -87,7 +87,7 @@ func TestTranslateTextsUsesBatchProvider(t *testing.T) {
 	overrideEndpoints(t, dict.URL, "http://127.0.0.1:1/unused", "http://127.0.0.1:1/unused")
 
 	app := &App{}
-	out, source, err := app.translateTexts(context.Background(), []string{"Hello", "World"}, "zh-CN")
+	out, source, _, err := app.translateTexts(context.Background(), []string{"Hello", "World"}, "zh-CN")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -99,7 +99,7 @@ func TestTranslateTextsUsesBatchProvider(t *testing.T) {
 	}
 
 	// 第二次同样的文本应该全部命缓存，不再打上游
-	if _, _, err := app.translateTexts(context.Background(), []string{"Hello", "World"}, "zh-CN"); err != nil {
+	if _, _, _, err := app.translateTexts(context.Background(), []string{"Hello", "World"}, "zh-CN"); err != nil {
 		t.Fatal(err)
 	}
 	if got := atomic.LoadInt32(&hits); got != 1 {
@@ -123,7 +123,7 @@ func TestTranslateTextsFallsBackWhenDictBlocked(t *testing.T) {
 	overrideEndpoints(t, dict.URL, gtx.URL, "http://127.0.0.1:1/unused")
 
 	app := &App{}
-	out, source, err := app.translateTexts(context.Background(), []string{"Node offline"}, "zh-CN")
+	out, source, _, err := app.translateTexts(context.Background(), []string{"Node offline"}, "zh-CN")
 	if err != nil {
 		t.Fatalf("应该退化到 gtx 成功，却报错: %v", err)
 	}
@@ -140,7 +140,7 @@ func TestTranslateTextsReportsWhenAllProvidersFail(t *testing.T) {
 	overrideEndpoints(t, blocked.URL, blocked.URL, blocked.URL)
 
 	app := &App{}
-	if _, _, err := app.translateTexts(context.Background(), []string{"Brand new sentence " + t.Name()}, "zh-CN"); err == nil {
+	if _, _, _, err := app.translateTexts(context.Background(), []string{"Brand new sentence " + t.Name()}, "zh-CN"); err == nil {
 		t.Fatal("三个上游全挂时必须返回错误，否则前端会显示一段没翻译的原文")
 	} else if !strings.Contains(err.Error(), "status 429") {
 		t.Fatalf("错误里应带上上游状态码，实际: %v", err)

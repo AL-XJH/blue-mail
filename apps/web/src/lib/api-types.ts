@@ -304,6 +304,7 @@ export type MailTranslation = {
   sourceLanguage?: string
   targetLanguage: string
   truncated: boolean
+  provider?: "ai" | "builtin"
 }
 export type SendPayload = {
   mailboxId?: string
@@ -766,6 +767,7 @@ export type SystemSettings = {
   summaryAiKeySet: boolean
   summaryAiKeyHint: string
   summaryAiModel: string
+  summaryAiThinking: "default" | "on" | "off"
 }
 // 测试发送时针对「设置页尚未保存」的 SMTP 参数覆盖项。只有超级管理员能用。
 export type SmtpTestOverrides = {
@@ -774,6 +776,16 @@ export type SmtpTestOverrides = {
   smtpUsername?: string
   smtpPassword?: string
   smtpRequireTls?: boolean
+}
+// 测试翻译时针对「设置页尚未保存」的翻译参数覆盖项。只有超级管理员能用。
+export type TranslateTestOverrides = {
+  text?: string
+  provider?: string
+  translateAiBaseUrl?: string
+  translateAiKey?: string
+  translateAiModel?: string
+  translateAiPrompt?: string
+  translateAiThinking?: "default" | "on" | "off"
 }
 
 export type SystemSettingsPayload = Omit<

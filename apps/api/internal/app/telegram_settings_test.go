@@ -93,12 +93,14 @@ func TestTelegramSummarySettingsAreIndependent(t *testing.T) {
 	// 摘要请求要用自己的端点、key 和 model，不能偷偷复用翻译的那套。
 	var gotAuth string
 	var gotModel string
+	var gotThinking any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotAuth = r.Header.Get("Authorization")
 		raw, _ := io.ReadAll(r.Body)
 		var payload map[string]any
 		_ = json.Unmarshal(raw, &payload)
 		gotModel, _ = payload["model"].(string)
+		gotThinking = payload["thinking"]
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"要点"}}]}`))
 	}))
@@ -109,6 +111,7 @@ func TestTelegramSummarySettingsAreIndependent(t *testing.T) {
 		cfg.SummaryAIBaseURL = srv.URL
 		cfg.SummaryAIKey = "sk-summary"
 		cfg.SummaryAIModel = "summary-model"
+		cfg.SummaryAIThinking = "on"
 	})
 	got, err := a.telegramSummarize(context.Background(), "正文")
 	if err != nil {
@@ -122,5 +125,9 @@ func TestTelegramSummarySettingsAreIndependent(t *testing.T) {
 	}
 	if !strings.EqualFold(gotModel, "summary-model") {
 		t.Fatalf("summary model=%q", gotModel)
+	}
+	thinking, _ := gotThinking.(map[string]any)
+	if thinking == nil || thinking["type"] != "enabled" {
+		t.Fatalf("summary thinking=%v, want enabled", gotThinking)
 	}
 }
