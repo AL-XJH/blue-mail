@@ -137,8 +137,10 @@ export function MiniAppPage() {
     webApp?.expand()
     // setHeaderColor/setBackgroundColor 自 Bot API 6.1 起才支持，旧客户端调用只会产生警告。
     if (webApp?.isVersionAtLeast?.("6.1")) {
-      webApp.setHeaderColor?.("#f8fafc")
-      webApp.setBackgroundColor?.("#f8fafc")
+      // 跟随界面深浅色，避免 Telegram 顶栏在暗色模式里还是一条白边。
+      const chrome = document.documentElement.classList.contains("dark") ? "#10121a" : "#f8fafc"
+      webApp.setHeaderColor?.(chrome)
+      webApp.setBackgroundColor?.(chrome)
     }
     let cancelled = false
     const boot = async () => {
@@ -345,8 +347,13 @@ export function MiniAppPage() {
 
   if (booting) {
     return (
-      <div className="flex min-h-dvh items-center justify-center bg-background text-sm text-muted-foreground">
-        {uiText("正在打开邮箱…")}
+      <div className="flex min-h-dvh items-center justify-center bg-background px-4 text-foreground">
+        <div className="flex flex-col items-center gap-3 text-sm text-muted-foreground">
+          <span className="flex size-11 items-center justify-center rounded-lg bg-brand-soft text-brand">
+            <RefreshCw className="size-4 animate-spin" />
+          </span>
+          {uiText("正在打开邮箱…")}
+        </div>
       </div>
     )
   }
@@ -354,15 +361,17 @@ export function MiniAppPage() {
   if (mailboxes.length === 0) {
     return (
       <div className="flex min-h-dvh items-center justify-center bg-background px-4">
-        <div className="w-full max-w-sm rounded-md border border-border/70 bg-card p-5 text-center">
-          <Inbox className="mx-auto size-6 text-brand" />
-          <p className="mt-3 text-sm font-medium">{uiText("打不开邮箱")}</p>
-          <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
+        <div className="w-full max-w-sm rounded-lg border border-border/60 bg-card p-6 text-center shadow-sm">
+          <span className="mx-auto flex size-11 items-center justify-center rounded-lg bg-brand-soft text-brand">
+            <Inbox className="size-5" />
+          </span>
+          <p className="mt-3 text-[15px] font-semibold">{uiText("打不开邮箱")}</p>
+          <p className="mt-1.5 text-xs leading-relaxed text-muted-foreground">
             {error ? uiText(error) : uiText("没有找到可用的邮箱。")}
           </p>
           <Button
             type="button"
-            className="mt-4 h-10 w-full"
+            className="mt-5 h-10 w-full"
             onClick={() => {
               setError("")
               setBooting(true)
@@ -377,15 +386,15 @@ export function MiniAppPage() {
   }
 
   return (
-    <div className="min-h-dvh bg-background pb-24 text-foreground">
-      <header className="sticky top-0 z-10 border-b border-border/70 bg-background/95 backdrop-blur">
-        <div className="flex items-center gap-2 px-3 py-2">
+    <div className="flex h-dvh flex-col overflow-hidden bg-background text-foreground">
+      <header className="z-10 shrink-0 border-b border-border/60 bg-background/90 backdrop-blur">
+        <div className="flex items-center gap-2.5 px-3 py-2.5">
           {view.kind !== "list" ? (
             <Button
               type="button"
               variant="outline"
               size="icon"
-              className="shrink-0"
+              className="size-9 shrink-0"
               onClick={() => {
                 setView({ kind: "list" })
                 setOpen(null)
@@ -396,7 +405,7 @@ export function MiniAppPage() {
               <ArrowLeft className="size-4" />
             </Button>
           ) : (
-            <span className="flex size-9 shrink-0 items-center justify-center rounded-md bg-brand-soft text-brand">
+            <span className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-brand-soft text-brand">
               <Inbox className="size-4" />
             </span>
           )}
@@ -447,8 +456,8 @@ export function MiniAppPage() {
           ) : null}
         </div>
         {view.kind === "list" ? (
-          <div className="px-3 pb-2">
-            <div className="flex rounded-md border border-border/70 bg-muted p-0.5">
+          <div className="px-3 pb-2.5">
+            <div className="flex rounded-lg border border-border/60 bg-muted/60 p-0.5">
               {(["Inbox", "Sent"] as ListFolder[]).map((item) => (
                 <Button
                   key={item}
@@ -458,8 +467,8 @@ export function MiniAppPage() {
                   aria-pressed={folder === item}
                   className={
                     folder === item
-                      ? "h-auto flex-1 rounded-sm bg-card px-3 py-1.5 text-[12px] text-brand"
-                      : "h-auto flex-1 rounded-sm px-3 py-1.5 text-[12px] text-muted-foreground"
+                      ? "h-auto flex-1 rounded-md bg-card px-3 py-1.5 text-[12px] font-medium text-foreground shadow-sm hover:bg-card"
+                      : "h-auto flex-1 rounded-md px-3 py-1.5 text-[12px] text-muted-foreground hover:bg-card/60"
                   }
                   onClick={() => setFolder(item)}
                 >
@@ -474,82 +483,122 @@ export function MiniAppPage() {
       {error ? (
         <p
           role="alert"
-          className="mx-3 mt-2 rounded-md border border-destructive/25 bg-destructive/5 px-2.5 py-2 text-[11px] leading-relaxed text-destructive"
+          className="mx-3 mt-2 shrink-0 rounded-lg border border-destructive/25 bg-destructive/5 px-3 py-2 text-[11px] leading-relaxed text-destructive"
         >
           {uiText(error)}
         </p>
       ) : null}
 
-      {view.kind === "list" ? (
-        <main className="px-3 py-2">
-          {loading ? (
-            <p className="py-16 text-center text-sm text-muted-foreground">{uiText("加载中…")}</p>
+      <main className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-3 py-3">
+        {view.kind === "list" ? (
+          loading ? (
+            <div className="overflow-hidden rounded-lg border border-border/60 bg-card shadow-sm">
+              {[0, 1, 2, 3, 4].map((index) => (
+                <div
+                  key={index}
+                  className={`flex gap-2.5 px-3 py-3 ${index > 0 ? "border-t border-border/50" : ""}`}
+                >
+                  <div className="size-8 shrink-0 animate-pulse rounded-lg bg-muted" />
+                  <div className="min-w-0 flex-1 space-y-2">
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="h-3 w-24 animate-pulse rounded bg-muted" />
+                      <div className="h-2.5 w-10 animate-pulse rounded bg-muted" />
+                    </div>
+                    <div className="h-3 w-3/4 animate-pulse rounded bg-muted" />
+                    <div className="h-2.5 w-1/2 animate-pulse rounded bg-muted" />
+                  </div>
+                </div>
+              ))}
+            </div>
           ) : messages.length === 0 ? (
-            <div className="rounded-md border border-border/70 bg-card py-16 text-center">
-              <p className="text-sm text-muted-foreground">
+            <div className="flex flex-col items-center rounded-lg border border-dashed border-border/70 bg-card/60 px-4 py-16 text-center">
+              <span className="flex size-11 items-center justify-center rounded-lg bg-muted text-muted-foreground">
+                <Inbox className="size-4" />
+              </span>
+              <p className="mt-3 text-sm font-medium">
                 {uiText(folder === "Sent" ? "已发送是空的" : "收件箱是空的")}
               </p>
             </div>
           ) : (
-            <div className="overflow-hidden rounded-md border border-border/70 bg-card">
+            <div className="overflow-hidden rounded-lg border border-border/60 bg-card shadow-sm">
               {messages.map((message, index) => (
                 <Button
                   key={message.id}
                   type="button"
                   variant="ghost"
-                  className={`h-auto w-full flex-col items-stretch justify-start gap-1 whitespace-normal rounded-none px-3 py-2.5 text-left font-normal active:scale-100 ${
-                    index > 0 ? "border-t border-border/60" : ""
-                  } ${!message.isRead ? "bg-brand-soft/25" : ""}`}
+                  className={`h-auto w-full flex-col items-stretch justify-start gap-0 whitespace-normal rounded-none px-3 py-3 text-left font-normal active:scale-100 ${
+                    index > 0 ? "border-t border-border/50" : ""
+                  } ${!message.isRead ? "bg-brand-soft/25 hover:bg-brand-soft/35" : ""}`}
                   onClick={() => void openMessage(message.id)}
                 >
-                  <div className="flex items-baseline gap-2">
-                    <span className="flex min-w-0 flex-1 items-center gap-1.5 text-[13px]">
-                      {!message.isRead ? (
-                        <span className="size-1.5 shrink-0 rounded-full bg-brand" />
-                      ) : null}
-                      <span
-                        className={
-                          message.isRead ? "truncate font-medium" : "truncate font-semibold"
-                        }
-                      >
-                        {senderLabel(message)}
-                      </span>
-                    </span>
-                    <span className="shrink-0 text-[10px] tabular-nums text-muted-foreground">
-                      {formatStamp(message.receivedAt || message.sentAt)}
-                    </span>
-                  </div>
-                  <div className="flex min-w-0 items-center gap-1.5">
-                    <p
-                      className={
+                  <div className="flex items-start gap-2.5">
+                    <span
+                      aria-hidden
+                      className={`mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-lg text-[11px] font-semibold ${
                         message.isRead
-                          ? "truncate text-[12.5px] text-foreground/90"
-                          : "truncate text-[12.5px] font-medium"
-                      }
+                          ? "bg-brand-soft text-brand"
+                          : "bg-brand text-brand-foreground"
+                      }`}
                     >
-                      {message.subject || uiText("(无主题)")}
-                    </p>
-                    {message.hasAttachments ? (
-                      <Paperclip className="size-3 shrink-0 text-muted-foreground" />
-                    ) : null}
+                      {senderInitial(senderLabel(message))}
+                    </span>
+                    <div className="min-w-0 flex-1 space-y-0.5">
+                      <div className="flex items-baseline gap-2">
+                        <span className="flex min-w-0 flex-1 items-center gap-1.5 text-[13px]">
+                          {!message.isRead ? (
+                            <span className="size-1.5 shrink-0 rounded-full bg-brand" />
+                          ) : null}
+                          <span
+                            className={
+                              message.isRead ? "truncate font-medium" : "truncate font-semibold"
+                            }
+                          >
+                            {senderLabel(message)}
+                          </span>
+                          {message.isStarred ? (
+                            <Star className="size-3 shrink-0 fill-[hsl(var(--star))] text-[hsl(var(--star))]" />
+                          ) : null}
+                        </span>
+                        <span className="shrink-0 text-[10px] tabular-nums text-muted-foreground">
+                          {formatStamp(message.receivedAt || message.sentAt)}
+                        </span>
+                      </div>
+                      <div className="flex min-w-0 items-center gap-1.5">
+                        <p
+                          className={
+                            message.isRead
+                              ? "truncate text-[12.5px] text-foreground/90"
+                              : "truncate text-[12.5px] font-medium"
+                          }
+                        >
+                          {message.subject || uiText("(无主题)")}
+                        </p>
+                        {message.hasAttachments ? (
+                          <Paperclip className="size-3 shrink-0 text-muted-foreground" />
+                        ) : null}
+                      </div>
+                      <p className="line-clamp-1 text-[11px] leading-relaxed text-muted-foreground">
+                        {message.snippet || uiText("（无摘要）")}
+                      </p>
+                    </div>
                   </div>
-                  <p className="line-clamp-1 text-[11px] leading-relaxed text-muted-foreground">
-                    {message.snippet || uiText("（无摘要）")}
-                  </p>
                 </Button>
               ))}
             </div>
-          )}
-        </main>
-      ) : null}
+          )
+        ) : null}
 
-      {view.kind === "read" ? (
-        <main className="px-3 py-2">
-          {!open ? (
-            <p className="py-16 text-center text-sm text-muted-foreground">{uiText("加载中…")}</p>
+        {view.kind === "read" ? (
+          !open ? (
+            <div className="flex flex-col items-center gap-3 py-16 text-sm text-muted-foreground">
+              <span className="flex size-11 items-center justify-center rounded-lg bg-brand-soft text-brand">
+                <RefreshCw className="size-4 animate-spin" />
+              </span>
+              {uiText("加载中…")}
+            </div>
           ) : (
-            <article className="overflow-hidden rounded-md border border-border/70 bg-card">
-              <div className="border-b border-border/60 px-3 py-3">
+            <article className="overflow-hidden rounded-lg border border-border/60 bg-card shadow-sm">
+              <div className="border-b border-border/60 px-3.5 py-3">
                 <div className="flex items-start gap-2">
                   <h2 className="min-w-0 flex-1 break-words text-[15px] font-semibold leading-snug">
                     {open.subject || uiText("(无主题)")}
@@ -573,7 +622,7 @@ export function MiniAppPage() {
                   </Button>
                 </div>
                 <div className="mt-3 flex items-center gap-2">
-                  <span className="flex size-7 shrink-0 items-center justify-center rounded-md bg-brand-soft text-[11px] font-semibold text-brand">
+                  <span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-brand-soft text-[11px] font-semibold text-brand">
                     {senderInitial(senderLabel(open))}
                   </span>
                   <div className="min-w-0 flex-1">
@@ -602,7 +651,7 @@ export function MiniAppPage() {
                       key={item.id}
                       variant="ghost"
                       size="sm"
-                      className="h-auto w-full justify-start gap-1.5 px-1 py-1 text-[11px] font-normal text-muted-foreground"
+                      className="h-auto w-full justify-start gap-1.5 px-2 py-1.5 text-[11px] font-normal text-muted-foreground"
                     >
                       <a href={attachmentHref(open, item.id)} download={item.filename}>
                         <Paperclip className="size-3 shrink-0" />
@@ -614,22 +663,24 @@ export function MiniAppPage() {
               ) : null}
               {sendableMailboxes.length > 0 ? (
                 <div className="border-t border-border/60 p-2.5">
-                  <Button type="button" className="h-11 w-full" onClick={() => startCompose(open)}>
+                  <Button
+                    type="button"
+                    className="h-11 w-full text-[13px]"
+                    onClick={() => startCompose(open)}
+                  >
                     <PenLine className="size-4" /> {uiText("回复")}
                   </Button>
                 </div>
               ) : null}
             </article>
-          )}
-        </main>
-      ) : null}
+          )
+        ) : null}
 
-      {view.kind === "compose" ? (
-        <main className="px-3 py-2">
-          <div className="space-y-3 rounded-md border border-border/70 bg-card p-3">
-            <label className="block text-[11px] text-muted-foreground">
+        {view.kind === "compose" ? (
+          <div className="space-y-3.5 rounded-lg border border-border/60 bg-card p-3.5 shadow-sm">
+            <label className="block text-[11px] font-medium text-muted-foreground">
               {uiText("发件人")}
-              <span className="mt-1 flex items-center">
+              <span className="mt-1.5 flex items-center">
                 <Select
                   value={draft.mailboxId}
                   onValueChange={(value) =>
@@ -652,10 +703,10 @@ export function MiniAppPage() {
                 </Select>
               </span>
             </label>
-            <label className="block text-[11px] text-muted-foreground">
+            <label className="block text-[11px] font-medium text-muted-foreground">
               {uiText("收件人")}
               <Input
-                className="mt-1 h-11 px-2.5 text-[13px] text-foreground md:text-[13px]"
+                className="mt-1.5 h-11 px-2.5 text-[13px] text-foreground md:text-[13px]"
                 value={draft.to}
                 onChange={(event) =>
                   setDraft((current) => ({ ...current, to: event.target.value }))
@@ -665,10 +716,10 @@ export function MiniAppPage() {
                 placeholder="name@example.com"
               />
             </label>
-            <label className="block text-[11px] text-muted-foreground">
+            <label className="block text-[11px] font-medium text-muted-foreground">
               {uiText("主题")}
               <Input
-                className="mt-1 h-11 px-2.5 text-[13px] text-foreground md:text-[13px]"
+                className="mt-1.5 h-11 px-2.5 text-[13px] text-foreground md:text-[13px]"
                 value={draft.subject}
                 onChange={(event) =>
                   setDraft((current) => ({
@@ -678,41 +729,48 @@ export function MiniAppPage() {
                 }
               />
             </label>
-            <label className="block text-[11px] text-muted-foreground">
+            <label className="block text-[11px] font-medium text-muted-foreground">
               {uiText("正文")}
               <Textarea
-                className="mt-1 min-h-44 resize-y px-2.5 py-2 text-[13px] leading-6 text-foreground md:text-[13px]"
+                className="mt-1.5 min-h-44 resize-y px-2.5 py-2 text-[13px] leading-6 text-foreground md:text-[13px]"
                 value={draft.text}
                 onChange={(event) =>
                   setDraft((current) => ({ ...current, text: event.target.value }))
                 }
               />
             </label>
-            <Button
-              type="button"
-              className="ml-auto flex gap-1.5 text-[13px]"
-              disabled={sending || !draft.to.trim() || !draftMailbox}
-              onClick={() => void sendDraft()}
-            >
-              <Send className="size-3.5" /> {uiText(sending ? "发送中…" : "发送")}
-            </Button>
-            {draftMailbox ? (
-              <p className="text-center text-[10px] text-muted-foreground">
-                {uiText("从 {0} 发出", [draftMailbox.address])}
-              </p>
-            ) : null}
           </div>
-        </main>
-      ) : null}
+        ) : null}
+      </main>
 
       {view.kind === "list" && sendableMailboxes.length > 0 ? (
-        <Button
-          type="button"
-          className="fixed bottom-4 right-4 gap-1 px-3 text-[12px]"
-          onClick={() => startCompose()}
-        >
-          <PenLine className="size-3.5" /> {uiText("写信")}
-        </Button>
+        <div className="shrink-0 border-t border-border/60 bg-background/95 px-3 pt-2.5 pb-[calc(0.75rem+env(safe-area-inset-bottom))] backdrop-blur">
+          <Button
+            type="button"
+            className="h-11 w-full gap-1.5 text-[13px] font-medium shadow-sm"
+            onClick={() => startCompose()}
+          >
+            <PenLine className="size-4" /> {uiText("写信")}
+          </Button>
+        </div>
+      ) : null}
+
+      {view.kind === "compose" ? (
+        <div className="shrink-0 border-t border-border/60 bg-background/95 px-3 pt-2.5 pb-[calc(0.75rem+env(safe-area-inset-bottom))] backdrop-blur">
+          {draftMailbox ? (
+            <p className="mb-1.5 truncate text-center text-[10px] text-muted-foreground">
+              {uiText("从 {0} 发出", [draftMailbox.address])}
+            </p>
+          ) : null}
+          <Button
+            type="button"
+            className="h-11 w-full gap-1.5 text-[13px] font-medium shadow-sm"
+            disabled={sending || !draft.to.trim() || !draftMailbox}
+            onClick={() => void sendDraft()}
+          >
+            <Send className="size-4" /> {uiText(sending ? "发送中…" : "发送")}
+          </Button>
+        </div>
       ) : null}
     </div>
   )
