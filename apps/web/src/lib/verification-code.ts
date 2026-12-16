@@ -7,7 +7,7 @@
 // 改成「关键词后面一小段窗口内」取值：真验证码永远紧跟在关键词后面
 // （验证码：857149 / code is 638204 / passcode 5521），而营销文里的数字离关键词很远。
 const VERIFICATION_KEYWORD =
-  /(验证码|校验码|动态码|安全码|确认码|一次性(?:代码|密码|验证码|口令)|临时(?:代码|密码|验证码|口令)|登录(?:代码|密码|码)|认证代码|verification\s*code|verify\s*code|single[\s-]?use\s*code|security\s*code|login\s*code|sign[\s-]?in\s*code|authentication\s*code|passcode|認証コード|確認コード|セキュリティコード|ログインコード|サインインコード|ワンタイム(?:パスワード|コード)|一時(?:パスワード|コード|認証コード|確認コード|ログインコード)|コード|one[\s-]?time\s*(?:code|password)|\botp\b|\bcode\b)/gi
+  /(验证码|校验码|动态码|安全码|确认码|一次性(?:代码|密码|验证码|口令)|临时(?:代码|密码|验证码|口令)|登录(?:代码|密码|码)|认证代码|verification\s*code|verify\s*code|confirmation\s*code|single[\s-]?use\s*code|security\s*code|login\s*code|sign[\s-]?in\s*code|authentication\s*code|passcode|認証コード|確認コード|セキュリティコード|ログインコード|サインインコード|ワンタイム(?:パスワード|コード)|一時(?:パスワード|コード|認証コード|確認コード|ログインコード)|コード|one[\s-]?time\s*(?:code|password)|\botp\b|\bcode\b)/gi
 
 // 有些服务把说明写成一句话，验证码放在句末：
 // "Please enter the code to verify your account. 264248"
@@ -15,6 +15,10 @@ const VERIFICATION_KEYWORD =
 // enter ... code ... verify/account 结构里放宽窗口，避免营销邮件误判。
 const VERIFICATION_INSTRUCTION =
   /\b(?:enter|input|type|use|submit)\b[^\n]{0,40}?\bcode\b[^\n]{0,80}?\b(?:verify|verification|confirm|account|login|sign[\s-]?in)\b[^\n]{0,40}?\b(\d{4,8})\b/i
+
+// 验证码在关键词前面：「128419 is your Altare confirmation code」。
+const VERIFICATION_CODE_FIRST =
+  /\b(\d{4,8})\b[^\n]{0,48}?\b(?:confirmation|verification|security|login|sign[\s-]?in|authentication|access|one[\s-]?time|validation)\s+code\b/i
 
 // 「promo code」「coupon code」后面的内容是优惠码，不是验证码
 const PROMO_CODE =
@@ -99,6 +103,10 @@ export function extractVerificationCode(subject: string, text: string): string {
       if (!gluedToUrl(line, codeIndex) && !PROMO_CODE.test(line.slice(0, codeIndex))) {
         return instruction[1]
       }
+    }
+    const codeFirst = line.match(VERIFICATION_CODE_FIRST)
+    if (codeFirst && !gluedToUrl(line, codeFirst.index ?? 0)) {
+      return codeFirst[1]
     }
     VERIFICATION_KEYWORD.lastIndex = 0
     let keyword: RegExpExecArray | null

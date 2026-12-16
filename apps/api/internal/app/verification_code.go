@@ -20,14 +20,17 @@ import (
 var japanesePromoCodeSuffix = regexp.MustCompile(`(?:クーポン|プロモ(?:ーション)?|割引|紹介|招待|キャンペーン|ポイント|ギフト|特典|商品|シリアル|郵便|エラー|二次元)\s*コード\s*[:：]?\s*$`)
 
 var (
-	verificationKeywordPattern = regexp.MustCompile(`(?i)(验证码|校验码|动态码|安全码|确认码|一次性(?:代码|密码|验证码|口令)|临时(?:代码|密码|验证码|口令)|登录(?:代码|密码|码)|认证代码|verification\s*code|verify\s*code|single[\s-]?use\s*code|security\s*code|login\s*code|sign[\s-]?in\s*code|authentication\s*code|passcode|認証コード|確認コード|セキュリティコード|ログインコード|サインインコード|ワンタイム(?:パスワード|コード)|一時(?:パスワード|コード|認証コード|確認コード|ログインコード)|コード|one[\s-]?time\s*(?:code|password)|\botp\b)`)
+	verificationKeywordPattern = regexp.MustCompile(`(?i)(验证码|校验码|动态码|安全码|确认码|一次性(?:代码|密码|验证码|口令)|临时(?:代码|密码|验证码|口令)|登录(?:代码|密码|码)|认证代码|verification\s*code|verify\s*code|confirmation\s*code|single[\s-]?use\s*code|security\s*code|login\s*code|sign[\s-]?in\s*code|authentication\s*code|passcode|認証コード|確認コード|セキュリティコード|ログインコード|サインインコード|ワンタイム(?:パスワード|コード)|一時(?:パスワード|コード|認証コード|確認コード|ログインコード)|コード|one[\s-]?time\s*(?:code|password)|\botp\b)`)
 	// 有些服务把说明写成一句话，验证码放在句末：
 	// "Please enter the code to verify your account. 264248"
 	// 通用窗口只有 24 字，够不到句末数字；只在明确的
 	// enter ... code ... verify/account 结构里放宽窗口，避免营销邮件误判。
 	verificationInstructionPattern = regexp.MustCompile(`(?i)\b(?:enter|input|type|use|submit)\b[^\n]{0,40}?\bcode\b[^\n]{0,80}?\b(?:verify|verification|confirm|account|login|sign[\s-]?in)\b[^\n]{0,40}?\b(\d{4,8})\b`)
-	verificationNumericPattern     = regexp.MustCompile(`\b(\d{4,8})\b`)
-	verificationMixedPattern       = regexp.MustCompile(`\b([0-9A-Za-z]{5,8})\b`)
+	// 验证码在关键词前面：「128419 is your Altare confirmation code」。
+	// 只认英文「<码> … confirmation/verification … code」结构，避免把订单号当验证码。
+	verificationCodeFirstPattern = regexp.MustCompile(`(?i)\b(\d{4,8})\b[^\n]{0,48}?\b(?:confirmation|verification|security|login|sign[\s-]?in|authentication|access|one[\s-]?time|validation)\s+code\b`)
+	verificationNumericPattern   = regexp.MustCompile(`\b(\d{4,8})\b`)
+	verificationMixedPattern     = regexp.MustCompile(`\b([0-9A-Za-z]{5,8})\b`)
 	// 独立成行的验证码：Spaceship 这类模板把码单独放一行、与「临时验证码」那句
 	// 隔了上百字符，24 字窗口够不到（实测 e24df7）。
 	verificationStandalonePattern = regexp.MustCompile(`^[0-9A-Za-z]{4,8}$`)
@@ -134,6 +137,11 @@ func extractVerificationCode(subject, text string) string {
 		}
 		for _, loc := range verificationInstructionPattern.FindAllStringSubmatchIndex(line, -1) {
 			// 链接路径里的数字（https://example.com/v/12345678）不是验证码。
+			if !gluedToURL(line, loc[2]) {
+				return line[loc[2]:loc[3]]
+			}
+		}
+		for _, loc := range verificationCodeFirstPattern.FindAllStringSubmatchIndex(line, -1) {
 			if !gluedToURL(line, loc[2]) {
 				return line[loc[2]:loc[3]]
 			}

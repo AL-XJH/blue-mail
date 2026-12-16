@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -1146,6 +1147,14 @@ var telegramAPIClient = func() *http.Client {
 	transport.MaxIdleConnsPerHost = 16
 	transport.IdleConnTimeout = 90 * time.Second
 	transport.TLSHandshakeTimeout = 5 * time.Second
+	// api.telegram.org 同时有 A 和 AAAA 记录。这台机器到 Telegram 的 IPv6 能建 TCP
+	// 连接但 TLS 握手卡死（2026-12-16 实测：IPv4 3/3 成功，IPv6 3/3 超时），Go 一旦
+	// 连上 IPv6 不会再回退 IPv4，表现为「Telegram request failed」、推送和按钮回调
+	// 全部 10 秒超时。明确只走 IPv4。
+	dialer := &net.Dialer{Timeout: 8 * time.Second, KeepAlive: 30 * time.Second}
+	transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		return dialer.DialContext(ctx, "tcp4", addr)
+	}
 	return &http.Client{Timeout: 10 * time.Second, Transport: transport}
 }()
 

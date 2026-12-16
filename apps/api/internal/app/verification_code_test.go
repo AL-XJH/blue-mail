@@ -155,6 +155,24 @@ func TestExtractVerificationCode(t *testing.T) {
 			want:    "",
 		},
 		{
+			name:    "Altare 验证码在关键词前面",
+			subject: "128419 is your Altare confirmation code",
+			text:    "Altare\n\nConfirm linking a phone\n\nHi ALXJH, enter this code in the Altare console to confirm linking a phone. This authorizes a phone to verify your Altare account.\n\n    128419\n    (Expires in 10 minutes)",
+			want:    "128419",
+		},
+		{
+			name:    "confirmation code 关键词后置",
+			subject: "Your confirmation code",
+			text:    "Your confirmation code is 735921.",
+			want:    "735921",
+		},
+		{
+			name:    "order confirmation number 不当验证码",
+			subject: "Order update",
+			text:    "Invoice 20261234 is your order confirmation reference.",
+			want:    "",
+		},
+		{
 			name:    "空内容",
 			subject: "",
 			text:    "",
