@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react"
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import { useMinSpin } from "@/lib/use-min-spin"
 import { ArrowLeft, Inbox, Paperclip, PenLine, RefreshCw, Send, Star } from "lucide-react"
 import { api, type MailMessage, type Mailbox } from "@/lib/api"
@@ -130,6 +130,9 @@ export function MiniAppPage() {
     text: "",
   })
   const [sending, setSending] = useState(false)
+  const mainRef = useRef<HTMLElement | null>(null)
+  const listScrollRef = useRef(0)
+  const prevViewKindRef = useRef<View["kind"]>("list")
 
   useEffect(() => {
     const webApp = window.Telegram?.WebApp
@@ -228,6 +231,24 @@ export function MiniAppPage() {
       }
     }
   }, [])
+
+  // 切视图时别让上一个页面的滚动位置残留：列表滚到底再点「写信」，
+  // 新内容会把 scrollTop 硬夹回来，看起来就是底部边框在抖。从列表离开时
+  // 记住列表位置，返回时还原；其它视图切换一律回到顶部。
+  useLayoutEffect(() => {
+    const el = mainRef.current
+    const previous = prevViewKindRef.current
+    prevViewKindRef.current = view.kind
+    if (!el) return
+    if (previous === "list" && view.kind !== "list") {
+      listScrollRef.current = el.scrollTop
+      el.scrollTop = 0
+    } else if (previous !== "list" && view.kind === "list") {
+      el.scrollTop = listScrollRef.current
+    } else if (previous !== view.kind) {
+      el.scrollTop = 0
+    }
+  }, [view.kind])
 
   useEffect(() => {
     if (!mailboxId) return
@@ -386,7 +407,12 @@ export function MiniAppPage() {
   }
 
   return (
-    <div className="flex h-dvh flex-col overflow-hidden bg-background text-foreground">
+    <div
+      className="flex flex-col overflow-hidden bg-background text-foreground"
+      // Telegram 的键盘/顶栏动画会让 100dvh 上下变化，底栏跟着抖；
+      // 优先用客户端注入的稳定视口高度，老客户端退回 100dvh。
+      style={{ height: "var(--tg-viewport-stable-height, 100dvh)" }}
+    >
       <header className="z-10 shrink-0 border-b border-border/60 bg-background/90 backdrop-blur">
         <div className="flex items-center gap-2.5 px-3 py-2.5">
           {view.kind !== "list" ? (
@@ -489,7 +515,10 @@ export function MiniAppPage() {
         </p>
       ) : null}
 
-      <main className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-3 py-3">
+      <main
+        ref={mainRef}
+        className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-3 py-3 [-ms-overflow-style:none] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+      >
         {view.kind === "list" ? (
           loading ? (
             <div className="overflow-hidden rounded-lg border border-border/60 bg-card shadow-sm">
@@ -702,6 +731,11 @@ export function MiniAppPage() {
                   </SelectContent>
                 </Select>
               </span>
+              {draftMailbox ? (
+                <span className="mt-1 block text-[10px] font-normal text-muted-foreground">
+                  {uiText("从 {0} 发出", [draftMailbox.address])}
+                </span>
+              ) : null}
             </label>
             <label className="block text-[11px] font-medium text-muted-foreground">
               {uiText("收件人")}
@@ -757,11 +791,6 @@ export function MiniAppPage() {
 
       {view.kind === "compose" ? (
         <div className="shrink-0 border-t border-border/60 bg-background/95 px-3 pt-2.5 pb-[calc(0.75rem+env(safe-area-inset-bottom))] backdrop-blur">
-          {draftMailbox ? (
-            <p className="mb-1.5 truncate text-center text-[10px] text-muted-foreground">
-              {uiText("从 {0} 发出", [draftMailbox.address])}
-            </p>
-          ) : null}
           <Button
             type="button"
             className="h-11 w-full gap-1.5 text-[13px] font-medium shadow-sm"
