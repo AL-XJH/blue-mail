@@ -517,7 +517,7 @@ export function MiniAppPage() {
 
       <main
         ref={mainRef}
-        className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-3 py-3 [-ms-overflow-style:none] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+        className="min-h-0 flex-1 overflow-y-scroll overscroll-contain px-3 py-3 [-ms-overflow-style:none] [scrollbar-gutter:stable] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
       >
         {view.kind === "list" ? (
           loading ? (
