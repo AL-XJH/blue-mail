@@ -8,6 +8,10 @@
 #   BLUE_MAIL_ADMIN_EMAIL=admin@example.com \
 #   curl -fsSL https://raw.githubusercontent.com/AL-XJH/blue-mail/main/install.sh | bash
 #
+# 升级已有安装（保留 .env，自动备份 .env/compose，拉新镜像并重启）：
+#   curl -fsSL https://raw.githubusercontent.com/AL-XJH/blue-mail/main/install.sh | bash -s -- upgrade
+#   curl -fsSL https://raw.githubusercontent.com/AL-XJH/blue-mail/main/install.sh | bash -s -- upgrade v1.1.13
+#
 # 默认占用宿主 80 与 443：装完用 http://<本机IP> 访问即可登录。
 # 域名、证书（HTTP-01 或 DNS-01 自动签发）与续期在后台 /admin「域名证书」里配置；
 # 签好证书后同一个 443 端口直接提供 https，邮件服务（Postfix/Dovecot/提交端口）共用同一份证书。
@@ -33,6 +37,27 @@ HTTP_PORT="${BLUE_MAIL_HTTP_PORT:-80}"
 HTTPS_PORT="${BLUE_MAIL_HTTPS_PORT:-443}"
 IMAGE="${BLUE_MAIL_IMAGE:-ghcr.io/al-xjh/blue-mail:${VERSION}}"
 RAW="${BLUE_MAIL_RAW_BASE:-https://raw.githubusercontent.com/${REPO}/${VERSION}}"
+
+# 子命令：默认 install；upgrade 用于升级已有安装，可带目标版本号。
+ACTION="${1:-install}"
+case "$ACTION" in
+upgrade | --upgrade)
+	ACTION="upgrade"
+	shift || true
+	if [ -n "${1:-}" ]; then
+		VERSION="$1"
+		IMAGE="${BLUE_MAIL_IMAGE:-ghcr.io/al-xjh/blue-mail:${VERSION}}"
+		RAW="${BLUE_MAIL_RAW_BASE:-https://raw.githubusercontent.com/${REPO}/${VERSION}}"
+	fi
+	;;
+install | --install)
+	ACTION="install"
+	;;
+*)
+	printf '错误：未知参数 %s（用法：install.sh [upgrade [版本]]）\n' "$ACTION" >&2
+	exit 1
+	;;
+esac
 
 say() { printf '%s\n' "$*"; }
 die() { printf '错误：%s\n' "$*" >&2; exit 1; }
@@ -69,8 +94,6 @@ fi
 $SUDO docker compose version >/dev/null 2>&1 || die "未检测到 Docker Compose v2 插件（docker compose）"
 
 # ---------- 2. 取文件（本地仓库 or 远程 tag） ----------
-step "准备安装目录 ${DIR}"
-
 SELF="${BASH_SOURCE[0]:-}"
 SRC=""
 if [ -n "$SELF" ] && [ -f "$SELF" ]; then
@@ -88,8 +111,20 @@ fetch() { # url dest
 	fi
 }
 
-mkdir -p "$DIR"
-cd "$DIR"
+if [ "$ACTION" = "upgrade" ]; then
+	step "准备升级目录 ${DIR}"
+	[ -f "${DIR}/.env" ] || die "未找到 ${DIR}/.env，无法升级；请先执行全新安装（或设置 BLUE_MAIL_DIR）"
+	cd "$DIR"
+	BACKUP_DIR="${HOME:-/root}/blue-mail-backup-$(date +%Y%m%d-%H%M%S)"
+	mkdir -p "$BACKUP_DIR"
+	cp -a .env docker-compose.yml docker-compose.override.yml "$BACKUP_DIR/" 2>/dev/null || true
+	OLD_IMAGE="$(sed -n 's/^BLUE_MAIL_IMAGE=//p' .env | head -n1)"
+	say "已备份 .env 与 compose 到 ${BACKUP_DIR}"
+else
+	step "准备安装目录 ${DIR}"
+	mkdir -p "$DIR"
+	cd "$DIR"
+fi
 
 if [ -n "$SRC" ]; then
 	cp "${SRC}/docker-compose.yml" ./docker-compose.yml
@@ -249,6 +284,16 @@ if [ -z "$ok" ]; then
 fi
 
 # ---------- 7. 汇总 ----------
+if [ "$ACTION" = "upgrade" ]; then
+	printf '\n升级完成。\n\n'
+	printf '  安装目录    %s\n' "$DIR"
+	printf '  版本        %s → %s\n' "${OLD_IMAGE:-未知}" "$IMAGE"
+	printf '  备份目录    %s\n' "$BACKUP_DIR"
+	printf '  访问地址    %s\n' "$BASE_URL_V"
+	printf '\n回滚：把 %s/.env 里的 BLUE_MAIL_IMAGE 改回 %s，再执行 docker compose up -d\n' "$DIR" "${OLD_IMAGE:-旧镜像}"
+	exit 0
+fi
+
 cat <<EOF
 
 安装完成。

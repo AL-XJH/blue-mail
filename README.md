@@ -76,6 +76,18 @@ curl -fsSL https://raw.githubusercontent.com/AL-XJH/blue-mail/main/install.sh | 
 
 可选变量：`BLUE_MAIL_DIR`（安装目录）、`BLUE_MAIL_VERSION`（默认脚本内置版本）、`BLUE_MAIL_HTTP_PORT`（默认 80）、`BLUE_MAIL_HTTPS_PORT`（默认 443）、`BLUE_MAIL_PUBLIC_HOSTNAME`（可选，配好域名后填写）。宿主 80/443 被别的服务占用时改这两个端口，脚本会生成 override 覆盖端口映射。
 
+## 升级
+
+重复跑安装脚本就是升级：保留 `.env`，自动把 `.env`、`docker-compose*.yml` 备份到 `~/blue-mail-backup-<时间>`，下载目标版本的 compose，拉新镜像并重建容器，最后等 `/readyz` 通过。直接带 `upgrade` 子命令即可，版本号不填则用脚本内置的最新版本：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/AL-XJH/blue-mail/main/install.sh | bash -s -- upgrade
+# 指定版本
+curl -fsSL https://raw.githubusercontent.com/AL-XJH/blue-mail/main/install.sh | bash -s -- upgrade v1.1.13
+```
+
+也可以手动改 `.env` 里的 `BLUE_MAIL_IMAGE=ghcr.io/al-xjh/blue-mail:<版本>` 后执行 `docker compose pull && docker compose up -d`。回滚就是把 `BLUE_MAIL_IMAGE` 改回旧版本再 `up -d`。
+
 ## 手动部署（Docker Compose）
 
 ```bash
