@@ -13,7 +13,7 @@
 # 签好证书后同一个 443 端口直接提供 https，邮件服务（Postfix/Dovecot/提交端口）共用同一份证书。
 #
 # 主要环境变量：
-#   BLUE_MAIL_VERSION        镜像版本（默认 v1.1.6），决定拉取 COMPOSE/ENV 与镜像 tag
+#   BLUE_MAIL_VERSION        镜像版本（默认用脚本内置版本），决定拉取 COMPOSE/ENV 与镜像 tag
 #   BLUE_MAIL_DIR            安装目录（默认 /opt/blue-mail）
 #   BLUE_MAIL_HOSTNAME       邮件域名（可选，如 mail.example.com；不填则之后在后台配置）
 #   BLUE_MAIL_PUBLIC_BASE_URL 访问地址（默认 http://<本机IP>，端口非 80 时自动带上）
@@ -27,7 +27,7 @@ set -euo pipefail
 umask 077
 
 REPO="AL-XJH/blue-mail"
-VERSION="${BLUE_MAIL_VERSION:-v1.1.11}"
+VERSION="${BLUE_MAIL_VERSION:-v1.1.12}"
 DIR="${BLUE_MAIL_DIR:-/opt/blue-mail}"
 HTTP_PORT="${BLUE_MAIL_HTTP_PORT:-80}"
 HTTPS_PORT="${BLUE_MAIL_HTTPS_PORT:-443}"
@@ -103,22 +103,12 @@ else
 fi
 
 # ---------- 3. 收集参数 ----------
-ask() { # VARNAME "提示" "默认值"
-	local __name="$1" __prompt="$2" __def="${3:-}" __ans=""
-	if [ -n "${!__name:-}" ]; then return 0; fi
-	if [ -r /dev/tty ]; then
-		if [ -n "$__def" ]; then
-			printf '%s [%s]: ' "$__prompt" "$__def"
-		else
-			printf '%s: ' "$__prompt"
-		fi
-		read -r __ans < /dev/tty || true
-	fi
-	[ -z "$__ans" ] && __ans="$__def"
-	printf -v "$__name" '%s' "$__ans"
-}
-
+# 非交互一键安装：访问地址和初始管理员邮箱都用默认值，只接受环境变量覆盖。
+# 访问地址默认取本机 IP；域名、证书之后在后台「域名证书」里配置即可，不阻塞安装。
 LOCAL_IP="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{print $7; exit}' || true)"
+if [ -z "$LOCAL_IP" ]; then
+	LOCAL_IP="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
+fi
 if [ "$HTTP_PORT" = "80" ]; then
 	DEFAULT_BASE_URL="http://${LOCAL_IP:-127.0.0.1}"
 else
@@ -145,12 +135,8 @@ if [ -n "$HOSTNAME_V" ] && printf '%s' "$HOSTNAME_V" | grep -Eq '^[0-9.]+$|:'; t
 	say "提示：BLUE_MAIL_HOSTNAME=${HOSTNAME_V} 不是域名，本次忽略。外部收信需要域名，请在后台「域名证书」配置。"
 	HOSTNAME_V=""
 fi
-if [ -z "$BASE_URL_V" ]; then
-	ask BASE_URL_V "Webmail 访问地址（须与浏览器地址完全一致）" "$DEFAULT_BASE_URL"
-fi
-if [ -z "$ADMIN_EMAIL_V" ]; then
-	ask ADMIN_EMAIL_V "初始管理员邮箱" "admin@blue-mail.local"
-fi
+[ -n "$BASE_URL_V" ] || BASE_URL_V="$DEFAULT_BASE_URL"
+[ -n "$ADMIN_EMAIL_V" ] || ADMIN_EMAIL_V="admin@blue-mail.local"
 [ -n "$ADMIN_EMAIL_V" ] || die "必须提供 BLUE_MAIL_ADMIN_EMAIL"
 if [ -z "$ADMIN_PW_V" ]; then
 	ADMIN_PW_V="Blue$(openssl rand -hex 6 2>/dev/null || tr -dc a-f0-9 </dev/urandom | head -c 12)mail9"

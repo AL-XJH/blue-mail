@@ -74,7 +74,7 @@ curl -fsSL https://raw.githubusercontent.com/AL-XJH/blue-mail/main/install.sh | 
   bash
 ```
 
-可选变量：`BLUE_MAIL_DIR`（安装目录）、`BLUE_MAIL_VERSION`（默认 v1.0.1）、`BLUE_MAIL_HTTP_PORT`（默认 80）、`BLUE_MAIL_HTTPS_PORT`（默认 443）、`BLUE_MAIL_PUBLIC_HOSTNAME`（可选，配好域名后填写）。宿主 80/443 被别的服务占用时改这两个端口，脚本会生成 override 覆盖端口映射。
+可选变量：`BLUE_MAIL_DIR`（安装目录）、`BLUE_MAIL_VERSION`（默认脚本内置版本）、`BLUE_MAIL_HTTP_PORT`（默认 80）、`BLUE_MAIL_HTTPS_PORT`（默认 443）、`BLUE_MAIL_PUBLIC_HOSTNAME`（可选，配好域名后填写）。宿主 80/443 被别的服务占用时改这两个端口，脚本会生成 override 覆盖端口映射。
 
 ## 手动部署（Docker Compose）
 
