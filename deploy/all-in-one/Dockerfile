@@ -47,7 +47,8 @@ ENV DEBIAN_FRONTEND=noninteractive
 # Rspamd 从官方仓库装；trixie 套件里是当前 4.x。
 ARG RSPAMD_REPO=https://rspamd.com/apt-stable
 # 单容器模式把 Redis 也塞进同一个镜像，省掉一个 sidecar 容器。
-ARG REDIS_REPO=https://packages.redis.io/deb
+# Redis 直接用 Debian 官方源，不引第三方 apt 仓库（packages.redis.io 的
+# GPG 公钥地址已多次 403，构建会挂在拉 key 这一步）。
 ARG NGINX_REPO=https://nginx.org/packages/mainline/debian
 ARG DOVECOT_REPO=https://repo.dovecot.org/ce-2.4-latest/debian/trixie
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
@@ -58,8 +59,6 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
   mkdir -p /etc/apt/keyrings && \
   curl -fsSL "$RSPAMD_REPO/gpg.key" | gpg --dearmor > /etc/apt/keyrings/rspamd.gpg && \
   echo "deb [signed-by=/etc/apt/keyrings/rspamd.gpg] $RSPAMD_REPO/ trixie main" > /etc/apt/sources.list.d/rspamd.list && \
-  curl -fsSL "https://packages.redis.io/gpg" | gpg --dearmor > /etc/apt/keyrings/redis.gpg && \
-  echo "deb [signed-by=/etc/apt/keyrings/redis.gpg] $REDIS_REPO trixie main" > /etc/apt/sources.list.d/redis.list && \
   curl -fsSL "https://nginx.org/keys/nginx_signing.key" | gpg --dearmor > /etc/apt/keyrings/nginx.gpg && \
   echo "deb [signed-by=/etc/apt/keyrings/nginx.gpg] $NGINX_REPO trixie nginx" > /etc/apt/sources.list.d/nginx.list && \
   curl -fsSL "https://repo.dovecot.org/DOVECOT-REPO-GPG-2.4" | gpg --dearmor > /etc/apt/keyrings/dovecot.gpg && \
