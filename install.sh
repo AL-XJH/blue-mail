@@ -27,7 +27,7 @@ set -euo pipefail
 umask 077
 
 REPO="AL-XJH/blue-mail"
-VERSION="${BLUE_MAIL_VERSION:-v1.1.12}"
+VERSION="${BLUE_MAIL_VERSION:-v1.1.13}"
 DIR="${BLUE_MAIL_DIR:-/opt/blue-mail}"
 HTTP_PORT="${BLUE_MAIL_HTTP_PORT:-80}"
 HTTPS_PORT="${BLUE_MAIL_HTTPS_PORT:-443}"
@@ -103,8 +103,23 @@ else
 fi
 
 # ---------- 3. 收集参数 ----------
-# 非交互一键安装：访问地址和初始管理员邮箱都用默认值，只接受环境变量覆盖。
-# 访问地址默认取本机 IP；域名、证书之后在后台「域名证书」里配置即可，不阻塞安装。
+# 访问地址默认取本机 IP，不阻塞安装；域名、证书之后在后台「域名证书」里配置。
+# 管理员邮箱保留交互输入（有默认值，回车即用），也可用环境变量 BLUE_MAIL_ADMIN_EMAIL 覆盖。
+ask() { # VARNAME "提示" "默认值"
+	local __name="$1" __prompt="$2" __def="${3:-}" __ans=""
+	if [ -n "${!__name:-}" ]; then return 0; fi
+	if [ -r /dev/tty ]; then
+		if [ -n "$__def" ]; then
+			printf '%s [%s]: ' "$__prompt" "$__def"
+		else
+			printf '%s: ' "$__prompt"
+		fi
+		read -r __ans < /dev/tty || true
+	fi
+	[ -z "$__ans" ] && __ans="$__def"
+	printf -v "$__name" '%s' "$__ans"
+}
+
 LOCAL_IP="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{print $7; exit}' || true)"
 if [ -z "$LOCAL_IP" ]; then
 	LOCAL_IP="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
@@ -136,7 +151,9 @@ if [ -n "$HOSTNAME_V" ] && printf '%s' "$HOSTNAME_V" | grep -Eq '^[0-9.]+$|:'; t
 	HOSTNAME_V=""
 fi
 [ -n "$BASE_URL_V" ] || BASE_URL_V="$DEFAULT_BASE_URL"
-[ -n "$ADMIN_EMAIL_V" ] || ADMIN_EMAIL_V="admin@blue-mail.local"
+if [ -z "$ADMIN_EMAIL_V" ]; then
+	ask ADMIN_EMAIL_V "初始管理员邮箱" "admin@blue-mail.local"
+fi
 [ -n "$ADMIN_EMAIL_V" ] || die "必须提供 BLUE_MAIL_ADMIN_EMAIL"
 if [ -z "$ADMIN_PW_V" ]; then
 	ADMIN_PW_V="Blue$(openssl rand -hex 6 2>/dev/null || tr -dc a-f0-9 </dev/urandom | head -c 12)mail9"
