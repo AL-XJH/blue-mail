@@ -52,7 +52,9 @@ ARG RSPAMD_REPO=https://rspamd.com/apt-stable
 # 升级后 Redis 直接起不来。官方仓库的 GPG key 对象目前 403，改从
 # keys.openpgp.org 按同一指纹（7D18B311…C45B649）取，仓库本身不变。
 ARG REDIS_REPO=https://packages.redis.io/deb
-ARG REDIS_GPG_URL=https://keys.openpgp.org/vks/v1/by-fingerprint/7D18B3118601AE8E7164060C1DAFBC586C45B649
+# keys.openpgp.org 会剥掉自签名绑定，sqv 校验报 "key is not bound"，改用
+# keyserver.ubuntu.com 的同一指纹完整公钥。
+ARG REDIS_GPG_URL=https://keyserver.ubuntu.com/pks/lookup?op=get&search=0x7D18B3118601AE8E7164060C1DAFBC586C45B649
 ARG NGINX_REPO=https://nginx.org/packages/mainline/debian
 ARG DOVECOT_REPO=https://repo.dovecot.org/ce-2.4-latest/debian/trixie
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
