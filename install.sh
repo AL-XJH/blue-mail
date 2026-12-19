@@ -225,10 +225,17 @@ case "$BASE_URL_V" in
 esac
 
 gen_secret() { openssl rand -hex 32 2>/dev/null || tr -dc a-f0-9 </dev/urandom | head -c 64; }
-for k in BLUE_MAIL_NOTIFICATION_SECRET_KEY BLUE_MAIL_BACKUP_SECRET_KEY BLUE_MAIL_EXTERNAL_IMAP_SECRET_KEY \
+gen_base64_secret() {
+	openssl rand -base64 32 2>/dev/null | tr -d '\n' ||
+		head -c 32 /dev/urandom | base64 | tr -d '\n'
+}
+for k in BLUE_MAIL_NOTIFICATION_SECRET_KEY BLUE_MAIL_EXTERNAL_IMAP_SECRET_KEY \
 	BLUE_MAIL_AUTH_POLICY_SECRET BLUE_MAIL_DELIVERY_WEBHOOK_SECRET BLUE_MAIL_STATUS_WEBHOOK_SECRET; do
 	if is_empty "$k"; then set_env "$k" "$(gen_secret)"; fi
 done
+# 备份功能的主密钥必须能 base64 解出 32 字节（后端按 base64 严格解码），
+# 不能和上面那些 hex 密钥混用生成方式。
+if is_empty BLUE_MAIL_BACKUP_SECRET_KEY; then set_env BLUE_MAIL_BACKUP_SECRET_KEY "$(gen_base64_secret)"; fi
 chmod 600 .env
 
 # ---------- 5. 端口 ----------
@@ -236,12 +243,23 @@ chmod 600 .env
 # 写一份 override 用 !override 覆盖整个 ports 列表，避免 compose 的「追加」语义把
 # 两个映射都留下来。
 OVERRIDE=./docker-compose.override.yml
+override_is_generated() {
+	[ -f "$1" ] && head -n 5 "$1" | grep -q '由 install.sh 生成'
+}
 if [ "$HTTP_PORT" = "80" ] && [ "$HTTPS_PORT" = "443" ]; then
 	if [ -f "$OVERRIDE" ]; then
-		mv "$OVERRIDE" "${OVERRIDE}.bak-$(date +%Y%m%d%H%M%S)"
-		say "已把旧的 docker-compose.override.yml 改名为 .bak-*（端口回到默认 80/443）。"
+		if override_is_generated "$OVERRIDE"; then
+			mv "$OVERRIDE" "${OVERRIDE}.bak-$(date +%Y%m%d%H%M%S)"
+			say "已把旧的 docker-compose.override.yml 改名为 .bak-*（端口回到默认 80/443）。"
+		else
+			# 用户自己写的 override 可能挂了备份目录、IPv6 网络等，不能当端口文件删掉。
+			say "检测到自定义 docker-compose.override.yml（非本脚本生成），保留不动。"
+		fi
 	fi
 else
+	if [ -f "$OVERRIDE" ] && ! override_is_generated "$OVERRIDE"; then
+		die "检测到自定义 docker-compose.override.yml，无法自动写入端口映射；请先手动合并端口设置或删除旧的 override。"
+	fi
 	cat >"$OVERRIDE" <<EOF
 # 由 install.sh 生成：宿主端口 ${HTTP_PORT}/${HTTPS_PORT}（默认 80/443 被占用时）。
 # 需要回到默认端口就删掉这个文件再 docker compose up -d。
