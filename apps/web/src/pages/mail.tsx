@@ -641,12 +641,25 @@ export function MailPage() {
   const selectedMailboxOwned =
     allMailboxesView || (!!selectedMailbox && selectedMailbox.access !== "read")
   const hasConcreteMailbox = !!selectedMailbox
+  const sendableMailboxes = React.useMemo(
+    () => (mailboxList.data?.items || []).filter((item) => item.access !== "read"),
+    [mailboxList.data?.items]
+  )
   const canDownloadAttachments =
     hasAttachmentPermission &&
     (selectedMailboxOwned || selectedMailbox?.shareAllowsAttachments !== false)
   const canSendSelectedMailbox = canSendMail && hasConcreteMailbox && selectedMailboxOwned
-  const canManageSelectedDrafts = canManageDrafts && hasConcreteMailbox && selectedMailboxOwned
-  const canScheduleSelectedMailbox = canScheduleMail && hasConcreteMailbox && selectedMailboxOwned
+  // 「全部邮件」下也能写邮件：发件邮箱在编辑器里从自有邮箱下拉选择。
+  const canComposeMail =
+    canSendSelectedMailbox || (canSendMail && allMailboxesView && sendableMailboxes.length > 0)
+  const canManageSelectedDrafts =
+    canManageDrafts &&
+    selectedMailboxOwned &&
+    (hasConcreteMailbox || (allMailboxesView && sendableMailboxes.length > 0))
+  const canScheduleSelectedMailbox =
+    canScheduleMail &&
+    selectedMailboxOwned &&
+    (hasConcreteMailbox || (allMailboxesView && sendableMailboxes.length > 0))
   const canOrganizeSelectedMailbox = canOrganizeMail && selectedMailboxOwned
   // 「全部邮件」里的文件夹是聚合出来的虚拟条目，改名/删除/拖拽排序必须回到具体邮箱再做。
   const canEditFolders = canOrganizeSelectedMailbox && !allMailboxesView
@@ -2401,7 +2414,7 @@ export function MailPage() {
   function openCompose(draft?: ComposeDraft, intent = ++composeOpenIntentRef.current) {
     if (intent !== composeOpenIntentRef.current) return
     if (draft?.isDraft && !canManageSelectedDrafts) return
-    if (!draft?.isDraft && !canSendSelectedMailbox) return
+    if (!draft?.isDraft && !canComposeMail) return
     composeGenerationRef.current += 1
     setComposeDraft(draft || { key: `new-${Date.now()}` })
     setComposeOpen(true)
@@ -3478,12 +3491,12 @@ export function MailPage() {
             </Button>
           )}
         </div>
-        {canSendSelectedMailbox && (
+        {canComposeMail && (
           <Button
             className={cn("mt-2 h-10 w-full rounded-lg text-sm", sidebarCollapsed && "px-0")}
             size={sidebarCollapsed ? "icon" : "default"}
             onClick={() => openCompose()}
-            disabled={!selectedMailbox}
+            disabled={!selectedMailbox && !allMailboxesView}
           >
             <PencilLine className="h-4 w-4" />
             {!sidebarCollapsed && <span>{uiText("写邮件")}</span>}
@@ -4585,10 +4598,11 @@ export function MailPage() {
           <ComposeDialog
             key={composeDraft?.key}
             mailbox={selectedMailbox}
+            mailboxes={sendableMailboxes}
             open={composeOpen}
             draft={composeDraft}
             limits={user?.limits}
-            canSend={canSendSelectedMailbox}
+            canSend={canComposeMail}
             canManageDrafts={canManageSelectedDrafts}
             canSchedule={canScheduleSelectedMailbox}
             canManageSignatures={canManageSignatures && selectedMailboxOwned}

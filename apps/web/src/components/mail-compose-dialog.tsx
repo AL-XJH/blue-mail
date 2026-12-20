@@ -191,6 +191,7 @@ function composeMessageBody(body: ComposerValue, quotedText: string, quotedHtml:
 
 export function ComposeDialog({
   mailbox,
+  mailboxes,
   open,
   draft,
   limits,
@@ -202,6 +203,8 @@ export function ComposeDialog({
   onSent,
 }: {
   mailbox?: Mailbox
+  // 可在「发件邮箱」下拉里选择的邮箱（只应传可发送的自有邮箱）。
+  mailboxes?: Mailbox[]
   open: boolean
   draft?: ComposeDraft
   limits?: PermissionLimits
@@ -212,6 +215,15 @@ export function ComposeDialog({
   onOpenChange: (v: boolean) => void
   onSent: () => void
 }) {
+  const composeMailboxes = React.useMemo(() => {
+    if (mailboxes && mailboxes.length > 0) return mailboxes
+    return mailbox ? [mailbox] : []
+  }, [mailboxes, mailbox])
+  const [selectedMailboxId, setSelectedMailboxId] = React.useState(
+    draft?.mailboxId || mailbox?.id || composeMailboxes[0]?.id || ""
+  )
+  const selectedMailbox = composeMailboxes.find((item) => item.id === selectedMailboxId) || mailbox
+  const senderLocked = Boolean(draft?.id)
   useUiLanguage()
 
   const { toast } = useToast()
@@ -275,9 +287,9 @@ export function ComposeDialog({
   const [showBcc, setShowBcc] = React.useState(Boolean(draft?.bcc))
   const [sendSeparately, setSendSeparately] = React.useState(false)
   const defaultSignature = useQuery({
-    queryKey: ["signature", "default", mailbox?.id],
-    queryFn: () => api.defaultSignature(mailbox?.id),
-    enabled: open && !!mailbox?.id && canManageSignatures,
+    queryKey: ["signature", "default", selectedMailbox?.id],
+    queryFn: () => api.defaultSignature(selectedMailbox?.id),
+    enabled: open && !!selectedMailbox?.id && canManageSignatures,
   })
   // 服务端上限随部署配置变化；公开设置取不到或尚未加载时回退到默认值。
   const publicSettings = useQuery({
@@ -306,7 +318,7 @@ export function ComposeDialog({
   const [body, setBody] = React.useState<ComposerValue>(() =>
     draft?.html ? htmlComposerValue(draftSplit.html) : plainTextComposerValue(composerText)
   )
-  const activeMailboxId = draft?.mailboxId || mailbox?.id || ""
+  const activeMailboxId = selectedMailboxId || draft?.mailboxId || mailbox?.id || ""
   const maxAttachmentBytes = attachmentLimitBytes(limits)
   const maxAttachmentText = maxAttachmentBytes > 0 ? formatBytes(maxAttachmentBytes) : "不限"
   const draftClientTokenRef = React.useRef(newDraftClientToken())
@@ -711,6 +723,7 @@ export function ComposeDialog({
     lastSavedPayloadRef.current = null
     userEditedRef.current = false
     setDraftId(draft?.id || "")
+    setSelectedMailboxId(draft?.mailboxId || mailbox?.id || composeMailboxes[0]?.id || "")
     setToValue(draft?.to || "")
     setCcValue(draft?.cc || "")
     setBccValue(draft?.bcc || "")
@@ -961,7 +974,7 @@ export function ComposeDialog({
 
   async function prepareSend() {
     if (!canSend) return
-    if (!mailbox) return
+    if (!selectedMailbox) return
     // To 不再是 HTML required：只填抄送/密送也是合法邮件（后端与定时发送都支持）。
     // 改为业务校验，至少有一个收件人。
     if (!hasAnyRecipient()) {
@@ -983,10 +996,10 @@ export function ComposeDialog({
   }
 
   async function prepareSendPrepared() {
-    if (!mailbox) return
+    if (!selectedMailbox) return
     const attachments = await Promise.all(files.map(fileToAttachment))
     // 收件人、主题、正文与幂等键统一取自 composePayload，避免与草稿保存路径漂移。
-    const payload: SendPayload = { ...composePayload, mailboxId: mailbox.id, attachments }
+    const payload: SendPayload = { ...composePayload, mailboxId: selectedMailbox.id, attachments }
     const payloads = separateRecipientPayloads(payload, sendSeparately, draftClientTokenRef.current)
     confirmOrRun({
       title: uiText("确认发送这封邮件？"),
@@ -1001,9 +1014,22 @@ export function ComposeDialog({
     })
   }
 
+  function changeSenderMailbox(nextId: string) {
+    if (!nextId || nextId === selectedMailboxId) return
+    setSelectedMailboxId(nextId)
+    // 已经自动保存成草稿后换发件人：在旧邮箱留下旧草稿，本窗口按新邮箱另存，
+    // 不能继续用旧草稿 ID 去更新另一个邮箱里的记录。
+    if (draftIdRef.current) {
+      draftIdRef.current = ""
+      setDraftId("")
+      draftBaseModSeqRef.current = undefined
+      draftConflictRef.current = false
+      latestDraftRef.current = null
+    }
+  }
   async function submit(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault()
-    if (!mailbox) {
+    if (!selectedMailbox) {
       toast({ title: uiText("请选择发件邮箱") })
       return
     }
@@ -1011,7 +1037,7 @@ export function ComposeDialog({
   }
   async function scheduleAt(sendAt: string) {
     if (!canSchedule) return
-    if (!mailbox) {
+    if (!selectedMailbox) {
       toast({ title: uiText("请选择发件邮箱") })
       return
     }
@@ -1033,10 +1059,10 @@ export function ComposeDialog({
   }
 
   async function scheduleAtPrepared(sendAt: string) {
-    if (!mailbox) return
+    if (!selectedMailbox) return
     const attachments = await Promise.all(files.map(fileToAttachment))
     // 收件人、主题、正文与幂等键统一取自 composePayload，避免与草稿保存路径漂移。
-    const payload: SendPayload = { ...composePayload, mailboxId: mailbox.id, attachments }
+    const payload: SendPayload = { ...composePayload, mailboxId: selectedMailbox.id, attachments }
     // 分别发送 + 定时：每个收件人排一条，整批共享 batchId；draftId 只挂第一
     // 条（第一条发送后会移走草稿），其余排期靠 batchId 与草稿关联。
     const payloads = scheduledRecipientPayloads(
@@ -1125,11 +1151,29 @@ export function ComposeDialog({
           </DialogHeader>
           <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto">
             <ComposeField label={uiText("发件邮箱")}>
-              <Input
-                value={mailbox?.address || uiText("未选择")}
-                readOnly
-                className="h-9 min-w-0 flex-none rounded-md border border-border/50 bg-muted/70 px-2 shadow-none focus-visible:ring-1 focus-visible:ring-brand/20 sm:flex-1"
-              />
+              {composeMailboxes.length > 1 && !senderLocked ? (
+                <Select value={selectedMailboxId} onValueChange={changeSenderMailbox}>
+                  <SelectTrigger
+                    className="h-9 min-w-0 flex-none rounded-md border border-border/50 bg-muted/70 px-2 shadow-none focus-visible:ring-1 focus-visible:ring-brand/20 sm:flex-1"
+                    aria-label={uiText("发件邮箱")}
+                  >
+                    <SelectValue placeholder={uiText("选择发件邮箱")} />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {composeMailboxes.map((item) => (
+                      <SelectItem key={item.id} value={item.id}>
+                        {item.address}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              ) : (
+                <Input
+                  value={selectedMailbox?.address || uiText("未选择")}
+                  readOnly
+                  className="h-9 min-w-0 flex-none rounded-md border border-border/50 bg-muted/70 px-2 shadow-none focus-visible:ring-1 focus-visible:ring-brand/20 sm:flex-1"
+                />
+              )}
             </ComposeField>
             <ComposeField
               label={uiText("收件人")}
@@ -1271,7 +1315,7 @@ export function ComposeDialog({
                 type="button"
                 variant="outline"
                 className="min-h-10 px-3"
-                disabled={send.isPending || scheduleSend.isPending || !mailbox}
+                disabled={send.isPending || scheduleSend.isPending || !selectedMailbox}
                 onClick={() => setScheduleDialogOpen(true)}
               >
                 <Calendar className="h-4 w-4" />
@@ -1281,7 +1325,7 @@ export function ComposeDialog({
             {canSend && (
               <Button
                 className="min-h-10 px-4"
-                disabled={send.isPending || scheduleSend.isPending || !mailbox}
+                disabled={send.isPending || scheduleSend.isPending || !selectedMailbox}
               >
                 <Send className="h-4 w-4" />
                 {send.isPending ? uiText("发送中...") : uiText("发送")}
