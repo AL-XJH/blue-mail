@@ -734,11 +734,11 @@ func (a *App) verifyLinuxDoReauthentication(ctx context.Context, userID, passwor
 		}
 		return fmt.Errorf("verify password: %w", err)
 	}
-	plainSecret, err := a.decryptTOTPSecret(secret)
-	if err != nil {
-		return err
-	}
 	if intBool(enabled) {
+		plainSecret, err := a.decryptTOTPSecret(secret)
+		if err != nil {
+			return err
+		}
 		ok, err := a.consumeTOTP(stateCtx, userID, plainSecret, code)
 		if err != nil {
 			return fmt.Errorf("verify two-factor code: %w", err)

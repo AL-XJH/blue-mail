@@ -296,6 +296,12 @@ func (a *App) loadUserAuthByID(ctx context.Context, id string) (*User, string, e
 	}
 	plainSecret, err := a.decryptTOTPSecret(stored)
 	if err != nil {
+		if !u.TwoFactorEnabled {
+			// 2FA 已关闭但库里还留着旧密钥加密的废弃 seed（换过通知密钥后很常见）：
+			// 它已经不会参与任何校验，不能因此把再认证/签发 token 这类无关流程打成 500。
+			// 2FA 开启时仍然必须失败封闭，绝不把密文当 seed。
+			return u, "", nil
+		}
 		return nil, "", err
 	}
 	return u, plainSecret, nil

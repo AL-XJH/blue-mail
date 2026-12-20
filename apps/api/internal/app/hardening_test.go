@@ -626,6 +626,34 @@ func TestTOTPSecretIsEncryptedAtRestWhenKeyConfigured(t *testing.T) {
 	}
 }
 
+// 2FA 已关闭时库里可能残留换过密钥的废弃密文 seed，不能阻止再认证或 API Token 签发；
+// 但 2FA 开启时同样的解密失败仍必须失败封闭。
+func TestDisabledTwoFactorIgnoresStaleEncryptedSecret(t *testing.T) {
+	a := newTestApp(t)
+	a.updateConfig(func(cfg *Config) { cfg.NotificationSecretKey = "new-totp-root-key" })
+	var userID string
+	if err := a.db.QueryRow(`SELECT id FROM users WHERE email=?`, "admin@blue-mail.local").Scan(&userID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.db.Exec(`UPDATE users SET two_factor_enabled=0, two_factor_secret=? WHERE id=?`, "enc:v1:bm90LWEtcmVhbC1zZWNyZXQ=", userID); err != nil {
+		t.Fatal(err)
+	}
+	loaded, secret, err := a.loadUserAuthByID(t.Context(), userID)
+	if err != nil {
+		t.Fatalf("disabled 2FA with stale ciphertext must load: %v", err)
+	}
+	if loaded.TwoFactorEnabled || secret != "" {
+		t.Fatalf("loaded=%+v secret=%q", loaded, secret)
+	}
+	// 同一份密文在开启 2FA 后必须仍然报错（失败封闭）。
+	if _, err := a.db.Exec(`UPDATE users SET two_factor_enabled=1 WHERE id=?`, userID); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := a.loadUserAuthByID(t.Context(), userID); err == nil {
+		t.Fatal("enabled 2FA with undecryptable secret must fail closed")
+	}
+}
+
 // TestTOTPPlaintextSecretsKeepWorking guards the compatibility half of the change:
 // seeds written before encryption existed carry no marker and must still verify.
 func TestTOTPPlaintextSecretsKeepWorking(t *testing.T) {
