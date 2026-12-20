@@ -626,6 +626,30 @@ func (a *App) handleMailMessages(w http.ResponseWriter, r *http.Request) {
 	a.respondMailMessageList(w, r, access, `m.mailbox_id=? AND m.folder_id=?`, []any{mb.ID, folderID})
 }
 
+// handleAllMailMessages 把当前用户名下所有 active 邮箱的同一文件夹合并成一个列表。
+// 只聚合自有邮箱（不含共享只读邮箱）：该视图里仍允许打开/星标/删除，
+// 合并只读共享箱会带来一半动作不可用的混合权限。
+func (a *App) handleAllMailMessages(w http.ResponseWriter, r *http.Request) {
+	user := currentUser(r)
+	if user == nil {
+		respondError(w, http.StatusUnauthorized, "需要登录后才能操作")
+		return
+	}
+	folder := r.URL.Query().Get("folder")
+	if folder == "" {
+		folder = "Inbox"
+	}
+	if normalized, err := normalizeFolderNameForUser(folder); err != nil {
+		badRequest(w, err)
+		return
+	} else {
+		folder = normalized
+	}
+	where := `m.mailbox_id IN (SELECT mb.id FROM mailboxes mb JOIN domains d ON d.id=mb.domain_id WHERE mb.user_id=? AND mb.status='active' AND d.status='active')` +
+		` AND m.folder_id IN (SELECT f2.id FROM folders f2 JOIN mailboxes mb2 ON mb2.id=f2.mailbox_id JOIN domains d2 ON d2.id=mb2.domain_id WHERE mb2.user_id=? AND mb2.status='active' AND d2.status='active' AND lower(f2.name)=lower(?))`
+	a.respondMailMessageListInternal(w, r, nil, where, []any{user.ID, user.ID, folder}, false, "")
+}
+
 func (a *App) handleMailThreads(w http.ResponseWriter, r *http.Request) {
 	access, err := a.mailboxReadAccessForRequest(r)
 	if err != nil {

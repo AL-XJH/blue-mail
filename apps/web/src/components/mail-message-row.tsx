@@ -236,6 +236,14 @@ export function CompactMessageRow({
             <span className={cn("truncate", message.isRead ? "font-normal" : "font-semibold")}>
               {message.subject}
             </span>
+            {message.mailboxAddress && (
+              <span
+                className="shrink-0 max-w-[110px] truncate rounded bg-muted px-1 py-px text-[10px] text-muted-foreground"
+                title={message.mailboxAddress}
+              >
+                {message.mailboxAddress}
+              </span>
+            )}
             <VerificationCodeChip code={verificationCode} />
             {(message.threadCount || 0) > 1 && (
               <Badge
@@ -433,6 +441,14 @@ export function MessageRow({
               </span>
               {message.hasAttachments && (
                 <Paperclip className="h-3 w-3 shrink-0 text-muted-foreground" />
+              )}
+              {message.mailboxAddress && (
+                <span
+                  className="max-w-[120px] shrink-0 truncate rounded bg-muted px-1 py-px text-[10px] text-muted-foreground"
+                  title={message.mailboxAddress}
+                >
+                  {message.mailboxAddress}
+                </span>
               )}
             </div>
             <div className="flex h-5 flex-shrink-0 items-center justify-end gap-0.5">

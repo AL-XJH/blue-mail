@@ -215,6 +215,8 @@ const folderLabels: Record<string, string> = {
 
 type MailFilter = "all" | "unread" | "starred" | "attachments"
 type MailView = "folder" | "starred" | "label" | "scheduled" | "sendQueue" | "external"
+// 邮箱切换器里的「全部邮件」虚拟选项：聚合当前用户名下所有自有邮箱的收件箱。
+const ALL_MAILBOXES_ID = "__all_mailboxes__"
 type MailListResponse = { items?: MailMessage[]; nextCursor?: string; totalCount?: number }
 type MailPageSize = 20 | 30 | 50
 type PendingConfirm = {
@@ -629,18 +631,22 @@ export function MailPage() {
   // 处理过，筛选维度当时漏了。unread 筛选与整文件夹操作同义，保持可用。
   const readAllFilterBlocked =
     mailView === "folder" && (mailFilter === "starred" || mailFilter === "attachments")
+  const allMailboxesView = selectedMailboxId === ALL_MAILBOXES_ID
   const selectedMailbox = React.useMemo(() => {
+    if (allMailboxesView) return undefined
     const items = mailboxList.data?.items || []
     return items.find((item) => item.id === selectedMailboxId) || items[0]
-  }, [mailboxList.data?.items, selectedMailboxId])
+  }, [mailboxList.data?.items, selectedMailboxId, allMailboxesView])
   const activeMailboxId = selectedMailbox?.id || ""
-  const selectedMailboxOwned = selectedMailbox?.access !== "read"
+  const selectedMailboxOwned =
+    allMailboxesView || (!!selectedMailbox && selectedMailbox.access !== "read")
+  const hasConcreteMailbox = !!selectedMailbox
   const canDownloadAttachments =
     hasAttachmentPermission &&
     (selectedMailboxOwned || selectedMailbox?.shareAllowsAttachments !== false)
-  const canSendSelectedMailbox = canSendMail && selectedMailboxOwned
-  const canManageSelectedDrafts = canManageDrafts && selectedMailboxOwned
-  const canScheduleSelectedMailbox = canScheduleMail && selectedMailboxOwned
+  const canSendSelectedMailbox = canSendMail && hasConcreteMailbox && selectedMailboxOwned
+  const canManageSelectedDrafts = canManageDrafts && hasConcreteMailbox && selectedMailboxOwned
+  const canScheduleSelectedMailbox = canScheduleMail && hasConcreteMailbox && selectedMailboxOwned
   const canOrganizeSelectedMailbox = canOrganizeMail && selectedMailboxOwned
   // 远端直连模式的邮件 id 是远端 UID，本地整理接口（移动/删除/星标/批量/全部已读）
   // 在这里一律 handle 不了：要么 404，要么批量接口把 id 记进 missing 后仍回 200。
@@ -655,6 +661,7 @@ export function MailPage() {
     selectedExternalAccount?.syncReadState !== false
   const canManageSelectedLabels =
     canManageLabels &&
+    !allMailboxesView &&
     selectedMailboxOwned &&
     (mailView !== "external" || externalMessagesStoredLocally)
   const restrictedSharedMailbox =
@@ -671,6 +678,7 @@ export function MailPage() {
     enabled: !!activeMailboxId && (canReadMail || canManageLabels),
   })
   const sharedSelectionReady =
+    allMailboxesView ||
     !restrictedSharedMailbox ||
     mailView === "external" ||
     (mailView === "folder" && !!folders.data?.items.some((item) => item.name === folder)) ||
@@ -687,7 +695,7 @@ export function MailPage() {
     enabled: !!activeMailboxId && canScheduleSelectedMailbox,
     refetchInterval: mailView === "scheduled" ? 30000 : false,
   })
-  const canViewSendQueue = canReadMail && selectedMailboxOwned
+  const canViewSendQueue = canReadMail && selectedMailboxOwned && !allMailboxesView
   // 这两个是逐字符输入的过滤框，不防抖的话每敲一个字母就打一次发信队列接口。
   const sendQueueMessageIdFilter = useDebouncedValue(sendQueueMessageId, 300)
   const sendQueueRecipientFilter = useDebouncedValue(sendQueueRecipient, 300)
@@ -791,10 +799,11 @@ export function MailPage() {
     refetchInterval: mailRefreshInterval,
     refetchIntervalInBackground: true,
   })
+  const messageScopeMailboxId = allMailboxesView ? ALL_MAILBOXES_ID : activeMailboxId
   const messages = useInfiniteQuery({
     queryKey: [
       "messages",
-      activeMailboxId,
+      messageScopeMailboxId,
       mailView,
       folder,
       selectedLabelId,
@@ -804,6 +813,8 @@ export function MailPage() {
     ],
     queryFn: ({ pageParam, signal }) => {
       const cursor = typeof pageParam === "string" ? pageParam : ""
+      if (allMailboxesView)
+        return api.allMessages(folder, debouncedQuery, cursor, messagePageSize, mailFilter, signal)
       if (mailView === "starred")
         return api.starredMessages(
           debouncedQuery,
@@ -839,7 +850,7 @@ export function MailPage() {
     placeholderData: (previous, previousQuery) => {
       if (!previous || !previousQuery) return previous
       const key = previousQuery.queryKey
-      return key[1] === activeMailboxId &&
+      return key[1] === messageScopeMailboxId &&
         key[2] === mailView &&
         key[3] === folder &&
         key[4] === selectedLabelId
@@ -847,8 +858,10 @@ export function MailPage() {
         : undefined
     },
     getNextPageParam: (lastPage) => lastPage.nextCursor || undefined,
+    refetchInterval: allMailboxesView ? mailRefreshInterval : false,
+    refetchIntervalInBackground: true,
     enabled:
-      !!activeMailboxId &&
+      (allMailboxesView || !!activeMailboxId) &&
       canReadMail &&
       sharedSelectionReady &&
       mailView !== "scheduled" &&
@@ -1630,7 +1643,12 @@ export function MailPage() {
       removeMailStorage(SELECTED_MAILBOX_STORAGE_KEY)
       return
     }
-    if (!selectedMailboxId || !items.some((item) => item.id === selectedMailboxId)) {
+    if (
+      !selectedMailboxId ||
+      (selectedMailboxId === ALL_MAILBOXES_ID
+        ? !items.some((item) => item.access !== "read")
+        : !items.some((item) => item.id === selectedMailboxId))
+    ) {
       setSelectedMailboxId(items[0].id)
     }
   }, [mailboxList.isSuccess, mailboxList.data?.items, selectedMailboxId])
@@ -2056,6 +2074,17 @@ export function MailPage() {
     if (mailFilter === "attachments") return message.hasAttachments
     return true
   })
+  // 「全部邮件」里不同邮箱可能撞同一发件人/主题，给每行补上所属邮箱地址便于区分。
+  const mailboxAddressById = React.useMemo(
+    () => new Map((mailboxList.data?.items || []).map((item) => [item.id, item.address])),
+    [mailboxList.data?.items]
+  )
+  const displayedMessages = allMailboxesView
+    ? visibleMessages.map((message) => ({
+        ...message,
+        mailboxAddress: message.mailboxAddress || mailboxAddressById.get(message.mailboxId || ""),
+      }))
+    : visibleMessages
   const unreadCount = allMessages.filter((message) => !message.isRead).length
   const starredCount =
     mailStats.data?.starredMessages ?? (mailView === "starred" ? allMessages.length : 0)
@@ -2092,16 +2121,30 @@ export function MailPage() {
     selectedMailboxOwned ||
     selectedMailbox?.shareScope === "all" ||
     !!selectedMailbox?.shareIncludesStarred
-  const mailMenuItems = buildMailMenuItems(
-    folders.data?.items || [],
-    starredCount,
-    includeStarredView,
-    selectedMailbox?.access === "read" && selectedMailbox.shareScope === "custom",
-    canScheduleSelectedMailbox ? scheduledCount : 0,
-    canScheduleSelectedMailbox,
-    canViewSendQueue ? sendQueueCount : 0,
-    canViewSendQueue
-  )
+  const mailMenuItems = allMailboxesView
+    ? [
+        {
+          type: "folder" as const,
+          key: "all-mailboxes-inbox",
+          folderId: "",
+          folderName: "Inbox",
+          label: "全部邮件",
+          icon: <Inbox className="h-4 w-4" />,
+          count: 0,
+          custom: false,
+          order: 0,
+        },
+      ]
+    : buildMailMenuItems(
+        folders.data?.items || [],
+        starredCount,
+        includeStarredView,
+        selectedMailbox?.access === "read" && selectedMailbox.shareScope === "custom",
+        canScheduleSelectedMailbox ? scheduledCount : 0,
+        canScheduleSelectedMailbox,
+        canViewSendQueue ? sendQueueCount : 0,
+        canViewSendQueue
+      )
   const externalAccountItems = externalImapEnabled ? externalMailAccounts.data?.items || [] : []
   const externalFolderItems = externalImapEnabled ? externalFolders.data?.items || [] : []
   // 标题要跟侧栏一致：远端原名（[Gmail]/垃圾邮件）只用于接口参数，展示走 displayName。
@@ -2128,8 +2171,9 @@ export function MailPage() {
   })()
   const labelItems = labels.data?.items || []
   const selectedLabel = labelItems.find((item) => item.id === selectedLabelId)
-  const viewTitle =
-    mailView === "external"
+  const viewTitle = allMailboxesView
+    ? uiText("全部邮件")
+    : mailView === "external"
       ? `${selectedExternalAccount?.name || uiText("外部邮箱")} · ${externalFolderTitle}`
       : mailView === "sendQueue"
         ? uiText("发送队列")
@@ -3139,7 +3183,7 @@ export function MailPage() {
     }
     void api
       .createAllowedSender({
-        mailboxId: activeMailboxId || selectedMailbox?.id || "",
+        mailboxId: message.mailboxId || activeMailboxId || selectedMailbox?.id || "",
         email,
         reason: "",
       })
@@ -3397,6 +3441,7 @@ export function MailPage() {
             collapsed={sidebarCollapsed}
             mailboxes={mailboxList.data?.items || []}
             selectedMailbox={selectedMailbox}
+            allSelected={allMailboxesView}
             onSelect={switchMailbox}
           />
           {!sidebarCollapsed && (
@@ -3892,7 +3937,7 @@ export function MailPage() {
           </Badge>
         ) : undefined
       }
-      messages={visibleMessages}
+      messages={displayedMessages}
       pageItemCount={visibleMessages.length}
       total={messageTotalCount}
       selectedIds={compactSelectedIds}
@@ -4123,7 +4168,7 @@ export function MailPage() {
             {(mailView === "external" ? externalMessages.isLoading : messages.isLoading) && (
               <MessageSkeleton />
             )}
-            {visibleMessages.map((m) => (
+            {displayedMessages.map((m) => (
               <MessageRow
                 key={m.id}
                 message={m}
@@ -7168,11 +7213,13 @@ function MailboxSwitcher({
   collapsed,
   mailboxes,
   selectedMailbox,
+  allSelected = false,
   onSelect,
 }: {
   collapsed: boolean
   mailboxes: Mailbox[]
   selectedMailbox?: Mailbox
+  allSelected?: boolean
   onSelect: (mailboxId: string) => void
 }) {
   useUiLanguage()
@@ -7199,9 +7246,9 @@ function MailboxSwitcher({
           {!collapsed && (
             <>
               <span className="min-w-0 flex-1 truncate text-sm font-medium">
-                {selectedMailbox?.address || uiText("当前邮箱")}
+                {allSelected ? uiText("全部邮件") : selectedMailbox?.address || uiText("当前邮箱")}
               </span>
-              {selectedMailbox?.access === "read" && (
+              {!allSelected && selectedMailbox?.access === "read" && (
                 <Badge variant="secondary" className="h-5 px-1.5 text-[10px]">
                   {uiText("共享")}
                 </Badge>
@@ -7220,6 +7267,13 @@ function MailboxSwitcher({
             {uiText("我的邮箱")}
           </DropdownMenuLabel>
         )}
+        {owned.length > 0 && (
+          <DropdownMenuItem onSelect={() => onSelect(ALL_MAILBOXES_ID)} className="gap-2">
+            <Check className={cn("h-4 w-4", allSelected ? "opacity-100" : "opacity-0")} />
+            <Inbox className="h-4 w-4 shrink-0 text-muted-foreground" />
+            <span className="min-w-0 flex-1 truncate font-medium">{uiText("全部邮件")}</span>
+          </DropdownMenuItem>
+        )}
         {orderedOwned.map((mailbox) => (
           <DropdownMenuItem
             key={mailbox.id}
@@ -7229,7 +7283,7 @@ function MailboxSwitcher({
             <Check
               className={cn(
                 "h-4 w-4",
-                selectedMailbox?.id === mailbox.id ? "opacity-100" : "opacity-0"
+                !allSelected && selectedMailbox?.id === mailbox.id ? "opacity-100" : "opacity-0"
               )}
             />
             <span className="min-w-0 flex-1 truncate font-medium">{mailbox.address}</span>
