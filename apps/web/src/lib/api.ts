@@ -1047,6 +1047,31 @@ export const api = {
       signal,
     })
   },
+  allLabelMessages: (
+    label: string,
+    q = "",
+    cursor = "",
+    limit = 30,
+    filter = "all",
+    signal?: AbortSignal
+  ) => {
+    const params = new URLSearchParams({ label, q, cursor })
+    params.set("limit", String(limit))
+    if (filter && filter !== "all") params.set("filter", filter)
+    return request<ListResponse<MailMessage>>(`/api/mail/messages-all?${params.toString()}`, {
+      signal,
+    })
+  },
+  allLabels: () => request<ListResponse<MailLabel>>("/api/mail/labels-all"),
+  allFolders: () => request<ListResponse<MailFolder>>("/api/mail/folders-all"),
+  allStarredMessages: (q = "", cursor = "", limit = 30, filter = "all", signal?: AbortSignal) => {
+    const params = new URLSearchParams({ q, cursor })
+    params.set("limit", String(limit))
+    if (filter && filter !== "all") params.set("filter", filter)
+    return request<ListResponse<MailMessage>>(`/api/mail/starred-all?${params.toString()}`, {
+      signal,
+    })
+  },
   threads: (mailboxId?: string) =>
     request<ListResponse<MailMessage>>(
       `/api/mail/threads${mailboxId ? `?mailboxId=${encodeURIComponent(mailboxId)}` : ""}`

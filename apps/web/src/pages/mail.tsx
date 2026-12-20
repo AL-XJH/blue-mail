@@ -648,6 +648,8 @@ export function MailPage() {
   const canManageSelectedDrafts = canManageDrafts && hasConcreteMailbox && selectedMailboxOwned
   const canScheduleSelectedMailbox = canScheduleMail && hasConcreteMailbox && selectedMailboxOwned
   const canOrganizeSelectedMailbox = canOrganizeMail && selectedMailboxOwned
+  // 「全部邮件」里的文件夹是聚合出来的虚拟条目，改名/删除/拖拽排序必须回到具体邮箱再做。
+  const canEditFolders = canOrganizeSelectedMailbox && !allMailboxesView
   // 远端直连模式的邮件 id 是远端 UID，本地整理接口（移动/删除/星标/批量/全部已读）
   // 在这里一律 handle 不了：要么 404，要么批量接口把 id 记进 missing 后仍回 200。
   // 所以整理类入口必须按「当前视图可整理」统一判断，不能只看权限。
@@ -677,6 +679,19 @@ export function MailPage() {
     queryFn: () => api.labels(activeMailboxId),
     enabled: !!activeMailboxId && (canReadMail || canManageLabels),
   })
+  const allFolders = useQuery({
+    queryKey: ["folders-all"],
+    queryFn: api.allFolders,
+    enabled: allMailboxesView && canReadMail,
+  })
+  const allLabels = useQuery({
+    queryKey: ["labels-all"],
+    queryFn: api.allLabels,
+    enabled: allMailboxesView && (canReadMail || canManageLabels),
+  })
+  const effectiveFolders = allMailboxesView
+    ? allFolders.data?.items || []
+    : folders.data?.items || []
   const sharedSelectionReady =
     allMailboxesView ||
     !restrictedSharedMailbox ||
@@ -813,8 +828,22 @@ export function MailPage() {
     ],
     queryFn: ({ pageParam, signal }) => {
       const cursor = typeof pageParam === "string" ? pageParam : ""
-      if (allMailboxesView)
+      if (allMailboxesView) {
+        if (mailView === "starred")
+          return api.allStarredMessages(debouncedQuery, cursor, messagePageSize, mailFilter, signal)
+        if (mailView === "label") {
+          const labelName = selectedLabelId.startsWith("all:") ? selectedLabelId.slice(4) : ""
+          return api.allLabelMessages(
+            labelName,
+            debouncedQuery,
+            cursor,
+            messagePageSize,
+            mailFilter,
+            signal
+          )
+        }
         return api.allMessages(folder, debouncedQuery, cursor, messagePageSize, mailFilter, signal)
+      }
       if (mailView === "starred")
         return api.starredMessages(
           debouncedQuery,
@@ -2121,30 +2150,18 @@ export function MailPage() {
     selectedMailboxOwned ||
     selectedMailbox?.shareScope === "all" ||
     !!selectedMailbox?.shareIncludesStarred
-  const mailMenuItems = allMailboxesView
-    ? [
-        {
-          type: "folder" as const,
-          key: "all-mailboxes-inbox",
-          folderId: "",
-          folderName: "Inbox",
-          label: "全部邮件",
-          icon: <Inbox className="h-4 w-4" />,
-          count: 0,
-          custom: false,
-          order: 0,
-        },
-      ]
-    : buildMailMenuItems(
-        folders.data?.items || [],
-        starredCount,
-        includeStarredView,
-        selectedMailbox?.access === "read" && selectedMailbox.shareScope === "custom",
-        canScheduleSelectedMailbox ? scheduledCount : 0,
-        canScheduleSelectedMailbox,
-        canViewSendQueue ? sendQueueCount : 0,
-        canViewSendQueue
-      )
+  const mailMenuItems = buildMailMenuItems(
+    effectiveFolders,
+    allMailboxesView ? 0 : starredCount,
+    allMailboxesView || includeStarredView,
+    allMailboxesView
+      ? false
+      : selectedMailbox?.access === "read" && selectedMailbox.shareScope === "custom",
+    allMailboxesView || !canScheduleSelectedMailbox ? 0 : scheduledCount,
+    !allMailboxesView && canScheduleSelectedMailbox,
+    allMailboxesView || !canViewSendQueue ? 0 : sendQueueCount,
+    !allMailboxesView && canViewSendQueue
+  )
   const externalAccountItems = externalImapEnabled ? externalMailAccounts.data?.items || [] : []
   const externalFolderItems = externalImapEnabled ? externalFolders.data?.items || [] : []
   // 标题要跟侧栏一致：远端原名（[Gmail]/垃圾邮件）只用于接口参数，展示走 displayName。
@@ -2169,10 +2186,16 @@ export function MailPage() {
     }
     return folderLabels[externalFolder] ? uiText(folderLabels[externalFolder]) : externalFolder
   })()
-  const labelItems = labels.data?.items || []
+  const labelItems = allMailboxesView ? allLabels.data?.items || [] : labels.data?.items || []
   const selectedLabel = labelItems.find((item) => item.id === selectedLabelId)
   const viewTitle = allMailboxesView
-    ? uiText("全部邮件")
+    ? mailView === "starred"
+      ? uiText("星标邮件")
+      : mailView === "label"
+        ? selectedLabel?.name || uiText("标签")
+        : folderLabels[folder]
+          ? uiText(folderLabels[folder])
+          : folder
     : mailView === "external"
       ? `${selectedExternalAccount?.name || uiText("外部邮箱")} · ${externalFolderTitle}`
       : mailView === "sendQueue"
@@ -2707,8 +2730,8 @@ export function MailPage() {
     }
   }
   function reorderCustomFolder(draggedId: string, target: FolderDropTarget) {
-    if (!canOrganizeSelectedMailbox || reorderFolders.isPending) return
-    const foldersByID = new Map((folders.data?.items || []).map((item) => [item.id, item]))
+    if (!canEditFolders || reorderFolders.isPending) return
+    const foldersByID = new Map(effectiveFolders.map((item) => [item.id, item]))
     const dragged = foldersByID.get(draggedId)
     if (!dragged || !isCustomMailFolder(dragged)) return
     const menuWithoutDragged = mailMenuItems.filter(
@@ -3284,11 +3307,7 @@ export function MailPage() {
       className="select-none [-webkit-touch-callout:none]"
       data-touch-folder={item.key}
       draggable={
-        !isMobile &&
-        item.type === "folder" &&
-        item.custom &&
-        canOrganizeSelectedMailbox &&
-        !sidebarCollapsed
+        !isMobile && item.type === "folder" && item.custom && canEditFolders && !sidebarCollapsed
       }
       onDragStart={(event) => handleFolderDragStart(event, item)}
       onDragOver={(event) => handleFolderDragOver(event, item)}
@@ -3303,7 +3322,7 @@ export function MailPage() {
           event,
           "folder",
           item.type === "folder" ? item.folderId : item.key,
-          item.type === "folder" && item.custom && canOrganizeSelectedMailbox && !sidebarCollapsed
+          item.type === "folder" && item.custom && canEditFolders && !sidebarCollapsed
         )
       }
       onTouchMove={moveTouchGesture}
@@ -3325,7 +3344,7 @@ export function MailPage() {
           sidebarCollapsed && "justify-center px-0",
           item.type === "folder" &&
             item.custom &&
-            canOrganizeSelectedMailbox &&
+            canEditFolders &&
             !sidebarCollapsed &&
             "cursor-grab active:cursor-grabbing",
           item.type === "folder" &&
@@ -3362,7 +3381,7 @@ export function MailPage() {
   const sidebarContextMenuNode = (
     <SidebarContextMenu
       state={sidebarContextMenu}
-      canOrganize={canOrganizeSelectedMailbox}
+      canOrganize={canEditFolders}
       pending={reorderFolders.isPending || renameFolder.isPending}
       onClose={closeSidebarContextMenu}
       onOpen={(item) => {

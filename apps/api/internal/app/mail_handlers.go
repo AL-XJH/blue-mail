@@ -626,6 +626,108 @@ func (a *App) handleMailMessages(w http.ResponseWriter, r *http.Request) {
 	a.respondMailMessageList(w, r, access, `m.mailbox_id=? AND m.folder_id=?`, []any{mb.ID, folderID})
 }
 
+func (a *App) ownedActiveMailboxIDs(ctx context.Context, userID string) ([]string, error) {
+	rows, err := a.db.QueryContext(ctx, `SELECT mb.id FROM mailboxes mb JOIN domains d ON d.id=mb.domain_id WHERE mb.user_id=? AND mb.status='active' AND d.status='active' ORDER BY mb.address`, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	ids := []string{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
+// handleAllMailFolders 把当前用户各自有邮箱的文件夹按名字合并，返回合并后的未读/总数。
+// 文件夹本身仍是各邮箱 Maildir 下的真实目录；这里只用于「全部邮件」视图展示与跳转。
+func (a *App) handleAllMailFolders(w http.ResponseWriter, r *http.Request) {
+	user := currentUser(r)
+	if user == nil {
+		respondError(w, http.StatusUnauthorized, "需要登录后才能操作")
+		return
+	}
+	ids, err := a.ownedActiveMailboxIDs(r.Context(), user.ID)
+	if err != nil {
+		respondError(w, http.StatusInternalServerError, "failed to load folders")
+		return
+	}
+	items := []MailFolder{}
+	index := map[string]int{}
+	for _, mailboxID := range ids {
+		folders, err := a.loadMailFolderCounts(r.Context(), mailboxID, "", false)
+		if err != nil {
+			respondError(w, http.StatusInternalServerError, "failed to load folders")
+			return
+		}
+		hidden := a.hiddenExternalLocalFolderIDs(r.Context(), mailboxID)
+		for _, item := range folders {
+			if hidden[item.ID] {
+				continue
+			}
+			key := strings.ToLower(strings.TrimSpace(item.Name))
+			if at, ok := index[key]; ok {
+				items[at].UnreadCount += item.UnreadCount
+				items[at].TotalCount += item.TotalCount
+				continue
+			}
+			item.ID = "all:" + key
+			index[key] = len(items)
+			items = append(items, item)
+		}
+	}
+	respondJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+// handleAllMailLabels 聚合当前用户各自有邮箱的同名标签，计数相加。
+func (a *App) handleAllMailLabels(w http.ResponseWriter, r *http.Request) {
+	user := currentUser(r)
+	if user == nil {
+		respondError(w, http.StatusUnauthorized, "需要登录后才能操作")
+		return
+	}
+	ids, err := a.ownedActiveMailboxIDs(r.Context(), user.ID)
+	if err != nil {
+		respondError(w, http.StatusInternalServerError, "failed to load labels")
+		return
+	}
+	items := []MailLabel{}
+	index := map[string]int{}
+	for _, mailboxID := range ids {
+		labels, err := a.labelsForMailbox(r.Context(), mailboxID)
+		if err != nil {
+			respondError(w, http.StatusInternalServerError, "failed to load labels")
+			return
+		}
+		for _, item := range labels {
+			key := strings.ToLower(strings.TrimSpace(item.Name))
+			if at, ok := index[key]; ok {
+				items[at].MessageCount += item.MessageCount
+				continue
+			}
+			item.ID = "all:" + key
+			index[key] = len(items)
+			items = append(items, item)
+		}
+	}
+	respondJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+// handleAllStarredMessages 聚合当前用户所有自有邮箱的星标邮件（跨文件夹）。
+func (a *App) handleAllStarredMessages(w http.ResponseWriter, r *http.Request) {
+	user := currentUser(r)
+	if user == nil {
+		respondError(w, http.StatusUnauthorized, "需要登录后才能操作")
+		return
+	}
+	where := `m.mailbox_id IN (SELECT mb.id FROM mailboxes mb JOIN domains d ON d.id=mb.domain_id WHERE mb.user_id=? AND mb.status='active' AND d.status='active') AND m.is_starred=1`
+	a.respondMailMessageListInternal(w, r, nil, where, []any{user.ID}, false, "")
+}
+
 // handleAllMailMessages 把当前用户名下所有 active 邮箱的同一文件夹合并成一个列表。
 // 只聚合自有邮箱（不含共享只读邮箱）：该视图里仍允许打开/星标/删除，
 // 合并只读共享箱会带来一半动作不可用的混合权限。
@@ -644,6 +746,12 @@ func (a *App) handleAllMailMessages(w http.ResponseWriter, r *http.Request) {
 		return
 	} else {
 		folder = normalized
+	}
+	if label := strings.TrimSpace(r.URL.Query().Get("label")); label != "" {
+		where := `m.mailbox_id IN (SELECT mb.id FROM mailboxes mb JOIN domains d ON d.id=mb.domain_id WHERE mb.user_id=? AND mb.status='active' AND d.status='active')` +
+			` AND m.id IN (SELECT ml.message_id FROM message_labels ml JOIN mail_labels l ON l.id=ml.label_id WHERE l.mailbox_id=m.mailbox_id AND lower(l.name)=lower(?))`
+		a.respondMailMessageListInternal(w, r, nil, where, []any{user.ID, label}, false, "")
+		return
 	}
 	where := `m.mailbox_id IN (SELECT mb.id FROM mailboxes mb JOIN domains d ON d.id=mb.domain_id WHERE mb.user_id=? AND mb.status='active' AND d.status='active')` +
 		` AND m.folder_id IN (SELECT f2.id FROM folders f2 JOIN mailboxes mb2 ON mb2.id=f2.mailbox_id JOIN domains d2 ON d2.id=mb2.domain_id WHERE mb2.user_id=? AND mb2.status='active' AND d2.status='active' AND lower(f2.name)=lower(?))`
