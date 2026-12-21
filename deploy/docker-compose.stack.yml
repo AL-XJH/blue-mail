@@ -18,6 +18,9 @@ services:
     ports:
       - "465:465"
       - "587:587"
+    networks:
+      - default
+      - mail-core
     depends_on:
       dovecot:
         condition: service_healthy
@@ -70,10 +73,13 @@ services:
     volumes:
       - ./data:/data
       - ./mail:/var/mail/vhosts
-      # 生产环境如需第三方客户端校验证书，请取消下面挂载，并在 .env 配置：
-      # - /etc/letsencrypt:/etc/letsencrypt:ro
+      # Postfix 队列不在数据卷里时，重建容器会丢掉已接受但未发出的邮件。
+      - postfix-spool:/var/spool/postfix
     ports:
       - "25:25"
+    networks:
+      - default
+      - mail-core
     depends_on:
       dovecot:
         condition: service_healthy
@@ -94,6 +100,10 @@ services:
       # The API is a separate service here, so the default 127.0.0.1 would resolve to
       # this container and the IMAP/POP3 rate limits would never be enforced.
       BLUE_MAIL_AUTH_POLICY_URL: http://api:8080/auth-policy
+      # 只在 mail-core 私有网络内监听，让同网络的 postfix/api 能连，rspamd/web/redis 连不到。
+      BLUE_MAIL_DOVECOT_PRIVATE_ADDR: 0.0.0.0
+    networks:
+      - mail-core
     volumes:
       - ./data:/data
       - ./mail:/var/mail/vhosts
@@ -152,3 +162,10 @@ services:
       retries: 6
       start_period: 5s
     restart: unless-stopped
+
+volumes:
+  postfix-spool:
+
+networks:
+  mail-core:
+    internal: true

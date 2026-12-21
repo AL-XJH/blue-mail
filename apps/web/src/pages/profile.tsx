@@ -1270,6 +1270,7 @@ export function ProfilePage() {
           labels={ruleLabels.data?.items || []}
           forwardAddresses={forwardAddresses.data?.items || []}
           telegram={telegramSettings.data}
+          twoFactorEnabled={Boolean(user?.twoFactorEnabled)}
           open={ruleDialogOpen}
           onOpenChange={setRuleDialogOpen}
           onCreate={(payload) => createRule.mutate(payload)}
@@ -4187,6 +4188,7 @@ function RulesSection({
   labels,
   forwardAddresses,
   telegram,
+  twoFactorEnabled,
   open,
   onOpenChange,
   onCreate,
@@ -4204,6 +4206,7 @@ function RulesSection({
   labels: MailLabel[]
   forwardAddresses: ForwardAddress[]
   telegram?: TelegramSettings
+  twoFactorEnabled?: boolean
   open: boolean
   onOpenChange: (open: boolean) => void
   onCreate: (payload: RuleCreatePayload) => void
@@ -4215,6 +4218,8 @@ function RulesSection({
     botToken?: string
     chatId: string
     enabled: boolean
+    currentPassword?: string
+    twoFactorCode?: string
   }) => Promise<TelegramSettings>
   onTestTelegram: () => Promise<void>
   onDeleteTelegram: () => Promise<void>
@@ -4254,6 +4259,7 @@ function RulesSection({
       />
       <TelegramSettingsCard
         item={telegram}
+        twoFactorEnabled={twoFactorEnabled}
         pending={pending}
         onSave={onSaveTelegram}
         onTest={onTestTelegram}

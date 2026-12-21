@@ -87,6 +87,9 @@ func retainRemote(ctx context.Context, d Destination, object, expected string, s
 		}
 		var remote *uploadError
 		if errors.As(err, &remote) && remote.code == "object_missing" {
+			if remove {
+				_ = deleteRecoveryIndexSidecar(ctx, d, object, c, client)
+			}
 			return ErrRemoteObjectMissing
 		}
 		return err
@@ -136,6 +139,9 @@ func retainRemote(ctx context.Context, d Destination, object, expected string, s
 		_, err := api.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: aws.String(d.S3.Bucket), Key: aws.String(object), IfMatch: aws.String(tag)})
 		// #55：删除已成功就是成功，ctx 恰好到期不应改判失败。
 		if err == nil {
+			if sidecarErr := deleteRecoveryIndexSidecar(ctx, d, object, c, client); sidecarErr != nil {
+				return sidecarErr
+			}
 			return nil
 		}
 		if ctx.Err() != nil {
@@ -177,7 +183,7 @@ func retainRemote(ctx context.Context, d Destination, object, expected string, s
 	if !confirmed {
 		return classifyRetentionDelete(statusError(r.StatusCode))
 	}
-	return nil
+	return deleteRecoveryIndexSidecar(ctx, d, object, c, client)
 }
 
 // classifyRetentionDelete keeps the public missing-object sentinel for a

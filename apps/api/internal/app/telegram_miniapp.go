@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -70,6 +71,25 @@ func verifyTelegramInitData(initData, botToken string, now time.Time) (telegramM
 	return user, nil
 }
 
+// telegramInitDataUserID 只读取未验签的 user.id 用来缩小候选范围；真正的身份
+// 仍然由 verifyTelegramInitData 的 HMAC 校验决定，不能据此放行。
+func telegramInitDataUserID(initData string) (int64, bool) {
+	values, err := url.ParseQuery(initData)
+	if err != nil {
+		return 0, false
+	}
+	var user telegramMiniAppUser
+	if err := json.Unmarshal([]byte(values.Get("user")), &user); err != nil || user.ID == 0 {
+		return 0, false
+	}
+	return user.ID, true
+}
+
+func telegramInitDataDigest(initData string) string {
+	sum := sha256.Sum256([]byte(initData))
+	return hex.EncodeToString(sum[:])
+}
+
 // handleTelegramMiniAppSession 用 Mini App 的 initData 换一个本系统的会话 Cookie。
 // 只接受私聊绑定（settings.chat_id == Telegram user id）的账号。
 func (a *App) handleTelegramMiniAppSession(w http.ResponseWriter, r *http.Request) {
@@ -84,8 +104,27 @@ func (a *App) handleTelegramMiniAppSession(w http.ResponseWriter, r *http.Reques
 		badRequest(w, errors.New("missing initData"))
 		return
 	}
+	clientIP := r.RemoteAddr
+	if retryAfter, err := a.checkLoginRateLimit(r.Context(), "", clientIP); err != nil {
+		respondError(w, http.StatusInternalServerError, "failed to check rate limit")
+		return
+	} else if retryAfter > 0 {
+		respondLoginRateLimited(w, retryAfter)
+		return
+	}
+	fail := func(message string) {
+		_, _ = a.recordLoginFailure(context.WithoutCancel(r.Context()), "", clientIP)
+		respondError(w, http.StatusUnauthorized, message)
+	}
+	telegramUserID, ok := telegramInitDataUserID(req.InitData)
+	if !ok {
+		fail("Telegram 账号未绑定或 initData 无效")
+		return
+	}
+	// chat_id 与 Telegram 用户 ID 相同，优先后按 chat_id 缩小范围，避免每次请求
+	// 解密全库所有用户的 bot token。
 	rows, err := a.db.QueryContext(r.Context(), `SELECT user_id,bot_token_ciphertext,chat_id
-		FROM telegram_notification_settings WHERE enabled=1 AND bot_token_ciphertext<>''`)
+		FROM telegram_notification_settings WHERE enabled=1 AND bot_token_ciphertext<>'' AND chat_id=?`, strconv.FormatInt(telegramUserID, 10))
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to load Telegram settings")
 		return
@@ -130,6 +169,27 @@ func (a *App) handleTelegramMiniAppSession(w http.ResponseWriter, r *http.Reques
 			respondError(w, http.StatusForbidden, "account disabled")
 			return
 		}
+		// Mini App 的 initData 里没有 TOTP；已开启两步验证的账号必须走密码登录，
+		// 不能用机器人侧的签名直接绕过第二因素。
+		if account.TwoFactorEnabled {
+			respondError(w, http.StatusForbidden, "该账号已开启两步验证，请使用密码登录")
+			return
+		}
+		digest := telegramInitDataDigest(req.InitData)
+		now := a.now().UTC()
+		// 一条 initData 只能换一次会话，防止截获后在有效期内反复重放。
+		if _, err := a.db.ExecContext(r.Context(), `DELETE FROM telegram_miniapp_replays WHERE julianday(created_at)<julianday(?)`, now.Add(-2*telegramMiniAppMaxAge).Format(time.RFC3339Nano)); err != nil {
+			a.log.Warn("failed to prune telegram miniapp replay cache", "error", err)
+		}
+		if _, err := a.db.ExecContext(r.Context(), `INSERT INTO telegram_miniapp_replays(token_hash,created_at) VALUES(?,?)`, digest, now.Format(time.RFC3339Nano)); err != nil {
+			if isUniqueViolation(err) {
+				respondError(w, http.StatusUnauthorized, "initData 已使用，请重新打开 Mini App")
+				return
+			}
+			a.log.Warn("failed to record telegram miniapp replay", "error", err)
+			respondError(w, http.StatusInternalServerError, "failed to record login attempt")
+			return
+		}
 		if err := a.issueSession(w, r, account.ID); err != nil {
 			respondError(w, http.StatusInternalServerError, "failed to create session")
 			return
@@ -140,5 +200,5 @@ func (a *App) handleTelegramMiniAppSession(w http.ResponseWriter, r *http.Reques
 		})
 		return
 	}
-	respondError(w, http.StatusUnauthorized, "Telegram 账号未绑定或 initData 无效")
+	fail("Telegram 账号未绑定或 initData 无效")
 }

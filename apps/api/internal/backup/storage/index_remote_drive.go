@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"mime/multipart"
 	"net/http"
 	"net/textproto"
@@ -32,6 +33,44 @@ func validDriveRecoveryFile(d Destination, item driveRecoveryFile) bool {
 		}
 	}
 	return ValidDriveID(item.ID) && strings.HasPrefix(item.Name, "blue-mail-recovery-") && strings.HasSuffix(item.Name, recoveryIndexSuffix) && ValidDriveID(name) && err == nil && size > 0 && size <= MaxRecoveryIndexBytes && item.MIME == "application/json" && !item.Trashed && parent && identifierPattern.MatchString(item.Properties["blueMailDestination"]) && item.Properties["blueMailRecoveryIndex"] == "1"
+}
+
+func deleteDriveRecoveryIndexSidecar(ctx context.Context, d Destination, object string, c Credentials, client *http.Client) error {
+	name := "blue-mail-recovery-" + object + recoveryIndexSuffix
+	query := "'" + d.Drive.FolderID + "' in parents and trashed = false and name = '" + name + "' and appProperties has { key='blueMailRecoveryIndex' and value='1' }"
+	values := url.Values{"q": {query}, "fields": {"nextPageToken,files(id,name,size,mimeType,trashed,parents,appProperties)"}, "pageSize": {strconv.Itoa(10)}, "spaces": {"drive"}}
+	response, err := driveRequest(ctx, client, http.MethodGet, driveFiles+"?"+values.Encode(), c.DriveAccessToken, nil)
+	if err != nil {
+		return errRecoveryRemote
+	}
+	if response.StatusCode != http.StatusOK {
+		response.Body.Close()
+		return errRecoveryRemote
+	}
+	data, err := recoveryBody(response, maxRecoveryPageBody)
+	var result struct {
+		Next       string              `json:"nextPageToken"`
+		Incomplete bool                `json:"incompleteSearch"`
+		Files      []driveRecoveryFile `json:"files"`
+	}
+	if err != nil || recoveryJSON(data, &result) != nil || result.Incomplete || result.Next != "" {
+		return errRecoveryRemote
+	}
+	for _, item := range result.Files {
+		if !validDriveRecoveryFile(d, item) || item.Name != name {
+			continue
+		}
+		resp, err := driveRequest(ctx, client, http.MethodDelete, driveFiles+"/"+url.PathEscape(item.ID), c.DriveAccessToken, nil)
+		if err != nil {
+			return errRecoveryRemote
+		}
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusNotFound {
+			return statusError(resp.StatusCode)
+		}
+	}
+	return nil
 }
 
 func getDriveRecoveryIndex(ctx context.Context, d Destination, id string, c Credentials, client *http.Client) ([]byte, driveRecoveryFile, error) {

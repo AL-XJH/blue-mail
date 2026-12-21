@@ -31,7 +31,7 @@ set -euo pipefail
 umask 077
 
 REPO="AL-XJH/blue-mail"
-VERSION="${BLUE_MAIL_VERSION:-v1.1.13}"
+VERSION="${BLUE_MAIL_VERSION:-v1.1.21}"
 DIR="${BLUE_MAIL_DIR:-/opt/blue-mail}"
 HTTP_PORT="${BLUE_MAIL_HTTP_PORT:-80}"
 HTTPS_PORT="${BLUE_MAIL_HTTPS_PORT:-443}"
@@ -155,6 +155,24 @@ ask() { # VARNAME "提示" "默认值"
 	printf -v "$__name" '%s' "$__ans"
 }
 
+# 升级/重装已有目录时保留旧 .env 里的宿主端口与时区；只有显式环境变量才覆盖。
+EXISTING_ENV=""
+if [ -f "${DIR}/.env" ]; then
+	EXISTING_ENV="${DIR}/.env"
+	get_existing_env() { sed -n "s/^$1=//p" "$EXISTING_ENV" | head -n1; }
+	[ -n "${BLUE_MAIL_HTTP_PORT:-}" ] || {
+		_OLD_HTTP_PORT="$(get_existing_env BLUE_MAIL_HTTP_PORT)"
+		[ -z "$_OLD_HTTP_PORT" ] || HTTP_PORT="$_OLD_HTTP_PORT"
+	}
+	[ -n "${BLUE_MAIL_HTTPS_PORT:-}" ] || {
+		_OLD_HTTPS_PORT="$(get_existing_env BLUE_MAIL_HTTPS_PORT)"
+		[ -z "$_OLD_HTTPS_PORT" ] || HTTPS_PORT="$_OLD_HTTPS_PORT"
+	}
+	_OLD_TIMEZONE="$(get_existing_env BLUE_MAIL_RULE_TIMEZONE)"
+else
+	_OLD_TIMEZONE=""
+fi
+
 LOCAL_IP="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{print $7; exit}' || true)"
 if [ -z "$LOCAL_IP" ]; then
 	LOCAL_IP="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
@@ -202,8 +220,11 @@ step "生成 .env"
 
 set_env() { # KEY VALUE（值按字面写入，不做替换）
 	local k="$1" v="$2"
+	case "$v" in
+	*$'\n'* | *$'\r'*) die "环境变量 ${k} 的值不能包含换行" ;;
+	esac
 	if grep -q "^${k}=" .env; then
-		awk -v k="$k" -v v="$v" '$0 ~ "^"k"=" { print k"="v; next } { print }' .env > .env.tmp
+		K="$k" V="$v" awk 'BEGIN { k = ENVIRON["K"]; v = ENVIRON["V"] } index($0, k "=") == 1 { print k "=" v; next } { print }' .env > .env.tmp
 		mv .env.tmp .env
 	else
 		printf '%s=%s\n' "$k" "$v" >> .env
@@ -219,7 +240,7 @@ set_env BLUE_MAIL_PUBLIC_HOSTNAME "$HOSTNAME_V"
 set_env BLUE_MAIL_PUBLIC_BASE_URL "$BASE_URL_V"
 set_env BLUE_MAIL_ADMIN_EMAIL "$ADMIN_EMAIL_V"
 set_env BLUE_MAIL_ADMIN_PASSWORD "$ADMIN_PW_V"
-set_env BLUE_MAIL_RULE_TIMEZONE "${BLUE_MAIL_RULE_TIMEZONE:-Asia/Shanghai}"
+set_env BLUE_MAIL_RULE_TIMEZONE "${BLUE_MAIL_RULE_TIMEZONE:-${_OLD_TIMEZONE:-Asia/Shanghai}}"
 case "$BASE_URL_V" in
 	http://*) set_env BLUE_MAIL_ALLOW_INSECURE_HTTP "true" ;;
 esac

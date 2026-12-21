@@ -150,6 +150,7 @@ func (a *App) handleSaveTelegramSettings(w http.ResponseWriter, r *http.Request)
 		ChatID          string `json:"chatId"`
 		Enabled         bool   `json:"enabled"`
 		CurrentPassword string `json:"currentPassword"`
+		TwoFactorCode   string `json:"twoFactorCode"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		badRequest(w, err)
@@ -170,7 +171,16 @@ func (a *App) handleSaveTelegramSettings(w http.ResponseWriter, r *http.Request)
 	// 否则发现通道被人改掉时无法第一时间掐断。
 	targetChanged := strings.TrimSpace(req.BotToken) != "" || chatID != existing.ChatID
 	if targetChanged || (req.Enabled && !existing.Enabled) {
-		if !a.requireAdminReauth(w, r, req.CurrentPassword) {
+		if err := a.verifyLinuxDoReauthentication(r.Context(), user.ID, req.CurrentPassword, req.TwoFactorCode, r.RemoteAddr); err != nil {
+			switch {
+			case errors.Is(err, errReauthRateLimited):
+				respondError(w, http.StatusTooManyRequests, "尝试次数过多，请稍后再试")
+			case errors.Is(err, errLinuxDoInvalidCredentials):
+				respondError(w, http.StatusUnauthorized, "密码或双因素验证码错误")
+			default:
+				a.log.Warn("failed to verify telegram reauthentication", "error", err)
+				respondError(w, http.StatusInternalServerError, "验证失败，请稍后重试")
+			}
 			return
 		}
 	}

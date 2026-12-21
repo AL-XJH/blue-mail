@@ -56,6 +56,11 @@ sed -i "s#^ssl_server_cert_file = .*#ssl_server_cert_file = ${TLS_CERT}#" /etc/d
 sed -i "s#^ssl_server_key_file = .*#ssl_server_key_file = ${TLS_KEY}#" /etc/dovecot/dovecot.conf
 sed -i "s#^auth_policy_hash_nonce = .*#auth_policy_hash_nonce = ${AUTH_POLICY_HASH_NONCE}#" /etc/dovecot/dovecot.conf
 sed -i "s#^auth_policy_server_url = .*#auth_policy_server_url = ${AUTH_POLICY_URL}${AUTH_POLICY_SEP}key=${AUTH_POLICY_SECRET_SED}#" /etc/dovecot/dovecot.conf
+# 单容器默认把 LMTP/auth 只绑 loopback；多容器 stack 通过 mail-core 专用网络
+# 连接 Postfix，入口脚本显式放开到该私有网段。
+if [ -n "${BLUE_MAIL_DOVECOT_PRIVATE_ADDR:-}" ]; then
+	sed -i "s/address = 127.0.0.1/address = ${BLUE_MAIL_DOVECOT_PRIVATE_ADDR}/g" /etc/dovecot/dovecot.conf
+fi
 # Printed so an operator can confirm the address is right for their topology: a
 # wrong one does not fail loudly, it just stops enforcing IMAP/POP3 rate limits.
 echo "dovecot: auth policy server = ${AUTH_POLICY_URL} (shared secret configured)" >&2

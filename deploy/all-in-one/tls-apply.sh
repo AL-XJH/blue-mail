@@ -18,6 +18,17 @@ TARGET="${BLUE_MAIL_NGINX_CONF:-/etc/nginx/conf.d/default.conf}"
 SNAKEOIL_CERT=/etc/ssl/certs/ssl-cert-snakeoil.pem
 SNAKEOIL_KEY=/etc/ssl/private/ssl-cert-snakeoil.key
 
+# 后台保存域名时 API 会带着 BLUE_MAIL_PUBLIC_HOSTNAME 重新调用本脚本，
+# 所以这里同步修改 Postfix 的 EHLO/Message-ID 主机名，不只停留在启动时的 env。
+POSTFIX_HOSTNAME="$HOSTNAME"
+if [ -z "$POSTFIX_HOSTNAME" ] || printf '%s' "$POSTFIX_HOSTNAME" | grep -Eq '^[0-9]{1,3}(\.[0-9]{1,3}){3}$' || printf '%s' "$POSTFIX_HOSTNAME" | grep -q ':'; then
+	POSTFIX_HOSTNAME="localhost.localdomain"
+fi
+if command -v postconf >/dev/null 2>&1; then
+	postconf -e "myhostname = ${POSTFIX_HOSTNAME}"
+	postconf -e "myorigin = ${POSTFIX_HOSTNAME}"
+fi
+
 CERT=""
 KEY=""
 if [ -r "$TLS_DIR/fullchain.pem" ] && [ -r "$TLS_DIR/privkey.pem" ]; then
@@ -85,22 +96,23 @@ if [ "$MODE" = https ]; then
 	postconf -e "smtpd_tls_key_file = $KEY"
 	sed -i "s#^ssl_server_cert_file = .*#ssl_server_cert_file = $CERT#" /etc/dovecot/dovecot.conf
 	sed -i "s#^ssl_server_key_file = .*#ssl_server_key_file = $KEY#" /etc/dovecot/dovecot.conf
-
-	if [ -s /var/spool/postfix/pid/master.pid ]; then
-		postfix reload >/dev/null 2>&1 || echo "warning: postfix reload 失败" >&2
-	fi
-	if [ -s /var/run/dovecot/master.pid ] || [ -s /run/dovecot/master.pid ]; then
-		if ! doveadm reload >/dev/null 2>&1; then
-			PID_FILE=/var/run/dovecot/master.pid
-			[ -s "$PID_FILE" ] || PID_FILE=/run/dovecot/master.pid
-			kill -HUP "$(cat "$PID_FILE")" 2>/dev/null || true
-		fi
-	fi
 else
 	postconf -e "smtpd_tls_cert_file = $SNAKEOIL_CERT"
 	postconf -e "smtpd_tls_key_file = $SNAKEOIL_KEY"
 	sed -i "s#^ssl_server_cert_file = .*#ssl_server_cert_file = $SNAKEOIL_CERT#" /etc/dovecot/dovecot.conf
 	sed -i "s#^ssl_server_key_file = .*#ssl_server_key_file = $SNAKEOIL_KEY#" /etc/dovecot/dovecot.conf
+fi
+
+# 主机名或证书都可能变化，两个服务都要热载；启动阶段 pid 不存在时跳过。
+if [ -s /var/spool/postfix/pid/master.pid ]; then
+	postfix reload >/dev/null 2>&1 || echo "warning: postfix reload 失败" >&2
+fi
+if [ -s /var/run/dovecot/master.pid ] || [ -s /run/dovecot/master.pid ]; then
+	if ! doveadm reload >/dev/null 2>&1; then
+		PID_FILE=/var/run/dovecot/master.pid
+		[ -s "$PID_FILE" ] || PID_FILE=/run/dovecot/master.pid
+		kill -HUP "$(cat "$PID_FILE")" 2>/dev/null || true
+	fi
 fi
 
 if [ "$MODE" = https ]; then

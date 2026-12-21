@@ -588,6 +588,10 @@ func (a *App) migrate(ctx context.Context) error {
 			created_at TEXT NOT NULL,
 			updated_at TEXT NOT NULL
 		)`,
+		`CREATE TABLE IF NOT EXISTS telegram_miniapp_replays (
+			token_hash TEXT PRIMARY KEY,
+			created_at TEXT NOT NULL
+		)`,
 		`CREATE TABLE IF NOT EXISTS telegram_notification_outbox (
 			id TEXT PRIMARY KEY,
 			event_key TEXT NOT NULL UNIQUE,

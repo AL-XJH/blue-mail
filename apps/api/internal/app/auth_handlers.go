@@ -656,6 +656,10 @@ func (a *App) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusInternalServerError, "failed to revoke login states")
 		return
 	}
+	if err := deleteUserTelegramBindingTx(r.Context(), tx, user.ID); err != nil {
+		respondError(w, http.StatusInternalServerError, "failed to revoke telegram binding")
+		return
+	}
 	// 失败计数必须与密码在同一事务里提交：否则密码没改成功，账户锁定计数却被清掉。
 	if err := clearLoginAccountFailures(r.Context(), tx, user.Email); err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to clear reauthentication failures")

@@ -332,6 +332,7 @@ export const api = {
     chatId: string
     enabled: boolean
     currentPassword?: string
+    twoFactorCode?: string
   }) =>
     request<TelegramSettings>("/api/me/telegram", {
       method: "POST",

@@ -66,6 +66,11 @@ func TestBackupNASPolicyTLSUploadDownloadAndConditionalRetention(t *testing.T) {
 					w.Header().Set("ETag", `"synthetic-nas-object"`)
 					w.Write(remote)
 				case http.MethodDelete:
+					if strings.HasSuffix(r.URL.Path, ".index.json") {
+						// 派生索引 sidecar 无 If-Match；只删除 receipted 主对象受条件删除保护。
+						w.WriteHeader(http.StatusNoContent)
+						return
+					}
 					deletes.Add(1)
 					if r.Header.Get("If-Match") != `"synthetic-nas-object"` {
 						t.Error("NAS retention lost conditional delete")

@@ -812,6 +812,11 @@ func (a *App) handleUpdateSystemSettings(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	a.setConfig(next)
+	if normalizeHostname(next.PublicHostname) != currentPublicHostname {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 20*time.Second)
+		a.applyTLSCertificate(ctx)
+		cancel()
+	}
 	if next.TelegramMiniAppEnabled != snapshot.TelegramMiniAppEnabled {
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 10*time.Second)
 		a.syncTelegramMenuButtons(ctx)

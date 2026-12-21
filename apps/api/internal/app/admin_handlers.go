@@ -402,6 +402,10 @@ func (a *App) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 			respondError(w, http.StatusInternalServerError, "failed to revoke API tokens")
 			return
 		}
+		if err := deleteUserTelegramBindingTx(r.Context(), tx, id); err != nil {
+			respondError(w, http.StatusInternalServerError, "failed to revoke Telegram binding")
+			return
+		}
 	}
 	if shouldUpdatePermissionGroups {
 		if err := a.setUserPermissionGroups(r.Context(), tx, id, permissionGroupIDs, current); err != nil {

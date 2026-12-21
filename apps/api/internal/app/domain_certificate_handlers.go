@@ -468,7 +468,11 @@ var tlsApplyCommand = "/usr/local/bin/blue-mail-tls-apply"
 func (a *App) applyTLSCertificate(ctx context.Context) {
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, tlsApplyCommand).CombinedOutput()
+	cmd := exec.CommandContext(ctx, tlsApplyCommand)
+	// 后台保存的域名存在 DB 里；调用时显式传进去，tls-apply 才能更新 nginx
+	// 的 80→443 跳转与 Postfix myhostname，而不是永远读容器初始 env。
+	cmd.Env = append(os.Environ(), "BLUE_MAIL_PUBLIC_HOSTNAME="+a.config().PublicHostname)
+	out, err := cmd.CombinedOutput()
 	output := strings.TrimSpace(string(out))
 	if err != nil {
 		var missing *exec.Error

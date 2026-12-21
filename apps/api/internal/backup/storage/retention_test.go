@@ -18,7 +18,15 @@ func TestRetentionProtocolsVerifyBeforeConditionalDelete(t *testing.T) {
 			t.Run(kind+"/"+scenario, func(t *testing.T) {
 				d, c, object := downloadDestination(kind)
 				var deletes atomic.Int32
+				var sidecarDeletes atomic.Int32
 				server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.Method == "DELETE" && strings.HasSuffix(r.URL.Path, ".index.json") {
+						// Recovery-index sidecars are derived descriptors, not the
+						// receipted backup object; they have no If-Match tag.
+						sidecarDeletes.Add(1)
+						w.WriteHeader(http.StatusNoContent)
+						return
+					}
 					if r.Method == "DELETE" {
 						deletes.Add(1)
 						if kind == "drive" {
@@ -88,6 +96,12 @@ func TestRetentionProtocolsVerifyBeforeConditionalDelete(t *testing.T) {
 				expectDelete := success || scenario == "changed" || scenario == "delete-async" || scenario == "delete-200"
 				if (deletes.Load() == 1) != expectDelete {
 					t.Fatal("unsafe delete count", deletes.Load())
+				}
+				if success && kind != "drive" && sidecarDeletes.Load() != 1 {
+					t.Fatal("recovery index sidecar not deleted", sidecarDeletes.Load())
+				}
+				if sidecarDeletes.Load() > 1 || (sidecarDeletes.Load() == 1 && !expectDelete && scenario != "missing") {
+					t.Fatal("unexpected sidecar delete", sidecarDeletes.Load())
 				}
 				if err != nil && (strings.Contains(err.Error(), c.Password) && c.Password != "" || strings.Contains(err.Error(), c.SecretAccessKey) && c.SecretAccessKey != "") {
 					t.Fatal("credentials leaked")

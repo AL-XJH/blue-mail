@@ -15,12 +15,14 @@ import { ConfirmDialog } from "@/components/confirm-dialog"
 
 type TelegramSettingsCardProps = {
   item?: TelegramSettings
+  twoFactorEnabled?: boolean
   pending: boolean
   onSave: (payload: {
     botToken?: string
     chatId: string
     enabled: boolean
     currentPassword?: string
+    twoFactorCode?: string
   }) => Promise<TelegramSettings>
   onTest: () => Promise<void>
   onDelete: () => Promise<void>
@@ -28,6 +30,7 @@ type TelegramSettingsCardProps = {
 
 export function TelegramSettingsCard({
   item,
+  twoFactorEnabled = false,
   pending,
   onSave,
   onTest,
@@ -37,6 +40,7 @@ export function TelegramSettingsCard({
   const [chatId, setChatId] = React.useState(() => item?.chatId || "")
   const [enabled, setEnabled] = React.useState(() => (item?.configured ? item.enabled : true))
   const [currentPassword, setCurrentPassword] = React.useState("")
+  const [twoFactorCode, setTwoFactorCode] = React.useState("")
   const [confirmOpen, setConfirmOpen] = React.useState(false)
   const previousItemRef = React.useRef(item)
   const chatIdEditedRef = React.useRef(false)
@@ -45,6 +49,7 @@ export function TelegramSettingsCard({
   const botTokenId = `${fieldId}-bot-token`
   const chatIdFieldId = `${fieldId}-chat-id`
   const currentPasswordId = `${fieldId}-current-password`
+  const twoFactorCodeId = `${fieldId}-two-factor-code`
 
   React.useEffect(() => {
     if (!item) return
@@ -73,7 +78,10 @@ export function TelegramSettingsCard({
   const needsPassword = targetChanged || (enabled && !(item?.configured ? item.enabled : false))
 
   React.useEffect(() => {
-    if (!needsPassword) setCurrentPassword("")
+    if (!needsPassword) {
+      setCurrentPassword("")
+      setTwoFactorCode("")
+    }
   }, [needsPassword])
 
   async function submit(event: React.FormEvent<HTMLFormElement>) {
@@ -84,9 +92,12 @@ export function TelegramSettingsCard({
         chatId: chatId.trim(),
         enabled,
         currentPassword: needsPassword ? currentPassword || undefined : undefined,
+        twoFactorCode:
+          needsPassword && twoFactorEnabled ? twoFactorCode.trim() || undefined : undefined,
       })
       setBotToken("")
       setCurrentPassword("")
+      setTwoFactorCode("")
     } catch {
       // Mutation-level error handling keeps the entered credentials available for correction.
     }
@@ -154,6 +165,20 @@ export function TelegramSettingsCard({
               />
             </Field>
           )}
+          {needsPassword && twoFactorEnabled && (
+            <Field label="双因素验证码" htmlFor={twoFactorCodeId} className="md:col-span-2">
+              <Input
+                id={twoFactorCodeId}
+                value={twoFactorCode}
+                onChange={(event) => setTwoFactorCode(event.target.value)}
+                placeholder={uiText("6 位验证码")}
+                inputMode="numeric"
+                autoComplete="one-time-code"
+                disabled={unavailable}
+                required
+              />
+            </Field>
+          )}
           <div className="flex items-center gap-3 md:col-span-2">
             <Switch
               checked={enabled}
@@ -174,7 +199,8 @@ export function TelegramSettingsCard({
                 pending ||
                 !chatId.trim() ||
                 (!item?.tokenSet && !botToken.trim()) ||
-                (needsPassword && !currentPassword)
+                (needsPassword && !currentPassword) ||
+                (needsPassword && twoFactorEnabled && !twoFactorCode.trim())
               }
             >
               {pending ? uiText("处理中...") : uiText("保存")}

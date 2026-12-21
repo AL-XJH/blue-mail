@@ -20,6 +20,8 @@ services:
       - ./mail:/var/mail/vhosts
       - ./dkim:/var/lib/rspamd/dkim
       - ./logos:/app/logos
+      # Postfix 队列在容器可写层重建即丢；用命名卷把已接受但未发出的邮件留住。
+      - postfix-spool:/var/spool/postfix
     environment:
       BLUE_MAIL_SENDER_LOGO_DIR: /app/logos
     healthcheck:
@@ -36,3 +38,6 @@ services:
       options:
         max-size: "10m"
         max-file: "3"
+
+volumes:
+  postfix-spool:

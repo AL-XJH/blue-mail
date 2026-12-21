@@ -51,6 +51,26 @@ func recoveryS3(d Destination, c Credentials, client *http.Client) *s3.Client {
 	})})
 }
 
+func deleteS3RecoveryIndexSidecar(ctx context.Context, d Destination, object string, c Credentials, client *http.Client) error {
+	if !validRecoveryIndexObject(d, object+recoveryIndexSuffix) {
+		return nil
+	}
+	api := s3.New(s3.Options{BaseEndpoint: aws.String(d.S3.Endpoint), Region: d.S3.Region, UsePathStyle: d.S3.PathStyle,
+		HTTPClient: retentionS3Client{client}, RetryMaxAttempts: 1, Logger: logging.Nop{},
+		Credentials: aws.CredentialsProviderFunc(func(context.Context) (aws.Credentials, error) {
+			return aws.Credentials{AccessKeyID: c.AccessKeyID, SecretAccessKey: c.SecretAccessKey, SessionToken: c.SessionToken, Source: "BlueMailRecoveryIndexDelete"}, nil
+		})})
+	_, err := api.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: aws.String(d.S3.Bucket), Key: aws.String(object + recoveryIndexSuffix)})
+	if err != nil {
+		var status interface{ HTTPStatusCode() int }
+		if errors.As(err, &status) && status.HTTPStatusCode() == http.StatusNotFound {
+			return nil
+		}
+		return err
+	}
+	return nil
+}
+
 func readS3RecoveryIndex(ctx context.Context, api *s3.Client, bucket, object string) ([]byte, error) {
 	result, err := api.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(bucket), Key: aws.String(object)})
 	if err != nil {

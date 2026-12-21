@@ -29,12 +29,36 @@ func PublishRecoveryIndex(ctx context.Context, d Destination, object, sha string
 	return publishRecoveryIndex(ctx, d, object, sha, size, at, key, c, nil)
 }
 
+// deleteRecoveryIndexSidecar removes the .index.json discovery receipt paired
+// with an object that is being deleted. Without this the index roster grows
+// forever until discovery hits maxRecoveryIndexes and fails permanently.
+func deleteRecoveryIndexSidecar(ctx context.Context, d Destination, object string, c Credentials, client *http.Client) error {
+	switch d.Type {
+	case "s3":
+		return deleteS3RecoveryIndexSidecar(ctx, d, object, c, client)
+	case "webdav":
+		return deleteDAVRecoveryIndexSidecar(ctx, d, object, c, client)
+	case "drive":
+		return deleteDriveRecoveryIndexSidecar(ctx, d, object, c, client)
+	default:
+		return nil
+	}
+}
+
 func publishRecoveryIndex(ctx context.Context, d Destination, object, sha string, size int64, at time.Time, key []byte, c Credentials, client *http.Client, guards ...func(context.Context) error) error {
 	document, err := SealRecoveryIndex(d, object, sha, size, at, key)
 	if err != nil || !validDownloadCredentials(d, c) {
 		return errRecoveryRemote
 	}
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+	// Verification/readback of large artifacts can exceed five minutes.
+	timeout := retentionReadbackTimeout(size) + time.Minute
+	if timeout < 5*time.Minute {
+		timeout = 5 * time.Minute
+	}
+	if timeout > 30*time.Minute {
+		timeout = 30 * time.Minute
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	if err := ctx.Err(); err != nil {
 		return err
