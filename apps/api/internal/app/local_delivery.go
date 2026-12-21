@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -168,10 +169,47 @@ func (a *App) localRecipientTargets(ctx context.Context, recipients []string) (m
 	return targets, unknown, nil
 }
 
+// validateLocalRecipientsDeliverable 在真正保存 Sent/扣额度前确认本域收件人
+// 有邮箱、别名去处、统一收件或 catch-all；否则配了中继也会静默丢信。
+func (a *App) validateLocalRecipientsDeliverable(ctx context.Context, recipients []string) error {
+	missing := []string{}
+	for _, addr := range recipients {
+		local, err := a.localDomainIsActive(ctx, addr)
+		if err != nil {
+			return err
+		}
+		if !local {
+			continue
+		}
+		targets, unknown, err := a.localRecipientTargets(ctx, []string{addr})
+		if err != nil {
+			return err
+		}
+		if len(targets) == 0 && len(unknown) == 0 {
+			missing = append(missing, addr)
+		}
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("%w: 本地收件人无有效去处 (%s)", errInvalidRecipient, strings.Join(missing, ", "))
+	}
+	return nil
+}
+
 func (a *App) deliverLocalRecipients(ctx context.Context, sourceID string, recipients []string, base storedMessage, attachments []AttachmentInput) error {
 	targets, unknown, err := a.localRecipientTargets(ctx, recipients)
 	if err != nil {
 		return err
+	}
+	if len(recipients) > 0 && len(targets) == 0 && len(unknown) == 0 {
+		for _, rcpt := range recipients {
+			local, localErr := a.localDomainIsActive(ctx, rcpt)
+			if localErr != nil {
+				return localErr
+			}
+			if local {
+				return fmt.Errorf("%w: 本地收件人无有效去处", errInvalidRecipient)
+			}
+		}
 	}
 	// Snapshot attachment bytes because the sender can delete the sent message.
 	inputs := make([]AttachmentInput, len(attachments))

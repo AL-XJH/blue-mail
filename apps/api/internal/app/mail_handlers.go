@@ -1657,6 +1657,9 @@ func (a *App) sendMailWithSource(ctx context.Context, user *User, mb *Mailbox, r
 	if len(allRecipients) > maxRecipientsPerMessage {
 		return nil, fmt.Errorf("%w: max %d", errTooManyRecipients, maxRecipientsPerMessage)
 	}
+	if err := a.validateLocalRecipientsDeliverable(ctx, allRecipients); err != nil {
+		return nil, err
+	}
 	req.Subject = normalizeMailSubject(req.Subject)
 	if strings.TrimSpace(req.Subject) == "" {
 		req.Subject = "(no subject)"

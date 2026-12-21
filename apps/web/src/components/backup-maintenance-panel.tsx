@@ -265,11 +265,14 @@ export function BackupMaintenanceProgress({
       <Button type="button" variant="outline" disabled={submitting || fetching} onClick={onRetry}>
         {uiText(fetching ? "正在查询维护状态" : "重新查询维护状态")}
       </Button>
-      {onDismiss && (status?.state === "succeeded" || status?.state === "failed") && (
-        <Button type="button" variant="ghost" disabled={submitting} onClick={onDismiss}>
-          {uiText("关闭此记录")}
-        </Button>
-      )}
+      {onDismiss &&
+        (status?.state === "succeeded" ||
+          status?.state === "failed" ||
+          status?.state === "needsRecovery") && (
+          <Button type="button" variant="ghost" disabled={submitting} onClick={onDismiss}>
+            {uiText("关闭此记录")}
+          </Button>
+        )}
     </div>
   )
 }
@@ -340,6 +343,12 @@ export function BackupMaintenancePanel({
   })
   const tracking = !!attempt && !finished(status.data)
   const polling = tracking && !maintenancePollingStopped(status.error)
+  React.useEffect(() => {
+    if (attempt && status.error instanceof ApiError && status.error.status === 404) {
+      setAttempt(null)
+      setError(uiText("覆盖恢复状态记录已不存在，已清除本地请求编号，可重新发起"))
+    }
+  }, [attempt, status.error])
 
   async function submit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault()

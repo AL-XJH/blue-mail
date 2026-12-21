@@ -41,6 +41,19 @@ elif [ -n "${BLUE_MAIL_TLS_CERT_FILE:-}" ] && [ -n "${BLUE_MAIL_TLS_KEY_FILE:-}"
 	KEY="$BLUE_MAIL_TLS_KEY_FILE"
 fi
 
+# 证书文件可读不代表能用：损坏/空文件/私钥与证书不配对都会让 nginx -t
+# 失败，entrypoint 随之退出、容器重启循环，后台也进不去换证书。发现坏证书
+# 直接退回 http + snakeoil（Postfix/Dovecot 用 snakeoil），保留后台可修复。
+if [ -n "$CERT" ]; then
+	CERT_PUB="$(openssl x509 -in "$CERT" -noout -pubkey 2>/dev/null || true)"
+	KEY_PUB="$(openssl pkey -in "$KEY" -pubout 2>/dev/null || true)"
+	if [ -z "$CERT_PUB" ] || [ -z "$KEY_PUB" ] || [ "$CERT_PUB" != "$KEY_PUB" ]; then
+		echo "warning: TLS 证书/私钥损坏或不配对，回退到 HTTP + snakeoil：$CERT" >&2
+		CERT=""
+		KEY=""
+	fi
+fi
+
 TMP_CONF="$(mktemp)"
 BACKUP=""
 if [ -s "$TARGET" ]; then

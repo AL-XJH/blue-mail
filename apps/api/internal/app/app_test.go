@@ -2208,8 +2208,8 @@ func TestCatchAllStoresUnregisteredMailForAdminOnly(t *testing.T) {
 		"text":    "default disabled",
 	}
 	var sent MailMessage
-	if code := admin.do("POST", "/api/mail/send", payload, &sent); code != http.StatusCreated {
-		t.Fatalf("send disabled catch-all code=%d", code)
+	if code := admin.do("POST", "/api/mail/send", payload, &sent); code != http.StatusBadRequest {
+		t.Fatalf("send disabled catch-all code=%d, want 400", code)
 	}
 	var list struct {
 		Items []MailMessage `json:"items"`

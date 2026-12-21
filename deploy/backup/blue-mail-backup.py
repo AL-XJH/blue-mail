@@ -197,6 +197,10 @@ def check_config(config):
         require(not network.get("external"), "external networks require a separate recovery plan")
     service = config["services"]["blue-mail"]
     for mount in service.get("volumes", []):
+        if mount.get("type") == "volume" and mount.get("target") == "/var/spool/postfix":
+            # The Compose-managed spool volume is deliberately drained/verified
+            # empty below instead of being archived; it must not make backups fail.
+            continue
         require(mount.get("type") in ("bind", "tmpfs"),
                 "volume/anonymous persistent volumes are unsupported; refusing an incomplete set")
     require(not service.get("devices") and not service.get("volumes_from"),
@@ -425,7 +429,16 @@ def backup():
         roots[str(path)] = relative
         return relative
 
+    spool_target = "/var/spool/postfix"
     for mount in service.get("volumes", []):
+        if mount["type"] == "volume":
+            if mount.get("target") != spool_target:
+                continue
+            live = actual.pop(spool_target, None)
+            require(live and live["Type"] == "volume" and
+                    str(live.get("Name", "")).endswith("postfix-spool"),
+                    "compose and live Postfix spool volume differ; reconcile deployment before backing up")
+            continue
         if mount["type"] != "bind":
             continue
         path = Path(mount["source"])

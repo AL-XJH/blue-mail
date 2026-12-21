@@ -5383,6 +5383,7 @@ function UserActions({
       role: "admin" | "user"
       disabled: boolean
       permissionGroupIds?: string[]
+      currentPassword?: string
     }) => api.updateUser(user.id, payload),
     onSuccess: () => {
       setPendingStatus(null)
@@ -5393,10 +5394,14 @@ function UserActions({
   })
   // 只提交这次真的要改的字段。整份行快照会把并发管理员改过的显示名、
   // 权限组按旧值写回去，而且不会有任何提示。
-  function quickPatch(patch: Partial<{ role: "admin" | "user"; disabled: boolean }>) {
+  function quickPatch(
+    patch: Partial<{ role: "admin" | "user"; disabled: boolean }>,
+    currentPassword?: string
+  ) {
     update.mutate({
       role: patch.role || user.role,
       disabled: patch.disabled ?? user.disabled,
+      currentPassword: patch.role ? currentPassword || "" : undefined,
     })
   }
   if (!canUpdate && !canResetPassword && !onDelete) return null
@@ -5508,13 +5513,14 @@ function UserActions({
         }
         confirmText={pendingRoleChange === "admin" ? "设为超级管理员" : "设为普通用户"}
         destructive={pendingRoleChange === "user"}
+        requirePassword
         pending={update.isPending}
         onOpenChange={(open) => {
           if (!open && !update.isPending) setPendingRoleChange(null)
         }}
-        onConfirm={() => {
+        onConfirm={(password) => {
           if (pendingRoleChange !== null && !user.protected && !update.isPending)
-            quickPatch({ role: pendingRoleChange })
+            quickPatch({ role: pendingRoleChange }, password || "")
         }}
       />
       {canUpdate && (
@@ -5758,6 +5764,7 @@ function EditUserDialog({
     setDisabled(user.disabled ? "disabled" : "active")
     setPermissionGroupIds(assignableUserGroupIDs(user))
   }, [user, open])
+  const roleChanged = role !== user.role
   const mut = useMutation({
     mutationFn: (form: FormData) =>
       api.updateUser(user.id, {
@@ -5765,6 +5772,7 @@ function EditUserDialog({
         role,
         disabled: disabled === "disabled",
         permissionGroupIds: role === "user" ? permissionGroupIds : [],
+        currentPassword: roleChanged ? String(form.get("currentPassword") || "") : undefined,
       }),
     onSuccess: () => {
       invalidateAdmin(qc)
@@ -5815,6 +5823,14 @@ function EditUserDialog({
               disabled={user.protected}
             />
           </div>
+          {roleChanged && (
+            <Field
+              name="currentPassword"
+              label={uiText("你的当前密码（确认身份变更）")}
+              type="password"
+              required
+            />
+          )}
           {role === "user" && !user.protected && (
             <PermissionGroupPicker
               groups={permissionGroups}

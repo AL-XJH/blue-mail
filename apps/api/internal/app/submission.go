@@ -377,25 +377,26 @@ func (s *submissionSession) Rcpt(to string, _ *smtpserver.RcptOptions) error {
 			return err
 		}
 	}
-	if strings.TrimSpace(s.app.config().SMTPHost) == "" {
+	{
 		ctx, cancel := submissionContext()
 		defer cancel()
 		local, err := s.app.localDomainIsActive(ctx, to)
 		if err != nil {
 			return smtpError(451, smtpserver.EnhancedCode{4, 3, 0}, "recipient lookup failed")
 		}
-		if !local {
+		if local {
+			// #12：本域地址无论是否配了中继都必须真的有去处（邮箱/别名/收件目标/catch-all），
+			// 否则 250 收下后投递阶段找不到目标，信被静默丢弃。
+			targets, unknown, err := s.app.localRecipientTargets(ctx, []string{to})
+			if err != nil {
+				return smtpError(451, smtpserver.EnhancedCode{4, 3, 0}, "recipient lookup failed")
+			}
+			if len(targets) == 0 && len(unknown) == 0 {
+				return smtpError(550, smtpserver.EnhancedCode{5, 1, 1}, "no such recipient")
+			}
+		} else if strings.TrimSpace(s.app.config().SMTPHost) == "" {
 			// 没配中继时不能假装接受外域收件人：以前会回 250，然后静默丢掉。
 			return smtpError(550, smtpserver.EnhancedCode{5, 7, 1}, "relay not configured for this domain")
-		}
-		// #12：本域地址也必须真的有去处（邮箱/别名/收件目标/catch-all），
-		// 否则 250 收下后投递阶段找不到目标，信被静默丢弃。
-		targets, unknown, err := s.app.localRecipientTargets(ctx, []string{to})
-		if err != nil {
-			return smtpError(451, smtpserver.EnhancedCode{4, 3, 0}, "recipient lookup failed")
-		}
-		if len(targets) == 0 && len(unknown) == 0 {
-			return smtpError(550, smtpserver.EnhancedCode{5, 1, 1}, "no such recipient")
 		}
 	}
 	s.recipients = append(s.recipients, to)

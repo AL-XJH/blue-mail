@@ -500,6 +500,7 @@ export const api = {
       role: "admin" | "user"
       disabled: boolean
       permissionGroupIds?: string[]
+      currentPassword?: string
     }
   ) =>
     request<AdminUser>(`/api/admin/users/${id}`, { method: "POST", body: JSON.stringify(payload) }),

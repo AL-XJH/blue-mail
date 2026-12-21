@@ -4529,9 +4529,13 @@ function RuleDialog({
     .filter((item) => item.type !== "label" || item.value || item.labelId)
     .filter((item) => item.type !== "move" || item.value)
     .filter((item) => item.type !== "forward" || isForwardEmail(item.value))
+  const incompleteConditions = validConditions.length !== conditions.length
+  const incompleteActions = validActions.length !== actions.length
   const canCreate =
     validConditions.length > 0 &&
     validActions.length > 0 &&
+    !incompleteConditions &&
+    !incompleteActions &&
     !pending &&
     (telegramReady || !validActions.some((item) => item.type === "telegram"))
 
@@ -4739,6 +4743,13 @@ function RuleDialog({
               </div>
             </div>
           </div>
+          {(incompleteConditions || incompleteActions) && (
+            <div role="alert" className="px-4 pt-2 text-sm text-destructive sm:px-8">
+              {incompleteConditions
+                ? uiText("存在未填完整的条件，请补全或删除该行后再创建。")
+                : uiText("存在未填完整的动作，请补全或删除该行后再创建。")}
+            </div>
+          )}
           <DialogFooter className="gap-2 border-t px-4 py-4 sm:px-8 sm:py-5 [&>button]:w-full sm:[&>button]:w-auto">
             <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
               {uiText("取消")}

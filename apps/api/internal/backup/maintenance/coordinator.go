@@ -100,7 +100,7 @@ func Run(ctx context.Context, cfg Config, controller Controller, actions Actions
 		return c.state, err
 	}
 	var info install.JournalInfo
-	err = c.call(ctx, false, func(ctx context.Context) error { var err error; info, err = actions.Install(ctx); return err })
+	err = c.callLong(ctx, func(ctx context.Context) error { var err error; info, err = actions.Install(ctx); return err })
 	if info.Path != "" {
 		c.state.Transaction = info
 	}
@@ -214,7 +214,7 @@ func Recover(ctx context.Context, cfg Config, controller Controller, actions Act
 		if err := c.save("failed", "rollback"); err != nil {
 			return c.state, err
 		}
-		if err := c.call(ctx, false, func(ctx context.Context) error { return actions.Rollback(ctx, c.state.Transaction) }); err != nil {
+		if err := c.callLong(ctx, func(ctx context.Context) error { return actions.Rollback(ctx, c.state.Transaction) }); err != nil {
 			return c.recordFailure("rollback_failed")
 		}
 		c.state.RollbackCompleted = true
@@ -243,6 +243,22 @@ func Recover(ctx context.Context, cfg Config, controller Controller, actions Act
 		return c.startCommitted(ctx)
 	}
 	return c.startOriginal(ctx)
+}
+
+func (c *coordinator) callLong(ctx context.Context, action func(context.Context) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if VerifyPinnedFiles(c.cfg) != nil {
+		return ErrConfig
+	}
+	// Install/Validate/Recreate copy and hash whole mail trees; the fixed
+	// stepTimeout cap (max 300s) turns large recoveries into permanent failures.
+	// Bound these by the coordinator's overall budget instead of a per-step cap.
+	if err := action(ctx); err != nil {
+		return err
+	}
+	return ctx.Err()
 }
 
 func (c *coordinator) call(ctx context.Context, health bool, action func(context.Context) error) error {
@@ -306,7 +322,7 @@ func (c *coordinator) validate(ctx context.Context, committed bool) error {
 	if err := c.save("installed", pending); err != nil {
 		return err
 	}
-	if err := c.call(ctx, false, func(ctx context.Context) error { return validation(ctx, c.state.Transaction) }); err != nil {
+	if err := c.callLong(ctx, func(ctx context.Context) error { return validation(ctx, c.state.Transaction) }); err != nil {
 		return err
 	}
 	return c.call(ctx, false, func(ctx context.Context) error { return c.controller.VerifyStopped(ctx, c.cfg) })
@@ -317,7 +333,7 @@ func (c *coordinator) startCommitted(ctx context.Context) (State, error) {
 		return c.state, err
 	}
 	c.state.ServicesStopped = false
-	if err := c.call(ctx, false, func(ctx context.Context) error { return c.controller.Recreate(ctx, c.cfg) }); err != nil {
+	if err := c.callLong(ctx, func(ctx context.Context) error { return c.controller.Recreate(ctx, c.cfg) }); err != nil {
 		return c.failAfterCommit("recreate_failed")
 	}
 	if err := c.save("starting", "health"); err != nil {
