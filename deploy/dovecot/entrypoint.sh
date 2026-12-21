@@ -59,7 +59,7 @@ sed -i "s#^auth_policy_server_url = .*#auth_policy_server_url = ${AUTH_POLICY_UR
 # 单容器默认把 LMTP/auth 只绑 loopback；多容器 stack 通过 mail-core 专用网络
 # 连接 Postfix，入口脚本显式放开到该私有网段。
 if [ -n "${BLUE_MAIL_DOVECOT_PRIVATE_ADDR:-}" ]; then
-	sed -i "s/address = 127.0.0.1/address = ${BLUE_MAIL_DOVECOT_PRIVATE_ADDR}/g" /etc/dovecot/dovecot.conf
+	sed -i "s/listen = 127.0.0.1/listen = ${BLUE_MAIL_DOVECOT_PRIVATE_ADDR}/g" /etc/dovecot/dovecot.conf
 fi
 # Printed so an operator can confirm the address is right for their topology: a
 # wrong one does not fail loudly, it just stops enforcing IMAP/POP3 rate limits.
