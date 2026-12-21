@@ -42,7 +42,7 @@ const VERIFICATION_WINDOW = 24
 // 独立成行的验证码：Spaceship 这类模板把码单独放一行、与「临时验证码」那句
 // 隔了上百字符，24 字窗口够不到（实测 e24df7）。关键词之后最多再看 8 行。
 const VERIFICATION_STANDALONE_LINES = 8
-const STANDALONE_CODE = /^[0-9A-Za-z]{4,8}$/
+const STANDALONE_CODE = /^[0-9A-Za-z]{4,8}$|^[0-9A-Za-z]{3,4}[-–—][0-9A-Za-z]{3,4}$/
 
 // URL 参数里的数字不算验证码（?code=8800 / /8800.html）。只有紧挨着分隔符、
 // 且确实处在 URL 上下文里时才跳过，避免漏掉 "验证码=857149"、"code-1234"。
@@ -65,6 +65,18 @@ function codeInWindow(line: string, start: number): string {
   const numeric = /\b(\d{4,8})\b/g
   let match: RegExpExecArray | null
   while ((match = numeric.exec(rest))) {
+    if (Array.from(rest.slice(0, match.index)).length > VERIFICATION_WINDOW) break
+    if (!gluedToUrl(line, start + match.index)) return match[1]
+  }
+  // "Grok sign-in code: 501-126" 这类用连字符分组、每组 3~4 位的验证码。
+  const grouped = /\b(\d{3,4}\s*[-–—]\s*\d{3,4})\b/g
+  while ((match = grouped.exec(rest))) {
+    if (Array.from(rest.slice(0, match.index)).length > VERIFICATION_WINDOW) break
+    if (!gluedToUrl(line, start + match.index)) return match[1].replace(/\s*[-–—]\s*/g, "-")
+  }
+  // 常见的字母+数字分组码，如 ABC-123 / A1B-2C3。
+  const groupedMixed = /\b(?=[A-Za-z0-9]*\d)([A-Za-z0-9]{3,4}[-–—][A-Za-z0-9]{3,4})\b/g
+  while ((match = groupedMixed.exec(rest))) {
     if (Array.from(rest.slice(0, match.index)).length > VERIFICATION_WINDOW) break
     if (!gluedToUrl(line, start + match.index)) return match[1]
   }

@@ -30,10 +30,14 @@ var (
 	// 只认英文「<码> … confirmation/verification … code」结构，避免把订单号当验证码。
 	verificationCodeFirstPattern = regexp.MustCompile(`(?i)\b(\d{4,8})\b[^\n]{0,48}?\b(?:confirmation|verification|security|login|sign[\s-]?in|authentication|access|one[\s-]?time|validation)\s+code\b`)
 	verificationNumericPattern   = regexp.MustCompile(`\b(\d{4,8})\b`)
-	verificationMixedPattern     = regexp.MustCompile(`\b([0-9A-Za-z]{5,8})\b`)
+	// "Grok sign-in code: 501-126" 这类按 3~4 位分组的连字符验证码。
+	verificationGroupedPattern      = regexp.MustCompile(`\b(\d{3,4}\s*[-–—]\s*\d{3,4})\b`)
+	verificationGroupedMixedPattern = regexp.MustCompile(`\b([A-Za-z0-9]{3,4}[-–—][A-Za-z0-9]{3,4})\b`)
+	verificationDashSpacePattern    = regexp.MustCompile(`\s*[-–—]\s*`)
+	verificationMixedPattern        = regexp.MustCompile(`\b([0-9A-Za-z]{5,8})\b`)
 	// 独立成行的验证码：Spaceship 这类模板把码单独放一行、与「临时验证码」那句
 	// 隔了上百字符，24 字窗口够不到（实测 e24df7）。
-	verificationStandalonePattern = regexp.MustCompile(`^[0-9A-Za-z]{4,8}$`)
+	verificationStandalonePattern = regexp.MustCompile(`^(?:[0-9A-Za-z]{4,8}|[0-9A-Za-z]{3,4}[-–—][0-9A-Za-z]{3,4})$`)
 )
 
 // verificationStandaloneLines 关键词之后最多再看这么多行：模板通常会在关键词
@@ -79,6 +83,23 @@ func codeInWindow(rest string) string {
 		}
 		if !gluedToURL(rest, loc[2]) {
 			return rest[loc[2]:loc[3]]
+		}
+	}
+	for _, loc := range verificationGroupedPattern.FindAllStringSubmatchIndex(rest, -1) {
+		if utf8.RuneCountInString(rest[:loc[2]]) > verificationWindow {
+			break
+		}
+		if !gluedToURL(rest, loc[2]) {
+			return verificationDashSpacePattern.ReplaceAllString(rest[loc[2]:loc[3]], "-")
+		}
+	}
+	for _, loc := range verificationGroupedMixedPattern.FindAllStringSubmatchIndex(rest, -1) {
+		if utf8.RuneCountInString(rest[:loc[2]]) > verificationWindow {
+			break
+		}
+		code := rest[loc[2]:loc[3]]
+		if strings.ContainsAny(code, "0123456789") && !gluedToURL(rest, loc[2]) {
+			return code
 		}
 	}
 	for _, loc := range verificationMixedPattern.FindAllStringSubmatchIndex(rest, -1) {

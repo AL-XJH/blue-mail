@@ -72,6 +72,18 @@ func TestExtractVerificationCode(t *testing.T) {
 			want:    "4402",
 		},
 		{
+			name:    "Grok 连字符验证码",
+			subject: "Grok sign-in code: 501-126",
+			text:    "Grok sign-in code: 501-126",
+			want:    "501-126",
+		},
+		{
+			name:    "连字符分组验证码独立成行",
+			subject: "Your sign-in code",
+			text:    "Grok sign-in code:\n\n501-126\n\nIgnore this email if you did not request it.",
+			want:    "501-126",
+		},
+		{
 			name:    "证书码这类字母数字混合",
 			subject: "Your login code",
 			text:    "Your one-time code: A1B2C3",
