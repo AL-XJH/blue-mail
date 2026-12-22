@@ -72,6 +72,12 @@ func TestExtractVerificationCode(t *testing.T) {
 			want:    "4402",
 		},
 		{
+			name:    "中文输入以下数字",
+			subject: "【栖影 HDHaven】邮箱绑定确认",
+			text:    "您好：\n\n您正在绑定栖影 HDHaven 邮箱，请在网页中输入以下数字：\n\n130389\n\n该数字 10 分钟内有效，请勿告知他人。",
+			want:    "130389",
+		},
+		{
 			name:    "HTML 去空格后验证码紧跟大写单词",
 			subject: "Your confirmation code to lift the transfer lock",
 			text:    "Your confirmation code is:510862The code is valid for 15 minutes.",

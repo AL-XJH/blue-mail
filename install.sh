@@ -31,7 +31,7 @@ set -euo pipefail
 umask 077
 
 REPO="AL-XJH/blue-mail"
-VERSION="${BLUE_MAIL_VERSION:-v1.1.27}"
+VERSION="${BLUE_MAIL_VERSION:-v1.1.28}"
 DIR="${BLUE_MAIL_DIR:-/opt/blue-mail}"
 HTTP_PORT="${BLUE_MAIL_HTTP_PORT:-80}"
 HTTPS_PORT="${BLUE_MAIL_HTTPS_PORT:-443}"

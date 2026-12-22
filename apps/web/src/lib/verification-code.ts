@@ -7,7 +7,7 @@
 // 改成「关键词后面一小段窗口内」取值：真验证码永远紧跟在关键词后面
 // （验证码：857149 / code is 638204 / passcode 5521），而营销文里的数字离关键词很远。
 const VERIFICATION_KEYWORD =
-  /(验证码|校验码|动态码|安全码|确认码|一次性(?:代码|密码|验证码|口令)|临时(?:代码|密码|验证码|口令)|登录(?:代码|密码|码)|认证代码|verification\s*code|verify\s*code|confirmation\s*code|single[\s-]?use\s*code|security\s*code|login\s*code|sign[\s-]?in\s*code|authentication\s*code|passcode|認証コード|確認コード|セキュリティコード|ログインコード|サインインコード|ワンタイム(?:パスワード|コード)|一時(?:パスワード|コード|認証コード|確認コード|ログインコード)|コード|one[\s-]?time\s*(?:code|password)|\botp\b|\bcode\b)/gi
+  /(验证码|校验码|动态码|安全码|确认码|绑定确认|输入以下数字|填写以下数字|输入此数字|一次性(?:代码|密码|验证码|口令)|临时(?:代码|密码|验证码|口令)|登录(?:代码|密码|码)|认证代码|verification\s*code|verify\s*code|confirmation\s*code|single[\s-]?use\s*code|security\s*code|login\s*code|sign[\s-]?in\s*code|authentication\s*code|passcode|認証コード|確認コード|セキュリティコード|ログインコード|サインインコード|ワンタイム(?:パスワード|コード)|一時(?:パスワード|コード|認証コード|確認コード|ログインコード)|コード|one[\s-]?time\s*(?:code|password)|\botp\b|\bcode\b)/gi
 
 // 有些服务把说明写成一句话，验证码放在句末：
 // "Please enter the code to verify your account. 264248"

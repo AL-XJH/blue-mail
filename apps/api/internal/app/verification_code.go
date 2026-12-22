@@ -20,7 +20,7 @@ import (
 var japanesePromoCodeSuffix = regexp.MustCompile(`(?:クーポン|プロモ(?:ーション)?|割引|紹介|招待|キャンペーン|ポイント|ギフト|特典|商品|シリアル|郵便|エラー|二次元)\s*コード\s*[:：]?\s*$`)
 
 var (
-	verificationKeywordPattern = regexp.MustCompile(`(?i)(验证码|校验码|动态码|安全码|确认码|一次性(?:代码|密码|验证码|口令)|临时(?:代码|密码|验证码|口令)|登录(?:代码|密码|码)|认证代码|verification\s*code|verify\s*code|confirmation\s*code|single[\s-]?use\s*code|security\s*code|login\s*code|sign[\s-]?in\s*code|authentication\s*code|passcode|認証コード|確認コード|セキュリティコード|ログインコード|サインインコード|ワンタイム(?:パスワード|コード)|一時(?:パスワード|コード|認証コード|確認コード|ログインコード)|コード|one[\s-]?time\s*(?:code|password)|\botp\b)`)
+	verificationKeywordPattern = regexp.MustCompile(`(?i)(验证码|校验码|动态码|安全码|确认码|绑定确认|输入以下数字|填写以下数字|输入此数字|一次性(?:代码|密码|验证码|口令)|临时(?:代码|密码|验证码|口令)|登录(?:代码|密码|码)|认证代码|verification\s*code|verify\s*code|confirmation\s*code|single[\s-]?use\s*code|security\s*code|login\s*code|sign[\s-]?in\s*code|authentication\s*code|passcode|認証コード|確認コード|セキュリティコード|ログインコード|サインインコード|ワンタイム(?:パスワード|コード)|一時(?:パスワード|コード|認証コード|確認コード|ログインコード)|コード|one[\s-]?time\s*(?:code|password)|\botp\b)`)
 	// 有些服务把说明写成一句话，验证码放在句末：
 	// "Please enter the code to verify your account. 264248"
 	// 通用窗口只有 24 字，够不到句末数字；只在明确的
