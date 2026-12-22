@@ -556,12 +556,13 @@ html[data-input="pointer"] .mail-focus-row:focus-visible {
 /* ===== 选中文本 ===== */
 ::selection {
   background-color: hsl(var(--primary) / 0.15);
-  color: hsl(var(--foreground));
+  color: inherit;
 }
 
 /* 写信区选中彩色文字时保持原色，避免选区把刚设置的颜色覆盖掉 */
 .composer-editor ::selection {
   color: inherit;
+  -webkit-text-fill-color: inherit;
 }
 
 /* 居中对齐/右对齐的列表把标记也放进文字流，否则项目符号仍贴左 */
@@ -570,6 +571,15 @@ html[data-input="pointer"] .mail-focus-row:focus-visible {
 .composer-editor .ProseMirror ul[style*="text-align: right"],
 .composer-editor .ProseMirror ol[style*="text-align: right"] {
   list-style-position: inside;
+}
+
+/* 列表项里 Tiptap 用块级 <p>；居中时 inside 标记会和段落拆成两行。
+   只在居中/居右列表里把段落改成行内，让「1. 文本」保持同一行。 */
+.composer-editor .ProseMirror ul[style*="text-align: center"] > li > p,
+.composer-editor .ProseMirror ol[style*="text-align: center"] > li > p,
+.composer-editor .ProseMirror ul[style*="text-align: right"] > li > p,
+.composer-editor .ProseMirror ol[style*="text-align: right"] > li > p {
+  display: inline;
 }
 
 /* ===== 隐藏调试工具浮层 ===== */
