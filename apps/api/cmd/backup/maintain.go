@@ -146,11 +146,9 @@ func executeMaintenanceWithProgress(ctx context.Context, mode string, cfg mainte
 		return maintenance.ReadState(cfg)
 	}
 	if mode == "maintain" {
-		seconds := cfg.StepTimeoutSeconds
-		if seconds == 0 {
-			seconds = 60
-		}
-		checkCtx, cancel := context.WithTimeout(ctx, time.Duration(seconds)*time.Second)
+		// 前置校验可能要整树读盘/算 hash 几分钟到几十分钟；不再套 60s/300s
+		// stepTimeout，只受 CLI 总预算约束。
+		checkCtx, cancel := context.WithTimeout(ctx, 2*time.Hour)
 		staged, reportSHA, err := resolveMaintenanceSource(checkCtx, cfg)
 		if err == nil {
 			err = backup.VerifyStagedOnlineReport(checkCtx, staged, reportSHA, cfg.Driver)

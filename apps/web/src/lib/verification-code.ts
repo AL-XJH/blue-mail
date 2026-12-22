@@ -14,11 +14,11 @@ const VERIFICATION_KEYWORD =
 // 通用窗口只有 24 字，够不到句末数字；只在明确的
 // enter ... code ... verify/account 结构里放宽窗口，避免营销邮件误判。
 const VERIFICATION_INSTRUCTION =
-  /\b(?:enter|input|type|use|submit)\b[^\n]{0,40}?\bcode\b[^\n]{0,80}?\b(?:verify|verification|confirm|account|login|sign[\s-]?in)\b[^\n]{0,40}?\b(\d{4,8})\b/i
+  /\b(?:enter|input|type|use|submit)\b[^\n]{0,40}?\bcode\b[^\n]{0,80}?\b(?:verify|verification|confirm|account|login|sign[\s-]?in)\b[^\n]{0,40}?\b(\d{3,4}\s*[-–—]\s*\d{3,4}|\d{4,8})\b/i
 
 // 验证码在关键词前面：「128419 is your Altare confirmation code」。
 const VERIFICATION_CODE_FIRST =
-  /\b(\d{4,8})\b[^\n]{0,48}?\b(?:confirmation|verification|security|login|sign[\s-]?in|authentication|access|one[\s-]?time|validation)\s+code\b/i
+  /\b(\d{3,4}\s*[-–—]\s*\d{3,4}|\d{4,8})\b[^\n]{0,48}?\b(?:confirmation|verification|security|login|sign[\s-]?in|authentication|access|one[\s-]?time|validation)\s+code\b/i
 
 // 「promo code」「coupon code」后面的内容是优惠码，不是验证码
 const PROMO_CODE =
@@ -62,20 +62,27 @@ function gluedToUrl(line: string, index: number): boolean {
 
 function codeInWindow(line: string, start: number): string {
   const rest = line.slice(start)
-  const numeric = /\b(\d{4,8})\b/g
   let match: RegExpExecArray | null
-  while ((match = numeric.exec(rest))) {
-    if (Array.from(rest.slice(0, match.index)).length > VERIFICATION_WINDOW) break
-    if (!gluedToUrl(line, start + match.index)) return match[1]
-  }
-  // "Grok sign-in code: 501-126" 这类用连字符分组、每组 3~4 位的验证码。
+  // "Grok sign-in code: 501-126" 这类用连字符分组、每组 3~4 位的验证码，
+  // 必须先于裸数字匹配，否则 1234-5678 会被截成 1234。
   const grouped = /\b(\d{3,4}\s*[-–—]\s*\d{3,4})\b/g
   while ((match = grouped.exec(rest))) {
     if (Array.from(rest.slice(0, match.index)).length > VERIFICATION_WINDOW) break
     if (!gluedToUrl(line, start + match.index)) return match[1].replace(/\s*[-–—]\s*/g, "-")
   }
+  const numeric = /\b(\d{4,8})\b/g
+  while ((match = numeric.exec(rest))) {
+    if (Array.from(rest.slice(0, match.index)).length > VERIFICATION_WINDOW) break
+    if (
+      /(?:^|[^0-9])$/.test(rest.slice(0, match.index)) &&
+      rest[match.index + match[0].length] === "-"
+    ) {
+      continue
+    }
+    if (!gluedToUrl(line, start + match.index)) return match[1]
+  }
   // 常见的字母+数字分组码，如 ABC-123 / A1B-2C3。
-  const groupedMixed = /\b(?=[A-Za-z0-9]*\d)([A-Za-z0-9]{3,4}[-–—][A-Za-z0-9]{3,4})\b/g
+  const groupedMixed = /\b(?=[A-Za-z0-9-]*\d)([A-Za-z0-9]{3,4}[-–—][A-Za-z0-9]{3,4})\b/g
   while ((match = groupedMixed.exec(rest))) {
     if (Array.from(rest.slice(0, match.index)).length > VERIFICATION_WINDOW) break
     if (!gluedToUrl(line, start + match.index)) return match[1]

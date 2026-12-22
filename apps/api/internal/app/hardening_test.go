@@ -265,6 +265,7 @@ func TestFailedRegistrationLeavesNoUserOrConsumedInvite(t *testing.T) {
 // send could cover up to maxRecipientsPerMessage recipients for the price of one.
 func TestSMTPDailyQuotaChargesPerRecipient(t *testing.T) {
 	a := newTestApp(t)
+	a.updateConfig(func(cfg *Config) { cfg.SMTPHost = "relay.example.test" })
 	ts := httptest.NewServer(a.Router())
 	defer ts.Close()
 	admin := &testClient{t: t, server: ts}

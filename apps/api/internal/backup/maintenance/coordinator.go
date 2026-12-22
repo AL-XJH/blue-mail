@@ -413,7 +413,7 @@ func (c *coordinator) failBeforeCommit(code string, stopAttempted, installAttemp
 		if err := c.save("failed", "rollback"); err != nil {
 			return c.state, err
 		}
-		if err := c.call(cleanup, false, func(ctx context.Context) error { return c.actions.Rollback(ctx, c.state.Transaction) }); err != nil {
+		if err := c.callLong(cleanup, func(ctx context.Context) error { return c.actions.Rollback(ctx, c.state.Transaction) }); err != nil {
 			return c.recordFailure("rollback_failed")
 		}
 		c.state.RollbackCompleted = true
@@ -470,7 +470,13 @@ func safeTransaction(cfg Config, info install.JournalInfo) bool {
 // exceed after only the stop sequence. One extra step leaves margin for those
 // operations.
 func cleanupTimeout(cfg Config) time.Duration {
-	return 6*stepTimeout(cfg) + healthTimeout(cfg)
+	step := stepTimeout(cfg)
+	// Rollback restores whole trees; keep at least 30 minutes per cleanup step
+	// so a large recovery does not turn into needsRecovery due to the 60s/300s cap.
+	if step < 30*time.Minute {
+		step = 30 * time.Minute
+	}
+	return 6*step + healthTimeout(cfg)
 }
 
 func lockProject(cfg Config) (func(), error) {

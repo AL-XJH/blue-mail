@@ -43,6 +43,7 @@ import {
   Link,
   List,
   ListOrdered,
+  Minus,
   Paperclip,
   Plus,
   Quote,
@@ -255,6 +256,7 @@ export function ComposeDialog({
   const [sendIntent, setSendIntent] = React.useState<ComposeSendIntent | null>(null)
   const sendStartedRef = React.useRef(false)
   const preparingRef = React.useRef(false)
+  const prepareSeqRef = React.useRef(0)
   const sentRecipientsRef = React.useRef<Set<string>>(new Set())
   const lastSavedPayloadRef = React.useRef<DraftPayloadSnapshot | null>(null)
   const draftIdRef = React.useRef(draft?.id || "")
@@ -548,6 +550,12 @@ export function ComposeDialog({
     if (sendStartedRef.current) {
       onOpenChange(false)
       return
+    }
+    if (preparingRef.current) {
+      // 准备/编码附件期间点取消或关窗：递增代次作废在途准备，完成时不会
+      // 再落入确认框或发出这封邮件。
+      prepareSeqRef.current += 1
+      preparingRef.current = false
     }
     // 关闭前把所有未落盘内容写掉。第一次 await 可能只是正在进行中的旧请求；
     // 用户在这期间继续输入会保持 dirty，再补一次。任何一次失败都保持窗口
@@ -985,19 +993,23 @@ export function ComposeDialog({
     // 普通/定时共用同步锁，覆盖编码、确认和请求；失败或取消确认才释放。
     if (preparingRef.current || sendStartedRef.current) return
     if (!attachmentsWithinLimit()) return
+    const seq = ++prepareSeqRef.current
     preparingRef.current = true
     try {
-      await prepareSendPrepared()
+      await prepareSendPrepared(seq)
     } catch (error) {
-      preparingRef.current = false
-      toast({ title: uiText("发送失败"), description: errorMessage(error) })
-      void flushDraft()
+      if (seq === prepareSeqRef.current) {
+        preparingRef.current = false
+        toast({ title: uiText("发送失败"), description: errorMessage(error) })
+        void flushDraft()
+      }
     }
   }
 
-  async function prepareSendPrepared() {
+  async function prepareSendPrepared(seq: number) {
     if (!selectedMailbox) return
     const attachments = await Promise.all(files.map(fileToAttachment))
+    if (seq !== prepareSeqRef.current) return
     // 收件人、主题、正文与幂等键统一取自 composePayload，避免与草稿保存路径漂移。
     const payload: SendPayload = { ...composePayload, mailboxId: selectedMailbox.id, attachments }
     const payloads = separateRecipientPayloads(payload, sendSeparately, draftClientTokenRef.current)
@@ -1006,7 +1018,7 @@ export function ComposeDialog({
       confirmText: sendSeparately && payloads.length > 1 ? "继续分别发送" : "继续发送",
       warnings: buildSendWarnings(attachments.length),
       onConfirm: () => {
-        if (sendStartedRef.current) return
+        if (sendStartedRef.current || seq !== prepareSeqRef.current) return
         sendStartedRef.current = true
         setSendIntent(null)
         send.mutate(payloads)
@@ -1048,19 +1060,23 @@ export function ComposeDialog({
     if (!recipientsValid()) return
     if (preparingRef.current || sendStartedRef.current) return
     if (!attachmentsWithinLimit()) return
+    const seq = ++prepareSeqRef.current
     preparingRef.current = true
     try {
-      await scheduleAtPrepared(sendAt)
+      await scheduleAtPrepared(sendAt, seq)
     } catch (error) {
-      preparingRef.current = false
-      toast({ title: uiText("定时发送失败"), description: errorMessage(error) })
-      void flushDraft()
+      if (seq === prepareSeqRef.current) {
+        preparingRef.current = false
+        toast({ title: uiText("定时发送失败"), description: errorMessage(error) })
+        void flushDraft()
+      }
     }
   }
 
-  async function scheduleAtPrepared(sendAt: string) {
+  async function scheduleAtPrepared(sendAt: string, seq: number) {
     if (!selectedMailbox) return
     const attachments = await Promise.all(files.map(fileToAttachment))
+    if (seq !== prepareSeqRef.current) return
     // 收件人、主题、正文与幂等键统一取自 composePayload，避免与草稿保存路径漂移。
     const payload: SendPayload = { ...composePayload, mailboxId: selectedMailbox.id, attachments }
     // 分别发送 + 定时：每个收件人排一条，整批共享 batchId；draftId 只挂第一
@@ -1078,7 +1094,7 @@ export function ComposeDialog({
       defaultDescription: uiMessage("发送时间：{0}", [{ date: sendAt }]),
       warnings: buildSendWarnings(attachments.length),
       onConfirm: () => {
-        if (sendStartedRef.current) return
+        if (sendStartedRef.current || seq !== prepareSeqRef.current) return
         sendStartedRef.current = true
         setSendIntent(null)
         scheduleSend.mutate(payloads)
@@ -1487,7 +1503,7 @@ function MailBodyComposer({
         allowBase64: true,
         HTMLAttributes: { style: "max-width:100%;height:auto;border-radius:8px;margin:12px 0;" },
       }),
-      TextAlign.configure({ types: ["heading", "paragraph"] }),
+      TextAlign.configure({ types: ["heading", "paragraph", "bulletList", "orderedList"] }),
       Placeholder.configure({ placeholder: () => uiText("输入正文") }),
       ScheduleCardNode,
     ],
@@ -1770,13 +1786,6 @@ function MailBodyComposer({
             >
               <Image className="h-4 w-4" />
               {uiText("图片链接")}
-            </DropdownMenuItem>
-            <DropdownMenuItem
-              className={composerMenuItemClass}
-              onSelect={() => editor?.chain().focus().setHorizontalRule().run()}
-            >
-              <span className="h-4 w-4 border-t border-current" aria-hidden />
-              {uiText("分隔线")}
             </DropdownMenuItem>
           </DropdownMenuContent>
         </DropdownMenu>
@@ -2123,6 +2132,13 @@ function MailBodyComposer({
           >
             <Code2 className="h-4 w-4" />
           </ToolbarButton>
+          <ToolbarButton
+            label={uiText("分隔线")}
+            disabled={!editor}
+            onClick={() => editor?.chain().focus().setHorizontalRule().run()}
+          >
+            <Minus className="h-4 w-4" />
+          </ToolbarButton>
         </div>
       )}
       <div
@@ -2346,7 +2362,9 @@ function ScheduleDialog({
           <Input
             name="title"
             placeholder={uiText("输入日程主题")}
-            className="h-11 border-0 border-b px-0 text-lg shadow-none focus-visible:ring-0"
+            autoFocus
+            aria-label={uiText("日程主题")}
+            className="h-11 text-lg"
           />
           <div className="grid gap-4">
             <ScheduleRow label={uiText("开始")}>

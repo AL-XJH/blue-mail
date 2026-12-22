@@ -68,6 +68,8 @@ func newTestApp(t *testing.T) *App {
 		PublicHostname:    "mail.example.test",
 		PublicBaseURL:     "http://localhost:5173",
 		AllowInsecureHTTP: true,
+		SMTPHost:          "relay.example.test",
+		SMTPPort:          "25",
 		AuthPolicySecret:  "test-auth-policy-secret",
 		// 单测不联网：建号探活默认关掉，单独有测试打开验证失败路径。
 		ExternalIMAPVerifyOnCreate: false,
@@ -1369,6 +1371,7 @@ func TestStartupRepairMarkerSkipsSteadyStateAndRerunsAfterNewMail(t *testing.T) 
 
 func TestMailRulesConditionGroupsAndActions(t *testing.T) {
 	a := newTestApp(t)
+	a.updateConfig(func(cfg *Config) { cfg.SMTPHost = "relay.example.test" })
 	ts := httptest.NewServer(a.Router())
 	defer ts.Close()
 	admin := &testClient{t: t, server: ts}

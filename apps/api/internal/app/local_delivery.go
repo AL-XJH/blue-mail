@@ -71,12 +71,36 @@ func (a *App) collectionForRecipient(ctx context.Context, address string) (strin
 	return id, err
 }
 
-// Only original envelope recipients generate domain copies. Unknown alias
-// destinations may use their fallback; generated destinations never recurse.
-func (a *App) localRecipientTargets(ctx context.Context, recipients []string) (map[string]bool, []string, error) {
-	targets := map[string]bool{}
-	unknown := []string{}
+type localDeliveryPlan struct {
+	Targets  map[string]bool
+	Unknown  []string
+	External []string
+	Missing  []string
+}
+
+// resolveLocalDelivery 按原始收件人展开本地邮箱、别名、统一收件与 catch-all：
+// 别名指向外域时记录到 External（由调用方入外发队列），指向不存在/停用地址
+// 时记录到 Missing；不再把一个别名里未解析的目的地静默吞掉。
+func (a *App) resolveLocalDelivery(ctx context.Context, recipients []string) (localDeliveryPlan, error) {
+	plan := localDeliveryPlan{Targets: map[string]bool{}, Unknown: []string{}, External: []string{}, Missing: []string{}}
 	seenUnknown := map[string]bool{}
+	seenExternal := map[string]bool{}
+	seenMissing := map[string]bool{}
+	addExternal := func(addr string) {
+		raw := strings.TrimSpace(addr)
+		key := normalizeEmail(raw)
+		if key != "" && !seenExternal[key] {
+			seenExternal[key] = true
+			plan.External = append(plan.External, raw)
+		}
+	}
+	addMissing := func(addr string) {
+		addr = normalizeEmail(addr)
+		if addr != "" && !seenMissing[addr] {
+			seenMissing[addr] = true
+			plan.Missing = append(plan.Missing, addr)
+		}
+	}
 	var resolve func(string, map[string]bool, int) (bool, error)
 	resolve = func(address string, seen map[string]bool, depth int) (bool, error) {
 		address = normalizeEmail(address)
@@ -101,7 +125,7 @@ func (a *App) localRecipientTargets(ctx context.Context, recipients []string) (m
 		}
 		matched := err == nil
 		if matched {
-			targets[id] = true
+			plan.Targets[id] = true
 		}
 		var destination string
 		err = a.db.QueryRowContext(ctx, "SELECT destination FROM aliases WHERE source=? AND enabled=1", address).Scan(&destination)
@@ -113,10 +137,34 @@ func (a *App) localRecipientTargets(ctx context.Context, recipients []string) (m
 		}
 		if err == nil {
 			matched = true // An explicit alias is not an unknown-address catch-all.
-			for _, dest := range strings.Split(destination, ",") {
-				if _, err := resolve(dest, seen, depth+1); err != nil {
+			destinations := strings.Split(destination, ",")
+			usable := false
+			for _, raw := range destinations {
+				dest := normalizeEmail(strings.TrimSpace(raw))
+				if dest == "" {
+					continue
+				}
+				local, err := a.localDomainIsActive(ctx, dest)
+				if err != nil {
 					return false, err
 				}
+				if !local {
+					addExternal(dest)
+					usable = true
+					continue
+				}
+				childMatched, err := resolve(dest, seen, depth+1)
+				if err != nil {
+					return false, err
+				}
+				if childMatched {
+					usable = true
+				} else {
+					addMissing(dest)
+				}
+			}
+			if !usable && !strings.Contains(destination, ",") && strings.TrimSpace(destination) == "" {
+				addMissing(address)
 			}
 		}
 		if !matched {
@@ -127,7 +175,7 @@ func (a *App) localRecipientTargets(ctx context.Context, recipients []string) (m
 				return false, err
 			}
 			if target != "" {
-				targets[target] = true
+				plan.Targets[target] = true
 				matched = true
 			} else if a.config().CatchAllEnabled && !seenUnknown[address] {
 				local, err := a.localDomainIsActive(ctx, address)
@@ -135,82 +183,82 @@ func (a *App) localRecipientTargets(ctx context.Context, recipients []string) (m
 					return false, err
 				}
 				if local {
-					unknown = append(unknown, address)
+					plan.Unknown = append(plan.Unknown, address)
 					seenUnknown[address] = true
 					matched = true
 				}
 			}
 		}
-		return matched, nil
-	}
-	for _, address := range recipients {
-		address = normalizeEmail(address)
-		matched, err := resolve(address, map[string]bool{}, 0)
-		if err != nil {
-			return nil, nil, err
-		}
-		target, err := a.collectionForRecipient(ctx, address)
-		if err != nil {
-			return nil, nil, err
-		}
-		if target != "" {
-			targets[target] = true
-		} else if !matched && a.config().CatchAllEnabled && !seenUnknown[address] {
+		if !matched {
 			local, err := a.localDomainIsActive(ctx, address)
 			if err != nil {
-				return nil, nil, err
+				return false, err
 			}
 			if local {
-				unknown = append(unknown, address)
-				seenUnknown[address] = true
+				addMissing(address)
 			}
 		}
+		return matched, nil
 	}
-	return targets, unknown, nil
+	for _, raw := range recipients {
+		address := normalizeEmail(raw)
+		local, err := a.localDomainIsActive(ctx, address)
+		if err != nil {
+			return localDeliveryPlan{}, err
+		}
+		if !local {
+			addExternal(raw)
+			continue
+		}
+		matched, err := resolve(address, map[string]bool{}, 0)
+		if err != nil {
+			return localDeliveryPlan{}, err
+		}
+		_ = matched
+		target, err := a.collectionForRecipient(ctx, address)
+		if err != nil {
+			return localDeliveryPlan{}, err
+		}
+		if target != "" {
+			plan.Targets[target] = true
+		}
+	}
+	return plan, nil
+}
+
+func (a *App) localRecipientTargets(ctx context.Context, recipients []string) (map[string]bool, []string, error) {
+	plan, err := a.resolveLocalDelivery(ctx, recipients)
+	if err != nil {
+		return nil, nil, err
+	}
+	return plan.Targets, plan.Unknown, nil
 }
 
 // validateLocalRecipientsDeliverable 在真正保存 Sent/扣额度前确认本域收件人
 // 有邮箱、别名去处、统一收件或 catch-all；否则配了中继也会静默丢信。
 func (a *App) validateLocalRecipientsDeliverable(ctx context.Context, recipients []string) error {
-	missing := []string{}
-	for _, addr := range recipients {
-		local, err := a.localDomainIsActive(ctx, addr)
-		if err != nil {
-			return err
-		}
-		if !local {
-			continue
-		}
-		targets, unknown, err := a.localRecipientTargets(ctx, []string{addr})
-		if err != nil {
-			return err
-		}
-		if len(targets) == 0 && len(unknown) == 0 {
-			missing = append(missing, addr)
-		}
+	plan, err := a.resolveLocalDelivery(ctx, recipients)
+	if err != nil {
+		return err
 	}
-	if len(missing) > 0 {
-		return fmt.Errorf("%w: 本地收件人无有效去处 (%s)", errInvalidRecipient, strings.Join(missing, ", "))
+	if len(plan.Missing) > 0 {
+		return fmt.Errorf("%w: 收件人无有效去处 (%s)", errInvalidRecipient, strings.Join(plan.Missing, ", "))
+	}
+	if strings.TrimSpace(a.config().SMTPHost) == "" && len(plan.External) > 0 {
+		return fmt.Errorf("%w: 未配置中继，无法投递外域收件人 (%s)", errInvalidRecipient, strings.Join(plan.External, ", "))
 	}
 	return nil
 }
 
 func (a *App) deliverLocalRecipients(ctx context.Context, sourceID string, recipients []string, base storedMessage, attachments []AttachmentInput) error {
-	targets, unknown, err := a.localRecipientTargets(ctx, recipients)
+	plan, err := a.resolveLocalDelivery(ctx, recipients)
 	if err != nil {
 		return err
 	}
-	if len(recipients) > 0 && len(targets) == 0 && len(unknown) == 0 {
-		for _, rcpt := range recipients {
-			local, localErr := a.localDomainIsActive(ctx, rcpt)
-			if localErr != nil {
-				return localErr
-			}
-			if local {
-				return fmt.Errorf("%w: 本地收件人无有效去处", errInvalidRecipient)
-			}
-		}
+	if len(plan.Missing) > 0 {
+		return fmt.Errorf("%w: 本地收件人无有效去处 (%s)", errInvalidRecipient, strings.Join(plan.Missing, ", "))
 	}
+	targets, unknown := plan.Targets, plan.Unknown
 	// Snapshot attachment bytes because the sender can delete the sent message.
 	inputs := make([]AttachmentInput, len(attachments))
 	for i, att := range attachments {

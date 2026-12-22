@@ -1657,8 +1657,15 @@ func (a *App) sendMailWithSource(ctx context.Context, user *User, mb *Mailbox, r
 	if len(allRecipients) > maxRecipientsPerMessage {
 		return nil, fmt.Errorf("%w: max %d", errTooManyRecipients, maxRecipientsPerMessage)
 	}
-	if err := a.validateLocalRecipientsDeliverable(ctx, allRecipients); err != nil {
+	deliveryPlan, err := a.resolveLocalDelivery(ctx, allRecipients)
+	if err != nil {
 		return nil, err
+	}
+	if len(deliveryPlan.Missing) > 0 {
+		return nil, fmt.Errorf("%w: 收件人无有效去处 (%s)", errInvalidRecipient, strings.Join(deliveryPlan.Missing, ", "))
+	}
+	if strings.TrimSpace(a.config().SMTPHost) == "" && len(deliveryPlan.External) > 0 {
+		return nil, fmt.Errorf("%w: 未配置中继，无法投递外域收件人 (%s)", errInvalidRecipient, strings.Join(deliveryPlan.External, ", "))
 	}
 	req.Subject = normalizeMailSubject(req.Subject)
 	if strings.TrimSpace(req.Subject) == "" {
@@ -1744,13 +1751,20 @@ func (a *App) sendMailWithSource(ctx context.Context, user *User, mb *Mailbox, r
 	cleanupCtx := context.WithoutCancel(ctx)
 	// 先入队再发 send.accepted：反过来的话 enqueue 失败时，外部消费者已经
 	// 收到「已接受」却永远等不到终态事件。
-	// 决策5：按域拆分，本站地址本地投递，其余地址整封入队走 SMTP。
-	localRcpts, externalRcpts, err := a.splitRecipientsByLocalDomain(ctx, allRecipients)
-	if err != nil {
-		a.releaseSMTPRateCharge(cleanupCtx, chargeID)
-		a.deleteMessage(cleanupCtx, sentID)
-		return nil, err
+	// 决策5：本站地址本地投递，其余地址（含别名指向的外域目的地）整封入队走 SMTP。
+	localRcpts := []string{}
+	for _, addr := range allRecipients {
+		local, classifyErr := a.localDomainIsActive(ctx, addr)
+		if classifyErr != nil {
+			a.releaseSMTPRateCharge(cleanupCtx, chargeID)
+			a.deleteMessage(cleanupCtx, sentID)
+			return nil, classifyErr
+		}
+		if local {
+			localRcpts = append(localRcpts, addr)
+		}
 	}
+	externalRcpts := deliveryPlan.External
 	var queueID string
 	if len(externalRcpts) > 0 {
 		queueID, err = a.enqueueSend(ctx, sendQueueInput{UserID: user.ID, MailboxID: mb.ID, SentMessageID: sentID, MessageID: messageID, Source: source, MailFrom: fromAddress, HeaderFrom: fromAddress, Recipients: externalRcpts, MIMEBytes: mimeBytes, Now: now})
@@ -1764,7 +1778,7 @@ func (a *App) sendMailWithSource(ctx context.Context, user *User, mb *Mailbox, r
 	}
 	a.recordSendAudit(ctx, sendAuditAccepted, sendQueueStatusQueued, sendAuditInput{QueueID: queueID, UserID: user.ID, MailboxID: mb.ID, SentMessageID: sentID, Source: source, MailFrom: fromAddress, HeaderFrom: fromAddress, Recipients: allRecipients})
 
-	if len(localRcpts) > 0 {
+	if len(localRcpts) > 0 && (len(deliveryPlan.Targets) > 0 || len(deliveryPlan.Unknown) > 0) {
 		if err := a.deliverLocalRecipients(ctx, sentID, localRcpts, base, req.Attachments); err != nil {
 			// 这时 Sent 副本和队列行都已经落库了，再返回 500 会让客户端重发，
 			// 结果是第二份 Sent 副本 + 第二次投递。失败交给 local_delivery_jobs 重试。

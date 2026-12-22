@@ -435,8 +435,10 @@ def backup():
             if mount.get("target") != spool_target:
                 continue
             live = actual.pop(spool_target, None)
+            expected_name = config.get("volumes", {}).get("postfix-spool", {}).get("name", "")
+            actual_name = str(live.get("Name", "")) if live else ""
             require(live and live["Type"] == "volume" and
-                    str(live.get("Name", "")).endswith("postfix-spool"),
+                    (actual_name == expected_name if expected_name else actual_name.endswith("_postfix-spool")),
                     "compose and live Postfix spool volume differ; reconcile deployment before backing up")
             continue
         if mount["type"] != "bind":

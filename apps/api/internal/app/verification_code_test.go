@@ -78,6 +78,18 @@ func TestExtractVerificationCode(t *testing.T) {
 			want:    "501-126",
 		},
 		{
+			name:    "8 位分组验证码不能被截断",
+			subject: "Your sign-in code",
+			text:    "Your sign-in code: 1234-5678",
+			want:    "1234-5678",
+		},
+		{
+			name:    "code-first 分组验证码",
+			subject: "",
+			text:    "501-126 is your sign-in code",
+			want:    "501-126",
+		},
+		{
 			name:    "连字符分组验证码独立成行",
 			subject: "Your sign-in code",
 			text:    "Grok sign-in code:\n\n501-126\n\nIgnore this email if you did not request it.",

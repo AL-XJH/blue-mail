@@ -25,10 +25,10 @@ var (
 	// "Please enter the code to verify your account. 264248"
 	// 通用窗口只有 24 字，够不到句末数字；只在明确的
 	// enter ... code ... verify/account 结构里放宽窗口，避免营销邮件误判。
-	verificationInstructionPattern = regexp.MustCompile(`(?i)\b(?:enter|input|type|use|submit)\b[^\n]{0,40}?\bcode\b[^\n]{0,80}?\b(?:verify|verification|confirm|account|login|sign[\s-]?in)\b[^\n]{0,40}?\b(\d{4,8})\b`)
+	verificationInstructionPattern = regexp.MustCompile(`(?i)\b(?:enter|input|type|use|submit)\b[^\n]{0,40}?\bcode\b[^\n]{0,80}?\b(?:verify|verification|confirm|account|login|sign[\s-]?in)\b[^\n]{0,40}?\b(\d{3,4}\s*[-–—]\s*\d{3,4}|\d{4,8})\b`)
 	// 验证码在关键词前面：「128419 is your Altare confirmation code」。
 	// 只认英文「<码> … confirmation/verification … code」结构，避免把订单号当验证码。
-	verificationCodeFirstPattern = regexp.MustCompile(`(?i)\b(\d{4,8})\b[^\n]{0,48}?\b(?:confirmation|verification|security|login|sign[\s-]?in|authentication|access|one[\s-]?time|validation)\s+code\b`)
+	verificationCodeFirstPattern = regexp.MustCompile(`(?i)\b(\d{3,4}\s*[-–—]\s*\d{3,4}|\d{4,8})\b[^\n]{0,48}?\b(?:confirmation|verification|security|login|sign[\s-]?in|authentication|access|one[\s-]?time|validation)\s+code\b`)
 	verificationNumericPattern   = regexp.MustCompile(`\b(\d{4,8})\b`)
 	// "Grok sign-in code: 501-126" 这类按 3~4 位分组的连字符验证码。
 	verificationGroupedPattern      = regexp.MustCompile(`\b(\d{3,4}\s*[-–—]\s*\d{3,4})\b`)
@@ -77,20 +77,25 @@ func clipRunes(s string, limit int) string {
 func codeInWindow(rest string) string {
 	// 匹配起点不超过窗口，最长验证码 8 位，再多留 1 个字符供 \b 判断右边界。
 	rest = clipRunes(rest, verificationWindow+9)
-	for _, loc := range verificationNumericPattern.FindAllStringSubmatchIndex(rest, -1) {
-		if utf8.RuneCountInString(rest[:loc[2]]) > verificationWindow {
-			break
-		}
-		if !gluedToURL(rest, loc[2]) {
-			return rest[loc[2]:loc[3]]
-		}
-	}
+	// 先匹配 3~4 位分组码（1234-5678 / 501-126），不能先被裸数字截走前半段。
 	for _, loc := range verificationGroupedPattern.FindAllStringSubmatchIndex(rest, -1) {
 		if utf8.RuneCountInString(rest[:loc[2]]) > verificationWindow {
 			break
 		}
 		if !gluedToURL(rest, loc[2]) {
 			return verificationDashSpacePattern.ReplaceAllString(rest[loc[2]:loc[3]], "-")
+		}
+	}
+	for _, loc := range verificationNumericPattern.FindAllStringSubmatchIndex(rest, -1) {
+		if utf8.RuneCountInString(rest[:loc[2]]) > verificationWindow {
+			break
+		}
+		if !gluedToURL(rest, loc[2]) {
+			// 4+4 分组码单独被 numeric 截到前 4 位时，回退让 grouped 处理。
+			if strings.HasPrefix(rest[loc[3]:], "-") {
+				continue
+			}
+			return rest[loc[2]:loc[3]]
 		}
 	}
 	for _, loc := range verificationGroupedMixedPattern.FindAllStringSubmatchIndex(rest, -1) {

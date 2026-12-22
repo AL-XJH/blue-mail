@@ -98,23 +98,43 @@ func LoadServerTLSConfig(cfg Config) (*tls.Config, error) {
 	if _, err := os.Stat(keyFile); err != nil {
 		certMissing = true
 	}
+	certInfo, certStatErr := os.Stat(certFile)
+	keyInfo, keyStatErr := os.Stat(keyFile)
 	if certMissing {
 		fmt.Fprintf(os.Stderr, "warning: TLS certificate %s is not readable yet; using snakeoil until a certificate is issued\n", certFile)
 		certFile, keyFile = snakeoilCertFile, snakeoilKeyFile
+		certInfo, certStatErr = os.Stat(certFile)
+		keyInfo, keyStatErr = os.Stat(keyFile)
+	}
+	if certStatErr != nil {
+		return nil, certStatErr
+	}
+	if keyStatErr != nil {
+		return nil, keyStatErr
 	}
 	// GetCertificate 每次 TLS 握手都会调用。证书启动时先读一次，之后只在
 	// 证书或私钥文件的 mtime/大小变化时重新读取，避免每个连接都解析一遍。
-	certInfo, err := os.Stat(certFile)
-	if err != nil {
-		return nil, err
-	}
-	keyInfo, err := os.Stat(keyFile)
-	if err != nil {
-		return nil, err
-	}
 	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
 	if err != nil {
-		return nil, err
+		// 文件存在但损坏/不配对时不能让整个 API 启动失败：bootstrap 阶段
+		// 还会启动 587/465，否则会卡死 entrypoint，tls-apply 也永远没机会
+		// 回退。这里先退回 snakeoil，后台仍可登录修复证书。
+		fmt.Fprintf(os.Stderr, "warning: TLS certificate %s is invalid (%v); using snakeoil until a valid certificate is installed\n", certFile, err)
+		snakeCert, snakeErr := tls.LoadX509KeyPair(snakeoilCertFile, snakeoilKeyFile)
+		if snakeErr != nil {
+			return nil, snakeErr
+		}
+		cert = snakeCert
+		certFile, keyFile = snakeoilCertFile, snakeoilKeyFile
+		// 保留原证书文件的 stat 作为热载基线：修复后的文件 mtime 变化会触发重载。
+		certInfo, certStatErr = os.Stat(watchCert)
+		keyInfo, keyStatErr = os.Stat(watchKey)
+		if certStatErr != nil {
+			certInfo, _ = os.Stat(snakeoilCertFile)
+		}
+		if keyStatErr != nil {
+			keyInfo, _ = os.Stat(snakeoilKeyFile)
+		}
 	}
 	var certMu sync.Mutex
 	cachedCert := cert
@@ -380,23 +400,19 @@ func (s *submissionSession) Rcpt(to string, _ *smtpserver.RcptOptions) error {
 	{
 		ctx, cancel := submissionContext()
 		defer cancel()
-		local, err := s.app.localDomainIsActive(ctx, to)
+		plan, err := s.app.resolveLocalDelivery(ctx, []string{to})
 		if err != nil {
 			return smtpError(451, smtpserver.EnhancedCode{4, 3, 0}, "recipient lookup failed")
 		}
-		if local {
-			// #12：本域地址无论是否配了中继都必须真的有去处（邮箱/别名/收件目标/catch-all），
-			// 否则 250 收下后投递阶段找不到目标，信被静默丢弃。
-			targets, unknown, err := s.app.localRecipientTargets(ctx, []string{to})
-			if err != nil {
-				return smtpError(451, smtpserver.EnhancedCode{4, 3, 0}, "recipient lookup failed")
-			}
-			if len(targets) == 0 && len(unknown) == 0 {
-				return smtpError(550, smtpserver.EnhancedCode{5, 1, 1}, "no such recipient")
-			}
-		} else if strings.TrimSpace(s.app.config().SMTPHost) == "" {
+		if len(plan.Missing) > 0 {
+			return smtpError(550, smtpserver.EnhancedCode{5, 1, 1}, "no such recipient")
+		}
+		if strings.TrimSpace(s.app.config().SMTPHost) == "" && len(plan.External) > 0 {
 			// 没配中继时不能假装接受外域收件人：以前会回 250，然后静默丢掉。
 			return smtpError(550, smtpserver.EnhancedCode{5, 7, 1}, "relay not configured for this domain")
+		}
+		if len(plan.Targets) == 0 && len(plan.Unknown) == 0 && len(plan.External) == 0 {
+			return smtpError(550, smtpserver.EnhancedCode{5, 1, 1}, "no such recipient")
 		}
 	}
 	s.recipients = append(s.recipients, to)
@@ -670,11 +686,25 @@ func (a *App) submitSMTPMessage(ctx context.Context, user *User, mb *Mailbox, ma
 			return err
 		}
 	}
-	// 决策5：按域拆分投递。
-	localRcpts, externalRcpts, err := a.splitRecipientsByLocalDomain(ctx, recipients)
+	// 决策5：本站地址本地投递；外域及别名指向的外域目的地入外发队列。
+	deliveryPlan, err := a.resolveLocalDelivery(ctx, recipients)
 	if err != nil {
 		return err
 	}
+	if len(deliveryPlan.Missing) > 0 {
+		return fmt.Errorf("%w: 收件人无有效去处 (%s)", errInvalidRecipient, strings.Join(deliveryPlan.Missing, ", "))
+	}
+	localRcpts := []string{}
+	for _, addr := range recipients {
+		local, classifyErr := a.localDomainIsActive(ctx, addr)
+		if classifyErr != nil {
+			return classifyErr
+		}
+		if local {
+			localRcpts = append(localRcpts, addr)
+		}
+	}
+	externalRcpts := deliveryPlan.External
 	if sentID != "" && requeue && len(externalRcpts) > 0 {
 		if _, err := a.enqueueSend(ctx, sendQueueInput{UserID: user.ID, MailboxID: mb.ID, SentMessageID: sentID, MessageID: msg.MessageID, Source: sendSourceSubmission, MailFrom: mailFrom, HeaderFrom: msg.From, Recipients: externalRcpts, MIMEBytes: prepared, Now: a.now().UTC()}); err != nil {
 			if insertedSent {
@@ -689,7 +719,7 @@ func (a *App) submitSMTPMessage(ctx context.Context, user *User, mb *Mailbox, ma
 		// 从未进过队列的 accepted 记录，重复提交还会重复计数。
 		a.recordSendAudit(ctx, sendAuditAccepted, sendQueueStatusQueued, sendAuditInput{UserID: user.ID, MailboxID: mb.ID, SentMessageID: sentID, Source: sendSourceSubmission, MailFrom: mailFrom, HeaderFrom: msg.From, Recipients: recipients})
 	}
-	if sentID != "" && len(localRcpts) > 0 {
+	if sentID != "" && len(localRcpts) > 0 && (len(deliveryPlan.Targets) > 0 || len(deliveryPlan.Unknown) > 0) {
 		chargeKept = true
 		if err := a.deliverLocalRecipients(ctx, sentID, localRcpts, msg, attachments); err != nil {
 			chargeKept = false

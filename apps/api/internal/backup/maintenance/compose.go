@@ -76,7 +76,12 @@ func (c *ComposeController) invoke(ctx context.Context, cfg Config, args []strin
 	if VerifyPinnedFiles(cfg) != nil {
 		return nil, ErrConfig
 	}
-	limited, cancel := context.WithTimeout(ctx, stepTimeout(cfg))
+	limited, cancel := ctx, func() {}
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		// 调用方已带预算（call 的 stepTimeout 或 callLong 的总预算）就沿用它，
+		// 不再在内层又压一层 60s，避免大恢复的 compose run/copy 被截断。
+		limited, cancel = context.WithTimeout(ctx, stepTimeout(cfg))
+	}
 	defer cancel()
 	runner := c.run
 	if runner == nil {

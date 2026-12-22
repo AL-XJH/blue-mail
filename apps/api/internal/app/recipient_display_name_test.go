@@ -30,6 +30,7 @@ func TestDedupeEmailsAcceptsDisplayNameRecipients(t *testing.T) {
 
 func TestSendAcceptsDisplayNameRecipient(t *testing.T) {
 	a := newTestApp(t)
+	a.updateConfig(func(cfg *Config) { cfg.SMTPHost = "relay.example.test" })
 	ts := httptest.NewServer(a.Router())
 	defer ts.Close()
 	admin := &testClient{t: t, server: ts}

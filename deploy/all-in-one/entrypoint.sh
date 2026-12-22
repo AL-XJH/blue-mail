@@ -122,6 +122,11 @@ fi
 bootstrap_pid=$!
 bootstrap_ready=0
 for i in $(seq 1 900); do
+	if ! kill -0 "$bootstrap_pid" 2>/dev/null; then
+		echo "error: BlueMail API bootstrap exited before becoming ready" >&2
+		cat /tmp/blue-mail-api-bootstrap.log >&2 || true
+		exit 1
+	fi
 	if curl --fail --silent --show-error http://127.0.0.1:8080/healthz >/dev/null 2>&1; then
 		bootstrap_ready=1
 		break

@@ -5387,6 +5387,7 @@ function UserActions({
     }) => api.updateUser(user.id, payload),
     onSuccess: () => {
       setPendingStatus(null)
+      setPendingRoleChange(null)
       invalidateAdmin(qc)
       toast({ title: uiText("用户已更新") })
     },
