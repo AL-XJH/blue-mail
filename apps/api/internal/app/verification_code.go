@@ -25,13 +25,13 @@ var (
 	// "Please enter the code to verify your account. 264248"
 	// 通用窗口只有 24 字，够不到句末数字；只在明确的
 	// enter ... code ... verify/account 结构里放宽窗口，避免营销邮件误判。
-	verificationInstructionPattern = regexp.MustCompile(`(?i)\b(?:enter|input|type|use|submit)\b[^\n]{0,40}?\bcode\b[^\n]{0,80}?\b(?:verify|verification|confirm|account|login|sign[\s-]?in)\b[^\n]{0,40}?\b(\d{3,4}\s*[-–—]\s*\d{3,4}|\d{4,8})\b`)
+	verificationInstructionPattern = regexp.MustCompile(`(?i)\b(?:enter|input|type|use|submit)\b[^\n]{0,40}?\bcode\b[^\n]{0,80}?\b(?:verify|verification|confirm|account|login|sign[\s-]?in)\b[^\n]{0,40}?\b(\d{3,4}\s*[-–—]\s*\d{3,4}|\d{4,8})(?:[A-Za-z]|\b)`)
 	// 验证码在关键词前面：「128419 is your Altare confirmation code」。
 	// 只认英文「<码> … confirmation/verification … code」结构，避免把订单号当验证码。
 	verificationCodeFirstPattern = regexp.MustCompile(`(?i)\b(\d{3,4}\s*[-–—]\s*\d{3,4}|\d{4,8})\b[^\n]{0,48}?\b(?:confirmation|verification|security|login|sign[\s-]?in|authentication|access|one[\s-]?time|validation)\s+code\b`)
-	verificationNumericPattern   = regexp.MustCompile(`\b(\d{4,8})\b`)
+	verificationNumericPattern   = regexp.MustCompile(`\b(\d{4,8})(?:[A-Za-z]|\b)`)
 	// "Grok sign-in code: 501-126" 这类按 3~4 位分组的连字符验证码。
-	verificationGroupedPattern      = regexp.MustCompile(`\b(\d{3,4}\s*[-–—]\s*\d{3,4})\b`)
+	verificationGroupedPattern      = regexp.MustCompile(`\b(\d{3,4}\s*[-–—]\s*\d{3,4})(?:[A-Za-z]|\b)`)
 	verificationGroupedMixedPattern = regexp.MustCompile(`\b([A-Za-z0-9]{3,4}[-–—][A-Za-z0-9]{3,4})\b`)
 	verificationDashSpacePattern    = regexp.MustCompile(`\s*[-–—]\s*`)
 	verificationMixedPattern        = regexp.MustCompile(`\b([0-9A-Za-z]{5,8})\b`)

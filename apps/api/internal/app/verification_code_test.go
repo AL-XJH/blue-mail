@@ -72,6 +72,12 @@ func TestExtractVerificationCode(t *testing.T) {
 			want:    "4402",
 		},
 		{
+			name:    "HTML 去空格后验证码紧跟大写单词",
+			subject: "Your confirmation code to lift the transfer lock",
+			text:    "Your confirmation code is:510862The code is valid for 15 minutes.",
+			want:    "510862",
+		},
+		{
 			name:    "Grok 连字符验证码",
 			subject: "Grok sign-in code: 501-126",
 			text:    "Grok sign-in code: 501-126",

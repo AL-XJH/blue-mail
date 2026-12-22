@@ -14,7 +14,7 @@ const VERIFICATION_KEYWORD =
 // 通用窗口只有 24 字，够不到句末数字；只在明确的
 // enter ... code ... verify/account 结构里放宽窗口，避免营销邮件误判。
 const VERIFICATION_INSTRUCTION =
-  /\b(?:enter|input|type|use|submit)\b[^\n]{0,40}?\bcode\b[^\n]{0,80}?\b(?:verify|verification|confirm|account|login|sign[\s-]?in)\b[^\n]{0,40}?\b(\d{3,4}\s*[-–—]\s*\d{3,4}|\d{4,8})\b/i
+  /\b(?:enter|input|type|use|submit)\b[^\n]{0,40}?\bcode\b[^\n]{0,80}?\b(?:verify|verification|confirm|account|login|sign[\s-]?in)\b[^\n]{0,40}?\b(\d{3,4}\s*[-–—]\s*\d{3,4}|\d{4,8})(?=[A-Za-z]|\b)/i
 
 // 验证码在关键词前面：「128419 is your Altare confirmation code」。
 const VERIFICATION_CODE_FIRST =
@@ -65,12 +65,12 @@ function codeInWindow(line: string, start: number): string {
   let match: RegExpExecArray | null
   // "Grok sign-in code: 501-126" 这类用连字符分组、每组 3~4 位的验证码，
   // 必须先于裸数字匹配，否则 1234-5678 会被截成 1234。
-  const grouped = /\b(\d{3,4}\s*[-–—]\s*\d{3,4})\b/g
+  const grouped = /\b(\d{3,4}\s*[-–—]\s*\d{3,4})(?=[A-Za-z]|\b)/g
   while ((match = grouped.exec(rest))) {
     if (Array.from(rest.slice(0, match.index)).length > VERIFICATION_WINDOW) break
     if (!gluedToUrl(line, start + match.index)) return match[1].replace(/\s*[-–—]\s*/g, "-")
   }
-  const numeric = /\b(\d{4,8})\b/g
+  const numeric = /\b(\d{4,8})(?=[A-Za-z]|\b)/g
   while ((match = numeric.exec(rest))) {
     if (Array.from(rest.slice(0, match.index)).length > VERIFICATION_WINDOW) break
     if (
