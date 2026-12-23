@@ -27,25 +27,27 @@ func (a *App) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 		UnreadMessages  int64 `json:"unreadMessages"`
 		StorageBytes    int64 `json:"storageBytes"`
 	}
-	queries := []struct {
-		q    string
-		dest *int64
-	}{
-		{`SELECT COUNT(*) FROM users`, &out.Users},
-		{`SELECT COUNT(*) FROM users WHERE disabled=0`, &out.ActiveUsers},
-		{`SELECT COUNT(*) FROM domains`, &out.Domains},
-		{`SELECT COUNT(*) FROM mailboxes`, &out.Mailboxes},
-		{`SELECT COUNT(*) FROM mailboxes WHERE status='active'`, &out.ActiveMailboxes},
-		{`SELECT COUNT(*) FROM aliases`, &out.Aliases},
-		{`SELECT COUNT(*) FROM messages`, &out.Messages},
-		{`SELECT COUNT(*) FROM messages WHERE is_read=0`, &out.UnreadMessages},
-		{`SELECT COALESCE(SUM(size_bytes),0) FROM messages`, &out.StorageBytes},
+	ctx := r.Context()
+	// 按表合并聚合，避免对 messages 大表连扫 3 遍（总数/未读/容量一次扫描拿齐）。
+	if err := a.db.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(CASE WHEN disabled=0 THEN 1 ELSE 0 END),0) FROM users`).Scan(&out.Users, &out.ActiveUsers); err != nil {
+		respondError(w, http.StatusInternalServerError, "failed to load overview")
+		return
 	}
-	for _, item := range queries {
-		if err := a.db.QueryRowContext(r.Context(), item.q).Scan(item.dest); err != nil {
-			respondError(w, http.StatusInternalServerError, "failed to load overview")
-			return
-		}
+	if err := a.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM domains`).Scan(&out.Domains); err != nil {
+		respondError(w, http.StatusInternalServerError, "failed to load overview")
+		return
+	}
+	if err := a.db.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(CASE WHEN status='active' THEN 1 ELSE 0 END),0) FROM mailboxes`).Scan(&out.Mailboxes, &out.ActiveMailboxes); err != nil {
+		respondError(w, http.StatusInternalServerError, "failed to load overview")
+		return
+	}
+	if err := a.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM aliases`).Scan(&out.Aliases); err != nil {
+		respondError(w, http.StatusInternalServerError, "failed to load overview")
+		return
+	}
+	if err := a.db.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(CASE WHEN is_read=0 THEN 1 ELSE 0 END),0), COALESCE(SUM(size_bytes),0) FROM messages`).Scan(&out.Messages, &out.UnreadMessages, &out.StorageBytes); err != nil {
+		respondError(w, http.StatusInternalServerError, "failed to load overview")
+		return
 	}
 	respondJSON(w, http.StatusOK, out)
 }
@@ -87,11 +89,10 @@ func (a *App) handleListUsers(w http.ResponseWriter, r *http.Request) {
 	// 只被授予 admin.mailboxes.view 的委派账号也能调这个接口（邮箱归属下拉要用），
 	// 但不该顺带拿到全站账号的权限矩阵与 2FA 状态。
 	if userHasPermission(currentUser(r), PermissionUsersView) {
-		for i := range items {
-			if err := a.attachUserAuthorization(r.Context(), &items[i].User); err != nil {
-				respondError(w, http.StatusInternalServerError, "failed to load user permissions")
-				return
-			}
+		// 批量装配权限组/限额/邮箱配额计数，避免每个用户 2 条 SQL 的 N+1。
+		if err := a.attachUsersAuthorizationBatch(r.Context(), items); err != nil {
+			respondError(w, http.StatusInternalServerError, "failed to load user permissions")
+			return
 		}
 	} else {
 		// 不泄露「这个账号开了 2FA」这类元数据：字段来自 SQL 直查，不随

@@ -108,6 +108,7 @@ import { useMe } from "@/hooks/use-me"
 import { hasAdminAccess, hasPermission } from "@/lib/permissions"
 import { useLogout } from "@/hooks/use-logout"
 import { useIsMobile } from "@/hooks/use-mobile"
+import { useDebouncedValue } from "@/lib/use-debounced-value"
 import { validatePasswordConfirm } from "@/lib/validation"
 import { Button } from "@/components/ui/button"
 import { PasswordInput } from "@/components/ui/password-input"
@@ -236,6 +237,21 @@ function invalidateExternalImapAccounts(qc: QueryClient) {
   qc.invalidateQueries({ queryKey: ["mail-external-accounts"] })
 }
 
+function usePageVisible() {
+  const [visible, setVisible] = React.useState(
+    () => typeof document === "undefined" || document.visibilityState !== "hidden"
+  )
+  React.useEffect(() => {
+    function onVisibilityChange() {
+      setVisible(document.visibilityState !== "hidden")
+    }
+    document.addEventListener("visibilitychange", onVisibilityChange)
+    onVisibilityChange()
+    return () => document.removeEventListener("visibilitychange", onVisibilityChange)
+  }, [])
+  return visible
+}
+
 function ruleSavedTitle(applied: number, failed: number): UiText {
   if (failed) {
     return uiMessage("收件规则已保存，已应用 {0} 封邮件，{1} 封处理失败", [applied, failed])
@@ -252,6 +268,7 @@ export function ProfilePage() {
   const navigate = useNavigate()
   const [params, setParams] = useSearchParams()
   const { toast } = useToast()
+  const pageVisible = usePageVisible()
 
   // OAuth 授权回来会带 externalImapOauth=ok：立刻重拉账号列表，别让用户以为没添加上。
   // 另外浏览器可能整页从 bfcache 恢复，pageshow(persisted) 也要补一次。
@@ -349,15 +366,18 @@ export function ProfilePage() {
     return false
   })
   const tab: Tab = rawTab && visibleTabKeys.includes(rawTab) ? rawTab : "profile"
+  // 邮箱列表被多个 tab 使用（侧栏当前身份、邮箱管理、共享、客户端、签名、规则、黑白名单、统计）；
+  // 个人资料默认 tab 概览统计也按当前邮箱拉取，同样依赖它；仅 API Token 页不需要。
+  const needsMailboxes = tab !== "apiTokens"
   const mailboxes = useQuery({
     queryKey: ["mailboxes", "owned"],
     queryFn: api.myOwnedMailboxes,
-    enabled: canAccessMail,
+    enabled: canAccessMail && needsMailboxes,
   })
   const mailboxApplyOptions = useQuery({
     queryKey: ["mailbox-apply-options"],
     queryFn: api.mailboxApplyOptions,
-    enabled: canApplyMailbox,
+    enabled: canApplyMailbox && tab === "mailboxes",
   })
   const publicSettings = useQuery({ queryKey: ["public-settings"], queryFn: api.publicSettings })
   const apiTokens = useQuery({
@@ -393,7 +413,7 @@ export function ProfilePage() {
   const allowed = useQuery({
     queryKey: ["allowed-senders"],
     queryFn: api.allowedSenders,
-    enabled: tab === "blocked",
+    enabled: canManageBlocked && tab === "blocked",
   })
   const blocked = useQuery({
     queryKey: ["blocked-senders"],
@@ -422,21 +442,38 @@ export function ProfilePage() {
   const externalImapAccounts = useQuery({
     queryKey: ["external-imap-accounts"],
     queryFn: () => api.externalImapAccounts(),
-    enabled: canAccessMail && externalImapEnabled,
+    enabled: canAccessMail && externalImapEnabled && tab === "mailboxes",
+    refetchInterval: pageVisible && tab === "mailboxes" && externalImapEnabled ? 30_000 : false,
   })
   const ruleLabels = useQuery({
     queryKey: ["labels", "rules", activeMailboxId],
     queryFn: () => api.labels(activeMailboxId),
-    enabled: !!activeMailboxId && canManageRules && (canReadMail || canManageLabels),
+    enabled:
+      tab === "rules" && !!activeMailboxId && canManageRules && (canReadMail || canManageLabels),
   })
   const stats = useQuery({
-    // 完整统计（含按文件夹明细）只有本页用；邮件页走 /me/stats/summary。
-    // 两者不再共用一个 key，进页面时强制取新，避免读到上次的旧明细。
+    // 完整统计（含按文件夹明细）只在「数据统计」页展示；个人中心概览改用轻量 summary，
+    // 避免一进个人中心就拉全量按文件夹聚合。
     queryKey: ["mail-stats-full", statsMailbox?.id || ""],
     queryFn: () => api.mailStats(statsMailbox?.id || ""),
-    enabled: !!statsMailbox?.id && canViewStats,
-    refetchOnMount: "always",
+    enabled: tab === "stats" && !!statsMailbox?.id && canViewStats,
   })
+  const overviewStats = useQuery({
+    // 与邮件页共用 summary 缓存键（mail.tsx 也是 ["mail-stats", mailboxId] + mailStatsSummary），
+    // 只取总数/星标等计数，不拉按文件夹聚合。
+    queryKey: ["mail-stats", selectedMailbox?.id || ""],
+    queryFn: () => api.mailStatsSummary(selectedMailbox?.id || ""),
+    enabled: tab === "profile" && !!selectedMailbox?.id && canViewStats,
+  })
+  // 外部 IMAP 导入/同步可能在后台持续跑；页面隐藏时不做任何轮询，恢复可见时补拉一次状态。
+  const wasPageVisibleRef = React.useRef(pageVisible)
+  React.useEffect(() => {
+    const becameVisible = !wasPageVisibleRef.current && pageVisible
+    wasPageVisibleRef.current = pageVisible
+    if (becameVisible && tab === "mailboxes" && canAccessMail && externalImapEnabled) {
+      void qc.invalidateQueries({ queryKey: ["external-imap-accounts"] })
+    }
+  }, [pageVisible, tab, canAccessMail, externalImapEnabled, qc])
 
   const profile = useMutation({
     mutationFn: (form: FormData) => {
@@ -1258,7 +1295,7 @@ export function ProfilePage() {
               return false
             }
           }}
-          onDelete={(id) => deleteContact.mutate(id)}
+          onDelete={deleteContact.mutateAsync}
           onCopy={copy}
         />
       )
@@ -1273,8 +1310,11 @@ export function ProfilePage() {
           twoFactorEnabled={Boolean(user?.twoFactorEnabled)}
           open={ruleDialogOpen}
           onOpenChange={setRuleDialogOpen}
-          onCreate={(payload) => createRule.mutate(payload)}
-          onDelete={(id) => deleteRule.mutate(id)}
+          onCreate={(payload) => {
+            if (!createRule.isPending) createRule.mutate(payload)
+          }}
+          onDelete={deleteRule.mutateAsync}
+          deleting={deleteRule.isPending}
           onRequestForwardAddress={(email) => requestForwardAddress.mutateAsync(email)}
           onVerifyForwardAddress={(id, code) => verifyForwardAddress.mutateAsync({ id, code })}
           onDeleteForwardAddress={(id) => deleteForwardAddress.mutate(id)}
@@ -1303,11 +1343,12 @@ export function ProfilePage() {
           allowedMailboxId={allowedMailboxId}
           onAllowedMailboxChange={setAllowedMailboxId}
           onCreate={(form) => createBlocked.mutateAsync(form)}
-          onDelete={(id) => deleteBlocked.mutate(id)}
+          onDelete={deleteBlocked.mutateAsync}
           onCreateAllowed={(form) => createAllowed.mutateAsync(form)}
-          onDeleteAllowed={(id) => deleteAllowed.mutate(id)}
+          onDeleteAllowed={deleteAllowed.mutateAsync}
           allowedPending={createAllowed.isPending}
-          pending={createBlocked.isPending}
+          pending={createBlocked.isPending || deleteBlocked.isPending}
+          allowedDeletePending={deleteAllowed.isPending}
         />
       )
     if (tab === "stats")
@@ -1333,7 +1374,7 @@ export function ProfilePage() {
         profile={profile}
         password={password}
         passwordFormRef={passwordFormRef}
-        stats={canViewStats ? stats.data : undefined}
+        stats={overviewStats.data}
         showStats={canViewStats}
         displayMode={displayMode}
         onDisplayModeChange={setDisplayMode}
@@ -1379,7 +1420,7 @@ function ProfileOverview({
   profile: { mutate: (form: FormData) => void; isPending: boolean }
   password: { mutate: (form: FormData) => void; isPending: boolean }
   passwordFormRef: React.RefObject<HTMLFormElement | null>
-  stats?: MailStats
+  stats?: Partial<MailStats>
   showStats: boolean
   displayMode: DisplayMode
   onDisplayModeChange: (mode: DisplayMode) => void
@@ -1500,6 +1541,7 @@ function ProfileOverview({
             className="space-y-4"
             onSubmit={(e) => {
               e.preventDefault()
+              if (profile.isPending) return
               profile.mutate(new FormData(e.currentTarget))
             }}
           >
@@ -1651,6 +1693,7 @@ function ProfileOverview({
               className="flex flex-col gap-2 sm:flex-row"
               onSubmit={(event) => {
                 event.preventDefault()
+                if (setupTwoFactor.isPending || !setupPassword) return
                 setupTwoFactor.mutate(setupPassword)
               }}
             >
@@ -1675,6 +1718,7 @@ function ProfileOverview({
               className="space-y-4"
               onSubmit={(e) => {
                 e.preventDefault()
+                if (enableTwoFactor.isPending) return
                 enableTwoFactor.mutate(new FormData(e.currentTarget))
               }}
             >
@@ -1746,6 +1790,7 @@ function ProfileOverview({
               className="space-y-4"
               onSubmit={(e) => {
                 e.preventDefault()
+                if (disableTwoFactor.isPending) return
                 disableTwoFactor.mutate(new FormData(e.currentTarget))
               }}
             >
@@ -1782,6 +1827,7 @@ function ProfileOverview({
             className="space-y-4"
             onSubmit={(e) => {
               e.preventDefault()
+              if (password.isPending) return
               password.mutate(new FormData(e.currentTarget))
             }}
           >
@@ -1888,6 +1934,7 @@ function LinuxDoAuthSection({ twoFactorEnabled }: { twoFactorEnabled: boolean })
           className="space-y-4"
           onSubmit={(event) => {
             event.preventDefault()
+            if (link.isPending || unlink.isPending) return
             const form = new FormData(event.currentTarget)
             if (linked) unlink.mutate(form)
             else link.mutate(form)
@@ -2017,12 +2064,12 @@ function MailboxManagement({
     )
   }, [mailboxes, selectedMailboxId])
   return (
-    <div className="space-y-8">
+    <div className="space-y-6">
       <section className="space-y-4">
         <div className="flex flex-wrap items-end justify-between gap-3">
           <div className="min-w-0">
-            <h2 className="text-sm font-semibold">{uiText("邮箱账号")}</h2>
-            <p className="mt-1 text-xs text-muted-foreground">
+            <h2 className="text-base font-semibold tracking-tight">{uiText("邮箱账号")}</h2>
+            <p className="text-sm text-muted-foreground">
               {uiText("管理可用于收发信的邮箱地址与当前发件身份。")}
             </p>
           </div>
@@ -2091,10 +2138,10 @@ function MailboxManagement({
           <CardHeader className="gap-3 border-b border-border/70 pb-4">
             <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
               <div className="min-w-0">
-                <CardTitle className="text-base">{uiText("外部 IMAP 接入")}</CardTitle>
-                <div className="mt-1 text-sm text-muted-foreground">
+                <CardTitle>{uiText("外部 IMAP 接入")}</CardTitle>
+                <p className="text-sm text-muted-foreground">
                   {uiText("接入其他邮箱，可选择同步到本地，或每次打开时直接从远端读取。")}
-                </div>
+                </p>
               </div>
               <div className="shrink-0">
                 <ExternalImapDialog
@@ -2339,6 +2386,7 @@ function ApplyMailboxDialog({
 
   async function submit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault()
+    if (pending) return
     const formElement = event.currentTarget
     const form = new FormData(formElement)
     try {
@@ -2427,7 +2475,7 @@ function ExternalImapOAuthDialog({
 
   function submit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (!selectedMailbox) return
+    if (pending || !selectedMailbox) return
     const form = new FormData(event.currentTarget)
     onStart(provider, {
       mailboxId: selectedMailbox.id,
@@ -2552,6 +2600,7 @@ function ExternalImapDialog({
 
   function submit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault()
+    if (pending) return
     const form = new FormData(event.currentTarget)
     // OAuth 账号的服务器/用户名/端口输入框是 disabled 的（凭据只能走「重新授权」）。
     // FormData 不收集 disabled 控件，直接读表单会拿到空串 → 后端 normalize 先报
@@ -2593,6 +2642,7 @@ function ExternalImapDialog({
   }
 
   function submitPayload(payload: ExternalImapAccountPayload) {
+    if (pending) return
     void (async () => {
       const ok = await onSubmit(payload)
       if (ok) setOpen(false)
@@ -2600,7 +2650,13 @@ function ExternalImapDialog({
   }
 
   return (
-    <Dialog open={open} onOpenChange={setOpen}>
+    <Dialog
+      open={open}
+      onOpenChange={(next) => {
+        if (!next && pending) return
+        setOpen(next)
+      }}
+    >
       <ConfirmDialog
         open={pendingPayload !== null}
         title="修改服务器/账号/绑定邮箱会删除已同步的邮件并重新同步，确定继续？"
@@ -2610,6 +2666,7 @@ function ExternalImapDialog({
           if (!nextOpen) setPendingPayload(null)
         }}
         onConfirm={() => {
+          if (pending) return
           const payload = pendingPayload
           setPendingPayload(null)
           if (payload) submitPayload(payload)
@@ -2619,7 +2676,7 @@ function ExternalImapDialog({
         type="button"
         variant={account ? "outline" : "default"}
         size={account ? "sm" : "default"}
-        disabled={disabled}
+        disabled={disabled || pending}
         onClick={() => setOpen(true)}
       >
         {account ? (
@@ -3061,9 +3118,9 @@ function ClientSettingsSection({
           <div className="flex items-start justify-between gap-4">
             <div>
               <CardTitle>{uiText("第三方客户端")}</CardTitle>
-              <div className="mt-1 text-sm text-muted-foreground">
+              <p className="text-sm text-muted-foreground">
                 {uiText("IMAP / POP3 / SMTP 配置用于 Thunderbird、Apple Mail、手机邮件客户端等。")}
-              </div>
+              </p>
             </div>
             {!!selected && <Badge variant="secondary">{selected.address}</Badge>}
           </div>
@@ -3293,6 +3350,24 @@ function ApiTokensSection({
   const [enablingToken, setEnablingToken] = React.useState<APIToken | null>(null)
   const [enablePassword, setEnablePassword] = React.useState("")
   const [enableCode, setEnableCode] = React.useState("")
+  const [togglePendingId, setTogglePendingId] = React.useState("")
+  async function toggleTokenDisabled(item: APIToken, disabled: boolean, password?: string) {
+    if (togglePendingId) return
+    setTogglePendingId(item.id)
+    try {
+      await onUpdate(
+        item.id,
+        password !== undefined
+          ? { disabled, currentPassword: password, twoFactorCode: enableCode }
+          : { disabled }
+      )
+      return true
+    } catch {
+      return false
+    } finally {
+      setTogglePendingId("")
+    }
+  }
   const editingScopesChanged = React.useMemo(
     () =>
       editingToken
@@ -3310,6 +3385,7 @@ function ApiTokensSection({
 
   async function submit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault()
+    if (pending) return
     const target = event.currentTarget
     const form = new FormData(target)
     const expiresAt = dateInputToISOString(String(form.get("expiresAt") || ""))
@@ -3346,16 +3422,14 @@ function ApiTokensSection({
     <div className="space-y-6">
       <Card>
         <CardHeader>
-          <div className="flex flex-wrap items-start justify-between gap-3">
-            <div>
-              <CardTitle>{uiText("创建 Token")}</CardTitle>
-            </div>
-          </div>
+          <CardTitle>{uiText("创建 Token")}</CardTitle>
         </CardHeader>
         <CardContent className="space-y-5">
           {createdToken && (
-            <div className="rounded-lg border border-amber-200 bg-amber-50/80 p-4 text-amber-950 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-100">
-              <div className="text-sm font-medium">{uiText("只显示一次，请立即复制保存")}</div>
+            <div className="rounded-lg border border-warning-border bg-warning-soft p-4 text-warning-strong dark:text-warning">
+              <div className="text-sm font-medium text-warning-strong dark:text-warning">
+                {uiText("只显示一次，请立即复制保存")}
+              </div>
               <div className="mt-2 flex min-w-0 flex-col gap-2 sm:flex-row">
                 <code className="min-w-0 flex-1 overflow-x-auto rounded border border-border/70 bg-background/80 px-3 py-2 text-xs">
                   {createdToken}
@@ -3504,13 +3578,13 @@ function ApiTokensSection({
                     type="button"
                     variant="outline"
                     size="sm"
-                    disabled={pending || expired}
+                    disabled={pending || expired || !!togglePendingId}
                     onClick={() => {
                       if (item.disabled) {
                         setEnablePassword("")
                         setEnablingToken(item)
                       } else {
-                        onUpdate(item.id, { disabled: true })
+                        void toggleTokenDisabled(item, true)
                       }
                     }}
                   >
@@ -3676,14 +3750,11 @@ function ApiTokensSection({
             </Button>
             <Button
               type="button"
-              disabled={pending || !enablePassword}
-              onClick={() => {
-                if (enablingToken)
-                  onUpdate(enablingToken.id, {
-                    disabled: false,
-                    currentPassword: enablePassword,
-                    twoFactorCode: enableCode,
-                  })
+              disabled={pending || !enablePassword || !!togglePendingId}
+              onClick={async () => {
+                if (!enablingToken) return
+                const ok = await toggleTokenDisabled(enablingToken, false, enablePassword)
+                if (!ok) return
                 setEnablingToken(null)
                 setEnablePassword("")
                 setEnableCode("")
@@ -3759,9 +3830,9 @@ function SignaturesSection({
           <div className="flex items-start justify-between gap-4">
             <div>
               <CardTitle>{uiText("签名管理")}</CardTitle>
-              <div className="mt-1 text-sm text-muted-foreground">
+              <p className="text-sm text-muted-foreground">
                 {uiText("支持全局签名和按发件邮箱绑定的默认签名。")}
-              </div>
+              </p>
             </div>
             <div className="text-sm text-muted-foreground">
               {uiText("共 {0} 个签名", [items.length])}
@@ -3773,6 +3844,7 @@ function SignaturesSection({
             className="space-y-4 rounded-lg border border-border/70 bg-muted/20 p-4"
             onSubmit={(e) => {
               e.preventDefault()
+              if (pending) return
               const formElement = e.currentTarget
               const form = new FormData(formElement)
               form.set("mailboxId", mailboxId === "all" ? "" : mailboxId)
@@ -3975,13 +4047,26 @@ function ContactsSection({
   items: { id: string; name: string; email: string; note: string }[]
   loading: boolean
   onCreate: (form: FormData) => Promise<boolean>
-  onDelete: (id: string) => void
+  onDelete: (id: string) => Promise<unknown>
   onCopy: (text: string) => void
   pending: boolean
 }) {
   useUiLanguage()
 
+  const [deleteTargetId, setDeleteTargetId] = React.useState("")
   const [pendingConfirm, setPendingConfirm] = React.useState<PendingConfirm | null>(null)
+  async function removeContact(id: string) {
+    if (deleteTargetId) return
+    setDeleteTargetId(id)
+    try {
+      await onDelete(id)
+      setPendingConfirm(null)
+    } catch {
+      // 错误 toast 由 mutation 层处理，保留弹窗方便重试。
+    } finally {
+      setDeleteTargetId("")
+    }
+  }
   return (
     <div className="grid gap-6 lg:grid-cols-[380px_minmax(0,1fr)]">
       <Card>
@@ -3993,6 +4078,7 @@ function ContactsSection({
             className="space-y-4"
             onSubmit={(e) => {
               e.preventDefault()
+              if (pending) return
               const formElement = e.currentTarget
               void onCreate(new FormData(formElement)).then((ok) => {
                 if (ok) formElement.reset()
@@ -4044,15 +4130,13 @@ function ContactsSection({
                   variant="ghost"
                   size="icon"
                   className="size-8 text-destructive"
+                  disabled={!!deleteTargetId}
                   onClick={() =>
                     setPendingConfirm({
                       title: uiText("删除联系人？"),
                       description: uiMessage("{0} 将从联系人列表中移除。", [item.email]),
                       confirmText: "删除联系人",
-                      onConfirm: () => {
-                        onDelete(item.id)
-                        setPendingConfirm(null)
-                      },
+                      onConfirm: () => void removeContact(item.id),
                     })
                   }
                 >
@@ -4070,6 +4154,7 @@ function ContactsSection({
         description={pendingConfirm?.description}
         confirmText={pendingConfirm?.confirmText || uiText("删除")}
         destructive
+        pending={!!deleteTargetId}
         onOpenChange={(open) => {
           if (!open) setPendingConfirm(null)
         }}
@@ -4109,6 +4194,7 @@ function CleanupSection({
     destructive = false,
     note?: string
   ) {
+    if (pending) return
     setPendingConfirm({
       title,
       description: mailbox
@@ -4119,6 +4205,7 @@ function CleanupSection({
       confirmText: destructive ? "确认清空" : "确认处理",
       destructive,
       onConfirm: () => {
+        if (pending) return
         onCleanup(target)
         setPendingConfirm(null)
       },
@@ -4193,6 +4280,7 @@ function RulesSection({
   onOpenChange,
   onCreate,
   onDelete,
+  deleting,
   onRequestForwardAddress,
   onVerifyForwardAddress,
   onDeleteForwardAddress,
@@ -4210,7 +4298,8 @@ function RulesSection({
   open: boolean
   onOpenChange: (open: boolean) => void
   onCreate: (payload: RuleCreatePayload) => void
-  onDelete: (id: string) => void
+  onDelete: (id: string) => Promise<unknown>
+  deleting: boolean
   onRequestForwardAddress: (email: string) => Promise<ForwardAddress>
   onVerifyForwardAddress: (id: string, code: string) => Promise<ForwardAddress>
   onDeleteForwardAddress: (id: string) => void
@@ -4229,7 +4318,7 @@ function RulesSection({
 
   const telegramReady = Boolean(telegram?.available && telegram.configured && telegram.enabled)
   return (
-    <div className="space-y-4">
+    <div className="space-y-6">
       <Card>
         <CardHeader>
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -4245,7 +4334,13 @@ function RulesSection({
         </CardHeader>
         <CardContent className="space-y-2">
           {items.map((item) => (
-            <RuleListItem key={item.id} item={item} mailboxes={mailboxes} onDelete={onDelete} />
+            <RuleListItem
+              key={item.id}
+              item={item}
+              mailboxes={mailboxes}
+              onDelete={onDelete}
+              deleting={deleting}
+            />
           ))}
           {items.length === 0 && <EmptyState text={uiText("暂无收件规则")} />}
         </CardContent>
@@ -4889,10 +4984,12 @@ function RuleListItem({
   item,
   mailboxes,
   onDelete,
+  deleting,
 }: {
   item: MailRule
   mailboxes: Mailbox[]
-  onDelete: (id: string) => void
+  onDelete: (id: string) => Promise<unknown>
+  deleting: boolean
 }) {
   useUiLanguage()
 
@@ -4930,6 +5027,7 @@ function RuleListItem({
         className="size-8 shrink-0 text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
         aria-label={uiText("删除规则：{0}", [item.name])}
         title={uiText("删除规则")}
+        disabled={deleting}
         onClick={() => setConfirmOpen(true)}
       >
         <Trash2 className="h-4 w-4" />
@@ -4940,10 +5038,13 @@ function RuleListItem({
         description={uiText("规则“{0}”将不再处理后续邮件。", [item.name])}
         confirmText={uiText("删除规则")}
         destructive
+        pending={deleting}
         onOpenChange={setConfirmOpen}
         onConfirm={() => {
+          if (deleting) return
           onDelete(item.id)
-          setConfirmOpen(false)
+            .then(() => setConfirmOpen(false))
+            .catch(() => undefined)
         }}
       />
     </div>
@@ -4964,6 +5065,7 @@ function BlockedSection({
   onDeleteAllowed,
   allowedPending,
   pending,
+  allowedDeletePending,
 }: {
   items: BlockedSender[]
   allowedItems: AllowedSender[]
@@ -4973,15 +5075,24 @@ function BlockedSection({
   allowedMailboxId: string
   onAllowedMailboxChange: (value: string) => void
   onCreate: (form: FormData) => Promise<unknown>
-  onDelete: (id: string) => void
+  onDelete: (id: string) => Promise<unknown>
   onCreateAllowed: (form: FormData) => Promise<unknown>
-  onDeleteAllowed: (id: string) => void
+  onDeleteAllowed: (id: string) => Promise<unknown>
   allowedPending: boolean
   pending: boolean
+  allowedDeletePending: boolean
 }) {
   useUiLanguage()
 
   const [pendingConfirm, setPendingConfirm] = React.useState<PendingConfirm | null>(null)
+  async function confirmRemove(action: () => Promise<unknown>) {
+    try {
+      await action()
+      setPendingConfirm(null)
+    } catch {
+      // mutation 层已提示失败，保留弹窗允许重试。
+    }
+  }
   return (
     <div className="grid gap-6 lg:grid-cols-[420px_minmax(0,1fr)]">
       <Card>
@@ -4993,6 +5104,7 @@ function BlockedSection({
             className="space-y-4"
             onSubmit={async (e) => {
               e.preventDefault()
+              if (pending) return
               const target = e.currentTarget
               try {
                 await onCreate(new FormData(target))
@@ -5040,15 +5152,13 @@ function BlockedSection({
                 variant="ghost"
                 size="icon"
                 className="size-8 text-destructive"
+                disabled={pending}
                 onClick={() =>
                   setPendingConfirm({
                     title: uiText("移除拦截规则？"),
                     description: uiMessage("{0} 之后将不再被此规则拦截。", [item.email]),
                     confirmText: "移除规则",
-                    onConfirm: () => {
-                      onDelete(item.id)
-                      setPendingConfirm(null)
-                    },
+                    onConfirm: () => void confirmRemove(() => onDelete(item.id)),
                   })
                 }
               >
@@ -5068,6 +5178,7 @@ function BlockedSection({
             className="space-y-4"
             onSubmit={async (e) => {
               e.preventDefault()
+              if (allowedPending) return
               const target = e.currentTarget
               try {
                 await onCreateAllowed(new FormData(target))
@@ -5119,15 +5230,13 @@ function BlockedSection({
                 variant="ghost"
                 size="icon"
                 className="size-8 text-destructive"
+                disabled={allowedDeletePending}
                 onClick={() =>
                   setPendingConfirm({
                     title: uiText("移出白名单？"),
                     description: uiMessage("{0} 之后将不再自动进入收件箱。", [item.email]),
                     confirmText: "移出白名单",
-                    onConfirm: () => {
-                      onDeleteAllowed(item.id)
-                      setPendingConfirm(null)
-                    },
+                    onConfirm: () => void confirmRemove(() => onDeleteAllowed(item.id)),
                   })
                 }
               >
@@ -5144,6 +5253,7 @@ function BlockedSection({
         description={pendingConfirm?.description}
         confirmText={pendingConfirm?.confirmText || uiText("移除")}
         destructive
+        pending={pending || allowedDeletePending}
         onOpenChange={(open) => {
           if (!open) setPendingConfirm(null)
         }}
@@ -5330,7 +5440,7 @@ function MailboxSharingSection({ mailboxes }: { mailboxes: Mailbox[] }) {
   const { toast } = useToast()
   const [mailboxId, setMailboxId] = React.useState("")
   const [userQuery, setUserQuery] = React.useState("")
-  const [debouncedQuery, setDebouncedQuery] = React.useState("")
+  const debouncedQuery = useDebouncedValue(userQuery.trim(), 300)
   const [selectedUser, setSelectedUser] = React.useState<ShareUser | null>(null)
   const {
     scope,
@@ -5357,10 +5467,6 @@ function MailboxSharingSection({ mailboxes }: { mailboxes: Mailbox[] }) {
     if (!mailboxId || !mailboxes.some((mailbox) => mailbox.id === mailboxId))
       setMailboxId(mailboxes[0]?.id || "")
   }, [mailboxId, mailboxes])
-  React.useEffect(() => {
-    const timer = window.setTimeout(() => setDebouncedQuery(userQuery.trim()), 250)
-    return () => window.clearTimeout(timer)
-  }, [userQuery])
   React.useEffect(() => {
     resetSelection()
   }, [mailboxId, resetSelection])
@@ -5462,18 +5568,20 @@ function MailboxSharingSection({ mailboxes }: { mailboxes: Mailbox[] }) {
   const unreadNotifications = (notifications.data?.items || []).filter((item) => !item.readAt)
 
   return (
-    <div className="space-y-8">
-      <section className="overflow-hidden rounded-xl border border-border/70 bg-card">
-        <div className="flex items-center gap-3 border-b border-border/70 px-5 py-4">
-          <div className="grid h-9 w-9 shrink-0 place-items-center rounded-lg bg-brand-soft text-brand-strong">
-            <UserPlus className="h-4 w-4" />
+    <div className="space-y-6">
+      <Card className="overflow-hidden">
+        <CardHeader>
+          <div className="flex items-center gap-3">
+            <div className="grid h-9 w-9 shrink-0 place-items-center rounded-lg bg-brand-soft text-brand-strong">
+              <UserPlus className="h-4 w-4" />
+            </div>
+            <div className="min-w-0">
+              <CardTitle>{uiText("创建只读共享")}</CardTitle>
+              <p className="text-sm text-muted-foreground">{uiText("只读访问")}</p>
+            </div>
           </div>
-          <div className="min-w-0">
-            <div className="font-semibold">{uiText("创建只读共享")}</div>
-            <div className="text-xs text-muted-foreground">{uiText("只读访问")}</div>
-          </div>
-        </div>
-        <div className="space-y-5 p-5">
+        </CardHeader>
+        <CardContent className="space-y-5">
           <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.2fr)_12rem]">
             <Field label={uiText("共享邮箱")}>
               <Select value={mailboxId} onValueChange={setMailboxId}>
@@ -5606,8 +5714,8 @@ function MailboxSharingSection({ mailboxes }: { mailboxes: Mailbox[] }) {
               {create.isPending ? uiText("共享中...") : uiText("创建共享")}
             </Button>
           </div>
-        </div>
-      </section>
+        </CardContent>
+      </Card>
 
       {unreadNotifications.length > 0 && (
         <section className="space-y-2 border-y py-4">
@@ -6224,7 +6332,7 @@ function StatsSection({
     }
   }
   return (
-    <div className="space-y-4" data-blue-mail-i18n-ignore>
+    <div className="space-y-6" data-blue-mail-i18n-ignore>
       <div className="flex items-center gap-2">
         <Select
           value={mailbox?.id || ""}
@@ -6317,15 +6425,18 @@ function AdminConsoleCard() {
   )
 }
 
-function StatsSummary({ stats }: { stats?: MailStats }) {
+function StatsSummary({ stats }: { stats?: Partial<MailStats> }) {
   useUiLanguage()
 
   // 只放「别处没有」的指标：未读在「阅读状态」卡、附件与容量在「存储用量」卡，
-  // 这里再列一遍就是同一屏里同一数字出现两次。
+  // 这里再列一遍就是同一屏里同一数字出现两次。概览页轻量 summary 不含 autoSpamCount 时展示未读。
+  const hasSpamCount = typeof stats?.autoSpamCount === "number"
   const cards: { id: string; label: string; value: string | number }[] = [
     { id: "total", label: "总邮件", value: stats?.totalMessages || 0 },
     { id: "starred", label: "星标", value: stats?.starredMessages || 0 },
-    { id: "spam", label: "垃圾判定", value: stats?.autoSpamCount || 0 },
+    hasSpamCount
+      ? { id: "spam", label: "垃圾判定", value: stats?.autoSpamCount || 0 }
+      : { id: "unread", label: "未读邮件", value: stats?.unreadMessages || 0 },
   ]
   return (
     <Card>

@@ -576,6 +576,11 @@ export function MailPage() {
   const [sendQueueRecipient, setSendQueueRecipient] = React.useState("")
   const [sendQueueFrom, setSendQueueFrom] = React.useState("")
   const [sendQueueTo, setSendQueueTo] = React.useState("")
+  const [scheduledStatusFilter, setScheduledStatusFilter] = React.useState<
+    "all" | ScheduledSend["status"]
+  >("all")
+  const [scheduledPageIndex, setScheduledPageIndex] = React.useState(0)
+  const [scheduledPageSize, setScheduledPageSize] = React.useState<MailPageSize>(20)
   const [sendQueuePageSize, setSendQueuePageSize] = React.useState<MailPageSize>(20)
   const [sendQueuePageIndex, setSendQueuePageIndex] = React.useState(0)
   const [sendQueueCursors, setSendQueueCursors] = React.useState<string[]>([""])
@@ -862,7 +867,7 @@ export function MailPage() {
     queryKey: ["scheduled-sends", activeMailboxId],
     queryFn: () => api.scheduledSends(activeMailboxId),
     enabled: !!activeMailboxId && canScheduleSelectedMailbox,
-    refetchInterval: mailView === "scheduled" ? 30000 : false,
+    refetchInterval: () => (mailView === "scheduled" && !document.hidden ? 30000 : false),
   })
   const canViewSendQueue = canReadMail && selectedMailboxOwned && !allMailboxesView
   // 高级筛选的文本框输入防抖，顶部搜索框复用全局 query（同样防抖 300ms）。
@@ -901,8 +906,23 @@ export function MailPage() {
         { signal }
       ),
     enabled: !!activeMailboxId && canViewSendQueue,
-    refetchInterval: mailView === "sendQueue" ? 15000 : false,
+    refetchInterval: () => (mailView === "sendQueue" && !document.hidden ? 15000 : false),
   })
+  // 全局关掉了 refetchOnWindowFocus，切回前台时给停掉的轮询补刷一次。
+  const refetchScheduledSends = scheduledSends.refetch
+  const refetchSendQueue = sendQueue.refetch
+  React.useEffect(() => {
+    if (mailView !== "scheduled" && mailView !== "sendQueue") return
+    const onVisible = () => {
+      if (!document.hidden) {
+        if (mailView === "scheduled") void refetchScheduledSends()
+        else void refetchSendQueue()
+      }
+    }
+    document.addEventListener("visibilitychange", onVisible)
+    return () => document.removeEventListener("visibilitychange", onVisible)
+  }, [mailView, refetchScheduledSends, refetchSendQueue])
+
   const advanceSendQueueCursor = (nextCursor: string) => {
     const nextIndex = sendQueuePageIndex + 1
     setSendQueueCursors((prev) => {
@@ -1063,7 +1083,6 @@ export function MailPage() {
     },
     getNextPageParam: (lastPage) => lastPage.nextCursor || undefined,
     refetchInterval: allMailboxesView ? mailRefreshInterval : false,
-    refetchIntervalInBackground: true,
     enabled:
       (allMailboxesView || !!activeMailboxId) &&
       canReadMail &&
@@ -2396,7 +2415,10 @@ export function MailPage() {
   const unreadCount = allMessages.filter((message) => !message.isRead).length
   const starredCount =
     mailStats.data?.starredMessages ?? (mailView === "starred" ? allMessages.length : 0)
-  const scheduledItems = scheduledSends.data?.items || []
+  const scheduledItems = React.useMemo(
+    () => scheduledSends.data?.items || [],
+    [scheduledSends.data?.items]
+  )
   const scheduledDraftIds = new Set(
     scheduledItems
       .map((item) => item.draftId)
@@ -2404,14 +2426,27 @@ export function MailPage() {
   )
   const scheduledCount = scheduledItems.length
   const scheduledQuery = query.trim().toLowerCase()
-  const visibleScheduledItems = scheduledQuery
-    ? scheduledItems.filter((item) =>
-        [item.subject, item.snippet, ...(item.to || [])]
+  React.useEffect(() => {
+    setScheduledPageIndex(0)
+  }, [scheduledStatusFilter, query, activeMailboxId])
+  const filteredScheduledItems = React.useMemo(
+    () =>
+      scheduledItems.filter((item) => {
+        if (scheduledStatusFilter !== "all" && item.status !== scheduledStatusFilter) {
+          return false
+        }
+        if (!scheduledQuery) return true
+        return [item.subject, item.snippet, ...(item.to || [])]
           .join(" ")
           .toLowerCase()
           .includes(scheduledQuery)
-      )
-    : scheduledItems
+      }),
+    [scheduledItems, scheduledQuery, scheduledStatusFilter]
+  )
+  const visibleScheduledItems = filteredScheduledItems.slice(
+    scheduledPageIndex * scheduledPageSize,
+    scheduledPageIndex * scheduledPageSize + scheduledPageSize
+  )
   const sendQueueItems = sendQueue.data?.items || []
   const sendQueueTotal = sendQueue.data?.total ?? sendQueueItems.length
   const sendQueuePageCount = Math.max(1, Math.ceil(sendQueueTotal / sendQueuePageSize))
@@ -4225,13 +4260,27 @@ export function MailPage() {
     <NoMailboxState onOpenSettings={openSettings} />
   ) : mailView === "scheduled" && canScheduleSelectedMailbox ? (
     <ScheduledSendView
-      compact={isMobile || displayMode === "compact"}
+      mobile={isMobile}
+      dense={displayMode === "compact"}
       items={visibleScheduledItems}
-      total={scheduledItems.length}
+      total={filteredScheduledItems.length}
       loading={scheduledSends.isLoading}
+      refreshing={scheduledSends.isFetching}
       query={query}
+      onQueryChange={setQuery}
+      statusFilter={scheduledStatusFilter}
+      onStatusFilterChange={setScheduledStatusFilter}
+      onRefresh={() => void scheduledSends.refetch()}
       cancelingId={cancelingScheduledId}
       onCancel={(item) => cancelScheduledSend.mutate(item)}
+      canMutate={canScheduleSelectedMailbox}
+      pageIndex={scheduledPageIndex}
+      pageSize={scheduledPageSize}
+      onPageIndexChange={setScheduledPageIndex}
+      onPageSizeChange={(size) => {
+        setScheduledPageSize(size)
+        setScheduledPageIndex(0)
+      }}
     />
   ) : mailView === "scheduled" ? (
     <PermissionEmptyState
@@ -4784,13 +4833,14 @@ export function MailPage() {
                     {(mailView !== "external" || externalMessagesStoredLocally) &&
                       canOrganizeSelectedMailbox && (
                         <Button
-                          variant="outline"
-                          size="sm"
-                          className="border-destructive/30 text-destructive hover:border-destructive/50 hover:bg-destructive/10 hover:text-destructive"
+                          variant="ghost"
+                          size="icon"
+                          className="size-8 text-destructive hover:text-destructive"
+                          title={uiText("删除")}
+                          aria-label={uiText("删除")}
                           onClick={() => confirmDeleteMessage(selected)}
                         >
                           <Trash2 className="h-4 w-4" />
-                          {uiText("删除")}
                         </Button>
                       )}
                   </div>
@@ -4898,18 +4948,14 @@ export function MailPage() {
                     <PencilLine className="h-4 w-4" />
                   </Button>
                 )}
-                {mailView !== "sendQueue" && (
+                {mailView !== "sendQueue" && mailView !== "scheduled" && (
                   <div className="group relative basis-full">
-                    <Search className="absolute left-3 top-2.5 h-4 w-4 text-muted-foreground transition-colors duration-200 group-focus-within:text-brand/80" />
+                    <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground transition-colors duration-200 group-focus-within:text-brand/80" />
                     <Input
                       value={query}
                       onChange={(e) => setQuery(e.target.value)}
                       placeholder={
-                        mailView === "external"
-                          ? uiText("搜索远端邮件")
-                          : mailView === "scheduled"
-                            ? uiText("搜索待发送")
-                            : uiText("搜索邮件")
+                        mailView === "external" ? uiText("搜索远端邮件") : uiText("搜索邮件")
                       }
                       maxLength={MAX_SEARCH_QUERY_LENGTH}
                       className="h-10 pl-9"
@@ -5427,148 +5473,410 @@ function PermissionEmptyState({
   )
 }
 
+type ScheduledStatusFilter = "all" | ScheduledSend["status"]
+
 function ScheduledSendView({
-  compact,
+  mobile,
+  dense,
   items,
   total,
   loading,
+  refreshing,
   query,
+  onQueryChange,
+  statusFilter,
+  onStatusFilterChange,
+  onRefresh,
   cancelingId,
   onCancel,
+  onOpenDraft,
+  canMutate,
+  pageIndex,
+  pageSize,
+  onPageIndexChange,
+  onPageSizeChange,
 }: {
-  compact: boolean
+  mobile: boolean
+  dense: boolean
   items: ScheduledSend[]
   total: number
   loading: boolean
+  refreshing: boolean
   query: string
+  onQueryChange: (value: string) => void
+  statusFilter: ScheduledStatusFilter
+  onStatusFilterChange: (value: ScheduledStatusFilter) => void
+  onRefresh: () => void
   cancelingId: string
   onCancel: (item: ScheduledSend) => void
+  onOpenDraft?: (draftId: string) => void
+  canMutate: boolean
+  pageIndex: number
+  pageSize: MailPageSize
+  onPageIndexChange: (index: number) => void
+  onPageSizeChange: (size: MailPageSize) => void
 }) {
   useUiLanguage()
 
-  const empty = query.trim() ? "当前搜索没有匹配的定时邮件" : "没有待发送邮件"
-  return (
-    <div className="flex min-h-0 flex-1 flex-col bg-background">
-      <div
-        className={cn(
-          "flex shrink-0 items-center justify-between gap-3 border-b border-border/70",
-          compact ? "h-12 px-4" : "h-14 px-5"
-        )}
-      >
-        <div className="min-w-0">
-          <div className="flex items-center gap-2 text-sm font-semibold">
-            <Clock3 className="h-4 w-4" />
+  const [selectedId, setSelectedId] = React.useState<string | null>(null)
+  const hasFilters = statusFilter !== "all" || query.trim() !== ""
+  const empty = hasFilters ? "当前搜索没有匹配的定时邮件" : "没有待发送邮件"
+  const selectedItem = items.find((item) => item.id === selectedId)
+  const totalPages = Math.max(1, Math.ceil(total / pageSize))
+  const canCancelItem = (item: ScheduledSend) =>
+    item.status === "pending" || item.status === "failed"
+
+  React.useEffect(() => {
+    if (selectedId && !items.some((item) => item.id === selectedId)) setSelectedId(null)
+  }, [items, selectedId])
+
+  const statusOptions: { value: ScheduledStatusFilter; label: string }[] = [
+    { value: "all", label: "全部状态" },
+    { value: "pending", label: "等待发送" },
+    { value: "sending", label: "发送中" },
+    { value: "failed", label: "发送失败" },
+    { value: "sent", label: "已发送" },
+  ]
+
+  const listHeader = (
+    <div className="shrink-0 border-b border-border/70 p-3 md:p-4">
+      <div className="mb-3 flex items-center gap-2">
+        <div className="group relative min-w-0 flex-1">
+          <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground transition-colors duration-200 group-focus-within:text-brand/80" />
+          <Input
+            value={query}
+            onChange={(event) => onQueryChange(event.target.value)}
+            placeholder={uiText("搜索主题、收件人...")}
+            aria-label={uiText("搜索待发送邮件")}
+            maxLength={MAX_SEARCH_QUERY_LENGTH}
+            className="h-9 py-2 pl-9 pr-8 text-sm"
+          />
+          {query && (
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              onClick={() => onQueryChange("")}
+              className="absolute right-1.5 top-1/2 size-6 -translate-y-1/2 text-muted-foreground hover:text-foreground"
+              aria-label={uiText("清除搜索")}
+            >
+              <X className="h-3.5 w-3.5" />
+            </Button>
+          )}
+        </div>
+        <DropdownMenu>
+          <DropdownMenuTrigger asChild>
+            <Button
+              type="button"
+              variant="ghost"
+              className={cn(
+                "inline-flex h-9 flex-none items-center gap-1.5 rounded-lg border px-2.5 text-xs font-normal transition-[border-color,background-color,color,box-shadow] duration-200",
+                statusFilter !== "all"
+                  ? "border-brand/30 bg-brand-soft text-brand"
+                  : "border-input bg-background/80 text-muted-foreground shadow-[var(--control-shadow)] hover:border-brand/30 hover:bg-accent/70 hover:text-foreground"
+              )}
+            >
+              <SlidersHorizontal className="h-4 w-4" />
+              <span className="hidden sm:inline">
+                {uiText(statusOptions.find((o) => o.value === statusFilter)?.label || "筛选")}
+              </span>
+            </Button>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="end">
+            {statusOptions.map((option) => (
+              <DropdownMenuItem
+                key={option.value}
+                onSelect={() => onStatusFilterChange(option.value)}
+              >
+                <Check
+                  className={cn(
+                    "h-4 w-4",
+                    statusFilter === option.value ? "opacity-100" : "opacity-0"
+                  )}
+                />
+                <span>{uiText(option.label)}</span>
+              </DropdownMenuItem>
+            ))}
+          </DropdownMenuContent>
+        </DropdownMenu>
+      </div>
+      <div className="flex min-h-8 items-center justify-between gap-2">
+        <div className="flex min-w-0 flex-1 items-center gap-2">
+          <h1 className="min-w-0 flex-1 truncate whitespace-nowrap text-lg font-semibold md:text-xl">
             {uiText("待发送")}
-          </div>
-          <div className="text-xs text-muted-foreground">
-            {uiText("{0} / {1} 封定时邮件", [items.length, total])}
-          </div>
+          </h1>
+          <Button
+            variant="ghost"
+            size="icon"
+            className="size-8 flex-none text-muted-foreground"
+            onClick={onRefresh}
+            disabled={refreshing}
+            title={uiText("刷新待发送")}
+            aria-label={uiText("刷新待发送")}
+          >
+            <RefreshCcw className={cn("h-4 w-4", refreshing && "animate-spin")} />
+          </Button>
+          {hasFilters && (
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              className="size-8 flex-none text-muted-foreground"
+              onClick={() => {
+                onStatusFilterChange("all")
+                onQueryChange("")
+              }}
+              title={uiText("重置筛选")}
+              aria-label={uiText("重置筛选")}
+            >
+              <X className="h-4 w-4" />
+            </Button>
+          )}
         </div>
       </div>
-      <ScrollArea className="min-h-0 flex-1">
+    </div>
+  )
+
+  const listBody = (
+    <>
+      <ScrollArea
+        key={`scheduled-page-${statusFilter}-${pageIndex}-${pageSize}`}
+        className="min-h-0 flex-1"
+      >
         {loading && <ScheduledSendSkeleton />}
         {!loading && items.length === 0 && (
-          <MailEmptyState text={empty} icon={<Clock3 className="h-6 w-6" />} />
+          <MailEmptyState
+            text={empty}
+            icon={<Clock3 className="h-6 w-6" />}
+            action={
+              hasFilters ? (
+                <Button
+                  type="button"
+                  variant="link"
+                  size="sm"
+                  className="text-muted-foreground"
+                  onClick={() => {
+                    onStatusFilterChange("all")
+                    onQueryChange("")
+                  }}
+                >
+                  {uiText("重置筛选")}
+                </Button>
+              ) : undefined
+            }
+          />
         )}
         {!loading &&
           items.map((item) => (
-            <ScheduledSendRow
+            <ScheduledCompactRow
               key={item.id}
               item={item}
-              compact={compact}
-              pending={cancelingId === item.id}
-              onCancel={() => onCancel(item)}
+              active={selectedId === item.id}
+              onSelect={() => setSelectedId((current) => (current === item.id ? null : item.id))}
             />
           ))}
       </ScrollArea>
+      <MailPagination
+        pageIndex={pageIndex}
+        pageSize={pageSize}
+        itemCount={items.length}
+        totalCount={total}
+        hasPreviousPage={pageIndex > 0}
+        hasNextPage={pageIndex + 1 < totalPages}
+        loading={loading || refreshing}
+        onPageSizeChange={onPageSizeChange}
+        onPreviousPage={() => onPageIndexChange(Math.max(0, pageIndex - 1))}
+        onNextPage={() => onPageIndexChange(Math.min(totalPages - 1, pageIndex + 1))}
+      />
+    </>
+  )
+
+  const detail = selectedItem ? (
+    <div className="flex h-full min-h-0 flex-col bg-background">
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border/70 px-4 py-3 sm:px-6">
+        <div className="flex items-center gap-2">
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon"
+            className="size-8 text-muted-foreground"
+            onClick={() => setSelectedId(null)}
+            title={uiText("返回列表")}
+            aria-label={uiText("返回列表")}
+          >
+            <ArrowLeft className="h-4 w-4" />
+          </Button>
+          <ScheduledStatusBadge status={selectedItem.status} />
+          <span className="text-xs text-muted-foreground">{uiText("定时发送")}</span>
+        </div>
+        <div className="flex flex-wrap items-center gap-1.5">
+          {onOpenDraft && selectedItem.draftId && (
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              onClick={() => onOpenDraft(selectedItem.draftId!)}
+            >
+              <Mail className="h-4 w-4" />
+              {uiText("查看草稿")}
+            </Button>
+          )}
+          {canMutate && canCancelItem(selectedItem) && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="border-destructive/30 text-destructive hover:border-destructive/50 hover:bg-destructive/10 hover:text-destructive"
+              disabled={cancelingId === selectedItem.id}
+              onClick={() => onCancel(selectedItem)}
+            >
+              <X className="h-4 w-4" />
+              {uiText(
+                cancelingId === selectedItem.id
+                  ? "处理中..."
+                  : selectedItem.status === "failed"
+                    ? "移除记录"
+                    : "取消发送"
+              )}
+            </Button>
+          )}
+        </div>
+      </div>
+      <ScrollArea className="min-h-0 flex-1">
+        <div className="space-y-5 p-4 sm:p-6">
+          <h2 className="text-lg font-semibold leading-snug sm:text-xl">
+            {selectedItem.subject || uiText("(无主题)")}
+          </h2>
+          {selectedItem.snippet && (
+            <p className="rounded-xl border border-border/70 bg-muted/30 p-4 text-sm leading-relaxed text-muted-foreground">
+              {selectedItem.snippet}
+            </p>
+          )}
+          <div className="space-y-3 rounded-xl border border-border/70 bg-muted/30 p-4 text-sm">
+            <div className="flex justify-between gap-4">
+              <span className="shrink-0 text-muted-foreground">{uiText("收件人")}</span>
+              <span className="min-w-0 break-all text-right">
+                {selectedItem.to?.length ? selectedItem.to.join(", ") : "未填写收件人"}
+              </span>
+            </div>
+            <div className="flex justify-between gap-4">
+              <span className="shrink-0 text-muted-foreground">{uiText("计划发送时间")}</span>
+              <span className="text-right">{formatDateTime(selectedItem.sendAt)}</span>
+            </div>
+            <div className="flex justify-between gap-4">
+              <span className="shrink-0 text-muted-foreground">{uiText("创建时间")}</span>
+              <span className="text-right">{formatDateTime(selectedItem.createdAt)}</span>
+            </div>
+            {selectedItem.sentAt && (
+              <div className="flex justify-between gap-4">
+                <span className="shrink-0 text-muted-foreground">{uiText("实际发送时间")}</span>
+                <span className="text-right">{formatDateTime(selectedItem.sentAt)}</span>
+              </div>
+            )}
+          </div>
+          {selectedItem.status === "failed" && selectedItem.error && (
+            <div className="rounded-xl border border-destructive/25 bg-destructive/5 p-4 text-xs text-destructive">
+              <div className="mb-1.5 font-medium">{uiText("失败原因")}</div>
+              <div className="whitespace-pre-wrap break-words leading-relaxed">
+                {uiText(deliveryErrorMessage(selectedItem.error))}
+              </div>
+            </div>
+          )}
+        </div>
+      </ScrollArea>
+    </div>
+  ) : null
+
+  if (mobile || dense) {
+    if (detail) return detail
+    return (
+      <div className="flex min-h-0 flex-1 flex-col bg-background">
+        {listHeader}
+        {listBody}
+      </div>
+    )
+  }
+
+  return (
+    <div className="flex h-full min-h-0 flex-1">
+      <div
+        className={cn(
+          "flex h-full min-h-0 flex-col bg-background transition-[width] duration-150",
+          detail ? "w-[34%] min-w-[300px] max-w-[440px] border-r border-border/70" : "w-full"
+        )}
+      >
+        {listHeader}
+        {listBody}
+      </div>
+      {detail && <div className="min-w-0 flex-1">{detail}</div>}
+    </div>
+  )
+}
+
+function ScheduledCompactRow({
+  item,
+  active,
+  onSelect,
+}: {
+  item: ScheduledSend
+  active: boolean
+  onSelect: () => void
+}) {
+  useUiLanguage()
+
+  const recipients = item.to?.length ? item.to.join(", ") : "未填写收件人"
+  return (
+    <div
+      role="button"
+      tabIndex={0}
+      onClick={onSelect}
+      onKeyDown={(event) => {
+        if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault()
+          onSelect()
+        }
+      }}
+      data-active={active ? "true" : undefined}
+      className={cn(
+        "group relative w-full cursor-pointer select-none border-b border-border/60 px-3 py-2 text-left transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-brand/40 sm:px-4",
+        active ? "bg-accent" : "hover:bg-accent/40"
+      )}
+    >
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex min-w-0 flex-1 items-center gap-2">
+          <ScheduledStatusBadge status={item.status} />
+          <span className="truncate text-sm font-semibold text-foreground">
+            {item.subject || uiText("(无主题)")}
+          </span>
+        </div>
+        <span className="shrink-0 text-xs tabular-nums text-muted-foreground">
+          {formatListDate(item.sendAt || item.updatedAt)}
+        </span>
+      </div>
+      <div className="mt-1 flex items-center justify-between gap-2 text-xs text-muted-foreground">
+        <span className="truncate" title={recipients}>
+          {uiText("发给 {0}", [recipients])}
+        </span>
+        <span className="shrink-0">{formatDateTime(item.sendAt)}</span>
+      </div>
+      {item.status === "failed" && item.error && (
+        <div className="mt-1 truncate text-xs text-destructive">
+          {uiText(deliveryErrorMessage(item.error))}
+        </div>
+      )}
     </div>
   )
 }
 
 function ScheduledSendSkeleton() {
-  useUiLanguage()
-
   return (
     <div className="space-y-0">
-      {Array.from({ length: 4 }).map((_, index) => (
-        <div className="space-y-3 border-b border-border/60 p-4" key={index}>
-          <Skeleton className="h-4 w-1/2" />
-          <Skeleton className="h-3 w-3/4" />
-          <Skeleton className="h-8 w-32" />
+      {Array.from({ length: 5 }).map((_, index) => (
+        <div className="space-y-2 border-b border-border/60 px-4 py-3" key={index}>
+          <Skeleton className="h-4 w-2/3" />
+          <Skeleton className="h-3 w-1/2" />
         </div>
       ))}
-    </div>
-  )
-}
-
-function ScheduledSendRow({
-  item,
-  compact,
-  pending,
-  onCancel,
-}: {
-  item: ScheduledSend
-  compact: boolean
-  pending: boolean
-  onCancel: () => void
-}) {
-  useUiLanguage()
-
-  const recipients = item.to?.length ? item.to.join(", ") : "未填写收件人"
-  const failed = item.status === "failed"
-  return (
-    <div
-      className={cn(
-        "border-b border-border/60 transition-colors hover:bg-accent/40",
-        compact ? "p-4" : "px-5 py-4"
-      )}
-    >
-      <div
-        className={cn(
-          "gap-4",
-          compact ? "space-y-3" : "grid grid-cols-[minmax(0,1fr)_180px_116px] items-center"
-        )}
-      >
-        <div className="min-w-0">
-          <div className="mb-1 flex min-w-0 items-center gap-2">
-            <span className="truncate text-sm font-semibold">
-              {item.subject || uiText("(无主题)")}
-            </span>
-            <ScheduledStatusBadge status={item.status} />
-          </div>
-          <div className="truncate text-xs text-muted-foreground">
-            {uiText("发给 {0}", [recipients])}
-          </div>
-          {item.snippet && (
-            <div className="mt-1 line-clamp-1 text-xs text-muted-foreground">{item.snippet}</div>
-          )}
-          {failed && item.error && (
-            <div className="mt-2 text-xs text-destructive">
-              {uiText(deliveryErrorMessage(item.error))}
-            </div>
-          )}
-        </div>
-        <div className="text-sm">
-          <div className="text-xs text-muted-foreground">{uiText("发送时间")}</div>
-          <div className="mt-1 font-medium">{formatDateTime(item.sendAt)}</div>
-        </div>
-        <div className={cn("flex", compact ? "justify-start" : "justify-end")}>
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            className={cn(
-              failed
-                ? "text-muted-foreground hover:text-foreground"
-                : "border-destructive/30 text-destructive hover:border-destructive/50 hover:bg-destructive/10"
-            )}
-            disabled={pending || item.status === "sending"}
-            onClick={onCancel}
-          >
-            {pending ? uiText("处理中...") : failed ? uiText("移除记录") : uiText("取消发送")}
-          </Button>
-        </div>
-      </div>
     </div>
   )
 }
@@ -5585,23 +5893,21 @@ function ScheduledStatusBadge({ status }: { status: ScheduledSend["status"] }) {
     cancelled: "已取消",
   }
   const styles: Record<ScheduledSend["status"], string> = {
-    pending:
-      "border-zinc-200 bg-zinc-50 text-zinc-700 dark:border-zinc-700 dark:bg-zinc-900/60 dark:text-zinc-300",
-    sending:
-      "border-amber-200 bg-amber-50 text-amber-700 dark:border-amber-900 dark:bg-amber-950/50 dark:text-amber-300",
-    failed:
-      "border-red-200 bg-red-50 text-red-700 dark:border-red-900 dark:bg-red-950/50 dark:text-red-300",
+    pending: "border-border bg-muted/60 text-muted-foreground",
+    sending: "border-warning-border bg-warning-soft text-warning-strong dark:text-warning",
+    failed: "border-destructive/30 bg-destructive/10 text-destructive",
     sent: "border-success-border bg-success-soft text-success-strong dark:text-success",
-    canceled:
-      "border-zinc-200 bg-zinc-100 text-zinc-500 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-400",
-    cancelled:
-      "border-zinc-200 bg-zinc-100 text-zinc-500 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-400",
+    canceled: "border-border bg-muted text-muted-foreground/80",
+    cancelled: "border-border bg-muted text-muted-foreground/80",
   }
-  const label = labels[status]
+  const label = labels[status] || status
   return (
     <Badge
       variant="outline"
-      className={cn("h-5 shrink-0 gap-1 rounded-lg px-1.5 text-[11px] font-medium", styles[status])}
+      className={cn(
+        "h-5 shrink-0 gap-1 rounded-md px-1.5 text-[11px] font-medium",
+        styles[status] || styles.pending
+      )}
     >
       <span className="h-1.5 w-1.5 rounded-full bg-current" />
       {uiText(label)}
@@ -6240,23 +6546,18 @@ function SendQueueStatusBadge({
     warning: "等待重试",
   }
   const styles: Record<SendQueueStatus | "warning", string> = {
-    queued:
-      "border-zinc-200 bg-zinc-50 text-zinc-700 dark:border-zinc-700 dark:bg-zinc-900/60 dark:text-zinc-300",
-    sending:
-      "border-amber-200 bg-amber-50 text-amber-700 dark:border-amber-900 dark:bg-amber-950/50 dark:text-amber-300",
+    queued: "border-border bg-muted/60 text-muted-foreground",
+    sending: "border-warning-border bg-warning-soft text-warning-strong dark:text-warning",
     delivered: "border-success-border bg-success-soft text-success-strong dark:text-success",
-    failed:
-      "border-red-200 bg-red-50 text-red-700 dark:border-red-900 dark:bg-red-950/50 dark:text-red-300",
-    canceled:
-      "border-zinc-200 bg-zinc-100 text-zinc-500 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-400",
-    warning:
-      "border-amber-200 bg-amber-50 text-amber-700 dark:border-amber-900 dark:bg-amber-950/50 dark:text-amber-300",
+    failed: "border-destructive/30 bg-destructive/10 text-destructive",
+    canceled: "border-border bg-muted text-muted-foreground/80",
+    warning: "border-warning-border bg-warning-soft text-warning-strong dark:text-warning",
   }
   const label = labels[tone]
   return (
     <Badge
       variant="outline"
-      className={cn("h-6 shrink-0 gap-1.5 rounded-lg px-2 text-[11px] font-medium", styles[tone])}
+      className={cn("h-5 shrink-0 gap-1 rounded-md px-1.5 text-[11px] font-medium", styles[tone])}
     >
       <span className="h-1.5 w-1.5 rounded-full bg-current" />
       {uiText(label)}

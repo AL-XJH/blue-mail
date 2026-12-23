@@ -1213,3 +1213,218 @@ func sortPermissionGroups(items []PermissionGroup) {
 		return strings.ToLower(items[i].Name) < strings.ToLower(items[j].Name)
 	})
 }
+
+// attachUsersAuthorizationBatch 批量装配用户列表的权限组、限额与配额计数。
+// 结果与逐用户调用 attachUserAuthorization 完全一致，但 SQL 次数从 O(N*2)
+// 降到常数 3 条（分配关系、默认组、配额计数），后台用户页不再随用户数线性放大。
+func (a *App) attachUsersAuthorizationBatch(ctx context.Context, items []AdminUser) error {
+	if len(items) == 0 {
+		return nil
+	}
+	placeholders := make([]string, 0, len(items))
+	args := make([]any, 0, len(items)+2)
+	for _, item := range items {
+		placeholders = append(placeholders, "?")
+		args = append(args, item.ID)
+	}
+
+	// 1) 每个非 admin 用户是否拥有「自定义组」（决定默认普通组是否生效）
+	type userGroupRow struct {
+		id, name, permissionsJSON, limitsJSON string
+		groupID                               string
+	}
+	customGroupUsers := map[string]bool{}
+	assignedRows, err := a.db.QueryContext(ctx, `SELECT upg.user_id,pg.id,pg.name,pg.permissions_json,pg.limits_json
+		FROM user_permission_groups upg JOIN permission_groups pg ON pg.id=upg.group_id
+		WHERE upg.user_id IN (`+strings.Join(placeholders, ",")+`)`, args...)
+	if err != nil {
+		return err
+	}
+	type rawAssignment struct{ userID, groupID, name, perms, limits string }
+	assignments := []rawAssignment{}
+	for assignedRows.Next() {
+		var r rawAssignment
+		if err := assignedRows.Scan(&r.userID, &r.groupID, &r.name, &r.perms, &r.limits); err != nil {
+			assignedRows.Close()
+			return err
+		}
+		assignments = append(assignments, r)
+	}
+	if err := assignedRows.Err(); err != nil {
+		assignedRows.Close()
+		return err
+	}
+	assignedRows.Close()
+
+	// 默认普通组 + 超级管理员组（直接查这两行，不在每个用户循环里查）
+	defaultArgs := []any{PermissionGroupRegular}
+	defaultRows, err := a.db.QueryContext(ctx, `SELECT id,name,permissions_json,limits_json FROM permission_groups WHERE id=?`, defaultArgs[0])
+	if err != nil {
+		return err
+	}
+	var defaultGroup userGroupRow
+	hasDefaultGroup := false
+	for defaultRows.Next() {
+		if err := defaultRows.Scan(&defaultGroup.groupID, &defaultGroup.name, &defaultGroup.permissionsJSON, &defaultGroup.limitsJSON); err != nil {
+			defaultRows.Close()
+			return err
+		}
+		hasDefaultGroup = true
+	}
+	defaultRows.Close()
+
+	// 与 authorizationForUser 一致：只有存在「非 SuperAdmin / Regular」的自定义组时，默认 Regular 组才不生效。
+	for _, r := range assignments {
+		if isAssignablePermissionGroupID(r.groupID) {
+			customGroupUsers[r.userID] = true
+		}
+	}
+
+	// 预解析各组 permissions/limits，避免按用户重复 Unmarshal。
+	groupCache := map[string]struct {
+		name   string
+		perms  []string
+		limits PermissionLimits
+	}{}
+	cacheGroup := func(id, name, perms, limits string) {
+		if _, ok := groupCache[id]; ok {
+			return
+		}
+		groupCache[id] = struct {
+			name   string
+			perms  []string
+			limits PermissionLimits
+		}{name: name, perms: decodeStoredPermissions(perms), limits: decodeStoredLimits(limits)}
+	}
+	if hasDefaultGroup {
+		cacheGroup(defaultGroup.groupID, defaultGroup.name, defaultGroup.permissionsJSON, defaultGroup.limitsJSON)
+	}
+	for _, r := range assignments {
+		cacheGroup(r.groupID, r.name, r.perms, r.limits)
+	}
+
+	byUser := map[string][]rawAssignment{}
+	for _, r := range assignments {
+		byUser[r.userID] = append(byUser[r.userID], r)
+	}
+
+	// 2) 配额计数：把 mailboxes_created_total / bonus 从 users 一次拉全，mailboxes count 一次 GROUP BY。
+	counters := map[string][3]int{}
+	counterRows, err := a.db.QueryContext(ctx, `SELECT u.id, u.mailboxes_created_total, u.mailbox_quota_bonus, COALESCE(mc.cnt, 0)
+		FROM users u LEFT JOIN (SELECT user_id, COUNT(*) AS cnt FROM mailboxes GROUP BY user_id) mc ON mc.user_id=u.id
+		WHERE u.id IN (`+strings.Join(placeholders, ",")+`)`, args...)
+	if err != nil {
+		return err
+	}
+	for counterRows.Next() {
+		var id string
+		var vals [3]int
+		if err := counterRows.Scan(&id, &vals[0], &vals[1], &vals[2]); err != nil {
+			counterRows.Close()
+			return err
+		}
+		counters[id] = vals
+	}
+	counterRows.Close()
+
+	order := permissionGroupOrder()
+	for i := range items {
+		u := &items[i]
+		u.User.MailboxCount = 0
+		// 原列表 SQL 里的 MailboxCount 是 LEFT JOIN COUNT(mb.id)，attachMailboxQuotaCounters 也会重算同一口径，保持一致。
+		if vals, ok := counters[u.ID]; ok {
+			u.MailboxesCreatedTotal = vals[0]
+			u.MailboxQuotaBonus = vals[1]
+			u.MailboxCount = vals[2]
+		}
+		u.Protected = a.isDefaultAdminUser(&u.User)
+
+		if u.Role == "admin" {
+			u.Permissions = allPermissionKeys()
+			u.Limits = PermissionLimits{}
+			u.PermissionGroupIDs = []string{PermissionGroupSuperAdmin}
+			u.PermissionGroups = []PermissionGroupSummary{{ID: PermissionGroupSuperAdmin, Name: "超级管理员"}}
+			continue
+		}
+
+		type entry struct {
+			id, name string
+			limits   PermissionLimits
+			perms    []string
+		}
+		entries := []entry{}
+		limits := minimalLimits()
+		seen := map[string]bool{}
+		if !customGroupUsers[u.ID] {
+			if g, ok := groupCache[PermissionGroupRegular]; ok {
+				limits = g.limits
+				entries = append(entries, entry{PermissionGroupRegular, g.name, g.limits, g.perms})
+			} else {
+				// 默认组行缺失时的 fallback，与 authorizationForUser 一致
+				g := struct {
+					name   string
+					perms  []string
+					limits PermissionLimits
+				}{"普通用户", nil, defaultPermissionLimits()}
+				limits = g.limits
+				entries = append(entries, entry{PermissionGroupRegular, g.name, g.limits, nil})
+			}
+		}
+		for _, r := range byUser[u.ID] {
+			if r.groupID == PermissionGroupRegular || !isAssignablePermissionGroupID(r.groupID) {
+				continue
+			}
+			g := groupCache[r.groupID]
+			limits = mergePermissionLimits(limits, g.limits)
+			entries = append(entries, entry{r.groupID, g.name, g.limits, g.perms})
+		}
+		for _, e := range entries {
+			for _, p := range e.perms {
+				seen[p] = true
+			}
+		}
+		if len(entries) == 0 {
+			limits = defaultPermissionLimits()
+			entries = append(entries, entry{PermissionGroupRegular, "普通用户", limits, nil})
+		}
+		perms := make([]string, 0, len(seen))
+		for _, key := range allPermissionKeys() {
+			if seen[key] {
+				perms = append(perms, key)
+			}
+		}
+		sort.SliceStable(entries, func(a, b int) bool {
+			ao, aok := order[entries[a].id]
+			bo, bok := order[entries[b].id]
+			if aok && bok {
+				return ao < bo
+			}
+			if aok != bok {
+				return aok
+			}
+			return strings.ToLower(entries[a].name) < strings.ToLower(entries[b].name)
+		})
+		groupIDs := make([]string, 0, len(entries))
+		groups := make([]PermissionGroupSummary, 0, len(entries))
+		for _, e := range entries {
+			groupIDs = append(groupIDs, e.id)
+			groups = append(groups, PermissionGroupSummary{ID: e.id, Name: e.name})
+		}
+		sort.SliceStable(groupIDs, func(a, b int) bool {
+			ao, aok := order[groupIDs[a]]
+			bo, bok := order[groupIDs[b]]
+			if aok && bok {
+				return ao < bo
+			}
+			if aok != bok {
+				return aok
+			}
+			return groupIDs[a] < groupIDs[b]
+		})
+		u.Permissions = perms
+		u.Limits = limits
+		u.PermissionGroupIDs = groupIDs
+		u.PermissionGroups = groups
+	}
+	return nil
+}

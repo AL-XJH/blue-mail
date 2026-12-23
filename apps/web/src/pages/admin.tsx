@@ -126,6 +126,81 @@ const projectRepositoryUrl = "https://github.com/AL-XJH/blue-mail"
 const projectTag = import.meta.env.VITE_APP_VERSION || ""
 const projectReleaseUrl = import.meta.env.VITE_RELEASE_URL || `${projectRepositoryUrl}/releases`
 const projectRepositorySlug = new URL(projectRepositoryUrl).pathname.replace(/^\/+/, "")
+const destructiveOutlineClass =
+  "border-destructive/30 text-destructive hover:bg-destructive/10 hover:text-destructive"
+const clientPageSize = 50
+
+// 后台标签页切到后台（document.hidden）时暂停定时轮询；切回前台立即恢复并补拉一次，
+// 避免后台挂着系统设置/队列时仍然每 2s / 15s 打 API。
+function usePageVisible(onVisible?: () => void) {
+  const onVisibleRef = React.useRef(onVisible)
+  onVisibleRef.current = onVisible
+  const [isVisible, setIsVisible] = React.useState(
+    () => typeof document === "undefined" || document.visibilityState !== "hidden"
+  )
+  React.useEffect(() => {
+    const onVisibilityChange = () => {
+      const visible = document.visibilityState !== "hidden" && !document.hidden
+      setIsVisible(visible)
+      if (visible) onVisibleRef.current?.()
+    }
+    document.addEventListener("visibilitychange", onVisibilityChange)
+    return () => document.removeEventListener("visibilitychange", onVisibilityChange)
+  }, [])
+  return isVisible
+}
+
+function paginateSlice<T>(items: T[], page: number) {
+  const totalPages = Math.max(1, Math.ceil(items.length / clientPageSize))
+  const safePage = Math.min(Math.max(1, page), totalPages)
+  return {
+    page: safePage,
+    totalPages,
+    rows: items.slice((safePage - 1) * clientPageSize, safePage * clientPageSize),
+  }
+}
+
+function PaginationBar({
+  page,
+  totalPages,
+  totalItems,
+  onPageChange,
+}: {
+  page: number
+  totalPages: number
+  totalItems: number
+  onPageChange: (page: number) => void
+}) {
+  useUiLanguage()
+  if (totalItems <= clientPageSize) return null
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-3 pt-1 text-xs text-muted-foreground">
+      <span className="tabular-nums">
+        {uiText("共 {0} 条，第 {1}/{2} 页", [totalItems, page, totalPages])}
+      </span>
+      <div className="flex items-center gap-2">
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          disabled={page <= 1}
+          onClick={() => onPageChange(page - 1)}
+        >
+          {uiText("上一页")}
+        </Button>
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          disabled={page >= totalPages}
+          onClick={() => onPageChange(page + 1)}
+        >
+          {uiText("下一页")}
+        </Button>
+      </div>
+    </div>
+  )
+}
 
 // 队列操作直接跟后端的取消/重试守卫保持一致，桌面端与移动端共用同一条件，
 // 避免视图自己推导 status 后渲染出必然被服务端拒绝的按钮。
@@ -157,10 +232,11 @@ export function AdminPage() {
     rawSection && visibleSections.includes(rawSection)
       ? rawSection
       : visibleSections[0] || "overview"
+  // 邮箱列表本身不展示域名列，域名只在新弹窗用到（弹窗内按需拉取）；
+  // overview/domains/aliases/settings 页面内直接消费 domains，保持预取。
   const needsDomains =
     section === "overview" ||
     section === "domains" ||
-    section === "mailboxes" ||
     section === "aliases" ||
     section === "settings"
   const overview = useQuery({
@@ -202,7 +278,8 @@ export function AdminPage() {
     enabled:
       !!user &&
       ((section === "mailboxes" && canMailboxesView) ||
-        ((section === "messages" || section === "sendAudit") && canMessagesView)),
+        (section === "messages" && canMessagesView) ||
+        (section === "sendAudit" && canMessagesView)),
   })
   const aliases = useQuery({
     queryKey: ["admin", "aliases"],
@@ -511,6 +588,8 @@ function UsersSection({
   const qc = useQueryClient()
   const { toast } = useToast()
   const [query, setQuery] = React.useState("")
+  const debouncedQuery = useDebouncedValue(query, 300)
+  const [userPage, setUserPage] = React.useState(1)
   const [roleFilter, setRoleFilter] = React.useState("all")
   const [statusFilter, setStatusFilter] = React.useState("all")
   const [securityFilter, setSecurityFilter] = React.useState("all")
@@ -521,7 +600,7 @@ function UsersSection({
   const canCreate = hasPermission(user, "admin.users.create")
   const canDelete = hasPermission(user, "admin.users.delete")
   const filteredUsers = users.filter((item) => {
-    const keyword = query.trim().toLowerCase()
+    const keyword = debouncedQuery.trim().toLowerCase()
     const matchesKeyword =
       !keyword ||
       [item.id, item.email, item.displayName, ...(item.mailboxes || [])].some((value) =>
@@ -535,6 +614,10 @@ function UsersSection({
       (securityFilter === "enabled" ? item.twoFactorEnabled : !item.twoFactorEnabled)
     return matchesKeyword && matchesRole && matchesStatus && matchesSecurity
   })
+  React.useEffect(() => {
+    setUserPage(1)
+  }, [debouncedQuery, roleFilter, statusFilter, securityFilter])
+  const userSlice = paginateSlice(filteredUsers, userPage)
   const remove = useMutation({
     mutationFn: (input: { id: string; password?: string }) =>
       api.deleteUser(input.id, input.password),
@@ -645,7 +728,7 @@ function UsersSection({
                 </Select>
               </div>
               <div className="space-y-3 md:hidden">
-                {filteredUsers.map((user) => (
+                {userSlice.rows.map((user) => (
                   <div key={user.id} className="rounded-lg bg-muted/40 p-4">
                     <div className="flex items-start justify-between gap-3">
                       <div className="min-w-0">
@@ -718,7 +801,7 @@ function UsersSection({
                     </TableRow>
                   </TableHeader>
                   <TableBody>
-                    {filteredUsers.map((user) => (
+                    {userSlice.rows.map((user) => (
                       <TableRow key={user.id}>
                         <TableCell>
                           <div className="min-h-9">
@@ -791,6 +874,12 @@ function UsersSection({
               {filteredUsers.length === 0 && (
                 <Empty text={uiText(users.length === 0 ? "暂无用户" : "没有匹配的用户")} />
               )}
+              <PaginationBar
+                page={userSlice.page}
+                totalPages={userSlice.totalPages}
+                totalItems={filteredUsers.length}
+                onPageChange={setUserPage}
+              />
             </>
           )}
         </CardContent>
@@ -833,6 +922,8 @@ function PermissionGroupsSection({
   const qc = useQueryClient()
   const { toast } = useToast()
   const [query, setQuery] = React.useState("")
+  const debouncedQuery = useDebouncedValue(query, 300)
+  const [groupPage, setGroupPage] = React.useState(1)
   const [editing, setEditing] = React.useState<PermissionGroup | null>(null)
   const [pendingConfirm, setPendingConfirm] = React.useState<PendingConfirm | null>(null)
   const canCreate = hasPermission(user, "admin.permission_groups.create")
@@ -848,12 +939,16 @@ function PermissionGroupsSection({
     onError: (e) => toast({ title: uiText("删除失败"), description: errorMessage(e) }),
   })
   const filtered = groups.filter((group) => {
-    const keyword = query.trim().toLowerCase()
+    const keyword = debouncedQuery.trim().toLowerCase()
     if (!keyword) return true
     return [group.name, group.description, ...group.permissions].some((value) =>
       value.toLowerCase().includes(keyword)
     )
   })
+  React.useEffect(() => {
+    setGroupPage(1)
+  }, [debouncedQuery])
+  const groupSlice = paginateSlice(filtered, groupPage)
   const isEditable = (group: PermissionGroup) => group.id !== "pg_super_admin"
   const isDeletable = (group: PermissionGroup) => !group.system && group.userCount === 0
   return (
@@ -878,7 +973,7 @@ function PermissionGroupsSection({
           />
         </div>
         <div className="grid gap-3 lg:grid-cols-2">
-          {filtered.map((group) => (
+          {groupSlice.rows.map((group) => (
             <div key={group.id} className="rounded-lg bg-muted/40 p-4">
               <div className="flex items-start justify-between gap-3">
                 <div className="min-w-0">
@@ -937,6 +1032,12 @@ function PermissionGroupsSection({
           ))}
         </div>
         {filtered.length === 0 && <Empty text={uiText("暂无匹配的权限组")} />}
+        <PaginationBar
+          page={groupSlice.page}
+          totalPages={groupSlice.totalPages}
+          totalItems={filtered.length}
+          onPageChange={setGroupPage}
+        />
       </CardContent>
       {editing && (
         <PermissionGroupDialog
@@ -1037,7 +1138,13 @@ function PermissionGroupDialog({
     </DialogTrigger>
   )
   return (
-    <Dialog open={dialogOpen} onOpenChange={setDialogOpen}>
+    <Dialog
+      open={dialogOpen}
+      onOpenChange={(nextOpen) => {
+        if (!nextOpen && mutation.isPending) return
+        setDialogOpen(nextOpen)
+      }}
+    >
       {trigger}
       <DialogContent className="max-h-[86vh] overflow-y-auto sm:max-w-3xl">
         <DialogHeader>
@@ -1047,7 +1154,7 @@ function PermissionGroupDialog({
           className="space-y-4"
           onSubmit={(event) => {
             event.preventDefault()
-            if (waitingForDefaultLimits) return
+            if (waitingForDefaultLimits || mutation.isPending) return
             mutation.mutate(new FormData(event.currentTarget))
           }}
         >
@@ -1344,6 +1451,8 @@ function PermissionLimitBadges({ limits }: { limits?: PermissionLimits }) {
 function DomainsSection({ domains }: { domains: Domain[] }) {
   useUiLanguage()
 
+  const [domainPage, setDomainPage] = React.useState(1)
+  const domainSlice = paginateSlice(domains, domainPage)
   const me = useMe()
   const user = me.data?.user
   const qc = useQueryClient()
@@ -1381,7 +1490,7 @@ function DomainsSection({ domains }: { domains: Domain[] }) {
         </div>
       </CardHeader>
       <CardContent className="space-y-3">
-        {domains.map((domain) => (
+        {domainSlice.rows.map((domain) => (
           <div
             key={domain.id}
             className="flex flex-col gap-3 rounded-lg bg-muted/40 p-4 md:flex-row md:items-center md:justify-between"
@@ -1433,6 +1542,8 @@ function DomainsSection({ domains }: { domains: Domain[] }) {
                 <Button
                   variant="outline"
                   size="sm"
+                  className={destructiveOutlineClass}
+                  disabled={remove.isPending}
                   onClick={() =>
                     setPendingConfirm({
                       title: uiText("删除域名？"),
@@ -1454,6 +1565,12 @@ function DomainsSection({ domains }: { domains: Domain[] }) {
           </div>
         ))}
         {domains.length === 0 && <Empty text={uiText("暂无域名")} />}
+        <PaginationBar
+          page={domainSlice.page}
+          totalPages={domainSlice.totalPages}
+          totalItems={domains.length}
+          onPageChange={setDomainPage}
+        />
       </CardContent>
       <ConfirmDialog
         open={!!pendingConfirm}
@@ -1503,6 +1620,8 @@ function MailboxesSection({
 }) {
   useUiLanguage()
 
+  const [mailboxPage, setMailboxPage] = React.useState(1)
+  const mailboxSlice = paginateSlice(mailboxes, mailboxPage)
   const me = useMe()
   const user = me.data?.user
   const qc = useQueryClient()
@@ -1529,9 +1648,9 @@ function MailboxesSection({
           {canCreate && <CreateMailboxDialog domains={domains} users={users} />}
         </div>
       </CardHeader>
-      <CardContent>
+      <CardContent className="space-y-4">
         <div className="space-y-3 md:hidden">
-          {mailboxes.map((mailbox) => (
+          {mailboxSlice.rows.map((mailbox) => (
             <div key={mailbox.id} className="rounded-lg bg-muted/40 p-4">
               <div className="flex items-start justify-between gap-3">
                 <div className="min-w-0">
@@ -1588,7 +1707,7 @@ function MailboxesSection({
               </TableRow>
             </TableHeader>
             <TableBody>
-              {mailboxes.map((mailbox) => (
+              {mailboxSlice.rows.map((mailbox) => (
                 <TableRow key={mailbox.id}>
                   <TableCell className="font-medium">{mailbox.address}</TableCell>
                   <TableCell className="text-muted-foreground">
@@ -1633,6 +1752,12 @@ function MailboxesSection({
           </Table>
         </div>
         {mailboxes.length === 0 && <Empty text={uiText("暂无邮箱账号")} />}
+        <PaginationBar
+          page={mailboxSlice.page}
+          totalPages={mailboxSlice.totalPages}
+          totalItems={mailboxes.length}
+          onPageChange={setMailboxPage}
+        />
       </CardContent>
       <ConfirmDialog
         open={!!pendingConfirm}
@@ -1662,6 +1787,12 @@ function AliasesSection({ aliases, domains }: { aliases: Alias[]; domains: Domai
   const canCreate = hasPermission(user, "admin.aliases.create")
   const canUpdate = hasPermission(user, "admin.aliases.update")
   const canDelete = hasPermission(user, "admin.aliases.delete")
+  const [aliasPage, setAliasPage] = React.useState(1)
+  const aliasSlice = paginateSlice(aliases, aliasPage)
+  const domainNames = React.useMemo(
+    () => new Map(domains.map((domain) => [domain.id, domain.name])),
+    [domains]
+  )
   const update = useMutation({
     mutationFn: ({
       id,
@@ -1700,9 +1831,9 @@ function AliasesSection({ aliases, domains }: { aliases: Alias[]; domains: Domai
           {canCreate && <CreateAliasDialog domains={domains} />}
         </div>
       </CardHeader>
-      <CardContent>
+      <CardContent className="space-y-4">
         <div className="space-y-3 md:hidden">
-          {aliases.map((alias) => (
+          {aliasSlice.rows.map((alias) => (
             <div key={alias.id} className="rounded-lg bg-muted/40 p-4">
               <div className="flex items-start justify-between gap-3">
                 <div className="min-w-0">
@@ -1744,9 +1875,7 @@ function AliasesSection({ aliases, domains }: { aliases: Alias[]; domains: Domai
                 <StatusBadge tone={alias.enabled ? "success" : "muted"}>
                   {alias.enabled ? uiText("启用") : uiText("停用")}
                 </StatusBadge>
-                <Badge variant="outline">
-                  {domains.find((d) => d.id === alias.domainId)?.name || alias.domainId}
-                </Badge>
+                <Badge variant="outline">{domainNames.get(alias.domainId) || alias.domainId}</Badge>
               </div>
             </div>
           ))}
@@ -1765,12 +1894,12 @@ function AliasesSection({ aliases, domains }: { aliases: Alias[]; domains: Domai
               </TableRow>
             </TableHeader>
             <TableBody>
-              {aliases.map((alias) => (
+              {aliasSlice.rows.map((alias) => (
                 <TableRow key={alias.id}>
                   <TableCell className="font-medium">{alias.source}</TableCell>
                   <TableCell>{alias.destination}</TableCell>
                   <TableCell className="text-muted-foreground">
-                    {domains.find((d) => d.id === alias.domainId)?.name || alias.domainId}
+                    {domainNames.get(alias.domainId) || alias.domainId}
                   </TableCell>
                   <TableCell>
                     <StatusBadge tone={alias.enabled ? "success" : "muted"}>
@@ -1815,6 +1944,12 @@ function AliasesSection({ aliases, domains }: { aliases: Alias[]; domains: Domai
           </Table>
         </div>
         {aliases.length === 0 && <Empty text={uiText("暂无别名转发")} />}
+        <PaginationBar
+          page={aliasSlice.page}
+          totalPages={aliasSlice.totalPages}
+          totalItems={aliases.length}
+          onPageChange={setAliasPage}
+        />
       </CardContent>
       <ConfirmDialog
         open={!!pendingConfirm}
@@ -2344,6 +2479,12 @@ function AdminDeliveryQueueSection({
   const { toast } = useToast()
   const [type, setType] = React.useState("all")
   const [status, setStatus] = React.useState("failed")
+  const isVisible = usePageVisible(() => {
+    void qc.refetchQueries({
+      queryKey: ["admin", "delivery-queue", type, status],
+      type: "active",
+    })
+  })
   // 服务端已支持 queueType/status/page/limit 与 totalCount；以前固定取 100 行再
   // 在浏览器里过滤，队列超过 100 行后更早的失败行在界面上永远看不到。
   const queue = useInfiniteQuery({
@@ -2354,7 +2495,7 @@ function AdminDeliveryQueueSection({
     getNextPageParam: (last) =>
       (last.items || []).length >= (last.limit || 50) ? (last.page || 1) + 1 : undefined,
     enabled,
-    refetchInterval: 15000,
+    refetchInterval: enabled && isVisible ? 15000 : false,
   })
   // 页码分页 + 定时刷新时，各页不是同一份快照：条目状态变化后会整体前移，
   // 同一条可能同时出现在相邻两页。合并时按 queueType+id 去重，避免重复行和重复 key。
@@ -2407,30 +2548,42 @@ function AdminDeliveryQueueSection({
   return (
     <Card>
       <CardContent className="space-y-4 p-6">
-        <div className="grid grid-cols-2 gap-3 sm:flex sm:items-center">
-          <Select value={type} onValueChange={setType}>
-            <SelectTrigger className="sm:w-[140px]" aria-label={uiText("类型筛选")}>
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value="all">{uiText("全部类型")}</SelectItem>
-              <SelectItem value="send">{uiText("发信")}</SelectItem>
-              <SelectItem value="webhook">{uiText("状态 Webhook")}</SelectItem>
-              <SelectItem value="telegram">Telegram</SelectItem>
-            </SelectContent>
-          </Select>
-          <Select value={status} onValueChange={setStatus}>
-            <SelectTrigger className="sm:w-[120px]" aria-label={uiText("状态筛选")}>
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value="all">{uiText("全部状态")}</SelectItem>
-              <SelectItem value="pending">{uiText("待处理")}</SelectItem>
-              <SelectItem value="failed">{uiText("失败")}</SelectItem>
-              <SelectItem value="delivered">{uiText("已投递")}</SelectItem>
-              <SelectItem value="canceled">{uiText("已取消")}</SelectItem>
-            </SelectContent>
-          </Select>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="grid flex-1 grid-cols-2 gap-3 sm:flex sm:items-center">
+            <Select value={type} onValueChange={setType}>
+              <SelectTrigger className="sm:w-[140px]" aria-label={uiText("类型筛选")}>
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="all">{uiText("全部类型")}</SelectItem>
+                <SelectItem value="send">{uiText("发信")}</SelectItem>
+                <SelectItem value="webhook">{uiText("状态 Webhook")}</SelectItem>
+                <SelectItem value="telegram">Telegram</SelectItem>
+              </SelectContent>
+            </Select>
+            <Select value={status} onValueChange={setStatus}>
+              <SelectTrigger className="sm:w-[120px]" aria-label={uiText("状态筛选")}>
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="all">{uiText("全部状态")}</SelectItem>
+                <SelectItem value="pending">{uiText("待处理")}</SelectItem>
+                <SelectItem value="failed">{uiText("失败")}</SelectItem>
+                <SelectItem value="delivered">{uiText("已投递")}</SelectItem>
+                <SelectItem value="canceled">{uiText("已取消")}</SelectItem>
+              </SelectContent>
+            </Select>
+          </div>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => void queue.refetch()}
+            disabled={queue.isFetching}
+          >
+            <RefreshCcw className={cn("mr-2 h-4 w-4", queue.isFetching && "animate-spin")} />
+            {queue.isFetching ? uiText("刷新中...") : uiText("刷新")}
+          </Button>
         </div>
         <div className="space-y-3 md:hidden">
           {items.map((item) => (
@@ -2479,7 +2632,7 @@ function AdminDeliveryQueueSection({
                   <Button
                     size="sm"
                     variant="outline"
-                    className="border-destructive/30 text-destructive hover:border-destructive/50 hover:bg-destructive/10"
+                    className={destructiveOutlineClass}
                     onClick={() => setConfirmCancel(item)}
                     disabled={cancel.isPending}
                   >
@@ -2565,7 +2718,7 @@ function AdminDeliveryQueueSection({
                         <Button
                           size="sm"
                           variant="outline"
-                          className="border-destructive/30 text-destructive hover:border-destructive/50 hover:bg-destructive/10"
+                          className={destructiveOutlineClass}
                           onClick={() => setConfirmCancel(item)}
                           disabled={cancel.isPending}
                         >
@@ -2653,11 +2806,6 @@ function SystemSettingsSection({
   const canViewTemplates = hasPermission(user, "admin.templates.view")
   const canUpdateTemplates = hasPermission(user, "admin.templates.update")
   const canResetTemplates = hasPermission(user, "admin.templates.reset")
-  const templates = useQuery({
-    queryKey: ["admin", "mail-templates"],
-    queryFn: api.mailTemplates,
-    enabled: canViewTemplates,
-  })
   const [settingsTab, setSettingsTab] = React.useState<
     | "base"
     | "smtp"
@@ -2669,15 +2817,26 @@ function SystemSettingsSection({
     | "security"
     | "about"
   >("base")
+  // 模板查询只在「模板」标签激活时启用；切走后 TanStack 缓存仍保留数据，
+  // 隐藏挂载的 MailTemplatesPanel 继续拿到原 props，不会丢未保存编辑。
+  const templates = useQuery({
+    queryKey: ["admin", "mail-templates"],
+    queryFn: api.mailTemplates,
+    enabled: canViewTemplates && settingsTab === "templates",
+  })
   // 有未保存修改时待确认切换的目标标签（替代原生 window.confirm）。
   const [pendingSettingsTab, setPendingSettingsTab] = React.useState<typeof settingsTab | null>(
     null
   )
+  const isPageVisible = usePageVisible(() => {
+    if (settingsTab !== "storage") return
+    void qc.refetchQueries({ queryKey: ["admin", "maildir-sync", "health"], type: "active" })
+  })
   const maildirHealth = useQuery({
     queryKey: ["admin", "maildir-sync", "health"],
     queryFn: api.maildirSyncHealth,
     enabled: canSettingsView && settingsTab === "storage",
-    refetchInterval: (query) => (query.state.data?.running ? 2000 : false),
+    refetchInterval: (query) => (isPageVisible && query.state.data?.running ? 2000 : false),
   })
   const [smtpRequireTls, setSmtpRequireTls] = React.useState(false)
   const [allowInsecureHttp, setAllowInsecureHttp] = React.useState(true)
@@ -2695,6 +2854,8 @@ function SystemSettingsSection({
     queryKey: ["admin", "permission-groups"],
     queryFn: api.permissionGroups,
     enabled:
+      settingsTab === "security" &&
+      isSuperAdmin &&
       linuxDoRegistrationEnabled &&
       (isSuperAdmin ||
         hasPermission(user, "admin.permission_groups.view") ||
@@ -2977,7 +3138,7 @@ function SystemSettingsSection({
       ref={settingsFormRef}
       onSubmit={(event) => {
         event.preventDefault()
-        if (!canUpdateSettings) return
+        if (!canUpdateSettings || save.isPending) return
         const form = new FormData(event.currentTarget)
         const problem = numericSettingProblem(form)
         if (problem) {
@@ -3173,8 +3334,9 @@ function SystemSettingsSection({
                     </Button>
                     <Button
                       type="button"
-                      variant="ghost"
+                      variant="outline"
                       size="icon"
+                      className={cn("h-9 w-9", destructiveOutlineClass)}
                       aria-label={uiText("移除网站图标")}
                       title={uiText("移除网站图标")}
                       disabled={faviconUpload.isPending || faviconDelete.isPending}
@@ -3896,7 +4058,7 @@ function SystemSettingsSection({
 
       {settingsTab !== "about" && settingsTab !== "templates" && canUpdateSettings && (
         <div className="flex justify-end">
-          <Button disabled={save.isPending || !settings}>
+          <Button type="submit" disabled={save.isPending || !settings}>
             {save.isPending ? uiText("保存中...") : uiText("保存设置")}
           </Button>
         </div>
@@ -3920,6 +4082,7 @@ function RegistrationInvitesPanel() {
   const [maxUses, setMaxUses] = React.useState("1")
   const [groupId, setGroupId] = React.useState("")
   const [removeItem, setRemoveItem] = React.useState<RegistrationInvite | null>(null)
+  const [invitePage, setInvitePage] = React.useState(1)
   const groups = useQuery({
     queryKey: ["admin", "permission-groups"],
     queryFn: api.permissionGroups,
@@ -3957,6 +4120,7 @@ function RegistrationInvitesPanel() {
     onError: (error) => toast({ title: uiText("删除失败"), description: errorMessage(error) }),
   })
   const items = invites.data?.items || []
+  const inviteSlice = paginateSlice(items, invitePage)
   const submitCreate = () => {
     const parsedMaxUses = maxUses.trim() === "" ? Number.NaN : Number(maxUses)
     if (!Number.isInteger(parsedMaxUses) || parsedMaxUses < 1 || parsedMaxUses > 1_000_000) {
@@ -4060,7 +4224,7 @@ function RegistrationInvitesPanel() {
             </TableRow>
           </TableHeader>
           <TableBody>
-            {items.map((item) => (
+            {inviteSlice.rows.map((item) => (
               <TableRow key={item.id}>
                 <TableCell>
                   <div className="flex min-w-48 items-center gap-2">
@@ -4114,6 +4278,8 @@ function RegistrationInvitesPanel() {
                     type="button"
                     variant="ghost"
                     size="icon"
+                    className="text-destructive hover:bg-destructive/10 hover:text-destructive"
+                    disabled={remove.isPending}
                     title={uiText("删除邀请码")}
                     aria-label={uiText("删除邀请码")}
                     onClick={() => setRemoveItem(item)}
@@ -4127,7 +4293,22 @@ function RegistrationInvitesPanel() {
         </Table>
       </div>
       {invites.isLoading && <Empty text={uiText("正在加载邀请码...")} />}
-      {!invites.isLoading && items.length === 0 && <Empty text={uiText("暂无邀请码")} />}
+      {invites.isError && !invites.isLoading && (
+        <div role="alert">
+          <Empty text={uiText("无法加载邀请码，请切换标签后重试")} />
+        </div>
+      )}
+      {!invites.isLoading && !invites.isError && items.length === 0 && (
+        <Empty text={uiText("暂无邀请码")} />
+      )}
+      {!invites.isLoading && !invites.isError && (
+        <PaginationBar
+          page={inviteSlice.page}
+          totalPages={inviteSlice.totalPages}
+          totalItems={items.length}
+          onPageChange={setInvitePage}
+        />
+      )}
       <ConfirmDialog
         open={!!removeItem}
         title={uiText("删除邀请码")}
@@ -4207,7 +4388,7 @@ function MaildirSyncHealthCard({
       </CardHeader>
       <CardContent className="space-y-4">
         {error && (
-          <div className="rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-sm text-destructive">
+          <div className="rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-destructive">
             {queryErrorMessage(error)}
           </div>
         )}
@@ -4458,7 +4639,7 @@ function AboutProjectCard() {
           <div className="flex flex-wrap gap-3">
             <Button type="button" variant="outline" className="justify-start font-normal" asChild>
               <a href={`${projectRepositoryUrl}#readme`} target="_blank" rel="noreferrer">
-                <BookOpen className="h-4 w-4 text-sky-500" />
+                <BookOpen className="h-4 w-4 text-primary" />
                 {uiText("项目文档")}
               </a>
             </Button>
@@ -4468,7 +4649,7 @@ function AboutProjectCard() {
                 target="_blank"
                 rel="noreferrer"
               >
-                <Scale className="h-4 w-4 text-success dark:text-success" />
+                <Scale className="h-4 w-4 text-success-strong dark:text-success" />
                 {uiText("开源协议")}
               </a>
             </Button>
@@ -4594,7 +4775,13 @@ function TestSMTPDialog({
     onError: (e) => toast({ title: uiText("发送失败"), description: errorMessage(e) }),
   })
   return (
-    <Dialog open={open} onOpenChange={setOpen}>
+    <Dialog
+      open={open}
+      onOpenChange={(nextOpen) => {
+        if (!nextOpen && test.isPending) return
+        setOpen(nextOpen)
+      }}
+    >
       <DialogTrigger asChild>
         <Button type="button" variant="outline" size="sm" disabled={disabled}>
           {uiText("测试发送")}
@@ -4608,6 +4795,7 @@ function TestSMTPDialog({
           className="space-y-4"
           onSubmit={(event) => {
             event.preventDefault()
+            if (test.isPending) return
             test.mutate(new FormData(event.currentTarget))
           }}
         >
@@ -5570,7 +5758,13 @@ function CreateUserDialog({ permissionGroups }: { permissionGroups: PermissionGr
     onError: (e) => toast({ title: uiText("创建失败"), description: errorMessage(e) }),
   })
   return (
-    <Dialog open={open} onOpenChange={setOpen}>
+    <Dialog
+      open={open}
+      onOpenChange={(nextOpen) => {
+        if (!nextOpen && create.isPending) return
+        setOpen(nextOpen)
+      }}
+    >
       <DialogTrigger asChild>
         <Button size="sm">
           <Plus className="h-4 w-4" />
@@ -5585,6 +5779,7 @@ function CreateUserDialog({ permissionGroups }: { permissionGroups: PermissionGr
           className="space-y-4"
           onSubmit={(event) => {
             event.preventDefault()
+            if (create.isPending) return
             create.mutate(new FormData(event.currentTarget))
           }}
         >
@@ -5783,7 +5978,13 @@ function EditUserDialog({
     onError: (e) => toast({ title: uiText("更新失败"), description: errorMessage(e) }),
   })
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog
+      open={open}
+      onOpenChange={(nextOpen) => {
+        if (!nextOpen && mut.isPending) return
+        onOpenChange(nextOpen)
+      }}
+    >
       <DialogContent>
         <DialogHeader>
           <DialogTitle>{uiText("编辑用户")}</DialogTitle>
@@ -5792,6 +5993,7 @@ function EditUserDialog({
           className="space-y-4"
           onSubmit={(e) => {
             e.preventDefault()
+            if (mut.isPending) return
             mut.mutate(new FormData(e.currentTarget))
           }}
         >
@@ -5878,7 +6080,13 @@ function ResetPasswordDialog({
   })
   const formRef = React.useRef<HTMLFormElement>(null)
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog
+      open={open}
+      onOpenChange={(nextOpen) => {
+        if (!nextOpen && mut.isPending) return
+        onOpenChange(nextOpen)
+      }}
+    >
       <DialogContent>
         <DialogHeader>
           <DialogTitle>{uiText("重置密码")}</DialogTitle>
@@ -5888,6 +6096,7 @@ function ResetPasswordDialog({
           className="space-y-4"
           onSubmit={(e) => {
             e.preventDefault()
+            if (mut.isPending) return
             mut.mutate(new FormData(e.currentTarget))
           }}
         >
@@ -5958,7 +6167,13 @@ function EditMailboxDialog({
     onError: (e) => toast({ title: uiText("更新失败"), description: errorMessage(e) }),
   })
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog
+      open={open}
+      onOpenChange={(nextOpen) => {
+        if (!nextOpen && mut.isPending) return
+        onOpenChange(nextOpen)
+      }}
+    >
       <DialogContent>
         <DialogHeader>
           <DialogTitle>{uiText("编辑邮箱")}</DialogTitle>
@@ -5967,6 +6182,7 @@ function EditMailboxDialog({
           className="space-y-4"
           onSubmit={(e) => {
             e.preventDefault()
+            if (mut.isPending) return
             const form = new FormData(e.currentTarget)
             const quotaMb = parseQuotaMb(form)
             if (quotaMb === null) {
@@ -6089,7 +6305,13 @@ function CreateDomainDialog() {
     onError: (e) => toast({ title: uiText("创建失败"), description: errorMessage(e) }),
   })
   return (
-    <Dialog open={open} onOpenChange={setOpen}>
+    <Dialog
+      open={open}
+      onOpenChange={(nextOpen) => {
+        if (!nextOpen && mut.isPending) return
+        setOpen(nextOpen)
+      }}
+    >
       <DialogTrigger asChild>
         <Button variant="outline">
           <Plus className="h-4 w-4" />
@@ -6104,12 +6326,15 @@ function CreateDomainDialog() {
           className="space-y-4"
           onSubmit={(e) => {
             e.preventDefault()
+            if (mut.isPending) return
             mut.mutate(new FormData(e.currentTarget))
           }}
         >
           <Field name="name" label={uiText("域名")} placeholder="example.com" maxLength={253} />
           <DialogFooter>
-            <Button disabled={mut.isPending}>{uiText("创建")}</Button>
+            <Button disabled={mut.isPending}>
+              {mut.isPending ? uiText("创建中...") : uiText("创建")}
+            </Button>
           </DialogFooter>
         </form>
       </DialogContent>
@@ -6123,17 +6348,25 @@ function CreateMailboxDialog({ domains, users }: { domains: Domain[]; users: Adm
   const qc = useQueryClient()
   const { toast } = useToast()
   const [open, setOpen] = React.useState(false)
+  // 邮箱列表页不预先拉全量域名，打开「添加邮箱」弹窗时再拉（带缓存，重复打开不重复请求）。
+  const dialogDomains = useQuery({
+    queryKey: ["admin", "domains"],
+    queryFn: api.domains,
+    enabled: open,
+    staleTime: 60_000,
+  })
+  const resolvedDomains = dialogDomains.data?.items ?? domains
   const [domainId, setDomainId] = React.useState("")
   const [userId, setUserId] = React.useState("")
   const activeUsers = users.filter((user) => !user.disabled)
   const selectedUserId = activeUsers.some((user) => user.id === userId) ? userId : ""
   React.useEffect(() => {
-    if (!domainId && domains[0]) setDomainId(domains[0].id)
+    if (!domainId && resolvedDomains[0]) setDomainId(resolvedDomains[0].id)
     const activeUser = users.find((user) => !user.disabled)
     if (!users.some((user) => user.id === userId && !user.disabled)) {
       setUserId(activeUser?.id || "")
     }
-  }, [domains, domainId, users, userId])
+  }, [resolvedDomains, domainId, users, userId])
   const mut = useMutation({
     mutationFn: ({ form, quotaMb }: { form: FormData; quotaMb: number }) =>
       api.createMailbox({
@@ -6151,7 +6384,13 @@ function CreateMailboxDialog({ domains, users }: { domains: Domain[]; users: Adm
     onError: (e) => toast({ title: uiText("创建失败"), description: errorMessage(e) }),
   })
   return (
-    <Dialog open={open} onOpenChange={setOpen}>
+    <Dialog
+      open={open}
+      onOpenChange={(nextOpen) => {
+        if (!nextOpen && mut.isPending) return
+        setOpen(nextOpen)
+      }}
+    >
       <DialogTrigger asChild>
         <Button>
           <Plus className="h-4 w-4" />
@@ -6166,7 +6405,7 @@ function CreateMailboxDialog({ domains, users }: { domains: Domain[]; users: Adm
           className="space-y-4"
           onSubmit={(e) => {
             e.preventDefault()
-            if (!selectedUserId) return
+            if (mut.isPending || !selectedUserId) return
             const form = new FormData(e.currentTarget)
             const quotaMb = parseQuotaMb(form)
             if (quotaMb === null) {
@@ -6179,7 +6418,7 @@ function CreateMailboxDialog({ domains, users }: { domains: Domain[]; users: Adm
             mut.mutate({ form, quotaMb })
           }}
         >
-          <DomainSelect domains={domains} value={domainId} onChange={setDomainId} />
+          <DomainSelect domains={resolvedDomains} value={domainId} onChange={setDomainId} />
           <div className="grid grid-cols-2 gap-3">
             <Field name="localPart" label={uiText("账号")} placeholder="alice" />
             <Field name="displayName" label={uiText("显示名")} placeholder="Alice" maxLength={80} />
@@ -6235,7 +6474,13 @@ function CreateAliasDialog({ domains }: { domains: Domain[] }) {
     onError: (e) => toast({ title: uiText("创建失败"), description: errorMessage(e) }),
   })
   return (
-    <Dialog open={open} onOpenChange={setOpen}>
+    <Dialog
+      open={open}
+      onOpenChange={(nextOpen) => {
+        if (!nextOpen && mut.isPending) return
+        setOpen(nextOpen)
+      }}
+    >
       <DialogTrigger asChild>
         <Button variant="outline">
           <Plus className="h-4 w-4" />
@@ -6250,6 +6495,7 @@ function CreateAliasDialog({ domains }: { domains: Domain[] }) {
           className="space-y-4"
           onSubmit={(e) => {
             e.preventDefault()
+            if (mut.isPending) return
             mut.mutate(new FormData(e.currentTarget))
           }}
         >
@@ -6261,7 +6507,9 @@ function CreateAliasDialog({ domains }: { domains: Domain[] }) {
           />
           <Field name="destination" label={uiText("目标邮箱")} placeholder="alice@example.com" />
           <DialogFooter>
-            <Button disabled={mut.isPending || !domainId}>{uiText("创建")}</Button>
+            <Button disabled={mut.isPending || !domainId}>
+              {mut.isPending ? uiText("创建中...") : uiText("创建")}
+            </Button>
           </DialogFooter>
         </form>
       </DialogContent>
@@ -6312,6 +6560,12 @@ function DNSPanel({ domain, embedded = false }: { domain?: Domain; embedded?: bo
         {uiText("以下为需要在域名 DNS 管理中添加的记录：")}
       </p>
       <div className="space-y-3">
+        {records.isLoading && <Empty text={uiText("正在读取 DNS 记录...")} />}
+        {records.isError && (
+          <div role="alert">
+            <Empty text={uiText("无法加载 DNS 记录，请关闭后重试")} />
+          </div>
+        )}
         {records.data?.items.map((r) => (
           <DNSRecordRow key={`${r.type}-${r.name}`} record={r} />
         ))}

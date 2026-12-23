@@ -2108,6 +2108,10 @@ func (a *App) migrateHotPathIndexes(ctx context.Context) error {
 		`CREATE INDEX IF NOT EXISTS idx_send_queue_message_id ON send_queue(message_id)`,
 		// 管理端投递队列按 (updated_at,id) 分页，三张表各补一个同序索引。
 		`CREATE INDEX IF NOT EXISTS idx_send_queue_updated_id ON send_queue(updated_at DESC, id DESC)`,
+		// 前台发送队列固定按 mailbox_id 过滤并按 created_at DESC, id DESC 分页/按 status 筛选，
+		// 原来只有全表 (status,next_attempt_at,created_at) 和 (updated_at,id) 索引，查询会退化成全表扫后排序。
+		`CREATE INDEX IF NOT EXISTS idx_send_queue_mailbox_created_id ON send_queue(mailbox_id, created_at DESC, id DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_send_queue_mailbox_status_created ON send_queue(mailbox_id, status, created_at DESC, id DESC)`,
 		`CREATE INDEX IF NOT EXISTS idx_status_outbox_updated_id ON status_webhook_outbox(updated_at DESC, id DESC)`,
 		`CREATE INDEX IF NOT EXISTS idx_telegram_outbox_updated_id ON telegram_notification_outbox(updated_at DESC, id DESC)`,
 		`CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_draft_token ON messages(mailbox_id, draft_token) WHERE draft_token<>'' AND mailbox_id IS NOT NULL`,
