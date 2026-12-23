@@ -176,6 +176,7 @@ export function RegisterPage() {
       toast({
         title: uiText(e instanceof RegisterValidationError ? "请检查输入" : "注册失败"),
         description: errorMessage(e),
+        variant: "destructive",
       })
     },
   })
@@ -253,7 +254,7 @@ export function RegisterPage() {
           onSubmit={(e) => {
             e.preventDefault()
             if (turnstileRequired && !turnstileToken) {
-              toast({ title: uiText("请先完成人机验证") })
+              toast({ title: uiText("请先完成人机验证"), variant: "destructive" })
               return
             }
             if (submittingRef.current || register.isPending) return

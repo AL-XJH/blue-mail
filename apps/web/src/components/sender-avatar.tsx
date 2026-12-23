@@ -45,7 +45,10 @@ export function SenderAvatar({ name, address, size = 28, className }: SenderAvat
             failedAvatarSrcs.add(src)
             setFailedSrc(src)
           }}
-          className={cn("shrink-0 rounded-[4px] bg-background object-contain", className)}
+          className={cn(
+            "shrink-0 rounded-[4px] bg-background object-contain ring-1 ring-inset ring-border/50",
+            className
+          )}
           style={{ width: size, height: size }}
         />
       )

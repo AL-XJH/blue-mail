@@ -498,7 +498,12 @@ export function ProfilePage() {
       qc.setQueryData(["me"], data)
       toast({ title: uiText("个人资料已保存") })
     },
-    onError: (error) => toast({ title: uiText("保存失败"), description: errorMessage(error) }),
+    onError: (error) =>
+      toast({
+        title: uiText("保存失败"),
+        description: errorMessage(error),
+        variant: "destructive",
+      }),
   })
   const updatePreferences = useMutation({
     mutationFn: api.updatePreferences,
@@ -514,7 +519,12 @@ export function ProfilePage() {
         ),
       })
     },
-    onError: (error) => toast({ title: uiText("设置失败"), description: errorMessage(error) }),
+    onError: (error) =>
+      toast({
+        title: uiText("设置失败"),
+        description: errorMessage(error),
+        variant: "destructive",
+      }),
   })
   const password = useMutation({
     mutationFn: (form: FormData) => {
@@ -536,12 +546,22 @@ export function ProfilePage() {
       passwordFormRef.current?.reset()
       toast({ title: uiText("密码已更新") })
     },
-    onError: (error) => toast({ title: uiText("修改失败"), description: errorMessage(error) }),
+    onError: (error) =>
+      toast({
+        title: uiText("修改失败"),
+        description: errorMessage(error),
+        variant: "destructive",
+      }),
   })
   const setupTwoFactor = useMutation({
     mutationFn: (currentPassword: string) => api.setupTwoFactor(currentPassword),
     onSuccess: () => toast({ title: uiText("双因素密钥已生成") }),
-    onError: (error) => toast({ title: uiText("生成失败"), description: errorMessage(error) }),
+    onError: (error) =>
+      toast({
+        title: uiText("生成失败"),
+        description: errorMessage(error),
+        variant: "destructive",
+      }),
   })
   const enableTwoFactor = useMutation({
     mutationFn: (form: FormData) =>
@@ -555,7 +575,12 @@ export function ProfilePage() {
       twoFactorFormRef.current?.reset()
       toast({ title: uiText("双因素认证已启用") })
     },
-    onError: (error) => toast({ title: uiText("启用失败"), description: errorMessage(error) }),
+    onError: (error) =>
+      toast({
+        title: uiText("启用失败"),
+        description: errorMessage(error),
+        variant: "destructive",
+      }),
   })
   const disableTwoFactor = useMutation({
     mutationFn: (form: FormData) =>
@@ -568,7 +593,12 @@ export function ProfilePage() {
       twoFactorFormRef.current?.reset()
       toast({ title: uiText("双因素认证已关闭") })
     },
-    onError: (error) => toast({ title: uiText("关闭失败"), description: errorMessage(error) }),
+    onError: (error) =>
+      toast({
+        title: uiText("关闭失败"),
+        description: errorMessage(error),
+        variant: "destructive",
+      }),
   })
   const createApiToken = useMutation({
     mutationFn: (payload: {
@@ -582,7 +612,12 @@ export function ProfilePage() {
       toast({ title: uiText("API Token 已创建") })
       return res
     },
-    onError: (error) => toast({ title: uiText("创建失败"), description: errorMessage(error) }),
+    onError: (error) =>
+      toast({
+        title: uiText("创建失败"),
+        description: errorMessage(error),
+        variant: "destructive",
+      }),
   })
   const updateApiToken = useMutation({
     mutationFn: ({
@@ -602,7 +637,12 @@ export function ProfilePage() {
       qc.invalidateQueries({ queryKey: ["api-tokens"] })
       toast({ title: uiText("API Token 已更新") })
     },
-    onError: (error) => toast({ title: uiText("更新失败"), description: errorMessage(error) }),
+    onError: (error) =>
+      toast({
+        title: uiText("更新失败"),
+        description: errorMessage(error),
+        variant: "destructive",
+      }),
   })
   const deleteApiToken = useMutation({
     mutationFn: api.deleteApiToken,
@@ -610,7 +650,12 @@ export function ProfilePage() {
       qc.invalidateQueries({ queryKey: ["api-tokens"] })
       toast({ title: uiText("API Token 已撤销") })
     },
-    onError: (error) => toast({ title: uiText("撤销失败"), description: errorMessage(error) }),
+    onError: (error) =>
+      toast({
+        title: uiText("撤销失败"),
+        description: errorMessage(error),
+        variant: "destructive",
+      }),
   })
   const createContact = useMutation({
     mutationFn: (form: FormData) =>
@@ -623,7 +668,12 @@ export function ProfilePage() {
       qc.invalidateQueries({ queryKey: ["contacts"] })
       toast({ title: uiText("联系人已保存") })
     },
-    onError: (error) => toast({ title: uiText("保存失败"), description: errorMessage(error) }),
+    onError: (error) =>
+      toast({
+        title: uiText("保存失败"),
+        description: errorMessage(error),
+        variant: "destructive",
+      }),
   })
   const deleteContact = useMutation({
     mutationFn: api.deleteContact,
@@ -631,7 +681,12 @@ export function ProfilePage() {
       qc.invalidateQueries({ queryKey: ["contacts"] })
       toast({ title: uiText("联系人已删除") })
     },
-    onError: (error) => toast({ title: uiText("删除失败"), description: errorMessage(error) }),
+    onError: (error) =>
+      toast({
+        title: uiText("删除失败"),
+        description: errorMessage(error),
+        variant: "destructive",
+      }),
   })
   const createSignature = useMutation({
     mutationFn: (form: FormData) =>
@@ -646,7 +701,12 @@ export function ProfilePage() {
       qc.invalidateQueries({ queryKey: ["signature"] })
       toast({ title: uiText("签名已保存") })
     },
-    onError: (error) => toast({ title: uiText("保存失败"), description: errorMessage(error) }),
+    onError: (error) =>
+      toast({
+        title: uiText("保存失败"),
+        description: errorMessage(error),
+        variant: "destructive",
+      }),
   })
   const updateSignature = useMutation({
     mutationFn: ({ id, form }: { id: string; form: FormData }) =>
@@ -661,7 +721,12 @@ export function ProfilePage() {
       qc.invalidateQueries({ queryKey: ["signature"] })
       toast({ title: uiText("签名已更新") })
     },
-    onError: (error) => toast({ title: uiText("保存失败"), description: errorMessage(error) }),
+    onError: (error) =>
+      toast({
+        title: uiText("保存失败"),
+        description: errorMessage(error),
+        variant: "destructive",
+      }),
   })
   const setDefaultSignature = useMutation({
     mutationFn: api.setDefaultSignature,
@@ -670,7 +735,12 @@ export function ProfilePage() {
       qc.invalidateQueries({ queryKey: ["signature"] })
       toast({ title: uiText("默认签名已更新") })
     },
-    onError: (error) => toast({ title: uiText("设置失败"), description: errorMessage(error) }),
+    onError: (error) =>
+      toast({
+        title: uiText("设置失败"),
+        description: errorMessage(error),
+        variant: "destructive",
+      }),
   })
   const deleteSignature = useMutation({
     mutationFn: api.deleteSignature,
@@ -679,7 +749,12 @@ export function ProfilePage() {
       qc.invalidateQueries({ queryKey: ["signature"] })
       toast({ title: uiText("签名已删除") })
     },
-    onError: (error) => toast({ title: uiText("删除失败"), description: errorMessage(error) }),
+    onError: (error) =>
+      toast({
+        title: uiText("删除失败"),
+        description: errorMessage(error),
+        variant: "destructive",
+      }),
   })
   const createRule = useMutation({
     mutationFn: (payload: {
@@ -701,9 +776,17 @@ export function ProfilePage() {
       setRuleDialogOpen(false)
       const applied = rule.appliedExistingCount ?? 0
       const failed = rule.appliedExistingFailed ?? 0
-      toast({ title: ruleSavedTitle(applied, failed) })
+      toast({
+        title: ruleSavedTitle(applied, failed),
+        ...(failed ? { variant: "destructive" as const } : {}),
+      })
     },
-    onError: (error) => toast({ title: uiText("保存失败"), description: errorMessage(error) }),
+    onError: (error) =>
+      toast({
+        title: uiText("保存失败"),
+        description: errorMessage(error),
+        variant: "destructive",
+      }),
   })
   const deleteRule = useMutation({
     mutationFn: api.deleteRule,
@@ -711,7 +794,12 @@ export function ProfilePage() {
       qc.invalidateQueries({ queryKey: ["rules"] })
       toast({ title: uiText("规则已删除") })
     },
-    onError: (error) => toast({ title: uiText("删除失败"), description: errorMessage(error) }),
+    onError: (error) =>
+      toast({
+        title: uiText("删除失败"),
+        description: errorMessage(error),
+        variant: "destructive",
+      }),
   })
   const saveTelegramSettings = useMutation({
     mutationFn: api.saveTelegramSettings,
@@ -719,7 +807,12 @@ export function ProfilePage() {
       qc.setQueryData(["telegram-settings"], item)
       toast({ title: uiText("Telegram 通知已保存") })
     },
-    onError: (error) => toast({ title: uiText("保存失败"), description: errorMessage(error) }),
+    onError: (error) =>
+      toast({
+        title: uiText("保存失败"),
+        description: errorMessage(error),
+        variant: "destructive",
+      }),
   })
   const testTelegramSettings = useMutation({
     mutationFn: api.testTelegramSettings,
@@ -729,7 +822,7 @@ export function ProfilePage() {
     },
     onError: (error) => {
       qc.invalidateQueries({ queryKey: ["telegram-settings"] })
-      toast({ title: uiText("测试失败"), description: errorMessage(error) })
+      toast({ title: uiText("测试失败"), description: errorMessage(error), variant: "destructive" })
     },
   })
   const deleteTelegramSettings = useMutation({
@@ -738,7 +831,12 @@ export function ProfilePage() {
       qc.invalidateQueries({ queryKey: ["telegram-settings"] })
       toast({ title: uiText("Telegram 配置已删除") })
     },
-    onError: (error) => toast({ title: uiText("删除失败"), description: errorMessage(error) }),
+    onError: (error) =>
+      toast({
+        title: uiText("删除失败"),
+        description: errorMessage(error),
+        variant: "destructive",
+      }),
   })
   const requestForwardAddress = useMutation({
     mutationFn: api.requestForwardAddressVerification,
@@ -746,7 +844,12 @@ export function ProfilePage() {
       qc.invalidateQueries({ queryKey: ["forward-addresses"] })
       toast({ title: uiText(item.verified ? "邮箱已验证" : "验证码已发送") })
     },
-    onError: (error) => toast({ title: uiText("发送失败"), description: errorMessage(error) }),
+    onError: (error) =>
+      toast({
+        title: uiText("发送失败"),
+        description: errorMessage(error),
+        variant: "destructive",
+      }),
   })
   const verifyForwardAddress = useMutation({
     mutationFn: ({ id, code }: { id: string; code: string }) => api.verifyForwardAddress(id, code),
@@ -754,7 +857,12 @@ export function ProfilePage() {
       qc.invalidateQueries({ queryKey: ["forward-addresses"] })
       toast({ title: uiText("转发邮箱验证成功") })
     },
-    onError: (error) => toast({ title: uiText("验证失败"), description: errorMessage(error) }),
+    onError: (error) =>
+      toast({
+        title: uiText("验证失败"),
+        description: errorMessage(error),
+        variant: "destructive",
+      }),
   })
   const deleteForwardAddress = useMutation({
     mutationFn: api.deleteForwardAddress,
@@ -762,7 +870,12 @@ export function ProfilePage() {
       qc.invalidateQueries({ queryKey: ["forward-addresses"] })
       toast({ title: uiText("转发邮箱已移除") })
     },
-    onError: (error) => toast({ title: uiText("移除失败"), description: errorMessage(error) }),
+    onError: (error) =>
+      toast({
+        title: uiText("移除失败"),
+        description: errorMessage(error),
+        variant: "destructive",
+      }),
   })
   const createBlocked = useMutation({
     mutationFn: (form: FormData) =>
@@ -781,7 +894,12 @@ export function ProfilePage() {
         description: item.removedOpposite ? "该地址原在白名单中，已自动移出白名单" : undefined,
       })
     },
-    onError: (error) => toast({ title: uiText("保存失败"), description: errorMessage(error) }),
+    onError: (error) =>
+      toast({
+        title: uiText("保存失败"),
+        description: errorMessage(error),
+        variant: "destructive",
+      }),
   })
   const deleteBlocked = useMutation({
     mutationFn: api.deleteBlockedSender,
@@ -789,7 +907,12 @@ export function ProfilePage() {
       qc.invalidateQueries({ queryKey: ["blocked-senders"] })
       toast({ title: uiText("拦截规则已删除") })
     },
-    onError: (error) => toast({ title: uiText("删除失败"), description: errorMessage(error) }),
+    onError: (error) =>
+      toast({
+        title: uiText("删除失败"),
+        description: errorMessage(error),
+        variant: "destructive",
+      }),
   })
   const createAllowed = useMutation({
     mutationFn: (form: FormData) =>
@@ -806,7 +929,12 @@ export function ProfilePage() {
         description: item.removedOpposite ? "该地址原在拦截列表中，已自动移出拦截列表" : undefined,
       })
     },
-    onError: (error) => toast({ title: uiText("保存失败"), description: errorMessage(error) }),
+    onError: (error) =>
+      toast({
+        title: uiText("保存失败"),
+        description: errorMessage(error),
+        variant: "destructive",
+      }),
   })
   const deleteAllowed = useMutation({
     mutationFn: api.deleteAllowedSender,
@@ -814,7 +942,12 @@ export function ProfilePage() {
       qc.invalidateQueries({ queryKey: ["allowed-senders"] })
       toast({ title: uiText("白名单已移除") })
     },
-    onError: (error) => toast({ title: uiText("移除失败"), description: errorMessage(error) }),
+    onError: (error) =>
+      toast({
+        title: uiText("移除失败"),
+        description: errorMessage(error),
+        variant: "destructive",
+      }),
   })
   const cleanup = useMutation({
     // 清理入口现在挂在「数据统计」页，目标邮箱由该页自己的选择器决定，所以把
@@ -833,7 +966,12 @@ export function ProfilePage() {
       qc.invalidateQueries({ queryKey: ["messages"] })
       toast({ title: uiMessage("已处理 {0} 封邮件", [res.affected]) })
     },
-    onError: (error) => toast({ title: uiText("清理失败"), description: errorMessage(error) }),
+    onError: (error) =>
+      toast({
+        title: uiText("清理失败"),
+        description: errorMessage(error),
+        variant: "destructive",
+      }),
   })
   const applyMailbox = useMutation({
     mutationFn: api.applyMailbox,
@@ -844,7 +982,12 @@ export function ProfilePage() {
       setMailboxId(mailbox.id)
       toast({ title: uiText("邮箱已申请") })
     },
-    onError: (error) => toast({ title: uiText("申请失败"), description: errorMessage(error) }),
+    onError: (error) =>
+      toast({
+        title: uiText("申请失败"),
+        description: errorMessage(error),
+        variant: "destructive",
+      }),
   })
   const createExternalImap = useMutation({
     mutationFn: api.createExternalImapAccount,
@@ -852,7 +995,12 @@ export function ProfilePage() {
       invalidateExternalImapAccounts(qc)
       toast({ title: uiText("外部 IMAP 已保存") })
     },
-    onError: (error) => toast({ title: uiText("保存失败"), description: errorMessage(error) }),
+    onError: (error) =>
+      toast({
+        title: uiText("保存失败"),
+        description: errorMessage(error),
+        variant: "destructive",
+      }),
   })
   const updateExternalImap = useMutation({
     mutationFn: ({ id, payload }: { id: string; payload: ExternalImapAccountPayload }) =>
@@ -861,7 +1009,12 @@ export function ProfilePage() {
       invalidateExternalImapAccounts(qc)
       toast({ title: uiText("外部 IMAP 已更新") })
     },
-    onError: (error) => toast({ title: uiText("更新失败"), description: errorMessage(error) }),
+    onError: (error) =>
+      toast({
+        title: uiText("更新失败"),
+        description: errorMessage(error),
+        variant: "destructive",
+      }),
   })
   const deleteExternalImap = useMutation({
     mutationFn: api.deleteExternalImapAccount,
@@ -869,12 +1022,22 @@ export function ProfilePage() {
       invalidateExternalImapAccounts(qc)
       toast({ title: uiText("外部 IMAP 已删除") })
     },
-    onError: (error) => toast({ title: uiText("删除失败"), description: errorMessage(error) }),
+    onError: (error) =>
+      toast({
+        title: uiText("删除失败"),
+        description: errorMessage(error),
+        variant: "destructive",
+      }),
   })
   const testExternalImap = useMutation({
     mutationFn: api.testExternalImapAccount,
     onSuccess: (res) => toast({ title: uiMessage("连接成功，发现 {0} 个文件夹", [res.folders]) }),
-    onError: (error) => toast({ title: uiText("连接失败"), description: errorMessage(error) }),
+    onError: (error) =>
+      toast({
+        title: uiText("连接失败"),
+        description: errorMessage(error),
+        variant: "destructive",
+      }),
   })
   const syncExternalImap = useMutation({
     mutationFn: api.syncExternalImapAccount,
@@ -884,7 +1047,12 @@ export function ProfilePage() {
       qc.invalidateQueries({ queryKey: ["messages"] })
       toast({ title: uiMessage("同步完成：导入 {0}，跳过 {1}", [run.imported, run.skipped]) })
     },
-    onError: (error) => toast({ title: uiText("同步失败"), description: errorMessage(error) }),
+    onError: (error) =>
+      toast({
+        title: uiText("同步失败"),
+        description: errorMessage(error),
+        variant: "destructive",
+      }),
   })
   const startExternalOAuth = useMutation({
     mutationFn: ({
@@ -912,12 +1080,21 @@ export function ProfilePage() {
       // 只放行后端实际使用的授权主机（external_imap.go 中的 AuthURL）。
       const target = safeExternalRedirectUrl(res.url, EXTERNAL_IMAP_OAUTH_HOSTS[variables.provider])
       if (!target) {
-        toast({ title: uiText("授权失败"), description: uiText("授权地址无效，请联系管理员") })
+        toast({
+          title: uiText("授权失败"),
+          description: uiText("授权地址无效，请联系管理员"),
+          variant: "destructive",
+        })
         return
       }
       window.location.assign(target)
     },
-    onError: (error) => toast({ title: uiText("授权失败"), description: errorMessage(error) }),
+    onError: (error) =>
+      toast({
+        title: uiText("授权失败"),
+        description: errorMessage(error),
+        variant: "destructive",
+      }),
   })
 
   React.useEffect(() => {
@@ -1091,7 +1268,7 @@ export function ProfilePage() {
                   aria-describedby={undefined}
                 >
                   <SheetTitle className="sr-only">{uiText("个人中心导航")}</SheetTitle>
-                  <div className="h-svh">{sidebarContent}</div>
+                  <div className="h-svh pb-[env(safe-area-inset-bottom)]">{sidebarContent}</div>
                 </SheetContent>
               </Sheet>
               <div className="min-w-0 flex-1 text-lg font-semibold tracking-tight">
@@ -1116,15 +1293,15 @@ export function ProfilePage() {
             <ResizablePanel
               panelRef={sidebarPanelRef}
               collapsible
-              collapsedSize="4%"
+              collapsedSize={56}
               defaultSize={sidebarDefaultWidth}
               minSize={SIDEBAR_MIN_WIDTH}
               maxSize={SIDEBAR_MAX_WIDTH}
               groupResizeBehavior="preserve-pixel-size"
-              onResize={({ asPercentage }) => {
-                setSidebarCollapsed(asPercentage <= 5)
-                const width = sidebarPanelRef.current?.getSize().inPixels
-                if (!width) return
+              onResize={({ inPixels }) => {
+                setSidebarCollapsed(inPixels <= 60)
+                const width = inPixels || sidebarPanelRef.current?.getSize().inPixels
+                if (!width || width <= 60) return
                 sidebarWidthRef.current = width
                 if (sidebarSaveTimerRef.current !== null) {
                   window.clearTimeout(sidebarSaveTimerRef.current)
@@ -1455,7 +1632,12 @@ function ProfileOverview({
       await qc.invalidateQueries({ queryKey: ["me"] })
       toast({ title: uiText("头像已更新") })
     },
-    onError: (error) => toast({ title: uiText("头像上传失败"), description: errorMessage(error) }),
+    onError: (error) =>
+      toast({
+        title: uiText("头像上传失败"),
+        description: errorMessage(error),
+        variant: "destructive",
+      }),
   })
   const [confirmRemoveAvatar, setConfirmRemoveAvatar] = React.useState(false)
   const removeAvatar = useMutation({
@@ -1464,7 +1646,12 @@ function ProfileOverview({
       await qc.invalidateQueries({ queryKey: ["me"] })
       toast({ title: uiText("头像已移除") })
     },
-    onError: (error) => toast({ title: uiText("移除头像失败"), description: errorMessage(error) }),
+    onError: (error) =>
+      toast({
+        title: uiText("移除头像失败"),
+        description: errorMessage(error),
+        variant: "destructive",
+      }),
   })
   const [setupPassword, setSetupPassword] = React.useState("")
 
@@ -1886,12 +2073,21 @@ function LinuxDoAuthSection({ twoFactorEnabled }: { twoFactorEnabled: boolean })
     onSuccess: (data) => {
       const target = safeExternalRedirectUrl(data.url, LINUXDO_OAUTH_HOSTS)
       if (!target) {
-        toast({ title: uiText("无法开始绑定"), description: uiText("授权地址无效，请联系管理员") })
+        toast({
+          title: uiText("无法开始绑定"),
+          description: uiText("授权地址无效，请联系管理员"),
+          variant: "destructive",
+        })
         return
       }
       window.location.assign(target)
     },
-    onError: (error) => toast({ title: uiText("无法开始绑定"), description: errorMessage(error) }),
+    onError: (error) =>
+      toast({
+        title: uiText("无法开始绑定"),
+        description: errorMessage(error),
+        variant: "destructive",
+      }),
   })
   const unlink = useMutation({
     mutationFn: (form: FormData) =>
@@ -1904,7 +2100,12 @@ function LinuxDoAuthSection({ twoFactorEnabled }: { twoFactorEnabled: boolean })
       qc.invalidateQueries({ queryKey: ["linuxdo-identity"] })
       toast({ title: uiText("Linux.do 账号已解除绑定") })
     },
-    onError: (error) => toast({ title: uiText("解除绑定失败"), description: errorMessage(error) }),
+    onError: (error) =>
+      toast({
+        title: uiText("解除绑定失败"),
+        description: errorMessage(error),
+        variant: "destructive",
+      }),
   })
   const linked = !!identity.data?.linked
   return (
@@ -3116,13 +3317,21 @@ function ClientSettingsSection({
       <Card>
         <CardHeader>
           <div className="flex items-start justify-between gap-4">
-            <div>
+            <div className="min-w-0">
               <CardTitle>{uiText("第三方客户端")}</CardTitle>
               <p className="text-sm text-muted-foreground">
                 {uiText("IMAP / POP3 / SMTP 配置用于 Thunderbird、Apple Mail、手机邮件客户端等。")}
               </p>
             </div>
-            {!!selected && <Badge variant="secondary">{selected.address}</Badge>}
+            {!!selected && (
+              <Badge
+                variant="secondary"
+                className="max-w-[200px] shrink-0"
+                title={selected.address}
+              >
+                <span className="truncate">{selected.address}</span>
+              </Badge>
+            )}
           </div>
         </CardHeader>
         <CardContent className="space-y-5">
@@ -3524,7 +3733,9 @@ function ApiTokensSection({
               >
                 <div className="min-w-0">
                   <div className="flex flex-wrap items-center gap-2">
-                    <div className="truncate font-medium">{item.name}</div>
+                    <div className="min-w-0 truncate font-medium" title={item.name}>
+                      {item.name}
+                    </div>
                     <StatusBadge tone={item.disabled ? "muted" : expired ? "warning" : "success"}>
                       {item.disabled
                         ? uiText("已禁用")
@@ -3548,13 +3759,13 @@ function ApiTokensSection({
                   </div>
                   <div className="mt-2 flex flex-wrap gap-1">
                     {(item.scopes || ["*"]).map((scope) => (
-                      <Badge key={scope} variant="outline">
-                        {scope}
+                      <Badge key={scope} variant="outline" className="max-w-full" title={scope}>
+                        <span className="truncate">{scope}</span>
                       </Badge>
                     ))}
                   </div>
                 </div>
-                <div className="flex flex-wrap gap-2">
+                <div className="flex shrink-0 flex-wrap gap-2">
                   <Button
                     type="button"
                     variant="outline"
@@ -3896,11 +4107,13 @@ function SignaturesSection({
                 <div className="flex flex-wrap items-start justify-between gap-3">
                   <div className="min-w-0">
                     <div className="flex flex-wrap items-center gap-2">
-                      <div className="font-medium">{item.name}</div>
+                      <div className="break-all font-medium">{item.name}</div>
                       {item.isDefault && <Badge>{uiText("默认")}</Badge>}
-                      <Badge variant="outline">{mailbox}</Badge>
+                      <Badge variant="outline" className="max-w-full" title={mailbox}>
+                        <span className="truncate">{mailbox}</span>
+                      </Badge>
                     </div>
-                    <div className="mt-2 whitespace-pre-wrap text-sm text-muted-foreground">
+                    <div className="mt-2 break-words whitespace-pre-wrap text-sm text-muted-foreground [overflow-wrap:anywhere]">
                       {item.content}
                     </div>
                   </div>
@@ -4652,8 +4865,8 @@ function RuleDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="flex h-svh w-screen max-w-none gap-0 overflow-hidden p-0 sm:h-auto sm:max-h-[92vh] sm:w-[min(94vw,84rem)]">
-        <DialogHeader className="border-b px-4 py-4 text-left sm:px-8 sm:py-6">
+      <DialogContent className="flex h-dvh max-h-none w-screen max-w-none gap-0 overflow-hidden p-0 sm:h-auto sm:max-h-[92vh] sm:w-[min(94vw,84rem)]">
+        <DialogHeader className="border-b px-4 py-4 pr-12 text-left sm:px-8 sm:pr-16 sm:py-6">
           <DialogTitle className="text-xl sm:text-2xl">{uiText("新建规则")}</DialogTitle>
         </DialogHeader>
         <form className="flex min-h-0 flex-1 flex-col" onSubmit={submit}>
@@ -4743,13 +4956,19 @@ function RuleDialog({
                       type="button"
                       variant="ghost"
                       size="icon"
-                      className="text-muted-foreground"
+                      className="w-9 justify-self-end text-muted-foreground md:justify-self-auto"
                       onClick={() => removeCondition(index)}
                       disabled={conditions.length === 1}
                     >
                       <X className="h-4 w-4" />
                     </Button>
-                    <Button type="button" variant="ghost" size="icon" onClick={addCondition}>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon"
+                      className="w-9 justify-self-end md:justify-self-auto"
+                      onClick={addCondition}
+                    >
                       <Plus className="h-4 w-4" />
                     </Button>
                   </div>
@@ -4802,13 +5021,19 @@ function RuleDialog({
                       type="button"
                       variant="ghost"
                       size="icon"
-                      className="text-muted-foreground"
+                      className="w-9 justify-self-end text-muted-foreground md:justify-self-auto"
                       onClick={() => removeAction(index)}
                       disabled={actions.length === 1}
                     >
                       <X className="h-4 w-4" />
                     </Button>
-                    <Button type="button" variant="ghost" size="icon" onClick={addAction}>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon"
+                      className="w-9 justify-self-end md:justify-self-auto"
+                      onClick={addAction}
+                    >
                       <Plus className="h-4 w-4" />
                     </Button>
                   </div>
@@ -4974,7 +5199,7 @@ function RuleCheckbox({
         checked={checked}
         onCheckedChange={(value) => onCheckedChange(value === true)}
       />
-      <Label htmlFor={id} className="text-base font-medium">
+      <Label htmlFor={id} className="text-sm font-medium">
         {uiText(label)}
       </Label>
     </div>
@@ -5095,159 +5320,163 @@ function BlockedSection({
     }
   }
   return (
-    <div className="grid gap-6 lg:grid-cols-[420px_minmax(0,1fr)]">
-      <Card>
-        <CardHeader>
-          <CardTitle>{uiText("新增拦截发件人")}</CardTitle>
-        </CardHeader>
-        <CardContent>
-          <form
-            className="space-y-4"
-            onSubmit={async (e) => {
-              e.preventDefault()
-              if (pending) return
-              const target = e.currentTarget
-              try {
-                await onCreate(new FormData(target))
-                target.reset()
-              } catch {
-                // Mutation 层已经提示失败原因，输入保留给用户修改后重试。
-              }
-            }}
-          >
-            <Field label={uiText("适用邮箱")}>
-              <MailboxSelect value={mailboxId} mailboxes={mailboxes} onChange={onMailboxChange} />
-            </Field>
-            <Field label={uiText("发件人邮箱")}>
-              <Input name="email" type="email" maxLength={254} required />
-            </Field>
-            <Field label={uiText("原因")}>
-              <Input name="reason" maxLength={200} />
-            </Field>
-            <Button className="w-full" disabled={pending}>
-              {pending ? uiText("保存中...") : uiText("加入拦截")}
-            </Button>
-          </form>
-        </CardContent>
-      </Card>
-      <Card>
-        <CardHeader>
-          <CardTitle>{uiText("被拦截邮件")}</CardTitle>
-        </CardHeader>
-        <CardContent className="space-y-2">
-          {items.map((item) => (
-            <div
-              key={item.id}
-              className="flex items-center justify-between gap-3 rounded-lg bg-muted/40 p-3"
-            >
-              <div className="min-w-0">
-                <div className="truncate text-sm font-medium">{item.email}</div>
-                <div className="truncate text-xs text-muted-foreground">
-                  {item.mailboxId
-                    ? mailboxes.find((m) => m.id === item.mailboxId)?.address
-                    : uiText("全部邮箱")}
-                  {item.reason ? ` · ${item.reason}` : ""}
-                </div>
-              </div>
-              <Button
-                variant="ghost"
-                size="icon"
-                className="size-8 text-destructive"
-                disabled={pending}
-                onClick={() =>
-                  setPendingConfirm({
-                    title: uiText("移除拦截规则？"),
-                    description: uiMessage("{0} 之后将不再被此规则拦截。", [item.email]),
-                    confirmText: "移除规则",
-                    onConfirm: () => void confirmRemove(() => onDelete(item.id)),
-                  })
+    <div className="grid items-start gap-6 lg:grid-cols-2">
+      <div className="min-w-0 space-y-6">
+        <Card>
+          <CardHeader>
+            <CardTitle>{uiText("新增拦截发件人")}</CardTitle>
+          </CardHeader>
+          <CardContent>
+            <form
+              className="space-y-4"
+              onSubmit={async (e) => {
+                e.preventDefault()
+                if (pending) return
+                const target = e.currentTarget
+                try {
+                  await onCreate(new FormData(target))
+                  target.reset()
+                } catch {
+                  // Mutation 层已经提示失败原因，输入保留给用户修改后重试。
                 }
-              >
-                <Trash2 className="h-4 w-4" />
-              </Button>
-            </div>
-          ))}
-          {items.length === 0 && <EmptyState text={uiText("暂无拦截发件人")} />}
-        </CardContent>
-      </Card>
-      <Card>
-        <CardHeader>
-          <CardTitle>{uiText("新增白名单发件人")}</CardTitle>
-        </CardHeader>
-        <CardContent>
-          <form
-            className="space-y-4"
-            onSubmit={async (e) => {
-              e.preventDefault()
-              if (allowedPending) return
-              const target = e.currentTarget
-              try {
-                await onCreateAllowed(new FormData(target))
-                target.reset()
-              } catch {
-                // Mutation 层已经提示失败原因，输入保留给用户修改后重试。
-              }
-            }}
-          >
-            <Field label={uiText("适用邮箱")}>
-              <MailboxSelect
-                value={allowedMailboxId}
-                mailboxes={mailboxes}
-                onChange={onAllowedMailboxChange}
-              />
-            </Field>
-            <Field label={uiText("发件人邮箱")}>
-              <Input name="email" type="email" maxLength={254} required />
-            </Field>
-            <Field label={uiText("备注")}>
-              <Input name="reason" maxLength={200} />
-            </Field>
-            <Button className="w-full" disabled={allowedPending}>
-              {allowedPending ? uiText("保存中...") : uiText("加入白名单")}
-            </Button>
-          </form>
-        </CardContent>
-      </Card>
-      <Card>
-        <CardHeader>
-          <CardTitle>{uiText("白名单")}</CardTitle>
-        </CardHeader>
-        <CardContent className="space-y-2">
-          {allowedItems.map((item) => (
-            <div
-              key={item.id}
-              className="flex items-center justify-between gap-3 rounded-lg bg-muted/40 p-3"
+              }}
             >
-              <div className="min-w-0">
-                <div className="truncate text-sm font-medium">{item.email}</div>
-                <div className="truncate text-xs text-muted-foreground">
-                  {item.mailboxId
-                    ? mailboxes.find((m) => m.id === item.mailboxId)?.address
-                    : uiText("全部邮箱")}
-                  {item.reason ? ` · ${item.reason}` : ""}
-                </div>
-              </div>
-              <Button
-                variant="ghost"
-                size="icon"
-                className="size-8 text-destructive"
-                disabled={allowedDeletePending}
-                onClick={() =>
-                  setPendingConfirm({
-                    title: uiText("移出白名单？"),
-                    description: uiMessage("{0} 之后将不再自动进入收件箱。", [item.email]),
-                    confirmText: "移出白名单",
-                    onConfirm: () => void confirmRemove(() => onDeleteAllowed(item.id)),
-                  })
-                }
-              >
-                <Trash2 className="h-4 w-4" />
+              <Field label={uiText("适用邮箱")}>
+                <MailboxSelect value={mailboxId} mailboxes={mailboxes} onChange={onMailboxChange} />
+              </Field>
+              <Field label={uiText("发件人邮箱")}>
+                <Input name="email" type="email" maxLength={254} required />
+              </Field>
+              <Field label={uiText("原因")}>
+                <Input name="reason" maxLength={200} />
+              </Field>
+              <Button className="w-full" disabled={pending}>
+                {pending ? uiText("保存中...") : uiText("加入拦截")}
               </Button>
-            </div>
-          ))}
-          {allowedItems.length === 0 && <EmptyState text={uiText("暂无白名单发件人")} />}
-        </CardContent>
-      </Card>
+            </form>
+          </CardContent>
+        </Card>
+        <Card>
+          <CardHeader>
+            <CardTitle>{uiText("被拦截邮件")}</CardTitle>
+          </CardHeader>
+          <CardContent className="space-y-2">
+            {items.map((item) => (
+              <div
+                key={item.id}
+                className="flex items-center justify-between gap-3 rounded-lg bg-muted/40 p-3"
+              >
+                <div className="min-w-0">
+                  <div className="truncate text-sm font-medium">{item.email}</div>
+                  <div className="truncate text-xs text-muted-foreground">
+                    {item.mailboxId
+                      ? mailboxes.find((m) => m.id === item.mailboxId)?.address
+                      : uiText("全部邮箱")}
+                    {item.reason ? ` · ${item.reason}` : ""}
+                  </div>
+                </div>
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  className="size-8 text-destructive"
+                  disabled={pending}
+                  onClick={() =>
+                    setPendingConfirm({
+                      title: uiText("移除拦截规则？"),
+                      description: uiMessage("{0} 之后将不再被此规则拦截。", [item.email]),
+                      confirmText: "移除规则",
+                      onConfirm: () => void confirmRemove(() => onDelete(item.id)),
+                    })
+                  }
+                >
+                  <Trash2 className="h-4 w-4" />
+                </Button>
+              </div>
+            ))}
+            {items.length === 0 && <EmptyState text={uiText("暂无拦截发件人")} />}
+          </CardContent>
+        </Card>
+      </div>
+      <div className="min-w-0 space-y-6">
+        <Card>
+          <CardHeader>
+            <CardTitle>{uiText("新增白名单发件人")}</CardTitle>
+          </CardHeader>
+          <CardContent>
+            <form
+              className="space-y-4"
+              onSubmit={async (e) => {
+                e.preventDefault()
+                if (allowedPending) return
+                const target = e.currentTarget
+                try {
+                  await onCreateAllowed(new FormData(target))
+                  target.reset()
+                } catch {
+                  // Mutation 层已经提示失败原因，输入保留给用户修改后重试。
+                }
+              }}
+            >
+              <Field label={uiText("适用邮箱")}>
+                <MailboxSelect
+                  value={allowedMailboxId}
+                  mailboxes={mailboxes}
+                  onChange={onAllowedMailboxChange}
+                />
+              </Field>
+              <Field label={uiText("发件人邮箱")}>
+                <Input name="email" type="email" maxLength={254} required />
+              </Field>
+              <Field label={uiText("备注")}>
+                <Input name="reason" maxLength={200} />
+              </Field>
+              <Button className="w-full" disabled={allowedPending}>
+                {allowedPending ? uiText("保存中...") : uiText("加入白名单")}
+              </Button>
+            </form>
+          </CardContent>
+        </Card>
+        <Card>
+          <CardHeader>
+            <CardTitle>{uiText("白名单")}</CardTitle>
+          </CardHeader>
+          <CardContent className="space-y-2">
+            {allowedItems.map((item) => (
+              <div
+                key={item.id}
+                className="flex items-center justify-between gap-3 rounded-lg bg-muted/40 p-3"
+              >
+                <div className="min-w-0">
+                  <div className="truncate text-sm font-medium">{item.email}</div>
+                  <div className="truncate text-xs text-muted-foreground">
+                    {item.mailboxId
+                      ? mailboxes.find((m) => m.id === item.mailboxId)?.address
+                      : uiText("全部邮箱")}
+                    {item.reason ? ` · ${item.reason}` : ""}
+                  </div>
+                </div>
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  className="size-8 text-destructive"
+                  disabled={allowedDeletePending}
+                  onClick={() =>
+                    setPendingConfirm({
+                      title: uiText("移出白名单？"),
+                      description: uiMessage("{0} 之后将不再自动进入收件箱。", [item.email]),
+                      confirmText: "移出白名单",
+                      onConfirm: () => void confirmRemove(() => onDeleteAllowed(item.id)),
+                    })
+                  }
+                >
+                  <Trash2 className="h-4 w-4" />
+                </Button>
+              </div>
+            ))}
+            {allowedItems.length === 0 && <EmptyState text={uiText("暂无白名单发件人")} />}
+          </CardContent>
+        </Card>
+      </div>
       <ConfirmDialog
         open={!!pendingConfirm}
         title={pendingConfirm?.title || ""}
@@ -5385,9 +5614,7 @@ function ShareScopePicker({
       {scope === "custom" && (
         <div className="grid gap-5 border-l-2 border-brand/25 pl-4 lg:grid-cols-2">
           <div className="space-y-2">
-            <div className="text-xs font-medium uppercase text-muted-foreground">
-              {uiText("文件夹")}
-            </div>
+            <div className="text-xs font-medium text-muted-foreground">{uiText("文件夹")}</div>
             <div className="grid gap-2 sm:grid-cols-2">
               {folders.map((folder) => (
                 <ScopeCheckbox
@@ -5405,9 +5632,7 @@ function ShareScopePicker({
             </div>
           </div>
           <div className="space-y-2">
-            <div className="text-xs font-medium uppercase text-muted-foreground">
-              {uiText("标签")}
-            </div>
+            <div className="text-xs font-medium text-muted-foreground">{uiText("标签")}</div>
             {labels.length === 0 ? (
               <div className="text-sm text-muted-foreground">{uiText("暂无自定义标签")}</div>
             ) : (
@@ -5508,7 +5733,12 @@ function MailboxSharingSection({ mailboxes }: { mailboxes: Mailbox[] }) {
       setCustomExpiresAt("")
       toast({ title: uiText("邮箱已共享") })
     },
-    onError: (error) => toast({ title: uiText("共享失败"), description: errorMessage(error) }),
+    onError: (error) =>
+      toast({
+        title: uiText("共享失败"),
+        description: errorMessage(error),
+        variant: "destructive",
+      }),
   })
   const remove = useMutation({
     mutationFn: api.deleteMailboxShare,
@@ -5518,7 +5748,12 @@ function MailboxSharingSection({ mailboxes }: { mailboxes: Mailbox[] }) {
       setRevoking(null)
       toast({ title: uiText("共享已撤销") })
     },
-    onError: (error) => toast({ title: uiText("撤销失败"), description: errorMessage(error) }),
+    onError: (error) =>
+      toast({
+        title: uiText("撤销失败"),
+        description: errorMessage(error),
+        variant: "destructive",
+      }),
   })
   const update = useMutation({
     mutationFn: ({ id, payload }: { id: string; payload: MailboxShareUpdatePayload }) =>
@@ -5529,7 +5764,12 @@ function MailboxSharingSection({ mailboxes }: { mailboxes: Mailbox[] }) {
       setEditing(null)
       toast({ title: uiText("共享设置已更新") })
     },
-    onError: (error) => toast({ title: uiText("更新失败"), description: errorMessage(error) }),
+    onError: (error) =>
+      toast({
+        title: uiText("更新失败"),
+        description: errorMessage(error),
+        variant: "destructive",
+      }),
   })
   const leave = useMutation({
     mutationFn: api.leaveMailboxShare,
@@ -5540,12 +5780,22 @@ function MailboxSharingSection({ mailboxes }: { mailboxes: Mailbox[] }) {
       setLeaving(null)
       toast({ title: uiText("已退出邮箱共享") })
     },
-    onError: (error) => toast({ title: uiText("退出失败"), description: errorMessage(error) }),
+    onError: (error) =>
+      toast({
+        title: uiText("退出失败"),
+        description: errorMessage(error),
+        variant: "destructive",
+      }),
   })
   const readNotification = useMutation({
     mutationFn: api.readNotification,
     onSuccess: () => qc.invalidateQueries({ queryKey: ["notifications"] }),
-    onError: (error) => toast({ title: uiText("操作失败"), description: errorMessage(error) }),
+    onError: (error) =>
+      toast({
+        title: uiText("操作失败"),
+        description: errorMessage(error),
+        variant: "destructive",
+      }),
   })
   function submit() {
     if (!canSubmit || !selectedUser) return
@@ -5811,17 +6061,23 @@ function MailboxSharingSection({ mailboxes }: { mailboxes: Mailbox[] }) {
                     </div>
                   </div>
                   <div className="flex flex-wrap gap-1.5">
-                    <Badge variant="outline">{share.mailboxAddress}</Badge>
-                    <ShareStatusBadge status={share.status} />
-                    <Badge variant="secondary">
+                    <Badge variant="outline" className="max-w-full" title={share.mailboxAddress}>
+                      <span className="truncate">{share.mailboxAddress}</span>
+                    </Badge>
+                    <span className="shrink-0">
+                      <ShareStatusBadge status={share.status} />
+                    </span>
+                    <Badge variant="secondary" className="max-w-full break-all">
                       {share.scope === "all" ? uiText("全部内容") : shareScopeText(share)}
                     </Badge>
-                    <Badge variant="outline">
+                    <Badge variant="outline" className="shrink-0">
                       {share.allowAttachments ? uiText("可下载附件") : uiText("仅正文")}
                     </Badge>
                   </div>
                   {share.scope === "custom" && (
-                    <div className="text-xs text-muted-foreground">{shareScopeNames(share)}</div>
+                    <div className="min-w-0 break-words text-xs text-muted-foreground">
+                      {shareScopeNames(share)}
+                    </div>
                   )}
                   <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground">
                     <span className="flex items-center gap-1.5">
@@ -6188,7 +6444,7 @@ function MailboxShareAuditDialog({
           <DialogTitle>{uiText("共享审计")}</DialogTitle>
         </DialogHeader>
         {share && (
-          <div className="text-sm text-muted-foreground">
+          <div className="min-w-0 break-all text-sm text-muted-foreground">
             {share.mailboxAddress} · {share.sharedWithEmail}
           </div>
         )}
@@ -6209,12 +6465,17 @@ function MailboxShareAuditDialog({
               >
                 <span className="mt-1.5 h-2 w-2 rounded-full bg-brand" />
                 <span className="min-w-0">
-                  <span className="block text-sm font-medium">{uiText(labels[item.event])}</span>
-                  <span className="block truncate text-xs text-muted-foreground">
+                  <span className="block break-words text-sm font-medium">
+                    {uiText(labels[item.event])}
+                  </span>
+                  <span
+                    className="block truncate text-xs text-muted-foreground"
+                    title={item.actorEmail}
+                  >
                     {item.actorEmail}
                   </span>
                 </span>
-                <span className="text-xs text-muted-foreground">
+                <span className="shrink-0 text-xs text-muted-foreground">
                   {new Date(item.createdAt).toLocaleString(getInitialLanguage())}
                 </span>
               </div>
@@ -6432,7 +6693,7 @@ function StatsSummary({ stats }: { stats?: Partial<MailStats> }) {
   // 只放「别处没有」的指标：未读在「阅读状态」卡、附件与容量在「存储用量」卡，
   // 这里再列一遍就是同一屏里同一数字出现两次。概览页轻量 summary 不含 autoSpamCount 时展示未读。
   const hasSpamCount = typeof stats?.autoSpamCount === "number"
-  const cards: { id: string; label: string; value: string | number }[] = [
+  const cards: { id: string; label: string; value: number }[] = [
     { id: "total", label: "总邮件", value: stats?.totalMessages || 0 },
     { id: "starred", label: "星标", value: stats?.starredMessages || 0 },
     hasSpamCount
@@ -6448,7 +6709,9 @@ function StatsSummary({ stats }: { stats?: Partial<MailStats> }) {
             className="min-w-0 border-l border-border/60 pl-4 first:border-l-0 first:pl-0"
           >
             <div className="text-xs text-muted-foreground">{uiText(c.label)}</div>
-            <div className="mt-1 text-lg font-semibold tabular-nums tracking-tight">{c.value}</div>
+            <div className="mt-1 break-all text-lg font-semibold tabular-nums tracking-tight">
+              {new Intl.NumberFormat("zh-CN").format(c.value)}
+            </div>
           </div>
         ))}
       </CardContent>

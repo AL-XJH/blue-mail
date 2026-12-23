@@ -28,6 +28,8 @@ declare global {
         expand: () => void
         setHeaderColor?: (color: string) => void
         setBackgroundColor?: (color: string) => void
+        onEvent?: (eventType: string, callback: () => void) => void
+        offEvent?: (eventType: string, callback: () => void) => void
         isVersionAtLeast?: (version: string) => boolean
         HapticFeedback?: { impactOccurred: (style: string) => void }
       }
@@ -138,13 +140,17 @@ export function MiniAppPage() {
     const webApp = window.Telegram?.WebApp
     webApp?.ready()
     webApp?.expand()
-    // setHeaderColor/setBackgroundColor 自 Bot API 6.1 起才支持，旧客户端调用只会产生警告。
-    if (webApp?.isVersionAtLeast?.("6.1")) {
-      // 跟随界面深浅色，避免 Telegram 顶栏在暗色模式里还是一条白边。
-      const chrome = document.documentElement.classList.contains("dark") ? "#10121a" : "#f8fafc"
-      webApp.setHeaderColor?.(chrome)
-      webApp.setBackgroundColor?.(chrome)
+    // 顶栏与背景跟随全局 --background（H S% L%），主题切换时同步刷新。
+    const syncChromeColor = () => {
+      if (!webApp?.isVersionAtLeast?.("6.1")) return
+      const raw = getComputedStyle(document.documentElement).getPropertyValue("--background").trim()
+      if (!raw) return
+      const color = `hsl(${raw})`
+      webApp.setHeaderColor?.(color)
+      webApp.setBackgroundColor?.(color)
     }
+    syncChromeColor()
+    webApp?.onEvent?.("themeChanged", syncChromeColor)
     let cancelled = false
     const boot = async () => {
       try {
@@ -205,6 +211,7 @@ export function MiniAppPage() {
     void boot()
     return () => {
       cancelled = true
+      webApp?.offEvent?.("themeChanged", syncChromeColor)
     }
   }, [bootAttempt])
 
@@ -386,7 +393,7 @@ export function MiniAppPage() {
           <span className="mx-auto flex size-11 items-center justify-center rounded-lg bg-brand-soft text-brand">
             <Inbox className="size-5" />
           </span>
-          <p className="mt-3 text-[15px] font-semibold">{uiText("打不开邮箱")}</p>
+          <p className="mt-3 text-base font-semibold">{uiText("打不开邮箱")}</p>
           <p className="mt-1.5 text-xs leading-relaxed text-muted-foreground">
             {error ? uiText(error) : uiText("没有找到可用的邮箱。")}
           </p>
@@ -436,7 +443,7 @@ export function MiniAppPage() {
             </span>
           )}
           <div className="min-w-0 flex-1">
-            <h1 className="truncate text-[15px] font-semibold leading-tight">
+            <h1 className="truncate text-base font-semibold leading-tight">
               {view.kind === "compose"
                 ? uiText("写邮件")
                 : view.kind === "read"
@@ -446,7 +453,7 @@ export function MiniAppPage() {
                     : uiText("收件箱")}
             </h1>
             {view.kind === "list" && activeMailbox ? (
-              <p className="truncate text-[11px] text-muted-foreground">{activeMailbox.address}</p>
+              <p className="truncate text-xs text-muted-foreground">{activeMailbox.address}</p>
             ) : null}
           </div>
           {view.kind === "list" ? (
@@ -454,7 +461,7 @@ export function MiniAppPage() {
               {mailboxes.length > 1 ? (
                 <Select value={mailboxId} onValueChange={setMailboxId}>
                   <SelectTrigger
-                    className="h-8 max-w-[8.5rem] text-[11px] font-medium"
+                    className="h-8 max-w-[8.5rem] text-xs font-medium"
                     aria-label={uiText("选择邮箱")}
                   >
                     <SelectValue />
@@ -493,8 +500,8 @@ export function MiniAppPage() {
                   aria-pressed={folder === item}
                   className={
                     folder === item
-                      ? "h-auto flex-1 rounded-md bg-card px-3 py-1.5 text-[12px] font-medium text-foreground shadow-sm hover:bg-card"
-                      : "h-auto flex-1 rounded-md px-3 py-1.5 text-[12px] text-muted-foreground hover:bg-card/60"
+                      ? "h-auto flex-1 rounded-md bg-card px-3 py-1.5 text-xs font-medium text-foreground shadow-sm hover:bg-card"
+                      : "h-auto flex-1 rounded-md px-3 py-1.5 text-xs text-muted-foreground hover:bg-card/60"
                   }
                   onClick={() => setFolder(item)}
                 >
@@ -509,7 +516,7 @@ export function MiniAppPage() {
       {error ? (
         <p
           role="alert"
-          className="mx-3 mt-2 shrink-0 rounded-lg border border-destructive/25 bg-destructive/5 px-3 py-2 text-[11px] leading-relaxed text-destructive"
+          className="mx-3 mt-2 shrink-0 rounded-lg border border-destructive/25 bg-destructive/5 px-3 py-2 text-xs leading-relaxed text-destructive"
         >
           {uiText(error)}
         </p>
@@ -563,7 +570,7 @@ export function MiniAppPage() {
                   <div className="flex items-start gap-2.5">
                     <span
                       aria-hidden
-                      className={`mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-lg text-[11px] font-semibold ${
+                      className={`mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-lg text-xs font-semibold ${
                         message.isRead
                           ? "bg-brand-soft text-brand"
                           : "bg-brand text-brand-foreground"
@@ -573,7 +580,7 @@ export function MiniAppPage() {
                     </span>
                     <div className="min-w-0 flex-1 space-y-0.5">
                       <div className="flex items-baseline gap-2">
-                        <span className="flex min-w-0 flex-1 items-center gap-1.5 text-[13px]">
+                        <span className="flex min-w-0 flex-1 items-center gap-1.5 text-sm">
                           {!message.isRead ? (
                             <span className="size-1.5 shrink-0 rounded-full bg-brand" />
                           ) : null}
@@ -588,7 +595,7 @@ export function MiniAppPage() {
                             <Star className="size-3 shrink-0 fill-[hsl(var(--star))] text-[hsl(var(--star))]" />
                           ) : null}
                         </span>
-                        <span className="shrink-0 text-[10px] tabular-nums text-muted-foreground">
+                        <span className="shrink-0 text-xs tabular-nums text-muted-foreground">
                           {formatStamp(message.receivedAt || message.sentAt)}
                         </span>
                       </div>
@@ -596,8 +603,8 @@ export function MiniAppPage() {
                         <p
                           className={
                             message.isRead
-                              ? "truncate text-[12.5px] text-foreground/90"
-                              : "truncate text-[12.5px] font-medium"
+                              ? "truncate text-sm text-foreground/90"
+                              : "truncate text-sm font-medium"
                           }
                         >
                           {message.subject || uiText("(无主题)")}
@@ -606,7 +613,7 @@ export function MiniAppPage() {
                           <Paperclip className="size-3 shrink-0 text-muted-foreground" />
                         ) : null}
                       </div>
-                      <p className="line-clamp-1 text-[11px] leading-relaxed text-muted-foreground">
+                      <p className="line-clamp-1 text-xs leading-relaxed text-muted-foreground">
                         {message.snippet || uiText("（无摘要）")}
                       </p>
                     </div>
@@ -629,7 +636,7 @@ export function MiniAppPage() {
             <article className="overflow-hidden rounded-lg border border-border/60 bg-card shadow-sm">
               <div className="border-b border-border/60 px-3.5 py-3">
                 <div className="flex items-start gap-2">
-                  <h2 className="min-w-0 flex-1 break-words text-[15px] font-semibold leading-snug">
+                  <h2 className="min-w-0 flex-1 break-words text-base font-semibold leading-snug">
                     {open.subject || uiText("(无主题)")}
                   </h2>
                   <Button
@@ -651,14 +658,14 @@ export function MiniAppPage() {
                   </Button>
                 </div>
                 <div className="mt-3 flex items-center gap-2">
-                  <span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-brand-soft text-[11px] font-semibold text-brand">
+                  <span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-brand-soft text-xs font-semibold text-brand">
                     {senderInitial(senderLabel(open))}
                   </span>
                   <div className="min-w-0 flex-1">
-                    <p className="truncate text-[12px] font-medium">{senderLabel(open)}</p>
-                    <p className="truncate text-[10px] text-muted-foreground">{open.from}</p>
+                    <p className="truncate text-xs font-medium">{senderLabel(open)}</p>
+                    <p className="truncate text-xs text-muted-foreground">{open.from}</p>
                   </div>
-                  <span className="shrink-0 text-[10px] tabular-nums text-muted-foreground">
+                  <span className="shrink-0 text-xs tabular-nums text-muted-foreground">
                     {formatStamp(open.receivedAt || open.sentAt)}
                   </span>
                 </div>
@@ -680,7 +687,7 @@ export function MiniAppPage() {
                       key={item.id}
                       variant="ghost"
                       size="sm"
-                      className="h-auto w-full justify-start gap-1.5 px-2 py-1.5 text-[11px] font-normal text-muted-foreground"
+                      className="h-auto w-full justify-start gap-1.5 px-2 py-1.5 text-xs font-normal text-muted-foreground"
                     >
                       <a href={attachmentHref(open, item.id)} download={item.filename}>
                         <Paperclip className="size-3 shrink-0" />
@@ -694,7 +701,7 @@ export function MiniAppPage() {
                 <div className="border-t border-border/60 p-2.5">
                   <Button
                     type="button"
-                    className="h-11 w-full text-[13px]"
+                    className="h-11 w-full text-sm"
                     onClick={() => startCompose(open)}
                   >
                     <PenLine className="size-4" /> {uiText("回复")}
@@ -707,7 +714,7 @@ export function MiniAppPage() {
 
         {view.kind === "compose" ? (
           <div className="space-y-3.5 rounded-lg border border-border/60 bg-card p-3.5 shadow-sm">
-            <label className="block text-[11px] font-medium text-muted-foreground">
+            <label className="block text-xs font-medium text-muted-foreground">
               {uiText("发件人")}
               <span className="mt-1.5 flex items-center">
                 <Select
@@ -717,7 +724,7 @@ export function MiniAppPage() {
                   }
                 >
                   <SelectTrigger
-                    className="h-11 w-full text-[13px] text-foreground"
+                    className="h-11 w-full text-sm text-foreground"
                     aria-label={uiText("选择发件人")}
                   >
                     <SelectValue />
@@ -732,15 +739,15 @@ export function MiniAppPage() {
                 </Select>
               </span>
               {draftMailbox ? (
-                <span className="mt-1 block text-[10px] font-normal text-muted-foreground">
+                <span className="mt-1 block text-xs font-normal text-muted-foreground">
                   {uiText("从 {0} 发出", [draftMailbox.address])}
                 </span>
               ) : null}
             </label>
-            <label className="block text-[11px] font-medium text-muted-foreground">
+            <label className="block text-xs font-medium text-muted-foreground">
               {uiText("收件人")}
               <Input
-                className="mt-1.5 h-11 px-2.5 text-[13px] text-foreground md:text-[13px]"
+                className="mt-1.5 h-11 px-2.5 text-base text-foreground"
                 value={draft.to}
                 onChange={(event) =>
                   setDraft((current) => ({ ...current, to: event.target.value }))
@@ -750,10 +757,10 @@ export function MiniAppPage() {
                 placeholder="name@example.com"
               />
             </label>
-            <label className="block text-[11px] font-medium text-muted-foreground">
+            <label className="block text-xs font-medium text-muted-foreground">
               {uiText("主题")}
               <Input
-                className="mt-1.5 h-11 px-2.5 text-[13px] text-foreground md:text-[13px]"
+                className="mt-1.5 h-11 px-2.5 text-base text-foreground"
                 value={draft.subject}
                 onChange={(event) =>
                   setDraft((current) => ({
@@ -763,10 +770,10 @@ export function MiniAppPage() {
                 }
               />
             </label>
-            <label className="block text-[11px] font-medium text-muted-foreground">
+            <label className="block text-xs font-medium text-muted-foreground">
               {uiText("正文")}
               <Textarea
-                className="mt-1.5 min-h-44 resize-y px-2.5 py-2 text-[13px] leading-6 text-foreground md:text-[13px]"
+                className="mt-1.5 min-h-44 resize-y px-2.5 py-2 text-base leading-6 text-foreground"
                 value={draft.text}
                 onChange={(event) =>
                   setDraft((current) => ({ ...current, text: event.target.value }))
@@ -778,10 +785,10 @@ export function MiniAppPage() {
       </main>
 
       {view.kind === "list" && sendableMailboxes.length > 0 ? (
-        <div className="shrink-0 border-t border-border/60 bg-background/95 px-3 pt-2.5 pb-[calc(0.75rem+env(safe-area-inset-bottom))] backdrop-blur">
+        <div className="shrink-0 border-t border-border/60 bg-background/95 px-3 pt-2.5 pb-[calc(0.75rem+max(env(safe-area-inset-bottom),var(--tg-safe-area-inset-bottom,0px)))] backdrop-blur">
           <Button
             type="button"
-            className="h-11 w-full gap-1.5 text-[13px] font-medium shadow-sm"
+            className="h-11 w-full gap-1.5 text-sm font-medium shadow-sm"
             onClick={() => startCompose()}
           >
             <PenLine className="size-4" /> {uiText("写信")}
@@ -790,10 +797,10 @@ export function MiniAppPage() {
       ) : null}
 
       {view.kind === "compose" ? (
-        <div className="shrink-0 border-t border-border/60 bg-background/95 px-3 pt-2.5 pb-[calc(0.75rem+env(safe-area-inset-bottom))] backdrop-blur">
+        <div className="shrink-0 border-t border-border/60 bg-background/95 px-3 pt-2.5 pb-[calc(0.75rem+max(env(safe-area-inset-bottom),var(--tg-safe-area-inset-bottom,0px)))] backdrop-blur">
           <Button
             type="button"
-            className="h-11 w-full gap-1.5 text-[13px] font-medium shadow-sm"
+            className="h-11 w-full gap-1.5 text-sm font-medium shadow-sm"
             disabled={sending || !draft.to.trim() || !draftMailbox}
             onClick={() => void sendDraft()}
           >

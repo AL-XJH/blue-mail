@@ -17,7 +17,7 @@ export function AuthShell({
   children: ReactNode
 }) {
   return (
-    <div className="flex min-h-screen flex-col items-center justify-center bg-muted/20 px-4 py-10">
+    <div className="flex min-h-dvh flex-col items-center justify-start bg-muted/20 px-4 pt-6 pb-10 sm:justify-center sm:py-10">
       <div className="w-full max-w-[400px]">
         <div className="mb-6 flex flex-col items-center gap-3">
           <span
@@ -26,10 +26,12 @@ export function AuthShell({
           >
             <Mail className="h-5 w-5" strokeWidth={1.6} />
           </span>
-          <div className="text-xl font-semibold tracking-tight">{siteTitle}</div>
+          <div className="max-w-full break-words text-center text-xl font-semibold tracking-tight">
+            {siteTitle}
+          </div>
         </div>
         <div className="auth-card rounded-lg border border-border/80 bg-card p-6">
-          <h1 className="mb-5 flex items-center gap-2 text-sm font-medium text-foreground">
+          <h1 className="mb-5 flex items-center gap-2 text-base font-semibold text-foreground">
             {icon}
             {heading}
           </h1>

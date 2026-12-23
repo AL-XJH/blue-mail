@@ -60,7 +60,7 @@ export function LoginPage() {
         setTurnstileToken("")
         setTurnstileResetKey((key) => key + 1)
       }
-      toast({ title: uiText("登录失败"), description: errorMessage(e) })
+      toast({ title: uiText("登录失败"), description: errorMessage(e), variant: "destructive" })
     },
   })
   const linuxDoTwoFactorRequired = params.get("linuxdo") === "2fa"
@@ -74,7 +74,8 @@ export function LoginPage() {
         .fetchQuery({ queryKey: ["me"], queryFn: api.me, staleTime: 0 })
         .catch(() => undefined)
     },
-    onError: (e) => toast({ title: uiText("验证失败"), description: errorMessage(e) }),
+    onError: (e) =>
+      toast({ title: uiText("验证失败"), description: errorMessage(e), variant: "destructive" }),
   })
   React.useEffect(() => {
     const result = params.get("linuxdo")
@@ -96,6 +97,7 @@ export function LoginPage() {
     toast({
       title: uiText("Linux.do 登录失败"),
       description: uiText(message || "Linux.do 登录未完成"),
+      variant: "destructive",
     })
     setParams({}, { replace: true })
   }, [params, setParams, toast])
@@ -138,18 +140,18 @@ export function LoginPage() {
           const values = new FormData(e.currentTarget)
           if (challengeToken || linuxDoTwoFactorRequired) {
             if (!/^\d{6}$/.test(String(values.get("twoFactorCode") || "").trim())) {
-              toast({ title: uiText("请输入 6 位双因素验证码") })
+              toast({ title: uiText("请输入 6 位双因素验证码"), variant: "destructive" })
               return
             }
           } else if (
             !String(values.get("email") || "").trim() ||
             !String(values.get("password") || "")
           ) {
-            toast({ title: uiText("请输入邮箱和密码") })
+            toast({ title: uiText("请输入邮箱和密码"), variant: "destructive" })
             return
           } else if (!/^[^\s@]+@[^\s@]+$/.test(String(values.get("email") || "").trim())) {
             // noValidate 关掉了原生校验；格式明显不对时不发请求，省一次限流与 Turnstile token。
-            toast({ title: uiText("邮箱格式不正确") })
+            toast({ title: uiText("邮箱格式不正确"), variant: "destructive" })
             return
           }
           if (linuxDoTwoFactorRequired) {
@@ -157,7 +159,7 @@ export function LoginPage() {
             return
           }
           if (!challengeToken && turnstileRequired && !turnstileToken) {
-            toast({ title: uiText("请先完成人机验证") })
+            toast({ title: uiText("请先完成人机验证"), variant: "destructive" })
             return
           }
           if (submittingRef.current || login.isPending) return

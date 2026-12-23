@@ -403,7 +403,7 @@ function OverviewSection({
             {domains.map((domain) => (
               <DomainBadgeRow key={domain.id} domain={domain} />
             ))}
-            {!loading && domains.length === 0 && <Empty text={uiText("暂无域名")} />}
+            {domains.length === 0 && <Empty text={uiText("暂无域名")} />}
           </div>
           <div className="space-y-3 border-t border-border/70 pt-4 text-sm text-muted-foreground">
             <div className="text-xs font-medium text-muted-foreground">{uiText("运行提示")}</div>

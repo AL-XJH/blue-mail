@@ -4966,15 +4966,14 @@ export function MailPage() {
             <ResizablePanel
               panelRef={sidebarPanelRef}
               collapsible
-              collapsedSize="4%"
+              collapsedSize={56}
               defaultSize={getSidebarWidth()}
               minSize={SIDEBAR_MIN_WIDTH}
               maxSize={SIDEBAR_MAX_WIDTH}
               groupResizeBehavior="preserve-pixel-size"
-              onResize={({ asPercentage }) => {
-                setSidebarCollapsed(asPercentage <= 5)
-                const width = sidebarPanelRef.current?.getSize().inPixels
-                if (width) saveSidebarWidth(width)
+              onResize={({ inPixels }) => {
+                setSidebarCollapsed(inPixels <= 60)
+                if (inPixels > 60) saveSidebarWidth(inPixels)
               }}
             >
               {sidebarContent}

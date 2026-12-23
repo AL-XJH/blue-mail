@@ -1110,7 +1110,7 @@ export function ComposeDialog({
       }}
     >
       <DialogContent
-        className="flex h-dvh w-screen max-w-none overflow-hidden p-0 sm:h-auto sm:max-h-[92dvh] sm:w-[min(96vw,64rem)]"
+        className="flex h-dvh max-h-dvh w-screen max-w-none overflow-hidden p-0 sm:h-auto sm:max-h-[92dvh] sm:w-[min(96vw,64rem)]"
         aria-describedby={undefined}
         onInteractOutside={(event) => event.preventDefault()}
         onPointerDownOutside={(event) => event.preventDefault()}
@@ -1120,8 +1120,8 @@ export function ComposeDialog({
           className="flex min-h-0 min-w-0 flex-1 flex-col sm:max-h-[90dvh]"
           onSubmit={submit}
         >
-          <DialogHeader className="shrink-0 border-b border-border/70 px-4 py-3 text-left sm:px-6 sm:py-4">
-            <DialogTitle className="flex min-w-0 flex-col gap-1 pr-8 sm:flex-row sm:items-center sm:justify-between sm:gap-4 sm:pr-6">
+          <DialogHeader className="shrink-0 border-b border-border/70 pr-12 pl-4 py-3 text-left sm:pr-14 sm:pl-6 sm:py-4">
+            <DialogTitle className="flex min-w-0 flex-col gap-1 pr-0 sm:flex-row sm:items-center sm:justify-between sm:gap-4 sm:pr-0">
               <span>{draftId ? uiText("编辑草稿") : uiText("写信")}</span>
               <span
                 className={cn(
@@ -1202,7 +1202,8 @@ export function ComposeDialog({
                     aria-pressed={showCc}
                     className={cn(
                       "h-8 px-2 font-normal",
-                      showCc && "bg-foreground/15 text-foreground ring-1 ring-inset ring-border"
+                      showCc &&
+                        "bg-brand-soft text-brand ring-1 ring-inset ring-brand/30 hover:text-brand"
                     )}
                     onClick={() => setShowCc((value) => !value)}
                   >
@@ -1215,7 +1216,8 @@ export function ComposeDialog({
                     aria-pressed={showBcc}
                     className={cn(
                       "h-8 px-2 font-normal",
-                      showBcc && "bg-foreground/15 text-foreground ring-1 ring-inset ring-border"
+                      showBcc &&
+                        "bg-brand-soft text-brand ring-1 ring-inset ring-brand/30 hover:text-brand"
                     )}
                     onClick={() => setShowBcc((value) => !value)}
                   >
@@ -1278,7 +1280,7 @@ export function ComposeDialog({
                 />
               </ComposeField>
             )}
-            <ComposeField label={uiText("主　题")}>
+            <ComposeField label={uiText("主题")}>
               <Input
                 name="subject"
                 placeholder={uiText("输入主题")}
@@ -1803,7 +1805,7 @@ function MailBodyComposer({
               className={cn(
                 "h-8 shrink-0 gap-1.5 rounded-lg px-2 font-normal transition-colors",
                 emojiOpen
-                  ? "border border-brand/30 bg-brand-soft text-brand hover:bg-brand-soft/80"
+                  ? "border border-brand/30 bg-brand-soft text-brand hover:bg-brand-soft/80 hover:text-brand"
                   : "hover:bg-accent hover:shadow-[var(--control-shadow)]"
               )}
               onMouseDown={(event) => event.preventDefault()}
@@ -1872,7 +1874,7 @@ function MailBodyComposer({
                 className={cn(
                   "h-8 min-w-[112px] justify-between rounded-lg border px-2 font-normal transition-colors",
                   activeFont
-                    ? "border-brand/35 bg-brand-soft text-brand shadow-[var(--control-shadow)] hover:bg-brand-soft/80"
+                    ? "border-brand/30 bg-brand-soft text-brand shadow-[var(--control-shadow)] hover:bg-brand-soft/80 hover:text-brand"
                     : "border-transparent hover:border-border hover:bg-accent hover:shadow-[var(--control-shadow)]"
                 )}
                 onMouseDown={(event) => event.preventDefault()}
@@ -1906,7 +1908,7 @@ function MailBodyComposer({
                 className={cn(
                   "h-8 min-w-[84px] justify-between rounded-lg border px-2 font-normal transition-colors",
                   activeFontSize !== "3"
-                    ? "border-brand/35 bg-brand-soft text-brand shadow-[var(--control-shadow)] hover:bg-brand-soft/80"
+                    ? "border-brand/30 bg-brand-soft text-brand shadow-[var(--control-shadow)] hover:bg-brand-soft/80 hover:text-brand"
                     : "border-transparent hover:border-border hover:bg-accent hover:shadow-[var(--control-shadow)]"
                 )}
                 onMouseDown={(event) => event.preventDefault()}
@@ -1973,7 +1975,7 @@ function MailBodyComposer({
                 className={cn(
                   "h-8 w-8 rounded-lg border transition-colors",
                   activeColor
-                    ? "border-brand/35 bg-brand-soft text-brand shadow-[var(--control-shadow)] hover:bg-brand-soft/80"
+                    ? "border-brand/30 bg-brand-soft text-brand shadow-[var(--control-shadow)] hover:bg-brand-soft/80 hover:text-brand"
                     : "border-transparent text-muted-foreground hover:border-border hover:bg-accent hover:text-foreground hover:shadow-[var(--control-shadow)]"
                 )}
                 title={uiText("文字颜色")}
@@ -2021,7 +2023,7 @@ function MailBodyComposer({
                 className={cn(
                   "h-8 w-8 rounded-lg border transition-colors",
                   activeHighlight
-                    ? "border-brand/35 bg-brand-soft text-brand shadow-[var(--control-shadow)] hover:bg-brand-soft/80"
+                    ? "border-brand/30 bg-brand-soft text-brand shadow-[var(--control-shadow)] hover:bg-brand-soft/80 hover:text-brand"
                     : "border-transparent text-muted-foreground hover:border-border hover:bg-accent hover:text-foreground hover:shadow-[var(--control-shadow)]"
                 )}
                 title={uiText("高亮")}
@@ -2364,7 +2366,7 @@ function ScheduleDialog({
             placeholder={uiText("输入日程主题")}
             autoFocus
             aria-label={uiText("日程主题")}
-            className="h-11 text-lg"
+            className="text-sm"
           />
           <div className="grid gap-4">
             <ScheduleRow label={uiText("开始")}>
@@ -2373,7 +2375,6 @@ function ScheduleDialog({
                 type={allDay ? "date" : "datetime-local"}
                 value={allDay ? startValue.slice(0, 10) : startValue}
                 onChange={(event) => changeStart(event.currentTarget.value)}
-                className="h-11"
               />
               <CheckLabel
                 id="schedule-all-day"
@@ -2384,16 +2385,10 @@ function ScheduleDialog({
             </ScheduleRow>
             <ScheduleRow label={uiText("持续")}>
               {customDuration ? (
-                <Input
-                  name="customDuration"
-                  type="number"
-                  min={1}
-                  defaultValue="60"
-                  className="h-11"
-                />
+                <Input name="customDuration" type="number" min={1} defaultValue="60" />
               ) : (
                 <Select value={duration} onValueChange={setDuration}>
-                  <SelectTrigger className="h-11">
+                  <SelectTrigger>
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
@@ -2414,16 +2409,10 @@ function ScheduleDialog({
             </ScheduleRow>
             <ScheduleRow label={uiText("提醒")}>
               {customReminder ? (
-                <Input
-                  name="customReminder"
-                  type="number"
-                  min={0}
-                  defaultValue="15"
-                  className="h-11"
-                />
+                <Input name="customReminder" type="number" min={0} defaultValue="15" />
               ) : (
                 <Select value={reminder} onValueChange={setReminder}>
-                  <SelectTrigger className="h-11">
+                  <SelectTrigger>
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
@@ -2447,7 +2436,7 @@ function ScheduleDialog({
                 value={repeat}
                 onValueChange={(value) => setRepeat(value as ScheduleDraft["repeat"])}
               >
-                <SelectTrigger className="h-11">
+                <SelectTrigger>
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
@@ -2466,17 +2455,17 @@ function ScheduleDialog({
               />
             </ScheduleRow>
             <ScheduleRow label={uiText("位置")}>
-              <Input name="location" placeholder={uiText("请输入位置")} className="h-11" />
+              <Input name="location" placeholder={uiText("请输入位置")} />
             </ScheduleRow>
             <ScheduleRow label={uiText("描述")}>
-              <Input name="description" placeholder={uiText("输入描述")} className="h-11" />
+              <Input name="description" placeholder={uiText("输入描述")} />
             </ScheduleRow>
           </div>
           <DialogFooter>
-            <Button type="submit">{uiText("确定")}</Button>
             <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
               {uiText("取消")}
             </Button>
+            <Button type="submit">{uiText("确定")}</Button>
           </DialogFooter>
         </form>
       </DialogContent>
@@ -2545,8 +2534,8 @@ function ToolbarButton({
       className={cn(
         "h-8 w-8 shrink-0 rounded-lg border transition-colors",
         active
-          ? "border-brand/35 bg-brand-soft text-brand shadow-[var(--control-shadow)] hover:bg-brand-soft/80"
-          : "border-transparent text-muted-foreground hover:border-border hover:bg-accent hover:text-foreground hover:shadow-[var(--control-shadow)]"
+          ? "border-brand/30 bg-brand-soft text-brand shadow-[var(--control-shadow)] hover:bg-brand-soft/80 hover:text-brand"
+          : "border-transparent hover:border-border hover:bg-accent hover:text-foreground hover:shadow-[var(--control-shadow)]"
       )}
       title={uiText(label)}
       aria-label={uiText(label)}

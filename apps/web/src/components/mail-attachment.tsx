@@ -183,21 +183,9 @@ export function MailAttachment({
           {attachmentGlyph(filename, mime)}
         </span>
         <div className="min-w-0 flex-1">
-          {allowed && previewable && !tooLarge ? (
-            <Button
-              type="button"
-              variant="link"
-              className="block h-auto max-w-full truncate p-0 text-left font-medium"
-              title={filename}
-              onClick={() => setOpen(true)}
-            >
-              {filename}
-            </Button>
-          ) : (
-            <div className="truncate font-medium" title={filename}>
-              {filename}
-            </div>
-          )}
+          <div className="truncate font-medium" title={filename}>
+            {filename}
+          </div>
           <div className="text-xs tabular-nums text-muted-foreground">
             {sizeLabel}
             {" · "}

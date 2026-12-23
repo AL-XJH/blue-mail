@@ -75,6 +75,7 @@ function MessageOrganizeMenuItems({
   externalRoles,
   folderLabel,
   canManageBlocked,
+  showLeadingSeparator = false,
   onMoveToFolder,
   onAllowSender,
 }: {
@@ -83,6 +84,7 @@ function MessageOrganizeMenuItems({
   externalRoles: ReadonlySet<string>
   folderLabel: (folder: MailFolder) => string
   canManageBlocked: boolean
+  showLeadingSeparator?: boolean
   onMoveToFolder: (message: MailMessage, folderName: string) => void
   onAllowSender: (message: MailMessage) => void
 }) {
@@ -100,8 +102,8 @@ function MessageOrganizeMenuItems({
   })
   return (
     <>
-      {(canManageBlocked || movableFolders.length > 0) && (
-        <div role="separator" className="-mx-1 my-1 h-px bg-border" />
+      {showLeadingSeparator && (canManageBlocked || movableFolders.length > 0) && (
+        <div role="separator" className="-mx-1 my-1 h-px bg-border/60" />
       )}
       {canManageBlocked && (
         <DropdownMenuItem onSelect={() => onAllowSender(message)}>
@@ -282,6 +284,7 @@ export function CompactMessageDetail({
                         externalRoles={externalRoles}
                         folderLabel={folderLabel}
                         canManageBlocked={canManageBlocked}
+                        showLeadingSeparator
                         onMoveToFolder={onMoveToFolder}
                         onAllowSender={onAllowSender}
                       />
@@ -376,7 +379,12 @@ export function CompactMessageDetail({
                 {selected && canOrganize && (
                   <DropdownMenu>
                     <DropdownMenuTrigger asChild>
-                      <Button variant="outline" size="sm" aria-label={uiText("更多操作")}>
+                      <Button
+                        variant="outline"
+                        size="icon"
+                        className="h-8 w-8"
+                        aria-label={uiText("更多操作")}
+                      >
                         <Ellipsis className="h-4 w-4" />
                       </Button>
                     </DropdownMenuTrigger>
@@ -399,12 +407,6 @@ export function CompactMessageDetail({
                     {selected.isRead ? uiText("标为未读") : uiText("标为已读")}
                   </Button>
                 )}
-                {selected && canOrganize && (
-                  <Button variant="outline" size="sm" onClick={() => onStar(selected)}>
-                    <Star className={cn("h-4 w-4", selected.isStarred && "mail-star-active")} />
-                    {selected.isStarred ? uiText("取消星标") : uiText("添加星标")}
-                  </Button>
-                )}
               </>
             )}
             {selected && canOrganize && (
@@ -414,8 +416,8 @@ export function CompactMessageDetail({
               <Button
                 variant="outline"
                 size="sm"
-                className="border-destructive/30 text-destructive hover:border-destructive/50 hover:bg-destructive/10 hover:text-destructive"
                 onClick={() => onDelete(selected)}
+                className="border-destructive/30 text-destructive hover:bg-destructive/10 hover:text-destructive"
               >
                 <Trash2 className="h-4 w-4" />
                 {uiText("删除")}
@@ -826,30 +828,30 @@ export function MessageMetaPanel({
         </div>
         <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs leading-5">
           <div className="flex min-w-0 items-baseline gap-1.5">
-            <span className="shrink-0 text-muted-foreground/70">{uiText("收件人")}</span>
+            <span className="shrink-0 text-muted-foreground">{uiText("收件人")}</span>
             <AddressList values={to} empty={uiText("未填写收件人")} />
           </div>
           {cc.length > 0 && (
             <div className="flex min-w-0 items-baseline gap-1.5">
-              <span className="shrink-0 text-muted-foreground/70">{uiText("抄送")}</span>
+              <span className="shrink-0 text-muted-foreground">{uiText("抄送")}</span>
               <AddressList values={cc} />
             </div>
           )}
           {bcc.length > 0 && (
             <div className="flex min-w-0 items-baseline gap-1.5">
-              <span className="shrink-0 text-muted-foreground/70">{uiText("密送")}</span>
+              <span className="shrink-0 text-muted-foreground">{uiText("密送")}</span>
               <AddressList values={bcc} />
             </div>
           )}
           {showDeliveredTo && (
             <div className="flex min-w-0 items-baseline gap-1.5">
-              <span className="shrink-0 text-muted-foreground/70">{uiText("投递邮箱")}</span>
+              <span className="shrink-0 text-muted-foreground">{uiText("投递邮箱")}</span>
               <span className="break-all text-foreground/80">{deliveredTo}</span>
             </div>
           )}
           {showSentAt && (
             <div className="flex min-w-0 items-baseline gap-1.5">
-              <span className="shrink-0 text-muted-foreground/70">{uiText("发送时间")}</span>
+              <span className="shrink-0 text-muted-foreground">{uiText("发送时间")}</span>
               <span className="tabular-nums text-foreground/80">
                 {formatDateTime(message.sentAt)}
               </span>
@@ -857,7 +859,7 @@ export function MessageMetaPanel({
           )}
           {(labels.length > 0 || canManageLabels) && (
             <div className="flex flex-wrap items-center gap-1.5">
-              <span className="text-muted-foreground/70">{uiText("标签")}</span>
+              <span className="text-muted-foreground">{uiText("标签")}</span>
               {labels.map((label) => {
                 return (
                   <Badge

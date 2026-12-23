@@ -181,7 +181,7 @@ export function ToolbarTextButton({
       className={cn(
         "h-8 shrink-0 gap-1.5 rounded-lg px-2 font-normal transition-colors",
         active
-          ? "border border-brand/30 bg-brand-soft text-brand shadow-[var(--control-shadow)] hover:bg-brand-soft/80"
+          ? "border border-brand/30 bg-brand-soft text-brand shadow-[var(--control-shadow)] hover:bg-brand-soft/80 hover:text-brand"
           : "hover:bg-accent hover:text-foreground hover:shadow-[var(--control-shadow)]"
       )}
       title={uiText(label)}
