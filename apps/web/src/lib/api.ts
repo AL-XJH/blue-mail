@@ -1222,6 +1222,17 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ mailboxId, folder }),
     }),
+  clearFolder: (payload: {
+    folderId?: string
+    mailboxId: string
+    externalAccountId?: string
+    remoteFolder?: string
+  }) =>
+    request<{ ok: boolean; cleared: number; remaining: number }>("/api/mail/clear-folder", {
+      method: "POST",
+      timeoutMs: BULK_ACTION_TIMEOUT_MS,
+      body: JSON.stringify(payload),
+    }),
   star: (id: string, starred: boolean) =>
     request<{ ok: boolean }>(`/api/mail/messages/${id}/star`, {
       method: "POST",

@@ -1805,6 +1805,38 @@ export function MailPage() {
       },
     })
   }
+  const clearFolder = useMutation({
+    mutationFn: async (payload: Parameters<typeof api.clearFolder>[0]) => {
+      let total = 0
+      let remaining = 1
+      // 服务端每批最多 200 封（要删 maildir 文件和远端 IMAP），按 remaining 续调；
+      // 某轮一封都没清掉就停下，避免失败邮件把循环打满。
+      for (let attempt = 0; attempt < 200 && remaining > 0; attempt++) {
+        const result = await api.clearFolder(payload)
+        total += result.cleared
+        remaining = result.remaining
+        if (result.cleared === 0) break
+      }
+      return { count: total, remaining }
+    },
+    onSuccess: async ({ count, remaining }) => {
+      setCompactSelectedIds([])
+      if (selectedId) setSelectedId(null)
+      await refreshMailData()
+      toast({
+        title: remaining > 0 ? uiText("部分邮件未能清空") : uiText("已清空文件夹"),
+        description:
+          remaining > 0
+            ? uiMessage("已永久删除 {0} 封，剩余 {1} 封删除失败，请稍后重试", [count, remaining])
+            : uiMessage("已永久删除 {0} 封邮件，无法恢复", [count]),
+      })
+    },
+    onError: (error) =>
+      toast({
+        title: uiText("清空文件夹失败"),
+        description: errorMessage(error),
+      }),
+  })
   const markAllRead = useMutation({
     mutationFn: async (items: MailMessage[]) => {
       // 文件夹视图下点「全部已读」要真的把整个文件夹标掉，而不是只标当前页；
@@ -2445,6 +2477,63 @@ export function MailPage() {
     debouncedQuery.trim() !== "",
     mailFilter !== "all"
   )
+  // 当前是否处于可清空的回收站/垃圾邮件视图；搜索或星标/附件筛选下不提供整箱清空。
+  const clearableFolderTarget = (() => {
+    if (!canOrganizeCurrentView || !activeMailboxId || query.trim() !== "") return null
+    if (mailFilter !== "all") return null
+    if (mailView === "folder" && (isTrashFolder(folder) || isSpamFolder(folder))) {
+      const currentFolderItem = (folders.data?.items || []).find((item) => item.name === folder)
+      if (!currentFolderItem) return null
+      const isTrash = isTrashFolder(folder)
+      return {
+        isTrash,
+        label: isTrash ? uiText("清空已删除邮件") : uiText("清空垃圾邮件"),
+        title: isTrash ? uiText("清空已删除邮件？") : uiText("清空垃圾邮件？"),
+        payload: { folderId: currentFolderItem.id, mailboxId: activeMailboxId },
+      }
+    }
+    if (mailView === "external" && selectedExternalAccountId && selectedExternalFolderItem) {
+      const role = (selectedExternalFolderItem.role || "").trim().toLowerCase()
+      const lowerRemote = (externalFolder || "").trim().toLowerCase()
+      const isTrashView =
+        role === "trash" ||
+        (!role && isTrashFolder(currentBulkFolder)) ||
+        (!role && lowerRemote === "trash")
+      const isSpamView =
+        role === "spam" ||
+        role === "junk" ||
+        (!isTrashView &&
+          (isSpamFolder(currentBulkFolder) || ["spam", "junk", "junk email"].includes(lowerRemote)))
+      if (!isTrashView && !isSpamView) return null
+      return {
+        isTrash: isTrashView,
+        label: isTrashView ? uiText("清空已删除邮件") : uiText("清空垃圾邮件"),
+        title: isTrashView ? uiText("清空已删除邮件？") : uiText("清空垃圾邮件？"),
+        payload: {
+          mailboxId: activeMailboxId,
+          externalAccountId: selectedExternalAccountId,
+          remoteFolder: externalFolder,
+        },
+      }
+    }
+    return null
+  })()
+  function confirmClearCurrentFolder() {
+    const target = clearableFolderTarget
+    if (!target || clearFolder.isPending) return
+    setPendingConfirm({
+      title: target.title,
+      description: uiMessage(
+        "将永久删除“{0}”中的全部 {1} 封邮件（含不在当前页的邮件），无法恢复。",
+        [viewTitle, messageTotalCount ?? visibleMessages.length]
+      ),
+      confirmText: target.label,
+      onConfirm: () => {
+        setPendingConfirm(null)
+        clearFolder.mutate(target.payload)
+      },
+    })
+  }
   const visibleMessageIds = visibleMessages.map((message) => message.id)
   const selectedCountOnPage = compactSelectedIds.filter((id) =>
     visibleMessageIds.includes(id)
@@ -4226,6 +4315,9 @@ export function MailPage() {
       onAllowSender={allowSender}
       onMarkAllRead={confirmMarkAllRead}
       markAllReadPending={markAllRead.isPending}
+      onClearFolder={confirmClearCurrentFolder}
+      clearFolderLabel={clearableFolderTarget?.label}
+      clearFolderPending={clearFolder.isPending}
       markAllReadDisabled={
         !activeMailboxId ||
         markAllRead.isPending ||
@@ -4407,6 +4499,21 @@ export function MailPage() {
                     }
                   >
                     <MailCheck className="h-4 w-4" />
+                  </Button>
+                )}
+                {selectedCountOnPage === 0 && clearableFolderTarget && (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    className="h-8 flex-none gap-1 px-2 text-destructive hover:text-destructive"
+                    onClick={confirmClearCurrentFolder}
+                    disabled={clearFolder.isPending || (messageTotalCount ?? 0) === 0}
+                    title={clearableFolderTarget.label}
+                    aria-label={clearableFolderTarget.label}
+                  >
+                    <Trash2 className="h-4 w-4" />
+                    <span className="hidden text-xs xl:inline">{clearableFolderTarget.label}</span>
                   </Button>
                 )}
               </div>
@@ -4925,6 +5032,7 @@ export function MailPage() {
           del.isPending ||
           bulkPending ||
           clearSendQueue.isPending ||
+          clearFolder.isPending ||
           deleteFolder.isPending
         }
         onOpenChange={(open) => {
@@ -7166,6 +7274,9 @@ function CompactMailView({
   onAllowSender,
   onMarkAllRead,
   markAllReadPending,
+  onClearFolder,
+  clearFolderLabel,
+  clearFolderPending,
   markAllReadDisabled,
   markAllReadTitle,
   filterLabel,
@@ -7230,6 +7341,9 @@ function CompactMailView({
   onAllowSender: (message: MailMessage) => void
   onMarkAllRead: () => void
   markAllReadPending: boolean
+  onClearFolder: () => void
+  clearFolderLabel?: string
+  clearFolderPending: boolean
   markAllReadDisabled: boolean
   markAllReadTitle: string
   // 当前生效的筛选（已翻译）；紧凑布局没有筛选下拉，靠这个 chip 提示并可清除。
@@ -7364,6 +7478,20 @@ function CompactMailView({
                   title={markAllReadTitle}
                 >
                   <MailCheck className={cn("h-4 w-4", markAllReadPending && "animate-pulse")} />
+                </Button>
+              )}
+              {canOrganize && clearFolderLabel && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon"
+                  className="size-8 flex-none text-destructive hover:text-destructive"
+                  onClick={onClearFolder}
+                  disabled={clearFolderPending || total === 0}
+                  title={clearFolderLabel}
+                  aria-label={clearFolderLabel}
+                >
+                  <Trash2 className="h-4 w-4" />
                 </Button>
               )}
               <div className="text-sm text-muted-foreground">
