@@ -1616,6 +1616,51 @@ export function MailPage() {
       }),
     onSettled: () => setSendQueuePendingId(""),
   })
+  const clearSendQueue = useMutation({
+    mutationFn: () => api.clearSendQueue(),
+    onSuccess: async (result) => {
+      await qc.invalidateQueries({ queryKey: ["send-queue"] })
+      await qc.invalidateQueries({ queryKey: ["send-queue-audit"] })
+      if (result.canceled === 0) {
+        toast({
+          title: uiText("没有可取消的发送任务"),
+          description:
+            result.sending > 0
+              ? uiMessage("另有 {0} 条正在发送，无法取消", [result.sending])
+              : undefined,
+        })
+        return
+      }
+      toast({
+        title: uiText("已清空发送队列"),
+        description:
+          result.sending > 0
+            ? uiMessage("已取消 {0} 条，另有 {1} 条正在发送未取消", [
+                result.canceled,
+                result.sending,
+              ])
+            : uiMessage("已取消 {0} 条发送任务", [result.canceled]),
+      })
+    },
+    onError: (error) =>
+      toast({
+        title: uiText("清空发送队列失败"),
+        description: errorMessage(error),
+      }),
+  })
+  const confirmClearSendQueue = () => {
+    setPendingConfirm({
+      title: uiText("清空发送队列？"),
+      description: uiText(
+        "将取消当前邮箱所有排队中和发送失败的任务，并清除待发送内容；正在发送和已投递的记录不受影响。"
+      ),
+      confirmText: "清空发送队列",
+      onConfirm: () => {
+        setPendingConfirm(null)
+        clearSendQueue.mutate()
+      },
+    })
+  }
   const markAllRead = useMutation({
     mutationFn: async (items: MailMessage[]) => {
       // 文件夹视图下点「全部已读」要真的把整个文件夹标掉，而不是只标当前页；
@@ -3946,6 +3991,9 @@ export function MailPage() {
       onRetry={(item) => retrySendQueue.mutate(item)}
       onCancel={(item) => cancelSendQueue.mutate(item)}
       onAudit={(item) => setSendQueueAuditId(item.id)}
+      onClearQueue={confirmClearSendQueue}
+      clearing={clearSendQueue.isPending}
+      activeCount={sendQueueCount}
       canMutate={canSendSelectedMailbox}
     />
   ) : mailView === "sendQueue" ? (
@@ -4705,6 +4753,7 @@ export function MailPage() {
           deleteExternalAccount.isPending ||
           del.isPending ||
           bulkPending ||
+          clearSendQueue.isPending ||
           deleteFolder.isPending
         }
         onOpenChange={(open) => {
@@ -5287,12 +5336,16 @@ function SendQueueView({
   onRetry,
   onCancel,
   onAudit,
+  onClearQueue,
+  clearing,
+  activeCount,
   canMutate,
 }: {
   mobile: boolean
   dense: boolean
   items: SendQueueItem[]
   total: number
+  activeCount: number
   hasMore: boolean
   loadingMore: boolean
   onLoadMore: () => void
@@ -5312,6 +5365,8 @@ function SendQueueView({
   onRetry: (item: SendQueueItem) => void
   onCancel: (item: SendQueueItem) => void
   onAudit: (item: SendQueueItem) => void
+  onClearQueue: () => void
+  clearing: boolean
   canMutate: boolean
 }) {
   useUiLanguage()
@@ -5375,6 +5430,21 @@ function SendQueueView({
                 ))}
               </SelectContent>
             </Select>
+            {canMutate && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="h-9 gap-1.5 px-2 text-destructive hover:text-destructive sm:px-3"
+                disabled={clearing || activeCount === 0}
+                onClick={onClearQueue}
+                title={uiText("清空发送队列")}
+                aria-label={uiText("清空发送队列")}
+              >
+                <Trash2 className="h-4 w-4" />
+                {!mobile && <span>{uiText("清空发送队列")}</span>}
+              </Button>
+            )}
           </div>
         </div>
         {(!mobile || filtersOpen) && (

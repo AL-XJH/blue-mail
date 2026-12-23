@@ -2848,6 +2848,65 @@ func (a *App) handleCancelSendQueue(w http.ResponseWriter, r *http.Request) {
 	respondJSON(w, http.StatusOK, updated)
 }
 
+func (a *App) handleClearSendQueue(w http.ResponseWriter, r *http.Request) {
+	user := currentUser(r)
+	mb, err := a.mailboxForCurrentUser(r)
+	if err != nil {
+		respondError(w, http.StatusNotFound, "mailbox not found")
+		return
+	}
+	// 只清排队中和失败的任务；正在发送（worker 已持锁）和已投递的历史记录不碰。
+	rows, err := a.db.QueryContext(r.Context(), `SELECT sq.id,COALESCE(sq.sent_message_id,''),sq.source,sq.mail_from,sq.header_from,sq.recipients_json
+		FROM send_queue sq
+		WHERE sq.mailbox_id=? AND sq.status IN (?,?)
+		  AND EXISTS (SELECT 1 FROM mailboxes mb WHERE mb.id=sq.mailbox_id AND mb.user_id=?)`,
+		mb.ID, sendQueueStatusQueued, sendQueueStatusFailed, user.ID)
+	if err != nil {
+		respondError(w, http.StatusInternalServerError, "failed to load send queue")
+		return
+	}
+	items := []sendAuditInput{}
+	for rows.Next() {
+		item := sendAuditInput{UserID: user.ID, MailboxID: mb.ID}
+		var recipientsJSON string
+		if err := rows.Scan(&item.QueueID, &item.SentMessageID, &item.Source, &item.MailFrom, &item.HeaderFrom, &recipientsJSON); err != nil {
+			rows.Close()
+			respondError(w, http.StatusInternalServerError, "failed to scan send queue")
+			return
+		}
+		item.Recipients = jsonDecodeSlice(recipientsJSON)
+		items = append(items, item)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		respondError(w, http.StatusInternalServerError, "failed to load send queue")
+		return
+	}
+	rows.Close()
+	now := queueTimestamp(a.now().UTC())
+	canceled := 0
+	for _, item := range items {
+		res, err := a.db.ExecContext(r.Context(), `UPDATE send_queue SET status=?,last_error='',mime_base64='',lease_owner='',lease_token='',lease_until=NULL,updated_at=?
+			WHERE id=? AND mailbox_id=? AND status IN (?,?)
+			  AND EXISTS (SELECT 1 FROM mailboxes mb WHERE mb.id=send_queue.mailbox_id AND mb.user_id=?)`,
+			sendQueueStatusCanceled, now, item.QueueID, mb.ID, sendQueueStatusQueued, sendQueueStatusFailed, user.ID)
+		if err != nil {
+			respondError(w, http.StatusInternalServerError, "failed to clear send queue")
+			return
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			continue
+		}
+		canceled++
+		_ = a.deleteSendQueueDeliveredMarker(item.QueueID)
+		a.recordSendAudit(r.Context(), sendAuditCanceled, sendQueueStatusCanceled, item)
+	}
+	var sending int
+	_ = a.db.QueryRowContext(r.Context(), `SELECT COUNT(*) FROM send_queue sq JOIN mailboxes mb ON mb.id=sq.mailbox_id
+		WHERE sq.mailbox_id=? AND mb.user_id=? AND sq.status=?`, mb.ID, user.ID, sendQueueStatusSending).Scan(&sending)
+	respondJSON(w, http.StatusOK, map[string]any{"ok": true, "canceled": canceled, "sending": sending})
+}
+
 type sendQueueEntryScanner interface{ Scan(dest ...any) error }
 
 func scanSendQueueEntry(row sendQueueEntryScanner) (SendQueueEntry, error) {
