@@ -223,6 +223,7 @@ type PendingConfirm = {
   title: UiText
   description?: UiText
   confirmText: string
+  destructive?: boolean
   onConfirm: () => void
 }
 function showSystemNotification(title: string, options: NotificationOptions): Notification | null {
@@ -1839,6 +1840,7 @@ export function MailPage() {
   })
   const confirmClearSendQueue = () => {
     setPendingConfirm({
+      destructive: true,
       title: uiText("清空发送队列？"),
       description: uiText(
         "将取消当前邮箱所有排队中和发送失败的任务，并清除队列内的已发送/已取消历史记录；正在发送的任务不受影响。"
@@ -2524,7 +2526,7 @@ export function MailPage() {
       : mailView === "sendQueue"
         ? uiText("发送队列")
         : mailView === "scheduled"
-          ? uiText("待发送")
+          ? uiText("定时发送")
           : mailView === "starred"
             ? uiText("星标邮件")
             : mailView === "label"
@@ -2584,6 +2586,7 @@ export function MailPage() {
     const target = clearableFolderTarget
     if (!target || clearFolder.isPending) return
     setPendingConfirm({
+      destructive: true,
       title: target.title,
       description: uiMessage(
         "将永久删除“{0}”中的全部 {1} 封邮件（含不在当前页的邮件），无法恢复。",
@@ -2692,6 +2695,7 @@ export function MailPage() {
       // 回收站里批量删除是永久删除；其它文件夹只是移入回收站。
       const permanent = isTrashFolder(currentBulkFolder)
       setPendingConfirm({
+        destructive: true,
         title: permanent ? "彻底删除所选邮件？" : "删除所选邮件？",
         description: permanent
           ? uiMessage("将彻底删除当前选中的 {0} 封邮件，无法恢复。", [ids.length])
@@ -2750,6 +2754,7 @@ export function MailPage() {
     // 移入回收站。两者用同一句「将被删除」会让用户在不可恢复的操作前没有警觉。
     const permanent = isTrashFolder(message.folder)
     setPendingConfirm({
+      destructive: true,
       title: permanent ? "彻底删除这封邮件？" : "删除这封邮件？",
       description: permanent
         ? uiMessage("邮件“{0}”将从服务器永久删除，无法恢复。", [
@@ -3067,6 +3072,7 @@ export function MailPage() {
   }
   function confirmDeleteExternalAccount(account: ExternalImapAccount) {
     setPendingConfirm({
+      destructive: true,
       title: uiMessage("删除外部邮箱“{0}”？", [externalAccountLabel(account)]),
       description: uiText("会删除这个账号的本地同步邮件和映射；远端邮箱本身不会被删除。"),
       confirmText: "删除外部邮箱",
@@ -3148,6 +3154,7 @@ export function MailPage() {
   function confirmDeleteFolder(item: MailMenuItem) {
     if (item.type !== "folder" || !item.custom) return
     setPendingConfirm({
+      destructive: true,
       title: uiMessage("删除文件夹“{0}”？", [item.label]),
       description: uiText("文件夹内的邮件会移回收件箱，不会被删除。"),
       confirmText: "删除文件夹",
@@ -3158,6 +3165,7 @@ export function MailPage() {
     // 删除标签会从所有邮件上摘掉它，且没有撤销入口；以前排序模式里点一下垃圾桶
     // 就直接删了，误点只能逐封重新打标。与文件夹删除同一套确认弹窗。
     setPendingConfirm({
+      destructive: true,
       title: uiMessage("删除标签“{0}”？", [label.name]),
       description: uiText("标签会从所有邮件上移除，邮件本身不会被删除。"),
       confirmText: "删除标签",
@@ -4349,6 +4357,9 @@ export function MailPage() {
   ) : isMobile || displayMode === "compact" ? (
     <CompactMailView
       title={viewTitle}
+      hideTitle={isMobile}
+      searchQuery={query}
+      onSearchQueryChange={setQuery}
       currentFolder={currentBulkFolder}
       icon={
         mailView === "label" && selectedLabel ? (
@@ -4946,20 +4957,6 @@ export function MailPage() {
                     <PencilLine className="h-4 w-4" />
                   </Button>
                 )}
-                {mailView !== "sendQueue" && mailView !== "scheduled" && (
-                  <div className="group relative basis-full">
-                    <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground transition-colors duration-200 group-focus-within:text-brand/80" />
-                    <Input
-                      value={query}
-                      onChange={(e) => setQuery(e.target.value)}
-                      placeholder={
-                        mailView === "external" ? uiText("搜索远端邮件") : uiText("搜索邮件")
-                      }
-                      maxLength={MAX_SEARCH_QUERY_LENGTH}
-                      className="h-10 pl-9"
-                    />
-                  </div>
-                )}
               </header>
             )}
             <section className="flex min-h-0 flex-1 flex-col">{contentView}</section>
@@ -5101,7 +5098,7 @@ export function MailPage() {
         title={pendingConfirm?.title || ""}
         description={pendingConfirm?.description}
         confirmText={pendingConfirm?.confirmText || uiText("确认")}
-        destructive
+        destructive={!!pendingConfirm?.destructive}
         pending={
           deleteLabel.isPending ||
           deleteExternalAccount.isPending ||
@@ -5172,7 +5169,7 @@ function buildMailMenuItems(
   const scheduledItem: MailMenuItem = {
     type: "scheduled",
     key: "scheduled",
-    label: "稍后提醒",
+    label: "定时发送",
     icon: <Clock3 className="h-4 w-4" />,
     count: scheduledCount,
     order: 6000,
@@ -5602,11 +5599,25 @@ function ScheduledSendView({
             ))}
           </DropdownMenuContent>
         </DropdownMenu>
+        {mobile && (
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon"
+            className="size-9 flex-none text-muted-foreground"
+            onClick={onRefresh}
+            disabled={refreshing}
+            title={uiText("刷新定时发送")}
+            aria-label={uiText("刷新定时发送")}
+          >
+            <RefreshCcw className={cn("h-4 w-4", refreshing && "animate-spin")} />
+          </Button>
+        )}
       </div>
-      <div className="flex min-h-8 items-center justify-between gap-2">
+      <div className={cn("min-h-8 items-center justify-between gap-2", mobile ? "hidden" : "flex")}>
         <div className="flex min-w-0 flex-1 items-center gap-2">
           <h1 className="min-w-0 flex-1 truncate whitespace-nowrap text-lg font-semibold md:text-xl">
-            {uiText("待发送")}
+            {uiText("定时发送")}
           </h1>
           <Button
             variant="ghost"
@@ -5614,8 +5625,8 @@ function ScheduledSendView({
             className="size-8 flex-none text-muted-foreground"
             onClick={onRefresh}
             disabled={refreshing}
-            title={uiText("刷新待发送")}
-            aria-label={uiText("刷新待发送")}
+            title={uiText("刷新定时发送")}
+            aria-label={uiText("刷新定时发送")}
           >
             <RefreshCcw className={cn("h-4 w-4", refreshing && "animate-spin")} />
           </Button>
@@ -6105,8 +6116,22 @@ function SendQueueView({
             </DropdownMenuItem>
           </DropdownMenuContent>
         </DropdownMenu>
+        {mobile && (
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon"
+            className="size-9 flex-none text-muted-foreground"
+            onClick={onRefresh}
+            disabled={refreshing}
+            title={uiText("刷新发送队列")}
+            aria-label={uiText("刷新发送队列")}
+          >
+            <RefreshCcw className={cn("h-4 w-4", refreshing && "animate-spin")} />
+          </Button>
+        )}
       </div>
-      <div className="flex min-h-8 items-center justify-between gap-2">
+      <div className={cn("min-h-8 items-center justify-between gap-2", mobile ? "hidden" : "flex")}>
         <div className="flex min-w-0 flex-1 items-center gap-2">
           <h1 className="min-w-0 flex-1 truncate whitespace-nowrap text-lg font-semibold md:text-xl">
             {uiText("发送队列")}
@@ -7726,6 +7751,9 @@ function MailPagination({
 
 function CompactMailView({
   title,
+  hideTitle,
+  searchQuery,
+  onSearchQueryChange,
   icon,
   currentFolder,
   messages,
@@ -7795,6 +7823,9 @@ function CompactMailView({
   language,
 }: {
   title: string
+  hideTitle?: boolean
+  searchQuery: string
+  onSearchQueryChange: (value: string) => void
   icon?: React.ReactNode
   currentFolder: string
   messages: MailMessage[]
@@ -7919,11 +7950,37 @@ function CompactMailView({
               aria-label={uiText("选择当前页邮件")}
               checked={allSelected ? true : someSelected ? "indeterminate" : false}
               onCheckedChange={(value) => onSelectAll(value === true)}
+              className="flex-none"
             />
           )}
-          <div className="flex min-w-0 items-center gap-2 text-base font-semibold">
-            {icon}
-            <span className="truncate">{title}</span>
+          {!hideTitle && (
+            <div className="flex min-w-0 shrink-0 items-center gap-2 text-base font-semibold">
+              {icon}
+              <span className="truncate">{title}</span>
+            </div>
+          )}
+          <div className="group relative min-w-0 max-w-56 flex-1">
+            <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
+            <Input
+              value={searchQuery}
+              onChange={(event) => onSearchQueryChange(event.target.value)}
+              placeholder={uiText("搜索邮件...")}
+              aria-label={uiText("搜索邮件")}
+              maxLength={MAX_SEARCH_QUERY_LENGTH}
+              className="h-8 rounded-lg pl-8 pr-7 text-xs"
+            />
+            {searchQuery && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                onClick={() => onSearchQueryChange("")}
+                className="absolute right-1 top-1/2 size-5 -translate-y-1/2 text-muted-foreground hover:text-foreground"
+                aria-label={uiText("清除搜索")}
+              >
+                <X className="h-3 w-3" />
+              </Button>
+            )}
           </div>
         </div>
         <div className="flex shrink-0 items-center gap-2">

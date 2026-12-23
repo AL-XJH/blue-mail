@@ -247,7 +247,7 @@ export function CompactMessageRow({
             {(message.threadCount || 0) > 1 && (
               <Badge
                 variant="outline"
-                className="h-5 shrink-0 rounded-lg px-1.5 text-[11px] font-normal text-muted-foreground"
+                className="h-5 shrink-0 rounded-md px-1.5 text-[11px] font-normal text-muted-foreground"
                 title={uiText("会话邮件数")}
               >
                 {uiText("会话 {0} 封", [message.threadCount || 0])}
@@ -259,7 +259,7 @@ export function CompactMessageRow({
             {scheduled && (
               <Badge
                 variant="secondary"
-                className="h-5 shrink-0 rounded-lg px-1.5 text-[11px] font-normal"
+                className="h-5 shrink-0 rounded-md px-1.5 text-[11px] font-normal"
               >
                 {uiText("已定时")}
               </Badge>
@@ -270,7 +270,7 @@ export function CompactMessageRow({
             {hiddenLabelCount > 0 && (
               <Badge
                 variant="outline"
-                className="h-5 shrink-0 rounded-lg px-1.5 text-[11px] font-normal text-muted-foreground"
+                className="h-5 shrink-0 rounded-md px-1.5 text-[11px] font-normal text-muted-foreground"
               >
                 +{uiText("{0}", [hiddenLabelCount])}
               </Badge>
@@ -530,9 +530,12 @@ function MailLabelBadge({ label }: { label: MailLabel }) {
   useUiLanguage()
 
   return (
-    <Badge variant="outline" className="shrink-0 gap-1.5 rounded-lg font-normal">
+    <Badge
+      variant="outline"
+      className="h-5 shrink-0 gap-1 rounded-md px-1.5 text-[11px] font-normal"
+    >
       <span
-        className="h-2.5 w-2.5 shrink-0 rounded-[2px]"
+        className="h-2 w-2 shrink-0 rounded-[2px]"
         style={{ backgroundColor: labelDotColor(label) }}
       />
       {label.name}
