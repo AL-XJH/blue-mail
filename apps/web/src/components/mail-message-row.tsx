@@ -244,7 +244,6 @@ export function CompactMessageRow({
                 {message.mailboxAddress}
               </span>
             )}
-            <VerificationCodeChip code={verificationCode} />
             {(message.threadCount || 0) > 1 && (
               <Badge
                 variant="outline"
@@ -280,8 +279,9 @@ export function CompactMessageRow({
               <Paperclip className="h-3 w-3 shrink-0 text-muted-foreground" />
             )}
           </div>
-          <div className="mt-1 line-clamp-2 text-xs text-muted-foreground sm:hidden">
-            {message.snippet}
+          <div className="mt-1.5 flex min-h-5 items-center gap-2 text-xs text-muted-foreground sm:hidden">
+            <VerificationCodeChip code={verificationCode} />
+            {message.snippet && <span className="min-w-0 flex-1 truncate">{message.snippet}</span>}
           </div>
         </div>
       </div>
@@ -334,7 +334,7 @@ function VerificationCodeChip({ code }: { code: string }) {
       variant="ghost"
       data-copied={copied ? "true" : undefined}
       className={cn(
-        "verification-code-chip inline-flex h-[18px] shrink-0 cursor-pointer items-center gap-1.5 rounded-lg border px-1.5 py-0 text-xs font-normal leading-4 [&_svg]:size-3",
+        "verification-code-chip inline-flex h-5 w-[88px] sm:w-[124px] shrink-0 cursor-pointer items-center justify-center gap-1 rounded-md border px-1.5 py-0 font-mono text-xs font-normal leading-none [&_svg]:size-3",
         "transition-[background-color,border-color,color,box-shadow,transform] duration-150 ease-out-quart",
         "active:scale-[0.94]",
         copied
@@ -357,11 +357,18 @@ function VerificationCodeChip({ code }: { code: string }) {
         void copyToClipboard(code).then(finish)
       }}
     >
-      <span className={cn("hidden font-medium sm:inline", copied ? "" : "text-brand-strong/80")}>
+      <span
+        className={cn(
+          "hidden shrink-0 font-medium sm:inline-block sm:w-10 sm:text-left",
+          copied ? "" : "text-brand-strong/80"
+        )}
+      >
         {copied ? uiText("已复制") : uiText("验证码")}
       </span>
-      <code className="font-mono font-semibold">{code}</code>
-      {copied ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3 opacity-60" />}
+      <code className="shrink-0 font-mono font-semibold">{code}</code>
+      <span className="flex size-3 shrink-0 items-center justify-center">
+        {copied ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3 opacity-60" />}
+      </span>
     </Button>
   )
 }
