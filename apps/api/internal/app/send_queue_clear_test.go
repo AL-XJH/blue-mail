@@ -40,8 +40,12 @@ func TestClearSendQueueCancelsQueuedAndFailed(t *testing.T) {
 	queued1 := enqueue("queued-one")
 	queued2 := enqueue("queued-two")
 	failed := enqueue("failed-one")
+	delivered := enqueue("delivered-one")
 	sending := enqueue("sending-one")
 	if _, err := a.db.Exec(`UPDATE send_queue SET status=?,last_error='failed' WHERE id=?`, sendQueueStatusFailed, failed); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.db.Exec(`UPDATE send_queue SET status=? WHERE id=?`, sendQueueStatusDelivered, delivered); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := a.db.Exec(`UPDATE send_queue SET status=? WHERE id=?`, sendQueueStatusSending, sending); err != nil {
@@ -51,21 +55,22 @@ func TestClearSendQueueCancelsQueuedAndFailed(t *testing.T) {
 	var resp struct {
 		OK       bool `json:"ok"`
 		Canceled int  `json:"canceled"`
+		Cleared  int  `json:"cleared"`
 		Sending  int  `json:"sending"`
 	}
 	if code := client.do("POST", "/api/mail/send-queue/clear?mailboxId="+mb.ID, nil, &resp); code != http.StatusOK {
 		t.Fatalf("clear code=%d", code)
 	}
-	if !resp.OK || resp.Canceled != 3 || resp.Sending != 1 {
+	if !resp.OK || resp.Canceled != 3 || resp.Cleared != 4 || resp.Sending != 1 {
 		t.Fatalf("clear resp=%+v", resp)
 	}
-	for _, id := range []string{queued1, queued2, failed} {
-		var status, payload string
-		if err := a.db.QueryRow(`SELECT status,mime_base64 FROM send_queue WHERE id=?`, id).Scan(&status, &payload); err != nil {
+	for _, id := range []string{queued1, queued2, failed, delivered} {
+		var count int
+		if err := a.db.QueryRow(`SELECT COUNT(*) FROM send_queue WHERE id=?`, id).Scan(&count); err != nil {
 			t.Fatal(err)
 		}
-		if status != sendQueueStatusCanceled || payload != "" {
-			t.Fatalf("id=%s status=%q payload_len=%d, want canceled/empty", id, status, len(payload))
+		if count != 0 {
+			t.Fatalf("id=%s still present after clear", id)
 		}
 	}
 	var sendingStatus string

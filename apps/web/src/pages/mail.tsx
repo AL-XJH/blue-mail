@@ -1621,12 +1621,12 @@ export function MailPage() {
     onSuccess: async (result) => {
       await qc.invalidateQueries({ queryKey: ["send-queue"] })
       await qc.invalidateQueries({ queryKey: ["send-queue-audit"] })
-      if (result.canceled === 0) {
+      if (result.cleared === 0) {
         toast({
-          title: uiText("没有可取消的发送任务"),
+          title: uiText("没有可清理的发送任务"),
           description:
             result.sending > 0
-              ? uiMessage("另有 {0} 条正在发送，无法取消", [result.sending])
+              ? uiMessage("另有 {0} 条正在发送，无法清空", [result.sending])
               : undefined,
         })
         return
@@ -1634,12 +1634,12 @@ export function MailPage() {
       toast({
         title: uiText("已清空发送队列"),
         description:
-          result.sending > 0
-            ? uiMessage("已取消 {0} 条，另有 {1} 条正在发送未取消", [
+          result.canceled > 0
+            ? uiMessage("已取消 {0} 条待发送任务，共清理 {1} 条记录", [
                 result.canceled,
-                result.sending,
+                result.cleared,
               ])
-            : uiMessage("已取消 {0} 条发送任务", [result.canceled]),
+            : uiMessage("已清理 {0} 条已完成的发送记录", [result.cleared]),
       })
     },
     onError: (error) =>
@@ -1652,7 +1652,7 @@ export function MailPage() {
     setPendingConfirm({
       title: uiText("清空发送队列？"),
       description: uiText(
-        "将取消当前邮箱所有排队中和发送失败的任务，并清除待发送内容；正在发送和已投递的记录不受影响。"
+        "将取消当前邮箱所有排队中和发送失败的任务，并清除队列内的已发送/已取消历史记录；正在发送的任务不受影响。"
       ),
       confirmText: "清空发送队列",
       onConfirm: () => {
@@ -5436,7 +5436,7 @@ function SendQueueView({
                 variant="outline"
                 size="sm"
                 className="h-9 gap-1.5 px-2 text-destructive hover:text-destructive sm:px-3"
-                disabled={clearing || activeCount === 0}
+                disabled={clearing || (activeCount === 0 && total === 0)}
                 onClick={onClearQueue}
                 title={uiText("清空发送队列")}
                 aria-label={uiText("清空发送队列")}

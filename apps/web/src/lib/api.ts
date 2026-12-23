@@ -1187,9 +1187,10 @@ export const api = {
   cancelSendQueue: (id: string) =>
     request<SendQueueItem>(`/api/mail/send-queue/${id}`, { method: "DELETE" }),
   clearSendQueue: () =>
-    request<{ ok: boolean; canceled: number; sending: number }>("/api/mail/send-queue/clear", {
-      method: "POST",
-    }),
+    request<{ ok: boolean; canceled: number; cleared: number; sending: number }>(
+      "/api/mail/send-queue/clear",
+      { method: "POST" }
+    ),
   saveDraft: (payload: DraftPayload, id?: string) =>
     request<MailMessage>(id ? `/api/mail/drafts/${id}` : "/api/mail/drafts", {
       method: "POST",

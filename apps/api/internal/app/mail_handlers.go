@@ -2898,13 +2898,23 @@ func (a *App) handleClearSendQueue(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		canceled++
-		_ = a.deleteSendQueueDeliveredMarker(item.QueueID)
 		a.recordSendAudit(r.Context(), sendAuditCanceled, sendQueueStatusCanceled, item)
 	}
+	// 历史记录（已投递/已取消，以及刚取消的失败项）一起移除，否则队列页仍留着
+	// 一堆已完成的条目，用户点「清空」看起来没反应。审计表保留完整事件。
+	delRes, err := a.db.ExecContext(r.Context(), `DELETE FROM send_queue
+		WHERE mailbox_id=? AND status IN (?,?)
+		  AND EXISTS (SELECT 1 FROM mailboxes mb WHERE mb.id=send_queue.mailbox_id AND mb.user_id=?)`,
+		mb.ID, sendQueueStatusDelivered, sendQueueStatusCanceled, user.ID)
+	if err != nil {
+		respondError(w, http.StatusInternalServerError, "failed to clear send queue history")
+		return
+	}
+	cleared, _ := delRes.RowsAffected()
 	var sending int
 	_ = a.db.QueryRowContext(r.Context(), `SELECT COUNT(*) FROM send_queue sq JOIN mailboxes mb ON mb.id=sq.mailbox_id
 		WHERE sq.mailbox_id=? AND mb.user_id=? AND sq.status=?`, mb.ID, user.ID, sendQueueStatusSending).Scan(&sending)
-	respondJSON(w, http.StatusOK, map[string]any{"ok": true, "canceled": canceled, "sending": sending})
+	respondJSON(w, http.StatusOK, map[string]any{"ok": true, "canceled": canceled, "cleared": cleared, "sending": sending})
 }
 
 type sendQueueEntryScanner interface{ Scan(dest ...any) error }
