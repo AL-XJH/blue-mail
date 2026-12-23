@@ -4399,6 +4399,8 @@ export function MailPage() {
       onAllowSender={allowSender}
       onMarkAllRead={confirmMarkAllRead}
       markAllReadPending={markAllRead.isPending}
+      onRefresh={() => void refreshMail()}
+      refreshing={refreshing || autoRefreshing}
       onClearFolder={confirmClearCurrentFolder}
       clearFolderLabel={clearableFolderTarget?.label}
       clearFolderPending={clearFolder.isPending}
@@ -4917,21 +4919,7 @@ export function MailPage() {
                     <div className="h-svh">{sidebarContent}</div>
                   </SheetContent>
                 </Sheet>
-                {mailView !== "sendQueue" && mailView !== "scheduled" && (
-                  <Button
-                    size="icon"
-                    variant="ghost"
-                    onClick={refreshMail}
-                    disabled={refreshing || autoRefreshing}
-                    className={cn(
-                      "transition-all",
-                      (refreshing || autoRefreshing) && "bg-brand-soft text-brand"
-                    )}
-                    title={autoRefreshing ? uiText("自动刷新中") : uiText("刷新邮件")}
-                  >
-                    <RefreshCcw className={cn("h-4 w-4", mailRefreshSpin && "animate-spin")} />
-                  </Button>
-                )}
+
                 <div className="min-w-0 flex-1 truncate text-lg font-semibold">
                   {mailView === "label" && selectedLabel ? (
                     <Badge variant="outline" className="gap-1.5 rounded-lg font-normal">
@@ -7769,6 +7757,8 @@ function CompactMailView({
   onAllowSender,
   onMarkAllRead,
   markAllReadPending,
+  onRefresh,
+  refreshing,
   onClearFolder,
   clearFolderLabel,
   clearFolderPending,
@@ -7836,6 +7826,8 @@ function CompactMailView({
   onAllowSender: (message: MailMessage) => void
   onMarkAllRead: () => void
   markAllReadPending: boolean
+  onRefresh: () => void
+  refreshing: boolean
   onClearFolder: () => void
   clearFolderLabel?: string
   clearFolderPending: boolean
@@ -7962,6 +7954,18 @@ function CompactMailView({
             </>
           ) : (
             <>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                className="size-8 flex-none text-muted-foreground"
+                onClick={onRefresh}
+                disabled={refreshing}
+                title={uiText("刷新邮件")}
+                aria-label={uiText("刷新邮件")}
+              >
+                <RefreshCcw className={cn("h-4 w-4", refreshing && "animate-spin")} />
+              </Button>
               {canOrganize && (
                 <Button
                   variant="ghost"
