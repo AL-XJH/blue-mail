@@ -1323,13 +1323,27 @@ func (a *App) handleRemoveMessageLabel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	labelID := strings.TrimSpace(chi.URLParam(r, "labelID"))
-	if !a.labelBelongsToMailbox(r.Context(), labelID, msg.MailboxID) {
-		respondError(w, http.StatusNotFound, "label not found")
-		return
-	}
-	if _, err := a.db.ExecContext(r.Context(), `DELETE FROM message_labels WHERE message_id=? AND label_id=?`, msg.ID, labelID); err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to remove label")
-		return
+	if strings.HasPrefix(labelID, "all:") {
+		// 「全部邮件」聚合标签列表里的 ID 是合成 ID「all:标签名」，按标签名删除
+		// 这封邮件在自己所属邮箱下的真实标签关联。
+		labelName := strings.TrimSpace(strings.TrimPrefix(labelID, "all:"))
+		if labelName == "" {
+			badRequest(w, errors.New("label name is required"))
+			return
+		}
+		if _, err := a.db.ExecContext(r.Context(), `DELETE FROM message_labels WHERE message_id=? AND label_id IN (SELECT id FROM mail_labels WHERE mailbox_id=? AND lower(name)=lower(?))`, msg.ID, msg.MailboxID, labelName); err != nil {
+			respondError(w, http.StatusInternalServerError, "failed to remove label")
+			return
+		}
+	} else {
+		if !a.labelBelongsToMailbox(r.Context(), labelID, msg.MailboxID) {
+			respondError(w, http.StatusNotFound, "label not found")
+			return
+		}
+		if _, err := a.db.ExecContext(r.Context(), `DELETE FROM message_labels WHERE message_id=? AND label_id=?`, msg.ID, labelID); err != nil {
+			respondError(w, http.StatusInternalServerError, "failed to remove label")
+			return
+		}
 	}
 	labels, err := a.labelsForMessage(r.Context(), msg.ID)
 	if err != nil {

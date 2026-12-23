@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"testing"
 )
 
@@ -91,5 +92,43 @@ func TestClearMailFolderDeletesTrashAndSpamPermanently(t *testing.T) {
 	_ = a.db.QueryRow(`SELECT COUNT(*) FROM messages WHERE id=?`, inbox1).Scan(&keep)
 	if keep != 1 {
 		t.Fatalf("inbox message affected: %d", keep)
+	}
+}
+
+func TestRemoveMessageLabelAcceptsAggregateAllPrefix(t *testing.T) {
+	a := newTestApp(t)
+	ts := httptest.NewServer(a.Router())
+	defer ts.Close()
+	client := &testClient{t: t, server: ts}
+	if code := client.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
+		t.Fatalf("login code=%d", code)
+	}
+	_, mb := defaultAdminUserAndMailbox(t, a)
+	ctx := context.Background()
+	folderID, err := a.ensureFolder(ctx, mb.ID, "Inbox")
+	if err != nil {
+		t.Fatal(err)
+	}
+	msgID, err := a.insertMessage(ctx, storedMessage{
+		MailboxID: mb.ID, FolderID: folderID, MessageID: "<lbl@example.test>",
+		Subject: "lbl", From: "a@b.test", To: []string{mb.Address}, SentAt: a.now(), ReceivedAt: a.now(),
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 打标签
+	var addResp map[string]any
+	if code := client.do("POST", "/api/mail/messages/"+msgID+"/labels", map[string]string{"name": "工作"}, &addResp); code != http.StatusOK {
+		t.Fatalf("add label code=%d", code)
+	}
+	// 用聚合视图合成 ID all:工作 移除
+	var rmResp struct {
+		Labels []MailLabel `json:"labels"`
+	}
+	if code := client.do("DELETE", "/api/mail/messages/"+msgID+"/labels/all:"+url.PathEscape("工作"), nil, &rmResp); code != http.StatusOK {
+		t.Fatalf("remove all: code=%d", code)
+	}
+	if len(rmResp.Labels) != 0 {
+		t.Fatalf("expected 0 labels, got %+v", rmResp.Labels)
 	}
 }

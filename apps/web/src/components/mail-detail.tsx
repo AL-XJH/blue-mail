@@ -902,7 +902,11 @@ export function MessageMetaPanel({
                       <DropdownMenuItem disabled>{uiText("请先在侧栏新建标签")}</DropdownMenuItem>
                     )}
                     {availableLabels.map((label) => {
-                      const active = labels.some((l) => l.id === label.id)
+                      const active = labels.some(
+                        (l) =>
+                          l.id === label.id ||
+                          l.name.trim().toLowerCase() === label.name.trim().toLowerCase()
+                      )
                       return (
                         <DropdownMenuCheckboxItem
                           key={label.id}

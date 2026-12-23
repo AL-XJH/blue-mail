@@ -1247,10 +1247,13 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
-  removeLabel: (id: string, labelID: string) =>
-    request<{ labels: MailLabel[] }>(`/api/mail/messages/${id}/labels/${labelID}`, {
-      method: "DELETE",
-    }),
+  removeLabel: (id: string, labelID: string, labelName?: string) =>
+    request<{ labels: MailLabel[] }>(
+      `/api/mail/messages/${id}/labels/${encodeURIComponent(labelName ? `all:${labelName}` : labelID)}`,
+      {
+        method: "DELETE",
+      }
+    ),
   move: (id: string, folder: string, externalAccountId?: string) =>
     request<{ ok: boolean }>(`/api/mail/messages/${id}/move`, {
       method: "POST",

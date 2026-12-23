@@ -4621,6 +4621,7 @@ function RuleDialog({
     .filter((item) => item.field && item.operator && item.value)
   const validActions = actions
     .map((item) => normalizeDraftAction(item, availableLabels))
+    .map((item) => (item.type === "label" && mailboxId === "all" ? { ...item, labelId: "" } : item))
     .filter((item) => item.type !== "label" || item.value || item.labelId)
     .filter((item) => item.type !== "move" || item.value)
     .filter((item) => item.type !== "forward" || isForwardEmail(item.value))

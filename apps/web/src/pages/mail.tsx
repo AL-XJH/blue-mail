@@ -1404,7 +1404,11 @@ export function MailPage() {
       ])
       const snapshot = snapshotMessageFields(id, ["labels"])
       patchCachedMessage(id, (message) =>
-        (message.labels || []).some((item) => item.id === label.id)
+        (message.labels || []).some(
+          (item) =>
+            item.id === label.id ||
+            item.name.trim().toLowerCase() === label.name.trim().toLowerCase()
+        )
           ? message
           : { ...message, labels: [...(message.labels || []), label] }
       )
@@ -1422,17 +1426,21 @@ export function MailPage() {
     },
   })
   const removeLabel = useMutation({
-    mutationFn: ({ id, labelId }: { id: string; labelId: string }) => api.removeLabel(id, labelId),
-    onMutate: async ({ id, labelId }) => {
+    mutationFn: ({ id, labelId, labelName }: { id: string; labelId: string; labelName?: string }) =>
+      api.removeLabel(id, labelId, labelName),
+    onMutate: async ({ id, labelId, labelName }) => {
       await Promise.all([
         qc.cancelQueries({ queryKey: ["messages"] }),
         qc.cancelQueries({ queryKey: ["external-messages"] }),
         qc.cancelQueries({ queryKey: ["message"] }),
       ])
       const snapshot = snapshotMessageFields(id, ["labels"])
+      const lowerName = (labelName || "").trim().toLowerCase()
       patchCachedMessage(id, (message) => ({
         ...message,
-        labels: (message.labels || []).filter((item) => item.id !== labelId),
+        labels: (message.labels || []).filter((item) =>
+          lowerName ? item.name.trim().toLowerCase() !== lowerName : item.id !== labelId
+        ),
       }))
       return snapshot
     },
@@ -4909,19 +4917,21 @@ export function MailPage() {
                     <div className="h-svh">{sidebarContent}</div>
                   </SheetContent>
                 </Sheet>
-                <Button
-                  size="icon"
-                  variant="ghost"
-                  onClick={refreshMail}
-                  disabled={refreshing || autoRefreshing}
-                  className={cn(
-                    "transition-all",
-                    (refreshing || autoRefreshing) && "bg-brand-soft text-brand"
-                  )}
-                  title={autoRefreshing ? uiText("自动刷新中") : uiText("刷新邮件")}
-                >
-                  <RefreshCcw className={cn("h-4 w-4", mailRefreshSpin && "animate-spin")} />
-                </Button>
+                {mailView !== "sendQueue" && mailView !== "scheduled" && (
+                  <Button
+                    size="icon"
+                    variant="ghost"
+                    onClick={refreshMail}
+                    disabled={refreshing || autoRefreshing}
+                    className={cn(
+                      "transition-all",
+                      (refreshing || autoRefreshing) && "bg-brand-soft text-brand"
+                    )}
+                    title={autoRefreshing ? uiText("自动刷新中") : uiText("刷新邮件")}
+                  >
+                    <RefreshCcw className={cn("h-4 w-4", mailRefreshSpin && "animate-spin")} />
+                  </Button>
+                )}
                 <div className="min-w-0 flex-1 truncate text-lg font-semibold">
                   {mailView === "label" && selectedLabel ? (
                     <Badge variant="outline" className="gap-1.5 rounded-lg font-normal">
@@ -5052,8 +5062,13 @@ export function MailPage() {
           moveMessageToFolder(message, folderName)
         }}
         onToggleLabel={(message, label) => {
-          const active = (message.labels || []).some((item) => item.id === label.id)
-          if (active) removeLabel.mutate({ id: message.id, labelId: label.id })
+          const active = (message.labels || []).some(
+            (item) =>
+              item.id === label.id ||
+              item.name.trim().toLowerCase() === label.name.trim().toLowerCase()
+          )
+          if (active)
+            removeLabel.mutate({ id: message.id, labelId: label.id, labelName: label.name })
           else addLabel.mutate({ id: message.id, label })
         }}
         onAllowSender={allowSender}
@@ -7358,7 +7373,11 @@ function MessageContextMenu({
             </div>
             <div className="max-h-44 overflow-y-auto">
               {labels.map((label) => {
-                const active = (message.labels || []).some((item) => item.id === label.id)
+                const active = (message.labels || []).some(
+                  (item) =>
+                    item.id === label.id ||
+                    item.name.trim().toLowerCase() === label.name.trim().toLowerCase()
+                )
                 const colors = { backgroundColor: labelDotColor(label) }
                 return (
                   <Button
