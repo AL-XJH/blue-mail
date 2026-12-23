@@ -2610,6 +2610,11 @@ func (a *App) handleSendQueue(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	limit := 30
+	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
+		if n, convErr := strconv.Atoi(raw); convErr == nil && n >= 1 && n <= 100 {
+			limit = n
+		}
+	}
 	args := []any{user.ID, mb.ID}
 	where := `mb.user_id=? AND sq.mailbox_id=?`
 	if status != "" {
@@ -2645,6 +2650,11 @@ func (a *App) handleSendQueue(w http.ResponseWriter, r *http.Request) {
 		}
 		where += ` AND sq.created_at<=?`
 		args = append(args, t.UTC().Format(time.RFC3339Nano))
+	}
+	if q := strings.TrimSpace(r.URL.Query().Get("q")); q != "" {
+		like := "%" + escapeLike(q) + "%"
+		where += ` AND (COALESCE(m.subject,'') LIKE ? ESCAPE '\' OR sq.recipients_json LIKE ? ESCAPE '\' OR COALESCE(sq.message_id,'') LIKE ? ESCAPE '\')`
+		args = append(args, like, like, like)
 	}
 	// 计数只带筛选条件：游标与 limit 一旦进总数，「已加载 / 总数」就永远是 30 / 30。
 	filterWhere, filterArgs := where, args

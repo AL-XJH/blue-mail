@@ -1160,6 +1160,8 @@ export const api = {
       recipient?: string
       from?: string
       to?: string
+      q?: string
+      limit?: number
     } = {},
     options: { signal?: AbortSignal } = {}
   ) => {
@@ -1171,6 +1173,8 @@ export const api = {
     if (params.recipient) query.set("recipient", params.recipient)
     if (params.from) query.set("from", params.from)
     if (params.to) query.set("to", params.to)
+    if (params.q) query.set("q", params.q)
+    if (params.limit) query.set("limit", String(params.limit))
     const suffix = query.toString()
     return request<ListResponse<SendQueueItem> & { activeCount?: number; total?: number }>(
       `/api/mail/send-queue${suffix ? `?${suffix}` : ""}`,
