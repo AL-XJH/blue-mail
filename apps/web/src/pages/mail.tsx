@@ -6786,7 +6786,8 @@ function SidebarContextMenu({
 
   if (!state) return null
   const item = state.item
-  const itemClass = "h-auto w-full justify-start rounded px-2 py-1.5 text-left font-normal"
+  const itemClass =
+    "h-8 w-full justify-start rounded-md px-2 py-1.5 text-left text-sm font-normal focus-visible:ring-0"
   const entries = sidebarMenuEntries(item, {
     canOrganize,
     pending,
@@ -6919,7 +6920,8 @@ function LabelContextMenu({
   const position = useContextMenuPosition(Boolean(state), state?.x ?? 0, state?.y ?? 0, menuRef)
 
   if (!state) return null
-  const itemClass = "h-auto w-full justify-start rounded px-2 py-1.5 text-left font-normal"
+  const itemClass =
+    "h-8 w-full justify-start rounded-md px-2 py-1.5 text-left text-sm font-normal focus-visible:ring-0"
   return (
     <div
       ref={menuRef}
@@ -7123,7 +7125,8 @@ function ExternalAccountContextMenu({
   const position = useContextMenuPosition(Boolean(state), state?.x ?? 0, state?.y ?? 0, menuRef)
 
   if (!state) return null
-  const itemClass = "h-auto w-full justify-start rounded px-2 py-1.5 text-left font-normal"
+  const itemClass =
+    "h-8 w-full justify-start rounded-md px-2 py-1.5 text-left text-sm font-normal focus-visible:ring-0"
   return (
     <div
       ref={menuRef}
@@ -7242,7 +7245,8 @@ function MessageContextMenu({
   const draft = message.folder === "Drafts"
   const external = Boolean(message.externalAccountId)
   // 外部导入件的整理动作由后端按镜像角色解析；「移动到」会按实际角色过滤目标。
-  const itemClass = "h-auto w-full justify-start rounded-lg px-3 py-2 text-left font-normal"
+  const itemClass =
+    "h-8 w-full justify-start rounded-md px-2 py-1.5 text-left text-sm font-normal focus-visible:ring-0"
 
   function item(
     label: string,
@@ -7256,7 +7260,10 @@ function MessageContextMenu({
         variant="ghost"
         role="menuitem"
         tabIndex={-1}
-        className={cn(itemClass, destructive && "text-destructive hover:text-destructive")}
+        className={cn(
+          itemClass,
+          destructive && "text-destructive hover:bg-destructive/10 hover:text-destructive"
+        )}
         onClick={() => onAction(action, message)}
       >
         {icon}
@@ -7309,7 +7316,7 @@ function MessageContextMenu({
       )}
       {!draft && canOrganize && (
         <>
-          <div role="separator" className="-mx-1 my-1 h-px bg-border/60" />
+          <div role="separator" className="my-1 h-px bg-border/60" />
           {item(
             message.isRead ? uiText("标为未读") : uiText("标为已读"),
             <MailCheck className="h-4 w-4" />,
@@ -7340,7 +7347,7 @@ function MessageContextMenu({
       )}
       {!draft && canOrganize && movableFolders.length > 0 && (
         <>
-          <div role="separator" className="-mx-1 my-1 h-px bg-border/60" />
+          <div role="separator" className="my-1 h-px bg-border/60" />
           <div role="group" aria-label={uiText("移动到")}>
             <div
               aria-hidden="true"
@@ -7376,7 +7383,7 @@ function MessageContextMenu({
       )}
       {canManageLabels && labels.length > 0 && (
         <>
-          <div role="separator" className="-mx-1 my-1 h-px bg-border/60" />
+          <div role="separator" className="my-1 h-px bg-border/60" />
           <div role="group" aria-label={uiText("标签")}>
             <div
               aria-hidden="true"
@@ -7422,7 +7429,7 @@ function MessageContextMenu({
       )}
       {canOrganize && (
         <>
-          <div role="separator" className="-mx-1 my-1 h-px bg-border/60" />
+          <div role="separator" className="my-1 h-px bg-border/60" />
           {item(uiText("删除"), <Trash2 className="h-4 w-4" />, "delete", true)}
         </>
       )}

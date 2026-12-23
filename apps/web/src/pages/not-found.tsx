@@ -7,7 +7,7 @@ export function NotFoundPage() {
   useUiLanguage()
 
   return (
-    <div className="grid min-h-screen place-items-center bg-muted/20 px-4">
+    <div className="grid min-h-dvh place-items-center bg-muted/20 px-4">
       <div className="w-full max-w-sm text-center">
         <div className="mb-6 flex justify-center">
           <div className="flex size-16 items-center justify-center rounded-xl border border-border/70 bg-muted/80">
@@ -16,7 +16,7 @@ export function NotFoundPage() {
         </div>
         <h1 className="mb-2 text-6xl font-semibold tracking-tight tabular-nums">404</h1>
         <p className="mb-8 text-lg text-muted-foreground">{uiText("页面不存在")}</p>
-        <div className="flex justify-center gap-3">
+        <div className="flex flex-wrap justify-center gap-3">
           <Button asChild>
             <Link to="/">
               <Home className="h-4 w-4" />

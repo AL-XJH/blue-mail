@@ -10,13 +10,10 @@ const badgeVariants = cva(
       variant: {
         default: "border-brand/25 bg-brand-soft text-brand-strong",
         secondary: "border-border/70 bg-muted/60 text-muted-foreground",
-        destructive:
-          "border-red-200 bg-red-50 text-red-700 dark:border-red-900 dark:bg-red-950/50 dark:text-red-300",
+        destructive: "border-destructive/30 bg-destructive/10 text-destructive",
         success: "border-success-border bg-success-soft text-success-strong dark:text-success",
-        warning:
-          "border-warning-border bg-warning-soft text-warning-strong dark:bg-warning-soft/50",
-        muted:
-          "border-zinc-200 bg-zinc-50 text-zinc-600 dark:border-zinc-700 dark:bg-zinc-900/60 dark:text-zinc-300",
+        warning: "border-warning-border bg-warning-soft text-warning-strong dark:text-warning",
+        muted: "border-border bg-muted text-muted-foreground",
         outline: "border-border/70 bg-transparent text-foreground",
       },
     },

@@ -53,7 +53,7 @@ const DialogContent = React.forwardRef<
         onScroll={handleScroll}
       >
         {children}
-        <div ref={closeAnchorRef} className="absolute right-4 top-4 z-10">
+        <div ref={closeAnchorRef} className="absolute right-3 top-3 z-10">
           <DialogPrimitive.Close className="rounded-lg opacity-70 ring-offset-background transition-[opacity,transform,background-color] duration-200 hover:rotate-90 hover:bg-accent/70 hover:opacity-100 focus:outline-none focus:ring-2 focus:ring-brand/30 focus:ring-offset-2 disabled:pointer-events-none">
             <X className="h-4 w-4" />
             <span className="sr-only">
@@ -74,7 +74,7 @@ DialogHeader.displayName = "DialogHeader"
 
 const DialogFooter = ({ className, ...props }: React.HTMLAttributes<HTMLDivElement>) => (
   <div
-    className={cn("flex flex-col-reverse sm:flex-row sm:justify-end sm:space-x-2", className)}
+    className={cn("flex flex-col-reverse gap-2 sm:flex-row sm:justify-end", className)}
     {...props}
   />
 )

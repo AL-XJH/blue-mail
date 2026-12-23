@@ -20,6 +20,7 @@ import {
   BookOpen,
   CheckCircle2,
   Circle,
+  Bug,
   Copy,
   Download,
   ExternalLink,
@@ -58,6 +59,7 @@ import {
 import { cn, decodeMimeHeader, formatBytes, formatDate, formatDateTime } from "@/lib/utils"
 import { useMinSpin } from "@/lib/use-min-spin"
 import { Button } from "@/components/ui/button"
+import { Skeleton } from "@/components/ui/skeleton"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Badge } from "@/components/ui/badge"
@@ -335,14 +337,28 @@ export function AdminPage() {
             <PermissionGroupsSection
               groups={permissionGroups.data?.items || []}
               catalog={(permissionGroups.data?.catalog || []).map(localizePermissionInfo)}
+              loading={permissionGroups.isPending}
             />
           )}
-          {section === "domains" && <DomainsSection domains={domainItems} />}
+          {section === "domains" && (
+            <DomainsSection domains={domainItems} loading={domains.isPending} />
+          )}
           {section === "domainCertificate" && <DomainCertificateSection />}
           {section === "mailboxes" && (
-            <MailboxesSection mailboxes={mailboxItems} users={userItems} domains={domainItems} />
+            <MailboxesSection
+              mailboxes={mailboxItems}
+              users={userItems}
+              domains={domainItems}
+              loading={mailboxes.isPending}
+            />
           )}
-          {section === "aliases" && <AliasesSection aliases={aliasItems} domains={domainItems} />}
+          {section === "aliases" && (
+            <AliasesSection
+              aliases={aliasItems}
+              domains={domainItems}
+              loading={aliases.isPending}
+            />
+          )}
           {section === "messages" && <AdminMessagesSection mailboxes={mailboxItems} />}
           {section === "sendAudit" && <AdminSendAuditSection mailboxes={mailboxItems} />}
           {section === "deliveryQueue" && (
@@ -387,7 +403,7 @@ function OverviewSection({
             {domains.map((domain) => (
               <DomainBadgeRow key={domain.id} domain={domain} />
             ))}
-            {domains.length === 0 && <Empty text={uiText("暂无域名")} />}
+            {!loading && domains.length === 0 && <Empty text={uiText("暂无域名")} />}
           </div>
           <div className="space-y-3 border-t border-border/70 pt-4 text-sm text-muted-foreground">
             <div className="text-xs font-medium text-muted-foreground">{uiText("运行提示")}</div>
@@ -558,7 +574,10 @@ function InfoLine({ label, value }: { label: string; value: React.ReactNode }) {
   return (
     <div className="flex items-center justify-between gap-3 rounded-lg bg-muted/30 px-3 py-2">
       <span className="text-muted-foreground">{uiText(label)}</span>
-      <span className="min-w-0 truncate font-medium tabular-nums text-foreground">
+      <span
+        className="min-w-0 truncate font-medium tabular-nums text-foreground"
+        title={typeof value === "string" ? uiText(value) : undefined}
+      >
         {typeof value === "string" ? uiText(value) : value}
       </span>
     </div>
@@ -655,8 +674,8 @@ function UsersSection({
           <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
             <CardTitle>{uiText("用户管理")}</CardTitle>
             <div className="flex flex-wrap gap-2">
-              <Button variant="outline" onClick={onRefresh} disabled={refreshing}>
-                <RefreshCcw className={cn("mr-2 h-4 w-4", refreshSpin && "animate-spin")} />
+              <Button variant="outline" size="sm" onClick={onRefresh} disabled={refreshing}>
+                <RefreshCcw className={cn("h-4 w-4", refreshSpin && "animate-spin")} />
                 {refreshing ? uiText("刷新中...") : uiText("刷新")}
               </Button>
               {canCreate && <CreateUserDialog permissionGroups={permissionGroups} />}
@@ -911,9 +930,11 @@ function UsersSection({
 function PermissionGroupsSection({
   groups,
   catalog,
+  loading = false,
 }: {
   groups: PermissionGroup[]
   catalog: PermissionInfo[]
+  loading?: boolean
 }) {
   useUiLanguage()
 
@@ -973,65 +994,67 @@ function PermissionGroupsSection({
           />
         </div>
         <div className="grid gap-3 lg:grid-cols-2">
-          {groupSlice.rows.map((group) => (
-            <div key={group.id} className="rounded-lg bg-muted/40 p-4">
-              <div className="flex items-start justify-between gap-3">
-                <div className="min-w-0">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <div className="font-medium">
-                      {group.id === "pg_super_admin" || group.id === "pg_regular_user"
-                        ? uiText(group.name)
-                        : group.name}
+          {loading && <ListSkeleton />}
+          {!loading &&
+            groupSlice.rows.map((group) => (
+              <div key={group.id} className="rounded-lg bg-muted/40 p-4">
+                <div className="flex items-start justify-between gap-3">
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <div className="font-medium">
+                        {group.id === "pg_super_admin" || group.id === "pg_regular_user"
+                          ? uiText(group.name)
+                          : group.name}
+                      </div>
+                      {group.system && <Badge variant="outline">{uiText("系统组")}</Badge>}
+                      {!group.system && <Badge variant="secondary">{uiText("自定义")}</Badge>}
+                      <Badge variant="outline">{uiText("{0} 人", [group.userCount])}</Badge>
                     </div>
-                    {group.system && <Badge variant="outline">{uiText("系统组")}</Badge>}
-                    {!group.system && <Badge variant="secondary">{uiText("自定义")}</Badge>}
-                    <Badge variant="outline">{uiText("{0} 人", [group.userCount])}</Badge>
+                    <div className="mt-1 line-clamp-2 text-sm text-muted-foreground">
+                      {group.system
+                        ? uiText(group.description)
+                        : group.description || uiText("未填写说明")}
+                    </div>
                   </div>
-                  <div className="mt-1 line-clamp-2 text-sm text-muted-foreground">
-                    {group.system
-                      ? uiText(group.description)
-                      : group.description || uiText("未填写说明")}
-                  </div>
+                  {(canUpdate || canDelete) && (
+                    <DropdownMenu>
+                      <DropdownMenuTrigger asChild>
+                        <Button variant="ghost" size="icon" aria-label={uiText("更多操作")}>
+                          <MoreHorizontal className="h-4 w-4" />
+                        </Button>
+                      </DropdownMenuTrigger>
+                      <DropdownMenuContent align="end">
+                        <DropdownMenuItem
+                          disabled={!isEditable(group) || !canUpdate}
+                          onSelect={() => setEditing(group)}
+                        >
+                          {uiText("编辑权限组")}
+                        </DropdownMenuItem>
+                        <DropdownMenuSeparator />
+                        <DropdownMenuItem
+                          className="text-destructive"
+                          disabled={!isDeletable(group) || !canDelete}
+                          onSelect={() =>
+                            setPendingConfirm({
+                              title: uiText("删除权限组？"),
+                              description: uiMessage("{0} 删除后不能再分配给用户。", [group.name]),
+                              confirmText: "删除权限组",
+                              onConfirm: () => remove.mutate(group.id),
+                            })
+                          }
+                        >
+                          {uiText("删除权限组")}
+                        </DropdownMenuItem>
+                      </DropdownMenuContent>
+                    </DropdownMenu>
+                  )}
                 </div>
-                {(canUpdate || canDelete) && (
-                  <DropdownMenu>
-                    <DropdownMenuTrigger asChild>
-                      <Button variant="ghost" size="icon" aria-label={uiText("更多操作")}>
-                        <MoreHorizontal className="h-4 w-4" />
-                      </Button>
-                    </DropdownMenuTrigger>
-                    <DropdownMenuContent align="end">
-                      <DropdownMenuItem
-                        disabled={!isEditable(group) || !canUpdate}
-                        onSelect={() => setEditing(group)}
-                      >
-                        {uiText("编辑权限组")}
-                      </DropdownMenuItem>
-                      <DropdownMenuSeparator />
-                      <DropdownMenuItem
-                        className="text-destructive"
-                        disabled={!isDeletable(group) || !canDelete}
-                        onSelect={() =>
-                          setPendingConfirm({
-                            title: uiText("删除权限组？"),
-                            description: uiMessage("{0} 删除后不能再分配给用户。", [group.name]),
-                            confirmText: "删除权限组",
-                            onConfirm: () => remove.mutate(group.id),
-                          })
-                        }
-                      >
-                        {uiText("删除权限组")}
-                      </DropdownMenuItem>
-                    </DropdownMenuContent>
-                  </DropdownMenu>
-                )}
+                <PermissionBadges permissions={group.permissions} catalog={catalog} />
+                <PermissionLimitBadges limits={group.limits} />
               </div>
-              <PermissionBadges permissions={group.permissions} catalog={catalog} />
-              <PermissionLimitBadges limits={group.limits} />
-            </div>
-          ))}
+            ))}
         </div>
-        {filtered.length === 0 && <Empty text={uiText("暂无匹配的权限组")} />}
+        {!loading && filtered.length === 0 && <Empty text={uiText("暂无匹配的权限组")} />}
         <PaginationBar
           page={groupSlice.page}
           totalPages={groupSlice.totalPages}
@@ -1448,7 +1471,7 @@ function PermissionLimitBadges({ limits }: { limits?: PermissionLimits }) {
   )
 }
 
-function DomainsSection({ domains }: { domains: Domain[] }) {
+function DomainsSection({ domains, loading = false }: { domains: Domain[]; loading?: boolean }) {
   useUiLanguage()
 
   const [domainPage, setDomainPage] = React.useState(1)
@@ -1490,80 +1513,82 @@ function DomainsSection({ domains }: { domains: Domain[] }) {
         </div>
       </CardHeader>
       <CardContent className="space-y-3">
-        {domainSlice.rows.map((domain) => (
-          <div
-            key={domain.id}
-            className="flex flex-col gap-3 rounded-lg bg-muted/40 p-4 md:flex-row md:items-center md:justify-between"
-          >
-            <div>
-              <div className="font-medium">{domain.name}</div>
-              <div className="text-xs text-muted-foreground">
-                {uiText("选择器：")}
-                {domain.dkimSelector}
+        {loading && <ListSkeleton />}
+        {!loading &&
+          domainSlice.rows.map((domain) => (
+            <div
+              key={domain.id}
+              className="flex flex-col gap-3 rounded-lg bg-muted/40 p-4 md:flex-row md:items-center md:justify-between"
+            >
+              <div className="min-w-0 flex-1">
+                <div className="break-all font-medium">{domain.name}</div>
+                <div className="break-all text-xs text-muted-foreground">
+                  {uiText("选择器：")}
+                  {domain.dkimSelector}
+                </div>
+              </div>
+              <div className="flex shrink-0 flex-wrap items-center gap-2">
+                <StatusBadge tone={domain.status === "active" ? "success" : "muted"}>
+                  {domain.status === "active" ? uiText("启用") : uiText("停用")}
+                </StatusBadge>
+                <StatusBadge tone={dnsTone(domain.dnsStatus)}>
+                  {dnsStatusLabel(domain.dnsStatus)}
+                </StatusBadge>
+                {canViewDNS && <DomainDNSDialog domain={domain} />}
+                {user?.role === "admin" && canUpdate && (
+                  <DomainCollectionDialog domainId={domain.id} domainName={domain.name} />
+                )}
+                {canUpdate && (
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    disabled={update.isPending}
+                    onClick={() => {
+                      if (domain.status !== "active") {
+                        update.mutate({ id: domain.id, status: "active" })
+                        return
+                      }
+                      setPendingConfirm({
+                        title: uiText("停用域名？"),
+                        description: uiMessage(
+                          "停用后 {0} 下的所有邮箱将立即停止收信，已存在的邮件仍保留。重新启用后恢复收信。",
+                          [domain.name]
+                        ),
+                        confirmText: "停用域名",
+                        action: "update",
+                        onConfirm: () => update.mutate({ id: domain.id, status: "disabled" }),
+                      })
+                    }}
+                  >
+                    {domain.status === "active" ? uiText("停用") : uiText("启用")}
+                  </Button>
+                )}
+                {canDelete && (
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className={destructiveOutlineClass}
+                    disabled={remove.isPending}
+                    onClick={() =>
+                      setPendingConfirm({
+                        title: uiText("删除域名？"),
+                        description: uiMessage(
+                          "将从服务器移除域名 {0}。域名下仍有邮箱时无法删除，请先删除或迁移这些邮箱。",
+                          [domain.name]
+                        ),
+                        confirmText: "删除域名",
+                        action: "remove",
+                        onConfirm: () => remove.mutate(domain.id),
+                      })
+                    }
+                  >
+                    <Trash2 className="h-4 w-4" />
+                    {uiText("删除")}
+                  </Button>
+                )}
               </div>
             </div>
-            <div className="flex flex-wrap items-center gap-2">
-              <StatusBadge tone={domain.status === "active" ? "success" : "muted"}>
-                {domain.status === "active" ? uiText("启用") : uiText("停用")}
-              </StatusBadge>
-              <StatusBadge tone={dnsTone(domain.dnsStatus)}>
-                {dnsStatusLabel(domain.dnsStatus)}
-              </StatusBadge>
-              {canViewDNS && <DomainDNSDialog domain={domain} />}
-              {user?.role === "admin" && canUpdate && (
-                <DomainCollectionDialog domainId={domain.id} domainName={domain.name} />
-              )}
-              {canUpdate && (
-                <Button
-                  variant="outline"
-                  size="sm"
-                  disabled={update.isPending}
-                  onClick={() => {
-                    if (domain.status !== "active") {
-                      update.mutate({ id: domain.id, status: "active" })
-                      return
-                    }
-                    setPendingConfirm({
-                      title: uiText("停用域名？"),
-                      description: uiMessage(
-                        "停用后 {0} 下的所有邮箱将立即停止收信，已存在的邮件仍保留。重新启用后恢复收信。",
-                        [domain.name]
-                      ),
-                      confirmText: "停用域名",
-                      action: "update",
-                      onConfirm: () => update.mutate({ id: domain.id, status: "disabled" }),
-                    })
-                  }}
-                >
-                  {domain.status === "active" ? uiText("停用") : uiText("启用")}
-                </Button>
-              )}
-              {canDelete && (
-                <Button
-                  variant="outline"
-                  size="sm"
-                  className={destructiveOutlineClass}
-                  disabled={remove.isPending}
-                  onClick={() =>
-                    setPendingConfirm({
-                      title: uiText("删除域名？"),
-                      description: uiMessage(
-                        "将从服务器移除域名 {0}。域名下仍有邮箱时无法删除，请先删除或迁移这些邮箱。",
-                        [domain.name]
-                      ),
-                      confirmText: "删除域名",
-                      action: "remove",
-                      onConfirm: () => remove.mutate(domain.id),
-                    })
-                  }
-                >
-                  <Trash2 className="h-4 w-4" />
-                  {uiText("删除")}
-                </Button>
-              )}
-            </div>
-          </div>
-        ))}
+          ))}
         {domains.length === 0 && <Empty text={uiText("暂无域名")} />}
         <PaginationBar
           page={domainSlice.page}
@@ -1601,7 +1626,7 @@ function DomainDNSDialog({ domain }: { domain: Domain }) {
       </DialogTrigger>
       <DialogContent className="max-h-[86vh] overflow-y-auto sm:max-w-3xl">
         <DialogHeader>
-          <DialogTitle>{domain.name} DNS</DialogTitle>
+          <DialogTitle className="pr-10 break-all">{domain.name} DNS</DialogTitle>
         </DialogHeader>
         <DNSPanel domain={domain} embedded />
       </DialogContent>
@@ -1613,10 +1638,12 @@ function MailboxesSection({
   mailboxes,
   users,
   domains,
+  loading = false,
 }: {
   mailboxes: MailboxType[]
   users: AdminUser[]
   domains: Domain[]
+  loading?: boolean
 }) {
   useUiLanguage()
 
@@ -1650,47 +1677,49 @@ function MailboxesSection({
       </CardHeader>
       <CardContent className="space-y-4">
         <div className="space-y-3 md:hidden">
-          {mailboxSlice.rows.map((mailbox) => (
-            <div key={mailbox.id} className="rounded-lg bg-muted/40 p-4">
-              <div className="flex items-start justify-between gap-3">
-                <div className="min-w-0">
-                  <div className="truncate font-medium">{mailbox.address}</div>
-                  <div className="truncate text-xs text-muted-foreground">
-                    {uiText("归属")} · {mailbox.userEmail || mailbox.userId}
+          {loading && <ListSkeleton />}
+          {!loading &&
+            mailboxSlice.rows.map((mailbox) => (
+              <div key={mailbox.id} className="rounded-lg bg-muted/40 p-4">
+                <div className="flex items-start justify-between gap-3">
+                  <div className="min-w-0">
+                    <div className="truncate font-medium">{mailbox.address}</div>
+                    <div className="truncate text-xs text-muted-foreground">
+                      {uiText("归属")} · {mailbox.userEmail || mailbox.userId}
+                    </div>
                   </div>
+                  <MailboxActions
+                    mailbox={mailbox}
+                    users={users}
+                    canUpdate={canUpdate}
+                    onDelete={
+                      canDelete
+                        ? () =>
+                            setPendingConfirm({
+                              title: uiText("删除邮箱？"),
+                              description: uiMessage("将删除 {0} 和其中邮件。", [mailbox.address]),
+                              confirmText: "删除邮箱",
+                              requirePassword: true,
+                              onConfirm: (password) => remove.mutate({ id: mailbox.id, password }),
+                            })
+                        : undefined
+                    }
+                  />
                 </div>
-                <MailboxActions
-                  mailbox={mailbox}
-                  users={users}
-                  canUpdate={canUpdate}
-                  onDelete={
-                    canDelete
-                      ? () =>
-                          setPendingConfirm({
-                            title: uiText("删除邮箱？"),
-                            description: uiMessage("将删除 {0} 和其中邮件。", [mailbox.address]),
-                            confirmText: "删除邮箱",
-                            requirePassword: true,
-                            onConfirm: (password) => remove.mutate({ id: mailbox.id, password }),
-                          })
-                      : undefined
-                  }
-                />
+                <div className="mt-3 flex flex-wrap items-center gap-x-2 gap-y-1">
+                  <StatusBadge tone={mailbox.status === "active" ? "success" : "muted"}>
+                    {mailbox.status === "active" ? uiText("启用") : uiText("停用")}
+                  </StatusBadge>
+                  <span className="text-xs text-muted-foreground">
+                    {mailbox.displayName || uiText("未命名")}
+                    {" · "}
+                    {mailbox.quotaMb > 0
+                      ? uiText("{0} MB 配额", [mailbox.quotaMb])
+                      : uiText("不限配额")}
+                  </span>
+                </div>
               </div>
-              <div className="mt-3 flex flex-wrap items-center gap-x-2 gap-y-1">
-                <StatusBadge tone={mailbox.status === "active" ? "success" : "muted"}>
-                  {mailbox.status === "active" ? uiText("启用") : uiText("停用")}
-                </StatusBadge>
-                <span className="text-xs text-muted-foreground">
-                  {mailbox.displayName || uiText("未命名")}
-                  {" · "}
-                  {mailbox.quotaMb > 0
-                    ? uiText("{0} MB 配额", [mailbox.quotaMb])
-                    : uiText("不限配额")}
-                </span>
-              </div>
-            </div>
-          ))}
+            ))}
         </div>
         <div className="hidden md:block">
           <Table>
@@ -1751,7 +1780,7 @@ function MailboxesSection({
             </TableBody>
           </Table>
         </div>
-        {mailboxes.length === 0 && <Empty text={uiText("暂无邮箱账号")} />}
+        {!loading && mailboxes.length === 0 && <Empty text={uiText("暂无邮箱账号")} />}
         <PaginationBar
           page={mailboxSlice.page}
           totalPages={mailboxSlice.totalPages}
@@ -1776,7 +1805,15 @@ function MailboxesSection({
   )
 }
 
-function AliasesSection({ aliases, domains }: { aliases: Alias[]; domains: Domain[] }) {
+function AliasesSection({
+  aliases,
+  domains,
+  loading = false,
+}: {
+  aliases: Alias[]
+  domains: Domain[]
+  loading?: boolean
+}) {
   useUiLanguage()
 
   const me = useMe()
@@ -1833,52 +1870,58 @@ function AliasesSection({ aliases, domains }: { aliases: Alias[]; domains: Domai
       </CardHeader>
       <CardContent className="space-y-4">
         <div className="space-y-3 md:hidden">
-          {aliasSlice.rows.map((alias) => (
-            <div key={alias.id} className="rounded-lg bg-muted/40 p-4">
-              <div className="flex items-start justify-between gap-3">
-                <div className="min-w-0">
-                  <div className="truncate font-medium">{alias.source}</div>
-                  <div className="truncate text-xs text-muted-foreground">{alias.destination}</div>
+          {loading && <ListSkeleton />}
+          {!loading &&
+            aliasSlice.rows.map((alias) => (
+              <div key={alias.id} className="rounded-lg bg-muted/40 p-4">
+                <div className="flex items-start justify-between gap-3">
+                  <div className="min-w-0">
+                    <div className="truncate font-medium">{alias.source}</div>
+                    <div className="truncate text-xs text-muted-foreground">
+                      {alias.destination}
+                    </div>
+                  </div>
+                  <AliasActions
+                    alias={alias}
+                    onToggle={
+                      canUpdate
+                        ? () =>
+                            update.mutate({
+                              id: alias.id,
+                              payload: {
+                                source: alias.source,
+                                destination: alias.destination,
+                                enabled: !alias.enabled,
+                              },
+                            })
+                        : undefined
+                    }
+                    onDelete={
+                      canDelete
+                        ? () =>
+                            setPendingConfirm({
+                              title: uiText("删除别名？"),
+                              description: uiMessage("{0} 将不再转发到 {1}。", [
+                                alias.source,
+                                alias.destination,
+                              ]),
+                              confirmText: "删除别名",
+                              onConfirm: () => remove.mutate(alias.id),
+                            })
+                        : undefined
+                    }
+                  />
                 </div>
-                <AliasActions
-                  alias={alias}
-                  onToggle={
-                    canUpdate
-                      ? () =>
-                          update.mutate({
-                            id: alias.id,
-                            payload: {
-                              source: alias.source,
-                              destination: alias.destination,
-                              enabled: !alias.enabled,
-                            },
-                          })
-                      : undefined
-                  }
-                  onDelete={
-                    canDelete
-                      ? () =>
-                          setPendingConfirm({
-                            title: uiText("删除别名？"),
-                            description: uiMessage("{0} 将不再转发到 {1}。", [
-                              alias.source,
-                              alias.destination,
-                            ]),
-                            confirmText: "删除别名",
-                            onConfirm: () => remove.mutate(alias.id),
-                          })
-                      : undefined
-                  }
-                />
+                <div className="mt-3 flex flex-wrap gap-2">
+                  <StatusBadge tone={alias.enabled ? "success" : "muted"}>
+                    {alias.enabled ? uiText("启用") : uiText("停用")}
+                  </StatusBadge>
+                  <Badge variant="outline">
+                    {domainNames.get(alias.domainId) || alias.domainId}
+                  </Badge>
+                </div>
               </div>
-              <div className="mt-3 flex flex-wrap gap-2">
-                <StatusBadge tone={alias.enabled ? "success" : "muted"}>
-                  {alias.enabled ? uiText("启用") : uiText("停用")}
-                </StatusBadge>
-                <Badge variant="outline">{domainNames.get(alias.domainId) || alias.domainId}</Badge>
-              </div>
-            </div>
-          ))}
+            ))}
         </div>
         <div className="hidden md:block">
           <Table>
@@ -1943,7 +1986,7 @@ function AliasesSection({ aliases, domains }: { aliases: Alias[]; domains: Domai
             </TableBody>
           </Table>
         </div>
-        {aliases.length === 0 && <Empty text={uiText("暂无别名转发")} />}
+        {!loading && aliases.length === 0 && <Empty text={uiText("暂无别名转发")} />}
         <PaginationBar
           page={aliasSlice.page}
           totalPages={aliasSlice.totalPages}
@@ -2117,7 +2160,7 @@ function AdminMessagesSection({ mailboxes }: { mailboxes: MailboxType[] }) {
           })}
         </div>
         <div className="hidden md:block">
-          <Table className="table-fixed">
+          <Table className="min-w-[860px] table-fixed">
             <TableHeader>
               <TableRow>
                 <TableHead className="w-[23%]">{uiText("邮件")}</TableHead>
@@ -2393,7 +2436,7 @@ function AdminSendAuditSection({ mailboxes }: { mailboxes: MailboxType[] }) {
           ))}
         </div>
         <div className="hidden md:block">
-          <Table className="table-fixed">
+          <Table className="min-w-[860px] table-fixed">
             <TableHeader>
               <TableRow>
                 <TableHead className="w-[9%]">{uiText("事件")}</TableHead>
@@ -2551,7 +2594,7 @@ function AdminDeliveryQueueSection({
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="grid flex-1 grid-cols-2 gap-3 sm:flex sm:items-center">
             <Select value={type} onValueChange={setType}>
-              <SelectTrigger className="sm:w-[140px]" aria-label={uiText("类型筛选")}>
+              <SelectTrigger className="h-8 sm:w-[140px]" aria-label={uiText("类型筛选")}>
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
@@ -2562,7 +2605,7 @@ function AdminDeliveryQueueSection({
               </SelectContent>
             </Select>
             <Select value={status} onValueChange={setStatus}>
-              <SelectTrigger className="sm:w-[120px]" aria-label={uiText("状态筛选")}>
+              <SelectTrigger className="h-8 sm:w-[120px]" aria-label={uiText("状态筛选")}>
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
@@ -2581,7 +2624,7 @@ function AdminDeliveryQueueSection({
             onClick={() => void queue.refetch()}
             disabled={queue.isFetching}
           >
-            <RefreshCcw className={cn("mr-2 h-4 w-4", queue.isFetching && "animate-spin")} />
+            <RefreshCcw className={cn("h-4 w-4", queue.isFetching && "animate-spin")} />
             {queue.isFetching ? uiText("刷新中...") : uiText("刷新")}
           </Button>
         </div>
@@ -2644,7 +2687,7 @@ function AdminDeliveryQueueSection({
           ))}
         </div>
         <div className="hidden md:block">
-          <Table className="table-fixed">
+          <Table className="min-w-[860px] table-fixed">
             <TableHeader>
               <TableRow>
                 <TableHead className="w-[8%]">{uiText("类型")}</TableHead>
@@ -3149,12 +3192,16 @@ function SystemSettingsSection({
       }}
       className="space-y-6"
     >
-      <div className="flex flex-wrap gap-2 rounded-xl border border-border/70 bg-card p-2">
+      <div className="flex flex-nowrap items-center gap-1 overflow-x-auto rounded-lg border border-border/70 bg-muted/40 p-1">
         {tabs.map((tab) => (
           <Button
             key={tab.key}
             type="button"
             variant={settingsTab === tab.key ? "default" : "ghost"}
+            className={cn(
+              "shrink-0 whitespace-nowrap",
+              settingsTab !== tab.key && "text-muted-foreground hover:text-foreground"
+            )}
             aria-pressed={settingsTab === tab.key}
             size="sm"
             onClick={(event) => {
@@ -4380,7 +4427,7 @@ function MaildirSyncHealthCard({
               onClick={onRefresh}
               disabled={loading || refreshing}
             >
-              <RefreshCcw className={cn("mr-2 h-4 w-4", refreshSpin && "animate-spin")} />
+              <RefreshCcw className={cn("h-4 w-4", refreshSpin && "animate-spin")} />
               {uiText("刷新")}
             </Button>
           </div>
@@ -4621,7 +4668,7 @@ function AboutProjectCard() {
             </Button>
             <Button type="button" variant="outline" className="justify-start font-normal" asChild>
               <a href={`${projectRepositoryUrl}/issues`} target="_blank" rel="noreferrer">
-                <Circle className="h-4 w-4 text-muted-foreground" />
+                <Bug className="h-4 w-4 text-muted-foreground" />
                 {uiText("问题反馈")}
               </a>
             </Button>
@@ -5162,7 +5209,7 @@ function sendAuditEventLabel(event: string) {
 
 function sendAuditTone(event?: string): StatusTone {
   if (event === "failed") return "danger"
-  if (event === "retry") return "warning"
+  if (event === "retry" || event === "queued") return "warning"
   if (event === "delivered") return "success"
   if (event === "accepted") return "info"
   return "muted"
@@ -5178,6 +5225,7 @@ function dnsTone(status: string): StatusTone {
 function queueTone(status: string): StatusTone {
   if (status === "failed") return "danger"
   if (status === "delivered") return "success"
+  if (status === "pending" || status === "queued") return "info"
   if (status === "sending" || status === "retrying") return "warning"
   return "muted"
 }
@@ -5228,13 +5276,25 @@ function Empty({ text }: { text: string }) {
     </div>
   )
 }
+function ListSkeleton() {
+  return (
+    <div className="space-y-3">
+      {Array.from({ length: 3 }).map((_, idx) => (
+        <Skeleton key={idx} className="h-14 w-full" />
+      ))}
+    </div>
+  )
+}
+
 function DomainBadgeRow({ domain }: { domain: Domain }) {
   useUiLanguage()
 
   return (
-    <div className="flex items-center justify-between rounded-lg bg-muted/30 p-3">
-      <span className="font-medium">{domain.name}</span>
-      <StatusBadge tone={dnsTone(domain.dnsStatus)}>{dnsStatusLabel(domain.dnsStatus)}</StatusBadge>
+    <div className="flex items-center justify-between gap-2 rounded-lg bg-muted/30 p-3">
+      <span className="min-w-0 flex-1 break-all font-medium">{domain.name}</span>
+      <StatusBadge tone={dnsTone(domain.dnsStatus)} className="shrink-0">
+        {dnsStatusLabel(domain.dnsStatus)}
+      </StatusBadge>
     </div>
   )
 }
@@ -6482,9 +6542,9 @@ function CreateAliasDialog({ domains }: { domains: Domain[] }) {
       }}
     >
       <DialogTrigger asChild>
-        <Button variant="outline">
+        <Button size="sm">
           <Plus className="h-4 w-4" />
-          {uiText("别名")}
+          {uiText("添加别名")}
         </Button>
       </DialogTrigger>
       <DialogContent>
@@ -6845,7 +6905,9 @@ function SelectField({
 
   return (
     <div className="space-y-2">
-      <Label>{uiText(label)}</Label>
+      <div className="flex min-h-6 items-center">
+        <Label>{uiText(label)}</Label>
+      </div>
       <Select value={value} onValueChange={onValueChange} disabled={disabled}>
         <SelectTrigger>
           <SelectValue />
