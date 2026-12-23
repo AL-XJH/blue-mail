@@ -351,6 +351,58 @@ function getInitialMailPageSize(): MailPageSize {
   return stored === 20 || stored === 50 ? stored : 30
 }
 
+const MAIL_NAVIGATION_STORAGE_KEY = "blue-mail:mail-navigation"
+const mailViewValues: readonly MailView[] = [
+  "folder",
+  "starred",
+  "label",
+  "scheduled",
+  "sendQueue",
+  "external",
+]
+const mailFilterValues: readonly MailFilter[] = ["all", "unread", "starred", "attachments"]
+
+type MailNavigationState = {
+  mailboxId: string
+  mailView: MailView
+  folder: string
+  selectedLabelId: string
+  selectedExternalAccountId: string
+  externalFolder: string
+  mailFilter: MailFilter
+  query: string
+}
+
+// 刷新页面后恢复所在视图（文件夹/星标/标签/定时/发送队列/外部邮箱），
+// 否则 React 状态重置为默认 folder+Inbox，用户每次 F5 都被弹回收件箱。
+function readMailNavigation(): MailNavigationState | null {
+  const raw = readMailStorage(MAIL_NAVIGATION_STORAGE_KEY)
+  if (!raw) return null
+  try {
+    const parsed = JSON.parse(raw) as Partial<MailNavigationState> | null
+    if (!parsed || typeof parsed !== "object") return null
+    const mailView = mailViewValues.includes(parsed.mailView as MailView)
+      ? (parsed.mailView as MailView)
+      : "folder"
+    const mailFilter = mailFilterValues.includes(parsed.mailFilter as MailFilter)
+      ? (parsed.mailFilter as MailFilter)
+      : "all"
+    const str = (value: unknown) => (typeof value === "string" ? value : "")
+    return {
+      mailboxId: str(parsed.mailboxId),
+      mailView,
+      folder: str(parsed.folder) || "Inbox",
+      selectedLabelId: str(parsed.selectedLabelId),
+      selectedExternalAccountId: str(parsed.selectedExternalAccountId),
+      externalFolder: str(parsed.externalFolder) || "INBOX",
+      mailFilter,
+      query: str(parsed.query),
+    }
+  } catch {
+    return null
+  }
+}
+
 async function runWithConcurrency<T>(
   items: readonly T[],
   limit: number,
@@ -430,13 +482,27 @@ export function MailPage() {
   // 外部邮箱导入的邮件后端只让走 external 视图读，深链要带上 accountId。
   const deepLinkExternalAccountId = urlParams.get("externalAccountId") || ""
   const me = useMe()
-  const [folder, setFolder] = React.useState("Inbox")
-  const [mailView, setMailView] = React.useState<MailView>("folder")
+  // 首次渲染从 localStorage 恢复导航状态；只有和上次选中的邮箱一致才恢复，
+  // 避免切换过邮箱后把另一个邮箱的文件夹/标签套过来。
+  const initialMailboxId = React.useMemo(() => readMailStorage(SELECTED_MAILBOX_STORAGE_KEY), [])
+  const savedNavigation = React.useMemo(() => {
+    const saved = readMailNavigation()
+    if (!saved) return null
+    if (saved.mailboxId && initialMailboxId && saved.mailboxId !== initialMailboxId) return null
+    return saved
+  }, [initialMailboxId])
+  const [folder, setFolder] = React.useState(() => savedNavigation?.folder || "Inbox")
+  const [mailView, setMailView] = React.useState<MailView>(
+    () => savedNavigation?.mailView || "folder"
+  )
   // 通知闭包（toast 是模块级稳定函数）读不到最新 mailView，用 ref 同步一份。
   const mailViewRef = React.useRef<MailView>(mailView)
   mailViewRef.current = mailView
-  const [selectedLabelId, setSelectedLabelId] = React.useState("")
-  const [query, setQuery] = React.useState("")
+  const previousMailViewRef = React.useRef<MailView | null>(null)
+  const [selectedLabelId, setSelectedLabelId] = React.useState(
+    () => savedNavigation?.selectedLabelId || ""
+  )
+  const [query, setQuery] = React.useState(() => savedNavigation?.query || "")
   // 搜索框输入即时回显，但只有停顿 300ms 才真的去请求，避免每敲一个字符打一次接口。
   // 截断兜底：超长查询串会被反向代理以 431/414 拒绝（r03 BUG-007）。
   const debouncedQuery = useDebouncedValue(query, 300).slice(0, MAX_SEARCH_QUERY_LENGTH)
@@ -450,13 +516,17 @@ export function MailPage() {
   const composeOpenIntentRef = React.useRef(0)
   const composeGeneration = composeGenerationRef.current
   const [sidebarCollapsed, setSidebarCollapsed] = React.useState(false)
-  const [mailFilter, setMailFilter] = React.useState<MailFilter>("all")
-  const [selectedMailboxId, setSelectedMailboxId] = React.useState(() =>
-    readMailStorage(SELECTED_MAILBOX_STORAGE_KEY)
+  const [mailFilter, setMailFilter] = React.useState<MailFilter>(
+    () => savedNavigation?.mailFilter || "all"
   )
-  const [selectedExternalAccountId, setSelectedExternalAccountId] = React.useState("")
+  const [selectedMailboxId, setSelectedMailboxId] = React.useState(() => initialMailboxId)
+  const [selectedExternalAccountId, setSelectedExternalAccountId] = React.useState(
+    () => savedNavigation?.selectedExternalAccountId || ""
+  )
   const [expandedExternalAccountIds, setExpandedExternalAccountIds] = React.useState<string[]>([])
-  const [externalFolder, setExternalFolder] = React.useState("INBOX")
+  const [externalFolder, setExternalFolder] = React.useState(
+    () => savedNavigation?.externalFolder || "INBOX"
+  )
   const [darkMode, setDarkMode] = React.useState(getInitialTheme)
   const [language] = useLanguage()
   const [displayMode] = useDisplayMode()
@@ -705,6 +775,74 @@ export function MailPage() {
   const effectiveFolders = allMailboxesView
     ? allFolders.data?.items || []
     : folders.data?.items || []
+  const navigationFoldersReady = allMailboxesView ? allFolders.isSuccess : folders.isSuccess
+  const navigationLabelsReady = allMailboxesView ? allLabels.isSuccess : labels.isSuccess
+  const navigationFolders = React.useMemo(
+    () => (allMailboxesView ? allFolders.data?.items || [] : folders.data?.items || []),
+    [allMailboxesView, allFolders.data?.items, folders.data?.items]
+  )
+  const navigationLabels = React.useMemo(
+    () => (allMailboxesView ? allLabels.data?.items || [] : labels.data?.items || []),
+    [allMailboxesView, allLabels.data?.items, labels.data?.items]
+  )
+  React.useEffect(() => {
+    // 恢复的文件夹/标签在新邮箱或刷新后可能已被删除：失效时退回收件箱，
+    // 但不要因为查询还没返回就提前重置。
+    if (
+      mailView === "folder" &&
+      navigationFoldersReady &&
+      navigationFolders.length > 0 &&
+      !navigationFolders.some((item) => item.name === folder)
+    ) {
+      setFolder(
+        navigationFolders.find((item) => item.name === "Inbox")?.name || navigationFolders[0].name
+      )
+    }
+    if (
+      mailView === "label" &&
+      navigationLabelsReady &&
+      !navigationLabels.some((item) => item.id === selectedLabelId)
+    ) {
+      setSelectedLabelId("")
+      setMailView("folder")
+      setFolder(
+        navigationFolders.some((item) => item.name === "Inbox")
+          ? "Inbox"
+          : navigationFolders[0]?.name || "Inbox"
+      )
+    }
+  }, [
+    folder,
+    mailView,
+    navigationFolders,
+    navigationFoldersReady,
+    navigationLabels,
+    navigationLabelsReady,
+    selectedLabelId,
+  ])
+  React.useEffect(() => {
+    if (
+      !publicSettings.isSuccess ||
+      !externalImapEnabled ||
+      mailView !== "external" ||
+      !externalMailAccounts.isSuccess
+    )
+      return
+    const accounts = externalMailAccounts.data?.items || []
+    if (selectedExternalAccountId && accounts.some((item) => item.id === selectedExternalAccountId))
+      return
+    setSelectedExternalAccountId("")
+    setExternalFolder("INBOX")
+    setMailView("folder")
+    setFolder("Inbox")
+  }, [
+    externalImapEnabled,
+    externalMailAccounts.data?.items,
+    externalMailAccounts.isSuccess,
+    mailView,
+    publicSettings.isSuccess,
+    selectedExternalAccountId,
+  ])
   const sharedSelectionReady =
     allMailboxesView ||
     !restrictedSharedMailbox ||
@@ -771,11 +909,17 @@ export function MailPage() {
   const isPlainInboxView =
     mailView === "folder" && folder === "Inbox" && query.trim() === "" && mailFilter === "all"
   React.useEffect(() => {
-    if (externalImapEnabled) return
+    // 首屏 publicSettings 还没回来时 externalImapEnabled 默认 false，不能借此
+    // 把刚从 localStorage 恢复的外部邮箱视图清掉。
+    if (!publicSettings.isSuccess || externalImapEnabled) return
     setSelectedExternalAccountId("")
     setExpandedExternalAccountIds([])
-    if (mailView === "external") setMailView("folder")
-  }, [externalImapEnabled, mailView])
+    setExternalFolder("INBOX")
+    if (mailView === "external") {
+      setMailView("folder")
+      setFolder("Inbox")
+    }
+  }, [externalImapEnabled, mailView, publicSettings.isSuccess])
   React.useEffect(() => {
     const ids = new Set((externalMailAccounts.data?.items || []).map((item) => item.id))
     setExpandedExternalAccountIds((current) => {
@@ -1748,17 +1892,44 @@ export function MailPage() {
   }, [selectedMailboxId])
 
   React.useEffect(() => {
+    if (!selectedMailboxId) return
+    const navigation: MailNavigationState = {
+      mailboxId: selectedMailboxId,
+      mailView,
+      folder,
+      selectedLabelId,
+      selectedExternalAccountId,
+      externalFolder,
+      mailFilter,
+      query,
+    }
+    writeMailStorage(MAIL_NAVIGATION_STORAGE_KEY, JSON.stringify(navigation))
+  }, [
+    selectedMailboxId,
+    mailView,
+    folder,
+    selectedLabelId,
+    selectedExternalAccountId,
+    externalFolder,
+    mailFilter,
+    query,
+  ])
+
+  React.useEffect(() => {
     // 从星标/标签/定时视图点「新邮件」通知时，openFirstMessage 会先把
     // mailView 切回 folder，这个 effect 又会把刚选中的邮件清掉，
     // 结果只切了视图、详情没打开。用一个一次性 pending 值把它带过去。
     const pending = pendingOpenIdRef.current
     pendingOpenIdRef.current = null
+    const previousMailView = previousMailViewRef.current
+    previousMailViewRef.current = mailView
     if (pending) {
       setSelectedId(pending)
       return
     }
     setSelectedId(null)
-    setMailFilter("all")
+    // 首次挂载是从 localStorage 恢复的状态，不能把保存的筛选也重置掉。
+    if (previousMailView !== null && previousMailView !== mailView) setMailFilter("all")
   }, [mailView])
 
   React.useEffect(() => {
