@@ -1851,6 +1851,50 @@ export function MailPage() {
       },
     })
   }
+  const batchCancelSendQueue = useMutation({
+    mutationFn: async (items: SendQueueItem[]) => {
+      let failed = 0
+      await runWithConcurrency(items, 4, async (item) => {
+        try {
+          await api.cancelSendQueue(item.id)
+        } catch {
+          failed++
+        }
+      })
+      return { count: items.length - failed, failed, total: items.length }
+    },
+    onSuccess: async ({ count, failed }) => {
+      await qc.invalidateQueries({ queryKey: ["send-queue"] })
+      await qc.invalidateQueries({ queryKey: ["send-queue-audit"] })
+      toast({
+        title: failed > 0 ? uiText("部分任务取消失败") : uiText("已批量取消任务"),
+        description:
+          failed > 0 ? uiMessage("成功 {0} 条，失败 {1} 条", [count, failed]) : undefined,
+      })
+    },
+  })
+  const batchCancelScheduled = useMutation({
+    mutationFn: async (items: ScheduledSend[]) => {
+      let failed = 0
+      await runWithConcurrency(items, 4, async (item) => {
+        try {
+          await api.cancelScheduledSend(item.id)
+        } catch {
+          failed++
+        }
+      })
+      return { count: items.length - failed, failed }
+    },
+    onSuccess: async ({ count, failed }) => {
+      await qc.invalidateQueries({ queryKey: ["scheduled-sends"] })
+      toast({
+        title: failed > 0 ? uiText("部分任务取消失败") : uiText("已批量取消定时邮件"),
+        description:
+          failed > 0 ? uiMessage("成功 {0} 条，失败 {1} 条", [count, failed]) : undefined,
+      })
+    },
+  })
+
   const clearFolder = useMutation({
     mutationFn: async (payload: Parameters<typeof api.clearFolder>[0]) => {
       let total = 0
@@ -1883,6 +1927,38 @@ export function MailPage() {
         description: errorMessage(error),
       }),
   })
+  function confirmBatchCancelScheduled(items: ScheduledSend[]) {
+    if (batchCancelScheduled.isPending || items.length === 0) return
+    setPendingConfirm({
+      destructive: true,
+      title: uiText("取消选中的定时邮件？"),
+      description: uiMessage(
+        "将取消选中的 {0} 封定时邮件（仅取消等待中/失败的任务，其余自动跳过）。",
+        [items.length]
+      ),
+      confirmText: "取消任务",
+      onConfirm: () => {
+        setPendingConfirm(null)
+        batchCancelScheduled.mutate(items)
+      },
+    })
+  }
+  function confirmBatchCancelSendQueue(items: SendQueueItem[]) {
+    if (batchCancelSendQueue.isPending || items.length === 0) return
+    setPendingConfirm({
+      destructive: true,
+      title: uiText("取消选中的发送任务？"),
+      description: uiMessage("将取消选中的 {0} 条排队中/失败任务（其余状态自动跳过）。", [
+        items.length,
+      ]),
+      confirmText: "取消任务",
+      onConfirm: () => {
+        setPendingConfirm(null)
+        batchCancelSendQueue.mutate(items)
+      },
+    })
+  }
+
   const markAllRead = useMutation({
     mutationFn: async (items: MailMessage[]) => {
       // 文件夹视图下点「全部已读」要真的把整个文件夹标掉，而不是只标当前页；
@@ -4288,6 +4364,8 @@ export function MailPage() {
       onRefresh={() => void scheduledSends.refetch()}
       cancelingId={cancelingScheduledId}
       onCancel={(item) => cancelScheduledSend.mutate(item)}
+      onBatchCancel={confirmBatchCancelScheduled}
+      batchPending={batchCancelScheduled.isPending}
       canMutate={canScheduleSelectedMailbox}
       pageIndex={scheduledPageIndex}
       pageSize={scheduledPageSize}
@@ -4335,6 +4413,13 @@ export function MailPage() {
       }}
       onRetry={(item) => retrySendQueue.mutate(item)}
       onCancel={(item) => cancelSendQueue.mutate(item)}
+      onBatchCancel={confirmBatchCancelSendQueue}
+      batchPending={batchCancelSendQueue.isPending}
+      onBatchRetry={(items) => {
+        items
+          .filter((i) => i.status === "failed" && i.retryable !== false)
+          .forEach((i) => retrySendQueue.mutate(i))
+      }}
       onAudit={(item) => setSendQueueAuditId(item.id)}
       onClearQueue={confirmClearSendQueue}
       clearing={clearSendQueue.isPending}
@@ -5103,6 +5188,8 @@ export function MailPage() {
           del.isPending ||
           bulkPending ||
           clearSendQueue.isPending ||
+          batchCancelScheduled.isPending ||
+          batchCancelSendQueue.isPending ||
           clearFolder.isPending ||
           deleteFolder.isPending
         }
@@ -5487,6 +5574,8 @@ function ScheduledSendView(props: {
   onRefresh: () => void
   cancelingId: string
   onCancel: (item: ScheduledSend) => void
+  onBatchCancel: (items: ScheduledSend[]) => void
+  batchPending: boolean
   onOpenDraft?: (draftId: string) => void
   canMutate: boolean
   pageIndex: number
@@ -5660,6 +5749,11 @@ function ScheduledSendView(props: {
       filterOptions={statusOptions.map((o) => ({ value: o.value, label: o.label }))}
       onFilterSelect={(v) => props.onStatusFilterChange(v as ScheduledStatusFilter)}
       onRefresh={props.onRefresh}
+      onBatchCancel={
+        props.canMutate
+          ? (items) => props.onBatchCancel(items.map((it) => it.raw as ScheduledSend))
+          : undefined
+      }
       emptyText={
         props.query.trim() || props.statusFilter !== "all"
           ? uiText("当前筛选没有匹配的定时邮件")
@@ -5748,6 +5842,8 @@ function SendQueueView({
   onClearFilters,
   onRetry,
   onCancel,
+  onBatchCancel,
+  onBatchRetry,
   onAudit,
   onClearQueue,
   clearing,
@@ -5783,6 +5879,9 @@ function SendQueueView({
   onClearFilters: () => void
   onRetry: (item: SendQueueItem) => void
   onCancel: (item: SendQueueItem) => void
+  onBatchCancel: (items: SendQueueItem[]) => void
+  batchPending: boolean
+  onBatchRetry?: (items: SendQueueItem[]) => void
   onAudit: (item: SendQueueItem) => void
   onClearQueue: () => void
   clearing: boolean
@@ -6023,6 +6122,19 @@ function SendQueueView({
         extraFilterLabel={uiText("高级筛选")}
         onClearFilters={onClearFilters}
         onRefresh={onRefresh}
+        onBatchCancel={
+          canMutate ? (list) => onBatchCancel(list.map((r) => r.raw as SendQueueItem)) : undefined
+        }
+        onBatchRetry={
+          canMutate && onBatchRetry
+            ? (list) =>
+                onBatchRetry(
+                  list
+                    .map((r) => r.raw as SendQueueItem)
+                    .filter((i) => i.status === "failed" && i.retryable !== false)
+                )
+            : undefined
+        }
         onClearAll={
           canMutate
             ? {
@@ -6137,6 +6249,8 @@ function MailboxStyleListView({
   extraFilterLabel,
   onClearFilters,
   onRefresh,
+  onBatchCancel,
+  onBatchRetry,
   onClearAll,
   emptyText,
   pageIndex,
@@ -6164,6 +6278,8 @@ function MailboxStyleListView({
   extraFilterLabel?: string
   onClearFilters?: () => void
   onRefresh: () => void
+  onBatchCancel?: (items: TaskMailRow[]) => void
+  onBatchRetry?: (items: TaskMailRow[]) => void
   onClearAll?: { onClear: () => void; disabled: boolean; label: string }
   emptyText: string
   pageIndex: number
@@ -6177,11 +6293,62 @@ function MailboxStyleListView({
   useUiLanguage()
 
   const [selectedId, setSelectedId] = React.useState<string | null>(null)
+  const [checkedIds, setCheckedIds] = React.useState<string[]>([])
   const compactMode = mobile || dense
 
   React.useEffect(() => {
     if (selectedId && !rows.some((row) => row.id === selectedId)) setSelectedId(null)
+    setCheckedIds((prev) => prev.filter((id) => rows.some((row) => row.id === id)))
   }, [rows, selectedId])
+
+  const canOrganize = !!onBatchCancel
+  const checkedRows = rows.filter((row) => checkedIds.includes(row.id))
+  const checkedCount = checkedRows.length
+  const allChecked = rows.length > 0 && checkedCount === rows.length
+  const someChecked = checkedCount > 0 && !allChecked
+  const toggleRowChecked = (id: string, checked: boolean) => {
+    setCheckedIds((prev) => (checked ? [...new Set([...prev, id])] : prev.filter((x) => x !== id)))
+  }
+  const toggleSelectAll = (checked: boolean) => {
+    setCheckedIds(checked ? rows.map((row) => row.id) : [])
+  }
+
+  const batchActionMenu =
+    checkedCount > 0 ? (
+      <DropdownMenu>
+        <DropdownMenuTrigger asChild>
+          <Button type="button" variant="ghost" size="sm" className="h-8 gap-1 px-2 text-xs">
+            {uiText("批量操作")}
+            <ChevronDown className="h-3.5 w-3.5" />
+          </Button>
+        </DropdownMenuTrigger>
+        <DropdownMenuContent align="end">
+          {onBatchRetry && (
+            <DropdownMenuItem
+              onSelect={() => {
+                onBatchRetry(checkedRows)
+                setCheckedIds([])
+              }}
+            >
+              <RotateCcw className="h-4 w-4" />
+              {uiText("重试选中任务")}
+            </DropdownMenuItem>
+          )}
+          {onBatchCancel && (
+            <DropdownMenuItem
+              className="text-destructive"
+              onSelect={() => {
+                onBatchCancel(checkedRows)
+                setCheckedIds([])
+              }}
+            >
+              <X className="h-4 w-4" />
+              {uiText("取消选中任务")}
+            </DropdownMenuItem>
+          )}
+        </DropdownMenuContent>
+      </DropdownMenu>
+    ) : null
 
   const filterMenu = (
     <DropdownMenu>
@@ -6288,24 +6455,24 @@ function MailboxStyleListView({
               key={row.id}
               message={row.message}
               active={selectedId === row.id}
-              checked={false}
-              onCheckedChange={() => undefined}
+              checked={checkedIds.includes(row.id)}
+              onCheckedChange={(checked) => toggleRowChecked(row.id, checked)}
               onClick={() => setSelectedId(row.id)}
               onContextMenu={(event) => event.preventDefault()}
               onStar={() => undefined}
-              canOrganize={false}
+              canOrganize={canOrganize}
             />
           ) : (
             <MessageRow
               key={row.id}
               message={row.message}
               active={selectedId === row.id}
-              checked={false}
-              onCheckedChange={() => undefined}
+              checked={checkedIds.includes(row.id)}
+              onCheckedChange={(checked) => toggleRowChecked(row.id, checked)}
               onClick={() => setSelectedId(row.id)}
               onContextMenu={(event) => event.preventDefault()}
               onStar={() => undefined}
-              canOrganize={false}
+              canOrganize={canOrganize}
             />
           )
         )}
@@ -6358,11 +6525,25 @@ function MailboxStyleListView({
       <div className="flex min-h-0 flex-1 flex-col bg-background">
         <div className="flex min-h-12 shrink-0 items-center justify-between gap-2 border-b border-border/70 px-2 sm:px-4">
           <div className="flex min-w-0 flex-1 items-center gap-2">
+            {canOrganize && (
+              <Checkbox
+                aria-label={uiText("选择当前页任务")}
+                checked={allChecked ? true : someChecked ? "indeterminate" : false}
+                onCheckedChange={(value) => toggleSelectAll(value === true)}
+                className="flex-none"
+              />
+            )}
             {searchInput("搜索主题、收件人...", "h-8 text-xs")}
           </div>
           <div className="flex shrink-0 items-center gap-1">
-            {filterMenu}
-            {toolbarActions}
+            {checkedCount > 0 ? (
+              batchActionMenu
+            ) : (
+              <>
+                {filterMenu}
+                {toolbarActions}
+              </>
+            )}
           </div>
         </div>
         {listContent}
@@ -6384,10 +6565,27 @@ function MailboxStyleListView({
           <div className="shrink-0 border-b border-border/70 p-3 md:p-4">
             <div className="flex items-center justify-between gap-2">
               <div className="flex min-w-0 flex-1 items-center gap-2">
+                {canOrganize && (
+                  <Checkbox
+                    aria-label={uiText("选择当前页任务")}
+                    checked={allChecked ? true : someChecked ? "indeterminate" : false}
+                    onCheckedChange={(value) => toggleSelectAll(value === true)}
+                    className="h-4 w-4 flex-none"
+                  />
+                )}
                 <h1 className="min-w-0 flex-1 truncate whitespace-nowrap text-lg font-semibold md:text-xl">
                   {title}
                 </h1>
-                {toolbarActions}
+                {checkedCount > 0 ? (
+                  <>
+                    <span className="text-xs tabular-nums text-muted-foreground">
+                      {uiText("已选 {0}", [checkedCount])}
+                    </span>
+                    {batchActionMenu}
+                  </>
+                ) : (
+                  toolbarActions
+                )}
               </div>
             </div>
           </div>
