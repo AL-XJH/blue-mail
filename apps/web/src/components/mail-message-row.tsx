@@ -335,10 +335,13 @@ function VerificationCodeChip({ code }: { code: string }) {
       aria-label={copied ? uiText("已复制") : uiText("复制验证码")}
       className={cn(
         "verification-code-chip group/code inline-flex h-[22px] shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-md border px-2 py-0 text-[13px]",
-        "transition-[background-color,border-color,color] duration-100 ease-out",
+        "transition-none active:translate-y-0 active:scale-100",
+        // 纯 CSS :active 伪类兜底：鼠标刚按下、React 还没重绘的那一刻就已经变绿底绿字，绝不闪灰底。
+        "active:border-success-border active:bg-success-soft active:text-success-strong dark:active:text-success",
+        "active:[&_svg]:opacity-100",
         copied
-          ? "border-success-border bg-success-soft text-success-strong dark:text-success"
-          : "border-border/70 bg-muted/50 text-foreground hover:border-border hover:bg-accent"
+          ? "border-success-border bg-success-soft text-success-strong hover:bg-success-soft hover:text-success-strong dark:text-success"
+          : "border-border/70 bg-muted/50 text-foreground hover:border-border hover:bg-accent hover:text-foreground"
       )}
       title={copied ? uiText("已复制") : uiText("点击复制验证码")}
       onPointerDown={(event) => {
