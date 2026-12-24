@@ -52,11 +52,19 @@ type signedEntry struct {
 func ValidID(id string) bool { return idPattern.MatchString(id) }
 
 func tag(entry Entry, key []byte) ([]byte, error) {
+	return tagWithInfo(entry, key, "blue-mail/backup/artifact-catalog/v1")
+}
+
+func tagLegacy(entry Entry, key []byte) ([]byte, error) {
+	return tagWithInfo(entry, key, "lanqin/backup/artifact-catalog/v1")
+}
+
+func tagWithInfo(entry Entry, key []byte, info string) ([]byte, error) {
 	if len(key) != 32 {
 		return nil, ErrInvalid
 	}
 	derived := make([]byte, 32)
-	if _, err := io.ReadFull(hkdf.New(sha256.New, key, nil, []byte("blue-mail/backup/artifact-catalog/v1")), derived); err != nil {
+	if _, err := io.ReadFull(hkdf.New(sha256.New, key, nil, []byte(info)), derived); err != nil {
 		return nil, ErrInvalid
 	}
 	data, err := json.Marshal(entry)
@@ -402,9 +410,11 @@ func openArtifact(root *os.Root, id string, key []byte, maxBytes int64) (*os.Fil
 	}
 	e := signed.Entry
 	want, err := tag(e, key)
+	wantLegacy, legacyErr := tagLegacy(e, key)
 	got, decodeErr := hex.DecodeString(signed.MAC)
 	digest, digestErr := hex.DecodeString(e.SHA256)
-	if err != nil || decodeErr != nil || !hmac.Equal(want, got) || e.Version != 1 || e.ID != id || e.Bytes < 1 || e.Bytes > maxBytes || e.PublishedAt.IsZero() || digestErr != nil || len(digest) != sha256.Size {
+	macOK := (err == nil && hmac.Equal(want, got)) || (legacyErr == nil && hmac.Equal(wantLegacy, got))
+	if !macOK || decodeErr != nil || e.Version != 1 || e.ID != id || e.Bytes < 1 || e.Bytes > maxBytes || e.PublishedAt.IsZero() || digestErr != nil || len(digest) != sha256.Size {
 		return nil, empty, ErrInvalid
 	}
 	info, err = root.Lstat(id + ".age")

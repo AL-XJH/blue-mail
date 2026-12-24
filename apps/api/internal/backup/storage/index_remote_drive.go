@@ -24,7 +24,7 @@ type driveRecoveryFile struct {
 }
 
 func validDriveRecoveryFile(d Destination, item driveRecoveryFile) bool {
-	name := strings.TrimSuffix(strings.TrimPrefix(item.Name, "blue-mail-recovery-"), recoveryIndexSuffix)
+	name := driveRecoveryObjectName(item.Name)
 	size, err := strconv.ParseInt(item.Size, 10, 64)
 	parent := false
 	for _, id := range item.Parents {
@@ -32,42 +32,67 @@ func validDriveRecoveryFile(d Destination, item driveRecoveryFile) bool {
 			parent = true
 		}
 	}
-	return ValidDriveID(item.ID) && strings.HasPrefix(item.Name, "blue-mail-recovery-") && strings.HasSuffix(item.Name, recoveryIndexSuffix) && ValidDriveID(name) && err == nil && size > 0 && size <= MaxRecoveryIndexBytes && item.MIME == "application/json" && !item.Trashed && parent && identifierPattern.MatchString(item.Properties["blueMailDestination"]) && item.Properties["blueMailRecoveryIndex"] == "1"
+	return name != "" && ValidDriveID(item.ID) && ValidDriveID(name) && err == nil && size > 0 && size <= MaxRecoveryIndexBytes && item.MIME == "application/json" && !item.Trashed && parent && identifierPattern.MatchString(driveRecoveryProp(item.Properties, "blueMailDestination")) && driveRecoveryProp(item.Properties, "blueMailRecoveryIndex") == "1"
+}
+
+func driveRecoveryProp(props map[string]string, key string) string {
+	if v := props[key]; v != "" {
+		return v
+	}
+	return driveAppProperty(props, key)
+}
+
+func driveRecoveryObjectName(filename string) string {
+	for _, prefix := range []string{"blue-mail-recovery-", "lanqin-recovery-"} {
+		if strings.HasPrefix(filename, prefix) && strings.HasSuffix(filename, recoveryIndexSuffix) {
+			return strings.TrimSuffix(strings.TrimPrefix(filename, prefix), recoveryIndexSuffix)
+		}
+	}
+	return ""
+}
+
+func validDriveRecoveryName(filename string, entryObjectKey string) bool {
+	if filename == "blue-mail-recovery-"+entryObjectKey+recoveryIndexSuffix || filename == "lanqin-recovery-"+entryObjectKey+recoveryIndexSuffix {
+		return true
+	}
+	return false
 }
 
 func deleteDriveRecoveryIndexSidecar(ctx context.Context, d Destination, object string, c Credentials, client *http.Client) error {
-	name := "blue-mail-recovery-" + object + recoveryIndexSuffix
-	query := "'" + d.Drive.FolderID + "' in parents and trashed = false and name = '" + name + "' and appProperties has { key='blueMailRecoveryIndex' and value='1' }"
-	values := url.Values{"q": {query}, "fields": {"nextPageToken,files(id,name,size,mimeType,trashed,parents,appProperties)"}, "pageSize": {strconv.Itoa(10)}, "spaces": {"drive"}}
-	response, err := driveRequest(ctx, client, http.MethodGet, driveFiles+"?"+values.Encode(), c.DriveAccessToken, nil)
-	if err != nil {
-		return errRecoveryRemote
-	}
-	if response.StatusCode != http.StatusOK {
-		response.Body.Close()
-		return errRecoveryRemote
-	}
-	data, err := recoveryBody(response, maxRecoveryPageBody)
-	var result struct {
-		Next       string              `json:"nextPageToken"`
-		Incomplete bool                `json:"incompleteSearch"`
-		Files      []driveRecoveryFile `json:"files"`
-	}
-	if err != nil || recoveryJSON(data, &result) != nil || result.Incomplete || result.Next != "" {
-		return errRecoveryRemote
-	}
-	for _, item := range result.Files {
-		if !validDriveRecoveryFile(d, item) || item.Name != name {
-			continue
-		}
-		resp, err := driveRequest(ctx, client, http.MethodDelete, driveFiles+"/"+url.PathEscape(item.ID), c.DriveAccessToken, nil)
+	for _, prefix := range []string{"blue-mail-recovery-", "lanqin-recovery-"} {
+		name := prefix + object + recoveryIndexSuffix
+		query := "'" + d.Drive.FolderID + "' in parents and trashed = false and name = '" + name + "' and (appProperties has { key='blueMailRecoveryIndex' and value='1' } or appProperties has { key='lanqinRecoveryIndex' and value='1' })"
+		values := url.Values{"q": {query}, "fields": {"nextPageToken,files(id,name,size,mimeType,trashed,parents,appProperties)"}, "pageSize": {strconv.Itoa(10)}, "spaces": {"drive"}}
+		response, err := driveRequest(ctx, client, http.MethodGet, driveFiles+"?"+values.Encode(), c.DriveAccessToken, nil)
 		if err != nil {
 			return errRecoveryRemote
 		}
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		resp.Body.Close()
-		if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusNotFound {
-			return statusError(resp.StatusCode)
+		if response.StatusCode != http.StatusOK {
+			response.Body.Close()
+			return errRecoveryRemote
+		}
+		data, err := recoveryBody(response, maxRecoveryPageBody)
+		var result struct {
+			Next       string              `json:"nextPageToken"`
+			Incomplete bool                `json:"incompleteSearch"`
+			Files      []driveRecoveryFile `json:"files"`
+		}
+		if err != nil || recoveryJSON(data, &result) != nil || result.Incomplete || result.Next != "" {
+			return errRecoveryRemote
+		}
+		for _, item := range result.Files {
+			if !validDriveRecoveryFile(d, item) || item.Name != name {
+				continue
+			}
+			resp, err := driveRequest(ctx, client, http.MethodDelete, driveFiles+"/"+url.PathEscape(item.ID), c.DriveAccessToken, nil)
+			if err != nil {
+				return errRecoveryRemote
+			}
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusNotFound {
+				return statusError(resp.StatusCode)
+			}
 		}
 	}
 	return nil
@@ -227,7 +252,7 @@ func findDriveRecoveryIndex(ctx context.Context, d Destination, object, name str
 }
 
 func discoverDriveRecoveryIndexes(ctx context.Context, d Destination, key []byte, c Credentials, client *http.Client) ([][]byte, error) {
-	query := "'" + d.Drive.FolderID + "' in parents and trashed = false and appProperties has { key='blueMailRecoveryIndex' and value='1' }"
+	query := "'" + d.Drive.FolderID + "' in parents and trashed = false and (appProperties has { key='blueMailRecoveryIndex' and value='1' } or appProperties has { key='lanqinRecoveryIndex' and value='1' })"
 	next := ""
 	seenTokens, seenFiles := map[string]bool{}, map[string]bool{}
 	items := []driveRecoveryFile{}
@@ -275,11 +300,11 @@ func discoverDriveRecoveryIndexes(ctx context.Context, d Destination, key []byte
 	documents := make([][]byte, 0, len(items))
 	for _, hint := range items {
 		document, item, err := getDriveRecoveryIndex(ctx, d, hint.ID, c, client)
-		if err != nil || item.Properties["blueMailDestination"] != hint.Properties["blueMailDestination"] {
+		if err != nil || driveRecoveryProp(item.Properties, "blueMailDestination") != driveRecoveryProp(hint.Properties, "blueMailDestination") {
 			return nil, errRecoveryRemote
 		}
 		entry, err := OpenRecoveryIndex(d, document, key)
-		if err != nil || entry.DestinationID != item.Properties["blueMailDestination"] || item.Name != "blue-mail-recovery-"+entry.ObjectKey+recoveryIndexSuffix {
+		if err != nil || entry.DestinationID != driveRecoveryProp(item.Properties, "blueMailDestination") || !validDriveRecoveryName(item.Name, entry.ObjectKey) {
 			return nil, errRecoveryRemote
 		}
 		documents = append(documents, document)

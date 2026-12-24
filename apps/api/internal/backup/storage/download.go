@@ -262,7 +262,7 @@ func openDownload(ctx context.Context, d Destination, object, expected string, c
 				parent = true
 			}
 		}
-		if !parent || metadata.AppProperties["blueMailDestination"] != d.ID || metadata.AppProperties["blueMailSHA256"] != expected {
+		if !parent || driveAppProperty(metadata.AppProperties, "blueMailDestination") != d.ID || driveAppProperty(metadata.AppProperties, "blueMailSHA256") != expected {
 			return nil, errors.New("Drive object is outside the selected backup destination")
 		}
 		endpoint += "?alt=media"
@@ -289,4 +289,17 @@ func openDownload(ctx context.Context, d Destination, object, expected string, c
 		etag = metadataETag
 	}
 	return &remoteDownload{ReadCloser: r.Body, etag: etag}, nil
+}
+
+// driveAppProperty 读取 Drive 文件属性：v1.1.0 之前（LanQin 时期）上传的文件属性键
+// 前缀是 lanqin*，改名 BlueMail 后写的是 blueMail*；读侧两者都认，避免把本系统旧备份
+// 误判为外部文件而拒绝下载/删除。
+func driveAppProperty(props map[string]string, key string) string {
+	if v := props[key]; v != "" {
+		return v
+	}
+	if strings.HasPrefix(key, "blueMail") {
+		return props["lanqin"+strings.TrimPrefix(key, "blueMail")]
+	}
+	return ""
 }
