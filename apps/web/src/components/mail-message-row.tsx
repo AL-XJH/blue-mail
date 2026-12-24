@@ -335,7 +335,7 @@ function VerificationCodeChip({ code }: { code: string }) {
       aria-label={copied ? uiText("已复制") : uiText("复制验证码")}
       className={cn(
         "verification-code-chip group/code inline-flex h-[22px] shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-md border px-2 py-0 text-[13px]",
-        "transition-[scale,translate] duration-100 ease-out active:translate-y-[0.5px] active:scale-[0.99]",
+        "duration-75 ease-out",
         // 纯 CSS :active 伪类兜底：鼠标刚按下、React 还没重绘的那一刻就已经变绿底绿字，绝不闪灰底。
         "active:border-success-border active:bg-success-soft active:text-success-strong dark:active:text-success",
         "active:[&_svg]:opacity-100",
