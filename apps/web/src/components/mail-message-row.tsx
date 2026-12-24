@@ -334,29 +334,43 @@ function VerificationCodeChip({ code }: { code: string }) {
       data-copied={copied ? "true" : undefined}
       aria-label={copied ? uiText("已复制") : uiText("复制验证码")}
       className={cn(
-        "verification-code-chip group/code inline-flex h-[22px] shrink-0 cursor-pointer items-center gap-1.5 rounded-md border px-2 py-0 leading-none",
-        "transition-[background-color,border-color,color] duration-150 ease-out-quart active:scale-[0.98]",
+        "verification-code-chip group/code inline-flex h-[22px] shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-md border px-2 py-0 text-[13px]",
+        "transition-[background-color,border-color,color] duration-100 ease-out",
         copied
           ? "border-success-border bg-success-soft text-success-strong dark:text-success"
           : "border-border/70 bg-muted/50 text-foreground hover:border-border hover:bg-accent"
       )}
       title={copied ? uiText("已复制") : uiText("点击复制验证码")}
+      onPointerDown={(event) => {
+        if (event.button !== 0) return
+        event.stopPropagation()
+        // 按下瞬间就给出绿色反馈，不等松开鼠标；随后异步完成剪贴板写入。
+        setCopied(true)
+        window.clearTimeout(timer.current)
+        timer.current = window.setTimeout(() => {
+          if (mounted.current) setCopied(false)
+        }, 1400)
+        void copyToClipboard(code).then((ok) => {
+          if (!ok) toast({ title: uiText("复制失败"), variant: "destructive" })
+        })
+      }}
       onClick={(event) => {
         event.stopPropagation()
-        const finish = (ok: boolean) => {
-          if (!mounted.current) return
-          if (!ok) {
-            toast({ title: uiText("复制失败"), variant: "destructive" })
-            return
-          }
-          setCopied(true)
-          window.clearTimeout(timer.current)
-          timer.current = window.setTimeout(() => setCopied(false), 1400)
-        }
-        void copyToClipboard(code).then(finish)
+        // 键盘（Enter / Space）触发兜底；鼠标点击已在 onPointerDown 处理。
+        if (copied) return
+        setCopied(true)
+        window.clearTimeout(timer.current)
+        timer.current = window.setTimeout(() => {
+          if (mounted.current) setCopied(false)
+        }, 1400)
+        void copyToClipboard(code).then((ok) => {
+          if (!ok) toast({ title: uiText("复制失败"), variant: "destructive" })
+        })
       }}
     >
-      <code className="font-mono text-[13px] font-semibold tracking-wide tabular-nums">{code}</code>
+      <code className="block font-mono text-[13px] font-semibold leading-5 tracking-wide tabular-nums">
+        {code}
+      </code>
       <span className="flex size-3 shrink-0 items-center justify-center">
         {copied ? (
           <Check className="size-3 text-success-strong dark:text-success" />
