@@ -18,6 +18,7 @@ import {
   useQueryClient,
 } from "@tanstack/react-query"
 import { useNavigate, useSearchParams } from "react-router-dom"
+import { createPortal } from "react-dom"
 import type { PanelImperativeHandle } from "react-resizable-panels"
 import {
   Archive,
@@ -530,6 +531,10 @@ export function MailPage() {
   const [darkMode, setDarkMode] = React.useState(getInitialTheme)
   const [language] = useLanguage()
   const [displayMode] = useDisplayMode()
+  // 桌面双栏单实例挂载：切视图只换左右面板内容，分栏不重新初始化、宽度纹丝不动。
+  const [splitLeftEl, setSplitLeftEl] = React.useState<HTMLDivElement | null>(null)
+  const [splitRightEl, setSplitRightEl] = React.useState<HTMLDivElement | null>(null)
+  const [selectedTaskId, setSelectedTaskId] = React.useState<string | null>(null)
   const isMobile = useIsMobile()
 
   // 手机端读邮件时往 history 里压一条记录：
@@ -4335,6 +4340,427 @@ export function MailPage() {
     }
   }
 
+  const normalMailLeftPane = (
+    <div className="flex h-full min-h-0 flex-col">
+      <div className="flex h-full min-h-0 flex-col">
+        <div className="relative z-20 shrink-0 px-4 pb-3 pt-3">
+          <div className="flex items-center gap-2">
+            <div className="group relative min-w-0 flex-1">
+              <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground transition-colors duration-200 group-focus-within:text-brand/80" />
+              <Input
+                value={query}
+                onChange={(event) => setQuery(event.target.value)}
+                placeholder={uiText("搜索发件人、主题、内容...")}
+                aria-label={uiText("搜索邮件")}
+                maxLength={MAX_SEARCH_QUERY_LENGTH}
+                className="h-9 py-2 pl-9 pr-8 text-sm"
+              />
+            </div>
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  className={cn(
+                    "relative inline-flex h-9 flex-none items-center gap-1.5 rounded-lg border px-2.5 text-xs font-normal transition-[border-color,background-color,color,box-shadow] duration-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/20",
+                    mailFilter === "all"
+                      ? "border-input bg-background/80 text-muted-foreground shadow-[var(--control-shadow)] hover:border-brand/30 hover:bg-accent/70 hover:text-foreground"
+                      : "border-brand/30 bg-brand-soft text-brand"
+                  )}
+                >
+                  <SlidersHorizontal className="h-4 w-4" />
+                  <span className="hidden sm:inline">{uiText("筛选")}</span>
+                </Button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end">
+                {(Object.keys(filterLabels) as MailFilter[])
+                  // 远端直连模式没有本地副本，附件数也无法用 IMAP SEARCH 表达；
+                  // 这项留着只会永远筛出空列表。
+                  .filter(
+                    (value) =>
+                      value !== "attachments" ||
+                      mailView !== "external" ||
+                      externalMessagesStoredLocally
+                  )
+                  .map((value) => (
+                    <DropdownMenuItem key={value} onSelect={() => setMailFilter(value)}>
+                      {uiText(filterLabels[value])}
+                    </DropdownMenuItem>
+                  ))}
+              </DropdownMenuContent>
+            </DropdownMenu>
+          </div>
+        </div>
+        <div className="shrink-0 border-b border-border/70 p-3 md:p-4">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex min-w-0 flex-1 items-center gap-2">
+              {canOrganizeCurrentView && (
+                <Checkbox
+                  aria-label={uiText("选择当前页邮件")}
+                  checked={
+                    compactAllSelected ? true : compactSomeSelected ? "indeterminate" : false
+                  }
+                  onCheckedChange={(value) => toggleCompactSelectAll(value === true)}
+                  className="h-4 w-4 flex-none"
+                />
+              )}
+              <h1
+                className="min-w-0 flex-1 truncate whitespace-nowrap text-lg font-semibold md:text-xl"
+                title={mailView === "label" && selectedLabel ? selectedLabel.name : viewTitle}
+              >
+                {mailView === "label" && selectedLabel ? selectedLabel.name : viewTitle}
+              </h1>
+              <Button
+                variant="ghost"
+                size="icon"
+                className="size-8 flex-none text-muted-foreground"
+                onClick={refreshMail}
+                disabled={refreshing || autoRefreshing}
+                title={autoRefreshing ? uiText("自动刷新中") : uiText("刷新邮件")}
+              >
+                <RefreshCcw className={cn("h-4 w-4", mailRefreshSpin && "animate-spin")} />
+              </Button>
+              {selectedCountOnPage > 0 && canOrganizeCurrentView && (
+                <BulkActionMenu
+                  pending={bulkPending}
+                  onAction={runBulkAction}
+                  currentFolder={currentBulkFolder}
+                  archiveAvailable={externalArchiveAvailable}
+                />
+              )}
+              {selectedCountOnPage > 0 && (
+                <span className="text-sm text-muted-foreground">
+                  {uiText("已选 {0} 封", [selectedCountOnPage])}
+                </span>
+              )}
+              {/* 与窄屏一致：有勾选时不提供整箱「全部已读」，避免误把未勾选邮件也标为已读。 */}
+              {selectedCountOnPage === 0 && canOrganizeCurrentView && (
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  className="size-8 flex-none text-muted-foreground"
+                  aria-label={uiText("全部已读")}
+                  onClick={confirmMarkAllRead}
+                  disabled={
+                    !activeMailboxId ||
+                    markAllRead.isPending ||
+                    (mailView === "folder" && query.trim() !== "") ||
+                    readAllFilterBlocked ||
+                    (mailView !== "folder" && unreadCount === 0)
+                  }
+                  title={
+                    mailView === "folder" && query.trim() !== ""
+                      ? uiText("清空搜索后才能全部已读")
+                      : readAllFilterBlocked
+                        ? uiText("清空筛选后才能全部已读")
+                        : mailView === "folder"
+                          ? uiText("全部已读")
+                          : uiText("当前页标为已读")
+                  }
+                >
+                  <MailCheck className="h-4 w-4" />
+                </Button>
+              )}
+              {selectedCountOnPage === 0 && clearableFolderTarget && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon"
+                  className="size-8 flex-none text-destructive hover:text-destructive"
+                  onClick={confirmClearCurrentFolder}
+                  disabled={clearFolder.isPending || (messageTotalCount ?? 0) === 0}
+                  title={clearableFolderTarget.label}
+                  aria-label={clearableFolderTarget.label}
+                >
+                  <Trash2 className="h-4 w-4" />
+                </Button>
+              )}
+            </div>
+          </div>
+        </div>
+        <ScrollArea
+          key={`mail-page-${mailListScope}-${messagePageIndex}`}
+          className="min-h-0 flex-1"
+        >
+          {(mailView === "external" ? externalMessages.isLoading : messages.isLoading) && (
+            <MessageSkeleton />
+          )}
+          {displayedMessages.map((m) => (
+            <MessageRow
+              key={m.id}
+              message={m}
+              active={selectedId === m.id}
+              checked={compactSelectedIds.includes(m.id)}
+              scheduled={scheduledDraftIds.has(m.id)}
+              onCheckedChange={(checked) => toggleCompactSelect(m.id, checked)}
+              onClick={() => openMessage(m.id)}
+              onContextMenu={(event) => openMessageContextMenu(event, m)}
+              onLongPress={(x, y) => openMessageMenuAt(x, y, m)}
+              onStar={() => toggleStar(m)}
+              canOrganize={canOrganizeCurrentView}
+            />
+          ))}
+          {!(mailView === "external" ? externalMessages.isLoading : messages.isLoading) &&
+            (mailView === "external" ? externalMessages.isError : messages.isError) && (
+              <div role="alert">
+                <MailEmptyState
+                  tone="danger"
+                  text={errorMessage(
+                    mailView === "external" ? externalMessages.error : messages.error
+                  )}
+                  icon={<TriangleAlert className="h-6 w-6" />}
+                  action={
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={() =>
+                        void (mailView === "external"
+                          ? externalMessages.refetch()
+                          : messages.refetch())
+                      }
+                    >
+                      {uiText("重试")}
+                    </Button>
+                  }
+                />
+              </div>
+            )}
+          {!(mailView === "external" ? externalMessages.isLoading : messages.isLoading) &&
+            !(mailView === "external" ? externalMessages.isError : messages.isError) &&
+            visibleMessages.length === 0 && (
+              <MailEmptyState
+                text={
+                  // 服务端 filter 之外还有一层客户端过滤（打开即标已读）：本页
+                  // 全被过滤掉时列表空白，但页脚仍按整页算「1–20 / N」。
+                  allMessages.length > 0
+                    ? uiText("本页没有符合筛选的邮件，可翻到下一页")
+                    : uiText(emptyMessage)
+                }
+                icon={emptyMailIcon(
+                  mailView,
+                  mailView === "external" ? externalFolder : folder,
+                  debouncedQuery.trim() !== ""
+                )}
+              />
+            )}
+        </ScrollArea>
+        <MailPagination
+          pageIndex={messagePageIndex}
+          pageSize={messagePageSize}
+          itemCount={visibleMessages.length}
+          totalCount={messageTotalCount}
+          hasPreviousPage={hasPreviousMessagePage}
+          hasNextPage={hasNextMessagePage}
+          loading={messagePageLoading}
+          onPageSizeChange={setMailPageSize}
+          onPreviousPage={previousMessagePage}
+          onNextPage={() => void nextMessagePage()}
+        />
+      </div>
+    </div>
+  )
+  const normalMailRightPane = (
+    <section className="h-full min-h-0">
+      {!selectedId && (
+        <div className="mail-detail-empty relative flex h-full items-center justify-center overflow-hidden p-6 text-muted-foreground">
+          <div className="mail-detail-empty-inner relative text-center">
+            <div className="mail-detail-empty-icon mx-auto mb-4 flex size-16 items-center justify-center rounded-xl border border-border/70 bg-muted/80">
+              <Mail className="h-7 w-7 text-brand/70" />
+            </div>
+            <p className="text-sm">{uiText("选择一封邮件以查看详情")}</p>
+          </div>
+        </div>
+      )}
+      {detail.isLoading && (
+        <div aria-hidden="true" className="space-y-5 p-5 sm:p-8">
+          <div className="flex items-start justify-between gap-4">
+            <Skeleton className="h-7 w-2/3 max-w-xl" />
+            <div className="hidden shrink-0 gap-2 sm:flex">
+              <Skeleton className="h-8 w-16" />
+              <Skeleton className="h-8 w-16" />
+              <Skeleton className="h-8 w-16" />
+            </div>
+          </div>
+          <div className="flex items-center gap-3 rounded-lg bg-muted/40 p-3">
+            <Skeleton className="size-9 shrink-0 rounded-full" />
+            <div className="min-w-0 flex-1 space-y-2">
+              <Skeleton className="h-3.5 w-1/3" />
+              <Skeleton className="h-3 w-2/5" />
+            </div>
+          </div>
+          <div className="space-y-2.5 pt-2">
+            <Skeleton className="h-4 w-full" />
+            <Skeleton className="h-4 w-[92%]" />
+            <Skeleton className="h-4 w-[84%]" />
+            <Skeleton className="h-4 w-[61%]" />
+          </div>
+        </div>
+      )}
+      {detail.isError && !detail.isLoading && (
+        <div role="alert" className="flex h-full items-center justify-center p-6">
+          <div className="mail-empty max-w-md text-center">
+            <div className="mx-auto mb-4 flex size-14 items-center justify-center rounded-xl border border-border/70 bg-muted/80 text-destructive/80">
+              <TriangleAlert className="h-6 w-6" />
+            </div>
+            <p className="text-sm font-medium text-muted-foreground">
+              {errorMessage(detail.error)}
+            </p>
+            <Button
+              className="mt-4"
+              variant="outline"
+              size="sm"
+              onClick={() => void detail.refetch()}
+            >
+              {uiText("重试")}
+            </Button>
+          </div>
+        </div>
+      )}
+      {selected && (
+        <div className="flex h-full min-h-0 flex-col">
+          <div className="border-b border-border/70 p-5 sm:p-6">
+            <div className="mb-4 flex flex-wrap items-start justify-between gap-3">
+              {/* basis 14rem：按钮组的 max-content 宽度加上它仍放不进一行时，
+                      整行换行让标题独占一行；否则 flex-1 会把标题压到 0 宽，
+                      长主题就被拆成一字一行。 */}
+              <h2 className="min-w-0 grow shrink basis-full break-words pr-2 text-xl font-semibold tracking-tight sm:basis-[14rem]">
+                {selected.subject}
+              </h2>
+              <div className="ml-auto flex max-w-full shrink-0 flex-wrap justify-end gap-2">
+                {canSendSelectedMailbox && (
+                  <Button variant="default" size="sm" onClick={() => openReply(selected)}>
+                    <Reply className="h-4 w-4" />
+                    {uiText("回复")}
+                  </Button>
+                )}
+                {canSendSelectedMailbox && (
+                  <Button variant="outline" size="sm" onClick={() => openReplyAll(selected)}>
+                    <ReplyAll className="h-4 w-4" />
+                    {uiText("全部回复")}
+                  </Button>
+                )}
+                {canSendSelectedMailbox && (
+                  <Button variant="outline" size="sm" onClick={() => openForward(selected)}>
+                    <Forward className="h-4 w-4" />
+                    {uiText("转发")}
+                  </Button>
+                )}
+                {mailView !== "external" && selected.sendQueueId && (
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => openMessageSendTimeline(selected)}
+                  >
+                    <History className="h-4 w-4" />
+                    {uiText("投递时间线")}
+                  </Button>
+                )}
+                {canSendSelectedMailbox &&
+                  canOrganizeSelectedMailbox &&
+                  (mailView !== "external" || externalMessagesStoredLocally) && (
+                    <span
+                      aria-hidden="true"
+                      className="mx-0.5 h-5 w-px shrink-0 self-center bg-border/70"
+                    />
+                  )}
+                {(mailView !== "external" || externalMessagesStoredLocally) &&
+                  canOrganizeSelectedMailbox &&
+                  (mailView !== "external" ||
+                    externalActionAllowed("archive", selected.folder, externalMirrorRoles)) &&
+                  (isArchiveFolder(selected.folder) ? (
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={() =>
+                        move.mutate({
+                          id: selected.id,
+                          folder: "Inbox",
+                          externalAccountId:
+                            mailView === "external" ? selectedExternalAccountId || "" : undefined,
+                        })
+                      }
+                    >
+                      <ArchiveRestore className="h-4 w-4" />
+                      {uiText("取消归档")}
+                    </Button>
+                  ) : (
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={() =>
+                        move.mutate({
+                          id: selected.id,
+                          folder: "Archive",
+                          externalAccountId:
+                            mailView === "external" ? selectedExternalAccountId || "" : undefined,
+                        })
+                      }
+                    >
+                      <Archive className="h-4 w-4" />
+                      {uiText("归档")}
+                    </Button>
+                  ))}
+                {canSendSelectedMailbox &&
+                  canOrganizeSelectedMailbox &&
+                  (mailView !== "external" || externalMessagesStoredLocally) && (
+                    <span
+                      aria-hidden="true"
+                      className="mx-0.5 h-5 w-px shrink-0 self-center bg-border/70"
+                    />
+                  )}
+                {(mailView !== "external" || externalMessagesStoredLocally) &&
+                  canOrganizeSelectedMailbox && (
+                    <Button
+                      variant="ghost"
+                      size="icon"
+                      className="size-8 text-destructive hover:text-destructive"
+                      title={uiText("删除")}
+                      aria-label={uiText("删除")}
+                      onClick={() => confirmDeleteMessage(selected)}
+                    >
+                      <Trash2 className="h-4 w-4" />
+                    </Button>
+                  )}
+              </div>
+            </div>
+            <MessageMetaPanel
+              message={selected}
+              {...(canManageSelectedLabels && mailView !== "external"
+                ? {
+                    availableLabels: labelItems,
+                    onAddLabel: (label: MailLabel) => addLabel.mutate({ id: selected.id, label }),
+                    onRemoveLabel: (labelId: string) =>
+                      removeLabel.mutate({ id: selected.id, labelId }),
+                    labelPending: addLabel.isPending || removeLabel.isPending,
+                  }
+                : {})}
+            />
+          </div>
+          <ScrollArea className="min-h-0 flex-1">
+            <div className="p-6">
+              <TranslatableMailBody key={selected.id} message={selected} language={language} />
+              {selected.attachments && selected.attachments.length > 0 && (
+                <div className="mt-8 rounded-xl border border-border/70 p-4">
+                  <div className="mb-3 font-medium">{uiText("附件")}</div>
+                  <div className="space-y-2">
+                    {selected.attachments.map((a) => (
+                      <MailAttachment
+                        key={`${selected.id}-${a.id}`}
+                        {...a}
+                        href={attachmentHref(selected, a.id)}
+                        sizeLabel={formatBytes(a.sizeBytes)}
+                        allowed={canDownloadAttachments}
+                      />
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          </ScrollArea>
+        </div>
+      )}
+    </section>
+  )
   const contentView = !canAccessMail ? (
     <PermissionEmptyState
       title={uiText("无邮箱前台权限")}
@@ -4353,6 +4779,10 @@ export function MailPage() {
     <ScheduledSendView
       mobile={isMobile}
       dense={displayMode === "compact"}
+      portalLeft={isMobile || displayMode === "compact" ? undefined : splitLeftEl}
+      portalRight={isMobile || displayMode === "compact" ? undefined : splitRightEl}
+      selectedTaskId={selectedTaskId}
+      onSelectedTaskChange={setSelectedTaskId}
       items={visibleScheduledItems}
       total={filteredScheduledItems.length}
       loading={scheduledSends.isLoading}
@@ -4365,7 +4795,6 @@ export function MailPage() {
       cancelingId={cancelingScheduledId}
       onCancel={(item) => cancelScheduledSend.mutate(item)}
       onBatchCancel={confirmBatchCancelScheduled}
-      batchPending={batchCancelScheduled.isPending}
       canMutate={canScheduleSelectedMailbox}
       pageIndex={scheduledPageIndex}
       pageSize={scheduledPageSize}
@@ -4385,6 +4814,10 @@ export function MailPage() {
     <SendQueueView
       mobile={isMobile}
       dense={displayMode === "compact"}
+      portalLeft={isMobile || displayMode === "compact" ? undefined : splitLeftEl}
+      portalRight={isMobile || displayMode === "compact" ? undefined : splitRightEl}
+      selectedTaskId={selectedTaskId}
+      onSelectedTaskChange={setSelectedTaskId}
       items={visibleSendQueueItems}
       total={sendQueueTotal}
       nextCursor={sendQueue.data?.nextCursor || ""}
@@ -4414,7 +4847,6 @@ export function MailPage() {
       onRetry={(item) => retrySendQueue.mutate(item)}
       onCancel={(item) => cancelSendQueue.mutate(item)}
       onBatchCancel={confirmBatchCancelSendQueue}
-      batchPending={batchCancelSendQueue.isPending}
       onBatchRetry={(items) => {
         items
           .filter((i) => i.status === "failed" && i.retryable !== false)
@@ -4561,435 +4993,45 @@ export function MailPage() {
       language={language}
     />
   ) : (
-    <ResizablePanelGroup direction="horizontal" className="min-h-0 flex-1">
-      <ResizablePanel defaultSize="28%" minSize="22%" maxSize="38%">
-        <div className="flex h-full min-h-0 flex-col">
-          <div className="relative z-20 shrink-0 px-4 pb-3 pt-3">
-            <div className="flex items-center gap-2">
-              <div className="group relative min-w-0 flex-1">
-                <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground transition-colors duration-200 group-focus-within:text-brand/80" />
-                <Input
-                  value={query}
-                  onChange={(event) => setQuery(event.target.value)}
-                  placeholder={uiText("搜索发件人、主题、内容...")}
-                  aria-label={uiText("搜索邮件")}
-                  maxLength={MAX_SEARCH_QUERY_LENGTH}
-                  className="h-9 py-2 pl-9 pr-8 text-sm"
-                />
-              </div>
-              <DropdownMenu>
-                <DropdownMenuTrigger asChild>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    className={cn(
-                      "relative inline-flex h-9 flex-none items-center gap-1.5 rounded-lg border px-2.5 text-xs font-normal transition-[border-color,background-color,color,box-shadow] duration-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/20",
-                      mailFilter === "all"
-                        ? "border-input bg-background/80 text-muted-foreground shadow-[var(--control-shadow)] hover:border-brand/30 hover:bg-accent/70 hover:text-foreground"
-                        : "border-brand/30 bg-brand-soft text-brand"
-                    )}
-                  >
-                    <SlidersHorizontal className="h-4 w-4" />
-                    <span className="hidden sm:inline">{uiText("筛选")}</span>
-                  </Button>
-                </DropdownMenuTrigger>
-                <DropdownMenuContent align="end">
-                  {(Object.keys(filterLabels) as MailFilter[])
-                    // 远端直连模式没有本地副本，附件数也无法用 IMAP SEARCH 表达；
-                    // 这项留着只会永远筛出空列表。
-                    .filter(
-                      (value) =>
-                        value !== "attachments" ||
-                        mailView !== "external" ||
-                        externalMessagesStoredLocally
-                    )
-                    .map((value) => (
-                      <DropdownMenuItem key={value} onSelect={() => setMailFilter(value)}>
-                        {uiText(filterLabels[value])}
-                      </DropdownMenuItem>
-                    ))}
-                </DropdownMenuContent>
-              </DropdownMenu>
-            </div>
-          </div>
-          <div className="shrink-0 border-b border-border/70 p-3 md:p-4">
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex min-w-0 flex-1 items-center gap-2">
-                {canOrganizeCurrentView && (
-                  <Checkbox
-                    aria-label={uiText("选择当前页邮件")}
-                    checked={
-                      compactAllSelected ? true : compactSomeSelected ? "indeterminate" : false
-                    }
-                    onCheckedChange={(value) => toggleCompactSelectAll(value === true)}
-                    className="h-4 w-4 flex-none"
-                  />
-                )}
-                <h1
-                  className="min-w-0 flex-1 truncate whitespace-nowrap text-lg font-semibold md:text-xl"
-                  title={mailView === "label" && selectedLabel ? selectedLabel.name : viewTitle}
-                >
-                  {mailView === "label" && selectedLabel ? selectedLabel.name : viewTitle}
-                </h1>
-                <Button
-                  variant="ghost"
-                  size="icon"
-                  className="size-8 flex-none text-muted-foreground"
-                  onClick={refreshMail}
-                  disabled={refreshing || autoRefreshing}
-                  title={autoRefreshing ? uiText("自动刷新中") : uiText("刷新邮件")}
-                >
-                  <RefreshCcw className={cn("h-4 w-4", mailRefreshSpin && "animate-spin")} />
-                </Button>
-                {selectedCountOnPage > 0 && canOrganizeCurrentView && (
-                  <BulkActionMenu
-                    pending={bulkPending}
-                    onAction={runBulkAction}
-                    currentFolder={currentBulkFolder}
-                    archiveAvailable={externalArchiveAvailable}
-                  />
-                )}
-                {selectedCountOnPage > 0 && (
-                  <span className="text-sm text-muted-foreground">
-                    {uiText("已选 {0} 封", [selectedCountOnPage])}
-                  </span>
-                )}
-                {/* 与窄屏一致：有勾选时不提供整箱「全部已读」，避免误把未勾选邮件也标为已读。 */}
-                {selectedCountOnPage === 0 && canOrganizeCurrentView && (
-                  <Button
-                    variant="ghost"
-                    size="icon"
-                    className="size-8 flex-none text-muted-foreground"
-                    aria-label={uiText("全部已读")}
-                    onClick={confirmMarkAllRead}
-                    disabled={
-                      !activeMailboxId ||
-                      markAllRead.isPending ||
-                      (mailView === "folder" && query.trim() !== "") ||
-                      readAllFilterBlocked ||
-                      (mailView !== "folder" && unreadCount === 0)
-                    }
-                    title={
-                      mailView === "folder" && query.trim() !== ""
-                        ? uiText("清空搜索后才能全部已读")
-                        : readAllFilterBlocked
-                          ? uiText("清空筛选后才能全部已读")
-                          : mailView === "folder"
-                            ? uiText("全部已读")
-                            : uiText("当前页标为已读")
-                    }
-                  >
-                    <MailCheck className="h-4 w-4" />
-                  </Button>
-                )}
-                {selectedCountOnPage === 0 && clearableFolderTarget && (
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="sm"
-                    className="h-8 flex-none gap-1 px-2 text-destructive hover:text-destructive"
-                    onClick={confirmClearCurrentFolder}
-                    disabled={clearFolder.isPending || (messageTotalCount ?? 0) === 0}
-                    title={clearableFolderTarget.label}
-                    aria-label={clearableFolderTarget.label}
-                  >
-                    <Trash2 className="h-4 w-4" />
-                    <span className="hidden text-xs xl:inline">{clearableFolderTarget.label}</span>
-                  </Button>
-                )}
-              </div>
-            </div>
-          </div>
-          <ScrollArea
-            key={`mail-page-${mailListScope}-${messagePageIndex}`}
-            className="min-h-0 flex-1"
-          >
-            {(mailView === "external" ? externalMessages.isLoading : messages.isLoading) && (
-              <MessageSkeleton />
-            )}
-            {displayedMessages.map((m) => (
-              <MessageRow
-                key={m.id}
-                message={m}
-                active={selectedId === m.id}
-                checked={compactSelectedIds.includes(m.id)}
-                scheduled={scheduledDraftIds.has(m.id)}
-                onCheckedChange={(checked) => toggleCompactSelect(m.id, checked)}
-                onClick={() => openMessage(m.id)}
-                onContextMenu={(event) => openMessageContextMenu(event, m)}
-                onLongPress={(x, y) => openMessageMenuAt(x, y, m)}
-                onStar={() => toggleStar(m)}
-                canOrganize={canOrganizeCurrentView}
-              />
-            ))}
-            {!(mailView === "external" ? externalMessages.isLoading : messages.isLoading) &&
-              (mailView === "external" ? externalMessages.isError : messages.isError) && (
-                <div role="alert">
-                  <MailEmptyState
-                    tone="danger"
-                    text={errorMessage(
-                      mailView === "external" ? externalMessages.error : messages.error
-                    )}
-                    icon={<TriangleAlert className="h-6 w-6" />}
-                    action={
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        onClick={() =>
-                          void (mailView === "external"
-                            ? externalMessages.refetch()
-                            : messages.refetch())
-                        }
-                      >
-                        {uiText("重试")}
-                      </Button>
-                    }
-                  />
-                </div>
-              )}
-            {!(mailView === "external" ? externalMessages.isLoading : messages.isLoading) &&
-              !(mailView === "external" ? externalMessages.isError : messages.isError) &&
-              visibleMessages.length === 0 && (
-                <MailEmptyState
-                  text={
-                    // 服务端 filter 之外还有一层客户端过滤（打开即标已读）：本页
-                    // 全被过滤掉时列表空白，但页脚仍按整页算「1–20 / N」。
-                    allMessages.length > 0
-                      ? uiText("本页没有符合筛选的邮件，可翻到下一页")
-                      : uiText(emptyMessage)
-                  }
-                  icon={emptyMailIcon(
-                    mailView,
-                    mailView === "external" ? externalFolder : folder,
-                    debouncedQuery.trim() !== ""
-                  )}
-                />
-              )}
-          </ScrollArea>
-          <MailPagination
-            pageIndex={messagePageIndex}
-            pageSize={messagePageSize}
-            itemCount={visibleMessages.length}
-            totalCount={messageTotalCount}
-            hasPreviousPage={hasPreviousMessagePage}
-            hasNextPage={hasNextMessagePage}
-            loading={messagePageLoading}
-            onPageSizeChange={setMailPageSize}
-            onPreviousPage={previousMessagePage}
-            onNextPage={() => void nextMessagePage()}
-          />
-        </div>
-      </ResizablePanel>
-      <ResizableHandle />
+    <>
+      {splitLeftEl ? createPortal(normalMailLeftPane, splitLeftEl) : normalMailLeftPane}
+      {splitRightEl ? createPortal(normalMailRightPane, splitRightEl) : normalMailRightPane}
+    </>
+  )
 
-      <ResizablePanel defaultSize="68%" minSize="44%">
-        <section className="h-full min-h-0">
-          {!selectedId && (
-            <div className="mail-detail-empty relative flex h-full items-center justify-center overflow-hidden p-6 text-muted-foreground">
-              <div className="mail-detail-empty-inner relative text-center">
-                <div className="mail-detail-empty-icon mx-auto mb-4 flex size-16 items-center justify-center rounded-xl border border-border/70 bg-muted/80">
-                  <Mail className="h-7 w-7 text-brand/70" />
-                </div>
-                <p className="text-sm">{uiText("选择一封邮件以查看详情")}</p>
-              </div>
-            </div>
-          )}
-          {detail.isLoading && (
-            <div aria-hidden="true" className="space-y-5 p-5 sm:p-8">
-              <div className="flex items-start justify-between gap-4">
-                <Skeleton className="h-7 w-2/3 max-w-xl" />
-                <div className="hidden shrink-0 gap-2 sm:flex">
-                  <Skeleton className="h-8 w-16" />
-                  <Skeleton className="h-8 w-16" />
-                  <Skeleton className="h-8 w-16" />
-                </div>
-              </div>
-              <div className="flex items-center gap-3 rounded-lg bg-muted/40 p-3">
-                <Skeleton className="size-9 shrink-0 rounded-full" />
-                <div className="min-w-0 flex-1 space-y-2">
-                  <Skeleton className="h-3.5 w-1/3" />
-                  <Skeleton className="h-3 w-2/5" />
-                </div>
-              </div>
-              <div className="space-y-2.5 pt-2">
-                <Skeleton className="h-4 w-full" />
-                <Skeleton className="h-4 w-[92%]" />
-                <Skeleton className="h-4 w-[84%]" />
-                <Skeleton className="h-4 w-[61%]" />
-              </div>
-            </div>
-          )}
-          {detail.isError && !detail.isLoading && (
-            <div role="alert" className="flex h-full items-center justify-center p-6">
-              <div className="mail-empty max-w-md text-center">
-                <div className="mx-auto mb-4 flex size-14 items-center justify-center rounded-xl border border-border/70 bg-muted/80 text-destructive/80">
-                  <TriangleAlert className="h-6 w-6" />
-                </div>
-                <p className="text-sm font-medium text-muted-foreground">
-                  {errorMessage(detail.error)}
-                </p>
-                <Button
-                  className="mt-4"
-                  variant="outline"
-                  size="sm"
-                  onClick={() => void detail.refetch()}
-                >
-                  {uiText("重试")}
-                </Button>
-              </div>
-            </div>
-          )}
-          {selected && (
-            <div className="flex h-full min-h-0 flex-col">
-              <div className="border-b border-border/70 p-5 sm:p-6">
-                <div className="mb-4 flex flex-wrap items-start justify-between gap-3">
-                  {/* basis 14rem：按钮组的 max-content 宽度加上它仍放不进一行时，
-                      整行换行让标题独占一行；否则 flex-1 会把标题压到 0 宽，
-                      长主题就被拆成一字一行。 */}
-                  <h2 className="min-w-0 grow shrink basis-full break-words pr-2 text-xl font-semibold tracking-tight sm:basis-[14rem]">
-                    {selected.subject}
-                  </h2>
-                  <div className="ml-auto flex max-w-full shrink-0 flex-wrap justify-end gap-2">
-                    {canSendSelectedMailbox && (
-                      <Button variant="default" size="sm" onClick={() => openReply(selected)}>
-                        <Reply className="h-4 w-4" />
-                        {uiText("回复")}
-                      </Button>
-                    )}
-                    {canSendSelectedMailbox && (
-                      <Button variant="outline" size="sm" onClick={() => openReplyAll(selected)}>
-                        <ReplyAll className="h-4 w-4" />
-                        {uiText("全部回复")}
-                      </Button>
-                    )}
-                    {canSendSelectedMailbox && (
-                      <Button variant="outline" size="sm" onClick={() => openForward(selected)}>
-                        <Forward className="h-4 w-4" />
-                        {uiText("转发")}
-                      </Button>
-                    )}
-                    {mailView !== "external" && selected.sendQueueId && (
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        onClick={() => openMessageSendTimeline(selected)}
-                      >
-                        <History className="h-4 w-4" />
-                        {uiText("投递时间线")}
-                      </Button>
-                    )}
-                    {canSendSelectedMailbox &&
-                      canOrganizeSelectedMailbox &&
-                      (mailView !== "external" || externalMessagesStoredLocally) && (
-                        <span
-                          aria-hidden="true"
-                          className="mx-0.5 h-5 w-px shrink-0 self-center bg-border/70"
-                        />
-                      )}
-                    {(mailView !== "external" || externalMessagesStoredLocally) &&
-                      canOrganizeSelectedMailbox &&
-                      (mailView !== "external" ||
-                        externalActionAllowed("archive", selected.folder, externalMirrorRoles)) &&
-                      (isArchiveFolder(selected.folder) ? (
-                        <Button
-                          variant="outline"
-                          size="sm"
-                          onClick={() =>
-                            move.mutate({
-                              id: selected.id,
-                              folder: "Inbox",
-                              externalAccountId:
-                                mailView === "external"
-                                  ? selectedExternalAccountId || ""
-                                  : undefined,
-                            })
-                          }
-                        >
-                          <ArchiveRestore className="h-4 w-4" />
-                          {uiText("取消归档")}
-                        </Button>
-                      ) : (
-                        <Button
-                          variant="outline"
-                          size="sm"
-                          onClick={() =>
-                            move.mutate({
-                              id: selected.id,
-                              folder: "Archive",
-                              externalAccountId:
-                                mailView === "external"
-                                  ? selectedExternalAccountId || ""
-                                  : undefined,
-                            })
-                          }
-                        >
-                          <Archive className="h-4 w-4" />
-                          {uiText("归档")}
-                        </Button>
-                      ))}
-                    {canSendSelectedMailbox &&
-                      canOrganizeSelectedMailbox &&
-                      (mailView !== "external" || externalMessagesStoredLocally) && (
-                        <span
-                          aria-hidden="true"
-                          className="mx-0.5 h-5 w-px shrink-0 self-center bg-border/70"
-                        />
-                      )}
-                    {(mailView !== "external" || externalMessagesStoredLocally) &&
-                      canOrganizeSelectedMailbox && (
-                        <Button
-                          variant="ghost"
-                          size="icon"
-                          className="size-8 text-destructive hover:text-destructive"
-                          title={uiText("删除")}
-                          aria-label={uiText("删除")}
-                          onClick={() => confirmDeleteMessage(selected)}
-                        >
-                          <Trash2 className="h-4 w-4" />
-                        </Button>
-                      )}
-                  </div>
-                </div>
-                <MessageMetaPanel
-                  message={selected}
-                  {...(canManageSelectedLabels && mailView !== "external"
-                    ? {
-                        availableLabels: labelItems,
-                        onAddLabel: (label: MailLabel) =>
-                          addLabel.mutate({ id: selected.id, label }),
-                        onRemoveLabel: (labelId: string) =>
-                          removeLabel.mutate({ id: selected.id, labelId }),
-                        labelPending: addLabel.isPending || removeLabel.isPending,
-                      }
-                    : {})}
-                />
-              </div>
-              <ScrollArea className="min-h-0 flex-1">
-                <div className="p-6">
-                  <TranslatableMailBody key={selected.id} message={selected} language={language} />
-                  {selected.attachments && selected.attachments.length > 0 && (
-                    <div className="mt-8 rounded-xl border border-border/70 p-4">
-                      <div className="mb-3 font-medium">{uiText("附件")}</div>
-                      <div className="space-y-2">
-                        {selected.attachments.map((a) => (
-                          <MailAttachment
-                            key={`${selected.id}-${a.id}`}
-                            {...a}
-                            href={attachmentHref(selected, a.id)}
-                            sizeLabel={formatBytes(a.sizeBytes)}
-                            allowed={canDownloadAttachments}
-                          />
-                        ))}
-                      </div>
-                    </div>
-                  )}
-                </div>
-              </ScrollArea>
-            </div>
-          )}
-        </section>
-      </ResizablePanel>
-    </ResizablePanelGroup>
+  // 切换视图时清空任务选中态。
+  React.useEffect(() => {
+    setSelectedTaskId(null)
+  }, [mailView, folder, activeMailboxId, selectedExternalAccountId])
+
+  const desktopSplittable =
+    !isMobile &&
+    displayMode !== "compact" &&
+    canAccessMail &&
+    canReadMail &&
+    (mailboxList.isLoading || hasMailboxes) &&
+    ((mailView === "scheduled" && canScheduleSelectedMailbox) ||
+      (mailView === "sendQueue" && canViewSendQueue) ||
+      (mailView !== "scheduled" && mailView !== "sendQueue"))
+
+  const renderedContent = desktopSplittable ? (
+    <>
+      <ResizablePanelGroup direction="horizontal" className="min-h-0 flex-1">
+        <ResizablePanel defaultSize="28%" minSize="22%" maxSize="38%">
+          <div ref={setSplitLeftEl} className="flex h-full min-h-0 flex-col" />
+        </ResizablePanel>
+        <ResizableHandle />
+        <ResizablePanel defaultSize="72%" minSize="44%">
+          <section className="h-full min-h-0">
+            <div ref={setSplitRightEl} className="h-full min-h-0" />
+          </section>
+        </ResizablePanel>
+      </ResizablePanelGroup>
+      {/* 任务视图组件只挂载一次，通过 portal 把左列表与右详情投射进上面常驻的两个面板 */}
+      {mailView === "scheduled" || mailView === "sendQueue" ? contentView : null}
+    </>
+  ) : (
+    contentView
   )
 
   return (
@@ -5043,7 +5085,7 @@ export function MailPage() {
                 )}
               </header>
             )}
-            <section className="flex min-h-0 flex-1 flex-col">{contentView}</section>
+            <section className="flex min-h-0 flex-1 flex-col">{renderedContent}</section>
           </div>
         ) : (
           <ResizablePanelGroup direction="horizontal" className="h-full min-h-0 w-full">
@@ -5064,7 +5106,7 @@ export function MailPage() {
             </ResizablePanel>
             <ResizableHandle />
             <ResizablePanel defaultSize="85%" minSize="60%">
-              <section className="flex h-full min-h-0 flex-col">{contentView}</section>
+              <section className="flex h-full min-h-0 flex-col">{renderedContent}</section>
             </ResizablePanel>
           </ResizablePanelGroup>
         )}
@@ -5563,6 +5605,10 @@ type ScheduledStatusFilter = "all" | ScheduledSend["status"]
 function ScheduledSendView(props: {
   mobile: boolean
   dense: boolean
+  portalLeft?: HTMLDivElement | null
+  portalRight?: HTMLDivElement | null
+  selectedTaskId: string | null
+  onSelectedTaskChange: (id: string | null) => void
   items: ScheduledSend[]
   total: number
   loading: boolean
@@ -5575,7 +5621,6 @@ function ScheduledSendView(props: {
   cancelingId: string
   onCancel: (item: ScheduledSend) => void
   onBatchCancel: (items: ScheduledSend[]) => void
-  batchPending: boolean
   onOpenDraft?: (draftId: string) => void
   canMutate: boolean
   pageIndex: number
@@ -5737,6 +5782,10 @@ function ScheduledSendView(props: {
     <MailboxStyleListView
       mobile={props.mobile}
       dense={props.dense}
+      portalLeft={props.portalLeft}
+      portalRight={props.portalRight}
+      selectedTaskId={props.selectedTaskId}
+      onSelectedTaskChange={props.onSelectedTaskChange}
       title={uiText("定时发送")}
       rows={rows}
       total={props.total}
@@ -5821,6 +5870,10 @@ const sendQueueStatusOptions: { value: SendQueueStatus | "all"; label: string }[
 function SendQueueView({
   mobile,
   dense,
+  portalLeft,
+  portalRight,
+  selectedTaskId,
+  onSelectedTaskChange,
   items,
   total,
   nextCursor,
@@ -5858,6 +5911,10 @@ function SendQueueView({
 }: {
   mobile: boolean
   dense: boolean
+  portalLeft?: HTMLDivElement | null
+  portalRight?: HTMLDivElement | null
+  selectedTaskId: string | null
+  onSelectedTaskChange: (id: string | null) => void
   items: SendQueueItem[]
   total: number
   nextCursor: string
@@ -5880,7 +5937,6 @@ function SendQueueView({
   onRetry: (item: SendQueueItem) => void
   onCancel: (item: SendQueueItem) => void
   onBatchCancel: (items: SendQueueItem[]) => void
-  batchPending: boolean
   onBatchRetry?: (items: SendQueueItem[]) => void
   onAudit: (item: SendQueueItem) => void
   onClearQueue: () => void
@@ -6103,6 +6159,10 @@ function SendQueueView({
       <MailboxStyleListView
         mobile={mobile}
         dense={dense}
+        portalLeft={portalLeft}
+        portalRight={portalRight}
+        selectedTaskId={selectedTaskId}
+        onSelectedTaskChange={onSelectedTaskChange}
         title={uiText("发送队列")}
         rows={rows}
         total={total}
@@ -6234,6 +6294,10 @@ type TaskMailRow = { id: string; message: MailMessage; raw: unknown }
 function MailboxStyleListView({
   mobile,
   dense,
+  portalLeft,
+  portalRight,
+  selectedTaskId,
+  onSelectedTaskChange,
   title,
   rows,
   total,
@@ -6263,6 +6327,10 @@ function MailboxStyleListView({
 }: {
   mobile: boolean
   dense: boolean
+  portalLeft?: HTMLDivElement | null
+  portalRight?: HTMLDivElement | null
+  selectedTaskId: string | null
+  onSelectedTaskChange: (id: string | null) => void
   title: string
   rows: TaskMailRow[]
   total: number
@@ -6292,14 +6360,17 @@ function MailboxStyleListView({
 }) {
   useUiLanguage()
 
-  const [selectedId, setSelectedId] = React.useState<string | null>(null)
+  const selectedId = selectedTaskId
+  const setSelectedId = onSelectedTaskChange
   const [checkedIds, setCheckedIds] = React.useState<string[]>([])
   const compactMode = mobile || dense
 
   React.useEffect(() => {
-    if (selectedId && !rows.some((row) => row.id === selectedId)) setSelectedId(null)
+    if (compactMode && selectedId && !rows.some((row) => row.id === selectedId)) {
+      setSelectedId(null)
+    }
     setCheckedIds((prev) => prev.filter((id) => rows.some((row) => row.id === id)))
-  }, [rows, selectedId])
+  }, [rows, selectedId, compactMode, setSelectedId])
 
   const canOrganize = !!onBatchCancel
   const checkedRows = rows.filter((row) => checkedIds.includes(row.id))
@@ -6552,68 +6623,72 @@ function MailboxStyleListView({
     )
   }
 
-  return (
-    <ResizablePanelGroup direction="horizontal" className="min-h-0 flex-1">
-      <ResizablePanel defaultSize="28%" minSize="22%" maxSize="38%">
-        <div className="flex h-full min-h-0 flex-col">
-          <div className="relative z-20 shrink-0 px-4 pb-3 pt-3">
-            <div className="flex items-center gap-2">
-              {searchInput("搜索主题、收件人...", "h-9 text-sm")}
-              {filterMenu}
-            </div>
-          </div>
-          <div className="shrink-0 border-b border-border/70 p-3 md:p-4">
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex min-w-0 flex-1 items-center gap-2">
-                {canOrganize && (
-                  <Checkbox
-                    aria-label={uiText("选择当前页任务")}
-                    checked={allChecked ? true : someChecked ? "indeterminate" : false}
-                    onCheckedChange={(value) => toggleSelectAll(value === true)}
-                    className="h-4 w-4 flex-none"
-                  />
-                )}
-                <h1 className="min-w-0 flex-1 truncate whitespace-nowrap text-lg font-semibold md:text-xl">
-                  {title}
-                </h1>
-                {checkedCount > 0 ? (
-                  <>
-                    <span className="text-xs tabular-nums text-muted-foreground">
-                      {uiText("已选 {0}", [checkedCount])}
-                    </span>
-                    {batchActionMenu}
-                  </>
-                ) : (
-                  toolbarActions
-                )}
-              </div>
-            </div>
-          </div>
-          {listContent}
-          {pagination}
+  const desktopLeftPane = (
+    <div className="flex h-full min-h-0 flex-col">
+      <div className="relative z-20 shrink-0 px-4 pb-3 pt-3">
+        <div className="flex items-center gap-2">
+          {searchInput("搜索主题、收件人...", "h-9 text-sm")}
+          {filterMenu}
         </div>
-      </ResizablePanel>
-      <ResizableHandle />
-      <ResizablePanel defaultSize="72%" minSize="44%">
-        <section className="h-full min-h-0">
-          {selectedId ? (
-            renderDetail(selectedId, () => setSelectedId(null))
-          ) : (
-            <div className="mail-detail-empty relative flex h-full items-center justify-center overflow-hidden p-6 text-muted-foreground">
-              <div className="mail-detail-empty-inner relative text-center">
-                <div className="mail-detail-empty-icon mx-auto mb-4 flex size-16 items-center justify-center rounded-xl border border-border/70 bg-muted/80">
-                  <Mail className="h-7 w-7 text-brand/70" />
-                </div>
-                <p className="text-sm">{uiText("点击一封任务以查看详情")}</p>
-              </div>
-            </div>
-          )}
-        </section>
-      </ResizablePanel>
-    </ResizablePanelGroup>
+      </div>
+      <div className="shrink-0 border-b border-border/70 p-3 md:p-4">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex min-w-0 flex-1 items-center gap-2">
+            {canOrganize && (
+              <Checkbox
+                aria-label={uiText("选择当前页任务")}
+                checked={allChecked ? true : someChecked ? "indeterminate" : false}
+                onCheckedChange={(value) => toggleSelectAll(value === true)}
+                className="h-4 w-4 flex-none"
+              />
+            )}
+            <h1 className="min-w-0 flex-1 truncate whitespace-nowrap text-lg font-semibold md:text-xl">
+              {title}
+            </h1>
+            {checkedCount > 0 ? (
+              <>
+                <span className="text-xs tabular-nums text-muted-foreground">
+                  {uiText("已选 {0}", [checkedCount])}
+                </span>
+                {batchActionMenu}
+              </>
+            ) : (
+              toolbarActions
+            )}
+          </div>
+        </div>
+      </div>
+      {listContent}
+      {pagination}
+    </div>
+  )
+  const desktopDetailPane = selectedId ? (
+    renderDetail(selectedId, () => setSelectedId(null))
+  ) : (
+    <div className="mail-detail-empty relative flex h-full items-center justify-center overflow-hidden p-6 text-muted-foreground">
+      <div className="mail-detail-empty-inner relative text-center">
+        <div className="mail-detail-empty-icon mx-auto mb-4 flex size-16 items-center justify-center rounded-xl border border-border/70 bg-muted/80">
+          <Mail className="h-7 w-7 text-brand/70" />
+        </div>
+        <p className="text-sm">{uiText("选择一封邮件以查看详情")}</p>
+      </div>
+    </div>
+  )
+  if (portalLeft || portalRight) {
+    return (
+      <>
+        {portalLeft && createPortal(desktopLeftPane, portalLeft)}
+        {portalRight && createPortal(desktopDetailPane, portalRight)}
+      </>
+    )
+  }
+  return (
+    <>
+      {desktopLeftPane}
+      {desktopDetailPane}
+    </>
   )
 }
-
 function SendQueueStatusBadge({
   status,
   retrying,
