@@ -430,16 +430,37 @@ func sendSMTPWithConfig(cfg Config, from string, recipients []string, mimeBytes 
 	if cfg.SMTPUsername != "" {
 		auth = smtp.PlainAuth("", cfg.SMTPUsername, cfg.SMTPPassword, cfg.SMTPHost)
 	}
+	// 本机回环投递（后端 → 容器内 Postfix 127.0.0.1）时，Postfix 的证书只签发给了
+	// mail.alxjh.cn 等 DNS 名、不含 127.0.0.1 IP SAN。用 IP 当 TLS ServerName 会报
+	// "cannot validate certificate for 127.0.0.1"，导致所有外投邮件在本地握手失败。
+	// 回环连接改用本机域名 PublicHostname 做证书名校验（仍完整校验证书链与有效期）。
+	tlsServerName := cfg.SMTPHost
+	if isLoopbackSMTPHost(cfg.SMTPHost) && strings.TrimSpace(cfg.PublicHostname) != "" {
+		tlsServerName = strings.TrimSpace(cfg.PublicHostname)
+	}
 	if !cfg.SMTPRequireTLS {
-		return sendSMTPPlain(addr, cfg.SMTPHost, auth, from, recipients, mimeBytes)
+		return sendSMTPPlainTLSName(addr, cfg.SMTPHost, tlsServerName, auth, from, recipients, mimeBytes)
 	}
 	if cfg.SMTPPort == "465" {
 		return sendSMTPImplicitTLS(addr, cfg.SMTPHost, auth, from, recipients, mimeBytes)
 	}
-	return sendSMTPStartTLS(addr, cfg.SMTPHost, auth, from, recipients, mimeBytes)
+	return sendSMTPStartTLS(addr, tlsServerName, auth, from, recipients, mimeBytes)
+}
+
+func isLoopbackSMTPHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if h == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(strings.Trim(h, "[]"))
+	return ip != nil && ip.IsLoopback()
 }
 
 func sendSMTPPlain(addr, host string, auth smtp.Auth, from string, recipients []string, mimeBytes []byte) (smtpSendResult, error) {
+	return sendSMTPPlainTLSName(addr, host, host, auth, from, recipients, mimeBytes)
+}
+
+func sendSMTPPlainTLSName(addr, host, tlsName string, auth smtp.Auth, from string, recipients []string, mimeBytes []byte) (smtpSendResult, error) {
 	conn, err := net.DialTimeout("tcp", addr, 10*time.Second)
 	if err != nil {
 		return smtpSendResult{}, err
@@ -453,7 +474,7 @@ func sendSMTPPlain(addr, host string, auth smtp.Auth, from string, recipients []
 	// R7 BUG-006：未强制 TLS 时也做机会式 STARTTLS；仅在中继未通告时才明文继续。
 	// 通告了却升级失败则报错，不回退明文（避免降级）。
 	if ok, _ := client.Extension("STARTTLS"); ok {
-		if err := client.StartTLS(&tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}); err != nil {
+		if err := client.StartTLS(&tls.Config{ServerName: tlsName, MinVersion: tls.VersionTLS12}); err != nil {
 			return smtpSendResult{}, err
 		}
 	}

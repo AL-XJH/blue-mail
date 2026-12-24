@@ -110,8 +110,11 @@ export function deliveryErrorMessage(error: unknown): string {
   if (raw.toLowerCase().includes("delivery outcome unknown")) {
     return "投递结果未知：服务器可能已经收下，为避免重复投递不会自动重试"
   }
-  // 只展示 SMTP 应答本身。多行协议文本、TLS/网络内部错误（dial tcp、EOF、
-  // x509 等）对用户没有可操作信息，仍回通用提示。
+  // 只展示 SMTP 应答本身。多行协议文本、TLS/网络内部错误（dial tcp、EOF）
+  // 对用户没有可操作信息，仍回通用提示；但 TLS 证书校验失败单独说明，避免误报成「连不上服务器」。
+  if (raw.toLowerCase().includes("x509") || raw.toLowerCase().includes("tls:")) {
+    return "邮件服务器 TLS 证书校验失败，请联系管理员检查本机邮件服务证书"
+  }
   const firstLine = raw.split(/\r?\n/, 1)[0].trim()
   if (/^[45]\d\d(?:[ -]|$)/.test(firstLine)) {
     return firstLine.length > 200 ? `${firstLine.slice(0, 200)}…` : firstLine
