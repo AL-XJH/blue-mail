@@ -18,7 +18,6 @@ import {
   useQueryClient,
 } from "@tanstack/react-query"
 import { useNavigate, useSearchParams } from "react-router-dom"
-import { createPortal } from "react-dom"
 import type { PanelImperativeHandle } from "react-resizable-panels"
 import {
   Archive,
@@ -531,10 +530,6 @@ export function MailPage() {
   const [darkMode, setDarkMode] = React.useState(getInitialTheme)
   const [language] = useLanguage()
   const [displayMode] = useDisplayMode()
-  // 桌面双栏单实例挂载：切视图只换左右面板内容，分栏不重新初始化、宽度纹丝不动。
-  const [splitLeftEl, setSplitLeftEl] = React.useState<HTMLDivElement | null>(null)
-  const [splitRightEl, setSplitRightEl] = React.useState<HTMLDivElement | null>(null)
-  const [selectedTaskId, setSelectedTaskId] = React.useState<string | null>(null)
   const isMobile = useIsMobile()
 
   // 手机端读邮件时往 history 里压一条记录：
@@ -4340,6 +4335,14 @@ export function MailPage() {
     }
   }
 
+  const [selectedTaskId, setSelectedTaskId] = React.useState<string | null>(null)
+  const [checkedTaskIds, setCheckedTaskIds] = React.useState<string[]>([])
+
+  React.useEffect(() => {
+    setSelectedTaskId(null)
+    setCheckedTaskIds([])
+  }, [mailView, folder, activeMailboxId, selectedExternalAccountId])
+
   const normalMailLeftPane = (
     <div className="flex h-full min-h-0 flex-col">
       <div className="flex h-full min-h-0 flex-col">
@@ -4761,6 +4764,7 @@ export function MailPage() {
       )}
     </section>
   )
+
   const contentView = !canAccessMail ? (
     <PermissionEmptyState
       title={uiText("无邮箱前台权限")}
@@ -4777,12 +4781,11 @@ export function MailPage() {
     <NoMailboxState onOpenSettings={openSettings} />
   ) : mailView === "scheduled" && canScheduleSelectedMailbox ? (
     <ScheduledSendView
-      mobile={isMobile}
-      dense={displayMode === "compact"}
-      portalLeft={isMobile || displayMode === "compact" ? undefined : splitLeftEl}
-      portalRight={isMobile || displayMode === "compact" ? undefined : splitRightEl}
+      part="both"
       selectedTaskId={selectedTaskId}
       onSelectedTaskChange={setSelectedTaskId}
+      checkedTaskIds={checkedTaskIds}
+      onCheckedTaskIdsChange={setCheckedTaskIds}
       items={visibleScheduledItems}
       total={filteredScheduledItems.length}
       loading={scheduledSends.isLoading}
@@ -4795,6 +4798,7 @@ export function MailPage() {
       cancelingId={cancelingScheduledId}
       onCancel={(item) => cancelScheduledSend.mutate(item)}
       onBatchCancel={confirmBatchCancelScheduled}
+      batchPending={batchCancelScheduled.isPending}
       canMutate={canScheduleSelectedMailbox}
       pageIndex={scheduledPageIndex}
       pageSize={scheduledPageSize}
@@ -4812,12 +4816,11 @@ export function MailPage() {
     />
   ) : mailView === "sendQueue" && canViewSendQueue ? (
     <SendQueueView
-      mobile={isMobile}
-      dense={displayMode === "compact"}
-      portalLeft={isMobile || displayMode === "compact" ? undefined : splitLeftEl}
-      portalRight={isMobile || displayMode === "compact" ? undefined : splitRightEl}
+      part="both"
       selectedTaskId={selectedTaskId}
       onSelectedTaskChange={setSelectedTaskId}
+      checkedTaskIds={checkedTaskIds}
+      onCheckedTaskIdsChange={setCheckedTaskIds}
       items={visibleSendQueueItems}
       total={sendQueueTotal}
       nextCursor={sendQueue.data?.nextCursor || ""}
@@ -4847,6 +4850,7 @@ export function MailPage() {
       onRetry={(item) => retrySendQueue.mutate(item)}
       onCancel={(item) => cancelSendQueue.mutate(item)}
       onBatchCancel={confirmBatchCancelSendQueue}
+      batchPending={batchCancelSendQueue.isPending}
       onBatchRetry={(items) => {
         items
           .filter((i) => i.status === "failed" && i.retryable !== false)
@@ -4993,16 +4997,94 @@ export function MailPage() {
       language={language}
     />
   ) : (
-    <>
-      {splitLeftEl ? createPortal(normalMailLeftPane, splitLeftEl) : normalMailLeftPane}
-      {splitRightEl ? createPortal(normalMailRightPane, splitRightEl) : normalMailRightPane}
-    </>
+    normalMailLeftPane
   )
 
-  // 切换视图时清空任务选中态。
-  React.useEffect(() => {
-    setSelectedTaskId(null)
-  }, [mailView, folder, activeMailboxId, selectedExternalAccountId])
+  const renderTaskPane = (part: "left" | "right") =>
+    mailView === "scheduled" && canScheduleSelectedMailbox ? (
+      <ScheduledSendView
+        part={part}
+        selectedTaskId={selectedTaskId}
+        onSelectedTaskChange={setSelectedTaskId}
+        checkedTaskIds={checkedTaskIds}
+        onCheckedTaskIdsChange={setCheckedTaskIds}
+        items={visibleScheduledItems}
+        total={filteredScheduledItems.length}
+        loading={scheduledSends.isLoading}
+        refreshing={scheduledSends.isFetching}
+        query={query}
+        onQueryChange={setQuery}
+        statusFilter={scheduledStatusFilter}
+        onStatusFilterChange={setScheduledStatusFilter}
+        onRefresh={() => void scheduledSends.refetch()}
+        cancelingId={cancelingScheduledId}
+        onCancel={(item) => cancelScheduledSend.mutate(item)}
+        onBatchCancel={confirmBatchCancelScheduled}
+        batchPending={batchCancelScheduled.isPending}
+        canMutate={canScheduleSelectedMailbox}
+        pageIndex={scheduledPageIndex}
+        pageSize={scheduledPageSize}
+        onPageIndexChange={setScheduledPageIndex}
+        onPageSizeChange={(size) => {
+          setScheduledPageSize(size)
+          setScheduledPageIndex(0)
+        }}
+      />
+    ) : mailView === "sendQueue" && canViewSendQueue ? (
+      <SendQueueView
+        part={part}
+        selectedTaskId={selectedTaskId}
+        onSelectedTaskChange={setSelectedTaskId}
+        checkedTaskIds={checkedTaskIds}
+        onCheckedTaskIdsChange={setCheckedTaskIds}
+        items={visibleSendQueueItems}
+        total={sendQueueTotal}
+        nextCursor={sendQueue.data?.nextCursor || ""}
+        onAdvancePage={(cursor) => advanceSendQueueCursor(cursor)}
+        loading={sendQueue.isLoading}
+        refreshing={sendQueue.isFetching}
+        onRefresh={() => void sendQueue.refetch()}
+        status={sendQueueStatus}
+        messageId={sendQueueMessageId}
+        recipient={sendQueueRecipient}
+        from={sendQueueFrom}
+        to={sendQueueTo}
+        pendingId={sendQueuePendingId}
+        onStatusChange={setSendQueueStatus}
+        onMessageIdChange={setSendQueueMessageId}
+        onRecipientChange={setSendQueueRecipient}
+        onFromChange={setSendQueueFrom}
+        onToChange={setSendQueueTo}
+        onClearFilters={() => {
+          setSendQueueMessageId("")
+          setSendQueueRecipient("")
+          setSendQueueFrom("")
+          setSendQueueTo("")
+          setSendQueueStatus("all")
+          setQuery("")
+        }}
+        onRetry={(item) => retrySendQueue.mutate(item)}
+        onCancel={(item) => cancelSendQueue.mutate(item)}
+        onBatchCancel={confirmBatchCancelSendQueue}
+        batchPending={batchCancelSendQueue.isPending}
+        onBatchRetry={(items) => {
+          items
+            .filter((i) => i.status === "failed" && i.retryable !== false)
+            .forEach((i) => retrySendQueue.mutate(i))
+        }}
+        onAudit={(item) => setSendQueueAuditId(item.id)}
+        onClearQueue={confirmClearSendQueue}
+        clearing={clearSendQueue.isPending}
+        activeCount={sendQueueCount}
+        canMutate={canSendSelectedMailbox}
+        searchQuery={query}
+        onSearchQueryChange={setQuery}
+        pageIndex={sendQueuePageIndex}
+        pageSize={sendQueuePageSize}
+        onPreviousPage={() => setSendQueuePageIndex((p) => Math.max(0, p - 1))}
+        onPageSizeChange={(size) => setSendQueuePageSize(size)}
+      />
+    ) : null
 
   const desktopSplittable =
     !isMobile &&
@@ -5015,21 +5097,21 @@ export function MailPage() {
       (mailView !== "scheduled" && mailView !== "sendQueue"))
 
   const renderedContent = desktopSplittable ? (
-    <>
-      <ResizablePanelGroup direction="horizontal" className="min-h-0 flex-1">
-        <ResizablePanel defaultSize="28%" minSize="22%" maxSize="38%">
-          <div ref={setSplitLeftEl} className="flex h-full min-h-0 flex-col" />
-        </ResizablePanel>
-        <ResizableHandle />
-        <ResizablePanel defaultSize="72%" minSize="44%">
-          <section className="h-full min-h-0">
-            <div ref={setSplitRightEl} className="h-full min-h-0" />
-          </section>
-        </ResizablePanel>
-      </ResizablePanelGroup>
-      {/* 任务视图组件只挂载一次，通过 portal 把左列表与右详情投射进上面常驻的两个面板 */}
-      {mailView === "scheduled" || mailView === "sendQueue" ? contentView : null}
-    </>
+    <ResizablePanelGroup direction="horizontal" className="min-h-0 flex-1">
+      <ResizablePanel defaultSize="28%" minSize="22%" maxSize="38%">
+        {mailView === "scheduled" || mailView === "sendQueue"
+          ? renderTaskPane("left")
+          : normalMailLeftPane}
+      </ResizablePanel>
+      <ResizableHandle />
+      <ResizablePanel defaultSize="72%" minSize="44%">
+        <section className="h-full min-h-0">
+          {mailView === "scheduled" || mailView === "sendQueue"
+            ? renderTaskPane("right")
+            : normalMailRightPane}
+        </section>
+      </ResizablePanel>
+    </ResizablePanelGroup>
   ) : (
     contentView
   )
@@ -5603,12 +5685,11 @@ function PermissionEmptyState({
 type ScheduledStatusFilter = "all" | ScheduledSend["status"]
 
 function ScheduledSendView(props: {
-  mobile: boolean
-  dense: boolean
-  portalLeft?: HTMLDivElement | null
-  portalRight?: HTMLDivElement | null
+  part?: "left" | "right" | "both"
   selectedTaskId: string | null
   onSelectedTaskChange: (id: string | null) => void
+  checkedTaskIds: string[]
+  onCheckedTaskIdsChange: React.Dispatch<React.SetStateAction<string[]>>
   items: ScheduledSend[]
   total: number
   loading: boolean
@@ -5621,6 +5702,7 @@ function ScheduledSendView(props: {
   cancelingId: string
   onCancel: (item: ScheduledSend) => void
   onBatchCancel: (items: ScheduledSend[]) => void
+  batchPending: boolean
   onOpenDraft?: (draftId: string) => void
   canMutate: boolean
   pageIndex: number
@@ -5698,7 +5780,7 @@ function ScheduledSendView(props: {
         <div className="border-b border-border/70 p-5 sm:p-6">
           <div className="mb-4 flex flex-wrap items-start justify-between gap-3">
             <div className="flex min-w-0 basis-full items-center gap-2 sm:basis-auto">
-              {props.mobile && (
+              {props.part === "both" && (
                 <Button
                   variant="ghost"
                   size="icon"
@@ -5780,12 +5862,11 @@ function ScheduledSendView(props: {
 
   return (
     <MailboxStyleListView
-      mobile={props.mobile}
-      dense={props.dense}
-      portalLeft={props.portalLeft}
-      portalRight={props.portalRight}
+      part={props.part}
       selectedTaskId={props.selectedTaskId}
       onSelectedTaskChange={props.onSelectedTaskChange}
+      checkedTaskIds={props.checkedTaskIds}
+      onCheckedTaskIdsChange={props.onCheckedTaskIdsChange}
       title={uiText("定时发送")}
       rows={rows}
       total={props.total}
@@ -5868,12 +5949,11 @@ const sendQueueStatusOptions: { value: SendQueueStatus | "all"; label: string }[
 ]
 
 function SendQueueView({
-  mobile,
-  dense,
-  portalLeft,
-  portalRight,
+  part,
   selectedTaskId,
   onSelectedTaskChange,
+  checkedTaskIds,
+  onCheckedTaskIdsChange,
   items,
   total,
   nextCursor,
@@ -5909,12 +5989,11 @@ function SendQueueView({
   onPreviousPage,
   onPageSizeChange,
 }: {
-  mobile: boolean
-  dense: boolean
-  portalLeft?: HTMLDivElement | null
-  portalRight?: HTMLDivElement | null
+  part?: "left" | "right" | "both"
   selectedTaskId: string | null
   onSelectedTaskChange: (id: string | null) => void
+  checkedTaskIds: string[]
+  onCheckedTaskIdsChange: React.Dispatch<React.SetStateAction<string[]>>
   items: SendQueueItem[]
   total: number
   nextCursor: string
@@ -5937,6 +6016,7 @@ function SendQueueView({
   onRetry: (item: SendQueueItem) => void
   onCancel: (item: SendQueueItem) => void
   onBatchCancel: (items: SendQueueItem[]) => void
+  batchPending: boolean
   onBatchRetry?: (items: SendQueueItem[]) => void
   onAudit: (item: SendQueueItem) => void
   onClearQueue: () => void
@@ -6016,7 +6096,7 @@ function SendQueueView({
         <div className="border-b border-border/70 p-5 sm:p-6">
           <div className="mb-4 flex flex-wrap items-start justify-between gap-3">
             <div className="flex min-w-0 basis-full items-center gap-2 sm:basis-auto">
-              {mobile && (
+              {part === "both" && (
                 <Button
                   variant="ghost"
                   size="icon"
@@ -6157,12 +6237,11 @@ function SendQueueView({
   return (
     <>
       <MailboxStyleListView
-        mobile={mobile}
-        dense={dense}
-        portalLeft={portalLeft}
-        portalRight={portalRight}
+        part={part}
         selectedTaskId={selectedTaskId}
         onSelectedTaskChange={onSelectedTaskChange}
+        checkedTaskIds={checkedTaskIds}
+        onCheckedTaskIdsChange={onCheckedTaskIdsChange}
         title={uiText("发送队列")}
         rows={rows}
         total={total}
@@ -6292,12 +6371,11 @@ function SendQueueView({
 type TaskMailRow = { id: string; message: MailMessage; raw: unknown }
 
 function MailboxStyleListView({
-  mobile,
-  dense,
-  portalLeft,
-  portalRight,
+  part = "both",
   selectedTaskId,
   onSelectedTaskChange,
+  checkedTaskIds,
+  onCheckedTaskIdsChange,
   title,
   rows,
   total,
@@ -6325,12 +6403,11 @@ function MailboxStyleListView({
   onPreviousPage,
   renderDetail,
 }: {
-  mobile: boolean
-  dense: boolean
-  portalLeft?: HTMLDivElement | null
-  portalRight?: HTMLDivElement | null
+  part?: "left" | "right" | "both"
   selectedTaskId: string | null
   onSelectedTaskChange: (id: string | null) => void
+  checkedTaskIds: string[]
+  onCheckedTaskIdsChange: React.Dispatch<React.SetStateAction<string[]>>
   title: string
   rows: TaskMailRow[]
   total: number
@@ -6362,15 +6439,15 @@ function MailboxStyleListView({
 
   const selectedId = selectedTaskId
   const setSelectedId = onSelectedTaskChange
-  const [checkedIds, setCheckedIds] = React.useState<string[]>([])
-  const compactMode = mobile || dense
+  const checkedIds = checkedTaskIds
+  const setCheckedIds = onCheckedTaskIdsChange
+  const compactMode = useIsMobile() || part === "both"
 
   React.useEffect(() => {
-    if (compactMode && selectedId && !rows.some((row) => row.id === selectedId)) {
-      setSelectedId(null)
+    if (part === "left") {
+      setCheckedIds((prev) => prev.filter((id) => rows.some((row) => row.id === id)))
     }
-    setCheckedIds((prev) => prev.filter((id) => rows.some((row) => row.id === id)))
-  }, [rows, selectedId, compactMode, setSelectedId])
+  }, [rows, part, setCheckedIds])
 
   const canOrganize = !!onBatchCancel
   const checkedRows = rows.filter((row) => checkedIds.includes(row.id))
@@ -6623,7 +6700,7 @@ function MailboxStyleListView({
     )
   }
 
-  const desktopLeftPane = (
+  const leftPane = (
     <div className="flex h-full min-h-0 flex-col">
       <div className="relative z-20 shrink-0 px-4 pb-3 pt-3">
         <div className="flex items-center gap-2">
@@ -6662,33 +6739,55 @@ function MailboxStyleListView({
       {pagination}
     </div>
   )
-  const desktopDetailPane = selectedId ? (
-    renderDetail(selectedId, () => setSelectedId(null))
-  ) : (
-    <div className="mail-detail-empty relative flex h-full items-center justify-center overflow-hidden p-6 text-muted-foreground">
-      <div className="mail-detail-empty-inner relative text-center">
-        <div className="mail-detail-empty-icon mx-auto mb-4 flex size-16 items-center justify-center rounded-xl border border-border/70 bg-muted/80">
-          <Mail className="h-7 w-7 text-brand/70" />
+  const rightPane = (
+    <section className="h-full min-h-0">
+      {selectedId ? (
+        renderDetail(selectedId, () => setSelectedId(null))
+      ) : (
+        <div className="mail-detail-empty relative flex h-full items-center justify-center overflow-hidden p-6 text-muted-foreground">
+          <div className="mail-detail-empty-inner relative text-center">
+            <div className="mail-detail-empty-icon mx-auto mb-4 flex size-16 items-center justify-center rounded-xl border border-border/70 bg-muted/80">
+              <Mail className="h-7 w-7 text-brand/70" />
+            </div>
+            <p className="text-sm">{uiText("点击一封任务以查看详情")}</p>
+          </div>
         </div>
-        <p className="text-sm">{uiText("选择一封邮件以查看详情")}</p>
+      )}
+    </section>
+  )
+  if (part === "left") return leftPane
+  if (part === "right") return rightPane
+  return (
+    <div className="flex min-h-0 flex-1 flex-col bg-background">
+      <div className="flex min-h-12 shrink-0 items-center justify-between gap-2 border-b border-border/70 px-2 sm:px-4">
+        <div className="flex min-w-0 flex-1 items-center gap-2">
+          {canOrganize && (
+            <Checkbox
+              aria-label={uiText("选择当前页任务")}
+              checked={allChecked ? true : someChecked ? "indeterminate" : false}
+              onCheckedChange={(value) => toggleSelectAll(value === true)}
+              className="flex-none"
+            />
+          )}
+          {searchInput("搜索主题、收件人...", "h-8 text-xs")}
+        </div>
+        <div className="flex shrink-0 items-center gap-1">
+          {checkedCount > 0 ? (
+            batchActionMenu
+          ) : (
+            <>
+              {filterMenu}
+              {toolbarActions}
+            </>
+          )}
+        </div>
       </div>
+      {listContent}
+      {pagination}
     </div>
   )
-  if (portalLeft || portalRight) {
-    return (
-      <>
-        {portalLeft && createPortal(desktopLeftPane, portalLeft)}
-        {portalRight && createPortal(desktopDetailPane, portalRight)}
-      </>
-    )
-  }
-  return (
-    <>
-      {desktopLeftPane}
-      {desktopDetailPane}
-    </>
-  )
 }
+
 function SendQueueStatusBadge({
   status,
   retrying,
