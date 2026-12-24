@@ -312,8 +312,7 @@ export function CompactMessageRow({
   )
 }
 
-// 验证码徽标：列表行（桌面 MessageRow / 手机 CompactMessageRow）共用同一份复制逻辑。
-// 手机端走 CompactMessageRow，之前压根没渲染这个徽标，所以「电脑能看到、手机看不到」。
+// 验证码徽标：极简终端码样式（细描边浅灰框 + 等宽粗体数字），位置固定在摘要行最左侧。
 function VerificationCodeChip({ code }: { code: string }) {
   useUiLanguage()
   const { toast } = useToast()
@@ -333,15 +332,15 @@ function VerificationCodeChip({ code }: { code: string }) {
       type="button"
       variant="ghost"
       data-copied={copied ? "true" : undefined}
+      aria-label={copied ? uiText("已复制") : uiText("复制验证码")}
       className={cn(
-        "verification-code-chip inline-flex h-5 w-[88px] sm:w-[124px] shrink-0 cursor-pointer items-center justify-center gap-1 rounded-md border px-1.5 py-0 font-mono text-xs font-normal leading-none [&_svg]:size-3",
-        "transition-[background-color,border-color,color,box-shadow,transform] duration-150 ease-out-quart",
-        "active:scale-[0.94]",
+        "verification-code-chip group/code inline-flex h-[22px] shrink-0 cursor-pointer items-center gap-1.5 rounded-md border px-2 py-0 leading-none",
+        "transition-[background-color,border-color,color] duration-150 ease-out-quart active:scale-[0.98]",
         copied
-          ? "border-success-border bg-success-soft text-success-strong ring-1 ring-success-border/60 dark:text-success"
-          : "border-brand/25 bg-brand-soft/60 text-brand-strong hover:border-brand/40 hover:bg-brand-soft"
+          ? "border-success-border bg-success-soft text-success-strong dark:text-success"
+          : "border-border/70 bg-muted/50 text-foreground hover:border-border hover:bg-accent"
       )}
-      title={uiText("复制验证码")}
+      title={copied ? uiText("已复制") : uiText("点击复制验证码")}
       onClick={(event) => {
         event.stopPropagation()
         const finish = (ok: boolean) => {
@@ -357,17 +356,13 @@ function VerificationCodeChip({ code }: { code: string }) {
         void copyToClipboard(code).then(finish)
       }}
     >
-      <span
-        className={cn(
-          "hidden shrink-0 font-medium sm:inline-block sm:w-10 sm:text-left",
-          copied ? "" : "text-brand-strong/80"
-        )}
-      >
-        {copied ? uiText("已复制") : uiText("验证码")}
-      </span>
-      <code className="shrink-0 font-mono font-semibold">{code}</code>
+      <code className="font-mono text-[13px] font-semibold tracking-wide tabular-nums">{code}</code>
       <span className="flex size-3 shrink-0 items-center justify-center">
-        {copied ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3 opacity-60" />}
+        {copied ? (
+          <Check className="size-3 text-success-strong dark:text-success" />
+        ) : (
+          <Copy className="size-3 opacity-40 transition-opacity group-hover/code:opacity-80" />
+        )}
       </span>
     </Button>
   )
