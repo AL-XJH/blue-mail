@@ -22,7 +22,6 @@ import type { PanelImperativeHandle } from "react-resizable-panels"
 import {
   Archive,
   ArchiveRestore,
-  ArrowLeft,
   Ban,
   Check,
   ChevronDown,
@@ -72,7 +71,7 @@ import {
   SendQueueAuditEvent,
   SendQueueStatus,
 } from "@/lib/api"
-import { cn, formatBytes, formatDateTime, formatListDate, labelColorForIndex } from "@/lib/utils"
+import { cn, formatBytes, formatDateTime, labelColorForIndex } from "@/lib/utils"
 import { useMinSpin } from "@/lib/use-min-spin"
 import { applyTheme, getInitialTheme } from "@/lib/theme"
 import { useDisplayMode } from "@/lib/display-mode"
@@ -5474,27 +5473,7 @@ function PermissionEmptyState({
 
 type ScheduledStatusFilter = "all" | ScheduledSend["status"]
 
-function ScheduledSendView({
-  mobile,
-  dense,
-  items,
-  total,
-  loading,
-  refreshing,
-  query,
-  onQueryChange,
-  statusFilter,
-  onStatusFilterChange,
-  onRefresh,
-  cancelingId,
-  onCancel,
-  onOpenDraft,
-  canMutate,
-  pageIndex,
-  pageSize,
-  onPageIndexChange,
-  onPageSizeChange,
-}: {
+function ScheduledSendView(props: {
   mobile: boolean
   dense: boolean
   items: ScheduledSend[]
@@ -5517,18 +5496,6 @@ function ScheduledSendView({
 }) {
   useUiLanguage()
 
-  const [selectedId, setSelectedId] = React.useState<string | null>(null)
-  const hasFilters = statusFilter !== "all" || query.trim() !== ""
-  const empty = hasFilters ? "当前搜索没有匹配的定时邮件" : "没有待发送邮件"
-  const selectedItem = items.find((item) => item.id === selectedId)
-  const totalPages = Math.max(1, Math.ceil(total / pageSize))
-  const canCancelItem = (item: ScheduledSend) =>
-    item.status === "pending" || item.status === "failed"
-
-  React.useEffect(() => {
-    if (selectedId && !items.some((item) => item.id === selectedId)) setSelectedId(null)
-  }, [items, selectedId])
-
   const statusOptions: { value: ScheduledStatusFilter; label: string }[] = [
     { value: "all", label: "全部状态" },
     { value: "pending", label: "等待发送" },
@@ -5537,360 +5504,181 @@ function ScheduledSendView({
     { value: "sent", label: "已发送" },
   ]
 
-  const listHeader = (
-    <div className="shrink-0 border-b border-border/70 p-3 md:p-4">
-      <div className="mb-3 flex items-center gap-2">
-        <div className="group relative min-w-0 flex-1">
-          <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground transition-colors duration-200 group-focus-within:text-brand/80" />
-          <Input
-            value={query}
-            onChange={(event) => onQueryChange(event.target.value)}
-            placeholder={uiText("搜索主题、收件人...")}
-            aria-label={uiText("搜索待发送邮件")}
-            maxLength={MAX_SEARCH_QUERY_LENGTH}
-            className="h-9 py-2 pl-9 pr-8 text-sm"
-          />
-          {query && (
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon"
-              onClick={() => onQueryChange("")}
-              className="absolute right-1.5 top-1/2 size-6 -translate-y-1/2 text-muted-foreground hover:text-foreground"
-              aria-label={uiText("清除搜索")}
-            >
-              <X className="h-3.5 w-3.5" />
-            </Button>
-          )}
-        </div>
-        <DropdownMenu>
-          <DropdownMenuTrigger asChild>
-            <Button
-              type="button"
-              variant="ghost"
-              className={cn(
-                "inline-flex h-9 flex-none items-center gap-1.5 rounded-lg border px-2.5 text-xs font-normal transition-[border-color,background-color,color,box-shadow] duration-200",
-                statusFilter !== "all"
-                  ? "border-brand/30 bg-brand-soft text-brand"
-                  : "border-input bg-background/80 text-muted-foreground shadow-[var(--control-shadow)] hover:border-brand/30 hover:bg-accent/70 hover:text-foreground"
-              )}
-            >
-              <SlidersHorizontal className="h-4 w-4" />
-              <span className="hidden sm:inline">
-                {uiText(statusOptions.find((o) => o.value === statusFilter)?.label || "筛选")}
-              </span>
-            </Button>
-          </DropdownMenuTrigger>
-          <DropdownMenuContent align="end">
-            {statusOptions.map((option) => (
-              <DropdownMenuItem
-                key={option.value}
-                onSelect={() => onStatusFilterChange(option.value)}
-              >
-                <Check
-                  className={cn(
-                    "h-4 w-4",
-                    statusFilter === option.value ? "opacity-100" : "opacity-0"
-                  )}
-                />
-                <span>{uiText(option.label)}</span>
-              </DropdownMenuItem>
-            ))}
-          </DropdownMenuContent>
-        </DropdownMenu>
-        {mobile && (
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon"
-            className="size-9 flex-none text-muted-foreground"
-            onClick={onRefresh}
-            disabled={refreshing}
-            title={uiText("刷新定时发送")}
-            aria-label={uiText("刷新定时发送")}
-          >
-            <RefreshCcw className={cn("h-4 w-4", refreshing && "animate-spin")} />
-          </Button>
-        )}
-      </div>
-      <div className={cn("min-h-8 items-center justify-between gap-2", mobile ? "hidden" : "flex")}>
-        <div className="flex min-w-0 flex-1 items-center gap-2">
-          <h1 className="min-w-0 flex-1 truncate whitespace-nowrap text-lg font-semibold md:text-xl">
-            {uiText("定时发送")}
-          </h1>
-          <Button
-            variant="ghost"
-            size="icon"
-            className="size-8 flex-none text-muted-foreground"
-            onClick={onRefresh}
-            disabled={refreshing}
-            title={uiText("刷新定时发送")}
-            aria-label={uiText("刷新定时发送")}
-          >
-            <RefreshCcw className={cn("h-4 w-4", refreshing && "animate-spin")} />
-          </Button>
-          {hasFilters && (
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon"
-              className="size-8 flex-none text-muted-foreground"
-              onClick={() => {
-                onStatusFilterChange("all")
-                onQueryChange("")
-              }}
-              title={uiText("重置筛选")}
-              aria-label={uiText("重置筛选")}
-            >
-              <X className="h-4 w-4" />
-            </Button>
-          )}
-        </div>
-      </div>
-    </div>
+  const rows: TaskMailRow[] = React.useMemo(
+    () =>
+      props.items.map((item) => {
+        const labelName =
+          item.status === "pending"
+            ? uiText("等待发送")
+            : item.status === "sending"
+              ? uiText("发送中")
+              : item.status === "failed"
+                ? uiText("发送失败")
+                : item.status === "sent"
+                  ? uiText("已发送")
+                  : uiText("已取消")
+        const labelColor =
+          item.status === "failed"
+            ? "hsl(var(--destructive))"
+            : item.status === "sent"
+              ? "hsl(var(--success))"
+              : item.status === "sending"
+                ? "hsl(var(--warning))"
+                : "hsl(var(--muted-foreground))"
+        const failure =
+          item.status === "failed" && item.error ? deliveryErrorMessage(item.error) : ""
+        const recipients = item.to?.length ? item.to.join(", ") : "未填写收件人"
+        const msg: MailMessage = {
+          id: item.id,
+          folderId: "",
+          folder: "Scheduled",
+          messageUid: item.id,
+          imapUid: 0,
+          imapModseq: 0,
+          messageId: item.id,
+          subject: item.subject || uiText("(无主题)"),
+          from: item.to?.[0] || "",
+          fromName: recipients,
+          to: item.to || [],
+          cc: [],
+          sentAt: item.sendAt,
+          receivedAt: item.sendAt || item.updatedAt,
+          snippet: failure || item.snippet || `计划发送：${formatDateTime(item.sendAt)}`,
+          isRead: item.status !== "failed",
+          isStarred: false,
+          hasAttachments: false,
+          sizeBytes: 0,
+          labels: [{ id: `sched-${item.status}`, name: labelName, color: labelColor }],
+        }
+        return { id: item.id, message: msg, raw: item }
+      }),
+    [props.items]
   )
 
-  const listBody = (
-    <>
-      <ScrollArea
-        key={`scheduled-page-${statusFilter}-${pageIndex}-${pageSize}`}
-        className="min-h-0 flex-1"
-      >
-        {loading && <ScheduledSendSkeleton />}
-        {!loading && items.length === 0 && (
-          <MailEmptyState
-            text={empty}
-            icon={<Clock3 className="h-6 w-6" />}
-            action={
-              hasFilters ? (
+  const renderDetail = (id: string, onClose: () => void) => {
+    const item = props.items.find((entry) => entry.id === id)
+    if (!item) return null
+    const canCancelItem = item.status === "pending" || item.status === "failed"
+    return (
+      <div className="flex h-full min-h-0 flex-col bg-background">
+        <div className="border-b border-border/70 p-5 sm:p-6">
+          <div className="mb-4 flex flex-wrap items-start justify-between gap-3">
+            <div className="flex min-w-0 basis-full items-center gap-2 sm:basis-auto">
+              {props.mobile && (
                 <Button
-                  type="button"
-                  variant="link"
-                  size="sm"
-                  className="text-muted-foreground"
-                  onClick={() => {
-                    onStatusFilterChange("all")
-                    onQueryChange("")
-                  }}
+                  variant="ghost"
+                  size="icon"
+                  className="size-8 shrink-0"
+                  onClick={onClose}
+                  aria-label={uiText("返回列表")}
                 >
-                  {uiText("重置筛选")}
+                  <ChevronLeft className="h-4 w-4" />
                 </Button>
-              ) : undefined
-            }
-          />
-        )}
-        {!loading &&
-          items.map((item) => (
-            <ScheduledCompactRow
-              key={item.id}
-              item={item}
-              active={selectedId === item.id}
-              onSelect={() => setSelectedId((current) => (current === item.id ? null : item.id))}
-            />
-          ))}
-      </ScrollArea>
-      <MailPagination
-        pageIndex={pageIndex}
-        pageSize={pageSize}
-        itemCount={items.length}
-        totalCount={total}
-        hasPreviousPage={pageIndex > 0}
-        hasNextPage={pageIndex + 1 < totalPages}
-        loading={loading || refreshing}
-        onPageSizeChange={onPageSizeChange}
-        onPreviousPage={() => onPageIndexChange(Math.max(0, pageIndex - 1))}
-        onNextPage={() => onPageIndexChange(Math.min(totalPages - 1, pageIndex + 1))}
-      />
-    </>
-  )
-
-  const detail = selectedItem ? (
-    <div className="flex h-full min-h-0 flex-col bg-background">
-      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border/70 px-4 py-3 sm:px-6">
-        <div className="flex items-center gap-2">
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon"
-            className="size-8 text-muted-foreground"
-            onClick={() => setSelectedId(null)}
-            title={uiText("返回列表")}
-            aria-label={uiText("返回列表")}
-          >
-            <ArrowLeft className="h-4 w-4" />
-          </Button>
-          <ScheduledStatusBadge status={selectedItem.status} />
-          <span className="text-xs text-muted-foreground">{uiText("定时发送")}</span>
-        </div>
-        <div className="flex flex-wrap items-center gap-1.5">
-          {onOpenDraft && selectedItem.draftId && (
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              onClick={() => onOpenDraft(selectedItem.draftId!)}
-            >
-              <Mail className="h-4 w-4" />
-              {uiText("查看草稿")}
-            </Button>
-          )}
-          {canMutate && canCancelItem(selectedItem) && (
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              className="border-destructive/30 text-destructive hover:border-destructive/50 hover:bg-destructive/10 hover:text-destructive"
-              disabled={cancelingId === selectedItem.id}
-              onClick={() => onCancel(selectedItem)}
-            >
-              <X className="h-4 w-4" />
-              {uiText(
-                cancelingId === selectedItem.id
-                  ? "处理中..."
-                  : selectedItem.status === "failed"
-                    ? "移除记录"
-                    : "取消发送"
               )}
-            </Button>
-          )}
+              <h2 className="min-w-0 break-words text-xl font-semibold tracking-tight">
+                {item.subject || uiText("(无主题)")}
+              </h2>
+            </div>
+            <div className="ml-auto flex max-w-full shrink-0 flex-wrap justify-end gap-2">
+              <Button variant="outline" size="sm" onClick={onClose}>
+                {uiText("关闭")}
+              </Button>
+              {props.canMutate && canCancelItem && (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="border-destructive/30 text-destructive hover:border-destructive/50 hover:bg-destructive/10 hover:text-destructive"
+                  disabled={props.cancelingId === item.id}
+                  onClick={() => props.onCancel(item)}
+                >
+                  <Trash2 className="h-4 w-4" />
+                  {props.cancelingId === item.id
+                    ? uiText("处理中...")
+                    : item.status === "failed"
+                      ? uiText("移除记录")
+                      : uiText("取消发送")}
+                </Button>
+              )}
+            </div>
+          </div>
+          <div className="space-y-1 text-sm text-muted-foreground">
+            <div>
+              {uiText("收件人：")}
+              <span className="break-all text-foreground">{item.to?.join(", ") || "—"}</span>
+            </div>
+            <div>
+              {uiText("计划发送时间：")}
+              <span className="tabular-nums text-foreground">{formatDateTime(item.sendAt)}</span>
+            </div>
+          </div>
         </div>
-      </div>
-      <ScrollArea className="min-h-0 flex-1">
-        <div className="space-y-5 p-4 sm:p-6">
-          <h2 className="text-lg font-semibold leading-snug sm:text-xl">
-            {selectedItem.subject || uiText("(无主题)")}
-          </h2>
-          {selectedItem.snippet && (
-            <p className="rounded-xl border border-border/70 bg-muted/30 p-4 text-sm leading-relaxed text-muted-foreground">
-              {selectedItem.snippet}
-            </p>
-          )}
-          <div className="space-y-3 rounded-xl border border-border/70 bg-muted/30 p-4 text-sm">
-            <div className="flex justify-between gap-4">
-              <span className="shrink-0 text-muted-foreground">{uiText("收件人")}</span>
-              <span className="min-w-0 break-all text-right">
-                {selectedItem.to?.length ? selectedItem.to.join(", ") : "未填写收件人"}
+        <ScrollArea className="min-h-0 flex-1">
+          <div className="space-y-5 p-5 sm:p-8">
+            <div className="flex items-center gap-2">
+              <ScheduledStatusBadge status={item.status} />
+              <span className="text-xs text-muted-foreground">
+                {uiText("创建于 {0}", [formatDateTime(item.createdAt)])}
               </span>
             </div>
-            <div className="flex justify-between gap-4">
-              <span className="shrink-0 text-muted-foreground">{uiText("计划发送时间")}</span>
-              <span className="text-right">{formatDateTime(selectedItem.sendAt)}</span>
-            </div>
-            <div className="flex justify-between gap-4">
-              <span className="shrink-0 text-muted-foreground">{uiText("创建时间")}</span>
-              <span className="text-right">{formatDateTime(selectedItem.createdAt)}</span>
-            </div>
-            {selectedItem.sentAt && (
-              <div className="flex justify-between gap-4">
-                <span className="shrink-0 text-muted-foreground">{uiText("实际发送时间")}</span>
-                <span className="text-right">{formatDateTime(selectedItem.sentAt)}</span>
+            {item.snippet && (
+              <div className="rounded-xl border border-border/70 bg-muted/20 p-4 text-sm leading-relaxed">
+                {item.snippet}
+              </div>
+            )}
+            {item.sentAt && (
+              <p className="text-sm text-muted-foreground">
+                {uiText("实际发送时间：")} {formatDateTime(item.sentAt)}
+              </p>
+            )}
+            {item.status === "failed" && item.error && (
+              <div className="rounded-xl border border-destructive/25 bg-destructive/5 p-4 text-xs text-destructive">
+                <div className="mb-1.5 font-medium">{uiText("失败原因")}</div>
+                <div className="whitespace-pre-wrap break-words leading-relaxed">
+                  {uiText(deliveryErrorMessage(item.error))}
+                </div>
               </div>
             )}
           </div>
-          {selectedItem.status === "failed" && selectedItem.error && (
-            <div className="rounded-xl border border-destructive/25 bg-destructive/5 p-4 text-xs text-destructive">
-              <div className="mb-1.5 font-medium">{uiText("失败原因")}</div>
-              <div className="whitespace-pre-wrap break-words leading-relaxed">
-                {uiText(deliveryErrorMessage(selectedItem.error))}
-              </div>
-            </div>
-          )}
-        </div>
-      </ScrollArea>
-    </div>
-  ) : null
-
-  if (mobile || dense) {
-    if (detail) return detail
-    return (
-      <div className="flex min-h-0 flex-1 flex-col bg-background">
-        {listHeader}
-        {listBody}
+        </ScrollArea>
       </div>
     )
   }
 
   return (
-    <div className="flex h-full min-h-0 flex-1">
-      <div
-        className={cn(
-          "flex h-full min-h-0 flex-col bg-background transition-[width] duration-150",
-          detail ? "w-[34%] min-w-[300px] max-w-[440px] border-r border-border/70" : "w-full"
-        )}
-      >
-        {listHeader}
-        {listBody}
-      </div>
-      {detail && <div className="min-w-0 flex-1">{detail}</div>}
-    </div>
-  )
-}
-
-function ScheduledCompactRow({
-  item,
-  active,
-  onSelect,
-}: {
-  item: ScheduledSend
-  active: boolean
-  onSelect: () => void
-}) {
-  useUiLanguage()
-
-  const recipients = item.to?.length ? item.to.join(", ") : "未填写收件人"
-  return (
-    <div
-      role="button"
-      tabIndex={0}
-      onClick={onSelect}
-      onKeyDown={(event) => {
-        if (event.key === "Enter" || event.key === " ") {
-          event.preventDefault()
-          onSelect()
-        }
+    <MailboxStyleListView
+      mobile={props.mobile}
+      dense={props.dense}
+      title={uiText("定时发送")}
+      rows={rows}
+      total={props.total}
+      loading={props.loading}
+      refreshing={props.refreshing}
+      query={props.query}
+      onQueryChange={props.onQueryChange}
+      filterActive={props.statusFilter !== "all"}
+      filterLabel={statusOptions.find((o) => o.value === props.statusFilter)?.label || "筛选"}
+      filterOptions={statusOptions.map((o) => ({ value: o.value, label: o.label }))}
+      onFilterSelect={(v) => props.onStatusFilterChange(v as ScheduledStatusFilter)}
+      onRefresh={props.onRefresh}
+      emptyText={
+        props.query.trim() || props.statusFilter !== "all"
+          ? uiText("当前筛选没有匹配的定时邮件")
+          : uiText("没有待发送邮件")
+      }
+      pageIndex={props.pageIndex}
+      pageSize={props.pageSize}
+      onPageSizeChange={(size) => {
+        props.onPageSizeChange(size)
       }}
-      data-active={active ? "true" : undefined}
-      className={cn(
-        "group relative w-full cursor-pointer select-none border-b border-border/60 px-3 py-2 text-left transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-brand/40 sm:px-4",
-        active ? "bg-accent" : "hover:bg-accent/40"
-      )}
-    >
-      <div className="flex items-center justify-between gap-2">
-        <div className="flex min-w-0 flex-1 items-center gap-2">
-          <ScheduledStatusBadge status={item.status} />
-          <span className="truncate text-sm font-semibold text-foreground">
-            {item.subject || uiText("(无主题)")}
-          </span>
-        </div>
-        <span className="shrink-0 text-xs tabular-nums text-muted-foreground">
-          {formatListDate(item.sendAt || item.updatedAt)}
-        </span>
-      </div>
-      <div className="mt-1 flex items-center justify-between gap-2 text-xs text-muted-foreground">
-        <span className="truncate" title={recipients}>
-          {uiText("发给 {0}", [recipients])}
-        </span>
-        <span className="shrink-0">{formatDateTime(item.sendAt)}</span>
-      </div>
-      {item.status === "failed" && item.error && (
-        <div className="mt-1 truncate text-xs text-destructive">
-          {uiText(deliveryErrorMessage(item.error))}
-        </div>
-      )}
-    </div>
-  )
-}
-
-function ScheduledSendSkeleton() {
-  return (
-    <div className="space-y-0">
-      {Array.from({ length: 5 }).map((_, index) => (
-        <div className="space-y-2 border-b border-border/60 px-4 py-3" key={index}>
-          <Skeleton className="h-4 w-2/3" />
-          <Skeleton className="h-3 w-1/2" />
-        </div>
-      ))}
-    </div>
+      hasNextPage={props.pageIndex + 1 < Math.max(1, Math.ceil(props.total / props.pageSize))}
+      onNextPage={() =>
+        props.onPageIndexChange(
+          Math.min(Math.max(0, Math.ceil(props.total / props.pageSize) - 1), props.pageIndex + 1)
+        )
+      }
+      onPreviousPage={() => props.onPageIndexChange(Math.max(0, props.pageIndex - 1))}
+      renderDetail={renderDetail}
+    />
   )
 }
 
@@ -5913,7 +5701,6 @@ function ScheduledStatusBadge({ status }: { status: ScheduledSend["status"] }) {
     canceled: "border-border bg-muted text-muted-foreground/80",
     cancelled: "border-border bg-muted text-muted-foreground/80",
   }
-  const label = labels[status] || status
   return (
     <Badge
       variant="outline"
@@ -5923,7 +5710,7 @@ function ScheduledStatusBadge({ status }: { status: ScheduledSend["status"] }) {
       )}
     >
       <span className="h-1.5 w-1.5 rounded-full bg-current" />
-      {uiText(label)}
+      {uiText(labels[status] || status)}
     </Badge>
   )
 }
@@ -6010,546 +5797,622 @@ function SendQueueView({
 }) {
   useUiLanguage()
 
-  const [selectedQueueId, setSelectedQueueId] = React.useState<string | null>(null)
+  const rows: TaskMailRow[] = React.useMemo(
+    () =>
+      items.map((item) => {
+        const retrying = item.retryState === "scheduled"
+        const labelMap: Record<string, { text: string; color: string }> = {
+          queued: { text: uiText("排队中"), color: "hsl(var(--muted-foreground))" },
+          sending: { text: uiText("发送中"), color: "hsl(var(--warning))" },
+          delivered: { text: uiText("已投递"), color: "hsl(var(--success))" },
+          failed: {
+            text: retrying ? uiText("等待重试") : uiText("发送失败"),
+            color: retrying ? "hsl(var(--warning))" : "hsl(var(--destructive))",
+          },
+          canceled: { text: uiText("已取消"), color: "hsl(var(--muted-foreground))" },
+        }
+        const info = labelMap[item.status] || labelMap.queued
+        const failure = item.lastError || item.error || item.failureReason || ""
+        const rejected = item.rejectedRecipients?.length || 0
+        const snippet = failure
+          ? deliveryErrorMessage(failure)
+          : rejected > 0
+            ? `${uiText("{0} 个收件人被拒收", [rejected])} · ${item.recipients?.join(", ") || ""}`
+            : `${uiText("发给 {0}", [item.recipients?.join(", ") || "未记录收件人"])} · ${uiText(sendQueueSourceLabel(item.source))}`
+        const msg: MailMessage = {
+          id: item.id,
+          folderId: "",
+          folder: "SendQueue",
+          messageUid: item.id,
+          imapUid: 0,
+          imapModseq: 0,
+          messageId: item.messageId || item.id,
+          subject: item.subject || uiText("(无主题)"),
+          from: item.headerFrom || item.mailFrom || "",
+          fromName: item.recipients?.join(", ") || uiText("未记录收件人"),
+          to: item.recipients || [],
+          cc: [],
+          sentAt: item.createdAt,
+          receivedAt: item.updatedAt || item.createdAt,
+          snippet,
+          isRead: item.status !== "failed",
+          isStarred: false,
+          hasAttachments: false,
+          sizeBytes: 0,
+          labels: [{ id: `sq-${item.status}-${retrying}`, name: info.text, color: info.color }],
+        }
+        return { id: item.id, message: msg, raw: item }
+      }),
+    [items]
+  )
+
   const [filterDialogOpen, setFilterDialogOpen] = React.useState(false)
-  const hasFilters =
-    status !== "all" ||
-    messageId.trim() !== "" ||
-    recipient.trim() !== "" ||
-    from !== "" ||
-    to !== "" ||
-    searchQuery.trim() !== ""
-  const advancedFilterCount = [!!messageId.trim(), !!recipient.trim(), !!(from || to)].filter(
-    Boolean
-  ).length
-  const empty = hasFilters ? "当前筛选没有匹配的发送任务" : "发送队列为空"
-  const selectedItem = items.find((item) => item.id === selectedQueueId)
-  const totalPages = Math.max(1, Math.ceil(total / pageSize))
 
-  React.useEffect(() => {
-    if (selectedQueueId && !items.some((item) => item.id === selectedQueueId)) {
-      setSelectedQueueId(null)
-    }
-  }, [items, selectedQueueId])
+  const renderDetail = (id: string, onClose: () => void) => {
+    const item = items.find((entry) => entry.id === id)
+    if (!item) return null
+    const canRetry = item.status === "failed" && item.retryable !== false
+    const retryScheduled = item.status === "failed" && item.retryState === "scheduled"
+    const canCancel = item.status === "queued" || item.status === "failed"
+    const failure = item.lastError || item.error || item.failureReason || ""
 
-  const clearButton =
-    canMutate && !hasFilters ? (
-      <Button
-        type="button"
-        variant="ghost"
-        size="icon"
-        className="size-8 flex-none text-destructive hover:text-destructive"
-        onClick={onClearQueue}
-        disabled={clearing || (activeCount === 0 && total === 0)}
-        title={uiText("清空发送队列")}
-        aria-label={uiText("清空发送队列")}
-      >
-        <Trash2 className="h-4 w-4" />
-      </Button>
-    ) : null
-
-  const listHeader = (
-    <div className="shrink-0 border-b border-border/70 p-3 md:p-4">
-      <div className="mb-3 flex items-center gap-2">
-        <div className="group relative min-w-0 flex-1">
-          <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground transition-colors duration-200 group-focus-within:text-brand/80" />
-          <Input
-            value={searchQuery}
-            onChange={(event) => onSearchQueryChange(event.target.value)}
-            placeholder={uiText("搜索主题、收件人...")}
-            aria-label={uiText("搜索发送队列")}
-            maxLength={MAX_SEARCH_QUERY_LENGTH}
-            className="h-9 py-2 pl-9 pr-8 text-sm"
-          />
-          {searchQuery && (
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon"
-              onClick={() => onSearchQueryChange("")}
-              className="absolute right-1.5 top-1/2 size-6 -translate-y-1/2 text-muted-foreground hover:text-foreground"
-              aria-label={uiText("清除搜索")}
-            >
-              <X className="h-3.5 w-3.5" />
-            </Button>
-          )}
-        </div>
-        <DropdownMenu>
-          <DropdownMenuTrigger asChild>
-            <Button
-              type="button"
-              variant="ghost"
-              className={cn(
-                "relative inline-flex h-9 flex-none items-center gap-1.5 rounded-lg border px-2.5 text-xs font-normal transition-[border-color,background-color,color,box-shadow] duration-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/20",
-                status !== "all"
-                  ? "border-brand/30 bg-brand-soft text-brand"
-                  : "border-input bg-background/80 text-muted-foreground shadow-[var(--control-shadow)] hover:border-brand/30 hover:bg-accent/70 hover:text-foreground"
-              )}
-            >
-              <SlidersHorizontal className="h-4 w-4" />
-              <span className="hidden sm:inline">
-                {uiText(
-                  status === "all"
-                    ? "筛选"
-                    : sendQueueStatusOptions.find((o) => o.value === status)?.label || "筛选"
-                )}
-              </span>
-            </Button>
-          </DropdownMenuTrigger>
-          <DropdownMenuContent align="end">
-            {sendQueueStatusOptions.map((item) => (
-              <DropdownMenuItem key={item.value} onSelect={() => onStatusChange(item.value)}>
-                <Check
-                  className={cn("h-4 w-4", status === item.value ? "opacity-100" : "opacity-0")}
-                />
-                <span>{uiText(item.label)}</span>
-              </DropdownMenuItem>
-            ))}
-            <DropdownMenuSeparator />
-            <DropdownMenuItem onSelect={() => setFilterDialogOpen(true)}>
-              <Clock3 className="h-4 w-4" />
-              <span>
-                {uiText("高级筛选")}
-                {advancedFilterCount > 0 ? ` (${advancedFilterCount})` : ""}
-              </span>
-            </DropdownMenuItem>
-          </DropdownMenuContent>
-        </DropdownMenu>
-        {mobile && (
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon"
-            className="size-9 flex-none text-muted-foreground"
-            onClick={onRefresh}
-            disabled={refreshing}
-            title={uiText("刷新发送队列")}
-            aria-label={uiText("刷新发送队列")}
-          >
-            <RefreshCcw className={cn("h-4 w-4", refreshing && "animate-spin")} />
-          </Button>
-        )}
-      </div>
-      <div className={cn("min-h-8 items-center justify-between gap-2", mobile ? "hidden" : "flex")}>
-        <div className="flex min-w-0 flex-1 items-center gap-2">
-          <h1 className="min-w-0 flex-1 truncate whitespace-nowrap text-lg font-semibold md:text-xl">
-            {uiText("发送队列")}
-          </h1>
-          <Button
-            variant="ghost"
-            size="icon"
-            className="size-8 flex-none text-muted-foreground"
-            onClick={onRefresh}
-            disabled={refreshing}
-            title={uiText("刷新发送队列")}
-            aria-label={uiText("刷新发送队列")}
-          >
-            <RefreshCcw className={cn("h-4 w-4", refreshing && "animate-spin")} />
-          </Button>
-          {hasFilters && (
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon"
-              className="size-8 flex-none text-muted-foreground"
-              onClick={onClearFilters}
-              title={uiText("重置筛选")}
-              aria-label={uiText("重置筛选")}
-            >
-              <X className="h-4 w-4" />
-            </Button>
-          )}
-          {clearButton}
-        </div>
-      </div>
-    </div>
-  )
-
-  const listBody = (
-    <>
-      <ScrollArea
-        key={`send-queue-page-${status}-${pageIndex}-${pageSize}`}
-        className="min-h-0 flex-1"
-      >
-        {loading && <ScheduledSendSkeleton />}
-        {!loading && items.length === 0 && (
-          <MailEmptyState
-            text={empty}
-            icon={<History className="h-6 w-6" />}
-            action={
-              hasFilters ? (
-                <Button
-                  type="button"
-                  variant="link"
-                  size="sm"
-                  className="text-muted-foreground"
-                  onClick={onClearFilters}
-                >
-                  {uiText("重置筛选")}
-                </Button>
-              ) : undefined
-            }
-          />
-        )}
-        {!loading &&
-          items.map((item) => (
-            <SendQueueCompactRow
-              key={item.id}
-              item={item}
-              active={selectedQueueId === item.id}
-              onSelect={() =>
-                setSelectedQueueId((current) => (current === item.id ? null : item.id))
-              }
-            />
-          ))}
-      </ScrollArea>
-      <MailPagination
-        pageIndex={pageIndex}
-        pageSize={pageSize}
-        itemCount={items.length}
-        totalCount={total}
-        hasPreviousPage={pageIndex > 0}
-        hasNextPage={pageIndex + 1 < totalPages && !!nextCursor}
-        loading={loading || refreshing}
-        onPageSizeChange={onPageSizeChange}
-        onPreviousPage={onPreviousPage}
-        onNextPage={() => {
-          if (nextCursor) onAdvancePage(nextCursor)
-        }}
-      />
-    </>
-  )
-
-  const filterDialog = (
-    <Dialog open={filterDialogOpen} onOpenChange={setFilterDialogOpen}>
-      <DialogContent aria-describedby={undefined} className="sm:max-w-md">
-        <DialogHeader>
-          <DialogTitle>{uiText("高级筛选")}</DialogTitle>
-        </DialogHeader>
-        <div className="space-y-3">
-          <div className="space-y-1.5">
-            <label className="text-xs font-medium text-muted-foreground">Message-ID</label>
-            <Input
-              value={messageId}
-              onChange={(event) => onMessageIdChange(event.target.value)}
-              placeholder={uiText("精确匹配 Message-ID")}
-            />
-          </div>
-          <div className="space-y-1.5">
-            <label className="text-xs font-medium text-muted-foreground">{uiText("收件人")}</label>
-            <Input
-              value={recipient}
-              onChange={(event) => onRecipientChange(event.target.value)}
-              placeholder={uiText("按收件人地址筛选")}
-            />
-          </div>
-          <div className="grid grid-cols-2 gap-2">
-            <div className="space-y-1.5">
-              <label className="text-xs font-medium text-muted-foreground">
-                {uiText("开始时间")}
-              </label>
-              <Input
-                type="datetime-local"
-                value={from}
-                onChange={(event) => onFromChange(event.target.value)}
-              />
-            </div>
-            <div className="space-y-1.5">
-              <label className="text-xs font-medium text-muted-foreground">
-                {uiText("结束时间")}
-              </label>
-              <Input
-                type="datetime-local"
-                value={to}
-                onChange={(event) => onToChange(event.target.value)}
-              />
-            </div>
-          </div>
-        </div>
-        <DialogFooter>
-          <Button type="button" variant="outline" onClick={onClearFilters}>
-            {uiText("重置筛选")}
-          </Button>
-          <Button type="button" onClick={() => setFilterDialogOpen(false)}>
-            {uiText("完成")}
-          </Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
-  )
-
-  if (mobile || dense) {
-    if (selectedItem) {
-      return (
-        <>
-          <SendQueueDetailPanel
-            item={selectedItem}
-            pending={pendingId === selectedItem.id}
-            canMutate={canMutate}
-            onBack={() => setSelectedQueueId(null)}
-            onRetry={() => onRetry(selectedItem)}
-            onCancel={() => onCancel(selectedItem)}
-            onAudit={() => onAudit(selectedItem)}
-          />
-          {filterDialog}
-        </>
-      )
-    }
     return (
-      <div className="flex min-h-0 flex-1 flex-col bg-background">
-        {listHeader}
-        {listBody}
-        {filterDialog}
+      <div className="flex h-full min-h-0 flex-col bg-background">
+        <div className="border-b border-border/70 p-5 sm:p-6">
+          <div className="mb-4 flex flex-wrap items-start justify-between gap-3">
+            <div className="flex min-w-0 basis-full items-center gap-2 sm:basis-auto">
+              {mobile && (
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  className="size-8 shrink-0"
+                  onClick={onClose}
+                  aria-label={uiText("返回列表")}
+                >
+                  <ChevronLeft className="h-4 w-4" />
+                </Button>
+              )}
+              <h2 className="min-w-0 break-words text-xl font-semibold tracking-tight">
+                {item.subject || uiText("(无主题)")}
+              </h2>
+            </div>
+            <div className="ml-auto flex max-w-full shrink-0 flex-wrap justify-end gap-2">
+              <Button variant="outline" size="sm" onClick={() => onAudit(item)}>
+                <History className="h-4 w-4" />
+                {uiText("时间线")}
+              </Button>
+              {canMutate && canRetry && (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  disabled={pendingId === item.id}
+                  onClick={() => onRetry(item)}
+                >
+                  <RotateCcw className={cn("h-4 w-4", pendingId === item.id && "animate-spin")} />
+                  {uiText("重试任务")}
+                </Button>
+              )}
+              {canMutate && canCancel && (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="border-destructive/30 text-destructive hover:border-destructive/50 hover:bg-destructive/10 hover:text-destructive"
+                  disabled={pendingId === item.id}
+                  onClick={() => onCancel(item)}
+                >
+                  <X className="h-4 w-4" />
+                  {uiText("取消任务")}
+                </Button>
+              )}
+            </div>
+          </div>
+          <div className="space-y-1 text-sm text-muted-foreground">
+            <div className="break-all">
+              {uiText("发件人：")}
+              <span className="text-foreground">{item.headerFrom || item.mailFrom || "—"}</span>
+            </div>
+            <div className="break-all">
+              {uiText("收件人：")}
+              <span className="text-foreground">{item.recipients?.join(", ") || "—"}</span>
+            </div>
+          </div>
+        </div>
+        <ScrollArea className="min-h-0 flex-1">
+          <div className="space-y-5 p-5 sm:p-8">
+            <div className="flex flex-wrap items-center gap-2">
+              <SendQueueStatusBadge status={item.status} retrying={retryScheduled} />
+              <span className="text-xs text-muted-foreground">
+                {uiText(sendQueueSourceLabel(item.source))}
+              </span>
+            </div>
+            <div className="rounded-xl border border-border/70 p-4 text-sm">
+              <div className="space-y-3">
+                <div className="flex justify-between gap-4">
+                  <span className="text-muted-foreground">{uiText("投递次数")}</span>
+                  <span className="tabular-nums">
+                    {uiText("尝试 {0}/{1}", [item.attemptCount, item.maxAttempts])}
+                  </span>
+                </div>
+                <div className="flex justify-between gap-4">
+                  <span className="text-muted-foreground">{uiText("创建时间")}</span>
+                  <span>{formatDateTime(item.createdAt)}</span>
+                </div>
+                <div className="flex justify-between gap-4">
+                  <span className="text-muted-foreground">{uiText("更新时间")}</span>
+                  <span>{formatDateTime(item.updatedAt || item.createdAt)}</span>
+                </div>
+                {item.nextAttemptAt && (
+                  <div className="flex justify-between gap-4">
+                    <span className="text-muted-foreground">{uiText("下次重试")}</span>
+                    <span>{formatDateTime(item.nextAttemptAt)}</span>
+                  </div>
+                )}
+                {item.deliveredAt && (
+                  <div className="flex justify-between gap-4">
+                    <span className="text-muted-foreground">{uiText("投递时间")}</span>
+                    <span>{formatDateTime(item.deliveredAt)}</span>
+                  </div>
+                )}
+                {item.messageId && (
+                  <div className="flex flex-col gap-1 sm:flex-row sm:justify-between sm:gap-4">
+                    <span className="shrink-0 text-muted-foreground">Message-ID</span>
+                    <span className="min-w-0 break-all font-mono text-xs sm:text-right">
+                      {item.messageId}
+                    </span>
+                  </div>
+                )}
+              </div>
+            </div>
+            {item.rejectedRecipients && item.rejectedRecipients.length > 0 && (
+              <div className="rounded-xl border border-warning-border bg-warning-soft p-4 text-xs text-warning-strong dark:text-warning">
+                <div className="mb-2 font-medium">
+                  {uiText("{0} 个收件人被拒收", [item.rejectedRecipients.length])}
+                </div>
+                <div className="space-y-1">
+                  {item.rejectedRecipients.map((r) => (
+                    <div key={r.recipient} className="break-all">
+                      {r.recipient}
+                      {r.reason ? `：${r.reason}` : ""}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+            {failure && (
+              <div className="rounded-xl border border-destructive/25 bg-destructive/5 p-4 text-xs text-destructive">
+                <div className="mb-1.5 font-medium">{uiText("失败原因")}</div>
+                <div className="whitespace-pre-wrap break-words leading-relaxed">
+                  {uiText(deliveryErrorMessage(failure))}
+                </div>
+                {item.status === "failed" && (
+                  <div className="mt-2 text-muted-foreground">
+                    {retryScheduled && item.nextAttemptAt
+                      ? uiText("将于 {0} 自动重试", [formatDateTime(item.nextAttemptAt)])
+                      : uiText("已停止自动重试")}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        </ScrollArea>
       </div>
     )
   }
 
   return (
     <>
-      <div className="flex h-full min-h-0 flex-1">
-        <div
-          className={cn(
-            "flex h-full min-h-0 flex-col bg-background transition-[width] duration-150",
-            selectedItem
-              ? "w-[34%] min-w-[300px] max-w-[440px] border-r border-border/70"
-              : "w-full"
-          )}
-        >
-          {listHeader}
-          {listBody}
-        </div>
-        {selectedItem && (
-          <div className="min-w-0 flex-1">
-            <SendQueueDetailPanel
-              item={selectedItem}
-              pending={pendingId === selectedItem.id}
-              canMutate={canMutate}
-              onBack={() => setSelectedQueueId(null)}
-              onRetry={() => onRetry(selectedItem)}
-              onCancel={() => onCancel(selectedItem)}
-              onAudit={() => onAudit(selectedItem)}
-            />
+      <MailboxStyleListView
+        mobile={mobile}
+        dense={dense}
+        title={uiText("发送队列")}
+        rows={rows}
+        total={total}
+        loading={loading}
+        refreshing={refreshing}
+        query={searchQuery}
+        onQueryChange={onSearchQueryChange}
+        filterActive={status !== "all" || !!messageId || !!recipient || !!from || !!to}
+        filterLabel={
+          status !== "all"
+            ? sendQueueStatusOptions.find((o) => o.value === status)?.label || "筛选"
+            : "筛选"
+        }
+        filterOptions={sendQueueStatusOptions.map((o) => ({ value: o.value, label: o.label }))}
+        onFilterSelect={(v) => onStatusChange(v as SendQueueStatus | "all")}
+        onExtraFilterClick={() => setFilterDialogOpen(true)}
+        extraFilterLabel={uiText("高级筛选")}
+        onClearFilters={onClearFilters}
+        onRefresh={onRefresh}
+        onClearAll={
+          canMutate
+            ? {
+                onClear: onClearQueue,
+                disabled: clearing || (activeCount === 0 && total === 0),
+                label: uiText("清空发送队列"),
+              }
+            : undefined
+        }
+        emptyText={
+          searchQuery.trim() || status !== "all" || messageId || recipient || from || to
+            ? uiText("当前筛选没有匹配的发送任务")
+            : uiText("发送队列为空")
+        }
+        pageIndex={pageIndex}
+        pageSize={pageSize}
+        onPageSizeChange={onPageSizeChange}
+        hasNextPage={pageIndex + 1 < Math.max(1, Math.ceil(total / pageSize)) && !!nextCursor}
+        onNextPage={() => {
+          if (nextCursor) onAdvancePage(nextCursor)
+        }}
+        onPreviousPage={onPreviousPage}
+        renderDetail={renderDetail}
+      />
+      <Dialog open={filterDialogOpen} onOpenChange={setFilterDialogOpen}>
+        <DialogContent aria-describedby={undefined} className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>{uiText("高级筛选")}</DialogTitle>
+          </DialogHeader>
+          <div className="space-y-3">
+            <div className="space-y-1.5">
+              <label className="text-xs font-medium text-muted-foreground">Message-ID</label>
+              <Input
+                value={messageId}
+                onChange={(e) => onMessageIdChange(e.target.value)}
+                placeholder={uiText("精确匹配 Message-ID")}
+              />
+            </div>
+            <div className="space-y-1.5">
+              <label className="text-xs font-medium text-muted-foreground">
+                {uiText("收件人")}
+              </label>
+              <Input
+                value={recipient}
+                onChange={(e) => onRecipientChange(e.target.value)}
+                placeholder={uiText("按收件人地址筛选")}
+              />
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <div className="space-y-1.5">
+                <label className="text-xs font-medium text-muted-foreground">
+                  {uiText("开始时间")}
+                </label>
+                <Input
+                  type="datetime-local"
+                  value={from}
+                  onChange={(e) => onFromChange(e.target.value)}
+                />
+              </div>
+              <div className="space-y-1.5">
+                <label className="text-xs font-medium text-muted-foreground">
+                  {uiText("结束时间")}
+                </label>
+                <Input
+                  type="datetime-local"
+                  value={to}
+                  onChange={(e) => onToChange(e.target.value)}
+                />
+              </div>
+            </div>
           </div>
-        )}
-      </div>
-      {filterDialog}
+          <DialogFooter>
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => {
+                onClearFilters()
+                setFilterDialogOpen(false)
+              }}
+            >
+              {uiText("重置筛选")}
+            </Button>
+            <Button type="button" onClick={() => setFilterDialogOpen(false)}>
+              {uiText("完成")}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </>
   )
 }
 
-function SendQueueCompactRow({
-  item,
-  active,
-  onSelect,
+// MailboxStyleListView 与收件箱共用同一套页面骨架：顶部搜索+筛选、标题行+工具按钮、
+// ResizablePanel 双栏、MessageRow / CompactMessageRow 列表行、MailPagination 分页。
+type TaskMailRow = { id: string; message: MailMessage; raw: unknown }
+
+function MailboxStyleListView({
+  mobile,
+  dense,
+  title,
+  rows,
+  total,
+  loading,
+  refreshing,
+  query,
+  onQueryChange,
+  filterActive,
+  filterLabel,
+  filterOptions,
+  onFilterSelect,
+  onExtraFilterClick,
+  extraFilterLabel,
+  onClearFilters,
+  onRefresh,
+  onClearAll,
+  emptyText,
+  pageIndex,
+  pageSize,
+  onPageSizeChange,
+  hasNextPage,
+  onNextPage,
+  onPreviousPage,
+  renderDetail,
 }: {
-  item: SendQueueItem
-  active: boolean
-  onSelect: () => void
+  mobile: boolean
+  dense: boolean
+  title: string
+  rows: TaskMailRow[]
+  total: number
+  loading: boolean
+  refreshing: boolean
+  query: string
+  onQueryChange: (value: string) => void
+  filterActive: boolean
+  filterLabel: string
+  filterOptions: { value: string; label: string }[]
+  onFilterSelect: (value: string) => void
+  onExtraFilterClick?: () => void
+  extraFilterLabel?: string
+  onClearFilters?: () => void
+  onRefresh: () => void
+  onClearAll?: { onClear: () => void; disabled: boolean; label: string }
+  emptyText: string
+  pageIndex: number
+  pageSize: MailPageSize
+  onPageSizeChange: (size: MailPageSize) => void
+  hasNextPage: boolean
+  onNextPage: () => void
+  onPreviousPage: () => void
+  renderDetail: (id: string, onClose: () => void) => React.ReactNode
 }) {
   useUiLanguage()
 
-  const recipients = item.recipients?.length ? item.recipients.join(", ") : "未记录收件人"
-  const failure = item.lastError || item.error || item.failureReason || ""
-  return (
-    <div
-      role="button"
-      tabIndex={0}
-      onClick={onSelect}
-      onKeyDown={(event) => {
-        if (event.key === "Enter" || event.key === " ") {
-          event.preventDefault()
-          onSelect()
-        }
-      }}
-      data-active={active ? "true" : undefined}
-      className={cn(
-        "group relative w-full cursor-pointer select-none border-b border-border/60 px-3 py-2 text-left transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-brand/40 sm:px-4",
-        active ? "bg-accent" : "hover:bg-accent/40"
-      )}
-    >
-      <div className="flex items-center justify-between gap-2">
-        <div className="flex min-w-0 flex-1 items-center gap-2">
-          <SendQueueStatusBadge status={item.status} retrying={item.retryState === "scheduled"} />
-          <span className="truncate text-sm font-semibold text-foreground">
-            {item.subject || uiText("(无主题)")}
-          </span>
-        </div>
-        <span className="shrink-0 text-xs tabular-nums text-muted-foreground">
-          {formatListDate(item.updatedAt || item.createdAt)}
-        </span>
-      </div>
-      <div className="mt-1 flex items-center justify-between gap-2 text-xs text-muted-foreground">
-        <span className="truncate" title={recipients}>
-          {uiText("发给 {0}", [recipients])}
-        </span>
-        <span className="shrink-0">{uiText(sendQueueSourceLabel(item.source))}</span>
-      </div>
-      {(failure || (item.rejectedRecipients && item.rejectedRecipients.length > 0)) && (
-        <div className="mt-1 truncate text-xs text-destructive">
-          {failure
-            ? uiText(deliveryErrorMessage(failure))
-            : uiText("{0} 个收件人被拒收", [item.rejectedRecipients!.length])}
-        </div>
-      )}
+  const [selectedId, setSelectedId] = React.useState<string | null>(null)
+  const compactMode = mobile || dense
+
+  React.useEffect(() => {
+    if (selectedId && !rows.some((row) => row.id === selectedId)) setSelectedId(null)
+  }, [rows, selectedId])
+
+  const filterMenu = (
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild>
+        <Button
+          type="button"
+          variant="ghost"
+          className={cn(
+            "relative inline-flex h-9 flex-none items-center gap-1.5 rounded-lg border px-2.5 text-xs font-normal transition-[border-color,background-color,color,box-shadow] duration-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/20",
+            filterActive
+              ? "border-brand/30 bg-brand-soft text-brand"
+              : "border-input bg-background/80 text-muted-foreground shadow-[var(--control-shadow)] hover:border-brand/30 hover:bg-accent/70 hover:text-foreground"
+          )}
+        >
+          <SlidersHorizontal className="h-4 w-4" />
+          <span className="hidden sm:inline">{uiText(filterLabel)}</span>
+        </Button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="end">
+        {filterOptions.map((option) => (
+          <DropdownMenuItem key={option.value} onSelect={() => onFilterSelect(option.value)}>
+            {uiText(option.label)}
+          </DropdownMenuItem>
+        ))}
+        {onExtraFilterClick && (
+          <>
+            <DropdownMenuSeparator />
+            <DropdownMenuItem onSelect={onExtraFilterClick}>
+              <Clock3 className="h-4 w-4" />
+              <span>{extraFilterLabel || uiText("高级筛选")}</span>
+            </DropdownMenuItem>
+          </>
+        )}
+      </DropdownMenuContent>
+    </DropdownMenu>
+  )
+
+  const searchInput = (placeholder: string, heightClass: string) => (
+    <div className="group relative min-w-0 flex-1">
+      <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground transition-colors duration-200 group-focus-within:text-brand/80" />
+      <Input
+        value={query}
+        onChange={(event) => onQueryChange(event.target.value)}
+        placeholder={uiText(placeholder)}
+        aria-label={uiText(placeholder)}
+        maxLength={MAX_SEARCH_QUERY_LENGTH}
+        className={cn(heightClass, "py-2 pl-9 pr-8 text-sm")}
+      />
     </div>
   )
-}
 
-function SendQueueDetailPanel({
-  item,
-  pending,
-  canMutate,
-  onBack,
-  onRetry,
-  onCancel,
-  onAudit,
-}: {
-  item: SendQueueItem
-  pending: boolean
-  canMutate: boolean
-  onBack: () => void
-  onRetry: () => void
-  onCancel: () => void
-  onAudit: () => void
-}) {
-  useUiLanguage()
+  const toolbarActions = (
+    <>
+      <Button
+        variant="ghost"
+        size="icon"
+        className="size-8 flex-none text-muted-foreground"
+        onClick={onRefresh}
+        disabled={refreshing}
+        title={uiText("刷新")}
+        aria-label={uiText("刷新")}
+      >
+        <RefreshCcw className={cn("h-4 w-4", refreshing && "animate-spin")} />
+      </Button>
+      {onClearFilters && filterActive && (
+        <Button
+          variant="ghost"
+          size="icon"
+          className="size-8 flex-none text-muted-foreground"
+          onClick={onClearFilters}
+          title={uiText("重置筛选")}
+          aria-label={uiText("重置筛选")}
+        >
+          <X className="h-4 w-4" />
+        </Button>
+      )}
+      {onClearAll && (
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon"
+          className="size-8 flex-none text-destructive hover:text-destructive"
+          onClick={onClearAll.onClear}
+          disabled={onClearAll.disabled}
+          title={onClearAll.label}
+          aria-label={onClearAll.label}
+        >
+          <Trash2 className="h-4 w-4" />
+        </Button>
+      )}
+    </>
+  )
 
-  const recipients = item.recipients?.length ? item.recipients.join(", ") : "未记录收件人"
-  const failure = item.lastError || item.error || item.failureReason || ""
-  const canRetry = item.status === "failed" && item.retryable !== false
-  const retryScheduled = item.status === "failed" && item.retryState === "scheduled"
-  const canCancel = item.status === "queued" || item.status === "failed"
+  const listContent = (
+    <ScrollArea
+      key={`task-mail-list-${pageIndex}-${pageSize}-${filterLabel}`}
+      className="min-h-0 flex-1"
+    >
+      {loading && <MessageSkeleton compact={compactMode} />}
+      {!loading &&
+        rows.map((row) =>
+          compactMode ? (
+            <CompactMessageRow
+              key={row.id}
+              message={row.message}
+              active={selectedId === row.id}
+              checked={false}
+              onCheckedChange={() => undefined}
+              onClick={() => setSelectedId(row.id)}
+              onContextMenu={(event) => event.preventDefault()}
+              onStar={() => undefined}
+              canOrganize={false}
+            />
+          ) : (
+            <MessageRow
+              key={row.id}
+              message={row.message}
+              active={selectedId === row.id}
+              checked={false}
+              onCheckedChange={() => undefined}
+              onClick={() => setSelectedId(row.id)}
+              onContextMenu={(event) => event.preventDefault()}
+              onStar={() => undefined}
+              canOrganize={false}
+            />
+          )
+        )}
+      {!loading && rows.length === 0 && (
+        <MailEmptyState
+          text={emptyText}
+          icon={<MailOpen className="h-6 w-6" />}
+          action={
+            onClearFilters && filterActive ? (
+              <Button
+                type="button"
+                variant="link"
+                size="sm"
+                className="text-muted-foreground"
+                onClick={onClearFilters}
+              >
+                {uiText("重置筛选")}
+              </Button>
+            ) : undefined
+          }
+        />
+      )}
+    </ScrollArea>
+  )
+
+  const pagination = (
+    <MailPagination
+      pageIndex={pageIndex}
+      pageSize={pageSize}
+      itemCount={rows.length}
+      totalCount={total}
+      hasPreviousPage={pageIndex > 0}
+      hasNextPage={hasNextPage}
+      loading={loading || refreshing}
+      onPageSizeChange={onPageSizeChange}
+      onPreviousPage={onPreviousPage}
+      onNextPage={onNextPage}
+    />
+  )
+
+  if (compactMode) {
+    if (selectedId && rows.some((row) => row.id === selectedId)) {
+      return (
+        <div className="flex min-h-0 flex-1 flex-col">
+          {renderDetail(selectedId, () => setSelectedId(null))}
+        </div>
+      )
+    }
+    return (
+      <div className="flex min-h-0 flex-1 flex-col bg-background">
+        <div className="flex min-h-12 shrink-0 items-center justify-between gap-2 border-b border-border/70 px-2 sm:px-4">
+          <div className="flex min-w-0 flex-1 items-center gap-2">
+            {searchInput("搜索主题、收件人...", "h-8 text-xs")}
+          </div>
+          <div className="flex shrink-0 items-center gap-1">
+            {filterMenu}
+            {toolbarActions}
+          </div>
+        </div>
+        {listContent}
+        {pagination}
+      </div>
+    )
+  }
 
   return (
-    <div className="flex h-full min-h-0 flex-col bg-background">
-      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border/70 px-4 py-3 sm:px-6">
-        <div className="flex items-center gap-2">
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon"
-            className="size-8 text-muted-foreground"
-            onClick={onBack}
-            title={uiText("返回列表")}
-            aria-label={uiText("返回列表")}
-          >
-            <ArrowLeft className="h-4 w-4" />
-          </Button>
-          <SendQueueStatusBadge status={item.status} retrying={retryScheduled} />
-          <span className="text-xs text-muted-foreground">
-            {uiText(sendQueueSourceLabel(item.source))}
-          </span>
-        </div>
-        <div className="flex flex-wrap items-center gap-1.5">
-          <Button type="button" variant="ghost" size="sm" onClick={onAudit}>
-            <History className="h-4 w-4" />
-            {uiText("时间线")}
-          </Button>
-          {canMutate && canRetry && (
-            <Button type="button" variant="outline" size="sm" disabled={pending} onClick={onRetry}>
-              <RotateCcw className={cn("h-4 w-4", pending && "animate-spin")} />
-              {uiText(pending ? "处理中..." : "重试任务")}
-            </Button>
-          )}
-          {canMutate && canCancel && (
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              className="border-destructive/30 text-destructive hover:border-destructive/50 hover:bg-destructive/10 hover:text-destructive"
-              disabled={pending}
-              onClick={onCancel}
-            >
-              <X className="h-4 w-4" />
-              {uiText("取消任务")}
-            </Button>
-          )}
-        </div>
-      </div>
-      <ScrollArea className="min-h-0 flex-1">
-        <div className="space-y-5 p-4 sm:p-6">
-          <h2 className="text-lg font-semibold leading-snug sm:text-xl">
-            {item.subject || uiText("(无主题)")}
-          </h2>
-          <div className="space-y-3 rounded-xl border border-border/70 bg-muted/30 p-4 text-sm">
-            <div className="flex justify-between gap-4">
-              <span className="shrink-0 text-muted-foreground">{uiText("发件人")}</span>
-              <span className="min-w-0 break-all text-right font-medium">
-                {item.headerFrom || item.mailFrom || "—"}
-              </span>
+    <ResizablePanelGroup direction="horizontal" className="min-h-0 flex-1">
+      <ResizablePanel defaultSize="28%" minSize="22%" maxSize="38%">
+        <div className="flex h-full min-h-0 flex-col">
+          <div className="relative z-20 shrink-0 px-4 pb-3 pt-3">
+            <div className="flex items-center gap-2">
+              {searchInput("搜索主题、收件人...", "h-9 text-sm")}
+              {filterMenu}
             </div>
-            <div className="flex justify-between gap-4">
-              <span className="shrink-0 text-muted-foreground">{uiText("收件人")}</span>
-              <span className="min-w-0 break-all text-right">{recipients}</span>
-            </div>
-            <div className="flex justify-between gap-4">
-              <span className="shrink-0 text-muted-foreground">{uiText("投递次数")}</span>
-              <span className="tabular-nums">
-                {uiText("尝试 {0}/{1}", [item.attemptCount, item.maxAttempts])}
-              </span>
-            </div>
-            <div className="flex justify-between gap-4">
-              <span className="shrink-0 text-muted-foreground">{uiText("创建时间")}</span>
-              <span className="text-right">{formatDateTime(item.createdAt)}</span>
-            </div>
-            <div className="flex justify-between gap-4">
-              <span className="shrink-0 text-muted-foreground">{uiText("更新时间")}</span>
-              <span className="text-right">{formatDateTime(item.updatedAt || item.createdAt)}</span>
-            </div>
-            {item.nextAttemptAt && (
-              <div className="flex justify-between gap-4">
-                <span className="shrink-0 text-muted-foreground">{uiText("下次重试")}</span>
-                <span className="text-right">{formatDateTime(item.nextAttemptAt)}</span>
-              </div>
-            )}
-            {item.deliveredAt && (
-              <div className="flex justify-between gap-4">
-                <span className="shrink-0 text-muted-foreground">{uiText("投递时间")}</span>
-                <span className="text-right">{formatDateTime(item.deliveredAt)}</span>
-              </div>
-            )}
-            {item.messageId && (
-              <div className="flex justify-between gap-4">
-                <span className="shrink-0 text-muted-foreground">Message-ID</span>
-                <span className="min-w-0 break-all text-right font-mono text-xs">
-                  {item.messageId}
-                </span>
-              </div>
-            )}
           </div>
-          {item.rejectedRecipients && item.rejectedRecipients.length > 0 && (
-            <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-4 text-xs text-amber-800 dark:text-amber-300">
-              <div className="mb-2 font-medium">
-                {uiText("{0} 个收件人被拒收", [item.rejectedRecipients.length])}
-              </div>
-              <div className="space-y-1">
-                {item.rejectedRecipients.map((rejection) => (
-                  <div key={rejection.recipient} className="break-all">
-                    {rejection.recipient}
-                    {rejection.reason ? `：${rejection.reason}` : ""}
-                  </div>
-                ))}
+          <div className="shrink-0 border-b border-border/70 p-3 md:p-4">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex min-w-0 flex-1 items-center gap-2">
+                <h1 className="min-w-0 flex-1 truncate whitespace-nowrap text-lg font-semibold md:text-xl">
+                  {title}
+                </h1>
+                {toolbarActions}
               </div>
             </div>
-          )}
-          {failure && (
-            <div className="rounded-xl border border-destructive/25 bg-destructive/5 p-4 text-xs text-destructive">
-              <div className="mb-1.5 font-medium">{uiText("失败原因")}</div>
-              <div className="whitespace-pre-wrap break-words leading-relaxed">
-                {uiText(deliveryErrorMessage(failure))}
-              </div>
-              {item.status === "failed" && (
-                <div className="mt-2 text-muted-foreground">
-                  {retryScheduled && item.nextAttemptAt
-                    ? uiText("将于 {0} 自动重试", [formatDateTime(item.nextAttemptAt)])
-                    : uiText("已停止自动重试")}
-                </div>
-              )}
-            </div>
-          )}
+          </div>
+          {listContent}
+          {pagination}
         </div>
-      </ScrollArea>
-    </div>
+      </ResizablePanel>
+      <ResizableHandle />
+      <ResizablePanel defaultSize="72%" minSize="44%">
+        <section className="h-full min-h-0">
+          {selectedId ? (
+            renderDetail(selectedId, () => setSelectedId(null))
+          ) : (
+            <div className="mail-detail-empty relative flex h-full items-center justify-center overflow-hidden p-6 text-muted-foreground">
+              <div className="mail-detail-empty-inner relative text-center">
+                <div className="mail-detail-empty-icon mx-auto mb-4 flex size-16 items-center justify-center rounded-xl border border-border/70 bg-muted/80">
+                  <Mail className="h-7 w-7 text-brand/70" />
+                </div>
+                <p className="text-sm">{uiText("点击一封任务以查看详情")}</p>
+              </div>
+            </div>
+          )}
+        </section>
+      </ResizablePanel>
+    </ResizablePanelGroup>
   )
 }
 
