@@ -132,7 +132,6 @@ go run ./cmd/server
 
 后端端口 8080 提供 `GET /healthz` 与 `GET /readyz`。
 
-整栈容器：`make dev-up` 启动后，Web 在 http://localhost:5173，API 在 http://localhost:8080。`docker-compose.dev.yml` 另外提供开发用的 SMTP（1025）与 Web UI（8025）。`make dev-down` 停止环境。
 
 `BLUE_MAIL_PUBLIC_BASE_URL` 必须与浏览器访问的 Origin 一致，否则登录会被跨站防护拒绝（403）。本地 http 需设置 `BLUE_MAIL_ALLOW_INSECURE_HTTP=true`。
 
