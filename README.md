@@ -158,7 +158,7 @@ go run ./cmd/server
 
 ## 质量门禁
 
-提交前需通过以下检查，`.github/workflows/ci.yml` 执行同一套门禁：
+提交前可在本地跑以下检查：
 
 ```bash
 # 前端
