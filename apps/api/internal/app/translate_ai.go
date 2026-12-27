@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -8,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -21,10 +23,7 @@ const (
 	translateProviderAI      = "ai"
 
 	translateAIDefaultBaseURL = "https://api.openai.com/v1"
-	translateAIBatchItems     = 8
-	// 逐行纯文本协议每次可带更多分段（无 JSON 数组结构开销），减少请求数。
-	translateAILineBatchItems = 20
-	translateAIBatchRunes     = 3000
+	translateAIConcurrency    = 8
 	translateAITimeout        = 30 * time.Second
 
 	translateAIMaxResponseBytes = 1 << 20
@@ -34,11 +33,7 @@ const (
 	translateAIThinkingOff     = "off"
 )
 
-const translateAIDefaultPrompt = `你是邮件翻译引擎。用户会给你一个 JSON 字符串数组，请把每个元素翻译成目标语言。
-要求：
-1. 只输出一个 JSON 字符串数组，长度和顺序与输入完全一致，不要输出任何解释或代码块标记。
-2. 链接、邮箱地址、验证码、订单号、占位符（如 {{name}}、%s）保持原样。
-3. 已经是目标语言的元素原样返回，不要改写。`
+const translateAIDefaultPrompt = "将邮件原文翻译成目标语言，只输出译文。保留链接、邮箱地址、验证码、订单号和占位符，已是目标语言的内容保持原样。"
 
 var translateAIHTTPClient = &http.Client{Timeout: translateAITimeout}
 
@@ -47,13 +42,6 @@ var translateAIHTTPClient = &http.Client{Timeout: translateAITimeout}
 const translateAICooldownWindow = 5 * time.Minute
 
 var translateAICooldownUntil atomic.Int64 // unix nano
-
-// 某些专用翻译模型（如混元 hy-mt3）无视「只输出 JSON 数组」的指令，
-// 首次解析失败后记住该 endpoint+model，后续批次直接用逐行纯文本协议。
-var translateAILineMode sync.Map // endpoint+"\x00"+model -> struct{}
-
-// 逐行协议也不可靠时（模型会插空行/拆句），记住该 endpoint+model 走逐段并发请求。
-var translateAISingleMode sync.Map // endpoint+"\x00"+model -> struct{}
 
 func translateAIStartCooldown(now time.Time) {
 	translateAICooldownUntil.Store(now.Add(translateAICooldownWindow).UnixNano())
@@ -68,8 +56,7 @@ type translateAIChatRequest struct {
 	Model       string               `json:"model"`
 	Temperature float64              `json:"temperature"`
 	Messages    []translateAIMessage `json:"messages"`
-	// MT3 等翻译模型按行协议流式输出：开 stream 能更早拿到结果/逐段返回。
-	Stream bool `json:"stream,omitempty"`
+	Stream      bool                 `json:"stream,omitempty"`
 	// Thinking 只在显式开/关时出现：不带这个字段就是「接口默认」。
 	Thinking *translateAIThinking `json:"thinking,omitempty"`
 }
@@ -85,23 +72,8 @@ type translateAIMessage struct {
 
 type translateAIChatResponse struct {
 	Choices []struct {
-		Message struct {
-			Content string `json:"content"`
-		} `json:"message"`
-	} `json:"choices"`
-	Error *struct {
-		Message string `json:"message"`
-	} `json:"error"`
-}
-
-type translateAIChatStreamChunk struct {
-	Choices []struct {
-		Delta struct {
-			Content string `json:"content"`
-		} `json:"delta"`
-		Message struct {
-			Content string `json:"content"`
-		} `json:"message"`
+		Message translateAIMessage `json:"message"`
+		Delta   translateAIMessage `json:"delta"`
 	} `json:"choices"`
 	Error *struct {
 		Message string `json:"message"`
@@ -185,353 +157,148 @@ func translateAISystemPrompt(prompt, target string) string {
 	return system + "\n目标语言：" + translateTargetName(target)
 }
 
+// 同一封邮件内相同的原文只发一次请求，按原下标写回所有重复节点。
 func (a *App) aiTranslateTexts(ctx context.Context, texts []string, target string) ([]string, error) {
-	cfg := a.config()
-	endpoint := translateAIEndpoint(cfg.TranslateAIBaseURL)
-	system := translateAISystemPrompt(cfg.TranslateAIPrompt, target)
-	modeKey := endpoint + "\x00" + cfg.TranslateAIModel
-	if _, ok := translateAISingleMode.Load(modeKey); ok {
-		return a.aiTranslateSegmentsIndividually(ctx, endpoint, cfg.TranslateAIKey, cfg.TranslateAIModel, translateAISimpleSystemPrompt(target), cfg.TranslateAIThinking, texts)
-	}
-	_, preferLines := translateAILineMode.Load(modeKey)
-
-	out := make([]string, len(texts))
-	for start := 0; start < len(texts); {
-		maxItems := translateAIBatchItems
-		if preferLines {
-			maxItems = translateAILineBatchItems
+	positions := make(map[string][]int)
+	jobs := make(chan string, len(texts))
+	for i, text := range texts {
+		text = strings.TrimSpace(text)
+		if text == "" {
+			continue
 		}
-		end := translateAIBatchEnd(texts, start, maxItems)
-		chunk := texts[start:end]
-		var translated []string
-		var err error
-		if preferLines {
-			translated, err = a.aiTranslateChunkLines(ctx, endpoint, cfg.TranslateAIKey, cfg.TranslateAIModel, target, cfg.TranslateAIThinking, chunk)
-			if err != nil && isTranslateAIParseError(err) {
-				translated, err = a.aiTranslateChunk(ctx, endpoint, cfg.TranslateAIKey, cfg.TranslateAIModel, system, cfg.TranslateAIThinking, chunk)
-			}
-		} else {
-			translated, err = a.aiTranslateChunk(ctx, endpoint, cfg.TranslateAIKey, cfg.TranslateAIModel, system, cfg.TranslateAIThinking, chunk)
-			if err != nil && isTranslateAIParseError(err) {
-				// 翻译专用模型常不遵守「输出 JSON 数组」，改发逐行纯文本协议（每行一段）。
-				if lineRes, lineErr := a.aiTranslateChunkLines(ctx, endpoint, cfg.TranslateAIKey, cfg.TranslateAIModel, target, cfg.TranslateAIThinking, chunk); lineErr == nil {
-					translated, err = lineRes, nil
-					translateAILineMode.Store(modeKey, struct{}{})
-					preferLines = true
+		if _, seen := positions[text]; !seen {
+			jobs <- text
+		}
+		positions[text] = append(positions[text], i)
+	}
+	close(jobs)
+
+	cfg := a.config()
+	out := slices.Clone(texts)
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	var wg sync.WaitGroup
+	for range min(translateAIConcurrency, len(positions)) {
+		wg.Go(func() {
+			for text := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+				translated, err := aiTranslateSegment(ctx, cfg, text, target)
+				if err != nil {
+					cancel(err)
+					return
+				}
+				for _, i := range positions[text] {
+					out[i] = translated
 				}
 			}
-		}
-		if err != nil && isTranslateAIParseError(err) {
-			// 最后兜底：剩余全部分段一次性并发逐段请求；成功后记住该端点走单段模式。
-			single, singleErr := a.aiTranslateSegmentsIndividually(ctx, endpoint, cfg.TranslateAIKey, cfg.TranslateAIModel, translateAISimpleSystemPrompt(target), cfg.TranslateAIThinking, texts[start:])
-			if singleErr == nil {
-				copy(out[start:], single)
-				translateAISingleMode.Store(modeKey, struct{}{})
-				start = len(texts)
-				continue
-			}
-		}
-		if err != nil {
-			// 保留本次调用已完成的批次，调用方回退内置引擎时只需补失败及后续批次。
-			return out, err
-		}
-		copy(out[start:end], translated)
-		start = end
-	}
-	return out, nil
-}
-
-func translateAISimpleSystemPrompt(target string) string {
-	return "把下面的内容翻译成" + translateTargetName(target) + "，只输出译文，不要解释；链接、邮箱地址、验证码、订单号、占位符保持原样。"
-}
-
-func isTranslateAIParseError(err error) bool {
-	if err == nil {
-		return false
-	}
-	msg := err.Error()
-	return strings.Contains(msg, "response is not a string array") ||
-		strings.Contains(msg, "line response does not match") ||
-		strings.Contains(msg, "expected ") && strings.Contains(msg, " segments, got ")
-}
-
-// translateAILineSystemPrompt 逐行纯文本协议：一行一个分段，避免模型自由发挥破坏结构。
-func translateAILineSystemPrompt(target string) string {
-	return "把下面每一行分别翻译成" + translateTargetName(target) +
-		"。要求：保持行数、顺序和行对应关系完全一致；只输出译文，每行一条，不要编号、不要解释；空行保持为空行；链接、邮箱地址、验证码、订单号、占位符保持原样。"
-}
-
-// aiTranslateChunkLines 把一批分段按每行一段发给模型；段内换行按 HTML 语义压成空格。
-func (a *App) aiTranslateChunkLines(ctx context.Context, endpoint, key, model, target, thinking string, chunk []string) ([]string, error) {
-	lines := make([]string, len(chunk))
-	for i, s := range chunk {
-		s = strings.ReplaceAll(s, "\r\n", " ")
-		s = strings.ReplaceAll(s, "\n", " ")
-		s = strings.ReplaceAll(s, "\r", " ")
-		lines[i] = s
-	}
-	content, err := a.aiTranslateCall(ctx, endpoint, key, model, translateAILineSystemPrompt(target), thinking, strings.Join(lines, "\n"))
-	if err != nil {
-		return nil, err
-	}
-	return parseTranslateAIArray(content, chunk)
-}
-
-// aiTranslateSegmentsIndividually 把一批分段逐个发给模型，有限并发，顺序保持不变。
-func (a *App) aiTranslateSegmentsIndividually(ctx context.Context, endpoint, key, model, system, thinking string, chunk []string) ([]string, error) {
-	out := make([]string, len(chunk))
-	runCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	const workers = 8
-	sem := make(chan struct{}, workers)
-	var wg sync.WaitGroup
-	var firstErr error
-	var errOnce sync.Once
-	for i := range chunk {
-		wg.Add(1)
-		go func(i int) {
-			defer wg.Done()
-			select {
-			case sem <- struct{}{}:
-			case <-runCtx.Done():
-				return
-			}
-			defer func() { <-sem }()
-			if runCtx.Err() != nil {
-				return
-			}
-			res, err := a.aiTranslateChunk(runCtx, endpoint, key, model, system, thinking, []string{chunk[i]})
-			if err != nil {
-				errOnce.Do(func() {
-					firstErr = err
-					cancel()
-				})
-				return
-			}
-			out[i] = res[0]
-		}(i)
+		})
 	}
 	wg.Wait()
-	if firstErr != nil {
-		return nil, firstErr
+	if err := context.Cause(ctx); err != nil {
+		return nil, err
 	}
 	return out, nil
 }
 
-// translateAIBatchEnd 按条数和字符数切批：一封 HTML 邮件能切出上千个文本节点，
-// 一次全塞给模型既超上下文也慢；超过单批上限的单个节点仍然单独一批发。
-func translateAIBatchEnd(texts []string, start, maxItems int) int {
-	end := start
-	runes := 0
-	for end < len(texts) {
-		size := len([]rune(texts[end]))
-		if end > start && (end-start >= maxItems || runes+size > translateAIBatchRunes) {
-			break
-		}
-		runes += size
-		end++
-	}
-	return end
-}
-
-func (a *App) aiTranslateChunk(ctx context.Context, endpoint, key, model, system, thinking string, chunk []string) ([]string, error) {
-	payloadBytes, err := json.Marshal(chunk)
-	if err != nil {
-		return nil, err
-	}
-	content, err := a.aiTranslateCall(ctx, endpoint, key, model, system, thinking, string(payloadBytes))
-	if err != nil {
-		return nil, err
-	}
-	return parseTranslateAIArray(content, chunk)
-}
-
-// aiTranslateCall 发一次 chat/completions 请求，返回 choices[0].message.content。
-func (a *App) aiTranslateCall(ctx context.Context, endpoint, key, model, system, thinking, userContent string) (string, error) {
+func aiTranslateSegment(ctx context.Context, cfg *Config, text, target string) (string, error) {
 	body, err := json.Marshal(translateAIChatRequest{
-		Model:       model,
+		Model:       cfg.TranslateAIModel,
 		Temperature: 0,
 		Messages: []translateAIMessage{
-			{Role: "system", Content: system},
-			{Role: "user", Content: userContent},
+			{Role: "system", Content: translateAISystemPrompt(cfg.TranslateAIPrompt, target)},
+			{Role: "user", Content: text},
 		},
 		Stream:   true,
-		Thinking: translateAIThinkingPayload(thinking),
+		Thinking: translateAIThinkingPayload(cfg.TranslateAIThinking),
 	})
 	if err != nil {
 		return "", err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, translateAIEndpoint(cfg.TranslateAIBaseURL), bytes.NewReader(body))
 	if err != nil {
 		return "", err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(key))
+	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(cfg.TranslateAIKey))
 	resp, err := translateAIHTTPClient.Do(req)
 	if err != nil {
-		// 调用方请求上下文结束（客户端断开、总预算耗尽）不代表上游故障。
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return "", fmt.Errorf("ai translate: request context done: %w", ctxErr)
-		}
 		return "", err
 	}
 	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, translateAIMaxResponseBytes+1))
-	if err != nil {
-		return "", err
+	limited := &io.LimitedReader{R: resp.Body, N: translateAIMaxResponseBytes + 1}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		raw, err := io.ReadAll(limited)
+		if err != nil {
+			return "", err
+		}
+		var parsed translateAIChatResponse
+		if json.Unmarshal(raw, &parsed) == nil && parsed.Error != nil && parsed.Error.Message != "" {
+			raw = []byte(parsed.Error.Message)
+		}
+		return "", fmt.Errorf("ai translate: http %d: %s", resp.StatusCode, truncateForError(raw))
 	}
-	if len(raw) > translateAIMaxResponseBytes {
-		// 超限时连接反正要丢弃，不再无界排空剩余 body。
+	content, err := parseTranslateAIChatContent(limited)
+	if limited.N == 0 {
 		return "", fmt.Errorf("ai translate: response too large (> %d bytes)", translateAIMaxResponseBytes)
 	}
-	// 读完剩余 body，保持 keep-alive 连接可复用；超过上限的部分不再解析。
-	_, _ = io.Copy(io.Discard, resp.Body)
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		message := strings.TrimSpace(string(raw))
-		var parsedErr translateAIChatResponse
-		if json.Unmarshal(raw, &parsedErr) == nil && parsedErr.Error != nil && strings.TrimSpace(parsedErr.Error.Message) != "" {
-			message = parsedErr.Error.Message
-		}
-		return "", fmt.Errorf("ai translate: http %d: %s", resp.StatusCode, truncateForError([]byte(message)))
-	}
-	content, err := parseTranslateAIChatContent(raw)
-	if err != nil {
-		return "", err
-	}
-	return strings.TrimSpace(content), nil
+	return content, err
 }
 
-// parseTranslateAIChatContent 解析流式 SSE（data: {...}）或普通 JSON 响应。
-func parseTranslateAIChatContent(raw []byte) (string, error) {
-	var parsed translateAIChatResponse
-	if err := json.Unmarshal(raw, &parsed); err == nil {
-		if parsed.Error != nil && strings.TrimSpace(parsed.Error.Message) != "" {
-			return "", fmt.Errorf("ai translate: %s", parsed.Error.Message)
+// 按 data: 增量读取 SSE。部分兼容端点忽略 stream，直接返回一个 JSON 对象。
+func parseTranslateAIChatContent(body io.Reader) (string, error) {
+	reader := bufio.NewReader(body)
+	var text strings.Builder
+	for {
+		line, err := reader.ReadBytes('\n')
+		if err != nil && err != io.EOF {
+			return "", err
 		}
-		if len(parsed.Choices) > 0 {
-			return parsed.Choices[0].Message.Content, nil
-		}
-	}
-	var sb strings.Builder
-	sawEvent := false
-	for _, line := range strings.Split(string(raw), "\n") {
-		line = strings.TrimSpace(line)
-		if !strings.HasPrefix(line, "data:") {
-			continue
-		}
-		payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-		if payload == "" {
-			continue
-		}
-		if payload == "[DONE]" {
+		if len(line) == 0 {
 			break
 		}
-		sawEvent = true
-		var chunk translateAIChatStreamChunk
-		if err := json.Unmarshal([]byte(payload), &chunk); err != nil {
+		line = bytes.TrimSpace(line)
+		payload, stream := bytes.CutPrefix(line, []byte("data:"))
+		if stream {
+			payload = bytes.TrimSpace(payload)
+			if bytes.Equal(payload, []byte("[DONE]")) {
+				break
+			}
+			if len(payload) == 0 {
+				continue
+			}
+		} else if bytes.HasPrefix(line, []byte("{")) {
+			rest, err := io.ReadAll(reader)
+			if err != nil {
+				return "", err
+			}
+			payload = append(line, rest...)
+		} else {
 			continue
 		}
-		if chunk.Error != nil && strings.TrimSpace(chunk.Error.Message) != "" {
+
+		var chunk translateAIChatResponse
+		if err := json.Unmarshal(payload, &chunk); err != nil {
+			return "", fmt.Errorf("ai translate: invalid response: %w", err)
+		}
+		if chunk.Error != nil {
 			return "", fmt.Errorf("ai translate: %s", chunk.Error.Message)
 		}
-		for _, c := range chunk.Choices {
-			if c.Delta.Content != "" {
-				sb.WriteString(c.Delta.Content)
-			} else if c.Message.Content != "" {
-				sb.WriteString(c.Message.Content)
-			}
+		if len(chunk.Choices) == 0 {
+			continue
 		}
-	}
-	if sawEvent {
-		return sb.String(), nil
-	}
-	return "", fmt.Errorf("ai translate: invalid response: %s", truncateForError(raw))
-}
-
-// stripTranslateAICodeFence 去掉模型偶尔包在外面的 ```json ... ``` 围栏。
-func stripTranslateAICodeFence(content string) string {
-	content = strings.TrimSpace(content)
-	if !strings.HasPrefix(content, "```") {
-		return content
-	}
-	if nl := strings.IndexByte(content, '\n'); nl >= 0 {
-		content = content[nl+1:]
-	} else {
-		content = strings.TrimPrefix(content, "```json")
-		content = strings.TrimPrefix(content, "```")
-	}
-	content = strings.TrimSpace(content)
-	if strings.HasSuffix(content, "```") {
-		content = strings.TrimSpace(strings.TrimSuffix(content, "```"))
-	}
-	return content
-}
-
-// parseTranslateAIArray 把 AI 返回的译文集映射回输入分段。
-// 首选严格 JSON 字符串数组；部分翻译模型（如混元 hy-mt3）会忽略
-// "只输出 JSON 数组" 的指令、直接逐行返回纯文本，这里做兼容兜底：
-// 单段直接返回全文；多段按换行拆分且行数必须与分段数一致。
-func parseTranslateAIArray(content string, chunk []string) ([]string, error) {
-	content = stripTranslateAICodeFence(content)
-	want := len(chunk)
-	var arr []string
-	jsonErr := json.Unmarshal([]byte(content), &arr)
-	if jsonErr == nil {
-		if len(arr) != want {
-			return nil, fmt.Errorf("ai translate: expected %d segments, got %d", want, len(arr))
+		if !stream {
+			text.WriteString(chunk.Choices[0].Message.Content)
+			break
 		}
-		return fillTranslateAIFallbacks(arr, chunk), nil
+		text.WriteString(chunk.Choices[0].Delta.Content)
 	}
-	// 兼容数组前后夹带说明文字：截取第一个 '[' 到最后一个 ']' 再试。
-	if start := strings.IndexByte(content, '['); start >= 0 {
-		if end := strings.LastIndexByte(content, ']'); end > start {
-			var inner []string
-			if err := json.Unmarshal([]byte(content[start:end+1]), &inner); err == nil {
-				if len(inner) != want {
-					return nil, fmt.Errorf("ai translate: expected %d segments, got %d", want, len(inner))
-				}
-				return fillTranslateAIFallbacks(inner, chunk), nil
-			}
-		}
+	content := strings.TrimSpace(text.String())
+	if content == "" {
+		return "", errors.New("ai translate: empty response")
 	}
-	// 纯文本兜底（单段：整段就是译文）。
-	if want == 1 {
-		text := strings.TrimSpace(content)
-		if strings.HasPrefix(text, `"`) {
-			var s string
-			if err := json.Unmarshal([]byte(text), &s); err == nil && strings.TrimSpace(s) != "" {
-				return []string{s}, nil
-			}
-		}
-		if text == "" {
-			return nil, errors.New("ai translate: empty response")
-		}
-		return []string{text}, nil
-	}
-	// 多段纯文本：模型逐行输出，每行对应一个分段。
-	lines := strings.Split(content, "\n")
-	for i := range lines {
-		lines[i] = strings.TrimRight(lines[i], "\r")
-	}
-	for len(lines) > 0 && strings.TrimSpace(lines[0]) == "" {
-		lines = lines[1:]
-	}
-	for len(lines) > 0 && strings.TrimSpace(lines[len(lines)-1]) == "" {
-		lines = lines[:len(lines)-1]
-	}
-	if len(lines) == want {
-		return fillTranslateAIFallbacks(lines, chunk), nil
-	}
-	return nil, fmt.Errorf("ai translate: response is not a string array (content length %d bytes)", len(content))
-}
-
-func fillTranslateAIFallbacks(translated, chunk []string) []string {
-	for i := range translated {
-		if strings.TrimSpace(translated[i]) == "" {
-			translated[i] = chunk[i]
-		}
-	}
-	return translated
+	return content, nil
 }
 
 func truncateForError(raw []byte) string {

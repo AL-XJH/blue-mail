@@ -117,6 +117,29 @@ func (a *App) handleTranslateMailMessage(w http.ResponseWriter, r *http.Request)
 }
 
 func (a *App) translateMailContent(w http.ResponseWriter, r *http.Request, bodyText, bodyHTML, snippet, target string) {
+	maxChars := a.config().MailTranslateMaxChars
+	if maxChars <= 0 {
+		maxChars = 8000
+	}
+	fail := func(err error) {
+		if a.log != nil {
+			a.log.Warn("mail translation failed", "target", target, "error", err)
+		}
+		respondError(w, http.StatusBadGateway, "translation service unavailable, please retry later")
+	}
+	if strings.TrimSpace(bodyHTML) != "" {
+		result, err := a.translateHTMLTextNodes(r.Context(), a.policy, bodyHTML, target, maxChars)
+		if err != nil {
+			fail(err)
+			return
+		}
+		if result != nil {
+			respondJSON(w, http.StatusOK, result)
+			return
+		}
+	}
+
+	// 仅在没有可翻译的 HTML 节点时使用纯文本正文或摘要。
 	text := strings.TrimSpace(bodyText)
 	if text == "" {
 		text = strings.TrimSpace(snippet)
@@ -125,41 +148,14 @@ func (a *App) translateMailContent(w http.ResponseWriter, r *http.Request, bodyT
 		respondError(w, http.StatusBadRequest, "message has no translatable text")
 		return
 	}
-	maxChars := a.config().MailTranslateMaxChars
-	if maxChars <= 0 {
-		maxChars = 8000
-	}
 	text, truncated := truncateRunes(text, maxChars)
-	// 有 HTML 正文时只翻 HTML 文本节点（正文纯文本只是 HTML 的镜像，再翻一遍等于
-	// 双倍 token）；译文纯文本直接从译后 HTML 剥出来，零额外模型调用。
-	var translatedHTML, source, provider string
-	translatedHTML, source, provider, didHTML, htmlErr := "", "", "", false, error(nil)
-	if strings.TrimSpace(bodyHTML) != "" {
-		translatedHTML, source, provider, didHTML, htmlErr = a.translateHTMLTextNodesMeta(r.Context(), a.policy, bodyHTML, target, maxChars)
-		if htmlErr != nil && a.log != nil {
-			a.log.Warn("mail HTML translation failed", "target", target, "error", htmlErr)
-		}
-	}
-	var translated []string
-	if didHTML {
-		if plain := strings.TrimSpace(htmlToPlainText(translatedHTML)); plain != "" {
-			translated = []string{plain}
-		}
-	}
-	if len(translated) == 0 {
-		var err error
-		translated, source, provider, err = a.translateTexts(r.Context(), []string{text}, target)
-		if err != nil || len(translated) == 0 {
-			if a.log != nil {
-				a.log.Warn("mail translation failed", "target", target, "error", err)
-			}
-			respondError(w, http.StatusBadGateway, "translation service unavailable, please retry later")
-			return
-		}
+	translated, source, provider, err := a.translateTexts(r.Context(), []string{text}, target)
+	if err != nil {
+		fail(err)
+		return
 	}
 	respondJSON(w, http.StatusOK, translateMailMessageResponse{
 		TranslatedText: translated[0],
-		TranslatedHTML: translatedHTML,
 		SourceLanguage: source,
 		TargetLanguage: target,
 		Truncated:      truncated,
@@ -273,25 +269,9 @@ func (a *App) translateTexts(ctx context.Context, texts []string, target string)
 		translated, err := a.aiTranslateTexts(ctx, gather(texts, pending), target)
 		if err == nil {
 			for n, i := range pending {
-				if n < len(translated) && strings.TrimSpace(translated[n]) != "" {
-					out[i] = translated[n]
-					translateCachePut(provider, target, strings.TrimSpace(texts[i]), translated[n])
-				}
-			}
-			return out, "ai", translateProviderAI, nil
-		}
-		// 失败前已完成的批次仍然有效，先写入结果和 AI 缓存，内置引擎只补剩余部分。
-		remainingAI := pending[:0]
-		for n, i := range pending {
-			if n < len(translated) && strings.TrimSpace(translated[n]) != "" {
 				out[i] = translated[n]
 				translateCachePut(provider, target, strings.TrimSpace(texts[i]), translated[n])
-				continue
 			}
-			remainingAI = append(remainingAI, i)
-		}
-		pending = remainingAI
-		if len(pending) == 0 {
 			return out, "ai", translateProviderAI, nil
 		}
 		// 退回内置引擎时用 builtin 的缓存键，别把免费接口的译文写进 AI 的缓存位。
@@ -621,22 +601,14 @@ func myMemoryLang(target string) string {
 	}
 }
 
-// translateHTMLTextNodes 批量翻译正文里的文本节点：先把要翻的节点收集起来，
-// 一次请求翻完再写回，避免一封长邮件打几十个请求被上游限流。
-func (a *App) translateHTMLTextNodes(ctx context.Context, policy *HTMLPolicy, bodyHTML, target string, maxChars int) (string, error) {
-	out, _, _, _, err := a.translateHTMLTextNodesMeta(ctx, policy, bodyHTML, target, maxChars)
-	return out, err
-}
-
-// translateHTMLTextNodesMeta 批量翻译正文里的文本节点：先把要翻的节点收集起来，
-// 一次请求翻完再写回，避免一封长邮件打几十个请求被上游限流。
-// 额外返回 source language、provider 以及是否实际翻译了文本节点。
-func (a *App) translateHTMLTextNodesMeta(ctx context.Context, policy *HTMLPolicy, bodyHTML, target string, maxChars int) (string, string, string, bool, error) {
+// translateHTMLTextNodes 从译后 HTML 生成纯文本。没有可译节点时返回 nil, nil。
+func (a *App) translateHTMLTextNodes(ctx context.Context, policy *HTMLPolicy, bodyHTML, target string, maxChars int) (*translateMailMessageResponse, error) {
 	nodes, err := html.ParseFragment(strings.NewReader(bodyHTML), nil)
 	if err != nil {
-		return "", "", "", false, err
+		return nil, err
 	}
 	remaining := maxChars
+	truncated := false
 	var targets []*html.Node
 	var snippets []string
 	var walk func(*html.Node)
@@ -646,8 +618,13 @@ func (a *App) translateHTMLTextNodesMeta(ctx context.Context, policy *HTMLPolicy
 		}
 		if n.Type == html.TextNode {
 			text := strings.TrimSpace(n.Data)
-			if text != "" && containsTranslatableLetter(text) && remaining > 0 {
-				limited, _ := truncateRunes(text, remaining)
+			if containsTranslatableLetter(text) {
+				if remaining <= 0 {
+					truncated = true
+					return
+				}
+				limited, cut := truncateRunes(text, remaining)
+				truncated = truncated || cut
 				remaining -= utf8.RuneCountInString(limited)
 				targets = append(targets, n)
 				snippets = append(snippets, limited)
@@ -660,44 +637,49 @@ func (a *App) translateHTMLTextNodesMeta(ctx context.Context, policy *HTMLPolicy
 	for _, n := range nodes {
 		walk(n)
 	}
-	source, provider := "", ""
-	didTranslate := false
-	if len(snippets) > 0 {
-		translated, src, prov, err := a.translateTexts(ctx, snippets, target)
-		if err != nil {
-			return "", "", "", false, err
+	if len(snippets) == 0 {
+		return nil, nil
+	}
+	translated, source, provider, err := a.translateTexts(ctx, snippets, target)
+	if err != nil {
+		return nil, err
+	}
+	translatedRuns := make(map[*html.Node]int)
+	for i, n := range targets {
+		value := translated[i]
+		if strings.TrimSpace(value) == "" {
+			continue
 		}
-		source, provider = src, prov
-		didTranslate = true
-		translatedRuns := make(map[*html.Node]int)
-		for i, n := range targets {
-			if i >= len(translated) {
-				break
-			}
-			value := translated[i]
-			if strings.TrimSpace(value) == "" {
-				continue
-			}
-			if strings.TrimSpace(n.Data) == snippets[i] && strings.TrimSpace(value) != snippets[i] && containsTranslatableLetter(value) {
-				translatedRuns[n.Parent]++
-			}
-			n.Data = strings.Replace(n.Data, snippets[i], value, 1)
+		if strings.TrimSpace(n.Data) == snippets[i] && strings.TrimSpace(value) != snippets[i] && containsTranslatableLetter(value) {
+			translatedRuns[n.Parent]++
 		}
-		for parent, count := range translatedRuns {
-			markTranslatedMailLanguage(parent, target, count)
-		}
+		n.Data = strings.Replace(n.Data, snippets[i], value, 1)
+	}
+	for parent, count := range translatedRuns {
+		markTranslatedMailLanguage(parent, target, count)
 	}
 	var b bytes.Buffer
 	for _, n := range nodes {
 		if err := html.Render(&b, n); err != nil {
-			return "", "", "", false, err
+			return nil, err
 		}
 	}
 	out := b.String()
 	if policy != nil {
 		out = policy.Sanitize(out)
 	}
-	return out, source, provider, didTranslate, nil
+	plain := htmlToPlainText(out)
+	if strings.TrimSpace(plain) == "" {
+		return nil, errors.New("translated HTML has no visible text")
+	}
+	return &translateMailMessageResponse{
+		TranslatedText: plain,
+		TranslatedHTML: out,
+		SourceLanguage: source,
+		TargetLanguage: target,
+		Truncated:      truncated,
+		Provider:       provider,
+	}, nil
 }
 
 // 仅给整段已翻译的文本标注朗读语言。保留混排、截断及含代码或图片的

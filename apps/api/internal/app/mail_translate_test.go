@@ -164,10 +164,11 @@ func TestTranslateHTMLReadingLanguage(t *testing.T) {
 	for src, dst := range map[string]string{"أخبار": "News", "صباح الخير": "Good morning!", "اليوم": "Today", "مثال": "Example", "المدينة": "City"} {
 		translateCachePut(translateProviderBuiltin, "en", src, dst)
 	}
-	out, err := app.translateHTMLTextNodes(t.Context(), app.policy, source, "en", 100)
+	result, err := app.translateHTMLTextNodes(t.Context(), app.policy, source, "en", 100)
 	if err != nil {
 		t.Fatal(err)
 	}
+	out := result.TranslatedHTML
 	for _, want := range []string{
 		`<div lang="ar" dir="rtl">`,
 		`<h2 lang="en" dir="ltr">News</h2>`,
@@ -189,11 +190,93 @@ func TestTranslateHTMLPreservesPartialLanguageAndEscaping(t *testing.T) {
 	translateCachePut(translateProviderBuiltin, "zh-TW", "First heading", "標題 <img src=x>")
 	translateCachePut(translateProviderBuiltin, "zh-TW", "Some more", "更多")
 	translateCachePut(translateProviderBuiltin, "zh-TW", "Extra", "附加")
-	out, err := app.translateHTMLTextNodes(t.Context(), app.policy, source, "zh-TW", len("First headingSome moreExtra"))
+	result, err := app.translateHTMLTextNodes(t.Context(), app.policy, source, "zh-TW", len("First headingSome moreExtra"))
 	if err != nil {
 		t.Fatal(err)
 	}
+	if !result.Truncated {
+		t.Error("expected truncated HTML translation")
+	}
+	out := result.TranslatedHTML
 	if !strings.Contains(out, `<p lang="zh-TW" dir="ltr">標題 &lt;img src=x&gt;</p>`) || !strings.Contains(out, `<p lang="en">更多<br/>附加 text</p>`) || strings.Contains(out, "<img") {
 		t.Errorf("unexpected translated markup: %s", out)
+	}
+}
+
+func TestTranslateMailContentUsesOneBody(t *testing.T) {
+	const skipped = "<script>script</script><style>style</style><pre>pre</pre><code>code</code><textarea>textarea</textarea>"
+	for _, tc := range []struct {
+		name, text, html, wantInput string
+		wantHTML                    bool
+	}{
+		{"multipart", "plain mirror", "<p>Hello</p><p> Hello </p>" + skipped, "Hello", true},
+		{"HTML only", "", "<p>Hello</p>", "Hello", true},
+		{"no translatable nodes", "Plain body", skipped + "<p>123</p>", "Plain body", false},
+		{"text only", "A\nB", "", "A\nB", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resetTranslateCache(t)
+			defer resetTranslateCache(t)
+			defer translateAICooldownUntil.Store(translateAICooldownUntil.Swap(0))
+			var hits atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				hits.Add(1)
+				var req translateAIChatRequest
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.Messages) != 2 || req.Messages[1].Content != tc.wantInput {
+					t.Errorf("unexpected request: %+v, %v", req, err)
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = w.Write([]byte(`data: {"choices":[{"delta":{"content":"译"}}]}
+
+data: {"choices":[{"delta":{"content":"文"}}]}
+
+data: [DONE]
+
+`))
+			}))
+			defer srv.Close()
+			overrideEndpoints(t, srv.URL, srv.URL, srv.URL)
+			app := &App{policy: NewHTMLPolicy()}
+			app.setConfig(Config{TranslateProvider: translateProviderAI, TranslateAIBaseURL: srv.URL, TranslateAIKey: "test", TranslateAIModel: "hy-mt3"})
+			w := httptest.NewRecorder()
+			app.translateMailContent(w, httptest.NewRequest(http.MethodPost, "/", nil), tc.text, tc.html, "", "zh-CN")
+			var result translateMailMessageResponse
+			if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &result) != nil || result.Provider != translateProviderAI || hits.Load() != 1 {
+				t.Fatalf("status=%d, hits=%d, response=%s", w.Code, hits.Load(), w.Body)
+			}
+			if tc.wantHTML {
+				if !strings.Contains(result.TranslatedHTML, "译文") || result.TranslatedText != htmlToPlainText(result.TranslatedHTML) {
+					t.Fatalf("expected plain text from translated HTML, got %+v", result)
+				}
+			} else if result.TranslatedHTML != "" || result.TranslatedText != "译文" {
+				t.Fatalf("expected plain text only, got %+v", result)
+			}
+		})
+	}
+}
+
+func TestTranslateMailContentHTMLFailureDoesNotRetryPlainText(t *testing.T) {
+	resetTranslateCache(t)
+	defer translateAICooldownUntil.Store(translateAICooldownUntil.Swap(0))
+	var aiHits, builtinHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/chat/completions" {
+			aiHits.Add(1)
+		} else {
+			builtinHits.Add(1)
+			if text := r.FormValue("q"); text != "HTML node" {
+				t.Errorf("unexpected fallback input %q", text)
+			}
+		}
+		http.Error(w, "unavailable", http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+	overrideEndpoints(t, srv.URL, srv.URL, srv.URL)
+	app := &App{}
+	app.setConfig(Config{TranslateProvider: translateProviderAI, TranslateAIBaseURL: srv.URL, TranslateAIKey: "test", TranslateAIModel: "hy-mt3"})
+	w := httptest.NewRecorder()
+	app.translateMailContent(w, httptest.NewRequest(http.MethodPost, "/", nil), "plain mirror", "<p>HTML node</p>", "", "zh-CN")
+	if w.Code != http.StatusBadGateway || aiHits.Load() != 1 || builtinHits.Load() != 3 || !translateAIInCooldown(app.now()) {
+		t.Fatalf("status=%d, AI hits=%d, builtin hits=%d, cooldown=%v", w.Code, aiHits.Load(), builtinHits.Load(), translateAIInCooldown(app.now()))
 	}
 }

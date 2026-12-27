@@ -86,24 +86,12 @@ func (a *App) handleTestTranslate(w http.ResponseWriter, r *http.Request) {
 			badRequest(w, errors.New("AI 翻译需要 API Key 和模型名"))
 			return
 		}
-		translated, err := a.aiTranslateChunk(
-			ctx,
-			translateAIEndpoint(cfg.TranslateAIBaseURL),
-			cfg.TranslateAIKey,
-			cfg.TranslateAIModel,
-			translateAISystemPrompt(cfg.TranslateAIPrompt, "zh-CN"),
-			cfg.TranslateAIThinking,
-			[]string{text},
-		)
+		translated, err := aiTranslateSegment(ctx, &cfg, text, "zh-CN")
 		if err != nil {
 			respondError(w, http.StatusBadGateway, "AI 翻译失败："+err.Error())
 			return
 		}
-		if len(translated) == 0 || strings.TrimSpace(translated[0]) == "" {
-			respondError(w, http.StatusBadGateway, "AI 翻译返回空结果")
-			return
-		}
-		respondJSON(w, http.StatusOK, translateProbeResponse{OK: true, Provider: translateProviderAI, TranslatedText: translated[0]})
+		respondJSON(w, http.StatusOK, translateProbeResponse{OK: true, Provider: translateProviderAI, TranslatedText: translated})
 		return
 	}
 

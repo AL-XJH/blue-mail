@@ -2,7 +2,6 @@ package app
 
 import (
 	"encoding/json"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -12,17 +11,25 @@ import (
 func TestTestTranslateEndpointReportsAIProvider(t *testing.T) {
 	a, admin, _ := newAdminPaginationTest(t)
 
-	var gotPath, gotAuth string
-	var gotThinking any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotPath = r.URL.Path
-		gotAuth = r.Header.Get("Authorization")
-		raw, _ := io.ReadAll(r.Body)
-		var payload map[string]any
-		_ = json.Unmarshal(raw, &payload)
-		gotThinking = payload["thinking"]
+		if r.Method != http.MethodPost || r.URL.Path != "/chat/completions" || r.Header.Get("Authorization") != "Bearer sk-translate" {
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+		}
+		var payload translateAIChatRequest
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Error(err)
+			return
+		}
+		if payload.Thinking == nil || payload.Thinking.Type != "enabled" || !payload.Stream || payload.Model != "translate-model" {
+			t.Errorf("unexpected chat request: %+v", payload)
+		}
+		if len(payload.Messages) != 2 || payload.Messages[0].Role != "system" ||
+			!strings.Contains(payload.Messages[0].Content, "简体中文") || !strings.Contains(payload.Messages[0].Content, "只输出译文") ||
+			payload.Messages[1] != (translateAIMessage{Role: "user", Content: "Hello"}) {
+			t.Errorf("unexpected messages: %+v", payload.Messages)
+		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"[\"你好\"]"}}]}`))
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"你好"}}]}`))
 	}))
 	defer srv.Close()
 
@@ -40,13 +47,6 @@ func TestTestTranslateEndpointReportsAIProvider(t *testing.T) {
 	}
 	if !result.OK || result.Provider != translateProviderAI || result.TranslatedText != "你好" {
 		t.Fatalf("result=%+v", result)
-	}
-	if gotPath != "/chat/completions" || gotAuth != "Bearer sk-translate" {
-		t.Fatalf("request path=%q auth=%q", gotPath, gotAuth)
-	}
-	thinking, _ := gotThinking.(map[string]any)
-	if thinking == nil || thinking["type"] != "enabled" {
-		t.Fatalf("thinking=%v, want enabled", gotThinking)
 	}
 }
 

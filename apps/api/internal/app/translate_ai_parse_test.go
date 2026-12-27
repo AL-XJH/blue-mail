@@ -1,87 +1,53 @@
 package app
 
 import (
-	"reflect"
 	"strings"
 	"testing"
 )
 
-func TestParseTranslateAIArrayJSON(t *testing.T) {
-	chunk := []string{"Hello", "World"}
-	got, err := parseTranslateAIArray(`["你好","世界"]`, chunk)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !reflect.DeepEqual(got, []string{"你好", "世界"}) {
-		t.Fatalf("got %v", got)
-	}
-}
+func TestParseTranslateAIChatContent(t *testing.T) {
+	for _, tc := range []struct{ name, raw, want string }{
+		{"SSE", `: keep-alive
 
-func TestParseTranslateAIArrayFencedAndWrapped(t *testing.T) {
-	chunk := []string{"Hello", "World"}
-	for _, content := range []string{
-		"```json\n[\"你好\",\"世界\"]\n```",
-		"翻译结果如下：\n[\"你好\",\"世界\"]\n请查收。",
+data: {"choices":[{"delta":{"role":"assistant"}}]}
+
+data: {"choices":[{"delta":{"content":"你好"}},{"delta":{"content":"忽略"}}]}
+
+data: {"choices":[{"delta":{"content":" 世界\n下一行"},"finish_reason":"stop"}]}
+
+data: {"choices":[]}
+
+data: [DONE]
+
+data: invalid
+`, "你好 世界\n下一行"},
+		{"JSON", `{
+            "choices":[{"message":{"content":"普通 JSON 内容"}}]
+        }`, "普通 JSON 内容"},
 	} {
-		got, err := parseTranslateAIArray(content, chunk)
-		if err != nil {
-			t.Fatalf("%q: %v", content, err)
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := parseTranslateAIChatContent(strings.NewReader(tc.raw))
+			if err != nil || got != tc.want {
+				t.Fatalf("got %q, %v, want %q", got, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestParseTranslateAIChatContentRejectsInvalidResponse(t *testing.T) {
+	for _, raw := range []string{
+		`{"choices":[{"message":{"content":"  "}}]}`,
+		`{"error":{"message":"unavailable"}}`,
+		`data: [DONE]`,
+		`data: {"choices":[{"delta":{"content":"partial"}}]}
+
+data: {"error":{"message":"interrupted"}}`,
+		`data: {"choices":[{"delta":{"content":"partial"}}]}
+
+data: invalid`,
+	} {
+		if got, err := parseTranslateAIChatContent(strings.NewReader(raw)); err == nil || got != "" {
+			t.Errorf("expected error for %q, got %q, %v", raw, got, err)
 		}
-		if !reflect.DeepEqual(got, []string{"你好", "世界"}) {
-			t.Fatalf("%q: got %v", content, got)
-		}
-	}
-}
-
-func TestParseTranslateAIArrayPlainSingle(t *testing.T) {
-	got, err := parseTranslateAIArray("ALXJH，节日快乐！", []string{"Happy Holidays, ALXJH!"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !reflect.DeepEqual(got, []string{"ALXJH，节日快乐！"}) {
-		t.Fatalf("got %v", got)
-	}
-}
-
-func TestParseTranslateAIArrayPlainLines(t *testing.T) {
-	chunk := []string{"one", "two", "three"}
-	got, err := parseTranslateAIArray("一\n二\n三\n", chunk)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !reflect.DeepEqual(got, []string{"一", "二", "三"}) {
-		t.Fatalf("got %v", got)
-	}
-	if _, err := parseTranslateAIArray("一\n二", chunk); err == nil || !strings.Contains(err.Error(), "not a string array") {
-		t.Fatalf("expected mismatch error, got %v", err)
-	}
-}
-
-func TestParseTranslateAIChatContentStream(t *testing.T) {
-	raw := []byte("data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}\n\n" +
-		"data: {\"choices\":[{\"delta\":{\"content\":\"你好\"}}]}\n\n" +
-		"data: {\"choices\":[{\"delta\":{\"content\":\"，世界\"},\"finish_reason\":\"stop\"}]}\n\n" +
-		"data: [DONE]\n\n")
-	got, err := parseTranslateAIChatContent(raw)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got != "你好，世界" {
-		t.Fatalf("got %q", got)
-	}
-	plain := []byte(`{"choices":[{"message":{"content":"普通 JSON 内容"}}]}`)
-	if got, err := parseTranslateAIChatContent(plain); err != nil || got != "普通 JSON 内容" {
-		t.Fatalf("json: %q %v", got, err)
-	}
-}
-
-func TestParseTranslateAIArrayEmptyFallback(t *testing.T) {
-	chunk := []string{"one", "two"}
-	got, err := parseTranslateAIArray(`["一","   "]`, chunk)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !reflect.DeepEqual(got, []string{"一", "two"}) {
-		t.Fatalf("got %v", got)
 	}
 }
