@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -168,12 +169,71 @@ func (a *App) aiTranslateTexts(ctx context.Context, texts []string, target strin
 	for start := 0; start < len(texts); {
 		end := translateAIBatchEnd(texts, start)
 		translated, err := a.aiTranslateChunk(ctx, endpoint, cfg.TranslateAIKey, cfg.TranslateAIModel, system, cfg.TranslateAIThinking, texts[start:end])
+		if err != nil && isTranslateAIParseError(err) {
+			// 翻译专用模型常不遵守「输出 JSON 数组」，且多行纯文本也未必能逐行对齐；
+			// 解析类失败时退回逐段单独请求（单段纯文本输出可稳定映射）。
+			single, singleErr := a.aiTranslateSegmentsIndividually(ctx, endpoint, cfg.TranslateAIKey, cfg.TranslateAIModel, system, cfg.TranslateAIThinking, texts[start:end])
+			if singleErr == nil {
+				translated = single
+				err = nil
+			}
+		}
 		if err != nil {
 			// 保留本次调用已完成的批次，调用方回退内置引擎时只需补失败及后续批次。
 			return out, err
 		}
 		copy(out[start:end], translated)
 		start = end
+	}
+	return out, nil
+}
+
+func isTranslateAIParseError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "response is not a string array") ||
+		strings.Contains(msg, "expected ") && strings.Contains(msg, " segments, got ")
+}
+
+// aiTranslateSegmentsIndividually 把一批分段逐个发给模型，有限并发，顺序保持不变。
+func (a *App) aiTranslateSegmentsIndividually(ctx context.Context, endpoint, key, model, system, thinking string, chunk []string) ([]string, error) {
+	out := make([]string, len(chunk))
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	const workers = 4
+	sem := make(chan struct{}, workers)
+	var wg sync.WaitGroup
+	var firstErr error
+	var errOnce sync.Once
+	for i := range chunk {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+			case <-runCtx.Done():
+				return
+			}
+			defer func() { <-sem }()
+			if runCtx.Err() != nil {
+				return
+			}
+			res, err := a.aiTranslateChunk(runCtx, endpoint, key, model, system, thinking, []string{chunk[i]})
+			if err != nil {
+				errOnce.Do(func() {
+					firstErr = err
+					cancel()
+				})
+				return
+			}
+			out[i] = res[0]
+		}(i)
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return nil, firstErr
 	}
 	return out, nil
 }
@@ -308,6 +368,12 @@ func parseTranslateAIArray(content string, chunk []string) ([]string, error) {
 	// 纯文本兜底（单段：整段就是译文）。
 	if want == 1 {
 		text := strings.TrimSpace(content)
+		if strings.HasPrefix(text, `"`) {
+			var s string
+			if err := json.Unmarshal([]byte(text), &s); err == nil && strings.TrimSpace(s) != "" {
+				return []string{s}, nil
+			}
+		}
 		if text == "" {
 			return nil, errors.New("ai translate: empty response")
 		}
