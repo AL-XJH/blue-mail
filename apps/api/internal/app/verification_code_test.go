@@ -297,8 +297,9 @@ func TestVerificationHintRetainsContextRules(t *testing.T) {
 
 func TestVerificationCodeBodySubjectBoundary(t *testing.T) {
 	for _, tc := range []struct{ body, subject, want string }{
-		{"OTP" + strings.Repeat("\n", 7), " X5678 ", "X5678"},
-		{"OTP" + strings.Repeat("\n", 8), " X5678 ", ""},
+		{"OTP", " X5678 ", ""},
+		{"OTP" + strings.Repeat("\n", 8) + " X5678 ", "", "X5678"},
+		{"OTP" + strings.Repeat("\n", 9) + " X5678 ", "", ""},
 		{"Verification code 123456", "OTP 765432", "123456"},
 		{"\t\n", " OTP 765432\r\n", "765432"},
 	} {

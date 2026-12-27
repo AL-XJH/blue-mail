@@ -169,5 +169,14 @@ func TestMailboxSharedLabelList(t *testing.T) {
 	if _, err := a.db.Exec("DROP TABLE mailbox_share_labels"); err != nil {
 		t.Fatal(err)
 	}
-	check()
+	*counts = adminSQLCounts{}
+	w := httptest.NewRecorder()
+	a.handleMailLabels(w, req)
+	var failure struct {
+		Error string
+		Items json.RawMessage
+	}
+	if w.Code != http.StatusInternalServerError || json.Unmarshal(w.Body.Bytes(), &failure) != nil || failure.Error != "failed to load labels" || len(failure.Items) != 0 || counts.reads > 4 {
+		t.Fatalf("missing share labels: status=%d reads=%d body=%s", w.Code, counts.reads, w.Body.String())
+	}
 }

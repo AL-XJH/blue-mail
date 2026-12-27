@@ -227,7 +227,7 @@ func TestTelegramBackfillSkipsBodyAndManualResendKeepsLink(t *testing.T) {
 	user, mailbox, id := seedTelegramBackfill(t, a)
 	a.updateConfig(func(c *Config) { c.PublicBaseURL = "https://mail.example.test" })
 	calls.Store(0)
-	if added, err := a.enqueueTelegramNotification(t.Context(), user, mailbox, id, "rule", false); added || err != nil || calls.Load() != 3 {
+	if added, err := a.enqueueTelegramNotification(t.Context(), user, mailbox, id, "rule", false); added || err != nil || calls.Load() != 2 {
 		t.Fatalf("automatic added=%t err=%v SQL=%d", added, err, calls.Load())
 	}
 	_, account := seedExternalIMAPUIDBatch(t, a, 1)
@@ -238,7 +238,7 @@ func TestTelegramBackfillSkipsBodyAndManualResendKeepsLink(t *testing.T) {
 		t.Fatal(err)
 	}
 	calls.Store(0)
-	if added, err := a.enqueueTelegramNotification(t.Context(), user, mailbox, id, "manual", true); !added || err != nil || calls.Load() != 5 {
+	if added, err := a.enqueueTelegramNotification(t.Context(), user, mailbox, id, "manual", true); !added || err != nil || calls.Load() != 4 {
 		t.Fatalf("manual added=%t err=%v SQL=%d", added, err, calls.Load())
 	}
 	var url, body string

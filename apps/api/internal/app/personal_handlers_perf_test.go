@@ -8,8 +8,8 @@ func seedInboundControls(tb testing.TB, a *App) string {
 	if err := a.db.QueryRow("SELECT id FROM mailboxes WHERE user_id=? LIMIT 1", benchUser(tb, a).ID).Scan(&box); err != nil {
 		tb.Fatal(err)
 	}
-	seedAdminOverviewMessages(tb, a, 1)
-	if _, err := a.db.Exec("UPDATE messages SET mailbox_id=?,body_text=hex(zeroblob(65536)) WHERE id='overview1'", box); err != nil {
+	if _, err := a.db.Exec(`INSERT INTO messages(id,mailbox_id,message_uid,message_id,subject,from_addr,to_addrs,sent_at,received_at,snippet,body_text,body_html,created_at,updated_at)
+		VALUES('overview1',?,'uid1','msg1','subject','sender@example.test','[]','','','',hex(zeroblob(65536)),'','','')`, box); err != nil {
 		tb.Fatal(err)
 	}
 	return box

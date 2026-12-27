@@ -75,6 +75,7 @@ func TestApplyMessageDeleteInMirrorTrashExpungesRemote(t *testing.T) {
 	}
 	memServer.AddUser(user)
 	srv := imapserver.New(&imapserver.Options{
+		Caps: imap.CapSet{imap.CapIMAP4rev1: {}, imap.CapUIDPlus: {}},
 		NewSession: func(*imapserver.Conn) (imapserver.Session, *imapserver.GreetingData, error) {
 			return memServer.NewSession(), nil, nil
 		},
@@ -118,9 +119,9 @@ func TestApplyMessageDeleteInMirrorTrashExpungesRemote(t *testing.T) {
 	if err != nil {
 		t.Fatalf("append wait: %v", err)
 	}
-	uid := uint32(appended.UID)
-	if uid == 0 {
-		t.Fatalf("append did not return a UID")
+	uid, uidValidity := uint32(appended.UID), appended.UIDValidity
+	if uid == 0 || uidValidity == 0 {
+		t.Fatalf("append did not return UID and UIDVALIDITY: %+v", appended)
 	}
 	_ = client.Close()
 
@@ -138,7 +139,7 @@ func TestApplyMessageDeleteInMirrorTrashExpungesRemote(t *testing.T) {
 		t.Fatalf("ensure mirror trash folder: %v", err)
 	}
 	if _, err := a.db.ExecContext(ctx, `INSERT INTO external_imap_folder_states(account_id,remote_folder,local_folder_id,uid_validity,last_uid,created_at,updated_at) VALUES(?,?,?,?,?,?,?)`,
-		accountID, "[Gmail]/已删除邮件", trashID, 1, uid, now, now); err != nil {
+		accountID, "[Gmail]/已删除邮件", trashID, uidValidity, uid, now, now); err != nil {
 		t.Fatalf("insert folder state: %v", err)
 	}
 	if _, err := a.db.ExecContext(ctx, `INSERT INTO messages(id,mailbox_id,folder_id,recipient_addr,message_uid,message_id,subject,from_addr,from_name,to_addrs,cc_addrs,bcc_addrs,sent_at,received_at,snippet,body_text,body_html,is_read,is_starred,has_attachments,size_bytes,created_at,updated_at)
@@ -146,7 +147,7 @@ func TestApplyMessageDeleteInMirrorTrashExpungesRemote(t *testing.T) {
 		t.Fatalf("insert message: %v", err)
 	}
 	if _, err := a.db.ExecContext(ctx, `INSERT INTO external_imap_messages(account_id,remote_folder,uid_validity,uid,message_id,local_message_id,is_read,created_at,updated_at)
-		VALUES(?,?,?,?,?,?,?,?,?)`, accountID, "[Gmail]/已删除邮件", 1, uid, "<mirror-trash@example.test>", "msg_mirror_trash", 0, now, now); err != nil {
+		VALUES(?,?,?,?,?,?,?,?,?)`, accountID, "[Gmail]/已删除邮件", uidValidity, uid, "<mirror-trash@example.test>", "msg_mirror_trash", 0, now, now); err != nil {
 		t.Fatalf("insert mapping: %v", err)
 	}
 

@@ -742,8 +742,8 @@ func normalizedSQL(s string) string {
 	return strings.ReplaceAll(strings.Join(strings.Fields(strings.ToLower(s)), " "), "create trigger if not exists ", "create trigger ")
 }
 
-// Keep these definitions synchronized with internal/app/message_search.go and
-// app.go. In particular, FTS updates only named content columns, NOT raw_path.
+// Keep these definitions synchronized with internal/app/message_search.go,
+// app.go, and queue_leases.go. FTS updates only named content columns.
 // Names alone are not authority: every imported trigger body must match too.
 var knownTriggers = map[string]string{
 	"messages_fts_ai": `CREATE TRIGGER messages_fts_ai AFTER INSERT ON messages BEGIN
@@ -762,6 +762,9 @@ var knownTriggers = map[string]string{
 	"trg_mailbox_delete_status_webhook_outbox": `CREATE TRIGGER trg_mailbox_delete_status_webhook_outbox AFTER DELETE ON mailboxes BEGIN
 	DELETE FROM status_webhook_outbox WHERE mailbox_id=OLD.id; END`,
 	"trg_send_queue_delete_delivery_events": `CREATE TRIGGER trg_send_queue_delete_delivery_events AFTER DELETE ON send_queue BEGIN DELETE FROM delivery_events WHERE queue_id=OLD.id; END`,
+	"trg_local_submission_cleanup": `CREATE TRIGGER trg_local_submission_cleanup AFTER DELETE ON local_delivery_jobs
+   WHEN NOT EXISTS (SELECT 1 FROM local_delivery_jobs WHERE source_id=OLD.source_id)
+   BEGIN DELETE FROM local_submission_envelopes WHERE source_id=OLD.source_id; END`,
 }
 
 func checkTriggers(ctx context.Context, db *sql.DB) error {

@@ -130,7 +130,11 @@ func newMaterializeFixture(t *testing.T) materializeFixture {
 		db.Close()
 		t.Fatal(err)
 	}
-	for _, stmt := range knownTriggers {
+	for name, stmt := range knownTriggers {
+		// The base fixture omits the optional local delivery tables.
+		if name == "trg_local_submission_cleanup" {
+			continue
+		}
 		if _, err := db.Exec(stmt); err != nil {
 			db.Close()
 			t.Fatal(err)

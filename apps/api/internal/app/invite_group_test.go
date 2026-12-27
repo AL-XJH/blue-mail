@@ -227,8 +227,8 @@ func TestLinuxDoRegistrationGroupSettingRoundTrips(t *testing.T) {
 		t.Fatalf("setting did not round-trip: %+v", settings.LinuxDoRegistrationGroupIDs)
 	}
 
-	if got := a.linuxDoRegistrationGroupIDs(t.Context(), nil); len(got) != 1 || got[0] != group.ID {
-		t.Fatalf("resolver returned %+v, want [%s]", got, group.ID)
+	if got, err := a.linuxDoRegistrationGroupIDs(t.Context(), nil); err != nil || len(got) != 1 || got[0] != group.ID {
+		t.Fatalf("resolver returned %+v, err=%v, want [%s]", got, err, group.ID)
 	}
 
 	// A deleted group must be skipped rather than breaking SSO sign-up entirely.
@@ -236,8 +236,8 @@ func TestLinuxDoRegistrationGroupSettingRoundTrips(t *testing.T) {
 	if code := admin.do("DELETE", "/api/admin/permission-groups/"+group.ID, nil, &ok); code != http.StatusOK {
 		t.Fatalf("delete group code=%d", code)
 	}
-	if got := a.linuxDoRegistrationGroupIDs(t.Context(), nil); len(got) != 0 {
-		t.Fatalf("resolver returned %+v for a deleted group, want empty", got)
+	if got, err := a.linuxDoRegistrationGroupIDs(t.Context(), nil); err != nil || len(got) != 0 {
+		t.Fatalf("resolver returned %+v for a deleted group, err=%v, want empty", got, err)
 	}
 }
 
