@@ -6,8 +6,8 @@
 </p>
 
 <p align="center">
-  <strong>用一个 Docker 容器搭建域名邮箱</strong><br>
-  自带网页客户端、管理后台和开放 API
+  <strong>自建域名邮箱</strong><br>
+  网页客户端、管理后台与开放 API 一体化提供
 </p>
 
 <p align="center">
@@ -58,76 +58,84 @@
 
 ## 快速开始
 
-**首次安装无需域名。** 在干净的 Linux 主机上以 root 身份运行[安装脚本](install.sh)。如果还没装 Docker，按提示安装即可。已有 Docker 的主机需提供 Compose v2。
+Blue Mail 适合部署在一台干净的 Linux 服务器上。首次安装不需要准备域名，先用服务器地址登录，之后再在后台完成域名和证书配置。
+
+### 一键安装
+
+确认服务器已经安装 Docker。没有安装时，脚本会在交互过程中提示你完成安装。
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/AL-XJH/blue-mail/main/install.sh | bash
 ```
 
-1. **登录邮箱**　按提示填写访问地址和管理员邮箱。等 `/readyz` 检查通过，保存终端显示的访问地址和初始账号。自动生成的密码只显示一次。
-2. **绑定域名**　在 `/admin` 的「域名证书」中添加域名，上传证书或开启自动签发。网页和邮件客户端共用这份 TLS 证书。
-3. **验证收发**　按「域名管理」里的提示配置 [MX、SPF、DKIM 和 DMARC](deploy/README.md#dns)，点击「检测」，再与站外邮箱互发一封邮件。
+安装过程会询问邮箱访问地址和管理员邮箱。根据终端提示完成设置即可。
 
-> 首次用 `http://<服务器IP>` 登录时，请使用可信网络或安全隧道。对公网开放前先启用 HTTPS。需要与外部邮件服务器直接收发时，确认服务商允许 TCP 25 端口入站和出站。
+### 安装完成后
+
+1. **保存登录信息**　安装结束时，终端会显示网页地址、管理员账号和初始密码。请立即复制并妥善保存初始密码，关闭终端后系统不会再次显示它。
+2. **登录网页邮箱**　用浏览器打开安装程序显示的地址，使用管理员账号登录。首次登录后，建议马上修改初始密码。
+3. **配置域名和证书**　进入管理后台的「域名证书」页面，添加你的域名，然后上传证书或申请 Let's Encrypt 证书。页面会告诉你需要添加哪些 DNS 记录。
+4. **验证邮件收发**　按照「域名管理」页面的提示配置 MX、SPF、DKIM 和 DMARC。配置完成后，点击页面上的检测按钮，再与其他邮箱互发邮件确认结果。
+
+> **第一次使用建议**　如果暂时没有域名，可以先通过服务器 IP 登录并熟悉界面。正式对公网开放前，请先启用 HTTPS。需要与外部邮件服务器直接收发时，还要确认服务器提供商允许 TCP 25 端口通信。
 
 <details>
-<summary><strong>端口与证书</strong>　防火墙放行哪些端口？</summary>
+<summary><strong>端口与证书</strong>　部署前需要了解的网络设置</summary>
 
 | 用途 | 默认 TCP 端口 |
 | --- | --- |
-| 网页邮箱、管理后台与 API | `80` HTTP、`443` HTTPS |
-| 邮件服务器之间的 SMTP 投递 | `25` |
+| 网页邮箱、管理后台与 API | `80`、`443` |
+| 邮件服务器之间的投递 | `25` |
 | 邮件客户端发信 | `465`、`587` |
 | 邮件客户端收信 | `993` IMAP、`995` POP3 |
 
-按需开放客户端端口。单容器部署时，Go API 的 `8080` 和内置 DNS 端口留在容器内。
+如果服务器已经有程序占用 `80` 或 `443`，可以在安装时改用其他端口。`8080` 和内部 DNS 端口只在容器内部使用，无需对公网开放。
 
-申请 Let's Encrypt 证书时，HTTP-01 要求域名解析到本机且公网可访问 80 端口。需要通配符证书或无法开放 80 时，可改用 DNS-01，支持 Cloudflare、阿里云 DNS 和腾讯云 DNSPod。证书生效后，Nginx 会重新加载配置，邮件服务同步使用新证书。
+申请 Let's Encrypt 证书时，HTTP-01 方式要求域名已经解析到这台服务器，并且公网可以访问 `80` 端口。需要通配符证书，或无法开放 `80` 端口时，可以使用 DNS-01。系统支持 Cloudflare、阿里云 DNS 和腾讯云 DNSPod。
 
 </details>
 
 <details>
-<summary><strong>自定义安装</strong>　更改端口、指定版本或非交互部署</summary>
+<summary><strong>自定义安装</strong>　指定版本、修改端口或进行自动化部署</summary>
 
-默认安装到 `/opt/blue-mail`。安装器会生成权限为 `600` 的 `.env`，配置密钥并拉取镜像。使用管道时，把环境变量传给 `bash`。以下示例假设 Docker 和 Compose v2 已经就绪，管理员密码由部署环境提供。
+安装器默认将 Blue Mail 放在 `/opt/blue-mail`。需要脚本化部署时，可以把配置项放在命令前面传给安装脚本。
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/AL-XJH/blue-mail/main/install.sh | \
   BLUE_MAIL_HOSTNAME=mail.example.com \
-  BLUE_MAIL_PUBLIC_BASE_URL=http://mail.example.com \
+  BLUE_MAIL_PUBLIC_BASE_URL=https://mail.example.com \
   BLUE_MAIL_ADMIN_EMAIL=admin@example.com \
   BLUE_MAIL_ADMIN_PASSWORD="${BLUE_MAIL_ADMIN_PASSWORD:?请先设置管理员密码}" \
   bash
 ```
 
-| 变量 | 用途 |
+| 配置项 | 作用 |
 | --- | --- |
 | `BLUE_MAIL_DIR` | 安装目录，默认 `/opt/blue-mail` |
-| `BLUE_MAIL_VERSION` | 目标版本，默认使用脚本内指定的版本 |
-| `BLUE_MAIL_HTTP_PORT` / `BLUE_MAIL_HTTPS_PORT` | 宿主机端口，默认 `80` / `443`。修改后脚本生成 Compose 覆盖文件 |
-| `BLUE_MAIL_PUBLIC_HOSTNAME` | 对外主机名，安装时优先使用 `BLUE_MAIL_HOSTNAME` |
-| `BLUE_MAIL_PUBLIC_BASE_URL` | 浏览器实际使用的地址，需包含协议和非默认端口 |
+| `BLUE_MAIL_VERSION` | 指定安装版本，默认使用脚本内的版本 |
+| `BLUE_MAIL_HTTP_PORT` / `BLUE_MAIL_HTTPS_PORT` | 网页使用的端口，默认 `80` 和 `443` |
+| `BLUE_MAIL_HOSTNAME` | 邮件服务使用的域名 |
+| `BLUE_MAIL_PUBLIC_BASE_URL` | 用户在浏览器中访问的完整地址 |
 
 </details>
 
 ## 功能一览
 
-| 场景 | 可以做什么 |
+| 场景 | 你可以使用 |
 | --- | --- |
-| **日常收信** | 用文件夹和标签整理邮件，一键复制验证码，直接查看内嵌图片。在手机上侧滑返回，或在紧凑模式下用键盘操作。 |
-| **多邮箱管理** | 接入 Gmail、Outlook 和其他 IMAP 邮箱，选择本地镜像或远端直连。也可以把多个自建域名的来信[统一收进一个邮箱](docs/DOMAIN_COLLECTION.md)。 |
-| **垃圾邮件过滤** | 按 Rspamd 评分自动分拣邮件，用发件人白名单和黑名单调整过滤结果。 |
-| **写信与投递** | 回复时优先采用 `Reply-To`。草稿和已发送副本保留密送信息，外发邮件移除密送头。通过投递事件或签名 Webhook 跟踪结果。 |
-| **应用集成** | 通过 [开放 API](docs/API.md) 收发邮件、管理域名和邮箱。为每个应用分配独立的访问权限，用 `Idempotency-Key` 避免重试时重复发信。 |
+| **日常收信** | 用文件夹和标签整理邮件，一键复制验证码，直接查看邮件中的图片。在手机上支持侧滑返回，也可以使用紧凑模式和键盘操作。 |
+| **多邮箱管理** | 接入 Gmail、Outlook 和其他 IMAP 邮箱，按需选择本地保存副本或直接连接远端邮箱。多个自建域名也可以[统一收进一个邮箱](docs/DOMAIN_COLLECTION.md)。 |
+| **垃圾邮件过滤** | 自动识别可疑邮件，并通过发件人白名单和黑名单调整过滤结果。 |
+| **写信与投递** | 自动保存草稿和已发送邮件，支持附件、密送和外部 SMTP。通过投递记录或签名 Webhook 了解邮件状态。 |
+| **应用集成** | 通过[开放 API](docs/API.md)收发邮件、管理域名和邮箱，为不同应用分配独立权限，并避免重复发送。 |
 
 <details>
-<summary><strong>邮件如何收发？</strong>　单容器内的处理流程</summary>
+<summary><strong>邮件处理方式</strong>　从接收、阅读到发送</summary>
 
-- **收信**　Postfix 接收邮件，Rspamd 评分，Dovecot 写入 Maildir。Go 后台任务将邮件同步到 SQLite，网页端通过 API 读取。
-- **阅读**　网页端先用 DOMPurify 清理 HTML，再把正文放入禁用脚本的沙箱 iframe 中。邮件里的 `cid:` 图片可以直接显示。
-- **发信**　系统构造 MIME 邮件并保存已发送副本，随后通过 Postfix 或外部 SMTP 投递。混合收件人按域拆分，本域直投和外域入队均成功后才返回成功。
-- **接口**　`/api/open/v1` 使用带权限范围的 API 令牌。只有管理员可以签发 `*` 范围的令牌。接口定义见 [OpenAPI 3.1](docs/openapi.json)。
-- **运行环境**　同一镜像还包含 React 网页端、Nginx、Redis 和 Unbound 递归 DNS。
+- **接收邮件**　系统接收邮件后会进行垃圾邮件检查，再保存到邮箱中并同步到网页端。
+- **安全阅读**　网页端会清理邮件中的危险内容，并在隔离环境中显示正文。邮件里的内嵌图片可以正常查看。
+- **发送邮件**　系统会先保存已发送副本，再向收件人投递。多域名收件人会分别处理，避免一封邮件影响另一封的投递。
+- **开放接口**　`/api/open/v1` 提供带权限控制的 API。完整接口定义见 [OpenAPI 文档](docs/openapi.json)。
 
 </details>
 
@@ -135,31 +143,38 @@ curl -fsSL https://raw.githubusercontent.com/AL-XJH/blue-mail/main/install.sh | 
 
 ### 升级与回滚
 
-> **升级前请先备份邮件和数据。** 安装器只备份 `.env` 和 Compose 配置文件，保存在当前用户主目录的 `blue-mail-backup-<时间戳>.*` 下。完整备份请按[备份与恢复](#备份与恢复)操作。
+升级前请先备份邮件和数据。安装器会自动保留配置文件，但不会替你备份全部邮件。
 
-使用安装脚本部署的实例，运行下面的命令即可保留现有配置，拉取目标镜像并重建容器。脚本会等待 `/readyz` 检查通过。
+使用安装脚本部署的实例，可以运行下面的命令升级。脚本会保留现有设置，下载新版本并重新启动服务。
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/AL-XJH/blue-mail/main/install.sh | bash -s -- upgrade
 ```
 
-- **指定版本**　在 `upgrade` 后加版本号，例如 `upgrade v1.1.52`。自定义安装目录时，记得将原来的 `BLUE_MAIL_DIR` 传给 `bash`。
-- **手动升级**　在安装目录的 `.env` 中将 `BLUE_MAIL_IMAGE` 改为 `ghcr.io/al-xjh/blue-mail:<目标版本>`，运行 `docker compose pull && docker compose up -d`。
-- **回滚镜像**　确认当前数据与旧版本兼容，再把 `BLUE_MAIL_IMAGE` 改回升级前的值并运行 `docker compose up -d`。切换镜像不会还原数据库。
+- **升级到指定版本**　在 `upgrade` 后加版本号，例如 `upgrade v1.1.52`。
+- **使用自定义安装目录**　执行升级时，同时传入原来的 `BLUE_MAIL_DIR`。
+- **手动切换版本**　修改安装目录中的 `BLUE_MAIL_IMAGE`，然后运行 `docker compose pull && docker compose up -d`。
+- **回滚版本**　把 `BLUE_MAIL_IMAGE` 改回升级前的镜像版本，再运行 `docker compose up -d`。切换版本不会回退已经写入数据库的数据。
+
+升级完成后，用原来的网页地址登录，确认邮箱、域名和邮件收发都正常，再删除旧版本的临时文件。
 
 ### 备份与恢复
 
-先按[部署指南](deploy/README.md#安装并手动跑一份)安装备份和恢复脚本。以下示例使用默认安装目录和容器名，备份保留 14 天。
+邮件、附件、账号配置和密钥都保存在服务器上。建议在正式使用前设置定期备份，并把备份复制到另一台安全的主机。
+
+先按[部署指南](deploy/README.md#安装并手动跑一份)安装备份工具，然后运行下面的命令。示例会保留最近 14 天的备份。
 
 ```bash
 APP_DIR=/opt/blue-mail CONTAINER=blue-mail-blue-mail-1 \
   BACKUP_DIR=/root/blue-mail-backups KEEP_DAYS=14 /usr/local/bin/blue-mail-backup
 ```
 
-备份包含全部邮件和明文密钥。校验完成后，将整套备份加密保存到另一台主机。恢复时使用**新目录**，保留原始数据，详见[丢主机后恢复到新目录](deploy/README.md#丢主机后恢复到新目录)。
+备份文件包含全部邮件和敏感配置。请在传输或长期保存前加密备份目录。恢复到新服务器时，使用新的安装目录并按照[恢复指南](deploy/README.md#丢主机后恢复到新目录)操作，保留原服务器上的数据作为回退方案。
 
 <details>
-<summary><strong>手动部署</strong>　使用 Docker Compose 管理配置</summary>
+<summary><strong>手动部署</strong>　自己管理 Docker Compose 配置</summary>
+
+如果希望自己维护配置文件，可以直接使用仓库中的 Compose 文件。
 
 ```bash
 git clone https://github.com/AL-XJH/blue-mail.git
@@ -168,32 +183,33 @@ cp .env.example .env
 chmod 600 .env
 ```
 
-编辑 `deploy/.env`，设置 `BLUE_MAIL_ADMIN_EMAIL`、`BLUE_MAIL_ADMIN_PASSWORD` 和 `BLUE_MAIL_PUBLIC_BASE_URL`。请替换示例值，并按[配置模板](deploy/.env.example)设置各用途的独立密钥。保存证书需要 `BLUE_MAIL_NOTIFICATION_SECRET_KEY`。容器内的数据目录 `BLUE_MAIL_DATA_DIR` 默认为 `/data`。
-
-在同一个 `deploy/` 目录启动并检查服务。若修改了 HTTP 端口，请同步修改检查地址。
+编辑 `deploy/.env`，至少设置管理员邮箱、管理员密码和网页访问地址。其他密钥请参考[配置模板](deploy/.env.example)分别设置。需要在后台保存证书时，还必须配置 `BLUE_MAIL_NOTIFICATION_SECRET_KEY`。
 
 ```bash
 docker compose pull
 docker compose up -d
-curl -fsS http://127.0.0.1/readyz
+docker compose ps
 ```
+
+当容器状态显示为运行中时，用浏览器打开 `BLUE_MAIL_PUBLIC_BASE_URL` 对应的地址即可。
 
 </details>
 
 <details>
-<summary><strong>安全配置</strong>　管理员密码、认证策略与双重验证</summary>
+<summary><strong>安全配置</strong>　部署后建议完成的设置</summary>
 
-- 首次登录后更换初始密码。限制 `.env`、SQLite 数据库、Maildir、DKIM 私钥和备份的访问权限，建议启用磁盘加密。
-- `/auth-policy` 默认从 `/data/auth-policy-secret` 读取共享密钥。可通过 `BLUE_MAIL_AUTH_POLICY_SECRET` 直接配置，或用 `BLUE_MAIL_AUTH_POLICY_SECRET_FILE` 指定文件。密钥为空时，SMTP 提交和 IMAP 认证都会被拒绝。
-- 配置 `BLUE_MAIL_NOTIFICATION_SECRET_KEY` 后，系统会加密新写入的 TOTP 种子。未配置时种子以明文保存，已有明文记录仍可读取。请单独妥善备份该密钥，丢失或更换它会导致已加密的种子无法读取。
+- 首次登录后修改管理员密码，并限制 `.env`、数据库、Maildir、DKIM 私钥和备份目录的访问权限。
+- 生产环境建议启用磁盘加密，并把备份保存在独立主机。
+- `/auth-policy` 使用 `/data/auth-policy-secret` 中的密钥。也可以通过 `BLUE_MAIL_AUTH_POLICY_SECRET` 或 `BLUE_MAIL_AUTH_POLICY_SECRET_FILE` 指定密钥。
+- 配置 `BLUE_MAIL_NOTIFICATION_SECRET_KEY` 后，新创建的 TOTP 双重验证种子会加密保存。请单独备份这个密钥，丢失或更换它会使已经加密的种子无法读取。
 
 </details>
 
 ## 本地开发
 
-准备 Go、Node.js 和 pnpm。Go 和 pnpm 版本见 [go.mod](apps/api/go.mod) 和 [package.json](apps/web/package.json)。在仓库根目录打开两个终端，分别启动后端与前端。
+本节面向需要修改代码或参与开发的人员。准备好 Go、Node.js 和 pnpm 后，在仓库根目录打开两个终端。
 
-**终端一 · Go API（Bash）**
+**终端一 · 启动 API 服务**
 
 ```bash
 cd apps/api
@@ -211,7 +227,7 @@ BLUE_MAIL_ALLOW_INSECURE_HTTP=true \
 go run ./cmd/server
 ```
 
-**终端二 · 网页端**
+**终端二 · 启动网页端**
 
 ```bash
 cd apps/web
@@ -219,15 +235,15 @@ pnpm install --frozen-lockfile
 pnpm run dev
 ```
 
-打开 [localhost:5173](http://localhost:5173)。后端在 `8080` 提供 `GET /healthz` 和 `GET /readyz`。若登录返回 `403`，请检查 `BLUE_MAIL_PUBLIC_BASE_URL` 的协议、主机名和端口是否与浏览器地址一致。本地开发服务仅供可信网络使用，使用 HTTP 时需开启 `BLUE_MAIL_ALLOW_INSECURE_HTTP`。
+打开 [http://localhost:5173](http://localhost:5173) 查看网页端。API 服务运行在 `8080` 端口。本地开发使用 HTTP 时，需要保留 `BLUE_MAIL_ALLOW_INSECURE_HTTP=true`。如果登录失败，请确认 `BLUE_MAIL_PUBLIC_BASE_URL` 与浏览器地址完全一致。
 
 <details>
-<summary><strong>提交前检查</strong>　前端、后端与容器镜像</summary>
-
-以下命令分别从仓库根目录执行。
+<summary><strong>提交前检查</strong>　运行项目的质量检查</summary>
 
 ```bash
-(cd apps/web && pnpm install --frozen-lockfile && pnpm run check)
+cd apps/web
+pnpm install --frozen-lockfile
+pnpm run check
 ```
 
 ```bash
@@ -237,7 +253,7 @@ go build ./... && go vet ./...
 TZ=UTC go test ./... -count=1
 ```
 
-`gofmt -l .` 应无输出。构建镜像后，在运行中的测试容器内执行 `nginx -t`、`postfix check` 和 `doveconf -n`，确认三项均通过。
+构建镜像后，再确认 Nginx、Postfix 和 Dovecot 的配置检查全部通过。
 
 ```bash
 docker build -f deploy/all-in-one/Dockerfile -t blue-mail:test .
@@ -260,4 +276,11 @@ Blue Mail 派生自 [LanQin996/LanQin-Email](https://github.com/LanQin996/LanQin
 <p align="center">
   <a href="#快速开始">快速开始 ↑</a>　·　<a href="assets/brand/blue-mail-logo.svg">查看 Blue Mail 标志</a>
 </p>
+
+
+
+
+
+
+
 
