@@ -2,30 +2,31 @@
   "version": 1,
   "mode": "all-in-one",
   "driver": "sqlite",
+  "sqliteGroupRead": true,
   "dockerPath": "/usr/bin/docker",
-  "projectDirectory": "/srv/blue-mail",
+  "projectDirectory": "/opt/blue-mail",
   "projectName": "blue-mail",
   "composeFiles": [
     {
-      "path": "/srv/blue-mail/docker-compose.yml",
+      "path": "/opt/blue-mail/docker-compose.yml",
       "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
     }
   ],
   "environmentFile": {
-    "path": "/srv/blue-mail/.env",
+    "path": "/opt/blue-mail/.env",
     "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
   },
   "stateDir": "/srv/blue-mail-maintenance/restore-001",
   "workspace": "/srv/blue-mail-maintenance/work-001",
   "targets": {
-    "data": "/srv/blue-mail/data",
-    "mail": "/srv/blue-mail/mail",
-    "dkim": "/srv/blue-mail/dkim"
+    "data": "/opt/blue-mail/data",
+    "mail": "/opt/blue-mail/mail",
+    "dkim": "/opt/blue-mail/dkim"
   },
   "owners": {
-    "data": { "uid": -1, "gid": -1 },
-    "mail": { "uid": -1, "gid": -1 },
-    "dkim": { "uid": -1, "gid": -1 }
+    "data": { "uid": 0, "gid": 105 },
+    "mail": { "uid": 5000, "gid": 5000 },
+    "dkim": { "uid": 106, "gid": 106 }
   },
   "runtimeDataRoot": "/data",
   "runtimeMailRoot": "/var/mail/vhosts",

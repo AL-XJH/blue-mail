@@ -109,7 +109,7 @@ chmod 644 /etc/cron.d/blue-mail-backup
 
 ### 备份包含什么、快照边界是什么
 
-- 从运行容器的 Compose 文件标签、`compose config --format json` 和实际 mounts 收集全部 bind source，并核对运行态。包含 `.env`（通知、备份等根密钥）、实际 compose 与 override、nginx 的 80/443 配置、证书和 DKIM 私钥、整个运行数据目录（头像、附件、auth-policy-secret 等）、maildir，以及其他已挂载的运行文件。
+- 从运行容器的 Compose 文件标签、`compose config --format json` 和实际 mounts 收集全部 bind source，并核对运行态。包含 `.env`（通知、备份等根密钥）、实际 Compose 文件与 override、证书和 DKIM 私钥、整个运行数据目录（头像、附件、auth-policy-secret 等）、maildir，以及其他已挂载的运行文件。默认 Nginx 站点由镜像模板生成，只有另行绑定挂载的宿主配置才随挂载归档。
 - 证书等 symlink 会物化为目标内容，不把对旧主机 `/etc/letsencrypt/...` 的悬空链接留给恢复机。外部 bind source 收入 `_host/`，恢复时重新映射；保留文件/目录类型、UID/GID 和运行文件权限，避免单文件挂载被 Docker 自动创建成目录。
 - `backups/{work,artifacts,restore}` 只保留空目录及权限；不会递归打包后台加密备份历史/临时数据。SQLite 历史 `blue-mail.db.*` 回滚副本、WAL/SHM 不打包。Redis 的活动 AOF 不直接归档，而是从停止后的持久化状态生成独立 RDB。后台加密备份历史如需保留，应使用其自身的异地备份管理。
 - **这是短暂停机冷备**：发现和预检完成后停止唯一业务容器；容器停止后才执行 SQLite `.backup` 和 `quick_check`、从 Redis 私有副本生成 RDB，再归档 maildir/附件/配置等全部依赖。容器必须正常退出；Postfix 队列仍有已接受但未投递邮件时会拒绝发布备份并恢复源容器，需先排空队列再重跑，恢复集不归档队列。归档完成并校验后恢复原容器。数据库不再先在线快照、邮件稍后在线打包，因此不存在把两者宣称为同一时间点的问题。停机持续时间取决于数据量；SMTP 客户端/上游在此窗口需正常重试。
@@ -190,7 +190,9 @@ install -d -m 0700 backups backups/work backups/artifacts backups/restore
 docker compose -f docker-compose.yml -f docker-compose.backup.yml up -d
 ```
 
-有自定义 override 时在两份文件之间显式加上 `-f docker-compose.override.yml`；后续 Compose 命令沿用同一组文件。后台接口见 [API 指南](../docs/API.md#备份与恢复)。Linux 主机覆盖交接使用受限 Unix socket 和[维护计划示例](maintenance-plan.example.json)。只在测试或恢复环境解包时，可用镜像内的 Go 工具 `/usr/local/bin/blue-mail-backup restore --password-file ... --in ... --out ... --expected-sha256 ...`，旧 age 密文改用 `--identity-file`。输出目录须为新目录，摘要取自可信接收凭据。解包本身不会覆盖运行库。宿主 cron 的同名入口是上一节的 Python 包装脚本。
+有自定义 override 时在两份文件之间显式加上 `-f docker-compose.override.yml`；后续 Compose 命令沿用同一组文件。后台接口见 [API 指南](../docs/API.md#备份与恢复)。镜像内的 Go 工具与宿主 cron 入口同名，用途不同。密文回读、隔离解包和 Linux 主机维护计划见 [备份命令行指南](../docs/backup.md)。
+
+**默认 Compose 的挂载无法通过当前主机维护控制器的预检。** 后台恢复到隔离目录后仍需核对数据与部署条件。不要为通过预检移除 Postfix 队列卷。
 
 ## GHCR 镜像权限
 
@@ -383,6 +385,10 @@ Client Secret 保存在现有 `system_settings` 中，接口和前端只显示�
 - 手动上传或签发成功后，证书链与私钥写到宿主机 `./data/tls/fullchain.pem` 与 `./data/tls/privkey.pem`（私钥权限 0600），随即由容器内的 `blue-mail-tls-apply` 渲染 nginx 配置、reload nginx，并把同一份证书写给 Postfix 与 Dovecot。
 
 ### 443 与证书的生效方式
+
+[默认 Compose](docker-compose.yml) 不挂载宿主站点文件。容器启动和后台更新证书时，[tls-apply.sh](all-in-one/tls-apply.sh) 根据证书状态选择 [HTTP](all-in-one/nginx-http.conf) 或 [HTTPS](all-in-one/nginx-https.conf) 模板，写入 `/etc/nginx/conf.d/default.conf`。两份模板都引用 [nginx-app.conf](all-in-one/nginx-app.conf)。
+
+如果旧 override 绑定了站点文件，脚本可能无法替换目标，额外的 443 站点也可能冲突。升级前备份并迁移自定义规则，移除冲突的站点挂载。在项目目录沿用原 Compose 文件组合执行 `docker compose up -d --force-recreate`，再用 `docker compose exec blue-mail nginx -t` 验证。
 
 网页证书和邮件证书是同一份文件（`./data/tls/`），不需要两处分别配置：
 

@@ -19,6 +19,7 @@
       "id": "b2",
       "name": "Backblaze B2",
       "type": "s3",
+      "disabled": true,
       "s3": {
         "endpoint": "https://b2.example.invalid",
         "region": "replace-with-region",
@@ -31,8 +32,9 @@
     },
     {
       "id": "s3_3",
-      "name": "S3 3",
+      "name": "S3 with session token",
       "type": "s3",
+      "disabled": true,
       "s3": {
         "endpoint": "https://s3.example.invalid",
         "region": "replace-with-region",
@@ -46,8 +48,9 @@
     },
     {
       "id": "dav1",
-      "name": "WebDAV 1",
+      "name": "WebDAV",
       "type": "webdav",
+      "disabled": true,
       "webdav": {
         "url": "https://dav1.example.invalid/existing-backups/",
         "username_env": "BACKUP_DAV1_USERNAME",
@@ -55,13 +58,13 @@
       }
     },
     {
-      "id": "dav2",
-      "name": "WebDAV 2",
-      "type": "webdav",
-      "webdav": {
-        "url": "https://dav2.example.invalid/existing-backups/",
-        "username_env": "BACKUP_DAV2_USERNAME",
-        "password_env": "BACKUP_DAV2_PASSWORD"
+      "id": "drive1",
+      "name": "Google Drive",
+      "type": "drive",
+      "disabled": true,
+      "drive": {
+        "folder_id": "REPLACE_WITH_FOLDER_ID",
+        "access_token_env": "BACKUP_DRIVE_ACCESS_TOKEN"
       }
     }
   ]
