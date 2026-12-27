@@ -6,7 +6,6 @@
 
 个人自建邮箱：网页客户端、管理后台和开放 API。单个容器内含 Web、Postfix、Dovecot、Rspamd、Redis 与 Unbound 递归 DNS。
 
-<a href="https://github.com/AL-XJH/blue-mail/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/AL-XJH/blue-mail/actions/workflows/ci.yml/badge.svg"></a>
 <a href="https://github.com/AL-XJH/blue-mail/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/AL-XJH/blue-mail"></a>
 <a href="./LICENSE"><img alt="License" src="https://img.shields.io/badge/License-GPLv3-blue.svg"></a>
 
