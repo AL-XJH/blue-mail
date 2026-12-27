@@ -54,6 +54,16 @@ export function cachedMailMessage(client: QueryClient, id: string, accountId?: s
 type MailIdentity = Pick<MailMessage, "id" | "mailboxId" | "externalAccountId">
 type ThreadMember = MailIdentity & Pick<MailMessage, "threadId">
 
+// 禁用查询不会清掉缓存，迟到的首载也可能仍然成功。权限收回后，旧结果
+// 不能继续驱动阅读器自动已读、右键菜单或通知。翻页失败仍可使用已有页。
+export function readableMailData<T>(
+  enabled: boolean,
+  result: { data?: T; isError: boolean; isFetchNextPageError?: boolean }
+) {
+  if (!enabled || (result.isError && !result.isFetchNextPageError)) return undefined
+  return result.data
+}
+
 // 共享邮箱关闭附件权限时，后端通过 omitempty 省略 false。只有明确授权才可使用附件。
 export function sharedAttachmentsAllowed(
   mailbox: Pick<Mailbox, "access" | "shareAllowsAttachments"> | undefined
@@ -153,6 +163,15 @@ export function matchesMailDetail(
   )
 }
 
+// 空正文和纯附件邮件允许省略两个 body 字段，此时服务端返回空摘要。
+// 若只拿到非空摘要，不能用它代替原文，也不能让草稿编辑器写回空正文。
+export function usableComposeBody(message: Pick<MailMessage, "bodyText" | "bodyHtml" | "snippet">) {
+  const { bodyText, bodyHtml, snippet } = message
+  if (bodyText != null && typeof bodyText !== "string") return false
+  if (bodyHtml != null && typeof bodyHtml !== "string") return false
+  return !!bodyText?.trim() || !!bodyHtml?.trim() || snippet === ""
+}
+
 // 详细布局右键会同时打开阅读器。回复/转发只复用这个正在显示的详情，
 // 不能从其他账号、旧会话或列表摘要拼出引用。刷新失败时也不能回退到旧正文。
 export async function activeComposeDetail(
@@ -173,7 +192,9 @@ export async function activeComposeDetail(
     isInvalidated ||
     !query.isActive() ||
     query.isStale() ||
-    !matchesMailDetail(data, row)
+    !data ||
+    !matchesMailDetail(data, row) ||
+    !usableComposeBody(data)
   ) return
   return data
 }
@@ -294,6 +315,30 @@ export function patchMailCache(
       if (pages) patch({ ...current, pages })
     }
   })
+}
+
+// 详情可能比列表更旧，且请求期间还会打开新详情。只撤销本轮改过的查询和字段，
+// 不把某一份详情的旧值传播给其他缓存。确认过的写入由 reconcileMailFlag 统一校正。
+export function applyOptimisticMailFlag(
+  client: QueryClient,
+  id: string,
+  field: "isRead" | "isStarred",
+  value: boolean,
+  snapshots: WeakMap<object, boolean>,
+  accountId?: string
+) {
+  patchMailCache(client, (row, query) => {
+    if (row[field] === value) return row
+    if (!snapshots.has(query)) snapshots.set(query, row[field])
+    return { ...row, [field]: value }
+  }, id, undefined, accountId)
+  return () => {
+    patchMailCache(client, (row, query) => {
+      const original = snapshots.get(query)
+      if (original === undefined || row[field] !== value || original === value) return row
+      return { ...row, [field]: original }
+    }, id, undefined, accountId)
+  }
 }
 
 // 列表和详情可能处于不同的刷新阶段。失败时只回滚本次实际改动的查询，

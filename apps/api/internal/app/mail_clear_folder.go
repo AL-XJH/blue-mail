@@ -189,13 +189,14 @@ func clearFolderSelection(mailboxID, folderID, accountScope, remoteFolder string
             AND EXISTS (SELECT 1 FROM external_imap_folder_states fs WHERE fs.account_id=em.account_id
                 AND fs.remote_folder=em.remote_folder AND fs.local_folder_id=m.folder_id))`
 	scopeArgs = append(scopeArgs, accountScope, remoteFolder)
-	// 同一行同时映射到共用镜像的多个远端目录时，远端操作无法唯一定位，
-	// 本地删除也会为其它目录写墓碑。保留这些行并让 remaining 反映出来。
-	eligible += ` AND (SELECT COUNT(DISTINCT em.remote_folder) FROM external_imap_messages em
+	// 共用镜像中的映射必须属于点选的远端目录，且只能有一个可操作的 UID。
+	// 过期或不唯一的映射仍计入 remaining，但不应占用批次名额或预览的可清理数量。
+	eligible += ` AND EXISTS (SELECT 1 FROM external_imap_messages em
             JOIN external_imap_folder_states fs ON fs.account_id=em.account_id AND fs.remote_folder=em.remote_folder
-            WHERE em.local_message_id=m.id AND fs.local_folder_id=m.folder_id)=1`
-	// 多账号共用一行时不能选定唯一的远端，保留它并计入 remaining。
-	// 在 LIMIT 前排除，防止这些行挡住后面的可清理邮件。
+            WHERE em.local_message_id=m.id AND fs.local_folder_id=m.folder_id
+            GROUP BY em.local_message_id
+            HAVING COUNT(DISTINCT em.remote_folder)=1 AND SUM(CASE WHEN em.uid>0 AND em.uid_validity>0
+                AND (fs.uid_validity=0 OR fs.uid_validity=em.uid_validity) THEN 1 ELSE 0 END)=1)`
 	return where, eligible, scopeArgs
 }
 
@@ -218,7 +219,7 @@ func (a *App) clearMessagesInFolder(ctx context.Context, mb *Mailbox, folder *Ma
 		return 0, 0, err
 	}
 	items := make([]*MailMessage, 0, limit)
-	fileless := true
+	var hasFiles [clearFolderBatchSize]bool
 	for rows.Next() {
 		var msg MailMessage
 		var hasFile int
@@ -226,7 +227,7 @@ func (a *App) clearMessagesInFolder(ctx context.Context, mb *Mailbox, folder *Ma
 			rows.Close()
 			return 0, 0, err
 		}
-		fileless = fileless && hasFile == 0
+		hasFiles[len(items)] = hasFile != 0
 		items = append(items, &msg)
 	}
 	if err := rows.Err(); err != nil {
@@ -264,28 +265,38 @@ func (a *App) clearMessagesInFolder(ctx context.Context, mb *Mailbox, folder *Ma
 	// 只处理本批选中的行。按 Message-ID 追加清理会越过账号、文件夹和批次上限，
 	// 还可能重试本批远端操作失败的邮件。
 	cleared := 0
-	if fileless && accountScope == "" && len(items) > 1 && a.config().DBDriver == databaseDriverSQLite {
-		if a.clearFilelessLocalBatch(ctx, mb.ID, folder.ID, items) {
-			cleared = len(items)
-			items = nil
+	batchLocal := accountScope == "" && a.config().DBDriver == databaseDriverSQLite
+	for start := 0; start < len(items); {
+		end := start + 1
+		if batchLocal && !hasFiles[start] {
+			// Group consecutive rows while keeping file-backed deletions in order.
+			for end < len(items) && !hasFiles[end] {
+				end++
+			}
 		}
-	}
-	for _, msg := range items {
-		if remoteFailed[msg.ID] != nil {
-			a.log.Warn("clear folder remote cleanup failed", "message", msg.ID, "error", remoteFailed[msg.ID])
+		group := items[start:end]
+		start = end
+		if len(group) > 1 && a.clearFilelessLocalBatch(ctx, mb.ID, folder.ID, group) {
+			cleared += len(group)
 			continue
 		}
-		var err error
-		if trashID != "" {
-			err = a.moveMessageMaildirFrom(ctx, msg.ID, trashID, msg)
-		} else {
-			err = a.deleteMessageVersion(ctx, msg, nil, accountScope)
+		for _, msg := range group {
+			if remoteFailed[msg.ID] != nil {
+				a.log.Warn("clear folder remote cleanup failed", "message", msg.ID, "error", remoteFailed[msg.ID])
+				continue
+			}
+			var err error
+			if trashID != "" {
+				err = a.moveMessageMaildirFrom(ctx, msg.ID, trashID, msg)
+			} else {
+				err = a.deleteMessageVersion(ctx, msg, nil, accountScope)
+			}
+			if err != nil {
+				a.log.Warn("clear folder local cleanup failed", "message", msg.ID, "error", err)
+				continue
+			}
+			cleared++
 		}
-		if err != nil {
-			a.log.Warn("clear folder local cleanup failed", "message", msg.ID, "error", err)
-			continue
-		}
-		cleared++
 	}
 
 	var remaining int

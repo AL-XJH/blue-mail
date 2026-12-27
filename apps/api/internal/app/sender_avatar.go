@@ -337,12 +337,12 @@ func senderLogoByName(m *senderLogoMap, name string) string {
 
 // 独立的 image/svg+xml 需要 SVG 命名空间。部分图标只声明了固定像素尺寸，
 // 补齐等效的 viewBox，让它们在不同头像尺寸下按原比例缩放。
-func prepareSenderLogoRoot(root *xml.StartElement) {
+func prepareSenderLogoRoot(root *xml.StartElement) (currentColor bool) {
 	if root.Name.Space == "" {
 		root.Attr = append(root.Attr, xml.Attr{Name: xml.Name{Local: "xmlns"}, Value: "http://www.w3.org/2000/svg"})
 	}
 	var width, height string
-	var hasViewBox, currentColor bool
+	var hasViewBox bool
 	var style *xml.Attr
 	for i := range root.Attr {
 		attr := &root.Attr[i]
@@ -352,7 +352,7 @@ func prepareSenderLogoRoot(root *xml.StartElement) {
 		case "style":
 			style = attr
 		case "fill", "stroke":
-			currentColor = currentColor || strings.EqualFold(attr.Value, "currentColor")
+			currentColor = currentColor || strings.EqualFold(strings.TrimSpace(attr.Value), "currentColor")
 		case "width":
 			width = senderLogoPixels(attr.Value)
 		case "height":
@@ -372,6 +372,7 @@ func prepareSenderLogoRoot(root *xml.StartElement) {
 	if !hasViewBox && width != "" && height != "" {
 		root.Attr = append(root.Attr, xml.Attr{Name: xml.Name{Local: "viewBox"}, Value: "0 0 " + width + " " + height})
 	}
+	return currentColor
 }
 
 func senderLogoPixels(length string) string {
@@ -388,36 +389,112 @@ func senderLogoPixels(length string) string {
 // 只识别常见的单色徽标。多色、渐变和自定义样式使用原稿，避免反转品牌色。
 type senderLogoPalette struct {
 	dark, light, custom bool
-	inheritedFill       bool
+	currentColor        bool
 }
 
-func (p *senderLogoPalette) observe(attr xml.Attr) {
+// 返回是否显式设置了填充。仅有 stroke 或 fill-rule 的路径仍会继承填充。
+func (p *senderLogoPalette) observe(attr xml.Attr) bool {
 	if p.custom {
-		return
+		return false
 	}
-	value := attr.Value
 	switch attr.Name.Local {
 	case "fill", "stroke", "color", "stop-color":
+		p.observeColor(attr.Value)
+		return attr.Name.Local == "fill"
 	case "style":
-		// 图标包里也有只写一条内联 fill 的路径（如 GitHub）。
-		var ok bool
-		value, ok = strings.CutPrefix(strings.TrimSuffix(strings.TrimSpace(value), ";"), "fill:")
-		if !ok {
-			p.custom = true
-			return
+		hasFill := false
+		for decl := range strings.SplitSeq(attr.Value, ";") {
+			if strings.TrimSpace(decl) == "" {
+				continue
+			}
+			key, value, _ := strings.Cut(decl, ":")
+			switch strings.ToLower(strings.TrimSpace(key)) {
+			case "fill":
+				hasFill = true
+				p.observeColor(value)
+			case "stroke":
+				p.observeColor(value)
+			case "fill-rule", "clip-rule", "stroke-width", "stroke-linecap", "stroke-linejoin":
+				// 几何属性不影响衬底颜色。
+			default:
+				p.custom = true
+			}
+			if p.custom {
+				return false
+			}
 		}
-	default:
-		return
+		return hasFill
 	}
-	switch strings.ToLower(strings.TrimSpace(value)) {
+	return false
+}
+
+func (p *senderLogoPalette) observeColor(value string) {
+	value = strings.ToLower(strings.TrimSpace(value))
+	switch value {
 	case "none", "transparent":
-	case "#000", "#000000", "black", "#24292e", "#231f20", "#333", "#333333":
+	case "currentcolor":
+		p.currentColor = true
+	case "black":
 		p.dark = true
-	case "#fff", "#ffffff", "white", "#fefefe":
+	case "white":
 		p.light = true
 	default:
-		p.custom = true
+		dark, light := senderLogoNeutral(value)
+		p.dark = p.dark || dark
+		p.light = p.light || light
+		p.custom = !dark && !light
 	}
+}
+
+// 只给接近黑白的不透明灰色提供衬底。通道差允许印刷黑等轻微偏色，
+// 保留中灰、饱和品牌色及带透明度的原始配色。
+func senderLogoNeutral(value string) (dark, light bool) {
+	r, g, b, ok := senderLogoRGB(value)
+	if !ok {
+		return false, false
+	}
+	lo, hi := min(r, g, b), max(r, g, b)
+	if hi-lo > 10 {
+		return false, false
+	}
+	return hi <= 0x55, lo >= 0xdd
+}
+
+// 只读不透明的整数通道。跳过百分比、透明度和其他 CSS 表达式。
+func senderLogoRGB(value string) (byte, byte, byte, bool) {
+	if len(value) <= 64 && strings.HasPrefix(value, "rgb(") && strings.HasSuffix(value, ")") {
+		body := value[4 : len(value)-1]
+		var fields []string
+		if strings.Contains(body, ",") {
+			fields = strings.SplitN(body, ",", 4)
+		} else {
+			fields = strings.Fields(body)
+		}
+		var rgb [3]byte
+		if len(fields) != len(rgb) {
+			return 0, 0, 0, false
+		}
+		for i, field := range fields {
+			channel, err := strconv.ParseUint(strings.TrimSpace(field), 10, 8)
+			if err != nil {
+				return 0, 0, 0, false
+			}
+			rgb[i] = byte(channel)
+		}
+		return rgb[0], rgb[1], rgb[2], true
+	}
+	if (len(value) != 4 && len(value) != 7) || value[0] != '#' {
+		return 0, 0, 0, false
+	}
+	rgb, err := strconv.ParseUint(value[1:], 16, 24)
+	if err != nil {
+		return 0, 0, 0, false
+	}
+	r, g, b := byte(rgb>>16), byte(rgb>>8), byte(rgb)
+	if len(value) == 4 {
+		r, g, b = byte(rgb>>8)*17, byte(rgb>>4&15)*17, byte(rgb&15)*17
+	}
+	return r, g, b, true
 }
 
 func sanitizeSenderLogoSVG(data []byte) ([]byte, error) {
@@ -428,6 +505,8 @@ func sanitizeSenderLogoSVG(data []byte) ([]byte, error) {
 	skipDepth := 0
 	seenRoot := false
 	var palette senderLogoPalette
+	// fill 可能来自中间的 g 元素。离开分组后，兄弟路径仍可使用默认黑色。
+	var inheritedFill []bool
 	var rootEnd int
 	hasDrawable := false
 	for {
@@ -456,7 +535,7 @@ func sanitizeSenderLogoSVG(data []byte) ([]byte, error) {
 			clean := xml.StartElement{Name: t.Name}
 			root := !seenRoot && clean.Name.Local == "svg"
 			seenRoot = true
-			hasFill := false
+			hasFill := len(inheritedFill) > 0 && inheritedFill[len(inheritedFill)-1]
 			for _, attr := range t.Attr {
 				// Go 的 xml.Encoder 会按 Name.Space 自动补命名空间声明；原文件里的
 				// xmlns 再保留一份就会拼出重复属性，浏览器判定 XML 非法后整张图标
@@ -468,23 +547,18 @@ func sanitizeSenderLogoSVG(data []byte) ([]byte, error) {
 					continue
 				}
 				clean.Attr = append(clean.Attr, attr)
-				hasFill = hasFill || attr.Name.Local == "fill" || attr.Name.Local == "style"
-				if root && attr.Name.Local == "style" {
-					palette.custom = true
-				}
-				palette.observe(attr)
+				hasFill = palette.observe(attr) || hasFill
 			}
-			if drawable && !hasFill && !palette.inheritedFill {
+			inheritedFill = append(inheritedFill, hasFill)
+			if drawable && !hasFill {
 				palette.dark = true // SVG 默认填充为黑色，不能误当成全白徽标。
 			}
-			if root {
-				palette.inheritedFill = hasFill
-				prepareSenderLogoRoot(&clean)
-			}
+			rootThemed := root && prepareSenderLogoRoot(&clean)
 			if err := encoder.EncodeToken(clean); err != nil {
 				return nil, err
 			}
-			if root && !palette.custom {
+			// 根元素上的 currentColor 已由 prepareSenderLogoRoot 处理。
+			if root && !palette.custom && !rootThemed {
 				if err := encoder.Flush(); err != nil {
 					return nil, err
 				}
@@ -495,6 +569,7 @@ func sanitizeSenderLogoSVG(data []byte) ([]byte, error) {
 				skipDepth--
 				continue
 			}
+			inheritedFill = inheritedFill[:len(inheritedFill)-1]
 			if err := encoder.EncodeToken(t); err != nil {
 				return nil, err
 			}
@@ -518,15 +593,28 @@ func sanitizeSenderLogoSVG(data []byte) ([]byte, error) {
 		return nil, errors.New("svg has no drawable content")
 	}
 	// 只追加固定的可信属性。由嵌入页面的 color-scheme 选择衬底，浅色和
-	// 暗色共用同一份缓存。未指定 fill 时 SVG 默认为黑色。
-	if rootEnd > 0 && !palette.custom && !(palette.dark && palette.light) {
-		style := ` style="color-scheme:light dark;background-color:light-dark(transparent,#e2e8f0)"`
-		if palette.light {
-			style = ` style="color-scheme:light dark;background-color:light-dark(#334155,transparent)"`
-		}
-		return slices.Insert(out.Bytes(), rootEnd, []byte(style)...), nil
+	// 暗色共用同一份缓存。不支持 light-dark() 的阅读器保留第一条纯色衬底。
+	var style string
+	switch {
+	case rootEnd == 0, palette.custom, palette.dark && palette.light:
+		return out.Bytes(), nil
+	case palette.currentColor && (palette.dark || palette.light):
+		// 子路径混有固定黑白色时切换主题可能令图案同色。
+		return out.Bytes(), nil
+	case palette.currentColor:
+		style = `color-scheme:light dark;`
+	case palette.light:
+		style = `color-scheme:light dark;background-color:#334155;background-color:light-dark(#334155,transparent)`
+	default:
+		style = `color-scheme:light dark;background-color:#e2e8f0;background-color:light-dark(transparent,#e2e8f0)`
 	}
-	return out.Bytes(), nil
+	// xml.Encoder 会转义属性值里的引号。在已编码的根标签中为已有 style
+	// 加固定前缀，避免重复属性，也无需重新拼接来源不可信的 CSS。
+	const prefix = ` style="`
+	if pos := bytes.LastIndex(out.Bytes()[:rootEnd], []byte(prefix)); pos >= 0 {
+		return slices.Insert(out.Bytes(), pos+len(prefix), []byte(strings.TrimSuffix(style, ";")+";")...), nil
+	}
+	return slices.Insert(out.Bytes(), rootEnd, []byte(prefix+style+`"`)...), nil
 }
 
 type senderLogoCacheEntry struct {

@@ -61,10 +61,32 @@ test("preview search treats punctuation and markup as literal text and keeps sou
   assert.equal(textPreviewMatches(value, "xyz").length, 0)
 })
 
+test("case-sensitive search preserves literal punctuation and UTF-16 positions", () => {
+  const text = "📨[ID] [id] [Id] [ID]"
+  assert.deepEqual([...textPreviewMatches(text, "[ID]")], [2, 7, 12, 17])
+  assert.deepEqual([...textPreviewMatches(text, "[ID]", true)], [2, 17])
+  assert.deepEqual([...textPreviewMatches(text, "[id]", true)], [7])
+  assert.deepEqual([...textPreviewMatches(text, "[iD]", true)], [])
+  assert.deepEqual([...textPreviewMatches("Σσς", "σ", true)], [1])
+  assert.deepEqual([...textPreviewMatches(text, "", true)], [])
+})
+
 test("dense attachment matches retain a compact index through the last byte", () => {
   const text = "a".repeat(1024 * 1024)
   const offsets = textPreviewMatches(text, "A")
   assert.equal(offsets.length, text.length)
   assert.equal(offsets.at(-1), text.length - 1)
   assert.equal(offsets.byteLength, text.length * 4)
+})
+
+test("sparse searches retain a small buffer and growing indexes preserve every offset", () => {
+  const text = "Z" + "a".repeat(1024 * 1024 - 2) + "z"
+  const sparse = textPreviewMatches(text, "z")
+  assert.deepEqual([...sparse], [0, text.length - 1])
+  assert.ok(sparse.buffer.byteLength <= 1024)
+  const lines = "📨[ID]".repeat(513)
+  const expected = Array.from({ length: 513 }, (_, i) => i * 6 + 2)
+  assert.deepEqual([...textPreviewMatches(lines, "[ID]", true)], expected)
+  assert.deepEqual([...textPreviewMatches(lines, "[id]")], expected)
+  assert.deepEqual([...textPreviewMatches("📨\ud83d", "\ud83d", true)], [2])
 })

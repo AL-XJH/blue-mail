@@ -157,3 +157,43 @@ func TestTruncateRunes(t *testing.T) {
 		t.Fatalf("truncateRunes() = %q, %v", got, truncated)
 	}
 }
+
+func TestTranslateHTMLReadingLanguage(t *testing.T) {
+	app := &App{policy: NewHTMLPolicy()}
+	const source = "<div lang='ar' dir='rtl'><h2 lang='ar'>أخبار</h2><p dir='rtl' lang='ar'>صباح الخير<br>اليوم</p><p>123</p><p lang='ar'>مثال<code>literal</code></p><table dir='rtl'><tr><td>المدينة</td></tr></table></div>"
+	for src, dst := range map[string]string{"أخبار": "News", "صباح الخير": "Good morning!", "اليوم": "Today", "مثال": "Example", "المدينة": "City"} {
+		translateCachePut(translateProviderBuiltin, "en", src, dst)
+	}
+	out, err := app.translateHTMLTextNodes(t.Context(), app.policy, source, "en", 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		`<div lang="ar" dir="rtl">`,
+		`<h2 lang="en" dir="ltr">News</h2>`,
+		`<p dir="ltr" lang="en">Good morning!<br/>Today</p>`,
+		"<p>123</p>",
+		`<p lang="ar">Example<code>literal</code></p>`,
+		`<table dir="rtl">`,
+		`<td lang="en">City</td>`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %s in %s", want, out)
+		}
+	}
+}
+
+func TestTranslateHTMLPreservesPartialLanguageAndEscaping(t *testing.T) {
+	app := &App{policy: NewHTMLPolicy()}
+	const source = "<p lang='en'>First heading</p><p lang='en'>Some more<br>Extra text</p>"
+	translateCachePut(translateProviderBuiltin, "zh-TW", "First heading", "標題 <img src=x>")
+	translateCachePut(translateProviderBuiltin, "zh-TW", "Some more", "更多")
+	translateCachePut(translateProviderBuiltin, "zh-TW", "Extra", "附加")
+	out, err := app.translateHTMLTextNodes(t.Context(), app.policy, source, "zh-TW", len("First headingSome moreExtra"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, `<p lang="zh-TW" dir="ltr">標題 &lt;img src=x&gt;</p>`) || !strings.Contains(out, `<p lang="en">更多<br/>附加 text</p>`) || strings.Contains(out, "<img") {
+		t.Errorf("unexpected translated markup: %s", out)
+	}
+}

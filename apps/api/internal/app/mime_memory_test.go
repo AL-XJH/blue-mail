@@ -267,3 +267,55 @@ func TestBuildMIMEReusesEncodingBufferAcrossParts(t *testing.T) {
 		}
 	}
 }
+
+func TestMIMEWireSizeMatchesSerializedMessage(t *testing.T) {
+	for _, n := range []int{0, 1, 56, 57, 58, 114, 456, 457} {
+		t.Run(fmt.Sprint(n), func(t *testing.T) {
+			data := bytes.Repeat([]byte{0xfc}, n)
+			for _, msg := range []MIMEMessage{
+				{},
+				{From: "sender@example.test", FromName: "发件人", BCC: []string{"hidden@example.test"},
+					Subject: strings.Repeat("主题 subject ", 60), References: strings.Repeat("<parent@example.test> ", 30),
+					Text: strings.Repeat("x", n), HTML: strings.Repeat("y", n+1),
+					Attachments: []AttachmentInput{
+						{Filename: strings.Repeat("图片", 40) + ".png", ContentType: "image/png", ContentID: "img@example.test", decodedContent: data, contentDecoded: true},
+						{Filename: "text.txt", ContentType: "text/plain", ContentID: "text@example.test", ContentBase64: base64.StdEncoding.EncodeToString(data)},
+					},
+				},
+			} {
+				raw, err := BuildMIME(msg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				size, err := mimeWireSize(msg)
+				if err != nil || size != int64(len(raw)) {
+					t.Fatalf("measured=%d serialized=%d err=%v", size, len(raw), err)
+				}
+				parsed, err := mail.ReadMessage(bytes.NewReader(raw))
+				if err != nil || parsed.Header.Get("Bcc") != "" {
+					t.Fatalf("wire message has Bcc or failed to parse: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestMIMEWireSizeRejectsInvalidAttachment(t *testing.T) {
+	msg := MIMEMessage{Attachments: []AttachmentInput{{ContentBase64: "!"}}}
+	if _, err := mimeWireSize(msg); err == nil {
+		t.Fatal("invalid base64 accepted")
+	}
+}
+
+func BenchmarkScheduledMIMEPreflight(b *testing.B) {
+	msg := MIMEMessage{
+		From: "from@example.test", To: []string{"to@example.test"}, Text: "body",
+		Attachments: []AttachmentInput{{Filename: "file.bin", ContentType: "application/octet-stream", decodedContent: bytes.Repeat([]byte("x"), 4<<20), contentDecoded: true}},
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := mimeWireSize(msg); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

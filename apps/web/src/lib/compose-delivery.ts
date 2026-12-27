@@ -1,4 +1,6 @@
 import { checkDraftSchedules } from "./draft-schedule"
+import { matchesDraft } from "./compose-receipts"
+import type { DraftRevision } from "./draft-revision"
 
 export type ComposeDeliveryBlock =
   | "inactive"
@@ -77,6 +79,33 @@ export async function verifyDraftDelivery(
   if (checkDraftSchedules(result?.items, mailboxId, draftId)) {
     protect()
     throw new ComposeDeliveryInterrupted("原草稿已关联定时发送，请先核对排期并另存草稿。")
+  }
+}
+
+// 定时任务成功投递后会删除关联草稿。未触发保存的草稿也要在建排期之前
+// 核对一次版本，避免另一窗口的新编辑被旧快照排期并在投递后删除。
+export async function verifyScheduledDraft(
+  current: () => ComposeDeliveryState,
+  payload: { mailboxId?: string; draftId?: string },
+  revision: DraftRevision,
+  load: (id: string, options: { markRead: false }) => Promise<Parameters<typeof matchesDraft>[0]>
+) {
+  const { mailboxId, draftId } = payload
+  if (!draftId) return
+  const checkAccess = () => {
+    if (composeDeliveryBlock(current(), mailboxId, true)) {
+      throw new ComposeDeliveryInterrupted("写信窗口、发件邮箱或权限已变化，已停止提交。")
+    }
+  }
+  checkAccess()
+  const latest = await load(draftId, { markRead: false })
+  checkAccess()
+  if (!latest || !matchesDraft(latest, mailboxId, draftId)) {
+    throw new ComposeDeliveryInterrupted("无法确认草稿版本，请重试。")
+  }
+  if (latest.imapModseq !== revision.scheduleBaseVersion) {
+    if (!revision.requiresCopy) revision.markConflict()
+    throw new ComposeDeliveryInterrupted("草稿已在其他窗口修改，请先核对草稿再定时发送。")
   }
 }
 

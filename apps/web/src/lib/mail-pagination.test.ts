@@ -5,6 +5,7 @@ import {
   availableMailFilters,
   externalMailFilter,
   mailPageActionsReady,
+  mailSearchPlaceholder,
   mailPagePosition,
   probeMailPages,
   samePageBoundaries,
@@ -424,6 +425,162 @@ test("a second reader joining during refresh keeps later pages without fetching 
   } finally {
     stopSecond?.()
     stopFirst()
+    client.clear()
+  }
+})
+
+test("local refresh starts both reads before the head returns and publishes together", async () => {
+  const client = new QueryClient()
+  const queryKey = ["messages", "box"]
+  const first = { items: [{ id: "a", receivedAt: "2026-01-02" }], nextCursor: "b" }
+  const last = { items: [{ id: "b", receivedAt: "2026-01-01" }] }
+  const updated = { items: [{ ...last.items[0], isRead: true }] }
+  const initial = { pages: [first, last], pageParams: ["", "b"] }
+  client.setQueryData(queryKey, initial)
+  const requests: string[] = []
+  let release!: (page: typeof first) => void
+  const head = new Promise<typeof first>((resolve) => { release = resolve })
+  try {
+    const pending = probeMailPages(client, {
+      queryKey, pageIndex: 1, parallel: true, signal: new AbortController().signal,
+      onStart: () => {},
+      loadPage: async (cursor) => {
+        requests.push(cursor)
+        return cursor ? updated : head
+      },
+    })
+    assert.deepEqual(requests, ["", "b"])
+    assert.equal(client.getQueryData(queryKey), initial)
+    release(first)
+    await pending
+    assert.deepEqual(client.getQueryData(queryKey), { ...initial, pages: [first, updated] })
+  } finally {
+    release(first)
+    client.clear()
+  }
+})
+
+for (const redirected of [false, true]) {
+  test("local refresh handles a denied speculative cursor, redirected=" + redirected, async () => {
+    const client = new QueryClient()
+    const queryKey = ["messages", "box"]
+    const first = { nextCursor: "old" }
+    const initial = { pages: [first, {}], pageParams: ["", "old"] }
+    client.setQueryData(queryKey, initial)
+    const denied = new Error("denied")
+    const requests: string[] = []
+    try {
+      const pending = probeMailPages(client, {
+        queryKey, pageIndex: 1, parallel: true, signal: new AbortController().signal,
+        onStart: () => {},
+        loadPage: async (cursor) => {
+          requests.push(cursor)
+          if (cursor === "old") throw denied
+          return cursor ? {} : { nextCursor: redirected ? "new" : "old" }
+        },
+      })
+      if (redirected) {
+        await pending
+        assert.deepEqual(client.getQueryData(queryKey), {
+          pages: [{ nextCursor: "new" }, {}], pageParams: ["", "new"],
+        })
+        assert.deepEqual(requests, ["", "old", "new"])
+      } else {
+        await assert.rejects(pending, denied)
+        assert.equal(client.getQueryData(queryKey), initial)
+        assert.deepEqual(requests, ["", "old"])
+      }
+    } finally {
+      client.clear()
+    }
+  })
+}
+
+for (const superseded of [false, true]) {
+  test("a failed head stops speculative reads and surfaces only current errors, superseded=" + superseded, async () => {
+    const client = new QueryClient()
+    const queryKey = ["messages", "all"]
+    const row = { id: "old", receivedAt: "2026-01-01" }
+    const initial = { pages: [{ items: [row], nextCursor: "older" }, { items: [row] }], pageParams: ["", "older"] }
+    client.setQueryData(queryKey, initial)
+    let rejectHead!: (error: Error) => void
+    const head = new Promise<never>((_, reject) => { rejectHead = reject })
+    const controller = new AbortController()
+    let visibleAborts = 0
+    const probe = probeMailPages(client, {
+      queryKey,
+      pageIndex: 1,
+      parallel: true,
+      signal: controller.signal,
+      onStart: () => {},
+      loadPage: (cursor, signal) => {
+        if (!cursor) return head
+        return new Promise((_, reject) => {
+          signal.addEventListener("abort", () => {
+            visibleAborts++
+            reject(signal.reason)
+          }, { once: true })
+        })
+      },
+    })
+    if (superseded) client.setQueryData(queryKey, { ...initial, pages: [{ items: [] }] })
+    const latest = client.getQueryState(queryKey)
+    rejectHead(new Error("head unavailable"))
+    try {
+      if (superseded) await probe
+      else await assert.rejects(probe, /head unavailable/)
+      assert.equal(visibleAborts, 1)
+      assert.equal(controller.signal.aborted, false)
+      assert.equal(client.getQueryState(queryKey), latest)
+    } finally {
+      controller.abort()
+      client.clear()
+    }
+  })
+}
+
+test("search placeholders cannot revive a denied list during a new request", async () => {
+  const client = new QueryClient()
+  const key = ["messages", "box", "folder", "Inbox", "", "", 30, "all", "share"]
+  const snapshot = { pages: [{ items: [{ id: "m" }] }], pageParams: [""] }
+  client.setQueryData(key, snapshot)
+  const options = {
+    queryKey: key,
+    initialPageParam: "",
+    retry: false,
+    staleTime: Infinity,
+    queryFn: async (): Promise<(typeof snapshot.pages)[number]> => {
+      throw new Error("denied")
+    },
+    getNextPageParam: () => undefined,
+  }
+  const observer = new InfiniteQueryObserver(client, options)
+  const stop = observer.subscribe(() => {})
+  try {
+    const query = client.getQueryCache().find({ queryKey: key })!
+    const search = [...key]
+    search[5] = "new"
+    assert.equal(mailSearchPlaceholder(snapshot, query, search), snapshot)
+    for (const index of [1, 2, 3, 4, 6, 7, 8]) {
+      const other = [...search]
+      other[index] = "changed"
+      assert.equal(mailSearchPlaceholder(snapshot, query, other), undefined)
+    }
+    assert.equal(mailSearchPlaceholder(snapshot, query, search.slice(0, -1)), undefined)
+    query.invalidate()
+    assert.equal(mailSearchPlaceholder(snapshot, query, search), undefined)
+    await observer.refetch()
+    assert.equal(observer.getCurrentResult().status, "error")
+    assert.deepEqual(query.state.data, snapshot)
+    observer.setOptions({
+      ...options,
+      queryKey: search,
+      placeholderData: (data, source) => mailSearchPlaceholder(data, source, search),
+    })
+    assert.equal(observer.getCurrentResult().status, "pending")
+    assert.equal(observer.getCurrentResult().data, undefined)
+  } finally {
+    stop()
     client.clear()
   }
 })

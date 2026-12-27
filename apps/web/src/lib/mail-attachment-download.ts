@@ -1,5 +1,5 @@
 import type { Attachment, ExternalImapAccount, MailMessage } from "./api-types"
-import { attachmentHref, matchesMailAttachment } from "./mail-format"
+import { attachmentHref, duplicateAttachmentIds, matchesMailAttachment } from "./mail-format"
 import { MAX_TOTAL_ATTACHMENT_BYTES } from "./mail-size"
 
 const previewImageTypes = new Map([
@@ -182,6 +182,7 @@ export async function attachmentFilesFromMessage(
   // 每个远端附件都可能触发独立的 IMAP 取件。限制并发，取消后不再启动
   // 等待中的下载。按原始索引收集结果，同名附件和缺件提示都保持原顺序。
   const downloaded: (File | undefined)[] = []
+  const duplicates = duplicateAttachmentIds(message, attachments)
   let next = 0
   async function worker() {
     while (!signal?.aborted && next < attachments.length) {
@@ -189,6 +190,7 @@ export async function attachmentFilesFromMessage(
       const attachment = attachments[index]
       if (
         !matchesMailAttachment(message, attachment) ||
+        duplicates.has(attachment.id) ||
         typeof attachment.filename !== "string" ||
         !attachment.filename.trim() ||
         (attachment.contentType != null && typeof attachment.contentType !== "string")

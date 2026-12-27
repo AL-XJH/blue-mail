@@ -10,11 +10,18 @@ export function senderSearchQuery(from: string) {
     : undefined
 }
 
+// 本地列表和外部 IMAP 的 q 都经过 Go strings.TrimSpace。保持输入框和导航
+// 的原文，只对请求和分页快照去掉首尾 Unicode 空白（不含 BOM）。
+function searchTerm(value: string) {
+  return value.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "")
+}
+
 // 每个邮件页持有自己的搜索框。输入框订阅完整文本，列表只需要知道请求词和
 // 是否还在输入。切换布局或打开紧凑阅读器时输入框会卸载，防抖仍由页面持有。
 export function createMailSearch(initial: string) {
   let input = initial.slice(0, MAX_SEARCH_QUERY_LENGTH)
-  let request = input
+  let term = searchTerm(input)
+  let request = term
   // 未确认的候选词只显示在输入框，不写导航记录，也不发给服务器。
   let composition: string | undefined
   let timer: ReturnType<typeof setTimeout> | undefined
@@ -23,10 +30,10 @@ export function createMailSearch(initial: string) {
   function schedule() {
     clearTimeout(timer)
     timer = undefined
-    if (composition !== undefined || input === request || !listeners.size) return
+    if (composition !== undefined || term === request || !listeners.size) return
     timer = setTimeout(() => {
       timer = undefined
-      request = input
+      request = term
       notify()
     }, 300)
   }
@@ -52,10 +59,11 @@ export function createMailSearch(initial: string) {
     },
     setInput(value: string, immediate = false) {
       const next = value.slice(0, MAX_SEARCH_QUERY_LENGTH)
-      if (composition === undefined && input === next && (!immediate || request === next)) return
+      if (composition === undefined && input === next && (!immediate || request === term)) return
       composition = undefined
       input = next
-      if (immediate) request = next
+      term = searchTerm(input)
+      if (immediate) request = term
       schedule()
       notify()
     },
@@ -64,6 +72,6 @@ export function createMailSearch(initial: string) {
     getInput: () => input,
     getRequest: () => request,
     // undefined 与空搜索词不同，防抖期间不得操作旧列表的分页、勾选或整箱计数。
-    getListInput: () => (composition === undefined && input === request ? input : undefined),
+    getListInput: () => (composition === undefined && term === request ? term : undefined),
   }
 }

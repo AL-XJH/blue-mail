@@ -98,7 +98,7 @@ import { Skeleton } from "@/components/ui/skeleton"
 import { UserAvatar } from "@/components/user-avatar"
 import { ConfirmDialog } from "@/components/confirm-dialog"
 import { withPrefix } from "@/lib/compose-subject"
-import { draftRecipientInput } from "@/lib/compose-recipients"
+import { draftRecipientInput } from "@/lib/compose-address"
 import {
   Sidebar,
   SidebarContent,
@@ -111,7 +111,6 @@ import {
   SidebarMenuItem,
   SidebarProvider,
 } from "@/components/ui/sidebar"
-import { attachmentFilesFromMessage } from "@/lib/mail-attachment-download"
 import { useMe } from "@/hooks/use-me"
 import { useIsMobile } from "@/hooks/use-mobile"
 import { useDebouncedValue } from "@/lib/use-debounced-value"
@@ -138,6 +137,7 @@ import {
 import {
   mailPagePosition,
   mailPageActionsReady,
+  mailSearchPlaceholder,
   probeMailPages,
   shouldProbeInboxNotifications,
   taskPageIndex,
@@ -174,14 +174,16 @@ import {
 import {
   ALL_MAILBOXES_ID,
   activeComposeDetail,
+  usableComposeBody,
   cancelMailRefreshes,
   confirmMailRead,
   confirmMailStar,
   cachedMailMessage,
   hasMailSyncSnapshot,
   invalidateMailQueries,
-  patchMailCache,
+  applyOptimisticMailFlag,
   mailDetailKey,
+  readableMailData,
   mailShareScope,
   sharedAttachmentsAllowed,
   mailMessageKey,
@@ -220,8 +222,8 @@ import {
 } from "@/components/mail-list-parts"
 import { MessageRows } from "@/components/mail-message-row"
 
-import { draftHasSchedule, refreshDraftSchedules } from "@/lib/draft-schedule"
-import { matchesDraft } from "@/lib/compose-receipts"
+import { draftHasSchedule, loadDraftForEditing, refreshDraftSchedules } from "@/lib/draft-schedule"
+import { draftAttachmentIds, matchesDraft } from "@/lib/draft-identity"
 import { messageComposeMailboxId, type ComposeDraft } from "@/lib/compose-types"
 
 import type { MailMenuItem, MessageContextMenuState, SidebarContextMenuState } from "@/components/mail-context-menus"
@@ -688,7 +690,7 @@ export function MailPage() {
   const mailAudioContextRef = React.useRef<AudioContext | null>(null)
   const user = me.data?.user
   const canAccessMail = hasPermission(user, "mail.access")
-  const canReadMail = hasPermission(user, "mail.messages.read")
+  const canReadMail = canAccessMail && hasPermission(user, "mail.messages.read")
   const canSendMail = hasPermission(user, "mail.messages.send")
   const canManageDrafts = hasPermission(user, "mail.messages.drafts")
   const canScheduleMail = hasPermission(user, "mail.messages.schedule")
@@ -995,7 +997,7 @@ export function MailPage() {
   const isPlainInboxView =
     mailView === "folder" &&
     folder === "Inbox" &&
-    debouncedQuery.trim() === "" &&
+    debouncedQuery === "" &&
     mailFilter === "all"
   React.useEffect(() => {
     // 首屏 publicSettings 还没回来时 externalImapEnabled 默认 false，不能借此
@@ -1152,17 +1154,8 @@ export function MailPage() {
     initialPageParam: "",
     // 换关键词时先把上一份结果留着，避免整张列表塌成骨架屏；
     // 但换邮箱/文件夹/标签时必须丢掉旧数据，否则新标题下面挂着旧文件夹的邮件。
-    placeholderData: (previous, previousQuery) => {
-      if (!previous || !previousQuery) return previous
-      const key = previousQuery.queryKey
-      return key[1] === messageScopeMailboxId &&
-        key[2] === mailView &&
-        key[3] === listFolder &&
-        key[4] === listLabelId &&
-        key[8] === shareScope
-        ? previous
-        : undefined
-    },
+    placeholderData: (previous, previousQuery) =>
+      mailSearchPlaceholder(previous, previousQuery, localList.queryKey),
     getNextPageParam: (lastPage) => lastPage.nextCursor || undefined,
     enabled: localListEnabled,
   })
@@ -1235,6 +1228,10 @@ export function MailPage() {
     selectedMailbox,
     user?.id
   )
+  const readerEnabled =
+    !!selectedId &&
+    canReadMail &&
+    (mailView !== "external" || (!!selectedExternalAccountId && externalImapEnabled))
   const detail = useQuery<MailMessage>({
     queryKey: readerQueryKey,
     // select 同时检查新请求和缓存命中，邮箱列表刷新后也要按当前归属重新核对。
@@ -1257,40 +1254,16 @@ export function MailPage() {
       mailView === "external"
         ? api.externalMessage(selectedExternalAccountId, selectedId!)
         : api.message(selectedId!, { markRead: false, signal }),
-    enabled:
-      !!selectedId &&
-      canReadMail &&
-      (mailView !== "external" || (!!selectedExternalAccountId && externalImapEnabled)),
+    enabled: readerEnabled,
   })
   // 被禁用或刷新失败的查询仍可能带旧缓存，不再据此展示通知内容。
   const notificationItems = isPlainInboxView
-    ? localListEnabled &&
-      !messages.isPlaceholderData &&
-      (messages.isSuccess || messages.isFetchNextPageError)
-      ? messages.data?.pages[0]?.items
-      : undefined
-    : inboxProbeEnabled && inboxProbe.isSuccess
-      ? inboxProbe.data?.items
-      : undefined
+    ? readableMailData(localListEnabled && !messages.isPlaceholderData, messages)?.pages[0]?.items
+    : readableMailData(inboxProbeEnabled, inboxProbe)?.items
   const autoRefreshing = Boolean(
     publicSettings.data?.mailAutoRefresh && (listAutoRefreshing || inboxProbe.isRefetching)
   )
   const mailRefreshSpin = useMinSpin(refreshing || autoRefreshing)
-  // 失败回滚只回滚这一封。整体还原快照会把同一时间别的邮件的乐观更新一起抹掉：
-  // 弱网下连着点几个星标/已读，只要有一个请求失败，已经成功的几个会从界面上跳回去。
-  // cachedMessage 按详情→列表顺序取当前缓存行，用于字段级乐观回滚。
-  const cachedMessage = cachedMailMessage.bind(null, qc)
-  function updateCachedMessage(id: string, patch: Partial<MailMessage>, accountId?: string) {
-    const keys = Object.keys(patch) as (keyof MailMessage)[]
-    patchMailCache(
-      qc,
-      (message) =>
-        keys.every((key) => message[key] === patch[key]) ? message : { ...message, ...patch },
-      id,
-      undefined,
-      accountId
-    )
-  }
   function beginMessageFlag(
     id: string,
     field: "isRead" | "isStarred",
@@ -1301,17 +1274,17 @@ export function MailPage() {
     const key = mailMessageKey(id, accountId)
     const flag = messageMutationRevisionsRef.current.beginFlag(
       key + ":" + field,
-      cachedMessage(id, accountId)?.[field],
+      cachedMailMessage(qc, id, accountId)?.[field],
       value
     )
     if (field === "isRead" && !value) autoRead.current.suppress(key)
     // cancelQueries 同步中止并恢复缓存。等待各自的清理 Promise 会让后一次
     // onMutate 先结束，写操作反而按相反顺序入队。
     void cancelMailRefreshes(qc, id, accountId)
-    if (flag.isCurrent()) {
-      updateCachedMessage(id, { [field]: value }, accountId)
-    }
-    return { id, field, value, accountId, folderAccountId, flag }
+    const rollback = flag.isCurrent()
+      ? applyOptimisticMailFlag(qc, id, field, value, flag.snapshots, accountId)
+      : undefined
+    return { id, field, value, accountId, folderAccountId, flag, rollback }
   }
   async function settleMessageFlag(
     context: ReturnType<typeof beginMessageFlag> | undefined,
@@ -1322,7 +1295,7 @@ export function MailPage() {
     const result = flag.settle(error === null ? value : undefined)
     if (!result) return
     if (error !== null) {
-      if (result.value !== undefined) updateCachedMessage(id, { [field]: result.value }, accountId)
+      if (!result.confirmed) context.rollback?.()
       toast({ title: uiText("操作失败"), description: errorMessage(error) })
     }
     // 末次失败也可能有更早的成功写入，仍需按已确认的值校正迟到的详情和筛选总数。
@@ -2019,7 +1992,7 @@ export function MailPage() {
         ? undefined
         : externalMailAccounts.isSuccess ? externalMailAccounts.data?.items ?? null : null
   React.useEffect(() => {
-    if (!deepLinkMailboxId || !deepLinkMessageId || !mailboxList.isSuccess) return
+    if (!canReadMail || !deepLinkMailboxId || !deepLinkMessageId || !mailboxList.isSuccess) return
     const target = mailboxList.data?.items.find((item) => item.id === deepLinkMailboxId)
     const status = mailDeepLinkStatus(
       deepLinkMailboxId, deepLinkMessageId, deepLinkExternalAccountId, linkAccounts
@@ -2078,6 +2051,7 @@ export function MailPage() {
     next.delete("messageId")
     setURLParams(next, { replace: true })
   }, [
+    canReadMail,
     deepLinkExternalAccountId,
     deepLinkMailboxId,
     deepLinkMessageId,
@@ -2120,8 +2094,17 @@ export function MailPage() {
     }
   }, [])
 
+  const notificationReader = React.useRef<string | undefined>(undefined)
+  React.useLayoutEffect(() => {
+    notificationReader.current = canReadMail ? user?.id : undefined
+    return () => {
+      notificationReader.current = undefined
+      mailNotifyStateRef.current = {}
+    }
+  }, [canReadMail, user?.id])
   React.useEffect(() => {
-    if (!activeMailboxId || !notificationItems) return
+    if (!activeMailboxId || !notificationItems || !user?.id) return
+    const readerId = user.id
     const { state, arrivals: newMessages } = inboxArrivals(
       notificationItems,
       activeMailboxId,
@@ -2146,8 +2129,12 @@ export function MailPage() {
         : uiMessage("{0}", [`${firstSender}${first.snippet ? ` · ${first.snippet}` : ""}`])
     const openFirstMessage = () => {
       // 点击旧通知时可能已切到别的邮箱，甚至已经失去原邮箱的访问权。
-      const current = qc.getQueryData<ListResponse<Mailbox>>(["mailboxes", "mine"])
-      if (!current?.items.some((item) => item.id === activeMailboxId)) {
+      const current = qc.getQueryState<ListResponse<Mailbox>>(["mailboxes", "mine"])
+      if (
+        notificationReader.current !== readerId ||
+        current?.status !== "success" ||
+        !current.data?.items.some((item) => item.id === activeMailboxId && item.status === "active")
+      ) {
         toast({
           title: uiText("无法打开邮件"),
           description: uiText("邮件链接无效或当前账号无权访问"),
@@ -2189,7 +2176,7 @@ export function MailPage() {
         notification.close()
       }
     }
-  }, [activeMailboxId, notificationItems, qc, resetMessageSearch])
+  }, [activeMailboxId, notificationItems, qc, resetMessageSearch, user?.id])
 
   React.useEffect(() => {
     let source: EventSource | null = null
@@ -2263,6 +2250,7 @@ export function MailPage() {
     const controller = new AbortController()
     const { signal } = controller
     let inFlight = false
+    let indicatorTimer: number | undefined
     const probeFirstPage = async () => {
       // 后台标签页不轮询：没人看得见列表变化，白白每 30~60 秒打一次 API
       // （常驻标签页一天就是上千次请求）。切回前台时下面会立刻补一次。
@@ -2274,7 +2262,10 @@ export function MailPage() {
           loadPage,
           signal,
           pageIndex: messagePageIndex,
+          parallel: localListEnabled || externalMessagesStoredLocally,
           onStart: () => {
+            // 上一次探测的计时器不能清除本次探测的刷新状态。
+            window.clearTimeout(indicatorTimer)
             inFlight = true
             setListAutoRefreshing(true)
           },
@@ -2291,8 +2282,9 @@ export function MailPage() {
         }
       } finally {
         if (inFlight && !signal.aborted) {
-          window.setTimeout(() => {
-            if (!signal.aborted) setListAutoRefreshing(false)
+          indicatorTimer = window.setTimeout(() => {
+            indicatorTimer = undefined
+            setListAutoRefreshing(false)
           }, 600)
         }
         inFlight = false
@@ -2306,15 +2298,16 @@ export function MailPage() {
     return () => {
       controller.abort()
       window.clearInterval(timer)
+      window.clearTimeout(indicatorTimer)
       document.removeEventListener("visibilitychange", onVisibilityChange)
       setListAutoRefreshing(false)
     }
-  }, [mailRefreshInterval, messagePageIndex, qc, refreshList])
+  }, [externalMessagesStoredLocally, localListEnabled, mailRefreshInterval, messagePageIndex, qc, refreshList])
 
   // 刷新失败时查询仍可能带有缓存正文（例如共享权限刚被收回）。
   // 两种布局只展示当次错误，避免旧正文和操作按钮与错误页同时出现。
-  const selected = detail.isError ? undefined : detail.data
-  const detailFailure = detail.isError ? (
+  const selected = readableMailData(readerEnabled, detail)
+  const detailFailure = readerEnabled && detail.isError ? (
     <MessageDetailError
       error={detail.error}
       retrying={detail.isFetching}
@@ -2322,15 +2315,12 @@ export function MailPage() {
     />
   ) : null
   const messageList = mailView === "external" ? externalMessages : messages
-  const messagePages = sharedSelectionReady ? messageList.data?.pages || [] : []
+  const messagePages = readableMailData(!!refreshList, messageList)?.pages || []
   const pagePosition = mailPagePosition(messagePages, messagePageIndex)
   const currentMessagePage = messagePages[pagePosition.index]
   // 搜索失败时隐藏旧结果。仅下一页失败时当前页仍然有效，保留列表和勾选项供重试。
   const messageListError = messageList.isError && !messageList.isFetchNextPageError
-  const allMessages = React.useMemo(
-    () => (messageListError ? [] : currentMessagePage?.items || []),
-    [messageListError, currentMessagePage?.items]
-  )
+  const allMessages = React.useMemo(() => currentMessagePage?.items || [], [currentMessagePage?.items])
   // 详情通常没有 threadCount。只有当前有效页里同一邮箱、同一会话的行
   // 明确为单封时才跳过查询。深链、跨页跳转和旧版响应仍按需取会话。
   const threadEnabled =
@@ -2583,7 +2573,7 @@ export function MailPage() {
     mailView,
     mailView === "external" ? externalFolder : folder,
     allMessages.length,
-    debouncedQuery.trim() !== "",
+    debouncedQuery !== "",
     mailFilter !== "all"
   )
   const pageActionsReady = mailPageActionsReady(
@@ -2597,11 +2587,11 @@ export function MailPage() {
     !activeMailboxId ||
     !pageActionsReady ||
     markAllRead.isPending ||
-    (mailView === "folder" && (!folder || query?.trim() !== "")) ||
+    (mailView === "folder" && (!folder || query !== "")) ||
     readAllFilterBlocked ||
     (mailView !== "folder" && unreadCount === 0)
   const markAllReadTitle =
-    mailView === "folder" && query?.trim() !== ""
+    mailView === "folder" && query !== ""
       ? uiText("清空搜索后才能全部已读")
       : readAllFilterBlocked
         ? uiText("清空筛选后才能全部已读")
@@ -2610,7 +2600,7 @@ export function MailPage() {
           : uiText("当前页标为已读")
   // 当前是否处于可清空的回收站/垃圾邮件视图；搜索或星标/附件筛选下不提供整箱清空。
   const clearableFolderTarget = (() => {
-    if (!canOrganizeCurrentView || query?.trim() !== "") return null
+    if (!canOrganizeCurrentView || query !== "") return null
     if (!pageActionsReady || mailFilter !== "all" || !messageTotalCount) return null
     if (mailView === "folder" && (isTrashFolder(folder) || isSpamFolder(folder))) {
       const currentFolderItem = (folders.data?.items || []).find((item) => item.name === folder)
@@ -2979,7 +2969,7 @@ export function MailPage() {
     message: MailMessage,
     signal: AbortSignal
   ): Promise<MailMessage | null> {
-    if (message.bodyText || message.bodyHtml) return message
+    if ((message.bodyText || message.bodyHtml) && usableComposeBody(message)) return message
     try {
       const current = await activeComposeDetail(qc, readerQueryKey, message)
       if (signal.aborted) return null
@@ -2987,7 +2977,7 @@ export function MailPage() {
       const loaded = message.externalAccountId
         ? await api.externalMessage(message.externalAccountId, message.id)
         : await api.message(message.id, { markRead: false, signal })
-      return matchesMailDetail(loaded, message) ? loaded : null
+      return matchesMailDetail(loaded, message) && usableComposeBody(loaded) ? loaded : null
     } catch {
       // 不能退化成列表行：它只有 snippet，引用出去就是半句话、附件也没有。
       // 返回 null 让调用方明确告诉用户「原文没取到」并停止打开编辑器。
@@ -3064,9 +3054,34 @@ export function MailPage() {
   function openReplyAll(message: MailMessage) {
     return openReply(message, true)
   }
+  // 列表摘要已知有附件时，下载模块和正文并行加载。以最终明细为准，
+  // 包括摘要没有标记的附件和声明有附件但缺明细的邮件。
+  function prepareComposeAttachments(row: MailMessage, intent: AbortSignal) {
+    const load = () => import("@/lib/mail-attachment-download")
+    const pending = row.hasAttachments || row.attachments?.length ? load() : undefined
+    // 正文失败或操作取消时可能不会消费预加载结果。
+    void pending?.catch(() => undefined)
+    return async (detail: MailMessage) => {
+      if (
+        !detail.hasAttachments &&
+        (detail.attachments == null || (Array.isArray(detail.attachments) && !detail.attachments.length))
+      ) {
+        return { files: [], missing: [], detailUnavailable: false }
+      }
+      const { attachmentFilesFromMessage } = await (pending ?? load())
+      return attachmentFilesFromMessage(
+        detail,
+        canDownloadAttachments,
+        fetch,
+        intent,
+        externalAccountItems.find((account) => account.id === detail.externalAccountId)
+      )
+    }
+  }
   async function openForward(message: MailMessage) {
     if (!canComposeMail) return
     const intent = beginComposeIntent()
+    const loadAttachments = prepareComposeAttachments(message, intent)
     try {
       const full = await withFullBody(message, intent)
       if (intent.aborted) return
@@ -3080,13 +3095,7 @@ export function MailPage() {
       const mailboxId = senderForMessage(full)
       // 转发必须带上原附件；只复制正文会让「转发发票」变成一封没有发票的信。
       // 个别附件下载失败时仍然打开编辑器并提示缺了哪些，而不是整封转发失败。
-      const { files, missing, detailUnavailable } = await attachmentFilesFromMessage(
-        full,
-        canDownloadAttachments,
-        fetch,
-        intent,
-        externalAccountItems.find((account) => account.id === full.externalAccountId)
-      )
+      const { files, missing, detailUnavailable } = await loadAttachments(full)
       if (intent.aborted) return
       openCompose(
         {
@@ -3108,42 +3117,41 @@ export function MailPage() {
   async function openDraft(message: MailMessage) {
     if (!canManageSelectedDrafts) return
     const intent = beginComposeIntent()
+    const loadAttachments = prepareComposeAttachments(message, intent)
     const mailboxId = message.mailboxId || activeMailboxId
     try {
       if (!mailboxId || !sendableMailboxes.some((item) => item.id === mailboxId)) {
         throw new Error(uiText("请先选择草稿所属邮箱。"))
       }
-      if (canScheduleSelectedMailbox) {
-        const scheduled = await draftHasSchedule(qc, mailboxId, message.id, api.scheduledSends)
-        if (intent.aborted) return
-        if (scheduled) {
-          toast({
-            title: uiText("这封草稿已在待发送队列中"),
-            description: uiText("请先取消定时发送，再继续编辑。"),
-          })
-          setSelectedMailboxId(mailboxId)
-          resetMessageSearch()
-          setScheduledStatusFilter("all")
-          setScheduledPageIndex(0)
-          openScheduled()
-          return
-        }
-      }
-      const detail = await api.message(message.id, { markRead: false, signal: intent })
+      const loaded = await loadDraftForEditing(
+        intent,
+        (signal) => api.message(message.id, { markRead: false, signal }),
+        canScheduleSelectedMailbox
+          ? () => draftHasSchedule(qc, mailboxId, message.id, api.scheduledSends)
+          : undefined
+      )
       if (intent.aborted) return
+      if (loaded.scheduled) {
+        toast({
+          title: uiText("这封草稿已在待发送队列中"),
+          description: uiText("请先取消定时发送，再继续编辑。"),
+        })
+        setSelectedMailboxId(mailboxId)
+        resetMessageSearch()
+        setScheduledStatusFilter("all")
+        setScheduledPageIndex(0)
+        openScheduled()
+        return
+      }
+      const { detail } = loaded
       if (!matchesDraft(detail, mailboxId, message.id)) {
         throw new Error(uiText("无法确认草稿版本，请重试。"))
       }
+      if (!usableComposeBody(detail)) throw new Error(uiText("草稿正文加载失败，请重试。"))
       const to = draftRecipientInput(detail.to)
       const cc = draftRecipientInput(detail.cc)
       const bcc = draftRecipientInput(detail.bcc)
-      const { files, missing, detailUnavailable } = await attachmentFilesFromMessage(
-        detail,
-        canDownloadAttachments,
-        fetch,
-        intent,
-        externalAccountItems.find((account) => account.id === detail.externalAccountId)
-      )
+      const { files, missing, detailUnavailable } = await loadAttachments(detail)
       if (intent.aborted) return
       openCompose(
         {
@@ -3159,6 +3167,7 @@ export function MailPage() {
           inReplyTo: detail.inReplyTo,
           references: detail.references,
           imapModseq: detail.imapModseq,
+          attachmentIds: draftAttachmentIds(detail),
           files,
           missingAttachments: missing,
           attachmentsDetailUnavailable: detailUnavailable,
@@ -4549,7 +4558,7 @@ export function MailPage() {
       icon={emptyMailIcon(
         mailView,
         mailView === "external" ? externalFolder : folder,
-        debouncedQuery.trim() !== ""
+        debouncedQuery !== ""
       )}
     />
   )
@@ -6515,5 +6524,5 @@ async function quoteMessage(
   if (message.bodyHtml && message.bodyHtml.trim()) {
     return quotedHtmlComposerValue(headers, message.bodyHtml, message.bodyText || "")
   }
-  return quotedComposerValue(headers, message.bodyText || message.snippet || "")
+  return quotedComposerValue(headers, message.bodyText || "")
 }

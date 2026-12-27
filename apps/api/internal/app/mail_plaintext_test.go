@@ -85,6 +85,40 @@ func TestMailParseImageOnlyLinkUsesAltText(t *testing.T) {
 	}
 }
 
+func TestMailParseHTMLOnlyKeepsNumberedSteps(t *testing.T) {
+	a := newTestApp(t)
+	const link = "https://example.test/settings"
+	const rich = "<p>Setup</p><ol>\n<li><p>Sign in</p></li>\n<li>\n<a href='" + link + "'>Open settings</a></li>\n</ol><p>Done</p>"
+	raw := "From: notes@example.test\r\nContent-Type: text/html; charset=utf-8\r\n\r\n" + rich
+	msg, _, err := a.parseMaildirMessage([]byte(raw), "reader@example.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const want = "Setup\n\n1. Sign in\n2. Open settings\n\nDone"
+	if msg.BodyText != want || msg.Snippet != "Setup 1. Sign in 2. Open settings Done" {
+		t.Fatalf("body=%q snippet=%q", msg.BodyText, msg.Snippet)
+	}
+	const legacy = "Setup\n\n•\nSign in\n\n•\nOpen settings\n\nDone"
+	for _, body := range []string{want, legacy} {
+		if got, expected := emailPlainBody(body, msg.BodyHTML, msg.Snippet), strings.Replace(body, "Open settings", "Open settings ("+link+")", 1); got != expected {
+			t.Errorf("body=%q notification=%q want=%q", body, got, expected)
+		}
+	}
+}
+
+func TestMailHTMLTextKeepsOrderedListCounters(t *testing.T) {
+	for _, tc := range []struct{ source, want string }{
+		{"<ol start='4'><li>A</li><li value='8'>B</li><li>C</li></ol>", "4. A\n8. B\n9. C"},
+		{"<ol reversed><li>A<ol><li>Nested</li></ol></li><li>B</li></ol>", "2. A\n1. Nested\n1. B"},
+		{"<ol reversed start='0'><li>A<ul><li>Detail</li></ul></li><li>B</li></ol>", "0. A\n• Detail\n-1. B"},
+		{"<ol start='invalid'><li>A</li><li value='4294967296'>B</li></ol>", "1. A\n2. B"},
+	} {
+		if got := htmlToPlainText(tc.source); got != tc.want {
+			t.Errorf("html=%q text=%q want=%q", tc.source, got, tc.want)
+		}
+	}
+}
+
 func TestEmailPlainBodyRestoresLinksAcrossAnchorVariants(t *testing.T) {
 	const text = "Hello\n\nOpen report"
 	const href = "https://example.test/annual"

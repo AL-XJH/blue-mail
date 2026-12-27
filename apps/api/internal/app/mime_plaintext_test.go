@@ -35,6 +35,25 @@ func TestPlainMailHTMLImportAndMIMERoundTrip(t *testing.T) {
 	}
 }
 
+func TestPlainMailHTMLReadingDirection(t *testing.T) {
+	policy := NewHTMLPolicy()
+	for _, tc := range []struct{ text, dir string }{
+		{"(2026) مرحباً!\nBlue Mail", "rtl"},
+		{"23:45 – שלום!", "rtl"},
+		{"邮件回执\nمرحبا", "ltr"},
+		{"123-456", "ltr"},
+	} {
+		body := plainMailHTML(tc.text)
+		if !strings.Contains(body, "unicode-bidi:plaintext") || !strings.Contains(body, "text-align:start") {
+			t.Errorf("missing per-line direction or alignment in %q", body)
+		}
+		clean := policy.Sanitize(body)
+		if !strings.Contains(clean, `dir="`+tc.dir+`"`) || mailHTMLText(clean, false) != tc.text {
+			t.Errorf("want %s and unchanged text for %q, got %q", tc.dir, tc.text, clean)
+		}
+	}
+}
+
 func TestPlainMailHTMLComposePaths(t *testing.T) {
 	a := newTestApp(t)
 	user, mb := defaultAdminUserAndMailbox(t, a)
@@ -67,5 +86,33 @@ func TestPlainMailHTMLComposePaths(t *testing.T) {
 	var scheduled scheduledSendPayload
 	if err := json.Unmarshal([]byte(raw), &scheduled); err != nil || scheduled.HTML != sent.BodyHTML || scheduled.Text != text {
 		t.Fatalf("scheduled html=%q err=%v", scheduled.HTML, err)
+	}
+}
+
+func TestPlainMailHTMLTypography(t *testing.T) {
+	policy := NewHTMLPolicy()
+	for _, tc := range []struct {
+		name, text string
+		columns    bool
+	}{
+		{"prose", "A message with  two spaces.\nAnother line.", false},
+		{"indentation", "  Hello  \r\n  World  ", false},
+		{"one tab", "Name\tAmount\n\nPlan\tDetails", false},
+		{"different positions", "One  sentence\nAnother  sentence", false},
+		{"tabular", "Name\tAmount\r\nPlan\t100", true},
+		{"aligned", "Report\n\nItem      Count\nWiFi      42\nSIM        7", true},
+		{"right aligned", "Item      Count      Total\nWiFi         14       3.40\nSIM           2      12.10", true},
+		{"aligned after accent", "Café   44\rTea    52", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := plainMailHTML(tc.text)
+			clean := policy.Sanitize(body)
+			if strings.Contains(clean, "monospace") != tc.columns || strings.Contains(clean, "72ch") == tc.columns || !strings.Contains(clean, "rem") {
+				t.Errorf("unexpected typography after sanitization: %s", clean)
+			}
+			if strings.Contains(clean, "color:") || strings.Contains(clean, "background") || strings.Count(body, "<p ") != 1 {
+				t.Errorf("unexpected colors or markup: %s", body)
+			}
+		})
 	}
 }

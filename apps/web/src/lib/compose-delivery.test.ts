@@ -8,6 +8,7 @@ import {
   deliverAfterDraftSaves,
   guardComposeDelivery,
   verifyDraftDelivery,
+  verifyScheduledDraft,
 } from "./compose-delivery"
 
 const ready = {
@@ -181,4 +182,46 @@ test("delivery stops on an incomplete schedule response or permission change dur
     ComposeDeliveryInterrupted
   )
   await verify(() => assert.fail("immediate send without schedule access must not query schedules"))
+})
+
+const scheduledDraft = { id: "d", mailboxId: "box", folder: "Drafts", imapModseq: 4 }
+const linked = { draftId: "d", mailboxId: "box" }
+
+test("scheduling checks the linked draft version even without a pending autosave", async () => {
+  const revision = new DraftRevision(3)
+  await assert.rejects(verifyScheduledDraft(() => ready, linked, revision, async (id, options) => {
+    assert.equal(id, "d")
+    assert.deepEqual(options, { markRead: false })
+    return scheduledDraft
+  }), /其他窗口/)
+  assert.equal(revision.conflicted, true)
+  assert.equal(revision.planSave(), null)
+  await verifyScheduledDraft(() => ready, {}, revision, async () => assert.fail())
+})
+
+test("an uncertain schedule retry checks the original version without unlocking cleanup", async () => {
+  const revision = new DraftRevision(4)
+  revision.protectSchedule()
+  await verifyScheduledDraft(() => ready, linked, revision, async () => scheduledDraft)
+  revision.protectSchedule()
+  await verifyScheduledDraft(() => ready, linked, revision, async () => scheduledDraft)
+  await assert.rejects(verifyScheduledDraft(() => ready, linked, revision, async () => ({
+    ...scheduledDraft, imapModseq: 5,
+  })), /其他窗口/)
+  assert.equal(revision.confirmedVersion, undefined)
+  assert.equal(revision.requiresCopy, true)
+  assert.equal(revision.planSave(5), null)
+})
+
+test("invalid or late schedule checks do not adopt a foreign version", async () => {
+  const revision = new DraftRevision(4)
+  for (const result of [undefined, { ...scheduledDraft, id: "other" }, { ...scheduledDraft, folder: "Trash" }]) {
+    await assert.rejects(verifyScheduledDraft(() => ready, linked, revision, async () => result), /无法确认/)
+  }
+  const state = { ...ready }
+  await assert.rejects(verifyScheduledDraft(() => state, linked, revision, async () => {
+    state.canSchedule = false
+    return { ...scheduledDraft, imapModseq: 5 }
+  }), /权限/)
+  assert.equal(revision.confirmedVersion, 4)
 })

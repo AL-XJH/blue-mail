@@ -1,5 +1,5 @@
 import { uiText } from "@/lib/language"
-import { isPlausibleRecipient, mailboxAddressKey, storedRecipientInput } from "./compose-recipients"
+import { isPlausibleRecipient, mailboxAddressKey, storedRecipientInput } from "./compose-address"
 
 import type { AllowedSender, Attachment, MailMessage } from "@/lib/api-types"
 import type { Language } from "@/lib/language"
@@ -67,32 +67,58 @@ export function matchesMailAttachment(message: AttachmentSource, attachment: Att
   )
 }
 
+// 下载地址只含 ID，不含文件名。重复 ID 的两项无法区分，不能用同一份内容
+// 冒充两个不同的附件。其他邮件的错误条目不影响本信的有效附件。
+export function duplicateAttachmentIds(message: AttachmentSource, attachments: readonly Attachment[]) {
+  const seen = new Set<string>()
+  const duplicates = new Set<string>()
+  for (const item of attachments) {
+    if (item?.messageId !== message.id || typeof item.id !== "string") continue
+    if (seen.has(item.id)) duplicates.add(item.id)
+    seen.add(item.id)
+  }
+  return duplicates
+}
+
 // 只筛选邮件自身的附件。异常项单独计数，不能因搜索而隐藏告警或参与命中数。
-export function filterMailAttachments(
-  message: AttachmentSource,
-  attachments: readonly Attachment[],
-  query: string
-) {
-  if (!Array.isArray(attachments)) return { matches: [], invalidCount: 1, total: 0 }
-  const terms = query.normalize("NFKC").toLowerCase().trim().split(/\s+/).filter(Boolean)
-  const matches: Attachment[] = []
+export function indexMailAttachments(message: AttachmentSource, attachments: readonly Attachment[]) {
+  const files: Attachment[] = []
+  if (!Array.isArray(attachments)) return { files, invalidCount: 1, match: () => files }
+  const duplicates = duplicateAttachmentIds(message, attachments)
   let invalidCount = 0
   for (const attachment of attachments) {
     if (
       !matchesMailAttachment(message, attachment) ||
+      duplicates.has(attachment.id) ||
       typeof attachment.filename !== "string" ||
+      !attachment.filename.trim() ||
+      !Number.isSafeInteger(attachment.sizeBytes) ||
+      attachment.sizeBytes < 0 ||
       typeof attachment.contentType !== "string"
     ) {
       invalidCount += 1
       continue
     }
-    if (terms.length) {
-      const name = attachment.filename.normalize("NFKC").toLowerCase()
-      if (!terms.every((term) => name.includes(term))) continue
-    }
-    matches.push(attachment)
+    files.push(attachment)
   }
-  return { matches, invalidCount, total: attachments.length - invalidCount }
+  // 列表随邮件和附件快照重建。输入首个关键词时才规范化文件名，之后只查已验证的文件。
+  let names: string[] | undefined
+  function match(query: string) {
+    const terms = query.normalize("NFKC").toLowerCase().trim().split(/\s+/).filter(Boolean)
+    if (!terms.length) return files
+    const index = (names ??= files.map((file) => file.filename.normalize("NFKC").toLowerCase()))
+    return files.filter((_, i) => terms.every((term) => index[i].includes(term)))
+  }
+  return { files, invalidCount, match }
+}
+
+export function filterMailAttachments(
+  message: AttachmentSource,
+  attachments: readonly Attachment[],
+  query: string
+) {
+  const { files, invalidCount, match } = indexMailAttachments(message, attachments)
+  return { matches: match(query), invalidCount, total: files.length }
 }
 
 export function attachmentHref(message: AttachmentSource, attachmentId: string) {
@@ -128,9 +154,11 @@ export function inlineImageSources(
   // cid:constructor 改写成 "function Object() { [native code] }" 之类的垃圾 src。
   const sources: Record<string, string> = Object.create(null)
   if (!Array.isArray(message.attachments)) return sources
+  const duplicates = duplicateAttachmentIds(message, message.attachments)
   for (const attachment of message.attachments) {
     if (
       !matchesMailAttachment(message, attachment) ||
+      duplicates.has(attachment.id) ||
       typeof attachment.contentId !== "string" ||
       typeof attachment.contentType !== "string"
     ) continue

@@ -2,6 +2,12 @@ import type { SendPayload } from "./api-types"
 
 type EncodedAttachment = SendPayload["attachments"][number]
 
+// 另存或 404 重建后，副本没有可保留的原件。仍需上传能读取的文件，
+// 但写入副本不能解除原信的缺件提示。后续补存也按当前目标 ID 判断。
+export function draftAttachmentTarget(originalId: string | undefined, submittedId: string) {
+  return originalId && originalId === submittedId ? originalId : undefined
+}
+
 // 更新草稿时 attachments 整组替换，省略才会保留服务器上的原件。
 // 未能下载全部原件时，不能因为用户另加一个文件就覆盖整组附件。
 export async function prepareDraftAttachments(

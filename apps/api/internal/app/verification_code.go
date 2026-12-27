@@ -3,7 +3,6 @@ package app
 import (
 	"regexp"
 	"strings"
-	"unicode"
 	"unicode/utf8"
 )
 
@@ -187,18 +186,10 @@ func extractVerificationCode(subject, text string) string {
 	if !strings.ContainsAny(text, digits) && !strings.ContainsAny(subject, digits) {
 		return ""
 	}
-	// 分开遍历避免复制整段正文。只裁剪拼接后最外侧的空白，保留正文和主题之间的空行数。
-	text = strings.TrimLeftFunc(text, unicode.IsSpace)
-	subject = strings.TrimRightFunc(subject, unicode.IsSpace)
-	if text == "" {
-		subject = strings.TrimSpace(subject)
-	}
-	if subject == "" {
-		text = strings.TrimSpace(text)
-	}
-	keywordLine, index := -1, -1
 	for _, part := range []string{text, subject} {
-		for line := range strings.SplitSeq(part, "\n") {
+		// A body hint must not turn an unrelated numeric subject into a code.
+		keywordLine, index := -1, -1
+		for line := range strings.SplitSeq(strings.TrimSpace(part), "\n") {
 			index++
 			line = strings.TrimSuffix(line, "\r")
 			if !hasVerificationHint(line) {
@@ -207,31 +198,29 @@ func extractVerificationCode(subject, text string) string {
 				}
 				continue
 			}
-			if !strings.ContainsAny(line, digits) {
-				if verificationKeywordPattern.MatchString(line) {
-					keywordLine = index
+			hasDigits := strings.ContainsAny(line, digits)
+			if hasDigits {
+				for _, loc := range verificationInstructionPattern.FindAllStringSubmatchIndex(line, -1) {
+					// 链接路径里的数字（https://example.com/v/12345678）不是验证码。
+					if !gluedToURL(line, loc[2]) {
+						return line[loc[2]:loc[3]]
+					}
 				}
-				continue
-			}
-			for _, loc := range verificationInstructionPattern.FindAllStringSubmatchIndex(line, -1) {
-				// 链接路径里的数字（https://example.com/v/12345678）不是验证码。
-				if !gluedToURL(line, loc[2]) {
-					return line[loc[2]:loc[3]]
-				}
-			}
-			for _, loc := range verificationCodeFirstPattern.FindAllStringSubmatchIndex(line, -1) {
-				if !gluedToURL(line, loc[2]) {
-					return line[loc[2]:loc[3]]
+				for _, loc := range verificationCodeFirstPattern.FindAllStringSubmatchIndex(line, -1) {
+					if !gluedToURL(line, loc[2]) {
+						return line[loc[2]:loc[3]]
+					}
 				}
 			}
 			for _, loc := range verificationKeywordPattern.FindAllStringIndex(line, -1) {
-				keywordLine = index
 				if strings.HasSuffix(line[:loc[1]], "コード") && japanesePromoCodeSuffix.MatchString(line[:loc[1]]) {
 					continue
 				}
-				rest := line[loc[1]:]
-				if code := codeInWindow(rest); code != "" {
-					return code
+				keywordLine = index
+				if hasDigits {
+					if code := codeInWindow(line[loc[1]:]); code != "" {
+						return code
+					}
 				}
 			}
 			if code := standaloneAfterKeyword(keywordLine, index, line); code != "" {

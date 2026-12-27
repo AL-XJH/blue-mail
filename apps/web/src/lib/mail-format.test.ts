@@ -7,6 +7,7 @@ import {
   distinctReplyTo,
   extractAddress,
   filterMailAttachments,
+  indexMailAttachments,
   inlineImageSources,
   mailLabelMembership,
   readerAddressInput,
@@ -34,6 +35,26 @@ test("attachment filters match literal filename terms in any order and retain de
   })
   assert.deepEqual(filterMailAttachments(msg, files, "   ").matches, files)
   assert.deepEqual(filterMailAttachments(msg, files, ".*").matches, [])
+})
+
+test("repeated filename searches only index verified files in this message snapshot", () => {
+  const msg = { id: "mail" }
+  const file = {
+    filename: "邮件 Ａ.PDF",
+    messageId: msg.id,
+    id: "a",
+    contentType: "application/pdf",
+    sizeBytes: 8,
+    createdAt: "",
+  }
+  const valid = { ...file, id: "b" }
+  const other = { ...file, messageId: "other", id: "c" }
+  const index = indexMailAttachments(msg, [file, valid, other, { ...file, filename: "other" }])
+  assert.equal(index.invalidCount, 3)
+  assert.deepEqual(index.match("a.pdf 邮件"), [valid])
+  assert.deepEqual(index.match("other"), [])
+  assert.deepEqual(index.match(""), [valid])
+  assert.deepEqual(indexMailAttachments({ id: "other" }, [file, valid, other]).match("pdf"), [other])
 })
 
 test("attachment filters keep metadata warnings visible even without a match", () => {

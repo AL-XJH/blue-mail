@@ -19,6 +19,7 @@ import { toast } from "@/hooks/use-toast"
 import { uiText, useLanguage as useUiLanguage } from "@/lib/language"
 import { cn } from "@/lib/utils"
 import {
+  filterReviewedRecipients,
   recipientKey,
   reviewRecipients,
   type RecipientRange,
@@ -67,6 +68,7 @@ export function RecipientReview({
   duplicates,
   onLocate,
   onMove,
+  onRemove,
 }: {
   to: string
   cc: string
@@ -76,10 +78,25 @@ export function RecipientReview({
   duplicates: number
   onLocate: (range: RecipientRange) => void
   onMove: (item: ReviewedRecipient, target: RecipientRange["name"]) => void
+  onRemove: (item: ReviewedRecipient) => void
 }) {
   const [open, setOpen] = React.useState(false)
   const [moving, setMoving] = React.useState<ReviewedRecipient>()
   const [limit, setLimit] = React.useState(50)
+  const [query, setQuery] = React.useState("")
+  const [duplicatesOnly, setDuplicatesOnly] = React.useState(false)
+  const searchRef = React.useRef<HTMLInputElement>(null)
+  const resultsRef = React.useRef<HTMLDivElement>(null)
+  // 筛选时回到顶部，保留仍可见的行和按钮。展开更多时保持滚动位置。
+  React.useLayoutEffect(() => {
+    if (resultsRef.current) resultsRef.current.scrollTop = 0
+  }, [query, duplicatesOnly])
+  function updateFilter(text: string, repeated: boolean) {
+    setQuery(text)
+    setDuplicatesOnly(repeated)
+    setMoving(undefined)
+    setLimit(50)
+  }
   // 未展开时不重扫地址。展开后优先显示需核对的项，原输入和实际投递顺序不变。
   const items = React.useMemo(() => {
     if (!open) return []
@@ -88,6 +105,10 @@ export function RecipientReview({
       (a, b) => Number(a.valid) - Number(b.valid) || Number(b.duplicate) - Number(a.duplicate)
     )
   }, [open, to, cc, bcc])
+  const visible = React.useMemo(
+    () => filterReviewedRecipients(items, query, duplicatesOnly),
+    [items, query, duplicatesOnly]
+  )
   const copies = React.useMemo(() => {
     if (!moving || !duplicates) return 0
     const key = recipientKey(moving.address)
@@ -103,8 +124,7 @@ export function RecipientReview({
         aria-expanded={open}
         onClick={() => {
           setOpen(!open)
-          setMoving(undefined)
-          setLimit(50)
+          updateFilter("", false)
         }}
       >
         <ChevronDown className={cn("size-3.5", open && "rotate-180")} />
@@ -114,76 +134,77 @@ export function RecipientReview({
           <span className="text-destructive">{uiText("{0} 项格式不完整", [invalid])}</span>
         )}
       </Button>
-      {open && (
-        <div className="max-h-44 overflow-y-auto py-1">
+      {open && (items.length >= 6 || duplicates > 0 || query || duplicatesOnly) && (
+        <div className="flex flex-wrap items-center gap-1 py-1">
+          <Input
+            ref={searchRef}
+            className="h-8 min-w-0 flex-1 basis-36"
+            role="searchbox"
+            aria-label={uiText("筛选收件人姓名或邮箱")}
+            placeholder={uiText("筛选姓名或邮箱")}
+            autoComplete="off"
+            spellCheck={false}
+            maxLength={256}
+            data-recipient-filter={query || duplicatesOnly ? "active" : "idle"}
+            value={query}
+            onChange={(event) => updateFilter(event.target.value, duplicatesOnly)}
+            onKeyDown={(event) => {
+              if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return
+              if (event.key === "Enter") event.preventDefault()
+              if (event.key === "Escape" && (query || duplicatesOnly)) {
+                event.preventDefault()
+                event.stopPropagation()
+                updateFilter("", false)
+              }
+            }}
+          />
+          {(duplicates > 0 || duplicatesOnly) && (
+            <Button
+              type="button"
+              size="sm"
+              className="h-8 px-2"
+              variant={duplicatesOnly ? "secondary" : "outline"}
+              aria-pressed={duplicatesOnly}
+              onClick={() => updateFilter(query, !duplicatesOnly)}
+            >
+              {uiText("只看重复")}
+            </Button>
+          )}
+          <span role="status" className="px-1 tabular-nums text-muted-foreground">
+            {visible.length ? uiText("{0} / {1} 项", [visible.length, items.length]) : uiText("无匹配")}
+          </span>
+          {(query || duplicatesOnly) && (
+            <Button type="button" size="sm" variant="ghost" className="h-8 px-2" onClick={() => {
+              updateFilter("", false)
+              searchRef.current?.focus()
+            }}>
+              {uiText("清除筛选")}
+            </Button>
+          )}
+        </div>
+      )}
+      {open && visible.length > 0 && (
+        <div ref={resultsRef} className="max-h-44 overflow-y-auto py-1">
           <p className="mb-1 px-1 text-muted-foreground">
             {uiText(invalid ? "点击地址可定位并编辑，修正格式后可移动地址" : "点击地址可定位并编辑")}
           </p>
-          {items.slice(0, limit).map((item) => {
-            const { address, range, valid, duplicate } = item
-            return (
-              <div key={range.name + range.start}>
-                <div className="flex items-center gap-1">
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="sm"
-                    className="h-auto min-h-8 min-w-0 flex-1 justify-start gap-2 px-1 text-left text-xs font-normal"
-                    onClick={() => {
-                      setOpen(false)
-                      setMoving(undefined)
-                      onLocate(range)
-                    }}
-                  >
-                    <span className="shrink-0 text-muted-foreground">{uiText(recipientLabels[range.name])}</span>
-                    <bdi className="min-w-0 flex-1 break-all whitespace-normal">{address}</bdi>
-                    {!valid && <span className="shrink-0 text-destructive">{uiText("格式不完整")}</span>}
-                    {duplicate && <span className="shrink-0 text-muted-foreground">{uiText("重复")}</span>}
-                  </Button>
-                  {!invalid && (
-                    <Button
-                      type="button"
-                      variant="link"
-                      size="sm"
-                      className="h-8 shrink-0 px-2"
-                      aria-expanded={moving === item}
-                      aria-label={uiText("移动{0}中的 {1}", [uiText(recipientLabels[range.name]), address])}
-                      onClick={() => setMoving(moving === item ? undefined : item)}
-                    >
-                      {uiText(moving === item ? "取消" : "移动")}
-                    </Button>
-                  )}
-                </div>
-                {moving === item && (
-                  <div className="rounded-lg bg-muted/60 px-2 py-1">
-                    {copies > 1 && <p>{uiText("同一邮箱的 {0} 项会合并为选中的地址。", [copies])}</p>}
-                    {range.name === "bcc" && (
-                      <p>{uiText("移出密送后，普通群发时其他收件人可见此地址。")}</p>
-                    )}
-                    {(["to", "cc", "bcc"] as const).map((target) => target !== range.name && (
-                      <Button
-                        key={target}
-                        type="button"
-                        variant="ghost"
-                        size="sm"
-                        className="h-8 px-2 text-brand"
-                        onClick={() => {
-                          setMoving(undefined)
-                          setOpen(false)
-                          onMove(item, target)
-                        }}
-                      >
-                        {uiText("移至{0}", [uiText(recipientLabels[target])])}
-                      </Button>
-                    ))}
-                  </div>
-                )}
-              </div>
-            )
-          })}
-          {items.length > limit && (
+          {visible.slice(0, limit).map((item) => (
+            <RecipientReviewRow
+              key={item.range.name + item.range.start}
+              item={item}
+              moving={moving === item}
+              copies={moving === item ? copies : 0}
+              canMove={!invalid}
+              setMoving={setMoving}
+              setOpen={setOpen}
+              onLocate={onLocate}
+              onMove={onMove}
+              onRemove={onRemove}
+            />
+          ))}
+          {visible.length > limit && (
             <Button type="button" variant="link" size="sm" onClick={() => setLimit(limit + 50)}>
-              {uiText("显示更多（剩余 {0} 项）", [items.length - limit])}
+              {uiText("显示更多（剩余 {0} 项）", [visible.length - limit])}
             </Button>
           )}
         </div>
@@ -191,6 +212,100 @@ export function RecipientReview({
     </div>
   )
 }
+
+const RecipientReviewRow = React.memo(function RecipientReviewRow({
+  item,
+  moving,
+  copies,
+  canMove,
+  setMoving,
+  setOpen,
+  onLocate,
+  onMove,
+  onRemove,
+}: Pick<React.ComponentProps<typeof RecipientReview>, "onLocate" | "onMove" | "onRemove"> & {
+  item: ReviewedRecipient
+  moving: boolean
+  copies: number
+  canMove: boolean
+  setMoving: (item?: ReviewedRecipient) => void
+  setOpen: (open: boolean) => void
+}) {
+  useUiLanguage()
+  const { address, range, valid, duplicate } = item
+  return (
+    <div>
+      <div className="flex items-center gap-1">
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          className="h-auto min-h-8 min-w-0 flex-1 justify-start gap-2 px-1 text-left text-xs font-normal"
+          onClick={() => {
+            setOpen(false)
+            setMoving(undefined)
+            onLocate(range)
+          }}
+        >
+          <span className="shrink-0 text-muted-foreground">{uiText(recipientLabels[range.name])}</span>
+          <bdi className="min-w-0 flex-1 break-all whitespace-normal">{address}</bdi>
+          {!valid && <span className="shrink-0 text-destructive">{uiText("格式不完整")}</span>}
+          {duplicate && <span className="shrink-0 text-muted-foreground">{uiText("重复")}</span>}
+        </Button>
+        {canMove && (
+          <Button
+            type="button"
+            variant="link"
+            size="sm"
+            className="h-8 shrink-0 px-2"
+            aria-expanded={moving}
+            aria-label={uiText("移动{0}中的 {1}", [uiText(recipientLabels[range.name]), address])}
+            onClick={() => setMoving(moving ? undefined : item)}
+          >
+            {uiText(moving ? "取消" : "移动")}
+          </Button>
+        )}
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          className="h-8 shrink-0 px-2 text-muted-foreground hover:text-destructive"
+          aria-label={uiText("从{0}移除 {1}", [uiText(recipientLabels[range.name]), address])}
+          onClick={() => {
+            setMoving(undefined)
+            onRemove(item)
+          }}
+        >
+          {uiText("移除")}
+        </Button>
+      </div>
+      {moving && (
+        <div className="rounded-lg bg-muted/60 px-2 py-1">
+          {copies > 1 && <p>{uiText("同一邮箱的 {0} 项会合并为选中的地址。", [copies])}</p>}
+          {range.name === "bcc" && (
+            <p>{uiText("移出密送后，普通群发时其他收件人可见此地址。")}</p>
+          )}
+          {(["to", "cc", "bcc"] as const).map((target) => target !== range.name && (
+            <Button
+              key={target}
+              type="button"
+              variant="ghost"
+              size="sm"
+              className="h-8 px-2 text-brand"
+              onClick={() => {
+                setMoving(undefined)
+                setOpen(false)
+                onMove(item, target)
+              }}
+            >
+              {uiText("移至{0}", [uiText(recipientLabels[target])])}
+            </Button>
+          ))}
+        </div>
+      )}
+    </div>
+  )
+})
 
 export function ScheduleSendDialog({
   open,
@@ -475,5 +590,43 @@ export function InsertContentDialog({
         </form>
       </DialogContent>
     </Dialog>
+  )
+}
+
+export function ToolbarButton({
+  label,
+  children,
+  active,
+  onClick,
+  disabled,
+}: {
+  label: string
+  children: React.ReactNode
+  active?: boolean
+  onClick?: () => void
+  disabled?: boolean
+}) {
+  useUiLanguage()
+
+  return (
+    <Button
+      type="button"
+      variant="ghost"
+      size="icon"
+      className={cn(
+        "h-8 w-8 shrink-0 rounded-lg border transition-colors",
+        active
+          ? "border-brand/30 bg-brand-soft text-brand shadow-[var(--control-shadow)] hover:bg-brand-soft/80 hover:text-brand"
+          : "border-transparent hover:border-border hover:bg-accent hover:text-foreground hover:shadow-[var(--control-shadow)]"
+      )}
+      title={uiText(label)}
+      aria-label={uiText(label)}
+      aria-pressed={active || undefined}
+      onMouseDown={(event) => event.preventDefault()}
+      onClick={onClick}
+      disabled={disabled}
+    >
+      {children}
+    </Button>
   )
 }

@@ -36,6 +36,19 @@ export function shouldProbeInboxNotifications(
   )
 }
 
+// React Query 在刷新失败后仍保留旧数据。仅在关键词（第 6 项）变化时复用
+// 同一列表的成功快照，不能让搜索把已被拒绝的结果重新显示为成功。
+export function mailSearchPlaceholder<T>(
+  previous: T | undefined,
+  source: { queryKey: QueryKey; state: { status: string; isInvalidated: boolean } } | undefined,
+  target: QueryKey
+) {
+  if (!source || source.state.status !== "success" || source.state.isInvalidated) return
+  const key = source.queryKey
+  if (key[0] !== "messages" || key.length !== target.length) return
+  return key.every((part, index) => index === 5 || part === target[index]) ? previous : undefined
+}
+
 // 搜索防抖和占位数据期间，页面上的总数可能仍属于上一份查询。
 // 单独翻下一页失败不影响当前有效页。
 export function mailPageActionsReady(
@@ -109,12 +122,14 @@ export async function probeMailPages(
     loadPage,
     signal,
     pageIndex,
+    parallel = false,
     onStart,
   }: {
     queryKey: QueryKey
     loadPage: (cursor: string, signal: AbortSignal) => Promise<MessagePage>
     signal: AbortSignal
     pageIndex: number
+    parallel?: boolean
     onStart: () => void
   }
 ) {
@@ -130,44 +145,74 @@ export async function probeMailPages(
   }
   if (!current?.pages[0]) return
   onStart()
-  const next = await loadPage("", signal)
-  if (signal.aborted || client.getQueryState(queryKey) !== before) return
-  const first = replaceEqualDeep(current.pages[0], next)
   const cursor = current.pageParams[pageIndex]
   const previous = current.pages[pageIndex]
-  let visible = previous
-  let rebuild = current.pages.length > 1 && !samePageBoundaries(current.pages[0], first)
-  if (!rebuild && pageIndex > 0 && previous && typeof cursor === "string" && cursor) {
-    const response = await loadPage(cursor, signal)
-    if (signal.aborted || client.getQueryState(queryKey) !== before) return
-    visible = replaceEqualDeep(previous, response)
-    rebuild = !samePageBoundaries(previous, visible)
-  }
-  if (rebuild) {
-    // 首页已经拿到。沿新游标只补到可见页，整条链就绪后再一次性发布。
-    const pages = [first]
-    const pageParams = [""]
-    const last = clampPageIndex(pageIndex, current.pages.length)
-    const query = client.getQueryCache().find({ queryKey, exact: true })
-    for (let index = 1; index < current.pages.length; index++) {
-      // 另一个阅读器可能在补页期间订阅同一列表。此时保留整条链，
-      // 直接沿当前游标继续，避免从首页重新请求已补过的页。
-      if (index > last && (query?.getObserversCount() ?? 0) <= 1) break
-      const param = pages[index - 1].nextCursor
-      if (!param) break
-      // 可见页也已探测过时，只有新链仍指向相同游标才能复用这次响应。
-      const reuse = visible !== previous && index === pageIndex && param === cursor
-      const page = reuse ? visible : await loadPage(param, signal)
-      if (signal.aborted || client.getQueryState(queryKey) !== before) return
-      pages.push(page)
-      pageParams.push(param)
+  const visibleCursor = pageIndex > 0 && previous && typeof cursor === "string" ? cursor : ""
+  const stillCurrent = () => !signal.aborted && client.getQueryState(queryKey) === before
+  const speculative = parallel && visibleCursor ? new AbortController() : undefined
+  try {
+    const firstRequest = loadPage("", signal)
+    // Local pages can be read independently. If the head moves, use the second
+    // response only if the rebuilt chain reaches the same cursor.
+    const visibleRequest = speculative && visibleCursor
+      ? loadPage(visibleCursor, AbortSignal.any([signal, speculative.signal])).then(
+          (page) => ({ page, ok: true as const }),
+          (error: unknown) => ({ error, ok: false as const })
+        )
+      : undefined
+    const next = await firstRequest
+    if (!stillCurrent()) return
+    const first = replaceEqualDeep(current.pages[0], next)
+    let visible = previous
+    let rebuild = current.pages.length > 1 && !samePageBoundaries(current.pages[0], first)
+    if (!rebuild && visibleCursor) {
+      const response = visibleRequest
+        ? await visibleRequest
+        : { ok: true as const, page: await loadPage(visibleCursor, signal) }
+      if (!stillCurrent()) return
+      if (!response.ok) throw response.error
+      visible = replaceEqualDeep(previous, response.page)
+      rebuild = !samePageBoundaries(previous, visible)
     }
-    client.setQueryData(queryKey, { pages, pageParams })
-    return
+    if (rebuild) {
+      // 首页已经拿到。沿新游标只补到可见页，整条链就绪后再一次性发布。
+      const pages = [first]
+      const pageParams = [""]
+      const last = clampPageIndex(pageIndex, current.pages.length)
+      const query = client.getQueryCache().find({ queryKey, exact: true })
+      for (let index = 1; index < current.pages.length; index++) {
+        // 另一个阅读器可能在补页期间订阅同一列表。此时保留整条链，
+        // 直接沿当前游标继续，避免从首页重新请求已补过的页。
+        if (index > last && (query?.getObserversCount() ?? 0) <= 1) break
+        const param = pages[index - 1].nextCursor
+        if (!param) break
+        // 可见页也已探测过时，只有新链仍指向相同游标才能复用这次响应。
+        const sameCursor = index === pageIndex && param === visibleCursor
+        let page = sameCursor && visible !== previous ? visible : undefined
+        if (!page && sameCursor && visibleRequest) {
+          const result = await visibleRequest
+          if (!stillCurrent()) return
+          if (result.ok) page = result.page
+        }
+        page ??= await loadPage(param, signal)
+        if (!stillCurrent()) return
+        pages.push(page)
+        pageParams.push(param)
+      }
+      client.setQueryData(queryKey, { pages, pageParams })
+      return
+    }
+    if (first === current.pages[0] && visible === previous) return
+    const pages = current.pages.slice()
+    pages[0] = first
+    if (visible !== previous) pages[pageIndex] = visible
+    client.setQueryData(queryKey, { ...current, pages })
+  } catch (error) {
+    // Failed probes from a superseded cache snapshot must not trigger a retry
+    // against newer data or interrupt an in-progress page load.
+    if (stillCurrent()) throw error
+  } finally {
+    // A failed head or a changed cursor can leave the speculative read unused.
+    speculative?.abort()
   }
-  if (first === current.pages[0] && visible === previous) return
-  const pages = current.pages.slice()
-  pages[0] = first
-  if (visible !== previous) pages[pageIndex] = visible
-  client.setQueryData(queryKey, { ...current, pages })
 }

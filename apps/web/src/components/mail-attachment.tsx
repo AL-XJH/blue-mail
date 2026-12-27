@@ -22,7 +22,7 @@ import {
   previewImageMime,
 } from "@/lib/mail-attachment-download"
 import type { Attachment, MailMessage } from "@/lib/api-types"
-import { attachmentHref, filterMailAttachments } from "@/lib/mail-format"
+import { attachmentHref, indexMailAttachments } from "@/lib/mail-format"
 import { imagePreviewLayout } from "@/lib/mail-image-preview"
 import { formatBytes } from "@/lib/utils"
 import { copyToClipboard } from "@/lib/clipboard"
@@ -199,12 +199,22 @@ function ImageAttachmentPreview({
   )
 }
 
-function TextAttachmentPreview({ text }: { text: string }) {
+function TextAttachmentPreview({
+  text,
+  searchRef,
+}: {
+  text: string
+  searchRef: React.RefObject<HTMLInputElement | null>
+}) {
   const [wrap, setWrap] = React.useState(true)
+  const [caseSensitive, setCaseSensitive] = React.useState(false)
   const [query, setQuery] = React.useState("")
   const [index, setIndex] = React.useState(0)
   const active = React.useRef<HTMLElement>(null)
-  const matches = React.useMemo(() => textPreviewMatches(text, query), [text, query])
+  const matches = React.useMemo(
+    () => textPreviewMatches(text, query, caseSensitive),
+    [text, query, caseSensitive]
+  )
   const offset = matches[index]
   function advance(direction: number) {
     if (matches.length) setIndex((i) => (i + direction + matches.length) % matches.length)
@@ -241,9 +251,11 @@ function TextAttachmentPreview({ text }: { text: string }) {
       </div>
       <div className="flex shrink-0 flex-wrap items-center gap-1 border-b border-border/70 px-3 py-2">
         <Input
+          ref={searchRef}
           type="search"
           className="h-8 min-w-0 flex-1 basis-32"
           aria-label={uiText("在附件中查找")}
+          aria-keyshortcuts="Control+F Meta+F"
           placeholder={uiText("在附件中查找")}
           autoComplete="off"
           spellCheck={false}
@@ -254,11 +266,35 @@ function TextAttachmentPreview({ text }: { text: string }) {
             setIndex(0)
           }}
           onKeyDown={(event) => {
-            if (event.key !== "Enter" || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return
+            if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return
+            if (event.key === "Escape" && query) {
+              event.preventDefault()
+              event.stopPropagation()
+              setQuery("")
+              setIndex(0)
+              return
+            }
+            if (event.key !== "Enter") return
             event.preventDefault()
             advance(event.shiftKey ? -1 : 1)
           }}
         />
+        <Button
+          type="button"
+          size="sm"
+          className="h-8 px-2"
+          variant={caseSensitive ? "secondary" : "outline"}
+          aria-label={uiText("区分大小写")}
+          title={uiText("区分大小写")}
+          aria-pressed={caseSensitive}
+          onClick={() => {
+            setCaseSensitive((value) => !value)
+            setIndex(0)
+            searchRef.current?.focus()
+          }}
+        >
+          Aa
+        </Button>
         <span role="status" className="px-1 text-xs tabular-nums text-muted-foreground">
           {query && (matches.length ? uiText("{0} / {1}", [index + 1, matches.length]) : uiText("无匹配"))}
         </span>
@@ -343,9 +379,9 @@ export const MessageAttachments = React.memo(function MessageAttachments({
   const canFilter = allowed && attachments.length >= 4
   // 首次展示时所有合法附件已经挂载。筛选只切换可见性，清空输入时不必
   // 重新构造每一行的下载按钮和预览对话框。权限变化仍会传给所有行。
-  const { files, invalidCount, rows } = React.useMemo(() => {
+  const { files, invalidCount, match, rows } = React.useMemo(() => {
     const message = { id, externalAccountId }
-    const { matches: files, invalidCount } = filterMailAttachments(message, attachments, "")
+    const { files, invalidCount, match } = indexMailAttachments(message, attachments)
     const rows = files.map((attachment) => {
       const href = attachmentHref(message, attachment.id)
       return {
@@ -361,12 +397,9 @@ export const MessageAttachments = React.memo(function MessageAttachments({
         ),
       }
     })
-    return { files, invalidCount, rows }
+    return { files, invalidCount, match, rows }
   }, [id, externalAccountId, attachments, storedLocally, allowed])
-  const visible =
-    canFilter && query
-      ? new Set(filterMailAttachments({ id, externalAccountId }, files, query).matches)
-      : undefined
+  const visible = canFilter && query ? new Set(match(query)) : undefined
   const total = files.length
   const count = visible?.size ?? total
   function clearQuery() {
@@ -442,6 +475,7 @@ export const MailAttachment = React.memo(function MailAttachment({
 }) {
   const [language] = useLanguage()
   const [text, setText] = React.useState<string | null>(null)
+  const searchRef = React.useRef<HTMLInputElement>(null)
   const [open, setOpen] = React.useState(false)
   const [url, setUrl] = React.useState("")
   const [error, setError] = React.useState("")
@@ -557,6 +591,21 @@ export const MailAttachment = React.memo(function MailAttachment({
         aria-describedby={undefined}
         closeLabel={t("关闭")}
         className="flex h-[85dvh] w-[95vw] max-w-5xl flex-col"
+        onKeyDown={(event) => {
+          const input = searchRef.current
+          if (
+            !input || event.defaultPrevented || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229 ||
+            !(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey || event.key.toLowerCase() !== "f"
+          ) return
+          event.preventDefault()
+          event.stopPropagation()
+          input.focus()
+          input.select()
+        }}
+        onEscapeKeyDown={(event) => {
+          const input = searchRef.current
+          if (input?.value && event.target === input) event.preventDefault()
+        }}
       >
         <DialogHeader className="min-w-0 pr-6">
           <DialogTitle className="break-all">{filename}</DialogTitle>
@@ -575,7 +624,7 @@ export const MailAttachment = React.memo(function MailAttachment({
               </Button>
             </div>
           ) : isText && text !== null ? (
-            <TextAttachmentPreview text={text} />
+            <TextAttachmentPreview text={text} searchRef={searchRef} />
           ) : !url ? (
             <p role="status" className="p-6 text-sm text-muted-foreground">
               {t("正在加载附件…")}

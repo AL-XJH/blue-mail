@@ -3454,9 +3454,9 @@ func (a *App) handleScheduleSend(w http.ResponseWriter, r *http.Request) {
 	if strings.TrimSpace(compose.Subject) == "" {
 		compose.Subject = "(no subject)"
 	}
-	// Preflight the actual wire representation before creating a scheduled row.
+	// Measure the exact wire size before creating a scheduled row.
 	// Match sendMailWithSource's generated header lengths and normalization.
-	preview, err := BuildMIME(MIMEMessage{From: previewFrom, FromName: previewFromName,
+	wireSize, err := mimeWireSize(MIMEMessage{From: previewFrom, FromName: previewFromName,
 		To: compose.To, CC: compose.CC, BCC: compose.BCC, Subject: compose.Subject,
 		Text: compose.Text, HTML: compose.HTML, Attachments: compose.Attachments,
 		InReplyTo: compose.InReplyTo, References: compose.References,
@@ -3465,7 +3465,7 @@ func (a *App) handleScheduleSend(w http.ResponseWriter, r *http.Request) {
 		a.respondComposeInputError(w, fmt.Errorf("%w: %v", errInvalidMIME, err))
 		return
 	}
-	if err := validateOutboundMessageSize(*a.config(), int64(len(preview))); err != nil {
+	if err := validateOutboundMessageSize(*a.config(), wireSize); err != nil {
 		respondError(w, http.StatusRequestEntityTooLarge, err.Error())
 		return
 	}

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import { QueryClient, QueryObserver } from "@tanstack/react-query"
-import { draftHasSchedule, refreshDraftSchedules } from "./draft-schedule"
+import { draftHasSchedule, loadDraftForEditing, refreshDraftSchedules } from "./draft-schedule"
 
 const scheduled = {
   items: [
@@ -18,6 +18,12 @@ const scheduled = {
       updatedAt: "",
     },
   ],
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  const promise = new Promise<T>((settle) => { resolve = settle })
+  return { promise, resolve }
 }
 
 test("aggregate draft opens check the owning mailbox and refresh stale schedules", async () => {
@@ -107,4 +113,69 @@ test("a full active schedule window cannot prove that a draft is safe to edit", 
   )
   await assert.rejects(check([{ ...row, mailboxId: "other" }]), /无法确认/)
   client.clear()
+})
+
+test("draft detail loads during the schedule check, while editing waits for both", async () => {
+  const schedule = deferred<boolean>()
+  const detail = deferred<string>()
+  const intent = new AbortController()
+  let started = 0
+  let opened = false
+  const opening = loadDraftForEditing(
+    intent.signal,
+    () => {
+      started++
+      return detail.promise
+    },
+    () => schedule.promise
+  ).then((draft) => {
+    opened = true
+    return draft
+  })
+  assert.equal(started, 1)
+  detail.resolve("body")
+  await Promise.resolve()
+  assert.equal(opened, false)
+  schedule.resolve(false)
+  assert.deepEqual(await opening, { scheduled: false, detail: "body" })
+})
+
+test("a linked draft or failed schedule check aborts the pending detail", async () => {
+  for (const blocked of [true, false]) {
+    let detailSignal: AbortSignal | undefined
+    const result = loadDraftForEditing(
+      new AbortController().signal,
+      (signal) => {
+        detailSignal = signal
+        return new Promise((_, reject) => {
+          signal.addEventListener("abort", () => reject(signal.reason), { once: true })
+        })
+      },
+      async () => {
+        if (blocked) return true
+        throw new Error("schedule unavailable")
+      }
+    )
+    if (blocked) assert.deepEqual(await result, { scheduled: true })
+    else await assert.rejects(result, /schedule unavailable/)
+    assert.equal(detailSignal?.aborted, true)
+  }
+})
+
+test("a superseded draft aborts the body request and cannot open", async () => {
+  const intent = new AbortController()
+  const schedule = deferred<boolean>()
+  let detailSignal: AbortSignal | undefined
+  const opening = loadDraftForEditing(
+    intent.signal,
+    async (signal) => {
+      detailSignal = signal
+      return "body"
+    },
+    () => schedule.promise
+  )
+  intent.abort()
+  assert.equal(detailSignal?.aborted, true)
+  schedule.resolve(false)
+  await assert.rejects(opening, { name: "AbortError" })
 })

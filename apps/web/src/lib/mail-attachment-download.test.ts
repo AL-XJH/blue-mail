@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import { MAX_TOTAL_ATTACHMENT_BYTES } from "./mail-size"
-import { inlineImageSources } from "./mail-format"
+import { filterMailAttachments, inlineImageSources } from "./mail-format"
 import {
   attachmentFilesFromMessage,
   fetchMailAttachment,
@@ -47,6 +47,35 @@ const attachment = {
   createdAt: "",
 }
 const message = { id: "m", hasAttachments: true, attachments: [attachment] }
+
+test("duplicate part IDs cannot label the same download as two different files", async () => {
+  const photo = { ...attachment, contentType: "image/png", contentId: "photo", filename: "a.png" }
+  const second = { ...photo, filename: "b.png", contentId: "other" }
+  const valid = { ...photo, id: "c", filename: "c.png", contentId: "valid" }
+  const foreign = { ...valid, messageId: "elsewhere", filename: "d.png" }
+  const source = { ...message, attachments: [photo, valid, second, foreign] }
+  assert.deepEqual(filterMailAttachments(source, source.attachments, "b.png"), {
+    matches: [], total: 1, invalidCount: 3,
+  })
+  assert.deepEqual({ ...inlineImageSources(source) }, { valid: "/api/mail/attachments/c?inline=1" })
+  const requests: string[] = []
+  const result = await attachmentFilesFromMessage(source, true, async (url) => {
+    requests.push(String(url))
+    return new Response("abc", { headers })
+  })
+  assert.deepEqual(requests, ["/api/mail/attachments/c"])
+  assert.deepEqual(result.missing, ["a.png", "b.png", "d.png"])
+  assert.deepEqual(result.files.map((file) => file.name), ["c.png"])
+})
+
+test("invalid display sizes and blank filenames do not break valid reader rows", () => {
+  for (const change of [{ sizeBytes: -1 }, { sizeBytes: {} }, { filename: "  " }]) {
+    const bad = { ...attachment, id: "bad", ...change } as typeof attachment
+    assert.deepEqual(filterMailAttachments(message, [bad, attachment], ""), {
+      matches: [attachment], total: 1, invalidCount: 1,
+    })
+  }
+})
 
 test("preview and compose reject partial, empty-status, error and HTML fallback responses", async () => {
   for (const response of [

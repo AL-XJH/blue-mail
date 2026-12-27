@@ -615,11 +615,11 @@ function ThreadMessages({
   }, [onSelect])
   return React.useMemo(
     () => (
-      <div className="mb-5 rounded-lg border border-border/70 bg-muted/20 p-3">
-        <div className="mb-2 text-sm font-medium">
+      <div className="mb-6 min-w-0 rounded-xl border border-border/80 bg-muted/30 p-1.5">
+        <div className="mx-2 mb-1 border-b border-border/70 pt-1.5 pb-2 text-xs font-semibold text-muted-foreground">
           {uiText("同会话邮件 ({0})", [threadMessages.length])}
         </div>
-        <div className="space-y-1">
+        <div className="space-y-0.5">
           {threadMessages
             .filter((item) => item.id !== selectedId)
             .map((item) => (
@@ -628,10 +628,10 @@ function ThreadMessages({
                 variant="ghost"
                 key={item.id}
                 onClick={() => select.current(item.id, item)}
-                className="h-auto w-full justify-start truncate px-2 py-1 text-left text-sm font-normal"
+                className="h-auto min-h-9 w-full min-w-0 justify-between gap-3 px-2 py-1.5 text-left text-sm font-normal hover:bg-card hover:text-brand-strong hover:shadow-[var(--control-shadow)]"
               >
-                {item.subject || uiText("(无主题)")}{" "}
-                <span className="ml-1 text-muted-foreground">
+                <span className="min-w-0 truncate">{item.subject || uiText("(无主题)")}</span>
+                <span className="shrink-0 text-xs tabular-nums text-muted-foreground">
                   {formatDate(item.receivedAt, language)}
                 </span>
               </Button>
@@ -953,7 +953,7 @@ function ReaderAddress({
       type="button"
       variant="link"
       dir="ltr"
-      className={cn("inline h-auto p-0 text-left align-baseline text-xs font-normal text-brand", className)}
+      className={cn("inline h-auto rounded-sm p-0 text-left align-baseline text-xs font-normal text-brand-strong underline-offset-2", className)}
       title={label}
       aria-label={label}
       onClick={() => onComposeTo(to)}
@@ -1052,9 +1052,9 @@ const MessageMetaPanel = React.memo(function MessageMetaPanel({
     <div data-message-meta className="flex min-w-0 items-start gap-3 text-sm">
       <SenderAvatar name={fromName} address={fromAddressRaw} size={40} />
       <div className="min-w-0 flex-1">
-        <div className="flex min-w-0 items-baseline justify-between gap-3">
+        <div className="flex min-w-0 flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5">
           <span
-            className="min-w-0 truncate font-medium text-foreground"
+            className="min-w-0 flex-auto basis-28 truncate font-semibold text-foreground"
             title={senderTitle(message)}
           >
             {fromName}
@@ -1075,7 +1075,7 @@ const MessageMetaPanel = React.memo(function MessageMetaPanel({
               size="icon"
               title={uiText("搜索发件人地址")}
               aria-label={uiText("搜索发件人地址")}
-              className="size-6 shrink-0 [&_svg]:size-3.5"
+              className="size-6 shrink-0 rounded-md hover:bg-brand-soft hover:text-brand-strong [&_svg]:size-3.5"
               onClick={() => onSearchSender(senderQuery)}
             >
               <Search />
@@ -1104,7 +1104,7 @@ const MessageMetaPanel = React.memo(function MessageMetaPanel({
               type="button"
               variant="link"
               size="sm"
-              className="h-6 gap-1 px-0 text-xs"
+              className="h-6 gap-1 rounded-md bg-brand-soft px-2 text-xs text-brand-strong hover:bg-brand/15 hover:no-underline [&_svg]:size-3.5"
               aria-label={uiText("跳转到附件，共 {0} 个", [attachmentCount])}
               onClick={() => focusReaderSection(attachmentTarget.current)}
             >
@@ -1121,25 +1121,25 @@ const MessageMetaPanel = React.memo(function MessageMetaPanel({
             </div>
           )}
           {(labels.length > 0 || canManageLabels) && (
-            <div className="flex flex-wrap items-center gap-1.5">
+            <div className="flex min-w-0 max-w-full flex-wrap items-center gap-1.5">
               <span className="text-muted-foreground">{uiText("标签")}</span>
               {labels.map((label) => {
                 return (
                   <Badge
                     key={label.id}
                     variant="outline"
-                    className="label-badge group/badge gap-1.5 rounded-lg font-normal"
+                    className="label-badge group/badge max-w-full gap-1.5 rounded-md bg-muted/40 font-normal"
                   >
                     <span
-                      className="h-2.5 w-2.5 shrink-0 rounded-[2px]"
+                      className="size-2.5 shrink-0 rounded-[3px] ring-1 ring-foreground/10 ring-inset"
                       style={{ backgroundColor: labelDotColor(label) }}
                     />
-                    <span>{label.name}</span>
+                    <span className="min-w-0 [overflow-wrap:anywhere]">{label.name}</span>
                     {onRemoveLabel && (
                       <Button
                         type="button"
                         variant="ghost"
-                        className="label-badge-delete -mr-0.5 flex h-3.5 w-3.5 items-center justify-center rounded-full p-0 hover:bg-muted [&_svg]:size-2.5"
+                        className="label-badge-delete -mr-0.5 flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-full p-0 hover:bg-muted [&_svg]:size-2.5"
                         onClick={() => onRemoveLabel(message, label.id)}
                         disabled={labelPending}
                         aria-label={uiText("移除标签 {0}", [label.name])}
@@ -1228,7 +1228,7 @@ function CopyAddress({ label, value }: { label: string; value: string | undefine
       variant="ghost"
       size="icon"
       type="button"
-      className="size-6 shrink-0 text-muted-foreground [&_svg]:size-3.5"
+      className="size-6 shrink-0 rounded-md text-muted-foreground hover:bg-brand-soft hover:text-brand-strong [&_svg]:size-3.5"
       title={label}
       aria-label={label}
       onClick={async () => {
@@ -1249,7 +1249,7 @@ function AddressList({ values, label, onComposeTo }: AddressActions & { values: 
   const [expanded, setExpanded] = React.useState(false)
   const listId = React.useId()
   if (!values.length) {
-    return <span className="text-muted-foreground/70">{uiText("未填写收件人")}</span>
+    return <span className="text-muted-foreground">{uiText("未填写收件人")}</span>
   }
   const foldable = values.length > 2
   const visible = foldable && !expanded ? values.slice(0, 1) : values

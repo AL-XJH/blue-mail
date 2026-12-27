@@ -4,6 +4,7 @@ import {
   contactSuggestions,
   deduplicateVisibleRecipients,
   draftRecipientInput,
+  filterReviewedRecipients,
   groupBccInput,
   recipientKey,
   isPlausibleRecipient,
@@ -14,6 +15,7 @@ import {
   recipientSelectionRange,
   reviewRecipients,
   moveReviewedRecipient,
+  removeReviewedRecipient,
   removeVisibleBccCopies,
   currentRecipientSegment,
   replaceCurrentRecipient,
@@ -32,6 +34,61 @@ const contact = {
   note: "",
   createdAt: "",
 }
+
+test("review filtering matches literal terms beyond page one and retains original ranges", () => {
+  const fields = {
+    to: Array.from({ length: 58 }, (_, i) => i + "@example.org").join(", "),
+    cc: '"[Team], West" <bo+sales@example.org>',
+    bcc: "broken@",
+  }
+  const rows = reviewRecipients(fields)
+  assert.equal(filterReviewedRecipients(rows, " ", false), rows)
+  const matches = filterReviewedRecipients(rows, " +SALES  [team] ", false)
+  assert.equal(matches.length, 1)
+  assert.equal(matches[0], rows[58])
+  assert.deepEqual(removeReviewedRecipient(fields, matches[0]), { ...fields, cc: "" })
+  assert.deepEqual(filterReviewedRecipients(rows, "broken", false), [rows[59]])
+  assert.deepEqual(filterReviewedRecipients(rows, ".*", false), [])
+})
+
+test("duplicate filtering includes the original, with identity determined before name filtering", () => {
+  const rows = reviewRecipients({
+    to: 'Sales <İ@example.org>, other@example.org',
+    cc: 'i@example.org',
+    bcc: 'Private <I@example.org>, invalid <i@example.org>tail',
+  })
+  assert.deepEqual(filterReviewedRecipients(rows, "", true), [rows[0], rows[2], rows[3]])
+  assert.deepEqual(filterReviewedRecipients(rows, "sales i@", true), [rows[0]])
+  assert.deepEqual(filterReviewedRecipients(rows, "other", true), [])
+})
+
+test("review removes just the selected occurrence, preserving other copies and unfinished input", () => {
+  const fields = {
+    to: '  "👋, Sales" <a@example.org> ； a@example.org,  a@example.org 、 broken@ ',
+    cc: "a@example.org",
+    bcc: "  ; <一，二@example.org> ,  ",
+  }
+  const rows = reviewRecipients(fields)
+  for (const [index, selected] of rows.entries()) {
+    const result = removeReviewedRecipient(fields, selected)
+    assert.ok(result)
+    assert.deepEqual(
+      reviewRecipients(result).map(({ address, range }) => [range.name, address]),
+      rows.filter((_, i) => i !== index).map(({ address, range }) => [range.name, address])
+    )
+  }
+  assert.deepEqual(removeReviewedRecipient(fields, rows[1]), {
+    ...fields, to: '  "👋, Sales" <a@example.org> ； a@example.org 、 broken@ ',
+  })
+  assert.deepEqual(removeReviewedRecipient(fields, rows[5]), { ...fields, bcc: "" })
+})
+
+test("review refuses stale selections even if their text still matches part of an address", () => {
+  const fields = { to: "a@example.org", cc: "", bcc: "" }
+  const [selected] = reviewRecipients(fields)
+  assert.equal(removeReviewedRecipient({ ...fields, to: "b@example.org" }, selected), null)
+  assert.equal(removeReviewedRecipient({ ...fields, to: "a@example.org.cn" }, selected), null)
+})
 
 test("moving to Bcc removes all public copies and selects the chosen display name", () => {
   const address = '"Sales, 👋" <İ@example.org>'
@@ -491,4 +548,26 @@ test("unfinished entries cannot hide valid addresses in recipient review", () =>
   assert.equal(items[1].valid, false)
   assert.equal(items[2].duplicate, false)
   assert.deepEqual(reviewRecipients({ to: " , ", cc: "", bcc: "；" }), [])
+})
+
+test("multiline contact names stay valid in the single-line recipient field", () => {
+  const name = 'West, Sales\r\n"Lead"'
+  const value = replaceCurrentRecipient("old@example.org, wes", { ...contact, name })
+  assert.equal(value.includes("\n"), false)
+  const to = splitEmails(value)
+  assert.deepEqual(to.map(recipientKey), ["old@example.org", contact.email])
+  assert.equal(prepareDraftRecipients({ to, cc: [], bcc: [] }).invalid, undefined)
+})
+
+test("invalid contact records cannot interrupt suggestions or add extra recipients", () => {
+  const contacts = [
+    null,
+    { ...contact, email: 5 },
+    { ...contact, name: {} },
+    { ...contact, email: "extra@example.org, person@example.org" },
+    { ...contact, email: "Name <person@example.org>" },
+    contact,
+  ] as unknown as (typeof contact)[]
+  assert.deepEqual(contactSuggestions(contacts, "person"), [contact])
+  assert.deepEqual(contactSuggestions({} as typeof contacts, "person"), [])
 })

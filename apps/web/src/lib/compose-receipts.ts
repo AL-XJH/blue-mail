@@ -5,37 +5,11 @@ import type {
   ScheduleSendPayload,
   SendPayload,
 } from "./api-types"
-import { isMailRouteId } from "./mail-selection"
-import { recipientKey } from "./compose-recipients"
+import { recipientKey } from "./compose-address"
+import { draftAttachmentIds, matchesComposeMailbox, type SavedDraft } from "./draft-identity"
 
-// 通用请求层允许 204 和空响应。只有收到对应邮箱的实体才能推进保存或发送状态。
-export function matchesComposeMailbox(
-  result: Pick<MailMessage, "id" | "mailboxId"> | null | undefined,
-  mailboxId: string | undefined
-) {
-  return (
-    !!mailboxId &&
-    result?.mailboxId === mailboxId &&
-    typeof result.id === "string" &&
-    isMailRouteId(result.id)
-  )
-}
-
-export function matchesDraft(
-  result: Pick<MailMessage, "id" | "mailboxId" | "folder" | "imapModseq"> | null | undefined,
-  mailboxId: string | undefined,
-  draftId?: string
-) {
-  return (
-    !!result &&
-    matchesComposeMailbox(result, mailboxId) &&
-    (!draftId || result.id === draftId) &&
-    typeof result.folder === "string" &&
-    result.folder.toLowerCase() === "drafts" &&
-    Number.isSafeInteger(result.imapModseq) &&
-    result.imapModseq >= 0
-  )
-}
+export { draftAttachmentIds, matchesComposeMailbox, type SavedDraft }
+export { matchesDraft } from "./draft-identity"
 
 // 服务端按字段去重并去掉显示名。密送字段为空时可能省略，空数组也可能返回 null。
 function matchesRecipients(actual: string[] | null | undefined, expected: string[]) {
@@ -62,22 +36,6 @@ export function matchesSentMessage(
     matchesRecipients(result.bcc, payload.bcc)
   )
 }
-
-// 保存后服务端会重新查询草稿。只比较能还原的字段：HTML 会被净化，空白正文
-// 会从 HTML 提取文本，MIME 编码的主题也可能在读取时解码。
-export type SavedDraft = Pick<
-  MailMessage,
-  | "id"
-  | "mailboxId"
-  | "folder"
-  | "imapModseq"
-  | "to"
-  | "cc"
-  | "bcc"
-  | "subject"
-  | "bodyText"
-  | "attachments"
->
 
 // 与服务端 sanitizeAttachmentFilename 一致，按 UTF-8 字节截断并保留短扩展名。
 function storedFilename(raw: string) {
@@ -107,16 +65,8 @@ function matchesUploadedAttachments(saved: SavedDraft, uploads: SendPayload["att
     const padding = contentBase64.endsWith("==") ? 2 : contentBase64.endsWith("=") ? 1 : 0
     return { name: storedFilename(filename), size: (contentBase64.length / 4) * 3 - padding }
   })
-  const ids = new Set<string>()
+  if (!draftAttachmentIds(saved)) return false
   for (const item of attachments) {
-    if (
-      item?.messageId !== saved.id ||
-      typeof item.id !== "string" ||
-      !isMailRouteId(item.id) ||
-      ids.has(item.id)
-    )
-      return false
-    ids.add(item.id)
     const index = remaining.findIndex(
       ({ name, size }) => name === item.filename && size === item.sizeBytes
     )

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import { resolveMissingAttachments } from "./compose-types"
-import { confirmedDraftReplacement, prepareDraftAttachments, prepareDraftSave } from "./draft-attachments"
+import { confirmedDraftReplacement, draftAttachmentTarget, prepareDraftAttachments, prepareDraftSave } from "./draft-attachments"
 
 const original = new File(["one"], "one.txt")
 const added = new File(["two"], "two.txt")
@@ -49,6 +49,17 @@ test("an incomplete draft keeps server originals when adding or removing other f
   assert.deepEqual(await prepareDraftAttachments(saved, saved, true, encode), { saved: true })
   for (const files of [[original, added], [], [added]]) {
     assert.deepEqual(await prepareDraftAttachments(files, saved, true, encode), { saved: false })
+  }
+})
+
+test("copies and recreated drafts keep usable files without clearing missing-file warnings", async () => {
+  const files = [original, added]
+  for (const id of ["", "copy", "draft"]) {
+    const target = draftAttachmentTarget("draft", id)
+    const prepared = await prepareDraftAttachments(files, id ? [original] : undefined, !!target, encode)
+    if (id === "draft") assert.deepEqual(prepared, { saved: false })
+    else assert.deepEqual(prepared, { saved: true, attachments: await Promise.all(files.map(encode)) })
+    assert.equal(confirmedDraftReplacement(target, prepared), false)
   }
 })
 

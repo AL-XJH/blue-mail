@@ -416,6 +416,12 @@ func (a *App) messageFieldPredicate(field, value string, access *mailboxReadAcce
 	case "on":
 		// 与 after/before 共用 UTC 日历。只在 Go 中计算边界，保留 received_at
 		// 上的索引范围查询。闭区间也能表示 9999 年最后一纳秒。
+		switch strings.ToLower(value) {
+		case "today":
+			value = now.UTC().Format(time.DateOnly)
+		case "yesterday":
+			value = now.UTC().AddDate(0, 0, -1).Format(time.DateOnly)
+		}
 		layout, years, months, days := time.DateOnly, 0, 0, 1
 		switch len(value) {
 		case len("2006"):
@@ -425,7 +431,7 @@ func (a *App) messageFieldPredicate(field, value string, access *mailboxReadAcce
 		}
 		start, err := time.Parse(layout, value)
 		if err != nil || start.Year() < 1 {
-			return "", nil, errors.New("invalid on date (use YYYY, YYYY-MM or YYYY-MM-DD)")
+			return "", nil, errors.New("invalid on date (use YYYY, YYYY-MM, YYYY-MM-DD, today or yesterday)")
 		}
 		end := start.AddDate(years, months, days).Add(-time.Nanosecond)
 		return "m.received_at BETWEEN ? AND ?", []any{start.Format(messageTimestampLayout), end.Format(messageTimestampLayout)}, nil

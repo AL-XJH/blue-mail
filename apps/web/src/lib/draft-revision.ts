@@ -1,15 +1,52 @@
 import type { DraftPayload, MailMessage } from "./api-types"
-import { matchesDraft, matchesDraftContent, type SavedDraft } from "./compose-receipts"
+import { draftAttachmentIds, matchesDraft, matchesDraftContent, type SavedDraft } from "./compose-receipts"
 import { ApiError } from "./ui-errors"
+
+// 关闭时只等在途请求。再次调用保存入口会给同一快照排队，失败时可能一边
+// 询问是否放弃，一边又提交一次。若已有补存，则以最后一次的结果为准。
+export async function settleDraftBeforeClose(
+  current: () => boolean,
+  dirty: () => boolean,
+  pending: () => Promise<boolean> | null,
+  save: () => Promise<boolean>
+) {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (!current()) return "canceled"
+    const inFlight = pending()
+    if (!inFlight && !dirty()) return "saved"
+    const saved = await (inFlight ?? save())
+    if (!current()) return "canceled"
+    if (!pending() && !saved) return "failed"
+  }
+  // 连续输入时保留编辑器，不能在新请求仍在写入时询问是否放弃。
+  return pending() || dirty() ? "editing" : "saved"
+}
 
 // 冲突时重新读取的版本只授权本次覆盖。收到匹配的保存回执后才能恢复
 // 自动保存、发送和草稿清理，否则发送后可能误删另一窗口的版本。
 export class DraftRevision {
   private version: number | "conflict" | "scheduled" | "linked" | "unverified" | undefined
   private uncertain = false
+  private scheduledVersion?: number
 
-  constructor(version?: number) {
+  constructor(version?: number, private attachmentIds: string[] | null = []) {
     this.version = version
+  }
+
+  // 不能把其他窗口刚替换的附件记为自己的版本，随后继续覆盖或发送后删除。
+  verifyPreservedAttachments(draft: SavedDraft) {
+    const expected = this.attachmentIds
+    if (expected === null) return true
+    const current = draftAttachmentIds(draft)
+    if (current && current.length === expected.length && current.every((id, i) => id === expected[i])) {
+      return true
+    }
+    this.version = "unverified"
+    return false
+  }
+
+  get unverified() {
+    return this.version === "unverified"
   }
 
   get conflicted() {
@@ -23,7 +60,7 @@ export class DraftRevision {
   }
 
   get requiresCopy() {
-    return this.scheduleProtected || this.version === "unverified"
+    return this.scheduleProtected || this.unverified
   }
 
   async save<T extends SavedDraft>(
@@ -48,9 +85,13 @@ export class DraftRevision {
         else this.version = "unverified"
         throw new Error("无法确认草稿内容，请重试。")
       }
+      if (!payload.attachments && !this.verifyPreservedAttachments(saved)) {
+        throw new Error("无法确认草稿附件，请另存草稿。")
+      }
       if (!this.confirm(saved, mailboxId, draftId, baseModseq)) {
         throw new Error("无法确认草稿版本，请重试。")
       }
+      if (payload.attachments) this.attachmentIds = draftAttachmentIds(saved)
       return saved
     } catch (error) {
       if (error instanceof ApiError && !this.requiresCopy) {
@@ -71,7 +112,13 @@ export class DraftRevision {
   // 更新原草稿会改写待发内容，删除则会撤销整批。仅本窗口提交结果未知时
   // 可保留原 ID 供相同请求重试，发现其他窗口的排期后还需阻止投递。
   protectSchedule(reason: "uncertain" | "linked" = "uncertain") {
+    if (!this.scheduleProtected) this.scheduledVersion = this.confirmedVersion
     this.version = reason === "linked" ? "linked" : "scheduled"
+  }
+
+  // 回执不明时仅允许用原版本核对重试，不能让它重新授权保存或清理。
+  get scheduleBaseVersion() {
+    return this.version === "scheduled" ? this.scheduledVersion : this.confirmedVersion
   }
 
   get linkedSchedule() {

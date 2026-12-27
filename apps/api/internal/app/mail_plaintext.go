@@ -2,6 +2,7 @@ package app
 
 import (
 	"regexp"
+	"strconv"
 	"strings"
 	"unicode"
 
@@ -26,15 +27,23 @@ func mailHTMLText(source string, includeLinks bool) string {
 	if err != nil {
 		return strings.Join(strings.Fields(stripTags(source)), " ")
 	}
-	return renderMailText(doc, includeLinks)
+	return renderMailText(doc, includeLinks, true)
 }
 
-func renderMailText(doc *html.Node, includeLinks bool) string {
+func renderMailText(doc *html.Node, includeLinks, numberLists bool) string {
 	var b strings.Builder
-	var walk func(*html.Node)
-	walk = func(n *html.Node) {
+	lineBreak := func() {
+		if b.Len() > 0 && b.String()[b.Len()-1] != '\n' {
+			b.WriteByte('\n')
+		}
+	}
+	markerEnd := -1
+	var walk func(*html.Node, *mailOrderedList)
+	walk = func(n *html.Node, parentList *mailOrderedList) {
 		var anchorHref string
 		var anchorStart int
+		var childList *mailOrderedList
+		orderedItem := false
 		if n.Type == html.ElementNode {
 			tag := strings.ToLower(n.Data)
 			switch tag {
@@ -57,15 +66,35 @@ func renderMailText(doc *html.Node, includeLinks bool) string {
 				b.WriteByte('\n')
 				return
 			case "li":
+				orderedItem = parentList != nil
+				if orderedItem {
+					lineBreak()
+					if value, ok := mailListNumber(n, "value"); ok {
+						parentList.next = value
+					}
+					b.WriteString(strconv.FormatInt(parentList.next, 10))
+					b.WriteString(". ")
+					parentList.next += parentList.step
+					markerEnd = b.Len()
+				} else {
+					b.WriteByte('\n')
+					b.WriteString("• ")
+				}
+			case "ol":
 				b.WriteByte('\n')
-				b.WriteString("• ")
+				if numberLists {
+					list := newMailOrderedList(n)
+					childList = &list
+				}
 			case "td", "th":
 				// 压缩过的表格邮件里 <td> 之间没有空白，直接拼接会把
 				// 单元格糊成 "Price$10"，这里补一个分隔空格。
 				b.WriteByte(' ')
-			case "p", "div", "tr", "blockquote", "section", "article", "table", "ul", "ol",
+			case "p", "div", "tr", "blockquote", "section", "article", "table", "ul",
 				"h1", "h2", "h3", "h4", "h5", "h6":
-				b.WriteByte('\n')
+				if markerEnd != b.Len() {
+					b.WriteByte('\n')
+				}
 			}
 			if includeLinks && tag == "a" {
 				for _, attr := range n.Attr {
@@ -84,10 +113,17 @@ func renderMailText(doc *html.Node, includeLinks bool) string {
 		if n.Type == html.TextNode {
 			// html.Parse 建树时已经解过实体；再解一次会把正文里的
 			// "&lt;script&gt;" 还原成字面 <script>，改写转义示例。
-			b.WriteString(n.Data)
+			if markerEnd == b.Len() {
+				b.WriteString(strings.TrimLeftFunc(n.Data, unicode.IsSpace))
+			} else {
+				b.WriteString(n.Data)
+			}
 		}
 		for c := n.FirstChild; c != nil; c = c.NextSibling {
-			walk(c)
+			if childList != nil && c.Type == html.TextNode && strings.TrimSpace(c.Data) == "" {
+				continue
+			}
+			walk(c, childList)
 		}
 		if n.Type == html.ElementNode {
 			tag := strings.ToLower(n.Data)
@@ -105,14 +141,55 @@ func renderMailText(doc *html.Node, includeLinks bool) string {
 				}
 			}
 			switch tag {
-			case "p", "div", "tr", "blockquote", "section", "article", "table", "li",
+			case "li":
+				if orderedItem {
+					lineBreak()
+				} else {
+					b.WriteByte('\n')
+				}
+			case "p", "div", "tr", "blockquote", "section", "article", "table",
 				"h1", "h2", "h3", "h4", "h5", "h6":
 				b.WriteByte('\n')
 			}
 		}
 	}
-	walk(doc)
+	walk(doc, nil)
 	return normalizePlainBody(b.String())
+}
+
+type mailOrderedList struct {
+	next, step int64
+}
+
+func newMailOrderedList(n *html.Node) mailOrderedList {
+	list := mailOrderedList{next: 1, step: 1}
+	for _, attr := range n.Attr {
+		if attr.Key == "reversed" {
+			list.step = -1
+			break
+		}
+	}
+	if start, ok := mailListNumber(n, "start"); ok {
+		list.next = start
+	} else if list.step < 0 {
+		list.next = 0
+		for c := n.FirstChild; c != nil; c = c.NextSibling {
+			if c.Type == html.ElementNode && c.Data == "li" {
+				list.next++
+			}
+		}
+	}
+	return list
+}
+
+func mailListNumber(n *html.Node, key string) (int64, bool) {
+	for _, attr := range n.Attr {
+		if attr.Key == key {
+			number, err := strconv.ParseInt(strings.TrimSpace(attr.Val), 10, 32)
+			return number, err == nil
+		}
+	}
+	return 0, false
 }
 
 var styleSheetSignalPattern = regexp.MustCompile(`(?i)(@media\s|!important|font-family\s*:|text-decoration\s*:|background-color\s*:|border-collapse\s*:)`)
@@ -228,13 +305,17 @@ func emailPlainBody(bodyText, bodyHTML, snippet string) string {
 		if err != nil {
 			return text
 		}
-		if renderMailText(doc, false) == text {
-			return renderMailText(doc, true)
+		if renderMailText(doc, false, true) == text {
+			return renderMailText(doc, true, true)
+		}
+		// 旧版将有序列表写成圆点。兼容已入库的纯文本，继续补全通知链接。
+		if strings.ContainsRune(text, '•') && renderMailText(doc, false, false) == text {
+			return renderMailText(doc, true, false)
 		}
 		if multiline {
 			return text
 		}
-		rich = renderMailText(doc, true)
+		rich = renderMailText(doc, true, true)
 	} else {
 		rich = htmlToPlainText(bodyHTML)
 	}

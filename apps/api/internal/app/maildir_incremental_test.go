@@ -744,3 +744,81 @@ func TestMaildirCleanupDefersMoveAfterDirectoryEnumeration(t *testing.T) {
 		t.Fatalf("tracked path = %q, want %q", got, moved)
 	}
 }
+
+func TestMaildirCleanupRechecksDestinationAfterWaitingForLock(t *testing.T) {
+	a, mb, fresh := prepareIncrementalMaildirTest(t)
+	stopTestWorkers(a)
+	ctx := t.Context()
+	if _, err := a.ensureFolder(ctx, mb.ID, "Archive"); err != nil {
+		t.Fatal(err)
+	}
+	base := filepath.Dir(fresh)
+	dest := filepath.Join(maildirFolderPath(base, "Archive"), "cur")
+	if err := os.MkdirAll(dest, 0700); err != nil {
+		t.Fatal(err)
+	}
+	old := writeIncrementalMaildirMessage(t, fresh, "late-lock-move", "<late-lock-move@example.test>")
+	if counts, err := a.syncMaildirOnceDetailed(ctx); err != nil || counts.Imported != 1 {
+		t.Fatalf("initial scan: %+v, %v", counts, err)
+	}
+	var id string
+	if err := a.db.QueryRowContext(ctx, "UPDATE messages SET updated_at='2000-01-01' WHERE raw_path=? RETURNING id", old).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	// The external client temporarily holds the file in tmp, which the scanner
+	// intentionally ignores. It publishes the file after cleanup starts waiting.
+	tmp := filepath.Join(base, "tmp", filepath.Base(old))
+	if err := os.MkdirAll(filepath.Dir(tmp), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(old, tmp); err != nil {
+		t.Fatal(err)
+	}
+	forceDirectoryChange(t, fresh)
+	unlock := a.lockMaildirMessage(id)
+	type result struct {
+		counts maildirSyncCounts
+		err    error
+	}
+	done := make(chan result, 1)
+	go func() {
+		counts, err := a.syncMaildirOnceDetailed(ctx)
+		done <- result{counts, err}
+	}()
+	defer func() {
+		if unlock != nil {
+			unlock()
+			<-done
+		}
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		a.maildirMessageLocksMu.Lock()
+		waiting := a.maildirMessageLocks[id].refs > 1
+		a.maildirMessageLocksMu.Unlock()
+		if waiting {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("cleanup did not wait for message lock")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	moved := filepath.Join(dest, filepath.Base(old)+maildirFlagSeparator()+"S")
+	if err := os.Rename(tmp, moved); err != nil {
+		t.Fatal(err)
+	}
+	forceDirectoryChange(t, dest)
+	unlock()
+	unlock = nil
+	got := <-done
+	if got.err != nil || got.counts.Cleaned != 0 {
+		t.Fatalf("cleanup during move: %+v, %v", got.counts, got.err)
+	}
+	if counts, err := a.syncMaildirOnceDetailed(ctx); err != nil || counts.Updated != 1 || counts.Imported != 0 {
+		t.Fatalf("retry after move: %+v, %v", counts, err)
+	}
+	if got := trackedRawPath(t, a, id); got != moved {
+		t.Fatalf("tracked path = %q, want %q", got, moved)
+	}
+}

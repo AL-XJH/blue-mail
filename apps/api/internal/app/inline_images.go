@@ -19,8 +19,9 @@ import (
 const inlineImageMigrationMarker = "inlineImageCIDs"
 
 type legacyInlineImageRow struct {
-	id      string
-	rawPath string
+	id        string
+	rawPath   string
+	updatedAt string
 }
 
 var contentIDHeaderName = []byte("content-id:")
@@ -200,7 +201,7 @@ func (a *App) migrateInlineImageContentIDs(ctx context.Context) error {
 		return err
 	}
 
-	rows, err := a.db.QueryContext(ctx, `SELECT id,raw_path FROM messages
+	rows, err := a.db.QueryContext(ctx, `SELECT id,raw_path,updated_at FROM messages
 		WHERE COALESCE(raw_path,'')<>'' AND has_attachments=1`)
 	if err != nil {
 		return err
@@ -208,7 +209,7 @@ func (a *App) migrateInlineImageContentIDs(ctx context.Context) error {
 	var candidates []legacyInlineImageRow
 	for rows.Next() {
 		var item legacyInlineImageRow
-		if err := rows.Scan(&item.id, &item.rawPath); err != nil {
+		if err := rows.Scan(&item.id, &item.rawPath, &item.updatedAt); err != nil {
 			rows.Close()
 			return err
 		}
@@ -326,10 +327,21 @@ func (a *App) migrateInlineImageContentIDs(ctx context.Context) error {
 				if !same {
 					continue
 				}
-				if _, err := a.db.ExecContext(ctx, `UPDATE attachments SET content_id=? WHERE id=?`, contentID, existing[i].id); err != nil {
+				result, err := a.db.ExecContext(ctx, `UPDATE attachments SET content_id=?
+					WHERE id=? AND message_id=? AND storage_path=? AND COALESCE(content_id,'')=''
+					AND EXISTS (SELECT 1 FROM messages WHERE id=? AND raw_path=? AND updated_at=?)`,
+					contentID, existing[i].id, item.id, existing[i].storagePath, item.id, item.rawPath, item.updatedAt)
+				if err != nil {
+					return err
+				}
+				n, err := result.RowsAffected()
+				if err != nil {
 					return err
 				}
 				existing[i].used = true
+				if n == 0 {
+					continue
+				}
 				addContentID(contentIDs, contentID)
 				updatedAttachments++
 				matched++
@@ -352,17 +364,20 @@ func (a *App) migrateInlineImageContentIDs(ctx context.Context) error {
 		if parsed.BodyHTML == "" {
 			continue
 		}
-		var body string
-		if err := a.db.QueryRowContext(ctx, `SELECT COALESCE(body_html,'') FROM messages WHERE id=?`, item.id).Scan(&body); err != nil {
+		// Restore only the version that supplied the MIME and keep its stored
+		// size in sync with the change in UTF-8 body bytes.
+		result, err := a.db.ExecContext(ctx, `UPDATE messages SET body_html=?,updated_at=?,
+			size_bytes=MAX(0,size_bytes-length(CAST(COALESCE(body_html,'') AS BLOB)))+?
+			WHERE id=? AND raw_path=? AND updated_at=? AND COALESCE(body_html,'')<>?`,
+			parsed.BodyHTML, now, len(parsed.BodyHTML), item.id, item.rawPath, item.updatedAt, parsed.BodyHTML)
+		if err != nil {
 			return err
 		}
-		if parsed.BodyHTML == body {
-			continue
-		}
-		if _, err := a.db.ExecContext(ctx, `UPDATE messages SET body_html=? WHERE id=?`, parsed.BodyHTML, item.id); err != nil {
+		n, err := result.RowsAffected()
+		if err != nil {
 			return err
 		}
-		updatedMessages++
+		updatedMessages += int(n)
 	}
 
 	if deferred > 0 {

@@ -920,6 +920,9 @@ func TestWebmailSearchRelativeAge(t *testing.T) {
 func TestWebmailSearchCalendarPeriods(t *testing.T) {
 	a := newTestApp(t)
 	stopTestWorkers(a)
+	// March 1 in the server's zone is still February 29 on the search calendar.
+	now := time.Date(2024, 3, 1, 0, 30, 0, 0, time.FixedZone("test", 8*3600))
+	a.setNow(func() time.Time { return now })
 	client := audit118Client(t, a)
 	_, mb := defaultAdminUserAndMailbox(t, a)
 	clearMailboxMessagesForTest(t, a, mb.ID)
@@ -934,6 +937,7 @@ func TestWebmailSearchCalendarPeriods(t *testing.T) {
 	}
 	previous := insert("2023-12-31T23:59:59.999999999Z", "on:2023-02-29")
 	early := insert("2024-02-01T00:00:00.000000000Z", "February invoice")
+	yesterday := insert("2024-02-28T23:59:59.999999999Z", "Yesterday invoice")
 	start := insert("2024-02-29T00:00:00.000000000Z", "Morning invoice")
 	end := insert("2024-02-29T23:59:59.999999999Z", "Late report")
 	next := insert("2024-03-01T00:00:00.000000000Z", "March report")
@@ -944,11 +948,15 @@ func TestWebmailSearchCalendarPeriods(t *testing.T) {
 			query string
 			want  []string
 		}{
-			{"on=2024", []string{next, end, start, early}},
-			{"q=ON:2024-02", []string{end, start, early}},
+			{"on=2024", []string{next, end, start, yesterday, early}},
+			{"q=ON:2024-02", []string{end, start, yesterday, early}},
 			{"on=2024-02-29", []string{end, start}},
+			{"on=TODAY", []string{end, start}},
+			{"q=on:today+invoice", []string{start}},
+			{"q=on:yesterday", []string{yesterday}},
+			{"on=yesterday&q=-on:today", []string{yesterday}},
 			{"q=on:2024-02-29+invoice", []string{start}},
-			{"on=2024-02&q=-on:2024-02-29", []string{early}},
+			{"on=2024-02&q=-on:2024-02-29", []string{yesterday, early}},
 			{"on=2024&before=2024-02-01", nil},
 			{"on=9999-12", []string{last}},
 			{"q=on:2023-02-29", []string{previous}},
@@ -962,10 +970,19 @@ func TestWebmailSearchCalendarPeriods(t *testing.T) {
 				}
 			})
 		}
-		for _, bad := range []string{"2023-02-29", "2024-13", "2024-2", "2024-12-01T00:00:00Z", "yesterday"} {
+		for _, bad := range []string{"2023-02-29", "2024-13", "2024-2", "2024-12-01T00:00:00Z", "tomorrow"} {
 			if code := client.do("GET", base+"on="+url.QueryEscape(bad), nil, nil); code != http.StatusBadRequest {
 				t.Errorf("%s on=%q status=%d", endpoint, bad, code)
 			}
+		}
+	}
+	var result struct{ Updated, Remaining int }
+	if code := client.do("POST", "/api/mail/read-all", map[string]any{"mailboxId": mb.ID, "folder": "Inbox", "q": "on:yesterday"}, &result); code != http.StatusOK || result.Updated != 1 || result.Remaining != 0 {
+		t.Fatalf("read all status=%d result=%+v", code, result)
+	}
+	for _, id := range []string{previous, early, yesterday, start, end, next, last} {
+		if state, err := a.maildirMessageState(t.Context(), id); err != nil || state.IsRead != (id == yesterday) {
+			t.Errorf("id=%s read=%t err=%v", id, state.IsRead, err)
 		}
 	}
 }

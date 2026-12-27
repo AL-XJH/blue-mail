@@ -194,6 +194,24 @@ func TestExtractVerificationCode(t *testing.T) {
 			want:    "",
 		},
 		{
+			name: "多行优惠券不会触发独立成行的验证码",
+			text: "クーポンコード：\n\n208853",
+		},
+		{
+			name: "促销关键词所在行包含数字时也不触发",
+			text: "クーポンコード：10% OFF\n\n208853",
+		},
+		{
+			name:    "正文缺失验证码时不能把纯数字主题当成验证码",
+			subject: "208853",
+			text:    "Your verification code cannot be displayed.",
+		},
+		{
+			name: "日语验证码仍可独立成行",
+			text: "認証コード：\n\n208853",
+			want: "208853",
+		},
+		{
 			name:    "Altare 验证码在关键词前面",
 			subject: "128419 is your Altare confirmation code",
 			text:    "Altare\n\nConfirm linking a phone\n\nHi ALXJH, enter this code in the Altare console to confirm linking a phone. This authorizes a phone to verify your Altare account.\n\n    128419\n    (Expires in 10 minutes)",

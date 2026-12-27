@@ -4,8 +4,11 @@ import { InfiniteQueryObserver, QueryClient, QueryObserver } from "@tanstack/rea
 import { MailMutationRevisions } from "./mail-mutation-revisions"
 import {
   activeComposeDetail,
+  usableComposeBody,
+applyOptimisticMailFlag,
   cancelMailRefreshes,
   mailDetailKey,
+  readableMailData,
   mailShareScope,
   sharedAttachmentsAllowed,
   mailMessageKey,
@@ -543,12 +546,25 @@ test("replies join the current reader and reuse only fresh matching detail", asy
   for (const changes of [{ id: "other" }, { externalAccountId: "other" }, { mailboxId: "other" }]) {
     assert.equal(await activeComposeDetail(client, key, { ...row, ...changes }), undefined)
   }
+  client.setQueryData(key, { ...row, snippet: "only the first 160 characters…" })
+  assert.equal(await activeComposeDetail(client, key, row), undefined)
+  const empty = { ...row, snippet: "", hasAttachments: true }
+  client.setQueryData(key, empty)
+  assert.deepEqual(await activeComposeDetail(client, key, row), empty)
   await client.invalidateQueries({ queryKey: key, refetchType: "none" })
   assert.equal(await activeComposeDetail(client, key, row), undefined)
   client.setQueryData(key, full)
   stop()
   assert.equal(await activeComposeDetail(client, key, row), undefined)
   client.clear()
+})
+
+test("drafts and quotes distinguish missing bodies from empty messages", () => {
+  assert.equal(usableComposeBody({ snippet: "" }), true)
+  assert.equal(usableComposeBody({ snippet: "preview", bodyText: "full text" }), true)
+  assert.equal(usableComposeBody({ snippet: "preview", bodyHtml: "<p>full</p>" }), true)
+  assert.equal(usableComposeBody({ snippet: "preview", bodyText: "  " }), false)
+  assert.equal(usableComposeBody({ snippet: "", bodyHtml: {} as string }), false)
 })
 
 test("failed reader refresh never supplies cached body for forwarding", async () => {
@@ -1264,4 +1280,67 @@ test("rollback reads one cache snapshot and skips page indexing on a matching de
   assert.equal(snapshots, 2)
   assert.equal(pageReads, 1)
   client.clear()
+})
+
+for (const field of ["isRead", "isStarred"] as const) {
+  test(field + " rolls back each original query independently across a failed burst", () => {
+    for (const targets of [[true], [true, false], [true, false, true]]) {
+      const client = new QueryClient()
+      const revisions = new MailMutationRevisions()
+      const list = ["messages", "box"]
+      const detail = ["message", "m", "owned", "box"]
+      const other = ["message", "m", "folder", "box"]
+      const row = { id: "m", [field]: false }
+      client.setQueryData(list, { pages: [{ items: [row] }] })
+      client.setQueryData(detail, { ...row, [field]: true })
+      client.setQueryData(other, row)
+      const writes = targets.map((target) => {
+        const flag = revisions.beginFlag("m:" + field, true, target)
+        const undo = applyOptimisticMailFlag(client, "m", field, target, flag.snapshots)
+        return { flag, undo }
+      })
+      const latest = targets.at(-1)!
+      assert.equal(cachedMailMessage(client, "m")?.[field], latest)
+      patchMailCache(client, (message) => ({ ...message, subject: "edited" }), "m")
+      client.removeQueries({ queryKey: other, exact: true })
+      const replacement = { id: "m", [field]: latest, subject: "new" }
+      client.setQueryData(other, replacement)
+      for (const { flag, undo } of writes) {
+        const result = flag.settle()
+        if (result && !result.confirmed) undo()
+      }
+      assert.deepEqual(client.getQueryData(other), replacement)
+      assert.deepEqual(client.getQueryData(detail), { id: "m", [field]: true, subject: "edited" })
+      assert.deepEqual(client.getQueryData(list), {
+        pages: [{ items: [{ ...row, subject: "edited" }] }],
+      })
+      client.clear()
+    }
+  })
+}
+
+test("disabled readers ignore late query successes even when the observer retains data", async () => {
+  const client = new QueryClient()
+  const row = { id: "m", isRead: false }
+  const options = { queryKey: ["message", "m"], queryFn: async () => row }
+  const observer = new QueryObserver(client, options)
+  const stop = observer.subscribe(() => {})
+  try {
+    const pending = observer.refetch()
+    observer.setOptions({ ...options, enabled: false })
+    await pending
+    const result = observer.getCurrentResult()
+    assert.equal(result.status, "success")
+    assert.equal(result.data, row)
+    assert.equal(readableMailData(false, result), undefined)
+    assert.equal(readableMailData(true, result), row)
+    const failed = { ...result, isError: true }
+    assert.equal(readableMailData(true, failed), undefined)
+    const nextFailed = { ...failed, isFetchNextPageError: true }
+    assert.equal(readableMailData(true, nextFailed), row)
+    assert.equal(readableMailData(false, nextFailed), undefined)
+  } finally {
+    stop()
+    client.clear()
+  }
 })

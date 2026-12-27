@@ -46,6 +46,38 @@ export async function draftHasSchedule(
   return checkDraftSchedules(result?.items, mailboxId, draftId)
 }
 
+// Checking a schedule and reading the draft are independent. Delay using the
+// detail until the check passes, and stop reading if editing is blocked.
+export async function loadDraftForEditing<T>(
+  intent: AbortSignal,
+  loadDetail: (signal: AbortSignal) => Promise<T>,
+  hasSchedule?: () => Promise<boolean>
+): Promise<{ scheduled: true } | { scheduled: false; detail: T }> {
+  intent.throwIfAborted()
+  if (!hasSchedule) return { scheduled: false, detail: await loadDetail(intent) }
+
+  const controller = new AbortController()
+  const abort = () => controller.abort(intent.reason)
+  intent.addEventListener("abort", abort, { once: true })
+  try {
+    // Handle detail failures immediately, even when the schedule is still loading.
+    const request = loadDetail(controller.signal).then(
+      (detail) => ({ ok: true as const, detail }),
+      (error: unknown) => ({ ok: false as const, error })
+    )
+    const scheduled = await hasSchedule()
+    intent.throwIfAborted()
+    if (scheduled) return { scheduled: true }
+    const result = await request
+    intent.throwIfAborted()
+    if (!result.ok) throw result.error
+    return { scheduled: false, detail: result.detail }
+  } finally {
+    intent.removeEventListener("abort", abort)
+    controller.abort()
+  }
+}
+
 // 写入前启动的首载可能仍在飞行。若继续复用，紧接着打开草稿会漏掉新排期。
 export function refreshDraftSchedules(client: QueryClient, mailboxId?: string) {
   return invalidateMailQueries(

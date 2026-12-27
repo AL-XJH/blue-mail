@@ -1550,16 +1550,16 @@ func (a *App) cleanupMissingMaildirMessages(ctx context.Context, seenFiles map[s
 		return 0, nil, err
 	}
 	mailboxIDs := make([]string, 0, len(missing))
-	stableMailboxes := make(map[string]bool)
+	unstableMailboxes := make(map[string]bool)
 	deleted := 0
 	for _, it := range missing {
-		stable, checked := stableMailboxes[it.MailboxID]
-		if !checked {
-			// A move into an already enumerated or skipped directory can make
-			// the old path disappear before we have a chance to claim the new one.
-			// Recheck only mailboxes with deletion candidates and retry changed
-			// destinations on the next pass.
-			stable = true
+		if unstableMailboxes[it.MailboxID] {
+			continue
+		}
+		stillStable := func() bool {
+			// Recheck under the message lock, close to commit. A move can land
+			// in an already scanned directory while cleanup is waiting to write.
+			stable := true
 			for dir, before := range directorySnapshots[it.MailboxID] {
 				_, unscanned := unscannedDirs[dir]
 				if after, err := statMaildirDirectory(dir); unscanned || err != nil || after != before {
@@ -1567,14 +1567,12 @@ func (a *App) cleanupMissingMaildirMessages(ctx context.Context, seenFiles map[s
 					delete(a.maildirDirs, dir)
 				}
 			}
-			stableMailboxes[it.MailboxID] = stable
-		}
-		if !stable {
-			continue
+			unstableMailboxes[it.MailboxID] = !stable
+			return stable
 		}
 		// 条件删除：扫描开始到这行之间的几秒里，用户可能刚把这封邮件移动/改名，
 		// raw_path 已经变了。以前只按 id 删，会把「已经搬走的活邮件」连附件一起删掉。
-		removed, err := a.deleteMissingMaildirMessage(ctx, it.ID, it.MailboxID, it.FolderID, it.RawPath, cutoff)
+		removed, err := a.deleteMissingMaildirMessage(ctx, it.ID, it.MailboxID, it.FolderID, it.RawPath, cutoff, stillStable)
 		if err != nil {
 			return deleted, mailboxIDs, err
 		}
@@ -1589,7 +1587,7 @@ func (a *App) cleanupMissingMaildirMessages(ctx context.Context, seenFiles map[s
 }
 
 // 复核扫描时的归属、路径和更新时间。删除、取消排期、映射墓碑与文件夹版本同时提交。
-func (a *App) deleteMissingMaildirMessage(ctx context.Context, id, mailboxID, folderID, path, cutoff string) (bool, error) {
+func (a *App) deleteMissingMaildirMessage(ctx context.Context, id, mailboxID, folderID, path, cutoff string, stillStable func() bool) (bool, error) {
 	defer a.lockMaildirMessage(id)()
 	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
 		return false, nil
@@ -1618,6 +1616,9 @@ func (a *App) deleteMissingMaildirMessage(ctx context.Context, id, mailboxID, fo
 	}
 	if _, err := a.bumpFolderModSeqWithDB(ctx, tx, folderID); err != nil {
 		return false, err
+	}
+	if !stillStable() {
+		return false, nil
 	}
 	if err := tx.Commit(); err != nil {
 		return false, err

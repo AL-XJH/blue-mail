@@ -16,6 +16,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"golang.org/x/text/unicode/bidi"
 )
 
 const smtpSessionTimeout = 45 * time.Second
@@ -86,6 +88,47 @@ func buildMIME(m MIMEMessage, privateBCC []string) ([]byte, error) {
 	if payload >= 32<<10 {
 		buf.Grow(int(min(payload+8192+int64(len(m.Attachments))*512, postfixMessageSizeLimit)))
 	}
+	if err := writeMIME(&buf, m, privateBCC, &mimePartWriter{}); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+// mimeWireSize measures the same headers and multipart framing as BuildMIME.
+// Body and attachment lengths are counted directly after base64 line wrapping.
+func mimeWireSize(m MIMEMessage) (int64, error) {
+	var framing bytes.Buffer
+	parts := mimePartWriter{sizeOnly: true}
+	if err := writeMIME(&framing, m, nil, &parts); err != nil {
+		return 0, err
+	}
+	return int64(framing.Len()) + parts.payloadSize, nil
+}
+
+type mimePartWriter struct {
+	block       base64LineWriter
+	sizeOnly    bool
+	payloadSize int64
+}
+
+func (p *mimePartWriter) writeText(dst io.Writer, body string) error {
+	if p.sizeOnly {
+		// Empty parts still write a CRLF.
+		p.payloadSize += max(2, base64WrappedLength(int64(len(body))))
+		return nil
+	}
+	return p.block.write(dst, strings.NewReader(body))
+}
+
+func (p *mimePartWriter) writeBytes(dst io.Writer, data []byte) error {
+	if p.sizeOnly {
+		p.payloadSize += max(2, base64WrappedLength(int64(len(data))))
+		return nil
+	}
+	return p.block.write(dst, bytes.NewReader(data))
+}
+
+func writeMIME(buf *bytes.Buffer, m MIMEMessage, privateBCC []string, payload *mimePartWriter) error {
 	writeHeader := func(k, v string) {
 		if strings.TrimSpace(v) == "" {
 			return
@@ -94,7 +137,7 @@ func buildMIME(m MIMEMessage, privateBCC []string) ([]byte, error) {
 		// header value that still carries CR or LF would split into extra headers.
 		// Folding whitespace is not produced here, so any such byte is an injection.
 		v = mimeHeaderBreaks.Replace(v)
-		writeFoldedMIMEHeader(&buf, k, v)
+		writeFoldedMIMEHeader(buf, k, v)
 	}
 	writeHeader("Bcc", strings.Join(privateBCC, ", "))
 	writeHeader("From", formatAddressHeader(m.FromName, m.From))
@@ -112,7 +155,7 @@ func buildMIME(m MIMEMessage, privateBCC []string) ([]byte, error) {
 	writeHeader("Date", m.Date.Format(time.RFC1123Z))
 	writeHeader("MIME-Version", "1.0")
 
-	mixed := multipart.NewWriter(&buf)
+	mixed := multipart.NewWriter(buf)
 	writeHeader("Content-Type", `multipart/mixed; boundary="`+mixed.Boundary()+`"`)
 	buf.WriteString("\r\n")
 
@@ -121,7 +164,6 @@ func buildMIME(m MIMEMessage, privateBCC []string) ([]byte, error) {
 	// 以前把这些部件当普通附件平铺在 multipart/mixed 里，IMAP 客户端打开
 	// 草稿/已发送副本时内嵌图全是碎图。
 	// 同一封信的各部件顺序写入，复用编码缓冲区。每个附件的头只规范化一次。
-	var block base64LineWriter
 	parts := make([]mimeAttachmentPart, len(m.Attachments))
 	hasInline := false
 	for i := range m.Attachments {
@@ -137,11 +179,11 @@ func buildMIME(m MIMEMessage, privateBCC []string) ([]byte, error) {
 			"Content-Type": `multipart/related; type="multipart/alternative"; boundary="` + relBoundary + `"`,
 		}))
 		if err != nil {
-			return nil, err
+			return err
 		}
 		related = multipart.NewWriter(relPart)
 		if err := related.SetBoundary(relBoundary); err != nil {
-			return nil, err
+			return err
 		}
 		altParent = related
 	}
@@ -150,54 +192,54 @@ func buildMIME(m MIMEMessage, privateBCC []string) ([]byte, error) {
 	altMixedHeader := textprotoMIMEHeader(map[string]string{"Content-Type": `multipart/alternative; boundary="` + altBoundary + `"`})
 	altMixedPart, err := altParent.CreatePart(altMixedHeader)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	alt := multipart.NewWriter(altMixedPart)
 	if err := alt.SetBoundary(altBoundary); err != nil {
-		return nil, err
+		return err
 	}
 	textHeader := textprotoMIMEHeader(map[string]string{"Content-Type": `text/plain; charset="utf-8"`, "Content-Transfer-Encoding": "base64"})
 	textPart, err := alt.CreatePart(textHeader)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	if err := block.write(textPart, strings.NewReader(m.Text)); err != nil {
-		return nil, err
+	if err := payload.writeText(textPart, m.Text); err != nil {
+		return err
 	}
 	htmlHeader := textprotoMIMEHeader(map[string]string{"Content-Type": `text/html; charset="utf-8"`, "Content-Transfer-Encoding": "base64"})
 	htmlPart, err := alt.CreatePart(htmlHeader)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	if err := block.write(htmlPart, strings.NewReader(m.HTML)); err != nil {
-		return nil, err
+	if err := payload.writeText(htmlPart, m.HTML); err != nil {
+		return err
 	}
 	if err := alt.Close(); err != nil {
-		return nil, err
+		return err
 	}
 	if related != nil {
 		for _, part := range parts {
 			if part.inline() {
-				if err := part.write(related, &block); err != nil {
-					return nil, err
+				if err := part.write(related, payload); err != nil {
+					return err
 				}
 			}
 		}
 		if err := related.Close(); err != nil {
-			return nil, err
+			return err
 		}
 	}
 	for _, part := range parts {
 		if !part.inline() {
-			if err := part.write(mixed, &block); err != nil {
-				return nil, err
+			if err := part.write(mixed, payload); err != nil {
+				return err
 			}
 		}
 	}
 	if err := mixed.Close(); err != nil {
-		return nil, err
+		return err
 	}
-	return buf.Bytes(), nil
+	return nil
 }
 
 // WordEncoder 原样返回可打印 ASCII。连续长串没有可折行的空格，
@@ -318,7 +360,7 @@ func (p mimeAttachmentPart) inline() bool {
 	return p.cid != "" && p.contentType != "text/plain" && p.contentType != "text/html"
 }
 
-func (p mimeAttachmentPart) write(w *multipart.Writer, block *base64LineWriter) error {
+func (p mimeAttachmentPart) write(w *multipart.Writer, payload *mimePartWriter) error {
 	att := p.input
 	data, err := att.contentBytes()
 	if err != nil {
@@ -345,7 +387,7 @@ func (p mimeAttachmentPart) write(w *multipart.Writer, block *base64LineWriter) 
 	if err != nil {
 		return err
 	}
-	return block.write(part, bytes.NewReader(data))
+	return payload.writeBytes(part, data)
 }
 
 // mimeFilenameParameter folds at parameter boundaries and uses RFC 2231
@@ -712,6 +754,54 @@ func plainMailHTML(text string) string {
 		text = strings.ReplaceAll(text, "\r\n", "\n")
 		text = strings.ReplaceAll(text, "\r", "\n")
 	}
-	// 继承阅读器的前景色、字号和背景色，避免覆盖暗色和高对比度设置。
-	return `<p style="margin:0;line-height:1.65;white-space:pre-wrap;overflow-wrap:anywhere">` + htmlEscape(text) + "</p>"
+	// plaintext 让每个换行后的段落独立排版。只支持 dir 的客户端及再次
+	// 清洗过的邮件用首个强方向字符兜底（清洗策略不保留 dir=auto）。
+	dir := plainMailDirection(text)
+	const layout = "margin:0;line-height:1.65;white-space:pre-wrap;word-wrap:break-word;overflow-wrap:anywhere;text-align:start;unicode-bidi:plaintext;"
+	// 普通正文限制宽屏行长，颜色继承阅读器。对齐的报表用等宽字体并留足列宽。
+	typography := "font-family:system-ui,Segoe UI,Arial,sans-serif;font-size:1rem;max-width:72ch"
+	if plainMailHasColumns(text) {
+		typography = "font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:0.9375rem"
+	} else if dir == "rtl" {
+		typography += ";margin-left:auto"
+	}
+	return `<p dir="` + dir + `" style="` + layout + typography + `">` + htmlEscape(text) + "</p>"
+}
+
+// 连续两行都有制表符分列，或第二列的左边缘或右边缘对齐。忽略段首缩进和行尾空格。
+func plainMailHasColumns(text string) bool {
+	if !strings.Contains(text, "\t") && !strings.Contains(text, "  ") {
+		return false
+	}
+	prevStart, prevEnd := 0, 0
+	for line := range strings.SplitSeq(text, "\n") {
+		line = strings.Trim(line, " \t")
+		start, end := 0, 0
+		if strings.ContainsRune(line, '\t') {
+			start = -1
+		} else if i := strings.Index(line, "  "); i >= 0 {
+			rest := strings.TrimLeft(line[i:], " ")
+			field, _, _ := strings.Cut(rest, " ")
+			start = utf8.RuneCountInString(line[:len(line)-len(rest)])
+			end = start + utf8.RuneCountInString(field)
+		}
+		if (start != 0 && start == prevStart) || (end != 0 && end == prevEnd) {
+			return true
+		}
+		prevStart, prevEnd = start, end
+	}
+	return false
+}
+
+func plainMailDirection(text string) string {
+	for _, r := range text {
+		prop, _ := bidi.LookupRune(r)
+		switch prop.Class() {
+		case bidi.L:
+			return "ltr"
+		case bidi.R, bidi.AL:
+			return "rtl"
+		}
+	}
+	return "ltr"
 }

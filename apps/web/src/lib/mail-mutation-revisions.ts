@@ -36,7 +36,7 @@ export class MailMutationRevisions {
   private readonly queues = new Map<string, Promise<void>>()
   private readonly flags = new Map<
     string,
-    { initial?: boolean; confirmed?: boolean; optimistic?: boolean }
+    { initial?: boolean; confirmed?: boolean; optimistic?: boolean; snapshots?: WeakMap<object, boolean> }
   >()
   private nextRevision = 0
 
@@ -69,6 +69,8 @@ export class MailMutationRevisions {
     const isCurrent = () => this.isCurrent(key, revision)
     return {
       isCurrent,
+      // 同一串点击共享各查询的初值。仅在整串写入都失败时使用。
+      snapshots: (state.snapshots ??= new WeakMap<object, boolean>()),
       release: () => {
         if (!isCurrent()) return
         this.flags.delete(key)

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import { api } from "./api"
-import { DraftRevision } from "./draft-revision"
+import { DraftRevision, settleDraftBeforeClose } from "./draft-revision"
 import { ApiError } from "./ui-errors"
 
 const payload = {
@@ -255,4 +255,82 @@ test("a non-JSON 2xx draft creation cannot trigger a blind same-token autosave",
   await assert.rejects(update.save(() => api.saveDraft(input, "d"), input, "d"))
   assert.deepEqual(update.planSave(), { baseModseq: 10 })
   assert.equal(update.canReuseSnapshot, false)
+})
+
+const originalFile = {
+  id: "a", messageId: "d", filename: "a.txt", sizeBytes: 1, contentType: "text/plain", createdAt: "",
+}
+
+test("body-only saves cannot adopt a concurrent attachment change or authorize cleanup", async () => {
+  for (const attachments of [[], [{ ...originalFile, id: "b" }], [originalFile, originalFile]]) {
+    const revision = new DraftRevision(11, ["a"])
+    await assert.rejects(revision.save(async () => ({ ...receipt, attachments }), payload, "d"), /附件/)
+    assert.equal(revision.requiresCopy, true)
+    assert.equal(revision.confirmedVersion, undefined)
+    assert.equal(revision.planSave(12), null)
+  }
+})
+
+test("overwriting a conflict stops before writing if another window added a file", () => {
+  const revision = new DraftRevision(10)
+  revision.markConflict()
+  assert.equal(revision.verifyPreservedAttachments({ ...receipt, attachments: [originalFile] }), false)
+  assert.equal(revision.planSave(12), null)
+  assert.equal(revision.requiresCopy, true)
+})
+
+test("confirmed uploads establish the file identities for later body-only saves", async () => {
+  const revision = new DraftRevision()
+  const files = [originalFile, { ...originalFile, id: "b" }]
+  const upload = { filename: "a.txt", contentType: "text/plain", contentBase64: "YQ==" }
+  await revision.save(async () => ({ ...receipt, attachments: files }), {
+    ...payload, attachments: [upload, upload],
+  }, "")
+  const updated = { ...receipt, imapModseq: 13, attachments: [...files].reverse() }
+  await revision.save(async () => updated, payload, "d")
+  assert.equal(revision.confirmedVersion, 13)
+  await assert.rejects(revision.save(async () => ({ ...receipt, imapModseq: 14 }), payload, "d"), /附件/)
+  assert.equal(revision.confirmedVersion, undefined)
+})
+
+test("closing a failed pending autosave cannot enqueue a duplicate save", async () => {
+  let pending: Promise<boolean> | null = Promise.resolve(false)
+  void pending.finally(() => { pending = null })
+  const result = await settleDraftBeforeClose(
+    () => true, () => true, () => pending, () => assert.fail("duplicate save")
+  )
+  assert.equal(result, "failed")
+})
+
+test("close waits for the actual follow-up before showing a discard prompt", async () => {
+  for (const success of [true, false]) {
+    let dirty = true
+    let pending: Promise<boolean> | null = Promise.resolve(false)
+    void pending.finally(() => {
+      pending = Promise.resolve(success)
+      void pending.finally(() => {
+        dirty = !success
+        pending = null
+      })
+    })
+    const result = await settleDraftBeforeClose(
+      () => true, () => dirty, () => pending, () => assert.fail("duplicate save")
+    )
+    assert.equal(result, success ? "saved" : "failed")
+    assert.equal(pending, null)
+  }
+})
+
+test("a superseding send or continued typing keeps the editor open", async () => {
+  let current = true
+  assert.equal(await settleDraftBeforeClose(() => current, () => true, () => null, async () => {
+    current = false
+    return true
+  }), "canceled")
+  let saves = 0
+  assert.equal(await settleDraftBeforeClose(() => true, () => true, () => null, async () => {
+    saves++
+    return true
+  }), "editing")
+  assert.equal(saves, 3)
 })

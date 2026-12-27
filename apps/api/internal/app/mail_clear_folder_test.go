@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -336,6 +337,39 @@ func TestClearExternalFolderSeparatesSharedMirrorNames(t *testing.T) {
 	}
 }
 
+func TestClearExternalFolderSkipsUnusableUIDsBeforeBatchLimit(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	a.updateConfig(func(cfg *Config) { cfg.ExternalIMAPEnabled = true })
+	client := audit118Client(t, a)
+	_, mb := defaultAdminUserAndMailbox(t, a)
+	const account = "clear_unusable_uids"
+	insertExternalIMAPPendingTestAccount(t, a, account, mb.UserID, mb.ID)
+	mirror := reconcileTestFolder(t, a, mb.ID, "外部 · Test · Trash", "trash")
+	reconcileTestState(t, a, account, "Trash", mirror, 2)
+	for _, id := range []string{"a_stale", "b_duplicate", "c_current"} {
+		reconcileTestMessage(t, a, mb.ID, mirror, id)
+	}
+	reconcileTestMapping(t, a, account, "Trash", 1, 1, "a_stale")
+	reconcileTestMapping(t, a, account, "Trash", 2, 2, "b_duplicate")
+	reconcileTestMapping(t, a, account, "Trash", 2, 3, "b_duplicate")
+	reconcileTestMapping(t, a, account, "Trash", 2, 4, "c_current")
+	a.saveExternalIMAPFolderSnapshot(t.Context(), account, []externalIMAPRemoteFolder{{Name: "Trash", Role: "Trash"}})
+	factory := &bulkDeleteBatchingFactory{client: &bulkDeleteBatchingClient{}}
+	a.externalIMAP = factory
+
+	req := map[string]any{"mailboxId": mb.ID, "externalAccountId": account, "remoteFolder": "Trash", "limit": 1, "preview": true}
+	var preview struct{ Remaining, Eligible, Skipped int }
+	if code := client.do("POST", "/api/mail/clear-folder", req, &preview); code != 200 || preview.Remaining != 3 || preview.Eligible != 1 || preview.Skipped != 2 || factory.opens != 0 {
+		t.Errorf("preview status=%d result=%+v connections=%d", code, preview, factory.opens)
+	}
+	delete(req, "preview")
+	var result struct{ Cleared, Remaining int }
+	if code := client.do("POST", "/api/mail/clear-folder", req, &result); code != 200 || result.Cleared != 1 || result.Remaining != 2 || fmt.Sprint(factory.client.deleteAll) != "[[4]]" {
+		t.Fatalf("clear status=%d result=%+v remote deletes=%v", code, result, factory.client.deleteAll)
+	}
+}
+
 // 历史自建目录能使用与外部镜像完全相同的名称。纯本地邮件仍须经过系统回收站。
 func TestLocalMirrorNamesCannotPermanentlyDeleteMail(t *testing.T) {
 	a := newTestApp(t)
@@ -630,4 +664,78 @@ func TestClearExternalFolderUsesRequestedRemoteMapping(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Use a mixed batch with a Maildir-backed message between two runs of
+// database-only rows. The original file still goes through normal deletion.
+func seedMixedClearBatch(tb testing.TB) (*App, *Mailbox, *MailFolder, string) {
+	tb.Helper()
+	a, mb, trash := seedClearBatch(tb, 100)
+	root := tb.TempDir()
+	a.updateConfig(func(cfg *Config) { cfg.MaildirRoot = root })
+	dir := filepath.Join(root, "blue-mail.local", "admin", "Maildir", ".Trash", "cur")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		tb.Fatal(err)
+	}
+	path := filepath.Join(dir, "backed:2,S")
+	if err := os.WriteFile(path, []byte("message"), 0o600); err != nil {
+		tb.Fatal(err)
+	}
+	if _, err := a.db.Exec("UPDATE messages SET raw_path=? WHERE id='bench-msg-50'", path); err != nil {
+		tb.Fatal(err)
+	}
+	return a, mb, trash, path
+}
+
+func TestClearLocalTrashBatchesAroundMaildirFile(t *testing.T) {
+	a, mb, trash, path := seedMixedClearBatch(t)
+	seq := func() int64 {
+		var n int64
+		if err := a.db.QueryRow("SELECT highest_modseq FROM folders WHERE id=?", trash.ID).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	before := seq()
+	queries := countMailQueries(t, a)
+	cleared, remaining, err := a.clearMessagesInFolder(t.Context(), mb, trash, "", "", 99)
+	if got := queries.Load(); err != nil || cleared != 99 || remaining != 1 || got != 10 {
+		t.Fatalf("cleared=%d remaining=%d queries=%d err=%v", cleared, remaining, got, err)
+	}
+	if delta := seq() - before; delta != 99 {
+		t.Fatalf("modseq delta=%d", delta)
+	}
+	if entries, err := os.ReadDir(filepath.Dir(path)); err != nil || len(entries) != 0 {
+		t.Fatalf("Maildir not empty: %v (%v)", entries, err)
+	}
+	var id string
+	if err := a.db.QueryRow("SELECT id FROM messages WHERE folder_id=?", trash.ID).Scan(&id); err != nil || id != "bench-msg-99" {
+		t.Fatalf("remaining id=%q err=%v", id, err)
+	}
+}
+
+func BenchmarkClearMixedLocalTrash(b *testing.B) {
+	a, mb, trash, path := seedMixedClearBatch(b)
+	queries := countMailQueries(b, a)
+	if _, err := a.db.Exec("CREATE TEMP TABLE originals AS SELECT * FROM messages WHERE folder_id=?", trash.ID); err != nil {
+		b.Fatal(err)
+	}
+	var totalQueries int64
+	for b.Loop() {
+		queries.Store(0)
+		cleared, remaining, err := a.clearMessagesInFolder(b.Context(), mb, trash, "", "", 100)
+		if err != nil || cleared != 100 || remaining != 0 {
+			b.Fatalf("cleared=%d remaining=%d err=%v", cleared, remaining, err)
+		}
+		b.StopTimer()
+		totalQueries += queries.Load()
+		if _, err := a.db.Exec("INSERT INTO messages SELECT * FROM originals"); err != nil {
+			b.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("message"), 0o600); err != nil {
+			b.Fatal(err)
+		}
+		b.StartTimer()
+	}
+	b.ReportMetric(float64(totalQueries)/float64(b.N), "queries/op")
 }

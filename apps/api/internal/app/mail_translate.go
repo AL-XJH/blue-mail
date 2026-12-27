@@ -645,6 +645,7 @@ func (a *App) translateHTMLTextNodes(ctx context.Context, policy *HTMLPolicy, bo
 		if err != nil {
 			return "", err
 		}
+		translatedRuns := make(map[*html.Node]int)
 		for i, n := range targets {
 			if i >= len(translated) {
 				break
@@ -653,7 +654,13 @@ func (a *App) translateHTMLTextNodes(ctx context.Context, policy *HTMLPolicy, bo
 			if strings.TrimSpace(value) == "" {
 				continue
 			}
+			if strings.TrimSpace(n.Data) == snippets[i] && strings.TrimSpace(value) != snippets[i] && containsTranslatableLetter(value) {
+				translatedRuns[n.Parent]++
+			}
 			n.Data = strings.Replace(n.Data, snippets[i], value, 1)
+		}
+		for parent, count := range translatedRuns {
+			markTranslatedMailLanguage(parent, target, count)
 		}
 	}
 	var b bytes.Buffer
@@ -666,6 +673,51 @@ func (a *App) translateHTMLTextNodes(ctx context.Context, policy *HTMLPolicy, bo
 		return policy.Sanitize(b.String()), nil
 	}
 	return b.String(), nil
+}
+
+// 仅给整段已翻译的文本标注朗读语言。保留混排、截断及含代码或图片的
+// 容器原有语言，不向表格、列表或内联元素传播新的布局方向。
+func markTranslatedMailLanguage(n *html.Node, target string, translatedRuns int) {
+	if n == nil || n.Type != html.ElementNode {
+		return
+	}
+	paragraph := false
+	switch n.Data {
+	case "p", "div", "h1", "h2", "h3", "h4", "h5", "h6":
+		paragraph = true
+	case "span", "strong", "em", "a", "li", "td", "th":
+	default:
+		return
+	}
+	for child := n.FirstChild; child != nil; child = child.NextSibling {
+		switch child.Type {
+		case html.ElementNode:
+			if child.Data != "br" {
+				return
+			}
+		case html.TextNode:
+			if containsTranslatableLetter(child.Data) {
+				translatedRuns--
+			}
+		}
+	}
+	if translatedRuns != 0 {
+		return
+	}
+	set := func(key, value string) {
+		for i, attr := range n.Attr {
+			if attr.Key == key && attr.Namespace == "" {
+				n.Attr[i].Val = value
+				return
+			}
+		}
+		n.Attr = append(n.Attr, html.Attribute{Key: key, Val: value})
+	}
+	set("lang", target)
+	// 目前支持的目标语言（简繁中文、英文）均为从左至右。
+	if paragraph {
+		set("dir", "ltr")
+	}
 }
 
 func shouldSkipHTMLTranslationElement(tag string) bool {

@@ -52,7 +52,7 @@ export function MailListSearch({
       <div className={cn("group relative min-w-0 flex-1", compact && "max-w-56")}>
         <Search
           className={cn(
-            "pointer-events-none absolute top-1/2 -translate-y-1/2 text-muted-foreground transition-colors group-focus-within:text-brand/80",
+            "pointer-events-none absolute top-1/2 -translate-y-1/2 text-muted-foreground transition-colors group-focus-within:text-brand-strong",
             compact ? "left-2.5 size-3.5" : "left-3 size-4"
           )}
         />
@@ -78,7 +78,10 @@ export function MailListSearch({
           placeholder={uiText(compact ? "搜索邮件..." : "搜索发件人、主题、内容...")}
           aria-label={uiText("搜索邮件")}
           maxLength={MAX_SEARCH_QUERY_LENGTH}
-          className={compact ? "h-8 pl-8 pr-7 text-xs" : "h-9 py-2 pl-9 pr-8 text-sm"}
+          className={cn(
+            "bg-card placeholder:text-muted-foreground hover:border-brand/35 focus-visible:border-brand/60 focus-visible:ring-brand/20",
+            compact ? "h-8 pr-7 pl-8 text-xs md:text-xs" : "h-9 py-2 pr-8 pl-9 text-sm"
+          )}
         />
         {query && (
           <Button
@@ -89,7 +92,7 @@ export function MailListSearch({
               search.setInput("", true)
               inputRef.current?.focus()
             }}
-            className="absolute inset-y-0 right-0.5 my-auto size-6 text-muted-foreground hover:text-foreground"
+            className="absolute inset-y-0 right-0.5 my-auto size-6 rounded-md text-muted-foreground hover:bg-muted hover:text-foreground [&_svg]:size-3.5"
             aria-label={uiText("清除搜索")}
           >
             <X className="size-3.5" />
@@ -98,10 +101,10 @@ export function MailListSearch({
       </div>
       <div
         className={cn(
-          "flex shrink-0 items-center rounded-lg border",
+          "flex shrink-0 items-center rounded-lg border shadow-[var(--control-shadow)] transition-colors hover:border-brand/35 focus-within:border-brand/60",
           active
-            ? "border-brand/30 bg-brand-soft text-brand"
-            : "border-input bg-background/80 text-muted-foreground"
+            ? "border-brand/30 bg-brand-soft text-brand-strong"
+            : "border-input bg-card text-muted-foreground"
         )}
       >
         <DropdownMenu>
@@ -113,9 +116,9 @@ export function MailListSearch({
               title={menuLabel}
               aria-label={menuLabel}
               className={cn(
-                "gap-1.5 px-2 text-xs font-normal",
+                "gap-1.5 rounded-[inherit] px-2 text-xs data-[state=open]:bg-brand-soft data-[state=open]:text-brand-strong",
                 compact ? "h-[30px]" : "h-[34px]",
-                active && "pr-1"
+                active && "rounded-r-none pr-1 hover:bg-brand/10 hover:text-brand-strong"
               )}
             >
               <SlidersHorizontal className="size-4" />
@@ -124,16 +127,20 @@ export function MailListSearch({
                 : !compact && <span className="hidden sm:inline">{uiText("筛选")}</span>}
             </Button>
           </DropdownMenuTrigger>
-          <DropdownMenuContent align="end">
+          <DropdownMenuContent align="end" className="min-w-40 space-y-0.5">
             {availableMailFilters(attachmentsStoredLocally).map((value) => (
               <DropdownMenuItem
                 key={value}
                 role="menuitemradio"
                 aria-checked={value === filter}
+                className={cn(
+                  "min-h-9 gap-3 px-2.5",
+                  value === filter && "bg-brand-soft font-medium text-brand-strong"
+                )}
                 onSelect={() => onFilterChange(value)}
               >
                 {uiText(filterLabels[value])}
-                {value === filter && <Check className="ml-auto text-brand" />}
+                {value === filter && <Check className="ml-auto text-brand-strong" />}
               </DropdownMenuItem>
             ))}
           </DropdownMenuContent>
@@ -144,7 +151,7 @@ export function MailListSearch({
             size="icon"
             variant="ghost"
             aria-label={uiText("清除筛选 {0}", [label])}
-            className="size-7"
+            className="relative size-7 rounded-l-none before:absolute before:left-0 before:h-3.5 before:w-px before:bg-brand/25 hover:bg-brand/10 hover:text-brand-strong [&_svg]:size-3.5"
             onClick={() => {
               onFilterChange("all")
               trigger.current?.focus()

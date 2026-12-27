@@ -158,7 +158,39 @@ func TestSanitizeSenderLogoSVGContrast(t *testing.T) {
 	for _, tc := range []struct{ name, attrs, shapes, want string }{
 		{"default black", "", `<path d="M0 0h4v4z"/>`, "light-dark(transparent,#e2e8f0)"},
 		{"inline charcoal", "", `<path style="fill:#24292e"/>`, "light-dark(transparent,#e2e8f0)"},
+		{"inline white group", "", `<g style="fill: white; fill-rule:evenodd"><path/></g>`, "light-dark(#334155,transparent)"},
+		{"inline stroke", "", `<path style="fill:none; stroke: #222; stroke-width:2"/>`, "light-dark(transparent,#e2e8f0)"},
+		{"inline theme stroke", "", `<path style="fill:none; STROKE : currentColor; stroke-linecap:round"/>`, "color-scheme:light dark;"},
+		{"inline stroke and default fill", "", `<path style="stroke:#fff;stroke-width:1"/>`, ""},
+		{"inline two colors", "", `<path style="fill:white;stroke:black"/>`, ""},
+		{"custom root background", `style="fill:white;background:#234"`, `<path/>`, "fill:white;background:#234"},
+		{"custom root with color path", `style="fill:white"`, `<path fill="#367"/>`, "fill:white"},
+		{"graphite", "", `<path fill="#343434"/>`, "light-dark(transparent,#e2e8f0)"},
+		{"charcoal stroke", `fill="none"`, `<path stroke="#222"/>`, "light-dark(transparent,#e2e8f0)"},
+		{"off white", "", `<path fill="#f8f8F5"/>`, "light-dark(#334155,transparent)"},
+		{"pale gray", `fill="#eee"`, `<path/>`, "light-dark(#334155,transparent)"},
+		{"rgb charcoal", "", `<path fill="RGB(32, 34, 36)"/>`, "light-dark(transparent,#e2e8f0)"},
+		{"rgb pale", "", `<path fill="rgb(248 248 248)"/>`, "light-dark(#334155,transparent)"},
+		{"rgb brand", "", `<path fill="rgb(20,80,85)"/>`, ""},
+		{"rgb alpha", "", `<path fill="rgb(10 10 10 / 0.1)"/>`, ""},
+		{"rgb out of range", "", `<path fill="rgb(256,256,256)"/>`, ""},
+		{"rgb mixed syntax", "", `<path fill="rgb(12 12,12)"/>`, ""},
+		{"navy", "", `<path fill="#036"/>`, ""},
+		{"medium gray", "", `<path fill="#777"/>`, ""},
+		{"translucent", "", `<path fill="#11111180"/>`, ""},
+		{"invalid hex", "", `<path fill="#ggg"/>`, ""},
+		{"two tones", "", `<path fill="#101010"/><path fill="#eee"/>`, ""},
 		{"inherited white", `fill="#FFF"`, `<path/>`, "light-dark(#334155,transparent)"},
+		{"group white", "", `<g fill="#fff"><g><path/></g></g>`, "light-dark(#334155,transparent)"},
+		{"group and black sibling", "", `<g fill="#fff"><path/></g><path/>`, ""},
+		{"group theme color", "", `<g fill="currentColor"><g><path/></g></g>`, "color-scheme:light dark;"},
+		{"theme path", `fill="none"`, `<path fill="currentColor"/>`, "color-scheme:light dark;"},
+		{"root theme color", `fill=" currentColor "`, `<path/>`, "color-scheme:light dark;"},
+		{"theme stroke", "", `<path fill="none" stroke="currentColor"/>`, "color-scheme:light dark;"},
+		{"mixed fixed white", "", `<path fill="currentColor"/><path fill="#fff"/>`, ""},
+		{"mixed fixed black", "", `<path/><path fill="currentColor"/>`, ""},
+		{"theme and gradient", "", `<path fill="currentColor"/><path fill="url(#g)"/>`, ""},
+		{"theme with own background", `style="background:white"`, `<path fill="currentColor"/>`, "background:white"},
 		{"two colors", "", `<path/><path fill="#fff"/>`, ""},
 		{"brand colors", "", `<path fill="#000"/><path fill="#2563eb"/>`, ""},
 		{"gradient", "", `<defs><linearGradient id="g"/></defs><path fill="url(#g)"/>`, ""},
@@ -177,9 +209,40 @@ func TestSanitizeSenderLogoSVGContrast(t *testing.T) {
 			if err := xml.Unmarshal(clean, &root); err != nil {
 				t.Fatal(err)
 			}
-			if !strings.Contains(root.Style, tc.want) || tc.want == "" && root.Style != "" {
+			switch tc.want {
+			case "light-dark(transparent,#e2e8f0)":
+				tc.want = "color-scheme:light dark;background-color:#e2e8f0;background-color:" + tc.want
+			case "light-dark(#334155,transparent)":
+				tc.want = "color-scheme:light dark;background-color:#334155;background-color:" + tc.want
+			}
+			if root.Style != tc.want {
 				t.Errorf("unexpected style: %s", clean)
 			}
 		})
+	}
+}
+
+func TestSanitizeSenderLogoSVGInlineRootStyle(t *testing.T) {
+	for _, tc := range []struct{ style, prefix string }{
+		{"fill:#222", "color-scheme:light dark;background-color:#e2e8f0;background-color:light-dark(transparent,#e2e8f0);"},
+		{"fill: none; stroke: white; stroke-width:2", "color-scheme:light dark;background-color:#334155;background-color:light-dark(#334155,transparent);"},
+		{"fill:currentColor;", "color-scheme:light dark;"},
+	} {
+		raw := "<svg style='" + tc.style + "' aria-label='A &amp; style=&quot;B&quot;'><path d='M0 0h6v6z'/></svg>"
+		clean, err := sanitizeSenderLogoSVG([]byte(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertWellFormedSVG(t, string(clean))
+		var root struct {
+			Style string `xml:"style,attr"`
+			Label string `xml:"aria-label,attr"`
+		}
+		if err := xml.Unmarshal(clean, &root); err != nil {
+			t.Fatal(err)
+		}
+		if root.Style != tc.prefix+tc.style || root.Label != "A & style=\"B\"" {
+			t.Errorf("lost style or label: %s", clean)
+		}
 	}
 }

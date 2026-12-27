@@ -225,6 +225,7 @@ func TestInlineAttachmentRejectsSpoofedImageBytes(t *testing.T) {
 // 启动迁移必须能从 raw MIME 把两者补回来，否则老邮件永远是碎图。
 func TestInlineImageMigrationRepairsLegacyRows(t *testing.T) {
 	a, ctx, mailboxID := invariantFixture(t)
+	stopTestWorkers(a)
 	messageID, _, _ := insertInboxMessage(t, a, ctx, mailboxID, "<legacy-inline@example.test>", true)
 	var rawPath string
 	if err := a.db.QueryRowContext(ctx, `SELECT raw_path FROM messages WHERE id=?`, messageID).Scan(&rawPath); err != nil {
@@ -251,8 +252,10 @@ func TestInlineImageMigrationRepairsLegacyRows(t *testing.T) {
 		VALUES(?,?,?,?,?,?,?)`, attID, messageID, "attachment.bin", "image/png", len(decoded), storagePath, now); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := a.db.ExecContext(ctx, `UPDATE messages SET body_html=?,has_attachments=1 WHERE id=?`,
-		`<html><body><p>Hello inline</p><img alt="logo"><img alt="missing"></body></html>`, messageID); err != nil {
+	const legacyBody = `<html><body><p>旧正文</p><img alt="logo"><img alt="missing"></body></html>`
+	const otherBytes = 127
+	if _, err := a.db.ExecContext(ctx, `UPDATE messages SET body_html=?,size_bytes=?,has_attachments=1 WHERE id=?`,
+		legacyBody, len(legacyBody)+otherBytes, messageID); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := a.db.ExecContext(ctx, `DELETE FROM system_settings WHERE key=?`, inlineImageMigrationMarker); err != nil {
@@ -264,11 +267,15 @@ func TestInlineImageMigrationRepairsLegacyRows(t *testing.T) {
 	}
 
 	var body, contentID string
-	if err := a.db.QueryRowContext(ctx, `SELECT body_html FROM messages WHERE id=?`, messageID).Scan(&body); err != nil {
+	var size int
+	if err := a.db.QueryRowContext(ctx, `SELECT body_html,size_bytes FROM messages WHERE id=?`, messageID).Scan(&body, &size); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(body, `src="cid:logo@example.test"`) {
 		t.Fatalf("migration did not restore cid reference: %q", body)
+	}
+	if want := len(body) + otherBytes; size != want {
+		t.Fatalf("size_bytes=%d, want %d", size, want)
 	}
 	if err := a.db.QueryRowContext(ctx, `SELECT COALESCE(content_id,'') FROM attachments WHERE id=?`, attID).Scan(&contentID); err != nil {
 		t.Fatal(err)
