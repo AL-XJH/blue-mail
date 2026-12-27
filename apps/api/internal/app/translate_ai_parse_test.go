@@ -57,6 +57,24 @@ func TestParseTranslateAIArrayPlainLines(t *testing.T) {
 	}
 }
 
+func TestParseTranslateAIChatContentStream(t *testing.T) {
+	raw := []byte("data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}\n\n" +
+		"data: {\"choices\":[{\"delta\":{\"content\":\"你好\"}}]}\n\n" +
+		"data: {\"choices\":[{\"delta\":{\"content\":\"，世界\"},\"finish_reason\":\"stop\"}]}\n\n" +
+		"data: [DONE]\n\n")
+	got, err := parseTranslateAIChatContent(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != "你好，世界" {
+		t.Fatalf("got %q", got)
+	}
+	plain := []byte(`{"choices":[{"message":{"content":"普通 JSON 内容"}}]}`)
+	if got, err := parseTranslateAIChatContent(plain); err != nil || got != "普通 JSON 内容" {
+		t.Fatalf("json: %q %v", got, err)
+	}
+}
+
 func TestParseTranslateAIArrayEmptyFallback(t *testing.T) {
 	chunk := []string{"one", "two"}
 	got, err := parseTranslateAIArray(`["一","   "]`, chunk)

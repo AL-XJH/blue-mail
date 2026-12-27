@@ -130,7 +130,18 @@ func (a *App) translateMailContent(w http.ResponseWriter, r *http.Request, bodyT
 		maxChars = 8000
 	}
 	text, truncated := truncateRunes(text, maxChars)
+	// 纯文本与 HTML 文本节点互不依赖，并行翻译可避免串行等待两次 AI 管线。
+	var translatedHTML string
+	var htmlErr error
+	htmlDone := make(chan struct{})
+	go func() {
+		defer close(htmlDone)
+		if strings.TrimSpace(bodyHTML) != "" {
+			translatedHTML, htmlErr = a.translateHTMLTextNodes(r.Context(), a.policy, bodyHTML, target, maxChars)
+		}
+	}()
 	translated, source, provider, err := a.translateTexts(r.Context(), []string{text}, target)
+	<-htmlDone
 	if err != nil || len(translated) == 0 {
 		if a.log != nil {
 			a.log.Warn("mail translation failed", "target", target, "error", err)
@@ -138,12 +149,8 @@ func (a *App) translateMailContent(w http.ResponseWriter, r *http.Request, bodyT
 		respondError(w, http.StatusBadGateway, "translation service unavailable, please retry later")
 		return
 	}
-	translatedHTML := ""
-	if strings.TrimSpace(bodyHTML) != "" {
-		translatedHTML, err = a.translateHTMLTextNodes(r.Context(), a.policy, bodyHTML, target, maxChars)
-		if err != nil && a.log != nil {
-			a.log.Warn("mail HTML translation failed", "target", target, "error", err)
-		}
+	if htmlErr != nil && a.log != nil {
+		a.log.Warn("mail HTML translation failed", "target", target, "error", htmlErr)
 	}
 	respondJSON(w, http.StatusOK, translateMailMessageResponse{
 		TranslatedText: translated[0],
