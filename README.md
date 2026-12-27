@@ -11,7 +11,7 @@
 </p>
 
 <p align="center">
-  <a href="#快速开始"><strong>快速开始</strong></a> · <a href="#部署与运维">部署运维</a> · <a href="docs/API.md">API</a> · <a href="https://github.com/AL-XJH/blue-mail/releases/latest">发布页</a>
+  <a href="#快速开始"><strong>快速开始</strong></a> · <a href="#部署与运维">部署运维</a> · <a href="docs/backup.md">备份指南</a> · <a href="docs/API.md">API</a> · <a href="https://github.com/AL-XJH/blue-mail/releases/latest">发布页</a>
 </p>
 
 <p align="center">
@@ -160,16 +160,28 @@ curl -fsSL https://raw.githubusercontent.com/AL-XJH/blue-mail/main/install.sh | 
 
 ### 备份与恢复
 
-邮件、附件、账号配置和密钥都保存在服务器上。建议在正式使用前设置定期备份，并把备份复制到另一台安全的主机。
+邮件、附件、账号配置和密钥都保存在服务器上。正式使用前请设置定期备份，并把备份复制到另一台安全的主机。
 
-先按[部署指南](deploy/README.md#安装并手动跑一份)安装备份工具，然后运行下面的命令。示例会保留最近 14 天的备份。
+Blue Mail 提供两种备份方式，按你的恢复目标选择即可。
+
+#### 加密备份与远端存储
+
+推荐使用[加密备份命令行指南](docs/backup.md)。它支持创建 SQLite 在线快照，将备份上传到 S3、WebDAV 或 Google Drive，再回读校验并解包到隔离目录，适合定期备份和恢复演练。备份地点的配置格式见[示例文件](docs/backup-destinations.example.json)。
+
+在线快照不包含部署密钥、Postfix 队列，也不包含尚未同步到本机的远端 IMAP 邮件。需要整机恢复时，还要另外保管部署配置和密钥。
+
+#### 宿主机完整恢复集
+
+如果需要迁移整台服务器，请使用[Docker 部署指南中的完整备份流程](deploy/README.md#备份与恢复宿主-cron-完整恢复集)。它会收集 Compose 配置、证书、DKIM 私钥、Maildir 和运行数据，适合在新主机上重建完整实例。该流程与加密备份命令行工具使用不同的备份格式，不能混用。
+
+下面的命令会保留最近 14 天的备份。备份内容包含敏感配置，请在传输或长期保存前加密备份目录。
 
 ```bash
 APP_DIR=/opt/blue-mail CONTAINER=blue-mail-blue-mail-1 \
   BACKUP_DIR=/root/blue-mail-backups KEEP_DAYS=14 /usr/local/bin/blue-mail-backup
 ```
 
-备份文件包含全部邮件和敏感配置。请在传输或长期保存前加密备份目录。恢复到新服务器时，使用新的安装目录并按照[恢复指南](deploy/README.md#丢主机后恢复到新目录)操作，保留原服务器上的数据作为回退方案。
+恢复到新服务器时，请使用新的安装目录，并按照[恢复指南](deploy/README.md#丢主机后恢复到新目录)操作。确认新实例运行正常后，再处理旧服务器上的数据。
 
 <details>
 <summary><strong>手动部署</strong>　自己管理 Docker Compose 配置</summary>
@@ -265,9 +277,11 @@ docker build -f deploy/all-in-one/Dockerfile -t blue-mail:test .
 
 | 主题 | 相关指南 |
 | --- | --- |
-| 安装与维护 | [Docker 部署、备份与恢复](deploy/README.md) · [Debian 原生部署](docs/native-deployment.md) |
+| 安装与维护 | [Docker 部署](deploy/README.md) · [Debian 原生部署](docs/native-deployment.md) |
+| 备份与恢复 | [加密备份指南](docs/backup.md) · [备份地点示例](docs/backup-destinations.example.json) · [维护计划示例](deploy/maintenance-plan.example.json) |
 | 邮箱管理 | [跨域统一收件](docs/DOMAIN_COLLECTION.md) · [发件人品牌图标](docs/sender-avatars.md) |
-| 开发与发布 | [API 使用指南](docs/API.md) · [OpenAPI 规范](docs/openapi.json) · [镜像构建与发布](docs/docker-release-build.md) |
+| API 与接口 | [API 使用指南](docs/API.md) · [OpenAPI 规范](docs/openapi.json) |
+| 开发与发布 | [镜像构建与发布](docs/docker-release-build.md) · [前端组件规则](apps/web/SHADCN_RULES.md) · [Web 脚本说明](apps/web/scripts/README.md) |
 
 ## 许可与致谢
 
@@ -276,6 +290,9 @@ Blue Mail 派生自 [LanQin996/LanQin-Email](https://github.com/LanQin996/LanQin
 <p align="center">
   <a href="#快速开始">快速开始 ↑</a>　·　<a href="assets/brand/blue-mail-logo.svg">查看 Blue Mail 标志</a>
 </p>
+
+
+
 
 
 
