@@ -174,11 +174,6 @@ python3 -u /srv/fix117-backup-code/verify-recovery.py \
 
 ```text
 ghcr.io/al-xjh/blue-mail:latest
-ghcr.io/al-xjh/blue-mail-api:latest
-ghcr.io/al-xjh/blue-mail-web:latest
-ghcr.io/al-xjh/blue-mail-postfix:latest
-ghcr.io/al-xjh/blue-mail-dovecot:latest
-ghcr.io/al-xjh/blue-mail-rspamd:latest
 ```
 
 如果拉取时报：
@@ -207,24 +202,6 @@ docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
 ```
 
 这样会使用 `deploy/all-in-one/Dockerfile` 构建单容器镜像。
-
-## 可选：多容器调试部署
-
-如果需要分别查看 Postfix / Dovecot / Rspamd 日志，可以使用 stack 编排。
-
-拉取镜像版：
-
-```bash
-cd deploy
-docker compose -f docker-compose.stack.yml up -d
-```
-
-源码构建版：
-
-```bash
-cd deploy
-docker compose -f docker-compose.stack.yml -f docker-compose.stack.build.yml up -d --build
-```
 
 ## DNS
 
@@ -270,7 +247,7 @@ docker exec <container> /usr/local/bin/blue-mail-healthcheck
 # Rspamd 的 configdump options 中 nameserver 应为 127.0.0.1:5353。
 ```
 
-从旧版本升级：把 `.env` 中显式的宿主网桥 DNS 地址改为 `127.0.0.1:5353` 后重建容器；确认内置递归、DNSSEC 与 RBL 查询可用后，才停用旧专用宿主 Unbound，并保留配置作回退。不要停止无关 SmartDNS。split stack 不使用 all-in-one 的内置进程，仍需通过 `BLUE_MAIL_STACK_RSPAMD_DNS` 配置独立递归服务，不能照抄 loopback。
+从旧版本升级：把 `.env` 中显式的宿主网桥 DNS 地址改为 `127.0.0.1:5353` 后重建容器；确认内置递归、DNSSEC 与 RBL 查询可用后，才停用旧专用宿主 Unbound，并保留配置作回退。不要停止无关 SmartDNS。
 
 ### 2. 判定结果要写进邮件头
 
@@ -318,7 +295,6 @@ docker exec <container> rspamd --version
 
 **单容器模式**：镜像里已经装了 redis-server（官方源，8.x），由 supervisord 托管，配置在 `/etc/redis-blue-mail.conf`——只 bind `127.0.0.1`、不映射端口、AOF 落在 `/data/redis`。rspamd 通过 `BLUE_MAIL_REDIS_ADDR=127.0.0.1:6379` 连它。**整个服务仍然只有一个容器。**
 
-**多容器（stack）模式**：`docker-compose.stack.yml` 里单独有一个 `redis` 服务（`./redis` 挂载 + `appendonly yes`），此时把 `BLUE_MAIL_REDIS_ADDR` 改成 `redis:6379`。
 
 `BLUE_MAIL_REDIS_ADDR` 留空则自动摘掉相关配置，rspamd 退回纯规则匹配。
 
@@ -438,8 +414,6 @@ BLUE_MAIL_NOTIFICATION_SECRET_KEY=replace-with-a-long-random-secret
 
 重启服务后，拥有“管理收件规则”权限的用户可在“个人中心 > 收件规则”中填写自己的 Bot Token 和 Chat ID，并把“发送 Telegram 通知”添加为规则动作。Token 使用该主密钥加密后保存；更换或丢失主密钥会导致已有 Token 无法解密。通知先写入 outbox，再异步投递并按退避策略最多重试 10 次。
 
-Split stack 使用 `docker-compose.stack.yml` 时，API 容器默认会把 `BLUE_MAIL_SMTP_HOST` 覆盖为 `postfix`，让 Webmail 和 SMTP 提交都 relay 到 Postfix service。只有改用外部 SMTP 时才需要在 `.env` 明确填写 `BLUE_MAIL_STACK_SMTP_HOST` / `BLUE_MAIL_STACK_SMTP_PORT`。
-
 如果发送队列里出现 relay 失败，通常是 Postfix 会话被中断或外部 SMTP 配置错误。优先检查：
 
 ```bash
@@ -475,5 +449,5 @@ API 提供三个无需认证的健康端点，响应不会包含数据库 DSN、
 - `GET /readyz`：检查数据库连接、schema 初始化/外部数据库版本、附件与 Maildir 目录，以及所有实际启用的后台 worker；任一检查失败返回 `503`，适合作为 readiness probe 和负载均衡摘流量依据。
 - `GET /healthz`：保留给旧部署的兼容入口，语义与 `/readyz` 相同。
 
-Compose 已为单容器及 split stack 配置 healthcheck。单容器还会检查 Nginx、Postfix、Dovecot 和 Rspamd；split stack 会分别检查 API、Web、反向代理及邮件组件。初次启动或数据库迁移期间短暂显示 `starting` 属正常现象。
+Compose 已为单容器配置 healthcheck，检查 Nginx、Postfix、Dovecot 和 Rspamd。初次启动或数据库迁移期间短暂显示 `starting` 属正常现象。
 

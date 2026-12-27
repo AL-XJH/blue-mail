@@ -106,36 +106,10 @@ jobs:
             suffix: ""
             context: .
             file: ./deploy/all-in-one/Dockerfile
-          - name: api
-            suffix: -api
-            context: .
-            file: ./deploy/api.Dockerfile
-          - name: web
-            suffix: -web
-            context: .
-            file: ./deploy/web.Dockerfile
-          - name: postfix
-            suffix: -postfix
-            context: ./deploy/postfix
-            file: ./deploy/postfix/Dockerfile
-          - name: dovecot
-            suffix: -dovecot
-            context: ./deploy/dovecot
-            file: ./deploy/dovecot/Dockerfile
-          - name: rspamd
-            suffix: -rspamd
-            context: ./deploy/rspamd
-            file: ./deploy/rspamd/Dockerfile
 
     steps:
       - name: Checkout
         uses: actions/checkout@v7
-
-      # Only target-image package installation needs emulation; compilation is native.
-      - name: Setup QEMU
-        uses: docker/setup-qemu-action@v4
-        with:
-          platforms: arm64
 
       - name: Setup Docker Buildx
         uses: docker/setup-buildx-action@v4

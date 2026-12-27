@@ -20,8 +20,6 @@
 在有 Docker Engine 的环境中，先运行不推送镜像的验证：
 
 ```bash
-docker buildx build --platform linux/amd64,linux/arm64 --file deploy/api.Dockerfile --output type=cacheonly .
-docker buildx build --platform linux/amd64,linux/arm64 --file deploy/web.Dockerfile --output type=cacheonly .
 docker buildx build --platform linux/amd64,linux/arm64 --file deploy/all-in-one/Dockerfile --output type=cacheonly .
 ```
 
@@ -33,8 +31,7 @@ docker buildx build --platform linux/amd64,linux/arm64 --file deploy/all-in-one/
 
 ## 回滚
 
-构建问题可同时回退 `.github/workflows/docker.yml`、`deploy/api.Dockerfile`、
-`deploy/web.Dockerfile`、`deploy/all-in-one/Dockerfile` 的本次优化，再使用新的
+构建问题可回退 `.github/workflows/docker.yml`、`deploy/all-in-one/Dockerfile` 的本次优化，再使用新的
 版本 tag 发布；不要移动已发布 tag。旧发布流程不使用 `:buildcache`，无需删除
 该缓存即可回退。运行环境需要回滚时，将镜像固定到上一已验证版本，保留现有
 配置和数据卷；本次修改不包含数据库迁移。
