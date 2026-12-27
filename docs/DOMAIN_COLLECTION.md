@@ -6,18 +6,27 @@
 
 ## 接口与权限
 
-管理接口位于 `/api/admin`；相同能力提供于 `/api/open/v1`（兼容 `/api/open`）。必须为管理员且具有对应域名权限；Open API 还需要 `domains:read` / `domains:write` scope。
+管理接口位于 `/api/admin`；相同能力提供于 `/api/open/v1`（兼容 `/api/open`）。必须为超级管理员且具有对应域名权限；Open API 还需要 `domains:read` / `domains:write` scope。
 
 | 方法 | 相对路径 | 内容 |
 | --- | --- | --- |
 | GET | `/domains/{id}/collection` | `{ "enabled": false, "targetMailboxId": "" }`，未配置即关闭 |
 | POST | `/domains/{id}/collection` | `{ "enabled": true, "targetMailboxId": "mbx_..." }`；关闭时传 `enabled:false` |
 | GET | `/domain-collection-targets` | `{ "items": [{ "id": "mbx_...", "address": "archive@local.test" }] }`，按地址排序、最多 1000 个有效站内邮箱 |
-| GET | `/local-delivery-jobs` | 最近 100 个开发模式本地任务的状态、尝试次数、原因代码；不返回邮件内容 |
+| GET | `/local-delivery-jobs` | 分页查询开发模式本地任务的状态、尝试次数、原因代码；不返回邮件内容 |
 
-读操作需要域名查看权限，修改需要域名更新权限。非法目标返回 400；引用中的邮箱删除、停用或转移，以及目标用户/域名停用、删除返回 409；必须先更换或解除配置。管理端及 Open API 采用同一检查。域名原有状态接口不承载此配置。
+读操作需要 `admin.domains.view`，修改需要 `admin.domains.update`。POST 返回更新后的配置，省略 `enabled` 也会关闭。非法目标返回 400；引用中的邮箱删除、停用或转移，以及目标用户/域名停用、删除返回 409；必须先更换或解除配置。管理端及 Open API 采用同一检查。域名原有状态接口不承载此配置。
 
-数据库 `domain_collections` 按来源域名保存唯一目标 ID；`domain_collection_audit` 保存变更审计。禁用删除配置行，不删除已投递邮件。外部数据库升级至 schema v12；SQLite 启动时增量创建相应表。
+数据库 `domain_collections` 按来源域名保存唯一目标 ID；`domain_collection_audit` 保存变更审计。禁用删除配置行，不删除已投递邮件。SQLite 启动时增量创建相应表。
+
+### 本地投递任务查询
+
+按创建时间、ID 倒序返回 `{items,limit,nextCursor,hasMore}`。保持过滤条件，用 `nextCursor` 作下一页的 `cursor`。`limit` 默认 100，范围 1–100。非法游标、范围或枚举返回 400。
+
+- `jobId` 精确匹配，`relatedJobId` 查同一次发送的所有目标（含自身），各最多 64 字节。可叠加 `targetMailboxId` 和非负尝试次数区间 `minAttempts`、`maxAttempts`（含边界）。
+- `status` 支持 `all/pending/queued/sending/delivered/failed/canceled/restore_paused`，`pending` 合并 queued 和 sending。`deliveryState` 可选 `ready/backoff/in_flight/lease_expired`。
+- `errorCode` 支持 `all/none/local_delivery_failed/mailbox_quota_exceeded`。退避中的任务也可能有错误。
+- 每项含 `id/targetMailboxId/status/attempts/maxAttempts/lastError/createdAt/updatedAt`，按需返回 `deliveryState/nextAttemptAt/nextAttemptInSeconds/leaseRemainingSeconds`。
 
 ## 投递与故障
 
@@ -31,12 +40,9 @@
 
 ## 部署与回滚
 
-1. 备份数据库和邮件服务配置。先部署新 API，等待兼容迁移成功；所有规则保持关闭。不要让引用新表的 Postfix 映射先于迁移上线。
-2. 更新 Postfix 镜像/配置，包含 `sqlite-collection-bcc.cf`、三种数据库对应的 `configure-db.sh` 映射和 `main.cf`。使用现有部署环境文件，不覆盖 `deploy/.env`；确认数据库映射查询成功后 reload。
-3. 在隔离 Postfix/Dovecot 环境验证三个数据库：同/跨域、未知地址、共同目标、直接目标、别名、加号、多收件人，以及链路与环路；通过 Maildir 和 IMAP 核实实际数量与邮件头，制造配额/临时故障，核实独立重试和日志。逐域开启。
-4. 功能回滚先关闭统一收件规则，检查并处理已有队列，再撤回邮件服务的映射配置；保留已升级 API、v12 表及已投递邮件。旧 API 的 schema 校验不支持直接降级到 v11，不应在运行中的新库上启动旧二进制或删除表。
-
-SQLite 路由/SQL 映射单元测试与浏览器模拟响应测试不能替代真实 SMTP、Dovecot、IMAP 和 PostgreSQL/MySQL 验证。上线前必须执行上述隔离验证。
+1. 记录当前镜像并备份配置、数据库和邮件。按[部署指南](../deploy/README.md)更新整个一体化服务，保留现有挂载。随附 Postfix、Dovecot 的数据库脚本只支持 SQLite。
+2. 等待 API 就绪，确认 Postfix 的 `main.cf` 和 `sqlite-collection-bcc.cf` 等映射使用同一数据库。先在隔离环境验证同域、跨域、未知地址、别名、加号、多收件人和环路，通过 Maildir、IMAP 及日志核实去重和失败重试，再逐域开启。
+3. 回滚功能时先关闭规则，检查已有队列。保留迁移后的表及已投递邮件，降级镜像前另行验证数据库兼容性。
 
 ## 已部署实例的域名分类修复
 

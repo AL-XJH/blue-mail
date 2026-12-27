@@ -7,16 +7,13 @@
 
 ```
 发件人地址 -> domain / name
-           -> sender_logo_map.json（域名优先，名称兜底）
+           -> sender_logo_map.json（仅域名为空时按名称查找）
            -> logos/<slug>.svg|png|ico
            -> 同源返回（SVG 清洗 + CSP + ETag）
            -> <img>；无命中则前端首字母头像
 ```
 
-- `apps/api/internal/app/sender_logo_map.json`：已提交的映射表，当前覆盖
-  16,707 个注册域和 11,169 个名称（2026-12 精简：去掉共用占位图、DNS 已失效、
-  假 logo，以及 967 个体育队徽/联赛标与 4 个联盟标；一个品牌可挂多个注册域，
-  别名经 DNS 存活 + 跳转/标题双规则校验后才收录）。
+- `apps/api/internal/app/sender_logo_map.json`：随 API 编译嵌入。修改映射需重新构建、部署 API，下载图标包只更新文件。
 - `apps/api/internal/app/sender_avatar.go`：`GET /api/mail/sender-avatar?domain=&name=`，
   需要 `mail.access` + `mail.read`。
 - `apps/web/src/components/sender-avatar.tsx`：列表 28px、详情 40px；图片加载失败或
@@ -25,16 +22,12 @@
 
 ## 数据与安全
 
-- 图标文件在 `logos/`，不提交到 git（约 47.8MB / 16,557 个文件，`du` 约 89MB），按需同步到运行机。
-  SVG 已按 viewBox 宽度自适应精度压过一遍（121.8MB -> 57.5MB，省 52.8%）。
-- 只使用 LogoHub 元数据里带官方来源的域名；免费邮箱与 ESP（Gmail、Outlook、QQ、163、
-  SendGrid、Amazon SES 等）直接跳过，避免把个人邮箱显示成品牌。
-- 域名映射只保留注册域，解析时再逐级匹配父域；`accounts.google.com -> google.com`、
-  `support.apple.com -> apple.com` 不会再被子域产品页误配。
+- 按域名逐级尝试父域。免费邮箱、未知域名、非法输入或缺少可用文件返回 404，不能靠显示名覆盖已提供的域名。`domain` 最长 253 字节，`name` 最长 256 字节。
+- Web 有域名才发请求。失败的 URL 在当前页面内跨组件记忆，更新图标后可刷新页面重试。
 - SVG 在服务端过 XML token 清洗：删除 `script`、`foreignObject`、`iframe`、`object`、
   `embed`、`on*` 事件属性和外部 `href`，并附带
   `CSP: default-src 'none'; style-src 'unsafe-inline'; sandbox`、`nosniff`。
-- 返回 `ETag` + 30 天 immutable 缓存；未命中和免费邮箱返回 404，前端不额外请求。
+- SVG 不可用时继续尝试 PNG、ICO。API 设置 `Cross-Origin-Resource-Policy: same-origin`、`Cache-Control: private, no-cache` 和 `ETag`，条件请求可返回 304。一体化 Nginx 对 API 另加 `no-store`。
 
 ## 更新映射表
 
@@ -45,49 +38,25 @@ python3 scripts/build-sender-logo-map.py \
   --index /path/to/logohub/index.csv \
   --llms /path/to/logohub/llms-full.txt \
   --assets logos \
-  --out apps/api/internal/app/sender_logo_map.json
+  --out /tmp/blue-mail-base-map.json
 ```
 
-脚本会丢弃没有本地文件的 slug，并给 GitHub、Google、Microsoft、腾讯云、DMIT、
-Gate、AdsPower、Ciallo 等大牌做手工覆盖。新增品牌时优先改脚本里的
-`MANUAL_DOMAINS` / `MANUAL_NAMES`，不要手改生成的 JSON。
+上面仅生成基础表。额外来源可用 `scripts/fetch-sender-favicons.py`（`--domains --assets --out-json`）和 `scripts/fetch-logotyp-logos.py`（`--out`）采集。用 `scripts/merge-sender-logo-sources.py` 的 `--base-map --assets --out --favicons-json --logotyp-json` 指定输入和输出，先检查合并结果，再决定是否加 `--apply`。不要直接用基础表覆盖现有映射。
 
 ## 同步图标
 
-运行机（当前 US-搬瓦工 /opt/blue-mail）本地已有 `logos/`；生产容器通过 compose 挂载该目录。后台「设置 → 基础 → 品牌图标库 → 从 GitHub 下载并应用」会把压缩包解到该目录，因此挂载必须可写，不能加 `:ro`：
+Compose 将 `./logos` 可写挂载到 `/app/logos`，并设置 `BLUE_MAIL_SENDER_LOGO_DIR=/app/logos`。原生部署默认使用数据目录下的 `logos/`。后台「设置 → 基础 → 品牌图标库」可下载并应用图标包。
 
-```yaml
-volumes:
-  - ./logos:/app/logos
-environment:
-  BLUE_MAIL_SENDER_LOGO_DIR: /app/logos
-```
-
-部署新机器时把 `logos/` 放到 compose 同级目录即可，不需要打进镜像：
-
-```bash
-# 目标机有 rsync 时
-rsync -a --delete logos/ user@host:/opt/blue-mail/logos/
-
-# BWG 生产机没有 rsync（2026-12-01 实测），用 tar 流
-tar -C logos -cf - . | gzip -1 | \
-  sshpass -e ssh ... 'tar -xzf - -C /opt/blue-mail/logos'
-```
+- `GET /api/admin/settings/sender-logos` 需要 `admin.settings.view`，返回 `dir/source/installed/files`。
+- `POST /api/admin/settings/sender-logos` 需要 `admin.settings.update`。默认从 GitHub 主分支读取[清单](../assets/logos/manifest.json)，可用 `BLUE_MAIL_LOGO_MANIFEST_URL` 指定清单。图标包下载限制在允许的 GitHub HTTPS 主机，校验 SHA-256、文件数和大小（压缩 128 MiB，解包 512 MiB）。应用会清理旧图标并写入 `.pack.json`，请单独备份自定义图标。
+- 成功返回 `ok/version/files/bytes/durationMs`。并发更新返回 409，下载失败 502，应用失败 500。
 
 ## 验证
 
 ```bash
 cd apps/api
-go test ./internal/app -run 'TestResolveSenderLogoSlug|TestSanitizeSenderLogoSVG' -count=1
+go test ./internal/app -run 'TestResolveSenderLogoSlug|TestSanitizeSenderLogoSVG|TestApplyLogoPack' -count=1
 
 cd ../web
 pnpm run check
-
-# 浏览器 fixture（列表 28px / 详情 40px / 移动端 28px）
-PLAYWRIGHT_MODULE=... CHROMIUM_PATH=... BASE_URL=http://127.0.0.1:18099 \
-  node /root/.hermes/cache/scratch/verify-account-order-feedback.cjs
 ```
-
-2026-12-01 Bero 实测：Go 定向用例通过，`pnpm run check` rc=0，Playwright 12/12；
-临时 API 对 Microsoft、Google、GitHub、Apple 子域、腾讯云、DMIT、AdsPower、Gate
-返回 200，免费邮箱 Gmail 返回 404。

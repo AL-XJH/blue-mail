@@ -1,6 +1,6 @@
 # BlueMail Email Docker 部署说明
 
-不使用 Docker、需要完整自建邮件服务时，见[Debian 12 / SQLite 原生部署指南](../docs/native-deployment.md)，包含 API、Nginx、Postfix、Dovecot、Rspamd 和 systemd 配置及验收步骤。原生指南尚未完成真实 Linux 端到端验收。
+不使用 Docker、需要完整自建邮件服务时，见[Debian 13 / SQLite 原生部署指南](../docs/native-deployment.md)，包含 API、Nginx、Postfix、Dovecot、Rspamd 和 systemd 配置及验收步骤。原生指南尚未完成真实 Linux 端到端验收。
 
 ## 最简单部署：单容器镜像版
 
@@ -10,27 +10,30 @@
 curl -fsSL https://raw.githubusercontent.com/AL-XJH/blue-mail/main/install.sh | bash
 ```
 
-交互式会问两件事：Webmail 访问地址（默认 `http://<本机IP>`）和管理员邮箱。域名不需要，密码不给就随机生成并回显一次。
-非交互（脚本化）时全部走环境变量：
+安装器自动推断 Webmail 地址（默认 `http://<本机IP>`），未指定邮箱时从终端询问管理员邮箱。密码留空会随机生成并在安装成功时回显一次。自动化安装应给管道右侧的 Bash 传环境变量。
 
 ```bash
-BLUE_MAIL_ADMIN_EMAIL=admin@example.com \
-BLUE_MAIL_ADMIN_PASSWORD='改成你的强密码' \
-curl -fsSL https://raw.githubusercontent.com/AL-XJH/blue-mail/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/AL-XJH/blue-mail/main/install.sh | \
+  env BLUE_MAIL_ADMIN_EMAIL=admin@example.com bash
 ```
 
-默认装到 `/opt/blue-mail`（`BLUE_MAIL_DIR` 可改），默认版本为脚本内 `v1.0.1`（`BLUE_MAIL_VERSION` 可改）。
-Web 默认占用宿主 `80` 与 `443`：80 既是网页也是 ACME HTTP-01 的验证入口，443 在证书签好后自动提供 https。宿主端口被占用时用 `BLUE_MAIL_HTTP_PORT` / `BLUE_MAIL_HTTPS_PORT` 改，安装脚本会生成 override 覆盖端口映射（不是追加）。
+默认目录为 `/opt/blue-mail`（`BLUE_MAIL_DIR` 可改），当前脚本默认镜像版本为 `v1.1.52`（`BLUE_MAIL_VERSION` 可改）。可设 `BLUE_MAIL_PUBLIC_BASE_URL` 和 `BLUE_MAIL_ADMIN_PASSWORD` 覆盖自动选择的值。
+Web 默认占用宿主 `80` 与 `443`：80 既是网页也是 ACME HTTP-01 的验证入口，443 在证书签好后自动提供 https。宿主端口被占用时用 `BLUE_MAIL_HTTP_PORT` / `BLUE_MAIL_HTTPS_PORT` 改，安装脚本会生成 override 覆盖端口映射。若已有自定义 override，安装器不会覆盖，请手动合并端口设置。
 
 也可以完全手工：
 
 ```bash
 cd deploy
 cp .env.example .env
-# 修改 BLUE_MAIL_PUBLIC_BASE_URL（http://<服务器IP>）/ BLUE_MAIL_ADMIN_EMAIL / BLUE_MAIL_ADMIN_PASSWORD；域名不必填
+chmod 600 .env
+# 设置 BLUE_MAIL_PUBLIC_BASE_URL、BLUE_MAIL_ADMIN_EMAIL 和独立持久的 BLUE_MAIL_NOTIFICATION_SECRET_KEY
+# 可选设置 BLUE_MAIL_ADMIN_PASSWORD
+# 如临时使用 http://<服务器IP>，同步设置 BLUE_MAIL_ALLOW_INSECURE_HTTP=true
 docker compose pull
 docker compose up -d
 ```
+
+手动部署时初始密码留空会随机生成，首次建库后可在宿主 `./data/initial-admin-password.txt`（0600）查看。启用 HTTPS 后将访问地址改为 HTTPS，并关闭 `BLUE_MAIL_ALLOW_INSECURE_HTTP`。修改 `.env` 后执行 `docker compose up -d` 重新创建容器。
 
 默认只启动一个业务容器：
 
@@ -45,7 +48,9 @@ blue-mail
 - Nginx
 - Postfix
 - Dovecot
-- Rspamd
+- Rspamd、Redis 和 Unbound
+
+默认发布 SMTP 25、465、587，IMAPS 993、POP3S 995 和 Web 80/443。持久化挂载为 `./data:/data`、`./mail:/var/mail/vhosts`、`./dkim:/var/lib/rspamd/dkim`、`./logos:/app/logos`，另有 `postfix-spool:/var/spool/postfix` 命名卷。重建服务时保留这些挂载，勿用 `docker compose down -v` 删除队列卷。
 
 常用命令：
 
@@ -61,9 +66,15 @@ docker compose up -d
 docker compose down
 ```
 
+用安装脚本管理的实例也可以执行下列升级命令。自定义安装目录仍用 `BLUE_MAIL_DIR` 指定。升级会沿用已有设置，涉及迁移时先备份并验证回滚路径。
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/AL-XJH/blue-mail/main/install.sh | bash -s -- upgrade v1.1.52
+```
+
 ## 备份与恢复（宿主 cron 完整恢复集）
 
-这里维护的是 `deploy/backup/` 的 **shell/cron 备份链**，与后台的 age 加密、多地点原生备份是两套独立机制。宿主需要 root、Python 3.9+ 标准库、Docker 和支持 `config --format json` 的 Compose 插件；不需要 PyYAML、宿主 sqlite3 或 redis。只支持当前单容器、SQLite + 内嵌 Redis 布局；发现具名卷、外部 secret/network、遗漏挂载或部署配置与运行态漂移时会报错，不生成“成功但不完整”的恢复集。
+这里维护的是 `deploy/backup/` 的 **shell/cron 备份链**，与后台的 [应用内加密备份](#后台加密备份)是两套独立机制。宿主需要 root、Python 3.9+ 标准库、Docker 和支持 `config --format json` 的 Compose 插件；不需要 PyYAML、宿主 sqlite3 或 redis。只支持当前单容器、SQLite + 内嵌 Redis 布局；除默认 Postfix 队列卷外，发现其他命名卷、外部 secret/network、遗漏挂载或部署配置与运行态漂移时会报错，不生成“成功但不完整”的恢复集。
 
 ### 安装并手动跑一份
 
@@ -73,17 +84,19 @@ docker compose down
 install -m 700 deploy/backup/blue-mail-backup.py /usr/local/bin/blue-mail-backup.py
 install -m 700 deploy/backup/blue-mail-backup.sh /usr/local/bin/blue-mail-backup
 install -m 700 deploy/backup/blue-mail-restore.sh /usr/local/bin/blue-mail-restore
-APP_DIR=/opt/blue-mail CONTAINER=blue-mail-blue-mail-1 \
+APP_DIR=/opt/blue-mail
+CONTAINER="$(cd "$APP_DIR" && docker compose ps -q blue-mail)"
+APP_DIR="$APP_DIR" CONTAINER="$CONTAINER" \
   BACKUP_DIR=/root/blue-mail-backups KEEP_DAYS=14 /usr/local/bin/blue-mail-backup
 # 将成功输出的实际目录填入；不输出 .env 或解析后的 Compose 内容。
-SET=/root/blue-mail-backups/<时间戳>
+SET=/root/blue-mail-backups/20261227-041000
 python3 /usr/local/bin/blue-mail-backup.py verify --backup-dir "$SET"
 (cd "$SET" && sha256sum -c SHA256SUMS)
 ```
 
 默认目录为 `/root/blue-mail-backups/YYYYmmdd-HHMMSS/`、保留 14 天。滚动清理只删除本格式校验通过的旧集合；旧版集合和其他文件不会被清理。备份根目录必须在应用目录外，目录权限 `0700`、恢复集内全部文件 `0600`。它包含明文密钥与全部邮件，应把**整个集合**复制到受保护的异机位置；同机副本不能防宿主磁盘丢失。SHA256 用于检测损坏，不提供加密或来源认证，只恢复自己保存且可信的集合。
 
-每天 04:10 的配置：
+以下 cron 每天 04:10 运行，适用于默认目录 `/opt/blue-mail` 和默认容器名 `blue-mail-blue-mail-1`。若修改了目录、Compose 项目名或文件组合，在 cron 中设置实际 `APP_DIR` 和 `CONTAINER`。用原部署的 `-p`、`-f` 等参数查询容器，cron 中优先填稳定的实际容器名。
 
 ```bash
 cat > /etc/cron.d/blue-mail-backup <<'CRON'
@@ -98,20 +111,20 @@ chmod 644 /etc/cron.d/blue-mail-backup
 
 - 从运行容器的 Compose 文件标签、`compose config --format json` 和实际 mounts 收集全部 bind source，并核对运行态。包含 `.env`（通知、备份等根密钥）、实际 compose 与 override、nginx 的 80/443 配置、证书和 DKIM 私钥、整个运行数据目录（头像、附件、auth-policy-secret 等）、maildir，以及其他已挂载的运行文件。
 - 证书等 symlink 会物化为目标内容，不把对旧主机 `/etc/letsencrypt/...` 的悬空链接留给恢复机。外部 bind source 收入 `_host/`，恢复时重新映射；保留文件/目录类型、UID/GID 和运行文件权限，避免单文件挂载被 Docker 自动创建成目录。
-- `backups/{work,artifacts,restore}` 只保留空目录及权限；不会递归打包原生备份历史/临时数据。SQLite 历史 `blue-mail.db.*` 回滚副本、WAL/SHM 不打包。Redis 的活动 AOF 不直接归档，而是从停止后的持久化状态生成独立 RDB。原生备份历史如需保留，应使用其自身的异地备份管理。
-- **这是短暂停机冷备**：发现和预检完成后停止唯一业务容器；容器停止后才执行 SQLite `.backup` 和 `quick_check`、从 Redis 私有副本生成 RDB，再归档 maildir/附件/配置等全部依赖。容器必须正常退出；容器层 Postfix 队列仍有已接受但未投递邮件时会拒绝发布备份并恢复源容器，需先排空队列再重跑，不能把队列外的邮件漏掉却宣称零丢失。归档完成并校验后恢复原容器。数据库不再先在线快照、邮件稍后在线打包，因此不存在把两者宣称为同一时间点的问题。停机持续时间取决于数据量；SMTP 客户端/上游在此窗口需正常重试。
-- 不得同时运行其他写入者、原生备份任务、证书续期或外部脚本修改这些目录。文件与目录元数据会在归档前后核对；发生变化、依赖缺失、任一快照/校验失败或容器意外重启都会返回非零并不发布时间戳目录。正常失败会尝试恢复源容器；宿主断电或 `kill -9` 无法执行清理，需检查容器并手动启动。未完成目录以 `.incomplete-` 开头，不是有效恢复集。
+- `backups/{work,artifacts,restore}` 只保留空目录及权限；不会递归打包后台加密备份历史/临时数据。SQLite 历史 `blue-mail.db.*` 回滚副本、WAL/SHM 不打包。Redis 的活动 AOF 不直接归档，而是从停止后的持久化状态生成独立 RDB。后台加密备份历史如需保留，应使用其自身的异地备份管理。
+- **这是短暂停机冷备**：发现和预检完成后停止唯一业务容器；容器停止后才执行 SQLite `.backup` 和 `quick_check`、从 Redis 私有副本生成 RDB，再归档 maildir/附件/配置等全部依赖。容器必须正常退出；Postfix 队列仍有已接受但未投递邮件时会拒绝发布备份并恢复源容器，需先排空队列再重跑，恢复集不归档队列。归档完成并校验后恢复原容器。数据库不再先在线快照、邮件稍后在线打包，因此不存在把两者宣称为同一时间点的问题。停机持续时间取决于数据量；SMTP 客户端/上游在此窗口需正常重试。
+- 不得同时运行其他写入者、后台加密备份任务、证书续期或外部脚本修改这些目录。文件与目录元数据会在归档前后核对；发生变化、依赖缺失、任一快照/校验失败或容器意外重启都会返回非零并不发布时间戳目录。正常失败会尝试恢复源容器；宿主断电或 `kill -9` 无法执行清理，需检查容器并手动启动。未完成目录以 `.incomplete-` 开头，不是有效恢复集。
 - 恢复集自带恢复工具与严格 SHA256 清单、依赖路径清单、原始解析配置及 `runtime.tar.gz`；不是旧版 `config.tgz/mail.tgz` 格式。旧版缺失依赖的集合不会被自动当作完整备份恢复。
 
 ### 丢主机后恢复到新目录
 
 先在目标机安装 Docker、Compose、Python；拉取原集合 `manifest.json` 中的 `image`（只查看镜像名，不要打印 `compose.json`，其中可能有密钥）。恢复按集合记录的稳定 RepoDigest 与平台身份校验镜像；没有 RepoDigest 时验证 config 内容摘要。不同 Docker 存储引擎的本地 image ID 可能不同，不能据此判定内容不同；也不能直接接受已经漂移的 `latest`。镜像不随数据集打包，需保留固定 tag/digest 或另存离线镜像；防火墙、证书自动续期账户/定时器和镜像仓库凭据仍需按目标机环境重配，当前证书内容已包含在集合中。新版单容器的递归 DNS 随镜像提供，缓存及运行期信任锚可重建，不依赖宿主 Unbound；恢复旧配置里显式的外部 `BLUE_MAIL_RSPAMD_DNS` 时，应核对该地址或改用容器内默认值。
 
-**`--app-dir` 无默认值，必须不存在或为空；脚本不会覆盖旧目录，也不会自动停止现有容器。** 原地恢复前显式停止原应用，保留整个旧目录作回滚点；不能用一个备份覆盖仍被单文件 bind mount 占用的 inode：
+**`--app-dir` 无默认值，必须不存在或为空；脚本不会覆盖旧目录，也不会自动停止现有容器。** 原地恢复前显式停止原应用，保留整个旧目录作回滚点。下例的 `down` 适用于默认 Compose 部署，若启动时显式指定了项目名或 Compose 文件，停服时要沿用原来的 `-p`、`-f` 等参数。
 
 ```bash
 APP_DIR=/opt/blue-mail
-SET=/root/blue-mail-backups/<时间戳>
+SET=/root/blue-mail-backups/20261227-041000
 # 确保 APP_DIR/SET 为你要恢复的绝对路径。
 # 先校验，再停服务；此命令使用现有部署的 base + 自动加载 override。
 python3 "$SET/blue-mail-backup.py" verify --backup-dir "$SET"
@@ -142,7 +155,7 @@ python3 /usr/local/bin/blue-mail-backup.py verify --backup-dir "$SET"
 
 这样使用新版的 Redis TTL 和跨 Docker 镜像身份校验，仍严格验证旧集合本身；不要直接覆盖归档内 helper 或重算清单。上述空目录和停服务要求保持不变。旧版 `config.tgz/mail.tgz` 集合不属于 v2，不适用这条兼容入口。
 
-`docker-compose.restore.json` 是运行配置快照，内部含解析后的环境值，权限 `0600`。之后修改运行环境需同时维护该文件或把重映射后的挂载合回原 compose，再检查并重新创建容器；仅编辑 `.env` 不会覆盖已解析进该文件的变量。原始 `.env` 根密钥不得重新生成。单文件 bind 的后续配置更新应原地覆写，或用 `up -d --force-recreate` 重新挂载；不能只 `mv` 新文件后 reload。
+`docker-compose.restore.json` 是运行配置快照，内部含解析后的环境值，权限 `0600`。之后修改运行环境需同时维护该文件或把重映射后的挂载合回原 compose，再检查并重新创建容器；仅编辑 `.env` 不会覆盖已解析进该文件的变量。原始 `.env` 根密钥不得重新生成。恢复配置保留 Postfix 命名卷定义，启动前确认实际使用的新卷为空。保留旧卷供回滚，尤其不要让恢复后的服务直接提交旧卷上的邮件。单文件 bind 的后续配置更新应原地覆写，或用 `up -d --force-recreate` 重新挂载；不能只 `mv` 新文件后 reload。
 
 ### Redis：RDB 恢复后必须先生成 AOF，再启动完整应用
 
@@ -161,12 +174,23 @@ python3 /usr/local/bin/blue-mail-backup.py verify --backup-dir "$SET"
 下面脚本创建全新的合成 fixture，所有临时容器均 `--network none`、不发布端口，不读取 demo 或生产数据；保留证据目录，完成后删除自己创建的容器。目录必须尚不存在，镜像应已在测试机上：
 
 ```bash
-# 把 deploy/backup/ 四个文件复制到测试 VM 的独立目录后：
-python3 -u /srv/fix117-backup-code/verify-recovery.py \
-  --work-dir /srv/fix117-backup-verification --image blue-mail:latest-stack
+# 在隔离测试机的源码根目录执行。
+python3 -u deploy/backup/verify-recovery.py \
+  --work-dir /srv/blue-mail-recovery-check --image ghcr.io/al-xjh/blue-mail:v1.1.52
 ```
 
-成功标准为 `ALL PASS`：完整备份 → `sha256sum -c` → 空目录恢复 → 真正启动恢复后的全部 bind mounts → nginx TLS 配置通过、SQLite 记录和 Redis DB0/DB3 合成键保留；并验证头像/附件/通知密钥/备份密钥/override 存在、证书 symlink 已物化、原生备份目录为空、篡改/逃逸/链接/危险覆盖被拒绝，以及快照失败后源容器恢复且无假成功集合。Redis 另测 200ms/1s 自然到期、二进制键值与多种数据类型，并确认值损坏、永久键或活键缺失、TTL 延长、额外键、AOF 重启后丢状态仍会被拒绝。生产安装后仍须由运维手动执行一次备份并校验，测试 fixture 通过不代替生产恢复演练。
+成功标准为 `ALL PASS`：完整备份 → `sha256sum -c` → 空目录恢复 → 真正启动恢复后的全部 bind mounts → nginx TLS 配置通过、SQLite 记录和 Redis DB0/DB3 合成键保留；并验证头像/附件/通知密钥/备份密钥/override 存在、证书 symlink 已物化、后台加密备份目录为空、篡改/逃逸/链接/危险覆盖被拒绝，以及快照失败后源容器恢复且无假成功集合。Redis 另测 200ms/1s 自然到期、二进制键值与多种数据类型，并确认值损坏、永久键或活键缺失、TTL 延长、额外键、AOF 重启后丢状态仍会被拒绝。生产安装后仍须由运维手动执行一次备份并校验，测试 fixture 通过不代替生产恢复演练。
+
+## 后台加密备份
+
+按需叠加 [备份 Compose 文件](docker-compose.backup.yml)。从 Compose 项目目录预建私有目录，在 `.env` 设置独立且持久的 `BLUE_MAIL_BACKUP_SECRET_KEY`。安装脚本会自动生成该值，已有密钥请原样保留。手工配置时用 `openssl rand -base64 32` 生成，标准 Base64 解码后必须为 32 字节。在后台设置并确认备份密码后再新建或计划备份。主密钥保护地点凭据、密码配置和恢复索引，不能代替恢复密码。另行保管密码、可信接收凭据和密文，演练恢复。
+
+```bash
+install -d -m 0700 backups backups/work backups/artifacts backups/restore
+docker compose -f docker-compose.yml -f docker-compose.backup.yml up -d
+```
+
+有自定义 override 时在两份文件之间显式加上 `-f docker-compose.override.yml`；后续 Compose 命令沿用同一组文件。后台接口见 [API 指南](../docs/API.md#备份与恢复)。Linux 主机覆盖交接使用受限 Unix socket 和[维护计划示例](maintenance-plan.example.json)。只在测试或恢复环境解包时，可用镜像内的 Go 工具 `/usr/local/bin/blue-mail-backup restore --password-file ... --in ... --out ... --expected-sha256 ...`，旧 age 密文改用 `--identity-file`。输出目录须为新目录，摘要取自可信接收凭据。解包本身不会覆盖运行库。宿主 cron 的同名入口是上一节的 Python 包装脚本。
 
 ## GHCR 镜像权限
 
@@ -185,10 +209,10 @@ unauthorized
 说明 GHCR Package 还是私有，二选一：
 
 1. 到 GitHub Packages 把镜像改成 Public。
-2. 在服务器登录 GHCR：
+2. 在服务器上预设 `GITHUB_USER` 和可读取镜像的 `GHCR_TOKEN`，再登录 GHCR。
 
 ```bash
-echo "<github_token>" | docker login ghcr.io -u <github_user> --password-stdin
+printf '%s\n' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_USER" --password-stdin
 ```
 
 ## 本地源码构建
@@ -198,6 +222,8 @@ echo "<github_token>" | docker login ghcr.io -u <github_user> --password-stdin
 ```bash
 cd deploy
 cp .env.example .env
+chmod 600 .env
+# 按上文手动部署说明配置 .env
 docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
 ```
 
@@ -207,7 +233,8 @@ docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
 
 进入 Web 管理后台后，在域名管理中查看每个域名需要配置的：
 
-- MX
+- 邮件主机 A、可用时的 AAAA，以及服务商设置的公网 IP PTR
+- MX（指向邮件主机，SMTP/IMAP 主机使用 DNS-only）
 - 域名 SPF TXT
 - `BLUE_MAIL_PUBLIC_HOSTNAME` 的 HELO SPF TXT
 - DKIM TXT
@@ -217,7 +244,7 @@ docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
 
 ## 反垃圾（Rspamd）
 
-默认镜像里的 Rspamd 是「只签名、不拦信」的配置，而且有两个会让它**看起来完全没工作**的问题，这个分支把它们修掉了。
+Rspamd 通过 Postfix milter 签名并为垃圾邮件打标，Dovecot 在投递时按标记分拣。
 
 ### 1. 单容器内置递归 DNS
 
@@ -242,8 +269,8 @@ Unbound 随 all-in-one 镜像安装，由 supervisord 在 Rspamd 前启动并在
 健康检查向内置解析器请求带 DNSSEC 的根 NS，要求有效应答及 AD 标记；配置外部递归覆盖时也会额外检查该地址。此为有界实时查询，缓存命中正常，不承诺每 10 秒向互联网冷查。容器必须允许出站 UDP/TCP 53，受限网络会保持不健康而非悄悄回落公共 DNS。首次冷启动需等待递归预热。验收：
 
 ```bash
-docker exec <container> /usr/local/bin/blue-mail-dns-check
-docker exec <container> /usr/local/bin/blue-mail-healthcheck
+docker compose exec blue-mail /usr/local/bin/blue-mail-dns-check
+docker compose exec blue-mail /usr/local/bin/blue-mail-healthcheck
 # Rspamd 的 configdump options 中 nameserver 应为 127.0.0.1:5353。
 ```
 
@@ -264,7 +291,7 @@ X-Spamd-Result: default: False [15.50 / 999.00]; RBL_SPAMHAUS_XBL(4.00)...
 
 ### 3. 收信阶段就分拣进「垃圾邮件」
 
-`deploy/dovecot/sieve/spam.sieve` 通过 `sieve_before` 挂在 LMTP 投递阶段：带 `X-Spam-Status: Yes` 的邮件直接 `fileinto :create "Spam"`。在投递阶段做的好处是不会和 IMAP 客户端搬信打架，也不需要额外的定时任务。
+Dovecot 2.4 在 `sieve_script spam` 中配置 `sieve_script_type = before`。LMTP 投递时，`deploy/dovecot/sieve/spam.sieve` 将 `X-Spam-Status` 或 `X-Spam` 值匹配 `Yes*` 的邮件直接投到 `Spam` 文件夹。
 
 ### 4. 阈值
 
@@ -272,33 +299,24 @@ X-Spamd-Result: default: False [15.50 / 999.00]; RBL_SPAMHAUS_XBL(4.00)...
 
 想更强硬可以把 `reject` 调到 15~20，但那是 SMTP 阶段拒收，会直接产生退信，建议先观察一段时间标记效果再决定。
 
-### 5. Rspamd 从官方仓库装 4.x
+### 5. Rspamd 安装来源
 
-Debian bookworm 自带的是 2022 年的 rspamd 3.4，一路陪到发行版 EOL——而反垃圾是规则型软件，版本号本身就等于检测能力。两个 Dockerfile 都改成先加官方仓库再装：
-
-```
-deb [signed-by=/etc/apt/keyrings/rspamd.gpg] https://rspamd.com/apt-stable/ bookworm main
-```
-
-构建时可用 `--build-arg RSPAMD_REPO=...` 换仓库地址（比如内网镜像）。
-
-验版本：
+[一体化 Dockerfile](all-in-one/Dockerfile) 在 Debian trixie 中从 Rspamd 官方稳定源安装。可用构建参数 `RSPAMD_REPO` 指定镜像源。检查运行容器中的版本。
 
 ```bash
-docker exec <container> rspamd --version
-# Rspamd daemon version 4.2.3
+docker compose exec blue-mail rspamd --version
 ```
 
 ### 6. Redis + Bayes
 
 `milter_headers` 之类的模块只要配置就能跑，但 Bayes、灰名单、ratelimit、reputation 都需要一个跨进程的后端存储——rspamd 是多 worker 模型，进程间不共享内存，重启即归零。
 
-**单容器模式**：镜像里已经装了 redis-server（官方源，8.x），由 supervisord 托管，配置在 `/etc/redis-blue-mail.conf`——只 bind `127.0.0.1`、不映射端口、AOF 落在 `/data/redis`。rspamd 通过 `BLUE_MAIL_REDIS_ADDR=127.0.0.1:6379` 连它。**整个服务仍然只有一个容器。**
+**单容器模式**：镜像里已经装了 redis-server（官方源），由 supervisord 托管，配置在 `/etc/redis-blue-mail.conf`——只 bind `127.0.0.1`、不映射端口、AOF 落在 `/data/redis`。rspamd 通过 `BLUE_MAIL_REDIS_ADDR=127.0.0.1:6379` 连它。**整个服务仍然只有一个容器。**
 
 
-`BLUE_MAIL_REDIS_ADDR` 留空则自动摘掉相关配置，rspamd 退回纯规则匹配。
+`BLUE_MAIL_REDIS_ADDR` 留空时回退到 `127.0.0.1:6379`。
 
-Bayes 的自动学习用的是 rspamd 4.x 原生 `autolearn`，不需要外部脚本跑 `rspamc learn_*`：
+Bayes 的自动学习用的是 Rspamd 原生 `autolearn`，不需要外部脚本跑 `rspamc learn_*`：
 
 | 参数 | 值 | 含义 |
 |---|---|---|
@@ -314,8 +332,8 @@ Bayes 的自动学习用的是 rspamd 4.x 原生 `autolearn`，不需要外部�
 验证：
 
 ```bash
-docker exec <container> rspamc stat | grep -E "learned|learns"
-docker exec <container> redis-cli -h redis info keyspace
+docker compose exec blue-mail rspamc stat | grep -E "learned|learns"
+docker compose exec blue-mail redis-cli info keyspace
 ```
 
 灰名单（greylist）现在也具备条件了，但它会延迟首次通信的陌生发件人几分钟，默认仍然关着（`actions.conf` 里 `greylist = 999`）。要开就把这个值调到 4~5。
@@ -354,13 +372,13 @@ Client Secret 保存在现有 `system_settings` 中，接口和前端只显示�
 
 ## 域名与证书（后台配置）
 
-首次安装不需要域名。域名、证书和续期都在管理后台 `/admin` 的「域名证书」里配置，不写进 `.env`。
+首次安装不需要域名。安装时可用 `BLUE_MAIL_PUBLIC_BASE_URL` 设定初始访问地址。部署后可由超级管理员在后台 `/admin` 的「域名证书」中修改访问地址和主机名，保存到数据库的设置优先于环境变量。证书来源和自动续期也在该页设置。
 
-- 访问地址：没证书时写 `http://<IP>`；签好证书后改成 `https://域名`（80 会自动 301 到 443）。
+- 访问地址：没证书时写 `http://<IP>`；签好证书后改成 `https://域名`（匹配配置主机名的 80 请求会跳转至 HTTPS）。
 - 证书来源三选一：「无（仅 HTTP）」、「手动上传 PEM」（证书链叶子证书在前，加私钥）、「ACME 自动签发（Let's Encrypt）」。ACME 选验证方式：
   - **HTTP-01**（推荐，不需要任何 DNS 凭据）：要求证书域名的 A/AAAA 记录已指向本机，且 80 端口从公网可达。签发时 API 把校验文件写进 `./data/acme/.well-known/acme-challenge/`，由同一容器的 nginx 在 80 端口给出。
-  - **DNS-01**：选服务商（Cloudflare、阿里云 DNS、腾讯云 DNSPod）填 API Token。Token 格式：Cloudflare 为 API Token；阿里云为 `AccessKeyId:AccessKeySecret`；DNSPod 为 `SecretId:SecretKey`。适合 80 端口不通或需要通配符的场景（HTTP-01 不支持通配符）。
-- 续期：勾选「到期前 30 天自动续期」后，容器每天检查一次到期时间并续期。页面上的「续期」按钮可立即执行。ACME 只能签发给域名，不能给 IP。
+  - **DNS-01**：选服务商（Cloudflare、阿里云 DNS、腾讯云 DNSPod）填 API Token。Token 格式：Cloudflare 为 API Token；阿里云为 `AccessKeyId:AccessKeySecret`；DNSPod 为 `SecretId:SecretKey`。公网 80 端口不通时可用。切换 DNS 提供商需要重新填写凭据。两种验证方式都应填写具体主机名，后台拒绝含 `*` 的域名。
+- 续期：保存 ACME 设置后需点击「续期」立即申请。启用自动续期后，服务启动时检查一次，此后每天检查，进入到期前 30 天窗口时续期。ACME 只能签发给域名，不能给 IP。
 - 证书私钥与 DNS Token 需要 `BLUE_MAIL_NOTIFICATION_SECRET_KEY`。未配置时保存会被 400 拒绝。
 - 手动上传或签发成功后，证书链与私钥写到宿主机 `./data/tls/fullchain.pem` 与 `./data/tls/privkey.pem`（私钥权限 0600），随即由容器内的 `blue-mail-tls-apply` 渲染 nginx 配置、reload nginx，并把同一份证书写给 Postfix 与 Dovecot。
 
@@ -368,13 +386,13 @@ Client Secret 保存在现有 `system_settings` 中，接口和前端只显示�
 
 网页证书和邮件证书是同一份文件（`./data/tls/`），不需要两处分别配置：
 
-- 容器启动时，`blue-mail-tls-apply` 检查 `./data/tls/` 有没有证书。没有就用「仅 HTTP」的 nginx 配置，网页只走 80，邮件端口退回镜像自带的 snakeoil（客户端会提示证书不受信，但端口是通的）。
-- 在 `/admin` 保存证书或签发成功后，API 调用同一个脚本：切到 `nginx-https.conf`（443 ssl + 80 跳转）、`nginx -s reload`、`postconf smtpd_tls_*`、`dovecot ssl_server_*` 并 reload。**不需要重启容器**。
+- 容器启动时，`blue-mail-tls-apply` 检查 `./data/tls/` 有没有证书。无可用证书时网页只走 HTTP，Postfix 和 Dovecot 使用镜像自带的 snakeoil。API 的 465/587 默认监听，TLS 握手仍需 API 配置路径上的可读有效证书。
+- 在 `/admin` 保存证书或签发成功后，API 调用同一个脚本：切到 `nginx-https.conf`（443 TLS，80 仅匹配配置主机名时跳转）、`nginx -s reload`、`postconf smtpd_tls_*`、`dovecot ssl_server_*` 并 reload。**不需要重启容器**。
 - 提交端口 465/587 由 API 自己监听，证书按 mtime 热载，证书换掉后下一个连接就是新证书。
-- 想把证书放在别处（例如宿主 `/etc/letsencrypt`）：挂载进容器并在 `.env` 填 `BLUE_MAIL_TLS_CERT_FILE` / `BLUE_MAIL_TLS_KEY_FILE`。留空则固定用 `./data/tls/`。
-- 宿主 nginx/Caddy 反代容器 80 的老做法仍然可用（保留 `X-Forwarded-Proto: https` 并设 `BLUE_MAIL_TRUSTED_PROXY_COUNT=1`），但现在不是必需的了。
+- 想把证书放在别处（例如宿主 `/etc/letsencrypt`）：挂载进容器并在 `.env` 填 `BLUE_MAIL_TLS_CERT_FILE` / `BLUE_MAIL_TLS_KEY_FILE`。API 默认读取 `/data/tls/`。容器脚本优先选用 `/data/tls/` 下可读的文件对，验证失败会回退到 HTTP 和 snakeoil。改用外部证书时应避免遗留后台生成的文件对，并核对 API、Nginx、Postfix、Dovecot 的证书一致。
+- 宿主 nginx/Caddy 反代容器 80 的老做法仍然可用（外层覆盖客户端提供的转发头，限制容器 HTTP 直连，将 `BLUE_MAIL_TRUSTED_PROXY_COUNT` 设为实际可信代理层数，含容器 Nginx），但现在不是必需的了。
 
-排查：容器内 `docker exec blue-mail blue-mail-tls-apply` 会打印当前模式、证书路径与到期时间；`docker logs blue-mail | grep tls:` 能看到启动时的判定。
+用 `docker compose logs blue-mail | grep 'tls:'` 查看启动时的判定，用 `docker compose exec blue-mail postconf myhostname smtpd_tls_cert_file` 核对 Postfix 主机名和证书路径。
 
 ## SMTP 发信排查
 
@@ -410,7 +428,7 @@ BLUE_MAIL_STATUS_WEBHOOK_ALLOW_PRIVATE_HOSTS=false
 BLUE_MAIL_NOTIFICATION_SECRET_KEY=replace-with-a-long-random-secret
 ```
 
-该值不需要向 Telegram 申请：它是部署级 AES-GCM 根密钥，只用于加密数据库中的 Bot Token。请在部署机使用密码学安全随机源生成并写入 `.env`（PowerShell：`$b = New-Object byte[] 32; [Security.Cryptography.RandomNumberGenerator]::Fill($b); [Convert]::ToBase64String($b)`；OpenSSL：`openssl rand -base64 32`），然后重启 API。务必备份并限制 `.env` 权限；更换或丢失此密钥会使已有 Token 无法解密。出于密钥分层和轮换安全，系统不会通过后台 UI 保存该根密钥。
+该值不需要向 Telegram 申请：它是部署级 AES-GCM 根密钥，也用于保护 TOTP、证书等加密配置。请在部署机使用密码学安全随机源生成并写入 `.env`（PowerShell：`$b = New-Object byte[] 32; [Security.Cryptography.RandomNumberGenerator]::Fill($b); [Convert]::ToBase64String($b)`；OpenSSL：`openssl rand -base64 32`），然后执行 `docker compose up -d` 重建容器。务必备份并限制 `.env` 权限；更换或丢失此密钥会使已有 Token 无法解密。出于密钥分层和轮换安全，系统不会通过后台 UI 保存该根密钥。
 
 重启服务后，拥有“管理收件规则”权限的用户可在“个人中心 > 收件规则”中填写自己的 Bot Token 和 Chat ID，并把“发送 Telegram 通知”添加为规则动作。Token 使用该主密钥加密后保存；更换或丢失主密钥会导致已有 Token 无法解密。通知先写入 outbox，再异步投递并按退避策略最多重试 10 次。
 
@@ -419,7 +437,7 @@ BLUE_MAIL_NOTIFICATION_SECRET_KEY=replace-with-a-long-random-secret
 ```bash
 docker compose exec blue-mail postconf -M smtp/inet
 # SMTP 提交 465/587 由 BlueMail API 提供，不再由 Postfix 监听。
-docker compose exec blue-mail sqlite3 /data/blue-mail.db "select key,value from system_settings where key like 'smtp%' order by key;"
+docker compose exec blue-mail sqlite3 /data/blue-mail.db "select key,value from system_settings where key in ('smtpHost','smtpPort','smtpRequireTls') order by key;"
 docker compose exec blue-mail sqlite3 /data/blue-mail.db "select status,attempt_count,last_error from send_queue order by created_at desc limit 10;"
 docker compose logs --tail=200 blue-mail
 docker compose ps
@@ -431,9 +449,7 @@ docker compose ps
 
 ## 数据库
 
-只支持 SQLite。PostgreSQL / MySQL 支持已从本分支整体移除，`docker-compose.mysql.yml` 与 `docker-compose.postgres.yml` 不再存在；不要再用历史文档里的 `-f docker-compose.<driver>.yml` 叠加方式启动，那会直接报找不到文件。数据库是 `/data/blue-mail.db` 单个文件（宿主 `./data/blue-mail.db`），随 `./data` 目录一起备份即可。
-
-已有 PostgreSQL / MySQL 数据库的实例迁移回 SQLite 属于数据迁移，不是改连接串：需要导出数据、重建 SQLite 库并校对邮件与附件，当前没有自动化脚本。
+随附邮件栈使用 SQLite。Postfix、Dovecot 和 DKIM 导出读容器内的 `/data/blue-mail.db`（宿主 `./data/blue-mail.db`），不要单独改 API 的驱动或 DSN。备份时使用前面的冷备脚本，勿在运行中单独复制数据库文件。外部数据库改用 SQLite 需迁移并校验数据，仓库没有自动转换脚本。
 
 ## 生产注意
 
@@ -449,5 +465,4 @@ API 提供三个无需认证的健康端点，响应不会包含数据库 DSN、
 - `GET /readyz`：检查数据库连接、schema 初始化/外部数据库版本、附件与 Maildir 目录，以及所有实际启用的后台 worker；任一检查失败返回 `503`，适合作为 readiness probe 和负载均衡摘流量依据。
 - `GET /healthz`：保留给旧部署的兼容入口，语义与 `/readyz` 相同。
 
-Compose 已为单容器配置 healthcheck，检查 Nginx、Postfix、Dovecot 和 Rspamd。初次启动或数据库迁移期间短暂显示 `starting` 属正常现象。
-
+Compose 已为单容器配置 healthcheck，检查 API readiness、Nginx、Postfix、Dovecot、Rspamd、Redis 和递归 DNS。初次启动或数据库迁移期间短暂显示 `starting` 属正常现象。

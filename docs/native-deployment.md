@@ -1,8 +1,8 @@
-# 非 Docker 完整邮件服务部署（Debian 12 / SQLite）
+# 非 Docker 完整邮件服务部署（Debian 13 / SQLite）
 
 本指南说明在宿主机运行 Nginx、BlueMail API、Postfix、Dovecot 和 Rspamd，由 systemd 管理。入站链路为 Postfix → Rspamd → Dovecot LMTP → Maildir → API 同步；出站链路为 Webmail 或 API SMTP submission → API 队列 → 本机 Postfix → 收件服务器。
 
-适用范围是**全新、专用的 Debian 12 主机和 SQLite 数据库**，配置基于仓库的 Debian bookworm 镜像与 Dovecot 2.3。不要直接覆盖已有邮件服务器、宝塔/Hestia 邮件服务或生产数据库的配置。Ubuntu、Debian 13 / Dovecot 2.4、MySQL/PostgreSQL 需要另行适配；外部数据库不能只修改 API 的 DSN，邮件映射和 DKIM 导出也必须同步修改。
+适用范围是**全新、专用的 Debian 13 主机和 SQLite 数据库**，配置基于仓库的 Debian trixie 镜像与 Dovecot 2.4。不要直接覆盖已有邮件服务器、宝塔/Hestia 邮件服务或生产数据库的配置。Ubuntu、旧版 Dovecot、MySQL/PostgreSQL 需要另行适配；外部数据库不能只修改 API 的 DSN，邮件映射和 DKIM 导出也必须同步修改。
 
 本指南已对照仓库实现核查，尚未在真实 Debian 主机完成端到端验收。完成下文验收后再迁移正式 MX。
 
@@ -17,13 +17,22 @@
 
 本文命令使用 **Bash**。软件安装、配置写入和服务管理命令以 root 执行；源码构建以普通用户执行。主机可只安装运行依赖，将同一版本的 API 二进制与 Web 静态文件在其他 Linux 构建机生成后上传。
 
-在 Debian 12 安装依赖时，Postfix 安装向导选择 `Internet Site`，系统邮件名称填写 `mail.example.com`：
+在 Debian 13 安装依赖时，Postfix 安装向导选择 `Internet Site`，系统邮件名称填写 `mail.example.com`：
 
 ```bash
 apt-get update
-apt-get install -y ca-certificates curl git openssl sqlite3 nginx certbot \
+apt-get install -y ca-certificates curl gnupg
+install -d -m 0755 /etc/apt/keyrings
+curl -fsSL https://rspamd.com/apt-stable/gpg.key | gpg --dearmor > /etc/apt/keyrings/rspamd.gpg
+echo 'deb [signed-by=/etc/apt/keyrings/rspamd.gpg] https://rspamd.com/apt-stable/ trixie main' > /etc/apt/sources.list.d/rspamd.list
+curl -fsSL https://repo.dovecot.org/DOVECOT-REPO-GPG-2.4 | gpg --dearmor > /etc/apt/keyrings/dovecot.gpg
+echo 'deb [signed-by=/etc/apt/keyrings/dovecot.gpg] https://repo.dovecot.org/ce-2.4-latest/debian/trixie trixie main' > /etc/apt/sources.list.d/dovecot.list
+apt-get update
+apt-get install -y git openssl sqlite3 nginx certbot \
   postfix postfix-sqlite dovecot-core dovecot-imapd dovecot-pop3d \
-  dovecot-lmtpd dovecot-sqlite rspamd dnsutils swaks
+  dovecot-lmtpd dovecot-sqlite dovecot-sieve rspamd dnsutils swaks
+sqlite3 :memory: 'CREATE VIRTUAL TABLE test USING fts5(body);'
+nginx -V 2>&1 | grep -- --with-http_gzip_static_module
 # 配置完成前停止邮件监听，并在云防火墙限制邮件端口。
 systemctl stop postfix dovecot rspamd
 ```
@@ -44,6 +53,7 @@ node --version
 npm install -g pnpm@12.29.0
 pnpm install --frozen-lockfile --filter blue-mail-web...
 pnpm --dir apps/web run check
+sh apps/web/scripts/precompress.sh apps/web/dist
 mkdir -p build
 (
   cd apps/api
@@ -87,7 +97,7 @@ find /opt/blue-mail/web -type d -exec chmod 0755 {} +
 find /opt/blue-mail/web -type f -exec chmod 0644 {} +
 ```
 
-保留 `/data/blue-mail.db` 和 `/var/mail/vhosts`，现有 SQLite 映射及 Dovecot 生成脚本使用这些固定路径。SQLite 采用 WAL，Postfix 需要访问数据库及其 `-wal` / `-shm` 文件。Postfix 降权时清除附加组，因此这里使用它的主组 `postfix`，不能依赖 `usermod -aG` 给 Postfix 增加数据库权限。`2770` 目录及 API 的 `UMask=0007` 使数据库文件和 WAL 继承该组；附件目录单独限制为 `0700`。`postfix` 组成员可访问数据库和 TLS 私钥，API 仅通过下文 systemd 单元取得该组权限；不能加入交互用户或无关服务。不要使用 `chmod 777` 或把数据库放入 Web 根目录。
+保留 `/data/blue-mail.db` 和 `/var/mail/vhosts`，现有 SQLite 映射及 Dovecot 配置使用这些固定路径。SQLite 采用 WAL，Postfix 需要访问数据库及其 `-wal` / `-shm` 文件。Postfix 降权时清除附加组，因此这里使用它的主组 `postfix`，不能依赖 `usermod -aG` 给 Postfix 增加数据库权限。`2770` 目录及 API 的 `UMask=0007` 使数据库文件和 WAL 继承该组；附件目录单独限制为 `0700`。`postfix` 组成员可访问数据库和 TLS 私钥，API 仅通过下文 systemd 单元取得该组权限；不能加入交互用户或无关服务。不要使用 `chmod 777` 或把数据库放入 Web 根目录。
 
 ## 4. 获取并安装真实 TLS 证书
 
@@ -130,11 +140,12 @@ BLUE_MAIL_TLS_CERT_FILE=/etc/blue-mail/tls/fullchain.pem
 BLUE_MAIL_TLS_KEY_FILE=/etc/blue-mail/tls/privkey.pem
 BLUE_MAIL_MAILDIR_ROOT=/var/mail/vhosts
 BLUE_MAIL_MAILDIR_SCAN_SECONDS=5
+BLUE_MAIL_AUTH_POLICY_SECRET=REPLACE_WITH_AN_INDEPENDENT_RANDOM_HEX_SECRET
 BLUE_MAIL_NOTIFICATION_SECRET_KEY=REPLACE_WITH_A_RANDOM_PERSISTENT_SECRET
 BLUE_MAIL_EXTERNAL_IMAP_ENABLED=false
 ```
 
-使用 `openssl rand -hex 32` 生成通知/TOTP 加密主密钥，妥善保存并备份；启用外部 IMAP 时另行生成 `BLUE_MAIL_EXTERNAL_IMAP_SECRET_KEY`。不要重复生成已有部署的密钥。管理员初始密码只用于首次建库，后续通过应用修改；已有数据库中的系统设置会覆盖部分环境配置，应同时在管理后台核对 SMTP、Maildir 和站点设置。
+使用 `openssl rand -hex 32` 分别生成认证策略共享密钥（原样填入十六进制值）和通知/TOTP 加密主密钥，妥善保存并备份；启用外部 IMAP 时另行生成 `BLUE_MAIL_EXTERNAL_IMAP_SECRET_KEY`。不要重复生成已有部署的密钥。管理员初始密码只用于首次建库，后续通过应用修改；已有数据库中的系统设置会覆盖部分环境配置，应同时在管理后台核对 SMTP、Maildir 和站点设置。
 
 创建 `/etc/systemd/system/blue-mail-api.service`：
 
@@ -167,7 +178,7 @@ ReadWritePaths=/data /var/mail/vhosts
 WantedBy=multi-user.target
 ```
 
-API 只获准绑定低端口，不以 root 运行。8080 只监听回环，Nginx 只代理 `/api/` 和健康检查；`/auth-policy` 不对公网代理，因此本方案不设置 `BLUE_MAIL_AUTH_POLICY_SECRET`。代理层数 `1` 对应直接连接的 Nginx；增加其他代理时必须重新核对真实客户端 IP 的信任链。
+API 只获准绑定低端口，不以 root 运行。8080 只监听回环，Nginx 只代理 `/api/` 和健康检查；`/auth-policy` 不对公网代理，Dovecot 通过回环地址携带同一 `BLUE_MAIL_AUTH_POLICY_SECRET` 访问此接口。代理层数 `1` 对应直接连接的 Nginx；增加其他代理时必须重新核对真实客户端 IP 的信任链。
 
 ```bash
 chown root:root /etc/blue-mail/blue-mail.env
@@ -199,7 +210,8 @@ postconf -e 'smtpd_milters = inet:127.0.0.1:11332'
 postconf -e 'non_smtpd_milters = inet:127.0.0.1:11332'
 postconf -e 'smtpd_tls_cert_file = /etc/blue-mail/tls/fullchain.pem'
 postconf -e 'smtpd_tls_key_file = /etc/blue-mail/tls/privkey.pem'
-postconf -e 'message_size_limit = 36700160'
+postconf -X maillog_file
+postconf -e 'message_size_limit = 37748736'
 postfix check
 ```
 
@@ -209,72 +221,35 @@ postfix check
 
 ## 7. Dovecot：IMAPS、POP3S 和本机 LMTP
 
-```bash
-install -o root -g root -m 0644 deploy/dovecot/dovecot.conf /etc/dovecot/dovecot.conf
-BLUE_MAIL_DB_DRIVER=sqlite sh deploy/dovecot/configure-db.sh
-policy_nonce=$(openssl rand -hex 32)
-sed -i "s/__BLUE_MAIL_AUTH_POLICY_HASH_NONCE__/$policy_nonce/" /etc/dovecot/dovecot.conf
-unset policy_nonce
-```
-
-生成脚本将 SQL 配置写入 `/etc/dovecot/dovecot-sql.conf.ext`，保留 `0600` 和 root ownership。它读取同一 `/data/blue-mail.db`，返回 UID/GID 5000 及数据库中的邮箱配额。认证策略调用 API 以检查停用用户和协议限制，不要删除该调用。
-
-编辑 `/etc/dovecot/dovecot.conf`，完成以下调整：
-
-```text
-# 替换原有 ssl / ssl_cert / ssl_key 值。
-ssl = required
-ssl_cert = </etc/blue-mail/tls/fullchain.pem
-ssl_key = </etc/blue-mail/tls/privkey.pem
-disable_plaintext_auth = yes
-# 替换原有 /dev/stdout、/dev/stderr，使用宿主机日志。
-log_path = syslog
-info_log_path = syslog
-# 加入策略失败拒绝；保留原有 URL、请求属性和随机 nonce。
-auth_policy_reject_on_fail = yes
-auth_policy_log_only = no
-```
-
-用下面的块替换已有 `service imap-login`、`service pop3-login` 和 `service lmtp`，关闭明文端口、保留 993/995 并限制 LMTP 到回环：
-
-```text
-service imap-login {
-  inet_listener imap {
-    port = 0
-  }
-  inet_listener imaps {
-    port = 993
-    ssl = yes
-  }
-}
-service pop3-login {
-  inet_listener pop3 {
-    port = 0
-  }
-  inet_listener pop3s {
-    port = 995
-    ssl = yes
-  }
-}
-service lmtp {
-  inet_listener lmtp {
-    address = 127.0.0.1
-    port = 24
-  }
-}
-```
-
-删除 `service auth` 中的 `inet_listener postfix-auth` 子块（12345）；Dovecot 默认内部认证服务仍保留，API submission 不使用这个外部 socket。SQL auth-worker 保持 Debian/Dovecot 默认 root 身份以读取 `0600` 配置和数据库，不要改成 `vmail` 或对外暴露认证接口。
+使用仓库的 2.4 配置，保留内嵌 SQLite 查询、配额、LMTP 回环监听和认证策略失败时拒绝登录的设置。关闭明文端口和未用的 Postfix AUTH 监听。首次生成独立的策略哈希 nonce，后续沿用。
 
 ```bash
-doveconf -n
+install -m 0600 deploy/dovecot/dovecot.conf /etc/dovecot/dovecot.conf
+sed -i '
+  s|^ssl = .*|ssl = required|
+  s|^ssl_server_cert_file = .*|ssl_server_cert_file = /etc/blue-mail/tls/fullchain.pem|
+  s|^ssl_server_key_file = .*|ssl_server_key_file = /etc/blue-mail/tls/privkey.pem|
+  s|^log_path = .*|log_path = syslog|
+  /^info_log_path = /d
+  /^service imap-login {/a\  inet_listener imap {\n    port = 0\n  }
+  /^service pop3-login {/a\  inet_listener pop3 {\n    port = 0\n  }
+  /^service auth {/,$d
+' /etc/dovecot/dovecot.conf
+nonce=/etc/blue-mail/auth-policy-nonce
+test -s "$nonce" || (umask 077; openssl rand -hex 32 > "$nonce")
+BLUE_MAIL_AUTH_POLICY_SECRET="$(sed -n 's/^BLUE_MAIL_AUTH_POLICY_SECRET=//p' /etc/blue-mail/blue-mail.env)" \
+  AUTH_POLICY_HASH_NONCE="$(cat "$nonce")" sh deploy/dovecot/configure-auth-policy.sh
+install -D -m 0644 deploy/dovecot/sieve/spam.sieve /etc/dovecot/sieve/spam.sieve
+sievec /etc/dovecot/sieve/spam.sieve
+doveconf -n >/dev/null
 ```
 
-确认没有配置错误、IMAP/POP3 明文监听、公网 LMTP 或 12345 监听。Dovecot 配置覆盖了发行版的顶层文件，原来的 `conf.d` 配置不会自动包含，不应重复追加其中的 SQL/userdb 设置。
+生成的 `auth_policy_server_url` 含密钥，不要公开配置或带查询参数的日志。变更共享密钥时同步更新两端并重启服务。
 
 ## 8. Rspamd 和 DKIM 导出
 
 ```bash
+install -D -m 0644 deploy/rspamd/override.d/milter_headers.conf /etc/rspamd/override.d/milter_headers.conf
 install -d -o _rspamd -g _rspamd -m 0750 /var/lib/rspamd/dkim
 install -o root -g root -m 0644 deploy/rspamd/local.d/dkim_signing.conf /etc/rspamd/local.d/dkim_signing.conf
 install -o root -g root -m 0644 deploy/rspamd/local.d/actions.conf /etc/rspamd/local.d/actions.conf
@@ -282,7 +257,7 @@ install -o root -g root -m 0644 deploy/rspamd/local.d/worker-proxy.inc /etc/rspa
 install -o root -g root -m 0755 deploy/rspamd/sync-dkim.sh /usr/local/bin/blue-mail-rspamd-sync-dkim
 ```
 
-Debian 12 软件包使用 `_rspamd`；先用 `id _rspamd` 确认。编辑 `/etc/rspamd/local.d/worker-proxy.inc`，将 `bind_socket` 改为 `"127.0.0.1:11332"`。创建 `/etc/rspamd/local.d/worker-normal.inc`，内容为 `bind_socket = "127.0.0.1:11333";`；创建 `/etc/rspamd/local.d/worker-controller.inc`，内容为 `bind_socket = "127.0.0.1:11334";`。这些端口不开放到公网。
+Debian 13 软件包使用 `_rspamd`；先用 `id _rspamd` 确认。编辑 `/etc/rspamd/local.d/worker-proxy.inc`，将 `bind_socket` 改为 `"127.0.0.1:11332"`。创建 `/etc/rspamd/local.d/worker-normal.inc`，内容为 `bind_socket = "127.0.0.1:11333";`；创建 `/etc/rspamd/local.d/worker-controller.inc`，内容为 `bind_socket = "127.0.0.1:11334";`。这些端口不开放到公网。
 
 创建 `/etc/rspamd/local.d/sign_networks.map`，仅包含两行 `127.0.0.0/8` 和 `::1`，不要复用容器示例中宽泛的私网信任网段。现有 `actions.conf` 以垃圾邮件标记和 DKIM 签名为主，不直接拒收垃圾邮件；需要更严格策略时应独立测试后配置。
 
@@ -336,38 +311,29 @@ systemctl enable --now rspamd dovecot postfix
 
 ## 9. Nginx、HTTPS 和证书续期
 
-在专用新服务器上用 `deploy/all-in-one/nginx-https.conf` 作为站点配置骨架（无证书阶段用 `nginx-http.conf`）：它 include 的 `deploy/all-in-one/nginx-app.conf` 提供 CSP、安全头、`/api/` 代理、健康检查和 SPA `try_files`，`nginx-app.conf` 只有 server 级指令、不带 `server { }` 外壳。安装时把 `__BLUE_MAIL_CERT__`、`__BLUE_MAIL_KEY__`、`__BLUE_MAIL_ACME_ROOT__`、`__BLUE_MAIL_HOSTNAME__` 占位符替换成实际路径与域名，并调整主 server：
-
-- 443 模板里已经写好 `listen 443 ssl`、证书指令与 TLS 版本，只需按上面替换占位符；`root` 指向 `/opt/blue-mail/web`，`server_name` 用 `__BLUE_MAIL_HOSTNAME__`。
-- 保留清空 `True-Client-IP` 的设置。直接面向公网的 Nginx 将 `X-Forwarded-For` 设置为 `$remote_addr`；`X-Real-IP` 仍为 `$remote_addr`，`X-Forwarded-Proto` 仍为 `$scheme`。
-- 在 `/api/` 内添加 `proxy_buffering off;` 和 `proxy_read_timeout 300s;`，支持邮件事件流和较慢请求。
-
-另加 HTTP server，提供 ACME webroot 和 HTTPS 跳转：
-
-```nginx
-server {
-  listen 80;
-  server_name mail.example.com;
-  location ^~ /.well-known/acme-challenge/ {
-    root /var/www/letsencrypt;
-    try_files $uri =404;
-  }
-  location / {
-    return 301 https://mail.example.com$request_uri;
-  }
-}
-```
+以下按 Nginx 直连公网、标准 80/443 配置。保留模板的安全头、日志脱敏、静态资源和 API 流式代理设置，覆盖客户端传入的转发头。仅取命名域名跳转和 HTTPS 两个 server，固定跳转主机名。如发布 AAAA，还须在相应 server 块加入 `listen [::]:80;` 和 `listen [::]:443 ssl;` 并验证 IPv6 访问。
 
 ```bash
-install -d -o root -g root -m 0755 /var/www/letsencrypt
-ln -s /etc/nginx/sites-available/blue-mail /etc/nginx/sites-enabled/blue-mail
+install -d /var/www/letsencrypt /etc/nginx/snippets
+install -m 0644 deploy/all-in-one/nginx-map.conf /etc/nginx/conf.d/00-map.conf
+install -m 0644 deploy/all-in-one/security-headers.conf /etc/nginx/snippets/
+sed -e 's|/usr/share/nginx/html|/opt/blue-mail/web|g' \
+    -e 's|/dev/stdout|/var/log/nginx/blue-mail-access.log|g' \
+    -e 's|/dev/stderr|/var/log/nginx/blue-mail-error.log|g' \
+    -e 's/[$]proxy_add_x_forwarded_for/$remote_addr/g' \
+    -e 's/[$]blue_mail_proto/$scheme/g' \
+    deploy/all-in-one/nginx-app.conf > /etc/nginx/snippets/nginx-app.conf
+sed -n '/^# BEGIN BLUE-MAIL-REDIRECT/,$p' deploy/all-in-one/nginx-https.conf | sed \
+  -e 's|__BLUE_MAIL_HOSTNAME__|mail.example.com|g' \
+  -e 's|__BLUE_MAIL_ACME_ROOT__|/var/www/letsencrypt|g' \
+  -e 's|[$]{host}__BLUE_MAIL_HTTPS_SUFFIX__|mail.example.com|g' \
+  -e 's|__BLUE_MAIL_CERT__|/etc/blue-mail/tls/fullchain.pem|g' \
+  -e 's|__BLUE_MAIL_KEY__|/etc/blue-mail/tls/privkey.pem|g' \
+  > /etc/nginx/conf.d/blue-mail.conf
 # 仅在此专用新服务器禁用发行版默认站点。
-unlink /etc/nginx/sites-enabled/default
-nginx -t
-systemctl enable --now nginx
+rm -f /etc/nginx/sites-enabled/default
+nginx -t && systemctl enable --now nginx
 ```
-
-不使用仅托管静态文件的 `deploy/nginx/web.conf`：该文件没有 API 反向代理。也不能把 Vite 开发服务器用作生产 Web 服务。
 
 初次证书使用 standalone，切换续期到 webroot，先演练：
 
@@ -423,7 +389,7 @@ systemctl --no-pager --full status blue-mail-api postfix dovecot rspamd blue-mai
 curl --fail --silent --show-error https://mail.example.com/readyz
 ss -lntp
 postconf -n
-doveconf -n
+doveconf -n >/dev/null
 rspamadm configtest
 postmap -q example.com sqlite:/etc/postfix/sqlite-domains.cf
 postmap -q alice@example.com sqlite:/etc/postfix/sqlite-mailboxes.cf
