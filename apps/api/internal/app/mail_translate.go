@@ -130,27 +130,32 @@ func (a *App) translateMailContent(w http.ResponseWriter, r *http.Request, bodyT
 		maxChars = 8000
 	}
 	text, truncated := truncateRunes(text, maxChars)
-	// 纯文本与 HTML 文本节点互不依赖，并行翻译可避免串行等待两次 AI 管线。
-	var translatedHTML string
-	var htmlErr error
-	htmlDone := make(chan struct{})
-	go func() {
-		defer close(htmlDone)
-		if strings.TrimSpace(bodyHTML) != "" {
-			translatedHTML, htmlErr = a.translateHTMLTextNodes(r.Context(), a.policy, bodyHTML, target, maxChars)
+	// 有 HTML 正文时只翻 HTML 文本节点（正文纯文本只是 HTML 的镜像，再翻一遍等于
+	// 双倍 token）；译文纯文本直接从译后 HTML 剥出来，零额外模型调用。
+	var translatedHTML, source, provider string
+	translatedHTML, source, provider, didHTML, htmlErr := "", "", "", false, error(nil)
+	if strings.TrimSpace(bodyHTML) != "" {
+		translatedHTML, source, provider, didHTML, htmlErr = a.translateHTMLTextNodesMeta(r.Context(), a.policy, bodyHTML, target, maxChars)
+		if htmlErr != nil && a.log != nil {
+			a.log.Warn("mail HTML translation failed", "target", target, "error", htmlErr)
 		}
-	}()
-	translated, source, provider, err := a.translateTexts(r.Context(), []string{text}, target)
-	<-htmlDone
-	if err != nil || len(translated) == 0 {
-		if a.log != nil {
-			a.log.Warn("mail translation failed", "target", target, "error", err)
-		}
-		respondError(w, http.StatusBadGateway, "translation service unavailable, please retry later")
-		return
 	}
-	if htmlErr != nil && a.log != nil {
-		a.log.Warn("mail HTML translation failed", "target", target, "error", htmlErr)
+	var translated []string
+	if didHTML {
+		if plain := strings.TrimSpace(htmlToPlainText(translatedHTML)); plain != "" {
+			translated = []string{plain}
+		}
+	}
+	if len(translated) == 0 {
+		var err error
+		translated, source, provider, err = a.translateTexts(r.Context(), []string{text}, target)
+		if err != nil || len(translated) == 0 {
+			if a.log != nil {
+				a.log.Warn("mail translation failed", "target", target, "error", err)
+			}
+			respondError(w, http.StatusBadGateway, "translation service unavailable, please retry later")
+			return
+		}
 	}
 	respondJSON(w, http.StatusOK, translateMailMessageResponse{
 		TranslatedText: translated[0],
@@ -619,9 +624,17 @@ func myMemoryLang(target string) string {
 // translateHTMLTextNodes 批量翻译正文里的文本节点：先把要翻的节点收集起来，
 // 一次请求翻完再写回，避免一封长邮件打几十个请求被上游限流。
 func (a *App) translateHTMLTextNodes(ctx context.Context, policy *HTMLPolicy, bodyHTML, target string, maxChars int) (string, error) {
+	out, _, _, _, err := a.translateHTMLTextNodesMeta(ctx, policy, bodyHTML, target, maxChars)
+	return out, err
+}
+
+// translateHTMLTextNodesMeta 批量翻译正文里的文本节点：先把要翻的节点收集起来，
+// 一次请求翻完再写回，避免一封长邮件打几十个请求被上游限流。
+// 额外返回 source language、provider 以及是否实际翻译了文本节点。
+func (a *App) translateHTMLTextNodesMeta(ctx context.Context, policy *HTMLPolicy, bodyHTML, target string, maxChars int) (string, string, string, bool, error) {
 	nodes, err := html.ParseFragment(strings.NewReader(bodyHTML), nil)
 	if err != nil {
-		return "", err
+		return "", "", "", false, err
 	}
 	remaining := maxChars
 	var targets []*html.Node
@@ -647,11 +660,15 @@ func (a *App) translateHTMLTextNodes(ctx context.Context, policy *HTMLPolicy, bo
 	for _, n := range nodes {
 		walk(n)
 	}
+	source, provider := "", ""
+	didTranslate := false
 	if len(snippets) > 0 {
-		translated, _, _, err := a.translateTexts(ctx, snippets, target)
+		translated, src, prov, err := a.translateTexts(ctx, snippets, target)
 		if err != nil {
-			return "", err
+			return "", "", "", false, err
 		}
+		source, provider = src, prov
+		didTranslate = true
 		translatedRuns := make(map[*html.Node]int)
 		for i, n := range targets {
 			if i >= len(translated) {
@@ -673,13 +690,14 @@ func (a *App) translateHTMLTextNodes(ctx context.Context, policy *HTMLPolicy, bo
 	var b bytes.Buffer
 	for _, n := range nodes {
 		if err := html.Render(&b, n); err != nil {
-			return "", err
+			return "", "", "", false, err
 		}
 	}
+	out := b.String()
 	if policy != nil {
-		return policy.Sanitize(b.String()), nil
+		out = policy.Sanitize(out)
 	}
-	return b.String(), nil
+	return out, source, provider, didTranslate, nil
 }
 
 // 仅给整段已翻译的文本标注朗读语言。保留混排、截断及含代码或图片的
