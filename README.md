@@ -32,7 +32,7 @@
 - [升级与回滚](#升级与回滚)
 - [手动部署](#手动部署docker-compose)
 - [本地开发](#本地开发)
-- [质量门禁](#质量门禁)
+- [本地检查](#本地检查)
 - [运维要点](#运维要点)
 - [文档](#文档)
 - [许可与致谢](#许可与致谢)
@@ -156,7 +156,7 @@ go run ./cmd/server
 
 `BLUE_MAIL_PUBLIC_BASE_URL` 必须与浏览器访问的 Origin 一致，否则登录会被跨站防护拒绝（403）。本地 http 需设置 `BLUE_MAIL_ALLOW_INSECURE_HTTP=true`。
 
-## 质量门禁
+## 本地检查
 
 提交前可在本地跑以下检查：
 
@@ -174,7 +174,7 @@ TZ=UTC go test ./... -count=1
 docker build -f deploy/all-in-one/Dockerfile -t blue-mail:test .
 ```
 
-镜像门禁还要求容器内 `nginx -t`、`postfix check` 和 `doveconf -n` 全部通过。
+镜像构建检查还要求容器内 `nginx -t`、`postfix check` 和 `doveconf -n` 全部通过。
 
 ## 运维要点
 
