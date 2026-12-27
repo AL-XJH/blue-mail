@@ -13,7 +13,8 @@ export function translationSnapshot(
     bodyHtml === previous.bodyHtml &&
     bodyText === previous.bodyText &&
     snippet === previous.snippet
-  ) return previous
+  )
+    return previous
   return { bodyHtml, bodyText, snippet, revision: (previous?.revision ?? 0) + 1 }
 }
 
@@ -27,6 +28,7 @@ export function requireMailTranslation(result: MailTranslation | undefined, targ
     (result.translatedHtml !== undefined && typeof result.translatedHtml !== "string") ||
     typeof result.truncated !== "boolean" ||
     (result.provider !== undefined && result.provider !== "ai" && result.provider !== "builtin")
-  ) throw new Error("未收到有效译文，请重试。")
+  )
+    throw new Error("未收到有效译文，请重试。")
   return result
 }

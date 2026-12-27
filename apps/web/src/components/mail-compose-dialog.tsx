@@ -255,7 +255,9 @@ export function ComposeDialog({
     showCc: boolean
     showBcc: boolean
   }>()
-  const [subjectValue, setSubjectValue] = React.useState(() => singleLineSubject(draft?.subject || ""))
+  const [subjectValue, setSubjectValue] = React.useState(() =>
+    singleLineSubject(draft?.subject || "")
+  )
   const [draftStatus, setDraftStatus] = React.useState<
     "idle" | "saving" | "saved" | "error" | "conflict" | "protected"
   >("idle")
@@ -454,202 +456,206 @@ export function ComposeDialog({
   // - 两次保存不会并发 POST 出两份草稿（第二次拿到第一次的 draftId）；
   // - 保存期间又有新输入时，等当前请求结束再补一次；
   // - 关闭对话框时同步发起最后一次保存，未落盘的正文不会丢。
-  const flushDraft = React.useCallback((overrideVersion?: number): Promise<boolean> => {
-    if (!open || !canManageDrafts || sendStartedRef.current) return Promise.resolve(true)
-    const latest = latestDraftRef.current
-    if (!latest) return Promise.resolve(true)
-    if (!latest.payload.mailboxId || latest.payload.mailboxId !== senderIdRef.current)
-      return Promise.resolve(false)
-    if (savePromiseRef.current) {
-      // 在途请求可能即将改写基线，即使已撤销到旧值也必须等待它结束。
-      pendingSaveRef.current = true
-      return savePromiseRef.current
-    }
-    const revision = draftRevisionRef.current
-    const plan = revision.planSave(overrideVersion)
-    if (!plan) return Promise.resolve(false)
-    const key = draftPayloadKey(latest.payload, draftIdRef.current)
-    if (
-      revision.canReuseSnapshot &&
-      ((!latest.hasContent && !draftIdRef.current) ||
-        (draftPayloadKeyEquals(key, lastSavedPayloadRef.current) &&
-          latest.files === lastSavedFilesRef.current))
-    ) {
-      markDraftClean()
-      return Promise.resolve(true)
-    }
-    const session = composeSessionRef.current
-    const task = (async (): Promise<boolean> => {
-      try {
-        setDraftStatus("saving")
-        // 关闭窗口也必须等这份文件快照编码完成，不能先把空附件数组存下去。
-        // 既有草稿未动附件时继续省略字段，让服务端保留原附件。
-        // 草稿允许收件人还没填完：格式明显不对的地址不提交（否则后端 400，正文也存不下），
-        // 只把合法地址存进草稿；发送路径仍由 recipientsValid 拦截并提示。
-        const basePayload: DraftPayload = {
-          ...latest.payload,
-          ...latest.recipients.fields,
-          // 草稿被另一端删除时会在 404 分支换掉幂等键；latest.payload 是
-          // 上一次渲染的快照，发送这一刻必须带当前 token，否则重建草稿会
-          // 撞上已删除行的旧 token。
-          clientToken: draftClientTokenRef.current,
-        }
-        if (draftIdRef.current && plan.baseModseq !== undefined) {
-          basePayload.baseModseq = plan.baseModseq
-        }
-        const submittedId = draftIdRef.current
-        const originalTarget = draftAttachmentTarget(draft?.id, submittedId)
-        const preserveOriginals = !!originalTarget && latest.incompleteOriginals
-        const preparedAttachments = await prepareDraftSave(
-          () => ({ ...draftSaveAccessRef.current, session: composeSessionRef.current }),
-          session,
-          basePayload.mailboxId,
-          () => prepareDraftAttachments(
-            latest.files,
-            lastSavedFilesRef.current,
-            preserveOriginals,
-            fileToAttachment
+  const flushDraft = React.useCallback(
+    (overrideVersion?: number): Promise<boolean> => {
+      if (!open || !canManageDrafts || sendStartedRef.current) return Promise.resolve(true)
+      const latest = latestDraftRef.current
+      if (!latest) return Promise.resolve(true)
+      if (!latest.payload.mailboxId || latest.payload.mailboxId !== senderIdRef.current)
+        return Promise.resolve(false)
+      if (savePromiseRef.current) {
+        // 在途请求可能即将改写基线，即使已撤销到旧值也必须等待它结束。
+        pendingSaveRef.current = true
+        return savePromiseRef.current
+      }
+      const revision = draftRevisionRef.current
+      const plan = revision.planSave(overrideVersion)
+      if (!plan) return Promise.resolve(false)
+      const key = draftPayloadKey(latest.payload, draftIdRef.current)
+      if (
+        revision.canReuseSnapshot &&
+        ((!latest.hasContent && !draftIdRef.current) ||
+          (draftPayloadKeyEquals(key, lastSavedPayloadRef.current) &&
+            latest.files === lastSavedFilesRef.current))
+      ) {
+        markDraftClean()
+        return Promise.resolve(true)
+      }
+      const session = composeSessionRef.current
+      const task = (async (): Promise<boolean> => {
+        try {
+          setDraftStatus("saving")
+          // 关闭窗口也必须等这份文件快照编码完成，不能先把空附件数组存下去。
+          // 既有草稿未动附件时继续省略字段，让服务端保留原附件。
+          // 草稿允许收件人还没填完：格式明显不对的地址不提交（否则后端 400，正文也存不下），
+          // 只把合法地址存进草稿；发送路径仍由 recipientsValid 拦截并提示。
+          const basePayload: DraftPayload = {
+            ...latest.payload,
+            ...latest.recipients.fields,
+            // 草稿被另一端删除时会在 404 分支换掉幂等键；latest.payload 是
+            // 上一次渲染的快照，发送这一刻必须带当前 token，否则重建草稿会
+            // 撞上已删除行的旧 token。
+            clientToken: draftClientTokenRef.current,
+          }
+          if (draftIdRef.current && plan.baseModseq !== undefined) {
+            basePayload.baseModseq = plan.baseModseq
+          }
+          const submittedId = draftIdRef.current
+          const originalTarget = draftAttachmentTarget(draft?.id, submittedId)
+          const preserveOriginals = !!originalTarget && latest.incompleteOriginals
+          const preparedAttachments = await prepareDraftSave(
+            () => ({ ...draftSaveAccessRef.current, session: composeSessionRef.current }),
+            session,
+            basePayload.mailboxId,
+            () =>
+              prepareDraftAttachments(
+                latest.files,
+                lastSavedFilesRef.current,
+                preserveOriginals,
+                fileToAttachment
+              )
           )
-        )
-        if (!preparedAttachments) {
-          if (composeSessionRef.current !== session) return true
-          setDraftStatus(revision.conflicted ? "conflict" : "error")
-          return false
-        }
-        const { attachments, saved: attachmentFilesSaved } = preparedAttachments
-        const payload = attachments ? { ...basePayload, attachments } : basePayload
-        if (!payload.mailboxId) throw new Error(uiText("请选择发件邮箱"))
-        if (submittedId && deliveryAccessRef.current.canSchedule) {
-          // 另一窗口创建排期不会递增草稿版本，保存却会同步改写待发内容。
-          // 编码后重新查询，不复用侧栏的在途请求。查询 404 也不能当作草稿被删除。
-          const schedules = await api.scheduledSends(payload.mailboxId).catch(() => undefined)
-          if (composeSessionRef.current !== session) return true
-          const access = draftSaveAccessRef.current
-          if (
-            !access.open ||
-            !access.canManageDrafts ||
-            access.senderId !== payload.mailboxId ||
-            !deliveryAccessRef.current.canSchedule ||
-            draftIdRef.current !== submittedId
-          ) {
+          if (!preparedAttachments) {
+            if (composeSessionRef.current !== session) return true
             setDraftStatus(revision.conflicted ? "conflict" : "error")
             return false
           }
-          if (checkDraftSchedules(schedules?.items, payload.mailboxId, submittedId)) {
-            revision.protectSchedule("linked")
+          const { attachments, saved: attachmentFilesSaved } = preparedAttachments
+          const payload = attachments ? { ...basePayload, attachments } : basePayload
+          if (!payload.mailboxId) throw new Error(uiText("请选择发件邮箱"))
+          if (submittedId && deliveryAccessRef.current.canSchedule) {
+            // 另一窗口创建排期不会递增草稿版本，保存却会同步改写待发内容。
+            // 编码后重新查询，不复用侧栏的在途请求。查询 404 也不能当作草稿被删除。
+            const schedules = await api.scheduledSends(payload.mailboxId).catch(() => undefined)
+            if (composeSessionRef.current !== session) return true
+            const access = draftSaveAccessRef.current
+            if (
+              !access.open ||
+              !access.canManageDrafts ||
+              access.senderId !== payload.mailboxId ||
+              !deliveryAccessRef.current.canSchedule ||
+              draftIdRef.current !== submittedId
+            ) {
+              setDraftStatus(revision.conflicted ? "conflict" : "error")
+              return false
+            }
+            if (checkDraftSchedules(schedules?.items, payload.mailboxId, submittedId)) {
+              revision.protectSchedule("linked")
+              setDraftStatus("protected")
+              return false
+            }
+          }
+          if (!attachmentFilesSaved && !attachmentFailureToastRef.current) {
+            attachmentFailureToastRef.current = true
+            toast({
+              title: uiText("附件保存失败"),
+              description: preserveOriginals
+                ? uiText("原附件未完整加载，本次只尝试保存正文。请补齐缺失的附件后再保存。")
+                : uiText("草稿只保存了正文，请重新添加附件后再发送。"),
+            })
+          }
+          const saved = await revision.save(
+            () => api.saveDraft(payload, submittedId || undefined),
+            payload,
+            submittedId
+          )
+          void refreshSavedDraft(qc, payload.mailboxId, saved.id, {
+            id: saved.threadId,
+            newReply: !submittedId && Boolean(payload.inReplyTo || payload.references),
+          })
+          if (composeSessionRef.current !== session) return true
+          draftIdRef.current = saved.id
+          setDraftId(saved.id)
+          draftRecreateTriedRef.current = false
+          lastSavedPayloadRef.current = draftPayloadKey(latest.payload, saved.id)
+          // 正文可能在编码期间发生了变化，文件没有变化时无需再上传一次。
+          if (attachmentFilesSaved) {
+            lastSavedFilesRef.current = latest.files
+            attachmentFailureToastRef.current = false
+          }
+          const current = latestDraftRef.current
+          if (
+            draft?.missingAttachments?.length &&
+            confirmedDraftReplacement(originalTarget, preparedAttachments)
+          ) {
+            setOriginalsReplaced(true)
+            // 用户可能在请求期间又删除了替补文件。finally 的补存先于下一次渲染，
+            // 也必须按刚确认的完整附件组处理这次删除。
+            if (current) current.incompleteOriginals = false
+          }
+          if (
+            current &&
+            current.files === latest.files &&
+            (current.payload === latest.payload ||
+              draftPayloadKeyEquals(
+                draftPayloadKey(current.payload, saved.id),
+                lastSavedPayloadRef.current
+              ))
+          ) {
+            if (attachmentFilesSaved) {
+              setLastSavedAt(new Date())
+              setDraftStatus("saved")
+              markDraftClean()
+            } else {
+              // 只保存了正文，关闭和离开页面仍需提示，不可丢掉未保存的附件。
+              setDraftStatus("error")
+            }
+          } else {
+            // 保存期间用户还在输入：这次存的是旧快照，不能报「已保存」；
+            // 保持 dirty 并补一次保存（由 finally 触发）。
+            pendingSaveRef.current = true
+          }
+          return attachmentFilesSaved
+        } catch (error) {
+          if (composeSessionRef.current !== session) return true
+          if (revision.requiresCopy) {
             setDraftStatus("protected")
             return false
           }
-        }
-        if (!attachmentFilesSaved && !attachmentFailureToastRef.current) {
-          attachmentFailureToastRef.current = true
-          toast({
-            title: uiText("附件保存失败"),
-            description: preserveOriginals
-              ? uiText("原附件未完整加载，本次只尝试保存正文。请补齐缺失的附件后再保存。")
-              : uiText("草稿只保存了正文，请重新添加附件后再发送。"),
-          })
-        }
-        const saved = await revision.save(
-          () => api.saveDraft(payload, submittedId || undefined),
-          payload,
-          submittedId
-        )
-        void refreshSavedDraft(qc, payload.mailboxId, saved.id, {
-          id: saved.threadId,
-          newReply: !submittedId && Boolean(payload.inReplyTo || payload.references),
-        })
-        if (composeSessionRef.current !== session) return true
-        draftIdRef.current = saved.id
-        setDraftId(saved.id)
-        draftRecreateTriedRef.current = false
-        lastSavedPayloadRef.current = draftPayloadKey(latest.payload, saved.id)
-        // 正文可能在编码期间发生了变化，文件没有变化时无需再上传一次。
-        if (attachmentFilesSaved) {
-          lastSavedFilesRef.current = latest.files
-          attachmentFailureToastRef.current = false
-        }
-        const current = latestDraftRef.current
-        if (
-          draft?.missingAttachments?.length &&
-          confirmedDraftReplacement(originalTarget, preparedAttachments)
-        ) {
-          setOriginalsReplaced(true)
-          // 用户可能在请求期间又删除了替补文件。finally 的补存先于下一次渲染，
-          // 也必须按刚确认的完整附件组处理这次删除。
-          if (current) current.incompleteOriginals = false
-        }
-        if (
-          current &&
-          current.files === latest.files &&
-          (current.payload === latest.payload ||
-            draftPayloadKeyEquals(
-              draftPayloadKey(current.payload, saved.id),
-              lastSavedPayloadRef.current
-            ))
-        ) {
-          if (attachmentFilesSaved) {
-            setLastSavedAt(new Date())
-            setDraftStatus("saved")
-            markDraftClean()
+          if (
+            error instanceof ApiError &&
+            error.status === 404 &&
+            draftIdRef.current &&
+            !draftRecreateTriedRef.current
+          ) {
+            // 草稿被另一端删除（或定时发送到点删掉）。换一个幂等键、清掉
+            // 死 id，下一次保存走创建接口，当前正文不会跟着消失。
+            draftRecreateTriedRef.current = true
+            // 若最后一个字段也已清空，补存会跳过创建，没有后续回执来结束「正在保存」。
+            setDraftStatus("idle")
+            setLastSavedAt(null)
+            lastSavedPayloadRef.current = null
+            lastSavedFilesRef.current = undefined
+            draftIdRef.current = ""
+            setDraftId("")
+            draftRevisionRef.current = new DraftRevision()
+            draftClientTokenRef.current = newDraftClientToken()
+            pendingSaveRef.current = true
+            return true
+          }
+          if (revision.conflicted) {
+            setDraftStatus("conflict")
+            if (overrideVersion !== undefined) {
+              toast({ title: uiText("覆盖保存失败"), description: errorMessage(error) })
+            }
           } else {
-            // 只保存了正文，关闭和离开页面仍需提示，不可丢掉未保存的附件。
             setDraftStatus("error")
           }
-        } else {
-          // 保存期间用户还在输入：这次存的是旧快照，不能报「已保存」；
-          // 保持 dirty 并补一次保存（由 finally 触发）。
-          pendingSaveRef.current = true
-        }
-        return attachmentFilesSaved
-      } catch (error) {
-        if (composeSessionRef.current !== session) return true
-        if (revision.requiresCopy) {
-          setDraftStatus("protected")
           return false
         }
-        if (
-          error instanceof ApiError &&
-          error.status === 404 &&
-          draftIdRef.current &&
-          !draftRecreateTriedRef.current
-        ) {
-          // 草稿被另一端删除（或定时发送到点删掉）。换一个幂等键、清掉
-          // 死 id，下一次保存走创建接口，当前正文不会跟着消失。
-          draftRecreateTriedRef.current = true
-          // 若最后一个字段也已清空，补存会跳过创建，没有后续回执来结束「正在保存」。
-          setDraftStatus("idle")
-          setLastSavedAt(null)
-          lastSavedPayloadRef.current = null
-          lastSavedFilesRef.current = undefined
-          draftIdRef.current = ""
-          setDraftId("")
-          draftRevisionRef.current = new DraftRevision()
-          draftClientTokenRef.current = newDraftClientToken()
-          pendingSaveRef.current = true
-          return true
+      })()
+      savePromiseRef.current = task
+      void task.finally(() => {
+        if (savePromiseRef.current === task) savePromiseRef.current = null
+        if (pendingSaveRef.current && composeSessionRef.current === session) {
+          pendingSaveRef.current = false
+          void flushDraft()
         }
-        if (revision.conflicted) {
-          setDraftStatus("conflict")
-          if (overrideVersion !== undefined) {
-            toast({ title: uiText("覆盖保存失败"), description: errorMessage(error) })
-          }
-        } else {
-          setDraftStatus("error")
-        }
-        return false
-      }
-    })()
-    savePromiseRef.current = task
-    void task.finally(() => {
-      if (savePromiseRef.current === task) savePromiseRef.current = null
-      if (pendingSaveRef.current && composeSessionRef.current === session) {
-        pendingSaveRef.current = false
-        void flushDraft()
-      }
-    })
-    return task
-  }, [open, canManageDrafts, qc, markDraftClean, draft?.id, draft?.missingAttachments?.length])
+      })
+      return task
+    },
+    [open, canManageDrafts, qc, markDraftClean, draft?.id, draft?.missingAttachments?.length]
+  )
 
   function saveDraftNow() {
     if (preparingRef.current || sendStartedRef.current || savePromiseRef.current) return
@@ -769,7 +775,9 @@ export function ComposeDialog({
     // 副本重新打开时无法从服务端还原缺件提示，关闭前明确提示用户。
     const latest = latestDraftRef.current
     const incompleteCopy = isIncompleteDraftCopy(
-      draft?.id, draftIdRef.current, latest?.incompleteOriginals
+      draft?.id,
+      draftIdRef.current,
+      latest?.incompleteOriginals
     )
     const invalidRecipients = latest?.recipients.invalid !== undefined
     if (incompleteCopy || invalidRecipients) {
@@ -778,8 +786,12 @@ export function ComposeDialog({
         description: {
           key: "",
           lines: [
-            ...(incompleteCopy ? ["草稿副本只保存了已加载的附件，缺失的原附件不会随副本保存。"] : []),
-            ...(invalidRecipients ? ["关闭后会丢失格式不完整的收件人地址。可以返回写信窗口补全地址。"] : []),
+            ...(incompleteCopy
+              ? ["草稿副本只保存了已加载的附件，缺失的原附件不会随副本保存。"]
+              : []),
+            ...(invalidRecipients
+              ? ["关闭后会丢失格式不完整的收件人地址。可以返回写信窗口补全地址。"]
+              : []),
           ],
         },
         confirmText: "仍然关闭",
@@ -798,7 +810,8 @@ export function ComposeDialog({
       !draftRevisionRef.current.conflicted ||
       overrideRequestRef.current ||
       !canManageDrafts
-    ) return
+    )
+      return
     const controller = new AbortController()
     overrideRequestRef.current = controller
     try {
@@ -836,7 +849,8 @@ export function ComposeDialog({
       canSend: access.canSend,
       canSchedule: access.canSchedule,
       senderId: senderIdRef.current,
-      draftConflict: draftRevisionRef.current.conflicted ||
+      draftConflict:
+        draftRevisionRef.current.conflicted ||
         (!!draftIdRef.current && draftRevisionRef.current.unverified),
       linkedSchedule: draftRevisionRef.current.linkedSchedule,
     }
@@ -899,9 +913,7 @@ export function ComposeDialog({
         ))
       draftIdRef.current = ""
       toast({
-        title: separate
-          ? uiMessage("已分别发送 {0} 封邮件", [sent.length])
-          : uiText("发送成功"),
+        title: separate ? uiMessage("已分别发送 {0} 封邮件", [sent.length]) : uiText("发送成功"),
         description: cleaned
           ? undefined
           : uiText("未能确认原草稿可安全清理，请检查草稿箱和定时发送，无需重新发送。"),
@@ -1156,7 +1168,9 @@ export function ComposeDialog({
   function buildSendWarnings(attachmentsCount: number) {
     const warnings: string[] = []
     if (scheduleUncertainRef.current) {
-      warnings.push(uiText("上次定时发送的结果尚未确认，请先检查定时发送列表。继续可能导致重复发送。"))
+      warnings.push(
+        uiText("上次定时发送的结果尚未确认，请先检查定时发送列表。继续可能导致重复发送。")
+      )
     }
     if (!showCc && ccCount) {
       warnings.push(uiText("抄送栏已折叠，仍会发给其中的 {0} 个地址。", [ccCount]))
@@ -1268,12 +1282,15 @@ export function ComposeDialog({
     setQuotedHtml("")
     setQuotedText("")
   }, [markEdited])
-  const removeFile = React.useCallback((index: number) => {
-    markEdited()
-    const next = filesRef.current.filter((_, itemIndex) => itemIndex !== index)
-    filesRef.current = next
-    setFiles(next)
-  }, [markEdited])
+  const removeFile = React.useCallback(
+    (index: number) => {
+      markEdited()
+      const next = filesRef.current.filter((_, itemIndex) => itemIndex !== index)
+      filesRef.current = next
+      setFiles(next)
+    },
+    [markEdited]
+  )
   const addFiles = React.useCallback(
     (nextFiles: File[]) => {
       if (nextFiles.length === 0) return
@@ -1359,16 +1376,19 @@ export function ComposeDialog({
     return true
   }
 
-  const locateRecipient = React.useCallback((range: RecipientRange) => {
-    // 在当前用户操作内挂载折叠字段并聚焦，触屏设备也能直接唤起键盘。
-    if (range.name === "cc" && !showCc) flushSync(() => setShowCc(true))
-    if (range.name === "bcc" && !showBcc) flushSync(() => setShowBcc(true))
-    const input = formRef.current?.elements.namedItem(range.name)
-    if (input instanceof HTMLInputElement) {
-      input.focus()
-      input.setSelectionRange(range.start, range.end)
-    }
-  }, [showCc, showBcc])
+  const locateRecipient = React.useCallback(
+    (range: RecipientRange) => {
+      // 在当前用户操作内挂载折叠字段并聚焦，触屏设备也能直接唤起键盘。
+      if (range.name === "cc" && !showCc) flushSync(() => setShowCc(true))
+      if (range.name === "bcc" && !showBcc) flushSync(() => setShowBcc(true))
+      const input = formRef.current?.elements.namedItem(range.name)
+      if (input instanceof HTMLInputElement) {
+        input.focus()
+        input.setSelectionRange(range.start, range.end)
+      }
+    },
+    [showCc, showBcc]
+  )
 
   function recipientsValid() {
     if (!to.length && !cc.length && !bcc.length) {
@@ -1598,7 +1618,11 @@ export function ComposeDialog({
         }}
         onMove={(item, target) => {
           if (preparingRef.current || sendStartedRef.current) return
-          const moved = moveReviewedRecipient({ to: toValue, cc: ccValue, bcc: bccValue }, item, target)
+          const moved = moveReviewedRecipient(
+            { to: toValue, cc: ccValue, bcc: bccValue },
+            item,
+            target
+          )
           if (!moved) {
             toast({ title: uiText("移动失败，请重新核对收件人") })
             return
@@ -1614,7 +1638,15 @@ export function ComposeDialog({
         }}
       />
     )
-  }, [recipientTotal, draftRecipients, toValue, ccValue, bccValue, locateRecipient, rememberRecipients])
+  }, [
+    recipientTotal,
+    draftRecipients,
+    toValue,
+    ccValue,
+    bccValue,
+    locateRecipient,
+    rememberRecipients,
+  ])
 
   const addressFields = React.useMemo(
     () => (
@@ -1823,7 +1855,11 @@ export function ComposeDialog({
     }
     if (!/[\r\n\t]/.test(text)) return
     event.preventDefault()
-    const addresses = normalizeRecipientPaste(text, input.value.slice(0, start), input.value.slice(end))
+    const addresses = normalizeRecipientPaste(
+      text,
+      input.value.slice(0, start),
+      input.value.slice(end)
+    )
     if (!addresses) return
     input.setRangeText(addresses, start, end, "end")
     editRecipients()
@@ -1849,7 +1885,10 @@ export function ComposeDialog({
         aria-describedby={undefined}
         onEscapeKeyDown={(event) => {
           // Dialog 在捕获阶段先收到 Escape，让核对框先清空筛选。
-          if (event.target instanceof HTMLInputElement && event.target.dataset.recipientFilter === "active") {
+          if (
+            event.target instanceof HTMLInputElement &&
+            event.target.dataset.recipientFilter === "active"
+          ) {
             event.preventDefault()
           }
         }}
@@ -1885,7 +1924,12 @@ export function ComposeDialog({
             setFileDragActive(true)
           }}
           onDragOver={(event) => {
-            if (!event.dataTransfer.types.includes("Files") || preparingRef.current || sendStartedRef.current) return
+            if (
+              !event.dataTransfer.types.includes("Files") ||
+              preparingRef.current ||
+              sendStartedRef.current
+            )
+              return
             event.preventDefault()
             event.dataTransfer.dropEffect = "copy"
           }}
@@ -1919,7 +1963,10 @@ export function ComposeDialog({
           <DialogHeader className="shrink-0 border-b border-border/80 bg-muted/35 py-3 pr-12 pl-4 text-left sm:py-4 sm:pr-14 sm:pl-6">
             <DialogTitle className="flex min-w-0 flex-col gap-1 pr-0 sm:flex-row sm:items-center sm:justify-between sm:gap-4 sm:pr-0">
               <span className="flex shrink-0 items-center gap-2.5">
-                <span aria-hidden="true" className="grid size-7 place-items-center rounded-md border border-brand/20 bg-brand-soft text-brand">
+                <span
+                  aria-hidden="true"
+                  className="grid size-7 place-items-center rounded-md border border-brand/20 bg-brand-soft text-brand"
+                >
                   <PenLine className="size-3.5" />
                 </span>
                 {draftId ? uiText("编辑草稿") : uiText("写信")}
@@ -1928,17 +1975,21 @@ export function ComposeDialog({
                 role="status"
                 className={cn(
                   "min-w-0 text-xs leading-5 font-normal",
-                  draftStatus === "error" || draftStatus === "conflict" || draftStatus === "protected"
+                  draftStatus === "error" ||
+                    draftStatus === "conflict" ||
+                    draftStatus === "protected"
                     ? "text-destructive"
                     : "text-muted-foreground"
                 )}
               >
                 {draftStatus === "protected" ? (
-                  uiText(draftRevisionRef.current.linkedSchedule
-                    ? "原草稿已关联定时发送，已暂停自动保存，请另存草稿"
-                    : draftRevisionRef.current.scheduleProtected
-                      ? "定时发送结果未确认，已暂停自动保存"
-                      : "草稿内容未确认，已暂停自动保存，请另存草稿")
+                  uiText(
+                    draftRevisionRef.current.linkedSchedule
+                      ? "原草稿已关联定时发送，已暂停自动保存，请另存草稿"
+                      : draftRevisionRef.current.scheduleProtected
+                        ? "定时发送结果未确认，已暂停自动保存"
+                        : "草稿内容未确认，已暂停自动保存，请另存草稿"
+                  )
                 ) : draftStatus === "saving" ? (
                   uiText("正在保存草稿...")
                 ) : draftStatus === "saved" && lastSavedAt ? (
@@ -1986,7 +2037,13 @@ export function ComposeDialog({
                 <span role="status" className="text-muted-foreground">
                   {uiText("已调整收件人")}
                 </span>
-                <Button ref={undoRecipientsRef} type="button" variant="link" size="sm" onClick={undoRecipientChange}>
+                <Button
+                  ref={undoRecipientsRef}
+                  type="button"
+                  variant="link"
+                  size="sm"
+                  onClick={undoRecipientChange}
+                >
                   <Undo2 />
                   {uiText("撤销收件人调整")}
                 </Button>
@@ -2079,12 +2136,19 @@ export function ComposeDialog({
                 aria-keyshortcuts="Control+S Meta+S"
                 title={uiText("保存草稿 (Ctrl/⌘ + S)")}
                 disabled={
-                  preparing || !selectedMailbox || draftStatus === "saving" || draftStatus === "conflict"
+                  preparing ||
+                  !selectedMailbox ||
+                  draftStatus === "saving" ||
+                  draftStatus === "conflict"
                 }
                 onClick={saveDraftNow}
               >
                 {uiText(
-                  draftStatus === "protected" ? "另存草稿" : draftStatus === "error" ? "重试保存" : "存草稿"
+                  draftStatus === "protected"
+                    ? "另存草稿"
+                    : draftStatus === "error"
+                      ? "重试保存"
+                      : "存草稿"
                 )}
               </Button>
             )}

@@ -194,7 +194,8 @@ export async function attachmentFilesFromMessage(
         typeof attachment.filename !== "string" ||
         !attachment.filename.trim() ||
         (attachment.contentType != null && typeof attachment.contentType !== "string")
-      ) continue
+      )
+        continue
       // 只有本地大小是原始字节数。单件已超过整封上限时无须下载。
       const stored = !message.externalAccountId || synced
       if (

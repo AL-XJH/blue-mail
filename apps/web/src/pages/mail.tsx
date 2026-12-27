@@ -155,7 +155,11 @@ import {
   requireExternalOrderReceipt,
 } from "@/lib/mail-sidebar-cache"
 import { inboxArrivals, type MailNotificationState } from "@/lib/mail-notifications"
-import { externalFolderClearPayload, FolderBatchError, runFolderBatches } from "@/lib/mail-folder-batches"
+import {
+  externalFolderClearPayload,
+  FolderBatchError,
+  runFolderBatches,
+} from "@/lib/mail-folder-batches"
 import {
   currentMailMenuRow,
   isMailRouteId,
@@ -226,7 +230,11 @@ import { draftHasSchedule, loadDraftForEditing, refreshDraftSchedules } from "@/
 import { draftAttachmentIds, matchesDraft } from "@/lib/draft-identity"
 import { messageComposeMailboxId, type ComposeDraft } from "@/lib/compose-types"
 
-import type { MailMenuItem, MessageContextMenuState, SidebarContextMenuState } from "@/components/mail-context-menus"
+import type {
+  MailMenuItem,
+  MessageContextMenuState,
+  SidebarContextMenuState,
+} from "@/components/mail-context-menus"
 
 // 手机只用抽屉导航，桌面拖拽面板随桌面布局一起加载。
 const MailDesktop = React.lazy(() => import("@/components/mail-desktop"))
@@ -642,8 +650,9 @@ export function MailPage() {
   const [externalCollapsed, setExternalCollapsed] = React.useState(false)
   const [foldersCollapsed, setFoldersCollapsed] = React.useState(false)
   const [newLabelEditing, setNewLabelEditing] = React.useState(false)
-  const [messageContextMenu, setMessageContextMenu] =
-    React.useState<(MessageContextMenuState & { scope: object }) | null>(null)
+  const [messageContextMenu, setMessageContextMenu] = React.useState<
+    (MessageContextMenuState & { scope: object }) | null
+  >(null)
   const [sidebarContextMenu, setSidebarContextMenu] =
     React.useState<SidebarContextMenuState | null>(null)
   const [folderDialog, setFolderDialog] = React.useState<{ mailboxId: string } | null>(null)
@@ -738,9 +747,8 @@ export function MailPage() {
   const sidebarFolders = previewId ? previewFolders : externalFolders
   const externalMode = selectedExternalAccount?.storageMode
   const externalMessagesStoredLocally = externalMode === "local"
-  const mailFilter = mailView === "external"
-    ? externalMailFilter(requestedFilter, externalMode)
-    : requestedFilter
+  const mailFilter =
+    mailView === "external" ? externalMailFilter(requestedFilter, externalMode) : requestedFilter
   React.useEffect(() => {
     if (mailFilter !== requestedFilter) setMailFilter(mailFilter)
   }, [mailFilter, requestedFilter])
@@ -793,8 +801,12 @@ export function MailPage() {
   // 「全部邮件」里的文件夹是聚合出来的虚拟条目，改名/删除/拖拽排序必须回到具体邮箱再做。
   const canEditFolders = canOrganizeSelectedMailbox && !allMailboxesView
   React.useEffect(() => {
-    setFolderDialog((dialog) => canEditFolders && dialog?.mailboxId === activeMailboxId ? dialog : null)
-    setFolderRename((dialog) => canEditFolders && dialog?.mailboxId === activeMailboxId ? dialog : null)
+    setFolderDialog((dialog) =>
+      canEditFolders && dialog?.mailboxId === activeMailboxId ? dialog : null
+    )
+    setFolderRename((dialog) =>
+      canEditFolders && dialog?.mailboxId === activeMailboxId ? dialog : null
+    )
   }, [activeMailboxId, canEditFolders])
   // 远端直连模式的邮件 id 是远端 UID，本地整理接口（移动/删除/星标/批量/全部已读）
   // 在这里一律 handle 不了：要么 404，要么批量接口把 id 记进 missing 后仍回 200。
@@ -929,7 +941,8 @@ export function MailPage() {
     refetchInterval: () => (mailView === "scheduled" && !document.hidden ? 30000 : false),
   })
   // 时间线按队列 ID 查询，聚合视图也能查看自有邮箱的单封投递事件。
-  const canViewAudit = canAccessMail && canReadMail && selectedMailboxOwned && mailView !== "external"
+  const canViewAudit =
+    canAccessMail && canReadMail && selectedMailboxOwned && mailView !== "external"
   const canViewSendQueue = canReadMail && selectedMailboxOwned && !allMailboxesView
   // 高级筛选的文本框输入防抖，顶部搜索框复用全局 query（同样防抖 300ms）。
   const sendQueueMessageIdFilter = useDebouncedValue(sendQueueMessageId, 300)
@@ -995,10 +1008,7 @@ export function MailPage() {
   // 带筛选（星标/有附件）时列表里没有新到邮件，必须回退到不带筛选的探针，
   // 否则筛选期间的新邮件不会触发声音/toast/系统通知。
   const isPlainInboxView =
-    mailView === "folder" &&
-    folder === "Inbox" &&
-    debouncedQuery === "" &&
-    mailFilter === "all"
+    mailView === "folder" && folder === "Inbox" && debouncedQuery === "" && mailFilter === "all"
   React.useEffect(() => {
     // 首屏 publicSettings 还没回来时 externalImapEnabled 默认 false，不能借此
     // 把刚从 localStorage 恢复的外部邮箱视图清掉。
@@ -1094,7 +1104,14 @@ export function MailPage() {
             signal
           )
         }
-        return api.allMessages(listFolder, debouncedQuery, cursor, messagePageSize, mailFilter, signal)
+        return api.allMessages(
+          listFolder,
+          debouncedQuery,
+          cursor,
+          messagePageSize,
+          mailFilter,
+          signal
+        )
       }
       if (mailView === "starred")
         return api.starredMessages(
@@ -1180,9 +1197,19 @@ export function MailPage() {
         signal
       )
     return { queryKey, loadPage }
-  }, [debouncedQuery, externalFolder, externalMode, mailFilter, messagePageSize, selectedExternalAccountId])
+  }, [
+    debouncedQuery,
+    externalFolder,
+    externalMode,
+    mailFilter,
+    messagePageSize,
+    selectedExternalAccountId,
+  ])
   const externalListEnabled =
-    !!selectedExternalAccountId && canReadMail && mailView === "external" && externalImapEnabled &&
+    !!selectedExternalAccountId &&
+    canReadMail &&
+    mailView === "external" &&
+    externalImapEnabled &&
     (!!externalMode || externalMailAccounts.isError)
   const externalMessages = useInfiniteQuery({
     meta: listMeta,
@@ -1305,7 +1332,14 @@ export function MailPage() {
     }
     try {
       if (field === "isRead") {
-        await confirmMailRead(qc, id, result.value, flag.isCurrent, accountId, context.folderAccountId)
+        await confirmMailRead(
+          qc,
+          id,
+          result.value,
+          flag.isCurrent,
+          accountId,
+          context.folderAccountId
+        )
       } else {
         await confirmMailStar(qc, id, result.value, flag.isCurrent, accountId)
       }
@@ -1324,9 +1358,16 @@ export function MailPage() {
   // 远端直连视图的星标：没有本地导入行，只能直接对远端 UID 写 \Flagged。
   const starExternal = useMutation({
     mutationFn: ({ id, remoteId, starred }: { id: string; remoteId: string; starred: boolean }) =>
-      messageMutationRevisionsRef.current.run(`${mailMessageKey(remoteId, id)}:isStarred`, async () => {
-        requireMailMutationReceipt(await api.externalStar(id, remoteId, starred), "starred", starred)
-      }),
+      messageMutationRevisionsRef.current.run(
+        `${mailMessageKey(remoteId, id)}:isStarred`,
+        async () => {
+          requireMailMutationReceipt(
+            await api.externalStar(id, remoteId, starred),
+            "starred",
+            starred
+          )
+        }
+      ),
     onMutate: ({ id, remoteId, starred }) => beginMessageFlag(remoteId, "isStarred", starred, id),
     onSettled: (_, error, _variables, context) => settleMessageFlag(context, error),
   })
@@ -1359,27 +1400,40 @@ export function MailPage() {
         setFolder("Inbox")
         setSelectedId(null)
       }
-      setExpandedExternalAccountId((current) => current === id ? "" : current)
+      setExpandedExternalAccountId((current) => (current === id ? "" : current))
       removeCachedExternalAccount(qc, id)
       toast({ title: uiText("外部邮箱已删除") })
     },
     // 服务端先清理本地映射，再删除账号。回执不确定时也重新核对账号和目录。
-    onSettled: (_, error, id) => invalidateMailQueries(qc, (key) =>
-      key[0] === "mail-external-accounts" || key[0] === "external-imap-accounts" ||
-      key[0] === "folders" || key[0] === "folders-all" ||
-      (!!error && (matchesMailAccount(key, id) || (key[0] === "mail-external-folders" && key[1] === id)))
-    ),
+    onSettled: (_, error, id) =>
+      invalidateMailQueries(
+        qc,
+        (key) =>
+          key[0] === "mail-external-accounts" ||
+          key[0] === "external-imap-accounts" ||
+          key[0] === "folders" ||
+          key[0] === "folders-all" ||
+          (!!error &&
+            (matchesMailAccount(key, id) || (key[0] === "mail-external-folders" && key[1] === id)))
+      ),
     onError: (error) =>
       toast({ title: uiText("删除外部邮箱失败"), description: errorMessage(error) }),
   })
   const markRead = useMutation({
-    mutationFn: ({ id, read, accountId }: { id: string; read: boolean } & NonNullable<typeof readTarget>) =>
-      messageMutationRevisionsRef.current.run(mailMessageKey(id, accountId) + ":isRead", async () => {
-        const receipt = accountId
-          ? await api.markExternalRead(accountId, id, read)
-          : await api.markRead(id, read)
-        requireMailMutationReceipt(receipt, "read", read)
-      }),
+    mutationFn: ({
+      id,
+      read,
+      accountId,
+    }: { id: string; read: boolean } & NonNullable<typeof readTarget>) =>
+      messageMutationRevisionsRef.current.run(
+        mailMessageKey(id, accountId) + ":isRead",
+        async () => {
+          const receipt = accountId
+            ? await api.markExternalRead(accountId, id, read)
+            : await api.markRead(id, read)
+          requireMailMutationReceipt(receipt, "read", read)
+        }
+      ),
     onMutate: ({ id, read, accountId, folderAccountId }) =>
       beginMessageFlag(id, "isRead", read, accountId, folderAccountId),
     onSettled: (_, error, _variables, context) => settleMessageFlag(context, error),
@@ -1465,7 +1519,7 @@ export function MailPage() {
       confirmMailLabel(qc, mailboxId, saved, label.id)
     },
     onSuccess: (_, submitted) => {
-      setLabelRename((current) => current === submitted ? null : current)
+      setLabelRename((current) => (current === submitted ? null : current))
       toast({ title: uiText("标签已重命名") })
     },
     onError: (error) =>
@@ -1523,12 +1577,18 @@ export function MailPage() {
     await refreshAfterRemoval(new Set([id]))
   }
   const del = useMutation({
-    mutationFn: async ({ id, permanent, externalAccountId }: {
+    mutationFn: async ({
+      id,
+      permanent,
+      externalAccountId,
+    }: {
       id: string
       permanent: boolean
       externalAccountId?: string
     }) => {
-      const result = permanent ? await api.delete(id) : await api.move(id, "Trash", externalAccountId)
+      const result = permanent
+        ? await api.delete(id)
+        : await api.move(id, "Trash", externalAccountId)
       if (result?.ok !== true) throw new Error("无法确认删除结果，请检查邮件所在文件夹。")
     },
     onSuccess: async (_, { id }) => {
@@ -1564,7 +1624,13 @@ export function MailPage() {
     },
   })
   const createFolder = useMutation({
-    mutationFn: async ({ dialog, name }: { dialog: NonNullable<typeof folderDialog>; name: string }) => {
+    mutationFn: async ({
+      dialog,
+      name,
+    }: {
+      dialog: NonNullable<typeof folderDialog>
+      name: string
+    }) => {
       const created = await api.createFolder({ mailboxId: dialog.mailboxId, name })
       return confirmMailFolder(qc, dialog.mailboxId, created)
     },
@@ -1575,9 +1641,11 @@ export function MailPage() {
       }
       toast({ title: uiText("文件夹已创建") })
     },
-    onSettled: (_, _error, { dialog }) => invalidateMailQueries(qc, (key) =>
-      key[0] === "folders-all" || (key[0] === "folders" && key[1] === dialog.mailboxId)
-    ),
+    onSettled: (_, _error, { dialog }) =>
+      invalidateMailQueries(
+        qc,
+        (key) => key[0] === "folders-all" || (key[0] === "folders" && key[1] === dialog.mailboxId)
+      ),
     onError: (error) =>
       toast({
         title: uiText("创建文件夹失败"),
@@ -1585,14 +1653,24 @@ export function MailPage() {
       }),
   })
   const renameFolder = useMutation({
-    mutationFn: async ({ dialog, name }: { dialog: NonNullable<typeof folderRename>; name: string }) => {
+    mutationFn: async ({
+      dialog,
+      name,
+    }: {
+      dialog: NonNullable<typeof folderRename>
+      name: string
+    }) => {
       const { item, mailboxId } = dialog
       const renamed = await api.renameFolder(item.folderId, name, mailboxId)
       return confirmMailFolder(qc, mailboxId, renamed, item.folderId)
     },
     onSuccess: (renamed, { dialog }) => {
-      setFolderRename((current) => current === dialog ? null : current)
-      if (activeMailboxId === dialog.mailboxId && mailView === "folder" && folder === dialog.item.folderName) {
+      setFolderRename((current) => (current === dialog ? null : current))
+      if (
+        activeMailboxId === dialog.mailboxId &&
+        mailView === "folder" &&
+        folder === dialog.item.folderName
+      ) {
         setFolder(renamed.name)
       }
       toast({ title: uiText("文件夹已重命名") })
@@ -1605,7 +1683,10 @@ export function MailPage() {
       }),
   })
   const reorderFolders = useMutation({
-    mutationFn: ({ mailboxId, items }: {
+    mutationFn: ({
+      mailboxId,
+      items,
+    }: {
       mailboxId: string
       items: { id: string; sortOrder: number }[]
     }) =>
@@ -1661,7 +1742,10 @@ export function MailPage() {
     onSettled: () => qc.invalidateQueries({ queryKey: ["mail-external-accounts"] }),
   })
   const deleteFolder = useMutation({
-    mutationFn: async ({ item, mailboxId }: {
+    mutationFn: async ({
+      item,
+      mailboxId,
+    }: {
       item: Extract<MailMenuItem, { type: "folder" }>
       mailboxId: string
     }) => {
@@ -1731,7 +1815,9 @@ export function MailPage() {
           description: errorMessage(firstError),
         })
       } else if (items.length > 1) {
-        toast({ title: uiMessage(retry ? "已重试 {0} 条任务" : "已取消 {0} 条任务", [items.length]) })
+        toast({
+          title: uiMessage(retry ? "已重试 {0} 条任务" : "已取消 {0} 条任务", [items.length]),
+        })
       } else if (action === "cancelSchedule") {
         toast({ title: items[0].status === "failed" ? "已移除失败记录" : "已取消定时发送" })
       } else {
@@ -1742,7 +1828,10 @@ export function MailPage() {
     onSettled: (_, _error, { action, items }) =>
       action === "cancelSchedule"
         ? refreshDraftSchedules(qc, items[0]?.mailboxId)
-        : invalidateMailQueries(qc, (key) => key[0] === "send-queue" || key[0] === "send-queue-audit"),
+        : invalidateMailQueries(
+            qc,
+            (key) => key[0] === "send-queue" || key[0] === "send-queue-audit"
+          ),
   })
   const clearSendQueue = useMutation({
     mutationFn: (clear: ReturnType<typeof prepareQueueClear>) => clear(() => qc.clear()),
@@ -1873,7 +1962,11 @@ export function MailPage() {
         )
         return { ...result, folder: true }
       }
-      const result = await markMailPageRead(target.ids, api.bulkMessageAction, target.externalAccountId)
+      const result = await markMailPageRead(
+        target.ids,
+        api.bulkMessageAction,
+        target.externalAccountId
+      )
       return { ...result, folder: false }
     },
     onSettled: (_, _error, target) =>
@@ -1990,12 +2083,17 @@ export function MailPage() {
       ? null
       : externalMailAccounts.isPending
         ? undefined
-        : externalMailAccounts.isSuccess ? externalMailAccounts.data?.items ?? null : null
+        : externalMailAccounts.isSuccess
+          ? (externalMailAccounts.data?.items ?? null)
+          : null
   React.useEffect(() => {
     if (!canReadMail || !deepLinkMailboxId || !deepLinkMessageId || !mailboxList.isSuccess) return
     const target = mailboxList.data?.items.find((item) => item.id === deepLinkMailboxId)
     const status = mailDeepLinkStatus(
-      deepLinkMailboxId, deepLinkMessageId, deepLinkExternalAccountId, linkAccounts
+      deepLinkMailboxId,
+      deepLinkMessageId,
+      deepLinkExternalAccountId,
+      linkAccounts
     )
     if (target && status === "pending") return
     if (!target || status !== "ready") {
@@ -2302,25 +2400,36 @@ export function MailPage() {
       document.removeEventListener("visibilitychange", onVisibilityChange)
       setListAutoRefreshing(false)
     }
-  }, [externalMessagesStoredLocally, localListEnabled, mailRefreshInterval, messagePageIndex, qc, refreshList])
+  }, [
+    externalMessagesStoredLocally,
+    localListEnabled,
+    mailRefreshInterval,
+    messagePageIndex,
+    qc,
+    refreshList,
+  ])
 
   // 刷新失败时查询仍可能带有缓存正文（例如共享权限刚被收回）。
   // 两种布局只展示当次错误，避免旧正文和操作按钮与错误页同时出现。
   const selected = readableMailData(readerEnabled, detail)
-  const detailFailure = readerEnabled && detail.isError ? (
-    <MessageDetailError
-      error={detail.error}
-      retrying={detail.isFetching}
-      onRetry={() => void detail.refetch()}
-    />
-  ) : null
+  const detailFailure =
+    readerEnabled && detail.isError ? (
+      <MessageDetailError
+        error={detail.error}
+        retrying={detail.isFetching}
+        onRetry={() => void detail.refetch()}
+      />
+    ) : null
   const messageList = mailView === "external" ? externalMessages : messages
   const messagePages = readableMailData(!!refreshList, messageList)?.pages || []
   const pagePosition = mailPagePosition(messagePages, messagePageIndex)
   const currentMessagePage = messagePages[pagePosition.index]
   // 搜索失败时隐藏旧结果。仅下一页失败时当前页仍然有效，保留列表和勾选项供重试。
   const messageListError = messageList.isError && !messageList.isFetchNextPageError
-  const allMessages = React.useMemo(() => currentMessagePage?.items || [], [currentMessagePage?.items])
+  const allMessages = React.useMemo(
+    () => currentMessagePage?.items || [],
+    [currentMessagePage?.items]
+  )
   // 详情通常没有 threadCount。只有当前有效页里同一邮箱、同一会话的行
   // 明确为单封时才跳过查询。深链、跨页跳转和旧版响应仍按需取会话。
   const threadEnabled =
@@ -2354,9 +2463,10 @@ export function MailPage() {
     enabled: threadEnabled,
   })
   const readerThread = React.useMemo(
-    () => threadEnabled && selected && thread.isSuccess
-      ? mailThreadForReader(selected, thread.data)
-      : undefined,
+    () =>
+      threadEnabled && selected && thread.isSuccess
+        ? mailThreadForReader(selected, thread.data)
+        : undefined,
     [threadEnabled, selected, thread.isSuccess, thread.data]
   )
   const refetchThread = thread.refetch
@@ -2629,7 +2739,9 @@ export function MailPage() {
       if (!externalMailAccounts.isSuccess || !externalFolders.isSuccess || !mailboxList.isSuccess)
         return null
       const payload = externalFolderClearPayload(
-        selectedExternalAccount, sendableMailboxes, externalFolder
+        selectedExternalAccount,
+        sendableMailboxes,
+        externalFolder
       )
       if (!payload) return null
       return {
@@ -2721,7 +2833,12 @@ export function MailPage() {
         ? {}
         : {
             ...mailReaderNeighbors(displayedMessages, selectedId, pageRequestScope, readerAnchor),
-            nextUnread: nextUnreadOnPage(displayedMessages, selectedId, pageRequestScope, readerAnchor),
+            nextUnread: nextUnreadOnPage(
+              displayedMessages,
+              selectedId,
+              pageRequestScope,
+              readerAnchor
+            ),
           },
     [
       messageList.isPlaceholderData,
@@ -2834,11 +2951,12 @@ export function MailPage() {
     setBulkPending(true)
     try {
       const accountId = mailView === "external" ? selectedExternalAccountId : undefined
-      const result = typeof action === "string"
-        ? await api.bulkMessageAction(ids, action, accountId)
-        : await submitMailDeletion(action, (part, operation) =>
-            api.bulkMessageAction(part, operation, accountId)
-          )
+      const result =
+        typeof action === "string"
+          ? await api.bulkMessageAction(ids, action, accountId)
+          : await submitMailDeletion(action, (part, operation) =>
+              api.bulkMessageAction(part, operation, accountId)
+            )
       if (!matchesBulkReceipt(ids, result)) {
         throw new Error("无法确认批量操作结果，请刷新列表后核对。")
       }
@@ -2903,11 +3021,12 @@ export function MailPage() {
           ])
         : uiMessage("邮件“{0}”将移入回收站。", [message.subject || uiMessage("无主题")]),
       confirmText: permanent ? "彻底删除" : "删除邮件",
-      onConfirm: () => del.mutate({
-        id: message.id,
-        permanent,
-        externalAccountId: resolveMessageExternalAccountId(message),
-      }),
+      onConfirm: () =>
+        del.mutate({
+          id: message.id,
+          permanent,
+          externalAccountId: resolveMessageExternalAccountId(message),
+        }),
     })
   }
   // 文件夹视图的「全部已读」作用于整个文件夹（含未显示的分页），先确认再执行。
@@ -2955,14 +3074,17 @@ export function MailPage() {
     composeOpenIntentRef.current = controller
     return controller.signal
   }, [])
-  const openCompose = React.useCallback((draft?: ComposeDraft, intent = beginComposeIntent()) => {
-    if (intent.aborted) return
-    if (draft?.isDraft && !canManageSelectedDrafts) return
-    if (!draft?.isDraft && !canComposeMail) return
-    composeGenerationRef.current += 1
-    setComposeDraft(draft || { key: `new-${Date.now()}` })
-    setComposeOpen(true)
-  }, [beginComposeIntent, canManageSelectedDrafts, canComposeMail])
+  const openCompose = React.useCallback(
+    (draft?: ComposeDraft, intent = beginComposeIntent()) => {
+      if (intent.aborted) return
+      if (draft?.isDraft && !canManageSelectedDrafts) return
+      if (!draft?.isDraft && !canComposeMail) return
+      composeGenerationRef.current += 1
+      setComposeDraft(draft || { key: `new-${Date.now()}` })
+      setComposeOpen(true)
+    },
+    [beginComposeIntent, canManageSelectedDrafts, canComposeMail]
+  )
   // 列表行对象只有 snippet，没有正文；从右键菜单「回复/转发」时必须先把整封取回来，
   // 否则引用的原文只剩摘要那一百来字（用户实测：转发后正文只剩半句话）。
   async function withFullBody(
@@ -3011,15 +3133,21 @@ export function MailPage() {
   const sourceMailbox = selected?.mailboxId
   const sourceAccount = selected?.externalAccountId
   // 从邮件头单独写信只继承发件邮箱，不携带其他收件人、原文、附件或会话标识。
-  const composeToAddress = React.useCallback((to: string) => {
-    if (!sourceMailbox || !canComposeMail) return
-    try {
-      const mailboxId = senderForMessage({ mailboxId: sourceMailbox, externalAccountId: sourceAccount })
-      openCompose({ key: `address-${Date.now()}`, mailboxId, to, focusSubject: true })
-    } catch (error) {
-      toast({ title: uiText("写信失败"), description: errorMessage(error) })
-    }
-  }, [sourceMailbox, sourceAccount, canComposeMail, senderForMessage, openCompose])
+  const composeToAddress = React.useCallback(
+    (to: string) => {
+      if (!sourceMailbox || !canComposeMail) return
+      try {
+        const mailboxId = senderForMessage({
+          mailboxId: sourceMailbox,
+          externalAccountId: sourceAccount,
+        })
+        openCompose({ key: `address-${Date.now()}`, mailboxId, to, focusSubject: true })
+      } catch (error) {
+        toast({ title: uiText("写信失败"), description: errorMessage(error) })
+      }
+    },
+    [sourceMailbox, sourceAccount, canComposeMail, senderForMessage, openCompose]
+  )
   const onComposeTo = canComposeMail && sourceMailbox ? composeToAddress : undefined
   async function openReply(message: MailMessage, replyAll = false) {
     if (!canComposeMail) return
@@ -3064,7 +3192,8 @@ export function MailPage() {
     return async (detail: MailMessage) => {
       if (
         !detail.hasAttachments &&
-        (detail.attachments == null || (Array.isArray(detail.attachments) && !detail.attachments.length))
+        (detail.attachments == null ||
+          (Array.isArray(detail.attachments) && !detail.attachments.length))
       ) {
         return { files: [], missing: [], detailUnavailable: false }
       }
@@ -3802,7 +3931,10 @@ export function MailPage() {
       toast({ title: uiText("加入白名单失败"), description: errorMessage(error) })
     } finally {
       // 写入与移除冲突条目都可能早于回读失败，两个名单都需要重新核对。
-      void invalidateMailQueries(qc, (key) => key[0] === "blocked-senders" || key[0] === "allowed-senders")
+      void invalidateMailQueries(
+        qc,
+        (key) => key[0] === "blocked-senders" || key[0] === "allowed-senders"
+      )
     }
   }
   function openSendQueue() {
@@ -3965,7 +4097,8 @@ export function MailPage() {
               "border-b-2 border-b-brand"
           )}
           onClick={() => {
-            if (sidebarHandlers.current.tapAllowed()) sidebarHandlers.current.activateSidebarItem(item)
+            if (sidebarHandlers.current.tapAllowed())
+              sidebarHandlers.current.activateSidebarItem(item)
           }}
         >
           {item.icon}
@@ -4017,7 +4150,9 @@ export function MailPage() {
           onDragEnd={() => sidebarHandlers.current.clearLabelDragState()}
           onContextMenu={(event) => sidebarHandlers.current.openLabelContextMenu(event, label)}
           onKeyDown={(event) => sidebarHandlers.current.handleLabelContextMenuKeyDown(event, label)}
-          onTouchStart={(event) => sidebarHandlers.current.beginTouchGesture(event, "label", label.id)}
+          onTouchStart={(event) =>
+            sidebarHandlers.current.beginTouchGesture(event, "label", label.id)
+          }
           onTouchMove={(event) => sidebarHandlers.current.moveTouchGesture(event)}
           onTouchEnd={(event) => sidebarHandlers.current.endTouchGesture(event)}
           onTouchCancel={() => sidebarHandlers.current.clearTouchGesture()}
@@ -4026,9 +4161,7 @@ export function MailPage() {
             isActive={activeLabelId === label.id}
             className={cn(
               sidebarCollapsed && "justify-center px-0",
-              canManageSelectedLabels &&
-                !sidebarCollapsed &&
-                "cursor-grab active:cursor-grabbing",
+              canManageSelectedLabels && !sidebarCollapsed && "cursor-grab active:cursor-grabbing",
               draggingLabelId === label.id && "opacity-50",
               labelDropTarget?.id === label.id && "bg-brand-soft/60",
               labelDropTarget?.id === label.id &&
@@ -4085,7 +4218,8 @@ export function MailPage() {
         }}
         onRename={(item) => {
           closeSidebarContextMenu()
-          if (item.type === "folder") setFolderRename({ mailboxId: activeMailboxId, item, name: item.folderName })
+          if (item.type === "folder")
+            setFolderRename({ mailboxId: activeMailboxId, item, name: item.folderName })
         }}
         onCreateFolder={() => {
           closeSidebarContextMenu()
@@ -4405,10 +4539,15 @@ export function MailPage() {
             <SidebarGroupContent>
               <SidebarMenu>
                 {labelRows}
-                {!labelsCollapsed && !sidebarCollapsed && createLabel.isPending &&
+                {!labelsCollapsed &&
+                  !sidebarCollapsed &&
+                  createLabel.isPending &&
                   createLabel.variables.mailboxId === activeMailboxId &&
                   !labelItems.some((item) => item.name === createLabel.variables.name) && (
-                    <SidebarMenuItem role="status" className="truncate px-2 py-1 text-sm text-muted-foreground">
+                    <SidebarMenuItem
+                      role="status"
+                      className="truncate px-2 py-1 text-sm text-muted-foreground"
+                    >
                       {uiText("正在创建标签“{0}”…", [createLabel.variables.name])}
                     </SidebarMenuItem>
                   )}
@@ -4804,7 +4943,9 @@ export function MailPage() {
                               id: selected.id,
                               folder: "Inbox",
                               externalAccountId:
-                                mailView === "external" ? selectedExternalAccountId || "" : undefined,
+                                mailView === "external"
+                                  ? selectedExternalAccountId || ""
+                                  : undefined,
                             })
                           }
                         >
@@ -4820,7 +4961,9 @@ export function MailPage() {
                               id: selected.id,
                               folder: "Archive",
                               externalAccountId:
-                                mailView === "external" ? selectedExternalAccountId || "" : undefined,
+                                mailView === "external"
+                                  ? selectedExternalAccountId || ""
+                                  : undefined,
                             })
                           }
                         >
@@ -5196,7 +5339,9 @@ export function MailPage() {
         <React.Suspense fallback={null}>
           <SendQueueAuditDialog
             open
-            loading={sendQueueAudit.isLoading || (sendQueueAudit.isError && sendQueueAudit.isFetching)}
+            loading={
+              sendQueueAudit.isLoading || (sendQueueAudit.isError && sendQueueAudit.isFetching)
+            }
             loadError={sendQueueAudit.isError ? errorMessage(sendQueueAudit.error) : undefined}
             onRetry={() => void sendQueueAudit.refetch()}
             events={sendQueueAudit.data?.items || []}
@@ -5244,7 +5389,9 @@ export function MailPage() {
       {!isMobile && externalAccountContextMenuNode}
       <RenameDialog
         kind="label"
-        state={canManageSelectedLabels && labelRename?.mailboxId === activeMailboxId ? labelRename : null}
+        state={
+          canManageSelectedLabels && labelRename?.mailboxId === activeMailboxId ? labelRename : null
+        }
         pending={updateLabel.isPending}
         onOpenChange={(open) => {
           if (!open) setLabelRename(null)
@@ -5253,7 +5400,11 @@ export function MailPage() {
           setLabelRename((current) => (current ? { ...current, name } : current))
         }
         onSave={() => {
-          if (canManageSelectedLabels && labelRename?.mailboxId === activeMailboxId && !updateLabel.isPending)
+          if (
+            canManageSelectedLabels &&
+            labelRename?.mailboxId === activeMailboxId &&
+            !updateLabel.isPending
+          )
             updateLabel.mutate(labelRename)
         }}
       />
@@ -5264,7 +5415,11 @@ export function MailPage() {
           if (!open) setFolderDialog(null)
         }}
         onCreate={(name) => {
-          if (canEditFolders && folderDialog?.mailboxId === activeMailboxId && !createFolder.isPending)
+          if (
+            canEditFolders &&
+            folderDialog?.mailboxId === activeMailboxId &&
+            !createFolder.isPending
+          )
             createFolder.mutate({ dialog: folderDialog, name })
         }}
       />
@@ -5279,7 +5434,11 @@ export function MailPage() {
           setFolderRename((current) => (current ? { ...current, name } : current))
         }
         onSave={(name) => {
-          if (canEditFolders && folderRename?.mailboxId === activeMailboxId && !renameFolder.isPending)
+          if (
+            canEditFolders &&
+            folderRename?.mailboxId === activeMailboxId &&
+            !renameFolder.isPending
+          )
             renameFolder.mutate({ dialog: folderRename, name })
         }}
       />
@@ -5349,7 +5508,9 @@ function buildMailMenuItems(
     key: item.id,
     folderId: item.id,
     folderName: item.name,
-    label: folderLabels[item.name] ? uiText(folderLabels[item.name], undefined, language) : item.name,
+    label: folderLabels[item.name]
+      ? uiText(folderLabels[item.name], undefined, language)
+      : item.name,
     icon: folderIcons[(item.role || "").toLowerCase()] || <Inbox className="h-4 w-4" />,
     count: item.name === "Drafts" ? item.totalCount : item.unreadCount,
     custom: isCustomMailFolder(item),
@@ -5771,55 +5932,58 @@ function BulkActionMenu({
 
 const MemoConfirmDialog = React.memo(ConfirmDialog, (before, after) => !before.open && !after.open)
 
-const RenameDialog = React.memo(function RenameDialog({
-  kind,
-  state,
-  pending,
-  onOpenChange,
-  onNameChange,
-  onSave,
-}: {
-  kind: "folder" | "label"
-  state: { name: string } | null
-  pending: boolean
-  onOpenChange: (open: boolean) => void
-  onNameChange: (name: string) => void
-  onSave: (name: string) => void
-}) {
-  useUiLanguage()
-  return (
-    <Dialog open={!!state} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-sm">
-        <DialogHeader>
-          <DialogTitle>{uiText(kind === "folder" ? "重命名文件夹" : "重命名标签")}</DialogTitle>
-        </DialogHeader>
-        <form
-          onSubmit={(event) => {
-            event.preventDefault()
-            const name = state?.name.trim() || ""
-            if (name) onSave(name)
-          }}
-        >
-          <Input
-            autoFocus
-            value={state?.name || ""}
-            onChange={(event) => onNameChange(event.target.value)}
-            disabled={pending}
-            placeholder={uiText(kind === "folder" ? "文件夹名称" : "标签名称")}
-          />
-          <DialogFooter className="mt-4">
-            <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
-              {uiText("取消")}
-            </Button>
-            <Button type="submit" disabled={pending || !state?.name.trim()}>
-              {uiText("保存")}
-            </Button>
-          </DialogFooter>
-        </form>
-      </DialogContent>
-    </Dialog>
-  )
-}, (before, after) => !before.state && !after.state)
+const RenameDialog = React.memo(
+  function RenameDialog({
+    kind,
+    state,
+    pending,
+    onOpenChange,
+    onNameChange,
+    onSave,
+  }: {
+    kind: "folder" | "label"
+    state: { name: string } | null
+    pending: boolean
+    onOpenChange: (open: boolean) => void
+    onNameChange: (name: string) => void
+    onSave: (name: string) => void
+  }) {
+    useUiLanguage()
+    return (
+      <Dialog open={!!state} onOpenChange={onOpenChange}>
+        <DialogContent className="sm:max-w-sm">
+          <DialogHeader>
+            <DialogTitle>{uiText(kind === "folder" ? "重命名文件夹" : "重命名标签")}</DialogTitle>
+          </DialogHeader>
+          <form
+            onSubmit={(event) => {
+              event.preventDefault()
+              const name = state?.name.trim() || ""
+              if (name) onSave(name)
+            }}
+          >
+            <Input
+              autoFocus
+              value={state?.name || ""}
+              onChange={(event) => onNameChange(event.target.value)}
+              disabled={pending}
+              placeholder={uiText(kind === "folder" ? "文件夹名称" : "标签名称")}
+            />
+            <DialogFooter className="mt-4">
+              <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
+                {uiText("取消")}
+              </Button>
+              <Button type="submit" disabled={pending || !state?.name.trim()}>
+                {uiText("保存")}
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
+    )
+  },
+  (before, after) => !before.state && !after.state
+)
 
 // 键盘触发的 click（Enter/Space 激活按钮）没有鼠标坐标，clientX/clientY 都是 0；
 // 直接拿来定位会把菜单钉在左上角。坐标为空时改用触发元素的矩形。
@@ -5883,60 +6047,63 @@ function MailMenuBoundary({
   )
 }
 
-const CreateFolderDialog = React.memo(function CreateFolderDialog({
-  open,
-  pending,
-  onOpenChange,
-  onCreate,
-}: {
-  open: boolean
-  pending: boolean
-  onOpenChange: (open: boolean) => void
-  onCreate: (name: string) => void
-}) {
-  useUiLanguage()
+const CreateFolderDialog = React.memo(
+  function CreateFolderDialog({
+    open,
+    pending,
+    onOpenChange,
+    onCreate,
+  }: {
+    open: boolean
+    pending: boolean
+    onOpenChange: (open: boolean) => void
+    onCreate: (name: string) => void
+  }) {
+    useUiLanguage()
 
-  const [name, setName] = React.useState("")
-  React.useEffect(() => {
-    if (open) setName("")
-  }, [open])
-  const trimmed = name.trim()
-  return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="w-[min(92vw,28rem)] max-w-none">
-        <DialogHeader>
-          <DialogTitle>{uiText("新建文件夹")}</DialogTitle>
-        </DialogHeader>
-        <form
-          className="space-y-4"
-          onSubmit={(event) => {
-            event.preventDefault()
-            if (trimmed) onCreate(trimmed)
-          }}
-        >
-          <div className="space-y-2">
-            <Label htmlFor="new-folder-name">{uiText("文件夹名称")}</Label>
-            <Input
-              id="new-folder-name"
-              autoFocus
-              value={name}
-              onChange={(event) => setName(event.target.value)}
-              placeholder={uiText("例如：客户、账单、项目归档")}
-            />
-          </div>
-          <DialogFooter className="gap-2">
-            <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
-              {uiText("取消")}
-            </Button>
-            <Button disabled={!trimmed || pending}>
-              {pending ? uiText("创建中...") : uiText("创建")}
-            </Button>
-          </DialogFooter>
-        </form>
-      </DialogContent>
-    </Dialog>
-  )
-}, (before, after) => !before.open && !after.open)
+    const [name, setName] = React.useState("")
+    React.useEffect(() => {
+      if (open) setName("")
+    }, [open])
+    const trimmed = name.trim()
+    return (
+      <Dialog open={open} onOpenChange={onOpenChange}>
+        <DialogContent className="w-[min(92vw,28rem)] max-w-none">
+          <DialogHeader>
+            <DialogTitle>{uiText("新建文件夹")}</DialogTitle>
+          </DialogHeader>
+          <form
+            className="space-y-4"
+            onSubmit={(event) => {
+              event.preventDefault()
+              if (trimmed) onCreate(trimmed)
+            }}
+          >
+            <div className="space-y-2">
+              <Label htmlFor="new-folder-name">{uiText("文件夹名称")}</Label>
+              <Input
+                id="new-folder-name"
+                autoFocus
+                value={name}
+                onChange={(event) => setName(event.target.value)}
+                placeholder={uiText("例如：客户、账单、项目归档")}
+              />
+            </div>
+            <DialogFooter className="gap-2">
+              <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
+                {uiText("取消")}
+              </Button>
+              <Button disabled={!trimmed || pending}>
+                {pending ? uiText("创建中...") : uiText("创建")}
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
+    )
+  },
+  (before, after) => !before.open && !after.open
+)
 
 function CompactMailView({
   mailListScope,
@@ -6355,10 +6522,7 @@ type MailboxOptionsProps = {
   onSelect: (mailboxId: string) => void
 }
 
-function MailboxSwitcher({
-  collapsed,
-  ...options
-}: MailboxOptionsProps & { collapsed: boolean }) {
+function MailboxSwitcher({ collapsed, ...options }: MailboxOptionsProps & { collapsed: boolean }) {
   useUiLanguage()
   const { allSelected, selectedMailbox } = options
   return (
@@ -6395,7 +6559,12 @@ function MailboxSwitcher({
 }
 
 // 邮箱可能有数百个。等下拉菜单实际挂载时再分组、置顶并创建各选项。
-function MailboxOptions({ mailboxes, selectedMailbox, allSelected, onSelect }: MailboxOptionsProps) {
+function MailboxOptions({
+  mailboxes,
+  selectedMailbox,
+  allSelected,
+  onSelect,
+}: MailboxOptionsProps) {
   const owned = mailboxes.filter((mailbox) => mailbox.access !== "read")
   // 「我的邮箱」把当前邮箱置顶：在个人中心点过「设为当前」后，
   // 回到邮箱页打开切换器应当第一眼看到它，而不是还要在列表里找勾。
@@ -6422,11 +6591,7 @@ function MailboxOptions({ mailboxes, selectedMailbox, allSelected, onSelect }: M
         </DropdownMenuItem>
       )}
       {orderedOwned.map((mailbox) => (
-        <DropdownMenuItem
-          key={mailbox.id}
-          onSelect={() => onSelect(mailbox.id)}
-          className="gap-2"
-        >
+        <DropdownMenuItem key={mailbox.id} onSelect={() => onSelect(mailbox.id)} className="gap-2">
           <Check
             className={cn(
               "h-4 w-4",

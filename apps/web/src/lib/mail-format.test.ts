@@ -54,7 +54,9 @@ test("repeated filename searches only index verified files in this message snaps
   assert.deepEqual(index.match("a.pdf 邮件"), [valid])
   assert.deepEqual(index.match("other"), [])
   assert.deepEqual(index.match(""), [valid])
-  assert.deepEqual(indexMailAttachments({ id: "other" }, [file, valid, other]).match("pdf"), [other])
+  assert.deepEqual(indexMailAttachments({ id: "other" }, [file, valid, other]).match("pdf"), [
+    other,
+  ])
 })
 
 test("attachment filters keep metadata warnings visible even without a match", () => {
@@ -98,7 +100,9 @@ test("invalid image metadata cannot break the reader or hide valid sibling image
   assert.deepEqual({ ...inlineImageSources(message) }, { Photo: href, photo: href })
   // A broken optional CID does not prevent a normal download.
   assert.deepEqual(filterMailAttachments(message, attachments, ""), {
-    matches: [attachments[1], image], invalidCount: 3, total: 2,
+    matches: [attachments[1], image],
+    invalidCount: 3,
+    total: 2,
   })
   for (const externalAccountId of ["..", "\udc00"]) {
     const invalid = { ...message, externalAccountId }
@@ -112,7 +116,9 @@ test("a non-array attachment listing does not interrupt message rendering", () =
   const message = { id: "m", attachments }
   assert.deepEqual({ ...inlineImageSources(message) }, {})
   assert.deepEqual(filterMailAttachments(message, attachments, ""), {
-    matches: [], invalidCount: 1, total: 0,
+    matches: [],
+    invalidCount: 1,
+    total: 0,
   })
 })
 
@@ -123,7 +129,10 @@ test("mixed selections isolate the confirmed trash messages, including external 
     { id: "3", folder: "外部 · Work · Deleted Items" },
     { id: "4", folder: "账单 · 已删除" },
   ]
-  assert.deepEqual(planMailDeletion(rows, ["1", "2", "3", "4"]), { permanent: ["2", "3"], move: ["1", "4"] })
+  assert.deepEqual(planMailDeletion(rows, ["1", "2", "3", "4"]), {
+    permanent: ["2", "3"],
+    move: ["1", "4"],
+  })
   assert.deepEqual(planMailDeletion(rows, ["3", "3"]), { permanent: ["3"], move: [] })
   assert.deepEqual(planMailDeletion(rows, ["4", "gone"]), { permanent: [], move: ["4"] })
 })
@@ -131,7 +140,12 @@ test("mixed selections isolate the confirmed trash messages, including external 
 const self = replySelfAddresses("Me <ME@example.org>", "alias@example.org")
 
 test("reader address copies round-trip through compose without splitting UTF-8 mailboxes", () => {
-  const addresses = ["、sales@example.org", "一，二@example.org", "a；b@example.org", "c@example.org"]
+  const addresses = [
+    "、sales@example.org",
+    "一，二@example.org",
+    "a；b@example.org",
+    "c@example.org",
+  ]
   const copied = readerAddressInput(addresses)
   assert.ok(copied)
   assert.deepEqual(splitEmails(copied).map(extractAddress), addresses)
@@ -141,7 +155,13 @@ test("reader address copies round-trip through compose without splitting UTF-8 m
 
 test("reader refuses ambiguous addresses instead of expanding one item into two recipients", () => {
   assert.equal(readerAddressInput([]), undefined)
-  for (const invalid of ["", "<a@b.org>", "a@b.org c@d.org", "a@b.org、c@d.org", "a@b.org\r\nBcc: c@d.org"]) {
+  for (const invalid of [
+    "",
+    "<a@b.org>",
+    "a@b.org c@d.org",
+    "a@b.org、c@d.org",
+    "a@b.org\r\nBcc: c@d.org",
+  ]) {
     assert.equal(readerAddressInput(["first@example.org", invalid]), undefined)
   }
 })
@@ -275,7 +295,10 @@ test("allowing a sender never creates a global rule or uses a display name", asy
   const owned = [{ id: "box" }]
   const message = { mailboxId: "box", from: "", fromName: "other@example.org" }
   let calls = 0
-  const create = async () => { calls++; return assert.fail() }
+  const create = async () => {
+    calls++
+    return assert.fail()
+  }
   await assert.rejects(allowMessageSender(message, owned, create), /发件人/)
   for (const mailboxId of [undefined, "", "shared"]) {
     const row = { ...message, mailboxId, from: "sender@example.org" }
@@ -294,7 +317,10 @@ test("allow sender validates both address and mailbox in the operation receipt",
   })
   assert.equal(result, rule)
   for (const change of [{ id: "" }, { mailboxId: "" }, { email: "other@example.org" }]) {
-    await assert.rejects(allowMessageSender(message, owned, async () => ({ ...rule, ...change })), /白名单/)
+    await assert.rejects(
+      allowMessageSender(message, owned, async () => ({ ...rule, ...change })),
+      /白名单/
+    )
   }
 })
 

@@ -3,11 +3,7 @@ import { matchesDraft } from "./compose-receipts"
 import type { DraftRevision } from "./draft-revision"
 
 export type ComposeDeliveryBlock =
-  | "inactive"
-  | "permission"
-  | "sender"
-  | "draft-conflict"
-  | "draft-scheduled"
+  "inactive" | "permission" | "sender" | "draft-conflict" | "draft-scheduled"
 
 export function composeSendSubmission<T>(payloads: T[], separate: boolean) {
   return { payloads, separate }

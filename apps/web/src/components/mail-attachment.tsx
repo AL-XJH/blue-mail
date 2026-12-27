@@ -172,7 +172,9 @@ function ImageAttachmentPreview({
           event.currentTarget.scrollLeft = drag.current.x - event.clientX
           event.currentTarget.scrollTop = drag.current.y - event.clientY
         }}
-        onLostPointerCapture={() => { drag.current = null }}
+        onLostPointerCapture={() => {
+          drag.current = null
+        }}
       >
         <div
           className="relative m-auto shrink-0 overflow-hidden"
@@ -296,7 +298,8 @@ function TextAttachmentPreview({
           Aa
         </Button>
         <span role="status" className="px-1 text-xs tabular-nums text-muted-foreground">
-          {query && (matches.length ? uiText("{0} / {1}", [index + 1, matches.length]) : uiText("无匹配"))}
+          {query &&
+            (matches.length ? uiText("{0} / {1}", [index + 1, matches.length]) : uiText("无匹配"))}
         </span>
         <Button
           type="button"
@@ -331,7 +334,9 @@ function TextAttachmentPreview({
           overflowWrap: wrap ? "anywhere" : "normal",
         }}
       >
-        {offset === undefined ? text : (
+        {offset === undefined ? (
+          text
+        ) : (
           <>
             {text.slice(0, offset)}
             <mark ref={active} className="bg-amber-300 text-black">
@@ -427,9 +432,7 @@ export const MessageAttachments = React.memo(function MessageAttachments({
             }}
           />
           <span role="status" className="text-xs tabular-nums text-muted-foreground">
-            {count
-              ? uiText("{0} / {1} 个附件", [count, total])
-              : uiText("没有匹配的附件")}
+            {count ? uiText("{0} / {1} 个附件", [count, total]) : uiText("没有匹配的附件")}
           </span>
           {query && (
             <Button
@@ -594,9 +597,16 @@ export const MailAttachment = React.memo(function MailAttachment({
         onKeyDown={(event) => {
           const input = searchRef.current
           if (
-            !input || event.defaultPrevented || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229 ||
-            !(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey || event.key.toLowerCase() !== "f"
-          ) return
+            !input ||
+            event.defaultPrevented ||
+            event.nativeEvent.isComposing ||
+            event.nativeEvent.keyCode === 229 ||
+            !(event.ctrlKey || event.metaKey) ||
+            event.altKey ||
+            event.shiftKey ||
+            event.key.toLowerCase() !== "f"
+          )
+            return
           event.preventDefault()
           event.stopPropagation()
           input.focus()

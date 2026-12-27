@@ -28,5 +28,6 @@ test("only complete translations for the selected language may replace the origi
     { ...valid, translatedHtml: {} },
     { ...valid, truncated: "false" },
     { ...valid, provider: "other" },
-  ]) assert.throws(() => requireMailTranslation(result as typeof valid, "zh-CN"), /有效译文/)
+  ])
+    assert.throws(() => requireMailTranslation(result as typeof valid, "zh-CN"), /有效译文/)
 })

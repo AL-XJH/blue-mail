@@ -1,5 +1,10 @@
 import type { DraftPayload, MailMessage } from "./api-types"
-import { draftAttachmentIds, matchesDraft, matchesDraftContent, type SavedDraft } from "./compose-receipts"
+import {
+  draftAttachmentIds,
+  matchesDraft,
+  matchesDraftContent,
+  type SavedDraft,
+} from "./compose-receipts"
 import { ApiError } from "./ui-errors"
 
 // 关闭时只等在途请求。再次调用保存入口会给同一快照排队，失败时可能一边
@@ -29,7 +34,10 @@ export class DraftRevision {
   private uncertain = false
   private scheduledVersion?: number
 
-  constructor(version?: number, private attachmentIds: string[] | null = []) {
+  constructor(
+    version?: number,
+    private attachmentIds: string[] | null = []
+  ) {
     this.version = version
   }
 
@@ -38,7 +46,11 @@ export class DraftRevision {
     const expected = this.attachmentIds
     if (expected === null) return true
     const current = draftAttachmentIds(draft)
-    if (current && current.length === expected.length && current.every((id, i) => id === expected[i])) {
+    if (
+      current &&
+      current.length === expected.length &&
+      current.every((id, i) => id === expected[i])
+    ) {
       return true
     }
     this.version = "unverified"
@@ -95,7 +107,8 @@ export class DraftRevision {
       return saved
     } catch (error) {
       const status = error instanceof ApiError ? error.status : undefined
-      const rejected = status !== undefined && [400, 401, 403, 404, 409, 413, 422, 429].includes(status)
+      const rejected =
+        status !== undefined && [400, 401, 403, 404, 409, 413, 422, 429].includes(status)
       if (!rejected) this.uncertain = true
       if (!this.requiresCopy) {
         // 超时、断网或落库后回读失败都可能留下已绑定令牌的草稿。创建接口复用

@@ -69,7 +69,12 @@ export function MailListSearch({
             else search.setInput(event.target.value)
           }}
           onKeyDown={(event) => {
-            if (search.isComposing() || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return
+            if (
+              search.isComposing() ||
+              event.nativeEvent.isComposing ||
+              event.nativeEvent.keyCode === 229
+            )
+              return
             if (event.key !== "Enter" && !(event.key === "Escape" && query)) return
             event.preventDefault()
             event.stopPropagation()

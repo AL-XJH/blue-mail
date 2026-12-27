@@ -244,10 +244,15 @@ export function CompactMessageDetail({
   const toolbar = React.useRef<HTMLDivElement>(null)
   const attachmentTarget = React.useRef<HTMLDivElement>(null)
   React.useLayoutEffect(() => {
-    if (document.documentElement.dataset.input !== "keyboard" || document.activeElement !== document.body)
+    if (
+      document.documentElement.dataset.input !== "keyboard" ||
+      document.activeElement !== document.body
+    )
       return
     const buttons = toolbar.current?.querySelectorAll<HTMLButtonElement>("[data-reader-back]")
-    Array.from(buttons || []).find((button) => button.getClientRects().length)?.focus()
+    Array.from(buttons || [])
+      .find((button) => button.getClientRects().length)
+      ?.focus()
   }, [])
   const archiveAllowed =
     !selected?.externalAccountId || externalActionAllowed("archive", selected.folder, externalRoles)
@@ -263,7 +268,13 @@ export function CompactMessageDetail({
     <div className="flex min-h-0 flex-1 flex-col bg-background">
       <div ref={toolbar} className="shrink-0 border-b border-border/70 px-4 py-2 sm:px-8">
         <div className="flex min-h-10 items-center gap-2 sm:hidden">
-          <Button data-reader-back variant="ghost" size="icon" onClick={onBack} aria-label={uiText("返回")}>
+          <Button
+            data-reader-back
+            variant="ghost"
+            size="icon"
+            onClick={onBack}
+            aria-label={uiText("返回")}
+          >
             <ArrowLeft className="h-4 w-4" />
           </Button>
           <div className="min-w-0 flex-1 truncate text-sm font-semibold">
@@ -724,32 +735,38 @@ const MessageContent = React.memo(function MessageContent({
           canDownloadAttachments={canDownloadAttachments}
         />
       </div>
-      {selected.attachments != null && (!Array.isArray(selected.attachments) || selected.attachments.length > 0) && (
-        <div
-          ref={attachmentTarget}
-          tabIndex={-1}
-          role="region"
-          aria-label={uiText("邮件附件")}
-          className="mt-8 scroll-mt-4 rounded-xl border border-border/70 p-4"
-        >
-          <div className="mb-3 flex items-center justify-between gap-2 font-medium">
-            {uiText("附件")}
-            <Button type="button" variant="ghost" size="sm" onClick={() => focusReaderSection(bodyTarget.current)}>
-              <ArrowUp />
-              {uiText("返回正文")}
-            </Button>
+      {selected.attachments != null &&
+        (!Array.isArray(selected.attachments) || selected.attachments.length > 0) && (
+          <div
+            ref={attachmentTarget}
+            tabIndex={-1}
+            role="region"
+            aria-label={uiText("邮件附件")}
+            className="mt-8 scroll-mt-4 rounded-xl border border-border/70 p-4"
+          >
+            <div className="mb-3 flex items-center justify-between gap-2 font-medium">
+              {uiText("附件")}
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                onClick={() => focusReaderSection(bodyTarget.current)}
+              >
+                <ArrowUp />
+                {uiText("返回正文")}
+              </Button>
+            </div>
+            <React.Suspense fallback={<Skeleton className="h-16 w-full" />}>
+              <MessageAttachments
+                id={selected.id}
+                externalAccountId={selected.externalAccountId}
+                attachments={selected.attachments}
+                storedLocally={attachmentsStoredLocally}
+                allowed={canDownloadAttachments}
+              />
+            </React.Suspense>
           </div>
-          <React.Suspense fallback={<Skeleton className="h-16 w-full" />}>
-            <MessageAttachments
-              id={selected.id}
-              externalAccountId={selected.externalAccountId}
-              attachments={selected.attachments}
-              storedLocally={attachmentsStoredLocally}
-              allowed={canDownloadAttachments}
-            />
-          </React.Suspense>
-        </div>
-      )}
+        )}
     </>
   )
 })
@@ -787,7 +804,10 @@ const MailTranslationView = React.memo(function MailTranslationView({
   snippet,
   attachments,
   language,
-}: Pick<MailMessage, "id" | "externalAccountId" | "bodyHtml" | "bodyText" | "snippet" | "attachments"> & {
+}: Pick<
+  MailMessage,
+  "id" | "externalAccountId" | "bodyHtml" | "bodyText" | "snippet" | "attachments"
+> & {
   language: Language
 }) {
   useUiLanguage()
@@ -912,12 +932,7 @@ const MailTranslationView = React.memo(function MailTranslationView({
           cidImages={cidImages}
         />
       ) : (
-        <MailHtmlFrame
-          key={id}
-          bodyHtml={bodyHtml}
-          bodyText={bodyText}
-          cidImages={cidImages}
-        />
+        <MailHtmlFrame key={id} bodyHtml={bodyHtml} bodyText={bodyText} cidImages={cidImages} />
       )}
     </>
   )
@@ -945,7 +960,11 @@ function ReaderAddress({
 }: AddressActions & { address: string; to?: string; truncate?: boolean }) {
   const className = truncate ? "min-w-0 truncate" : "max-w-full break-all whitespace-normal"
   if (!to || !onComposeTo) {
-    return <bdi dir="ltr" className={className} title={address}>{address}</bdi>
+    return (
+      <bdi dir="ltr" className={className} title={address}>
+        {address}
+      </bdi>
+    )
   }
   const label = uiText("给 {0} 写新邮件", [address])
   return (
@@ -953,7 +972,10 @@ function ReaderAddress({
       type="button"
       variant="link"
       dir="ltr"
-      className={cn("inline h-auto rounded-sm p-0 text-left align-baseline text-xs font-normal text-brand-strong underline-offset-2", className)}
+      className={cn(
+        "inline h-auto rounded-sm p-0 text-left align-baseline text-xs font-normal text-brand-strong underline-offset-2",
+        className
+      )}
       title={label}
       aria-label={label}
       onClick={() => onComposeTo(to)}
@@ -1029,13 +1051,14 @@ const MessageMetaPanel = React.memo(function MessageMetaPanel({
   useUiLanguage()
 
   const attachmentCount = React.useMemo(
-    () => attachmentTarget && message.attachments
-      ? filterMailAttachments(
-          { id: message.id, externalAccountId: message.externalAccountId },
-          message.attachments,
-          ""
-        ).total
-      : 0,
+    () =>
+      attachmentTarget && message.attachments
+        ? filterMailAttachments(
+            { id: message.id, externalAccountId: message.externalAccountId },
+            message.attachments,
+            ""
+          ).total
+        : 0,
     [attachmentTarget, message.id, message.externalAccountId, message.attachments]
   )
   const fromName = senderDisplayName(message)
@@ -1066,7 +1089,10 @@ const MessageMetaPanel = React.memo(function MessageMetaPanel({
         <div className="mt-0.5 flex min-w-0 items-center gap-1 text-xs text-muted-foreground">
           <ReaderAddress address={fromAddress} to={fromInput} onComposeTo={onComposeTo} truncate />
           {fromAddressRaw && (
-            <CopyAddress label={uiText("复制发件人地址")} value={readerAddressInput([fromAddressRaw])} />
+            <CopyAddress
+              label={uiText("复制发件人地址")}
+              value={readerAddressInput([fromAddressRaw])}
+            />
           )}
           {senderQuery && (
             <Button
@@ -1245,7 +1271,11 @@ function CopyAddress({ label, value }: { label: string; value: string | undefine
   )
 }
 
-function AddressList({ values, label, onComposeTo }: AddressActions & { values: string[]; label: string }) {
+function AddressList({
+  values,
+  label,
+  onComposeTo,
+}: AddressActions & { values: string[]; label: string }) {
   const [expanded, setExpanded] = React.useState(false)
   const listId = React.useId()
   if (!values.length) {
@@ -1259,7 +1289,11 @@ function AddressList({ values, label, onComposeTo }: AddressActions & { values: 
         {visible.map((address, index) => (
           <React.Fragment key={index}>
             {index > 0 && ", "}
-            <ReaderAddress address={address} to={readerAddressInput([address])} onComposeTo={onComposeTo} />
+            <ReaderAddress
+              address={address}
+              to={readerAddressInput([address])}
+              onComposeTo={onComposeTo}
+            />
           </React.Fragment>
         ))}
       </span>

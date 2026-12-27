@@ -687,7 +687,9 @@ const ListMessageRow = React.memo(function ListMessageRow({
       scheduled={scheduled}
       canOrganize={canOrganize}
       rangeEnabled
-      onCheckedChange={(value, extend) => handlers.current.onToggleSelected(message.id, value, extend)}
+      onCheckedChange={(value, extend) =>
+        handlers.current.onToggleSelected(message.id, value, extend)
+      }
       onClick={() => handlers.current.onSelect(message.id)}
       onContextMenu={(event) => handlers.current.onContextMenu(event, message)}
       onLongPress={(x, y) => handlers.current.onLongPressMenu(x, y, message)}

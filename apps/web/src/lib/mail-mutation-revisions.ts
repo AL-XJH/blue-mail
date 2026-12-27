@@ -11,12 +11,15 @@ export function requireMailLabelReceipt(
   if (
     !id ||
     !Array.isArray(labels) ||
-    labels.some((label) =>
-      typeof label?.id !== "string" || !label.id.trim() ||
-      (mailboxId !== undefined && label.mailboxId !== mailboxId)
+    labels.some(
+      (label) =>
+        typeof label?.id !== "string" ||
+        !label.id.trim() ||
+        (mailboxId !== undefined && label.mailboxId !== mailboxId)
     ) ||
     labels.some((label) => label.id === id) !== present
-  ) throw new Error("无法确认标签操作结果，请刷新后核对。")
+  )
+    throw new Error("无法确认标签操作结果，请刷新后核对。")
 }
 
 // 请求层允许空响应。已读和星标接口还会回显服务端实际写入的值。
@@ -36,7 +39,12 @@ export class MailMutationRevisions {
   private readonly queues = new Map<string, Promise<void>>()
   private readonly flags = new Map<
     string,
-    { initial?: boolean; confirmed?: boolean; optimistic?: boolean; snapshots?: WeakMap<object, boolean> }
+    {
+      initial?: boolean
+      confirmed?: boolean
+      optimistic?: boolean
+      snapshots?: WeakMap<object, boolean>
+    }
   >()
   private nextRevision = 0
 

@@ -69,7 +69,10 @@ export function matchesMailAttachment(message: AttachmentSource, attachment: Att
 
 // 下载地址只含 ID，不含文件名。重复 ID 的两项无法区分，不能用同一份内容
 // 冒充两个不同的附件。其他邮件的错误条目不影响本信的有效附件。
-export function duplicateAttachmentIds(message: AttachmentSource, attachments: readonly Attachment[]) {
+export function duplicateAttachmentIds(
+  message: AttachmentSource,
+  attachments: readonly Attachment[]
+) {
   const seen = new Set<string>()
   const duplicates = new Set<string>()
   for (const item of attachments) {
@@ -81,7 +84,10 @@ export function duplicateAttachmentIds(message: AttachmentSource, attachments: r
 }
 
 // 只筛选邮件自身的附件。异常项单独计数，不能因搜索而隐藏告警或参与命中数。
-export function indexMailAttachments(message: AttachmentSource, attachments: readonly Attachment[]) {
+export function indexMailAttachments(
+  message: AttachmentSource,
+  attachments: readonly Attachment[]
+) {
   const files: Attachment[] = []
   if (!Array.isArray(attachments)) return { files, invalidCount: 1, match: () => files }
   const duplicates = duplicateAttachmentIds(message, attachments)
@@ -161,7 +167,8 @@ export function inlineImageSources(
       duplicates.has(attachment.id) ||
       typeof attachment.contentId !== "string" ||
       typeof attachment.contentType !== "string"
-    ) continue
+    )
+      continue
     const contentID = attachment.contentId.trim()
     if (!contentID) continue
     const mediaType = attachment.contentType.split(";")[0].trim().toLowerCase()
@@ -228,7 +235,8 @@ export async function allowMessageSender(
     !rule.id.trim() ||
     typeof rule.email !== "string" ||
     !sameEmailAddress(rule.email, email)
-  ) throw new Error(uiText("无法确认白名单操作结果，请刷新后核对。"))
+  )
+    throw new Error(uiText("无法确认白名单操作结果，请刷新后核对。"))
   return rule
 }
 
@@ -271,7 +279,10 @@ export function sameEmailAddress(left: string, right: string) {
 
 // 复制出的地址也可能直接粘贴进写信框。每个已解析的地址只允许占一个收件人位置。
 export function readerAddressInput(addresses: string[]) {
-  if (!addresses.length || addresses.some((item) => item.includes("<") || !isPlausibleRecipient(item)))
+  if (
+    !addresses.length ||
+    addresses.some((item) => item.includes("<") || !isPlausibleRecipient(item))
+  )
     return undefined
   return storedRecipientInput(addresses)
 }

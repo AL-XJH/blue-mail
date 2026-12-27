@@ -122,7 +122,9 @@ export function MailEmptyState({
       >
         {icon ?? <MailOpen className="h-6 w-6" />}
       </div>
-      <div className="max-w-sm break-words text-sm leading-6 font-medium text-foreground/85">{text}</div>
+      <div className="max-w-sm break-words text-sm leading-6 font-medium text-foreground/85">
+        {text}
+      </div>
       {action}
     </div>
   )

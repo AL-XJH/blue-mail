@@ -53,9 +53,9 @@ test("review filtering matches literal terms beyond page one and retains origina
 
 test("duplicate filtering includes the original, with identity determined before name filtering", () => {
   const rows = reviewRecipients({
-    to: 'Sales <İ@example.org>, other@example.org',
-    cc: 'i@example.org',
-    bcc: 'Private <I@example.org>, invalid <i@example.org>tail',
+    to: "Sales <İ@example.org>, other@example.org",
+    cc: "i@example.org",
+    bcc: "Private <I@example.org>, invalid <i@example.org>tail",
   })
   assert.deepEqual(filterReviewedRecipients(rows, "", true), [rows[0], rows[2], rows[3]])
   assert.deepEqual(filterReviewedRecipients(rows, "sales i@", true), [rows[0]])
@@ -78,7 +78,8 @@ test("review removes just the selected occurrence, preserving other copies and u
     )
   }
   assert.deepEqual(removeReviewedRecipient(fields, rows[1]), {
-    ...fields, to: '  "👋, Sales" <a@example.org> ； a@example.org 、 broken@ ',
+    ...fields,
+    to: '  "👋, Sales" <a@example.org> ； a@example.org 、 broken@ ',
   })
   assert.deepEqual(removeReviewedRecipient(fields, rows[5]), { ...fields, bcc: "" })
 })
@@ -107,7 +108,10 @@ test("moving to Bcc removes all public copies and selects the chosen display nam
   })
   assert.equal(moved.range.name, "bcc")
   assert.equal(moved.fields.bcc.slice(moved.range.start, moved.range.end), address)
-  assert.equal(reviewRecipients(moved.fields).some((row) => row.duplicate), false)
+  assert.equal(
+    reviewRecipients(moved.fields).some((row) => row.duplicate),
+    false
+  )
 })
 
 test("individual moves keep unrelated inputs intact and reject stale or incomplete edits", () => {
@@ -529,12 +533,21 @@ test("review selects each occurrence in its original field including duplicate B
   const fields = {
     to: '  "Sales, 👋" <A@example.org> ； a@example.org , a@example.org',
     cc: ' ,,  broken@ 、"Sales, 👋" <B@example.org>',
-    bcc: ' <a@example.org>；  <一，二@example.org>  ',
+    bcc: " <a@example.org>；  <一，二@example.org>  ",
   }
   const items = reviewRecipients(fields)
-  assert.deepEqual(items.map((item) => item.address), Object.values(fields).flatMap(splitEmails))
-  assert.deepEqual(items.map((item) => item.duplicate), [false, true, true, false, false, true, false])
-  assert.deepEqual(items.filter((item) => !item.valid).map((item) => item.address), ["broken@"])
+  assert.deepEqual(
+    items.map((item) => item.address),
+    Object.values(fields).flatMap(splitEmails)
+  )
+  assert.deepEqual(
+    items.map((item) => item.duplicate),
+    [false, true, true, false, false, true, false]
+  )
+  assert.deepEqual(
+    items.filter((item) => !item.valid).map((item) => item.address),
+    ["broken@"]
+  )
   assert.equal(items[2].range.start, fields.to.lastIndexOf("a@example.org"))
   assert.equal(items[5].range.name, "bcc")
   for (const { address, range } of items) {

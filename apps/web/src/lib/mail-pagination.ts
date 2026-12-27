@@ -154,12 +154,13 @@ export async function probeMailPages(
     const firstRequest = loadPage("", signal)
     // Local pages can be read independently. If the head moves, use the second
     // response only if the rebuilt chain reaches the same cursor.
-    const visibleRequest = speculative && visibleCursor
-      ? loadPage(visibleCursor, AbortSignal.any([signal, speculative.signal])).then(
-          (page) => ({ page, ok: true as const }),
-          (error: unknown) => ({ error, ok: false as const })
-        )
-      : undefined
+    const visibleRequest =
+      speculative && visibleCursor
+        ? loadPage(visibleCursor, AbortSignal.any([signal, speculative.signal])).then(
+            (page) => ({ page, ok: true as const }),
+            (error: unknown) => ({ error, ok: false as const })
+          )
+        : undefined
     const next = await firstRequest
     if (!stillCurrent()) return
     const first = replaceEqualDeep(current.pages[0], next)

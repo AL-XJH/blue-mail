@@ -1,10 +1,7 @@
 import * as React from "react"
 import { ChevronDown, Clock3 } from "lucide-react"
 
-import {
-  scheduledSendPresets,
-  toDateTimeLocalValue,
-} from "@/components/mail-schedule-utils"
+import { scheduledSendPresets, toDateTimeLocalValue } from "@/components/mail-schedule-utils"
 import { Button } from "@/components/ui/button"
 import {
   Dialog,
@@ -171,13 +168,21 @@ export function RecipientReview({
             </Button>
           )}
           <span role="status" className="px-1 tabular-nums text-muted-foreground">
-            {visible.length ? uiText("{0} / {1} 项", [visible.length, items.length]) : uiText("无匹配")}
+            {visible.length
+              ? uiText("{0} / {1} 项", [visible.length, items.length])
+              : uiText("无匹配")}
           </span>
           {(query || duplicatesOnly) && (
-            <Button type="button" size="sm" variant="ghost" className="h-8 px-2" onClick={() => {
-              updateFilter("", false)
-              searchRef.current?.focus()
-            }}>
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              className="h-8 px-2"
+              onClick={() => {
+                updateFilter("", false)
+                searchRef.current?.focus()
+              }}
+            >
               {uiText("清除筛选")}
             </Button>
           )}
@@ -186,7 +191,9 @@ export function RecipientReview({
       {open && visible.length > 0 && (
         <div ref={resultsRef} className="max-h-44 overflow-y-auto py-1">
           <p className="mb-1 px-1 text-muted-foreground">
-            {uiText(invalid ? "点击地址可定位并编辑，修正格式后可移动地址" : "点击地址可定位并编辑")}
+            {uiText(
+              invalid ? "点击地址可定位并编辑，修正格式后可移动地址" : "点击地址可定位并编辑"
+            )}
           </p>
           {visible.slice(0, limit).map((item) => (
             <RecipientReviewRow
@@ -247,7 +254,9 @@ const RecipientReviewRow = React.memo(function RecipientReviewRow({
             onLocate(range)
           }}
         >
-          <span className="shrink-0 text-muted-foreground">{uiText(recipientLabels[range.name])}</span>
+          <span className="shrink-0 text-muted-foreground">
+            {uiText(recipientLabels[range.name])}
+          </span>
           <bdi className="min-w-0 flex-1 break-all whitespace-normal">{address}</bdi>
           {!valid && <span className="shrink-0 text-destructive">{uiText("格式不完整")}</span>}
           {duplicate && <span className="shrink-0 text-muted-foreground">{uiText("重复")}</span>}
@@ -282,25 +291,26 @@ const RecipientReviewRow = React.memo(function RecipientReviewRow({
       {moving && (
         <div className="rounded-lg bg-muted/60 px-2 py-1">
           {copies > 1 && <p>{uiText("同一邮箱的 {0} 项会合并为选中的地址。", [copies])}</p>}
-          {range.name === "bcc" && (
-            <p>{uiText("移出密送后，普通群发时其他收件人可见此地址。")}</p>
+          {range.name === "bcc" && <p>{uiText("移出密送后，普通群发时其他收件人可见此地址。")}</p>}
+          {(["to", "cc", "bcc"] as const).map(
+            (target) =>
+              target !== range.name && (
+                <Button
+                  key={target}
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  className="h-8 px-2 text-brand"
+                  onClick={() => {
+                    setMoving(undefined)
+                    setOpen(false)
+                    onMove(item, target)
+                  }}
+                >
+                  {uiText("移至{0}", [uiText(recipientLabels[target])])}
+                </Button>
+              )
           )}
-          {(["to", "cc", "bcc"] as const).map((target) => target !== range.name && (
-            <Button
-              key={target}
-              type="button"
-              variant="ghost"
-              size="sm"
-              className="h-8 px-2 text-brand"
-              onClick={() => {
-                setMoving(undefined)
-                setOpen(false)
-                onMove(item, target)
-              }}
-            >
-              {uiText("移至{0}", [uiText(recipientLabels[target])])}
-            </Button>
-          ))}
         </div>
       )}
     </div>
@@ -381,7 +391,8 @@ export function ScheduleSendDialog({
                 onClick={() => {
                   const current = Date.now()
                   setNow(current)
-                  const minutes = preset.label === "30 分钟后" ? 30 : preset.label === "2 小时后" ? 120 : 0
+                  const minutes =
+                    preset.label === "30 分钟后" ? 30 : preset.label === "2 小时后" ? 120 : 0
                   if (minutes) {
                     const relative = relativeScheduledTime(minutes, current)
                     setValue(relative.value)

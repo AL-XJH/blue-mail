@@ -167,55 +167,58 @@ test("aggregate probes skip unchanged writes and discard responses after concurr
 })
 
 for (const recover of [false, true]) {
-  test("a failed cursor chain requires a full refresh before showing cached rows, recovery=" + recover, async () => {
-    const client = new QueryClient()
-    const queryKey = ["messages", "box", "folder", "Inbox"]
-    const page = (id: string, nextCursor = "") => ({
-      items: [{ id, receivedAt: "2026-01-01" }],
-      nextCursor,
-    })
-    client.setQueryData(queryKey, {
-      pages: [page("first", "next"), page("stale")],
-      pageParams: ["", "next"],
-    })
-    let denied = true
-    const requests: string[] = []
-    const loadPage = async (cursor: string) => {
-      requests.push(cursor)
-      if (!cursor) return page("first", "next")
-      if (denied) throw new Error("second page unavailable")
-      return page("fresh")
-    }
-    const observer = new InfiniteQueryObserver(client, {
-      queryKey,
-      retry: false,
-      staleTime: Infinity,
-      initialPageParam: "",
-      queryFn: ({ pageParam }) => loadPage(pageParam),
-      getNextPageParam: (last) => last.nextCursor || undefined,
-    })
-    const stop = observer.subscribe(() => {})
-    try {
-      await observer.refetch()
-      assert.equal(observer.getCurrentResult().isError, true)
-      denied = !recover
-      requests.length = 0
-      await probeMailPages(client, {
-        queryKey,
-        loadPage,
-        pageIndex: 1,
-        signal: new AbortController().signal,
-        onStart: () => {},
+  test(
+    "a failed cursor chain requires a full refresh before showing cached rows, recovery=" + recover,
+    async () => {
+      const client = new QueryClient()
+      const queryKey = ["messages", "box", "folder", "Inbox"]
+      const page = (id: string, nextCursor = "") => ({
+        items: [{ id, receivedAt: "2026-01-01" }],
+        nextCursor,
       })
-      const result = observer.getCurrentResult()
-      assert.equal(result.isSuccess, recover)
-      if (recover) assert.deepEqual(result.data?.pages[1], page("fresh"))
-      assert.deepEqual(requests, ["", "next"])
-    } finally {
-      stop()
-      client.clear()
+      client.setQueryData(queryKey, {
+        pages: [page("first", "next"), page("stale")],
+        pageParams: ["", "next"],
+      })
+      let denied = true
+      const requests: string[] = []
+      const loadPage = async (cursor: string) => {
+        requests.push(cursor)
+        if (!cursor) return page("first", "next")
+        if (denied) throw new Error("second page unavailable")
+        return page("fresh")
+      }
+      const observer = new InfiniteQueryObserver(client, {
+        queryKey,
+        retry: false,
+        staleTime: Infinity,
+        initialPageParam: "",
+        queryFn: ({ pageParam }) => loadPage(pageParam),
+        getNextPageParam: (last) => last.nextCursor || undefined,
+      })
+      const stop = observer.subscribe(() => {})
+      try {
+        await observer.refetch()
+        assert.equal(observer.getCurrentResult().isError, true)
+        denied = !recover
+        requests.length = 0
+        await probeMailPages(client, {
+          queryKey,
+          loadPage,
+          pageIndex: 1,
+          signal: new AbortController().signal,
+          onStart: () => {},
+        })
+        const result = observer.getCurrentResult()
+        assert.equal(result.isSuccess, recover)
+        if (recover) assert.deepEqual(result.data?.pages[1], page("fresh"))
+        assert.deepEqual(requests, ["", "next"])
+      } finally {
+        stop()
+        client.clear()
+      }
     }
-  })
+  )
 }
 
 test("a failed initial load can recover on the next refresh without cached pages", async () => {
@@ -280,11 +283,15 @@ test("an exhausted stale cursor cannot reopen an empty last page after the reade
   }
 })
 
-for (const queryKey of [["messages", "box", "folder", "Inbox"], ["external-messages", "work", "INBOX"]]) {
+for (const queryKey of [
+  ["messages", "box", "folder", "Inbox"],
+  ["external-messages", "work", "INBOX"],
+]) {
   test(queryKey[0] + " refreshes visible flags beyond an unchanged first page", async () => {
     const client = new QueryClient()
     const page = (id: string, nextCursor: string, isRead = false) => ({
-      items: [{ id, receivedAt: "2026-01-01", isRead }], nextCursor,
+      items: [{ id, receivedAt: "2026-01-01", isRead }],
+      nextCursor,
     })
     const pages = [page("a", "b"), page("b", "c"), page("c", "d"), page("d", "")]
     const initial = { pages, pageParams: ["", "b", "c", "d"] }
@@ -318,46 +325,53 @@ for (const queryKey of [["messages", "box", "folder", "Inbox"], ["external-messa
 }
 
 for (const redirected of [false, true]) {
-  test("a visible page probe is reusable only with the same rebuilt cursor, redirected=" + redirected, async () => {
-    const client = new QueryClient()
-    const queryKey = ["external-messages", "work", "INBOX"]
-    const page = (id: string, nextCursor: string) => ({
-      items: [{ id, receivedAt: "2026-10-01" }], nextCursor,
-    })
-    const first = page("a", "b")
-    const initial = {
-      pages: [first, page("b", "c"), page("c", "d"), page("d", "")],
-      pageParams: ["", "b", "c", "d"],
+  test(
+    "a visible page probe is reusable only with the same rebuilt cursor, redirected=" + redirected,
+    async () => {
+      const client = new QueryClient()
+      const queryKey = ["external-messages", "work", "INBOX"]
+      const page = (id: string, nextCursor: string) => ({
+        items: [{ id, receivedAt: "2026-10-01" }],
+        nextCursor,
+      })
+      const first = page("a", "b")
+      const initial = {
+        pages: [first, page("b", "c"), page("c", "d"), page("d", "")],
+        pageParams: ["", "b", "c", "d"],
+      }
+      client.setQueryData(queryKey, initial)
+      const calls: string[] = []
+      const target = redirected ? "new" : "c"
+      await probeMailPages(client, {
+        queryKey,
+        pageIndex: 2,
+        signal: new AbortController().signal,
+        onStart: () => {},
+        loadPage: async (cursor) => {
+          calls.push(cursor)
+          assert.deepEqual(client.getQueryData(queryKey), initial)
+          if (!cursor) return first
+          return cursor === "b" ? page("b", target) : page(cursor + " updated", "more")
+        },
+      })
+      assert.deepEqual(calls, redirected ? ["", "c", "b", "new"] : ["", "c", "b"])
+      assert.deepEqual(client.getQueryData(queryKey), {
+        pages: [first, page("b", target), page(target + " updated", "more")],
+        pageParams: ["", "b", target],
+      })
+      client.clear()
     }
-    client.setQueryData(queryKey, initial)
-    const calls: string[] = []
-    const target = redirected ? "new" : "c"
-    await probeMailPages(client, {
-      queryKey,
-      pageIndex: 2,
-      signal: new AbortController().signal,
-      onStart: () => {},
-      loadPage: async (cursor) => {
-        calls.push(cursor)
-        assert.deepEqual(client.getQueryData(queryKey), initial)
-        if (!cursor) return first
-        return cursor === "b" ? page("b", target) : page(cursor + " updated", "more")
-      },
-    })
-    assert.deepEqual(calls, redirected ? ["", "c", "b", "new"] : ["", "c", "b"])
-    assert.deepEqual(client.getQueryData(queryKey), {
-      pages: [first, page("b", target), page(target + " updated", "more")],
-      pageParams: ["", "b", target],
-    })
-    client.clear()
-  })
+  )
 }
 
 for (const action of ["abort", "edit", "shrink", "failure"]) {
   test("changed cursor chains publish atomically during " + action, async () => {
     const client = new QueryClient()
     const queryKey = ["messages", "box", "folder", "Inbox"]
-    const initial = { pages: [{ nextCursor: "b" }, { nextCursor: "c" }, {}], pageParams: ["", "b", "c"] }
+    const initial = {
+      pages: [{ nextCursor: "b" }, { nextCursor: "c" }, {}],
+      pageParams: ["", "b", "c"],
+    }
     client.setQueryData(queryKey, initial)
     const controller = new AbortController()
     const edited = { pages: [{ nextCursor: "local" }], pageParams: [""] }
@@ -379,9 +393,17 @@ for (const action of ["abort", "edit", "shrink", "failure"]) {
     if (action === "failure") await assert.rejects(pending, /offline/)
     else await pending
     assert.deepEqual(calls, ["", "updated"])
-    assert.deepEqual(client.getQueryData(queryKey), action === "shrink" ? {
-      pages: [{ nextCursor: "updated" }, { nextCursor: "" }], pageParams: ["", "updated"],
-    } : action === "edit" ? edited : initial)
+    assert.deepEqual(
+      client.getQueryData(queryKey),
+      action === "shrink"
+        ? {
+            pages: [{ nextCursor: "updated" }, { nextCursor: "" }],
+            pageParams: ["", "updated"],
+          }
+        : action === "edit"
+          ? edited
+          : initial
+    )
     client.clear()
   })
 }
@@ -439,10 +461,15 @@ test("local refresh starts both reads before the head returns and publishes toge
   client.setQueryData(queryKey, initial)
   const requests: string[] = []
   let release!: (page: typeof first) => void
-  const head = new Promise<typeof first>((resolve) => { release = resolve })
+  const head = new Promise<typeof first>((resolve) => {
+    release = resolve
+  })
   try {
     const pending = probeMailPages(client, {
-      queryKey, pageIndex: 1, parallel: true, signal: new AbortController().signal,
+      queryKey,
+      pageIndex: 1,
+      parallel: true,
+      signal: new AbortController().signal,
       onStart: () => {},
       loadPage: async (cursor) => {
         requests.push(cursor)
@@ -471,7 +498,10 @@ for (const redirected of [false, true]) {
     const requests: string[] = []
     try {
       const pending = probeMailPages(client, {
-        queryKey, pageIndex: 1, parallel: true, signal: new AbortController().signal,
+        queryKey,
+        pageIndex: 1,
+        parallel: true,
+        signal: new AbortController().signal,
         onStart: () => {},
         loadPage: async (cursor) => {
           requests.push(cursor)
@@ -482,7 +512,8 @@ for (const redirected of [false, true]) {
       if (redirected) {
         await pending
         assert.deepEqual(client.getQueryData(queryKey), {
-          pages: [{ nextCursor: "new" }, {}], pageParams: ["", "new"],
+          pages: [{ nextCursor: "new" }, {}],
+          pageParams: ["", "new"],
         })
         assert.deepEqual(requests, ["", "old", "new"])
       } else {
@@ -497,46 +528,59 @@ for (const redirected of [false, true]) {
 }
 
 for (const superseded of [false, true]) {
-  test("a failed head stops speculative reads and surfaces only current errors, superseded=" + superseded, async () => {
-    const client = new QueryClient()
-    const queryKey = ["messages", "all"]
-    const row = { id: "old", receivedAt: "2026-01-01" }
-    const initial = { pages: [{ items: [row], nextCursor: "older" }, { items: [row] }], pageParams: ["", "older"] }
-    client.setQueryData(queryKey, initial)
-    let rejectHead!: (error: Error) => void
-    const head = new Promise<never>((_, reject) => { rejectHead = reject })
-    const controller = new AbortController()
-    let visibleAborts = 0
-    const probe = probeMailPages(client, {
-      queryKey,
-      pageIndex: 1,
-      parallel: true,
-      signal: controller.signal,
-      onStart: () => {},
-      loadPage: (cursor, signal) => {
-        if (!cursor) return head
-        return new Promise((_, reject) => {
-          signal.addEventListener("abort", () => {
-            visibleAborts++
-            reject(signal.reason)
-          }, { once: true })
-        })
-      },
-    })
-    if (superseded) client.setQueryData(queryKey, { ...initial, pages: [{ items: [] }] })
-    const latest = client.getQueryState(queryKey)
-    rejectHead(new Error("head unavailable"))
-    try {
-      if (superseded) await probe
-      else await assert.rejects(probe, /head unavailable/)
-      assert.equal(visibleAborts, 1)
-      assert.equal(controller.signal.aborted, false)
-      assert.equal(client.getQueryState(queryKey), latest)
-    } finally {
-      controller.abort()
-      client.clear()
+  test(
+    "a failed head stops speculative reads and surfaces only current errors, superseded=" +
+      superseded,
+    async () => {
+      const client = new QueryClient()
+      const queryKey = ["messages", "all"]
+      const row = { id: "old", receivedAt: "2026-01-01" }
+      const initial = {
+        pages: [{ items: [row], nextCursor: "older" }, { items: [row] }],
+        pageParams: ["", "older"],
+      }
+      client.setQueryData(queryKey, initial)
+      let rejectHead!: (error: Error) => void
+      const head = new Promise<never>((_, reject) => {
+        rejectHead = reject
+      })
+      const controller = new AbortController()
+      let visibleAborts = 0
+      const probe = probeMailPages(client, {
+        queryKey,
+        pageIndex: 1,
+        parallel: true,
+        signal: controller.signal,
+        onStart: () => {},
+        loadPage: (cursor, signal) => {
+          if (!cursor) return head
+          return new Promise((_, reject) => {
+            signal.addEventListener(
+              "abort",
+              () => {
+                visibleAborts++
+                reject(signal.reason)
+              },
+              { once: true }
+            )
+          })
+        },
+      })
+      if (superseded) client.setQueryData(queryKey, { ...initial, pages: [{ items: [] }] })
+      const latest = client.getQueryState(queryKey)
+      rejectHead(new Error("head unavailable"))
+      try {
+        if (superseded) await probe
+        else await assert.rejects(probe, /head unavailable/)
+        assert.equal(visibleAborts, 1)
+        assert.equal(controller.signal.aborted, false)
+        assert.equal(client.getQueryState(queryKey), latest)
+      } finally {
+        controller.abort()
+        client.clear()
+      }
     }
-  })
+  )
 }
 
 test("search placeholders cannot revive a denied list during a new request", async () => {

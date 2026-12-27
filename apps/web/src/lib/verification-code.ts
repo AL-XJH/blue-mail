@@ -124,7 +124,10 @@ export function extractVerificationCode(subject: string, text: string): string {
     const instruction = line.match(VERIFICATION_INSTRUCTION)
     if (instruction) {
       const codeIndex = (instruction.index ?? 0) + instruction[0].length - instruction[1].length
-      if (!inAddressOrUrl(line, codeIndex) && !NON_VERIFICATION_CODE.test(line.slice(0, codeIndex))) {
+      if (
+        !inAddressOrUrl(line, codeIndex) &&
+        !NON_VERIFICATION_CODE.test(line.slice(0, codeIndex))
+      ) {
         return instruction[1]
       }
     }

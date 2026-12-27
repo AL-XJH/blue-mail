@@ -18,7 +18,10 @@ test("label drag preserves new arrivals, ignores missing IDs and leaves rollback
     sortOrder: index + 1,
   }))
   const next = reorderMailLabels(labels, ["a", "c", "removed", "b"])
-  assert.deepEqual(next.map((label) => label.id), ["a", "c", "b", "new1", "new2"])
+  assert.deepEqual(
+    next.map((label) => label.id),
+    ["a", "c", "b", "new1", "new2"]
+  )
   assert.equal(next[0], labels[0])
   assert.deepEqual(next[1], { ...labels[2], sortOrder: 2 })
   assert.deepEqual(next[2], { ...labels[1], sortOrder: 4 })
@@ -83,8 +86,15 @@ test("folder receipts supersede stale sidebar reads without moving another mailb
   const first = ["folders", "a"]
   const other = ["folders", "b"]
   const folder = {
-    id: "custom", name: "Work", role: "work", sortOrder: 1, unreadCount: 0,
-    totalCount: 0, uidValidity: 1, uidNext: 1, highestModseq: 1,
+    id: "custom",
+    name: "Work",
+    role: "work",
+    sortOrder: 1,
+    unreadCount: 0,
+    totalCount: 0,
+    uidValidity: 1,
+    uidNext: 1,
+    highestModseq: 1,
   }
   const initial = { items: [folder] }
   client.setQueryData(first, initial)

@@ -152,23 +152,44 @@ test("mark current page read submits only unique unread IDs in one scoped reques
   }))
   const ids = mailPageSelections([...rows, rows[0]], []).unread
   let calls = 0
-  const result = await markMailPageRead(ids, async (submitted, action, account) => {
-    calls++
-    assert.deepEqual(submitted, rows.slice(0, 40).map((row) => row.id))
-    assert.equal(action, "read")
-    assert.equal(account, "local-imap")
-    return { ok: false, updated: 38, missing: ["2"], failed: ["1"] }
-  }, "local-imap")
+  const result = await markMailPageRead(
+    ids,
+    async (submitted, action, account) => {
+      calls++
+      assert.deepEqual(
+        submitted,
+        rows.slice(0, 40).map((row) => row.id)
+      )
+      assert.equal(action, "read")
+      assert.equal(account, "local-imap")
+      return { ok: false, updated: 38, missing: ["2"], failed: ["1"] }
+    },
+    "local-imap"
+  )
   assert.equal(calls, 1)
   assert.deepEqual(result, { count: 38, remaining: 2 })
 })
 
 test("mark current page read skips empty pages and never counts missing or unknown IDs as read", async () => {
   const missing = { ok: true, updated: 0, missing: ["gone"], failed: [] }
-  assert.deepEqual(await markMailPageRead([], async () => assert.fail()), { count: 0, remaining: 0 })
-  assert.deepEqual(await markMailPageRead(["gone"], async () => missing), { count: 0, remaining: 1 })
-  await assert.rejects(markMailPageRead(["a"], async () => missing), /无法确认批量操作结果/)
-  await assert.rejects(markMailPageRead(["a"], async () => { throw new Error("offline") }), /offline/)
+  assert.deepEqual(await markMailPageRead([], async () => assert.fail()), {
+    count: 0,
+    remaining: 0,
+  })
+  assert.deepEqual(await markMailPageRead(["gone"], async () => missing), {
+    count: 0,
+    remaining: 1,
+  })
+  await assert.rejects(
+    markMailPageRead(["a"], async () => missing),
+    /无法确认批量操作结果/
+  )
+  await assert.rejects(
+    markMailPageRead(["a"], async () => {
+      throw new Error("offline")
+    }),
+    /offline/
+  )
 })
 
 test("external links wait for account ownership before selecting a reader", () => {
@@ -204,20 +225,32 @@ test("soft deletion stays a move even when the server already sees the row in Tr
     return { ok: false, updated: 1, missing: [], failed: ["stale"], error: "already there" }
   })
   assert.deepEqual(result, {
-    ok: false, updated: 2, missing: ["gone"], failed: ["stale"], error: "already there",
+    ok: false,
+    updated: 2,
+    missing: ["gone"],
+    failed: ["stale"],
+    error: "already there",
   })
 })
 
 test("mixed deletion waits for both groups and rejects swapped receipt IDs", async () => {
   const plan = { move: ["inbox"], permanent: ["trash"] }
   let finished = false
-  await assert.rejects(submitMailDeletion(plan, async (_, action) => {
-    if (action === "delete") {
-      await new Promise((resolve) => setTimeout(resolve, 5))
-      finished = true
-    }
-    return { ok: false, updated: 0, missing: [], failed: [action === "trash" ? "trash" : "inbox"] }
-  }), /无法确认/)
+  await assert.rejects(
+    submitMailDeletion(plan, async (_, action) => {
+      if (action === "delete") {
+        await new Promise((resolve) => setTimeout(resolve, 5))
+        finished = true
+      }
+      return {
+        ok: false,
+        updated: 0,
+        missing: [],
+        failed: [action === "trash" ? "trash" : "inbox"],
+      }
+    }),
+    /无法确认/
+  )
   assert.ok(finished)
 })
 

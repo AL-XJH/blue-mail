@@ -21,15 +21,18 @@ for (const change of ["close", "revoke", "remove sender", "switch session"] as c
   test("draft attachment encoding is discarded after " + change, async () => {
     let state = { open: true, canManageDrafts: true, senderId: "box", session: 1 }
     let release!: () => void
-    const gate = new Promise<void>((resolve) => { release = resolve })
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
     const pending = prepareDraftSave(
       () => state,
       1,
       "box",
-      () => prepareDraftAttachments([added], undefined, false, async (file) => {
-        await gate
-        return encode(file)
-      })
+      () =>
+        prepareDraftAttachments([added], undefined, false, async (file) => {
+          await gate
+          return encode(file)
+        })
     )
     if (change === "close") state = { ...state, open: false }
     if (change === "revoke") state = { ...state, canManageDrafts: false }
@@ -42,12 +45,15 @@ for (const change of ["close", "revoke", "remove sender", "switch session"] as c
 
 test("a draft save prepares attachments when the original sender and permission stay valid", async () => {
   const prepared = { attachments: [await encode(added)], saved: true }
-  assert.deepEqual(await prepareDraftSave(
-    () => ({ open: true, canManageDrafts: true, senderId: "box", session: 1 }),
-    1,
-    "box",
-    async () => prepared
-  ), prepared)
+  assert.deepEqual(
+    await prepareDraftSave(
+      () => ({ open: true, canManageDrafts: true, senderId: "box", session: 1 }),
+      1,
+      "box",
+      async () => prepared
+    ),
+    prepared
+  )
 })
 
 test("an incomplete draft keeps server originals when adding or removing other files", async () => {
@@ -71,9 +77,15 @@ test("copies and recreated drafts keep usable files without clearing missing-fil
   const files = [original, added]
   for (const id of ["", "copy", "draft"]) {
     const target = draftAttachmentTarget("draft", id)
-    const prepared = await prepareDraftAttachments(files, id ? [original] : undefined, !!target, encode)
+    const prepared = await prepareDraftAttachments(
+      files,
+      id ? [original] : undefined,
+      !!target,
+      encode
+    )
     if (id === "draft") assert.deepEqual(prepared, { saved: false })
-    else assert.deepEqual(prepared, { saved: true, attachments: await Promise.all(files.map(encode)) })
+    else
+      assert.deepEqual(prepared, { saved: true, attachments: await Promise.all(files.map(encode)) })
     assert.equal(confirmedDraftReplacement(target, prepared), false)
   }
 })
@@ -87,10 +99,15 @@ test("a complete replacement can clear all files and encoding failures preserve 
     attachments: [await encode(added)],
     saved: true,
   })
-  const result = await prepareDraftAttachments([original, added], [original], false, async (file) => {
-    if (file === added) throw new Error("file moved")
-    return encode(file)
-  })
+  const result = await prepareDraftAttachments(
+    [original, added],
+    [original],
+    false,
+    async (file) => {
+      if (file === added) throw new Error("file moved")
+      return encode(file)
+    }
+  )
   assert.deepEqual(result, { saved: false })
 })
 

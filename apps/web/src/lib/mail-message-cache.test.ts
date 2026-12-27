@@ -5,7 +5,7 @@ import { MailMutationRevisions } from "./mail-mutation-revisions"
 import {
   activeComposeDetail,
   usableComposeBody,
-applyOptimisticMailFlag,
+  applyOptimisticMailFlag,
   cancelMailRefreshes,
   mailDetailKey,
   readableMailData,
@@ -484,7 +484,10 @@ test("failed label removals restore their original labels without replacing conc
   const removed = { id: "removed", name: "Removed", color: "blue" }
   const concurrent = { id: "concurrent", name: "Concurrent", color: "green" }
   assert.deepEqual(rollbackRemovedMailLabel([concurrent], [removed]), [concurrent, removed])
-  assert.deepEqual(rollbackRemovedMailLabel([removed, concurrent], [removed]), [removed, concurrent])
+  assert.deepEqual(rollbackRemovedMailLabel([removed, concurrent], [removed]), [
+    removed,
+    concurrent,
+  ])
 })
 
 test("failed global label deletion only restores links removed from each original query", () => {
@@ -589,7 +592,11 @@ test("failed reader refresh never supplies cached body for forwarding", async ()
 for (const action of ["read", "clear", "bulk"] as const) {
   test(action + " batch restarts pre-write detail, thread and list loads", async () => {
     const client = new QueryClient()
-    const keys = [["message", "m", "folder", ""], ["message-thread", "m"], ["messages", "box"]]
+    const keys = [
+      ["message", "m", "folder", ""],
+      ["message-thread", "m"],
+      ["messages", "box"],
+    ]
     let release!: () => void
     const gate = new Promise<void>((resolve) => {
       release = resolve
@@ -610,7 +617,11 @@ for (const action of ["read", "clear", "bulk"] as const) {
     client.setQueryData(other, {})
     client.setQueryData(schedules, {})
     written = true
-    const refresh = refreshMailBatch(client, action, action === "clear" ? undefined : new Set(["m"]))
+    const refresh = refreshMailBatch(
+      client,
+      action,
+      action === "clear" ? undefined : new Set(["m"])
+    )
     release()
     await refresh
     for (const key of keys) assert.equal(client.getQueryData(key), "updated")
@@ -741,7 +752,9 @@ test("a save supersedes slow draft loads in the submitted mailbox and aggregate 
   ]
   for (const key of [...affected, ...others]) client.setQueryData(key, "cached")
   let release!: (value: string) => void
-  const pending = new Promise<string>((resolve) => { release = resolve })
+  const pending = new Promise<string>((resolve) => {
+    release = resolve
+  })
   let calls = 0
   const observer = new QueryObserver(client, {
     queryKey: drafts,
@@ -851,17 +864,21 @@ test("a late bulk result cannot leave an inactive pre-move page fresh", async ()
   release()
   await Promise.all([settled, refresh])
   assert.equal(client.getQueryState(queryKey)?.isInvalidated, true)
-  assert.deepEqual(await client.fetchQuery({ queryKey, queryFn: async () => [], staleTime: Infinity }), [])
+  assert.deepEqual(
+    await client.fetchQuery({ queryKey, queryFn: async () => [], staleTime: Infinity }),
+    []
+  )
 })
 
 test("fresh details follow an owned message across lists until invalidation", async () => {
   const client = new QueryClient({ defaultOptions: { queries: { staleTime: 10_000 } } })
   const box = { id: "box", userId: "user", status: "active" } as const
   let calls = 0
-  const load = (view: string) => client.fetchQuery({
-    queryKey: mailDetailKey("m", view, "", box, "user"),
-    queryFn: async () => ++calls,
-  })
+  const load = (view: string) =>
+    client.fetchQuery({
+      queryKey: mailDetailKey("m", view, "", box, "user"),
+      queryFn: async () => ++calls,
+    })
   assert.deepEqual(await Promise.all([load("folder"), load("starred")]), [1, 1])
   assert.equal(await load("label"), 1)
   await refreshMailLabels(client, { messageId: "m" })
@@ -931,7 +948,9 @@ test("a failed next page keeps visible flags editable without hiding the paginat
     retry: false,
     initialPageParam: "",
     getNextPageParam: (page) => page.nextCursor,
-    queryFn: async (): Promise<typeof first> => { throw new Error("unavailable") },
+    queryFn: async (): Promise<typeof first> => {
+      throw new Error("unavailable")
+    },
   })
   const stop = observer.subscribe(() => {})
   try {
@@ -962,15 +981,20 @@ test("the first sync handshake needs a catch-up only for data or requests predat
   const observer = new QueryObserver(client, { queryKey: key, enabled: false })
   const stop = observer.subscribe(() => {})
   let release!: () => void
-  const gate = new Promise<void>((resolve) => { release = resolve })
+  const gate = new Promise<void>((resolve) => {
+    release = resolve
+  })
   try {
     client.setQueryData(["me"], { id: "me" })
     client.setQueryData(["mail-external-accounts"], { items: [] })
     assert.equal(hasMailSyncSnapshot(client), false)
-    const fetch = client.fetchQuery({ queryKey: key, queryFn: async () => {
-      await gate
-      return { pages: [{ items: [] }], pageParams: [""] }
-    } })
+    const fetch = client.fetchQuery({
+      queryKey: key,
+      queryFn: async () => {
+        await gate
+        return { pages: [{ items: [] }], pageParams: [""] }
+      },
+    })
     assert.equal(hasMailSyncSnapshot(client), true)
     release()
     await fetch
@@ -983,85 +1007,97 @@ test("the first sync handshake needs a catch-up only for data or requests predat
 })
 
 for (const manual of [false, true]) {
-  test("sync replaces pre-event loads including aggregate counts and owned threads, manual=" + manual, async () => {
-    const client = new QueryClient()
-    const keys = [
-      ["messages", "box"],
-      ["message", "m", "folder", ""],
-      ["message-thread", "owned", "box", "t"],
-      ["external-messages", "a"],
-      ["folders-all"],
-      ["labels-all"],
-      ["mail-notifications", "box"],
-    ]
-    const queue = ["send-queue", "box"]
-    client.setQueryData(queue, {})
-    let release!: () => void
-    const gate = new Promise<void>((resolve) => { release = resolve })
-    let synced = false
-    const stops = keys.map((queryKey) => new QueryObserver(client, {
-      queryKey,
-      queryFn: async () => {
-        if (synced) return "current"
-        await gate
-        return "old"
-      },
-    }).subscribe(() => {}))
-    try {
-      synced = true
-      const refresh = refreshSyncedMail(client, manual)
-      release()
-      await refresh
-      for (const key of keys) assert.equal(client.getQueryData(key), "current")
-      assert.equal(client.getQueryState(queue)?.isInvalidated, manual)
-    } finally {
-      for (const stop of stops) stop()
-      client.clear()
+  test(
+    "sync replaces pre-event loads including aggregate counts and owned threads, manual=" + manual,
+    async () => {
+      const client = new QueryClient()
+      const keys = [
+        ["messages", "box"],
+        ["message", "m", "folder", ""],
+        ["message-thread", "owned", "box", "t"],
+        ["external-messages", "a"],
+        ["folders-all"],
+        ["labels-all"],
+        ["mail-notifications", "box"],
+      ]
+      const queue = ["send-queue", "box"]
+      client.setQueryData(queue, {})
+      let release!: () => void
+      const gate = new Promise<void>((resolve) => {
+        release = resolve
+      })
+      let synced = false
+      const stops = keys.map((queryKey) =>
+        new QueryObserver(client, {
+          queryKey,
+          queryFn: async () => {
+            if (synced) return "current"
+            await gate
+            return "old"
+          },
+        }).subscribe(() => {})
+      )
+      try {
+        synced = true
+        const refresh = refreshSyncedMail(client, manual)
+        release()
+        await refresh
+        for (const key of keys) assert.equal(client.getQueryData(key), "current")
+        assert.equal(client.getQueryState(queue)?.isInvalidated, manual)
+      } finally {
+        for (const stop of stops) stop()
+        client.clear()
+      }
     }
-  })
+  )
 }
 
 for (const newReply of [true, false]) {
-  test("draft saves refresh the owning thread and update singleton counts on creation, newReply=" + newReply, async () => {
-    const client = new QueryClient()
-    const thread = { id: "source", mailboxId: "box", threadId: "t" }
-    const key = mailThreadKey(thread, true)
-    const inbox = ["messages", "box", "folder", "Inbox"]
-    const aggregate = ["messages", "__all_mailboxes__", "folder", "Inbox"]
-    const unrelated = [
-      mailThreadKey({ ...thread, threadId: "other" }, true),
-      mailThreadKey({ ...thread, mailboxId: "other" }, true),
-      ["messages", "other", "folder", "Inbox"],
-    ]
-    for (const list of [inbox, aggregate, ...unrelated]) client.setQueryData(list, {})
-    let saved = false
-    let release!: () => void
-    const pending = new Promise<void>((resolve) => { release = resolve })
-    const stop = new QueryObserver(client, {
-      queryKey: key,
-      queryFn: async () => {
-        if (saved) return "new draft subject"
-        await pending
-        return "stale"
-      },
-    }).subscribe(() => {})
-    try {
-      saved = true
-      const refresh = refreshSavedDraft(client, "box", "draft", { id: "t", newReply })
-      release()
-      await refresh
-      assert.equal(client.getQueryData(key), "new draft subject")
-      for (const list of [inbox, aggregate]) {
-        assert.equal(client.getQueryState(list)?.isInvalidated, newReply)
+  test(
+    "draft saves refresh the owning thread and update singleton counts on creation, newReply=" +
+      newReply,
+    async () => {
+      const client = new QueryClient()
+      const thread = { id: "source", mailboxId: "box", threadId: "t" }
+      const key = mailThreadKey(thread, true)
+      const inbox = ["messages", "box", "folder", "Inbox"]
+      const aggregate = ["messages", "__all_mailboxes__", "folder", "Inbox"]
+      const unrelated = [
+        mailThreadKey({ ...thread, threadId: "other" }, true),
+        mailThreadKey({ ...thread, mailboxId: "other" }, true),
+        ["messages", "other", "folder", "Inbox"],
+      ]
+      for (const list of [inbox, aggregate, ...unrelated]) client.setQueryData(list, {})
+      let saved = false
+      let release!: () => void
+      const pending = new Promise<void>((resolve) => {
+        release = resolve
+      })
+      const stop = new QueryObserver(client, {
+        queryKey: key,
+        queryFn: async () => {
+          if (saved) return "new draft subject"
+          await pending
+          return "stale"
+        },
+      }).subscribe(() => {})
+      try {
+        saved = true
+        const refresh = refreshSavedDraft(client, "box", "draft", { id: "t", newReply })
+        release()
+        await refresh
+        assert.equal(client.getQueryData(key), "new draft subject")
+        for (const list of [inbox, aggregate]) {
+          assert.equal(client.getQueryState(list)?.isInvalidated, newReply)
+        }
+        for (const list of unrelated) assert.equal(client.getQueryState(list)?.isInvalidated, false)
+      } finally {
+        stop()
+        client.clear()
       }
-      for (const list of unrelated) assert.equal(client.getQueryState(list)?.isInvalidated, false)
-    } finally {
-      stop()
-      client.clear()
     }
-  })
+  )
 }
-
 
 test("a reused thread must cover both readers and contain only unique local members of that mailbox", () => {
   const first = { id: "a", mailboxId: "box", threadId: "thread" }
@@ -1099,9 +1135,11 @@ test("deleting an external account supersedes stale reads and preserves matching
   const old = { items: [{ id: "a" }, { id: "b" }] }
   for (const key of [...lists, ...keys("a"), ...keep]) client.setQueryData(key, old)
   const before = keep.map((key) => client.getQueryState(key))
-  const pending = Promise.allSettled([...lists, ...keys("a")].map((queryKey) =>
-    client.fetchQuery({ queryKey, queryFn: async () => old })
-  ))
+  const pending = Promise.allSettled(
+    [...lists, ...keys("a")].map((queryKey) =>
+      client.fetchQuery({ queryKey, queryFn: async () => old })
+    )
+  )
   removeCachedExternalAccount(client, "a")
   await pending
   for (const key of lists) assert.deepEqual(client.getQueryData(key), { items: [{ id: "b" }] })
@@ -1114,7 +1152,13 @@ test("deleting an external account supersedes stale reads and preserves matching
 
 test("revoking attachment access cannot reuse a shared detail with filenames or inline images", async () => {
   const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity } } })
-  const shared = { id: "box", userId: "owner", status: "active", access: "read", shareScope: "all" } as const
+  const shared = {
+    id: "box",
+    userId: "owner",
+    status: "active",
+    access: "read",
+    shareScope: "all",
+  } as const
   const key = (box: typeof shared & { shareAllowsAttachments?: boolean }) =>
     mailDetailKey("m", "folder", "", box, "reader")
   const allowed = key({ ...shared, shareAllowsAttachments: true })
@@ -1123,7 +1167,10 @@ test("revoking attachment access cannot reuse a shared detail with filenames or 
   assert.equal(sharedAttachmentsAllowed({ ...shared, shareAllowsAttachments: false }), false)
   assert.equal(sharedAttachmentsAllowed({ ...shared, shareAllowsAttachments: true }), true)
   assert.equal(sharedAttachmentsAllowed({ access: "owner" }), true)
-  client.setQueryData(allowed, { id: "m", attachments: [{ filename: "private.png", contentId: "cid" }] })
+  client.setQueryData(allowed, {
+    id: "m",
+    attachments: [{ filename: "private.png", contentId: "cid" }],
+  })
   assert.deepEqual(denied, key({ ...shared, shareAllowsAttachments: false }))
   assert.equal(client.getQueryData(denied), undefined)
   const withoutFiles = await client.fetchQuery({
@@ -1138,7 +1185,13 @@ test("revoking attachment access cannot reuse a shared detail with filenames or 
 
 test("shared list and thread caches follow the current reader and share scope", () => {
   const client = new QueryClient()
-  const mailbox = { id: "box", userId: "owner", status: "active", access: "read", shareScope: "all" } as const
+  const mailbox = {
+    id: "box",
+    userId: "owner",
+    status: "active",
+    access: "read",
+    shareScope: "all",
+  } as const
   const message = { id: "m", mailboxId: "box", threadId: "t" }
   const scope = mailShareScope(mailbox, "reader")
   assert.ok(scope)
@@ -1156,7 +1209,8 @@ test("shared list and thread caches follow the current reader and share scope", 
   ]) {
     for (const key of keys(next)) assert.equal(client.getQueryData(key), undefined)
   }
-  for (const key of keys(mailShareScope({ ...mailbox }, "reader"))) assert.ok(client.getQueryData(key))
+  for (const key of keys(mailShareScope({ ...mailbox }, "reader")))
+    assert.ok(client.getQueryData(key))
   client.clear()
 })
 

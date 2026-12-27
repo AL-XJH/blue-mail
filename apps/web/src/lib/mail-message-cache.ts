@@ -5,7 +5,13 @@ import {
   type QueryClient,
 } from "@tanstack/react-query"
 import { MESSAGE_DETAIL_QUERY_KEY, MESSAGE_THREAD_QUERY_KEY } from "./query-cache"
-import type { ExternalImapAccount, ListResponse, Mailbox, MailLabel, MailMessage } from "./api-types"
+import type {
+  ExternalImapAccount,
+  ListResponse,
+  Mailbox,
+  MailLabel,
+  MailMessage,
+} from "./api-types"
 
 // React Query 复用未变的页。按不可变的行数组建索引，翻页和刷新后只重建
 // 变动的页，旧数组回收时索引也会释放。同一封信仍可能出现在多个缓存页。
@@ -73,7 +79,13 @@ export function sharedAttachmentsAllowed(
 
 type ReaderMailbox = Pick<
   Mailbox,
-  "id" | "userId" | "access" | "status" | "shareScope" | "shareIncludesStarred" | "shareAllowsAttachments"
+  | "id"
+  | "userId"
+  | "access"
+  | "status"
+  | "shareScope"
+  | "shareIncludesStarred"
+  | "shareAllowsAttachments"
 >
 
 // 共享范围收紧后不能沿用旧列表、会话或通知。保留自有邮箱原有的键和失效前缀。
@@ -100,8 +112,7 @@ export function mailDetailKey(
   if (view === "external") return [MESSAGE_DETAIL_QUERY_KEY, id, view, externalAccountId]
   const scope = mailShareScope(mailbox, userId)
   if (scope) return [MESSAGE_DETAIL_QUERY_KEY, id, view, mailbox?.id, userId, scope]
-  const owned =
-    userId && mailbox?.id && mailbox.status === "active" && mailbox.userId === userId
+  const owned = userId && mailbox?.id && mailbox.status === "active" && mailbox.userId === userId
   return [MESSAGE_DETAIL_QUERY_KEY, id, owned ? "owned" : view, mailbox?.id, userId]
 }
 
@@ -128,7 +139,12 @@ export function mailThreadForReader<T extends ThreadMember>(
 ) {
   const { sourceId, items } = result
   const hidden = { items: [] as T[], refetch: sourceId !== selected.id }
-  if (!selected.mailboxId || !selected.threadId || selected.externalAccountId || !Array.isArray(items)) {
+  if (
+    !selected.mailboxId ||
+    !selected.threadId ||
+    selected.externalAccountId ||
+    !Array.isArray(items)
+  ) {
     return hidden
   }
   const ids = new Set<string>()
@@ -140,7 +156,8 @@ export function mailThreadForReader<T extends ThreadMember>(
       item.mailboxId !== selected.mailboxId ||
       item.threadId !== selected.threadId ||
       item.externalAccountId
-    ) return hidden
+    )
+      return hidden
     ids.add(item.id)
   }
   if (!ids.has(sourceId) || !ids.has(selected.id)) return hidden
@@ -149,10 +166,7 @@ export function mailThreadForReader<T extends ThreadMember>(
 
 // 深链可能指向另一个邮箱，直连账号间还可能复用同一 UID。
 // 聚合视图没有指定邮箱，仍须确认返回了归属邮箱，才能显示、自动已读或引用。
-export function matchesMailDetail(
-  detail: MailIdentity | null | undefined,
-  expected: MailIdentity
-) {
+export function matchesMailDetail(detail: MailIdentity | null | undefined, expected: MailIdentity) {
   return (
     !!expected.id &&
     detail?.id === expected.id &&
@@ -195,7 +209,8 @@ export async function activeComposeDetail(
     !data ||
     !matchesMailDetail(data, row) ||
     !usableComposeBody(data)
-  ) return
+  )
+    return
   return data
 }
 
@@ -219,7 +234,12 @@ export function rollbackRemovedMailLabel(
 ) {
   const next = [...(labels || [])]
   for (const label of removed) {
-    if (!next.some((item) => item.id === label.id || item.name.trim().toLowerCase() === label.name.trim().toLowerCase())) {
+    if (
+      !next.some(
+        (item) =>
+          item.id === label.id || item.name.trim().toLowerCase() === label.name.trim().toLowerCase()
+      )
+    ) {
       next.splice(index++, 0, label)
     }
   }
@@ -327,17 +347,29 @@ export function applyOptimisticMailFlag(
   snapshots: WeakMap<object, boolean>,
   accountId?: string
 ) {
-  patchMailCache(client, (row, query) => {
-    if (row[field] === value) return row
-    if (!snapshots.has(query)) snapshots.set(query, row[field])
-    return { ...row, [field]: value }
-  }, id, undefined, accountId)
+  patchMailCache(
+    client,
+    (row, query) => {
+      if (row[field] === value) return row
+      if (!snapshots.has(query)) snapshots.set(query, row[field])
+      return { ...row, [field]: value }
+    },
+    id,
+    undefined,
+    accountId
+  )
   return () => {
-    patchMailCache(client, (row, query) => {
-      const original = snapshots.get(query)
-      if (original === undefined || row[field] !== value || original === value) return row
-      return { ...row, [field]: original }
-    }, id, undefined, accountId)
+    patchMailCache(
+      client,
+      (row, query) => {
+        const original = snapshots.get(query)
+        if (original === undefined || row[field] !== value || original === value) return row
+        return { ...row, [field]: original }
+      },
+      id,
+      undefined,
+      accountId
+    )
   }
 }
 
@@ -346,47 +378,63 @@ export function applyOptimisticMailFlag(
 export function addCachedMailLabel(client: QueryClient, id: string, label: MailLabel) {
   const name = label.name.trim().toLowerCase()
   const touched = new WeakSet<Query>()
-  patchMailCache(client, (message, query) => {
-    const labels = message.labels || []
-    if (labels.some((item) => item.id === label.id || item.name.trim().toLowerCase() === name)) {
-      return message
-    }
-    touched.add(query)
-    return { ...message, labels: [...labels, label] }
-  }, id)
+  patchMailCache(
+    client,
+    (message, query) => {
+      const labels = message.labels || []
+      if (labels.some((item) => item.id === label.id || item.name.trim().toLowerCase() === name)) {
+        return message
+      }
+      touched.add(query)
+      return { ...message, labels: [...labels, label] }
+    },
+    id
+  )
   return () => {
-    patchMailCache(client, (message, query) => {
-      if (!touched.has(query) || !message.labels?.includes(label)) return message
-      return { ...message, labels: rollbackAddedMailLabel(message.labels, label) }
-    }, id)
+    patchMailCache(
+      client,
+      (message, query) => {
+        if (!touched.has(query) || !message.labels?.includes(label)) return message
+        return { ...message, labels: rollbackAddedMailLabel(message.labels, label) }
+      },
+      id
+    )
   }
 }
 
 export function removeCachedMailLabel(client: QueryClient, labelId: string, messageId?: string) {
   const touched = new WeakMap<Query, Map<string, { label: MailLabel; index: number }>>()
   let changed = false
-  patchMailCache(client, (message, query) => {
-    const labels = message.labels
-    if (!labels) return message
-    const index = labels.findIndex((label) => label.id === labelId)
-    if (index < 0) return message
-    let rows = touched.get(query)
-    if (!rows) {
-      rows = new Map()
-      touched.set(query, rows)
-    }
-    rows.set(message.id, { label: labels[index], index })
-    changed = true
-    return { ...message, labels: labels.filter((label) => label.id !== labelId) }
-  }, messageId)
+  patchMailCache(
+    client,
+    (message, query) => {
+      const labels = message.labels
+      if (!labels) return message
+      const index = labels.findIndex((label) => label.id === labelId)
+      if (index < 0) return message
+      let rows = touched.get(query)
+      if (!rows) {
+        rows = new Map()
+        touched.set(query, rows)
+      }
+      rows.set(message.id, { label: labels[index], index })
+      changed = true
+      return { ...message, labels: labels.filter((label) => label.id !== labelId) }
+    },
+    messageId
+  )
   if (!changed) return
   return () => {
-    patchMailCache(client, (message, query) => {
-      const removed = touched.get(query)?.get(message.id)
-      if (!removed) return message
-      const labels = rollbackRemovedMailLabel(message.labels, [removed.label], removed.index)
-      return labels.length === (message.labels?.length ?? 0) ? message : { ...message, labels }
-    }, messageId)
+    patchMailCache(
+      client,
+      (message, query) => {
+        const removed = touched.get(query)?.get(message.id)
+        if (!removed) return message
+        const labels = rollbackRemovedMailLabel(message.labels, [removed.label], removed.index)
+        return labels.length === (message.labels?.length ?? 0) ? message : { ...message, labels }
+      },
+      messageId
+    )
   }
 }
 
@@ -426,14 +474,16 @@ export async function reconcileMailFlag(
         key[0] === "messages" ||
         key[0] === "external-messages"),
   })
-  await Promise.all(pending.map((query) =>
-    query.promise?.then(
-      () => {
-        if (isCurrent()) patchMailCache(client, update, id, query, accountId)
-      },
-      () => {} // 取消或失败不回填旧数据。
+  await Promise.all(
+    pending.map((query) =>
+      query.promise?.then(
+        () => {
+          if (isCurrent()) patchMailCache(client, update, id, query, accountId)
+        },
+        () => {} // 取消或失败不回填旧数据。
+      )
     )
-  ))
+  )
 }
 
 // 无限列表失效后会串行重查所有缓存页。只重建到可见页，后面的页按新游标取。
@@ -503,7 +553,9 @@ export function refreshSavedDraft(
   return invalidateMailQueries(client, (key) => {
     if (key[0] === "messages") {
       if (key[1] !== mailboxId && key[1] !== ALL_MAILBOXES_ID) return false
-      return thread?.newReply || key[2] !== "folder" || String(key[3]).trim().toLowerCase() === "drafts"
+      return (
+        thread?.newReply || key[2] !== "folder" || String(key[3]).trim().toLowerCase() === "drafts"
+      )
     }
     if (key[0] === MESSAGE_THREAD_QUERY_KEY) {
       if (key[1] !== "owned") return key[1] === draftId
@@ -545,15 +597,22 @@ const mailListQueries = new Set([
 ])
 
 function isMailSyncQuery(key: readonly unknown[]) {
-  return mailListQueries.has(String(key[0])) ||
-    key[0] === MESSAGE_DETAIL_QUERY_KEY || key[0] === "mail-notifications"
+  return (
+    mailListQueries.has(String(key[0])) ||
+    key[0] === MESSAGE_DETAIL_QUERY_KEY ||
+    key[0] === "mail-notifications"
+  )
 }
 
 // 首次握手时已经取得的数据和已发出的请求可能早于订阅，仍需补刷。
 export function hasMailSyncSnapshot(client: QueryClient) {
-  return client.getQueryCache().getAll().some(({ queryKey, state }) =>
-    isMailSyncQuery(queryKey) && (state.data !== undefined || state.fetchStatus !== "idle")
-  )
+  return client
+    .getQueryCache()
+    .getAll()
+    .some(
+      ({ queryKey, state }) =>
+        isMailSyncQuery(queryKey) && (state.data !== undefined || state.fetchStatus !== "idle")
+    )
 }
 
 // 同步事件和手动刷新都可能发生在列表、正文或聚合侧栏首载期间。
@@ -563,7 +622,9 @@ export function refreshSyncedMail(client: QueryClient, manual = false) {
     if (isMailSyncQuery(key)) return true
     return (
       manual &&
-      (key[0] === "mail-external-accounts" || key[0] === "scheduled-sends" || key[0] === "send-queue")
+      (key[0] === "mail-external-accounts" ||
+        key[0] === "scheduled-sends" ||
+        key[0] === "send-queue")
     )
   })
 }
@@ -580,7 +641,9 @@ export function refreshMailBatch(
     if (mailListQueries.has(String(key[0]))) return true
     return (
       action !== "read" &&
-      (key[0] === "mail-external-accounts" || key[0] === "scheduled-sends" || key[0] === "send-queue")
+      (key[0] === "mail-external-accounts" ||
+        key[0] === "scheduled-sends" ||
+        key[0] === "send-queue")
     )
   })
 }

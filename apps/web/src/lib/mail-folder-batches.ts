@@ -12,7 +12,8 @@ export function externalFolderClearPayload(
     !account.mailboxId?.trim() ||
     !owned.some((item) => item.id === account.mailboxId) ||
     !remoteFolder.trim()
-  ) return null
+  )
+    return null
   return { mailboxId: account.mailboxId, externalAccountId: account.id, remoteFolder }
 }
 
@@ -40,7 +41,8 @@ export async function runFolderBatches(
   for (let attempt = 0; attempt < limit; attempt++) {
     try {
       const response = await request()
-      const result = response && typeof response === "object" ? (response as Record<string, unknown>) : null
+      const result =
+        response && typeof response === "object" ? (response as Record<string, unknown>) : null
       const changed = result?.[action === "clear" ? "cleared" : "updated"]
       // 清空必须明确成功。全部已读的正常响应只有 updated 和 remaining。
       if (

@@ -51,7 +51,13 @@ test("draft snapshots detect equal-length body edits and changes in delivery hea
 test("draft snapshots preserve address order and duplicates across edits and token rotation", () => {
   const payload = { ...basePayload, clientToken: "old", bcc: ["a@x.com", "b@x.com", "a@x.com"] }
   const saved = draftPayloadKey(payload, "id")
-  const copy = { ...payload, bcc: [...payload.bcc], clientToken: "new", inReplyTo: "", references: "" }
+  const copy = {
+    ...payload,
+    bcc: [...payload.bcc],
+    clientToken: "new",
+    inReplyTo: "",
+    references: "",
+  }
   assert.ok(draftPayloadKeyEquals(draftPayloadKey(copy, "id"), saved))
   payload.bcc.sort()
   assert.equal(draftPayloadKeyEquals(draftPayloadKey(payload, "id"), saved), false)

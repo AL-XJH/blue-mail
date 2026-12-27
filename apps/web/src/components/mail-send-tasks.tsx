@@ -84,8 +84,7 @@ const scheduledRow = taskRowMapper<ScheduledSend>((item) => {
         : item.status === "sending"
           ? "hsl(var(--warning))"
           : "hsl(var(--muted-foreground))"
-  const failure =
-    item.status === "failed" && item.error ? deliveryErrorMessage(item.error) : ""
+  const failure = item.status === "failed" && item.error ? deliveryErrorMessage(item.error) : ""
   const recipients = item.to?.length ? item.to.join(", ") : "未填写收件人"
   return {
     id: item.id,
@@ -772,7 +771,9 @@ const TaskRow = React.memo(function TaskRow({
       active={active}
       checked={checked}
       onCheckedChange={(value) =>
-        setCheckedIds((prev) => (value ? [...new Set([...prev, id])] : prev.filter((x) => x !== id)))
+        setCheckedIds((prev) =>
+          value ? [...new Set([...prev, id])] : prev.filter((x) => x !== id)
+        )
       }
       onClick={() => onSelect(id)}
       onContextMenu={(event) => event.preventDefault()}

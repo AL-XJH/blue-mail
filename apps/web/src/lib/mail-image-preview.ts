@@ -2,7 +2,12 @@ type Size = { width: number; height: number }
 
 // 外层滚动范围必须是旋转后的边界，图片自身仍按原比例缩放。
 // 自动适配时小图不放大，手动缩放保留原图比例并允许随时回到适配模式。
-export function imagePreviewLayout(image: Size, viewport: Size, turns: number, zoom: number | null) {
+export function imagePreviewLayout(
+  image: Size,
+  viewport: Size,
+  turns: number,
+  zoom: number | null
+) {
   if (!image.width || !image.height || !viewport.width || !viewport.height) return null
   const sideways = turns % 2 !== 0
   const width = sideways ? image.height : image.width

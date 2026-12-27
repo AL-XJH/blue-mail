@@ -35,12 +35,7 @@ import { cn, formatBytes } from "@/lib/utils"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Badge } from "@/components/ui/badge"
-import {
-  Dialog,
-  DialogContent,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog"
+import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -276,11 +271,7 @@ export const MailBodyComposer = React.memo(function MailBodyComposer({
       setEmpty(!next.html)
     },
     onTransaction({ editor: current, transaction }) {
-      if (
-        !transaction.docChanged &&
-        !transaction.selectionSet &&
-        !transaction.storedMarksSet
-      ) {
+      if (!transaction.docChanged && !transaction.selectionSet && !transaction.storedMarksSet) {
         return
       }
 
@@ -434,7 +425,12 @@ export const MailBodyComposer = React.memo(function MailBodyComposer({
   }
 
   if (!editor) {
-    return <div className="min-h-[330px] flex-auto shrink-0 bg-background sm:min-h-[420px]" aria-busy="true" />
+    return (
+      <div
+        className="min-h-[330px] flex-auto shrink-0 bg-background sm:min-h-[420px]"
+        aria-busy="true"
+      />
+    )
   }
 
   return (
@@ -575,7 +571,12 @@ export const MailBodyComposer = React.memo(function MailBodyComposer({
       </div>
       {formatOpen && (
         <React.Suspense
-          fallback={<div className="min-h-12 shrink-0 border-b border-border/70 bg-muted/30" aria-busy="true" />}
+          fallback={
+            <div
+              className="min-h-12 shrink-0 border-b border-border/70 bg-muted/30"
+              aria-busy="true"
+            />
+          }
         >
           <FormatToolbar editor={editor} />
         </React.Suspense>

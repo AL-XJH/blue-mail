@@ -1,6 +1,10 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { externalFolderClearPayload, FolderBatchError, runFolderBatches } from "./mail-folder-batches"
+import {
+  externalFolderClearPayload,
+  FolderBatchError,
+  runFolderBatches,
+} from "./mail-folder-batches"
 
 test("clearing an external mirror targets only the account's own local mailbox", () => {
   const account = { id: "external", storageMode: "local" as const, mailboxId: "work" }
@@ -8,7 +12,11 @@ test("clearing an external mirror targets only the account's own local mailbox",
   const folder = "[Gmail]/Trash"
   const payload = externalFolderClearPayload(account, owned, folder)
   account.mailboxId = "personal"
-  assert.deepEqual(payload, { mailboxId: "work", externalAccountId: "external", remoteFolder: folder })
+  assert.deepEqual(payload, {
+    mailboxId: "work",
+    externalAccountId: "external",
+    remoteFolder: folder,
+  })
   assert.equal(externalFolderClearPayload(account, [owned[1]], folder), null)
   assert.equal(externalFolderClearPayload(account, owned, " "), null)
   for (const invalid of [
@@ -16,17 +24,22 @@ test("clearing an external mirror targets only the account's own local mailbox",
     { ...account, id: "" },
     { ...account, mailboxId: "" },
     { ...account, storageMode: "remote" as const },
-  ]) assert.equal(externalFolderClearPayload(invalid, owned, folder), null)
+  ])
+    assert.equal(externalFolderClearPayload(invalid, owned, folder), null)
 })
 
 test("folder clear reports confirmed deletions on interruption and never retries the failing batch", async () => {
   let calls = 0
   const failure = new Error("timeout")
   await assert.rejects(
-    runFolderBatches("clear", async () => {
-      if (++calls === 2) throw failure
-      return { ok: true, cleared: 200, remaining: 99 }
-    }, 200),
+    runFolderBatches(
+      "clear",
+      async () => {
+        if (++calls === 2) throw failure
+        return { ok: true, cleared: 200, remaining: 99 }
+      },
+      200
+    ),
     (error) =>
       error instanceof FolderBatchError && error.completed === 200 && error.cause === failure
   )
@@ -44,7 +57,11 @@ test("read-all accumulates progress until complete, stalled or capped", async ()
   })
   let calls = 0
   assert.deepEqual(
-    await runFolderBatches("read", async () => ({ updated: ++calls === 1 ? 2 : 0, remaining: 3 }), 100),
+    await runFolderBatches(
+      "read",
+      async () => ({ updated: ++calls === 1 ? 2 : 0, remaining: 3 }),
+      100
+    ),
     { count: 2, remaining: 3 }
   )
   assert.equal(calls, 2)
@@ -68,10 +85,14 @@ test("clear stops on an unconfirmed batch even if the response requests another 
   ]) {
     let calls = 0
     await assert.rejects(
-      runFolderBatches("clear", async () => {
-        if (++calls === 1) return { ok: true, cleared: 200, remaining: 2 }
-        return response
-      }, 5),
+      runFolderBatches(
+        "clear",
+        async () => {
+          if (++calls === 1) return { ok: true, cleared: 200, remaining: 2 }
+          return response
+        },
+        5
+      ),
       (error) => error instanceof FolderBatchError && error.completed === 200
     )
     assert.equal(calls, 2)

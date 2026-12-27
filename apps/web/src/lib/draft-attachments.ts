@@ -60,12 +60,22 @@ export async function prepareDraftSave<T>(
   prepare: () => Promise<T>
 ): Promise<T | undefined> {
   const before = getContext()
-  if (!before.open || !before.canManageDrafts || before.senderId !== senderId || before.session !== session) {
+  if (
+    !before.open ||
+    !before.canManageDrafts ||
+    before.senderId !== senderId ||
+    before.session !== session
+  ) {
     return undefined
   }
   const prepared = await prepare()
   const after = getContext()
-  if (!after.open || !after.canManageDrafts || after.senderId !== senderId || after.session !== session) {
+  if (
+    !after.open ||
+    !after.canManageDrafts ||
+    after.senderId !== senderId ||
+    after.session !== session
+  ) {
     return undefined
   }
   return prepared

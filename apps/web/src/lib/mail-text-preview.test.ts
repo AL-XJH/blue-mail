@@ -1,6 +1,10 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { decodeTextAttachment, isPlainTextAttachment, textPreviewMatches } from "./mail-text-preview.js"
+import {
+  decodeTextAttachment,
+  isPlainTextAttachment,
+  textPreviewMatches,
+} from "./mail-text-preview.js"
 
 test("plain text fallback respects explicit MIME types", () => {
   assert.equal(isPlainTextAttachment("notes", "TEXT/PLAIN; charset=utf-8"), true)

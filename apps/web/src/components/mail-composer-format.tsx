@@ -98,9 +98,7 @@ export default function FormatToolbar({ editor }: { editor: Editor | null }) {
               className={composerMenuItemClass}
               onSelect={() => applyFont(font)}
             >
-              <Check
-                className={cn("h-4 w-4", activeFont === font ? "opacity-100" : "opacity-0")}
-              />
+              <Check className={cn("h-4 w-4", activeFont === font ? "opacity-100" : "opacity-0")} />
               <span style={{ fontFamily: font }}>{font}</span>
             </DropdownMenuItem>
           ))}
@@ -212,10 +210,7 @@ export default function FormatToolbar({ editor }: { editor: Editor | null }) {
                     : "opacity-0"
                 )}
               />
-              <span
-                className="h-3 w-3 rounded-full border"
-                style={{ backgroundColor: color }}
-              />
+              <span className="h-3 w-3 rounded-full border" style={{ backgroundColor: color }} />
               {uiText(label)}
             </DropdownMenuItem>
           ))}
@@ -260,10 +255,7 @@ export default function FormatToolbar({ editor }: { editor: Editor | null }) {
                     : "opacity-0"
                 )}
               />
-              <span
-                className="h-3 w-3 rounded-full border"
-                style={{ backgroundColor: color }}
-              />
+              <span className="h-3 w-3 rounded-full border" style={{ backgroundColor: color }} />
               {uiText(label)}
             </DropdownMenuItem>
           ))}

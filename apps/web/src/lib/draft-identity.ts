@@ -48,7 +48,9 @@ export type SavedDraft = Pick<
 
 // 只改正文时，服务端保留原附件 ID。即使文件名和大小相同，整组替换也会生成新 ID。
 // 明细缺失时没有可信基线，仍由写信窗口的缺件保护处理。
-export function draftAttachmentIds(draft: Pick<SavedDraft, "id" | "attachments" | "hasAttachments">) {
+export function draftAttachmentIds(
+  draft: Pick<SavedDraft, "id" | "attachments" | "hasAttachments">
+) {
   const files = draft.attachments ?? []
   if (!Array.isArray(files) || (draft.hasAttachments && !files.length)) return null
   const ids = new Set<string>()
@@ -58,7 +60,8 @@ export function draftAttachmentIds(draft: Pick<SavedDraft, "id" | "attachments" 
       typeof item.id !== "string" ||
       !isMailRouteId(item.id) ||
       ids.has(item.id)
-    ) return null
+    )
+      return null
     ids.add(item.id)
   }
   return [...ids].sort()

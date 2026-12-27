@@ -89,10 +89,7 @@ export function toggleMailSelection(
 type BulkReceipt = { ok: boolean; updated: number; failed: string[]; missing: string[] }
 
 // 批量接口可能部分成功。只有失败、缺失及成功数量恰好覆盖提交集合时才能结算选择。
-export function matchesBulkReceipt(
-  ids: readonly string[],
-  result: BulkReceipt | undefined
-) {
+export function matchesBulkReceipt(ids: readonly string[], result: BulkReceipt | undefined) {
   if (!result || !Array.isArray(result.failed) || !Array.isArray(result.missing)) return false
   const pending = new Set(ids)
   for (const id of [...result.failed, ...result.missing]) {
@@ -113,11 +110,14 @@ export async function submitMailDeletion(
   ] as const
   // 一组超时也要等另一组结束再刷新。分别校验，不能用另一组的 ID 抵消缺失项。
   const results = await Promise.allSettled(
-    parts.filter(({ ids }) => ids.length).map(async ({ ids, action }) => {
-      const result = await request(ids, action)
-      if (!matchesBulkReceipt(ids, result)) throw new Error("无法确认批量操作结果，请刷新列表后核对。")
-      return result
-    })
+    parts
+      .filter(({ ids }) => ids.length)
+      .map(async ({ ids, action }) => {
+        const result = await request(ids, action)
+        if (!matchesBulkReceipt(ids, result))
+          throw new Error("无法确认批量操作结果，请刷新列表后核对。")
+        return result
+      })
   )
   const receipts = results.map((result) => {
     if (result.status === "rejected") throw result.reason
@@ -128,7 +128,10 @@ export async function submitMailDeletion(
     updated: receipts.reduce((sum, item) => sum + item.updated, 0),
     failed: receipts.flatMap((item) => item.failed),
     missing: receipts.flatMap((item) => item.missing),
-    error: receipts.map((item) => item.error).filter(Boolean).join("；"),
+    error: receipts
+      .map((item) => item.error)
+      .filter(Boolean)
+      .join("；"),
   }
 }
 
@@ -191,7 +194,8 @@ export function currentMailMenuRow<T extends MenuRow>(
     row.mailboxId === original.mailboxId &&
     row.externalAccountId === original.externalAccountId &&
     row.folder === original.folder
-  ) return row
+  )
+    return row
 }
 
 // “下一封未读”只在本页循环。自动已读移除当前行后，先沿打开时的顺序继续，

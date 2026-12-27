@@ -52,7 +52,11 @@ export function reviewRecipients(fields: RecipientInputs) {
 
 export type ReviewedRecipient = ReturnType<typeof reviewRecipients>[number]
 
-export function filterReviewedRecipients(items: ReviewedRecipient[], query: string, duplicatesOnly: boolean) {
+export function filterReviewedRecipients(
+  items: ReviewedRecipient[],
+  query: string,
+  duplicatesOnly: boolean
+) {
   const terms = mailboxAddressKey(query).split(/\s+/).filter(Boolean)
   if (!terms.length && !duplicatesOnly) return items
   // 重复标记只在第二次及以后出现。按完整列表判定，首次出现的地址也要能核对。
@@ -74,8 +78,9 @@ export function filterReviewedRecipients(items: ReviewedRecipient[], query: stri
 export function removeReviewedRecipient(fields: RecipientInputs, selected: ReviewedRecipient) {
   const { name, start, end } = selected.range
   const entries = Array.from(recipientRanges({ to: "", cc: "", bcc: "", [name]: fields[name] }))
-  const index = entries.findIndex(({ address, range }) =>
-    range.start === start && range.end === end && address === selected.address
+  const index = entries.findIndex(
+    ({ address, range }) =>
+      range.start === start && range.end === end && address === selected.address
   )
   if (index < 0) return null
   const previous = entries[index - 1]
@@ -110,7 +115,8 @@ export function moveReviewedRecipient(
       range.name === selected.range.name &&
       range.start === selected.range.start &&
       range.end === selected.range.end
-    ) found = true
+    )
+      found = true
   }
   if (!found) return null
   kept[target].push(selected.address)
@@ -342,7 +348,8 @@ function contactIndex(contacts: Contact[]) {
       (contact.name != null && typeof contact.name !== "string") ||
       contact.email.includes("<") ||
       !isPlausibleRecipient(contact.email)
-    ) return
+    )
+      return
     const email = mailboxAddressKey(contact.email)
     const name = mailboxAddressKey(contact.name || "")
     const group = byEmail.get(email)

@@ -55,7 +55,9 @@ test("duplicate part IDs cannot label the same download as two different files",
   const foreign = { ...valid, messageId: "elsewhere", filename: "d.png" }
   const source = { ...message, attachments: [photo, valid, second, foreign] }
   assert.deepEqual(filterMailAttachments(source, source.attachments, "b.png"), {
-    matches: [], total: 1, invalidCount: 3,
+    matches: [],
+    total: 1,
+    invalidCount: 3,
   })
   assert.deepEqual({ ...inlineImageSources(source) }, { valid: "/api/mail/attachments/c?inline=1" })
   const requests: string[] = []
@@ -65,14 +67,19 @@ test("duplicate part IDs cannot label the same download as two different files",
   })
   assert.deepEqual(requests, ["/api/mail/attachments/c"])
   assert.deepEqual(result.missing, ["a.png", "b.png", "d.png"])
-  assert.deepEqual(result.files.map((file) => file.name), ["c.png"])
+  assert.deepEqual(
+    result.files.map((file) => file.name),
+    ["c.png"]
+  )
 })
 
 test("invalid display sizes and blank filenames do not break valid reader rows", () => {
   for (const change of [{ sizeBytes: -1 }, { sizeBytes: {} }, { filename: "  " }]) {
     const bad = { ...attachment, id: "bad", ...change } as typeof attachment
     assert.deepEqual(filterMailAttachments(message, [bad, attachment], ""), {
-      matches: [attachment], total: 1, invalidCount: 1,
+      matches: [attachment],
+      total: 1,
+      invalidCount: 1,
     })
   }
 })
@@ -119,7 +126,10 @@ test("drafts and forwards report broken entries in order and download only usabl
   const loaded = await attachmentFilesFromMessage(source, true, request)
   assert.deepEqual(requests, ["/api/mail/attachments/a", "/api/mail/attachments/d"])
   assert.deepEqual(loaded.missing, ["未命名附件", "bad.txt", "未命名附件"])
-  assert.deepEqual(loaded.files.map((file) => file.name), ["a.txt", "d.txt"])
+  assert.deepEqual(
+    loaded.files.map((file) => file.name),
+    ["a.txt", "d.txt"]
+  )
   assert.equal(loaded.files[1].type, "text/plain")
   assert.equal(await loaded.files[1].text(), "abc")
 })
@@ -127,7 +137,10 @@ test("drafts and forwards report broken entries in order and download only usabl
 test("an unreadable attachment list keeps the draft protection even without the summary flag", async () => {
   const attachments = {} as unknown as typeof message.attachments
   for (const allowed of [true, false]) {
-    const result = await attachmentFilesFromMessage({ id: "m", hasAttachments: false, attachments }, allowed)
+    const result = await attachmentFilesFromMessage(
+      { id: "m", hasAttachments: false, attachments },
+      allowed
+    )
     assert.deepEqual(result, { files: [], missing: [], detailUnavailable: true })
   }
 })
@@ -441,7 +454,11 @@ test("preview timeout covers the stream and restarts when data arrives", async (
   let stream!: ReadableStreamDefaultController<Uint8Array>
   let aborted = false
   const pending = loadAttachmentBlob("/test", 10, 3, undefined, async (_, init) => {
-    const body = new ReadableStream<Uint8Array>({ start(controller) { stream = controller } })
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        stream = controller
+      },
+    })
     init?.signal?.addEventListener("abort", () => {
       aborted = true
       stream.error(init.signal?.reason)

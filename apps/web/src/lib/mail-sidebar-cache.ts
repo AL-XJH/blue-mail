@@ -32,7 +32,8 @@ export function confirmMailLabel(
     (expectedId !== undefined && label.id !== expectedId) ||
     typeof label.name !== "string" ||
     !label.name.trim()
-  ) throw new Error("无法确认标签操作结果，请刷新后核对。")
+  )
+    throw new Error("无法确认标签操作结果，请刷新后核对。")
   const key = ["labels", mailboxId] as const
   void client.cancelQueries({ queryKey: key, exact: true })
   patchMailSidebar<MailLabel>(client, key, (items) => {
@@ -83,7 +84,8 @@ export function confirmMailFolder(
     (expectedId !== undefined && folder.id !== expectedId) ||
     typeof folder.name !== "string" ||
     !folder.name.trim()
-  ) throw new Error("无法确认文件夹操作结果，请刷新后核对。")
+  )
+    throw new Error("无法确认文件夹操作结果，请刷新后核对。")
   const key = ["folders", mailboxId] as const
   void client.cancelQueries({ queryKey: key, exact: true })
   patchMailSidebar<MailFolder>(client, key, (items) => {
@@ -107,5 +109,6 @@ export function requireExternalOrderReceipt(
     !Array.isArray(ids) ||
     ids.length !== requested.length ||
     requested.some((id, i) => ids[i] !== id)
-  ) throw new Error("无法确认外部邮箱排序，请刷新后核对。")
+  )
+    throw new Error("无法确认外部邮箱排序，请刷新后核对。")
 }

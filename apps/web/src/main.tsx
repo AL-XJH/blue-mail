@@ -1,12 +1,7 @@
 import React from "react"
 import ReactDOM from "react-dom/client"
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
-import {
-  Navigate,
-  RouterProvider,
-  createBrowserRouter,
-  useLocation,
-} from "react-router-dom"
+import { Navigate, RouterProvider, createBrowserRouter, useLocation } from "react-router-dom"
 import { getInitialLanguage, translateUiText } from "@/lib/language"
 import { persistQueryCache, restoreQueryCache } from "@/lib/query-cache"
 import { ApiError } from "@/lib/ui-errors"

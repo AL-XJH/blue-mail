@@ -94,7 +94,10 @@ test("relative presets keep the second repeated hour and never round earlier tha
       assert.equal(feedback.message, "周日（UTC-05:00），约 2 小时 1 分钟后发送。")
     }
     assert.equal(result.date.getTime(), instant)
-    assert.deepEqual(validateScheduledLocalTime(value, instant, instant), { ok: false, reason: "past" })
+    assert.deepEqual(validateScheduledLocalTime(value, instant, instant), {
+      ok: false,
+      reason: "past",
+    })
     assert.equal(validateScheduledLocalTime("2026-11-01T03:00", now, instant).ok, false)
   }
 })
@@ -216,16 +219,22 @@ test("revoked scheduling access rolls back only submitted rows without an ambigu
   await assert.rejects(
     submitScheduledBatch(
       makeBatch("batch"),
-      guardComposeDelivery(() => state, true, async (payload: ScheduleSendPayload) => {
-        posted.push(payload.to[0])
-        state.canSchedule = false
-        return scheduled(payload)
-      }),
+      guardComposeDelivery(
+        () => state,
+        true,
+        async (payload: ScheduleSendPayload) => {
+          posted.push(payload.to[0])
+          state.canSchedule = false
+          return scheduled(payload)
+        }
+      ),
       async (id) => {
         canceled.push(id)
         return { ok: true }
       },
-      () => { renewed = true }
+      () => {
+        renewed = true
+      }
     ),
     ComposeDeliveryInterrupted
   )

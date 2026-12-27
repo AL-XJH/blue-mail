@@ -129,8 +129,14 @@ test("an uncertain schedule prevents autosave, overwrite and sent-draft cleanup 
   assert.equal(original.confirm(draft, "box", "d"), false)
   let calls = 0
   const cleaned = await cleanupSentDraft("d", "box", original.confirmedVersion, {
-    message: async () => { calls++; return draft },
-    deleteDraft: async () => { calls++; return { ok: true } },
+    message: async () => {
+      calls++
+      return draft
+    },
+    deleteDraft: async () => {
+      calls++
+      return { ok: true }
+    },
   })
   assert.equal(cleaned, false)
   assert.equal(calls, 0)
@@ -143,17 +149,23 @@ test("an uncertain schedule prevents autosave, overwrite and sent-draft cleanup 
 test("another editor saving during the schedule lookup prevents draft deletion", async () => {
   let version = 2
   let deleted = false
-  const task = cleanupSentDraft("d", "box", 2, {
-    message: async () => ({ ...draft, imapModseq: version }),
-    deleteDraft: async () => {
-      deleted = true
-      return { ok: true }
+  const task = cleanupSentDraft(
+    "d",
+    "box",
+    2,
+    {
+      message: async () => ({ ...draft, imapModseq: version }),
+      deleteDraft: async () => {
+        deleted = true
+        return { ok: true }
+      },
     },
-  }, async () => {
-    await Promise.resolve()
-    version++
-    return { items: [] }
-  })
+    async () => {
+      await Promise.resolve()
+      version++
+      return { items: [] }
+    }
+  )
   assert.equal(await task, false)
   assert.equal(deleted, false)
 })
@@ -164,7 +176,9 @@ for (const revokedDuring of ["schedules", "version"]) {
     let reads = 0
     let deletes = 0
     const cleaned = await cleanupSentDraft(
-      "d", "box", 2,
+      "d",
+      "box",
+      2,
       {
         message: async () => {
           reads++
