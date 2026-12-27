@@ -43,6 +43,13 @@ func (a *App) ensureMessageSearchFTS(ctx context.Context) error {
  ON messages(mailbox_id,folder_id,received_at DESC,id DESC) WHERE reply_to<>''`); err != nil {
 		return fmt.Errorf("create Reply-To filter index: %w", err)
 	}
+	// cc: 和 bcc: 的非空条件各自匹配 OR 的一支，共用一个按文件夹排序的
+	// 部分索引。地址仍由原查询匹配，不在索引中复制收件人列表。
+	if _, err := a.db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_messages_with_copy_recipients
+ ON messages(mailbox_id,folder_id,received_at DESC,id DESC)
+ WHERE cc_addrs NOT IN ('[]','null') OR bcc_addrs NOT IN ('[]','null')`); err != nil {
+		return fmt.Errorf("create Cc/Bcc filter index: %w", err)
+	}
 	// Message-ID 引用查找需忽略大小写与尖括号，普通 message_id 索引无法匹配。
 	// 在 SQLite 搜索索引初始化时单独建立，FTS5 不可用回滚时也能保留。
 	if _, err := a.db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_messages_thread_reference

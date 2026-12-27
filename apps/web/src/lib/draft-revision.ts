@@ -94,16 +94,15 @@ export class DraftRevision {
       if (payload.attachments) this.attachmentIds = draftAttachmentIds(saved)
       return saved
     } catch (error) {
-      if (error instanceof ApiError && !this.requiresCopy) {
-        // 请求层把成功但非 JSON 的回执包装成状态 0。创建可能已经落库，
-        // 与 204 一样没有可用于版本校验的 ID，不能再用原令牌盲写。
-        if (!draftId && (error.status === 0 || error.status === 409)) this.version = "unverified"
-        else if (error.status === 409) this.markConflict()
-      }
-      if (!(
-        error instanceof ApiError && [400, 401, 403, 404, 409, 413, 422, 429].includes(error.status)
-      )) {
-        this.uncertain = true
+      const status = error instanceof ApiError ? error.status : undefined
+      const rejected = status !== undefined && [400, 401, 403, 404, 409, 413, 422, 429].includes(status)
+      if (!rejected) this.uncertain = true
+      if (!this.requiresCopy) {
+        // 超时、断网或落库后回读失败都可能留下已绑定令牌的草稿。创建接口复用
+        // 令牌会无条件更新它，只有已知 ID 的更新才能带原版本安全重试。
+        if (!draftId && (status === 0 || status === 409 || (!rejected && payload.clientToken))) {
+          this.version = "unverified"
+        } else if (status === 409) this.markConflict()
       }
       throw error
     }

@@ -446,3 +446,118 @@ func BenchmarkStatsIndexAB(b *testing.B) {
 	}
 	phase("3_no_index_again")
 }
+
+// 对照纯本地邮箱与一半邮件各有两条外部映射的邮箱，分别测量三个独立入口。
+func BenchmarkMailboxAggregates(b *testing.B) {
+	for _, source := range []string{"local", "mixed"} {
+		b.Run(source, func(b *testing.B) {
+			var a *App
+			var ctx context.Context
+			var mb string
+			if source == "mixed" {
+				a, ctx, mb, _ = seedAttachmentTotals(b, 8000, 101)
+			} else {
+				a, ctx, mb = benchSeed(b, 8000)
+			}
+			queries := countMailQueries(b, a)
+			for _, view := range []string{"totals", "breakdown", "sidebar"} {
+				b.Run(view, func(b *testing.B) {
+					queries.Store(0)
+					for b.Loop() {
+						var err error
+						switch view {
+						case "totals":
+							_, err = a.loadMailboxTotals(ctx, mb)
+						case "breakdown":
+							_, err = a.loadFolderBreakdown(ctx, mb)
+						case "sidebar":
+							_, err = a.loadMailFolderCounts(ctx, mb, "", false)
+						}
+						if err != nil {
+							b.Fatal(err)
+						}
+					}
+					b.ReportMetric(float64(queries.Load())/float64(b.N), "queries/op")
+				})
+			}
+		})
+	}
+}
+
+func TestMailboxTotalsMixedSources(t *testing.T) {
+	a, ctx, mb, _ := seedAttachmentTotals(t, 12, 1)
+	if _, err := a.db.ExecContext(ctx, "DELETE FROM messages WHERE id NOT LIKE 'bench-msg-%'"); err != nil {
+		t.Fatal(err)
+	}
+	// 0、11 有星标，0 是导入件。1 属于另一邮箱。本地剩 3、5、7、9、11。
+	queries := countMailQueries(t, a)
+	check := func(id string, want mailboxTotals) {
+		t.Helper()
+		queries.Store(0)
+		got, err := a.loadMailboxTotals(ctx, id)
+		if err != nil || got != want || queries.Load() != 1 {
+			t.Fatalf("mailbox=%s got=%+v want=%+v queries=%d err=%v", id, got, want, queries.Load(), err)
+		}
+	}
+	check(mb, mailboxTotals{TotalMessages: 5, UnreadMessages: 3, StarredMessages: 2, StorageBytes: 5 * 2048})
+	check("other-mb", mailboxTotals{TotalMessages: 1, UnreadMessages: 1, StorageBytes: 2048})
+	check("missing", mailboxTotals{})
+	if _, err := a.db.ExecContext(ctx, "DELETE FROM messages WHERE mailbox_id=? AND CAST(substr(id,11) AS INTEGER)%2=1", mb); err != nil {
+		t.Fatal(err)
+	}
+	check(mb, mailboxTotals{StarredMessages: 1})
+}
+
+func TestMailboxStatsFolderSources(t *testing.T) {
+	a, ctx, mb, _ := seedAttachmentTotals(t, 12, 1)
+	// 本地和重复映射各占一个目录。单独保留空目录，核对两处 UI 数字一致。
+	for _, name := range []string{"Local", "Imported", "Empty"} {
+		id, err := a.ensureFolder(ctx, mb, name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if name == "Empty" {
+			continue
+		}
+		if _, err := a.db.ExecContext(ctx, "UPDATE messages SET folder_id=? WHERE mailbox_id=? AND id LIKE 'bench-msg-%' AND CAST(substr(id,11) AS INTEGER)%2=?", id, mb, name == "Local"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	queries := countMailQueries(t, a)
+	folders, err := a.loadMailFolderCounts(ctx, mb, "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	breakdown, err := a.loadFolderBreakdown(ctx, mb)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if queries.Load() != 2 {
+		t.Fatalf("got %d queries, want 2", queries.Load())
+	}
+	for _, tc := range []struct {
+		name          string
+		total, unread int
+	}{{"Local", 5, 3}, {"Imported", 0, 0}, {"Empty", 0, 0}} {
+		var sidebar, stats int
+		for _, f := range folders {
+			if f.Name == tc.name {
+				sidebar++
+				if f.TotalCount != tc.total || f.UnreadCount != tc.unread {
+					t.Errorf("sidebar: %+v", f)
+				}
+			}
+		}
+		for _, f := range breakdown {
+			if f.Folder == tc.name {
+				stats++
+				if f.Count != int64(tc.total) || f.Unread != int64(tc.unread) || f.Bytes != int64(tc.total*2048) {
+					t.Errorf("breakdown: %+v", f)
+				}
+			}
+		}
+		if sidebar != 1 || stats != 1 {
+			t.Errorf("folder %s appears %d/%d times", tc.name, sidebar, stats)
+		}
+	}
+}

@@ -1196,7 +1196,9 @@ func seedSparseFolderFilters(tb testing.TB, n int) (*App, string, string) {
 		tb.Fatal(err)
 	}
 	if _, err := a.db.Exec(`UPDATE messages SET folder_id=?,has_attachments=(rowid%100=0),is_read=(rowid%100<>1),
- reply_to=CASE WHEN rowid%100=2 THEN 'Sales <team@example.test>' ELSE '' END WHERE id LIKE 'bench-msg-%'`, inbox); err != nil {
+ reply_to=CASE WHEN rowid%100=2 THEN 'Sales <team@example.test>' ELSE '' END,
+ cc_addrs=CASE WHEN rowid%100=3 THEN '["team@example.test"]' ELSE '[]' END,
+ bcc_addrs=CASE WHEN rowid%100=4 THEN '["team@example.test"]' ELSE 'null' END WHERE id LIKE 'bench-msg-%'`, inbox); err != nil {
 		tb.Fatal(err)
 	}
 	if _, err := a.db.Exec("ANALYZE"); err != nil {
@@ -1217,6 +1219,14 @@ func TestMessageSearchReplyToFolderIndex(t *testing.T) {
 	for _, filter := range []string{"has:reply-to", "reply-to:team"} {
 		t.Run(filter, func(t *testing.T) {
 			checkFolderSearchIndex(t, filter, "idx_messages_with_reply_to")
+		})
+	}
+}
+
+func TestMessageSearchCopyRecipientFolderIndex(t *testing.T) {
+	for _, filter := range []string{"cc:team", "bcc:team"} {
+		t.Run(filter, func(t *testing.T) {
+			checkFolderSearchIndex(t, filter, "idx_messages_with_copy_recipients")
 		})
 	}
 }
@@ -1261,6 +1271,14 @@ func BenchmarkUnreadFolderSearch(b *testing.B) {
 
 func BenchmarkReplyToFolderSearch(b *testing.B) {
 	benchmarkSparseFolderFilter(b, "replyTo=team", "idx_messages_with_reply_to")
+}
+
+func BenchmarkCopyRecipientFolderSearch(b *testing.B) {
+	for _, field := range []string{"cc", "bcc"} {
+		b.Run(field, func(b *testing.B) {
+			benchmarkSparseFolderFilter(b, field+"=team", "idx_messages_with_copy_recipients")
+		})
+	}
 }
 
 func benchmarkSparseFolderFilter(b *testing.B, filter, index string) {

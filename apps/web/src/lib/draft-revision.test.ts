@@ -127,6 +127,41 @@ test("an incomplete create receipt cannot confirm an attachment upload", async (
   assert.equal(revision.canReuseSnapshot, false)
 })
 
+test("lost create responses cannot replay a token against another window's draft", async () => {
+  const input = { ...payload, clientToken: "original" }
+  for (const error of [
+    new TypeError("network error"),
+    new DOMException("timeout", "TimeoutError"),
+    new ApiError(500, "failed to load saved draft"),
+  ]) {
+    const revision = new DraftRevision()
+    let calls = 0
+    const create = async () => {
+      // A retry with this token would update the committed draft without a version check.
+      if (++calls === 1) throw error
+      return receipt
+    }
+    await assert.rejects(revision.save(create, input, ""), error)
+    assert.equal(revision.planSave(), null)
+    assert.equal(revision.canReuseSnapshot, false)
+    await assert.rejects(revision.save(create, input, ""), /另存/)
+    assert.equal(calls, 1)
+
+    const update = new DraftRevision(11)
+    await assert.rejects(update.save(async () => { throw error }, input, "d"), error)
+    assert.deepEqual(update.planSave(), { baseModseq: 11 })
+  }
+})
+
+test("an explicitly rejected creation can reuse its token after correction", async () => {
+  const revision = new DraftRevision()
+  const input = { ...payload, clientToken: "original" }
+  const reject = async () => { throw new ApiError(413, "too large") }
+  await assert.rejects(revision.save(reject, input, ""))
+  assert.equal(revision.requiresCopy, false)
+  assert.equal(await revision.save(async () => receipt, input, ""), receipt)
+})
+
 test("a conflicting create cannot retry an unconditional update under the original token", async () => {
   for (const conflict of [false, true]) {
     const revision = new DraftRevision()

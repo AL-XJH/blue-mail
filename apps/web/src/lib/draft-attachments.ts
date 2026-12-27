@@ -8,6 +8,15 @@ export function draftAttachmentTarget(originalId: string | undefined, submittedI
   return originalId && originalId === submittedId ? originalId : undefined
 }
 
+// 原草稿仍保留服务端附件。转发、另存或重建的副本重新打开后无法还原缺件提示。
+export function isIncompleteDraftCopy(
+  originalId: string | undefined,
+  savedId: string,
+  incompleteOriginals: boolean | undefined
+) {
+  return Boolean(incompleteOriginals && savedId && !draftAttachmentTarget(originalId, savedId))
+}
+
 // 更新草稿时 attachments 整组替换，省略才会保留服务器上的原件。
 // 未能下载全部原件时，不能因为用户另加一个文件就覆盖整组附件。
 export async function prepareDraftAttachments(

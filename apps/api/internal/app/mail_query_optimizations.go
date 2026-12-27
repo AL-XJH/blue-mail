@@ -1,25 +1,6 @@
 package app
 
-import (
-	"context"
-)
-
-// 侧栏与统计面板的热点聚合。
-//
-// 原写法在每一行邮件上跑两次相关子查询（`NOT EXISTS (SELECT 1 FROM
-// external_imap_messages …)`），成本是 O(邮件数) 次索引查找。这里改成先对
-// external_imap_messages 的 local_message_id 去重物化一次、再 LEFT JOIN：
-// 排除外部账号导入件只做一次扫描，聚合本身走 `idx_messages_mailbox_folder_received_id`
-// / `idx_messages_folder_read`。
-//
-// 去重（DISTINCT）是必须的：local_message_id 上只是普通索引，同一封本地邮件
-// 理论上可能被多条外部映射引用，直接 JOIN 会把计数放大。
-// 派生表必须先经 messages 收窄到当前邮箱，否则每次统计都会物化全表的映射，
-// 成本随所有租户的导入量增长。
-
-const externalLocalMessageJoinByMailbox = ` LEFT JOIN (SELECT DISTINCT em.local_message_id
-	FROM external_imap_messages em JOIN messages mm ON mm.id=em.local_message_id
-	WHERE mm.mailbox_id=? AND em.local_message_id<>'') ex ON ex.local_message_id=m.id`
+import "context"
 
 func (a *App) loadMailFolderCounts(ctx context.Context, mailboxID, shareID string, customScope bool) ([]MailFolder, error) {
 	return a.queryFolderCounts(ctx, `SELECT id,address FROM mailboxes WHERE id=?`, mailboxID, shareID, customScope)
@@ -40,21 +21,14 @@ func (a *App) queryFolderCounts(ctx context.Context, mailboxesSQL, scopeID, shar
 	}
 	rows, err := a.db.QueryContext(ctx, `WITH scoped_mailboxes AS (`+mailboxesSQL+`)
   SELECT f.id,f.name,f.role,
-		COALESCE(mc.unread,0) - COALESCE(ec.unread,0) AS unread,
-		COALESCE(mc.total,0) - COALESCE(ec.total,0) AS total,
+		COALESCE(mc.unread,0) AS unread,COALESCE(mc.total,0) AS total,
 		f.sort_order,f.uid_validity,f.uid_next,f.highest_modseq
 		FROM folders f JOIN scoped_mailboxes mb ON mb.id=f.mailbox_id
-		LEFT JOIN (SELECT mailbox_id,folder_id,
-			COUNT(*) AS total,
-			COALESCE(SUM(CASE WHEN is_read=0 THEN 1 ELSE 0 END),0) AS unread
-			FROM messages WHERE mailbox_id IN (SELECT id FROM scoped_mailboxes) GROUP BY mailbox_id,folder_id) mc ON mc.mailbox_id=f.mailbox_id AND mc.folder_id=f.id
-		LEFT JOIN (SELECT x.mailbox_id,x.folder_id,
-			COUNT(*) AS total,
-			COALESCE(SUM(CASE WHEN x.is_read=0 THEN 1 ELSE 0 END),0) AS unread
-			FROM (SELECT DISTINCT m.id, m.mailbox_id, m.folder_id, m.is_read
-				FROM external_imap_messages em JOIN messages m ON m.id=em.local_message_id
-				WHERE m.mailbox_id IN (SELECT id FROM scoped_mailboxes) AND em.local_message_id<>'') x
-			GROUP BY x.mailbox_id,x.folder_id) ec ON ec.mailbox_id=f.mailbox_id AND ec.folder_id=f.id
+		LEFT JOIN (SELECT m.mailbox_id,m.folder_id,COUNT(*) AS total,
+			SUM(CASE WHEN m.is_read=0 THEN 1 ELSE 0 END) AS unread
+			FROM messages m WHERE m.mailbox_id IN (SELECT id FROM scoped_mailboxes)
+			AND `+localStatsMessage+` GROUP BY m.mailbox_id,m.folder_id
+		) mc ON mc.mailbox_id=f.mailbox_id AND mc.folder_id=f.id
 		WHERE `+where+`
 		ORDER BY mb.address,CASE
 			WHEN lower(f.name)='inbox' THEN 1000
@@ -87,17 +61,20 @@ type mailboxTotals struct {
 	StorageBytes    int64
 }
 
+// 纯本地部署中第一个子查询只需检查一次，避免为每封邮件查空映射表。
+// 混合部署按 local_message_id 查索引，遇到重复的远端目录映射也只检查首条。
+const localStatsMessage = `(NOT EXISTS (SELECT 1 FROM external_imap_messages)
+	OR NOT EXISTS (SELECT 1 FROM external_imap_messages em WHERE em.local_message_id=m.id AND em.local_message_id<>''))`
+
 func (a *App) loadMailboxTotals(ctx context.Context, mailboxID string) (mailboxTotals, error) {
 	var t mailboxTotals
-	// 邮件总数/未读/占用只算本机邮件；星标跨来源算——外部账号的星标视图也有
-	// 这一颗星，侧栏数字和点进去看到的列表必须一致。
-	err := a.db.QueryRowContext(ctx, `SELECT
-		COALESCE(SUM(CASE WHEN ex.local_message_id IS NULL THEN 1 ELSE 0 END),0),
-		COALESCE(SUM(CASE WHEN ex.local_message_id IS NULL AND m.is_read=0 THEN 1 ELSE 0 END),0),
-		COALESCE(SUM(CASE WHEN m.is_starred=1 THEN 1 ELSE 0 END),0),
-		COALESCE(SUM(CASE WHEN ex.local_message_id IS NULL THEN m.size_bytes ELSE 0 END),0)
-		FROM messages m`+externalLocalMessageJoinByMailbox+`
-		WHERE m.mailbox_id=?`, mailboxID, mailboxID).
+	// 星标跨来源统计，可直接走星标索引。其余三项共用一次映射检查。
+	err := a.db.QueryRowContext(ctx, `SELECT COUNT(*),
+		COALESCE(SUM(CASE WHEN m.is_read=0 THEN 1 ELSE 0 END),0),
+		(SELECT COUNT(*) FROM messages s WHERE s.mailbox_id=? AND s.is_starred=1),
+		COALESCE(SUM(m.size_bytes),0)
+		FROM messages m WHERE m.mailbox_id=? AND `+localStatsMessage,
+		mailboxID, mailboxID).
 		Scan(&t.TotalMessages, &t.UnreadMessages, &t.StarredMessages, &t.StorageBytes)
 	return t, err
 }
@@ -113,29 +90,19 @@ func (a *App) loadMailboxAttachmentTotals(ctx context.Context, mailboxID string)
 	return count, bytes, err
 }
 
-// 统计面板的按文件夹明细（单邮箱视图）。同样是「两次分组聚合相减」，避免
-// 在每一封邮件上跑 `NOT EXISTS (external_imap_messages)`。
+// 仅对本地邮件分组。保留 LEFT JOIN，让空文件夹和只有导入件的文件夹都返回零。
 func (a *App) loadFolderBreakdown(ctx context.Context, mailboxID string) ([]MailStatsFolderCount, error) {
 	rows, err := a.db.QueryContext(ctx, `SELECT f.name,f.role,
-		COALESCE(mc.total,0)-COALESCE(ec.total,0) AS total,
-		COALESCE(mc.unread,0)-COALESCE(ec.unread,0) AS unread,
-		COALESCE(mc.bytes,0)-COALESCE(ec.bytes,0) AS bytes
+		COALESCE(mc.total,0),COALESCE(mc.unread,0),COALESCE(mc.bytes,0)
 		FROM folders f
-		LEFT JOIN (SELECT folder_id,COUNT(*) AS total,
-			COALESCE(SUM(CASE WHEN is_read=0 THEN 1 ELSE 0 END),0) AS unread,
-			COALESCE(SUM(size_bytes),0) AS bytes
-			FROM messages WHERE mailbox_id=? GROUP BY folder_id) mc ON mc.folder_id=f.id
-		LEFT JOIN (SELECT x.folder_id, COUNT(*) AS total,
-			COALESCE(SUM(CASE WHEN x.is_read=0 THEN 1 ELSE 0 END),0) AS unread,
-			COALESCE(SUM(x.size_bytes),0) AS bytes
-			FROM (SELECT DISTINCT m.id, m.folder_id, m.is_read, m.size_bytes
-				FROM external_imap_messages em JOIN messages m ON m.id=em.local_message_id
-				WHERE m.mailbox_id=? AND em.local_message_id<>'') x
-			GROUP BY x.folder_id) ec ON ec.folder_id=f.id
+		LEFT JOIN (SELECT m.folder_id,COUNT(*) AS total,
+			SUM(CASE WHEN m.is_read=0 THEN 1 ELSE 0 END) AS unread,
+			SUM(m.size_bytes) AS bytes
+			FROM messages m WHERE m.mailbox_id=? AND `+localStatsMessage+`
+			GROUP BY m.folder_id) mc ON mc.folder_id=f.id
 		WHERE f.mailbox_id=? AND NOT EXISTS (SELECT 1 FROM external_imap_folder_states efs WHERE efs.local_folder_id=f.id)
-		GROUP BY f.id,f.name,f.role
 		ORDER BY CASE f.role WHEN 'inbox' THEN 1 WHEN 'sent' THEN 2 WHEN 'drafts' THEN 3 WHEN 'archive' THEN 4 WHEN 'spam' THEN 5 WHEN 'trash' THEN 6 ELSE 99 END`,
-		mailboxID, mailboxID, mailboxID)
+		mailboxID, mailboxID)
 	if err != nil {
 		return nil, err
 	}

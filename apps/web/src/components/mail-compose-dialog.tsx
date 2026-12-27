@@ -70,6 +70,7 @@ import { checkDraftSchedules, refreshDraftSchedules } from "@/lib/draft-schedule
 import {
   confirmedDraftReplacement,
   draftAttachmentTarget,
+  isIncompleteDraftCopy,
   prepareDraftAttachments,
   prepareDraftSave,
 } from "@/lib/draft-attachments"
@@ -305,6 +306,12 @@ export function ComposeDialog({
   // 打开草稿/回信时编辑器会把 HTML 规范化（例如丢掉空的 <p><br></p>），这不
   // 是用户编辑。只有用户真的改过输入后，payload 差异才应该触发自动保存。
   const userEditedRef = React.useRef(false)
+  // 等待关闭前的保存时仍可编辑。新操作只撤销关闭意图，不中断在途写入和补存。
+  const interactionSeqRef = React.useRef(0)
+  const markEdited = React.useCallback(() => {
+    interactionSeqRef.current += 1
+    userEditedRef.current = true
+  }, [])
   const [showCc, setShowCc] = React.useState(Boolean(draft?.cc))
   const [showBcc, setShowBcc] = React.useState(Boolean(draft?.bcc))
   const recipientFieldToFocusRef = React.useRef<"cc" | "bcc" | null>(null)
@@ -676,7 +683,7 @@ export function ComposeDialog({
       }
       // 预填的回信和转发内容也是可手动保存的。仅新建时解除初始化基线，
       // 已有草稿保持原版本和附件策略，避免仅因编辑器格式化而重写。
-      userEditedRef.current = true
+      markEdited()
       dirtyRef.current = true
       lastSavedPayloadRef.current = null
     } else if (!dirtyRef.current) {
@@ -729,7 +736,11 @@ export function ComposeDialog({
       return
     }
     const closeSeq = ++prepareSeqRef.current
-    const current = () => closeSeq === prepareSeqRef.current && draftSaveAccessRef.current.open
+    const interaction = interactionSeqRef.current
+    const current = () =>
+      closeSeq === prepareSeqRef.current &&
+      interaction === interactionSeqRef.current &&
+      draftSaveAccessRef.current.open
     const result = await settleDraftBeforeClose(
       current,
       () => dirtyRef.current,
@@ -757,8 +768,9 @@ export function ComposeDialog({
     }
     // 副本重新打开时无法从服务端还原缺件提示，关闭前明确提示用户。
     const latest = latestDraftRef.current
-    const incompleteCopy = latest?.incompleteOriginals && draftIdRef.current &&
-      !draftAttachmentTarget(draft?.id, draftIdRef.current)
+    const incompleteCopy = isIncompleteDraftCopy(
+      draft?.id, draftIdRef.current, latest?.incompleteOriginals
+    )
     const invalidRecipients = latest?.recipients.invalid !== undefined
     if (incompleteCopy || invalidRecipients) {
       setSendIntent({
@@ -1061,9 +1073,7 @@ export function ComposeDialog({
       hasContent:
         files.length > 0 ||
         draftPayloadHasContent({ ...composePayload, ...draftRecipients.fields }),
-      incompleteOriginals: Boolean(
-        draft?.id && (missingAttachments.length || attachmentsDetailUnavailable)
-      ),
+      incompleteOriginals: missingAttachments.length > 0 || attachmentsDetailUnavailable,
       files,
     }
     if (!canManageDrafts && maxWaitTimerRef.current !== null) {
@@ -1120,9 +1130,12 @@ export function ComposeDialog({
   React.useEffect(() => {
     if (!open) return
     const handler = (event: BeforeUnloadEvent) => {
+      if (sendStartedRef.current) return
+      const latest = latestDraftRef.current
       if (
-        sendStartedRef.current ||
-        (!dirtyRef.current && latestDraftRef.current?.recipients.invalid === undefined)
+        !dirtyRef.current &&
+        latest?.recipients.invalid === undefined &&
+        !isIncompleteDraftCopy(draft?.id, draftIdRef.current, latest?.incompleteOriginals)
       )
         return
       event.preventDefault()
@@ -1130,7 +1143,7 @@ export function ComposeDialog({
     }
     window.addEventListener("beforeunload", handler)
     return () => window.removeEventListener("beforeunload", handler)
-  }, [open])
+  }, [open, draft?.id])
 
   React.useEffect(
     () => () => {
@@ -1194,9 +1207,6 @@ export function ComposeDialog({
     })
   }
 
-  const markEdited = React.useCallback(() => {
-    userEditedRef.current = true
-  }, [])
   const editRecipients = React.useCallback(() => {
     markEdited()
     setPreviousRecipients(undefined)
@@ -1254,16 +1264,16 @@ export function ComposeDialog({
     }
   }
   const removeQuote = React.useCallback(() => {
-    userEditedRef.current = true
+    markEdited()
     setQuotedHtml("")
     setQuotedText("")
-  }, [])
+  }, [markEdited])
   const removeFile = React.useCallback((index: number) => {
-    userEditedRef.current = true
+    markEdited()
     const next = filesRef.current.filter((_, itemIndex) => itemIndex !== index)
     filesRef.current = next
     setFiles(next)
-  }, [])
+  }, [markEdited])
   const addFiles = React.useCallback(
     (nextFiles: File[]) => {
       if (nextFiles.length === 0) return
@@ -1296,12 +1306,12 @@ export function ComposeDialog({
         })
       }
       if (plan.files.length > currentFiles.length) {
-        userEditedRef.current = true
+        markEdited()
         filesRef.current = plan.files
         setFiles(plan.files)
       }
     },
-    [maxAttachmentBytes, maxAttachmentText]
+    [markEdited, maxAttachmentBytes, maxAttachmentText]
   )
 
   function attachmentsWithinLimit() {
@@ -1654,7 +1664,10 @@ export function ComposeDialog({
                 <Checkbox
                   id="compose-send-separately"
                   checked={sendSeparately}
-                  onCheckedChange={(value) => setSendSeparately(value === true)}
+                  onCheckedChange={(value) => {
+                    interactionSeqRef.current += 1
+                    setSendSeparately(value === true)
+                  }}
                 />
                 <Label
                   htmlFor="compose-send-separately"
@@ -2092,7 +2105,10 @@ export function ComposeDialog({
                 disabled={preparing || !selectedMailbox}
                 onClick={() => {
                   // 定时弹窗会锁住焦点，先让用户就地修正地址。
-                  if (recipientsValid()) setScheduleDialogOpen(true)
+                  if (recipientsValid()) {
+                    interactionSeqRef.current += 1
+                    setScheduleDialogOpen(true)
+                  }
                 }}
               >
                 <Calendar className="h-4 w-4" />
