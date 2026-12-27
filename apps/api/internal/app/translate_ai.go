@@ -252,22 +252,91 @@ func (a *App) aiTranslateChunk(ctx context.Context, endpoint, key, model, system
 		return nil, errors.New("ai translate: empty response")
 	}
 	content := strings.TrimSpace(parsed.Choices[0].Message.Content)
-	content = strings.TrimPrefix(content, "```json")
-	content = strings.TrimPrefix(content, "```")
-	content = strings.TrimSuffix(strings.TrimSpace(content), "```")
-	var translated []string
-	if err := json.Unmarshal([]byte(strings.TrimSpace(content)), &translated); err != nil {
-		return nil, fmt.Errorf("ai translate: response is not a string array (content length %d bytes)", len(content))
+	translated, err := parseTranslateAIArray(content, chunk)
+	if err != nil {
+		return nil, err
 	}
-	if len(translated) != len(chunk) {
-		return nil, fmt.Errorf("ai translate: expected %d segments, got %d", len(chunk), len(translated))
+	return translated, nil
+}
+
+// stripTranslateAICodeFence 去掉模型偶尔包在外面的 ```json ... ``` 围栏。
+func stripTranslateAICodeFence(content string) string {
+	content = strings.TrimSpace(content)
+	if !strings.HasPrefix(content, "```") {
+		return content
 	}
+	if nl := strings.IndexByte(content, '\n'); nl >= 0 {
+		content = content[nl+1:]
+	} else {
+		content = strings.TrimPrefix(content, "```json")
+		content = strings.TrimPrefix(content, "```")
+	}
+	content = strings.TrimSpace(content)
+	if strings.HasSuffix(content, "```") {
+		content = strings.TrimSpace(strings.TrimSuffix(content, "```"))
+	}
+	return content
+}
+
+// parseTranslateAIArray 把 AI 返回的译文集映射回输入分段。
+// 首选严格 JSON 字符串数组；部分翻译模型（如混元 hy-mt3）会忽略
+// "只输出 JSON 数组" 的指令、直接逐行返回纯文本，这里做兼容兜底：
+// 单段直接返回全文；多段按换行拆分且行数必须与分段数一致。
+func parseTranslateAIArray(content string, chunk []string) ([]string, error) {
+	content = stripTranslateAICodeFence(content)
+	want := len(chunk)
+	var arr []string
+	jsonErr := json.Unmarshal([]byte(content), &arr)
+	if jsonErr == nil {
+		if len(arr) != want {
+			return nil, fmt.Errorf("ai translate: expected %d segments, got %d", want, len(arr))
+		}
+		return fillTranslateAIFallbacks(arr, chunk), nil
+	}
+	// 兼容数组前后夹带说明文字：截取第一个 '[' 到最后一个 ']' 再试。
+	if start := strings.IndexByte(content, '['); start >= 0 {
+		if end := strings.LastIndexByte(content, ']'); end > start {
+			var inner []string
+			if err := json.Unmarshal([]byte(content[start:end+1]), &inner); err == nil {
+				if len(inner) != want {
+					return nil, fmt.Errorf("ai translate: expected %d segments, got %d", want, len(inner))
+				}
+				return fillTranslateAIFallbacks(inner, chunk), nil
+			}
+		}
+	}
+	// 纯文本兜底（单段：整段就是译文）。
+	if want == 1 {
+		text := strings.TrimSpace(content)
+		if text == "" {
+			return nil, errors.New("ai translate: empty response")
+		}
+		return []string{text}, nil
+	}
+	// 多段纯文本：模型逐行输出，每行对应一个分段。
+	lines := strings.Split(content, "\n")
+	for i := range lines {
+		lines[i] = strings.TrimRight(lines[i], "\r")
+	}
+	for len(lines) > 0 && strings.TrimSpace(lines[0]) == "" {
+		lines = lines[1:]
+	}
+	for len(lines) > 0 && strings.TrimSpace(lines[len(lines)-1]) == "" {
+		lines = lines[:len(lines)-1]
+	}
+	if len(lines) == want {
+		return fillTranslateAIFallbacks(lines, chunk), nil
+	}
+	return nil, fmt.Errorf("ai translate: response is not a string array (content length %d bytes)", len(content))
+}
+
+func fillTranslateAIFallbacks(translated, chunk []string) []string {
 	for i := range translated {
 		if strings.TrimSpace(translated[i]) == "" {
 			translated[i] = chunk[i]
 		}
 	}
-	return translated, nil
+	return translated
 }
 
 func truncateForError(raw []byte) string {
