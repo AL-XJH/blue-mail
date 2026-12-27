@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"net/http"
@@ -31,6 +32,36 @@ Content-Disposition: inline
 iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==
 --rel-boundary--
 `
+
+func TestInlineImageAttachmentComparisonStaysUnderRoot(t *testing.T) {
+	dir := t.TempDir()
+	a := newTestAppWithConfigValue(Config{DataDir: dir})
+	root := filepath.Join(dir, "attachments")
+	if err := os.Mkdir(root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	want := []byte("image")
+	for _, path := range []string{filepath.Join(root, "actual"), filepath.Join(dir, "outside")} {
+		if err := os.WriteFile(path, want, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink("actual", filepath.Join(root, "inside-link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join("..", "outside"), filepath.Join(root, "outside-link")); err != nil {
+		t.Fatal(err)
+	}
+	if same, err := a.attachmentFileMatchesBytes(filepath.Join(root, "inside-link"), want); err != nil || !same {
+		t.Fatalf("in-root link: match=%v, error=%v", same, err)
+	}
+	if same, err := a.attachmentFileMatchesBytes(filepath.Join(root, "outside-link"), want); err == nil || same {
+		t.Fatalf("escaping link: match=%v, error=%v", same, err)
+	}
+	if same, err := a.attachmentFileMatchesBytes(filepath.Join(root, "actual"), want[:len(want)-1]); err != nil || same {
+		t.Fatalf("matching prefix: match=%v, error=%v", same, err)
+	}
+}
 
 // 内嵌图（Content-ID）在入库消毒时被整条 <img> 删除，阅读器永远是碎图。
 // 读取路径改由附件接口按 cid 映射，所以入库必须保留 cid: 引用。
@@ -366,5 +397,54 @@ func TestInlineImageMigrationDefersWhenMaildirRootUnavailable(t *testing.T) {
 	}
 	if markerRows != 0 {
 		t.Fatalf("marker written while the maildir root was unavailable")
+	}
+}
+
+func BenchmarkInlineAttachmentComparison(b *testing.B) {
+	dir := b.TempDir()
+	a := newTestAppWithConfigValue(Config{DataDir: dir})
+	root := filepath.Join(dir, "attachments")
+	if err := os.Mkdir(root, 0700); err != nil {
+		b.Fatal(err)
+	}
+	path := filepath.Join(root, "large.png")
+	data := bytes.Repeat([]byte{0, 1, 2, 255}, 1<<20)
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		b.Fatal(err)
+	}
+	for _, name := range []string{"equal", "different"} {
+		b.Run(name, func(b *testing.B) {
+			if name == "different" {
+				data[0]++
+				defer func() { data[0]-- }()
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				same, err := a.attachmentFileMatchesBytes(path, data)
+				if err != nil || same != (name == "equal") {
+					b.Fatalf("same=%v err=%v", same, err)
+				}
+			}
+		})
+	}
+}
+
+func TestInlineAttachmentComparisonBoundaries(t *testing.T) {
+	dir := t.TempDir()
+	a := newTestAppWithConfigValue(Config{DataDir: dir})
+	path := filepath.Join(dir, "attachments", "cached")
+	if err := os.Mkdir(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	data := bytes.Repeat([]byte("X"), (64<<10)+1)
+	for _, size := range []int{0, 1, 32 << 10, 64 << 10, len(data)} {
+		if err := os.WriteFile(path, data[:size], 0600); err != nil {
+			t.Fatal(err)
+		}
+		for _, want := range [][]byte{data[:size], data[:max(0, size-1)], data[:min(len(data), size+1)], append(bytes.Clone(data[:max(0, size-1)]), 'Y')} {
+			if same, err := a.attachmentFileMatchesBytes(path, want); err != nil || same != bytes.Equal(data[:size], want) {
+				t.Fatalf("file=%d want=%d same=%v err=%v", size, len(want), same, err)
+			}
+		}
 	}
 }

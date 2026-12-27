@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"errors"
 	"net/http"
@@ -102,6 +103,102 @@ func backupMaintenanceRequestID(actor, nonce string) string {
 	return hex.EncodeToString(digest[:16])
 }
 
+// The preflight DTO deliberately cannot accept administrator credentials.
+type backupMaintenanceSelection struct {
+	SourceJobID    string `json:"sourceJobId"`
+	PlanID         string `json:"planId"`
+	TemplateSHA256 string `json:"templateSHA256"`
+	RequestID      string `json:"requestId"`
+}
+
+func (s backupMaintenanceSelection) valid() bool {
+	return backupJobIDPattern.MatchString(s.SourceJobID) && backupMaintenancePlanPattern.MatchString(s.PlanID) && backupRequestPattern.MatchString(s.RequestID) && maintenanceSourceDigest(s.TemplateSHA256)
+}
+
+type backupMaintenanceIntent struct {
+	client    backupMaintenanceClient
+	plan      maintenancehost.Plan
+	request   maintenancehost.Request
+	sourceRaw string
+	created   time.Time
+}
+
+// Inspect only authenticated metadata and the read-only approved plan list.
+// The host independently verifies staged files and the report during execution.
+func (a *App) prepareBackupMaintenance(ctx context.Context, actor string, s backupMaintenanceSelection) (backupMaintenanceIntent, error) {
+	var empty backupMaintenanceIntent
+	job, raw, err := a.backupReadJob(ctx, s.SourceJobID)
+	if err != nil {
+		return empty, err
+	}
+	if job.Kind != "restore" || !job.resultReady() || job.Restore.Manifest == nil || !maintenanceSourceDigest(job.Restore.ReportSHA256) || !maintenanceSourceDigest(job.Artifact.SHA256) {
+		return empty, errBackupRestoreSource
+	}
+	manifest := job.Restore.Manifest
+	switch manifest.Driver {
+	case "sqlite":
+		if manifest.Scope != "online-data" || manifest.Version != 1 {
+			return empty, errBackupRestoreSource
+		}
+	case "postgres", "mysql":
+		if manifest.Scope != "online-native-data" || manifest.Version != 2 {
+			return empty, errBackupRestoreSource
+		}
+	default:
+		return empty, errBackupRestoreSource
+	}
+	client, err := a.backupMaintenanceClient()
+	if err != nil {
+		return empty, maintenancehost.ErrUnavailable
+	}
+	plans, err := client.Plans(ctx)
+	if err != nil || !validBackupMaintenancePlans(plans) {
+		return empty, maintenancehost.ErrUnavailable
+	}
+	for _, plan := range plans {
+		if plan.ID != s.PlanID {
+			continue
+		}
+		if plan.TemplateSHA256 != s.TemplateSHA256 {
+			return empty, maintenancehost.ErrConflict
+		}
+		if plan.Driver != manifest.Driver {
+			return empty, errBackupRestoreSource
+		}
+		request := maintenancehost.Request{ID: backupMaintenanceRequestID(actor, s.RequestID), PlanID: plan.ID, TemplateSHA256: plan.TemplateSHA256, WebJob: job.ID, ReportSHA256: job.Restore.ReportSHA256, Actor: actor}
+		return backupMaintenanceIntent{client: client, plan: plan, request: request, sourceRaw: raw, created: manifest.Created}, nil
+	}
+	return empty, maintenancehost.ErrNotFound
+}
+
+func (a *App) backupMaintenanceIntentError(w http.ResponseWriter, err error) {
+	switch err {
+	case maintenancehost.ErrUnavailable, maintenancehost.ErrConflict, maintenancehost.ErrNotFound:
+		backupMaintenanceError(w, err)
+	default:
+		a.backupError(w, err)
+	}
+}
+
+func (a *App) handleBackupMaintenancePreflight(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	var selection backupMaintenanceSelection
+	if decodeBackupRequest(r, &selection) != nil || !selection.valid() {
+		a.backupError(w, errBackupInvalid)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+	intent, err := a.prepareBackupMaintenance(ctx, currentUser(r).ID, selection)
+	if err != nil {
+		a.backupMaintenanceIntentError(w, err)
+		return
+	}
+	// Save this deterministic ID before submitting, so a lost response can
+	// be resolved via GET without a second host operation.
+	respondJSON(w, http.StatusOK, map[string]any{"id": intent.request.ID, "sourceJobId": selection.SourceJobID, "archiveCreatedAt": intent.created, "plan": intent.plan, "workspaceVerified": false})
+}
+
 func (a *App) handleCreateBackupMaintenanceRequest(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	var req backupMaintenanceRequest
@@ -109,87 +206,39 @@ func (a *App) handleCreateBackupMaintenanceRequest(w http.ResponseWriter, r *htt
 		a.backupError(w, err)
 		return
 	}
-	digest, digestErr := hex.DecodeString(req.TemplateSHA256)
-	if !req.Confirm || !backupJobIDPattern.MatchString(req.SourceJobID) || !backupMaintenancePlanPattern.MatchString(req.PlanID) || !backupRequestPattern.MatchString(req.RequestID) || digestErr != nil || len(digest) != 32 || req.TemplateSHA256 != strings.ToLower(req.TemplateSHA256) {
+	selection := backupMaintenanceSelection{SourceJobID: req.SourceJobID, PlanID: req.PlanID, TemplateSHA256: req.TemplateSHA256, RequestID: req.RequestID}
+	if !req.Confirm || !selection.valid() {
 		a.backupError(w, errBackupInvalid)
 		return
 	}
 	user := currentUser(r)
-	if retry, err := a.checkLoginRateLimit(r.Context(), user.Email, r.RemoteAddr); err != nil {
-		a.backupError(w, err)
-		return
-	} else if retry > 0 {
-		respondLoginRateLimited(w, retry)
-		return
+	var intent backupMaintenanceIntent
+	var prepErr error
+	prepare := func() {
+		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+		defer cancel()
+		intent, prepErr = a.prepareBackupMaintenance(ctx, user.ID, selection)
 	}
-	if err := a.verifyLinuxDoReauthentication(r.Context(), user.ID, req.Password, req.TwoFactorCode, r.RemoteAddr); err != nil {
-		switch {
-		case errors.Is(err, errReauthRateLimited):
-			respondError(w, http.StatusTooManyRequests, "尝试次数过多，请稍后再试")
-		case errors.Is(err, errLinuxDoInvalidCredentials):
-			respondError(w, http.StatusForbidden, "backup_restore_reauthentication_failed")
-		default:
-			a.log.Warn("failed to verify backup maintenance reauthentication", "error", err)
-			a.backupError(w, err)
+	// No host calls while holding database locks. The authenticated source,
+	// actor and session must still match after the plan lookup completes.
+	check := func(tx *sql.Tx) bool {
+		if prepErr != nil {
+			a.backupMaintenanceIntentError(w, prepErr)
+			return false
 		}
+		if err := a.backupCASCompare(r.Context(), tx, backupJobPrefix+selection.SourceJobID, intent.sourceRaw); err != nil {
+			a.backupError(w, err)
+			return false
+		}
+		return true
+	}
+	if !a.writeWithBackupReauth(w, r, req.Password, req.TwoFactorCode, prepare, check) {
 		return
 	}
 	req.Password, req.TwoFactorCode = "", ""
-	job, _, err := a.backupReadJob(r.Context(), req.SourceJobID)
-	if err != nil {
-		// 读不出来（库/解密故障）不是「源任务不合法」，别折成 409 让人去
-		// 换一个源任务，真正原因在日志里。
-		a.log.Warn("failed to read restore source job", "job", req.SourceJobID, "error", err)
-		a.backupError(w, err)
-		return
-	}
-	if job.Kind != "restore" || job.Status != "succeeded" || job.CancelRequested || job.Restore == nil || !job.Restore.Ready || job.Restore.Manifest == nil {
-		a.backupError(w, errBackupRestoreSource)
-		return
-	}
-	manifest := job.Restore.Manifest
-	if manifest.Driver == "sqlite" && (manifest.Scope != "online-data" || manifest.Version != 1) || manifest.Driver != "sqlite" && (manifest.Scope != "online-native-data" || manifest.Version != 2 || manifest.Driver != "postgres" && manifest.Driver != "mysql") {
-		a.backupError(w, errBackupRestoreSource)
-		return
-	}
-	report, digestErr := hex.DecodeString(job.Restore.ReportSHA256)
-	if digestErr != nil || len(report) != 32 || job.Restore.ReportSHA256 != strings.ToLower(job.Restore.ReportSHA256) {
-		a.backupError(w, errBackupRestoreSource)
-		return
-	}
-	client, err := a.backupMaintenanceClient()
-	if err != nil {
-		backupMaintenanceError(w, err)
-		return
-	}
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
-	plans, err := client.Plans(ctx)
-	if err != nil || !validBackupMaintenancePlans(plans) {
-		backupMaintenanceError(w, maintenancehost.ErrUnavailable)
-		return
-	}
-	var selected *maintenancehost.Plan
-	for _, plan := range plans {
-		if plan.ID == req.PlanID {
-			copy := plan
-			selected = &copy
-			break
-		}
-	}
-	if selected == nil {
-		backupMaintenanceError(w, maintenancehost.ErrNotFound)
-		return
-	}
-	if selected.TemplateSHA256 != req.TemplateSHA256 {
-		backupMaintenanceError(w, maintenancehost.ErrConflict)
-		return
-	}
-	if selected.Driver != job.Restore.Manifest.Driver {
-		a.backupError(w, errBackupRestoreSource)
-		return
-	}
-	request := maintenancehost.Request{ID: backupMaintenanceRequestID(user.ID, req.RequestID), PlanID: req.PlanID, TemplateSHA256: req.TemplateSHA256, WebJob: job.ID, ReportSHA256: job.Restore.ReportSHA256, Actor: user.ID}
+	client, request := intent.client, intent.request
 	status, err := client.Submit(ctx, request)
 	if err != nil {
 		backupMaintenanceError(w, err)

@@ -34,9 +34,21 @@ func backupDriveOAuthFixture(t *testing.T) (*App, string, string) {
 	return a, record.Config.ID, backupRevision(raw)
 }
 
+func testDriveCookie() *http.Cookie { return &http.Cookie{Value: "test-session"} }
+
+func driveCallbackAdmin(t *testing.T, a *App) (string, *http.Cookie) {
+	t.Helper()
+	id := mustAdminUserID(t, a)
+	cookie, err := a.insertSession(httptest.NewRequest("GET", "/", nil), a.db, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return id, cookie
+}
+
 func driveAuthorizationState(t *testing.T, a *App, actor, id, revision string) (string, url.Values) {
 	t.Helper()
-	link, err := a.beginBackupDriveOAuth(t.Context(), actor, id, revision)
+	link, err := a.beginBackupDriveOAuth(t.Context(), actor, backupDriveSessionBinding(testDriveCookie()), id, revision)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -45,7 +57,11 @@ func driveAuthorizationState(t *testing.T, a *App, actor, id, revision string) (
 		t.Fatal(err)
 	}
 	q := u.Query()
-	if u.Scheme != "https" || u.Host != "accounts.google.com" || q.Get("scope") != backupDriveScope || q.Get("access_type") != "offline" || q.Get("code_challenge_method") != "S256" || q.Get("code_challenge") == "" || q.Get("redirect_uri") != "https://mail.example.test/api/admin/backups/drive/oauth/callback" || strings.Contains(link, a.config().BackupDriveClientSecret) {
+	client, err := a.backupDriveClient(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u.Scheme != "https" || u.Host != "accounts.google.com" || q.Get("scope") != backupDriveScope || q.Get("access_type") != "offline" || q.Get("code_challenge_method") != "S256" || q.Get("code_challenge") == "" || q.Get("redirect_uri") != "https://mail.example.test/api/admin/backups/drive/oauth/callback" || strings.Contains(link, client.ClientSecret) {
 		t.Fatal("unsafe OAuth authorization request")
 	}
 	return q.Get("state"), q
@@ -66,14 +82,14 @@ func TestBackupDriveOAuthStateIsBoundEncryptedSingleUseAndPKCE(t *testing.T) {
 	if config.AuthCodeURL("test", oauth2.S256ChallengeOption(stored.Verifier)) == "" || q.Get("code_challenge") != oauth2.S256ChallengeFromVerifier(stored.Verifier) {
 		t.Fatal("PKCE verifier not bound")
 	}
-	if _, _, err := a.consumeBackupDriveOAuth(t.Context(), "actor-other", value); err == nil {
+	if _, _, err := a.consumeBackupDriveOAuth(t.Context(), "actor-other", backupDriveSessionBinding(testDriveCookie()), value); err == nil {
 		t.Fatal("state crossed administrator session")
 	}
 	var successes atomic.Int32
 	var wg sync.WaitGroup
 	for range 2 {
 		wg.Go(func() {
-			if _, _, err := a.consumeBackupDriveOAuth(t.Context(), "actor-one", value); err == nil {
+			if _, _, err := a.consumeBackupDriveOAuth(t.Context(), "actor-one", backupDriveSessionBinding(testDriveCookie()), value); err == nil {
 				successes.Add(1)
 			}
 		})
@@ -82,7 +98,7 @@ func TestBackupDriveOAuthStateIsBoundEncryptedSingleUseAndPKCE(t *testing.T) {
 	if successes.Load() != 1 {
 		t.Fatal("single-use state replay accepted", successes.Load())
 	}
-	if _, _, err := a.consumeBackupDriveOAuth(t.Context(), "actor-one", value); err == nil {
+	if _, _, err := a.consumeBackupDriveOAuth(t.Context(), "actor-one", backupDriveSessionBinding(testDriveCookie()), value); err == nil {
 		t.Fatal("consumed state replayed")
 	}
 	var consumed backupDriveOAuthState
@@ -123,14 +139,14 @@ func TestBackupDriveOAuthRefusesExpiredSupersededAndChangedTargets(t *testing.T)
 			if scenario == "denied" {
 				providerError = "untrusted-provider-error-with-private-data"
 			}
-			if err := a.processBackupDriveCallback(t.Context(), "actor", state, "synthetic-code", providerError, exchange); err == nil || strings.Contains(err.Error(), "private-data") {
+			if err := a.processBackupDriveCallback(t.Context(), "actor", testDriveCookie(), state, "synthetic-code", providerError, exchange); err == nil || strings.Contains(err.Error(), "private-data") {
 				t.Fatal("invalid authorization accepted or provider body exposed")
 			}
 			if exchanges != 0 {
 				t.Fatal("invalid state reached token exchange")
 			}
 			if scenario == "denied" {
-				if _, _, err := a.consumeBackupDriveOAuth(t.Context(), "actor", state); err == nil {
+				if _, _, err := a.consumeBackupDriveOAuth(t.Context(), "actor", backupDriveSessionBinding(testDriveCookie()), state); err == nil {
 					t.Fatal("denial left reusable state")
 				}
 			}
@@ -184,5 +200,110 @@ func TestBackupDriveOAuthConfigRefusesInsecureOrUntrustedCallbacks(t *testing.T)
 		if _, err := a.backupDriveOAuthConfig(); err == nil || strings.Contains(err.Error(), "password") {
 			t.Fatal("unsafe callback configuration accepted")
 		}
+	}
+}
+
+func TestBackupDriveOAuthCallbackRequiresInitiatingSession(t *testing.T) {
+	a, id, revision := backupDriveOAuthFixture(t)
+	first, second := backupLoggedInAdmin(t, a), backupLoggedInAdmin(t, a)
+	var result struct{ AuthorizationURL string }
+	if code := first.do("POST", "/api/admin/backups/destinations/"+id+"/drive/authorize", map[string]string{"revision": revision}, &result); code != http.StatusOK {
+		t.Fatal(code)
+	}
+	link, err := url.Parse(result.AuthorizationURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := link.Query().Get("state")
+	if state == "" {
+		t.Fatal("missing OAuth state")
+	}
+	key := backupDriveStateKey(mustAdminUserID(t, a), id)
+	// Denials also consume state, without contacting the provider.
+	for _, c := range []*testClient{second, first} {
+		req := httptest.NewRequest("GET", "/api/admin/backups/drive/oauth/callback?error=access_denied&state="+url.QueryEscape(state), nil)
+		req.AddCookie(c.cookie)
+		w := httptest.NewRecorder()
+		a.Router().ServeHTTP(w, req)
+		if w.Code != http.StatusSeeOther || w.Header().Get("Location") != "/admin?section=backups&driveOAuth=failed" {
+			t.Fatalf("response %d location %q", w.Code, w.Header().Get("Location"))
+		}
+		var record backupDriveOAuthState
+		if _, err := a.backupRead(t.Context(), key, &record); err != nil {
+			t.Fatal(err)
+		}
+		if record.Used != (c == first) {
+			t.Fatalf("initiating session=%v used=%v", c == first, record.Used)
+		}
+	}
+}
+
+func TestBackupDriveCallbackRechecksAdminAtCommit(t *testing.T) {
+	for _, mode := range []string{"success", "logout", "demotion", "expired-state", "expired-session"} {
+		t.Run(mode, func(t *testing.T) {
+			a, id, revision := backupDriveOAuthFixture(t)
+			stopTestWorkers(a)
+			admin := backupLoggedInAdmin(t, a)
+			actor := mustAdminUserID(t, a)
+			now := a.now().UTC()
+			a.setNow(func() time.Time { return now })
+			link, err := a.beginBackupDriveOAuth(t.Context(), actor, backupDriveSessionBinding(admin.cookie), id, revision)
+			if err != nil {
+				t.Fatal(err)
+			}
+			u, err := url.Parse(link)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var created, deleted atomic.Int32
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch r.Method + " " + r.URL.Path {
+				case "POST /token":
+					json.NewEncoder(w).Encode(map[string]any{"access_token": "access", "refresh_token": "refresh", "token_type": "Bearer", "expires_in": 3600, "scope": backupDriveScope})
+				case "POST /drive/v3/files":
+					created.Add(1)
+					var err error
+					switch mode {
+					case "logout":
+						_, err = a.db.Exec("DELETE FROM sessions WHERE user_id=?", actor)
+					case "demotion":
+						_, err = a.db.Exec("UPDATE users SET role='user' WHERE id=?", actor)
+					case "expired-state":
+						a.setNow(func() time.Time { return now.Add(10 * time.Minute) })
+					case "expired-session":
+						_, err = a.db.Exec("UPDATE sessions SET expires_at=? WHERE user_id=?", messageTimestamp(now), actor)
+					}
+					if err != nil {
+						t.Error(err)
+					}
+					json.NewEncoder(w).Encode(map[string]string{"id": "callback-folder"})
+				case "DELETE /drive/v3/files/callback-folder":
+					deleted.Add(1)
+					w.WriteHeader(http.StatusNoContent)
+				default:
+					t.Errorf("unexpected request %s", r.URL.Path)
+					w.WriteHeader(http.StatusBadRequest)
+				}
+			}))
+			defer server.Close()
+			a.backupDriveOAuthClient = backupDriveTLSClient(t, server)
+			req := httptest.NewRequest("GET", "/api/admin/backups/drive/oauth/callback?code=test&state="+url.QueryEscape(u.Query().Get("state")), nil)
+			req.AddCookie(admin.cookie)
+			w := httptest.NewRecorder()
+			a.Router().ServeHTTP(w, req)
+			want, cleanup := "failed", int32(1)
+			if mode == "success" {
+				want, cleanup = "success", 0
+			}
+			_, raw, err := a.loadBackupDestinationState(t.Context())
+			if err != nil || w.Code != http.StatusSeeOther || w.Header().Get("Location") != "/admin?section=backups&driveOAuth="+want || created.Load() != 1 || deleted.Load() != cleanup || (backupRevision(raw) != revision) != (mode == "success") {
+				t.Fatalf("status=%d result=%s created=%d deleted=%d changed=%t err=%v", w.Code, w.Header().Get("Location"), created.Load(), deleted.Load(), backupRevision(raw) != revision, err)
+			}
+			var state backupDriveOAuthState
+			if _, err := a.backupRead(t.Context(), backupDriveStateKey(actor, id), &state); err != nil || !state.Used || state.Verifier != "" {
+				t.Fatal("callback state not consumed", err)
+			}
+		})
 	}
 }

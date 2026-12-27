@@ -101,9 +101,11 @@ type App struct {
 	telegramAPIBaseURL             string
 	messageSearchFTS               bool
 	reauthInFlightMu               sync.Mutex
-	reauthInFlight                 map[string]*reauthInFlight
+	reauthInFlight                 map[string]int
 	workerID                       string
 	backupWake                     chan struct{}
+	backupRestoreMu                sync.Mutex
+	backupRestoreClosed            bool
 	backupRestoreRequests          chan backupRestoreExecution
 	backupDownloadFile             func(context.Context, storage.Destination, string, string, string, storage.Options, storage.Credentials) (storage.DownloadReceipt, error)
 	backupDiscoverIndexes          func(context.Context, storage.Destination, []byte, storage.Credentials) ([]storage.RecoveryIndexEntry, error)
@@ -301,6 +303,9 @@ func (a *App) Close() error {
 	if a == nil || a.db == nil {
 		return nil
 	}
+	a.backupRestoreMu.Lock()
+	a.backupRestoreClosed = true
+	a.backupRestoreMu.Unlock()
 	if a.workerCancel != nil {
 		a.workerCancel()
 	}
@@ -319,7 +324,7 @@ func (a *App) Close() error {
 	for a.backupRestoreRequests != nil {
 		select {
 		case execution := <-a.backupRestoreRequests:
-			clear(execution.Identity)
+			execution.clearSecrets()
 		default:
 			return a.db.Close()
 		}
@@ -399,6 +404,7 @@ func (a *App) migrate(ctx context.Context) error {
 			created_at TEXT NOT NULL
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_login_challenges_expires ON login_challenges(expires_at)`,
+		loginChallengeUserIndex,
 		`CREATE TABLE IF NOT EXISTS login_rate_limits (
 			scope TEXT NOT NULL CHECK(scope IN ('account','ip')),
 			subject_hash TEXT NOT NULL,
@@ -408,7 +414,10 @@ func (a *App) migrate(ctx context.Context) error {
 			updated_at TEXT NOT NULL,
 			PRIMARY KEY(scope, subject_hash)
 		)`,
-		`CREATE INDEX IF NOT EXISTS idx_login_rate_limits_updated ON login_rate_limits(updated_at)`,
+		// Match the cleanup expression. An index on the raw RFC3339Nano text
+		// cannot support this range scan. Keep the old index until its replacement exists.
+		`CREATE INDEX IF NOT EXISTS idx_login_rate_limits_julian ON login_rate_limits(julianday(updated_at))`,
+		`DROP INDEX IF EXISTS idx_login_rate_limits_updated`,
 		`CREATE TABLE IF NOT EXISTS oauth_identities (
 			provider TEXT NOT NULL,
 			subject TEXT NOT NULL,
@@ -428,6 +437,7 @@ func (a *App) migrate(ctx context.Context) error {
 			created_at TEXT NOT NULL
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_oauth_login_states_expires ON oauth_login_states(expires_at)`,
+		oauthStateUserIndex,
 		`CREATE TABLE IF NOT EXISTS oauth_registration_challenges (
 			token_hash TEXT PRIMARY KEY,
 			provider TEXT NOT NULL,
@@ -449,7 +459,9 @@ func (a *App) migrate(ctx context.Context) error {
 			updated_at TEXT NOT NULL,
 			CHECK(used_count <= max_uses)
 		)`,
-		`CREATE INDEX IF NOT EXISTS idx_registration_invites_created ON registration_invites(created_at)`,
+		"CREATE INDEX IF NOT EXISTS " + inviteCreatorIndex,
+		`CREATE INDEX IF NOT EXISTS idx_registration_invites_created_id ON registration_invites(created_at DESC,id DESC)`,
+		`DROP INDEX IF EXISTS idx_registration_invites_created`,
 		// mailbox_id deliberately has no foreign key: deleting a mailbox must not
 		// erase the creation record, otherwise create-delete-create would reset the
 		// per-day rate limit.
@@ -489,6 +501,7 @@ func (a *App) migrate(ctx context.Context) error {
 			value TEXT NOT NULL,
 			updated_at TEXT NOT NULL
 		)`,
+		"CREATE INDEX IF NOT EXISTS idx_settings_backup_jobs ON system_settings(key) WHERE " + sqliteBackupJobPredicate,
 		`CREATE TABLE IF NOT EXISTS mail_templates (
 			key TEXT PRIMARY KEY,
 			name TEXT NOT NULL,
@@ -523,6 +536,8 @@ func (a *App) migrate(ctx context.Context) error {
 			updated_at TEXT NOT NULL,
 			UNIQUE(domain_id, local_part)
 		)`,
+		"CREATE INDEX IF NOT EXISTS " + mailboxDomainIndex,
+		"CREATE INDEX IF NOT EXISTS " + mailboxUserIndex,
 		`CREATE TABLE IF NOT EXISTS mailbox_shares (
 			id TEXT PRIMARY KEY,
 			mailbox_id TEXT NOT NULL REFERENCES mailboxes(id) ON DELETE CASCADE,
@@ -542,6 +557,7 @@ func (a *App) migrate(ctx context.Context) error {
 			UNIQUE(mailbox_id, shared_with_user_id)
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_mailbox_shares_recipient ON mailbox_shares(shared_with_user_id, expires_at, mailbox_id)`,
+		"CREATE INDEX IF NOT EXISTS " + shareOwnerIndex,
 		`CREATE TABLE IF NOT EXISTS mailbox_share_audit_events (
 			id TEXT PRIMARY KEY,
 			share_id TEXT NOT NULL REFERENCES mailbox_shares(id) ON DELETE CASCADE,
@@ -564,7 +580,10 @@ func (a *App) migrate(ctx context.Context) error {
 			read_at TEXT,
 			created_at TEXT NOT NULL
 		)`,
-		`CREATE INDEX IF NOT EXISTS idx_user_notifications_user ON user_notifications(user_id, created_at DESC)`,
+		// Match the normalized UTC cursor order. The unread subset also serves the badge count.
+		`CREATE INDEX IF NOT EXISTS idx_user_notifications_page ON user_notifications(user_id, ` + notificationSortTime + ` DESC, id DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_user_notifications_unread ON user_notifications(user_id, ` + notificationSortTime + ` DESC, id DESC) WHERE read_at IS NULL`,
+		`DROP INDEX IF EXISTS idx_user_notifications_user`,
 		`CREATE TABLE IF NOT EXISTS mailbox_push_requests (
 			id TEXT PRIMARY KEY, mailbox_id TEXT NOT NULL REFERENCES mailboxes(id) ON DELETE CASCADE,
 			from_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -628,6 +647,7 @@ func (a *App) migrate(ctx context.Context) error {
 			created_at TEXT NOT NULL,
 			updated_at TEXT NOT NULL
 		)`,
+		"CREATE INDEX IF NOT EXISTS " + aliasDomainIndex,
 		`CREATE TABLE IF NOT EXISTS folders (
 			id TEXT PRIMARY KEY,
 			mailbox_id TEXT NOT NULL REFERENCES mailboxes(id) ON DELETE CASCADE,
@@ -917,6 +937,7 @@ func (a *App) migrate(ctx context.Context) error {
 			finished_at TEXT
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_external_imap_sync_runs_account_started ON external_imap_sync_runs(account_id, started_at DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_external_imap_sync_runs_started ON external_imap_sync_runs(started_at)`,
 
 		`CREATE TABLE IF NOT EXISTS contacts (
 			id TEXT PRIMARY KEY,
@@ -2087,6 +2108,8 @@ func (a *App) migrateSpamInterceptionUniqueness(ctx context.Context) error {
 // 早期 schema 列表里还没出现），所以单独一步跑；全部 IF NOT EXISTS，每次启动都执行也没成本。
 func (a *App) migrateHotPathIndexes(ctx context.Context) error {
 	statements := []string{
+		`CREATE INDEX IF NOT EXISTS idx_users_created_id ON users(created_at DESC, id DESC)`,
+		"CREATE INDEX IF NOT EXISTS " + userRoleIndex,
 		// 列表每行都带 thread COUNT 子查询，没有这个索引时按邮箱全扫。
 		`CREATE INDEX IF NOT EXISTS idx_messages_mailbox_thread ON messages(mailbox_id, thread_id)`,
 		// /thread 与 /threads 的锚点查询按 (mailbox,thread) 取最新一封；只有两列
@@ -2094,6 +2117,8 @@ func (a *App) migrateHotPathIndexes(ctx context.Context) error {
 		`CREATE INDEX IF NOT EXISTS idx_messages_mailbox_thread_received_id ON messages(mailbox_id, thread_id, received_at DESC, id DESC)`,
 		// 每个已认证请求都会按 user_id 查一次邮箱。
 		`CREATE INDEX IF NOT EXISTS idx_mailboxes_user ON mailboxes(user_id)`,
+		// 会话管理页按用户筛选后固定按创建时间和 ID 倒序排列。
+		`CREATE INDEX IF NOT EXISTS idx_sessions_user_created_id ON sessions(user_id, created_at DESC, id DESC)`,
 		`CREATE INDEX IF NOT EXISTS idx_attachments_message_size ON attachments(message_id, size_bytes)`,
 		// 内嵌图按 (message, content-id) 反查；content_id 为空的历史行不会命中。
 		`CREATE INDEX IF NOT EXISTS idx_attachments_message_content ON attachments(message_id, content_id)`,
@@ -2352,7 +2377,7 @@ func (a *App) migrateMessageReceivedAtFixedWidth(ctx context.Context) error {
 // 自己的信，IMAP 登录还会落到去掉后缀那个邮箱的 maildir（同域跨账号读信）。
 // 新建路径已拒绝，存量只告警，不自动改用户数据。
 func (a *App) warnMailboxLocalPartsWithRecipientDelimiter(ctx context.Context) {
-	rows, err := a.db.QueryContext(ctx, `SELECT address FROM mailboxes WHERE instr(local_part,'+')>0 ORDER BY address LIMIT 20`)
+	rows, err := a.db.QueryContext(ctx, `SELECT address FROM mailboxes WHERE local_part LIKE '%+%' ORDER BY address LIMIT 20`)
 	if err != nil {
 		if a.log != nil {
 			a.log.Warn("failed to check mailboxes with '+' in local part", "error", err)
@@ -2427,7 +2452,14 @@ func (a *App) seed(ctx context.Context) error {
 	domainName := normalizeDomain(parts[1])
 	var domainID string
 	if err := a.db.QueryRowContext(ctx, `SELECT id FROM domains WHERE name=?`, domainName).Scan(&domainID); err != nil {
-		domainID, err = a.createDomainTx(ctx, nil, domainName)
+		if !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		prepared, err := prepareDomainInsert(domainName)
+		if err != nil {
+			return err
+		}
+		domainID, err = a.insertDomain(ctx, a.db, prepared)
 		if err != nil {
 			return err
 		}
@@ -2463,29 +2495,27 @@ func (a *App) ensureConfiguredAdminSuperAdmin(ctx context.Context) error {
 
 var errInvalidDomain = errors.New("invalid domain")
 
-func (a *App) createDomainTx(ctx context.Context, tx *sql.Tx, name string) (string, error) {
+type domainInsert struct {
+	name, publicKey, privateKey string
+}
+
+// Generate DKIM material before reserving a database connection.
+func prepareDomainInsert(name string) (domainInsert, error) {
 	name = normalizeDomain(name)
-	// 只检查「有没有点」是不够的：`../x`、`a/b.c` 都能过，随后
-	// filepath.Join(MaildirRoot, domain, localPart, "Maildir") 会把邮件目录
-	// 写到预期根之外，甚至别名到别的邮箱目录。
 	if !validDomainName(name) || !strings.Contains(name, ".") {
-		return "", errInvalidDomain
+		return domainInsert{}, errInvalidDomain
 	}
-	selector := "blue-mail"
 	publicKey, privateKey, err := generateDKIMMaterial()
 	if err != nil {
-		return "", err
+		return domainInsert{}, err
 	}
+	return domainInsert{name: name, publicKey: publicKey, privateKey: privateKey}, nil
+}
+
+func (a *App) insertDomain(ctx context.Context, db sqlExecer, d domainInsert) (string, error) {
 	id := newID("dom")
 	now := a.now().UTC().Format(time.RFC3339Nano)
-	query := `INSERT INTO domains(id,name,status,dkim_selector,dkim_public_key,dkim_private_key,dns_status,created_at,updated_at)
-		VALUES(?,?,?,?,?,?,?,?,?)`
-	args := []any{id, name, "active", selector, publicKey, privateKey, "unchecked", now, now}
-	if tx != nil {
-		_, err = tx.ExecContext(ctx, query, args...)
-	} else {
-		_, err = a.db.ExecContext(ctx, query, args...)
-	}
+	_, err := db.ExecContext(ctx, "INSERT INTO domains(id,name,status,dkim_selector,dkim_public_key,dkim_private_key,dns_status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)", id, d.name, "active", "blue-mail", d.publicKey, d.privateKey, "unchecked", now, now)
 	if err != nil {
 		return "", err
 	}
@@ -2539,6 +2569,39 @@ func (a *App) createMailboxWithPasswordHash(ctx context.Context, userID, domainI
 // read every catch-all message and deleting it would wipe that directory.
 const internalCatchAllLocalPart = "__unregistered__"
 
+// Alias and mailbox writers must serialize on the same domain before
+// checking the other table. A process-local mutex cannot cover other hosts.
+func (a *App) lockAddressDomainTx(ctx context.Context, tx *sql.Tx, id string, activeOnly bool) (string, error) {
+	query := "SELECT name FROM domains WHERE id=?"
+	if activeOnly {
+		query += " AND status='active'"
+	}
+	switch a.config().DBDriver {
+	case databaseDriverMySQL, databaseDriverPostgres:
+		query += " FOR UPDATE"
+	}
+	var domain string
+	err := tx.QueryRowContext(ctx, query, id).Scan(&domain)
+	return domain, err
+}
+
+// MySQL may already have a repeatable-read snapshot from the grant checks.
+// Use a current read after taking the domain lock.
+func (a *App) addressExistsTx(ctx context.Context, tx *sql.Tx, query, domainID, address string) (bool, error) {
+	query += " LIMIT 1"
+	if a.config().DBDriver == databaseDriverMySQL {
+		query += " FOR UPDATE"
+	}
+	var found int
+	err := tx.QueryRowContext(ctx, query, domainID, address).Scan(&found)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+var errMailboxAddressIsAlias = errors.New("该地址已被现有别名使用，请先删除该别名")
+
 // createMailboxWithPasswordHashTx is the single funnel every mailbox creation
 // goes through, which is why the lifetime counter is incremented here rather
 // than at the call sites.
@@ -2575,14 +2638,21 @@ func (a *App) createMailboxWithPasswordHashTx(ctx context.Context, tx *sql.Tx, u
 			return "", err
 		}
 	}
-	var domain string
-	if err := tx.QueryRowContext(ctx, `SELECT name FROM domains WHERE id=? AND status='active'`, domainID).Scan(&domain); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return "", errInactiveDomain
-		}
+	domain, err := a.lockAddressDomainTx(ctx, tx, domainID, true)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", errInactiveDomain
+	}
+	if err != nil {
 		return "", err
 	}
 	address := localPart + "@" + domain
+	alias, err := a.addressExistsTx(ctx, tx, "SELECT 1 FROM aliases WHERE domain_id=? AND LOWER(source)=?", domainID, strings.ToLower(address))
+	if err != nil {
+		return "", err
+	}
+	if alias {
+		return "", errMailboxAddressIsAlias
+	}
 	// 登录邮箱与邮箱地址必须属于同一个人：authorizedSender 对 From==mb.Address
 	// 直接放行，如果允许创建「地址等于别人登录邮箱」的邮箱，持有 mailboxes:write
 	// 的委派管理员就能借这个地址冒名发信。建号与建邮箱是两步，登录账号可以先于
@@ -2602,7 +2672,7 @@ func (a *App) createMailboxWithPasswordHashTx(ctx context.Context, tx *sql.Tx, u
 	if err := a.consumeMailboxQuotaTx(ctx, tx, userID, now, enforceQuotaFor); err != nil {
 		return "", err
 	}
-	_, err := tx.ExecContext(ctx, `INSERT INTO mailboxes(id,user_id,domain_id,local_part,address,display_name,password_hash,quota_mb,status,created_at,updated_at)
+	_, err = tx.ExecContext(ctx, `INSERT INTO mailboxes(id,user_id,domain_id,local_part,address,display_name,password_hash,quota_mb,status,created_at,updated_at)
 		VALUES(?,?,?,?,?,?,?,?,?,?,?)`, id, userID, domainID, localPart, address, displayName, passwordHash, quotaMB, status, now, now)
 	if err != nil {
 		return "", err
@@ -2610,17 +2680,40 @@ func (a *App) createMailboxWithPasswordHashTx(ctx context.Context, tx *sql.Tx, u
 	if err := a.recordMailboxCreationTx(ctx, tx, userID, id, now); err != nil {
 		return "", err
 	}
-	uidValidity, err := a.newUIDValidity(ctx, tx)
+	uidValidity, err := a.folderUIDValidity(ctx, tx)
 	if err != nil {
 		return "", err
 	}
-	for _, f := range defaultFolderDefs() {
-		_, err = tx.ExecContext(ctx, `INSERT INTO folders(id,mailbox_id,name,role,sort_order,uid_validity,uid_next,highest_modseq,created_at) VALUES(?,?,?,?,?,?,?,?,?)`, newID("fld"), id, f.name, f.role, 0, uidValidity, 1, 1, now)
-		if err != nil {
-			return "", err
-		}
+	// The six default folders share one UIDVALIDITY and creation timestamp.
+	// Keep the whole set in the caller's transaction, including quota accounting.
+	folders := defaultFolderDefs()
+	args := make([]any, 0, len(folders)*6)
+	for _, f := range folders {
+		args = append(args, newID("fld"), id, f.name, f.role, uidValidity, now)
+	}
+	values := strings.TrimSuffix(strings.Repeat("(?,?,?,?,0,?,1,1,?),", len(folders)), ",")
+	if _, err := tx.ExecContext(ctx, `INSERT INTO folders(id,mailbox_id,name,role,sort_order,uid_validity,uid_next,highest_modseq,created_at) VALUES `+values, args...); err != nil {
+		return "", err
 	}
 	return id, nil
+}
+
+// PostgreSQL's scalar maximum is GREATEST. Qualify the stored high-water
+// mark to distinguish it from EXCLUDED and keep the full BIGINT range.
+func (a *App) folderUIDValidity(ctx context.Context, db dbQueryer) (int64, error) {
+	if a.config().DBDriver != databaseDriverPostgres {
+		return a.newUIDValidity(ctx, db)
+	}
+	now := a.now().UTC()
+	const query = `INSERT INTO system_settings(key,value,updated_at)
+  VALUES ('imap.uid_validity',GREATEST(?,(SELECT COALESCE(MAX(uid_validity),0)+1 FROM folders))::text,?)
+  ON CONFLICT(key) DO UPDATE SET value=GREATEST(system_settings.value::bigint+1,excluded.value::bigint)::text,updated_at=excluded.updated_at
+  RETURNING value::bigint`
+	var next int64
+	if err := db.QueryRowContext(ctx, query, max(now.Unix(), 1), now.Format(time.RFC3339Nano)).Scan(&next); err != nil {
+		return 0, fmt.Errorf("imap uid validity: %w", err)
+	}
+	return next, nil
 }
 
 // errInactiveDomain means the target domain is missing or disabled. Checking this in

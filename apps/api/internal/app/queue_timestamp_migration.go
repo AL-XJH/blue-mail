@@ -4,7 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"strconv"
+	"strings"
 	"time"
 )
 
@@ -13,7 +13,7 @@ const queueTimestampFixedWidthMarker = "queueTimestampFixedWidth"
 
 // queueTimestampMigrationVersion 在写入端修正后递增，让已经写过旧标记的库再跑
 // 一次，清掉旧版本之后写入的变宽时间。不可解析的行会保留原值，不回退标记。
-const queueTimestampMigrationVersion = "v3"
+const queueTimestampMigrationVersion = "v5"
 
 // queueTimestampMigrationBatchSize 限制单次读取和内存占用，避免大表启动迁移
 // 一次把所有待改行装进内存。
@@ -33,8 +33,11 @@ var queueTimestampColumns = []struct {
 	columns   []string
 }{
 	{"send_queue", "id", []string{"next_attempt_at", "created_at", "updated_at", "delivered_at", "lease_until"}},
+	{"local_delivery_jobs", "id", []string{"next_attempt_at", "created_at", "updated_at", "lease_until"}},
+	{"send_audit_events", "id", []string{"created_at"}},
 	{"status_webhook_outbox", "id", []string{"next_attempt_at", "created_at", "updated_at", "delivered_at", "lease_until"}},
 	{"telegram_notification_outbox", "id", []string{"next_attempt_at", "created_at", "updated_at", "delivered_at", "lease_until"}},
+	{"telegram_miniapp_replays", "token_hash", []string{"created_at"}},
 	{"delivery_events", "id", []string{"occurred_at", "created_at"}},
 	{"mailbox_shares", "id", []string{"expires_at", "last_accessed_at", "revoked_at", "left_at", "created_at", "updated_at"}},
 	{"scheduled_sends", "id", []string{"send_at", "created_at", "updated_at", "sent_at"}},
@@ -55,13 +58,11 @@ func (a *App) migrateQueueTimestampFixedWidth(ctx context.Context) error {
 	}
 	failed := 0
 	for _, spec := range queueTimestampColumns {
-		for _, column := range spec.columns {
-			remaining, err := a.normalizeQueueTimestampColumn(ctx, spec.table, spec.keyColumn, column)
-			if err != nil {
-				return err
-			}
-			failed += remaining
+		remaining, err := a.normalizeQueueTimestamps(ctx, spec.table, spec.keyColumn, spec.columns)
+		if err != nil {
+			return err
 		}
+		failed += remaining
 	}
 	if failed > 0 && a.log != nil {
 		// 不可解析的值不会再因为下次启动而变得可解析；保留原值并结束本轮，
@@ -74,87 +75,100 @@ func (a *App) migrateQueueTimestampFixedWidth(ctx context.Context) error {
 	return err
 }
 
-// normalizeQueueTimestampColumn 分页重写单列，返回无法解析、保留原值的行数。
-// 表名/列名全部来自 queueTimestampColumns 常量，不拼接外部输入。
-func (a *App) normalizeQueueTimestampColumn(ctx context.Context, table, keyColumn, column string) (int, error) {
-	wanted := strconv.Itoa(len(messageTimestampLayout))
+// 同一行只更新一次，避免反复重写大载荷和维护索引。表名、列名只来自 queueTimestampColumns。
+func (a *App) normalizeQueueTimestamps(ctx context.Context, table, keyColumn string, columns []string) (int, error) {
+	// 带时区偏移的 RFC3339 时间也可能恰好为 30 字节，不能只按长度跳过。
+	const fixedUTC = "'????-??-??T??:??:??.?????????Z'"
+	fields := []string{keyColumn}
+	var filters []string
+	for _, column := range columns {
+		filter := column + "<>'' AND " + column + " NOT GLOB " + fixedUTC
+		filters = append(filters, filter)
+		fields = append(fields, "CASE WHEN "+filter+" THEN "+column+" END")
+	}
+	selectSQL := "SELECT " + strings.Join(fields, ",") + " FROM " + table + " WHERE (" + strings.Join(filters, " OR ") + ")"
 	tx, err := a.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
 	}
 	defer tx.Rollback()
-	update, err := tx.PrepareContext(ctx, `UPDATE `+table+` SET `+column+`=? WHERE `+keyColumn+`=?`)
-	if err != nil {
-		return 0, err
+	// 仅 SET 本行实际需要归一化的列，保留 NULL、空值、定宽和不可解析的字段。
+	// 同一组列复用语句，事务结束时 database/sql 会统一关闭。
+	updates := make(map[string]*sql.Stmt)
+	type change struct {
+		set  string
+		args []any
 	}
-	defer update.Close()
-
-	type pendingTimestamp struct {
-		key   string
-		value string
+	var lastKey string
+	values := make([]sql.NullString, len(columns))
+	dest := []any{&lastKey}
+	for i := range values {
+		dest = append(dest, &values[i])
 	}
 	failed := 0
-	updated := 0
-	lastKey := ""
-	hasLastKey := false
-	for {
-		query := `SELECT ` + keyColumn + `,` + column + ` FROM ` + table + ` WHERE ` + column + ` IS NOT NULL AND ` + column + `<>'' AND length(` + column + `)<>` + wanted
-		args := []any{}
-		if hasLastKey {
-			query += ` AND ` + keyColumn + `>?`
+	for page := 0; ; page++ {
+		query := selectSQL
+		var args []any
+		if page > 0 {
+			query += " AND " + keyColumn + ">?"
 			args = append(args, lastKey)
 		}
-		query += ` ORDER BY ` + keyColumn + ` LIMIT ?`
-		args = append(args, queueTimestampMigrationBatchSize)
-		rows, err := tx.QueryContext(ctx, query, args...)
+		query += " ORDER BY " + keyColumn + " LIMIT ?"
+		rows, err := tx.QueryContext(ctx, query, append(args, queueTimestampMigrationBatchSize)...)
 		if err != nil {
 			return failed, err
 		}
-		pending := make([]pendingTimestamp, 0, queueTimestampMigrationBatchSize)
+		var pending []change
+		count := 0
 		for rows.Next() {
-			var item pendingTimestamp
-			if err := rows.Scan(&item.key, &item.value); err != nil {
+			if err := rows.Scan(dest...); err != nil {
 				rows.Close()
 				return failed, err
 			}
-			pending = append(pending, item)
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
-			return failed, err
+			count++
+			var set []string
+			var params []any
+			for i, v := range values {
+				if !v.Valid {
+					continue
+				}
+				parsed, err := time.Parse(time.RFC3339Nano, v.String)
+				if err != nil {
+					if a.log != nil {
+						a.log.Warn("skipping unparseable queue timestamp", "table", table, "column", columns[i], "key", lastKey, "value", v.String)
+					}
+					failed++
+					continue
+				}
+				set = append(set, columns[i]+"=?")
+				// messageTimestamp 会把合法的零值写成空字符串。
+				params = append(params, parsed.UTC().Format(messageTimestampLayout))
+			}
+			if len(set) > 0 {
+				pending = append(pending, change{strings.Join(set, ","), append(params, lastKey)})
+			}
 		}
 		rows.Close()
-		if len(pending) == 0 {
-			break
+		if err := rows.Err(); err != nil {
+			return failed, err
 		}
-		lastKey = pending[len(pending)-1].key
-		hasLastKey = true
 		for _, item := range pending {
-			parsed, parseErr := time.Parse(time.RFC3339Nano, item.value)
-			if parseErr != nil {
-				if a.log != nil {
-					a.log.Warn("skipping unparseable queue timestamp", "table", table, "column", column, "key", item.key, "value", item.value)
+			stmt := updates[item.set]
+			if stmt == nil {
+				stmt, err = tx.PrepareContext(ctx, "UPDATE "+table+" SET "+item.set+" WHERE "+keyColumn+"=?")
+				if err != nil {
+					return failed, err
 				}
-				failed++
-				continue
+				updates[item.set] = stmt
 			}
-			// 直接按定宽布局格式化，不能复用 messageTimestamp：后者会把
-			// 合法的零值（0001-01-01T00:00:00Z）写成空字符串，造成数据丢失。
-			normalized := parsed.UTC().Format(messageTimestampLayout)
-			if _, err := update.ExecContext(ctx, normalized, item.key); err != nil {
+			if _, err := stmt.ExecContext(ctx, item.args...); err != nil {
 				return failed, err
 			}
-			updated++
 		}
-		if a.log != nil {
-			a.log.Debug("normalized queue timestamp batch", "table", table, "column", column, "updated", updated, "failed", failed)
-		}
-		if len(pending) < queueTimestampMigrationBatchSize {
+		// 整页不可解析时也必须继续翻页。
+		if count < queueTimestampMigrationBatchSize {
 			break
 		}
 	}
-	if err := tx.Commit(); err != nil {
-		return failed, err
-	}
-	return failed, nil
+	return failed, tx.Commit()
 }

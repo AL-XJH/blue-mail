@@ -130,3 +130,38 @@ func TestMoveExternalImportToItsCurrentMirrorFolderIsRejected(t *testing.T) {
 		t.Fatalf("message moved to %q, want it to stay in the mirror folder %q", folderID, mirrorID)
 	}
 }
+
+func TestMoveCustomFolderCaseAndMirrorGuards(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	client := audit118Client(t, a)
+	user, mb := defaultAdminUserAndMailbox(t, a)
+	custom := reconcileTestFolder(t, a, mb.ID, "Client Notes", "custom")
+	id := insertSearchProbeMessage(t, a, mb.ID, custom, "<move-case@example.test>", "test", nil, nil)
+	account, mirror, _ := seedMirrorAccount(t, a, user.ID, mb.ID)
+	imported := insertExternalMappedMessage(t, a, mb.ID, mirror, account, "INBOX", "move-ambiguous")
+	insertExternalIMAPPendingTestAccount(t, a, "second_move", user.ID, mb.ID)
+	if _, err := a.db.Exec("INSERT INTO external_imap_messages(account_id,remote_folder,uid_validity,uid,message_id,local_message_id,is_read,created_at,updated_at) SELECT 'second_move',remote_folder,uid_validity,uid,message_id,local_message_id,is_read,created_at,updated_at FROM external_imap_messages WHERE local_message_id=?", imported); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		id, folder string
+		code       int
+	}{
+		{id, " client   NOTES ", 409}, {id, "外部 · Gmail · 收件箱", 400}, {id, "外部 · Unknown · Drafts", 400},
+		{imported, "外部 · Gmail · 垃圾邮件", 409},
+	} {
+		if code := client.do("POST", "/api/mail/messages/"+tc.id+"/move", map[string]string{"folder": tc.folder}, nil); code != tc.code {
+			t.Errorf("%q: code=%d want %d", tc.folder, code, tc.code)
+		}
+	}
+	if messageFolderID(t, a, id) != custom || messageFolderID(t, a, imported) != mirror {
+		t.Fatal("rejected move changed a folder")
+	}
+	if code := client.do("POST", "/api/mail/messages/"+id+"/move", map[string]string{"folder": "New Project"}, nil); code != 200 {
+		t.Fatal(code)
+	}
+	if name, err := a.folderNameByID(t.Context(), messageFolderID(t, a, id)); err != nil || name != "New Project" {
+		t.Fatalf("folder=%q err=%v", name, err)
+	}
+}

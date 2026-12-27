@@ -3,15 +3,16 @@ package app
 import (
 	"bytes"
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -918,10 +919,12 @@ func (a *App) handleTestSMTP(w http.ResponseWriter, r *http.Request) {
 	if strings.TrimSpace(cfg.SMTPPort) == "" {
 		cfg.SMTPPort = "25"
 	}
-	if _, err := strconv.Atoi(cfg.SMTPPort); err != nil {
-		badRequest(w, errors.New("SMTP 端口无效"))
+	port, err := strconv.Atoi(cfg.SMTPPort)
+	if err != nil || port < 1 || port > 65535 {
+		badRequest(w, errors.New("SMTP 端口必须在 1 到 65535 之间"))
 		return
 	}
+	cfg.SMTPPort = strconv.Itoa(port)
 	to := normalizeEmail(req.To)
 	if to == "" || !strings.Contains(to, "@") {
 		badRequest(w, errors.New("收件邮箱无效"))
@@ -1047,134 +1050,157 @@ func (a *App) systemSettingsSnapshot() SystemSettings {
 	}
 }
 
-func (a *App) loadPersistedSystemSettings(ctx context.Context) error {
-	keyColumn := keyColumnSQL(databaseDriverSQLite)
-	rows, err := a.db.QueryContext(ctx, `SELECT `+keyColumn+`,value FROM system_settings`)
+// Use the save mapping as the key list. system_settings also holds large
+// encrypted backup jobs, discovery pages and unrelated per-user records.
+var persistedSystemSettingKeys = slices.Sorted(maps.Keys(systemSettingValues(Config{}, func(string) string { return "" })))
+
+func (a *App) readSettingValues(ctx context.Context, keys []string) (map[string]string, error) {
+	column := keyColumnSQL(a.config().DBDriver)
+	args := make([]any, len(keys))
+	for i, key := range keys {
+		args[i] = key
+	}
+	params := strings.TrimSuffix(strings.Repeat("?,", len(args)), ",")
+	rows, err := a.db.QueryContext(ctx, "SELECT "+column+",value FROM system_settings WHERE "+column+" IN ("+params+")", args...)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer rows.Close()
+	values := make(map[string]string, len(keys))
 	for rows.Next() {
 		var key, value string
 		if err := rows.Scan(&key, &value); err != nil {
-			return err
+			return nil, err
 		}
+		values[key] = value
+	}
+	return values, rows.Err()
+}
+
+func (a *App) loadPersistedSystemSettings(ctx context.Context) error {
+	values, err := a.readSettingValues(ctx, persistedSystemSettingKeys)
+	if err != nil {
+		return err
+	}
+	cfg := *a.config()
+	for key, value := range values {
 		switch key {
 		case "publicHostname":
-			a.updateConfig(func(cfg *Config) { cfg.PublicHostname = value })
+			cfg.PublicHostname = value
 		case "publicBaseUrl":
-			a.updateConfig(func(cfg *Config) { cfg.PublicBaseURL = value })
+			cfg.PublicBaseURL = value
 		case "siteTitle":
-			a.updateConfig(func(cfg *Config) { cfg.SiteTitle = value })
+			cfg.SiteTitle = value
 		case "smtpHost":
-			a.updateConfig(func(cfg *Config) { cfg.SMTPHost = value })
+			cfg.SMTPHost = value
 		case "smtpPort":
-			a.updateConfig(func(cfg *Config) { cfg.SMTPPort = value })
+			cfg.SMTPPort = value
 		case "smtpUsername":
-			a.updateConfig(func(cfg *Config) { cfg.SMTPUsername = value })
+			cfg.SMTPUsername = value
 		case "smtpPassword":
-			a.updateConfig(func(cfg *Config) { cfg.SMTPPassword = a.openSettingSecret(value) })
+			cfg.SMTPPassword = a.openSettingSecret(value)
 		case "smtpRequireTls":
-			a.updateConfig(func(cfg *Config) { cfg.SMTPRequireTLS = value == "true" })
+			cfg.SMTPRequireTLS = value == "true"
 		case "maildirRoot":
-			a.updateConfig(func(cfg *Config) { cfg.MaildirRoot = value })
+			cfg.MaildirRoot = value
 		case "maildirScanSeconds":
 			if n, err := strconv.Atoi(value); err == nil && n > 0 {
-				a.updateConfig(func(cfg *Config) { cfg.MaildirScanSeconds = n })
+				cfg.MaildirScanSeconds = n
 			}
 		case "sessionTtlHours":
 			if n, err := strconv.Atoi(value); err == nil && n > 0 {
-				a.updateConfig(func(cfg *Config) { cfg.SessionTTLHours = n })
+				cfg.SessionTTLHours = n
 			}
 		case "allowInsecureHttp":
-			a.updateConfig(func(cfg *Config) { cfg.AllowInsecureHTTP = value == "true" })
+			cfg.AllowInsecureHTTP = value == "true"
 		case "openRegistration":
-			a.updateConfig(func(cfg *Config) { cfg.OpenRegistration = value == "true" })
+			cfg.OpenRegistration = value == "true"
 		case "inviteRegistrationEnabled":
-			a.updateConfig(func(cfg *Config) { cfg.InviteRegistrationEnabled = value == "true" })
+			cfg.InviteRegistrationEnabled = value == "true"
 		case "twoFactorEnabled":
-			a.updateConfig(func(cfg *Config) { cfg.TwoFactorEnabled = value == "true" })
+			cfg.TwoFactorEnabled = value == "true"
 		case "turnstileEnabled":
-			a.updateConfig(func(cfg *Config) { cfg.TurnstileEnabled = value == "true" })
+			cfg.TurnstileEnabled = value == "true"
 		case "turnstileSiteKey":
-			a.updateConfig(func(cfg *Config) { cfg.TurnstileSiteKey = value })
+			cfg.TurnstileSiteKey = value
 		case "turnstileSecretKey":
-			a.updateConfig(func(cfg *Config) { cfg.TurnstileSecretKey = a.openSettingSecret(value) })
+			cfg.TurnstileSecretKey = a.openSettingSecret(value)
 		case "linuxDoSSOEnabled":
-			a.updateConfig(func(cfg *Config) { cfg.LinuxDoSSOEnabled = value == "true" })
+			cfg.LinuxDoSSOEnabled = value == "true"
 		case "linuxDoRegistrationEnabled":
-			a.updateConfig(func(cfg *Config) { cfg.LinuxDoRegistrationEnabled = value == "true" })
+			cfg.LinuxDoRegistrationEnabled = value == "true"
 		case "linuxDoRegistrationGroupIds":
-			a.updateConfig(func(cfg *Config) { cfg.LinuxDoRegistrationGroupIDs = value })
+			cfg.LinuxDoRegistrationGroupIDs = value
 		case "linuxDoClientId":
-			a.updateConfig(func(cfg *Config) { cfg.LinuxDoClientID = value })
+			cfg.LinuxDoClientID = value
 		case "linuxDoClientSecret":
-			a.updateConfig(func(cfg *Config) { cfg.LinuxDoClientSecret = a.openSettingSecret(value) })
+			cfg.LinuxDoClientSecret = a.openSettingSecret(value)
 		case "catchAllEnabled":
-			a.updateConfig(func(cfg *Config) { cfg.CatchAllEnabled = value == "true" })
+			cfg.CatchAllEnabled = value == "true"
 		case "mailAutoRefresh":
-			a.updateConfig(func(cfg *Config) { cfg.MailAutoRefresh = value == "true" })
+			cfg.MailAutoRefresh = value == "true"
 		case "mailRefreshSeconds":
 			if n, err := strconv.Atoi(value); err == nil && n > 0 {
-				a.updateConfig(func(cfg *Config) { cfg.MailRefreshSeconds = n })
+				cfg.MailRefreshSeconds = n
 			}
 		case "userMailboxApplyEnabled":
-			a.updateConfig(func(cfg *Config) { cfg.UserMailboxApplyEnabled = value == "true" })
+			cfg.UserMailboxApplyEnabled = value == "true"
 		case "userMailboxDomainIds":
-			a.updateConfig(func(cfg *Config) { cfg.UserMailboxDomainIDs = value })
+			cfg.UserMailboxDomainIDs = value
 		case "reservedMailboxPrefixes":
-			a.updateConfig(func(cfg *Config) { cfg.ReservedMailboxPrefixes = value })
+			cfg.ReservedMailboxPrefixes = value
 		case "externalImapEnabled":
-			a.updateConfig(func(cfg *Config) { cfg.ExternalIMAPEnabled = value == "true" })
+			cfg.ExternalIMAPEnabled = value == "true"
 		case "externalImapSecretKey":
-			a.updateConfig(func(cfg *Config) { cfg.ExternalIMAPSecretKey = a.openSettingSecret(value) })
+			cfg.ExternalIMAPSecretKey = a.openSettingSecret(value)
 		case "externalImapSyncSeconds":
 			if n, err := strconv.Atoi(value); err == nil && n > 0 {
-				a.updateConfig(func(cfg *Config) { cfg.ExternalIMAPSyncSeconds = n })
+				cfg.ExternalIMAPSyncSeconds = n
 			}
 		case "externalImapAllowPrivateHosts":
-			a.updateConfig(func(cfg *Config) { cfg.ExternalIMAPAllowPrivateHosts = value == "true" })
+			cfg.ExternalIMAPAllowPrivateHosts = value == "true"
 		case "externalImapGmailClientId":
-			a.updateConfig(func(cfg *Config) { cfg.ExternalIMAPGmailClientID = value })
+			cfg.ExternalIMAPGmailClientID = value
 		case "externalImapGmailClientSecret":
-			a.updateConfig(func(cfg *Config) { cfg.ExternalIMAPGmailClientSecret = a.openSettingSecret(value) })
+			cfg.ExternalIMAPGmailClientSecret = a.openSettingSecret(value)
 		case "externalImapOutlookClientId":
-			a.updateConfig(func(cfg *Config) { cfg.ExternalIMAPOutlookClientID = value })
+			cfg.ExternalIMAPOutlookClientID = value
 		case "externalImapOutlookClientSecret":
-			a.updateConfig(func(cfg *Config) { cfg.ExternalIMAPOutlookClientSecret = a.openSettingSecret(value) })
+			cfg.ExternalIMAPOutlookClientSecret = a.openSettingSecret(value)
 		case "mailTranslateEnabled":
-			a.updateConfig(func(cfg *Config) { cfg.MailTranslateEnabled = value == "true" })
+			cfg.MailTranslateEnabled = value == "true"
 		case "mailTranslateAuto":
-			a.updateConfig(func(cfg *Config) { cfg.MailTranslateAuto = value == "true" })
+			cfg.MailTranslateAuto = value == "true"
 		case "telegramTranslateEnabled":
-			a.updateConfig(func(cfg *Config) { cfg.TelegramTranslateEnabled = value == "true" })
+			cfg.TelegramTranslateEnabled = value == "true"
 		case "translateProvider":
-			a.updateConfig(func(cfg *Config) { cfg.TranslateProvider = normalizeTranslateProvider(value) })
+			cfg.TranslateProvider = normalizeTranslateProvider(value)
 		case "translateAiBaseUrl":
-			a.updateConfig(func(cfg *Config) { cfg.TranslateAIBaseURL = value })
+			cfg.TranslateAIBaseURL = value
 		case "translateAiKey":
-			a.updateConfig(func(cfg *Config) { cfg.TranslateAIKey = a.openSettingSecret(value) })
+			cfg.TranslateAIKey = a.openSettingSecret(value)
 		case "translateAiModel":
-			a.updateConfig(func(cfg *Config) { cfg.TranslateAIModel = value })
+			cfg.TranslateAIModel = value
 		case "translateAiPrompt":
-			a.updateConfig(func(cfg *Config) { cfg.TranslateAIPrompt = value })
+			cfg.TranslateAIPrompt = value
 		case "translateAiThinking":
-			a.updateConfig(func(cfg *Config) { cfg.TranslateAIThinking = normalizeTranslateAIThinking(value) })
+			cfg.TranslateAIThinking = normalizeTranslateAIThinking(value)
 		case "telegramMiniAppEnabled":
-			a.updateConfig(func(cfg *Config) { cfg.TelegramMiniAppEnabled = value == "true" })
+			cfg.TelegramMiniAppEnabled = value == "true"
 		case "telegramSummaryEnabled":
-			a.updateConfig(func(cfg *Config) { cfg.TelegramSummaryEnabled = value == "true" })
+			cfg.TelegramSummaryEnabled = value == "true"
 		case "summaryAiBaseUrl":
-			a.updateConfig(func(cfg *Config) { cfg.SummaryAIBaseURL = value })
+			cfg.SummaryAIBaseURL = value
 		case "summaryAiKey":
-			a.updateConfig(func(cfg *Config) { cfg.SummaryAIKey = a.openSettingSecret(value) })
+			cfg.SummaryAIKey = a.openSettingSecret(value)
 		case "summaryAiModel":
-			a.updateConfig(func(cfg *Config) { cfg.SummaryAIModel = value })
+			cfg.SummaryAIModel = value
 		case "summaryAiThinking":
-			a.updateConfig(func(cfg *Config) { cfg.SummaryAIThinking = normalizeTranslateAIThinking(value) })
+			cfg.SummaryAIThinking = normalizeTranslateAIThinking(value)
 		}
 	}
-	return rows.Err()
+	a.setConfig(cfg)
+	return nil
 }
 
 // maskSettingSecret 给已保存的密钥留一个可辨认的指纹：前 4 位 + ****** + 后 4 位。
@@ -1226,14 +1252,17 @@ func (a *App) openSettingSecret(value string) string {
 var settingSecretKeys = []string{"smtpPassword", "turnstileSecretKey", "linuxDoClientSecret", "externalImapSecretKey", "externalImapGmailClientSecret", "externalImapOutlookClientSecret", "translateAiKey", "summaryAiKey"}
 
 func (a *App) sealPersistedSettingSecrets(ctx context.Context) error {
-	for _, key := range settingSecretKeys {
-		var value string
-		err := a.db.QueryRowContext(ctx, `SELECT value FROM system_settings WHERE key=?`, key).Scan(&value)
-		if errors.Is(err, sql.ErrNoRows) {
+	// Include certificates saved by older ACME installations without a key.
+	keys := append(slices.Clone(settingSecretKeys), certKeyACMEToken, certKeyPrivateKey, certKeyACMEAccount)
+	values, err := a.readSettingValues(ctx, keys)
+	if err != nil {
+		return err
+	}
+	column := keyColumnSQL(a.config().DBDriver)
+	for _, key := range keys {
+		value, ok := values[key]
+		if !ok {
 			continue
-		}
-		if err != nil {
-			return err
 		}
 		sealed, sealErr := a.sealSettingSecret(value)
 		if sealErr != nil {
@@ -1246,7 +1275,7 @@ func (a *App) sealPersistedSettingSecrets(ctx context.Context) error {
 			}
 			continue
 		}
-		if _, err := a.db.ExecContext(ctx, `UPDATE system_settings SET value=?,updated_at=? WHERE key=?`, sealed, a.now().UTC().Format(time.RFC3339Nano), key); err != nil {
+		if _, err := a.db.ExecContext(ctx, `UPDATE system_settings SET value=?,updated_at=? WHERE `+column+`=? AND value=?`, sealed, a.now().UTC().Format(time.RFC3339Nano), key, value); err != nil {
 			return err
 		}
 	}
@@ -1307,16 +1336,8 @@ func applySettingSecretClears(cfg *Config, names []string) ([]string, error) {
 	return cleared, nil
 }
 
-func (a *App) saveSystemSettings(ctx context.Context, cfg Config) error {
-	var sealErr error
-	seal := func(v string) string {
-		sealed, err := a.sealSettingSecret(v)
-		if err != nil && sealErr == nil {
-			sealErr = err
-		}
-		return sealed
-	}
-	values := map[string]string{
+func systemSettingValues(cfg Config, seal func(string) string) map[string]string {
+	return map[string]string{
 		"publicHostname":                  cfg.PublicHostname,
 		"publicBaseUrl":                   cfg.PublicBaseURL,
 		"siteTitle":                       cfg.SiteTitle,
@@ -1370,23 +1391,39 @@ func (a *App) saveSystemSettings(ctx context.Context, cfg Config) error {
 		"summaryAiModel":                  cfg.SummaryAIModel,
 		"summaryAiThinking":               normalizeTranslateAIThinking(cfg.SummaryAIThinking),
 	}
+}
+
+func (a *App) saveSystemSettings(ctx context.Context, cfg Config) error {
+	var sealErr error
+	seal := func(v string) string {
+		sealed, err := a.sealSettingSecret(v)
+		if err != nil && sealErr == nil {
+			sealErr = err
+		}
+		return sealed
+	}
+	values := systemSettingValues(cfg, seal)
 	if sealErr != nil {
 		return sealErr
 	}
 	now := a.now().UTC().Format(time.RFC3339Nano)
-	keyColumn := keyColumnSQL(databaseDriverSQLite)
+	driver := a.config().DBDriver
+	column := keyColumnSQL(driver)
+	// Fixed key order and a single atomic statement for the entire snapshot.
+	args := make([]any, 0, 3*len(values))
+	for _, key := range persistedSystemSettingKeys {
+		args = append(args, key, values[key], now)
+	}
+	tuples := strings.TrimSuffix(strings.Repeat("(?,?,?),", len(persistedSystemSettingKeys)), ",")
+	query := upsertSQL(driver, "INSERT INTO system_settings("+column+",value,updated_at) VALUES"+tuples, "("+column+")",
+		"value=excluded.value,updated_at=excluded.updated_at", "value=VALUES(value),updated_at=VALUES(updated_at)")
 	tx, err := a.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	for key, value := range values {
-		query := upsertSQL(databaseDriverSQLite, `INSERT INTO system_settings(`+keyColumn+`,value,updated_at) VALUES(?,?,?)`, `(`+keyColumn+`)`,
-			`value=excluded.value,updated_at=excluded.updated_at`,
-			`value=VALUES(value),updated_at=VALUES(updated_at)`)
-		if _, err := tx.ExecContext(ctx, query, key, value, now); err != nil {
-			return err
-		}
+	if _, err := tx.ExecContext(ctx, query, args...); err != nil {
+		return err
 	}
 	return tx.Commit()
 }

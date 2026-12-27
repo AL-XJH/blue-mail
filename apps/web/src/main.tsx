@@ -1,18 +1,30 @@
 import React from "react"
 import ReactDOM from "react-dom/client"
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
-import { Navigate, RouterProvider, createBrowserRouter, useLocation } from "react-router-dom"
-import { Toaster } from "@/components/ui/toaster"
-import { LanguageDomSync, getInitialLanguage, translateUiText } from "@/lib/language"
-import { InputModalitySync } from "@/components/input-modality-sync"
-import { SiteTitleSync } from "@/components/site-title-sync"
+import {
+  Navigate,
+  RouterProvider,
+  createBrowserRouter,
+  useLocation,
+} from "react-router-dom"
+import { getInitialLanguage, translateUiText } from "@/lib/language"
 import { persistQueryCache, restoreQueryCache } from "@/lib/query-cache"
-import { setUnauthorizedHandler } from "@/lib/api"
 import { ApiError } from "@/lib/ui-errors"
-import { ProtectedLayout } from "@/components/protected-layout"
+import { clearAccountCache, setUnauthorizedHandler } from "@/lib/auth-session"
 import { RootErrorBoundary, RouteErrorPage } from "@/components/route-error-page"
-import { AdminOnly } from "@/components/admin-only"
 import "./index.css"
+
+const GlobalEffects = React.lazy(() =>
+  import("@/components/global-effects").then((module) => ({ default: module.GlobalEffects }))
+)
+const AuthenticatedLayout = React.lazy(() =>
+  import("@/components/auth-router-layout").then((module) => ({
+    default: module.AuthenticatedLayout,
+  }))
+)
+const AdminRoute = React.lazy(() =>
+  import("@/components/auth-router-layout").then((module) => ({ default: module.AdminRoute }))
+)
 
 const LoginPage = React.lazy(() =>
   import("@/pages/login").then((module) => ({ default: module.LoginPage }))
@@ -32,9 +44,28 @@ const ProfilePage = React.lazy(() =>
 const NotFoundPage = React.lazy(() =>
   import("@/pages/not-found").then((module) => ({ default: module.NotFoundPage }))
 )
-const MiniAppPage = React.lazy(() =>
-  import("@/pages/miniapp").then((module) => ({ default: module.MiniAppPage }))
-)
+// 与页面分块并行加载同源 SDK，等到初始化后再读取 initData 和注册主题事件。
+// React.lazy 复用这次加载。脚本不可用时仍由页面读取 URL 中的 tgWebAppData。
+function loadTelegramSdk() {
+  if (window.Telegram?.WebApp) return Promise.resolve()
+  return new Promise<void>((resolve) => {
+    const script = document.createElement("script")
+    script.src = __TELEGRAM_SDK_URL__
+    const finish = () => {
+      window.clearTimeout(timer)
+      script.onload = script.onerror = null
+      resolve()
+    }
+    const timer = window.setTimeout(finish, 5000)
+    script.onload = script.onerror = finish
+    document.head.appendChild(script)
+  })
+}
+
+const MiniAppPage = React.lazy(async () => {
+  const [page] = await Promise.all([import("@/pages/miniapp"), loadTelegramSdk()])
+  return { default: page.MiniAppPage }
+})
 
 function lazyPage(element: React.ReactNode) {
   return (
@@ -76,12 +107,11 @@ const queryClient = new QueryClient({
   },
 })
 // 必须在第一次渲染前 hydrate，否则还是会先闪一下骨架屏
-setUnauthorizedHandler(() => {
-  // 只清内存态；持久化快照由 expireAuthSession 的 finally 统一清理（见 lib/auth-session.ts）。
-  queryClient.clear()
-})
 restoreQueryCache(queryClient)
 persistQueryCache(queryClient)
+// Register session cleanup before any route effect can issue an API request.
+// The callback module is tiny, so this keeps the API implementation deferred.
+setUnauthorizedHandler(() => clearAccountCache(queryClient, "registration"))
 const router = createBrowserRouter([
   {
     // 无路径的父路由只负责兜住子路由的渲染错误：懒加载分块失效时
@@ -89,18 +119,21 @@ const router = createBrowserRouter([
     errorElement: <RouteErrorPage />,
     children: [
       { path: "/login", element: lazyPage(<LoginPage />) },
-      // Telegram Mini App：由 initData 换会话，不经过 ProtectedLayout 的登录跳转。
+      // Telegram Mini App：由 initData 换会话，不经过 AuthGuard 的登录跳转。
       { path: "/tg", element: lazyPage(<MiniAppPage />) },
       { path: "/register", element: lazyPage(<RegisterPage />) },
       {
         path: "/",
-        element: <ProtectedLayout />,
+        element: lazyPage(<AuthenticatedLayout />),
         children: [
           { index: true, element: lazyPage(<MailPage />) },
           { path: "mail", element: <RedirectToRoot /> },
           { path: "mail/starred", element: <RedirectToRoot /> },
           { path: "profile", element: lazyPage(<ProfilePage />) },
-          { path: "admin", element: <AdminOnly>{lazyPage(<AdminPage />)}</AdminOnly> },
+          {
+            path: "admin",
+            element: lazyPage(<AdminRoute>{lazyPage(<AdminPage />)}</AdminRoute>),
+          },
         ],
       },
       { path: "*", element: lazyPage(<NotFoundPage />) },
@@ -113,10 +146,9 @@ ReactDOM.createRoot(document.getElementById("root")!).render(
     <RootErrorBoundary>
       <QueryClientProvider client={queryClient}>
         <RouterProvider router={router} />
-        <SiteTitleSync />
-        <Toaster />
-        <LanguageDomSync />
-        <InputModalitySync />
+        <React.Suspense fallback={null}>
+          <GlobalEffects />
+        </React.Suspense>
       </QueryClientProvider>
     </RootErrorBoundary>
   </React.StrictMode>

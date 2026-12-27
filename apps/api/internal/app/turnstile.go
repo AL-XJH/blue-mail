@@ -35,8 +35,13 @@ type turnstileVerifyResponse struct {
 	ErrorCodes []string `json:"error-codes"`
 }
 
-func (a *App) verifyTurnstile(ctx context.Context, token, remoteIP string) error {
-	cfg := a.config()
+// A previously verified response is tied to both keys. Disabling the
+// challenge while a request is in flight does not require a new response.
+func turnstilePolicySatisfied(verified, current *Config) bool {
+	return !current.TurnstileEnabled || verified.TurnstileEnabled && current.TurnstileSiteKey == verified.TurnstileSiteKey && current.TurnstileSecretKey == verified.TurnstileSecretKey
+}
+
+func (a *App) verifyTurnstileWithConfig(ctx context.Context, cfg *Config, token, remoteIP string) error {
 	if !cfg.TurnstileEnabled {
 		return nil
 	}
@@ -79,8 +84,8 @@ func (a *App) verifyTurnstile(ctx context.Context, token, remoteIP string) error
 		}
 		return err
 	}
-	var out turnstileVerifyResponse
-	if err := json.NewDecoder(io.LimitReader(res.Body, turnstileResponseLimit)).Decode(&out); err != nil {
+	out, err := parseTurnstileResponse(res.Body)
+	if err != nil {
 		err = fmt.Errorf("%w: invalid response: %v", errTurnstileUnavailable, err)
 		if a.log != nil {
 			a.log.Warn("turnstile verification response failed", "error", err)
@@ -115,6 +120,21 @@ func (a *App) verifyTurnstile(ctx context.Context, token, remoteIP string) error
 		return err
 	}
 	return nil
+}
+
+func parseTurnstileResponse(r io.Reader) (turnstileVerifyResponse, error) {
+	body, err := io.ReadAll(io.LimitReader(r, turnstileResponseLimit+1))
+	if err != nil {
+		return turnstileVerifyResponse{}, fmt.Errorf("failed to read response: %w", err)
+	}
+	if len(body) > turnstileResponseLimit {
+		return turnstileVerifyResponse{}, errors.New("response exceeds size limit")
+	}
+	var out turnstileVerifyResponse
+	if err := json.Unmarshal(body, &out); err != nil {
+		return turnstileVerifyResponse{}, fmt.Errorf("invalid JSON response: %w", err)
+	}
+	return out, nil
 }
 
 func respondTurnstileError(w http.ResponseWriter, err error) {

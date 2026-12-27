@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -482,4 +483,257 @@ func assertBackupRestoreDatabaseContract(t *testing.T, a *App) {
 
 func TestBackupRestoreSQLiteMetadataContract(t *testing.T) {
 	assertBackupRestoreDatabaseContract(t, newTestApp(t))
+}
+
+func TestBackupRestoreReadinessRequiresCommittedSuccess(t *testing.T) {
+	a := newTestApp(t)
+	_, req, data := restoreJobFixture(t, a)
+	job, exec, err := a.admitBackupRestore(t.Context(), "synthetic-admin", req)
+	if err != nil || exec == nil {
+		t.Fatal(err)
+	}
+	defer clear(exec.Identity)
+	a.backupDownloadFile = func(_ context.Context, _ storage.Destination, _, hash, output string, _ storage.Options, _ storage.Credentials) (storage.DownloadReceipt, error) {
+		return storage.DownloadReceipt{SHA256: hash, Bytes: int64(len(data))}, os.WriteFile(output, data, 0o600)
+	}
+	// Simulate a process stopping after validation and before finishBackupUpload.
+	if code := a.executeBackupRestore(t.Context(), *exec); code != "" {
+		t.Fatal(code)
+	}
+	staged, _, err := a.backupReadJob(t.Context(), job.ID)
+	if err != nil || !staged.Restore.Ready || staged.Status != "running" {
+		t.Fatal("missing staging receipt", err)
+	}
+	if backupJobResponse(staged).Restore.Ready {
+		t.Error("uncommitted restore advertised ready")
+	}
+	registry, raw, err := a.backupRegistry(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	registry.Active.Until = a.now().Add(-time.Second)
+	if err := a.backupCAS(t.Context(), a.db, backupRegistryKey, raw, registry); err != nil {
+		t.Fatal(err)
+	}
+	if lease, err := a.claimBackupUpload(t.Context()); err != nil || lease != nil {
+		t.Fatal("unexpected claim", err)
+	}
+	stopped, _, err := a.backupReadJob(t.Context(), job.ID)
+	if err != nil || stopped.Status != "interrupted" || stopped.Restore.Ready || backupJobResponse(stopped).Restore.Ready {
+		t.Fatal("interrupted restore still ready", err)
+	}
+}
+
+func TestBackupRestoreProtectsSourceDuringManualDelete(t *testing.T) {
+	for _, timing := range []string{"before-delete", "before-intent"} {
+		t.Run(timing, func(t *testing.T) {
+			a := newTestApp(t)
+			stopTestWorkers(a)
+			ctx := t.Context()
+			source, req, _ := restoreJobFixture(t, a)
+			deleter := cloneTestApp(a)
+			admit := func() {
+				_, execution, err := a.admitBackupRestore(ctx, "actor", req)
+				if err != nil || execution == nil {
+					t.Fatal("admission", err)
+				}
+				clear(execution.Identity)
+			}
+			if timing == "before-delete" {
+				admit()
+			} else {
+				// Admit on another instance while the first intent is being built.
+				deleter.setNow(func() time.Time {
+					deleter.setNow(a.now)
+					admit()
+					return a.now()
+				})
+			}
+			called := false
+			deleter.backupDeleteRemote = func(ctx context.Context, _ storage.Destination, _, _ string, _ int64, _ storage.Credentials, guard func(context.Context) error) error {
+				called = true
+				return guard(ctx)
+			}
+			if err := deleter.deleteBackupUpload(ctx, source.ID); !errors.Is(err, errBackupJobActive) || called {
+				t.Errorf("delete during restore: remote=%v err=%v", called, err)
+			}
+			stored, _, err := a.backupReadJob(ctx, source.ID)
+			if err != nil || len(stored.Pruned) != 0 || stored.Status != "succeeded" {
+				t.Fatal("source was removed or marked pending", err)
+			}
+		})
+	}
+}
+
+func TestBackupRestoreQueueShutdownClearsSecrets(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	makeExecution := func() backupRestoreExecution {
+		return backupRestoreExecution{Identity: []byte("synthetic-identity"), Secret: []byte("synthetic-password")}
+	}
+	assertCleared := func(e backupRestoreExecution) {
+		t.Helper()
+		for _, b := range [][]byte{e.Identity, e.Secret} {
+			if !bytes.Equal(b, make([]byte, len(b))) {
+				t.Fatal("restore credential retained")
+			}
+		}
+	}
+	queued, full, late := makeExecution(), makeExecution(), makeExecution()
+	if !a.offerBackupRestore(queued) || a.offerBackupRestore(full) {
+		t.Fatal("unexpected queue admission")
+	}
+	assertCleared(full)
+	if string(queued.Secret) != "synthetic-password" || string(queued.Identity) != "synthetic-identity" {
+		t.Fatal("cleared live credentials")
+	}
+	if err := a.Close(); err != nil {
+		t.Fatal(err)
+	}
+	assertCleared(queued)
+	if a.offerBackupRestore(late) || len(a.backupRestoreRequests) != 0 {
+		t.Fatal("queued after shutdown")
+	}
+	assertCleared(late)
+}
+
+// Exercise the same plan and transaction without requiring a browser session
+// in worker tests. Production admits work only through writeWithBackupReauth.
+func (a *App) admitBackupRestore(ctx context.Context, actor string, req backupRestoreRequest) (backupJob, *backupRestoreExecution, error) {
+	job, plan, err := a.prepareBackupRestore(ctx, actor, req)
+	if err != nil || plan == nil {
+		return job, nil, err
+	}
+	tx, err := a.db.BeginTx(ctx, nil)
+	if err != nil {
+		return backupJob{}, nil, err
+	}
+	defer tx.Rollback()
+	if err := a.saveBackupRestoreTx(ctx, tx, job, plan); err != nil {
+		return backupJob{}, nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return backupJob{}, nil, err
+	}
+	return job, plan.execution(req), nil
+}
+
+func TestBackupRestoreAdmissionRollsBackSecondFactor(t *testing.T) {
+	a := newTestApp(t)
+	_, req, _ := restoreJobFixture(t, a)
+	admin := backupLoggedInAdmin(t, a)
+	_, _, totp := loginChallengeFixture(t, a)
+	req.TwoFactorCode = totp
+	const path = "/api/admin/backups/restores"
+	submit := func(want int) {
+		t.Helper()
+		if got := admin.do("POST", path, req, nil); got != want {
+			t.Fatalf("status=%d want=%d", got, want)
+		}
+	}
+	revision := req.DestinationsRevision
+	req.DestinationsRevision = "stale"
+	submit(409)
+	req.DestinationsRevision = revision
+	if _, err := a.db.Exec("CREATE TRIGGER fail_restore_insert BEFORE INSERT ON system_settings WHEN NEW.key LIKE 'backup.job.v1.%' BEGIN SELECT RAISE(ABORT,'synthetic'); END"); err != nil {
+		t.Fatal(err)
+	}
+	submit(500)
+	registry, _, err := a.backupRegistry(t.Context())
+	if err != nil || registry.Active != nil || len(a.backupRestoreRequests) != 0 {
+		t.Fatal("uncommitted restore dispatched", err)
+	}
+	if _, err := a.db.Exec("DROP TRIGGER fail_restore_insert"); err != nil {
+		t.Fatal(err)
+	}
+	submit(202)
+	execution := <-a.backupRestoreRequests
+	defer execution.clearSecrets()
+	submit(403)
+	if err := a.finishBackupUpload(t.Context(), execution.Lease, nil, "synthetic-stop"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestBackupRestoreRechecksAdminSession(t *testing.T) {
+	for _, scenario := range []string{"role", "logout"} {
+		t.Run(scenario, func(t *testing.T) {
+			a := newTestApp(t)
+			_, req, _ := restoreJobFixture(t, a)
+			admin := backupLoggedInAdmin(t, a)
+			r := httptest.NewRequest("POST", "/api/admin/backups/restores", strings.NewReader(jsonEncode(req)))
+			r.AddCookie(admin.cookie)
+			r.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			want := 403
+			a.requireAuth(a.requireSuperAdmin(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				user := currentUser(r)
+				query := "UPDATE users SET role='user' WHERE id=?"
+				if scenario == "logout" {
+					query = "DELETE FROM sessions WHERE user_id=?"
+					want = 401
+				}
+				if _, err := a.db.Exec(query, user.ID); err != nil {
+					t.Fatal(err)
+				}
+				a.handleCreateBackupRestore(w, r)
+			}))).ServeHTTP(w, r)
+			if w.Code != want || len(a.backupRestoreRequests) != 0 {
+				t.Fatal(w.Code, want)
+			}
+			registry, _, err := a.backupRegistry(t.Context())
+			if err != nil || registry.Active != nil {
+				t.Fatal("lease created for stale administrator", err)
+			}
+		})
+	}
+}
+
+func TestBackupRestoreRechecksLeaseAfterDriveRefresh(t *testing.T) {
+	for _, mode := range []string{"cancel", "expire"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newDiscoveryFixture(t, "drive")
+			a, ctx := f.a, t.Context()
+			a.backupDiscoverIndexes = func(context.Context, storage.Destination, []byte, storage.Credentials) ([]storage.RecoveryIndexEntry, error) {
+				return []storage.RecoveryIndexEntry{f.entry}, nil
+			}
+			source := f.run(t, f.create(t, "drive-discovery-before-restore"))
+			if source.Status != "succeeded" {
+				t.Fatal(source.ErrorCode)
+			}
+			_, raw, err := a.loadBackupDestinationState(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := backupRestoreRequest{SourceJobID: source.ID, DiscoveryEntryID: discoveryEntryID(f.entry), DestinationID: f.record.Config.ID, ExpectedSHA256: f.entry.SHA256, DestinationsRevision: backupRevision(raw), RequestID: "drive-restore-after-refresh", Identity: f.identity.String(), Confirm: true}
+			job, execution, err := a.admitBackupRestore(ctx, "actor", req)
+			if err != nil || execution == nil {
+				t.Fatal("admission", err)
+			}
+			defer execution.clearSecrets()
+			refreshed, downloaded := false, false
+			transport := a.backupDriveOAuthClient.Transport
+			a.backupDriveOAuthClient.Transport = backupDriveTestTransport(func(r *http.Request) (*http.Response, error) {
+				refreshed = true
+				if mode == "cancel" {
+					if err := a.cancelBackupUpload(ctx, job.ID); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					a.setNow(func() time.Time { return execution.Lease.Until })
+				}
+				return transport.RoundTrip(r)
+			})
+			a.backupDownloadFile = func(context.Context, storage.Destination, string, string, string, storage.Options, storage.Credentials) (storage.DownloadReceipt, error) {
+				downloaded = true
+				return storage.DownloadReceipt{}, errors.New("unexpected download")
+			}
+			if code := a.executeBackupRestore(ctx, *execution); code != "restore_interrupted" || !refreshed || downloaded {
+				t.Fatalf("refreshed=%t downloaded=%t code=%s", refreshed, downloaded, code)
+			}
+			if files, err := os.ReadDir(a.config().BackupRestoreDir); err != nil || len(files) != 0 {
+				t.Fatal("workspace leaked", err)
+			}
+		})
+	}
 }

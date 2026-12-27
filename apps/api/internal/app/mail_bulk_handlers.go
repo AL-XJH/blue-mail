@@ -2,17 +2,23 @@ package app
 
 import (
 	"context"
+	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"iter"
+	"maps"
 	"net/http"
-	"os"
-	"path/filepath"
+	"net/url"
+	"slices"
 	"strings"
 	"time"
 )
 
 const (
 	bulkMessageMaxIDs = 200
+	flagBatchSize     = 32
 )
 
 // errExternalMirrorFolderRequired：外部导入件只能在该账号的镜像文件夹之间移动。
@@ -99,27 +105,11 @@ func externalIMAPMirrorFolderLeaf(name string) (string, bool) {
 
 // 单封与批量操作共用同一套动作实现，避免两处逻辑走偏。
 func (a *App) applyMessageRead(ctx context.Context, msg *MailMessage, read bool) error {
-	if err := a.updateMessageMaildirFlags(ctx, msg.ID, &read, nil); err != nil {
-		return err
-	}
-	modSeq, err := a.updateMessageModSeq(ctx, msg.ID, msg.FolderID)
-	if err != nil {
-		return err
-	}
-	_, err = a.db.ExecContext(ctx, `UPDATE messages SET is_read=?, imap_modseq=CASE WHEN ? > 0 THEN ? ELSE imap_modseq END, updated_at=? WHERE id=?`, boolInt(read), modSeq, modSeq, a.now().UTC().Format(time.RFC3339Nano), msg.ID)
-	return err
+	return a.updateMessageMaildirFlags(ctx, msg.ID, &read, nil)
 }
 
 func (a *App) applyMessageStar(ctx context.Context, msg *MailMessage, starred bool) error {
-	if err := a.updateMessageMaildirFlags(ctx, msg.ID, nil, &starred); err != nil {
-		return err
-	}
-	modSeq, err := a.updateMessageModSeq(ctx, msg.ID, msg.FolderID)
-	if err != nil {
-		return err
-	}
-	_, err = a.db.ExecContext(ctx, `UPDATE messages SET is_starred=?, imap_modseq=CASE WHEN ? > 0 THEN ? ELSE imap_modseq END, updated_at=? WHERE id=?`, boolInt(starred), modSeq, modSeq, a.now().UTC().Format(time.RFC3339Nano), msg.ID)
-	return err
+	return a.updateMessageMaildirFlags(ctx, msg.ID, nil, &starred)
 }
 
 func (a *App) applyMessageMove(ctx context.Context, msg *MailMessage, folder string) error {
@@ -131,43 +121,32 @@ func (a *App) applyMessageMove(ctx context.Context, msg *MailMessage, folder str
 	if err != nil {
 		return err
 	}
+	return a.moveMessageMaildirChecked(ctx, msg.ID, folderID, msg, maildirMoveScope{localMessage: true, localTarget: true})
+}
+
+func (a *App) moveMessageToFolderID(ctx context.Context, msg *MailMessage, folderID, name string) error {
 	// 外部账号导入件：先把远端也移过去，成功才动本地。远端失败就整体失败，
 	// 避免本地显示已移动、邮箱那边还在原地。
 	if err := a.externalIMAPMoveOnServer(ctx, msg, folderID, name); err != nil {
 		return err
 	}
-	return a.moveMessageMaildir(ctx, msg.ID, folderID)
+	return a.moveMessageMaildirFrom(ctx, msg.ID, folderID, msg)
 }
 
 // 已经在 Trash 里的再删就是彻底删除，否则先移进 Trash —— 与单封删除一致。
 func (a *App) applyMessageDelete(ctx context.Context, msg *MailMessage) error {
-	// 外部导入件在修复去重之前可能留下同一封邮件的多份本地副本（不同文件夹各
-	// 一行）。删除时只处理一行会让另一份继续留在收件箱里，看起来像没删掉。
-	// 这里把同 mailbox、同 Message-ID 的其它副本一起处理。
-	external, externalErr := a.messageHasExternalMapping(ctx, msg.ID)
-	if externalErr != nil {
-		// 查不到映射就不能按「纯本地邮件」处理：那会跳过删除前的账号快照和
-		// twins 清理，留下重复副本；下面还会走错单封删除路径。
-		return externalErr
-	}
-	// twin 判定必须用「删除前」的账号快照：applyMessageDeleteOne 会摘掉这条
-	// 邮件的 external_imap_messages 映射，删完再查就是空集，messageCopyBelongsToSameSource
-	// 会把同 Message-ID 的其它账号副本当成「本地邮件」，连带远端 MOVE/EXPUNGE
-	// （不可逆）。
-	var ownAccounts map[string]bool
-	if external {
-		snapshot, err := a.externalIMAPAccountIDsForMessage(ctx, msg.ID)
-		if err != nil {
-			// 查不到归属就不做 twin 清理：宁可有残留副本，也不能误删别的账号。
-			a.log.Warn("failed to snapshot external accounts before delete", "message", msg.ID, "error", err)
-			return a.applyMessageDeleteOne(ctx, msg)
-		}
-		ownAccounts = snapshot
-	}
-	if err := a.applyMessageDeleteOne(ctx, msg); err != nil {
+	// 远端操作可能摘掉映射。清理副本只能使用操作前的唯一账号快照。
+	ownAccounts, err := a.externalIMAPAccountIDsForMessage(ctx, msg.ID)
+	if err != nil {
 		return err
 	}
-	if external {
+	if len(ownAccounts) > 1 {
+		return errExternalMessageAmbiguousAccount
+	}
+	if err := a.applyMessageDeleteOne(ctx, msg, ownAccounts); err != nil {
+		return err
+	}
+	if len(ownAccounts) == 1 {
 		a.applyMessageDeleteTwins(ctx, msg, ownAccounts)
 	}
 	return nil
@@ -178,10 +157,15 @@ func (a *App) applyMessageDelete(ctx context.Context, msg *MailMessage) error {
 // 否则批量删了回收站里的那份，收件箱里的旧副本还留着，看起来像没删掉。
 // 副本处理失败只记日志，不影响主删除结果。
 func (a *App) applyMessageDeleteTwins(ctx context.Context, msg *MailMessage, ownAccounts map[string]bool) {
-	if strings.TrimSpace(msg.MessageID) == "" {
+	a.deleteUnselectedTwins(ctx, msg, ownAccounts, nil)
+}
+
+func (a *App) deleteUnselectedTwins(ctx context.Context, msg *MailMessage, ownAccounts, selected map[string]bool) {
+	// 不能凭重复的占位符、残缺头或多值头对未选中的邮件执行删除。
+	if normalizeMessageID(msg.MessageID) == "" {
 		return
 	}
-	if ownAccounts == nil {
+	if len(ownAccounts) == 0 {
 		// 调用方没能拿到删除前的归属快照：不做 twin 清理（fail-closed）。
 		return
 	}
@@ -193,58 +177,46 @@ func (a *App) applyMessageDeleteTwins(ctx context.Context, msg *MailMessage, own
 		return
 	}
 	for _, twin := range twins {
-		if !a.messageCopyBelongsToSameSource(ctx, twin, msg.FolderID, ownAccounts) {
+		// 已勾选的邮件由各自的批量结果决定，不能重试失败项或对刚移入回收站的行
+		// 再删一次。永久删除必须由用户明确选中回收站里的那一封。
+		if selected[twin.ID] || isTrashFolderName(twin.Folder) {
 			continue
 		}
-		if twinErr := a.applyMessageDeleteOne(ctx, twin); twinErr != nil {
+		if !a.messageCopyBelongsToSameSource(ctx, twin, ownAccounts) {
+			continue
+		}
+		if twinErr := a.applyMessageDeleteOne(ctx, twin, ownAccounts); twinErr != nil {
 			a.log.Warn("failed to delete duplicate external message copy", "message", twin.ID, "message_id", msg.MessageID, "error", twinErr)
 		}
 	}
 }
 
 // messageCopyBelongsToSameSource 判断同 Message-ID 的另一行是不是「同一封邮件的
-// 重复副本」：同文件夹的旧副本，或被删除邮件所属外部账号的镜像副本，或旧去重
+// 重复副本」：被删除邮件所属外部账号的镜像副本，或旧去重
 // 缺陷留下的普通本地副本。
 //
 // 同 Message-ID 不等于同一份数据：同一封信发给两个外部地址时，两个账号各导入
 // 一行；本地 Sent 也可能有一份（自己发出、只是恰好同 ID）。删 A 账号的邮件
 // 不能连带把 B 账号的远端信 MOVE/EXPUNGE 掉（不可逆的远端误删），也不能顺手
 // 把用户自己发出的副本搬进回收站——只有那份本来就是「导入件副本」时才清。
-func (a *App) messageCopyBelongsToSameSource(ctx context.Context, twin *MailMessage, folderID string, ownAccounts map[string]bool) bool {
-	if strings.TrimSpace(twin.FolderID) != "" && twin.FolderID == folderID {
-		return true
-	}
-	if len(ownAccounts) == 0 {
-		// 删除的是本地邮件，同 Message-ID 的另一行照旧处理。
-		return true
-	}
-	mapped := false
-	rows, err := a.db.QueryContext(ctx, `SELECT DISTINCT account_id FROM external_imap_messages WHERE local_message_id=?`, twin.ID)
+func (a *App) messageCopyBelongsToSameSource(ctx context.Context, twin *MailMessage, ownAccounts map[string]bool) bool {
+	// 多个账号可共用同一本地文件夹。必须先查完全部映射，不能仅凭文件夹
+	// 相同或其中一条映射匹配就删除其它账号也在使用的副本。
+	accounts, err := a.externalIMAPAccountIDsForMessage(ctx, twin.ID)
 	if err != nil {
 		a.log.Warn("failed to load mapping for duplicate copy", "message", twin.ID, "error", err)
 		return false
 	}
-	defer rows.Close()
-	for rows.Next() {
-		var accountID string
-		if err := rows.Scan(&accountID); err != nil {
-			continue
+	if len(accounts) > 0 {
+		for id := range accounts {
+			if !ownAccounts[id] {
+				return false
+			}
 		}
-		mapped = true
-		if ownAccounts[accountID] {
-			return true
-		}
+		return true
 	}
-	if err := rows.Err(); err != nil {
-		// 映射读不全时无法判断归属，保守地不删除。
-		a.log.Warn("failed to load mapping for duplicate copy", "message", twin.ID, "error", err)
-		return false
-	}
-	if mapped {
-		// 映射到别的账号：那是另一个邮箱里的同一封信，不能碰。
-		return false
-	}
-	// 没有映射、也不在同一个文件夹：旧去重缺陷留下的副本照旧清掉，
+	// 没有映射时，即便与导入件同文件夹，也要保护用户自己的邮件。
+	// 旧去重缺陷留下的普通本地副本照旧清掉，
 	// 但自己发出的信（已发送/草稿/发件箱）是真数据，不当作重复副本。
 	return !userAuthoredFolderName(twin.Folder)
 }
@@ -265,16 +237,21 @@ func userAuthoredFolderName(name string) bool {
 	return false
 }
 
-// applyMessageDeleteLocalWithTwins 是批量删除里「远端已批量删掉、只剩本地」
-// 的收尾：本地删一行后还要处理同 Message-ID 的老副本，保持与单封一致。
-func (a *App) applyMessageDeleteLocalWithTwins(ctx context.Context, msg *MailMessage, external bool, ownAccounts map[string]bool) error {
-	if err := a.applyMessageDeleteLocal(ctx, msg); err != nil {
-		return err
+// 批量远端操作已完成。指定镜像时直接移入镜像，否则按选中时的文件夹执行本地删除。
+func (a *App) finishBulkDelete(ctx context.Context, msg *MailMessage, accountID, mirrorID string, selected map[string]bool) error {
+	var err error
+	if mirrorID != "" {
+		err = a.moveMessageMaildirFrom(ctx, msg.ID, mirrorID, msg)
+	} else if accountID != "" && isTrashFolderName(msg.Folder) {
+		// 批量远端删除已成功，沿用删除前的账号快照确认镜像归属。
+		err = a.deleteMessageVersion(ctx, msg, nil, accountID)
+	} else {
+		err = a.finishTrashMove(ctx, msg, accountID == "")
 	}
-	if external {
-		a.applyMessageDeleteTwins(ctx, msg, ownAccounts)
+	if err == nil && accountID != "" {
+		a.deleteUnselectedTwins(ctx, msg, map[string]bool{accountID: true}, selected)
 	}
-	return nil
+	return err
 }
 
 // externalIMAPAccountIDsForMessage 返回一条消息在删除前映射到的外部账号集合。
@@ -297,22 +274,17 @@ func (a *App) externalIMAPAccountIDsForMessage(ctx context.Context, messageID st
 	return out, rows.Err()
 }
 
-func (a *App) messageHasExternalMapping(ctx context.Context, messageID string) (bool, error) {
-	var exists int
-	if err := a.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM external_imap_messages WHERE local_message_id=?`, messageID).Scan(&exists); err != nil {
-		return false, err
-	}
-	return exists > 0, nil
-}
+// 显式排除空 Message-ID，让 SQLite 用 (mailbox_id,message_id) 部分索引定位副本。
+const otherMessageCopiesSQL = `SELECT m.id,m.mailbox_id,COALESCE(m.folder_id,''),COALESCE(f.name,''),m.is_read,m.is_starred,m.message_id,m.imap_uid,m.imap_modseq
+		FROM messages m LEFT JOIN folders f ON f.id=m.folder_id
+		WHERE m.mailbox_id=? AND m.message_id<>'' AND m.message_id=? AND m.id<>?`
 
 // otherMessageCopies 找同邮箱里 Message-ID 相同的其它本地副本。
 func (a *App) otherMessageCopies(ctx context.Context, mailboxID, messageID, excludeID string) ([]*MailMessage, error) {
 	if messageID == "" {
 		return nil, nil
 	}
-	rows, err := a.db.QueryContext(ctx, `SELECT m.id,m.mailbox_id,COALESCE(m.folder_id,''),COALESCE(f.name,''),m.is_read,m.is_starred,m.message_id
-		FROM messages m LEFT JOIN folders f ON f.id=m.folder_id
-		WHERE m.mailbox_id=? AND m.message_id=? AND m.id<>?`, mailboxID, messageID, excludeID)
+	rows, err := a.db.QueryContext(ctx, otherMessageCopiesSQL, mailboxID, messageID, excludeID)
 	if err != nil {
 		return nil, err
 	}
@@ -321,7 +293,7 @@ func (a *App) otherMessageCopies(ctx context.Context, mailboxID, messageID, excl
 	for rows.Next() {
 		var item MailMessage
 		var read, starred int
-		if err := rows.Scan(&item.ID, &item.MailboxID, &item.FolderID, &item.Folder, &read, &starred, &item.MessageID); err != nil {
+		if err := rows.Scan(&item.ID, &item.MailboxID, &item.FolderID, &item.Folder, &read, &starred, &item.MessageID, &item.IMAPUID, &item.IMAPModSeq); err != nil {
 			return nil, err
 		}
 		item.IsRead, item.IsStarred = intBool(read), intBool(starred)
@@ -333,7 +305,7 @@ func (a *App) otherMessageCopies(ctx context.Context, mailboxID, messageID, excl
 	return out, nil
 }
 
-func (a *App) applyMessageDeleteOne(ctx context.Context, msg *MailMessage) error {
+func (a *App) applyMessageDeleteOne(ctx context.Context, msg *MailMessage, ownAccounts map[string]bool) error {
 	// 外部导入件要跟着邮箱一起动：第一下移到远端回收站，回收站里再删就是
 	// 远端 \Deleted + EXPUNGE。本地也放进镜像回收站，外部视图才看得到。
 	mappings, mapErr := a.externalIMAPMappingsForMessage(ctx, msg.ID)
@@ -344,12 +316,19 @@ func (a *App) applyMessageDeleteOne(ctx context.Context, msg *MailMessage) error
 		a.log.Warn("failed to read external imap mappings before delete", "message", msg.ID, "error", mapErr)
 		return externalIMAPRemoteError("读取外部邮件同步状态失败，请稍后重试")
 	}
+	// 快照之后新增或换绑的账号不能参与本次 MOVE/EXPUNGE，包括同 ID 副本。
+	for _, mapping := range mappings {
+		if !ownAccounts[mapping.AccountID] {
+			return errExternalMessageAmbiguousAccount
+		}
+	}
 	if len(mappings) > 0 {
 		accountID := mappings[0].AccountID
 		if isTrashFolderName(msg.Folder) {
 			if err := a.externalIMAPDeleteOnServer(ctx, msg); err != nil {
 				return err
 			}
+			return a.deleteMessageVersion(ctx, msg, nil, accountID)
 		} else {
 			// 远端没有 Trash 角色时 externalIMAPMoveOnServer 会静默只做本地移动，
 			// 用户以为服务器上的信也删了。这里直接拒绝并说明原因。
@@ -361,55 +340,346 @@ func (a *App) applyMessageDeleteOne(ctx context.Context, msg *MailMessage) error
 				return err
 			}
 			if hasMirror {
-				return a.moveMessageMaildir(ctx, msg.ID, trashID)
+				return a.moveMessageMaildirFrom(ctx, msg.ID, trashID, msg)
 			}
 		}
 	}
-	return a.applyMessageDeleteLocal(ctx, msg)
+	if len(mappings) == 0 {
+		return a.applyMessageDeleteLocal(ctx, msg)
+	}
+	return a.finishTrashMove(ctx, msg, false)
 }
 
 // applyMessageDeleteLocal 只动本地：Trash 里的彻底删文件+记墓碑，否则移进
 // 本地 Trash。远端操作由调用方先做（单封逐条、批量按文件夹合并）。
 func (a *App) applyMessageDeleteLocal(ctx context.Context, msg *MailMessage) error {
-	if isTrashFolderName(msg.Folder) {
-		// 文件删不掉就不能删库里的行：否则下一轮 maildir 同步会把文件
-		// 当成新邮件重新导入，「清空垃圾箱」5 秒后自己撤销。
-		if err := a.deleteMessageMaildirFile(ctx, msg.ID); err != nil {
-			return fmt.Errorf("failed to remove maildir file: %w", err)
-		}
-		a.deleteMessageFiles(ctx, msg.ID)
-		// 外部导入件要留远端 UID 墓碑并摘掉映射，否则下一轮同步会把删掉的信
-		// 当成「没导入过」重新拉回来。
-		a.recordExternalIMAPDeletion(ctx, msg.ID)
-		a.cancelScheduledSendsForDeletedDraft(ctx, msg.ID)
-		if _, err := a.db.ExecContext(ctx, `DELETE FROM messages WHERE id=?`, msg.ID); err != nil {
-			return err
-		}
-		_, _ = a.bumpFolderModSeq(ctx, msg.FolderID)
-		return nil
+	return a.finishTrashMove(ctx, msg, true)
+}
+
+func (a *App) finishTrashMove(ctx context.Context, msg *MailMessage, requireLocal bool) error {
+	// 自建文件夹也可能叫「外部 · 工作 · 已删除」。没有远端映射时只认系统名。
+	if strings.EqualFold(msg.Folder, "Trash") {
+		return a.permanentlyDeleteMessage(ctx, msg)
 	}
 	trashID, err := a.ensureFolder(ctx, msg.MailboxID, "Trash")
 	if err != nil {
 		return err
 	}
-	return a.moveMessageMaildir(ctx, msg.ID, trashID)
+	return a.moveMessageMaildirChecked(ctx, msg.ID, trashID, msg, maildirMoveScope{localMessage: requireLocal})
+}
+
+// ids 已去重。固定顺序加锁，避免交叠批次互等。读完并释放数据库连接后，
+// 仍在同一组消息锁内复核归属并写回，调用方在解锁后再同步远端。
+func (a *App) withLockedFlagStates(ctx context.Context, ids []string, scope *flagWriteScope, apply func(map[string]maildirMessageState) error) error {
+	locks := slices.Clone(ids)
+	slices.Sort(locks)
+	args := make([]any, 0, len(ids))
+	for _, id := range locks {
+		defer a.lockMaildirMessage(id)()
+		args = append(args, id)
+	}
+	query := `SELECT m.id,COALESCE(m.mailbox_id,''),COALESCE(m.folder_id,''),m.raw_path,m.is_read,m.is_starred FROM messages m WHERE m.id IN (?` + strings.Repeat(",?", len(ids)-1) + `)`
+	// 等锁期间星标、标签、正文或外部映射都可能变化。复用选取候选时的条件与时间边界。
+	query, args = scope.guard(query, args)
+	rows, err := a.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	states := make(map[string]maildirMessageState, len(ids))
+	for rows.Next() {
+		var id string
+		var state maildirMessageState
+		var read, starred int
+		if err := rows.Scan(&id, &state.MailboxID, &state.FolderID, &state.RawPath, &read, &starred); err != nil {
+			return err
+		}
+		state.IsRead, state.IsStarred = intBool(read), intBool(starred)
+		states[id] = state
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	return apply(states)
+}
+
+// 仅合并连续的无文件邮件。跨文件夹的组由 setFilelessFlagsBatch 分配各自的
+// MODSEQ，涉及文件改名时则在请求中的原位置处理，避免后续邮件抢先提交。
+func flagUpdateGroups(ids []string, states map[string]maildirMessageState, batchFileless bool) iter.Seq[[]string] {
+	return func(yield func([]string) bool) {
+		for len(ids) > 0 {
+			n := 1
+			if batchFileless && states[ids[0]].RawPath == "" {
+				for n < len(ids) && states[ids[n]].RawPath == "" {
+					n++
+				}
+			}
+			if !yield(ids[:n:n]) {
+				return
+			}
+			ids = ids[n:]
+		}
+	}
+}
+
+const activeFlagOwner = `EXISTS(SELECT 1 FROM mailboxes mb JOIN domains d ON d.id=mb.domain_id
+ WHERE mb.id=m.mailbox_id AND mb.user_id=? AND mb.status='active' AND d.status='active')`
+
+// 复用选中时的账号。一个账号可有多个目录；换绑、解绑、新增第二账号
+// 都不能让旧请求改动邮件。纯本地批次只需按 local_message_id 查一次索引。
+func bulkFlagScope(userID string, ids []string, owned map[string]*MailMessage) flagWriteScope {
+	scope := flagWriteScope{where: activeFlagOwner, args: []any{userID}}
+	var cases strings.Builder
+	for _, id := range ids {
+		if account := owned[id].ExternalAccountID; account != "" {
+			cases.WriteString(" WHEN ? THEN ?")
+			scope.args = append(scope.args, id, account)
+		}
+	}
+	if cases.Len() == 0 {
+		scope.where += " AND NOT EXISTS (SELECT 1 FROM external_imap_messages em WHERE em.local_message_id=m.id)"
+	} else {
+		scope.where += ` AND (SELECT CASE WHEN COUNT(*)=0 THEN '' WHEN MIN(em.account_id)=MAX(em.account_id) THEN MIN(em.account_id) END
+ FROM external_imap_messages em WHERE em.local_message_id=m.id)=CASE m.id` + cases.String() + " ELSE '' END"
+	}
+	return scope
+}
+
+func (a *App) applyBulkFlags(ctx context.Context, userID string, ids []string, action string, owned map[string]*MailMessage) (map[string]bool, error) {
+	updated := make(map[string]bool, len(ids))
+	scope := bulkFlagScope(userID, ids, owned)
+	err := a.withLockedFlagStates(ctx, ids, &scope, func(states map[string]maildirMessageState) error {
+		pending := make([]string, 0, len(ids))
+		star := action == "star" || action == "unstar"
+		value := action == "read" || action == "star"
+		for _, id := range ids {
+			state, ok := states[id]
+			if !ok || state.MailboxID != owned[id].MailboxID {
+				continue
+			}
+			current := state.IsRead
+			if star {
+				current = state.IsStarred
+			}
+			if state.RawPath == "" && current == value {
+				updated[id] = true
+				continue
+			}
+			pending = append(pending, id)
+		}
+		for group := range flagUpdateGroups(pending, states, a.config().DBDriver == databaseDriverSQLite) {
+			if len(group) > 1 {
+				committed, _ := a.setFilelessFlagsBatch(ctx, states, group, star, value, &scope)
+				if committed {
+					for _, id := range group {
+						updated[id] = true
+					}
+					continue
+				}
+			}
+			for _, id := range group {
+				state := states[id]
+				read, starred := state.IsRead, state.IsStarred
+				if star {
+					starred = value
+				} else {
+					read = value
+				}
+				updated[id] = a.persistScopedFlagsLocked(ctx, id, state, read, starred, &scope) == nil
+			}
+		}
+		return nil
+	})
+	return updated, err
+}
+
+// 只返回固定提示，不能把文件路径、数据库错误或远端响应发给客户端。
+type bulkFailureDetail struct {
+	ID      string `json:"id"`
+	Code    string `json:"code"`
+	Message string `json:"message"`
+}
+
+func bulkFailureSummary(details []bulkFailureDetail) string {
+	if len(details) == 0 {
+		return ""
+	}
+	counts := make(map[string]int)
+	var reasons []string
+	for _, detail := range details {
+		if counts[detail.Message] == 0 {
+			reasons = append(reasons, detail.Message)
+		}
+		counts[detail.Message]++
+	}
+	// 单一原因保留原提示。混合失败按原因首次出现的顺序汇总。
+	if len(reasons) == 1 {
+		return reasons[0]
+	}
+	for i, reason := range reasons {
+		reasons[i] = fmt.Sprintf("%s（%d 封）", reason, counts[reason])
+	}
+	return strings.Join(reasons, "；")
+}
+
+var errLocalMessageMirrorTarget = errors.New("本地邮件不能移入外部邮箱镜像文件夹")
+
+type messageMoveTarget struct {
+	id, name string
+	err      error
+}
+
+// 显式移动只查已有文件夹。聚合视图下不同邮箱可能没有同名目标，
+// 也不能把本地邮件移进镜像，或把导入件移到另一账号的镜像。
+func (a *App) resolveBulkMoveTarget(ctx context.Context, mailboxID, accountID, name string, existingOnly bool) messageMoveTarget {
+	if accountID != "" && isSystemFolderName(name) {
+		mirror, ok := a.externalIMAPMirrorFolderNameForRole(ctx, accountID, name)
+		if !ok {
+			return messageMoveTarget{err: errExternalMirrorFolderRequired}
+		}
+		name = mirror
+	}
+	if !existingOnly && accountID == "" {
+		id, err := a.ensureFolder(ctx, mailboxID, name)
+		return messageMoveTarget{id: id, name: name, err: err}
+	}
+	return a.lookupMoveTarget(ctx, mailboxID, accountID, name)
+}
+
+func (a *App) lookupMoveTarget(ctx context.Context, mailboxID, accountID, name string) messageMoveTarget {
+	var target messageMoveTarget
+	var mirror, sameAccount bool
+	target.err = a.db.QueryRowContext(ctx, `SELECT f.id,f.name,
+		EXISTS(SELECT 1 FROM external_imap_folder_states fs WHERE fs.local_folder_id=f.id),
+		EXISTS(SELECT 1 FROM external_imap_folder_states fs WHERE fs.local_folder_id=f.id AND fs.account_id=?)
+		FROM folders f WHERE f.mailbox_id=? AND lower(f.name)=lower(?)`, accountID, mailboxID, name).Scan(&target.id, &target.name, &mirror, &sameAccount)
+	if target.err == nil {
+		if accountID != "" && !sameAccount {
+			target.err = errExternalMirrorFolderRequired
+		} else if accountID == "" && (mirror || maildirFolderIsExternalMirror(target.name)) {
+			target.err = errLocalMessageMirrorTarget
+		}
+	}
+	return target
+}
+
+// applyBulkLabel resolves existing labels in each active owned mailbox. Missing
+// messages and external imports stay absent from the map. A false entry means
+// that the message is visible but its mailbox has no unique matching label.
+func (a *App) applyBulkLabel(ctx context.Context, userID string, ids []string, labelID string, add bool) (map[string]bool, error) {
+	match := "l.id=?"
+	if name, aggregate := strings.CutPrefix(labelID, "all:"); aggregate {
+		match = "lower(l.name)=lower(?)"
+		labelID = strings.TrimSpace(name)
+	}
+	args := []any{labelID, userID}
+	for _, id := range ids {
+		args = append(args, id)
+	}
+	tx, err := a.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	rows, err := tx.QueryContext(ctx, `SELECT m.id,COALESCE(MIN(l.id),''),COUNT(l.id),COUNT(ml.label_id)
+ FROM messages m JOIN mailboxes mb ON mb.id=m.mailbox_id JOIN domains d ON d.id=mb.domain_id
+ LEFT JOIN mail_labels l ON l.mailbox_id=m.mailbox_id AND `+match+`
+ LEFT JOIN message_labels ml ON ml.message_id=m.id AND ml.label_id=l.id
+ WHERE mb.user_id=? AND mb.status='active' AND d.status='active'
+ AND NOT EXISTS (SELECT 1 FROM external_imap_messages em WHERE em.local_message_id=m.id)
+ AND m.id IN (?`+strings.Repeat(",?", len(ids)-1)+`) GROUP BY m.id`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	resolved := make(map[string]bool, len(ids))
+	var pairs []any
+	for rows.Next() {
+		var id, label string
+		var matches, linked int
+		if err := rows.Scan(&id, &label, &matches, &linked); err != nil {
+			return nil, err
+		}
+		resolved[id] = matches == 1
+		if matches == 1 && (linked > 0) != add {
+			pairs = append(pairs, id, label)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	// Only write links whose state must change. Retried requests preserve
+	// creation dates and count already-satisfied items as successful.
+	if count := len(pairs) / 2; count > 0 {
+		values := strings.TrimSuffix(strings.Repeat("(?,?),", count), ",")
+		query := `WITH targets(mid,lid) AS (VALUES ` + values + `) `
+		if add {
+			query += `INSERT INTO message_labels(message_id,label_id,created_at) SELECT mid,lid,? FROM targets`
+			pairs = append(pairs, a.now().UTC().Format(time.RFC3339Nano))
+		} else {
+			query += `DELETE FROM message_labels WHERE (message_id,label_id) IN (SELECT mid,lid FROM targets)`
+		}
+		result, err := tx.ExecContext(ctx, query, pairs...)
+		if err != nil {
+			return nil, err
+		}
+		if n, err := result.RowsAffected(); err != nil {
+			return nil, err
+		} else if n != int64(count) {
+			return nil, errors.New("incomplete bulk label update")
+		}
+	}
+	return resolved, tx.Commit()
+}
+
+// 必须先读完请求再执行批量写入，避免忽略尾随的预览或筛选条件。
+func decodeMailAction(r *http.Request, dst any) error {
+	defer r.Body.Close()
+	decoder := json.NewDecoder(http.MaxBytesReader(nil, r.Body, maxJSONRequestBodyBytes))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(dst); err != nil || decoder.Decode(new(json.RawMessage)) != io.EOF {
+		return errors.New("invalid mail action request")
+	}
+	return nil
 }
 
 func (a *App) handleBulkMessageAction(w http.ResponseWriter, r *http.Request) {
 	user := currentUser(r)
 	var req struct {
-		IDs               []string `json:"ids"`
-		Action            string   `json:"action"`
-		ExternalAccountID string   `json:"externalAccountId"`
+		IDs               mailActionField[[]string] `json:"ids"`
+		Action            mailActionField[string]   `json:"action"`
+		LabelID           mailActionField[string]   `json:"labelId"`
+		Folder            mailActionField[string]   `json:"folder"`
+		ExternalAccountID mailActionField[string]   `json:"externalAccountId"`
 	}
-	if err := decodeJSON(r, &req); err != nil {
+	if err := decodeMailAction(r, &req); err != nil {
 		badRequest(w, err)
 		return
 	}
-	action := strings.ToLower(strings.TrimSpace(req.Action))
+	action := strings.ToLower(strings.TrimSpace(req.Action.value))
 	var folder string
 	switch action {
+	case "label", "unlabel":
+		// The bulk route already requires mail.messages.organize. Label changes also
+		// require the permission checked by the single-message label routes.
+		if !userHasPermission(user, PermissionMailLabels) {
+			respondError(w, http.StatusForbidden, "permission required")
+			return
+		}
+		req.LabelID.value = strings.TrimSpace(req.LabelID.value)
+		if strings.TrimSpace(strings.TrimPrefix(req.LabelID.value, "all:")) == "" {
+			badRequest(w, errors.New("label id is required"))
+			return
+		}
 	case "read", "unread", "star", "unstar", "delete":
+	case "move":
+		folder = req.Folder.value
 	case "archive":
 		folder = "Archive"
 	case "unarchive":
@@ -428,7 +698,7 @@ func (a *App) handleBulkMessageAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	normalizedFolder := ""
-	if folder != "" {
+	if action == "move" || folder != "" {
 		var err error
 		normalizedFolder, err = normalizeFolderNameForUser(folder)
 		if err != nil {
@@ -437,9 +707,9 @@ func (a *App) handleBulkMessageAction(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	seen := make(map[string]bool, len(req.IDs))
-	ids := make([]string, 0, len(req.IDs))
-	for _, id := range req.IDs {
+	seen := make(map[string]bool, len(req.IDs.value))
+	ids := make([]string, 0, len(req.IDs.value))
+	for _, id := range req.IDs.value {
 		id = strings.TrimSpace(id)
 		if id == "" || seen[id] {
 			continue
@@ -458,6 +728,27 @@ func (a *App) handleBulkMessageAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if action == "label" || action == "unlabel" {
+		resolved, err := a.applyBulkLabel(r.Context(), user.ID, ids, req.LabelID.value, action == "label")
+		if err != nil {
+			a.log.Warn("bulk label update failed", "error", err)
+			respondError(w, http.StatusInternalServerError, "failed to update message labels")
+			return
+		}
+		missing, failed := []string{}, []string{}
+		details := []bulkFailureDetail{}
+		for _, id := range ids {
+			if ok, visible := resolved[id]; !visible {
+				missing = append(missing, id)
+			} else if !ok {
+				failed = append(failed, id)
+				details = append(details, bulkFailureDetail{ID: id, Code: "label_not_found", Message: "该邮箱中没有可用的目标标签"})
+			}
+		}
+		respondBulkMessageAction(w, len(resolved)-len(failed), missing, failed, details)
+		return
+	}
+
 	// 只处理属于当前用户的邮件；别人的 id 直接当不存在，不回显存在性。
 	args := make([]any, 0, len(ids)+1)
 	args = append(args, user.ID)
@@ -466,103 +757,112 @@ func (a *App) handleBulkMessageAction(w http.ResponseWriter, r *http.Request) {
 		marks = append(marks, "?")
 		args = append(args, id)
 	}
-	query := `SELECT m.id,m.mailbox_id,COALESCE(m.folder_id,''),COALESCE(f.name,''),m.is_read,m.is_starred,COALESCE(m.message_id,'') FROM messages m JOIN mailboxes mb ON mb.id=m.mailbox_id LEFT JOIN folders f ON f.id=m.folder_id WHERE mb.user_id=? AND m.id IN (` + strings.Join(marks, ",") + `)`
+	// 在同一快照中核对归属和所有账号映射，不能按请求中的账号过滤。
+	// 同一账号可映射多个目录，只有出现不同账号才拒绝操作。
+	flagAction := action == "read" || action == "unread" || action == "star" || action == "unstar"
+	columns, folderJoin := "COALESCE(m.folder_id,''),COALESCE(f.name,''),COALESCE(m.message_id,''),m.imap_uid,m.imap_modseq", " LEFT JOIN folders f ON f.id=m.folder_id"
+	bulkTrash := action == "delete" && len(ids) > 1 && a.config().DBDriver == databaseDriverSQLite
+	if action == "delete" {
+		columns += ",CASE WHEN m.raw_path='' THEN 0 ELSE 1 END"
+	}
+	if flagAction {
+		// 标记操作在加锁后重读实际状态，这里只判断是否适合合并批次。
+		columns, folderJoin = "CASE WHEN m.raw_path='' THEN 0 ELSE 1 END", ""
+	}
+	query := `SELECT m.id,m.mailbox_id,em.account_id,` + columns + ` FROM messages m
+ JOIN mailboxes mb ON mb.id=m.mailbox_id JOIN domains d ON d.id=mb.domain_id` + folderJoin + `
+ LEFT JOIN external_imap_messages em ON em.local_message_id=m.id
+ WHERE mb.user_id=? AND mb.status='active' AND d.status='active' AND m.id IN (` + strings.Join(marks, ",") + `)`
 	rows, err := a.db.QueryContext(r.Context(), query, args...)
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to load messages")
 		return
 	}
-	owned := map[string]*MailMessage{}
+	owned := make(map[string]*MailMessage, len(ids))
+	externalAccounts := map[string]string{}
+	ambiguousExternal := map[string]bool{}
+	fileless := true
 	for rows.Next() {
 		var msg MailMessage
-		var read, starred int
-		if err := rows.Scan(&msg.ID, &msg.MailboxID, &msg.FolderID, &msg.Folder, &read, &starred, &msg.MessageID); err != nil {
+		var account sql.NullString
+		if flagAction {
+			var hasFile int
+			err = rows.Scan(&msg.ID, &msg.MailboxID, &account, &hasFile)
+			fileless = fileless && hasFile == 0
+		} else if action == "delete" {
+			var hasFile int
+			err = rows.Scan(&msg.ID, &msg.MailboxID, &account, &msg.FolderID, &msg.Folder, &msg.MessageID, &msg.IMAPUID, &msg.IMAPModSeq, &hasFile)
+			fileless = fileless && hasFile == 0
+		} else {
+			err = rows.Scan(&msg.ID, &msg.MailboxID, &account, &msg.FolderID, &msg.Folder, &msg.MessageID, &msg.IMAPUID, &msg.IMAPModSeq)
+		}
+		if err != nil {
 			rows.Close()
 			respondError(w, http.StatusInternalServerError, "failed to load messages")
 			return
 		}
-		msg.IsRead, msg.IsStarred = intBool(read), intBool(starred)
 		owned[msg.ID] = &msg
+		if account.Valid {
+			if prev, ok := externalAccounts[msg.ID]; ok && prev != account.String {
+				ambiguousExternal[msg.ID] = true
+			}
+			externalAccounts[msg.ID] = account.String
+			msg.ExternalAccountID = account.String
+		}
 	}
-	rows.Close()
 	if err := rows.Err(); err != nil {
+		rows.Close()
 		respondError(w, http.StatusInternalServerError, "failed to load messages")
 		return
 	}
-
-	// 外部映射件的移动/删除先把远端批量做完（每账号/镜像文件夹一条连接），
-	// 本地循环里就只挪 maildir，不然 200 封会开 200 次 IMAP。
-	// 映射按 local_message_id→account_id 记下来：一封导入件该去哪由它自己所属
-	// 账号的镜像文件夹决定，不能拿普通文件夹名兜底（Gmail/QQ 没有 Archive，
-	// 搬进普通 Archive 后外部视图按 folder_id 过滤就再也看不到这封信）。
-	externalAccounts := map[string]string{}
-	// 同一 local_message_id 可能被两个外部账号同时引用（跨账号重复导入）。
-	// 批量路径（远端 MOVE、镜像文件夹、twins 清理）只认一个 account_id，
-	// 猜哪个都会让另一个账号的视图里这封信消失，所以这类邮件单独拎出来报错。
-	ambiguousExternal := map[string]bool{}
-	if len(ids) > 0 {
-		marks := make([]string, 0, len(ids))
-		args := make([]any, 0, len(ids)+1)
+	rows.Close()
+	// 只合并同一本地 Trash 的选中项。先排除所有映射（含多账号），
+	// 再由清空文件夹共用的事务复核路径、版本、归属、映射及排期。
+	if bulkTrash && fileless && len(externalAccounts) == 0 && len(owned) > 1 && a.deleteSelectedLocalTrash(r.Context(), owned) {
+		missing := []string{}
 		for _, id := range ids {
-			marks = append(marks, "?")
-			args = append(args, id)
-		}
-		query := `SELECT DISTINCT local_message_id,account_id FROM external_imap_messages WHERE local_message_id IN (` + strings.Join(marks, ",") + `)`
-		// 不按 req.ExternalAccountID 过滤：归属必须以实际映射为准。否则混批次、
-		// 或客户端传来的过滤值与真实归属不一致时，导入件不在 map 里，移动会走
-		// 默认分支只改本地文件夹，外部视图里这封信就消失了。
-		rows, err := a.db.QueryContext(r.Context(), query, args...)
-		if err != nil {
-			// 以前这里是 `if err == nil { ... }`：查询瞬时失败就当「没有导入件」，
-			// 于是导入件被按普通本地邮件搬走/删掉，接口还回 ok=true。
-			respondError(w, http.StatusInternalServerError, "failed to load external message mappings")
-			return
-		}
-		for rows.Next() {
-			var id, accountID string
-			if err := rows.Scan(&id, &accountID); err != nil {
-				rows.Close()
-				respondError(w, http.StatusInternalServerError, "failed to load external message mappings")
-				return
+			if owned[id] == nil {
+				missing = append(missing, id)
 			}
-			if prev, ok := externalAccounts[id]; ok && prev != accountID {
-				ambiguousExternal[id] = true
-				continue
-			}
-			externalAccounts[id] = accountID
 		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
-			respondError(w, http.StatusInternalServerError, "failed to load external message mappings")
-			return
-		}
-		rows.Close()
+		respondBulkMessageAction(w, len(owned), missing, []string{}, []bulkFailureDetail{})
+		return
 	}
 	for id := range ambiguousExternal {
 		delete(externalAccounts, id)
 	}
-	mirrorForAccount := map[string]string{}
-	mirrorFolderFor := func(accountID string) string {
-		if mirror, ok := mirrorForAccount[accountID]; ok {
-			return mirror
-		}
-		mirror := ""
-		if folder != "" {
-			if name, ok := a.externalIMAPMirrorFolderNameForRole(r.Context(), accountID, folder); ok {
-				mirror = name
+	flagged := make(map[string]bool)
+	if flagAction {
+		targets := make([]string, 0, len(owned))
+		for _, id := range ids {
+			if owned[id] != nil && !ambiguousExternal[id] {
+				targets = append(targets, id)
 			}
 		}
-		mirrorForAccount[accountID] = mirror
-		return mirror
+		// 每封映射邮件额外绑定 ID 和账号，给 SQLite 的 999 个参数上限留足空间。
+		// 若文件在预查后创建，锁内仍通过 flagUpdateGroups 逐封改名。
+		batchSize := flagBatchSize
+		if fileless && a.config().DBDriver == databaseDriverSQLite {
+			batchSize = bulkMessageMaxIDs
+			if len(externalAccounts) > 0 {
+				batchSize = min(batchSize, (999-4)/6)
+			}
+		}
+		for batch := range slices.Chunk(targets, batchSize) {
+			updated, err := a.applyBulkFlags(r.Context(), user.ID, batch, action, owned)
+			if err != nil {
+				a.log.Warn("failed to load bulk flag state", "error", err)
+				continue
+			}
+			for id, ok := range updated {
+				flagged[id] = ok
+			}
+		}
 	}
 	remoteFailed := map[string]error{}
-	batchDeleted := map[string]bool{}
-	type deleteBatchTarget struct {
-		folderID  string
-		hasMirror bool
-	}
-	batchMoved := map[string]deleteBatchTarget{}
-	folderIDs := map[string]string{}
+	noTrash := errors.New(externalIMAPNoTrashMessage)
+	// 已完成远端操作的邮件对应的本地目标。空值代表使用默认删除逻辑。
+	batchTargets := map[string]string{}
 	if action == "delete" && len(externalAccounts) > 0 {
 		var trashMessages []*MailMessage
 		for id := range externalAccounts {
@@ -576,7 +876,7 @@ func (a *App) handleBulkMessageAction(w http.ResponseWriter, r *http.Request) {
 			}
 			for _, msg := range trashMessages {
 				if remoteFailed[msg.ID] == nil {
-					batchDeleted[msg.ID] = true
+					batchTargets[msg.ID] = ""
 				}
 			}
 		}
@@ -594,51 +894,45 @@ func (a *App) handleBulkMessageAction(w http.ResponseWriter, r *http.Request) {
 		for accountID, list := range byAccount {
 			if hasRemoteTrash, known := a.externalIMAPRemoteTrashState(r.Context(), accountID); known && !hasRemoteTrash {
 				for _, msg := range list {
-					remoteFailed[msg.ID] = externalIMAPRemoteError(externalIMAPNoTrashMessage)
+					remoteFailed[msg.ID] = noTrash
 				}
 				continue
 			}
-			trashID, hasMirror := a.externalIMAPMirrorFolderIDForRole(r.Context(), accountID, "Trash")
+			trashID, _ := a.externalIMAPMirrorFolderIDForRole(r.Context(), accountID, "Trash")
 			movedFailed := a.externalIMAPMoveManyOnServer(r.Context(), list, trashID, "Trash")
 			for id, itemErr := range movedFailed {
 				remoteFailed[id] = itemErr
 			}
 			for _, msg := range list {
 				if movedFailed[msg.ID] == nil {
-					batchMoved[msg.ID] = deleteBatchTarget{folderID: trashID, hasMirror: hasMirror}
+					batchTargets[msg.ID] = trashID
 				}
 			}
 		}
 	}
-	if folder != "" && action != "delete" && len(externalAccounts) > 0 {
-		groups := map[string][]*MailMessage{}
-		groupMirror := map[string]string{}
-		for id := range externalAccounts {
+	// 每个邮箱和外部账号只解析一次目标，远端操作和本地落盘共用同一个 ID。
+	type moveSource struct{ mailboxID, accountID string }
+	targets := map[moveSource]messageMoveTarget{}
+	if normalizedFolder != "" {
+		groups := map[moveSource][]*MailMessage{}
+		for _, id := range ids {
 			msg := owned[id]
-			if msg == nil {
+			if msg == nil || ambiguousExternal[id] {
 				continue
 			}
-			mirror := mirrorFolderFor(externalAccounts[id])
-			if mirror == "" {
-				// 解析不到镜像：循环里逐条报错，原位不动。
-				continue
+			source := moveSource{msg.MailboxID, externalAccounts[id]}
+			target, ok := targets[source]
+			if !ok {
+				target = a.resolveBulkMoveTarget(r.Context(), source.mailboxID, source.accountID, normalizedFolder, action == "move")
+				targets[source] = target
 			}
-			key := msg.MailboxID + "\x00" + mirror
-			groups[key] = append(groups[key], msg)
-			groupMirror[key] = mirror
+			if source.accountID != "" && target.err == nil && target.id != msg.FolderID {
+				groups[source] = append(groups[source], msg)
+			}
 		}
-		for key, list := range groups {
-			mailboxID := strings.SplitN(key, "\x00", 2)[0]
-			mirror := groupMirror[key]
-			targetID, err := a.ensureFolder(r.Context(), mailboxID, mirror)
-			if err != nil {
-				for _, msg := range list {
-					remoteFailed[msg.ID] = err
-				}
-				continue
-			}
-			folderIDs[key] = targetID
-			for id, itemErr := range a.externalIMAPMoveManyOnServer(r.Context(), list, targetID, mirror) {
+		for source, list := range groups {
+			target := targets[source]
+			for id, itemErr := range a.externalIMAPMoveManyOnServer(r.Context(), list, target.id, target.name) {
 				remoteFailed[id] = itemErr
 			}
 		}
@@ -646,8 +940,11 @@ func (a *App) handleBulkMessageAction(w http.ResponseWriter, r *http.Request) {
 	updated := 0
 	missing := make([]string, 0)
 	failed := make([]string, 0)
-	mirrorBlocked := 0
-	alreadyThere := 0
+	details := make([]bulkFailureDetail, 0)
+	fail := func(id, code, message string) {
+		failed = append(failed, id)
+		details = append(details, bulkFailureDetail{ID: id, Code: code, Message: message})
+	}
 	for _, id := range ids {
 		msg := owned[id]
 		if msg == nil {
@@ -655,21 +952,18 @@ func (a *App) handleBulkMessageAction(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		// 每封独立的错误变量：之前复用外层的 err，前面某封建文件夹失败后，
-		// 后面命中 folderIDs 缓存、根本没尝试移动的邮件也会被算成失败。
+		// 后面命中目标文件夹缓存、根本没尝试移动的邮件也会被算成失败。
 		var itemErr error
 		if ambiguousExternal[id] {
-			failed = append(failed, id)
+			fail(id, "ambiguous_account", errExternalMessageAmbiguousAccount.Error())
 			continue
 		}
 		switch action {
-		case "read":
-			itemErr = a.applyMessageRead(r.Context(), msg, true)
-		case "unread":
-			itemErr = a.applyMessageRead(r.Context(), msg, false)
-		case "star":
-			itemErr = a.applyMessageStar(r.Context(), msg, true)
-		case "unstar":
-			itemErr = a.applyMessageStar(r.Context(), msg, false)
+		case "read", "unread", "star", "unstar":
+			if !flagged[id] {
+				fail(id, "local_update_failed", "本地邮件更新失败")
+				continue
+			}
 		case "delete":
 			if remoteErr := remoteFailed[msg.ID]; remoteErr != nil {
 				// 远端批量删除/移动失败时不能继续删本地：本地删了远端还在，
@@ -677,112 +971,90 @@ func (a *App) handleBulkMessageAction(w http.ResponseWriter, r *http.Request) {
 				itemErr = remoteErr
 				break
 			}
-			if batchDeleted[msg.ID] {
-				own := map[string]bool{}
-				if acct := externalAccounts[msg.ID]; acct != "" {
-					own[acct] = true
-				}
-				itemErr = a.applyMessageDeleteLocalWithTwins(r.Context(), msg, externalAccounts[msg.ID] != "", own)
-			} else if target, moved := batchMoved[msg.ID]; moved {
-				// 远端已在批量步骤移进镜像回收站，这里只做本地收尾。
-				if target.hasMirror {
-					itemErr = a.moveMessageMaildir(r.Context(), msg.ID, target.folderID)
-				} else {
-					itemErr = a.applyMessageDeleteLocal(r.Context(), msg)
-				}
-				if itemErr == nil && externalAccounts[msg.ID] != "" {
-					a.applyMessageDeleteTwins(r.Context(), msg, map[string]bool{externalAccounts[msg.ID]: true})
-				}
+			if target, ok := batchTargets[msg.ID]; ok {
+				itemErr = a.finishBulkDelete(r.Context(), msg, externalAccounts[msg.ID], target, seen)
 			} else {
-				itemErr = a.applyMessageDelete(r.Context(), msg)
+				// 批次快照中没有远端映射。沿用空账号集合做复核，不能像单封
+				// 删除那样重新选取账号，否则会对等待期间新增的映射执行远端删除。
+				itemErr = a.applyMessageDeleteOne(r.Context(), msg, nil)
 			}
 		default:
 			if err := remoteFailed[msg.ID]; err != nil {
 				itemErr = err
 				break
 			}
-			targetFolder := normalizedFolder
-			if accountID, mapped := externalAccounts[msg.ID]; mapped {
-				mirror := mirrorFolderFor(accountID)
-				if mirror == "" {
-					// 这个账号没有该角色的镜像文件夹（Gmail/QQ 都没有 Archive）：
-					// 搬进普通文件夹等于让邮件从外部视图消失，原位不动并报错。
-					itemErr = errExternalMirrorFolderRequired
-					mirrorBlocked++
-					break
-				}
-				targetFolder = mirror
-			}
-			folderKey := msg.MailboxID + "\x00" + targetFolder
-			folderID, ok := folderIDs[folderKey]
-			if !ok {
-				folderID, itemErr = a.ensureFolder(r.Context(), msg.MailboxID, targetFolder)
-				if itemErr == nil {
-					folderIDs[folderKey] = folderID
-				}
-			}
-			if itemErr == nil {
-				if folderID == msg.FolderID {
-					// 目标就是当前文件夹（外部角色解析回同一个镜像、或 Archive→Archive）：
-					// 旧代码返回 200 updated++，用户看到「已处理」但邮件没动。
-					itemErr = errMessageAlreadyInFolder
-					alreadyThere++
-					break
-				}
-				itemErr = a.moveMessageMaildir(r.Context(), msg.ID, folderID)
+			target := targets[moveSource{msg.MailboxID, externalAccounts[id]}]
+			switch {
+			case action == "move" && (errors.Is(target.err, sql.ErrNoRows) || errors.Is(target.err, errLocalMessageMirrorTarget)):
+				fail(id, "folder_not_found", "该邮箱中没有可用的目标文件夹")
+				continue
+			case target.err != nil:
+				itemErr = target.err
+			case target.id == msg.FolderID:
+				itemErr = errMessageAlreadyInFolder
+			default:
+				local := externalAccounts[id] == ""
+				itemErr = a.moveMessageMaildirChecked(r.Context(), id, target.id, msg, maildirMoveScope{localMessage: local, localTarget: local})
 			}
 		}
 		if itemErr != nil {
-			failed = append(failed, id)
+			var remote *externalIMAPRemoteMutationError
+			switch {
+			case errors.Is(itemErr, errMessageAlreadyInFolder):
+				fail(id, "already_in_folder", errMessageAlreadyInFolder.Error())
+			case errors.Is(itemErr, errExternalMirrorFolderRequired):
+				fail(id, "mirror_required", errExternalMirrorFolderRequired.Error())
+			case errors.Is(itemErr, noTrash):
+				fail(id, "remote_trash_missing", externalIMAPNoTrashMessage)
+			case remoteFailed[id] != nil || errors.As(itemErr, &remote):
+				fail(id, "remote_update_failed", "外部邮箱操作失败，请刷新后确认邮件状态")
+			default:
+				fail(id, "local_update_failed", "本地邮件更新失败")
+			}
 			continue
 		}
 		updated++
 	}
-	reason := ""
-	if mirrorBlocked > 0 && mirrorBlocked == len(failed) {
-		reason = errExternalMirrorFolderRequired.Error()
-	}
-	if reason == "" && alreadyThere > 0 && alreadyThere == len(failed) {
-		reason = errMessageAlreadyInFolder.Error()
-	}
-	if reason == "" && len(ambiguousExternal) > 0 && len(ambiguousExternal) == len(failed) {
-		reason = errExternalMessageAmbiguousAccount.Error()
-	}
-	// 批量标记已读同样要推远端：Gmail/QQ 上几十封逐封开连接会超时，这里按
-	// 账号+远端文件夹合并成一条 STORE（helper 内部分组）。
-	if action == "read" || action == "unread" {
-		failedSet := make(map[string]bool, len(failed))
-		for _, id := range failed {
-			failedSet[id] = true
-		}
-		targets := make([]string, 0, len(ids))
+	// 远端同步不占用消息锁。重复请求也要推送，便于修复远端标记。
+	if flagAction && len(externalAccounts) > 0 {
+		targets := make([]string, 0, len(externalAccounts))
 		for _, id := range ids {
-			if owned[id] != nil && !failedSet[id] {
+			if _, mapped := externalAccounts[id]; mapped && flagged[id] {
 				targets = append(targets, id)
 			}
 		}
-		a.externalIMAPSyncReadStateOnServer(r.Context(), targets, action == "read")
-	}
-	// 星标同理：一次勾选一批，合并成一条 STORE 推到远端。
-	if action == "star" || action == "unstar" {
-		failedSet := make(map[string]bool, len(failed))
-		for _, id := range failed {
-			failedSet[id] = true
+		if action == "read" || action == "unread" {
+			a.externalIMAPSyncReadStateOnServer(r.Context(), targets, action == "read")
+		} else {
+			a.externalIMAPSyncStarStateOnServer(r.Context(), targets, action == "star")
 		}
-		targets := make([]string, 0, len(ids))
-		for _, id := range ids {
-			if owned[id] != nil && !failedSet[id] {
-				targets = append(targets, id)
-			}
-		}
-		a.externalIMAPSyncStarStateOnServer(r.Context(), targets, action == "star")
 	}
+	respondBulkMessageAction(w, updated, missing, failed, details)
+}
+
+func (a *App) deleteSelectedLocalTrash(ctx context.Context, owned map[string]*MailMessage) bool {
+	items := make([]*MailMessage, 0, len(owned))
+	for _, id := range slices.Sorted(maps.Keys(owned)) {
+		msg := owned[id]
+		if !strings.EqualFold(msg.Folder, "Trash") || msg.FolderID == "" {
+			return false
+		}
+		if len(items) > 0 && (items[0].MailboxID != msg.MailboxID || items[0].FolderID != msg.FolderID) {
+			return false
+		}
+		items = append(items, msg)
+	}
+	return len(items) > 1 && a.clearFilelessLocalBatch(ctx, items[0].MailboxID, items[0].FolderID, items)
+}
+
+func respondBulkMessageAction(w http.ResponseWriter, updated int, missing, failed []string, details []bulkFailureDetail) {
 	respondJSON(w, http.StatusOK, map[string]any{
-		"ok":      len(failed) == 0,
-		"updated": updated,
-		"missing": missing,
-		"failed":  failed,
-		"error":   reason,
+		"ok":             len(failed) == 0,
+		"updated":        updated,
+		"missing":        missing,
+		"failed":         failed,
+		"failureDetails": details,
+		"error":          bulkFailureSummary(details),
 	})
 }
 
@@ -790,143 +1062,337 @@ func (a *App) handleBulkMessageAction(w http.ResponseWriter, r *http.Request) {
 // 磁盘操作，一次几千封会让请求挂住；客户端按返回的 remaining 接着调。
 const readAllFolderBatch = 500
 
+// 省略字段时保留整文件夹操作，显式空值（包括 null）不能静默扩大范围。
+type mailActionScopeValue string
+
+func (v *mailActionScopeValue) UnmarshalJSON(data []byte) error {
+	var value string
+	if err := json.Unmarshal(data, &value); err != nil || *v != "" || strings.TrimSpace(value) == "" {
+		return errors.New("mail action scope fields must be single non-empty strings when supplied")
+	}
+	*v = mailActionScopeValue(strings.TrimSpace(value))
+	return nil
+}
+
+// encoding/json 默认让后一个同名字段覆盖前一个，null 还会保留预设值。
+// 写操作只允许每个字段出现一次，只有省略字段才使用默认值。
+type mailActionField[T any] struct {
+	supplied bool
+	value    T
+}
+
+func (f *mailActionField[T]) UnmarshalJSON(data []byte) error {
+	if f.supplied || string(data) == "null" {
+		return errors.New("duplicate or null mail action field")
+	}
+	f.supplied = true
+	return json.Unmarshal(data, &f.value)
+}
+
+type readAllFolderScope struct {
+	targetRead          bool
+	localOnly           bool
+	fileless            bool // 只用于选择批次大小，锁内重新检查实际路径。
+	mailboxID, folderID string
+	flagWriteScope
+}
+
+type flagWriteScope struct {
+	where string
+	args  []any
+}
+
+// 标签和远端映射的变更不持有消息锁。锁内读取和每次实际 UPDATE
+// 都要使用同一筛选条件，否则前一组写入期间失去匹配的邮件也会被修改。
+func (s *flagWriteScope) guard(query string, args []any) (string, []any) {
+	if s == nil {
+		return query, args
+	}
+	return query + " AND (" + s.where + ")", append(args, s.args...)
+}
+
+func mailboxReadScope(mailboxID string, targetRead bool) readAllFolderScope {
+	where := "m.mailbox_id=? AND m.is_read=0"
+	if !targetRead {
+		where = "m.mailbox_id=? AND m.is_read=1"
+	}
+	return readAllFolderScope{mailboxID: mailboxID, targetRead: targetRead, flagWriteScope: flagWriteScope{where: where, args: []any{mailboxID}}}
+}
+
+func (s *readAllFolderScope) restrictToFolder(folderID string) {
+	s.folderID = folderID
+	s.where += " AND m.folder_id=?"
+	s.args = append(s.args, folderID)
+}
+
+func unreadFolderScope(mailboxID, folderID string) readAllFolderScope {
+	scope := mailboxReadScope(mailboxID, true)
+	scope.restrictToFolder(folderID)
+	return scope
+}
+
 func (a *App) handleReadAllFolder(w http.ResponseWriter, r *http.Request) {
-	user := currentUser(r)
 	var req struct {
-		MailboxID string `json:"mailboxId"`
-		Folder    string `json:"folder"`
+		MailboxID mailActionScopeValue  `json:"mailboxId"`
+		Folder    mailActionScopeValue  `json:"folder"`
+		LabelID   mailActionScopeValue  `json:"labelId"`
+		ThreadID  mailActionScopeValue  `json:"threadId"`
+		Q         mailActionScopeValue  `json:"q"`
+		Filter    mailActionScopeValue  `json:"filter"`
+		Limit     mailActionField[int]  `json:"limit"`
+		Read      mailActionField[bool] `json:"read"`
+		Preview   mailActionField[bool] `json:"preview"`
 	}
-	if err := decodeJSON(r, &req); err != nil {
+	req.Read.value = true
+	req.Limit.value = readAllFolderBatch
+	if err := decodeMailAction(r, &req); err != nil {
 		badRequest(w, err)
 		return
 	}
-	name, err := normalizeFolderNameForUser(req.Folder)
-	if err != nil {
-		badRequest(w, err)
+	if req.Limit.value < 1 || req.Limit.value > readAllFolderBatch {
+		badRequest(w, fmt.Errorf("limit must be between 1 and %d", readAllFolderBatch))
 		return
 	}
-	mb, err := a.mailboxByID(r.Context(), strings.TrimSpace(req.MailboxID))
-	if err != nil || mb.UserID != user.ID || mb.Status != "active" {
+	if req.Folder == "" && req.LabelID == "" && req.ThreadID == "" {
+		badRequest(w, errors.New("folder, labelId or threadId is required"))
+		return
+	}
+	if req.MailboxID == "" {
 		respondError(w, http.StatusNotFound, "mailbox not found")
 		return
 	}
-	var folderID string
-	if err := a.db.QueryRowContext(r.Context(), `SELECT id FROM folders WHERE mailbox_id=? AND lower(name)=lower(?)`, mb.ID, name).Scan(&folderID); err != nil {
-		respondError(w, http.StatusNotFound, "folder not found")
+	mb, err := a.mailboxForCurrentUserWithID(r, string(req.MailboxID))
+	if err != nil {
+		respondError(w, http.StatusNotFound, "mailbox not found")
 		return
 	}
-	updated, err := a.markFolderRead(r.Context(), mb.ID, folderID)
-	if err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to mark folder read")
+	// 标回未读只作用于本地列表可见的邮件。原有整文件夹标为已读仍同步远端。
+	localOnly := !req.Read.value || req.Q != "" || req.Filter != "" || req.LabelID != "" || req.ThreadID != ""
+	// 路由只要求整理权限，查询结果数量还需要读取权限。
+	if (localOnly || req.Preview.value) && !userHasPermission(currentUser(r), PermissionMailRead) {
+		respondError(w, http.StatusForbidden, "permission required")
 		return
+	}
+	// 标签和会话可跨文件夹。指定多个条件时取交集。
+	scope := mailboxReadScope(mb.ID, req.Read.value)
+	scope.where += " AND " + activeFlagOwner
+	scope.args = append(scope.args, currentUser(r).ID)
+	if req.Folder != "" {
+		name, err := normalizeFolderNameForUser(string(req.Folder))
+		if err != nil {
+			badRequest(w, err)
+			return
+		}
+		var folderID string
+		if err := a.db.QueryRowContext(r.Context(), `SELECT id FROM folders WHERE mailbox_id=? AND lower(name)=lower(?)`, mb.ID, name).Scan(&folderID); err != nil {
+			respondError(w, http.StatusNotFound, "folder not found")
+			return
+		}
+		scope.restrictToFolder(folderID)
+	}
+	if req.LabelID != "" {
+		labelID := string(req.LabelID)
+		if !a.labelBelongsToMailbox(r.Context(), labelID, mb.ID) {
+			respondError(w, http.StatusNotFound, "label not found")
+			return
+		}
+		// 选取、等待消息锁后的复核和剩余计数都按 ID 检查，避免删除后重建的同名标签被选中。
+		scope.where += ` AND m.id IN (SELECT ml.message_id FROM message_labels ml JOIN mail_labels l ON l.id=ml.label_id WHERE l.mailbox_id=? AND l.id=?)`
+		scope.args = append(scope.args, mb.ID, labelID)
+	}
+	if req.ThreadID != "" {
+		threadID := string(req.ThreadID)
+		if strings.ContainsRune(threadID, 0) {
+			badRequest(w, errors.New("invalid threadId"))
+			return
+		}
+		scope.where += " AND m.thread_id=?"
+		scope.args = append(scope.args, threadID)
+	}
+	if localOnly {
+		filter := strings.ToLower(string(req.Filter))
+		switch filter {
+		case "", "all", "read", "unread", "starred", "attachments":
+		default:
+			badRequest(w, errors.New("invalid read-all filter"))
+			return
+		}
+		// 与本地列表保持相同的可见范围。只解析一次，保证选取和剩余计数
+		// 对 newer_than 等相对时间条件使用同一时刻。
+		filters, args, _, err := a.mailListFilters(url.Values{"q": {string(req.Q)}, "filter": {filter}}, nil)
+		if err != nil {
+			badRequest(w, err)
+			return
+		}
+		scope.localOnly = true
+		scope.where += ` AND NOT EXISTS (SELECT 1 FROM external_imap_messages em WHERE em.local_message_id=m.id)` + filters
+		scope.args = append(scope.args, args...)
+	}
+	// 预览只统计当前仍需变更的总数，不受单次写入上限影响。
+	var updated int
+	if !req.Preview.value {
+		updated, err = a.markFolderReadBatch(r.Context(), scope, req.Limit.value)
+		if err != nil {
+			respondError(w, http.StatusInternalServerError, "failed to update message read state")
+			return
+		}
 	}
 	var remaining int
-	if err := a.db.QueryRowContext(r.Context(), `SELECT COUNT(*) FROM messages WHERE mailbox_id=? AND folder_id=? AND is_read=0`, mb.ID, folderID).Scan(&remaining); err != nil {
+	if err := a.db.QueryRowContext(r.Context(), `SELECT COUNT(*) FROM messages m WHERE `+scope.where, scope.args...).Scan(&remaining); err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to count remaining messages")
 		return
 	}
-	respondJSON(w, http.StatusOK, map[string]any{"updated": updated, "remaining": remaining})
+	result := map[string]any{"updated": updated, "remaining": remaining}
+	if req.Preview.value {
+		result["preview"] = true
+	}
+	respondJSON(w, http.StatusOK, result)
 }
 
 // markFolderRead 把整个文件夹标为已读，并且同步改 maildir 文件名的 S 标志。
 // 只改库不改文件名的话，下一轮 maildir 同步会按 `:2,` 里缺 S 把它们判回未读，
 // 「全部已读」等于没点。
 func (a *App) markFolderRead(ctx context.Context, mailboxID, folderID string) (int, error) {
-	rows, err := a.db.QueryContext(ctx, `SELECT id,COALESCE(raw_path,''),is_starred FROM messages
-		WHERE mailbox_id=? AND folder_id=? AND is_read=0 LIMIT ?`, mailboxID, folderID, readAllFolderBatch)
+	return a.markFolderReadBatch(ctx, unreadFolderScope(mailboxID, folderID), readAllFolderBatch)
+}
+
+func (a *App) markFolderReadBatch(ctx context.Context, scope readAllFolderScope, limit int) (int, error) {
+	rows, err := a.db.QueryContext(ctx, `SELECT m.id,CASE WHEN m.raw_path='' THEN 0 ELSE 1 END FROM messages m WHERE `+scope.where+` LIMIT ?`, append(scope.args, limit)...)
 	if err != nil {
 		return 0, err
 	}
-	type unreadMessage struct {
-		id, rawPath string
-		starred     bool
-	}
-	items := []unreadMessage{}
+	var items []string
+	scope.fileless = true
 	for rows.Next() {
-		var item unreadMessage
-		var starred int
-		if err := rows.Scan(&item.id, &item.rawPath, &starred); err != nil {
+		var id string
+		var hasFile int
+		if err := rows.Scan(&id, &hasFile); err != nil {
 			rows.Close()
 			return 0, err
 		}
-		item.starred = starred != 0
-		items = append(items, item)
+		scope.fileless = scope.fileless && hasFile == 0
+		items = append(items, id)
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
 		return 0, err
 	}
 	rows.Close()
-	if len(items) == 0 {
-		return 0, nil
+	updatedIDs, err := a.markFolderMessagesRead(ctx, scope, items)
+	// 后续批次失败时也要把已经提交的行推给远端，否则同步会把它们翻回未读。
+	// 筛选模式只操作本地邮件。提交后新增的远端映射不属于本次操作。
+	if !scope.localOnly && len(updatedIDs) > 0 {
+		a.externalIMAPSyncReadStateOnServer(ctx, updatedIDs, scope.targetRead)
 	}
-	modSeq, err := a.bumpFolderModSeq(ctx, folderID)
-	if err != nil {
-		return 0, err
+	return len(updatedIDs), err
+}
+
+func (a *App) markFolderMessagesRead(ctx context.Context, scope readAllFolderScope, ids []string) ([]string, error) {
+	updated := make([]string, 0, len(ids))
+	// 与批量标记共用 200 封上限，锁内重查还要为筛选条件预留绑定参数。
+	batchSize := flagBatchSize
+	if scope.fileless && a.config().DBDriver == databaseDriverSQLite && len(scope.args)+4*bulkMessageMaxIDs+3 <= 999 {
+		batchSize = bulkMessageMaxIDs
 	}
-	now := a.now().UTC().Format(time.RFC3339Nano)
-	updated := 0
-	updatedIDs := make([]string, 0, len(items))
-	for _, item := range items {
-		committed, itemErr := func() (bool, error) {
-			// 与单封标记、同步的 rename 共用同一把 per-message 锁：否则并发方
-			// 会按旧 raw_path 计算目标，出现 ENOENT 或用旧路径覆盖新 raw_path。
-			defer a.lockMaildirMessage(item.id)()
-			newPath := item.rawPath
-			if item.rawPath != "" {
-				ok, pathErr := a.pathIsUnderMaildirRoot(item.rawPath)
-				if pathErr != nil {
-					// 路径都算不出来时不能碰数据库：否则库已读、文件仍未读，
-					// 下一轮同步还会按文件名翻回去。
-					a.log.Warn("failed to validate maildir path for read-all", "message", item.id, "error", pathErr)
-					return false, nil
+	for batch := range slices.Chunk(ids, batchSize) {
+		err := a.withLockedFlagStates(ctx, batch, &scope.flagWriteScope, func(states map[string]maildirMessageState) error {
+			pending := make([]string, 0, len(batch))
+			for _, id := range batch {
+				state, ok := states[id]
+				if ok && state.MailboxID == scope.mailboxID && (scope.folderID == "" || state.FolderID == scope.folderID) && state.IsRead != scope.targetRead {
+					pending = append(pending, id)
 				}
-				if !ok {
-					// raw_path 过期、配置换过 MaildirRoot、或数据被写脏：跳过这条，
-					// 让接口如实返回 remaining，而不是假装成功。
-					a.log.Warn("maildir path outside root for read-all", "message", item.id, "path", item.rawPath)
-					return false, nil
-				}
-				target := maildirPathWithFlags(item.rawPath, true, item.starred)
-				if target != item.rawPath {
-					if mkErr := os.MkdirAll(filepath.Dir(target), 0o755); mkErr == nil {
-						if renameErr := os.Rename(item.rawPath, target); renameErr == nil {
-							_ = applyMaildirOwnership(target)
-							newPath = target
-						} else {
-							// 文件没改成 S 标志就绝不能把库标成已读：下一轮同步
-							// 会按缺 S 翻回未读，接口却已经报告成功了。
-							a.log.Warn("failed to rename maildir file for read-all", "message", item.id, "error", renameErr)
-							return false, nil
-						}
-					} else {
-						a.log.Warn("failed to prepare maildir directory for read-all", "message", item.id, "error", mkErr)
-						return false, nil
+			}
+			for group := range flagUpdateGroups(pending, states, a.config().DBDriver == databaseDriverSQLite) {
+				if len(group) > 1 {
+					committed, err := a.setFilelessFlagsBatch(ctx, states, group, false, scope.targetRead, &scope.flagWriteScope)
+					if err != nil {
+						return err
+					}
+					if committed {
+						updated = append(updated, group...)
+						continue
 					}
 				}
+				for _, id := range group {
+					state := states[id]
+					err := a.persistScopedFlagsLocked(ctx, id, state, scope.targetRead, state.IsStarred, &scope.flagWriteScope)
+					if errors.Is(err, errReadAllScopeChanged) {
+						continue
+					}
+					if errors.Is(err, errMaildirFlagFile) {
+						a.log.Warn("failed to rename maildir file for read-all", "message", id, "error", err)
+						continue
+					}
+					if err != nil {
+						return err
+					}
+					updated = append(updated, id)
+				}
 			}
-			if _, err := a.db.ExecContext(ctx, `UPDATE messages SET is_read=1,raw_path=?,imap_modseq=?,updated_at=? WHERE id=?`,
-				newPath, modSeq, now, item.id); err != nil {
-				return false, err
-			}
-			return true, nil
-		}()
-		if itemErr != nil {
-			// 每行 UPDATE 都独立提交：失败返回前先把已经标成已读的行推给远端，
-			// 否则下一轮 external sync 会把它们按远端未读状态翻回去。
-			if len(updatedIDs) > 0 {
-				a.externalIMAPSyncReadStateOnServer(ctx, updatedIDs, true)
-			}
-			return updated, itemErr
+			return nil
+		})
+		if err != nil {
+			return updated, err
 		}
-		if !committed {
-			continue
-		}
-		updated++
-		updatedIDs = append(updatedIDs, item.id)
-	}
-	if len(updatedIDs) > 0 {
-		a.externalIMAPSyncReadStateOnServer(ctx, updatedIDs, true)
 	}
 	return updated, nil
+}
+
+// 只有整批都无需改名时才合并提交。按原顺序分配各自的 MODSEQ，条件更新
+// 落空或触发器拒绝时回滚整批，再逐封处理以保留原有的部分成功语义。
+func (a *App) setFilelessFlagsBatch(ctx context.Context, states map[string]maildirMessageState, ids []string, star, value bool, scope *flagWriteScope) (bool, error) {
+	if len(ids) < 2 {
+		return false, nil
+	}
+	tx, err := a.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	type folderKey struct{ mailbox, folder string }
+	groups := make(map[folderKey][]string)
+	for _, id := range ids {
+		state := states[id]
+		key := folderKey{state.MailboxID, state.FolderID}
+		groups[key] = append(groups[key], id)
+	}
+	sequences := make(map[string]int64, len(ids))
+	for key, group := range groups {
+		var last int64
+		if err := tx.QueryRowContext(ctx, `UPDATE folders SET highest_modseq=MAX(highest_modseq,0)+? WHERE id=? AND mailbox_id=? RETURNING highest_modseq`, len(group), key.folder, key.mailbox).Scan(&last); err != nil {
+			return false, nil
+		}
+		for i, id := range group {
+			sequences[id] = last - int64(len(group)-1-i)
+		}
+	}
+	column := "is_read"
+	if star {
+		column = "is_starred"
+	}
+	args := make([]any, 0, 4*len(ids)+3)
+	for _, id := range ids {
+		state := states[id]
+		args = append(args, id, sequences[id], state.MailboxID, state.FolderID)
+	}
+	args = append(args, boolInt(value), a.now().UTC().Format(time.RFC3339Nano), boolInt(!value))
+	values := strings.TrimSuffix(strings.Repeat("(?,?,?,?),", len(ids)), ",")
+	// Each sequence is reserved in a specific folder. If a writer moved a
+	// message since the snapshot, roll back the entire reservation and update.
+	query, args := scope.guard(`WITH batch(mid,seq,mailbox,folder) AS (VALUES `+values+`)
+ UPDATE messages AS m SET `+column+`=?,imap_modseq=batch.seq,updated_at=? FROM batch
+	 WHERE m.id=batch.mid AND m.mailbox_id=batch.mailbox AND m.folder_id=batch.folder
+	 AND raw_path='' AND `+column+`=?`, args)
+	result, err := tx.ExecContext(ctx, query, args...)
+	if err != nil {
+		return false, nil
+	}
+	if n, err := result.RowsAffected(); err != nil || n != int64(len(ids)) {
+		return false, nil
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
 }

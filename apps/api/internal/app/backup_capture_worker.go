@@ -100,7 +100,7 @@ func (a *App) updateBackupCapture(ctx context.Context, lease backupLease, phase 
 		if err != nil {
 			return job, err
 		}
-		registry, _, err := a.backupRegistry(ctx)
+		registry, registryRaw, err := a.backupRegistry(ctx)
 		if err != nil {
 			return job, err
 		}
@@ -121,7 +121,15 @@ func (a *App) updateBackupCapture(ctx context.Context, lease backupLease, phase 
 		if err := ctx.Err(); err != nil {
 			return job, err
 		}
-		err = a.backupCAS(ctx, a.db, backupJobPrefix+job.ID, raw, job)
+		tx, err := a.db.BeginTx(ctx, nil)
+		if err != nil {
+			return job, err
+		}
+		err = a.backupCASCompare(ctx, tx, backupRegistryKey, registryRaw)
+		if err == nil {
+			err = a.backupCAS(ctx, tx, backupJobPrefix+job.ID, raw, job)
+		}
+		err = a.endBackupLeaseWrite(tx, registry.Active.Until, err)
 		if !errors.Is(err, errBackupConflict) {
 			return job, err
 		}

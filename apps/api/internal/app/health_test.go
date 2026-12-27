@@ -1,12 +1,14 @@
 package app
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestHealthEndpointsReadyAndCompatible(t *testing.T) {
@@ -19,6 +21,9 @@ func TestHealthEndpointsReadyAndCompatible(t *testing.T) {
 		router.ServeHTTP(res, req)
 		if res.Code != http.StatusOK {
 			t.Fatalf("%s status=%d body=%s", path, res.Code, res.Body.String())
+		}
+		if cache := res.Header().Get("Cache-Control"); cache != "no-store" {
+			t.Fatalf("%s cache policy=%q", path, cache)
 		}
 		var payload healthCheckResponse
 		if err := json.Unmarshal(res.Body.Bytes(), &payload); err != nil {
@@ -106,6 +111,32 @@ func TestReadinessReportsStorageFailureWithoutLeakingPath(t *testing.T) {
 	}
 }
 
+func TestReadinessChecksStorageWhileDatabasePoolIsBusy(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	// Hold the only connection through the request deadline to make both
+	// database checks fail without disrupting the real storage probes.
+	conn, err := a.db.Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+	defer cancel()
+	res := httptest.NewRecorder()
+	a.Router().ServeHTTP(res, httptest.NewRequest(http.MethodGet, "/readyz", nil).WithContext(ctx))
+	if res.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status=%d body=%s", res.Code, res.Body.String())
+	}
+	var payload healthCheckResponse
+	if err := json.Unmarshal(res.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload.Checks["database"] != "unavailable" || payload.Checks["schema"] != "unavailable" || payload.Checks["storage"] != "ready" {
+		t.Fatalf("unexpected readiness checks: %+v", payload.Checks)
+	}
+}
+
 func assertHealthCheckUnavailable(t *testing.T, handler http.Handler, path, check string) {
 	t.Helper()
 	res := httptest.NewRecorder()
@@ -119,5 +150,35 @@ func assertHealthCheckUnavailable(t *testing.T, handler http.Handler, path, chec
 	}
 	if payload.OK || payload.Status != "not_ready" || payload.Checks[check] != "unavailable" {
 		t.Fatalf("unexpected health response: %+v", payload)
+	}
+}
+
+func TestReadinessSchemaSingleQueryDetectsIncompleteAuthMigration(t *testing.T) {
+	a, counts := countedAdminApp(t)
+	if err := a.checkSchemaReady(t.Context()); err != nil || counts.reads != 1 || counts.writes != 0 {
+		t.Fatalf("schema probe reads=%d writes=%d err=%v", counts.reads, counts.writes, err)
+	}
+	for _, col := range []struct{ table, column string }{
+		{"users", "two_factor_last_counter"}, {"sessions", "expires_at"}, {"api_tokens", "scopes_json"}, {"login_challenges", "attempts"}, {"login_rate_limits", "subject_hash"},
+	} {
+		t.Run(col.table, func(t *testing.T) {
+			rename := func(from, to string) {
+				t.Helper()
+				if _, err := a.db.Exec("ALTER TABLE " + col.table + " RENAME COLUMN " + from + " TO " + to); err != nil {
+					t.Fatal(err)
+				}
+			}
+			rename(col.column, "previous_column")
+			res := httptest.NewRecorder()
+			a.Router().ServeHTTP(res, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+			var body healthCheckResponse
+			if err := json.Unmarshal(res.Body.Bytes(), &body); err != nil || res.Code != 503 || body.Checks["schema"] != "unavailable" || body.Checks["database"] != "ready" || strings.Contains(res.Body.String(), col.column) {
+				t.Fatalf("readiness %d %s", res.Code, res.Body.String())
+			}
+			rename("previous_column", col.column)
+			if err := a.checkSchemaReady(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }

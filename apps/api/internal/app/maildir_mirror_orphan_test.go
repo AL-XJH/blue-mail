@@ -71,3 +71,32 @@ func TestMaildirScanDoesNotAdoptOrphanExternalMirrorFolders(t *testing.T) {
 		t.Fatalf("Projects folder rows = %d, want 1", projectsRows)
 	}
 }
+
+func TestMaildirEmptyCleanupPreservesUnindexedDelivery(t *testing.T) {
+	a, mb, dir := prepareIncrementalMaildirTest(t)
+	base := filepath.Dir(dir)
+	for _, tc := range []struct{ name, path string }{
+		{"外部 · Old · Messages", "cur/dovecot-uidlist"},
+		{"外部 · Old · More", "new/maildirfolder"},
+		{"外部 · Old · Nested", "child/tmp/dovecot-delivery"},
+		{"Projects", "child/new/arrival"},
+	} {
+		folder := maildirFolderPath(base, tc.name)
+		for _, sub := range []string{"cur", "new", "tmp", filepath.Dir(tc.path)} {
+			if err := os.MkdirAll(filepath.Join(folder, sub), 0700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		path := filepath.Join(folder, tc.path)
+		if err := os.WriteFile(path, []byte("Subject: delivery\r\n\r\nbody"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if a.externalMirrorMaildirFolderEmpty(t.Context(), mb.ID, tc.name) {
+			t.Errorf("%s mistaken for metadata", path)
+		}
+		a.removeMaildirFolderIfEmpty(mb.ID, tc.name)
+		if _, err := os.Stat(path); err != nil {
+			t.Errorf("lost %s: %v", path, err)
+		}
+	}
+}

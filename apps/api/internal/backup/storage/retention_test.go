@@ -124,3 +124,52 @@ func TestRetentionRejectsUnownedObjectsBeforeNetwork(t *testing.T) {
 		}
 	}
 }
+
+func TestRetentionMissingObjectRequiresGuardedIndexCleanup(t *testing.T) {
+	_, hash, data := fixture(t)
+	for _, kind := range []string{"s3", "webdav"} {
+		for _, missingAt := range []string{"read", "delete"} {
+			t.Run(kind+"/"+missingAt, func(t *testing.T) {
+				d, c, object := downloadDestination(kind)
+				var sidecars atomic.Int32
+				server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.Method == "DELETE" && strings.HasSuffix(r.URL.Path, recoveryIndexSuffix) {
+						if sidecars.Add(1) == 1 {
+							w.WriteHeader(503)
+						} else {
+							w.WriteHeader(204)
+						}
+						return
+					}
+					if r.Method == "GET" && missingAt == "delete" {
+						w.Header().Set("ETag", `"fixture"`)
+						w.Write(data)
+						return
+					}
+					w.WriteHeader(404)
+				}))
+				defer server.Close()
+				blocked := errors.New("lease expired")
+				remove := func(deny bool) error {
+					checks := 0
+					return retainRemote(t.Context(), d, object, hash, int64(len(data)), c, true, testClient(t, server), func(context.Context) error {
+						checks++
+						if deny && (missingAt == "read" || checks > 1) {
+							return blocked
+						}
+						return nil
+					})
+				}
+				if err := remove(true); !errors.Is(err, blocked) || sidecars.Load() != 0 {
+					t.Fatalf("revoked guard: %v, index deletes %d", err, sidecars.Load())
+				}
+				if err := remove(false); err == nil || errors.Is(err, ErrRemoteObjectMissing) || sidecars.Load() != 1 {
+					t.Fatalf("lost cleanup failure: %v, index deletes %d", err, sidecars.Load())
+				}
+				if err := remove(false); !errors.Is(err, ErrRemoteObjectMissing) || sidecars.Load() != 2 {
+					t.Fatalf("retry: %v, index deletes %d", err, sidecars.Load())
+				}
+			})
+		}
+	}
+}

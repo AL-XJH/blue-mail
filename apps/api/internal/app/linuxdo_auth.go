@@ -27,8 +27,9 @@ const (
 )
 
 var (
-	errLinuxDoIneligible         = errors.New("linux.do account is not eligible")
-	errLinuxDoInvalidCredentials = errors.New("invalid linux.do reauthentication credentials")
+	errLinuxDoRegistrationInvalid = errors.New("invalid Linux.do registration challenge")
+	errLinuxDoIneligible          = errors.New("linux.do account is not eligible")
+	errLinuxDoInvalidCredentials  = errors.New("invalid linux.do reauthentication credentials")
 )
 
 type linuxDoOAuthClient interface {
@@ -55,6 +56,7 @@ type linuxDoUserInfo struct {
 }
 
 type linuxDoLoginState struct {
+	claimHash string
 	Purpose   string
 	UserID    string
 	ExpiresAt time.Time
@@ -193,18 +195,21 @@ func linuxDoSubject(raw json.RawMessage) (string, error) {
 	return value, nil
 }
 
-func (a *App) linuxDoCallbackURL() string {
-	return linuxDoCallbackURLForConfig(*a.config())
-}
-
 // linuxDoCallbackURLForConfig 让调用方基于同一份配置快照算回调地址，
 // 避免与同一响应里的其它字段来自不同的 a.config() 取值。
 func linuxDoCallbackURLForConfig(cfg Config) string {
 	return strings.TrimRight(strings.TrimSpace(cfg.PublicBaseURL), "/") + "/api/auth/linuxdo/callback"
 }
 
-func (a *App) linuxDoEnabled() bool {
-	return validateLinuxDoSettings(*a.config()) == nil && a.config().LinuxDoSSOEnabled
+func linuxDoEnabled(cfg *Config) bool {
+	return cfg.LinuxDoSSOEnabled && validateLinuxDoSettings(*cfg) == nil
+}
+
+// A callback can spend seconds at the provider while settings are updated.
+// Unrelated settings changes should not invalidate the exchange.
+func sameLinuxDoClient(previous, current *Config) bool {
+	return linuxDoEnabled(current) && previous.LinuxDoClientID == current.LinuxDoClientID &&
+		previous.LinuxDoClientSecret == current.LinuxDoClientSecret && linuxDoCallbackURLForConfig(*previous) == linuxDoCallbackURLForConfig(*current)
 }
 
 func validateLinuxDoSettings(cfg Config) error {
@@ -225,21 +230,30 @@ func validateLinuxDoSettings(cfg Config) error {
 }
 
 func (a *App) handleLinuxDoLoginStart(w http.ResponseWriter, r *http.Request) {
-	if !a.linuxDoEnabled() {
+	cfg := a.config()
+	if !linuxDoEnabled(cfg) {
 		respondError(w, http.StatusNotFound, "Linux.do SSO 未启用")
 		return
 	}
-	state, err := a.createLinuxDoState(r.Context(), "login", "")
+	state, err := a.createLinuxDoLoginState(r.Context())
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, "无法启动 Linux.do 登录")
 		return
 	}
 	a.setLinuxDoCookie(w, "state", state, "/api/auth/linuxdo/callback", linuxDoOAuthStateTTL)
-	http.Redirect(w, r, a.linuxDoOAuth.AuthorizationURL(a.config().LinuxDoClientID, a.linuxDoCallbackURL(), state), http.StatusFound)
+	http.Redirect(w, r, a.linuxDoOAuth.AuthorizationURL(cfg.LinuxDoClientID, linuxDoCallbackURLForConfig(*cfg), state), http.StatusFound)
+}
+
+func (a *App) writeLinuxDoLink(w http.ResponseWriter, r *http.Request, user *User, password, code string, write func(*sql.Tx) bool) bool {
+	return a.runSessionReauth(w, r, user, password, code, sessionReauthAction{
+		rejectCredentials: func() { respondError(w, http.StatusUnauthorized, "密码或双因素验证码错误") },
+		write:             write,
+	})
 }
 
 func (a *App) handleLinuxDoLinkStart(w http.ResponseWriter, r *http.Request) {
-	if !a.linuxDoEnabled() {
+	cfg := a.config()
+	if !linuxDoEnabled(cfg) {
 		respondError(w, http.StatusBadRequest, "Linux.do SSO 未启用")
 		return
 	}
@@ -252,25 +266,20 @@ func (a *App) handleLinuxDoLinkStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	user := currentUser(r)
-	if err := a.verifyLinuxDoReauthentication(r.Context(), user.ID, req.CurrentPassword, req.TwoFactorCode, r.RemoteAddr); err != nil {
-		switch {
-		case errors.Is(err, errReauthRateLimited):
-			respondError(w, http.StatusTooManyRequests, "尝试次数过多，请稍后再试")
-		case errors.Is(err, errLinuxDoInvalidCredentials):
-			respondError(w, http.StatusUnauthorized, "密码或双因素验证码错误")
-		default:
-			a.log.Warn("failed to verify linux.do reauthentication", "stage", "link", "error", err)
-			respondError(w, http.StatusInternalServerError, "验证失败，请稍后重试")
+	var state string
+	if !a.writeLinuxDoLink(w, r, user, req.CurrentPassword, req.TwoFactorCode, func(tx *sql.Tx) bool {
+		var err error
+		state, err = a.createLinuxDoStateIn(r.Context(), tx, "link", user.ID, a.linuxDoSessionHash(r))
+		if err != nil {
+			respondError(w, http.StatusInternalServerError, "无法启动 Linux.do 绑定")
+			return false
 		}
-		return
-	}
-	state, err := a.createLinuxDoState(r.Context(), "link", user.ID)
-	if err != nil {
-		respondError(w, http.StatusInternalServerError, "无法启动 Linux.do 绑定")
+		return true
+	}) {
 		return
 	}
 	a.setLinuxDoCookie(w, "state", state, "/api/auth/linuxdo/callback", linuxDoOAuthStateTTL)
-	respondJSON(w, http.StatusOK, map[string]string{"url": a.linuxDoOAuth.AuthorizationURL(a.config().LinuxDoClientID, a.linuxDoCallbackURL(), state)})
+	respondJSON(w, http.StatusOK, map[string]string{"url": a.linuxDoOAuth.AuthorizationURL(cfg.LinuxDoClientID, linuxDoCallbackURLForConfig(*cfg), state)})
 }
 
 func (a *App) handleLinuxDoCallback(w http.ResponseWriter, r *http.Request) {
@@ -280,7 +289,7 @@ func (a *App) handleLinuxDoCallback(w http.ResponseWriter, r *http.Request) {
 		a.redirectLinuxDoResult(w, r, "/login", "state")
 		return
 	}
-	state, err := a.consumeLinuxDoState(r.Context(), stateValue)
+	state, err := a.consumeLinuxDoState(r.Context(), stateValue, a.linuxDoSessionHash(r))
 	a.clearLinuxDoCookie(w, "state", "/api/auth/linuxdo/callback")
 	if err != nil {
 		a.redirectLinuxDoResult(w, r, "/login", "state")
@@ -289,8 +298,21 @@ func (a *App) handleLinuxDoCallback(w http.ResponseWriter, r *http.Request) {
 	target := "/login"
 	if state.Purpose == "link" {
 		target = "/profile"
+		// The public state is spent. Discard the private claim on provider failure,
+		// cancellation or a failed commit. Normal expiry also covers process exits.
+		defer func() {
+			if state.claimHash == "" {
+				return
+			}
+			cleanup, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+			defer cancel()
+			if _, err := a.db.ExecContext(cleanup, `DELETE FROM oauth_login_states WHERE token_hash=? AND purpose='link' AND user_id=?`, state.claimHash, state.UserID); err != nil {
+				a.log.Warn("failed to discard Linux.do link state", "error", err)
+			}
+		}()
 	}
-	if !a.linuxDoEnabled() {
+	cfg := a.config()
+	if !linuxDoEnabled(cfg) {
 		a.redirectLinuxDoResult(w, r, target, "configuration")
 		return
 	}
@@ -305,7 +327,7 @@ func (a *App) handleLinuxDoCallback(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
-	profile, err := a.linuxDoOAuth.ExchangeProfile(ctx, code, a.linuxDoCallbackURL(), a.config().LinuxDoClientID, a.config().LinuxDoClientSecret)
+	profile, err := a.linuxDoOAuth.ExchangeProfile(ctx, code, linuxDoCallbackURLForConfig(*cfg), cfg.LinuxDoClientID, cfg.LinuxDoClientSecret)
 	if err != nil {
 		if errors.Is(err, errLinuxDoIneligible) {
 			a.redirectLinuxDoResult(w, r, target, "ineligible")
@@ -314,60 +336,124 @@ func (a *App) handleLinuxDoCallback(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	guard := linuxDoCallbackGuard{cfg, state.ExpiresAt}
+	if err := guard.check(a); err != nil {
+		a.redirectLinuxDoResult(w, r, target, linuxDoCallbackFailure(err, "state"))
+		return
+	}
 	if state.Purpose == "link" {
-		a.finishLinuxDoLink(w, r, state, profile)
-		return
-	}
-	a.finishLinuxDoLogin(w, r, profile)
-}
-
-func (a *App) finishLinuxDoLink(w http.ResponseWriter, r *http.Request, state linuxDoLoginState, profile linuxDoProfile) {
-	user, err := a.authenticateRequest(r)
-	if err != nil || user.ID != state.UserID {
-		a.redirectLinuxDoResult(w, r, "/profile", "session")
-		return
-	}
-	if err := a.bindLinuxDoIdentity(r.Context(), user.ID, profile); err != nil {
-		if errors.Is(err, errLinuxDoIdentityConflict) {
-			a.redirectLinuxDoResult(w, r, "/profile", "conflict")
-		} else {
-			a.redirectLinuxDoResult(w, r, "/profile", "save")
+		result := a.finishLinuxDoLink(r, state, profile, guard)
+		if result == "linked" {
+			state.claimHash = ""
 		}
+		a.redirectLinuxDoResult(w, r, target, result)
 		return
 	}
-	a.redirectLinuxDoResult(w, r, "/profile", "linked")
+	a.finishLinuxDoLogin(w, r, profile, guard)
 }
 
-func (a *App) finishLinuxDoLogin(w http.ResponseWriter, r *http.Request, profile linuxDoProfile) {
+// The callback can wait for local locks after the provider has replied.
+// Carry the original expiry and client through every commit path.
+type linuxDoCallbackGuard struct {
+	client    *Config
+	expiresAt time.Time
+}
+
+var (
+	errLinuxDoStateExpired  = errors.New("Linux.do state expired")
+	errLinuxDoClientChanged = errors.New("Linux.do client changed")
+)
+
+func (g linuxDoCallbackGuard) check(a *App) error {
+	if !g.expiresAt.After(a.now()) {
+		return errLinuxDoStateExpired
+	}
+	if !sameLinuxDoClient(g.client, a.config()) {
+		return errLinuxDoClientChanged
+	}
+	return nil
+}
+
+func linuxDoCallbackFailure(err error, fallback string) string {
+	switch err {
+	case errLinuxDoStateExpired:
+		return "state"
+	case errLinuxDoClientChanged:
+		return "configuration"
+	}
+	return fallback
+}
+
+// Do not hold database locks during the provider exchange. Serialize the final
+// write with password changes and unlink, in the same user → session order.
+func (a *App) finishLinuxDoLink(r *http.Request, state linuxDoLoginState, profile linuxDoProfile, guard linuxDoCallbackGuard) string {
+	ctx := r.Context()
+	tx, err := a.db.BeginTx(ctx, nil)
+	if err != nil {
+		return "save"
+	}
+	defer tx.Rollback()
+	var active int
+	var session lockedSession
+	err = tx.QueryRowContext(ctx, `SELECT 1 FROM users WHERE id=? AND disabled=0`+a.permissionGroupWriteLock(), state.UserID).Scan(&active)
+	if err == nil {
+		session, err = a.lockSessionTx(r, tx, state.UserID)
+	}
+	if errors.Is(err, sql.ErrNoRows) || errors.Is(err, errAuthenticationFailed) {
+		return "session"
+	}
+	if err != nil {
+		return "save"
+	}
+	result, err := tx.ExecContext(ctx, `DELETE FROM oauth_login_states WHERE token_hash=? AND purpose='link' AND user_id=?`, state.claimHash, state.UserID)
+	if err != nil {
+		return "save"
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return "save"
+	}
+	if n != 1 {
+		return "state"
+	}
+	if err := a.bindLinuxDoIdentityTx(ctx, tx, state.UserID, profile); err != nil {
+		if errors.Is(err, errLinuxDoIdentityConflict) {
+			return "conflict"
+		}
+		return "save"
+	}
+	// A competing identity write can hold the unique index until expiry.
+	if err := guard.check(a); err != nil {
+		return linuxDoCallbackFailure(err, "save")
+	}
+	if !session.expiresAt.After(a.now()) {
+		return "session"
+	}
+	if err := tx.Commit(); err != nil {
+		return "save"
+	}
+	return "linked"
+}
+
+func (a *App) finishLinuxDoLogin(w http.ResponseWriter, r *http.Request, profile linuxDoProfile, guard linuxDoCallbackGuard) {
 	userID, err := a.userIDForLinuxDoIdentity(r.Context(), profile.Subject)
 	if err == nil {
-		_, _ = a.db.ExecContext(r.Context(), `UPDATE oauth_identities SET username=?,updated_at=? WHERE provider=? AND subject=?`, profile.Username, a.now().UTC().Format(time.RFC3339Nano), linuxDoProvider, profile.Subject)
-		user, secret, loadErr := a.loadUserAuthByID(r.Context(), userID)
+		user, loadErr := a.userByID(r.Context(), userID)
 		if loadErr != nil || user.Disabled {
 			a.redirectLinuxDoResult(w, r, "/login", "disabled")
 			return
 		}
-		if user.TwoFactorEnabled {
-			// 已绑定 2FA 就必须挑战；密钥缺失时失败关闭，不能因为 SSO 路径
-			// 读不到 secret 就把账号降级成单因子。
-			if strings.TrimSpace(secret) == "" {
-				a.log.Error("linux.do login: two-factor enabled but secret is unavailable", "user", user.ID)
-				a.redirectLinuxDoResult(w, r, "/login", "session")
-				return
-			}
-			challenge, challengeErr := a.createLoginChallenge(r.Context(), user.ID)
-			if challengeErr != nil {
-				a.redirectLinuxDoResult(w, r, "/login", "session")
-				return
-			}
+		cookie, challenge, loginErr := a.finishFirstFactor(r, user, "", &profile, func() error { return guard.check(a) })
+		if loginErr != nil {
+			a.redirectLinuxDoResult(w, r, "/login", linuxDoCallbackFailure(loginErr, "session"))
+			return
+		}
+		if challenge != "" {
 			a.setLinuxDoCookie(w, "2fa", challenge, "/api/auth/linuxdo", 5*time.Minute)
 			a.redirectLinuxDoResult(w, r, "/login", "2fa")
 			return
 		}
-		if err := a.issueSession(w, r, user.ID); err != nil {
-			a.redirectLinuxDoResult(w, r, "/login", "session")
-			return
-		}
+		http.SetCookie(w, cookie)
 		a.redirectLinuxDoResult(w, r, "/", "success")
 		return
 	}
@@ -379,9 +465,9 @@ func (a *App) finishLinuxDoLogin(w http.ResponseWriter, r *http.Request, profile
 		a.redirectLinuxDoResult(w, r, "/login", "unbound")
 		return
 	}
-	token, err := a.createLinuxDoRegistrationChallenge(r.Context(), profile)
+	token, err := a.createGuardedLinuxDoRegistrationChallenge(r.Context(), profile, guard)
 	if err != nil {
-		a.redirectLinuxDoResult(w, r, "/login", "registration")
+		a.redirectLinuxDoResult(w, r, "/login", linuxDoCallbackFailure(err, "registration"))
 		return
 	}
 	a.setLinuxDoCookie(w, "registration", token, "/api/auth/linuxdo", linuxDoRegistrationTTL)
@@ -389,13 +475,14 @@ func (a *App) finishLinuxDoLogin(w http.ResponseWriter, r *http.Request, profile
 }
 
 func (a *App) handleLinuxDoPendingRegistration(w http.ResponseWriter, r *http.Request) {
-	if !a.linuxDoEnabled() || !a.config().LinuxDoRegistrationEnabled {
+	cfg := a.config()
+	if !linuxDoEnabled(cfg) || !cfg.LinuxDoRegistrationEnabled {
 		respondError(w, http.StatusForbidden, "Linux.do 注册未启用")
 		return
 	}
 	challenge, _, err := a.linuxDoRegistrationFromRequest(r)
 	if err != nil {
-		respondError(w, http.StatusUnauthorized, "Linux.do 注册信息已过期，请重新授权")
+		respondLinuxDoChallengeError(w, err)
 		return
 	}
 	domains, err := a.activePublicDomains(r.Context())
@@ -411,7 +498,8 @@ func (a *App) handleLinuxDoPendingRegistration(w http.ResponseWriter, r *http.Re
 }
 
 func (a *App) handleLinuxDoRegister(w http.ResponseWriter, r *http.Request) {
-	if !a.linuxDoEnabled() || !a.config().LinuxDoRegistrationEnabled {
+	cfg := a.config()
+	if !linuxDoEnabled(cfg) || !cfg.LinuxDoRegistrationEnabled {
 		respondError(w, http.StatusForbidden, "Linux.do 注册未启用")
 		return
 	}
@@ -428,10 +516,10 @@ func (a *App) handleLinuxDoRegister(w http.ResponseWriter, r *http.Request) {
 	}
 	challenge, token, err := a.linuxDoRegistrationFromRequest(r)
 	if err != nil {
-		respondError(w, http.StatusUnauthorized, "Linux.do 注册信息已过期，请重新授权")
+		respondLinuxDoChallengeError(w, err)
 		return
 	}
-	if err := a.verifyTurnstile(r.Context(), req.TurnstileToken, r.RemoteAddr); err != nil {
+	if err := a.verifyTurnstileWithConfig(r.Context(), cfg, req.TurnstileToken, r.RemoteAddr); err != nil {
 		respondTurnstileError(w, err)
 		return
 	}
@@ -444,11 +532,8 @@ func (a *App) handleLinuxDoRegister(w http.ResponseWriter, r *http.Request) {
 		badRequest(w, err)
 		return
 	}
-	for _, reserved := range parseReservedPrefixes(a.config().ReservedMailboxPrefixes) {
-		if localPart == reserved {
-			respondError(w, http.StatusForbidden, "该前缀已被保留，请使用其他前缀")
-			return
-		}
+	if !checkRegistrationPolicy(w, cfg, cfg, localPart) {
+		return
 	}
 	if err := validatePasswordForAccount(req.Password, localPart); err != nil {
 		badRequest(w, err)
@@ -478,9 +563,12 @@ func (a *App) handleLinuxDoRegister(w http.ResponseWriter, r *http.Request) {
 	}
 	defer tx.Rollback()
 	domainID := strings.TrimSpace(req.DomainID)
-	var domain string
-	if err := tx.QueryRowContext(r.Context(), `SELECT name FROM domains WHERE id=? AND status='active'`, domainID).Scan(&domain); err != nil {
-		respondError(w, http.StatusBadRequest, "邮箱域名不可用")
+	domain, err := a.lockAddressDomainTx(r.Context(), tx, domainID, true)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			err = errInactiveDomain
+		}
+		a.respondLinuxDoRegistrationDBError(w, err)
 		return
 	}
 	email := localPart + "@" + domain
@@ -508,7 +596,12 @@ func (a *App) handleLinuxDoRegister(w http.ResponseWriter, r *http.Request) {
 	// not apply; the IDs are validated here instead. A stale group ID is skipped
 	// rather than fatal, because an administrator deleting a group should not break
 	// the SSO sign-up flow.
-	if groupIDs := a.linuxDoRegistrationGroupIDs(r.Context(), tx); len(groupIDs) > 0 {
+	groupIDs, err := a.linuxDoRegistrationGroupIDs(r.Context(), tx)
+	if err != nil {
+		respondError(w, http.StatusInternalServerError, "注册失败，请稍后重试")
+		return
+	}
+	if len(groupIDs) > 0 {
 		if err := a.writeUserPermissionGroups(r.Context(), tx, userID, groupIDs); err != nil {
 			a.respondLinuxDoRegistrationDBError(w, err)
 			return
@@ -519,8 +612,38 @@ func (a *App) handleLinuxDoRegister(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusInternalServerError, "注册失败，请稍后重试")
 		return
 	}
-	if affected, _ := result.RowsAffected(); affected != 1 {
-		respondError(w, http.StatusConflict, "Linux.do 注册信息已被使用，请重新授权")
+	affected, err := result.RowsAffected()
+	if err != nil {
+		respondError(w, http.StatusInternalServerError, "注册失败，请稍后重试")
+		return
+	}
+	// Recheck after the delete, which can wait for a concurrent transaction.
+	if affected != 1 || !challenge.ExpiresAt.After(a.now()) {
+		respondError(w, http.StatusConflict, "Linux.do 注册信息已过期或已被使用，请重新授权")
+		return
+	}
+	sessionCookie, err := a.insertSession(r, tx, userID)
+	if err != nil {
+		respondError(w, http.StatusInternalServerError, "注册失败，请稍后重试")
+		return
+	}
+	user, err := a.userByIDWith(r.Context(), tx, userID)
+	if err != nil {
+		respondError(w, http.StatusInternalServerError, "注册失败，请稍后重试")
+		return
+	}
+	// The provider challenge, mailbox and session still roll back together if
+	// the registration policy changed during hashing or database lock waits.
+	current := a.config()
+	if !current.LinuxDoRegistrationEnabled || !linuxDoEnabled(current) {
+		respondError(w, http.StatusForbidden, "Linux.do 注册未启用")
+		return
+	}
+	if !checkRegistrationPolicy(w, cfg, current, localPart) {
+		return
+	}
+	if !challenge.ExpiresAt.After(a.now()) || !sameLinuxDoClient(cfg, current) || current.LinuxDoRegistrationGroupIDs != cfg.LinuxDoRegistrationGroupIDs {
+		respondError(w, http.StatusConflict, "Linux.do 注册信息或注册配置已变更，请重新授权")
 		return
 	}
 	if err := tx.Commit(); err != nil {
@@ -528,21 +651,13 @@ func (a *App) handleLinuxDoRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.clearLinuxDoCookie(w, "registration", "/api/auth/linuxdo")
-	if err := a.issueSession(w, r, userID); err != nil {
-		respondError(w, http.StatusInternalServerError, "账号已创建，但登录失败，请重新登录")
-		return
-	}
-	user, err := a.userByID(r.Context(), userID)
-	if err != nil {
-		respondError(w, http.StatusInternalServerError, "账号已创建，但资料加载失败")
-		return
-	}
+	http.SetCookie(w, sessionCookie)
 	respondJSON(w, http.StatusCreated, map[string]any{"user": user})
 }
 
 func (a *App) respondLinuxDoRegistrationDBError(w http.ResponseWriter, err error) {
 	switch {
-	case isUniqueViolation(err):
+	case isUniqueViolation(err), errors.Is(err, errMailboxAddressIsAlias):
 		respondError(w, http.StatusConflict, "邮箱地址或 Linux.do 账号已被使用")
 	case errors.Is(err, errInactiveDomain):
 		respondError(w, http.StatusBadRequest, "邮箱域名不可用")
@@ -554,7 +669,8 @@ func (a *App) respondLinuxDoRegistrationDBError(w http.ResponseWriter, err error
 }
 
 func (a *App) handleLinuxDoTwoFactor(w http.ResponseWriter, r *http.Request) {
-	if !a.linuxDoEnabled() {
+	cfg := a.config()
+	if !linuxDoEnabled(cfg) {
 		respondError(w, http.StatusNotFound, "Linux.do SSO 未启用")
 		return
 	}
@@ -572,11 +688,20 @@ func (a *App) handleLinuxDoTwoFactor(w http.ResponseWriter, r *http.Request) {
 	}
 	challenge, err := a.loginChallengeByToken(r.Context(), cookie.Value)
 	if err != nil {
+		if !errors.Is(err, errLoginChallengeInvalid) {
+			respondError(w, http.StatusInternalServerError, "登录失败，请稍后重试")
+			return
+		}
 		a.clearLinuxDoCookie(w, "2fa", "/api/auth/linuxdo")
 		respondError(w, http.StatusUnauthorized, "验证已过期，请重新登录")
 		return
 	}
-	user, secret, err := a.loadUserAuthByID(r.Context(), challenge.UserID)
+	user, secret, stored, err := a.loadUserAuthWithStoredSecret(r.Context(), challenge.UserID)
+	if err != nil && !errors.Is(err, errNotFound) || err == nil && !user.Disabled && user.TwoFactorEnabled && strings.TrimSpace(secret) == "" {
+		a.log.Warn("failed to load two-factor configuration", "stage", "linuxdo_totp", "error", err)
+		respondError(w, http.StatusInternalServerError, "登录失败，请稍后重试")
+		return
+	}
 	if err != nil || user.Disabled || !user.TwoFactorEnabled {
 		respondError(w, http.StatusUnauthorized, "验证码错误")
 		return
@@ -593,39 +718,30 @@ func (a *App) handleLinuxDoTwoFactor(w http.ResponseWriter, r *http.Request) {
 		respondLoginRateLimited(w, retryAfter)
 		return
 	}
-	totpOK, totpErr := a.consumeTOTP(r.Context(), user.ID, secret, req.Code)
+	session, totpErr := a.completeLoginChallenge(r, challenge, secret, stored, req.Code, cfg)
+	if errors.Is(totpErr, errLoginChallengeInvalid) {
+		a.clearLinuxDoCookie(w, "2fa", "/api/auth/linuxdo")
+		respondError(w, http.StatusUnauthorized, "验证已过期，请重新登录")
+		return
+	}
 	if totpErr != nil {
 		a.log.Warn("failed to verify two-factor code", "stage", "linuxdo_totp", "error", totpErr)
 		respondError(w, http.StatusInternalServerError, "登录失败，请稍后重试")
 		return
 	}
-	if !totpOK {
-		retryAfter, recordErr := a.recordLoginFailure(r.Context(), user.Email, clientIP)
-		if recordErr != nil {
-			// #30：计数失败不能 fail-open（与密码分支一致），否则 DB 故障期间 TOTP 可无限猜。
-			a.log.Warn("failed to record authentication failure", "stage", "linuxdo_totp", "error", recordErr)
-			respondError(w, http.StatusInternalServerError, "登录失败，请稍后重试")
-			return
-		}
-		a.auditLoginAttempt("linuxdo_totp", "failed", user.Email, clientIP)
-		if retryAfter > 0 {
-			respondLoginRateLimited(w, retryAfter)
-			return
-		}
-		if a.bumpLoginChallengeAttempts(r.Context(), challenge.ID) {
-			respondError(w, http.StatusUnauthorized, "验证码错误次数过多，请重新登录")
-			return
-		}
-		respondError(w, http.StatusUnauthorized, "验证码错误")
+	if session == nil {
+		a.recordChallengeFailure(w, r, "linuxdo_totp", user.Email, challenge.ID)
 		return
+	}
+	a.clearLinuxDoCookie(w, "2fa", "/api/auth/linuxdo")
+	http.SetCookie(w, session)
+	if err := a.clearLoginAccountFailures(r.Context(), user.Email); err != nil {
+		a.log.Warn("failed to clear authentication failures", "stage", "linuxdo_totp", "error", err)
+	}
+	if err := a.clearLoginAccountIPFailures(r.Context(), user.Email, clientIP); err != nil {
+		a.log.Warn("failed to clear authentication failures", "stage", "linuxdo_totp", "error", err)
 	}
 	a.auditLoginAttempt("linuxdo_totp", "success", user.Email, clientIP)
-	a.deleteLoginChallenge(r.Context(), challenge.ID)
-	a.clearLinuxDoCookie(w, "2fa", "/api/auth/linuxdo")
-	if err := a.issueSession(w, r, user.ID); err != nil {
-		respondError(w, http.StatusInternalServerError, "登录失败，请稍后重试")
-		return
-	}
 	respondJSON(w, http.StatusOK, map[string]any{"user": user})
 }
 
@@ -654,32 +770,32 @@ func (a *App) handleLinuxDoUnlink(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	user := currentUser(r)
-	if err := a.verifyLinuxDoReauthentication(r.Context(), user.ID, req.CurrentPassword, req.TwoFactorCode, r.RemoteAddr); err != nil {
-		switch {
-		case errors.Is(err, errReauthRateLimited):
-			respondError(w, http.StatusTooManyRequests, "尝试次数过多，请稍后再试")
-		case errors.Is(err, errLinuxDoInvalidCredentials):
-			respondError(w, http.StatusUnauthorized, "密码或双因素验证码错误")
-		default:
-			a.log.Warn("failed to verify linux.do reauthentication", "stage", "unlink", "error", err)
-			respondError(w, http.StatusInternalServerError, "验证失败，请稍后重试")
+	var affected int64
+	if !a.writeLinuxDoLink(w, r, user, req.CurrentPassword, req.TwoFactorCode, func(tx *sql.Tx) bool {
+		result, err := tx.ExecContext(r.Context(), `DELETE FROM oauth_identities WHERE provider=? AND user_id=?`, linuxDoProvider, user.ID)
+		if err == nil {
+			affected, err = result.RowsAffected()
 		}
+		if err == nil {
+			// 即使尚未绑定，也要撤销此前已通过再认证的授权请求。
+			_, err = tx.ExecContext(r.Context(), `DELETE FROM oauth_login_states WHERE user_id=? AND purpose='link'`, user.ID)
+		}
+		if err != nil {
+			respondError(w, http.StatusInternalServerError, "解除绑定失败")
+			return false
+		}
+		return true
+	}) {
 		return
 	}
-	result, err := a.db.ExecContext(r.Context(), `DELETE FROM oauth_identities WHERE provider=? AND user_id=?`, linuxDoProvider, user.ID)
-	if err != nil {
-		respondError(w, http.StatusInternalServerError, "解除绑定失败")
-		return
-	}
-	affected, _ := result.RowsAffected()
 	respondJSON(w, http.StatusOK, map[string]any{"ok": true, "unlinked": affected > 0})
 }
 
 var errLinuxDoIdentityConflict = errors.New("linux.do identity conflict")
 
-func (a *App) bindLinuxDoIdentity(ctx context.Context, userID string, profile linuxDoProfile) error {
+func (a *App) bindLinuxDoIdentityTx(ctx context.Context, tx *sql.Tx, userID string, profile linuxDoProfile) error {
 	var existingUserID string
-	err := a.db.QueryRowContext(ctx, `SELECT user_id FROM oauth_identities WHERE provider=? AND subject=?`, linuxDoProvider, profile.Subject).Scan(&existingUserID)
+	err := tx.QueryRowContext(ctx, `SELECT user_id FROM oauth_identities WHERE provider=? AND subject=?`, linuxDoProvider, profile.Subject).Scan(&existingUserID)
 	if err == nil && existingUserID != userID {
 		return errLinuxDoIdentityConflict
 	}
@@ -687,7 +803,7 @@ func (a *App) bindLinuxDoIdentity(ctx context.Context, userID string, profile li
 		return err
 	}
 	var existingSubject string
-	err = a.db.QueryRowContext(ctx, `SELECT subject FROM oauth_identities WHERE provider=? AND user_id=?`, linuxDoProvider, userID).Scan(&existingSubject)
+	err = tx.QueryRowContext(ctx, `SELECT subject FROM oauth_identities WHERE provider=? AND user_id=?`, linuxDoProvider, userID).Scan(&existingSubject)
 	if err == nil && existingSubject != profile.Subject {
 		return errLinuxDoIdentityConflict
 	}
@@ -696,10 +812,10 @@ func (a *App) bindLinuxDoIdentity(ctx context.Context, userID string, profile li
 	}
 	now := a.now().UTC().Format(time.RFC3339Nano)
 	if existingUserID == userID {
-		_, err = a.db.ExecContext(ctx, `UPDATE oauth_identities SET username=?,updated_at=? WHERE provider=? AND subject=?`, profile.Username, now, linuxDoProvider, profile.Subject)
+		_, err = tx.ExecContext(ctx, `UPDATE oauth_identities SET username=?,updated_at=? WHERE provider=? AND subject=? AND user_id=?`, profile.Username, now, linuxDoProvider, profile.Subject, userID)
 		return err
 	}
-	_, err = a.db.ExecContext(ctx, `INSERT INTO oauth_identities(provider,subject,user_id,username,created_at,updated_at) VALUES(?,?,?,?,?,?)`, linuxDoProvider, profile.Subject, userID, profile.Username, now, now)
+	_, err = tx.ExecContext(ctx, `INSERT INTO oauth_identities(provider,subject,user_id,username,created_at,updated_at) VALUES(?,?,?,?,?,?)`, linuxDoProvider, profile.Subject, userID, profile.Username, now, now)
 	if isUniqueViolation(err) {
 		return errLinuxDoIdentityConflict
 	}
@@ -763,63 +879,133 @@ func (a *App) recordLinuxDoReauthFailure(ctx context.Context, email, clientIP st
 	return errLinuxDoInvalidCredentials
 }
 
-func (a *App) createLinuxDoState(ctx context.Context, purpose, userID string) (string, error) {
-	if purpose != "login" && purpose != "link" {
+func (a *App) createLinuxDoLoginState(ctx context.Context) (string, error) {
+	return a.createLinuxDoStateIn(ctx, a.db, "login", "", "")
+}
+
+func (a *App) createLinuxDoStateIn(ctx context.Context, db sqlExecer, purpose, userID, sessionHash string) (string, error) {
+	if purpose != "login" && (purpose != "link" || sessionHash == "" || userID == "") {
 		return "", errors.New("invalid oauth purpose")
 	}
 	now := a.now().UTC()
-	_, _ = a.db.ExecContext(ctx, `DELETE FROM oauth_login_states WHERE expires_at<=?`, queueTimestamp(now))
+	if _, err := db.ExecContext(ctx, `DELETE FROM oauth_login_states WHERE expires_at<=?`, queueTimestamp(now)); err != nil {
+		return "", err
+	}
 	token := randomToken()
-	_, err := a.db.ExecContext(ctx, `INSERT INTO oauth_login_states(token_hash,purpose,user_id,expires_at,created_at) VALUES(?,?,?,?,?)`, hashToken(token), purpose, nullableString(userID), queueTimestamp(now.Add(linuxDoOAuthStateTTL)), queueTimestamp(now))
+	hash := hashToken(token)
+	if purpose == "link" {
+		hash = linuxDoLinkHash(token, sessionHash)
+	}
+	_, err := db.ExecContext(ctx, `INSERT INTO oauth_login_states(token_hash,purpose,user_id,expires_at,created_at) VALUES(?,?,?,?,?)`, hash, purpose, nullableString(userID), queueTimestamp(now.Add(linuxDoOAuthStateTTL)), queueTimestamp(now))
 	return token, err
 }
 
-func (a *App) consumeLinuxDoState(ctx context.Context, token string) (linuxDoLoginState, error) {
+func (a *App) linuxDoSessionHash(r *http.Request) string {
+	cookie, err := a.sessionCookieValue(r)
+	if err != nil {
+		return ""
+	}
+	return hashToken(cookie.Value)
+}
+
+func linuxDoLinkHash(token, sessionHash string) string {
+	return hashToken("linuxdo-link:" + sessionHash + ":" + token)
+}
+
+func (a *App) consumeLinuxDoState(ctx context.Context, token, sessionHash string) (linuxDoLoginState, error) {
 	var state linuxDoLoginState
 	var userID sql.NullString
-	var expires string
-	hash := hashToken(token)
-	if err := a.db.QueryRowContext(ctx, `SELECT purpose,user_id,expires_at FROM oauth_login_states WHERE token_hash=?`, hash).Scan(&state.Purpose, &userID, &expires); err != nil {
+	var hash, expires string
+	if err := a.db.QueryRowContext(ctx, `SELECT token_hash,purpose,user_id,expires_at FROM oauth_login_states
+		WHERE (purpose='login' AND token_hash=?) OR (purpose='link' AND token_hash=?)`, hashToken(token), linuxDoLinkHash(token, sessionHash)).Scan(&hash, &state.Purpose, &userID, &expires); err != nil {
 		return state, err
-	}
-	result, err := a.db.ExecContext(ctx, `DELETE FROM oauth_login_states WHERE token_hash=?`, hash)
-	if err != nil {
-		return state, err
-	}
-	if affected, _ := result.RowsAffected(); affected != 1 {
-		return state, errors.New("oauth state already consumed")
 	}
 	state.UserID = userID.String
 	state.ExpiresAt = parseTime(expires)
-	if !state.ExpiresAt.After(a.now().UTC()) {
+	expired := !state.ExpiresAt.After(a.now())
+	var result sql.Result
+	var err error
+	if state.Purpose == "link" && !expired {
+		if sessionHash == "" || state.UserID == "" {
+			return state, errAuthenticationFailed
+		}
+		// Rotate the public state once. A concurrent callback cannot reuse it,
+		// while unlink and password changes can still revoke the row by user ID.
+		state.claimHash = hashToken(randomToken())
+		result, err = a.db.ExecContext(ctx, `UPDATE oauth_login_states SET token_hash=? WHERE token_hash=? AND purpose='link' AND user_id=?`, state.claimHash, hash, state.UserID)
+	} else {
+		result, err = a.db.ExecContext(ctx, `DELETE FROM oauth_login_states WHERE token_hash=? AND purpose=?`, hash, state.Purpose)
+	}
+	if err != nil {
+		return state, err
+	}
+	if n, err := result.RowsAffected(); err != nil {
+		return state, err
+	} else if n != 1 {
+		return state, errors.New("oauth state already consumed")
+	}
+	if expired {
 		return state, errors.New("oauth state expired")
 	}
 	return state, nil
 }
 
-func (a *App) createLinuxDoRegistrationChallenge(ctx context.Context, profile linuxDoProfile) (string, error) {
+func (a *App) createGuardedLinuxDoRegistrationChallenge(ctx context.Context, profile linuxDoProfile, guard linuxDoCallbackGuard) (string, error) {
+	tx, err := a.db.BeginTx(ctx, nil)
+	if err != nil {
+		return "", err
+	}
+	defer tx.Rollback()
+	token, err := a.insertLinuxDoRegistrationChallenge(ctx, tx, profile)
+	if err != nil {
+		return "", err
+	}
+	if err := guard.check(a); err != nil {
+		return "", err
+	}
+	if !a.config().LinuxDoRegistrationEnabled {
+		return "", errLinuxDoClientChanged
+	}
+	if err := tx.Commit(); err != nil {
+		return "", err
+	}
+	return token, nil
+}
+
+func (a *App) insertLinuxDoRegistrationChallenge(ctx context.Context, db sqlExecer, profile linuxDoProfile) (string, error) {
 	now := a.now().UTC()
-	_, _ = a.db.ExecContext(ctx, `DELETE FROM oauth_registration_challenges WHERE expires_at<=?`, queueTimestamp(now))
+	_, _ = db.ExecContext(ctx, `DELETE FROM oauth_registration_challenges WHERE expires_at<=?`, queueTimestamp(now))
 	token := randomToken()
-	_, err := a.db.ExecContext(ctx, `INSERT INTO oauth_registration_challenges(token_hash,provider,subject,username,display_name,expires_at,created_at) VALUES(?,?,?,?,?,?,?)`, hashToken(token), linuxDoProvider, profile.Subject, profile.Username, profile.DisplayName, queueTimestamp(now.Add(linuxDoRegistrationTTL)), queueTimestamp(now))
+	_, err := db.ExecContext(ctx, `INSERT INTO oauth_registration_challenges(token_hash,provider,subject,username,display_name,expires_at,created_at) VALUES(?,?,?,?,?,?,?)`, hashToken(token), linuxDoProvider, profile.Subject, profile.Username, profile.DisplayName, queueTimestamp(now.Add(linuxDoRegistrationTTL)), queueTimestamp(now))
 	return token, err
+}
+
+func respondLinuxDoChallengeError(w http.ResponseWriter, err error) {
+	if errors.Is(err, errLinuxDoRegistrationInvalid) {
+		respondError(w, http.StatusUnauthorized, "Linux.do 注册信息已过期，请重新授权")
+		return
+	}
+	respondError(w, http.StatusInternalServerError, "注册失败，请稍后重试")
 }
 
 func (a *App) linuxDoRegistrationFromRequest(r *http.Request) (linuxDoRegistrationChallenge, string, error) {
 	var challenge linuxDoRegistrationChallenge
 	cookie, err := r.Cookie(a.linuxDoCookieName("registration"))
 	if err != nil || strings.TrimSpace(cookie.Value) == "" {
-		return challenge, "", errors.New("registration cookie missing")
+		return challenge, "", errLinuxDoRegistrationInvalid
 	}
 	var provider, expires string
 	err = a.db.QueryRowContext(r.Context(), `SELECT provider,subject,username,display_name,expires_at FROM oauth_registration_challenges WHERE token_hash=?`, hashToken(cookie.Value)).Scan(&provider, &challenge.Subject, &challenge.Username, &challenge.DisplayName, &expires)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return challenge, "", err
+	}
 	if err != nil || provider != linuxDoProvider {
-		return challenge, "", errors.New("registration challenge not found")
+		return challenge, "", errLinuxDoRegistrationInvalid
 	}
 	challenge.ExpiresAt = parseTime(expires)
 	if !challenge.ExpiresAt.After(a.now().UTC()) {
 		_, _ = a.db.ExecContext(r.Context(), `DELETE FROM oauth_registration_challenges WHERE token_hash=?`, hashToken(cookie.Value))
-		return challenge, "", errors.New("registration challenge expired")
+		return challenge, "", errLinuxDoRegistrationInvalid
 	}
 	return challenge, cookie.Value, nil
 }
@@ -873,18 +1059,19 @@ func (a *App) redirectLinuxDoResult(w http.ResponseWriter, r *http.Request, path
 // Unknown IDs are skipped instead of failing: the setting is a static list that an
 // administrator may leave stale after deleting a group, and blocking registration
 // on that would be a worse outcome than granting only the groups that remain.
-func (a *App) linuxDoRegistrationGroupIDs(ctx context.Context, tx *sql.Tx) []string {
+func (a *App) linuxDoRegistrationGroupIDs(ctx context.Context, tx *sql.Tx) ([]string, error) {
 	configured := cleanIDList(strings.Split(a.config().LinuxDoRegistrationGroupIDs, ","))
-	if len(configured) == 0 {
-		return nil
+	grants, err := a.loadGroupGrants(ctx, tx, configured)
+	if err != nil {
+		return nil, err
 	}
 	out := make([]string, 0, len(configured))
-	for _, groupID := range configured {
-		if err := a.validateAssignableGroupIDsTx(ctx, tx, []string{groupID}); err != nil {
-			a.log.Warn("skipping unavailable Linux.do registration group", "group_id", groupID, "error", err)
+	for _, id := range configured {
+		if _, ok := grants[id]; !ok || !isAssignablePermissionGroupID(id) {
+			a.log.Warn("skipping unavailable Linux.do registration group", "group_id", id)
 			continue
 		}
-		out = append(out, groupID)
+		out = append(out, id)
 	}
-	return out
+	return out, nil
 }

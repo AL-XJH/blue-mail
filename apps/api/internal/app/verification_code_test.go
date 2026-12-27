@@ -1,6 +1,9 @@
 package app
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestExtractVerificationCode(t *testing.T) {
 	cases := []struct {
@@ -231,5 +234,58 @@ func TestVerificationCodeLongBodyStaysFast(t *testing.T) {
 	}
 	if got := extractVerificationCode("验证码", string(long)); got != "" {
 		t.Fatalf("expected empty code for filler text, got %q", got)
+	}
+}
+func BenchmarkVerificationScan(b *testing.B) {
+	for _, tc := range []struct{ name, subject, body string }{
+		{"newsletter", "Activity 2026", strings.Repeat("This week 2026 brings more news and releases.\r\n", 200)},
+		{"no_digits", "Weekly update", strings.Repeat("No announcements this week.\n", 320)},
+		{"early_code", "Sign in", "Verification code: 583921\r\n" + strings.Repeat("Footer\r\n", 1000)},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			for b.Loop() {
+				extractVerificationCode(tc.subject, tc.body)
+			}
+		})
+	}
+}
+func TestVerificationScanKeywordFamilies(t *testing.T) {
+	for _, keyword := range []string{"绑定确认", "输入以下数字", "临时口令", "登录码", "一時パスワード", "確認コード", "One-Time Password", "OTP", "Passcode", "SIGN-IN CODE"} {
+		if got := extractVerificationCode("", keyword+"\r\n\r\n234561"); got != "234561" {
+			t.Errorf("%q: got %q", keyword, got)
+		}
+	}
+	if got := extractVerificationCode("Verification code: 345612", strings.Repeat("正文", 4100)); got != "345612" {
+		t.Errorf("subject fallback: %q", got)
+	}
+	if got := extractVerificationCode("", "Verification code\r\n"+strings.Repeat("\r\n", 8)+"987654"); got != "" {
+		t.Errorf("after standalone limit: %q", got)
+	}
+}
+
+func TestVerificationHintRetainsContextRules(t *testing.T) {
+	for _, keyword := range []string{"确认码", "填写以下数字", "绑定确认", "一次性口令", "セキュリティコード", "ワンタイムパスワード", "verification CoDe", "otP", "one-time PaſſWORD", "sign-in code", "enter the code to verify your login"} {
+		if got := extractVerificationCode("", keyword+" 123456"); got != "123456" {
+			t.Errorf("%q: got %q", keyword, got)
+		}
+	}
+	if got := extractVerificationCode("", "OTP\n\nA1234"); got != "A1234" {
+		t.Errorf("standalone: %q", got)
+	}
+	if got := extractVerificationCode("", "クーポンコード 123456"); got != "" {
+		t.Errorf("promotion: %q", got)
+	}
+}
+
+func TestVerificationCodeBodySubjectBoundary(t *testing.T) {
+	for _, tc := range []struct{ body, subject, want string }{
+		{"OTP" + strings.Repeat("\n", 7), " X5678 ", "X5678"},
+		{"OTP" + strings.Repeat("\n", 8), " X5678 ", ""},
+		{"Verification code 123456", "OTP 765432", "123456"},
+		{"\t\n", " OTP 765432\r\n", "765432"},
+	} {
+		if got := extractVerificationCode(tc.subject, tc.body); got != tc.want {
+			t.Errorf("body=%q subject=%q got=%q want=%q", tc.body, tc.subject, got, tc.want)
+		}
 	}
 }

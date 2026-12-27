@@ -75,6 +75,12 @@ func (a *App) handleBackupDestinations(w http.ResponseWriter, r *http.Request) {
 	}
 	_, keyErr := a.backupCipher()
 	response := backupDestinationResponse(state, raw, keyErr == nil)
+	var drive backupDriveGuard
+	for i, record := range state.Items {
+		if record.Config.Type == "drive" {
+			response.Items[i].CredentialsSet = drive.accepts(r.Context(), a, record)
+		}
+	}
 	registry, _, registryErr := a.backupRegistry(r.Context())
 	if registryErr != nil {
 		a.log.Warn("failed to load backup success history; last success timestamps unavailable", "error", registryErr)

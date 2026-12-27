@@ -35,6 +35,36 @@ export function attachmentLimitProblem(
   return null
 }
 
+export function planAttachmentAdditions<T extends { size: number }>(
+  current: readonly T[],
+  incoming: readonly T[],
+  limits: { maxCount: number; maxFileBytes: number; maxTotalBytes: number }
+) {
+  let totalBytes = current.reduce((sum, file) => sum + file.size, 0)
+  const eligible: T[] = []
+  let blockedBySize = 0
+  let blockedByTotal = 0
+  for (const file of incoming) {
+    if (limits.maxFileBytes > 0 && file.size > limits.maxFileBytes) {
+      blockedBySize++
+      continue
+    }
+    if (totalBytes + file.size > limits.maxTotalBytes) {
+      blockedByTotal++
+      continue
+    }
+    eligible.push(file)
+    totalBytes += file.size
+  }
+  const room = Math.max(0, limits.maxCount - current.length)
+  return {
+    files: [...current, ...eligible.slice(0, room)],
+    blockedBySize,
+    blockedByTotal,
+    blockedByCount: Math.max(0, eligible.length - room),
+  }
+}
+
 function base64PartBytes(bytes: number) {
   const encoded = 4 * Math.ceil(bytes / 3)
   return encoded + 2 * Math.ceil(encoded / 76)

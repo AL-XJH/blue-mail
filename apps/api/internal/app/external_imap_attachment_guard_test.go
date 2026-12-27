@@ -84,8 +84,9 @@ func TestExternalIMAPRawDownloadRejectsPathOutsideMaildirRoot(t *testing.T) {
 // 合法的外部附件要走 ServeContent：Range 请求返回 206，大附件可续传。
 func TestExternalIMAPAttachmentSupportsRange(t *testing.T) {
 	a, _, _ := newExternalReadSyncTestApp(t)
+	calls := countDeliverySQL(t, a)
 	user, mailbox := defaultAdminUserAndMailbox(t, a)
-	accountID, _, ids := seedExternalReadSyncAccount(t, a, mailbox.ID, user.ID, true, []uint32{103})
+	accountID, _, ids := seedExternalReadSyncAccount(t, a, mailbox.ID, user.ID, true, []uint32{103, 104})
 
 	dir := filepath.Join(a.config().DataDir, "attachments", ids[0])
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -100,7 +101,11 @@ func TestExternalIMAPAttachmentSupportsRange(t *testing.T) {
 		VALUES(?,?,?,?,?,?,?)`, attID, ids[0], "hello.txt", "text/plain", 11, path, a.now().UTC().Format("2006-01-02T15:04:05Z07:00")); err != nil {
 		t.Fatal(err)
 	}
+	calls.Store(0)
 	rec := externalAttachmentRequest(t, a, user.ID, accountID, ids[0], attID, "bytes=0-4")
+	if n := calls.Load(); n != 2 {
+		t.Fatalf("SQL=%d, want 2", n)
+	}
 	if rec.Code != http.StatusPartialContent {
 		t.Fatalf("status=%d, want 206 (Range request)", rec.Code)
 	}
@@ -110,6 +115,22 @@ func TestExternalIMAPAttachmentSupportsRange(t *testing.T) {
 	if cr := rec.Header().Get("Content-Range"); !strings.HasPrefix(cr, "bytes 0-4/11") {
 		t.Fatalf("Content-Range=%q", cr)
 	}
+	for _, tc := range []struct{ message, reason string }{{ids[1], "attachment not found"}, {"unknown", "message not found"}} {
+		rec := externalAttachmentRequest(t, a, user.ID, accountID, tc.message, attID, "")
+		if rec.Code != http.StatusNotFound || !strings.Contains(rec.Body.String(), tc.reason) {
+			t.Fatalf("wrong message: %d %s", rec.Code, rec.Body.String())
+		}
+	}
+	if _, err := a.db.Exec("DELETE FROM external_imap_messages WHERE local_message_id=?", ids[0]); err != nil {
+		t.Fatal(err)
+	}
+	for _, part := range []string{attID, "raw"} {
+		rec := externalAttachmentRequest(t, a, user.ID, accountID, ids[0], part, "")
+		if rec.Code != http.StatusNotFound || !strings.Contains(rec.Body.String(), "message not found") {
+			t.Fatalf("missing mapping: %d %s", rec.Code, rec.Body.String())
+		}
+	}
+
 }
 
 // 附件读取的公共路径（maildir 重写 / 规则转发拿原附件）也必须校验 storage_path：
@@ -157,6 +178,7 @@ func TestAttachmentInputsRejectPathOutsideAttachmentsRoot(t *testing.T) {
 // 合法的 raw 下载同样要支持 Range。
 func TestExternalIMAPRawDownloadSupportsRange(t *testing.T) {
 	a, _, _ := newExternalReadSyncTestApp(t)
+	calls := countDeliverySQL(t, a)
 	user, mailbox := defaultAdminUserAndMailbox(t, a)
 	accountID, folderID, ids := seedExternalReadSyncAccount(t, a, mailbox.ID, user.ID, true, []uint32{104})
 	_ = folderID
@@ -172,7 +194,11 @@ func TestExternalIMAPRawDownloadSupportsRange(t *testing.T) {
 	if _, err := a.db.Exec(`UPDATE messages SET raw_path=? WHERE id=?`, path, ids[0]); err != nil {
 		t.Fatal(err)
 	}
+	calls.Store(0)
 	rec := externalAttachmentRequest(t, a, user.ID, accountID, ids[0], "raw", "bytes=0-9")
+	if n := calls.Load(); n != 2 {
+		t.Fatalf("SQL=%d, want 2", n)
+	}
 	if rec.Code != http.StatusPartialContent {
 		t.Fatalf("status=%d, want 206 (Range request)", rec.Code)
 	}
@@ -186,6 +212,7 @@ func TestExternalIMAPRawDownloadSupportsRange(t *testing.T) {
 // 否则写脏一行就能在不返回内容的情况下探测任意文件是否存在及大小。
 func TestExternalIMAPMessageSkipsRawAttachmentOutsideMaildirRoot(t *testing.T) {
 	a, _, _ := newExternalReadSyncTestApp(t)
+	calls := countDeliverySQL(t, a)
 	user, mailbox := defaultAdminUserAndMailbox(t, a)
 	accountID, _, ids := seedExternalReadSyncAccount(t, a, mailbox.ID, user.ID, true, []uint32{106})
 	outside := filepath.Join(t.TempDir(), "secret.eml")
@@ -202,7 +229,11 @@ func TestExternalIMAPMessageSkipsRawAttachmentOutsideMaildirRoot(t *testing.T) {
 	req = req.WithContext(context.WithValue(req.Context(), chi.RouteCtxKey, rctx))
 	req = req.WithContext(context.WithValue(req.Context(), userContextKey, &User{ID: user.ID}))
 	rec := httptest.NewRecorder()
+	calls.Store(0)
 	a.handleExternalIMAPMessage(rec, req)
+	if n := calls.Load(); n != 6 {
+		t.Fatalf("SQL=%d, want 6", n)
+	}
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status=%d, want 200", rec.Code)
 	}

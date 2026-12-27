@@ -1,5 +1,6 @@
 import type { UiMessage } from "@/lib/language"
 import * as React from "react"
+import { setAccountNoticeCleaner } from "@/lib/auth-session"
 
 import type { ToastActionElement, ToastProps } from "@/components/ui/toast"
 
@@ -122,16 +123,30 @@ const reducer = (state: State, action: Action): State => {
   }
 }
 
-const listeners: Array<(state: State) => void> = []
+const listeners = new Set<() => void>()
 
 let memoryState: State = { toasts: [] }
 
+function subscribe(listener: () => void) {
+  listeners.add(listener)
+  return () => listeners.delete(listener)
+}
+
+function getSnapshot() {
+  return memoryState
+}
+
 function dispatch(action: Action) {
   memoryState = reducer(memoryState, action)
-  listeners.forEach((listener) => {
-    listener(memoryState)
-  })
+  listeners.forEach((listener) => listener())
 }
+
+// 全局通知可能含邮件摘要和标记已读的回调。换号时跳过退场动画，连同计时器一起清空。
+setAccountNoticeCleaner(() => {
+  toastTimeouts.forEach((timer) => clearTimeout(timer))
+  toastTimeouts.clear()
+  if (memoryState.toasts.length) dispatch({ type: "REMOVE_TOAST" })
+})
 
 type Toast = Omit<ToasterToast, "id"> & {
   removeDelay?: number
@@ -166,24 +181,19 @@ function toast({ removeDelay = DEFAULT_TOAST_REMOVE_DELAY, ...props }: Toast) {
   }
 }
 
-function useToast() {
-  const [state, setState] = React.useState<State>(memoryState)
-
-  React.useEffect(() => {
-    listeners.push(setState)
-    return () => {
-      const index = listeners.indexOf(setState)
-      if (index > -1) {
-        listeners.splice(index, 1)
-      }
-    }
-  }, [state])
-
-  return {
-    ...state,
-    toast,
-    dismiss: (toastId?: string) => dispatch({ type: "DISMISS_TOAST", toastId }),
-  }
+// 发送提示的调用方（包括每一行邮件）不需要订阅显示、更新和退场动画。
+const toastActions = {
+  toast,
+  dismiss: (toastId?: string) => dispatch({ type: "DISMISS_TOAST", toastId }),
 }
 
-export { useToast, toast }
+function useToast() {
+  return toastActions
+}
+
+function useToasts() {
+  // 首次渲染与订阅之间也可能发出提示，挂载时需要重新核对快照。
+  return React.useSyncExternalStore(subscribe, getSnapshot, getSnapshot).toasts
+}
+
+export { useToast, useToasts, toast }

@@ -1,6 +1,10 @@
 import * as React from "react"
+import { Button } from "@/components/ui/button"
+import { uiText } from "@/lib/language"
 
 const TURNSTILE_SCRIPT_URL = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit"
+const TURNSTILE_SCRIPT_MARKER = "data-blue-mail-turnstile"
+let scriptRetry = 0
 
 declare global {
   interface Window {
@@ -28,60 +32,67 @@ export function TurnstileBox({
   onToken: (token: string) => void
 }) {
   const ref = React.useRef<HTMLDivElement | null>(null)
-  // 调用方几乎都传内联箭头函数，把 onToken 放进依赖数组会让每次父组件渲染都
-  // 销毁并重建控件（已通过的 token 被清空、验证码反复闪烁）。用 ref 读最新回调。
+  const [attempt, setAttempt] = React.useState(0)
+  const [failed, setFailed] = React.useState(false)
+  // 父组件重渲染时保持同一个控件，同时使用最新的回调。
   const onTokenRef = React.useRef(onToken)
   onTokenRef.current = onToken
   React.useEffect(() => {
-    if (!siteKey || !ref.current) return
+    const container = ref.current
+    if (!siteKey || !container) return
+    setFailed(false)
     let cancelled = false
-    let widgetId = ""
+    let removeWidget: (() => void) | undefined
     let script: HTMLScriptElement | null = null
-    let timer = 0
+    let timer: number | undefined
 
     function stopWaiting() {
-      if (timer) {
-        window.clearTimeout(timer)
-        timer = 0
-      }
-      if (script) {
-        script.removeEventListener("load", render)
-        script.removeEventListener("error", handleScriptError)
-      }
+      window.clearTimeout(timer)
+      script?.removeEventListener("load", render)
+      script?.removeEventListener("error", handleScriptError)
+    }
+
+    function fail() {
+      if (cancelled) return
+      onTokenRef.current("")
+      setFailed(true)
     }
 
     function render() {
-      if (cancelled || !ref.current || !window.turnstile) return
+      if (cancelled || !container) return
+      const sdk = window.turnstile
+      if (!sdk) {
+        handleScriptError()
+        return
+      }
       stopWaiting()
-      ref.current.innerHTML = ""
-      widgetId = window.turnstile.render(ref.current, {
-        sitekey: siteKey,
-        size: "flexible",
-        callback: (token: string) => onTokenRef.current(token),
-        "expired-callback": () => onTokenRef.current(""),
-        "error-callback": () => onTokenRef.current(""),
-      })
-    }
-    // 脚本加载失败或被网络拦住时，以前只挂了 load —— 既不会重试也不会告诉
-    // 调用方「验证码起不来」。用户看到的是一个永远空着的框。
-    function fail() {
-      if (cancelled || window.turnstile) return
-      onTokenRef.current("")
+      try {
+        const widgetId = sdk.render(container, {
+          sitekey: siteKey,
+          size: "flexible",
+          callback: (token: string) => {
+            if (cancelled) return
+            setFailed(false)
+            onTokenRef.current(token)
+          },
+          "expired-callback": () => {
+            if (!cancelled) onTokenRef.current("")
+          },
+          "error-callback": fail,
+        })
+        removeWidget = () => sdk.remove(widgetId)
+      } catch {
+        fail()
+      }
     }
 
     function handleScriptError() {
-      if (cancelled || window.turnstile) return
-      // 失败的 <script> 留着会让下次挂载继续等一个不会来的 load。
-      script?.remove()
+      // 重试需要重新加载脚本，不能继续等待已失败的元素。
       stopWaiting()
-      fail()
-    }
-
-    function handleTimeout() {
-      if (cancelled || window.turnstile) return
-      // 超时后移除挂起的 <script>，否则下次挂载只会重新等待同一个不会触发的 load。
-      script?.remove()
-      stopWaiting()
+      if (script?.isConnected) {
+        script.remove()
+        scriptRetry += 1
+      }
       fail()
     }
 
@@ -89,31 +100,56 @@ export function TurnstileBox({
       render()
     } else {
       const existing = document.querySelector<HTMLScriptElement>(
-        `script[src="${TURNSTILE_SCRIPT_URL}"]`
+        `script[${TURNSTILE_SCRIPT_MARKER}]`
       )
-      if (existing) {
-        script = existing
-      } else {
-        script = document.createElement("script")
-        script.src = TURNSTILE_SCRIPT_URL
-        script.async = true
-        script.defer = true
-        document.head.appendChild(script)
-      }
+      script = existing ?? document.createElement("script")
       script.addEventListener("load", render, { once: true })
       script.addEventListener("error", handleScriptError, { once: true })
-      timer = window.setTimeout(handleTimeout, 15000)
+      timer = window.setTimeout(render, 15_000)
+      if (!existing) {
+        script.setAttribute(TURNSTILE_SCRIPT_MARKER, "")
+        // 移除脚本元素未必会取消请求。换一个地址才不会复用仍挂起的请求。
+        script.src = scriptRetry
+          ? `${TURNSTILE_SCRIPT_URL}&_retry=${scriptRetry}`
+          : TURNSTILE_SCRIPT_URL
+        script.async = true
+        document.head.appendChild(script)
+      }
     }
     return () => {
       cancelled = true
       stopWaiting()
       onTokenRef.current("")
-      if (widgetId && window.turnstile) window.turnstile.remove(widgetId)
+      try {
+        removeWidget?.()
+      } catch {
+        // 第三方控件可能已经移除，仍要清理容器以便重试。
+      }
+      container.replaceChildren()
     }
-  }, [siteKey])
+  }, [siteKey, attempt])
   return (
-    <div className="w-full">
+    <div className="w-full space-y-2">
       <div ref={ref} className="w-full" />
+      {!siteKey ? (
+        <p role="alert" className="text-sm text-destructive">
+          {uiText("人机验证尚未配置，请联系管理员")}
+        </p>
+      ) : failed ? (
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <p role="alert" className="text-sm text-destructive">
+            {uiText("人机验证加载失败，请检查网络后重试")}
+          </p>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => setAttempt((value) => value + 1)}
+          >
+            {uiText("重新加载验证码")}
+          </Button>
+        </div>
+      ) : null}
     </div>
   )
 }

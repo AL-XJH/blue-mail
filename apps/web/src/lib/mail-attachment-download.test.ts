@@ -1,0 +1,431 @@
+import assert from "node:assert/strict"
+import { test } from "node:test"
+import { MAX_TOTAL_ATTACHMENT_BYTES } from "./mail-size"
+import { inlineImageSources } from "./mail-format"
+import {
+  attachmentFilesFromMessage,
+  fetchMailAttachment,
+  loadAttachmentBlob,
+  isPdfAttachment,
+  previewImageMime,
+  readPreviewBlob,
+} from "./mail-attachment-download"
+
+test("PDF extension cannot override a specific MIME or bypass text preview limits", () => {
+  for (const type of ["text/plain; charset=utf-8", "text/html", "image/svg+xml", "image/png"]) {
+    assert.equal(isPdfAttachment("invoice.pdf", type), false)
+  }
+  assert.equal(isPdfAttachment("scan", " Application/PDF; name=scan "), true)
+  for (const type of ["", " Application/Octet-Stream; name=scan "]) {
+    assert.equal(isPdfAttachment("scan.PdF", type), true)
+    assert.equal(isPdfAttachment("scan.pdf.html", type), false)
+  }
+})
+
+test("preview uses a raster image extension only for missing or generic MIME", () => {
+  for (const type of ["", " Application/Octet-Stream; name=file "]) {
+    assert.equal(previewImageMime("photo.1.JPG", type), "image/jpeg")
+    assert.equal(previewImageMime("截图.PnG", type), "image/png")
+    assert.equal(previewImageMime("photo.avif", type), "image/avif")
+    for (const filename of ["file.svg", "a.jpg.html", "png", "image.heic", "a.constructor"]) {
+      assert.equal(previewImageMime(filename, type), "")
+    }
+  }
+  assert.equal(previewImageMime("a.png", "IMAGE/WEBP; x=1"), "image/webp")
+  for (const type of ["text/html", "image/svg+xml", "text/plain", "image/unknown"]) {
+    assert.equal(previewImageMime("a.png", type), "")
+  }
+})
+
+const headers = { "Content-Disposition": 'attachment; filename="test.txt"' }
+const attachment = {
+  id: "a",
+  messageId: "m",
+  filename: "a.txt",
+  contentType: "text/plain",
+  sizeBytes: 3,
+  createdAt: "",
+}
+const message = { id: "m", hasAttachments: true, attachments: [attachment] }
+
+test("preview and compose reject partial, empty-status, error and HTML fallback responses", async () => {
+  for (const response of [
+    new Response(null, { status: 204, headers }),
+    new Response("a", { status: 206, headers }),
+    new Response("bad", { status: 403 }),
+    new Response("login"),
+    new Response("a", { headers: { ...headers, "Content-Range": "bytes 0-0/3" } }),
+  ]) {
+    await assert.rejects(fetchMailAttachment("/test", undefined, async () => response))
+  }
+})
+
+test("missing permission skips requests and preserves the missing-file warning", async () => {
+  let calls = 0
+  const result = await attachmentFilesFromMessage(message, false, async () => {
+    calls++
+    return new Response("abc", { headers })
+  })
+  assert.equal(calls, 0)
+  assert.deepEqual(result, { files: [], missing: ["a.txt"], detailUnavailable: false })
+})
+
+test("drafts and forwards report broken entries in order and download only usable files", async () => {
+  const attachments = [
+    null,
+    { ...attachment, id: "b", filename: "bad.txt", contentType: {} },
+    attachment,
+    { ...attachment, id: "c", filename: { name: "c.txt" } },
+    { ...attachment, id: "d", filename: "d.txt", contentType: undefined },
+  ] as unknown as typeof message.attachments
+  const source = { ...message, attachments }
+  const requests: string[] = []
+  const request = async (url: RequestInfo | URL) => {
+    requests.push(String(url))
+    return new Response("abc", { headers: { ...headers, "Content-Type": "text/plain" } })
+  }
+  const denied = await attachmentFilesFromMessage(source, false, request)
+  assert.deepEqual(requests, [])
+  assert.deepEqual(denied.missing, ["未命名附件", "bad.txt", "a.txt", "未命名附件", "d.txt"])
+  const loaded = await attachmentFilesFromMessage(source, true, request)
+  assert.deepEqual(requests, ["/api/mail/attachments/a", "/api/mail/attachments/d"])
+  assert.deepEqual(loaded.missing, ["未命名附件", "bad.txt", "未命名附件"])
+  assert.deepEqual(loaded.files.map((file) => file.name), ["a.txt", "d.txt"])
+  assert.equal(loaded.files[1].type, "text/plain")
+  assert.equal(await loaded.files[1].text(), "abc")
+})
+
+test("an unreadable attachment list keeps the draft protection even without the summary flag", async () => {
+  const attachments = {} as unknown as typeof message.attachments
+  for (const allowed of [true, false]) {
+    const result = await attachmentFilesFromMessage({ id: "m", hasAttachments: false, attachments }, allowed)
+    assert.deepEqual(result, { files: [], missing: [], detailUnavailable: true })
+  }
+})
+
+test("a truncated local file cannot replace the original and valid empty files survive", async (t) => {
+  t.mock.method(console, "warn", () => {})
+  const result = await attachmentFilesFromMessage(
+    {
+      ...message,
+      attachments: [attachment, { ...attachment, id: "b", filename: "b.txt", sizeBytes: 0 }],
+    },
+    true,
+    async (url, init) => {
+      assert.equal(init?.redirect, "error")
+      assert.equal(init?.credentials, "same-origin")
+      return new Response(String(url).endsWith("/b") ? "" : "ab", { headers })
+    }
+  )
+  assert.deepEqual(result.missing, ["a.txt"])
+  assert.deepEqual(
+    result.files.map((f) => [f.name, f.size]),
+    [["b.txt", 0]]
+  )
+  const remote = await attachmentFilesFromMessage(
+    { ...message, externalAccountId: "imap" },
+    true,
+    async () => new Response("ab", { headers })
+  )
+  assert.equal(await remote.files[0].text(), "ab")
+})
+
+test("forwarding synced IMAP files checks stored bytes while direct IMAP allows encoded sizes", async (t) => {
+  t.mock.method(console, "warn", () => {})
+  const external = { ...message, externalAccountId: "imap" }
+  const request = async () => new Response("ab", { headers })
+  const local = { id: "imap", storageMode: "local" as const }
+  const result = await attachmentFilesFromMessage(external, true, request, undefined, local)
+  assert.deepEqual(result, { files: [], missing: ["a.txt"], detailUnavailable: false })
+  const complete = await attachmentFilesFromMessage(
+    external,
+    true,
+    async () => new Response("abc", { headers }),
+    undefined,
+    local
+  )
+  assert.equal(await complete.files[0].text(), "abc")
+  for (const account of [
+    { ...local, storageMode: "remote" as const },
+    { ...local, id: "other" },
+  ]) {
+    const direct = await attachmentFilesFromMessage(external, true, request, undefined, account)
+    assert.equal(await direct.files[0].text(), "ab")
+  }
+})
+
+test("only the synced IMAP original accounts for a synthetic attachment flag", async () => {
+  const raw = { ...attachment, id: "raw", contentType: "message/rfc822", filename: "mail.eml" }
+  const external = { ...message, externalAccountId: "imap", attachments: [raw] }
+  const local = { id: "imap", storageMode: "local" as const }
+  let calls = 0
+  const request = async () => {
+    calls++
+    return new Response("abc", { headers })
+  }
+  const result = await attachmentFilesFromMessage(external, true, request, undefined, local)
+  assert.deepEqual(result, { files: [], missing: [], detailUnavailable: false })
+  const remote = await attachmentFilesFromMessage(external, true, request, undefined, {
+    ...local,
+    storageMode: "remote",
+  })
+  assert.equal(remote.detailUnavailable, true)
+  const missing = await attachmentFilesFromMessage(
+    { ...external, attachments: [] },
+    true,
+    request,
+    undefined,
+    local
+  )
+  assert.equal(missing.detailUnavailable, true)
+  assert.equal(calls, 0)
+})
+
+test("superseding compose cancels every attachment without returning a partial draft", async () => {
+  const controller = new AbortController()
+  let aborted = 0
+  const pending = attachmentFilesFromMessage(
+    { ...message, attachments: [attachment, { ...attachment, id: "b" }] },
+    true,
+    async (_, init) =>
+      new Promise<Response>((_, reject) => {
+        init?.signal?.addEventListener("abort", () => {
+          aborted++
+          reject(init.signal?.reason)
+        })
+      }),
+    controller.signal
+  )
+  controller.abort()
+  await assert.rejects(pending, { name: "AbortError" })
+  assert.equal(aborted, 2)
+  let requested = false
+  await assert.rejects(
+    attachmentFilesFromMessage(
+      message,
+      true,
+      async () => {
+        requested = true
+        return new Response()
+      },
+      controller.signal
+    ),
+    { name: "AbortError" }
+  )
+  assert.equal(requested, false)
+})
+
+const manyAttachments = Array.from({ length: 12 }, (_, index) => ({
+  ...attachment,
+  id: String(index),
+  filename: index + ".txt",
+}))
+
+test("forwarding limits concurrent downloads and preserves order across failures", async (t) => {
+  t.mock.method(console, "warn", () => {})
+  let active = 0
+  let peak = 0
+  let release!: () => void
+  const gate = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  const result = await attachmentFilesFromMessage(
+    { ...message, attachments: manyAttachments },
+    true,
+    async (url) => {
+      active++
+      peak = Math.max(peak, active)
+      const id = Number(String(url).split("/").at(-1))
+      await Promise.resolve()
+      if (id === 0) await gate
+      if (id === 6) release()
+      active--
+      if (id === 1 || id === 8) throw new Error("missing")
+      return new Response("abc", { headers })
+    }
+  )
+  assert.equal(peak, 4)
+  assert.deepEqual(result.missing, ["1.txt", "8.txt"])
+  assert.deepEqual(
+    result.files.map((file) => file.name),
+    manyAttachments.map((item) => item.filename).filter((name) => !result.missing.includes(name))
+  )
+})
+
+test("aborting a draft stops queued downloads even if running requests ignore cancellation", async () => {
+  const controller = new AbortController()
+  let started = 0
+  const pending = attachmentFilesFromMessage(
+    { ...message, attachments: manyAttachments },
+    true,
+    async () => {
+      started++
+      return new Response("abc", { headers })
+    },
+    controller.signal
+  )
+  controller.abort()
+  await assert.rejects(pending, { name: "AbortError" })
+  assert.equal(started, 4)
+})
+
+test("only attachments belonging to the message can be inlined or copied into compose", async () => {
+  const image = { ...attachment, contentId: "photo", contentType: "image/png" }
+  for (const externalAccountId of [undefined, "imap"]) {
+    const source = {
+      ...message,
+      externalAccountId,
+      attachments: [
+        image,
+        { ...image, id: "b", messageId: "other", filename: "private.png" },
+        { ...image, id: "..", contentId: "bad", filename: "bad.png" },
+      ],
+    }
+    const requests: string[] = []
+    const result = await attachmentFilesFromMessage(source, true, async (url) => {
+      requests.push(String(url))
+      return new Response("abc", { headers })
+    })
+    const href = externalAccountId
+      ? "/api/mail/external-accounts/imap/attachments/m/a"
+      : "/api/mail/attachments/a"
+    assert.deepEqual(requests, [href])
+    assert.deepEqual({ ...inlineImageSources(source) }, { photo: href + "?inline=1" })
+    assert.deepEqual(result.missing, ["private.png", "bad.png"])
+    assert.equal(result.files.length, 1)
+  }
+})
+
+test("preview verifies stored bytes even when a truncated file was served as a complete response", async () => {
+  const truncated = new Response("ab", { headers: { "Content-Length": "2" } })
+  await assert.rejects(readPreviewBlob(truncated, 10, 3), /大小与记录不符/)
+  assert.ok(truncated.bodyUsed)
+  await assert.rejects(readPreviewBlob(new Response("ab"), 10, 3), /大小与记录不符/)
+  await assert.rejects(readPreviewBlob(new Response(null), 10, 3), /大小与记录不符/)
+  assert.equal((await readPreviewBlob(new Response(null), 10, 0)).size, 0)
+  assert.equal(await (await readPreviewBlob(new Response("邮"), 3, 3)).text(), "邮")
+})
+
+test("direct IMAP preview checks HTTP lengths only before content decoding", async () => {
+  const headers = { "Content-Length": "5" }
+  await assert.rejects(readPreviewBlob(new Response("abc", { headers }), 6), /大小与记录不符/)
+  const decoded = new Response("abc", { headers: { ...headers, "Content-Encoding": "gzip" } })
+  assert.equal(await (await readPreviewBlob(decoded, 3)).text(), "abc")
+})
+
+test("streamed preview stops reading as soon as actual bytes exceed the applicable limit", async () => {
+  for (const storedSize of [undefined, 2]) {
+    let canceled = false
+    const stream = new ReadableStream({
+      pull(controller) {
+        controller.enqueue(Uint8Array.of(1, 2))
+      },
+      cancel() {
+        canceled = true
+      },
+    })
+    await assert.rejects(
+      readPreviewBlob(new Response(stream), 5, storedSize),
+      storedSize === undefined ? /超过/ : /大小与记录不符/
+    )
+    assert.equal(canceled, true)
+    assert.equal(stream.locked, false)
+  }
+})
+
+test("compose skips oversized stored files and cancels mismatched downloads before buffering", async (t) => {
+  t.mock.method(console, "warn", () => {})
+  const oversized = { ...attachment, sizeBytes: MAX_TOTAL_ATTACHMENT_BYTES + 1 }
+  const skipped = await attachmentFilesFromMessage(
+    { ...message, attachments: [oversized] },
+    true,
+    async () => assert.fail()
+  )
+  assert.deepEqual(skipped.missing, [attachment.filename])
+  for (const externalAccountId of [undefined, "imap"]) {
+    let canceled = false
+    let chunks = 0
+    const stream = new ReadableStream({
+      pull(controller) {
+        if (++chunks > 4) controller.close()
+        else controller.enqueue(Uint8Array.of(1, 2))
+      },
+      cancel() {
+        canceled = true
+      },
+    })
+    const result = await attachmentFilesFromMessage(
+      { ...message, externalAccountId },
+      true,
+      async () => new Response(stream, { headers: { ...headers, "Content-Length": "3" } })
+    )
+    assert.equal(canceled, true)
+    assert.deepEqual(result.missing, [attachment.filename])
+  }
+})
+
+test("forwarding direct IMAP verifies HTTP length and retains the response MIME after decoding", async (t) => {
+  t.mock.method(console, "warn", () => {})
+  const source = {
+    ...message,
+    externalAccountId: "imap",
+    attachments: [{ ...attachment, sizeBytes: MAX_TOTAL_ATTACHMENT_BYTES + 1, contentType: "" }],
+  }
+  const http = { ...headers, "Content-Length": "8", "Content-Type": "text/plain" }
+  const partial = await attachmentFilesFromMessage(
+    source,
+    true,
+    async () => new Response("abc", { headers: http })
+  )
+  assert.deepEqual(partial.missing, [attachment.filename])
+  const decoded = await attachmentFilesFromMessage(
+    source,
+    true,
+    async () => new Response("abc", { headers: { ...http, "Content-Encoding": "gzip" } })
+  )
+  assert.equal(decoded.files[0].type, "text/plain")
+  assert.equal(await decoded.files[0].text(), "abc")
+})
+
+test("a stalled attachment does not hold the entire draft open", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  t.mock.method(console, "warn", () => {})
+  const pending = attachmentFilesFromMessage(
+    { ...message, attachments: [attachment, { ...attachment, id: "b", filename: "b.txt" }] },
+    true,
+    async (href, init) => {
+      if (String(href).endsWith("/b")) return new Response("abc", { headers })
+      return new Promise<Response>((_, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(init.signal?.reason))
+      })
+    }
+  )
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  t.mock.timers.tick(60_000)
+  const result = await pending
+  assert.deepEqual(result.missing, ["a.txt"])
+  assert.equal(await result.files[0].text(), "abc")
+})
+
+test("preview timeout covers the stream and restarts when data arrives", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  let stream!: ReadableStreamDefaultController<Uint8Array>
+  let aborted = false
+  const pending = loadAttachmentBlob("/test", 10, 3, undefined, async (_, init) => {
+    const body = new ReadableStream<Uint8Array>({ start(controller) { stream = controller } })
+    init?.signal?.addEventListener("abort", () => {
+      aborted = true
+      stream.error(init.signal?.reason)
+    })
+    return new Response(body, { headers })
+  })
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  t.mock.timers.tick(50_000)
+  stream.enqueue(Uint8Array.of(1))
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  t.mock.timers.tick(50_000)
+  assert.equal(aborted, false)
+  t.mock.timers.tick(10_000)
+  await assert.rejects(pending, /超时/)
+  assert.equal(aborted, true)
+})

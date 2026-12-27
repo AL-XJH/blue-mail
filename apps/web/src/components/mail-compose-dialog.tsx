@@ -1,5 +1,4 @@
 import {
-  type Language,
   type UiText,
   uiMessage,
   getInitialLanguage,
@@ -8,60 +7,14 @@ import {
 } from "@/lib/language"
 import { ApiError, errorMessage } from "@/lib/ui-errors"
 import * as React from "react"
+import { flushSync } from "react-dom"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
-import { Node } from "@tiptap/core"
-import { DOMParser as ProseMirrorDOMParser } from "@tiptap/pm/model"
-import { EditorContent, useEditor } from "@tiptap/react"
-import StarterKit from "@tiptap/starter-kit"
-import LinkExtension from "@tiptap/extension-link"
-import ImageExtension from "@tiptap/extension-image"
-import TextAlign from "@tiptap/extension-text-align"
-import Placeholder from "@tiptap/extension-placeholder"
-import {
-  BackgroundColor,
-  Color,
-  FontFamily,
-  FontSize,
-  TextStyle,
-} from "@tiptap/extension-text-style"
-import {
-  AlignCenter,
-  AlignLeft,
-  AlignRight,
-  Bold,
-  Calendar,
-  Check,
-  ChevronDown,
-  Code2,
-  Eraser,
-  Eye,
-  Highlighter,
-  Image,
-  IndentDecrease,
-  IndentIncrease,
-  Italic,
-  Link,
-  List,
-  ListOrdered,
-  Minus,
-  Paperclip,
-  Plus,
-  Quote,
-  Redo2,
-  Send,
-  Signature,
-  Smile,
-  Strikethrough,
-  Type,
-  Underline,
-  Undo2,
-  X,
-} from "lucide-react"
+import { Calendar, PenLine, Send, Undo2 } from "lucide-react"
 import {
   api,
   Mailbox,
   MailMessage,
-  ScheduledSend,
+  ScheduleSendPayload,
   SendPayload,
   DraftPayload,
   type PermissionLimits,
@@ -70,7 +23,6 @@ import { cn, formatBytes } from "@/lib/utils"
 import { Button } from "@/components/ui/button"
 import { RecipientInput } from "@/components/recipient-input"
 import { Input } from "@/components/ui/input"
-import { Badge } from "@/components/ui/badge"
 import { Checkbox } from "@/components/ui/checkbox"
 import {
   Dialog,
@@ -81,81 +33,69 @@ import {
 } from "@/components/ui/dialog"
 import { Label } from "@/components/ui/label"
 import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu"
-import {
   Select,
   SelectContent,
   SelectItem,
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select"
-import { Separator } from "@/components/ui/separator"
 import { ConfirmDialog } from "@/components/confirm-dialog"
 import {
   type ComposerValue,
-  escapeHtml,
   htmlComposerValue,
   htmlContainsMeaningfulContent,
   plainTextComposerValue,
   plainTextToHtml,
-  plainTextToHtmlFragment,
-  sanitizeComposerHtml,
 } from "@/components/mail-content"
+import { splitQuotedComposerHtml } from "@/lib/composer-helpers"
+import { singleLineSubject } from "@/lib/compose-subject"
+import { stripHtml } from "@/lib/mail-html-text"
 import {
-  type ScheduleDraft,
-  defaultScheduleStartValue,
-  durationLabel,
-  normalizeSchedule,
-  reminderLabel,
-  repeatLabel,
-  scheduleToFile,
-  scheduleTimeLabel,
-} from "@/components/mail-schedule-utils"
-import { MailHtmlFrame } from "@/components/mail-html-frame"
-import { stripHtml } from "@/lib/mail-format"
-import {
-  composerFontOptions,
-  composerFontSizeOptions,
-  composerFontSizeValueByKey,
-  composerEmojiOptions,
-  composerMenuItemClass,
-  composerHighlightColors,
-  composerInitialHtml,
-  composerTextColors,
-  composerValueFromEditor,
-  editorTextSelection,
-  fontLabel,
-  fontSizeLabel,
-  normalizeFontName,
-  normalizeFontSize,
-  normalizeInsertUrl,
-  selectedImageAttributes,
-  splitQuotedComposerHtml,
-} from "@/lib/composer-helpers"
-import {
+  type DraftPayloadSnapshot,
   draftPayloadKey,
   draftPayloadKeyEquals,
-  type DraftPayloadSnapshot,
 } from "@/lib/draft-payload-key"
 import {
+  composeDeliveryBlock,
+  composeSendSubmission,
+  deliverAfterDraftSaves,
+  guardComposeDelivery,
+  verifyDraftDelivery,
+} from "@/lib/compose-delivery"
+import { refreshMailDelivery, refreshSavedDraft } from "@/lib/mail-message-cache"
+import { DraftRevision } from "@/lib/draft-revision"
+import { cleanupSentDraft } from "@/lib/draft-cleanup"
+import { checkDraftSchedules, refreshDraftSchedules } from "@/lib/draft-schedule"
+import {
+  confirmedDraftReplacement,
+  prepareDraftAttachments,
+  prepareDraftSave,
+} from "@/lib/draft-attachments"
+import {
+  MAX_RECIPIENTS_PER_MESSAGE,
+  deduplicateVisibleRecipients,
+  groupBccInput,
+  prepareDraftRecipients,
+  messageRecipientCount,
+  moveReviewedRecipient,
+  MAX_SCHEDULED_BATCH_ROWS,
+  normalizeRecipientPaste,
+  recipientKey,
+  recipientSelectionRange,
+  type RecipientRange,
+  removeVisibleBccCopies,
   scheduledRecipientPayloads,
   separateRecipientPayloads,
   splitEmails,
+  uniqueRecipients,
+  visibleBccAddresses,
 } from "@/lib/compose-recipients"
+import { ComposeField, RecipientReview, ScheduleSendDialog } from "@/components/mail-composer-parts"
+import { matchesDraft, matchesSentMessage } from "@/lib/compose-receipts"
+import { submitScheduledBatch, ScheduleRollbackError } from "@/lib/compose-schedule"
+import { toast } from "@/hooks/use-toast"
 import {
-  type InsertDialogState,
-  type InsertDialogValue,
-  ComposeField,
-  InsertContentDialog,
-  ScheduleSendDialog,
-  ToolbarTextButton,
-} from "@/components/mail-composer-parts"
-import { useToast } from "@/hooks/use-toast"
-import {
+  composeSignatureText,
   resolveMissingAttachments,
   type ComposeDraft,
   type ComposeSendIntent,
@@ -165,17 +105,13 @@ import {
   MAX_TOTAL_ATTACHMENT_BYTES,
   attachmentLimitProblem,
   estimatedMIMEBytes,
+  planAttachmentAdditions,
   resolveMaxEncodedMessageBytes,
 } from "@/lib/mail-size"
 
-// 收件人基础格式校验（支持 `Name <addr>`），发送拦截与草稿过滤共用同一套规则；
-// 完整校验仍以后端为准。
-function isPlausibleRecipient(raw: string): boolean {
-  const open = raw.lastIndexOf("<")
-  const close = raw.lastIndexOf(">")
-  const addr = (open >= 0 && close > open ? raw.slice(open + 1, close) : raw).trim()
-  return /^[^\s@<>]+@[^\s@<>.]+(?:\.[^\s@<>.]+)+$/.test(addr)
-}
+const MailBodyComposer = React.lazy(() =>
+  import("@/components/mail-body-composer").then((mod) => ({ default: mod.MailBodyComposer }))
+)
 
 function newDraftClientToken() {
   return typeof crypto !== "undefined" && "randomUUID" in crypto
@@ -190,6 +126,60 @@ function composeMessageBody(body: ComposerValue, quotedText: string, quotedHtml:
   }
 }
 
+// 保留 Radix 关闭动画和焦点恢复。弹窗保持关闭时，输入不必重建隐藏的表单。
+// 打开期间每次都接收最新回调，避免发送或保存旧的草稿快照。
+function remainsClosed(previous: { open: boolean }, next: { open: boolean }) {
+  return !previous.open && !next.open
+}
+const MemoScheduleSendDialog = React.memo(ScheduleSendDialog, remainsClosed)
+const MemoConfirmDialog = React.memo(ConfirmDialog, remainsClosed)
+
+const emptyContacts: React.ComponentProps<typeof RecipientInput>["contacts"] = []
+const MemoRecipientInput = React.memo(RecipientInput)
+
+// Radix Select 即使收起仍会挂载所有邮箱选项。输入收件人时复用整个发件栏。
+const SenderField = React.memo(function SenderField({
+  composeMailboxes,
+  selectedMailbox,
+  senderLocked,
+  changeSenderMailbox,
+}: {
+  composeMailboxes: Mailbox[]
+  selectedMailbox?: Mailbox
+  senderLocked: boolean
+  changeSenderMailbox: (id: string) => void
+}) {
+  useUiLanguage()
+  return (
+    <ComposeField label={uiText("发件邮箱")}>
+      {(composeMailboxes.length > 1 || (!selectedMailbox && composeMailboxes.length > 0)) &&
+      !senderLocked ? (
+        <Select value={selectedMailbox?.id || ""} onValueChange={changeSenderMailbox}>
+          <SelectTrigger
+            className="h-9 min-w-0 flex-none rounded-md border border-border/50 bg-muted/70 px-2 shadow-none focus-visible:ring-1 focus-visible:ring-brand/20 sm:flex-1"
+            aria-label={uiText("发件邮箱")}
+          >
+            <SelectValue placeholder={uiText("选择发件邮箱")} />
+          </SelectTrigger>
+          <SelectContent>
+            {composeMailboxes.map((item) => (
+              <SelectItem key={item.id} value={item.id}>
+                {item.address}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      ) : (
+        <Input
+          value={selectedMailbox?.address || uiText("未选择")}
+          readOnly
+          className="h-9 min-w-0 flex-none rounded-md border border-border/50 bg-muted/70 px-2 shadow-none focus-visible:ring-1 focus-visible:ring-brand/20 sm:flex-1"
+        />
+      )}
+    </ComposeField>
+  )
+})
+
 export function ComposeDialog({
   mailbox,
   mailboxes,
@@ -200,6 +190,7 @@ export function ComposeDialog({
   canManageDrafts,
   canSchedule,
   canManageSignatures,
+  canUseContacts,
   onOpenChange,
   onSent,
 }: {
@@ -213,64 +204,89 @@ export function ComposeDialog({
   canManageDrafts: boolean
   canSchedule: boolean
   canManageSignatures: boolean
+  canUseContacts: boolean
   onOpenChange: (v: boolean) => void
-  onSent: () => void
+  onSent: (result: "sent" | "scheduled", mailboxId?: string) => void
 }) {
   const composeMailboxes = React.useMemo(() => {
-    if (mailboxes && mailboxes.length > 0) return mailboxes
+    if (mailboxes) return mailboxes
     return mailbox ? [mailbox] : []
   }, [mailboxes, mailbox])
   const [selectedMailboxId, setSelectedMailboxId] = React.useState(
     draft?.mailboxId || mailbox?.id || composeMailboxes[0]?.id || ""
   )
-  const selectedMailbox = composeMailboxes.find((item) => item.id === selectedMailboxId) || mailbox
+  // 列表刷新可能移除正在使用的发件邮箱。保留内容，等待用户显式改选。
+  const selectedMailbox = React.useMemo(
+    () => composeMailboxes.find((item) => item.id === selectedMailboxId),
+    [composeMailboxes, selectedMailboxId]
+  )
   const senderLocked = Boolean(draft?.id)
   useUiLanguage()
 
-  const { toast } = useToast()
   const qc = useQueryClient()
-  const [files, setFiles] = React.useState<File[]>(draft?.files || [])
+  const initialFiles = React.useMemo(() => draft?.files || [], [draft?.files])
+  const [files, setFiles] = React.useState<File[]>(initialFiles)
+  // Keep consecutive file intake events on the latest snapshot before React renders.
+  const filesRef = React.useRef(files)
+  const formRef = React.useRef<HTMLFormElement>(null)
   // 草稿/原邮件里成功下载的附件与用户后来新增的文件要分开：同名附件里坏了一个时，
   // 已成功下载的另一个同名文件不能把缺件告警清掉。新增文件按个数逐个抵消同名缺件。
-  const originalFiles = React.useMemo(() => new Set(draft?.files || []), [draft?.files])
+  const originalFiles = React.useMemo(() => new Set(initialFiles), [initialFiles])
+  const [originalsReplaced, setOriginalsReplaced] = React.useState(false)
   const missingAttachments = React.useMemo(() => {
+    if (originalsReplaced) return []
     const addedFileNames = files.filter((file) => !originalFiles.has(file)).map((file) => file.name)
     return resolveMissingAttachments(draft?.missingAttachments || [], addedFileNames)
-  }, [draft?.missingAttachments, files, originalFiles])
+  }, [draft?.missingAttachments, files, originalFiles, originalsReplaced])
   const attachmentsDetailUnavailable = Boolean(draft?.attachmentsDetailUnavailable)
-  const [attachmentsTouched, setAttachmentsTouched] = React.useState(
-    !draft?.id && Boolean(draft?.files?.length)
-  )
   const [draftId, setDraftId] = React.useState(draft?.id || "")
   const [toValue, setToValue] = React.useState(draft?.to || "")
   const [ccValue, setCcValue] = React.useState(draft?.cc || "")
   const [bccValue, setBccValue] = React.useState(draft?.bcc || "")
-  const [subjectValue, setSubjectValue] = React.useState(draft?.subject || "")
+  const [previousRecipients, setPreviousRecipients] = React.useState<{
+    to: string
+    cc: string
+    bcc: string
+    showCc: boolean
+    showBcc: boolean
+  }>()
+  const [subjectValue, setSubjectValue] = React.useState(() => singleLineSubject(draft?.subject || ""))
   const [draftStatus, setDraftStatus] = React.useState<
-    "idle" | "saving" | "saved" | "error" | "conflict"
+    "idle" | "saving" | "saved" | "error" | "conflict" | "protected"
   >("idle")
   const [lastSavedAt, setLastSavedAt] = React.useState<Date | null>(null)
-  // 自动保存过滤掉了格式不完整的收件人时提示用户，避免静默丢失。
-  const [draftDroppedRecipients, setDraftDroppedRecipients] = React.useState(false)
   const [scheduleDialogOpen, setScheduleDialogOpen] = React.useState(false)
   const [sendIntent, setSendIntent] = React.useState<ComposeSendIntent | null>(null)
+  const [fileDragActive, setFileDragActive] = React.useState(false)
+  const fileDragDepthRef = React.useRef(0)
   const sendStartedRef = React.useRef(false)
   const preparingRef = React.useRef(false)
+  const [preparing, setPreparing] = React.useState(false)
+  function setPreparingSend(value: boolean) {
+    preparingRef.current = value
+    setPreparing(value)
+  }
   const prepareSeqRef = React.useRef(0)
   const sentRecipientsRef = React.useRef<Set<string>>(new Set())
   const lastSavedPayloadRef = React.useRef<DraftPayloadSnapshot | null>(null)
   const draftIdRef = React.useRef(draft?.id || "")
-  // 草稿 CAS 基线：打开草稿时来自服务端，之后每次保存成功用响应里的
-  // imapModseq 更新。另一个标签页先保存过 → 服务端 409，停止自动保存并
-  // 让用户显式选择覆盖，而不是后写整封覆盖先写。
-  const draftBaseModSeqRef = React.useRef<number | undefined>(draft?.imapModseq)
-  const draftConflictRef = React.useRef(false)
+  const draftRevisionRef = React.useRef(new DraftRevision(draft?.imapModseq))
+  const overrideRequestRef = React.useRef<AbortController | null>(null)
+  React.useLayoutEffect(() => {
+    return () => {
+      overrideRequestRef.current?.abort()
+      overrideRequestRef.current = null
+    }
+  }, [open, draft?.key, selectedMailboxId, canManageDrafts])
   const latestDraftRef = React.useRef<{
     payload: DraftPayload
+    recipients: ReturnType<typeof prepareDraftRecipients>
     hasContent: boolean
-    attachmentFiles?: File[]
+    incompleteOriginals: boolean
+    files: File[]
   } | null>(null)
-  const lastSavedFilesRef = React.useRef<File[] | undefined>(undefined)
+  // 保留完整文件快照。只有更新同一份草稿时，未修改的附件才可以省略。
+  const lastSavedFilesRef = React.useRef<File[] | undefined>(draft?.id ? files : undefined)
   const savePromiseRef = React.useRef<Promise<boolean> | null>(null)
   const pendingSaveRef = React.useRef(false)
   // 草稿在另一端被删除后，自动保存会 404。只自动重建一次，避免权限/邮箱
@@ -287,52 +303,115 @@ export function ComposeDialog({
   const userEditedRef = React.useRef(false)
   const [showCc, setShowCc] = React.useState(Boolean(draft?.cc))
   const [showBcc, setShowBcc] = React.useState(Boolean(draft?.bcc))
+  const recipientFieldToFocusRef = React.useRef<"cc" | "bcc" | null>(null)
+  React.useLayoutEffect(() => {
+    const field = recipientFieldToFocusRef.current
+    if (!field) return
+    recipientFieldToFocusRef.current = null
+    formRef.current?.querySelector<HTMLInputElement>(`input[name="${field}"]`)?.focus()
+  }, [showCc, showBcc])
   const [sendSeparately, setSendSeparately] = React.useState(false)
   const defaultSignature = useQuery({
     queryKey: ["signature", "default", selectedMailbox?.id],
     queryFn: () => api.defaultSignature(selectedMailbox?.id),
     enabled: open && !!selectedMailbox?.id && canManageSignatures,
+    staleTime: 60_000,
   })
   // 服务端上限随部署配置变化；公开设置取不到或尚未加载时回退到默认值。
   const publicSettings = useQuery({
     queryKey: ["public-settings"],
     queryFn: api.publicSettings,
+    staleTime: 5 * 60_000,
   })
   const maxEncodedMessageBytes = resolveMaxEncodedMessageBytes(
     publicSettings.data?.maxOutboundMessageBytes
   )
-  // 联系人联想：没有联系人权限的账号会 403，这里不该重试刷屏，直接空建议。
+  // 只在实际编辑地址时读取通讯录。权限撤回后也不能继续展示已有缓存。
+  const [editingRecipients, setEditingRecipients] = React.useState(false)
   const contactsQuery = useQuery({
     queryKey: ["contacts"],
     queryFn: api.contacts,
-    enabled: open,
+    enabled: open && canUseContacts && editingRecipients,
     retry: false,
     staleTime: 60_000,
   })
-  const contactList = contactsQuery.data?.items || []
-  const signatureText = defaultSignature.data?.signature?.content || ""
-  const composerText =
-    draft?.html ||
-    (draft?.text !== undefined ? draft.text : signatureText ? `\n\n-- \n${signatureText}` : "")
+  const contactList = canUseContacts ? (contactsQuery.data?.items ?? emptyContacts) : emptyContacts
+  const signatureText = composeSignatureText(
+    selectedMailbox?.id,
+    open && canManageSignatures && defaultSignature.isSuccess,
+    defaultSignature.data?.signature
+  )
+  const composerText = draft?.text ?? (signatureText ? `\n\n-- \n${signatureText}` : "")
   const draftSplit = React.useMemo(() => splitQuotedComposerHtml(draft?.html || ""), [draft?.html])
+  const draftBody = React.useMemo(
+    () =>
+      draft?.html ? htmlComposerValue(draftSplit.html) : plainTextComposerValue(draft?.text ?? ""),
+    [draft?.html, draft?.text, draftSplit.html]
+  )
   const [quotedHtml, setQuotedHtml] = React.useState(draftSplit.quotedHtml)
   const [quotedText, setQuotedText] = React.useState(draftSplit.quotedText)
   const [body, setBody] = React.useState<ComposerValue>(() =>
-    draft?.html ? htmlComposerValue(draftSplit.html) : plainTextComposerValue(composerText)
+    draft?.html || draft?.text !== undefined ? draftBody : plainTextComposerValue(composerText)
   )
-  const activeMailboxId = selectedMailboxId || draft?.mailboxId || mailbox?.id || ""
+  const activeMailboxId = selectedMailbox?.id
+  const senderIdRef = React.useRef(activeMailboxId)
+  const draftSaveAccessRef = React.useRef({ open, canManageDrafts, senderId: activeMailboxId })
+  const deliveryAccessRef = React.useRef({ open, canSend, canSchedule })
+  React.useLayoutEffect(() => {
+    senderIdRef.current = activeMailboxId
+    draftSaveAccessRef.current = { open, canManageDrafts, senderId: activeMailboxId }
+    deliveryAccessRef.current = { open, canSend, canSchedule }
+    return () => {
+      draftSaveAccessRef.current = { ...draftSaveAccessRef.current, open: false }
+      deliveryAccessRef.current = { open: false, canSend: false, canSchedule: false }
+    }
+  }, [activeMailboxId, open, canSend, canSchedule, canManageDrafts])
   const maxAttachmentBytes = attachmentLimitBytes(limits)
   const maxAttachmentText = maxAttachmentBytes > 0 ? formatBytes(maxAttachmentBytes) : "不限"
-  const draftClientTokenRef = React.useRef(newDraftClientToken())
+  const [initialClientToken] = React.useState(newDraftClientToken)
+  const draftClientTokenRef = React.useRef(initialClientToken)
+  // 另存草稿会换创建令牌。发送重试仍需沿用同一个幂等键。
+  const sendClientTokenRef = React.useRef(draftClientTokenRef.current)
+  const scheduleTokenRef = React.useRef(initialClientToken)
+  const scheduleUncertainRef = React.useRef(false)
+  const composed = React.useMemo(
+    () => composeMessageBody(body, quotedText, quotedHtml),
+    [body, quotedText, quotedHtml]
+  )
+  const to = React.useMemo(() => splitEmails(toValue), [toValue])
+  const cc = React.useMemo(() => splitEmails(ccValue), [ccValue])
+  const bcc = React.useMemo(() => splitEmails(bccValue), [bccValue])
+  const ccCount = React.useMemo(() => new Set(cc.map(recipientKey)).size, [cc])
+  const bccCount = React.useMemo(() => new Set(bcc.map(recipientKey)).size, [bcc])
+  const draftRecipients = React.useMemo(
+    () => prepareDraftRecipients({ to, cc, bcc }),
+    [to, cc, bcc]
+  )
+  const exposedBcc = React.useMemo(
+    () => (sendSeparately ? [] : visibleBccAddresses(draftRecipients.fields)),
+    [sendSeparately, draftRecipients]
+  )
+  const groupBcc = React.useMemo(
+    () => (sendSeparately ? null : groupBccInput(draftRecipients)),
+    [sendSeparately, draftRecipients]
+  )
+  const deduplicated = React.useMemo(
+    () => (sendSeparately || exposedBcc.length ? null : deduplicateVisibleRecipients({ to, cc })),
+    [sendSeparately, exposedBcc.length, to, cc]
+  )
+  const bccWarning = exposedBcc.length
+    ? uiText("有 {0} 个密送地址也在收件人或抄送栏中，其他收件人可以看到这些地址。", [
+        exposedBcc.length,
+      ])
+    : ""
   const composePayload = React.useMemo<DraftPayload>(() => {
-    const composed = composeMessageBody(body, quotedText, quotedHtml)
     return {
       mailboxId: activeMailboxId,
-      to: splitEmails(toValue),
+      to,
       // 折叠只是隐藏输入框，不是清空收件人。按显示状态决定 payload 会把
       // 已经填好的抄送/密送静默丢掉（发送、定时、自动保存三条路都一样）。
-      cc: splitEmails(ccValue),
-      bcc: splitEmails(bccValue),
+      cc,
+      bcc,
       subject: subjectValue,
       text: composed.text,
       html: composed.html,
@@ -340,38 +419,23 @@ export function ComposeDialog({
       inReplyTo: draft?.inReplyTo,
       references: draft?.references,
     }
-  }, [
-    activeMailboxId,
-    toValue,
-    ccValue,
-    bccValue,
-    subjectValue,
-    body,
-    quotedHtml,
-    quotedText,
-    draft?.inReplyTo,
-    draft?.references,
-  ])
-  const hasDraftContent =
-    open &&
-    !!activeMailboxId &&
-    (toValue.trim() ||
-      ccValue.trim() ||
-      bccValue.trim() ||
-      subjectValue.trim() ||
-      body.text.trim() ||
-      body.html.trim() ||
-      files.length > 0)
+  }, [activeMailboxId, to, cc, bcc, subjectValue, composed, draft?.inReplyTo, draft?.references])
+  const markDraftClean = React.useCallback(() => {
+    dirtyRef.current = false
+    if (maxWaitTimerRef.current !== null) {
+      window.clearTimeout(maxWaitTimerRef.current)
+      maxWaitTimerRef.current = null
+    }
+  }, [])
   function draftPayloadHasContent(payload: DraftPayload) {
     return (
-      !!payload.mailboxId &&
-      (payload.to.length > 0 ||
-        payload.cc.length > 0 ||
-        payload.bcc.length > 0 ||
-        !!payload.subject.trim() ||
-        !!payload.text.trim() ||
-        !!payload.html.trim() ||
-        (payload.attachments?.length || 0) > 0)
+      payload.to.length > 0 ||
+      payload.cc.length > 0 ||
+      payload.bcc.length > 0 ||
+      !!payload.subject.trim() ||
+      !!payload.text.trim() ||
+      !!payload.html.trim() ||
+      (payload.attachments?.length || 0) > 0
     )
   }
 
@@ -379,22 +443,29 @@ export function ComposeDialog({
   // - 两次保存不会并发 POST 出两份草稿（第二次拿到第一次的 draftId）；
   // - 保存期间又有新输入时，等当前请求结束再补一次；
   // - 关闭对话框时同步发起最后一次保存，未落盘的正文不会丢。
-  const flushDraft = React.useCallback((): Promise<boolean> => {
+  const flushDraft = React.useCallback((overrideVersion?: number): Promise<boolean> => {
     if (!open || !canManageDrafts || sendStartedRef.current) return Promise.resolve(true)
-    // 另一窗口已经保存过：在用户显式选择「覆盖保存」之前，自动保存一律停手。
-    if (draftConflictRef.current) return Promise.resolve(false)
     const latest = latestDraftRef.current
-    if (!latest || !latest.hasContent) return Promise.resolve(true)
-    const key = draftPayloadKey(latest.payload, draftIdRef.current)
-    if (
-      draftPayloadKeyEquals(key, lastSavedPayloadRef.current) &&
-      (!latest.attachmentFiles || latest.attachmentFiles === lastSavedFilesRef.current)
-    )
-      return Promise.resolve(true)
+    if (!latest) return Promise.resolve(true)
+    if (!latest.payload.mailboxId || latest.payload.mailboxId !== senderIdRef.current)
+      return Promise.resolve(false)
     if (savePromiseRef.current) {
-      // 同一窗口的保存仍然串行：等这次请求结束再补一次，不并发 POST。
+      // 在途请求可能即将改写基线，即使已撤销到旧值也必须等待它结束。
       pendingSaveRef.current = true
       return savePromiseRef.current
+    }
+    const revision = draftRevisionRef.current
+    const plan = revision.planSave(overrideVersion)
+    if (!plan) return Promise.resolve(false)
+    const key = draftPayloadKey(latest.payload, draftIdRef.current)
+    if (
+      revision.canReuseSnapshot &&
+      ((!latest.hasContent && !draftIdRef.current) ||
+        (draftPayloadKeyEquals(key, lastSavedPayloadRef.current) &&
+          latest.files === lastSavedFilesRef.current))
+    ) {
+      markDraftClean()
+      return Promise.resolve(true)
     }
     const session = composeSessionRef.current
     const task = (async (): Promise<boolean> => {
@@ -406,101 +477,122 @@ export function ComposeDialog({
         // 只把合法地址存进草稿；发送路径仍由 recipientsValid 拦截并提示。
         const basePayload: DraftPayload = {
           ...latest.payload,
-          to: (latest.payload.to || []).filter(isPlausibleRecipient),
-          cc: (latest.payload.cc || []).filter(isPlausibleRecipient),
-          bcc: (latest.payload.bcc || []).filter(isPlausibleRecipient),
+          ...latest.recipients.fields,
           // 草稿被另一端删除时会在 404 分支换掉幂等键；latest.payload 是
           // 上一次渲染的快照，发送这一刻必须带当前 token，否则重建草稿会
           // 撞上已删除行的旧 token。
           clientToken: draftClientTokenRef.current,
         }
-        if (draftIdRef.current && draftBaseModSeqRef.current !== undefined) {
-          basePayload.baseModseq = draftBaseModSeqRef.current
+        if (draftIdRef.current && plan.baseModseq !== undefined) {
+          basePayload.baseModseq = plan.baseModseq
         }
-        const recipientCount = (list?: string[]) => (list || []).length
-        setDraftDroppedRecipients(
-          recipientCount(basePayload.to) +
-            recipientCount(basePayload.cc) +
-            recipientCount(basePayload.bcc) <
-            recipientCount(latest.payload.to) +
-              recipientCount(latest.payload.cc) +
-              recipientCount(latest.payload.bcc)
+        const preparedAttachments = await prepareDraftSave(
+          () => ({ ...draftSaveAccessRef.current, session: composeSessionRef.current }),
+          session,
+          basePayload.mailboxId,
+          () => prepareDraftAttachments(
+            latest.files,
+            lastSavedFilesRef.current,
+            latest.incompleteOriginals,
+            fileToAttachment
+          )
         )
-        let payload = basePayload
-        let attachmentFilesSaved = true
-        if (latest.attachmentFiles) {
-          try {
-            payload = {
-              ...basePayload,
-              attachments: await Promise.all(latest.attachmentFiles.map(fileToAttachment)),
-            }
-          } catch {
-            attachmentFilesSaved = false
-            // 附件读不出来（文件被移动、权限变化）不能连正文一起丢：这次只
-            // 保存正文，服务端保留旧附件；下一次自动保存再重试附件。
-            if (!attachmentFailureToastRef.current) {
-              attachmentFailureToastRef.current = true
-              toast({
-                title: uiText("附件保存失败"),
-                description: uiText("草稿只保存了正文，请重新添加附件后再发送。"),
-              })
-            }
-            payload = basePayload
+        if (!preparedAttachments) {
+          if (composeSessionRef.current !== session) return true
+          setDraftStatus(revision.conflicted ? "conflict" : "error")
+          return false
+        }
+        const { attachments, saved: attachmentFilesSaved } = preparedAttachments
+        const payload = attachments ? { ...basePayload, attachments } : basePayload
+        const submittedId = draftIdRef.current
+        if (!payload.mailboxId) throw new Error(uiText("请选择发件邮箱"))
+        if (submittedId && deliveryAccessRef.current.canSchedule) {
+          // 另一窗口创建排期不会递增草稿版本，保存却会同步改写待发内容。
+          // 编码后重新查询，不复用侧栏的在途请求。查询 404 也不能当作草稿被删除。
+          const schedules = await api.scheduledSends(payload.mailboxId).catch(() => undefined)
+          if (composeSessionRef.current !== session) return true
+          const access = draftSaveAccessRef.current
+          if (
+            !access.open ||
+            !access.canManageDrafts ||
+            access.senderId !== payload.mailboxId ||
+            !deliveryAccessRef.current.canSchedule ||
+            draftIdRef.current !== submittedId
+          ) {
+            setDraftStatus(revision.conflicted ? "conflict" : "error")
+            return false
+          }
+          if (checkDraftSchedules(schedules?.items, payload.mailboxId, submittedId)) {
+            revision.protectSchedule("linked")
+            setDraftStatus("protected")
+            return false
           }
         }
-        if (sendStartedRef.current) return true
-        const saved = await api.saveDraft(payload, draftIdRef.current || undefined)
-        if (composeSessionRef.current !== session) return true
-        if (sendStartedRef.current) {
-          // 保存和发送撞在一起：这次写出来的是「正在发送的那封」的副本，删掉。
-          await api.deleteDraft(saved.id).catch(() => {})
-          return true
+        if (!attachmentFilesSaved && !attachmentFailureToastRef.current) {
+          attachmentFailureToastRef.current = true
+          toast({
+            title: uiText("附件保存失败"),
+            description: latest.incompleteOriginals
+              ? uiText("原附件未完整加载，本次只尝试保存正文。请补齐缺失的附件后再保存。")
+              : uiText("草稿只保存了正文，请重新添加附件后再发送。"),
+          })
         }
+        const saved = await revision.save(
+          () => api.saveDraft(payload, submittedId || undefined),
+          payload,
+          submittedId
+        )
+        void refreshSavedDraft(qc, payload.mailboxId, saved.id, {
+          id: saved.threadId,
+          newReply: !submittedId && Boolean(payload.inReplyTo || payload.references),
+        })
+        if (composeSessionRef.current !== session) return true
         draftIdRef.current = saved.id
         setDraftId(saved.id)
-        if (typeof saved.imapModseq === "number") draftBaseModSeqRef.current = saved.imapModseq
         draftRecreateTriedRef.current = false
         lastSavedPayloadRef.current = draftPayloadKey(latest.payload, saved.id)
+        // 正文可能在编码期间发生了变化，文件没有变化时无需再上传一次。
+        if (attachmentFilesSaved) {
+          lastSavedFilesRef.current = latest.files
+          attachmentFailureToastRef.current = false
+        }
         const current = latestDraftRef.current
-        const stillCurrent =
-          !!current &&
-          current.payload === latest.payload &&
-          current.attachmentFiles === latest.attachmentFiles
-        if (stillCurrent) {
-          // 附件这一刻已经随着草稿落到服务端了：把「动过附件」的标记清掉，之后只改
-          // 正文的保存就省略 attachments 字段（服务端保留原附件）。不清的话每敲几个
-          // 字都会把整份附件重新 base64 编码再 POST 一遍——10 MB 附件就是每次十几 MB。
+        if (
+          draft?.missingAttachments?.length &&
+          confirmedDraftReplacement(draft.id, preparedAttachments)
+        ) {
+          setOriginalsReplaced(true)
+          // 用户可能在请求期间又删除了替补文件。finally 的补存先于下一次渲染，
+          // 也必须按刚确认的完整附件组处理这次删除。
+          if (current) current.incompleteOriginals = false
+        }
+        if (
+          current &&
+          current.files === latest.files &&
+          (current.payload === latest.payload ||
+            draftPayloadKeyEquals(
+              draftPayloadKey(current.payload, saved.id),
+              lastSavedPayloadRef.current
+            ))
+        ) {
           if (attachmentFilesSaved) {
-            if (latest.attachmentFiles) {
-              setAttachmentsTouched(false)
-            }
-            lastSavedFilesRef.current = latest.attachmentFiles
-          }
-          setLastSavedAt(new Date())
-          setDraftStatus("saved")
-          dirtyRef.current = false
-          if (maxWaitTimerRef.current) {
-            window.clearTimeout(maxWaitTimerRef.current)
-            maxWaitTimerRef.current = null
+            setLastSavedAt(new Date())
+            setDraftStatus("saved")
+            markDraftClean()
+          } else {
+            // 只保存了正文，关闭和离开页面仍需提示，不可丢掉未保存的附件。
+            setDraftStatus("error")
           }
         } else {
           // 保存期间用户还在输入：这次存的是旧快照，不能报「已保存」；
           // 保持 dirty 并补一次保存（由 finally 触发）。
           pendingSaveRef.current = true
         }
-        await Promise.all([
-          qc.invalidateQueries({ queryKey: ["messages"] }),
-          qc.invalidateQueries({ queryKey: ["folders"] }),
-          qc.invalidateQueries({ queryKey: ["mail-stats"] }),
-        ])
-        return true
+        return attachmentFilesSaved
       } catch (error) {
         if (composeSessionRef.current !== session) return true
-        if (error instanceof ApiError && error.status === 409) {
-          // 另一个标签页/客户端先保存过。不能把当前内容标成已保存，也不能
-          // 继续自动重试把对方的内容覆盖掉——等用户显式选择。
-          draftConflictRef.current = true
-          setDraftStatus("conflict")
+        if (revision.requiresCopy) {
+          setDraftStatus("protected")
           return false
         }
         if (
@@ -512,14 +604,26 @@ export function ComposeDialog({
           // 草稿被另一端删除（或定时发送到点删掉）。换一个幂等键、清掉
           // 死 id，下一次保存走创建接口，当前正文不会跟着消失。
           draftRecreateTriedRef.current = true
+          // 若最后一个字段也已清空，补存会跳过创建，没有后续回执来结束「正在保存」。
+          setDraftStatus("idle")
+          setLastSavedAt(null)
+          lastSavedPayloadRef.current = null
+          lastSavedFilesRef.current = undefined
           draftIdRef.current = ""
           setDraftId("")
-          draftBaseModSeqRef.current = undefined
+          draftRevisionRef.current = new DraftRevision()
           draftClientTokenRef.current = newDraftClientToken()
           pendingSaveRef.current = true
           return true
         }
-        setDraftStatus("error")
+        if (revision.conflicted) {
+          setDraftStatus("conflict")
+          if (overrideVersion !== undefined) {
+            toast({ title: uiText("覆盖保存失败"), description: errorMessage(error) })
+          }
+        } else {
+          setDraftStatus("error")
+        }
         return false
       }
     })()
@@ -532,14 +636,66 @@ export function ComposeDialog({
       }
     })
     return task
-  }, [open, canManageDrafts, qc, toast])
+  }, [open, canManageDrafts, qc, markDraftClean, draft?.id, draft?.missingAttachments?.length])
+
+  function saveDraftNow() {
+    if (preparingRef.current || sendStartedRef.current || savePromiseRef.current) return
+    if (!canManageDrafts) {
+      toast({ title: uiText("当前账号没有保存草稿的权限。") })
+      return
+    }
+    if (!selectedMailbox) {
+      toast({ title: uiText("请选择发件邮箱") })
+      return
+    }
+    if (draftRevisionRef.current.conflicted) {
+      toast({ title: uiText("草稿已在其他窗口修改") })
+      return
+    }
+    if (!draftIdRef.current || draftRevisionRef.current.requiresCopy) {
+      if (!latestDraftRef.current?.hasContent) {
+        if (draftRecipients.invalid !== undefined) recipientsValid()
+        else toast({ title: uiText("请先填写邮件内容") })
+        return
+      }
+      if (draftRevisionRef.current.requiresCopy) {
+        // 旧令牌在创建接口也会命中原草稿。新副本必须重新上传附件，并隔离后续排期批次。
+        draftIdRef.current = ""
+        setDraftId("")
+        draftRevisionRef.current = new DraftRevision()
+        draftClientTokenRef.current = newDraftClientToken()
+        scheduleTokenRef.current = newDraftClientToken()
+        lastSavedFilesRef.current = undefined
+        setLastSavedAt(null)
+      }
+      // 预填的回信和转发内容也是可手动保存的。仅新建时解除初始化基线，
+      // 已有草稿保持原版本和附件策略，避免仅因编辑器格式化而重写。
+      userEditedRef.current = true
+      dirtyRef.current = true
+      lastSavedPayloadRef.current = null
+    } else if (!dirtyRef.current) {
+      toast({
+        title: uiText(
+          draftRecipients.invalid === undefined ? "草稿没有新修改" : "部分收件人未保存"
+        ),
+      })
+      return
+    }
+    void flushDraft()
+  }
 
   function closeWithoutSaving() {
     setSendIntent({
       title: uiText("草稿未保存"),
       description: {
         key: "",
-        lines: ["自动保存没有成功。仍然关闭会丢失这次修改。"],
+        lines: [
+          draftRevisionRef.current.linkedSchedule
+            ? "原草稿已关联定时发送。请返回另存草稿，仍然关闭会丢失这次修改。"
+            : draftRevisionRef.current.scheduleProtected
+              ? "定时发送结果尚未确认，自动保存已暂停。可返回另存草稿，仍然关闭会丢失这次修改。"
+              : "自动保存没有成功。仍然关闭会丢失这次修改。",
+        ],
       },
       confirmText: "仍然关闭",
       onConfirm: () => onOpenChange(false),
@@ -547,24 +703,35 @@ export function ComposeDialog({
   }
 
   async function requestClose() {
-    if (sendStartedRef.current) {
-      onOpenChange(false)
-      return
-    }
+    if (sendStartedRef.current) return
+    // 关闭确认期间不能让迟到的版本查询触发覆盖。取消关闭后仍可再次选择覆盖。
+    overrideRequestRef.current?.abort()
+    overrideRequestRef.current = null
     if (preparingRef.current) {
       // 准备/编码附件期间点取消或关窗：递增代次作废在途准备，完成时不会
       // 再落入确认框或发出这封邮件。
       prepareSeqRef.current += 1
-      preparingRef.current = false
+      setPreparingSend(false)
     }
+    if (!canManageDrafts && dirtyRef.current) {
+      setSendIntent({
+        title: uiText("草稿未保存"),
+        description: { key: "", lines: ["当前账号没有保存草稿的权限。仍然关闭会丢失这次修改。"] },
+        confirmText: "仍然关闭",
+        onConfirm: () => onOpenChange(false),
+      })
+      return
+    }
+    const closeSeq = prepareSeqRef.current
     // 关闭前把所有未落盘内容写掉。第一次 await 可能只是正在进行中的旧请求；
     // 用户在这期间继续输入会保持 dirty，再补一次。任何一次失败都保持窗口
     // 打开并明确询问，不能像以前那样 fire-and-forget 关掉、失败无提示。
     for (let attempt = 0; attempt < 3; attempt++) {
-      if (!dirtyRef.current || !latestDraftRef.current?.hasContent) break
+      if (!dirtyRef.current) break
       const saved = await flushDraft()
+      if (closeSeq !== prepareSeqRef.current) return
       if (!saved) {
-        if (draftConflictRef.current) {
+        if (draftRevisionRef.current.conflicted) {
           setSendIntent({
             title: uiText("草稿已在其他窗口修改"),
             description: {
@@ -580,8 +747,21 @@ export function ComposeDialog({
         return
       }
     }
-    if (dirtyRef.current && latestDraftRef.current?.hasContent) {
+    if (dirtyRef.current) {
       closeWithoutSaving()
+      return
+    }
+    // 自动保存会跳过半填的地址。等待期间可能继续编辑，必须看最新快照。
+    if (latestDraftRef.current?.recipients.invalid !== undefined) {
+      setSendIntent({
+        title: uiText("部分收件人未保存"),
+        description: {
+          key: "",
+          lines: ["关闭后会丢失格式不完整的收件人地址。可以返回写信窗口补全地址。"],
+        },
+        confirmText: "仍然关闭",
+        onConfirm: () => onOpenChange(false),
+      })
       return
     }
     onOpenChange(false)
@@ -589,81 +769,153 @@ export function ComposeDialog({
 
   async function overrideDraftConflict() {
     const id = draftIdRef.current
-    if (!id) return
+    const session = composeSessionRef.current
+    if (
+      !id ||
+      !draftRevisionRef.current.conflicted ||
+      overrideRequestRef.current ||
+      !canManageDrafts
+    ) return
+    const controller = new AbortController()
+    overrideRequestRef.current = controller
     try {
-      // 取服务端当前版本作为新的 CAS 基线，再用当前编辑器内容覆盖保存。
-      // 这是用户显式选择：先前的冲突提示已经说明另一个窗口改过这封草稿。
-      const latest = await api.message(id, { markRead: false })
-      draftBaseModSeqRef.current = latest.imapModseq
-      draftConflictRef.current = false
-      setDraftStatus("idle")
-      void flushDraft()
+      const latest = await api.message(id, { markRead: false, signal: controller.signal })
+      if (
+        controller.signal.aborted ||
+        session !== composeSessionRef.current ||
+        id !== draftIdRef.current ||
+        !draftRevisionRef.current.conflicted
+      )
+        return
+      if (!matchesDraft(latest, senderIdRef.current, id)) {
+        throw new Error(uiText("无法确认草稿版本，请重试。"))
+      }
+      // 冲突说明服务器已偏离旧快照，撤销到旧内容也必须写回。未改动的附件仍由服务器保留。
+      lastSavedPayloadRef.current = null
+      await flushDraft(latest.imapModseq)
     } catch (error) {
-      toast({ title: uiText("覆盖保存失败"), description: errorMessage(error) })
+      if (!controller.signal.aborted) {
+        toast({ title: uiText("覆盖保存失败"), description: errorMessage(error) })
+      }
+    } finally {
+      if (overrideRequestRef.current === controller) overrideRequestRef.current = null
     }
   }
 
+  function currentDeliveryState() {
+    const access = deliveryAccessRef.current
+    return {
+      active: access.open,
+      canSend: access.canSend,
+      canSchedule: access.canSchedule,
+      senderId: senderIdRef.current,
+      draftConflict: draftRevisionRef.current.conflicted,
+      linkedSchedule: draftRevisionRef.current.linkedSchedule,
+    }
+  }
+
+  function verifyDelivery(mailboxId: string | undefined, scheduled: boolean) {
+    return verifyDraftDelivery(
+      currentDeliveryState,
+      mailboxId,
+      draftIdRef.current,
+      scheduled,
+      api.scheduledSends,
+      () => {
+        draftRevisionRef.current.protectSchedule("linked")
+        setDraftStatus("protected")
+      }
+    )
+  }
+
   const send = useMutation({
-    mutationFn: async (payloads: SendPayload[]) => {
+    mutationFn: async ({ payloads, separate }: { payloads: SendPayload[]; separate: boolean }) => {
+      await verifyDelivery(payloads[0]?.mailboxId, false)
+      const submit = guardComposeDelivery(currentDeliveryState, false, api.send)
       const sent: MailMessage[] = []
+      const confirmedIds = new Set<string>()
       for (const payload of payloads) {
         // 「分别发送」逐个发，第 3 个失败时前 2 个已经发出。重试时跳过
         // 已成功的收件人，否则他们会收到第二封。
-        const key = payload.to.join(",")
-        if (sentRecipientsRef.current.has(key)) continue
-        sent.push(await api.send(payload))
-        sentRecipientsRef.current.add(key)
+        const message = await submit(payload)
+        if (!matchesSentMessage(message, payload) || confirmedIds.has(message.id)) {
+          throw new Error(uiText("无法确认发送结果，请先检查已发送邮件。"))
+        }
+        confirmedIds.add(message.id)
+        sent.push(message)
+        if (separate) sentRecipientsRef.current.add(recipientKey(payload.to[0]))
       }
       return sent
     },
-    onSuccess: async (sent, payloads) => {
-      // 用 ref 而不是渲染时的 draftId：发送期间可能有一次自动保存刚把 id 换掉。
-      if (draftIdRef.current) {
-        try {
-          await api.deleteDraft(draftIdRef.current)
-        } catch {
-          // The draft may already have been removed by another client.
-        }
-        draftIdRef.current = ""
-      }
+    onSuccess: async (sent, { separate }) => {
+      const id = draftIdRef.current
+      const mailboxId = sent[0]?.mailboxId
+      const cleaned =
+        !id ||
+        (await cleanupSentDraft(
+          id,
+          mailboxId,
+          draftRevisionRef.current.confirmedVersion,
+          api,
+          canSchedule ? api.scheduledSends : undefined,
+          () => {
+            const access = draftSaveAccessRef.current
+            return (
+              access.open &&
+              access.canManageDrafts &&
+              access.senderId === mailboxId &&
+              deliveryAccessRef.current.canSchedule === canSchedule &&
+              draftIdRef.current === id
+            )
+          }
+        ))
+      draftIdRef.current = ""
       toast({
-        title:
-          payloads.length > 1
-            ? sent.length > 0
-              ? uiMessage("已分别发送 {0} 封邮件", [sent.length])
-              : uiText("没有需要重新发送的收件人")
-            : uiText("发送成功"),
+        title: separate
+          ? uiMessage("已分别发送 {0} 封邮件", [sent.length])
+          : uiText("发送成功"),
+        description: cleaned
+          ? undefined
+          : uiText("未能确认原草稿可安全清理，请检查草稿箱和定时发送，无需重新发送。"),
       })
       sentRecipientsRef.current.clear()
+      filesRef.current = []
       setFiles([])
       setDraftId("")
       dirtyRef.current = false
-      onSent()
+      onSent("sent", mailboxId)
     },
-    onError: (e) => {
+    onError: (e, { separate }) => {
+      void refreshMailDelivery(qc)
       // 发信失败后必须解掉这个闸门，否则接下来的编辑再也不会自动存草稿。
       sendStartedRef.current = false
-      preparingRef.current = false
+      setPreparingSend(false)
       void flushDraft()
-      toast({ title: uiText("发送失败"), description: errorMessage(e) })
+      toast({
+        title:
+          separate && sentRecipientsRef.current.size
+            ? uiMessage("部分发送失败，已有 {0} 个收件人发送成功", [sentRecipientsRef.current.size])
+            : uiText("发送失败"),
+        description: errorMessage(e),
+      })
     },
   })
   const scheduleSend = useMutation({
     // 顺序提交，不是 Promise.all：分别定时发送时只有第一条排期挂 draftId，
     // 并发提交下第一条可能因草稿已被另一端删掉而 404，其余收件人的行照样落库；
     // 前端弹出「定时发送失败」，那些行却无人知道、到点会发出去。顺序提交后
-    // 第一封失败就中止，并把已排上的撤回（撤销失败只记日志，不吞掉主错误）。
-    mutationFn: async (payloads: (SendPayload & { draftId?: string; sendAt: string })[]) => {
-      const scheduled: ScheduledSend[] = []
-      try {
-        for (const payload of payloads) {
-          scheduled.push(await api.scheduleSend(payload))
+    // 遇到失败就中止，并尝试撤回已创建的任务。
+    mutationFn: async (payloads: ScheduleSendPayload[]) => {
+      // 本窗口上次排期回执不明时，允许用户确认后按原批次幂等重试。
+      if (!scheduleUncertainRef.current) await verifyDelivery(payloads[0]?.mailboxId, true)
+      return submitScheduledBatch(
+        payloads,
+        guardComposeDelivery(currentDeliveryState, true, api.scheduleSend),
+        api.cancelScheduledSend,
+        () => {
+          scheduleTokenRef.current = newDraftClientToken()
         }
-        return scheduled
-      } catch (error) {
-        await Promise.allSettled(scheduled.map((item) => api.cancelScheduledSend(item.id)))
-        throw error
-      }
+      )
     },
     onSuccess: (scheduled) => {
       sendStartedRef.current = true
@@ -677,52 +929,65 @@ export function ComposeDialog({
             : uiMessage("已定时发送 {0}", [{ date: scheduled[0].sendAt }]),
       })
       setScheduleDialogOpen(false)
+      filesRef.current = []
       setFiles([])
-      void Promise.all([
-        qc.invalidateQueries({ queryKey: ["messages"] }),
-        qc.invalidateQueries({ queryKey: ["folders"] }),
-        qc.invalidateQueries({ queryKey: ["mail-stats"] }),
-        qc.invalidateQueries({ queryKey: ["scheduled-sends"] }),
-      ])
-      onSent()
+      // 新建排期只写 scheduled_sends。幂等重试可能已经在投递，沿用完整刷新。
+      onSent(
+        scheduled.every((item) => item.status === "pending") ? "scheduled" : "sent",
+        scheduled[0]?.mailboxId
+      )
     },
-    onError: (e) => {
+    onError: (e, payloads) => {
       sendStartedRef.current = false
-      preparingRef.current = false
-      void flushDraft()
-      // 顺序提交失败时 mutationFn 已把前面排上的撤回，这里刷新一次列表，
-      // 别让「定时发送」页挂着已经不存在的排期。
-      void qc.invalidateQueries({ queryKey: ["scheduled-sends"] })
-      toast({ title: uiText("定时发送失败"), description: errorMessage(e) })
+      setPreparingSend(false)
+      if (e instanceof ScheduleRollbackError) {
+        scheduleUncertainRef.current = true
+        draftRevisionRef.current.protectSchedule()
+        setDraftStatus("protected")
+        setScheduleDialogOpen(false)
+        void refreshMailDelivery(qc)
+      } else {
+        void flushDraft()
+      }
+      void refreshDraftSchedules(qc, payloads[0]?.mailboxId)
+      toast({
+        title: uiText("定时发送失败"),
+        description:
+          e instanceof ScheduleRollbackError
+            ? uiMessage(
+                "有 {0} 个任务未能确认撤销，重试前请检查「定时发送」，以免重复发送。定时提交失败的原因是「{1}」。",
+                [e.unconfirmed, e.message]
+              )
+            : errorMessage(e),
+      })
     },
   })
 
   React.useEffect(() => {
     if (!open) return
     sendStartedRef.current = false
-    preparingRef.current = false
+    setPreparingSend(false)
+    prepareSeqRef.current += 1
     // 「分别发送」中途失败后这批收件人键会留在 ref 里，用来在同一个对话框内
     // 重试时跳过已发出的。换了新对话框（重新打开）就是新一次发送，必须清空，
     // 否则前几个收件人会被当成「已发送」静默跳过。
     sentRecipientsRef.current.clear()
+    scheduleUncertainRef.current = false
     const nextShowCc = Boolean(draft?.cc)
     const nextShowBcc = Boolean(draft?.bcc)
-    const nextSplit = splitQuotedComposerHtml(draft?.html || "")
+    const nextSplit = draftSplit
     // 这里只用草稿本身初始化。默认签名是异步查回来的，以前把它拼进 composerText 又放进
     // 依赖数组 —— 签名一到就重跑这个 effect，把用户已经敲好的收件人/主题/正文清空。
-    const nextBody = draft?.html
-      ? htmlComposerValue(nextSplit.html)
-      : plainTextComposerValue(draft?.text ?? "")
+    const nextBody = draftBody
     const nextQuotedHtml = nextSplit.quotedHtml
     const nextQuotedText = nextSplit.quotedText
     composeSessionRef.current += 1
     draftRecreateTriedRef.current = false
     attachmentFailureToastRef.current = false
     draftIdRef.current = draft?.id || ""
-    draftBaseModSeqRef.current = draft?.imapModseq
-    draftConflictRef.current = false
+    draftRevisionRef.current = new DraftRevision(draft?.imapModseq)
     latestDraftRef.current = null
-    lastSavedFilesRef.current = undefined
+    lastSavedFilesRef.current = draft?.id || !initialFiles.length ? initialFiles : undefined
     dirtyRef.current = false
     if (maxWaitTimerRef.current) {
       window.clearTimeout(maxWaitTimerRef.current)
@@ -735,7 +1000,8 @@ export function ComposeDialog({
     setToValue(draft?.to || "")
     setCcValue(draft?.cc || "")
     setBccValue(draft?.bcc || "")
-    setSubjectValue(draft?.subject || "")
+    setPreviousRecipients(undefined)
+    setSubjectValue(singleLineSubject(draft?.subject || ""))
     setQuotedHtml(nextQuotedHtml)
     setQuotedText(nextQuotedText)
     setBody(nextBody)
@@ -744,8 +1010,9 @@ export function ComposeDialog({
     setShowCc(nextShowCc)
     setShowBcc(nextShowBcc)
     setSendSeparately(false)
-    setFiles(draft?.files || [])
-    setAttachmentsTouched(!draft?.id && Boolean(draft?.files?.length))
+    setOriginalsReplaced(false)
+    filesRef.current = initialFiles
+    setFiles(initialFiles)
     // 只按草稿身份重置编辑器；正文/主题是用户输入，故意不放进依赖数组。
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
@@ -759,29 +1026,49 @@ export function ComposeDialog({
     draft?.subject,
     draft?.html,
     draft?.files,
-    mailbox?.id,
   ])
 
   React.useEffect(() => {
     if (!open) return
     latestDraftRef.current = {
       payload: composePayload,
-      hasContent: draftPayloadHasContent(composePayload) || files.length > 0,
-      attachmentFiles: attachmentsTouched ? files : undefined,
+      recipients: draftRecipients,
+      // 未填完的地址不会提交，不能单独触发空白草稿的创建。
+      hasContent:
+        files.length > 0 ||
+        draftPayloadHasContent({ ...composePayload, ...draftRecipients.fields }),
+      incompleteOriginals: Boolean(
+        draft?.id && (missingAttachments.length || attachmentsDetailUnavailable)
+      ),
+      files,
     }
-    if (!hasDraftContent || !canManageDrafts || sendStartedRef.current) return
+    if (!canManageDrafts && maxWaitTimerRef.current !== null) {
+      window.clearTimeout(maxWaitTimerRef.current)
+      maxWaitTimerRef.current = null
+    }
+    if (sendStartedRef.current) return
     const payloadKey = draftPayloadKey(composePayload, draftIdRef.current)
-    const attachmentsUnchanged = !attachmentsTouched || files === lastSavedFilesRef.current
-    if (!userEditedRef.current && attachmentsUnchanged) {
-      // 还没动过任何输入：这一步只可能是编辑器对 draft HTML 的规范化
-      // （空段落、引用块往返）。把它当成新基线，不触发保存。
+    const attachmentsUnchanged = files === lastSavedFilesRef.current
+    if (!userEditedRef.current) {
+      // 转发预载的附件和编辑器规范化的正文都不是用户修改。预载附件仍未上传，
+      // 保持 lastSavedFilesRef 为 undefined，首次手动保存或实际编辑时要带上它们。
       lastSavedPayloadRef.current = payloadKey
       return
     }
-    if (draftPayloadKeyEquals(payloadKey, lastSavedPayloadRef.current) && attachmentsUnchanged)
+    // 已保存的草稿清空最后一个字段也要写回。只有全新的空白信可以跳过。
+    if (
+      !savePromiseRef.current &&
+      draftRevisionRef.current.canReuseSnapshot &&
+      ((!draftIdRef.current && !latestDraftRef.current.hasContent) ||
+        (draftPayloadKeyEquals(payloadKey, lastSavedPayloadRef.current) && attachmentsUnchanged))
+    ) {
+      markDraftClean()
+      setDraftStatus((status) => (status === "error" ? "idle" : status))
       return
+    }
     dirtyRef.current = true
     setDraftStatus((status) => (status === "saved" ? "idle" : status))
+    if (!canManageDrafts || draftRevisionRef.current.requiresCopy) return
     // 连续打字会不断重置 5 秒防抖，以前可以一整天不落盘；这里加一条
     // 从第一次未保存改动起算的硬上限，最多 15 秒一定存一次。
     if (!maxWaitTimerRef.current) {
@@ -794,19 +1081,26 @@ export function ComposeDialog({
     return () => window.clearTimeout(timer)
   }, [
     open,
-    hasDraftContent,
+    markDraftClean,
     composePayload,
+    draftRecipients,
     canManageDrafts,
     flushDraft,
     files,
-    attachmentsTouched,
+    draft?.id,
+    missingAttachments.length,
+    attachmentsDetailUnavailable,
   ])
 
   // 有未保存内容时关标签页要拦一下，别让浏览器静默丢掉整封信。
   React.useEffect(() => {
     if (!open) return
     const handler = (event: BeforeUnloadEvent) => {
-      if (!dirtyRef.current || sendStartedRef.current) return
+      if (
+        sendStartedRef.current ||
+        (!dirtyRef.current && latestDraftRef.current?.recipients.invalid === undefined)
+      )
+        return
       event.preventDefault()
       event.returnValue = ""
     }
@@ -816,6 +1110,7 @@ export function ComposeDialog({
 
   React.useEffect(
     () => () => {
+      prepareSeqRef.current += 1
       if (maxWaitTimerRef.current) window.clearTimeout(maxWaitTimerRef.current)
     },
     []
@@ -823,12 +1118,24 @@ export function ComposeDialog({
 
   function buildSendWarnings(attachmentsCount: number) {
     const warnings: string[] = []
-    const normalizedBody = `${body.text}\n${stripHtml(body.html)}`.toLowerCase()
+    if (scheduleUncertainRef.current) {
+      warnings.push(uiText("上次定时发送的结果尚未确认，请先检查定时发送列表。继续可能导致重复发送。"))
+    }
+    if (!showCc && ccCount) {
+      warnings.push(uiText("抄送栏已折叠，仍会发给其中的 {0} 个地址。", [ccCount]))
+    }
+    if (!showBcc && bccCount) {
+      warnings.push(uiText("密送栏已折叠，仍会发给其中的 {0} 个地址。", [bccCount]))
+    }
+    if (bccWarning) warnings.push(bccWarning)
     if (!subjectValue.trim()) warnings.push("这封邮件还没有主题。")
     if (!body.text.trim() && !htmlContainsMeaningfulContent(body.html))
       warnings.push("正文还是空的。")
-    if (/(附件|附上|见附件|attached|attachment)/i.test(normalizedBody) && attachmentsCount === 0)
-      warnings.push("正文提到了附件，但还没有添加附件。")
+    if (attachmentsCount === 0) {
+      const mentionsAttachment = /附件|附上|attached|attachment/i
+      if (mentionsAttachment.test(body.text) || mentionsAttachment.test(stripHtml(body.html)))
+        warnings.push("正文提到了附件，但还没有添加附件。")
+    }
     // 打开草稿/转发时下载失败的附件不在 files 里，发送出去就是缺件；确认框必须说出来。
     if (missingAttachments.length > 0)
       warnings.push(
@@ -863,42 +1170,100 @@ export function ComposeDialog({
     })
   }
 
-  function addFiles(nextFiles: File[]) {
-    if (nextFiles.length === 0) return
-    let totalBytes = files.reduce((sum, file) => sum + file.size, 0)
-    let blockedBySize = 0
-    let blockedByTotal = 0
-    const allowed: File[] = []
-    for (const file of nextFiles) {
-      if (maxAttachmentBytes > 0 && file.size > maxAttachmentBytes) {
-        blockedBySize++
-        continue
-      }
-      if (totalBytes + file.size > MAX_TOTAL_ATTACHMENT_BYTES) {
-        blockedByTotal++
-        continue
-      }
-      allowed.push(file)
-      totalBytes += file.size
+  const markEdited = React.useCallback(() => {
+    userEditedRef.current = true
+  }, [])
+  const editRecipients = React.useCallback(() => {
+    markEdited()
+    setPreviousRecipients(undefined)
+    setEditingRecipients(true)
+  }, [markEdited])
+  // 仅保留最近一次批量改写前的原始输入。正文、主题和附件独立编辑，不参与撤销。
+  const rememberRecipients = React.useCallback(() => {
+    markEdited()
+    setPreviousRecipients({ to: toValue, cc: ccValue, bcc: bccValue, showCc, showBcc })
+  }, [markEdited, toValue, ccValue, bccValue, showCc, showBcc])
+  function undoRecipientChange() {
+    if (!previousRecipients || preparingRef.current || sendStartedRef.current) return
+    markEdited()
+    setToValue(previousRecipients.to)
+    setCcValue(previousRecipients.cc)
+    setBccValue(previousRecipients.bcc)
+    setShowCc(previousRecipients.showCc)
+    setShowBcc(previousRecipients.showBcc)
+    setPreviousRecipients(undefined)
+    formRef.current?.querySelector<HTMLInputElement>('input[name="to"]')?.focus()
+  }
+  function removeDuplicateRecipients() {
+    if (preparingRef.current || sendStartedRef.current || !deduplicated) return
+    rememberRecipients()
+    const changedTo = deduplicated.to.length !== to.length
+    if (changedTo) setToValue(deduplicated.to.join(", "))
+    if (deduplicated.cc.length !== cc.length) setCcValue(deduplicated.cc.join(", "))
+    if (changedTo) formRef.current?.querySelector<HTMLInputElement>('input[name="to"]')?.focus()
+    else if (showCc) formRef.current?.querySelector<HTMLInputElement>('input[name="cc"]')?.focus()
+    else {
+      recipientFieldToFocusRef.current = "cc"
+      setShowCc(true)
     }
-    if (blockedBySize > 0) {
-      toast({
-        title: uiText("附件超过权限组上限"),
-        description: uiMessage("当前单个附件上限 {0}", [maxAttachmentText]),
+  }
+  function keepOnlyBcc() {
+    if (preparingRef.current || sendStartedRef.current || !exposedBcc.length) return
+    rememberRecipients()
+    setToValue(removeVisibleBccCopies(toValue, exposedBcc))
+    setCcValue(removeVisibleBccCopies(ccValue, exposedBcc))
+    focusBcc()
+  }
+  function moveGroupToBcc() {
+    if (preparingRef.current || sendStartedRef.current || !groupBcc) return
+    rememberRecipients()
+    setToValue("")
+    setCcValue("")
+    setBccValue(groupBcc.value)
+    focusBcc()
+  }
+  function focusBcc() {
+    if (showBcc) formRef.current?.querySelector<HTMLInputElement>('input[name="bcc"]')?.focus()
+    else {
+      recipientFieldToFocusRef.current = "bcc"
+      setShowBcc(true)
+    }
+  }
+  const removeQuote = React.useCallback(() => {
+    userEditedRef.current = true
+    setQuotedHtml("")
+    setQuotedText("")
+  }, [])
+  const removeFile = React.useCallback((index: number) => {
+    userEditedRef.current = true
+    const next = filesRef.current.filter((_, itemIndex) => itemIndex !== index)
+    filesRef.current = next
+    setFiles(next)
+  }, [])
+  const addFiles = React.useCallback(
+    (nextFiles: File[]) => {
+      if (nextFiles.length === 0) return
+      const currentFiles = filesRef.current
+      const plan = planAttachmentAdditions(currentFiles, nextFiles, {
+        maxCount: MAX_ATTACHMENT_COUNT,
+        maxFileBytes: maxAttachmentBytes,
+        maxTotalBytes: MAX_TOTAL_ATTACHMENT_BYTES,
       })
-    }
-    if (blockedByTotal > 0) {
-      toast({
-        title: uiText("附件总大小超限"),
-        description: uiMessage("每封邮件附件合计最多 {0}，超出的文件未添加。", [
-          formatBytes(MAX_TOTAL_ATTACHMENT_BYTES),
-        ]),
-      })
-    }
-    if (allowed.length > 0) {
-      setAttachmentsTouched(true)
-      const room = Math.max(0, MAX_ATTACHMENT_COUNT - files.length)
-      if (allowed.length > room) {
+      if (plan.blockedBySize > 0) {
+        toast({
+          title: uiText("附件超过权限组上限"),
+          description: uiMessage("当前单个附件上限 {0}", [maxAttachmentText]),
+        })
+      }
+      if (plan.blockedByTotal > 0) {
+        toast({
+          title: uiText("附件总大小超限"),
+          description: uiMessage("每封邮件附件合计最多 {0}，超出的文件未添加。", [
+            formatBytes(MAX_TOTAL_ATTACHMENT_BYTES),
+          ]),
+        })
+      }
+      if (plan.blockedByCount > 0) {
         toast({
           title: uiText("附件数量已达上限"),
           description: uiMessage("每封邮件最多 {0} 个附件，多出的文件未添加。", [
@@ -906,11 +1271,14 @@ export function ComposeDialog({
           ]),
         })
       }
-      setFiles((current) => {
-        return [...current, ...allowed.slice(0, Math.max(0, MAX_ATTACHMENT_COUNT - current.length))]
-      })
-    }
-  }
+      if (plan.files.length > currentFiles.length) {
+        userEditedRef.current = true
+        filesRef.current = plan.files
+        setFiles(plan.files)
+      }
+    },
+    [maxAttachmentBytes, maxAttachmentText]
+  )
 
   function attachmentsWithinLimit() {
     const problem = attachmentLimitProblem(files, {
@@ -943,7 +1311,7 @@ export function ComposeDialog({
       })
       return false
     }
-    const { text, html } = composeMessageBody(body, quotedText, quotedHtml)
+    const { text, html } = composed
     if (estimatedMIMEBytes(files, text, html) > maxEncodedMessageBytes) {
       toast({
         title: uiText("整封邮件大小超限"),
@@ -957,149 +1325,463 @@ export function ComposeDialog({
     return true
   }
 
-  // 发送前逐个做基础格式校验（支持 `Name <addr>`），定位具体哪一个地址有问题（r03 BUG-008）。
-  // 完整校验仍以后端为准，这里只拦截明显非法的输入。
-  function firstInvalidRecipient(): string | null {
-    const all = [...splitEmails(toValue), ...splitEmails(ccValue), ...splitEmails(bccValue)]
-    for (const raw of all) {
-      if (!isPlausibleRecipient(raw)) return raw
+  const locateRecipient = React.useCallback((range: RecipientRange) => {
+    // 在当前用户操作内挂载折叠字段并聚焦，触屏设备也能直接唤起键盘。
+    if (range.name === "cc" && !showCc) flushSync(() => setShowCc(true))
+    if (range.name === "bcc" && !showBcc) flushSync(() => setShowBcc(true))
+    const input = formRef.current?.elements.namedItem(range.name)
+    if (input instanceof HTMLInputElement) {
+      input.focus()
+      input.setSelectionRange(range.start, range.end)
     }
-    return null
-  }
+  }, [showCc, showBcc])
 
   function recipientsValid() {
-    const invalid = firstInvalidRecipient()
-    if (invalid === null) return true
+    if (!to.length && !cc.length && !bcc.length) {
+      toast({ title: uiText("请至少填写一个收件人") })
+      formRef.current?.querySelector<HTMLInputElement>('input[name="to"]')?.focus()
+      return false
+    }
+    const { invalid } = draftRecipients
+    if (invalid === undefined) return true
     toast({ title: uiText("收件人地址无效"), description: invalid })
+    const range = recipientSelectionRange({ to: toValue, cc: ccValue, bcc: bccValue }, invalid)
+    if (range) locateRecipient(range)
     return false
   }
 
-  function hasAnyRecipient() {
-    return (
-      splitEmails(toValue).length + splitEmails(ccValue).length + splitEmails(bccValue).length > 0
-    )
-  }
-
-  async function prepareSend() {
-    if (!canSend) return
-    if (!selectedMailbox) return
-    // To 不再是 HTML required：只填抄送/密送也是合法邮件（后端与定时发送都支持）。
-    // 改为业务校验，至少有一个收件人。
-    if (!hasAnyRecipient()) {
-      toast({ title: uiText("请至少填写一个收件人") })
+  function prepareSend(sendAt?: string) {
+    if (preparingRef.current || sendStartedRef.current) return
+    if (!canSend || (sendAt && !canSchedule)) {
+      reportDeliveryBlock("permission")
       return
     }
-    if (!recipientsValid()) return
-    // 普通/定时共用同步锁，覆盖编码、确认和请求；失败或取消确认才释放。
-    if (preparingRef.current || sendStartedRef.current) return
-    if (!attachmentsWithinLimit()) return
+    if (!selectedMailbox) {
+      toast({ title: uiText("请选择发件邮箱") })
+      return
+    }
+    if (!recipientsValid() || !attachmentsWithinLimit()) return
+    if (!sendSeparately && messageRecipientCount(composePayload) > MAX_RECIPIENTS_PER_MESSAGE) {
+      toast({
+        title: uiText("单封邮件最多可发送给 {0} 个收件人，请分批发送。", [
+          MAX_RECIPIENTS_PER_MESSAGE,
+        ]),
+      })
+      return
+    }
+    const recipients = uniqueRecipients(composePayload)
+    const alreadySent = recipients.filter((address) =>
+      sentRecipientsRef.current.has(recipientKey(address))
+    ).length
+    const retrySeparately = sendSeparately && !sendAt
+    if (retrySeparately && alreadySent === recipients.length) {
+      toast({ title: uiText("没有需要重新发送的收件人") })
+      return
+    }
+    const deliveryCount = sendSeparately ? recipients.length : 1
+    if (sendAt && deliveryCount > MAX_SCHEDULED_BATCH_ROWS) {
+      toast({
+        title: uiText("分别定时发送的收件人过多"),
+        description: uiMessage("单批最多 {0} 个收件人，当前有 {1} 个，请分批定时发送。", [
+          MAX_SCHEDULED_BATCH_ROWS,
+          deliveryCount,
+        ]),
+      })
+      return
+    }
+    // 告警只需要文件数量。用户确认前不读取附件，也不在确认框中保留整份 Base64。
+    const multiple = deliveryCount > 1
+    const warnings = buildSendWarnings(files.length)
+    const mailboxId = selectedMailbox.id
     const seq = ++prepareSeqRef.current
-    preparingRef.current = true
+    setPreparingSend(true)
+    if (alreadySent && !retrySeparately) {
+      warnings.push(
+        uiText("其中 {0} 个收件人已分别发送成功，继续操作可能导致重复发送。", [alreadySent])
+      )
+    }
+    confirmOrRun({
+      title: sendAt
+        ? multiple
+          ? "确认分别定时发送？"
+          : "确认定时发送？"
+        : uiText("确认发送这封邮件？"),
+      confirmText: sendAt
+        ? multiple
+          ? "继续分别定时发送"
+          : "继续定时发送"
+        : multiple
+          ? "继续分别发送"
+          : "继续发送",
+      defaultDescription: sendAt ? uiMessage("发送时间：{0}", [{ date: sendAt }]) : undefined,
+      warnings,
+      onConfirm: () => void encodeAndSend(seq, mailboxId, sendAt),
+    })
+  }
+
+  async function encodeAndSend(intent: number, mailboxId: string, sendAt?: string) {
+    if (intent !== prepareSeqRef.current || !preparingRef.current || sendStartedRef.current) return
+    const seq = ++prepareSeqRef.current
+    setSendIntent(null)
     try {
-      await prepareSendPrepared(seq)
+      if (reportDeliveryBlock(deliveryBlock(seq, mailboxId, sendAt))) return
+      const attachments = await Promise.all(files.map(fileToAttachment))
+      if (seq !== prepareSeqRef.current) return
+      await startDelivery(seq, { ...composePayload, mailboxId, attachments }, sendAt)
     } catch (error) {
-      if (seq === prepareSeqRef.current) {
-        preparingRef.current = false
-        toast({ title: uiText("发送失败"), description: errorMessage(error) })
+      if (seq === prepareSeqRef.current && deliveryAccessRef.current.open) {
+        setPreparingSend(false)
+        toast({
+          title: uiText(sendAt ? "定时发送失败" : "发送失败"),
+          description: errorMessage(error),
+        })
         void flushDraft()
       }
     }
   }
 
-  async function prepareSendPrepared(seq: number) {
-    if (!selectedMailbox) return
-    const attachments = await Promise.all(files.map(fileToAttachment))
-    if (seq !== prepareSeqRef.current) return
-    // 收件人、主题、正文与幂等键统一取自 composePayload，避免与草稿保存路径漂移。
-    const payload: SendPayload = { ...composePayload, mailboxId: selectedMailbox.id, attachments }
-    const payloads = separateRecipientPayloads(payload, sendSeparately, draftClientTokenRef.current)
-    confirmOrRun({
-      title: uiText("确认发送这封邮件？"),
-      confirmText: sendSeparately && payloads.length > 1 ? "继续分别发送" : "继续发送",
-      warnings: buildSendWarnings(attachments.length),
-      onConfirm: () => {
-        if (sendStartedRef.current || seq !== prepareSeqRef.current) return
-        sendStartedRef.current = true
-        setSendIntent(null)
-        send.mutate(payloads)
+  function deliveryBlock(seq: number, mailboxId?: string, sendAt?: string) {
+    const state = currentDeliveryState()
+    return composeDeliveryBlock(
+      {
+        ...state,
+        active: state.active && seq === prepareSeqRef.current && !sendStartedRef.current,
       },
-    })
+      mailboxId,
+      Boolean(sendAt)
+    )
   }
 
-  function changeSenderMailbox(nextId: string) {
-    if (!nextId || nextId === selectedMailboxId) return
-    setSelectedMailboxId(nextId)
-    // 已经自动保存成草稿后换发件人：在旧邮箱留下旧草稿，本窗口按新邮箱另存，
-    // 不能继续用旧草稿 ID 去更新另一个邮箱里的记录。
-    if (draftIdRef.current) {
+  function reportDeliveryBlock(block: ReturnType<typeof deliveryBlock>) {
+    if (!block) return false
+    if (block === "inactive") return true
+    setScheduleDialogOpen(false)
+    setPreparingSend(false)
+    if (block === "permission") {
+      toast({ title: uiText("当前权限不允许发送，请检查权限后重试。") })
+    } else if (block === "sender") {
+      toast({ title: uiText("请选择发件邮箱") })
+    } else if (block === "draft-scheduled") {
+      toast({ title: uiText("原草稿已关联定时发送，请先核对排期并另存草稿。") })
+    } else {
+      toast({
+        title: uiText("草稿已在其他窗口修改"),
+        description: uiText("请先处理草稿冲突，再发送。"),
+      })
+    }
+    return true
+  }
+
+  async function startDelivery(seq: number, payload: SendPayload, sendAt?: string) {
+    // 等待在途保存确定最终草稿 ID。提交前再次核对权限、发件邮箱和草稿冲突。
+    const block = await deliverAfterDraftSaves(
+      () => deliveryBlock(seq, payload.mailboxId, sendAt),
+      () => savePromiseRef.current,
+      () => submitDelivery(payload, sendAt)
+    )
+    if (seq === prepareSeqRef.current && deliveryAccessRef.current.open) reportDeliveryBlock(block)
+  }
+
+  function submitDelivery(payload: SendPayload, sendAt?: string) {
+    sendStartedRef.current = true
+    setPreviousRecipients(undefined)
+    const token = sendClientTokenRef.current
+    const current = { ...payload, clientToken: token }
+    if (sendAt) {
+      scheduleSend.mutate(
+        scheduledRecipientPayloads(
+          current,
+          sendSeparately,
+          scheduleTokenRef.current,
+          draftIdRef.current,
+          sendAt
+        )
+      )
+    } else {
+      send.mutate(
+        composeSendSubmission(
+          separateRecipientPayloads(current, sendSeparately, token, sentRecipientsRef.current),
+          sendSeparately
+        )
+      )
+    }
+  }
+
+  const changeSenderMailbox = React.useCallback(
+    (nextId: string) => {
+      if (!nextId || nextId === selectedMailboxId || preparingRef.current || senderLocked) return
+      // 即使首次创建还没有返回 ID，也必须隔离旧请求及其补存和版本号。
+      composeSessionRef.current += 1
+      prepareSeqRef.current += 1
+      savePromiseRef.current = null
+      pendingSaveRef.current = false
       draftIdRef.current = ""
-      setDraftId("")
-      draftBaseModSeqRef.current = undefined
-      draftConflictRef.current = false
+      draftRevisionRef.current = new DraftRevision()
+      draftRecreateTriedRef.current = false
+      draftClientTokenRef.current = newDraftClientToken()
+      scheduleTokenRef.current = newDraftClientToken()
+      lastSavedPayloadRef.current = null
       latestDraftRef.current = null
-    }
-  }
-  async function submit(e: React.FormEvent<HTMLFormElement>) {
-    e.preventDefault()
-    if (!selectedMailbox) {
-      toast({ title: uiText("请选择发件邮箱") })
+      lastSavedFilesRef.current = files.length ? undefined : files
+      setDraftId("")
+      setLastSavedAt(null)
+      setDraftStatus("idle")
+      setSelectedMailboxId(nextId)
+    },
+    [files, selectedMailboxId, senderLocked]
+  )
+  // 地址联想与分别发送选项不依赖主题、正文或自动保存状态。
+  const recipientTotal = to.length + cc.length + bcc.length
+  const addressReview = React.useMemo(() => {
+    if (recipientTotal < 2) return null
+    const fields = draftRecipients.fields
+    const valid = fields.to.length + fields.cc.length + fields.bcc.length
+    const distinct = uniqueRecipients(fields).length
+    return (
+      <RecipientReview
+        to={toValue}
+        cc={ccValue}
+        bcc={bccValue}
+        count={distinct}
+        invalid={recipientTotal - valid}
+        duplicates={valid - distinct}
+        onLocate={locateRecipient}
+        onMove={(item, target) => {
+          if (preparingRef.current || sendStartedRef.current) return
+          const moved = moveReviewedRecipient({ to: toValue, cc: ccValue, bcc: bccValue }, item, target)
+          if (!moved) {
+            toast({ title: uiText("移动失败，请重新核对收件人") })
+            return
+          }
+          rememberRecipients()
+          // 先提交新值，再按新偏移选中目标，避免浏览器把选区截到旧输入末尾。
+          flushSync(() => {
+            setToValue(moved.fields.to)
+            setCcValue(moved.fields.cc)
+            setBccValue(moved.fields.bcc)
+          })
+          locateRecipient(moved.range)
+        }}
+      />
+    )
+  }, [recipientTotal, draftRecipients, toValue, ccValue, bccValue, locateRecipient, rememberRecipients])
+
+  const addressFields = React.useMemo(
+    () => (
+      <>
+        <ComposeField
+          label={uiText("收件人")}
+          action={
+            <div className="flex shrink-0 flex-wrap items-center justify-start gap-1 text-sm sm:justify-end sm:gap-2">
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                aria-pressed={showCc}
+                className={cn(
+                  "h-8 px-2 font-normal",
+                  showCc &&
+                    "bg-brand-soft text-brand ring-1 ring-inset ring-brand/30 hover:text-brand"
+                )}
+                onClick={() => {
+                  const next = !showCc
+                  recipientFieldToFocusRef.current = next ? "cc" : null
+                  setShowCc(next)
+                }}
+              >
+                {ccCount ? uiText("抄送 ({0})", [ccCount]) : uiText("抄送")}
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                aria-pressed={showBcc}
+                className={cn(
+                  "h-8 px-2 font-normal",
+                  showBcc &&
+                    "bg-brand-soft text-brand ring-1 ring-inset ring-brand/30 hover:text-brand"
+                )}
+                onClick={() => {
+                  const next = !showBcc
+                  recipientFieldToFocusRef.current = next ? "bcc" : null
+                  setShowBcc(next)
+                }}
+              >
+                {bccCount ? uiText("密送 ({0})", [bccCount]) : uiText("密送")}
+              </Button>
+              <span className="mx-0.5 h-4 w-px bg-border" aria-hidden="true" />
+              <div className="flex items-center gap-2 px-1 py-1">
+                <Checkbox
+                  id="compose-send-separately"
+                  checked={sendSeparately}
+                  onCheckedChange={(value) => setSendSeparately(value === true)}
+                />
+                <Label
+                  htmlFor="compose-send-separately"
+                  className="cursor-pointer text-sm font-normal"
+                >
+                  {uiText("分别发送")}
+                </Label>
+              </div>
+            </div>
+          }
+        >
+          <MemoRecipientInput
+            name="to"
+            placeholder={uiText("邮箱地址，多个用逗号分隔")}
+            ariaLabel={uiText("收件人")}
+            value={toValue}
+            onChange={setToValue}
+            onEdited={editRecipients}
+            contacts={contactList}
+          />
+        </ComposeField>
+        {showCc && (
+          <ComposeField label={uiText("抄送")}>
+            <MemoRecipientInput
+              name="cc"
+              ariaLabel={uiText("抄送")}
+              placeholder="cc@example.com"
+              value={ccValue}
+              onChange={setCcValue}
+              onEdited={editRecipients}
+              contacts={contactList}
+            />
+          </ComposeField>
+        )}
+        {showBcc && (
+          <ComposeField label={uiText("密送")}>
+            <MemoRecipientInput
+              name="bcc"
+              ariaLabel={uiText("密送")}
+              placeholder="bcc@example.com"
+              value={bccValue}
+              onChange={setBccValue}
+              onEdited={editRecipients}
+              contacts={contactList}
+            />
+          </ComposeField>
+        )}
+      </>
+    ),
+    [
+      bccCount,
+      bccValue,
+      ccCount,
+      ccValue,
+      contactList,
+      editRecipients,
+      sendSeparately,
+      showBcc,
+      showCc,
+      toValue,
+    ]
+  )
+
+  function handleComposeShortcut(event: React.KeyboardEvent<HTMLFormElement>) {
+    const target = event.target
+    if (
+      event.defaultPrevented ||
+      !(event.ctrlKey || event.metaKey) ||
+      event.altKey ||
+      event.shiftKey ||
+      !(target instanceof HTMLElement) ||
+      !event.currentTarget.contains(target)
+    )
+      return
+    if (event.key.toLowerCase() === "s") {
+      if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return
+      event.preventDefault()
+      event.stopPropagation()
+      if (!event.repeat) saveDraftNow()
       return
     }
-    await prepareSend()
-  }
-  async function scheduleAt(sendAt: string) {
-    if (!canSchedule) return
-    if (!selectedMailbox) {
-      toast({ title: uiText("请选择发件邮箱") })
-      return
-    }
-    if (!hasAnyRecipient()) {
-      toast({ title: uiText("请至少填写一个收件人") })
-      return
-    }
-    if (!recipientsValid()) return
-    if (preparingRef.current || sendStartedRef.current) return
-    if (!attachmentsWithinLimit()) return
-    const seq = ++prepareSeqRef.current
-    preparingRef.current = true
-    try {
-      await scheduleAtPrepared(sendAt, seq)
-    } catch (error) {
-      if (seq === prepareSeqRef.current) {
-        preparingRef.current = false
-        toast({ title: uiText("定时发送失败"), description: errorMessage(error) })
-        void flushDraft()
-      }
+    // ProseMirror 会把 Mod+Enter 解释为硬换行。只在正文里提前接管，
+    // 收件框的 Enter 仍要先让联系人联想处理，Shift+Enter 保持换行。
+    if (event.key === "Enter" && target.closest('.ProseMirror[contenteditable="true"]')) {
+      event.stopPropagation()
+      if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return
+      event.preventDefault()
+      if (!event.repeat) prepareSend()
     }
   }
 
-  async function scheduleAtPrepared(sendAt: string, seq: number) {
-    if (!selectedMailbox) return
-    const attachments = await Promise.all(files.map(fileToAttachment))
-    if (seq !== prepareSeqRef.current) return
-    // 收件人、主题、正文与幂等键统一取自 composePayload，避免与草稿保存路径漂移。
-    const payload: SendPayload = { ...composePayload, mailboxId: selectedMailbox.id, attachments }
-    // 分别发送 + 定时：每个收件人排一条，整批共享 batchId；draftId 只挂第一
-    // 条（第一条发送后会移走草稿），其余排期靠 batchId 与草稿关联。
-    const payloads = scheduledRecipientPayloads(
-      payload,
-      sendSeparately,
-      draftClientTokenRef.current,
-      draftIdRef.current || undefined,
-      sendAt
+  function handleHeaderKeyDown(event: React.KeyboardEvent<HTMLFormElement>) {
+    // 先让联系人联想消费 Enter。Portal 里的插入表单有自己的提交行为。
+    if (
+      event.defaultPrevented ||
+      event.key !== "Enter" ||
+      event.nativeEvent.isComposing ||
+      event.nativeEvent.keyCode === 229
     )
-    confirmOrRun({
-      title: payloads.length > 1 ? "确认分别定时发送？" : "确认定时发送？",
-      confirmText: payloads.length > 1 ? "继续分别定时发送" : "继续定时发送",
-      defaultDescription: uiMessage("发送时间：{0}", [{ date: sendAt }]),
-      warnings: buildSendWarnings(attachments.length),
-      onConfirm: () => {
-        if (sendStartedRef.current || seq !== prepareSeqRef.current) return
-        sendStartedRef.current = true
-        setSendIntent(null)
-        scheduleSend.mutate(payloads)
-      },
-    })
+      return
+    if (
+      (event.ctrlKey || event.metaKey) &&
+      !event.altKey &&
+      !event.shiftKey &&
+      event.target instanceof HTMLElement &&
+      event.currentTarget.contains(event.target)
+    ) {
+      event.preventDefault()
+      if (!event.repeat) prepareSend()
+      return
+    }
+    const input = event.target
+    if (
+      !(input instanceof HTMLInputElement) ||
+      input.form !== event.currentTarget ||
+      input.type === "file"
+    )
+      return
+    event.preventDefault()
+    if (event.repeat || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return
+    const fields = Array.from(
+      event.currentTarget.querySelectorAll<HTMLElement>(
+        'input[name], .ProseMirror[contenteditable="true"]'
+      )
+    )
+    fields[fields.indexOf(input) + 1]?.focus()
+  }
+
+  function handleHeaderPaste(event: React.ClipboardEvent<HTMLFormElement>) {
+    const input = event.target
+    if (!(input instanceof HTMLInputElement) || input.form !== event.currentTarget) return
+    if (event.defaultPrevented) return
+    const update =
+      input.name === "to"
+        ? setToValue
+        : input.name === "cc"
+          ? setCcValue
+          : input.name === "bcc"
+            ? setBccValue
+            : null
+    if (!update && input.name !== "subject") return
+    const text = event.clipboardData.getData("text/plain")
+    const start = input.selectionStart ?? input.value.length
+    const end = input.selectionEnd ?? input.value.length
+    if (!update) {
+      const subject = singleLineSubject(text)
+      if (subject === text) return
+      event.preventDefault()
+      input.setRangeText(subject, start, end, "end")
+      markEdited()
+      setSubjectValue(input.value)
+      return
+    }
+    if (!/[\r\n\t]/.test(text)) return
+    event.preventDefault()
+    const addresses = normalizeRecipientPaste(text, input.value.slice(0, start), input.value.slice(end))
+    if (!addresses) return
+    input.setRangeText(addresses, start, end, "end")
+    editRecipients()
+    update(input.value)
+  }
+
+  function submit(e: React.FormEvent<HTMLFormElement>) {
+    e.preventDefault()
+    // 插入链接、图片和日程的表单通过 Portal 渲染，提交仍会沿 React 树冒泡。
+    if (e.target !== e.currentTarget) return
+    void prepareSend()
   }
   return (
     <Dialog
@@ -1110,31 +1792,98 @@ export function ComposeDialog({
       }}
     >
       <DialogContent
-        className="flex h-dvh max-h-dvh w-screen max-w-none overflow-hidden p-0 sm:h-auto sm:max-h-[92dvh] sm:w-[min(96vw,64rem)]"
+        className="flex h-dvh max-h-dvh w-screen max-w-none overflow-hidden rounded-none border-0 bg-background p-0 sm:h-auto sm:max-h-[92dvh] sm:w-[min(96vw,64rem)] sm:rounded-lg sm:border"
         aria-describedby={undefined}
+        onOpenAutoFocus={(event) => {
+          if (!draft?.focusSubject) return
+          const input = formRef.current?.elements.namedItem("subject")
+          if (input instanceof HTMLInputElement) {
+            event.preventDefault()
+            input.focus()
+          }
+        }}
         onInteractOutside={(event) => event.preventDefault()}
         onPointerDownOutside={(event) => event.preventDefault()}
       >
         <form
+          ref={formRef}
           key={draft?.key || "new"}
-          className="flex min-h-0 min-w-0 flex-1 flex-col sm:max-h-[90dvh]"
+          className="relative flex min-h-0 min-w-0 flex-1 flex-col sm:max-h-[90dvh]"
           onSubmit={submit}
+          onKeyDownCapture={handleComposeShortcut}
+          onKeyDown={handleHeaderKeyDown}
+          onPaste={handleHeaderPaste}
+          onDragEnter={(event) => {
+            if (
+              !event.dataTransfer.types.includes("Files") ||
+              preparingRef.current ||
+              sendStartedRef.current ||
+              !event.currentTarget.contains(event.target as Node)
+            )
+              return
+            event.preventDefault()
+            fileDragDepthRef.current += 1
+            setFileDragActive(true)
+          }}
+          onDragOver={(event) => {
+            if (!event.dataTransfer.types.includes("Files") || preparingRef.current || sendStartedRef.current) return
+            event.preventDefault()
+            event.dataTransfer.dropEffect = "copy"
+          }}
+          onDragLeave={(event) => {
+            if (!event.dataTransfer.types.includes("Files")) return
+            event.preventDefault()
+            fileDragDepthRef.current = Math.max(0, fileDragDepthRef.current - 1)
+            if (fileDragDepthRef.current === 0) setFileDragActive(false)
+          }}
+          onDropCapture={(event) => {
+            // 在正文编辑器解析拖入的 HTML 前接管文件，防止同时插入正文和附件。
+            if (!event.dataTransfer.types.includes("Files")) return
+            event.preventDefault()
+            event.stopPropagation()
+            fileDragDepthRef.current = 0
+            setFileDragActive(false)
+            if (
+              preparingRef.current ||
+              sendStartedRef.current ||
+              !event.currentTarget.contains(event.target as Node)
+            )
+              return
+            addFiles(Array.from(event.dataTransfer.files))
+          }}
         >
-          <DialogHeader className="shrink-0 border-b border-border/70 pr-12 pl-4 py-3 text-left sm:pr-14 sm:pl-6 sm:py-4">
+          {fileDragActive && (
+            <div className="pointer-events-none absolute inset-2 z-50 flex items-center justify-center rounded-lg border-2 border-dashed border-brand bg-background/90 text-sm font-medium text-foreground">
+              {uiText("拖放附件到此处")}
+            </div>
+          )}
+          <DialogHeader className="shrink-0 border-b border-border/80 bg-muted/35 py-3 pr-12 pl-4 text-left sm:py-4 sm:pr-14 sm:pl-6">
             <DialogTitle className="flex min-w-0 flex-col gap-1 pr-0 sm:flex-row sm:items-center sm:justify-between sm:gap-4 sm:pr-0">
-              <span>{draftId ? uiText("编辑草稿") : uiText("写信")}</span>
+              <span className="flex shrink-0 items-center gap-2.5">
+                <span aria-hidden="true" className="grid size-7 place-items-center rounded-md border border-brand/20 bg-brand-soft text-brand">
+                  <PenLine className="size-3.5" />
+                </span>
+                {draftId ? uiText("编辑草稿") : uiText("写信")}
+              </span>
               <span
+                role="status"
                 className={cn(
-                  "text-xs font-normal",
-                  draftStatus === "error" || draftStatus === "conflict"
+                  "min-w-0 text-xs leading-5 font-normal",
+                  draftStatus === "error" || draftStatus === "conflict" || draftStatus === "protected"
                     ? "text-destructive"
                     : "text-muted-foreground"
                 )}
               >
-                {draftStatus === "saving" ? (
+                {draftStatus === "protected" ? (
+                  uiText(draftRevisionRef.current.linkedSchedule
+                    ? "原草稿已关联定时发送，已暂停自动保存，请另存草稿"
+                    : draftRevisionRef.current.scheduleProtected
+                      ? "定时发送结果未确认，已暂停自动保存"
+                      : "草稿内容未确认，已暂停自动保存，请另存草稿")
+                ) : draftStatus === "saving" ? (
                   uiText("正在保存草稿...")
                 ) : draftStatus === "saved" && lastSavedAt ? (
-                  draftDroppedRecipients ? (
+                  draftRecipients.invalid !== undefined ? (
                     uiText("草稿已保存，格式不完整的收件人未保存")
                   ) : (
                     uiText("草稿已保存 {0}", [
@@ -1165,176 +1914,140 @@ export function ComposeDialog({
               </span>
             </DialogTitle>
           </DialogHeader>
-          <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto">
-            <ComposeField label={uiText("发件邮箱")}>
-              {composeMailboxes.length > 1 && !senderLocked ? (
-                <Select value={selectedMailboxId} onValueChange={changeSenderMailbox}>
-                  <SelectTrigger
-                    className="h-9 min-w-0 flex-none rounded-md border border-border/50 bg-muted/70 px-2 shadow-none focus-visible:ring-1 focus-visible:ring-brand/20 sm:flex-1"
-                    aria-label={uiText("发件邮箱")}
-                  >
-                    <SelectValue placeholder={uiText("选择发件邮箱")} />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {composeMailboxes.map((item) => (
-                      <SelectItem key={item.id} value={item.id}>
-                        {item.address}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              ) : (
-                <Input
-                  value={selectedMailbox?.address || uiText("未选择")}
-                  readOnly
-                  className="h-9 min-w-0 flex-none rounded-md border border-border/50 bg-muted/70 px-2 shadow-none focus-visible:ring-1 focus-visible:ring-brand/20 sm:flex-1"
-                />
-              )}
-            </ComposeField>
-            <ComposeField
-              label={uiText("收件人")}
-              action={
-                <div className="flex shrink-0 flex-wrap items-center justify-start gap-1 text-sm sm:justify-end sm:gap-2">
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="sm"
-                    aria-pressed={showCc}
-                    className={cn(
-                      "h-8 px-2 font-normal",
-                      showCc &&
-                        "bg-brand-soft text-brand ring-1 ring-inset ring-brand/30 hover:text-brand"
-                    )}
-                    onClick={() => setShowCc((value) => !value)}
-                  >
-                    {uiText("抄送")}
-                  </Button>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="sm"
-                    aria-pressed={showBcc}
-                    className={cn(
-                      "h-8 px-2 font-normal",
-                      showBcc &&
-                        "bg-brand-soft text-brand ring-1 ring-inset ring-brand/30 hover:text-brand"
-                    )}
-                    onClick={() => setShowBcc((value) => !value)}
-                  >
-                    {uiText("密送")}
-                  </Button>
-                  <span className="mx-0.5 h-4 w-px bg-border" aria-hidden="true" />
-                  <div className="flex items-center gap-2 px-1 py-1">
-                    <Checkbox
-                      id="compose-send-separately"
-                      checked={sendSeparately}
-                      onCheckedChange={(value) => setSendSeparately(value === true)}
-                    />
-                    <Label
-                      htmlFor="compose-send-separately"
-                      className="cursor-pointer text-sm font-normal"
-                    >
-                      {uiText("分别发送")}
-                    </Label>
-                  </div>
-                </div>
-              }
-            >
-              <RecipientInput
-                name="to"
-                placeholder={uiText("邮箱地址，多个用逗号分隔")}
-                ariaLabel={uiText("收件人")}
-                value={toValue}
-                onChange={setToValue}
-                onEdited={() => {
-                  userEditedRef.current = true
-                }}
-                contacts={contactList}
-              />
-            </ComposeField>
-            {showCc && (
-              <ComposeField label={uiText("抄送")}>
-                <RecipientInput
-                  name="cc"
-                  placeholder="cc@example.com"
-                  value={ccValue}
-                  onChange={setCcValue}
-                  onEdited={() => {
-                    userEditedRef.current = true
-                  }}
-                  contacts={contactList}
-                />
-              </ComposeField>
+          <div inert={preparing} className="flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto">
+            <SenderField
+              composeMailboxes={composeMailboxes}
+              selectedMailbox={selectedMailbox}
+              senderLocked={senderLocked}
+              changeSenderMailbox={changeSenderMailbox}
+            />
+            {addressFields}
+            {previousRecipients && (
+              <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border/70 px-4 py-1 text-xs sm:px-6">
+                <span role="status" className="text-muted-foreground">
+                  {uiText("已调整收件人")}
+                </span>
+                <Button type="button" variant="link" size="sm" onClick={undoRecipientChange}>
+                  <Undo2 />
+                  {uiText("撤销收件人调整")}
+                </Button>
+              </div>
             )}
-            {showBcc && (
-              <ComposeField label={uiText("密送")}>
-                <RecipientInput
-                  name="bcc"
-                  placeholder="bcc@example.com"
-                  value={bccValue}
-                  onChange={setBccValue}
-                  onEdited={() => {
-                    userEditedRef.current = true
-                  }}
-                  contacts={contactList}
-                />
-              </ComposeField>
+            {addressReview}
+            {(bccWarning || deduplicated || groupBcc) && (
+              <div
+                className={cn(
+                  "flex shrink-0 flex-wrap items-center gap-x-3 border-b border-border/70 px-4 py-1.5 text-xs sm:px-6",
+                  bccWarning ? "bg-amber-500/10" : "bg-muted/40"
+                )}
+              >
+                <span role="status" className="min-w-0 flex-1 basis-56">
+                  {bccWarning ||
+                    (deduplicated
+                      ? uiText("收件人和抄送中有 {0} 项重复，去重时优先保留收件人栏中的地址。", [
+                          deduplicated.removed,
+                        ])
+                      : uiText("所有收件人都能看到收件人和抄送栏中的 {0} 个地址。", [
+                          groupBcc?.visibleCount,
+                        ]))}
+                </span>
+                {(bccWarning || deduplicated) && (
+                  <Button
+                    type="button"
+                    variant="link"
+                    size="sm"
+                    className="h-7 px-0 text-xs"
+                    onClick={bccWarning ? keepOnlyBcc : removeDuplicateRecipients}
+                  >
+                    {uiText(bccWarning ? "重复地址仅保留密送" : "移除重复地址")}
+                  </Button>
+                )}
+                {groupBcc && (
+                  <Button
+                    type="button"
+                    variant="link"
+                    size="sm"
+                    className="h-7 px-0 text-xs"
+                    onClick={moveGroupToBcc}
+                  >
+                    {uiText("全部移至密送并去重")}
+                  </Button>
+                )}
+              </div>
             )}
             <ComposeField label={uiText("主题")}>
               <Input
                 name="subject"
+                aria-label={uiText("主题")}
                 placeholder={uiText("输入主题")}
                 value={subjectValue}
                 onChange={(event) => {
-                  userEditedRef.current = true
-                  // 主题是单行头字段：粘贴进来的换行统一替换为空格。
-                  setSubjectValue(event.target.value.replace(/[\r\n]+/g, " "))
+                  markEdited()
+                  setSubjectValue(singleLineSubject(event.target.value))
                 }}
                 className="h-9 min-w-0 flex-none rounded-md border border-border/50 bg-muted/70 px-2 shadow-none focus-visible:ring-1 focus-visible:ring-brand/20 sm:flex-1"
               />
             </ComposeField>
-            <MailBodyComposer
-              defaultValue={composerText}
-              defaultHtml={draft?.html !== undefined ? draftSplit.html : undefined}
-              quotedHtml={quotedHtml}
-              quotedText={quotedText}
-              onRemoveQuote={() => {
-                userEditedRef.current = true
-                setQuotedHtml("")
-                setQuotedText("")
-              }}
-              files={files}
-              missingAttachments={missingAttachments}
-              attachmentsDetailUnavailable={attachmentsDetailUnavailable}
-              signatureText={signatureText}
-              maxAttachmentText={maxAttachmentText}
-              onChange={setBody}
-              onUserEdit={() => {
-                userEditedRef.current = true
-              }}
-              onPickFiles={addFiles}
-              onRemoveFile={(index) => {
-                setAttachmentsTouched(true)
-                setFiles((current) => current.filter((_, itemIndex) => itemIndex !== index))
-              }}
-            />
+            <React.Suspense
+              fallback={
+                <div className="min-h-[330px] flex-auto shrink-0 bg-background sm:min-h-[420px]" />
+              }
+            >
+              <MailBodyComposer
+                defaultValue={composerText}
+                initialDraftBody={draft?.html !== undefined ? draftBody : undefined}
+                quotedHtml={quotedHtml}
+                quotedText={quotedText}
+                onRemoveQuote={removeQuote}
+                files={files}
+                missingAttachments={missingAttachments}
+                attachmentsDetailUnavailable={attachmentsDetailUnavailable}
+                signatureText={signatureText}
+                maxAttachmentText={maxAttachmentText}
+                onChange={setBody}
+                onUserEdit={markEdited}
+                onPickFiles={addFiles}
+                onRemoveFile={removeFile}
+              />
+            </React.Suspense>
           </div>
-          <DialogFooter className="flex shrink-0 flex-row flex-wrap justify-end gap-2 border-t border-border/70 bg-muted/20 px-4 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] sm:space-x-0 sm:px-6 sm:pt-4 sm:pb-4">
+          <DialogFooter className="flex shrink-0 flex-row flex-wrap items-center justify-end gap-2 border-t border-border/80 bg-muted/35 px-4 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] sm:space-x-0 sm:px-6 sm:pt-4 sm:pb-4">
+            {canManageDrafts && (
+              <Button
+                type="button"
+                variant="ghost"
+                className="mr-auto min-h-10 px-2"
+                aria-keyshortcuts="Control+S Meta+S"
+                title={uiText("保存草稿 (Ctrl/⌘ + S)")}
+                disabled={
+                  preparing || !selectedMailbox || draftStatus === "saving" || draftStatus === "conflict"
+                }
+                onClick={saveDraftNow}
+              >
+                {uiText(
+                  draftStatus === "protected" ? "另存草稿" : draftStatus === "error" ? "重试保存" : "存草稿"
+                )}
+              </Button>
+            )}
             <Button
               type="button"
               variant="outline"
               className="min-h-10 px-3"
+              disabled={send.isPending || scheduleSend.isPending}
               onClick={requestClose}
             >
               {uiText("取消")}
             </Button>
-            {canSchedule && (
+            {canSend && canSchedule && (
               <Button
                 type="button"
                 variant="outline"
                 className="min-h-10 px-3"
-                disabled={send.isPending || scheduleSend.isPending || !selectedMailbox}
-                onClick={() => setScheduleDialogOpen(true)}
+                disabled={preparing || !selectedMailbox}
+                onClick={() => {
+                  // 定时弹窗会锁住焦点，先让用户就地修正地址。
+                  if (recipientsValid()) setScheduleDialogOpen(true)
+                }}
               >
                 <Calendar className="h-4 w-4" />
                 {uiText("定时")}
@@ -1342,8 +2055,11 @@ export function ComposeDialog({
             )}
             {canSend && (
               <Button
+                type="submit"
                 className="min-h-10 px-4"
-                disabled={send.isPending || scheduleSend.isPending || !selectedMailbox}
+                disabled={preparing || !selectedMailbox}
+                aria-keyshortcuts="Control+Enter Meta+Enter"
+                title={uiText("发送 (Ctrl/⌘ + Enter)")}
               >
                 <Send className="h-4 w-4" />
                 {send.isPending ? uiText("发送中...") : uiText("发送")}
@@ -1351,13 +2067,21 @@ export function ComposeDialog({
             )}
           </DialogFooter>
         </form>
-        <ScheduleSendDialog
+        <MemoScheduleSendDialog
           open={scheduleDialogOpen}
-          pending={scheduleSend.isPending}
-          onOpenChange={setScheduleDialogOpen}
-          onConfirm={scheduleAt}
+          pending={preparing}
+          onOpenChange={(next) => {
+            if (sendStartedRef.current) return
+            if (!next && preparingRef.current) {
+              prepareSeqRef.current += 1
+              setPreparingSend(false)
+              setSendIntent(null)
+            }
+            setScheduleDialogOpen(next)
+          }}
+          onConfirm={prepareSend}
         />
-        <ConfirmDialog
+        <MemoConfirmDialog
           open={!!sendIntent}
           title={sendIntent?.title || ""}
           description={sendIntent?.description}
@@ -1366,1186 +2090,13 @@ export function ComposeDialog({
           onOpenChange={(nextOpen) => {
             if (!nextOpen) {
               setSendIntent(null)
-              if (!sendStartedRef.current) preparingRef.current = false
+              if (!sendStartedRef.current) setPreparingSend(false)
             }
           }}
           onConfirm={() => sendIntent?.onConfirm()}
         />
       </DialogContent>
     </Dialog>
-  )
-}
-
-const ScheduleCardNode = Node.create({
-  name: "scheduleCard",
-  group: "block",
-  atom: true,
-  selectable: true,
-  draggable: false,
-  addAttributes() {
-    return {
-      title: { default: "" },
-      time: { default: "" },
-      duration: { default: "" },
-      reminder: { default: "" },
-      repeat: { default: "" },
-      location: { default: "" },
-      description: { default: "" },
-    }
-  },
-  parseHTML() {
-    return [{ tag: "div[data-schedule-card]" }]
-  },
-  renderHTML({ HTMLAttributes }) {
-    const { title, time, duration, reminder, repeat, location, description } = HTMLAttributes
-    const rows = [
-      [uiText("时间"), time],
-      [uiText("持续"), duration],
-      [uiText("提醒"), reminder],
-      [uiText("重复"), repeat],
-      location ? [uiText("位置"), location] : undefined,
-      description ? [uiText("描述"), description] : undefined,
-    ].filter(Boolean) as string[][]
-    return [
-      "div",
-      {
-        "data-schedule-card": "true",
-        style:
-          "border:1px solid #d4d4d8;border-radius:8px;padding:14px 16px;margin:16px 0;background:#fafafa;",
-      },
-      [
-        "div",
-        { style: "font-weight:600;font-size:16px;margin-bottom:10px;" },
-        title || uiText("日程"),
-      ],
-      ...rows.map(([label, value]) => [
-        "div",
-        { style: "margin:6px 0;" },
-        ["span", { style: "color:#71717a;" }, `${label}：`],
-        value,
-      ]),
-    ]
-  },
-})
-
-function scheduleToNodeAttributes(schedule: ScheduleDraft, language: Language) {
-  return {
-    title: schedule.title,
-    time: scheduleTimeLabel(schedule, language),
-    duration: schedule.allDay
-      ? uiText("全天", undefined, language)
-      : uiText(durationLabel(schedule.durationMinutes), undefined, language),
-    reminder: uiText(reminderLabel(schedule.reminderMinutes), undefined, language),
-    repeat: uiText(repeatLabel(schedule.repeat), undefined, language),
-    location: schedule.location,
-    description: schedule.description,
-  }
-}
-
-function MailBodyComposer({
-  defaultValue,
-  defaultHtml,
-  quotedHtml,
-  quotedText,
-  onRemoveQuote,
-  files,
-  missingAttachments,
-  attachmentsDetailUnavailable,
-  signatureText,
-  maxAttachmentText,
-  onChange,
-  onUserEdit,
-  onPickFiles,
-  onRemoveFile,
-}: {
-  defaultValue: string
-  defaultHtml?: string
-  quotedHtml?: string
-  quotedText?: string
-  onRemoveQuote?: () => void
-  files: File[]
-  missingAttachments: string[]
-  attachmentsDetailUnavailable?: boolean
-  signatureText: string
-  maxAttachmentText: string
-  onChange: (value: ComposerValue) => void
-  onUserEdit?: () => void
-  onPickFiles: (files: File[]) => void
-  onRemoveFile: (index: number) => void
-}) {
-  const [composerLanguage] = useUiLanguage()
-
-  const fileInputRef = React.useRef<HTMLInputElement>(null)
-  const dirtyRef = React.useRef(false)
-  const lastDefaultRef = React.useRef(`${defaultValue}\n${defaultHtml || ""}`)
-  // 格式面板按需展开：默认收起，让写作面先于工具存在。
-  const [formatOpen, setFormatOpen] = React.useState(false)
-  const [scheduleOpen, setScheduleOpen] = React.useState(false)
-  const [emojiOpen, setEmojiOpen] = React.useState(false)
-  const [insertDialog, setInsertDialog] = React.useState<InsertDialogState | null>(null)
-  const [previewOpen, setPreviewOpen] = React.useState(false)
-  const [empty, setEmpty] = React.useState(!defaultValue.trim())
-  const [selectionVersion, setSelectionVersion] = React.useState(0)
-  const toolbarStateRef = React.useRef("")
-
-  const editor = useEditor({
-    extensions: [
-      StarterKit.configure({ link: false }),
-      TextStyle,
-      Color,
-      BackgroundColor,
-      FontFamily,
-      FontSize,
-      LinkExtension.configure({
-        openOnClick: false,
-        enableClickSelection: true,
-        HTMLAttributes: { target: "_blank", rel: "noopener noreferrer" },
-      }),
-      ImageExtension.configure({
-        allowBase64: true,
-        HTMLAttributes: { style: "max-width:100%;height:auto;border-radius:8px;margin:12px 0;" },
-      }),
-      TextAlign.configure({ types: ["heading", "paragraph", "bulletList", "orderedList"] }),
-      Placeholder.configure({ placeholder: () => uiText("输入正文") }),
-      ScheduleCardNode,
-    ],
-    content: composerInitialHtml(defaultValue, defaultHtml),
-    editorProps: {
-      attributes: {
-        class:
-          "mail-html min-h-[240px] min-w-0 flex-1 overflow-y-auto px-4 py-4 text-base leading-7 outline-none sm:min-h-[280px] sm:px-6 sm:py-5",
-        "aria-label": uiText("正文"),
-      },
-      handlePaste(view, event) {
-        const clipboard = event.clipboardData
-        if (!clipboard) return false
-        const html = clipboard.getData("text/html")
-        const text = clipboard.getData("text/plain")
-        if (!html && !text) return false
-        event.preventDefault()
-        const content = html ? sanitizeComposerHtml(html) : plainTextToHtml(text)
-        // 用惰性 DOMParser 文档代替游离 div：后者在 Chrome 中会立即加载 img。
-        // 同时去掉远程图片，避免编辑器在应用同源页面里请求追踪像素。
-        const container = new DOMParser().parseFromString(
-          content || plainTextToHtml(text),
-          "text/html"
-        ).body
-        container.querySelectorAll("img").forEach((img) => {
-          const src = (img.getAttribute("src") || "").trim().toLowerCase()
-          if (!src.startsWith("data:") && !src.startsWith("cid:") && !src.startsWith("blob:"))
-            img.remove()
-        })
-        container.querySelectorAll("[srcset]").forEach((el) => el.removeAttribute("srcset"))
-        const slice = ProseMirrorDOMParser.fromSchema(view.state.schema).parseSlice(container)
-        view.dispatch(view.state.tr.replaceSelection(slice).scrollIntoView())
-        return true
-      },
-    },
-    onCreate({ editor }) {
-      const next = composerValueFromEditor(editor)
-      onChange(next)
-      setEmpty(!next.text.trim() && !htmlContainsMeaningfulContent(next.html))
-    },
-    onUpdate({ editor }) {
-      dirtyRef.current = true
-      onUserEdit?.()
-      const next = composerValueFromEditor(editor)
-      onChange(next)
-      setEmpty(!next.text.trim() && !htmlContainsMeaningfulContent(next.html))
-    },
-    onTransaction({ editor: current }) {
-      const style = current.getAttributes("textStyle") as {
-        fontFamily?: string
-        fontSize?: string
-        color?: string
-        backgroundColor?: string
-      }
-      const state = [
-        current.isActive("bold"),
-        current.isActive("italic"),
-        current.isActive("underline"),
-        current.isActive("strike"),
-        current.isActive("bulletList"),
-        current.isActive("orderedList"),
-        current.isActive({ textAlign: "left" }),
-        current.isActive({ textAlign: "center" }),
-        current.isActive({ textAlign: "right" }),
-        current.isActive("blockquote"),
-        current.isActive("codeBlock"),
-        style.fontFamily || "",
-        style.fontSize || "",
-        style.color || "",
-        style.backgroundColor || "",
-        current.can().undo(),
-        current.can().redo(),
-        current.can().liftListItem("listItem"),
-        current.can().sinkListItem("listItem"),
-      ].join("|")
-      if (state === toolbarStateRef.current) return
-      toolbarStateRef.current = state
-      setSelectionVersion((value) => value + 1)
-    },
-  })
-
-  React.useEffect(() => {
-    if (!editor || editor.isDestroyed) return
-    editor.setOptions({
-      editorProps: {
-        ...editor.options.editorProps,
-        attributes: {
-          ...(editor.options.editorProps.attributes as Record<string, string>),
-          "aria-label": uiText("正文"),
-        },
-      },
-    })
-    editor.view.dispatch(editor.state.tr.setMeta("language", composerLanguage))
-  }, [editor, composerLanguage])
-
-  React.useEffect(() => {
-    if (!editor) return
-    const defaultKey = `${defaultValue}\n${defaultHtml || ""}`
-    if (defaultKey === lastDefaultRef.current) return
-    lastDefaultRef.current = defaultKey
-    if (!dirtyRef.current || editor.isEmpty) {
-      const next =
-        defaultHtml !== undefined
-          ? htmlComposerValue(defaultHtml)
-          : plainTextComposerValue(defaultValue)
-      editor.commands.setContent(next.html || "<p></p>", { emitUpdate: false })
-      onChange(next)
-      setEmpty(!next.text.trim() && !htmlContainsMeaningfulContent(next.html))
-    }
-  }, [editor, defaultValue, defaultHtml, onChange])
-
-  const textStyleAttributes = editor?.getAttributes("textStyle") as
-    { fontFamily?: string; fontSize?: string; color?: string; backgroundColor?: string } | undefined
-  const activeFont = normalizeFontName(textStyleAttributes?.fontFamily || "")
-  const activeFontSize = normalizeFontSize(textStyleAttributes?.fontSize || "") || "3"
-  const activeColor = textStyleAttributes?.color || ""
-  const activeHighlight = textStyleAttributes?.backgroundColor || ""
-  void selectionVersion
-
-  function applyFont(font: string) {
-    editor?.chain().focus().setFontFamily(font).run()
-  }
-
-  function applyFontSize(size: string) {
-    const value = composerFontSizeValueByKey[size]
-    if (value) editor?.chain().focus().setFontSize(value).run()
-  }
-
-  function openInsertDialog(kind: InsertDialogState["kind"]) {
-    if (!editor) return
-    if (kind === "link") {
-      const attrs = editor.getAttributes("link") as { href?: string }
-      setInsertDialog({
-        kind,
-        selectedText: editorTextSelection(editor),
-        url: attrs.href || "",
-        editing: Boolean(attrs.href),
-      })
-      return
-    }
-    const imageAttrs = selectedImageAttributes(editor)
-    setInsertDialog({
-      kind,
-      selectedText: "",
-      url: imageAttrs?.src || "",
-      alt: imageAttrs?.alt || "",
-      editing: Boolean(imageAttrs?.src),
-    })
-  }
-
-  function confirmInsert(value: InsertDialogValue) {
-    if (!editor || !insertDialog) return
-    const url = normalizeInsertUrl(value.url, insertDialog.kind)
-    if (!url) return
-    if (insertDialog.kind === "link") {
-      const text = value.text.trim() || insertDialog.selectedText || value.url.trim()
-      if (editor.state.selection.empty && !insertDialog.editing) {
-        editor
-          .chain()
-          .focus()
-          .insertContent(
-            `<a href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(text)}</a>`
-          )
-          .run()
-      } else {
-        if (value.text.trim() && value.text.trim() !== insertDialog.selectedText)
-          editor.chain().focus().insertContent(escapeHtml(text)).run()
-        editor
-          .chain()
-          .focus()
-          .extendMarkRange("link")
-          .setLink({ href: url, target: "_blank", rel: "noopener noreferrer" })
-          .run()
-      }
-      return
-    }
-    if (insertDialog.editing) {
-      editor.chain().focus().updateAttributes("image", { src: url, alt: value.alt.trim() }).run()
-      return
-    }
-    editor.chain().focus().setImage({ src: url, alt: value.alt.trim() }).run()
-  }
-
-  function insertSignature() {
-    if (!editor || !signatureText.trim()) return
-    editor
-      .chain()
-      .focus()
-      .insertContent(`<p><br></p><p>-- <br>${plainTextToHtmlFragment(signatureText)}</p>`)
-      .run()
-  }
-
-  function insertSchedule(schedule: ScheduleDraft) {
-    if (!editor) return
-    const normalized = normalizeSchedule(schedule)
-    editor
-      .chain()
-      .focus()
-      .insertContent({
-        type: "scheduleCard",
-        attrs: scheduleToNodeAttributes(normalized, composerLanguage),
-      })
-      .run()
-    onPickFiles([scheduleToFile(normalized)])
-  }
-
-  function insertEmoji(emoji: string) {
-    editor?.chain().focus().insertContent(emoji).run()
-    setEmojiOpen(false)
-  }
-
-  function handlePickedFiles(event: React.ChangeEvent<HTMLInputElement>) {
-    const nextFiles = Array.from(event.currentTarget.files || [])
-    if (nextFiles.length > 0) onPickFiles(nextFiles)
-    event.currentTarget.value = ""
-  }
-
-  return (
-    <div className="flex min-h-[330px] min-w-0 flex-auto shrink-0 flex-col bg-background sm:min-h-[420px]">
-      <Input
-        ref={fileInputRef}
-        type="file"
-        multiple
-        className="hidden"
-        onChange={handlePickedFiles}
-      />
-      <div className="flex min-h-10 shrink-0 flex-nowrap items-center gap-0.5 overflow-x-auto overflow-y-visible border-b border-border/70 px-4 py-1.5 sm:gap-1 sm:px-6 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
-        <ToolbarButton
-          label={uiText("撤销")}
-          disabled={!editor?.can().undo()}
-          onClick={() => editor?.chain().focus().undo().run()}
-        >
-          <Undo2 className="h-4 w-4" />
-        </ToolbarButton>
-        <ToolbarButton
-          label={uiText("重做")}
-          disabled={!editor?.can().redo()}
-          onClick={() => editor?.chain().focus().redo().run()}
-        >
-          <Redo2 className="h-4 w-4" />
-        </ToolbarButton>
-        <Separator orientation="vertical" className="mx-1 h-6 shrink-0 sm:mx-2" />
-        <DropdownMenu>
-          <DropdownMenuTrigger asChild>
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              className="h-8 shrink-0 gap-1 rounded-lg px-2 font-normal hover:bg-accent hover:shadow-[var(--control-shadow)]"
-              onMouseDown={(event) => event.preventDefault()}
-              title={uiText("插入")}
-              aria-label={uiText("插入")}
-            >
-              <Plus className="h-4 w-4" />
-              <span className="hidden sm:inline">{uiText("插入")}</span>
-              <ChevronDown className="h-3.5 w-3.5" />
-            </Button>
-          </DropdownMenuTrigger>
-          <DropdownMenuContent align="start">
-            <DropdownMenuItem
-              className={composerMenuItemClass}
-              onSelect={() => fileInputRef.current?.click()}
-            >
-              <Paperclip className="h-4 w-4" />
-              {uiText("附件")}
-              <span className="ml-auto pl-3 text-[11px] tabular-nums text-muted-foreground">
-                {maxAttachmentText}
-              </span>
-            </DropdownMenuItem>
-            <DropdownMenuItem
-              className={composerMenuItemClass}
-              onSelect={() => openInsertDialog("link")}
-            >
-              <Link className="h-4 w-4" />
-              {uiText("链接")}
-            </DropdownMenuItem>
-            <DropdownMenuItem
-              className={composerMenuItemClass}
-              onSelect={() => openInsertDialog("image")}
-            >
-              <Image className="h-4 w-4" />
-              {uiText("图片链接")}
-            </DropdownMenuItem>
-          </DropdownMenuContent>
-        </DropdownMenu>
-        <ToolbarTextButton
-          label={uiText("日程")}
-          icon={<Calendar className="h-4 w-4" />}
-          onClick={() => setScheduleOpen(true)}
-        />
-        <DropdownMenu open={emojiOpen} onOpenChange={setEmojiOpen}>
-          <DropdownMenuTrigger asChild>
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              className={cn(
-                "h-8 shrink-0 gap-1.5 rounded-lg px-2 font-normal transition-colors",
-                emojiOpen
-                  ? "border border-brand/30 bg-brand-soft text-brand hover:bg-brand-soft/80 hover:text-brand"
-                  : "hover:bg-accent hover:shadow-[var(--control-shadow)]"
-              )}
-              onMouseDown={(event) => event.preventDefault()}
-              title={uiText("表情")}
-              aria-label={uiText("表情")}
-            >
-              <Smile className="h-4 w-4" />
-              <span className="hidden sm:inline">{uiText("表情")}</span>
-            </Button>
-          </DropdownMenuTrigger>
-          <DropdownMenuContent align="start" className="w-64 p-2">
-            <div className="grid grid-cols-8 gap-1">
-              {composerEmojiOptions.map((emoji) => (
-                <Button
-                  key={emoji}
-                  type="button"
-                  variant="ghost"
-                  size="icon"
-                  className="h-8 w-8 rounded-lg text-lg"
-                  onClick={() => insertEmoji(emoji)}
-                >
-                  {emoji}
-                </Button>
-              ))}
-            </div>
-          </DropdownMenuContent>
-        </DropdownMenu>
-        <ToolbarTextButton
-          label={uiText("格式")}
-          icon={<Type className="h-4 w-4" />}
-          active={formatOpen}
-          onClick={() => setFormatOpen((value) => !value)}
-        />
-        <Separator orientation="vertical" className="mx-1 h-6 shrink-0 sm:mx-2" />
-        <div className="ml-auto flex shrink-0 items-center gap-0.5 sm:gap-1">
-          <ToolbarTextButton
-            label={uiText("预览")}
-            icon={<Eye className="h-4 w-4" />}
-            active={previewOpen}
-            onClick={() => setPreviewOpen(true)}
-          />
-          <ToolbarTextButton
-            label={uiText("签名")}
-            icon={<Signature className="h-4 w-4" />}
-            onClick={insertSignature}
-            disabled={!signatureText.trim()}
-          />
-        </div>
-      </div>
-      {formatOpen && (
-        <div className="flex min-h-12 shrink-0 flex-nowrap items-center gap-0.5 overflow-x-auto overflow-y-visible border-b border-border/70 bg-muted/30 px-4 py-1.5 sm:gap-1 sm:px-6 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
-          <ToolbarButton
-            label={uiText("清除格式")}
-            disabled={!editor}
-            onClick={() => editor?.chain().focus().unsetAllMarks().clearNodes().run()}
-          >
-            <Eraser className="h-4 w-4" />
-          </ToolbarButton>
-          <Separator orientation="vertical" className="mx-2 h-6 shrink-0" />
-          <DropdownMenu>
-            <DropdownMenuTrigger asChild>
-              <Button
-                type="button"
-                variant="ghost"
-                size="sm"
-                className={cn(
-                  "h-8 min-w-[112px] justify-between rounded-lg border px-2 font-normal transition-colors",
-                  activeFont
-                    ? "border-brand/30 bg-brand-soft text-brand shadow-[var(--control-shadow)] hover:bg-brand-soft/80 hover:text-brand"
-                    : "border-transparent hover:border-border hover:bg-accent hover:shadow-[var(--control-shadow)]"
-                )}
-                onMouseDown={(event) => event.preventDefault()}
-                disabled={!editor}
-              >
-                <span className="truncate">{uiText(fontLabel(activeFont))}</span>
-                <ChevronDown className="h-3.5 w-3.5" />
-              </Button>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="start">
-              {composerFontOptions.map((font) => (
-                <DropdownMenuItem
-                  key={font}
-                  className={composerMenuItemClass}
-                  onSelect={() => applyFont(font)}
-                >
-                  <Check
-                    className={cn("h-4 w-4", activeFont === font ? "opacity-100" : "opacity-0")}
-                  />
-                  <span style={{ fontFamily: font }}>{font}</span>
-                </DropdownMenuItem>
-              ))}
-            </DropdownMenuContent>
-          </DropdownMenu>
-          <DropdownMenu>
-            <DropdownMenuTrigger asChild>
-              <Button
-                type="button"
-                variant="ghost"
-                size="sm"
-                className={cn(
-                  "h-8 min-w-[84px] justify-between rounded-lg border px-2 font-normal transition-colors",
-                  activeFontSize !== "3"
-                    ? "border-brand/30 bg-brand-soft text-brand shadow-[var(--control-shadow)] hover:bg-brand-soft/80 hover:text-brand"
-                    : "border-transparent hover:border-border hover:bg-accent hover:shadow-[var(--control-shadow)]"
-                )}
-                onMouseDown={(event) => event.preventDefault()}
-                disabled={!editor}
-              >
-                {uiText(fontSizeLabel(activeFontSize))}
-                <ChevronDown className="h-3.5 w-3.5" />
-              </Button>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="start">
-              {composerFontSizeOptions.map(([size, label]) => (
-                <DropdownMenuItem
-                  key={size}
-                  className={composerMenuItemClass}
-                  onSelect={() => applyFontSize(size)}
-                >
-                  <Check
-                    className={cn("h-4 w-4", activeFontSize === size ? "opacity-100" : "opacity-0")}
-                  />
-                  {uiText(label)}
-                </DropdownMenuItem>
-              ))}
-            </DropdownMenuContent>
-          </DropdownMenu>
-          <Separator orientation="vertical" className="mx-2 h-6 shrink-0" />
-          <ToolbarButton
-            label={uiText("加粗")}
-            active={editor?.isActive("bold")}
-            disabled={!editor}
-            onClick={() => editor?.chain().focus().toggleBold().run()}
-          >
-            <Bold className="h-4 w-4" />
-          </ToolbarButton>
-          <ToolbarButton
-            label={uiText("斜体")}
-            active={editor?.isActive("italic")}
-            disabled={!editor}
-            onClick={() => editor?.chain().focus().toggleItalic().run()}
-          >
-            <Italic className="h-4 w-4" />
-          </ToolbarButton>
-          <ToolbarButton
-            label={uiText("下划线")}
-            active={editor?.isActive("underline")}
-            disabled={!editor}
-            onClick={() => editor?.chain().focus().toggleUnderline().run()}
-          >
-            <Underline className="h-4 w-4" />
-          </ToolbarButton>
-          <ToolbarButton
-            label={uiText("删除线")}
-            active={editor?.isActive("strike")}
-            disabled={!editor}
-            onClick={() => editor?.chain().focus().toggleStrike().run()}
-          >
-            <Strikethrough className="h-4 w-4" />
-          </ToolbarButton>
-          <DropdownMenu>
-            <DropdownMenuTrigger asChild>
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon"
-                className={cn(
-                  "h-8 w-8 rounded-lg border transition-colors",
-                  activeColor
-                    ? "border-brand/30 bg-brand-soft text-brand shadow-[var(--control-shadow)] hover:bg-brand-soft/80 hover:text-brand"
-                    : "border-transparent text-muted-foreground hover:border-border hover:bg-accent hover:text-foreground hover:shadow-[var(--control-shadow)]"
-                )}
-                title={uiText("文字颜色")}
-                aria-label={uiText("文字颜色")}
-                onMouseDown={(event) => event.preventDefault()}
-                disabled={!editor}
-              >
-                <Type className="h-4 w-4" />
-              </Button>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="start" className="w-36">
-              {composerTextColors.map(([color, label]) => (
-                <DropdownMenuItem
-                  key={color}
-                  className={composerMenuItemClass}
-                  onSelect={() =>
-                    color === "#111827"
-                      ? editor?.chain().focus().unsetColor().run()
-                      : editor?.chain().focus().setColor(color).run()
-                  }
-                >
-                  <Check
-                    className={cn(
-                      "h-4 w-4",
-                      activeColor === color || (!activeColor && color === "#111827")
-                        ? "opacity-100"
-                        : "opacity-0"
-                    )}
-                  />
-                  <span
-                    className="h-3 w-3 rounded-full border"
-                    style={{ backgroundColor: color }}
-                  />
-                  {uiText(label)}
-                </DropdownMenuItem>
-              ))}
-            </DropdownMenuContent>
-          </DropdownMenu>
-          <DropdownMenu>
-            <DropdownMenuTrigger asChild>
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon"
-                className={cn(
-                  "h-8 w-8 rounded-lg border transition-colors",
-                  activeHighlight
-                    ? "border-brand/30 bg-brand-soft text-brand shadow-[var(--control-shadow)] hover:bg-brand-soft/80 hover:text-brand"
-                    : "border-transparent text-muted-foreground hover:border-border hover:bg-accent hover:text-foreground hover:shadow-[var(--control-shadow)]"
-                )}
-                title={uiText("高亮")}
-                aria-label={uiText("高亮")}
-                onMouseDown={(event) => event.preventDefault()}
-                disabled={!editor}
-              >
-                <Highlighter className="h-4 w-4" />
-              </Button>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="start">
-              {composerHighlightColors.map(([color, label]) => (
-                <DropdownMenuItem
-                  key={color}
-                  className={composerMenuItemClass}
-                  onSelect={() =>
-                    color === "transparent"
-                      ? editor?.chain().focus().unsetBackgroundColor().run()
-                      : editor?.chain().focus().setBackgroundColor(color).run()
-                  }
-                >
-                  <Check
-                    className={cn(
-                      "h-4 w-4",
-                      activeHighlight === color || (!activeHighlight && color === "transparent")
-                        ? "opacity-100"
-                        : "opacity-0"
-                    )}
-                  />
-                  <span
-                    className="h-3 w-3 rounded-full border"
-                    style={{ backgroundColor: color }}
-                  />
-                  {uiText(label)}
-                </DropdownMenuItem>
-              ))}
-            </DropdownMenuContent>
-          </DropdownMenu>
-          <Separator orientation="vertical" className="mx-2 h-6 shrink-0" />
-          <ToolbarButton
-            label={uiText("无序列表")}
-            active={editor?.isActive("bulletList")}
-            disabled={!editor}
-            onClick={() => editor?.chain().focus().toggleBulletList().run()}
-          >
-            <List className="h-4 w-4" />
-          </ToolbarButton>
-          <ToolbarButton
-            label={uiText("有序列表")}
-            active={editor?.isActive("orderedList")}
-            disabled={!editor}
-            onClick={() => editor?.chain().focus().toggleOrderedList().run()}
-          >
-            <ListOrdered className="h-4 w-4" />
-          </ToolbarButton>
-          <ToolbarButton
-            label={uiText("减少缩进")}
-            disabled={!editor?.can().liftListItem("listItem")}
-            onClick={() => editor?.chain().focus().liftListItem("listItem").run()}
-          >
-            <IndentDecrease className="h-4 w-4" />
-          </ToolbarButton>
-          <ToolbarButton
-            label={uiText("增加缩进")}
-            disabled={!editor?.can().sinkListItem("listItem")}
-            onClick={() => editor?.chain().focus().sinkListItem("listItem").run()}
-          >
-            <IndentIncrease className="h-4 w-4" />
-          </ToolbarButton>
-          <Separator orientation="vertical" className="mx-2 h-6 shrink-0" />
-          <ToolbarButton
-            label={uiText("左对齐")}
-            active={editor?.isActive({ textAlign: "left" })}
-            disabled={!editor}
-            onClick={() => editor?.chain().focus().setTextAlign("left").run()}
-          >
-            <AlignLeft className="h-4 w-4" />
-          </ToolbarButton>
-          <ToolbarButton
-            label={uiText("居中")}
-            active={editor?.isActive({ textAlign: "center" })}
-            disabled={!editor}
-            onClick={() => editor?.chain().focus().setTextAlign("center").run()}
-          >
-            <AlignCenter className="h-4 w-4" />
-          </ToolbarButton>
-          <ToolbarButton
-            label={uiText("右对齐")}
-            active={editor?.isActive({ textAlign: "right" })}
-            disabled={!editor}
-            onClick={() => editor?.chain().focus().setTextAlign("right").run()}
-          >
-            <AlignRight className="h-4 w-4" />
-          </ToolbarButton>
-          <ToolbarButton
-            label={uiText("引用")}
-            active={editor?.isActive("blockquote")}
-            disabled={!editor}
-            onClick={() => editor?.chain().focus().toggleBlockquote().run()}
-          >
-            <Quote className="h-4 w-4" />
-          </ToolbarButton>
-          <ToolbarButton
-            label={uiText("代码块")}
-            active={editor?.isActive("codeBlock")}
-            disabled={!editor}
-            onClick={() => editor?.chain().focus().toggleCodeBlock().run()}
-          >
-            <Code2 className="h-4 w-4" />
-          </ToolbarButton>
-          <ToolbarButton
-            label={uiText("分隔线")}
-            disabled={!editor}
-            onClick={() => editor?.chain().focus().setHorizontalRule().run()}
-          >
-            <Minus className="h-4 w-4" />
-          </ToolbarButton>
-        </div>
-      )}
-      <div
-        className={cn(
-          "composer-editor relative flex min-h-[240px] min-w-0 flex-1 border-b border-border/70 focus-within:bg-card/40 sm:min-h-[280px]",
-          "[&_.ProseMirror]:min-h-[240px] [&_.ProseMirror]:w-full [&_.ProseMirror]:flex-1 [&_.ProseMirror]:overflow-y-auto [&_.ProseMirror]:px-4 [&_.ProseMirror]:py-4 [&_.ProseMirror]:text-base [&_.ProseMirror]:leading-7 [&_.ProseMirror]:outline-none sm:[&_.ProseMirror]:min-h-[280px] sm:[&_.ProseMirror]:px-6 sm:[&_.ProseMirror]:py-5",
-          "[&_.ProseMirror_p.is-editor-empty:first-child::before]:pointer-events-none [&_.ProseMirror_p.is-editor-empty:first-child::before]:float-left [&_.ProseMirror_p.is-editor-empty:first-child::before]:h-0 [&_.ProseMirror_p.is-editor-empty:first-child::before]:text-muted-foreground [&_.ProseMirror_p.is-editor-empty:first-child::before]:content-[attr(data-placeholder)]",
-          "[&_.ProseMirror_ul]:list-disc [&_.ProseMirror_ol]:list-decimal [&_.ProseMirror_ul]:pl-6 [&_.ProseMirror_ol]:pl-6 [&_.ProseMirror_blockquote]:border-l-4 [&_.ProseMirror_blockquote]:border-border [&_.ProseMirror_blockquote]:pl-4 [&_.ProseMirror_blockquote]:text-muted-foreground [&_.ProseMirror_pre]:rounded-lg [&_.ProseMirror_pre]:bg-muted [&_.ProseMirror_pre]:p-3",
-          empty && "bg-background"
-        )}
-      >
-        <EditorContent editor={editor} className="flex min-h-0 min-w-0 flex-1" />
-      </div>
-      {quotedHtml && (
-        <div className="border-b border-border/70 bg-muted/20">
-          <div className="flex items-center justify-between gap-2 px-4 py-2 text-xs text-muted-foreground sm:px-6">
-            <span className="truncate">{uiText("以下是原邮件，发送时原样附带（只读）")}</span>
-            {onRemoveQuote && (
-              <Button
-                type="button"
-                variant="ghost"
-                className="h-auto shrink-0 rounded px-1.5 py-0.5 text-xs font-normal hover:bg-accent hover:text-foreground"
-                onClick={onRemoveQuote}
-              >
-                {uiText("删除")}
-              </Button>
-            )}
-          </div>
-          <div className="max-h-[360px] overflow-y-auto overflow-x-hidden border-t border-border/70 bg-white px-2 py-2 sm:px-4">
-            <MailHtmlFrame
-              key={quotedHtml.slice(0, 64)}
-              bodyHtml={quotedHtml}
-              bodyText={quotedText || ""}
-              minHeight={60}
-            />
-          </div>
-        </div>
-      )}
-      {missingAttachments.length > 0 && (
-        <div className="border-t border-border/70 px-4 py-3 sm:px-6">
-          <div role="alert" className="text-sm text-destructive">
-            {missingAttachments.length} 个附件无法加载，发送时不会包含：
-            {missingAttachments.join("、")}
-            。请重新添加后再发送。
-          </div>
-        </div>
-      )}
-      {attachmentsDetailUnavailable && (
-        <div className="border-t border-border/70 px-4 py-3 sm:px-6">
-          <div role="alert" className="text-sm text-destructive">
-            原邮件有附件，但附件明细尚未加载，发送时不会包含这些附件。请重新添加后再发送。
-          </div>
-        </div>
-      )}
-      {files.length > 0 && (
-        <div className="border-t border-border/70 px-4 py-3 sm:px-6">
-          <div className="flex flex-wrap gap-2">
-            {files.map((file, index) => (
-              <Badge
-                key={`${file.name}-${file.size}-${index}`}
-                variant="outline"
-                className="h-8 gap-2 rounded-lg border-border/70 bg-muted/30 px-2 font-normal"
-              >
-                <Paperclip className="h-3.5 w-3.5" />
-                <span className="max-w-48 truncate">{file.name}</span>
-                <span className="text-muted-foreground">{formatBytes(file.size)}</span>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon"
-                  className="h-5 w-5 rounded-lg"
-                  aria-label={uiText("移除附件 {0}", [file.name])}
-                  onClick={() => onRemoveFile(index)}
-                >
-                  <X className="h-3.5 w-3.5" />
-                </Button>
-              </Badge>
-            ))}
-          </div>
-        </div>
-      )}
-      <InsertContentDialog
-        state={insertDialog}
-        onOpenChange={(open) => {
-          if (!open) setInsertDialog(null)
-        }}
-        onConfirm={confirmInsert}
-      />
-      <ScheduleDialog
-        open={scheduleOpen}
-        onOpenChange={setScheduleOpen}
-        onConfirm={(schedule) => {
-          insertSchedule(schedule)
-          setScheduleOpen(false)
-        }}
-      />
-      <Dialog open={previewOpen} onOpenChange={setPreviewOpen}>
-        <DialogContent className="w-[min(92vw,44rem)] max-w-none">
-          <DialogHeader>
-            <DialogTitle>{uiText("邮件预览")}</DialogTitle>
-          </DialogHeader>
-          {/* 预览必须走 iframe：引用进来的恶意邮件可以带 <style>，
-              直接 innerHTML 会把样式作用到整个应用（伪装登录框）。 */}
-          <div className="max-h-[60vh] overflow-y-auto rounded-lg border bg-background p-2">
-            <MailHtmlFrame
-              bodyHtml={
-                sanitizeComposerHtml([editor?.getHTML(), quotedHtml].filter(Boolean).join("")) ||
-                "<p></p>"
-              }
-              bodyText={stripHtml(editor?.getHTML() || "")}
-              minHeight={240}
-            />
-          </div>
-        </DialogContent>
-      </Dialog>
-    </div>
-  )
-}
-
-const durationOptions = [
-  { value: "15", label: "15分钟" },
-  { value: "30", label: "30分钟" },
-  { value: "60", label: "1小时" },
-  { value: "120", label: "2小时" },
-  { value: "1440", label: "1天" },
-]
-const reminderOptions = [
-  { value: "0", label: "准时" },
-  { value: "5", label: "5分钟前" },
-  { value: "15", label: "15分钟前" },
-  { value: "30", label: "30分钟前" },
-  { value: "60", label: "1小时前" },
-  { value: "1440", label: "1天前" },
-]
-const repeatOptions = [
-  { value: "none", label: "永不" },
-  { value: "daily", label: "每天" },
-  { value: "weekly", label: "每周" },
-  { value: "monthly", label: "每月" },
-  { value: "yearly", label: "每年" },
-] as const
-
-function ScheduleDialog({
-  open,
-  onOpenChange,
-  onConfirm,
-}: {
-  open: boolean
-  onOpenChange: (open: boolean) => void
-  onConfirm: (schedule: ScheduleDraft) => void
-}) {
-  useUiLanguage()
-
-  const [duration, setDuration] = React.useState("60")
-  const [reminder, setReminder] = React.useState("15")
-  const [repeat, setRepeat] = React.useState<ScheduleDraft["repeat"]>("none")
-  const [allDay, setAllDay] = React.useState(false)
-  const [customDuration, setCustomDuration] = React.useState(false)
-  const [customReminder, setCustomReminder] = React.useState(false)
-  const [lunar, setLunar] = React.useState(false)
-  const [startValue, setStartValue] = React.useState("")
-  const { toast } = useToast()
-
-  React.useEffect(() => {
-    if (open) setStartValue(defaultScheduleStartValue())
-  }, [open])
-
-  function changeStart(value: string) {
-    if (!allDay) {
-      setStartValue(value)
-      return
-    }
-    const time = startValue.includes("T") ? startValue.slice(11) : "00:00"
-    setStartValue(value ? `${value}T${time}` : "")
-  }
-
-  function submit(event: React.FormEvent<HTMLFormElement>) {
-    event.preventDefault()
-    const form = new FormData(event.currentTarget)
-    const title = String(form.get("title") || "").trim()
-    if (!title) {
-      toast({ title: uiText("请输入日程主题") })
-      return
-    }
-    const durationMinutes = customDuration
-      ? Number(form.get("customDuration") || 60)
-      : Number(duration)
-    const reminderMinutes = customReminder
-      ? Number(form.get("customReminder") || 15)
-      : Number(reminder)
-    onConfirm({
-      title,
-      start: startValue || defaultScheduleStartValue(),
-      durationMinutes: Math.max(1, durationMinutes || 60),
-      reminderMinutes: Math.max(0, reminderMinutes || 0),
-      repeat,
-      allDay,
-      customDuration,
-      customReminder,
-      lunar,
-      location: String(form.get("location") || ""),
-      description: String(form.get("description") || ""),
-    })
-    event.currentTarget.reset()
-    setDuration("60")
-    setReminder("15")
-    setRepeat("none")
-    setAllDay(false)
-    setCustomDuration(false)
-    setCustomReminder(false)
-    setLunar(false)
-  }
-
-  return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="w-[min(92vw,36rem)] max-w-none">
-        <DialogHeader>
-          <DialogTitle>{uiText("新建日程")}</DialogTitle>
-        </DialogHeader>
-        <form className="space-y-5" onSubmit={submit}>
-          <Input
-            name="title"
-            placeholder={uiText("输入日程主题")}
-            autoFocus
-            aria-label={uiText("日程主题")}
-            className="text-sm"
-          />
-          <div className="grid gap-4">
-            <ScheduleRow label={uiText("开始")}>
-              <Input
-                name="start"
-                type={allDay ? "date" : "datetime-local"}
-                value={allDay ? startValue.slice(0, 10) : startValue}
-                onChange={(event) => changeStart(event.currentTarget.value)}
-              />
-              <CheckLabel
-                id="schedule-all-day"
-                label={uiText("全天")}
-                checked={allDay}
-                onCheckedChange={setAllDay}
-              />
-            </ScheduleRow>
-            <ScheduleRow label={uiText("持续")}>
-              {customDuration ? (
-                <Input name="customDuration" type="number" min={1} defaultValue="60" />
-              ) : (
-                <Select value={duration} onValueChange={setDuration}>
-                  <SelectTrigger>
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {durationOptions.map((item) => (
-                      <SelectItem key={item.value} value={item.value}>
-                        {uiText(item.label)}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              )}
-              <CheckLabel
-                id="schedule-custom-duration"
-                label={uiText("自定义")}
-                checked={customDuration}
-                onCheckedChange={setCustomDuration}
-              />
-            </ScheduleRow>
-            <ScheduleRow label={uiText("提醒")}>
-              {customReminder ? (
-                <Input name="customReminder" type="number" min={0} defaultValue="15" />
-              ) : (
-                <Select value={reminder} onValueChange={setReminder}>
-                  <SelectTrigger>
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {reminderOptions.map((item) => (
-                      <SelectItem key={item.value} value={item.value}>
-                        {uiText(item.label)}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              )}
-              <CheckLabel
-                id="schedule-custom-reminder"
-                label={uiText("自定义")}
-                checked={customReminder}
-                onCheckedChange={setCustomReminder}
-              />
-            </ScheduleRow>
-            <ScheduleRow label={uiText("重复")}>
-              <Select
-                value={repeat}
-                onValueChange={(value) => setRepeat(value as ScheduleDraft["repeat"])}
-              >
-                <SelectTrigger>
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  {repeatOptions.map((item) => (
-                    <SelectItem key={item.value} value={item.value}>
-                      {uiText(item.label)}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-              <CheckLabel
-                id="schedule-lunar"
-                label={uiText("农历")}
-                checked={lunar}
-                onCheckedChange={setLunar}
-              />
-            </ScheduleRow>
-            <ScheduleRow label={uiText("位置")}>
-              <Input name="location" placeholder={uiText("请输入位置")} />
-            </ScheduleRow>
-            <ScheduleRow label={uiText("描述")}>
-              <Input name="description" placeholder={uiText("输入描述")} />
-            </ScheduleRow>
-          </div>
-          <DialogFooter>
-            <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
-              {uiText("取消")}
-            </Button>
-            <Button type="submit">{uiText("确定")}</Button>
-          </DialogFooter>
-        </form>
-      </DialogContent>
-    </Dialog>
-  )
-}
-
-function ScheduleRow({ label, children }: { label: string; children: React.ReactNode }) {
-  useUiLanguage()
-
-  return (
-    <div className="grid gap-2 sm:grid-cols-[3rem_minmax(0,1fr)_5.5rem] sm:items-center">
-      <Label className="text-base font-normal">{uiText(label)}</Label>
-      {children}
-    </div>
-  )
-}
-
-function CheckLabel({
-  id,
-  label,
-  checked,
-  onCheckedChange,
-}: {
-  id: string
-  label: string
-  checked: boolean
-  onCheckedChange: (checked: boolean) => void
-}) {
-  useUiLanguage()
-
-  return (
-    <div className="flex items-center gap-2">
-      <Checkbox
-        id={id}
-        checked={checked}
-        onCheckedChange={(value) => onCheckedChange(value === true)}
-      />
-      <Label htmlFor={id} className="cursor-pointer text-sm font-normal">
-        {uiText(label)}
-      </Label>
-    </div>
-  )
-}
-
-function ToolbarButton({
-  label,
-  children,
-  active,
-  onClick,
-  disabled,
-}: {
-  label: string
-  children: React.ReactNode
-  active?: boolean
-  onClick?: () => void
-  disabled?: boolean
-}) {
-  useUiLanguage()
-
-  return (
-    <Button
-      type="button"
-      variant="ghost"
-      size="icon"
-      className={cn(
-        "h-8 w-8 shrink-0 rounded-lg border transition-colors",
-        active
-          ? "border-brand/30 bg-brand-soft text-brand shadow-[var(--control-shadow)] hover:bg-brand-soft/80 hover:text-brand"
-          : "border-transparent hover:border-border hover:bg-accent hover:text-foreground hover:shadow-[var(--control-shadow)]"
-      )}
-      title={uiText(label)}
-      aria-label={uiText(label)}
-      aria-pressed={active || undefined}
-      onMouseDown={(event) => event.preventDefault()}
-      onClick={onClick}
-      disabled={disabled}
-    >
-      {children}
-    </Button>
   )
 }
 

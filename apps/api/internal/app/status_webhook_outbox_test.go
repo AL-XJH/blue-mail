@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -68,5 +69,254 @@ func TestStatusWebhookLogsOutboxStateWriteFailure(t *testing.T) {
 	}
 	if !strings.Contains(logs.String(), "failed to persist status webhook outbox state") {
 		t.Fatalf("terminal outbox write failure was silent, logs=%q", logs.String())
+	}
+}
+
+func TestStatusWebhookHonorsRetryAfter(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	start := a.now().UTC().Truncate(time.Second)
+	resume := start.Add(20 * time.Minute)
+	var calls atomic.Int32
+	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch calls.Add(1) {
+		case 1:
+			w.Header().Set("Retry-After", "180")
+			w.WriteHeader(http.StatusTooManyRequests)
+		case 2:
+			w.Header().Set("Retry-After", resume.Format(http.TimeFormat))
+			w.WriteHeader(http.StatusServiceUnavailable)
+		case 3:
+			w.Header().Set("Retry-After", "1")
+			w.WriteHeader(http.StatusTooManyRequests)
+		default:
+			w.WriteHeader(http.StatusNoContent)
+		}
+	}))
+	defer receiver.Close()
+	a.updateConfig(func(cfg *Config) {
+		cfg.StatusWebhookURL = receiver.URL
+		cfg.StatusWebhookSecret = "retry-after-test"
+		cfg.StatusWebhookAllowPrivateHosts = true
+	})
+	a.setNow(func() time.Time { return start })
+	if err := a.enqueueStatusWebhook(t.Context(), a.db, "test-delay", "send.failed", "", nil); err != nil {
+		t.Fatal(err)
+	}
+	poll := func(now time.Time, want int32, next time.Time) {
+		t.Helper()
+		a.setNow(func() time.Time { return now })
+		if err := a.processDueStatusWebhooks(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		var scheduled, reason, token string
+		var attempts int32
+		var delivered sql.NullString
+		if err := a.db.QueryRow("SELECT attempt_count,next_attempt_at,last_error,lease_token,delivered_at FROM status_webhook_outbox WHERE event_key='test-delay'").Scan(&attempts, &scheduled, &reason, &token, &delivered); err != nil {
+			t.Fatal(err)
+		}
+		if delivered.Valid != next.IsZero() || token != "" || attempts != want || calls.Load() != want || (!next.IsZero() && scheduled != queueTimestamp(next)) || (delivered.Valid && reason != "") {
+			t.Fatalf("at=%v attempts=%d calls=%d next=%s want=%v reason=%q delivered=%v", now, attempts, calls.Load(), scheduled, next, reason, delivered)
+		}
+	}
+	first := start.Add(3 * time.Minute)
+	poll(start, 1, first)
+	poll(first.Add(-time.Nanosecond), 1, first)
+	poll(first, 2, resume)
+	poll(resume.Add(-time.Nanosecond), 2, resume)
+	last := resume.Add(sendRetryDelay(3))
+	poll(resume, 3, last)
+	poll(last, 4, time.Time{})
+}
+
+func TestStatusWebhookRetryAfterBounds(t *testing.T) {
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		raw  string
+		want time.Time
+	}{
+		{"", time.Time{}}, {"-60", time.Time{}}, {"1.5", time.Time{}}, {"bad value", time.Time{}},
+		{now.Add(-time.Hour).Format(http.TimeFormat), time.Time{}},
+		{"  180  ", now.Add(3 * time.Minute)},
+		{"18446744073709551615", now.Add(24 * time.Hour)},
+		{now.Add(72 * time.Hour).Format(http.TimeFormat), now.Add(24 * time.Hour)},
+	} {
+		if got := httpRetryAt(tc.raw, now); !got.Equal(tc.want) {
+			t.Errorf("Retry-After %q: got %v want %v", tc.raw, got, tc.want)
+		}
+	}
+}
+
+func TestStatusWebhookTransportFailureKeepsEndpointSecretsOutOfQueue(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, _, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		_ = conn.Close()
+	}))
+	defer receiver.Close()
+	a.updateConfig(func(c *Config) {
+		c.StatusWebhookAllowPrivateHosts = true
+		c.StatusWebhookURL = receiver.URL + "/private-hook?access_token=credential-value"
+		c.StatusWebhookSecret = "signing-secret"
+	})
+	now := a.now().UTC()
+	a.setNow(func() time.Time { return now })
+	if err := a.enqueueStatusWebhook(t.Context(), a.db, "key", "send.failed", "", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.processDueStatusWebhooks(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	var reason, next string
+	var tries int
+	if err := a.db.QueryRow("SELECT last_error,next_attempt_at,attempt_count FROM status_webhook_outbox WHERE event_key='key'").Scan(&reason, &next, &tries); err != nil {
+		t.Fatal(err)
+	}
+	if reason == "" || tries != 1 || next != queueTimestamp(now.Add(sendRetryDelay(1))) {
+		t.Errorf("failure not rescheduled: tries=%d next=%s reason=%q", tries, next, reason)
+	}
+	for _, secret := range []string{"private-hook", "credential-value", "signing-secret"} {
+		if strings.Contains(reason, secret) {
+			t.Errorf("persisted endpoint secret %q", secret)
+		}
+	}
+}
+
+func TestStatusWebhookShutdownDuringFinalAttempt(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	now := a.now().UTC()
+	a.setNow(func() time.Time { return now })
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var calls atomic.Int32
+	release := make(chan struct{})
+	firstID := make(chan string, 1)
+	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			firstID <- r.Header.Get("X-BlueMail-Webhook-Id")
+			cancel()
+			<-release
+			return
+		}
+		if id := <-firstID; id == "" || r.Header.Get("X-BlueMail-Webhook-Id") != id {
+			t.Error("event ID changed after restart")
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer receiver.Close()
+	a.updateConfig(func(c *Config) {
+		c.StatusWebhookAllowPrivateHosts = true
+		c.StatusWebhookURL = receiver.URL
+		c.StatusWebhookSecret = "test-secret"
+	})
+	if err := a.enqueueStatusWebhook(t.Context(), a.db, "shutdown", "send.failed", "", nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.db.Exec("UPDATE status_webhook_outbox SET attempt_count=?,last_error='previous' WHERE event_key='shutdown'", statusWebhookMaxAttempts-1); err != nil {
+		t.Fatal(err)
+	}
+	err := a.processDueStatusWebhooks(ctx)
+	close(release)
+	if err != context.Canceled {
+		t.Errorf("worker error=%v", err)
+	}
+	var tries int
+	var token, reason, due string
+	if err := a.db.QueryRow("SELECT attempt_count,lease_token,last_error,next_attempt_at FROM status_webhook_outbox WHERE event_key='shutdown' AND delivered_at IS NULL AND lease_until IS NULL").Scan(&tries, &token, &reason, &due); err != nil || tries != statusWebhookMaxAttempts-1 || token != "" || reason != "previous" {
+		t.Fatalf("tries=%d token=%q reason=%q err=%v", tries, token, reason, err)
+	}
+	now = parseTime(due)
+	if err := a.processDueStatusWebhooks(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.db.QueryRow("SELECT attempt_count FROM status_webhook_outbox WHERE event_key='shutdown' AND delivered_at IS NOT NULL").Scan(&tries); err != nil || tries != statusWebhookMaxAttempts || calls.Load() != 2 {
+		t.Fatalf("tries=%d calls=%d err=%v", tries, calls.Load(), err)
+	}
+}
+
+func TestStatusWebhookRechecksLeaseBeforePost(t *testing.T) {
+	for _, tc := range []struct {
+		name, change string
+	}{
+		{"expired", "UPDATE status_webhook_outbox SET lease_until=NEW.updated_at WHERE id=NEW.id"},
+		{"reclaimed", "UPDATE status_webhook_outbox SET lease_owner='other',lease_token='next',attempt_count=attempt_count+1 WHERE id=NEW.id"},
+		{"deleted", "DELETE FROM status_webhook_outbox WHERE id=NEW.id"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := newTestApp(t)
+			stopTestWorkers(a)
+			now := a.now().UTC()
+			a.setNow(func() time.Time { return now })
+			var posts atomic.Int32
+			receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				posts.Add(1)
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			defer receiver.Close()
+			a.updateConfig(func(c *Config) {
+				c.StatusWebhookAllowPrivateHosts = true
+				c.StatusWebhookURL = receiver.URL
+				c.StatusWebhookSecret = "test-secret"
+			})
+			if err := a.enqueueStatusWebhook(t.Context(), a.db, "lease", "send.failed", "", nil); err != nil {
+				t.Fatal(err)
+			}
+			attempts := statusWebhookMaxAttempts - 1
+			if tc.name == "reclaimed" {
+				attempts--
+			}
+			if _, err := a.db.Exec("UPDATE status_webhook_outbox SET attempt_count=?,last_error='previous' WHERE event_key='lease'", attempts); err != nil {
+				t.Fatal(err)
+			}
+			// SQLite RETURNING 给出 AFTER 触发器执行前的值，模拟领取后、发请求前状态变化。
+			if _, err := a.db.Exec(`CREATE TRIGGER change_webhook_claim AFTER UPDATE OF lease_token ON status_webhook_outbox
+    WHEN OLD.lease_token='' AND NEW.lease_token<>'' BEGIN ` + tc.change + `; END`); err != nil {
+				t.Fatal(err)
+			}
+			if err := a.processDueStatusWebhooks(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if posts.Load() != 0 {
+				t.Fatalf("lost lease still produced %d POSTs", posts.Load())
+			}
+			var tries int
+			var owner, token, reason, due string
+			var until, delivered sql.NullString
+			err := a.db.QueryRow("SELECT attempt_count,lease_owner,lease_token,lease_until,delivered_at,last_error,next_attempt_at FROM status_webhook_outbox WHERE event_key='lease'").Scan(&tries, &owner, &token, &until, &delivered, &reason, &due)
+			if tc.name == "deleted" {
+				if err != sql.ErrNoRows {
+					t.Fatalf("deleted event: %v", err)
+				}
+				return
+			}
+			if err != nil || delivered.Valid || reason != "previous" {
+				t.Fatalf("delivered=%v reason=%q err=%v", delivered, reason, err)
+			}
+			if tc.name == "reclaimed" {
+				if tries != statusWebhookMaxAttempts || owner != "other" || token != "next" || !until.Valid || due != queueTimestamp(now) {
+					t.Fatalf("replacement modified: tries=%d owner=%q token=%q until=%v due=%s", tries, owner, token, until, due)
+				}
+				return
+			}
+			if tries != attempts || owner != "" || token != "" || until.Valid || due != queueTimestamp(now.Add(sendRetryDelay(1))) {
+				t.Fatalf("claim not released: tries=%d owner=%q token=%q until=%v due=%s", tries, owner, token, until, due)
+			}
+			if _, err := a.db.Exec("DROP TRIGGER change_webhook_claim"); err != nil {
+				t.Fatal(err)
+			}
+			now = parseTime(due)
+			if err := a.processDueStatusWebhooks(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if err := a.db.QueryRow("SELECT attempt_count FROM status_webhook_outbox WHERE event_key='lease' AND delivered_at IS NOT NULL").Scan(&tries); err != nil || tries != statusWebhookMaxAttempts || posts.Load() != 1 {
+				t.Fatalf("tries=%d posts=%d err=%v", tries, posts.Load(), err)
+			}
+		})
 	}
 }

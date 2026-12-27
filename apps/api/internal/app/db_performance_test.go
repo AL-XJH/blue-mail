@@ -178,6 +178,35 @@ func TestAPITokenLastUsedWriteIsThrottled(t *testing.T) {
 	}
 }
 
+func TestAPITokenLastUsedRefreshHandlesRFC3339Offset(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	ts := httptest.NewServer(a.Router())
+	defer ts.Close()
+	admin := &testClient{t: t, server: ts}
+
+	if code := admin.do("POST", "/api/auth/login", map[string]string{"email": "admin@blue-mail.local", "password": "ChangeMe123!"}, nil); code != http.StatusOK {
+		t.Fatalf("login code=%d", code)
+	}
+	token := createTestAPIToken(t, admin, "last-used-offset")
+	var tokenID string
+	if err := a.db.QueryRow(`SELECT id FROM api_tokens WHERE token_hash=?`, hashToken(token)).Scan(&tokenID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.db.Exec(`UPDATE api_tokens SET last_used_at=? WHERE id=?`, "2026-12-26T07:00:00-05:00", tokenID); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 26, 13, 0, 0, 0, time.UTC)
+	a.setNow(func() time.Time { return now })
+	openAdmin := &testClient{t: t, server: ts, bearer: token}
+	if code := openAdmin.do("GET", "/api/open/domains", nil, &map[string]any{}); code != http.StatusOK {
+		t.Fatalf("bearer request code=%d", code)
+	}
+	if got, want := apiTokenLastUsedAt(t, a, tokenID), now.Format(time.RFC3339Nano); got != want {
+		t.Fatalf("offset timestamp was not refreshed: got=%q want=%q", got, want)
+	}
+}
+
 func apiTokenLastUsedAt(t *testing.T, a *App, tokenID string) string {
 	t.Helper()
 	var value string

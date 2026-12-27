@@ -1,4 +1,4 @@
-import { useState } from "react"
+import { useMemo, useRef, useState, type RefObject } from "react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { api } from "@/lib/api"
 import { uiText, useLanguage } from "@/lib/language"
@@ -16,13 +16,7 @@ import {
   DialogTrigger,
   DialogFooter,
 } from "@/components/ui/dialog"
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select"
+import { DirectorySelect } from "@/components/ui/directory-select"
 
 type Collection = { enabled: boolean; targetMailboxId: string }
 type Target = { id: string; address: string }
@@ -62,20 +56,14 @@ export function DomainCollectionDialog({
 }) {
   useLanguage()
   const [open, setOpen] = useState(false)
-  const settings = useQuery({
-    queryKey: ["domain-collection", domainId],
-    queryFn: () => api.domainCollection(domainId),
-    enabled: open,
-    refetchOnWindowFocus: false,
-  })
-  const targets = useQuery({
-    queryKey: ["domain-collection-targets"],
-    queryFn: api.domainCollectionTargets,
-    enabled: open,
-    refetchOnWindowFocus: false,
-  })
+  const saving = useRef(false)
   return (
-    <Dialog open={open} onOpenChange={setOpen}>
+    <Dialog
+      open={open}
+      onOpenChange={(next) => {
+        if (!saving.current) setOpen(next)
+      }}
+    >
       <DialogTrigger asChild>
         <Button size="sm" variant="outline">
           {uiText("统一收件")}
@@ -89,50 +77,78 @@ export function DomainCollectionDialog({
         <DialogHeader>
           <DialogTitle>{uiText("统一收件：{0}", [domainName])}</DialogTitle>
         </DialogHeader>
-        {settings.isError || targets.isError ? (
-          <div className="space-y-3">
-            <div role="alert" className="text-sm text-destructive">
-              {uiText("无法加载统一收件设置")}
-            </div>
-            <Button
-              variant="outline"
-              disabled={settings.isFetching || targets.isFetching}
-              onClick={() => {
-                void settings.refetch()
-                void targets.refetch()
-              }}
-            >
-              {uiText("重试")}
-            </Button>
-          </div>
-        ) : !settings.data || !targets.data ? (
-          <div role="status" className="py-6 text-sm text-muted-foreground">
-            {uiText("加载中...")}
-          </div>
-        ) : (
-          <CollectionForm
-            key={domainId}
-            domainId={domainId}
-            initial={settings.data}
-            targets={targets.data.items}
-            onSaved={() => setOpen(false)}
-          />
+        {open && (
+          <CollectionEditor domainId={domainId} saving={saving} onSaved={() => setOpen(false)} />
         )}
       </DialogContent>
     </Dialog>
   )
 }
 
+type EditorProps = {
+  domainId: string
+  saving: RefObject<boolean>
+  onSaved: () => void
+}
+
+// 只为打开的弹窗订阅查询。每次打开都等本轮读取完成，再用最新目标初始化表单。
+function CollectionEditor({ domainId, saving, onSaved }: EditorProps) {
+  const settings = useQuery({
+    queryKey: ["domain-collection", domainId],
+    queryFn: () => api.domainCollection(domainId),
+    staleTime: 0,
+    refetchOnWindowFocus: false,
+  })
+  const targets = useQuery({
+    queryKey: ["domain-collection-targets"],
+    queryFn: api.domainCollectionTargets,
+    staleTime: 0,
+    refetchOnWindowFocus: false,
+  })
+  return settings.isError || targets.isError ? (
+    <div className="space-y-3">
+      <div role="alert" className="text-sm text-destructive">
+        {uiText("无法加载统一收件设置")}
+      </div>
+      <Button
+        variant="outline"
+        disabled={settings.isFetching || targets.isFetching}
+        onClick={() => {
+          void settings.refetch()
+          void targets.refetch()
+        }}
+      >
+        {uiText("重试")}
+      </Button>
+    </div>
+  ) : !settings.isFetchedAfterMount ||
+    !targets.isFetchedAfterMount ||
+    !settings.data ||
+    !targets.data ? (
+    <div role="status" className="py-6 text-sm text-muted-foreground">
+      {uiText("加载中...")}
+    </div>
+  ) : (
+    <CollectionForm
+      key={domainId}
+      domainId={domainId}
+      initial={settings.data}
+      targets={targets.data.items}
+      saving={saving}
+      onSaved={onSaved}
+    />
+  )
+}
+
 function CollectionForm({
   domainId,
+  saving,
   initial,
   targets,
   onSaved,
-}: {
-  domainId: string
+}: EditorProps & {
   initial: Collection
   targets: Target[]
-  onSaved: () => void
 }) {
   useLanguage()
   const qc = useQueryClient()
@@ -142,11 +158,13 @@ function CollectionForm({
   // 投递诊断跟随已保存配置；切换下拉但未保存时，不应提前展示另一个邮箱的任务。
   const savedTargetMailboxId = initial.enabled ? initial.targetMailboxId : ""
   const selected = targets.find((target) => target.id === targetMailboxId)
-  const filtered = targets.filter(
-    (target) =>
-      target.id === targetMailboxId ||
-      target.address.toLowerCase().includes(search.trim().toLowerCase())
-  )
+  const keyword = search.trim().toLowerCase()
+  const filtered = useMemo(() => {
+    if (!keyword) return targets
+    return targets.filter(
+      (target) => target.id === targetMailboxId || target.address.toLowerCase().includes(keyword)
+    )
+  }, [targets, targetMailboxId, keyword])
   const save = useMutation({
     mutationFn: () =>
       api.setDomainCollection(domainId, {
@@ -155,11 +173,17 @@ function CollectionForm({
       }),
     onSuccess: (data) => {
       qc.setQueryData(["domain-collection", domainId], data)
-      void qc.invalidateQueries({ queryKey: ["domain-collection-targets"] })
       onSaved()
     },
+    onSettled: () => {
+      saving.current = false
+    },
   })
-  const jobs = useQuery({ queryKey: ["local-delivery-jobs"], queryFn: api.localDeliveryJobs })
+  const jobs = useQuery({
+    queryKey: ["local-delivery-jobs"],
+    queryFn: api.localDeliveryJobs,
+    enabled: !!savedTargetMailboxId,
+  })
   const deliveryJobs = savedTargetMailboxId
     ? (jobs.data?.items || []).filter(
         (job) =>
@@ -172,6 +196,8 @@ function CollectionForm({
       className="space-y-5"
       onSubmit={(event) => {
         event.preventDefault()
+        if (saving.current || (enabled && !selected)) return
+        saving.current = true
         save.mutate()
       }}
     >
@@ -194,22 +220,15 @@ function CollectionForm({
           disabled={!enabled || save.isPending}
         />
         <Label htmlFor="collection-target">{uiText("统一收件目标")}</Label>
-        <Select
+        <DirectorySelect
+          id="collection-target"
           value={targetMailboxId}
           onValueChange={setTargetMailboxId}
           disabled={!enabled || save.isPending}
-        >
-          <SelectTrigger id="collection-target">
-            <SelectValue placeholder={uiText("选择站内邮箱")} />
-          </SelectTrigger>
-          <SelectContent data-blue-mail-i18n-ignore>
-            {filtered.map((target) => (
-              <SelectItem key={target.id} value={target.id}>
-                {target.address}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
+          placeholder={uiText("选择站内邮箱")}
+          items={filtered}
+          itemLabel={(target) => target.address}
+        />
         {filtered.length === 0 && (
           <div role="status" className="text-sm text-muted-foreground">
             {uiText(targets.length === 0 ? "没有可用的站内邮箱" : "没有匹配的站内邮箱")}
@@ -226,7 +245,7 @@ function CollectionForm({
           {uiText(errorMessage(save.error))}
         </div>
       )}
-      {jobs.isError && (
+      {savedTargetMailboxId && jobs.isError && (
         <div role="alert" className="text-sm text-destructive">
           {uiText("无法加载本地投递状态")}
         </div>

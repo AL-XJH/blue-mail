@@ -1,0 +1,27 @@
+import * as React from "react"
+import { ApiError } from "@/lib/ui-errors"
+import { usePageVisible } from "@/hooks/use-page-visible"
+
+// 按绝对时间计算，后台标签页暂停计时也不会延长等待。只提示用户，不自动重发凭据。
+export function useRetryAfter() {
+  const [deadline, setDeadline] = React.useState(0)
+  const [now, setNow] = React.useState(Date.now)
+  const visible = usePageVisible(() => setNow(Date.now()))
+  const remaining = Math.max(0, Math.ceil((deadline - now) / 1000))
+  React.useEffect(() => {
+    if (!visible || !remaining) return
+    const timer = window.setTimeout(
+      () => setNow(Date.now()),
+      deadline - Date.now() - (remaining - 1) * 1000
+    )
+    return () => window.clearTimeout(timer)
+  }, [visible, deadline, remaining, now])
+
+  function waitForRetry(error: unknown) {
+    if (!(error instanceof ApiError) || !error.retryAfterSeconds) return
+    const start = Date.now()
+    setNow(start)
+    setDeadline(start + error.retryAfterSeconds * 1000)
+  }
+  return { remaining, waitForRetry, resetWait: () => setDeadline(0) }
+}

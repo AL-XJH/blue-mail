@@ -2,8 +2,12 @@ package app
 
 import (
 	"context"
+	"database/sql"
 	"encoding/base64"
+	"errors"
 	"net/textproto"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -181,5 +185,262 @@ func TestRecordRejectedSendRecipientsPersistsDeliveryEvent(t *testing.T) {
 	}
 	if status != "rejected" || !strings.Contains(reason, "550") {
 		t.Fatalf("delivery event status=%q reason=%q", status, reason)
+	}
+}
+
+func TestSendQueueMarkerFailurePreservesPayload(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	for _, id := range []string{"unreadable", "truncated", "empty", "invalid_time"} {
+		insertQueuedSendQueueRow(t, a, id)
+		path := a.sendQueueDeliveredMarkerPath(id)
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if id == "unreadable" {
+			if err := os.Mkdir(path, 0700); err != nil {
+				t.Fatal(err)
+			}
+		} else if err := os.WriteFile(path, []byte(map[string]string{"truncated": "{", "invalid_time": "garbage"}[id]), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if item, err := a.claimSendQueueItem(t.Context(), id); err == nil || item.ID != "" {
+			t.Errorf("%s: permitted delivery with unreadable marker", id)
+		}
+		var status, payload string
+		if err := a.db.QueryRow("SELECT status,mime_base64 FROM send_queue WHERE id=?", id).Scan(&status, &payload); err != nil || status == "delivered" || payload == "" {
+			t.Errorf("%s: status=%q payload length=%d err=%v", id, status, len(payload), err)
+		}
+	}
+}
+
+// The owner can renew the same token after recovery has read its candidates.
+func TestRecoverStaleSendQueueRespectsConcurrentRenewal(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	ids := []string{"exhausted", "accepted", "partial", "retry"}
+	for _, id := range ids {
+		insertStuckSendQueueRow(t, a, id, 1, 2, "cGF5bG9hZA==")
+	}
+	if _, err := a.db.Exec("UPDATE send_queue SET max_attempts=1 WHERE id='exhausted'"); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.writeSendQueueDeliveredMarker("accepted"); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.writeSendQueueDeferredMarker("partial", map[string]string{"person@example.com": "451 temporary"}); err != nil {
+		t.Fatal(err)
+	}
+	now := a.now().UTC()
+	// 续租在过期前取时，但写锁直到恢复扫描结束后才可用。原租约恰好在扫描时到期。
+	if _, err := a.db.Exec("UPDATE send_queue SET lease_until=?", queueTimestamp(now)); err != nil {
+		t.Fatal(err)
+	}
+	owner := &App{db: a.db}
+	owner.setNow(func() time.Time { return now.Add(-time.Second) })
+	ticks := 0
+	a.setNow(func() time.Time {
+		ticks++
+		// Recovery reads the cutoff and expiry before SELECT, then timestamps its writes.
+		if ticks == 3 {
+			for _, id := range ids {
+				ok, err := owner.renewSendQueueLease(sendQueueItem{ID: id, LeaseToken: "lease-" + id})
+				if err != nil || !ok {
+					t.Fatalf("renew %s: ok=%v err=%v", id, ok, err)
+				}
+			}
+		}
+		return now
+	})
+	if err := a.recoverStaleSendQueueItems(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if ticks < 3 {
+		t.Fatal("renewal did not run")
+	}
+	for _, id := range ids {
+		var status, token, payload string
+		if err := a.db.QueryRow("SELECT status,lease_token,mime_base64 FROM send_queue WHERE id=?", id).Scan(&status, &token, &payload); err != nil {
+			t.Fatal(err)
+		}
+		if status != "sending" || token != "lease-"+id || payload == "" {
+			t.Errorf("%s: status=%s token=%q payload=%d", id, status, token, len(payload))
+		}
+		has, err := a.hasSendQueueDeliveredMarker(id)
+		if err != nil || has != (id == "accepted" || id == "partial") {
+			t.Errorf("%s: marker=%v err=%v", id, has, err)
+		}
+	}
+	var n int
+	if err := a.db.QueryRow("SELECT COUNT(*) FROM send_audit_events").Scan(&n); err != nil || n != 0 {
+		t.Fatalf("spurious audit events=%d err=%v", n, err)
+	}
+}
+
+func TestRecoverStaleSendQueueSkipsFullBatchOfBrokenMarkers(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	for range 20 {
+		id := newID("broken")
+		insertStuckSendQueueRow(t, a, id, 1, 5, "cGF5bG9hZA==")
+		if err := a.writeSendQueueDeliveredMarker(id); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(a.sendQueueDeliveredMarkerPath(id), []byte("{"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	insertStuckSendQueueRow(t, a, "legacy", 1, 5, "cGF5bG9hZA==")
+	if _, err := a.db.Exec("UPDATE send_queue SET lease_until=NULL WHERE id='legacy'"); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := a.recoverStaleSendQueueItems(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if status, _, _, _ := queueRow(t, a, "legacy"); status != "queued" {
+		t.Fatalf("legacy job starved: %s", status)
+	}
+	var preserved int
+	if err := a.db.QueryRow("SELECT COUNT(*) FROM send_queue WHERE status='sending' AND mime_base64<>'' AND attempt_count=1").Scan(&preserved); err != nil || preserved != 20 {
+		t.Fatalf("preserved=%d err=%v", preserved, err)
+	}
+}
+
+func TestSendQueueDeliveryTimestampPreventsReplay(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	ctx := t.Context()
+	for _, status := range []string{"queued", "failed", "sending", "canceled"} {
+		id := "snd_stamped_" + status
+		insertStuckSendQueueRow(t, a, id, 1, 5, "eA==")
+		if _, err := a.db.Exec("UPDATE send_queue SET status=?,delivered_at=updated_at,sent_message_id=? WHERE id=?", status, id, id); err != nil {
+			t.Fatal(err)
+		}
+		if retry, err := a.smtpResubmitNeedsRequeue(ctx, id); err != nil || retry {
+			t.Errorf("%s: requeue=%t err=%v", status, retry, err)
+		}
+	}
+	if err := a.recoverStaleSendQueueItems(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if ids, err := a.dueSendQueueIDs(ctx); err != nil || len(ids) != 0 {
+		t.Errorf("due=%v err=%v", ids, err)
+	}
+	for _, status := range []string{"queued", "failed", "sending"} {
+		id := "snd_stamped_" + status
+		if _, err := a.claimSendQueueItem(ctx, id); !errors.Is(err, sql.ErrNoRows) {
+			t.Errorf("%s: claim err=%v", status, err)
+		}
+		var state string
+		if err := a.db.QueryRow("SELECT status FROM send_queue WHERE id=?", id).Scan(&state); err != nil || state != status {
+			t.Errorf("%s: new state=%q err=%v", status, state, err)
+		}
+	}
+}
+
+func TestSendQueueRejectsIncompleteEnvelope(t *testing.T) {
+	smtp := startQueueFakeSMTP(t)
+	a, id := queueFixture(t, smtp)
+	user, mb := defaultAdminUserAndMailbox(t, a)
+	for _, addresses := range [][]string{nil, {"ok@example.test", "bad"}, {"ok@example.test", "other\r\n@example.test"}} {
+		in := sendQueueInput{UserID: user.ID, MailboxID: mb.ID, MailFrom: mb.Address, HeaderFrom: mb.Address, Source: sendSourceWebmail, Recipients: addresses, MIMEBytes: []byte("Subject: example\r\n\r\nbody")}
+		if q, err := a.enqueueDelivery(t.Context(), &in, []localDeliveryJob{{sourceID: "source", target: mb.ID, payload: "{}"}}); !errors.Is(err, errInvalidRecipient) || q != "" {
+			t.Errorf("incomplete envelope accepted id=%q err=%v", q, err)
+		}
+	}
+	var local int
+	if err := a.db.QueryRow("SELECT COUNT(*) FROM local_delivery_jobs").Scan(&local); err != nil || local != 0 {
+		t.Errorf("partial local handoff jobs=%d err=%v", local, err)
+	}
+	for _, raw := range []string{"[]", "broken", jsonEncode([]string{"ok@example.test", "bad"})} {
+		if _, err := a.db.Exec("UPDATE send_queue SET status='queued',next_attempt_at='',recipients_json=? WHERE id=?", raw, id); err != nil {
+			t.Fatal(err)
+		}
+		a.processSendQueueItem(t.Context(), id)
+		status, _, reason, next := queueRow(t, a, id)
+		if status != "failed" || !strings.Contains(reason, "recipient") || next.Before(a.now().Add(sendQueueTerminalAttemptHorizon)) {
+			t.Errorf("envelope=%q status=%s reason=%q next=%v", raw, status, reason, next)
+		}
+	}
+	if attempts, _ := smtp.snapshot(); len(attempts) != 0 {
+		t.Fatalf("unexpected SMTP attempts: %v", attempts)
+	}
+}
+
+func TestSendQueueRecoversResultsWhileRelayDisabled(t *testing.T) {
+	smtp := startQueueFakeSMTP(t)
+	a, queued := queueFixture(t, smtp)
+	host, _ := smtp.addr()
+	a.updateConfig(func(c *Config) { c.SMTPHost = "" })
+	for id, marker := range map[string]sendQueueMarkerPayload{
+		"accepted": {},
+		"partial":  {Deferred: map[string]string{"person@example.com": "451 temporary"}},
+		"unknown":  {Unknown: true},
+	} {
+		insertStuckSendQueueRow(t, a, id, 1, 5, "YWJj")
+		marker.LeaseToken = "lease-" + id
+		if err := a.writeSendQueueMarker(id, marker); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range 2 {
+		if err := a.processDueSendQueue(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if status, n, _, _ := queueRow(t, a, queued); status != "queued" || n != 0 {
+		t.Fatalf("queued=%s attempts=%d", status, n)
+	}
+	if status, n, _, _ := queueRow(t, a, "accepted"); status != "delivered" || n != 1 {
+		t.Fatalf("accepted=%s attempts=%d", status, n)
+	}
+	if status, n, reason, next := queueRow(t, a, "partial"); status != "failed" || n != 1 || !next.After(a.now()) || !strings.Contains(reason, "451") {
+		t.Fatalf("partial=%s attempts=%d error=%q next=%v", status, n, reason, next)
+	}
+	if status, n, reason, _ := queueRow(t, a, "unknown"); status != "failed" || n != 1 || !sendQueueFailureOutcomeUnknown(reason) {
+		t.Fatalf("unknown=%s attempts=%d error=%q", status, n, reason)
+	}
+	if calls, _ := smtp.snapshot(); len(calls) != 0 {
+		t.Fatal("SMTP used while disabled")
+	}
+	a.updateConfig(func(c *Config) { c.SMTPHost = host })
+	if err := a.processDueSendQueue(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if status, n, _, _ := queueRow(t, a, queued); status != "delivered" || n != 1 {
+		t.Fatalf("resumed=%s attempts=%d", status, n)
+	}
+	if calls, accepted := smtp.snapshot(); len(calls) != 1 || accepted != 1 {
+		t.Fatalf("SMTP=%v accepted=%d", calls, accepted)
+	}
+}
+
+func TestSendQueueDisablingRelayDuringClaimRefundsAttempt(t *testing.T) {
+	smtp := startQueueFakeSMTP(t)
+	a, id := queueFixture(t, smtp)
+	if _, err := a.db.Exec("UPDATE send_queue SET max_attempts=1 WHERE id=?", id); err != nil {
+		t.Fatal(err)
+	}
+	now := a.now().UTC()
+	ticks := 0
+	a.setNow(func() time.Time {
+		ticks++
+		if ticks == 2 {
+			a.updateConfig(func(c *Config) { c.SMTPHost = " " })
+		}
+		return now
+	})
+	a.processSendQueueItem(t.Context(), id)
+	status, n, reason, _ := queueRow(t, a, id)
+	if calls, _ := smtp.snapshot(); ticks < 2 || len(calls) != 0 || status != "queued" || n != 0 || reason != "" {
+		t.Fatalf("SMTP=%v status=%s attempts=%d error=%q", calls, status, n, reason)
+	}
+	host, _ := smtp.addr()
+	a.updateConfig(func(c *Config) { c.SMTPHost = host })
+	a.processSendQueueItem(t.Context(), id)
+	if status, n, _, _ := queueRow(t, a, id); status != "delivered" || n != 1 {
+		t.Fatalf("resumed=%s attempts=%d", status, n)
 	}
 }

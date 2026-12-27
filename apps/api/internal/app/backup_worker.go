@@ -105,14 +105,13 @@ func (a *App) monitorBackupUpload(ctx context.Context, lease backupLease, cancel
 			}
 			return
 		}
-		if registry.Active == nil || registry.Active.Token != lease.Token || !registry.Active.Until.After(a.now()) {
+		if registry.Active == nil || registry.Active.ID != lease.ID || registry.Active.Token != lease.Token || !registry.Active.Until.After(a.now()) {
 			if ctx.Err() == nil {
 				fail("lease_lost")
 			}
 			return
 		}
-		registry.Active.Until = a.now().Add(backupLeaseTTL)
-		if err := a.backupCAS(ctx, a.db, backupRegistryKey, raw, registry); err != nil {
+		if err := a.renewBackupLease(ctx, registry, raw); err != nil {
 			if errors.Is(err, errBackupConflict) {
 				continue
 			}
@@ -130,10 +129,26 @@ func (a *App) monitorBackupUpload(ctx context.Context, lease backupLease, cancel
 	}
 }
 
-func (a *App) runBackupUpload(parent context.Context, lease backupLease) {
-	job, _, err := a.backupReadJob(parent, lease.ID)
+func (a *App) renewBackupLease(ctx context.Context, registry backupRegistry, raw string) error {
+	until := registry.Active.Until
+	tx, err := a.db.BeginTx(ctx, nil)
 	if err != nil {
-		// 租约已经拿到却读不出 job：只能等 TTL 过期回收，这里至少留下是谁失败了。
+		return err
+	}
+	registry.Active.Until = a.now().Add(backupLeaseTTL)
+	err = a.backupCAS(ctx, tx, backupRegistryKey, raw, registry)
+	return a.endBackupLeaseWrite(tx, until, err)
+}
+
+func (a *App) runBackupUpload(parent context.Context, lease backupLease) {
+	// A process can be suspended between claim and dispatch. Check ownership
+	// before the first provider call, without waiting for the heartbeat.
+	store := backupTransferStore{app: a, lease: lease, allowCancellation: true}
+	_, _, job, _, err := store.active(parent)
+	if err != nil {
+		if errors.Is(err, errBackupConflict) {
+			return
+		}
 		a.log.Warn("failed to load claimed backup job", "job", lease.ID, "error", err)
 		return
 	}
@@ -144,10 +159,11 @@ func (a *App) runBackupUpload(parent context.Context, lease backupLease) {
 	var results []storage.Result
 	var retention []backupRetentionResult
 	code := ""
-	if backupJobKind(job) == "discover" {
+	if job.CancelRequested {
+		code = "user_cancelled"
+	} else if backupJobKind(job) == "discover" {
 		results, code = a.executeBackupDiscovery(ctx, lease, job)
-	}
-	if backupJobKind(job) == "snapshot" && job.Artifact.ID == "" {
+	} else if backupJobKind(job) == "snapshot" && job.Artifact.ID == "" {
 		job, code = a.createBackupArtifact(ctx, lease, job)
 	}
 	if code == "" && backupJobKind(job) != "discover" {
@@ -304,7 +320,7 @@ func (a *App) executeBackupUpload(ctx context.Context, job backupJob, leases ...
 	return ordered, code
 }
 
-func (a *App) guardBackupRecoveryIndex(ctx context.Context, lease backupLease, target backupTarget) error {
+func (a *App) checkBackupTransferTarget(ctx context.Context, target backupTarget) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -312,23 +328,26 @@ func (a *App) guardBackupRecoveryIndex(ctx context.Context, lease backupLease, t
 	if err != nil {
 		return err
 	}
-	matched := false
 	for _, record := range vault.Items {
 		if record.Config.ID == target.ID && !record.Config.Disabled && backupTargetFingerprint(record) == target.Fingerprint {
-			matched = true
+			// The Drive client can rotate without changing the destination vault.
+			var drive backupDriveGuard
+			if drive.accepts(ctx, a, record) {
+				return ctx.Err()
+			}
 			break
 		}
 	}
-	if !matched {
-		return errBackupConflict
+	return errBackupConflict
+}
+
+func (a *App) guardBackupRecoveryIndex(ctx context.Context, lease backupLease, target backupTarget) error {
+	if err := a.checkBackupTransferTarget(ctx, target); err != nil {
+		return err
 	}
-	registry, _, err := a.backupRegistry(ctx)
-	if err != nil || registry.Active == nil || registry.Active.ID != lease.ID || registry.Active.Token != lease.Token || !registry.Active.Until.After(a.now()) {
-		return errBackupConflict
-	}
-	job, _, err := a.backupReadJob(ctx, lease.ID)
-	if err != nil || job.Status != "running" || job.WorkerToken != lease.Token || job.CancelRequested {
-		return errBackupConflict
+	store := backupTransferStore{app: a, lease: lease}
+	if _, _, _, _, err := store.active(ctx); err != nil {
+		return err
 	}
 	return ctx.Err()
 }
@@ -346,13 +365,27 @@ retryFinish:
 		if err != nil {
 			return err
 		}
-		if job.Status != "running" || job.WorkerToken != lease.Token || registry.Active == nil || registry.Active.Token != lease.Token || !registry.Active.Until.After(a.now()) {
+		if job.Status != "running" || job.WorkerToken != lease.Token || registry.Active == nil || registry.Active.ID != lease.ID || registry.Active.Token != lease.Token || !registry.Active.Until.After(a.now()) {
 			return errBackupConflict
 		}
 		now := a.now().UTC()
 		job.CompletedAt = &now
 		job.Phase = "completed"
-		job.Results = results
+		// Resume reports include receipts from skipped destinations. They are
+		// history, not new uploads, and their copies may already be gone.
+		carried := make(map[string]bool)
+		if job.ResumeCount > 0 {
+			for _, previous := range job.Results {
+				if previous.State == "succeeded" {
+					carried[previous.DestinationID] = true
+				}
+			}
+		}
+		// A resumed transfer can fail before the uploader produces a report.
+		// Its previous receipts still own remote objects and must survive.
+		if job.ResumeCount == 0 || len(results) != 0 || code == "" {
+			job.Results = results
+		}
 		if len(retention) > 0 {
 			job.Retention = retention[0]
 		}
@@ -368,7 +401,7 @@ retryFinish:
 		}
 		job.Status = "failed"
 		succeeded := 0
-		for _, r := range results {
+		for _, r := range job.Results {
 			if r.State == "succeeded" {
 				succeeded++
 			}
@@ -387,7 +420,7 @@ retryFinish:
 		job.WorkerToken = ""
 		// Last-success applies only to the same destination configuration. A
 		// renamed/disabled target retains history; a new endpoint/key does not.
-		vault, _, err := a.loadBackupDestinationState(ctx)
+		vault, vaultRaw, err := a.loadBackupDestinationState(ctx)
 		if err != nil {
 			return err
 		}
@@ -401,6 +434,9 @@ retryFinish:
 			}
 		}
 		for _, r := range results {
+			if carried[r.DestinationID] || job.Pruned[r.DestinationID].State != "" {
+				continue
+			}
 			if backupJobKind(job) != "restore" && backupJobKind(job) != "discover" && r.State == "succeeded" && r.CompletedAt != nil {
 				for _, t := range job.Targets {
 					if t.ID == r.DestinationID && current[t.ID] == t.Fingerprint {
@@ -409,6 +445,12 @@ retryFinish:
 							created := previous.CreatedAt
 							if created.IsZero() {
 								previousJob, _, err := a.backupReadJob(ctx, previous.JobID)
+								// Missing or corrupt history cannot establish which job
+								// is newer. Preserve the pointer and finish this upload.
+								if errors.Is(err, errBackupMissing) || errors.Is(err, errBackupInvalid) || errors.Is(err, errBackupKey) {
+									a.log.Warn("keeping previous backup success with unavailable history", "job", job.ID, "previous_job", previous.JobID, "error", err)
+									continue
+								}
 								if err != nil {
 									a.log.Warn("backup previous success job unavailable; retrying result persistence", "job", job.ID, "previous_job", previous.JobID, "error", err)
 									retryErr = err
@@ -427,20 +469,22 @@ retryFinish:
 				}
 			}
 		}
+		until := registry.Active.Until
 		registry.Active = nil
 		tx, err := a.db.BeginTx(ctx, nil)
 		if err != nil {
 			return err
 		}
 		err = a.backupCAS(ctx, tx, backupRegistryKey, registryRaw, registry)
+		// A destination edit between the read and commit invalidates the
+		// success bindings. Retry with the new vault without rewriting it.
+		if err == nil && vaultRaw != "" {
+			err = a.backupCASCompare(ctx, tx, backupDestinationSetting, vaultRaw)
+		}
 		if err == nil {
 			err = a.backupCAS(ctx, tx, backupJobPrefix+job.ID, raw, job)
 		}
-		if err == nil {
-			err = tx.Commit()
-		} else {
-			tx.Rollback()
-		}
+		err = a.endBackupLeaseWrite(tx, until, err)
 		if !errors.Is(err, errBackupConflict) {
 			return err
 		}

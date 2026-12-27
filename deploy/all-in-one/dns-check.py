@@ -6,8 +6,10 @@ import secrets
 import socket
 import struct
 import sys
+import time
 
 LOCAL = "127.0.0.1:5353"
+TCP_TIMEOUT = 1.25
 
 
 def endpoint(value):
@@ -21,11 +23,86 @@ def endpoint(value):
     return socket.AF_INET6 if address.version == 6 else socket.AF_INET, host, int(port)
 
 
+def read_name(data, offset):
+    """Return the end of a wire name and whether it denotes the root."""
+    end = None
+    size = 1  # terminating zero
+    limit = len(data)
+    while offset < limit:
+        length = data[offset]
+        if length == 0:
+            return end or offset + 1, size == 1
+        if length & 0xC0 == 0xC0 and offset + 1 < limit:
+            # Pointers reference a prior suffix. Never follow a cycle or read
+            # through the pointer that led to this suffix.
+            end = end or offset + 2
+            limit = offset
+            offset = ((length & 0x3F) << 8) | data[offset + 1]
+            if offset < 12:
+                break
+            continue
+        if length > 63:
+            break
+        size += length + 1
+        if size > 255:
+            break
+        offset += length + 1
+    raise ValueError("invalid DNS name")
+
+
+def check_answers(data, offset, answers):
+    found = False
+    for _ in range(answers):
+        offset, root = read_name(data, offset)
+        if offset + 10 > len(data):
+            raise ValueError("truncated DNS record")
+        kind, cls, _, length = struct.unpack_from("!HHIH", data, offset)
+        offset += 10
+        end = offset + length
+        if end > len(data):
+            raise ValueError("truncated DNS record")
+        if root and kind == 2 and cls == 1:
+            name_end, empty = read_name(data, offset)
+            if name_end != end or empty:
+                raise ValueError("invalid root NS record")
+            found = True
+        offset = end
+    if not found:
+        raise ValueError("missing root NS record")
+
+
+def tcp_reply(family, address, packet):
+    # The length prefix, payload and connection all share one deadline.
+    deadline = time.monotonic() + TCP_TIMEOUT
+    with socket.socket(family, socket.SOCK_STREAM) as sock:
+        def set_remaining():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("DNS TCP response timed out")
+            sock.settimeout(remaining)
+
+        def read_exactly(size):
+            result = bytearray()
+            while len(result) < size:
+                set_remaining()
+                chunk = sock.recv(size - len(result))
+                if not chunk:
+                    raise ValueError("truncated DNS reply")
+                result.extend(chunk)
+            return result
+
+        set_remaining()
+        sock.connect(address)
+        set_remaining()
+        sock.sendall(struct.pack("!H", len(packet)) + packet)
+        return read_exactly(struct.unpack("!H", read_exactly(2))[0])
+
+
 def probe(value):
     family, host, port = endpoint(value)
     ident = secrets.randbelow(65536)
     # Root NS is independent of any third-party probe domain. DO requests DNSSEC;
-    # AD plus a nonempty answer proves that a validating resolver answered.
+    # Require the resolver’s AD bit and a complete root NS answer.
     question = b"\0" + struct.pack("!HH", 2, 1)
     edns = b"\0" + struct.pack("!HHIH", 41, 1232, 0x8000, 0)
     packet = struct.pack("!6H", ident, 0x0100, 1, 0, 0, 1) + question + edns
@@ -34,32 +111,17 @@ def probe(value):
         sock.connect((host, port))
         sock.send(packet)
         data = sock.recv(16384)
-    if len(data) >= 4 and struct.unpack("!H", data[2:4])[0] & 0x0200:
-        # TC set: the UDP answer was truncated; retry the same query over TCP.
-        with socket.socket(family, socket.SOCK_STREAM) as sock:
-            sock.settimeout(1.25)
-            sock.connect((host, port))
-            sock.sendall(struct.pack("!H", len(packet)) + packet)
-            header = b""
-            while len(header) < 2:
-                chunk = sock.recv(2 - len(header))
-                if not chunk:
-                    raise ValueError("truncated DNS reply")
-                header += chunk
-            length = struct.unpack("!H", header)[0]
-            data = b""
-            while len(data) < length:
-                chunk = sock.recv(length - len(data))
-                if not chunk:
-                    raise ValueError("truncated DNS reply")
-                data += chunk
+    if len(data) >= 12 and data[:2] == packet[:2] and data[2] & 0x82 == 0x82:
+        # QR and TC set for this transaction: retry the truncated query over TCP.
+        data = tcp_reply(family, (host, port), packet)
     if len(data) < 12 + len(question):
         raise ValueError("truncated DNS reply")
     reply_id, flags, questions, answers, _, _ = struct.unpack("!6H", data[:12])
-    if (reply_id != ident or flags & 0x8000 == 0 or flags & 0x0200
+    if (reply_id != ident or flags & 0xF800 != 0x8000 or flags & 0x0200
             or flags & 0x000F or flags & 0x0020 == 0
             or questions != 1 or answers == 0 or data[12:12 + len(question)] != question):
         raise ValueError("recursive DNS returned no validated root NS answer")
+    check_answers(data, 12 + len(question), answers)
 
 
 def main():

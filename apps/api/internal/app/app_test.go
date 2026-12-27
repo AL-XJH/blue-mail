@@ -458,41 +458,29 @@ func createTestMailbox(t *testing.T, admin *testClient, domainID, localPart, dis
 }
 
 func createTestAPIToken(t *testing.T, client *testClient, name string) string {
-	return createTestAPITokenWithScopes(t, client, name, nil)
+	t.Helper()
+	var me struct{ User User }
+	if code := client.do("GET", "/api/me", nil, &me); code != http.StatusOK {
+		t.Fatalf("load token owner code=%d", code)
+	}
+	scopes := []string{"messages:read", "messages:send", "messages:manage"}
+	if userHasAdminAccess(&me.User) {
+		scopes = []string{"*"}
+	}
+	return createTestAPITokenWithScopes(t, client, name, scopes)
 }
 
 func createTestAPITokenWithScopes(t *testing.T, client *testClient, name string, scopes []string) string {
 	t.Helper()
 	var resp struct {
-		Token string   `json:"token"`
-		Item  APIToken `json:"item"`
+		Token string
+		Item  APIToken
 	}
-	// 签发 token 现在要求当前密码。测试里只有两个口令：管理员 ChangeMe123!、
-	// 邮箱用户 Password123!；命中后失败计数会被清掉，不会累积到限速。
-	for _, password := range []string{"ChangeMe123!", "Password123!"} {
-		// 决策4：普通用户不能签发 "*"，默认改签普通用户可用的 messages:* 。
-		defaultScopes := []string{"*"}
-		if password != "ChangeMe123!" {
-			defaultScopes = []string{"messages:read", "messages:send", "messages:manage"}
-		}
-		payload := map[string]any{"name": name, "scopes": defaultScopes, "currentPassword": password}
-		if scopes != nil {
-			payload["scopes"] = scopes
-		}
-		code := client.do("POST", "/api/me/api-tokens", payload, &resp)
-		if code == http.StatusUnauthorized {
-			continue
-		}
-		if code != http.StatusCreated {
-			t.Fatalf("create api token code=%d resp=%+v", code, resp)
-		}
-		if resp.Token == "" || resp.Item.ID == "" || resp.Item.Name != name {
-			t.Fatalf("api token response=%+v", resp)
-		}
-		return resp.Token
+	payload := map[string]any{"name": name, "scopes": scopes, "currentPassword": client.password}
+	if code := client.do("POST", "/api/me/api-tokens", payload, &resp); code != http.StatusCreated || resp.Token == "" || resp.Item.ID == "" || resp.Item.Name != name {
+		t.Fatalf("create api token %q code=%d", name, code)
 	}
-	t.Fatalf("create api token: no candidate password accepted")
-	return ""
+	return resp.Token
 }
 
 func updateRegularPermissionGroup(t *testing.T, admin *testClient, permissions []string) PermissionGroup {

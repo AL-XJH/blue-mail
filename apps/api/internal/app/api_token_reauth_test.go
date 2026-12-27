@@ -5,6 +5,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 // API token 绕过 2FA、默认有效期 90 天，只凭会话就能签发等于给被盗会话
@@ -92,5 +93,106 @@ func TestAuthEndpointsRejectOversizedBody(t *testing.T) {
 	// 会先返回 403，所以只对登录做这条断言。
 	if code := client.do("POST", "/api/auth/login", map[string]any{"email": huge, "password": huge}, &map[string]any{}); code != http.StatusBadRequest {
 		t.Fatalf("oversized login body code=%d, want 400", code)
+	}
+}
+
+func TestAPITokenWriteRollsBackVerificationCode(t *testing.T) {
+	a, client, _ := newAdminPaginationTest(t)
+	now := time.Now().UTC()
+	a.setNow(func() time.Time { return now })
+	seed, err := newTOTPSecret()
+	if err != nil {
+		t.Fatal(err)
+	}
+	encrypted, err := a.encryptTOTPSecret(seed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.db.Exec("UPDATE users SET two_factor_enabled=1,two_factor_secret=? WHERE email=?", encrypted, a.config().AdminEmail); err != nil {
+		t.Fatal(err)
+	}
+	path := "/api/me/api-tokens"
+	payload := map[string]any{"name": "automation", "scopes": []string{"messages:read"}, "currentPassword": a.config().AdminPassword}
+	for _, operation := range []string{"INSERT", "UPDATE"} {
+		code, err := generateTOTP(seed, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		payload["twoFactorCode"] = code
+		if _, err := a.db.Exec("CREATE TRIGGER fail_token BEFORE " + operation + " ON api_tokens BEGIN SELECT RAISE(ABORT,'synthetic failure'); END"); err != nil {
+			t.Fatal(err)
+		}
+		if status := client.do("POST", path, payload, nil); status != 500 {
+			t.Fatalf("%s failure=%d", operation, status)
+		}
+		if _, err := a.db.Exec("DROP TRIGGER fail_token"); err != nil {
+			t.Fatal(err)
+		}
+		if operation == "INSERT" {
+			var out struct{ Item APIToken }
+			if status := client.do("POST", path, payload, &out); status != 201 || out.Item.ID == "" {
+				t.Fatalf("retry create status=%d", status)
+			}
+			if status := client.do("POST", path, payload, nil); status != 401 {
+				t.Fatalf("replayed code status=%d", status)
+			}
+			path += "/" + out.Item.ID
+			now = now.Add(30 * time.Second)
+			payload["scopes"] = []string{"*"}
+		} else {
+			var out APIToken
+			if status := client.do("POST", path, payload, &out); status != 200 || len(out.Scopes) != 1 || out.Scopes[0] != "*" {
+				t.Fatalf("retry update status=%d scopes=%v", status, out.Scopes)
+			}
+		}
+	}
+}
+
+func TestAPITokenRechecksAccountBeforeIssue(t *testing.T) {
+	for _, tc := range []struct {
+		change string
+		want   int
+	}{{"password_hash='changed'", 409}, {"disabled=1", 409}, {"role='user'", 403}} {
+		t.Run(tc.change, func(t *testing.T) {
+			a := newTestApp(t)
+			user, _ := defaultAdminUserAndMailbox(t, a)
+			instance := interleaveBeforeTransaction(t, a, func() {
+				if _, err := a.db.Exec("UPDATE users SET "+tc.change+" WHERE id=?", user.ID); err != nil {
+					t.Fatal(err)
+				}
+			})
+			w := httptest.NewRecorder()
+			body := jsonEncode(map[string]any{"name": "test", "currentPassword": a.config().AdminPassword, "scopes": []string{"*"}})
+			req := adminMutationRequest(user, "/api/me/api-tokens", body)
+			cookie, err := a.insertSession(req, a.db, user.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.AddCookie(cookie)
+			instance.handleCreateAPIToken(w, req)
+			var n int
+			if err := a.db.QueryRow("SELECT COUNT(*) FROM api_tokens WHERE user_id=?", user.ID).Scan(&n); err != nil || w.Code != tc.want || n != 0 {
+				t.Fatalf("status=%d tokens=%d err=%v", w.Code, n, err)
+			}
+		})
+	}
+}
+
+func TestAPITokenRechecksSessionBeforeIssue(t *testing.T) {
+	for _, change := range []string{"DELETE FROM sessions", "UPDATE sessions SET expires_at='2000-01-01T00:00:00Z'"} {
+		a, client, _ := newAdminPaginationTest(t)
+		instance := interleaveBeforeTransaction(t, a, func() {
+			if _, err := a.db.Exec(change); err != nil {
+				t.Fatal(err)
+			}
+		})
+		req := httptest.NewRequest("POST", "/api/me/api-tokens", strings.NewReader(jsonEncode(map[string]any{"name": "session check", "currentPassword": a.config().AdminPassword, "scopes": []string{"messages:read"}})))
+		req.AddCookie(client.cookie)
+		w := httptest.NewRecorder()
+		instance.requireAuth(http.HandlerFunc(instance.handleCreateAPIToken)).ServeHTTP(w, req)
+		var count int
+		if err := a.db.QueryRow("SELECT count(*) FROM api_tokens").Scan(&count); err != nil || count != 0 || w.Code != 401 || w.Header().Get("X-BlueMail-Session") != "expired" {
+			t.Fatalf("%s status=%d count=%d err=%v", change, w.Code, count, err)
+		}
 	}
 }

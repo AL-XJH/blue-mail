@@ -35,7 +35,6 @@ import { BackupUploadPanel } from "@/components/backup-upload-panel"
 import { BackupDiscoveryPanel } from "@/components/backup-discovery-panel"
 import { BackupSchedulePanel } from "@/components/backup-schedule-panel"
 import { BackupRetentionPanel } from "@/components/backup-retention-panel"
-import { BackupDriveAuthorization } from "@/components/backup-drive-authorization"
 import { BackupRunNowButton } from "@/components/backup-run-now-button"
 import { BackupEncryptionSettings } from "@/components/backup-encryption-settings"
 import { useMe } from "@/hooks/use-me"
@@ -54,9 +53,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog"
-import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
-import { PasswordInput } from "@/components/ui/password-input"
 import {
   Select,
   SelectContent,
@@ -66,35 +63,15 @@ import {
 } from "@/components/ui/select"
 import { Switch } from "@/components/ui/switch"
 
-const emptyForm = {
-  name: "",
-  type: "s3" as "s3" | "webdav" | "drive",
-  disabled: false,
-  endpoint: "",
-  region: "auto",
-  bucket: "",
-  prefix: "",
-  pathStyle: true,
-  accessKeyId: "",
-  secretAccessKey: "",
-  sessionToken: "",
-  clearSessionToken: false,
-  url: "",
-  username: "",
-  password: "",
-}
+const BackupDestinationForm = React.lazy(() => import("@/components/backup-destination-form"))
+const BackupDriveAuthorization = React.lazy(() =>
+  import("@/components/backup-drive-authorization").then((module) => ({
+    default: module.BackupDriveAuthorization,
+  }))
+)
 
 function storageTypeName(type: BackupDestination["type"]) {
   return type === "s3" ? "S3" : type === "drive" ? "Google Drive" : "WebDAV"
-}
-
-function formFor(item?: BackupDestination) {
-  return {
-    ...emptyForm,
-    ...(item && { name: item.name, type: item.type, disabled: item.disabled }),
-    ...(item?.s3 || {}),
-    url: item?.webdav?.url || "",
-  }
 }
 
 function DestinationField({
@@ -132,12 +109,13 @@ export function BackupDestinationsSection() {
     retry: false,
   })
   const destinationsSpin = useMinSpin(destinations.isFetching)
-  const [editor, setEditor] = React.useState<{ id?: string; revision: string } | null>(null)
+  const [editor, setEditor] = React.useState<{ item?: BackupDestination; revision: string } | null>(
+    null
+  )
   const [deletion, setDeletion] = React.useState<{
     item: BackupDestination
     revision: string
   } | null>(null)
-  const [form, setForm] = React.useState(emptyForm)
   const [pending, setPending] = React.useState(false)
   const [error, setError] = React.useState("")
   const [selectedId, setSelectedId] = React.useState("")
@@ -166,7 +144,6 @@ export function BackupDestinationsSection() {
     if (!data) return
     if (editor && editor.revision !== data.revision) {
       setEditor(null)
-      setForm({ ...emptyForm }) // 配置已变化，旧表单（含密钥）不再保留。
       setError("备份配置已变化，请重新打开后重试")
     }
     if (deletion && deletion.revision !== data.revision) {
@@ -177,14 +154,12 @@ export function BackupDestinationsSection() {
 
   function closeEditor() {
     setEditor(null)
-    setForm({ ...emptyForm }) // No secrets in query/mutation caches or persistent browser storage.
     setError("")
   }
 
   function openEditor(item?: BackupDestination) {
     if (!data || pending) return
-    setForm(formFor(item))
-    setEditor({ id: item?.id, revision: data.revision })
+    setEditor({ item, revision: data.revision })
     setError("")
   }
 
@@ -222,44 +197,19 @@ export function BackupDestinationsSection() {
     }
   }
 
-  function submit(event: React.FormEvent<HTMLFormElement>) {
-    event.preventDefault()
+  function saveDestination(payload: BackupDestinationPayload) {
     if (!editor) return
-    if (!data || data.revision !== editor.revision) {
+    if (!data || data.revision !== payload.revision) {
       setEditor(null)
-      setForm({ ...emptyForm })
       setError("备份配置已变化，请重新打开后重试")
       return
     }
-    const payload: BackupDestinationPayload = {
-      revision: data.revision,
-      name: form.name,
-      type: form.type,
-      disabled: form.disabled,
-      ...(form.type === "s3"
-        ? {
-            s3: {
-              endpoint: form.endpoint,
-              region: form.region,
-              bucket: form.bucket,
-              prefix: form.prefix,
-              pathStyle: form.pathStyle,
-              accessKeyId: form.accessKeyId,
-              secretAccessKey: form.secretAccessKey,
-              sessionToken: form.sessionToken,
-              clearSessionToken: form.clearSessionToken,
-            },
-          }
-        : form.type === "webdav"
-          ? { webdav: { url: form.url, username: form.username, password: form.password } }
-          : { drive: {} }),
-    }
     void perform(
       () =>
-        editor.id
-          ? api.updateBackupDestination(editor.id, payload)
+        editor.item
+          ? api.updateBackupDestination(editor.item.id, payload)
           : api.createBackupDestination(payload),
-      !editor.id
+      !editor.item
     )
   }
 
@@ -605,13 +555,15 @@ export function BackupDestinationsSection() {
                     />
                   </dl>
                   {selected.type === "drive" && (
-                    <BackupDriveAuthorization
-                      key={selected.id}
-                      userId={me.data?.user.id || ""}
-                      destination={selected}
-                      revision={data.revision}
-                      editable={editable}
-                    />
+                    <React.Suspense fallback={<p role="status">{uiText("加载中...")}</p>}>
+                      <BackupDriveAuthorization
+                        key={selected.id}
+                        userId={me.data?.user.id || ""}
+                        destination={selected}
+                        revision={data.revision}
+                        editable={editable}
+                      />
+                    </React.Suspense>
                   )}
                   <BackupSchedulePanel
                     key={`schedule-${me.data?.user.id || ""}-${selected.id}`}
@@ -674,204 +626,22 @@ export function BackupDestinationsSection() {
           aria-describedby={undefined}
           data-blue-mail-i18n-ignore
         >
-          <form onSubmit={submit} className="space-y-4">
-            <DialogHeader>
-              <DialogTitle>{uiText(editor?.id ? "编辑备份地点" : "新增地点")}</DialogTitle>
-            </DialogHeader>
-            <div className="space-y-2">
-              <Label htmlFor="backup-name">{uiText("名称")}</Label>
-              <Input
-                id="backup-name"
-                value={form.name}
-                maxLength={128}
-                required
-                disabled={pending}
-                onChange={(e) => setForm({ ...form, name: e.target.value })}
+          <DialogHeader>
+            <DialogTitle>{uiText(editor?.item ? "编辑备份地点" : "新增地点")}</DialogTitle>
+          </DialogHeader>
+          {editor && (
+            <React.Suspense fallback={<p role="status">{uiText("加载中...")}</p>}>
+              <BackupDestinationForm
+                key={editor.item?.id}
+                item={editor.item}
+                revision={editor.revision}
+                pending={pending}
+                error={error}
+                closeEditor={closeEditor}
+                onSave={saveDestination}
               />
-            </div>
-            <div className="space-y-2">
-              <Label htmlFor="backup-type">{uiText("存储类型")}</Label>
-              <Select
-                value={form.type}
-                disabled={pending || !!editor?.id}
-                onValueChange={(type: "s3" | "webdav" | "drive") =>
-                  setForm({ ...emptyForm, name: form.name, type })
-                }
-              >
-                <SelectTrigger id="backup-type">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="s3">{"S3"}</SelectItem>
-                  <SelectItem value="webdav">{"WebDAV"}</SelectItem>
-                  <SelectItem value="drive">{"Google Drive"}</SelectItem>
-                </SelectContent>
-              </Select>
-            </div>
-            {editor?.id && form.type !== "drive" && (
-              <div role="status" className="rounded-md bg-muted/60 p-3 text-sm">
-                {uiText("凭据留空以保留；更换地址需重新填写，更新密钥对会清除旧会话令牌")}
-              </div>
-            )}
-            {form.type === "s3" ? (
-              <>
-                <div className="space-y-2">
-                  <Label htmlFor="backup-endpoint">{uiText("S3 端点")}</Label>
-                  <Input
-                    id="backup-endpoint"
-                    value={form.endpoint}
-                    type="url"
-                    required
-                    disabled={pending}
-                    onChange={(e) => setForm({ ...form, endpoint: e.target.value })}
-                  />
-                </div>
-                <div className="grid gap-4 sm:grid-cols-2">
-                  <div className="space-y-2">
-                    <Label htmlFor="backup-region">{uiText("区域")}</Label>
-                    <Input
-                      id="backup-region"
-                      value={form.region}
-                      required
-                      disabled={pending}
-                      onChange={(e) => setForm({ ...form, region: e.target.value })}
-                    />
-                  </div>
-                  <div className="space-y-2">
-                    <Label htmlFor="backup-bucket">{uiText("存储桶")}</Label>
-                    <Input
-                      id="backup-bucket"
-                      value={form.bucket}
-                      required
-                      disabled={pending}
-                      onChange={(e) => setForm({ ...form, bucket: e.target.value })}
-                    />
-                  </div>
-                </div>
-                <div className="space-y-2">
-                  <Label htmlFor="backup-prefix">{uiText("对象前缀")}</Label>
-                  <Input
-                    id="backup-prefix"
-                    value={form.prefix}
-                    disabled={pending}
-                    onChange={(e) => setForm({ ...form, prefix: e.target.value })}
-                  />
-                </div>
-                <div className="flex items-center gap-3">
-                  <Switch
-                    id="backup-path-style"
-                    checked={form.pathStyle}
-                    disabled={pending}
-                    onCheckedChange={(pathStyle) => setForm({ ...form, pathStyle })}
-                  />
-                  <Label htmlFor="backup-path-style">{uiText("路径式寻址")}</Label>
-                </div>
-                <div className="space-y-2">
-                  <Label htmlFor="backup-access-key">{uiText("访问密钥 ID")}</Label>
-                  <PasswordInput
-                    id="backup-access-key"
-                    value={form.accessKeyId}
-                    maxLength={8192}
-                    autoComplete="new-password"
-                    required={!editor?.id}
-                    disabled={pending}
-                    onChange={(e) => setForm({ ...form, accessKeyId: e.target.value })}
-                  />
-                </div>
-                <div className="space-y-2">
-                  <Label htmlFor="backup-secret-key">{uiText("访问密钥 Secret")}</Label>
-                  <PasswordInput
-                    id="backup-secret-key"
-                    value={form.secretAccessKey}
-                    maxLength={8192}
-                    autoComplete="new-password"
-                    required={!editor?.id}
-                    disabled={pending}
-                    onChange={(e) => setForm({ ...form, secretAccessKey: e.target.value })}
-                  />
-                </div>
-                <div className="space-y-2">
-                  <Label htmlFor="backup-session-token">{uiText("会话令牌（可选）")}</Label>
-                  <PasswordInput
-                    id="backup-session-token"
-                    value={form.sessionToken}
-                    maxLength={8192}
-                    autoComplete="new-password"
-                    disabled={pending || form.clearSessionToken}
-                    onChange={(e) => setForm({ ...form, sessionToken: e.target.value })}
-                  />
-                </div>
-                {editor?.id && (
-                  <div className="flex items-center gap-3">
-                    <Switch
-                      id="backup-clear-token"
-                      checked={form.clearSessionToken}
-                      disabled={pending}
-                      onCheckedChange={(clearSessionToken) =>
-                        setForm({ ...form, clearSessionToken, sessionToken: "" })
-                      }
-                    />
-                    <Label htmlFor="backup-clear-token">{uiText("清除已保存的会话令牌")}</Label>
-                  </div>
-                )}
-              </>
-            ) : form.type === "webdav" ? (
-              <>
-                <div className="space-y-2">
-                  <Label htmlFor="backup-dav-url">{uiText("WebDAV 目录地址")}</Label>
-                  <Input
-                    id="backup-dav-url"
-                    value={form.url}
-                    type="url"
-                    required
-                    disabled={pending}
-                    onChange={(e) => setForm({ ...form, url: e.target.value })}
-                  />
-                </div>
-                <div className="space-y-2">
-                  <Label htmlFor="backup-username">{uiText("用户名")}</Label>
-                  <PasswordInput
-                    id="backup-username"
-                    value={form.username}
-                    maxLength={8192}
-                    autoComplete="new-password"
-                    required={!editor?.id}
-                    disabled={pending}
-                    onChange={(e) => setForm({ ...form, username: e.target.value })}
-                  />
-                </div>
-                <div className="space-y-2">
-                  <Label htmlFor="backup-password">{uiText("密码")}</Label>
-                  <PasswordInput
-                    id="backup-password"
-                    value={form.password}
-                    maxLength={8192}
-                    autoComplete="new-password"
-                    required={!editor?.id}
-                    disabled={pending}
-                    onChange={(e) => setForm({ ...form, password: e.target.value })}
-                  />
-                </div>
-              </>
-            ) : (
-              <div role="status" className="rounded-md bg-muted/60 p-3 text-sm">
-                {uiText("保存地点后通过 Google OAuth 授权；无需填写网盘密码、令牌或文件夹 ID")}
-              </div>
-            )}
-            {error && (
-              <div role="alert" className="text-sm text-destructive">
-                {uiText(error)}
-              </div>
-            )}
-            <DialogFooter>
-              <Button type="button" variant="outline" disabled={pending} onClick={closeEditor}>
-                {uiText("取消")}
-              </Button>
-              <Button type="submit" disabled={pending}>
-                {uiText(pending ? "处理中..." : "保存")}
-              </Button>
-            </DialogFooter>
-          </form>
+            </React.Suspense>
+          )}
         </DialogContent>
       </Dialog>
       <Dialog

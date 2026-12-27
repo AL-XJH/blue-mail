@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -49,7 +50,7 @@ func (a *App) handleLogin(w http.ResponseWriter, r *http.Request) {
 				respondError(w, http.StatusInternalServerError, "登录失败，请稍后重试")
 				return
 			}
-			retryAfter, recordErr := a.recordLoginFailure(r.Context(), "", clientIP)
+			retryAfter, recordErr := a.recordRejectedLogin(r, "")
 			if recordErr != nil {
 				a.log.Warn("failed to record authentication failure", "stage", "totp", "error", recordErr)
 				respondError(w, http.StatusInternalServerError, "登录失败，请稍后重试")
@@ -63,14 +64,21 @@ func (a *App) handleLogin(w http.ResponseWriter, r *http.Request) {
 			respondError(w, http.StatusUnauthorized, "验证已过期，请重新登录")
 			return
 		}
-		user, secret, err := a.loadUserAuthByID(r.Context(), challenge.UserID)
-		if err != nil || user.Disabled || !user.TwoFactorEnabled || strings.TrimSpace(secret) == "" {
+		user, secret, stored, err := a.loadUserAuthWithStoredSecret(r.Context(), challenge.UserID)
+		// A failed account lookup or seed decryption is retryable. Preserve
+		// the challenge and do not charge the user's failure budget.
+		if err != nil && !errors.Is(err, errNotFound) || err == nil && !user.Disabled && user.TwoFactorEnabled && strings.TrimSpace(secret) == "" {
+			a.log.Warn("failed to load two-factor configuration", "error", err)
+			respondError(w, http.StatusInternalServerError, "登录失败，请稍后重试")
+			return
+		}
+		if err != nil || user.Disabled || !user.TwoFactorEnabled {
 			a.deleteLoginChallenge(r.Context(), challenge.ID)
 			account := ""
 			if user != nil {
 				account = user.Email
 			}
-			retryAfter, recordErr := a.recordLoginFailure(r.Context(), account, clientIP)
+			retryAfter, recordErr := a.recordRejectedLogin(r, account)
 			if recordErr != nil {
 				a.log.Warn("failed to record authentication failure", "stage", "totp", "error", recordErr)
 				respondError(w, http.StatusInternalServerError, "登录失败，请稍后重试")
@@ -93,37 +101,21 @@ func (a *App) handleLogin(w http.ResponseWriter, r *http.Request) {
 			respondLoginRateLimited(w, retryAfter)
 			return
 		}
-		totpOK, totpErr := a.consumeTOTP(r.Context(), user.ID, secret, req.TwoFactorCode)
+		cookie, totpErr := a.completeLoginChallenge(r, challenge, secret, stored, req.TwoFactorCode, nil)
+		if errors.Is(totpErr, errLoginChallengeInvalid) {
+			respondError(w, http.StatusUnauthorized, "验证已过期，请重新登录")
+			return
+		}
 		if totpErr != nil {
 			a.log.Warn("failed to verify two-factor code", "stage", "totp", "error", totpErr)
 			respondError(w, http.StatusInternalServerError, "登录失败，请稍后重试")
 			return
 		}
-		if !totpOK {
-			retryAfter, recordErr := a.recordLoginFailure(r.Context(), user.Email, clientIP)
-			if recordErr != nil {
-				a.log.Warn("failed to record authentication failure", "stage", "totp", "error", recordErr)
-				respondError(w, http.StatusInternalServerError, "登录失败，请稍后重试")
-				return
-			}
-			a.auditLoginAttempt("totp", "failed", user.Email, clientIP)
-			if retryAfter > 0 {
-				respondLoginRateLimited(w, retryAfter)
-				return
-			}
-			// 同一个挑战连续试错到上限就作废，逼回密码 + Turnstile 那一关。
-			if a.bumpLoginChallengeAttempts(r.Context(), challenge.ID) {
-				respondError(w, http.StatusUnauthorized, "验证码错误次数过多，请重新登录")
-				return
-			}
-			respondError(w, http.StatusUnauthorized, "验证码错误")
+		if cookie == nil {
+			a.recordChallengeFailure(w, r, "totp", user.Email, challenge.ID)
 			return
 		}
-		a.deleteLoginChallenge(r.Context(), challenge.ID)
-		if err := a.issueSession(w, r, user.ID); err != nil {
-			respondError(w, http.StatusInternalServerError, "登录失败，请稍后重试")
-			return
-		}
+		http.SetCookie(w, cookie)
 		if err := a.clearLoginAccountFailures(r.Context(), user.Email); err != nil {
 			a.log.Warn("failed to clear authentication failures", "stage", "totp", "error", err)
 		}
@@ -144,7 +136,8 @@ func (a *App) handleLogin(w http.ResponseWriter, r *http.Request) {
 		respondLoginRateLimited(w, retryAfter)
 		return
 	}
-	if err := a.verifyTurnstile(r.Context(), req.TurnstileToken, r.RemoteAddr); err != nil {
+	verified := a.config()
+	if err := a.verifyTurnstileWithConfig(r.Context(), verified, req.TurnstileToken, r.RemoteAddr); err != nil {
 		outcome := "failed"
 		if errors.Is(err, errTurnstileUnavailable) {
 			outcome = "unavailable"
@@ -165,7 +158,7 @@ func (a *App) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	passwordValid := bcrypt.CompareHashAndPassword(hash, []byte(req.Password)) == nil
 	if !validUser || !passwordValid {
-		retryAfter, recordErr := a.recordLoginFailure(r.Context(), email, clientIP)
+		retryAfter, recordErr := a.recordRejectedLogin(r, email)
 		if recordErr != nil {
 			a.log.Warn("failed to record authentication failure", "stage", "password", "error", recordErr)
 			respondError(w, http.StatusInternalServerError, "登录失败，请稍后重试")
@@ -179,32 +172,37 @@ func (a *App) handleLogin(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusUnauthorized, "邮箱或密码错误")
 		return
 	}
-	if err := a.attachUserAuthorization(r.Context(), user); err != nil {
+	if !user.TwoFactorEnabled {
+		if err := a.attachUserAuthorization(r.Context(), user); err != nil {
+			respondError(w, http.StatusInternalServerError, "登录失败，请稍后重试")
+			return
+		}
+	}
+	cookie, challengeToken, err := a.finishFirstFactor(r, user, passwordHash, nil, func() error {
+		if !turnstilePolicySatisfied(verified, a.config()) {
+			return errTurnstileRequired
+		}
+		return nil
+	})
+	if errors.Is(err, errTurnstileRequired) {
+		respondTurnstileError(w, err)
+		return
+	}
+	if errors.Is(err, errAuthenticationFailed) {
+		respondError(w, http.StatusUnauthorized, "邮箱或密码错误")
+		return
+	}
+	if err != nil {
+		a.log.Error("failed to finish password login", "error", err)
 		respondError(w, http.StatusInternalServerError, "登录失败，请稍后重试")
 		return
 	}
-	if user.TwoFactorEnabled {
-		// 用户已经绑定 2FA 就必须挑战，不能因为全局开关被关掉（或运维误关）
-		// 只凭密码发会话；密钥缺失时失败关闭，绝不降级成单因子。
-		_, secret, secretErr := a.loadUserAuthByID(r.Context(), user.ID)
-		if secretErr != nil || strings.TrimSpace(secret) == "" {
-			a.log.Error("two-factor enabled but secret is unavailable", "user", user.ID, "error", secretErr)
-			respondError(w, http.StatusInternalServerError, "验证码配置异常，请联系管理员")
-			return
-		}
-		challengeToken, err := a.createLoginChallenge(r.Context(), user.ID)
-		if err != nil {
-			respondError(w, http.StatusInternalServerError, "验证码生成失败，请稍后重试")
-			return
-		}
+	if challengeToken != "" {
 		a.auditPasswordStageSuccess(user.Email, clientIP, true)
 		respondJSON(w, http.StatusOK, map[string]any{"twoFactorRequired": true, "challengeToken": challengeToken})
 		return
 	}
-	if err := a.issueSession(w, r, user.ID); err != nil {
-		respondError(w, http.StatusInternalServerError, "登录失败，请稍后重试")
-		return
-	}
+	http.SetCookie(w, cookie)
 	if err := a.clearLoginAccountFailures(r.Context(), user.Email); err != nil {
 		a.log.Warn("failed to clear authentication failures", "stage", "password", "error", err)
 	}
@@ -213,6 +211,125 @@ func (a *App) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	a.auditPasswordStageSuccess(user.Email, clientIP, false)
 	respondJSON(w, http.StatusOK, map[string]any{"user": user})
+}
+
+// Password hashing and OAuth exchange happen outside the transaction. Recheck
+// the verified credential under the same user lock used by account resets so
+// neither a session nor a challenge can be issued after revocation.
+func (a *App) finishFirstFactor(r *http.Request, user *User, verifiedHash string, profile *linuxDoProfile, checkPolicy func() error) (*http.Cookie, string, error) {
+	ctx := r.Context()
+	tx, err := a.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, "", err
+	}
+	defer tx.Rollback()
+	lock := ""
+	switch a.config().DBDriver {
+	case databaseDriverMySQL, databaseDriverPostgres:
+		lock = " FOR UPDATE"
+	}
+	var hash, stored string
+	var enabled int
+	err = tx.QueryRowContext(ctx, "SELECT password_hash,two_factor_enabled,two_factor_secret FROM users WHERE id=? AND email=? AND disabled=0"+lock, user.ID, user.Email).Scan(&hash, &enabled, &stored)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, "", errAuthenticationFailed
+	}
+	if err != nil {
+		return nil, "", err
+	}
+	if intBool(enabled) != user.TwoFactorEnabled {
+		return nil, "", errAuthenticationFailed
+	}
+	if profile == nil {
+		if verifiedHash == "" || hash != verifiedHash {
+			return nil, "", errAuthenticationFailed
+		}
+	} else {
+		var bound int
+		err = tx.QueryRowContext(ctx, "SELECT 1 FROM oauth_identities WHERE provider=? AND subject=? AND user_id=?"+lock, linuxDoProvider, profile.Subject, user.ID).Scan(&bound)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, "", errAuthenticationFailed
+		}
+		if err != nil {
+			return nil, "", err
+		}
+		if _, err = tx.ExecContext(ctx, "UPDATE oauth_identities SET username=?,updated_at=? WHERE provider=? AND subject=? AND user_id=?", profile.Username, a.now().UTC().Format(time.RFC3339Nano), linuxDoProvider, profile.Subject, user.ID); err != nil {
+			return nil, "", err
+		}
+	}
+	var cookie *http.Cookie
+	var challenge string
+	if user.TwoFactorEnabled {
+		secret, secretErr := a.decryptTOTPSecret(stored)
+		if secretErr != nil || strings.TrimSpace(secret) == "" {
+			return nil, "", errors.New("two-factor secret unavailable")
+		}
+		challenge, err = a.insertLoginChallenge(ctx, tx, user.ID)
+	} else {
+		cookie, err = a.insertSession(r, tx, user.ID)
+	}
+	if err != nil {
+		return nil, "", err
+	}
+	// Session and challenge inserts may themselves block. Check the policy
+	// which authorized this first factor after the last database write.
+	if err := checkPolicy(); err != nil {
+		return nil, "", err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, "", err
+	}
+	return cookie, challenge, nil
+}
+
+// A nil cookie with no error means the code did not match or was already used.
+// Consume the step, challenge and session in one transaction so a failed write
+// leaves the challenge usable and a concurrent revocation cannot issue a cookie.
+func (a *App) completeLoginChallenge(r *http.Request, challenge *loginChallenge, secret, stored, code string, linuxDoClient *Config) (*http.Cookie, error) {
+	ctx := r.Context()
+	tx, err := a.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	ok, err := a.consumeTOTPIn(ctx, tx, challenge.UserID, secret, code)
+	if err != nil || !ok {
+		return nil, err
+	}
+	// The counter update holds the user row until commit. Compare the exact
+	// stored seed, including the nonce of encrypted configurations.
+	var current string
+	err = tx.QueryRowContext(ctx, "SELECT two_factor_secret FROM users WHERE id=? AND disabled=0 AND two_factor_enabled=1", challenge.UserID).Scan(&current)
+	if errors.Is(err, sql.ErrNoRows) || err == nil && current != stored {
+		return nil, errLoginChallengeInvalid
+	}
+	if err != nil {
+		return nil, err
+	}
+	result, err := tx.ExecContext(ctx, "DELETE FROM login_challenges WHERE id=? AND user_id=? AND attempts<?", challenge.ID, challenge.UserID, loginChallengeMaxAttempts)
+	if err != nil {
+		return nil, err
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return nil, err
+	}
+	if n != 1 || !challenge.ExpiresAt.After(a.now()) {
+		return nil, errLoginChallengeInvalid
+	}
+	cookie, err := a.insertSession(r, tx, challenge.UserID)
+	if err != nil {
+		return nil, err
+	}
+	// A blocked session insert must not extend the challenge lifetime or
+	// authorize an in-flight Linux.do login after its client was replaced.
+	if !challenge.ExpiresAt.After(a.now()) || linuxDoClient != nil && !sameLinuxDoClient(linuxDoClient, a.config()) {
+		return nil, errLoginChallengeInvalid
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return cookie, nil
 }
 
 func (a *App) loadLoginUserByEmail(ctx context.Context, email string) (*User, string, error) {
@@ -232,8 +349,23 @@ func (a *App) loadLoginUserByEmail(ctx context.Context, email string) (*User, st
 	return &user, passwordHash, nil
 }
 
+// The verification request must use the same configuration snapshot checked
+// here. Never call the provider again while holding the registration transaction.
+func checkRegistrationPolicy(w http.ResponseWriter, verified, current *Config, localPart string) bool {
+	if localPart != "" && slices.Contains(parseReservedPrefixes(current.ReservedMailboxPrefixes), localPart) {
+		respondError(w, http.StatusForbidden, "该前缀已被保留，请使用其他前缀")
+		return false
+	}
+	if !turnstilePolicySatisfied(verified, current) {
+		respondError(w, http.StatusConflict, "注册验证配置已变更，请刷新后重试")
+		return false
+	}
+	return true
+}
+
 func (a *App) handleRegister(w http.ResponseWriter, r *http.Request) {
-	if !a.config().OpenRegistration && !a.config().InviteRegistrationEnabled {
+	cfg := a.config()
+	if !cfg.OpenRegistration && !cfg.InviteRegistrationEnabled {
 		respondError(w, http.StatusForbidden, "当前未开放注册")
 		return
 	}
@@ -259,15 +391,15 @@ func (a *App) handleRegister(w http.ResponseWriter, r *http.Request) {
 		respondLoginRateLimited(w, retryAfter)
 		return
 	}
-	if err := a.verifyTurnstile(r.Context(), req.TurnstileToken, r.RemoteAddr); err != nil {
+	if err := a.verifyTurnstileWithConfig(r.Context(), cfg, req.TurnstileToken, r.RemoteAddr); err != nil {
 		respondTurnstileError(w, err)
 		return
 	}
-	if !a.config().OpenRegistration {
+	if !cfg.OpenRegistration {
 		if err := a.validateRegistrationInvite(r.Context(), req.InviteCode); err != nil {
 			if errors.Is(err, errRegistrationInviteInvalid) {
 				// 邀请码失败必须计入 IP 维度限流，否则只查不记，短码可在线枚举。
-				retryAfter, recordErr := a.recordLoginFailure(r.Context(), "", r.RemoteAddr)
+				retryAfter, recordErr := a.recordRejectedLogin(r, "")
 				if recordErr != nil {
 					a.log.Warn("failed to record registration invite failure", "error", recordErr)
 					respondError(w, http.StatusInternalServerError, "注册失败，请稍后重试")
@@ -342,13 +474,8 @@ func (a *App) handleRegister(w http.ResponseWriter, r *http.Request) {
 			mailboxLocalPart = cleaned
 		}
 	}
-	if mailboxDomainID != "" && mailboxLocalPart != "" {
-		for _, reserved := range parseReservedPrefixes(a.config().ReservedMailboxPrefixes) {
-			if mailboxLocalPart == reserved {
-				respondError(w, http.StatusForbidden, "该前缀已被保留，请使用其他前缀")
-				return
-			}
-		}
+	if !checkRegistrationPolicy(w, cfg, cfg, mailboxLocalPart) {
+		return
 	}
 	if _, _, err := a.userByEmail(r.Context(), email); err == nil {
 		a.respondRegisterConflict(w, r, "该邮箱已被注册")
@@ -371,7 +498,13 @@ func (a *App) handleRegister(w http.ResponseWriter, r *http.Request) {
 	}
 	defer tx.Rollback()
 	var inviteGroupIDs []string
-	if !a.config().OpenRegistration {
+	// 校验和密码哈希可能耗时，落库前重新读取注册策略。
+	policy := a.config()
+	if !policy.OpenRegistration {
+		if !policy.InviteRegistrationEnabled {
+			respondError(w, http.StatusForbidden, "当前未开放注册")
+			return
+		}
 		granted, err := a.consumeRegistrationInviteTx(r.Context(), tx, req.InviteCode)
 		if err != nil {
 			switch {
@@ -389,6 +522,7 @@ func (a *App) handleRegister(w http.ResponseWriter, r *http.Request) {
 	if _, err := tx.ExecContext(r.Context(), `INSERT INTO users(id,email,display_name,role,password_hash,disabled,created_at,updated_at)
 		VALUES(?,?,?,?,?,?,?,?)`, userID, email, displayName, "user", string(passwordHash), 0, now, now); err != nil {
 		if isUniqueViolation(err) {
+			tx.Rollback() // 限流写入需要独立事务，先释放 SQLite 唯一连接。
 			a.respondRegisterConflict(w, r, "该邮箱已被注册")
 			return
 		}
@@ -426,7 +560,8 @@ func (a *App) handleRegister(w http.ResponseWriter, r *http.Request) {
 				respondError(w, http.StatusBadRequest, "所选域名不可用，请选择其他域名")
 			case errors.Is(err, errMailboxCountLimitReached), errors.Is(err, errMailboxDailyLimitReached):
 				respondError(w, http.StatusForbidden, "邮箱数量已达上限，请联系管理员")
-			case isUniqueViolation(err):
+			case isUniqueViolation(err), errors.Is(err, errMailboxAddressIsLogin) || errors.Is(err, errMailboxAddressIsAlias):
+				tx.Rollback()
 				a.respondRegisterConflict(w, r, "该邮箱前缀已被使用，请换一个前缀")
 			default:
 				a.log.Warn("failed to create mailbox for registered user", "error", err, "email", email)
@@ -435,27 +570,180 @@ func (a *App) handleRegister(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if err := tx.Commit(); err != nil {
-		respondError(w, http.StatusInternalServerError, "注册失败，请稍后重试")
-		return
-	}
-	user, err := a.userByID(r.Context(), userID)
+	user, err := a.userByIDWith(r.Context(), tx, userID)
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to load user")
 		return
 	}
-	if err := a.issueSession(w, r, user.ID); err != nil {
+	cookie, err := a.insertSession(r, tx, userID)
+	if err != nil {
 		respondError(w, http.StatusInternalServerError, "登录失败，请稍后重试")
 		return
 	}
+	current := a.config()
+	if !current.OpenRegistration && (policy.OpenRegistration || !current.InviteRegistrationEnabled) {
+		respondError(w, http.StatusForbidden, "当前未开放注册")
+		return
+	}
+	if !checkRegistrationPolicy(w, cfg, current, mailboxLocalPart) {
+		return
+	}
+	if err := tx.Commit(); err != nil {
+		respondError(w, http.StatusInternalServerError, "注册失败，请稍后重试")
+		return
+	}
+	http.SetCookie(w, cookie)
 	respondJSON(w, http.StatusCreated, map[string]any{"user": user})
 }
 
-func (a *App) handleLogout(w http.ResponseWriter, r *http.Request) {
-	if cookie, err := a.sessionCookieValue(r); err == nil {
-		_, _ = a.db.ExecContext(r.Context(), `DELETE FROM sessions WHERE token_hash=?`, hashToken(cookie.Value))
+// 再认证期间可能已从另一台设备注销。锁定账户后复核发起请求的会话，
+// 动态码和业务写入同事务提交，任一步失败都可以用原动态码重试。
+func (a *App) writeWithSessionReauth(w http.ResponseWriter, r *http.Request, user *User, password, code string, authorize func(*sql.Tx, string) bool, write func(*sql.Tx) bool) bool {
+	return a.runSessionReauth(w, r, user, password, code, sessionReauthAction{authorize: authorize, write: write})
+}
+
+type sessionReauthAction struct {
+	// Read-only work after bcrypt, outside the transaction. Defer reporting
+	// any preparation errors until write, after the second factor is checked.
+	prepare   func()
+	authorize func(*sql.Tx, string) bool
+	write     func(*sql.Tx) bool
+	// Backup endpoints count missing credentials too and use a uniform 403.
+	rejectCredentials func()
+}
+
+func (a *App) runSessionReauth(w http.ResponseWriter, r *http.Request, user *User, password, code string, action sessionReauthAction) bool {
+	// 失败计数与锁定是安全状态：客户端中途断连（r.Context() 被 cancel）也必须写进去，
+	// 否则「打一发就断」可以无限试密码而不涨计数。
+	stateCtx := context.WithoutCancel(r.Context())
+	clientIP := r.RemoteAddr
+	if err := a.beginReauth(r.Context(), user.Email, clientIP); err != nil {
+		if errors.Is(err, errReauthRateLimited) {
+			a.respondReauthRateLimited(w, r, user.Email)
+			return false
+		}
+		respondError(w, http.StatusInternalServerError, "failed to check rate limit")
+		return false
 	}
+	defer a.releaseReauthAttempt(user.Email, clientIP)
+	reject := func(message string, count bool) bool {
+		if count || action.rejectCredentials != nil {
+			if recordErr := a.recordReauthFailure(stateCtx, user.Email, clientIP); errors.Is(recordErr, errReauthRateLimited) {
+				a.respondReauthRateLimited(w, r, user.Email)
+				return false
+			}
+		}
+		if action.rejectCredentials != nil {
+			action.rejectCredentials()
+		} else {
+			respondError(w, http.StatusUnauthorized, message)
+		}
+		return false
+	}
+	// 空口令与超过 bcrypt 输入上限的口令都不可能匹配，属于客户端输入错误：
+	// 默认保持既有 401 契约，不写入失败计数。
+	if strings.TrimSpace(password) == "" {
+		return reject("当前密码错误", false)
+	}
+	verifiedHash, err := a.verifiedPasswordHash(r.Context(), user.ID, password)
+	if err != nil {
+		if errors.Is(err, bcrypt.ErrPasswordTooLong) {
+			return reject("当前密码错误", false)
+		}
+		// 只有真正的 bcrypt 不匹配才算一次凭证失败。查询失败、请求断连
+		// （context.Canceled）或存储的哈希损坏都是基础设施错误：记日志并
+		// 返回 500，绝不能占用登录锁定的计数窗口。
+		if !errors.Is(err, bcrypt.ErrMismatchedHashAndPassword) {
+			a.log.Warn("failed to verify current password", "stage", "session_reauth", "error", err)
+			respondError(w, http.StatusInternalServerError, "验证失败，请稍后重试")
+			return false
+		}
+		return reject("当前密码错误", true)
+	}
+	if action.prepare != nil {
+		action.prepare()
+	}
+	// bcrypt 在事务外执行。锁定用户行后复核密码、状态及当前授权，
+	// 使并发改密或停用与签发按同一顺序生效。
+	ctx := r.Context()
+	tx, err := a.db.BeginTx(ctx, nil)
+	if err != nil {
+		respondError(w, http.StatusInternalServerError, "failed to start transaction")
+		return false
+	}
+	defer tx.Rollback()
+	query := "SELECT password_hash,role,two_factor_enabled,two_factor_secret FROM users WHERE id=? AND disabled=0"
+	switch a.config().DBDriver {
+	case databaseDriverMySQL, databaseDriverPostgres:
+		query += " FOR UPDATE"
+	}
+	var hash, role, stored string
+	var enabled int
+	err = tx.QueryRowContext(ctx, query, user.ID).Scan(&hash, &role, &enabled, &stored)
+	if errors.Is(err, sql.ErrNoRows) || err == nil && hash != verifiedHash {
+		respondError(w, http.StatusConflict, "account changed concurrently, refresh and try again")
+		return false
+	}
+	if err != nil {
+		respondError(w, http.StatusInternalServerError, "failed to load user")
+		return false
+	}
+	session, ok := a.requireLockedSessionTx(w, r, tx, user.ID)
+	if !ok {
+		return false
+	}
+	if action.authorize != nil && !action.authorize(tx, role) {
+		return false
+	}
+	if intBool(enabled) {
+		secret, err := a.decryptTOTPSecret(stored)
+		if err != nil || strings.TrimSpace(secret) == "" {
+			a.log.Warn("two-factor enabled but secret unavailable", "stage", "session_reauth")
+			respondError(w, http.StatusInternalServerError, "验证失败，请稍后重试")
+			return false
+		}
+		if strings.TrimSpace(code) == "" {
+			tx.Rollback()
+			return reject("该账号已开启两步验证，请填写动态验证码", false)
+		}
+		totpOK, totpErr := a.consumeTOTPIn(ctx, tx, user.ID, secret, code)
+		if totpErr != nil {
+			a.log.Warn("failed to verify two-factor code", "stage", "session_reauth", "error", totpErr)
+			respondError(w, http.StatusInternalServerError, "验证失败，请稍后重试")
+			return false
+		}
+		if !totpOK {
+			// 失败计数使用独立事务，先释放 SQLite 连接。
+			tx.Rollback()
+			return reject("动态验证码错误", true)
+		}
+	}
+	if !action.write(tx) {
+		return false
+	}
+	if !a.commitSessionWrite(w, tx, session, "failed to commit changes") {
+		return false
+	}
+	clearCtx, cancel := context.WithTimeout(stateCtx, 5*time.Second)
+	defer cancel()
+	if err := a.clearLoginAccountIPFailures(clearCtx, reauthAccountKey(user.Email), clientIP); err != nil {
+		a.log.Warn("failed to clear reauthentication failures", "error", err)
+	}
+	return true
+}
+
+func (a *App) handleLogout(w http.ResponseWriter, r *http.Request) {
 	http.SetCookie(w, &http.Cookie{Name: a.config().CookieName, Value: "", Path: "/", MaxAge: -1, HttpOnly: true, SameSite: http.SameSiteLaxMode, Secure: a.secureCookieFor(r)})
+	if cookie, err := a.sessionCookieValue(r); err == nil {
+		// 页面跳转或关闭会取消请求，服务端撤销仍需完成。限制独立写入的等待时间。
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+		defer cancel()
+		if _, err := a.db.ExecContext(ctx, `DELETE FROM sessions WHERE token_hash=?`, hashToken(cookie.Value)); err != nil {
+			a.log.Warn("failed to revoke session during logout", "error", err)
+			respondError(w, http.StatusInternalServerError, "failed to revoke session")
+			return
+		}
+	}
 	respondJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -586,7 +874,7 @@ func (a *App) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 	clientIP := r.RemoteAddr
 	if err := a.beginReauth(r.Context(), user.Email, clientIP); err != nil {
 		if errors.Is(err, errReauthRateLimited) {
-			respondError(w, http.StatusTooManyRequests, "尝试次数过多，请稍后再试")
+			a.respondReauthRateLimited(w, r, user.Email)
 			return
 		}
 		respondError(w, http.StatusInternalServerError, "failed to check rate limit")
@@ -600,11 +888,7 @@ func (a *App) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := bcrypt.CompareHashAndPassword([]byte(currentHash), []byte(req.CurrentPassword)); err != nil {
-		if recordErr := a.recordReauthFailure(r.Context(), user.Email, clientIP); errors.Is(recordErr, errReauthRateLimited) {
-			respondError(w, http.StatusTooManyRequests, "尝试次数过多，请稍后再试")
-			return
-		}
-		respondError(w, http.StatusUnauthorized, "当前密码错误")
+		a.respondReauthPasswordFailure(w, r, user, err)
 		return
 	}
 	newHash, err := bcrypt.GenerateFromPassword([]byte(req.NewPassword), bcrypt.DefaultCost)
@@ -619,8 +903,23 @@ func (a *App) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer tx.Rollback()
-	if _, err := tx.ExecContext(r.Context(), `UPDATE users SET password_hash=?, updated_at=? WHERE id=?`, string(newHash), now, user.ID); err != nil {
+	// Password verification and hashing run outside the transaction. Apply
+	// their result only to the active account version we actually verified.
+	changed, err := tx.ExecContext(r.Context(), `UPDATE users SET password_hash=?, updated_at=?
+		WHERE id=? AND password_hash=? AND disabled=0`, string(newHash), now, user.ID, currentHash)
+	if err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to update password")
+		return
+	}
+	if n, err := changed.RowsAffected(); err != nil {
+		respondError(w, http.StatusInternalServerError, "failed to update password")
+		return
+	} else if n != 1 {
+		respondError(w, http.StatusConflict, "账户状态已变化，请重新登录后再试")
+		return
+	}
+	session, ok := a.requireLockedSessionTx(w, r, tx, user.ID)
+	if !ok {
 		return
 	}
 	if _, err := tx.ExecContext(r.Context(), `UPDATE mailboxes SET password_hash=?, updated_at=? WHERE user_id=?`, string(newHash), now, user.ID); err != nil {
@@ -631,17 +930,13 @@ func (a *App) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 	// suspected compromise, so it has to end the attacker's other sessions. The
 	// current session is kept alive to avoid logging the user out of the page they
 	// are on.
-	keep := ""
-	if cookie, err := a.sessionCookieValue(r); err == nil {
-		keep = hashToken(cookie.Value)
-	}
-	if err := revokeUserSessionsTx(r.Context(), tx, user.ID, keep); err != nil {
+	if err := revokeUserSessionsTx(r.Context(), tx, user.ID, session.tokenHash); err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to revoke other sessions")
 		return
 	}
 	// 自助改密同样是「怀疑账号被盗」后的恢复动作：长期 API token 也必须失效。
 	// 管理员重置那条路径已经这么做了，这里以前只清 session，等于留着后门。
-	if _, err := tx.ExecContext(r.Context(), `UPDATE api_tokens SET disabled=1, token_hash='revoked:'||id, updated_at=? WHERE user_id=? AND token_hash NOT LIKE 'revoked:%'`, now, user.ID); err != nil {
+	if err := a.revokeUserAPITokensTx(r.Context(), tx, now, user.ID); err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to revoke API tokens")
 		return
 	}
@@ -665,18 +960,35 @@ func (a *App) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusInternalServerError, "failed to clear reauthentication failures")
 		return
 	}
-	if err := tx.Commit(); err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to save password")
+	if !a.commitSessionWrite(w, tx, session, "failed to save password") {
 		return
 	}
 	respondJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
+// Once the credential or challenge was rejected, finish accounting even
+// when the HTTP client disconnects. Keep the database wait bounded.
+func (a *App) recordRejectedLogin(r *http.Request, account string) (time.Duration, error) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+	defer cancel()
+	return a.recordLoginFailure(ctx, account, r.RemoteAddr)
+}
+
 // respondRegisterConflict 返回可枚举的 409 前先为客户端 IP 记一次失败，
 // 让逐个探测邮箱会进入与登录相同的 429 限速。
 func (a *App) respondRegisterConflict(w http.ResponseWriter, r *http.Request, message string) {
-	if _, err := a.recordLoginFailure(r.Context(), "", r.RemoteAddr); err != nil {
+	if _, err := a.recordRejectedLogin(r, ""); err != nil {
 		a.log.Warn("failed to record registration conflict", "error", err)
 	}
 	respondError(w, http.StatusConflict, message)
+}
+
+func requireSuperAdminTx(w http.ResponseWriter) func(*sql.Tx, string) bool {
+	return func(_ *sql.Tx, role string) bool {
+		if role != "admin" {
+			respondError(w, http.StatusForbidden, "super administrator required")
+			return false
+		}
+		return true
+	}
 }

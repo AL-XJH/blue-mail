@@ -117,7 +117,7 @@ func (a *App) handleUpdateDomainCertificate(w http.ResponseWriter, r *http.Reque
 	ctx := r.Context()
 	cfg := *a.config()
 	secretKey := strings.TrimSpace(cfg.NotificationSecretKey)
-	stored, err := a.readSystemSettingMap(ctx)
+	stored, err := a.readCertificateSettings(ctx)
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, "读取域名证书设置失败")
 		return
@@ -218,6 +218,11 @@ func (a *App) handleUpdateDomainCertificate(w http.ResponseWriter, r *http.Reque
 		values[certKeyLastError] = ""
 		fileWrite = func() error { return writeTLSFiles(cfg.DataDir, chainPEM, keyPEM) }
 	case certSourceACMEDNS:
+		// Both challenge types persist a private key and ACME account key.
+		if secretKey == "" {
+			badRequest(w, errors.New("未配置 BLUE_MAIL_NOTIFICATION_SECRET_KEY，拒绝保存 ACME 证书设置"))
+			return
+		}
 		domain := normalizeHostname(req.Domain)
 		if domain == "" {
 			domain = normalizeHostname(stored[certKeyACMEDomain])
@@ -259,6 +264,7 @@ func (a *App) handleUpdateDomainCertificate(w http.ResponseWriter, r *http.Reque
 		if challenge == acmedns.ChallengeHTTP01 {
 			// HTTP-01 靠 80 端口的文件验证，不经过任何 DNS 服务商，也不保存 API Token。
 			values[certKeyACMEProvider] = ""
+			values[certKeyACMEToken] = ""
 		} else {
 			providerInput := req.DNSProvider
 			if strings.TrimSpace(providerInput) == "" {
@@ -272,9 +278,13 @@ func (a *App) handleUpdateDomainCertificate(w http.ResponseWriter, r *http.Reque
 			storedProvider := strings.ToLower(strings.TrimSpace(stored[certKeyACMEProvider]))
 			// A stored token belongs to the provider it was saved for, so switching the
 			// provider requires a new token.
-			providerChanged := storedProvider != "" && provider != storedProvider
+			providerChanged := provider != storedProvider
 			token := strings.TrimSpace(req.DNSAPIToken)
 			if token != "" {
+				if strings.HasPrefix(token, "enc:v1:") {
+					badRequest(w, errors.New("请填写有效的 DNS API Token"))
+					return
+				}
 				if err := acmedns.CheckToken(provider, token); err != nil {
 					badRequest(w, err)
 					return
@@ -288,8 +298,8 @@ func (a *App) handleUpdateDomainCertificate(w http.ResponseWriter, r *http.Reque
 			} else if providerChanged {
 				badRequest(w, errors.New("切换 DNS 服务商后请重新填写 API Token"))
 				return
-			} else if a.openSettingSecret(stored[certKeyACMEToken]) == "" {
-				badRequest(w, errors.New("请填写 DNS API Token"))
+			} else if saved := a.openSettingSecret(stored[certKeyACMEToken]); strings.HasPrefix(saved, "enc:v1:") || acmedns.CheckToken(provider, saved) != nil {
+				badRequest(w, errors.New("请重新填写 DNS API Token"))
 				return
 			}
 			values[certKeyACMEProvider] = provider
@@ -299,13 +309,8 @@ func (a *App) handleUpdateDomainCertificate(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	if fileWrite != nil {
-		if err := fileWrite(); err != nil {
-			respondError(w, http.StatusInternalServerError, "写入证书文件失败")
-			return
-		}
-	}
-	if err := a.saveDomainCertificateValues(ctx, values, now); err != nil {
+	if err := a.commitDomainCertificate(ctx, values, now, fileWrite); err != nil {
+		a.log.Error("domain certificate update failed", "error", err)
 		respondError(w, http.StatusInternalServerError, "保存域名证书设置失败")
 		return
 	}
@@ -486,23 +491,14 @@ func (a *App) applyTLSCertificate(ctx context.Context) {
 	a.log.Info("tls applied", "output", output)
 }
 
-// readSystemSettingMap loads every system_settings row. Certificate settings
-// are read together so one request sees a consistent set of values.
-func (a *App) readSystemSettingMap(ctx context.Context) (map[string]string, error) {
-	rows, err := a.db.QueryContext(ctx, `SELECT key,value FROM system_settings`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := map[string]string{}
-	for rows.Next() {
-		var key, value string
-		if err := rows.Scan(&key, &value); err != nil {
-			return nil, err
-		}
-		out[key] = value
-	}
-	return out, rows.Err()
+// A renewal compares only its own settings. Unrelated writes, including
+// high-volume backup jobs in the same table, must not supersede it.
+func (a *App) readCertificateSettings(ctx context.Context) (map[string]string, error) {
+	return a.readSettingValues(ctx, []string{
+		certKeySource, certKeyChainPEM, certKeyPrivateKey, certKeyACMEProvider, certKeyACMEToken,
+		certKeyACMEChallenge, certKeyACMEDomain, certKeyACMEEmail, certKeyACMEAccount,
+		certKeyAutoRenew, certKeyLastRenewed, certKeyLastError,
+	})
 }
 
 // saveDomainCertificateValues upserts the given keys in one transaction, using
@@ -511,7 +507,7 @@ func (a *App) saveDomainCertificateValues(ctx context.Context, values map[string
 	if len(values) == 0 {
 		return nil
 	}
-	keyColumn := keyColumnSQL(databaseDriverSQLite)
+	keyColumn := keyColumnSQL(a.config().DBDriver)
 	stamp := now.Format(time.RFC3339Nano)
 	tx, err := a.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -519,7 +515,7 @@ func (a *App) saveDomainCertificateValues(ctx context.Context, values map[string
 	}
 	defer tx.Rollback()
 	for key, value := range values {
-		query := upsertSQL(databaseDriverSQLite, `INSERT INTO system_settings(`+keyColumn+`,value,updated_at) VALUES(?,?,?)`, `(`+keyColumn+`)`,
+		query := upsertSQL(a.config().DBDriver, `INSERT INTO system_settings(`+keyColumn+`,value,updated_at) VALUES(?,?,?)`, `(`+keyColumn+`)`,
 			`value=excluded.value,updated_at=excluded.updated_at`,
 			`value=VALUES(value),updated_at=VALUES(updated_at)`)
 		if _, err := tx.ExecContext(ctx, query, key, value, stamp); err != nil {
@@ -531,7 +527,7 @@ func (a *App) saveDomainCertificateValues(ctx context.Context, values map[string
 
 func (a *App) domainCertificateSnapshot(ctx context.Context) (domainCertificateView, error) {
 	cfg := a.config()
-	stored, err := a.readSystemSettingMap(ctx)
+	stored, err := a.readCertificateSettings(ctx)
 	if err != nil {
 		return domainCertificateView{}, err
 	}
@@ -575,6 +571,75 @@ func tokenHint(token string) string {
 		return "****"
 	}
 	return "****" + string(runes[len(runes)-4:])
+}
+
+// Call with settingsUpdateMu held. Keep the original inodes until both
+// files and the settings transaction succeed. A hard link preserves file
+// ownership and permissions and leaves the live paths readable during staging.
+func (a *App) commitDomainCertificate(ctx context.Context, values map[string]string, now time.Time, changeFiles func() error) error {
+	if changeFiles == nil {
+		return a.saveDomainCertificateValues(ctx, values, now)
+	}
+	root := a.config().DataDir
+	if strings.TrimSpace(root) == "" {
+		return errors.New("数据目录未配置")
+	}
+	dir := filepath.Join(root, certFilesDirName)
+	var staging string
+	defer func() {
+		if staging != "" {
+			if err := os.RemoveAll(staging); err != nil {
+				a.log.Warn("could not remove TLS rollback directory", "error", err)
+			}
+		}
+	}()
+	type original struct{ path, backup string }
+	var files []original
+	for _, name := range []string{"fullchain.pem", "privkey.pem"} {
+		path := filepath.Join(dir, name)
+		info, err := os.Lstat(path)
+		if errors.Is(err, os.ErrNotExist) {
+			files = append(files, original{path: path})
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() && info.Mode()&os.ModeSymlink == 0 {
+			return errors.New("证书文件类型异常")
+		}
+		if staging == "" {
+			staging, err = os.MkdirTemp(dir, ".tls-rollback-*")
+			if err != nil {
+				return err
+			}
+		}
+		backup := filepath.Join(staging, name)
+		if err := os.Link(path, backup); err != nil {
+			return err
+		}
+		files = append(files, original{path: path, backup: backup})
+	}
+	err := changeFiles()
+	if err == nil {
+		err = a.saveDomainCertificateValues(ctx, values, now)
+	}
+	if err == nil {
+		return nil
+	}
+	var rollback error
+	for _, file := range files {
+		if file.backup != "" {
+			rollback = errors.Join(rollback, os.Rename(file.backup, file.path))
+		} else if removeErr := os.Remove(file.path); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+			rollback = errors.Join(rollback, removeErr)
+		}
+	}
+	if rollback != nil {
+		a.log.Error("could not restore previous TLS files", "error", rollback, "directory", staging)
+		staging = "" // Keep the only remaining copy for operator recovery.
+	}
+	return errors.Join(err, rollback)
 }
 
 // writeTLSFiles puts the chain and key where nginx can read them. The key is

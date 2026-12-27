@@ -72,6 +72,9 @@ func (a *App) applyPersistedMaildirRoot(ctx context.Context) {
 	a.updateConfig(func(cfg *Config) { cfg.MaildirRoot = root })
 }
 
+const pendingReplyTo = `reply_to='' AND raw_path<>'' AND reply_to_checked_path<>raw_path`
+const pendingReplyToPage = `SELECT id,raw_path FROM messages WHERE ` + pendingReplyTo + ` AND id>? ORDER BY id LIMIT 100`
+
 // backfillMessageReplyTo repairs historical rows without reading message bodies.
 // Missing/unreadable files and paths outside the current root are retried on the
 // next startup (a missing mount or a misconfigured root must not hide real mail
@@ -106,6 +109,11 @@ func (a *App) backfillMessageReplyTo(ctx context.Context) error {
 		return err
 	}
 
+	// 已检查的邮件无需再回表比较路径。原件改名或迁移后，路径不一致的
+	// 行会重新进入部分索引，仍能按 ID 分页重试。只在启用 Maildir 时建索引。
+	if _, err := a.db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_messages_pending_reply_to ON messages(id) WHERE `+pendingReplyTo); err != nil {
+		return err
+	}
 	type candidate struct{ id, path string }
 	lastID := ""
 	var updated, skipped, markedFailed int64
@@ -121,7 +129,7 @@ func (a *App) backfillMessageReplyTo(ctx context.Context) error {
 		a.log.Warn("reply-to backfill skipped message", "reason", reason, "id", item.id, "path", item.path, "error", err)
 	}
 	for {
-		rows, err := a.db.QueryContext(ctx, `SELECT m.id,m.raw_path FROM messages m WHERE m.reply_to='' AND m.raw_path<>'' AND m.id>? AND m.reply_to_checked_path<>m.raw_path ORDER BY m.id LIMIT 100`, lastID)
+		rows, err := a.db.QueryContext(ctx, pendingReplyToPage, lastID)
 		if err != nil {
 			return err
 		}

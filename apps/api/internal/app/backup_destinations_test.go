@@ -123,10 +123,11 @@ func TestBackupDestinationRoutesRequireActualSuperAdmin(t *testing.T) {
 	}
 	for _, route := range []struct{ method, path string }{
 		{"GET", "/api/admin/backups/destinations"}, {"POST", "/api/admin/backups/destinations"}, {"POST", "/api/admin/backups/destinations/bkd_missing"}, {"DELETE", "/api/admin/backups/destinations/bkd_missing"},
-		{"GET", "/api/admin/backups/artifacts"}, {"GET", "/api/admin/backups/jobs"}, {"POST", "/api/admin/backups/jobs"}, {"GET", "/api/admin/backups/jobs/bkj_missing"}, {"GET", "/api/admin/backups/jobs/bkj_missing?download=1"}, {"POST", "/api/admin/backups/jobs/bkj_missing/cancel"},
+		{"GET", "/api/admin/backups/queue"}, {"GET", "/api/admin/backups/artifacts"}, {"GET", "/api/admin/backups/jobs"}, {"POST", "/api/admin/backups/jobs"}, {"GET", "/api/admin/backups/jobs/bkj_missing"}, {"GET", "/api/admin/backups/jobs/bkj_missing?download=1"}, {"POST", "/api/admin/backups/jobs/bkj_missing/cancel"},
 		{"GET", "/api/admin/backups/capabilities"}, {"POST", "/api/admin/backups/snapshots"},
 		{"POST", "/api/admin/backups/restores"},
 		{"POST", "/api/admin/backups/jobs/bkj_missing/resume"},
+		{"POST", "/api/admin/backups/jobs/bkj_missing/resume/preflight"},
 		{"GET", "/api/admin/backups/schedules"}, {"POST", "/api/admin/backups/destinations/bkd_missing/schedule"},
 		{"POST", "/api/admin/backups/destinations/bkd_missing/retention"},
 		{"POST", "/api/admin/backups/destinations/bkd_missing/drive/authorize"}, {"GET", "/api/admin/backups/drive/oauth/callback?code=synthetic-code&state=synthetic-state"},

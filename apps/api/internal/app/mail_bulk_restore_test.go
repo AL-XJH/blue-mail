@@ -1,6 +1,7 @@
 package app
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -197,7 +198,7 @@ func TestBulkPermanentDeleteHandlesTwinCopies(t *testing.T) {
 		t.Fatal(err)
 	}
 	msg := &MailMessage{ID: trashCopy, MailboxID: mailbox.ID, FolderID: trashID, Folder: "Trash", MessageID: messageID}
-	if err := a.applyMessageDeleteLocalWithTwins(ctx, msg, true, map[string]bool{"ximap_test": true}); err != nil {
+	if err := a.finishBulkDelete(ctx, msg, accountID, "", map[string]bool{trashCopy: true}); err != nil {
 		t.Fatalf("permanent delete: %v", err)
 	}
 	var deleted int
@@ -210,5 +211,140 @@ func TestBulkPermanentDeleteHandlesTwinCopies(t *testing.T) {
 	}
 	if twinFolder != trashID {
 		t.Fatalf("twin folder=%q, want trash %q", twinFolder, trashID)
+	}
+}
+
+func TestDeleteTwinsChecksEveryAccountEvenInSameFolder(t *testing.T) {
+	a := newTestApp(t)
+	_, mb := defaultAdminUserAndMailbox(t, a)
+	trash := reconcileTestFolder(t, a, mb.ID, "Trash", "trash")
+	for _, id := range []string{"account_a", "account_b"} {
+		insertExternalIMAPPendingTestAccount(t, a, id, mb.UserID, mb.ID)
+	}
+	for _, id := range []string{"other", "shared", "own"} {
+		reconcileTestMessage(t, a, mb.ID, trash, id)
+	}
+	reconcileTestMapping(t, a, "account_b", "Trash", 1, 1, "other")
+	reconcileTestMapping(t, a, "account_a", "Trash", 1, 2, "shared")
+	reconcileTestMapping(t, a, "account_b", "Trash", 1, 2, "shared")
+	reconcileTestMapping(t, a, "account_a", "Trash", 1, 3, "own")
+	for _, id := range []string{"other", "shared", "own"} {
+		msg := &MailMessage{ID: "mail_" + id, FolderID: trash, Folder: "Trash"}
+		if got := a.messageCopyBelongsToSameSource(t.Context(), msg, map[string]bool{"account_a": true}); got != (id == "own") {
+			t.Errorf("same-source verdict for %s = %v", id, got)
+		}
+	}
+}
+
+func TestDeleteTwinsPreservesUnmappedAuthoredMailInSameFolder(t *testing.T) {
+	a := newTestApp(t)
+	_, mb := defaultAdminUserAndMailbox(t, a)
+	for _, name := range []string{"Sent", "Drafts", "Outbox", "Inbox"} {
+		folder := reconcileTestFolder(t, a, mb.ID, name, "")
+		reconcileTestMessage(t, a, mb.ID, folder, name+"@example.test")
+		// 主行刚刚移走，原文件夹里还有一封同 Message-ID 的本地邮件。
+		msg := &MailMessage{ID: "imported", MailboxID: mb.ID, FolderID: folder, Folder: name, MessageID: "<" + name + "@example.test>"}
+		accounts := map[string]bool{"account_a": true}
+		if name == "Inbox" {
+			accounts = map[string]bool{}
+		} // 查询快照前映射已被摘掉
+		a.applyMessageDeleteTwins(t.Context(), msg, accounts)
+		state, err := a.maildirMessageState(t.Context(), "mail_"+name+"@example.test")
+		if err != nil || state.FolderID != folder {
+			t.Errorf("local %s copy moved or deleted: %+v, err=%v", name, state, err)
+		}
+	}
+}
+
+func TestDeleteMessageRejectsSharedExternalRow(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	_, client := testServerClient(t, a)
+	_, mb := defaultAdminUserAndMailbox(t, a)
+	factory := &bulkDeleteBatchingFactory{client: &bulkDeleteBatchingClient{}}
+	a.externalIMAP = factory
+	for _, account := range []string{"delete_a", "delete_b"} {
+		insertExternalIMAPPendingTestAccount(t, a, account, mb.UserID, mb.ID)
+	}
+	for _, name := range []string{"Inbox", "Trash"} {
+		folder := reconcileTestFolder(t, a, mb.ID, name, "")
+		reconcileTestMessage(t, a, mb.ID, folder, name)
+		for _, account := range []string{"delete_a", "delete_b"} {
+			reconcileTestState(t, a, account, name, folder, 1)
+			reconcileTestMapping(t, a, account, name, 1, 1, name)
+		}
+		id := "mail_" + name
+		if code := client.do("DELETE", "/api/mail/messages/"+id, nil, nil); code != http.StatusConflict {
+			t.Errorf("%s delete status=%d", name, code)
+		}
+		if name == "Trash" {
+			// Simulate a second account mapping arriving after the batch selected this row.
+			if err := a.permanentlyDeleteMessage(t.Context(), &MailMessage{ID: id, MailboxID: mb.ID, FolderID: folder}); err != errExternalMessageAmbiguousAccount {
+				t.Errorf("late ambiguity: %v", err)
+			}
+		}
+		state, err := a.maildirMessageState(t.Context(), id)
+		if err != nil || state.FolderID != folder {
+			t.Fatalf("%s moved or deleted: %+v %v", id, state, err)
+		}
+		accounts, err := a.externalIMAPAccountIDsForMessage(t.Context(), id)
+		if err != nil || len(accounts) != 2 {
+			t.Fatalf("%s mappings=%v err=%v", id, accounts, err)
+		}
+	}
+	var tombstones int
+	if err := a.db.QueryRow("SELECT COUNT(*) FROM external_imap_deleted_messages WHERE account_id IN ('delete_a','delete_b')").Scan(&tombstones); err != nil || tombstones != 0 || factory.opens != 0 {
+		t.Fatalf("tombstones=%d opens=%d err=%v", tombstones, factory.opens, err)
+	}
+}
+
+func TestBulkPermanentDeleteRechecksSelectedAccount(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	_, mb := defaultAdminUserAndMailbox(t, a)
+	trash := reconcileTestFolder(t, a, mb.ID, "Trash", "trash")
+	for _, account := range []string{"original", "replacement"} {
+		insertExternalIMAPPendingTestAccount(t, a, account, mb.UserID, mb.ID)
+	}
+	reconcileTestMessage(t, a, mb.ID, trash, "changed")
+	reconcileTestMapping(t, a, "original", "Trash", 1, 5, "changed")
+	msg := &MailMessage{ID: "mail_changed", MailboxID: mb.ID, FolderID: trash, Folder: "Trash"}
+	// 远端操作期间，原映射被替换。新账号没有参与本次远端删除。
+	if _, err := a.db.Exec("UPDATE external_imap_messages SET account_id='replacement' WHERE local_message_id=?", msg.ID); err != nil {
+		t.Fatal(err)
+	}
+	for _, account := range []string{"original", ""} {
+		if err := a.finishBulkDelete(t.Context(), msg, account, "", nil); err != errMessageSourceChanged {
+			t.Fatalf("selected account %q err=%v", account, err)
+		}
+		if got := messageFolderID(t, a, msg.ID); got != trash {
+			t.Fatalf("folder=%s", got)
+		}
+		accounts, err := a.externalIMAPAccountIDsForMessage(t.Context(), msg.ID)
+		if err != nil || !accounts["replacement"] || len(accounts) != 1 {
+			t.Fatalf("accounts=%v err=%v", accounts, err)
+		}
+	}
+	var count int
+	if err := a.db.QueryRow("SELECT COUNT(*) FROM external_imap_deleted_messages WHERE account_id='replacement'").Scan(&count); err != nil || count != 0 {
+		t.Fatalf("unexpected tombstones=%d err=%v", count, err)
+	}
+}
+
+func TestDeleteTwinsSkipsMalformedMessageIDs(t *testing.T) {
+	a := newTestApp(t)
+	_, mb := defaultAdminUserAndMailbox(t, a)
+	folder := reconcileTestFolder(t, a, mb.ID, "Inbox", "inbox")
+	for i, header := range []string{"unknown", "<broken@example.test", "<a@example.test> <b@example.test>"} {
+		id := fmt.Sprintf("unrelated%d", i)
+		insertBulkTestMessage(t, a, mb.ID, folder, id, i+9001, false, false)
+		if _, err := a.db.Exec("UPDATE messages SET message_id=? WHERE id=?", header, id); err != nil {
+			t.Fatal(err)
+		}
+		a.applyMessageDeleteTwins(t.Context(), &MailMessage{ID: "imported", MailboxID: mb.ID, MessageID: header}, map[string]bool{"account_a": true})
+		state, err := a.maildirMessageState(t.Context(), id)
+		if err != nil || state.FolderID != folder {
+			t.Errorf("local mail moved for %q: %+v, err=%v", header, state, err)
+		}
 	}
 }

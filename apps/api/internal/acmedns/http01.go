@@ -5,10 +5,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -25,6 +30,8 @@ const (
 // hairpin-NAT the public URL can be unreachable from inside while the CA still
 // reaches it.
 const http01ProbeTimeout = 5 * time.Second
+
+var lookupHTTP01IPs = net.DefaultResolver.LookupIP
 
 // NormalizeChallenge accepts "", "dns-01" and "http-01". An empty value means
 // DNS-01, which keeps settings written before HTTP-01 existed working.
@@ -44,6 +51,8 @@ func HTTP01FilePath(webroot, token string) string {
 	return filepath.Join(webroot, ".well-known", "acme-challenge", token)
 }
 
+var http01TokenPattern = regexp.MustCompile("^[A-Za-z0-9_-]+$")
+
 // presentHTTP01 writes the key authorization to the webroot and returns a
 // function that removes it. The write is followed by a local read-back check;
 // the public probe only produces a warning through opts.Logf.
@@ -52,29 +61,67 @@ func presentHTTP01(ctx context.Context, webroot, domain, token, keyAuth string, 
 	if webroot == "" {
 		return nil, errors.New("HTTP-01 需要服务端的 webroot 目录，当前配置为空")
 	}
-	path := HTTP01FilePath(webroot, token)
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	if !http01TokenPattern.MatchString(token) {
+		return nil, errors.New("HTTP-01 挑战标识无效")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(webroot, 0o755); err != nil {
+		return nil, fmt.Errorf("创建 ACME webroot 失败: %w", err)
+	}
+	root, err := os.OpenRoot(webroot)
+	if err != nil {
+		return nil, fmt.Errorf("打开 ACME webroot 失败: %w", err)
+	}
+	path := HTTP01FilePath("", token)
+	if err := root.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		root.Close()
 		return nil, fmt.Errorf("创建 ACME 挑战目录失败: %w", err)
 	}
-	if err := os.WriteFile(path, []byte(keyAuth), 0o644); err != nil {
-		return nil, fmt.Errorf("写入 ACME 挑战文件失败: %w", err)
+	// Never truncate a file owned by a concurrent order. Keep the descriptor
+	// open until cleanup so a replacement cannot reuse the original inode.
+	file, err := root.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+	if err != nil {
+		root.Close()
+		return nil, fmt.Errorf("创建 ACME 挑战文件失败: %w", err)
 	}
-	remove := func(_ context.Context) error {
-		err := os.Remove(path)
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
+	cleanup := sync.OnceValue(func() error {
+		defer root.Close()
+		original, statErr := file.Stat()
+		current, err := root.Lstat(path)
+		closeErr := file.Close()
+		if statErr != nil {
+			return statErr
+		}
+		if errors.Is(err, os.ErrNotExist) {
+			return closeErr
+		}
+		if err != nil {
 			return err
 		}
-		return nil
+		if !os.SameFile(original, current) {
+			return closeErr
+		}
+		if err := root.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		return closeErr
+	})
+	if _, err := file.WriteString(keyAuth); err != nil {
+		_ = cleanup()
+		return nil, fmt.Errorf("写入 ACME 挑战文件失败: %w", err)
 	}
-	body, err := os.ReadFile(path)
+	body, err := root.ReadFile(path)
 	if err != nil {
-		_ = remove(context.Background())
+		_ = cleanup()
 		return nil, fmt.Errorf("读取 ACME 挑战文件失败: %w", err)
 	}
-	if strings.TrimSpace(string(body)) != keyAuth {
-		_ = remove(context.Background())
+	if string(body) != keyAuth {
+		_ = cleanup()
 		return nil, errors.New("ACME 挑战文件写入后自检失败：内容与 challenge 不一致")
 	}
+	remove := func(context.Context) error { return cleanup() }
 	if logf != nil {
 		if err := probeHTTP01(ctx, domain, token, keyAuth); err != nil {
 			logf("HTTP-01 公网预检未通过（不阻断，交给 CA 判定）：%v；请确认 %s 的 A/AAAA 记录指向本机且 80 端口对外开放", err, domain)
@@ -87,14 +134,64 @@ func presentHTTP01(ctx context.Context, webroot, domain, token, keyAuth string, 
 // only: hairpin NAT or a firewall that allows the CA but not the host itself
 // would fail here while issuance still succeeds.
 func probeHTTP01(ctx context.Context, domain, token, keyAuth string) error {
-	probeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), http01ProbeTimeout)
+	return probeHTTP01With(ctx, domain, token, keyAuth, lookupHTTP01IPs, nil)
+}
+
+func probeHTTP01With(ctx context.Context, domain, token, keyAuth string, lookup func(context.Context, string, string) ([]net.IP, error), dial func(context.Context, string, string) (net.Conn, error)) error {
+	probeCtx, cancel := context.WithTimeout(ctx, http01ProbeTimeout)
 	defer cancel()
-	url := "http://" + domain + "/.well-known/acme-challenge/" + token
-	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, url, nil)
+	domain = strings.TrimSpace(domain)
+	if domain == "" || strings.ContainsAny(domain, "/\\?#@") {
+		return errors.New("invalid HTTP-01 domain")
+	}
+	ip, err := netip.ParseAddr(domain)
+	var ips []net.IP
+	if err == nil {
+		ips = []net.IP{net.IP(ip.AsSlice())}
+	} else {
+		ips, err = lookup(probeCtx, "ip", domain)
+		if err != nil {
+			return err
+		}
+	}
+	if len(ips) == 0 {
+		return errors.New("HTTP-01 domain resolved without usable addresses")
+	}
+	for _, candidate := range ips {
+		if !isPublicHTTP01IP(candidate) {
+			return errors.New("private or local HTTP-01 domains are not allowed")
+		}
+	}
+	host := domain
+	if parsed, parseErr := netip.ParseAddr(domain); parseErr == nil && parsed.Is6() {
+		host = "[" + domain + "]"
+	}
+	target := &url.URL{Scheme: "http", Host: host, Path: "/.well-known/acme-challenge/" + url.PathEscape(token)}
+	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, target.String(), nil)
 	if err != nil {
 		return err
 	}
-	client := &http.Client{Timeout: http01ProbeTimeout}
+	transport := &http.Transport{Proxy: nil, DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+		if dial != nil {
+			return dial(ctx, network, address)
+		}
+		_, port, splitErr := net.SplitHostPort(address)
+		if splitErr != nil {
+			return nil, splitErr
+		}
+		dialer := &net.Dialer{Timeout: http01ProbeTimeout}
+		var lastErr error
+		for _, candidate := range ips {
+			conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(candidate.String(), port))
+			if dialErr == nil {
+				return conn, nil
+			}
+			lastErr = dialErr
+		}
+		return nil, lastErr
+	}}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{Timeout: http01ProbeTimeout, Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	resp, err := client.Do(req)
 	if err != nil {
 		return err
@@ -111,4 +208,30 @@ func probeHTTP01(ctx context.Context, domain, token, keyAuth string) error {
 		return errors.New("响应内容与 challenge 不一致")
 	}
 	return nil
+}
+
+func isPublicHTTP01IP(ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return false
+	}
+	addr = addr.Unmap()
+	if !addr.IsGlobalUnicast() || addr.IsPrivate() || addr.IsLoopback() || addr.IsLinkLocalUnicast() || addr.IsMulticast() || addr.IsUnspecified() {
+		return false
+	}
+	for _, value := range []string{
+		"0.0.0.0/8", "100.64.0.0/10", "192.0.0.0/24", "192.0.2.0/24",
+		"198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24", "240.0.0.0/4",
+		"64:ff9b::/96", "64:ff9b:1::/48", "2002::/16", "2001::/32",
+		"::/96", "::ffff:0:0:0/96", "100::/64", "2001:db8::/32", "fec0::/10",
+	} {
+		prefix, _ := netip.ParsePrefix(value)
+		if prefix.Contains(addr) {
+			return false
+		}
+	}
+	return true
 }

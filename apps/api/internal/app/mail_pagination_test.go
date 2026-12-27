@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"encoding/base64"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -84,6 +85,16 @@ func TestMailMessageListUsesStableCursorPagination(t *testing.T) {
 		second := getMailMessagePage(t, client, path+"&cursor="+url.QueryEscape(first.NextCursor))
 		assertMailMessageIDs(t, second.Items, ids[mailMessagesPageSize:])
 	})
+}
+
+func TestMailMessageListRejectsZeroTimeCursor(t *testing.T) {
+	_, client, _, _, _, _, _ := newMailPaginationTest(t)
+	cursor := base64.RawURLEncoding.EncodeToString([]byte(`{"receivedAt":"0001-01-01T00:00:00Z","id":"message"}`))
+	for _, path := range []string{"/api/mail/messages?folder=Pagination&", "/api/mail/starred?", "/api/mail/threads?"} {
+		if code := client.do("GET", path+"cursor="+cursor, nil, nil); code != http.StatusBadRequest {
+			t.Errorf("%s zero-time cursor status=%d, want %d", path, code, http.StatusBadRequest)
+		}
+	}
 }
 
 func newMailPaginationTest(t *testing.T) (*App, *testClient, *Mailbox, string, string, []string, time.Time) {
@@ -175,5 +186,75 @@ func assertStableMessageCursor(t *testing.T, cursor string) {
 	}
 	if receivedAt, id, offset, err := parseMessageListCursor(cursor); err != nil || receivedAt == "" || id == "" || offset != 0 {
 		t.Fatalf("invalid stable cursor %q: receivedAt=%q id=%q offset=%d err=%v", cursor, receivedAt, id, offset, err)
+	}
+}
+
+func TestMailThreadsPageOnlyLatestVisibleRepresentatives(t *testing.T) {
+	a, client, mailbox, folderID, _, ids, at := newMailPaginationTest(t)
+	// 同一时刻，最大和最小 ID 属于同一会话，另外一组覆盖第二页。
+	if _, err := a.db.Exec("UPDATE messages SET thread_id=CASE WHEN folder_id<>? THEN '' WHEN id IN (?,?) THEN 'first' WHEN id=? THEN 'second' ELSE 'third' END WHERE mailbox_id=?", folderID, ids[0], ids[len(ids)-1], ids[1], mailbox.ID); err != nil {
+		t.Fatal(err)
+	}
+	path := "/api/mail/threads?mailboxId=" + url.QueryEscape(mailbox.ID) + "&limit=2"
+	first := getMailMessagePage(t, client, path)
+	assertMailMessageIDs(t, first.Items, ids[:2])
+	assertStableMessageCursor(t, first.NextCursor)
+	if first.Items[0].ThreadCount != 2 {
+		t.Fatalf("thread count=%d", first.Items[0].ThreadCount)
+	}
+	legacy := getMailMessagePage(t, client, path+"&cursor=2")
+	assertMailMessageIDs(t, legacy.Items, ids[2:3])
+	insertPaginationTestMessage(t, a, mailbox, folderID, at.Add(time.Hour), false)
+	last := getMailMessagePage(t, client, path+"&cursor="+url.QueryEscape(first.NextCursor))
+	assertMailMessageIDs(t, last.Items, ids[2:3])
+	if last.NextCursor != "" || last.Items[0].ThreadCount != len(ids)-3 {
+		t.Fatalf("last page=%+v", last)
+	}
+	if code := client.do("GET", path+"&cursor=bogus", nil, nil); code != http.StatusBadRequest {
+		t.Fatalf("bad cursor code=%d", code)
+	}
+}
+
+func TestMailThreadsSearchMatchesAnyVisibleMember(t *testing.T) {
+	a, client, mb, inbox, _, _, at := newMailPaginationTest(t)
+	first := insertPaginationTestMessage(t, a, mb, inbox, at.Add(-time.Minute), false)
+	last := insertPaginationTestMessage(t, a, mb, inbox, at, false)
+	second := insertPaginationTestMessage(t, a, mb, inbox, at.Add(-time.Hour), true)
+	if _, err := a.db.Exec("UPDATE messages SET thread_id='search-thread' WHERE id IN (?,?)", first, last); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.db.Exec("UPDATE messages SET subject='distinctive older subject' WHERE id IN (?,?)", first, second); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.db.Exec("INSERT INTO attachments(id,message_id,filename,content_type,size_bytes,storage_path,created_at) VALUES('file1',?,'budget-Q3.pdf','application/pdf',42,'','')", first); err != nil {
+		t.Fatal(err)
+	}
+	base := "/api/mail/threads?mailboxId=" + url.QueryEscape(mb.ID) + "&"
+	for _, fts := range []bool{true, false} {
+		a.messageSearchFTS = fts
+		path := base + "q=distinctive&limit=1"
+		page := getMailMessagePage(t, client, path)
+		assertMailMessageIDs(t, page.Items, []string{last})
+		if page.Items[0].ThreadCount != 2 {
+			t.Fatal(page.Items[0].ThreadCount)
+		}
+		assertStableMessageCursor(t, page.NextCursor)
+		next := getMailMessagePage(t, client, path+"&cursor="+url.QueryEscape(page.NextCursor))
+		assertMailMessageIDs(t, next.Items, []string{second})
+		if next.NextCursor != "" {
+			t.Fatal(next.NextCursor)
+		}
+		for query, want := range map[string][]string{
+			"q=absentterm": nil, "q=distinctive+Q3+budget": {last}, "attachment=budget&subject=older": {last},
+			"q=distinctive&filter=starred": {second}, "q=distinctive&before=2026-01-02": nil,
+			"q=distinctive&from=sender&after=2026-01-02": {last, second},
+		} {
+			assertMailMessageIDs(t, getMailMessagePage(t, client, base+query).Items, want)
+		}
+	}
+	for _, query := range []string{"q=%00", "before=invalid", "q=%22%22"} {
+		if code := client.do("GET", base+query, nil, nil); code != http.StatusBadRequest {
+			t.Fatalf("query=%s code=%d", query, code)
+		}
 	}
 }

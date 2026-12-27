@@ -126,3 +126,108 @@ func TestQueueTimestampMigrationLeavesFixedWidthRowsAlone(t *testing.T) {
 		t.Fatalf("marker = %q, want %q", marker, queueTimestampMigrationVersion)
 	}
 }
+
+func TestQueueTimestampMigrationOffsetAndLocalJobs(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	ctx := t.Context()
+	const offset = "2026-12-05T20:00:00.1250+08:00"
+	const fixed = "2026-12-05T12:00:00.125000000Z"
+	if _, err := a.db.Exec("UPDATE system_settings SET value='v4' WHERE key=?", queueTimestampFixedWidthMarker); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.db.Exec(`INSERT INTO local_delivery_jobs(id,source_id,target_mailbox_id,payload,status,next_attempt_at,created_at,updated_at,lease_until) VALUES ('local-offset','sent','target','{}','sending',?,?,?,?)`, offset, offset, offset, offset); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.db.Exec(`INSERT INTO send_audit_events(id,source,event,status,created_at) VALUES ('audit-offset','submission','accepted','queued',?)`, offset); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.migrateQueueTimestampFixedWidth(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var job, stamp string
+	if err := a.db.QueryRow(localDeliveryPollSQL, fixed, fixed).Scan(&job); err != nil || job != "local-offset" {
+		t.Errorf("due job=%q err=%v", job, err)
+	}
+	if err := a.db.QueryRow("SELECT created_at FROM send_audit_events WHERE id='audit-offset'").Scan(&stamp); err != nil || stamp != fixed {
+		t.Errorf("audit time=%q err=%v", stamp, err)
+	}
+}
+
+func TestSendQueueAuditOrdersSameSecondEnvelopes(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	mb := seedSubmissionAuditHistory(t, a, 1)
+	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+	a.setNow(func() time.Time { return now })
+	for _, rcpt := range []string{"first@example.test", "last@example.test"} {
+		a.recordSendAudit(t.Context(), sendAuditAccepted, sendQueueStatusQueued, sendAuditInput{QueueID: "due-000001", MailboxID: mb, SentMessageID: "original", Source: sendSourceSubmission, Recipients: []string{rcpt}})
+		now = now.Add(100 * time.Millisecond)
+	}
+	set, found, err := a.priorSubmissionRecipients(t.Context(), mb, "<prior@example.test>")
+	if err != nil || !found || len(set) != 1 || !set["last@example.test"] {
+		t.Fatalf("latest accepted envelope=%v found=%t err=%v", set, found, err)
+	}
+}
+
+func BenchmarkQueueTimestampMigration(b *testing.B) {
+	a := benchNewApp(b)
+	stopTestWorkers(a)
+	a.db.SetMaxOpenConns(1)
+	seedDueSendQueue(b, a, 1000)
+	changes := func() int64 {
+		var n int64
+		if err := a.db.QueryRow("SELECT total_changes()").Scan(&n); err != nil {
+			b.Fatal(err)
+		}
+		return n
+	}
+	var writes int64
+	for b.Loop() {
+		b.StopTimer()
+		if _, err := a.db.Exec(`UPDATE send_queue SET next_attempt_at='2026-12-05T12:00:00Z',created_at='2026-12-05T12:00:01.1Z',updated_at='2026-12-05T12:00:02Z',lease_until='2026-12-05T12:00:03Z'`); err != nil {
+			b.Fatal(err)
+		}
+		if _, err := a.db.Exec("DELETE FROM system_settings WHERE key=?", queueTimestampFixedWidthMarker); err != nil {
+			b.Fatal(err)
+		}
+		before := changes()
+		b.StartTimer()
+		if err := a.migrateQueueTimestampFixedWidth(b.Context()); err != nil {
+			b.Fatal(err)
+		}
+		b.StopTimer()
+		writes += changes() - before
+		b.StartTimer()
+	}
+	b.ReportMetric(float64(writes)/float64(b.N), "writes/op")
+}
+
+func TestQueueTimestampMigrationCombinesUpdatesAcrossPages(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	a.db.SetMaxOpenConns(1)
+	seedDueSendQueue(t, a, queueTimestampMigrationBatchSize+2)
+	const fixed = "2026-12-05T12:00:00.000000000Z"
+	for _, stmt := range []string{
+		"DELETE FROM system_settings WHERE key='queueTimestampFixedWidth'",
+		`UPDATE send_queue SET updated_at='bad',lease_until='',delivered_at=NULL`,
+		`UPDATE send_queue SET updated_at='2026-12-05T20:00:00+08:00',next_attempt_at='2026-12-05T12:00:00Z' WHERE id='due-000501'`,
+		`UPDATE send_queue SET lease_until='2026-12-05T12:00:00Z' WHERE id='due-000502'`,
+		`CREATE TEMP TABLE changes_seen(id TEXT PRIMARY KEY)`,
+		`CREATE TEMP TRIGGER once_per_job AFTER UPDATE ON send_queue BEGIN INSERT INTO changes_seen VALUES(NEW.id); END`,
+		`CREATE TEMP TRIGGER keep_fixed BEFORE UPDATE OF created_at,delivered_at ON send_queue BEGIN SELECT RAISE(ABORT,'unchanged column rewritten'); END`,
+	} {
+		if _, err := a.db.Exec(stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := a.migrateQueueTimestampFixedWidth(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err := a.db.QueryRow(`SELECT COUNT(*) FROM changes_seen JOIN send_queue USING(id) WHERE delivered_at IS NULL AND
+ ((id='due-000501' AND next_attempt_at=? AND updated_at=? AND lease_until='') OR (id='due-000502' AND updated_at='bad' AND lease_until=?))`, fixed, fixed, fixed).Scan(&n); err != nil || n != 2 {
+		t.Fatalf("changes=%d err=%v", n, err)
+	}
+}

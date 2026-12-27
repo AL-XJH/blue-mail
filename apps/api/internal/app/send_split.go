@@ -3,8 +3,63 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"strings"
 )
+
+type deliveryDomain struct {
+	active     bool
+	collection string
+}
+
+func deliveryDomainName(address string) string {
+	_, domain, ok := strings.Cut(address, "@")
+	if !ok || strings.Contains(domain, "@") {
+		return ""
+	}
+	return normalizeDomain(domain)
+}
+
+// s 是当前收件域。RCPT 单域查询和 DATA 批量查询共用目标有效性检查。
+const deliveryCollectionSQL = `COALESCE((
+			SELECT m.id FROM domain_collections c JOIN mailboxes m ON m.id=c.target_mailbox_id
+			JOIN domains d ON d.id=m.domain_id JOIN users u ON u.id=m.user_id
+			WHERE c.domain_id=s.id AND m.status='active' AND d.status='active' AND u.disabled=0
+		),'')`
+
+// 同批收件人和别名分支按域查一次，未命中的外域也缓存。子查询仅在本地域
+// 命中时执行，统一收件目标仍需同时满足邮箱、域名和用户的启用条件。
+func (a *App) loadDeliveryDomains(ctx context.Context, domains map[string]deliveryDomain, recipients []string) error {
+	var names []any
+	for _, addr := range recipients {
+		name := deliveryDomainName(addr)
+		if _, known := domains[name]; known || name == "" {
+			continue
+		}
+		domains[name] = deliveryDomain{}
+		names = append(names, name)
+	}
+	for batch := range slices.Chunk(names, 400) {
+		marks := strings.TrimSuffix(strings.Repeat("?,", len(batch)), ",")
+		rows, err := a.db.QueryContext(ctx, `SELECT s.name,`+deliveryCollectionSQL+` FROM domains s WHERE s.status='active' AND s.name IN (`+marks+`)`, batch...)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var name, target string
+			if err := rows.Scan(&name, &target); err != nil {
+				rows.Close()
+				return err
+			}
+			domains[name] = deliveryDomain{active: true, collection: target}
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
 // splitRecipientsByLocalDomain 按域拆分收件人（决策5）：属于 active 本地域的地址
 // （含 catch-all）走本地投递，其余地址进 send_queue 走 SMTP 外发。
@@ -13,12 +68,12 @@ func (a *App) splitRecipientsByLocalDomain(ctx context.Context, recipients []str
 	if strings.TrimSpace(a.config().SMTPHost) == "" {
 		return append([]string(nil), recipients...), nil, nil
 	}
+	domains := make(map[string]deliveryDomain)
+	if err := a.loadDeliveryDomains(ctx, domains, recipients); err != nil {
+		return nil, nil, err
+	}
 	for _, addr := range recipients {
-		ok, err := a.localDomainIsActive(ctx, addr)
-		if err != nil {
-			return nil, nil, err
-		}
-		if ok {
+		if domains[deliveryDomainName(addr)].active {
 			local = append(local, addr)
 		} else {
 			external = append(external, addr)
@@ -27,29 +82,58 @@ func (a *App) splitRecipientsByLocalDomain(ctx context.Context, recipients []str
 	return local, external, nil
 }
 
-// recordLocalDeliveryEvent 为本地投递任务写 provider=local 的回执（决策5），
-// 让发送状态能同时看到 local 与 smtp 两部分结果。只记地址与错误码，不记正文。
-func (a *App) recordLocalDeliveryEvent(ctx context.Context, jobID, status, reason string) {
-	var sourceID, target, raw string
-	if err := a.db.QueryRowContext(ctx, `SELECT source_id,target_mailbox_id,payload FROM local_delivery_jobs WHERE id=?`, jobID).Scan(&sourceID, &target, &raw); err != nil {
-		return
+func (a *App) recordFailedLocalDeliveryEvent(ctx context.Context, jobID, reason string, attempt localDeliveryAttempt) {
+	if !attempt.loaded {
+		// 仅当首次加载失败时，尝试从仍处于失败状态的行恢复回执。
+		var raw []byte
+		if err := a.db.QueryRowContext(ctx, `SELECT source_id,target_mailbox_id,payload FROM local_delivery_jobs WHERE id=? AND status='failed'`, jobID).Scan(&attempt.sourceID, &attempt.target, &raw); err != nil {
+			return
+		}
+		var payload localDeliveryPayload
+		_ = json.Unmarshal(raw, &payload)
+		attempt.rfcMessageID, attempt.catchAll = payload.Message.MessageID, payload.CatchAll
 	}
-	var payload localDeliveryPayload
-	_ = json.Unmarshal([]byte(raw), &payload)
-	recipients := payload.CatchAll
+	recipients := attempt.catchAll
 	if len(recipients) == 0 {
 		var address string
-		if err := a.db.QueryRowContext(ctx, `SELECT address FROM mailboxes WHERE id=?`, target).Scan(&address); err != nil {
+		if err := a.db.QueryRowContext(ctx, `SELECT address FROM mailboxes WHERE id=?`, attempt.target).Scan(&address); err != nil {
 			return
 		}
 		recipients = []string{address}
 	}
+	a.recordLocalDeliveryEvent(ctx, jobID, attempt.sourceID, attempt.rfcMessageID, recipients, "failed", reason)
+}
+
+// 成功时任务已清空 payload，使用本次持有租约时读取的信封和 Message-ID。
+func (a *App) recordLocalDeliveryEvent(ctx context.Context, jobID, sourceID, messageID string, recipients []string, status, reason string) {
+	if err := a.insertLocalDeliveryEvents(ctx, a.db, jobID, sourceID, messageID, recipients, status, reason); err != nil {
+		a.log.Warn("failed to record local delivery events", "job_id", jobID, "error", err)
+	}
+}
+
+func (a *App) insertLocalDeliveryEvents(ctx context.Context, db dbExecutor, jobID, sourceID, messageID string, recipients []string, status, reason string) error {
 	now := queueTimestamp(a.now().UTC())
-	for _, rcpt := range recipients {
-		rcpt = normalizeEmail(rcpt)
-		if _, err := a.db.ExecContext(ctx, `INSERT OR IGNORE INTO delivery_events(id,external_id,provider,queue_id,sent_message_id,rfc_message_id,recipient,status,reason,occurred_at,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
-			newID("dev"), "local:"+jobID+":"+status+":"+rcpt, "local", "", sourceID, payload.Message.MessageID, rcpt, status, reason, now, now); err != nil {
-			a.log.Warn("failed to record local delivery event", "job_id", jobID, "error", err)
+	for batch := range slices.Chunk(recipients, deliveryEventBatchSize) {
+		args := make([]any, 0, len(batch)*deliveryEventColumns)
+		for _, address := range batch {
+			rcpt := normalizeEmail(address)
+			args = append(args, newID("dev"), "local:"+jobID+":"+status+":"+rcpt, "local", "", sourceID, messageID, rcpt, status, reason, now, now)
+		}
+		if err := a.insertDeliveryEventBatch(ctx, db, args); err != nil {
+			return err
 		}
 	}
+	return nil
+}
+
+// 80 rows keep the statement below SQLite's legacy limit of 999 parameters.
+const deliveryEventBatchSize = 80
+const deliveryEventColumns = 11
+
+func (a *App) insertDeliveryEventBatch(ctx context.Context, db dbExecutor, args []any) error {
+	values := strings.TrimSuffix(strings.Repeat("(?,?,?,?,?,?,?,?,?,?,?),", len(args)/deliveryEventColumns), ",")
+	query := `INSERT INTO delivery_events(id,external_id,provider,queue_id,sent_message_id,rfc_message_id,recipient,status,reason,occurred_at,created_at) VALUES ` + values
+	query = insertIgnoreSQL(a.config().DBDriver, query, `(provider,external_id)`)
+	_, err := db.ExecContext(ctx, query, args...)
+	return err
 }

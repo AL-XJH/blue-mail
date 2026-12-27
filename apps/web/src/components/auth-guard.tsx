@@ -46,5 +46,6 @@ export function AuthGuard({ children }: { children: React.ReactNode }) {
     )
   if (!me.data?.user) return redirectToLogin
 
-  return <>{children}</>
+  // 同一账号降权后也要卸载旧页面，清除组件里保存的正文、表单与弹窗。
+  return <React.Fragment key={me.generation}>{children}</React.Fragment>
 }

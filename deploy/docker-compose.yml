@@ -23,6 +23,7 @@ services:
       # Postfix 队列在容器可写层重建即丢；用命名卷把已接受但未发出的邮件留住。
       - postfix-spool:/var/spool/postfix
     environment:
+      BLUE_MAIL_HTTPS_PORT: ${BLUE_MAIL_HTTPS_PORT:-443}
       BLUE_MAIL_SENDER_LOGO_DIR: /app/logos
     healthcheck:
       test: ["CMD", "/usr/local/bin/blue-mail-healthcheck"]

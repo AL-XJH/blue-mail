@@ -62,8 +62,9 @@ func driveClientGeneration(clientID, secret string) string {
 // environment field is present, the environment owns this setting: a partial
 // environment is locked and unavailable, never a silent database fallback.
 func (a *App) backupDriveClient(ctx context.Context) (effectiveDriveClient, error) {
-	id := strings.TrimSpace(a.config().BackupDriveClientID)
-	secret := strings.TrimSpace(a.config().BackupDriveClientSecret)
+	cfg := a.config()
+	id := strings.TrimSpace(cfg.BackupDriveClientID)
+	secret := strings.TrimSpace(cfg.BackupDriveClientSecret)
 	if id != "" || secret != "" {
 		if id == "" || secret == "" || !backupDriveClientIDPattern.MatchString(id) || len(secret) > 4096 || strings.IndexFunc(secret, unicode.IsControl) >= 0 {
 			return effectiveDriveClient{Source: "environment", Editable: false}, errBackupDriveClientUnavailable
@@ -219,15 +220,37 @@ func (a *App) driveClientGenerationCurrent(ctx context.Context, generation strin
 	return err == nil && current.Generation == generation
 }
 
-func (a *App) backupDriveGrantMatches(ctx context.Context, credentials backupCredentials, clientID, generation string) bool {
-	if credentials.DriveClientID != clientID {
-		return false
-	}
-	if credentials.DriveClientGeneration == generation {
+// Load one client per request, even for a multi-destination job. The vault
+// revision does not change when the OAuth client rotates independently.
+type backupDriveGuard struct {
+	loaded                    bool
+	clientID, generation, raw string
+}
+
+func (g *backupDriveGuard) accepts(ctx context.Context, a *App, record backupDestinationRecord) bool {
+	if record.Config.Type != "drive" {
 		return true
 	}
-	// Existing environment-issued grants predate this binding. Retain those
-	// only while the same deployment-owned environment client remains effective.
-	current, err := a.backupDriveClient(ctx)
-	return err == nil && current.Source == "environment" && credentials.DriveClientGeneration == "" && current.Generation == generation
+	if !backupDriveBound(record) {
+		return false
+	}
+	if !g.loaded {
+		g.loaded = true
+		client, err := a.backupDriveClient(ctx)
+		_, redirectErr := backupDriveRedirectURI(a.config().PublicBaseURL)
+		if err == nil && redirectErr == nil {
+			g.clientID, g.generation, g.raw = client.ClientID, client.Generation, client.raw
+		}
+	}
+	c := record.Credentials
+	// Only legacy environment grants predate generation binding.
+	return g.clientID != "" && c.DriveClientID == g.clientID && (c.DriveClientGeneration == g.generation || c.DriveClientGeneration == "" && g.raw == "")
+}
+
+func (g backupDriveGuard) checkTx(ctx context.Context, a *App, tx *sql.Tx) error {
+	// Environment settings are fixed for the process.
+	if g.raw == "" {
+		return nil
+	}
+	return a.backupCASCompare(ctx, tx, backupDriveClientSetting, g.raw)
 }

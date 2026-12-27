@@ -197,7 +197,7 @@ func prepareNativeDatabaseInstallation(ctx context.Context, cfg Config, snapshot
 		}{
 			{"sessions", "", "DELETE FROM sessions", &plan.SessionsRevoked},
 			{"login_challenges", "", "DELETE FROM login_challenges", &plan.LoginChallengesRevoked},
-			{"api_tokens", " WHERE disabled IS NOT 1", "UPDATE api_tokens SET disabled=1 WHERE disabled IS NOT 1", &plan.APITokensDisabled},
+			{"api_tokens", " WHERE disabled<>1 OR disabled IS NULL", "UPDATE api_tokens SET disabled=1 WHERE disabled<>1 OR disabled IS NULL", &plan.APITokensDisabled},
 			{"external_imap_accounts", " WHERE enabled<>0", "UPDATE external_imap_accounts SET enabled=0 WHERE enabled<>0", &plan.ExternalAccountsDisabled},
 			{"status_webhook_outbox", " WHERE delivered_at IS NULL", "UPDATE status_webhook_outbox SET next_attempt_at='9999-12-31T23:59:59Z' WHERE delivered_at IS NULL", &plan.WebhookNotificationsHeld},
 			{"telegram_notification_outbox", " WHERE delivered_at IS NULL", "UPDATE telegram_notification_outbox SET next_attempt_at='9999-12-31T23:59:59Z' WHERE delivered_at IS NULL", &plan.TelegramNotificationsHeld},
@@ -266,16 +266,21 @@ func pauseNativeWork(ctx context.Context, tx *sql.Tx, table string, active, term
 	return counts, nil
 }
 
+// Preparation and activation both require a clean snapshot. Only the
+// existence of unsafe rows matters here. Keep exact counts in the plan.
 func checkNativePreparedWork(ctx context.Context, db backupSnapshotQuery) error {
-	for _, query := range []string{
-		"SELECT COUNT(*) FROM sessions", "SELECT COUNT(*) FROM login_challenges", "SELECT COUNT(*) FROM api_tokens WHERE disabled IS NOT 1", "SELECT COUNT(*) FROM external_imap_accounts WHERE enabled<>0",
-		"SELECT COUNT(*) FROM send_queue WHERE status NOT IN ('delivered','canceled')", "SELECT COUNT(*) FROM scheduled_sends WHERE status NOT IN ('sent','failed','canceled','cancelled')", "SELECT COUNT(*) FROM local_delivery_jobs WHERE status NOT IN ('delivered','failed','restore_paused')",
-		"SELECT COUNT(*) FROM status_webhook_outbox WHERE delivered_at IS NULL AND next_attempt_at<>'9999-12-31T23:59:59Z'", "SELECT COUNT(*) FROM telegram_notification_outbox WHERE delivered_at IS NULL AND next_attempt_at<>'9999-12-31T23:59:59Z'",
-	} {
-		var count int
-		if err := db.QueryRowContext(ctx, query).Scan(&count); err != nil || count != 0 {
-			return errNativeDatabaseBackup
-		}
+	const query = `SELECT EXISTS(SELECT 1 FROM sessions)
+  OR EXISTS(SELECT 1 FROM login_challenges)
+  OR EXISTS(SELECT 1 FROM api_tokens WHERE disabled<>1 OR disabled IS NULL)
+  OR EXISTS(SELECT 1 FROM external_imap_accounts WHERE enabled<>0)
+  OR EXISTS(SELECT 1 FROM send_queue WHERE status NOT IN ('delivered','canceled'))
+  OR EXISTS(SELECT 1 FROM scheduled_sends WHERE status NOT IN ('sent','failed','canceled','cancelled'))
+  OR EXISTS(SELECT 1 FROM local_delivery_jobs WHERE status NOT IN ('delivered','failed','restore_paused'))
+  OR EXISTS(SELECT 1 FROM status_webhook_outbox WHERE delivered_at IS NULL AND next_attempt_at<>'9999-12-31T23:59:59Z')
+  OR EXISTS(SELECT 1 FROM telegram_notification_outbox WHERE delivered_at IS NULL AND next_attempt_at<>'9999-12-31T23:59:59Z')`
+	var unsafe bool
+	if err := db.QueryRowContext(ctx, query).Scan(&unsafe); err != nil || unsafe {
+		return errNativeDatabaseBackup
 	}
 	return nil
 }

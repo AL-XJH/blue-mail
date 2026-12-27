@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -138,5 +139,59 @@ func TestMaildirScanSkipsDovecotBookkeeping(t *testing.T) {
 	}
 	if count != 0 {
 		t.Fatalf("dovecot bookkeeping became %d folder(s)", count)
+	}
+}
+
+func BenchmarkMaildirDiscoverKnownFolders(b *testing.B) {
+	a := benchNewApp(b)
+	stopTestWorkers(a)
+	base := b.TempDir()
+	var mailboxID string
+	if err := a.db.QueryRow("SELECT id FROM mailboxes ORDER BY created_at LIMIT 1").Scan(&mailboxID); err != nil {
+		b.Fatal(err)
+	}
+	known := make([]maildirFolder, 0, 300)
+	for i := range 300 {
+		name := fmt.Sprintf("Project.%03d", i)
+		if i%5 == 0 {
+			name = fmt.Sprintf("外部 · Mail · Team%03d/Reports/2026", i)
+		}
+		if err := os.MkdirAll(maildirFolderPath(base, name), 0700); err != nil {
+			b.Fatal(err)
+		}
+		known = append(known, maildirFolder{ID: fmt.Sprintf("known-%d", i), Name: name})
+	}
+	for b.Loop() {
+		got, err := a.discoverMaildirFolders(b.Context(), mailboxID, base, known)
+		if err != nil || len(got) != len(known) {
+			b.Fatalf("folders=%d err=%v", len(got), err)
+		}
+	}
+}
+
+func TestMaildirDiscoveryMatchesOnlyWholeParentSegments(t *testing.T) {
+	a, mb, dir := prepareIncrementalMaildirTest(t)
+	stopTestWorkers(a)
+	base := filepath.Dir(dir)
+	for _, name := range []string{"team", "Teamwork", "Team.Projects", "Archive2026"} {
+		if err := os.MkdirAll(maildirFolderPath(base, name), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	known := []maildirFolder{{ID: "nested", Name: "TEAM/Reports/2026"}, {ID: "flat", Name: "Archive2026.Old"}}
+	got, err := a.discoverMaildirFolders(t.Context(), mb.ID, base, known)
+	if err != nil {
+		t.Fatal(err)
+	}
+	names := make(map[string]bool)
+	for _, folder := range got {
+		names[folder.Name] = true
+	}
+	if len(got) != 5 || names["team"] || !names["Teamwork"] || !names["Team.Projects"] || !names["Archive2026"] || !names["TEAM/Reports/2026"] || !names["Archive2026.Old"] {
+		t.Fatalf("unexpected folders: %+v", got)
+	}
+	var parents int
+	if err := a.db.QueryRow("SELECT count(*) FROM folders WHERE mailbox_id=? AND lower(name)='team'", mb.ID).Scan(&parents); err != nil || parents != 0 {
+		t.Fatalf("ghost parents=%d err=%v", parents, err)
 	}
 }

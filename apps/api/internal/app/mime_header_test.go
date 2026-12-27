@@ -138,8 +138,9 @@ func TestGB2312HeadersAlsoDecodeNames(t *testing.T) {
 		t.Errorf("From header: address=%q name=%q", address, name)
 	}
 	header := textproto.MIMEHeader{"Content-Disposition": {`attachment; filename="` + encoded + `"`}}
-	if got := partFilename(header); got != "测试主题" {
-		t.Errorf("attachment filename=%q, want 测试主题", got)
+	var parsed parsedMail
+	if err := parseMailPart(header, strings.NewReader("data"), &parsed); err != nil || len(parsed.Attachments) != 1 || parsed.Attachments[0].Filename != "测试主题" {
+		t.Errorf("attachments=%+v err=%v", parsed.Attachments, err)
 	}
 }
 
@@ -259,5 +260,69 @@ func TestStoredEncodedSubjectReadPaths(t *testing.T) {
 	}
 	if storedSubject != encoded || storedBody != body {
 		t.Fatalf("read mutated stored content: subject=%q body=%q", storedSubject, storedBody)
+	}
+}
+
+func TestMailParseEncodedCommasStayInsideDisplayNames(t *testing.T) {
+	const name = "测试, Team"
+	encoded, err := simplifiedchinese.GBK.NewEncoder().String(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	word := mime.BEncoding.Encode("gb2312", encoded)
+	raw := "From: " + word + " <Sender@EXAMPLE.TEST>\r\n" +
+		"To: " + word + " <Client@EXAMPLE.TEST>, second@example.test\r\n" +
+		"Cc: " + word + " <copy@example.test>\r\n" +
+		"Bcc: " + word + " <hidden@example.test>\r\n\r\nHello"
+	msg, _, err := parseExternalIMAPRawForSnippet([]byte(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if msg.From != "Sender@example.test" || msg.FromName != name || strings.Join(msg.To, ",") != "Client@example.test,second@example.test" || strings.Join(msg.CC, ",") != "copy@example.test" || strings.Join(msg.BCC, ",") != "hidden@example.test" {
+		t.Fatalf("From=%q %q To=%v Cc=%v Bcc=%v", msg.From, msg.FromName, msg.To, msg.CC, msg.BCC)
+	}
+}
+
+func TestBuildMIMEFoldsLongASCIISubjectWithoutChangingIt(t *testing.T) {
+	for _, subject := range []string{strings.Repeat("x", 990), "Re: " + strings.Repeat("0123", 600) + "  end", strings.Repeat("试验", 200)} {
+		raw, err := BuildMIME(MIMEMessage{Subject: subject, From: "sender@example.test", To: []string{"recipient@example.test"}, Text: "body"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		header, _, _ := strings.Cut(string(raw), "\r\n\r\n")
+		for line := range strings.SplitSeq(header, "\r\n") {
+			if len(line) > 998 {
+				t.Fatalf("header line is %d bytes", len(line))
+			}
+		}
+		msg, _, err := parseExternalIMAPRawForSnippet(raw)
+		if err != nil || msg.Subject != subject {
+			t.Fatalf("subject changed on round trip: got %d bytes, want %d, err=%v", len(msg.Subject), len(subject), err)
+		}
+	}
+}
+
+func TestMIMESubjectPreservesSignificantASCII(t *testing.T) {
+	for _, subject := range []string{strings.Repeat("A", 65) + "    report for May", strings.Repeat("B", 65) + "\treport for May", "Example =?utf-8?Q?not_a_decoded_word?="} {
+		raw, err := BuildMIME(MIMEMessage{From: "sender@example.test", To: []string{"to@example.test"}, Subject: subject, Text: "body"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		msg, _, err := parseExternalIMAPRawForSnippet(raw)
+		if err != nil || msg.Subject != subject {
+			t.Errorf("subject=%q want=%q err=%v", msg.Subject, subject, err)
+		}
+	}
+}
+
+func TestMailParseDecodesHeaderWordsExactlyOnce(t *testing.T) {
+	const literal = "=?utf-8?Q?Example_Name?="
+	encoded := "=?utf-8?B?" + base64.StdEncoding.EncodeToString([]byte(literal)) + "?="
+	for _, name := range []string{encoded, `"=?utf-8?Q?Example_Name?="`} {
+		raw := "From: " + name + " <sender@example.test>\r\nSubject: why?=  =?utf-8?Q?one?=\r\n\t=?utf-8?Q?_two?=\r\n\r\nmessage"
+		msg, _, err := parseExternalIMAPRawForSnippet([]byte(raw))
+		if err != nil || msg.FromName != literal || msg.From != "sender@example.test" || msg.Subject != "why?=  one two" {
+			t.Errorf("header=%q From=%q name=%q subject=%q err=%v", name, msg.From, msg.FromName, msg.Subject, err)
+		}
 	}
 }

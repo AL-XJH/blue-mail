@@ -190,3 +190,62 @@ func TestResubmitAfterFailureReplacesSentAttachments(t *testing.T) {
 		t.Fatalf("old attachment file still on disk: stat err=%v", err)
 	}
 }
+
+func TestResubmitFailedHandoffPreservesSentAndRetiresReplacedRelay(t *testing.T) {
+	smtp := startQueueFakeSMTP(t)
+	host, port := smtp.addr()
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	root := t.TempDir()
+	a.updateConfig(func(c *Config) { c.SMTPHost = host; c.SMTPPort = port; c.MaildirRoot = root })
+	s := submissionEnvelopeSession(t, a)
+	s.user.Role = "user"
+	s.user.Limits.SMTPDailyLimit = 10
+	mb := s.mailbox
+	const mid = "<replace-local@example.test>"
+	submit := func(to, subject string) error {
+		raw := submissionRawWithAttachment(mb.Address, to, mid, subject, "body", subject+".pdf", "YWJj")
+		return a.submitSMTPMessage(t.Context(), s.user, mb, mb.Address, []string{to}, strings.NewReader(raw))
+	}
+	if err := submit("first@example.test", "original"); err != nil {
+		t.Fatal(err)
+	}
+	markSendQueueFailedForTest(t, a, mb.ID, mid)
+	id, _, _, _, rawPath := sentCopyForTest(t, a, mb.ID, mid)
+	var oldFile string
+	if err := a.db.QueryRow("SELECT storage_path FROM attachments WHERE message_id=?", id).Scan(&oldFile); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.db.Exec("CREATE TRIGGER block_local_resubmit BEFORE UPDATE ON send_queue BEGIN SELECT RAISE(ABORT,'queue unavailable'); END"); err != nil {
+		t.Fatal(err)
+	}
+	if err := submit("replacement@example.test", "blocked"); err == nil {
+		t.Fatal("accepted rejected job")
+	}
+	_, subject, _, _, afterPath := sentCopyForTest(t, a, mb.ID, mid)
+	if subject != "original" || afterPath != rawPath {
+		t.Errorf("changed Sent after rollback: %q %q", subject, afterPath)
+	}
+	if b, err := os.ReadFile(oldFile); err != nil || string(b) != "abc" {
+		t.Errorf("old attachment lost: %v", err)
+	}
+	if ids, err := a.dueSendQueueIDs(t.Context()); err != nil || len(ids) != 1 {
+		t.Fatalf("lost old relay: %v %v", ids, err)
+	}
+	if _, err := a.db.Exec("DROP TRIGGER block_local_resubmit"); err != nil {
+		t.Fatal(err)
+	}
+	if err := submit("replacement@example.test", "replacement"); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.processDueSendQueue(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if attempts, _ := smtp.snapshot(); len(attempts) != 1 || len(attempts[0].Rcpts) != 1 || attempts[0].Rcpts[0] != "replacement@example.test" {
+		t.Errorf("unexpected relay after replacement: %v", attempts)
+	}
+	var charges, jobs int
+	if err := a.db.QueryRow("SELECT (SELECT COUNT(*) FROM smtp_send_events WHERE mailbox_id=?),(SELECT COUNT(*) FROM local_delivery_jobs WHERE source_id=? AND status='delivered')", mb.ID, id).Scan(&charges, &jobs); err != nil || charges != 2 || jobs != 0 {
+		t.Errorf("charges=%d jobs=%d err=%v", charges, jobs, err)
+	}
+}

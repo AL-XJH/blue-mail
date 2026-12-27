@@ -70,3 +70,29 @@ func TestStoredMaildirMIMERebuildKeepsInlineImageParts(t *testing.T) {
 		t.Fatalf("rebuilt attachments = %+v, want one inline part with Content-ID", attachments)
 	}
 }
+
+func TestRuleForwardRebuildKeepsInlineImageParts(t *testing.T) {
+	a, ctx, mailboxID := invariantFixture(t)
+	id, _, _ := insertInboxMessage(t, a, ctx, mailboxID, "<forward-inline@example.test>", true)
+	png := []byte("\x89PNG\r\n\x1a\ninline-image-bytes")
+	input := AttachmentInput{Filename: "logo.png", ContentType: "image/png", ContentID: "logo@example.test"}
+	if _, err := a.storeAttachmentBytesWithDB(ctx, a.db, id, input, png); err != nil {
+		t.Fatal(err)
+	}
+	msg := storedMessage{From: "sender@example.test", To: []string{"user@example.test"}, Subject: "logo", BodyHTML: "<img src=\"cid:logo@example.test\">"}
+	raw, skipped, err := a.ruleForwardMIME(ctx, id, msg, "user@example.test")
+	if err != nil || skipped {
+		t.Fatalf("forward skipped=%v err=%v", skipped, err)
+	}
+	parsed, attachments, err := a.parseMaildirMessage(raw, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(parsed.BodyHTML, "cid:"+input.ContentID) || len(attachments) != 1 || attachments[0].ContentID != input.ContentID || !bytes.Contains(raw, []byte("multipart/related")) {
+		t.Fatalf("forward lost inline image: html=%q attachments=%+v", parsed.BodyHTML, attachments)
+	}
+	data, err := attachments[0].contentBytes()
+	if err != nil || !bytes.Equal(data, png) {
+		t.Fatalf("forwarded image=%x err=%v", data, err)
+	}
+}

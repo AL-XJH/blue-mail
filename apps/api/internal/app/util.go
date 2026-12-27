@@ -670,7 +670,8 @@ func decodeAuthJSON(r *http.Request, dst any) error {
 
 func decodeJSONWithLimit(r *http.Request, dst any, limit int64) error {
 	defer r.Body.Close()
-	dec := json.NewDecoder(http.MaxBytesReader(nil, r.Body, limit))
+	body := http.MaxBytesReader(nil, r.Body, limit)
+	dec := json.NewDecoder(body)
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(dst); err != nil {
 		// 不把 encoding/json 原文（含 Go 结构体名、字段类型）回显给客户端（BUG-004/034）。
@@ -691,7 +692,26 @@ func decodeJSONWithLimit(r *http.Request, dst any, limit int64) error {
 		}
 		return err
 	}
-	return nil
+	// Decode stops after the first value. Include buffered and unread bytes in
+	// the same size limit without allocating for a second JSON document.
+	tail := io.MultiReader(dec.Buffered(), body)
+	var buf [1024]byte
+	for {
+		n, err := tail.Read(buf[:])
+		for _, b := range buf[:n] {
+			switch b {
+			case ' ', '\t', '\n', '\r':
+			default:
+				return errors.New("invalid request body")
+			}
+		}
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
 }
 
 func boolInt(v bool) int {

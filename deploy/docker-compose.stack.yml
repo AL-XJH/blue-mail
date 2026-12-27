@@ -27,9 +27,7 @@ services:
       postfix:
         condition: service_healthy
     healthcheck:
-      test:
-        - CMD-SHELL
-        - 'curl --fail --silent --show-error http://127.0.0.1:8080/readyz >/dev/null'
+      # 继承 API 镜像的就绪探针，避免配置代理时误判本机状态。
       interval: 10s
       timeout: 5s
       retries: 6
@@ -128,6 +126,7 @@ services:
       # .env 里的 127.0.0.1 在 rspamd 容器里指向它自己；split 部署必须显式指到服务名。
       BLUE_MAIL_REDIS_ADDR: redis:6379
       BLUE_MAIL_RSPAMD_DNS: ${BLUE_MAIL_STACK_RSPAMD_DNS:-127.0.0.11:53}
+      BLUE_MAIL_DB_DRIVER: ${BLUE_MAIL_DB_DRIVER:-sqlite}
       BLUE_MAIL_DB_PATH: /data/blue-mail.db
     depends_on:
       redis:

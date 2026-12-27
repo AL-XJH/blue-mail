@@ -1,6 +1,6 @@
 import { uiText, useLanguage as useUiLanguage } from "@/lib/language"
 import * as React from "react"
-import { Outlet, Link, useLocation } from "react-router-dom"
+import { Link } from "react-router-dom"
 import {
   BarChart3,
   Copy,
@@ -17,22 +17,15 @@ import {
   ShieldCheck,
   Users,
 } from "lucide-react"
-import { useMe } from "@/hooks/use-me"
+import type { User } from "@/lib/api"
 import { api } from "@/lib/api"
 import { DEFAULT_SITE_TITLE } from "@/lib/constants"
 import { useQuery } from "@tanstack/react-query"
 import { useLogout } from "@/hooks/use-logout"
-import { AuthGuard } from "@/components/auth-guard"
 import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar"
-import { hasAnyPermission } from "@/lib/permissions"
-import {
-  adminSectionKeys,
-  adminSectionLabels,
-  adminSectionPermissions,
-  type AdminSection,
-} from "@/components/admin-config"
+import { adminSectionLabels, type AdminSection } from "@/components/admin-config"
 import {
   Sidebar,
   SidebarContent,
@@ -65,49 +58,21 @@ const adminSectionIcons: Record<AdminSection, React.ReactNode> = {
   settings: <Settings />,
 }
 
-const adminSections = adminSectionKeys.map((key) => ({
-  key,
-  label: adminSectionLabels[key],
-  icon: adminSectionIcons[key],
-  permissions: adminSectionPermissions[key],
-  superAdminOnly: key === "backups",
-}))
-
-export function ProtectedLayout() {
-  return (
-    <AuthGuard>
-      <ProtectedContent />
-    </AuthGuard>
-  )
-}
-
-function ProtectedContent() {
+// 侧栏只由懒加载的管理页使用，菜单与正文共用相同的权限过滤和当前分区。
+export function AdminLayout({
+  user,
+  section,
+  sections,
+  children,
+}: {
+  user: User
+  section: AdminSection
+  sections: AdminSection[]
+  children: React.ReactNode
+}) {
   useUiLanguage()
-
-  const me = useMe()
   const publicSettings = useQuery({ queryKey: ["public-settings"], queryFn: api.publicSettings })
-  const location = useLocation()
   const logout = useLogout()
-
-  const user = me.data?.user
-  const pathname = location.pathname.toLowerCase()
-  const isMailRoute = pathname === "/" || pathname.startsWith("/mail")
-  const isProfileRoute = pathname.startsWith("/profile")
-  const isAdminRoute = pathname.startsWith("/admin")
-  const requestedAdminSection = new URLSearchParams(location.search).get("section")
-  const adminSection: AdminSection | undefined = requestedAdminSection
-    ? adminSectionKeys.find((key) => key === requestedAdminSection)
-    : "overview"
-  // AuthGuard 到这里时 me.data 应当已经就绪；仍然兜一层，避免 undefined.user
-  // 把整页顶进错误边界。
-  if (!user) return null
-  const visibleAdminSections = adminSections.filter((item) =>
-    item.superAdminOnly ? user.role === "admin" : hasAnyPermission(user, item.permissions)
-  )
-
-  if (isMailRoute || isProfileRoute) {
-    return <Outlet />
-  }
 
   return (
     <SidebarProvider>
@@ -131,14 +96,11 @@ function ProtectedContent() {
           </SidebarMenu>
         </SidebarHeader>
         <SidebarContent>
-          {isAdminRoute && visibleAdminSections.length > 0 && (
+          {sections.length > 0 && (
             <SidebarGroup className="p-0 pr-px">
               <SidebarGroupContent>
                 <SidebarMenu>
-                  <AdminSectionItems
-                    activeSection={adminSection ?? ""}
-                    sections={visibleAdminSections}
-                  />
+                  <AdminSectionItems activeSection={section} sections={sections} />
                 </SidebarMenu>
               </SidebarGroupContent>
             </SidebarGroup>
@@ -185,12 +147,10 @@ function ProtectedContent() {
           <div className="flex h-12 items-center gap-3 border-b bg-background px-3 md:hidden">
             <SidebarTrigger aria-label={uiText("打开导航")} />
             <div className="min-w-0 flex-1 truncate text-sm font-semibold">
-              {isAdminRoute
-                ? uiText(adminSection ? adminSectionLabels[adminSection] : "系统管理")
-                : publicSettings.data?.siteTitle || DEFAULT_SITE_TITLE}
+              {uiText(adminSectionLabels[section])}
             </div>
           </div>
-          <Outlet />
+          <div className="flex h-[calc(100svh-3rem)] flex-col md:h-svh">{children}</div>
         </div>
       </SidebarInset>
     </SidebarProvider>
@@ -201,8 +161,8 @@ function AdminSectionItems({
   activeSection,
   sections,
 }: {
-  activeSection: string
-  sections: typeof adminSections
+  activeSection: AdminSection
+  sections: AdminSection[]
 }) {
   useUiLanguage()
 
@@ -211,17 +171,17 @@ function AdminSectionItems({
   function closeMobile() {
     if (isMobile) setOpenMobile(false)
   }
-  return sections.map((item) => (
-    <SidebarMenuItem key={item.key}>
+  return sections.map((key) => (
+    <SidebarMenuItem key={key}>
       <SidebarMenuButton
         asChild
-        isActive={activeSection === item.key}
-        tooltip={uiText(item.label)}
+        isActive={activeSection === key}
+        tooltip={uiText(adminSectionLabels[key])}
         className="h-9 w-full px-3 text-sm"
       >
-        <Link to={`/admin?section=${item.key}`} onClick={closeMobile}>
-          {item.icon}
-          <span>{uiText(item.label)}</span>
+        <Link to={`/admin?section=${key}`} onClick={closeMobile}>
+          {adminSectionIcons[key]}
+          <span>{uiText(adminSectionLabels[key])}</span>
         </Link>
       </SidebarMenuButton>
     </SidebarMenuItem>

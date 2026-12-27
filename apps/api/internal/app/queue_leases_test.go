@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -149,15 +150,109 @@ func TestStatusWebhookAndSendQueueLeaseOwnership(t *testing.T) {
 	}
 }
 
+func TestSendQueueTerminalWritesRejectExpiredLease(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	user, mailbox := defaultAdminUserAndMailbox(t, a)
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	a.setNow(func() time.Time { return now })
+	stamp := queueTimestamp(now)
+	cases := []struct {
+		name  string
+		write func(sendQueueItem) error
+	}{
+		{"retry failure", func(item sendQueueItem) error {
+			a.markSendQueueFailed(context.Background(), item, errors.New("temporary failure"))
+			return nil
+		}},
+		{"permanent failure", func(item sendQueueItem) error {
+			a.failSendQueueRow(context.Background(), item, "sender invalid")
+			return nil
+		}},
+		{"deferred recipients", func(item sendQueueItem) error {
+			return a.deferSendQueueRecipients(context.Background(), item, map[string]string{"one@example.test": "451 try later"})
+		}},
+		{"delivered", func(item sendQueueItem) error { return a.markSendQueueDelivered(context.Background(), item) }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			id := "snd_expired_" + strings.ReplaceAll(tc.name, " ", "_")
+			if _, err := a.db.Exec(`INSERT INTO send_queue(id,user_id,mailbox_id,source,mail_from,header_from,recipients_json,mime_base64,status,next_attempt_at,created_at,updated_at,lease_owner,lease_token,lease_until) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, id, user.ID, mailbox.ID, sendSourceSubmission, mailbox.Address, mailbox.Address, `["one@example.test"]`, "cGF5bG9hZA==", sendQueueStatusSending, stamp, stamp, stamp, "old-worker", "old-token", queueTimestamp(now.Add(-time.Second))); err != nil {
+				t.Fatal(err)
+			}
+			item := sendQueueItem{ID: id, UserID: user.ID, MailboxID: mailbox.ID, Source: sendSourceSubmission, MailFrom: mailbox.Address, HeaderFrom: mailbox.Address, Recipients: []string{"one@example.test"}, MIMEBytes: []byte("payload"), AttemptCount: 1, MaxAttempts: 5, LeaseToken: "old-token"}
+			if err := tc.write(item); err != nil && !errors.Is(err, sql.ErrNoRows) {
+				t.Fatalf("write: %v", err)
+			}
+			var status, token, lastError string
+			if err := a.db.QueryRow(`SELECT status,lease_token,last_error FROM send_queue WHERE id=?`, id).Scan(&status, &token, &lastError); err != nil {
+				t.Fatal(err)
+			}
+			if status != sendQueueStatusSending || token != "old-token" || lastError != "" {
+				t.Fatalf("expired lease write changed row: status=%q token=%q error=%q", status, token, lastError)
+			}
+		})
+	}
+}
+
+func TestSendQueueLeaseRenewalRejectsExpiredLease(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	user, mailbox := defaultAdminUserAndMailbox(t, a)
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	a.setNow(func() time.Time { return now })
+	stamp := queueTimestamp(now)
+	if _, err := a.db.Exec(`INSERT INTO send_queue(id,user_id,mailbox_id,source,mail_from,header_from,recipients_json,mime_base64,status,next_attempt_at,created_at,updated_at,lease_owner,lease_token,lease_until)
+ VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, "snd_renew_expired", user.ID, mailbox.ID, sendSourceSubmission, mailbox.Address, mailbox.Address, `[]`, "cGF5bG9hZA==", sendQueueStatusSending, stamp, stamp, stamp, "worker-old", "lease-old", queueTimestamp(now.Add(-time.Second))); err != nil {
+		t.Fatal(err)
+	}
+	item := sendQueueItem{ID: "snd_renew_expired", LeaseToken: "lease-old"}
+	renewed, err := a.renewSendQueueLease(item)
+	if err != nil || renewed {
+		t.Fatalf("expired lease renewal=%v err=%v, want no renewal", renewed, err)
+	}
+	var leaseUntil string
+	if err := a.db.QueryRow(`SELECT lease_until FROM send_queue WHERE id=?`, item.ID).Scan(&leaseUntil); err != nil || leaseUntil != queueTimestamp(now.Add(-time.Second)) {
+		t.Fatalf("expired lease_until=%q err=%v, want unchanged", leaseUntil, err)
+	}
+	if _, err := a.db.Exec(`UPDATE send_queue SET lease_until=? WHERE id=?`, queueTimestamp(now.Add(time.Second)), item.ID); err != nil {
+		t.Fatal(err)
+	}
+	renewed, err = a.renewSendQueueLease(item)
+	if err != nil || !renewed {
+		t.Fatalf("active lease renewal=%v err=%v, want success", renewed, err)
+	}
+	if err := a.db.QueryRow(`SELECT lease_until FROM send_queue WHERE id=?`, item.ID).Scan(&leaseUntil); err != nil || leaseUntil != queueTimestamp(now.Add(sendQueueLeaseDuration)) {
+		t.Fatalf("active lease_until=%q err=%v, want extended lease", leaseUntil, err)
+	}
+}
+
 // 旧库没有 lease 列时，如果时间归一化先跑，SELECT lease_until 会直接报
 // no such column 并中止 migrate，补列的 ALTER 永远轮不到。这里按真实启动顺序
 // 跑一遍 migrate，断言三张表的 lease 列都能补上。
 func TestQueueLeaseMigrationRunsBeforeTimestampNormalization(t *testing.T) {
 	a := newTestApp(t)
+	stopTestWorkers(a)
 	ctx := context.Background()
+	indexes := []string{
+		"idx_send_queue_lease_expiry", "idx_send_queue_lease_missing",
+		"idx_webhook_exhausted", "idx_telegram_exhausted",
+		"idx_webhook_pending", "idx_telegram_pending",
+		"idx_webhook_scheduled", "idx_telegram_scheduled",
+		"idx_delivery_events_smtp_rejected",
+	}
+	for _, index := range indexes {
+		if _, err := a.db.ExecContext(ctx, "DROP INDEX "+index); err != nil {
+			t.Fatal(err)
+		}
+	}
 	tables := []string{"send_queue", "status_webhook_outbox", "telegram_notification_outbox"}
 	columns := []string{"lease_owner", "lease_token", "lease_until"}
 	for _, table := range tables {
+		// 旧表也没有依赖 lease_until 的活动租约索引。
+		if _, err := a.db.ExecContext(ctx, "DROP INDEX idx_"+table+"_leased"); err != nil {
+			t.Fatalf("drop %s lease index: %v", table, err)
+		}
 		for _, column := range columns {
 			if _, err := a.db.ExecContext(ctx, fmt.Sprintf("ALTER TABLE %s DROP COLUMN %s", table, column)); err != nil {
 				t.Fatalf("drop %s.%s: %v", table, column, err)
@@ -168,10 +263,23 @@ func TestQueueLeaseMigrationRunsBeforeTimestampNormalization(t *testing.T) {
 	if _, err := a.db.ExecContext(ctx, `DELETE FROM system_settings WHERE key=?`, queueTimestampFixedWidthMarker); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.migrate(ctx); err != nil {
-		t.Fatalf("migrate legacy database: %v", err)
+	for pass := range 2 {
+		if err := a.migrate(ctx); err != nil {
+			t.Fatalf("migrate legacy database pass %d: %v", pass+1, err)
+		}
+		for _, index := range indexes {
+			var present bool
+			if err := a.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name=?)`, index).Scan(&present); err != nil || !present {
+				t.Fatalf("pass %d: index %s present=%v err=%v", pass+1, index, present, err)
+			}
+		}
 	}
 	for _, table := range tables {
+		var present bool
+		if err := a.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND tbl_name=? AND name=?)`,
+			table, "idx_"+table+"_leased").Scan(&present); err != nil || !present {
+			t.Fatalf("%s lease index after migration: present=%v err=%v", table, present, err)
+		}
 		for _, column := range columns {
 			var found int
 			query := fmt.Sprintf(`SELECT COUNT(*) FROM pragma_table_info('%s') WHERE name=?`, table)
@@ -182,5 +290,33 @@ func TestQueueLeaseMigrationRunsBeforeTimestampNormalization(t *testing.T) {
 				t.Fatalf("%s.%s missing after migrate", table, column)
 			}
 		}
+	}
+}
+
+func TestSendQueueStaleRecoveryUsesLeaseIndexes(t *testing.T) {
+	a := newTestApp(t)
+	rows, err := a.db.Query(`EXPLAIN QUERY PLAN
+		SELECT id FROM send_queue WHERE status=? AND lease_until<=?
+		UNION ALL SELECT id FROM send_queue WHERE status=? AND lease_until IS NULL AND updated_at<=? LIMIT 20`,
+		sendQueueStatusSending, queueTimestamp(a.now()), sendQueueStatusSending, queueTimestamp(a.now().Add(-sendQueueStaleAfter)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var details []string
+	for rows.Next() {
+		var id, parent, unused int
+		var detail string
+		if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
+			t.Fatal(err)
+		}
+		details = append(details, detail)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	plan := strings.Join(details, " | ")
+	if !strings.Contains(plan, "idx_send_queue_lease_expiry") || !strings.Contains(plan, "idx_send_queue_lease_missing") {
+		t.Fatalf("stale recovery plan does not seek both lease cases: %s", plan)
 	}
 }

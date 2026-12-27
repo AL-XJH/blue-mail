@@ -250,3 +250,128 @@ func TestBackupDailyScheduleHTTPPublicViewAndStrictBody(t *testing.T) {
 		t.Fatal("unknown path accepted", code)
 	}
 }
+
+func TestBackupScheduleAndSnapshotCheckConfigurationAtCommit(t *testing.T) {
+	for _, scenario := range []string{"schedule-destination", "schedule-password", "snapshot-password", "snapshot-same-password"} {
+		t.Run(scenario, func(t *testing.T) {
+			a, id, _ := scheduleFixture(t)
+			stopTestWorkers(a)
+			ctx := t.Context()
+			vault, raw, err := a.loadBackupDestinationState(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			encryption := backupTestEncryption(t, a)
+			instance := cloneTestApp(a)
+			// Change a dependency between preflight and the transaction, at
+			// the clock read for the next occurrence or job creation time.
+			instance.setNow(func() time.Time {
+				instance.setNow(a.now)
+				switch scenario {
+				case "schedule-destination":
+					vault.Items[0].Config.Disabled = true
+					if err := a.saveBackupDestinationState(ctx, raw, vault); err != nil {
+						t.Fatal(err)
+					}
+				case "snapshot-same-password":
+					setBackupTestPassword(t, a, encryption.Password)
+				default:
+					setBackupTestPassword(t, a, "rotated test password")
+				}
+				return a.now()
+			})
+			if strings.HasPrefix(scenario, "schedule-") {
+				err = instance.saveBackupSchedule(ctx, id, backupScheduleRequest{Revision: "0", DestinationsRevision: backupRevision(raw), ExpectedRecipient: encryption.Recipient, Enabled: true, Time: "09:00", Timezone: "UTC"})
+			} else {
+				_, err = instance.enqueueBackupSnapshot(ctx, "actor", "snapshot-config-check", []string{id}, backupRevision(raw), encryption.Recipient)
+			}
+			if scenario == "snapshot-same-password" {
+				if err != nil {
+					t.Fatal("same generation became invalid", err)
+				}
+				return
+			}
+			if !errors.Is(err, errBackupConflict) {
+				t.Fatalf("stale configuration accepted, err=%v", err)
+			}
+			var n int
+			if err := a.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM system_settings WHERE key IN (?,?) OR key LIKE ?", backupRegistryKey, backupSchedulesKey, backupJobPrefix+"%").Scan(&n); err != nil || n != 0 {
+				t.Fatal("configuration conflict left a schedule or queued job", n, err)
+			}
+		})
+	}
+}
+
+func TestBackupScheduleSummaryHTTP(t *testing.T) {
+	a, id, setTime := scheduleFixture(t)
+	stopTestWorkers(a)
+	client := backupLoggedInAdmin(t, a)
+	const path = "/api/admin/backups/schedules"
+	type result struct {
+		Revision string
+		Items    []backupScheduleView
+		Summary  *backupScheduleSummary
+	}
+	get := func(query string) result {
+		t.Helper()
+		var out result
+		if code := client.do("GET", path+query, nil, &out); code != 200 || out.Items == nil {
+			t.Fatalf("%s status=%d", query, code)
+		}
+		return out
+	}
+	const include = "?includeSummary=true"
+	empty := get(include)
+	if empty.Summary == nil || *empty.Summary != (backupScheduleSummary{AsOf: a.now().UTC()}) {
+		t.Fatalf("empty summary %+v", empty.Summary)
+	}
+	setDailySchedule(t, a, id, true)
+	state, raw, err := a.loadBackupSchedules(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan := state.Items[0]
+	due := *plan.NextRunAt
+	earlier, later := due.Add(-time.Minute), due.Add(time.Minute)
+	for _, item := range []struct {
+		id   string
+		run  *time.Time
+		code string
+	}{
+		{"earlier", &earlier, ""},
+		{"later", &later, "configuration_unavailable"},
+		{"disabled", nil, "destination_changed"},
+	} {
+		p := plan
+		p.DestinationID, p.NextRunAt, p.LastErrorCode, p.Enabled = item.id, item.run, item.code, item.run != nil
+		state.Items = append(state.Items, p)
+	}
+	if err := a.backupCAS(t.Context(), a.db, backupSchedulesKey, raw, state); err != nil {
+		t.Fatal(err)
+	}
+	legacy := get("")
+	if legacy.Summary != nil || get("?includeSummary=false").Summary != nil {
+		t.Fatal("unexpected summary")
+	}
+	before := get(include)
+	if s := before.Summary; s == nil || s.DueCount != 0 || s.OldestDueAt != nil || s.NextRunAt == nil || !s.NextRunAt.Equal(earlier) {
+		t.Fatalf("before %+v", s)
+	}
+	setTime(due)
+	page := get(include)
+	if page.Revision != legacy.Revision || jsonEncode(page.Items) != jsonEncode(legacy.Items) {
+		t.Fatal("summary changed the schedule list")
+	}
+	if s := page.Summary; s == nil || !s.AsOf.Equal(due) || s.EnabledCount != 3 || s.DisabledCount != 1 || s.ErrorCount != 2 || s.DueCount != 2 || s.OldestDueAt == nil || !s.OldestDueAt.Equal(earlier) || s.NextRunAt == nil || !s.NextRunAt.Equal(later) {
+		t.Fatalf("at due time %+v", s)
+	}
+	setTime(later)
+	if s := get(include).Summary; s == nil || s.DueCount != 3 || s.NextRunAt != nil {
+		t.Fatalf("all due %+v", s)
+	}
+	for _, query := range []string{"?includeSummary=", "?includeSummary=1", include + "&includeSummary=true", "?includeSummary=%zz"} {
+		if code := client.do("GET", path+query, nil, nil); code != 400 {
+			t.Fatal(query, code)
+		}
+	}
+}

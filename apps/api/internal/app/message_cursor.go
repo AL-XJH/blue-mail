@@ -9,6 +9,8 @@ import (
 	"time"
 )
 
+const maxMessageListCursorLength = 512
+
 type messageListCursor struct {
 	ReceivedAt string `json:"receivedAt"`
 	ID         string `json:"id"`
@@ -28,6 +30,9 @@ func encodeMessageListCursor(receivedAt time.Time, id string) string {
 
 func parseMessageListCursor(raw string) (receivedAt, id string, offset int, err error) {
 	raw = strings.TrimSpace(raw)
+	if len(raw) > maxMessageListCursorLength {
+		return "", "", 0, errors.New("invalid cursor")
+	}
 	if raw == "" {
 		return "", "", 0, nil
 	}
@@ -46,7 +51,7 @@ func parseMessageListCursor(raw string) (receivedAt, id string, offset int, err 
 		return "", "", 0, errors.New("invalid cursor")
 	}
 	parsed, err := time.Parse(time.RFC3339Nano, cursor.ReceivedAt)
-	if err != nil {
+	if err != nil || parsed.IsZero() {
 		return "", "", 0, errors.New("invalid cursor")
 	}
 	// 游标可能来自旧版本（变宽小数）或带时区偏移，直接拿去和按 UTC 定宽存的列

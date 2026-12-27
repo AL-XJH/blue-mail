@@ -135,3 +135,93 @@ func TestDueExternalIMAPSkipsInactiveMailboxOrDomain(t *testing.T) {
 		t.Fatal("sync still scheduled for disabled domain")
 	}
 }
+
+func TestExternalIMAPRechecksMailboxBeforeConnecting(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	user, mb := defaultAdminUserAndMailbox(t, a)
+	accountID, _, ids := seedExternalReadSyncAccount(t, a, mb.ID, user.ID, true, []uint32{41})
+	factory := &externalReadSyncFactory{client: &externalReadSyncClient{}}
+	a.externalIMAP = factory
+	ctx := t.Context()
+	due, err := a.dueExternalIMAPAccountIDs(ctx)
+	if err != nil || len(due) != 1 || due[0] != accountID {
+		t.Fatalf("due=%v err=%v", due, err)
+	}
+	// 轮询已取出 ID，等待其他账号同步期间邮箱、域名或用户被停用。
+	for _, tc := range []struct{ name, disable, restore string }{
+		{"mailbox", "UPDATE mailboxes SET status='disabled'", "UPDATE mailboxes SET status='active'"},
+		{"domain", "UPDATE domains SET status='disabled'", "UPDATE domains SET status='active'"},
+		{"user", "UPDATE users SET disabled=1", "UPDATE users SET disabled=0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := a.db.Exec(tc.disable); err != nil {
+				t.Fatal(err)
+			}
+			factory.opens = 0
+			if _, err := a.syncExternalIMAPAccount(ctx, accountID); err == nil {
+				t.Error("sync succeeded after deactivation")
+			}
+			a.externalIMAPSyncReadStateNow(ctx, ids, true)
+			a.externalIMAPSyncStarStateNow(ctx, ids, true, accountID)
+			if factory.opens != 0 || mappingRead(t, a, ids[0]) != 0 {
+				t.Errorf("opened %d connections after deactivation", factory.opens)
+			}
+			if _, err := a.db.Exec(tc.restore); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+	factory.opens = 0
+	a.externalIMAPSyncReadStateNow(ctx, ids, true)
+	if factory.opens != 1 || mappingRead(t, a, ids[0]) != 1 {
+		t.Fatal("read sync did not resume after reactivation")
+	}
+}
+
+func BenchmarkExternalIMAPMailRequestAccount(b *testing.B) {
+	a := benchNewApp(b)
+	calls := countDeliverySQL(b, a)
+	_, account := seedExternalIMAPUIDBatch(b, a, 0)
+	req := externalFolderListRequest(account, "")
+	calls.Store(0)
+	for b.Loop() {
+		got, ok := a.externalIMAPAccountForMailRequest(httptest.NewRecorder(), req)
+		if !ok || got.ID != account.ID || got.MailboxID != account.MailboxID {
+			b.Fatal("active account not returned")
+		}
+	}
+	b.ReportMetric(float64(calls.Load())/float64(b.N), "sql/op")
+}
+
+func TestExternalIMAPMailRequestChecksOwnerAndStatusInOneQuery(t *testing.T) {
+	a := newTestApp(t)
+	calls := countDeliverySQL(t, a)
+	_, account := seedExternalIMAPUIDBatch(t, a, 0)
+	check := func(userID string, active bool) {
+		t.Helper()
+		req := externalFolderListRequest(account, "")
+		req = req.WithContext(context.WithValue(req.Context(), userContextKey, &User{ID: userID}))
+		rec := httptest.NewRecorder()
+		calls.Store(0)
+		got, ok := a.externalIMAPAccountForMailRequest(rec, req)
+		if calls.Load() != 1 || ok != active || (active && got.ID != account.ID) || (!active && (rec.Code != 404 || got.PasswordCiphertext != "")) {
+			t.Fatalf("SQL=%d active=%v code=%d", calls.Load(), ok, rec.Code)
+		}
+	}
+	check(account.UserID, true)
+	check("another-user", false)
+	for _, stmt := range []string{"UPDATE users SET disabled=1", "UPDATE domains SET status='disabled'", "UPDATE external_imap_accounts SET enabled=0"} {
+		if _, err := a.db.Exec(stmt); err != nil {
+			t.Fatal(err)
+		}
+		check(account.UserID, false)
+		if _, err := a.externalIMAPAccountForUser(t.Context(), account.UserID, account.ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.db.Exec("UPDATE users SET disabled=0; UPDATE domains SET status='active'; UPDATE external_imap_accounts SET enabled=1"); err != nil {
+			t.Fatal(err)
+		}
+		check(account.UserID, true)
+	}
+}

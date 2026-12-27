@@ -22,31 +22,41 @@ const externalLocalMessageJoinByMailbox = ` LEFT JOIN (SELECT DISTINCT em.local_
 	WHERE mm.mailbox_id=? AND em.local_message_id<>'') ex ON ex.local_message_id=m.id`
 
 func (a *App) loadMailFolderCounts(ctx context.Context, mailboxID, shareID string, customScope bool) ([]MailFolder, error) {
-	where := `f.mailbox_id=?`
-	args := []any{mailboxID, mailboxID, mailboxID}
-	where += ` AND NOT EXISTS (SELECT 1 FROM external_imap_folder_states efs WHERE efs.local_folder_id=f.id)`
+	return a.queryFolderCounts(ctx, `SELECT id,address FROM mailboxes WHERE id=?`, mailboxID, shareID, customScope)
+}
+
+func (a *App) loadOwnedFolderCounts(ctx context.Context, userID string) ([]MailFolder, error) {
+	return a.queryFolderCounts(ctx, `SELECT mb.id,mb.address FROM mailboxes mb JOIN domains d ON d.id=mb.domain_id
+  WHERE mb.user_id=? AND mb.status='active' AND d.status='active'`, userID, "", false)
+}
+
+func (a *App) queryFolderCounts(ctx context.Context, mailboxesSQL, scopeID, shareID string, customScope bool) ([]MailFolder, error) {
+	// 所有镜像文件夹（包括被隐藏的镜像）都由 folder_states 排除，无需再逐邮箱查隐藏列表。
+	where := `NOT EXISTS (SELECT 1 FROM external_imap_folder_states efs WHERE efs.local_folder_id=f.id)`
+	args := []any{scopeID}
 	if customScope {
 		where += ` AND EXISTS (SELECT 1 FROM mailbox_share_folders msf WHERE msf.share_id=? AND msf.folder_id=f.id)`
 		args = append(args, shareID)
 	}
-	rows, err := a.db.QueryContext(ctx, `SELECT f.id,f.name,f.role,
+	rows, err := a.db.QueryContext(ctx, `WITH scoped_mailboxes AS (`+mailboxesSQL+`)
+  SELECT f.id,f.name,f.role,
 		COALESCE(mc.unread,0) - COALESCE(ec.unread,0) AS unread,
 		COALESCE(mc.total,0) - COALESCE(ec.total,0) AS total,
 		f.sort_order,f.uid_validity,f.uid_next,f.highest_modseq
-		FROM folders f
-		LEFT JOIN (SELECT folder_id,
+		FROM folders f JOIN scoped_mailboxes mb ON mb.id=f.mailbox_id
+		LEFT JOIN (SELECT mailbox_id,folder_id,
 			COUNT(*) AS total,
 			COALESCE(SUM(CASE WHEN is_read=0 THEN 1 ELSE 0 END),0) AS unread
-			FROM messages WHERE mailbox_id=? GROUP BY folder_id) mc ON mc.folder_id=f.id
-		LEFT JOIN (SELECT x.folder_id,
+			FROM messages WHERE mailbox_id IN (SELECT id FROM scoped_mailboxes) GROUP BY mailbox_id,folder_id) mc ON mc.mailbox_id=f.mailbox_id AND mc.folder_id=f.id
+		LEFT JOIN (SELECT x.mailbox_id,x.folder_id,
 			COUNT(*) AS total,
 			COALESCE(SUM(CASE WHEN x.is_read=0 THEN 1 ELSE 0 END),0) AS unread
-			FROM (SELECT DISTINCT m.id, m.folder_id, m.is_read
+			FROM (SELECT DISTINCT m.id, m.mailbox_id, m.folder_id, m.is_read
 				FROM external_imap_messages em JOIN messages m ON m.id=em.local_message_id
-				WHERE m.mailbox_id=? AND em.local_message_id<>'') x
-			GROUP BY x.folder_id) ec ON ec.folder_id=f.id
-		WHERE `+where+` GROUP BY f.id,f.name,f.role,f.sort_order,f.uid_validity,f.uid_next,f.highest_modseq
-		ORDER BY CASE
+				WHERE m.mailbox_id IN (SELECT id FROM scoped_mailboxes) AND em.local_message_id<>'') x
+			GROUP BY x.mailbox_id,x.folder_id) ec ON ec.mailbox_id=f.mailbox_id AND ec.folder_id=f.id
+		WHERE `+where+`
+		ORDER BY mb.address,CASE
 			WHEN lower(f.name)='inbox' THEN 1000
 			WHEN lower(f.name)='sent' THEN 5000
 			WHEN lower(f.name)='drafts' THEN 6000
@@ -92,11 +102,14 @@ func (a *App) loadMailboxTotals(ctx context.Context, mailboxID string) (mailboxT
 	return t, err
 }
 
-// 附件统计（条数/字节）同样排除外部账号导入件。
+// 附件统计用索引检查关联邮件的外部映射，命中第一条就可排除，无需物化映射表。
+// COUNT(*) 和 SUM(size_bytes) 都可从现有的附件大小索引读取。
 func (a *App) loadMailboxAttachmentTotals(ctx context.Context, mailboxID string) (count, bytes int64, err error) {
-	err = a.db.QueryRowContext(ctx, `SELECT COUNT(a.id),COALESCE(SUM(a.size_bytes),0)
-		FROM attachments a JOIN messages m ON m.id=a.message_id`+externalLocalMessageJoinByMailbox+`
-		WHERE m.mailbox_id=? AND ex.local_message_id IS NULL`, mailboxID, mailboxID).Scan(&count, &bytes)
+	err = a.db.QueryRowContext(ctx, `SELECT COUNT(*),COALESCE(SUM(a.size_bytes),0)
+		FROM attachments a JOIN messages m ON m.id=a.message_id
+		WHERE m.mailbox_id=? AND NOT EXISTS (
+			SELECT 1 FROM external_imap_messages em WHERE em.local_message_id=m.id AND em.local_message_id<>'')`,
+		mailboxID).Scan(&count, &bytes)
 	return count, bytes, err
 }
 

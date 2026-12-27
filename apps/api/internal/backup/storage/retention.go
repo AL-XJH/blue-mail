@@ -80,6 +80,30 @@ func retainRemote(ctx context.Context, d Destination, object, expected string, s
 		}
 	}
 	defer cleanup()
+	checkDelete := func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		for _, guard := range guards {
+			if err := guard(ctx); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	// A previous attempt may have deleted only the ciphertext. Keep the
+	// receipt retryable until the paired discovery index is gone too.
+	missing := func() error {
+		if remove {
+			if err := checkDelete(); err != nil {
+				return err
+			}
+			if err := deleteRecoveryIndexSidecar(ctx, d, object, c, client); err != nil {
+				return err
+			}
+		}
+		return ErrRemoteObjectMissing
+	}
 	body, err := openDownload(ctx, d, object, strings.ToLower(expected), c, client)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
@@ -87,10 +111,7 @@ func retainRemote(ctx context.Context, d Destination, object, expected string, s
 		}
 		var remote *uploadError
 		if errors.As(err, &remote) && remote.code == "object_missing" {
-			if remove {
-				_ = deleteRecoveryIndexSidecar(ctx, d, object, c, client)
-			}
-			return ErrRemoteObjectMissing
+			return missing()
 		}
 		return err
 	}
@@ -122,13 +143,8 @@ func retainRemote(ctx context.Context, d Destination, object, expected string, s
 			}
 		}
 	}
-	if err := ctx.Err(); err != nil {
+	if err := checkDelete(); err != nil {
 		return err
-	}
-	for _, guard := range guards {
-		if err := guard(ctx); err != nil {
-			return err
-		}
 	}
 	if d.Type == "s3" {
 		api := s3.New(s3.Options{BaseEndpoint: aws.String(d.S3.Endpoint), Region: d.S3.Region, UsePathStyle: d.S3.PathStyle,
@@ -147,7 +163,10 @@ func retainRemote(ctx context.Context, d Destination, object, expected string, s
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		return classifyRetentionDelete(err)
+		if err = classifyRetentionDelete(err); errors.Is(err, ErrRemoteObjectMissing) {
+			return missing()
+		}
+		return err
 	}
 	endpoint := driveFiles + "/" + url.PathEscape(object)
 	if d.Type == "webdav" {
@@ -181,6 +200,9 @@ func retainRemote(ctx context.Context, d Destination, object, expected string, s
 	// and Drive (Drive documents files.delete as returning an empty body).
 	confirmed := r.StatusCode == http.StatusNoContent || ((d.Type == "webdav" || d.Type == "drive") && r.StatusCode == http.StatusOK)
 	if !confirmed {
+		if r.StatusCode == http.StatusNotFound {
+			return missing()
+		}
 		return classifyRetentionDelete(statusError(r.StatusCode))
 	}
 	return deleteRecoveryIndexSidecar(ctx, d, object, c, client)

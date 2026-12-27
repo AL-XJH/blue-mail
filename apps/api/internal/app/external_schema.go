@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	sqldriver "database/sql/driver"
+	"errors"
 	"fmt"
 	"log/slog"
 	"sort"
@@ -11,7 +12,61 @@ import (
 	"time"
 )
 
-const externalSchemaVersion = 12
+const externalSchemaVersion = 14
+
+// Additive indexes preserve the native archive schema and column layout.
+const inviteCreatorIndex = "idx_registration_invites_creator_page ON registration_invites(created_by,created_at DESC,id DESC)"
+const aliasDomainIndex = "idx_aliases_domain_page ON aliases(domain_id,source,id)"
+const userRoleIndex = "idx_users_role_page ON users(role,created_at DESC,id DESC)"
+const mailboxDomainIndex = "idx_mailboxes_domain_page ON mailboxes(domain_id,address,id)"
+const shareOwnerIndex = "idx_mailbox_shares_owner ON mailbox_shares(owner_user_id,expires_at,mailbox_id)"
+const mailboxUserIndex = "idx_mailboxes_user_page ON mailboxes(user_id,address,id)"
+
+// Revocation deletes challenges by user in the same transaction as sessions.
+// InnoDB already indexes this foreign key. SQLite and PostgreSQL need the DDL.
+const loginChallengeUserIndex = "CREATE INDEX IF NOT EXISTS idx_login_challenges_user ON login_challenges(user_id)"
+
+// Only link flows have a user to revoke. Keep anonymous login traffic out
+// of this index. InnoDB already supplies a full index for the foreign key.
+const oauthStateUserIndex = "CREATE INDEX IF NOT EXISTS idx_oauth_login_states_user ON oauth_login_states(user_id) WHERE user_id IS NOT NULL"
+
+func ensureAdminPageIndexes(ctx context.Context, conn *sql.Conn, driver string) error {
+	var invites, aliases, domains, owners, shareOwners, roles int
+	if driver == databaseDriverMySQL {
+		// Avoid a DDL lock on every startup. Check all indexes in one round
+		// trip under the schema lock, including retries after a partial upgrade.
+		err := conn.QueryRowContext(ctx, `SELECT
+    EXISTS(SELECT 1 FROM information_schema.statistics WHERE table_schema=DATABASE() AND table_name='registration_invites' AND index_name='idx_registration_invites_creator_page'),
+    EXISTS(SELECT 1 FROM information_schema.statistics WHERE table_schema=DATABASE() AND table_name='aliases' AND index_name='idx_aliases_domain_page'),
+    EXISTS(SELECT 1 FROM information_schema.statistics WHERE table_schema=DATABASE() AND table_name='mailboxes' AND index_name='idx_mailboxes_domain_page'),
+    EXISTS(SELECT 1 FROM information_schema.statistics WHERE table_schema=DATABASE() AND table_name='mailboxes' AND index_name='idx_mailboxes_user_page'),
+    EXISTS(SELECT 1 FROM information_schema.statistics WHERE table_schema=DATABASE() AND table_name='mailbox_shares' AND index_name='idx_mailbox_shares_owner'),
+    EXISTS(SELECT 1 FROM information_schema.statistics WHERE table_schema=DATABASE() AND table_name='users' AND index_name='idx_users_role_page')`).Scan(&invites, &aliases, &domains, &owners, &shareOwners, &roles)
+		if err != nil {
+			return err
+		}
+	}
+	for _, idx := range []struct {
+		definition string
+		present    int
+	}{
+		{inviteCreatorIndex, invites}, {aliasDomainIndex, aliases},
+		{mailboxDomainIndex, domains}, {mailboxUserIndex, owners},
+		{shareOwnerIndex, shareOwners}, {userRoleIndex, roles},
+	} {
+		if idx.present != 0 {
+			continue
+		}
+		statement := "CREATE INDEX IF NOT EXISTS " + idx.definition
+		if driver == databaseDriverMySQL {
+			statement = "CREATE INDEX " + idx.definition
+		}
+		if _, err := conn.ExecContext(ctx, statement); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
 var externalSchemaTables = []string{
 	"domain_collections",
@@ -90,7 +145,7 @@ func initializeExternalSchemaOnConn(ctx context.Context, conn *sql.Conn, driver 
 	var migrationName string
 	switch driver {
 	case databaseDriverPostgres:
-		statements = postgresFreshSchema()
+		statements = append(postgresFreshSchema(), loginChallengeUserIndex, oauthStateUserIndex)
 		migrationName = "external_schema_v1_postgres"
 	case databaseDriverMySQL:
 		statements = mysqlFreshSchema()
@@ -194,6 +249,12 @@ func initializeExternalSchemaOnConn(ctx context.Context, conn *sql.Conn, driver 
 		if err := migrateExternalSchemaV12(ctx, conn, driver); err != nil {
 			return err
 		}
+		if err := migrateExternalSchemaV13(ctx, conn, driver); err != nil {
+			return err
+		}
+		if err := migrateExternalSchemaV14(ctx, conn, driver); err != nil {
+			return err
+		}
 		pushTable := strings.Replace(mailboxPushExternalTable(driver), "CREATE TABLE ", "CREATE TABLE IF NOT EXISTS ", 1)
 		if _, err := conn.ExecContext(ctx, pushTable); err != nil {
 			return err
@@ -206,6 +267,11 @@ func initializeExternalSchemaOnConn(ctx context.Context, conn *sql.Conn, driver 
 			return err
 		}
 		if driver == databaseDriverPostgres {
+			for _, statement := range []string{loginChallengeUserIndex, oauthStateUserIndex} {
+				if _, err := conn.ExecContext(ctx, statement); err != nil {
+					return err
+				}
+			}
 			if _, err := conn.ExecContext(ctx, `CREATE UNIQUE INDEX IF NOT EXISTS idx_mailbox_push_one_pending ON mailbox_push_requests(mailbox_id) WHERE status='pending'`); err != nil {
 				return err
 			}
@@ -221,7 +287,10 @@ func initializeExternalSchemaOnConn(ctx context.Context, conn *sql.Conn, driver 
 		if err != nil {
 			return err
 		}
-		return validateExternalSchema(ctx, conn, tables, migrationName)
+		if err := validateExternalSchema(ctx, conn, tables, migrationName); err != nil {
+			return err
+		}
+		return ensureAdminPageIndexes(ctx, conn, driver)
 	}
 
 	var executor externalSchemaExecutor = conn
@@ -239,14 +308,8 @@ func initializeExternalSchemaOnConn(ctx context.Context, conn *sql.Conn, driver 
 			return fmt.Errorf("external schema: apply v%d statement %d: %w", externalSchemaVersion, i+1, err)
 		}
 	}
-	for _, migration := range []struct {
-		version int
-		name    string
-	}{{1, migrationName}, {2, "external_schema_v2_linuxdo_sso"}, {3, "external_schema_v3_registration_invites"}, {4, "external_schema_v4_telegram_notifications"}, {5, "external_schema_v5_login_rate_limits"}, {6, "external_schema_v6_queue_leases"}, {7, "external_schema_v7_message_threads"}, {8, "external_schema_v8_mailbox_quota"}, {9, "external_schema_v9_invite_groups_mailbox_rate"}, {10, "external_schema_v10_session_indexes_totp_replay"}, {11, "external_schema_v11_smtp_rate_recipients"}, {12, "external_schema_v12_domain_collection"}} {
-		marker := fmt.Sprintf("INSERT INTO schema_migrations(version,name,applied_at) VALUES(%d,'%s',CURRENT_TIMESTAMP)", migration.version, migration.name)
-		if _, err := executor.ExecContext(ctx, marker); err != nil {
-			return fmt.Errorf("external schema: record v%d: %w", migration.version, err)
-		}
+	if err := recordExternalSchemaHistory(ctx, executor, migrationName); err != nil {
+		return err
 	}
 	if tx != nil {
 		if err := tx.Commit(); err != nil {
@@ -488,7 +551,42 @@ func listExternalSchemaTables(ctx context.Context, conn *sql.Conn, driver string
 	return tables, nil
 }
 
-func validateExternalSchema(ctx context.Context, conn dbQueryer, actual []string, migrationName string) error {
+func externalMigrationNames(first string) [externalSchemaVersion]string {
+	return [externalSchemaVersion]string{
+		first,
+		"external_schema_v2_linuxdo_sso",
+		"external_schema_v3_registration_invites",
+		"external_schema_v4_telegram_notifications",
+		"external_schema_v5_login_rate_limits",
+		"external_schema_v6_queue_leases",
+		"external_schema_v7_message_threads",
+		"external_schema_v8_mailbox_quota",
+		"external_schema_v9_invite_groups_mailbox_rate",
+		"external_schema_v10_session_indexes_totp_replay",
+		"external_schema_v11_smtp_rate_recipients",
+		"external_schema_v12_domain_collection",
+		"external_schema_v13_invite_list_index",
+		"external_schema_v14_sync_run_retention_index",
+	}
+}
+
+// A fresh installation writes the complete history atomically, including on
+// MySQL where DDL and the following marker inserts cannot share a transaction.
+func recordExternalSchemaHistory(ctx context.Context, db externalSchemaExecutor, first string) error {
+	args := make([]any, 0, 2*externalSchemaVersion)
+	for i, name := range externalMigrationNames(first) {
+		args = append(args, i+1, name)
+	}
+	values := strings.TrimSuffix(strings.Repeat("(?,?,CURRENT_TIMESTAMP),", externalSchemaVersion), ",")
+	if _, err := db.ExecContext(ctx, "INSERT INTO schema_migrations(version,name,applied_at) VALUES"+values, args...); err != nil {
+		return fmt.Errorf("external schema: record migration history: %w", err)
+	}
+	return nil
+}
+
+var errUnsupportedMigrationHistory = errors.New("external schema: unsupported migration history")
+
+func validateExternalSchema(ctx context.Context, conn dbRowsQueryer, actual []string, migrationName string) error {
 	expected := append([]string(nil), externalSchemaTables...)
 	sort.Strings(expected)
 	actual = append([]string(nil), actual...)
@@ -501,85 +599,132 @@ func validateExternalSchema(ctx context.Context, conn dbQueryer, actual []string
 		)
 	}
 
+	// Read one consistent snapshot. One extra row detects newer schemas
+	// without downloading an unbounded history from an unknown database.
+	names := externalMigrationNames(migrationName)
+	rows, err := conn.QueryContext(ctx, fmt.Sprintf("SELECT version,name FROM schema_migrations ORDER BY version LIMIT %d", len(names)+1))
+	if err != nil {
+		return fmt.Errorf("external schema: read migration history: %w", err)
+	}
+	defer rows.Close()
+	count := 0
+	for rows.Next() {
+		var version int
+		var name string
+		if err := rows.Scan(&version, &name); err != nil {
+			return fmt.Errorf("external schema: read migration marker: %w", err)
+		}
+		if count >= len(names) || version != count+1 {
+			return fmt.Errorf("%w: unexpected version %d at position %d", errUnsupportedMigrationHistory, version, count+1)
+		}
+		if name != names[count] {
+			if version == 1 {
+				return fmt.Errorf("external schema: database belongs to %q, expected %q", name, migrationName)
+			}
+			return fmt.Errorf("external schema: unexpected v%d migration %q", version, name)
+		}
+		count++
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("external schema: read migration history: %w", err)
+	}
+	if count != len(names) {
+		return fmt.Errorf("%w: found %d versions, expected %d", errUnsupportedMigrationHistory, count, len(names))
+	}
+	return nil
+}
+
+func migrateExternalSchemaV14(ctx context.Context, conn *sql.Conn, driver string) error {
 	var count, version int
 	if err := conn.QueryRowContext(ctx, `SELECT COUNT(*),COALESCE(MAX(version),0) FROM schema_migrations`).Scan(&count, &version); err != nil {
-		return fmt.Errorf("external schema: read migration version: %w", err)
+		return err
 	}
-	if count != externalSchemaVersion || version != externalSchemaVersion {
-		return fmt.Errorf("external schema: unsupported migration history (count=%d, version=%d); automatic external database upgrades are disabled", count, version)
+	if count >= 14 && version >= 14 {
+		return nil
 	}
-	var name string
-	if err := conn.QueryRowContext(ctx, `SELECT name FROM schema_migrations WHERE version=1`).Scan(&name); err != nil {
-		return fmt.Errorf("external schema: read migration marker: %w", err)
+	if count != 13 || version != 13 {
+		return fmt.Errorf("unexpected schema before v14: %d/%d", count, version)
 	}
-	if name != migrationName {
-		return fmt.Errorf("external schema: database belongs to %q, expected %q", name, migrationName)
+	var executor externalSchemaExecutor = conn
+	var tx *sql.Tx
+	if driver == databaseDriverPostgres {
+		var err error
+		tx, err = conn.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		executor = tx
 	}
-	if err := conn.QueryRowContext(ctx, `SELECT name FROM schema_migrations WHERE version=2`).Scan(&name); err != nil {
-		return fmt.Errorf("external schema: read v2 migration marker: %w", err)
+	createIndex := `CREATE INDEX idx_external_imap_sync_runs_started ON external_imap_sync_runs(started_at)`
+	if driver != databaseDriverMySQL {
+		createIndex = `CREATE INDEX IF NOT EXISTS idx_external_imap_sync_runs_started ON external_imap_sync_runs(started_at)`
 	}
-	if name != "external_schema_v2_linuxdo_sso" {
-		return fmt.Errorf("external schema: unexpected v2 migration %q", name)
+	if _, err := executor.ExecContext(ctx, createIndex); err != nil && !externalSchemaStatementAlreadyApplied(driver, err) {
+		return fmt.Errorf("external schema: create sync run retention index: %w", err)
 	}
-	if err := conn.QueryRowContext(ctx, `SELECT name FROM schema_migrations WHERE version=3`).Scan(&name); err != nil {
-		return fmt.Errorf("external schema: read v3 migration marker: %w", err)
+	if _, err := executor.ExecContext(ctx, `INSERT INTO schema_migrations(version,name,applied_at) VALUES(14,'external_schema_v14_sync_run_retention_index',CURRENT_TIMESTAMP)`); err != nil {
+		return fmt.Errorf("external schema: record v14: %w", err)
 	}
-	if name != "external_schema_v3_registration_invites" {
-		return fmt.Errorf("external schema: unexpected v3 migration %q", name)
+	if tx != nil {
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("external schema: commit v14 PostgreSQL migration: %w", err)
+		}
 	}
-	if err := conn.QueryRowContext(ctx, `SELECT name FROM schema_migrations WHERE version=4`).Scan(&name); err != nil {
-		return fmt.Errorf("external schema: read v4 migration marker: %w", err)
+	return nil
+}
+
+func migrateExternalSchemaV13(ctx context.Context, conn *sql.Conn, driver string) error {
+	var count, version int
+	if err := conn.QueryRowContext(ctx, `SELECT COUNT(*),COALESCE(MAX(version),0) FROM schema_migrations`).Scan(&count, &version); err != nil {
+		return err
 	}
-	if name != "external_schema_v4_telegram_notifications" {
-		return fmt.Errorf("external schema: unexpected v4 migration %q", name)
+	if count >= 13 && version >= 13 {
+		return nil
 	}
-	if err := conn.QueryRowContext(ctx, `SELECT name FROM schema_migrations WHERE version=5`).Scan(&name); err != nil {
-		return fmt.Errorf("external schema: read v5 migration marker: %w", err)
+	if count != 12 || version != 12 {
+		return fmt.Errorf("unexpected schema before v13: %d/%d", count, version)
 	}
-	if name != "external_schema_v5_login_rate_limits" {
-		return fmt.Errorf("external schema: unexpected v5 migration %q", name)
+	var executor externalSchemaExecutor = conn
+	var tx *sql.Tx
+	if driver == databaseDriverPostgres {
+		var err error
+		tx, err = conn.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		executor = tx
 	}
-	if err := conn.QueryRowContext(ctx, `SELECT name FROM schema_migrations WHERE version=6`).Scan(&name); err != nil {
-		return fmt.Errorf("external schema: read v6 migration marker: %w", err)
+	createIndex := `CREATE INDEX idx_registration_invites_created_id ON registration_invites(created_at DESC,id DESC)`
+	if driver != databaseDriverMySQL {
+		// SQLite commits DDL separately from the migration marker. A process
+		// restart after index creation must be able to replay this migration.
+		createIndex = `CREATE INDEX IF NOT EXISTS idx_registration_invites_created_id ON registration_invites(created_at DESC,id DESC)`
 	}
-	if name != "external_schema_v6_queue_leases" {
-		return fmt.Errorf("external schema: unexpected v6 migration %q", name)
+	if _, err := executor.ExecContext(ctx, createIndex); err != nil && !externalSchemaStatementAlreadyApplied(driver, err) {
+		return fmt.Errorf("external schema: create invite list index: %w", err)
 	}
-	if err := conn.QueryRowContext(ctx, `SELECT name FROM schema_migrations WHERE version=7`).Scan(&name); err != nil {
-		return fmt.Errorf("external schema: read v7 migration marker: %w", err)
+	if driver == databaseDriverMySQL {
+		var oldIndexCount int
+		if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM information_schema.statistics WHERE table_schema=DATABASE() AND table_name='registration_invites' AND index_name='idx_registration_invites_created'`).Scan(&oldIndexCount); err != nil {
+			return fmt.Errorf("external schema: inspect old invite list index: %w", err)
+		}
+		if oldIndexCount > 0 {
+			if _, err := executor.ExecContext(ctx, `DROP INDEX idx_registration_invites_created ON registration_invites`); err != nil {
+				return fmt.Errorf("external schema: drop old invite list index: %w", err)
+			}
+		}
+	} else if _, err := executor.ExecContext(ctx, `DROP INDEX IF EXISTS idx_registration_invites_created`); err != nil {
+		return fmt.Errorf("external schema: drop old invite list index: %w", err)
 	}
-	if name != "external_schema_v7_message_threads" {
-		return fmt.Errorf("external schema: unexpected v7 migration %q", name)
+	if _, err := executor.ExecContext(ctx, `INSERT INTO schema_migrations(version,name,applied_at) VALUES(13,'external_schema_v13_invite_list_index',CURRENT_TIMESTAMP)`); err != nil {
+		return fmt.Errorf("external schema: record v13: %w", err)
 	}
-	if err := conn.QueryRowContext(ctx, `SELECT name FROM schema_migrations WHERE version=8`).Scan(&name); err != nil {
-		return fmt.Errorf("external schema: read v8 migration marker: %w", err)
-	}
-	if name != "external_schema_v8_mailbox_quota" {
-		return fmt.Errorf("external schema: unexpected v8 migration %q", name)
-	}
-	if err := conn.QueryRowContext(ctx, `SELECT name FROM schema_migrations WHERE version=9`).Scan(&name); err != nil {
-		return fmt.Errorf("external schema: read v9 migration marker: %w", err)
-	}
-	if name != "external_schema_v9_invite_groups_mailbox_rate" {
-		return fmt.Errorf("external schema: unexpected v9 migration %q", name)
-	}
-	if err := conn.QueryRowContext(ctx, `SELECT name FROM schema_migrations WHERE version=10`).Scan(&name); err != nil {
-		return fmt.Errorf("external schema: read v10 migration marker: %w", err)
-	}
-	if name != "external_schema_v10_session_indexes_totp_replay" {
-		return fmt.Errorf("external schema: unexpected v10 migration %q", name)
-	}
-	if err := conn.QueryRowContext(ctx, `SELECT name FROM schema_migrations WHERE version=11`).Scan(&name); err != nil {
-		return fmt.Errorf("external schema: read v11 migration marker: %w", err)
-	}
-	if name != "external_schema_v11_smtp_rate_recipients" {
-		return fmt.Errorf("external schema: unexpected v11 migration %q", name)
-	}
-	if err := conn.QueryRowContext(ctx, "SELECT name FROM schema_migrations WHERE version=12").Scan(&name); err != nil {
-		return fmt.Errorf("external schema: read v12 migration marker: %w", err)
-	}
-	if name != "external_schema_v12_domain_collection" {
-		return fmt.Errorf("external schema: unexpected v12 migration %q", name)
+	if tx != nil {
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("external schema: commit v13 PostgreSQL migration: %w", err)
+		}
 	}
 	return nil
 }

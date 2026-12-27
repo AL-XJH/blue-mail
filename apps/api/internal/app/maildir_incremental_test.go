@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -200,5 +201,546 @@ func forceDirectoryChange(t *testing.T, dir string) {
 	changed := maildirDirChangeBase.Add(time.Duration(maildirDirChangeStep.Add(1)) * time.Second)
 	if err := os.Chtimes(dir, changed, changed); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func BenchmarkMaildirCleanup(b *testing.B) {
+	a, ctx, mb := benchSeed(b, 2000)
+	stopTestWorkers(a)
+	root := b.TempDir()
+	a.updateConfig(func(cfg *Config) { cfg.MaildirRoot = root })
+	cur, fresh := filepath.Join(root, "cur"), filepath.Join(root, "new")
+	seen := make(map[string]struct{})
+	for _, dir := range []string{cur, fresh} {
+		if err := os.Mkdir(dir, 0700); err != nil {
+			b.Fatal(err)
+		}
+	}
+	for i := range 2000 {
+		path := filepath.Join(cur, fmt.Sprintf("bench-msg-%d", i))
+		if err := os.WriteFile(path, nil, 0600); err != nil {
+			b.Fatal(err)
+		}
+		seen[path] = struct{}{}
+	}
+	if _, err := a.db.Exec(`UPDATE messages SET raw_path=?||id, updated_at='2000-01-01' WHERE mailbox_id=? AND id LIKE 'bench-msg-%'`, cur+string(filepath.Separator), mb); err != nil {
+		b.Fatal(err)
+	}
+	scanned := map[string]string{fresh: mb}
+	for _, full := range []bool{false, true} {
+		b.Run(fmt.Sprintf("full=%t", full), func(b *testing.B) {
+			var observed map[string]struct{}
+			if full {
+				observed = seen
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				if n, _, err := a.cleanupMissingMaildirMessages(ctx, observed, scanned, nil, full, nil); err != nil || n != 0 {
+					b.Fatalf("deleted=%d err=%v", n, err)
+				}
+			}
+		})
+	}
+}
+
+func TestMaildirCleanupScopesIncrementalPaths(t *testing.T) {
+	a, ctx, mb := benchSeed(t, 6)
+	stopTestWorkers(a)
+	root := t.TempDir()
+	a.updateConfig(func(cfg *Config) { cfg.MaildirRoot = root })
+	scanned := map[string]string{}
+	seen := map[string]struct{}{}
+	blocked := map[string]struct{}{}
+	for i, name := range []string{"cur_%", "new", "cur_%2", "wrong", "seen", "blocked"} {
+		dir := filepath.Join(root, name)
+		if err := os.Mkdir(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(dir, "邮件:2,S")
+		if _, err := a.db.Exec(`UPDATE messages SET raw_path=?,updated_at='2000-01-01' WHERE id=?`, path, fmt.Sprintf("bench-msg-%d", i)); err != nil {
+			t.Fatal(err)
+		}
+		scanned[dir] = mb
+		switch name {
+		case "cur_%2":
+			delete(scanned, dir)
+		case "wrong":
+			scanned[dir] = "other"
+		case "seen":
+			seen[path] = struct{}{}
+		case "blocked":
+			blocked[dir] = struct{}{}
+		}
+	}
+	if n, _, err := a.cleanupMissingMaildirMessages(ctx, seen, scanned, blocked, false, nil); err != nil || n != 2 {
+		t.Fatalf("deleted=%d err=%v", n, err)
+	}
+	var protected int
+	if err := a.db.QueryRow(`SELECT COUNT(*) FROM messages WHERE id IN ('bench-msg-2','bench-msg-3','bench-msg-4','bench-msg-5')`).Scan(&protected); err != nil || protected != 4 {
+		t.Fatalf("protected=%d err=%v", protected, err)
+	}
+}
+
+func seedIdleMaildir(tb testing.TB, n int) (*App, *atomic.Int64) {
+	a, ctx, mb := benchSeed(tb, 0)
+	stopTestWorkers(a)
+	root := tb.TempDir()
+	a.updateConfig(func(cfg *Config) { cfg.MaildirRoot = root })
+	for i := range n {
+		if _, err := a.ensureFolder(ctx, mb, fmt.Sprintf("Custom-%d", i)); err != nil {
+			tb.Fatal(err)
+		}
+	}
+	queries := countMailQueries(tb, a)
+	for range 2 {
+		if _, err := a.syncMaildirOnceDetailed(ctx); err != nil {
+			tb.Fatal(err)
+		}
+	}
+	queries.Store(0)
+	return a, queries
+}
+
+func BenchmarkMaildirUnchangedFolders(b *testing.B) {
+	a, queries := seedIdleMaildir(b, 100)
+	b.ReportAllocs()
+	for b.Loop() {
+		a.maildirRuns = 1
+		if counts, err := a.syncMaildirOnceDetailed(b.Context()); err != nil || counts.DirectoriesScanned != 0 || counts.DirectoriesChecked < 200 {
+			b.Fatalf("counts=%+v err=%v", counts, err)
+		}
+	}
+	b.ReportMetric(float64(queries.Load())/float64(b.N), "queries/op")
+}
+
+func TestMaildirUnchangedFoldersBatchChecks(t *testing.T) {
+	a, queries := seedIdleMaildir(t, 150)
+	counts, err := a.syncMaildirOnceDetailed(t.Context())
+	if err != nil || counts.DirectoriesScanned != 0 || counts.DirectoriesChecked < 300 || queries.Load() > 10 {
+		t.Fatalf("counts=%+v queries=%d err=%v", counts, queries.Load(), err)
+	}
+}
+
+func TestMaildirUnchangedSignatureChecksBothDirectories(t *testing.T) {
+	a, mb, fresh := prepareIncrementalMaildirTest(t)
+	cur := filepath.Join(filepath.Dir(fresh), "cur")
+	if err := os.MkdirAll(cur, 0700); err != nil {
+		t.Fatal(err)
+	}
+	paths := []string{writeIncrementalMaildirMessage(t, fresh, "fresh", "<fresh@example.test>"), writeIncrementalMaildirMessage(t, cur, "old:2,S", "<old@example.test>")}
+	if counts, err := a.syncMaildirOnceDetailed(t.Context()); err != nil || counts.Imported != 2 {
+		t.Fatalf("counts=%+v err=%v", counts, err)
+	}
+	if _, err := a.db.Exec(`UPDATE messages SET updated_at='2000-01-01' WHERE mailbox_id=?`, mb.ID); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range paths {
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+		dir := filepath.Dir(path)
+		sig, err := statMaildirDirectory(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		a.maildirDirs[dir] = sig
+	}
+	if counts, err := a.syncMaildirOnceDetailed(t.Context()); err != nil || counts.DirectoriesScanned != 2 || counts.Cleaned != 2 {
+		t.Fatalf("counts=%+v err=%v", counts, err)
+	}
+}
+
+func seedScanMailboxes(tb testing.TB, n int) (*App, string, []maildirMailbox, *atomic.Int64) {
+	tb.Helper()
+	a, ctx, owner := benchSeed(tb, 0)
+	stopTestWorkers(a)
+	root := tb.TempDir()
+	a.updateConfig(func(c *Config) { c.MaildirRoot = root })
+	tx, err := a.db.BeginTx(ctx, nil)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	defer tx.Rollback()
+	boxes := make([]maildirMailbox, 0, n+1)
+	for i := range n {
+		id := fmt.Sprintf("scan-%03d", i)
+		addr := id + "@blue-mail.local"
+		if _, err := tx.Exec("INSERT INTO mailboxes(id,user_id,domain_id,local_part,address,display_name,password_hash,created_at,updated_at) SELECT ?,user_id,domain_id,?,?,display_name,password_hash,created_at,updated_at FROM mailboxes WHERE id=?", id, id, addr, owner); err != nil {
+			tb.Fatal(err)
+		}
+		if _, err := tx.Exec("INSERT INTO folders(id,mailbox_id,name,role,created_at) VALUES(?,?,'Inbox','inbox','')", "inbox-"+id, id); err != nil {
+			tb.Fatal(err)
+		}
+		boxes = append(boxes, maildirMailbox{ID: id, Address: addr, LocalPart: id, Domain: "blue-mail.local"})
+	}
+	if err := tx.Commit(); err != nil {
+		tb.Fatal(err)
+	}
+	boxes = append(boxes, maildirMailbox{LocalPart: "__unregistered__", Domain: "blue-mail.local", Unregistered: true})
+	return a, root, boxes, countMailQueries(tb, a)
+}
+
+func BenchmarkMaildirScanTargets(b *testing.B) {
+	a, root, boxes, queries := seedScanMailboxes(b, 128)
+	for b.Loop() {
+		targets, err := a.maildirScanTargets(b.Context(), root, boxes)
+		if err != nil || len(targets) != 2*len(boxes) {
+			b.Fatalf("targets=%d err=%v", len(targets), err)
+		}
+	}
+	b.ReportMetric(float64(queries.Load())/float64(b.N), "queries/op")
+}
+
+func TestMaildirScanTargetsBatchAcrossMailboxes(t *testing.T) {
+	a, root, boxes, queries := seedScanMailboxes(t, 129)
+	targets, err := a.maildirScanTargets(t.Context(), root, boxes)
+	if err != nil || len(targets) != 2*len(boxes) || queries.Load() != 2 {
+		t.Fatalf("targets=%d queries=%d err=%v", len(targets), queries.Load(), err)
+	}
+	for i, mb := range boxes {
+		want := "inbox-" + mb.ID
+		if mb.Unregistered {
+			want = ""
+		}
+		for j, sub := range []string{"new", "cur"} {
+			target := targets[i*2+j]
+			if target.Mailbox != mb || target.Folder.ID != want || target.Directory != filepath.Join(root, mb.Domain, mb.LocalPart, "Maildir", sub) {
+				t.Fatalf("mailbox %d sub=%s: %+v", i, sub, target)
+			}
+		}
+	}
+}
+
+// 让增量范围跨过旧的 64 个文件夹阈值，并在范围外保留大量原文路径。
+func seedMaildirPathScope(tb testing.TB, folders, outside int) (*App, []string) {
+	tb.Helper()
+	a, ctx, mb := benchSeed(tb, outside+folders)
+	stopTestWorkers(a)
+	tx, err := a.db.BeginTx(ctx, nil)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	defer tx.Rollback()
+	ids := make([]string, folders)
+	for i := range ids {
+		id := fmt.Sprintf("scan-folder-%03d", i)
+		ids[i] = id
+		if _, err := tx.Exec("INSERT INTO folders(id,mailbox_id,name,role,created_at) VALUES(?,?,?,'custom','')", id, mb, id); err != nil {
+			tb.Fatal(err)
+		}
+		if _, err := tx.Exec("UPDATE messages SET folder_id=? WHERE id=?", id, fmt.Sprintf("bench-msg-%d", i)); err != nil {
+			tb.Fatal(err)
+		}
+	}
+	if _, err := tx.Exec("UPDATE messages SET raw_path='/maildir/'||folder_id||'/cur/'||id WHERE id LIKE 'bench-msg-%'"); err != nil {
+		tb.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		tb.Fatal(err)
+	}
+	if _, err := a.db.Exec("ANALYZE"); err != nil {
+		tb.Fatal(err)
+	}
+	return a, ids
+}
+
+func BenchmarkMaildirScopedPaths(b *testing.B) {
+	a, ids := seedMaildirPathScope(b, 96, 5000)
+	queries := countMailQueries(b, a)
+	var loaded int
+	for b.Loop() {
+		files, err := a.knownMaildirFilesInFolders(b.Context(), ids)
+		if err != nil || len(files) < len(ids) {
+			b.Fatalf("loaded %d paths: %v", len(files), err)
+		}
+		loaded = len(files)
+	}
+	b.ReportMetric(float64(loaded), "paths/op")
+	b.ReportMetric(float64(queries.Load())/float64(b.N), "queries/op")
+}
+
+func TestMaildirScopedPathsExcludeUnscannedFolders(t *testing.T) {
+	a, ids := seedMaildirPathScope(t, 129, 3)
+	queries := countMailQueries(t, a)
+	for _, n := range []int{0, 1, 64, 65, 128, 129} {
+		queries.Store(0)
+		files, err := a.knownMaildirFilesInFolders(t.Context(), ids[:n])
+		if err != nil || len(files) != n || queries.Load() != int64((n+127)/128) {
+			t.Fatalf("requested=%d paths=%d queries=%d err=%v", n, len(files), queries.Load(), err)
+		}
+		for i, id := range ids[:n] {
+			path := fmt.Sprintf("/maildir/%s/cur/bench-msg-%d", id, i)
+			state, ok := files[path]
+			if !ok || state.FolderID != id || state.MailboxID == "" || state.IsRead != (i%3 == 0) || state.IsStarred != (i%11 == 0) {
+				t.Fatalf("path=%s state=%+v", path, state)
+			}
+		}
+	}
+}
+
+func BenchmarkMaildirPathLookup(b *testing.B) {
+	a, ctx, mb := benchSeed(b, 8000)
+	stopTestWorkers(a)
+	root := b.TempDir()
+	a.updateConfig(func(cfg *Config) { cfg.MaildirRoot = root })
+	path := filepath.Join(root, "existing.eml")
+	if err := os.WriteFile(path, []byte("From: sender@example.test\r\nMessage-ID: <bench-0@example.test>\r\nSubject: example\r\n\r\nhello"), 0600); err != nil {
+		b.Fatal(err)
+	}
+	folder, err := a.ensureFolder(ctx, mb, "Inbox")
+	if err != nil {
+		b.Fatal(err)
+	}
+	if _, err := a.db.Exec("UPDATE messages SET raw_path=CASE WHEN id='bench-msg-0' THEN ? ELSE id END WHERE id LIKE 'bench-msg-%'", path); err != nil {
+		b.Fatal(err)
+	}
+	if _, err := a.db.Exec("ANALYZE"); err != nil {
+		b.Fatal(err)
+	}
+	queries := countMailQueries(b, a)
+	b.Run("existing", func(b *testing.B) {
+		queries.Store(0)
+		for b.Loop() {
+			inserted, _, err := a.syncMaildirFile(ctx, maildirMailbox{ID: mb}, maildirFolder{ID: folder, Name: "Inbox"}, path)
+			if err != nil || inserted {
+				b.Fatalf("inserted=%t err=%v", inserted, err)
+			}
+		}
+		b.ReportMetric(float64(queries.Load())/float64(b.N), "queries/op")
+	})
+	b.Run("new", func(b *testing.B) {
+		queries.Store(0)
+		for b.Loop() {
+			handled, err := a.syncExistingMaildirMessageState(ctx, mb, folder, "new.eml", "<missing@example.test>", false, false)
+			if err != nil || handled {
+				b.Fatalf("handled=%t err=%v", handled, err)
+			}
+		}
+		b.ReportMetric(float64(queries.Load())/float64(b.N), "queries/op")
+	})
+}
+
+func TestMaildirPathHitSkipsDuplicateProbe(t *testing.T) {
+	a, mb, dir := prepareIncrementalMaildirTest(t)
+	stopTestWorkers(a)
+	inbox, err := a.ensureFolder(t.Context(), mb.ID, "Inbox")
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := writeIncrementalMaildirMessage(t, dir, "existing", "<existing@example.test>")
+	syncFile := func() bool {
+		t.Helper()
+		inserted, _, err := a.syncMaildirFile(t.Context(), maildirMailbox{ID: mb.ID, Address: mb.Address}, maildirFolder{ID: inbox, Name: "Inbox"}, path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return inserted
+	}
+	if !syncFile() {
+		t.Fatal("first import skipped")
+	}
+	queries := countMailQueries(t, a)
+	if syncFile() {
+		t.Fatal("same file imported twice")
+	}
+	if n := queries.Load(); n != 1 {
+		t.Fatalf("existing path used %d queries, want 1", n)
+	}
+	var n int
+	if err := a.db.QueryRow("SELECT COUNT(*) FROM messages WHERE mailbox_id=? AND raw_path=?", mb.ID, path).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("rows=%d err=%v", n, err)
+	}
+}
+
+func TestMaildirIncrementalMoveToUnchangedCurKeepsMessage(t *testing.T) {
+	a, mb, fresh := prepareIncrementalMaildirTest(t)
+	stopTestWorkers(a)
+	cur := filepath.Join(filepath.Dir(fresh), "cur")
+	if err := os.MkdirAll(cur, 0700); err != nil {
+		t.Fatal(err)
+	}
+	old := writeIncrementalMaildirMessage(t, fresh, "move", "<move@example.test>")
+	if counts, err := a.syncMaildirOnceDetailed(t.Context()); err != nil || counts.Imported != 1 {
+		t.Fatalf("initial counts=%+v err=%v", counts, err)
+	}
+	var id string
+	if err := a.db.QueryRow("SELECT id FROM messages WHERE mailbox_id=? AND raw_path=?", mb.ID, old).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	before, err := a.maildirMessageState(t.Context(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.db.Exec("UPDATE messages SET updated_at='2000-01-01' WHERE id=?", id); err != nil {
+		t.Fatal(err)
+	}
+	moved := filepath.Join(cur, filepath.Base(old)+maildirFlagSeparator()+"FS")
+	if err := os.Rename(old, moved); err != nil {
+		t.Fatal(err)
+	}
+	forceDirectoryChange(t, fresh)
+	// 同一时钟刻度里的改名，目标目录仍命中缓存。源目录已确定变化。
+	sig, err := statMaildirDirectory(cur)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.maildirDirs[cur] = sig
+	if counts, err := a.syncMaildirOnceDetailed(t.Context()); err != nil || counts.Cleaned != 0 || counts.Imported != 0 || counts.Updated != 1 {
+		t.Fatalf("move counts=%+v err=%v", counts, err)
+	}
+	after, err := a.maildirMessageState(t.Context(), id)
+	if err != nil || after.RawPath != moved || !after.IsRead || !after.IsStarred || after.IMAPUID != before.IMAPUID || after.IMAPModSeq <= before.IMAPModSeq {
+		t.Fatalf("before=%+v after=%+v err=%v", before, after, err)
+	}
+	if counts, err := a.syncMaildirOnceDetailed(t.Context()); err != nil || counts.DirectoriesScanned != 0 {
+		t.Fatalf("idle counts=%+v err=%v", counts, err)
+	}
+}
+
+func TestMaildirIncrementalMoveRetriesUnreadableMIMEBeforeCleanup(t *testing.T) {
+	a, mb, fresh := prepareIncrementalMaildirTest(t)
+	stopTestWorkers(a)
+	ctx := t.Context()
+	old := writeIncrementalMaildirMessage(t, fresh, "moving", "<moving@example.test>")
+	gone := writeIncrementalMaildirMessage(t, fresh, "deleted", "<deleted@example.test>")
+	if counts, err := a.syncMaildirOnceDetailed(ctx); err != nil || counts.Imported != 2 {
+		t.Fatalf("initial %+v err=%v", counts, err)
+	}
+	var id string
+	if err := a.db.QueryRow("SELECT id FROM messages WHERE raw_path=?", old).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.db.Exec("UPDATE messages SET updated_at='2000-01-01' WHERE mailbox_id=?", mb.ID); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cur := filepath.Join(filepath.Dir(fresh), "cur")
+	if err := os.MkdirAll(cur, 0700); err != nil {
+		t.Fatal(err)
+	}
+	moved := filepath.Join(cur, filepath.Base(old)+maildirFlagSeparator()+"S")
+	if err := os.Rename(old, moved); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(gone); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(moved, []byte("malformed header"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	forceDirectoryChange(t, fresh)
+	if counts, err := a.syncMaildirOnceDetailed(ctx); err != nil || counts.FileErrors != 1 || counts.Cleaned != 1 {
+		t.Fatalf("parse failure %+v err=%v", counts, err)
+	}
+	if got := trackedRawPath(t, a, id); got != old {
+		t.Fatalf("old path=%q", got)
+	}
+	// 原地恢复内容不会改变目录签名。
+	if err := os.WriteFile(moved, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if counts, err := a.syncMaildirOnceDetailed(ctx); err != nil || counts.Updated != 1 || counts.Imported != 0 || counts.Cleaned != 0 {
+		t.Fatalf("retry %+v err=%v", counts, err)
+	}
+	if got := trackedRawPath(t, a, id); got != moved {
+		t.Fatalf("adopted path=%q", got)
+	}
+}
+
+func TestMaildirIncrementalMoveAcrossCachedFolders(t *testing.T) {
+	a, mb, fresh := prepareIncrementalMaildirTest(t)
+	stopTestWorkers(a)
+	ctx := t.Context()
+	base := filepath.Dir(fresh)
+	archive, err := a.ensureFolder(ctx, mb.ID, "Archive")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dest := filepath.Join(maildirFolderPath(base, "Archive"), "cur")
+	if err := os.MkdirAll(dest, 0700); err != nil {
+		t.Fatal(err)
+	}
+	old := writeIncrementalMaildirMessage(t, fresh, "between-folders", "<between-folders@example.test>")
+	if counts, err := a.syncMaildirOnceDetailed(ctx); err != nil || counts.Imported != 1 {
+		t.Fatalf("initial %+v err=%v", counts, err)
+	}
+	var id string
+	if err := a.db.QueryRow("UPDATE messages SET updated_at='2000-01-01' WHERE raw_path=? RETURNING id", old).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	moved := filepath.Join(dest, filepath.Base(old)+maildirFlagSeparator()+"S")
+	if err := os.Rename(old, moved); err != nil {
+		t.Fatal(err)
+	}
+	// 两个源目录均需扫描；目标目录的签名碰巧没变。
+	forceDirectoryChange(t, fresh)
+	delete(a.maildirDirs, filepath.Join(base, "cur"))
+	sig, err := statMaildirDirectory(dest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.maildirDirs[dest] = sig
+	if counts, err := a.syncMaildirOnceDetailed(ctx); err != nil || counts.Cleaned != 0 || counts.Imported != 0 || counts.Updated != 1 {
+		t.Fatalf("move %+v err=%v", counts, err)
+	}
+	if state, err := a.maildirMessageState(ctx, id); err != nil || state.FolderID != archive || state.RawPath != moved || !state.IsRead {
+		t.Fatalf("state=%+v err=%v", state, err)
+	}
+	if counts, err := a.syncMaildirOnceDetailed(ctx); err != nil || counts.DirectoriesScanned != 0 {
+		t.Fatalf("idle %+v err=%v", counts, err)
+	}
+}
+
+func TestMaildirCleanupDefersMoveAfterDirectoryEnumeration(t *testing.T) {
+	a, mb, fresh := prepareIncrementalMaildirTest(t)
+	stopTestWorkers(a)
+	ctx := t.Context()
+	if _, err := a.ensureFolder(ctx, mb.ID, "Archive"); err != nil {
+		t.Fatal(err)
+	}
+	cur := filepath.Join(maildirFolderPath(filepath.Dir(fresh), "Archive"), "cur")
+	if err := os.MkdirAll(cur, 0700); err != nil {
+		t.Fatal(err)
+	}
+	old := writeIncrementalMaildirMessage(t, fresh, "late-move", "<late-move@example.test>")
+	if counts, err := a.syncMaildirOnceDetailed(ctx); err != nil || counts.Imported != 1 {
+		t.Fatalf("initial scan: %+v, %v", counts, err)
+	}
+	var id string
+	if err := a.db.QueryRow("UPDATE messages SET updated_at='2000-01-01' WHERE raw_path=? RETURNING id", old).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+
+	// Archive is scanned before Inbox. Processing another message in Archive
+	// moves the old file after its destination was listed and before Inbox is scanned.
+	writeIncrementalMaildirMessage(t, cur, "trigger", "<late-move-trigger@example.test>")
+	a.maildirRuns = maildirFullScanEvery - 1
+	moved := filepath.Join(cur, filepath.Base(old)+maildirFlagSeparator()+"S")
+	now := a.now()
+	didMove := false
+	a.setNow(func() time.Time {
+		if !didMove {
+			didMove = true
+			if err := os.Rename(old, moved); err != nil {
+				t.Fatal(err)
+			}
+			forceDirectoryChange(t, cur)
+		}
+		return now
+	})
+	if counts, err := a.syncMaildirOnceDetailed(ctx); err != nil || !didMove || counts.Cleaned != 0 {
+		t.Fatalf("scan during move: %+v, %v", counts, err)
+	}
+	if got := trackedRawPath(t, a, id); got != old {
+		t.Fatalf("tracked path = %q, want %q", got, old)
+	}
+	if counts, err := a.syncMaildirOnceDetailed(ctx); err != nil || counts.Updated != 1 || counts.Imported != 0 {
+		t.Fatalf("retry after move: %+v, %v", counts, err)
+	}
+	if got := trackedRawPath(t, a, id); got != moved {
+		t.Fatalf("tracked path = %q, want %q", got, moved)
 	}
 }

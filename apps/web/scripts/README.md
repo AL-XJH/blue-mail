@@ -1,8 +1,10 @@
 # apps/web/scripts
 
-只保留 `check-shadcn.mjs`（`pnpm check:shadcn` 使用）。
+Web helper scripts and focused regression tests live here.
 
-其余 83 个历史回归脚本（`.cjs` / `.test.mjs` / `.test.html` / `README-regression-117.md`）
-已在 2026-12-08 归档，不在仓库内，避免继续维护无自动消费者的 1.5 万行脚本。
-归档包：DE-Bero `/root/archive/blue-mail-web-scripts-archive-20261208.tar.gz`。
-需要复跑某个旧回归时从归档解出，不要直接加回 `package.json`。
+- `check-shadcn.mjs` runs with `pnpm --dir apps/web run check:shadcn` and enforces shared UI primitive rules.
+- `api-request.test.mjs` checks request cancellation, timeout classification, and bounded `Retry-After` handling.
+- `query-cache.test.mjs` checks that writes supersede stale and in-flight React Query reads.
+- `semver.test.mjs` checks release and prerelease version ordering.
+
+Run the focused regression tests from the repository root with `pnpm --dir apps/web exec node --test ./scripts/api-request.test.mjs ./scripts/query-cache.test.mjs ./scripts/semver.test.mjs`, or from `apps/web` with `node --test scripts/*.test.mjs`.

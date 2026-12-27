@@ -182,7 +182,7 @@ func (a *App) handleBackupEncryption(w http.ResponseWriter, r *http.Request) {
 	if err := a.beginReauth(r.Context(), user.Email, clientIP); err != nil {
 		if errors.Is(err, errReauthRateLimited) {
 			a.auditLoginAttempt("backup_encryption", "rate_limited", user.Email, clientIP)
-			respondError(w, http.StatusTooManyRequests, "尝试次数过多，请稍后再试")
+			a.respondReauthRateLimited(w, r, user.Email)
 			return
 		}
 		respondError(w, http.StatusInternalServerError, "failed to check rate limit")
@@ -195,7 +195,7 @@ func (a *App) handleBackupEncryption(w http.ResponseWriter, r *http.Request) {
 			stateCtx := context.WithoutCancel(r.Context())
 			if recordErr := a.recordReauthFailure(stateCtx, user.Email, clientIP); errors.Is(recordErr, errReauthRateLimited) {
 				a.auditLoginAttempt("backup_encryption", "rate_limited", user.Email, clientIP)
-				respondError(w, http.StatusTooManyRequests, "尝试次数过多，请稍后再试")
+				a.respondReauthRateLimited(w, r, user.Email)
 				return
 			}
 			a.auditLoginAttempt("backup_encryption", "failed", user.Email, clientIP)

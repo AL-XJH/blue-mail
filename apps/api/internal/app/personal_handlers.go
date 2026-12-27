@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -55,42 +56,9 @@ func (a *App) handleApplyMailbox(w http.ResponseWriter, r *http.Request) {
 		badRequest(w, errors.New("请选择域名"))
 		return
 	}
-	allowed, err := a.mailboxApplyDomainAllowed(r.Context(), domainID)
-	if err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to check domain")
-		return
-	}
-	if !allowed {
-		respondError(w, http.StatusForbidden, "该域名不可用")
-		return
-	}
-
 	localPart, err := requireCleanLocalPart(req.LocalPart)
 	if err != nil {
 		badRequest(w, err)
-		return
-	}
-	reserved := map[string]bool{}
-	for _, item := range parseReservedPrefixes(a.config().ReservedMailboxPrefixes) {
-		reserved[item] = true
-	}
-	if reserved[localPart] {
-		respondError(w, http.StatusForbidden, "localPart is reserved")
-		return
-	}
-	var exists int
-	if err := a.db.QueryRowContext(r.Context(), `SELECT COUNT(*) FROM mailboxes WHERE domain_id=? AND local_part=?`, domainID, localPart).Scan(&exists); err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to check mailbox")
-		return
-	}
-	if exists > 0 {
-		respondError(w, http.StatusConflict, "该邮箱地址已被占用")
-		return
-	}
-
-	var passwordHash string
-	if err := a.db.QueryRowContext(r.Context(), `SELECT password_hash FROM users WHERE id=? AND disabled=0`, user.ID).Scan(&passwordHash); err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to load user")
 		return
 	}
 	displayName := strings.TrimSpace(req.DisplayName)
@@ -102,13 +70,74 @@ func (a *App) handleApplyMailbox(w http.ResponseWriter, r *http.Request) {
 		badRequest(w, errors.New("displayName must be at most 80 characters"))
 		return
 	}
-	mailboxID, err := a.createMailboxWithPasswordHash(r.Context(), user.ID, domainID, localPart, displayName, passwordHash, 1024, "active", user)
+	ctx := r.Context()
+	tx, err := a.db.BeginTx(ctx, nil)
 	if err != nil {
-		if errors.Is(err, errInactiveDomain) || errors.Is(err, errInvalidMailboxLocalPart) || errors.Is(err, errReservedMailboxLocalPart) {
+		respondError(w, http.StatusInternalServerError, "failed to start transaction")
+		return
+	}
+	defer tx.Rollback()
+	cfg := a.config()
+	if !cfg.UserMailboxApplyEnabled || !slices.Contains(cleanIDList(strings.Split(cfg.UserMailboxDomainIDs, ",")), domainID) {
+		respondError(w, http.StatusForbidden, "该域名不可用")
+		return
+	}
+	if slices.Contains(parseReservedPrefixes(cfg.ReservedMailboxPrefixes), localPart) {
+		respondError(w, http.StatusForbidden, "localPart is reserved")
+		return
+	}
+	// Take the same user lock as password changes before reading grants or
+	// counting mailboxes. A reset must include this mailbox or precede it.
+	query := "SELECT password_hash,role,mailbox_quota_bonus FROM users WHERE id=? AND disabled=0"
+	switch cfg.DBDriver {
+	case databaseDriverMySQL, databaseDriverPostgres:
+		query += " FOR UPDATE"
+	}
+	fresh := &User{ID: user.ID}
+	var passwordHash string
+	err = tx.QueryRowContext(ctx, query, user.ID).Scan(&passwordHash, &fresh.Role, &fresh.MailboxQuotaBonus)
+	if errors.Is(err, sql.ErrNoRows) {
+		w.Header().Set("X-BlueMail-Session", "expired")
+		respondError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	if err != nil {
+		respondError(w, http.StatusInternalServerError, "failed to load user")
+		return
+	}
+	if _, ok := a.requireSessionTx(w, r, tx, user.ID); !ok {
+		return
+	}
+	if err := a.attachUserGrants(ctx, tx, fresh); err != nil {
+		respondError(w, http.StatusInternalServerError, "failed to load permissions")
+		return
+	}
+	if !userHasPermission(fresh, PermissionMailboxApply) {
+		respondError(w, http.StatusForbidden, "permission required")
+		return
+	}
+	// Preserve the duplicate-address response even when today's quota is full.
+	var existing int
+	err = tx.QueryRowContext(ctx, "SELECT 1 FROM mailboxes WHERE domain_id=? AND local_part=?", domainID, localPart).Scan(&existing)
+	if err == nil {
+		respondError(w, http.StatusConflict, "该邮箱地址已被占用")
+		return
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		respondError(w, http.StatusInternalServerError, "failed to check mailbox")
+		return
+	}
+	mailboxID, err := a.createMailboxWithPasswordHashTx(ctx, tx, user.ID, domainID, localPart, displayName, passwordHash, 1024, "active", fresh)
+	if err != nil {
+		if errors.Is(err, errInactiveDomain) {
+			respondError(w, http.StatusForbidden, "该域名不可用")
+			return
+		}
+		if errors.Is(err, errInvalidMailboxLocalPart) || errors.Is(err, errReservedMailboxLocalPart) {
 			badRequest(w, err)
 			return
 		}
-		if errors.Is(err, errMailboxAddressIsLogin) {
+		if errors.Is(err, errMailboxAddressIsLogin) || errors.Is(err, errMailboxAddressIsAlias) {
 			respondError(w, http.StatusConflict, err.Error())
 			return
 		}
@@ -117,7 +146,7 @@ func (a *App) handleApplyMailbox(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if errors.Is(err, errMailboxDailyLimitReached) {
-			respondError(w, http.StatusTooManyRequests, mailboxDailyLimitMessage(user))
+			respondError(w, http.StatusTooManyRequests, mailboxDailyLimitMessage(fresh))
 			return
 		}
 		if isUniqueViolation(err) {
@@ -125,6 +154,10 @@ func (a *App) handleApplyMailbox(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		a.log.Error("failed to create applied mailbox", "user", user.ID, "domain", domainID, "local_part", localPart, "error", err)
+		respondError(w, http.StatusInternalServerError, "failed to create mailbox")
+		return
+	}
+	if err := tx.Commit(); err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to create mailbox")
 		return
 	}
@@ -160,22 +193,22 @@ func (a *App) mailboxApplyDomains(ctx context.Context) ([]Domain, error) {
 	return items, nil
 }
 
-func (a *App) mailboxApplyDomainAllowed(ctx context.Context, domainID string) (bool, error) {
-	domains, err := a.mailboxApplyDomains(ctx)
-	if err != nil {
-		return false, err
-	}
-	for _, domain := range domains {
-		if domain.ID == domainID {
-			return true, nil
-		}
-	}
-	return false, nil
-}
-
 func (a *App) handleListContacts(w http.ResponseWriter, r *http.Request) {
 	user := currentUser(r)
-	rows, err := a.db.QueryContext(r.Context(), `SELECT id,user_id,name,email,note,created_at FROM contacts WHERE user_id=? ORDER BY name,email`, user.ID)
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	if len([]rune(q)) > 200 {
+		badRequest(w, errors.New("search query is too long"))
+		return
+	}
+	query := `SELECT id,user_id,name,email,note,created_at FROM contacts WHERE user_id=?`
+	args := []any{user.ID}
+	if q != "" {
+		like := "%" + strings.NewReplacer("!", "!!", "%", "!%", "_", "!_").Replace(q) + "%"
+		query += ` AND (LOWER(name) LIKE LOWER(?) ESCAPE '!' OR LOWER(email) LIKE LOWER(?) ESCAPE '!' OR LOWER(note) LIKE LOWER(?) ESCAPE '!')`
+		args = append(args, like, like, like)
+	}
+	query += ` ORDER BY LOWER(name),LOWER(email),id`
+	rows, err := a.db.QueryContext(r.Context(), query, args...)
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to load contacts")
 		return
@@ -217,14 +250,23 @@ func (a *App) handleCreateContact(w http.ResponseWriter, r *http.Request) {
 	if name == "" {
 		name = email
 	}
+	if err := validateDisplayText(name, 120, false); err != nil {
+		badRequest(w, errors.New("name contains disallowed characters or is too long"))
+		return
+	}
+	note := strings.TrimSpace(req.Note)
+	if err := validateDisplayText(note, 2000, true); err != nil {
+		badRequest(w, errors.New("note contains disallowed characters or is too long"))
+		return
+	}
 	id := newID("ctc")
 	now := a.now().UTC().Format(time.RFC3339Nano)
-	query := upsertSQL(databaseDriverSQLite, `INSERT INTO contacts(id,user_id,name,email,note,created_at,updated_at)
+	query := upsertSQL(a.config().DBDriver, `INSERT INTO contacts(id,user_id,name,email,note,created_at,updated_at)
 		VALUES(?,?,?,?,?,?,?)`, `(user_id,email)`,
 		`name=excluded.name,note=excluded.note,updated_at=excluded.updated_at`,
 		`name=VALUES(name),note=VALUES(note),updated_at=VALUES(updated_at)`)
 	_, err := a.db.ExecContext(r.Context(), query,
-		id, user.ID, name, email, strings.TrimSpace(req.Note), now, now)
+		id, user.ID, name, email, note, now, now)
 	if err != nil {
 		// 库写入失败是服务端问题，不能当 400 回显原始驱动错误。
 		a.log.Error("failed to create contact", "user", user.ID, "error", err)
@@ -278,6 +320,49 @@ func (a *App) handleListSignatures(w http.ResponseWriter, r *http.Request) {
 	respondJSON(w, http.StatusOK, map[string]any{"items": items})
 }
 
+// Serialize default selection per user, including the first default in an
+// empty scope. Read the target in this transaction before clearing any peers.
+func (a *App) beginSignatureWrite(w http.ResponseWriter, r *http.Request) *sql.Tx {
+	ctx := r.Context()
+	tx, err := a.db.BeginTx(ctx, nil)
+	if err == nil && a.permissionGroupWriteLock() != "" {
+		var found int
+		err = tx.QueryRowContext(ctx, "SELECT 1 FROM users WHERE id=? FOR UPDATE", currentUser(r).ID).Scan(&found)
+	}
+	if err != nil {
+		if tx != nil {
+			tx.Rollback()
+		}
+		respondError(w, http.StatusInternalServerError, "failed to start signature update")
+		return nil
+	}
+	return tx
+}
+
+const signatureSelect = "SELECT id,user_id,mailbox_id,name,content,is_default,created_at,updated_at FROM mail_signatures WHERE id=? AND user_id=?"
+
+func (a *App) lockSignature(w http.ResponseWriter, r *http.Request, tx *sql.Tx, id string) (MailSignature, bool) {
+	item, err := scanSignature(tx.QueryRowContext(r.Context(), signatureSelect+a.permissionGroupWriteLock(), id, currentUser(r).ID))
+	if errors.Is(err, sql.ErrNoRows) {
+		respondError(w, http.StatusNotFound, "signature not found")
+		return item, false
+	}
+	if err != nil {
+		respondError(w, http.StatusInternalServerError, "failed to load signature")
+		return item, false
+	}
+	return item, true
+}
+
+func commitSignature(w http.ResponseWriter, r *http.Request, tx *sql.Tx, id string, status int) {
+	item, err := scanSignature(tx.QueryRowContext(r.Context(), signatureSelect, id, currentUser(r).ID))
+	if err != nil || tx.Commit() != nil {
+		respondError(w, http.StatusInternalServerError, "failed to save signature")
+		return
+	}
+	respondJSON(w, status, item)
+}
+
 func (a *App) handleCreateSignature(w http.ResponseWriter, r *http.Request) {
 	user := currentUser(r)
 	var req struct {
@@ -290,20 +375,19 @@ func (a *App) handleCreateSignature(w http.ResponseWriter, r *http.Request) {
 		badRequest(w, err)
 		return
 	}
-	mailboxID, name, content, ok := a.normalizeSignatureInput(w, r, user.ID, req.MailboxID, req.Name, req.Content)
+	tx := a.beginSignatureWrite(w, r)
+	if tx == nil {
+		return
+	}
+	defer tx.Rollback()
+	mailboxID, name, content, ok := a.normalizeSignatureInput(w, r, tx, req.MailboxID, req.Name, req.Content)
 	if !ok {
 		return
 	}
 	id := newID("sig")
 	now := a.now().UTC().Format(time.RFC3339Nano)
-	tx, err := a.db.BeginTx(r.Context(), nil)
-	if err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to save signature")
-		return
-	}
-	defer tx.Rollback()
 	if req.IsDefault {
-		if _, err := tx.ExecContext(r.Context(), `UPDATE mail_signatures SET is_default=0, updated_at=? WHERE user_id=? AND mailbox_id=?`, now, user.ID, mailboxID); err != nil {
+		if _, err := tx.ExecContext(r.Context(), `UPDATE mail_signatures SET is_default=0, updated_at=? WHERE user_id=? AND mailbox_id=? AND is_default=1`, now, user.ID, mailboxID); err != nil {
 			respondError(w, http.StatusInternalServerError, "failed to update default signature")
 			return
 		}
@@ -313,30 +397,12 @@ func (a *App) handleCreateSignature(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusInternalServerError, "failed to save signature")
 		return
 	}
-	if err := tx.Commit(); err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to save signature")
-		return
-	}
-	item, err := a.signatureByID(r.Context(), user.ID, id)
-	if err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to load signature")
-		return
-	}
-	respondJSON(w, http.StatusCreated, item)
+	commitSignature(w, r, tx, id, http.StatusCreated)
 }
 
 func (a *App) handleUpdateSignature(w http.ResponseWriter, r *http.Request) {
 	user := currentUser(r)
 	id := chi.URLParam(r, "id")
-	existing, err := a.signatureByID(r.Context(), user.ID, id)
-	if errors.Is(err, sql.ErrNoRows) {
-		respondError(w, http.StatusNotFound, "signature not found")
-		return
-	}
-	if err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to load signature")
-		return
-	}
 	// 部分更新：省略的字段保持原值。以前用非指针字段，API/脚本只改名字时
 	// isDefault 会被当成 false 写回（默认签名被静默清掉），省略 mailboxId
 	// 则把邮箱签名变成全局签名。
@@ -350,6 +416,15 @@ func (a *App) handleUpdateSignature(w http.ResponseWriter, r *http.Request) {
 		badRequest(w, err)
 		return
 	}
+	tx := a.beginSignatureWrite(w, r)
+	if tx == nil {
+		return
+	}
+	defer tx.Rollback()
+	existing, ok := a.lockSignature(w, r, tx, id)
+	if !ok {
+		return
+	}
 	rawMailboxID, rawName, rawContent := existing.MailboxID, existing.Name, existing.Content
 	if req.MailboxID != nil {
 		rawMailboxID = *req.MailboxID
@@ -360,7 +435,7 @@ func (a *App) handleUpdateSignature(w http.ResponseWriter, r *http.Request) {
 	if req.Content != nil {
 		rawContent = *req.Content
 	}
-	mailboxID, name, content, ok := a.normalizeSignatureInput(w, r, user.ID, rawMailboxID, rawName, rawContent)
+	mailboxID, name, content, ok := a.normalizeSignatureInput(w, r, tx, rawMailboxID, rawName, rawContent)
 	if !ok {
 		return
 	}
@@ -369,14 +444,8 @@ func (a *App) handleUpdateSignature(w http.ResponseWriter, r *http.Request) {
 		isDefault = *req.IsDefault
 	}
 	now := a.now().UTC().Format(time.RFC3339Nano)
-	tx, err := a.db.BeginTx(r.Context(), nil)
-	if err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to update signature")
-		return
-	}
-	defer tx.Rollback()
 	if isDefault {
-		if _, err := tx.ExecContext(r.Context(), `UPDATE mail_signatures SET is_default=0, updated_at=? WHERE user_id=? AND mailbox_id=?`, now, user.ID, mailboxID); err != nil {
+		if _, err := tx.ExecContext(r.Context(), `UPDATE mail_signatures SET is_default=0, updated_at=? WHERE user_id=? AND mailbox_id=? AND is_default=1`, now, user.ID, mailboxID); err != nil {
 			respondError(w, http.StatusInternalServerError, "failed to update default signature")
 			return
 		}
@@ -386,16 +455,7 @@ func (a *App) handleUpdateSignature(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusInternalServerError, "failed to update signature")
 		return
 	}
-	if err := tx.Commit(); err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to update signature")
-		return
-	}
-	item, err := a.signatureByID(r.Context(), user.ID, id)
-	if err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to load signature")
-		return
-	}
-	respondJSON(w, http.StatusOK, item)
+	commitSignature(w, r, tx, id, http.StatusOK)
 }
 
 func (a *App) handleDeleteSignature(w http.ResponseWriter, r *http.Request) {
@@ -415,23 +475,17 @@ func (a *App) handleDeleteSignature(w http.ResponseWriter, r *http.Request) {
 func (a *App) handleSetDefaultSignature(w http.ResponseWriter, r *http.Request) {
 	user := currentUser(r)
 	id := chi.URLParam(r, "id")
-	item, err := a.signatureByID(r.Context(), user.ID, id)
-	if errors.Is(err, sql.ErrNoRows) {
-		respondError(w, http.StatusNotFound, "signature not found")
-		return
-	}
-	if err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to load signature")
-		return
-	}
-	now := a.now().UTC().Format(time.RFC3339Nano)
-	tx, err := a.db.BeginTx(r.Context(), nil)
-	if err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to update signature")
+	tx := a.beginSignatureWrite(w, r)
+	if tx == nil {
 		return
 	}
 	defer tx.Rollback()
-	if _, err := tx.ExecContext(r.Context(), `UPDATE mail_signatures SET is_default=0, updated_at=? WHERE user_id=? AND mailbox_id=?`, now, user.ID, item.MailboxID); err != nil {
+	item, ok := a.lockSignature(w, r, tx, id)
+	if !ok || item.MailboxID != "" && !a.lockShareMailboxTx(w, r, tx, item.MailboxID) {
+		return
+	}
+	now := a.now().UTC().Format(time.RFC3339Nano)
+	if _, err := tx.ExecContext(r.Context(), `UPDATE mail_signatures SET is_default=0, updated_at=? WHERE user_id=? AND mailbox_id=? AND is_default=1`, now, user.ID, item.MailboxID); err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to update signature")
 		return
 	}
@@ -439,16 +493,7 @@ func (a *App) handleSetDefaultSignature(w http.ResponseWriter, r *http.Request) 
 		respondError(w, http.StatusInternalServerError, "failed to update signature")
 		return
 	}
-	if err := tx.Commit(); err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to update signature")
-		return
-	}
-	item, err = a.signatureByID(r.Context(), user.ID, id)
-	if err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to load signature")
-		return
-	}
-	respondJSON(w, http.StatusOK, item)
+	commitSignature(w, r, tx, id, http.StatusOK)
 }
 
 func (a *App) handleDefaultSignature(w http.ResponseWriter, r *http.Request) {
@@ -714,6 +759,10 @@ func (a *App) handleListBlockedSenders(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) handleCreateBlockedSender(w http.ResponseWriter, r *http.Request) {
+	a.saveSenderRule(w, r, false)
+}
+
+func (a *App) saveSenderRule(w http.ResponseWriter, r *http.Request, allow bool) {
 	user := currentUser(r)
 	var req struct {
 		MailboxID string `json:"mailboxId"`
@@ -724,10 +773,9 @@ func (a *App) handleCreateBlockedSender(w http.ResponseWriter, r *http.Request) 
 		badRequest(w, err)
 		return
 	}
-	mailboxID, ok := a.optionalMailboxIDForUser(r, req.MailboxID)
-	if !ok {
-		respondError(w, http.StatusNotFound, "mailbox not found")
-		return
+	mailboxID := strings.TrimSpace(req.MailboxID)
+	if mailboxID == "all" {
+		mailboxID = ""
 	}
 	email, emailErr := normalizeEmailStrict(req.Email)
 	// 以前只查「含 @」，`a@b@c`、`x@` 这类能存进名单；匹配用的是
@@ -736,32 +784,59 @@ func (a *App) handleCreateBlockedSender(w http.ResponseWriter, r *http.Request) 
 		badRequest(w, errors.New("invalid email"))
 		return
 	}
-	id := newID("blk")
-	now := a.now().UTC().Format(time.RFC3339Nano)
-	query := upsertSQL(databaseDriverSQLite, `INSERT INTO blocked_senders(id,user_id,mailbox_id,email,reason,created_at,updated_at)
-		VALUES(?,?,?,?,?,?,?)`, `(user_id,mailbox_id,email)`,
-		`reason=excluded.reason,updated_at=excluded.updated_at`,
-		`reason=VALUES(reason),updated_at=VALUES(updated_at)`)
-	_, err := a.db.ExecContext(r.Context(), query,
-		id, user.ID, mailboxID, email, strings.TrimSpace(req.Reason), now, now)
+	// Serialize opposite writes for the same account, including account-wide
+	// rules that overlap a mailbox-specific rule. Only publish after commit.
+	ctx := r.Context()
+	tx, err := a.db.BeginTx(ctx, nil)
 	if err != nil {
-		// 库写入失败是服务端问题，不能当 400 回显原始驱动错误。
-		a.log.Error("failed to create blocked sender", "user", user.ID, "error", err)
-		respondError(w, http.StatusInternalServerError, "failed to create blocked sender")
+		respondError(w, http.StatusInternalServerError, "failed to start transaction")
 		return
 	}
-	// 反向同理：加黑名单要摘掉同一邮箱的白名单条目，否则「已拉黑」是个摆设。
-	removedOpposite, dropErr := a.dropOppositeSenderRule(r.Context(), "allowed_senders", user.ID, mailboxID, email)
-	if dropErr != nil {
-		a.log.Warn("failed to drop conflicting allowed sender", "user", user.ID, "email", email, "error", dropErr)
+	defer tx.Rollback()
+	if a.config().DBDriver == databaseDriverMySQL || a.config().DBDriver == databaseDriverPostgres {
+		var found int
+		if err := tx.QueryRowContext(ctx, "SELECT 1 FROM users WHERE id=? FOR UPDATE", user.ID).Scan(&found); err != nil {
+			respondError(w, http.StatusInternalServerError, "failed to lock sender rules")
+			return
+		}
 	}
-	row := a.db.QueryRowContext(r.Context(), `SELECT id,user_id,mailbox_id,email,reason,created_at FROM blocked_senders WHERE user_id=? AND mailbox_id=? AND email=?`, user.ID, mailboxID, email)
+	if mailboxID != "" && !a.lockShareMailboxTx(w, r, tx, mailboxID) {
+		return
+	}
+	table, opposite, prefix := "blocked_senders", "allowed_senders", "blk"
+	if allow {
+		table, opposite, prefix = opposite, table, "alw"
+	}
+	now := a.now().UTC().Format(time.RFC3339Nano)
+	query := upsertSQL(a.config().DBDriver, "INSERT INTO "+table+"(id,user_id,mailbox_id,email,reason,created_at,updated_at) VALUES(?,?,?,?,?,?,?)", "(user_id,mailbox_id,email)", "reason=excluded.reason,updated_at=excluded.updated_at", "reason=VALUES(reason),updated_at=VALUES(updated_at)")
+	fail := func(err error) {
+		a.log.Error("failed to save sender rule", "user", user.ID, "table", table, "error", err)
+		respondError(w, http.StatusInternalServerError, "failed to save sender rule")
+	}
+	if _, err = tx.ExecContext(ctx, query, newID(prefix), user.ID, mailboxID, email, strings.TrimSpace(req.Reason), now, now); err != nil {
+		fail(err)
+		return
+	}
+	removed, err := dropOppositeSenderRuleWith(ctx, tx, opposite, user.ID, mailboxID, email)
+	if err != nil {
+		fail(err)
+		return
+	}
+	row := tx.QueryRowContext(ctx, "SELECT id,user_id,mailbox_id,email,reason,created_at FROM "+table+" WHERE user_id=? AND mailbox_id=? AND email=?", user.ID, mailboxID, email)
 	item, err := scanBlockedSender(row)
 	if err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to load blocked sender")
+		fail(err)
 		return
 	}
-	item.RemovedOpposite = removedOpposite
+	if err := tx.Commit(); err != nil {
+		fail(err)
+		return
+	}
+	item.RemovedOpposite = removed
+	if allow {
+		respondJSON(w, http.StatusCreated, AllowedSender(item))
+		return
+	}
 	respondJSON(w, http.StatusCreated, item)
 }
 
@@ -804,55 +879,7 @@ func (a *App) handleListAllowedSenders(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) handleCreateAllowedSender(w http.ResponseWriter, r *http.Request) {
-	user := currentUser(r)
-	var req struct {
-		MailboxID string `json:"mailboxId"`
-		Email     string `json:"email"`
-		Reason    string `json:"reason"`
-	}
-	if err := decodeJSON(r, &req); err != nil {
-		badRequest(w, err)
-		return
-	}
-	mailboxID, ok := a.optionalMailboxIDForUser(r, req.MailboxID)
-	if !ok {
-		respondError(w, http.StatusNotFound, "mailbox not found")
-		return
-	}
-	email, emailErr := normalizeEmailStrict(req.Email)
-	// 以前只查「含 @」，`a@b@c`、`x@` 这类能存进名单；匹配用的是
-	// normalizeEmail(from) 精确比较，这种条目永远命中不了。
-	if emailErr != nil || !validRecipientAddress(email) {
-		badRequest(w, errors.New("invalid email"))
-		return
-	}
-	id := newID("alw")
-	now := a.now().UTC().Format(time.RFC3339Nano)
-	query := upsertSQL(databaseDriverSQLite, `INSERT INTO allowed_senders(id,user_id,mailbox_id,email,reason,created_at,updated_at)
-		VALUES(?,?,?,?,?,?,?)`, `(user_id,mailbox_id,email)`,
-		`reason=excluded.reason,updated_at=excluded.updated_at`,
-		`reason=VALUES(reason),updated_at=VALUES(updated_at)`)
-	if _, err := a.db.ExecContext(r.Context(), query,
-		id, user.ID, mailboxID, email, strings.TrimSpace(req.Reason), now, now); err != nil {
-		a.log.Error("failed to create allowed sender", "user", user.ID, "error", err)
-		respondError(w, http.StatusInternalServerError, "failed to create allowed sender")
-		return
-	}
-	// 同一作用域里同时存在白名单与黑名单时，白名单永远赢，黑名单条目留在
-	// 列表里却毫无作用；用户看不出为什么「拉黑了还在收」。加白即摘掉同一
-	// 邮箱的黑名单条目，并在响应里告诉前端。
-	removedOpposite, dropErr := a.dropOppositeSenderRule(r.Context(), "blocked_senders", user.ID, mailboxID, email)
-	if dropErr != nil {
-		a.log.Warn("failed to drop conflicting blocked sender", "user", user.ID, "email", email, "error", dropErr)
-	}
-	row := a.db.QueryRowContext(r.Context(), `SELECT id,user_id,mailbox_id,email,reason,created_at FROM allowed_senders WHERE user_id=? AND mailbox_id=? AND email=?`, user.ID, mailboxID, email)
-	item, err := scanAllowedSender(row)
-	if err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to load allowed sender")
-		return
-	}
-	item.RemovedOpposite = removedOpposite
-	respondJSON(w, http.StatusCreated, item)
+	a.saveSenderRule(w, r, true)
 }
 
 func (a *App) handleDeleteAllowedSender(w http.ResponseWriter, r *http.Request) {
@@ -878,6 +905,21 @@ type MailStatsSummary struct {
 	StorageBytes    int64   `json:"storageBytes"`
 	QuotaBytes      int64   `json:"quotaBytes"`
 	QuotaUsedPct    float64 `json:"quotaUsedPct"`
+}
+
+// 多邮箱统计的四项指标均只计本地邮件。先按归属和外部映射过滤，
+// 避免在每个 SUM 中重复探测同一映射，也不会把空邮箱计为一封邮件。
+func (a *App) loadUserMailTotals(ctx context.Context, userID string) (mailboxTotals, error) {
+	var totals mailboxTotals
+	err := a.db.QueryRowContext(ctx, `SELECT COUNT(m.id),
+ COALESCE(SUM(CASE WHEN m.is_read=0 THEN 1 ELSE 0 END),0),
+ COALESCE(SUM(CASE WHEN m.is_starred=1 THEN 1 ELSE 0 END),0),
+ COALESCE(SUM(m.size_bytes),0)
+ FROM mailboxes mb JOIN messages m ON m.mailbox_id=mb.id
+ WHERE mb.user_id=? AND NOT EXISTS (SELECT 1 FROM external_imap_messages em
+ WHERE em.local_message_id=m.id AND em.local_message_id<>'')`, userID).
+		Scan(&totals.TotalMessages, &totals.UnreadMessages, &totals.StarredMessages, &totals.StorageBytes)
+	return totals, err
 }
 
 func (a *App) handleMailStatsSummary(w http.ResponseWriter, r *http.Request) {
@@ -906,20 +948,13 @@ func (a *App) handleMailStatsSummary(w http.ResponseWriter, r *http.Request) {
 			out.QuotaUsedPct = float64(out.StorageBytes) / float64(out.QuotaBytes) * 100
 		}
 	} else {
-		// 多邮箱视图按用户范围逐行判断外部导入件：相关 EXISTS 只走
-		// idx_external_imap_messages_local，不会物化全表的去重结果。
-		err := a.db.QueryRowContext(r.Context(), `SELECT
-			COALESCE(SUM(CASE WHEN m.id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM external_imap_messages em WHERE em.local_message_id=m.id AND em.local_message_id<>'') THEN 1 ELSE 0 END),0),
-			COALESCE(SUM(CASE WHEN m.id IS NOT NULL AND m.is_read=0 AND NOT EXISTS (SELECT 1 FROM external_imap_messages em WHERE em.local_message_id=m.id AND em.local_message_id<>'') THEN 1 ELSE 0 END),0),
-			COALESCE(SUM(CASE WHEN m.id IS NOT NULL AND m.is_starred=1 AND NOT EXISTS (SELECT 1 FROM external_imap_messages em WHERE em.local_message_id=m.id AND em.local_message_id<>'') THEN 1 ELSE 0 END),0),
-			COALESCE(SUM(CASE WHEN m.id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM external_imap_messages em WHERE em.local_message_id=m.id AND em.local_message_id<>'') THEN m.size_bytes ELSE 0 END),0)
-			FROM mailboxes mb LEFT JOIN messages m ON m.mailbox_id=mb.id
-			WHERE mb.user_id=?`, user.ID).
-			Scan(&out.TotalMessages, &out.UnreadMessages, &out.StarredMessages, &out.StorageBytes)
+		totals, err := a.loadUserMailTotals(r.Context(), user.ID)
 		if err != nil {
 			respondError(w, http.StatusInternalServerError, "failed to load stats")
 			return
 		}
+		out.TotalMessages, out.UnreadMessages = totals.TotalMessages, totals.UnreadMessages
+		out.StarredMessages, out.StorageBytes = totals.StarredMessages, totals.StorageBytes
 	}
 	respondJSON(w, http.StatusOK, out)
 }
@@ -939,7 +974,7 @@ func (a *App) handleMailStats(w http.ResponseWriter, r *http.Request) {
 	}
 	stats := MailStats{ByFolder: []MailStatsFolderCount{}}
 	// 单邮箱视图是 UI 的常态路径：用一次分组聚合拿到总数/未读/星标/占用，
-	// 不再对每封邮件跑三次相关子查询。多邮箱（管理端「全部」）继续走原查询。
+	// 不再对每封邮件跑三次相关子查询。
 	if mailboxID != "" {
 		totals, err := a.loadMailboxTotals(r.Context(), mailboxID)
 		if err != nil {
@@ -955,16 +990,14 @@ func (a *App) handleMailStats(w http.ResponseWriter, r *http.Request) {
 		}
 		stats.AttachmentCount, stats.AttachmentBytes = attCount, attBytes
 	} else {
-		// m.id IS NOT NULL：LEFT JOIN 让空邮箱也产出一行 m.*=NULL，NOT EXISTS
-		// 对这种行恒真，SUM 会给每个空邮箱白算 1 封，和 /me/stats/summary 的
-		// COUNT(m.id) 对不上。
-		row := a.db.QueryRowContext(r.Context(), `SELECT COALESCE(SUM(CASE WHEN m.id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM external_imap_messages em WHERE em.local_message_id=m.id) THEN 1 ELSE 0 END),0),COALESCE(SUM(CASE WHEN m.is_read=0 AND NOT EXISTS (SELECT 1 FROM external_imap_messages em WHERE em.local_message_id=m.id) THEN 1 ELSE 0 END),0),COALESCE(SUM(CASE WHEN m.is_starred=1 AND NOT EXISTS (SELECT 1 FROM external_imap_messages em WHERE em.local_message_id=m.id) THEN 1 ELSE 0 END),0),COALESCE(SUM(CASE WHEN m.id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM external_imap_messages em WHERE em.local_message_id=m.id) THEN m.size_bytes ELSE 0 END),0)
-			FROM mailboxes mb LEFT JOIN messages m ON m.mailbox_id=mb.id WHERE `+where, args...)
-		if err := row.Scan(&stats.TotalMessages, &stats.UnreadMessages, &stats.StarredMessages, &stats.StorageBytes); err != nil {
+		totals, err := a.loadUserMailTotals(r.Context(), user.ID)
+		if err != nil {
 			respondError(w, http.StatusInternalServerError, "failed to load stats")
 			return
 		}
-		if err := a.db.QueryRowContext(r.Context(), `SELECT COUNT(a.id),COALESCE(SUM(a.size_bytes),0) FROM attachments a JOIN messages m ON m.id=a.message_id JOIN mailboxes mb ON mb.id=m.mailbox_id WHERE `+where+` AND NOT EXISTS (SELECT 1 FROM external_imap_messages em WHERE em.local_message_id=m.id)`, args...).Scan(&stats.AttachmentCount, &stats.AttachmentBytes); err != nil {
+		stats.TotalMessages, stats.UnreadMessages = totals.TotalMessages, totals.UnreadMessages
+		stats.StarredMessages, stats.StorageBytes = totals.StarredMessages, totals.StorageBytes
+		if err := a.db.QueryRowContext(r.Context(), `SELECT COUNT(a.id),COALESCE(SUM(a.size_bytes),0) FROM attachments a JOIN messages m ON m.id=a.message_id JOIN mailboxes mb ON mb.id=m.mailbox_id WHERE `+where+` AND NOT EXISTS (SELECT 1 FROM external_imap_messages em WHERE em.local_message_id=m.id AND em.local_message_id<>'')`, args...).Scan(&stats.AttachmentCount, &stats.AttachmentBytes); err != nil {
 			respondError(w, http.StatusInternalServerError, "failed to load attachment stats")
 			return
 		}
@@ -1001,7 +1034,7 @@ func (a *App) handleMailStats(w http.ResponseWriter, r *http.Request) {
 		stats.ByFolder = byFolder
 	} else {
 		rows, err := a.db.QueryContext(r.Context(), `SELECT f.name,f.role,COUNT(m.id),COALESCE(SUM(CASE WHEN m.is_read=0 THEN 1 ELSE 0 END),0),COALESCE(SUM(m.size_bytes),0)
-			FROM mailboxes mb JOIN folders f ON f.mailbox_id=mb.id LEFT JOIN messages m ON m.folder_id=f.id AND NOT EXISTS (SELECT 1 FROM external_imap_messages em WHERE em.local_message_id=m.id)
+			FROM mailboxes mb JOIN folders f ON f.mailbox_id=mb.id LEFT JOIN messages m ON m.folder_id=f.id AND NOT EXISTS (SELECT 1 FROM external_imap_messages em WHERE em.local_message_id=m.id AND em.local_message_id<>'')
 			WHERE `+where+` AND NOT EXISTS (SELECT 1 FROM external_imap_folder_states efs WHERE efs.local_folder_id=f.id) GROUP BY f.id,f.name,f.role ORDER BY CASE f.role WHEN 'inbox' THEN 1 WHEN 'sent' THEN 2 WHEN 'drafts' THEN 3 WHEN 'archive' THEN 4 WHEN 'spam' THEN 5 WHEN 'trash' THEN 6 ELSE 99 END`, args...)
 		if err != nil {
 			respondError(w, http.StatusInternalServerError, "failed to load folder stats")
@@ -1170,13 +1203,10 @@ func scanSignature(row messageSummaryScanner) (MailSignature, error) {
 	return item, err
 }
 
-func (a *App) normalizeSignatureInput(w http.ResponseWriter, r *http.Request, userID, rawMailboxID, rawName, rawContent string) (string, string, string, bool) {
+func (a *App) normalizeSignatureInput(w http.ResponseWriter, r *http.Request, tx *sql.Tx, rawMailboxID, rawName, rawContent string) (string, string, string, bool) {
 	mailboxID := strings.TrimSpace(rawMailboxID)
-	if mailboxID != "" {
-		if _, err := a.mailboxForUserByID(r.Context(), userID, mailboxID); err != nil {
-			respondError(w, http.StatusNotFound, "mailbox not found")
-			return "", "", "", false
-		}
+	if mailboxID != "" && !a.lockShareMailboxTx(w, r, tx, mailboxID) {
+		return "", "", "", false
 	}
 	name := strings.TrimSpace(rawName)
 	if name == "" {
@@ -1205,11 +1235,6 @@ func (a *App) normalizeSignatureInput(w http.ResponseWriter, r *http.Request, us
 		return "", "", "", false
 	}
 	return mailboxID, name, content, true
-}
-
-func (a *App) signatureByID(ctx context.Context, userID, id string) (MailSignature, error) {
-	row := a.db.QueryRowContext(ctx, `SELECT id,user_id,mailbox_id,name,content,is_default,created_at,updated_at FROM mail_signatures WHERE id=? AND user_id=?`, id, userID)
-	return scanSignature(row)
 }
 
 func (a *App) mailboxForUserByID(ctx context.Context, userID, mailboxID string) (*Mailbox, error) {
@@ -1269,12 +1294,16 @@ func scanAllowedSender(row messageSummaryScanner) (AllowedSender, error) {
 // dropOppositeSenderRule 删掉同一作用域里与刚写入条目冲突的白/黑名单。
 // 表名只接受内部常量，不会拼用户输入。
 func (a *App) dropOppositeSenderRule(ctx context.Context, table, userID, mailboxID, email string) (bool, error) {
+	return dropOppositeSenderRuleWith(ctx, a.db, table, userID, mailboxID, email)
+}
+
+func dropOppositeSenderRuleWith(ctx context.Context, db sqlExecer, table, userID, mailboxID, email string) (bool, error) {
 	if table != "blocked_senders" && table != "allowed_senders" {
 		return false, errors.New("invalid sender rule table")
 	}
 	// 读取侧的匹配范围是「账号级（mailbox_id=''）或本邮箱」，删除必须同范围：
 	// 只删本邮箱那条，会把同地址的账号级相反条目留下继续生效。
-	res, err := a.db.ExecContext(ctx, `DELETE FROM `+table+` WHERE user_id=? AND (mailbox_id='' OR mailbox_id=?) AND email=?`, userID, mailboxID, email)
+	res, err := db.ExecContext(ctx, `DELETE FROM `+table+` WHERE user_id=? AND (mailbox_id='' OR mailbox_id=?) AND email=?`, userID, mailboxID, email)
 	if err != nil {
 		return false, err
 	}
@@ -1308,12 +1337,33 @@ func (a *App) messageAuthAllFailed(ctx context.Context, messageID string) bool {
 	return failed > 0
 }
 
-func (a *App) applyInboundControls(ctx context.Context, messageID, mailboxID, from, subject string) {
-	var userID string
+// Read the owner and both sender lists in one snapshot. If one list is
+// unavailable, still honor the other using the individual lookup paths.
+func (a *App) inboundSenderPolicy(ctx context.Context, mailboxID, from string) (userID string, allowed, blocked bool) {
+	if email := normalizeEmail(from); email != "" {
+		err := a.db.QueryRowContext(ctx, `SELECT m.user_id,
+			EXISTS(SELECT 1 FROM allowed_senders s WHERE s.user_id=m.user_id AND s.mailbox_id IN ('',m.id) AND s.email=?),
+			EXISTS(SELECT 1 FROM blocked_senders s WHERE s.user_id=m.user_id AND s.mailbox_id IN ('',m.id) AND s.email=?)
+			FROM mailboxes m WHERE m.id=?`, email, email, mailboxID).Scan(&userID, &allowed, &blocked)
+		if err == nil {
+			return userID, allowed, blocked
+		}
+		if errors.Is(err, sql.ErrNoRows) || ctx.Err() != nil {
+			return "", false, false
+		}
+		a.log.Warn("failed to load combined sender policy", "mailbox", mailboxID, "error", err)
+	}
 	if err := a.db.QueryRowContext(ctx, `SELECT user_id FROM mailboxes WHERE id=?`, mailboxID).Scan(&userID); err != nil {
+		return "", false, false
+	}
+	return userID, a.senderAllowed(ctx, userID, mailboxID, from), a.senderBlocked(ctx, userID, mailboxID, from)
+}
+
+func (a *App) applyInboundControls(ctx context.Context, messageID, mailboxID, from, subject string) {
+	userID, allowed, blocked := a.inboundSenderPolicy(ctx, mailboxID, from)
+	if userID == "" {
 		return
 	}
-	allowed := a.senderAllowed(ctx, userID, mailboxID, from)
 	if allowed && a.messageAuthAllFailed(ctx, messageID) {
 		// 地址在白名单但 SPF/DKIM/DMARC 全不通过：典型的伪造 From，
 		// 不能因为名单里有这个名字就直投收件箱。
@@ -1323,7 +1373,7 @@ func (a *App) applyInboundControls(ctx context.Context, messageID, mailboxID, fr
 	if allowed {
 		// 白名单发件人：不论反垃圾判成什么，都拉回收件箱。
 		a.moveAllowedMessageToInbox(ctx, messageID, mailboxID)
-	} else if a.senderBlocked(ctx, userID, mailboxID, from) {
+	} else if blocked {
 		a.moveBlockedMessageToSpam(ctx, messageID, mailboxID)
 		return
 	}
@@ -1348,7 +1398,7 @@ func (a *App) applyInboundControls(ctx context.Context, messageID, mailboxID, fr
 		loadFailed = true
 	}
 	rows.Close()
-	if loadFailed {
+	if loadFailed || len(rules) == 0 {
 		return
 	}
 	msg, ok := a.ruleMessageByID(ctx, messageID)
@@ -1368,9 +1418,6 @@ func (a *App) applyInboundControls(ctx context.Context, messageID, mailboxID, fr
 		if rule.StopProcessing {
 			break
 		}
-	}
-	if allowed {
-		return
 	}
 }
 

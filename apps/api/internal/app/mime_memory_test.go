@@ -11,6 +11,7 @@ import (
 	"net/textproto"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 )
 
@@ -108,7 +109,7 @@ func TestParseMailPartKeepsDecodedAttachmentBytes(t *testing.T) {
 }
 
 func TestWriteBase64PreservesMIMELineWrapping(t *testing.T) {
-	for _, size := range []int{0, 1, 56, 57, 58, 114, 115} {
+	for _, size := range []int{0, 1, 56, 57, 58, 114, 115, 455, 456, 457, 768, 769, 911, 912, 913, 1824, 65537} {
 		t.Run(fmt.Sprint(size), func(t *testing.T) {
 			data := bytes.Repeat([]byte("x"), size)
 			var got bytes.Buffer
@@ -129,5 +130,140 @@ func TestWriteBase64PreservesMIMELineWrapping(t *testing.T) {
 				t.Fatalf("encoded MIME body mismatch for %d input bytes", size)
 			}
 		})
+	}
+}
+func BenchmarkBuildMIMELargeAttachment(b *testing.B) {
+	msg := MIMEMessage{From: "from@example.test", To: []string{"to@example.test"}, Text: "body", Attachments: []AttachmentInput{{Filename: "file.bin", ContentType: "application/octet-stream", decodedContent: bytes.Repeat([]byte("x"), 4<<20), contentDecoded: true}}}
+	b.SetBytes(4 << 20)
+	for b.Loop() {
+		if _, err := BuildMIME(msg); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkPrivateMIMELargeAttachment(b *testing.B) {
+	msg := MIMEMessage{From: "from@example.test", BCC: []string{"private@example.test"}, Text: "body", Attachments: []AttachmentInput{{Filename: "file.bin", ContentType: "application/octet-stream", decodedContent: bytes.Repeat([]byte("x"), 4<<20), contentDecoded: true}}}
+	b.SetBytes(4 << 20)
+	for b.Loop() {
+		if _, err := buildPrivateMIME(msg); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func TestPrivateMIMEKeepsBCCOffWireWithAttachments(t *testing.T) {
+	const hidden = "hidden@example.test"
+	m := MIMEMessage{From: "sender@example.test", BCC: []string{hidden, hidden}, Text: "private", Attachments: []AttachmentInput{{Filename: "large.bin", ContentType: "application/octet-stream", decodedContent: bytes.Repeat([]byte{0, 1, 2, 3}, 16384), contentDecoded: true}}}
+	for _, private := range []bool{true, false} {
+		build := BuildMIME
+		want := ""
+		if private {
+			build = buildPrivateMIME
+			want = hidden
+		}
+		raw, err := build(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		msg, err := mail.ReadMessage(bytes.NewReader(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if msg.Header.Get("Bcc") != want || msg.Header.Get("To") != "undisclosed-recipients:;" || (!private && bytes.Contains(raw, []byte(hidden))) {
+			t.Fatalf("private=%v unexpected recipients: %v", private, msg.Header)
+		}
+		var parsed parsedMail
+		if err := parseMailPart(textproto.MIMEHeader(msg.Header), msg.Body, &parsed); err != nil || len(parsed.Attachments) != 1 || !bytes.Equal(parsed.Attachments[0].decodedContent, m.Attachments[0].decodedContent) {
+			t.Fatalf("private=%v attachments=%d err=%v", private, len(parsed.Attachments), err)
+		}
+	}
+}
+
+func BenchmarkBuildMIMELargeBody(b *testing.B) {
+	msg := MIMEMessage{From: "from@example.test", To: []string{"to@example.test"}, Text: strings.Repeat("x", 2<<20), HTML: strings.Repeat("y", 2<<20)}
+	b.SetBytes(4 << 20)
+	for b.Loop() {
+		if _, err := BuildMIME(msg); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+type mimeCountingWriter struct {
+	bytes.Buffer
+	writes int
+	short  bool
+}
+
+func (w *mimeCountingWriter) Write(p []byte) (int, error) {
+	w.writes++
+	if w.short {
+		return len(p) - 1, nil
+	}
+	return w.Buffer.Write(p)
+}
+
+func TestWriteBase64BatchesFragmentedInput(t *testing.T) {
+	data := bytes.Repeat([]byte{0, 1, 2, 3, 0xff}, 1000)
+	var out mimeCountingWriter
+	if err := writeBase64(&out, iotest.OneByteReader(bytes.NewReader(data))); err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := base64.StdEncoding.DecodeString(out.String())
+	if err != nil || !bytes.Equal(decoded, data) || out.writes > 12 {
+		t.Fatalf("writes=%d err=%v", out.writes, err)
+	}
+	out.short = true
+	if err := writeBase64(&out, strings.NewReader("abc")); err != io.ErrShortWrite {
+		t.Fatalf("short write: %v", err)
+	}
+	if err := writeBase64(io.Discard, io.MultiReader(strings.NewReader("abc"), iotest.ErrReader(io.ErrUnexpectedEOF))); err != io.ErrUnexpectedEOF {
+		t.Fatalf("read: %v", err)
+	}
+}
+
+func manyMIMEParts() MIMEMessage {
+	msg := MIMEMessage{From: "sender@example.test", To: []string{"to@example.test"}, Text: "plain text", HTML: "<p>html</p>"}
+	for i := range 100 {
+		att := AttachmentInput{Filename: fmt.Sprintf("file%d.png", i), ContentType: "image/png", decodedContent: bytes.Repeat([]byte{byte(i)}, i*11), contentDecoded: true}
+		if i%2 == 0 {
+			att.ContentID = fmt.Sprintf("image%d@example.test", i)
+		}
+		msg.Attachments = append(msg.Attachments, att)
+	}
+	return msg
+}
+
+func BenchmarkBuildMIMEManyParts(b *testing.B) {
+	msg := manyMIMEParts()
+	for b.Loop() {
+		if _, err := BuildMIME(msg); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func TestBuildMIMEReusesEncodingBufferAcrossParts(t *testing.T) {
+	msg := manyMIMEParts()
+	msg.Attachments = msg.Attachments[38:46]
+	raw, err := BuildMIME(msg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mailMsg, err := mail.ReadMessage(bytes.NewReader(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var parsed parsedMail
+	if err := parseMailPart(textproto.MIMEHeader(mailMsg.Header), mailMsg.Body, &parsed); err != nil || len(parsed.Attachments) != len(msg.Attachments) {
+		t.Fatalf("parts=%d err=%v", len(parsed.Attachments), err)
+	}
+	// 内嵌图在 related 内先写，其余附件在外层 mixed 中保持原顺序。
+	for i, index := range []int{0, 2, 4, 6, 1, 3, 5, 7} {
+		got, want := parsed.Attachments[i], msg.Attachments[index]
+		if got.Filename != want.Filename || got.ContentID != want.ContentID || !bytes.Equal(got.decodedContent, want.decodedContent) {
+			t.Fatalf("part %d: filename=%q cid=%q bytes=%d", i, got.Filename, got.ContentID, len(got.decodedContent))
+		}
 	}
 }

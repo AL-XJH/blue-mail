@@ -430,6 +430,7 @@ export type MailSignature = {
   createdAt: string
   updatedAt: string
 }
+export type SignaturePayload = Pick<MailSignature, "mailboxId" | "name" | "content" | "isDefault">
 type MailRuleConditionField =
   "all" | "from" | "to" | "cc" | "subject" | "body" | "attachment" | "size" | "date"
 type MailRuleConditionOperator =

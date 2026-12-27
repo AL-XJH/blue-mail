@@ -1,0 +1,470 @@
+import { uiMessage, uiText, useLanguage as useUiLanguage } from "@/lib/language"
+import * as React from "react"
+import { Copy, PencilLine, Trash2 } from "lucide-react"
+import type { Mailbox, MailSignature, SignaturePayload } from "@/lib/api"
+import {
+  signatureChanges,
+  signatureCopy,
+  signatureNameLimit,
+  type SignatureEditor,
+} from "@/lib/signature-copy"
+import { Button } from "@/components/ui/button"
+import { Input } from "@/components/ui/input"
+import { Textarea } from "@/components/ui/textarea"
+import { Badge } from "@/components/ui/badge"
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
+import { Checkbox } from "@/components/ui/checkbox"
+import {
+  Dialog,
+  DialogContent,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog"
+import { ConfirmDialog } from "@/components/confirm-dialog"
+import { type PendingConfirm, Field, EmptyState, MailboxSelect } from "@/components/profile-fields"
+
+const pageSize = 20
+
+function signatureForm(form: HTMLFormElement, mailboxId: string, isDefault: boolean) {
+  // 服务端按去掉首尾空白后的 Unicode 码点数校验，原生 maxLength 会把一个 emoji 计成两个字符。
+  for (const [name, label, limit] of [
+    ["name", "签名名称", signatureNameLimit],
+    ["content", "签名内容", 5000],
+  ] as const) {
+    const field = form.elements.namedItem(name)
+    if (!(field instanceof HTMLInputElement || field instanceof HTMLTextAreaElement)) return
+    const value = field.value.trim()
+    if (!value || Array.from(value).length > limit) {
+      field.setCustomValidity(
+        value ? uiText("{0}最多 {1} 个字符", [label, limit]) : uiText("请输入{0}", [label])
+      )
+      field.reportValidity()
+      return
+    }
+  }
+  const data = new FormData(form)
+  return {
+    name: String(data.get("name") || ""),
+    content: String(data.get("content") || ""),
+    mailboxId: mailboxId === "all" ? "" : mailboxId,
+    isDefault,
+  }
+}
+
+function clearValidity(event: React.FormEvent<HTMLInputElement | HTMLTextAreaElement>) {
+  event.currentTarget.setCustomValidity("")
+}
+
+export default function SignaturesSection({
+  items,
+  mailboxes,
+  loading,
+  failed,
+  retrying,
+  onRetry,
+  pending,
+  onCreate,
+  onUpdate,
+  onSetDefault,
+  onDelete,
+}: {
+  items: MailSignature[]
+  mailboxes: Mailbox[]
+  loading: boolean
+  failed: boolean
+  retrying: boolean
+  onRetry: () => void
+  pending: boolean
+  onCreate: (form: SignaturePayload) => Promise<boolean>
+  onUpdate: (id: string, changes: Partial<SignaturePayload>) => Promise<unknown>
+  onSetDefault: (id: string) => void
+  onDelete: (id: string) => Promise<unknown>
+}) {
+  useUiLanguage()
+
+  const [search, setSearch] = React.useState("")
+  const [page, setPage] = React.useState(1)
+  const addresses = React.useMemo(
+    () => new Map(mailboxes.map((m) => [m.id, m.address])),
+    [mailboxes]
+  )
+  const rows = React.useMemo(
+    () =>
+      items.map((item) => {
+        const mailbox = item.mailboxId
+          ? addresses.get(item.mailboxId) || uiText("未知邮箱")
+          : uiText("全局签名")
+        return { item, mailbox, text: [item.name, mailbox, item.content].join(" ").toLowerCase() }
+      }),
+    [items, addresses]
+  )
+  const matches = React.useMemo(() => {
+    const query = search.trim().toLowerCase()
+    if (!query) return rows
+    const terms = query.split(/\s+/)
+    return rows.filter(({ text }) => terms.every((term) => text.includes(term)))
+  }, [rows, search])
+  const pages = Math.max(1, Math.ceil(matches.length / pageSize))
+  const current = Math.min(page, pages)
+  React.useEffect(() => setPage((value) => Math.min(value, pages)), [pages])
+  const saving = React.useRef(false)
+  const [mailboxId, setMailboxId] = React.useState("all")
+  const [isDefault, setIsDefault] = React.useState(false)
+  const [editor, setEditor] = React.useState<{
+    original: SignatureEditor
+    mailboxId: string
+    isDefault: boolean
+  } | null>(null)
+  function openEditor(original: SignatureEditor) {
+    setEditor({ original, mailboxId: original.mailboxId, isDefault: original.isDefault })
+  }
+  const editing = editor?.original
+  const copying = editing?.id === null
+  // 设置默认签名会更新同范围所有签名的时间戳，只比较实际字段。副本独立于原记录。
+  const latest = editing && !copying ? items.find((item) => item.id === editing.id) : null
+  const conflict =
+    !!editing && !copying && (!latest || Object.keys(signatureChanges(editing, latest)).length > 0)
+  const [pendingConfirm, setPendingConfirm] = React.useState<PendingConfirm | null>(null)
+  const editingMailboxId = editor?.mailboxId || "all"
+  const editingIsDefault = editor?.isDefault || false
+  function resetCreateForm(form: HTMLFormElement) {
+    form.reset()
+    setMailboxId("all")
+    setIsDefault(false)
+  }
+  async function save(event: React.FormEvent<HTMLFormElement>, target?: SignatureEditor) {
+    event.preventDefault()
+    if (pending || saving.current || (target && conflict)) return
+    const element = event.currentTarget
+    const form = signatureForm(
+      element,
+      target ? editingMailboxId : mailboxId,
+      target ? editingIsDefault : isDefault
+    )
+    if (!form) return
+    saving.current = true
+    try {
+      if (target && target.id !== null) {
+        const changes = signatureChanges(target, form)
+        if (Object.keys(changes).length) await onUpdate(target.id, changes)
+        setEditor(null)
+      } else if (await onCreate(form)) {
+        // 副本在独立弹窗中编辑，保留上方新建表单里未保存的签名。
+        if (target) setEditor(null)
+        else resetCreateForm(element)
+        setPage(1)
+        setSearch("")
+      }
+    } catch {
+      // 保留原输入，错误由 mutation 提示。
+    } finally {
+      saving.current = false
+    }
+  }
+  return (
+    <div className="space-y-6">
+      <Card>
+        <CardHeader>
+          <div className="flex items-start justify-between gap-4">
+            <div>
+              <CardTitle>{uiText("签名管理")}</CardTitle>
+              <p className="text-sm text-muted-foreground">
+                {uiText("支持全局签名和按发件邮箱绑定的默认签名。")}
+              </p>
+            </div>
+          </div>
+        </CardHeader>
+        <CardContent>
+          <form
+            className="space-y-4 rounded-lg border border-border/70 bg-muted/20 p-4"
+            onSubmit={(event) => void save(event)}
+          >
+            <div className="grid gap-4 md:grid-cols-2">
+              <Field label={uiText("签名名称")}>
+                <Input
+                  name="name"
+                  onInput={clearValidity}
+                  disabled={pending}
+                  required
+                  placeholder={uiText("例如：默认签名")}
+                />
+              </Field>
+              <Field label={uiText("绑定邮箱")}>
+                <MailboxSelect
+                  disabled={pending}
+                  value={mailboxId}
+                  mailboxes={mailboxes}
+                  onChange={setMailboxId}
+                />
+              </Field>
+            </div>
+            <Field label={uiText("签名内容")}>
+              <Textarea
+                disabled={pending}
+                onInput={clearValidity}
+                name="content"
+                required
+                className="min-h-40"
+                placeholder={uiText("支持多行文本，写信时会自动转为 HTML")}
+              />
+            </Field>
+            <label className="flex items-center gap-3 text-sm font-medium">
+              <Checkbox
+                disabled={pending}
+                checked={isDefault}
+                onCheckedChange={(value) => setIsDefault(value === true)}
+              />
+              <span>{uiText("设为当前范围默认签名")}</span>
+            </label>
+            <Button disabled={pending}>{pending ? uiText("保存中...") : uiText("创建签名")}</Button>
+          </form>
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <CardTitle>{uiText("签名列表")}</CardTitle>
+            <span role="status" className="text-xs tabular-nums text-muted-foreground">
+              {loading
+                ? uiText("加载中...")
+                : !failed && uiText("{0} / {1} 个签名", [matches.length, items.length])}
+            </span>
+          </div>
+          <Input
+            type="search"
+            value={search}
+            aria-label={uiText("搜索签名")}
+            placeholder={uiText("搜索名称、内容或绑定邮箱")}
+            onChange={(event) => {
+              setSearch(event.target.value)
+              setPage(1)
+            }}
+          />
+          {pages > 1 && (
+            <div className="flex items-center justify-end gap-2">
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={current === 1}
+                onClick={() => setPage(current - 1)}
+              >
+                {uiText("上一页")}
+              </Button>
+              <span className="text-xs tabular-nums">
+                {uiText("第 {0}/{1} 页", [current, pages])}
+              </span>
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={current === pages}
+                onClick={() => setPage(current + 1)}
+              >
+                {uiText("下一页")}
+              </Button>
+            </div>
+          )}
+        </CardHeader>
+        <CardContent className="space-y-3">
+          {failed && (
+            <div role="alert" className="flex items-center gap-2 text-sm text-destructive">
+              {uiText(
+                items.length ? "刷新失败，当前显示上次加载的签名。" : "签名列表加载失败，请重试。"
+              )}
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                disabled={retrying}
+                onClick={onRetry}
+              >
+                {uiText("重试")}
+              </Button>
+            </div>
+          )}
+          {matches.slice((current - 1) * pageSize, current * pageSize).map(({ item, mailbox }) => {
+            return (
+              <div key={item.id} className="rounded-lg bg-muted/40 p-4">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <div className="break-all font-medium">{item.name}</div>
+                      {item.isDefault && <Badge>{uiText("默认")}</Badge>}
+                      <Badge variant="outline" className="max-w-full" title={mailbox}>
+                        <span className="truncate">{mailbox}</span>
+                      </Badge>
+                    </div>
+                    <div className="mt-2 break-words whitespace-pre-wrap text-sm text-muted-foreground [overflow-wrap:anywhere]">
+                      {item.content}
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap gap-1">
+                    {!item.isDefault && (
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        disabled={pending}
+                        onClick={() => onSetDefault(item.id)}
+                      >
+                        {uiText("设为默认")}
+                      </Button>
+                    )}
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon"
+                      className="size-8"
+                      disabled={pending}
+                      aria-label={uiText("创建签名副本 {0}", [item.name])}
+                      title={uiText("创建副本")}
+                      onClick={() => openEditor(signatureCopy(item, items))}
+                    >
+                      <Copy className="h-4 w-4" />
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="icon"
+                      className="size-8"
+                      disabled={pending}
+                      aria-label={uiText("编辑签名 {0}", [item.name])}
+                      onClick={() => openEditor(item)}
+                    >
+                      <PencilLine className="h-4 w-4" />
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="icon"
+                      aria-label={uiText("删除签名 {0}", [item.name])}
+                      className="size-8 text-destructive"
+                      disabled={pending}
+                      onClick={() =>
+                        setPendingConfirm({
+                          title: uiText("删除签名？"),
+                          description: uiMessage("签名“{0}”将被删除。", [item.name]),
+                          confirmText: "删除签名",
+                          onConfirm: async () => {
+                            try {
+                              await onDelete(item.id)
+                              setPendingConfirm(null)
+                            } catch {
+                              // 删除失败时保留确认框以便重试。
+                            }
+                          },
+                        })
+                      }
+                    >
+                      <Trash2 className="h-4 w-4" />
+                    </Button>
+                  </div>
+                </div>
+              </div>
+            )
+          })}
+          {!loading && !failed && matches.length === 0 && (
+            <EmptyState text={uiText(items.length ? "没有匹配的签名" : "暂无签名")} />
+          )}
+        </CardContent>
+      </Card>
+      <Dialog
+        open={!!editing}
+        onOpenChange={(open) => {
+          if (!open && !saving.current && !pending) setEditor(null)
+        }}
+      >
+        <DialogContent
+          closeDisabled={pending}
+          aria-describedby={undefined}
+          className="max-h-[92dvh] overflow-y-auto sm:max-w-2xl"
+        >
+          <DialogHeader>
+            <DialogTitle>{uiText(copying ? "创建签名副本" : "编辑签名")}</DialogTitle>
+          </DialogHeader>
+          {editing && (
+            <form
+              key={editing.id ?? "copy"}
+              className="space-y-4"
+              onSubmit={(event) => void save(event, editing)}
+            >
+              <div className="grid gap-4 md:grid-cols-2">
+                <Field label={uiText("签名名称")}>
+                  <Input
+                    name="name"
+                    onInput={clearValidity}
+                    disabled={pending}
+                    defaultValue={editing.name}
+                    required
+                  />
+                </Field>
+                <Field label={uiText("绑定邮箱")}>
+                  <MailboxSelect
+                    disabled={pending}
+                    value={editingMailboxId}
+                    mailboxes={mailboxes}
+                    onChange={(value) =>
+                      setEditor((current) =>
+                        current ? { ...current, mailboxId: value === "all" ? "" : value } : current
+                      )
+                    }
+                  />
+                </Field>
+              </div>
+              <Field label={uiText("签名内容")}>
+                <Textarea
+                  disabled={pending}
+                  onInput={clearValidity}
+                  name="content"
+                  required
+                  className="min-h-44"
+                  defaultValue={editing.content}
+                />
+              </Field>
+              <label className="flex items-center gap-3 text-sm font-medium">
+                <Checkbox
+                  disabled={pending}
+                  checked={editingIsDefault}
+                  onCheckedChange={(value) =>
+                    setEditor((current) =>
+                      current ? { ...current, isDefault: value === true } : current
+                    )
+                  }
+                />
+                <span>{uiText("设为当前范围默认签名")}</span>
+              </label>
+              {conflict && (
+                <p role="alert" className="text-sm text-destructive">
+                  {uiText("签名已被修改或删除。请先复制要保留的内容，再关闭弹窗核对最新签名。")}
+                </p>
+              )}
+              <DialogFooter className="gap-2 [&>button]:w-full sm:[&>button]:w-auto">
+                <Button
+                  type="button"
+                  variant="outline"
+                  disabled={pending}
+                  onClick={() => setEditor(null)}
+                >
+                  {uiText("取消")}
+                </Button>
+                <Button disabled={pending || conflict}>
+                  {pending ? uiText("保存中...") : uiText(copying ? "创建副本" : "保存修改")}
+                </Button>
+              </DialogFooter>
+            </form>
+          )}
+        </DialogContent>
+      </Dialog>
+      <ConfirmDialog
+        open={!!pendingConfirm}
+        title={pendingConfirm?.title || ""}
+        description={pendingConfirm?.description}
+        confirmText={pendingConfirm?.confirmText || uiText("删除")}
+        destructive
+        pending={pending}
+        onOpenChange={(open) => {
+          if (!open) setPendingConfirm(null)
+        }}
+        onConfirm={() => pendingConfirm?.onConfirm()}
+      />
+    </div>
+  )
+}

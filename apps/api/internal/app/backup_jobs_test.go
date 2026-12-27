@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"database/sql"
+	"database/sql/driver"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -83,6 +85,60 @@ func assertBackupUploadDatabaseContract(t *testing.T, a *App) {
 
 func TestBackupUploadSQLiteDatabaseContract(t *testing.T) {
 	assertBackupUploadDatabaseContract(t, newTestApp(t))
+}
+
+func TestBackupClaimRecoversStalePendingReferences(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	ctx := t.Context()
+	entry, records, _ := backupJobFixture(t, a)
+	queue := func(request string) backupJob {
+		t.Helper()
+		job, err := a.enqueueBackupUpload(ctx, "actor", request, entry.ID, []string{records[0].Config.ID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return job
+	}
+	head := queue("synthetic-queue-missing")
+	terminal := queue("synthetic-queue-terminal")
+	next := queue("synthetic-queue-next")
+	_, before, err := a.backupRegistry(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := backupJobPrefix + head.ID
+	if _, err := a.db.Exec("UPDATE system_settings SET value='unreadable' WHERE key=?", key); err != nil {
+		t.Fatal(err)
+	}
+	if lease, err := a.claimBackupUpload(ctx); lease != nil || !errors.Is(err, errBackupKey) {
+		t.Fatal("unreadable job must not be discarded", lease, err)
+	}
+	if _, after, err := a.backupRegistry(ctx); err != nil || before != after {
+		t.Fatal("registry changed on decryption failure", err)
+	}
+	if _, err := a.db.Exec("DELETE FROM system_settings WHERE key=?", key); err != nil {
+		t.Fatal(err)
+	}
+	job, raw, err := a.backupReadJob(ctx, terminal.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	job.Status, job.Phase = "interrupted", "completed"
+	if err := a.backupCAS(ctx, a.db, backupJobPrefix+job.ID, raw, job); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if lease, err := a.claimBackupUpload(ctx); err != nil || lease != nil {
+			t.Fatal("stale reference blocked queue or replayed work", lease, err)
+		}
+	}
+	if lease, err := a.claimBackupUpload(ctx); err != nil || lease == nil || lease.ID != next.ID {
+		t.Fatal("next job not claimed", lease, err)
+	}
+	if stored, _, err := a.backupReadJob(ctx, terminal.ID); err != nil || stored.Status != "interrupted" {
+		t.Fatal("terminal job changed", err)
+	}
 }
 
 func TestBackupUploadCancelAfterCompletionIsIdempotent(t *testing.T) {
@@ -533,5 +589,406 @@ func TestBackupUploadHTTPQueueHistoryAndLimits(t *testing.T) {
 	}
 	if _, err := a.enqueueBackupUpload(t.Context(), "synthetic-actor", "synthetic-limit-over", entry.ID, []string{records[0].Config.ID}); !errors.Is(err, errBackupQueue) {
 		t.Fatal("queue limit not enforced")
+	}
+}
+
+func TestBackupHistoryUnavailableWithWrongKey(t *testing.T) {
+	a := newTestApp(t)
+	entry, records, _ := backupJobFixture(t, a)
+	job, err := a.enqueueBackupUpload(t.Context(), "history-admin", "synthetic-history-key", entry.ID, []string{records[0].Config.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := backupLoggedInAdmin(t, a)
+	for _, key := range []string{"", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="} {
+		a.config().BackupSecretKey = key
+		if code := client.do("GET", "/api/admin/backups/jobs", nil, nil); code != http.StatusServiceUnavailable {
+			t.Errorf("unreadable history returned %d, want 503", code)
+		}
+	}
+	a.config().BackupSecretKey = backupTestKey
+	var page struct{ Items []backupJobView }
+	if code := client.do("GET", "/api/admin/backups/jobs", nil, &page); code != http.StatusOK || len(page.Items) != 1 || page.Items[0].ID != job.ID {
+		t.Fatalf("restored key: status=%d items=%d", code, len(page.Items))
+	}
+}
+
+func TestBackupHistoryCombinedFilters(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	entry, records, _ := backupJobFixture(t, a)
+	client := backupLoggedInAdmin(t, a)
+	stamp := a.now().UTC()
+	dest := records[0].Config.ID
+	source := "bkj_" + strings.Repeat("a", 32)
+	for i := range 15 {
+		job := backupJob{Version: 1, ID: fmt.Sprintf("bkj_%032x", i), Artifact: entry, CreatedAt: stamp, Status: "failed", Targets: []backupTarget{{ID: dest}}}
+		switch i {
+		case 14:
+			job.Kind = "restore"
+			job.Phase = "completed"
+			job.Restore = &backupRestoreState{SourceJobID: source, DestinationID: dest}
+		case 13:
+			job.Targets[0].ID = records[1].Config.ID
+		case 12:
+			job.Status = "cancelled"
+		case 11:
+			job.Transfers = map[string]backupTransferProgress{dest: {}}
+		}
+		if err := a.backupCAS(t.Context(), a.db, backupJobPrefix+job.ID, "", job); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const path = "/api/admin/backups/jobs?"
+	get := func(query string, want ...int) string {
+		t.Helper()
+		var page struct {
+			Items      []backupJobView
+			NextCursor string
+		}
+		if code := client.do("GET", path+query, nil, &page); code != 200 || len(page.Items) != len(want) {
+			t.Fatalf("%s: status=%d count=%d want=%d", query, code, len(page.Items), len(want))
+		}
+		for i, n := range want {
+			if page.Items[i].ID != fmt.Sprintf("bkj_%032x", n) {
+				t.Fatalf("%s item %d got %s want %d", query, i, page.Items[i].ID, n)
+			}
+		}
+		return page.NextCursor
+	}
+	q := "kind=upload&status=failed&canResume=false&destinationId=" + dest
+	cursor := get(q, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1)
+	if cursor == "" || get(q+"&cursor="+cursor, 0) != "" {
+		t.Fatal("invalid filtered cursor")
+	}
+	get("canResume=true", 11)
+	get("sourceJobId="+source, 14)
+	get("kind=discover")
+	for _, bad := range []string{"kind=invalid", "status=unknown", "canResume=yes", "sourceJobId=bad", "destinationId=a/b"} {
+		if code := client.do("GET", path+bad, nil, nil); code != 400 {
+			t.Fatalf("%s status=%d", bad, code)
+		}
+	}
+}
+
+func TestBackupListingsReportSkippedRecords(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	entry, records, _ := backupJobFixture(t, a)
+	client := backupLoggedInAdmin(t, a)
+	ctx := t.Context()
+	job, err := a.enqueueBackupUpload(ctx, "admin", "synthetic-skipped-job", entry.ID, []string{records[0].Config.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	badDescriptor := "bac_" + strings.Repeat("f", 32) + ".json"
+	if err := os.WriteFile(filepath.Join(a.config().BackupArtifactDir, badDescriptor), []byte("bad"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// A valid ciphertext under the wrong job ID must also count as skipped.
+	if err := a.backupCAS(ctx, a.db, backupJobPrefix+"bkj_"+strings.Repeat("e", 32), "", job); err != nil {
+		t.Fatal(err)
+	}
+	column := keyColumnSQL(a.config().DBDriver)
+	if _, err := a.db.Exec("INSERT INTO system_settings("+column+",value,updated_at) VALUES(?,?,?)", backupJobPrefix+"bkj_"+strings.Repeat("f", 32), "bad", a.now().UTC().Format(backupSQLTime)); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		path           string
+		count, skipped int
+		id             string
+	}{{"artifacts", 1, 1, entry.ID}, {"jobs", 1, 2, job.ID}, {"jobs?kind=restore", 0, 2, ""}} {
+		var out struct {
+			Items        []struct{ ID string }
+			SkippedCount int
+		}
+		if code := client.do("GET", "/api/admin/backups/"+tc.path, nil, &out); code != 200 || len(out.Items) != tc.count || out.SkippedCount != tc.skipped || tc.count > 0 && out.Items[0].ID != tc.id {
+			t.Fatalf("%s status=%d response=%+v", tc.path, code, out)
+		}
+	}
+}
+
+func TestBackupHistoryArchiveFiltersAndCounts(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	entry, _, _ := backupJobFixture(t, a)
+	client := backupLoggedInAdmin(t, a)
+	day := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
+	for i := -1; i <= 12; i++ {
+		job := backupJob{Version: 1, ID: fmt.Sprintf("bkj_%032x", i+1), Artifact: entry, CreatedAt: day.Add(time.Duration(i) * time.Nanosecond), Status: "succeeded"}
+		if i == 10 {
+			job.CreatedAt = day.Add(24*time.Hour - time.Nanosecond)
+		}
+		if i == 11 {
+			job.CreatedAt = day.Add(24 * time.Hour)
+		}
+		if i == 12 {
+			job.Artifact.ID = "bac_" + strings.Repeat("f", 32)
+			job.Artifact.SHA256 = strings.Repeat("d", 64)
+		}
+		if err := a.backupCAS(t.Context(), a.db, backupJobPrefix+job.ID, "", job); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const path = "/api/admin/backups/jobs?"
+	get := func(query string, count, total int) string {
+		t.Helper()
+		var page struct {
+			Items      []backupJobView
+			NextCursor string
+			Total      int
+		}
+		if status := client.do("GET", path+query, nil, &page); status != 200 || len(page.Items) != count || page.Total != total {
+			t.Fatalf("%s status=%d count=%d total=%d", query, status, len(page.Items), page.Total)
+		}
+		return page.NextCursor
+	}
+	q := "from=2026-01-02&to=2026-01-02&sha256=" + strings.ToUpper(entry.SHA256)
+	cursor := get(q, 10, 11)
+	if cursor == "" || get(q+"&cursor="+cursor, 1, 11) != "" {
+		t.Fatal("pagination")
+	}
+	get("artifactId="+entry.ID, 10, 13)
+	get("artifactId="+entry.ID+"&sha256="+strings.Repeat("d", 64), 0, 0)
+	get("from=2026-01-02T01:00:00%2B01:00&to=2026-01-02T00:00:00.000000001Z", 2, 2)
+	for _, q := range []string{"sha256=bad", "artifactId=bad", "from=2026-02-29", "from=2026-01-03&to=2026-01-02", "from=yesterday", "to=bad", "sha256=&sha256=", "from=%ff"} {
+		if status := client.do("GET", path+q, nil, nil); status != 400 {
+			t.Fatalf("%s status=%d", q, status)
+		}
+	}
+}
+
+// Fail only the job lookup. Registry reads and writes still reach SQLite,
+// so an erroneous release of the lease would actually commit.
+type backupReadFaultConnector struct {
+	adminCountingConnector
+	key   string
+	fault error
+}
+
+func (c backupReadFaultConnector) Connect(ctx context.Context) (driver.Conn, error) {
+	conn, err := c.adminCountingConnector.Connect(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &backupReadFaultConn{conn, c.key, c.fault}, nil
+}
+
+type backupReadFaultConn struct {
+	driver.Conn
+	key   string
+	fault error
+}
+
+func (c *backupReadFaultConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	if len(args) == 1 && args[0].Value == c.key {
+		return nil, c.fault
+	}
+	return c.Conn.(driver.QueryerContext).QueryContext(ctx, query, args)
+}
+
+func TestBackupExpiredLeaseRetriesJobReadFailure(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	ctx := t.Context()
+	entry, records, _ := backupJobFixture(t, a)
+	job, err := a.enqueueBackupUpload(ctx, "actor", "synthetic-queue-read-failure", entry.ID, []string{records[0].Config.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease, err := a.claimBackupUpload(ctx)
+	if err != nil || lease == nil {
+		t.Fatal("claim", err)
+	}
+	a.setNow(func() time.Time { return lease.Until.Add(time.Second) })
+	_, before, err := a.backupRegistry(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fault := errors.New("temporary storage failure")
+	instance := cloneTestApp(a)
+	instance.db = sql.OpenDB(backupReadFaultConnector{adminCountingConnector{a.db.Driver(), sqliteDSN(a.config().DBPath), &adminSQLCounts{}}, backupJobPrefix + job.ID, fault})
+	defer instance.db.Close()
+	instance.setNow(func() time.Time { return lease.Until.Add(time.Second) })
+	next, claimErr := instance.claimBackupUpload(ctx)
+	registry, after, err := a.backupRegistry(ctx)
+	if err != nil || next != nil || !errors.Is(claimErr, fault) || registry.Active == nil || before != after {
+		t.Fatalf("claim error=%v registry changed=%t read error=%v", claimErr, before != after, err)
+	}
+	if next, err := a.claimBackupUpload(ctx); err != nil || next != nil {
+		t.Fatal("retry replayed stale job", err)
+	}
+	stored, _, err := a.backupReadJob(ctx, job.ID)
+	if err != nil || stored.Status != "interrupted" || stored.WorkerToken != "" || stored.ErrorCode != "lease_expired" {
+		t.Fatal("running job orphaned", stored.Status, err)
+	}
+	registry, _, err = a.backupRegistry(ctx)
+	if err != nil || registry.Active != nil {
+		t.Fatal("lease not released", err)
+	}
+}
+
+func TestBackupExpiredLeaseReleasesUnrecoverableJob(t *testing.T) {
+	for _, mode := range []string{"missing", "corrupt"} {
+		t.Run(mode, func(t *testing.T) {
+			a := newTestApp(t)
+			stopTestWorkers(a)
+			ctx := t.Context()
+			entry, records, _ := backupJobFixture(t, a)
+			queue := func(request string) backupJob {
+				t.Helper()
+				job, err := a.enqueueBackupUpload(ctx, "actor", request, entry.ID, []string{records[0].Config.ID})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return job
+			}
+			first := queue("expired-unreadable-head")
+			next := queue("expired-readable-next")
+			lease, err := a.claimBackupUpload(ctx)
+			if err != nil || lease == nil || lease.ID != first.ID {
+				t.Fatal("claim", err)
+			}
+			a.setNow(func() time.Time { return lease.Until })
+			query := "DELETE FROM system_settings WHERE key=?"
+			if mode == "corrupt" {
+				query = "UPDATE system_settings SET value='corrupt' WHERE key=?"
+			}
+			if _, err := a.db.Exec(query, backupJobPrefix+first.ID); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := a.claimBackupUpload(ctx); err != nil || got != nil {
+				t.Fatal("recovery", err)
+			}
+			if got, err := a.claimBackupUpload(ctx); err != nil || got == nil || got.ID != next.ID {
+				t.Fatal("next job blocked", err)
+			}
+			if mode == "corrupt" {
+				if _, _, err := a.backupReadJob(ctx, first.ID); !errors.Is(err, errBackupKey) {
+					t.Fatal("corrupt row was discarded", err)
+				}
+			}
+		})
+	}
+}
+
+func TestBackupWorkerChecksClaimBeforeDispatch(t *testing.T) {
+	for _, scenario := range []string{"cancelled", "expired", "recovered"} {
+		t.Run(scenario, func(t *testing.T) {
+			a := newTestApp(t)
+			stopTestWorkers(a)
+			ctx := t.Context()
+			entry, records, _ := backupJobFixture(t, a)
+			job, err := a.enqueueBackupUpload(ctx, "actor", "delayed-worker-request", entry.ID, []string{records[1].Config.ID})
+			if err != nil {
+				t.Fatal(err)
+			}
+			lease, err := a.claimBackupUpload(ctx)
+			if err != nil || lease == nil {
+				t.Fatal("claim", err)
+			}
+			want := "cancelled"
+			if scenario == "cancelled" {
+				if err := a.cancelBackupUpload(ctx, job.ID); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				a.setNow(func() time.Time { return lease.Until })
+				want = "running"
+				if scenario == "recovered" {
+					if next, err := a.claimBackupUpload(ctx); err != nil || next != nil {
+						t.Fatal("recover", err)
+					}
+					want = "interrupted"
+				}
+			}
+			a.backupUploadFile = func(context.Context, *os.File, string, storage.Config, storage.Options, func(string) (storage.Credentials, error)) (storage.Report, error) {
+				t.Error("delayed worker started a remote transfer")
+				return storage.Report{}, storage.ErrPartialFailure
+			}
+			a.runBackupUpload(ctx, *lease)
+			stored, _, err := a.backupReadJob(ctx, job.ID)
+			if err != nil || stored.Status != want || len(stored.Results) != 0 {
+				t.Fatal("unexpected job result", stored.Status, err)
+			}
+			registry, _, err := a.backupRegistry(ctx)
+			if err != nil || (registry.Active != nil) != (scenario == "expired") {
+				t.Fatal("unexpected active lease", err)
+			}
+		})
+	}
+}
+
+func TestBackupCancelRetryPinsAttempt(t *testing.T) {
+	for _, scenario := range []string{"claimed", "resumed", "recreated"} {
+		t.Run(scenario, func(t *testing.T) {
+			a := newTestApp(t)
+			stopTestWorkers(a)
+			ctx := t.Context()
+			entry, records, _ := backupJobFixture(t, a)
+			const request = "cancel-across-attempts"
+			enqueue := func(dest string) backupJob {
+				t.Helper()
+				job, err := a.enqueueBackupUpload(ctx, "actor", request, entry.ID, []string{dest})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return job
+			}
+			id := records[0].Config.ID
+			original := enqueue(id)
+			other := interleaveBeforeTransaction(t, a, func() {
+				lease, err := a.claimBackupUpload(ctx)
+				if err != nil || lease == nil || lease.ID != original.ID {
+					t.Fatal("claim", err)
+				}
+				if scenario == "claimed" {
+					return
+				}
+				if scenario == "resumed" {
+					store := backupTransferStore{app: a, lease: *lease}
+					if err := store.Save(ctx, id, storage.Checkpoint{Version: 1, Type: "s3", SHA256: entry.SHA256, Bytes: entry.Bytes, Name: "blue-mail-0123456789abcdef0123456789abcdef.age", Phase: "uploading", UploadID: "synthetic", Offset: 1}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := a.finishBackupUpload(ctx, *lease, nil, "upload_failed"); err != nil {
+					t.Fatal(err)
+				}
+				if scenario == "resumed" {
+					_, raw, err := a.loadBackupDestinationState(ctx)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if _, err := a.resumeBackupUpload(ctx, original.ID, "actor", backupRevision(raw)); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					if err := a.deleteBackupUpload(ctx, original.ID); err != nil {
+						t.Fatal(err)
+					}
+					if replacement := enqueue(records[1].Config.ID); replacement.ID != original.ID {
+						t.Fatal("different job ID")
+					}
+				}
+			})
+			cancelErr := other.cancelBackupUpload(ctx, original.ID)
+			current, _, err := a.backupReadJob(ctx, original.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			registry, _, err := a.backupRegistry(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if scenario == "claimed" {
+				if cancelErr != nil || current.Status != "running" || !current.CancelRequested || registry.Active == nil || registry.Active.ID != original.ID {
+					t.Fatal("cancel lost after claim", cancelErr, current.Status)
+				}
+				return
+			}
+			if !errors.Is(cancelErr, errBackupConflict) || current.CancelRequested || current.Status != "queued" || len(registry.Pending) != 1 || registry.Pending[0] != original.ID {
+				t.Fatalf("stale cancel err=%v status=%s pending=%v", cancelErr, current.Status, registry.Pending)
+			}
+		})
 	}
 }

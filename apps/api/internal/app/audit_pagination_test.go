@@ -13,6 +13,37 @@ type sendAuditPage struct {
 	NextCursor string           `json:"nextCursor"`
 }
 
+func TestAdminSendAuditInclusiveTimeFilters(t *testing.T) {
+	a, client, mailbox := newAdminPaginationTest(t)
+	start := time.Date(2026, 4, 5, 0, 0, 0, 0, time.UTC)
+	insert := func(delta time.Duration) string {
+		return insertAuditPaginationEvents(t, a, mailbox.ID, sendAuditQueued, start.Add(delta), 1)[0]
+	}
+	insert(-time.Nanosecond)
+	midnight := insert(0)
+	first := insert(100 * time.Millisecond)
+	second := insert(120 * time.Millisecond)
+	lastSecond := insert(24*time.Hour - time.Second)
+	last := insert(24*time.Hour - time.Nanosecond)
+	insert(24 * time.Hour)
+	for _, tc := range []struct {
+		from, to string
+		want     []string
+	}{
+		{"2026-04-05", "2026-04-05", []string{midnight, first, second, lastSecond, last}},
+		{"2026-04-05T00:00:00Z", "2026-04-05T00:00:00Z", []string{midnight}},
+		{"2026-04-05T08:00:00.100+08:00", "2026-04-05T00:00:00.12Z", []string{first, second}},
+		{"2026-04-05T00:00:00.100000001Z", "2026-04-05T00:00:00.121Z", []string{second}},
+	} {
+		t.Run(tc.from, func(t *testing.T) {
+			page := getSendAuditPage(t, client, "/api/admin/send-audit?from="+url.QueryEscape(tc.from)+"&to="+url.QueryEscape(tc.to))
+			sort.Strings(tc.want)
+			sort.Slice(page.Items, func(i, j int) bool { return page.Items[i].ID < page.Items[j].ID })
+			assertSendAuditIDs(t, page.Items, tc.want)
+		})
+	}
+}
+
 func TestAdminSendAuditUsesStableCursorPagination(t *testing.T) {
 	t.Run("global list ignores inserts before the cursor", func(t *testing.T) {
 		a, client, mailbox := newAdminPaginationTest(t)

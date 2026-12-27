@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"runtime"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -36,10 +37,17 @@ func SourceRelative(root, name, scope string) (string, error) {
 	if strings.Contains(root, "\\") {
 		separator = "\\"
 	}
-	if !strings.HasPrefix(name, root+separator) {
+	if root == "" {
 		return "", ErrUnsafeRestore
 	}
-	rel := strings.TrimPrefix(name, root+separator)
+	rootPrefix := root
+	if !strings.HasSuffix(rootPrefix, separator) {
+		rootPrefix += separator
+	}
+	if !strings.HasPrefix(name, rootPrefix) {
+		return "", ErrUnsafeRestore
+	}
+	rel := strings.TrimPrefix(name, rootPrefix)
 	if separator == "\\" {
 		rel = strings.ReplaceAll(rel, "\\", "/")
 	}
@@ -107,12 +115,42 @@ func PauseRestoreWork(ctx context.Context, tx *sql.Tx, table string, active, ter
 	if err != nil {
 		return nil, ErrUnsafeRestore
 	}
+	if len(counts) == 0 {
+		return counts, nil
+	}
+	// Keep the original per-state totals in the plan, but update the validated
+	// active states together. All queues have at most four active states.
+	args := make([]any, 1, len(counts)+1)
+	args[0] = paused
 	for state := range counts {
-		if _, err := tx.ExecContext(ctx, "UPDATE "+table+" SET status=? WHERE status=?", paused, state); err != nil {
-			return nil, ErrUnsafeRestore
-		}
+		args = append(args, state)
+	}
+	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(counts)), ",")
+	if _, err := tx.ExecContext(ctx, "UPDATE "+table+" SET status=? WHERE status IN ("+placeholders+")", args...); err != nil {
+		return nil, ErrUnsafeRestore
 	}
 	return counts, nil
+}
+
+type restorePathChange struct{ id, target string }
+
+// Apply only validated mappings, using bounded CASE expressions supported by
+// all three engines. Both the IDs and paths are always bound as parameters.
+func rewriteRestorePaths(ctx context.Context, tx *sql.Tx, table, column string, changes []restorePathChange) error {
+	for batch := range slices.Chunk(changes, 64) {
+		args := make([]any, 0, 3*len(batch))
+		for _, change := range batch {
+			args = append(args, change.id, change.target)
+		}
+		for _, change := range batch {
+			args = append(args, change.id)
+		}
+		query := "UPDATE " + table + " SET " + column + "=CASE id" + strings.Repeat(" WHEN ? THEN ?", len(batch)) + " ELSE " + column + " END WHERE id IN (" + strings.TrimSuffix(strings.Repeat("?,", len(batch)), ",") + ")"
+		if _, err := tx.ExecContext(ctx, query, args...); err != nil {
+			return ErrUnsafeRestore
+		}
+	}
+	return nil
 }
 
 // MapRestoreReferences validates report references against the database and
@@ -137,8 +175,8 @@ func MapRestoreReferences(ctx context.Context, tx *sql.Tx, files []ReferenceFile
 			unindexed++
 		}
 	}
-	type mapping struct{ id, target string }
-	changes := []mapping{}
+	var changes []restorePathChange
+	attachmentCount := 0
 	rows, err := tx.QueryContext(ctx, "SELECT id,message_id,storage_path,size_bytes FROM attachments")
 	if err != nil {
 		return 0, ErrUnsafeRestore
@@ -146,7 +184,7 @@ func MapRestoreReferences(ctx context.Context, tx *sql.Tx, files []ReferenceFile
 	for rows.Next() {
 		var id, message, old string
 		var size int64
-		if rows.Scan(&id, &message, &old, &size) != nil || len(changes) >= limit {
+		if rows.Scan(&id, &message, &old, &size) != nil || attachmentCount >= limit {
 			rows.Close()
 			return 0, ErrUnsafeRestore
 		}
@@ -161,7 +199,10 @@ func MapRestoreReferences(ctx context.Context, tx *sql.Tx, files []ReferenceFile
 			rows.Close()
 			return 0, ErrUnsafeRestore
 		}
-		changes = append(changes, mapping{id, target})
+		if old != target {
+			changes = append(changes, restorePathChange{id, target})
+		}
+		attachmentCount++
 		delete(attachments, id)
 	}
 	err = rows.Err()
@@ -169,13 +210,13 @@ func MapRestoreReferences(ctx context.Context, tx *sql.Tx, files []ReferenceFile
 	if err != nil || len(attachments) != 0 {
 		return 0, ErrUnsafeRestore
 	}
-	for _, change := range changes {
-		if _, err := tx.ExecContext(ctx, "UPDATE attachments SET storage_path=? WHERE id=?", change.target, change.id); err != nil {
-			return 0, ErrUnsafeRestore
-		}
+	if err := rewriteRestorePaths(ctx, tx, "attachments", "storage_path", changes); err != nil {
+		return 0, err
 	}
 	changes = nil
-	rows, err = tx.QueryContext(ctx, `SELECT m.id,m.raw_path,CASE WHEN EXISTS(SELECT 1 FROM external_imap_messages e WHERE e.local_message_id=m.id) OR EXISTS(SELECT 1 FROM external_imap_folder_states f WHERE f.local_folder_id=m.folder_id) THEN 1 ELSE 0 END FROM messages m`)
+	rows, err = tx.QueryContext(ctx, `SELECT m.id,m.raw_path,CASE WHEN m.raw_path<>'' THEN 0
+  WHEN EXISTS(SELECT 1 FROM external_imap_messages e WHERE e.local_message_id=m.id)
+    OR m.folder_id IN (SELECT local_folder_id FROM external_imap_folder_states) THEN 1 ELSE 0 END FROM messages m`)
 	if err != nil {
 		return 0, ErrUnsafeRestore
 	}
@@ -208,7 +249,9 @@ func MapRestoreReferences(ctx context.Context, tx *sql.Tx, files []ReferenceFile
 			rows.Close()
 			return 0, ErrUnsafeRestore
 		}
-		changes = append(changes, mapping{id, target})
+		if old != target {
+			changes = append(changes, restorePathChange{id, target})
+		}
 		delete(messages, id)
 	}
 	err = rows.Err()
@@ -216,10 +259,8 @@ func MapRestoreReferences(ctx context.Context, tx *sql.Tx, files []ReferenceFile
 	if err != nil || len(messages) != 0 {
 		return 0, ErrUnsafeRestore
 	}
-	for _, change := range changes {
-		if _, err := tx.ExecContext(ctx, "UPDATE messages SET raw_path=? WHERE id=?", change.target, change.id); err != nil {
-			return 0, ErrUnsafeRestore
-		}
+	if err := rewriteRestorePaths(ctx, tx, "messages", "raw_path", changes); err != nil {
+		return 0, err
 	}
 	return unindexed, nil
 }

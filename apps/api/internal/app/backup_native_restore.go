@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -77,27 +78,143 @@ func readNativeForeignKeys(ctx context.Context, db backupSnapshotQuery, driver s
 	return keys, nil
 }
 
-func validateNativeForeignKeys(ctx context.Context, db backupSnapshotQuery, driver string, keys []nativeForeignKey) error {
-	for _, key := range keys {
-		table, _ := nativeIdentifier(driver, key.Table)
-		parent, _ := nativeIdentifier(driver, key.Parent)
-		nonnull, equalities := []string{}, []string{}
-		for i, column := range key.Columns {
-			child, _ := nativeIdentifier(driver, column)
-			ref, _ := nativeIdentifier(driver, key.ParentColumns[i])
-			nonnull = append(nonnull, "c."+child+" IS NOT NULL")
-			equalities = append(equalities, "p."+ref+"=c."+child)
-		}
-		query := "SELECT COUNT(*) FROM " + table + " c WHERE " + strings.Join(nonnull, " AND ") + " AND NOT EXISTS (SELECT 1 FROM " + parent + " p WHERE " + strings.Join(equalities, " AND ") + ")"
-		var invalid int64
-		if err := db.QueryRowContext(ctx, query).Scan(&invalid); err != nil {
+// Each predicate identifies a condition that prohibits restoring this
+// database. Bound the statement size even for schemas with many composite
+// keys, and let the database stop at the first offending row.
+func checkNativeRestorePredicates(ctx context.Context, db backupSnapshotQuery, predicates []string, violation error) error {
+	for batch := range slices.Chunk(predicates, 16) {
+		var found bool
+		if err := db.QueryRowContext(ctx, "SELECT "+strings.Join(batch, " OR ")).Scan(&found); err != nil {
 			return nativeTargetDatabaseError(ctx, err)
 		}
-		if invalid != 0 {
-			return errNativeDatabaseBackup
+		if found {
+			return violation
 		}
 	}
 	return nil
+}
+
+func validateNativeForeignKeys(ctx context.Context, db backupSnapshotQuery, driver string, keys []nativeForeignKey) error {
+	checks := make([]string, 0, len(keys))
+	for _, key := range keys {
+		table, tableErr := nativeIdentifier(driver, key.Table)
+		parent, parentErr := nativeIdentifier(driver, key.Parent)
+		if tableErr != nil || parentErr != nil || len(key.Columns) == 0 || len(key.Columns) != len(key.ParentColumns) {
+			return errNativeDatabaseBackup
+		}
+		nonnull, equalities := make([]string, len(key.Columns)), make([]string, len(key.Columns))
+		for i, column := range key.Columns {
+			child, childErr := nativeIdentifier(driver, column)
+			ref, refErr := nativeIdentifier(driver, key.ParentColumns[i])
+			if childErr != nil || refErr != nil {
+				return errNativeDatabaseBackup
+			}
+			nonnull[i] = "c." + child + " IS NOT NULL"
+			equalities[i] = "p." + ref + "=c." + child
+		}
+		checks = append(checks, "EXISTS(SELECT 1 FROM "+table+" c WHERE "+strings.Join(nonnull, " AND ")+" AND NOT EXISTS (SELECT 1 FROM "+parent+" p WHERE "+strings.Join(equalities, " AND ")+"))")
+	}
+	return checkNativeRestorePredicates(ctx, db, checks, errNativeDatabaseBackup)
+}
+
+func checkNativeTargetEmpty(ctx context.Context, db backupSnapshotQuery, driver string, tables []nativedb.Table) error {
+	checks := make([]string, 0, len(tables))
+	for _, table := range tables {
+		if table.Name == "schema_migrations" {
+			continue
+		}
+		name, err := nativeIdentifier(driver, table.Name)
+		if err != nil {
+			return errNativeTargetDatabase
+		}
+		checks = append(checks, "EXISTS(SELECT 1 FROM "+name+")")
+	}
+	return checkNativeRestorePredicates(ctx, db, checks, errNativeTargetDatabase)
+}
+
+// Bound both statement parameters (at most 100 x 256 base columns) and
+// buffered data. A larger individual row retains the archive's own limits.
+const nativeInsertRows = 100
+const nativeInsertBytes = 256 << 10
+
+// insertNativeSnapshot runs inside the restore transaction, after checking
+// the archive header against the trusted target schema. Keep only one batch
+// even if the input interleaves tables. Never use SQL from the archive.
+func insertNativeSnapshot(ctx context.Context, tx *sql.Tx, input io.Reader, header nativedb.Header, limits nativedb.Limits) (int64, error) {
+	type insert struct{ prefix, tuple string }
+	inserts := make(map[string]insert, len(header.Tables))
+	for _, table := range header.Tables {
+		name, err := nativeIdentifier(header.Driver, table.Name)
+		if err != nil {
+			return 0, err
+		}
+		var columns []string
+		for _, column := range table.Columns {
+			if column.Generated {
+				continue
+			}
+			quoted, err := nativeIdentifier(header.Driver, column.Name)
+			if err != nil {
+				return 0, err
+			}
+			columns = append(columns, quoted)
+		}
+		inserts[table.Name] = insert{
+			prefix: "INSERT INTO " + name + "(" + strings.Join(columns, ",") + ") VALUES ",
+			tuple:  "(" + strings.TrimSuffix(strings.Repeat("?,", len(columns)), ",") + ")",
+		}
+	}
+	var current string
+	var args []any
+	var count, size int
+	flush := func() error {
+		if count == 0 {
+			return nil
+		}
+		stmt := inserts[current]
+		query := stmt.prefix + strings.TrimSuffix(strings.Repeat(stmt.tuple+",", count), ",")
+		if _, err := tx.ExecContext(ctx, query, args...); err != nil {
+			return nativeTargetDatabaseError(ctx, err)
+		}
+		clear(args)
+		args = args[:0]
+		count, size = 0, 0
+		return nil
+	}
+	_, rows, err := nativedb.Read(ctx, input, limits, func(other nativedb.Header) error {
+		if jsonEncode(other) != jsonEncode(header) {
+			return errNativeDatabaseBackup
+		}
+		return nil
+	}, func(table string, cells []nativedb.Cell) error {
+		rowBytes := 0
+		for _, cell := range cells {
+			rowBytes += len(cell.Data)
+		}
+		if table != current || size+rowBytes > nativeInsertBytes {
+			if err := flush(); err != nil {
+				return err
+			}
+		}
+		current = table
+		for _, cell := range cells {
+			value, err := cell.Value(limits.MaxCellBytes)
+			if err != nil {
+				return errNativeDatabaseBackup
+			}
+			args = append(args, value)
+		}
+		count++
+		size += rowBytes
+		if count == nativeInsertRows || size >= nativeInsertBytes {
+			return flush()
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	return rows, flush()
 }
 
 // restoreNativeDatabaseRows imports only into an explicitly selected EMPTY
@@ -191,18 +308,8 @@ func restoreNativeDatabaseRows(ctx context.Context, cfg Config, input string, ma
 		return empty, 0, nativeTargetDatabaseError(ctx, err)
 	}
 	defer tx.Rollback()
-	for _, table := range header.Tables {
-		if table.Name == "schema_migrations" {
-			continue
-		}
-		name, _ := nativeIdentifier(cfg.DBDriver, table.Name)
-		var count int64
-		if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+name).Scan(&count); err != nil {
-			return empty, 0, nativeTargetDatabaseError(ctx, err)
-		}
-		if count != 0 {
-			return empty, 0, errNativeTargetDatabase
-		}
+	if err := checkNativeTargetEmpty(ctx, tx, cfg.DBDriver, header.Tables); err != nil {
+		return empty, 0, err
 	}
 	if _, err := tx.ExecContext(ctx, "DELETE FROM schema_migrations"); err != nil {
 		return empty, 0, nativeTargetDatabaseError(ctx, err)
@@ -216,48 +323,8 @@ func restoreNativeDatabaseRows(ctx context.Context, cfg Config, input string, ma
 			}
 		}
 	}
-	statements := map[string]*sql.Stmt{}
-	defer func() {
-		for _, statement := range statements {
-			statement.Close()
-		}
-	}()
-	for _, table := range header.Tables {
-		name, _ := nativeIdentifier(cfg.DBDriver, table.Name)
-		columns, placeholders := []string{}, []string{}
-		for _, column := range table.Columns {
-			if !column.Generated {
-				columnName, _ := nativeIdentifier(cfg.DBDriver, column.Name)
-				columns = append(columns, columnName)
-				placeholders = append(placeholders, "?")
-			}
-		}
-		statement, err := tx.PrepareContext(ctx, "INSERT INTO "+name+"("+strings.Join(columns, ",")+") VALUES("+strings.Join(placeholders, ",")+")")
-		if err != nil {
-			return empty, 0, nativeTargetDatabaseError(ctx, err)
-		}
-		statements[table.Name] = statement
-	}
 	secondDigest := sha256.New()
-	_, rows, err := nativedb.Read(ctx, io.TeeReader(file, secondDigest), limits, func(other nativedb.Header) error {
-		if jsonEncode(other) != jsonEncode(header) {
-			return errNativeDatabaseBackup
-		}
-		return nil
-	}, func(table string, cells []nativedb.Cell) error {
-		values := make([]any, len(cells))
-		for i, cell := range cells {
-			value, err := cell.Value(limits.MaxCellBytes)
-			if err != nil {
-				return errNativeDatabaseBackup
-			}
-			values[i] = value
-		}
-		if _, err := statements[table].ExecContext(ctx, values...); err != nil {
-			return nativeTargetDatabaseError(ctx, err)
-		}
-		return nil
-	})
+	rows, err := insertNativeSnapshot(ctx, tx, io.TeeReader(file, secondDigest), header, limits)
 	if err != nil {
 		return empty, 0, nativeImportFailure(ctx, err, errNativeDatabaseBackup)
 	}
@@ -267,14 +334,10 @@ func restoreNativeDatabaseRows(ctx context.Context, cfg Config, input string, ma
 	if err := validateNativeForeignKeys(ctx, tx, cfg.DBDriver, keys); err != nil {
 		return empty, 0, err
 	}
-	var count, maxVersion int
-	if err := tx.QueryRowContext(ctx, "SELECT COUNT(*),COALESCE(MAX(version),0) FROM schema_migrations").Scan(&count, &maxVersion); err != nil {
-		return empty, 0, nativeTargetDatabaseError(ctx, err)
-	}
-	if count != externalSchemaVersion || maxVersion != externalSchemaVersion {
-		return empty, 0, errNativeDatabaseBackup
-	}
 	if err := validateExternalSchema(ctx, tx, externalSchemaTables, "external_schema_v1_"+cfg.DBDriver); err != nil {
+		if errors.Is(err, errUnsupportedMigrationHistory) {
+			return empty, 0, errNativeDatabaseBackup
+		}
 		return empty, 0, nativeTargetDatabaseError(ctx, err)
 	}
 	if cfg.DBDriver == databaseDriverPostgres {

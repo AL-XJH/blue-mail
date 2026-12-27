@@ -46,7 +46,8 @@ refreshNextGrant:
 			return "", errBackupDriveOAuth
 		}
 		original := vault.Items[index]
-		if original.Config.Type != "drive" || original.Config.Disabled || original.Config.Drive == nil || original.Config.Drive.FolderID == "" || !a.backupDriveGrantMatches(ctx, original.Credentials, config.ClientID, generation) || original.Credentials.DriveAuthID == "" || !validBackupSecret(original.Credentials.DriveRefreshToken) {
+		var grant backupDriveGuard
+		if original.Config.Disabled || !grant.accepts(ctx, a, original) || grant.generation != generation || grant.clientID != config.ClientID {
 			return "", errBackupDriveOAuth
 		}
 		fingerprint := backupTargetFingerprint(original)

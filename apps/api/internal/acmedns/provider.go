@@ -171,12 +171,29 @@ func randomHex(n int) (string, error) {
 }
 
 func newProviderHTTPClient() *http.Client {
-	return &http.Client{Timeout: 30 * time.Second}
+	return &http.Client{
+		Timeout: 30 * time.Second,
+		// DNS APIs receive credentials or signed requests. Treat redirects as
+		// provider responses so they cannot widen the request destination.
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 }
 
-// readResponse reads at most 1 MiB of a provider response body.
+// Provider responses are small JSON documents. Read one extra byte so callers
+// can distinguish a complete response from one truncated at the safety limit.
+const providerResponseLimit = 1 << 20
+
 func readResponse(resp *http.Response) ([]byte, error) {
-	return io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, providerResponseLimit+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(body) > providerResponseLimit {
+		return nil, fmt.Errorf("DNS provider response exceeds %d-byte limit", providerResponseLimit)
+	}
+	return body, nil
 }
 
 // zoneNotFoundError reports that the provider account has no zone for domain.

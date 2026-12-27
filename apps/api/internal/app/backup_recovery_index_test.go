@@ -80,7 +80,7 @@ func TestBackupWorkerKeepsCipherReceiptWhenRecoveryIndexFails(t *testing.T) {
 }
 
 func TestBackupRecoveryIndexGuardChecksLeaseCancellationAndCurrentDestination(t *testing.T) {
-	for _, scenario := range []string{"valid", "canceled", "expired", "wrong-lease", "changed-credential", "disabled", "wrong-worker", "context-canceled"} {
+	for _, scenario := range []string{"valid", "renamed", "canceled", "expired", "wrong-lease", "changed-credential", "disabled", "wrong-worker", "context-canceled"} {
 		t.Run(scenario, func(t *testing.T) {
 			a := newTestApp(t)
 			entry, records, _ := backupJobFixture(t, a)
@@ -110,13 +110,15 @@ func TestBackupRecoveryIndexGuardChecksLeaseCancellationAndCurrentDestination(t 
 				}
 			case "wrong-lease":
 				lease.Token += "wrong"
-			case "changed-credential", "disabled":
+			case "changed-credential", "disabled", "renamed":
 				vault, raw, err := a.loadBackupDestinationState(ctx)
 				if err != nil {
 					t.Fatal(err)
 				}
 				if scenario == "disabled" {
 					vault.Items[0].Config.Disabled = true
+				} else if scenario == "renamed" {
+					vault.Items[0].Config.Name = "new display name"
 				} else {
 					vault.Items[0].Credentials.SecretAccessKey = "new-synthetic-secret"
 				}
@@ -135,8 +137,13 @@ func TestBackupRecoveryIndexGuardChecksLeaseCancellationAndCurrentDestination(t 
 			case "context-canceled":
 				cancel()
 			}
+			allowed := scenario == "valid" || scenario == "renamed"
+			store := backupTransferStore{app: a, lease: *lease}
+			if _, err := store.Load(ctx, job.Targets[0].ID); (err == nil) != allowed {
+				t.Error("transfer start fencing decision incorrect", scenario, err)
+			}
 			err = a.guardBackupRecoveryIndex(ctx, *lease, job.Targets[0])
-			if (err == nil) != (scenario == "valid") {
+			if (err == nil) != allowed {
 				t.Fatal("index publication fencing decision incorrect", scenario, err)
 			}
 		})

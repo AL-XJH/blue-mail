@@ -10,9 +10,7 @@ import {
 } from "@/lib/backup-targets"
 import { uiText, useLanguage } from "@/lib/language"
 import { ApiError, errorMessage } from "@/lib/ui-errors"
-import { BackupRestoreDialog } from "@/components/backup-restore-dialog"
-import { BackupMaintenancePanel } from "@/components/backup-maintenance-panel"
-import { BackupDiscoveryResults } from "@/components/backup-discovery-results"
+import { savedAttempt } from "@/lib/backup-maintenance-attempt"
 import { cn, formatBytes, formatDateTime } from "@/lib/utils"
 import { useMinSpin } from "@/lib/use-min-spin"
 import { StatusBadge, type StatusTone } from "@/components/status-badge"
@@ -34,6 +32,23 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select"
+
+// 任务列表、轮询和失败报告都不需要恢复向导。发现结果也仅在索引就绪后加载。
+const BackupMaintenancePanel = React.lazy(() =>
+  import("@/components/backup-maintenance-panel").then((module) => ({
+    default: module.BackupMaintenancePanel,
+  }))
+)
+const BackupRestoreDialog = React.lazy(() =>
+  import("@/components/backup-restore-dialog").then((module) => ({
+    default: module.BackupRestoreDialog,
+  }))
+)
+const BackupDiscoveryResults = React.lazy(() =>
+  import("@/components/backup-discovery-results").then((module) => ({
+    default: module.BackupDiscoveryResults,
+  }))
+)
 
 function active(job?: BackupUploadJob) {
   return job?.status === "queued" || job?.status === "running"
@@ -194,7 +209,77 @@ function resultError(code?: string) {
   }
 }
 
-export function BackupUploadPanel({
+// 轮询只更新状态有变化的行，保留其余任务的时间和操作按钮。
+const BackupJobRow = React.memo(function BackupJobRow({
+  job,
+  deletePending,
+  onInspect,
+  onDelete,
+}: {
+  job: BackupUploadJob
+  deletePending: boolean
+  onInspect: (id: string) => void
+  onDelete: (job: BackupUploadJob) => void
+}) {
+  const canDelete = job.kind !== "restore" && !active(job)
+  return (
+    <div className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-1 rounded-lg bg-muted/60 py-1.5 pl-3 pr-1.5 transition-colors hover:bg-muted/80">
+      <Button
+        variant="ghost"
+        className="h-auto min-w-0 justify-between gap-4 whitespace-normal p-0 text-left shadow-none hover:bg-transparent"
+        aria-label={uiText(
+          job.kind === "discover"
+            ? "查看发现任务 {0}"
+            : job.kind === "restore"
+              ? "查看恢复任务 {0}"
+              : "查看上传任务 {0}",
+          [job.id]
+        )}
+        onClick={() => onInspect(job.id)}
+      >
+        <span className="min-w-0 space-y-1">
+          <span className="block truncate text-sm">{job.destinationNames.join(" / ")}</span>
+          <span className="block text-xs font-normal text-muted-foreground">
+            {uiText(
+              job.kind === "discover"
+                ? "云端发现"
+                : job.kind === "restore"
+                  ? "恢复验证"
+                  : job.kind === "snapshot"
+                    ? "在线备份"
+                    : "归档上传"
+            )}
+          </span>
+          <span className="block text-xs font-normal tabular-nums text-muted-foreground">
+            {formatDateTime(job.createdAt)}
+          </span>
+        </span>
+        <StatusBadge
+          tone={jobTone(job.status)}
+          className="h-auto max-w-48 whitespace-normal py-0 leading-[18px]"
+        >
+          {jobStatusText(job)}
+        </StatusBadge>
+      </Button>
+      {canDelete && (
+        <Button
+          variant="ghost"
+          size="icon"
+          className="size-8 shrink-0 text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+          aria-label={uiText("删除备份任务 {0}", [job.id])}
+          title={uiText("删除备份")}
+          disabled={deletePending}
+          onClick={() => onDelete(job)}
+        >
+          <Trash2 className="h-4 w-4" />
+        </Button>
+      )}
+    </div>
+  )
+})
+
+// 地点编辑器的表单输入不会改变已保存的地点或任务。
+export const BackupUploadPanel = React.memo(function BackupUploadPanel({
   userId,
   destinations,
   revision,
@@ -220,20 +305,26 @@ export function BackupUploadPanel({
   const [pageCursors, setPageCursors] = React.useState<string[]>([""])
   const cursor = pageCursors[pageCursors.length - 1]
   const pageIndex = pageCursors.length - 1
-  const artifacts = useQuery({
-    queryKey: ["admin", "backup-artifacts", userId],
-    queryFn: api.backupArtifacts,
-    enabled: !!userId,
-    retry: false,
-  })
+  const [detailId, setDetailId] = React.useState("")
   const jobs = useQuery({
     queryKey: ["admin", "backup-jobs", userId, cursor],
     queryFn: () => api.backupUploadJobs(cursor),
     enabled: !!userId,
     retry: false,
-    refetchInterval: (q) => (q.state.data?.items.some(active) ? 2000 : false),
+    refetchInterval: (q) => {
+      const running = q.state.data?.items.filter(active) || []
+      if (!running.length) return false
+      // The detail query already refreshes this task every two seconds. Pause
+      // the list only when it has no other active task to track.
+      if (
+        running.length === 1 &&
+        running[0].id === detailId &&
+        active(client.getQueryData(["admin", "backup-job", userId, detailId]))
+      )
+        return false
+      return 2000
+    },
   })
-  const [detailId, setDetailId] = React.useState("")
   const showJob = React.useCallback(
     (job: BackupUploadJob) => {
       client.setQueryData(["admin", "backup-job", userId, job.id], job)
@@ -254,8 +345,10 @@ export function BackupUploadPanel({
     retry: false,
     refetchInterval: (q) => (active(q.state.data) ? 2000 : false),
   })
-  const jobsRefreshing = jobs.isFetching || artifacts.isFetching || capabilities.isFetching
+  const jobsRefreshing = jobs.isFetching || capabilities.isFetching
   const jobsSpin = useMinSpin(jobsRefreshing)
+  // 父组件按用户 ID 挂载。即使当前页没有恢复任务，也要继续跟踪刷新前发出的请求。
+  const [initialAttempt] = React.useState(() => savedAttempt(userId))
   const [maintenanceSource, setMaintenanceSource] = React.useState<BackupUploadJob>()
   React.useEffect(() => {
     const job =
@@ -267,36 +360,73 @@ export function BackupUploadPanel({
       setMaintenanceSource(job)
     }
   }, [detail.data, jobs.data])
-  const refreshedDiscovery = React.useRef("")
+  // 首屏、翻页和查看历史记录无需重新请求地点和归档。列表与详情轮询
+  // 可能先后报告同一个任务结束，按任务和完成时间去重。
+  const previousJobs = React.useRef<{
+    firstPageLoaded: boolean
+    visible: Set<string>
+    completed: Set<string>
+  } | null>(null)
   React.useEffect(() => {
-    const job = detail.data
-    if (!job || job.kind !== "discover" || active(job)) return
-    const completion = `${job.id}:${job.status}:${job.completedAt || ""}`
-    if (refreshedDiscovery.current === completion) return
-    refreshedDiscovery.current = completion
+    const previous = previousJobs.current
+    const visible = new Set<string>()
+    const completed = new Set<string>()
+    let changed = false
+    function observe(job: BackupUploadJob, fromList: boolean) {
+      visible.add(job.id)
+      if (active(job)) return
+      const key = `${job.id}:${job.status}:${job.completedAt || ""}`
+      completed.add(key)
+      if (!previous || previous.completed.has(key)) return
+      // 两次轮询之间出现并完成的新任务也要刷新。
+      if (previous.visible.has(job.id) || (fromList && !cursor && previous.firstPageLoaded)) {
+        changed = true
+      }
+    }
+    jobs.data?.items.forEach((job) => observe(job, true))
+    if (detail.data) observe(detail.data, false)
+    previousJobs.current = { firstPageLoaded: !cursor && !!jobs.data, visible, completed }
+    if (!changed) return
     void client.invalidateQueries({ queryKey: ["admin", "backup-destinations", userId] })
-  }, [client, detail.data, userId])
+    void client.invalidateQueries({ queryKey: ["admin", "backup-artifacts", userId] })
+  }, [client, cursor, detail.data, jobs.data, userId])
   const [upload, setUpload] = React.useState<{
     requestId: string
     revision: string
     kind: "upload" | "snapshot"
     recipient: string
   } | null>(null)
+  // 读取目录会遍历并校验宿主机上的归档。任务轮询、在线备份和刷新历史无需扫描。
+  const artifacts = useQuery({
+    queryKey: ["admin", "backup-artifacts", userId],
+    queryFn: api.backupArtifacts,
+    enabled: !!userId && upload?.kind === "upload",
+    staleTime: 0,
+    retry: false,
+  })
   const [artifactId, setArtifactId] = React.useState("")
+  const catalogReady =
+    upload?.kind === "upload" && artifacts.isSuccess && artifacts.fetchStatus === "idle"
+  const availableArtifacts =
+    catalogReady && artifacts.data?.available ? artifacts.data.items : undefined
+  // 只在首次加载时默认选中最新项。后台刷新不能把用户确认的文件换成另一份。
+  React.useEffect(() => {
+    if (!artifactId && availableArtifacts?.length) setArtifactId(availableArtifacts[0].id)
+  }, [availableArtifacts, artifactId])
+  const artifactSelected =
+    !!artifactId && availableArtifacts?.some((item) => item.id === artifactId)
+
   const [targetIds, setTargetIds] = React.useState<string[]>([])
   const [pending, setPending] = React.useState(false)
   const [error, setError] = React.useState("")
   const [deleteTarget, setDeleteTarget] = React.useState<BackupUploadJob | null>(null)
   const [deletePending, setDeletePending] = React.useState(false)
   const busy = React.useRef(false)
-  const completion = `${detail.data?.id}:${detail.data?.status}|${jobs.data?.items
-    .filter((j) => !active(j))
-    .map((j) => `${j.id}:${j.status}`)
-    .join(",")}`
-  React.useEffect(() => {
-    void client.invalidateQueries({ queryKey: ["admin", "backup-destinations", userId] })
-    void client.invalidateQueries({ queryKey: ["admin", "backup-artifacts", userId] })
-  }, [client, userId, completion])
+
+  const inspectJob = React.useCallback((id: string) => {
+    setDetailId(id)
+    setError("")
+  }, [])
 
   function openUpload(kind: "upload" | "snapshot" = "upload") {
     setUpload({
@@ -305,7 +435,7 @@ export function BackupUploadPanel({
       kind,
       recipient: capabilities.data?.recipient || "",
     })
-    setArtifactId(artifacts.data?.items[0]?.id || "")
+    setArtifactId("")
     const preferred =
       destinations.find((d) => d.id === preferredId && backupDestinationReady(d)) ||
       destinations.find(backupDestinationReady)
@@ -338,7 +468,7 @@ export function BackupUploadPanel({
     event.preventDefault()
     if (!upload || busy.current) return
     if (
-      (upload.kind === "upload" && !artifactId) ||
+      (upload.kind === "upload" && !artifactSelected) ||
       targetIds.length < 1 ||
       targetIds.length > 16
     ) {
@@ -434,7 +564,6 @@ export function BackupUploadPanel({
             onClick={() => {
               setError("")
               void jobs.refetch()
-              void artifacts.refetch()
               void capabilities.refetch()
             }}
           >
@@ -444,13 +573,7 @@ export function BackupUploadPanel({
             size="sm"
             variant="outline"
             onClick={() => openUpload("upload")}
-            disabled={
-              !canUpload ||
-              pending ||
-              !artifacts.data?.available ||
-              !artifacts.data.items.length ||
-              !destinations.some(backupDestinationReady)
-            }
+            disabled={!canUpload || pending || !destinations.some(backupDestinationReady)}
           >
             <Upload className="h-4 w-4" />
             {uiText("上传归档")}
@@ -492,26 +615,6 @@ export function BackupUploadPanel({
             {uiText("请先启用至少一个备份地点")}
           </div>
         )}
-        {artifacts.isPending && (
-          <div role="status" className="text-sm text-muted-foreground">
-            {uiText("加载中...")}
-          </div>
-        )}
-        {artifacts.isError && (
-          <div role="alert" className="text-sm text-destructive">
-            {uiText(errorMessage(artifacts.error))}
-          </div>
-        )}
-        {artifacts.data && !artifacts.data.available && (
-          <div role="status" className="text-sm text-muted-foreground">
-            {uiText("请先配置 BLUE_MAIL_BACKUP_ARTIFACT_DIR 并由宿主机发布加密归档")}
-          </div>
-        )}
-        {artifacts.data?.available && !artifacts.data.items.length && (
-          <div role="status" className="text-sm text-muted-foreground">
-            {uiText("暂无已发布的加密归档")}
-          </div>
-        )}
         {jobs.isError && (
           <div role="alert" className="text-sm text-destructive">
             {uiText(errorMessage(jobs.error))}
@@ -526,69 +629,15 @@ export function BackupUploadPanel({
         {jobs.data && !jobs.data.items.length && (
           <div className="text-sm text-muted-foreground">{uiText("暂无上传任务")}</div>
         )}
-        {jobs.data?.items.map((job) => {
-          const canDelete = job.kind !== "restore" && !active(job)
-          return (
-            <div
-              key={job.id}
-              className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-1 rounded-lg bg-muted/60 py-1.5 pl-3 pr-1.5 transition-colors hover:bg-muted/80"
-            >
-              <Button
-                variant="ghost"
-                className="h-auto min-w-0 justify-between gap-4 whitespace-normal p-0 text-left shadow-none hover:bg-transparent"
-                aria-label={uiText(
-                  job.kind === "discover"
-                    ? "查看发现任务 {0}"
-                    : job.kind === "restore"
-                      ? "查看恢复任务 {0}"
-                      : "查看上传任务 {0}",
-                  [job.id]
-                )}
-                onClick={() => {
-                  setDetailId(job.id)
-                  setError("")
-                }}
-              >
-                <span className="min-w-0 space-y-1">
-                  <span className="block truncate text-sm">{job.destinationNames.join(" / ")}</span>
-                  <span className="block text-xs font-normal text-muted-foreground">
-                    {uiText(
-                      job.kind === "discover"
-                        ? "云端发现"
-                        : job.kind === "restore"
-                          ? "恢复验证"
-                          : job.kind === "snapshot"
-                            ? "在线备份"
-                            : "归档上传"
-                    )}
-                  </span>
-                  <span className="block text-xs font-normal tabular-nums text-muted-foreground">
-                    {formatDateTime(job.createdAt)}
-                  </span>
-                </span>
-                <StatusBadge
-                  tone={jobTone(job.status)}
-                  className="h-auto max-w-48 whitespace-normal py-0 leading-[18px]"
-                >
-                  {jobStatusText(job)}
-                </StatusBadge>
-              </Button>
-              {canDelete && (
-                <Button
-                  variant="ghost"
-                  size="icon"
-                  className="size-8 shrink-0 text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
-                  aria-label={uiText("删除备份任务 {0}", [job.id])}
-                  title={uiText("删除备份")}
-                  disabled={deletePending}
-                  onClick={() => setDeleteTarget(job)}
-                >
-                  <Trash2 className="h-4 w-4" />
-                </Button>
-              )}
-            </div>
-          )
-        })}
+        {jobs.data?.items.map((job) => (
+          <BackupJobRow
+            key={job.id}
+            job={job}
+            deletePending={deletePending}
+            onInspect={inspectJob}
+            onDelete={setDeleteTarget}
+          />
+        ))}
         {(pageIndex > 0 || jobs.data?.nextCursor) && (
           <div className="flex flex-wrap items-center gap-2">
             <Button
@@ -628,7 +677,16 @@ export function BackupUploadPanel({
           }}
           onConfirm={confirmDelete}
         />
-        <BackupMaintenancePanel key={userId} userId={userId} source={maintenanceSource} />
+        {(initialAttempt || maintenanceSource) && (
+          <React.Suspense fallback={<div role="status">{uiText("加载中...")}</div>}>
+            <BackupMaintenancePanel
+              key={userId}
+              userId={userId}
+              initialAttempt={initialAttempt}
+              source={maintenanceSource}
+            />
+          </React.Suspense>
+        )}
       </div>
       <Dialog
         open={!!upload}
@@ -667,20 +725,53 @@ export function BackupUploadPanel({
             )}
             {upload?.kind === "upload" && (
               <div className="space-y-2">
-                <Label htmlFor="backup-artifact">{uiText("选择加密归档")}</Label>
-                <Select value={artifactId} onValueChange={setArtifactId} disabled={pending}>
-                  <SelectTrigger id="backup-artifact">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent data-blue-mail-i18n-ignore>
-                    {artifacts.data?.items.map((item) => (
-                      <SelectItem key={item.id} value={item.id}>
-                        {formatDateTime(item.publishedAt)} · {formatBytes(item.bytes)} ·{" "}
-                        {item.id.slice(-8)}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
+                <div className="flex items-center justify-between gap-2">
+                  <Label htmlFor="backup-artifact">{uiText("选择加密归档")}</Label>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    disabled={pending || artifacts.fetchStatus !== "idle"}
+                    onClick={() => void artifacts.refetch()}
+                  >
+                    {uiText(artifacts.isError ? "重试" : "刷新归档")}
+                  </Button>
+                </div>
+                {artifacts.fetchStatus === "paused" ? (
+                  <div role="status">{uiText("网络恢复后将加载归档")}</div>
+                ) : artifacts.isFetching || artifacts.isPending ? (
+                  <div role="status">{uiText("正在加载归档…")}</div>
+                ) : artifacts.isError ? (
+                  <div role="alert" className="text-sm text-destructive">
+                    {uiText(errorMessage(artifacts.error))}
+                  </div>
+                ) : !artifacts.data.available ? (
+                  <div role="status" className="text-sm text-muted-foreground">
+                    {uiText("请先配置 BLUE_MAIL_BACKUP_ARTIFACT_DIR 并由宿主机发布加密归档")}
+                  </div>
+                ) : !availableArtifacts?.length ? (
+                  <div role="status" className="text-sm text-muted-foreground">
+                    {uiText("暂无已发布的加密归档")}
+                  </div>
+                ) : (
+                  <Select
+                    value={artifactSelected ? artifactId : ""}
+                    onValueChange={setArtifactId}
+                    disabled={pending}
+                  >
+                    <SelectTrigger id="backup-artifact">
+                      <SelectValue placeholder={uiText("请重新选择加密归档")} />
+                    </SelectTrigger>
+                    <SelectContent data-blue-mail-i18n-ignore>
+                      {availableArtifacts.map((item) => (
+                        <SelectItem key={item.id} value={item.id}>
+                          {formatDateTime(item.publishedAt)} · {formatBytes(item.bytes)} ·{" "}
+                          {item.id.slice(-8)}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                )}
               </div>
             )}
             <div className="space-y-3">
@@ -735,7 +826,7 @@ export function BackupUploadPanel({
                 type="submit"
                 disabled={
                   pending ||
-                  (upload?.kind === "upload" && !artifactId) ||
+                  (upload?.kind === "upload" && !artifactSelected) ||
                   !targetIds.length ||
                   (upload?.kind === "snapshot" && !capabilities.data?.onlineBackupAvailable)
                 }
@@ -1001,25 +1092,34 @@ export function BackupUploadPanel({
                     {uiText("取消后应核对远端未完成内容；已成功的副本不会删除")}
                   </div>
                 )}
-              <BackupRestoreDialog
-                key={`restore-${detail.data.id}`}
-                source={detail.data}
-                destinations={destinations}
-                revision={revision}
-                available={!!capabilities.data?.restoreAvailable}
-                maxBytes={capabilities.data?.restoreMaxBytes || 0}
-                onCreated={showJob}
-              />
-              <BackupDiscoveryResults
-                key={`discovery-${detail.data.id}`}
-                userId={userId}
-                source={detail.data}
-                destinations={destinations}
-                revision={revision}
-                restoreAvailable={!!capabilities.data?.restoreAvailable}
-                restoreMaxBytes={capabilities.data?.restoreMaxBytes || 0}
-                onRestored={showJob}
-              />
+              <React.Suspense fallback={<div role="status">{uiText("加载中...")}</div>}>
+                {detail.data.kind === "discover"
+                  ? detail.data.status === "succeeded" &&
+                    detail.data.discovery?.ready && (
+                      <BackupDiscoveryResults
+                        key={`discovery-${detail.data.id}`}
+                        userId={userId}
+                        source={detail.data}
+                        destinations={destinations}
+                        revision={revision}
+                        restoreAvailable={!!capabilities.data?.restoreAvailable}
+                        restoreMaxBytes={capabilities.data?.restoreMaxBytes || 0}
+                        onRestored={showJob}
+                      />
+                    )
+                  : detail.data.kind !== "restore" &&
+                    (detail.data.status === "succeeded" || detail.data.status === "partial") && (
+                      <BackupRestoreDialog
+                        key={`restore-${detail.data.id}`}
+                        source={detail.data}
+                        destinations={destinations}
+                        revision={revision}
+                        available={!!capabilities.data?.restoreAvailable}
+                        maxBytes={capabilities.data?.restoreMaxBytes || 0}
+                        onCreated={showJob}
+                      />
+                    )}
+              </React.Suspense>
               {detail.data.kind === "discover" &&
                 detail.data.locations.some((location) => location.type === "drive") && (
                   <div role="note" className="rounded-md bg-muted/60 p-3 text-sm">
@@ -1099,4 +1199,4 @@ export function BackupUploadPanel({
       </Dialog>
     </section>
   )
-}
+})

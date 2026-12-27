@@ -23,7 +23,13 @@ const SIDEBAR_KEYBOARD_SHORTCUT = "b"
 function getSidebarCookieOpen(): boolean | undefined {
   if (typeof document === "undefined") return undefined
   const prefix = `${SIDEBAR_COOKIE_NAME}=`
-  const cookie = document.cookie.split("; ").find((item) => item.startsWith(prefix))
+  let cookie
+  try {
+    cookie = document.cookie.split(/;\s*/).find((item) => item.startsWith(prefix))
+  } catch {
+    // 浏览器禁用 Cookie 时，侧栏仍可按默认状态打开。
+    return undefined
+  }
   if (!cookie) return undefined
   const value = cookie.slice(prefix.length)
   if (value === "true") return true
@@ -79,21 +85,33 @@ const SidebarProvider = React.forwardRef<
     // We use openProp and setOpenProp for control from outside the component.
     const [_open, _setOpen] = React.useState(() => defaultOpen ?? getSidebarCookieOpen() ?? true)
     const open = openProp ?? _open
+    // onOpenChange 也可以仅用于观察。非受控时同一批次的函数式更新要依次生效。
+    const pendingOpen = React.useRef(_open)
     const setOpen = React.useCallback(
-      (value: boolean | ((value: boolean) => boolean)) => {
-        const openState = typeof value === "function" ? value(open) : value
-        if (setOpenProp) {
-          setOpenProp(openState)
-        } else {
-          _setOpen(openState)
+      (value: React.SetStateAction<boolean>) => {
+        const current = openProp ?? pendingOpen.current
+        const next = typeof value === "function" ? value(current) : value
+        if (openProp === undefined) {
+          pendingOpen.current = next
+          _setOpen(next)
         }
-
-        // This sets the cookie to keep the sidebar state.
-        const secure = window.location.protocol === "https:" ? "; Secure" : ""
-        document.cookie = `${SIDEBAR_COOKIE_NAME}=${openState}; path=/; max-age=${SIDEBAR_COOKIE_MAX_AGE}; SameSite=Lax${secure}`
+        setOpenProp?.(next)
       },
-      [setOpenProp, open]
+      [setOpenProp, openProp]
     )
+
+    // 仅记录实际生效的变化，受控父组件可能拒绝切换。
+    const previousOpen = React.useRef(open)
+    React.useEffect(() => {
+      if (previousOpen.current === open) return
+      previousOpen.current = open
+      const secure = window.location.protocol === "https:" ? "; Secure" : ""
+      try {
+        document.cookie = `${SIDEBAR_COOKIE_NAME}=${open}; path=/; max-age=${SIDEBAR_COOKIE_MAX_AGE}; SameSite=Lax${secure}`
+      } catch {
+        // 偏好写入失败不影响当前切换。
+      }
+    }, [open])
 
     // Helper to toggle the sidebar.
     const toggleSidebar = React.useCallback(() => {
@@ -108,6 +126,8 @@ const SidebarProvider = React.forwardRef<
           target instanceof HTMLElement &&
           (target.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName))
         if (
+          !event.defaultPrevented &&
+          !event.isComposing &&
           event.key === SIDEBAR_KEYBOARD_SHORTCUT &&
           (event.metaKey || event.ctrlKey) &&
           !event.shiftKey &&
@@ -115,7 +135,7 @@ const SidebarProvider = React.forwardRef<
           !isEditableTarget
         ) {
           event.preventDefault()
-          toggleSidebar()
+          if (!event.repeat) toggleSidebar()
         }
       }
 
@@ -295,13 +315,14 @@ const SidebarTrigger = React.forwardRef<
   return (
     <Button
       ref={ref}
+      type="button"
       data-sidebar="trigger"
       variant="ghost"
       size="icon"
       className={cn("h-7 w-7", className)}
       onClick={(event) => {
         onClick?.(event)
-        toggleSidebar()
+        if (!event.defaultPrevented) toggleSidebar()
       }}
       {...props}
     >
@@ -320,6 +341,7 @@ const SidebarRail = React.forwardRef<HTMLButtonElement, React.ComponentProps<"bu
     return (
       <button
         ref={ref}
+        type="button"
         data-sidebar="rail"
         aria-label={uiText("切换侧栏")}
         tabIndex={-1}

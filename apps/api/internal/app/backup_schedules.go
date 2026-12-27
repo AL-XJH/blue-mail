@@ -67,15 +67,27 @@ func parseBackupSchedule(clock, zone string) (int, *time.Location, error) {
 	return hour*60 + minute, loc, nil
 }
 
+// Both resolvers search the same 36 real hours around local noon. Direct
+// arithmetic is exact only if the whole window has one minute-aligned offset.
+func backupScheduleWindow(noon time.Time) (time.Time, bool) {
+	start := noon.Add(-18 * time.Hour).Truncate(time.Minute)
+	_, end := start.ZoneBounds()
+	_, offset := start.Zone()
+	return start, offset%60 == 0 && (end.IsZero() || !end.Before(start.Add(36*time.Hour)))
+}
+
 // One canonical occurrence per local calendar day. During a repeated hour choose
 // the earliest real instant; during a missing time choose the first real minute
 // at/after the requested wall time. A completely skipped local date has no run.
 func backupScheduleOccurrence(day time.Time, wall int, loc *time.Location) (time.Time, bool) {
 	y, m, d := day.In(loc).Date()
 	noon := time.Date(y, m, d, 12, 0, 0, 0, loc)
-	start := noon.Add(-18 * time.Hour)
+	start, fixed := backupScheduleWindow(noon)
+	if fixed {
+		return noon.UTC().Add(time.Duration(wall-12*60) * time.Minute), true
+	}
 	for n := 0; n < 36*60; n++ {
-		candidate := start.Add(time.Duration(n) * time.Minute).Truncate(time.Minute)
+		candidate := start.Add(time.Duration(n) * time.Minute)
 		local := candidate.In(loc)
 		cy, cm, cd := local.Date()
 		if cy == y && cm == m && cd == d && local.Hour()*60+local.Minute() >= wall {
@@ -128,7 +140,16 @@ type backupScheduleRequest struct {
 	Unit                 string `json:"unit,omitempty"`
 }
 
-func (a *App) saveBackupSchedule(ctx context.Context, id string, req backupScheduleRequest) error {
+type backupScheduleChange struct {
+	drive         backupDriveGuard
+	state         backupSchedules
+	raw, vaultRaw string
+	plan          backupSchedule
+}
+
+// Preview and save must resolve the same destination, configuration revision
+// and existing interval anchor. Only save commits the resulting change.
+func (a *App) prepareBackupSchedule(ctx context.Context, id string, req backupScheduleRequest) (*backupScheduleChange, error) {
 	plan := backupSchedule{DestinationID: id, Enabled: req.Enabled, Time: req.Time, Timezone: req.Timezone,
 		Period: req.Period, Minute: req.Minute, Weekdays: append([]int(nil), req.Weekdays...),
 		DayOfMonth: req.DayOfMonth, Interval: req.Interval, Unit: req.Unit, Generation: newID("bsg")}
@@ -142,21 +163,21 @@ func (a *App) saveBackupSchedule(ctx context.Context, id string, req backupSched
 		plan.AnchorAt = &anchor
 	}
 	if err := validateBackupSchedulePeriod(plan); err != nil {
-		return err
+		return nil, err
 	}
 	state, raw, err := a.loadBackupSchedules(ctx)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if req.Revision != backupRevision(raw) {
-		return errBackupConflict
+		return nil, errBackupConflict
 	}
 	vault, vaultRaw, err := a.loadBackupDestinationState(ctx)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if req.DestinationsRevision != backupRevision(vaultRaw) {
-		return errBackupConflict
+		return nil, errBackupConflict
 	}
 	// Deleting a destination must not permanently consume one of the 64 plan
 	// slots. Prune only entries whose destination no longer exists, as part of
@@ -180,7 +201,7 @@ func (a *App) saveBackupSchedule(ctx context.Context, id string, req backupSched
 		}
 	}
 	if target == nil {
-		return errBackupMissing
+		return nil, errBackupMissing
 	}
 	index := -1
 	for i, p := range state.Items {
@@ -200,23 +221,24 @@ func (a *App) saveBackupSchedule(ctx context.Context, id string, req backupSched
 			plan.AnchorAt = &anchor
 		}
 	}
+	var drive backupDriveGuard
 	if req.Enabled {
 		if target.Config.Disabled {
-			return errBackupInvalid
+			return nil, errBackupInvalid
 		}
-		if target.Config.Type == "drive" && !backupDriveBound(*target) {
-			return errBackupAuth
+		if !drive.accepts(ctx, a, *target) {
+			return nil, errBackupAuth
 		}
 		recipient, err := a.backupCaptureConfigurationFor(ctx)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if req.ExpectedRecipient != recipient {
-			return errBackupConflict
+			return nil, errBackupConflict
 		}
 		next, err := nextBackupSchedulePeriod(a.now(), plan)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		plan.Recipient, plan.Fingerprint, plan.NextRunAt = recipient, backupTargetFingerprint(*target), &next
 	}
@@ -226,9 +248,31 @@ func (a *App) saveBackupSchedule(ctx context.Context, id string, req backupSched
 		state.Items[index] = plan
 	}
 	if len(state.Items) > 64 {
-		return errBackupLimit
+		return nil, errBackupLimit
 	}
-	return a.backupCAS(ctx, a.db, backupSchedulesKey, raw, state)
+	return &backupScheduleChange{drive: drive, state: state, raw: raw, vaultRaw: vaultRaw, plan: plan}, nil
+}
+
+func (a *App) saveBackupSchedule(ctx context.Context, id string, req backupScheduleRequest) error {
+	change, err := a.prepareBackupSchedule(ctx, id, req)
+	if err != nil {
+		return err
+	}
+	tx, err := a.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := a.checkBackupConfigurationTx(ctx, tx, change.vaultRaw, change.plan.Recipient); err != nil {
+		return err
+	}
+	if err := change.drive.checkTx(ctx, a, tx); err != nil {
+		return err
+	}
+	if err := a.backupCAS(ctx, tx, backupSchedulesKey, change.raw, change.state); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // runDueBackupSchedules only creates bounded queue work. It performs no snapshot
@@ -296,7 +340,8 @@ func (a *App) enqueueDueBackupSchedule(ctx context.Context, id string) error {
 		code = "destination_changed"
 	}
 	recipient, capErr := a.backupCaptureConfigurationFor(ctx)
-	if code == "" && capErr != nil {
+	var drive backupDriveGuard
+	if code == "" && (capErr != nil || !drive.accepts(ctx, a, *target)) {
 		// 采集能力不可用（主密钥缺失、网络策略没配、执行器没启动）不算「用户改了
 		// 配置」：跳过这一次，但保留计划、推进到下一个周期。以前直接停用，配置
 		// 修好之后这个计划也再不会跑了。

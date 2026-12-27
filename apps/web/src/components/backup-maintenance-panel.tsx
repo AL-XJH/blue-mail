@@ -2,6 +2,13 @@ import * as React from "react"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { RefreshCcw, TriangleAlert } from "lucide-react"
 import { api, type BackupMaintenanceStatus, type BackupUploadJob } from "@/lib/api"
+import { formatDateTime } from "@/lib/utils"
+import {
+  forgetAttempt,
+  saveAttempt,
+  type MaintenanceAttempt,
+} from "@/lib/backup-maintenance-attempt"
+import { authSessionGeneration } from "@/lib/auth-session"
 import { uiText, useLanguage } from "@/lib/language"
 import { ApiError, errorMessage } from "@/lib/ui-errors"
 import {
@@ -21,7 +28,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog"
-import { Input } from "@/components/ui/input"
+import { OneTimeCodeInput } from "@/components/ui/one-time-code-input"
 import { Label } from "@/components/ui/label"
 import { PasswordInput } from "@/components/ui/password-input"
 import {
@@ -80,37 +87,49 @@ function stateTone(
   }
 }
 
-type MaintenanceAttempt = {
-  requestId: string
-  statusId: string
-  sourceJobId: string
-  planId: string
-}
-function pendingStorageKey(userId: string) {
-  return `blue-mail:backup-maintenance-request:${userId}`
-}
-
-function savedAttempt(userId: string): MaintenanceAttempt | null {
-  try {
-    const value = JSON.parse(window.sessionStorage.getItem(pendingStorageKey(userId)) || "null")
-    if (
-      value &&
-      /^[a-f0-9]{32}$/.test(value.statusId) &&
-      /^[A-Za-z0-9_-]{16,80}$/.test(value.requestId) &&
-      typeof value.sourceJobId === "string" &&
-      value.sourceJobId.length <= 128 &&
-      /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(value.planId)
-    )
-      return {
-        requestId: value.requestId,
-        statusId: value.statusId,
-        sourceJobId: value.sourceJobId,
-        planId: value.planId,
-      }
-  } catch {
-    // A blocked or invalid storage entry must not prevent status queries in memory.
-  }
-  return null
+function MaintenanceElapsed({
+  createdAt,
+  stageStartedAt,
+  fixedEnd,
+  terminal,
+  disconnected,
+  children,
+}: {
+  createdAt?: string
+  stageStartedAt?: string
+  fixedEnd: number
+  terminal: boolean
+  disconnected: boolean
+  children: React.ReactNode
+}) {
+  const [now, setNow] = React.useState(Date.now)
+  React.useEffect(() => {
+    if (terminal || disconnected) return
+    const timer = window.setInterval(() => setNow(Date.now()), 1000)
+    return () => window.clearInterval(timer)
+  }, [terminal, disconnected])
+  const end = terminal || disconnected ? fixedEnd : now
+  const elapsed = backupMaintenanceElapsed(createdAt, end)
+  const stageElapsed = backupMaintenanceElapsed(stageStartedAt, end)
+  return (
+    <>
+      <div>
+        <dt className="text-muted-foreground">
+          {uiText(disconnected && !terminal ? "上次确认时耗时" : "总耗时")}
+        </dt>
+        <dd className="font-mono tabular-nums">{elapsed || uiText("等待状态更新")}</dd>
+      </div>
+      {children}
+      {stageElapsed && !terminal && (
+        <div>
+          <dt className="text-muted-foreground">
+            {uiText(disconnected ? "上次确认的阶段耗时" : "当前阶段耗时")}
+          </dt>
+          <dd className="font-mono tabular-nums">{stageElapsed}</dd>
+        </div>
+      )}
+    </>
+  )
 }
 
 export function BackupMaintenanceProgress({
@@ -119,6 +138,7 @@ export function BackupMaintenanceProgress({
   status,
   disconnected,
   statusUnauthorized = false,
+  statusNotFound = false,
   receivedAt,
   fetching,
   submitting,
@@ -131,6 +151,7 @@ export function BackupMaintenanceProgress({
   status?: BackupMaintenanceStatus
   disconnected: boolean
   statusUnauthorized?: boolean
+  statusNotFound?: boolean
   receivedAt?: number
   fetching: boolean
   submitting: boolean
@@ -139,23 +160,13 @@ export function BackupMaintenanceProgress({
   onDismiss?: () => void
 }) {
   const [language] = useLanguage()
-  const [now, setNow] = React.useState(Date.now)
   const terminal = finished(status)
-  React.useEffect(() => {
-    if (terminal || disconnected) return
-    const timer = window.setInterval(() => setNow(Date.now()), 1000)
-    return () => window.clearInterval(timer)
-  }, [terminal, disconnected])
   const step = backupMaintenanceStep(status)
   const updated = receivedAt || Date.parse(status?.updatedAt || "")
-  const end = terminal ? Date.parse(status?.updatedAt || "") : disconnected ? updated : now
-  const elapsed = backupMaintenanceElapsed(status?.createdAt, end)
-  const stageElapsed = backupMaintenanceElapsed(status?.progress?.startedAt, end)
+  const endedAt = Date.parse(status?.updatedAt || "")
   const updatedText =
     Number.isFinite(updated) && updated > 0
-      ? new Intl.DateTimeFormat(language, { dateStyle: "short", timeStyle: "medium" }).format(
-          updated
-        )
+      ? formatDateTime(new Date(updated).toISOString(), language)
       : uiText("等待状态更新")
   return (
     <div className="space-y-3 rounded-md bg-muted/60 p-3" data-blue-mail-i18n-ignore>
@@ -171,24 +182,18 @@ export function BackupMaintenanceProgress({
           </dt>
           <dd className="font-medium">{uiText(step.label)}</dd>
         </div>
-        <div>
-          <dt className="text-muted-foreground">
-            {uiText(disconnected && !terminal ? "上次确认时耗时" : "总耗时")}
-          </dt>
-          <dd className="font-mono tabular-nums">{elapsed || uiText("等待状态更新")}</dd>
-        </div>
-        <div>
-          <dt className="text-muted-foreground">{uiText("最近查询成功")}</dt>
-          <dd>{updatedText}</dd>
-        </div>
-        {stageElapsed && !terminal && (
+        <MaintenanceElapsed
+          createdAt={status?.createdAt}
+          stageStartedAt={status?.progress?.startedAt}
+          fixedEnd={terminal ? endedAt : updated}
+          terminal={terminal}
+          disconnected={disconnected}
+        >
           <div>
-            <dt className="text-muted-foreground">
-              {uiText(disconnected ? "上次确认的阶段耗时" : "当前阶段耗时")}
-            </dt>
-            <dd className="font-mono tabular-nums">{stageElapsed}</dd>
+            <dt className="text-muted-foreground">{uiText("最近查询成功")}</dt>
+            <dd>{updatedText}</dd>
           </div>
-        )}
+        </MaintenanceElapsed>
       </dl>
       {step.milestone >= 0 && (
         <ol className="grid gap-2 text-sm sm:grid-cols-2" aria-label={uiText("恢复进度")}>
@@ -247,12 +252,16 @@ export function BackupMaintenanceProgress({
             ? uiText(
                 "登录会话已失效，请重新登录后回到备份页面查询此请求；请求编号已保留，请勿重复提交"
               )
-            : polling
+            : statusNotFound
               ? uiText(
-                  "与服务器连接暂时中断，以上为最后确认的进度。每 {0} 秒自动查询，恢复连接后会更新结果；请勿重复提交",
-                  [MAINTENANCE_POLL_INTERVAL_SECONDS]
+                  "暂未找到覆盖恢复状态，无法确认原请求是否执行。请求编号已保留，请手动重新查询；请勿重复提交"
                 )
-              : uiText("与服务器连接中断，以上为最后确认的进度；自动查询已停止，请手动重新查询")}
+              : polling
+                ? uiText(
+                    "与服务器连接暂时中断，以上为最后确认的进度。每 {0} 秒自动查询，恢复连接后会更新结果；请勿重复提交",
+                    [MAINTENANCE_POLL_INTERVAL_SECONDS]
+                  )
+                : uiText("与服务器连接中断，以上为最后确认的进度；自动查询已停止，请手动重新查询")}
         </div>
       )}
       {polling && !statusUnauthorized && !finished(status) && (
@@ -280,8 +289,10 @@ export function BackupMaintenanceProgress({
 export function BackupMaintenancePanel({
   userId,
   source,
+  initialAttempt,
 }: {
   userId: string
+  initialAttempt: MaintenanceAttempt | null
   source?: BackupUploadJob
 }) {
   useLanguage()
@@ -294,25 +305,7 @@ export function BackupMaintenancePanel({
   const [error, setError] = React.useState("")
   const [submitting, setSubmitting] = React.useState(false)
   const busy = React.useRef(false)
-  const [attempt, setAttempt] = React.useState<MaintenanceAttempt | null>(() =>
-    savedAttempt(userId)
-  )
-  // 这个面板挂在后台页里，换账号时不会被卸载。attempt 只在挂载时按当时的
-  // userId 读了一次，换人后会继续带着上一个人的记录去轮询/取消，写回时还会
-  // 存到新账号的 storage key 下。
-  const attemptOwner = React.useRef(userId)
-  if (attemptOwner.current !== userId) {
-    attemptOwner.current = userId
-    setAttempt(savedAttempt(userId))
-  }
-  React.useEffect(() => {
-    try {
-      if (attempt) window.sessionStorage.setItem(pendingStorageKey(userId), JSON.stringify(attempt))
-      else window.sessionStorage.removeItem(pendingStorageKey(userId))
-    } catch {
-      // IDs remain in memory when browser storage is disabled. Never persist credentials.
-    }
-  }, [attempt, userId])
+  const [attempt, setAttempt] = React.useState(initialAttempt)
   React.useEffect(() => {
     setConfirmed(false)
     setQuarantineConfirmed(false)
@@ -339,16 +332,13 @@ export function BackupMaintenancePanel({
       maintenancePollingStopped(query.state.error) || finished(query.state.data)
         ? false
         : MAINTENANCE_POLL_INTERVAL_MS,
-    refetchIntervalInBackground: true,
+    // Restore continues server-side while the tab is hidden. Let React Query
+    // resume polling when the user returns instead of issuing a request every 3s.
+    refetchIntervalInBackground: false,
   })
   const tracking = !!attempt && !finished(status.data)
   const polling = tracking && !maintenancePollingStopped(status.error)
-  React.useEffect(() => {
-    if (attempt && status.error instanceof ApiError && status.error.status === 404) {
-      setAttempt(null)
-      setError(uiText("覆盖恢复状态记录已不存在，已清除本地请求编号，可重新发起"))
-    }
-  }, [attempt, status.error])
+  // 状态查询的 404 无法证明原请求未执行。保留请求编号及提交保护，供管理员再次查询。
 
   async function submit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -362,6 +352,7 @@ export function BackupMaintenancePanel({
       busy.current
     )
       return
+    const generation = authSessionGeneration()
     const form = event.currentTarget
     const fields = new FormData(form)
     const password = String(fields.get("password") || "")
@@ -406,17 +397,33 @@ export function BackupMaintenancePanel({
       }
       // Match the server's opaque actor/nonce binding before sending the POST.
       const statusId = await backupMaintenanceRequestId(userId, payload.requestId)
-      setAttempt({
+      if (!form.isConnected || generation !== authSessionGeneration()) return
+      const pending = {
         requestId: payload.requestId,
         statusId,
         sourceJobId: payload.sourceJobId,
         planId: payload.planId,
-      })
+      }
+      // The POST may outlive the panel. Save its lookup ID before dispatch.
+      saveAttempt(userId, pending)
+      setAttempt(pending)
       requestSent = true
       const result = await api.createBackupMaintenance(payload)
-      client.setQueryData(["admin", "backup-maintenance-status", userId, payload.requestId], result)
+      if (generation === authSessionGeneration()) {
+        client.setQueryData(
+          ["admin", "backup-maintenance-status", userId, payload.requestId],
+          result
+        )
+      }
     } catch (cause) {
-      if (cause instanceof ApiError && [400, 401, 403, 404, 409, 429].includes(cause.status)) {
+      if (
+        payload &&
+        requestSent &&
+        generation === authSessionGeneration() &&
+        cause instanceof ApiError &&
+        [400, 401, 403, 404, 409, 429].includes(cause.status)
+      ) {
+        forgetAttempt(userId, payload.requestId)
         setAttempt(null)
         setError(errorMessage(cause))
         if (cause.status === 409) void plans.refetch()
@@ -440,19 +447,21 @@ export function BackupMaintenancePanel({
 
   const progress = attempt && (
     <BackupMaintenanceProgress
-      requestId={attempt.statusId}
+      requestId={attempt.requestId}
       sourceJobId={attempt.sourceJobId}
       status={status.data}
       disconnected={status.isError}
       statusUnauthorized={
         status.error instanceof ApiError && [401, 403].includes(status.error.status)
       }
+      statusNotFound={status.error instanceof ApiError && status.error.status === 404}
       receivedAt={status.dataUpdatedAt}
       fetching={status.isFetching}
       submitting={submitting}
       polling={polling}
       onRetry={() => void status.refetch()}
       onDismiss={() => {
+        forgetAttempt(userId, attempt.requestId)
         setAttempt(null)
         setOpen(false)
         setError("")
@@ -556,12 +565,9 @@ export function BackupMaintenancePanel({
               </div>
               <div className="space-y-2">
                 <Label htmlFor={`${id}-totp`}>{uiText("两步验证码（已启用时必填）")}</Label>
-                <Input
+                <OneTimeCodeInput
                   id={`${id}-totp`}
                   name="twoFactorCode"
-                  inputMode="numeric"
-                  pattern="[0-9]{6}"
-                  maxLength={6}
                   autoComplete="off"
                   disabled={submitting}
                 />

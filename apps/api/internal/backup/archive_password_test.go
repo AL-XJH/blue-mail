@@ -68,3 +68,16 @@ func TestPasswordArchiveRejectsExcessiveScryptWork(t *testing.T) {
 		t.Fatal("excessive scrypt work factor accepted")
 	}
 }
+
+func TestPasswordArchiveRejectsOversizedPasswordBeforeScrypt(t *testing.T) {
+	source := snapshotFixture(t)
+	oversized := strings.Repeat("x", maxBackupPasswordBytes+1)
+	var encrypted bytes.Buffer
+	if _, err := WritePassword(t.Context(), source, &encrypted, oversized, DefaultLimits()); err == nil {
+		t.Fatal("oversized password accepted by writer")
+	}
+	digest := sha256.Sum256(nil)
+	if _, err := RestorePassword(t.Context(), strings.NewReader(""), filepath.Join(t.TempDir(), "oversized"), oversized, hex.EncodeToString(digest[:]), DefaultLimits()); err == nil {
+		t.Fatal("oversized password accepted by restore")
+	}
+}

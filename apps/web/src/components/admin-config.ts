@@ -1,4 +1,5 @@
-import { getInitialLanguage, uiText } from "@/lib/language"
+import type { StatusTone } from "@/components/status-badge"
+import { type UiText, getInitialLanguage, uiText } from "@/lib/language"
 import type { PermissionInfo, PermissionLimits } from "@/lib/api"
 import type { PermissionKey } from "@/lib/api-types"
 import { numberFormatter } from "@/lib/utils"
@@ -79,4 +80,34 @@ export function permissionLimitText(value: number, unit: string) {
   return value > 0
     ? `${numberFormatter(getInitialLanguage()).format(value)} ${unit}`
     : uiText("不限")
+}
+
+export const destructiveOutlineClass =
+  "border-destructive/30 text-destructive hover:bg-destructive/10 hover:text-destructive"
+export const clientPageSize = 50
+
+export type PendingConfirm = {
+  title: UiText
+  description?: UiText
+  confirmText: string
+  requirePassword?: boolean
+  action?: "update" | "remove"
+  onConfirm: (password?: string) => void
+}
+
+export function paginateSlice<T>(items: T[], page: number) {
+  const totalPages = Math.max(1, Math.ceil(items.length / clientPageSize))
+  const safePage = Math.min(Math.max(1, page), totalPages)
+  return {
+    page: safePage,
+    totalPages,
+    rows: items.slice((safePage - 1) * clientPageSize, safePage * clientPageSize),
+  }
+}
+
+export function dnsTone(status: string): StatusTone {
+  if (status === "ok") return "success"
+  if (status === "unknown") return "warning"
+  if (status === "error") return "danger"
+  return "muted"
 }

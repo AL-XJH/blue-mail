@@ -35,6 +35,7 @@ type AdminUser struct {
 }
 
 type APIToken struct {
+	Revoked    bool       `json:"revoked"`
 	ID         string     `json:"id"`
 	Name       string     `json:"name"`
 	LastUsedAt *time.Time `json:"lastUsedAt,omitempty"`

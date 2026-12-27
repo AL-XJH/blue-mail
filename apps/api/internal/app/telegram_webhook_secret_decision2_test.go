@@ -68,6 +68,36 @@ func TestDecision2MigrationIdempotent(t *testing.T) {
 	}
 }
 
+func TestTelegramWebhookSecretLookupUsesIndex(t *testing.T) {
+	a := newTelegramTestApp(t)
+	if err := a.migrateTelegramWebhookSecrets(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := a.db.Query(`EXPLAIN QUERY PLAN SELECT user_id,bot_token_ciphertext,bot_username,chat_id,enabled,last_error,webhook_secret
+		FROM telegram_notification_settings WHERE webhook_secret IN (?,?) LIMIT 1`, hashTelegramWebhookSecret(decision2PlainSecret), decision2PlainSecret)
+	if err != nil {
+		t.Fatalf("explain webhook secret lookup: %v", err)
+	}
+	defer rows.Close()
+	var details []string
+	for rows.Next() {
+		var id, parent int
+		var unused any
+		var detail string
+		if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
+			t.Fatal(err)
+		}
+		details = append(details, detail)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	plan := strings.Join(details, "; ")
+	if !strings.Contains(plan, "idx_telegram_settings_webhook_secret") {
+		t.Fatalf("webhook lookup does not use its index, query plan: %s", plan)
+	}
+}
+
 func TestDecision2PlaintextRowStillAccepted(t *testing.T) {
 	a := newTelegramTestApp(t)
 	user, _ := defaultAdminUserAndMailbox(t, a)

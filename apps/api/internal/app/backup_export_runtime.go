@@ -78,10 +78,25 @@ func sanitizeBackupExportRuntime(ctx context.Context, copyPath string) (omittedJ
 		return 0, errBackupExportRuntime
 	}
 	defer tx.Rollback()
-	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM system_settings WHERE substr("key",1,?)=?`, len(backupJobPrefix), backupJobPrefix).Scan(&omittedJobs); err != nil {
+	// Literal, case-sensitive GLOB prefixes let SQLite seek the binary key
+	// index. Keep job deletion separate so its row count excludes all other
+	// execution state without a second pass over the job keys.
+	jobs, err := tx.ExecContext(ctx, `DELETE FROM system_settings WHERE "key" GLOB '`+backupJobPrefix+`*'`)
+	if err != nil {
+		if ctx.Err() != nil {
+			return 0, ctx.Err()
+		}
 		return 0, errBackupExportRuntime
 	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM system_settings WHERE "key"=? OR "key"=? OR substr("key",1,?)=? OR substr("key",1,?)=? OR substr("key",1,?)=? OR substr("key",1,?)=?`, backupRegistryKey, backupSchedulesKey, len(backupJobPrefix), backupJobPrefix, len(backupDriveOAuthPrefix), backupDriveOAuthPrefix, len(backupTransferPrefix), backupTransferPrefix, len("backup.discovery.v1."), "backup.discovery.v1."); err != nil {
+	count, err := jobs.RowsAffected()
+	if err != nil || count < 0 || int64(int(count)) != count {
+		return 0, errBackupExportRuntime
+	}
+	omittedJobs = int(count)
+	if _, err := tx.ExecContext(ctx, `DELETE FROM system_settings WHERE "key" IN (?,?)
+ OR "key" GLOB '`+backupDriveOAuthPrefix+`*'
+ OR "key" GLOB '`+backupTransferPrefix+`*'
+ OR "key" GLOB '`+backupDiscoveryPrefix+`*'`, backupRegistryKey, backupSchedulesKey); err != nil {
 		if ctx.Err() != nil {
 			return 0, ctx.Err()
 		}

@@ -41,7 +41,12 @@ func rebuildBackupDraft(ctx context.Context, frozen backupSnapshotQuery, message
 	if len(drivers) > 0 {
 		driver = drivers[0]
 	}
-	query := `SELECT
+	// Check thread headers before materializing them, too. Only older
+	// SQLite snapshots can lack these columns.
+	const threadLengths = `COALESCE(length(CAST(m.reply_to AS BLOB)),0)+
+  COALESCE(length(CAST(m.in_reply_to AS BLOB)),0)+COALESCE(length(CAST(m.msg_references AS BLOB)),0)+`
+	measure := func(extra string) error {
+		query := `SELECT ` + extra + `
 		length(CAST(m.subject AS BLOB))+length(CAST(m.from_addr AS BLOB))+length(CAST(m.from_name AS BLOB))+
 		length(CAST(m.to_addrs AS BLOB))+length(CAST(m.cc_addrs AS BLOB))+length(CAST(m.bcc_addrs AS BLOB))+length(CAST(m.message_id AS BLOB)),
 		length(CAST(m.body_text AS BLOB))+length(CAST(m.body_html AS BLOB))
@@ -50,8 +55,18 @@ func rebuildBackupDraft(ctx context.Context, frozen backupSnapshotQuery, message
 		WHERE m.id=? AND lower(f.name)='drafts' AND f.role='drafts'
 		AND NOT EXISTS(SELECT 1 FROM external_imap_messages em WHERE em.local_message_id=m.id)
 		AND NOT EXISTS(SELECT 1 FROM external_imap_folder_states efs WHERE efs.local_folder_id=f.id)`
-	query = backupNativeLengthSQL(query, driver)
-	err := frozen.QueryRowContext(ctx, query, messageID).Scan(&headerBytes, &bodyBytes)
+		return frozen.QueryRowContext(ctx, backupNativeLengthSQL(query, driver), messageID).Scan(&headerBytes, &bodyBytes)
+	}
+	threads := `COALESCE(reply_to,''),COALESCE(in_reply_to,''),COALESCE(msg_references,'')`
+	err := measure(threadLengths)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) && driver == databaseDriverSQLite {
+		var columns int
+		if schemaErr := frozen.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info('messages') WHERE name IN ('reply_to','in_reply_to','msg_references')`).Scan(&columns); schemaErr != nil || columns == 3 {
+			return nil, errBackupDraftInvalid
+		}
+		threads = `'','',''`
+		err = measure("")
+	}
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, errBackupNotDraft
 	}
@@ -65,27 +80,16 @@ func rebuildBackupDraft(ctx context.Context, frozen backupSnapshotQuery, message
 	if estimated > maxMIMEBytes {
 		return nil, errBackupDraftLimit
 	}
-	msg, err := storedMessageByIDWithQuery(ctx, frozen, messageID)
-	if err != nil {
-		return nil, errBackupDraftInvalid
-	}
-	// storedMessageByIDWithQuery 是给旧 schema 用的公共查询，不带 .177 之后新增的
-	// 线程头与 Reply-To。单独取一次：旧冻结库没有这些列时只是不写这几个头，不能因此
-	// 把整份草稿判无效；但列存在时查询或扫描失败必须报错，不能静默丢掉会话线索。
-	var replyTo, inReplyTo, references string
-	if err := frozen.QueryRowContext(ctx, `SELECT COALESCE(reply_to,''),COALESCE(in_reply_to,''),COALESCE(msg_references,'') FROM messages WHERE id=?`, messageID).Scan(&replyTo, &inReplyTo, &references); err != nil {
-		// 只有确认旧 schema 缺少这些列时才跳过；其他错误仍应让备份失败。
-		var threadColumns int
-		if schemaErr := frozen.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info('messages') WHERE name IN ('reply_to','in_reply_to','msg_references')`).Scan(&threadColumns); schemaErr != nil || threadColumns == 3 {
-			return nil, errBackupDraftInvalid
-		}
-	} else {
-		msg.ReplyTo, msg.InReplyTo, msg.References = replyTo, inReplyTo, references
-	}
-	// The normal getter deliberately tolerates malformed address JSON. A backup
-	// must fail instead of silently losing draft recipients during reconstruction.
+	// Read just the MIME inputs once. Unlike the general message getter,
+	// reject malformed recipient JSON instead of dropping addresses.
+	var msg MIMEMessage
 	var addresses [3]string
-	if err := frozen.QueryRowContext(ctx, `SELECT to_addrs,cc_addrs,bcc_addrs FROM messages WHERE id=?`, messageID).Scan(&addresses[0], &addresses[1], &addresses[2]); err != nil {
+	var sent, received string
+	err = frozen.QueryRowContext(ctx, `SELECT subject,from_addr,from_name,to_addrs,cc_addrs,bcc_addrs,
+  message_id,body_text,body_html,sent_at,received_at,`+threads+` FROM messages WHERE id=?`, messageID).Scan(
+		&msg.Subject, &msg.From, &msg.FromName, &addresses[0], &addresses[1], &addresses[2],
+		&msg.MessageID, &msg.Text, &msg.HTML, &sent, &received, &msg.ReplyTo, &msg.InReplyTo, &msg.References)
+	if err != nil {
 		return nil, errBackupDraftInvalid
 	}
 	for i, target := range []*[]string{&msg.To, &msg.CC, &msg.BCC} {
@@ -93,15 +97,39 @@ func rebuildBackupDraft(ctx context.Context, frozen backupSnapshotQuery, message
 			return nil, errBackupDraftInvalid
 		}
 	}
-	date := msg.SentAt
-	if date.IsZero() {
-		date = msg.ReceivedAt
+	msg.Date = parseTime(sent)
+	if msg.Date.IsZero() {
+		msg.Date = parseTime(received)
 	}
-	if date.IsZero() {
+	if msg.Date.IsZero() {
 		return nil, errBackupDraftInvalid // Never manufacture a current-time date.
 	}
+	msg.Attachments, err = backupDraftAttachments(ctx, frozen, messageID, sourceDataDir, snapshotData, driver, estimated, maxMIMEBytes)
+	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	result, err := BuildMIME(msg)
+	if err != nil {
+		return nil, errBackupDraftInvalid
+	}
+	// 草稿必须保留密送收件人：BuildMIME 不写 Bcc（收件人副本不能带），
+	// 与写 maildir 的 buildPrivateMIME 一致，在这里补到私有副本上。
+	result = privateMIMECopy(result, msg.BCC)
+	if int64(len(result)) > maxMIMEBytes {
+		return nil, errBackupDraftLimit
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+func backupDraftAttachments(ctx context.Context, frozen backupSnapshotQuery, messageID, sourceDataDir string, snapshotData *os.Root, driver string, estimated, maxMIMEBytes int64) ([]AttachmentInput, error) {
 	var count, minimum, total, nameBytes, typeBytes, pathBytes int64
-	query = `SELECT count(*),COALESCE(min(size_bytes),0),COALESCE(sum(size_bytes),0),
+	query := `SELECT count(*),COALESCE(min(size_bytes),0),COALESCE(sum(size_bytes),0),
 		COALESCE(max(length(CAST(filename AS BLOB))),0),COALESCE(max(length(CAST(content_type AS BLOB))),0),
 		COALESCE(max(length(CAST(storage_path AS BLOB))),0) FROM attachments WHERE message_id=?`
 	if err := frozen.QueryRowContext(ctx, backupNativeLengthSQL(query, driver), messageID).Scan(&count, &minimum, &total, &nameBytes, &typeBytes, &pathBytes); err != nil {
@@ -110,12 +138,15 @@ func rebuildBackupDraft(ctx context.Context, frozen backupSnapshotQuery, message
 	if count > 1024 || minimum < 0 || total < 0 || total > maxMIMEBytes/2 || nameBytes > 4096 || typeBytes > 4096 || pathBytes > 4096 {
 		return nil, errBackupDraftLimit
 	}
+	if count == 0 {
+		return nil, nil
+	}
 	rows, err := frozen.QueryContext(ctx, `SELECT filename,content_type,storage_path,size_bytes FROM attachments WHERE message_id=? ORDER BY filename,id`, messageID)
 	if err != nil {
 		return nil, errBackupDraftInvalid
 	}
 	defer rows.Close()
-	attachments := []AttachmentInput{}
+	attachments := make([]AttachmentInput, 0, count)
 	for rows.Next() {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -150,25 +181,7 @@ func rebuildBackupDraft(ctx context.Context, frozen backupSnapshotQuery, message
 	if rows.Err() != nil || int64(len(attachments)) != count {
 		return nil, errBackupDraftInvalid
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	result, err := BuildMIME(MIMEMessage{From: msg.From, FromName: msg.FromName, To: msg.To, CC: msg.CC, BCC: msg.BCC,
-		Subject: msg.Subject, Text: msg.BodyText, HTML: msg.BodyHTML, MessageID: msg.MessageID, Date: date,
-		ReplyTo: msg.ReplyTo, InReplyTo: msg.InReplyTo, References: msg.References, Attachments: attachments})
-	if err != nil {
-		return nil, errBackupDraftInvalid
-	}
-	// 草稿必须保留密送收件人：BuildMIME 不写 Bcc（收件人副本不能带），
-	// 与写 maildir 的 buildPrivateMIME 一致，在这里补到私有副本上。
-	result = privateMIMECopy(result, msg.BCC)
-	if int64(len(result)) > maxMIMEBytes {
-		return nil, errBackupDraftLimit
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	return result, nil
+	return attachments, nil
 }
 
 func backupDraftID(value string) bool {

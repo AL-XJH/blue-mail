@@ -2,11 +2,50 @@ package acmedns
 
 import (
 	"context"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 )
+
+func TestProbeHTTP01RejectsPrivateAndMixedDNSAnswers(t *testing.T) {
+	for _, addresses := range [][]net.IP{{net.ParseIP("127.0.0.1")}, {net.ParseIP("8.8.8.8"), net.ParseIP("10.0.0.1")}} {
+		dialCalled := false
+		err := probeHTTP01With(context.Background(), "challenge.example", "token", "key", func(context.Context, string, string) ([]net.IP, error) { return addresses, nil }, func(context.Context, string, string) (net.Conn, error) { dialCalled = true; return nil, nil })
+		if err == nil {
+			t.Fatalf("addresses %v should be rejected", addresses)
+		}
+		if dialCalled {
+			t.Fatal("dial must not run for a private or mixed DNS answer")
+		}
+	}
+}
+
+func TestProbeHTTP01DoesNotFollowRedirects(t *testing.T) {
+	redirected := false
+	destination := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { redirected = true }))
+	defer destination.Close()
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, destination.URL, http.StatusFound)
+	}))
+	defer origin.Close()
+	_, port, err := net.SplitHostPort(strings.TrimPrefix(origin.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = probeHTTP01With(context.Background(), "challenge.example", "token", "key", func(context.Context, string, string) ([]net.IP, error) { return []net.IP{net.ParseIP("8.8.8.8")}, nil }, func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, network, net.JoinHostPort("127.0.0.1", port))
+	})
+	if err == nil || !strings.Contains(err.Error(), "返回 HTTP 302") {
+		t.Fatalf("probe error = %v, want redirect status", err)
+	}
+	if redirected {
+		t.Fatal("probe followed redirect")
+	}
+}
 
 func TestNormalizeChallenge(t *testing.T) {
 	cases := []struct {
@@ -75,5 +114,56 @@ func TestPresentHTTP01RequiresWebroot(t *testing.T) {
 		t.Fatal("webroot 为空时应当报错")
 	} else if !strings.Contains(err.Error(), "webroot") {
 		t.Fatalf("错误信息应提到 webroot，实际: %v", err)
+	}
+}
+
+func TestPresentHTTP01PreservesOtherOrders(t *testing.T) {
+	root := t.TempDir()
+	const token = "tok-duplicate_1"
+	path := HTTP01FilePath(root, token)
+	present := func(value string) (func(context.Context) error, error) {
+		return presentHTTP01(t.Context(), root, "mail.example.com", token, value, nil)
+	}
+	remove, err := present("first")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer remove(t.Context())
+	if _, err := present("second"); err == nil {
+		t.Fatal("duplicate presentation overwrote active order")
+	}
+	if body, err := os.ReadFile(path); err != nil || string(body) != "first" {
+		t.Fatal("first order changed", err)
+	}
+	if err := os.Rename(path, path+".old"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("replacement"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := remove(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if body, err := os.ReadFile(path); err != nil || string(body) != "replacement" {
+		t.Fatal("stale cleanup removed replacement", err)
+	}
+}
+
+func TestPresentHTTP01RejectsInvalidOrCancelledChallenges(t *testing.T) {
+	root := t.TempDir()
+	for _, token := range []string{"", ".", "part/part", "abc=", "bad token"} {
+		if _, err := presentHTTP01(t.Context(), root, "mail.example.com", token, "unused", nil); err == nil {
+			t.Fatalf("accepted token %q", token)
+		}
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := presentHTTP01(ctx, root, "mail.example.com", "cancelled", "unused", nil); err != context.Canceled {
+		t.Fatalf("cancelled presentation returned %v", err)
+	}
+	if entries, err := os.ReadDir(root); err != nil || len(entries) != 0 {
+		t.Fatalf("unexpected challenge files: %v %v", entries, err)
 	}
 }

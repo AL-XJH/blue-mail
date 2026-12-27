@@ -1,8 +1,7 @@
 import * as React from "react"
-import { Clock3 } from "lucide-react"
+import { ChevronDown, Clock3 } from "lucide-react"
 
 import {
-  defaultScheduledSendValue,
   scheduledSendPresets,
   toDateTimeLocalValue,
 } from "@/components/mail-schedule-utils"
@@ -16,17 +15,21 @@ import {
 } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
-import { useToast } from "@/hooks/use-toast"
+import { toast } from "@/hooks/use-toast"
 import { uiText, useLanguage as useUiLanguage } from "@/lib/language"
 import { cn } from "@/lib/utils"
+import {
+  recipientKey,
+  reviewRecipients,
+  type RecipientRange,
+  type ReviewedRecipient,
+} from "@/lib/compose-recipients"
+import { relativeScheduledTime, scheduledTimeFeedback } from "@/lib/compose-schedule"
 
 // 输入框只精确到分钟，最小可选时间按分钟向上取整，
 // 避免原生 min 允许的时间落在提交校验的拒绝区间里。
-function minimumSendTime() {
-  const date = new Date(Date.now() + 60_000)
-  date.setSeconds(0, 0)
-  date.setMinutes(date.getMinutes() + 1)
-  return date
+function minimumSendTime(now: number) {
+  return new Date((Math.floor(now / 60_000) + 2) * 60_000)
 }
 
 export function ComposeField({
@@ -53,6 +56,142 @@ export function ComposeField({
   )
 }
 
+const recipientLabels = { to: "收件人", cc: "抄送", bcc: "密送" }
+
+export function RecipientReview({
+  to,
+  cc,
+  bcc,
+  count,
+  invalid,
+  duplicates,
+  onLocate,
+  onMove,
+}: {
+  to: string
+  cc: string
+  bcc: string
+  count: number
+  invalid: number
+  duplicates: number
+  onLocate: (range: RecipientRange) => void
+  onMove: (item: ReviewedRecipient, target: RecipientRange["name"]) => void
+}) {
+  const [open, setOpen] = React.useState(false)
+  const [moving, setMoving] = React.useState<ReviewedRecipient>()
+  const [limit, setLimit] = React.useState(50)
+  // 未展开时不重扫地址。展开后优先显示需核对的项，原输入和实际投递顺序不变。
+  const items = React.useMemo(() => {
+    if (!open) return []
+    const rows = reviewRecipients({ to, cc, bcc })
+    return rows.sort(
+      (a, b) => Number(a.valid) - Number(b.valid) || Number(b.duplicate) - Number(a.duplicate)
+    )
+  }, [open, to, cc, bcc])
+  const copies = React.useMemo(() => {
+    if (!moving || !duplicates) return 0
+    const key = recipientKey(moving.address)
+    return items.filter((item) => recipientKey(item.address) === key).length
+  }, [items, moving, duplicates])
+  return (
+    <div className="shrink-0 border-b border-border/70 px-4 py-1 text-xs sm:px-6">
+      <Button
+        type="button"
+        variant="ghost"
+        size="sm"
+        className="h-auto max-w-full flex-wrap justify-start gap-x-2 px-1 py-1 text-xs"
+        aria-expanded={open}
+        onClick={() => {
+          setOpen(!open)
+          setMoving(undefined)
+          setLimit(50)
+        }}
+      >
+        <ChevronDown className={cn("size-3.5", open && "rotate-180")} />
+        {uiText("核对收件人 · {0} 个不同地址", [count])}
+        {duplicates > 0 && <span>{uiText("{0} 项重复", [duplicates])}</span>}
+        {invalid > 0 && (
+          <span className="text-destructive">{uiText("{0} 项格式不完整", [invalid])}</span>
+        )}
+      </Button>
+      {open && (
+        <div className="max-h-44 overflow-y-auto py-1">
+          <p className="mb-1 px-1 text-muted-foreground">
+            {uiText(invalid ? "点击地址可定位并编辑，修正格式后可移动地址" : "点击地址可定位并编辑")}
+          </p>
+          {items.slice(0, limit).map((item) => {
+            const { address, range, valid, duplicate } = item
+            return (
+              <div key={range.name + range.start}>
+                <div className="flex items-center gap-1">
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    className="h-auto min-h-8 min-w-0 flex-1 justify-start gap-2 px-1 text-left text-xs font-normal"
+                    onClick={() => {
+                      setOpen(false)
+                      setMoving(undefined)
+                      onLocate(range)
+                    }}
+                  >
+                    <span className="shrink-0 text-muted-foreground">{uiText(recipientLabels[range.name])}</span>
+                    <bdi className="min-w-0 flex-1 break-all whitespace-normal">{address}</bdi>
+                    {!valid && <span className="shrink-0 text-destructive">{uiText("格式不完整")}</span>}
+                    {duplicate && <span className="shrink-0 text-muted-foreground">{uiText("重复")}</span>}
+                  </Button>
+                  {!invalid && (
+                    <Button
+                      type="button"
+                      variant="link"
+                      size="sm"
+                      className="h-8 shrink-0 px-2"
+                      aria-expanded={moving === item}
+                      aria-label={uiText("移动{0}中的 {1}", [uiText(recipientLabels[range.name]), address])}
+                      onClick={() => setMoving(moving === item ? undefined : item)}
+                    >
+                      {uiText(moving === item ? "取消" : "移动")}
+                    </Button>
+                  )}
+                </div>
+                {moving === item && (
+                  <div className="rounded-lg bg-muted/60 px-2 py-1">
+                    {copies > 1 && <p>{uiText("同一邮箱的 {0} 项会合并为选中的地址。", [copies])}</p>}
+                    {range.name === "bcc" && (
+                      <p>{uiText("移出密送后，普通群发时其他收件人可见此地址。")}</p>
+                    )}
+                    {(["to", "cc", "bcc"] as const).map((target) => target !== range.name && (
+                      <Button
+                        key={target}
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        className="h-8 px-2 text-brand"
+                        onClick={() => {
+                          setMoving(undefined)
+                          setOpen(false)
+                          onMove(item, target)
+                        }}
+                      >
+                        {uiText("移至{0}", [uiText(recipientLabels[target])])}
+                      </Button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )
+          })}
+          {items.length > limit && (
+            <Button type="button" variant="link" size="sm" onClick={() => setLimit(limit + 50)}>
+              {uiText("显示更多（剩余 {0} 项）", [items.length - limit])}
+            </Button>
+          )}
+        </div>
+      )}
+    </div>
+  )
+}
+
 export function ScheduleSendDialog({
   open,
   pending,
@@ -68,37 +207,45 @@ export function ScheduleSendDialog({
 
   const [value, setValue] = React.useState("")
   const [presetLabel, setPresetLabel] = React.useState("")
-  const { toast } = useToast()
+  const [presetInstant, setPresetInstant] = React.useState<number>()
   // 对话框可能长时间开着，预设与最小可选时间需要随当前时间刷新，
   // 否则「30 分钟后」会变成过去时间。
-  const [, setNow] = React.useState(Date.now)
+  const [now, setNow] = React.useState(Date.now)
   React.useEffect(() => {
     if (!open) return
-    const timer = window.setInterval(() => setNow(Date.now()), 30_000)
-    return () => window.clearInterval(timer)
+    const refresh = () => setNow(Date.now())
+    const timer = window.setInterval(refresh, 30_000)
+    window.addEventListener("focus", refresh)
+    return () => {
+      window.clearInterval(timer)
+      window.removeEventListener("focus", refresh)
+    }
   }, [open])
   const presets = open ? scheduledSendPresets() : []
-  const minimumSendAt = minimumSendTime()
+  const minimumSendAt = minimumSendTime(now)
+  const feedback = scheduledTimeFeedback(value, now, presetInstant)
 
   React.useEffect(() => {
     if (open) {
-      setValue(defaultScheduledSendValue())
+      const current = Date.now()
+      setNow(current)
+      const initial = relativeScheduledTime(30, current, 5)
+      setValue(initial.value)
+      setPresetInstant(initial.instant)
       setPresetLabel("")
     }
   }, [open])
 
   function submit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    const date = new Date(value)
-    if (!value || Number.isNaN(date.getTime()) || !date.getTime()) {
-      toast({ title: uiText("请选择发送时间") })
+    const current = Date.now()
+    const result = scheduledTimeFeedback(value, current, presetInstant)
+    if (!result.ok) {
+      setNow(current)
+      toast({ title: uiText(result.message) })
       return
     }
-    if (date.getTime() < minimumSendAt.getTime() || date.getTime() <= Date.now()) {
-      toast({ title: uiText("发送时间需要晚于当前时间") })
-      return
-    }
-    onConfirm(date.toISOString())
+    onConfirm(result.date.toISOString())
   }
 
   return (
@@ -113,11 +260,22 @@ export function ScheduleSendDialog({
               <Button
                 type="button"
                 key={preset.label}
+                aria-pressed={presetLabel === preset.label}
                 variant={presetLabel === preset.label ? "secondary" : "outline"}
                 className="justify-start font-normal"
                 onClick={() => {
-                  const fresh = scheduledSendPresets().find((item) => item.label === preset.label)
-                  setValue(fresh ? fresh.value : preset.value)
+                  const current = Date.now()
+                  setNow(current)
+                  const minutes = preset.label === "30 分钟后" ? 30 : preset.label === "2 小时后" ? 120 : 0
+                  if (minutes) {
+                    const relative = relativeScheduledTime(minutes, current)
+                    setValue(relative.value)
+                    setPresetInstant(relative.instant)
+                  } else {
+                    const fresh = scheduledSendPresets().find((item) => item.label === preset.label)
+                    setValue(fresh ? fresh.value : preset.value)
+                    setPresetInstant(undefined)
+                  }
                   setPresetLabel(preset.label)
                 }}
               >
@@ -131,13 +289,24 @@ export function ScheduleSendDialog({
             <Input
               id="schedule-send-at"
               type="datetime-local"
+              aria-invalid={!feedback.ok}
+              aria-describedby="schedule-send-feedback"
               value={value}
-              min={toDateTimeLocalValue(minimumSendAt)}
+              min={presetInstant === undefined ? toDateTimeLocalValue(minimumSendAt) : undefined}
               onChange={(event) => {
+                setNow(Date.now())
                 setValue(event.target.value)
+                setPresetInstant(undefined)
                 setPresetLabel("")
               }}
             />
+            <p
+              id="schedule-send-feedback"
+              role="status"
+              className={cn("text-sm", feedback.ok ? "text-muted-foreground" : "text-destructive")}
+            >
+              {uiText(feedback.message)}
+            </p>
           </div>
           <DialogFooter>
             <Button
@@ -148,7 +317,7 @@ export function ScheduleSendDialog({
             >
               {uiText("取消")}
             </Button>
-            <Button type="submit" disabled={pending}>
+            <Button type="submit" disabled={pending || !feedback.ok}>
               {pending ? uiText("正在设置...") : uiText("确认定时")}
             </Button>
           </DialogFooter>
@@ -214,7 +383,7 @@ export function InsertContentDialog({
 }: {
   state: InsertDialogState | null
   onOpenChange: (open: boolean) => void
-  onConfirm: (value: InsertDialogValue) => void
+  onConfirm: (value: InsertDialogValue) => boolean
 }) {
   useUiLanguage()
 
@@ -222,7 +391,6 @@ export function InsertContentDialog({
   const [url, setUrl] = React.useState("")
   const [text, setText] = React.useState("")
   const [alt, setAlt] = React.useState("")
-  const { toast } = useToast()
 
   React.useEffect(() => {
     if (!state) return
@@ -237,7 +405,14 @@ export function InsertContentDialog({
       toast({ title: uiText(kind === "link" ? "请输入链接地址" : "请输入图片地址") })
       return
     }
-    onConfirm({ url, text, alt })
+    if (!onConfirm({ url, text, alt })) {
+      toast({
+        title: uiText(
+          kind === "link" ? "无法插入链接，请检查地址。" : "无法插入图片，请检查地址。"
+        ),
+      })
+      return
+    }
     onOpenChange(false)
   }
 

@@ -2,7 +2,9 @@ package app
 
 import (
 	"context"
+	"net/http"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 )
@@ -134,5 +136,108 @@ func TestSyncDueExternalIMAPAccountsReleasesConnectionBeforeSync(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestExternalIMAPAccountChangesDuringSync(t *testing.T) {
+	a, _, admin := newExternalReadSyncTestApp(t)
+	user, mb := defaultAdminUserAndMailbox(t, a)
+	id, _, ids := seedExternalReadSyncAccount(t, a, mb.ID, user.ID, true, []uint32{41})
+	url := "/api/me/external-imap-accounts/" + id
+	update := map[string]any{"mailboxId": mb.ID, "name": "replacement", "host": "imap.example.test", "username": "new@example.test", "password": "test-new-password", "tlsMode": externalIMAPTLS, "storageMode": externalIMAPStorageLocal}
+	// LIST 尚未返回时变更账号。旧连接还会写入快照和游标，必须先让本次同步结束。
+	factory := &externalIMAPWorkerTestFactory{client: &externalIMAPWorkerTestClient{listFolders: func(context.Context) ([]externalIMAPRemoteFolder, error) {
+		if code := admin.do(http.MethodPost, url, update, nil); code != http.StatusConflict {
+			t.Errorf("replace during sync returned %d", code)
+		}
+		if code := admin.do(http.MethodDelete, url, nil, nil); code != http.StatusConflict {
+			t.Errorf("delete during sync returned %d", code)
+		}
+		return []externalIMAPRemoteFolder{{Name: "INBOX", UIDValidity: 7}}, nil
+	}}}
+	a.externalIMAP = factory
+	if _, err := a.syncExternalIMAPAccount(t.Context(), id); err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	if err := a.db.QueryRow("SELECT count(*) FROM external_imap_messages WHERE account_id=? AND local_message_id=?", id, ids[0]).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("lost original mapping: count=%d err=%v", count, err)
+	}
+	if code := admin.do(http.MethodPost, url, update, nil); code != http.StatusOK {
+		t.Fatalf("replace after sync returned %d", code)
+	}
+	if err := a.db.QueryRow("SELECT count(*) FROM external_imap_folder_states WHERE account_id=?", id).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("replacement retained cursor: count=%d err=%v", count, err)
+	}
+	if code := admin.do(http.MethodDelete, url, nil, nil); code != http.StatusOK {
+		t.Fatalf("delete after sync returned %d", code)
+	}
+}
+
+func seedExternalIMAPPoll(tb testing.TB, a *App, n int) {
+	tb.Helper()
+	_, err := a.db.Exec(`WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<?)
+ INSERT INTO external_imap_accounts(id,user_id,mailbox_id,name,host,port,tls_mode,username,password_ciphertext,last_sync_at,created_at,updated_at)
+ SELECT printf('poll-%05d',i),mb.user_id,mb.id,'poll','imap.example.test',993,'tls','test','unused',
+ CASE WHEN i%2=0 THEN printf('2025-01-01T00:00:00.%09dZ',i) END,printf('2025-01-01T00:00:00.%09dZ',i), '2025-01-01T00:00:00Z'
+ FROM seq CROSS JOIN (SELECT id,user_id FROM mailboxes LIMIT 1) mb`, n)
+	if err != nil {
+		tb.Fatal(err)
+	}
+}
+
+func BenchmarkExternalIMAPWorkerPoll(b *testing.B) {
+	a := benchNewApp(b)
+	calls := countDeliverySQL(b, a)
+	seedExternalIMAPPoll(b, a, 10000)
+	calls.Store(0)
+	for b.Loop() {
+		ids, err := a.dueExternalIMAPAccountIDs(b.Context())
+		if err != nil || len(ids) != 10 || ids[0] != "poll-00001" || ids[9] != "poll-00010" {
+			b.Fatalf("ids=%v err=%v", ids, err)
+		}
+	}
+	b.ReportMetric(float64(calls.Load())/float64(b.N), "sql/op")
+}
+
+func TestExternalIMAPWorkerPollOrder(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	seedExternalIMAPPoll(t, a, 16)
+	for _, stmt := range []string{
+		"UPDATE external_imap_accounts SET last_status='reauth' WHERE id='poll-00001'",
+		"UPDATE external_imap_accounts SET enabled=0 WHERE id='poll-00002'",
+		"UPDATE external_imap_accounts SET storage_mode='remote' WHERE id='poll-00003'",
+		"UPDATE external_imap_accounts SET last_sync_at='2026-01-01T00:00:00Z' WHERE id='poll-00004'",
+		"UPDATE external_imap_accounts SET last_sync_at='2024-01-01T00:00:00Z' WHERE id IN ('poll-00015','poll-00016')",
+	} {
+		if _, err := a.db.Exec(stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ids, err := a.dueExternalIMAPAccountIDs(t.Context())
+	want := []string{"poll-00015", "poll-00016", "poll-00005", "poll-00006", "poll-00007", "poll-00008", "poll-00009", "poll-00010", "poll-00011", "poll-00012"}
+	if err != nil || !reflect.DeepEqual(ids, want) {
+		t.Fatalf("poll=%v want=%v err=%v", ids, want, err)
+	}
+	rows, err := a.db.Query("EXPLAIN QUERY PLAN " + externalIMAPPollSQL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var plan string
+	for rows.Next() {
+		var id, parent, unused int
+		var detail string
+		if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
+			t.Fatal(err)
+		}
+		plan += detail + " | "
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(plan, "idx_external_imap_poll") || strings.Contains(plan, "TEMP B-TREE") {
+		t.Errorf("expected ordered worker poll, got %s", plan)
 	}
 }

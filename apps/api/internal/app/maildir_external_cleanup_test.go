@@ -95,3 +95,77 @@ func TestMaildirCleanupTombstonesDroppedExternalImport(t *testing.T) {
 		t.Fatalf("folder cursor reset to %d after an IMAP-client deletion, want 42", lastUID)
 	}
 }
+
+func TestMaildirCleanupIsolatesScheduledBatchesAndRollsBack(t *testing.T) {
+	a, mailboxID, _, _, _ := maildirCrashFixture(t)
+	stopTestWorkers(a)
+	ctx := t.Context()
+	mb, err := a.mailboxByID(ctx, mailboxID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	drafts, err := a.ensureFolder(ctx, mailboxID, "Drafts")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, _ := insertCrashFixtureMessage(t, a, mailboxID, drafts, "<cleanup-draft@example.test>")
+	if err := os.Remove(trackedRawPath(t, a, id)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.db.Exec(`UPDATE messages SET updated_at='2001-01-01' WHERE id=?`, id); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.db.Exec(`INSERT INTO users(id,email,display_name,role,password_hash,disabled,created_at,updated_at) VALUES('other','other@example.test','Other','user','x',0,'','')`); err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range []struct {
+		id, user string
+		draft    any
+	}{{"primary", mb.UserID, id}, {"sibling", mb.UserID, nil}, {"foreign", "other", nil}} {
+		if _, err := a.db.Exec(`INSERT INTO scheduled_sends(id,user_id,mailbox_id,draft_id,batch_id,payload_json,send_at,created_at,updated_at) VALUES(?,?,?,?,'same-batch','{}','2099-01-01','','')`, row.id, row.user, mailboxID, row.draft); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, err := a.scheduledSendBatchDraftID(ctx, "other", mailboxID, "same-batch"); err != nil || got != "" {
+		t.Fatalf("foreign batch saw draft %q: %v", got, err)
+	}
+	if _, err := a.db.Exec(`CREATE TRIGGER block_cancel BEFORE UPDATE OF status ON scheduled_sends BEGIN SELECT RAISE(ABORT,'cancel failed'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if n, _, err := a.cleanupMissingMaildirMessages(ctx, nil, nil, nil, true, nil); err == nil || n != 0 {
+		t.Fatalf("failed cancellation deleted %d, err=%v", n, err)
+	}
+	if _, err := a.db.Exec("DROP TRIGGER block_cancel"); err != nil {
+		t.Fatal(err)
+	}
+	// 取消成功后，文件夹版本更新失败也不能丢掉草稿和整批排期。
+	if _, err := a.db.Exec(`CREATE TRIGGER block_cleanup_modseq BEFORE UPDATE OF highest_modseq ON folders BEGIN SELECT RAISE(ABORT,'modseq failed'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if n, changed, err := a.cleanupMissingMaildirMessages(ctx, nil, nil, nil, true, nil); err == nil || n != 0 || len(changed) != 0 {
+		t.Fatalf("modseq failure deleted %d changed=%v err=%v", n, changed, err)
+	}
+	var pending int
+	if err := a.db.QueryRow(`SELECT COUNT(*) FROM scheduled_sends WHERE status='pending' AND (id='sibling' OR (id='primary' AND draft_id=?))`, id).Scan(&pending); err != nil || pending != 2 {
+		t.Fatalf("pending=%d err=%v", pending, err)
+	}
+	if _, err := a.db.Exec("DROP TRIGGER block_cleanup_modseq"); err != nil {
+		t.Fatal(err)
+	}
+	var before, after int64
+	if err := a.db.QueryRow("SELECT highest_modseq FROM folders WHERE id=?", drafts).Scan(&before); err != nil {
+		t.Fatal(err)
+	}
+	if n, _, err := a.cleanupMissingMaildirMessages(ctx, nil, nil, nil, true, nil); err != nil || n != 1 {
+		t.Fatalf("retry deleted %d, err=%v", n, err)
+	}
+	if err := a.db.QueryRow("SELECT highest_modseq FROM folders WHERE id=?", drafts).Scan(&after); err != nil || after != before+1 {
+		t.Fatalf("modseq %d -> %d err=%v", before, after, err)
+	}
+	for key, want := range map[string]string{"primary": "canceled", "sibling": "canceled", "foreign": "pending"} {
+		var status string
+		if err := a.db.QueryRow("SELECT status FROM scheduled_sends WHERE id=?", key).Scan(&status); err != nil || status != want {
+			t.Fatalf("%s status=%q want=%q err=%v", key, status, want, err)
+		}
+	}
+}

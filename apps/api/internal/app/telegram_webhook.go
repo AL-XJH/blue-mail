@@ -54,6 +54,12 @@ func telegramWebhookSecretMatches(stored, presented string) bool {
 // migrateTelegramWebhookSecrets 把历史明文 webhook_secret 就地改写为 sha256:<hex>。
 // 幂等：只处理无前缀的非空值，UPDATE 带旧值条件防并发覆盖；日志只记行数。
 func (a *App) migrateTelegramWebhookSecrets(ctx context.Context) error {
+	// Every webhook request resolves a setting by its stored hash (with the
+	// plaintext value retained for migration compatibility). Keep this lookup
+	// indexed as the number of configured Telegram accounts grows.
+	if _, err := a.db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_telegram_settings_webhook_secret ON telegram_notification_settings(webhook_secret)`); err != nil {
+		return err
+	}
 	rows, err := a.db.QueryContext(ctx, `SELECT user_id,webhook_secret FROM telegram_notification_settings
 		WHERE webhook_secret<>'' AND substr(webhook_secret,1,7)<>'sha256:'`)
 	if err != nil {

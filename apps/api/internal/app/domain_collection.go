@@ -116,14 +116,13 @@ func (a *App) handleSetDomainCollection(w http.ResponseWriter, r *http.Request) 
 	}
 	id := chi.URLParam(r, "id")
 	req.TargetMailboxID = strings.TrimSpace(req.TargetMailboxID)
-	tx, err := a.db.BeginTx(r.Context(), nil)
-	if err != nil {
-		respondError(w, 500, "failed to start transaction")
+	tx := a.beginAdminMutation(w, r, PermissionDomainsUpdate, "domains:write")
+	if tx == nil {
 		return
 	}
 	defer tx.Rollback()
 	// Acquire the domain write lock before checking the destination or current rule.
-	_, err = tx.ExecContext(r.Context(), "UPDATE domains SET status=status WHERE id=?", id)
+	_, err := tx.ExecContext(r.Context(), "UPDATE domains SET status=status WHERE id=?", id)
 	if err != nil {
 		respondError(w, 500, "failed to lock domain")
 		return
@@ -144,9 +143,13 @@ func (a *App) handleSetDomainCollection(w http.ResponseWriter, r *http.Request) 
 		}
 		var targetStatus, targetDomainStatus, targetAddress string
 		var targetOwnerDisabled int
-		err := tx.QueryRowContext(r.Context(), `SELECT m.status,d.status,u.disabled,m.address
+		query := `SELECT m.status,d.status,u.disabled,m.address
     FROM mailboxes m JOIN domains d ON d.id=m.domain_id JOIN users u ON u.id=m.user_id
-    WHERE m.id=?`, req.TargetMailboxID).Scan(&targetStatus, &targetDomainStatus, &targetOwnerDisabled, &targetAddress)
+    WHERE m.id=?`
+		if a.config().DBDriver == databaseDriverMySQL || a.config().DBDriver == databaseDriverPostgres {
+			query += " FOR UPDATE"
+		}
+		err := tx.QueryRowContext(r.Context(), query, req.TargetMailboxID).Scan(&targetStatus, &targetDomainStatus, &targetOwnerDisabled, &targetAddress)
 		if errors.Is(err, sql.ErrNoRows) {
 			respondError(w, 400, "collection target mailbox not found")
 			return
@@ -216,19 +219,28 @@ func (a *App) handleSetDomainCollection(w http.ResponseWriter, r *http.Request) 
 
 // Guards are applied before destructive handlers remove associated mail or files.
 func (a *App) collectionTargetInUse(ctx context.Context, kind, id string) error {
+	return a.collectionTargetInUseWith(ctx, a.db, kind, id)
+}
+
+func (a *App) collectionTargetInUseWith(ctx context.Context, db dbQueryer, kind, id string) error {
 	clauses := map[string]string{"mailbox": "m.id=?", "user": "m.user_id=?", "domain": "m.domain_id=?"}
 	clause, ok := clauses[kind]
 	if !ok {
 		return errors.New("invalid collection resource")
 	}
+	query := "SELECT 1 FROM domain_collections c JOIN mailboxes m ON m.id=c.target_mailbox_id WHERE " + clause + " LIMIT 1"
+	if a.config().DBDriver == databaseDriverMySQL {
+		query += " FOR UPDATE"
+	}
 	var n int
-	if err := a.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM domain_collections c JOIN mailboxes m ON m.id=c.target_mailbox_id WHERE "+clause, id).Scan(&n); err != nil {
+	err := db.QueryRowContext(ctx, query, id).Scan(&n)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
 		return err
 	}
-	if n > 0 {
-		return errCollectionTargetInUse
-	}
-	return nil
+	return errCollectionTargetInUse
 }
 
 func (a *App) collectionAliasAllowed(ctx context.Context, source, destination string, enabled bool) error {

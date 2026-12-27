@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -113,10 +114,7 @@ func TestExternalIMAPCleanupRemovesOrphanMappings(t *testing.T) {
 	}
 }
 
-// 重新接入（换服务器/换账号/切存储模式）会逐封 deleteMessage 清本地数据，
-// 那条路径会给每封已导入邮件写远端 UID 墓碑；随后游标归零要整箱重扫，
-// 墓碑留着就把所有邮件当成「用户删过」跳过——邮箱清空、状态还是 ok。
-// 清理必须把墓碑与文件夹快照一起带走。
+// 重新接入后游标归零，旧服务器的墓碑与文件夹快照都不再适用。
 func TestExternalIMAPReconnectCleanupClearsTombstonesAndSnapshot(t *testing.T) {
 	a := newTestApp(t)
 	_, mailbox := defaultAdminUserAndMailbox(t, a)
@@ -925,5 +923,171 @@ func TestApplyMessageDeleteRemovesExternalTwins(t *testing.T) {
 	}
 	if remaining != 0 {
 		t.Fatalf("remaining copies outside Trash = %d, want 0", remaining)
+	}
+}
+
+// externalIMAPDeletedUIDs 返回某文件夹在指定 UIDVALIDITY 下被本地删掉的 UID。
+// UIDVALIDITY 变了以后 UID 空间重建，旧墓碑不再适用。
+func (a *App) externalIMAPDeletedUIDs(ctx context.Context, accountID, folder string, uidValidity uint32) (map[uint32]bool, error) {
+	out := map[uint32]bool{}
+	if uidValidity == 0 {
+		return out, nil
+	}
+	rows, err := a.db.QueryContext(ctx, `SELECT uid FROM external_imap_deleted_messages
+		WHERE account_id=? AND remote_folder=? AND uid_validity=?`, accountID, folder, uidValidity)
+	if err != nil {
+		// 墓碑读失败不能当成「没有墓碑」：那样用户本地删掉的邮件会在下一轮
+		// 被重新导回来。宁可这一轮同步失败（下一轮重试），也不 fail-open。
+		return nil, fmt.Errorf("external imap tombstones read failed: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var uid uint32
+		if err := rows.Scan(&uid); err != nil {
+			return nil, fmt.Errorf("external imap tombstone scan failed: %w", err)
+		}
+		out[uid] = true
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("external imap tombstones read failed: %w", err)
+	}
+	return out, nil
+}
+
+func TestExternalIMAPDistinctUIDsWithRepeatedMessageID(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	_, account := seedExternalIMAPUIDBatch(t, a, 0)
+	ctx := t.Context()
+	const mid = "<repeated@example.test>"
+	insert := func(folder string, uid uint32) string {
+		t.Helper()
+		id, err := a.ensureFolder(ctx, account.MailboxID, "Mirror "+folder)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := a.saveExternalIMAPFolderState(ctx, account.ID, folder, id, 7, 0, queueTimestamp(a.now())); err != nil {
+			t.Fatal(err)
+		}
+		msg := storedMessage{MailboxID: account.MailboxID, FolderID: id, MessageID: mid, From: "sender@example.test", BodyText: fmt.Sprintf("body %d", uid)}
+		copyID, _, err := a.insertExternalIMAPMessageOnce(ctx, account, folder, externalIMAPRemoteMessage{UID: uid, UIDValidity: 7}, msg, nil, false, folder == "All Mail")
+		if err != nil || copyID == "" {
+			t.Fatalf("%s uid %d: id=%q err=%v", folder, uid, copyID, err)
+		}
+		return copyID
+	}
+	first := insert("All Mail", 1)
+	if id := insert("INBOX", 1); id != first {
+		t.Fatalf("first inbox copy=%s want %s", id, first)
+	}
+	second := insert("INBOX", 2)
+	if second == first {
+		t.Error("second inbox UID lost its own copy")
+	}
+	if id := insert("All Mail", 2); id != second {
+		t.Errorf("second all-mail copy=%s want %s", id, second)
+	}
+	if id := insert("All Mail", 3); id == first || id == second {
+		t.Error("mirror fallback collapsed a third UID")
+	}
+	var copies int
+	if err := a.db.QueryRow("SELECT COUNT(DISTINCT body_text) FROM messages WHERE message_id=?", mid).Scan(&copies); err != nil || copies != 3 {
+		t.Fatalf("distinct bodies=%d err=%v", copies, err)
+	}
+}
+
+func TestExternalIMAPCleanupKeepsOtherAccountCopy(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	user, mb := defaultAdminUserAndMailbox(t, a)
+	first, folder, ids := seedExternalReadSyncAccount(t, a, mb.ID, user.ID, true, []uint32{7, 8})
+	second, _, _ := seedExternalReadSyncAccount(t, a, mb.ID, user.ID, true, nil)
+	if _, err := a.db.Exec(`INSERT INTO external_imap_messages(account_id,remote_folder,uid_validity,uid,local_message_id,created_at,updated_at)
+ SELECT ?,remote_folder,uid_validity,uid,local_message_id,created_at,updated_at FROM external_imap_messages WHERE account_id=? AND uid=7`, second, first); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.deleteExternalIMAPLocalData(t.Context(), first, user.ID); err != nil {
+		t.Fatal(err)
+	}
+	var copies, own, other, tombstones int
+	if err := a.db.QueryRow(`SELECT (SELECT COUNT(*) FROM messages WHERE folder_id=?),
+  (SELECT COUNT(*) FROM external_imap_messages WHERE account_id=?),
+  (SELECT COUNT(*) FROM external_imap_messages WHERE account_id=? AND local_message_id=?),
+  (SELECT COUNT(*) FROM external_imap_deleted_messages WHERE account_id=?)`, folder, first, second, ids[0], second).Scan(&copies, &own, &other, &tombstones); err != nil || copies != 1 || own != 0 || other != 1 || tombstones != 0 {
+		t.Fatalf("copies=%d own=%d other=%d tombstones=%d err=%v", copies, own, other, tombstones, err)
+	}
+	if err := a.deleteExternalIMAPLocalData(t.Context(), second, user.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.db.QueryRow(`SELECT COUNT(*) FROM messages WHERE id IN (?,?)`, ids[0], ids[1]).Scan(&copies); err != nil || copies != 0 {
+		t.Fatalf("remaining copies=%d err=%v", copies, err)
+	}
+}
+
+func TestExternalIMAPCleanupRollbackOnDeleteFailure(t *testing.T) {
+	for _, op := range []string{"reconnect", "delete", "account delete"} {
+		t.Run(op, func(t *testing.T) {
+			a, _, admin := newExternalReadSyncTestApp(t)
+			user, mb := defaultAdminUserAndMailbox(t, a)
+			id, _, ids := seedExternalReadSyncAccount(t, a, mb.ID, user.ID, true, []uint32{41})
+			file := filepath.Join(a.config().DataDir, "attachments", ids[0], "file.txt")
+			if err := os.MkdirAll(filepath.Dir(file), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(file, []byte("keep"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			stamp := queueTimestamp(a.now())
+			for _, draft := range []any{ids[0], nil} {
+				if _, err := a.db.Exec(`INSERT INTO scheduled_sends(id,user_id,mailbox_id,draft_id,batch_id,payload_json,send_at,status,created_at,updated_at)
+ VALUES(?,?,?,?,'cleanup','{}',?,'pending',?,?)`, newID("sch"), user.ID, mb.ID, draft, queueTimestamp(a.now().Add(time.Hour)), stamp, stamp); err != nil {
+					t.Fatal(err)
+				}
+			}
+			checkBatch := func(status, payload string) {
+				t.Helper()
+				var n int
+				if err := a.db.QueryRow(`SELECT COUNT(*) FROM scheduled_sends WHERE batch_id='cleanup' AND status=? AND payload_json=?`, status, payload).Scan(&n); err != nil || n != 2 {
+					t.Fatalf("batch status=%q count=%d err=%v", status, n, err)
+				}
+			}
+			trigger := `CREATE TRIGGER block_copy BEFORE DELETE ON messages BEGIN SELECT RAISE(ABORT,'unable to delete'); END`
+			if op == "account delete" {
+				trigger = `CREATE TRIGGER block_copy BEFORE DELETE ON external_imap_accounts BEGIN SELECT RAISE(ABORT,'account busy'); END`
+			}
+			if _, err := a.db.Exec(trigger); err != nil {
+				t.Fatal(err)
+			}
+			url := "/api/me/external-imap-accounts/" + id
+			method := http.MethodDelete
+			var body any
+			if op == "reconnect" {
+				method = http.MethodPost
+				body = map[string]any{"mailboxId": mb.ID, "name": "replacement", "host": "imap.example.test", "username": "new@example.test", "password": "test-new-password", "tlsMode": externalIMAPTLS, "storageMode": externalIMAPStorageLocal}
+			}
+			if code := admin.do(method, url, body, nil); code != http.StatusInternalServerError {
+				t.Errorf("status=%d", code)
+			}
+			var username string
+			var mappings, states int
+			if err := a.db.QueryRow(`SELECT username,(SELECT COUNT(*) FROM external_imap_messages WHERE account_id=a.id AND local_message_id=?),
+ (SELECT COUNT(*) FROM external_imap_folder_states WHERE account_id=a.id AND last_uid=100) FROM external_imap_accounts a WHERE id=?`, ids[0], id).Scan(&username, &mappings, &states); err != nil || username != "remote@example.test" || mappings != 1 || states != 1 {
+				t.Errorf("username=%s mappings=%d states=%d err=%v", username, mappings, states, err)
+			}
+			checkBatch("pending", "{}")
+			if data, err := os.ReadFile(file); err != nil || string(data) != "keep" {
+				t.Fatalf("attachment lost: %v", err)
+			}
+			if _, err := a.db.Exec("DROP TRIGGER block_copy"); err != nil {
+				t.Fatal(err)
+			}
+			if code := admin.do(method, url, body, nil); code != http.StatusOK {
+				t.Fatalf("retry status=%d", code)
+			}
+			checkBatch("canceled", "")
+			if _, err := os.Stat(file); !os.IsNotExist(err) {
+				t.Fatalf("attachment survived cleanup: %v", err)
+			}
+		})
 	}
 }

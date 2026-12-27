@@ -37,18 +37,23 @@ export function BackupRetentionPanel({
   onSaved: () => Promise<unknown>
 }) {
   useLanguage()
-  const [editor, setEditor] = React.useState<{ count: string } | null>(null)
+  const [editor, setEditor] = React.useState<{
+    count: string
+    destinationId: string
+    revision: string
+  } | null>(null)
   const [confirmed, setConfirmed] = React.useState(false)
   const [pending, setPending] = React.useState(false)
   const [error, setError] = React.useState<UiText>("")
   const busy = React.useRef(false)
-  const latestRevision = React.useRef(revision)
   const id = React.useId()
-  latestRevision.current = revision
+  // 确认清理只对打开弹窗时的地点和配置版本有效，后台刷新不能替用户重新确认。
+  const stale =
+    !!editor && (editor.destinationId !== destination.id || editor.revision !== revision)
 
   async function submit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (!editor || busy.current) return
+    if (!editor || busy.current || !editable || stale) return
     const value = String(new FormData(event.currentTarget).get("keepLast") || "")
     if (!isValidKeepLast(value, maxKeepLast)) {
       setError(uiMessage("请填写 0 至 {0} 的整数", [maxKeepLast]))
@@ -62,8 +67,8 @@ export function BackupRetentionPanel({
     setPending(true)
     setError("")
     try {
-      await api.updateBackupRetention(destination.id, {
-        revision: latestRevision.current,
+      await api.updateBackupRetention(editor.destinationId, {
+        revision: editor.revision,
         keepLast: Number(value),
         confirm: confirmed,
       })
@@ -96,7 +101,11 @@ export function BackupRetentionPanel({
             size="sm"
             disabled={!editable || pending}
             onClick={() => {
-              setEditor({ count: String(destination.keepLast || 0) })
+              setEditor({
+                count: String(destination.keepLast || 0),
+                destinationId: destination.id,
+                revision,
+              })
               setConfirmed(false)
               setError("")
             }}
@@ -158,9 +167,9 @@ export function BackupRetentionPanel({
                 </Label>
               </div>
             )}
-            {error && (
+            {(stale || error) && (
               <div role="alert" className="text-sm text-destructive">
-                {uiText(error)}
+                {uiText(stale ? "备份配置已变化，请关闭弹窗并刷新后重试" : error)}
               </div>
             )}
             <DialogFooter>
@@ -174,7 +183,12 @@ export function BackupRetentionPanel({
               </Button>
               <Button
                 type="submit"
-                disabled={pending || (requiresConfirmation(editor?.count) && !confirmed)}
+                disabled={
+                  pending ||
+                  !editable ||
+                  stale ||
+                  (requiresConfirmation(editor?.count) && !confirmed)
+                }
               >
                 {uiText(pending ? "处理中..." : "保存")}
               </Button>

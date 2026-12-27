@@ -1,7 +1,8 @@
 import * as React from "react"
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
+import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { RefreshCcw } from "lucide-react"
 import { api } from "@/lib/api"
+import { refreshAfterWrite } from "@/lib/query-cache"
 import type {
   DomainACMEChallenge,
   DomainCertificatePayload,
@@ -10,7 +11,7 @@ import type {
   DomainDNSProvider,
 } from "@/lib/api-types"
 import { useMe } from "@/hooks/use-me"
-import { useToast } from "@/hooks/use-toast"
+import { toast } from "@/hooks/use-toast"
 import { hasPermission } from "@/lib/permissions"
 import { errorMessage } from "@/lib/ui-errors"
 import { cn, formatDateTime } from "@/lib/utils"
@@ -134,55 +135,89 @@ export function DomainCertificateSection() {
   const me = useMe()
   const user = me.data?.user
   const qc = useQueryClient()
-  const { toast } = useToast()
   const id = React.useId()
   const canView = hasPermission(user, "admin.settings.view")
   const canUpdate = hasPermission(user, "admin.settings.update")
+  // 离开证书页后请求仍可能进行，重进时也要锁住两个写入口。
+  const writing = useIsMutating({ mutationKey: certificateQueryKey }) > 0
+  const busy = () => qc.isMutating({ mutationKey: certificateQueryKey }) > 0
   const status = useQuery({
     queryKey: certificateQueryKey,
     queryFn: api.domainCertificate,
-    enabled: !!user && canView,
+    enabled: !!user && canView && !writing,
   })
   const [draft, setDraft] = React.useState<CertificateDraft | null>(null)
   // 表单只在首次加载和保存成功时按服务端快照回填。后台刷新（窗口聚焦等）只更新顶部只读区，
   // 不覆盖管理员正在编辑的内容。私钥和 Token 服务端不回显，保存后回填会清空这两个输入。
   React.useEffect(() => {
-    if (status.data && !draft) setDraft(draftFromStatus(status.data))
-  }, [status.data, draft])
+    // 重进时上一个实例可能仍在保存，失效的缓存也会在首次回查期间作为 data 返回。
+    if (canView && !writing && !draft && status.isSuccess && status.fetchStatus === "idle") {
+      setDraft(draftFromStatus(status.data))
+    }
+  }, [canView, writing, draft, status.data, status.isSuccess, status.fetchStatus])
+  const publishStatus = (next: DomainCertificateStatus) => {
+    // 保存前发起的状态查询不能覆盖写入响应。
+    void qc.cancelQueries({ queryKey: certificateQueryKey, exact: true })
+    qc.setQueryData(certificateQueryKey, next)
+  }
   const save = useMutation({
+    mutationKey: certificateQueryKey,
     mutationFn: (payload: DomainCertificatePayload) => api.saveDomainCertificate(payload),
     onSuccess: (next) => {
-      qc.setQueryData(certificateQueryKey, next)
+      publishStatus(next)
       setDraft(draftFromStatus(next))
       // 访问地址同时是系统设置里的 publicBaseUrl，系统设置与概览需要同步刷新。
-      qc.invalidateQueries({ queryKey: ["admin", "settings"] })
+      void refreshAfterWrite(qc, ["admin", "settings"])
+      void refreshAfterWrite(qc, ["public-settings"])
+      void refreshAfterWrite(qc, ["dns-records"])
       toast({ title: "域名证书设置已保存" })
     },
   })
   const renew = useMutation({
+    mutationKey: certificateQueryKey,
     mutationFn: () => api.renewDomainCertificate(),
     onSuccess: (next) => {
-      qc.setQueryData(certificateQueryKey, next)
+      publishStatus(next)
       toast({ title: "证书已续期" })
     },
   })
 
   if (!canView) return null
   if (!status.data || !draft) {
+    if (status.isError && !writing) {
+      return (
+        <div role="alert" className="flex items-center gap-3 text-sm text-destructive">
+          {errorMessage(status.error)}
+          <Button
+            type="button"
+            variant="outline"
+            disabled={status.isFetching}
+            onClick={() => void status.refetch()}
+          >
+            重试
+          </Button>
+        </div>
+      )
+    }
     return (
-      <p className="text-sm text-muted-foreground">
-        {status.isError ? errorMessage(status.error) : "加载中..."}
+      <p role="status" className="text-sm text-muted-foreground">
+        加载中...
       </p>
     )
   }
 
   const current = status.data
-  const locked = !canUpdate || save.isPending
+  const locked = !canUpdate || writing
   const needsSecret = draft.source === "manual" || draft.source === "acme_dns"
-  const saveBlocked = locked || (needsSecret && !current.secretKeyConfigured)
   // 已保存的 Token 属于原服务商，切换服务商后必须重新填写。
-  const providerChanged =
-    !!current.acme.dnsProvider && draft.dnsProvider !== current.acme.dnsProvider
+  const canReuseToken =
+    current.acme.apiTokenConfigured && draft.dnsProvider === current.acme.dnsProvider
+  const tokenRequired =
+    draft.source === "acme_dns" && draft.challenge === "dns-01" && !canReuseToken
+  const saveBlocked =
+    locked ||
+    (needsSecret && !current.secretKeyConfigured) ||
+    (tokenRequired && !draft.dnsApiToken.trim())
   const mutationError = save.isError ? save.error : renew.isError ? renew.error : null
   const expiry = current.certificate ? formatLocalDate(current.certificate.notAfter) : "未配置"
   const lastRenewed = current.acme.lastRenewedAt
@@ -193,12 +228,13 @@ export function DomainCertificateSection() {
     setDraft((prev) => (prev ? { ...prev, ...patch } : prev))
   const onSubmit = (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault()
-    if (saveBlocked) return
+    if (saveBlocked || busy()) return
     save.reset()
     renew.reset()
     save.mutate(buildPayload(draft))
   }
   const onRenew = () => {
+    if (locked || busy()) return
     save.reset()
     renew.reset()
     renew.mutate()
@@ -210,13 +246,7 @@ export function DomainCertificateSection() {
         <CardHeader className="flex-row items-center justify-between space-y-0">
           <CardTitle>当前状态</CardTitle>
           {current.source === "acme_dns" && canUpdate && (
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              disabled={renew.isPending || save.isPending}
-              onClick={onRenew}
-            >
+            <Button type="button" variant="outline" size="sm" disabled={locked} onClick={onRenew}>
               <RefreshCcw className={cn(renew.isPending && "animate-spin")} />
               {renew.isPending ? "续期中..." : "手动续期"}
             </Button>
@@ -397,7 +427,7 @@ export function DomainCertificateSection() {
                         value={draft.dnsProvider}
                         disabled={locked}
                         onValueChange={(value) =>
-                          update({ dnsProvider: value as DomainDNSProvider })
+                          update({ dnsProvider: value as DomainDNSProvider, dnsApiToken: "" })
                         }
                       >
                         <SelectTrigger id={`${id}-dns-provider`}>
@@ -414,16 +444,15 @@ export function DomainCertificateSection() {
                     </div>
                     <div className="space-y-2">
                       <Label htmlFor={`${id}-token`}>
-                        {providerChanged
-                          ? "API Token（切换服务商后必须重新填写）"
-                          : "API Token（留空则保持不变）"}
+                        {canReuseToken ? "API Token（留空则保持不变）" : "API Token（必填）"}
                       </Label>
                       <Input
                         id={`${id}-token`}
                         type="password"
+                        required={tokenRequired}
                         autoComplete="off"
                         placeholder={
-                          current.acme.apiTokenConfigured && !providerChanged
+                          canReuseToken
                             ? current.acme.apiTokenHint || "已配置"
                             : dnsTokenFormats[draft.dnsProvider]
                         }

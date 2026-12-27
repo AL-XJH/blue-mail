@@ -7,6 +7,25 @@ import (
 	"time"
 )
 
+func TestSelectExternalIMAPFolderPreservesCaseSensitiveNames(t *testing.T) {
+	folders := []externalIMAPRemoteFolder{
+		{Name: "Archive", UIDValidity: 11},
+		{Name: "archive", UIDValidity: 22},
+	}
+	selected, found, ambiguous := selectExternalIMAPFolder(folders, "archive")
+	if !found || ambiguous || selected.UIDValidity != 22 {
+		t.Fatalf("exact folder selection = (%+v, %v, %v), want lowercase folder", selected, found, ambiguous)
+	}
+	selected, found, ambiguous = selectExternalIMAPFolder(folders, "ARCHIVE")
+	if found || !ambiguous {
+		t.Fatalf("case-folded ambiguous selection = (%+v, %v, %v), want ambiguity", selected, found, ambiguous)
+	}
+	selected, found, ambiguous = selectExternalIMAPFolder(folders[:1], "ARCHIVE")
+	if !found || ambiguous || selected.UIDValidity != 11 {
+		t.Fatalf("unique compatibility selection = (%+v, %v, %v), want Archive", selected, found, ambiguous)
+	}
+}
+
 func reconcileTestFolder(t *testing.T, a *App, mailboxID, name, role string) string {
 	t.Helper()
 	id, err := a.ensureFolder(context.Background(), mailboxID, name)
@@ -155,5 +174,139 @@ func TestReconcileExternalIMAPFoldersIgnoresEmptyListing(t *testing.T) {
 	_ = a.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM external_imap_messages WHERE account_id=?`, accountID).Scan(&mappings)
 	if states != 1 || mappings != 1 {
 		t.Fatalf("empty listing must not delete anything: states=%d mappings=%d", states, mappings)
+	}
+}
+
+func TestMergeDetachedExternalIMAPFolderPreservesMappedDuplicateOnly(t *testing.T) {
+	a := newTestApp(t)
+	_, mailbox := defaultAdminUserAndMailbox(t, a)
+	target := reconcileTestFolder(t, a, mailbox.ID, "外部 · Archive", "archive")
+	orphan := reconcileTestFolder(t, a, mailbox.ID, "外部 · Archive（远端已删除）", "")
+	now := queueTimestamp(a.now())
+	if _, err := a.db.Exec(`INSERT INTO external_imap_accounts(id,user_id,mailbox_id,name,host,port,tls_mode,username,password_ciphertext,storage_mode,sync_read_state,enabled,last_status,created_at,updated_at)
+		VALUES('ximap_merge',?,?,?,'imap.example.test',993,?,'remote@example.test','ciphertext',?,1,1,'idle',?,?)`, mailbox.UserID, mailbox.ID, "merge", externalIMAPTLS, externalIMAPStorageLocal, now, now); err != nil {
+		t.Fatal(err)
+	}
+	reconcileTestMessage(t, a, mailbox.ID, orphan, "mapped@example.test")
+	reconcileTestMessage(t, a, mailbox.ID, orphan, "duplicate@example.test")
+	reconcileTestMessage(t, a, mailbox.ID, orphan, "ordinary@example.test")
+	reconcileTestMapping(t, a, "ximap_merge", "Archive", 7, 1, "mapped@example.test")
+
+	a.mergeDetachedExternalIMAPFolder(context.Background(), target, orphan, "外部 · Archive（远端已删除）", mailbox.ID, map[string]bool{
+		"mail_mapped@example.test":    true,
+		"mail_duplicate@example.test": true,
+	})
+
+	var targetCount, duplicateCount, orphanCount int
+	if err := a.db.QueryRow(`SELECT COUNT(*) FROM messages WHERE folder_id=?`, target).Scan(&targetCount); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.db.QueryRow(`SELECT COUNT(*) FROM messages WHERE id=?`, "mail_duplicate@example.test").Scan(&duplicateCount); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.db.QueryRow(`SELECT COUNT(*) FROM folders WHERE id=?`, orphan).Scan(&orphanCount); err != nil {
+		t.Fatal(err)
+	}
+	if targetCount != 2 || duplicateCount != 0 || orphanCount != 0 {
+		t.Fatalf("merge target=%d duplicate=%d orphan=%d, want 2, 0, 0", targetCount, duplicateCount, orphanCount)
+	}
+}
+
+func BenchmarkExternalIMAPRenameOverlap(b *testing.B) {
+	a := benchNewApp(b)
+	calls := countDeliverySQL(b, a)
+	_, account := seedExternalIMAPUIDBatch(b, a, 1000)
+	src, dst := "INBOX", "Renamed"
+	var total int64
+	for b.Loop() {
+		b.StopTimer()
+		if _, err := a.db.Exec(`INSERT INTO external_imap_messages(account_id,remote_folder,uid_validity,uid,local_message_id,created_at,updated_at)
+ SELECT account_id,?,uid_validity,uid,'copy-'||uid,created_at,updated_at FROM external_imap_messages WHERE account_id=? AND remote_folder=?`, dst, account.ID, src); err != nil {
+			b.Fatal(err)
+		}
+		calls.Store(0)
+		b.StartTimer()
+		a.renameExternalIMAPFolderState(b.Context(), account, externalIMAPFolderStateRow{RemoteFolder: src}, dst)
+		total += calls.Load()
+		src, dst = dst, src
+	}
+	b.ReportMetric(float64(total)/float64(b.N), "sql/op")
+	var kept int
+	if err := a.db.QueryRow(`SELECT COUNT(*) FROM external_imap_messages WHERE remote_folder=? AND local_message_id=''`, src).Scan(&kept); err != nil || kept != 500 {
+		b.Fatalf("kept=%d err=%v", kept, err)
+	}
+}
+
+func TestExternalIMAPRenameConflictsScopedAndAtomic(t *testing.T) {
+	a := newTestApp(t)
+	calls := countDeliverySQL(t, a)
+	_, account := seedExternalIMAPUIDBatch(t, a, 1000)
+	if _, err := a.db.Exec(`INSERT INTO external_imap_messages(account_id,remote_folder,uid_validity,uid,local_message_id,created_at,updated_at)
+ SELECT account_id,'New',uid_validity,uid,'copy-'||uid,created_at,updated_at FROM external_imap_messages WHERE account_id=?`, account.ID); err != nil {
+		t.Fatal(err)
+	}
+	reconcileTestMapping(t, a, account.ID, "New", 8, 1, "other-validity")
+	reconcileTestMapping(t, a, account.ID, "New", 7, 2, "other-uid")
+	reconcileTestMapping(t, a, account.ID, "Other", 7, 1, "other-folder")
+	tx, err := a.db.BeginTx(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	calls.Store(0)
+	ids, err := a.deleteExternalIMAPRenameConflicts(t.Context(), tx, account.ID, "INBOX", "New")
+	if err != nil || len(ids) != 500 || !ids["copy-1"] || !ids["copy-999"] || calls.Load() != 1 {
+		t.Fatalf("IDs=%d SQL=%d err=%v", len(ids), calls.Load(), err)
+	}
+	var kept int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM external_imap_messages WHERE remote_folder='INBOX' OR local_message_id LIKE 'mail_%'`).Scan(&kept); err != nil || kept != 503 {
+		t.Fatalf("kept=%d err=%v", kept, err)
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.db.QueryRow(`SELECT COUNT(*) FROM external_imap_messages WHERE remote_folder='New'`).Scan(&kept); err != nil || kept != 502 {
+		t.Fatalf("rollback count=%d err=%v", kept, err)
+	}
+}
+
+func TestExternalIMAPRenameMergesPendingTombstonesAndPreferences(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	_, account := seedExternalIMAPUIDBatch(t, a, 0)
+	ctx := t.Context()
+	local := reconcileTestFolder(t, a, account.MailboxID, "Old mirror", "")
+	reconcileTestState(t, a, account.ID, "Old", local, 7)
+	stamp := queueTimestamp(a.now())
+	for _, name := range []string{"Old", "New"} {
+		start := 1
+		if name == "New" {
+			start = 2
+		}
+		for uid := start; uid <= start+1; uid++ {
+			if _, err := a.db.Exec(`INSERT INTO external_imap_pending_fetches(account_id,remote_folder,uid_validity,uid,attempts,next_attempt_at,created_at,updated_at) VALUES(?,?,7,?,?,?,?,?)`, account.ID, name, uid, start, stamp, stamp, stamp); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := a.db.Exec(`INSERT INTO external_imap_deleted_messages(account_id,remote_folder,uid_validity,uid,created_at) VALUES(?,?,7,?,?)`, account.ID, name, uid+10, stamp); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := a.replaceExternalIMAPHiddenFolders(ctx, account.ID, []string{"New"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.db.Exec("INSERT INTO external_imap_folder_order(account_id,remote_folder,position,created_at) VALUES(?,'Old',2,?)", account.ID, stamp); err != nil {
+		t.Fatal(err)
+	}
+	a.reconcileExternalIMAPFolders(ctx, account, []externalIMAPRemoteFolder{{Name: "New", UIDValidity: 7}})
+	for table, want := range map[string]int{"external_imap_pending_fetches": 3, "external_imap_deleted_messages": 3, "external_imap_hidden_folders": 1, "external_imap_folder_order": 1, "external_imap_folder_states": 1} {
+		var old, current int
+		if err := a.db.QueryRow("SELECT COUNT(CASE WHEN remote_folder='Old' THEN 1 END), COUNT(CASE WHEN remote_folder='New' THEN 1 END) FROM "+table+" WHERE account_id=?", account.ID).Scan(&old, &current); err != nil || old != 0 || current != want {
+			t.Errorf("%s old=%d new=%d want=%d err=%v", table, old, current, want, err)
+		}
+	}
+	var attempts int
+	if err := a.db.QueryRow("SELECT attempts FROM external_imap_pending_fetches WHERE account_id=? AND remote_folder='New' AND uid=2", account.ID).Scan(&attempts); err != nil || attempts != 2 {
+		t.Errorf("target retry attempts=%d err=%v", attempts, err)
 	}
 }

@@ -1,13 +1,25 @@
 import { uiText } from "@/lib/language"
-import DOMPurify from "dompurify"
+import { isPlausibleRecipient, mailboxAddressKey, storedRecipientInput } from "./compose-recipients"
 
-import type { Attachment, MailMessage } from "@/lib/api-types"
+import type { AllowedSender, Attachment, MailMessage } from "@/lib/api-types"
 import type { Language } from "@/lib/language"
 import { decodeMimeHeader, generateLabelColor } from "@/lib/utils"
 
 // 标签颜色优先用服务端存的值（seek.li 就是这么做的），缺失时才按名字哈希兜底。
 export function labelDotColor(label: { name: string; color?: string | null }): string {
   return label.color || generateLabelColor(label.name).backgroundColor
+}
+
+// 聚合邮箱中的同名标签可能有不同 ID。菜单展开后只扫描一次已分配标签。
+export function mailLabelMembership(labels: MailMessage["labels"]) {
+  const ids = new Set<string>()
+  const names = new Set<string>()
+  for (const label of labels || []) {
+    ids.add(label.id)
+    names.add(label.name.trim().toLowerCase())
+  }
+  return (label: { id: string; name: string }) =>
+    ids.has(label.id) || names.has(label.name.trim().toLowerCase())
 }
 
 export function senderDisplayName(message: MailMessage) {
@@ -32,7 +44,58 @@ export function senderTitle(message: MailMessage) {
   return name ? `${name} <${from}>` : from
 }
 
-export function attachmentHref(message: MailMessage, attachmentId: string) {
+type AttachmentSource = Pick<MailMessage, "id" | "externalAccountId">
+
+// 本地下载接口仅凭附件 ID 定位文件。先核对所属邮件，避免误用其他邮件的附件。
+// 点路径段会改变请求目标，孤立的 UTF-16 代理码元会导致 encodeURIComponent 抛错。
+function validAttachmentSegment(value: string) {
+  return (
+    typeof value === "string" &&
+    !!value.trim() &&
+    value !== "." &&
+    value !== ".." &&
+    !/[\uD800-\uDFFF]/u.test(value)
+  )
+}
+
+export function matchesMailAttachment(message: AttachmentSource, attachment: Attachment) {
+  return (
+    validAttachmentSegment(message.id) &&
+    (!message.externalAccountId || validAttachmentSegment(message.externalAccountId)) &&
+    attachment?.messageId === message.id &&
+    validAttachmentSegment(attachment.id)
+  )
+}
+
+// 只筛选邮件自身的附件。异常项单独计数，不能因搜索而隐藏告警或参与命中数。
+export function filterMailAttachments(
+  message: AttachmentSource,
+  attachments: readonly Attachment[],
+  query: string
+) {
+  if (!Array.isArray(attachments)) return { matches: [], invalidCount: 1, total: 0 }
+  const terms = query.normalize("NFKC").toLowerCase().trim().split(/\s+/).filter(Boolean)
+  const matches: Attachment[] = []
+  let invalidCount = 0
+  for (const attachment of attachments) {
+    if (
+      !matchesMailAttachment(message, attachment) ||
+      typeof attachment.filename !== "string" ||
+      typeof attachment.contentType !== "string"
+    ) {
+      invalidCount += 1
+      continue
+    }
+    if (terms.length) {
+      const name = attachment.filename.normalize("NFKC").toLowerCase()
+      if (!terms.every((term) => name.includes(term))) continue
+    }
+    matches.push(attachment)
+  }
+  return { matches, invalidCount, total: attachments.length - invalidCount }
+}
+
+export function attachmentHref(message: AttachmentSource, attachmentId: string) {
   if (message.externalAccountId) {
     return `/api/mail/external-accounts/${encodeURIComponent(message.externalAccountId)}/attachments/${encodeURIComponent(message.id)}/${encodeURIComponent(attachmentId)}`
   }
@@ -50,24 +113,30 @@ const inlineImageTypes = new Set([
   "image/avif",
 ])
 
-function inlineImageHref(message: MailMessage, attachmentId: string) {
+function inlineImageHref(message: AttachmentSource, attachmentId: string) {
   return `${attachmentHref(message, attachmentId)}?inline=1`
 }
 
 // 建立 Content-ID → 内嵌图 URL 映射。正文里的 cid: 引用在入库时保留，
 // 由阅读器在构建 iframe 文档时替换成这里给出的地址。
 export function inlineImageSources(
-  message: MailMessage,
+  message: AttachmentSource & Pick<MailMessage, "attachments">,
   hrefFor?: (attachment: Attachment) => string
 ): Record<string, string> {
   // 用无原型对象：Content-ID 是发件人可控的字符串，`constructor`、
   // `__proto__` 这类键在普通对象上会命中原型属性，把正文里的
   // cid:constructor 改写成 "function Object() { [native code] }" 之类的垃圾 src。
   const sources: Record<string, string> = Object.create(null)
-  for (const attachment of message.attachments || []) {
-    const contentID = (attachment.contentId || "").trim()
+  if (!Array.isArray(message.attachments)) return sources
+  for (const attachment of message.attachments) {
+    if (
+      !matchesMailAttachment(message, attachment) ||
+      typeof attachment.contentId !== "string" ||
+      typeof attachment.contentType !== "string"
+    ) continue
+    const contentID = attachment.contentId.trim()
     if (!contentID) continue
-    const mediaType = (attachment.contentType || "").split(";")[0].trim().toLowerCase()
+    const mediaType = attachment.contentType.split(";")[0].trim().toLowerCase()
     if (!inlineImageTypes.has(mediaType)) continue
     const href = hrefFor ? hrefFor(attachment) : inlineImageHref(message, attachment.id)
     sources[contentID] = href
@@ -105,33 +174,86 @@ export function accountInitial(name: string, email?: string) {
   return (first || "蓝").toUpperCase()
 }
 
-export function stripHtml(html: string) {
-  // Never parse untrusted mail HTML into a *detached div*: Chrome still fetches
-  // <svg><image>, <video poster> and <picture><source> from an element that was
-  // never attached to the document. Inert DOMParser documents do not.
-  const doc = new DOMParser().parseFromString(DOMPurify.sanitize(html), "text/html")
-  const body = doc.body
-  if (!body) return ""
-  // textContent 会把块级边界吃掉（<p>a</p><p>b</p> → "ab"），摘要里的
-  // 词边界和段落关系都会粘连；按阅读顺序补回换行。
-  body.querySelectorAll("br").forEach((node) => node.replaceWith("\n"))
-  body
-    .querySelectorAll("p, div, blockquote, pre, li, tr, h1, h2, h3, h4, h5, h6")
-    .forEach((node) => {
-      node.append("\n")
-    })
-  return (body.textContent || "").trim()
-}
-
 export function senderAddress(message: MailMessage) {
   return extractAddress(message.from) || extractAddress(message.fromName || "")
 }
 
+// 空 mailboxId 在名单接口表示全局规则。仅使用邮件自身的归属和 From 地址，
+// 不把展示姓名、Reply-To 或侧栏邮箱当成授权依据。
+export async function allowMessageSender(
+  message: Pick<MailMessage, "from" | "mailboxId">,
+  owned: readonly { id: string }[],
+  create: (rule: Pick<AllowedSender, "mailboxId" | "email" | "reason">) => Promise<AllowedSender>
+) {
+  const mailboxId = message.mailboxId
+  if (!mailboxId?.trim() || !owned.some((item) => item.id === mailboxId)) {
+    throw new Error(uiText("无法确认邮件所属邮箱，请刷新后重试。"))
+  }
+  const email = extractAddress(message.from)
+  if (!isPlausibleRecipient(email) || email.includes("<")) {
+    throw new Error(uiText("无法识别发件人地址"))
+  }
+  const rule = await create({ mailboxId, email, reason: "" })
+  if (
+    rule?.mailboxId !== mailboxId ||
+    typeof rule.id !== "string" ||
+    !rule.id.trim() ||
+    typeof rule.email !== "string" ||
+    !sameEmailAddress(rule.email, email)
+  ) throw new Error(uiText("无法确认白名单操作结果，请刷新后核对。"))
+  return rule
+}
+
 export function extractAddress(value?: string) {
-  const text = decodeMimeHeader((value || "").trim())
-  if (!text) return ""
-  const bracketAddress = text.match(/<([^>]+)>/)?.[1]?.trim()
-  return bracketAddress || text
+  // 先解析原始头，再由展示层解码姓名。显示名中的编码词、引号和注释都可能
+  // 含有另一组 <地址>，不能把它当成回复目标或白名单地址。
+  const text = (value || "").trim()
+  let quoted = false
+  let commentDepth = 0
+  let bare = ""
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]
+    if (ch === "\\" && (quoted || commentDepth)) {
+      if (quoted) bare += text.slice(i, i + 2)
+      i++
+      continue
+    }
+    if (!quoted && ch === "(") {
+      commentDepth++
+      continue
+    }
+    if (commentDepth) {
+      if (ch === ")") commentDepth--
+      continue
+    }
+    if (ch === '"') quoted = !quoted
+    if (!quoted && ch === "<") {
+      const end = text.indexOf(">", i + 1)
+      return end === -1 ? "" : text.slice(i + 1, end).trim()
+    }
+    if (!quoted && (ch === "," || ch === ";")) break
+    bare += ch
+  }
+  return bare.trim()
+}
+
+export function sameEmailAddress(left: string, right: string) {
+  return mailboxAddressKey(left) === mailboxAddressKey(right)
+}
+
+// 复制出的地址也可能直接粘贴进写信框。每个已解析的地址只允许占一个收件人位置。
+export function readerAddressInput(addresses: string[]) {
+  if (!addresses.length || addresses.some((item) => item.includes("<") || !isPlausibleRecipient(item)))
+    return undefined
+  return storedRecipientInput(addresses)
+}
+
+// 展示 Reply-To 头中的首选地址。与写信框使用相同的解析和转义规则，
+// 避免复制后将含中文分隔符的地址拆成多项。回复自己时仍由 replyRecipients 选人。
+export function distinctReplyTo(replyTo: string | undefined, sender: string) {
+  const address = extractAddress(replyTo)
+  if (!address || sameEmailAddress(address, sender)) return undefined
+  return readerAddressInput([address])
 }
 
 // 回复时用来判断「收件人是不是自己」的地址集合。
@@ -141,21 +263,58 @@ export function extractAddress(value?: string) {
 export function replySelfAddresses(...values: (string | undefined)[]): Set<string> {
   const addresses = new Set<string>()
   for (const value of values) {
-    const address = extractAddress(value).trim().toLowerCase()
+    const address = mailboxAddressKey(extractAddress(value))
     if (address.includes("@")) addresses.add(address)
   }
   return addresses
 }
 
-export function firstRecipientOutsideSelf(
-  addresses: string[] | undefined,
-  self: ReadonlySet<string>
+// 回复自己发出的邮件时优先选原收件人，其次是抄送人。密送地址不能展开。
+export function replyRecipients(
+  message: Pick<MailMessage, "from" | "replyTo" | "to" | "cc">,
+  self: ReadonlySet<string>,
+  replyAll: boolean
 ) {
-  for (const value of addresses || []) {
-    const address = extractAddress(value) || (value || "").trim()
-    if (address && !self.has(address.toLowerCase())) return address
+  const primary = extractAddress(message.replyTo) || extractAddress(message.from)
+  const seen = new Set(self)
+  function take(values: string[], result: string[]) {
+    // 普通回复找到第一个非自身地址就结束，群发邮件无需解析其余 To/Cc。
+    for (const value of values) {
+      const address = extractAddress(value)
+      const key = mailboxAddressKey(address)
+      if (!key || seen.has(key)) continue
+      seen.add(key)
+      result.push(address)
+      if (!replyAll) break
+    }
   }
-  return ""
+  const to: string[] = []
+  const cc: string[] = []
+  const primaryKey = mailboxAddressKey(primary)
+  if (primaryKey && !seen.has(primaryKey)) {
+    seen.add(primaryKey)
+    to.push(primary)
+  }
+  if (replyAll || !to.length) take(message.to || [], to)
+  if (replyAll || !to.length) take(message.cc || [], cc)
+  // 只有抄送人时提一位作为主收件人。全是自己时才回退到原发件人。
+  if (!to.length) {
+    const fallback = cc.shift() || primary
+    if (fallback) to.push(fallback)
+  }
+  // Reply-To 可能是未经解析的原始头。去掉尖括号后，原本的一项可能在写信框
+  // 变成多个收件人。逐项核对实际提交边界，避免把私信发给额外的地址。
+  function joinAddresses(addresses: string[]) {
+    const value = storedRecipientInput(addresses)
+    if (value === undefined) {
+      throw new Error(uiText("回复地址包含无法识别的分隔符，请核对后手动填写收件人。"))
+    }
+    return value
+  }
+  return {
+    to: joinAddresses(to),
+    cc: replyAll ? joinAddresses(cc) : "",
+  }
 }
 
 // 外部账号的归档文件夹是「外部 · Gmail · 归档」这种镜像名，系统文件夹则是
@@ -211,4 +370,20 @@ export function isTrashFolder(folder: string) {
     "已删除邮件",
     "回收站",
   ].includes(leaf)
+}
+
+// 星标和标签列表可能跨文件夹，服务端按每封的实际位置决定是否永久删除。
+export function planMailDeletion(
+  rows: readonly Pick<MailMessage, "id" | "folder">[],
+  ids: readonly string[]
+) {
+  const remaining = new Set(ids)
+  const permanent: string[] = []
+  const move: string[] = []
+  for (const row of rows) {
+    if (!remaining.delete(row.id)) continue
+    if (isTrashFolder(row.folder)) permanent.push(row.id)
+    else move.push(row.id)
+  }
+  return { permanent, move }
 }

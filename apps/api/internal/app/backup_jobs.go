@@ -19,6 +19,7 @@ import (
 	"blue-mail-api/internal/backup/storage"
 )
 
+const backupQueueLimit = 16
 const backupRegistryKey = "backup.queue.v1"
 const backupJobPrefix = "backup.job.v1."
 const backupSQLTime = "2006-01-02T15:04:05.000000000Z"
@@ -118,6 +119,20 @@ type backupJobLocation struct {
 	FolderID string `json:"folderId,omitempty"`
 }
 
+// Only committed, uncancelled discovery and restore results can be used.
+func (job backupJob) resultReady() bool {
+	if job.Status != "succeeded" || job.CancelRequested {
+		return false
+	}
+	switch backupJobKind(job) {
+	case "restore":
+		return job.Restore != nil && job.Restore.Ready
+	case "discover":
+		return job.Discovery != nil && job.Discovery.Ready
+	}
+	return false
+}
+
 func backupJobResponse(job backupJob) backupJobView {
 	names := []string{}
 	locations := []backupJobLocation{}
@@ -150,10 +165,10 @@ func backupJobResponse(job backupJob) backupJobView {
 	}
 	view := backupJobView{Kind: kind, Phase: phase, Recipient: job.Recipient, Summary: job.Summary, ID: job.ID, Artifact: job.Artifact, Status: job.Status, CreatedAt: job.CreatedAt, StartedAt: job.StartedAt, CompletedAt: job.CompletedAt, DestinationNames: names, Locations: locations, Results: job.Results, CancelRequested: job.CancelRequested, ErrorCode: job.ErrorCode, Retention: job.Retention, Pruned: job.Pruned}
 	if job.Restore != nil {
-		view.Restore = &backupRestoreView{SourceJobID: job.Restore.SourceJobID, DestinationID: job.Restore.DestinationID, Manifest: job.Restore.Manifest, Ready: job.Restore.Ready}
+		view.Restore = &backupRestoreView{SourceJobID: job.Restore.SourceJobID, DestinationID: job.Restore.DestinationID, Manifest: job.Restore.Manifest, DiscoveryEntryID: job.Restore.DiscoveryEntryID, Ready: job.resultReady()}
 	}
 	if job.Discovery != nil {
-		view.Discovery = &backupDiscoveryView{Count: job.Discovery.Count, Ready: job.Discovery.Ready && job.Status == "succeeded", SourceFolderID: job.Discovery.SourceFolderID}
+		view.Discovery = &backupDiscoveryView{Count: job.Discovery.Count, Ready: job.resultReady(), SourceFolderID: job.Discovery.SourceFolderID}
 	}
 	view.Transfers, view.ResumeCount, view.CanResume, view.ResumeAudit = job.Transfers, job.ResumeCount, canResumeBackupUpload(job), job.ResumeAudit
 	return view
@@ -204,10 +219,52 @@ type backupRestoreState struct {
 }
 
 type backupRestoreView struct {
-	SourceJobID   string           `json:"sourceJobId"`
-	DestinationID string           `json:"destinationId"`
-	Manifest      *backup.Manifest `json:"manifest,omitempty"`
-	Ready         bool             `json:"ready"`
+	DiscoveryEntryID string           `json:"discoveryEntryId,omitempty"`
+	SourceJobID      string           `json:"sourceJobId"`
+	DestinationID    string           `json:"destinationId"`
+	Manifest         *backup.Manifest `json:"manifest,omitempty"`
+	Ready            bool             `json:"ready"`
+}
+
+// SQLite LIKE folds ASCII case and cannot use the binary primary key for this
+// prefix. Keep that matching behavior (including malformed job keys), while
+// indexing only history rows and preserving binary cursor order.
+const sqliteBackupJobPredicate = "substr(key,1,length('" + backupJobPrefix + "'))='" + backupJobPrefix + "' COLLATE NOCASE"
+const backupJobScanSize = 100
+
+type sealedBackupJob struct{ key, raw string }
+
+// A zero limit reads a single snapshot for the history API. Background tasks
+// release the connection between pages. Never hold it during decryption.
+func (a *App) readSealedBackupJobs(ctx context.Context, cursor string, limit int) ([]sealedBackupJob, error) {
+	driver := a.config().DBDriver
+	column := keyColumnSQL(driver)
+	query := "SELECT " + column + ",value FROM system_settings WHERE "
+	var args []any
+	if driver == databaseDriverSQLite {
+		query += sqliteBackupJobPredicate
+	} else {
+		query += column + " LIKE ?"
+		args = append(args, backupJobPrefix+"%")
+	}
+	if limit > 0 {
+		query += " AND " + column + ">? ORDER BY " + column + " LIMIT ?"
+		args = append(args, cursor, limit)
+	}
+	rows, err := a.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var page []sealedBackupJob
+	for rows.Next() {
+		var job sealedBackupJob
+		if err := rows.Scan(&job.key, &job.raw); err != nil {
+			return nil, err
+		}
+		page = append(page, job)
+	}
+	return page, rows.Err()
 }
 
 func (a *App) backupMasterKey() ([]byte, error) {
@@ -272,7 +329,7 @@ func (a *App) backupRegistry(ctx context.Context) (backupRegistry, string, error
 	if err != nil {
 		return value, "", err
 	}
-	if value.Version != 1 || len(value.Pending) > 16 || len(value.Success) > 64 {
+	if value.Version != 1 || len(value.Pending) > backupQueueLimit || len(value.Success) > 64 {
 		return value, "", errBackupInvalid
 	}
 	for _, id := range value.Pending {
@@ -335,15 +392,59 @@ func (a *App) backupCAS(ctx context.Context, db dbExecutor, key, previous string
 	return nil
 }
 
-// backupCASCompare 只校验行内容仍是 previous，不写回：用于「读过但没改」的守卫，
-// 避免无关事务把随机 nonce 重封装、把 revision 抖掉。
-func (a *App) backupCASCompare(ctx context.Context, db *sql.Tx, key, previous string) error {
-	column := keyColumnSQL(a.config().DBDriver)
-	var current string
-	err := db.QueryRowContext(ctx, `SELECT value FROM system_settings WHERE `+column+`=?`, key).Scan(&current)
-	if errors.Is(err, sql.ErrNoRows) {
+// The registry CAS (or locked comparison) pins the lease version, but a
+// blocked write can outlive that version's deadline. Check again after the
+// last write, while the registry is still locked, before publishing anything.
+func (a *App) endBackupLeaseWrite(tx *sql.Tx, until time.Time, err error) error {
+	if err == nil && !until.After(a.now()) {
+		err = errBackupConflict
+	}
+	if err != nil {
+		tx.Rollback()
+		return err
+	}
+	return tx.Commit()
+}
+
+// Lock settings in the same order for schedule edits and job admissions.
+// Comparing the password generation allows saving the same password again
+// without invalidating an existing binding when the ciphertext changes.
+func (a *App) checkBackupConfigurationTx(ctx context.Context, tx *sql.Tx, vaultRaw, recipient string) error {
+	if err := a.backupCASCompare(ctx, tx, backupDestinationSetting, vaultRaw); err != nil || recipient == "" {
+		return err
+	}
+	raw, err := a.backupSettingForUpdate(ctx, tx, backupEncryptionSetting)
+	if err != nil {
+		return err
+	}
+	var record backupEncryptionRecord
+	if err := a.backupOpen(backupEncryptionSetting, raw, &record); err != nil {
+		return err
+	}
+	if record.Version != 1 || record.Mode != "password" || !validStoredBackupPassword(record.Password) || "password:"+record.Generation != recipient {
 		return errBackupConflict
 	}
+	return nil
+}
+
+func (a *App) backupSettingForUpdate(ctx context.Context, db *sql.Tx, key string) (string, error) {
+	column := keyColumnSQL(a.config().DBDriver)
+	var current string
+	query := "SELECT value FROM system_settings WHERE " + column + "=?"
+	switch a.config().DBDriver {
+	case databaseDriverMySQL, databaseDriverPostgres:
+		query += " FOR UPDATE"
+	}
+	err := db.QueryRowContext(ctx, query, key).Scan(&current)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", errBackupConflict
+	}
+	return current, err
+}
+
+// Compare without re-encrypting an unchanged row and rotating its revision.
+func (a *App) backupCASCompare(ctx context.Context, db *sql.Tx, key, previous string) error {
+	current, err := a.backupSettingForUpdate(ctx, db, key)
 	if err != nil {
 		return err
 	}
@@ -364,6 +465,22 @@ func backupTargetFingerprint(record backupDestinationRecord) string {
 	}
 	hash := sha256.Sum256([]byte(jsonEncode(record)))
 	return hex.EncodeToString(hash[:])
+}
+
+// An identical request may have committed between the initial job lookup
+// and queue admission. Preserve the admission error only if no job won.
+func (a *App) replayBackupRequest(ctx context.Context, id, kind, fingerprint string, absent error) (backupJob, error) {
+	existing, _, err := a.backupReadJob(ctx, id)
+	if errors.Is(err, errBackupMissing) {
+		return backupJob{}, absent
+	}
+	if err != nil {
+		return backupJob{}, err
+	}
+	if backupJobKind(existing) != kind || existing.RequestFingerprint != fingerprint {
+		return backupJob{}, errBackupConflict
+	}
+	return existing, nil
 }
 
 func (a *App) enqueueBackupUpload(ctx context.Context, actorID, requestID, artifactID string, ids []string, expectedRevision ...string) (backupJob, error) {
@@ -403,20 +520,18 @@ func (a *App) enqueueBackupJobGuarded(ctx context.Context, actorID, requestID, a
 	}
 	fingerprint := sha256.Sum256([]byte(fingerprintInput))
 	requestFingerprint := hex.EncodeToString(fingerprint[:])
-	if existing, _, err := a.backupReadJob(ctx, id); err == nil {
-		if existing.RequestFingerprint != requestFingerprint {
-			return empty, errBackupConflict
-		}
-		return existing, nil
-	} else if !errors.Is(err, errBackupMissing) {
-		return empty, err
+	replay := func(absent error) (backupJob, error) {
+		return a.replayBackupRequest(ctx, id, kind, requestFingerprint, absent)
+	}
+	if existing, err := replay(errBackupMissing); !errors.Is(err, errBackupMissing) {
+		return existing, err
 	}
 	registry, registryRaw, err := a.backupRegistry(ctx)
 	if err != nil {
 		return empty, err
 	}
-	if len(registry.Pending) >= 16 {
-		return empty, errBackupQueue
+	if len(registry.Pending) >= backupQueueLimit {
+		return replay(errBackupQueue)
 	}
 	var entry catalog.Entry
 	recipient := ""
@@ -452,12 +567,13 @@ func (a *App) enqueueBackupJobGuarded(ctx context.Context, actorID, requestID, a
 		byID[record.Config.ID] = record
 	}
 	job := backupJob{Kind: kind, Phase: "queued", Recipient: recipient, Version: 1, ID: id, Artifact: entry, Status: "queued", CreatedAt: a.now().UTC(), Targets: []backupTarget{}, Results: []storage.Result{}, RequestFingerprint: requestFingerprint}
+	var drive backupDriveGuard
 	for _, id := range ids {
 		record, ok := byID[id]
 		if !ok || record.Config.Disabled {
 			return empty, errBackupInvalid
 		}
-		if record.Config.Type == "drive" && !backupDriveBound(record) {
+		if !drive.accepts(ctx, a, record) {
 			return empty, errBackupAuth
 		}
 		job.Targets = append(job.Targets, backupTarget{ID: id, Name: record.Config.Name, Fingerprint: backupTargetFingerprint(record), Config: record.Config})
@@ -482,16 +598,18 @@ func (a *App) enqueueBackupJobGuarded(ctx context.Context, actorID, requestID, a
 	replayConflict := func() (backupJob, error) {
 		// SQLite 只有一条连接，必须先释放当前事务再读，否则复核会等待自己。
 		tx.Rollback()
-		existing, _, err := a.backupReadJob(ctx, id)
-		if err == nil && existing.RequestFingerprint == requestFingerprint {
-			return existing, nil
-		}
-		return empty, errBackupConflict
+		return replay(errBackupConflict)
 	}
 	if err := a.backupCAS(ctx, tx, backupRegistryKey, registryRaw, registry); err != nil {
 		if errors.Is(err, errBackupConflict) {
 			return replayConflict()
 		}
+		return empty, err
+	}
+	if err := a.checkBackupConfigurationTx(ctx, tx, vaultRaw, recipient); err != nil {
+		return empty, err
+	}
+	if err := drive.checkTx(ctx, a, tx); err != nil {
 		return empty, err
 	}
 	if guard != nil {
@@ -528,26 +646,22 @@ func (a *App) claimBackupUpload(ctx context.Context) (*backupLease, error) {
 		}
 		job, jobRaw, err := a.backupReadJob(ctx, registry.Active.ID)
 		if err != nil {
-			// 读不出这条 job 就永远清不掉 Active：worker 每次 claim 都在这里
-			// 同一个错误上返回，备份队列从此永久卡死（后面排队的 job 全不发）。
-			// 坏掉的记录没法标成 interrupted，但可以先让 registry 放手。
-			a.log.Warn("clearing unreadable expired backup lease", "job", registry.Active.ID, "error", err)
-			registry.Active = nil
-			tx, txErr := a.db.BeginTx(ctx, nil)
-			if txErr != nil {
-				return nil, txErr
-			}
-			defer tx.Rollback()
-			if err := a.backupCAS(ctx, tx, backupRegistryKey, raw, registry); err != nil {
+			// A transient read failure must leave the lease for the next claim.
+			// Clearing it alone would strand a recoverable job in running forever.
+			if !errors.Is(err, errBackupMissing) && !errors.Is(err, errBackupInvalid) && !errors.Is(err, errBackupKey) {
 				return nil, err
 			}
-			if txErr = tx.Commit(); txErr != nil {
-				return nil, txErr
-			}
-			return nil, nil
+			// The registry decrypted successfully but this job cannot be recovered.
+			// Release only the expired reference, preserving the row for inspection.
+			a.log.Warn("clearing unreadable expired backup lease", "job", registry.Active.ID, "error", err)
+			registry.Active = nil
+			return nil, a.backupCAS(ctx, a.db, backupRegistryKey, raw, registry)
 		}
 		now := a.now().UTC()
 		job.Status, job.ErrorCode, job.CompletedAt, job.WorkerToken = "interrupted", "lease_expired", &now, ""
+		if job.Restore != nil {
+			job.Restore.Ready = false
+		}
 		job.Phase = "completed"
 		if job.Discovery != nil {
 			job.Discovery.Ready = false
@@ -569,7 +683,18 @@ func (a *App) claimBackupUpload(ctx context.Context) (*backupLease, error) {
 	if len(registry.Pending) == 0 {
 		return nil, nil
 	}
-	job, jobRaw, err := a.backupReadJob(ctx, registry.Pending[0])
+	head := registry.Pending[0]
+	job, jobRaw, err := a.backupReadJob(ctx, head)
+	// 缺失或已终结的任务不能再执行。每次只移除一个失效引用，下一轮
+	// 重新读取队列。入队、取消和续传都会更新 registry，CAS 冲突时不丢新任务。
+	if errors.Is(err, errBackupMissing) || (err == nil && backupJobTerminal(job.Status)) {
+		registry.Pending = registry.Pending[1:]
+		if err := a.backupCAS(ctx, a.db, backupRegistryKey, raw, registry); err != nil {
+			return nil, err
+		}
+		a.log.Warn("removed stale pending backup reference", "job", head, "status", job.Status)
+		return nil, nil
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -600,17 +725,46 @@ func (a *App) claimBackupUpload(ctx context.Context) (*backupLease, error) {
 	if err := a.backupCAS(ctx, tx, backupJobPrefix+job.ID, jobRaw, job); err != nil {
 		return nil, err
 	}
-	if err := tx.Commit(); err != nil {
+	if err := a.endBackupLeaseWrite(tx, lease.Until, nil); err != nil {
 		return nil, err
 	}
 	return lease, nil
 }
 
+// Keep only the identity when scanning history. A deleted request can reuse
+// its ID, and resuming a failed job starts a new attempt.
+type backupAttempt struct {
+	JobID, Kind, RequestFingerprint string
+	CreatedAt                       time.Time
+	ResumeCount                     int
+}
+
+func (job backupJob) attempt() backupAttempt {
+	return backupAttempt{JobID: job.ID, Kind: job.Kind, RequestFingerprint: job.RequestFingerprint,
+		CreatedAt: job.CreatedAt, ResumeCount: job.ResumeCount}
+}
+
+func (planned backupAttempt) matches(current backupJob) bool {
+	return current.ID == planned.JobID && current.Kind == planned.Kind &&
+		current.CreatedAt.Equal(planned.CreatedAt) && current.RequestFingerprint == planned.RequestFingerprint &&
+		current.ResumeCount == planned.ResumeCount
+}
+
+func sameBackupAttempt(planned, current backupJob) bool {
+	return planned.attempt().matches(current)
+}
+
 func (a *App) cancelBackupUpload(ctx context.Context, id string) error {
-	for range 5 {
+	var original backupJob
+	for attempt := range 5 {
 		job, raw, err := a.backupReadJob(ctx, id)
 		if err != nil {
 			return err
+		}
+		if attempt == 0 {
+			original = job
+		} else if !sameBackupAttempt(original, job) {
+			return errBackupConflict
 		}
 		if job.Status != "queued" && job.Status != "running" {
 			// Completion may race the cancel click. Cancellation is idempotent;

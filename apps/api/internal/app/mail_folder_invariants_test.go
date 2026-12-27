@@ -221,3 +221,59 @@ func msgPtr(m storedMessage, id string) *MailMessage {
 }
 
 var _ = fmt.Sprintf
+
+func TestTrashDeleteFailurePreservesFilesAndMapping(t *testing.T) {
+	a, ctx, mailboxID := invariantFixture(t)
+	_, mb := defaultAdminUserAndMailbox(t, a)
+	trash := reconcileTestFolder(t, a, mailboxID, "Trash", "trash")
+	insertExternalIMAPPendingTestAccount(t, a, "trash_account", mb.UserID, mailboxID)
+	reconcileTestMessage(t, a, mailboxID, trash, "keep")
+	reconcileTestMapping(t, a, "trash_account", "Trash", 2, 19, "keep")
+	msg := &MailMessage{ID: "mail_keep", MailboxID: mailboxID, FolderID: trash, Folder: "Trash"}
+	path, err := a.storeAttachmentBytesWithDB(ctx, a.db, msg.ID, AttachmentInput{Filename: "keep.txt", ContentType: "text/plain"}, []byte("attachment"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.writeMessageToNewMaildirFolder(ctx, msg.ID, trash); err != nil {
+		t.Fatal(err)
+	}
+	raw := trackedRawPath(t, a, msg.ID)
+	if _, err := a.db.Exec(`CREATE TRIGGER block_trash_delete BEFORE DELETE ON messages BEGIN SELECT RAISE(ABORT,'delete failed'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.finishBulkDelete(ctx, msg, "trash_account", "", nil); err == nil {
+		t.Fatal("expected delete failure")
+	}
+	for _, file := range []string{raw, path} {
+		if data, err := os.ReadFile(file); err != nil || len(data) == 0 {
+			t.Errorf("lost file %s err=%v", file, err)
+		}
+	}
+	var mappings, tombstones int
+	if err := a.db.QueryRow(`SELECT (SELECT COUNT(*) FROM external_imap_messages WHERE local_message_id=?),(SELECT COUNT(*) FROM external_imap_deleted_messages WHERE account_id='trash_account')`, msg.ID).Scan(&mappings, &tombstones); err != nil || mappings != 1 || tombstones != 0 {
+		t.Fatalf("mappings=%d tombstones=%d err=%v", mappings, tombstones, err)
+	}
+}
+
+func TestTrashDeleteRejectsRestoredMessage(t *testing.T) {
+	a, ctx, mailboxID := invariantFixture(t)
+	id, _, inbox := insertInboxMessage(t, a, ctx, mailboxID, "<restore@example.test>", false)
+	trash := reconcileTestFolder(t, a, mailboxID, "Trash", "trash")
+	if err := a.moveMessageMaildir(ctx, id, trash); err != nil {
+		t.Fatal(err)
+	}
+	stale := &MailMessage{ID: id, MailboxID: mailboxID, FolderID: trash, Folder: "Trash"}
+	if err := a.moveMessageMaildir(ctx, id, inbox); err != nil {
+		t.Fatal(err)
+	}
+	raw := trackedRawPath(t, a, id)
+	if err := a.applyMessageDeleteLocal(ctx, stale); err == nil {
+		t.Error("stale permanent delete succeeded")
+	}
+	if _, err := os.Stat(raw); err != nil {
+		t.Error(err)
+	}
+	if state, err := a.maildirMessageState(ctx, id); err != nil || state.FolderID != inbox {
+		t.Fatalf("restored message folder=%q err=%v", state.FolderID, err)
+	}
+}

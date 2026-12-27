@@ -188,6 +188,76 @@ func BenchmarkMailStats(b *testing.B) {
 	}
 }
 
+func seedAttachmentTotals(tb testing.TB, messages, stride int) (*App, context.Context, string, int64) {
+	tb.Helper()
+	a, ctx, mailboxID := benchSeed(tb, messages)
+	stopTestWorkers(a)
+	// The second mailbox has one attachment, which must never enter these totals.
+	// Even-numbered messages have two remote folder mappings each.
+	for _, query := range []string{
+		`INSERT INTO mailboxes(id, user_id, domain_id, address, local_part, display_name, password_hash, status, created_at, updated_at)
+		 SELECT 'other-mb', user_id, domain_id, 'other@example.test', 'other', 'Other', password_hash, 'active', '', '' FROM mailboxes WHERE id=?`,
+		`INSERT INTO external_imap_accounts(id,user_id,mailbox_id,name,host,port,tls_mode,username,password_ciphertext,enabled,created_at,updated_at)
+		 SELECT 'stats-remote',user_id,id,'Import','imap.example.test',993,'tls','remote','',0,'','' FROM mailboxes WHERE id=?`,
+		`INSERT INTO external_imap_messages(account_id,remote_folder,uid_validity,uid,local_message_id,created_at,updated_at)
+		 SELECT 'stats-remote',remote.name,1,m.rowid,m.id,'','' FROM messages m
+		 CROSS JOIN (SELECT 'INBOX' AS name UNION ALL SELECT 'Archive') remote
+		 WHERE m.mailbox_id=? AND m.id LIKE 'bench-msg-%' AND CAST(substr(m.id,11) AS INTEGER)%2=0`,
+	} {
+		if _, err := a.db.ExecContext(ctx, query, mailboxID); err != nil {
+			tb.Fatal(err)
+		}
+	}
+	// Use an odd stride so half of the attachments are local for each density.
+	if _, err := a.db.ExecContext(ctx, `INSERT INTO attachments(id,message_id,filename,content_type,size_bytes,storage_path,created_at)
+		 SELECT 'att-'||id,id,'note.txt','text/plain',42,'','' FROM messages
+		 WHERE mailbox_id=? AND id LIKE 'bench-msg-%' AND CAST(substr(id,11) AS INTEGER)%?=0`, mailboxID, stride); err != nil {
+		tb.Fatal(err)
+	}
+	if _, err := a.db.ExecContext(ctx, `UPDATE messages SET mailbox_id='other-mb',folder_id=NULL WHERE id=?`, fmt.Sprintf("bench-msg-%d", stride)); err != nil {
+		tb.Fatal(err)
+	}
+	if _, err := a.db.ExecContext(ctx, "ANALYZE"); err != nil {
+		tb.Fatal(err)
+	}
+	// Half the selected message numbers are odd. One of those is in other-mb.
+	selected := (messages-1)/stride + 1
+	return a, ctx, mailboxID, int64(selected/2 - 1)
+}
+
+func TestMailboxAttachmentTotalsExcludeImportsAndOtherMailboxes(t *testing.T) {
+	a, ctx, mailboxID, _ := seedAttachmentTotals(t, 12, 1)
+	const want = 5
+	count, bytes, err := a.loadMailboxAttachmentTotals(ctx, mailboxID)
+	if err != nil || count != want || bytes != 42*want {
+		t.Fatalf("count=%d bytes=%d err=%v, want %d/%d", count, bytes, err, want, 42*want)
+	}
+	count, bytes, err = a.loadMailboxAttachmentTotals(ctx, "missing-mailbox")
+	if err != nil || count != 0 || bytes != 0 {
+		t.Fatalf("empty totals count=%d bytes=%d err=%v", count, bytes, err)
+	}
+}
+
+func BenchmarkMailboxAttachmentTotals(b *testing.B) {
+	for _, tc := range []struct {
+		name   string
+		stride int
+	}{{"sparse", 101}, {"dense", 1}} {
+		b.Run(tc.name, func(b *testing.B) {
+			a, ctx, mailboxID, want := seedAttachmentTotals(b, 8000, tc.stride)
+			queries := countMailQueries(b, a)
+			b.ReportAllocs()
+			for b.Loop() {
+				count, bytes, err := a.loadMailboxAttachmentTotals(ctx, mailboxID)
+				if err != nil || count != want || bytes != 42*want {
+					b.Fatalf("count=%d bytes=%d err=%v, want %d/%d", count, bytes, err, want, 42*want)
+				}
+			}
+			b.ReportMetric(float64(queries.Load())/float64(b.N), "queries/op")
+		})
+	}
+}
+
 // 列表页每行都会读一段 body_text（用于服务端提取验证码）。这里量一下这段
 // 截取本身的成本：8 KB × 30 行 vs 只读 64 字节。
 const benchListPageSQL = `SELECT m.id,m.subject,m.snippet,substr(COALESCE(m.body_text,''),1,%s)

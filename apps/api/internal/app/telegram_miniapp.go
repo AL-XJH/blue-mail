@@ -86,7 +86,22 @@ func telegramInitDataUserID(initData string) (int64, bool) {
 }
 
 func telegramInitDataDigest(initData string) string {
-	sum := sha256.Sum256([]byte(initData))
+	values, err := url.ParseQuery(initData)
+	if err != nil {
+		sum := sha256.Sum256([]byte(initData))
+		return hex.EncodeToString(sum[:])
+	}
+	values.Del("hash")
+	keys := make([]string, 0, len(values))
+	for key := range values {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	lines := make([]string, 0, len(keys))
+	for _, key := range keys {
+		lines = append(lines, key+"="+values.Get(key))
+	}
+	sum := sha256.Sum256([]byte(strings.Join(lines, "\n")))
 	return hex.EncodeToString(sum[:])
 }
 
@@ -178,10 +193,10 @@ func (a *App) handleTelegramMiniAppSession(w http.ResponseWriter, r *http.Reques
 		digest := telegramInitDataDigest(req.InitData)
 		now := a.now().UTC()
 		// 一条 initData 只能换一次会话，防止截获后在有效期内反复重放。
-		if _, err := a.db.ExecContext(r.Context(), `DELETE FROM telegram_miniapp_replays WHERE julianday(created_at)<julianday(?)`, now.Add(-2*telegramMiniAppMaxAge).Format(time.RFC3339Nano)); err != nil {
+		if _, err := a.db.ExecContext(r.Context(), `DELETE FROM telegram_miniapp_replays WHERE created_at<?`, queueTimestamp(now.Add(-2*telegramMiniAppMaxAge))); err != nil {
 			a.log.Warn("failed to prune telegram miniapp replay cache", "error", err)
 		}
-		if _, err := a.db.ExecContext(r.Context(), `INSERT INTO telegram_miniapp_replays(token_hash,created_at) VALUES(?,?)`, digest, now.Format(time.RFC3339Nano)); err != nil {
+		if _, err := a.db.ExecContext(r.Context(), `INSERT INTO telegram_miniapp_replays(token_hash,created_at) VALUES(?,?)`, digest, queueTimestamp(now)); err != nil {
 			if isUniqueViolation(err) {
 				respondError(w, http.StatusUnauthorized, "initData 已使用，请重新打开 Mini App")
 				return

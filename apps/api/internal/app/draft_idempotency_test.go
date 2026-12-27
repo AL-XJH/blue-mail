@@ -166,3 +166,63 @@ func TestDraftAttachmentWithLongFilenameIsStored(t *testing.T) {
 		t.Fatalf("attachment not on disk: %v", err)
 	}
 }
+
+func TestCreateDraftConcurrentTokenRetriesPersistEachEdit(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	_, client := testServerClient(t, a)
+	mb := adminMailboxIDForTest(t, a)
+	root := t.TempDir()
+	a.updateConfig(func(c *Config) { c.MaildirRoot = root })
+	// A crash between INSERT and assigning the token used to leave an unfindable duplicate.
+	if _, err := a.db.Exec("CREATE TRIGGER require_draft_token BEFORE INSERT ON messages WHEN NEW.draft_token='' BEGIN SELECT RAISE(ABORT,'missing token'); END"); err != nil {
+		t.Fatal(err)
+	}
+	type result struct {
+		code    int
+		msg     MailMessage
+		subject string
+	}
+	results := make(chan result, 2)
+	start := make(chan struct{})
+	for _, subject := range []string{"first edit", "second edit"} {
+		c := *client
+		go func() {
+			r := result{subject: subject}
+			defer func() { results <- r }()
+			<-start
+			r.code = c.do("POST", "/api/mail/drafts", map[string]string{"mailboxId": mb, "clientToken": "same-window", "subject": subject, "text": subject}, &r.msg)
+		}()
+	}
+	close(start)
+	var created, updated MailMessage
+	for range 2 {
+		r := <-results
+		if r.msg.Subject != r.subject {
+			t.Errorf("response for %q got %q", r.subject, r.msg.Subject)
+		}
+		switch r.code {
+		case http.StatusCreated:
+			created = r.msg
+		case http.StatusOK:
+			updated = r.msg
+		default:
+			t.Errorf("save status=%d", r.code)
+		}
+	}
+	if created.ID == "" || created.ID != updated.ID {
+		t.Fatalf("created=%q updated=%q", created.ID, updated.ID)
+	}
+	var count int
+	if err := a.db.QueryRow("SELECT COUNT(*) FROM messages WHERE mailbox_id=? AND draft_token='same-window' AND subject=?", mb, updated.Subject).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("latest draft count=%d err=%v", count, err)
+	}
+	raw, err := os.ReadFile(trackedRawPath(t, a, updated.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsed, _, err := a.parseMaildirMessage(raw, "")
+	if err != nil || parsed.Subject != updated.Subject {
+		t.Fatalf("maildir subject=%q want %q err=%v", parsed.Subject, updated.Subject, err)
+	}
+}

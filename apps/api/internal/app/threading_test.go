@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"database/sql"
+	"strings"
 	"testing"
 )
 
@@ -104,5 +105,101 @@ func TestResolveThreadIDReturnsLookupError(t *testing.T) {
 	}
 	if got != "" {
 		t.Fatalf("thread id = %q on lookup error, want empty", got)
+	}
+}
+
+func BenchmarkResolveThreadReference(b *testing.B) {
+	a, ctx, mb := benchSeed(b, 5000)
+	stopTestWorkers(a)
+	for b.Loop() {
+		got, err := a.resolveThreadID(ctx, mb, "<reply@example.test>", "<BENCH-4701@example.test>", "<unknown@example.test> <bench-2@example.test>")
+		if err != nil || got != "thr-1175" {
+			b.Fatalf("thread %q, err %v", got, err)
+		}
+	}
+}
+
+func TestThreadReferenceQueryPlan(t *testing.T) {
+	a, ctx, mb := benchSeed(t, 500)
+	stopTestWorkers(a)
+	rows, err := a.db.QueryContext(ctx, "EXPLAIN QUERY PLAN "+threadReferenceQuery("?,?"), mb, "bench-120@example.test", "missing@example.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var plan []string
+	for rows.Next() {
+		var id, parent, unused int
+		var detail string
+		if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
+			t.Fatal(err)
+		}
+		plan = append(plan, detail)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	t.Log(plan)
+	if !strings.Contains(strings.Join(plan, " "), "idx_messages_thread_reference") {
+		t.Fatalf("missing reference index: %v", plan)
+	}
+	got, err := a.resolveThreadID(ctx, mb, "<reply@example.test>", "<BENCH-120@example.test>", "<bench-2@example.test>")
+	if err != nil || got != "thr-30" {
+		t.Fatalf("thread %q err %v", got, err)
+	}
+}
+
+func TestAdjacentReferencesResolveAndRebuild(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	_, mb := defaultAdminUserAndMailbox(t, a)
+	folder := reconcileTestFolder(t, a, mb.ID, "Inbox", "inbox")
+	parent := insertSearchProbeMessage(t, a, mb.ID, folder, "<parent@example.test>", "parent", nil, nil)
+	if _, err := a.db.Exec("UPDATE messages SET thread_id='local-root' WHERE id=?", parent); err != nil {
+		t.Fatal(err)
+	}
+	raw := []byte("From: a@example.test\r\nMessage-ID: <child@example.test>\r\nReferences: <old@example.test><Parent@example.test>\r\n\t<parent@example.test>\r\n\r\nreply")
+	msg, _, err := a.parseMaildirMessage(raw, mb.Address)
+	if err != nil {
+		t.Fatal(err)
+	}
+	msg.MailboxID, msg.FolderID = mb.ID, folder
+	id, err := a.insertMessage(t.Context(), msg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	child, err := a.messageByID(t.Context(), id, false)
+	if err != nil || child.ThreadID != "local-root" {
+		t.Fatalf("reply=%+v err=%v", child, err)
+	}
+	if got := normalizeReferencesHeader(msg.References); got != "<old@example.test> <parent@example.test>" {
+		t.Errorf("rebuilt references=%q", got)
+	}
+	if got, err := a.resolveThreadID(t.Context(), mb.ID, "<reply@example.test>", "", "<old@example.test><parent@example.test>"); err != nil || got != "local-root" {
+		t.Errorf("adjacent references resolved to %q err=%v", got, err)
+	}
+}
+
+func TestMalformedMessageIDCannotClaimReferenceOrExactSearch(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	client := audit118Client(t, a)
+	_, mb := defaultAdminUserAndMailbox(t, a)
+	inbox := reconcileTestFolder(t, a, mb.ID, "Inbox", "inbox")
+	for _, header := range []string{"<parent@example.test", "parent@example.test>", "<<parent@example.test>>", "<pa rent@example.test>", "<parent@>", "<@example.test>", "<pa\x00rent@example.test>", "<a@b@c>"} {
+		if got := formatMessageIDHeader(header); got != "" {
+			t.Errorf("malformed header %q became %q", header, got)
+		}
+		insertSearchProbeMessage(t, a, mb.ID, inbox, header, "broken parent", nil, nil)
+	}
+	got, err := a.resolveThreadID(t.Context(), mb.ID, "<child@example.test>", "<parent@example.test>", "<root@example.test>")
+	if err != nil || got != "root@example.test" {
+		t.Fatalf("thread=%q err=%v", got, err)
+	}
+	for _, endpoint := range []string{"messages", "threads"} {
+		page := getMailMessagePage(t, client, "/api/mail/"+endpoint+"?mailboxId="+mb.ID+"&headerMessageId=parent@example.test")
+		if len(page.Items) != 0 {
+			t.Errorf("%s matched %d malformed headers", endpoint, len(page.Items))
+		}
 	}
 }

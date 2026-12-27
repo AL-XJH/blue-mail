@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,6 +16,7 @@ import (
 )
 
 type fakeBackupMaintenanceClient struct {
+	onPlans                        func()
 	plans                          []maintenancehost.Plan
 	plansErr, submitErr, statusErr error
 	submitted                      []maintenancehost.Request
@@ -25,6 +27,9 @@ type fakeBackupMaintenanceClient struct {
 
 func (client *fakeBackupMaintenanceClient) Plans(ctx context.Context) ([]maintenancehost.Plan, error) {
 	client.plansCalls++
+	if client.onPlans != nil {
+		client.onPlans()
+	}
 	if _, ok := ctx.Deadline(); !ok {
 		return nil, errors.New("missing bounded host timeout")
 	}
@@ -382,7 +387,7 @@ func TestBackupMaintenanceRoutesRequireSuperAdminSessionNotSettingsOrAPIToken(t 
 	token := createTestAPIToken(t, client, "synthetic maintenance token")
 	apiToken := &testClient{t: t, server: client.server, bearer: token}
 	anonymous := &testClient{t: t, server: client.server}
-	for _, route := range []struct{ method, path string }{{"GET", "/api/admin/backups/maintenance/plans"}, {"POST", "/api/admin/backups/maintenance/requests"}, {"GET", "/api/admin/backups/maintenance/requests/" + strings.Repeat("0", 32)}} {
+	for _, route := range []struct{ method, path string }{{"GET", "/api/admin/backups/maintenance/plans"}, {"POST", "/api/admin/backups/maintenance/requests"}, {"POST", "/api/admin/backups/maintenance/requests/preflight"}, {"GET", "/api/admin/backups/maintenance/requests/" + strings.Repeat("0", 32)}} {
 		if status := settings.do(route.method, route.path, req, &body); status != 403 {
 			t.Fatal("settings group escalated to host maintenance", status)
 		}
@@ -394,5 +399,86 @@ func TestBackupMaintenanceRoutesRequireSuperAdminSessionNotSettingsOrAPIToken(t 
 	}
 	if len(host.submitted) != 0 || host.plansCalls != 0 || host.statusCalls != 0 {
 		t.Fatal("unauthorized route contacted host helper")
+	}
+}
+
+func TestBackupMaintenancePreflightAndAdmission(t *testing.T) {
+	a, admin, host, source, req := maintenanceHTTPFixture(t)
+	_, _, code := loginChallengeFixture(t, a)
+	req.TwoFactorCode = code
+	const base = "/api/admin/backups/maintenance/requests"
+	const preview = base + "/preflight"
+	sel := backupMaintenanceSelection{SourceJobID: req.SourceJobID, PlanID: req.PlanID, TemplateSHA256: req.TemplateSHA256, RequestID: req.RequestID}
+	if got := admin.do("POST", preview, req, nil); got != 400 || host.plansCalls != 0 {
+		t.Fatal("preflight accepted credentials", got)
+	}
+	host.plans[0].QueueQuarantine = true
+	r := httptest.NewRequest("POST", preview, strings.NewReader(jsonEncode(sel)))
+	r.Header.Set("Content-Type", "application/json")
+	r.AddCookie(admin.cookie)
+	w := httptest.NewRecorder()
+	a.Router().ServeHTTP(w, r)
+	var result struct {
+		ID, SourceJobID   string
+		Plan              maintenancehost.Plan
+		ArchiveCreatedAt  time.Time
+		WorkspaceVerified *bool
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil || w.Code != 200 || w.Header().Get("Cache-Control") != "no-store" || result.SourceJobID != source.ID || result.Plan != host.plans[0] || result.WorkspaceVerified == nil || *result.WorkspaceVerified || !result.ArchiveCreatedAt.Equal(source.Restore.Manifest.Created) || len(host.submitted) != 0 {
+		t.Fatal(w.Code, err)
+	}
+	for _, secret := range []string{source.Restore.Directory, source.Restore.ReportSHA256, a.config().BackupMaintenanceSocket, a.config().BackupSecretKey, req.Password} {
+		if strings.Contains(w.Body.String(), secret) {
+			t.Fatal("unsafe maintenance preview")
+		}
+	}
+	host.plans[0].TemplateSHA256 = strings.Repeat("a", 64)
+	for _, path := range []string{preview, base} {
+		var body any = sel
+		if path == base {
+			body = req
+		}
+		if got := admin.do("POST", path, body, nil); got != 409 || len(host.submitted) != 0 {
+			t.Fatal(path, got)
+		}
+	}
+	host.plans[0].TemplateSHA256 = sel.TemplateSHA256
+	var accepted maintenancehost.Status
+	if got := admin.do("POST", base, req, &accepted); got != 202 || len(host.submitted) != 1 || accepted.ID != result.ID {
+		t.Fatal("failed to retry with same TOTP or status ID", got)
+	}
+	if got := admin.do("GET", base+"/"+result.ID, nil, nil); got != 200 {
+		t.Fatal(got)
+	}
+}
+
+func TestBackupMaintenanceRechecksAfterPlanLookup(t *testing.T) {
+	for _, scenario := range []string{"source", "session", "role"} {
+		t.Run(scenario, func(t *testing.T) {
+			a, admin, host, job, req := maintenanceHTTPFixture(t)
+			want := map[string]int{"source": 409, "session": 401, "role": 403}[scenario]
+			actor := mustAdminUserID(t, a)
+			host.onPlans = func() {
+				if a.db.Stats().InUse != 0 {
+					t.Error("transaction held during host lookup")
+					return
+				}
+				var err error
+				switch scenario {
+				case "source":
+					_, err = a.db.Exec("DELETE FROM system_settings WHERE key=?", backupJobPrefix+job.ID)
+				case "session":
+					_, err = a.db.Exec("DELETE FROM sessions WHERE user_id=?", actor)
+				case "role":
+					_, err = a.db.Exec("UPDATE users SET role='user' WHERE id=?", actor)
+				}
+				if err != nil {
+					t.Error(err)
+				}
+			}
+			if got := admin.do("POST", "/api/admin/backups/maintenance/requests", req, nil); got != want || len(host.submitted) != 0 || host.plansCalls != 1 {
+				t.Fatal(got, want, len(host.submitted))
+			}
+		})
 	}
 }

@@ -17,14 +17,37 @@ import (
 // 本来就是随机），映射会挂到别人的新 UID 上，之后单删/单移会操作到另一封信。
 type sortedCopyUIDClient struct {
 	externalIMAPSyncTestClient
-	received [][]uint32
+	received         [][]uint32
+	beforeMoveReply  func()
+	rejectGeneration uint32
+	rejected         int
 }
 
-func (c *sortedCopyUIDClient) MoveMessage(context.Context, string, uint32, string) (uint32, uint32, bool, error) {
+func (c *sortedCopyUIDClient) stale(ctx context.Context) bool {
+	if c.rejectGeneration != 0 && ctx.Value(externalIMAPUIDValidityKey{}) == c.rejectGeneration {
+		c.rejected++
+		return true
+	}
+	return false
+}
+func (c *sortedCopyUIDClient) MoveMessage(ctx context.Context, _ string, _ uint32, _ string) (uint32, uint32, bool, error) {
+	if c.stale(ctx) {
+		return 0, 0, false, errExternalIMAPUIDChanged
+	}
+	if c.beforeMoveReply != nil {
+		c.beforeMoveReply()
+		return 9000, 1, true, nil
+	}
 	return 0, 0, false, nil
 }
 
-func (c *sortedCopyUIDClient) MoveMessages(_ context.Context, _ string, uids []uint32, _ string) ([]uint32, uint32, error) {
+func (c *sortedCopyUIDClient) MoveMessages(ctx context.Context, _ string, uids []uint32, _ string) ([]uint32, uint32, error) {
+	if c.stale(ctx) {
+		return nil, 0, errExternalIMAPUIDChanged
+	}
+	if c.beforeMoveReply != nil {
+		c.beforeMoveReply()
+	}
 	c.received = append(c.received, append([]uint32(nil), uids...))
 	sorted := append([]uint32(nil), uids...)
 	sort.Slice(sorted, func(i, j int) bool { return sorted[i] < sorted[j] })
@@ -35,9 +58,19 @@ func (c *sortedCopyUIDClient) MoveMessages(_ context.Context, _ string, uids []u
 	return out, 1, nil
 }
 
-func (c *sortedCopyUIDClient) DeleteMessage(context.Context, string, uint32) error { return nil }
+func (c *sortedCopyUIDClient) DeleteMessage(ctx context.Context, _ string, _ uint32) error {
+	if c.stale(ctx) {
+		return errExternalIMAPUIDChanged
+	}
+	return nil
+}
 
-func (c *sortedCopyUIDClient) DeleteMessages(context.Context, string, []uint32) error { return nil }
+func (c *sortedCopyUIDClient) DeleteMessages(ctx context.Context, _ string, _ []uint32) error {
+	if c.stale(ctx) {
+		return errExternalIMAPUIDChanged
+	}
+	return nil
+}
 
 type sortedCopyUIDFactory struct {
 	client *sortedCopyUIDClient
@@ -132,6 +165,25 @@ func TestBulkMovePairsDestUIDsBySourceUIDOrder(t *testing.T) {
 
 	factory := &sortedCopyUIDFactory{client: &sortedCopyUIDClient{}}
 	a.externalIMAP = factory
+	t.Run("remote UIDVALIDITY changed after local lookup", func(t *testing.T) {
+		factory.client.rejectGeneration = 1
+		defer func() { factory.client.rejectGeneration = 0 }()
+		if err := a.externalIMAPDeleteOnServer(ctx, messages[0]); !isExternalIMAPRemoteMutationError(err) {
+			t.Fatalf("delete: %v", err)
+		}
+		if failed := a.externalIMAPDeleteManyOnServer(ctx, messages); len(failed) != len(messages) {
+			t.Fatalf("bulk delete: %v", failed)
+		}
+		if err := a.externalIMAPMoveOnServer(ctx, messages[0], trashID, "Trash"); !isExternalIMAPRemoteMutationError(err) {
+			t.Fatalf("move: %v", err)
+		}
+		if failed := a.externalIMAPMoveManyOnServer(ctx, messages, trashID, "Trash"); len(failed) != len(messages) {
+			t.Fatalf("bulk move: %v", failed)
+		}
+		if factory.client.rejected != 4 {
+			t.Fatalf("stale commands rejected: %d", factory.client.rejected)
+		}
+	})
 	if failed := a.externalIMAPMoveManyOnServer(ctx, messages, trashID, "Trash"); len(failed) != 0 {
 		t.Fatalf("bulk move failed=%v", failed)
 	}
@@ -153,6 +205,71 @@ func TestBulkMovePairsDestUIDsBySourceUIDOrder(t *testing.T) {
 		}
 		if want := wantBySource[uid]; got != want {
 			t.Fatalf("source uid %d mapped to dest uid %d, want %d (mappings must follow COPYUID order)", uid, got, want)
+		}
+	}
+}
+
+// 在远端收到 MOVE、返回 COPYUID 前模拟另一个同步任务写入本地映射。
+func TestExternalIMAPMoveConcurrentSync(t *testing.T) {
+	for _, bulk := range []bool{false, true} {
+		for _, scenario := range []string{"reassigned", "occupied", "flags"} {
+			t.Run(fmt.Sprintf("bulk=%t/%s", bulk, scenario), func(t *testing.T) {
+				a := newTestApp(t)
+				stopTestWorkers(a)
+				messages := seedIMAPMutationBatch(t, a, 2)
+				client := a.externalIMAP.(*sortedCopyUIDFactory).client
+				called := false
+				client.beforeMoveReply = func() {
+					called = true
+					query := map[string]string{
+						"reassigned": `UPDATE external_imap_messages SET local_message_id='other' WHERE remote_folder='INBOX' AND uid=1`,
+						"occupied":   `INSERT INTO external_imap_messages(account_id,remote_folder,uid_validity,uid,local_message_id,created_at,updated_at) VALUES('ximap_uid_batch','Trash',1,9000,'other','2026','2026')`,
+						"flags":      `UPDATE external_imap_messages SET is_read=1,is_starred=1 WHERE remote_folder='INBOX' AND uid=1`,
+					}[scenario]
+					if _, err := a.db.Exec(query); err != nil {
+						t.Fatal(err)
+					}
+				}
+				var moveErr error
+				if bulk {
+					failed := a.externalIMAPMoveManyOnServer(t.Context(), messages, "", "Trash")
+					moveErr = failed["msg-1"]
+					if err := failed["msg-3"]; err != nil {
+						t.Fatalf("independent move: %v", err)
+					}
+				} else {
+					moveErr = a.externalIMAPMoveOnServer(t.Context(), messages[0], "", "Trash")
+				}
+				if !called {
+					t.Fatal("MOVE skipped")
+				}
+				check := func(folder string, uid int, want string, flags int) {
+					t.Helper()
+					var id string
+					var got int
+					err := a.db.QueryRow(`SELECT COALESCE(MAX(local_message_id),''),COALESCE(MAX(is_read+is_starred),0) FROM external_imap_messages WHERE remote_folder=? AND uid=?`, folder, uid).Scan(&id, &got)
+					if err != nil || id != want || got != flags {
+						t.Errorf("%s/%d id=%q flags=%d want %q/%d err=%v", folder, uid, id, got, want, flags, err)
+					}
+				}
+				switch scenario {
+				case "reassigned":
+					check("INBOX", 1, "other", 0)
+					check("Trash", 9000, "", 0)
+				case "occupied":
+					check("Trash", 9000, "other", 0)
+					check("INBOX", 1, "msg-1", 0)
+				case "flags":
+					check("Trash", 9000, "msg-1", 2)
+					check("INBOX", 1, "", 0)
+				}
+				if bulk {
+					check("Trash", 9001, "msg-3", 0)
+				}
+				if scenario == "flags" && moveErr != nil || scenario != "flags" && !isExternalIMAPRemoteMutationError(moveErr) {
+					t.Errorf("unexpected move result: %v", moveErr)
+				}
+			})
 		}
 	}
 }

@@ -88,7 +88,7 @@ func (c *cloudflareDNS) do(ctx context.Context, method, path string, body, out a
 		return fmt.Errorf("请求 Cloudflare 失败: %w", err)
 	}
 	defer resp.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	data, err := readResponse(resp)
 	if err != nil {
 		return fmt.Errorf("读取 Cloudflare 响应失败: %w", err)
 	}

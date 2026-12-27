@@ -95,3 +95,59 @@ func TestExternalIMAPPrimaryMappingPrefersCurrentFolder(t *testing.T) {
 		t.Fatalf("primary mapping=%+v, want INBOX", got)
 	}
 }
+
+func TestExternalIMAPDeleteRejectsStaleCurrentFolder(t *testing.T) {
+	a := newTestApp(t)
+	ctx := t.Context()
+	msg := &MailMessage{ID: "local", FolderID: "trash"}
+	folders := externalIMAPSourceFolders{{"acct", msg.FolderID}: "Trash"}
+	mappings := []externalIMAPRemoteMapping{
+		{AccountID: "acct", RemoteFolder: "[Gmail]/所有邮件", UID: 10, UIDValidity: 1, currentValidity: 1},
+		{AccountID: "acct", RemoteFolder: "Trash", UID: 20, UIDValidity: 1, currentValidity: 2},
+	}
+	if got, ok, err := a.chooseExternalIMAPDeleteMapping(ctx, msg, mappings, folders); ok || !isExternalIMAPRemoteMutationError(err) {
+		t.Fatalf("stale Trash selected %+v ok=%v err=%v", got, ok, err)
+	}
+	// 重新同步后只有有效的当前映射可用，旧的“所有邮件”映射不能覆盖它。
+	mappings[0].currentValidity = 2
+	mappings[1].UIDValidity = 2
+	if got, ok, err := a.chooseExternalIMAPDeleteMapping(ctx, msg, mappings, folders); !ok || err != nil || got.UID != 20 {
+		t.Fatalf("refreshed Trash selected %+v ok=%v err=%v", got, ok, err)
+	}
+}
+
+func TestExternalIMAPCaseDistinctFolderMutations(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	ctx := t.Context()
+	messages := seedIMAPMutationBatch(t, a, 2)
+	for _, stmt := range []string{
+		"UPDATE external_imap_folder_states SET remote_folder='work' WHERE remote_folder='INBOX'",
+		"UPDATE external_imap_messages SET remote_folder='work' WHERE remote_folder='INBOX'",
+		"INSERT INTO external_imap_folder_states(account_id,remote_folder,local_folder_id,uid_validity,created_at,updated_at) VALUES('ximap_uid_batch','Work','dest',1,'2026','2026')",
+	} {
+		if _, err := a.db.Exec(stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mappings := []externalIMAPRemoteMapping{{AccountID: "ximap_uid_batch", RemoteFolder: "Work", UID: 2}, {AccountID: "ximap_uid_batch", RemoteFolder: "work", UID: 1}}
+	if got, err := a.externalIMAPPrimaryMapping(ctx, messages[0], mappings); err != nil || got == nil || got.UID != 1 {
+		t.Errorf("primary=%+v err=%v", got, err)
+	}
+	client := a.externalIMAP.(*sortedCopyUIDFactory).client
+	moves := 0
+	client.beforeMoveReply = func() { moves++ }
+	if err := a.externalIMAPMoveOnServer(ctx, messages[0], "dest", "Work"); err != nil {
+		t.Fatal(err)
+	}
+	// 两次测试调用的目标 UID 都是 9000，移除第一条映射再验证批量命令。
+	if _, err := a.db.Exec("DELETE FROM external_imap_messages WHERE local_message_id=?", messages[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	if failed := a.externalIMAPMoveManyOnServer(ctx, messages[1:], "dest", "Work"); len(failed) > 0 {
+		t.Fatal(failed)
+	}
+	if moves != 2 {
+		t.Errorf("remote MOVE calls=%d want 2", moves)
+	}
+}

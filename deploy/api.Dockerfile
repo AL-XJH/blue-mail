@@ -8,10 +8,9 @@ RUN go mod download
 COPY apps/api ./
 ARG TARGETOS
 ARG TARGETARCH
+# Resolve shared dependencies once and let Go schedule both links in one build.
 RUN --mount=type=cache,target=/root/.cache/go-build \
-    CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -o /out/blue-mail-api ./cmd/server
-RUN --mount=type=cache,target=/root/.cache/go-build \
-    CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -o /out/blue-mail-backup ./cmd/backup
+    CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -o /out/ ./cmd/server ./cmd/backup
 
 FROM debian:trixie-slim
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
@@ -19,9 +18,10 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     rm -f /etc/apt/apt.conf.d/docker-clean && \
     apt-get update && apt-get install -y --no-install-recommends ca-certificates curl tzdata
 WORKDIR /app
-COPY --from=build /out/blue-mail-api /usr/local/bin/blue-mail-api
-COPY --from=build /out/blue-mail-backup /usr/local/bin/blue-mail-backup
+COPY --from=build /out/server /usr/local/bin/blue-mail-api
+COPY --from=build /out/backup /usr/local/bin/blue-mail-backup
+COPY --chmod=755 deploy/all-in-one/healthcheck.sh /usr/local/bin/blue-mail-healthcheck
 EXPOSE 8080 465 587
 HEALTHCHECK --interval=10s --timeout=5s --start-period=20s --retries=6 \
-  CMD curl --fail --silent --show-error http://127.0.0.1:8080/readyz >/dev/null || exit 1
+  CMD ["/usr/local/bin/blue-mail-healthcheck", "--api-only"]
 CMD ["blue-mail-api"]

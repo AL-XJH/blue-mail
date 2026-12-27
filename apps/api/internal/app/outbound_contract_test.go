@@ -257,8 +257,8 @@ func TestPrivateBCCDraftCreateUpdateSentAndBackfill(t *testing.T) {
 }
 
 func TestOutboundConfiguredLimitBoundary(t *testing.T) {
-	// Body base64 is deterministic in length; vary Subject by single ASCII bytes
-	// to hit the configured 1MiB boundary without relying on multipart randomness.
+	// Fill with complete MIME base64 lines first. A very long ASCII subject
+	// becomes encoded words and no longer adds one wire byte per character.
 	a := newTestApp(t)
 	stopTestWorkers(a)
 	a.updateConfig(func(c *Config) { c.SubmissionMaxMessageMB = 1; c.SMTPHost = "127.0.0.1"; c.SMTPPort = "1" })
@@ -272,6 +272,9 @@ func TestOutboundConfiguredLimitBoundary(t *testing.T) {
 	if gap < 1 {
 		t.Fatal(gap)
 	}
+	lines := (gap - 1) / 78
+	req.Text += strings.Repeat("x", lines*57)
+	gap -= lines * 78
 	req.Subject += strings.Repeat("s", gap)
 	if _, err := a.sendMailNow(t.Context(), user, mb, req); err != nil {
 		t.Fatalf("exact configured limit rejected: %v (gap=%s)", err, strconv.Itoa(gap))

@@ -15,6 +15,8 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     apt-get update && apt-get install -y --no-install-recommends rspamd sqlite3 ca-certificates
 COPY local.d/ /etc/rspamd/local.d/
 COPY override.d/ /etc/rspamd/override.d/
+COPY mail-lookup-indexes.sql /usr/local/share/blue-mail/mail-lookup-indexes.sql
+COPY prepare-mail-lookups.sh /usr/local/bin/blue-mail-prepare-mail-lookups
 COPY sync-dkim.sh /usr/local/bin/blue-mail-rspamd-sync-dkim
 COPY entrypoint.sh /entrypoint.sh
 RUN chmod +x /entrypoint.sh /usr/local/bin/blue-mail-rspamd-sync-dkim && mkdir -p /run/rspamd /var/lib/rspamd/dkim

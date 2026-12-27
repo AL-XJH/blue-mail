@@ -14,15 +14,21 @@ func normalizeMessageID(value string) string {
 		return ""
 	}
 	v := strings.TrimSpace(value)
-	v = strings.Trim(v, "<>")
-	v = strings.Join(strings.Fields(v), "")
-	if v == "" || !strings.Contains(v, "@") || strings.ContainsAny(v, "<>\r\n,") {
+	// 只接受完整的一对尖括号。拼接空白两侧的片段会把畸形头变成另一封信的 ID。
+	if strings.HasPrefix(v, "<") && strings.HasSuffix(v, ">") {
+		v = v[1 : len(v)-1]
+	}
+	local, domain, ok := strings.Cut(v, "@")
+	if !ok || local == "" || domain == "" || strings.Contains(domain, "@") || strings.ContainsAny(v, "<>,;") || strings.ContainsFunc(v, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) {
 		return ""
 	}
 	return strings.ToLower(v)
 }
 
 func messageIDList(value string) []string {
+	// 相邻的尖括号已经界定了两个独立的 msg-id。若把它们作为单个
+	// token 交给 normalizeMessageID，整段引用都会被丢弃。
+	value = strings.ReplaceAll(value, "><", "> <")
 	seen := map[string]bool{}
 	var out []string
 	for _, token := range strings.FieldsFunc(value, func(r rune) bool {
@@ -59,6 +65,14 @@ func formatMessageIDHeader(value string) string {
 	return ""
 }
 
+// 查询和 SQLite 表达式索引必须使用相同的规范化规则。
+const threadMessageIDExpr = `lower(trim(message_id,'<>'))`
+
+func threadReferenceQuery(placeholders string) string {
+	return `SELECT message_id, COALESCE(thread_id,'') FROM messages
+ WHERE mailbox_id=? AND message_id<>'' AND ` + threadMessageIDExpr + ` IN (` + placeholders + `)`
+}
+
 func (a *App) resolveThreadID(ctx context.Context, mailboxID, messageID, inReplyTo, references string) (string, error) {
 	return a.resolveThreadIDWithDB(ctx, a.db, mailboxID, messageID, inReplyTo, references)
 }
@@ -83,7 +97,7 @@ func (a *App) resolveThreadIDWithDB(ctx context.Context, db dbExecutor, mailboxI
 			}
 			// 只查一次：References 由发件人控制，逐条查询会被单个发件人放大成
 			// 事务内的成千上万次往返。
-			rows, err := q.QueryContext(ctx, `SELECT lower(trim(message_id,'<>')), COALESCE(thread_id,'') FROM messages WHERE mailbox_id=? AND lower(trim(message_id,'<>')) IN (`+placeholders+`)`, args...)
+			rows, err := q.QueryContext(ctx, threadReferenceQuery(placeholders), args...)
 			if err != nil {
 				return "", err
 			}
@@ -94,8 +108,10 @@ func (a *App) resolveThreadIDWithDB(ctx context.Context, db dbExecutor, mailboxI
 					rows.Close()
 					return "", err
 				}
+				// 索引表达式的 trim 会同时匹配残缺或重复的尖括号，复核原始头。
+				ref = normalizeMessageID(ref)
 				threadID = strings.TrimSpace(threadID)
-				if threadID != "" {
+				if ref != "" && threadID != "" {
 					if _, exists := found[ref]; !exists {
 						found[ref] = threadID
 					}

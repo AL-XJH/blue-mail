@@ -3,8 +3,13 @@ package app
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
+	"errors"
+	"math"
 	"net/http"
 	"net/url"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -50,26 +55,36 @@ func (a *App) secureCookieFor(r *http.Request) bool {
 }
 
 func (a *App) issueSession(w http.ResponseWriter, r *http.Request, userID string) error {
-	token := randomToken()
-	sessionID := newID("ses")
-	expires := a.now().UTC().Add(time.Duration(a.config().SessionTTLHours) * time.Hour)
-	// expires_at/created_at 存定宽 UTC：清理和过期判断都会把这些 TEXT 列按
-	// 字典序比较，RFC3339Nano 裁掉尾部零后同秒小数位宽度不同，顺序会反转。
-	if _, err := a.db.ExecContext(r.Context(), `INSERT INTO sessions(id,user_id,token_hash,expires_at,created_at) VALUES(?,?,?,?,?)`,
-		sessionID, userID, hashToken(token), messageTimestamp(expires), messageTimestamp(a.now().UTC())); err != nil {
+	cookie, err := a.insertSession(r, a.db, userID)
+	if err != nil {
 		return err
 	}
-	http.SetCookie(w, &http.Cookie{
+	http.SetCookie(w, cookie)
+	return nil
+}
+
+// Transactional callers must publish the cookie only after commit.
+func (a *App) insertSession(r *http.Request, db sqlExecer, userID string) (*http.Cookie, error) {
+	token := randomToken()
+	sessionID := newID("ses")
+	created := a.now().UTC()
+	expires := created.Add(time.Duration(a.config().SessionTTLHours) * time.Hour)
+	// expires_at/created_at 存定宽 UTC：清理和过期判断都会把这些 TEXT 列按
+	// 字典序比较，RFC3339Nano 裁掉尾部零后同秒小数位宽度不同，顺序会反转。
+	if _, err := db.ExecContext(r.Context(), `INSERT INTO sessions(id,user_id,token_hash,expires_at,created_at) VALUES(?,?,?,?,?)`,
+		sessionID, userID, hashToken(token), messageTimestamp(expires), messageTimestamp(created)); err != nil {
+		return nil, err
+	}
+	return &http.Cookie{
 		Name:     a.config().CookieName,
 		Value:    token,
 		Path:     "/",
 		Expires:  expires,
-		MaxAge:   int(time.Until(expires).Seconds()),
+		MaxAge:   int(expires.Sub(created).Seconds()),
 		HttpOnly: true,
 		SameSite: http.SameSiteLaxMode,
 		Secure:   a.secureCookieFor(r),
-	})
-	return nil
+	}, nil
 }
 
 // revokeUserSessionsTx deletes a user's sessions, optionally sparing one.
@@ -77,18 +92,35 @@ func (a *App) issueSession(w http.ResponseWriter, r *http.Request, userID string
 // keepTokenHash is the hash of the session that should survive — pass "" to end
 // every session, which is what an administrator-driven reset does.
 func revokeUserSessionsTx(ctx context.Context, tx *sql.Tx, userID, keepTokenHash string) error {
+	_, _, err := deleteUserSessionRowsTx(ctx, tx, userID, keepTokenHash)
+	return err
+}
+
+// Counts include expired rows still awaiting cleanup. Only publish after commit.
+func deleteUserSessionRowsTx(ctx context.Context, tx *sql.Tx, userID, keepTokenHash string) (int64, int64, error) {
 	// 待验证的 2FA 挑战是第三种登录凭据：只要持有 challengeToken + 验证码，
 	// POST /api/auth/login 就不再校验密码。密码重置/修改必须把它一并清掉，
 	// 否则攻击者能在「已封禁会话」之后拿旧挑战换一个新会话。
-	if _, err := tx.ExecContext(ctx, `DELETE FROM login_challenges WHERE user_id=?`, userID); err != nil {
-		return err
+	challenges, err := tx.ExecContext(ctx, "DELETE FROM login_challenges WHERE user_id=?", userID)
+	if err != nil {
+		return 0, 0, err
 	}
-	if keepTokenHash == "" {
-		_, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE user_id=?`, userID)
-		return err
+	cancelled, err := challenges.RowsAffected()
+	if err != nil {
+		return 0, 0, err
 	}
-	_, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE user_id=? AND token_hash<>?`, userID, keepTokenHash)
-	return err
+	query := "DELETE FROM sessions WHERE user_id=?"
+	args := []any{userID}
+	if keepTokenHash != "" {
+		query += " AND token_hash<>?"
+		args = append(args, keepTokenHash)
+	}
+	result, err := tx.ExecContext(ctx, query, args...)
+	if err != nil {
+		return 0, 0, err
+	}
+	deleted, err := result.RowsAffected()
+	return deleted, cancelled, err
 }
 
 // deleteUserTelegramBindingTx removes the user's Telegram delivery binding.
@@ -107,8 +139,8 @@ func deleteUserTelegramBindingTx(ctx context.Context, tx *sql.Tx, userID string)
 //
 // An administrator-driven password reset is a containment action. Tokens authenticate
 // independently of sessions, so revoking only the sessions would leave an attacker with
-// full API access past the very action taken to cut them off. Tokens are disabled
-// rather than deleted so the owner can see what was stopped and re-enable it.
+// full API access past the very action taken to cut them off. Revoked records stay visible so
+// the owner can identify integrations that need new tokens.
 //
 // A user changing their own password also loses every API token (see
 // handleChangePassword in auth_handlers.go): a password change after a suspected
@@ -118,7 +150,7 @@ func (a *App) containUserAfterAdminResetTx(ctx context.Context, tx *sql.Tx, user
 	if err := revokeUserSessionsTx(ctx, tx, userID, ""); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE api_tokens SET disabled=1, token_hash='revoked:'||id, updated_at=? WHERE user_id=? AND token_hash NOT LIKE 'revoked:%'`, now, userID); err != nil {
+	if err := a.revokeUserAPITokensTx(ctx, tx, now, userID); err != nil {
 		return err
 	}
 	// Linux.do 是独立于密码的第二条登录通道；不解除绑定，攻击者重置完密码
@@ -224,5 +256,331 @@ func (a *App) cleanupExpiredRows(ctx context.Context) {
 	failedPayloadCutoff := queueTimestamp(now.Add(-failedSendPayloadRetention))
 	if _, err := a.db.ExecContext(ctx, `UPDATE send_queue SET mime_base64='' WHERE status='failed' AND updated_at<? AND mime_base64<>''`, failedPayloadCutoff); err != nil {
 		a.log.Warn("failed to prune failed send payloads", "error", err)
+	}
+}
+
+type sessionView struct {
+	ID        string    `json:"id"`
+	Current   bool      `json:"current"`
+	CreatedAt time.Time `json:"createdAt"`
+	ExpiresAt time.Time `json:"expiresAt"`
+}
+
+type lockedSession struct {
+	tokenHash string
+	expiresAt time.Time
+}
+
+// Call after locking the user row. Keep the initiating session locked until
+// commit so a concurrent logout or revocation cannot race the credential write.
+func (a *App) lockSessionTx(r *http.Request, tx *sql.Tx, userID string) (lockedSession, error) {
+	cookie, err := a.sessionCookieValue(r)
+	var expires, tokenHash string
+	if err == nil {
+		query := "SELECT expires_at FROM sessions WHERE user_id=? AND token_hash=?"
+		switch a.config().DBDriver {
+		case databaseDriverMySQL, databaseDriverPostgres:
+			query += " FOR UPDATE"
+		}
+		tokenHash = hashToken(cookie.Value)
+		err = tx.QueryRowContext(r.Context(), query, userID, tokenHash).Scan(&expires)
+	}
+	expiry := parseTime(expires)
+	if errors.Is(err, sql.ErrNoRows) || err == nil && !expiry.After(a.now()) {
+		return lockedSession{}, errAuthenticationFailed
+	}
+	return lockedSession{tokenHash: tokenHash, expiresAt: expiry}, err
+}
+
+func (a *App) requireSessionTx(w http.ResponseWriter, r *http.Request, tx *sql.Tx, userID string) (string, bool) {
+	session, ok := a.requireLockedSessionTx(w, r, tx, userID)
+	return session.tokenHash, ok
+}
+
+// Callers defer rollback. The row lock prevents revocation but does not
+// stop time while credential changes or cleanup wait for other rows.
+func (a *App) commitSessionWrite(w http.ResponseWriter, tx *sql.Tx, session lockedSession, failure string) bool {
+	if !session.expiresAt.After(a.now()) {
+		respondExpiredSession(w)
+		return false
+	}
+	if err := tx.Commit(); err != nil {
+		respondError(w, http.StatusInternalServerError, failure)
+		return false
+	}
+	return true
+}
+
+func respondExpiredSession(w http.ResponseWriter) {
+	w.Header().Set("X-BlueMail-Session", "expired")
+	respondError(w, http.StatusUnauthorized, "authentication required")
+}
+
+func (a *App) requireLockedSessionTx(w http.ResponseWriter, r *http.Request, tx *sql.Tx, userID string) (lockedSession, bool) {
+	session, err := a.lockSessionTx(r, tx, userID)
+	if errors.Is(err, errAuthenticationFailed) {
+		respondExpiredSession(w)
+		return lockedSession{}, false
+	}
+	if err != nil {
+		respondError(w, http.StatusInternalServerError, "failed to verify session")
+		return lockedSession{}, false
+	}
+	return session, true
+}
+
+type sessionListFilter struct {
+	limit, offset                int
+	othersOnly                   bool
+	createdBefore, expiresBefore time.Time
+	sortBy, sortOrder            string
+}
+
+func parseSessionListFilter(r *http.Request) (sessionListFilter, error) {
+	var f sessionListFilter
+	q, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		return f, errors.New("invalid session list query")
+	}
+	for _, name := range []string{"limit", "offset", "othersOnly", "sortBy", "sortOrder", "createdBefore", "expiresBefore"} {
+		if len(q[name]) > 1 {
+			return f, errors.New("invalid session list query")
+		}
+	}
+	f.sortBy = q.Get("sortBy")
+	if f.sortBy != "" && f.sortBy != "createdAt" && f.sortBy != "expiresAt" {
+		return f, errors.New("sortBy must be createdAt or expiresAt")
+	}
+	f.sortOrder = strings.ToLower(q.Get("sortOrder"))
+	if f.sortOrder != "" && f.sortOrder != "asc" && f.sortOrder != "desc" {
+		return f, errors.New("sortOrder must be asc or desc")
+	}
+	for _, cutoff := range []struct {
+		name string
+		dst  *time.Time
+	}{{"createdBefore", &f.createdBefore}, {"expiresBefore", &f.expiresBefore}} {
+		if !q.Has(cutoff.name) {
+			continue
+		}
+		stamp, err := time.Parse(time.RFC3339Nano, q.Get(cutoff.name))
+		if err != nil || stamp.IsZero() {
+			return f, errors.New(cutoff.name + " must be an RFC3339 timestamp")
+		}
+		*cutoff.dst = stamp
+	}
+	// Omitted limit preserves the full list. Explicit pages fit a single
+	// selected-session revocation request.
+	if q.Has("limit") {
+		f.limit, err = strconv.Atoi(q.Get("limit"))
+		if err != nil || f.limit < 1 || f.limit > 100 {
+			return f, errors.New("limit must be between 1 and 100")
+		}
+	}
+	if q.Has("offset") {
+		f.offset, err = strconv.Atoi(q.Get("offset"))
+		if err != nil || f.offset < 0 {
+			return f, errors.New("offset must be a non-negative integer")
+		}
+	}
+	if q.Has("othersOnly") {
+		value := q.Get("othersOnly")
+		if value != "true" && value != "false" {
+			return f, errors.New("othersOnly must be true or false")
+		}
+		f.othersOnly = value == "true"
+	}
+	return f, nil
+}
+
+func (a *App) handleListSessions(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	cookie, err := a.sessionCookieValue(r)
+	if err != nil {
+		respondError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	filter, err := parseSessionListFilter(r)
+	if err != nil {
+		badRequest(w, err)
+		return
+	}
+	rows, err := a.db.QueryContext(r.Context(), `SELECT id,created_at,expires_at,CASE WHEN token_hash=? THEN 1 ELSE 0 END AS is_current
+		FROM sessions WHERE user_id=? ORDER BY created_at DESC,id DESC`, hashToken(cookie.Value), currentUser(r).ID)
+	if err != nil {
+		respondError(w, http.StatusInternalServerError, "failed to list sessions")
+		return
+	}
+	defer rows.Close()
+	now := a.now()
+	// Pin the current session in either direction. Legacy timestamps may
+	// have offsets or trimmed fractions, so compare instants and break ties by ID.
+	compare := func(a, b sessionView) int {
+		if a.Current != b.Current {
+			if a.Current {
+				return -1
+			}
+			return 1
+		}
+		left, right := a.CreatedAt, b.CreatedAt
+		if filter.sortBy == "expiresAt" {
+			left, right = a.ExpiresAt, b.ExpiresAt
+		}
+		c := left.Compare(right)
+		if c == 0 {
+			c = strings.Compare(a.ID, b.ID)
+		}
+		if filter.sortOrder == "asc" {
+			return c
+		}
+		return -c
+	}
+	// The index usually yields newest first, but legacy rows can still
+	// displace any candidate. Count every active login and periodically
+	// narrow the sort to the requested prefix. Never preallocate from offset.
+	keep := math.MaxInt
+	if filter.limit > 0 && filter.offset <= math.MaxInt-filter.limit {
+		keep = filter.offset + filter.limit
+	}
+	items := []sessionView{}
+	total := 0
+	foundCurrent := false
+	var id, created, raw string
+	var current int
+	for rows.Next() {
+		if err := rows.Scan(&id, &created, &raw, &current); err != nil {
+			respondError(w, http.StatusInternalServerError, "failed to list sessions")
+			return
+		}
+		expires := parseTime(raw)
+		if !expires.After(now) {
+			continue
+		}
+		if intBool(current) {
+			foundCurrent = true
+			if filter.othersOnly {
+				continue
+			}
+		}
+		if !filter.expiresBefore.IsZero() && !expires.Before(filter.expiresBefore) {
+			continue
+		}
+		createdAt := parseTime(created)
+		if !filter.createdBefore.IsZero() && (createdAt.IsZero() || !createdAt.Before(filter.createdBefore)) {
+			continue
+		}
+		total++
+		item := sessionView{ID: id, Current: intBool(current), CreatedAt: createdAt, ExpiresAt: expires}
+		// After the first sort, the prefix already has keep rows at least
+		// as good as its last row, even while new contenders accumulate.
+		if len(items) >= keep && compare(item, items[keep-1]) >= 0 {
+			continue
+		}
+		items = append(items, item)
+		if len(items) == keep || len(items)/2 >= keep {
+			slices.SortFunc(items, compare)
+			items = items[:keep]
+		}
+	}
+	if err := rows.Err(); err != nil {
+		respondError(w, http.StatusInternalServerError, "failed to list sessions")
+		return
+	}
+	if !foundCurrent {
+		w.Header().Set("X-BlueMail-Session", "expired")
+		respondError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	slices.SortFunc(items, compare)
+	items = items[min(filter.offset, len(items)):]
+	hasMore := filter.limit > 0 && total-filter.offset > filter.limit
+	if hasMore {
+		items = items[:filter.limit]
+	}
+	respondJSON(w, http.StatusOK, map[string]any{"items": items, "total": total, "hasMore": hasMore})
+}
+
+func (a *App) handleRevokeSessions(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	var req struct {
+		SessionID       json.RawMessage `json:"sessionId"`
+		SessionIDs      json.RawMessage `json:"sessionIds"`
+		AllOthers       bool            `json:"allOthers"`
+		CurrentPassword string          `json:"currentPassword"`
+		TwoFactorCode   string          `json:"twoFactorCode"`
+	}
+	if err := decodeAuthJSON(r, &req); err != nil {
+		badRequest(w, err)
+		return
+	}
+	var ids []string
+	// A mixed selection must never expand a targeted request to all sessions.
+	if req.SessionIDs != nil {
+		if req.AllOthers || req.SessionID != nil || json.Unmarshal(req.SessionIDs, &ids) != nil || len(ids) == 0 || len(ids) > 100 {
+			respondError(w, http.StatusBadRequest, "请单独选择 1 到 100 个其他会话")
+			return
+		}
+	} else if (req.SessionID != nil) == req.AllOthers {
+		respondError(w, http.StatusBadRequest, "请选择要退出的会话或退出所有其他会话")
+		return
+	} else if !req.AllOthers {
+		var id string
+		if json.Unmarshal(req.SessionID, &id) != nil {
+			respondError(w, http.StatusBadRequest, "请选择有效的会话")
+			return
+		}
+		ids = []string{strings.TrimSpace(id)}
+	}
+	seen := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		if id == "" || len(id) > 64 || strings.TrimSpace(id) != id || strings.ContainsRune(id, 0) || seen[id] {
+			respondError(w, http.StatusBadRequest, "请选择有效且不重复的会话")
+			return
+		}
+		seen[id] = true
+	}
+	user := currentUser(r)
+	cookie, err := a.sessionCookieValue(r)
+	if err != nil {
+		respondError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	keep := hashToken(cookie.Value)
+	var deleted, cancelled int64
+	write := func(tx *sql.Tx) bool {
+		if req.AllOthers {
+			// Also cancel pending logins that have already passed the first factor.
+			deleted, cancelled, err = deleteUserSessionRowsTx(r.Context(), tx, user.ID, keep)
+			if err != nil {
+				respondError(w, http.StatusInternalServerError, "failed to revoke sessions")
+				return false
+			}
+			return true
+		}
+		args := []any{user.ID, keep}
+		for _, id := range ids {
+			args = append(args, id)
+		}
+		params := strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",")
+		result, err := tx.ExecContext(r.Context(), "DELETE FROM sessions WHERE user_id=? AND token_hash<>? AND id IN ("+params+")", args...)
+		if err != nil {
+			respondError(w, http.StatusInternalServerError, "failed to revoke session")
+			return false
+		}
+		n, err := result.RowsAffected()
+		if err != nil {
+			respondError(w, http.StatusInternalServerError, "failed to revoke session")
+			return false
+		}
+		// Missing, foreign and current sessions all fail identically. Returning
+		// false rolls back both the valid subset and any consumed TOTP.
+		if n != int64(len(ids)) {
+			respondError(w, http.StatusNotFound, "找不到可撤销的其他会话")
+			return false
+		}
+		deleted = n
+		return true
+	}
+	if a.writeWithSessionReauth(w, r, user, req.CurrentPassword, req.TwoFactorCode, nil, write) {
+		respondJSON(w, http.StatusOK, map[string]any{"ok": true, "deletedSessions": deleted, "deletedChallenges": cancelled})
 	}
 }

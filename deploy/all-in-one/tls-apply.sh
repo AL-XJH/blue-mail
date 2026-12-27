@@ -15,6 +15,18 @@ HOSTNAME="${BLUE_MAIL_PUBLIC_HOSTNAME:-}"
 TEMPLATES="${BLUE_MAIL_NGINX_TEMPLATES:-/etc/nginx/templates}"
 TARGET="${BLUE_MAIL_NGINX_CONF:-/etc/nginx/conf.d/default.conf}"
 
+# HTTP 跳转需要使用 Compose 发布到宿主机的 HTTPS 端口。
+HTTPS_PORT="${BLUE_MAIL_HTTPS_PORT:-443}"
+case "$HTTPS_PORT" in
+	*[!0-9]* | 0* | ??????*) HTTPS_PORT=invalid ;;
+esac
+if [ "$HTTPS_PORT" = invalid ] || [ "$HTTPS_PORT" -gt 65535 ]; then
+	echo "error: BLUE_MAIL_HTTPS_PORT 必须是 1 到 65535 的端口号" >&2
+	exit 1
+fi
+HTTPS_SUFFIX=""
+if [ "$HTTPS_PORT" != 443 ]; then HTTPS_SUFFIX=":$HTTPS_PORT"; fi
+
 SNAKEOIL_CERT=/etc/ssl/certs/ssl-cert-snakeoil.pem
 SNAKEOIL_KEY=/etc/ssl/private/ssl-cert-snakeoil.key
 
@@ -62,7 +74,7 @@ if [ -s "$TARGET" ]; then
 fi
 cleanup() {
 	rm -f "$TMP_CONF"
-	[ -n "$BACKUP" ] && rm -f "$BACKUP"
+	if [ -n "$BACKUP" ]; then rm -f "$BACKUP"; fi
 }
 trap cleanup EXIT
 
@@ -74,6 +86,7 @@ if [ -n "$CERT" ]; then
 	MODE=https
 	sed -e "s#__BLUE_MAIL_CERT__#$CERT#g" -e "s#__BLUE_MAIL_KEY__#$KEY#g" \
 		-e "s#__BLUE_MAIL_ACME_ROOT__#$ACME_ROOT#g" \
+		-e "s#__BLUE_MAIL_HTTPS_SUFFIX__#$HTTPS_SUFFIX#g" \
 		"$TEMPLATES/nginx-https.conf" >"$TMP_CONF"
 	if [ -n "$HOSTNAME" ]; then
 		sed -i "s#__BLUE_MAIL_HOSTNAME__#$HOSTNAME#g" "$TMP_CONF"
@@ -90,11 +103,13 @@ fi
 mkdir -p "$(dirname "$TARGET")"
 cp "$TMP_CONF" "$TARGET"
 
-if ! nginx -t >/tmp/blue-mail-nginx-test.log 2>&1; then
+if ! nginx_check="$(nginx -t 2>&1)"; then
 	echo "error: nginx 配置校验失败，保留原来的配置" >&2
-	cat /tmp/blue-mail-nginx-test.log >&2
+	printf '%s\n' "$nginx_check" >&2
 	if [ -n "$BACKUP" ]; then
 		cp "$BACKUP" "$TARGET"
+	else
+		rm -f "$TARGET"
 	fi
 	exit 1
 fi

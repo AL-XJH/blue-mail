@@ -56,6 +56,8 @@ func (a *App) Router() http.Handler {
 		r.Post("/auth/linuxdo/register", a.handleLinuxDoRegister)
 		r.Post("/auth/linuxdo/2fa", a.handleLinuxDoTwoFactor)
 		r.With(a.requireAuth).Get("/me", a.handleMe)
+		r.With(a.requireAuth).Get("/me/sessions", a.handleListSessions)
+		r.With(a.requireAuth).Post("/me/sessions/revoke", a.handleRevokeSessions)
 		r.With(a.requireAuth).Get("/me/auth/linuxdo", a.handleLinuxDoIdentity)
 		r.With(a.requireAuth).Post("/me/auth/linuxdo/link", a.handleLinuxDoLinkStart)
 		r.With(a.requireAuth).Delete("/me/auth/linuxdo", a.handleLinuxDoUnlink)
@@ -67,6 +69,8 @@ func (a *App) Router() http.Handler {
 		r.With(a.requireAuth).Post("/me/password", a.handleChangePassword)
 		r.With(a.requireAuth).Get("/me/api-tokens", a.handleListAPITokens)
 		r.With(a.requireAuth).Post("/me/api-tokens", a.handleCreateAPIToken)
+		r.With(a.requireAuth).Post("/me/api-tokens/revoke", a.handleRevokeAPITokens)
+		r.With(a.requireAuth).Post("/me/api-tokens/{id}/rotate", a.handleRotateAPIToken)
 		r.With(a.requireAuth).Post("/me/api-tokens/{id}", a.handleUpdateAPIToken)
 		r.With(a.requireAuth).Delete("/me/api-tokens/{id}", a.handleDeleteAPIToken)
 		r.With(a.requireAuth, a.requirePermission(PermissionMailboxApply)).Get("/me/mailbox-apply-options", a.handleMailboxApplyOptions)
@@ -240,11 +244,17 @@ func (a *App) Router() http.Handler {
 			// a high-privilege group and register into it.
 			r.With(a.requireSuperAdmin).Get("/admin/registration-invites", a.handleListRegistrationInvites)
 			r.With(a.requireSuperAdmin).Post("/admin/registration-invites", a.handleCreateRegistrationInvite)
+			r.With(a.requireSuperAdmin).Post("/admin/registration-invites/batch", a.handleBatchCreateRegistrationInvites)
+			r.With(a.requireSuperAdmin).Post("/admin/registration-invites/revoke", a.handleRevokeRegistrationInvites)
+			r.With(a.requireSuperAdmin).Post("/admin/registration-invites/{id}", a.handleUpdateRegistrationInvite)
+			r.With(a.requireSuperAdmin).Post("/admin/registration-invites/{id}/groups", a.handleUpdateRegistrationInviteGroups)
 			r.With(a.requireSuperAdmin).Delete("/admin/registration-invites/{id}", a.handleDeleteRegistrationInvite)
 			r.With(a.requireSuperAdmin).Get("/admin/backups/destinations", a.handleBackupDestinations)
 			r.With(a.requireSuperAdmin).Get("/admin/backups/schedules", a.handleBackupSchedules)
 			r.With(a.requireSuperAdmin).Post("/admin/backups/destinations/{id}/schedule", a.handleSaveBackupSchedule)
+			r.With(a.requireSuperAdmin).Post("/admin/backups/destinations/{id}/schedule/preview", a.handlePreviewBackupSchedule)
 			r.With(a.requireSuperAdmin).Post("/admin/backups/destinations/{id}/retention", a.handleSaveBackupRetention)
+			r.With(a.requireSuperAdmin).Post("/admin/backups/destinations/{id}/retention/preview", a.handlePreviewBackupRetention)
 			r.With(a.requireSuperAdmin).Post("/admin/backups/destinations/{id}/drive/authorize", a.handleBackupDriveAuthorize)
 			r.With(a.requireSuperAdmin).Get("/admin/backups/drive/client", a.handleBackupDriveClient)
 			r.With(a.requireSuperAdmin).Post("/admin/backups/drive/client", a.handleBackupDriveClient)
@@ -258,16 +268,21 @@ func (a *App) Router() http.Handler {
 			r.With(a.requireSuperAdmin).Post("/admin/backups/encryption", a.handleBackupEncryption)
 			r.With(a.requireSuperAdmin).Post("/admin/backups/snapshots", a.handleCreateBackupSnapshot)
 			r.With(a.requireSuperAdmin).Post("/admin/backups/restores", a.handleCreateBackupRestore)
+			r.With(a.requireSuperAdmin).Post("/admin/backups/restores/preflight", a.handleBackupRestorePreflight)
 			r.With(a.requireSuperAdmin).Get("/admin/backups/maintenance/plans", a.handleBackupMaintenancePlans)
+			r.With(a.requireSuperAdmin).Post("/admin/backups/maintenance/requests/preflight", a.handleBackupMaintenancePreflight)
 			r.With(a.requireSuperAdmin).Post("/admin/backups/maintenance/requests", a.handleCreateBackupMaintenanceRequest)
 			r.With(a.requireSuperAdmin).Get("/admin/backups/maintenance/requests/{id}", a.handleBackupMaintenanceStatus)
 			r.With(a.requireSuperAdmin).Post("/admin/backups/discoveries", a.handleCreateBackupDiscovery)
+			r.With(a.requireSuperAdmin).Get("/admin/backups/queue", a.handleBackupQueue)
 			r.With(a.requireSuperAdmin).Get("/admin/backups/jobs", a.handleListBackupUploads)
 			r.With(a.requireSuperAdmin).Post("/admin/backups/jobs", a.handleCreateBackupUpload)
 			r.With(a.requireSuperAdmin).Get("/admin/backups/jobs/{id}", a.handleGetBackupUpload)
 			r.With(a.requireSuperAdmin).Get("/admin/backups/jobs/{id}/discovery", a.handleBackupDiscoveryResults)
 			r.With(a.requireSuperAdmin).Post("/admin/backups/jobs/{id}/cancel", a.handleCancelBackupUpload)
 			r.With(a.requireSuperAdmin).Post("/admin/backups/jobs/{id}/resume", a.handleResumeBackupUpload)
+			r.With(a.requireSuperAdmin).Post("/admin/backups/jobs/{id}/resume/preflight", a.handleBackupResumePreflight)
+			r.With(a.requireSuperAdmin).Get("/admin/backups/jobs/{id}/delete/preview", a.handlePreviewBackupDeletion)
 			r.With(a.requireSuperAdmin).Delete("/admin/backups/jobs/{id}", a.handleDeleteBackupUpload)
 			r.With(a.requirePermission(PermissionSettingsView)).Get("/admin/maildir-sync/health", a.handleMaildirSyncHealth)
 			r.With(a.requirePermission(PermissionSettingsView)).Get("/admin/delivery-queue", a.handleAdminDeliveryQueue)
@@ -282,6 +297,7 @@ func (a *App) Router() http.Handler {
 			r.With(a.requirePermission(PermissionSettingsUpdate)).Post("/admin/domain-certificate", a.handleUpdateDomainCertificate)
 			r.With(a.requirePermission(PermissionSettingsUpdate)).Post("/admin/domain-certificate/renew", a.handleRenewDomainCertificate)
 			r.With(a.requirePermission(PermissionTemplatesView)).Get("/admin/mail-templates", a.handleListMailTemplates)
+			r.With(a.requirePermission(PermissionTemplatesView)).Post("/admin/mail-templates/{key}/preview", a.handlePreviewMailTemplate)
 			r.With(a.requirePermission(PermissionTemplatesUpdate)).Post("/admin/mail-templates/{key}", a.handleUpdateMailTemplate)
 			r.With(a.requirePermission(PermissionTemplatesReset)).Post("/admin/mail-templates/{key}/reset", a.handleResetMailTemplate)
 			r.With(a.requirePermission(PermissionDNSView)).Get("/admin/domains/{id}/dns-records", a.handleDNSRecords)
@@ -299,10 +315,10 @@ func (a *App) registerOpenAPIRoutes(r chi.Router) {
 	r.With(a.requireAPITokenScope("domains:read"), a.requireSuperAdmin, a.requirePermission(PermissionDomainsView)).Get("/domains/{id}/collection", a.handleGetDomainCollection)
 	r.With(a.requireAPITokenScope("domains:write"), a.requireSuperAdmin, a.requirePermission(PermissionDomainsUpdate), a.collectionMutationLock).Post("/domains/{id}/collection", a.handleSetDomainCollection)
 	r.With(a.requireAPITokenScope("domains:read"), a.requireSuperAdmin, a.requirePermission(PermissionDomainsView)).Get("/local-delivery-jobs", a.handleLocalDeliveryJobs)
-	r.With(a.requireAPITokenScope("domains:write"), a.requireAdminAccess, a.requirePermission(PermissionDomainsCreate)).Post("/domains", a.handleOpenAPICreateDomain)
+	r.With(a.requireAPITokenScope("domains:write"), a.requireAdminAccess, a.requirePermission(PermissionDomainsCreate)).Post("/domains", a.handleCreateDomain)
 	r.With(a.requireAPITokenScope("domains:read"), a.requireAdminAccess, a.requireAnyPermission(PermissionDomainsView, PermissionDNSView, PermissionMailboxesView, PermissionAliasesView, PermissionSettingsView, PermissionTemplatesView)).Get("/domains/{id}", a.handleOpenAPIGetDomain)
-	r.With(a.requireAPITokenScope("domains:write"), a.requireAdminAccess, a.requirePermission(PermissionDomainsUpdate), a.collectionMutationLock).Post("/domains/{id}", a.handleOpenAPIUpdateDomain)
-	r.With(a.requireAPITokenScope("domains:write"), a.requireAdminAccess, a.requirePermission(PermissionDomainsDelete), a.collectionMutationLock).Delete("/domains/{id}", a.handleOpenAPIDeleteDomain)
+	r.With(a.requireAPITokenScope("domains:write"), a.requireAdminAccess, a.requirePermission(PermissionDomainsUpdate), a.collectionMutationLock).Post("/domains/{id}", a.handleUpdateDomain)
+	r.With(a.requireAPITokenScope("domains:write"), a.requireAdminAccess, a.requirePermission(PermissionDomainsDelete), a.collectionMutationLock).Delete("/domains/{id}", a.handleDeleteDomain)
 	r.With(a.requireAPITokenScope("dns:read"), a.requireAdminAccess, a.requirePermission(PermissionDNSView)).Get("/domains/{id}/dns-records", a.handleDNSRecords)
 	r.With(a.requireAPITokenScope("dns:check"), a.requireAdminAccess, a.requirePermission(PermissionDNSCheck)).Post("/domains/{id}/dns-check", a.handleDNSCheck)
 	r.With(a.requireAPITokenScope("mailboxes:read"), a.requireAdminAccess, a.requireAnyPermission(PermissionMailboxesView, PermissionMessagesView)).Get("/mailboxes", a.handleOpenAPIListMailboxes)
@@ -598,18 +614,37 @@ func (a *App) sessionCookieValue(r *http.Request) (*http.Cookie, error) {
 	return sessionCookie, nil
 }
 
+// Keep the user and per-user counters in the same lookup. Each query uses
+// the users alias u and appends any credential-specific fields last.
+const authUserColumns = `u.id,u.email,u.display_name,u.role,u.disabled,u.two_factor_enabled,u.created_at,` + mailboxQuotaColumns
+
+func scanAuthUser(row *sql.Row, extra ...any) (*User, error) {
+	var u User
+	var disabled, twoFactorEnabled int
+	var created string
+	fields := make([]any, 0, 10+len(extra))
+	fields = append(fields, &u.ID, &u.Email, &u.DisplayName, &u.Role, &disabled, &twoFactorEnabled, &created,
+		&u.MailboxesCreatedTotal, &u.MailboxQuotaBonus, &u.MailboxCount)
+	if err := row.Scan(append(fields, extra...)...); err != nil {
+		return nil, err
+	}
+	u.Disabled = intBool(disabled)
+	u.TwoFactorEnabled = intBool(twoFactorEnabled)
+	u.CreatedAt = parseTime(created)
+	return &u, nil
+}
+
 func (a *App) authenticateRequest(r *http.Request) (*User, error) {
 	sessionCookie, err := a.sessionCookieValue(r)
 	if err != nil {
 		return nil, err
 	}
-	row := a.db.QueryRowContext(r.Context(), `SELECT u.id,u.email,u.display_name,u.role,u.disabled,u.two_factor_enabled,u.created_at,s.expires_at
+	row := a.db.QueryRowContext(r.Context(), `SELECT `+authUserColumns+`,s.expires_at
 		FROM sessions s JOIN users u ON u.id=s.user_id
 		WHERE s.token_hash=?`, hashToken(sessionCookie.Value))
-	var u User
-	var disabled, twoFactorEnabled int
-	var created, expiresAt string
-	if err := row.Scan(&u.ID, &u.Email, &u.DisplayName, &u.Role, &disabled, &twoFactorEnabled, &created, &expiresAt); err != nil {
+	var expiresAt string
+	u, err := scanAuthUser(row, &expiresAt)
+	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, errAuthenticationFailed
 		}
@@ -622,16 +657,17 @@ func (a *App) authenticateRequest(r *http.Request) (*User, error) {
 	if expires.IsZero() || !expires.After(a.now().UTC()) {
 		return nil, errAuthenticationFailed
 	}
-	u.Disabled = intBool(disabled)
-	u.TwoFactorEnabled = intBool(twoFactorEnabled)
-	u.CreatedAt = parseTime(created)
 	if u.Disabled {
 		return nil, errAuthenticationFailed
 	}
-	if err := a.attachUserAuthorization(r.Context(), &u); err != nil {
+	if err := a.attachUserGrants(r.Context(), a.db, u); err != nil {
 		return nil, err
 	}
-	return &u, nil
+	// Grant resolution can wait for a database connection or a group update.
+	if !expires.After(a.now()) {
+		return nil, errAuthenticationFailed
+	}
+	return u, nil
 }
 
 func (a *App) authenticateAPIToken(r *http.Request) (*User, map[string]bool, error) {
@@ -639,17 +675,14 @@ func (a *App) authenticateAPIToken(r *http.Request) (*User, map[string]bool, err
 	if token == "" {
 		return nil, nil, errAuthenticationFailed
 	}
-	nowTime := a.now().UTC()
-	now := nowTime.Format(time.RFC3339Nano)
-	row := a.db.QueryRowContext(r.Context(), `SELECT at.id,at.scopes_json,at.last_used_at,u.id,u.email,u.display_name,u.role,u.disabled,u.two_factor_enabled,u.created_at,at.expires_at
+	tokenHash := hashToken(token)
+	row := a.db.QueryRowContext(r.Context(), `SELECT `+authUserColumns+`,at.id,at.scopes_json,at.last_used_at,at.expires_at
 		FROM api_tokens at JOIN users u ON u.id=at.user_id
-		WHERE at.token_hash=? AND at.disabled=0`, hashToken(token))
-	var tokenID, scopesJSON string
+		WHERE at.token_hash=? AND at.disabled=0`, tokenHash)
+	var tokenID, scopesJSON, expiresAt string
 	var lastUsedAt sql.NullString
-	var u User
-	var disabled, twoFactorEnabled int
-	var created, expiresAt string
-	if err := row.Scan(&tokenID, &scopesJSON, &lastUsedAt, &u.ID, &u.Email, &u.DisplayName, &u.Role, &disabled, &twoFactorEnabled, &created, &expiresAt); err != nil {
+	u, err := scanAuthUser(row, &tokenID, &scopesJSON, &lastUsedAt, &expiresAt)
+	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil, errAuthenticationFailed
 		}
@@ -657,30 +690,36 @@ func (a *App) authenticateAPIToken(r *http.Request) (*User, map[string]bool, err
 	}
 	// 与 sessions.expires_at 相同：RFC3339Nano 文本的字典序不等于时间顺序。
 	expires := parseTime(expiresAt)
-	if expires.IsZero() || !expires.After(nowTime) {
+	if expires.IsZero() || !expires.After(a.now()) {
 		return nil, nil, errAuthenticationFailed
 	}
-	u.Disabled = intBool(disabled)
-	u.TwoFactorEnabled = intBool(twoFactorEnabled)
-	u.CreatedAt = parseTime(created)
 	if u.Disabled {
 		return nil, nil, errAuthenticationFailed
 	}
-	if err := a.attachUserAuthorization(r.Context(), &u); err != nil {
+	if err := a.attachUserGrants(r.Context(), a.db, u); err != nil {
 		return nil, nil, err
+	}
+	// Only mark a use if the token survived both the lookup and grant load.
+	nowTime := a.now().UTC()
+	if !expires.After(nowTime) {
+		return nil, nil, errAuthenticationFailed
 	}
 	lastUsed, lastUsedErr := time.Parse(time.RFC3339Nano, lastUsedAt.String)
 	cutoff := nowTime.Add(-time.Minute)
 	if !lastUsedAt.Valid || lastUsedErr != nil || lastUsed.Before(cutoff) {
-		if _, err := a.db.ExecContext(r.Context(), apiTokenLastUsedUpdateSQL(a.config().DBDriver), now, tokenID, cutoff.Format(time.RFC3339Nano)); err != nil {
+		now := nowTime.Format(time.RFC3339Nano)
+		if err := a.refreshAPITokenLastUsed(r.Context(), tokenID, tokenHash, now, lastUsedAt); err != nil {
 			a.log.Warn("failed to update API token last used timestamp", "token", tokenID, "error", err)
+		}
+		if !expires.After(a.now()) {
+			return nil, nil, errAuthenticationFailed
 		}
 	}
 	scopes := map[string]bool{}
 	for _, scope := range jsonDecodeSlice(scopesJSON) {
 		scopes[scope] = true
 	}
-	return &u, scopes, nil
+	return u, scopes, nil
 }
 
 func bearerToken(r *http.Request) string {
@@ -692,42 +731,51 @@ func bearerToken(r *http.Request) string {
 }
 
 func (a *App) userByEmail(ctx context.Context, email string) (*User, string, error) {
-	row := a.db.QueryRowContext(ctx, `SELECT id,email,display_name,role,password_hash,disabled,two_factor_enabled,created_at FROM users WHERE email=?`, email)
-	var u User
+	row := a.db.QueryRowContext(ctx, `SELECT `+authUserColumns+`,u.password_hash FROM users u WHERE u.email=?`, email)
 	var passwordHash string
-	var disabled, twoFactorEnabled int
-	var created string
-	if err := row.Scan(&u.ID, &u.Email, &u.DisplayName, &u.Role, &passwordHash, &disabled, &twoFactorEnabled, &created); err != nil {
+	u, err := scanAuthUser(row, &passwordHash)
+	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, "", errNotFound
 		}
 		return nil, "", err
 	}
-	u.Disabled = intBool(disabled)
-	u.TwoFactorEnabled = intBool(twoFactorEnabled)
-	u.CreatedAt = parseTime(created)
-	if err := a.attachUserAuthorization(ctx, &u); err != nil {
+	if err := a.attachUserGrants(ctx, a.db, u); err != nil {
 		return nil, "", err
 	}
-	return &u, passwordHash, nil
+	return u, passwordHash, nil
 }
 
 func (a *App) userByID(ctx context.Context, id string) (*User, error) {
-	row := a.db.QueryRowContext(ctx, `SELECT id,email,display_name,role,disabled,two_factor_enabled,created_at FROM users WHERE id=?`, id)
-	var u User
-	var disabled, twoFactorEnabled int
-	var created string
-	if err := row.Scan(&u.ID, &u.Email, &u.DisplayName, &u.Role, &disabled, &twoFactorEnabled, &created); err != nil {
+	return a.userByIDWith(ctx, a.db, id)
+}
+
+func (a *App) userByIDWith(ctx context.Context, db userQueryer, id string) (*User, error) {
+	row := db.QueryRowContext(ctx, `SELECT `+authUserColumns+` FROM users u WHERE u.id=?`, id)
+
+	u, err := scanAuthUser(row)
+	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, errNotFound
 		}
 		return nil, err
 	}
-	u.Disabled = intBool(disabled)
-	u.TwoFactorEnabled = intBool(twoFactorEnabled)
-	u.CreatedAt = parseTime(created)
-	if err := a.attachUserAuthorization(ctx, &u); err != nil {
+	if err := a.attachUserGrants(ctx, db, u); err != nil {
 		return nil, err
 	}
-	return &u, nil
+	return u, nil
+}
+
+// Match the credential and last use read during authentication so an in-flight
+// request cannot mark a rotated token as used. Text ordering fails for offsets
+// and trimmed fractions. A separate NULL branch also avoids an untyped
+// parameter in PostgreSQL's IS NULL expression on a token's first use.
+func (a *App) refreshAPITokenLastUsed(ctx context.Context, id, tokenHash, now string, previous sql.NullString) error {
+	const update = "UPDATE api_tokens SET last_used_at=? WHERE id=? AND token_hash=? AND "
+	if !previous.Valid {
+		_, err := a.db.ExecContext(ctx, update+"last_used_at IS NULL", now, id, tokenHash)
+		return err
+	}
+	_, err := a.db.ExecContext(ctx, update+"last_used_at=?", now, id, tokenHash, previous.String)
+	return err
 }

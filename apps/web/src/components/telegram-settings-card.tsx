@@ -8,6 +8,7 @@ import { StatusBadge } from "@/components/status-badge"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
+import { OneTimeCodeInput } from "@/components/ui/one-time-code-input"
 import { Label } from "@/components/ui/label"
 import { PasswordInput } from "@/components/ui/password-input"
 import { Switch } from "@/components/ui/switch"
@@ -17,6 +18,8 @@ type TelegramSettingsCardProps = {
   item?: TelegramSettings
   twoFactorEnabled?: boolean
   pending: boolean
+  failed: boolean
+  onRetry: () => void
   onSave: (payload: {
     botToken?: string
     chatId: string
@@ -32,6 +35,8 @@ export function TelegramSettingsCard({
   item,
   twoFactorEnabled = false,
   pending,
+  failed,
+  onRetry,
   onSave,
   onTest,
   onDelete,
@@ -42,7 +47,7 @@ export function TelegramSettingsCard({
   const [currentPassword, setCurrentPassword] = React.useState("")
   const [twoFactorCode, setTwoFactorCode] = React.useState("")
   const [confirmOpen, setConfirmOpen] = React.useState(false)
-  const previousItemRef = React.useRef(item)
+  const saving = React.useRef(false)
   const chatIdEditedRef = React.useRef(false)
   const enabledEditedRef = React.useRef(false)
   const fieldId = React.useId()
@@ -52,23 +57,11 @@ export function TelegramSettingsCard({
   const twoFactorCodeId = `${fieldId}-two-factor-code`
 
   React.useEffect(() => {
+    if (!item?.configured) setConfirmOpen(false)
     if (!item) return
-    const previous = previousItemRef.current
-    previousItemRef.current = item
-    if (!previous) {
-      // 首次拿到服务端数据时只填充用户尚未改动的字段，保留正在输入的内容。
-      if (!chatIdEditedRef.current) setChatId(item.chatId || "")
-      if (!enabledEditedRef.current) setEnabled(item.configured ? item.enabled : true)
-      return
-    }
-    if (previous.chatId !== item.chatId) {
-      setChatId(item.chatId || "")
-      chatIdEditedRef.current = false
-    }
-    if (previous.configured !== item.configured || previous.enabled !== item.enabled) {
-      setEnabled(item.configured ? item.enabled : true)
-      enabledEditedRef.current = false
-    }
+    // 首次读取和后台测试回查都只同步尚未编辑的字段。
+    if (!chatIdEditedRef.current) setChatId(item.chatId || "")
+    if (!enabledEditedRef.current) setEnabled(item.configured ? item.enabled : true)
   }, [item])
 
   // 改令牌/聊天 ID 或启用通知等于重新指定「把邮件外发到哪里」，
@@ -84,10 +77,22 @@ export function TelegramSettingsCard({
     }
   }, [needsPassword])
 
+  function resetFields(saved?: TelegramSettings) {
+    chatIdEditedRef.current = false
+    enabledEditedRef.current = false
+    setChatId(saved?.chatId || "")
+    setEnabled(saved?.configured ? saved.enabled : true)
+    setBotToken("")
+    setCurrentPassword("")
+    setTwoFactorCode("")
+  }
+
   async function submit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault()
+    if (pending || saving.current || unavailable) return
+    saving.current = true
     try {
-      await onSave({
+      const saved = await onSave({
         botToken: botToken.trim() || undefined,
         chatId: chatId.trim(),
         enabled,
@@ -95,11 +100,11 @@ export function TelegramSettingsCard({
         twoFactorCode:
           needsPassword && twoFactorEnabled ? twoFactorCode.trim() || undefined : undefined,
       })
-      setBotToken("")
-      setCurrentPassword("")
-      setTwoFactorCode("")
+      resetFields(saved)
     } catch {
       // Mutation-level error handling keeps the entered credentials available for correction.
+    } finally {
+      saving.current = false
     }
   }
 
@@ -113,16 +118,28 @@ export function TelegramSettingsCard({
             {uiText("Telegram 通知")}
           </CardTitle>
           <StatusBadge tone={item?.configured && item.enabled ? "success" : "muted"}>
-            {item?.configured
-              ? item.enabled
-                ? uiText("已启用")
-                : uiText("已停用")
-              : uiText("未配置")}
+            {failed
+              ? uiText("状态未知")
+              : !item
+                ? uiText("加载中…")
+                : item.configured
+                  ? item.enabled
+                    ? uiText("已启用")
+                    : uiText("已停用")
+                  : uiText("未配置")}
           </StatusBadge>
         </div>
         {item?.botUsername && <p className="text-sm text-muted-foreground">@{item.botUsername}</p>}
       </CardHeader>
       <CardContent className="space-y-4">
+        {failed && (
+          <div role="alert" className="flex items-center gap-2 text-sm text-destructive">
+            {uiText("无法读取 Telegram 设置")}
+            <Button type="button" variant="outline" size="sm" onClick={onRetry}>
+              {uiText("重试")}
+            </Button>
+          </div>
+        )}
         {unavailable && (
           <div className="rounded-lg border border-destructive/30 bg-destructive/5 px-3 py-2 text-sm text-destructive">
             {uiText("服务端尚未配置通知加密密钥。")}
@@ -135,7 +152,7 @@ export function TelegramSettingsCard({
               value={botToken}
               onChange={(event) => setBotToken(event.target.value)}
               placeholder={item?.tokenSet ? uiText("留空以保留当前 Token") : "123456789:AA..."}
-              disabled={unavailable}
+              disabled={unavailable || pending}
               autoComplete="new-password"
             />
           </Field>
@@ -148,7 +165,7 @@ export function TelegramSettingsCard({
                 setChatId(event.target.value)
               }}
               placeholder={uiText("-1001234567890 或 @channel")}
-              disabled={unavailable}
+              disabled={unavailable || pending}
               required
             />
           </Field>
@@ -159,7 +176,7 @@ export function TelegramSettingsCard({
                 value={currentPassword}
                 onChange={(event) => setCurrentPassword(event.target.value)}
                 placeholder={uiText("修改令牌 / 聊天 ID 或启用通知时需要验证")}
-                disabled={unavailable}
+                disabled={unavailable || pending}
                 autoComplete="current-password"
                 required
               />
@@ -167,14 +184,12 @@ export function TelegramSettingsCard({
           )}
           {needsPassword && twoFactorEnabled && (
             <Field label="双因素验证码" htmlFor={twoFactorCodeId} className="md:col-span-2">
-              <Input
+              <OneTimeCodeInput
                 id={twoFactorCodeId}
                 value={twoFactorCode}
-                onChange={(event) => setTwoFactorCode(event.target.value)}
+                onValueChange={setTwoFactorCode}
                 placeholder={uiText("6 位验证码")}
-                inputMode="numeric"
-                autoComplete="one-time-code"
-                disabled={unavailable}
+                disabled={unavailable || pending}
                 required
               />
             </Field>
@@ -203,18 +218,18 @@ export function TelegramSettingsCard({
                 (needsPassword && twoFactorEnabled && !twoFactorCode.trim())
               }
             >
-              {pending ? uiText("处理中...") : uiText("保存")}
+              {pending && !failed ? uiText("处理中...") : uiText("保存")}
             </Button>
             <Button
               type="button"
               variant="outline"
-              disabled={unavailable || pending || !item?.configured}
+              disabled={unavailable || pending || !item?.configured || targetChanged}
               onClick={() => {
                 onTest().catch(() => {})
               }}
             >
               <RefreshCcw className="h-4 w-4" />
-              {uiText("发送测试")}
+              {uiText(targetChanged && item?.configured ? "请先保存通知目标" : "发送测试")}
             </Button>
             {item?.configured && (
               <Button
@@ -250,7 +265,7 @@ export function TelegramSettingsCard({
         )}
       </CardContent>
       <ConfirmDialog
-        open={confirmOpen}
+        open={confirmOpen && !!item?.configured}
         title={uiText("删除 Telegram 配置？")}
         description={uiText("待发送的 Telegram 通知也会一并取消。")}
         confirmText={uiText("删除配置")}
@@ -260,6 +275,7 @@ export function TelegramSettingsCard({
         onConfirm={async () => {
           try {
             await onDelete()
+            resetFields()
             setConfirmOpen(false)
           } catch {
             // 失败提示由 mutation 的 onError 统一处理。

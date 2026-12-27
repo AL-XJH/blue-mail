@@ -35,6 +35,7 @@ export function RecipientInput({
   contacts,
 }: RecipientInputProps) {
   const [open, setOpen] = React.useState(false)
+  const [selectionStart, setSelectionStart] = React.useState<number | null>(null)
   const [active, setActive] = React.useState(0)
   const composingRef = React.useRef(false)
   const inputRef = React.useRef<HTMLInputElement>(null)
@@ -42,9 +43,11 @@ export function RecipientInput({
   const optionId = (index: number) => `${listboxId}-option-${index}`
 
   const segment = React.useMemo(() => currentRecipientSegment(value), [value])
+  // 联想和替换只操作最后一段。光标在前面的收件人内，或选区跨段时不能提交末尾建议。
+  const inLastSegment = selectionStart !== null && selectionStart >= segment.start
   const suggestions = React.useMemo(
-    () => contactSuggestions(contacts, value, undefined, segment),
-    [contacts, segment, value]
+    () => (inLastSegment ? contactSuggestions(contacts, value, undefined, segment) : []),
+    [contacts, inLastSegment, segment, value]
   )
 
   React.useEffect(() => {
@@ -56,6 +59,8 @@ export function RecipientInput({
   }, [suggestions.length])
 
   const commit = (contact: Contact) => {
+    // 鼠标选择和键盘提交都核对实时选区，避免 selectionchange 尚未派发时误替换。
+    if ((inputRef.current?.selectionStart ?? -1) < segment.start) return
     const next = replaceCurrentRecipient(value, contact)
     onEdited?.()
     onChange(next)
@@ -87,16 +92,22 @@ export function RecipientInput({
         role="combobox"
         value={value}
         onChange={(event) => {
+          setSelectionStart(event.currentTarget.selectionStart)
           onEdited?.()
           onChange(event.target.value)
           setOpen(true)
         }}
-        onFocus={() => setOpen(true)}
+        onSelect={(event) => setSelectionStart(event.currentTarget.selectionStart)}
+        onFocus={(event) => {
+          setSelectionStart(event.currentTarget.selectionStart)
+          setOpen(true)
+        }}
         onCompositionStart={() => {
           composingRef.current = true
         }}
         onCompositionEnd={(event) => {
           composingRef.current = false
+          setSelectionStart(event.currentTarget.selectionStart)
           onChange(event.currentTarget.value)
           setOpen(true)
         }}

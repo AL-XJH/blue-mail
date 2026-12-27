@@ -263,6 +263,11 @@ func TestBackupDiscoveryNewInstanceAuthenticatedRestoreWithoutUploadHistoryOrCat
 			if err != nil || restored.Status != "succeeded" || restored.Restore == nil || !restored.Restore.Ready || restored.Restore.Manifest.Scope != "online-data" {
 				t.Fatal("discovery to actual age/SQLite restore failed", restored.ErrorCode, err)
 			}
+			var history struct{ Items []backupJobView }
+			query := "/api/admin/backups/jobs?ready=true&sourceJobId=" + job.ID + "&discoveryEntryId=" + item.ID
+			if status := f.client.do("GET", query, nil, &history); status != 200 || len(history.Items) != 1 || history.Items[0].ID != response.ID || history.Items[0].Restore == nil || !history.Items[0].Restore.Ready || history.Items[0].Restore.DiscoveryEntryID != item.ID {
+				t.Fatal("missing discovery restore history", status)
+			}
 			frozen, err := openFrozenBackupDB(filepath.Join(f.a.config().BackupRestoreDir, restored.Restore.Directory, "recovered", "snapshot", "data", "blue-mail.db"))
 			if err != nil {
 				t.Fatal(err)
@@ -377,7 +382,9 @@ func TestBackupDiscoveryPaginatesAuthenticatedEncryptedPagesAndBindsCursors(t *t
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.revision = backupRevision(currentVault)
+	if backupRevision(currentVault) != f.revision {
+		t.Fatal("discovery changed the destination revision")
+	}
 	second := f.create(t, "discovery-pages-0002")
 	f.run(t, second)
 	if _, status := f.results(t, second.ID, secondCursor); status != http.StatusBadRequest {
@@ -678,4 +685,106 @@ func assertBackupDiscoveryDatabaseContract(t *testing.T, a *App) {
 
 func TestBackupDiscoverySQLiteDatabaseContract(t *testing.T) {
 	assertBackupDiscoveryDatabaseContract(t, newTestApp(t))
+}
+
+func TestBackupDiscoveryFilteredPages(t *testing.T) {
+	f := newDiscoveryFixture(t, "s3")
+	entries := discoveryFixtureEntries(t, f, 70)
+	f.a.backupDiscoverIndexes = func(context.Context, storage.Destination, []byte, storage.Credentials) ([]storage.RecoveryIndexEntry, error) {
+		return entries, nil
+	}
+	job := f.create(t, "discovery-filter-0001")
+	f.run(t, job)
+	path := "/api/admin/backups/jobs/" + job.ID + "/discovery?"
+	q := "from=" + url.QueryEscape(entries[23].CompletedAt.Format(time.RFC3339Nano)) + "&to=" + url.QueryEscape(entries[57].CompletedAt.Format(time.RFC3339Nano)) + "&sha256=" + strings.ToUpper(f.entry.SHA256)
+	type results struct {
+		Items      []backupDiscoveryItem
+		NextCursor string
+		Total      int
+	}
+	var first, second, empty results
+	if status := f.client.do("GET", path+q, nil, &first); status != 200 || len(first.Items) != 32 || first.Total != 35 || first.NextCursor == "" {
+		t.Fatalf("first status=%d total=%d count=%d", status, first.Total, len(first.Items))
+	}
+	cursor := "&cursor=" + first.NextCursor
+	if status := f.client.do("GET", path+q+cursor, nil, &second); status != 200 || len(second.Items) != 3 || second.Total != 35 || second.NextCursor != "" {
+		t.Fatalf("second status=%d total=%d count=%d", status, second.Total, len(second.Items))
+	}
+	for i, item := range append(first.Items, second.Items...) {
+		if item.ID != discoveryEntryID(entries[i+23]) {
+			t.Fatal("identity changed", i)
+		}
+	}
+	if status := f.client.do("GET", path+"sha256="+strings.Repeat("0", 64), nil, &empty); status != 200 || empty.Total != 0 || empty.Items == nil || len(empty.Items) != 0 || empty.NextCursor != "" {
+		t.Fatal("empty filter", status)
+	}
+	exact := fmt.Sprintf("minBytes=%d&maxBytes=%d", f.entry.Bytes, f.entry.Bytes)
+	var sized, last, smaller results
+	if code := f.client.do("GET", path+q+"&"+exact, nil, &sized); code != 200 || sized.Total != 35 || sized.NextCursor == "" {
+		t.Fatal("size filter", code, sized.Total)
+	}
+	if code := f.client.do("GET", path+exact+"&"+q+"&cursor="+sized.NextCursor, nil, &last); code != 200 || last.Total != 35 || len(last.Items) != 3 || last.NextCursor != "" {
+		t.Fatal("size page", code, last.Total)
+	}
+	if code := f.client.do("GET", path+fmt.Sprintf("maxBytes=%d", f.entry.Bytes-1), nil, &smaller); code != 200 || smaller.Total != 0 || len(smaller.Items) != 0 {
+		t.Fatal("size exclusion", code, smaller.Total)
+	}
+	for _, bad := range []string{q + "&" + exact + cursor, "minBytes=3&maxBytes=2", cursor, "sha256=" + f.entry.SHA256 + cursor, "sha256=bad", q + "&cursor=" + base64.RawURLEncoding.EncodeToString([]byte(job.ID+":1"))} {
+		if status := f.client.do("GET", path+bad, nil, nil); status != 400 {
+			t.Fatal("invalid filter or cursor", status)
+		}
+	}
+	if _, err := f.a.db.Exec("DELETE FROM system_settings WHERE "+keyColumnSQL(f.a.config().DBDriver)+"=?", backupDiscoveryPageKey(job.ID, 2)); err != nil {
+		t.Fatal(err)
+	}
+	var damaged results
+	if status := f.client.do("GET", path+q, nil, &damaged); status == 200 || len(damaged.Items) > 0 {
+		t.Fatal("returned incomplete inventory", status)
+	}
+}
+
+func TestBackupDiscoveryConcurrentAdmission(t *testing.T) {
+	for _, mismatch := range []bool{false, true} {
+		t.Run(fmt.Sprintf("mismatch=%t", mismatch), func(t *testing.T) {
+			a := newTestApp(t)
+			stopTestWorkers(a)
+			ctx := t.Context()
+			_, records, _ := backupJobFixture(t, a)
+			_, raw, err := a.loadBackupDestinationState(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := backupDiscoveryRequest{RequestID: "concurrent-discovery-request", DestinationID: records[0].Config.ID, DestinationsRevision: backupRevision(raw)}
+			other := cloneTestApp(a)
+			var winner backupJob
+			// Admit and claim on another instance after this request reads the queue.
+			other.setNow(func() time.Time {
+				other.setNow(a.now)
+				first := req
+				if mismatch {
+					first.DestinationID = records[1].Config.ID
+				}
+				winner, err = a.enqueueBackupDiscovery(ctx, "actor", first)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if lease, err := a.claimBackupUpload(ctx); err != nil || lease == nil || lease.ID != winner.ID {
+					t.Fatal("claim", err)
+				}
+				return a.now()
+			})
+			got, err := other.enqueueBackupDiscovery(ctx, "actor", req)
+			if mismatch {
+				if !errors.Is(err, errBackupConflict) {
+					t.Fatalf("different destination returned %v", err)
+				}
+			} else if err != nil || got.ID != winner.ID || got.Status != "running" {
+				t.Fatalf("replay got %s/%s: %v", got.ID, got.Status, err)
+			}
+			registry, _, err := a.backupRegistry(ctx)
+			if err != nil || len(registry.Pending) != 0 || registry.Active == nil || registry.Active.ID != winner.ID {
+				t.Fatal("incorrect discovery queue", err)
+			}
+		})
+	}
 }

@@ -130,10 +130,6 @@ func nativeDatabaseFamily(ctx context.Context, query backupSnapshotQuery, driver
 
 func nativeSchemaHeaderForFamily(ctx context.Context, query backupSnapshotQuery, header nativedb.Header) (nativedb.Header, error) {
 	driver := header.Driver
-	var count, maxVersion int
-	if err := query.QueryRowContext(ctx, "SELECT COUNT(*),COALESCE(MAX(version),0) FROM schema_migrations").Scan(&count, &maxVersion); err != nil || count != externalSchemaVersion || maxVersion != externalSchemaVersion {
-		return header, errNativeDatabaseBackup
-	}
 	where := "table_schema=current_schema()"
 	if driver == databaseDriverMySQL {
 		where = "table_schema=DATABASE()"
@@ -154,12 +150,7 @@ func nativeSchemaHeaderForFamily(ctx context.Context, query backupSnapshotQuery,
 	err = rows.Err()
 	rows.Close()
 	sort.Strings(tables)
-	expected := append([]string{}, externalSchemaTables...)
-	sort.Strings(expected)
-	if err != nil || strings.Join(tables, "\x00") != strings.Join(expected, "\x00") {
-		return header, errNativeDatabaseBackup
-	}
-	if validateExternalSchema(ctx, query, tables, "external_schema_v1_"+driver) != nil {
+	if err != nil || validateExternalSchema(ctx, query, tables, "external_schema_v1_"+driver) != nil {
 		return header, errNativeDatabaseBackup
 	}
 	var triggers int
@@ -218,6 +209,36 @@ func nativeSchemaHeaderForFamily(ctx context.Context, query backupSnapshotQuery,
 	return header, nil
 }
 
+// The caller has validated the exact, bounded set of Blue Mail tables.
+// Take the same access-share locks as individual zero-row reads in a single
+// PostgreSQL round trip. MySQL LOCK TABLES would implicitly commit the cut.
+func lockNativeBackupTables(ctx context.Context, tx *sql.Tx, header nativedb.Header) error {
+	names := make([]string, 0, len(header.Tables))
+	for _, table := range header.Tables {
+		name, err := nativeIdentifier(header.Driver, table.Name)
+		if err != nil {
+			return errNativeDatabaseBackup
+		}
+		names = append(names, name)
+	}
+	if len(names) == 0 {
+		return errNativeDatabaseBackup
+	}
+	if header.Driver == databaseDriverPostgres {
+		if _, err := tx.ExecContext(ctx, "LOCK TABLE "+strings.Join(names, ",")+" IN ACCESS SHARE MODE"); err != nil {
+			return errNativeDatabaseBackup
+		}
+		return nil
+	}
+	for _, name := range names {
+		rows, err := tx.QueryContext(ctx, "SELECT * FROM "+name+" LIMIT 0")
+		if err != nil || rows.Close() != nil {
+			return errNativeDatabaseBackup
+		}
+	}
+	return nil
+}
+
 // prepareNativeDatabaseCut owns an independent read-only repeatable-read
 // connection. Row export and later file-reference queries share this exact cut.
 // It never starts application workers or writes to the original database.
@@ -249,13 +270,8 @@ func prepareNativeDatabaseCut(ctx context.Context, cfg Config, output string, ma
 	}
 	// Hold metadata/access-share locks for all known tables. Ordinary business
 	// writes remain possible; concurrent schema changes are unsupported.
-	for _, table := range cut.Header.Tables {
-		name, _ := nativeIdentifier(cfg.DBDriver, table.Name)
-		rows, err := cut.Tx.QueryContext(ctx, "SELECT * FROM "+name+" LIMIT 0")
-		if err != nil {
-			return nil, errNativeDatabaseBackup
-		}
-		rows.Close()
+	if err := lockNativeBackupTables(ctx, cut.Tx, cut.Header); err != nil {
+		return nil, err
 	}
 	confirmed, err := nativeSchemaHeader(ctx, cut.Tx, cfg.DBDriver)
 	if err != nil || jsonEncode(confirmed) != jsonEncode(cut.Header) {

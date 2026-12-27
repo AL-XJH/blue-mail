@@ -1,27 +1,29 @@
-import { errorMessage } from "@/lib/ui-errors"
+import { ApiError, errorMessage } from "@/lib/ui-errors"
 import { uiText, useLanguage as useUiLanguage } from "@/lib/language"
 import * as React from "react"
 import { Link, Navigate, useLocation, useSearchParams } from "react-router-dom"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { ArrowRight, KeyRound, Link2, LockKeyhole } from "lucide-react"
-import { api } from "@/lib/api"
-import { startAuthSession } from "@/lib/auth-session"
+import { api, type LoginResponse } from "@/lib/api"
+import { credentialMutationOptions, startAuthSession } from "@/lib/auth-session"
 import { DEFAULT_SITE_TITLE } from "@/lib/constants"
+import { safeInternalRedirectPath } from "@/lib/safe-redirect"
+import { useRetryAfter } from "@/hooks/use-retry-after"
 import { useMe } from "@/hooks/use-me"
 import { AuthShell } from "@/components/auth-shell"
 import { TurnstileBox } from "@/components/turnstile-box"
 import { PasswordInput } from "@/components/ui/password-input"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
+import { OneTimeCodeInput } from "@/components/ui/one-time-code-input"
 import { Label } from "@/components/ui/label"
-import { useToast } from "@/hooks/use-toast"
+import { toast } from "@/hooks/use-toast"
 
 export function LoginPage() {
   useUiLanguage()
 
-  const me = useMe()
+  const me = useMe({ refetchOnMount: "always" })
   const qc = useQueryClient()
-  const { toast } = useToast()
   const location = useLocation()
   const [params, setParams] = useSearchParams()
   const publicSettings = useQuery({ queryKey: ["public-settings"], queryFn: api.publicSettings })
@@ -29,10 +31,21 @@ export function LoginPage() {
   // Turnstile token 是一次性的：密码错/请求失败后旧 token 已被消费，必须换一个新的
   // widget，否则用户看到「验证成功」，但下一次提交必然带失效 token 被人机验证拒绝。
   const [turnstileResetKey, setTurnstileResetKey] = React.useState(0)
+  const { remaining, waitForRetry, resetWait } = useRetryAfter()
+  const emailRef = React.useRef<HTMLInputElement>(null)
+  const codeRef = React.useRef<HTMLInputElement>(null)
   const [challengeToken, setChallengeToken] = React.useState("")
   // 同步锁：isPending 生效前的连点不会重复发登录请求。
   const submittingRef = React.useRef(false)
+  const [signedIn, setSignedIn] = React.useState(false)
+  const completeLogin = (data: LoginResponse) => {
+    if (!data?.user?.id) throw new Error("响应内容格式错误")
+    startAuthSession(qc)
+    // 此时验证码已经消费。交给目标页的 AuthGuard 校验 /me，失败时只重试身份查询。
+    setSignedIn(true)
+  }
   const login = useMutation({
+    ...credentialMutationOptions,
     mutationFn: (form: FormData) =>
       challengeToken
         ? api.login({ challengeToken, twoFactorCode: String(form.get("twoFactorCode") || "") })
@@ -41,18 +54,14 @@ export function LoginPage() {
             password: String(form.get("password") || ""),
             turnstileToken,
           }),
-    onSuccess: async (data) => {
-      if (data.twoFactorRequired && data.challengeToken) {
+    onSuccess: (data) => {
+      if (data?.twoFactorRequired) {
+        if (!data.challengeToken) throw new Error("响应内容格式错误")
         setChallengeToken(data.challengeToken)
         toast({ title: uiText("请输入双因素验证码") })
         return
       }
-      // 换账号登录：先把上一个人留下的缓存快照和内存数据清掉
-      startAuthSession(qc)
-      // #60：会话已建立，/me 瞬时失败不应报「登录失败」。
-      await qc
-        .fetchQuery({ queryKey: ["me"], queryFn: api.me, staleTime: 0 })
-        .catch(() => undefined)
+      completeLogin(data)
     },
     onError: (e) => {
       // token 已被后端消费/拒绝；换一个 widget，清掉旧 token，下一次提交才可能过。
@@ -65,15 +74,9 @@ export function LoginPage() {
   })
   const linuxDoTwoFactorRequired = params.get("linuxdo") === "2fa"
   const linuxDoTwoFactor = useMutation({
+    ...credentialMutationOptions,
     mutationFn: (form: FormData) => api.linuxDoTwoFactor(String(form.get("twoFactorCode") || "")),
-    onSuccess: async () => {
-      setParams({}, { replace: true })
-      startAuthSession(qc)
-      // #60：会话已建立，/me 瞬时失败不应报「登录失败」。
-      await qc
-        .fetchQuery({ queryKey: ["me"], queryFn: api.me, staleTime: 0 })
-        .catch(() => undefined)
-    },
+    onSuccess: completeLogin,
     onError: (e) =>
       toast({ title: uiText("验证失败"), description: errorMessage(e), variant: "destructive" }),
   })
@@ -100,18 +103,37 @@ export function LoginPage() {
       variant: "destructive",
     })
     setParams({}, { replace: true })
-  }, [params, setParams, toast])
+  }, [params, setParams])
   const requestedPath =
     typeof location.state === "object" && location.state !== null && "from" in location.state
       ? String((location.state as { from?: unknown }).from || "")
       : ""
-  const returnTo =
-    requestedPath.startsWith("/") && !requestedPath.startsWith("//") ? requestedPath : "/"
+  const returnTo = safeInternalRedirectPath(requestedPath, window.location.origin) ?? "/"
   const turnstileRequired = !!publicSettings.data?.turnstileEnabled
   // 同样不能相信 hydrate 回来的 me：等挂载后的校验完成再跳转。
-  if (!me.isError && me.data?.user && me.isFetchedAfterMount)
+  if (signedIn || (!me.isError && me.data?.user && me.isFetchedAfterMount))
     return <Navigate to={returnTo} replace />
   const verifying = !!challengeToken || linuxDoTwoFactorRequired
+  const submitting = login.isPending || linuxDoTwoFactor.isPending
+  // 设置尚在加载时仍可填写账号密码，等验证码开关明确后再提交。加载失败时保留
+  // 旧站点的密码登录入口，服务端仍负责校验 Turnstile。已有双因素挑战无需等待。
+  const loadingSettings =
+    !verifying &&
+    !publicSettings.data &&
+    publicSettings.isFetching &&
+    publicSettings.failureCount === 0
+  const submitDisabled = submitting || remaining > 0 || loadingSettings
+  function leaveChallenge() {
+    resetWait()
+    setChallengeToken("")
+    if (linuxDoTwoFactorRequired) setParams({}, { replace: true, state: location.state })
+  }
+  function submitLabel() {
+    if (loadingSettings) return uiText("正在加载登录设置…")
+    if (remaining > 0) return uiText("{0} 秒后可重试", [remaining])
+    if (submitting) return uiText("登录中...")
+    return verifying ? uiText("验证登录") : uiText("登录")
+  }
   return (
     <AuthShell
       siteTitle={publicSettings.data?.siteTitle || DEFAULT_SITE_TITLE}
@@ -135,10 +157,11 @@ export function LoginPage() {
         className="space-y-4"
         // 关闭浏览器原生校验：其提示跟随浏览器 locale，改在提交时用 uiText 校验。
         noValidate
-        onSubmit={(e) => {
+        onSubmit={async (e) => {
           e.preventDefault()
+          if (submittingRef.current || submitDisabled) return
           const values = new FormData(e.currentTarget)
-          if (challengeToken || linuxDoTwoFactorRequired) {
+          if (verifying) {
             if (!/^\d{6}$/.test(String(values.get("twoFactorCode") || "").trim())) {
               toast({ title: uiText("请输入 6 位双因素验证码"), variant: "destructive" })
               return
@@ -154,21 +177,38 @@ export function LoginPage() {
             toast({ title: uiText("邮箱格式不正确"), variant: "destructive" })
             return
           }
-          if (linuxDoTwoFactorRequired) {
-            linuxDoTwoFactor.mutate(new FormData(e.currentTarget))
-            return
-          }
-          if (!challengeToken && turnstileRequired && !turnstileToken) {
+          if (!verifying && turnstileRequired && !turnstileToken) {
             toast({ title: uiText("请先完成人机验证"), variant: "destructive" })
             return
           }
-          if (submittingRef.current || login.isPending) return
           submittingRef.current = true
-          login.mutate(new FormData(e.currentTarget), {
-            onSettled: () => {
-              submittingRef.current = false
-            },
-          })
+          const mutation = linuxDoTwoFactorRequired ? linuxDoTwoFactor : login
+          try {
+            await mutation.mutateAsync(values)
+          } catch (error) {
+            // 错误提示由 mutation 负责。离开表单后不再改焦点或路由。
+            if (!verifying) {
+              if (emailRef.current?.value === values.get("email")) waitForRetry(error)
+              return
+            }
+            if (!codeRef.current) return
+            // 普通验证码错误也返回 401。仅在后端明确作废挑战时回到第一步。
+            if (
+              error instanceof ApiError &&
+              error.status === 401 &&
+              (error.message === "验证已过期，请重新登录" ||
+                error.message === "验证码错误次数过多，请重新登录")
+            ) {
+              leaveChallenge()
+              return
+            }
+            waitForRetry(error)
+            codeRef.current.focus()
+            codeRef.current.select()
+          } finally {
+            mutation.reset()
+            submittingRef.current = false
+          }
         }}
       >
         {!challengeToken && !linuxDoTwoFactorRequired ? (
@@ -178,6 +218,8 @@ export function LoginPage() {
                 {uiText("邮箱")}
               </Label>
               <Input
+                ref={emailRef}
+                onChange={resetWait}
                 id="email"
                 name="email"
                 type="email"
@@ -206,45 +248,52 @@ export function LoginPage() {
             <Label htmlFor="twoFactorCode" className="text-sm font-medium">
               {uiText("双因素验证码")}
             </Label>
-            <Input
+            <OneTimeCodeInput
+              ref={codeRef}
+              autoFocus
               id="twoFactorCode"
               name="twoFactorCode"
-              inputMode="numeric"
-              autoComplete="one-time-code"
-              minLength={6}
-              maxLength={6}
               required
               className="h-11 text-center text-lg tracking-[0.35em]"
             />
           </div>
         )}
-        {!challengeToken && !linuxDoTwoFactorRequired && turnstileRequired && (
+        {!verifying && publicSettings.isError && (
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p role="alert" className="text-sm text-destructive">
+              {uiText("登录设置加载失败，验证码或第三方登录可能不可用")}
+            </p>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={publicSettings.isFetching || submitting}
+              onClick={() => void publicSettings.refetch()}
+            >
+              {uiText("重试")}
+            </Button>
+          </div>
+        )}
+        {!verifying && turnstileRequired && (
           <TurnstileBox
             key={turnstileResetKey}
             siteKey={publicSettings.data?.turnstileSiteKey || ""}
             onToken={setTurnstileToken}
           />
         )}
-        <Button
-          className="mt-1 h-11 w-full text-base"
-          disabled={login.isPending || linuxDoTwoFactor.isPending}
-        >
-          {login.isPending || linuxDoTwoFactor.isPending
-            ? uiText("登录中...")
-            : challengeToken || linuxDoTwoFactorRequired
-              ? uiText("验证登录")
-              : uiText("登录")}
-          {!login.isPending && !linuxDoTwoFactor.isPending && <ArrowRight className="h-4 w-4" />}
+        <Button className="mt-1 h-11 w-full text-base" disabled={submitDisabled}>
+          {submitLabel()}
+          {!submitDisabled && <ArrowRight className="h-4 w-4" />}
         </Button>
-        {(challengeToken || linuxDoTwoFactorRequired) && (
+        {verifying && (
           <Button
             type="button"
             variant="ghost"
             className="w-full"
+            disabled={submitting}
             onClick={() => {
-              // #61：LinuxDo 2FA（?linuxdo=2fa）同样需要退出入口。
-              setChallengeToken("")
-              if (linuxDoTwoFactorRequired) setParams({}, { replace: true })
+              if (submittingRef.current) return
+              leaveChallenge()
             }}
           >
             {uiText("返回登录")}
@@ -262,6 +311,7 @@ export function LoginPage() {
             type="button"
             variant="outline"
             className="h-11 w-full text-base"
+            disabled={submitting}
             onClick={() => window.location.assign("/api/auth/linuxdo/start")}
           >
             <Link2 className="h-4 w-4" />

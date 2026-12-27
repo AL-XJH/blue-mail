@@ -263,9 +263,14 @@ func WriteNative(ctx context.Context, snapshot string, dst io.Writer, recipient,
 	return writeSnapshot(ctx, snapshot, dst, recipient, limits, "online-native-data", driver)
 }
 
+const maxBackupPasswordBytes = 1024
+
 // WriteOnlinePassword uses age's standard scrypt recipient. The password is
 // never written to the manifest or a public recipient descriptor.
 func WriteOnlinePassword(ctx context.Context, snapshot string, dst io.Writer, password string, limits Limits) (Manifest, error) {
+	if len(password) > maxBackupPasswordBytes {
+		return Manifest{}, errors.New("invalid backup password")
+	}
 	key, err := age.NewScryptRecipient(password)
 	if err != nil {
 		return Manifest{}, errors.New("invalid backup password")
@@ -274,6 +279,9 @@ func WriteOnlinePassword(ctx context.Context, snapshot string, dst io.Writer, pa
 }
 
 func WritePassword(ctx context.Context, snapshot string, dst io.Writer, password string, limits Limits) (Manifest, error) {
+	if len(password) > maxBackupPasswordBytes {
+		return Manifest{}, errors.New("invalid backup password")
+	}
 	key, err := age.NewScryptRecipient(password)
 	if err != nil {
 		return Manifest{}, errors.New("invalid backup password")
@@ -284,6 +292,9 @@ func WritePassword(ctx context.Context, snapshot string, dst io.Writer, password
 func WriteNativePassword(ctx context.Context, snapshot string, dst io.Writer, password, driver string, limits Limits) (Manifest, error) {
 	if driver != "postgres" && driver != "mysql" {
 		return Manifest{}, errors.New("unsupported native database driver")
+	}
+	if len(password) > maxBackupPasswordBytes {
+		return Manifest{}, errors.New("invalid backup password")
 	}
 	key, err := age.NewScryptRecipient(password)
 	if err != nil {
@@ -465,6 +476,9 @@ func Restore(ctx context.Context, src io.Reader, destination, identity, expected
 // X25519 archives remain available through Restore. Work is bounded even for
 // malicious scrypt headers instead of trusting a provider's resource request.
 func RestorePassword(ctx context.Context, src io.Reader, destination, password, expectedSHA256 string, limits Limits) (Manifest, error) {
+	if len(password) > maxBackupPasswordBytes {
+		return Manifest{}, errors.New("invalid backup password")
+	}
 	key, err := age.NewScryptIdentity(password)
 	if err != nil {
 		return Manifest{}, errors.New("invalid backup password")

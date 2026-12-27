@@ -22,13 +22,17 @@ export async function copyToClipboard(text: string): Promise<boolean> {
     area.style.position = "fixed"
     area.style.top = "-1000px"
     area.style.opacity = "0"
-    document.body.appendChild(area)
+    // Radix 会把移到模态框外的焦点拉回。临时选区必须和触发按钮在同一个焦点范围内。
+    const dialog = previousActiveElement?.closest(
+      '[role="dialog"], [role="alertdialog"], dialog[open]'
+    )
+    const container = dialog ?? document.body
+    container.appendChild(area)
     // iOS Safari 对 readonly textarea 的 select() 可能不选中或只选中一部分。
     area.focus()
     area.select()
     area.setSelectionRange(0, area.value.length)
-    const ok = document.execCommand("copy")
-    return ok
+    return document.activeElement === area && document.execCommand("copy")
   } catch {
     return false
   } finally {

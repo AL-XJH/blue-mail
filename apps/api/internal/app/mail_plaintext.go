@@ -14,6 +14,11 @@ import (
 // 直接调用 util.go 的 stripTags 会把整封邮件压成一行——TG 推送要「发全文」时
 // 那种一坨的文本没法读，所以这里单独按块级元素补换行。
 func htmlToPlainText(source string) string {
+	return mailHTMLText(source, true)
+}
+
+// 入库的纯文本还会进入摘要、检索和翻译。链接参数只在需要展开地址的通知里补充。
+func mailHTMLText(source string, includeLinks bool) string {
 	if strings.TrimSpace(source) == "" {
 		return ""
 	}
@@ -21,6 +26,10 @@ func htmlToPlainText(source string) string {
 	if err != nil {
 		return strings.Join(strings.Fields(stripTags(source)), " ")
 	}
+	return renderMailText(doc, includeLinks)
+}
+
+func renderMailText(doc *html.Node, includeLinks bool) string {
 	var b strings.Builder
 	var walk func(*html.Node)
 	walk = func(n *html.Node) {
@@ -30,6 +39,19 @@ func htmlToPlainText(source string) string {
 			tag := strings.ToLower(n.Data)
 			switch tag {
 			case "script", "style", "head", "title", "noscript", "template", "svg":
+				return
+			case "img":
+				// 用替代文字描述图片，不输出 src 或 CID，也不访问远程资源。
+				for _, attr := range n.Attr {
+					if attr.Key == "alt" {
+						if alt := strings.TrimSpace(attr.Val); alt != "" {
+							b.WriteByte(' ')
+							b.WriteString(alt)
+							b.WriteByte(' ')
+						}
+						break
+					}
+				}
 				return
 			case "br":
 				b.WriteByte('\n')
@@ -45,7 +67,7 @@ func htmlToPlainText(source string) string {
 				"h1", "h2", "h3", "h4", "h5", "h6":
 				b.WriteByte('\n')
 			}
-			if tag == "a" {
+			if includeLinks && tag == "a" {
 				for _, attr := range n.Attr {
 					if strings.EqualFold(attr.Key, "href") {
 						anchorHref = strings.TrimSpace(attr.Val)
@@ -102,32 +124,70 @@ func looksLikeStyleSheet(value string) bool {
 	if !strings.ContainsAny(value, "{}") {
 		return false
 	}
-	matches := styleSheetSignalPattern.FindAllString(value, -1)
+	matches := styleSheetSignalPattern.FindAllString(value, 2)
 	return len(matches) >= 2 || strings.Contains(strings.ToLower(value), "@media")
+}
+
+// 入库和通知可能重复整理同一份正文。已符合空白规则时直接复用原字符串。
+func isNormalizedPlainBody(value string) bool {
+	prev := '\n'
+	for i, r := range value {
+		switch r {
+		case ' ':
+			if prev == ' ' || prev == '\n' {
+				return false
+			}
+		case '\n':
+			if i == 0 || prev == ' ' {
+				return false
+			}
+			if prev == '\n' && (value[i-2] == '\n' || strings.HasPrefix(value[i+1:], "• ")) {
+				return false
+			}
+		default:
+			if (r <= '\r' || r >= 0x80) && unicode.IsSpace(r) {
+				return false
+			}
+		}
+		prev = r
+	}
+	return prev != ' ' && prev != '\n'
 }
 
 // normalizePlainBody 压掉多余空白：行尾空格、连续空行、行内连续空格。
 func normalizePlainBody(value string) string {
-	lines := strings.Split(strings.ReplaceAll(value, "\r\n", "\n"), "\n")
-	out := make([]string, 0, len(lines))
-	blank := 0
-	for _, line := range lines {
-		line = strings.Join(strings.Fields(line), " ")
-		if line == "" {
-			blank++
-			if blank > 1 {
-				continue
-			}
-		} else {
-			blank = 0
-		}
-		// 列表项之间不留空行：• 开头的行如果前面是空行，把空行去掉
-		if strings.HasPrefix(line, "• ") && len(out) > 0 && out[len(out)-1] == "" {
-			out = out[:len(out)-1]
-		}
-		out = append(out, line)
+	if value == "" || isNormalizedPlainBody(value) {
+		return value
 	}
-	return strings.TrimSpace(strings.Join(out, "\n"))
+	var out strings.Builder
+	out.Grow(min(len(value), 64<<10))
+	// 延后写入换行，空行最多保留一个。逐行逐词处理，不为所有行和词构造切片。
+	blank := false
+	for line := range strings.SplitSeq(value, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			blank = true
+			continue
+		}
+		first := true
+		for word := range strings.FieldsSeq(line) {
+			if first {
+				if out.Len() > 0 {
+					out.WriteByte('\n')
+					// 独立的 • 不算列表项，只有后面还有文字才去掉额外空行。
+					if blank && !(word == "•" && len(line) > len(word)) {
+						out.WriteByte('\n')
+					}
+				}
+				first = false
+			} else {
+				out.WriteByte(' ')
+			}
+			out.WriteString(word)
+		}
+		blank = false
+	}
+	return out.String()
 }
 
 // plainTextLooksDerivedFromRich 判断单行 text/plain 是否只是从 HTML 剥标签得到的。
@@ -148,32 +208,43 @@ func plainTextLooksDerivedFromRich(text, rich string) bool {
 	return textCompact != "" && strings.Contains(compact(rich), textCompact)
 }
 
-// emailPlainBody 取邮件正文的纯文本。
-//
-// 优先 text/plain，但有个例外：只有 HTML 的邮件入库时 body_text 是「剥标签压成一行」
-// 的产物（没有换行、段落全糊在一起），这时候用 HTML 重新转一遍可读性好得多。
+// 只用于决定是否需要解析 HTML。标签大小写和属性前的 HTML 空白
+// 不应决定纯文本通知能否补全链接，实际地址仍由 renderMailText 筛选。
+var mailAnchorPattern = regexp.MustCompile(`<[aA][ \t\r\n\f]`)
+
+// emailPlainBody 优先保留原始纯文本。旧版剥标签产生的单行正文仍从 HTML 恢复段落。
 func emailPlainBody(bodyText, bodyHTML, snippet string) string {
 	text := normalizePlainBody(bodyText)
-	rich := htmlToPlainText(bodyHTML)
-	if rich != "" && looksLikeStyleSheet(text) {
-		// text/plain 是 CSS 垃圾时，HTML 版本才是真正正文。
-		return rich
+	css := looksLikeStyleSheet(text)
+	multiline := !css && strings.Contains(text, "\n")
+	hasLinks := mailAnchorPattern.MatchString(bodyHTML)
+	if multiline && !hasLinks {
+		return text
 	}
-	switch {
-	case rich == "":
-		if looksLikeStyleSheet(text) {
-			// HTML 为空/不可解析时 rich 为空，此时 text 里的 CSS 没有
-			// 可替换的正文，只能回落到摘要，不能把样式表当正文推送。
-			return normalizePlainBody(snippet)
-		}
-		if text != "" {
+	var rich string
+	if !css && text != "" && hasLinks {
+		// 复用节点树。只在可见文字相同时给新生成的正文补回链接，避免覆盖独立的多行纯文本。
+		doc, err := html.Parse(strings.NewReader(bodyHTML))
+		if err != nil {
 			return text
 		}
+		if renderMailText(doc, false) == text {
+			return renderMailText(doc, true)
+		}
+		if multiline {
+			return text
+		}
+		rich = renderMailText(doc, true)
+	} else {
+		rich = htmlToPlainText(bodyHTML)
+	}
+	switch {
+	case css || text == "":
+		if rich != "" {
+			return rich
+		}
 		return normalizePlainBody(snippet)
-	case text == "":
-		return rich
-	case !strings.Contains(text, "\n") && strings.Count(rich, "\n") >= 2 && plainTextLooksDerivedFromRich(text, rich):
-		// 纯文本是一整行且与 HTML 正文一致 → 说明这段文字是从 HTML 剥出来的
+	case strings.Count(rich, "\n") >= 2 && plainTextLooksDerivedFromRich(text, rich):
 		return rich
 	default:
 		return text
@@ -191,4 +262,52 @@ func telegramEscapeText(value string) string {
 // telegramChunkHTML 把一段正文转成 Telegram HTML。
 func telegramChunkHTML(chunk string) string {
 	return telegramEscapeText(chunk)
+}
+
+// decodeFlowedText 按 RFC 3676 在传输编码和字符集解码后合并软换行。
+// 延迟写入行尾，直到确认下一行仍在同一引用层级和段落内。
+func decodeFlowedText(text string, delSp bool) string {
+	var out strings.Builder
+	out.Grow(len(text))
+	var pending string
+	previousDepth := 0
+	for text != "" {
+		line, rest, more := strings.Cut(text, "\n")
+		text = rest
+		newline := ""
+		if more {
+			newline = "\n"
+			if strings.HasSuffix(line, "\r") {
+				line = line[:len(line)-1]
+				newline = "\r\n"
+			}
+		}
+		// 先识别引用，再移除发送方为行首空格、From 或 > 添加的一个空格。
+		depth := len(line) - len(strings.TrimLeft(line, ">"))
+		content := strings.TrimPrefix(line[depth:], " ")
+		signature := content == "-- "
+		if pending != "" && depth == previousDepth && !signature && content != "" {
+			if !delSp {
+				out.WriteByte(' ')
+			}
+		} else {
+			out.WriteString(pending)
+			out.WriteString(line[:depth])
+			// 保留段首引用标记后的视觉间距，避免把引文中原样的 > 显示成更深一层引用。
+			if depth > 0 && len(line)-depth > len(content) {
+				out.WriteByte(' ')
+			}
+		}
+		pending = ""
+		if newline != "" && !signature && strings.HasSuffix(content, " ") {
+			out.WriteString(content[:len(content)-1])
+			pending = " " + newline
+			previousDepth = depth
+		} else {
+			out.WriteString(content)
+			out.WriteString(newline)
+		}
+	}
+	out.WriteString(pending)
+	return out.String()
 }

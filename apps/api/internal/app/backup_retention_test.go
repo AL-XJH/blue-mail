@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
@@ -257,5 +258,397 @@ func TestBackupRetentionWorkerProtectsSuccessAndIsolatesFailures(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestBackupHistoryPrunesDiscoveryPagesAndPreservesReferencedJob(t *testing.T) {
+	f := newDiscoveryFixture(t, "s3")
+	f.a.backupDiscoverIndexes = func(context.Context, storage.Destination, []byte, storage.Credentials) ([]storage.RecoveryIndexEntry, error) {
+		return []storage.RecoveryIndexEntry{f.entry}, nil
+	}
+	job := f.run(t, f.create(t, "history-discovery-0001"))
+	if job.Status != "succeeded" || job.Discovery.Pages != 1 {
+		t.Fatal(job.Status)
+	}
+	ctx := t.Context()
+	cutoff := f.a.now().Add(time.Hour)
+	// A registry reference is keyed by destination, not job ID.
+	registry, raw, err := f.a.backupRegistry(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	registry.Success[f.record.Config.ID] = backupSuccess{JobID: job.ID}
+	if err := f.a.backupCAS(ctx, f.a.db, backupRegistryKey, raw, registry); err != nil {
+		t.Fatal(err)
+	}
+	f.a.pruneBackupHistory(ctx, cutoff)
+	if _, status := f.results(t, job.ID, ""); status != http.StatusOK {
+		t.Fatal("referenced inventory removed", status)
+	}
+	if err := f.a.clearBackupSuccessForTest(ctx, job.ID); err != nil {
+		t.Fatal(err)
+	}
+	f.a.pruneBackupHistory(ctx, cutoff)
+	if _, _, err := f.a.backupReadJob(ctx, job.ID); !errors.Is(err, errBackupMissing) {
+		t.Fatal("discovery job survived retention", err)
+	}
+	var count int
+	if err := f.a.db.QueryRow("SELECT count(*) FROM system_settings WHERE key=?", backupDiscoveryPageKey(job.ID, 0)).Scan(&count); err != nil || count != 0 {
+		t.Fatal("orphan discovery page", err)
+	}
+}
+
+func TestBackupHistoryDeletesTransferCheckpointsAtomically(t *testing.T) {
+	a := newTestApp(t)
+	ctx := t.Context()
+	entry, records, _ := backupJobFixture(t, a)
+	dest := records[0].Config.ID
+	for _, mode := range []string{"manual", "expiry"} {
+		job, err := a.enqueueBackupUpload(ctx, "history-admin", "history-transfer-"+mode, entry.ID, []string{dest})
+		if err != nil {
+			t.Fatal(err)
+		}
+		lease, err := a.claimBackupUpload(ctx)
+		if err != nil || lease == nil {
+			t.Fatal(err)
+		}
+		store := backupTransferStore{app: a, lease: *lease}
+		if err := store.Save(ctx, dest, storage.Checkpoint{Version: 1, Type: "s3", Phase: "uploading", SHA256: entry.SHA256, Bytes: entry.Bytes, Offset: 1}); err != nil {
+			t.Fatal(err)
+		}
+		_, stale, err := a.backupReadJob(ctx, job.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := a.finishBackupUpload(ctx, *lease, nil, "upload_failed"); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.deleteBackupJobRows(ctx, job.ID, stale); !errors.Is(err, errBackupConflict) {
+			t.Fatal("stale delete", err)
+		}
+		key, _ := store.key(dest)
+		var cp storage.Checkpoint
+		if _, err := a.backupRead(ctx, key, &cp); err != nil || cp.Offset != 1 {
+			t.Fatal("checkpoint lost on conflict", err)
+		}
+		if mode == "manual" {
+			if err := a.deleteBackupUpload(ctx, job.ID); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			a.pruneBackupHistory(ctx, a.now().Add(time.Hour))
+		}
+		var n int
+		if err := a.db.QueryRow("SELECT count(*) FROM system_settings WHERE key IN (?,?)", key, backupJobPrefix+job.ID).Scan(&n); err != nil || n != 0 {
+			t.Fatal(mode, "job/checkpoint left behind", err)
+		}
+	}
+}
+
+func TestBackupHistoryRetainsActiveDiscoveryRestoreSource(t *testing.T) {
+	f := newDiscoveryFixture(t, "s3")
+	f.a.backupDiscoverIndexes = func(context.Context, storage.Destination, []byte, storage.Credentials) ([]storage.RecoveryIndexEntry, error) {
+		return []storage.RecoveryIndexEntry{f.entry}, nil
+	}
+	source := f.run(t, f.create(t, "history-restore-source-01"))
+	ctx := t.Context()
+	req := backupRestoreRequest{SourceJobID: source.ID, DiscoveryEntryID: discoveryEntryID(f.entry), DestinationID: f.record.Config.ID, ExpectedSHA256: f.entry.SHA256, DestinationsRevision: f.revision, RequestID: "history-restore-request-01", Identity: f.identity.String(), Confirm: true}
+	_, execution, err := f.a.admitBackupRestore(ctx, "actor", req)
+	if err != nil || execution == nil {
+		t.Fatal("restore admission", err)
+	}
+	clear(execution.Identity)
+	cutoff := f.a.now().Add(time.Hour)
+	f.a.pruneBackupHistory(ctx, cutoff)
+	if _, status := f.results(t, source.ID, ""); status != http.StatusOK {
+		t.Fatalf("expired active discovery source: %d", status)
+	}
+	// A manual delete may already have passed its initial guard before admission.
+	if err := f.a.deleteBackupJobRecord(ctx, source); !errors.Is(err, errBackupJobActive) {
+		t.Fatal("late manual delete", err)
+	}
+	if err := f.a.finishBackupUpload(ctx, execution.Lease, nil, "restore_failed"); err != nil {
+		t.Fatal(err)
+	}
+	f.a.pruneBackupHistory(ctx, cutoff)
+	if _, _, err := f.a.backupReadJob(ctx, source.ID); !errors.Is(err, errBackupMissing) {
+		t.Fatal("source still pinned", err)
+	}
+}
+
+func TestBackupRetentionPreservesManualDeleteIntent(t *testing.T) {
+	a, old, _ := partialTransferFixture(t)
+	ctx := t.Context()
+	id := old.Results[0].DestinationID
+	state, raw, err := a.loadBackupDestinationState(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range state.Items {
+		state.Items[i].KeepLast = 1
+	}
+	if err := a.saveBackupDestinationState(ctx, raw, state); err != nil {
+		t.Fatal(err)
+	}
+	job, err := a.enqueueBackupUpload(ctx, "actor", "new-retention-source", old.Artifact.ID, []string{id})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease, err := a.claimBackupUpload(ctx)
+	if err != nil || lease == nil {
+		t.Fatal("claim", err)
+	}
+	a.backupVerifyRemote = func(context.Context, storage.Destination, string, string, int64, storage.Credentials) error {
+		return nil
+	}
+	_, currentVault, err := a.loadBackupDestinationState(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	a.backupDeleteRemote = func(ctx context.Context, _ storage.Destination, object, _ string, _ int64, _ storage.Credentials, guard func(context.Context) error) error {
+		calls++
+		if err := guard(ctx); err != nil || object != old.Results[0].ObjectKey {
+			t.Fatal("delete guard", err)
+		}
+		if calls == 1 {
+			return errors.New("lost response")
+		}
+		if _, err := a.resumeBackupUpload(ctx, old.ID, "actor", backupRevision(currentVault)); !errors.Is(err, errBackupResume) {
+			t.Fatalf("resume during retention retry: %v", err)
+		}
+		return storage.ErrRemoteObjectMissing
+	}
+	if err := a.deleteBackupUpload(ctx, old.ID); !errors.Is(err, errBackupDeleteRemote) {
+		t.Fatal("first delete", err)
+	}
+	now := old.Results[0].CompletedAt.Add(time.Hour)
+	result := storage.Result{DestinationID: id, State: "succeeded", ObjectKey: "synthetic/new.age", CompletedAt: &now}
+	summary := a.runBackupRetention(ctx, *lease, job, []storage.Result{result})
+	current, _, err := a.backupReadJob(ctx, old.ID)
+	if err != nil || calls != 2 || len(summary) != 1 || summary[0].ErrorCode != "" || current.Pruned[id].State != "missing" || current.Pruned[id].JobID != old.ID || canResumeBackupUpload(current) {
+		t.Fatalf("receipt=%+v calls=%d summary=%v err=%v", current.Pruned[id], calls, summary, err)
+	}
+}
+
+func TestBackupStaleDeletionKeepsTerminalReceipt(t *testing.T) {
+	a, job, _ := partialTransferFixture(t)
+	ctx := t.Context()
+	calls := 0
+	a.backupDeleteRemote = func(ctx context.Context, _ storage.Destination, _, _ string, _ int64, _ storage.Credentials, guard func(context.Context) error) error {
+		calls++
+		return guard(ctx)
+	}
+	result := job.Results[0]
+	if err := a.deleteBackupJobObject(ctx, job, result); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.deleteBackupJobObject(ctx, job, result); !errors.Is(err, errBackupConflict) {
+		t.Fatal("stale delete", err)
+	}
+	current, _, err := a.backupReadJob(ctx, job.ID)
+	if err != nil || calls != 1 || current.Pruned[result.DestinationID].State != "deleted" {
+		t.Fatalf("receipt=%+v calls=%d err=%v", current.Pruned, calls, err)
+	}
+}
+
+func TestBackupRetentionConcurrentCancelFencesHistoricalIntent(t *testing.T) {
+	a := newTestApp(t)
+	ctx := t.Context()
+	entry, records, _ := backupJobFixture(t, a)
+	old := retentionHistoryFixture(t, a, entry, records, 1)
+	target := records[0].Config.ID
+	current, err := a.enqueueBackupUpload(ctx, "retention-actor", "retention-cancel-0001", entry.ID, []string{target})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease, err := a.claimBackupUpload(ctx)
+	if err != nil || lease == nil || lease.ID != current.ID {
+		t.Fatal("claim", err)
+	}
+	err = a.mutateBackupRetention(ctx, *lease, old.ID, func(job *backupJob) error {
+		// Cancellation updates the active row while the worker prepares a different row.
+		if err := a.cancelBackupUpload(ctx, current.ID); err != nil {
+			t.Fatal(err)
+		}
+		return job.recordPrune(target, backupPruned{State: "pending", At: a.now().UTC(), JobID: current.ID})
+	})
+	if !errors.Is(err, errBackupConflict) {
+		t.Fatalf("historical intent after cancellation: %v", err)
+	}
+	stored, _, err := a.backupReadJob(ctx, old.ID)
+	if err != nil || len(stored.Pruned) != 0 {
+		t.Fatalf("historical receipt changed: %v, %v", stored.Pruned, err)
+	}
+	active, _, err := a.backupReadJob(ctx, current.ID)
+	if err != nil || !active.CancelRequested {
+		t.Fatal("cancellation lost", err)
+	}
+}
+
+func TestBackupRetentionRechecksIntentAfterReadback(t *testing.T) {
+	for _, scenario := range []string{"manual-confirmed", "manual-removed", "manual-pending", "resumed", "cancel-before-mark", "cancel-before-delete"} {
+		t.Run(scenario, func(t *testing.T) {
+			a, old, _ := partialTransferFixture(t)
+			ctx := t.Context()
+			id := old.Results[0].DestinationID
+			state, raw, err := a.loadBackupDestinationState(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			state.Items[0].KeepLast = 1
+			if err := a.saveBackupDestinationState(ctx, raw, state); err != nil {
+				t.Fatal(err)
+			}
+			_, vault, err := a.loadBackupDestinationState(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			job, err := a.enqueueBackupUpload(ctx, "actor", "retention-during-readback", old.Artifact.ID, []string{id})
+			if err != nil {
+				t.Fatal(err)
+			}
+			lease, err := a.claimBackupUpload(ctx)
+			if err != nil || lease == nil || lease.ID != job.ID {
+				t.Fatal("claim", err)
+			}
+			other := cloneTestApp(a)
+			resume := func() {
+				t.Helper()
+				if _, err := other.resumeBackupUpload(ctx, old.ID, "other", backupRevision(vault)); err != nil {
+					t.Fatal(err)
+				}
+				if scenario != "resumed" {
+					if err := other.cancelBackupUpload(ctx, old.ID); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			a.backupVerifyRemote = func(context.Context, storage.Destination, string, string, int64, storage.Credentials) error {
+				if scenario == "cancel-before-mark" {
+					resume()
+				}
+				return nil
+			}
+			other.backupDeleteRemote = func(ctx context.Context, _ storage.Destination, _, _ string, _ int64, _ storage.Credentials, guard func(context.Context) error) error {
+				if err := guard(ctx); err != nil {
+					t.Fatal("manual delete guard", err)
+				}
+				if scenario == "manual-pending" {
+					return errors.New("lost response")
+				}
+				return nil
+			}
+			readbacks, deletes := 0, 0
+			a.backupDeleteRemote = func(ctx context.Context, _ storage.Destination, _, _ string, _ int64, _ storage.Credentials, guard func(context.Context) error) error {
+				readbacks++
+				// The manual request or resume commits during retention's remote readback.
+				switch scenario {
+				case "manual-removed":
+					if err := other.deleteBackupUpload(ctx, old.ID); err != nil {
+						t.Fatal(err)
+					}
+				case "manual-confirmed", "manual-pending":
+					err := other.deleteBackupJobObject(ctx, old, old.Results[0])
+					if scenario == "manual-pending" && !errors.Is(err, errBackupDeleteRemote) || scenario == "manual-confirmed" && err != nil {
+						t.Fatal(err)
+					}
+				case "resumed", "cancel-before-delete":
+					resume()
+				}
+				if err := guard(ctx); err != nil {
+					return err
+				}
+				deletes++
+				return nil
+			}
+			now := old.Results[0].CompletedAt.Add(time.Hour)
+			result := storage.Result{DestinationID: id, State: "succeeded", ObjectKey: "synthetic/new.age", CompletedAt: &now}
+			summary := a.runBackupRetention(ctx, *lease, job, []storage.Result{result})
+			wantReadbacks := 1
+			if scenario == "cancel-before-mark" {
+				wantReadbacks = 0
+			}
+			if readbacks != wantReadbacks || deletes != 0 || len(summary) != 1 || summary[0].Deleted != 0 || summary[0].ErrorCode != "retention_history_unavailable" {
+				t.Fatalf("readbacks=%d stale deletes=%d summary=%v", readbacks, deletes, summary)
+			}
+			after, _, err := a.backupReadJob(ctx, old.ID)
+			if scenario == "manual-removed" {
+				if !errors.Is(err, errBackupMissing) {
+					t.Fatal("manual removal lost", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			receipt := after.Pruned[id]
+			if scenario == "cancel-before-mark" || scenario == "cancel-before-delete" {
+				wantState := "pending"
+				if scenario == "cancel-before-mark" {
+					wantState = ""
+				}
+				if after.Status != "cancelled" || after.ResumeCount != 1 || receipt.State != wantState {
+					t.Fatal(after.Status, receipt)
+				}
+				return
+			}
+			if scenario == "resumed" {
+				if after.Status != "queued" || after.ResumeCount != 1 || receipt.State != "pending" {
+					t.Fatal(after.Status, receipt)
+				}
+				return
+			}
+			if receipt.JobID != old.ID || scenario == "manual-confirmed" && receipt.State != "deleted" || scenario == "manual-pending" && receipt.State != "pending" {
+				t.Fatal("manual receipt overwritten", receipt)
+			}
+		})
+	}
+}
+
+func TestBackupRetentionRechecksDriveClientAfterReadback(t *testing.T) {
+	a, ids := backupDriveRefreshFixture(t)
+	stopTestWorkers(a)
+	ctx := t.Context()
+	drives, _, err := a.loadBackupDestinationState(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry, _, _ := backupJobFixture(t, a)
+	drives.Items[0].KeepLast = 1
+	rotate := bindTestDriveClient(t, a, drives)
+	old := retentionHistoryFixture(t, a, entry, drives.Items, 1)
+	job, err := a.enqueueBackupUpload(ctx, "actor", "drive-retention-rotation", entry.ID, ids[:1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease, err := a.claimBackupUpload(ctx)
+	if err != nil || lease == nil {
+		t.Fatal("claim", err)
+	}
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"access_token":"synthetic-access","token_type":"Bearer","expires_in":3600}`)
+	}))
+	defer server.Close()
+	a.backupDriveOAuthClient = backupDriveTLSClient(t, server)
+	a.backupVerifyRemote = func(context.Context, storage.Destination, string, string, int64, storage.Credentials) error {
+		return nil
+	}
+	checked, deleted := false, false
+	a.backupDeleteRemote = func(ctx context.Context, _ storage.Destination, _, _ string, _ int64, _ storage.Credentials, guard func(context.Context) error) error {
+		rotate()
+		checked = true
+		if err := guard(ctx); err != nil {
+			return err
+		}
+		deleted = true
+		return nil
+	}
+	at := a.now().UTC()
+	summary := a.runBackupRetention(ctx, *lease, job, []storage.Result{{DestinationID: ids[0], State: "succeeded", ObjectKey: "current-object", CompletedAt: &at}})
+	stored, _, err := a.backupReadJob(ctx, old.ID)
+	if err != nil || !checked || deleted || len(summary) != 1 || summary[0].ErrorCode != "retention_configuration_changed" || stored.Pruned[ids[0]].State != "pending" {
+		t.Fatalf("checked=%t deleted=%t summary=%+v receipt=%s err=%v", checked, deleted, summary, stored.Pruned[ids[0]].State, err)
 	}
 }

@@ -81,6 +81,37 @@ func (a *App) statusWebhookWorker(ctx context.Context) {
 }
 
 var errStatusWebhookPermanent = errors.New("permanent status webhook failure")
+var errStatusWebhookNotSent = errors.New("status webhook not sent")
+
+// 仅保留解析后的时间，避免把接收方可控的响应头写入日志和管理接口。
+type statusWebhookRetryError struct {
+	code    int
+	retryAt time.Time
+}
+
+func (e *statusWebhookRetryError) Error() string {
+	return fmt.Sprintf("status webhook returned %d", e.code)
+}
+
+func httpRetryAt(raw string, now time.Time) time.Time {
+	const maxDelay = 24 * time.Hour
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return time.Time{}
+	}
+	if seconds, err := strconv.ParseUint(raw, 10, 64); err == nil {
+		// 先截断再转换，避免极大的秒数溢出成负数。
+		return now.Add(time.Duration(min(seconds, uint64(maxDelay/time.Second))) * time.Second)
+	}
+	date, err := http.ParseTime(raw)
+	if err != nil || !date.After(now) {
+		return time.Time{}
+	}
+	return now.Add(min(date.Sub(now), maxDelay))
+}
+
+var webhookPollSQL = `SELECT id FROM status_webhook_outbox
+		WHERE ` + webhookReadyWhere + ` AND next_attempt_at<=? AND (lease_until IS NULL OR lease_until<=?) ORDER BY next_attempt_at,created_at LIMIT 20`
 
 func (a *App) processDueStatusWebhooks(ctx context.Context) error {
 	if !a.statusWebhookConfigured() {
@@ -97,8 +128,7 @@ func (a *App) processDueStatusWebhooks(ctx context.Context) error {
 		a.log.Warn("status webhook outbox cleanup failed", "error", err)
 	}
 	nowText := queueTimestamp(a.now().UTC())
-	rows, err := a.db.QueryContext(ctx, `SELECT id FROM status_webhook_outbox
-		WHERE delivered_at IS NULL AND attempt_count<? AND next_attempt_at<=? AND (lease_until IS NULL OR lease_until<=?) ORDER BY next_attempt_at,created_at LIMIT 20`, statusWebhookMaxAttempts, nowText, nowText)
+	rows, err := a.db.QueryContext(ctx, webhookPollSQL, nowText, nowText)
 	if err != nil {
 		return err
 	}
@@ -135,8 +165,24 @@ func (a *App) processDueStatusWebhooks(ctx context.Context) error {
 			}
 			continue
 		}
-		if err := a.deliverStatusWebhook(ctx, value.id, []byte(value.payload)); err != nil {
+		if err := a.deliverStatusWebhook(ctx, value); err != nil {
 			now := a.now().UTC()
+			// 请求前中断或 worker 停机时按原 token 退还尝试。已被接管的任务
+			// 不受影响。独立的 HTTP 超时仍按正常失败处理。
+			parentErr := ctx.Err()
+			if errors.Is(err, errStatusWebhookNotSent) || (parentErr != nil && errors.Is(err, parentErr)) {
+				a.persistStatusWebhookOutbox(ctx, `UPDATE status_webhook_outbox SET attempt_count=attempt_count-1,
+   next_attempt_at=?,updated_at=?,lease_owner='',lease_token='',lease_until=NULL
+   WHERE id=? AND delivered_at IS NULL AND lease_token=? AND attempt_count>0`,
+					queueTimestamp(now.Add(sendRetryDelay(1))), queueTimestamp(now), value.id, value.leaseToken)
+				if parentErr != nil {
+					return parentErr
+				}
+				if !errors.Is(err, sql.ErrNoRows) && a.log != nil {
+					a.log.Warn("failed to prepare status webhook", "id", id, "error", err)
+				}
+				continue
+			}
 			if errors.Is(err, errStatusWebhookPermanent) {
 				// 永久 4xx 是终态失败，不是「已投递」：写 delivered_at 会让管理端
 				// 显示成功、并失去显式重试入口。把 attempt 顶到上限即结束自动重试，
@@ -145,6 +191,11 @@ func (a *App) processDueStatusWebhooks(ctx context.Context) error {
 				continue
 			}
 			next := now.Add(sendRetryDelay(value.attempt))
+			// 对端可以要求更长的恢复时间，不能缩短本地退避造成频繁重试。
+			var retry *statusWebhookRetryError
+			if errors.As(err, &retry) && retry.retryAt.After(next) {
+				next = retry.retryAt
+			}
 			a.persistStatusWebhookOutbox(ctx, `UPDATE status_webhook_outbox SET next_attempt_at=?,last_error=?,updated_at=?,lease_owner='',lease_token='',lease_until=NULL WHERE id=? AND delivered_at IS NULL AND lease_token=?`, queueTimestamp(next), truncateWebhookError(err.Error()), queueTimestamp(now), value.id, value.leaseToken)
 			continue
 		}
@@ -178,27 +229,46 @@ func (a *App) claimStatusWebhook(ctx context.Context, id string) (statusWebhookO
 	return item, err
 }
 
-func (a *App) deliverStatusWebhook(ctx context.Context, eventID string, payload []byte) error {
-	target, err := a.validatedStatusWebhookURL(ctx)
+func (a *App) deliverStatusWebhook(ctx context.Context, item statusWebhookOutboxItem) error {
+	cfg := a.config()
+	target, err := validateStatusWebhookURL(ctx, cfg)
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %w", errStatusWebhookNotSent, err)
 	}
+	payload := []byte(item.payload)
 	timestamp := strconv.FormatInt(a.now().UTC().Unix(), 10)
-	mac := hmac.New(sha256.New, []byte(a.config().StatusWebhookSecret))
+	mac := hmac.New(sha256.New, []byte(cfg.StatusWebhookSecret))
 	_, _ = mac.Write([]byte(timestamp + "."))
 	_, _ = mac.Write(payload)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target.String(), bytes.NewReader(payload))
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: failed to create status webhook request", errStatusWebhookNotSent)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", "BlueMail-Webhook/1.0")
-	req.Header.Set("X-BlueMail-Webhook-Id", eventID)
+	req.Header.Set("X-BlueMail-Webhook-Id", item.id)
 	req.Header.Set("X-BlueMail-Timestamp", timestamp)
 	req.Header.Set("X-BlueMail-Signature", "sha256="+hex.EncodeToString(mac.Sum(nil)))
+	// DNS 校验期间租约可能到期，任务也可能已被接管或删除。只允许当前
+	// 持有者在租约有效期内续租，为接下来的 HTTP 请求留出完整超时时间。
+	now := a.now().UTC()
+	var claimed string
+	if err := a.db.QueryRowContext(ctx, `UPDATE status_webhook_outbox SET lease_until=?
+        WHERE id=? AND delivered_at IS NULL AND lease_token=? AND lease_until>? RETURNING id`,
+		queueTimestamp(now.Add(outboxLeaseDuration)), item.id, item.leaseToken, queueTimestamp(now)).Scan(&claimed); err != nil {
+		return fmt.Errorf("%w: %w", errStatusWebhookNotSent, err)
+	}
 	resp, err := a.statusWebhookHTTPClient().Do(req)
 	if err != nil {
-		return err
+		// url.Error 的文本包含完整路径和查询参数，不能把接收端凭据写入 outbox。
+		if parentErr := ctx.Err(); parentErr != nil && errors.Is(err, parentErr) {
+			return parentErr
+		}
+		var transport net.Error
+		if errors.As(err, &transport) && transport.Timeout() {
+			return errors.New("status webhook request timed out")
+		}
+		return errors.New("status webhook request failed")
 	}
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
@@ -212,6 +282,9 @@ func (a *App) deliverStatusWebhook(ctx context.Context, eventID string, payload 
 		// 队列里继续退避重试，鉴权恢复后自动投递，而不是直接报废只能改库重排。
 		if resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != 401 && resp.StatusCode != 403 && resp.StatusCode != 408 && resp.StatusCode != 429 {
 			return fmt.Errorf("%w: HTTP %d", errStatusWebhookPermanent, resp.StatusCode)
+		}
+		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable {
+			return &statusWebhookRetryError{code: resp.StatusCode, retryAt: httpRetryAt(resp.Header.Get("Retry-After"), a.now().UTC())}
 		}
 		return fmt.Errorf("status webhook returned %d", resp.StatusCode)
 	}
@@ -236,17 +309,21 @@ func (a *App) statusWebhookHTTPClient() *http.Client {
 }
 
 func (a *App) validatedStatusWebhookURL(ctx context.Context) (*url.URL, error) {
-	if strings.TrimSpace(a.config().StatusWebhookSecret) == "" {
+	return validateStatusWebhookURL(ctx, a.config())
+}
+
+func validateStatusWebhookURL(ctx context.Context, cfg *Config) (*url.URL, error) {
+	if strings.TrimSpace(cfg.StatusWebhookSecret) == "" {
 		return nil, errors.New("BLUE_MAIL_STATUS_WEBHOOK_SECRET is required")
 	}
-	target, err := url.Parse(strings.TrimSpace(a.config().StatusWebhookURL))
+	target, err := url.Parse(strings.TrimSpace(cfg.StatusWebhookURL))
 	if err != nil || target.Hostname() == "" || target.User != nil || target.Fragment != "" {
 		return nil, errors.New("invalid status webhook URL")
 	}
-	if target.Scheme != "https" && !(a.config().StatusWebhookAllowPrivateHosts && target.Scheme == "http") {
+	if target.Scheme != "https" && !(cfg.StatusWebhookAllowPrivateHosts && target.Scheme == "http") {
 		return nil, errors.New("status webhook URL must use HTTPS")
 	}
-	if !a.config().StatusWebhookAllowPrivateHosts {
+	if !cfg.StatusWebhookAllowPrivateHosts {
 		if err := validatePublicWebhookHost(ctx, target.Hostname()); err != nil {
 			return nil, err
 		}

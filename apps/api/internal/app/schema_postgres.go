@@ -22,6 +22,7 @@ func postgresFreshSchema() []string {
 			created_at VARCHAR(35) NOT NULL,
 			updated_at VARCHAR(35) NOT NULL
 		)`,
+		"CREATE INDEX " + userRoleIndex,
 		`CREATE TABLE permission_groups (
 			id VARCHAR(64) PRIMARY KEY,
 			name VARCHAR(255) NOT NULL UNIQUE,
@@ -47,6 +48,7 @@ func postgresFreshSchema() []string {
 			created_at VARCHAR(35) NOT NULL
 		)`,
 		`CREATE INDEX idx_sessions_user ON sessions(user_id)`,
+		`CREATE INDEX idx_sessions_user_created_id ON sessions(user_id,created_at DESC,id DESC)`,
 		`CREATE INDEX idx_sessions_expires ON sessions(expires_at)`,
 		`CREATE TABLE login_challenges (
 			id VARCHAR(64) PRIMARY KEY,
@@ -106,7 +108,8 @@ func postgresFreshSchema() []string {
 			updated_at VARCHAR(35) NOT NULL,
 			CHECK(used_count <= max_uses)
 		)`,
-		`CREATE INDEX idx_registration_invites_created ON registration_invites(created_at)`,
+		"CREATE INDEX " + inviteCreatorIndex,
+		`CREATE INDEX idx_registration_invites_created_id ON registration_invites(created_at DESC,id DESC)`,
 		`CREATE TABLE mailbox_creation_events (
 			id VARCHAR(64) PRIMARY KEY,
 			user_id VARCHAR(64) NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -176,6 +179,8 @@ func postgresFreshSchema() []string {
 			updated_at VARCHAR(35) NOT NULL,
 			UNIQUE(domain_id,local_part)
 		)`,
+		"CREATE INDEX " + mailboxDomainIndex,
+		"CREATE INDEX " + mailboxUserIndex,
 		`CREATE TABLE mailbox_shares (
 			id VARCHAR(64) PRIMARY KEY,
 			mailbox_id VARCHAR(64) NOT NULL REFERENCES mailboxes(id) ON DELETE CASCADE,
@@ -195,6 +200,7 @@ func postgresFreshSchema() []string {
 			UNIQUE(mailbox_id,shared_with_user_id)
 		)`,
 		`CREATE INDEX idx_mailbox_shares_recipient ON mailbox_shares(shared_with_user_id,expires_at,mailbox_id)`,
+		"CREATE INDEX " + shareOwnerIndex,
 		`CREATE TABLE mailbox_share_audit_events (
 			id VARCHAR(64) PRIMARY KEY,
 			share_id VARCHAR(64) NOT NULL REFERENCES mailbox_shares(id) ON DELETE CASCADE,
@@ -262,6 +268,7 @@ func postgresFreshSchema() []string {
 			created_at VARCHAR(35) NOT NULL,
 			updated_at VARCHAR(35) NOT NULL
 		)`,
+		"CREATE INDEX " + aliasDomainIndex,
 		`CREATE TABLE folders (
 			id VARCHAR(64) PRIMARY KEY,
 			mailbox_id VARCHAR(64) NOT NULL REFERENCES mailboxes(id) ON DELETE CASCADE,
@@ -541,6 +548,7 @@ func postgresFreshSchema() []string {
 			finished_at VARCHAR(35)
 		)`,
 		`CREATE INDEX idx_external_imap_sync_runs_account_started ON external_imap_sync_runs(account_id,started_at DESC)`,
+		`CREATE INDEX idx_external_imap_sync_runs_started ON external_imap_sync_runs(started_at)`,
 		`CREATE TABLE contacts (
 			id VARCHAR(64) PRIMARY KEY,
 			user_id VARCHAR(64) NOT NULL REFERENCES users(id) ON DELETE CASCADE,

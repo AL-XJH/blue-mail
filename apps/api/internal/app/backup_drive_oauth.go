@@ -31,6 +31,7 @@ var errBackupDriveInvalidToken = errors.New("backup_drive_token_invalid")
 type backupDriveOAuthState struct {
 	Version          int       `json:"version"`
 	ActorID          string    `json:"actorId"`
+	SessionBinding   string    `json:"sessionBinding"`
 	DestinationID    string    `json:"destinationId"`
 	StateHash        string    `json:"stateHash"`
 	Fingerprint      string    `json:"fingerprint"`
@@ -53,7 +54,14 @@ func backupDriveHash(value string) string {
 	return hex.EncodeToString(h[:])
 }
 
-func (a *App) beginBackupDriveOAuth(ctx context.Context, actor, id, revision string) (string, error) {
+func backupDriveSessionBinding(cookie *http.Cookie) string {
+	return backupDriveHash("backup/drive/oauth/session/v1\x00" + cookie.Value)
+}
+
+func (a *App) beginBackupDriveOAuth(ctx context.Context, actor, sessionBinding, id, revision string) (string, error) {
+	if sessionBinding == "" {
+		return "", errBackupDriveOAuth
+	}
 	config, generation, err := a.backupDriveOAuthConfigFor(ctx)
 	if err != nil {
 		return "", err
@@ -84,7 +92,7 @@ func (a *App) beginBackupDriveOAuth(ctx context.Context, actor, id, revision str
 	}
 	value := id + "." + hex.EncodeToString(random[:])
 	verifier := oauth2.GenerateVerifier()
-	record := backupDriveOAuthState{Version: 1, ActorID: actor, DestinationID: id, StateHash: backupDriveHash(value), Fingerprint: backupTargetFingerprint(*target), ClientID: config.ClientID, ClientGeneration: generation, RedirectURI: config.RedirectURL, Verifier: verifier, ExpiresAt: a.now().UTC().Add(10 * time.Minute)}
+	record := backupDriveOAuthState{Version: 1, ActorID: actor, SessionBinding: sessionBinding, DestinationID: id, StateHash: backupDriveHash(value), Fingerprint: backupTargetFingerprint(*target), ClientID: config.ClientID, ClientGeneration: generation, RedirectURI: config.RedirectURL, Verifier: verifier, ExpiresAt: a.now().UTC().Add(10 * time.Minute)}
 	key := backupDriveStateKey(actor, id)
 	var old backupDriveOAuthState
 	previous, err := a.backupRead(ctx, key, &old)
@@ -99,13 +107,26 @@ func (a *App) beginBackupDriveOAuth(ctx context.Context, actor, id, revision str
 			record.Superseded = record.Superseded[:backupDriveOAuthSupersededLimit]
 		}
 	}
-	if err := a.backupCAS(ctx, a.db, key, previous, record); err != nil {
+	// Serialize starts with callback commits in vault -> state order. If the
+	// previous callback won, this URL would already target a stale binding.
+	tx, err := a.db.BeginTx(ctx, nil)
+	if err != nil {
+		return "", err
+	}
+	defer tx.Rollback()
+	if err := a.backupCASCompare(ctx, tx, backupDestinationSetting, raw); err != nil {
+		return "", err
+	}
+	if err := a.backupCAS(ctx, tx, key, previous, record); err != nil {
+		return "", err
+	}
+	if err := tx.Commit(); err != nil {
 		return "", err
 	}
 	return config.AuthCodeURL(value, oauth2.AccessTypeOffline, oauth2.SetAuthURLParam("prompt", "consent"), oauth2.SetAuthURLParam("include_granted_scopes", "false"), oauth2.S256ChallengeOption(verifier)), nil
 }
 
-func (a *App) consumeBackupDriveOAuth(ctx context.Context, actor, value string) (backupDriveOAuthState, *oauth2.Config, error) {
+func (a *App) consumeBackupDriveOAuth(ctx context.Context, actor, sessionBinding, value string) (backupDriveOAuthState, *oauth2.Config, error) {
 	var empty backupDriveOAuthState
 	parts := backupDriveStatePattern.FindStringSubmatch(value)
 	if len(parts) != 3 {
@@ -123,6 +144,10 @@ func (a *App) consumeBackupDriveOAuth(ctx context.Context, actor, value string) 
 			return empty, nil, errBackupDriveOAuth
 		}
 		return empty, nil, err
+	}
+	// A fresh login to the same account cannot complete or consume a pending grant.
+	if sessionBinding == "" || record.SessionBinding != sessionBinding {
+		return empty, nil, errBackupDriveOAuth
 	}
 	presented := backupDriveHash(value)
 	if record.Version == 1 && record.ActorID == actor && record.DestinationID == parts[1] && record.ExpiresAt.After(a.now()) && record.StateHash != presented {
@@ -160,8 +185,12 @@ func (a *App) consumeBackupDriveOAuth(ctx context.Context, actor, value string) 
 
 type backupDriveExchanger func(context.Context, *oauth2.Config, string, string) (*oauth2.Token, error)
 
-func (a *App) processBackupDriveCallback(ctx context.Context, actor, state, code, providerError string, exchange backupDriveExchanger) error {
-	record, config, err := a.consumeBackupDriveOAuth(ctx, actor, state)
+func (a *App) processBackupDriveCallback(ctx context.Context, actor string, cookie *http.Cookie, state, code, providerError string, exchange backupDriveExchanger) error {
+	if cookie == nil || cookie.Value == "" {
+		return errBackupDriveOAuth
+	}
+	sessionBinding := backupDriveSessionBinding(cookie)
+	record, config, err := a.consumeBackupDriveOAuth(ctx, actor, sessionBinding, state)
 	if err != nil {
 		a.log.Warn("backup drive oauth state rejected", "actor", actor, "error", err)
 		if errors.Is(err, errBackupDriveOAuthSuperseded) {
@@ -187,12 +216,11 @@ func (a *App) processBackupDriveCallback(ctx context.Context, actor, state, code
 		a.log.Warn("backup drive oauth token rejected", "actor", actor, "destination", record.DestinationID)
 		return errBackupDriveOAuth
 	}
-	if !a.driveClientGenerationCurrent(ctx, record.ClientGeneration) {
-		a.log.Warn("backup drive oauth client rotated during authorization", "actor", actor, "destination", record.DestinationID)
-		return errBackupDriveOAuth
-	}
-	if err := a.completeBackupDriveAuthorization(ctx, record.DestinationID, record.Fingerprint, token, record.ClientID, record.ClientGeneration); err != nil {
+	if err := a.completeBackupDriveAuthorization(ctx, record, token, hashToken(cookie.Value)); err != nil {
 		a.log.Warn("backup drive oauth authorization completion failed", "actor", actor, "destination", record.DestinationID, "error", err)
+		if errors.Is(err, errBackupDriveOAuthSuperseded) {
+			return errBackupDriveOAuthSuperseded
+		}
 		return errBackupDriveOAuth
 	}
 	return nil
@@ -246,7 +274,8 @@ func backupDriveExchangeError(err error) error {
 func (a *App) handleBackupDriveAuthorize(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	user := currentUser(r)
-	if user == nil || user.Role != "admin" {
+	cookie, cookieErr := a.sessionCookieValue(r)
+	if cookieErr != nil || user == nil || user.Role != "admin" {
 		respondError(w, http.StatusForbidden, "forbidden")
 		return
 	}
@@ -257,7 +286,7 @@ func (a *App) handleBackupDriveAuthorize(w http.ResponseWriter, r *http.Request)
 		a.backupError(w, err)
 		return
 	}
-	value, err := a.beginBackupDriveOAuth(r.Context(), user.ID, chi.URLParam(r, "id"), req.Revision)
+	value, err := a.beginBackupDriveOAuth(r.Context(), user.ID, backupDriveSessionBinding(cookie), chi.URLParam(r, "id"), req.Revision)
 	if err != nil {
 		a.backupError(w, err)
 		return
@@ -269,7 +298,8 @@ func (a *App) handleBackupDriveCallback(w http.ResponseWriter, r *http.Request) 
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	user := currentUser(r)
-	if user == nil || user.Role != "admin" {
+	cookie, cookieErr := a.sessionCookieValue(r)
+	if cookieErr != nil || user == nil || user.Role != "admin" {
 		respondError(w, http.StatusForbidden, "forbidden")
 		return
 	}
@@ -282,7 +312,7 @@ func (a *App) handleBackupDriveCallback(w http.ResponseWriter, r *http.Request) 
 	// The parent router's logger must redact this callback's query; no provider
 	// strings, codes, state values or token bodies are included in errors here.
 	query := r.URL.Query()
-	err := a.processBackupDriveCallback(r.Context(), user.ID, query.Get("state"), query.Get("code"), query.Get("error"), func(ctx context.Context, c *oauth2.Config, code, verifier string) (*oauth2.Token, error) {
+	err := a.processBackupDriveCallback(r.Context(), user.ID, cookie, query.Get("state"), query.Get("code"), query.Get("error"), func(ctx context.Context, c *oauth2.Config, code, verifier string) (*oauth2.Token, error) {
 		return exchangeBackupDriveCode(ctx, c, code, verifier, client)
 	})
 	result := "success"

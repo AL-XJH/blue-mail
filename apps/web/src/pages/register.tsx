@@ -1,57 +1,68 @@
-import { errorMessage } from "@/lib/ui-errors"
+import { NewPasswordInput } from "@/components/new-password-input"
+import { ApiError, errorMessage } from "@/lib/ui-errors"
 import { uiText, useLanguage as useUiLanguage } from "@/lib/language"
 import * as React from "react"
-import { Link, Navigate, useNavigate, useSearchParams } from "react-router-dom"
+import { Link, Navigate, useSearchParams } from "react-router-dom"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { ArrowLeft, ArrowRight, UserPlus } from "lucide-react"
 import { api } from "@/lib/api"
 import type { PublicDomain } from "@/lib/api"
+import { useRetryAfter } from "@/hooks/use-retry-after"
 import { useMe } from "@/hooks/use-me"
-import { startAuthSession } from "@/lib/auth-session"
+import { credentialMutationOptions, startAuthSession } from "@/lib/auth-session"
+import { PENDING_REGISTRATION_KEY } from "@/lib/query-cache"
 import { DEFAULT_SITE_TITLE } from "@/lib/constants"
 import { AuthShell } from "@/components/auth-shell"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select"
-import { useToast } from "@/hooks/use-toast"
+import { NativeSelect } from "@/components/ui/native-select"
+import { toast } from "@/hooks/use-toast"
 import { PasswordInput } from "@/components/ui/password-input"
 import { TurnstileBox } from "@/components/turnstile-box"
-import { validatePasswordConfirm } from "@/lib/validation"
+import { newPasswordProblem, validatePasswordConfirm } from "@/lib/validation"
 
 // 本地校验失败时请求还没发出去，Turnstile token 没有被消费，不能触发重置。
-class RegisterValidationError extends Error {}
+class RegisterValidationError extends Error {
+  constructor(
+    message: string,
+    readonly field: string
+  ) {
+    super(message)
+  }
+}
 
 // 与后端邮箱前缀规则一致：字母、数字及 . _ % -，不能以点开头或结尾、不能连续点。
+const LOCAL_PART_MAX_LENGTH = 64
 const LOCAL_PART_PATTERN = /^[A-Za-z0-9_%-]+(\.[A-Za-z0-9_%-]+)*$/
 
 function validateLocalPart(localPart: string) {
+  if (localPart.length > LOCAL_PART_MAX_LENGTH)
+    throw new RegisterValidationError(
+      uiText("邮箱前缀最多 {0} 个字符", [LOCAL_PART_MAX_LENGTH]),
+      "localPart"
+    )
   if (!LOCAL_PART_PATTERN.test(localPart))
     throw new RegisterValidationError(
-      uiText("邮箱前缀只能包含字母、数字以及 . _ % - ，且不能以点开头或结尾")
+      uiText("邮箱前缀只能包含字母、数字以及 . _ % - ，且不能以点开头或结尾"),
+      "localPart"
     )
 }
 
 export function RegisterPage() {
   useUiLanguage()
 
-  const me = useMe()
+  const me = useMe({ refetchOnMount: "always" })
   const qc = useQueryClient()
-  const navigate = useNavigate()
   const [params] = useSearchParams()
-  const { toast } = useToast()
   const publicSettings = useQuery({ queryKey: ["public-settings"], queryFn: api.publicSettings })
   const linuxDoRegistration = params.get("linuxdo") === "complete"
+  const [registered, setRegistered] = React.useState(false)
   const pendingLinuxDo = useQuery({
-    queryKey: ["linuxdo-pending-registration"],
+    queryKey: [PENDING_REGISTRATION_KEY],
     queryFn: api.linuxDoPendingRegistration,
-    enabled: linuxDoRegistration,
+    enabled: linuxDoRegistration && !registered,
+    gcTime: 0,
     retry: false,
   })
   const [turnstileToken, setTurnstileToken] = React.useState("")
@@ -68,17 +79,10 @@ export function RegisterPage() {
   )
   const selectedDomain = domains.find((d) => d.id === domainId)
   const firstDomainId = domains[0]?.id || ""
-  // 有可用域名时默认选中第一个：否则 Radix 渲染的隐藏必填下拉会让表单提交
-  // 被浏览器静默拦下，用户点「注册」没有任何反应。
-  // 域名被停用/删除或后台刷新后，已选中的旧值也要回落到当前第一个可用域名，
-  // 否则 selectedDomain 为空，提交会落进「请选择邮箱域名」兜底。
+  // 只在首次加载时默认选中首项。后台刷新可能移除已选域名，不能替用户换地址。
   React.useEffect(() => {
-    if (!firstDomainId) {
-      if (domainId) setDomainId("")
-      return
-    }
-    if (!domains.some((d) => d.id === domainId)) setDomainId(firstDomainId)
-  }, [domainId, domains, firstDomainId])
+    if (!domainId && firstDomainId) setDomainId(firstDomainId)
+  }, [domainId, firstDomainId])
 
   const turnstileRequired = !!publicSettings.data?.turnstileEnabled
   const inviteCodeRequired =
@@ -86,33 +90,36 @@ export function RegisterPage() {
     !!publicSettings.data?.inviteRegistrationEnabled &&
     !publicSettings.data.openRegistration
   // isPending 要等重新渲染才生效，连点时第二次 submit 仍会触发；用同步 ref 锁防重复注册。
+  const { remaining, waitForRetry } = useRetryAfter()
+  const formRef = React.useRef<HTMLFormElement>(null)
   const submittingRef = React.useRef(false)
-  // 注册成功后 fetchQuery(["me"]) 会触发重渲染，下方 Navigate to="/" 会抢在 navigate("/profile") 前生效。
-  const justRegisteredRef = React.useRef(false)
-  // 输入框靠 maxLength 截断，达到上限时明确提示，避免用户以为整串都提交了。
-  const LOCAL_PART_MAX_LENGTH = 64
-  const [localPartAtLimit, setLocalPartAtLimit] = React.useState(false)
+  // 保留完整粘贴内容，不能按截短后的前缀注册另一个邮箱。
+  const [localPartTooLong, setLocalPartTooLong] = React.useState(false)
   const register = useMutation({
+    ...credentialMutationOptions,
     mutationFn: (form: FormData) => {
       const password = String(form.get("password") || "")
       const confirmPassword = String(form.get("confirmPassword") || "")
       // 按表单从上到下的顺序校验：密码放在邮箱前缀、域名、邀请码之后。
       const checkPassword = () => {
-        if (password.length < 10)
-          throw new RegisterValidationError(uiText("密码至少需要 10 个字符"))
-        // 与后端规则一致，避免白白消耗一次 Turnstile token 和限流额度。
-        if (/^\d+$/.test(password)) throw new RegisterValidationError(uiText("密码不能全部是数字"))
+        const problem = newPasswordProblem(password)
+        if (problem) throw new RegisterValidationError(uiText(problem), "password")
         try {
           validatePasswordConfirm(password, confirmPassword, uiText("两次输入的密码不一致"))
         } catch (e) {
-          throw new RegisterValidationError(e instanceof Error ? e.message : String(e))
+          throw new RegisterValidationError(
+            e instanceof Error ? e.message : String(e),
+            "confirmPassword"
+          )
         }
       }
 
+      if (domains.length && (!selectedDomain || form.get("domainId") !== domainId))
+        throw new RegisterValidationError(uiText("请重新选择邮箱域名"), "domainId")
       if (linuxDoRegistration) {
         const localPart = String(form.get("localPart") || "").trim()
         if (!domainId || !selectedDomain || !localPart)
-          throw new RegisterValidationError(uiText("请选择邮箱域名并填写邮箱前缀"))
+          throw new RegisterValidationError(uiText("请选择邮箱域名并填写邮箱前缀"), "localPart")
         validateLocalPart(localPart)
         checkPassword()
         return api.linuxDoRegister({
@@ -126,10 +133,10 @@ export function RegisterPage() {
 
       if (domainId && selectedDomain) {
         const localPart = String(form.get("localPart") || "").trim()
-        if (!localPart) throw new RegisterValidationError(uiText("请输入邮箱前缀"))
+        if (!localPart) throw new RegisterValidationError(uiText("请输入邮箱前缀"), "localPart")
         validateLocalPart(localPart)
         if (inviteCodeRequired && !String(form.get("inviteCode") || "").trim())
-          throw new RegisterValidationError(uiText("请输入邀请码"))
+          throw new RegisterValidationError(uiText("请输入邀请码"), "inviteCode")
         checkPassword()
         return api.register({
           email: `${localPart}@${selectedDomain.name}`,
@@ -143,31 +150,38 @@ export function RegisterPage() {
       }
 
       // Fallback: no domains available, use email directly
-      if (domains.length > 0) throw new RegisterValidationError(uiText("请选择邮箱域名"))
-      if (!String(form.get("email") || "").trim())
-        throw new RegisterValidationError(uiText("请输入邮箱"))
+      if (domains.length > 0)
+        throw new RegisterValidationError(uiText("请选择邮箱域名"), "domainId")
+      const email = String(form.get("email") || "").trim()
+      if (!email) throw new RegisterValidationError(uiText("请输入邮箱"), "email")
+      if (!/^[^\s@]+@[^\s@]+$/.test(email))
+        throw new RegisterValidationError(uiText("邮箱格式不正确"), "email")
       if (inviteCodeRequired && !String(form.get("inviteCode") || "").trim())
-        throw new RegisterValidationError(uiText("请输入邀请码"))
+        throw new RegisterValidationError(uiText("请输入邀请码"), "inviteCode")
       checkPassword()
       return api.register({
-        email: String(form.get("email") || ""),
+        email,
         displayName: String(form.get("displayName") || ""),
         password,
         turnstileToken,
         inviteCode: String(form.get("inviteCode") || ""),
       })
     },
-    onSuccess: async () => {
-      justRegisteredRef.current = true
+    onSuccess: (data) => {
+      if (!data?.user?.id) throw new Error("响应内容格式错误")
       startAuthSession(qc)
-      // #22：账号已创建，/me 瞬时失败不能落到 onError 报「注册失败」。
-      await qc
-        .fetchQuery({ queryKey: ["me"], queryFn: api.me, staleTime: 0 })
-        .catch(() => undefined)
+      // 注册已经创建会话。由目标页的 AuthGuard 验证身份，避免等待或重复提交注册。
+      setRegistered(true)
       toast({ title: uiText(linuxDoRegistration ? "Linux.do 账号注册成功" : "注册成功") })
-      navigate("/profile", { replace: true })
     },
     onError: (e) => {
+      if (e instanceof RegisterValidationError) {
+        const field = formRef.current?.elements.namedItem(e.field)
+        if (field instanceof HTMLElement) field.focus()
+      } else {
+        // 注册按 IP 限流，换邮箱或邀请码也不能提前重试。
+        waitForRetry(e)
+      }
       // token 已被后端消费；换 widget + 清 token，改完前缀才能重试。
       if (turnstileRequired && !(e instanceof RegisterValidationError)) {
         setTurnstileToken("")
@@ -180,10 +194,10 @@ export function RegisterPage() {
       })
     },
   })
-  if (!justRegisteredRef.current && !me.isError && me.data?.user && me.isFetchedAfterMount)
-    return <Navigate to="/" replace />
+  if (registered) return <Navigate to="/profile" replace />
+  if (!me.isError && me.data?.user && me.isFetchedAfterMount) return <Navigate to="/" replace />
   const registrationClosed =
-    publicSettings.isSuccess &&
+    publicSettings.data &&
     !publicSettings.data.openRegistration &&
     !publicSettings.data.inviteRegistrationEnabled
   return (
@@ -206,15 +220,49 @@ export function RegisterPage() {
         )
       }
     >
-      {linuxDoRegistration && pendingLinuxDo.isLoading ? (
+      {/* 必须先确定注册方式、可用域名与验证码开关，加载失败不能当成无域名。 */}
+      {publicSettings.isPending ? (
+        <p role="status" className="text-center text-sm text-muted-foreground">
+          {uiText("正在加载注册设置…")}
+        </p>
+      ) : !publicSettings.data ? (
+        <div className="space-y-4">
+          <p role="alert" className="text-center text-sm text-destructive">
+            {uiText("无法加载注册设置，请重试")}
+          </p>
+          <Button
+            type="button"
+            variant="outline"
+            className="h-11 w-full text-base"
+            disabled={publicSettings.isFetching}
+            onClick={() => void publicSettings.refetch()}
+          >
+            {uiText("重试")}
+          </Button>
+        </div>
+      ) : linuxDoRegistration && pendingLinuxDo.isPending ? (
         <div className="rounded-lg bg-muted/40 px-4 py-3 text-center text-sm text-muted-foreground">
           {uiText("正在加载已验证的 Linux.do 账号...")}
         </div>
       ) : linuxDoRegistration && pendingLinuxDo.isError ? (
         <div className="space-y-5">
-          <div className="rounded-lg bg-muted/40 px-4 py-3 text-center text-sm text-muted-foreground">
+          <div
+            role="alert"
+            className="rounded-lg bg-muted/40 px-4 py-3 text-center text-sm text-muted-foreground"
+          >
             {uiText(errorMessage(pendingLinuxDo.error))}
           </div>
+          {(!(pendingLinuxDo.error instanceof ApiError) ||
+            ![401, 403].includes(pendingLinuxDo.error.status)) && (
+            <Button
+              type="button"
+              className="h-11 w-full text-base"
+              disabled={pendingLinuxDo.isFetching}
+              onClick={() => void pendingLinuxDo.refetch()}
+            >
+              {uiText("重试")}
+            </Button>
+          )}
           <Button type="button" variant="outline" className="h-11 w-full text-base" asChild>
             <Link to="/login">
               <ArrowLeft className="h-4 w-4" />
@@ -248,19 +296,21 @@ export function RegisterPage() {
         </div>
       ) : (
         <form
+          ref={formRef}
           className="space-y-4"
           // 关闭浏览器原生校验：其提示跟随浏览器 locale，改在提交时用 uiText 校验。
           noValidate
           onSubmit={(e) => {
             e.preventDefault()
+            if (submittingRef.current || register.isPending || remaining > 0) return
             if (turnstileRequired && !turnstileToken) {
               toast({ title: uiText("请先完成人机验证"), variant: "destructive" })
               return
             }
-            if (submittingRef.current || register.isPending) return
             submittingRef.current = true
             register.mutate(new FormData(e.currentTarget), {
               onSettled: () => {
+                register.reset()
                 submittingRef.current = false
               },
             })
@@ -283,33 +333,43 @@ export function RegisterPage() {
                   name="localPart"
                   className="h-11 text-base"
                   placeholder={uiText("邮箱前缀")}
-                  maxLength={LOCAL_PART_MAX_LENGTH}
-                  aria-describedby={localPartAtLimit ? "localPart-limit" : undefined}
+                  aria-invalid={localPartTooLong}
+                  aria-describedby={localPartTooLong ? "localPart-limit" : undefined}
                   onChange={(event) =>
-                    setLocalPartAtLimit(event.currentTarget.value.length >= LOCAL_PART_MAX_LENGTH)
+                    setLocalPartTooLong(
+                      event.currentTarget.value.trim().length > LOCAL_PART_MAX_LENGTH
+                    )
                   }
                   required
                 />
-                <Select value={domainId} onValueChange={setDomainId} required>
-                  <SelectTrigger className="h-11" aria-label={uiText("邮箱域名")}>
-                    <SelectValue placeholder={uiText("选择域名")} />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {domains.map((d) => (
-                      <SelectItem key={d.id} value={d.id}>
-                        {d.name}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </div>
-              {localPartAtLimit ? (
-                <p
-                  id="localPart-limit"
-                  aria-live="polite"
-                  className="text-xs text-muted-foreground"
+                <NativeSelect
+                  name="domainId"
+                  className="h-11"
+                  aria-label={uiText("邮箱域名")}
+                  value={selectedDomain?.id ?? ""}
+                  onChange={(event) => setDomainId(event.currentTarget.value)}
+                  required
                 >
-                  {uiText("邮箱前缀最多 {0} 个字符，超出部分不会保存", [LOCAL_PART_MAX_LENGTH])}
+                  {!selectedDomain && (
+                    <option value="" disabled>
+                      {uiText("请选择邮箱域名")}
+                    </option>
+                  )}
+                  {domains.map((d) => (
+                    <option key={d.id} value={d.id}>
+                      {d.name}
+                    </option>
+                  ))}
+                </NativeSelect>
+              </div>
+              {domainId && !selectedDomain && (
+                <p role="alert" className="text-xs text-destructive">
+                  {uiText("原邮箱域名已不可用，请重新选择")}
+                </p>
+              )}
+              {localPartTooLong ? (
+                <p id="localPart-limit" aria-live="polite" className="text-xs text-destructive">
+                  {uiText("邮箱前缀最多 {0} 个字符", [LOCAL_PART_MAX_LENGTH])}
                 </p>
               ) : null}
             </div>
@@ -363,15 +423,7 @@ export function RegisterPage() {
             <Label htmlFor="password" className="text-sm font-medium">
               {uiText("密码")}
             </Label>
-            <PasswordInput
-              id="password"
-              name="password"
-              autoComplete="new-password"
-              minLength={10}
-              maxLength={256}
-              required
-              className="h-11 text-base"
-            />
+            <NewPasswordInput id="password" name="password" className="h-11 text-base" />
           </div>
           <div className="space-y-2">
             <Label htmlFor="confirmPassword" className="text-sm font-medium">
@@ -382,7 +434,6 @@ export function RegisterPage() {
               name="confirmPassword"
               autoComplete="new-password"
               minLength={10}
-              maxLength={256}
               required
               className="h-11 text-base"
             />
@@ -396,18 +447,16 @@ export function RegisterPage() {
           )}
           <Button
             className="mt-1 h-11 w-full text-base"
-            disabled={
-              register.isPending ||
-              publicSettings.isLoading ||
-              (linuxDoRegistration && pendingLinuxDo.isLoading)
-            }
+            disabled={register.isPending || remaining > 0}
           >
-            {register.isPending
-              ? uiText("注册中...")
-              : linuxDoRegistration
-                ? uiText("完成注册")
-                : uiText("注册")}
-            {!register.isPending && <ArrowRight className="h-4 w-4" />}
+            {remaining > 0
+              ? uiText("{0} 秒后可重试", [remaining])
+              : register.isPending
+                ? uiText("注册中...")
+                : linuxDoRegistration
+                  ? uiText("完成注册")
+                  : uiText("注册")}
+            {!remaining && !register.isPending && <ArrowRight className="h-4 w-4" />}
           </Button>
         </form>
       )}

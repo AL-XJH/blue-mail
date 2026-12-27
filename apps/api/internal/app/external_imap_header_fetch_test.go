@@ -54,3 +54,23 @@ func TestFetchBufferHeadersToExternalMessage(t *testing.T) {
 		t.Fatalf("received=%v", msg.ReceivedAt)
 	}
 }
+
+func TestExternalIMAPRemoteAddressMetadata(t *testing.T) {
+	received := time.Date(2025, 3, 4, 5, 6, 7, 0, time.UTC)
+	raw := []byte("From: Alice <O'Brien@EXAMPLE.test>\r\nTo: To+Tag@EXAMPLE.test\r\nCc: C'c@EXAMPLE.test\r\nReply-To: Help@example.test\r\nIn-Reply-To: <parent@example.test>\r\nReferences: <root@example.test>\r\n\r\nhello")
+	buf := &imapclient.FetchMessageBuffer{UID: 42, InternalDate: received}
+	header := fetchBufferHeadersToExternalMessage("INBOX", 7, buf, raw)
+	detail := fetchBufferToExternalMessage("INBOX", 7, buf, raw)
+	addr := func(name string) []imap.Address { return []imap.Address{{Mailbox: name, Host: "EXAMPLE.test"}} }
+	buf.Envelope = &imap.Envelope{From: addr("O'Brien"), To: addr("To+Tag"), Cc: addr("C'c")}
+	envelope := fetchBufferToExternalMessage("INBOX", 7, buf, nil)
+	for name, remote := range map[string]externalIMAPRemoteMessage{"header": header, "detail": detail, "envelope": envelope} {
+		msg := externalRemoteMessageToMailMessage(externalIMAPAccountRecord{}, remote, name == "detail")
+		if msg.From != "O'Brien@example.test" || len(msg.To) != 1 || msg.To[0] != "To+Tag@example.test" || len(msg.CC) != 1 || msg.CC[0] != "C'c@example.test" || !msg.SentAt.Equal(received) {
+			t.Errorf("%s: from=%s to=%v cc=%v date=%v", name, msg.From, msg.To, msg.CC, msg.SentAt)
+		}
+		if name == "detail" && (msg.FromName != "Alice" || msg.ReplyTo != "Help@example.test" || msg.InReplyTo != "<parent@example.test>" || msg.References != "<root@example.test>") {
+			t.Errorf("detail metadata missing: %s %s %s %s", msg.FromName, msg.ReplyTo, msg.InReplyTo, msg.References)
+		}
+	}
+}

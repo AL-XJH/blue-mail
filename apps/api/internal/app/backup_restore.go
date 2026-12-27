@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"errors"
 	"io"
@@ -38,6 +39,27 @@ type backupRestoreExecution struct {
 	Identity       []byte
 	EncryptionMode string
 	Secret         []byte
+}
+
+func (execution backupRestoreExecution) clearSecrets() {
+	clear(execution.Identity)
+	clear(execution.Secret)
+}
+
+// Serialize handoff with Close. A request can finish admission after shutdown
+// starts, or outlive its lease while another execution fills the only slot.
+func (a *App) offerBackupRestore(execution backupRestoreExecution) bool {
+	a.backupRestoreMu.Lock()
+	defer a.backupRestoreMu.Unlock()
+	if !a.backupRestoreClosed {
+		select {
+		case a.backupRestoreRequests <- execution:
+			return true
+		default:
+		}
+	}
+	execution.clearSecrets()
+	return false
 }
 
 type backupRestoreRequest struct {
@@ -125,48 +147,65 @@ func (a *App) handleCreateBackupRestore(w http.ResponseWriter, r *http.Request) 
 		a.backupError(w, err)
 		return
 	}
-	user := currentUser(r)
-	if retry, err := a.checkLoginRateLimit(r.Context(), user.Email, r.RemoteAddr); err != nil {
-		a.backupError(w, err)
-		return
-	} else if retry > 0 {
-		respondLoginRateLimited(w, retry)
-		return
-	}
-	if err := a.verifyLinuxDoReauthentication(r.Context(), user.ID, req.Password, req.TwoFactorCode, r.RemoteAddr); err != nil {
-		switch {
-		case errors.Is(err, errReauthRateLimited):
-			respondError(w, http.StatusTooManyRequests, "尝试次数过多，请稍后再试")
-		case errors.Is(err, errLinuxDoInvalidCredentials):
-			respondError(w, http.StatusForbidden, "backup_restore_reauthentication_failed")
-		default:
-			a.log.Warn("failed to verify backup restore reauthentication", "error", err)
-			a.backupError(w, err)
+	var job backupJob
+	var plan *backupRestorePlan
+	var prepErr error
+	prepare := func() { job, plan, prepErr = a.prepareBackupRestore(r.Context(), currentUser(r).ID, req) }
+	save := func(tx *sql.Tx) bool {
+		if prepErr != nil {
+			a.backupError(w, prepErr)
+			return false
 		}
+		if plan != nil {
+			if err := a.saveBackupRestoreTx(r.Context(), tx, job, plan); err != nil {
+				a.backupError(w, err)
+				return false
+			}
+		}
+		return true
+	}
+	if !a.writeWithBackupReauth(w, r, req.Password, req.TwoFactorCode, prepare, save) {
 		return
 	}
-	req.Password, req.TwoFactorCode = "", ""
-	job, execution, err := a.admitBackupRestore(r.Context(), user.ID, req)
-	req.Identity, req.BackupPassword = "", ""
-	if err != nil {
-		a.backupError(w, err)
+	execution := plan.execution(req)
+	req = backupRestoreRequest{}
+	if execution != nil && !a.offerBackupRestore(*execution) {
+		// The lease may already be gone. Never overwrite a newer worker's result.
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := a.finishBackupUpload(ctx, execution.Lease, nil, "restore_interrupted"); err != nil && !errors.Is(err, errBackupConflict) {
+			a.log.Warn("failed to finalize unqueued restore", "job", job.ID)
+		}
+		a.backupError(w, errBackupExecution)
 		return
-	}
-	if execution != nil {
-		// Admission acquired the shared lease and checked the capacity. There is
-		// exactly one active request across instances; this channel has one slot.
-		a.backupRestoreRequests <- *execution
 	}
 	respondJSON(w, http.StatusAccepted, backupJobResponse(job))
 }
 
-func (a *App) admitBackupRestore(ctx context.Context, actor string, req backupRestoreRequest) (backupJob, *backupRestoreExecution, error) {
-	var empty backupJob
-	if !req.Confirm || !backupRequestPattern.MatchString(req.RequestID) || !backupJobIDPattern.MatchString(req.SourceJobID) || req.DestinationID == "" || req.DestinationsRevision == "" || len(req.Identity) > 256 || len(req.BackupPassword) > 1024 {
-		return empty, nil, errBackupInvalid
+func (a *App) writeWithBackupReauth(w http.ResponseWriter, r *http.Request, password, code string, prepare func(), write func(*sql.Tx) bool) bool {
+	user := currentUser(r)
+	if retry, err := a.checkLoginRateLimit(r.Context(), user.Email, r.RemoteAddr); err != nil {
+		a.backupError(w, err)
+		return false
+	} else if retry > 0 {
+		respondLoginRateLimited(w, retry)
+		return false
 	}
-	want, err := hex.DecodeString(req.ExpectedSHA256)
-	if err != nil || len(want) != sha256.Size {
+	return a.runSessionReauth(w, r, user, password, code, sessionReauthAction{
+		prepare: prepare, authorize: requireSuperAdminTx(w), write: write,
+		rejectCredentials: func() { respondError(w, http.StatusForbidden, "backup_restore_reauthentication_failed") },
+	})
+}
+
+// Preparation can read encrypted history and inspect the filesystem. Keep it
+// outside the write transaction and compare the inputs again before admission.
+func (a *App) prepareBackupRestore(ctx context.Context, actor string, req backupRestoreRequest) (backupJob, *backupRestorePlan, error) {
+	var empty backupJob
+	selection := backupRestoreSelection{
+		SourceJobID: req.SourceJobID, DestinationID: req.DestinationID, ExpectedSHA256: req.ExpectedSHA256,
+		DestinationsRevision: req.DestinationsRevision, DiscoveryEntryID: req.DiscoveryEntryID,
+	}
+	if !req.Confirm || !backupRequestPattern.MatchString(req.RequestID) || !selection.valid() || len(req.Identity) > 256 || len(req.BackupPassword) > 1024 {
 		return empty, nil, errBackupInvalid
 	}
 	mode := req.EncryptionMode
@@ -174,7 +213,6 @@ func (a *App) admitBackupRestore(ctx context.Context, actor string, req backupRe
 		mode = "key"
 	}
 	publicRecipient := ""
-	secret := ""
 	secretBinding := ""
 	if mode == "password" {
 		if req.Identity != "" || !utf8.ValidString(req.BackupPassword) || req.BackupPassword == "" {
@@ -192,7 +230,6 @@ func (a *App) admitBackupRestore(ctx context.Context, actor string, req backupRe
 		mac.Write([]byte(req.BackupPassword))
 		clear(master)
 		secretBinding = "password:" + hex.EncodeToString(mac.Sum(nil))
-		secret = req.BackupPassword
 	} else if mode == "key" {
 		if req.BackupPassword != "" {
 			return empty, nil, errBackupInvalid
@@ -203,7 +240,6 @@ func (a *App) admitBackupRestore(ctx context.Context, actor string, req backupRe
 		}
 		publicRecipient = identity.Recipient().String()
 		secretBinding = publicRecipient
-		secret = identity.String()
 	} else {
 		return empty, nil, errBackupInvalid
 	}
@@ -233,19 +269,119 @@ func (a *App) admitBackupRestore(ctx context.Context, actor string, req backupRe
 	} else if !errors.Is(err, errBackupMissing) {
 		return empty, nil, err
 	}
-	registry, registryRaw, err := a.backupRegistry(ctx)
+	plan, err := a.checkBackupRestore(ctx, root, selection)
 	if err != nil {
 		return empty, nil, err
 	}
+	source := plan.source
+	if source.Kind != "discover" && source.Recipient != "" {
+		if mode == "key" && source.Recipient != publicRecipient || mode == "password" && !passwordDescriptor(source.Recipient) {
+			return empty, nil, errBackupRestoreSource
+		}
+	}
+	now := a.now().UTC()
+	lease := backupLease{ID: id, Token: newID("bkl"), Until: now.Add(backupLeaseTTL)}
+	jobRecipient := publicRecipient
+	if mode == "password" {
+		jobRecipient = "password"
+	}
+	job := backupJob{Version: 1, Kind: "restore", ID: id, Phase: "downloading", Status: "running", Artifact: plan.artifact, Recipient: jobRecipient, Summary: source.Summary, CreatedAt: now, StartedAt: &now, Targets: []backupTarget{plan.target}, Results: []storage.Result{}, WorkerToken: lease.Token, RequestFingerprint: requestFingerprint,
+		Restore: &backupRestoreState{SourceJobID: source.ID, DestinationID: plan.target.ID, ObjectKey: plan.object, Root: root, DiscoveryEntryID: req.DiscoveryEntryID, SourceDestinationID: plan.sourceDestinationID, SourceFolderID: plan.sourceFolderID}}
+	plan.registry.Active = &lease
+	return job, plan, nil
+}
+
+func (a *App) saveBackupRestoreTx(ctx context.Context, tx *sql.Tx, job backupJob, plan *backupRestorePlan) error {
+	source := plan.source
+	// A concurrent retention intent or destination edit must invalidate admission.
+	for _, guard := range []struct {
+		key, raw string
+		value    any
+	}{{backupRegistryKey, plan.registryRaw, plan.registry}, {backupJobPrefix + source.ID, plan.sourceRaw, source}, {backupJobPrefix + job.ID, "", job}} {
+		if err := a.backupCAS(ctx, tx, guard.key, guard.raw, guard.value); err != nil {
+			return err
+		}
+	}
+	// 目的地配置只做事务内比对，不重写：重封装会换 nonce，内容没变 revision 也会变，
+	// 另一个标签页拿着同一份内容提交就会被误判成冲突。
+	if err := a.backupCASCompare(ctx, tx, backupDestinationSetting, plan.vaultRaw); err != nil {
+		return err
+	}
+	if err := plan.drive.checkTx(ctx, a, tx); err != nil {
+		return err
+	}
+	if discoveryGuard := plan.discoveryGuard; discoveryGuard != nil {
+		if err := a.backupCAS(ctx, tx, discoveryGuard.key, discoveryGuard.raw, discoveryGuard.value); err != nil {
+			return err
+		}
+	}
+	// Reauthentication and the CAS writes may have waited for locks. Let the
+	// caller roll back the whole transaction, including any consumed TOTP.
+	if !plan.registry.Active.Until.After(a.now()) {
+		return errBackupConflict
+	}
+	return nil
+}
+
+// Materialize secret bytes only after commit. A replay has no plan to dispatch.
+func (plan *backupRestorePlan) execution(req backupRestoreRequest) *backupRestoreExecution {
+	if plan == nil {
+		return nil
+	}
+	execution := &backupRestoreExecution{Lease: *plan.registry.Active, EncryptionMode: "key"}
+	if req.EncryptionMode == "password" {
+		execution.EncryptionMode = "password"
+		execution.Secret = []byte(req.BackupPassword)
+	} else {
+		execution.Identity = []byte(strings.TrimSpace(req.Identity))
+	}
+	return execution
+}
+
+const backupRestoreWorkspaceLimit = 8
+
+// Keep this request separate: preflight neither accepts nor needs credentials.
+type backupRestoreSelection struct {
+	SourceJobID          string `json:"sourceJobId"`
+	DestinationID        string `json:"destinationId"`
+	ExpectedSHA256       string `json:"expectedSHA256"`
+	DestinationsRevision string `json:"destinationsRevision"`
+	DiscoveryEntryID     string `json:"discoveryEntryId,omitempty"`
+}
+
+func (s backupRestoreSelection) valid() bool {
+	digest, err := hex.DecodeString(s.ExpectedSHA256)
+	return err == nil && len(digest) == sha256.Size && backupJobIDPattern.MatchString(s.SourceJobID) && s.DestinationID != "" && s.DestinationsRevision != ""
+}
+
+// The snapshots below are only used for transactional comparisons by admission.
+// Preflight must never serialize this structure or reserve the worker lease.
+type backupRestorePlan struct {
+	drive                                       backupDriveGuard
+	registry                                    backupRegistry
+	source                                      backupJob
+	target                                      backupTarget
+	artifact                                    catalog.Entry
+	registryRaw, sourceRaw, vaultRaw            string
+	object, sourceDestinationID, sourceFolderID string
+	discoveryGuard                              *backupDiscoveryPageGuard
+	workspaceSlots                              int
+}
+
+func (a *App) checkBackupRestore(ctx context.Context, root string, req backupRestoreSelection) (*backupRestorePlan, error) {
+	registry, registryRaw, err := a.backupRegistry(ctx)
+	if err != nil {
+		return nil, err
+	}
 	if registry.Active != nil || len(registry.Pending) > 0 || len(a.backupRestoreRequests) > 0 {
-		return empty, nil, errBackupRestoreBusy
+		return nil, errBackupRestoreBusy
 	}
 	source, sourceRaw, err := a.backupReadJob(ctx, req.SourceJobID)
 	if err != nil {
-		return empty, nil, err
+		return nil, err
 	}
 	if source.Kind == "restore" || source.Status != "succeeded" && source.Status != "partial" || source.Pruned[req.DestinationID].State != "" {
-		return empty, nil, errBackupRestoreSource
+		return nil, errBackupRestoreSource
 	}
 	var target *backupTarget
 	for _, t := range source.Targets {
@@ -261,13 +397,13 @@ func (a *App) admitBackupRestore(ctx context.Context, actor string, req backupRe
 	if source.Kind == "discover" {
 		entry, page, err := a.readBackupDiscoveryEntry(ctx, source, req.DiscoveryEntryID)
 		if err != nil {
-			return empty, nil, err
+			return nil, err
 		}
 		if entry.Bytes > backupMaxBytes {
-			return empty, nil, errBackupLimit
+			return nil, errBackupLimit
 		}
 		if entry.Bytes < 1 || !strings.EqualFold(entry.SHA256, req.ExpectedSHA256) {
-			return empty, nil, errBackupRestoreSource
+			return nil, errBackupRestoreSource
 		}
 		artifactDigest := sha256.Sum256([]byte("discovered-artifact\x00" + source.ID + "\x00" + req.DiscoveryEntryID))
 		artifact = catalog.Entry{Version: 1, ID: "bac_" + hex.EncodeToString(artifactDigest[:16]), SHA256: entry.SHA256, Bytes: entry.Bytes, PublishedAt: entry.CompletedAt}
@@ -275,8 +411,8 @@ func (a *App) admitBackupRestore(ctx context.Context, actor string, req backupRe
 		sourceFolderID = source.Discovery.SourceFolderID
 		discoveryGuard = &page
 	} else {
-		if req.DiscoveryEntryID != "" || !strings.EqualFold(source.Artifact.SHA256, req.ExpectedSHA256) || source.Artifact.Bytes < 1 || source.Artifact.Bytes > backupMaxBytes || mode == "key" && source.Recipient != "" && source.Recipient != publicRecipient || mode == "password" && source.Recipient != "" && !passwordDescriptor(source.Recipient) {
-			return empty, nil, errBackupRestoreSource
+		if req.DiscoveryEntryID != "" || !strings.EqualFold(source.Artifact.SHA256, req.ExpectedSHA256) || source.Artifact.Bytes < 1 || source.Artifact.Bytes > backupMaxBytes {
+			return nil, errBackupRestoreSource
 		}
 		for _, result := range source.Results {
 			if result.DestinationID == req.DestinationID && result.State == "succeeded" && result.CompletedAt != nil {
@@ -285,86 +421,83 @@ func (a *App) admitBackupRestore(ctx context.Context, actor string, req backupRe
 		}
 	}
 	if target == nil || object == "" {
-		return empty, nil, errBackupRestoreSource
+		return nil, errBackupRestoreSource
 	}
 	vault, vaultRaw, err := a.loadBackupDestinationState(ctx)
 	if err != nil {
-		return empty, nil, err
+		return nil, err
 	}
 	if req.DestinationsRevision != backupRevision(vaultRaw) {
-		return empty, nil, errBackupConflict
+		return nil, errBackupConflict
 	}
+	var drive backupDriveGuard
 	valid := false
 	for _, record := range vault.Items {
 		if record.Config.ID == target.ID && !record.Config.Disabled && backupTargetFingerprint(record) == target.Fingerprint {
-			valid = true
+			valid = drive.accepts(ctx, a, record)
 		}
 	}
 	if !valid {
-		return empty, nil, errBackupRestoreSource
+		return nil, errBackupRestoreSource
 	}
 	// Bound private retained data as well as active execution; no automatic
 	// deletion of a previous successful recovery or operator-owned contents.
 	directory, err := os.Open(root)
 	if err != nil {
-		return empty, nil, errBackupExecution
+		return nil, errBackupExecution
 	}
-	entries, readErr := directory.ReadDir(9)
+	entries, readErr := directory.ReadDir(backupRestoreWorkspaceLimit)
 	directory.Close()
 	if readErr != nil && !errors.Is(readErr, io.EOF) {
-		return empty, nil, errBackupExecution
+		return nil, errBackupExecution
 	}
-	if len(entries) >= 8 {
-		return empty, nil, errBackupRestoreWorkspaceLimit
+	if len(entries) >= backupRestoreWorkspaceLimit {
+		return nil, errBackupRestoreWorkspaceLimit
 	}
-	now := a.now().UTC()
-	lease := backupLease{ID: id, Token: newID("bkl"), Until: now.Add(backupLeaseTTL)}
-	jobRecipient := publicRecipient
-	if mode == "password" {
-		jobRecipient = "password"
+	return &backupRestorePlan{
+		drive: drive, registry: registry, registryRaw: registryRaw, source: source, sourceRaw: sourceRaw, vaultRaw: vaultRaw,
+		target: *target, artifact: artifact, object: object, sourceDestinationID: sourceDestinationID, sourceFolderID: sourceFolderID,
+		discoveryGuard: discoveryGuard, workspaceSlots: backupRestoreWorkspaceLimit - len(entries),
+	}, nil
+}
+
+func (a *App) handleBackupRestorePreflight(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	var req backupRestoreSelection
+	if err := decodeBackupRequest(r, &req); err != nil {
+		a.backupError(w, err)
+		return
 	}
-	job := backupJob{Version: 1, Kind: "restore", ID: id, Phase: "downloading", Status: "running", Artifact: artifact, Recipient: jobRecipient, Summary: source.Summary, CreatedAt: now, StartedAt: &now, Targets: []backupTarget{*target}, Results: []storage.Result{}, WorkerToken: lease.Token, RequestFingerprint: requestFingerprint,
-		Restore: &backupRestoreState{SourceJobID: source.ID, DestinationID: target.ID, ObjectKey: object, Root: root, DiscoveryEntryID: req.DiscoveryEntryID, SourceDestinationID: sourceDestinationID, SourceFolderID: sourceFolderID}}
-	registry.Active = &lease
-	tx, err := a.db.BeginTx(ctx, nil)
+	if !req.valid() {
+		a.backupError(w, errBackupInvalid)
+		return
+	}
+	root, err := a.backupRestoreRoot()
 	if err != nil {
-		return empty, nil, err
+		a.backupError(w, err)
+		return
 	}
-	defer tx.Rollback()
-	// A concurrent retention intent or destination edit must invalidate admission.
-	for _, guard := range []struct {
-		key, raw string
-		value    any
-	}{{backupRegistryKey, registryRaw, registry}, {backupJobPrefix + source.ID, sourceRaw, source}, {backupJobPrefix + id, "", job}} {
-		if err := a.backupCAS(ctx, tx, guard.key, guard.raw, guard.value); err != nil {
-			return empty, nil, err
+	plan, err := a.checkBackupRestore(r.Context(), root, req)
+	if err != nil {
+		a.backupError(w, err)
+		return
+	}
+	mode := "unknown"
+	if plan.source.Kind != "discover" && plan.source.Recipient != "" {
+		if passwordDescriptor(plan.source.Recipient) {
+			mode = "password"
+		} else {
+			mode = "key"
 		}
 	}
-	// 目的地配置只做事务内比对，不重写：重封装会换 nonce，内容没变 revision 也会变，
-	// 另一个标签页拿着同一份内容提交就会被误判成冲突。
-	if err := a.backupCASCompare(ctx, tx, backupDestinationSetting, vaultRaw); err != nil {
-		return empty, nil, err
-	}
-	if discoveryGuard != nil {
-		if err := a.backupCAS(ctx, tx, discoveryGuard.key, discoveryGuard.raw, discoveryGuard.value); err != nil {
-			return empty, nil, err
-		}
-	}
-	if err := tx.Commit(); err != nil {
-		return empty, nil, err
-	}
-	execution := &backupRestoreExecution{Lease: lease, EncryptionMode: mode}
-	if mode == "password" {
-		execution.Secret = []byte(secret)
-	} else {
-		execution.Identity = []byte(secret)
-	}
-	return job, execution, nil
+	respondJSON(w, http.StatusOK, map[string]any{
+		"sourceKind": backupJobKind(plan.source), "bytes": plan.artifact.Bytes, "encryptionMode": mode,
+		"workspaceSlots": plan.workspaceSlots, "workspaceLimit": backupRestoreWorkspaceLimit, "remoteVerified": false,
+	})
 }
 
 func (a *App) runBackupRestore(parent context.Context, execution backupRestoreExecution) {
-	defer clear(execution.Identity)
-	defer clear(execution.Secret)
+	defer execution.clearSecrets()
 	lease := execution.Lease
 	ctx, cancel := context.WithTimeout(parent, time.Hour)
 	reason := make(chan string, 1)
@@ -396,55 +529,77 @@ func (a *App) runBackupRestore(parent context.Context, execution backupRestoreEx
 		now := a.now().UTC()
 		results = append(results, storage.Result{DestinationID: job.Restore.DestinationID, State: "succeeded", CompletedAt: &now})
 	}
-	if err := a.finishBackupUpload(finishCtx, lease, results, code); err != nil && !errors.Is(err, errBackupConflict) {
-		a.log.Warn("backup restore result persistence failed")
+	if err := a.finishBackupUpload(finishCtx, lease, results, code); err != nil {
+		if !errors.Is(err, errBackupConflict) {
+			a.log.Warn("backup restore result persistence failed")
+		}
+		return
 	}
-	if code == "" && job.Restore != nil {
-		// Keep only the three newest verified workspaces; older restore data is
-		// re-downloadable and otherwise grows without bound.
-		pruneBackupRestoreWorkspaces(job.Restore.Root, job.Restore.Directory, 3)
+	if len(results) > 0 && !job.CancelRequested {
+		a.pruneBackupRestoreWorkspaces(finishCtx, job.Restore.Root, job.Restore.Directory, 3)
 	}
 }
 
-func pruneBackupRestoreWorkspaces(root, current string, keep int) {
+func (a *App) pruneBackupRestoreWorkspaces(ctx context.Context, root, current string, keep int) {
 	if root == "" || current == "" || keep < 1 {
 		return
 	}
-	entries, err := os.ReadDir(root)
+	parent, err := os.OpenRoot(root)
 	if err != nil {
 		return
 	}
-	type workspace struct {
-		name string
-		at   time.Time
+	defer parent.Close()
+	dir, err := parent.Open(".")
+	if err != nil {
+		return
 	}
-	items := []workspace{}
+	entries, err := dir.ReadDir(-1)
+	dir.Close()
+	if err != nil {
+		return
+	}
+	// A name prefix alone cannot establish ownership. Failed and interrupted
+	// restores retain their authenticated job records even after history pruning.
+	var items []os.FileInfo
 	for _, entry := range entries {
-		if entry.IsDir() && strings.HasPrefix(entry.Name(), "bkj_") && entry.Name() != current {
-			// ResolveWebRestore 只返回路径，没有锁或在用标记；带 READY 的目录
-			// 仍可能正被外部安装器读取，不能仅凭 mtime 自动删除。
-			if _, err := os.Lstat(filepath.Join(root, entry.Name(), "recovered", "READY")); err == nil || !errors.Is(err, os.ErrNotExist) {
-				continue
-			}
-			info, err := entry.Info()
-			if err == nil {
-				items = append(items, workspace{name: entry.Name(), at: info.ModTime()})
-			}
+		name := entry.Name()
+		id, _, _ := strings.Cut(name, "-")
+		if !entry.IsDir() || name == current || !backupJobIDPattern.MatchString(id) {
+			continue
+		}
+		job, _, err := a.backupReadJob(ctx, id)
+		if err != nil || job.Kind != "restore" || !backupJobTerminal(job.Status) || job.Status == "succeeded" || job.Restore.Ready || job.Restore.Root != root || job.Restore.Directory != name {
+			continue
+		}
+		// The external installer has no read lock. Always preserve a READY tree.
+		if _, err := parent.Lstat(filepath.Join(name, "recovered", "READY")); !errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if info, err := parent.Lstat(name); err == nil && info.IsDir() {
+			items = append(items, info)
 		}
 	}
-	sort.Slice(items, func(i, j int) bool { return items[i].at.After(items[j].at) })
-	start := keep - 1
-	if start > len(items) {
-		start = len(items)
-	}
-	for _, item := range items[start:] {
-		os.RemoveAll(filepath.Join(root, item.name))
+	sort.Slice(items, func(i, j int) bool { return items[i].ModTime().After(items[j].ModTime()) })
+	for _, item := range items[min(keep-1, len(items)):] {
+		if ctx.Err() != nil {
+			return
+		}
+		name := item.Name()
+		if info, err := parent.Lstat(name); err != nil || !os.SameFile(item, info) {
+			continue
+		}
+		if _, err := parent.Lstat(filepath.Join(name, "recovered", "READY")); !errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err := parent.RemoveAll(name); err != nil {
+			a.log.Warn("failed to prune stale restore workspace")
+		}
 	}
 }
 
 func (a *App) executeBackupRestore(ctx context.Context, execution backupRestoreExecution) (code string) {
-	job, _, err := a.backupReadJob(ctx, execution.Lease.ID)
-	if err != nil || job.Kind != "restore" || job.Restore == nil || job.WorkerToken != execution.Lease.Token {
+	_, _, job, _, err := a.activeBackupJob(ctx, execution.Lease, false)
+	if err != nil || job.Kind != "restore" || job.Restore == nil {
 		return "restore_interrupted"
 	}
 	root, err := a.backupRestoreRoot()
@@ -531,6 +686,15 @@ func (a *App) executeBackupRestore(ctx context.Context, execution backupRestoreE
 		copy := *config.Drive
 		copy.FolderID = job.Restore.SourceFolderID
 		config.Drive = &copy
+	}
+	// Credential refresh can outlive cancellation or the worker lease. Verify
+	// the current grant against the selected destination, even when the object
+	// belongs to a historical Drive folder discovered on another instance.
+	if err := a.checkBackupTransferTarget(ctx, job.Targets[0]); err != nil {
+		return "restore_interrupted"
+	}
+	if _, _, current, _, err := a.activeBackupJob(ctx, execution.Lease, false); err != nil || current.Kind != "restore" || ctx.Err() != nil {
+		return "restore_interrupted"
 	}
 	receipt, err := download(ctx, config, job.Restore.ObjectKey, job.Artifact.SHA256, output, opts, credentials)
 	if err != nil || receipt.Bytes != job.Artifact.Bytes || !strings.EqualFold(receipt.SHA256, job.Artifact.SHA256) {

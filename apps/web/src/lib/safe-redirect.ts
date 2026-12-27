@@ -11,3 +11,17 @@ export function safeExternalRedirectUrl(raw: string, allowedHosts?: readonly str
   if (allowedHosts && !allowedHosts.includes(url.host)) return null
   return url.href
 }
+
+// Accept only same-origin absolute paths for post-login navigation. URL parsing
+// also normalizes backslashes, which browsers treat as separators for HTTP URLs.
+export function safeInternalRedirectPath(raw: string, origin: string) {
+  if (!raw.startsWith("/") || raw.startsWith("//")) return null
+  try {
+    const url = new URL(raw, origin)
+    // 路由会再次解析返回的路径。消解点段后也必须保留单个前导斜杠。
+    if (url.origin !== new URL(origin).origin || url.pathname.startsWith("//")) return null
+    return `${url.pathname}${url.search}${url.hash}`
+  } catch {
+    return null
+  }
+}

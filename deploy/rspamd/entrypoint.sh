@@ -22,6 +22,8 @@ fi
 
 /usr/local/bin/blue-mail-rspamd-sync-dkim --once || true
 /usr/local/bin/blue-mail-rspamd-sync-dkim &
+# API 要等 Postfix 和 Rspamd 健康才能启动，不能在前台等待 API 完成迁移。
+sh /usr/local/bin/blue-mail-prepare-mail-lookups /usr/local/share/blue-mail/mail-lookup-indexes.sql &
 if id _rspamd >/dev/null 2>&1; then
 	exec rspamd -f -u _rspamd -g _rspamd
 elif id rspamd >/dev/null 2>&1; then

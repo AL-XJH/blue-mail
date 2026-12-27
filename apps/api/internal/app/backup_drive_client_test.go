@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"blue-mail-api/internal/backup/storage"
 	"golang.org/x/oauth2"
 )
 
@@ -65,7 +66,7 @@ func TestBackupDriveClientEncryptedCRUDAndGenerationInvalidation(t *testing.T) {
 		t.Fatal(err)
 	}
 	var exchanges atomic.Int32
-	err = a.processBackupDriveCallback(t.Context(), "rotation-actor", state, "synthetic-code", "", func(context.Context, *oauth2.Config, string, string) (*oauth2.Token, error) {
+	err = a.processBackupDriveCallback(t.Context(), "rotation-actor", testDriveCookie(), state, "synthetic-code", "", func(context.Context, *oauth2.Config, string, string) (*oauth2.Token, error) {
 		exchanges.Add(1)
 		return nil, errors.New("must not exchange")
 	})
@@ -219,7 +220,7 @@ func TestBackupDriveClientRotationDuringCallbackAndRefreshRejectsStaleResults(t 
 				}
 				return
 			}
-			link, err := a.beginBackupDriveOAuth(t.Context(), "same-client-rotation", id, revision)
+			link, err := a.beginBackupDriveOAuth(t.Context(), "same-client-rotation", backupDriveSessionBinding(testDriveCookie()), id, revision)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -236,7 +237,7 @@ func TestBackupDriveClientRotationDuringCallbackAndRefreshRejectsStaleResults(t 
 				return nil, errors.New("unexpected folder network")
 			})}
 			var exchanges atomic.Int32
-			err = a.processBackupDriveCallback(t.Context(), "same-client-rotation", state, "synthetic-code", "", func(context.Context, *oauth2.Config, string, string) (*oauth2.Token, error) {
+			err = a.processBackupDriveCallback(t.Context(), "same-client-rotation", testDriveCookie(), state, "synthetic-code", "", func(context.Context, *oauth2.Config, string, string) (*oauth2.Token, error) {
 				exchanges.Add(1)
 				rotate()
 				return (&oauth2.Token{AccessToken: "late-token-must-not-bind", RefreshToken: "synthetic-refresh", TokenType: "Bearer", Expiry: time.Now().Add(time.Hour)}).WithExtra(map[string]any{"scope": backupDriveScope}), nil
@@ -284,7 +285,8 @@ func TestBackupDriveClientDatabaseConfigurationCompletesOAuthAndRefreshTLS(t *te
 	}))
 	defer server.Close()
 	a.backupDriveOAuthClient = backupDriveTLSClient(t, server)
-	link, err := a.beginBackupDriveOAuth(t.Context(), "database-positive-actor", id, revision)
+	actor, cookie := driveCallbackAdmin(t, a)
+	link, err := a.beginBackupDriveOAuth(t.Context(), actor, backupDriveSessionBinding(cookie), id, revision)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -292,7 +294,7 @@ func TestBackupDriveClientDatabaseConfigurationCompletesOAuthAndRefreshTLS(t *te
 	if err != nil || parsed.Query().Get("client_id") != "database-positive-client" || parsed.Query().Get("code_challenge_method") != "S256" {
 		t.Fatal("database OAuth URL missing client or PKCE", err)
 	}
-	err = a.processBackupDriveCallback(t.Context(), "database-positive-actor", parsed.Query().Get("state"), "synthetic-code", "", func(_ context.Context, c *oauth2.Config, code, verifier string) (*oauth2.Token, error) {
+	err = a.processBackupDriveCallback(t.Context(), actor, cookie, parsed.Query().Get("state"), "synthetic-code", "", func(_ context.Context, c *oauth2.Config, code, verifier string) (*oauth2.Token, error) {
 		if c.ClientID != "database-positive-client" || c.ClientSecret != "database-positive-secret" || code != "synthetic-code" || verifier == "" {
 			t.Fatal("database client was not used for authorization-code exchange")
 		}
@@ -316,5 +318,197 @@ func TestBackupDriveClientDatabaseConfigurationCompletesOAuthAndRefreshTLS(t *te
 	after, _, err := a.loadBackupDestinationState(t.Context())
 	if err != nil || after.Items[0].Credentials.DriveRefreshToken != "rotated-database-refresh" || backupTargetFingerprint(after.Items[0]) != fingerprint {
 		t.Fatal("refresh lost binding or changed authorization fingerprint", err)
+	}
+}
+
+func TestBackupDriveRotationFencesAdmission(t *testing.T) {
+	ctx := t.Context()
+	a, ids := backupDriveRefreshFixture(t)
+	stopTestWorkers(a)
+	admin := backupLoggedInAdmin(t, a)
+	if !backupList(t, admin).Items[0].CredentialsSet {
+		t.Fatal("legacy environment binding unavailable")
+	}
+	drives, _, err := a.loadBackupDestinationState(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry, _, _ := backupJobFixture(t, a)
+	_, raw, err := a.loadBackupDestinationState(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.updateConfig(func(c *Config) { c.BackupDriveClientID = ""; c.BackupDriveClientSecret = "" })
+	clientID := drives.Items[0].Credentials.DriveClientID
+	if err := a.saveBackupDriveClient(ctx, "0", clientID, "original"); err != nil {
+		t.Fatal(err)
+	}
+	client, err := a.backupDriveClient(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	drives.Items[0].Credentials.DriveClientGeneration = client.Generation
+	if err := a.saveBackupDestinationState(ctx, raw, drives); err != nil {
+		t.Fatal(err)
+	}
+	list := backupList(t, admin)
+	if !list.Items[0].CredentialsSet || list.Items[1].CredentialsSet {
+		t.Fatal("database client must match the saved generation")
+	}
+	id := ids[0]
+	upload := func(request string) backupJob {
+		t.Helper()
+		job, err := a.enqueueBackupUpload(ctx, "actor", request, entry.ID, []string{id})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return job
+	}
+	claim := func() *backupLease {
+		t.Helper()
+		lease, err := a.claimBackupUpload(ctx)
+		if err != nil || lease == nil {
+			t.Fatal("claim", err)
+		}
+		return lease
+	}
+	source := upload("drive-rotation-restore")
+	now := a.now().UTC()
+	if err := a.finishBackupUpload(ctx, *claim(), []storage.Result{{DestinationID: id, State: "succeeded", CompletedAt: &now, ObjectKey: "synthetic-object"}}, ""); err != nil {
+		t.Fatal(err)
+	}
+	selection := backupRestoreSelection{SourceJobID: source.ID, DestinationID: id, ExpectedSHA256: entry.SHA256, DestinationsRevision: list.Revision}
+	root := privateBackupTestDir(t)
+	if _, err := a.checkBackupRestore(ctx, root, selection); err != nil {
+		t.Fatal(err)
+	}
+	failed := upload("drive-rotation-resume")
+	lease := claim()
+	store := backupTransferStore{app: a, lease: *lease}
+	if err := store.Save(ctx, id, storage.Checkpoint{Version: 1, Type: "drive", SHA256: entry.SHA256, Bytes: entry.Bytes, Phase: "uploading", Offset: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.finishBackupUpload(ctx, *lease, nil, "upload_failed"); err != nil {
+		t.Fatal(err)
+	}
+	failed, _, err = a.backupReadJob(ctx, failed.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.checkBackupResume(ctx, failed, list.Revision); err != nil {
+		t.Fatal(err)
+	}
+	active := upload("drive-rotation-active")
+	lease = claim()
+	store = backupTransferStore{app: a, lease: *lease}
+	if _, err := store.Load(ctx, id); err != nil {
+		t.Fatal("valid Drive transfer refused", err)
+	}
+	worker := interleaveBeforeTransaction(t, a, func() {
+		if err := a.saveBackupDriveClient(ctx, client.Revision, clientID, "rotated"); err != nil {
+			t.Fatal(err)
+		}
+	})
+	discovery := backupDiscoveryRequest{DestinationID: id, DestinationsRevision: list.Revision, RequestID: "drive-rotation-discovery"}
+	if _, err := worker.enqueueBackupDiscovery(ctx, "actor", discovery); !errors.Is(err, errBackupConflict) {
+		t.Fatalf("rotation during admission: %v", err)
+	}
+	if current := backupList(t, admin); current.Revision != list.Revision || current.Items[0].CredentialsSet {
+		t.Fatal("stale grant reported as usable")
+	}
+	if _, err := store.Load(ctx, id); !errors.Is(err, errBackupConflict) {
+		t.Error("transfer allowed after client rotation", err)
+	}
+	if err := a.guardBackupRecoveryIndex(ctx, *lease, active.Targets[0]); !errors.Is(err, errBackupConflict) {
+		t.Error("index publication allowed after client rotation", err)
+	}
+	if err := a.finishBackupUpload(ctx, *lease, nil, "upload_failed"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.enqueueBackupDiscovery(ctx, "actor", discovery); !errors.Is(err, errBackupAuth) {
+		t.Fatalf("discover: %v", err)
+	}
+	if _, err := a.enqueueBackupUpload(ctx, "actor", "drive-rotation-upload", entry.ID, []string{id}); !errors.Is(err, errBackupAuth) {
+		t.Fatalf("upload: %v", err)
+	}
+	if _, err := a.checkBackupRestore(ctx, root, selection); !errors.Is(err, errBackupRestoreSource) {
+		t.Fatalf("restore: %v", err)
+	}
+	if _, err := a.resumeBackupUpload(ctx, failed.ID, "actor", list.Revision); !errors.Is(err, errBackupResume) {
+		t.Fatalf("resume: %v", err)
+	}
+	if err := a.saveBackupSchedule(ctx, id, backupScheduleRequest{Revision: "0", DestinationsRevision: list.Revision, Enabled: true, Time: "10:00", Timezone: "UTC"}); !errors.Is(err, errBackupAuth) {
+		t.Fatalf("schedule: %v", err)
+	}
+	registry, _, err := a.backupRegistry(ctx)
+	if err != nil || registry.Active != nil || len(registry.Pending) != 0 {
+		t.Fatal("stale requests changed queue", err)
+	}
+}
+
+// Bind a test grant to the database client so changing just the client secret
+// invalidates the grant without changing the destination ciphertext.
+func bindTestDriveClient(t *testing.T, a *App, drives backupDestinationState) func() {
+	t.Helper()
+	ctx := t.Context()
+	a.updateConfig(func(c *Config) { c.BackupDriveClientID = ""; c.BackupDriveClientSecret = "" })
+	id := drives.Items[0].Credentials.DriveClientID
+	if err := a.saveBackupDriveClient(ctx, "0", id, "original"); err != nil {
+		t.Fatal(err)
+	}
+	client, err := a.backupDriveClient(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range drives.Items {
+		drives.Items[i].Credentials.DriveClientGeneration = client.Generation
+	}
+	_, raw, err := a.loadBackupDestinationState(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.saveBackupDestinationState(ctx, raw, drives); err != nil {
+		t.Fatal(err)
+	}
+	return func() {
+		t.Helper()
+		if err := a.saveBackupDriveClient(ctx, client.Revision, id, "rotated"); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestBackupDiscoveryRejectsClientRotationDuringPublish(t *testing.T) {
+	a, ids := backupDriveRefreshFixture(t)
+	stopTestWorkers(a)
+	ctx := t.Context()
+	drives, _, err := a.loadBackupDestinationState(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rotate := bindTestDriveClient(t, a, drives)
+	_, raw, err := a.loadBackupDestinationState(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	job, err := a.enqueueBackupDiscovery(ctx, "actor", backupDiscoveryRequest{DestinationID: ids[0], DestinationsRevision: backupRevision(raw), RequestID: "rotation-during-discovery"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease, err := a.claimBackupUpload(ctx)
+	if err != nil || lease == nil {
+		t.Fatal("claim", err)
+	}
+	worker := interleaveBeforeTransaction(t, a, rotate)
+	if err := worker.publishBackupDiscovery(ctx, *lease, []storage.RecoveryIndexEntry{{ObjectKey: "synthetic-object"}}); !errors.Is(err, errBackupConflict) {
+		t.Fatalf("publication after rotation: %v", err)
+	}
+	stored, _, err := a.backupReadJob(ctx, job.ID)
+	if err != nil || stored.Discovery.Ready || stored.Discovery.Pages != 0 {
+		t.Fatal("published stale inventory", err)
+	}
+	var count int
+	if err := a.db.QueryRow("SELECT COUNT(*) FROM system_settings WHERE key=?", backupDiscoveryPageKey(job.ID, 0)).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("published pages=%d err=%v", count, err)
 	}
 }

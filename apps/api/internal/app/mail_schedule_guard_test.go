@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 )
@@ -145,5 +146,69 @@ func TestScheduleSendRejectsTooManyRecipients(t *testing.T) {
 	}
 	if count != 0 {
 		t.Fatalf("rejected schedule still created %d rows", count)
+	}
+}
+
+func TestScheduledBatchCapSerializesConcurrentInsertions(t *testing.T) {
+	a := newTestApp(t)
+	ctx := t.Context()
+	var userID string
+	if err := a.db.QueryRowContext(ctx, "SELECT id FROM users WHERE email=?", a.config().AdminEmail).Scan(&userID); err != nil {
+		t.Fatal(err)
+	}
+	mailboxID := adminMailboxIDForTest(t, a)
+	const batchID = "concurrent-batch-cap"
+	now := a.now().UTC().Format(time.RFC3339Nano)
+	for i := 0; i < maxScheduledBatchRows-1; i++ {
+		if _, err := a.db.ExecContext(ctx, "INSERT INTO scheduled_sends(id,user_id,mailbox_id,batch_id,payload_json,send_at,status,created_at,updated_at) VALUES(?,?,?,?,?,?,'pending',?,?)",
+			newID("sched"), userID, mailboxID, batchID, "{}", now, now, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	const contenders = 8
+	type outcome struct {
+		inserted bool
+		capped   bool
+		err      error
+	}
+	results := make(chan outcome, contenders)
+	var start sync.WaitGroup
+	start.Add(1)
+	var workers sync.WaitGroup
+	for i := 0; i < contenders; i++ {
+		workers.Add(1)
+		go func(i int) {
+			defer workers.Done()
+			start.Wait()
+			item := ScheduledSend{ID: fmt.Sprintf("sched_concurrent_%d", i), MailboxID: mailboxID, SendAt: a.now().UTC(), Status: "pending"}
+			inserted, capped, err := a.insertScheduledSend(ctx, userID, item, batchID, "{}", now, nil)
+			results <- outcome{inserted: inserted, capped: capped, err: err}
+		}(i)
+	}
+	start.Done()
+	workers.Wait()
+	close(results)
+	inserted, capped := 0, 0
+	for result := range results {
+		if result.err != nil {
+			t.Fatalf("concurrent insert failed: %v", result.err)
+		}
+		if result.inserted {
+			inserted++
+		}
+		if result.capped {
+			capped++
+		}
+	}
+	if inserted != 1 || capped != contenders-1 {
+		t.Fatalf("inserted=%d capped=%d, want 1 insertion and %d cap rejections", inserted, capped, contenders-1)
+	}
+	var count int
+	if err := a.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM scheduled_sends WHERE user_id=? AND batch_id=? AND status IN ('pending','sending')", userID, batchID).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != maxScheduledBatchRows {
+		t.Fatalf("active batch rows=%d, want cap %d", count, maxScheduledBatchRows)
 	}
 }

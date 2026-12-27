@@ -13,10 +13,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"iter"
 	"net"
 	"net/http"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -69,7 +71,7 @@ type telegramSettingsRecord struct {
 	BotUsername        string
 	ChatID             string
 	Enabled            bool
-	LastTestAt         time.Time
+	lastTestAt         string // 保留数据库原值，申请测试冷却期时作并发校验。
 	LastDeliveredAt    time.Time
 	LastError          string
 	// WebhookSecret 是 Telegram 回调地址里的随机串，同时作为 secret_token 校验头。
@@ -233,12 +235,29 @@ func (a *App) handleSaveTelegramSettings(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	defer tx.Rollback()
-	query := upsertSQL(databaseDriverSQLite, `INSERT INTO telegram_notification_settings(user_id,bot_token_ciphertext,bot_username,chat_id,enabled,last_error,webhook_secret,created_at,updated_at)
-		VALUES(?,?,?,?,?,?,?,?,?)`, `(user_id)`,
-		`bot_token_ciphertext=excluded.bot_token_ciphertext,bot_username=excluded.bot_username,chat_id=excluded.chat_id,enabled=excluded.enabled,last_error='',webhook_secret=excluded.webhook_secret,updated_at=excluded.updated_at`,
-		`bot_token_ciphertext=VALUES(bot_token_ciphertext),bot_username=VALUES(bot_username),chat_id=VALUES(chat_id),enabled=VALUES(enabled),last_error='',webhook_secret=VALUES(webhook_secret),updated_at=VALUES(updated_at)`)
-	if _, err := tx.ExecContext(r.Context(), query, user.ID, ciphertext, botUsername, chatID, boolInt(req.Enabled), "", storedWebhookSecret, now, now); err != nil {
+	// 重新认证和 getMe 都在事务外。只允许写回验证时的绑定，防止旧请求
+	// 在停用或删除后免密重新启用。投递进度会改 updated_at，不能拿它当配置版本。
+	var result sql.Result
+	if existing.UserID == "" {
+		result, err = tx.ExecContext(r.Context(), `INSERT INTO telegram_notification_settings(user_id,bot_token_ciphertext,bot_username,chat_id,enabled,last_error,webhook_secret,created_at,updated_at)
+            VALUES(?,?,?,?,?,'',?,?,?) ON CONFLICT(user_id) DO NOTHING`,
+			user.ID, ciphertext, botUsername, chatID, boolInt(req.Enabled), storedWebhookSecret, now, now)
+	} else {
+		result, err = tx.ExecContext(r.Context(), `UPDATE telegram_notification_settings
+            SET bot_token_ciphertext=?,bot_username=?,chat_id=?,enabled=?,last_error='',webhook_secret=?,updated_at=?
+            WHERE user_id=? AND bot_token_ciphertext=? AND chat_id=? AND enabled=? AND webhook_secret=?`,
+			ciphertext, botUsername, chatID, boolInt(req.Enabled), storedWebhookSecret, now,
+			user.ID, existing.BotTokenCiphertext, existing.ChatID, boolInt(existing.Enabled), existing.WebhookSecret)
+	}
+	if err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to save Telegram settings")
+		return
+	}
+	if changed, err := result.RowsAffected(); err != nil {
+		respondError(w, http.StatusInternalServerError, "failed to save Telegram settings")
+		return
+	} else if changed != 1 {
+		respondError(w, http.StatusConflict, "Telegram settings changed; reload before saving")
 		return
 	}
 	if _, err := tx.ExecContext(r.Context(), `DELETE FROM telegram_notification_outbox WHERE user_id=? AND delivered_at IS NULL`, user.ID); err != nil {
@@ -311,11 +330,25 @@ func (a *App) handleTestTelegramSettings(w http.ResponseWriter, r *http.Request)
 		respondError(w, http.StatusInternalServerError, "failed to load Telegram settings")
 		return
 	}
+	// 旧时间戳为变宽 RFC3339Nano，按字典序比较可能提前放行整秒边界上的请求。
+	checkCooldown := func(last string, now time.Time) bool {
+		wait := parseTime(last).Add(telegramNotificationTestCooldown).Sub(now)
+		if wait <= 0 {
+			return false
+		}
+		w.Header().Set("Retry-After", strconv.FormatInt(int64((wait-1)/time.Second)+1, 10))
+		respondError(w, http.StatusTooManyRequests, "please wait before testing Telegram again")
+		return true
+	}
 	now := a.now().UTC()
-	nowText := now.Format(time.RFC3339Nano)
-	cooldownThreshold := now.Add(-telegramNotificationTestCooldown).Format(time.RFC3339Nano)
-	result, err := a.db.ExecContext(r.Context(), `UPDATE telegram_notification_settings SET last_test_at=?,updated_at=?
-		WHERE user_id=? AND (last_test_at IS NULL OR last_test_at<=?)`, nowText, nowText, user.ID, cooldownThreshold)
+	if checkCooldown(settings.lastTestAt, now) {
+		return
+	}
+	nowText := queueTimestamp(now)
+	// 申请冷却期和保存回执都必须匹配同一次绑定、同一次测试。
+	const guard = ` WHERE user_id=? AND bot_token_ciphertext=? AND chat_id=? AND enabled=? AND webhook_secret=? AND COALESCE(last_test_at,'')=?`
+	result, err := a.db.ExecContext(r.Context(), `UPDATE telegram_notification_settings SET last_test_at=?,updated_at=?`+guard,
+		nowText, nowText, user.ID, settings.BotTokenCiphertext, settings.ChatID, boolInt(settings.Enabled), settings.WebhookSecret, settings.lastTestAt)
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to test Telegram settings")
 		return
@@ -324,15 +357,29 @@ func (a *App) handleTestTelegramSettings(w http.ResponseWriter, r *http.Request)
 		respondError(w, http.StatusInternalServerError, "failed to test Telegram settings")
 		return
 	} else if affected == 0 {
-		respondError(w, http.StatusTooManyRequests, "please wait before testing Telegram again")
+		current, err := a.telegramSettingsRecord(r.Context(), user.ID)
+		if errors.Is(err, sql.ErrNoRows) {
+			respondError(w, http.StatusNotFound, "Telegram settings not found")
+		} else if err != nil {
+			respondError(w, http.StatusInternalServerError, "failed to test Telegram settings")
+		} else if !checkCooldown(current.lastTestAt, a.now().UTC()) {
+			respondError(w, http.StatusConflict, "Telegram settings changed; reload before testing")
+		}
 		return
 	}
-	if err := a.deliverTelegramMessage(r.Context(), settings, telegramNotificationPayload{Text: "BlueMail Email Telegram 通知测试成功。"}, "", "", 0); err != nil {
-		a.recordTelegramSettingsError(r.Context(), user.ID, err)
-		respondError(w, http.StatusBadGateway, err.Error())
+	sendErr := a.deliverTelegramMessage(r.Context(), settings, telegramNotificationPayload{Text: "BlueMail Email Telegram 通知测试成功。"}, "", "", 0)
+	stamp := a.now().UTC().Format(time.RFC3339Nano)
+	var lastError string
+	if sendErr != nil {
+		lastError = truncateWebhookError(sendErr.Error())
+	}
+	_, _ = a.db.ExecContext(r.Context(), `UPDATE telegram_notification_settings SET last_error=?,updated_at=?,
+ last_delivered_at=CASE WHEN ? THEN ? ELSE last_delivered_at END`+guard,
+		lastError, stamp, sendErr == nil, stamp, user.ID, settings.BotTokenCiphertext, settings.ChatID, boolInt(settings.Enabled), settings.WebhookSecret, nowText)
+	if sendErr != nil {
+		respondError(w, http.StatusBadGateway, sendErr.Error())
 		return
 	}
-	_, _ = a.db.ExecContext(r.Context(), `UPDATE telegram_notification_settings SET last_delivered_at=?,last_error='',updated_at=? WHERE user_id=?`, nowText, nowText, user.ID)
 	respondJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -363,14 +410,20 @@ func (a *App) handleResendTelegramNotification(w http.ResponseWriter, r *http.Re
 		return
 	}
 	now := a.now().UTC()
-	var recent int
-	if err := a.db.QueryRowContext(r.Context(), `SELECT COUNT(1) FROM telegram_notification_outbox
-		WHERE user_id=? AND message_id=? AND julianday(created_at)>julianday(?)`, user.ID, messageID, queueTimestamp(now.Add(-telegramNotificationManualCooldown))).Scan(&recent); err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to enqueue Telegram notification")
-		return
-	}
-	if recent > 0 {
+	checkCooldown := func(at time.Time) bool {
+		wait, err := a.telegramManualCooldownRemaining(r.Context(), user.ID, messageID, at)
+		if err != nil {
+			respondError(w, http.StatusInternalServerError, "failed to enqueue Telegram notification")
+			return true
+		}
+		if wait <= 0 {
+			return false
+		}
+		w.Header().Set("Retry-After", strconv.FormatInt(int64((wait-1)/time.Second)+1, 10))
 		respondError(w, http.StatusTooManyRequests, "please wait before sending this Telegram notification again")
+		return true
+	}
+	if checkCooldown(now) {
 		return
 	}
 	// 同一个 10 秒窗口内使用固定 ruleID，event_key 唯一约束会挡住并发重复请求。
@@ -381,11 +434,36 @@ func (a *App) handleResendTelegramNotification(w http.ResponseWriter, r *http.Re
 		return
 	}
 	if !enqueued {
+		// 并发请求可能在首次检查之后已经成功入队，优先返回实际等待时间。
+		if checkCooldown(a.now().UTC()) {
+			return
+		}
 		// 没有权限或未配置时不会写 outbox，不能回成功让用户以为已经推送。
 		respondError(w, http.StatusConflict, "Telegram notification was not queued; check notification settings and mail permissions")
 		return
 	}
 	respondJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+const telegramNotificationRecentQuery = `SELECT created_at FROM telegram_notification_outbox
+ WHERE user_id=? AND message_id=? AND created_at>? ORDER BY created_at DESC LIMIT 1`
+
+// 用定宽 UTC 时间沿用户时间索引倒序查找。多条规则同时命中时，以最近一次入队为准。
+func (a *App) telegramManualCooldownRemaining(ctx context.Context, userID, messageID string, now time.Time) (time.Duration, error) {
+	var created string
+	cutoff := now.Add(-telegramNotificationManualCooldown)
+	err := a.db.QueryRowContext(ctx, telegramNotificationRecentQuery, userID, messageID, queueTimestamp(cutoff)).Scan(&created)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	queuedAt, err := time.Parse(time.RFC3339Nano, created)
+	if err != nil {
+		return 0, err
+	}
+	return queuedAt.Sub(cutoff), nil
 }
 
 func (a *App) telegramSettingsSnapshot(ctx context.Context, userID string) (TelegramSettings, error) {
@@ -413,14 +491,11 @@ func (a *App) telegramSettingsSnapshot(ctx context.Context, userID string) (Tele
 func (a *App) telegramSettingsRecord(ctx context.Context, userID string) (telegramSettingsRecord, error) {
 	var item telegramSettingsRecord
 	var enabled int
-	var lastTest, lastDelivered sql.NullString
-	err := a.db.QueryRowContext(ctx, `SELECT user_id,bot_token_ciphertext,bot_username,chat_id,enabled,last_test_at,last_delivered_at,last_error,webhook_secret
+	var lastDelivered sql.NullString
+	err := a.db.QueryRowContext(ctx, `SELECT user_id,bot_token_ciphertext,bot_username,chat_id,enabled,COALESCE(last_test_at,''),last_delivered_at,last_error,webhook_secret
 		FROM telegram_notification_settings WHERE user_id=?`, userID).
-		Scan(&item.UserID, &item.BotTokenCiphertext, &item.BotUsername, &item.ChatID, &enabled, &lastTest, &lastDelivered, &item.LastError, &item.WebhookSecret)
+		Scan(&item.UserID, &item.BotTokenCiphertext, &item.BotUsername, &item.ChatID, &enabled, &item.lastTestAt, &lastDelivered, &item.LastError, &item.WebhookSecret)
 	item.Enabled = intBool(enabled)
-	if lastTest.Valid {
-		item.LastTestAt = parseTime(lastTest.String)
-	}
 	if lastDelivered.Valid {
 		item.LastDeliveredAt = parseTime(lastDelivered.String)
 	}
@@ -452,17 +527,33 @@ func (a *App) enqueueTelegramNotification(ctx context.Context, userID, mailboxID
 	if user.Disabled || !userHasPermission(user, PermissionMailRules) || !userHasPermission(user, PermissionMailAccess) || !userHasPermission(user, PermissionMailRead) {
 		return false, nil
 	}
-	configured, err := a.telegramConfiguredForUser(ctx, userID)
+	if strings.TrimSpace(a.config().NotificationSecretKey) == "" {
+		return false, nil
+	}
+	// 同步历史邮件时，先随通知设置读取收件时间，避免把整封旧邮件读进内存。
+	var settings telegramSettingsRecord
+	var receivedAt string
+	err = a.db.QueryRowContext(ctx, `SELECT s.bot_token_ciphertext,s.chat_id,s.webhook_secret,
+        COALESCE((SELECT m.received_at FROM messages m JOIN mailboxes mb ON mb.id=m.mailbox_id
+            WHERE m.id=? AND m.mailbox_id=? AND mb.user_id=s.user_id),'')
+        FROM telegram_notification_settings s WHERE s.user_id=? AND s.enabled=1 AND s.bot_token_ciphertext<>'' AND s.chat_id<>''`,
+		messageID, mailboxID, userID).Scan(&settings.BotTokenCiphertext, &settings.ChatID, &settings.WebhookSecret, &receivedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
 	if err != nil {
 		return false, err
 	}
-	if !configured {
+	if !force && a.telegramNotificationTooOld(receivedAt) {
 		return false, nil
 	}
-	var mailboxAddress, fromAddress, fromName, subject, snippet, bodyText, bodyHTML, receivedAt string
-	err = a.db.QueryRowContext(ctx, `SELECT mb.address,m.from_addr,COALESCE(m.from_name,''),m.subject,m.snippet,COALESCE(m.body_text,''),COALESCE(m.body_html,''),COALESCE(m.received_at,'')
-		FROM messages m JOIN mailboxes mb ON mb.id=m.mailbox_id WHERE m.id=? AND m.mailbox_id=? AND mb.user_id=?`, messageID, mailboxID, userID).
-		Scan(&mailboxAddress, &fromAddress, &fromName, &subject, &snippet, &bodyText, &bodyHTML, &receivedAt)
+	// 正文与外部账号深链取自同一快照，仍须按当前邮箱归属和域状态复核。
+	var mailboxAddress, fromAddress, fromName, subject, snippet, bodyText, bodyHTML, externalAccountID string
+	err = a.db.QueryRowContext(ctx, `SELECT mb.address,m.from_addr,COALESCE(m.from_name,''),m.subject,m.snippet,COALESCE(m.body_text,''),COALESCE(m.body_html,''),COALESCE(m.received_at,''),
+        COALESCE((SELECT em.account_id FROM external_imap_messages em WHERE em.local_message_id=m.id LIMIT 1),'')
+		FROM messages m JOIN mailboxes mb ON mb.id=m.mailbox_id JOIN domains d ON d.id=mb.domain_id
+        WHERE m.id=? AND m.mailbox_id=? AND mb.user_id=? AND mb.status='active' AND d.status='active'`, messageID, mailboxID, userID).
+		Scan(&mailboxAddress, &fromAddress, &fromName, &subject, &snippet, &bodyText, &bodyHTML, &receivedAt, &externalAccountID)
 	if err != nil {
 		return false, err
 	}
@@ -478,11 +569,6 @@ func (a *App) enqueueTelegramNotification(ctx context.Context, userID, mailboxID
 	fromLabel := telegramDisplayName(fromName)
 	if strings.TrimSpace(fromName) == "" {
 		fromLabel = telegramDisplayName(fromAddress)
-	}
-	// 外部邮箱导入的邮件在网页端只能从外部账号视图打开，深链要带上账号 id。
-	var externalAccountID string
-	if err := a.db.QueryRowContext(ctx, `SELECT COALESCE((SELECT account_id FROM external_imap_messages WHERE local_message_id=? LIMIT 1),'')`, messageID).Scan(&externalAccountID); err != nil {
-		externalAccountID = ""
 	}
 	actionURL := a.telegramMessageURLFor(mailboxID, messageID, externalAccountID)
 	parts := telegramMessagePartsFor(telegramMessageContent{
@@ -506,12 +592,23 @@ func (a *App) enqueueTelegramNotification(ctx context.Context, userID, mailboxID
 		FromAddress: fromAddress,
 		SentAt:      receivedAt,
 	}
-	now := queueTimestamp(a.now().UTC())
+	at := a.now().UTC()
+	now := queueTimestamp(at)
 	eventKey := "telegram:" + ruleID + ":" + messageID
-	query := insertIgnoreSQL(databaseDriverSQLite, `INSERT INTO telegram_notification_outbox(id,event_key,user_id,mailbox_id,message_id,rule_id,payload_json,next_attempt_at,created_at,updated_at)
-		VALUES(?,?,?,?,?,?,?,?,?,?)`, `(event_key)`)
-	outboxID := newID("tgn")
-	result, err := a.db.ExecContext(ctx, query, outboxID, eventKey, userID, mailboxID, messageID, ruleID, jsonEncode(payload), now, now, now)
+	// 保存设置会清空待发通知。若组装正文期间绑定已变，不能在清理后又把旧邮件排给新目标。
+	// 同一目标重新启用也会轮换 webhook_secret，正常投递进度则只会改变 updated_at 等字段。
+	query := `INSERT INTO telegram_notification_outbox(id,event_key,user_id,mailbox_id,message_id,rule_id,payload_json,next_attempt_at,created_at,updated_at)
+   SELECT ?,?,?,?,?,?,?,?,?,? FROM telegram_notification_settings
+   WHERE user_id=? AND enabled=1 AND bot_token_ciphertext=? AND chat_id=? AND webhook_secret=?`
+	args := []any{newID("tgn"), eventKey, userID, mailboxID, messageID, ruleID, jsonEncode(payload), now, now, now,
+		userID, settings.BotTokenCiphertext, settings.ChatID, settings.WebhookSecret}
+	if force {
+		// 两次手动请求可能跨过固定 ruleID 的窗口边界。SQLite 在同一写语句内
+		// 再检查滚动冷却期，避免两者通过预检后各排入一条通知。
+		query += " AND NOT EXISTS (" + telegramNotificationRecentQuery + ")"
+		args = append(args, userID, messageID, queueTimestamp(at.Add(-telegramNotificationManualCooldown)))
+	}
+	result, err := a.db.ExecContext(ctx, insertIgnoreSQL(a.config().DBDriver, query, "(event_key)"), args...)
 	if err != nil {
 		return false, err
 	}
@@ -647,11 +744,8 @@ func telegramLooksLikeHTML(text string) bool {
 // 列宽折行后只保留前 12 行，第 13 行固定是省略号；full 模式用于「展开」，
 // 只按总字数截断，不再折行。
 func telegramBodyHTML(body string, full bool) string {
-	body = normalizePlainBody(body)
-	if body == "" {
-		return ""
-	}
 	if full {
+		body = normalizePlainBody(body)
 		chunk, rest := takeTelegramChunk([]rune(body), telegramPreviewBodyMaxRunes)
 		lines := strings.Split(chunk, "\n")
 		if len(rest) > 0 {
@@ -666,118 +760,99 @@ func telegramBodyHTML(body string, full bool) string {
 	return telegramChunkHTML(strings.Join(lines, "\n"))
 }
 
-type telegramWrappedLine struct {
-	text string
-	// cost 是这一行在 Telegram 气泡里实际占用的显示行数。普通行是 1；
-	// 超长 URL 不拆开，按列宽折算成多行，避免把链接截断成不能点的两半。
-	cost int
-}
-
-// telegramWrapBody 按显示列宽把正文折成多行，最多占 maxLines 个显示行。
-// truncated 表示还有内容没放进前 maxLines 行。
+// 折行时按需处理空白，避免为了 12 行预览把整封信再次 normalizePlainBody。
+// 空行等到下一行有内容才写入，以便跳过首尾空行、重复空行和列表项前的空行。
 func telegramWrapBody(body string, maxColumns, maxLines int) ([]string, bool) {
-	if maxColumns <= 0 {
-		maxColumns = 1
-	}
-	if maxLines <= 0 {
-		maxLines = 1
-	}
+	maxColumns = max(maxColumns, 1)
+	maxLines = max(maxLines, 1)
 	lines := make([]string, 0, maxLines)
 	used := 0
-	for _, raw := range strings.Split(body, "\n") {
-		raw = strings.TrimRight(raw, " 	")
+	blank := false
+	for raw := range strings.SplitSeq(body, "\n") {
+		raw = strings.TrimSpace(raw)
 		if raw == "" {
-			if used < maxLines && len(lines) > 0 && lines[len(lines)-1] != "" {
+			blank = true
+			continue
+		}
+		if used == maxLines {
+			return lines, true
+		}
+		if blank && used > 0 {
+			rest, bullet := strings.CutPrefix(raw, "•")
+			if !bullet || strings.TrimLeftFunc(rest, unicode.IsSpace) == rest {
 				lines = append(lines, "")
 				used++
 			}
-			continue
 		}
-		for _, wrapped := range telegramWrapLine(raw, maxColumns) {
-			cost := wrapped.cost
-			// 极端情况下单个 URL 就超过 12 行：仍然保留完整链接，
-			// 只把它记成占满预算，后面的正文全部截掉。
-			if cost > maxLines {
-				cost = maxLines
-			}
+		blank = false
+		for text, cost := range telegramWrapLine(raw, maxColumns) {
+			// 单个超长链接仍然保持完整，并占满整条卡片预算。
+			cost = min(cost, maxLines)
 			if used+cost > maxLines {
 				return lines, true
 			}
-			lines = append(lines, wrapped.text)
+			lines = append(lines, text)
 			used += cost
 		}
 	}
 	return lines, false
 }
 
-// telegramWrapLine 按空格切词，普通词超宽就硬折，URL 保持完整并按显示
-// 行数计入预算。中文段落没有空格，会走普通词的硬折分支。
-func telegramWrapLine(line string, maxColumns int) []telegramWrappedLine {
-	words := strings.Fields(line)
-	if len(words) == 0 {
-		return nil
-	}
-	out := make([]telegramWrappedLine, 0, len(words))
-	current := ""
-	flush := func() {
-		if current != "" {
-			out = append(out, telegramWrappedLine{text: current, cost: 1})
-			current = ""
-		}
-	}
-	for _, word := range words {
-		if telegramIsLongURL(word) {
-			flush()
-			cost := (telegramDisplayWidth(word) + maxColumns - 1) / maxColumns
-			if cost < 1 {
-				cost = 1
+// 按需返回折好的文本和显示行数。超长段落在预览用完时立即停止分词和折行。
+func telegramWrapLine(line string, maxColumns int) iter.Seq2[string, int] {
+	return func(yield func(string, int) bool) {
+		var current strings.Builder
+		width := 0
+		flush := func() bool {
+			if current.Len() == 0 {
+				return true
 			}
-			out = append(out, telegramWrappedLine{text: word, cost: cost})
-			continue
+			ok := yield(current.String(), 1)
+			current.Reset()
+			width = 0
+			return ok
 		}
-		for _, chunk := range telegramSplitWord(word, maxColumns) {
-			if current == "" {
-				current = chunk
+		for word := range strings.FieldsSeq(line) {
+			if telegramIsLongURL(word) {
+				cost := (telegramDisplayWidth(word) + maxColumns - 1) / maxColumns
+				if !flush() || !yield(word, cost) {
+					return
+				}
 				continue
 			}
-			if telegramDisplayWidth(current)+1+telegramDisplayWidth(chunk) <= maxColumns {
-				current += " " + chunk
-				continue
+			for len(word) > 0 {
+				chunk, columns := telegramWordPrefix(word, maxColumns)
+				if current.Len() > 0 && width+1+columns > maxColumns && !flush() {
+					return
+				}
+				if current.Len() > 0 {
+					current.WriteByte(' ')
+					width++
+				}
+				current.WriteString(chunk)
+				width += columns
+				word = word[len(chunk):]
 			}
-			flush()
-			current = chunk
 		}
+		flush()
 	}
-	flush()
-	return out
 }
 
 func telegramIsLongURL(word string) bool {
-	lower := strings.ToLower(word)
-	return strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://")
+	return len(word) >= 7 && strings.EqualFold(word[:7], "http://") || len(word) >= 8 && strings.EqualFold(word[:8], "https://")
 }
 
-func telegramSplitWord(word string, maxColumns int) []string {
-	runes := []rune(word)
-	out := make([]string, 0, len(runes)/maxColumns+1)
-	for len(runes) > 0 {
-		width := 0
-		cut := 0
-		for cut < len(runes) {
-			w := telegramRuneColumns(runes[cut])
-			if cut > 0 && width+w > maxColumns {
-				break
-			}
-			width += w
-			cut++
+// 沿 UTF-8 字符边界取一段，至少消耗一个字符（即使单个全角字符已超宽）。
+func telegramWordPrefix(word string, maxColumns int) (string, int) {
+	width := 0
+	for i, r := range word {
+		w := telegramRuneColumns(r)
+		if i > 0 && width+w > maxColumns {
+			return word[:i], width
 		}
-		if cut == 0 {
-			cut = 1
-		}
-		out = append(out, string(runes[:cut]))
-		runes = runes[cut:]
+		width += w
 	}
-	return out
+	return word, width
 }
 
 func telegramDisplayWidth(value string) int {
@@ -884,14 +959,27 @@ func (a *App) telegramNotificationWorker(ctx context.Context) {
 	}
 }
 
+// julianday 会把同一毫秒内的不同时间舍入到一起，只用它排除无效值。
+// 队列统一写 UTC，去掉 Z 后，旧的整秒和变宽小数也可与定宽的当前时间比较。
+const telegramDueSQL = `julianday(next_attempt_at) IS NOT NULL AND RTRIM(next_attempt_at,'Z')<=RTRIM(?,'Z')
+  AND (lease_until IS NULL OR (julianday(lease_until) IS NOT NULL AND RTRIM(lease_until,'Z')<=RTRIM(?,'Z')))`
+
+var telegramPollSQL = `SELECT id FROM telegram_notification_outbox
+  WHERE ` + telegramReadyWhere + ` AND next_attempt_at<? AND ` + telegramDueSQL + ` ORDER BY next_attempt_at,created_at LIMIT 20`
+
 func (a *App) processDueTelegramNotifications(ctx context.Context) error {
 	if strings.TrimSpace(a.config().NotificationSecretKey) == "" {
 		return nil
 	}
-	_, _ = a.db.ExecContext(ctx, `DELETE FROM telegram_notification_outbox WHERE julianday(updated_at)<julianday(?) AND (delivered_at IS NOT NULL OR attempt_count>=?)`, a.now().UTC().Add(-30*24*time.Hour).Format(time.RFC3339Nano), telegramNotificationMaxAttempts)
-	nowText := queueTimestamp(a.now().UTC())
-	rows, err := a.db.QueryContext(ctx, `SELECT id FROM telegram_notification_outbox
-		WHERE delivered_at IS NULL AND attempt_count<? AND julianday(next_attempt_at)<=julianday(?) AND (lease_until IS NULL OR julianday(lease_until)<=julianday(?)) ORDER BY next_attempt_at,created_at LIMIT 20`, telegramNotificationMaxAttempts, nowText, nowText)
+	// UTC 时间先按下一整秒取索引上界，再核验同秒内的变宽时间和无效值。
+	// 直接用 julianday 包住列会让每次空轮询也遍历整张表和所有未来任务。
+	now := a.now().UTC()
+	cutoff := now.Add(-30 * 24 * time.Hour)
+	_, _ = a.db.ExecContext(ctx, `DELETE FROM telegram_notification_outbox
+  WHERE updated_at<? AND julianday(updated_at)<julianday(?) AND (delivered_at IS NOT NULL OR attempt_count>=?)`,
+		queueTimestamp(cutoff.Truncate(time.Second).Add(time.Second)), queueTimestamp(cutoff), telegramNotificationMaxAttempts)
+	nowText := queueTimestamp(now)
+	rows, err := a.db.QueryContext(ctx, telegramPollSQL, queueTimestamp(now.Truncate(time.Second).Add(time.Second)), nowText, nowText)
 	if err != nil {
 		return err
 	}
@@ -911,70 +999,67 @@ func (a *App) processDueTelegramNotifications(ctx context.Context) error {
 	if err := rows.Close(); err != nil {
 		return err
 	}
+	// 单条领取或投递前检查故障不能阻塞后续通知，处理完这一批再向 worker 报错。
+	var batchErr error
 	for _, id := range ids {
 		value, err := a.claimTelegramNotification(ctx, id)
 		if errors.Is(err, sql.ErrNoRows) {
 			continue
 		}
 		if err != nil {
-			return err
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			batchErr = errors.Join(batchErr, fmt.Errorf("claim Telegram notification %s: %w", id, err))
+			continue
 		}
 		var payload telegramNotificationPayload
 		if err := json.Unmarshal([]byte(value.payload), &payload); err != nil {
 			a.failTelegramNotification(ctx, value.id, value.userID, value.attempt, value.leaseToken, &telegramDeliveryError{message: "invalid Telegram notification payload", permanent: true})
 			continue
 		}
-		settings, err := a.telegramSettingsRecord(ctx, value.userID)
-		if errors.Is(err, sql.ErrNoRows) || (err == nil && !settings.Enabled) {
-			_, _ = a.db.ExecContext(ctx, `DELETE FROM telegram_notification_outbox WHERE id=? AND lease_token=?`, value.id, value.leaseToken)
+		settings, err := a.telegramDeliverySettings(ctx, value)
+		if errors.Is(err, sql.ErrNoRows) {
 			continue
 		}
 		if err != nil {
-			return err
-		}
-		// enqueue 时校验过权限，但那只是快照：管理员停用账号、收回邮件权限或
-		// 把邮箱换给别人后，已经排队的正文不能被继续外发。用户已删除或状态/
-		// 权限不合格时删掉排队项；数据库瞬时错误保留队列，等下一轮重试。
-		user, userErr := a.userByID(ctx, value.userID)
-		if errors.Is(userErr, errNotFound) {
-			_, _ = a.db.ExecContext(ctx, `DELETE FROM telegram_notification_outbox WHERE id=? AND lease_token=?`, value.id, value.leaseToken)
+			// 还没有对外发送。按 token 退还尝试并退避，让同批其他用户继续投递。
+			releaseErr := a.deferTelegramPreflight(ctx, value)
+			batchErr = errors.Join(batchErr, fmt.Errorf("check Telegram notification %s: %w", id, err), releaseErr)
+			if ctx.Err() != nil {
+				return batchErr
+			}
 			continue
 		}
-		if userErr != nil {
-			return userErr
+		// 已有进度的旧多段通知必须沿用原分段，重新翻译可能把剩余内容合并到第一段。
+		if value.deliveredParts == 0 {
+			payload = a.translateTelegramPayload(ctx, payload)
 		}
-		if user.Disabled ||
-			!userHasPermission(user, PermissionMailRules) ||
-			!userHasPermission(user, PermissionMailAccess) ||
-			!userHasPermission(user, PermissionMailRead) {
-			_, _ = a.db.ExecContext(ctx, `DELETE FROM telegram_notification_outbox WHERE id=? AND lease_token=?`, value.id, value.leaseToken)
-			continue
-		}
-		var mailboxOwned int
-		if err := a.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM mailboxes WHERE id=? AND user_id=?`, value.mailboxID, value.userID).Scan(&mailboxOwned); err != nil {
-			return err
-		}
-		if mailboxOwned == 0 {
-			_, _ = a.db.ExecContext(ctx, `DELETE FROM telegram_notification_outbox WHERE id=? AND lease_token=?`, value.id, value.leaseToken)
-			continue
-		}
-		// 外文邮件先翻成中文再发；翻不动就原样发。
-		payload = a.translateTelegramPayload(ctx, payload)
 		if err := a.deliverTelegramMessage(ctx, settings, payload, value.id, value.leaseToken, value.deliveredParts); err != nil {
-			a.failTelegramNotification(ctx, value.id, value.userID, value.attempt, value.leaseToken, err)
+			if errors.Is(err, errTelegramPartNotSent) {
+				// 前面的段已经保存进度。退还尚未发出的这一段，不能让停机或续租故障
+				// 耗尽最后一次机会。任务已删除或换过 token 时条件更新不会命中。
+				releaseErr := a.deferTelegramPreflight(ctx, value)
+				if errors.Is(err, sql.ErrNoRows) {
+					batchErr = errors.Join(batchErr, releaseErr)
+				} else {
+					batchErr = errors.Join(batchErr, fmt.Errorf("prepare Telegram notification %s: %w", id, err), releaseErr)
+				}
+				if ctx.Err() != nil {
+					return errors.Join(batchErr, ctx.Err())
+				}
+			} else if !errors.Is(err, sql.ErrNoRows) {
+				a.failTelegramNotification(ctx, value.id, value.userID, value.attempt, value.leaseToken, err)
+			}
 			continue
 		}
-		now := a.now().UTC()
-		res, err := a.db.ExecContext(ctx, `UPDATE telegram_notification_outbox SET last_error='',updated_at=?,delivered_at=?,lease_owner='',lease_token='',lease_until=NULL WHERE id=? AND delivered_at IS NULL AND lease_token=?`, queueTimestamp(now), queueTimestamp(now), value.id, value.leaseToken)
-		if err != nil || res == nil {
-			a.log.Warn("failed to mark Telegram notification delivered", "error", err, "outbox", value.id)
-			continue
-		}
-		if changed, err := res.RowsAffected(); err == nil && changed > 0 {
-			_, _ = a.db.ExecContext(ctx, `UPDATE telegram_notification_settings SET last_delivered_at=?,last_error='',updated_at=? WHERE user_id=?`, now.Format(time.RFC3339Nano), now.Format(time.RFC3339Nano), value.userID)
-		}
+		// 末段已原子记录投递状态。这里只更新同一绑定的展示信息。
+		stamp := a.now().UTC().Format(time.RFC3339Nano)
+		_, _ = a.db.ExecContext(ctx, `UPDATE telegram_notification_settings SET last_delivered_at=?,last_error='',updated_at=?
+            WHERE user_id=? AND enabled=1 AND bot_token_ciphertext=? AND chat_id=? AND webhook_secret=?`,
+			stamp, stamp, value.userID, settings.BotTokenCiphertext, settings.ChatID, settings.WebhookSecret)
 	}
-	return nil
+	return batchErr
 }
 
 type telegramNotificationOutboxItem struct {
@@ -982,23 +1067,60 @@ type telegramNotificationOutboxItem struct {
 	attempt, deliveredParts                               int
 }
 
+// 入队时的权限只是快照。撤权或停用时清理原任务，读取失败时保留信封。
+func (a *App) telegramDeliverySettings(ctx context.Context, item telegramNotificationOutboxItem) (telegramSettingsRecord, error) {
+	settings, err := a.telegramSettingsRecord(ctx, item.userID)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return telegramSettingsRecord{}, err
+	}
+	if settings.Enabled {
+		if err := a.checkTelegramDeliveryUser(ctx, item.id, item.userID, item.leaseToken); err != nil {
+			return telegramSettingsRecord{}, err
+		}
+		var owned int
+		if err := a.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM mailboxes m JOIN domains d ON d.id=m.domain_id
+        WHERE m.id=? AND m.user_id=? AND m.status='active' AND d.status='active'`, item.mailboxID, item.userID).Scan(&owned); err != nil {
+			return telegramSettingsRecord{}, err
+		}
+		if owned > 0 {
+			return settings, nil
+		}
+	}
+	if _, err := a.db.ExecContext(ctx, `DELETE FROM telegram_notification_outbox WHERE id=? AND delivered_at IS NULL AND lease_token=?`, item.id, item.leaseToken); err != nil {
+		return telegramSettingsRecord{}, err
+	}
+	return telegramSettingsRecord{}, sql.ErrNoRows
+}
+
+func (a *App) deferTelegramPreflight(parent context.Context, item telegramNotificationOutboxItem) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), 5*time.Second)
+	defer cancel()
+	now := a.now().UTC()
+	_, err := a.db.ExecContext(ctx, `UPDATE telegram_notification_outbox SET attempt_count=attempt_count-1,
+   next_attempt_at=?,updated_at=?,lease_owner='',lease_token='',lease_until=NULL
+   WHERE id=? AND lease_token=? AND delivered_at IS NULL AND attempt_count>0`,
+		queueTimestamp(now.Add(sendRetryDelay(1))), queueTimestamp(now), item.id, item.leaseToken)
+	return err
+}
+
 func (a *App) claimTelegramNotification(ctx context.Context, id string) (telegramNotificationOutboxItem, error) {
 	now := a.now().UTC()
 	nowText := queueTimestamp(now)
 	token := newID("lease")
-	res, err := a.db.ExecContext(ctx, `UPDATE telegram_notification_outbox SET attempt_count=attempt_count+1,updated_at=?,lease_owner=?,lease_token=?,lease_until=? WHERE id=? AND delivered_at IS NULL AND attempt_count<? AND julianday(next_attempt_at)<=julianday(?) AND (lease_until IS NULL OR julianday(lease_until)<=julianday(?))`, nowText, a.workerID, token, queueTimestamp(now.Add(outboxLeaseDuration)), id, telegramNotificationMaxAttempts, nowText, nowText)
-	if err != nil {
-		return telegramNotificationOutboxItem{}, err
-	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return telegramNotificationOutboxItem{}, sql.ErrNoRows
-	}
 	var item telegramNotificationOutboxItem
-	err = a.db.QueryRowContext(ctx, `SELECT id,user_id,mailbox_id,message_id,payload_json,attempt_count,delivered_parts,lease_token FROM telegram_notification_outbox WHERE id=? AND lease_token=?`, id, token).Scan(&item.id, &item.userID, &item.mailboxID, &item.messageID, &item.payload, &item.attempt, &item.deliveredParts, &item.leaseToken)
+	err := a.db.QueryRowContext(ctx, `UPDATE telegram_notification_outbox
+  SET attempt_count=attempt_count+1,updated_at=?,lease_owner=?,lease_token=?,lease_until=?
+  WHERE id=? AND delivered_at IS NULL AND attempt_count<? AND `+telegramDueSQL+`
+  RETURNING id,user_id,mailbox_id,message_id,payload_json,attempt_count,delivered_parts,lease_token`,
+		nowText, a.workerID, token, queueTimestamp(now.Add(outboxLeaseDuration)), id, telegramNotificationMaxAttempts, nowText, nowText).
+		Scan(&item.id, &item.userID, &item.mailboxID, &item.messageID, &item.payload, &item.attempt, &item.deliveredParts, &item.leaseToken)
 	return item, err
 }
 
-func (a *App) failTelegramNotification(ctx context.Context, id, userID string, attempt int, leaseToken string, sendErr error) {
+func (a *App) failTelegramNotification(parent context.Context, id, userID string, attempt int, leaseToken string, sendErr error) {
+	// 停机取消 worker 时，仍需保存服务端限流时间或永久失败，并释放本次租约。
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), 5*time.Second)
+	defer cancel()
 	now := a.now().UTC()
 	nextAttempt := attempt
 	delay := sendRetryDelay(attempt)
@@ -1018,13 +1140,29 @@ func (a *App) failTelegramNotification(ctx context.Context, id, userID string, a
 		return
 	}
 	if changed, err := res.RowsAffected(); err == nil && changed > 0 {
-		_, _ = a.db.ExecContext(ctx, `UPDATE telegram_notification_settings SET last_error=?,updated_at=? WHERE user_id=?`, message, now.Format(time.RFC3339Nano), userID)
+		// 保存新绑定会同时清除旧的未完成任务。两次写入之间若已换绑、
+		// 取消或重试，不能再把上一次失败显示在当前设置中。
+		if _, err := a.db.ExecContext(ctx, `UPDATE telegram_notification_settings SET last_error=?,updated_at=?
+ WHERE user_id=? AND enabled=1 AND EXISTS (SELECT 1 FROM telegram_notification_outbox o
+   WHERE o.id=? AND o.user_id=telegram_notification_settings.user_id AND o.delivered_at IS NULL
+   AND o.lease_token='' AND o.updated_at=? AND o.attempt_count=? AND o.last_error=?)`,
+			message, now.Format(time.RFC3339Nano), userID, id, queueTimestamp(now), nextAttempt, message); err != nil {
+			a.log.Warn("failed to update Telegram notification error", "outbox", id, "error", err)
+		}
 	}
 }
 
-func (a *App) recordTelegramSettingsError(ctx context.Context, userID string, err error) {
-	now := a.now().UTC().Format(time.RFC3339Nano)
-	_, _ = a.db.ExecContext(ctx, `UPDATE telegram_notification_settings SET last_error=?,updated_at=? WHERE user_id=?`, truncateWebhookError(err.Error()), now, userID)
+// Telegram controls retry_after. Cap it before storing a timestamp so malformed or
+// unexpectedly large values cannot overflow time.Duration and turn into a hot loop.
+func telegramRetryAfterDelay(seconds int) time.Duration {
+	const maxSeconds = 24 * 60 * 60
+	if seconds <= 0 {
+		return 30 * time.Second
+	}
+	if seconds > maxSeconds {
+		seconds = maxSeconds
+	}
+	return time.Duration(seconds) * time.Second
 }
 
 func (a *App) lookupTelegramBot(ctx context.Context, token string) (string, error) {
@@ -1034,6 +1172,69 @@ func (a *App) lookupTelegramBot(ctx context.Context, token string) (string, erro
 	}
 	return strings.TrimSpace(response.resultUsername()), nil
 }
+
+// 翻译之前和每次外发之前都核对当前权限。撤权后仅清理自己持有的未完成任务。
+func (a *App) checkTelegramDeliveryUser(ctx context.Context, id, userID, token string) error {
+	user, err := a.userByID(ctx, userID)
+	if err != nil && !errors.Is(err, errNotFound) {
+		return err
+	}
+	if err == nil && !user.Disabled && userHasPermission(user, PermissionMailRules) && userHasPermission(user, PermissionMailAccess) && userHasPermission(user, PermissionMailRead) {
+		return nil
+	}
+	if _, err := a.db.ExecContext(ctx, `DELETE FROM telegram_notification_outbox WHERE id=? AND user_id=? AND delivered_at IS NULL AND lease_token=? AND lease_until>?`, id, userID, token, queueTimestamp(a.now())); err != nil {
+		return err
+	}
+	return sql.ErrNoRows
+}
+
+// 翻译、分段间隔或按钮降级期间，任务可能已被清理或被另一进程接管。
+// 每次请求前按当前段续租，不能让过期的旧 worker 用缓存的设置继续外发。
+func (a *App) renewTelegramPartLease(ctx context.Context, id, userID, token string, part int) error {
+	if err := a.checkTelegramDeliveryUser(ctx, id, userID, token); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		a.log.Warn("failed to verify Telegram delivery permissions", "outbox", id, "error", err)
+		return errors.New("failed to verify Telegram delivery permissions")
+	}
+	now := a.now().UTC()
+	var claimed string
+	return a.db.QueryRowContext(ctx, `UPDATE telegram_notification_outbox SET lease_until=?
+  WHERE id=? AND user_id=? AND delivered_at IS NULL AND lease_token=? AND lease_until>? AND delivered_parts=?
+  AND EXISTS (SELECT 1 FROM mailboxes m JOIN domains d ON d.id=m.domain_id JOIN users u ON u.id=m.user_id
+    WHERE m.id=telegram_notification_outbox.mailbox_id AND m.user_id=telegram_notification_outbox.user_id
+      AND m.status='active' AND d.status='active' AND u.disabled=0) RETURNING id`,
+		queueTimestamp(now.Add(outboxLeaseDuration)), id, userID, token, queueTimestamp(now), part).Scan(&claimed)
+}
+
+// Telegram 已接受的段必须在退出前记录。只要 token 未变，允许保存请求途中到期的租约。
+func (a *App) saveTelegramPart(parent context.Context, id, token string, part, total int, chatID string, messageID int64) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), 5*time.Second)
+	defer cancel()
+	now := a.now().UTC()
+	first := part == 0 && messageID != 0
+	// 末次尝试没有下一轮自动领取的机会，进度、回复目标和终态必须一起提交。
+	next := part + 1
+	if part >= total {
+		next = part
+	} // 兼容旧版已保存完全部段、尚未更新 delivered_at 的任务。
+	state := "lease_until=?"
+	stamp := queueTimestamp(now.Add(outboxLeaseDuration))
+	if next >= total {
+		state = "delivered_at=?,last_error='',lease_owner='',lease_token='',lease_until=NULL"
+		stamp = queueTimestamp(now)
+	}
+	var saved string
+	return a.db.QueryRowContext(ctx, `UPDATE telegram_notification_outbox SET delivered_parts=?,updated_at=?,
+  telegram_message_id=CASE WHEN ? THEN ? ELSE telegram_message_id END,
+  chat_id=CASE WHEN ? THEN ? ELSE chat_id END,`+state+`
+  WHERE id=? AND delivered_at IS NULL AND lease_token=? AND delivered_parts=? RETURNING id`,
+		next, queueTimestamp(now), first, messageID, first, chatID, stamp, id, token, part).Scan(&saved)
+}
+
+// 仅标记尚未发起请求的中断。请求发出后即使上下文取消也可能已经送达。
+var errTelegramPartNotSent = errors.New("Telegram part not sent")
 
 // deliverTelegramMessage 发送拆段后的推送。alreadySent 是上次尝试已经发出去的
 // 段数：重试时跳过它们，否则第 2 段失败会让用户把第 1 段再收一遍。
@@ -1049,8 +1250,8 @@ func (a *App) deliverTelegramMessage(ctx context.Context, settings telegramSetti
 	if alreadySent < 0 {
 		alreadySent = 0
 	}
-	if alreadySent > len(parts) {
-		alreadySent = len(parts)
+	if outboxID != "" && alreadySent >= len(parts) {
+		return a.saveTelegramPart(ctx, outboxID, leaseToken, alreadySent, len(parts), "", 0)
 	}
 	for i, part := range parts {
 		if i < alreadySent {
@@ -1070,7 +1271,18 @@ func (a *App) deliverTelegramMessage(ctx context.Context, settings telegramSetti
 				body["reply_markup"] = markup
 			}
 		}
-		response, sendErr := a.callTelegramAPI(ctx, token, "sendMessage", body)
+		sendPart := func() (telegramAPIResponse, error) {
+			if outboxID != "" {
+				if err := a.renewTelegramPartLease(ctx, outboxID, settings.UserID, leaseToken, i); err != nil {
+					return telegramAPIResponse{}, fmt.Errorf("%w: %w", errTelegramPartNotSent, err)
+				}
+				if err := ctx.Err(); err != nil {
+					return telegramAPIResponse{}, fmt.Errorf("%w: %w", errTelegramPartNotSent, err)
+				}
+			}
+			return a.callTelegramAPI(ctx, token, "sendMessage", body)
+		}
+		response, sendErr := sendPart()
 		if sendErr != nil && i == 0 && payload.Code != "" && telegramCopyButtonUnsupported(sendErr) {
 			// Bot API 7.11 之前 / 某些第三方镜像不认 copy_text 按钮，
 			// 退化成纯文字按钮，别让整条推送因为按钮格式被丢掉。
@@ -1079,30 +1291,21 @@ func (a *App) deliverTelegramMessage(ctx context.Context, settings telegramSetti
 			} else {
 				delete(body, "reply_markup")
 			}
-			response, sendErr = a.callTelegramAPI(ctx, token, "sendMessage", body)
+			response, sendErr = sendPart()
 		}
 		if sendErr != nil {
 			return sendErr
 		}
-		// 记下这条推送在 Telegram 里的 message_id，回复推送时靠它找回原邮件。
-		if messageID := response.resultMessageID(); i == 0 && outboxID != "" && messageID != 0 {
-			if _, err := a.db.ExecContext(ctx, `UPDATE telegram_notification_outbox SET telegram_message_id=?,chat_id=?,updated_at=? WHERE id=?`,
-				messageID, settings.ChatID, queueTimestamp(a.now().UTC()), outboxID); err != nil {
-				a.log.Warn("failed to persist Telegram message id", "error", err, "outbox", outboxID)
-			}
-		}
-		// 每发完一段就落库，续租约的同时把进度记下来。
+		// 回复目标与进度一同提交，旧 token 不能覆盖新 worker 的 message_id。
 		if outboxID != "" {
-			now := a.now().UTC()
-			if _, err := a.db.ExecContext(ctx, `UPDATE telegram_notification_outbox SET delivered_parts=?,updated_at=?,lease_until=? WHERE id=? AND delivered_at IS NULL AND lease_token=?`,
-				i+1, queueTimestamp(now), queueTimestamp(now.Add(outboxLeaseDuration)), outboxID, leaseToken); err != nil {
-				a.log.Warn("failed to persist Telegram delivery progress", "error", err, "outbox", outboxID)
+			if err := a.saveTelegramPart(ctx, outboxID, leaseToken, i, len(parts), settings.ChatID, response.resultMessageID()); err != nil {
+				return err
 			}
 		}
 		if i < len(parts)-1 {
 			select {
 			case <-ctx.Done():
-				return ctx.Err()
+				return fmt.Errorf("%w: %w", errTelegramPartNotSent, ctx.Err())
 			case <-time.After(400 * time.Millisecond):
 			}
 		}
@@ -1165,7 +1368,10 @@ var telegramAPIClient = func() *http.Client {
 	transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
 		return dialer.DialContext(ctx, "tcp4", addr)
 	}
-	return &http.Client{Timeout: 10 * time.Second, Transport: transport}
+	// 307/308 会把正文和 setWebhook 密钥原样重发，其他跳转也可能通过 Referer 带出 token。
+	return &http.Client{Timeout: 10 * time.Second, Transport: transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
 }()
 
 func (a *App) callTelegramAPI(ctx context.Context, token, method string, payload any) (telegramAPIResponse, error) {
@@ -1191,29 +1397,35 @@ func (a *App) callTelegramAPI(ctx context.Context, token, method string, payload
 		return telegramAPIResponse{}, &telegramDeliveryError{message: "Telegram request failed"}
 	}
 	defer resp.Body.Close()
+	// 限流网关可能只返回空正文或 HTML。先保留响应头的等待时间，
+	// 再与 Bot API 的 retry_after 取较长值，避免提前重试。
+	var retryAfter time.Duration
+	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable {
+		now := a.now().UTC()
+		if retryAt := httpRetryAt(resp.Header.Get("Retry-After"), now); retryAt.After(now) {
+			retryAfter = retryAt.Sub(now)
+		}
+	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 	if err != nil {
-		return telegramAPIResponse{}, &telegramDeliveryError{message: "failed to read Telegram response"}
+		return telegramAPIResponse{}, &telegramDeliveryError{message: "failed to read Telegram response", retryAfter: retryAfter}
 	}
 	var result telegramAPIResponse
 	if err := json.Unmarshal(raw, &result); err != nil {
-		return telegramAPIResponse{}, &telegramDeliveryError{message: fmt.Sprintf("Telegram returned HTTP %d with an invalid response", resp.StatusCode)}
+		return telegramAPIResponse{}, &telegramDeliveryError{message: fmt.Sprintf("Telegram returned HTTP %d with an invalid response", resp.StatusCode), retryAfter: retryAfter}
 	}
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 && result.OK {
 		return result, nil
 	}
 	message := "Telegram rejected the request"
-	if description := strings.TrimSpace(result.Description); description != "" {
+	// 代理返回的错误可能引用包含凭据的请求路径。先脱敏再截断，避免保存部分 token。
+	if description := strings.TrimSpace(result.Description); description != "" && !strings.Contains(description, token) {
 		message += ": " + truncateWebhookError(description)
 	}
-	deliveryErr := &telegramDeliveryError{message: message}
-	if resp.StatusCode == http.StatusTooManyRequests || result.Parameters.RetryAfter > 0 {
-		seconds := result.Parameters.RetryAfter
-		if seconds <= 0 {
-			seconds = 30
-		}
-		deliveryErr.retryAfter = time.Duration(seconds) * time.Second
+	if result.Parameters.RetryAfter > 0 || (resp.StatusCode == http.StatusTooManyRequests && retryAfter == 0) {
+		retryAfter = max(retryAfter, telegramRetryAfterDelay(result.Parameters.RetryAfter))
 	}
+	deliveryErr := &telegramDeliveryError{message: message, retryAfter: retryAfter}
 	if resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusNotFound {
 		deliveryErr.permanent = true
 	}

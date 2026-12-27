@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"html"
+	"io"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -151,14 +152,33 @@ func unresolvedCIDReferences(bodyHTML string, contentIDs map[string]struct{}) bo
 // 路径先过附件根目录校验：数据库里的路径写脏时不能拿来做任意文件读取。
 func (a *App) attachmentFileMatchesBytes(storagePath string, want []byte) (bool, error) {
 	root := filepath.Join(a.config().DataDir, "attachments")
-	if ok, err := pathIsUnderRoot(root, storagePath); err != nil || !ok {
+	rel, ok, err := pathRelUnderRoot(root, storagePath)
+	if err != nil || !ok {
 		return false, errors.New("attachment path outside attachments root")
 	}
-	have, err := os.ReadFile(storagePath)
+	// Enforce containment again during open, since a symlink can change after
+	// the initial path check.
+	f, err := os.OpenInRoot(root, rel)
 	if err != nil {
 		return false, err
 	}
-	return bytes.Equal(have, want), nil
+	defer f.Close()
+	// 数据库中的大小可能过期。分块比对，最多读到预期长度后一字节，
+	// 同名图片内容不同时可以提前结束，也无需再分配一整份附件。
+	buf := make([]byte, min(len(want)+1, 32<<10))
+	for {
+		n, err := f.Read(buf[:min(len(buf), len(want)+1)])
+		if err != nil && err != io.EOF {
+			return false, err
+		}
+		if n > len(want) || !bytes.Equal(buf[:n], want[:n]) {
+			return false, nil
+		}
+		want = want[n:]
+		if err == io.EOF {
+			return len(want) == 0, nil
+		}
+	}
 }
 
 // migrateInlineImageContentIDs 修复旧版本留下的两类内嵌图数据：
@@ -219,7 +239,9 @@ func (a *App) migrateInlineImageContentIDs(ctx context.Context) error {
 			}
 			continue
 		}
-		raw, err := os.ReadFile(item.rawPath)
+		// Re-open relative to the configured root so a symlink swapped in after
+		// pathIsUnderMaildirRoot cannot redirect this migration outside Maildir.
+		raw, err := a.readDataURIMigrationRaw(item.rawPath)
 		if err != nil {
 			// 只有 Maildir 根目录本身不可用才可能是挂载还没就绪；根目录在、
 			// 单个 raw 文件不见了属于永久缺失（清理、部分恢复），重试也不会

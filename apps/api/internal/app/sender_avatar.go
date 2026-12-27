@@ -13,6 +13,8 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -333,12 +335,100 @@ func senderLogoByName(m *senderLogoMap, name string) string {
 	return ""
 }
 
+// 独立的 image/svg+xml 需要 SVG 命名空间。部分图标只声明了固定像素尺寸，
+// 补齐等效的 viewBox，让它们在不同头像尺寸下按原比例缩放。
+func prepareSenderLogoRoot(root *xml.StartElement) {
+	if root.Name.Space == "" {
+		root.Attr = append(root.Attr, xml.Attr{Name: xml.Name{Local: "xmlns"}, Value: "http://www.w3.org/2000/svg"})
+	}
+	var width, height string
+	var hasViewBox, currentColor bool
+	var style *xml.Attr
+	for i := range root.Attr {
+		attr := &root.Attr[i]
+		switch attr.Name.Local {
+		case "viewBox":
+			hasViewBox = true
+		case "style":
+			style = attr
+		case "fill", "stroke":
+			currentColor = currentColor || strings.EqualFold(attr.Value, "currentColor")
+		case "width":
+			width = senderLogoPixels(attr.Value)
+		case "height":
+			height = senderLogoPixels(attr.Value)
+		}
+	}
+	// 独立 img 不继承页面文字颜色。允许 currentColor 随页面主题变化，
+	// 保留路径自己的彩色填充（如 AWS 的橙色箭头）。
+	if currentColor {
+		const scheme = "color-scheme:light dark;"
+		if style == nil {
+			root.Attr = append(root.Attr, xml.Attr{Name: xml.Name{Local: "style"}, Value: scheme})
+		} else if !strings.Contains(strings.ToLower(style.Value), "color-scheme") {
+			style.Value = scheme + style.Value
+		}
+	}
+	if !hasViewBox && width != "" && height != "" {
+		root.Attr = append(root.Attr, xml.Attr{Name: xml.Name{Local: "viewBox"}, Value: "0 0 " + width + " " + height})
+	}
+}
+
+func senderLogoPixels(length string) string {
+	value := strings.TrimSuffix(strings.TrimSpace(length), "px")
+	if len(value) == 0 || len(value) > 32 || strings.Trim(value, "0123456789.") != "" {
+		return ""
+	}
+	if pixels, err := strconv.ParseFloat(value, 64); err != nil || pixels <= 0 {
+		return ""
+	}
+	return value
+}
+
+// 只识别常见的单色徽标。多色、渐变和自定义样式使用原稿，避免反转品牌色。
+type senderLogoPalette struct {
+	dark, light, custom bool
+	inheritedFill       bool
+}
+
+func (p *senderLogoPalette) observe(attr xml.Attr) {
+	if p.custom {
+		return
+	}
+	value := attr.Value
+	switch attr.Name.Local {
+	case "fill", "stroke", "color", "stop-color":
+	case "style":
+		// 图标包里也有只写一条内联 fill 的路径（如 GitHub）。
+		var ok bool
+		value, ok = strings.CutPrefix(strings.TrimSuffix(strings.TrimSpace(value), ";"), "fill:")
+		if !ok {
+			p.custom = true
+			return
+		}
+	default:
+		return
+	}
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "none", "transparent":
+	case "#000", "#000000", "black", "#24292e", "#231f20", "#333", "#333333":
+		p.dark = true
+	case "#fff", "#ffffff", "white", "#fefefe":
+		p.light = true
+	default:
+		p.custom = true
+	}
+}
+
 func sanitizeSenderLogoSVG(data []byte) ([]byte, error) {
 	decoder := xml.NewDecoder(bytes.NewReader(data))
 	decoder.Strict = false
 	var out bytes.Buffer
 	encoder := xml.NewEncoder(&out)
 	skipDepth := 0
+	seenRoot := false
+	var palette senderLogoPalette
+	var rootEnd int
 	hasDrawable := false
 	for {
 		token, err := decoder.Token()
@@ -354,14 +444,19 @@ func sanitizeSenderLogoSVG(data []byte) ([]byte, error) {
 				skipDepth++
 				continue
 			}
-			if !allowedSVGElements[strings.ToLower(t.Name.Local)] {
+			tag := strings.ToLower(t.Name.Local)
+			if !allowedSVGElements[tag] {
 				skipDepth = 1
 				continue
 			}
-			if drawableSVGElements[strings.ToLower(t.Name.Local)] {
+			drawable := drawableSVGElements[tag]
+			if drawable {
 				hasDrawable = true
 			}
 			clean := xml.StartElement{Name: t.Name}
+			root := !seenRoot && clean.Name.Local == "svg"
+			seenRoot = true
+			hasFill := false
 			for _, attr := range t.Attr {
 				// Go 的 xml.Encoder 会按 Name.Space 自动补命名空间声明；原文件里的
 				// xmlns 再保留一份就会拼出重复属性，浏览器判定 XML 非法后整张图标
@@ -373,9 +468,27 @@ func sanitizeSenderLogoSVG(data []byte) ([]byte, error) {
 					continue
 				}
 				clean.Attr = append(clean.Attr, attr)
+				hasFill = hasFill || attr.Name.Local == "fill" || attr.Name.Local == "style"
+				if root && attr.Name.Local == "style" {
+					palette.custom = true
+				}
+				palette.observe(attr)
+			}
+			if drawable && !hasFill && !palette.inheritedFill {
+				palette.dark = true // SVG 默认填充为黑色，不能误当成全白徽标。
+			}
+			if root {
+				palette.inheritedFill = hasFill
+				prepareSenderLogoRoot(&clean)
 			}
 			if err := encoder.EncodeToken(clean); err != nil {
 				return nil, err
+			}
+			if root && !palette.custom {
+				if err := encoder.Flush(); err != nil {
+					return nil, err
+				}
+				rootEnd = out.Len() - 1
 			}
 		case xml.EndElement:
 			if skipDepth > 0 {
@@ -403,6 +516,15 @@ func sanitizeSenderLogoSVG(data []byte) ([]byte, error) {
 	}
 	if !hasDrawable {
 		return nil, errors.New("svg has no drawable content")
+	}
+	// 只追加固定的可信属性。由嵌入页面的 color-scheme 选择衬底，浅色和
+	// 暗色共用同一份缓存。未指定 fill 时 SVG 默认为黑色。
+	if rootEnd > 0 && !palette.custom && !(palette.dark && palette.light) {
+		style := ` style="color-scheme:light dark;background-color:light-dark(transparent,#e2e8f0)"`
+		if palette.light {
+			style = ` style="color-scheme:light dark;background-color:light-dark(#334155,transparent)"`
+		}
+		return slices.Insert(out.Bytes(), rootEnd, []byte(style)...), nil
 	}
 	return out.Bytes(), nil
 }

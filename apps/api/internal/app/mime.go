@@ -15,6 +15,7 @@ import (
 	"net/textproto"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const smtpSessionTimeout = 45 * time.Second
@@ -57,8 +58,34 @@ type MIMEMessage struct {
 	Attachments []AttachmentInput
 }
 
+var mimeHeaderBreaks = strings.NewReplacer("\r", " ", "\n", " ")
+
 func BuildMIME(m MIMEMessage) ([]byte, error) {
+	return buildMIME(m, nil)
+}
+
+// 仅在重建草稿和已发送原文时传入密送地址，直接写入同一个缓冲区。
+// SMTP 和收件人副本始终走 BuildMIME，不能从 m.BCC 写出密送头。
+func buildPrivateMIME(m MIMEMessage) ([]byte, error) {
+	return buildMIME(m, dedupeEmails(m.BCC))
+}
+
+func buildMIME(m MIMEMessage, privateBCC []string) ([]byte, error) {
 	var buf bytes.Buffer
+	// 大附件逐行编码时，Buffer 翻倍扩容会反复复制已写入的内容。只按实际负载预留，
+	// 封顶仅限制预分配，不影响原文重建，也不代替附件解码和发送大小校验。
+	payload := base64WrappedLength(int64(len(m.Text))) + base64WrappedLength(int64(len(m.HTML)))
+	for i := range m.Attachments {
+		att := &m.Attachments[i]
+		size := len(att.decodedContent)
+		if !att.contentDecoded {
+			size = base64.StdEncoding.DecodedLen(len(strings.TrimSpace(att.ContentBase64)))
+		}
+		payload += base64WrappedLength(int64(size))
+	}
+	if payload >= 32<<10 {
+		buf.Grow(int(min(payload+8192+int64(len(m.Attachments))*512, postfixMessageSizeLimit)))
+	}
 	writeHeader := func(k, v string) {
 		if strings.TrimSpace(v) == "" {
 			return
@@ -66,9 +93,10 @@ func BuildMIME(m MIMEMessage) ([]byte, error) {
 		// Defence in depth: recipients are validated upstream by dedupeEmails, but a
 		// header value that still carries CR or LF would split into extra headers.
 		// Folding whitespace is not produced here, so any such byte is an injection.
-		v = strings.NewReplacer("\r", " ", "\n", " ").Replace(v)
+		v = mimeHeaderBreaks.Replace(v)
 		writeFoldedMIMEHeader(&buf, k, v)
 	}
+	writeHeader("Bcc", strings.Join(privateBCC, ", "))
 	writeHeader("From", formatAddressHeader(m.FromName, m.From))
 	writeHeader("Reply-To", m.ReplyTo)
 	writeHeader("To", strings.Join(m.To, ", "))
@@ -77,7 +105,7 @@ func BuildMIME(m MIMEMessage) ([]byte, error) {
 		// 只有密送时也必须有一个收件人头，否则不少中继/过滤器会直接判无效或加分。
 		writeHeader("To", "undisclosed-recipients:;")
 	}
-	writeHeader("Subject", mime.QEncoding.Encode("utf-8", m.Subject))
+	writeHeader("Subject", encodeMIMESubject(m.Subject))
 	writeHeader("Message-ID", m.MessageID)
 	writeHeader("In-Reply-To", m.InReplyTo)
 	writeHeader("References", m.References)
@@ -92,15 +120,18 @@ func BuildMIME(m MIMEMessage) ([]byte, error) {
 	// 认得出 cid: 引用。重建 raw（保存草稿、刷新 Sent 副本、原件缺失重建）
 	// 以前把这些部件当普通附件平铺在 multipart/mixed 里，IMAP 客户端打开
 	// 草稿/已发送副本时内嵌图全是碎图。
-	inlineParts := 0
+	// 同一封信的各部件顺序写入，复用编码缓冲区。每个附件的头只规范化一次。
+	var block base64LineWriter
+	parts := make([]mimeAttachmentPart, len(m.Attachments))
+	hasInline := false
 	for i := range m.Attachments {
-		if contentIDHeaderValue(m.Attachments[i].ContentID) != "" {
-			inlineParts++
-		}
+		att := &m.Attachments[i]
+		parts[i] = mimeAttachmentPart{input: att, contentType: safeOutboundAttachmentContentType(att.ContentType), cid: contentIDHeaderValue(att.ContentID)}
+		hasInline = hasInline || parts[i].inline()
 	}
 	var related *multipart.Writer
 	altParent := mixed
-	if inlineParts > 0 {
+	if hasInline {
 		relBoundary := multipart.NewWriter(io.Discard).Boundary()
 		relPart, err := mixed.CreatePart(textprotoMIMEHeader(map[string]string{
 			"Content-Type": `multipart/related; type="multipart/alternative"; boundary="` + relBoundary + `"`,
@@ -130,7 +161,7 @@ func BuildMIME(m MIMEMessage) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := writeBase64(textPart, strings.NewReader(m.Text)); err != nil {
+	if err := block.write(textPart, strings.NewReader(m.Text)); err != nil {
 		return nil, err
 	}
 	htmlHeader := textprotoMIMEHeader(map[string]string{"Content-Type": `text/html; charset="utf-8"`, "Content-Transfer-Encoding": "base64"})
@@ -138,40 +169,64 @@ func BuildMIME(m MIMEMessage) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := writeBase64(htmlPart, strings.NewReader(m.HTML)); err != nil {
+	if err := block.write(htmlPart, strings.NewReader(m.HTML)); err != nil {
 		return nil, err
 	}
 	if err := alt.Close(); err != nil {
 		return nil, err
 	}
 	if related != nil {
-		for i := range m.Attachments {
-			att := &m.Attachments[i]
-			if contentIDHeaderValue(att.ContentID) == "" {
-				continue
-			}
-			if err := writeMIMEAttachmentPart(related, att, true); err != nil {
-				return nil, err
+		for _, part := range parts {
+			if part.inline() {
+				if err := part.write(related, &block); err != nil {
+					return nil, err
+				}
 			}
 		}
 		if err := related.Close(); err != nil {
 			return nil, err
 		}
 	}
-
-	for i := range m.Attachments {
-		att := &m.Attachments[i]
-		if contentIDHeaderValue(att.ContentID) != "" {
-			continue
-		}
-		if err := writeMIMEAttachmentPart(mixed, att, false); err != nil {
-			return nil, err
+	for _, part := range parts {
+		if !part.inline() {
+			if err := part.write(mixed, &block); err != nil {
+				return nil, err
+			}
 		}
 	}
 	if err := mixed.Close(); err != nil {
 		return nil, err
 	}
 	return buf.Bytes(), nil
+}
+
+// WordEncoder 原样返回可打印 ASCII。连续长串没有可折行的空格，
+// 直接折行又会改变主题。用相邻编码词保留原文，包括折行处的空白。
+func encodeMIMESubject(subject string) string {
+	encoded := mime.QEncoding.Encode("utf-8", subject)
+	if encoded != subject || strings.TrimSpace(subject) == "" {
+		return encoded
+	}
+	// 解折时解析器会把折行处的连续空格和制表符合并为一个空格。
+	// 字面量编码词也需保护，否则收件方会把主题里的示例再次解码。
+	lineLen := len("Subject: ") + len(subject)
+	fragileSpace := lineLen > 78 && (strings.Contains(subject, "  ") || strings.ContainsRune(subject, '\t'))
+	if lineLen <= 998 && !fragileSpace && !strings.Contains(subject, "=?") && strings.TrimSpace(subject) == subject {
+		return encoded
+	}
+	// 只剩 ASCII，每 45 字节对应 60 个 Base64 字符，加上包装仍在 75 字符以内。
+	var out strings.Builder
+	for len(subject) > 0 {
+		n := min(45, len(subject))
+		if out.Len() > 0 {
+			out.WriteByte(' ')
+		}
+		out.WriteString("=?utf-8?B?")
+		out.WriteString(base64.StdEncoding.EncodeToString([]byte(subject[:n])))
+		out.WriteString("?=")
+		subject = subject[n:]
+	}
+	return out.String()
 }
 
 // writeFoldedMIMEHeader wraps long header values at existing whitespace. To/Cc
@@ -253,39 +308,50 @@ func safeOutboundAttachmentContentType(raw string) string {
 	return mediaType
 }
 
-// writeMIMEAttachmentPart 写一个附件部件。inline 为真时带 Content-ID 与
-// inline 处置，供正文 cid: 引用；否则是普通附件。
-func writeMIMEAttachmentPart(w *multipart.Writer, att *AttachmentInput, inline bool) error {
+type mimeAttachmentPart struct {
+	input            *AttachmentInput
+	contentType, cid string
+}
+
+// 有 Content-ID 的纯文本和 HTML 附件仍须保留 attachment，避免被解析为正文。
+func (p mimeAttachmentPart) inline() bool {
+	return p.cid != "" && p.contentType != "text/plain" && p.contentType != "text/html"
+}
+
+func (p mimeAttachmentPart) write(w *multipart.Writer, block *base64LineWriter) error {
+	att := p.input
 	data, err := att.contentBytes()
 	if err != nil {
 		return err
 	}
-	contentType := safeOutboundAttachmentContentType(att.ContentType)
+	contentType := p.contentType
 	filename := strings.TrimSpace(att.Filename)
 	if filename == "" {
 		filename = "attachment"
 	}
 	disposition := "attachment"
 	headers := map[string]string{
-		"Content-Type":              contentType + "; " + mimeFilenameParameter("name", filename),
+		"Content-Type":              contentType + ";" + mimeFilenameParameter("name", filename),
 		"Content-Transfer-Encoding": "base64",
 	}
-	if inline {
+	if p.inline() {
 		disposition = "inline"
-		headers["Content-ID"] = "<" + contentIDHeaderValue(att.ContentID) + ">"
 	}
-	headers["Content-Disposition"] = disposition + "; " + mimeFilenameParameter("filename", filename)
+	if cid := p.cid; cid != "" {
+		headers["Content-ID"] = "<" + cid + ">"
+	}
+	headers["Content-Disposition"] = disposition + ";" + mimeFilenameParameter("filename", filename)
 	part, err := w.CreatePart(textprotoMIMEHeader(headers))
 	if err != nil {
 		return err
 	}
-	return writeBase64(part, bytes.NewReader(data))
+	return block.write(part, bytes.NewReader(data))
 }
 
-// mimeFilenameParameter emits an RFC 2231 extended parameter with an ASCII
-// quoted-string fallback. RFC 2047 encoded-words are not valid inside MIME
-// parameters, so strict clients would show =?utf-8?q?...?= literally.
+// mimeFilenameParameter folds at parameter boundaries and uses RFC 2231
+// continuations for long values. Each encoded segment ends at a rune boundary.
 func mimeFilenameParameter(name, filename string) string {
+	const lineLimit = 78
 	var fallback strings.Builder
 	for _, r := range filename {
 		switch {
@@ -301,7 +367,40 @@ func mimeFilenameParameter(name, filename string) string {
 	if ascii == "" {
 		ascii = "attachment"
 	}
-	return name + `="` + ascii + `"; ` + name + `*=UTF-8''` + rfc5987Escape(filename)
+	// Allow for indentation, parameter name, equals sign, quotes and semicolon.
+	ascii = truncateAttachmentFilename(ascii, lineLimit-len(name)-5)
+	var out strings.Builder
+	fmt.Fprintf(&out, "\r\n %s=\"%s\";", name, ascii)
+	encoded := rfc5987Escape(filename)
+	prefix := "\r\n " + name + "*=UTF-8''"
+	if len(prefix)-2+len(encoded) <= lineLimit {
+		out.WriteString(prefix)
+		out.WriteString(encoded)
+		return out.String()
+	}
+	for segment := 0; len(filename) > 0; segment++ {
+		prefix := fmt.Sprintf(" %s*%d*=", name, segment)
+		if segment == 0 {
+			prefix += "UTF-8''"
+		}
+		out.WriteString("\r\n")
+		out.WriteString(prefix)
+		room := lineLimit - len(prefix) - 1 // Reserve space for the semicolon.
+		for len(filename) > 0 {
+			_, n := utf8.DecodeRuneInString(filename)
+			encodedRune := rfc5987Escape(filename[:n])
+			if len(encodedRune) > room {
+				break
+			}
+			out.WriteString(encodedRune)
+			room -= len(encodedRune)
+			filename = filename[n:]
+		}
+		if len(filename) > 0 {
+			out.WriteByte(';')
+		}
+	}
+	return out.String()
 }
 
 // contentIDHeaderValue 把 Content-ID 规范成可安全写进头部的形式：数据库里
@@ -326,18 +425,10 @@ func privateMIMECopy(raw []byte, bcc []string) []byte {
 	if len(bcc) == 0 {
 		return raw
 	}
-	header := "Bcc: " + strings.Join(bcc, ", ") + "\r\n"
-	result := make([]byte, 0, len(header)+len(raw))
-	result = append(result, header...)
-	return append(result, raw...)
-}
-
-func buildPrivateMIME(m MIMEMessage) ([]byte, error) {
-	raw, err := BuildMIME(m)
-	if err != nil {
-		return nil, err
-	}
-	return privateMIMECopy(raw, m.BCC), nil
+	var result bytes.Buffer
+	writeFoldedMIMEHeader(&result, "Bcc", strings.Join(bcc, ", "))
+	result.Write(raw)
+	return result.Bytes()
 }
 
 func formatAddressHeader(name, address string) string {
@@ -357,55 +448,60 @@ func textprotoMIMEHeader(values map[string]string) textproto.MIMEHeader {
 	return h
 }
 
-func writeBase64(w io.Writer, r io.Reader) error {
-	lineWriter := &base64LineWriter{w: w}
-	encoder := base64.NewEncoder(base64.StdEncoding, lineWriter)
-	if _, err := io.Copy(encoder, r); err != nil {
-		return err
-	}
-	if err := encoder.Close(); err != nil {
-		return err
-	}
-	return lineWriter.close()
-}
+// 每 57 字节正好编码为 76 列。用固定大小的块读取，避免 strings.Reader.WriteTo
+// 把整段正文转成 []byte，并把多行及其 CRLF 合并为一次 multipart 写入。
+const mimeLinesPerBlock = 8
 
 type base64LineWriter struct {
-	w       io.Writer
-	lineLen int
-	wrote   bool
+	raw     [57 * mimeLinesPerBlock]byte
+	wrapped [78 * mimeLinesPerBlock]byte
 }
 
-func (w *base64LineWriter) Write(p []byte) (int, error) {
-	written := 0
-	for len(p) > 0 {
-		if w.lineLen == 76 {
-			if _, err := io.WriteString(w.w, "\r\n"); err != nil {
-				return written, err
+func writeBase64(w io.Writer, r io.Reader) error {
+	var block base64LineWriter
+	return block.write(w, r)
+}
+
+func (block *base64LineWriter) write(w io.Writer, r io.Reader) error {
+	empty := true
+	for {
+		n := 0
+		for n < len(block.raw) {
+			read, err := r.Read(block.raw[n:])
+			n += read
+			if err == io.EOF {
+				break
 			}
-			w.lineLen = 0
+			if err != nil {
+				return err
+			}
 		}
-		nextLineLen := min(len(p), 76-w.lineLen)
-		n, err := w.w.Write(p[:nextLineLen])
-		w.lineLen += n
-		written += n
-		p = p[n:]
-		w.wrote = w.wrote || n > 0
-		if err != nil {
-			return written, err
+		if n == 0 && !empty {
+			return nil
 		}
-		if n != nextLineLen {
-			return written, io.ErrShortWrite
+		end := 0
+		for start := 0; start < n; start += 57 {
+			line := block.raw[start:min(start+57, n)]
+			base64.StdEncoding.Encode(block.wrapped[end:], line)
+			end += base64.StdEncoding.EncodedLen(len(line))
+			block.wrapped[end], block.wrapped[end+1] = '\r', '\n'
+			end += 2
 		}
+		if n == 0 {
+			end = copy(block.wrapped[:], "\r\n")
+		}
+		written, writeErr := w.Write(block.wrapped[:end])
+		if writeErr != nil {
+			return writeErr
+		}
+		if written != end {
+			return io.ErrShortWrite
+		}
+		if n < len(block.raw) {
+			return nil
+		}
+		empty = false
 	}
-	return written, nil
-}
-
-func (w *base64LineWriter) close() error {
-	if w.lineLen == 0 && w.wrote {
-		return nil
-	}
-	_, err := io.WriteString(w.w, "\r\n")
-	return err
 }
 
 // smtpSendResult records per-recipient failures that did not abort the whole
@@ -425,26 +521,30 @@ func (a *App) sendSMTP(from string, recipients []string, mimeBytes []byte) (smtp
 }
 
 func sendSMTPWithConfig(cfg Config, from string, recipients []string, mimeBytes []byte) (smtpSendResult, error) {
-	addr := net.JoinHostPort(cfg.SMTPHost, cfg.SMTPPort)
+	host, tlsConfig := smtpRelayConfig(cfg)
+	addr := net.JoinHostPort(host, cfg.SMTPPort)
 	var auth smtp.Auth
 	if cfg.SMTPUsername != "" {
-		auth = smtp.PlainAuth("", cfg.SMTPUsername, cfg.SMTPPassword, cfg.SMTPHost)
+		auth = smtp.PlainAuth("", cfg.SMTPUsername, cfg.SMTPPassword, host)
 	}
-	// 本机回环投递（后端 → 容器内 Postfix 127.0.0.1）时，Postfix 的证书只签发给了
-	// mail.alxjh.cn 等 DNS 名、不含 127.0.0.1 IP SAN。用 IP 当 TLS ServerName 会报
-	// "cannot validate certificate for 127.0.0.1"，导致所有外投邮件在本地握手失败。
-	// 回环连接改用本机域名 PublicHostname 做证书名校验（仍完整校验证书链与有效期）。
-	tlsServerName := cfg.SMTPHost
-	if isLoopbackSMTPHost(cfg.SMTPHost) && strings.TrimSpace(cfg.PublicHostname) != "" {
-		tlsServerName = strings.TrimSpace(cfg.PublicHostname)
+	if cfg.SMTPRequireTLS && cfg.SMTPPort == "465" {
+		return sendSMTPImplicitTLS(addr, host, tlsConfig, auth, from, recipients, mimeBytes)
 	}
-	if !cfg.SMTPRequireTLS {
-		return sendSMTPPlainTLSName(addr, cfg.SMTPHost, tlsServerName, auth, from, recipients, mimeBytes)
+	return sendSMTPWithSTARTTLS(addr, host, tlsConfig, cfg.SMTPRequireTLS, auth, from, recipients, mimeBytes)
+}
+
+// net/smtp 的客户端与 PlainAuth 必须使用相同的中继主机名。回环投递时
+// PublicHostname 只用于证书验证和 SNI，隐式 TLS 和 STARTTLS 共用此配置。
+func smtpRelayConfig(cfg Config) (string, *tls.Config) {
+	host := strings.TrimSpace(cfg.SMTPHost)
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") && net.ParseIP(host[1:len(host)-1]) != nil {
+		host = host[1 : len(host)-1]
 	}
-	if cfg.SMTPPort == "465" {
-		return sendSMTPImplicitTLS(addr, cfg.SMTPHost, auth, from, recipients, mimeBytes)
+	tlsName := host
+	if isLoopbackSMTPHost(host) && strings.TrimSpace(cfg.PublicHostname) != "" {
+		tlsName = strings.TrimSpace(cfg.PublicHostname)
 	}
-	return sendSMTPStartTLS(addr, tlsServerName, auth, from, recipients, mimeBytes)
+	return host, &tls.Config{ServerName: tlsName, MinVersion: tls.VersionTLS12}
 }
 
 func isLoopbackSMTPHost(host string) bool {
@@ -457,10 +557,10 @@ func isLoopbackSMTPHost(host string) bool {
 }
 
 func sendSMTPPlain(addr, host string, auth smtp.Auth, from string, recipients []string, mimeBytes []byte) (smtpSendResult, error) {
-	return sendSMTPPlainTLSName(addr, host, host, auth, from, recipients, mimeBytes)
+	return sendSMTPWithSTARTTLS(addr, host, &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}, false, auth, from, recipients, mimeBytes)
 }
 
-func sendSMTPPlainTLSName(addr, host, tlsName string, auth smtp.Auth, from string, recipients []string, mimeBytes []byte) (smtpSendResult, error) {
+func sendSMTPWithSTARTTLS(addr, host string, tlsConfig *tls.Config, requireTLS bool, auth smtp.Auth, from string, recipients []string, mimeBytes []byte) (smtpSendResult, error) {
 	conn, err := net.DialTimeout("tcp", addr, 10*time.Second)
 	if err != nil {
 		return smtpSendResult{}, err
@@ -474,9 +574,11 @@ func sendSMTPPlainTLSName(addr, host, tlsName string, auth smtp.Auth, from strin
 	// R7 BUG-006：未强制 TLS 时也做机会式 STARTTLS；仅在中继未通告时才明文继续。
 	// 通告了却升级失败则报错，不回退明文（避免降级）。
 	if ok, _ := client.Extension("STARTTLS"); ok {
-		if err := client.StartTLS(&tls.Config{ServerName: tlsName, MinVersion: tls.VersionTLS12}); err != nil {
+		if err := client.StartTLS(tlsConfig); err != nil {
 			return smtpSendResult{}, err
 		}
+	} else if requireTLS {
+		return smtpSendResult{}, errors.New("smtp server does not support STARTTLS")
 	}
 	return sendSMTPMessage(client, auth, from, recipients, mimeBytes)
 }
@@ -493,12 +595,12 @@ func (a implicitTLSAuth) Start(server *smtp.ServerInfo) (string, []byte, error) 
 	return a.Auth.Start(&info)
 }
 
-func sendSMTPImplicitTLS(addr, host string, auth smtp.Auth, from string, recipients []string, mimeBytes []byte) (smtpSendResult, error) {
+func sendSMTPImplicitTLS(addr, host string, tlsConfig *tls.Config, auth smtp.Auth, from string, recipients []string, mimeBytes []byte) (smtpSendResult, error) {
 	if auth != nil {
 		auth = implicitTLSAuth{Auth: auth}
 	}
 	dialer := &net.Dialer{Timeout: 10 * time.Second}
-	conn, err := tls.DialWithDialer(dialer, "tcp", addr, &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12})
+	conn, err := tls.DialWithDialer(dialer, "tcp", addr, tlsConfig)
 	if err != nil {
 		return smtpSendResult{}, err
 	}
@@ -508,26 +610,6 @@ func sendSMTPImplicitTLS(addr, host string, auth smtp.Auth, from string, recipie
 		return smtpSendResult{}, err
 	}
 	defer client.Close()
-	return sendSMTPMessage(client, auth, from, recipients, mimeBytes)
-}
-
-func sendSMTPStartTLS(addr, host string, auth smtp.Auth, from string, recipients []string, mimeBytes []byte) (smtpSendResult, error) {
-	conn, err := net.DialTimeout("tcp", addr, 10*time.Second)
-	if err != nil {
-		return smtpSendResult{}, err
-	}
-	client, err := smtp.NewClient(&idleConn{Conn: conn, d: smtpSessionTimeout}, host)
-	if err != nil {
-		_ = conn.Close()
-		return smtpSendResult{}, err
-	}
-	defer client.Close()
-	if ok, _ := client.Extension("STARTTLS"); !ok {
-		return smtpSendResult{}, errors.New("smtp server does not support STARTTLS")
-	}
-	if err := client.StartTLS(&tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}); err != nil {
-		return smtpSendResult{}, err
-	}
 	return sendSMTPMessage(client, auth, from, recipients, mimeBytes)
 }
 
@@ -618,4 +700,18 @@ func htmlEscape(s string) string {
 	s = strings.ReplaceAll(s, ">", "&gt;")
 	s = strings.ReplaceAll(s, "\n", "<br>")
 	return s
+}
+
+// plainMailHTML 仅用于没有富文本的邮件。保留 p/br 结构供引用折叠和不支持
+// CSS 的客户端使用。pre-wrap 会把残留的 CR 也显示为换行，须先统一行尾。
+func plainMailHTML(text string) string {
+	if text == "" {
+		return "<p></p>"
+	}
+	if strings.Contains(text, "\r") {
+		text = strings.ReplaceAll(text, "\r\n", "\n")
+		text = strings.ReplaceAll(text, "\r", "\n")
+	}
+	// 继承阅读器的前景色、字号和背景色，避免覆盖暗色和高对比度设置。
+	return `<p style="margin:0;line-height:1.65;white-space:pre-wrap;overflow-wrap:anywhere">` + htmlEscape(text) + "</p>"
 }

@@ -46,7 +46,7 @@ fi
 AUTH_POLICY_NONCE_FILE="${BLUE_MAIL_AUTH_POLICY_NONCE_FILE:-${BLUE_MAIL_DATA_DIR:-/data}/dovecot-auth-policy-nonce}"
 mkdir -p "$(dirname "$AUTH_POLICY_NONCE_FILE")"
 if [ ! -s "$AUTH_POLICY_NONCE_FILE" ]; then
-	od -An -tx1 -N32 /dev/urandom | tr -d ' \n' >"$AUTH_POLICY_NONCE_FILE"
+	(umask 077; od -An -tx1 -N32 /dev/urandom | tr -d ' \n' >"$AUTH_POLICY_NONCE_FILE")
 fi
 chmod 600 "$AUTH_POLICY_NONCE_FILE" 2>/dev/null || true
 AUTH_POLICY_HASH_NONCE="$(cat "$AUTH_POLICY_NONCE_FILE")"
@@ -57,24 +57,11 @@ elif [ -s "$AUTH_POLICY_SECRET_FILE" ]; then
 	AUTH_POLICY_SECRET="$(cat "$AUTH_POLICY_SECRET_FILE")"
 else
 	mkdir -p "$(dirname "$AUTH_POLICY_SECRET_FILE")"
-	od -An -tx1 -N32 /dev/urandom | tr -d ' \n' >"$AUTH_POLICY_SECRET_FILE"
+	(umask 077; od -An -tx1 -N32 /dev/urandom | tr -d ' \n' >"$AUTH_POLICY_SECRET_FILE")
 	chmod 600 "$AUTH_POLICY_SECRET_FILE" 2>/dev/null || true
 	AUTH_POLICY_SECRET="$(cat "$AUTH_POLICY_SECRET_FILE")"
 fi
 export BLUE_MAIL_AUTH_POLICY_SECRET="$AUTH_POLICY_SECRET"
-AUTH_POLICY_URL="${BLUE_MAIL_AUTH_POLICY_URL:-http://127.0.0.1:8080/auth-policy}"
-case "$AUTH_POLICY_URL" in
-*\?*) AUTH_POLICY_SEP='&' ;;
-*) AUTH_POLICY_SEP='?' ;;
-esac
-# #8：同 dovecot 入口，只接受 URL 安全字符。
-case "$AUTH_POLICY_SECRET" in
-*[!A-Za-z0-9._~-]*)
-	echo "error: BLUE_MAIL_AUTH_POLICY_SECRET may only contain [A-Za-z0-9._~-]" >&2
-	exit 1
-	;;
-esac
-AUTH_POLICY_SECRET_SED="$(printf '%s' "$AUTH_POLICY_SECRET" | sed 's/[&#]/\\&/g')"
 
 /usr/local/bin/blue-mail-postfix-configure-db
 /usr/local/bin/blue-mail-dovecot-configure-db
@@ -105,8 +92,7 @@ postconf -e "smtpd_milters = inet:127.0.0.1:11332"
 postconf -e "non_smtpd_milters = inet:127.0.0.1:11332"
 # 与 API 的 35MB 上限对齐（Postfix 默认只有 10MB）。
 postconf -e "message_size_limit = 37748736"
-sed -i "s#^auth_policy_hash_nonce = .*#auth_policy_hash_nonce = ${AUTH_POLICY_HASH_NONCE}#" /etc/dovecot/dovecot.conf
-sed -i "s#^auth_policy_server_url = .*#auth_policy_server_url = ${AUTH_POLICY_URL}${AUTH_POLICY_SEP}key=${AUTH_POLICY_SECRET_SED}#" /etc/dovecot/dovecot.conf
+AUTH_POLICY_HASH_NONCE="$AUTH_POLICY_HASH_NONCE" sh /usr/local/bin/blue-mail-configure-auth-policy
 if [ -f /etc/rspamd/local.d/options.inc ]; then
 	sed -i "s#__BLUE_MAIL_RSPAMD_DNS__#${BLUE_MAIL_RSPAMD_DNS}#" /etc/rspamd/local.d/options.inc
 fi
@@ -127,7 +113,7 @@ for i in $(seq 1 900); do
 		cat /tmp/blue-mail-api-bootstrap.log >&2 || true
 		exit 1
 	fi
-	if curl --fail --silent --show-error http://127.0.0.1:8080/healthz >/dev/null 2>&1; then
+	if /usr/local/bin/blue-mail-healthcheck --api-only >/dev/null 2>&1; then
 		bootstrap_ready=1
 		break
 	fi
@@ -142,6 +128,14 @@ if [ "$bootstrap_ready" -ne 1 ]; then
 fi
 kill "$bootstrap_pid" 2>/dev/null || true
 wait "$bootstrap_pid" 2>/dev/null || true
+
+# 等 API 完成建表并退出后再为本机投递和认证建索引，避免与迁移争抢写锁。
+# 索引不可用时沿用原查询，不能因此阻止邮件服务启动。
+if [ "$BLUE_MAIL_DB_DRIVER" = sqlite ] && [ -s "$BLUE_MAIL_DB_PATH" ]; then
+	if ! sqlite3 -bail "$BLUE_MAIL_DB_PATH" < /usr/local/share/blue-mail/mail-lookup-indexes.sql; then
+		echo "warning: failed to prepare Postfix and Dovecot lookup indexes" >&2
+	fi
+fi
 
 # 域名可能是在后台保存进 DB 的，重启后 env 仍为空；用 DB 里的值覆盖占位名，
 # 否则重建容器后 Postfix 又退回 localhost.localdomain、nginx 丢 80→443 跳转。

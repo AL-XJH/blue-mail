@@ -329,7 +329,16 @@ func TestBackupDriveRefreshRejectsChangedAuthorizationAndClient(t *testing.T) {
 
 func TestBackupDriveOAuthCallbackCompletesWithLocalTLSFolderAndEncryptedBinding(t *testing.T) {
 	a, id, revision := backupDriveOAuthFixture(t)
-	state, _ := driveAuthorizationState(t, a, "actor", id, revision)
+	actor, cookie := driveCallbackAdmin(t, a)
+	link, err := a.beginBackupDriveOAuth(t.Context(), actor, backupDriveSessionBinding(cookie), id, revision)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, err := url.Parse(link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := u.Query().Get("state")
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Host != "www.googleapis.com" || r.URL.Path != "/drive/v3/files" || r.Method != "POST" || r.Header.Get("Authorization") != "Bearer synthetic-access" {
 			t.Error("unsafe folder request")
@@ -349,7 +358,7 @@ func TestBackupDriveOAuthCallbackCompletesWithLocalTLSFolderAndEncryptedBinding(
 	exchange := func(context.Context, *oauth2.Config, string, string) (*oauth2.Token, error) {
 		return (&oauth2.Token{AccessToken: "synthetic-access", RefreshToken: "synthetic-refresh", TokenType: "Bearer", Expiry: time.Now().Add(time.Hour)}).WithExtra(map[string]any{"scope": backupDriveScope}), nil
 	}
-	if err := a.processBackupDriveCallback(t.Context(), "actor", state, "synthetic-code", "", exchange); err != nil {
+	if err := a.processBackupDriveCallback(t.Context(), actor, cookie, state, "synthetic-code", "", exchange); err != nil {
 		t.Fatal(err)
 	}
 	vault, raw, err := a.loadBackupDestinationState(t.Context())
@@ -363,7 +372,7 @@ func TestBackupDriveOAuthCallbackCompletesWithLocalTLSFolderAndEncryptedBinding(
 	if strings.Contains(raw, "synthetic-refresh") || strings.Contains(jsonEncode(backupDestinationResponse(vault, raw, true)), "synthetic-access") {
 		t.Fatal("binding leaked credentials")
 	}
-	if err := a.processBackupDriveCallback(t.Context(), "actor", state, "synthetic-code", "", exchange); err == nil {
+	if err := a.processBackupDriveCallback(t.Context(), actor, cookie, state, "synthetic-code", "", exchange); err == nil {
 		t.Fatal("callback replay succeeded")
 	}
 }
@@ -467,5 +476,112 @@ func TestBackupDriveWorkerRefreshAndFailureIsolationWithInjectedUploader(t *test
 				}
 			}
 		})
+	}
+}
+
+func TestBackupDriveOAuthSupersededInFlight(t *testing.T) {
+	for _, phase := range []string{"exchange", "before-commit", "client-rotation"} {
+		t.Run(phase, func(t *testing.T) {
+			a, id, revision := backupDriveOAuthFixture(t)
+			ctx := t.Context()
+			if phase == "client-rotation" {
+				a.config().BackupDriveClientID, a.config().BackupDriveClientSecret = "", ""
+				if err := a.saveBackupDriveClient(ctx, "0", "synthetic-client", "original"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			actor, cookie := driveCallbackAdmin(t, a)
+			start := func() string {
+				t.Helper()
+				link, err := a.beginBackupDriveOAuth(ctx, actor, backupDriveSessionBinding(cookie), id, revision)
+				if err != nil {
+					t.Fatal(err)
+				}
+				u, err := url.Parse(link)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return u.Query().Get("state")
+			}
+			state := start()
+			var replacement string
+			worker := interleaveBeforeTransaction(t, a, func() {
+				switch phase {
+				case "before-commit":
+					replacement = start()
+				case "client-rotation":
+					client, err := a.backupDriveClient(ctx)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err := a.saveBackupDriveClient(ctx, client.Revision, client.ClientID, "rotated"); err != nil {
+						t.Fatal(err)
+					}
+				}
+			})
+			var created, deleted atomic.Int32
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.Method + " " + r.URL.Path {
+				case "POST /drive/v3/files":
+					created.Add(1)
+					fmt.Fprint(w, `{"id":"unused-folder"}`)
+				case "DELETE /drive/v3/files/unused-folder":
+					deleted.Add(1)
+					w.WriteHeader(http.StatusNoContent)
+				default:
+					t.Error("unexpected Drive request")
+					w.WriteHeader(http.StatusBadRequest)
+				}
+			}))
+			defer server.Close()
+			worker.backupDriveOAuthClient = backupDriveTLSClient(t, server)
+			exchange := func(context.Context, *oauth2.Config, string, string) (*oauth2.Token, error) {
+				if phase == "exchange" {
+					replacement = start()
+				}
+				return (&oauth2.Token{AccessToken: "access", RefreshToken: "refresh", TokenType: "Bearer", Expiry: time.Now().Add(time.Hour)}).WithExtra(map[string]any{"scope": backupDriveScope}), nil
+			}
+			err := worker.processBackupDriveCallback(ctx, actor, cookie, state, "code", "", exchange)
+			wantErr, wantFolders := errBackupDriveOAuthSuperseded, int32(1)
+			if phase == "client-rotation" {
+				wantErr = errBackupDriveOAuth
+			} else if phase == "exchange" {
+				wantFolders = 0
+			}
+			if !errors.Is(err, wantErr) || created.Load() != wantFolders || deleted.Load() != wantFolders {
+				t.Errorf("callback error %v, folders created %d deleted %d", err, created.Load(), deleted.Load())
+			}
+			if _, raw, err := a.loadBackupDestinationState(ctx); err != nil || backupRevision(raw) != revision {
+				t.Fatal("stale callback changed the vault", err)
+			}
+			if phase != "client-rotation" {
+				if _, _, err := a.consumeBackupDriveOAuth(ctx, actor, backupDriveSessionBinding(cookie), replacement); err != nil {
+					t.Fatal("replacement is unusable", err)
+				}
+			}
+		})
+	}
+}
+
+func TestBackupDriveOAuthStartRejectsConcurrentBinding(t *testing.T) {
+	a, id, revision := backupDriveOAuthFixture(t)
+	ctx := t.Context()
+	original, _ := driveAuthorizationState(t, a, "actor", id, revision)
+	worker := interleaveBeforeTransaction(t, a, func() {
+		vault, raw, err := a.loadBackupDestinationState(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		vault.Items[0].Config.Drive.FolderID = "other-folder"
+		if err := a.saveBackupDestinationState(ctx, raw, vault); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if _, err := worker.beginBackupDriveOAuth(ctx, "actor", backupDriveSessionBinding(testDriveCookie()), id, revision); !errors.Is(err, errBackupConflict) {
+		t.Fatalf("stale start: %v", err)
+	}
+	var stored backupDriveOAuthState
+	if _, err := a.backupRead(ctx, backupDriveStateKey("actor", id), &stored); err != nil || stored.StateHash != backupDriveHash(original) {
+		t.Fatal("stale start replaced the existing state", err)
 	}
 }

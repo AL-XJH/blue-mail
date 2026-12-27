@@ -13,6 +13,7 @@ ARG VITE_RELEASE_URL=""
 ENV VITE_APP_VERSION=$VITE_APP_VERSION
 ENV VITE_RELEASE_URL=$VITE_RELEASE_URL
 RUN pnpm --dir apps/web run build
+RUN sh apps/web/scripts/precompress.sh apps/web/dist
 
 FROM nginx:1.31-alpine
 COPY --from=build /src/apps/web/dist /usr/share/nginx/html

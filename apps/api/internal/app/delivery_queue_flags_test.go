@@ -84,3 +84,65 @@ func TestAdminDeliveryQueueFlagsMatchMutationGuards(t *testing.T) {
 		t.Fatalf("retry of exhausted telegram row code=%d, want 200 (flag said retryable)", code)
 	}
 }
+
+func TestAdminDeliveryQueueOutboxRetryLifecycle(t *testing.T) {
+	a := newTelegramTestApp(t)
+	_, admin := loginTelegramTestAdmin(t, a)
+	u, mb := defaultAdminUserAndMailbox(t, a)
+	now := a.now().UTC().Truncate(time.Second)
+	a.setNow(func() time.Time { return now })
+	stamp := queueTimestamp(now)
+	if _, err := a.db.Exec("INSERT INTO status_webhook_outbox(id,event_key,event_type,mailbox_id,payload_json,attempt_count,next_attempt_at,created_at,updated_at) VALUES('whk_last','event','send.failed',?,'{}',9,?,?,?)", mb.ID, stamp, stamp, stamp); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.db.Exec("INSERT INTO telegram_notification_outbox(id,event_key,user_id,mailbox_id,message_id,rule_id,payload_json,attempt_count,next_attempt_at,created_at,updated_at) VALUES('tgn_last','event',?,?,'mail','rule','{}',9,?,?,?)", u.ID, mb.ID, stamp, stamp, stamp); err != nil {
+		t.Fatal(err)
+	}
+	type entry struct {
+		ID, Status, RetryState          string
+		InFlight, Cancelable, Retryable bool
+	}
+	list := func(filter string, want int) []entry {
+		t.Helper()
+		var page struct {
+			Items      []entry
+			TotalCount int
+		}
+		if code := admin.do("GET", "/api/admin/delivery-queue?"+filter, nil, &page); code != http.StatusOK || page.TotalCount != want || len(page.Items) != want {
+			t.Fatalf("filter=%s code=%d page=%+v want=%d", filter, code, page, want)
+		}
+		return page.Items
+	}
+	for _, item := range list("status=pending", 2) {
+		if item.RetryState != "scheduled" || item.InFlight || !item.Cancelable || item.Retryable {
+			t.Errorf("before claim: %+v", item)
+		}
+	}
+	if _, err := a.claimStatusWebhook(t.Context(), "whk_last"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.claimTelegramNotification(t.Context(), "tgn_last"); err != nil {
+		t.Fatal(err)
+	}
+	list("status=failed", 0)
+	for _, item := range list("status=pending", 2) {
+		if item.Status != "pending" || !item.InFlight || item.RetryState != "" || item.Cancelable || item.Retryable {
+			t.Errorf("active: %+v", item)
+		}
+	}
+	list("queueType=webhook&queueId=whk_last&status=pending", 1)
+	list("queueType=telegram&queueId=tgn_last&status=failed", 0)
+	a.setNow(func() time.Time { return now.Add(outboxLeaseDuration) })
+	list("status=pending", 0)
+	for _, item := range list("status=failed", 2) {
+		if item.Status != "failed" || item.RetryState != "terminal" || item.InFlight || !item.Cancelable || !item.Retryable {
+			t.Errorf("expired: %+v", item)
+		}
+	}
+	if code := admin.do("POST", "/api/admin/delivery-queue/webhook/whk_last/retry", nil, nil); code != http.StatusOK {
+		t.Fatal(code)
+	}
+	if item := list("status=pending", 1)[0]; item.RetryState != "" || item.InFlight || item.ID != "whk_last" {
+		t.Errorf("after retry: %+v", item)
+	}
+}

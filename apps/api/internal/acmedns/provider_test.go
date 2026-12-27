@@ -1,8 +1,12 @@
 package acmedns
 
 import (
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -62,5 +66,54 @@ func TestUnsupportedProviderMessageListsNames(t *testing.T) {
 		if !strings.Contains(err.Error(), name) {
 			t.Errorf("错误信息没有列出 %s: %v", name, err)
 		}
+	}
+}
+
+func TestReadResponseEnforcesCompleteResponseLimit(t *testing.T) {
+	tests := []struct {
+		name    string
+		body    string
+		wantErr bool
+	}{
+		{name: "at limit", body: strings.Repeat("x", providerResponseLimit)},
+		{name: "over limit", body: strings.Repeat("x", providerResponseLimit+1), wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			resp := &http.Response{Body: io.NopCloser(strings.NewReader(tt.body))}
+			got, err := readResponse(resp)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("readResponse() error = %v, wantErr %v", err, tt.wantErr)
+			}
+			if !tt.wantErr && len(got) != providerResponseLimit {
+				t.Fatalf("readResponse() returned %d bytes, want %d", len(got), providerResponseLimit)
+			}
+		})
+	}
+}
+
+func TestProviderHTTPClientDoesNotFollowRedirects(t *testing.T) {
+	var redirected atomic.Bool
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		redirected.Store(true)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer target.Close()
+
+	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		http.Redirect(w, req, target.URL, http.StatusFound)
+	}))
+	defer source.Close()
+
+	resp, err := newProviderHTTPClient().Get(source.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusFound {
+		t.Fatalf("status = %d, want %d", resp.StatusCode, http.StatusFound)
+	}
+	if redirected.Load() {
+		t.Fatal("provider client followed redirect to another server")
 	}
 }

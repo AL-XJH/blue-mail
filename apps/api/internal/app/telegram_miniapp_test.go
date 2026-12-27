@@ -115,6 +115,32 @@ func TestPasswordChangeClearsTelegramBinding(t *testing.T) {
 	}
 }
 
+func TestTelegramMiniAppReplayPruneUsesCreatedAtIndex(t *testing.T) {
+	a := newTelegramTestApp(t)
+	rows, err := a.db.Query(`EXPLAIN QUERY PLAN DELETE FROM telegram_miniapp_replays WHERE created_at<?`, queueTimestamp(time.Now().UTC()))
+	if err != nil {
+		t.Fatalf("explain replay prune: %v", err)
+	}
+	defer rows.Close()
+	var details []string
+	for rows.Next() {
+		var id, parent int
+		var notUsed any
+		var detail string
+		if err := rows.Scan(&id, &parent, &notUsed, &detail); err != nil {
+			t.Fatalf("scan query plan: %v", err)
+		}
+		details = append(details, detail)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("read query plan: %v", err)
+	}
+	plan := strings.Join(details, "; ")
+	if !strings.Contains(plan, "idx_telegram_miniapp_replays_created_at") {
+		t.Fatalf("replay prune does not use created_at index, query plan: %s", plan)
+	}
+}
+
 func TestTelegramMiniAppRejects2FAAndReplay(t *testing.T) {
 	a := newTelegramTestApp(t)
 	telegram := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -157,8 +183,18 @@ func TestTelegramMiniAppRejects2FAAndReplay(t *testing.T) {
 	if code := client.do("POST", "/api/telegram/miniapp/session", sessionPayload, nil); code != http.StatusOK {
 		t.Fatalf("miniapp login code=%d, want 200", code)
 	}
-	replayCode := client.do("POST", "/api/telegram/miniapp/session", sessionPayload, nil)
+	// initData signatures cover decoded, sorted key/value pairs. A caller can
+	// therefore re-encode an equivalent key without changing the Telegram HMAC.
+	// Replay detection must use that same canonical representation.
+	variant := strings.Replace(initData, "query_id=AAH-miniapp", "query%5Fid=AAH-miniapp", 1)
+	if variant == initData {
+		t.Fatal("failed to construct alternate initData encoding")
+	}
+	if _, err := verifyTelegramInitData(variant, testTelegramBotToken, a.now()); err != nil {
+		t.Fatalf("equivalent initData encoding failed signature verification: %v", err)
+	}
+	replayCode := client.do("POST", "/api/telegram/miniapp/session", map[string]any{"initData": variant}, nil)
 	if replayCode != http.StatusUnauthorized {
-		t.Fatalf("replayed initData code=%d, want 401", replayCode)
+		t.Fatalf("replayed initData with alternate encoding code=%d, want 401", replayCode)
 	}
 }

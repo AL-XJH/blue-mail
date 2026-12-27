@@ -2,8 +2,13 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"iter"
+	"mime"
+	"strconv"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 )
@@ -22,44 +27,51 @@ const (
 const messageFTSTableColumns = "subject, from_addr, from_name, to_addrs, cc_addrs, bcc_addrs, recipient_addr, snippet, body_text"
 
 func (a *App) ensureMessageSearchFTS(ctx context.Context) error {
+	// 未读视图也要按时间和 ID 稳定翻页。只保留未读行，避免从最近的已读邮件逐封回表。
+	if _, err := a.db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_messages_unread_folder_received_id
+ ON messages(mailbox_id,folder_id,received_at DESC,id DESC) WHERE is_read=0`); err != nil {
+		return fmt.Errorf("create unread filter index: %w", err)
+	}
+	// filter=attachments 和 has:attachment 共用同一个标记。只索引带附件的行，
+	// 文件夹分页按收件时间直接定位，统计总数时也不必扫描其余邮件。
+	if _, err := a.db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_messages_with_attachments
+ ON messages(mailbox_id,folder_id,received_at DESC,id DESC) WHERE has_attachments=1`); err != nil {
+		return fmt.Errorf("create attachment filter index: %w", err)
+	}
+	// 将少量带 Reply-To 的邮件按文件夹分页顺序放在部分索引中。
+	if _, err := a.db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_messages_with_reply_to
+ ON messages(mailbox_id,folder_id,received_at DESC,id DESC) WHERE reply_to<>''`); err != nil {
+		return fmt.Errorf("create Reply-To filter index: %w", err)
+	}
+	// Message-ID 引用查找需忽略大小写与尖括号，普通 message_id 索引无法匹配。
+	// 在 SQLite 搜索索引初始化时单独建立，FTS5 不可用回滚时也能保留。
+	if _, err := a.db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_messages_thread_reference
+  ON messages(mailbox_id,`+threadMessageIDExpr+`) WHERE message_id<>''`); err != nil {
+		return fmt.Errorf("create thread reference index: %w", err)
+	}
 	tx, err := a.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
 
-	var exists int
-	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='messages_fts'`).Scan(&exists); err != nil {
-		return err
-	}
-	created := exists == 0
-	if !created {
-		// 旧索引只有 to_addrs 之前那几个列：不换表的话按 Cc/Bcc 搜索永远命中不了。
-		// FTS5 的列集不能 ALTER，只能丢表重建再 rebuild。
-		var schemaSQL string
-		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(sql,'') FROM sqlite_master WHERE type='table' AND name='messages_fts'`).Scan(&schemaSQL); err != nil {
-			return err
-		}
-		if !strings.Contains(schemaSQL, "cc_addrs") || !strings.Contains(schemaSQL, "bcc_addrs") {
-			if _, err := tx.ExecContext(ctx, `DROP TABLE messages_fts`); err != nil {
-				return fmt.Errorf("drop legacy message search index: %w", err)
-			}
-			created = true
-		}
-	}
-	var triggerCount int
-	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND name IN ('messages_fts_ai','messages_fts_ad','messages_fts_au')`).Scan(&triggerCount); err != nil {
-		return err
-	}
-	// messages 表被重建过（迁移 DROP TABLE）时 FTS 表和旧 rowid 还在，
-	// 触发器却随表一起没了。只数 ai 触发器会漏掉 ad/au 缺失的情况：缺失期间
-	// 发生的更新/删除会永久留在索引里，搜索出来的是已经不存在的旧词。
-	needsRebuild := created || triggerCount < 3
-	if created {
-		_, err := tx.ExecContext(ctx, `CREATE VIRTUAL TABLE messages_fts USING fts5(
-			`+messageFTSTableColumns+`,
+	// 列名相同也可能使用了默认分词器、UNINDEXED 或不同的内容表。
+	// 与下方触发器一样核对 SQLite 保存的完整定义，沿用原建表语句避免正常启动时重建。
+	const createFTS = `CREATE VIRTUAL TABLE messages_fts USING fts5(
+			` + messageFTSTableColumns + `,
 			content='messages', content_rowid='rowid', tokenize='trigram'
-		)`)
+		)`
+	var matches bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_master
+ WHERE type='table' AND name='messages_fts' AND sql=?)`, createFTS).Scan(&matches); err != nil {
+		return err
+	}
+	created := !matches
+	if created {
+		if _, err := tx.ExecContext(ctx, "DROP TABLE IF EXISTS messages_fts"); err != nil {
+			return fmt.Errorf("drop legacy message search index: %w", err)
+		}
+		_, err := tx.ExecContext(ctx, createFTS)
 		if err != nil {
 			if isFTSUnavailableError(err) {
 				a.log.Warn("SQLite FTS5 unavailable; falling back to LIKE message search", "error", err)
@@ -72,33 +84,41 @@ func (a *App) ensureMessageSearchFTS(ctx context.Context) error {
 	// 触发器引用的列集必须跟新表一致，IF NOT EXISTS 不会替换旧定义。
 	// 改动这里必须同步 internal/backup/install/materialize.go 的 knownTriggers：
 	// 恢复校验逐条比对触发器 SQL，漏改会让所有备份恢复报 restore_verification_failed。
-	for _, name := range []string{"messages_fts_ai", "messages_fts_ad", "messages_fts_au"} {
-		if _, err := tx.ExecContext(ctx, `DROP TRIGGER IF EXISTS `+name); err != nil {
-			return fmt.Errorf("drop message search trigger %s: %w", name, err)
-		}
-	}
 	triggers := []string{
-		`CREATE TRIGGER IF NOT EXISTS messages_fts_ai AFTER INSERT ON messages BEGIN
+		`CREATE TRIGGER messages_fts_ai AFTER INSERT ON messages BEGIN
 			INSERT INTO messages_fts(rowid,subject,from_addr,from_name,to_addrs,cc_addrs,bcc_addrs,recipient_addr,snippet,body_text)
 			VALUES(new.rowid,new.subject,new.from_addr,new.from_name,new.to_addrs,new.cc_addrs,new.bcc_addrs,new.recipient_addr,new.snippet,new.body_text);
 		END`,
-		`CREATE TRIGGER IF NOT EXISTS messages_fts_ad AFTER DELETE ON messages BEGIN
+		`CREATE TRIGGER messages_fts_ad AFTER DELETE ON messages BEGIN
 			INSERT INTO messages_fts(messages_fts,rowid,subject,from_addr,from_name,to_addrs,cc_addrs,bcc_addrs,recipient_addr,snippet,body_text)
 			VALUES('delete',old.rowid,old.subject,old.from_addr,old.from_name,old.to_addrs,old.cc_addrs,old.bcc_addrs,old.recipient_addr,old.snippet,old.body_text);
 		END`,
-		`CREATE TRIGGER IF NOT EXISTS messages_fts_au AFTER UPDATE OF subject,from_addr,from_name,to_addrs,cc_addrs,bcc_addrs,recipient_addr,snippet,body_text ON messages BEGIN
+		`CREATE TRIGGER messages_fts_au AFTER UPDATE OF subject,from_addr,from_name,to_addrs,cc_addrs,bcc_addrs,recipient_addr,snippet,body_text ON messages BEGIN
 			INSERT INTO messages_fts(messages_fts,rowid,subject,from_addr,from_name,to_addrs,cc_addrs,bcc_addrs,recipient_addr,snippet,body_text)
 			VALUES('delete',old.rowid,old.subject,old.from_addr,old.from_name,old.to_addrs,old.cc_addrs,old.bcc_addrs,old.recipient_addr,old.snippet,old.body_text);
 			INSERT INTO messages_fts(rowid,subject,from_addr,from_name,to_addrs,cc_addrs,bcc_addrs,recipient_addr,snippet,body_text)
 			VALUES(new.rowid,new.subject,new.from_addr,new.from_name,new.to_addrs,new.cc_addrs,new.bcc_addrs,new.recipient_addr,new.snippet,new.body_text);
 		END`,
 	}
-	for _, stmt := range triggers {
-		if _, err := tx.ExecContext(ctx, stmt); err != nil {
-			return fmt.Errorf("create message search trigger: %w", err)
+	// 只核对名称会漏掉旧触发器未监听的列。即使换回新定义，历史命中仍是旧的。
+	// 使用 SQLite 实际保存的 CREATE TRIGGER 形式，定义一致时不改表也不重建索引。
+	var triggerCount int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master
+ WHERE type='trigger' AND tbl_name='messages' AND sql IN (?,?,?)`, triggers[0], triggers[1], triggers[2]).Scan(&triggerCount); err != nil {
+		return err
+	}
+	if created || triggerCount != len(triggers) {
+		for _, name := range []string{"messages_fts_ai", "messages_fts_ad", "messages_fts_au"} {
+			if _, err := tx.ExecContext(ctx, `DROP TRIGGER IF EXISTS `+name); err != nil {
+				return fmt.Errorf("drop message search trigger %s: %w", name, err)
+			}
 		}
-	}
-	if needsRebuild {
+		for _, stmt := range triggers {
+			if _, err := tx.ExecContext(ctx, stmt); err != nil {
+				return fmt.Errorf("create message search trigger: %w", err)
+			}
+		}
+
 		if _, err := tx.ExecContext(ctx, `INSERT INTO messages_fts(messages_fts) VALUES('rebuild')`); err != nil {
 			return fmt.Errorf("backfill message search index: %w", err)
 		}
@@ -137,11 +157,19 @@ func (a *App) canUseMessageFTS(query string) bool {
 	return false
 }
 
+var errSearchPatternTooLong = errors.New("search query is too long")
+
 // q 里的 NUL 会原样进入 FTS5 MATCH 的引号短语，SQLite 直接报语法错误
 // （HTTP 500）。UI 不会产生这种输入，但 URL 里可以；在进 SQL 前拒绝。
 func validateMessageSearchQuery(query string) error {
-	if strings.ContainsRune(query, 0) {
+	if !utf8.ValidString(query) || strings.ContainsRune(query, 0) {
 		return fmt.Errorf("search query contains invalid control characters")
+	}
+	// SQLite 默认允许 50000 字节的 LIKE 模式。两端各有一个通配符，
+	// 字面量中的 %、_ 和反斜杠还需要额外的转义字节。
+	const maxPatternBytes = 50000
+	if len(query) > (maxPatternBytes-2)/2 && (len(query) > maxPatternBytes-2 || len(escapeLike(query)) > maxPatternBytes-2) {
+		return errSearchPatternTooLong
 	}
 	return nil
 }
@@ -171,36 +199,496 @@ func messageFTSLiteralQuery(query, columns string) string {
 	return strings.Join(phrases, " AND ")
 }
 
-func messageFTSPhrase(text, columns string) string {
-	// 双引号一并去掉：词本身不需要它，而 FTS5 字符串里的转义双引号在
-	// trigram 分词器下会变成被索引的字符序列，让整条查询 0 命中。
-	literal := strings.Join(strings.Fields(strings.ReplaceAll(text, `"`, " ")), " ")
-	return "{" + columns + `} : "` + literal + `"`
+// 地址列表以 JSON 写入，& 等字符在地址列和普通文本列里的表示不同。
+func recipientSearchLiteral(term string) string {
+	encoded := jsonEncode(term)
+	return encoded[1 : len(encoded)-1]
 }
 
-// messageFTSTerms 按空白切词；双引号包裹的内容算一个短语（引号本身不进查询）。
-// 以前整串当成一个连续短语，多关键词搜索等于要求原文里连续出现全部词，
-// 绝大多数正常查询都查不到东西。
+// 只在地址列补搜转义形式，避免命中正文中的字面转义串。括号保留多词 AND 语义。
+func includeFTSRecipientLiteral(phrase, term string) string {
+	if encoded := recipientSearchLiteral(term); encoded != term {
+		return "(" + phrase + " OR {to_addrs cc_addrs bcc_addrs} : " + messageFTSQuotedLiteral(encoded) + ")"
+	}
+	return phrase
+}
+
+func messageFTSPhrase(text, columns string) string {
+	phrase := "{" + columns + "} : " + messageFTSQuotedLiteral(text)
+	if columns == messageSearchColumnList {
+		return includeFTSRecipientLiteral(phrase, text)
+	}
+	return phrase
+}
+
+func messageFTSQuotedLiteral(text string) string {
+	// 双引号一并去掉：词本身不需要它，而 FTS5 字符串里的转义双引号在
+	// trigram 分词器下会变成被索引的字符序列，让整条查询 0 命中。
+	// 引号内的连续空格和制表符属于短语。折叠它们会让正文与附件名、LIKE 的命中不一致。
+	literal := strings.TrimSpace(strings.ReplaceAll(text, "\"", " "))
+	return `"` + literal + `"`
+}
+
+// 保留原始引号，Webmail 才能区分 from:"Jane Doe" 与字面短语 "from:Jane Doe"。
+func messageSearchTokens(query string) iter.Seq[string] {
+	return func(yield func(string) bool) {
+		start := -1
+		quoted := false
+		for i, r := range query {
+			if !quoted && unicode.IsSpace(r) {
+				if start >= 0 && !yield(query[start:i]) {
+					return
+				}
+				start = -1
+				continue
+			}
+			if start < 0 {
+				start = i
+			}
+			if r == '"' {
+				quoted = !quoted
+			}
+		}
+		if start >= 0 {
+			yield(query[start:])
+		}
+	}
+}
+
 func messageFTSTerms(query string) []string {
 	terms := make([]string, 0, 4)
-	var current strings.Builder
-	inQuote := false
-	flush := func() {
-		if current.Len() > 0 {
-			terms = append(terms, current.String())
-			current.Reset()
+	for token := range messageSearchTokens(query) {
+		if term := strings.ReplaceAll(token, "\"", ""); term != "" {
+			terms = append(terms, term)
 		}
 	}
-	for _, r := range query {
-		switch {
-		case r == '"':
-			inQuote = !inQuote
-		case !inQuote && unicode.IsSpace(r):
-			flush()
-		default:
-			current.WriteRune(r)
-		}
-	}
-	flush()
 	return terms
+}
+
+// “未打标签”也只能检查可见标签，避免从结果数量推断共享邮件上的私人标签。
+func messageLabelSearchFilter(access *mailboxReadAccess, name string, unlabeled bool) (string, []any, error) {
+	filter, args := sharedLabelFilter(access, nil)
+	if name != "" {
+		filter += " AND LOWER(l.name)=LOWER(?)"
+		args = append(args, strings.Join(strings.Fields(name), " "))
+	}
+	// 单邮箱指定标签时从 (label_id,message_id) 索引取候选集合，避免逐封查标签。
+	// 跨邮箱聚合仍需按邮件所在邮箱匹配；无标签过滤也保留逐行短路。
+	if name != "" && access != nil && access.Mailbox != nil && access.Mailbox.ID != "" {
+		return `m.id IN (SELECT ml.message_id FROM mail_labels l JOIN message_labels ml ON ml.label_id=l.id
+  WHERE l.mailbox_id=?` + filter + ")", append([]any{access.Mailbox.ID}, args...), nil
+	}
+	clause := `EXISTS (SELECT 1 FROM message_labels ml JOIN mail_labels l ON l.id=ml.label_id
+ WHERE ml.message_id=m.id AND l.mailbox_id=m.mailbox_id` + filter + ")"
+	if unlabeled {
+		clause = "NOT " + clause
+	}
+	return clause, args, nil
+}
+
+func canSearchAttachmentMetadata(access *mailboxReadAccess) bool {
+	return access == nil || access.Owner || access.AllowAttachments
+}
+
+// 只排除带 Content-ID 的图片。普通照片和带 Content-ID 的文档仍是文件，
+// 混合邮件可同时命中两种条件，原 has:attachment 仍覆盖所有附件。
+func attachmentPartFilter(value string) string {
+	const inlineImage = `LOWER(COALESCE(sa.content_type,'')) LIKE 'image/%' AND TRIM(COALESCE(sa.content_id,''))<>''`
+	switch strings.ToLower(value) {
+	case "inline-image":
+		return inlineImage
+	case "file":
+		return "NOT (" + inlineImage + ")"
+	}
+	return ""
+}
+
+// 与 Maildir 解析器保留的日历、联系人和邮件部件对应。仅在类型缺失或
+// 为通用二进制时回退到文件扩展名，避免将改名的 PDF 等误报为日历。
+func specialAttachmentKind(value string) (mimeTypes []any, suffix string) {
+	switch strings.ToLower(value) {
+	case "calendar":
+		return []any{"text/calendar", "application/ics", "application/icalendar"}, "%.ics"
+	case "contact":
+		return []any{"text/vcard", "text/x-vcard"}, "%.vcf"
+	case "eml":
+		return []any{"message/rfc822", "message/global"}, "%.eml"
+	}
+	return nil, ""
+}
+
+// Relative searches share a UTC reference instant across the search box and
+// structured fields. Months and years end on the last valid day when needed.
+func messageAgeCutoff(now time.Time, value string) (time.Time, error) {
+	invalid := errors.New("invalid message age (use a positive number followed by h, d, w, m or y)")
+	if len(value) < 2 {
+		return time.Time{}, invalid
+	}
+	amount, err := strconv.ParseUint(value[:len(value)-1], 10, 32)
+	if err != nil || amount == 0 {
+		return time.Time{}, invalid
+	}
+	now = now.UTC()
+	n := int64(amount)
+	unit := strings.ToLower(value[len(value)-1:])
+	switch unit {
+	case "y", "m":
+		if unit == "y" {
+			n *= 12
+		}
+		if n > int64((now.Year()-1)*12+int(now.Month())-1) {
+			return time.Time{}, invalid
+		}
+		first := now.AddDate(0, -int(n), 1-now.Day())
+		last := first.AddDate(0, 1, -1)
+		return first.AddDate(0, 0, min(now.Day(), last.Day())-1), nil
+	case "w":
+		n *= 7 * 24
+	case "d":
+		n *= 24
+	case "h":
+	default:
+		return time.Time{}, invalid
+	}
+	// Unix seconds avoid time.Duration overflow for large day/week counts.
+	cutoff := time.Unix(now.Unix()-n*3600, int64(now.Nanosecond())).UTC()
+	if cutoff.Year() < 1 {
+		return time.Time{}, invalid
+	}
+	return cutoff, nil
+}
+
+// 结构化参数与搜索框共用字段匹配规则。未知字段返回空条件，留给普通全文搜索。
+func (a *App) replyToSearchPredicate(predicate string) string {
+	if a.config().DBDriver == databaseDriverSQLite {
+		// Match the partial index while keeping the original text comparison.
+		return "(m.reply_to<>'' AND " + predicate + ")"
+	}
+	return predicate
+}
+
+func (a *App) messageFieldPredicate(field, value string, access *mailboxReadAccess, now time.Time) (string, []any, error) {
+	switch field {
+	case "in", "inFolder":
+		// 在已有的可见范围内按目录名精确匹配。单邮箱可一次查出目录 ID，
+		// 聚合视图和批量已读则按邮件所属邮箱核对，不创建目录。
+		name := strings.Join(strings.Fields(value), " ")
+		if access != nil && access.Mailbox != nil && access.Mailbox.ID != "" {
+			return "m.folder_id IN (SELECT id FROM folders WHERE mailbox_id=? AND lower(name)=lower(?))", []any{access.Mailbox.ID, name}, nil
+		}
+		return "EXISTS (SELECT 1 FROM folders sf WHERE sf.id=m.folder_id AND sf.mailbox_id=m.mailbox_id AND lower(sf.name)=lower(?))", []any{name}, nil
+	case "label":
+		return messageLabelSearchFilter(access, value, false)
+	case "attachment-larger", "attachment-smaller", "attachmentLarger", "attachmentSmaller":
+		// 每个条件匹配至少一个附件，按解码后的原始字节比较，不累计正文或其他附件。
+		size, ok := parseRuleSizeValue(value)
+		if !ok {
+			return "", nil, errors.New("invalid attachment size (use bytes, KB, MB or GB)")
+		}
+		if !canSearchAttachmentMetadata(access) {
+			return "0", nil, nil
+		}
+		op := "<"
+		if field == "attachment-larger" || field == "attachmentLarger" {
+			op = ">"
+		}
+		return "EXISTS (SELECT 1 FROM attachments sa WHERE sa.message_id=m.id AND sa.size_bytes" + op + "?)", []any{size}, nil
+	case "larger", "smaller":
+		// 与邮箱配额和列表的 sizeBytes 一致，按正文及附件的存储字节数比较。
+		// 沿用邮件规则的整数单位和溢出检查，两个边界都不含等号。
+		size, ok := parseRuleSizeValue(value)
+		if !ok {
+			return "", nil, fmt.Errorf("invalid %s size (use bytes, KB, MB or GB)", field)
+		}
+		if field == "larger" {
+			return "m.size_bytes>?", []any{size}, nil
+		}
+		return "m.size_bytes<?", []any{size}, nil
+	case "newer_than", "older_than", "newerThan", "olderThan":
+		cutoff, err := messageAgeCutoff(now, value)
+		if err != nil {
+			return "", nil, err
+		}
+		if field == "newer_than" || field == "newerThan" {
+			return "m.received_at>=?", []any{messageTimestamp(cutoff)}, nil
+		}
+		return "m.received_at<?", []any{messageTimestamp(cutoff)}, nil
+	case "on":
+		// 与 after/before 共用 UTC 日历。只在 Go 中计算边界，保留 received_at
+		// 上的索引范围查询。闭区间也能表示 9999 年最后一纳秒。
+		layout, years, months, days := time.DateOnly, 0, 0, 1
+		switch len(value) {
+		case len("2006"):
+			layout, years, days = "2006", 1, 0
+		case len("2006-01"):
+			layout, months, days = "2006-01", 1, 0
+		}
+		start, err := time.Parse(layout, value)
+		if err != nil || start.Year() < 1 {
+			return "", nil, errors.New("invalid on date (use YYYY, YYYY-MM or YYYY-MM-DD)")
+		}
+		end := start.AddDate(years, months, days).Add(-time.Nanosecond)
+		return "m.received_at BETWEEN ? AND ?", []any{start.Format(messageTimestampLayout), end.Format(messageTimestampLayout)}, nil
+	case "after", "before":
+		if _, err := time.Parse("2006-01-02", value); err != nil {
+			return "", nil, fmt.Errorf("invalid %s date", field)
+		}
+		// 定宽小数确保午夜的第一秒也按时间顺序比较。
+		boundary := value + "T00:00:00.000000000Z"
+		if field == "after" {
+			return "m.received_at>=?", []any{boundary}, nil
+		}
+		return "m.received_at<?", []any{boundary}, nil
+	case "is":
+		switch strings.ToLower(value) {
+		case "read":
+			return "m.is_read=1", nil, nil
+		case "unread":
+			return "m.is_read=0", nil, nil
+		case "starred":
+			return "m.is_starred=1", nil, nil
+		case "unstarred":
+			return "m.is_starred=0", nil, nil
+		case "unlabeled":
+			return messageLabelSearchFilter(access, "", true)
+		}
+	case "has":
+		if strings.EqualFold(value, "reply-to") {
+			return a.replyToSearchPredicate("TRIM(COALESCE(m.reply_to,''))<>''"), nil, nil
+		}
+		if strings.EqualFold(value, "label") {
+			return messageLabelSearchFilter(access, "", false)
+		}
+		if strings.EqualFold(value, "attachment") {
+			return "m.has_attachments=1", nil, nil
+		}
+		if part := attachmentPartFilter(value); part != "" {
+			if !canSearchAttachmentMetadata(access) {
+				return "0", nil, nil
+			}
+			return "EXISTS (SELECT 1 FROM attachments sa WHERE sa.message_id=m.id AND " + part + ")", nil, nil
+		}
+		if types, suffix := specialAttachmentKind(value); len(types) > 0 {
+			if !canSearchAttachmentMetadata(access) {
+				return "0", nil, nil
+			}
+			placeholders := "?" + strings.Repeat(",?", len(types)-1)
+			return "EXISTS (SELECT 1 FROM attachments sa WHERE sa.message_id=m.id AND (LOWER(sa.content_type) IN (" + placeholders + ")" +
+				" OR (LOWER(sa.content_type) IN ('','application/octet-stream') AND LOWER(sa.filename) LIKE ?)))", append(types, suffix), nil
+		}
+	case "reply-to", "replyTo":
+		// Reply-To 是独立保存的原始头，可包含多个地址。不要回退到 From 或正文。
+		return a.replyToSearchPredicate(`LOWER(COALESCE(m.reply_to,'')) LIKE LOWER(?) ESCAPE '\'`), []any{"%" + escapeLike(value) + "%"}, nil
+	case "from", "to", "cc", "bcc", "participant":
+		// participant 合并两个方向。发件人是普通文本，收件人列要另做 JSON 转义。
+		var clauses []string
+		var args []any
+		if field == "from" || field == "participant" {
+			const sender = `(LOWER(m.from_addr) LIKE LOWER(?) ESCAPE '\' OR LOWER(m.from_name) LIKE LOWER(?) ESCAPE '\')`
+			like := "%" + escapeLike(value) + "%"
+			args = append(args, like, like)
+			if field == "from" {
+				return sender, args, nil
+			}
+			clauses = append(clauses, sender)
+		}
+		// 三列都是 JSON 地址列表。按入库时的转义匹配 a&b 等地址，排除空列表和 nil 切片。
+		columns := []string{"m.to_addrs", "m.cc_addrs", "m.bcc_addrs"}
+		if field == "cc" {
+			columns = columns[1:2]
+		} else if field == "bcc" {
+			columns = columns[2:]
+		}
+		literal := recipientSearchLiteral(value)
+		// & 等字符编码后会增长，再检查一次实际传给 LIKE 的模式长度。
+		if err := validateMessageSearchQuery(literal); err != nil {
+			return "", nil, err
+		}
+		like := "%" + escapeLike(literal) + "%"
+		for _, column := range columns {
+			clauses = append(clauses, column+" NOT IN ('[]','null') AND LOWER("+column+`) LIKE LOWER(?) ESCAPE '\'`)
+			args = append(args, like)
+		}
+		return "(" + strings.Join(clauses, " OR ") + ")", args, nil
+	case "body":
+		// 仅查入库纯文本，不包含 HTML 标记、附件名或摘要。结构化参数里的
+		// 双引号是字面量，不能交给会移除引号的全文短语构造器。
+		if a.messageSearchFTS && utf8.RuneCountInString(value) >= 3 && !strings.Contains(value, "\"") {
+			return `m.rowid IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?)`, []any{messageFTSPhrase(value, "body_text")}, nil
+		}
+		return `LOWER(m.body_text) LIKE LOWER(?) ESCAPE '\'`, []any{"%" + escapeLike(value) + "%"}, nil
+	case "message-id", "headerMessageId":
+		// Match an original Message-ID header, using the same expression as
+		// the existing thread reference index. The caller still scopes visibility.
+		id := normalizeMessageID(value)
+		if id == "" {
+			return "", nil, fmt.Errorf("invalid Message-ID")
+		}
+		// 先用表达式索引定位，再排除 trim 会误收的残缺和多重尖括号。
+		return "m.message_id<>'' AND lower(trim(m.message_id,'<>'))=lower(?) AND lower(m.message_id) IN (lower(?),lower(?))", []any{id, id, "<" + id + ">"}, nil
+	case "subject":
+		return `LOWER(m.subject) LIKE LOWER(?) ESCAPE '\'`, []any{"%" + escapeLike(value) + "%"}, nil
+	case "mime":
+		// 附件入库时已去掉参数。只接受完整类型或整类通配符（如 image/*），
+		// 不能把参数、半个子类型或文件扩展名当成 MIME 类型。
+		mediaType, _, err := mime.ParseMediaType(value)
+		major, subtype, ok := strings.Cut(mediaType, "/")
+		if err != nil || !ok || strings.Contains(value, ";") || strings.Contains(major, "*") || (subtype != "*" && strings.Contains(subtype, "*")) {
+			return "", nil, errors.New("invalid attachment MIME type (use type/subtype or type/*)")
+		}
+		if !canSearchAttachmentMetadata(access) {
+			return "0", nil, nil
+		}
+		if subtype == "*" {
+			return `EXISTS (SELECT 1 FROM attachments sa WHERE sa.message_id=m.id AND LOWER(sa.content_type) LIKE ? ESCAPE '\')`, []any{escapeLike(major) + "/%"}, nil
+		}
+		return `EXISTS (SELECT 1 FROM attachments sa WHERE sa.message_id=m.id AND LOWER(sa.content_type)=?)`, []any{mediaType}, nil
+	case "attachment", "filename", "filetype":
+		pattern := "%" + escapeLike(value) + "%"
+		if field == "filetype" {
+			// Only match a complete suffix. A compound extension such as tar.gz
+			// is valid, and report.pdf.bak must not match filetype:pdf.
+			ext := strings.TrimPrefix(value, ".")
+			if len(ext) >= maxAttachmentFilenameBytes {
+				return "", nil, errors.New("file extension is too long")
+			}
+			for part := range strings.SplitSeq(ext, ".") {
+				if part == "" || strings.ContainsFunc(part, func(r rune) bool {
+					return !unicode.IsLetter(r) && !unicode.IsDigit(r) && !strings.ContainsRune("_+-", r)
+				}) {
+					return "", nil, errors.New("invalid file extension")
+				}
+			}
+			pattern = "%." + escapeLike(ext)
+		}
+		if !canSearchAttachmentMetadata(access) {
+			return "0", nil, nil
+		}
+		return `EXISTS (SELECT 1 FROM attachments sa WHERE sa.message_id=m.id AND LOWER(sa.filename) LIKE LOWER(?) ESCAPE '\')`, []any{pattern}, nil
+	}
+	return "", nil, nil
+}
+
+// 仅使用服务端固定列名，所有搜索词都作为参数绑定。
+func messageSearchLike(term string, searchAttachments bool) (string, []any, error) {
+	literal := recipientSearchLiteral(term)
+	if err := validateMessageSearchQuery(literal); err != nil {
+		return "", nil, err
+	}
+	addressLike := "%" + escapeLike(literal) + "%"
+	like := "%" + escapeLike(term) + "%"
+	var clauses []string
+	var args []any
+	for _, column := range strings.Fields(webmailSearchColumns) {
+		clause := `LOWER(m.` + column + `) LIKE LOWER(?) ESCAPE '\'`
+		switch column {
+		case "to_addrs", "cc_addrs", "bcc_addrs":
+			clause = "m." + column + " NOT IN ('[]','null') AND " + clause
+			args = append(args, addressLike)
+		default:
+			args = append(args, like)
+		}
+		clauses = append(clauses, clause)
+	}
+	if searchAttachments {
+		clauses = append(clauses, `EXISTS (SELECT 1 FROM attachments sa WHERE sa.message_id=m.id AND LOWER(sa.filename) LIKE LOWER(?) ESCAPE '\')`)
+		args = append(args, like)
+	}
+	return " AND (" + strings.Join(clauses, " OR ") + ")", args, nil
+}
+
+// Search predicates that scan bodies or attachment names are expensive
+// to evaluate twice for a page and its total. Cheap structured filters can
+// instead let each query choose its own index and let the page stop at LIMIT.
+func shouldReuseSearchMatches(field, value string, access *mailboxReadAccess) bool {
+	switch field {
+	case "body":
+		return true
+	case "has":
+		types, _ := specialAttachmentKind(value)
+		return (len(types) > 0 || attachmentPartFilter(value) != "") && canSearchAttachmentMetadata(access)
+	case "attachment", "filename", "filetype", "mime", "attachment-larger", "attachment-smaller", "attachmentLarger", "attachmentSmaller":
+		return canSearchAttachmentMetadata(access)
+	default:
+		return false
+	}
+}
+
+// 每个词都要命中，但可以分布在不同字段和可见附件名中。短词不能交给 trigram，
+// 也不能因其它词走了全文索引就忽略它。引号短语在两条路径中都按一个词处理。
+func (a *App) webmailSearchFilter(q string, access *mailboxReadAccess, now time.Time) (string, []any, bool, error) {
+	searchAttachments := canSearchAttachmentMetadata(access)
+	var where strings.Builder
+	var likeTerms, ftsPhrases []string
+	var args []any
+	reuseMatches := false
+	seen := map[string]bool{}
+	for token := range messageSearchTokens(q) {
+		term := strings.TrimSpace(strings.ReplaceAll(token, "\"", ""))
+		if term == "" || seen[token] {
+			continue
+		}
+		seen[token] = true
+		// 每个不同的词都会增加 SQL 表达式深度、参数和子查询数量。
+		if len(seen) > 64 {
+			return "", nil, false, fmt.Errorf("too many search terms (maximum 64)")
+		}
+		// 仅识别未被引号包裹的字段名。空值、未知前缀和无效日期或大小保留字面搜索语义。
+		fieldToken, fieldExclude := strings.CutPrefix(token, "-")
+		if field, raw, ok := strings.Cut(fieldToken, ":"); ok {
+			if value := strings.TrimSpace(strings.ReplaceAll(raw, "\"", "")); value != "" {
+				// 只对有效字段应用排除。-42、-unknown:x 和整段带引号的词仍按原文检索。
+				field = strings.ToLower(field)
+				clause, params, err := a.messageFieldPredicate(field, value, access, now)
+				if errors.Is(err, errSearchPatternTooLong) {
+					return "", nil, false, err
+				}
+				if err == nil && clause != "" {
+					reuseMatches = reuseMatches || shouldReuseSearchMatches(field, value, access)
+					if fieldExclude {
+						clause = "NOT (" + clause + ")"
+					}
+					where.WriteString(" AND " + clause)
+					args = append(args, params...)
+					continue
+				}
+			}
+		}
+		// FTS 也索引了空地址列表的 JSON null。其子串需逐列排除空列表。
+		if !a.messageSearchFTS || utf8.RuneCountInString(term) < 3 || (len(term) <= 4 && strings.Contains("null", strings.ToLower(term))) {
+			likeTerms = append(likeTerms, term)
+			continue
+		}
+		// 启动时已核对 FTS 全部列均为 Webmail 搜索列，省去逐条匹配的列过滤。
+		reuseMatches = true
+		phrase := includeFTSRecipientLiteral(messageFTSQuotedLiteral(term), term)
+		if !searchAttachments {
+			ftsPhrases = append(ftsPhrases, phrase)
+			continue
+		}
+		// FTS5 直接返回 messages.rowid，只有命中附件名时才需要从文本 ID 反查。
+		// CROSS JOIN 固定从附件出发，避免 SQLite 反向遍历全库邮件逐封探测附件。
+		// IN 自带集合语义，正文与多个附件同时命中也只返回一封，无需 UNION 去重排序。
+		where.WriteString(` AND m.rowid IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?
+ UNION ALL SELECT am.rowid FROM attachments sa CROSS JOIN messages am ON am.id=sa.message_id
+ WHERE LOWER(sa.filename) LIKE LOWER(?) ESCAPE '\')`)
+		args = append(args, phrase, "%"+escapeLike(term)+"%")
+	}
+	if len(seen) == 0 {
+		return "", nil, false, fmt.Errorf("search query is empty")
+	}
+	// 不可搜索附件时，把所有长词交给同一次 MATCH 求交集。
+	if len(ftsPhrases) > 0 {
+		where.WriteString(` AND m.rowid IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?)`)
+		args = append(args, strings.Join(ftsPhrases, " AND "))
+	}
+	for _, term := range likeTerms {
+		clause, values, err := messageSearchLike(term, searchAttachments)
+		if err != nil {
+			return "", nil, false, err
+		}
+		where.WriteString(clause)
+		args = append(args, values...)
+	}
+	return where.String(), args, reuseMatches, nil
 }

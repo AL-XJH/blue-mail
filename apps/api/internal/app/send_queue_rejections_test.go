@@ -87,3 +87,58 @@ func TestSendQueueListsRejectedRecipients(t *testing.T) {
 		t.Fatalf("single queue load lost rejections: %+v", retried.RejectedRecipients)
 	}
 }
+
+func TestSendQueueManualRetryReplacesOnlyRetriedRejections(t *testing.T) {
+	smtp := startQueueFakeSMTP(t)
+	a, id := queueFixture(t, smtp)
+	const first = "permanent@example.test"
+	const retry = "later@example.test"
+	if _, err := a.db.Exec("UPDATE send_queue SET recipients_json=? WHERE id=?", jsonEncode([]string{first, retry}), id); err != nil {
+		t.Fatal(err)
+	}
+	smtp.setRcptCode(first, 550)
+	smtp.setRcptCode(retry, 451)
+	a.processSendQueueItem(t.Context(), id)
+	smtp.setRcptCode(retry, 550)
+	if _, err := a.db.Exec("UPDATE send_queue SET next_attempt_at='' WHERE id=?", id); err != nil {
+		t.Fatal(err)
+	}
+	a.processSendQueueItem(t.Context(), id)
+	check := func(want int) {
+		t.Helper()
+		var count, kept int
+		if err := a.db.QueryRow(`SELECT COUNT(*),COUNT(CASE WHEN recipient=? THEN 1 END) FROM delivery_events
+ WHERE queue_id=? AND provider='smtp' AND status='rejected'`, first, id).Scan(&count, &kept); err != nil || count != want || kept != 1 {
+			t.Fatalf("rejections=%d want=%d kept=%d err=%v", count, want, kept, err)
+		}
+	}
+	check(2)
+	retryRequest := func(want int) {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		a.handleAdminDeliveryQueueRetry(rec, adminSendRetryRequest(id))
+		if rec.Code != want {
+			t.Fatalf("retry status=%d want=%d body=%s", rec.Code, want, rec.Body.String())
+		}
+	}
+	retryRequest(http.StatusOK)
+	if _, err := a.db.Exec(`CREATE TRIGGER reject_cleanup BEFORE DELETE ON delivery_events BEGIN SELECT RAISE(ABORT,'unavailable'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.claimSendQueueItem(t.Context(), id); err == nil {
+		t.Fatal("claim succeeded without retiring stale rejection")
+	}
+	if status, attempts, _, _ := queueRow(t, a, id); status != "queued" || attempts != 0 {
+		t.Fatalf("failed cleanup consumed claim: %s %d", status, attempts)
+	}
+	check(2)
+	if _, err := a.db.Exec("DROP TRIGGER reject_cleanup"); err != nil {
+		t.Fatal(err)
+	}
+	smtp.setRcptCode(retry, 250)
+	a.processSendQueueItem(t.Context(), id)
+	if status, _, _, _ := queueRow(t, a, id); status != "delivered" {
+		t.Fatalf("status=%s", status)
+	}
+	check(1)
+}

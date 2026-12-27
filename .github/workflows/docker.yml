@@ -43,6 +43,10 @@ jobs:
       - name: Check shadcn/ui usage
         run: pnpm --dir apps/web run check:shadcn
 
+      - name: Test web helpers
+        working-directory: apps/web
+        run: node --test scripts/*.test.mjs
+
       - name: Build web
         run: pnpm --dir apps/web run build
 
@@ -77,6 +81,13 @@ jobs:
           version="${tag#v}"
           version="${version#.}"
           version="${version#-}"
+          # install.sh pulls the literal Git tag. Reject tags that Docker would
+          # rename, empty aliases and aliases colliding with the registry cache.
+          export LC_ALL=C
+          if [[ ! "$tag" =~ ^v[A-Za-z0-9_.-]{1,127}$ || ! "$version" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*$ || "$version" == buildcache ]]; then
+            echo "::error::Release tag and version must be usable as Docker image tags"
+            exit 1
+          fi
           release_url="https://github.com/${GITHUB_REPOSITORY}/releases/tag/${tag}"
           echo "tag=${tag}" >> "$GITHUB_OUTPUT"
           echo "version=${version}" >> "$GITHUB_OUTPUT"
@@ -142,8 +153,6 @@ jobs:
         run: |
           image="${REGISTRY}/${GITHUB_REPOSITORY}${{ matrix.suffix }}"
           echo "name=${image,,}" >> "$GITHUB_OUTPUT"
-          echo "tag=${{ needs.release.outputs.tag }}" >> "$GITHUB_OUTPUT"
-          echo "version=${{ needs.release.outputs.version }}" >> "$GITHUB_OUTPUT"
 
       - name: Docker metadata
         id: meta
@@ -151,13 +160,13 @@ jobs:
         with:
           images: ${{ steps.image.outputs.name }}
           tags: |
-            type=raw,value=${{ steps.image.outputs.tag }}
-            type=raw,value=${{ steps.image.outputs.version }}
+            type=raw,value=${{ needs.release.outputs.tag }}
+            type=raw,value=${{ needs.release.outputs.version }}
             type=raw,value=latest
             type=sha,prefix=sha-
           labels: |
             org.opencontainers.image.title=BlueMail Email ${{ matrix.name }}
-            org.opencontainers.image.version=${{ steps.image.outputs.tag }}
+            org.opencontainers.image.version=${{ needs.release.outputs.tag }}
 
       - name: Build and push
         uses: docker/build-push-action@v7
@@ -193,7 +202,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
-          tag="${{ needs.release.outputs.tag }}"
+          tag="$GITHUB_REF_NAME"
           title="BlueMail ${tag}"
           if gh release view "${tag}" >/dev/null 2>&1; then
             gh release edit "${tag}" --title "${title}" --latest

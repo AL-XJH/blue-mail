@@ -49,6 +49,9 @@ func TestMessageListCursorNormalizesLegacyOffsets(t *testing.T) {
 	if _, _, _, err := parseMessageListCursor(base64.RawURLEncoding.EncodeToString([]byte(`{"receivedAt":"not-a-time","id":"x"}`))); err == nil {
 		t.Fatal("malformed cursor should be rejected")
 	}
+	if _, _, _, err := parseMessageListCursor(strings.Repeat("a", maxMessageListCursorLength+1)); err == nil {
+		t.Fatal("oversized cursor should be rejected")
+	}
 }
 
 // R2-022：规则 size 条件的溢出必须判为非法值，不能回绕成负数让条件恒真/恒假。

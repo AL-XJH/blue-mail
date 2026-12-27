@@ -121,7 +121,7 @@ func TestSharedListThreadCountHonorsShareScope(t *testing.T) {
 	if code := owner.do("POST", "/api/me/mailbox-shares", map[string]any{
 		"mailboxId": ownerMailbox.ID, "sharedWithUserId": targetMailbox.UserID, "scope": "custom",
 		"folderIds": []string{inboxID}, "labelIds": []string{}, "includeStarred": false,
-		"allowAttachments": true, "expiresInDays": 0,
+		"allowAttachments": false, "expiresInDays": 0,
 	}, &share); code != http.StatusCreated {
 		t.Fatalf("create share=%d", code)
 	}
@@ -178,4 +178,44 @@ func TestSharedListThreadCountHonorsShareScope(t *testing.T) {
 	if sharedThreads.Items[0].ThreadCount != 1 {
 		t.Fatalf("shared /mail/threads threadCount=%d, want 1 (unshared Sent must not be counted)", sharedThreads.Items[0].ThreadCount)
 	}
+	// 同一会话中的隐藏正文、附件名和外部导入邮件均不能触发共享列表命中。
+	if _, err := a.db.Exec("INSERT INTO attachments(id,message_id,filename,content_type,size_bytes,storage_path,created_at) VALUES('hidden-file',?,'confidential-Q3.pdf','application/pdf',42,'','')", inboxMessageID); err != nil {
+		t.Fatal(err)
+	}
+	insertExternalIMAPPendingTestAccount(t, a, "thread_external", ownerMailbox.UserID, ownerMailbox.ID)
+	imported := insert(inboxID, "onlyexternal")
+	if _, err := a.db.Exec("INSERT INTO external_imap_messages(account_id,remote_folder,uid_validity,uid,message_id,local_message_id,is_read,created_at,updated_at) VALUES('thread_external','INBOX',1,1,'<onlyexternal@example.test>',?,0,'','')", imported); err != nil {
+		t.Fatal(err)
+	}
+	base := "/api/mail/threads?mailboxId=" + ownerMailbox.ID + "&"
+	for _, q := range []string{"q=thread-sent", "q=confidential", "attachment=confidential", "q=Q3"} {
+		if got := getMailMessagePage(t, owner, base+q); len(got.Items) != 1 || got.Items[0].ThreadCount != 3 {
+			t.Fatalf("owner %s: %+v", q, got)
+		}
+		assertMailMessageIDs(t, getMailMessagePage(t, target, base+q).Items, nil)
+	}
+	for _, reader := range []*testClient{owner, target} {
+		assertMailMessageIDs(t, getMailMessagePage(t, reader, base+"q=onlyexternal").Items, nil)
+	}
+	assertMailMessageIDs(t, getMailMessagePage(t, target, base+"q=thread-inbox&from=sender").Items, []string{inboxMessageID})
+
+	// 搜索标记只能来自可见成员，不能通过 ID 推断未共享的文件夹、附件名或导入件。
+	for _, query := range []string{"q=thread-sent", "attachment=confidential", "q=onlyexternal", "q=thread-inbox&participant=sender"} {
+		var detail struct {
+			Items   []MailMessage
+			Matches []string `json:"matchedMessageIds"`
+		}
+		if code := target.do("GET", "/api/mail/messages/"+inboxMessageID+"/thread?"+query, nil, &detail); code != http.StatusOK {
+			t.Fatalf("%s status=%d", query, code)
+		}
+		assertMailMessageIDs(t, detail.Items, []string{inboxMessageID})
+		if query == "q=thread-inbox&participant=sender" {
+			if len(detail.Matches) != 1 || detail.Matches[0] != inboxMessageID {
+				t.Errorf("visible matches=%v", detail.Matches)
+			}
+		} else if detail.Matches == nil || len(detail.Matches) != 0 {
+			t.Errorf("%s matches=%#v", query, detail.Matches)
+		}
+	}
+
 }

@@ -17,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -63,7 +64,87 @@ const (
 	maxMIMEMultipartDepth = 10
 	maxMIMEParts          = 1000
 	maxMIMEPartBytes      = 64 << 20
+	// Per-part limits alone allow a single message to retain up to 64 GiB of
+	// decoded attachments. Cap aggregate decoded data before storing it in memory.
+	maxMIMEMessageBytes = 128 << 20
+	// Allow for transfer encoding and headers while bounding the raw file read.
+	maxMaildirRawMessageBytes = 2 * maxMIMEMessageBytes
 )
+
+var errMaildirRawMessageTooLarge = errors.New("maildir message exceeds raw size limit")
+
+func readMaildirRawMessage(root *os.Root, rel string, limit int64) ([]byte, error) {
+	file, err := openMaildirMessage(root, rel)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, errMaildirMessageNotRegular
+	}
+	return readMaildirRawBytes(file, info.Size(), limit)
+}
+
+func readMaildirRawBytes(r io.Reader, size, limit int64) ([]byte, error) {
+	if size > limit {
+		return nil, errMaildirRawMessageTooLarge
+	}
+	// ReadFrom needs MinRead bytes free for the final EOF probe. Stat is only
+	// a capacity hint: a delivery can still shrink or grow after the check.
+	var raw bytes.Buffer
+	raw.Grow(int(min(size, maxMaildirRawMessageBytes)) + bytes.MinRead + 1)
+	n, err := raw.ReadFrom(io.LimitReader(r, limit+1))
+	if n > limit {
+		return nil, errMaildirRawMessageTooLarge
+	}
+	return raw.Bytes(), err
+}
+
+func (a *App) readMaildirImportFile(mb maildirMailbox, path string) ([]byte, error) {
+	base := strings.TrimSpace(a.config().MaildirRoot)
+	mailboxRel := ""
+	if base == "" {
+		// Standalone callers can import a file directly without a configured worker.
+		base = filepath.Dir(path)
+	} else if mb.Domain != "" && mb.LocalPart != "" {
+		mailboxRel = filepath.Join(mb.Domain, mb.LocalPart, "Maildir")
+		if !filepath.IsLocal(mailboxRel) || filepath.Base(mb.Domain) != mb.Domain || filepath.Base(mb.LocalPart) != mb.LocalPart || mb.Domain == ".." || mb.LocalPart == ".." {
+			return nil, errMaildirPathOutsideRoot
+		}
+	}
+	base, err := filepath.Abs(base)
+	if err != nil {
+		return nil, err
+	}
+	path, err = filepath.Abs(path)
+	if err != nil {
+		return nil, err
+	}
+	rel, err := filepath.Rel(filepath.Join(base, mailboxRel), path)
+	if err != nil {
+		return nil, err
+	}
+	if rel == "." || !filepath.IsLocal(rel) {
+		return nil, errMaildirPathOutsideRoot
+	}
+	root, err := os.OpenRoot(base)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	if mailboxRel != "" {
+		root, err = root.OpenRoot(mailboxRel)
+		if err != nil {
+			return nil, err
+		}
+		defer root.Close()
+	}
+	return readMaildirRawMessage(root, rel, maxMaildirRawMessageBytes)
+}
 
 type maildirDirectorySignature struct {
 	Exists      bool
@@ -161,7 +242,9 @@ func (a *App) syncMaildirOnceDetailed(ctx context.Context) (maildirSyncCounts, e
 		signature maildirDirectorySignature
 	}
 	pending := make([]pendingDirectory, 0, len(targets))
+	unchanged := make(map[maildirCheck]bool)
 	unscannedDirs := make(map[string]struct{})
+	directorySnapshots := make(map[string]map[string]maildirDirectorySignature)
 	counts := maildirSyncCounts{}
 	for _, target := range targets {
 		select {
@@ -171,6 +254,12 @@ func (a *App) syncMaildirOnceDetailed(ctx context.Context) (maildirSyncCounts, e
 		}
 		counts.DirectoriesChecked++
 		signature, err := statMaildirDirectory(target.Directory)
+		if !target.Mailbox.Unregistered {
+			if directorySnapshots[target.Mailbox.ID] == nil {
+				directorySnapshots[target.Mailbox.ID] = make(map[string]maildirDirectorySignature)
+			}
+			directorySnapshots[target.Mailbox.ID][target.Directory] = signature
+		}
 		if err != nil {
 			// 单个目录 stat 失败（用户被删、权限、NFS 抖动）不应该让整轮同步失败：
 			// 以前这里直接 return，一个坏目录会让所有邮箱此后每 5 秒都同步不了。
@@ -181,23 +270,21 @@ func (a *App) syncMaildirOnceDetailed(ctx context.Context) (maildirSyncCounts, e
 			delete(a.maildirDirs, target.Directory)
 			continue
 		}
-		previous, known := a.maildirDirs[target.Directory]
-		if !fullScan && known && previous == signature {
-			// 目录 mtime 没变不代表没事：外部 MUA 在同一个时钟 tick 内把文件
-			// 改名（去 S 标记、加星）时，目录 mtime 和上一轮一模一样。只凭签名
-			// 跳过，这次改名要等下一次全量扫描（约 100 秒）才被看见。
-			// 这里只做一个廉价的核对：库里面向该目录的文件是否都还在。
-			missing, err := a.maildirDirectoryHasMissingFiles(ctx, target.Directory, target.Folder.ID)
-			if err != nil {
-				return counts, err
-			}
-			if !missing {
-				continue
-			}
+		if previous, known := a.maildirDirs[target.Directory]; !fullScan && known && previous == signature {
+			unchanged[maildirCheck{target.Folder.ID, target.Directory}] = true
 		}
-		counts.DirectoriesScanned++
 		pending = append(pending, pendingDirectory{target: target, signature: signature})
 	}
+	if len(unchanged) > 0 {
+		if err := a.checkMaildirFiles(ctx, unchanged, targets); err != nil {
+			return counts, err
+		}
+		// 保持原扫描顺序，目录签名变化或查到文件消失时才重扫。
+		pending = slices.DeleteFunc(pending, func(item pendingDirectory) bool {
+			return unchanged[maildirCheck{item.target.Folder.ID, item.target.Directory}]
+		})
+	}
+	counts.DirectoriesScanned = len(pending)
 
 	knownFiles := map[string]knownMaildirFile{}
 	if len(pending) > 0 {
@@ -254,11 +341,13 @@ func (a *App) syncMaildirOnceDetailed(ctx context.Context) (maildirSyncCounts, e
 		rows.Close()
 	}
 	seenFiles := make(map[string]struct{}, len(knownFiles))
-	scannedDirs := make(map[string]struct{}, len(pending))
+	scannedDirs := make(map[string]string, len(pending))
+	type failedImportKey struct{ mailboxID, name string }
+	failedImports := make(map[failedImportKey][]string)
 	for _, item := range pending {
 		target := item.target
 		dir := target.Directory
-		scannedDirs[dir] = struct{}{}
+		scannedDirs[dir] = target.Mailbox.ID
 		entries, err := os.ReadDir(dir)
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			// 单个目录读不了（权限、NFS 抖动、目录被删）不能让整轮同步失败，
@@ -270,6 +359,7 @@ func (a *App) syncMaildirOnceDetailed(ctx context.Context) (maildirSyncCounts, e
 			a.log.Warn("skip unreadable maildir directory", "dir", dir, "error", err)
 			continue
 		}
+		retryMove := false
 		for _, entry := range entries {
 			if entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
 				continue
@@ -316,6 +406,18 @@ func (a *App) syncMaildirOnceDetailed(ctx context.Context) (maildirSyncCounts, e
 			if err != nil {
 				counts.FileErrors++
 				counts.fileErrorDetails = append(counts.fileErrorDetails, fmt.Sprintf("%s: %v", path, err))
+				// 新文件已找到，认领失败时不能把消失的旧路径当成外部删除。
+				// 只保护这封邮件，并强制下一轮重扫目标目录，否则源目录
+				// 会先因缺文件而重扫，目标目录却因签名未变被跳过。
+				var moveErr *maildirMoveSyncError
+				if errors.As(err, &moveErr) {
+					seenFiles[moveErr.previousPath] = struct{}{}
+					retryMove = true
+				} else if name := maildirUniqueName(path); name != "" {
+					// 打开文件或解析 MIME 失败时尚未查到旧行。记下不随标记变化的文件名。
+					key := failedImportKey{target.Mailbox.ID, name}
+					failedImports[key] = append(failedImports[key], dir)
+				}
 				a.log.Warn("maildir file import failed", "path", path, "error", err)
 				continue
 			}
@@ -340,10 +442,27 @@ func (a *App) syncMaildirOnceDetailed(ctx context.Context) (maildirSyncCounts, e
 		}
 		// 单个坏文件不能让整个目录每 5 秒重解析一遍：目录签名没变就保留
 		// 缓存，坏文件靠周期性全量扫描重试；只有目录真的变了才清缓存。
-		if after == item.signature {
+		if !retryMove && after == item.signature {
 			a.maildirDirs[dir] = after
 		} else {
 			delete(a.maildirDirs, dir)
+		}
+	}
+	if len(failedImports) > 0 {
+		// 客户端改名后若新文件暂时不可读，不能把旧路径消失当成删除。
+		// 只保护同一邮箱内可能被改名的行，其他坏文件仍由周期性全扫重试。
+		for path, state := range knownFiles {
+			if _, seen := seenFiles[path]; seen || state.MailboxID == "" {
+				continue
+			}
+			dirs := failedImports[failedImportKey{state.MailboxID, maildirUniqueName(path)}]
+			if len(dirs) == 0 {
+				continue
+			}
+			seenFiles[path] = struct{}{}
+			for _, dir := range dirs {
+				delete(a.maildirDirs, dir)
+			}
 		}
 	}
 	if fullScan {
@@ -368,7 +487,7 @@ func (a *App) syncMaildirOnceDetailed(ctx context.Context) (maildirSyncCounts, e
 	for _, detail := range backfillErrors {
 		counts.fileErrorDetails = append(counts.fileErrorDetails, detail)
 	}
-	cleaned, cleanedMailboxIDs, err := a.cleanupMissingMaildirMessages(ctx, seenFiles, scannedDirs, unscannedDirs, fullScan)
+	cleaned, cleanedMailboxIDs, err := a.cleanupMissingMaildirMessages(ctx, seenFiles, scannedDirs, unscannedDirs, fullScan, directorySnapshots)
 	// cleanup 可能已经提交了部分 DELETE 才报错，这些删除同样要计数并通知
 	// 客户端，否则界面会一直显示已经不存在的邮件。
 	counts.Cleaned += cleaned
@@ -394,52 +513,79 @@ func maildirFolderIsExternalMirror(name string) bool {
 	return strings.HasPrefix(name, "外部 · ") || legacyExternalMirrorFolderPattern.MatchString(name)
 }
 
-// pruneOrphanExternalMirrorFolders removes empty mirror folders whose owning
-// account/state is gone. This is the cleanup half of the guard in
-// discoverMaildirFolders: old releases left `.External …` directories on disk
-// when an account was deleted, and adopting them again would recreate phantom
-// folders in the sidebar. Only truly empty directories are removed; a directory
-// with any file is left untouched for manual recovery.
-func (a *App) pruneOrphanExternalMirrorFolders(ctx context.Context, mailboxID string) {
-	rows, err := a.db.QueryContext(ctx, `SELECT f.id,f.name FROM folders f
-		WHERE f.mailbox_id=? AND (f.name LIKE '外部 · %' OR f.name LIKE 'External %')
-		AND NOT EXISTS (SELECT 1 FROM external_imap_folder_states s WHERE s.local_folder_id=f.id)
-		AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.folder_id=f.id)`, mailboxID)
-	if err != nil {
-		a.log.Warn("failed to list orphan external mirror folders", "mailbox", mailboxID, "error", err)
-		return
-	}
-	type orphan struct{ id, name string }
-	items := []orphan{}
-	for rows.Next() {
-		var item orphan
-		if err := rows.Scan(&item.id, &item.name); err == nil {
-			items = append(items, item)
+// 每批一次读取扫描目标和可能失去账号的空镜像。普通文件夹不执行镜像子查询，
+// 关闭行游标后才检查磁盘、删除空镜像，以免持有连接时再次访问数据库。
+func (a *App) maildirScanFolders(ctx context.Context, mailboxes []maildirMailbox) (map[string][]maildirFolder, error) {
+	ids := make([]any, 0, len(mailboxes))
+	for _, mb := range mailboxes {
+		if !mb.Unregistered {
+			ids = append(ids, mb.ID)
 		}
 	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return
-	}
-	for _, item := range items {
-		if !maildirFolderIsExternalMirror(item.name) {
-			continue
-		}
-		if !a.externalMirrorMaildirFolderEmpty(ctx, mailboxID, item.name) {
-			a.log.Warn("keeping non-empty orphan external mirror folder", "mailbox", mailboxID, "folder", item.name)
-			continue
-		}
-		res, err := a.db.ExecContext(ctx, `DELETE FROM folders WHERE id=? AND mailbox_id=?
-			AND NOT EXISTS (SELECT 1 FROM messages WHERE folder_id=?)
-			AND NOT EXISTS (SELECT 1 FROM external_imap_folder_states WHERE local_folder_id=?)`, item.id, mailboxID, item.id, item.id)
+	byMailbox := make(map[string][]maildirFolder, len(ids))
+	var candidates map[string]bool
+	for batch := range slices.Chunk(ids, 128) {
+		rows, err := a.db.QueryContext(ctx, `SELECT f.mailbox_id,f.id,f.name,f.role,
+			CASE WHEN f.name LIKE '外部 · %' OR f.name LIKE 'External %' THEN
+				NOT EXISTS (SELECT 1 FROM external_imap_folder_states s WHERE s.local_folder_id=f.id)
+				AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.folder_id=f.id)
+			ELSE FALSE END
+			FROM folders f WHERE f.mailbox_id IN (?`+strings.Repeat(",?", len(batch)-1)+") ORDER BY f.mailbox_id,f.name", batch...)
 		if err != nil {
-			a.log.Warn("failed to remove orphan external mirror folder row", "folder", item.id, "error", err)
-			continue
+			return nil, err
 		}
-		if affected, _ := res.RowsAffected(); affected > 0 {
-			a.removeExternalMirrorMaildirDir(ctx, mailboxID, item.name)
+		for rows.Next() {
+			var mailboxID string
+			var f maildirFolder
+			var candidate bool
+			if err := rows.Scan(&mailboxID, &f.ID, &f.Name, &f.Role, &candidate); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			byMailbox[mailboxID] = append(byMailbox[mailboxID], f)
+			if candidate && maildirFolderIsExternalMirror(f.Name) {
+				if candidates == nil {
+					candidates = make(map[string]bool)
+				}
+				candidates[f.ID] = true
+			}
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		if err := rows.Close(); err != nil {
+			return nil, err
 		}
 	}
+	if len(candidates) > 0 {
+		for mailboxID, folders := range byMailbox {
+			byMailbox[mailboxID] = slices.DeleteFunc(folders, func(f maildirFolder) bool {
+				return candidates[f.ID] && a.pruneOrphanExternalMirrorFolder(ctx, mailboxID, f)
+			})
+		}
+	}
+	return byMailbox, nil
+}
+
+// 只在磁盘为空且删除时仍无邮件和映射引用时，才从本轮扫描目标中移除。
+func (a *App) pruneOrphanExternalMirrorFolder(ctx context.Context, mailboxID string, f maildirFolder) bool {
+	if !a.externalMirrorMaildirFolderEmpty(ctx, mailboxID, f.Name) {
+		a.log.Warn("keeping non-empty orphan external mirror folder", "mailbox", mailboxID, "folder", f.Name)
+		return false
+	}
+	res, err := a.db.ExecContext(ctx, `DELETE FROM folders WHERE id=? AND mailbox_id=?
+		AND NOT EXISTS (SELECT 1 FROM messages WHERE folder_id=?)
+		AND NOT EXISTS (SELECT 1 FROM external_imap_folder_states WHERE local_folder_id=?)`, f.ID, mailboxID, f.ID, f.ID)
+	if err != nil {
+		a.log.Warn("failed to remove orphan external mirror folder row", "folder", f.ID, "error", err)
+		return false
+	}
+	if affected, err := res.RowsAffected(); err != nil || affected == 0 {
+		return false
+	}
+	a.removeMaildirFolderIfEmpty(mailboxID, f.Name)
+	return true
 }
 
 func (a *App) externalMirrorMaildirFolderEmpty(ctx context.Context, mailboxID, folderName string) bool {
@@ -456,32 +602,8 @@ func (a *App) externalMirrorMaildirFolderEmpty(ctx context.Context, mailboxID, f
 	if ok, err := pathIsUnderRoot(base, dir); err != nil || !ok {
 		return false
 	}
-	info, err := os.Stat(dir)
-	if errors.Is(err, os.ErrNotExist) {
-		return true
-	}
-	if err != nil || !info.IsDir() {
-		return false
-	}
-	// Walk the whole tree: a Maildir++ parent may only contain child folders
-	// (e.g. `.外部 · Gmail · [Gmail]/所有邮件`). Ignore Dovecot's own metadata,
-	// but any real message file anywhere means the tree is not empty.
-	hasData := false
-	walkErr := filepath.Walk(dir, func(_ string, info os.FileInfo, err error) error {
-		if err != nil {
-			return err
-		}
-		if !info.Mode().IsRegular() {
-			return nil
-		}
-		name := info.Name()
-		if strings.HasPrefix(name, "dovecot") || name == "maildirfolder" {
-			return nil
-		}
-		hasData = true
-		return nil
-	})
-	return walkErr == nil && !hasData
+	_, empty := emptyMaildirEntries(dir)
+	return empty
 }
 
 // discoverMaildirFolders adopts folders a mail client created directly on disk.
@@ -502,8 +624,15 @@ func (a *App) discoverMaildirFolders(ctx context.Context, mailboxID, base string
 		return known, nil
 	}
 	existing := make(map[string]bool, len(known))
+	// ReadDir 只列出顶层目录。一次记录带 / 的已知路径的首段，避免每个
+	// 目录都遍历全部文件夹并反复转换大小写。Maildir++ 的 Parent.Child 仍是扁平名。
+	parents := make(map[string]bool)
 	for _, folder := range known {
-		existing[strings.ToLower(strings.TrimPrefix(strings.TrimSpace(folder.Name), "."))] = true
+		key := strings.ToLower(strings.TrimSpace(folder.Name))
+		existing[strings.TrimPrefix(key, ".")] = true
+		if parent, _, nested := strings.Cut(key, "/"); nested && parent != "" {
+			parents[parent] = true
+		}
 	}
 	out := known
 	for _, entry := range entries {
@@ -514,7 +643,8 @@ func (a *App) discoverMaildirFolders(ctx context.Context, mailboxID, base string
 			continue
 		}
 		name = strings.TrimSpace(strings.TrimPrefix(name, "."))
-		if name == "" || strings.HasPrefix(strings.ToLower(name), "dovecot") {
+		key := strings.ToLower(name)
+		if name == "" || strings.HasPrefix(key, "dovecot") {
 			continue
 		}
 		// 与 API 建文件夹同一套校验。保留名（已删除/已发送/收件箱…）以前会被
@@ -541,13 +671,12 @@ func (a *App) discoverMaildirFolders(ctx context.Context, mailboxID, base string
 		//
 		// 必须在 existing 检查之前跑：旧版本已经把它写进 known/folders 时，
 		// 先命中 existing 就永远不会清理这个幽灵行。
-		if maildirFolderIsParentOfKnown(name, known) {
-			if a.removeGhostMirrorParentFolder(ctx, mailboxID, name, known) {
+		if parents[key] {
+			if existing[key] && a.removeGhostMirrorParentFolder(ctx, mailboxID, name, known) {
 				out = filterMaildirFolder(out, name)
 			}
 			continue
 		}
-		key := strings.ToLower(name)
 		if existing[key] {
 			continue
 		}
@@ -557,7 +686,7 @@ func (a *App) discoverMaildirFolders(ctx context.Context, mailboxID, base string
 		// 空目录顺手清掉；非空目录保留，避免误删尚未入库的用户数据。
 		if maildirFolderIsExternalMirror(name) {
 			if a.externalMirrorMaildirFolderEmpty(ctx, mailboxID, name) {
-				a.removeExternalMirrorMaildirDir(ctx, mailboxID, name)
+				a.removeMaildirFolderIfEmpty(mailboxID, name)
 			}
 			continue
 		}
@@ -567,27 +696,9 @@ func (a *App) discoverMaildirFolders(ctx context.Context, mailboxID, base string
 			continue
 		}
 		existing[key] = true
-		out = append(out, maildirFolder{ID: id, Name: name, Role: strings.ToLower(name)})
+		out = append(out, maildirFolder{ID: id, Name: name, Role: key})
 	}
 	return out, nil
-}
-
-// maildirFolderIsParentOfKnown 判断顶层目录名是不是某个已知文件夹的上级路径。
-// 只对「已知文件夹名里含 /」这种情况成立——镜像文件夹名由远端名拼接而成，
-// Gmail 分层标签（Work/2026）、Outlook/QQ 子文件夹都会带 /，落盘后变成多级
-// 目录；客户端自己建的嵌套文件夹在 maildir++ 里是 `.Parent.Child` 扁平名，
-// 不会命中这条。
-func maildirFolderIsParentOfKnown(name string, known []maildirFolder) bool {
-	prefix := strings.ToLower(strings.TrimSpace(name)) + "/"
-	if prefix == "/" {
-		return false
-	}
-	for _, folder := range known {
-		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(folder.Name)), prefix) {
-			return true
-		}
-	}
-	return false
 }
 
 func filterMaildirFolder(items []maildirFolder, name string) []maildirFolder {
@@ -647,6 +758,10 @@ func (a *App) removeEmptyExternalMirrorParentDir(ctx context.Context, mailboxID,
 }
 
 func (a *App) maildirScanTargets(ctx context.Context, root string, mailboxes []maildirMailbox) ([]maildirScanTarget, error) {
+	byMailbox, err := a.maildirScanFolders(ctx, mailboxes)
+	if err != nil {
+		return nil, err
+	}
 	targets := make([]maildirScanTarget, 0, len(mailboxes)*2)
 	for _, mb := range mailboxes {
 		base := filepath.Join(root, mb.Domain, mb.LocalPart, "Maildir")
@@ -656,12 +771,7 @@ func (a *App) maildirScanTargets(ctx context.Context, root string, mailboxes []m
 			}
 			continue
 		}
-		a.pruneOrphanExternalMirrorFolders(ctx, mb.ID)
-		folders, err := a.maildirFolders(ctx, mb.ID)
-		if err != nil {
-			return nil, err
-		}
-		folders, err = a.discoverMaildirFolders(ctx, mb.ID, base, folders)
+		folders, err := a.discoverMaildirFolders(ctx, mb.ID, base, byMailbox[mb.ID])
 		if err != nil {
 			return nil, err
 		}
@@ -698,59 +808,41 @@ func statMaildirDirectory(path string) (maildirDirectorySignature, error) {
 	return maildirDirectorySignature{Exists: true, ModTimeNano: info.ModTime().UnixNano(), Size: info.Size()}, nil
 }
 
-// knownMaildirFilesInFolders 是 knownMaildirFiles 的范围版：只查指定文件夹。
-// 文件夹太多（一次全量扫描）时退回全表，避免拼出几百个占位符。
+// 扫描目录多时分批绑定文件夹 ID。增量扫描也可能超过 64 个文件夹，
+// 不能因此把未扫描邮箱和 catch-all 的全部原文路径载入内存。
 func (a *App) knownMaildirFilesInFolders(ctx context.Context, folderIDs []string) (map[string]knownMaildirFile, error) {
-	if len(folderIDs) == 0 {
-		return map[string]knownMaildirFile{}, nil
-	}
-	if len(folderIDs) > 64 {
-		return a.knownMaildirFiles(ctx)
-	}
-	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(folderIDs)), ",")
-	args := make([]any, 0, len(folderIDs))
-	for _, id := range folderIDs {
-		args = append(args, id)
-	}
-	rows, err := a.db.QueryContext(ctx, `SELECT COALESCE(mailbox_id,''),COALESCE(folder_id,''),raw_path,is_read,is_starred FROM messages WHERE raw_path<>'' AND folder_id IN (`+placeholders+`)`, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	files := map[string]knownMaildirFile{}
-	for rows.Next() {
-		var path string
-		var state knownMaildirFile
-		var read, starred int
-		if err := rows.Scan(&state.MailboxID, &state.FolderID, &path, &read, &starred); err != nil {
+	files := make(map[string]knownMaildirFile)
+	for batch := range slices.Chunk(folderIDs, 128) {
+		args := make([]any, len(batch))
+		for i, id := range batch {
+			args[i] = id
+		}
+		rows, err := a.db.QueryContext(ctx, `SELECT COALESCE(mailbox_id,''),folder_id,raw_path,is_read,is_starred
+			FROM messages WHERE raw_path<>'' AND folder_id IN (?`+strings.Repeat(",?", len(batch)-1)+")", args...)
+		if err != nil {
 			return nil, err
 		}
-		state.IsRead = intBool(read)
-		state.IsStarred = intBool(starred)
-		files[path] = state
-	}
-	return files, rows.Err()
-}
-
-func (a *App) knownMaildirFiles(ctx context.Context) (map[string]knownMaildirFile, error) {
-	rows, err := a.db.QueryContext(ctx, `SELECT COALESCE(mailbox_id,''),COALESCE(folder_id,''),raw_path,is_read,is_starred FROM messages WHERE raw_path<>''`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	files := map[string]knownMaildirFile{}
-	for rows.Next() {
-		var path string
-		var state knownMaildirFile
-		var read, starred int
-		if err := rows.Scan(&state.MailboxID, &state.FolderID, &path, &read, &starred); err != nil {
+		for rows.Next() {
+			var path string
+			var state knownMaildirFile
+			var read, starred int
+			if err := rows.Scan(&state.MailboxID, &state.FolderID, &path, &read, &starred); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			state.IsRead = intBool(read)
+			state.IsStarred = intBool(starred)
+			files[path] = state
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
 			return nil, err
 		}
-		state.IsRead = intBool(read)
-		state.IsStarred = intBool(starred)
-		files[path] = state
+		if err := rows.Close(); err != nil {
+			return nil, err
+		}
 	}
-	return files, rows.Err()
+	return files, nil
 }
 
 // syncKnownMaildirFileState 同步一个已知文件（路径已在库里）的状态。
@@ -769,41 +861,77 @@ func (a *App) syncKnownMaildirFileState(ctx context.Context, mb maildirMailbox, 
 	return true, updated, err
 }
 
-// maildirDirectoryHasMissingFiles 判断库里属于 folderID 的文件是否已不在磁盘上。
-//
-// 它只在一个场景被调用：目录 mtime 没变、准备跳过这个目录之前。外部 MUA 在
-// 同一时钟 tick 内改名文件时 mtime 不会变，但旧路径会立刻消失——这正是
-// 「跳过就会漏掉」的精确信号。文件都在就返回 false，目录照常跳过。
-//
-// 只查这一个文件夹的行：以前每个「签名未变」的目录都扫一遍 messages 全表，
-// 33 个文件夹 → 66 个目录，邮件量上去后每 5 秒固定几百毫秒，还会和 web 请求
-// 抢 SQLite 的单连接。catch-all（folder_id/mailbox_id 均为 NULL）另走一条小查询。
-func (a *App) maildirDirectoryHasMissingFiles(ctx context.Context, dir, folderID string) (bool, error) {
-	prefix := dir + string(filepath.Separator)
-	query := `SELECT raw_path FROM messages WHERE folder_id=? AND raw_path<>''`
-	args := []any{folderID}
-	if folderID == "" {
-		query = `SELECT raw_path FROM messages WHERE folder_id IS NULL AND mailbox_id IS NULL AND raw_path<>''`
-		args = nil
-	}
-	rows, err := a.db.QueryContext(ctx, query, args...)
-	if err != nil {
-		return false, err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var path string
-		if err := rows.Scan(&path); err != nil {
-			return false, err
+type maildirCheck struct {
+	folderID, dir string
+}
+
+// 外部客户端在同一时钟刻度内改名时，目录签名可能不变。按文件夹成批查询，
+// new 和 cur 共用一遍路径扫描。发现缺失后从可跳过的目录中移除，继续核对其它目录。
+func (a *App) checkMaildirFiles(ctx context.Context, unchanged map[maildirCheck]bool, targets []maildirScanTarget) error {
+	// 跨文件夹移动也可能命中目录签名缓存。即使源文件夹的 new 和 cur 都已
+	// 排入扫描，只要邮箱内仍有跳过的目录，就要检查源路径是否消失。
+	cached := map[string][]maildirCheck{}
+	active := make(map[maildirCheck]bool, len(targets))
+	for _, target := range targets {
+		key := maildirCheck{target.Folder.ID, target.Directory}
+		active[key] = true
+		if unchanged[key] && a.maildirDirs[key.dir].Exists && !target.Mailbox.Unregistered {
+			cached[target.Mailbox.ID] = append(cached[target.Mailbox.ID], key)
 		}
-		if !strings.HasPrefix(path, prefix) {
+	}
+	owners := map[string]string{}
+	var ids []any
+	for _, target := range targets {
+		id := target.Folder.ID
+		if _, seen := owners[id]; seen {
 			continue
 		}
-		if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
-			return true, rows.Close()
+		if !unchanged[maildirCheck{id, target.Directory}] && len(cached[target.Mailbox.ID]) == 0 {
+			continue
+		}
+		owners[id] = target.Mailbox.ID
+		if id != "" {
+			ids = append(ids, id)
 		}
 	}
-	return false, rows.Err()
+	check := func(query string, args ...any) error {
+		rows, err := a.db.QueryContext(ctx, query, args...)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var folderID, path string
+			if err := rows.Scan(&folderID, &path); err != nil {
+				return err
+			}
+			key := maildirCheck{folderID, filepath.Dir(path)}
+			mailbox := owners[folderID]
+			if !active[key] || (!unchanged[key] && len(cached[mailbox]) == 0) {
+				continue
+			}
+			if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+				delete(unchanged, key)
+				// 客户端跨目录移动时还可能重命名文件。按邮箱重扫已有目录，
+				// 让正常认领流程在 cleanup 之前按 Message-ID 和文件名匹配。
+				for _, dest := range cached[mailbox] {
+					delete(unchanged, dest)
+				}
+				delete(cached, mailbox)
+			}
+		}
+		return rows.Err()
+	}
+	for batch := range slices.Chunk(ids, 128) {
+		if err := check(`SELECT folder_id,raw_path FROM messages WHERE raw_path<>'' AND folder_id IN (?`+strings.Repeat(",?", len(batch)-1)+")", batch...); err != nil {
+			return err
+		}
+	}
+	// 所有 catch-all 域共享一个查询，仍按目录区分。
+	if _, seen := owners[""]; seen {
+		return check(`SELECT '',raw_path FROM messages WHERE folder_id IS NULL AND mailbox_id IS NULL AND raw_path<>''`)
+	}
+	return nil
 }
 
 func (a *App) maildirMailboxes(ctx context.Context) ([]maildirMailbox, error) {
@@ -850,7 +978,7 @@ func (a *App) maildirMailboxes(ctx context.Context) ([]maildirMailbox, error) {
 }
 
 func (a *App) syncUnregisteredMaildirFile(ctx context.Context, mb maildirMailbox, path string) (bool, error) {
-	raw, err := os.ReadFile(path)
+	raw, err := a.readMaildirImportFile(mb, path)
 	if err != nil {
 		return false, err
 	}
@@ -887,28 +1015,10 @@ func (a *App) syncUnregisteredMaildirFile(ctx context.Context, mb maildirMailbox
 	if exists, err := a.unregisteredMaildirMessageExists(ctx, path, msg.MessageID, msg.RecipientAddr); err != nil {
 		return false, err
 	} else if exists {
-		a.attachUnregisteredMaildirRawPathToExisting(ctx, path, msg.MessageID, msg.RecipientAddr)
 		return false, nil
 	}
 	_, err = a.insertMessage(ctx, msg, attachments)
 	return err == nil, err
-}
-
-func (a *App) maildirFolders(ctx context.Context, mailboxID string) ([]maildirFolder, error) {
-	rows, err := a.db.QueryContext(ctx, `SELECT id,name,role FROM folders WHERE mailbox_id=?`, mailboxID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []maildirFolder
-	for rows.Next() {
-		var f maildirFolder
-		if err := rows.Scan(&f.ID, &f.Name, &f.Role); err != nil {
-			return nil, err
-		}
-		out = append(out, f)
-	}
-	return out, rows.Err()
 }
 
 func maildirFolderPath(base, folder string) string {
@@ -925,11 +1035,16 @@ func maildirFolderPath(base, folder string) string {
 // ok 表示导入了一封新邮件；changedExisting 表示库里已有的行被改写了（flag
 // 变更或改名认领）——调用方要据此通知客户端，否则外部 MUA 的改动推不出去。
 func (a *App) syncMaildirFile(ctx context.Context, mb maildirMailbox, folder maildirFolder, path string) (ok bool, changedExisting bool, err error) {
-	raw, err := os.ReadFile(path)
+	raw, err := a.readMaildirImportFile(mb, path)
 	if err != nil {
 		return false, false, err
 	}
-	msg, attachments, err := a.parseMaildirMessage(raw, mb.Address)
+	// 尚未填写收件人的草稿不能套用入站邮件的地址回退，否则下次发送会多投给自己。
+	fallbackTo := mb.Address
+	if strings.EqualFold(folder.Name, "Drafts") || strings.EqualFold(folder.Role, "drafts") {
+		fallbackTo = ""
+	}
+	msg, attachments, err := a.parseMaildirMessage(raw, fallbackTo)
 	if err != nil {
 		return false, false, err
 	}
@@ -955,17 +1070,12 @@ func (a *App) syncMaildirFile(ctx context.Context, mb maildirMailbox, folder mai
 	if msg.Snippet == "" {
 		msg.Snippet = snippetFrom(msg.BodyText, msg.BodyHTML)
 	}
-	if handled, changed, err := a.handleOwnOrphanedMaildirFile(ctx, mb.ID, folder.ID, path, msg.MessageID, msg.IsRead, msg.IsStarred, raw); err != nil {
+	if handled, changed, err := a.handleOwnOrphanedMaildirFile(ctx, mb, folder.ID, path, msg.MessageID, msg.IsRead, msg.IsStarred, raw); err != nil {
 		return false, false, err
 	} else if handled {
 		return false, changed, nil
 	}
-	if exists, err := a.maildirMessageExists(ctx, mb.ID, folder.ID, path, msg.MessageID); err != nil {
-		return false, false, err
-	} else if exists {
-		changed, err := a.syncExistingMaildirMessageState(ctx, mb.ID, folder.ID, path, msg.MessageID, msg.IsRead, msg.IsStarred)
-		return false, changed, err
-	}
+	// 路径、占位行和改名候选由同一次匹配决定。没有可认领的行才导入新副本。
 	if handled, err := a.syncExistingMaildirMessageState(ctx, mb.ID, folder.ID, path, msg.MessageID, msg.IsRead, msg.IsStarred); err != nil {
 		return false, false, err
 	} else if handled {
@@ -999,10 +1109,12 @@ func (a *App) syncMaildirFile(ctx context.Context, mb maildirMailbox, folder mai
 //
 //	{nanos}.{mail_xxx}.{header-message-id}:2,FLAGS
 //
-// 第二段是我们内部的 message id。Dovecot/LMTP 投递的文件名形如
-// {epoch}.M{pid}P{port}.{host},S=...，用户手抄的副本也不会带这个段，
-// 所以这个匹配足以把「我们自己的残留」和「真正的第二封邮件」分开。
-var ownMaildirMessageIDPattern = regexp.MustCompile(`\.(mail_[A-Za-z0-9_-]+)\.`)
+// 只认时间戳紧随的第二段。客户端复制时可能在原名之前加自己的投递标识，
+// 后缀里保留的内部 ID 不能用作清理副本的依据。
+var ownMaildirMessageIDPattern = regexp.MustCompile(`^[0-9]+\.(mail_[A-Za-z0-9_-]+)\.`)
+
+// 本地投递任务按 local-<内部 ID> 写稳定文件名，允许随后由客户端添加标志。
+var localDeliveryMaildirIDPattern = regexp.MustCompile(`^local-(mail_[A-Za-z0-9_-]{22})(?:[!:]2,.*)?$`)
 
 // handleOwnOrphanedMaildirFile 处理崩溃窗口留下的副本。
 //
@@ -1018,43 +1130,73 @@ var ownMaildirMessageIDPattern = regexp.MustCompile(`\.(mail_[A-Za-z0-9_-]+)\.`)
 //
 // changed 只在「认领副本并改写了库里的行」时为 true——外部 MUA 给我们自己
 // 写出的文件改 flag（:2,S → :2,）走的就是这条路，调用方要据此通知客户端。
-func (a *App) handleOwnOrphanedMaildirFile(ctx context.Context, mailboxID, folderID, path, messageID string, read, starred bool, raw []byte) (handled bool, changed bool, err error) {
-	match := ownMaildirMessageIDPattern.FindStringSubmatch(filepath.Base(path))
+func (a *App) handleOwnOrphanedMaildirFile(ctx context.Context, mb maildirMailbox, folderID, path, messageID string, read, starred bool, raw []byte) (handled bool, changed bool, err error) {
+	mailboxID := mb.ID
+	name := filepath.Base(path)
+	match := ownMaildirMessageIDPattern.FindStringSubmatch(name)
+	if match == nil && strings.HasPrefix(name, "local-") {
+		match = localDeliveryMaildirIDPattern.FindStringSubmatch(name)
+	}
 	if len(match) != 2 {
 		return false, false, nil
 	}
 	id := match[1]
-	var tracked string
-	err = a.db.QueryRowContext(ctx, `SELECT COALESCE(raw_path,'') FROM messages WHERE id=? AND mailbox_id=?`, id, mailboxID).Scan(&tracked)
+	// 写入方先 rename 再更新 raw_path。必须等它提交后再判断哪份是副本，
+	// 否则可能把刚发布的新原文当作重复文件删除。
+	defer a.lockMaildirMessage(id)()
+	var old maildirSyncCandidate
+	var headerID string
+	err = a.db.QueryRowContext(ctx, `SELECT id,COALESCE(folder_id,''),raw_path,imap_uid,imap_modseq,is_read,is_starred,message_id
+ FROM messages WHERE id=? AND mailbox_id=?`, id, mailboxID).Scan(&old.ID, &old.FolderID, &old.RawPath, &old.UID, &old.ModSeq, &old.Read, &old.Starred, &headerID)
 	if errors.Is(err, sql.ErrNoRows) {
+		// 等锁期间整封邮件可能已删除，不能用扫描时缓存的原文把它重新导入。
+		if _, statErr := os.Stat(path); statErr != nil {
+			return true, false, statErr
+		}
 		return false, false, nil
 	}
 	if err != nil {
 		return false, false, err
 	}
-	if tracked == path {
-		return false, false, nil
+	tracked := old.RawPath
+	if sameMaildirPath(tracked, path) {
+		if old.FolderID == folderID && old.Read == boolInt(read) && old.Starred == boolInt(starred) {
+			return true, false, nil
+		}
+		changed, err = a.applyMaildirSyncCandidateLocked(ctx, old, mailboxID, folderID, path, read, starred)
+		return true, changed, err
 	}
-	// 库里的 raw_path 也可能被写脏。任何「拿 DB 路径去 os.Stat/os.ReadFile」的地方
-	// 都必须先确认它真的在 Maildir 根下，否则就是一条任意文件读取路径；这里把
-	// 根外路径当成「已不存在」处理，改为认领刚刚扫描到的这份副本。
+	// 认领和清理都必须在锁内复核扫描到的原文。两份文件沿用导入时的邮箱范围、
+	// 普通文件检查和大小上限，不能用另一个邮箱的同内容文件作为删除依据。
+	verifyCopy := func() error {
+		current, err := a.readMaildirImportFile(mb, path)
+		if err != nil {
+			return err
+		}
+		if !bytes.Equal(current, raw) {
+			return errors.New("maildir copy changed during scan")
+		}
+		return nil
+	}
 	if tracked != "" {
 		ok, rootErr := a.pathIsUnderMaildirRoot(tracked)
 		if rootErr != nil {
-			return false, false, rootErr
+			return true, false, rootErr
 		}
-		if !ok {
-			a.log.Warn("tracked maildir path is outside the maildir root; adopting the scanned copy", "tracked", tracked, "message", id)
-			tracked = ""
-		}
-	}
-	if tracked != "" {
-		if _, statErr := os.Stat(tracked); statErr == nil {
-			trackedRaw, readErr := os.ReadFile(tracked)
-			if readErr != nil {
-				return false, false, readErr
-			}
-			if bytes.Equal(trackedRaw, raw) {
+		if ok {
+			trackedRaw, readErr := a.readMaildirImportFile(mb, tracked)
+			switch {
+			case errors.Is(readErr, os.ErrNotExist), errors.Is(readErr, errMaildirPathOutsideRoot):
+				// 旧文件已丢失或路径不属于本邮箱，继续认领本次扫描到的文件。
+			case readErr != nil:
+				return true, false, readErr
+			case !bytes.Equal(trackedRaw, raw):
+				a.log.Warn("maildir copy with our message id differs from the tracked file; leaving it in place", "path", path, "tracked", tracked, "message", id)
+				return true, false, nil
+			default:
+				if err := verifyCopy(); err != nil {
+					return true, false, err
+				}
 				if removeErr := os.Remove(path); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
 					a.log.Warn("failed to remove duplicated maildir copy", "path", path, "error", removeErr)
 				} else {
@@ -1062,38 +1204,37 @@ func (a *App) handleOwnOrphanedMaildirFile(ctx context.Context, mailboxID, folde
 				}
 				return true, false, nil
 			}
-			a.log.Warn("maildir copy with our message id differs from the tracked file; leaving it in place", "path", path, "tracked", tracked, "message", id)
-			return true, false, nil
-		} else if !errors.Is(statErr, os.ErrNotExist) {
-			return false, false, statErr
 		}
 	}
-	// 库指向的文件已经不在了（或这一行还没有文件）：认领这份副本。
-	handled, err = a.syncExistingMaildirMessageState(ctx, mailboxID, folderID, path, messageID, read, starred)
-	if err != nil {
-		return false, false, err
+	// RFC Message-ID 可以重复。文件名已经确定内部 ID，不能再按头字段
+	// 查找第一封缺失的邮件，否则会把路径和标记写给同一邮箱的另一封信。
+	if headerID != "" && headerID != messageID {
+		err = errors.New("maildir copy has a different Message-ID")
+	} else if err = verifyCopy(); err == nil {
+		changed, err = a.applyMaildirSyncCandidateLocked(ctx, old, mailboxID, folderID, path, read, starred)
 	}
-	if handled {
+	if err != nil && old.RawPath != "" {
+		err = &maildirMoveSyncError{previousPath: old.RawPath, err: err}
+	}
+	if changed {
 		a.log.Info("adopted maildir copy left by interrupted write", "path", path, "message", id)
 	}
-	return handled, handled, nil
+	return true, changed, err
 }
 
-func (a *App) maildirMessageExists(ctx context.Context, mailboxID, folderID, rawPath, messageID string) (bool, error) {
-	var count int
-	// 只有「同一个文件」或「同一 Message-ID 但还没绑定任何文件的占位行」才算已存在。
-	// 同一文件夹里两封不同文件共用 Message-ID（MDA 重复投递、同一个人被两个别名收下、
-	// 用户手工复制）是两封邮件，必须各存一份；以前这里把第二封当重复，直接删了磁盘文件。
-	err := a.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM messages WHERE mailbox_id=? AND (raw_path=? OR (folder_id=? AND message_id=? AND message_id <> '' AND COALESCE(raw_path,'')=''))`, mailboxID, rawPath, folderID, messageID).Scan(&count)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return false, err
+// new/x → cur/x:2,S 只改了目录和标志。多封同 Message-ID 的邮件同时改名时，
+// 优先按不变的文件名部分认领，避免把正文和标签关联到另一封原文。
+func maildirUniqueName(path string) string {
+	if path == "" {
+		return ""
 	}
-	return count > 0, nil
+	name, _, _, _ := splitMaildirName(filepath.Base(path))
+	return name
 }
 
 func (a *App) unregisteredMaildirMessageExists(ctx context.Context, rawPath, messageID, recipient string) (bool, error) {
 	var count int
-	if err := a.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM messages WHERE mailbox_id IS NULL AND raw_path=?`, rawPath).Scan(&count); err != nil {
+	if err := a.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM messages WHERE mailbox_id IS NULL AND raw_path<>'' AND raw_path=?`, rawPath).Scan(&count); err != nil {
 		return false, err
 	}
 	if count > 0 {
@@ -1127,93 +1268,84 @@ func (a *App) unregisteredMaildirMessageExists(ctx context.Context, rawPath, mes
 		return false, err
 	}
 	_ = rows.Close()
+	name := maildirUniqueName(rawPath)
+	if i := slices.IndexFunc(candidates, func(c candidate) bool {
+		return name != "" && maildirUniqueName(c.path) == name
+	}); i > 0 {
+		match := candidates[i]
+		copy(candidates[1:i+1], candidates[:i])
+		candidates[0] = match
+	}
 	now := a.now().UTC().Format(time.RFC3339Nano)
 	for _, item := range candidates {
 		if item.path != "" {
 			// raw_path 是库里的值，历史数据里可能有绝对路径或越界路径；
 			// 直接 os.Stat 等于让库内容决定我们去看哪个文件。
 			ok, rootErr := a.pathIsUnderMaildirRoot(item.path)
-			if rootErr != nil || !ok {
+			if rootErr != nil {
+				return false, rootErr
+			}
+			if !ok {
 				continue
 			}
-			if _, statErr := os.Stat(item.path); !os.IsNotExist(statErr) {
+			if _, statErr := os.Stat(item.path); statErr == nil {
 				continue
+			} else if !errors.Is(statErr, os.ErrNotExist) {
+				return false, statErr
 			}
 		}
-		if _, err := a.db.ExecContext(ctx, `UPDATE messages SET raw_path=?,updated_at=? WHERE id=?`, rawPath, now, item.id); err != nil {
+		// 同一收件人可能有多个相同 Message-ID 的占位行。只认领一个，且不能
+		// 覆盖查询后已绑定的路径。更新落空时交给下轮扫描重新匹配。
+		result, err := a.db.ExecContext(ctx, "UPDATE messages SET raw_path=?,updated_at=? WHERE id=? AND mailbox_id IS NULL AND recipient_addr=? AND message_id=? AND raw_path=?", rawPath, now, item.id, recipient, messageID, item.path)
+		if err != nil {
 			return false, err
+		}
+		if n, err := result.RowsAffected(); err != nil {
+			return false, err
+		} else if n != 1 {
+			return false, sql.ErrNoRows
 		}
 		return true, nil
 	}
 	return false, nil
 }
 
-func (a *App) attachMaildirRawPathToExisting(ctx context.Context, mailboxID, folderID, rawPath, messageID string) {
-	if strings.TrimSpace(messageID) == "" || strings.TrimSpace(rawPath) == "" {
-		return
-	}
-	if _, err := a.db.ExecContext(ctx, `UPDATE messages SET raw_path=?,updated_at=? WHERE mailbox_id=? AND folder_id=? AND message_id=? AND message_id <> '' AND raw_path=''`,
-		rawPath, a.now().UTC().Format(time.RFC3339Nano), mailboxID, folderID, messageID); err != nil {
-		a.log.Warn("failed to attach maildir raw path to existing message", "path", rawPath, "error", err)
-	}
-}
-
 func (a *App) syncExistingMaildirMessageState(ctx context.Context, mailboxID, folderID, rawPath, messageID string, read, starred bool) (bool, error) {
-	now := a.now().UTC().Format(time.RFC3339Nano)
-	var samePathID, oldFolderID string
-	var oldRead, oldStarred int
-	var oldModSeq int64
-	err := a.db.QueryRowContext(ctx, `SELECT id,COALESCE(folder_id,''),is_read,is_starred,imap_modseq FROM messages WHERE mailbox_id=? AND raw_path=?`, mailboxID, rawPath).Scan(&samePathID, &oldFolderID, &oldRead, &oldStarred, &oldModSeq)
+	// 显式排除空路径，使 SQLite 能用 (mailbox_id,raw_path) 部分唯一索引。
+	// 文件仍在原处的同 Message-ID 副本不能认领，保留为独立邮件。
+	var chosen maildirSyncCandidate
+	err := a.db.QueryRowContext(ctx, `SELECT id,COALESCE(folder_id,''),raw_path,imap_uid,imap_modseq,is_read,is_starred FROM messages WHERE mailbox_id=? AND raw_path<>'' AND raw_path=?`, mailboxID, rawPath).Scan(&chosen.ID, &chosen.FolderID, &chosen.RawPath, &chosen.UID, &chosen.ModSeq, &chosen.Read, &chosen.Starred)
 	if err == nil {
-		if oldFolderID != folderID {
-			if oldFolderID != "" {
-				if _, err := a.bumpFolderModSeq(ctx, oldFolderID); err != nil {
-					return false, err
-				}
-			}
-			meta, err := a.nextIMAPMetadata(ctx, a.db, folderID)
-			if err != nil {
-				return false, err
-			}
-			_, err = a.db.ExecContext(ctx, `UPDATE messages SET folder_id=?,raw_path=?,is_read=?,is_starred=?,imap_uid=?,imap_modseq=?,updated_at=? WHERE id=?`,
-				folderID, rawPath, boolInt(read), boolInt(starred), meta.UID, meta.ModSeq, now, samePathID)
-			return err == nil, err
-		}
-		modSeq := oldModSeq
-		if oldRead != boolInt(read) || oldStarred != boolInt(starred) {
-			modSeq, err = a.bumpFolderModSeq(ctx, folderID)
-			if err != nil {
-				return false, err
-			}
-		}
-		_, err = a.db.ExecContext(ctx, `UPDATE messages SET raw_path=?,is_read=?,is_starred=?,imap_modseq=CASE WHEN ? > 0 THEN ? ELSE imap_modseq END,updated_at=? WHERE id=?`,
-			rawPath, boolInt(read), boolInt(starred), modSeq, modSeq, now, samePathID)
-		return err == nil, err
+		return a.applyMaildirSyncCandidate(ctx, chosen, mailboxID, folderID, rawPath, read, starred)
 	}
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+	if !errors.Is(err, sql.ErrNoRows) {
 		return false, err
 	}
 	if strings.TrimSpace(messageID) == "" {
 		return false, nil
 	}
-	type candidate struct {
-		ID      string
-		RawPath string
-	}
-	rows, err := a.db.QueryContext(ctx, `SELECT id,raw_path FROM messages WHERE mailbox_id=? AND message_id=? AND message_id <> '' ORDER BY CASE WHEN folder_id=? THEN 0 ELSE 1 END, created_at`, mailboxID, messageID, folderID)
+	rows, err := a.db.QueryContext(ctx, `SELECT id,COALESCE(folder_id,''),raw_path,imap_uid,imap_modseq,is_read,is_starred FROM messages WHERE mailbox_id=? AND message_id=? AND message_id <> '' ORDER BY CASE WHEN folder_id=? THEN 0 ELSE 1 END, created_at`, mailboxID, messageID, folderID)
 	if err != nil {
 		return false, err
 	}
-	var chosen candidate
+	name := maildirUniqueName(rawPath)
 	for rows.Next() {
-		var c candidate
-		if err := rows.Scan(&c.ID, &c.RawPath); err != nil {
+		var c maildirSyncCandidate
+		if err := rows.Scan(&c.ID, &c.FolderID, &c.RawPath, &c.UID, &c.ModSeq, &c.Read, &c.Starred); err != nil {
 			rows.Close()
 			return false, err
 		}
-		if c.RawPath == "" || c.RawPath == rawPath {
+		matchesName := name != "" && maildirUniqueName(c.RawPath) == name
+		if chosen.ID != "" && !matchesName {
+			continue
+		}
+		if c.RawPath == rawPath {
 			chosen = c
 			break
+		}
+		if c.RawPath == "" {
+			chosen = c
+			continue
 		}
 		ok, err := a.pathIsUnderMaildirRoot(c.RawPath)
 		if err != nil {
@@ -1225,14 +1357,16 @@ func (a *App) syncExistingMaildirMessageState(ctx context.Context, mailboxID, fo
 			// 处理，认领这次扫描到的文件把行修好。跳过它会让同一封邮件再插一行，
 			// 原来的脏行继续留在库里。
 			chosen = c
-			break
-		}
-		if _, err := os.Stat(c.RawPath); errors.Is(err, os.ErrNotExist) {
+		} else if _, err := os.Stat(c.RawPath); errors.Is(err, os.ErrNotExist) {
 			chosen = c
-			break
 		} else if err != nil {
 			rows.Close()
 			return false, err
+		} else {
+			continue
+		}
+		if matchesName {
+			break
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -1246,35 +1380,84 @@ func (a *App) syncExistingMaildirMessageState(ctx context.Context, mailboxID, fo
 		// 没有可认领的行：交给调用方当作新邮件导入。绝不删磁盘上的文件。
 		return false, nil
 	}
-	var previousFolderID string
-	if err := a.db.QueryRowContext(ctx, `SELECT COALESCE(folder_id,'') FROM messages WHERE id=?`, chosen.ID).Scan(&previousFolderID); err != nil {
+	changed, err := a.applyMaildirSyncCandidate(ctx, chosen, mailboxID, folderID, rawPath, read, starred)
+	if err != nil && chosen.RawPath != "" && chosen.RawPath != rawPath {
+		return false, &maildirMoveSyncError{previousPath: chosen.RawPath, err: err}
+	}
+	return changed, err
+}
+
+type maildirMoveSyncError struct {
+	previousPath string
+	err          error
+}
+
+func (e *maildirMoveSyncError) Error() string { return e.err.Error() }
+func (e *maildirMoveSyncError) Unwrap() error { return e.err }
+
+type maildirSyncCandidate struct {
+	ID, FolderID, RawPath string
+	UID, ModSeq           int64
+	Read, Starred         int
+}
+
+// 必须先关闭候选行游标再拿邮件锁，否则持锁的写入方可能正在等 SQLite 的唯一连接。
+// 锁内复核扫描文件，写回时核对选中时的状态，避免覆盖并发移动或标记。
+func (a *App) applyMaildirSyncCandidate(ctx context.Context, old maildirSyncCandidate, mailboxID, folderID, path string, read, starred bool) (bool, error) {
+	defer a.lockMaildirMessage(old.ID)()
+	return a.applyMaildirSyncCandidateLocked(ctx, old, mailboxID, folderID, path, read, starred)
+}
+
+func (a *App) applyMaildirSyncCandidateLocked(ctx context.Context, old maildirSyncCandidate, mailboxID, folderID, path string, read, starred bool) (bool, error) {
+	if _, err := os.Stat(path); err != nil {
 		return false, err
 	}
-	if previousFolderID == "" || previousFolderID == folderID {
-		// 同一文件夹内改名（外部 MUA 改已读/星标）不是新邮件：保留 uid，只
-		// bump modseq，否则 IMAP 客户端把它当新邮件重拉、旧 uid 凭空消失。
-		modSeq, err := a.bumpFolderModSeq(ctx, folderID)
-		if err != nil {
-			return false, err
-		}
-		_, err = a.db.ExecContext(ctx, `UPDATE messages SET folder_id=?,raw_path=?,is_read=?,is_starred=?,imap_modseq=?,updated_at=? WHERE id=?`, folderID, rawPath, boolInt(read), boolInt(starred), modSeq, now, chosen.ID)
-		return err == nil, err
-	}
-	if _, err := a.bumpFolderModSeq(ctx, previousFolderID); err != nil {
-		return false, err
-	}
-	meta, err := a.nextIMAPMetadata(ctx, a.db, folderID)
+	tx, err := a.db.BeginTx(ctx, nil)
 	if err != nil {
 		return false, err
 	}
-	_, err = a.db.ExecContext(ctx, `UPDATE messages SET folder_id=?,raw_path=?,is_read=?,is_starred=?,imap_uid=?,imap_modseq=?,updated_at=? WHERE id=?`, folderID, rawPath, boolInt(read), boolInt(starred), meta.UID, meta.ModSeq, now, chosen.ID)
-	return err == nil, err
+	defer tx.Rollback()
+	meta := imapMetadata{UID: old.UID, ModSeq: old.ModSeq}
+	if old.FolderID != folderID {
+		if _, err := a.bumpFolderModSeqWithDB(ctx, tx, old.FolderID); err != nil {
+			return false, err
+		}
+		meta, err = a.nextIMAPMetadata(ctx, tx, mailboxID, folderID)
+	} else if old.RawPath != path || old.Read != boolInt(read) || old.Starred != boolInt(starred) {
+		// 同一文件夹内改名或改标记时保留 UID。
+		meta.ModSeq, err = a.bumpFolderModSeqWithDB(ctx, tx, folderID)
+	}
+	if err != nil {
+		return false, err
+	}
+	result, err := tx.ExecContext(ctx, `UPDATE messages SET folder_id=?,raw_path=?,is_read=?,is_starred=?,imap_uid=?,imap_modseq=?,updated_at=?
+ WHERE id=? AND mailbox_id=? AND COALESCE(folder_id,'')=? AND raw_path=? AND imap_uid=? AND imap_modseq=? AND is_read=? AND is_starred=?
+ AND EXISTS(SELECT 1 FROM folders WHERE id=? AND mailbox_id=?)`,
+		folderID, path, boolInt(read), boolInt(starred), meta.UID, meta.ModSeq, a.now().UTC().Format(time.RFC3339Nano),
+		old.ID, mailboxID, old.FolderID, old.RawPath, old.UID, old.ModSeq, old.Read, old.Starred, folderID, mailboxID)
+	if err != nil {
+		return false, err
+	}
+	if n, err := result.RowsAffected(); err != nil {
+		return false, err
+	} else if n != 1 {
+		return false, sql.ErrNoRows
+	}
+	if old.FolderID != folderID {
+		if err := a.cancelSchedulesAfterMove(ctx, tx, old.ID); err != nil {
+			return false, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // cleanupMissingMaildirMessages removes rows whose Maildir file is gone. It also
 // returns the mailboxes it touched, so the resulting sync event only wakes the clients
 // that can actually see the deletion.
-func (a *App) cleanupMissingMaildirMessages(ctx context.Context, seenFiles, scannedDirs, unscannedDirs map[string]struct{}, fullScan bool) (int, []string, error) {
+func (a *App) cleanupMissingMaildirMessages(ctx context.Context, seenFiles map[string]struct{}, scannedDirs map[string]string, unscannedDirs map[string]struct{}, fullScan bool, directorySnapshots map[string]map[string]maildirDirectorySignature) (int, []string, error) {
 	if strings.TrimSpace(a.config().MaildirRoot) == "" {
 		return 0, nil, nil
 	}
@@ -1288,7 +1471,26 @@ func (a *App) cleanupMissingMaildirMessages(ctx context.Context, seenFiles, scan
 		return 0, nil, nil
 	}
 	cutoff := a.now().UTC().Add(-5 * time.Minute).Format(time.RFC3339Nano)
-	rows, err := a.db.QueryContext(ctx, `SELECT id,mailbox_id,raw_path,COALESCE(folder_id,'') FROM messages WHERE mailbox_id IS NOT NULL AND mailbox_id<>'' AND raw_path<>'' AND updated_at<?`, cutoff)
+	const selectFiles = `SELECT id,mailbox_id,raw_path,COALESCE(folder_id,'') FROM `
+	const eligible = ` WHERE mailbox_id IS NOT NULL AND mailbox_id<>'' AND raw_path<>'' AND updated_at<?`
+	query := selectFiles + "messages" + eligible
+	var args []any
+	if !fullScan && len(scannedDirs) <= 128 && a.config().DBDriver == databaseDriverSQLite {
+		// SQLite 的 (mailbox_id, raw_path) 部分索引按二进制排序。目录加分隔符后的
+		// 半开区间只取本轮扫描的路径，避免新邮件到达时遍历全部邮箱。大批量时限制参数数目。
+		for dir, mailboxID := range scannedDirs {
+			if mailboxID != "" { // catch-all 不参与删除
+				args = append(args, mailboxID, dir+string(filepath.Separator), dir+string(filepath.Separator+1))
+			}
+		}
+		if len(args) == 0 {
+			return 0, nil, nil
+		}
+		ranges := strings.TrimSuffix(strings.Repeat("(?,?,?),", len(args)/3), ",")
+		query = `WITH dirs(mb,lo,hi) AS (VALUES ` + ranges + `) ` + selectFiles +
+			`dirs CROSS JOIN messages INDEXED BY idx_messages_mailbox_raw_path ON mailbox_id=dirs.mb AND raw_path>=dirs.lo AND raw_path<dirs.hi` + eligible
+	}
+	rows, err := a.db.QueryContext(ctx, query, append(args, cutoff)...)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -1305,14 +1507,6 @@ func (a *App) cleanupMissingMaildirMessages(ctx context.Context, seenFiles, scan
 			rows.Close()
 			return 0, nil, err
 		}
-		ok, err := a.pathIsUnderMaildirRoot(it.RawPath)
-		if err != nil {
-			rows.Close()
-			return 0, nil, err
-		}
-		if !ok {
-			continue
-		}
 		dir := filepath.Clean(filepath.Dir(it.RawPath))
 		if _, bad := unscannedDirs[dir]; bad {
 			// 这轮压根没读成这个目录（权限/NFS/挂载），里面所有文件都会
@@ -1320,11 +1514,19 @@ func (a *App) cleanupMissingMaildirMessages(ctx context.Context, seenFiles, scan
 			continue
 		}
 		if !fullScan {
-			if _, scanned := scannedDirs[dir]; !scanned {
+			if scannedDirs[dir] != it.MailboxID {
 				continue
 			}
 		}
 		if _, seen := seenFiles[it.RawPath]; seen {
+			continue
+		}
+		ok, err := a.pathIsUnderMaildirRoot(it.RawPath)
+		if err != nil {
+			rows.Close()
+			return 0, nil, err
+		}
+		if !ok {
 			continue
 		}
 		if _, err := os.Stat(it.RawPath); errors.Is(err, os.ErrNotExist) {
@@ -1348,50 +1550,84 @@ func (a *App) cleanupMissingMaildirMessages(ctx context.Context, seenFiles, scan
 		return 0, nil, err
 	}
 	mailboxIDs := make([]string, 0, len(missing))
+	stableMailboxes := make(map[string]bool)
 	deleted := 0
 	for _, it := range missing {
+		stable, checked := stableMailboxes[it.MailboxID]
+		if !checked {
+			// A move into an already enumerated or skipped directory can make
+			// the old path disappear before we have a chance to claim the new one.
+			// Recheck only mailboxes with deletion candidates and retry changed
+			// destinations on the next pass.
+			stable = true
+			for dir, before := range directorySnapshots[it.MailboxID] {
+				_, unscanned := unscannedDirs[dir]
+				if after, err := statMaildirDirectory(dir); unscanned || err != nil || after != before {
+					stable = false
+					delete(a.maildirDirs, dir)
+				}
+			}
+			stableMailboxes[it.MailboxID] = stable
+		}
+		if !stable {
+			continue
+		}
 		// 条件删除：扫描开始到这行之间的几秒里，用户可能刚把这封邮件移动/改名，
 		// raw_path 已经变了。以前只按 id 删，会把「已经搬走的活邮件」连附件一起删掉。
-		scheduledIDs := a.pendingScheduledSendIDsForDraft(ctx, it.ID)
-		res, err := a.db.ExecContext(ctx, `DELETE FROM messages WHERE id=? AND raw_path=?`, it.ID, it.RawPath)
+		removed, err := a.deleteMissingMaildirMessage(ctx, it.ID, it.MailboxID, it.FolderID, it.RawPath, cutoff)
 		if err != nil {
 			return deleted, mailboxIDs, err
 		}
-		if changed, _ := res.RowsAffected(); changed == 0 {
+		if !removed {
 			continue
 		}
-		// DELETE 已经提交：后面即使 bumpModSeq 失败，这封邮件也必须计入本轮
-		// 清理结果，否则调用方拿不到它的 mailboxID，客户端收不到删除事件。
 		mailboxIDs = append(mailboxIDs, it.MailboxID)
 		deleted++
-		// 外部导入件：文件消失等价于用户在这台机器上的 IMAP 客户端里删掉了它。
-		// 这里必须同时写远端 UID 墓碑并摘掉映射，否则下一轮 prune 会把该文件夹
-		// 的 last_uid 归零重扫，同一封信被当成「没导入过」又拉回来（删掉的信
-		// 过几秒自己回来），每删一封还会触发一次整文件夹重扫。
-		a.recordExternalIMAPDeletion(ctx, it.ID)
-		a.cancelScheduledSendIDs(ctx, scheduledIDs, "草稿文件已删除，定时发送已取消")
-		a.deleteMessageFiles(ctx, it.ID)
-		if it.FolderID != "" {
-			if _, err := a.bumpFolderModSeq(ctx, it.FolderID); err != nil {
-				return deleted, mailboxIDs, err
-			}
-		}
+		a.deleteMessageFiles(context.WithoutCancel(ctx), it.ID)
 	}
 	return deleted, mailboxIDs, nil
 }
 
-func maildirFlagsFromPath(path, folderName string) (bool, bool) {
-	base := filepath.Base(path)
-	flags := ""
-	hasFlags := false
-	for _, sep := range []string{maildirFlagSeparator(), ":2,", "!2,"} {
-		if idx := strings.LastIndex(base, sep); idx >= 0 {
-			flags = base[idx+len(sep):]
-			hasFlags = true
-			break
-		}
+// 复核扫描时的归属、路径和更新时间。删除、取消排期、映射墓碑与文件夹版本同时提交。
+func (a *App) deleteMissingMaildirMessage(ctx context.Context, id, mailboxID, folderID, path, cutoff string) (bool, error) {
+	defer a.lockMaildirMessage(id)()
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		return false, nil
 	}
-	if hasFlags {
+	if _, err := os.Stat(filepath.Dir(path)); err != nil {
+		return false, nil
+	}
+	tx, err := a.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	if err := a.cancelDraftSchedules(ctx, tx, id, "草稿文件已删除，定时发送已取消"); err != nil {
+		return false, err
+	}
+	res, err := tx.ExecContext(ctx, `DELETE FROM messages WHERE id=? AND mailbox_id=? AND COALESCE(folder_id,'')=? AND raw_path=? AND updated_at<?`, id, mailboxID, folderID, path, cutoff)
+	if err != nil {
+		return false, err
+	}
+	if n, err := res.RowsAffected(); err != nil || n == 0 {
+		return false, err
+	}
+	// 同步清理也要原子地记录远端 UID，避免摘映射失败导致旧邮件重新导入。
+	if err := a.tombstoneMessageMappings(ctx, tx, id); err != nil {
+		return false, err
+	}
+	if _, err := a.bumpFolderModSeqWithDB(ctx, tx, folderID); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func maildirFlagsFromPath(path, folderName string) (bool, bool) {
+	_, sep, flags, _ := splitMaildirName(filepath.Base(path))
+	if sep != "" {
 		return strings.ContainsRune(flags, 'S'), strings.ContainsRune(flags, 'F')
 	}
 	// 没有 `:2,` 信息段 = Maildir 的 new/ 状态，按规范是「未读」。
@@ -1408,16 +1644,6 @@ func isArchivedOutboundFolder(folderName string) bool {
 		return true
 	}
 	return false
-}
-
-func (a *App) attachUnregisteredMaildirRawPathToExisting(ctx context.Context, rawPath, messageID, recipient string) {
-	if strings.TrimSpace(messageID) == "" || strings.TrimSpace(rawPath) == "" {
-		return
-	}
-	if _, err := a.db.ExecContext(ctx, `UPDATE messages SET raw_path=?,updated_at=? WHERE mailbox_id IS NULL AND recipient_addr=? AND message_id=? AND message_id <> '' AND raw_path=''`,
-		rawPath, a.now().UTC().Format(time.RFC3339Nano), recipient, messageID); err != nil {
-		a.log.Warn("failed to attach unregistered maildir raw path to existing message", "path", rawPath, "error", err)
-	}
 }
 
 func unregisteredRecipientFromMessage(msg storedMessage, domain string) string {
@@ -1444,9 +1670,9 @@ func (a *App) parseMaildirMessage(raw []byte, fallbackTo string) (storedMessage,
 	to := addressList(m.Header.Get("To"))
 	cc := addressList(m.Header.Get("Cc"))
 	bcc := addressList(m.Header.Get("Bcc"))
-	if len(to) == 0 && len(bcc) == 0 {
-		// A private Bcc-only draft carries "undisclosed-recipients:;" on the wire;
-		// adding the mailbox owner here would silently copy them on the next send.
+	if len(to) == 0 && len(cc) == 0 && len(bcc) == 0 && strings.TrimSpace(fallbackTo) != "" {
+		// Cc-only and Bcc-only drafts have no explicit To address.
+		// Adding the mailbox owner here would silently copy them on the next send.
 		to = []string{fallbackTo}
 	}
 	sentAt := parseMailDate(m.Header.Get("Date"))
@@ -1459,16 +1685,12 @@ func (a *App) parseMaildirMessage(raw []byte, fallbackTo string) (storedMessage,
 	}
 	bodyHTML := a.policy.Sanitize(parsed.HTML)
 	bodyText := parsed.Text
-	if strings.TrimSpace(bodyHTML) != "" && looksLikeStyleSheet(bodyText) {
-		// 某些邮件把 CSS 塞进 text/plain；从干净 HTML 重新取正文，
-		// 否则摘要/列表/Telegram 都会显示样式代码。
-		bodyText = htmlToPlainText(bodyHTML)
-	}
-	if strings.TrimSpace(bodyText) == "" {
-		bodyText = stripTags(bodyHTML)
+	// 无纯文本或误将 CSS 填进 text/plain 时，从清洗后的 HTML 提取可见文字。
+	if strings.TrimSpace(bodyText) == "" || (strings.TrimSpace(bodyHTML) != "" && looksLikeStyleSheet(bodyText)) {
+		bodyText = mailHTMLText(bodyHTML, false)
 	}
 	if strings.TrimSpace(bodyHTML) == "" && strings.TrimSpace(bodyText) != "" {
-		bodyHTML = "<p>" + htmlEscape(bodyText) + "</p>"
+		bodyHTML = plainMailHTML(bodyText)
 	}
 	receivedAt := a.now().UTC()
 	if !sentAt.IsZero() {
@@ -1506,24 +1728,44 @@ func (a *App) parseMaildirMessage(raw []byte, fallbackTo string) (storedMessage,
 
 func parseMailPart(header textproto.MIMEHeader, body io.Reader, parsed *parsedMail) error {
 	partsRemaining := maxMIMEParts
-	return parseMailPartDepth(header, body, parsed, 0, &partsRemaining)
+	bytesRemaining := int64(maxMIMEMessageBytes)
+	return parseMailPartDepth(header, body, parsed, 0, &partsRemaining, &bytesRemaining, false, true)
 }
 
-func parseMailPartDepth(header textproto.MIMEHeader, body io.Reader, parsed *parsedMail, depth int, partsRemaining *int) error {
+// 同名参数取值冲突时 ParseMediaType 连主类型也会丢弃。只重新验证分号前
+// 的类型，避免把附件当作正文，也不采信有歧义的文件名、边界或字符集。
+func parseMailPartType(value string) (string, map[string]string) {
+	kind, params, err := mime.ParseMediaType(value)
+	if err != nil && kind == "" {
+		if base, _, ok := strings.Cut(value, ";"); ok {
+			kind, _, _ = mime.ParseMediaType(base)
+		}
+	}
+	return kind, params
+}
+
+func parseMailPartDepth(header textproto.MIMEHeader, body io.Reader, parsed *parsedMail, depth int, partsRemaining *int, bytesRemaining *int64, relatedResource, namedBodyAllowed bool) error {
 	if depth >= maxMIMEMultipartDepth {
 		return nil
 	}
-	contentType := header.Get("Content-Type")
-	mediaType, params, err := mime.ParseMediaType(contentType)
-	if err != nil || mediaType == "" {
+	mediaType, params := parseMailPartType(header.Get("Content-Type"))
+	if mediaType == "" {
 		mediaType = "text/plain"
 	}
-	if strings.HasPrefix(strings.ToLower(mediaType), "multipart/") {
+	disposition, dispositionParams := parseMailPartType(header.Get("Content-Disposition"))
+	filename := partFilename(dispositionParams, params)
+	isBodyType := mediaType == "text/html" || mediaType == "text/plain"
+	// A filename on a mixed part can be the only attachment marker. Keep
+	// accepting named text at the message root and in explicit body slots.
+	isAttachment := disposition == "attachment" || relatedResource || (filename != "" && !(isBodyType && namedBodyAllowed))
+	if !isAttachment && strings.HasPrefix(mediaType, "multipart/") {
 		boundary := params["boundary"]
 		if boundary == "" {
 			return nil
 		}
 		mr := multipart.NewReader(body, boundary)
+		start := normalizeContentID(params["start"])
+		firstPart, foundRoot := true, false
 		for *partsRemaining > 0 {
 			part, err := mr.NextPart()
 			if errors.Is(err, io.EOF) {
@@ -1533,54 +1775,101 @@ func parseMailPartDepth(header textproto.MIMEHeader, body io.Reader, parsed *par
 				return err
 			}
 			*partsRemaining = *partsRemaining - 1
-			if err := parseMailPartDepth(part.Header, part, parsed, depth+1, partsRemaining); err != nil {
+			// multipart/digest 中无类型的直接子部件默认是完整邮件。
+			// 复用 message/rfc822 的原文附件路径和现有解码预算。
+			if mediaType == "multipart/digest" && part.Header.Get("Content-Type") == "" {
+				part.Header.Set("Content-Type", "message/rfc822")
+			}
+			// RFC 2387 selects one root. Sibling resources can be downloaded,
+			// but must never contribute text or HTML to the message body.
+			resource := false
+			if mediaType == "multipart/related" {
+				root := firstPart
+				if start != "" {
+					root = normalizeContentID(part.Header.Get("Content-ID")) == start
+				}
+				resource = foundRoot || !root
+				foundRoot = foundRoot || root
+			}
+			firstPart = false
+			allowNamedBody := mediaType == "multipart/alternative" || (mediaType == "multipart/related" && !resource)
+			if err := parseMailPartDepth(part.Header, part, parsed, depth+1, partsRemaining, bytesRemaining, resource, allowNamedBody); err != nil {
 				return err
 			}
 		}
 		return nil
 	}
-	decoded, decodeErr := io.ReadAll(io.LimitReader(transferReader(header.Get("Content-Transfer-Encoding"), body), maxMIMEPartBytes+1))
-	if len(decoded) > maxMIMEPartBytes || (decodeErr != nil && len(decoded) == 0) {
-		// 超长/无法解码的部件不进入正文或附件列表；继续解析其它部件，但要计数留痕。
+	// Body selection keeps the first nonempty part of each type. Consume
+	// redundant alternatives without retaining their bytes, while charging the
+	// same decoded budget and recording the same decoding failures.
+	isBody := !isAttachment && isBodyType
+	discardBody := isBody && ((mediaType == "text/html" && parsed.HTML != "") || (mediaType == "text/plain" && parsed.Text != ""))
+	// 未命名且不会生成附件名的其它 text/* 部件只消耗解码预算。
+	// related 资源、显式附件和带文件名的文本仍需保留原字节。
+	discardText := !isAttachment && !isBody && strings.HasPrefix(mediaType, "text/") &&
+		mediaType != "text/calendar" && mediaType != "text/vcard" && mediaType != "text/x-vcard"
+	readLimit := min(int64(maxMIMEPartBytes), *bytesRemaining)
+	limited := io.LimitReader(transferReader(header.Get("Content-Transfer-Encoding"), body), readLimit+1)
+	var decoded []byte
+	var size int64
+	var decodeErr error
+	if discardBody || discardText {
+		size, decodeErr = io.Copy(io.Discard, limited)
+	} else {
+		decoded, decodeErr = io.ReadAll(limited)
+		size = int64(len(decoded))
+	}
+	*bytesRemaining = max(0, *bytesRemaining-size)
+	if size > readLimit || (decodeErr != nil && size == 0) {
+		// Oversized or undecodable parts do not enter the body or attachment list.
 		parsed.DroppedParts++
 		return nil
 	}
-	contentID := normalizeContentID(header.Get("Content-ID"))
-	filename := partFilename(header)
-	disposition := ""
-	if dispValue, _, dispErr := mime.ParseMediaType(header.Get("Content-Disposition")); dispErr == nil {
-		// ParseMediaType 的第一个返回值就是 disposition 本身（attachment/inline），
-		// 不是 params 里的键。
-		disposition = strings.ToLower(strings.TrimSpace(dispValue))
+	if discardBody || discardText {
+		return nil
 	}
-	mediaTypeLower := strings.ToLower(mediaType)
-	// 正文判定不能只看 filename/name=：营销邮件常给 text/html 部件带 name= 或
-	// `inline; filename=`，旧逻辑把它当附件，正文随即变成空白。只有显式
-	// `Content-Disposition: attachment` 的文本才算附件。
-	isBody := (mediaTypeLower == "text/html" || mediaTypeLower == "text/plain") && disposition != "attachment"
 	if isBody {
-		if decodeErr != nil && len(decoded) == 0 {
+		value := decodeMIMEBody(decoded, params["charset"])
+		if mediaType == "text/plain" && strings.EqualFold(params["format"], "flowed") {
+			value = decodeFlowedText(value, strings.EqualFold(params["delsp"], "yes"))
+		}
+		// 空白占位部件也要计入解码预算，但不能提前占用正文位置。
+		// 只在判空时忽略 BOM 和空白，保留实际正文的缩进和换行。
+		if strings.TrimSpace(strings.TrimPrefix(value, "\ufeff")) == "" {
 			return nil
 		}
-		switch mediaTypeLower {
-		case "text/html":
-			if parsed.HTML == "" {
-				parsed.HTML = decodeMIMEBody(decoded, params["charset"])
-			}
-		case "text/plain":
-			if parsed.Text == "" {
-				parsed.Text = decodeMIMEBody(decoded, params["charset"])
-			}
+		if mediaType == "text/html" {
+			parsed.HTML = value
+		} else {
+			parsed.Text = value
 		}
 		return nil
 	}
-	if filename == "" && (strings.HasPrefix(mediaTypeLower, "text/") || len(decoded) == 0) {
-		// 没有文件名、不是附件的文本/空部件：不是正文也不是可下载内容。
+	contentID := normalizeContentID(header.Get("Content-ID"))
+	if filename == "" && len(decoded) > 0 {
+		// 会议邀请常作为 multipart/alternative 的第三个部件，没有文件名或
+		// disposition。保留原字节，便于下载导入，不能把它当成正文丢弃。
+		switch mediaType {
+		case "text/calendar", "application/ics", "application/icalendar":
+			// 只规范化用于识别的首行。保留原始 BOM、大小写和换行供下载。
+			calendar := bytes.TrimSpace(bytes.TrimPrefix(bytes.TrimSpace(decoded), []byte("\ufeff")))
+			firstLine, _, _ := bytes.Cut(calendar, []byte("\n"))
+			if bytes.EqualFold(bytes.TrimSpace(firstLine), []byte("BEGIN:VCALENDAR")) {
+				filename = "invite.ics"
+			}
+		case "text/vcard", "text/x-vcard":
+			filename = "contact.vcf"
+		case "message/rfc822", "message/global":
+			filename = "message.eml"
+		}
+	}
+	if disposition != "attachment" && filename == "" && ((!relatedResource && strings.HasPrefix(mediaType, "text/")) || len(decoded) == 0) {
 		return nil
 	}
 	if decodeErr != nil {
 		// 单个部件 base64 坏掉不该让整封邮件永不入库（用户会完全看不到这封信）。
 		// 附件跳过，正文已在上面按可读部分保留。
+		parsed.DroppedParts++
 		return nil
 	}
 	if filename == "" {
@@ -1611,10 +1900,42 @@ func decodeMIMEBody(body []byte, charset string) string {
 	return string(decoded)
 }
 
+// encoding/base64 already handles CRLF. Some mail transports also add spaces
+// and tabs to wrapped lines. Strip only that padding in place, preserving
+// decoder errors for corrupt data and the decoded-byte limit above.
+type mimeBase64Reader struct{ io.Reader }
+
+func (r mimeBase64Reader) Read(p []byte) (int, error) {
+	for {
+		n, err := r.Reader.Read(p)
+		// Wrapped base64 normally has CRLF only. IndexByte lets both checks
+		// use optimized byte searches without constructing a character set.
+		out := bytes.IndexByte(p[:n], ' ')
+		if out < 0 {
+			out = n
+		}
+		if tab := bytes.IndexByte(p[:out], '\t'); tab >= 0 {
+			out = tab
+		}
+		if out == n {
+			return n, err
+		}
+		for _, b := range p[out+1 : n] {
+			if b != ' ' && b != '\t' {
+				p[out] = b
+				out++
+			}
+		}
+		if out != 0 || err != nil {
+			return out, err
+		}
+	}
+}
+
 func transferReader(encoding string, r io.Reader) io.Reader {
 	switch strings.ToLower(strings.TrimSpace(encoding)) {
 	case "base64":
-		return base64.NewDecoder(base64.StdEncoding, r)
+		return base64.NewDecoder(base64.StdEncoding, mimeBase64Reader{r})
 	case "quoted-printable":
 		return quotedprintable.NewReader(r)
 	default:
@@ -1642,7 +1963,7 @@ func sanitizeAttachmentFilename(name string) string {
 	}, name)
 	name = strings.TrimSpace(name)
 	name = filepath.Base(name)
-	if name == "." || name == ".." || name == "" {
+	if name == "." || !filepath.IsLocal(name) {
 		return "attachment.bin"
 	}
 	return truncateAttachmentFilename(name, maxAttachmentFilenameBytes)
@@ -1668,18 +1989,15 @@ func truncateAttachmentFilename(name string, limit int) string {
 	return prefix + ext
 }
 
-func partFilename(header textproto.MIMEHeader) string {
-	if _, params, err := mime.ParseMediaType(header.Get("Content-Disposition")); err == nil {
-		if name := strings.TrimSpace(params["filename"]); name != "" {
-			return sanitizeAttachmentFilename(decodeMIMEHeader(name))
-		}
+func partFilename(disposition, contentType map[string]string) string {
+	name := strings.TrimSpace(disposition["filename"])
+	if name == "" {
+		name = strings.TrimSpace(contentType["name"])
 	}
-	if _, params, err := mime.ParseMediaType(header.Get("Content-Type")); err == nil {
-		if name := strings.TrimSpace(params["name"]); name != "" {
-			return sanitizeAttachmentFilename(decodeMIMEHeader(name))
-		}
+	if name == "" {
+		return ""
 	}
-	return ""
+	return sanitizeAttachmentFilename(decodeMIMEHeader(name))
 }
 
 // normalizeContentID 把 Content-ID 头部规范成可直接与正文 cid: 比较的形式：
@@ -1712,8 +2030,15 @@ func normalizeAddressHeader(value string) string {
 	return value[:at] + "@" + normalizeDomain(value[at+1:])
 }
 
+// 在解析地址结构时解码显示名。若先解码整个头，GBK 等编码词中的逗号
+// 会被当成地址分隔符，可能使整组收件人解析失败。
+func parseAddressHeader(value string) ([]*netmail.Address, error) {
+	parser := netmail.AddressParser{WordDecoder: &mime.WordDecoder{CharsetReader: charsetReader}}
+	return parser.ParseList(value)
+}
+
 func firstAddressParts(value string) (string, string) {
-	items, err := netmail.ParseAddressList(value)
+	items, err := parseAddressHeader(value)
 	if err != nil || len(items) == 0 {
 		// ParseAddressList failed — attempt RFC 2047 decode on the raw header,
 		// then retry parsing. This handles non-standard From headers where
@@ -1728,11 +2053,8 @@ func firstAddressParts(value string) (string, string) {
 		}
 	}
 	item := items[0]
-	// Decode item.Name individually so that non-UTF-8 charsets (e.g. GBK,
-	// Shift_JIS) are handled by our CharsetReader, while the address list
-	// structure is parsed from the raw header (avoiding commas/semicolons
-	// inside decoded display names breaking the parser).
-	return normalizeAddressHeader(item.Address), strings.TrimSpace(decodeMIMEHeader(item.Name))
+	// AddressParser 已处理编码词。再次解码会改变引号内的字面量和解码后恰似编码词的名字。
+	return normalizeAddressHeader(item.Address), strings.TrimSpace(item.Name)
 }
 
 // decodeMIMEHeader decodes all RFC 2047 encoded words (=?charset?encoding?data?=)
@@ -1741,25 +2063,14 @@ func firstAddressParts(value string) (string, string) {
 // Per RFC 2047 §6.2, linear whitespace between adjacent encoded words is
 // stripped before decoding.
 func decodeMIMEHeader(value string) string {
-	if !strings.Contains(value, "=?") {
-		return value
-	}
-	// RFC 2047 §6.2: ignore whitespace between adjacent encoded words.
-	collapsed := adjacentEncodedWordSpaceRe.ReplaceAllString(value, "$1$2")
-	decoder := &mime.WordDecoder{
-		CharsetReader: charsetReader,
-	}
-	decoded, err := decoder.DecodeHeader(collapsed)
+	// WordDecoder 只在相邻两个词都解码成功时移除折行空白。普通文本也可能以 ?= 结尾。
+	decoder := mime.WordDecoder{CharsetReader: charsetReader}
+	decoded, err := decoder.DecodeHeader(value)
 	if err != nil {
 		return value
 	}
 	return decoded
 }
-
-// adjacentEncodedWordSpaceRe matches whitespace between two adjacent RFC 2047
-// encoded words. Per RFC 2047 §6.2, this whitespace must be ignored when
-// displaying the header.
-var adjacentEncodedWordSpaceRe = regexp.MustCompile(`(\?=)\s+(=\?)`)
 
 // charsetReader converts a non-UTF-8 charset stream into UTF-8 using x/text encodings.
 func charsetReader(charset string, input io.Reader) (io.Reader, error) {
@@ -1806,7 +2117,7 @@ func splitNameAndEmail(value string) (string, string) {
 }
 
 func addressList(value string) []string {
-	items, err := netmail.ParseAddressList(value)
+	items, err := parseAddressHeader(value)
 	if err != nil || len(items) == 0 {
 		// ParseAddressList failed — attempt RFC 2047 decode, then retry.
 		decoded := decodeMIMEHeader(value)

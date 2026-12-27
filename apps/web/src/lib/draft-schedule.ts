@@ -1,0 +1,55 @@
+import { invalidateMailQueries } from "./mail-message-cache"
+import type { QueryClient } from "@tanstack/react-query"
+import type { ListResponse, ScheduledSend } from "./api-types"
+
+type ScheduleLink = Pick<ScheduledSend, "draftId" | "mailboxId" | "status">
+
+// 保存草稿会改写关联排期，删除则会撤销排期。接口只返回前 200 条，
+// 且所有活跃排期都在失败记录之前。满页全是活跃排期时，无法排除下一条就是目标。
+export function checkDraftSchedules(
+  items: ScheduleLink[] | undefined,
+  mailboxId: string,
+  draftId: string
+) {
+  if (
+    !Array.isArray(items) ||
+    items.some(
+      (item) =>
+        item?.mailboxId !== mailboxId ||
+        !["pending", "sending", "failed"].includes(item.status) ||
+        (item.draftId !== undefined && typeof item.draftId !== "string")
+    )
+  ) {
+    throw new Error("无法确认草稿的定时发送状态，请刷新后重试。")
+  }
+  if (items.some((item) => item.draftId === draftId)) return true
+  if (items.length >= 200 && !items.some((item) => item.status === "failed")) {
+    throw new Error("定时发送列表未完整显示，请先处理部分待发送任务，再编辑草稿。")
+  }
+  return false
+}
+
+// 聚合列表没有当前邮箱，单邮箱视图也可能还在首载或持有过期的排期。
+// 与侧栏共用同一邮箱的在途查询。查询失败时交给打开草稿的错误提示处理。
+export async function draftHasSchedule(
+  client: QueryClient,
+  mailboxId: string,
+  draftId: string,
+  load: (mailboxId: string) => Promise<ListResponse<ScheduledSend>>
+) {
+  const result = await client.fetchQuery({
+    queryKey: ["scheduled-sends", mailboxId],
+    queryFn: () => load(mailboxId),
+    staleTime: 0,
+    retry: false,
+  })
+  return checkDraftSchedules(result?.items, mailboxId, draftId)
+}
+
+// 写入前启动的首载可能仍在飞行。若继续复用，紧接着打开草稿会漏掉新排期。
+export function refreshDraftSchedules(client: QueryClient, mailboxId?: string) {
+  return invalidateMailQueries(
+    client,
+    (key) => key[0] === "scheduled-sends" && (!mailboxId || key[1] === mailboxId)
+  )
+}

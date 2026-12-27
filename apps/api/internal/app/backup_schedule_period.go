@@ -1,7 +1,6 @@
 package app
 
 import (
-	"sort"
 	"time"
 )
 
@@ -32,9 +31,19 @@ func backupScheduleInterval(p backupSchedule) (time.Duration, error) {
 }
 
 func validateBackupSchedulePeriod(p backupSchedule) error {
-	if _, _, err := parseBackupSchedule(p.Time, p.Timezone); err != nil {
-		return err
+	_, _, err := parseBackupSchedulePeriod(p)
+	return err
+}
+
+func parseBackupSchedulePeriod(p backupSchedule) (int, *time.Location, error) {
+	wall, loc, err := parseBackupSchedule(p.Time, p.Timezone)
+	if err != nil {
+		return 0, nil, err
 	}
+	return wall, loc, validateBackupPeriodFields(p)
+}
+
+func validateBackupPeriodFields(p backupSchedule) error {
 	period := backupSchedulePeriod(p)
 	if period != "weekly" && len(p.Weekdays) != 0 || period != "monthly" && p.DayOfMonth != 0 || period != "hourly" && p.Minute != 0 || period != "interval" && (p.Interval != 0 || p.Unit != "" || p.AnchorAt != nil) {
 		return errBackupInvalid
@@ -100,17 +109,38 @@ func backupScheduleDayOccurrences(day time.Time, p backupSchedule, wall int, loc
 		}
 		return nil
 	}
-	// Enumerate local wall hours separately: repeated hours select their first
-	// occurrence, nonexistent wall hours use the same forward policy as daily.
-	values := []time.Time{}
-	seen := map[int64]bool{}
-	for hour := 0; hour < 24; hour++ {
-		if occurrence, ok := backupScheduleOccurrence(day, hour*60+p.Minute, loc); ok && !seen[occurrence.Unix()] {
-			values = append(values, occurrence)
-			seen[occurrence.Unix()] = true
+	// Use the same UTC minute range as backupScheduleOccurrence. On a
+	// constant-offset day all 24 labels can be placed directly.
+	noon := time.Date(y, m, d, 12, 0, 0, 0, loc)
+	start, fixed := backupScheduleWindow(noon)
+	values := make([]time.Time, 0, 24)
+	if fixed {
+		first := noon.UTC().Add(-12*time.Hour + time.Duration(p.Minute)*time.Minute)
+		for h := range 24 {
+			values = append(values, first.Add(time.Duration(h)*time.Hour))
+		}
+		return values
+	}
+	// Visit real minutes in order, keeping the next unfulfilled wall label.
+	// A fold cannot repeat a consumed label. A gap may satisfy multiple
+	// labels at the same instant, which must be emitted only once.
+	target := p.Minute
+	for n := 0; n < 36*60 && target < 24*60; n++ {
+		candidate := start.Add(time.Duration(n) * time.Minute)
+		local := candidate.In(loc)
+		cy, cm, cd := local.Date()
+		if cy != y || cm != m || cd != d {
+			continue
+		}
+		minute := local.Hour()*60 + local.Minute()
+		if minute < target {
+			continue
+		}
+		values = append(values, candidate.UTC())
+		for target <= minute {
+			target += 60
 		}
 	}
-	sort.Slice(values, func(i, j int) bool { return values[i].Before(values[j]) })
 	return values
 }
 
@@ -127,7 +157,8 @@ func backupScheduleCalendarDay(reference time.Time, delta int, loc *time.Locatio
 }
 
 func nextBackupSchedulePeriod(after time.Time, p backupSchedule) (time.Time, error) {
-	if err := validateBackupSchedulePeriod(p); err != nil {
+	wall, loc, err := parseBackupSchedulePeriod(p)
+	if err != nil {
 		return time.Time{}, err
 	}
 	if backupSchedulePeriod(p) == "interval" {
@@ -139,7 +170,6 @@ func nextBackupSchedulePeriod(after time.Time, p backupSchedule) (time.Time, err
 		elapsed := after.Sub(anchor)
 		return after.Add(duration - elapsed%duration).UTC(), nil
 	}
-	wall, loc, _ := parseBackupSchedule(p.Time, p.Timezone)
 	for n := 0; n < 370; n++ {
 		day, exists := backupScheduleCalendarDay(after, n, loc)
 		if !exists {
@@ -155,7 +185,8 @@ func nextBackupSchedulePeriod(after time.Time, p backupSchedule) (time.Time, err
 }
 
 func latestBackupSchedulePeriod(now time.Time, p backupSchedule) (time.Time, error) {
-	if err := validateBackupSchedulePeriod(p); err != nil {
+	wall, loc, err := parseBackupSchedulePeriod(p)
+	if err != nil {
 		return time.Time{}, err
 	}
 	if backupSchedulePeriod(p) == "interval" {
@@ -166,7 +197,6 @@ func latestBackupSchedulePeriod(now time.Time, p backupSchedule) (time.Time, err
 		}
 		return now.Add(-now.Sub(anchor) % duration).UTC(), nil
 	}
-	wall, loc, _ := parseBackupSchedule(p.Time, p.Timezone)
 	lookback := 40
 	if backupSchedulePeriod(p) == "monthly" {
 		lookback = 370

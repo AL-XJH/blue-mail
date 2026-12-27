@@ -10,8 +10,18 @@ type PasswordInputProps = Omit<React.InputHTMLAttributes<HTMLInputElement>, "typ
 export const PasswordInput = React.forwardRef<HTMLInputElement, PasswordInputProps>(
   ({ className, disabled, ...props }, ref) => {
     const [show, setShow] = React.useState(false)
+    const container = React.useRef<HTMLDivElement>(null)
+    React.useEffect(() => {
+      if (!show) return
+      // reset 会清空输入值，但不会重置 React 的明文开关。绑定实际所属表单（含 form 属性）。
+      const form = container.current?.querySelector("input")?.form
+      if (!form) return
+      const hide = () => setShow(false)
+      form.addEventListener("reset", hide)
+      return () => form.removeEventListener("reset", hide)
+    }, [show, props.form])
     return (
-      <div className="relative">
+      <div ref={container} className="relative">
         <Input
           {...props}
           ref={ref}
@@ -26,6 +36,9 @@ export const PasswordInput = React.forwardRef<HTMLInputElement, PasswordInputPro
           className="absolute inset-y-0 right-1 my-auto h-8 w-8 text-muted-foreground hover:text-foreground"
           disabled={disabled}
           aria-pressed={show}
+          // 鼠标点击显隐时保留输入框焦点，用户可以直接继续输入。
+          // 键盘激活仍保留按钮焦点，避免破坏 Tab 导航顺序。
+          onMouseDown={(event) => event.preventDefault()}
           onClick={() => setShow(!show)}
         >
           {show ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}

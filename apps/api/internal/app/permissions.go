@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -206,7 +207,9 @@ func decodeStoredLimits(value string) PermissionLimits {
 	if strings.TrimSpace(value) == "" {
 		return limits
 	}
-	_ = json.Unmarshal([]byte(value), &limits)
+	if err := limits.UnmarshalJSON([]byte(value)); err != nil {
+		return defaultPermissionLimits()
+	}
 	normalized, err := normalizePermissionLimits(limits)
 	if err != nil {
 		return defaultPermissionLimits()
@@ -458,22 +461,33 @@ func normalizePermissionList(items []string) ([]string, error) {
 	return out, nil
 }
 
-func decodeStoredPermissions(value string) []string {
+func addStoredPermissions(value string, seen map[string]bool) error {
 	var raw []string
 	if err := json.Unmarshal([]byte(value), &raw); err != nil {
-		return nil
+		return err
 	}
-	seen := map[string]bool{}
 	for _, item := range raw {
 		addPermissionToSet(item, seen)
 	}
+	return nil
+}
+
+func orderedPermissions(seen map[string]bool) []string {
 	out := make([]string, 0, len(seen))
-	for _, item := range allPermissionKeys() {
-		if seen[item] {
-			out = append(out, item)
+	for _, item := range permissionCatalogItems {
+		if seen[item.Key] {
+			out = append(out, item.Key)
 		}
 	}
 	return out
+}
+
+func decodeStoredPermissions(value string) []string {
+	seen := map[string]bool{}
+	if err := addStoredPermissions(value, seen); err != nil {
+		return nil
+	}
+	return orderedPermissions(seen)
 }
 
 func encodePermissions(items []string) string {
@@ -529,27 +543,28 @@ func isAssignablePermissionGroupID(groupID string) bool {
 	return groupID != "" && groupID != PermissionGroupSuperAdmin && groupID != PermissionGroupRegular
 }
 
-func permissionGroupOrder() map[string]int {
+// Only the built-in display order is static. Grants and quotas are read on each request.
+var defaultGroupOrder = func() map[string]int {
 	out := map[string]int{}
 	for index, group := range defaultPermissionGroups() {
 		out[group.ID] = index
 	}
 	return out
-}
+}()
 
 func (a *App) ensureDefaultPermissionGroups(ctx context.Context) error {
 	now := a.now().UTC().Format(time.RFC3339Nano)
-	systemColumn := permissionGroupSystemColumnSQL(databaseDriverSQLite)
+	systemColumn := permissionGroupSystemColumnSQL(a.config().DBDriver)
 	for _, item := range defaultPermissionGroups() {
-		if _, err := a.db.ExecContext(ctx, permissionGroupRenameSQL(databaseDriverSQLite), item.Name, item.ID); err != nil {
+		if _, err := a.db.ExecContext(ctx, permissionGroupRenameSQL(a.config().DBDriver), item.Name, item.ID); err != nil {
 			return err
 		}
-		query := upsertSQL(databaseDriverSQLite, `INSERT INTO permission_groups(id,name,description,permissions_json,limits_json,`+systemColumn+`,created_at,updated_at)
+		query := upsertSQL(a.config().DBDriver, `INSERT INTO permission_groups(id,name,description,permissions_json,limits_json,`+systemColumn+`,created_at,updated_at)
 			VALUES(?,?,?,?,?,?,?,?)`, `(id)`,
 			`name=excluded.name,description=excluded.description,permissions_json=excluded.permissions_json,limits_json=excluded.limits_json,`+systemColumn+`=excluded.`+systemColumn+`,updated_at=excluded.updated_at`,
 			`name=VALUES(name),description=VALUES(description),permissions_json=VALUES(permissions_json),limits_json=VALUES(limits_json),`+systemColumn+`=VALUES(`+systemColumn+`),updated_at=VALUES(updated_at)`)
 		if item.ID == PermissionGroupRegular {
-			query = upsertSQL(databaseDriverSQLite, `INSERT INTO permission_groups(id,name,description,permissions_json,limits_json,`+systemColumn+`,created_at,updated_at)
+			query = upsertSQL(a.config().DBDriver, `INSERT INTO permission_groups(id,name,description,permissions_json,limits_json,`+systemColumn+`,created_at,updated_at)
 				VALUES(?,?,?,?,?,?,?,?)`, `(id)`,
 				`name=excluded.name,description=excluded.description,`+systemColumn+`=excluded.`+systemColumn+`,updated_at=excluded.updated_at`,
 				`name=VALUES(name),description=VALUES(description),`+systemColumn+`=VALUES(`+systemColumn+`),updated_at=VALUES(updated_at)`)
@@ -569,7 +584,7 @@ func (a *App) ensureDefaultPermissionGroups(ctx context.Context) error {
 
 func (a *App) ensureRegularUserMailPermissions(ctx context.Context) error {
 	var migrated string
-	keyColumn := keyColumnSQL(databaseDriverSQLite)
+	keyColumn := keyColumnSQL(a.config().DBDriver)
 	err := a.db.QueryRowContext(ctx, `SELECT value FROM system_settings WHERE `+keyColumn+`=?`, regularUserPermissionMigrationKey).Scan(&migrated)
 	if err == nil && migrated == "1" {
 		return nil
@@ -604,7 +619,7 @@ func (a *App) ensureRegularUserMailPermissions(ctx context.Context) error {
 			return err
 		}
 	}
-	query := upsertSQL(databaseDriverSQLite, `INSERT INTO system_settings(`+keyColumn+`,value,updated_at) VALUES(?,?,?)`, `(`+keyColumn+`)`,
+	query := upsertSQL(a.config().DBDriver, `INSERT INTO system_settings(`+keyColumn+`,value,updated_at) VALUES(?,?,?)`, `(`+keyColumn+`)`,
 		`value=excluded.value,updated_at=excluded.updated_at`,
 		`value=VALUES(value),updated_at=VALUES(updated_at)`)
 	_, err = a.db.ExecContext(ctx, query, regularUserPermissionMigrationKey, "1", now)
@@ -612,7 +627,7 @@ func (a *App) ensureRegularUserMailPermissions(ctx context.Context) error {
 }
 
 func (a *App) cleanupLegacyDefaultPermissionGroups(ctx context.Context) error {
-	systemColumn := permissionGroupSystemColumnSQL(databaseDriverSQLite)
+	systemColumn := permissionGroupSystemColumnSQL(a.config().DBDriver)
 	for _, groupID := range legacyDefaultPermissionGroupIDs {
 		var userCount int
 		if err := a.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM user_permission_groups WHERE group_id=?`, groupID).Scan(&userCount); err != nil {
@@ -631,11 +646,28 @@ func (a *App) cleanupLegacyDefaultPermissionGroups(ctx context.Context) error {
 	return nil
 }
 
+type userQueryer interface {
+	dbQueryer
+	dbRowsQueryer
+}
+
 func (a *App) attachUserAuthorization(ctx context.Context, u *User) error {
+	return a.attachUserAuthorizationWith(ctx, a.db, u)
+}
+
+func (a *App) attachUserAuthorizationWith(ctx context.Context, db userQueryer, u *User) error {
 	if u == nil {
 		return nil
 	}
-	authorization, err := a.authorizationForUser(ctx, u.ID, u.Role)
+	if err := a.attachUserGrants(ctx, db, u); err != nil {
+		return err
+	}
+	return attachMailboxQuotaCounters(ctx, db, u)
+}
+
+// Callers that already selected mailboxQuotaColumns only need group grants.
+func (a *App) attachUserGrants(ctx context.Context, db dbRowsQueryer, u *User) error {
+	authorization, err := authorizationForUserWith(ctx, db, u.ID, u.Role)
 	if err != nil {
 		return err
 	}
@@ -643,12 +675,6 @@ func (a *App) attachUserAuthorization(ctx context.Context, u *User) error {
 	u.Limits = authorization.Limits
 	u.PermissionGroupIDs = authorization.GroupIDs
 	u.PermissionGroups = authorization.Groups
-	// Mailbox usage and counters are per-user, not per-group. Loading them here
-	// keeps every authentication path (session cookie, API token, SSO) in sync without
-	// touching each individual users SELECT.
-	if err := a.attachMailboxQuotaCounters(ctx, u); err != nil {
-		return err
-	}
 	u.Protected = a.isDefaultAdminUser(u)
 	return nil
 }
@@ -660,14 +686,16 @@ type userAuthorization struct {
 	Groups      []PermissionGroupSummary
 }
 
+const mailboxQuotaColumns = `u.mailboxes_created_total,u.mailbox_quota_bonus,
+ (SELECT COUNT(*) FROM mailboxes mb WHERE mb.user_id=u.id)`
+
 // attachMailboxQuotaCounters loads the per-user mailbox counters. Missing rows
 // are tolerated so that callers holding a user struct for an already-deleted
 // account do not fail authorization with a confusing error.
-func (a *App) attachMailboxQuotaCounters(ctx context.Context, u *User) error {
+func attachMailboxQuotaCounters(ctx context.Context, db dbQueryer, u *User) error {
 	var createdTotal, bonus, count int
-	err := a.db.QueryRowContext(ctx,
-		`SELECT mailboxes_created_total, mailbox_quota_bonus,
-		(SELECT COUNT(*) FROM mailboxes WHERE user_id=users.id) FROM users WHERE id=?`, u.ID).
+	err := db.QueryRowContext(ctx,
+		`SELECT `+mailboxQuotaColumns+` FROM users u WHERE u.id=?`, u.ID).
 		Scan(&createdTotal, &bonus, &count)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
@@ -682,6 +710,10 @@ func (a *App) attachMailboxQuotaCounters(ctx context.Context, u *User) error {
 }
 
 func (a *App) authorizationForUser(ctx context.Context, userID, role string) (userAuthorization, error) {
+	return authorizationForUserWith(ctx, a.db, userID, role)
+}
+
+func authorizationForUserWith(ctx context.Context, db dbRowsQueryer, userID, role string) (userAuthorization, error) {
 	if role == "admin" {
 		group := PermissionGroupSummary{ID: PermissionGroupSuperAdmin, Name: "超级管理员"}
 		return userAuthorization{
@@ -694,7 +726,7 @@ func (a *App) authorizationForUser(ctx context.Context, userID, role string) (us
 	seen := map[string]bool{}
 	limits := minimalLimits()
 	groups := []PermissionGroupSummary{}
-	rows, err := a.db.QueryContext(ctx, `SELECT pg.id,pg.name,pg.permissions_json,pg.limits_json
+	rows, err := db.QueryContext(ctx, `SELECT pg.id,pg.name,pg.permissions_json,pg.limits_json
 		FROM permission_groups pg WHERE pg.id=?
 		AND NOT EXISTS (
 			SELECT 1 FROM user_permission_groups upg
@@ -710,6 +742,9 @@ func (a *App) authorizationForUser(ctx context.Context, userID, role string) (us
 		return userAuthorization{}, err
 	}
 	defer rows.Close()
+	// Permission union and limit merging are idempotent. Adjacent groups often
+	// share the same default JSON. Reuse only within this result set.
+	var previousPermissions, previousLimits string
 	for rows.Next() {
 		var groupID, name, permissionsJSON, limitsJSON string
 		if err := rows.Scan(&groupID, &name, &permissionsJSON, &limitsJSON); err != nil {
@@ -718,32 +753,32 @@ func (a *App) authorizationForUser(ctx context.Context, userID, role string) (us
 		if groupID == PermissionGroupRegular {
 			limits = decodeStoredLimits(limitsJSON)
 		} else if isAssignablePermissionGroupID(groupID) {
-			limits = mergePermissionLimits(limits, decodeStoredLimits(limitsJSON))
+			if len(groups) == 0 || limitsJSON != previousLimits {
+				limits = mergePermissionLimits(limits, decodeStoredLimits(limitsJSON))
+			}
 		} else {
 			continue
 		}
-		groups = append(groups, PermissionGroupSummary{ID: groupID, Name: name})
-		for _, permission := range decodeStoredPermissions(permissionsJSON) {
-			seen[permission] = true
+		if len(groups) == 0 || permissionsJSON != previousPermissions {
+			// Invalid stored JSON contributes no permissions.
+			_ = addStoredPermissions(permissionsJSON, seen)
 		}
+		previousPermissions, previousLimits = permissionsJSON, limitsJSON
+		groups = append(groups, PermissionGroupSummary{ID: groupID, Name: name})
 	}
 	if err := rows.Err(); err != nil {
 		return userAuthorization{}, err
 	}
+	return summarizeAuthorization(groups, seen, limits, defaultGroupOrder), nil
+}
+
+func summarizeAuthorization(groups []PermissionGroupSummary, seen map[string]bool, limits PermissionLimits, order map[string]int) userAuthorization {
 	if len(groups) == 0 {
 		// A missing default group must not manufacture permissions or unlimited quotas.
 		groups = append(groups, PermissionGroupSummary{ID: PermissionGroupRegular, Name: "普通用户"})
 		limits = defaultPermissionLimits()
 	}
 
-	permissions := make([]string, 0, len(seen))
-	for _, item := range allPermissionKeys() {
-		if seen[item] {
-			permissions = append(permissions, item)
-		}
-	}
-
-	order := permissionGroupOrder()
 	sort.SliceStable(groups, func(i, j int) bool {
 		left, leftOK := order[groups[i].ID]
 		right, rightOK := order[groups[j].ID]
@@ -772,83 +807,88 @@ func (a *App) authorizationForUser(ctx context.Context, userID, role string) (us
 	})
 
 	return userAuthorization{
-		Permissions: permissions,
+		Permissions: orderedPermissions(seen),
 		Limits:      limits,
 		GroupIDs:    groupIDs,
 		Groups:      groups,
-	}, nil
+	}
 }
 
-func (a *App) regularGroupLimits(ctx context.Context, tx *sql.Tx) (PermissionLimits, bool, error) {
-	var raw string
-	query := `SELECT limits_json FROM permission_groups WHERE id=?`
-	var err error
-	if tx != nil {
-		err = tx.QueryRowContext(ctx, query, PermissionGroupRegular).Scan(&raw)
-	} else {
-		err = a.db.QueryRowContext(ctx, query, PermissionGroupRegular).Scan(&raw)
-	}
-	if errors.Is(err, sql.ErrNoRows) {
-		return PermissionLimits{}, false, nil
-	}
-	if err != nil {
-		return PermissionLimits{}, false, err
-	}
-	return decodeStoredLimits(raw), true, nil
+// Stay below the 999-parameter limit even for three-column membership inserts.
+const permissionGroupBatchSize = 300
+
+type storedGroupGrant struct {
+	permissions, limits string
 }
 
-func (a *App) addRegularGroupPermissions(ctx context.Context, tx *sql.Tx, seen map[string]bool) error {
-	var raw string
-	query := `SELECT permissions_json FROM permission_groups WHERE id=?`
-	var err error
+// Read both halves of a grant from the same row, including uncommitted changes
+// in the caller's transaction. Missing explicit groups must never trigger fallback.
+func (a *App) loadGroupGrants(ctx context.Context, tx *sql.Tx, ids []string) (map[string]storedGroupGrant, error) {
+	var db dbRowsQueryer = a.db
 	if tx != nil {
-		err = tx.QueryRowContext(ctx, query, PermissionGroupRegular).Scan(&raw)
-	} else {
-		err = a.db.QueryRowContext(ctx, query, PermissionGroupRegular).Scan(&raw)
+		db = tx
 	}
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil
+	grants := make(map[string]storedGroupGrant, len(ids))
+	for batch := range slices.Chunk(ids, permissionGroupBatchSize) {
+		args := make([]any, len(batch))
+		for i, id := range batch {
+			args[i] = id
+		}
+		params := strings.TrimSuffix(strings.Repeat("?,", len(batch)), ",")
+		rows, err := db.QueryContext(ctx, "SELECT id,permissions_json,limits_json FROM permission_groups WHERE id IN ("+params+")", args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var id string
+			var grant storedGroupGrant
+			if err := rows.Scan(&id, &grant.permissions, &grant.limits); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			grants[id] = grant
+		}
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
 	}
+	return grants, nil
+}
+
+func (a *App) effectiveGroupGrant(ctx context.Context, tx *sql.Tx, groupIDs []string) ([]string, PermissionLimits, error) {
+	ids := cleanIDList(groupIDs)
+	for _, id := range ids {
+		if !isAssignablePermissionGroupID(id) {
+			return nil, PermissionLimits{}, fmt.Errorf("permission group not assignable: %s", id)
+		}
+	}
+	if len(ids) == 0 {
+		ids = []string{PermissionGroupRegular}
+	}
+	grants, err := a.loadGroupGrants(ctx, tx, ids)
 	if err != nil {
-		return err
+		return nil, PermissionLimits{}, err
 	}
-	for _, permission := range decodeStoredPermissions(raw) {
-		seen[permission] = true
+	limits := minimalLimits()
+	seen := map[string]bool{}
+	for _, id := range ids {
+		grant, ok := grants[id]
+		if !ok {
+			if id == PermissionGroupRegular {
+				return []string{}, defaultPermissionLimits(), nil
+			}
+			return nil, PermissionLimits{}, fmt.Errorf("permission group not found: %s", id)
+		}
+		// Malformed stored permissions contribute no keys, as on login.
+		_ = addStoredPermissions(grant.permissions, seen)
+		limits = mergePermissionLimits(limits, decodeStoredLimits(grant.limits))
 	}
-	return nil
+	return orderedPermissions(seen), limits, nil
 }
 
 func (a *App) effectivePermissionsForUserGroups(ctx context.Context, tx *sql.Tx, groupIDs []string) ([]string, error) {
-	groupIDs = cleanIDList(groupIDs)
-	if len(groupIDs) > 0 {
-		return a.permissionsForGroupIDs(ctx, tx, groupIDs)
-	}
-	seen := map[string]bool{}
-	if err := a.addRegularGroupPermissions(ctx, tx, seen); err != nil {
-		return nil, err
-	}
-	out := make([]string, 0, len(seen))
-	for _, permission := range allPermissionKeys() {
-		if seen[permission] {
-			out = append(out, permission)
-		}
-	}
-	return out, nil
-}
-
-func (a *App) effectiveLimitsForUserGroups(ctx context.Context, tx *sql.Tx, groupIDs []string) (PermissionLimits, error) {
-	groupIDs = cleanIDList(groupIDs)
-	if len(groupIDs) > 0 {
-		return a.limitsForGroupIDs(ctx, tx, groupIDs)
-	}
-	limits, ok, err := a.regularGroupLimits(ctx, tx)
-	if err != nil {
-		return PermissionLimits{}, err
-	}
-	if !ok {
-		limits = defaultPermissionLimits()
-	}
-	return limits, nil
+	permissions, _, err := a.effectiveGroupGrant(ctx, tx, groupIDs)
+	return permissions, err
 }
 
 func userHasPermission(user *User, permission string) bool {
@@ -969,9 +1009,9 @@ func actorCanGrantPermissions(actor *User, permissions []string) bool {
 // permissionsHeldOutsideGroup 返回操作者在 groupID 之外（其它分组）持有的权限集合。
 // 组成员资格会让「操作者持有本组全部权限」恒为真，所以判断「能不能从组里删掉某个
 // 权限」不能拿组权限和操作者的有效权限（含本组）比，必须拿本组之外的来源来比。
-func (a *App) permissionsHeldOutsideGroup(ctx context.Context, userID, groupID string) (map[string]bool, error) {
+func permissionsHeldOutsideGroup(ctx context.Context, tx *sql.Tx, userID, groupID string) (map[string]bool, error) {
 	out := map[string]bool{}
-	rows, err := a.db.QueryContext(ctx, `SELECT pg.permissions_json FROM permission_groups pg
+	rows, err := tx.QueryContext(ctx, `SELECT pg.permissions_json FROM permission_groups pg
 		JOIN user_permission_groups upg ON upg.group_id=pg.id
 		WHERE upg.user_id=? AND pg.id<>?`, userID, groupID)
 	if err != nil {
@@ -993,81 +1033,13 @@ func (a *App) permissionsHeldOutsideGroup(ctx context.Context, userID, groupID s
 	return out, nil
 }
 
-func (a *App) permissionsForGroupIDs(ctx context.Context, tx *sql.Tx, groupIDs []string) ([]string, error) {
-	seen := map[string]bool{}
-	for _, groupID := range cleanIDList(groupIDs) {
-		if !isAssignablePermissionGroupID(groupID) {
-			return nil, fmt.Errorf("permission group not assignable: %s", groupID)
-		}
-		var raw string
-		query := `SELECT permissions_json FROM permission_groups WHERE id=?`
-		var err error
-		if tx != nil {
-			err = tx.QueryRowContext(ctx, query, groupID).Scan(&raw)
-		} else {
-			err = a.db.QueryRowContext(ctx, query, groupID).Scan(&raw)
-		}
-		if err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return nil, fmt.Errorf("permission group not found: %s", groupID)
-			}
-			return nil, err
-		}
-		for _, permission := range decodeStoredPermissions(raw) {
-			seen[permission] = true
-		}
-	}
-	out := make([]string, 0, len(seen))
-	for _, permission := range allPermissionKeys() {
-		if seen[permission] {
-			out = append(out, permission)
-		}
-	}
-	return out, nil
-}
-
-func (a *App) limitsForGroupIDs(ctx context.Context, tx *sql.Tx, groupIDs []string) (PermissionLimits, error) {
-	limits := minimalLimits()
-	for _, groupID := range cleanIDList(groupIDs) {
-		if !isAssignablePermissionGroupID(groupID) {
-			return PermissionLimits{}, fmt.Errorf("permission group not assignable: %s", groupID)
-		}
-		var raw string
-		query := `SELECT limits_json FROM permission_groups WHERE id=?`
-		var err error
-		if tx != nil {
-			err = tx.QueryRowContext(ctx, query, groupID).Scan(&raw)
-		} else {
-			err = a.db.QueryRowContext(ctx, query, groupID).Scan(&raw)
-		}
-		if err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return PermissionLimits{}, fmt.Errorf("permission group not found: %s", groupID)
-			}
-			return PermissionLimits{}, err
-		}
-		limits = mergePermissionLimits(limits, decodeStoredLimits(raw))
-	}
-	return limits, nil
-}
-
 func (a *App) setUserPermissionGroups(ctx context.Context, tx *sql.Tx, userID string, groupIDs []string, actor *User) error {
-	groupIDs = cleanIDList(groupIDs)
-	for _, groupID := range groupIDs {
-		if !isAssignablePermissionGroupID(groupID) {
-			return fmt.Errorf("permission group not assignable: %s", groupID)
-		}
-	}
-	groupPermissions, err := a.effectivePermissionsForUserGroups(ctx, tx, groupIDs)
+	groupPermissions, groupLimits, err := a.effectiveGroupGrant(ctx, tx, groupIDs)
 	if err != nil {
 		return err
 	}
 	if !actorCanGrantPermissions(actor, groupPermissions) {
 		return errors.New("cannot assign permissions you do not hold")
-	}
-	groupLimits, err := a.effectiveLimitsForUserGroups(ctx, tx, groupIDs)
-	if err != nil {
-		return err
 	}
 	if !actorCanGrantLimits(actor, groupLimits) {
 		return errors.New("cannot assign limits above your own")
@@ -1085,7 +1057,8 @@ func (a *App) setUserPermissionGroups(ctx context.Context, tx *sql.Tx, userID st
 // Precedence mirrors authorizationForUser: explicit groups replace the regular
 // group; only users without explicit groups receive regular-user defaults.
 func (a *App) permissionLimitsForGroupsTx(ctx context.Context, tx *sql.Tx, groupIDs []string) (PermissionLimits, error) {
-	return a.effectiveLimitsForUserGroups(ctx, tx, groupIDs)
+	_, limits, err := a.effectiveGroupGrant(ctx, tx, groupIDs)
+	return limits, err
 }
 
 // writeUserPermissionGroups replaces a user's group membership without checking
@@ -1107,7 +1080,7 @@ func (a *App) writeUserPermissionGroups(ctx context.Context, tx *sql.Tx, userID 
 			return fmt.Errorf("permission group not assignable: %s", groupID)
 		}
 	}
-	// 没有调用方事务时自己开一个：先 DELETE 全部成员关系再逐条 INSERT，
+	// 没有调用方事务时自己开一个：先 DELETE 全部成员关系再分批 INSERT，
 	// 中途失败会把用户留在「只剩部分权限组」甚至零权限组的状态。
 	if tx == nil {
 		ownTx, err := a.db.BeginTx(ctx, nil)
@@ -1120,21 +1093,17 @@ func (a *App) writeUserPermissionGroups(ctx context.Context, tx *sql.Tx, userID 
 		}
 		return ownTx.Commit()
 	}
-	exec := func(query string, args ...any) error {
-		var err error
-		if tx != nil {
-			_, err = tx.ExecContext(ctx, query, args...)
-		} else {
-			_, err = a.db.ExecContext(ctx, query, args...)
-		}
-		return err
-	}
-	if err := exec(`DELETE FROM user_permission_groups WHERE user_id=?`, userID); err != nil {
+	if _, err := tx.ExecContext(ctx, "DELETE FROM user_permission_groups WHERE user_id=?", userID); err != nil {
 		return err
 	}
 	now := a.now().UTC().Format(time.RFC3339Nano)
-	for _, groupID := range groupIDs {
-		if err := exec(`INSERT INTO user_permission_groups(user_id,group_id,created_at) VALUES(?,?,?)`, userID, groupID, now); err != nil {
+	for batch := range slices.Chunk(groupIDs, permissionGroupBatchSize) {
+		args := make([]any, 0, len(batch)*3)
+		for _, id := range batch {
+			args = append(args, userID, id, now)
+		}
+		values := strings.TrimSuffix(strings.Repeat("(?,?,?),", len(batch)), ",")
+		if _, err := tx.ExecContext(ctx, "INSERT INTO user_permission_groups(user_id,group_id,created_at) VALUES "+values, args...); err != nil {
 			return err
 		}
 	}
@@ -1148,30 +1117,26 @@ var errPermissionGroupNotAssignable = errors.New("permission group is missing or
 // validateAssignableGroupIDsTx confirms every ID is an existing, assignable
 // group. Used when binding groups to an invite code and again when consuming it.
 func (a *App) validateAssignableGroupIDsTx(ctx context.Context, tx *sql.Tx, groupIDs []string) error {
-	for _, groupID := range cleanIDList(groupIDs) {
-		if !isAssignablePermissionGroupID(groupID) {
-			return fmt.Errorf("%w: %s", errPermissionGroupNotAssignable, groupID)
+	ids := cleanIDList(groupIDs)
+	for _, id := range ids {
+		if !isAssignablePermissionGroupID(id) {
+			return fmt.Errorf("%w: %s", errPermissionGroupNotAssignable, id)
 		}
-		var exists string
-		query := `SELECT id FROM permission_groups WHERE id=?`
-		var err error
-		if tx != nil {
-			err = tx.QueryRowContext(ctx, query, groupID).Scan(&exists)
-		} else {
-			err = a.db.QueryRowContext(ctx, query, groupID).Scan(&exists)
-		}
-		if errors.Is(err, sql.ErrNoRows) {
-			return fmt.Errorf("%w: %s", errPermissionGroupNotAssignable, groupID)
-		}
-		if err != nil {
-			return err
+	}
+	grants, err := a.loadGroupGrants(ctx, tx, ids)
+	if err != nil {
+		return err
+	}
+	for _, id := range ids {
+		if _, ok := grants[id]; !ok {
+			return fmt.Errorf("%w: %s", errPermissionGroupNotAssignable, id)
 		}
 	}
 	return nil
 }
 
 func (a *App) permissionGroupByID(ctx context.Context, id string) (*PermissionGroup, error) {
-	systemColumn := "pg." + permissionGroupSystemColumnSQL(databaseDriverSQLite)
+	systemColumn := "pg." + permissionGroupSystemColumnSQL(a.config().DBDriver)
 	row := a.db.QueryRowContext(ctx, `SELECT pg.id,pg.name,pg.description,pg.permissions_json,pg.limits_json,`+systemColumn+`,pg.created_at,pg.updated_at,COUNT(upg.user_id)
 		FROM permission_groups pg
 		LEFT JOIN user_permission_groups upg ON upg.group_id=pg.id
@@ -1200,7 +1165,7 @@ func (a *App) isDefaultAdminUser(u *User) bool {
 }
 
 func sortPermissionGroups(items []PermissionGroup) {
-	order := permissionGroupOrder()
+	order := defaultGroupOrder
 	sort.SliceStable(items, func(i, j int) bool {
 		left, leftOK := order[items[i].ID]
 		right, rightOK := order[items[j].ID]
@@ -1214,131 +1179,61 @@ func sortPermissionGroups(items []PermissionGroup) {
 	})
 }
 
-// attachUsersAuthorizationBatch 批量装配用户列表的权限组、限额与配额计数。
-// 结果与逐用户调用 attachUserAuthorization 完全一致，但 SQL 次数从 O(N*2)
-// 降到常数 3 条（分配关系、默认组、配额计数），后台用户页不再随用户数线性放大。
+// attachUsersAuthorizationBatch 用于用户列表，邮箱计数与配额已由列表 SQL 读取。
+// 组定义与成员关系在同一条语句中分别返回，避免按成员重复传输权限 JSON，
+// NULL user_id 表示组定义。
 func (a *App) attachUsersAuthorizationBatch(ctx context.Context, items []AdminUser) error {
 	if len(items) == 0 {
 		return nil
 	}
-	placeholders := make([]string, 0, len(items))
-	args := make([]any, 0, len(items)+2)
-	for _, item := range items {
-		placeholders = append(placeholders, "?")
-		args = append(args, item.ID)
+	// Restrict both halves to the requested users for bounded pages. Large
+	// legacy full listings avoid expanding an unbounded number of parameters.
+	var args []any
+	membership := "user_permission_groups"
+	query := ""
+	if len(items) <= adminListMaxPageSize {
+		membership = "selected_members"
+		query = "WITH selected_members AS (SELECT user_id,group_id FROM user_permission_groups WHERE user_id IN (" + strings.TrimSuffix(strings.Repeat("?,", len(items)), ",") + ")) "
+		for _, item := range items {
+			args = append(args, item.ID)
+		}
 	}
-
-	// 1) 每个非 admin 用户是否拥有「自定义组」（决定默认普通组是否生效）
-	type userGroupRow struct {
-		id, name, permissionsJSON, limitsJSON string
-		groupID                               string
-	}
-	customGroupUsers := map[string]bool{}
-	assignedRows, err := a.db.QueryContext(ctx, `SELECT upg.user_id,pg.id,pg.name,pg.permissions_json,pg.limits_json
-		FROM user_permission_groups upg JOIN permission_groups pg ON pg.id=upg.group_id
-		WHERE upg.user_id IN (`+strings.Join(placeholders, ",")+`)`, args...)
+	query += `SELECT NULL,pg.id,pg.name,pg.permissions_json,pg.limits_json
+        FROM permission_groups pg WHERE pg.id=? OR pg.id IN (SELECT group_id FROM ` + membership + `)
+        UNION ALL
+        SELECT user_id,group_id,'','','' FROM ` + membership + ` WHERE group_id NOT IN (?,?)`
+	args = append(args, PermissionGroupRegular, PermissionGroupSuperAdmin, PermissionGroupRegular)
+	rows, err := a.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return err
 	}
-	type rawAssignment struct{ userID, groupID, name, perms, limits string }
-	assignments := []rawAssignment{}
-	for assignedRows.Next() {
-		var r rawAssignment
-		if err := assignedRows.Scan(&r.userID, &r.groupID, &r.name, &r.perms, &r.limits); err != nil {
-			assignedRows.Close()
+	defer rows.Close()
+	type grant struct {
+		name        string
+		permissions []string
+		limits      PermissionLimits
+	}
+	grants := map[string]grant{}
+	assignments := map[string][]string{}
+	for rows.Next() {
+		var userID sql.NullString
+		var id, name, perms, limits string
+		if err := rows.Scan(&userID, &id, &name, &perms, &limits); err != nil {
 			return err
 		}
-		assignments = append(assignments, r)
+		if !userID.Valid {
+			grants[id] = grant{name, decodeStoredPermissions(perms), decodeStoredLimits(limits)}
+		} else if isAssignablePermissionGroupID(id) {
+			assignments[userID.String] = append(assignments[userID.String], id)
+		}
 	}
-	if err := assignedRows.Err(); err != nil {
-		assignedRows.Close()
+	if err := rows.Err(); err != nil {
 		return err
 	}
-	assignedRows.Close()
-
-	// 默认普通组 + 超级管理员组（直接查这两行，不在每个用户循环里查）
-	defaultArgs := []any{PermissionGroupRegular}
-	defaultRows, err := a.db.QueryContext(ctx, `SELECT id,name,permissions_json,limits_json FROM permission_groups WHERE id=?`, defaultArgs[0])
-	if err != nil {
-		return err
-	}
-	var defaultGroup userGroupRow
-	hasDefaultGroup := false
-	for defaultRows.Next() {
-		if err := defaultRows.Scan(&defaultGroup.groupID, &defaultGroup.name, &defaultGroup.permissionsJSON, &defaultGroup.limitsJSON); err != nil {
-			defaultRows.Close()
-			return err
-		}
-		hasDefaultGroup = true
-	}
-	defaultRows.Close()
-
-	// 与 authorizationForUser 一致：只有存在「非 SuperAdmin / Regular」的自定义组时，默认 Regular 组才不生效。
-	for _, r := range assignments {
-		if isAssignablePermissionGroupID(r.groupID) {
-			customGroupUsers[r.userID] = true
-		}
-	}
-
-	// 预解析各组 permissions/limits，避免按用户重复 Unmarshal。
-	groupCache := map[string]struct {
-		name   string
-		perms  []string
-		limits PermissionLimits
-	}{}
-	cacheGroup := func(id, name, perms, limits string) {
-		if _, ok := groupCache[id]; ok {
-			return
-		}
-		groupCache[id] = struct {
-			name   string
-			perms  []string
-			limits PermissionLimits
-		}{name: name, perms: decodeStoredPermissions(perms), limits: decodeStoredLimits(limits)}
-	}
-	if hasDefaultGroup {
-		cacheGroup(defaultGroup.groupID, defaultGroup.name, defaultGroup.permissionsJSON, defaultGroup.limitsJSON)
-	}
-	for _, r := range assignments {
-		cacheGroup(r.groupID, r.name, r.perms, r.limits)
-	}
-
-	byUser := map[string][]rawAssignment{}
-	for _, r := range assignments {
-		byUser[r.userID] = append(byUser[r.userID], r)
-	}
-
-	// 2) 配额计数：把 mailboxes_created_total / bonus 从 users 一次拉全，mailboxes count 一次 GROUP BY。
-	counters := map[string][3]int{}
-	counterRows, err := a.db.QueryContext(ctx, `SELECT u.id, u.mailboxes_created_total, u.mailbox_quota_bonus, COALESCE(mc.cnt, 0)
-		FROM users u LEFT JOIN (SELECT user_id, COUNT(*) AS cnt FROM mailboxes GROUP BY user_id) mc ON mc.user_id=u.id
-		WHERE u.id IN (`+strings.Join(placeholders, ",")+`)`, args...)
-	if err != nil {
-		return err
-	}
-	for counterRows.Next() {
-		var id string
-		var vals [3]int
-		if err := counterRows.Scan(&id, &vals[0], &vals[1], &vals[2]); err != nil {
-			counterRows.Close()
-			return err
-		}
-		counters[id] = vals
-	}
-	counterRows.Close()
-
-	order := permissionGroupOrder()
+	order := defaultGroupOrder
 	for i := range items {
 		u := &items[i]
-		u.User.MailboxCount = 0
-		// 原列表 SQL 里的 MailboxCount 是 LEFT JOIN COUNT(mb.id)，attachMailboxQuotaCounters 也会重算同一口径，保持一致。
-		if vals, ok := counters[u.ID]; ok {
-			u.MailboxesCreatedTotal = vals[0]
-			u.MailboxQuotaBonus = vals[1]
-			u.MailboxCount = vals[2]
-		}
 		u.Protected = a.isDefaultAdminUser(&u.User)
-
 		if u.Role == "admin" {
 			u.Permissions = allPermissionKeys()
 			u.Limits = PermissionLimits{}
@@ -1346,85 +1241,33 @@ func (a *App) attachUsersAuthorizationBatch(ctx context.Context, items []AdminUs
 			u.PermissionGroups = []PermissionGroupSummary{{ID: PermissionGroupSuperAdmin, Name: "超级管理员"}}
 			continue
 		}
-
-		type entry struct {
-			id, name string
-			limits   PermissionLimits
-			perms    []string
-		}
-		entries := []entry{}
-		limits := minimalLimits()
+		ids := assignments[u.ID]
+		groups := make([]PermissionGroupSummary, 0, max(1, len(ids)))
 		seen := map[string]bool{}
-		if !customGroupUsers[u.ID] {
-			if g, ok := groupCache[PermissionGroupRegular]; ok {
-				limits = g.limits
-				entries = append(entries, entry{PermissionGroupRegular, g.name, g.limits, g.perms})
-			} else {
-				// 默认组行缺失时的 fallback，与 authorizationForUser 一致
-				g := struct {
-					name   string
-					perms  []string
-					limits PermissionLimits
-				}{"普通用户", nil, defaultPermissionLimits()}
-				limits = g.limits
-				entries = append(entries, entry{PermissionGroupRegular, g.name, g.limits, nil})
-			}
-		}
-		for _, r := range byUser[u.ID] {
-			if r.groupID == PermissionGroupRegular || !isAssignablePermissionGroupID(r.groupID) {
+		limits := minimalLimits()
+		for _, id := range ids {
+			g, ok := grants[id]
+			if !ok {
 				continue
 			}
-			g := groupCache[r.groupID]
+			groups = append(groups, PermissionGroupSummary{ID: id, Name: g.name})
 			limits = mergePermissionLimits(limits, g.limits)
-			entries = append(entries, entry{r.groupID, g.name, g.limits, g.perms})
-		}
-		for _, e := range entries {
-			for _, p := range e.perms {
+			for _, p := range g.permissions {
 				seen[p] = true
 			}
 		}
-		if len(entries) == 0 {
-			limits = defaultPermissionLimits()
-			entries = append(entries, entry{PermissionGroupRegular, "普通用户", limits, nil})
-		}
-		perms := make([]string, 0, len(seen))
-		for _, key := range allPermissionKeys() {
-			if seen[key] {
-				perms = append(perms, key)
+		if len(groups) == 0 {
+			if g, ok := grants[PermissionGroupRegular]; ok {
+				groups = append(groups, PermissionGroupSummary{ID: PermissionGroupRegular, Name: g.name})
+				limits = g.limits
+				for _, p := range g.permissions {
+					seen[p] = true
+				}
 			}
 		}
-		sort.SliceStable(entries, func(a, b int) bool {
-			ao, aok := order[entries[a].id]
-			bo, bok := order[entries[b].id]
-			if aok && bok {
-				return ao < bo
-			}
-			if aok != bok {
-				return aok
-			}
-			return strings.ToLower(entries[a].name) < strings.ToLower(entries[b].name)
-		})
-		groupIDs := make([]string, 0, len(entries))
-		groups := make([]PermissionGroupSummary, 0, len(entries))
-		for _, e := range entries {
-			groupIDs = append(groupIDs, e.id)
-			groups = append(groups, PermissionGroupSummary{ID: e.id, Name: e.name})
-		}
-		sort.SliceStable(groupIDs, func(a, b int) bool {
-			ao, aok := order[groupIDs[a]]
-			bo, bok := order[groupIDs[b]]
-			if aok && bok {
-				return ao < bo
-			}
-			if aok != bok {
-				return aok
-			}
-			return groupIDs[a] < groupIDs[b]
-		})
-		u.Permissions = perms
-		u.Limits = limits
-		u.PermissionGroupIDs = groupIDs
-		u.PermissionGroups = groups
+		auth := summarizeAuthorization(groups, seen, limits, order)
+		u.Permissions, u.Limits = auth.Permissions, auth.Limits
+		u.PermissionGroupIDs, u.PermissionGroups = auth.GroupIDs, auth.Groups
 	}
 	return nil
 }

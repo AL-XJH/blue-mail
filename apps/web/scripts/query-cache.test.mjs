@@ -1,0 +1,501 @@
+import assert from "node:assert/strict"
+import { test } from "node:test"
+import { QueryClient, QueryObserver } from "@tanstack/react-query"
+import { registerHooks } from "node:module"
+import { persistQueryCache, refreshAfterWrite, restoreQueryCache } from "../src/lib/query-cache.ts"
+
+// Match Vite's extensionless TypeScript imports for the profile helpers.
+const hook = registerHooks({
+  resolve(specifier, context, nextResolve) {
+    return nextResolve(
+      specifier === "./query-cache" || specifier === "./auth-session"
+        ? specifier + ".ts"
+        : specifier,
+      context
+    )
+  },
+})
+const { clearLeftMailbox, refreshExternalImap, resetMailAfterBulkWrite, resetRevokedCredentials, writeContact, writeSenderRule } = await import(
+  "../src/lib/profile-cache.ts"
+)
+const { authSessionGeneration, startAuthSession } = await import("../src/lib/auth-session.ts")
+const { aliasListState, cacheCreatedUser, domainListState, refreshAliases, refreshDomains } = await import("../src/lib/admin-cache.ts")
+hook.deregister()
+
+function watch(t, client, queryKey) {
+  const requests = []
+  const observer = new QueryObserver(client, {
+    queryKey,
+    staleTime: 60_000,
+    queryFn: () => new Promise((resolve) => requests.push(resolve)),
+  })
+  const stop = observer.subscribe(() => {})
+  t.after(stop)
+  return { requests, stop }
+}
+
+test("a save supersedes initial reads and earlier refreshes even when fetch ignores abort", async (t) => {
+  const client = new QueryClient()
+  const key = ["contacts"]
+  const { requests } = watch(t, client, key)
+  const first = refreshAfterWrite(client, key)
+  const second = refreshAfterWrite(client, key)
+  assert.equal(requests.length, 3)
+  requests[2](["new"])
+  await second
+  requests[1](["intermediate"])
+  requests[0]([])
+  await first
+  assert.deepEqual(client.getQueryData(key), ["new"])
+})
+
+test("a late read cannot mark a hidden page fresh after a write to its collection", async (t) => {
+  const client = new QueryClient()
+  const key = ["admin", "users"]
+  const { requests, stop } = watch(t, client, key)
+  const other = watch(t, client, ["public-settings"])
+  stop()
+  await refreshAfterWrite(client, ["admin"])
+  assert.equal(requests.length, 1)
+  requests[0](["old"])
+  other.requests[0]({ title: "Test" })
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(client.getQueryData(key), undefined)
+  assert.deepEqual(client.getQueryData(["public-settings"]), { title: "Test" })
+  const reopened = watch(t, client, key)
+  assert.equal(reopened.requests.length, 1)
+  reopened.requests[0](["new"])
+})
+
+test("leaving a share drops cached mail and supersedes old reads without touching owned mail", async (t) => {
+  const client = new QueryClient()
+  const mine = ["mailboxes", "mine"]
+  const owner = { id: "owned", access: "owner" }
+  const shared = { id: "shared", access: "read" }
+  const mailboxRead = watch(t, client, mine)
+  mailboxRead.stop()
+  client.setQueryData(mine, { items: [owner, shared] })
+  const pending = watch(t, client, ["message", "loading"])
+  pending.stop()
+  const removed = [
+    ["messages", shared.id, "folder", "Inbox"],
+    ["mail-notifications", shared.id],
+    ["folders", shared.id],
+    ["labels", shared.id],
+    ["mail-stats", shared.id],
+    ["message", "opened"],
+    ["message-thread", "opened"],
+  ]
+  const message = { mailboxId: shared.id }
+  for (const key of removed) client.setQueryData(key, { ...message, items: [message] })
+  client.setQueryData(["messages", owner.id], ["mine"])
+  client.setQueryData(["message", "owned"], { mailboxId: owner.id })
+  clearLeftMailbox(client, shared.id, authSessionGeneration())
+  mailboxRead.requests[0]({ items: [owner, shared] })
+  pending.requests[0](message)
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.deepEqual(client.getQueryData(mine), { items: [owner] })
+  assert.equal(client.getQueryState(mine).isInvalidated, true)
+  for (const key of [...removed, ["message", "loading"]])
+    assert.equal(client.getQueryData(key), undefined)
+  assert.deepEqual(client.getQueryData(["messages", owner.id]), ["mine"])
+  assert.deepEqual(client.getQueryData(["message", "owned"]), { mailboxId: owner.id })
+})
+
+test("a leave from an earlier account cannot clear the current account mailbox cache", async () => {
+  const client = new QueryClient()
+  const previousGeneration = authSessionGeneration()
+  startAuthSession(client)
+  const currentGeneration = authSessionGeneration()
+  assert.notEqual(currentGeneration, previousGeneration)
+  const key = ["messages", "same-mailbox-id", "folder", "Inbox"]
+  client.setQueryData(key, ["current-account-mail"])
+  clearLeftMailbox(client, "same-mailbox-id", previousGeneration)
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.deepEqual(client.getQueryData(key), ["current-account-mail"])
+})
+
+test("reconnecting an IMAP account drops old UIDs and supersedes pending reads only for that account", async (t) => {
+  const client = new QueryClient()
+  const keys = [
+    ["mail-external-folders", "a"],
+    ["external-imap-folder-settings", "a"],
+    ["external-messages", "a", "Inbox"],
+    ["message", "123", "external", "a"],
+  ]
+  for (const key of keys) client.setQueryData(key, ["old"])
+  const other = ["message", "123", "external", "b"]
+  client.setQueryData(other, ["keep"])
+  const late = ["external-messages", "a", "Archive"]
+  const read = watch(t, client, late)
+  read.stop()
+  refreshExternalImap(client, "a", "replace")
+  read.requests[0](["stale"])
+  await new Promise((resolve) => setImmediate(resolve))
+  for (const key of [...keys, late]) assert.equal(client.getQueryData(key), undefined)
+  assert.deepEqual(client.getQueryData(other), ["keep"])
+})
+
+test("IMAP status checks and syncs refresh the affected account and mailbox views", () => {
+  const client = new QueryClient()
+  const status = [
+    ["external-imap-accounts"],
+    ["mail-external-accounts"],
+    ["mail-external-folders", "a"],
+  ]
+  const mail = [
+    ["external-messages", "a", "Inbox"],
+    ["folders-all"],
+    ["folders", "box"],
+    ["mail-stats-full", "box"],
+  ]
+  const other = ["external-messages", "b", "Inbox"]
+  for (const key of [...status, ...mail, other]) client.setQueryData(key, [])
+  refreshExternalImap(client, "a", "test")
+  for (const key of status) assert.equal(client.getQueryState(key).isInvalidated, true)
+  for (const key of mail) assert.equal(client.getQueryState(key).isInvalidated, false)
+  refreshExternalImap(client, "a", "sync")
+  for (const key of mail) assert.equal(client.getQueryState(key).isInvalidated, true)
+  assert.equal(client.getQueryState(other).isInvalidated, false)
+})
+
+function mountStorage(t) {
+  const entries = new Map()
+  const sessionStorage = {
+    getItem: (key) => entries.get(key) ?? null,
+    removeItem: (key) => entries.delete(key),
+    setItem: (key, value) => entries.set(key, value),
+  }
+  globalThis.window = Object.assign(new EventTarget(), { sessionStorage, setTimeout, clearTimeout })
+  globalThis.document = new EventTarget()
+  t.after(() => {
+    delete globalThis.window
+    delete globalThis.document
+  })
+  return sessionStorage
+}
+
+test("a failed snapshot replacement cannot restore deleted contacts on reload", (t) => {
+  const storage = mountStorage(t)
+  const client = new QueryClient()
+  persistQueryCache(client)
+  const key = ["contacts"]
+  client.setQueryData(key, ["old"])
+  window.dispatchEvent(new Event("pagehide"))
+  const before = new QueryClient()
+  restoreQueryCache(before)
+  assert.deepEqual(before.getQueryData(key), ["old"])
+
+  storage.setItem = () => {
+    throw new DOMException("Full", "QuotaExceededError")
+  }
+  client.setQueryData(key, [])
+  window.dispatchEvent(new Event("pagehide"))
+  const after = new QueryClient()
+  restoreQueryCache(after)
+  assert.equal(after.getQueryData(key), undefined)
+  assert.deepEqual(client.getQueryData(key), [])
+})
+
+test("invalid and future timestamps cannot bypass snapshot expiry", (t) => {
+  const storage = mountStorage(t)
+  const key = "blue-mail:query-cache"
+  const client = new QueryClient()
+  persistQueryCache(client)
+  client.setQueryData(["contacts"], ["old"])
+  window.dispatchEvent(new Event("pagehide"))
+  const snapshot = JSON.parse(storage.getItem(key))
+  for (const at of ["bad", Date.now() + 60_000, Date.now() - 86_400_001]) {
+    storage.setItem(key, JSON.stringify({ ...snapshot, at }))
+    const after = new QueryClient()
+    restoreQueryCache(after)
+    assert.equal(after.getQueryData(["contacts"]), undefined)
+    assert.equal(storage.getItem(key), null)
+  }
+})
+
+test("bulk mail changes replace in-flight stats and drop hidden lists, threads and aggregates", async (t) => {
+  const client = new QueryClient()
+  const stats = ["mail-stats-full", "a"]
+  const active = watch(t, client, stats)
+  const hidden = ["messages", "__all_mailboxes__", "folder", "Trash"]
+  const old = watch(t, client, hidden)
+  old.stop()
+  const changed = [
+    ["folders-all"], ["labels-all"], ["folders", "a"], ["labels", "a"],
+    ["mail-notifications", "a"], ["messages", "a", "folder", "Trash"],
+    ["message", "m", "folder"], ["message-thread", "m"],
+  ]
+  const message = { mailboxId: "a" }
+  for (const key of changed) client.setQueryData(key, { ...message, items: [message] })
+  const other = ["message", "other", "folder"]
+  const external = ["message", "remote", "external", "account"]
+  client.setQueryData(other, { mailboxId: "b" })
+  client.setQueryData(external, message)
+  resetMailAfterBulkWrite(client, "a")
+  assert.equal(active.requests.length, 2)
+  active.requests[1]({ total: 0 })
+  active.requests[0]({ total: 5 })
+  old.requests[0]([message])
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.deepEqual(client.getQueryData(stats), { total: 0 })
+  for (const key of [...changed, hidden]) assert.equal(client.getQueryData(key), undefined)
+  assert.deepEqual(client.getQueryData(other), { mailboxId: "b" })
+  active.stop()
+  resetMailAfterBulkWrite(client, "")
+  assert.equal(client.getQueryData(other), undefined)
+  assert.equal(client.getQueryData(stats), undefined)
+  assert.deepEqual(client.getQueryData(external), message)
+})
+
+test("creating a user reuses the full response without renewing other rows or reloading identity", (t) => {
+  const client = new QueryClient()
+  const key = ["admin", "users"]
+  const previous = { id: "previous" }
+  const created = { id: "new", permissionGroups: [{ id: "group" }] }
+  const updatedAt = Date.now() - 1000
+  client.setQueryData(key, { items: [previous] }, { updatedAt })
+  const users = watch(t, client, key)
+  const identity = watch(t, client, ["me"])
+  const counts = [["admin", "overview"], ["admin", "permission-groups"], ["share-users", "new"]]
+  for (const count of counts) client.setQueryData(count, {})
+  cacheCreatedUser(client, created, authSessionGeneration())
+  cacheCreatedUser(client, { ...created, permissionGroups: [] }, authSessionGeneration())
+  assert.deepEqual(client.getQueryData(key), { items: [created, previous] })
+  assert.equal(client.getQueryState(key).dataUpdatedAt, updatedAt)
+  assert.equal(users.requests.length, 0)
+  assert.equal(identity.requests.length, 1)
+  for (const count of counts) assert.equal(client.getQueryState(count).isInvalidated, true)
+})
+
+test("creating a user supersedes an unfinished directory read and never patches another account", async (t) => {
+  const client = new QueryClient()
+  const key = ["admin", "users"]
+  const generation = authSessionGeneration()
+  const users = watch(t, client, key)
+  const created = { id: "new" }
+  cacheCreatedUser(client, created, generation)
+  assert.equal(users.requests.length, 2)
+  users.requests[1]({ items: [created] })
+  users.requests[0]({ items: [] })
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.deepEqual(client.getQueryData(key), { items: [created] })
+  users.stop()
+  startAuthSession(client)
+  client.setQueryData(key, { items: [] })
+  cacheCreatedUser(client, created, generation)
+  assert.deepEqual(client.getQueryData(key), { items: [] })
+})
+
+test("domain status reuses an uncontested response and only refreshes active-domain consumers", (t) => {
+  const client = new QueryClient()
+  const key = ["admin", "domains"]
+  const domain = { id: "a", status: "active" }
+  const other = { id: "b" }
+  client.setQueryData(key, { items: [{ ...domain, status: "disabled" }, other] })
+  const list = watch(t, client, key)
+  const dependent = [["public-settings"], ["mailboxes", "mine"], ["mailbox-apply-options"], ["domain-collection-targets"]]
+  const unaffected = [["me"], ["admin", "users"], ["admin", "overview"], ["admin", "aliases"]]
+  for (const key of [...dependent, ...unaffected]) client.setQueryData(key, {})
+  const before = domainListState(client)
+  refreshDomains(client, { domain, before })
+  assert.deepEqual(client.getQueryData(key), { items: [domain, other] })
+  assert.equal(list.requests.length, 0)
+  for (const key of dependent) assert.equal(client.getQueryState(key).isInvalidated, true)
+  for (const key of unaffected) assert.equal(client.getQueryState(key).isInvalidated, false)
+  refreshDomains(client, { domain: { ...domain, status: "disabled" }, before })
+  assert.equal(list.requests.length, 1)
+  assert.deepEqual(client.getQueryData(key).items[0], domain)
+  refreshDomains(client, "create")
+  assert.equal(client.getQueryState(["admin", "overview"]).isInvalidated, true)
+  assert.equal(client.getQueryState(["admin", "aliases"]).isInvalidated, false)
+  refreshDomains(client, "delete")
+  assert.equal(client.getQueryState(["admin", "aliases"]).isInvalidated, true)
+})
+
+test("contact upserts and deletes keep the shared list ordered without a directory read", async (t) => {
+  const client = new QueryClient()
+  const key = ["contacts"]
+  const updatedAt = Date.now() - 1000
+  const a = { id: "a", name: "Ada", email: "a@example.org" }
+  const b = { id: "b", name: "Ada", email: "b@example.org" }
+  const c = { id: "c", name: "😀", email: "c@example.org" }
+  client.setQueryData(key, { items: [b, c] }, { updatedAt })
+  const list = watch(t, client, key)
+  await writeContact(client, async () => a)
+  assert.deepEqual(client.getQueryData(key).items, [a, b, c])
+  const renamed = { ...a, id: "replacement", name: "Ａ" }
+  await writeContact(client, async () => renamed)
+  assert.deepEqual(client.getQueryData(key).items, [b, renamed, c])
+  await writeContact(client, async () => ({ deletedId: "b" }))
+  assert.deepEqual(client.getQueryData(key).items, [renamed, c])
+  assert.equal(client.getQueryState(key).dataUpdatedAt, updatedAt)
+  assert.equal(list.requests.length, 0)
+})
+
+test("contact writes refresh after concurrent changes and never cross sessions", async (t) => {
+  const client = new QueryClient()
+  const key = ["contacts"]
+  client.setQueryData(key, { items: [] })
+  const list = watch(t, client, key)
+  await writeContact(client, async () => {
+    client.setQueryData(key, { items: [{ id: "new" }] })
+    return { deletedId: "new" }
+  })
+  assert.equal(list.requests.length, 1)
+  assert.deepEqual(client.getQueryData(key).items, [{ id: "new" }])
+  list.requests[0]({ items: [] })
+  list.stop()
+  await writeContact(client, async () => {
+    startAuthSession(client)
+    client.setQueryData(key, { items: [{ id: "other" }] })
+    return { deletedId: "other" }
+  })
+  assert.deepEqual(client.getQueryData(key).items, [{ id: "other" }])
+  assert.equal(client.getQueryState(key).isInvalidated, false)
+})
+
+test("password changes drop revoked credentials including hydrated data and late reads", async (t) => {
+  mountStorage(t)
+  const previous = new QueryClient()
+  persistQueryCache(previous)
+  const keys = [["api-tokens"], ["linuxdo-identity"], ["telegram-settings"]]
+  for (const key of [...keys, ["me"]]) previous.setQueryData(key, { id: "old" })
+  window.dispatchEvent(new Event("pagehide"))
+  const client = new QueryClient()
+  restoreQueryCache(client)
+  persistQueryCache(client)
+  for (const key of keys) assert.deepEqual(client.getQueryData(key), { id: "old" })
+  const active = watch(t, client, keys[1])
+  const hidden = watch(t, client, keys[0])
+  const reads = client.refetchQueries()
+  hidden.stop()
+  const generation = authSessionGeneration()
+  resetRevokedCredentials(client, generation)
+  assert.equal(active.requests.length, 2)
+  assert.equal(hidden.requests.length, 1)
+  const reload = new QueryClient()
+  restoreQueryCache(reload)
+  for (const key of keys) {
+    assert.equal(client.getQueryData(key), undefined)
+    assert.equal(reload.getQueryData(key), undefined)
+  }
+  active.requests[1]({ linked: false })
+  active.requests[0]({ linked: true })
+  hidden.requests[0]({ items: ["old"] })
+  await reads
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.deepEqual(client.getQueryData(keys[1]), { linked: false })
+  assert.equal(client.getQueryData(keys[0]), undefined)
+  assert.deepEqual(client.getQueryData(["me"]), { id: "old" })
+  startAuthSession(client)
+  client.setQueryData(keys[0], { items: ["new"] })
+  resetRevokedCredentials(client, generation)
+  assert.deepEqual(client.getQueryData(keys[0]), { items: ["new"] })
+  window.dispatchEvent(new Event("pagehide"))
+})
+
+const aliasKey = ["admin", "aliases"]
+const alias = { id: "a", source: "a@a.test", domainId: "d", destination: "b@a.test", enabled: true }
+
+test("confirmed toggles and deletes reuse the complete alias list without extending its lifetime", (t) => {
+  const client = new QueryClient()
+  const updatedAt = Date.now() - 5000
+  const second = { ...alias, id: "c", source: "c@a.test" }
+  client.setQueryData(aliasKey, { items: [alias, second] }, { updatedAt })
+  const list = watch(t, client, aliasKey)
+  const overview = watch(t, client, ["admin", "overview"])
+  const targets = watch(t, client, ["domain-collection-targets"])
+  const result = { ...alias, enabled: false }
+  assert.equal(refreshAliases(client, {
+    kind: "toggle", before: aliasListState(client), alias, result: { ...result, unexpected: 1 },
+  }), true)
+  assert.deepEqual(client.getQueryData(aliasKey).items, [result, second])
+  assert.equal(client.getQueryData(aliasKey).items[1], second)
+  assert.equal(overview.requests.length, 1)
+  assert.equal(targets.requests.length, 2)
+  assert.equal(refreshAliases(client, {
+    kind: "delete", before: aliasListState(client), alias: second, result: { ok: true },
+  }), true)
+  assert.deepEqual(client.getQueryData(aliasKey).items, [result])
+  assert.equal(client.getQueryState(aliasKey).dataUpdatedAt, updatedAt)
+  assert.equal(list.requests.length, 0)
+  assert.equal(overview.requests.length, 2)
+  assert.equal(targets.requests.length, 3)
+})
+
+test("alias writes reconcile competing reads, changed addresses and invalid receipts", (t) => {
+  for (const scenario of ["racing", "destination", "wrong id", "empty delete", "partial"]) {
+    const client = new QueryClient()
+    client.setQueryData(aliasKey, { items: [alias], nextCursor: scenario === "partial" ? "more" : "" })
+    const list = watch(t, client, aliasKey)
+    const before = aliasListState(client)
+    if (scenario === "racing") void client.refetchQueries({ queryKey: aliasKey })
+    const result = { ...alias, enabled: false }
+    if (scenario === "destination") result.destination = "changed@a.test"
+    if (scenario === "wrong id") result.id = "another"
+    const confirmed = refreshAliases(client, scenario === "empty delete"
+      ? { kind: "delete", alias, before, result: undefined }
+      : { kind: "toggle", alias, before, result })
+    assert.equal(confirmed, scenario !== "wrong id" && scenario !== "empty delete")
+    assert.equal(list.requests.length, scenario === "racing" ? 2 : 1)
+    assert.equal(client.getQueryData(aliasKey).items[0], alias)
+  }
+})
+
+test("an alias receipt from another session cannot update or invalidate the new list", (t) => {
+  const client = new QueryClient()
+  client.setQueryData(aliasKey, { items: [alias] })
+  const before = aliasListState(client)
+  startAuthSession(client)
+  client.setQueryData(aliasKey, { items: [alias] })
+  const list = watch(t, client, aliasKey)
+  assert.equal(refreshAliases(client, { kind: "delete", alias, before, result: { ok: true } }), false)
+  assert.equal(list.requests.length, 0)
+  assert.equal(client.getQueryData(aliasKey).items[0], alias)
+})
+
+test("sender receipts update only their scope in server order without reloading the directory", async (t) => {
+  for (const list of ["blocked-senders", "allowed-senders"]) {
+    const client = new QueryClient()
+    const key = [list]
+    const updatedAt = Date.now() - 1000
+    const global = { id: "g", mailboxId: "", email: "a@example.org", reason: "", createdAt: "2026-12-01T00:00:00.123456789Z" }
+    const local = { ...global, id: "m", mailboxId: "m", createdAt: "2026-12-01T00:00:00.123456788Z" }
+    client.setQueryData(key, { items: [global] }, { updatedAt })
+    const observer = watch(t, client, key)
+    const receipt = await writeSenderRule(client, list, async () => ({ ...local, removedOpposite: true, extra: 1 }))
+    assert.equal(receipt.removedOpposite, true)
+    assert.deepEqual(client.getQueryData(key).items, [global, local])
+    const edited = { ...local, reason: "updated" }
+    await writeSenderRule(client, list, async () => edited)
+    assert.deepEqual(client.getQueryData(key).items, [global, edited])
+    const replaced = { ...edited, id: "new", createdAt: "2026-12-02T00:00:00Z" }
+    await writeSenderRule(client, list, async () => replaced)
+    assert.deepEqual(client.getQueryData(key).items, [replaced, global])
+    await writeSenderRule(client, list, async () => replaced.id)
+    assert.deepEqual(client.getQueryData(key).items, [global])
+    assert.equal(client.getQueryState(key).dataUpdatedAt, updatedAt)
+    assert.equal(observer.requests.length, 0)
+  }
+})
+
+test("sender writes reconcile incomplete, changed or malformed data and ignore a switched account", async (t) => {
+  const list = "allowed-senders"
+  const key = [list]
+  for (const scenario of ["partial", "race", "missing date", "session"]) {
+    const client = new QueryClient()
+    const initial = { items: [{ id: "rule" }] }
+    if (scenario === "partial") initial.nextCursor = "next"
+    client.setQueryData(key, initial)
+    const observer = watch(t, client, key)
+    await writeSenderRule(client, list, async () => {
+      if (scenario === "session") startAuthSession(client)
+      if (scenario === "session" || scenario === "race") client.setQueryData(key, { ...initial })
+      return scenario === "missing date" ? { id: "rule" } : "rule"
+    })
+    assert.deepEqual(client.getQueryData(key), initial)
+    assert.equal(client.getQueryState(key).isInvalidated, scenario !== "session")
+    assert.equal(observer.requests.length, scenario === "session" ? 0 : 1)
+  }
+})

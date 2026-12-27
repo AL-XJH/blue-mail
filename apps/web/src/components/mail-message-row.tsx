@@ -4,7 +4,7 @@ import { Check, Copy, Paperclip, Star } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
-import { useToast } from "@/hooks/use-toast"
+import { toast } from "@/hooks/use-toast"
 import type { MailLabel, MailMessage } from "@/lib/api-types"
 import { uiText, useLanguage as useUiLanguage } from "@/lib/language"
 import { copyToClipboard } from "@/lib/clipboard"
@@ -17,10 +17,11 @@ type MessageRowProps = {
   active: boolean
   checked: boolean
   scheduled?: boolean
-  onCheckedChange: (checked: boolean) => void
+  onCheckedChange: (checked: boolean, extend: boolean) => void
+  rangeEnabled?: boolean
   onClick: () => void
   onContextMenu: (event: React.MouseEvent) => void
-  onStar: () => void
+  onStar?: () => void
   canOrganize: boolean
   onLongPress?: (x: number, y: number) => void
 }
@@ -120,6 +121,7 @@ function useRowInteraction({
     role: "button" as const,
     tabIndex: 0,
     "aria-label": ariaLabel,
+    "aria-keyshortcuts": "ArrowUp ArrowDown Home End",
     ...longPress.handlers,
     onClick: () => {
       if (longPress.consumeClick()) return
@@ -127,14 +129,64 @@ function useRowInteraction({
     },
     onKeyDown: (event: React.KeyboardEvent<HTMLDivElement>) => {
       // 事件从星标/验证码按钮冒泡上来时不能抢 Enter/Space，否则按钮点了没反应。
-      if (event.target !== event.currentTarget) return
+      if (event.target !== event.currentTarget || event.defaultPrevented) return
+      if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return
       if (event.key === "Enter" || event.key === " ") {
         event.preventDefault()
-        onClick()
+        if (!event.repeat) onClick()
+        return
       }
+      // 方向键只移动焦点，不打开邮件或触发自动已读。
+      if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return
+      if (!["ArrowUp", "ArrowDown", "Home", "End"].includes(event.key)) return
+      const row = event.currentTarget
+      const rows = row.parentElement?.querySelectorAll<HTMLElement>(":scope > [data-mail-row-id]")
+      if (!rows?.length) return
+      event.preventDefault()
+      const index = Array.prototype.indexOf.call(rows, row)
+      const target =
+        event.key === "Home"
+          ? rows[0]
+          : event.key === "End"
+            ? rows[rows.length - 1]
+            : rows[index + (event.key === "ArrowDown" ? 1 : -1)]
+      target?.focus({ preventScroll: true })
+      target?.scrollIntoView({ block: "nearest" })
     },
     onContextMenu,
   }
+}
+
+function MessageCheckbox({
+  checked,
+  rangeEnabled,
+  onCheckedChange,
+  className,
+}: Pick<MessageRowProps, "checked" | "rangeEnabled" | "onCheckedChange"> & { className: string }) {
+  return (
+    <Checkbox
+      aria-label={uiText("选择邮件")}
+      title={rangeEnabled ? uiText("按住 Shift 连续选择邮件") : undefined}
+      aria-keyshortcuts={rangeEnabled ? "Shift+Space" : undefined}
+      className={className}
+      checked={checked}
+      onCheckedChange={(value) => onCheckedChange(value === true, false)}
+      onKeyDown={(event) => {
+        if (rangeEnabled && event.shiftKey && event.key === " ") {
+          event.preventDefault()
+          if (!event.repeat) onCheckedChange(!checked, true)
+        }
+      }}
+      onClick={(event) => {
+        event.stopPropagation()
+        if (rangeEnabled && event.shiftKey) {
+          // 阻止 Radix 再执行一次单行切换，避免覆盖区间起点。
+          event.preventDefault()
+          onCheckedChange(!checked, true)
+        }
+      }}
+    />
+  )
 }
 
 export function CompactMessageRow({
@@ -143,6 +195,7 @@ export function CompactMessageRow({
   checked,
   scheduled,
   onCheckedChange,
+  rangeEnabled,
   onClick,
   onContextMenu,
   onStar,
@@ -160,9 +213,10 @@ export function CompactMessageRow({
   return (
     <div
       {...rowInteraction}
+      data-mail-row-id={message.id}
       className={cn(
         "cursor-pointer select-none border-b border-border/60 px-2 py-3 text-sm transition-colors mail-focus-row [-webkit-touch-callout:none] focus-visible:outline-none sm:grid sm:items-center sm:gap-2 sm:px-4 sm:py-2",
-        canOrganize
+        canOrganize && onStar
           ? "sm:grid-cols-[32px_minmax(140px,220px)_minmax(0,1fr)_104px_36px]"
           : "sm:grid-cols-[28px_minmax(140px,220px)_minmax(0,1fr)_104px]",
         active
@@ -175,16 +229,18 @@ export function CompactMessageRow({
       <div className="flex gap-2 sm:contents">
         <div className="relative flex min-h-4 w-4 shrink-0 flex-col items-center self-start sm:self-center sm:w-full">
           {canOrganize && (
-            <Checkbox
-              aria-label={uiText("选择邮件")}
+            <MessageCheckbox
               checked={checked}
-              onCheckedChange={(value) => onCheckedChange(value === true)}
-              onClick={(event) => event.stopPropagation()}
+              rangeEnabled={rangeEnabled}
+              onCheckedChange={onCheckedChange}
               className="mt-1.5 shrink-0 sm:mt-0"
             />
           )}
           <span
-            className="absolute left-1/2 top-full mt-3 flex h-4 w-4 -translate-x-1/2 items-center justify-center sm:top-1/2 sm:mt-0 sm:-translate-y-1/2"
+            className={cn(
+              "pointer-events-none absolute left-1/2 top-full mt-3 flex h-4 w-4 -translate-x-1/2 items-center justify-center sm:top-1/2 sm:mt-0 sm:-translate-y-1/2",
+              canOrganize && "sm:left-full"
+            )}
             aria-hidden="true"
           >
             <span
@@ -215,7 +271,7 @@ export function CompactMessageRow({
               >
                 {formatDate(message.receivedAt)}
               </span>
-              {canOrganize && (
+              {canOrganize && onStar && (
                 <Button
                   type="button"
                   variant="ghost"
@@ -280,7 +336,9 @@ export function CompactMessageRow({
             )}
           </div>
           <div className="mt-1.5 flex min-h-5 items-center gap-2 text-xs text-muted-foreground sm:hidden">
-            <VerificationCodeChip code={verificationCode} />
+            {verificationCode && (
+              <VerificationCodeChip key={verificationCode} code={verificationCode} />
+            )}
             {message.snippet && <span className="min-w-0 flex-1 truncate">{message.snippet}</span>}
           </div>
         </div>
@@ -293,7 +351,7 @@ export function CompactMessageRow({
       >
         {formatDate(message.receivedAt)}
       </div>
-      {canOrganize && (
+      {canOrganize && onStar && (
         <Button
           type="button"
           variant="ghost"
@@ -313,9 +371,8 @@ export function CompactMessageRow({
 }
 
 // 验证码徽标：极简终端码样式（细描边浅灰框 + 等宽粗体数字），位置固定在摘要行最左侧。
-function VerificationCodeChip({ code }: { code: string }) {
+const VerificationCodeChip = React.memo(function VerificationCodeChip({ code }: { code: string }) {
   useUiLanguage()
-  const { toast } = useToast()
   const [copied, setCopied] = React.useState(false)
   const timer = React.useRef<number | undefined>(undefined)
   const mounted = React.useRef(true)
@@ -326,7 +383,6 @@ function VerificationCodeChip({ code }: { code: string }) {
       window.clearTimeout(timer.current)
     }
   }, [])
-  if (!code) return null
   return (
     <Button
       type="button"
@@ -383,7 +439,7 @@ function VerificationCodeChip({ code }: { code: string }) {
       </span>
     </Button>
   )
-}
+})
 
 export function MessageRow({
   message,
@@ -391,6 +447,7 @@ export function MessageRow({
   checked,
   scheduled,
   onCheckedChange,
+  rangeEnabled,
   onClick,
   onContextMenu,
   onStar,
@@ -408,6 +465,8 @@ export function MessageRow({
   return (
     <div
       {...rowInteraction}
+      data-mail-row-id={message.id}
+      aria-current={active || undefined}
       data-active={active ? "true" : undefined}
       className={cn(
         "mail-list-row group relative w-full cursor-pointer select-none border-b border-border/60 px-3 py-1.5 transition-colors mail-focus-row [-webkit-touch-callout:none] focus-visible:outline-none sm:px-4",
@@ -421,11 +480,10 @@ export function MessageRow({
       <div className="relative z-10 flex items-start gap-3">
         <div className="relative flex min-h-4 w-5 shrink-0 flex-col items-center pt-0.5">
           {canOrganize && (
-            <Checkbox
-              aria-label={uiText("选择邮件")}
+            <MessageCheckbox
               checked={checked}
-              onCheckedChange={(value) => onCheckedChange(value === true)}
-              onClick={(event) => event.stopPropagation()}
+              rangeEnabled={rangeEnabled}
+              onCheckedChange={onCheckedChange}
               className={cn(
                 "hidden h-4 w-4 transition-opacity duration-150 focus-visible:opacity-100 md:block",
                 checked ? "opacity-100" : "opacity-0 group-hover:opacity-100"
@@ -479,7 +537,7 @@ export function MessageRow({
               >
                 {formatListDate(message.receivedAt)}
               </span>
-              {canOrganize && (
+              {canOrganize && onStar && (
                 <Button
                   type="button"
                   variant="ghost"
@@ -516,7 +574,9 @@ export function MessageRow({
           </div>
           <div className="flex items-center justify-between">
             <div className="mail-list-row-preview flex min-w-0 flex-1 items-center gap-2 text-[13px] leading-[18px] text-muted-foreground">
-              <VerificationCodeChip code={verificationCode} />
+              {verificationCode && (
+                <VerificationCodeChip key={verificationCode} code={verificationCode} />
+              )}
               {message.snippet && <span className="min-w-0 truncate">{message.snippet}</span>}
             </div>
             {(visibleLabels.length > 0 || hiddenLabelCount > 0) && (
@@ -554,3 +614,84 @@ function MailLabelBadge({ label }: { label: MailLabel }) {
     </Badge>
   )
 }
+
+type RowActions = {
+  onToggleSelected: (id: string, checked: boolean, extend: boolean) => void
+  onSelect: (id: string) => void
+  onContextMenu: (event: React.MouseEvent, message: MailMessage) => void
+  onLongPressMenu: (x: number, y: number, message: MailMessage) => void
+  onStar: (message: MailMessage) => void
+}
+
+// 不忽略回调做自定义比较。列表共享一份最近提交的操作，切换邮箱和权限后
+// 长按、右键及星标始终使用当前视图的处理函数。
+export function MessageRows({
+  messages,
+  compact = false,
+  selectedId,
+  selectedIds,
+  scheduledDraftIds,
+  canOrganize,
+  ...actions
+}: RowActions & {
+  messages: MailMessage[]
+  compact?: boolean
+  selectedId: string | null
+  selectedIds: string[]
+  scheduledDraftIds: ReadonlySet<string>
+  canOrganize: boolean
+}) {
+  const handlers = React.useRef(actions)
+  React.useLayoutEffect(() => {
+    handlers.current = actions
+  })
+  // 跨天后需要重新计算“昨天”和当天时间。
+  const today = new Date().toDateString()
+  return React.useMemo(() => {
+    const checked = new Set(selectedIds)
+    return messages.map((message) => (
+      <ListMessageRow
+        key={message.id}
+        today={today}
+        message={message}
+        compact={compact}
+        active={selectedId === message.id}
+        checked={checked.has(message.id)}
+        scheduled={scheduledDraftIds.has(message.id)}
+        canOrganize={canOrganize}
+        handlers={handlers}
+      />
+    ))
+  }, [messages, selectedIds, selectedId, scheduledDraftIds, compact, canOrganize, today])
+}
+
+const ListMessageRow = React.memo(function ListMessageRow({
+  compact,
+  message,
+  handlers,
+  active,
+  checked,
+  scheduled,
+  canOrganize,
+}: Pick<MessageRowProps, "message" | "active" | "checked" | "scheduled" | "canOrganize"> & {
+  compact: boolean
+  today: string
+  handlers: React.RefObject<RowActions>
+}) {
+  const Row = compact ? CompactMessageRow : MessageRow
+  return (
+    <Row
+      message={message}
+      active={active}
+      checked={checked}
+      scheduled={scheduled}
+      canOrganize={canOrganize}
+      rangeEnabled
+      onCheckedChange={(value, extend) => handlers.current.onToggleSelected(message.id, value, extend)}
+      onClick={() => handlers.current.onSelect(message.id)}
+      onContextMenu={(event) => handlers.current.onContextMenu(event, message)}
+      onLongPress={(x, y) => handlers.current.onLongPressMenu(x, y, message)}
+      onStar={() => handlers.current.onStar(message)}
+    />
+  )
+})

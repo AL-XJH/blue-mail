@@ -25,7 +25,7 @@ type backupDraftTestFixture struct {
 	content            []byte
 }
 
-func backupDraftFixture(t *testing.T, mutate func(*sql.DB, string)) backupDraftTestFixture {
+func backupDraftFixture(t testing.TB, mutate func(*sql.DB, string)) backupDraftTestFixture {
 	t.Helper()
 	dbPath := filepath.Join(t.TempDir(), "live.db")
 	live, err := sql.Open("sqlite", dbPath)
@@ -266,5 +266,82 @@ func TestBackupDraftRebuildRejectsStagedSymlinkAndCancellation(t *testing.T) {
 	}
 	if _, err := rebuildBackupDraft(t.Context(), f.frozen, backupDraftFixtureID, f.dataDir, f.staged, 1<<20); !errors.Is(err, errBackupDraftInvalid) {
 		t.Fatal("staged symlink was followed", err)
+	}
+}
+
+type countedDraftSnapshot struct {
+	*sql.DB
+	reads int
+}
+
+func (c *countedDraftSnapshot) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+	c.reads++
+	return c.DB.QueryContext(ctx, query, args...)
+}
+
+func (c *countedDraftSnapshot) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
+	c.reads++
+	return c.DB.QueryRowContext(ctx, query, args...)
+}
+
+func currentDraftFixture(tb testing.TB, withAttachment bool) backupDraftTestFixture {
+	tb.Helper()
+	return backupDraftFixture(tb, func(db *sql.DB, _ string) {
+		if _, err := db.Exec(`ALTER TABLE messages ADD COLUMN reply_to TEXT DEFAULT '';
+ ALTER TABLE messages ADD COLUMN in_reply_to TEXT DEFAULT '';
+ ALTER TABLE messages ADD COLUMN msg_references TEXT DEFAULT '';`); err != nil {
+			tb.Fatal(err)
+		}
+		if !withAttachment {
+			if _, err := db.Exec("DELETE FROM attachments"); err != nil {
+				tb.Fatal(err)
+			}
+		}
+	})
+}
+
+func BenchmarkBackupDraftRebuild(b *testing.B) {
+	for _, kind := range []string{"plain", "attachment"} {
+		b.Run(kind, func(b *testing.B) {
+			f := currentDraftFixture(b, kind == "attachment")
+			snapshot := &countedDraftSnapshot{DB: f.frozen}
+			ctx := b.Context()
+			for b.Loop() {
+				if _, err := rebuildBackupDraft(ctx, snapshot, backupDraftFixtureID, f.dataDir, f.staged, 1<<20); err != nil {
+					b.Fatal(err)
+				}
+			}
+			b.ReportMetric(float64(snapshot.reads)/float64(b.N), "reads/op")
+		})
+	}
+}
+
+func TestBackupDraftSnapshotReads(t *testing.T) {
+	for _, tc := range []struct {
+		attached bool
+		want     int
+	}{{false, 3}, {true, 4}} {
+		f := currentDraftFixture(t, tc.attached)
+		snapshot := &countedDraftSnapshot{DB: f.frozen}
+		data, err := rebuildBackupDraft(t.Context(), snapshot, backupDraftFixtureID, f.dataDir, f.staged, 1<<20)
+		if err != nil || snapshot.reads != tc.want || !bytes.Contains(data, []byte("Bcc: hidden@example.test")) || bytes.Contains(data, []byte("payload.txt")) != tc.attached {
+			t.Fatalf("attached=%v reads=%d err=%v", tc.attached, snapshot.reads, err)
+		}
+	}
+}
+
+func TestBackupDraftBoundsThreadHeadersBeforeReadingBody(t *testing.T) {
+	f := backupDraftFixture(t, func(db *sql.DB, _ string) {
+		if _, err := db.Exec(`ALTER TABLE messages ADD COLUMN reply_to TEXT DEFAULT '';
+ ALTER TABLE messages ADD COLUMN in_reply_to TEXT DEFAULT '';
+ ALTER TABLE messages ADD COLUMN msg_references TEXT DEFAULT '';
+ UPDATE messages SET msg_references=hex(zeroblob(65536));`); err != nil {
+			t.Fatal(err)
+		}
+	})
+	snapshot := &countedDraftSnapshot{DB: f.frozen}
+	_, err := rebuildBackupDraft(t.Context(), snapshot, backupDraftFixtureID, f.dataDir, f.staged, 1<<20)
+	if !errors.Is(err, errBackupDraftLimit) || snapshot.reads != 1 {
+		t.Fatalf("reads=%d err=%v", snapshot.reads, err)
 	}
 }

@@ -20,15 +20,15 @@ const VERIFICATION_INSTRUCTION =
 const VERIFICATION_CODE_FIRST =
   /\b(\d{3,4}\s*[-–—]\s*\d{3,4}|\d{4,8})\b[^\n]{0,48}?\b(?:confirmation|verification|security|login|sign[\s-]?in|authentication|access|one[\s-]?time|validation)\s+code\b/i
 
-// 「promo code」「coupon code」后面的内容是优惠码，不是验证码
-const PROMO_CODE =
-  /(?:promo(?:tional|tion)?|coupon|discount)\s+code\s*[:：]?\s*$|(?:クーポン|プロモ(?:ーション)?|割引|紹介|招待|キャンペーン|ポイント|ギフト|特典|商品|シリアル|郵便|エラー|二次元)\s*コード\s*[:：]?\s*$/i
+// 保留通用的「Your code is …」，排除优惠码、邮编、错误码等业务编号。
+const NON_VERIFICATION_CODE =
+  /(?:promo(?:tional|tion)?|coupon|discount|\bzip|\bpostal|\berror|\bqr)\s+code\s*[:：]?\s*$|(?:クーポン|プロモ(?:ーション)?|割引|紹介|招待|キャンペーン|ポイント|ギフト|特典|商品|シリアル|郵便|エラー|二次元)\s*コード\s*[:：]?\s*$/i
 
 function hasVerificationKeyword(line: string): boolean {
   VERIFICATION_KEYWORD.lastIndex = 0
   let keyword: RegExpExecArray | null
   while ((keyword = VERIFICATION_KEYWORD.exec(line))) {
-    if (!PROMO_CODE.test(line.slice(0, keyword.index + keyword[0].length))) {
+    if (!NON_VERIFICATION_CODE.test(line.slice(0, keyword.index + keyword[0].length))) {
       VERIFICATION_KEYWORD.lastIndex = 0
       return true
     }
@@ -48,7 +48,12 @@ const STANDALONE_CODE = /^[0-9A-Za-z]{4,8}$|^[0-9A-Za-z]{3,4}[-–—][0-9A-Za-z
 // 且确实处在 URL 上下文里时才跳过，避免漏掉 "验证码=857149"、"code-1234"。
 const GLUE_CHARS = "/=-_.%&?"
 
-function gluedToUrl(line: string, index: number): boolean {
+function inAddressOrUrl(line: string, index: number): boolean {
+  // 用户名、加号别名和域名都可能含有独立的数字段。仅检查当前地址，
+  // 避免后面的联系邮箱让前面真正的验证码失效。
+  if (/^[a-z0-9._%+-]+@/i.test(line.slice(index)) || /@[a-z0-9.-]*$/i.test(line.slice(0, index))) {
+    return true
+  }
   if (index <= 0 || !GLUE_CHARS.includes(line[index - 1])) return false
   const tokenPrefix = line.slice(0, index).match(/[^\s<>"'()]+$/)?.[0] ?? ""
   if (
@@ -68,7 +73,7 @@ function codeInWindow(line: string, start: number): string {
   const grouped = /\b(\d{3,4}\s*[-–—]\s*\d{3,4})(?=[A-Za-z]|\b)/g
   while ((match = grouped.exec(rest))) {
     if (Array.from(rest.slice(0, match.index)).length > VERIFICATION_WINDOW) break
-    if (!gluedToUrl(line, start + match.index)) return match[1].replace(/\s*[-–—]\s*/g, "-")
+    if (!inAddressOrUrl(line, start + match.index)) return match[1].replace(/\s*[-–—]\s*/g, "-")
   }
   const numeric = /\b(\d{4,8})(?=[A-Za-z]|\b)/g
   while ((match = numeric.exec(rest))) {
@@ -79,18 +84,18 @@ function codeInWindow(line: string, start: number): string {
     ) {
       continue
     }
-    if (!gluedToUrl(line, start + match.index)) return match[1]
+    if (!inAddressOrUrl(line, start + match.index)) return match[1]
   }
   // 常见的字母+数字分组码，如 ABC-123 / A1B-2C3。
   const groupedMixed = /\b(?=[A-Za-z0-9-]*\d)([A-Za-z0-9]{3,4}[-–—][A-Za-z0-9]{3,4})\b/g
   while ((match = groupedMixed.exec(rest))) {
     if (Array.from(rest.slice(0, match.index)).length > VERIFICATION_WINDOW) break
-    if (!gluedToUrl(line, start + match.index)) return match[1]
+    if (!inAddressOrUrl(line, start + match.index)) return match[1]
   }
   const mixed = /\b(?=[A-Za-z]*\d)([0-9A-Za-z]{5,8})\b/g
   while ((match = mixed.exec(rest))) {
     if (Array.from(rest.slice(0, match.index)).length > VERIFICATION_WINDOW) break
-    if (!gluedToUrl(line, start + match.index)) return match[1]
+    if (!inAddressOrUrl(line, start + match.index)) return match[1]
   }
   return ""
 }
@@ -119,18 +124,22 @@ export function extractVerificationCode(subject: string, text: string): string {
     const instruction = line.match(VERIFICATION_INSTRUCTION)
     if (instruction) {
       const codeIndex = (instruction.index ?? 0) + instruction[0].length - instruction[1].length
-      if (!gluedToUrl(line, codeIndex) && !PROMO_CODE.test(line.slice(0, codeIndex))) {
+      if (!inAddressOrUrl(line, codeIndex) && !NON_VERIFICATION_CODE.test(line.slice(0, codeIndex))) {
         return instruction[1]
       }
     }
     const codeFirst = line.match(VERIFICATION_CODE_FIRST)
-    if (codeFirst && !gluedToUrl(line, codeFirst.index ?? 0)) {
+    if (
+      codeFirst &&
+      !inAddressOrUrl(line, codeFirst.index ?? 0) &&
+      !NON_VERIFICATION_CODE.test(line.slice(0, codeFirst.index))
+    ) {
       return codeFirst[1]
     }
     VERIFICATION_KEYWORD.lastIndex = 0
     let keyword: RegExpExecArray | null
     while ((keyword = VERIFICATION_KEYWORD.exec(line))) {
-      if (PROMO_CODE.test(line.slice(0, keyword.index + keyword[0].length))) continue
+      if (NON_VERIFICATION_CODE.test(line.slice(0, keyword.index + keyword[0].length))) continue
       const start = keyword.index + keyword[0].length
       const code = codeInWindow(line, start)
       if (code) return code

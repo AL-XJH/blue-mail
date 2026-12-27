@@ -54,27 +54,6 @@ func (a *App) handleOpenAPIListDomains(w http.ResponseWriter, r *http.Request) {
 	respondJSON(w, http.StatusOK, map[string]any{"items": items, "nextCursor": next})
 }
 
-func (a *App) handleOpenAPICreateDomain(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		Name string `json:"name"`
-	}
-	if err := decodeJSON(r, &req); err != nil {
-		badRequest(w, err)
-		return
-	}
-	id, err := a.createDomainTx(r.Context(), nil, req.Name)
-	if err != nil {
-		a.respondOpenAPICreateDomainError(w, err)
-		return
-	}
-	domain, err := a.domainByID(r.Context(), id)
-	if err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to load domain")
-		return
-	}
-	respondJSON(w, http.StatusCreated, domain)
-}
-
 func (a *App) handleOpenAPIGetDomain(w http.ResponseWriter, r *http.Request) {
 	domain, err := a.domainByID(r.Context(), chi.URLParam(r, "id"))
 	if err != nil {
@@ -87,80 +66,6 @@ func (a *App) handleOpenAPIGetDomain(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	respondJSON(w, http.StatusOK, domain)
-}
-
-func (a *App) handleOpenAPIUpdateDomain(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		Status string `json:"status"`
-	}
-	if err := decodeJSON(r, &req); err != nil {
-		badRequest(w, err)
-		return
-	}
-	status := strings.TrimSpace(req.Status)
-	if status != "active" && status != "disabled" {
-		badRequest(w, errors.New("invalid status"))
-		return
-	}
-	id := chi.URLParam(r, "id")
-	if status != "active" {
-		if err := a.collectionTargetInUse(r.Context(), "domain", id); err != nil {
-			respondCollectionGuardError(w, err)
-			return
-		}
-	}
-	res, err := a.db.ExecContext(r.Context(), `UPDATE domains SET status=?, updated_at=? WHERE id=?`, status, a.now().UTC().Format(time.RFC3339Nano), id)
-	if err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to update domain")
-		return
-	}
-	if affected, _ := res.RowsAffected(); affected == 0 {
-		respondError(w, http.StatusNotFound, "domain not found")
-		return
-	}
-	domain, err := a.domainByID(r.Context(), id)
-	if err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to load domain")
-		return
-	}
-	respondJSON(w, http.StatusOK, domain)
-}
-
-func (a *App) handleOpenAPIDeleteDomain(w http.ResponseWriter, r *http.Request) {
-	id := chi.URLParam(r, "id")
-	if err := a.collectionTargetInUse(r.Context(), "domain", id); err != nil {
-		respondCollectionGuardError(w, err)
-		return
-	}
-	tx, err := a.db.BeginTx(r.Context(), nil)
-	if err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to delete domain")
-		return
-	}
-	defer tx.Rollback()
-	var count int
-	if err := tx.QueryRowContext(r.Context(), `SELECT COUNT(*) FROM mailboxes WHERE domain_id=?`, id).Scan(&count); err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to check domain")
-		return
-	}
-	if count > 0 {
-		badRequest(w, errors.New("domain still has mailboxes"))
-		return
-	}
-	res, err := tx.ExecContext(r.Context(), `DELETE FROM domains WHERE id=?`, id)
-	if err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to delete domain")
-		return
-	}
-	if affected, _ := res.RowsAffected(); affected == 0 {
-		respondError(w, http.StatusNotFound, "domain not found")
-		return
-	}
-	if err := tx.Commit(); err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to delete domain")
-		return
-	}
-	respondJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 func (a *App) handleOpenAPIListMailboxes(w http.ResponseWriter, r *http.Request) {
@@ -267,45 +172,45 @@ func (a *App) handleOpenAPICreateMailbox(w http.ResponseWriter, r *http.Request)
 		badRequest(w, fmt.Errorf("displayName: %w", err))
 		return
 	}
-	if strings.TrimSpace(req.UserID) != "" && !a.canAdministerTarget(r, strings.TrimSpace(req.UserID)) {
-		respondError(w, http.StatusForbidden, "cannot manage an account with permissions you do not hold")
+	if _, ok := r.Context().Value(apiTokenScopesContextKey).(map[string]bool); !ok {
+		respondError(w, http.StatusUnauthorized, "authentication required")
 		return
 	}
-	if strings.TrimSpace(req.UserID) == "" {
-		// resolveMailboxOwnerTx falls back to the mailbox address when ownerEmail is
-		// empty, so the checks must use that same effective address. Otherwise an
-		// API caller can omit ownerEmail and bind an existing super-admin address
-		// (or create a login) without the admin.users.create boundary.
-		ownerEmail := normalizeEmail(req.OwnerEmail)
-		if ownerEmail == "" {
-			ownerEmail = normalizeEmail(address)
+	// Pin the selected owner. Losing a user between lookup and commit must
+	// never turn an attachment into account creation, or vice versa.
+	userID := strings.TrimSpace(req.UserID)
+	checkedEmail := ""
+	if userID == "" {
+		checkedEmail = normalizeEmail(req.OwnerEmail)
+		if checkedEmail == "" {
+			checkedEmail = normalizeEmail(address)
 		}
-		if ownerEmail != "" {
-			var existingID string
-			err := a.db.QueryRowContext(r.Context(), `SELECT id FROM users WHERE email=? AND disabled=0`, ownerEmail).Scan(&existingID)
-			switch {
-			case err == nil:
-				if !a.canAdministerTarget(r, existingID) {
-					respondError(w, http.StatusForbidden, "cannot manage an account with permissions you do not hold")
-					return
-				}
-			case errors.Is(err, sql.ErrNoRows):
-				if !userHasPermission(currentUser(r), PermissionUsersCreate) {
-					respondError(w, http.StatusForbidden, "admin.users.create permission required to create a new owner")
-					return
-				}
-			default:
-				// 查询失败不能当成「账号不存在」：那样会既跳过 admin.users.create
-				// 门禁又不做 dominance 检查。
-				respondError(w, http.StatusInternalServerError, "failed to resolve mailbox owner")
-				return
-			}
+		if !strings.Contains(checkedEmail, "@") {
+			badRequest(w, errors.New("invalid owner email"))
+			return
+		}
+		err := a.db.QueryRowContext(r.Context(), "SELECT id FROM users WHERE email=?", checkedEmail).Scan(&userID)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			respondError(w, http.StatusInternalServerError, "failed to resolve mailbox owner")
+			return
 		}
 	}
-	passwordHash, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
-	if err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to hash password")
-		return
+	var passwordHash string
+	if userID == "" {
+		if !userHasPermission(currentUser(r), PermissionUsersCreate) {
+			respondError(w, http.StatusForbidden, "admin.users.create permission required to create a new owner")
+			return
+		}
+		if err := validatePasswordForAccount(req.Password, checkedEmail); err != nil {
+			badRequest(w, err)
+			return
+		}
+		hash, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
+		if err != nil {
+			respondError(w, http.StatusInternalServerError, "failed to hash password")
+			return
+		}
+		passwordHash = string(hash)
 	}
 	// 与删除域共用 collectionMu，避免在「域无邮箱」检查与删除之间插入邮箱。
 	a.collectionMu.Lock()
@@ -316,23 +221,48 @@ func (a *App) handleOpenAPICreateMailbox(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	defer tx.Rollback()
-	userID, err := a.resolveMailboxOwnerTx(r.Context(), tx, req.UserID, req.OwnerEmail, address, displayName, string(passwordHash))
-	if err != nil {
-		respondMailboxOwnerError(w, err)
-		return
+	if userID == "" {
+		if !a.guardAdminCredentialTx(w, r, tx, "mailboxes:write") {
+			return
+		}
+		actor := currentUser(r)
+		fresh := &User{ID: actor.ID, Role: actor.Role}
+		if err := a.attachUserGrants(r.Context(), tx, fresh); err != nil {
+			respondError(w, http.StatusInternalServerError, "failed to load permissions")
+			return
+		}
+		if !userHasPermission(fresh, PermissionMailboxesCreate) || !userHasPermission(fresh, PermissionUsersCreate) {
+			respondError(w, http.StatusForbidden, "permission required to create mailbox and owner")
+			return
+		}
+		userID = newID("usr")
+		now := a.now().UTC().Format(time.RFC3339Nano)
+		_, err = tx.ExecContext(r.Context(), "INSERT INTO users(id,email,display_name,role,password_hash,disabled,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)", userID, checkedEmail, displayName, "user", passwordHash, 0, now, now)
+		if err != nil {
+			if isUniqueViolation(err) {
+				respondError(w, http.StatusConflict, "owner changed, reload and retry")
+			} else {
+				respondError(w, http.StatusInternalServerError, "failed to create mailbox owner")
+			}
+			return
+		}
+	} else {
+		if !a.guardAdminTargetTx(w, r, tx, userID, checkedEmail, PermissionMailboxesCreate, "mailboxes:write") {
+			return
+		}
+		var disabled int
+		if err := tx.QueryRowContext(r.Context(), "SELECT password_hash,disabled FROM users WHERE id=?", userID).Scan(&passwordHash, &disabled); err != nil {
+			respondError(w, http.StatusInternalServerError, "failed to load owner password")
+			return
+		}
+		if intBool(disabled) {
+			badRequest(w, errors.New("owner user is disabled"))
+			return
+		}
 	}
-	// 已存在的 owner 必须沿用其登录口令哈希；调用方传的 password 只能用于
-	// 新建用户，不能用来给别人的邮箱设置一个已知口令。
-	// 注意：这里已经在 tx 里，必须用 tx 查；a.db 只有一条连接，会自己等自己。
-	var ownerPasswordHash string
-	if err := tx.QueryRowContext(r.Context(), `SELECT password_hash FROM users WHERE id=?`, userID).Scan(&ownerPasswordHash); err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to load owner password")
-		return
-	}
-	passwordHash = []byte(ownerPasswordHash)
 	// Same rationale as the admin panel: an API caller with mailbox-write scope is
 	// trusted to exceed a user's quota, but the creation is still counted.
-	mailboxID, err := a.createMailboxWithPasswordHashTx(r.Context(), tx, userID, req.DomainID, localPart, displayName, string(passwordHash), quotaMB, "active", nil)
+	mailboxID, err := a.createMailboxWithPasswordHashTx(r.Context(), tx, userID, req.DomainID, localPart, displayName, passwordHash, quotaMB, "active", nil)
 	if err != nil {
 		a.respondOpenAPICreateMailboxError(w, err)
 		return
@@ -349,25 +279,13 @@ func (a *App) handleOpenAPICreateMailbox(w http.ResponseWriter, r *http.Request)
 	respondJSON(w, http.StatusCreated, mailbox)
 }
 
-func (a *App) respondOpenAPICreateDomainError(w http.ResponseWriter, err error) {
-	switch {
-	case errors.Is(err, errInvalidDomain):
-		badRequest(w, err)
-	case isUniqueViolation(err):
-		respondError(w, http.StatusConflict, "domain already exists")
-	default:
-		a.log.Warn("failed to create domain", "error", err)
-		respondError(w, http.StatusInternalServerError, "failed to create domain")
-	}
-}
-
 func (a *App) respondOpenAPICreateMailboxError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, errInvalidMailboxLocalPart),
 		errors.Is(err, errReservedMailboxLocalPart),
 		errors.Is(err, errInactiveDomain):
 		badRequest(w, err)
-	case errors.Is(err, errMailboxAddressIsLogin),
+	case errors.Is(err, errMailboxAddressIsLogin) || errors.Is(err, errMailboxAddressIsAlias),
 		errors.Is(err, errMailboxCountLimitReached),
 		errors.Is(err, errMailboxDailyLimitReached):
 		respondError(w, http.StatusConflict, err.Error())
@@ -394,161 +312,11 @@ func (a *App) handleOpenAPIGetMailbox(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) handleOpenAPIUpdateMailbox(w http.ResponseWriter, r *http.Request) {
-	id := chi.URLParam(r, "id")
-	// #15：请求体必须在拿全局锁之前读完，慢速上传不能占住 collectionMu。
-	var req struct {
-		DisplayName string `json:"displayName"`
-		QuotaMB     *int   `json:"quotaMb"`
-		Status      string `json:"status"`
-		UserID      string `json:"userId"`
-	}
-	if err := decodeJSON(r, &req); err != nil {
-		badRequest(w, err)
+	if _, ok := r.Context().Value(apiTokenScopesContextKey).(map[string]bool); !ok {
+		respondError(w, http.StatusUnauthorized, "authentication required")
 		return
 	}
-	a.collectionMu.Lock()
-	collectionLocked := true
-	defer func() {
-		if collectionLocked {
-			a.collectionMu.Unlock()
-		}
-	}()
-	current, err := a.mailboxByID(r.Context(), id)
-	if err != nil {
-		if !errors.Is(err, sql.ErrNoRows) {
-			a.log.Warn("failed to load mailbox for update", "error", err)
-			respondError(w, http.StatusInternalServerError, "failed to load mailbox")
-			return
-		}
-		respondError(w, http.StatusNotFound, "mailbox not found")
-		return
-	}
-	displayName := strings.TrimSpace(req.DisplayName)
-	if displayName == "" {
-		displayName = current.DisplayName
-	}
-	if err := validateDisplayText(displayName, 80, false); err != nil {
-		badRequest(w, fmt.Errorf("displayName: %w", err))
-		return
-	}
-	// 省略 = 保留原值；显式 0 = 不限（与 Dovecot 0M / 配额校验同一口径）。
-	quotaMB := current.QuotaMB
-	if req.QuotaMB != nil {
-		if *req.QuotaMB < 0 {
-			badRequest(w, errors.New("quotaMb must not be negative"))
-			return
-		}
-		quotaMB = *req.QuotaMB
-	}
-	status := strings.TrimSpace(req.Status)
-	if status == "" {
-		status = current.Status
-	}
-	if status != "active" && status != "disabled" {
-		badRequest(w, errors.New("invalid status"))
-		return
-	}
-	userID := strings.TrimSpace(req.UserID)
-	if userID == "" {
-		userID = current.UserID
-	}
-	// #16：只有换主人时才要求新主人启用；原主人停用时仍需能改名/配额/停用邮箱（与管理端一致）。
-	if userID != current.UserID {
-		if err := a.ensureActiveUserExists(r.Context(), userID); err != nil {
-			respondMailboxOwnerError(w, err)
-			return
-		}
-	}
-	if !a.adminTargetGuard(w, r, current.UserID) {
-		return
-	}
-	if userID != current.UserID && !a.canAdministerTarget(r, userID) {
-		respondError(w, http.StatusForbidden, "cannot manage an account with permissions you do not hold")
-		return
-	}
-	if status != "active" || userID != current.UserID {
-		if err := a.collectionTargetInUse(r.Context(), "mailbox", id); err != nil {
-			respondCollectionGuardError(w, err)
-			return
-		}
-	}
-	stamp := a.now().UTC().Format(time.RFC3339Nano)
-	ownerChanged := userID != current.UserID
-	if ownerChanged && !a.mailboxReassignAllowed(r, current.UserID, userID) {
-		respondError(w, http.StatusForbidden, "cannot reassign this mailbox")
-		return
-	}
-	query := `UPDATE mailboxes SET user_id=?,display_name=?,quota_mb=?,status=?,updated_at=? WHERE id=?`
-	args := []any{userID, displayName, quotaMB, status, stamp, id}
-	tx, err := a.db.BeginTx(r.Context(), nil)
-	if err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to update mailbox")
-		return
-	}
-	defer tx.Rollback()
-	// 乐观并发：user_id/display_name/quota_mb/status 全字段写，读与写之间若
-	// 另一个管理员改过这一行，直接覆盖会把对方刚改的配额/状态/归属一起退回。
-	// 用 updated_at 做 CAS，冲突时让客户端重新读取再提交。
-	var expectedUpdatedAt string
-	if err := tx.QueryRowContext(r.Context(), `SELECT updated_at FROM mailboxes WHERE id=?`, id).Scan(&expectedUpdatedAt); err != nil {
-		respondError(w, http.StatusNotFound, "mailbox not found")
-		return
-	}
-	if ownerChanged {
-		// 换主必须同时换掉邮箱口令：password_hash 是 SMTP/IMAP 认证用的。
-		// 用新主人的登录口令，新旧主人都不会落在「邮箱存在但谁也认证不了」的状态。
-		var ownerHash string
-		if err := tx.QueryRowContext(r.Context(), `SELECT password_hash FROM users WHERE id=?`, userID).Scan(&ownerHash); err != nil {
-			respondError(w, http.StatusInternalServerError, "failed to load mailbox owner")
-			return
-		}
-		query = `UPDATE mailboxes SET user_id=?,display_name=?,quota_mb=?,status=?,password_hash=?,updated_at=? WHERE id=?`
-		args = []any{userID, displayName, quotaMB, status, ownerHash, stamp, id}
-	}
-	query = strings.Replace(query, " WHERE id=?", " WHERE id=? AND updated_at=?", 1)
-	args = append(args, expectedUpdatedAt)
-	res, err := tx.ExecContext(r.Context(), query, args...)
-	if err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to update mailbox")
-		return
-	}
-	if affected, _ := res.RowsAffected(); affected == 0 {
-		// 行还在但 updated_at 变了（或在此之间被删）。前者是可重试冲突，
-		// 后者是 404，用一次查询区分。
-		var stillThere int
-		if err := tx.QueryRowContext(r.Context(), `SELECT COUNT(1) FROM mailboxes WHERE id=?`, id).Scan(&stillThere); err != nil || stillThere == 0 {
-			respondError(w, http.StatusNotFound, "mailbox not found")
-			return
-		}
-		respondError(w, http.StatusConflict, "mailbox was modified by another request; reload and retry")
-		return
-	}
-	var detached detachedMailboxFiles
-	if ownerChanged {
-		detached, err = a.detachMailboxOwnerArtifactsTx(r.Context(), tx, id, stamp)
-		if err != nil {
-			respondError(w, http.StatusInternalServerError, "failed to detach mailbox owner artifacts")
-			return
-		}
-	}
-	if err := tx.Commit(); err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to update mailbox")
-		return
-	}
-	mailbox, err := a.mailboxByID(r.Context(), id)
-	if err != nil {
-		if !errors.Is(err, sql.ErrNoRows) {
-			a.log.Warn("failed to load mailbox after update", "error", err)
-			respondError(w, http.StatusInternalServerError, "failed to load mailbox")
-			return
-		}
-		respondError(w, http.StatusNotFound, "mailbox not found")
-		return
-	}
-	a.collectionMu.Unlock()
-	collectionLocked = false
-	a.removeDetachedMailboxFiles(detached)
-	respondJSON(w, http.StatusOK, mailbox)
+	a.updateMailbox(w, r, true)
 }
 
 func (a *App) handleOpenAPIDeleteMailbox(w http.ResponseWriter, r *http.Request) {
@@ -557,56 +325,22 @@ func (a *App) handleOpenAPIDeleteMailbox(w http.ResponseWriter, r *http.Request)
 		respondCollectionGuardError(w, err)
 		return
 	}
-	a.collectionMu.Lock()
-	collectionLocked := true
-	defer func() {
-		if collectionLocked {
-			a.collectionMu.Unlock()
-		}
-	}()
-	var owner string
-	if err := a.db.QueryRowContext(r.Context(), `SELECT user_id FROM mailboxes WHERE id=?`, id).Scan(&owner); err != nil {
-		respondError(w, http.StatusNotFound, "mailbox not found")
+	if _, ok := r.Context().Value(apiTokenScopesContextKey).(map[string]bool); !ok {
+		respondError(w, http.StatusUnauthorized, "authentication required")
 		return
 	}
-	// 删除别人的邮箱也要过 dominance：否则有 admin.mailboxes.delete 的客服
-	// 可以删掉超管邮箱，再用 create 建回来改成自己的口令。
-	if !a.adminTargetGuard(w, r, owner) {
-		return
-	}
-	current := currentUser(r)
-	if current != nil && owner == current.ID {
-		var count int
-		if err := a.db.QueryRowContext(r.Context(), `SELECT COUNT(*) FROM mailboxes WHERE user_id=?`, owner).Scan(&count); err != nil {
-			respondError(w, http.StatusInternalServerError, "failed to check mailbox")
-			return
+	a.deleteAuthorizedMailbox(w, r, id, func(owner string) *sql.Tx {
+		tx, err := a.db.BeginTx(r.Context(), nil)
+		if err != nil {
+			respondError(w, http.StatusInternalServerError, "failed to start transaction")
+			return nil
 		}
-		if count <= 1 {
-			badRequest(w, errors.New("cannot delete your last mailbox"))
-			return
+		if !a.guardAdminTargetTx(w, r, tx, owner, "", PermissionMailboxesDelete, "mailboxes:write") {
+			tx.Rollback()
+			return nil
 		}
-	}
-	if err := a.collectionTargetInUse(r.Context(), "mailbox", id); err != nil {
-		respondCollectionGuardError(w, err)
-		return
-	}
-	removeFiles, err := a.deleteMailboxRecord(r.Context(), id, owner)
-	if err != nil {
-		if errors.Is(err, errMailboxOwnerChanged) {
-			respondError(w, http.StatusConflict, "mailbox was re-assigned by another request; reload and retry")
-			return
-		}
-		if errors.Is(err, errNotFound) {
-			respondError(w, http.StatusNotFound, "mailbox not found")
-			return
-		}
-		respondError(w, http.StatusInternalServerError, "failed to delete mailbox")
-		return
-	}
-	a.collectionMu.Unlock()
-	collectionLocked = false
-	removeFiles()
-	respondJSON(w, http.StatusOK, map[string]any{"ok": true})
+		return tx
+	})
 }
 
 func (a *App) handleOpenAPIResetMailboxPassword(w http.ResponseWriter, r *http.Request) {
@@ -621,8 +355,13 @@ func (a *App) handleOpenAPIResetMailboxPassword(w http.ResponseWriter, r *http.R
 		badRequest(w, err)
 		return
 	}
+	mailboxID := chi.URLParam(r, "id")
 	var userID string
-	if err := a.db.QueryRowContext(r.Context(), `SELECT user_id FROM mailboxes WHERE id=?`, chi.URLParam(r, "id")).Scan(&userID); err != nil {
+	if err := a.db.QueryRowContext(r.Context(), `SELECT user_id FROM mailboxes WHERE id=?`, mailboxID).Scan(&userID); err != nil {
+		if !errors.Is(err, sql.ErrNoRows) {
+			respondError(w, http.StatusInternalServerError, "failed to load mailbox")
+			return
+		}
 		respondError(w, http.StatusNotFound, "mailbox not found")
 		return
 	}
@@ -651,12 +390,40 @@ func (a *App) handleOpenAPIResetMailboxPassword(w http.ResponseWriter, r *http.R
 		return
 	}
 	defer tx.Rollback()
+	if !a.guardAdminResetTx(w, r, tx, userID, targetEmail) {
+		return
+	}
 	if _, err := tx.ExecContext(r.Context(), `UPDATE users SET password_hash=?,updated_at=? WHERE id=?`, string(hash), now, userID); err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to reset password")
 		return
 	}
+	// Keep the user -> mailbox lock order used for reassignment. If the
+	// address changed hands during bcrypt, roll back the old owner's reset.
+	ownerQuery := "SELECT user_id FROM mailboxes WHERE id=?"
+	switch a.config().DBDriver {
+	case databaseDriverMySQL, databaseDriverPostgres:
+		ownerQuery += " FOR UPDATE"
+	}
+	var owner string
+	err = tx.QueryRowContext(r.Context(), ownerQuery, mailboxID).Scan(&owner)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		respondError(w, http.StatusNotFound, "mailbox not found")
+		return
+	case err != nil:
+		respondError(w, http.StatusInternalServerError, "failed to load mailbox")
+		return
+	case owner != userID:
+		respondError(w, http.StatusConflict, "mailbox owner changed, reload and retry")
+		return
+	}
 	res, err := tx.ExecContext(r.Context(), `UPDATE mailboxes SET password_hash=?,updated_at=? WHERE user_id=?`, string(hash), now, userID)
 	if err != nil {
+		respondError(w, http.StatusInternalServerError, "failed to reset mailbox passwords")
+		return
+	}
+	affected, err := res.RowsAffected()
+	if err != nil || affected == 0 {
 		respondError(w, http.StatusInternalServerError, "failed to reset mailbox passwords")
 		return
 	}
@@ -670,7 +437,6 @@ func (a *App) handleOpenAPIResetMailboxPassword(w http.ResponseWriter, r *http.R
 		respondError(w, http.StatusInternalServerError, "failed to save password")
 		return
 	}
-	affected, _ := res.RowsAffected()
 	respondJSON(w, http.StatusOK, map[string]any{"ok": true, "affectedMailboxes": affected})
 }
 
@@ -976,13 +742,23 @@ var (
 )
 
 func (a *App) reserveOpenAPISendIdempotency(ctx context.Context, userID, key, requestHash string) (openAPISendStatus, bool, error) {
-	_, _ = a.db.ExecContext(ctx, `DELETE FROM send_idempotency_keys WHERE created_at<?`, a.now().UTC().Add(-24*time.Hour).Format(time.RFC3339Nano))
-	query := insertIgnoreSQL(databaseDriverSQLite, `INSERT INTO send_idempotency_keys(user_id,idempotency_key,request_hash,created_at) VALUES(?,?,?,?)`, `(user_id,idempotency_key)`)
-	res, err := a.db.ExecContext(ctx, query, userID, key, requestHash, a.now().UTC().Format(time.RFC3339Nano))
+	now := a.now().UTC()
+	cutoff := now.Add(-24 * time.Hour)
+	// UTC RFC3339Nano omits trailing zeros, so e.g. .11Z sorts before .1Z.
+	// Keep the indexed whole-second bound and compare variable fractions
+	// without the Z suffix. This also handles existing whole-second rows.
+	if _, err := a.db.ExecContext(ctx, `DELETE FROM send_idempotency_keys WHERE created_at<=? AND REPLACE(created_at,'Z','')<=?`,
+		cutoff.Format(time.RFC3339), strings.TrimSuffix(cutoff.Format(time.RFC3339Nano), "Z")); err != nil {
+		return openAPISendStatus{}, false, err
+	}
+	query := insertIgnoreSQL(a.config().DBDriver, `INSERT INTO send_idempotency_keys(user_id,idempotency_key,request_hash,created_at) VALUES(?,?,?,?)`, `(user_id,idempotency_key)`)
+	res, err := a.db.ExecContext(ctx, query, userID, key, requestHash, now.Format(time.RFC3339Nano))
 	if err != nil {
 		return openAPISendStatus{}, false, err
 	}
-	if n, _ := res.RowsAffected(); n > 0 {
+	if n, err := res.RowsAffected(); err != nil {
+		return openAPISendStatus{}, false, err
+	} else if n > 0 {
 		return openAPISendStatus{}, false, nil
 	}
 	var storedHash, sentMessageID, queueID string
@@ -1037,77 +813,11 @@ func (a *App) reserveOpenAPISendIdempotency(ctx context.Context, userID, key, re
 }
 
 func (a *App) applyDeliveryStatus(ctx context.Context, status *openAPISendStatus) error {
-	// 规则转发/转发验证入队的行没有本地 Sent 副本，sent_message_id 是空串。
-	// 这类行按 queue_id 查回执；两个标识都为空时才不查，否则空串会把库里
-	// 所有同类行的收件地址和拒收原因一起混进这条状态（跨账号泄漏）。
-	sentMessageID := strings.TrimSpace(status.MessageID)
-	queueID := strings.TrimSpace(status.QueueID)
-	if sentMessageID == "" && queueID == "" {
-		return nil
-	}
-	query := `SELECT recipient,status,reason,provider,occurred_at FROM delivery_events
-		WHERE sent_message_id=? ORDER BY occurred_at DESC,id DESC`
-	arg := sentMessageID
-	if sentMessageID == "" {
-		query = `SELECT recipient,status,reason,provider,occurred_at FROM delivery_events
-			WHERE queue_id=? ORDER BY occurred_at DESC,id DESC`
-		arg = queueID
-	}
-	rows, err := a.db.QueryContext(ctx, query, arg)
-	if err != nil {
+	items := []openAPISendStatus{*status}
+	if err := a.applyDeliveryStatusBatch(ctx, items); err != nil {
 		return err
 	}
-	defer rows.Close()
-	seen := map[string]bool{}
-	counts := map[string]int{}
-	localCounts := map[string]int{}
-	nonLocal := 0
-	statuses := make([]openAPIRecipientStatus, 0, len(status.Recipients))
-	for rows.Next() {
-		var item openAPIRecipientStatus
-		var occurredAt string
-		if err := rows.Scan(&item.Recipient, &item.Status, &item.Reason, &item.Provider, &occurredAt); err != nil {
-			return err
-		}
-		if seen[item.Recipient] {
-			continue
-		}
-		seen[item.Recipient] = true
-		item.OccurredAt = parseTime(occurredAt)
-		statuses = append(statuses, item)
-		if item.Provider == "local" {
-			localCounts[item.Status]++
-		} else {
-			counts[item.Status]++
-			nonLocal++
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	status.RecipientStatuses = append(status.RecipientStatuses, statuses...)
-	// 决策5：local 与 smtp 任一部分终态失败，整封标记 failed。
-	if counts["failed"] > 0 || localCounts["failed"] > 0 || (status.Status == sendQueueStatusFailed && status.MaxAttempts > 0 && status.AttemptCount >= status.MaxAttempts) {
-		status.Status = sendQueueStatusFailed
-		return nil
-	}
-	// 决策5：local 回执不代表 SMTP 部分；有队列行时由 smtp/webhook 回执决定整体状态。
-	if nonLocal == 0 {
-		if status.QueueID == "" && localCounts["delivered"] > 0 {
-			status.Status = "delivered"
-		}
-		return nil
-	}
-	if nonLocal < len(status.Recipients) || len(counts) > 1 {
-		status.Status = "partial"
-		return nil
-	}
-	for _, value := range []string{"complained", "bounced", "rejected", "deferred", "delivered"} {
-		if counts[value] > 0 {
-			status.Status = value
-			return nil
-		}
-	}
+	*status = items[0]
 	return nil
 }
 
@@ -1167,83 +877,6 @@ func timePtr(t time.Time) *time.Time {
 		return nil
 	}
 	return &t
-}
-
-func (a *App) resolveMailboxOwnerTx(ctx context.Context, tx *sql.Tx, userID, ownerEmail, address, displayName, passwordHash string) (string, error) {
-	userID = strings.TrimSpace(userID)
-	if userID != "" {
-		var disabled int
-		if err := tx.QueryRowContext(ctx, `SELECT disabled FROM users WHERE id=?`, userID).Scan(&disabled); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return "", errNotFound
-			}
-			return "", err
-		}
-		if intBool(disabled) {
-			return "", errMailboxOwnerDisabled
-		}
-		return userID, nil
-	}
-	email := normalizeEmail(ownerEmail)
-	if email == "" {
-		email = address
-	}
-	if !strings.Contains(email, "@") {
-		return "", errMailboxOwnerEmailInvalid
-	}
-	// #52：停用用户仍占着 users.email UNIQUE，不能落到 INSERT 撞约束返回 500。
-	var existing string
-	var existingDisabled int
-	err := tx.QueryRowContext(ctx, `SELECT id,disabled FROM users WHERE email=?`, email).Scan(&existing, &existingDisabled)
-	if err == nil {
-		if intBool(existingDisabled) {
-			return "", errMailboxOwnerDisabled
-		}
-		return existing, nil
-	}
-	if !errors.Is(err, sql.ErrNoRows) {
-		return "", err
-	}
-	userID = newID("usr")
-	now := a.now().UTC().Format(time.RFC3339Nano)
-	if displayName == "" {
-		displayName = email
-	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO users(id,email,display_name,role,password_hash,disabled,created_at,updated_at)
-		VALUES(?,?,?,?,?,?,?,?)`, userID, email, displayName, "user", passwordHash, 0, now, now)
-	return userID, err
-}
-
-func (a *App) ensureActiveUserExists(ctx context.Context, userID string) error {
-	var disabled int
-	if err := a.db.QueryRowContext(ctx, `SELECT disabled FROM users WHERE id=?`, userID).Scan(&disabled); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return errNotFound
-		}
-		return err
-	}
-	if intBool(disabled) {
-		return errMailboxOwnerDisabled
-	}
-	return nil
-}
-
-var (
-	errMailboxOwnerDisabled     = errors.New("owner user is disabled")
-	errMailboxOwnerEmailInvalid = errors.New("invalid owner email")
-)
-
-func respondMailboxOwnerError(w http.ResponseWriter, err error) {
-	switch {
-	case errors.Is(err, errNotFound):
-		respondError(w, http.StatusNotFound, "owner user not found")
-	case errors.Is(err, errMailboxOwnerDisabled), errors.Is(err, errMailboxOwnerEmailInvalid):
-		badRequest(w, err)
-	case err != nil:
-		// 数据库故障等内部错误不能按 400 返回 err.Error()，否则
-		// UNIQUE constraint failed 一类库内文案会泄漏给调用方，也会被误当成输入错误。
-		respondError(w, http.StatusInternalServerError, "failed to resolve mailbox owner")
-	}
 }
 
 func (a *App) respondSendError(w http.ResponseWriter, err error) {

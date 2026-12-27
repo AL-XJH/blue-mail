@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -40,6 +41,9 @@ func assertBackupTransferDatabaseContract(t *testing.T, a *App) {
 	resumed, err := a.resumeBackupUpload(t.Context(), job.ID, "synthetic-contract-admin", backupRevision(vaultRaw))
 	if err != nil || resumed.Status != "queued" || resumed.ResumeCount != 1 {
 		t.Fatal("checkpoint resume contract enqueue", err)
+	}
+	if _, after, err := a.loadBackupDestinationState(t.Context()); err != nil || after != vaultRaw {
+		t.Fatal("resume changed the destination revision", err)
 	}
 	lease2, err := a.claimBackupUpload(t.Context())
 	if err != nil || lease2 == nil || lease2.ID != job.ID {
@@ -278,5 +282,213 @@ func TestBackupResumeSkipsSuccessfulTargetsAndPreservesNewerSuccess(t *testing.T
 	}
 	if registry.Success[records[0].Config.ID].JobID != newer.ID || !registry.Success[records[0].Config.ID].At.Equal(newerTime) {
 		t.Fatal("late resumed success replaced a newer backup's recent-success record")
+	}
+}
+
+// partialTransferFixture leaves a durable receipt and a different target with
+// an incomplete checkpoint, just as a mixed upload does before a resume.
+func partialTransferFixture(t *testing.T) (*App, backupJob, string) {
+	t.Helper()
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	ctx := t.Context()
+	entry, records, _ := backupJobFixture(t, a)
+	first, second := records[0].Config, records[1].Config
+	job, err := a.enqueueBackupUpload(ctx, "actor", "partial-transfer-source", entry.ID, []string{first.ID, second.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease, err := a.claimBackupUpload(ctx)
+	if err != nil || lease == nil {
+		t.Fatal("claim", err)
+	}
+	store := backupTransferStore{app: a, lease: *lease}
+	cp := storage.Checkpoint{Version: 1, Type: second.Type, SHA256: entry.SHA256, Bytes: entry.Bytes, Phase: "uploading", Offset: 1}
+	if err := store.Save(ctx, second.ID, cp); err != nil {
+		t.Fatal(err)
+	}
+	now := a.now().UTC()
+	results := []storage.Result{
+		{DestinationID: first.ID, State: "succeeded", CompletedAt: &now, ObjectKey: "synthetic/receipt.age", RecoveryIndexState: "succeeded"},
+		{DestinationID: second.ID, State: "failed", ErrorCode: "network_error"},
+	}
+	if err := a.finishBackupUpload(ctx, *lease, results, "upload_failed"); err != nil {
+		t.Fatal(err)
+	}
+	job, _, err = a.backupReadJob(ctx, job.ID)
+	if err != nil || !canResumeBackupUpload(job) {
+		t.Fatal("expected resumable job", err)
+	}
+	_, vault, err := a.loadBackupDestinationState(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return a, job, backupRevision(vault)
+}
+
+func TestBackupResumePreflightFailureKeepsReceipts(t *testing.T) {
+	a, job, revision := partialTransferFixture(t)
+	ctx := t.Context()
+	if _, err := a.resumeBackupUpload(ctx, job.ID, "actor", revision); err != nil {
+		t.Fatal(err)
+	}
+	lease, err := a.claimBackupUpload(ctx)
+	if err != nil || lease == nil {
+		t.Fatal("resume claim", err)
+	}
+	if err := os.Remove(filepath.Join(a.config().BackupArtifactDir, job.Artifact.ID+".age")); err != nil {
+		t.Fatal(err)
+	}
+	a.runBackupUpload(ctx, *lease)
+	after, _, err := a.backupReadJob(ctx, job.ID)
+	if err != nil || after.Status != "partial" || after.ErrorCode != "artifact_unavailable" || jsonEncode(after.Results) != jsonEncode(job.Results) {
+		t.Fatalf("resume lost prior results, status=%s code=%s results=%v err=%v", after.Status, after.ErrorCode, after.Results, err)
+	}
+}
+
+func TestBackupConcurrentResumeReplaysCommittedAttempt(t *testing.T) {
+	for _, claim := range []bool{false, true} {
+		t.Run(map[bool]string{false: "queued", true: "running"}[claim], func(t *testing.T) {
+			a, job, revision := partialTransferFixture(t)
+			ctx := t.Context()
+			other := cloneTestApp(a)
+			// Pause one admission at the audit timestamp, after it read the
+			// registry. A second instance wins and may already claim the job.
+			other.setNow(func() time.Time {
+				other.setNow(a.now)
+				if _, err := a.resumeBackupUpload(ctx, job.ID, "winner", revision); err != nil {
+					t.Fatal(err)
+				}
+				if claim {
+					if lease, err := a.claimBackupUpload(ctx); err != nil || lease == nil {
+						t.Fatal("claim", err)
+					}
+				}
+				return a.now()
+			})
+			got, err := other.resumeBackupUpload(ctx, job.ID, "retry", revision)
+			want := "queued"
+			if claim {
+				want = "running"
+			}
+			if err != nil || got.ID != job.ID || got.Status != want || got.ResumeCount != 1 || len(got.ResumeAudit) != 1 || got.ResumeAudit[0].ActorID != "winner" {
+				t.Fatalf("concurrent retry returned status=%s attempts=%d audit=%v err=%v", got.Status, got.ResumeCount, got.ResumeAudit, err)
+			}
+			registry, _, err := a.backupRegistry(ctx)
+			if err != nil || claim && (registry.Active == nil || registry.Active.ID != job.ID || len(registry.Pending) != 0) || !claim && (len(registry.Pending) != 1 || registry.Pending[0] != job.ID) {
+				t.Fatal("duplicate or missing resume", err)
+			}
+		})
+	}
+}
+
+func TestBackupManualDeleteExcludesResume(t *testing.T) {
+	a, job, revision := partialTransferFixture(t)
+	ctx := t.Context()
+	called := false
+	a.backupDeleteRemote = func(ctx context.Context, _ storage.Destination, _, _ string, _ int64, _ storage.Credentials, guard func(context.Context) error) error {
+		called = true
+		if err := guard(ctx); err != nil {
+			t.Fatal(err)
+		}
+		current, _, err := a.backupReadJob(ctx, job.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if backupJobResponse(current).CanResume {
+			t.Error("pending delete advertised as resumable")
+		}
+		if _, err := a.resumeBackupUpload(ctx, job.ID, "actor", revision); !errors.Is(err, errBackupResume) {
+			t.Errorf("concurrent resume: %v", err)
+		}
+		return nil
+	}
+	if err := a.deleteBackupUpload(ctx, job.ID); err != nil || !called {
+		t.Fatal("delete did not finish", err)
+	}
+	registry, _, err := a.backupRegistry(ctx)
+	if err != nil || len(registry.Pending) != 0 {
+		t.Fatal("unexpected queue entry", err)
+	}
+}
+
+func runPartialTransferResume(t *testing.T, a *App, job backupJob, revision string) {
+	t.Helper()
+	ctx := t.Context()
+	if _, err := a.resumeBackupUpload(ctx, job.ID, "actor", revision); err != nil {
+		t.Fatal(err)
+	}
+	lease, err := a.claimBackupUpload(ctx)
+	if err != nil || lease == nil || lease.ID != job.ID {
+		t.Fatal("resume claim", err)
+	}
+	second := job.Results[1].DestinationID
+	a.backupUploadFile = func(_ context.Context, _ *os.File, _ string, cfg storage.Config, _ storage.Options, _ func(string) (storage.Credentials, error)) (storage.Report, error) {
+		if len(cfg.Destinations) != 1 || cfg.Destinations[0].ID != second {
+			t.Fatal("resume must only retry the failed destination")
+		}
+		now := a.now().UTC()
+		return storage.Report{Destinations: []storage.Result{{DestinationID: second, State: "succeeded", CompletedAt: &now, ObjectKey: "synthetic/resumed.age"}}}, nil
+	}
+	a.runBackupUpload(ctx, *lease)
+	finished, _, err := a.backupReadJob(ctx, job.ID)
+	if err != nil || finished.Status != "succeeded" || len(finished.Results) != 2 || jsonEncode(finished.Results[0]) != jsonEncode(job.Results[0]) || finished.Results[1].ObjectKey != "synthetic/resumed.age" {
+		t.Fatal("resume did not persist both receipts", finished.Status, err)
+	}
+}
+
+func TestBackupResumeDoesNotRestorePrunedSuccess(t *testing.T) {
+	a, job, revision := partialTransferFixture(t)
+	ctx := t.Context()
+	first, second := job.Results[0].DestinationID, job.Results[1].DestinationID
+	// A newer upload pruned this copy and was itself later removed.
+	stored, raw, err := a.backupReadJob(ctx, job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored.Pruned = map[string]backupPruned{first: {State: "deleted", At: a.now(), JobID: "bkj_" + strings.Repeat("1", 32)}}
+	if err := a.backupCAS(ctx, a.db, backupJobPrefix+job.ID, raw, stored); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.clearBackupSuccessForTest(ctx, job.ID); err != nil {
+		t.Fatal(err)
+	}
+	runPartialTransferResume(t, a, job, revision)
+	registry, _, err := a.backupRegistry(ctx)
+	if err != nil || len(registry.Success) != 1 || registry.Success[second].JobID != job.ID {
+		t.Fatal("resume should register only the newly uploaded destination", len(registry.Success), err)
+	}
+}
+
+func TestBackupResumeUnavailableLegacySuccess(t *testing.T) {
+	for _, state := range []string{"missing", "invalid", "unreadable"} {
+		t.Run(state, func(t *testing.T) {
+			a, job, revision := partialTransferFixture(t)
+			ctx := t.Context()
+			registry, raw, err := a.backupRegistry(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			second := job.Targets[1]
+			legacy := backupSuccess{JobID: "bkj_" + strings.Repeat("2", 32), Fingerprint: second.Fingerprint, At: job.CreatedAt.Add(-time.Minute)}
+			registry.Success[second.ID] = legacy
+			if err := a.backupCAS(ctx, a.db, backupRegistryKey, raw, registry); err != nil {
+				t.Fatal(err)
+			}
+			if state != "missing" {
+				var value any = backupJob{ID: legacy.JobID}
+				if state == "unreadable" {
+					value = "wrong data type"
+				}
+				if err := a.backupCAS(ctx, a.db, backupJobPrefix+legacy.JobID, "", value); err != nil {
+					t.Fatal(err)
+				}
+			}
+			runPartialTransferResume(t, a, job, revision)
+			registry, _, err = a.backupRegistry(ctx)
+			if err != nil || registry.Active != nil || registry.Success[second.ID] != legacy {
+				t.Fatal("resume must release the lease and preserve the unknown ordering of the legacy success", err)
+			}
+		})
 	}
 }

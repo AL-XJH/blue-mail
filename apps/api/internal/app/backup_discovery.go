@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -109,20 +110,18 @@ func (a *App) enqueueBackupDiscovery(ctx context.Context, actor string, req back
 	id := "bkj_" + hex.EncodeToString(digest[:16])
 	fingerprint := sha256.Sum256([]byte("discover\x00" + req.DestinationID + "\x00" + req.SourceFolderID))
 	requestFingerprint := hex.EncodeToString(fingerprint[:])
-	if previous, _, err := a.backupReadJob(ctx, id); err == nil {
-		if previous.Kind != "discover" || previous.RequestFingerprint != requestFingerprint {
-			return empty, errBackupConflict
-		}
-		return previous, nil
-	} else if !errors.Is(err, errBackupMissing) {
-		return empty, err
+	replay := func(absent error) (backupJob, error) {
+		return a.replayBackupRequest(ctx, id, "discover", requestFingerprint, absent)
+	}
+	if existing, err := replay(errBackupMissing); !errors.Is(err, errBackupMissing) {
+		return existing, err
 	}
 	registry, registryRaw, err := a.backupRegistry(ctx)
 	if err != nil {
 		return empty, err
 	}
-	if len(registry.Pending) >= 16 {
-		return empty, errBackupQueue
+	if len(registry.Pending) >= backupQueueLimit {
+		return replay(errBackupQueue)
 	}
 	vault, vaultRaw, err := a.loadBackupDestinationState(ctx)
 	if err != nil {
@@ -147,8 +146,9 @@ func (a *App) enqueueBackupDiscovery(ctx context.Context, actor string, req back
 	}
 	config := selected.Config
 	folder := ""
+	var drive backupDriveGuard
 	if config.Type == "drive" {
-		if !backupDriveBound(*selected) {
+		if !drive.accepts(ctx, a, *selected) {
 			return empty, errBackupAuth
 		}
 		copy := *config.Drive
@@ -174,13 +174,23 @@ func (a *App) enqueueBackupDiscovery(ctx context.Context, actor string, req back
 		return empty, err
 	}
 	defer tx.Rollback()
-	for _, guard := range []struct {
-		key, raw string
-		value    any
-	}{{backupRegistryKey, registryRaw, registry}, {backupDestinationSetting, vaultRaw, vault}, {backupJobPrefix + id, "", job}} {
-		if err := a.backupCAS(ctx, tx, guard.key, guard.raw, guard.value); err != nil {
-			return empty, err
-		}
+	err = a.backupCAS(ctx, tx, backupRegistryKey, registryRaw, registry)
+	if err == nil {
+		err = a.backupCASCompare(ctx, tx, backupDestinationSetting, vaultRaw)
+	}
+	if err == nil {
+		err = drive.checkTx(ctx, a, tx)
+	}
+	if err == nil {
+		err = a.backupCAS(ctx, tx, backupJobPrefix+id, "", job)
+	}
+	if errors.Is(err, errBackupConflict) {
+		// Release SQLite's single connection before looking up the winner.
+		tx.Rollback()
+		return replay(err)
+	}
+	if err != nil {
+		return empty, err
 	}
 	if err := tx.Commit(); err != nil {
 		return empty, err
@@ -306,10 +316,12 @@ func (a *App) publishBackupDiscovery(ctx context.Context, lease backupLease, ent
 		if err != nil {
 			return err
 		}
+		var drive backupDriveGuard
 		bound := false
 		for _, record := range vault.Items {
 			if record.Config.ID == job.Targets[0].ID && !record.Config.Disabled && backupTargetFingerprint(record) == job.Targets[0].Fingerprint {
-				bound = true
+				bound = drive.accepts(ctx, a, record)
+				break
 			}
 		}
 		if !bound {
@@ -330,7 +342,11 @@ func (a *App) publishBackupDiscovery(ctx context.Context, lease backupLease, ent
 		}
 		err = a.backupCAS(ctx, tx, backupRegistryKey, registryRaw, registry)
 		if err == nil {
-			err = a.backupCAS(ctx, tx, backupDestinationSetting, vaultRaw, vault)
+			err = a.backupCASCompare(ctx, tx, backupDestinationSetting, vaultRaw)
+		}
+		// Drive client rotation does not rewrite the destination vault.
+		if err == nil {
+			err = drive.checkTx(ctx, a, tx)
 		}
 		for _, page := range pages {
 			if err == nil {
@@ -340,11 +356,7 @@ func (a *App) publishBackupDiscovery(ctx context.Context, lease backupLease, ent
 		if err == nil {
 			err = a.backupCAS(ctx, tx, backupJobPrefix+job.ID, jobRaw, job)
 		}
-		if err == nil {
-			err = tx.Commit()
-		} else {
-			tx.Rollback()
-		}
+		err = a.endBackupLeaseWrite(tx, registry.Active.Until, err)
 		if !errors.Is(err, errBackupConflict) {
 			return err
 		}
@@ -356,38 +368,93 @@ func backupDiscoveryPageKey(jobID string, page int) string {
 	return backupDiscoveryPrefix + jobID + "." + strconv.Itoa(page)
 }
 
-func (a *App) readBackupDiscoveryPage(ctx context.Context, job backupJob, page int) (backupDiscoveryPageGuard, error) {
-	var empty backupDiscoveryPageGuard
-	if job.Kind != "discover" || job.Status != "succeeded" || job.CancelRequested || job.Discovery == nil || !job.Discovery.Ready || page < 0 || page >= job.Discovery.Pages {
-		return empty, errBackupRestoreSource
+func (a *App) readBackupDiscoveryPages(ctx context.Context, job backupJob) ([]backupDiscoveryPageGuard, error) {
+	if job.Kind != "discover" || job.Status != "succeeded" || job.CancelRequested || job.Discovery == nil || !job.Discovery.Ready || job.Discovery.Pages < 1 || job.Discovery.Pages > backupDiscoveryMaxEntries/backupDiscoveryPageSize {
+		return nil, errBackupRestoreSource
 	}
-	name := backupDiscoveryPageKey(job.ID, page)
-	var result backupDiscoveryPage
-	raw, err := a.backupRead(ctx, name, &result)
+	keys := make([]string, job.Discovery.Pages)
+	placeholders := make([]string, len(keys))
+	args := make([]any, len(keys))
+	for page := range keys {
+		keys[page] = backupDiscoveryPageKey(job.ID, page)
+		placeholders[page] = "?"
+		args[page] = keys[page]
+	}
+	rows, err := a.db.QueryContext(ctx, "SELECT "+keyColumnSQL(a.config().DBDriver)+",value FROM system_settings WHERE "+keyColumnSQL(a.config().DBDriver)+" IN ("+strings.Join(placeholders, ",")+")", args...)
 	if err != nil {
-		return empty, errBackupRestoreSource
+		return nil, errBackupRestoreSource
+	}
+	defer rows.Close()
+	pages := make([]backupDiscoveryPageGuard, len(keys))
+	found := make([]bool, len(keys))
+	for rows.Next() {
+		var key, raw string
+		if err := rows.Scan(&key, &raw); err != nil {
+			return nil, errBackupRestoreSource
+		}
+		page := -1
+		for index, expected := range keys {
+			if key == expected {
+				page = index
+				break
+			}
+		}
+		if page < 0 || found[page] {
+			return nil, errBackupRestoreSource
+		}
+		var value backupDiscoveryPage
+		if err := a.backupOpen(key, raw, &value); err != nil {
+			return nil, errBackupRestoreSource
+		}
+		wantCount := min(backupDiscoveryPageSize, job.Discovery.Count-page*backupDiscoveryPageSize)
+		if value.Version != 1 || value.JobID != job.ID || value.Page != page || len(value.Entries) != wantCount {
+			return nil, errBackupRestoreSource
+		}
+		pages[page] = backupDiscoveryPageGuard{key: key, raw: raw, value: value}
+		found[page] = true
+	}
+	if err := rows.Err(); err != nil {
+		return nil, errBackupRestoreSource
+	}
+	for _, ok := range found {
+		if !ok {
+			return nil, errBackupRestoreSource
+		}
+	}
+	return pages, nil
+}
+
+func (a *App) readBackupDiscoveryPage(ctx context.Context, job backupJob, page int) (backupDiscoveryPageGuard, error) {
+	if job.Kind != "discover" || job.Status != "succeeded" || job.CancelRequested || job.Discovery == nil || !job.Discovery.Ready || job.Discovery.Pages < 1 || job.Discovery.Pages > backupDiscoveryMaxEntries/backupDiscoveryPageSize || page < 0 || page >= job.Discovery.Pages {
+		return backupDiscoveryPageGuard{}, errBackupRestoreSource
+	}
+	key := backupDiscoveryPageKey(job.ID, page)
+	var value backupDiscoveryPage
+	raw, err := a.backupRead(ctx, key, &value)
+	if err != nil {
+		return backupDiscoveryPageGuard{}, errBackupRestoreSource
 	}
 	wantCount := min(backupDiscoveryPageSize, job.Discovery.Count-page*backupDiscoveryPageSize)
-	if result.Version != 1 || result.JobID != job.ID || result.Page != page || len(result.Entries) != wantCount {
-		return empty, errBackupRestoreSource
+	if value.Version != 1 || value.JobID != job.ID || value.Page != page || len(value.Entries) != wantCount {
+		return backupDiscoveryPageGuard{}, errBackupRestoreSource
 	}
-	return backupDiscoveryPageGuard{key: name, raw: raw, value: result}, nil
+	return backupDiscoveryPageGuard{key: key, raw: raw, value: value}, nil
 }
 
 func (a *App) readBackupDiscoveryEntry(ctx context.Context, job backupJob, id string) (storage.RecoveryIndexEntry, backupDiscoveryPageGuard, error) {
 	var empty storage.RecoveryIndexEntry
-	if !backupDiscoveryEntryPattern.MatchString(id) || job.Kind != "discover" || job.Discovery == nil || !job.Discovery.Ready || job.Status != "succeeded" || job.CancelRequested {
+	if !backupDiscoveryEntryPattern.MatchString(id) {
 		return empty, backupDiscoveryPageGuard{}, errBackupRestoreSource
+	}
+	pages, err := a.readBackupDiscoveryPages(ctx, job)
+	if err != nil {
+		return empty, backupDiscoveryPageGuard{}, err
 	}
 	var matched storage.RecoveryIndexEntry
 	var guard backupDiscoveryPageGuard
 	found := false
 	seen := map[string]bool{}
-	for page := 0; page < job.Discovery.Pages; page++ {
-		current, err := a.readBackupDiscoveryPage(ctx, job, page)
-		if err != nil {
-			return empty, backupDiscoveryPageGuard{}, err
-		}
+	for _, current := range pages {
 		for _, entry := range current.value.Entries {
 			entryID := discoveryEntryID(entry)
 			if seen[entryID] {
@@ -416,15 +483,36 @@ func (a *App) handleBackupDiscoveryResults(w http.ResponseWriter, r *http.Reques
 		a.backupError(w, errBackupConflict)
 		return
 	}
+	q, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil || len(q["cursor"]) > 1 {
+		a.backupError(w, errBackupInvalid)
+		return
+	}
+	filter, err := parseBackupArchiveFilter(q)
+	if err != nil {
+		a.backupError(w, err)
+		return
+	}
+	// 无筛选沿用旧游标和单页读取。筛选后分页位置只对同一组查询条件有效。
+	filtered := filter != (backupArchiveFilter{})
+	cursorKey := job.ID
+	if filtered {
+		key := filter.From.UTC().Format(time.RFC3339Nano) + "/" + filter.To.UTC().Format(time.RFC3339Nano) + "/" + filter.SHA256
+		if filter.MinBytes != nil || filter.MaxBytes != nil {
+			key += "/" + jsonEncode([]any{filter.MinBytes, filter.MaxBytes})
+		}
+		digest := sha256.Sum256([]byte(key))
+		cursorKey += "." + hex.EncodeToString(digest[:])
+	}
 	page := 0
-	if cursor := r.URL.Query().Get("cursor"); cursor != "" {
+	if cursor := q.Get("cursor"); cursor != "" {
 		if len(cursor) > 256 {
 			a.backupError(w, errBackupInvalid)
 			return
 		}
 		decoded, decodeErr := base64.RawURLEncoding.Strict().DecodeString(cursor)
 		parts := strings.Split(string(decoded), ":")
-		if decodeErr != nil || len(parts) != 2 || parts[0] != job.ID {
+		if decodeErr != nil || len(parts) != 2 || parts[0] != cursorKey {
 			a.backupError(w, errBackupInvalid)
 			return
 		}
@@ -435,8 +523,38 @@ func (a *App) handleBackupDiscoveryResults(w http.ResponseWriter, r *http.Reques
 		}
 	}
 	items := []backupDiscoveryItem{}
-	next := ""
-	if job.Discovery.Count > 0 {
+	total := job.Discovery.Count
+	if filtered {
+		// 库存最多四页。先验证所有分页再返回结果，避免损坏的分页被当成零命中。
+		total = 0
+		seen := map[string]bool{}
+		pages, err := a.readBackupDiscoveryPages(r.Context(), job)
+		if err != nil {
+			a.backupError(w, err)
+			return
+		}
+		for _, result := range pages {
+			for _, entry := range result.value.Entries {
+				item := discoveryEntryView(entry)
+				if seen[item.ID] {
+					a.backupError(w, errBackupRestoreSource)
+					return
+				}
+				seen[item.ID] = true
+				if !filter.includes(item.CompletedAt, item.SHA256, item.Bytes) {
+					continue
+				}
+				if total/backupDiscoveryPageSize == page {
+					items = append(items, item)
+				}
+				total++
+			}
+		}
+		if page > 0 && page*backupDiscoveryPageSize >= total {
+			a.backupError(w, errBackupInvalid)
+			return
+		}
+	} else if total > 0 {
 		result, err := a.readBackupDiscoveryPage(r.Context(), job, page)
 		if err != nil {
 			a.backupError(w, err)
@@ -445,9 +563,10 @@ func (a *App) handleBackupDiscoveryResults(w http.ResponseWriter, r *http.Reques
 		for _, entry := range result.value.Entries {
 			items = append(items, discoveryEntryView(entry))
 		}
-		if page+1 < job.Discovery.Pages {
-			next = base64.RawURLEncoding.EncodeToString([]byte(job.ID + ":" + strconv.Itoa(page+1)))
-		}
 	}
-	respondJSON(w, http.StatusOK, map[string]any{"items": items, "nextCursor": next})
+	next := ""
+	if (page+1)*backupDiscoveryPageSize < total {
+		next = base64.RawURLEncoding.EncodeToString([]byte(cursorKey + ":" + strconv.Itoa(page+1)))
+	}
+	respondJSON(w, http.StatusOK, map[string]any{"items": items, "nextCursor": next, "total": total})
 }

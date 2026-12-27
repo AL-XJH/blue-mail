@@ -5,7 +5,7 @@ import {
   type BackupDiscoveryEntry,
   type BackupUploadJob,
 } from "@/lib/api"
-import { backupRecipientMode } from "@/lib/backup-targets"
+import { backupRecipientMode, newBackupRequestId } from "@/lib/backup-targets"
 import { uiText, useLanguage } from "@/lib/language"
 import { ApiError, errorMessage } from "@/lib/ui-errors"
 import { formatBytes, formatDateTime } from "@/lib/utils"
@@ -18,7 +18,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog"
-import { Input } from "@/components/ui/input"
+import { OneTimeCodeInput } from "@/components/ui/one-time-code-input"
 import { Label } from "@/components/ui/label"
 import { PasswordInput } from "@/components/ui/password-input"
 import {
@@ -28,12 +28,6 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select"
-
-function createRequestId() {
-  return Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) =>
-    b.toString(16).padStart(2, "0")
-  ).join("")
-}
 
 export function BackupRestoreDialog({
   source,
@@ -90,8 +84,20 @@ export function BackupRestoreDialog({
         : unknownLimit
           ? uiText("无法确认本实例恢复大小上限，请刷新后重试")
           : ""
+  const restorable =
+    source.kind !== "restore" &&
+    (source.kind !== "discover" || (!!discoveryEntry && !!source.discovery?.ready)) &&
+    (source.status === "succeeded" || source.status === "partial") &&
+    choices.length > 0
+  const selection = JSON.stringify([
+    source.id,
+    discoveryEntry?.id,
+    effectiveSha256,
+    effectiveBytes,
+    revision,
+  ])
   const [editor, setEditor] = React.useState<{
-    revision: string
+    selection: string
     destinationId: string
     requestId: string
     step: number
@@ -104,10 +110,24 @@ export function BackupRestoreDialog({
   const busy = React.useRef(false)
   const id = React.useId()
 
+  // 地点刷新、保留策略清理副本或归档改变后，不能沿用旧确认和已填的凭据。
+  const stale =
+    !!editor &&
+    (!restorable ||
+      !!blockedMessage ||
+      editor.selection !== selection ||
+      !choices.some((choice) => choice.destination_id === editor.destinationId))
+  React.useEffect(() => {
+    if (!stale || pending) return
+    setEditor(null)
+    setConfirmed(false)
+    setError("")
+    setCanRestartRequest(false)
+  }, [stale, pending])
+
   async function submit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (!editor || !editor.encryptionMode || busy.current || !confirmed || blockedMessage !== "")
-      return
+    if (!editor?.encryptionMode || busy.current || !confirmed || stale) return
     const form = event.currentTarget
     const fields = new FormData(form)
     const payload = {
@@ -115,7 +135,7 @@ export function BackupRestoreDialog({
       ...(discoveryEntry && { discoveryEntryId: discoveryEntry.id }),
       destinationId: editor.destinationId,
       expectedSHA256: effectiveSha256,
-      destinationsRevision: editor.revision,
+      destinationsRevision: revision,
       requestId: editor.requestId,
       encryptionMode: editor.encryptionMode,
       identity: editor.encryptionMode === "key" ? String(fields.get("identity") || "").trim() : "",
@@ -161,13 +181,7 @@ export function BackupRestoreDialog({
     }
   }
 
-  if (
-    source.kind === "restore" ||
-    (source.kind === "discover" && (!discoveryEntry || !source.discovery?.ready)) ||
-    (source.status !== "succeeded" && source.status !== "partial") ||
-    !choices.length
-  )
-    return null
+  if (!restorable) return null
 
   return (
     <div className="space-y-3">
@@ -177,9 +191,9 @@ export function BackupRestoreDialog({
         onClick={() => {
           const encryptionMode = backupRecipientMode(source.recipient)
           setEditor({
-            revision,
+            selection,
             destinationId: choices[0].destination_id,
-            requestId: createRequestId(),
+            requestId: newBackupRequestId(),
             step: 1,
             encryptionMode: encryptionMode === "unknown" ? undefined : encryptionMode,
           })
@@ -196,7 +210,7 @@ export function BackupRestoreDialog({
         </div>
       )}
       <Dialog
-        open={!!editor}
+        open={!!editor && (!stale || pending)}
         onOpenChange={(open) => {
           if (!open && !pending) {
             setEditor(null)
@@ -223,7 +237,8 @@ export function BackupRestoreDialog({
                 <Select
                   value={editor.destinationId}
                   onValueChange={(destinationId) => {
-                    const requestId = createRequestId()
+                    const requestId = newBackupRequestId()
+                    setConfirmed(false)
                     setEditor((current) => current && { ...current, destinationId, requestId })
                     setCanRestartRequest(false)
                   }}
@@ -288,7 +303,7 @@ export function BackupRestoreDialog({
                   value={editor?.encryptionMode}
                   disabled={pending}
                   onValueChange={(value) => {
-                    const requestId = createRequestId()
+                    const requestId = newBackupRequestId()
                     setEditor(
                       (current) =>
                         current && {
@@ -350,12 +365,9 @@ export function BackupRestoreDialog({
               </div>
               <div className="space-y-2">
                 <Label htmlFor={`${id}-totp`}>{uiText("两步验证码（已启用时必填）")}</Label>
-                <Input
+                <OneTimeCodeInput
                   id={`${id}-totp`}
                   name="twoFactorCode"
-                  inputMode="numeric"
-                  pattern="[0-9]{6}"
-                  maxLength={6}
                   autoComplete="off"
                   disabled={pending}
                 />
@@ -394,7 +406,7 @@ export function BackupRestoreDialog({
                       className="mt-2"
                       onClick={() => {
                         setEditor(
-                          (current) => current && { ...current, requestId: createRequestId() }
+                          (current) => current && { ...current, requestId: newBackupRequestId() }
                         )
                         setCanRestartRequest(false)
                         setError("")
@@ -412,6 +424,7 @@ export function BackupRestoreDialog({
                   variant="outline"
                   disabled={pending}
                   onClick={() => {
+                    setConfirmed(false)
                     setEditor((current) => current && { ...current, step: 1 })
                     setCanRestartRequest(false)
                     setError("")

@@ -78,6 +78,11 @@ const ToastClose = React.forwardRef<
   <ToastPrimitives.Close
     ref={ref}
     {...props}
+    onKeyDown={(event) => {
+      // 关闭按钮的键盘激活不能冒泡到邮件通知，触发打开邮件并标为已读。
+      if (event.key === "Enter" || event.key === " ") event.stopPropagation()
+      props.onKeyDown?.(event)
+    }}
     onClick={(event) => {
       event.stopPropagation()
       props.onClick?.(event)

@@ -25,10 +25,6 @@ const (
 	loginRateLimitWindow          = 15 * time.Minute
 	loginRateLimitLockDuration    = 15 * time.Minute
 	loginRateLimitRetention       = 24 * time.Hour
-
-	// 预占名额的兜底过期时间。正常路径由调用方 defer 释放；万一某个
-	// 调用点漏了释放，名额也不会永久占住。
-	loginRateLimitReservationTTL = 2 * time.Minute
 )
 
 type loginRateLimitSubject struct {
@@ -125,27 +121,64 @@ func loginRateLimitRefWithSecret(secret, scope, value string) string {
 	return loginRateLimitRefWithKey(key, scope, value)
 }
 
-func (a *App) checkLoginRateLimit(ctx context.Context, account, clientIP string) (time.Duration, error) {
-	now := a.now().UTC()
-	var retryAfter time.Duration
-	for _, subject := range loginRateLimitSubjects(account, clientIP) {
+// Read the account/IP pair and the IP limit together. The plain account
+// counter is audit-only. UNION ALL keeps both lookups on the composite key,
+// including for empty accounts, which only have an IP limit.
+func (a *App) loginLimitRows(ctx context.Context, subjects []loginRateLimitSubject, withCounts bool) (*sql.Rows, error) {
+	columns := "blocked_until"
+	if withCounts {
+		columns = "scope,failure_count,window_started_at,blocked_until"
+	}
+	lookup := "SELECT " + columns + " FROM login_rate_limits WHERE scope=? AND subject_hash=?"
+	query := ""
+	args := make([]any, 0, 4)
+	for _, subject := range subjects {
 		if subject.recordOnly {
 			continue
 		}
-		var blockedUntilValue string
-		err := a.db.QueryRowContext(ctx, `SELECT blocked_until FROM login_rate_limits WHERE scope=? AND subject_hash=?`, subject.scope, subject.hash).Scan(&blockedUntilValue)
-		if errors.Is(err, sql.ErrNoRows) {
-			continue
+		if query != "" {
+			query += " UNION ALL "
 		}
-		if err != nil {
+		query += lookup
+		args = append(args, subject.scope, subject.hash)
+	}
+	return a.db.QueryContext(ctx, query, args...)
+}
+
+func (a *App) checkLoginRateLimit(ctx context.Context, account, clientIP string) (time.Duration, error) {
+	now := a.now().UTC()
+	rows, err := a.loginLimitRows(ctx, loginRateLimitSubjects(account, clientIP), false)
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+	var retryAfter time.Duration
+	for rows.Next() {
+		var raw string
+		if err := rows.Scan(&raw); err != nil {
 			return 0, err
 		}
-		blockedUntil := parseTime(blockedUntilValue)
-		if remaining := blockedUntil.Sub(now); remaining > retryAfter {
-			retryAfter = remaining
-		}
+		// Compare instants, including legacy fractional seconds and offsets.
+		retryAfter = max(retryAfter, parseTime(raw).Sub(now))
 	}
-	return retryAfter, nil
+	return retryAfter, rows.Err()
+}
+
+const pruneLoginRateLimitsSQL = `DELETE FROM login_rate_limits WHERE julianday(updated_at)<julianday(?)`
+
+func pruneLoginRateLimits(ctx context.Context, tx *sql.Tx, driver string, cutoff time.Time) error {
+	if driver == databaseDriverMySQL || driver == databaseDriverPostgres {
+		// External schemas index the UTC text column. Keep the entire boundary
+		// second to avoid ordering optional fractions against 'Z'. Give legacy
+		// timestamps with a numeric offset a full day of additional margin.
+		const second = "2006-01-02T15:04:05"
+		cutoff = cutoff.UTC()
+		_, err := tx.ExecContext(ctx, "DELETE FROM login_rate_limits WHERE updated_at<? AND (updated_at LIKE '%Z' OR updated_at<?)", cutoff.Format(second), cutoff.Add(-24*time.Hour).Format(second))
+		return err
+	}
+	// SQLite has an expression index that also handles historical offsets.
+	_, err := tx.ExecContext(ctx, pruneLoginRateLimitsSQL, cutoff.UTC().Format(time.RFC3339Nano))
+	return err
 }
 
 func (a *App) recordLoginFailure(ctx context.Context, account, clientIP string) (time.Duration, error) {
@@ -162,9 +195,7 @@ func (a *App) recordLoginFailure(ctx context.Context, account, clientIP string) 
 			return 0, err
 		}
 	}
-	// updated_at 是小数位可变的 RFC3339Nano，直接按文本比较会把同一秒内的
-	// 时间排错。julianday 先把两侧都转成可比较的时间值，与上面窗口判断一致。
-	if _, err := tx.ExecContext(ctx, `DELETE FROM login_rate_limits WHERE julianday(updated_at)<julianday(?)`, now.Add(-loginRateLimitRetention).Format(time.RFC3339Nano)); err != nil {
+	if err := pruneLoginRateLimits(ctx, tx, a.config().DBDriver, now.Add(-loginRateLimitRetention)); err != nil {
 		return 0, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -175,15 +206,34 @@ func (a *App) recordLoginFailure(ctx context.Context, account, clientIP string) 
 
 func (a *App) upsertLoginFailure(ctx context.Context, tx *sql.Tx, subject loginRateLimitSubject, now time.Time) error {
 	nowValue := now.Format(time.RFC3339Nano)
-	var count int
-	var windowRaw, blockedRaw string
-	err := tx.QueryRowContext(ctx, `SELECT failure_count,window_started_at,blocked_until FROM login_rate_limits WHERE scope=? AND subject_hash=?`, subject.scope, subject.hash).
-		Scan(&count, &windowRaw, &blockedRaw)
-	if errors.Is(err, sql.ErrNoRows) {
-		_, err = tx.ExecContext(ctx, `INSERT INTO login_rate_limits(scope,subject_hash,failure_count,window_started_at,blocked_until,updated_at) VALUES(?,?,1,?,'',?)`,
-			subject.scope, subject.hash, nowValue, nowValue)
+	// Establish the unique row before reading it. A read-then-insert lets
+	// concurrent first failures race, while a read-then-update loses increments
+	// when several requests observe the same count. The insert arbitrates row
+	// creation and the locked read below serializes every increment.
+	blocked := ""
+	if subject.limit <= 1 {
+		blocked = now.Add(loginRateLimitLockDuration).Format(time.RFC3339Nano)
+	}
+	insert := `INSERT INTO login_rate_limits(scope,subject_hash,failure_count,window_started_at,blocked_until,updated_at) VALUES(?,?,1,?,?,?)`
+	result, err := tx.ExecContext(ctx, insertIgnoreSQL(a.config().DBDriver, insert, `(scope,subject_hash)`), subject.scope, subject.hash, nowValue, blocked, nowValue)
+	if err != nil {
 		return err
 	}
+	created, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if created > 0 {
+		return nil
+	}
+	query := `SELECT failure_count,window_started_at,blocked_until FROM login_rate_limits WHERE scope=? AND subject_hash=?`
+	if a.config().DBDriver == databaseDriverMySQL || a.config().DBDriver == databaseDriverPostgres {
+		query += ` FOR UPDATE`
+	}
+	var count int
+	var windowRaw, blockedRaw string
+	err = tx.QueryRowContext(ctx, query, subject.scope, subject.hash).
+		Scan(&count, &windowRaw, &blockedRaw)
 	if err != nil {
 		return err
 	}
@@ -247,13 +297,31 @@ func (a *App) auditPasswordStageSuccess(account, clientIP string, twoFactorRequi
 	a.auditLoginAttempt("password", outcome, account, clientIP)
 }
 
-func respondLoginRateLimited(w http.ResponseWriter, retryAfter time.Duration) {
+func setAuthRetryAfter(w http.ResponseWriter, retryAfter time.Duration) {
 	seconds := int(math.Ceil(retryAfter.Seconds()))
 	if seconds < 1 {
 		seconds = 1
 	}
 	w.Header().Set("Retry-After", strconv.Itoa(seconds))
+	w.Header().Set("Cache-Control", "no-store")
+}
+
+func respondLoginRateLimited(w http.ResponseWriter, retryAfter time.Duration) {
+	setAuthRetryAfter(w, retryAfter)
 	respondError(w, http.StatusTooManyRequests, "登录尝试过于频繁，请稍后重试")
+}
+
+func (a *App) respondReauthRateLimited(w http.ResponseWriter, r *http.Request, email string) {
+	// Use the longest active account/IP lock. In-flight reservations alone
+	// have no fixed deadline, so suggest a short retry in that case.
+	ctx, cancel := context.WithTimeout(r.Context(), 250*time.Millisecond)
+	defer cancel()
+	retry, err := a.checkLoginRateLimit(ctx, reauthAccountKey(email), r.RemoteAddr)
+	if err != nil {
+		retry = time.Second
+	}
+	setAuthRetryAfter(w, retry)
+	respondError(w, http.StatusTooManyRequests, "尝试次数过多，请稍后再试")
 }
 
 func (a *App) auditLoginAttempt(stage, outcome, account, clientIP string) {
@@ -284,35 +352,39 @@ func reauthAccountKey(email string) string {
 	return "reauth:" + normalizeEmail(email)
 }
 
+// 先预占，再读取已提交的失败次数。否则正在校验的请求可能在两步之间
+// 写入失败并释放名额，导致这次判断既看不到在途请求，也看不到它的失败。
+// 按预占次序计入排在自己前面的请求，数据库 I/O 期间不持有进程锁。
 func (a *App) beginReauth(ctx context.Context, email, clientIP string) error {
-	email = reauthAccountKey(email)
-	retryAfter, err := a.checkLoginRateLimit(ctx, email, clientIP)
-	if err != nil {
+	subjects := loginRateLimitSubjects(reauthAccountKey(email), clientIP)
+	ahead := make([]int, len(subjects))
+	if err := a.lockReauthInFlight(ctx); err != nil {
 		return err
 	}
-	if retryAfter > 0 {
-		return errReauthRateLimited
-	}
-	// 只读计数、等验证失败后再写库是 check-then-act：并发请求会在任何
-	// 失败落库前全部通过检查，5 次阈值被并行爆破绕过。这里先预占名额，
-	// 把「已失败次数 + 正在验证的请求」一起计入阈值。
-	return a.reserveReauthAttempt(ctx, email, clientIP)
-}
-
-// reauthInFlight 记录正在验证中的再认证请求数，按限速 subject 统计。
-// 计数只在进程内有效；本服务是单进程 SQLite 部署，足以堵住并发绕过。
-type reauthInFlight struct {
-	count      int
-	lastActive time.Time
-}
-
-// 计数挂在 App 上而不是包级：它镜像的是这个库里的失败计数，跨 App（测试里
-// 每个用例一个新库）共用会让别人的在途请求把自己算成超限。
-func (a *App) reauthInFlightSubjects() map[string]*reauthInFlight {
 	if a.reauthInFlight == nil {
-		a.reauthInFlight = make(map[string]*reauthInFlight)
+		a.reauthInFlight = make(map[string]int)
 	}
-	return a.reauthInFlight
+	for i, subject := range subjects {
+		if subject.recordOnly {
+			continue
+		}
+		ahead[i] = a.reauthInFlight[reauthInFlightKey(subject)]
+		if ahead[i] >= subject.limit {
+			a.reauthInFlightMu.Unlock()
+			return errReauthRateLimited
+		}
+	}
+	for _, subject := range subjects {
+		if !subject.recordOnly {
+			a.reauthInFlight[reauthInFlightKey(subject)]++
+		}
+	}
+	a.reauthInFlightMu.Unlock()
+	if err := a.checkReauthReservations(ctx, subjects, ahead, a.now().UTC()); err != nil {
+		a.releaseReauthAttempt(email, clientIP)
+		return err
+	}
+	return nil
 }
 
 func reauthInFlightKey(subject loginRateLimitSubject) string {
@@ -341,103 +413,63 @@ func (a *App) lockReauthInFlight(ctx context.Context) error {
 	}
 }
 
-func (a *App) reserveReauthAttempt(ctx context.Context, email, clientIP string) error {
-	now := a.now().UTC()
-	subjects := loginRateLimitSubjects(email, clientIP)
-
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	failures := make([]int, len(subjects))
-	for i, subject := range subjects {
-		count, err := a.loginRateLimitFailureCount(ctx, subject, now)
-		if err != nil {
-			return err
-		}
-		failures[i] = count
-	}
-
-	if err := a.lockReauthInFlight(ctx); err != nil {
-		return err
-	}
+// All successful callers defer this release. Expiring live reservations by
+// age would let a late release decrement a newer request's count.
+func (a *App) releaseReauthAttempt(email, clientIP string) {
+	subjects := loginRateLimitSubjects(reauthAccountKey(email), clientIP)
+	a.reauthInFlightMu.Lock()
 	defer a.reauthInFlightMu.Unlock()
-	shared := a.reauthInFlightSubjects()
-
-	for key, entry := range shared {
-		if now.Sub(entry.lastActive) >= loginRateLimitReservationTTL {
-			delete(shared, key)
-		}
-	}
-
-	for i, subject := range subjects {
+	for _, subject := range subjects {
 		if subject.recordOnly {
 			continue
 		}
-		inFlight := 0
-		if entry := shared[reauthInFlightKey(subject)]; entry != nil {
-			inFlight = entry.count
+		key := reauthInFlightKey(subject)
+		if a.reauthInFlight[key] <= 1 {
+			delete(a.reauthInFlight, key)
+		} else {
+			a.reauthInFlight[key]--
 		}
-		if failures[i]+inFlight >= subject.limit {
+	}
+}
+
+// Missing rows have zero failures and were already checked against the
+// in-flight limit. A lock can outlive its counting window.
+func (a *App) checkReauthReservations(ctx context.Context, subjects []loginRateLimitSubject, ahead []int, now time.Time) error {
+	rows, err := a.loginLimitRows(ctx, subjects, true)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var count int
+		var scope, windowRaw, blockedRaw string
+		if err := rows.Scan(&scope, &count, &windowRaw, &blockedRaw); err != nil {
+			return err
+		}
+		if parseTime(blockedRaw).After(now) {
 			return errReauthRateLimited
 		}
-	}
-
-	for _, subject := range subjects {
-		key := reauthInFlightKey(subject)
-		entry := shared[key]
-		if entry == nil {
-			entry = &reauthInFlight{}
-			shared[key] = entry
-		}
-		entry.count++
-		entry.lastActive = now
-	}
-	return nil
-}
-
-// releaseReauthAttempt 释放 beginReauth 预占的名额，必须与 beginReauth
-// 成功返回一一对应（调用方用 defer）。
-func (a *App) releaseReauthAttempt(email, clientIP string) {
-	email = reauthAccountKey(email)
-	a.reauthInFlightMu.Lock()
-	defer a.reauthInFlightMu.Unlock()
-	subjects := a.reauthInFlightSubjects()
-
-	for _, subject := range loginRateLimitSubjects(email, clientIP) {
-		key := reauthInFlightKey(subject)
-		entry := subjects[key]
-		if entry == nil {
+		start := parseTime(windowRaw)
+		if start.IsZero() || now.Sub(start) >= loginRateLimitWindow {
 			continue
 		}
-		entry.count--
-		if entry.count <= 0 {
-			delete(subjects, key)
+		// There is exactly one enforced subject per scope. Neither SQL row
+		// order nor the presence of the other subject is guaranteed.
+		for i, subject := range subjects {
+			if !subject.recordOnly && scope == subject.scope && count >= subject.limit-ahead[i] {
+				return errReauthRateLimited
+			}
 		}
 	}
-}
-
-// loginRateLimitFailureCount 读取当前窗口内的失败次数；窗口已过期按 0 计，
-// 与 upsertLoginFailure 的重置逻辑保持一致。
-func (a *App) loginRateLimitFailureCount(ctx context.Context, subject loginRateLimitSubject, now time.Time) (int, error) {
-	var count int
-	var windowRaw string
-	err := a.db.QueryRowContext(ctx, `SELECT failure_count,window_started_at FROM login_rate_limits WHERE scope=? AND subject_hash=?`, subject.scope, subject.hash).
-		Scan(&count, &windowRaw)
-	if errors.Is(err, sql.ErrNoRows) {
-		return 0, nil
-	}
-	if err != nil {
-		return 0, err
-	}
-	windowStart := parseTime(windowRaw)
-	if windowStart.IsZero() || now.Sub(windowStart) >= loginRateLimitWindow {
-		return 0, nil
-	}
-	return count, nil
+	return rows.Err()
 }
 
 func (a *App) recordReauthFailure(ctx context.Context, email, clientIP string) error {
-	retryAfter, err := a.recordLoginFailure(ctx, reauthAccountKey(email), clientIP)
+	// Credential rejection is already known. Finish its accounting even if
+	// the caller disconnects, with a bounded wait for a database connection.
+	stateCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	retryAfter, err := a.recordLoginFailure(stateCtx, reauthAccountKey(email), clientIP)
 	if err != nil {
 		// 调用方只把 errReauthRateLimited 当回事，其余错误一律走普通 401；
 		// 不在这里留日志，写库失败（限流失效）就完全看不见。

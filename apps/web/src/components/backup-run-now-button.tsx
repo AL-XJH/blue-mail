@@ -1,5 +1,5 @@
 import * as React from "react"
-import { useQuery, useQueryClient } from "@tanstack/react-query"
+import { useQuery } from "@tanstack/react-query"
 import { Play } from "lucide-react"
 import { api, type BackupDestination, type BackupUploadJob } from "@/lib/api"
 import {
@@ -26,7 +26,6 @@ export function BackupRunNowButton({
   onCreated: (job: BackupUploadJob) => void
 }) {
   useLanguage()
-  const client = useQueryClient()
   const capabilities = useQuery({
     queryKey: ["admin", "backup-capabilities", userId],
     queryFn: api.backupCapabilities,
@@ -73,8 +72,7 @@ export function BackupRunNowButton({
         requestId: attempt.current.requestId,
       })
       attempt.current = undefined
-      client.setQueryData(["admin", "backup-job", userId, job.id], job)
-      await client.invalidateQueries({ queryKey: ["admin", "backup-jobs", userId] })
+      // 与云端发现共用任务面板的详情缓存和列表刷新，避免先拉一遍再打开详情。
       onCreated(job)
     } catch (cause) {
       // Retain the same nonce after an ambiguous response so another click can

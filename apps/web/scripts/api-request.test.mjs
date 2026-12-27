@@ -1,0 +1,995 @@
+import assert from "node:assert/strict"
+import { registerHooks } from "node:module"
+import { test } from "node:test"
+import { MutationObserver, onlineManager, QueryClient, QueryObserver } from "@tanstack/react-query"
+import ts from "typescript"
+import { createElement } from "react"
+import { renderToStaticMarkup } from "react-dom/server"
+
+// Resolve the extensionless imports that Vite ordinarily handles.
+const hook = registerHooks({
+  load(url, context, nextLoad) {
+    const loaded = nextLoad(url, context)
+    if (!url.endsWith(".ts")) return loaded
+    const source = ts.transpileModule(Buffer.from(loaded.source).toString(), {
+      compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
+    }).outputText
+    return { ...loaded, format: "module", source }
+  },
+  resolve(specifier, context, nextResolve) {
+    if (specifier.startsWith("@/")) {
+      return nextResolve(
+        new URL("../src/" + specifier.slice(2) + ".ts", import.meta.url).href,
+        context
+      )
+    }
+    if (
+      context.parentURL?.endsWith(".ts") &&
+      specifier.startsWith("./") &&
+      !specifier.endsWith(".ts")
+    ) {
+      return nextResolve(specifier + ".ts", context)
+    }
+    return nextResolve(specifier, context)
+  },
+})
+const { toast, useToasts } = await import("../src/hooks/use-toast.ts")
+const { fetchMe, patchMe } = await import("../src/hooks/use-me.ts")
+const { api } = await import("../src/lib/api.ts")
+const { domainWriteOptions } = await import("../src/lib/admin-domain-write.ts")
+const { ruleWriteOptions } = await import("../src/lib/rule-write.ts")
+const { createMiniAppSession, readTelegramInitData } = await import("../src/lib/miniapp-session.ts")
+const { authSessionGeneration, clearAccountCache, credentialMutationOptions, startAuthSession, expireAuthSession } =
+  await import("../src/lib/auth-session.ts")
+const { TimeoutError } = await import("../src/lib/ui-errors.ts")
+hook.deregister()
+
+function mockRequest(t, handler) {
+  let expire
+  const originalWindow = globalThis.window
+  globalThis.window = {
+    setTimeout(callback) {
+      expire = callback
+      return 1
+    },
+    clearTimeout() {},
+  }
+  t.after(() => {
+    if (originalWindow === undefined) delete globalThis.window
+    else globalThis.window = originalWindow
+  })
+  const fetch = t.mock.method(globalThis, "fetch", handler)
+  return { fetch, expire: () => expire() }
+}
+
+test("a cancelled identity request never starts a fetch", async (t) => {
+  const { fetch } = mockRequest(t, () => assert.fail("fetch should not be called"))
+  await assert.rejects(api.me(AbortSignal.abort()), { name: "AbortError" })
+  assert.equal(fetch.mock.callCount(), 0)
+})
+
+test("a cancelled identity request cannot expire the session", async (t) => {
+  const cancelled = new AbortController()
+  const previousGeneration = authSessionGeneration()
+  mockRequest(t, (path, { signal }) => {
+    assert.equal(path, "/api/me")
+    return new Promise((resolve) => {
+      signal.addEventListener("abort", () => resolve(new Response(null, { status: 401 })), {
+        once: true,
+      })
+    })
+  })
+  const result = api.me(cancelled.signal)
+  cancelled.abort()
+  await assert.rejects(result, { name: "AbortError" })
+  assert.equal(authSessionGeneration(), previousGeneration)
+})
+
+test("a deadline while reading an HTTP error body is reported as a timeout", async (t) => {
+  let reading
+  const readingBody = new Promise((resolve) => {
+    reading = resolve
+  })
+  const request = mockRequest(
+    t,
+    async (_path, { signal }) =>
+      new Response(
+        new ReadableStream({
+          start(stream) {
+            signal.addEventListener("abort", () => stream.error(signal.reason), { once: true })
+          },
+          pull() {
+            reading()
+          },
+        }),
+        { status: 503 }
+      )
+  )
+  const result = api.me()
+  const rejected = assert.rejects(result, TimeoutError)
+  await readingBody
+  request.expire()
+  await rejected
+})
+
+test("a later deadline cannot reclassify an already cancelled request", async (t) => {
+  let fail
+  const request = mockRequest(
+    t,
+    () =>
+      new Promise((_resolve, reject) => {
+        fail = reject
+      })
+  )
+  const cancelled = new AbortController()
+  const result = api.me(cancelled.signal)
+  const rejected = assert.rejects(result, { name: "AbortError" })
+  cancelled.abort()
+  request.expire()
+  fail(new DOMException("aborted", "AbortError"))
+  await rejected
+})
+
+test("only a bounded delay in seconds on a 429 response can pause login", async (t) => {
+  let status = 429
+  let header
+  mockRequest(
+    t,
+    () => new Response("", { status, headers: header ? { "Retry-After": header } : {} })
+  )
+  for (const [httpStatus, value, expected] of [
+    [429, "900", 900],
+    [429, "1", 1],
+    [429, undefined, undefined],
+    [429, "0", undefined],
+    [429, "-1", undefined],
+    [429, "1.5", undefined],
+    [429, "1e2", undefined],
+    [429, "999999999999", undefined],
+    [401, "900", undefined],
+  ]) {
+    status = httpStatus
+    header = value
+    await assert.rejects(api.login({ email: "test@example.test", password: "example" }), {
+      name: "ApiError",
+      status,
+      retryAfterSeconds: expected,
+    })
+  }
+})
+
+test("an invalid Telegram exchange does not expire an existing cookie session", async (t) => {
+  const generation = authSessionGeneration()
+  mockRequest(t, () => new Response(null, { status: 401 }))
+  await assert.rejects(api.miniAppSession("invalid"), { status: 401 })
+  assert.equal(authSessionGeneration(), generation)
+})
+
+test("Mini App boots share one exchange but cannot revive it after a mailbox 401", async (t) => {
+  const client = new QueryClient()
+  const authenticate = createMiniAppSession()
+  const generation = authSessionGeneration()
+  const { fetch } = mockRequest(t, () => Response.json({ ok: true, user: { id: "a" } }))
+  const boot = (cancelled = false) => authenticate(client, "init", () => cancelled)
+  assert.deepEqual(await Promise.all([boot(true), boot(), boot()]), [
+    undefined,
+    generation + 1,
+    generation + 1,
+  ])
+  assert.equal(await boot(), generation + 1)
+  expireAuthSession(generation + 1, () => {})
+  await assert.rejects(boot(), /登录会话已失效/)
+  assert.equal(authSessionGeneration(), generation + 2)
+  assert.equal(fetch.mock.callCount(), 1)
+})
+
+test("Mini App retries malformed exchanges and rejects a late success across login", async (t) => {
+  const client = new QueryClient()
+  const authenticate = createMiniAppSession()
+  let valid = false
+  const { fetch } = mockRequest(t, () =>
+    Response.json(valid ? { ok: true, user: { id: "a" } } : {})
+  )
+  await assert.rejects(
+    authenticate(client, "init", () => false),
+    /Telegram 登录失败/
+  )
+  valid = true
+  const late = authenticate(client, "init", () => false)
+  startAuthSession(client)
+  const generation = authSessionGeneration()
+  await assert.rejects(late, { status: 401 })
+  assert.equal(authSessionGeneration(), generation)
+  assert.equal(fetch.mock.callCount(), 2)
+})
+
+test("old share conflicts and invite misses cannot reconcile a new account's cache", async (t) => {
+  const client = new QueryClient()
+  const pending = []
+  mockRequest(t, () => new Promise((resolve) => pending.push(resolve)))
+  const leave = api.leaveMailboxShare("share")
+  const remove = api.deleteRegistrationInvite("invite")
+  const settings = api.publicSettings()
+  startAuthSession(client)
+  pending[0](new Response(null, { status: 409 }))
+  pending[1](new Response(null, { status: 404 }))
+  pending[2](Response.json({ siteTitle: "Public" }))
+  await Promise.all([
+    assert.rejects(leave, { status: 401 }),
+    assert.rejects(remove, { status: 401 }),
+    settings.then((value) => assert.equal(value.siteTitle, "Public")),
+  ])
+  const current = api.leaveMailboxShare("share")
+  pending[3](new Response(null, { status: 409 }))
+  await assert.rejects(current, { status: 409 })
+})
+
+test("logout requires explicit server confirmation before clearing the session", async (t) => {
+  const generation = authSessionGeneration()
+  let response
+  mockRequest(t, (path, init) => {
+    assert.equal(path, "/api/auth/logout")
+    assert.equal(init.method, "POST")
+    return response
+  })
+  for (response of [
+    new Response(null, { status: 204 }),
+    Response.json(null),
+    Response.json({}),
+    Response.json({ ok: false }),
+    Response.json({ ok: "true" }),
+  ]) {
+    await assert.rejects(api.logout(), { name: "ApiError", status: 0 })
+  }
+  response = Response.json({ ok: true })
+  assert.deepEqual(await api.logout(), { ok: true })
+  assert.equal(authSessionGeneration(), generation)
+})
+
+test("compose writes cannot discard edits on missing or malformed receipts", async (t) => {
+  const payload = { clientToken: "same-attempt", subject: "draft", to: ["a@example.test"] }
+  let response
+  mockRequest(t, (_path, init) => {
+    assert.equal(JSON.parse(init.body).clientToken, payload.clientToken)
+    return response
+  })
+  for (const write of [api.send, api.scheduleSend, api.saveDraft]) {
+    for (response of [
+      new Response(null, { status: 204 }),
+      Response.json({ ok: true }),
+      Response.json({ id: " " }),
+      Response.json({ id: 123 }),
+    ]) {
+      await assert.rejects(write(payload), { name: "ApiError", status: 0 })
+    }
+    const item = { id: "message", sendAt: "2026-01-01T10:00:00Z" }
+    for (const status of [200, 201]) {
+      response = Response.json(item, { status })
+      assert.deepEqual(await write(payload), item)
+    }
+  }
+  response = Response.json({ id: "different" })
+  await assert.rejects(api.saveDraft(payload, "original"), { status: 0 })
+  response = Response.json({ id: "schedule", sendAt: "invalid" })
+  await assert.rejects(api.scheduleSend(payload), { status: 0 })
+})
+
+test("identity verification drops privileged reads and pending responses on a same-user downgrade", async (t) => {
+  const client = new QueryClient()
+  let user = { id: "a", role: "admin", permissions: [] }
+  let resolveRead
+  mockRequest(t, (path) => {
+    if (path === "/api/me") return Response.json({ user })
+    return new Promise((resolve) => {
+      resolveRead = resolve
+    })
+  })
+  const verify = () => client.fetchQuery({ queryKey: ["me"], queryFn: fetchMe, staleTime: 0 })
+  await verify()
+  client.setQueryData(["public-settings"], { siteTitle: "Public" })
+  const key = ["admin", "settings"]
+  for (const reduced of [
+    { ...user, role: "user", permissions: ["admin.overview.view", "admin.settings.view"] },
+    { ...user, role: "user", permissions: ["admin.overview.view"] },
+  ]) {
+    const generation = authSessionGeneration()
+    const pending = api.systemSettings()
+    client.setQueryData(key, { smtpHost: "internal" })
+    user = reduced
+    await verify()
+    resolveRead(Response.json({ smtpHost: "old" }))
+    await assert.rejects(pending, { status: 401 })
+    assert.equal(authSessionGeneration(), generation + 1)
+    assert.equal(client.getQueryData(key), undefined)
+    assert.deepEqual(client.getQueryData(["me"]), { user })
+    assert.deepEqual(client.getQueryData(["public-settings"]), { siteTitle: "Public" })
+  }
+})
+
+test("grants, reordered permissions and profile edits preserve current queries", async (t) => {
+  const client = new QueryClient()
+  const generation = authSessionGeneration()
+  const permissions = ["mail.access", "mail.messages.read"]
+  const user = { id: "a", role: "user", permissions }
+  client.setQueryData(["me"], { user })
+  client.setQueryData(["messages"], ["kept"])
+  mockRequest(t, () =>
+    Response.json({
+      user: {
+        ...user,
+        displayName: "A",
+        permissions: [...permissions].reverse().concat("mail.messages.send"),
+      },
+    })
+  )
+  await client.fetchQuery({ queryKey: ["me"], queryFn: fetchMe })
+  assert.equal(authSessionGeneration(), generation)
+  assert.deepEqual(client.getQueryData(["messages"]), ["kept"])
+})
+
+test("an invalid mailbox directory cannot complete cookie-based Mini App boot", async (t) => {
+  let items
+  mockRequest(t, () => Response.json({ items }))
+  const item = { id: "box", address: "box@example.test" }
+  for (items of [null, undefined, {}, [null], [{ id: "box" }], [{ ...item, access: "unknown" }]]) {
+    await assert.rejects(api.myMailboxes(), { name: "ApiError", status: 0 })
+  }
+  for (items of [[], [item], [{ ...item, access: "read" }]]) {
+    assert.deepEqual(await api.myMailboxes(), { items })
+  }
+})
+
+test("avatar writes require confirmation before changing the identity cache", async (t) => {
+  const file = new File(["image"], "avatar.png")
+  const replies = [{ ok: true, avatarUrl: "https://example.org/tracker" }, {}, { ok: false }]
+  mockRequest(t, () => Response.json(replies.shift()))
+  await assert.rejects(api.updateAvatar(file), { status: 0 })
+  await assert.rejects(api.updateAvatar(file), { status: 0 })
+  await assert.rejects(api.deleteAvatar(), { status: 0 })
+})
+
+test("avatar patches preserve preferences, account boundaries and permission freshness", () => {
+  const client = new QueryClient()
+  const key = ["me"]
+  const original = { user: { id: "one", role: "user" }, preferences: { showRemoteImages: true } }
+  client.setQueryData(key, original, { updatedAt: 50 })
+  const avatarUrl = "/api/me/avatar?v=123"
+  patchMe(client, "one", { user: { avatarUrl } })
+  assert.deepEqual(client.getQueryData(key), { ...original, user: { ...original.user, avatarUrl } })
+  patchMe(client, "other", { user: { avatarUrl: undefined } })
+  assert.equal(client.getQueryData(key).user.avatarUrl, avatarUrl)
+  patchMe(client, "one", { user: { avatarUrl: undefined } })
+  assert.equal(client.getQueryData(key).user.avatarUrl, undefined)
+  assert.equal(client.getQueryState(key).dataUpdatedAt, 50)
+})
+
+test("password changes require a positive acknowledgement", async (t) => {
+  const payload = { currentPassword: "current", newPassword: "Replacement123" }
+  let response
+  mockRequest(t, (path, init) => {
+    assert.equal(path, "/api/me/password")
+    assert.deepEqual(JSON.parse(init.body), payload)
+    return response
+  })
+  for (response of [new Response(null, { status: 204 }), Response.json({ ok: false })]) {
+    await assert.rejects(api.changePassword(payload), { status: 0 })
+  }
+  response = Response.json({ ok: true })
+  assert.deepEqual(await api.changePassword(payload), { ok: true })
+})
+
+test("Linux.do rejects ambiguous identity and unlink replies but accepts an already absent link", async (t) => {
+  let response
+  mockRequest(t, (path) => {
+    assert.equal(path, "/api/me/auth/linuxdo")
+    return Response.json(response)
+  })
+  for (response of [null, {}, { linked: "false" }, { linked: true, username: {} }]) {
+    await assert.rejects(api.linuxDoIdentity(), { status: 0 })
+  }
+  for (response of [{ linked: false }, { linked: true, username: "alice" }]) {
+    assert.deepEqual(await api.linuxDoIdentity(), response)
+  }
+  const payload = { currentPassword: "example" }
+  for (response of [null, {}, { ok: false, unlinked: true }, { ok: true }]) {
+    await assert.rejects(api.unlinkLinuxDo(payload), { status: 0 })
+  }
+  for (response of [{ ok: true, unlinked: false }, { ok: true, unlinked: true }]) {
+    assert.deepEqual(await api.unlinkLinuxDo(payload), response)
+  }
+})
+
+test("token operations reject missing receipts, wrong IDs and malformed metadata", async (t) => {
+  const item = {
+    id: "one",
+    name: "Integration",
+    scopes: ["messages:read"],
+    disabled: false,
+    createdAt: "2026-01-01T00:00:00Z",
+    updatedAt: "2026-01-01T00:00:00Z",
+    expiresAt: "2027-01-01T00:00:00Z",
+    lastUsedAt: "2026-02-01T00:00:00Z",
+  }
+  const payload = { name: item.name, scopes: item.scopes, currentPassword: "example" }
+  let response
+  mockRequest(t, () => response)
+  for (const write of [
+    () => api.createApiToken(payload),
+    () => api.updateApiToken(item.id, { disabled: true }),
+    () => api.deleteApiToken(item.id),
+  ]) {
+    response = new Response(null, { status: 204 })
+    await assert.rejects(write(), { status: 0 })
+    response = Response.json({ ok: false })
+    await assert.rejects(write(), { status: 0 })
+  }
+  response = Response.json({ item, token: "  " })
+  await assert.rejects(api.createApiToken(payload), { status: 0 })
+  response = Response.json({ ...item, id: "another" })
+  await assert.rejects(api.updateApiToken(item.id, {}), { status: 0 })
+  for (const bad of [null, {}, { id: "" }, { scopes: [{}] }, { disabled: 1 }, { expiresAt: "?" }]) {
+    const malformed = bad && Object.keys(bad).length ? { ...item, ...bad } : bad
+    response = Response.json({ items: [malformed] })
+    await assert.rejects(api.apiTokens(), { status: 0 })
+    response = Response.json({ item: malformed, token: "one-time" })
+    await assert.rejects(api.createApiToken(payload), { status: 0 })
+  }
+
+  const extra = { ...item, token: "secret", tokenHash: "hash" }
+  response = Response.json({ token: "one-time", item: extra })
+  assert.deepEqual(await api.createApiToken(payload), { token: "one-time", item })
+  response = Response.json(extra)
+  assert.deepEqual(await api.updateApiToken(item.id, { disabled: false }), item)
+  response = Response.json({ token: "secret", items: [extra, { ...extra, id: "old", scopes: null }] })
+  assert.deepEqual(await api.apiTokens(), { items: [item, { ...item, id: "old", scopes: [] }] })
+  response = Response.json({ ok: true })
+  assert.deepEqual(await api.deleteApiToken(item.id), { ok: true })
+})
+
+test("a late profile write cannot clear a failed identity refresh", async (t) => {
+  const client = new QueryClient()
+  const user = { id: "a", role: "admin", permissions: [] }
+  const key = ["me"]
+  const verify = () => client.fetchQuery({ queryKey: key, queryFn: fetchMe, staleTime: 0 })
+  let offline = false
+  mockRequest(t, () => offline ? new Response(null, { status: 503 }) : Response.json({ user }))
+  await verify()
+  offline = true
+  await assert.rejects(verify(), { status: 503 })
+  patchMe(client, user.id, { user: { displayName: "late" } })
+  assert.equal(client.getQueryState(key).status, "error")
+  assert.equal(client.getQueryState(key).error.status, 503)
+  offline = false
+  await verify()
+  assert.equal(client.getQueryState(key).status, "success")
+})
+
+test("identity checks reject malformed grants and recover from broken hydrated permissions", async (t) => {
+  const client = new QueryClient()
+  const key = ["me"]
+  const valid = { id: "a", role: "user", permissions: [] }
+  let user
+  mockRequest(t, () => Response.json({ user }))
+  const verify = () => client.fetchQuery({ queryKey: key, queryFn: fetchMe, staleTime: 0 })
+  for (const patch of [
+    { id: " " }, { id: 1 }, { role: "unknown" }, { disabled: true },
+    { permissions: "admin.users.view" }, { permissions: [null] }, { permissions: {} },
+  ]) {
+    user = { ...valid, ...patch }
+    await assert.rejects(verify(), { status: 0 })
+    assert.equal(client.getQueryData(key), undefined)
+  }
+  client.setQueryData(key, { user })
+  client.setQueryData(["admin", "users"], ["old"])
+  user = valid
+  await verify()
+  assert.equal(client.getQueryData(["admin", "users"]), undefined)
+  assert.deepEqual(client.getQueryData(key), { user })
+})
+
+test("manual and QR enrollment must agree on one TOTP secret", async (t) => {
+  const secret = "ABCDEFGH234567AB".repeat(2)
+  const otpauthUrl = 'otpauth://totp/BlueMail%20Email:user@example.test?secret=' + secret + '&digits=6&period=30'
+  let reply
+  mockRequest(t, () => Response.json(reply))
+  for (reply of [
+    {}, { secret: {}, otpauthUrl }, { secret, otpauthUrl: "https://example.test/" },
+    { secret, otpauthUrl: otpauthUrl.replace(secret, "wrong") },
+    { secret, otpauthUrl: otpauthUrl + "&secret=another" },
+  ]) await assert.rejects(api.setupTwoFactor("password"), { status: 0 })
+  reply = { secret, otpauthUrl }
+  assert.deepEqual(await api.setupTwoFactor("password"), reply)
+})
+
+test("2FA changes require the requested state for the same user", async (t) => {
+  let reply
+  const { fetch } = mockRequest(t, () => Response.json(reply))
+  for (const enabled of [true, false]) {
+    const change = () => api.setTwoFactor("a", enabled, "012345", "password")
+    for (reply of [
+      {}, { user: { id: "a" } }, { user: { id: "a", twoFactorEnabled: !enabled } },
+      { user: { id: "b", twoFactorEnabled: enabled } },
+    ]) await assert.rejects(change(), { status: 0 })
+    reply = { user: { id: "a", twoFactorEnabled: enabled } }
+    assert.equal(await change(), enabled)
+    const [url, init] = fetch.mock.calls.at(-1).arguments
+    assert.equal(url, enabled ? "/api/me/2fa/enable" : "/api/me/2fa/disable")
+    assert.deepEqual(JSON.parse(init.body), { code: "012345", currentPassword: "password" })
+  }
+  assert.equal(fetch.mock.callCount(), 10)
+})
+
+test("offline credential submissions settle once and never resume after leaving the form", async (t) => {
+  const client = new QueryClient()
+  const previous = onlineManager.isOnline()
+  t.after(() => {
+    onlineManager.setOnline(previous)
+    client.clear()
+  })
+  const { fetch } = mockRequest(t, () => { throw new TypeError("offline") })
+  onlineManager.setOnline(false)
+  const observer = new MutationObserver(client, {
+    ...credentialMutationOptions,
+    mutationFn: api.login,
+  })
+  const leave = observer.subscribe(() => {})
+  const result = observer.mutate({ email: "test@example.test", password: "example" })
+  const rejected = assert.rejects(result, /网络请求失败/)
+  await new Promise(setImmediate)
+  assert.equal(observer.getCurrentResult().isPaused, false)
+  await rejected
+  assert.equal(fetch.mock.callCount(), 1)
+  observer.reset()
+  leave()
+  onlineManager.setOnline(true)
+  await client.resumePausedMutations()
+  assert.equal(fetch.mock.callCount(), 1)
+  assert.equal(observer.getCurrentResult().variables, undefined)
+})
+
+test("invite creation verifies the code, use limit and granted groups before confirmation", async (t) => {
+  const item = {
+    id: "inv_1", code: "TEAM-2026", usedCount: 0, maxUses: 2, remainingUses: 2,
+    permissionGroupIds: ["team"], permissionGroups: [{ id: "team", name: "Team" }],
+  }
+  const payload = { code: "team-2026", maxUses: 2, permissionGroupIds: ["team"] }
+  let reply
+  mockRequest(t, () => Response.json(reply))
+  for (const patch of [
+    { id: "" }, { code: "OTHER" }, { maxUses: 3, remainingUses: 3 },
+    { permissionGroupIds: [], permissionGroups: [] }, { permissionGroups: [] },
+    { usedCount: 1, remainingUses: 1 },
+  ]) {
+    reply = { ...item, ...patch }
+    await assert.rejects(api.createRegistrationInvite(payload), { status: 0 })
+  }
+  reply = item
+  assert.deepEqual(await api.createRegistrationInvite(payload), item)
+  assert.deepEqual(await api.createRegistrationInvite({ ...payload, code: undefined }), item)
+  reply = { items: [null] }
+  await assert.rejects(api.registrationInvites(0, 10), { status: 0 })
+  reply = { items: [item] }
+  assert.deepEqual(await api.registrationInvites(0, 10), reply)
+  for (reply of [null, {}, { ok: false }, { ok: "true" }])
+    await assert.rejects(api.deleteRegistrationInvite(item.id), { status: 0 })
+  reply = { ok: true }
+  assert.deepEqual(await api.deleteRegistrationInvite(item.id), reply)
+})
+
+test("Telegram settings expose only metadata and saves confirm the requested destination", async (t) => {
+  const saved = {
+    available: true, configured: true, tokenSet: true, chatId: "123456", botUsername: "robot",
+    enabled: true, lastDeliveredAt: "2026-01-01T00:00:00Z", lastError: "",
+  }
+  const payload = { chatId: saved.chatId, enabled: true, botToken: "sensitive" }
+  let reply = { ...saved, botToken: payload.botToken, webhookSecret: "secret" }
+  mockRequest(t, () => Response.json(reply))
+  assert.deepEqual(await api.telegramSettings(), saved)
+  assert.deepEqual(await api.saveTelegramSettings(payload), saved)
+  for (reply of [null, {}, { ...saved, enabled: "false" }, { ...saved, tokenSet: false }])
+    await assert.rejects(api.telegramSettings(), { status: 0 })
+  for (reply of [{ ...saved, chatId: "other" }, { ...saved, enabled: false }, {}])
+    await assert.rejects(api.saveTelegramSettings(payload), { status: 0 })
+  reply = { ...saved, configured: false, tokenSet: false, enabled: false, chatId: "", botUsername: "" }
+  assert.deepEqual(await api.telegramSettings(), reply)
+  for (reply of [null, {}, { ok: false }]) {
+    await assert.rejects(api.testTelegramSettings(), { status: 0 })
+    await assert.rejects(api.deleteTelegramSettings(), { status: 0 })
+  }
+  reply = { ok: true }
+  assert.deepEqual(await api.testTelegramSettings(), reply)
+  assert.deepEqual(await api.deleteTelegramSettings(), reply)
+})
+
+test("current Mini App launch parameters take precedence over stored SDK data", () => {
+  const current = "query_id=fresh&user=a%2Bb&hash=123"
+  const params = new URLSearchParams({ tgWebAppData: current })
+  const stale = () => "used"
+  for (const target of [
+    { hash: "", search: "?" + params },
+    { hash: "#" + params, search: "?tgWebAppData=old" },
+    { hash: "#route?" + params, search: "" },
+  ]) assert.equal(readTelegramInitData(target, stale), current)
+  assert.equal(readTelegramInitData({ hash: "", search: "" }, stale), "used")
+  assert.equal(readTelegramInitData({ hash: "", search: "" }, () => undefined), "")
+})
+
+test("ambiguous Mini App receipts never start an authenticated session", async (t) => {
+  const client = new QueryClient()
+  const authenticate = createMiniAppSession()
+  const generation = authSessionGeneration()
+  let reply
+  mockRequest(t, () => Response.json(reply))
+  for (reply of [{ ok: "false", user: { id: "a" } }, { ok: true, user: { id: " " } }, { ok: true, user: { id: 1 } }]) {
+    await assert.rejects(authenticate(client, "init", () => false), /Telegram 登录失败/)
+    assert.equal(authSessionGeneration(), generation)
+  }
+})
+
+test("sender writes only confirm the submitted scope, address and note, without replay", async (t) => {
+  const payload = { mailboxId: "box", email: " Alice@EXAMPLE.org ", reason: " note\u0085" }
+  const item = {
+    id: "rule", mailboxId: "box", email: "alice@example.org", reason: "note",
+    createdAt: "2026-12-01T00:00:00Z",
+  }
+  let reply
+  const { fetch } = mockRequest(t, () => reply === undefined ? new Response(null) : Response.json(reply))
+  for (const [create, remove] of [
+    [api.createBlockedSender, api.deleteBlockedSender],
+    [api.createAllowedSender, api.deleteAllowedSender],
+  ]) {
+    for (reply of [
+      undefined, null, {}, { ...item, id: " " }, { ...item, mailboxId: "" },
+      { ...item, email: "bob@example.org" }, { ...item, reason: "concurrent overwrite" },
+      { ...item, removedOpposite: "false" },
+    ]) {
+      const calls = fetch.mock.callCount()
+      await assert.rejects(create(payload), { status: 0 })
+      assert.equal(fetch.mock.callCount(), calls + 1)
+    }
+    reply = item
+    assert.deepEqual(await create(payload), item)
+    reply = { ...item, mailboxId: "", removedOpposite: true }
+    for (const mailboxId of ["", "all"]) assert.deepEqual(await create({ ...payload, mailboxId }), reply)
+    for (reply of [undefined, {}, { ok: false }, { ok: 1 }]) {
+      await assert.rejects(remove(item.id), { status: 0 })
+    }
+    reply = { ok: true }
+    assert.deepEqual(await remove(item.id), reply)
+  }
+})
+
+test("sharing verifies the recipient, effective scope and expiry before reporting a grant", async (t) => {
+  const payload = {
+    mailboxId: "box", sharedWithUserId: "recipient", scope: "custom", includeStarred: false,
+    folderIds: ["b", "a"], labelIds: ["tag"], allowAttachments: false,
+    expiresAt: "2030-01-01T00:00:00.000Z",
+  }
+  const share = {
+    ...payload, id: "share", version: 2, status: "active", folderIds: ["a", "b"],
+    expiresAt: "2030-01-01T00:00:00Z",
+  }
+  let result = share
+  mockRequest(t, () => Response.json(result))
+  assert.deepEqual(await api.createMailboxShare(payload), share)
+  for (const patch of [
+    { mailboxId: "other" }, { sharedWithUserId: "other" }, { version: 0 }, { status: "left" },
+    { scope: "all" }, { folderIds: ["a", "a"] }, { labelIds: [] }, { includeStarred: true },
+    { allowAttachments: true }, { expiresAt: undefined }, { expiresAt: "2031-01-01T00:00:00Z" },
+  ]) {
+    result = { ...share, ...patch }
+    await assert.rejects(api.createMailboxShare(payload), { status: 0 })
+  }
+  const update = { version: 2, scope: "all", folderIds: ["b"], labelIds: [], includeStarred: true, allowAttachments: false }
+  const changed = { ...share, version: 3, scope: "all", folderIds: [], labelIds: [] }
+  result = changed
+  assert.deepEqual(await api.updateMailboxShare(share, update), changed)
+  for (const patch of [{ version: 2 }, { version: 4 }, { id: "other" }, { expiresAt: undefined }]) {
+    result = { ...changed, ...patch }
+    await assert.rejects(api.updateMailboxShare(share, update), { status: 0 })
+  }
+  result = { ...changed }
+  delete result.expiresAt
+  await assert.rejects(api.updateMailboxShare(share, { ...update, expiresInDays: 7 }), { status: 0 })
+  assert.deepEqual(await api.updateMailboxShare(share, { ...update, expiresInDays: 0 }), result)
+})
+
+test("revoking and leaving a share require positive confirmation", async (t) => {
+  let receipt
+  mockRequest(t, () => receipt === undefined ? new Response(null, { status: 204 }) : Response.json(receipt))
+  for (const remove of [api.deleteMailboxShare, api.leaveMailboxShare]) {
+    for (receipt of [undefined, {}, { ok: false }, { ok: "true" }]) {
+      await assert.rejects(remove("share"), { status: 0 })
+    }
+    receipt = { ok: true }
+    assert.deepEqual(await remove("share"), receipt)
+  }
+})
+
+test("sign-out, identity changes and lost grants immediately withdraw mail notices", () => {
+  function Notices() {
+    return useToasts().map((notice) => notice.title).join(",")
+  }
+  const current = () => renderToStaticMarkup(createElement(Notices))
+  const client = new QueryClient()
+  startAuthSession(client)
+  toast({ title: "private subject", onClick: () => {} })
+  assert.equal(current(), "private subject")
+  expireAuthSession(authSessionGeneration(), () => clearAccountCache(client))
+  assert.equal(current(), "")
+  toast({ title: "login feedback" })
+  clearAccountCache(client, "registration")
+  assert.equal(current(), "login feedback")
+  startAuthSession(client)
+  assert.equal(current(), "")
+  client.setQueryData(["me"], { user: { id: "alice" } })
+  toast({ title: "private snippet" })
+  startAuthSession(client, "me")
+  assert.equal(current(), "")
+  toast({ title: "another private subject" })
+  expireAuthSession(authSessionGeneration(), () => clearAccountCache(client, "registration"))
+  assert.equal(current(), "")
+})
+
+test("rule writes require matching scope, execution flags, counts and a positive delete receipt", async (t) => {
+  const input = {
+    mailboxId: "box",
+    name: "Star",
+    matchMode: "all",
+    enabled: true,
+    conditions: [{ field: "all", operator: "equals", value: "true" }],
+    actions: [{ type: "star" }],
+    applyToExisting: true,
+    stopProcessing: false,
+  }
+  const saved = { ...input, id: "rule-1" }
+  let reply = saved
+  mockRequest(t, () =>
+    reply === undefined ? new Response(null, { status: 204 }) : Response.json(reply)
+  )
+  assert.deepEqual(await api.createRule(input), saved)
+  reply = { ...saved, mailboxId: "", appliedExistingCount: 5, appliedExistingFailed: 1 }
+  assert.deepEqual(await api.createRule({ ...input, mailboxId: "all" }), reply)
+  for (reply of [
+    undefined,
+    {},
+    { ...saved, mailboxId: "other" },
+    { ...saved, enabled: false },
+    { ...saved, applyToExisting: false },
+    { ...saved, stopProcessing: true },
+    { ...saved, actions: [{ type: "trash" }] },
+    { ...saved, appliedExistingCount: -1 },
+    { ...saved, appliedExistingFailed: "2" },
+  ]) {
+    await assert.rejects(api.createRule(input), { status: 0 })
+  }
+  for (reply of [undefined, {}, { ok: false }]) {
+    await assert.rejects(api.deleteRule(saved.id), { status: 0 })
+  }
+  reply = { ok: true }
+  assert.deepEqual(await api.deleteRule(saved.id), reply)
+})
+
+test("a lost bulk rule receipt replaces pre-write reads and invalidates only affected mail", async (t) => {
+  const client = new QueryClient()
+  t.after(() => client.clear())
+  const pending = []
+  const rules = new QueryObserver(client, {
+    queryKey: ["rules"],
+    queryFn: () => new Promise((resolve) => pending.push(resolve)),
+  })
+  t.after(rules.subscribe(() => {}))
+  const { fetch } = mockRequest(t, () => new Response(null, { status: 204 }))
+  const writer = new MutationObserver(client, ruleWriteOptions(client, api.createRule))
+  client.setQueryData(["messages", "box"], ["old"])
+  client.setQueryData(["messages", "other"], ["unaffected"])
+  const write = assert.rejects(
+    writer.mutate({ mailboxId: "box", enabled: true, applyToExisting: true }),
+    { status: 0 }
+  )
+  await new Promise(setImmediate)
+  assert.equal(pending.length, 2)
+  assert.equal(client.getQueryData(["messages", "box"]), undefined)
+  assert.deepEqual(client.getQueryData(["messages", "other"]), ["unaffected"])
+  pending[1]({ items: ["saved"] })
+  await write
+  pending[0]({ items: [] })
+  await new Promise(setImmediate)
+  assert.deepEqual(client.getQueryData(["rules"]), { items: ["saved"] })
+  assert.equal(fetch.mock.callCount(), 1)
+})
+
+test("rule errors from a previous account cannot reset the new account's messages or rules", async (t) => {
+  const client = new QueryClient()
+  t.after(() => client.clear())
+  let rejectRequest
+  mockRequest(
+    t,
+    () =>
+      new Promise((_, reject) => {
+        rejectRequest = reject
+      })
+  )
+  const writer = new MutationObserver(client, ruleWriteOptions(client, api.createRule))
+  const write = assert.rejects(
+    writer.mutate({ mailboxId: "", enabled: true, applyToExisting: true })
+  )
+  await new Promise(setImmediate)
+  startAuthSession(client)
+  client.setQueryData(["rules"], { items: [] })
+  client.setQueryData(["messages", "box"], ["current"])
+  rejectRequest(new TypeError("offline"))
+  await write
+  assert.equal(client.getQueryState(["rules"]).isInvalidated, false)
+  assert.deepEqual(client.getQueryData(["messages", "box"]), ["current"])
+})
+
+test("offline rule deletions are never replayed and a missing rule triggers a fresh list", async (t) => {
+  const client = new QueryClient()
+  const previous = onlineManager.isOnline()
+  t.after(() => {
+    onlineManager.setOnline(previous)
+    client.clear()
+  })
+  const { fetch } = mockRequest(t, () => {
+    if (!onlineManager.isOnline()) throw new TypeError("offline")
+    return new Response(null, { status: 404 })
+  })
+  const writer = new MutationObserver(client, ruleWriteOptions(client, api.deleteRule))
+  onlineManager.setOnline(false)
+  await assert.rejects(writer.mutate("id"), /网络请求失败/)
+  onlineManager.setOnline(true)
+  await client.resumePausedMutations()
+  assert.equal(fetch.mock.callCount(), 1)
+  client.setQueryData(["rules"], { items: ["id"] })
+  await assert.rejects(writer.mutate("id"), { status: 404 })
+  assert.equal(client.getQueryState(["rules"]).isInvalidated, true)
+})
+
+test("a rejected rule preserves mail while a timeout applying a global rule resets all local mail", async (t) => {
+  const client = new QueryClient()
+  t.after(() => client.clear())
+  let status = 400
+  const { expire, fetch } = mockRequest(t, (_, { signal }) => {
+    if (status) return new Response(null, { status })
+    return new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason)))
+  })
+  const input = { mailboxId: "", enabled: true, applyToExisting: true }
+  const writer = new MutationObserver(client, ruleWriteOptions(client, api.createRule))
+  client.setQueryData(["rules"], { items: [] })
+  client.setQueryData(["messages", "box"], ["old"])
+  client.setQueryData(["messages", "other"], ["old"])
+  await assert.rejects(writer.mutate(input), { status: 400 })
+  assert.deepEqual(client.getQueryData(["messages", "box"]), ["old"])
+  assert.equal(client.getQueryState(["rules"]).isInvalidated, false)
+  status = 500
+  await assert.rejects(writer.mutate({ ...input, enabled: false }), { status: 500 })
+  assert.deepEqual(client.getQueryData(["messages", "box"]), ["old"])
+  assert.equal(client.getQueryState(["rules"]).isInvalidated, true)
+  status = 0
+  const write = assert.rejects(writer.mutate(input), TimeoutError)
+  await new Promise(setImmediate)
+  expire()
+  await write
+  assert.equal(client.getQueryData(["messages", "box"]), undefined)
+  assert.equal(client.getQueryData(["messages", "other"]), undefined)
+  assert.equal(fetch.mock.callCount(), 3)
+})
+
+test("star changes require the server to confirm the requested flag", async (t) => {
+  let response
+  const { fetch } = mockRequest(t, () => response)
+  for (const starred of [true, false]) {
+    for (response of [
+      new Response(null, { status: 204 }),
+      Response.json({ ok: false, starred }),
+      Response.json({ ok: true }),
+      Response.json({ ok: true, starred: !starred }),
+    ]) {
+      await assert.rejects(api.star("message", starred), { name: "ApiError", status: 0 })
+    }
+    response = Response.json({ ok: true, starred: !starred })
+    await assert.rejects(api.externalStar("account", "remote", starred), { status: 0 })
+    response = Response.json({ ok: true, starred })
+    assert.deepEqual(await api.externalStar("account", "remote", starred), { ok: true, starred })
+    response = Response.json({ ok: true, starred })
+    assert.deepEqual(await api.star("message", starred), { ok: true, starred })
+    const [path, init] = fetch.mock.calls.at(-1).arguments
+    assert.equal(path, "/api/mail/messages/message/star")
+    assert.equal(init.method, "POST")
+    assert.deepEqual(JSON.parse(init.body), { starred })
+  }
+})
+
+test("mail reads normalize null address lists and reject mismatched or unusable messages", async (t) => {
+  let body
+  mockRequest(t, () => Response.json(body))
+  const item = {
+    id: "msg", mailboxId: "box", from: "me@example.test", subject: "Sent", folder: "Sent",
+    isRead: true, isStarred: false, to: null, cc: ["copy@example.test"],
+  }
+  body = item
+  const sent = await api.message("msg")
+  assert.equal(sent.to.join(", "), "")
+  assert.deepEqual(sent.cc, item.cc)
+  body = { items: [item] }
+  const list = () => api.messages("Sent", "", "", "box")
+  assert.deepEqual((await list()).items, [sent])
+  for (const invalid of [null, { ...item, from: null }, { ...item, to: "address" }, { ...item, cc: [{}] }]) {
+    body = invalid
+    await assert.rejects(api.message("msg"), { status: 0 })
+    body = { items: [invalid] }
+    await assert.rejects(list(), { status: 0 })
+  }
+  body = { ...item, id: "other" }
+  await assert.rejects(api.message("msg"), { status: 0 })
+  body = { items: [{ ...item, mailboxId: "other" }] }
+  await assert.rejects(list(), { status: 0 })
+  body = { items: [], nextCursor: {} }
+  await assert.rejects(list(), { status: 0 })
+})
+
+test("domain writes verify the target and reconcile uncertain results without overwriting DNS", async (t) => {
+  const client = new QueryClient()
+  t.after(() => client.clear())
+  const key = ["admin", "domains"]
+  const domain = { id: "a", name: "mail.example", status: "active", dnsStatus: "ok" }
+  const write = new MutationObserver(client, domainWriteOptions(client))
+  const disable = { kind: "update", domain, status: "disabled" }
+  let body
+  const { fetch } = mockRequest(t, () => Response.json(body))
+  for (body of [{ ...domain, status: "disabled", id: "b" }, domain, {}]) {
+    client.setQueryData(key, { items: [domain] })
+    client.setQueryData(["mailboxes", "mine"], {})
+    await assert.rejects(write.mutate(disable), { status: 0 })
+    assert.deepEqual(client.getQueryData(key).items, [domain])
+    assert.equal(client.getQueryState(key).isInvalidated, true)
+    assert.equal(client.getQueryState(["mailboxes", "mine"]).isInvalidated, true)
+  }
+  client.setQueryData(key, { items: [domain] })
+  body = { ...domain, status: "disabled", dnsStatus: "stale" }
+  await write.mutate(disable)
+  assert.deepEqual(client.getQueryData(key).items, [{ ...domain, status: "disabled" }])
+  assert.equal(client.getQueryState(key).isInvalidated, false)
+  await assert.rejects(write.mutate({ kind: "delete", domain }), { status: 409 })
+  assert.equal(fetch.mock.callCount(), 4)
+  client.setQueryData(key, { items: [domain] })
+  client.setQueryData(["admin", "aliases"], {})
+  body = { ok: false }
+  await assert.rejects(write.mutate({ kind: "delete", domain }), { status: 0 })
+  assert.equal(client.getQueryState(["admin", "aliases"]).isInvalidated, true)
+  await assert.rejects(write.mutate({ kind: "create", name: "mail.example" }), { status: 0 })
+  body = domain
+  await write.mutate({ kind: "create", name: "Mail.Example." })
+  assert.deepEqual(JSON.parse(fetch.mock.calls.at(-1).arguments[1].body), { name: domain.name })
+})
+
+test("offline domain deletion is not queued and a late failure cannot refresh a new session", async (t) => {
+  const client = new QueryClient()
+  const previous = onlineManager.isOnline()
+  t.after(() => {
+    onlineManager.setOnline(previous)
+    client.clear()
+  })
+  const domain = { id: "a", name: "mail.example", status: "disabled" }
+  const key = ["admin", "domains"]
+  client.setQueryData(key, { items: [domain] })
+  let rejectRequest
+  const { fetch } = mockRequest(t, () => {
+    if (!onlineManager.isOnline()) throw new TypeError("offline")
+    return new Promise((_, reject) => { rejectRequest = reject })
+  })
+  const writer = new MutationObserver(client, domainWriteOptions(client))
+  onlineManager.setOnline(false)
+  await assert.rejects(writer.mutate({ kind: "delete", domain }), /网络请求失败/)
+  onlineManager.setOnline(true)
+  await client.resumePausedMutations()
+  assert.equal(fetch.mock.callCount(), 1)
+  const pending = assert.rejects(writer.mutate({ kind: "delete", domain }))
+  await new Promise(setImmediate)
+  startAuthSession(client)
+  client.setQueryData(key, { items: [] })
+  rejectRequest(new TypeError("offline"))
+  await pending
+  assert.equal(client.getQueryState(key).isInvalidated, false)
+})

@@ -1,27 +1,31 @@
 import * as React from "react"
 import {
   ArrowLeft,
+  ArrowUp,
   Archive,
   ArchiveRestore,
+  Copy,
   Ellipsis,
   FolderInput,
   Forward,
   History,
   MailCheck,
   MailX,
+  Paperclip,
   PencilLine,
   Plus,
   Reply,
   ReplyAll,
+  Search,
   ShieldCheck,
   Star,
   Trash2,
+  TriangleAlert,
   X,
 } from "lucide-react"
 
 import { useMutation, useQuery } from "@tanstack/react-query"
 
-import { MailAttachment } from "@/components/mail-attachment"
 import { MailHtmlFrame } from "@/components/mail-html-frame"
 import { SenderAvatar } from "@/components/sender-avatar"
 import { Badge } from "@/components/ui/badge"
@@ -36,11 +40,10 @@ import {
   DropdownMenuSubTrigger,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu"
-import { Input } from "@/components/ui/input"
 import { ScrollArea } from "@/components/ui/scroll-area"
-import { SidebarMenuButton } from "@/components/ui/sidebar"
 import { Skeleton } from "@/components/ui/skeleton"
 import { api } from "@/lib/api"
+import { copyToClipboard } from "@/lib/clipboard"
 import type { MailFolder, MailLabel, MailMessage } from "@/lib/api-types"
 import { uiText, type Language, useLanguage as useUiLanguage } from "@/lib/language"
 import {
@@ -48,23 +51,30 @@ import {
   externalMirrorRole,
   externalMoveTargetAllowed,
 } from "@/lib/external-organize"
-import { useToast } from "@/hooks/use-toast"
+import { toast } from "@/hooks/use-toast"
 import { errorMessage } from "@/lib/ui-errors"
 import {
-  attachmentHref,
+  distinctReplyTo,
+  filterMailAttachments,
   extractAddress,
   inlineImageSources,
   isArchiveFolder,
   labelDotColor,
+  mailLabelMembership,
   normalizeTranslationLanguage,
+  readerAddressInput,
   senderAddress,
   senderDisplayName,
   senderTitle,
-  stripHtml,
+  sameEmailAddress,
   translationTargetLabel,
 } from "@/lib/mail-format"
+import { mailMessageKey } from "@/lib/mail-message-cache"
+import { senderSearchQuery } from "@/lib/mail-search"
+import { stripHtml } from "@/lib/mail-html-text"
+import { requireMailTranslation, translationSnapshot } from "@/lib/mail-translation"
 import { shouldOfferTranslation } from "@/lib/translation-offer"
-import { cn, formatBytes, formatDate, formatDateTime } from "@/lib/utils"
+import { cn, formatDate, formatDateTime } from "@/lib/utils"
 
 // 触屏端没有右键菜单；详情页里的⋯菜单必须能完成列表右键里的整理动作。
 // 文件夹只列可移动的目标：外部导入件只能进该账号的镜像文件夹，后端按角色解析，
@@ -133,19 +143,47 @@ function MessageOrganizeMenuItems({
   )
 }
 
+export function MessageDetailError({
+  error,
+  retrying,
+  onRetry,
+}: {
+  error: unknown
+  retrying: boolean
+  onRetry: () => void
+}) {
+  return (
+    <div role="alert" className="flex h-full min-h-0 flex-1 items-center justify-center p-6">
+      <div className="mail-empty max-w-md text-center">
+        <div className="mx-auto mb-4 flex size-14 items-center justify-center rounded-xl border border-border/70 bg-muted/80 text-destructive/80">
+          <TriangleAlert className="h-6 w-6" />
+        </div>
+        <p className="text-sm font-medium text-muted-foreground">{errorMessage(error)}</p>
+        <Button className="mt-4" variant="outline" size="sm" disabled={retrying} onClick={onRetry}>
+          {uiText(retrying ? "正在重试…" : "重试")}
+        </Button>
+      </div>
+    </div>
+  )
+}
+
 export function CompactMessageDetail({
   selected,
   threadMessages,
   loading,
+  failure,
   labels,
   labelPending,
   previousMessage,
   nextMessage,
+  nextUnreadButton,
   onBack,
   onSelect,
   onStar,
   onReply,
   onReplyAll,
+  onComposeTo,
+  onSearchSender,
   onForward,
   onSendTimeline,
   onArchive,
@@ -163,22 +201,27 @@ export function CompactMessageDetail({
   canManageLabels,
   canManageBlocked,
   canDownloadAttachments,
+  attachmentsStoredLocally,
   language,
 }: {
   selected?: MailMessage
   threadMessages: MailMessage[]
   loading: boolean
+  failure?: React.ReactNode
   labels: MailLabel[]
   labelPending: boolean
   previousMessage?: MailMessage
   nextMessage?: MailMessage
+  nextUnreadButton?: React.ReactNode
   onBack: () => void
   onSelect: (id: string | null, message?: MailMessage) => void
   onStar: (message: MailMessage) => void
   onReply: (message: MailMessage) => void
   onReplyAll: (message: MailMessage) => void
+  onComposeTo?: (to: string) => void
+  onSearchSender: (query: string) => void
   onForward: (message: MailMessage) => void
-  onSendTimeline: (message: MailMessage) => void
+  onSendTimeline?: (message: MailMessage) => void
   onArchive: (message: MailMessage) => void
   onDelete: (message: MailMessage) => void
   onToggleRead: (message: MailMessage) => void
@@ -194,21 +237,33 @@ export function CompactMessageDetail({
   canManageLabels: boolean
   canManageBlocked: boolean
   canDownloadAttachments: boolean
+  attachmentsStoredLocally: boolean
   language: Language
 }) {
   useUiLanguage()
+  const toolbar = React.useRef<HTMLDivElement>(null)
+  const attachmentTarget = React.useRef<HTMLDivElement>(null)
+  React.useLayoutEffect(() => {
+    if (document.documentElement.dataset.input !== "keyboard" || document.activeElement !== document.body)
+      return
+    const buttons = toolbar.current?.querySelectorAll<HTMLButtonElement>("[data-reader-back]")
+    Array.from(buttons || []).find((button) => button.getClientRects().length)?.focus()
+  }, [])
   const archiveAllowed =
     !selected?.externalAccountId || externalActionAllowed("archive", selected.folder, externalRoles)
   const hasHeaderActions = Boolean(
     selected &&
-    (selected.folder === "Drafts" || canSend || Boolean(selected.sendQueueId) || canOrganize)
+    (selected.folder === "Drafts" ||
+      canSend ||
+      Boolean(onSendTimeline && selected.sendQueueId) ||
+      canOrganize)
   )
 
   return (
     <div className="flex min-h-0 flex-1 flex-col bg-background">
-      <div className="shrink-0 border-b border-border/70 px-4 py-2 sm:px-8">
+      <div ref={toolbar} className="shrink-0 border-b border-border/70 px-4 py-2 sm:px-8">
         <div className="flex min-h-10 items-center gap-2 sm:hidden">
-          <Button variant="ghost" size="icon" onClick={onBack} aria-label={uiText("返回")}>
+          <Button data-reader-back variant="ghost" size="icon" onClick={onBack} aria-label={uiText("返回")}>
             <ArrowLeft className="h-4 w-4" />
           </Button>
           <div className="min-w-0 flex-1 truncate text-sm font-semibold">
@@ -232,6 +287,7 @@ export function CompactMessageDetail({
           >
             <ArrowLeft className="h-4 w-4 rotate-180" />
           </Button>
+          {nextUnreadButton}
           {selected && (
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
@@ -265,7 +321,7 @@ export function CompactMessageDetail({
                         {uiText("转发")}
                       </DropdownMenuItem>
                     )}
-                    {selected.sendQueueId && (
+                    {onSendTimeline && selected.sendQueueId && (
                       <DropdownMenuItem onSelect={() => onSendTimeline(selected)}>
                         <History className="h-4 w-4" />
                         {uiText("投递时间线")}
@@ -318,7 +374,7 @@ export function CompactMessageDetail({
         </div>
         <div className="hidden min-h-10 items-center justify-between gap-3 sm:flex">
           <div className="flex flex-wrap items-center gap-2">
-            <Button variant="outline" size="sm" onClick={onBack}>
+            <Button data-reader-back variant="outline" size="sm" onClick={onBack}>
               <ArrowLeft className="h-4 w-4" />
               {uiText("返回")}
             </Button>
@@ -350,7 +406,7 @@ export function CompactMessageDetail({
                     {uiText("转发")}
                   </Button>
                 )}
-                {selected?.sendQueueId && (
+                {onSendTimeline && selected?.sendQueueId && (
                   <Button variant="outline" size="sm" onClick={() => onSendTimeline(selected)}>
                     <History className="h-4 w-4" />
                     {uiText("投递时间线")}
@@ -361,7 +417,7 @@ export function CompactMessageDetail({
             {selected &&
               selected.folder !== "Drafts" &&
               canOrganize &&
-              (canSend || Boolean(selected.sendQueueId)) && (
+              (canSend || Boolean(onSendTimeline && selected.sendQueueId)) && (
                 <span aria-hidden="true" className="mx-0.5 h-5 w-px shrink-0 bg-border/70" />
               )}
             {selected?.folder !== "Drafts" && (
@@ -441,6 +497,7 @@ export function CompactMessageDetail({
             >
               {uiText("下一封")}
             </Button>
+            {nextUnreadButton}
           </div>
         </div>
       </div>
@@ -465,7 +522,8 @@ export function CompactMessageDetail({
           </div>
         </div>
       )}
-      {!loading && !selected && (
+      {failure}
+      {!loading && !selected && !failure && (
         <div className="mail-empty grid flex-1 place-items-center p-6">
           <div className="text-center">
             <div className="mx-auto mb-3 flex size-14 items-center justify-center rounded-xl border border-border/70 bg-muted/80 text-muted-foreground">
@@ -476,12 +534,15 @@ export function CompactMessageDetail({
         </div>
       )}
       {selected && (
-        <ScrollArea className="min-h-0 flex-1">
+        <ScrollArea
+          key={mailMessageKey(selected.id, selected.externalAccountId)}
+          className="min-h-0 flex-1"
+        >
           <div className="w-full px-4 py-4 sm:px-8 sm:py-6">
             <div className="space-y-5 border-b border-border/60 pb-5">
               <div className="flex items-start gap-3">
                 <h1 className="min-w-0 flex-1 break-words text-xl font-semibold tracking-tight sm:text-2xl">
-                  {selected.subject}
+                  {selected.subject || uiText("(无主题)")}
                 </h1>
                 {canOrganize && (
                   <Button
@@ -498,11 +559,14 @@ export function CompactMessageDetail({
               </div>
               <MessageMetaPanel
                 message={selected}
+                onSearchSender={onSearchSender}
+                onComposeTo={onComposeTo}
+                attachmentTarget={canDownloadAttachments ? attachmentTarget : undefined}
                 {...(canManageLabels
                   ? {
                       availableLabels: labels,
-                      onAddLabel: (label: MailLabel) => onAddLabel(selected, label),
-                      onRemoveLabel: (labelId: string) => onRemoveLabel(selected, labelId),
+                      onAddLabel,
+                      onRemoveLabel,
                       labelPending,
                     }
                   : {})}
@@ -510,47 +574,20 @@ export function CompactMessageDetail({
             </div>
             <div className="py-6 sm:py-8">
               {threadMessages.length > 1 && (
-                <div className="mb-5 rounded-lg border border-border/70 bg-muted/20 p-3">
-                  <div className="mb-2 text-sm font-medium">
-                    {uiText("同会话邮件 ({0})", [threadMessages.length])}
-                  </div>
-                  <div className="space-y-1">
-                    {threadMessages
-                      .filter((item) => item.id !== selected.id)
-                      .map((item) => (
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          key={item.id}
-                          onClick={() => onSelect(item.id, item)}
-                          className="h-auto w-full justify-start truncate px-2 py-1 text-left text-sm font-normal"
-                        >
-                          {item.subject || uiText("(无主题)")}{" "}
-                          <span className="ml-1 text-muted-foreground">
-                            {formatDate(item.receivedAt)}
-                          </span>
-                        </Button>
-                      ))}
-                  </div>
-                </div>
+                <ThreadMessages
+                  selectedId={selected.id}
+                  threadMessages={threadMessages}
+                  onSelect={onSelect}
+                  language={language}
+                />
               )}
-              <TranslatableMailBody key={selected.id} message={selected} language={language} />
-              {selected.attachments && selected.attachments.length > 0 && (
-                <div className="mt-8 rounded-xl border border-border/70 p-4">
-                  <div className="mb-3 font-medium">{uiText("附件")}</div>
-                  <div className="space-y-2">
-                    {selected.attachments.map((a) => (
-                      <MailAttachment
-                        key={`${selected.id}-${a.id}`}
-                        {...a}
-                        href={attachmentHref(selected, a.id)}
-                        sizeLabel={formatBytes(a.sizeBytes)}
-                        allowed={canDownloadAttachments}
-                      />
-                    ))}
-                  </div>
-                </div>
-              )}
+              <MessageContent
+                selected={selected}
+                attachmentTarget={attachmentTarget}
+                language={language}
+                canDownloadAttachments={canDownloadAttachments}
+                attachmentsStoredLocally={attachmentsStoredLocally}
+              />
             </div>
           </div>
         </ScrollArea>
@@ -558,11 +595,199 @@ export function CompactMessageDetail({
     </div>
   )
 }
-export function TranslatableMailBody({
-  message,
+
+// 星标、已读和侧栏刷新不会改变会话成员。只复用列表元素，不缓存页面操作，
+// 以免切换权限后点击会话草稿仍调用上一次渲染的处理函数。
+function ThreadMessages({
+  selectedId,
+  threadMessages,
+  onSelect,
   language,
 }: {
-  message: MailMessage
+  selectedId: string
+  threadMessages: MailMessage[]
+  onSelect: (id: string | null, message?: MailMessage) => void
+  language: Language
+}) {
+  const select = React.useRef(onSelect)
+  React.useLayoutEffect(() => {
+    select.current = onSelect
+  }, [onSelect])
+  return React.useMemo(
+    () => (
+      <div className="mb-5 rounded-lg border border-border/70 bg-muted/20 p-3">
+        <div className="mb-2 text-sm font-medium">
+          {uiText("同会话邮件 ({0})", [threadMessages.length])}
+        </div>
+        <div className="space-y-1">
+          {threadMessages
+            .filter((item) => item.id !== selectedId)
+            .map((item) => (
+              <Button
+                type="button"
+                variant="ghost"
+                key={item.id}
+                onClick={() => select.current(item.id, item)}
+                className="h-auto w-full justify-start truncate px-2 py-1 text-left text-sm font-normal"
+              >
+                {item.subject || uiText("(无主题)")}{" "}
+                <span className="ml-1 text-muted-foreground">
+                  {formatDate(item.receivedAt, language)}
+                </span>
+              </Button>
+            ))}
+        </div>
+      </div>
+    ),
+    [selectedId, threadMessages, language]
+  )
+}
+
+export function DetailedMessageContent({
+  message,
+  language,
+  canDownloadAttachments,
+  attachmentsStoredLocally,
+  placeholder,
+  children,
+  ...labels
+}: Omit<React.ComponentProps<typeof MessageMetaPanel>, "message" | "attachmentTarget"> & {
+  message?: MailMessage
+  language: Language
+  canDownloadAttachments: boolean
+  attachmentsStoredLocally: boolean
+  placeholder: React.ReactNode
+  children: React.ReactNode
+}) {
+  const attachmentTarget = React.useRef<HTMLDivElement>(null)
+  if (!message) return placeholder
+  return (
+    <div
+      key={mailMessageKey(message.id, message.externalAccountId)}
+      className="flex h-full min-h-0 flex-col"
+    >
+      <div className="max-h-[50%] shrink-0 overflow-y-auto border-b border-border/70 p-5 sm:p-6">
+        {children}
+        <MessageMetaPanel
+          message={message}
+          attachmentTarget={canDownloadAttachments ? attachmentTarget : undefined}
+          {...labels}
+        />
+      </div>
+      <ScrollArea className="min-h-0 flex-1">
+        <div className="p-6">
+          <MessageContent
+            selected={message}
+            attachmentTarget={attachmentTarget}
+            language={language}
+            canDownloadAttachments={canDownloadAttachments}
+            attachmentsStoredLocally={attachmentsStoredLocally}
+          />
+        </div>
+      </ScrollArea>
+    </div>
+  )
+}
+
+// 无附件的阅读路径无需下载预览器。仅附件区等待分块，不挂起正文或工具栏。
+const MessageAttachments = React.lazy(() =>
+  import("@/components/mail-attachment").then((module) => ({ default: module.MessageAttachments }))
+)
+
+// 仅在当前阅读器内部定位，避免使用 URL 锚点影响邮件深链或命中另一布局。
+function focusReaderSection(target: HTMLElement | null) {
+  target?.focus({ preventScroll: true })
+  target?.scrollIntoView({ block: "start", inline: "nearest" })
+}
+
+const MessageContent = React.memo(function MessageContent({
+  selected,
+  attachmentTarget,
+  language,
+  canDownloadAttachments,
+  attachmentsStoredLocally,
+}: {
+  selected: MailMessage
+  attachmentTarget: React.RefObject<HTMLDivElement | null>
+  language: Language
+  canDownloadAttachments: boolean
+  attachmentsStoredLocally: boolean
+}) {
+  const bodyTarget = React.useRef<HTMLDivElement>(null)
+  return (
+    <>
+      <div ref={bodyTarget} tabIndex={-1} className="scroll-mt-4">
+        <TranslatableMailBody
+          key={selected.id}
+          message={selected}
+          language={language}
+          canDownloadAttachments={canDownloadAttachments}
+        />
+      </div>
+      {selected.attachments != null && (!Array.isArray(selected.attachments) || selected.attachments.length > 0) && (
+        <div
+          ref={attachmentTarget}
+          tabIndex={-1}
+          role="region"
+          aria-label={uiText("邮件附件")}
+          className="mt-8 scroll-mt-4 rounded-xl border border-border/70 p-4"
+        >
+          <div className="mb-3 flex items-center justify-between gap-2 font-medium">
+            {uiText("附件")}
+            <Button type="button" variant="ghost" size="sm" onClick={() => focusReaderSection(bodyTarget.current)}>
+              <ArrowUp />
+              {uiText("返回正文")}
+            </Button>
+          </div>
+          <React.Suspense fallback={<Skeleton className="h-16 w-full" />}>
+            <MessageAttachments
+              id={selected.id}
+              externalAccountId={selected.externalAccountId}
+              attachments={selected.attachments}
+              storedLocally={attachmentsStoredLocally}
+              allowed={canDownloadAttachments}
+            />
+          </React.Suspense>
+        </div>
+      )}
+    </>
+  )
+})
+
+type MailBodyProps = { message: MailMessage; language: Language; canDownloadAttachments: boolean }
+
+function TranslatableMailBody(props: MailBodyProps) {
+  const { message, language } = props
+  // 切换账号、邮件或目标语言时同步隔离译文和请求状态。挂载后再 reset
+  // 会把刚启动的自动翻译也重置掉，允许在同一封信上重复发起请求。
+  const [source, setSource] = React.useState(() => translationSnapshot(message))
+  const next = translationSnapshot(message, source)
+  if (next !== source) setSource(next)
+  const key = JSON.stringify([message.externalAccountId, message.id, language, next.revision])
+  return (
+    <MailTranslationView
+      key={key}
+      language={language}
+      id={message.id}
+      externalAccountId={message.externalAccountId}
+      bodyHtml={message.bodyHtml}
+      bodyText={message.bodyText}
+      snippet={message.snippet}
+      attachments={props.canDownloadAttachments ? message.attachments : undefined}
+    />
+  )
+}
+
+// 已读、星标和标签更新无需重新解析正文或重建 iframe 文档。
+const MailTranslationView = React.memo(function MailTranslationView({
+  id,
+  externalAccountId,
+  bodyHtml,
+  bodyText,
+  snippet,
+  attachments,
+  language,
+}: Pick<MailMessage, "id" | "externalAccountId" | "bodyHtml" | "bodyText" | "snippet" | "attachments"> & {
   language: Language
 }) {
   useUiLanguage()
@@ -572,44 +797,49 @@ export function TranslatableMailBody({
   const [translatedProvider, setTranslatedProvider] = React.useState<"ai" | "builtin" | "">("")
   const [showTranslated, setShowTranslated] = React.useState(false)
   const [truncated, setTruncated] = React.useState(false)
-  const { toast } = useToast()
   const targetLanguage = normalizeTranslationLanguage(language)
   // 判断用「界面上真正显示的那份正文」：有 HTML 就以 HTML 为准，
   // 纯文本部分可能塞满追踪链接（见 lib/translation-offer.ts 的说明）。
-  const sourceText = React.useMemo(
-    () => (stripHtml(message.bodyHtml || "") || message.bodyText || message.snippet || "").trim(),
-    [message.bodyHtml, message.bodyText, message.snippet]
-  )
-  const shouldShow = targetLanguage && shouldOfferTranslation(sourceText, language)
-  const publicSettings = useQuery({ queryKey: ["public-settings"], queryFn: api.publicSettings })
-  const autoTranslateEnabled = publicSettings.data?.mailTranslateAuto === true
-  const cidImages = React.useMemo(() => inlineImageSources(message), [message])
-  const translatedMessage = React.useMemo<MailMessage>(
-    () => ({ ...message, bodyText: translatedText, bodyHtml: translatedHtml }),
-    [message, translatedHtml, translatedText]
-  )
-  const {
-    mutate: translate,
-    reset: resetTranslation,
-    isPending: translationPending,
-  } = useMutation({
-    mutationFn: () =>
-      message.externalAccountId
-        ? api.translateExternalMessage(message.externalAccountId, message.id, targetLanguage!)
-        : api.translateMessage(message.id, targetLanguage!),
-    onSuccess: (result) => {
-      setTranslatedText(result.translatedText)
-      setTranslatedHtml(result.translatedHtml || "")
-      setTranslatedProvider(result.provider || "builtin")
-      setTruncated(result.truncated)
-      setShowTranslated(true)
-    },
-    onError: (error) =>
-      toast({
-        title: "翻译失败",
-        description: errorMessage(error),
-      }),
+  const shouldShow = React.useMemo(() => {
+    if (!targetLanguage) return false
+    const text = (bodyHtml && stripHtml(bodyHtml)) || bodyText || snippet || ""
+    return shouldOfferTranslation(text, language)
+  }, [bodyHtml, bodyText, language, snippet, targetLanguage])
+  const publicSettings = useQuery({
+    queryKey: ["public-settings"],
+    queryFn: api.publicSettings,
+    staleTime: 5 * 60_000,
   })
+  const autoTranslateEnabled = publicSettings.data?.mailTranslateAuto === true
+  const cidImages = React.useMemo(
+    () => inlineImageSources({ id, externalAccountId, attachments }),
+    [id, externalAccountId, attachments]
+  )
+  const { mutate: requestTranslation, isPending: translationPending } = useMutation({
+    mutationFn: async () => {
+      const result = externalAccountId
+        ? await api.translateExternalMessage(externalAccountId, id, targetLanguage)
+        : await api.translateMessage(id, targetLanguage)
+      return requireMailTranslation(result, targetLanguage)
+    },
+  })
+  const translate = React.useCallback(() => {
+    // 仅当前仍挂载的观察者消费结果，离开邮件后不弹旧请求的错误。
+    requestTranslation(undefined, {
+      onSuccess: (result) => {
+        setTranslatedText(result.translatedText)
+        setTranslatedHtml(result.translatedHtml || "")
+        setTranslatedProvider(result.provider || "builtin")
+        setTruncated(result.truncated)
+        setShowTranslated(true)
+      },
+      onError: (error) =>
+        toast({
+          title: "翻译失败",
+          description: errorMessage(error),
+        }),
+    })
+  }, [requestTranslation])
 
   // 管理员打开「外文邮件自动翻译」后，进入一封外文邮件就自动翻一次；同一封
   // 邮件同一界面语言只自动尝试一次，失败后不自动重试（还可用按钮手动重试）。
@@ -617,7 +847,7 @@ export function TranslatableMailBody({
   React.useEffect(() => {
     if (!autoTranslateEnabled || !shouldShow || !targetLanguage) return
     if (translatedText || translationPending) return
-    const attemptKey = `${message.id}:${language}`
+    const attemptKey = `${id}:${language}`
     if (autoTranslateAttemptRef.current === attemptKey) return
     autoTranslateAttemptRef.current = attemptKey
     translate()
@@ -627,19 +857,10 @@ export function TranslatableMailBody({
     targetLanguage,
     translatedText,
     translationPending,
-    message.id,
+    id,
     language,
     translate,
   ])
-
-  React.useEffect(() => {
-    setTranslatedText("")
-    setTranslatedHtml("")
-    setTranslatedProvider("")
-    setShowTranslated(false)
-    setTruncated(false)
-    resetTranslation()
-  }, [language, message.id, resetTranslation])
 
   return (
     <>
@@ -685,89 +906,22 @@ export function TranslatableMailBody({
       )}
       {translatedText && showTranslated ? (
         <MailHtmlFrame
-          key={`${message.id}:translated`}
-          bodyHtml={translatedMessage.bodyHtml}
-          bodyText={translatedMessage.bodyText}
+          key={`${id}:translated`}
+          bodyHtml={translatedHtml}
+          bodyText={translatedText}
           cidImages={cidImages}
         />
       ) : (
         <MailHtmlFrame
-          key={message.id}
-          bodyHtml={message.bodyHtml}
-          bodyText={message.bodyText}
+          key={id}
+          bodyHtml={bodyHtml}
+          bodyText={bodyText}
           cidImages={cidImages}
         />
       )}
     </>
   )
-}
-export function NewLabelButton({
-  collapsed,
-  pending,
-  onCreate,
-  editing,
-  onEditingChange,
-  onExpand,
-}: {
-  collapsed: boolean
-  pending: boolean
-  onCreate: (name: string) => void
-  editing?: boolean
-  onEditingChange?: (v: boolean) => void
-  onExpand?: () => void
-}) {
-  useUiLanguage()
-
-  const [internalEditing, setInternalEditing] = React.useState(false)
-  const isEditing = editing ?? internalEditing
-  const setEditingState = onEditingChange ?? setInternalEditing
-  const [value, setValue] = React.useState("")
-  if (collapsed) {
-    return (
-      <SidebarMenuButton
-        className="justify-center px-0"
-        onClick={() => {
-          setEditingState(true)
-          onExpand?.()
-        }}
-      >
-        <Plus className="h-4 w-4" />
-      </SidebarMenuButton>
-    )
-  }
-  if (isEditing) {
-    return (
-      <form
-        className="px-2 py-1"
-        onSubmit={(event) => {
-          event.preventDefault()
-          const name = value.trim()
-          if (!name) return
-          onCreate(name)
-          setValue("")
-          setEditingState(false)
-        }}
-      >
-        <Input
-          autoFocus
-          value={value}
-          onChange={(event) => setValue(event.target.value)}
-          onBlur={() => {
-            if (!value.trim()) setEditingState(false)
-          }}
-          placeholder={uiText("新建标签")}
-          disabled={pending}
-        />
-      </form>
-    )
-  }
-  return (
-    <SidebarMenuButton className="text-muted-foreground" onClick={() => setEditingState(true)}>
-      <Plus className="h-4 w-4" />
-      <span>{uiText("新建标签")}</span>
-    </SidebarMenuButton>
-  )
-}
+})
 
 function cleanAddressList(items?: string[]) {
   return (items || []).map((item) => extractAddress(item)).filter(Boolean)
@@ -780,30 +934,116 @@ function sameMailTime(a?: string, b?: string) {
   return !Number.isNaN(left) && !Number.isNaN(right) && left === right
 }
 
-export function MessageMetaPanel({
+type AddressActions = { onComposeTo?: (to: string) => void }
+
+// 保持邮件头里的单个地址可换行。仅对可以无损回填写信框的地址开放操作。
+function ReaderAddress({
+  address,
+  to,
+  onComposeTo,
+  truncate,
+}: AddressActions & { address: string; to?: string; truncate?: boolean }) {
+  const className = truncate ? "min-w-0 truncate" : "max-w-full break-all whitespace-normal"
+  if (!to || !onComposeTo) {
+    return <bdi dir="ltr" className={className} title={address}>{address}</bdi>
+  }
+  const label = uiText("给 {0} 写新邮件", [address])
+  return (
+    <Button
+      type="button"
+      variant="link"
+      dir="ltr"
+      className={cn("inline h-auto p-0 text-left align-baseline text-xs font-normal text-brand", className)}
+      title={label}
+      aria-label={label}
+      onClick={() => onComposeTo(to)}
+    >
+      {address}
+    </Button>
+  )
+}
+
+// 星标、标签和列表勾选不影响收件人。按原始地址数组复用解析结果和展开状态。
+const MessageRecipients = React.memo(function MessageRecipients({
+  to: rawTo,
+  cc: rawCc,
+  bcc: rawBcc,
+  deliveredTo: rawDeliveredTo,
+  onComposeTo,
+}: Pick<MailMessage, "to" | "cc" | "bcc"> & AddressActions & { deliveredTo: string }) {
+  useUiLanguage()
+  const to = cleanAddressList(rawTo)
+  const cc = cleanAddressList(rawCc)
+  const bcc = cleanAddressList(rawBcc)
+  const deliveredTo = extractAddress(rawDeliveredTo)
+  // 投递地址已经出现在收件人里就不再重复一行；只有别名/密送投递才补出来。
+  const showDeliveredTo =
+    Boolean(deliveredTo) &&
+    ![to, cc, bcc].some((list) => list.some((address) => sameEmailAddress(address, deliveredTo)))
+  return (
+    <>
+      <div className="flex min-w-0 items-baseline gap-1.5">
+        <span className="shrink-0 text-muted-foreground">{uiText("收件人")}</span>
+        <AddressList values={to} label={uiText("收件人")} onComposeTo={onComposeTo} />
+      </div>
+      {cc.length > 0 && (
+        <div className="flex min-w-0 items-baseline gap-1.5">
+          <span className="shrink-0 text-muted-foreground">{uiText("抄送")}</span>
+          <AddressList values={cc} label={uiText("抄送")} onComposeTo={onComposeTo} />
+        </div>
+      )}
+      {bcc.length > 0 && (
+        <div className="flex min-w-0 items-baseline gap-1.5">
+          <span className="shrink-0 text-muted-foreground">{uiText("密送")}</span>
+          <AddressList values={bcc} label={uiText("密送")} onComposeTo={onComposeTo} />
+        </div>
+      )}
+      {showDeliveredTo && (
+        <div className="flex min-w-0 items-baseline gap-1.5">
+          <span className="shrink-0 text-muted-foreground">{uiText("投递邮箱")}</span>
+          <span className="break-all text-foreground/80">{deliveredTo}</span>
+        </div>
+      )}
+    </>
+  )
+})
+
+const MessageMetaPanel = React.memo(function MessageMetaPanel({
   message,
+  onSearchSender,
+  onComposeTo,
+  attachmentTarget,
   availableLabels,
   onAddLabel,
   onRemoveLabel,
   labelPending,
-}: {
+}: AddressActions & {
   message: MailMessage
+  attachmentTarget?: React.RefObject<HTMLDivElement | null>
+  onSearchSender: (query: string) => void
   availableLabels?: MailLabel[]
-  onAddLabel?: (label: MailLabel) => void
-  onRemoveLabel?: (labelId: string) => void
+  onAddLabel?: (message: MailMessage, label: MailLabel) => void
+  onRemoveLabel?: (message: MailMessage, labelId: string) => void
   labelPending?: boolean
 }) {
   useUiLanguage()
 
+  const attachmentCount = React.useMemo(
+    () => attachmentTarget && message.attachments
+      ? filterMailAttachments(
+          { id: message.id, externalAccountId: message.externalAccountId },
+          message.attachments,
+          ""
+        ).total
+      : 0,
+    [attachmentTarget, message.id, message.externalAccountId, message.attachments]
+  )
   const fromName = senderDisplayName(message)
   const fromAddressRaw = senderAddress(message)
+  const fromInput = readerAddressInput([extractAddress(message.from)])
+  const senderQuery = senderSearchQuery(message.from)
+  const replyTo = distinctReplyTo(message.replyTo, fromAddressRaw)
   const fromAddress = fromAddressRaw || uiText("未知发件人地址")
-  const to = cleanAddressList(message.to)
-  const cc = cleanAddressList(message.cc)
-  const bcc = cleanAddressList(message.bcc)
-  const deliveredTo = extractAddress(message.recipientAddress || message.mailboxAddress || "")
-  // 投递地址已经出现在收件人里就不再重复一行；只有别名/密送投递才补出来。
-  const showDeliveredTo = Boolean(deliveredTo) && !to.includes(deliveredTo)
   const showSentAt = Boolean(message.sentAt) && !sameMailTime(message.sentAt, message.receivedAt)
   const labels = message.labels || []
   const canManageLabels = Boolean(availableLabels && onAddLabel && onRemoveLabel)
@@ -823,31 +1063,54 @@ export function MessageMetaPanel({
             {formatDateTime(message.receivedAt)}
           </span>
         </div>
-        <div className="mt-0.5 truncate text-xs text-muted-foreground" title={fromAddress}>
-          {fromAddress}
+        <div className="mt-0.5 flex min-w-0 items-center gap-1 text-xs text-muted-foreground">
+          <ReaderAddress address={fromAddress} to={fromInput} onComposeTo={onComposeTo} truncate />
+          {fromAddressRaw && (
+            <CopyAddress label={uiText("复制发件人地址")} value={readerAddressInput([fromAddressRaw])} />
+          )}
+          {senderQuery && (
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              title={uiText("搜索发件人地址")}
+              aria-label={uiText("搜索发件人地址")}
+              className="size-6 shrink-0 [&_svg]:size-3.5"
+              onClick={() => onSearchSender(senderQuery)}
+            >
+              <Search />
+            </Button>
+          )}
         </div>
-        <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs leading-5">
-          <div className="flex min-w-0 items-baseline gap-1.5">
-            <span className="shrink-0 text-muted-foreground">{uiText("收件人")}</span>
-            <AddressList values={to} empty={uiText("未填写收件人")} />
+        {replyTo && (
+          <div className="mt-0.5 flex min-w-0 items-center gap-1.5 text-xs">
+            <span className="shrink-0 text-muted-foreground" title="Reply-To">
+              {uiText("回复地址")}
+            </span>
+            <ReaderAddress address={replyTo} to={replyTo} onComposeTo={onComposeTo} />
+            <CopyAddress label={uiText("复制回复地址")} value={replyTo} />
           </div>
-          {cc.length > 0 && (
-            <div className="flex min-w-0 items-baseline gap-1.5">
-              <span className="shrink-0 text-muted-foreground">{uiText("抄送")}</span>
-              <AddressList values={cc} />
-            </div>
-          )}
-          {bcc.length > 0 && (
-            <div className="flex min-w-0 items-baseline gap-1.5">
-              <span className="shrink-0 text-muted-foreground">{uiText("密送")}</span>
-              <AddressList values={bcc} />
-            </div>
-          )}
-          {showDeliveredTo && (
-            <div className="flex min-w-0 items-baseline gap-1.5">
-              <span className="shrink-0 text-muted-foreground">{uiText("投递邮箱")}</span>
-              <span className="break-all text-foreground/80">{deliveredTo}</span>
-            </div>
+        )}
+        <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs leading-5">
+          <MessageRecipients
+            onComposeTo={onComposeTo}
+            to={message.to}
+            cc={message.cc}
+            bcc={message.bcc}
+            deliveredTo={message.recipientAddress || message.mailboxAddress || ""}
+          />
+          {attachmentTarget && attachmentCount > 0 && (
+            <Button
+              type="button"
+              variant="link"
+              size="sm"
+              className="h-6 gap-1 px-0 text-xs"
+              aria-label={uiText("跳转到附件，共 {0} 个", [attachmentCount])}
+              onClick={() => focusReaderSection(attachmentTarget.current)}
+            >
+              <Paperclip />
+              {uiText("{0} 个附件", [attachmentCount])}
+            </Button>
           )}
           {showSentAt && (
             <div className="flex min-w-0 items-baseline gap-1.5">
@@ -877,7 +1140,7 @@ export function MessageMetaPanel({
                         type="button"
                         variant="ghost"
                         className="label-badge-delete -mr-0.5 flex h-3.5 w-3.5 items-center justify-center rounded-full p-0 hover:bg-muted [&_svg]:size-2.5"
-                        onClick={() => onRemoveLabel(label.id)}
+                        onClick={() => onRemoveLabel(message, label.id)}
                         disabled={labelPending}
                         aria-label={uiText("移除标签 {0}", [label.name])}
                       >
@@ -900,33 +1163,13 @@ export function MessageMetaPanel({
                     </Button>
                   </DropdownMenuTrigger>
                   <DropdownMenuContent align="start" className="w-48">
-                    {availableLabels.length === 0 && (
-                      <DropdownMenuItem disabled>{uiText("请先在侧栏新建标签")}</DropdownMenuItem>
-                    )}
-                    {availableLabels.map((label) => {
-                      const active = labels.some(
-                        (l) =>
-                          l.id === label.id ||
-                          l.name.trim().toLowerCase() === label.name.trim().toLowerCase()
-                      )
-                      return (
-                        <DropdownMenuCheckboxItem
-                          key={label.id}
-                          checked={active}
-                          onSelect={(event) => {
-                            event.preventDefault()
-                            if (active) onRemoveLabel(label.id)
-                            else onAddLabel(label)
-                          }}
-                        >
-                          <span
-                            className="mr-2 h-2.5 w-2.5 rounded-[2px]"
-                            style={{ backgroundColor: labelDotColor(label) }}
-                          />
-                          <span>{label.name}</span>
-                        </DropdownMenuCheckboxItem>
-                      )
-                    })}
+                    <MessageLabelOptions
+                      labels={labels}
+                      availableLabels={availableLabels}
+                      labelPending={labelPending}
+                      onAddLabel={(label) => onAddLabel(message, label)}
+                      onRemoveLabel={(labelId) => onRemoveLabel(message, labelId)}
+                    />
                   </DropdownMenuContent>
                 </DropdownMenu>
               )}
@@ -936,15 +1179,108 @@ export function MessageMetaPanel({
       </div>
     </div>
   )
+})
+
+// 放在 Radix 的 Portal 内部，关闭菜单时无需为每个可选标签构造元素。
+function MessageLabelOptions({
+  labels,
+  availableLabels,
+  labelPending,
+  onAddLabel,
+  onRemoveLabel,
+}: {
+  labels: MailLabel[]
+  availableLabels: MailLabel[]
+  labelPending?: boolean
+  onAddLabel: (label: MailLabel) => void
+  onRemoveLabel: (labelId: string) => void
+}) {
+  if (!availableLabels.length) {
+    return <DropdownMenuItem disabled>{uiText("请先在侧栏新建标签")}</DropdownMenuItem>
+  }
+  const hasLabel = mailLabelMembership(labels)
+  return availableLabels.map((label) => {
+    const active = hasLabel(label)
+    return (
+      <DropdownMenuCheckboxItem
+        key={label.id}
+        checked={active}
+        disabled={labelPending}
+        onSelect={(event) => {
+          event.preventDefault()
+          if (active) onRemoveLabel(label.id)
+          else onAddLabel(label)
+        }}
+      >
+        <span
+          className="mr-2 h-2.5 w-2.5 rounded-[2px]"
+          style={{ backgroundColor: labelDotColor(label) }}
+        />
+        <span>{label.name}</span>
+      </DropdownMenuCheckboxItem>
+    )
+  })
 }
 
-function AddressList({ values, empty = "无" }: { values: string[]; empty?: string }) {
-  useUiLanguage()
-
-  if (values.length === 0) return <span className="text-muted-foreground/70">{empty}</span>
+function CopyAddress({ label, value }: { label: string; value: string | undefined }) {
   return (
-    <span className="min-w-0 break-all text-foreground/80" title={values.join(", ")}>
-      {values.join(", ")}
-    </span>
+    <Button
+      variant="ghost"
+      size="icon"
+      type="button"
+      className="size-6 shrink-0 text-muted-foreground [&_svg]:size-3.5"
+      title={label}
+      aria-label={label}
+      onClick={async () => {
+        if (!value) {
+          toast({ title: uiText("地址格式不完整，请核对后手动复制") })
+          return
+        }
+        const copied = await copyToClipboard(value)
+        toast({ title: uiText(copied ? "邮箱地址已复制" : "复制失败，请手动选择地址") })
+      }}
+    >
+      <Copy />
+    </Button>
+  )
+}
+
+function AddressList({ values, label, onComposeTo }: AddressActions & { values: string[]; label: string }) {
+  const [expanded, setExpanded] = React.useState(false)
+  const listId = React.useId()
+  if (!values.length) {
+    return <span className="text-muted-foreground/70">{uiText("未填写收件人")}</span>
+  }
+  const foldable = values.length > 2
+  const visible = foldable && !expanded ? values.slice(0, 1) : values
+  return (
+    <div className="flex min-w-0 items-baseline gap-1">
+      <span id={listId} className="min-w-0 break-all text-foreground/80">
+        {visible.map((address, index) => (
+          <React.Fragment key={index}>
+            {index > 0 && ", "}
+            <ReaderAddress address={address} to={readerAddressInput([address])} onComposeTo={onComposeTo} />
+          </React.Fragment>
+        ))}
+      </span>
+      {foldable && (
+        <Button
+          type="button"
+          variant="link"
+          size="sm"
+          aria-controls={listId}
+          aria-expanded={expanded}
+          aria-label={uiText(expanded ? "收起{0}" : "展开全部{1}个{0}地址", [label, values.length])}
+          className="h-6 shrink-0 px-1 font-normal"
+          onClick={() => setExpanded((value) => !value)}
+        >
+          {expanded ? uiText("收起") : uiText("等 {0} 人", [values.length])}
+        </Button>
+      )}
+      <CopyAddress
+        label={uiText(values.length > 1 ? "复制全部{0}地址" : "复制{0}地址", [label])}
+        value={readerAddressInput(values)}
+      />
+    </div>
   )
 }

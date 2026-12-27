@@ -38,6 +38,14 @@ export function BackupEncryptionSettings({
   const [error, setError] = React.useState("")
   const busy = React.useRef(false)
   const formId = React.useId()
+  function refreshEncryption() {
+    return Promise.all([
+      client.invalidateQueries({ queryKey: ["admin", "backup-encryption", userId] }),
+      client.invalidateQueries({ queryKey: ["admin", "backup-capabilities", userId] }),
+      client.invalidateQueries({ queryKey: ["admin", "backup-schedules", userId] }),
+    ])
+  }
+
   async function submit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault()
     if (!editor || busy.current) return
@@ -50,6 +58,8 @@ export function BackupEncryptionSettings({
       password: String(fields.get("backupPassword") || ""),
       confirmPassword: String(fields.get("confirmPassword") || ""),
     }
+    // 不能用 input.maxLength：它按 UTF-16 码元截断粘贴，两次粘贴甚至会得到
+    // 相同的短密码。保留完整输入，按接口要求校验 8–128 个 Unicode 码点。
     if (!validNewBackupPassword(payload.password) || payload.password !== payload.confirmPassword) {
       setError(
         uiText(
@@ -65,15 +75,14 @@ export function BackupEncryptionSettings({
       await api.saveBackupEncryptionConfiguration(payload)
       form.reset()
       setEditor(null)
-      await Promise.all([
-        client.invalidateQueries({ queryKey: ["admin", "backup-encryption", userId] }),
-        client.invalidateQueries({ queryKey: ["admin", "backup-capabilities", userId] }),
-        client.invalidateQueries({ queryKey: ["admin", "backup-schedules", userId] }),
-      ])
+      await refreshEncryption()
     } catch (cause) {
       setError(errorMessage(cause))
       if (cause instanceof ApiError && cause.status === 409) {
+        // 另一个管理员已改密。丢弃旧表单，重新读取版本和依赖该版本的计划能力。
+        form.reset()
         setEditor(null)
+        await refreshEncryption()
       }
     } finally {
       busy.current = false
@@ -98,7 +107,13 @@ export function BackupEncryptionSettings({
           type="button"
           variant="outline"
           size="sm"
-          disabled={!editable || !configuration.data || configuration.isError || pending}
+          disabled={
+            !editable ||
+            !configuration.data ||
+            configuration.isError ||
+            configuration.isFetching ||
+            pending
+          }
           onClick={() => {
             setError("")
             setEditor({ snapshot: configuration.data! })
@@ -175,7 +190,6 @@ export function BackupEncryptionSettings({
                   id={`${formId}-new`}
                   name="backupPassword"
                   required
-                  maxLength={128}
                   autoComplete="new-password"
                   disabled={pending}
                 />
@@ -186,7 +200,6 @@ export function BackupEncryptionSettings({
                   id={`${formId}-confirm`}
                   name="confirmPassword"
                   required
-                  maxLength={128}
                   autoComplete="new-password"
                   disabled={pending}
                 />

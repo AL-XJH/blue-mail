@@ -68,8 +68,7 @@ func (a *App) handleOpenAPIDeliveryWebhook(w http.ResponseWriter, r *http.Reques
 	}
 	// 第三方（邮局/中继）的回执里常带自家扩展字段，DisallowUnknownFields 会让
 	// 整批 100 条有效回执因为一个陌生键一起 400。这里只求解析出认识的字段。
-	dec := json.NewDecoder(strings.NewReader(string(body)))
-	if err := dec.Decode(&payload); err != nil || len(payload.Events) == 0 || len(payload.Events) > 100 {
+	if err := json.Unmarshal(body, &payload); err != nil || len(payload.Events) == 0 || len(payload.Events) > 100 {
 		badRequest(w, errors.New("events must contain between 1 and 100 items"))
 		return
 	}
@@ -121,40 +120,48 @@ func (a *App) storeDeliveryEvent(r *http.Request, tx *sql.Tx, event deliveryWebh
 	event.QueueID = strings.TrimSpace(event.QueueID)
 	event.MessageID = strings.TrimSpace(event.MessageID)
 	event.RFCMessageID = strings.TrimSpace(event.RFCMessageID)
-	event.Recipient = normalizeEmail(event.Recipient)
+	// Match the envelope's case-insensitive deduplication key. Local mailbox
+	// normalization would collapse distinct addresses such as O'Brien and OBrien.
+	recipientKey := strings.ToLower(strings.TrimSpace(event.Recipient))
+	if strings.ContainsAny(event.Recipient, "\r\n") || !validRecipientAddress(recipientKey) {
+		return false, fmt.Errorf("%w: invalid recipient", errDeliveryEventInvalid)
+	}
 	event.Status = strings.ToLower(strings.TrimSpace(event.Status))
-	if event.ID == "" || len(event.ID) > 200 || event.Provider == "" || len(event.Provider) > 80 || event.Recipient == "" || len(event.Recipient) > 320 || len(event.Reason) > 2000 || !validDeliveryEventStatus(event.Status) {
+	if event.ID == "" || len(event.ID) > 200 || event.Provider == "" || len(event.Provider) > 80 || len(event.Reason) > 2000 || !validDeliveryEventStatus(event.Status) {
 		return false, fmt.Errorf("%w: missing or out-of-range required fields", errDeliveryEventInvalid)
 	}
 	if event.QueueID == "" && event.MessageID == "" && event.RFCMessageID == "" {
 		return false, fmt.Errorf("%w: queueId, messageId, or rfcMessageId is required", errDeliveryEventInvalid)
 	}
 	occurredAt, err := time.Parse(time.RFC3339Nano, event.OccurredAt)
-	if err != nil {
-		return false, fmt.Errorf("%w: occurredAt must be an RFC3339 timestamp", errDeliveryEventInvalid)
+	// queueTimestamp stores UTC and reserves the zero instant for missing data.
+	occurredAt = occurredAt.UTC()
+	if err != nil || occurredAt.IsZero() || occurredAt.Year() < 0 || occurredAt.Year() > 9999 {
+		return false, fmt.Errorf("%w: occurredAt must be an RFC3339 timestamp representable in UTC", errDeliveryEventInvalid)
 	}
-	var queueID, sentMessageID, rfcMessageID string
+	var queueID, sentMessageID, rfcMessageID, recipientsJSON, mailboxID string
 	// 三次点查代替一条 OR：`a=? OR b=? OR c=?` 在 SQLite 里只能全表扫，
 	// 每条 provider 回执都会扫完整张 send_queue。按 id → sent_message_id →
 	// message_id 的顺序查，每个条件都能走索引。
+	const selectQueue = `SELECT id,sent_message_id,message_id,recipients_json,mailbox_id FROM send_queue WHERE `
 	found := false
-	for _, lookup := range []struct {
-		query string
-		value string
-	}{
-		{`SELECT id,sent_message_id,message_id FROM send_queue WHERE id=? ORDER BY created_at DESC LIMIT 1`, event.QueueID},
-		{`SELECT id,sent_message_id,message_id FROM send_queue WHERE sent_message_id=? ORDER BY created_at DESC LIMIT 1`, event.MessageID},
-		{`SELECT id,sent_message_id,message_id FROM send_queue WHERE message_id=? ORDER BY created_at DESC LIMIT 1`, event.RFCMessageID},
+	for _, lookup := range []struct{ query, value string }{
+		{selectQueue + "id=?", event.QueueID},
+		{selectQueue + "sent_message_id=? ORDER BY created_at DESC LIMIT 1", event.MessageID},
+		{selectQueue + "message_id=? ORDER BY created_at DESC LIMIT 1", event.RFCMessageID},
 	} {
-		if strings.TrimSpace(lookup.value) == "" {
+		if lookup.value == "" {
 			continue
 		}
-		if scanErr := tx.QueryRowContext(r.Context(), lookup.query, lookup.value).Scan(&queueID, &sentMessageID, &rfcMessageID); scanErr == nil {
-			found = true
-			break
-		} else if !errors.Is(scanErr, sql.ErrNoRows) {
-			return false, scanErr
+		err := tx.QueryRowContext(r.Context(), lookup.query, lookup.value).Scan(&queueID, &sentMessageID, &rfcMessageID, &recipientsJSON, &mailboxID)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
 		}
+		if err != nil {
+			return false, err
+		}
+		found = true
+		break
 	}
 	if !found {
 		return false, fmt.Errorf("%w: send item not found", errDeliveryEventSkipped)
@@ -162,13 +169,11 @@ func (a *App) storeDeliveryEvent(r *http.Request, tx *sql.Tx, event deliveryWebh
 	if (event.QueueID != "" && event.QueueID != queueID) || (event.MessageID != "" && event.MessageID != sentMessageID) || (event.RFCMessageID != "" && event.RFCMessageID != rfcMessageID) {
 		return false, fmt.Errorf("%w: delivery event identifiers do not refer to the same send item", errDeliveryEventSkipped)
 	}
-	var recipientsJSON string
-	if err := tx.QueryRowContext(r.Context(), `SELECT recipients_json FROM send_queue WHERE id=?`, queueID).Scan(&recipientsJSON); err != nil {
-		return false, errors.New("send item not found")
-	}
 	foundRecipient := false
 	for _, recipient := range jsonDecodeSlice(recipientsJSON) {
-		if normalizeEmail(recipient) == event.Recipient {
+		if strings.ToLower(recipient) == recipientKey {
+			// Use the queued spelling for storage and outbound status notifications.
+			event.Recipient = recipient
 			foundRecipient = true
 			break
 		}
@@ -179,19 +184,18 @@ func (a *App) storeDeliveryEvent(r *http.Request, tx *sql.Tx, event deliveryWebh
 	id := newID("dev")
 	createdAt := a.now().UTC()
 	reason := strings.TrimSpace(event.Reason)
-	query := insertIgnoreSQL(databaseDriverSQLite, `INSERT INTO delivery_events(id,external_id,provider,queue_id,sent_message_id,rfc_message_id,recipient,status,reason,occurred_at,created_at)
+	query := insertIgnoreSQL(a.config().DBDriver, `INSERT INTO delivery_events(id,external_id,provider,queue_id,sent_message_id,rfc_message_id,recipient,status,reason,occurred_at,created_at)
 		VALUES(?,?,?,?,?,?,?,?,?,?,?)`, `(provider,external_id)`)
 	res, err := tx.ExecContext(r.Context(), query, id, event.ID, event.Provider, queueID, sentMessageID, rfcMessageID, event.Recipient, event.Status, reason, queueTimestamp(occurredAt.UTC()), queueTimestamp(createdAt))
 	if err != nil {
 		return false, err
 	}
-	n, _ := res.RowsAffected()
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
 	if n > 0 {
 		item := DeliveryEvent{ID: id, ExternalID: event.ID, Provider: event.Provider, QueueID: queueID, MessageID: sentMessageID, RFCMessageID: rfcMessageID, Recipient: event.Recipient, Status: event.Status, Reason: reason, OccurredAt: occurredAt.UTC(), CreatedAt: createdAt}
-		var mailboxID string
-		if err := tx.QueryRowContext(r.Context(), `SELECT mailbox_id FROM send_queue WHERE id=?`, queueID).Scan(&mailboxID); err != nil {
-			return false, err
-		}
 		if err := a.enqueueStatusWebhook(r.Context(), tx, "delivery:"+event.Provider+":"+event.ID, "delivery."+event.Status, mailboxID, item); err != nil {
 			// 状态 webhook 是旁路通知：它写不进去不能让整批投递回执回滚，
 			// 否则 provider 重试同一批、同一条事件永远卡住所有回执。
@@ -331,53 +335,80 @@ func (a *App) applyDeliveryStatusBatch(ctx context.Context, statuses []openAPISe
 		return err
 	}
 	defer rows.Close()
-	events := make(map[string][]openAPIRecipientStatus, len(messageIDs)+len(queueIDs))
+	// Keep queue-only lookups separate from message IDs. Rows arrive newest
+	// first, so retain only the latest receipt for each recipient.
+	type lookup struct{ messageID, queueID string }
+	type receiptKey struct {
+		lookup
+		recipient string
+	}
+	events := make(map[lookup][]openAPIRecipientStatus, len(messageIDs)+len(queueIDs))
+	seen := make(map[receiptKey]bool)
+	add := func(key lookup, item openAPIRecipientStatus) {
+		k := receiptKey{key, item.Recipient}
+		if !seen[k] {
+			seen[k] = true
+			events[key] = append(events[key], item)
+		}
+	}
 	for rows.Next() {
-		var messageID, queueID string
+		var messageID, queueID, occurredAt string
 		var item openAPIRecipientStatus
-		var occurredAt string
 		if err := rows.Scan(&messageID, &queueID, &item.Recipient, &item.Status, &item.Reason, &item.Provider, &occurredAt); err != nil {
 			return err
 		}
 		item.OccurredAt = parseTime(occurredAt)
-		key := messageID
-		if strings.TrimSpace(key) == "" {
-			key = queueID
+		if seenMessages[messageID] {
+			add(lookup{messageID: messageID}, item)
 		}
-		events[key] = append(events[key], item)
+		if seenQueues[queueID] {
+			add(lookup{queueID: queueID}, item)
+		}
 	}
 	if err := rows.Err(); err != nil {
 		return err
 	}
 	for i := range statuses {
-		key := statuses[i].MessageID
-		if strings.TrimSpace(key) == "" {
-			key = statuses[i].QueueID
+		key := lookup{messageID: strings.TrimSpace(statuses[i].MessageID)}
+		if key.messageID == "" {
+			key.queueID = strings.TrimSpace(statuses[i].QueueID)
 		}
-		if strings.TrimSpace(key) != "" {
-			applyDeliveryStatusEvents(&statuses[i], events[key])
+		if items := events[key]; len(items) > 0 {
+			applyDeliveryStatusEvents(&statuses[i], items)
 		}
 	}
 	return nil
 }
 
 func applyDeliveryStatusEvents(status *openAPISendStatus, events []openAPIRecipientStatus) {
-	seen := map[string]bool{}
-	counts := map[string]int{}
-	statuses := make([]openAPIRecipientStatus, 0, len(status.Recipients))
-	for _, item := range events {
-		if seen[item.Recipient] {
-			continue
-		}
-		seen[item.Recipient] = true
-		statuses = append(statuses, item)
-		counts[item.Status]++
-	}
-	status.RecipientStatuses = append(status.RecipientStatuses, statuses...)
-	if len(status.RecipientStatuses) == 0 {
+	status.RecipientStatuses = events
+	// The queue lists only external recipients. Local successes cannot count
+	// toward SMTP completion, but a terminal failure on either side wins.
+	if status.Status == sendQueueStatusFailed && status.MaxAttempts > 0 && status.AttemptCount >= status.MaxAttempts {
 		return
 	}
-	if len(status.RecipientStatuses) < len(status.Recipients) || len(counts) > 1 {
+	counts := map[string]int{}
+	external := 0
+	localDelivered := false
+	for _, item := range events {
+		if item.Status == "failed" {
+			status.Status = sendQueueStatusFailed
+			return
+		}
+		if item.Provider == "local" {
+			localDelivered = localDelivered || item.Status == "delivered"
+			continue
+		}
+		counts[item.Status]++
+		external++
+	}
+	if external == 0 {
+		if status.QueueID == "" && localDelivered {
+			status.Status = "delivered"
+		}
+		return
+	}
+	if external < len(status.Recipients) || len(counts) > 1 {
 		status.Status = "partial"
 		return
 	}

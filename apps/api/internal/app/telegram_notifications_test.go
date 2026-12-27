@@ -48,6 +48,8 @@ func loginTelegramTestAdmin(t *testing.T, a *App) (*httptest.Server, *testClient
 
 func TestTelegramSettingsEncryptsTokenAndSupportsTestDelivery(t *testing.T) {
 	a := newTelegramTestApp(t)
+	clock := time.Date(2026, time.December, 26, 12, 0, 0, 0, time.UTC)
+	a.setNow(func() time.Time { return clock })
 	var mu sync.Mutex
 	requests := []map[string]any{}
 	telegram := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -104,8 +106,19 @@ func TestTelegramSettingsEncryptsTokenAndSupportsTestDelivery(t *testing.T) {
 	if code := client.do("GET", "/api/me/telegram", nil, &afterTest); code != http.StatusOK || afterTest.LastDeliveredAt == nil {
 		t.Fatalf("settings after test code=%d settings=%+v", code, afterTest)
 	}
-	if code := client.do("POST", "/api/me/telegram/test", nil, nil); code != http.StatusTooManyRequests {
-		t.Fatalf("second test delivery code=%d, want 429", code)
+	req, err := http.NewRequest(http.MethodPost, client.server.URL+"/api/me/telegram/test", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.AddCookie(client.cookie)
+	resp, err := client.server.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusTooManyRequests || resp.Header.Get("Retry-After") != "10" {
+		t.Fatalf("second test delivery status=%d Retry-After=%q, want 429 and 10", resp.StatusCode, resp.Header.Get("Retry-After"))
 	}
 	mu.Lock()
 	defer mu.Unlock()
@@ -138,6 +151,11 @@ func TestTelegramRuleOutboxIsIdempotentAndRetriesRateLimit(t *testing.T) {
 		if requestCount == 1 {
 			w.WriteHeader(http.StatusTooManyRequests)
 			_, _ = io.WriteString(w, `{"ok":false,"description":"Too Many Requests","parameters":{"retry_after":2}}`)
+			return
+		}
+		if requestCount == 2 {
+			w.Header().Set("Retry-After", "181")
+			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
 		_, _ = io.WriteString(w, `{"ok":true,"result":{}}`)
@@ -198,6 +216,16 @@ func TestTelegramRuleOutboxIsIdempotentAndRetriesRateLimit(t *testing.T) {
 		t.Fatalf("attempts=%d next=%s", attempts, nextAttempt)
 	}
 	now = now.Add(2 * time.Second)
+	if err := a.processDueTelegramNotifications(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.db.QueryRow(`SELECT attempt_count,next_attempt_at FROM telegram_notification_outbox`).Scan(&attempts, &nextAttempt); err != nil {
+		t.Fatal(err)
+	}
+	if attempts != 2 || !parseTime(nextAttempt).Equal(now.Add(181*time.Second)) {
+		t.Fatalf("gateway failure attempts=%d next=%s", attempts, nextAttempt)
+	}
+	now = now.Add(181 * time.Second)
 	if err := a.processDueTelegramNotifications(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -619,5 +647,92 @@ func TestTelegramCallAcceptsBooleanResult(t *testing.T) {
 	a.telegramAPIBaseURL = telegram.URL
 	if _, err := a.callTelegramAPI(context.Background(), testTelegramBotToken, "setWebhook", map[string]any{}); err != nil {
 		t.Fatalf("setWebhook boolean result rejected: %v", err)
+	}
+}
+
+func TestTelegramAPIKeepsRequestsAndCredentialsAtConfiguredEndpoint(t *testing.T) {
+	a := newTelegramTestApp(t)
+	forwarded := make(chan struct{}, 1)
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		forwarded <- struct{}{}
+		json.NewEncoder(w).Encode(map[string]bool{"ok": true})
+	}))
+	defer other.Close()
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/sendMessage") {
+			http.Redirect(w, r, other.URL, http.StatusTemporaryRedirect)
+			return
+		}
+		w.WriteHeader(http.StatusUnauthorized)
+		json.NewEncoder(w).Encode(map[string]any{"ok": false, "description": "Invalid request to " + r.URL.Path})
+	}))
+	defer api.Close()
+	a.telegramAPIBaseURL = api.URL
+	_, err := a.callTelegramAPI(t.Context(), testTelegramBotToken, "sendMessage", map[string]string{"text": "private notification"})
+	if err == nil || len(forwarded) != 0 {
+		t.Errorf("redirect err=%v forwarded=%d", err, len(forwarded))
+	}
+	_, err = a.callTelegramAPI(t.Context(), testTelegramBotToken, "getMe", nil)
+	if err == nil || strings.Contains(err.Error(), testTelegramBotToken) {
+		t.Error("provider error must not echo bot credentials")
+	}
+}
+
+func TestTelegramManualResendCooldownHint(t *testing.T) {
+	a := newTelegramTestApp(t)
+	start := a.now().UTC().Truncate(telegramNotificationManualCooldown).Add(9500 * time.Millisecond)
+	now := start
+	a.setNow(func() time.Time { return now })
+	_, client := loginTelegramTestAdmin(t, a)
+	user, mb := defaultAdminUserAndMailbox(t, a)
+	secret, err := a.encryptNotificationSecret(testTelegramBotToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	inbox, err := a.ensureFolder(ctx, mb.ID, "Inbox")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := a.insertMessage(ctx, storedMessage{MailboxID: mb.ID, FolderID: inbox, MessageUID: newID("uid"), MessageID: "<resend@example.test>", From: "sender@example.test", To: []string{mb.Address}, Subject: "manual", BodyText: "private mail", ReceivedAt: start, SentAt: start}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := "/api/mail/messages/" + id + "/telegram"
+	check := func(want int, after string) {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodPost, client.server.URL+path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.AddCookie(client.cookie)
+		resp, err := client.server.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != want || resp.Header.Get("Retry-After") != after {
+			t.Fatalf("at %v code=%d Retry-After=%q want %d %q", now, resp.StatusCode, resp.Header.Get("Retry-After"), want, after)
+		}
+	}
+	check(http.StatusConflict, "")
+	if _, err := a.db.Exec("INSERT INTO telegram_notification_settings(user_id,bot_token_ciphertext,chat_id,enabled,created_at,updated_at) VALUES(?,?,'123',1,?,?)", user.ID, secret, queueTimestamp(now), queueTimestamp(now)); err != nil {
+		t.Fatal(err)
+	}
+	check(http.StatusOK, "")
+	check(http.StatusTooManyRequests, "10")
+	now = start.Add(1200 * time.Millisecond)
+	// 模拟已通过预检但在下一个固定窗口才执行 INSERT 的请求。
+	if added, err := a.enqueueTelegramNotification(ctx, user.ID, mb.ID, id, "manual:"+now.Truncate(telegramNotificationManualCooldown).Format("20060102150405"), true); err != nil || added {
+		t.Fatalf("cross-window duplicate added=%v err=%v", added, err)
+	}
+	check(http.StatusTooManyRequests, "9")
+	now = start.Add(telegramNotificationManualCooldown - time.Nanosecond)
+	check(http.StatusTooManyRequests, "1")
+	now = start.Add(telegramNotificationManualCooldown)
+	check(http.StatusOK, "")
+	var count int
+	if err := a.db.QueryRow("SELECT COUNT(*) FROM telegram_notification_outbox WHERE message_id=?", id).Scan(&count); err != nil || count != 2 {
+		t.Fatalf("count=%d err=%v", count, err)
 	}
 }

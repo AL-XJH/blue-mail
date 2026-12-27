@@ -2,6 +2,7 @@ import * as React from "react"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { Check, Copy, KeyRound, Pencil, RefreshCcw, ShieldCheck } from "lucide-react"
 import { api, type BackupDriveClientConfiguration } from "@/lib/api"
+import { copyToClipboard } from "@/lib/clipboard"
 import { uiText, useLanguage } from "@/lib/language"
 import { ApiError, errorMessage } from "@/lib/ui-errors"
 import { cn } from "@/lib/utils"
@@ -118,10 +119,9 @@ export function BackupDriveClientSettings({ userId }: { userId: string }) {
 
   async function copyRedirect() {
     if (!value.redirectUri) return
-    try {
-      await navigator.clipboard.writeText(value.redirectUri)
+    if (await copyToClipboard(value.redirectUri)) {
       setCopied(true)
-    } catch {
+    } else {
       setError("无法复制回调地址，请手动选择并复制")
     }
   }

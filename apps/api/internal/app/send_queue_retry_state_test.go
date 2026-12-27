@@ -54,10 +54,10 @@ func TestSendQueueListDistinguishesRetryBackoffFromTerminalFailure(t *testing.T)
 		MailboxID:  mailboxID,
 		MessageID:  "<queue-terminal@example.test>",
 		Source:     sendSourceWebmail,
-		MailFrom:   "sender@example.test",
-		HeaderFrom: "Sender <sender@example.test>",
+		MailFrom:   "admin@blue-mail.local",
+		HeaderFrom: "admin@blue-mail.local",
 		Recipients: []string{"permanent@example.test"},
-		MIMEBytes:  []byte("From: sender@example.test\r\nTo: permanent@example.test\r\nSubject: terminal\r\n\r\nbody\r\n"),
+		MIMEBytes:  []byte("From: admin@blue-mail.local\r\nTo: permanent@example.test\r\nSubject: terminal\r\n\r\nbody\r\n"),
 		Now:        a.now().UTC(),
 	})
 	if err != nil {

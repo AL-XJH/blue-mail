@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -171,5 +172,218 @@ func TestPurgeUserRemovesPreferencesAndAvatar(t *testing.T) {
 	}
 	if _, err := os.Stat(avatar); !os.IsNotExist(err) {
 		t.Fatalf("avatar file still present: %v", err)
+	}
+}
+
+func TestAdminPurgeCleanupPreservesRecreatedMaildir(t *testing.T) {
+	for _, kind := range []string{"mailbox", "user"} {
+		t.Run(kind, func(t *testing.T) {
+			a := newTestApp(t)
+			stopTestWorkers(a)
+			ctx := t.Context()
+			user, mb := defaultAdminUserAndMailbox(t, a)
+			root := t.TempDir()
+			a.updateConfig(func(c *Config) { c.MaildirRoot = root })
+			var domain string
+			if err := a.db.QueryRow("SELECT name FROM domains WHERE id=?", mb.DomainID).Scan(&domain); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(root, domain, mb.LocalPart, "Maildir", "new", "message")
+			write := func(file, body string) {
+				t.Helper()
+				if err := os.MkdirAll(filepath.Dir(file), 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(file, []byte(body), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			write(path, "old")
+			folder, err := a.ensureFolder(ctx, mb.ID, "Inbox")
+			if err != nil {
+				t.Fatal(err)
+			}
+			id, err := a.insertMessage(ctx, storedMessage{MailboxID: mb.ID, FolderID: folder, MessageUID: newID("uid"), MessageID: "<purge@example.test>", From: "old@example.test", To: []string{mb.Address}, SentAt: a.now(), ReceivedAt: a.now(), RawPath: path}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			attachment := filepath.Join(a.config().DataDir, "attachments", id, "old.txt")
+			write(attachment, "old attachment")
+			var cleanup func()
+			if kind == "mailbox" {
+				cleanup, err = a.deleteMailboxRecord(ctx, mb.ID, user.ID)
+			} else {
+				cleanup, err = a.purgeUserMailDataRecord(ctx, user.ID)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(path); !os.IsNotExist(err) {
+				t.Fatal("old maildir still present", err)
+			}
+			// A new delivery at the same address can reuse the old relative path
+			// while the caller has released collectionMu but cleanup is still pending.
+			write(path, "new")
+			cleanup()
+			if body, err := os.ReadFile(path); err != nil || string(body) != "new" {
+				t.Fatal("cleanup touched the replacement mailbox", err)
+			}
+			if _, err := os.Stat(attachment); !os.IsNotExist(err) {
+				t.Fatal("old attachment survived", err)
+			}
+			if files, err := os.ReadDir(filepath.Join(root, ".purged")); err != nil || len(files) != 0 {
+				t.Fatal("old maildir not removed", err)
+			}
+		})
+	}
+}
+
+func TestAdminPurgeRequiresMaildirIsolation(t *testing.T) {
+	for _, kind := range []string{"user", "mailbox"} {
+		t.Run(kind, func(t *testing.T) {
+			a := newTestApp(t)
+			stopTestWorkers(a)
+			user, mb := defaultAdminUserAndMailbox(t, a)
+			root := t.TempDir()
+			a.updateConfig(func(c *Config) { c.MaildirRoot = root })
+			var domain string
+			if err := a.db.QueryRow("SELECT name FROM domains WHERE id=?", mb.DomainID).Scan(&domain); err != nil {
+				t.Fatal(err)
+			}
+			base := filepath.Join(root, domain, mb.LocalPart)
+			if err := os.MkdirAll(base, 0700); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(base, "old-message")
+			if err := os.WriteFile(path, []byte("old"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(root, ".purged"), []byte("blocked"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			var err error
+			if kind == "user" {
+				err = a.purgeUserMailData(t.Context(), user.ID)
+			} else {
+				err = a.deleteMailboxWithFiles(t.Context(), mb.ID, user.ID)
+			}
+			if err == nil {
+				t.Fatal("deleted mailbox without moving old mail out of the delivery path")
+			}
+			if _, err := a.mailboxByID(t.Context(), mb.ID); err != nil {
+				t.Fatal(err)
+			}
+			if data, err := os.ReadFile(path); err != nil || string(data) != "old" {
+				t.Fatal("original mail not preserved", err)
+			}
+		})
+	}
+}
+
+func TestAdminPurgePartialQuarantineRestoresEarlierMaildirs(t *testing.T) {
+	a := newTestApp(t)
+	root := t.TempDir()
+	a.updateConfig(func(c *Config) { c.MaildirRoot = root })
+	first := filepath.Join(root, "example.test", "first")
+	if err := os.MkdirAll(first, 0700); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Stat(first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "example.test", "second"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.quarantineMaildirs([]mailboxPath{{domain: "example.test", localPart: "first"}, {domain: "example.test", localPart: "second"}}); err == nil {
+		t.Fatal("unexpected quarantine success")
+	}
+	if after, err := os.Stat(first); err != nil || !os.SameFile(before, after) {
+		t.Fatal("first maildir not restored", err)
+	}
+}
+
+func TestAdminDeleteRechecksMailboxOwnershipAndSession(t *testing.T) {
+	for _, kind := range []string{"mailbox", "user"} {
+		for _, change := range []string{"transfer", "logout", "rollback"} {
+			t.Run(kind+"/"+change, func(t *testing.T) {
+				a := newTestApp(t)
+				stopTestWorkers(a)
+				actor, mb := defaultAdminUserAndMailbox(t, a)
+				seedAdminTarget(t, a, 0)
+				if _, err := a.db.Exec("UPDATE mailboxes SET user_id='target' WHERE id=?", mb.ID); err != nil {
+					t.Fatal(err)
+				}
+				root := t.TempDir()
+				a.updateConfig(func(c *Config) { c.MaildirRoot = root })
+				var domain string
+				if err := a.db.QueryRow("SELECT name FROM domains WHERE id=?", mb.DomainID).Scan(&domain); err != nil {
+					t.Fatal(err)
+				}
+				base := filepath.Join(root, domain, mb.LocalPart)
+				if err := os.MkdirAll(base, 0700); err != nil {
+					t.Fatal(err)
+				}
+				path := filepath.Join(base, "keep")
+				if err := os.WriteFile(path, []byte("mail"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				route := "/api/admin/mailboxes/" + mb.ID
+				table := "mailboxes"
+				if kind == "user" {
+					route = "/api/admin/users/target"
+					table = "users"
+				}
+				req := httptest.NewRequest("DELETE", route, strings.NewReader(jsonEncode(map[string]string{"currentPassword": a.config().AdminPassword})))
+				req.Header.Set("Content-Type", "application/json")
+				cookie, err := a.insertSession(req, a.db, actor.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				req.AddCookie(cookie)
+				changed := false
+				instance := interleaveBeforeTransaction(t, a, func() {
+					changed = true
+					var err error
+					switch change {
+					case "transfer":
+						_, err = a.db.Exec("UPDATE mailboxes SET user_id=? WHERE id=?", actor.ID, mb.ID)
+					case "logout":
+						_, err = a.db.Exec("DELETE FROM sessions WHERE user_id=?", actor.ID)
+					case "rollback":
+						_, err = a.db.Exec("CREATE TRIGGER fail_purge BEFORE DELETE ON " + table + " BEGIN SELECT RAISE(ABORT,'synthetic'); END")
+					}
+					if err != nil {
+						t.Fatal(err)
+					}
+				})
+				w := httptest.NewRecorder()
+				instance.Router().ServeHTTP(w, req)
+				want := http.StatusConflict
+				if kind == "user" && change == "transfer" {
+					want = http.StatusOK
+				}
+				if change == "logout" {
+					want = http.StatusUnauthorized
+				}
+				if change == "rollback" {
+					want = http.StatusInternalServerError
+				}
+				if !changed || w.Code != want {
+					t.Fatalf("interleaved=%v returned %d want %d", changed, w.Code, want)
+				}
+				if data, err := os.ReadFile(path); err != nil || string(data) != "mail" {
+					t.Fatal("mail disappeared", err)
+				}
+				item, err := a.mailboxByID(t.Context(), mb.ID)
+				if err != nil || change == "transfer" && item.UserID != actor.ID {
+					t.Fatal("mailbox ownership lost", err)
+				}
+				var n int
+				if err := a.db.QueryRow("SELECT COUNT(*) FROM users WHERE id='target'").Scan(&n); err != nil || n != boolInt(want != http.StatusOK) {
+					t.Fatalf("target count=%d err=%v", n, err)
+				}
+			})
+		}
 	}
 }

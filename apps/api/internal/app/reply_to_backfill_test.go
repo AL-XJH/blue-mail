@@ -194,3 +194,59 @@ func TestReplyToHeaderReadIsBounded(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func BenchmarkReplyToBackfillCheckedMailbox(b *testing.B) {
+	a, ctx, _ := benchSeed(b, 5000)
+	stopTestWorkers(a)
+	root := b.TempDir()
+	a.updateConfig(func(c *Config) { c.MaildirRoot = root })
+	if _, err := a.db.Exec("UPDATE messages SET raw_path=?||id,reply_to_checked_path=?||id WHERE id LIKE 'bench-msg-%'", root+"/", root+"/"); err != nil {
+		b.Fatal(err)
+	}
+	if err := a.backfillMessageReplyTo(ctx); err != nil {
+		b.Fatal(err)
+	}
+	queries := countMailQueries(b, a)
+	b.ReportAllocs()
+	for b.Loop() {
+		if err := a.backfillMessageReplyTo(ctx); err != nil {
+			b.Fatal(err)
+		}
+	}
+	b.ReportMetric(float64(queries.Load())/float64(b.N), "queries/op")
+}
+
+func TestReplyToBackfillIndexesChangedPaths(t *testing.T) {
+	a, ctx, _ := benchSeed(t, 250)
+	stopTestWorkers(a)
+	root := t.TempDir()
+	a.updateConfig(func(c *Config) { c.MaildirRoot = root })
+	if _, err := a.db.Exec("UPDATE messages SET raw_path=?||id,reply_to_checked_path=?||id WHERE id LIKE 'bench-msg-%'", root+"/", root+"/"); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.backfillMessageReplyTo(ctx); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(root, "moved")
+	if err := os.WriteFile(path, []byte("Reply-To: new@example.test\r\n\r\nbody"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.db.Exec("UPDATE messages SET raw_path=? WHERE id='bench-msg-249'", path); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.db.Exec("ANALYZE messages"); err != nil {
+		t.Fatal(err)
+	}
+	var id, parent, unused int
+	var plan string
+	if err := a.db.QueryRow("EXPLAIN QUERY PLAN "+pendingReplyToPage, "").Scan(&id, &parent, &unused, &plan); err != nil || !strings.Contains(plan, "idx_messages_pending_reply_to") {
+		t.Fatalf("plan=%s err=%v", plan, err)
+	}
+	if err := a.backfillMessageReplyTo(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var reply string
+	if err := a.db.QueryRow("SELECT reply_to FROM messages WHERE id='bench-msg-249'").Scan(&reply); err != nil || reply != "new@example.test" {
+		t.Fatalf("reply=%q err=%v", reply, err)
+	}
+}

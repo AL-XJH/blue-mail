@@ -34,3 +34,20 @@ func TestSourceRelativeRejectsDrivePrefix(t *testing.T) {
 		}
 	}
 }
+
+func TestSourceRelativeAcceptsRootAndTrailingSeparator(t *testing.T) {
+	tests := []struct {
+		root string
+		name string
+		want string
+	}{
+		{root: "/", name: "/data/attachments/a.txt", want: "data/attachments/a.txt"},
+		{root: "/srv/data/", name: "/srv/data/attachments/a.txt", want: "attachments/a.txt"},
+	}
+	for _, test := range tests {
+		got, err := SourceRelative(test.root, test.name, "data")
+		if err != nil || got != test.want {
+			t.Errorf("SourceRelative(%q, %q) = %q, %v; want %q", test.root, test.name, got, err, test.want)
+		}
+	}
+}

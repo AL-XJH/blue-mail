@@ -4,24 +4,39 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"strings"
 	"time"
 
 	"blue-mail-api/internal/acmedns"
 )
 
-// renewDomainCertificate issues or renews the certificate with ACME DNS-01 and
-// stores the result. A failure is recorded in acmeLastError, and the previous
-// certificate stays in place.
 func (a *App) renewDomainCertificate(ctx context.Context) error {
+	return a.issueDomainCertificate(ctx, false, acmedns.Issue)
+}
+
+// Serialize orders, including the automatic eligibility check. Settings
+// edits remain available while the CA is processing the order.
+func (a *App) issueDomainCertificate(ctx context.Context, automatic bool, issue func(context.Context, acmedns.Options) (*acmedns.Result, error)) error {
 	a.certRenewMu.Lock()
 	defer a.certRenewMu.Unlock()
-	stored, err := a.readSystemSettingMap(ctx)
+	stored, err := a.readCertificateSettings(ctx)
 	if err != nil {
 		return errors.New("读取证书设置失败")
 	}
+	if automatic {
+		if certificateSourceOf(stored) != certSourceACMEDNS || stored[certKeyAutoRenew] != "true" {
+			return nil
+		}
+		if leaf, err := parseLeafCertificate(stored[certKeyChainPEM]); err == nil && !certificateNeedsRenewal(leaf.NotAfter, a.now().UTC()) {
+			return nil
+		}
+	}
 	if certificateSourceOf(stored) != certSourceACMEDNS {
-		return errors.New("只有来源为 ACME DNS-01 时才能续期")
+		return errors.New("只有来源为 ACME 时才能续期")
+	}
+	if strings.TrimSpace(a.config().NotificationSecretKey) == "" {
+		return a.recordCertificateError(ctx, "", errors.New("未配置 BLUE_MAIL_NOTIFICATION_SECRET_KEY，拒绝签发证书"))
 	}
 	challenge := certificateChallengeOf(stored)
 	token := a.openSettingSecret(stored[certKeyACMEToken])
@@ -39,7 +54,7 @@ func (a *App) renewDomainCertificate(ctx context.Context) error {
 		// same contact address.
 		accountKey = ""
 	}
-	result, err := acmedns.Issue(ctx, acmedns.Options{
+	result, issueErr := issue(ctx, acmedns.Options{
 		Domain:        stored[certKeyACMEDomain],
 		Email:         stored[certKeyACMEEmail],
 		AccountKeyPEM: []byte(accountKey),
@@ -51,8 +66,19 @@ func (a *App) renewDomainCertificate(ctx context.Context) error {
 			a.log.Warn(fmt.Sprintf(format, args...))
 		},
 	})
+	// Never publish an obsolete order or write its error over a newer
+	// manual installation, credential rotation or change of challenge.
+	a.settingsUpdateMu.Lock()
+	defer a.settingsUpdateMu.Unlock()
+	current, err := a.readCertificateSettings(ctx)
 	if err != nil {
-		return a.recordCertificateError(ctx, token, err)
+		return errors.New("读取证书设置失败")
+	}
+	if !maps.Equal(stored, current) {
+		return errors.New("证书设置已变更，已忽略本次签发结果")
+	}
+	if issueErr != nil {
+		return a.recordCertificateError(ctx, token, issueErr)
 	}
 	sealedKey, err := a.sealSettingSecret(string(result.PrivateKeyPEM))
 	if err != nil {
@@ -63,21 +89,21 @@ func (a *App) renewDomainCertificate(ctx context.Context) error {
 		return a.recordCertificateError(ctx, token, err)
 	}
 	chainPEM := strings.TrimSpace(string(result.CertificatePEM))
-	if err := writeTLSFiles(a.config().DataDir, chainPEM, strings.TrimSpace(string(result.PrivateKeyPEM))); err != nil {
-		return a.recordCertificateError(ctx, token, err)
+	changeFiles := func() error {
+		return writeTLSFiles(a.config().DataDir, chainPEM, strings.TrimSpace(string(result.PrivateKeyPEM)))
 	}
-	// 新证书写到 /data/tls 后让 nginx/Postfix/Dovecot 立刻用上，续期不需要重启容器。
-	a.applyTLSCertificate(ctx)
 	now := a.now().UTC()
-	if err := a.saveDomainCertificateValues(ctx, map[string]string{
+	if err := a.commitDomainCertificate(ctx, map[string]string{
 		certKeyChainPEM:    chainPEM,
 		certKeyPrivateKey:  sealedKey,
 		certKeyACMEAccount: sealedAccount,
 		certKeyLastRenewed: now.Format(time.RFC3339),
 		certKeyLastError:   "",
-	}, now); err != nil {
-		return errors.New("保存证书失败")
+	}, now, changeFiles); err != nil {
+		a.log.Error("failed to persist ACME certificate", "error", err)
+		return a.recordCertificateError(ctx, token, errors.New("保存证书失败"))
 	}
+	a.applyTLSCertificate(ctx)
 	a.log.Info("domain certificate renewed", "domain", stored[certKeyACMEDomain], "not_after", result.NotAfter.UTC().Format(time.RFC3339))
 	return nil
 }
@@ -117,21 +143,7 @@ func (a *App) domainCertificateWorker(ctx context.Context) {
 }
 
 func (a *App) checkDomainCertificateExpiry(ctx context.Context) {
-	stored, err := a.readSystemSettingMap(ctx)
-	if err != nil {
-		a.log.Warn("domain certificate check: failed to read settings", "error", err)
-		return
+	if err := a.issueDomainCertificate(ctx, true, acmedns.Issue); err != nil && ctx.Err() == nil {
+		a.log.Warn("domain certificate check failed", "error", err)
 	}
-	if certificateSourceOf(stored) != certSourceACMEDNS || stored[certKeyAutoRenew] != "true" {
-		return
-	}
-	var notAfter time.Time
-	if leaf, err := parseLeafCertificate(stored[certKeyChainPEM]); err == nil {
-		notAfter = leaf.NotAfter
-	}
-	if !certificateNeedsRenewal(notAfter, a.now().UTC()) {
-		return
-	}
-	// The failure is already logged and stored in acmeLastError.
-	_ = a.renewDomainCertificate(ctx)
 }

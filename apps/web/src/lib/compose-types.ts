@@ -1,4 +1,48 @@
 import type { UiText } from "@/lib/language"
+import type { ExternalImapAccount, MailMessage, MailSignature } from "./api-types"
+
+// 禁用查询或重取失败后仍可能有缓存。默认签名只能来自当前发件邮箱或全局设置。
+export function composeSignatureText(
+  mailboxId: string | undefined,
+  allowed: boolean,
+  signature: Pick<MailSignature, "mailboxId" | "isDefault" | "content"> | null | undefined
+) {
+  if (!allowed || !mailboxId || !signature?.isDefault) return ""
+  if (signature.mailboxId !== "" && signature.mailboxId !== mailboxId) return ""
+  return typeof signature.content === "string" ? signature.content : ""
+}
+
+// 聚合视图优先使用原邮件所属的可发邮箱。
+export function resolveComposeMailboxId(
+  mailboxes: readonly { id: string }[],
+  currentId?: string,
+  sourceId?: string
+) {
+  const available = (candidate?: string) => mailboxes.find(({ id }) => id === candidate)?.id
+  return available(currentId) ?? available(sourceId) ?? mailboxes[0]?.id
+}
+
+// 侧栏可直接打开另一邮箱绑定的外部账号。回复和转发必须选该账号的本地发件邮箱，
+// 不能把上次浏览的邮箱、签名或列表第一项带入当前邮件。
+export function messageComposeMailboxId(
+  mailboxes: readonly { id: string }[],
+  currentId: string,
+  message: Pick<MailMessage, "mailboxId" | "externalAccountId">,
+  external: Pick<ExternalImapAccount, "id" | "mailboxId"> | null | undefined
+) {
+  if (external === null && !message.externalAccountId) {
+    return resolveComposeMailboxId(mailboxes, currentId, message.mailboxId)
+  }
+  if (
+    !external?.id ||
+    external.id !== message.externalAccountId ||
+    !external.mailboxId ||
+    external.mailboxId !== message.mailboxId ||
+    !mailboxes.some((mailbox) => mailbox.id === external.mailboxId)
+  )
+    throw new Error("无法确认外部账号的发件邮箱，请刷新后重试。")
+  return external.mailboxId
+}
 
 // 缺件按「条目」保存，同名附件会在数组里重复出现；不能把它当成名字集合去重。
 type ComposeMissingAttachments = string[]
@@ -23,6 +67,7 @@ export function resolveMissingAttachments(
 
 export type ComposeDraft = {
   key: string
+  focusSubject?: boolean
   id?: string
   mailboxId?: string
   to?: string

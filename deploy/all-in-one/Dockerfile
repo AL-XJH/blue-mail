@@ -8,10 +8,9 @@ RUN go mod download
 COPY apps/api ./
 ARG TARGETOS
 ARG TARGETARCH
+# Resolve shared dependencies once and let Go schedule both links in one build.
 RUN --mount=type=cache,target=/root/.cache/go-build \
-    CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -o /out/blue-mail-api ./cmd/server
-RUN --mount=type=cache,target=/root/.cache/go-build \
-    CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -o /out/blue-mail-backup ./cmd/backup
+    CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -o /out/ ./cmd/server ./cmd/backup
 
 FROM debian:trixie-slim AS sqlite-build
 ARG SQLITE_VERSION=3540100
@@ -41,6 +40,7 @@ ARG VITE_RELEASE_URL=""
 ENV VITE_APP_VERSION=$VITE_APP_VERSION
 ENV VITE_RELEASE_URL=$VITE_RELEASE_URL
 RUN pnpm --dir apps/web run build
+RUN sh apps/web/scripts/precompress.sh apps/web/dist
 
 FROM debian:trixie-slim
 ENV DEBIAN_FRONTEND=noninteractive
@@ -78,13 +78,10 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     rspamd \
     redis-server redis-tools unbound dns-root-data
 
-COPY --from=api-build /out/blue-mail-api /usr/local/bin/blue-mail-api
-COPY --from=api-build /out/blue-mail-backup /usr/local/bin/blue-mail-backup
+COPY --from=api-build /out/server /usr/local/bin/blue-mail-api
+COPY --from=api-build /out/backup /usr/local/bin/blue-mail-backup
 COPY --from=sqlite-build /usr/local/bin/sqlite3 /usr/local/bin/sqlite3
 COPY --from=web-build /src/apps/web/dist /usr/share/nginx/html
-# 构建期预压缩：gzip_static 直接发 .gz，运行时不花 CPU 压 400KB+ 的 JS。
-# -9 只在构建多做几秒，换来比动态 gzip -5 更小的体积。
-RUN find /usr/share/nginx/html -type f \( -name '*.js' -o -name '*.css' -o -name '*.html' -o -name '*.svg' -o -name '*.json' -o -name '*.txt' \) -exec gzip -9 -k {} +
 
 COPY deploy/all-in-one/supervisord.conf /etc/supervisor/conf.d/blue-mail.conf
 # nginx 配置按「有没有证书」在启动时二选一，模板放 /etc/nginx/templates，
@@ -97,6 +94,7 @@ COPY deploy/all-in-one/security-headers.conf /etc/nginx/snippets/security-header
 COPY deploy/all-in-one/redis.conf /etc/redis-blue-mail.conf
 COPY deploy/all-in-one/unbound.conf /etc/unbound/blue-mail.conf
 COPY deploy/all-in-one/dns-check.py /usr/local/bin/blue-mail-dns-check
+COPY deploy/rspamd/mail-lookup-indexes.sql /usr/local/share/blue-mail/mail-lookup-indexes.sql
 COPY deploy/all-in-one/entrypoint.sh /entrypoint.sh
 COPY deploy/all-in-one/tls-apply.sh /usr/local/bin/blue-mail-tls-apply
 COPY deploy/all-in-one/healthcheck.sh /usr/local/bin/blue-mail-healthcheck
@@ -105,6 +103,7 @@ COPY deploy/postfix/main.cf /etc/postfix/main.cf
 COPY deploy/postfix/master.cf /etc/postfix/master.cf
 COPY deploy/postfix/sqlite-*.cf /etc/postfix/
 COPY deploy/postfix/configure-db.sh /usr/local/bin/blue-mail-postfix-configure-db
+COPY deploy/dovecot/configure-auth-policy.sh /usr/local/bin/blue-mail-configure-auth-policy
 COPY deploy/dovecot/dovecot.conf /etc/dovecot/dovecot.conf
 COPY deploy/dovecot/dovecot-sql.conf.ext /etc/dovecot/dovecot-sql.conf.ext
 COPY deploy/dovecot/configure-db.sh /usr/local/bin/blue-mail-dovecot-configure-db

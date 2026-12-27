@@ -1,6 +1,10 @@
 package app
 
 import (
+	"bytes"
+	"context"
+	"fmt"
+	"net/textproto"
 	"strings"
 	"testing"
 )
@@ -72,5 +76,70 @@ func TestSerializeMessageKeepsBodyIntact(t *testing.T) {
 	}
 	if header.Get("Subject") != "hi" {
 		t.Fatalf("Subject = %q", header.Get("Subject"))
+	}
+}
+
+func BenchmarkSerializeSubmission(b *testing.B) {
+	for _, tc := range []struct {
+		name          string
+		size, headers int
+	}{
+		{"small", 1024, 1}, {"attachment", 4 << 20, 16},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			h := textproto.MIMEHeader{"From": {"a@example.test"}, "Subject": {"hi"}}
+			for range tc.headers {
+				h.Add("X-Trace", strings.Repeat("t", 640))
+			}
+			body := bytes.Repeat([]byte{'x'}, tc.size)
+			b.SetBytes(int64(len(body)))
+			for b.Loop() {
+				out := serializeMessage(h, body)
+				if len(out) <= len(body) || out[len(out)-1] != 'x' {
+					b.Fatal("missing body")
+				}
+			}
+		})
+	}
+}
+
+func TestSerializeMessageRepeatedHeadersAndBinaryBody(t *testing.T) {
+	h := textproto.MIMEHeader{"x-trace": {"first\r\nInjected: no", strings.Repeat("z", 1024)}, "Subject": {"hi"}}
+	body := []byte{0, 255, '\r', '\n'}
+	want := "Subject: hi\r\nX-Trace: first Injected: no\r\nX-Trace: " + strings.Repeat("z", 1024) + "\r\n\r\n"
+	if got := serializeMessage(h, body); !bytes.Equal(got, append([]byte(want), body...)) {
+		t.Fatalf("unexpected serialized message %q", got)
+	}
+}
+
+func TestSubmissionRefoldsLongHeadersBeforeRelay(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	user, mb := defaultAdminUserAndMailbox(t, a)
+	var to, refs []string
+	for i := 0; i < 80; i++ {
+		to = append(to, fmt.Sprintf("recipient%02d@example.test", i))
+		refs = append(refs, fmt.Sprintf("<parent%02d@example.test>", i))
+	}
+	raw := submissionRaw(mb.Address, strings.Join(to, ",\r\n "), "<long-headers@example.test>", "References: "+strings.Join(refs, "\r\n\t"), "Bcc: private@example.test")
+	prepared, msg, _, err := a.prepareSubmittedMessage(context.Background(), user, []byte(raw), mb, mb.Address, append(to, "private@example.test"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	headers, _, _ := bytes.Cut(prepared, []byte("\r\n\r\n"))
+	for _, line := range bytes.Split(headers, []byte("\r\n")) {
+		if len(line) > 998 {
+			t.Errorf("%q... has %d octets", line[:16], len(line))
+		}
+	}
+	h, body, err := readMessageHeader(prepared)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h.Get("To") != strings.Join(to, ", ") || h.Get("References") != strings.Join(refs, " ") || string(body) != "hello" {
+		t.Fatal("recipient list, thread references or body changed")
+	}
+	if len(msg.To) != len(to) || len(msg.BCC) != 1 || msg.BCC[0] != "private@example.test" || bytes.Contains(headers, []byte("private@example.test")) {
+		t.Fatal("visible or blind recipients changed")
 	}
 }

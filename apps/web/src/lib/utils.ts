@@ -80,6 +80,12 @@ export function formatDateTime(value: string, language: Language = getInitialLan
   }).format(date)
 }
 
+export function formatDateTimeFull(value: string, language: Language = getInitialLanguage()) {
+  const date = new Date(value)
+  if (Number.isNaN(date.getTime())) return ""
+  return dateFormatter(language, {}).format(date)
+}
+
 export function formatBytes(bytes: number) {
   if (!bytes) return "0 B"
   const units = ["B", "KB", "MB", "GB"]

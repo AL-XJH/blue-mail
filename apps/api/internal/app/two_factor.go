@@ -136,10 +136,14 @@ func generateTOTPForCounter(key []byte, counter int64) string {
 }
 
 func (a *App) createLoginChallenge(ctx context.Context, userID string) (string, error) {
+	return a.insertLoginChallenge(ctx, a.db, userID)
+}
+
+func (a *App) insertLoginChallenge(ctx context.Context, db sqlExecer, userID string) (string, error) {
 	token := randomToken()
 	now := a.now().UTC()
 	expires := now.Add(5 * time.Minute)
-	_, err := a.db.ExecContext(ctx, `INSERT INTO login_challenges(id,user_id,token_hash,expires_at,created_at) VALUES(?,?,?,?,?)`,
+	_, err := db.ExecContext(ctx, `INSERT INTO login_challenges(id,user_id,token_hash,expires_at,created_at) VALUES(?,?,?,?,?)`,
 		newID("lch"), userID, hashToken(token), messageTimestamp(expires), messageTimestamp(now))
 	if err != nil {
 		return "", err
@@ -148,7 +152,7 @@ func (a *App) createLoginChallenge(ctx context.Context, userID string) (string, 
 }
 
 func (a *App) loginChallengeByToken(ctx context.Context, token string) (*loginChallenge, error) {
-	row := a.db.QueryRowContext(ctx, `SELECT id,user_id,expires_at FROM login_challenges WHERE token_hash=?`, hashToken(token))
+	row := a.db.QueryRowContext(ctx, `SELECT id,user_id,expires_at FROM login_challenges WHERE token_hash=? AND attempts<?`, hashToken(token), loginChallengeMaxAttempts)
 	var challenge loginChallenge
 	var expires string
 	if err := row.Scan(&challenge.ID, &challenge.UserID, &expires); err != nil {
@@ -175,25 +179,48 @@ func (a *App) deleteLoginChallenge(ctx context.Context, id string) {
 // 挑战在密码通过后签发，5 分钟内一直有效；不设上限时错误验证码可以无限试。
 const loginChallengeMaxAttempts = 5
 
-// bumpLoginChallengeAttempts 记一次失败并返回挑战是否已被作废。
-// 写入失败按「未超限」处理（限流仍在外层兜底），不因为记录失败把用户挡在门外。
-func (a *App) bumpLoginChallengeAttempts(ctx context.Context, id string) bool {
-	result, err := a.db.ExecContext(ctx, `UPDATE login_challenges SET attempts=attempts+1 WHERE id=? AND attempts+1<?`, id, loginChallengeMaxAttempts)
+// Persist the final attempt before reporting a rate limit. Both lookup and
+// consumption reject exhausted challenges even if best-effort cleanup fails.
+func (a *App) recordChallengeFailure(w http.ResponseWriter, r *http.Request, stage, email, id string) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+	defer cancel()
+	result, err := a.db.ExecContext(ctx, "UPDATE login_challenges SET attempts=attempts+1 WHERE id=? AND attempts<?", id, loginChallengeMaxAttempts)
+	var changed int64
+	if err == nil {
+		changed, err = result.RowsAffected()
+	}
 	if err != nil {
-		a.log.Warn("failed to record two-factor attempt", "challenge", id, "error", err)
-		return false
+		a.log.Warn("failed to record two-factor attempt", "stage", stage, "error", err)
+		respondError(w, http.StatusInternalServerError, "登录失败，请稍后重试")
+		return
 	}
-	affected, err := result.RowsAffected()
+	if changed == 0 {
+		respondError(w, http.StatusUnauthorized, "验证已过期，请重新登录")
+		return
+	}
+	var removed int64
+	result, err = a.db.ExecContext(ctx, "DELETE FROM login_challenges WHERE id=? AND attempts>=?", id, loginChallengeMaxAttempts)
+	if err == nil {
+		removed, err = result.RowsAffected()
+	}
 	if err != nil {
-		a.log.Warn("failed to read two-factor attempt result", "challenge", id, "error", err)
-		return false
+		a.log.Warn("failed to clean up exhausted challenge", "stage", stage, "error", err)
 	}
-	if affected == 0 {
-		// 已达上限（或挑战已被删除）：条件更新不会越过上限，直接作废。
-		a.deleteLoginChallenge(ctx, id)
-		return true
+	retryAfter, err := a.recordLoginFailure(ctx, email, r.RemoteAddr)
+	if err != nil {
+		a.log.Warn("failed to record authentication failure", "stage", stage, "error", err)
+		respondError(w, http.StatusInternalServerError, "登录失败，请稍后重试")
+		return
 	}
-	return false
+	a.auditLoginAttempt(stage, "failed", email, r.RemoteAddr)
+	switch {
+	case retryAfter > 0:
+		respondLoginRateLimited(w, retryAfter)
+	case removed > 0:
+		respondError(w, http.StatusUnauthorized, "验证码错误次数过多，请重新登录")
+	default:
+		respondError(w, http.StatusUnauthorized, "验证码错误")
+	}
 }
 
 // totpSecretEncryptionPrefix marks a stored seed as ciphertext.
@@ -290,9 +317,16 @@ func (a *App) totpSecretEncryptionKey() ([]byte, bool) {
 }
 
 func (a *App) loadUserAuthByID(ctx context.Context, id string) (*User, string, error) {
+	u, secret, _, err := a.loadUserAuthWithStoredSecret(ctx, id)
+	return u, secret, err
+}
+
+// Keep the exact stored representation for conditional updates. Re-encrypting
+// the verified secret would generate a different nonce.
+func (a *App) loadUserAuthWithStoredSecret(ctx context.Context, id string) (*User, string, string, error) {
 	u, stored, err := a.loadUserAuthRecordByID(ctx, id)
 	if err != nil {
-		return nil, "", err
+		return nil, "", "", err
 	}
 	plainSecret, err := a.decryptTOTPSecret(stored)
 	if err != nil {
@@ -300,11 +334,11 @@ func (a *App) loadUserAuthByID(ctx context.Context, id string) (*User, string, e
 			// 2FA 已关闭但库里还留着旧密钥加密的废弃 seed（换过通知密钥后很常见）：
 			// 它已经不会参与任何校验，不能因此把再认证/签发 token 这类无关流程打成 500。
 			// 2FA 开启时仍然必须失败封闭，绝不把密文当 seed。
-			return u, "", nil
+			return u, "", stored, nil
 		}
-		return nil, "", err
+		return nil, "", "", err
 	}
-	return u, plainSecret, nil
+	return u, plainSecret, stored, nil
 }
 
 // loadUserAuthRecordByID 只读取用户及其存储中的 seed，不解密。
@@ -349,7 +383,7 @@ func (a *App) handleTwoFactorSetup(w http.ResponseWriter, r *http.Request) {
 	clientIP := r.RemoteAddr
 	if err := a.beginReauth(r.Context(), user.Email, clientIP); err != nil {
 		if errors.Is(err, errReauthRateLimited) {
-			respondError(w, http.StatusTooManyRequests, "尝试次数过多，请稍后再试")
+			a.respondReauthRateLimited(w, r, user.Email)
 			return
 		}
 		respondError(w, http.StatusInternalServerError, "failed to check rate limit")
@@ -375,15 +409,11 @@ func (a *App) handleTwoFactorSetup(w http.ResponseWriter, r *http.Request) {
 	}
 	// 只凭会话就能生成新 secret，会让被盗会话直接把账号锁死；开启 2FA
 	// 与关闭一样要求当前密码，并共用再认证限速。
-	if err := a.verifyCurrentPassword(r.Context(), user.ID, req.CurrentPassword); err != nil {
-		if recordErr := a.recordReauthFailure(r.Context(), user.Email, clientIP); errors.Is(recordErr, errReauthRateLimited) {
-			respondError(w, http.StatusTooManyRequests, "尝试次数过多，请稍后再试")
-			return
-		}
-		respondError(w, http.StatusUnauthorized, "当前密码错误")
+	verifiedHash, err := a.verifiedPasswordHash(r.Context(), user.ID, req.CurrentPassword)
+	if err != nil {
+		a.respondReauthPasswordFailure(w, r, user, err)
 		return
 	}
-	_ = a.clearLoginAccountFailures(r.Context(), user.Email)
 	secret, err := newTOTPSecret()
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to generate secret")
@@ -394,11 +424,20 @@ func (a *App) handleTwoFactorSetup(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusInternalServerError, "failed to protect secret")
 		return
 	}
-	now := a.now().UTC().Format(time.RFC3339Nano)
-	if _, err := a.db.ExecContext(r.Context(), `UPDATE users SET two_factor_secret=?, two_factor_enabled=0, updated_at=? WHERE id=?`, stored, now, user.ID); err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to save secret")
+	tx, err := a.db.BeginTx(r.Context(), nil)
+	if err != nil {
+		respondError(w, http.StatusInternalServerError, "failed to start transaction")
 		return
 	}
+	defer tx.Rollback()
+	session, ok := a.saveTwoFactorState(w, r, tx, current, verifiedHash, storedSecret, stored, false)
+	if !ok {
+		return
+	}
+	if !a.commitSessionWrite(w, tx, session, "failed to save two-factor setup") {
+		return
+	}
+	_ = a.clearLoginAccountFailures(r.Context(), user.Email)
 	respondJSON(w, http.StatusOK, map[string]any{
 		"secret":     secret,
 		"otpauthUrl": totpProvisioningURI("BlueMail Email", current.Email, secret),
@@ -426,22 +465,19 @@ func (a *App) handleTwoFactorEnable(w http.ResponseWriter, r *http.Request) {
 	clientIP := r.RemoteAddr
 	if err := a.beginReauth(r.Context(), user.Email, clientIP); err != nil {
 		if errors.Is(err, errReauthRateLimited) {
-			respondError(w, http.StatusTooManyRequests, "尝试次数过多，请稍后再试")
+			a.respondReauthRateLimited(w, r, user.Email)
 			return
 		}
 		respondError(w, http.StatusInternalServerError, "failed to check rate limit")
 		return
 	}
 	defer a.releaseReauthAttempt(user.Email, clientIP)
-	if err := a.verifyCurrentPassword(r.Context(), user.ID, req.CurrentPassword); err != nil {
-		if recordErr := a.recordReauthFailure(r.Context(), user.Email, clientIP); errors.Is(recordErr, errReauthRateLimited) {
-			respondError(w, http.StatusTooManyRequests, "尝试次数过多，请稍后再试")
-			return
-		}
-		respondError(w, http.StatusUnauthorized, "当前密码错误")
+	verifiedHash, err := a.verifiedPasswordHash(r.Context(), user.ID, req.CurrentPassword)
+	if err != nil {
+		a.respondReauthPasswordFailure(w, r, user, err)
 		return
 	}
-	current, secret, err := a.loadUserAuthByID(r.Context(), user.ID)
+	current, secret, storedSecret, err := a.loadUserAuthWithStoredSecret(r.Context(), user.ID)
 	if err != nil {
 		a.log.Warn("failed to load user for two-factor enable", "user", user.ID, "error", err)
 		respondError(w, http.StatusInternalServerError, "failed to load user")
@@ -473,23 +509,18 @@ func (a *App) handleTwoFactorEnable(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusUnauthorized, "invalid verification code")
 		return
 	}
-	if _, err := tx.ExecContext(r.Context(), `UPDATE users SET two_factor_enabled=1, updated_at=? WHERE id=?`, a.now().UTC().Format(time.RFC3339Nano), user.ID); err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to enable two-factor authentication")
+	session, ok := a.saveTwoFactorState(w, r, tx, current, verifiedHash, storedSecret, storedSecret, true)
+	if !ok {
 		return
 	}
 	// 开启 2FA 之前就已存在的会话不能再继续用：如果其中一个是攻击者的，
 	// 他在用户启用第二因子后仍然握着有效 Cookie，2FA 就只防住了新登录。
 	// 保留当前会话，避免把正在操作的用户踢下线。
-	keep := ""
-	if cookie, err := a.sessionCookieValue(r); err == nil {
-		keep = hashToken(cookie.Value)
-	}
-	if err := revokeUserSessionsTx(r.Context(), tx, user.ID, keep); err != nil {
+	if err := revokeUserSessionsTx(r.Context(), tx, user.ID, session.tokenHash); err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to revoke other sessions")
 		return
 	}
-	if err := tx.Commit(); err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to enable two-factor authentication")
+	if !a.commitSessionWrite(w, tx, session, "failed to enable two-factor authentication") {
 		return
 	}
 	updated, _, err := a.loadUserAuthByID(r.Context(), user.ID)
@@ -518,14 +549,14 @@ func (a *App) handleTwoFactorDisable(w http.ResponseWriter, r *http.Request) {
 	clientIP := r.RemoteAddr
 	if err := a.beginReauth(r.Context(), user.Email, clientIP); err != nil {
 		if errors.Is(err, errReauthRateLimited) {
-			respondError(w, http.StatusTooManyRequests, "尝试次数过多，请稍后再试")
+			a.respondReauthRateLimited(w, r, user.Email)
 			return
 		}
 		respondError(w, http.StatusInternalServerError, "failed to check rate limit")
 		return
 	}
 	defer a.releaseReauthAttempt(user.Email, clientIP)
-	current, secret, err := a.loadUserAuthByID(r.Context(), user.ID)
+	current, secret, storedSecret, err := a.loadUserAuthWithStoredSecret(r.Context(), user.ID)
 	if err != nil {
 		a.log.Warn("failed to load user for two-factor disable", "user", user.ID, "error", err)
 		respondError(w, http.StatusInternalServerError, "failed to load user")
@@ -535,12 +566,9 @@ func (a *App) handleTwoFactorDisable(w http.ResponseWriter, r *http.Request) {
 		a.respondMePayload(w, r, current)
 		return
 	}
-	if err := a.verifyCurrentPassword(r.Context(), user.ID, req.CurrentPassword); err != nil {
-		if recordErr := a.recordReauthFailure(r.Context(), user.Email, clientIP); errors.Is(recordErr, errReauthRateLimited) {
-			respondError(w, http.StatusTooManyRequests, "尝试次数过多，请稍后再试")
-			return
-		}
-		respondError(w, http.StatusUnauthorized, "当前密码错误")
+	verifiedHash, err := a.verifiedPasswordHash(r.Context(), user.ID, req.CurrentPassword)
+	if err != nil {
+		a.respondReauthPasswordFailure(w, r, user, err)
 		return
 	}
 	// 验证与清空放在同一事务里：否则计数先提交、后面 UPDATE 失败时，
@@ -563,19 +591,18 @@ func (a *App) handleTwoFactorDisable(w http.ResponseWriter, r *http.Request) {
 			// 单写连接会被自己占死，请求永远挂住。
 			_ = tx.Rollback()
 			if recordErr := a.recordReauthFailure(r.Context(), user.Email, clientIP); errors.Is(recordErr, errReauthRateLimited) {
-				respondError(w, http.StatusTooManyRequests, "尝试次数过多，请稍后再试")
+				a.respondReauthRateLimited(w, r, user.Email)
 				return
 			}
 			respondError(w, http.StatusUnauthorized, "invalid verification code")
 			return
 		}
 	}
-	if _, err := tx.ExecContext(r.Context(), `UPDATE users SET two_factor_secret='', two_factor_enabled=0, two_factor_last_counter=0, updated_at=? WHERE id=?`, a.now().UTC().Format(time.RFC3339Nano), user.ID); err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to disable two-factor authentication")
+	session, ok := a.saveTwoFactorState(w, r, tx, current, verifiedHash, storedSecret, "", false)
+	if !ok {
 		return
 	}
-	if err := tx.Commit(); err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to disable two-factor authentication")
+	if !a.commitSessionWrite(w, tx, session, "failed to disable two-factor authentication") {
 		return
 	}
 	if err := a.clearLoginAccountFailures(r.Context(), user.Email); err != nil {
@@ -590,19 +617,65 @@ func (a *App) handleTwoFactorDisable(w http.ResponseWriter, r *http.Request) {
 	a.respondMePayload(w, r, updated)
 }
 
+// Match the state that was verified before writing. Enable and disable run
+// in the same transaction as counter consumption, so a conflict rolls it back.
+func (a *App) saveTwoFactorState(w http.ResponseWriter, r *http.Request, tx *sql.Tx, current *User, hash, previous, next string, enabled bool) (lockedSession, bool) {
+	result, err := tx.ExecContext(r.Context(), `UPDATE users SET two_factor_secret=?,two_factor_enabled=?,
+		two_factor_last_counter=CASE WHEN ?=1 THEN two_factor_last_counter ELSE 0 END,updated_at=?
+		WHERE id=? AND disabled=0 AND password_hash=? AND two_factor_enabled=? AND two_factor_secret=?`,
+		next, boolInt(enabled), boolInt(enabled), a.now().UTC().Format(time.RFC3339Nano),
+		current.ID, hash, boolInt(current.TwoFactorEnabled), previous)
+	if err != nil {
+		respondError(w, http.StatusInternalServerError, "failed to update two-factor authentication")
+		return lockedSession{}, false
+	}
+	if n, err := result.RowsAffected(); err != nil {
+		respondError(w, http.StatusInternalServerError, "failed to update two-factor authentication")
+		return lockedSession{}, false
+	} else if n != 1 {
+		respondError(w, http.StatusConflict, "账户或双因素设置已变化，请刷新后重试")
+		return lockedSession{}, false
+	}
+	return a.requireLockedSessionTx(w, r, tx, current.ID)
+}
+
+var errCurrentPasswordRequired = errors.New("current password is required")
+
+// Only a rejected credential consumes an attempt. A canceled query or a
+// malformed stored hash is a server failure, even after client disconnect.
+func (a *App) respondReauthPasswordFailure(w http.ResponseWriter, r *http.Request, user *User, err error) {
+	if !errors.Is(err, errCurrentPasswordRequired) && !errors.Is(err, bcrypt.ErrMismatchedHashAndPassword) && !errors.Is(err, bcrypt.ErrPasswordTooLong) {
+		respondError(w, http.StatusInternalServerError, "failed to verify current password")
+		return
+	}
+	if recordErr := a.recordReauthFailure(r.Context(), user.Email, r.RemoteAddr); errors.Is(recordErr, errReauthRateLimited) {
+		a.respondReauthRateLimited(w, r, user.Email)
+		return
+	}
+	respondError(w, http.StatusUnauthorized, "当前密码错误")
+}
+
 // verifyCurrentPassword re-authenticates the signed-in user.
 //
 // Used by operations that weaken account security, where holding a session should not
 // be sufficient on its own.
 func (a *App) verifyCurrentPassword(ctx context.Context, userID, password string) error {
+	_, err := a.verifiedPasswordHash(ctx, userID, password)
+	return err
+}
+
+func (a *App) verifiedPasswordHash(ctx context.Context, userID, password string) (string, error) {
 	if strings.TrimSpace(password) == "" {
-		return errors.New("current password is required")
+		return "", errCurrentPasswordRequired
 	}
 	var hash string
 	if err := a.db.QueryRowContext(ctx, `SELECT password_hash FROM users WHERE id=?`, userID).Scan(&hash); err != nil {
-		return err
+		return "", err
 	}
-	return bcrypt.CompareHashAndPassword([]byte(hash), []byte(password))
+	if err := bcrypt.CompareHashAndPassword([]byte(hash), []byte(password)); err != nil {
+		return "", err
+	}
+	return hash, nil
 }
 
 // handleAdminResetTwoFactor clears another user's second factor.
@@ -634,7 +707,8 @@ func (a *App) handleAdminResetTwoFactor(w http.ResponseWriter, r *http.Request) 
 		badRequest(w, err)
 		return
 	}
-	if !a.requireAdminReauth(w, r, req.CurrentPassword) {
+	verifiedHash, ok := a.adminReauthHash(w, r, req.CurrentPassword)
+	if !ok {
 		return
 	}
 	now := a.now().UTC().Format(time.RFC3339Nano)
@@ -644,6 +718,9 @@ func (a *App) handleAdminResetTwoFactor(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	defer tx.Rollback()
+	if !a.guardAdminResetReauthTx(w, r, tx, id, "", verifiedHash) {
+		return
+	}
 	res, err := tx.ExecContext(r.Context(), `UPDATE users SET two_factor_secret='', two_factor_enabled=0, two_factor_last_counter=0, updated_at=? WHERE id=?`, now, id)
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to reset two-factor authentication")

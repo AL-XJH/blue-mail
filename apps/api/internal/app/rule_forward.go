@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math/big"
 	"net/http"
 	netmail "net/mail"
@@ -58,6 +59,7 @@ type forwardAddressRecord struct {
 }
 
 var errForwardAddressLimit = errors.New("forward address limit reached")
+var errRuleForwardAlreadyQueued = errors.New("rule forward already queued")
 
 func normalizeRuleForwardAddress(value string) string {
 	address, err := netmail.ParseAddress(strings.TrimSpace(value))
@@ -80,6 +82,10 @@ func ruleForwardRecipients(actions []MailRuleAction) []string {
 		}
 	}
 	return dedupeEmails(recipients)
+}
+
+func isRuleForwardSource(source string) bool {
+	return source == sendSourceRuleForward || strings.HasPrefix(source, sendSourceRuleForward+":")
 }
 
 func ruleForwardSource(ruleID string) string {
@@ -149,12 +155,16 @@ func (a *App) handleRequestForwardAddressVerification(w http.ResponseWriter, r *
 		respondError(w, http.StatusTooManyRequests, "verification code was sent recently")
 		return
 	}
-	owned, err := a.mailboxByAddress(r.Context(), email)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+	// 免验证码只适用于同一地址。登录查找使用的 normalizeEmail 会删除
+	// 合法外域地址中的撇号等字符，不能用它证明目标地址属于当前用户。
+	var owned bool
+	if err := a.db.QueryRowContext(r.Context(), `SELECT EXISTS(SELECT 1 FROM mailboxes m
+ JOIN domains d ON d.id=m.domain_id WHERE m.address=? AND m.user_id=?
+ AND m.status='active' AND d.status='active')`, strings.ToLower(email), user.ID).Scan(&owned); err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to check mailbox ownership")
 		return
 	}
-	if owned != nil && owned.UserID == user.ID {
+	if owned {
 		state := forwardAddressState{ID: id, Email: email, VerifiedAt: now.Format(time.RFC3339Nano), CreatedAt: now.Format(time.RFC3339Nano), UpdatedAt: now.Format(time.RFC3339Nano)}
 		if previous != nil {
 			state.CreatedAt = previous.CreatedAt
@@ -223,15 +233,18 @@ func (a *App) handleRequestForwardAddressVerification(w http.ResponseWriter, r *
 		// 回滚到请求前的状态：冷却期（LastSentAt）和验证码必须一起退回去，
 		// 否则用户手上没有可用验证码却要等整段冷却。用值做 CAS，避免把
 		// 并发请求刚写进去的新状态覆盖成旧快照。
+		// 发信入队前客户端可能已经断开，回滚仍需独立的有限时间。
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+		defer cancel()
 		current := jsonEncode(state)
 		if previous != nil {
-			ok, casErr := a.compareAndSwapForwardAddressState(r.Context(), user.ID, current, *previous)
+			ok, casErr := a.compareAndSwapForwardAddressState(cleanup, user.ID, current, *previous)
 			if casErr != nil {
 				a.log.Error("failed to roll back forward address state", "forwardAddress", id, "error", casErr)
 			} else if !ok {
 				a.log.Warn("forward address state changed concurrently, rollback skipped", "forwardAddress", id)
 			}
-		} else if delErr := a.deleteForwardAddressStateIfValue(r.Context(), user.ID, id, current); delErr != nil {
+		} else if delErr := a.deleteForwardAddressStateIfValue(cleanup, user.ID, id, current); delErr != nil {
 			a.log.Error("failed to delete forward address state after queue failure", "forwardAddress", id, "error", delErr)
 		}
 		respondError(w, http.StatusBadGateway, "failed to queue verification email")
@@ -369,7 +382,11 @@ func (a *App) enqueueForwardVerification(ctx context.Context, user *User, mb *Ma
 	if err != nil {
 		return err
 	}
-	refund := func() { a.releaseSMTPRateCharge(ctx, chargeID) }
+	refund := func() {
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		a.releaseSMTPRateCharge(cleanup, chargeID)
+	}
 	now := a.now().UTC()
 	domain := strings.TrimSpace(a.config().PublicHostname)
 	if parts := strings.SplitN(mb.Address, "@", 2); len(parts) == 2 && parts[1] != "" {
@@ -415,9 +432,17 @@ func randomForwardVerificationCode() (string, error) {
 	return fmt.Sprintf("%06d", n.Int64()), nil
 }
 
+// 前缀以冒号结尾，使用下一个 ASCII 字符作为上界。避免 LIKE 把下划线
+// 当通配符或忽略用户 ID 的大小写，列表和限额使用相同的主键范围。
+func forwardAddressKeyRange(userID string) (string, string) {
+	base := forwardAddressSettingPrefix + strings.TrimSpace(userID)
+	return base + ":", base + ";"
+}
+
 func (a *App) forwardAddressRecordsForUser(ctx context.Context, userID string) ([]forwardAddressRecord, error) {
 	keyColumn := keyColumnSQL(databaseDriverSQLite)
-	rows, err := a.db.QueryContext(ctx, `SELECT value FROM system_settings WHERE `+keyColumn+` LIKE ?`, forwardAddressSettingPrefix+strings.TrimSpace(userID)+":%")
+	lo, hi := forwardAddressKeyRange(userID)
+	rows, err := a.db.QueryContext(ctx, `SELECT value FROM system_settings WHERE `+keyColumn+`>=? AND `+keyColumn+`<?`, lo, hi)
 	if err != nil {
 		return nil, err
 	}
@@ -472,11 +497,16 @@ func (a *App) forwardAddressStateByIDWithRaw(ctx context.Context, userID, id str
 	if err := a.db.QueryRowContext(ctx, `SELECT value FROM system_settings WHERE `+keyColumn+`=?`, forwardAddressSettingKey(userID, id)).Scan(&raw); err != nil {
 		return forwardAddressState{}, "", err
 	}
+	state, err := decodeForwardAddressState(id, raw)
+	return state, raw, err
+}
+
+func decodeForwardAddressState(id, raw string) (forwardAddressState, error) {
 	var state forwardAddressState
 	if err := json.Unmarshal([]byte(raw), &state); err != nil || state.ID != id {
-		return forwardAddressState{}, "", errors.New("invalid forward address state")
+		return forwardAddressState{}, errors.New("invalid forward address state")
 	}
-	return state, raw, nil
+	return state, nil
 }
 
 // saveForwardAddressState 在 previous 非空时按旧值做 CAS，空值时条件插入：
@@ -490,11 +520,11 @@ func (a *App) saveForwardAddressState(ctx context.Context, userID, previous stri
 	if previous != "" {
 		return a.compareAndSwapForwardAddressState(ctx, userID, previous, state)
 	}
-	prefix := forwardAddressSettingPrefix + strings.TrimSpace(userID) + ":"
+	lo, hi := forwardAddressKeyRange(userID)
 	result, err := a.db.ExecContext(ctx, `INSERT INTO system_settings(`+keyColumn+`,value,updated_at)
 		SELECT ?,?,? WHERE NOT EXISTS (SELECT 1 FROM system_settings WHERE `+keyColumn+`=?)
-		AND (SELECT COUNT(1) FROM system_settings WHERE `+keyColumn+` LIKE ?) < ?`,
-		key, jsonEncode(state), now, key, prefix, maxForwardAddresses)
+		AND (SELECT COUNT(1) FROM system_settings WHERE `+keyColumn+`>=? AND `+keyColumn+`<?) < ?`,
+		key, jsonEncode(state), now, key, lo, hi, maxForwardAddresses)
 	if err != nil {
 		return false, err
 	}
@@ -514,7 +544,7 @@ func (a *App) saveForwardAddressState(ctx context.Context, userID, previous stri
 		return false, nil
 	}
 	var total int
-	if err := a.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM system_settings WHERE `+keyColumn+` LIKE ?`, prefix).Scan(&total); err != nil {
+	if err := a.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM system_settings WHERE `+keyColumn+`>=? AND `+keyColumn+`<?`, lo, hi).Scan(&total); err != nil {
 		return false, err
 	}
 	if total >= maxForwardAddresses {
@@ -562,12 +592,54 @@ func forwardAddressFromState(state forwardAddressState) ForwardAddress {
 }
 
 func (a *App) ruleForwardAddressesVerified(ctx context.Context, userID string, recipients []string) (bool, error) {
-	for _, recipient := range dedupeEmails(recipients) {
-		state, err := a.forwardAddressStateByID(ctx, userID, forwardAddressID(recipient))
+	targets := dedupeEmails(recipients)
+	if len(targets) == 0 {
+		return true, nil
+	}
+	if len(targets) == 1 {
+		state, err := a.forwardAddressStateByID(ctx, userID, forwardAddressID(targets[0]))
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		return state.VerifiedAt != "" && strings.EqualFold(state.Email, targets[0]), err
+	}
+	// 每个用户最多保存十个地址。按完整设置键一次读取，保留地址、ID 和验证状态的逐项复核。
+	if len(targets) > maxForwardAddresses {
+		return false, nil
+	}
+	type targetKey struct{ id, key string }
+	expected := make([]targetKey, len(targets))
+	args := make([]any, len(targets))
+	for i, email := range targets {
+		id := forwardAddressID(email)
+		expected[i] = targetKey{id, forwardAddressSettingKey(userID, id)}
+		args[i] = expected[i].key
+	}
+	key := keyColumnSQL(a.config().DBDriver)
+	marks := strings.TrimSuffix(strings.Repeat("?,", len(args)), ",")
+	rows, err := a.db.QueryContext(ctx, "SELECT "+key+",value FROM system_settings WHERE "+key+" IN ("+marks+")", args...)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	values := make(map[string]string, len(args))
+	for rows.Next() {
+		var k, raw string
+		if err := rows.Scan(&k, &raw); err != nil {
+			return false, err
+		}
+		values[k] = raw
+	}
+	if err := rows.Err(); err != nil {
+		return false, err
+	}
+	for i, recipient := range targets {
+		raw, ok := values[expected[i].key]
+		if !ok {
+			return false, nil
+		}
+		state, err := decodeForwardAddressState(expected[i].id, raw)
 		if err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return false, nil
-			}
 			return false, err
 		}
 		if state.VerifiedAt == "" || !strings.EqualFold(state.Email, recipient) {
@@ -589,8 +661,18 @@ func (a *App) ruleDeliveryTooOld(receivedAt time.Time) bool {
 }
 
 func (a *App) enqueueRuleForward(ctx context.Context, mailboxID, messageID, ruleID string, recipients []string) error {
-	mb, err := a.mailboxByID(ctx, mailboxID)
-	if err != nil || mb.Status != "active" {
+	// 补同步和重复命中时只查邮箱及投递元数据，避免为跳过的邮件加载正文和收件人。
+	// 用本地 ID 区分复用同一 RFC Message-ID 的邮件。并发入队仍由唯一键兜底。
+	queueMessageID := "local:" + messageID
+	source := ruleForwardSource(ruleID)
+	var mb Mailbox
+	var received string
+	var queued bool
+	err := a.db.QueryRowContext(ctx, `SELECT mb.id,mb.user_id,mb.address,mb.status,m.received_at,
+        EXISTS (SELECT 1 FROM send_queue q WHERE q.mailbox_id=mb.id AND q.source=? AND q.message_id=? AND q.message_id<>'')
+        FROM mailboxes mb JOIN messages m ON m.mailbox_id=mb.id WHERE mb.id=? AND m.id=?`,
+		source, queueMessageID, mailboxID, messageID).Scan(&mb.ID, &mb.UserID, &mb.Address, &mb.Status, &received, &queued)
+	if err != nil || mb.Status != "active" || queued || a.ruleDeliveryTooOld(parseTime(received)) {
 		return err
 	}
 	user, err := a.userByID(ctx, mb.UserID)
@@ -626,29 +708,15 @@ func (a *App) enqueueRuleForward(ctx context.Context, mailboxID, messageID, rule
 	if err != nil {
 		return err
 	}
-	// 转发与 Telegram 推送同口径：只转发「新到的信」。外部 IMAP 首同步 /
-	// Maildir 补扫会把几周前的旧邮件整批导进来，转发规则一开就会把这些历史信
-	// 全部发到外部地址（推送侧早有年龄门，转发以前没有）。
-	if a.ruleDeliveryTooOld(stored.ReceivedAt) {
+	// 授权检查期间邮件可能发生变化，转发前复核正文对应的邮箱及收件时间。
+	if stored.MailboxID != mb.ID || a.ruleDeliveryTooOld(stored.ReceivedAt) {
 		return nil
 	}
-	// 去重键必须用本地 message id：两封不同邮件复用同一个 RFC Message-ID 时，
-	// 用 header 里的 ID 会让第二封的转发直接被判成重复而丢掉。
-	queueMessageID := "local:" + messageID
-	source := ruleForwardSource(ruleID)
-	var existing int
-	if err := a.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM send_queue WHERE mailbox_id=? AND source=? AND message_id=?`, mailboxID, source, queueMessageID).Scan(&existing); err != nil {
-		return err
-	}
-	if existing > 0 {
-		return nil
-	}
-
 	mimeBytes, suppressed, err := a.ruleForwardMIME(ctx, messageID, stored, mb.Address)
 	if err != nil || suppressed {
 		return err
 	}
-	chargeID, err := a.recordSMTPRate(ctx, user, mb, len(targets))
+	chargeID, err := a.recordSMTPRate(ctx, user, &mb, len(targets))
 	if err != nil {
 		return err
 	}
@@ -657,16 +725,13 @@ func (a *App) enqueueRuleForward(ctx context.Context, mailboxID, messageID, rule
 		UserID: user.ID, MailboxID: mb.ID, MessageID: queueMessageID, Source: source,
 		MailFrom: mb.Address, HeaderFrom: stored.From, Recipients: targets, MIMEBytes: mimeBytes, Now: now,
 	})
-	if err != nil {
-		a.releaseSMTPRateCharge(ctx, chargeID)
+	if err != nil || queueID == "" {
+		// 并发转发只由成功插入的一方计费和记录审计。取消请求也要退还未入队的额度。
+		a.releaseSMTPRateCharge(context.WithoutCancel(ctx), chargeID)
+		if errors.Is(err, errRuleForwardAlreadyQueued) {
+			return nil
+		}
 		return err
-	}
-	if queueID == "" {
-		// SMTP 未配置时 enqueueSend 直接返回空 ID、什么都没入队：审计不能再
-		// 记一条 accepted/queued（以前先记后入队，失败与未配置都留下假审计），
-		// 已经扣掉的额度也要退回去。
-		a.releaseSMTPRateCharge(ctx, chargeID)
-		return nil
 	}
 	a.recordSendAudit(ctx, sendAuditAccepted, sendQueueStatusQueued, sendAuditInput{
 		QueueID: queueID, UserID: user.ID, MailboxID: mb.ID, Source: source, MailFrom: mb.Address,
@@ -676,13 +741,24 @@ func (a *App) enqueueRuleForward(ctx context.Context, mailboxID, messageID, rule
 }
 
 func (a *App) ruleForwardMIME(ctx context.Context, messageID string, msg storedMessage, forwardedBy string) ([]byte, bool, error) {
+	cfg := *a.config()
 	var raw []byte
 	if strings.TrimSpace(msg.RawPath) != "" {
 		if safe, err := a.pathIsUnderMaildirRoot(msg.RawPath); err != nil {
 			return nil, false, err
 		} else if safe {
-			raw, err = os.ReadFile(msg.RawPath)
-			if err != nil && !errors.Is(err, os.ErrNotExist) {
+			// Maildir 可包含超过出站限制的原件。多读一字节判定超限，不能转发截断内容。
+			file, err := os.Open(msg.RawPath)
+			if err == nil {
+				raw, err = io.ReadAll(io.LimitReader(file, outboundMessageSizeLimit(cfg)+1))
+				_ = file.Close()
+				if err != nil {
+					return nil, false, err
+				}
+				if err := validateOutboundMessageSize(cfg, int64(len(raw))); err != nil {
+					return nil, false, err
+				}
+			} else if !errors.Is(err, os.ErrNotExist) {
 				return nil, false, err
 			}
 		}
@@ -701,7 +777,15 @@ func (a *App) ruleForwardMIME(ctx context.Context, messageID string, msg storedM
 			return nil, false, err
 		}
 	}
-	return prepareRuleForwardMIME(raw, forwardedBy)
+	// 重建 MIME 和添加转发头都可能使报文超限。扣额度前检查最终字节数。
+	wire, suppressed, err := prepareRuleForwardMIME(raw, forwardedBy)
+	if err != nil || suppressed {
+		return nil, suppressed, err
+	}
+	if err := validateOutboundMessageSize(cfg, int64(len(wire))); err != nil {
+		return nil, false, err
+	}
+	return wire, false, nil
 }
 
 func prepareRuleForwardMIME(raw []byte, forwardedBy string) ([]byte, bool, error) {
@@ -709,15 +793,43 @@ func prepareRuleForwardMIME(raw []byte, forwardedBy string) ([]byte, bool, error
 	if err != nil {
 		return nil, false, err
 	}
-	if value := strings.ToLower(strings.TrimSpace(message.Header.Get("Auto-Submitted"))); value != "" && value != "no" {
-		return nil, true, nil
-	}
-	if strings.TrimSpace(message.Header.Get("X-BlueMail-Auto-Forwarded")) != "" {
-		return nil, true, nil
+	for key, values := range message.Header {
+		name := strings.TrimSpace(key)
+		for _, value := range values {
+			value = strings.TrimSpace(value)
+			if value == "" {
+				continue
+			}
+			if strings.EqualFold(name, "X-BlueMail-Auto-Forwarded") ||
+				(strings.EqualFold(name, "Auto-Submitted") && !strings.EqualFold(value, "no")) {
+				return nil, true, nil
+			}
+		}
 	}
 	prefix := fmt.Sprintf("Auto-Submitted: auto-generated\r\nX-BlueMail-Auto-Forwarded: %s\r\nX-Auto-Response-Suppress: All\r\n", normalizeEmail(forwardedBy))
 	forwarded := make([]byte, 0, len(prefix)+len(raw))
 	forwarded = append(forwarded, prefix...)
-	forwarded = append(forwarded, raw...)
+	// 只删除顶层密送头和它的续行，保留其余字段的顺序、折行及正文原始字节。
+	drop := false
+	for len(raw) > 0 {
+		end := bytes.IndexByte(raw, '\n') + 1
+		if end == 0 {
+			end = len(raw)
+		}
+		line := raw[:end]
+		if bytes.Equal(line, []byte("\r\n")) || bytes.Equal(line, []byte("\n")) {
+			forwarded = append(forwarded, raw...)
+			break
+		}
+		if line[0] != ' ' && line[0] != '\t' {
+			key, _, _ := bytes.Cut(line, []byte(":"))
+			key = bytes.TrimSpace(key)
+			drop = bytes.EqualFold(key, []byte("Bcc")) || bytes.EqualFold(key, []byte("Resent-Bcc"))
+		}
+		if !drop {
+			forwarded = append(forwarded, line...)
+		}
+		raw = raw[end:]
+	}
 	return forwarded, false, nil
 }

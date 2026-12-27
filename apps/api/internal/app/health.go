@@ -36,6 +36,7 @@ type healthCheckResponse struct {
 }
 
 func (a *App) handleLiveness(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	respondJSON(w, http.StatusOK, healthCheckResponse{
 		OK:     true,
 		Time:   a.now().UTC(),
@@ -44,9 +45,15 @@ func (a *App) handleLiveness(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (a *App) handleReadiness(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	started := time.Now()
 	ctx, cancel := context.WithTimeout(r.Context(), healthCheckTimeout)
 	defer cancel()
+
+	// Storage is independent of the database connection pool. Start its probe
+	// immediately so pool contention cannot prevent a check of healthy storage.
+	storageResult := make(chan error, 1)
+	go func() { storageResult <- a.checkStorageReady(ctx) }()
 
 	checks := map[string]string{
 		"database": "ready",
@@ -66,7 +73,7 @@ func (a *App) handleReadiness(w http.ResponseWriter, r *http.Request) {
 		errs["schema"] = err.Error()
 		ready = false
 	}
-	if err := a.checkStorageReady(ctx); err != nil {
+	if err := <-storageResult; err != nil {
 		checks["storage"] = "unavailable"
 		errs["storage"] = err.Error()
 		ready = false
@@ -117,16 +124,24 @@ func (a *App) checkSchemaReady(ctx context.Context) error {
 	if !a.health.schemaInitialized.Load() {
 		return errors.New("schema not initialized")
 	}
-	for _, table := range []string{"users", "messages", "send_queue", "system_settings", "telegram_notification_outbox"} {
-		rows, err := a.db.QueryContext(ctx, "SELECT 1 FROM "+table+" WHERE 1=0")
-		if err != nil {
-			return err
-		}
-		if err := rows.Close(); err != nil {
-			return err
-		}
+	// Resolve the columns used on the login, token and delivery paths in one
+	// round trip. A zero-row projection catches partially migrated tables too,
+	// without fetching account, message or credential data.
+	rows, err := a.db.QueryContext(ctx, `SELECT u.two_factor_last_counter, s.expires_at, c.attempts,
+        t.scopes_json, l.subject_hash, m.mailbox_id, q.status, st.updated_at, o.id
+        FROM users u CROSS JOIN sessions s CROSS JOIN login_challenges c
+        CROSS JOIN api_tokens t CROSS JOIN login_rate_limits l CROSS JOIN messages m
+        CROSS JOIN send_queue q CROSS JOIN system_settings st CROSS JOIN telegram_notification_outbox o
+        WHERE 1=0`)
+	if err != nil {
+		return err
 	}
-	return nil
+	defer rows.Close()
+	// Some drivers defer execution errors until the first Next call.
+	if rows.Next() {
+		return errors.New("schema probe unexpectedly returned data")
+	}
+	return rows.Err()
 }
 
 func (a *App) checkStorageReady(ctx context.Context) error {
@@ -136,8 +151,9 @@ func (a *App) checkStorageReady(ctx context.Context) error {
 	if a == nil || a.health == nil {
 		return errors.New("app health state not initialized")
 	}
-	attachmentsDir := filepath.Join(a.config().DataDir, "attachments")
-	maildirRoot := strings.TrimSpace(a.config().MaildirRoot)
+	cfg := a.config()
+	attachmentsDir := filepath.Join(cfg.DataDir, "attachments")
+	maildirRoot := strings.TrimSpace(cfg.MaildirRoot)
 
 	// 文件系统调用不可取消，放到共享的后台探测里执行；并发请求复用同一次
 	// 探测，挂死的 NFS/FUSE 最多只占用一个协程，也不会无限期拖住处理协程。

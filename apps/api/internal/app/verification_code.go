@@ -3,6 +3,7 @@ package app
 import (
 	"regexp"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -64,6 +65,9 @@ func gluedToURL(window string, index int) bool {
 
 // clipRunes 只取前 limit 个 rune，避免对整行后缀做正则扫描。
 func clipRunes(s string, limit int) string {
+	if len(s) <= limit {
+		return s
+	}
 	count := 0
 	for i := range s {
 		if count == limit {
@@ -144,45 +148,95 @@ func verificationStandaloneCode(line string) string {
 	return line
 }
 
+// 列表每行最多扫描 8000 字符。先找三组上下文规则必含的片段，普通邮件
+// 无需逐行运行正则。非 ASCII 的长 s 也能匹配英文 password。
+// 新增关键词时同步检查这里。独立成行的数字仍由前文的关键词决定。
+func hasVerificationHint(line string) bool {
+	for i, c := range line {
+		switch c {
+		case '码', 'ſ':
+			return true
+		case '确', '数', '口', 'コ', 'パ':
+			suffix := line[i:]
+			if strings.HasPrefix(suffix, "确认") || strings.HasPrefix(suffix, "数字") || strings.HasPrefix(suffix, "口令") || strings.HasPrefix(suffix, "コード") || strings.HasPrefix(suffix, "パスワード") {
+				return true
+			}
+		case 'c', 'C':
+			if len(line)-i >= 4 && strings.EqualFold(line[i:i+4], "code") {
+				return true
+			}
+		case 'o', 'O':
+			if len(line)-i >= 3 && strings.EqualFold(line[i:i+3], "otp") {
+				return true
+			}
+		case 'p', 'P':
+			if len(line)-i >= 8 && strings.EqualFold(line[i:i+8], "password") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // 正文优先、主题兜底：主题里常出现日期、期号这类数字，
 // 真正的验证码基本都在正文那句「验证码：xxxx」里。
 func extractVerificationCode(subject, text string) string {
 	// 先截断正文再拼主题，否则长正文会把末尾的主题（兜底来源）整体截掉。
 	text = clipRunes(text, verificationScanLimit)
-	body := strings.TrimSpace(text + "\n" + subject)
-	if body == "" {
+	const digits = "0123456789"
+	if !strings.ContainsAny(text, digits) && !strings.ContainsAny(subject, digits) {
 		return ""
 	}
-	keywordLine := -1
-	for index, line := range strings.Split(strings.ReplaceAll(body, "\r\n", "\n"), "\n") {
-		if verificationKeywordPattern.MatchString(line) {
-			keywordLine = index
-		}
-		if !strings.ContainsAny(line, "0123456789") {
-			continue
-		}
-		for _, loc := range verificationInstructionPattern.FindAllStringSubmatchIndex(line, -1) {
-			// 链接路径里的数字（https://example.com/v/12345678）不是验证码。
-			if !gluedToURL(line, loc[2]) {
-				return line[loc[2]:loc[3]]
-			}
-		}
-		for _, loc := range verificationCodeFirstPattern.FindAllStringSubmatchIndex(line, -1) {
-			if !gluedToURL(line, loc[2]) {
-				return line[loc[2]:loc[3]]
-			}
-		}
-		for _, loc := range verificationKeywordPattern.FindAllStringIndex(line, -1) {
-			if japanesePromoCodeSuffix.MatchString(line[:loc[1]]) {
+	// 分开遍历避免复制整段正文。只裁剪拼接后最外侧的空白，保留正文和主题之间的空行数。
+	text = strings.TrimLeftFunc(text, unicode.IsSpace)
+	subject = strings.TrimRightFunc(subject, unicode.IsSpace)
+	if text == "" {
+		subject = strings.TrimSpace(subject)
+	}
+	if subject == "" {
+		text = strings.TrimSpace(text)
+	}
+	keywordLine, index := -1, -1
+	for _, part := range []string{text, subject} {
+		for line := range strings.SplitSeq(part, "\n") {
+			index++
+			line = strings.TrimSuffix(line, "\r")
+			if !hasVerificationHint(line) {
+				if code := standaloneAfterKeyword(keywordLine, index, line); code != "" {
+					return code
+				}
 				continue
 			}
-			rest := line[loc[1]:]
-			if code := codeInWindow(rest); code != "" {
+			if !strings.ContainsAny(line, digits) {
+				if verificationKeywordPattern.MatchString(line) {
+					keywordLine = index
+				}
+				continue
+			}
+			for _, loc := range verificationInstructionPattern.FindAllStringSubmatchIndex(line, -1) {
+				// 链接路径里的数字（https://example.com/v/12345678）不是验证码。
+				if !gluedToURL(line, loc[2]) {
+					return line[loc[2]:loc[3]]
+				}
+			}
+			for _, loc := range verificationCodeFirstPattern.FindAllStringSubmatchIndex(line, -1) {
+				if !gluedToURL(line, loc[2]) {
+					return line[loc[2]:loc[3]]
+				}
+			}
+			for _, loc := range verificationKeywordPattern.FindAllStringIndex(line, -1) {
+				keywordLine = index
+				if strings.HasSuffix(line[:loc[1]], "コード") && japanesePromoCodeSuffix.MatchString(line[:loc[1]]) {
+					continue
+				}
+				rest := line[loc[1]:]
+				if code := codeInWindow(rest); code != "" {
+					return code
+				}
+			}
+			if code := standaloneAfterKeyword(keywordLine, index, line); code != "" {
 				return code
 			}
-		}
-		if code := standaloneAfterKeyword(keywordLine, index, line); code != "" {
-			return code
 		}
 	}
 	return ""

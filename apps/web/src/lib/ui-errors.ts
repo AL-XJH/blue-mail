@@ -125,7 +125,8 @@ export function deliveryErrorMessage(error: unknown): string {
 export class ApiError extends Error {
   constructor(
     readonly status: number,
-    message: unknown
+    message: unknown,
+    readonly retryAfterSeconds?: number
   ) {
     super(errorMessage(message, status))
     this.name = "ApiError"

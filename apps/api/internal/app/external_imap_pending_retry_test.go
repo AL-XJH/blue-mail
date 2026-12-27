@@ -271,3 +271,373 @@ func TestExternalIMAPPendingFetchDroppedWhenMessageDeletedRemotely(t *testing.T)
 		t.Fatalf("deleted remote message was re-imported %d times", copies)
 	}
 }
+
+func TestExternalIMAPPendingWriteFailureStopsCursor(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	_, mb := defaultAdminUserAndMailbox(t, a)
+	account := insertExternalIMAPPendingTestAccount(t, a, "ximap_retry_write", mb.UserID, mb.ID)
+	folder := externalIMAPRemoteFolder{Name: "INBOX", UIDValidity: 7}
+	client := &externalIMAPPendingTestClient{items: uidValidityRescanItems("retry-write", 1, 7, 3), uidValidity: 7, rawFailures: 1}
+	client.raw = map[uint32][]byte{2: client.items[1].Raw}
+	client.items[1].Raw = nil
+	if _, err := a.db.Exec("CREATE TRIGGER block_pending BEFORE INSERT ON external_imap_pending_fetches BEGIN SELECT RAISE(ABORT,'offline'); END"); err != nil {
+		t.Fatal(err)
+	}
+	imported, _, _, err := a.syncExternalIMAPFolder(t.Context(), account, client, folder)
+	state, loadErr := a.loadExternalIMAPFolderState(t.Context(), account.ID, folder.Name)
+	if err == nil || imported != 1 || loadErr != nil || state.LastUID != 1 {
+		t.Fatalf("imported=%d sync err=%v state=%+v err=%v", imported, err, state, loadErr)
+	}
+	if _, err := a.db.Exec("DROP TRIGGER block_pending"); err != nil {
+		t.Fatal(err)
+	}
+	if n, _, failed, err := a.syncExternalIMAPFolder(t.Context(), account, client, folder); err != nil || failed != 0 || n != 2 {
+		t.Fatalf("retry imported=%d failures=%d err=%v", n, failed, err)
+	}
+}
+
+func TestExternalIMAPPendingHonorsDeletionAndSizeLimit(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	a.updateConfig(func(c *Config) { c.ExternalIMAPMaxMessageMB = 1 })
+	_, mb := defaultAdminUserAndMailbox(t, a)
+	account := insertExternalIMAPPendingTestAccount(t, a, "ximap_retry_policy", mb.UserID, mb.ID)
+	folder := externalIMAPRemoteFolder{Name: "INBOX", UIDValidity: 7}
+	now := a.now().UTC()
+	stamp := now.Format(time.RFC3339Nano)
+	if err := a.saveExternalIMAPFolderState(t.Context(), account.ID, folder.Name, "", 7, 2, stamp); err != nil {
+		t.Fatal(err)
+	}
+	for _, uid := range []uint32{1, 2} {
+		seedExternalIMAPPendingRow(t, a, account.ID, 7, uid, now.Add(-time.Minute))
+	}
+	if _, err := a.db.Exec("INSERT INTO external_imap_deleted_messages(account_id,remote_folder,uid_validity,uid,created_at) VALUES(?,'INBOX',7,1,?)", account.ID, stamp); err != nil {
+		t.Fatal(err)
+	}
+	client := &externalIMAPSyncTestClient{items: uidValidityRescanItems("retry-policy", 1, 7, 3)}
+	client.items[1].SizeBytes = 2 << 20
+	client.items[1].Raw = nil
+	imported, skipped, failed, err := a.syncExternalIMAPFolder(t.Context(), account, client, folder)
+	if err != nil || imported != 1 || skipped != 2 || failed != 0 || client.rawFetches != 0 {
+		t.Fatalf("imported=%d skipped=%d failed=%d body fetches=%d err=%v", imported, skipped, failed, client.rawFetches, err)
+	}
+	var n int
+	if err := a.db.QueryRow("SELECT COUNT(*) FROM external_imap_pending_fetches WHERE account_id=?", account.ID).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("pending=%d err=%v", n, err)
+	}
+}
+
+func TestExternalIMAPPendingRescanReusesExistingCopy(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	_, mb := defaultAdminUserAndMailbox(t, a)
+	account := insertExternalIMAPPendingTestAccount(t, a, "ximap_retry_rescan", mb.UserID, mb.ID)
+	folder := externalIMAPRemoteFolder{Name: "INBOX", UIDValidity: 7}
+	client := &externalIMAPPendingTestClient{items: uidValidityRescanItems("retry-rescan", 1, 7, 1)}
+	syncFolder := func() {
+		t.Helper()
+		if _, _, _, err := a.syncExternalIMAPFolder(t.Context(), account, client, folder); err != nil {
+			t.Fatal(err)
+		}
+	}
+	syncFolder()
+	folder.UIDValidity = 8
+	client.items = uidValidityRescanItems("retry-rescan", 5, 8, 1)
+	client.raw = map[uint32][]byte{5: client.items[0].Raw}
+	client.uidValidity = 8
+	client.items[0].Raw = nil
+	client.rawFailures = 1
+	syncFolder()
+	if _, err := a.db.Exec("UPDATE external_imap_pending_fetches SET next_attempt_at='' WHERE account_id=?", account.ID); err != nil {
+		t.Fatal(err)
+	}
+	syncFolder()
+	var n int
+	if err := a.db.QueryRow("SELECT COUNT(*) FROM messages WHERE mailbox_id=? AND message_id='<uidv-rescan-retry-rescan-1@example.test>'", mb.ID).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("local copies=%d err=%v", n, err)
+	}
+	if got := folderRescanMarker(t, a, account.ID, folder.Name); got != 0 {
+		t.Fatalf("rescan marker=%d", got)
+	}
+	if got := countUIDValidityRows(t, a, account.ID, folder.Name, 8); got != 1 {
+		t.Fatalf("new mappings=%d", got)
+	}
+}
+
+func TestExternalIMAPRescanDoesNotReuseMappedCopyTwice(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	_, mb := defaultAdminUserAndMailbox(t, a)
+	account := insertExternalIMAPPendingTestAccount(t, a, "ximap_rescan_two", mb.UserID, mb.ID)
+	for _, validity := range []uint32{7, 8} {
+		items := uidValidityRescanItems("shared", 1, validity, 2)
+		items[1].Raw = items[0].Raw
+		if _, _, _, err := a.syncExternalIMAPFolder(t.Context(), account, &externalIMAPSyncTestClient{items: items}, externalIMAPRemoteFolder{Name: "INBOX", UIDValidity: validity}); err != nil {
+			t.Fatal(err)
+		}
+		var n int
+		if err := a.db.QueryRow("SELECT COUNT(DISTINCT local_message_id) FROM external_imap_messages WHERE account_id=? AND uid_validity=?", account.ID, validity).Scan(&n); err != nil || n != 2 {
+			t.Fatalf("UID validity %d distinct copies=%d err=%v", validity, n, err)
+		}
+	}
+}
+
+func TestExternalIMAPStopsOnUIDValidityChangeDuringFetch(t *testing.T) {
+	for _, stage := range []string{"batch", "body", "pending", "pending-body"} {
+		t.Run(stage, func(t *testing.T) {
+			a := newTestApp(t)
+			stopTestWorkers(a)
+			_, mb := defaultAdminUserAndMailbox(t, a)
+			account := insertExternalIMAPPendingTestAccount(t, a, "ximap_changed", mb.UserID, mb.ID)
+			folder := externalIMAPRemoteFolder{Name: "INBOX", UIDValidity: 7}
+			now := a.now().UTC()
+			if err := a.saveExternalIMAPFolderState(t.Context(), account.ID, folder.Name, "", 7, 10, queueTimestamp(now)); err != nil {
+				t.Fatal(err)
+			}
+			uid := uint32(11)
+			wantPending := 0
+			if stage == "pending" || stage == "pending-body" {
+				uid = 4
+				seedExternalIMAPPendingRow(t, a, account.ID, 7, uid, now.Add(-time.Minute))
+				wantPending = 1
+			}
+			client := &externalIMAPPendingTestClient{items: uidValidityRescanItems("changed", uid, 8, 1), uidValidity: 8}
+			if stage == "body" || stage == "pending-body" {
+				client.raw = map[uint32][]byte{uid: client.items[0].Raw}
+				client.items[0].Raw = nil
+				client.items[0].UIDValidity = 7
+			}
+			imported, _, _, err := a.syncExternalIMAPFolder(t.Context(), account, client, folder)
+			if err == nil || imported != 0 {
+				t.Errorf("mixed generations accepted: imported=%d err=%v", imported, err)
+			}
+			state, err := a.loadExternalIMAPFolderState(t.Context(), account.ID, folder.Name)
+			if err != nil || state.UIDValidity != 7 || state.LastUID != 10 {
+				t.Errorf("cursor=%+v err=%v", state, err)
+			}
+			var pending, mapped int
+			if err := a.db.QueryRow(`SELECT (SELECT COUNT(*) FROM external_imap_pending_fetches WHERE account_id=? AND attempts=1),(SELECT COUNT(*) FROM external_imap_messages WHERE account_id=?)`, account.ID, account.ID).Scan(&pending, &mapped); err != nil || pending != wantPending || mapped != 0 {
+				t.Errorf("pending=%d mapped=%d err=%v", pending, mapped, err)
+			}
+			folder.UIDValidity = 8
+			client.items[0].UIDValidity = 8
+			if n, _, _, err := a.syncExternalIMAPFolder(t.Context(), account, client, folder); err != nil || n != 1 {
+				t.Fatalf("new generation import=%d err=%v", n, err)
+			}
+		})
+	}
+}
+
+func TestExternalIMAPPendingDatabaseFailuresReachSync(t *testing.T) {
+	for _, stage := range []string{"list", "scan", "retry", "delete"} {
+		t.Run(stage, func(t *testing.T) {
+			a := newTestApp(t)
+			stopTestWorkers(a)
+			_, mb := defaultAdminUserAndMailbox(t, a)
+			account := insertExternalIMAPPendingTestAccount(t, a, "ximap_pending_fault", mb.UserID, mb.ID)
+			folder := externalIMAPRemoteFolder{Name: "INBOX", UIDValidity: 7}
+			now := a.now().UTC()
+			if err := a.saveExternalIMAPFolderState(t.Context(), account.ID, folder.Name, "", 7, 2, queueTimestamp(now)); err != nil {
+				t.Fatal(err)
+			}
+			seedExternalIMAPPendingRow(t, a, account.ID, 7, 2, now.Add(-time.Minute))
+			client := &externalIMAPPendingTestClient{items: uidValidityRescanItems("pending-fault", 1, 7, 3), uidValidity: 7}
+			var inject, restore string
+			switch stage {
+			case "list":
+				inject = "ALTER TABLE external_imap_pending_fetches RENAME TO hidden_pending"
+				restore = "ALTER TABLE hidden_pending RENAME TO external_imap_pending_fetches"
+			case "scan":
+				inject = "UPDATE external_imap_pending_fetches SET uid=-1"
+				restore = "UPDATE external_imap_pending_fetches SET uid=2"
+			case "retry":
+				client.raw = map[uint32][]byte{2: client.items[1].Raw}
+				client.items[1].Raw = nil
+				client.rawFailures = 1
+				inject = "CREATE TRIGGER block_pending BEFORE UPDATE ON external_imap_pending_fetches BEGIN SELECT RAISE(ABORT,'offline'); END"
+				restore = "DROP TRIGGER block_pending"
+			case "delete":
+				inject = "CREATE TRIGGER block_pending BEFORE DELETE ON external_imap_pending_fetches BEGIN SELECT RAISE(ABORT,'offline'); END"
+				restore = "DROP TRIGGER block_pending"
+			}
+			if _, err := a.db.Exec(inject); err != nil {
+				t.Fatal(err)
+			}
+			n, _, _, err := a.syncExternalIMAPFolder(t.Context(), account, client, folder)
+			state, loadErr := a.loadExternalIMAPFolderState(t.Context(), account.ID, folder.Name)
+			if err == nil || loadErr != nil || state.LastUID != 2 || (stage == "delete" && n != 1) {
+				t.Errorf("imported=%d err=%v state=%+v loadErr=%v", n, err, state, loadErr)
+			}
+			if _, err := a.db.Exec(restore); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, failed, err := a.syncExternalIMAPFolder(t.Context(), account, client, folder); err != nil || failed != 0 {
+				t.Fatalf("retry failed=%d err=%v", failed, err)
+			}
+			var pending, copies int
+			if err := a.db.QueryRow("SELECT (SELECT COUNT(*) FROM external_imap_pending_fetches),(SELECT COUNT(*) FROM external_imap_messages WHERE account_id=?)", account.ID).Scan(&pending, &copies); err != nil || pending != 0 || copies != 2 {
+				t.Fatalf("pending=%d mappings=%d err=%v", pending, copies, err)
+			}
+		})
+	}
+}
+
+// 在批量检查和正文返回之间，另一轮导入并被用户删除的 UID 不能复活。
+type deletingDuringFetchClient struct {
+	*externalIMAPPendingTestClient
+	onFetch func()
+}
+
+func (c *deletingDuringFetchClient) FetchRaw(ctx context.Context, folder string, uid uint32) ([]byte, externalIMAPRemoteMessage, error) {
+	c.onFetch()
+	return c.externalIMAPPendingTestClient.FetchRaw(ctx, folder, uid)
+}
+
+func TestExternalIMAPDeletionDuringBodyFetch(t *testing.T) {
+	for _, pending := range []bool{false, true} {
+		t.Run(map[bool]string{true: "pending", false: "incremental"}[pending], func(t *testing.T) {
+			a := newTestApp(t)
+			stopTestWorkers(a)
+			ctx := t.Context()
+			_, mb := defaultAdminUserAndMailbox(t, a)
+			account := insertExternalIMAPPendingTestAccount(t, a, "ximap_delete_during_fetch", mb.UserID, mb.ID)
+			folder := externalIMAPRemoteFolder{Name: "INBOX", UIDValidity: 7}
+			id, err := a.ensureFolder(ctx, mb.ID, a.externalIMAPLocalFolderName(ctx, account, folder.Name))
+			if err != nil {
+				t.Fatal(err)
+			}
+			item := uidValidityRescanItems("deleted-during-fetch", 1, 7, 1)[0]
+			raw := item.Raw
+			item.Raw = nil
+			if pending {
+				if err := a.saveExternalIMAPFolderState(ctx, account.ID, folder.Name, id, 7, 1, queueTimestamp(a.now())); err != nil {
+					t.Fatal(err)
+				}
+				seedExternalIMAPPendingRow(t, a, account.ID, 7, 1, a.now().Add(-time.Hour))
+			}
+			client := &deletingDuringFetchClient{externalIMAPPendingTestClient: &externalIMAPPendingTestClient{items: []externalIMAPRemoteMessage{item}, raw: map[uint32][]byte{1: raw}, uidValidity: 7}}
+			called := false
+			client.onFetch = func() {
+				called = true
+				first, _, err := a.insertExternalIMAPMessageOnce(ctx, account, folder.Name, item, storedMessage{MailboxID: mb.ID, FolderID: id, MessageID: "<other@example.test>", ReceivedAt: a.now()}, nil, false, false)
+				if err != nil || first == "" {
+					t.Fatalf("first insert=%q err=%v", first, err)
+				}
+				a.recordExternalIMAPDeletion(ctx, first)
+				if _, err := a.db.Exec("DELETE FROM messages WHERE id=?", first); err != nil {
+					t.Fatal(err)
+				}
+			}
+			n, skipped, failed, err := a.syncExternalIMAPFolder(ctx, account, client, folder)
+			if !called || err != nil || n != 0 || skipped != 1 || failed != 0 {
+				t.Fatalf("called=%t imported=%d skipped=%d failed=%d err=%v", called, n, skipped, failed, err)
+			}
+			var copies, mappings, tombstones, retries int
+			if err := a.db.QueryRow(`SELECT (SELECT COUNT(*) FROM messages WHERE folder_id=?),(SELECT COUNT(*) FROM external_imap_messages WHERE account_id=?),(SELECT COUNT(*) FROM external_imap_deleted_messages WHERE account_id=?),(SELECT COUNT(*) FROM external_imap_pending_fetches WHERE account_id=?)`, id, account.ID, account.ID, account.ID).Scan(&copies, &mappings, &tombstones, &retries); err != nil || copies != 0 || mappings != 0 || tombstones != 1 || retries != 0 {
+				t.Fatalf("copies=%d mappings=%d tombstones=%d retries=%d err=%v", copies, mappings, tombstones, retries, err)
+			}
+			state, err := a.loadExternalIMAPFolderState(ctx, account.ID, folder.Name)
+			if err != nil || state.LastUID != 1 {
+				t.Fatalf("cursor=%+v err=%v", state, err)
+			}
+		})
+	}
+}
+
+func TestExternalIMAPPendingBackoffSurvivesCursorFailure(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	_, mb := defaultAdminUserAndMailbox(t, a)
+	account := insertExternalIMAPPendingTestAccount(t, a, "ximap_cursor_fault", mb.UserID, mb.ID)
+	folder := externalIMAPRemoteFolder{Name: "INBOX", UIDValidity: 7}
+	now := a.now().UTC()
+	a.setNow(func() time.Time { return now })
+	client := &externalIMAPPendingTestClient{items: uidValidityRescanItems("cursor-fault", 1, 7, 2), uidValidity: 7, rawFailures: 1}
+	client.raw = map[uint32][]byte{1: client.items[0].Raw}
+	client.items[0].Raw = nil
+	if _, err := a.db.Exec("CREATE TRIGGER block_cursor BEFORE INSERT ON external_imap_folder_states BEGIN SELECT RAISE(ABORT,'offline'); END"); err != nil {
+		t.Fatal(err)
+	}
+	if n, _, failed, err := a.syncExternalIMAPFolder(t.Context(), account, client, folder); err == nil || n != 1 || failed != 1 {
+		t.Fatalf("first scan imported=%d failed=%d err=%v", n, failed, err)
+	}
+	if _, err := a.db.Exec("DROP TRIGGER block_cursor"); err != nil {
+		t.Fatal(err)
+	}
+	if n, skipped, failed, err := a.syncExternalIMAPFolder(t.Context(), account, client, folder); err != nil || n != 0 || skipped != 2 || failed != 0 {
+		t.Fatalf("before backoff imported=%d skipped=%d failed=%d err=%v", n, skipped, failed, err)
+	}
+	state, err := a.loadExternalIMAPFolderState(t.Context(), account.ID, folder.Name)
+	if err != nil || state.LastUID != 2 {
+		t.Fatalf("state=%+v err=%v", state, err)
+	}
+	a.setNow(func() time.Time { return now.Add(6 * time.Minute) })
+	if n, _, failed, err := a.syncExternalIMAPFolder(t.Context(), account, client, folder); err != nil || n != 1 || failed != 0 {
+		t.Fatalf("retry imported=%d failed=%d err=%v", n, failed, err)
+	}
+	var pending int
+	if err := a.db.QueryRow("SELECT COUNT(*) FROM external_imap_pending_fetches WHERE account_id=?", account.ID).Scan(&pending); err != nil || pending != 0 {
+		t.Fatalf("pending=%d err=%v", pending, err)
+	}
+}
+
+// RFC822.SIZE 低报时，实际抓取正文才知道超过单封限制。
+type oversizedExternalIMAPBodyClient struct{ *externalIMAPPendingTestClient }
+
+func (c *oversizedExternalIMAPBodyClient) FetchRaw(_ context.Context, _ string, _ uint32) ([]byte, externalIMAPRemoteMessage, error) {
+	return nil, externalIMAPRemoteMessage{}, errExternalIMAPMessageTooLarge
+}
+
+func TestExternalIMAPOversizedRawBodyDoesNotRetry(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	a.updateConfig(func(c *Config) { c.ExternalIMAPMaxMessageMB = 1 })
+	_, mb := defaultAdminUserAndMailbox(t, a)
+	account := insertExternalIMAPPendingTestAccount(t, a, "ximap_large_raw", mb.UserID, mb.ID)
+	folder := externalIMAPRemoteFolder{Name: "INBOX", UIDValidity: 7}
+	if err := a.saveExternalIMAPFolderState(t.Context(), account.ID, folder.Name, "", 7, 1, queueTimestamp(a.now())); err != nil {
+		t.Fatal(err)
+	}
+	seedExternalIMAPPendingRow(t, a, account.ID, 7, 1, a.now().Add(-time.Minute))
+	items := uidValidityRescanItems("large-raw", 1, 7, 3)
+	for i := range 2 {
+		items[i].Raw = nil
+		items[i].SizeBytes = 10
+	}
+	client := &oversizedExternalIMAPBodyClient{&externalIMAPPendingTestClient{items: items, uidValidity: 7}}
+	n, skipped, failed, err := a.syncExternalIMAPFolder(t.Context(), account, client, folder)
+	if err != nil || n != 1 || skipped != 2 || failed != 0 {
+		t.Errorf("imported=%d skipped=%d failed=%d err=%v", n, skipped, failed, err)
+	}
+	var pending int
+	if err := a.db.QueryRow("SELECT COUNT(*) FROM external_imap_pending_fetches WHERE account_id=?", account.ID).Scan(&pending); err != nil || pending != 0 {
+		t.Errorf("pending=%d err=%v", pending, err)
+	}
+	state, err := a.loadExternalIMAPFolderState(t.Context(), account.ID, folder.Name)
+	if err != nil || state.LastUID != 3 {
+		t.Errorf("state=%+v err=%v", state, err)
+	}
+}
+
+func TestExternalIMAPPendingExactRetryBoundary(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	_, mb := defaultAdminUserAndMailbox(t, a)
+	account := insertExternalIMAPPendingTestAccount(t, a, "ximap_retry_boundary", mb.UserID, mb.ID)
+	base := a.now().UTC().Truncate(time.Second)
+	folder := externalIMAPRemoteFolder{Name: "INBOX", UIDValidity: 7}
+	// 旧格式省略整秒的小数或小数末尾的 0。
+	for i, d := range []time.Duration{0, 500 * time.Millisecond, 500*time.Millisecond + time.Nanosecond} {
+		seedExternalIMAPPendingRow(t, a, account.ID, 7, uint32(i+1), base.Add(d))
+	}
+	for i, d := range []time.Duration{0, 500 * time.Millisecond, 500*time.Millisecond + time.Nanosecond} {
+		a.setNow(func() time.Time { return base.Add(d) })
+		// 空远端会清掉本轮到期 UID，未到期的条目必须保留。
+		client := &externalIMAPPendingTestClient{}
+		_, skipped, failed, stop, err := a.retryExternalIMAPPendingFetches(t.Context(), account, client, folder, "", false)
+		if err != nil || stop || failed != 0 || skipped != 1 || len(client.fetchAfter) != 1 || client.fetchAfter[0] != uint32(i) {
+			t.Fatalf("at %v: fetchAfter=%v skipped=%d failed=%d stop=%v err=%v", d, client.fetchAfter, skipped, failed, stop, err)
+		}
+	}
+}

@@ -29,6 +29,22 @@ func (f *fakeLinuxDoOAuthClient) ExchangeProfile(context.Context, string, string
 	return f.profile, f.err
 }
 
+func (a *App) createLinuxDoRegistrationChallenge(ctx context.Context, profile linuxDoProfile) (string, error) {
+	return a.insertLinuxDoRegistrationChallenge(ctx, a.db, profile)
+}
+
+func (a *App) bindLinuxDoIdentity(ctx context.Context, userID string, profile linuxDoProfile) error {
+	tx, err := a.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := a.bindLinuxDoIdentityTx(ctx, tx, userID, profile); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 func enableLinuxDoForTest(a *App, registration bool, client linuxDoOAuthClient) {
 	a.updateConfig(func(cfg *Config) { cfg.LinuxDoSSOEnabled = true })
 	a.updateConfig(func(cfg *Config) { cfg.LinuxDoRegistrationEnabled = registration })
@@ -160,10 +176,10 @@ func TestLinuxDoStateIsHashedExpiringAndSingleUse(t *testing.T) {
 	if stored == state || stored != hashToken(state) {
 		t.Fatal("state was not stored only as a hash")
 	}
-	if _, err := a.consumeLinuxDoState(context.Background(), state); err != nil {
+	if _, err := a.consumeLinuxDoState(context.Background(), state, ""); err != nil {
 		t.Fatalf("first consume: %v", err)
 	}
-	if _, err := a.consumeLinuxDoState(context.Background(), state); err == nil {
+	if _, err := a.consumeLinuxDoState(context.Background(), state, ""); err == nil {
 		t.Fatal("replayed state was accepted")
 	}
 	expired := "expired-state"
@@ -171,10 +187,10 @@ func TestLinuxDoStateIsHashedExpiringAndSingleUse(t *testing.T) {
 	if _, err := a.db.Exec("INSERT INTO oauth_login_states(token_hash,purpose,user_id,expires_at,created_at) VALUES(?,?,?,?,?)", hashToken(expired), "login", nil, now.Add(-time.Minute).Format(time.RFC3339Nano), now.Add(-time.Hour).Format(time.RFC3339Nano)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := a.consumeLinuxDoState(context.Background(), expired); err == nil {
+	if _, err := a.consumeLinuxDoState(context.Background(), expired, ""); err == nil {
 		t.Fatal("expired state was accepted")
 	}
-	mismatch, err := a.createLinuxDoState(context.Background(), "login", "")
+	mismatch, err := a.createLinuxDoLoginState(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -182,7 +198,7 @@ func TestLinuxDoStateIsHashedExpiringAndSingleUse(t *testing.T) {
 	if redirectResult(t, mismatchResponse) != "state" {
 		t.Fatalf("mismatched cookie result=%q", redirectResult(t, mismatchResponse))
 	}
-	if _, err := a.consumeLinuxDoState(context.Background(), mismatch); err != nil {
+	if _, err := a.consumeLinuxDoState(context.Background(), mismatch, ""); err != nil {
 		t.Fatalf("cookie mismatch consumed server-side state: %v", err)
 	}
 }
@@ -191,7 +207,7 @@ func TestLinuxDoCallbackFailuresDoNotLeakOrReuseState(t *testing.T) {
 	a := newTestApp(t)
 	fake := &fakeLinuxDoOAuthClient{err: errLinuxDoIneligible}
 	enableLinuxDoForTest(a, false, fake)
-	state, err := a.createLinuxDoState(context.Background(), "login", "")
+	state, err := a.createLinuxDoLoginState(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -207,7 +223,7 @@ func TestLinuxDoCallbackFailuresDoNotLeakOrReuseState(t *testing.T) {
 	if redirectResult(t, rec) != "state" || fake.calls != 1 {
 		t.Fatalf("replayed callback result=%q calls=%d", redirectResult(t, rec), fake.calls)
 	}
-	cancelState, err := a.createLinuxDoState(context.Background(), "login", "")
+	cancelState, err := a.createLinuxDoLoginState(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -225,7 +241,7 @@ func TestLinuxDoBoundLoginAndLocalTwoFactor(t *testing.T) {
 	if err := a.bindLinuxDoIdentity(context.Background(), user.ID, fake.profile); err != nil {
 		t.Fatal(err)
 	}
-	state, err := a.createLinuxDoState(context.Background(), "login", "")
+	state, err := a.createLinuxDoLoginState(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -240,7 +256,7 @@ func TestLinuxDoBoundLoginAndLocalTwoFactor(t *testing.T) {
 		t.Fatal(err)
 	}
 	a.updateConfig(func(cfg *Config) { cfg.TwoFactorEnabled = false })
-	state, err = a.createLinuxDoState(context.Background(), "login", "")
+	state, err = a.createLinuxDoLoginState(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -273,7 +289,7 @@ func TestLinuxDoLoginRejectsUnboundAndDisabledUsers(t *testing.T) {
 	fake := &fakeLinuxDoOAuthClient{profile: linuxDoProfile{Subject: "unbound", Username: "unbound", DisplayName: "Unbound"}}
 	enableLinuxDoForTest(a, false, fake)
 	callback := func() *httptest.ResponseRecorder {
-		state, err := a.createLinuxDoState(context.Background(), "login", "")
+		state, err := a.createLinuxDoLoginState(context.Background())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -349,6 +365,37 @@ func TestLinuxDoRegistrationIsTransactionalAndSingleUse(t *testing.T) {
 	var count int
 	if err := a.db.QueryRow("SELECT COUNT(*) FROM users WHERE email=?", "reserved@"+pendingBody.Domains[0].Name).Scan(&count); err != nil || count != 0 {
 		t.Fatalf("reserved registration count=%d err=%v", count, err)
+	}
+}
+
+func TestLinuxDoRegistrationRollsBackWhenSessionInsertFails(t *testing.T) {
+	a := newTestApp(t)
+	profile := linuxDoProfile{Subject: "registration-session-failure", Username: "new-user", DisplayName: "Linux Name"}
+	enableLinuxDoForTest(a, true, &fakeLinuxDoOAuthClient{profile: profile})
+	token, err := a.createLinuxDoRegistrationChallenge(context.Background(), profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	domains, err := a.activePublicDomains(context.Background())
+	if err != nil || len(domains) == 0 {
+		t.Fatalf("active domains=%d err=%v", len(domains), err)
+	}
+	if _, err := a.db.Exec("CREATE TRIGGER reject_registration_session BEFORE INSERT ON sessions BEGIN SELECT RAISE(ABORT, 'synthetic session failure'); END"); err != nil {
+		t.Fatal(err)
+	}
+	rec := serveLinuxDoRequest(t, a, http.MethodPost, "/api/auth/linuxdo/register", map[string]string{
+		"domainId": domains[0].ID, "localPart": "session-failure", "password": "Password123!",
+	}, &http.Cookie{Name: a.linuxDoCookieName("registration"), Value: token})
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("register status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var users, identities, challenges int
+	err = a.db.QueryRow("SELECT (SELECT COUNT(*) FROM users WHERE email=?),(SELECT COUNT(*) FROM oauth_identities WHERE subject=?),(SELECT COUNT(*) FROM oauth_registration_challenges WHERE token_hash=?)", "session-failure@"+domains[0].Name, profile.Subject, hashToken(token)).Scan(&users, &identities, &challenges)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if users != 0 || identities != 0 || challenges != 1 {
+		t.Fatalf("partial registration after session failure: users=%d identities=%d challenges=%d", users, identities, challenges)
 	}
 }
 
@@ -444,5 +491,99 @@ func TestLinuxDoSettingsHideAndPreserveClientSecret(t *testing.T) {
 	var public PublicSettings
 	if code := admin.do(http.MethodGet, "/api/public/settings", nil, &public); code != http.StatusOK || !public.LinuxDoSSOEnabled || !public.LinuxDoRegistrationEnabled {
 		t.Fatalf("public settings status=%d body=%+v", code, public)
+	}
+}
+
+func TestLinuxDoChallengeCompletionIsAtomic(t *testing.T) {
+	for _, scenario := range []string{"session-write", "revoked", "unavailable-key"} {
+		t.Run(scenario, func(t *testing.T) {
+			a := newTestApp(t)
+			enableLinuxDoForTest(a, false, &fakeLinuxDoOAuthClient{})
+			a.updateConfig(func(c *Config) { c.NotificationSecretKey = "linuxdo-original-key" })
+			id, token, code := loginChallengeFixture(t, a)
+			cookie := &http.Cookie{Name: a.linuxDoCookieName("2fa"), Value: token}
+			submit := func(instance *App) *httptest.ResponseRecorder {
+				return serveLinuxDoRequest(t, instance, http.MethodPost, "/api/auth/linuxdo/2fa", map[string]string{"code": code}, cookie)
+			}
+			instance := a
+			want, remaining := 500, 1
+			switch scenario {
+			case "session-write":
+				if _, err := a.db.Exec("CREATE TRIGGER reject_session BEFORE INSERT ON sessions BEGIN SELECT RAISE(ABORT, 'unavailable'); END"); err != nil {
+					t.Fatal(err)
+				}
+			case "revoked":
+				want, remaining = 401, 0
+				instance = interleaveBeforeTransaction(t, a, func() {
+					if _, err := a.db.Exec("DELETE FROM login_challenges WHERE user_id=?", id); err != nil {
+						t.Fatal(err)
+					}
+				})
+			case "unavailable-key":
+				a.updateConfig(func(c *Config) { c.NotificationSecretKey = "wrong-key" })
+			}
+			w := submit(instance)
+			var challenges, sessions, step, failures int
+			err := a.db.QueryRow("SELECT (SELECT count(*) FROM login_challenges),(SELECT count(*) FROM sessions),two_factor_last_counter,(SELECT count(*) FROM login_rate_limits) FROM users WHERE id=?", id).Scan(&challenges, &sessions, &step, &failures)
+			if err != nil || w.Code != want || challenges != remaining || sessions != 0 || step != 0 || failures != 0 {
+				t.Fatalf("status=%d challenges=%d sessions=%d step=%d failures=%d err=%v", w.Code, challenges, sessions, step, failures, err)
+			}
+			if scenario == "revoked" {
+				return
+			}
+			if len(w.Result().Cookies()) != 0 {
+				t.Fatal("retryable failure modified cookies")
+			}
+			if _, err := a.db.Exec("DROP TRIGGER IF EXISTS reject_session"); err != nil {
+				t.Fatal(err)
+			}
+			a.updateConfig(func(c *Config) { c.NotificationSecretKey = "linuxdo-original-key" })
+			if w := submit(a); w.Code != 200 {
+				t.Fatalf("retry=%d", w.Code)
+			} else {
+				responseCookie(t, w, a.config().CookieName)
+			}
+			if w := submit(a); w.Code != 401 {
+				t.Fatalf("replay=%d", w.Code)
+			}
+		})
+	}
+}
+
+func TestLinuxDoRegistrationReadFailures(t *testing.T) {
+	a := newTestApp(t)
+	enableLinuxDoForTest(a, true, &fakeLinuxDoOAuthClient{})
+	token, err := a.createLinuxDoRegistrationChallenge(t.Context(), linuxDoProfile{Subject: "read-errors", Username: "read-errors"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cookie := &http.Cookie{Name: a.linuxDoCookieName("registration"), Value: token}
+	a.updateConfig(func(cfg *Config) { cfg.LinuxDoRegistrationGroupIDs = "custom" })
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := a.linuxDoRegistrationGroupIDs(ctx, nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("group query error = %v", err)
+	}
+	payload := map[string]string{"domainId": "unavailable", "localPart": "read-errors", "password": "Password123!"}
+	register := func() int {
+		return serveLinuxDoRequest(t, a, http.MethodPost, "/api/auth/linuxdo/register", payload, cookie).Code
+	}
+	if got := register(); got != http.StatusBadRequest {
+		t.Fatalf("missing domain status=%d", got)
+	}
+	if _, err := a.db.Exec("ALTER TABLE domains RENAME TO unavailable_domains"); err != nil {
+		t.Fatal(err)
+	}
+	if got := register(); got != http.StatusInternalServerError {
+		t.Fatalf("domain query failure status=%d", got)
+	}
+	if _, err := a.db.Exec("ALTER TABLE oauth_registration_challenges RENAME TO unavailable_challenges"); err != nil {
+		t.Fatal(err)
+	}
+	if got := register(); got != http.StatusInternalServerError {
+		t.Fatalf("challenge query failure status=%d", got)
+	}
+	if rec := serveLinuxDoRequest(t, a, http.MethodGet, "/api/auth/linuxdo/pending-registration", nil, cookie); rec.Code != http.StatusInternalServerError || strings.Contains(rec.Body.String(), "oauth_registration_challenges") {
+		t.Fatalf("pending response=%d %s", rec.Code, rec.Body.String())
 	}
 }

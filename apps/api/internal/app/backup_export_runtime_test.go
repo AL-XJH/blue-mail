@@ -127,3 +127,52 @@ func TestBackupExportRuntimeMinimalCopyAndUnexpectedTriggers(t *testing.T) {
 		t.Fatal("cancel ignored", err)
 	}
 }
+
+func BenchmarkBackupExportRuntime(b *testing.B) {
+	path := filepath.Join(b.TempDir(), "copy.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		b.Fatal(err)
+	}
+	_, err = db.Exec(`CREATE TABLE system_settings(key TEXT PRIMARY KEY,value TEXT,updated_at TEXT);
+ WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<50000)
+ INSERT INTO system_settings SELECT 'userPreference:'||n||':setting', 'value','' FROM seq`)
+	if err != nil {
+		b.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		b.Fatal(err)
+	}
+	// Sites without saved jobs still sanitize every exported snapshot.
+	for b.Loop() {
+		jobs, err := sanitizeBackupExportRuntime(b.Context(), path)
+		if err != nil || jobs != 0 {
+			b.Fatal(jobs, err)
+		}
+	}
+}
+
+func TestBackupExportRuntimeExactPrefixes(t *testing.T) {
+	_, _, path := exportRuntimeFixture(t, `CREATE TABLE system_settings(key TEXT PRIMARY KEY,value TEXT,updated_at TEXT);
+ INSERT INTO system_settings(key) VALUES ('backup.job.v1.'),('backup.job.v1.任务'),('backup.job.v1.*[?]'),('backup.transfer.v1.'),('backup.discovery.v1.0'),('backup.drive.oauth.v1.x'),
+ ('Backup.job.v1.other'),('backup.job.v1'),('backup.job.v1/next'),('backup.discovery.v10.other'),('backup.queue.v1.other');`)
+	count, err := sanitizeBackupExportRuntime(t.Context(), path)
+	if err != nil || count != 3 {
+		t.Fatal(count, err)
+	}
+	db, err := openFrozenBackupDB(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var remaining int
+	if err := db.QueryRow("SELECT COUNT(*) FROM system_settings").Scan(&remaining); err != nil || remaining != 5 {
+		t.Fatal(remaining, err)
+	}
+	for _, key := range []string{"Backup.job.v1.other", "backup.job.v1", "backup.job.v1/next", "backup.discovery.v10.other", "backup.queue.v1.other"} {
+		var found int
+		if err := db.QueryRow("SELECT 1 FROM system_settings WHERE key=?", key).Scan(&found); err != nil {
+			t.Fatal(key, err)
+		}
+	}
+}

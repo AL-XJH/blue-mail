@@ -179,6 +179,49 @@ func (a *App) externalIMAPFolderStates(ctx context.Context, accountID string) ([
 	return out, rows.Err()
 }
 
+// 新名字可能已同步过一部分邮件。仅删除与源文件夹 UIDVALIDITY、UID 均相同的目标映射，
+// 让旧映射随改名保留。返回被删映射的本地 ID，供提交后合并镜像时复核引用。
+func (a *App) deleteExternalIMAPRenameConflicts(ctx context.Context, tx *sql.Tx, accountID, source, target string) (map[string]bool, error) {
+	const match = `src.account_id=dst.account_id AND src.uid_validity=dst.uid_validity AND src.uid=dst.uid`
+	const folders = `dst.account_id=? AND dst.remote_folder=? AND src.remote_folder=?`
+	query := `DELETE FROM external_imap_messages AS dst WHERE EXISTS (
+ SELECT 1 FROM external_imap_messages AS src WHERE ` + match + ` AND src.remote_folder=?)
+ AND dst.account_id=? AND dst.remote_folder=? RETURNING local_message_id`
+	args := []any{source, accountID, target}
+	// MySQL 不支持 DELETE RETURNING，且不能在 DELETE 子查询中读取本表。
+	// 先锁定冲突行，再用相同的连接条件一次删除。
+	const joined = ` FROM external_imap_messages AS dst JOIN external_imap_messages AS src ON ` + match + ` WHERE ` + folders
+	mysql := a.config().DBDriver == databaseDriverMySQL
+	if mysql {
+		query = `SELECT dst.local_message_id` + joined + ` FOR UPDATE`
+		args = []any{accountID, target, source}
+	}
+	rows, err := tx.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	ids := map[string]bool{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		if id != "" {
+			ids[id] = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if mysql {
+		if _, err := tx.ExecContext(ctx, `DELETE dst`+joined, args...); err != nil {
+			return nil, err
+		}
+	}
+	return ids, nil
+}
+
 // renameExternalIMAPFolderState 把旧名字的状态行、映射、待重试、墓碑、隐藏标记一起
 // 挪到新名字下。映射必须跟着挪：UIDVALIDITY 没变意味着 UID 仍然指向同一封信，
 // 挪过去之后移动 / 删除 / 写标记立刻就能打到新名字上，不用重下一遍邮件。
@@ -232,62 +275,10 @@ func (a *App) renameExternalIMAPFolderState(ctx context.Context, account externa
 			}
 		}
 	}
-	// 新名字在改名被识别之前可能已经同步过几封（先建了空镜像）。先把两边的 (uid_validity, uid) 都读出来，在 Go 里求交集再逐条删：自引用
-	// 的 DELETE ... WHERE EXISTS (SELECT ... FROM 同表) 在 MySQL 上是 1093；
-	// 而同 (uid_validity,uid) 的行以旧名字那份为准，否则下面的 UPDATE 撞主键。
-	type mappingKey struct {
-		validity uint32
-		uid      uint32
-	}
-	readKeys := func(folder string) ([]mappingKey, error) {
-		rows, err := tx.QueryContext(ctx, `SELECT uid_validity, uid FROM external_imap_messages WHERE account_id=? AND remote_folder=?`, account.ID, folder)
-		if err != nil {
-			return nil, err
-		}
-		defer rows.Close()
-		var keys []mappingKey
-		for rows.Next() {
-			var key mappingKey
-			if err := rows.Scan(&key.validity, &key.uid); err != nil {
-				return nil, err
-			}
-			keys = append(keys, key)
-		}
-		return keys, rows.Err()
-	}
-	sourceKeys, err := readKeys(state.RemoteFolder)
+	duplicateLocalIDs, err := a.deleteExternalIMAPRenameConflicts(ctx, tx, account.ID, state.RemoteFolder, target)
 	if err != nil {
 		a.log.Warn("external imap folder rename failed", "account", account.ID, "from", state.RemoteFolder, "to", target, "error", err)
 		return
-	}
-	targetKeys, err := readKeys(target)
-	if err != nil {
-		a.log.Warn("external imap folder rename failed", "account", account.ID, "from", state.RemoteFolder, "to", target, "error", err)
-		return
-	}
-	keep := make(map[mappingKey]bool, len(sourceKeys))
-	for _, key := range sourceKeys {
-		keep[key] = true
-	}
-	duplicateLocalIDs := map[string]bool{}
-	for _, key := range targetKeys {
-		if !keep[key] {
-			continue
-		}
-		var localMessageID string
-		if err := tx.QueryRowContext(ctx, `SELECT local_message_id FROM external_imap_messages WHERE account_id=? AND remote_folder=? AND uid_validity=? AND uid=?`,
-			account.ID, target, key.validity, key.uid).Scan(&localMessageID); err != nil && !errors.Is(err, sql.ErrNoRows) {
-			a.log.Warn("external imap folder rename failed", "account", account.ID, "from", state.RemoteFolder, "to", target, "error", err)
-			return
-		}
-		if localMessageID != "" {
-			duplicateLocalIDs[localMessageID] = true
-		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM external_imap_messages WHERE account_id=? AND remote_folder=? AND uid_validity=? AND uid=?`,
-			account.ID, target, key.validity, key.uid); err != nil {
-			a.log.Warn("external imap folder rename failed", "account", account.ID, "from", state.RemoteFolder, "to", target, "error", err)
-			return
-		}
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE external_imap_messages SET remote_folder=?, updated_at=? WHERE account_id=? AND remote_folder=?`,
 		target, now, account.ID, state.RemoteFolder); err != nil {
@@ -303,24 +294,26 @@ func (a *App) renameExternalIMAPFolderState(ctx context.Context, account externa
 		a.log.Warn("external imap folder rename failed", "account", account.ID, "from", state.RemoteFolder, "to", target, "error", err)
 		return
 	}
-	for _, table := range []string{"external_imap_pending_fetches", "external_imap_deleted_messages"} {
-		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`DELETE FROM %s WHERE account_id=? AND remote_folder=?`, table), account.ID, target); err != nil {
+	// 新名字可能已同步过。保留目标已有的退避、墓碑、隐藏和排序设置，
+	// 只移除源表中主键会冲突的行，再将剩余行一起改名。
+	for _, table := range []string{"external_imap_pending_fetches", "external_imap_deleted_messages", "external_imap_hidden_folders", "external_imap_folder_order"} {
+		match := "dst.account_id=src.account_id AND dst.remote_folder=?"
+		if table == "external_imap_pending_fetches" || table == "external_imap_deleted_messages" {
+			match += " AND dst.uid_validity=src.uid_validity AND dst.uid=src.uid"
+		}
+		const scope = "src.account_id=? AND src.remote_folder=?"
+		query := "DELETE FROM " + table + " AS src WHERE EXISTS (SELECT 1 FROM " + table + " AS dst WHERE " + match + ") AND " + scope
+		if a.config().DBDriver == databaseDriverMySQL {
+			query = "DELETE src FROM " + table + " AS src JOIN " + table + " AS dst ON " + match + " WHERE " + scope
+		}
+		if _, err := tx.ExecContext(ctx, query, target, account.ID, state.RemoteFolder); err != nil {
 			a.log.Warn("external imap folder rename failed", "account", account.ID, "table", table, "error", err)
 			return
 		}
-		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`UPDATE %s SET remote_folder=? WHERE account_id=? AND remote_folder=?`, table), target, account.ID, state.RemoteFolder); err != nil {
+		if _, err := tx.ExecContext(ctx, "UPDATE "+table+" SET remote_folder=? WHERE account_id=? AND remote_folder=?", target, account.ID, state.RemoteFolder); err != nil {
 			a.log.Warn("external imap folder rename failed", "account", account.ID, "table", table, "error", err)
 			return
 		}
-	}
-	// 隐藏标记跟着名字走，否则藏起来的文件夹改名后会重新冒出来。
-	if _, err := tx.ExecContext(ctx, `DELETE FROM external_imap_hidden_folders WHERE account_id=? AND remote_folder=?`, account.ID, target); err != nil {
-		a.log.Warn("external imap folder rename failed", "account", account.ID, "error", err)
-		return
-	}
-	if _, err := tx.ExecContext(ctx, `UPDATE external_imap_hidden_folders SET remote_folder=? WHERE account_id=? AND remote_folder=?`, target, account.ID, state.RemoteFolder); err != nil {
-		a.log.Warn("external imap folder rename failed", "account", account.ID, "error", err)
-		return
 	}
 	if err := tx.Commit(); err != nil {
 		a.log.Warn("external imap folder rename failed", "account", account.ID, "from", state.RemoteFolder, "to", target, "error", err)
@@ -361,20 +354,54 @@ func (a *App) mergeDetachedExternalIMAPFolder(ctx context.Context, targetLocalFo
 		return
 	}
 	_ = rows.Close()
+	mappedDuplicateIDs := make(map[string]bool, len(duplicateLocalIDs))
+	duplicateIDs := make([]string, 0, len(duplicateLocalIDs))
 	for _, id := range messageIDs {
 		if duplicateLocalIDs[id] {
-			var mapped int
-			err := a.db.QueryRowContext(ctx, `SELECT 1 FROM external_imap_messages WHERE local_message_id=? LIMIT 1`, id).Scan(&mapped)
-			if errors.Is(err, sql.ErrNoRows) {
+			duplicateIDs = append(duplicateIDs, id)
+		}
+	}
+	const mappingBatchSize = 400
+	for start := 0; start < len(duplicateIDs); start += mappingBatchSize {
+		end := start + mappingBatchSize
+		if end > len(duplicateIDs) {
+			end = len(duplicateIDs)
+		}
+		batch := duplicateIDs[start:end]
+		marks := strings.TrimRight(strings.Repeat("?,", len(batch)), ",")
+		args := make([]any, len(batch))
+		for i, id := range batch {
+			args[i] = id
+		}
+		mappingRows, queryErr := a.db.QueryContext(ctx, `SELECT DISTINCT local_message_id FROM external_imap_messages WHERE local_message_id IN (`+marks+`)`, args...)
+		if queryErr != nil {
+			a.log.Warn("failed to load detached external imap mappings", "folder", orphanLocalFolderID, "error", queryErr)
+			return
+		}
+		for mappingRows.Next() {
+			var id string
+			if scanErr := mappingRows.Scan(&id); scanErr != nil {
+				_ = mappingRows.Close()
+				a.log.Warn("failed to load detached external imap mappings", "folder", orphanLocalFolderID, "error", scanErr)
+				return
+			}
+			mappedDuplicateIDs[id] = true
+		}
+		if rowsErr := mappingRows.Err(); rowsErr != nil {
+			_ = mappingRows.Close()
+			a.log.Warn("failed to load detached external imap mappings", "folder", orphanLocalFolderID, "error", rowsErr)
+			return
+		}
+		_ = mappingRows.Close()
+	}
+	for _, id := range messageIDs {
+		if duplicateLocalIDs[id] {
+			if !mappedDuplicateIDs[id] {
 				// 同一 UID 的两份映射已合并成源名字那一份，这个本地副本是重复导入，
 				// 删除不会丢远端关联。
 				if err := a.deleteMessage(ctx, id); err != nil {
 					a.log.Warn("failed to remove duplicate external imap mirror message", "message", id, "error", err)
 				}
-				continue
-			}
-			if err != nil {
-				a.log.Warn("failed to merge detached external imap folder", "message", id, "error", err)
 				continue
 			}
 		}

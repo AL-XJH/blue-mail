@@ -118,3 +118,68 @@ func assertWellFormedSVG(t *testing.T, svg string) {
 		}
 	}
 }
+
+func TestSanitizeSenderLogoSVGViewport(t *testing.T) {
+	for _, tc := range []struct{ name, attributes, want string }{
+		{"pixel canvas", `width="100" height="80.5px"`, "0 0 100 80.5"},
+		{"custom origin", `xmlns="http://www.w3.org/2000/svg" width="80" height="80" viewBox="-2 -3 20 25"`, "-2 -3 20 25"},
+		{"relative", `width="100%" height="64"`, ""},
+		{"missing height", `width="32"`, ""},
+		{"zero", `width="0" height="64"`, ""},
+		{"invalid", `width="1.2.3" height="64"`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := `<svg ` + tc.attributes + ` aria-label="星标" onload="bad()"><svg width="9" height="6"><path d="M0 0h6v6z"/></svg></svg>`
+			clean, err := sanitizeSenderLogoSVG([]byte(raw))
+			if err != nil {
+				t.Fatal(err)
+			}
+			assertWellFormedSVG(t, string(clean))
+			var logo struct {
+				XMLName xml.Name
+				ViewBox string `xml:"viewBox,attr"`
+				Label   string `xml:"aria-label,attr"`
+				Nested  struct {
+					XMLName xml.Name
+					ViewBox string `xml:"viewBox,attr"`
+				} `xml:"svg"`
+			}
+			if err := xml.Unmarshal(clean, &logo); err != nil {
+				t.Fatal(err)
+			}
+			if logo.XMLName.Space != "http://www.w3.org/2000/svg" || logo.Nested.XMLName.Space != logo.XMLName.Space || logo.ViewBox != tc.want || logo.Nested.ViewBox != "" || logo.Label != "星标" || strings.Contains(string(clean), "onload") {
+				t.Fatalf("unexpected viewport or attributes: %s", clean)
+			}
+		})
+	}
+}
+
+func TestSanitizeSenderLogoSVGContrast(t *testing.T) {
+	for _, tc := range []struct{ name, attrs, shapes, want string }{
+		{"default black", "", `<path d="M0 0h4v4z"/>`, "light-dark(transparent,#e2e8f0)"},
+		{"inline charcoal", "", `<path style="fill:#24292e"/>`, "light-dark(transparent,#e2e8f0)"},
+		{"inherited white", `fill="#FFF"`, `<path/>`, "light-dark(#334155,transparent)"},
+		{"two colors", "", `<path/><path fill="#fff"/>`, ""},
+		{"brand colors", "", `<path fill="#000"/><path fill="#2563eb"/>`, ""},
+		{"gradient", "", `<defs><linearGradient id="g"/></defs><path fill="url(#g)"/>`, ""},
+		{"own background", `style="background:#abcdef"`, `<path/>`, "background:#abcdef"},
+		{"theme color", `fill="currentColor" style="flex:none"`, `<path/><path fill="#f90"/>`, "color-scheme:light dark;flex:none"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clean, err := sanitizeSenderLogoSVG([]byte("<svg " + tc.attrs + ">" + tc.shapes + "</svg>"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			assertWellFormedSVG(t, string(clean))
+			var root struct {
+				Style string `xml:"style,attr"`
+			}
+			if err := xml.Unmarshal(clean, &root); err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(root.Style, tc.want) || tc.want == "" && root.Style != "" {
+				t.Errorf("unexpected style: %s", clean)
+			}
+		})
+	}
+}

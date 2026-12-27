@@ -6,7 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/url"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -19,6 +22,12 @@ type mailboxReadAccess struct {
 	Scope            string
 	IncludeStarred   bool
 	AllowAttachments bool
+
+	// One access object per request. Load the custom scope only if the
+	// caller needs labels, even when many messages repeat the same labels.
+	shareVersion  int64
+	labelsOnce    sync.Once
+	allowedLabels map[string]bool
 }
 
 const mailboxShareSelect = `SELECT ms.id,ms.mailbox_id,mb.address,ms.owner_user_id,own.email,own.display_name,
@@ -232,6 +241,27 @@ func (a *App) respondMailboxShareList(w http.ResponseWriter, r *http.Request, wh
 	respondJSON(w, http.StatusOK, map[string]any{"items": items})
 }
 
+// Serialize grants with ownership transfers. Lock the mailbox before any
+// share rows, in the same order as detachMailboxOwnerArtifactsTx.
+func (a *App) lockShareMailboxTx(w http.ResponseWriter, r *http.Request, tx *sql.Tx, mailboxID string) bool {
+	query := "SELECT 1 FROM mailboxes m WHERE m.id=? AND m.user_id=? AND m.status='active' AND EXISTS (SELECT 1 FROM domains d WHERE d.id=m.domain_id AND d.status='active')"
+	switch a.config().DBDriver {
+	case databaseDriverPostgres, databaseDriverMySQL:
+		query += " FOR UPDATE"
+	}
+	var found int
+	err := tx.QueryRowContext(r.Context(), query, mailboxID, currentUser(r).ID).Scan(&found)
+	if errors.Is(err, sql.ErrNoRows) {
+		respondError(w, http.StatusNotFound, "mailbox not found")
+		return false
+	}
+	if err != nil {
+		respondError(w, http.StatusInternalServerError, "failed to verify mailbox ownership")
+		return false
+	}
+	return true
+}
+
 func (a *App) handleCreateMailboxShare(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		MailboxID        string `json:"mailboxId"`
@@ -258,7 +288,7 @@ func (a *App) handleCreateMailboxShare(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := a.now().UTC()
-	expiresAt, err := shareExpiration(now, req.ExpiresInDays, req.ExpiresAt, false)
+	expiresAt, err := shareExpiration(now, req.ExpiresInDays, req.ExpiresAt)
 	if err != nil {
 		badRequest(w, err)
 		return
@@ -273,6 +303,9 @@ func (a *App) handleCreateMailboxShare(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer tx.Rollback()
+	if !a.lockShareMailboxTx(w, r, tx, mb.ID) {
+		return
+	}
 	stamp := queueTimestamp(now)
 	id := newID("shr")
 	var existingID string
@@ -288,7 +321,7 @@ func (a *App) handleCreateMailboxShare(w http.ResponseWriter, r *http.Request) {
 		// 新主人重新共享会写出一条「归属旧主人」的死行：自己读不到、对方也读不到，
 		// 唯一约束还不允许再建一条。这里把归属一并改回当前邮箱主人。
 		if _, err = tx.ExecContext(r.Context(), `UPDATE mailbox_shares SET owner_user_id=?,mailbox_id=?,scope=?,include_starred=?,allow_attachments=?,expires_at=?,last_accessed_at=NULL,
-			revoked_at=NULL,left_at=NULL,version=version+1,updated_at=? WHERE id=?`, mb.UserID, mb.ID, req.Scope, req.IncludeStarred, allowAttachments, *expiresAt, stamp, id); err != nil {
+			revoked_at=NULL,left_at=NULL,version=version+1,updated_at=? WHERE id=?`, mb.UserID, mb.ID, req.Scope, req.IncludeStarred, allowAttachments, shareExpirationValue(expiresAt), stamp, id); err != nil {
 			respondError(w, http.StatusInternalServerError, "failed to restore mailbox share")
 			return
 		}
@@ -297,7 +330,7 @@ func (a *App) handleCreateMailboxShare(w http.ResponseWriter, r *http.Request) {
 		}
 	} else if errors.Is(err, sql.ErrNoRows) {
 		_, err = tx.ExecContext(r.Context(), `INSERT INTO mailbox_shares(id,mailbox_id,owner_user_id,shared_with_user_id,scope,include_starred,allow_attachments,version,expires_at,created_at,updated_at)
-			VALUES(?,?,?,?,?,?,?,?,?,?,?)`, id, mb.ID, currentUser(r).ID, target.ID, req.Scope, req.IncludeStarred, allowAttachments, 1, *expiresAt, stamp, stamp)
+			VALUES(?,?,?,?,?,?,?,?,?,?,?)`, id, mb.ID, currentUser(r).ID, target.ID, req.Scope, req.IncludeStarred, allowAttachments, 1, shareExpirationValue(expiresAt), stamp, stamp)
 	}
 	if err != nil {
 		if isUniqueViolation(err) {
@@ -313,6 +346,10 @@ func (a *App) handleCreateMailboxShare(w http.ResponseWriter, r *http.Request) {
 	}
 	a.addMailboxShareAudit(r.Context(), tx, id, mb.ID, currentUser(r).ID, "created", map[string]any{"scope": req.Scope})
 	a.addNotification(r.Context(), tx, target.ID, "mailbox_share_created", "收到邮箱共享", currentUser(r).Email+" 向你共享了 "+mb.Address, map[string]any{"shareId": id, "mailboxId": mb.ID}, "")
+	if err := checkShareExpiration(expiresAt, a.now()); err != nil {
+		badRequest(w, err)
+		return
+	}
 	if err := tx.Commit(); err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to create mailbox share")
 		return
@@ -353,7 +390,8 @@ func (a *App) handleUpdateMailboxShare(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := a.now().UTC()
-	expiresAt, err := shareExpiration(now, req.ExpiresInDays, req.ExpiresAt, true)
+	keepExpiration := req.ExpiresInDays == nil && req.ExpiresAt == nil
+	expiresAt, err := shareExpiration(now, req.ExpiresInDays, req.ExpiresAt)
 	if err != nil {
 		badRequest(w, err)
 		return
@@ -362,8 +400,11 @@ func (a *App) handleUpdateMailboxShare(w http.ResponseWriter, r *http.Request) {
 	// 以前这里把 expired 状态的共享静默写成 expires_at=NULL，受分享者从此
 	// 永久可读；而撤销后又过期的共享会 200 却仍然过期。两种情况都要求重新
 	// 选一个有效期，别让「保持当前」承担「续期」的语义。
-	if expiresAt == nil && share.ExpiresAt != nil && !share.ExpiresAt.After(now) {
-		badRequest(w, errors.New("该共享已过期，请选择新的有效期后再保存"))
+	if keepExpiration {
+		expiresAt = share.ExpiresAt
+	}
+	if err := checkShareExpiration(expiresAt, now); err != nil {
+		badRequest(w, err)
 		return
 	}
 	// 已撤销 / 受分享者已退出的共享不能被一次普通保存「复活」：老实现两个
@@ -371,8 +412,13 @@ func (a *App) handleUpdateMailboxShare(w http.ResponseWriter, r *http.Request) {
 	// 回来了，撤销形同虚设。恢复共享必须显式给一个有效期（新的期限，或明确
 	// 「永久」= expiresInDays 0），这跟过期共享的续期口径保持一致。
 	reviving := share.RevokedAt != nil || share.LeftAt != nil
-	if reviving && expiresAt == nil {
+	if reviving && keepExpiration {
 		badRequest(w, errors.New("该共享已被撤销或对方已退出，请重新选择有效期后再保存"))
+		return
+	}
+	// The retained deadline and permissions must come from the same version as the UPDATE.
+	if share.Version != req.Version {
+		respondError(w, http.StatusConflict, "共享设置已被其他页面修改，请刷新后重试")
 		return
 	}
 	allowAttachments := share.AllowAttachments
@@ -385,9 +431,12 @@ func (a *App) handleUpdateMailboxShare(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer tx.Rollback()
+	if !a.lockShareMailboxTx(w, r, tx, mb.ID) {
+		return
+	}
 	stamp := queueTimestamp(now)
 	var result sql.Result
-	if expiresAt == nil {
+	if keepExpiration {
 		// 保持原 expires_at：永久共享必须显式传 expiresInDays=0，
 		// 「没选有效期」不再等价于「永不过期」。
 		result, err = tx.ExecContext(r.Context(), `UPDATE mailbox_shares SET scope=?,include_starred=?,allow_attachments=?,version=version+1,updated_at=?
@@ -395,10 +444,10 @@ func (a *App) handleUpdateMailboxShare(w http.ResponseWriter, r *http.Request) {
 	} else if reviving {
 		// 显式给了新有效期：这里是唯一允许清掉 revoked_at/left_at 的路径。
 		result, err = tx.ExecContext(r.Context(), `UPDATE mailbox_shares SET scope=?,include_starred=?,allow_attachments=?,expires_at=?,revoked_at=NULL,left_at=NULL,version=version+1,updated_at=?
-			WHERE id=? AND owner_user_id=? AND mailbox_id=? AND version=?`, req.Scope, req.IncludeStarred, allowAttachments, *expiresAt, stamp, id, user.ID, mb.ID, req.Version)
+			WHERE id=? AND owner_user_id=? AND mailbox_id=? AND version=?`, req.Scope, req.IncludeStarred, allowAttachments, shareExpirationValue(expiresAt), stamp, id, user.ID, mb.ID, req.Version)
 	} else {
 		result, err = tx.ExecContext(r.Context(), `UPDATE mailbox_shares SET scope=?,include_starred=?,allow_attachments=?,expires_at=?,version=version+1,updated_at=?
-			WHERE id=? AND owner_user_id=? AND mailbox_id=? AND version=? AND revoked_at IS NULL AND left_at IS NULL`, req.Scope, req.IncludeStarred, allowAttachments, *expiresAt, stamp, id, user.ID, mb.ID, req.Version)
+			WHERE id=? AND owner_user_id=? AND mailbox_id=? AND version=? AND revoked_at IS NULL AND left_at IS NULL`, req.Scope, req.IncludeStarred, allowAttachments, shareExpirationValue(expiresAt), stamp, id, user.ID, mb.ID, req.Version)
 	}
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to update mailbox share")
@@ -436,6 +485,10 @@ func (a *App) handleUpdateMailboxShare(w http.ResponseWriter, r *http.Request) {
 	}
 	a.addMailboxShareAudit(r.Context(), tx, id, mb.ID, user.ID, event, map[string]any{"scope": req.Scope, "allowAttachments": allowAttachments})
 	a.addNotification(r.Context(), tx, share.SharedWithUserID, "mailbox_share_updated", "邮箱共享已更新", user.Email+" 更新了 "+mb.Address+" 的共享设置", map[string]any{"shareId": id, "mailboxId": mb.ID}, "")
+	if err := checkShareExpiration(expiresAt, a.now()); err != nil {
+		badRequest(w, err)
+		return
+	}
 	if err := tx.Commit(); err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to update mailbox share")
 		return
@@ -463,13 +516,13 @@ func (a *App) handleDeleteMailboxShare(w http.ResponseWriter, r *http.Request) {
 	}
 	defer tx.Rollback()
 	stamp := queueTimestamp(a.now())
-	result, err := tx.ExecContext(r.Context(), `UPDATE mailbox_shares SET revoked_at=?,version=version+1,updated_at=? WHERE id=? AND owner_user_id=? AND revoked_at IS NULL`, stamp, stamp, id, user.ID)
+	result, err := tx.ExecContext(r.Context(), `UPDATE mailbox_shares SET revoked_at=?,version=version+1,updated_at=? WHERE id=? AND owner_user_id=? AND version=? AND revoked_at IS NULL`, stamp, stamp, id, user.ID, share.Version)
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to revoke mailbox share")
 		return
 	}
 	if affected, _ := result.RowsAffected(); affected == 0 {
-		respondError(w, http.StatusConflict, "共享已撤销")
+		respondError(w, http.StatusConflict, "共享已撤销或已变更，请刷新后重试")
 		return
 	}
 	a.addMailboxShareAudit(r.Context(), tx, id, share.MailboxID, user.ID, "revoked", nil)
@@ -496,13 +549,13 @@ func (a *App) handleLeaveMailboxShare(w http.ResponseWriter, r *http.Request) {
 	}
 	defer tx.Rollback()
 	stamp := queueTimestamp(a.now())
-	result, err := tx.ExecContext(r.Context(), `UPDATE mailbox_shares SET left_at=?,version=version+1,updated_at=? WHERE id=? AND shared_with_user_id=? AND left_at IS NULL`, stamp, stamp, id, user.ID)
+	result, err := tx.ExecContext(r.Context(), `UPDATE mailbox_shares SET left_at=?,version=version+1,updated_at=? WHERE id=? AND shared_with_user_id=? AND owner_user_id=? AND version=? AND left_at IS NULL`, stamp, stamp, id, user.ID, share.OwnerUserID, share.Version)
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to leave mailbox share")
 		return
 	}
 	if affected, _ := result.RowsAffected(); affected == 0 {
-		respondError(w, http.StatusConflict, "已退出该共享")
+		respondError(w, http.StatusConflict, "已退出该共享或共享已变更，请刷新后重试")
 		return
 	}
 	a.addMailboxShareAudit(r.Context(), tx, id, share.MailboxID, user.ID, "left", nil)
@@ -547,26 +600,96 @@ func (a *App) handleMailboxShareAudit(w http.ResponseWriter, r *http.Request) {
 	respondJSON(w, http.StatusOK, map[string]any{"items": items})
 }
 
+// The two notification writers store UTC RFC3339Nano. Removing the final
+// Z puts whole seconds before fractions, including prefix pairs .1 and .12.
+const notificationSortTime = "REPLACE(created_at,'Z','')"
+
 func (a *App) handleListNotifications(w http.ResponseWriter, r *http.Request) {
-	a.generateExpiringShareNotifications(r.Context(), currentUser(r).ID)
-	rows, err := a.db.QueryContext(r.Context(), `SELECT id,type,title,body,data_json,read_at,created_at FROM user_notifications WHERE user_id=? ORDER BY created_at DESC LIMIT 100`, currentUser(r).ID)
+	w.Header().Set("Cache-Control", "no-store")
+	params, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil || len(params["limit"]) > 1 || len(params["unread"]) > 1 || len(params["cursor"]) > 1 {
+		badRequest(w, errors.New("invalid notification query"))
+		return
+	}
+	limit := 100
+	if params.Has("limit") {
+		limit, err = strconv.Atoi(params.Get("limit"))
+		if err != nil || limit < 1 || limit > 100 {
+			badRequest(w, errors.New("limit must be between 1 and 100"))
+			return
+		}
+	}
+	userID := currentUser(r).ID
+	where := "user_id=?"
+	args := []any{userID}
+	switch params.Get("unread") {
+	case "", "false":
+	case "true":
+		where += " AND read_at IS NULL"
+	default:
+		badRequest(w, errors.New("unread must be true or false"))
+		return
+	}
+	if cursor := params.Get("cursor"); cursor != "" {
+		if len(cursor) > 512 {
+			badRequest(w, errors.New("invalid cursor"))
+			return
+		}
+		stamp, id, err := parseOpenAPIListCursor(cursor)
+		if err != nil || stamp == "" || parseTime(stamp).IsZero() || !strings.HasSuffix(stamp, "Z") || len(id) > 64 || strings.ContainsRune(id, 0) {
+			badRequest(w, errors.New("invalid cursor"))
+			return
+		}
+		// SQLite needs an explicit range on the expression to seek past earlier pages.
+		key := strings.TrimSuffix(stamp, "Z")
+		if a.config().DBDriver == databaseDriverSQLite {
+			where += " AND " + notificationSortTime + "<=?"
+			args = append(args, key)
+		} else {
+			where += " AND created_at<=?"
+			args = append(args, stamp[:19]+"Z")
+		}
+		where += " AND (" + notificationSortTime + ",id)<(?,?)"
+		args = append(args, key, id)
+	}
+	a.generateExpiringShareNotifications(r.Context(), userID)
+	// Count all unread rows and fetch the page in one statement so concurrent
+	// reads cannot change the badge between queries. The LEFT JOIN returns
+	// the count even when no notification remains after the cursor.
+	query := `SELECT counts.unread_count,page.id,page.type,page.title,page.body,page.data_json,page.read_at,page.created_at
+ FROM (SELECT COUNT(*) AS unread_count FROM user_notifications WHERE user_id=? AND read_at IS NULL) counts
+ LEFT JOIN (SELECT id,type,title,body,data_json,read_at,created_at,` + notificationSortTime + ` AS sort_time
+ FROM user_notifications WHERE ` + where + ` ORDER BY sort_time DESC,id DESC LIMIT ?) page ON 1=1
+ ORDER BY page.sort_time DESC,page.id DESC`
+	args = append([]any{userID}, args...)
+	rows, err := a.db.QueryContext(r.Context(), query, append(args, limit+1)...)
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to load notifications")
 		return
 	}
 	defer rows.Close()
 	items := []UserNotification{}
+	var lastCreated, next string
+	var unreadCount int64
 	for rows.Next() {
+		if len(items) == limit {
+			next = encodeOpenAPIListCursor(lastCreated, items[limit-1].ID)
+			break
+		}
 		var item UserNotification
-		var data, created string
-		var readAt sql.NullString
-		if err := rows.Scan(&item.ID, &item.Type, &item.Title, &item.Body, &data, &readAt, &created); err != nil {
+		var id, kind, title, body, data, created, readAt sql.NullString
+		if err := rows.Scan(&unreadCount, &id, &kind, &title, &body, &data, &readAt, &created); err != nil {
 			respondError(w, http.StatusInternalServerError, "failed to scan notifications")
 			return
 		}
+		if !id.Valid {
+			continue
+		}
+		item.ID, item.Type, item.Title, item.Body = id.String, kind.String, title.String, body.String
 		item.Data = map[string]any{}
-		_ = json.Unmarshal([]byte(data), &item.Data)
-		item.CreatedAt = parseTime(created)
+		_ = json.Unmarshal([]byte(data.String), &item.Data)
+		lastCreated = created.String
+		item.CreatedAt = parseTime(lastCreated)
 		if readAt.Valid {
 			value := parseTime(readAt.String)
 			item.ReadAt = &value
@@ -577,7 +700,7 @@ func (a *App) handleListNotifications(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusInternalServerError, "failed to scan notifications")
 		return
 	}
-	respondJSON(w, http.StatusOK, map[string]any{"items": items})
+	respondJSON(w, http.StatusOK, map[string]any{"items": items, "unreadCount": unreadCount, "nextCursor": next})
 }
 
 func (a *App) handleReadNotification(w http.ResponseWriter, r *http.Request) {
@@ -616,16 +739,17 @@ func (a *App) mailboxReadAccessWithID(r *http.Request, mailboxID string) (*mailb
 		return &mailboxReadAccess{Mailbox: mb, Owner: true, Scope: "all", AllowAttachments: true}, nil
 	}
 	row := a.db.QueryRowContext(r.Context(), `SELECT mb.id,mb.user_id,mb.domain_id,mb.local_part,mb.address,mb.display_name,mb.quota_mb,mb.status,mb.created_at,
-		ms.id,ms.scope,ms.include_starred,ms.allow_attachments,u.email
+		ms.id,ms.scope,ms.include_starred,ms.allow_attachments,u.email,ms.version
 		FROM mailbox_shares ms JOIN mailboxes mb ON mb.id=ms.mailbox_id JOIN domains d ON d.id=mb.domain_id JOIN users u ON u.id=mb.user_id
 		WHERE ms.mailbox_id=? AND ms.shared_with_user_id=? AND ms.owner_user_id=mb.user_id
 		AND ms.revoked_at IS NULL AND ms.left_at IS NULL AND (ms.expires_at IS NULL OR ms.expires_at>?) AND mb.status='active' AND d.status='active'
 		AND u.disabled=0`, mailboxID, user.ID, queueTimestamp(a.now()))
 	var mb Mailbox
 	var created, shareID, scope, sharedBy string
+	var version int64
 	var includeStarred, allowAttachments bool
 	if err := row.Scan(&mb.ID, &mb.UserID, &mb.DomainID, &mb.LocalPart, &mb.Address, &mb.DisplayName, &mb.QuotaMB, &mb.Status, &created,
-		&shareID, &scope, &includeStarred, &allowAttachments, &sharedBy); err != nil {
+		&shareID, &scope, &includeStarred, &allowAttachments, &sharedBy, &version); err != nil {
 		return nil, err
 	}
 	mb.CreatedAt = parseTime(created)
@@ -635,7 +759,7 @@ func (a *App) mailboxReadAccessWithID(r *http.Request, mailboxID string) (*mailb
 	mb.ShareIncludesStarred = includeStarred
 	mb.ShareAllowsAttachments = allowAttachments
 	a.recordMailboxShareAccess(r.Context(), shareID, mb.ID, user.ID)
-	return &mailboxReadAccess{Mailbox: &mb, ShareID: shareID, Scope: scope, IncludeStarred: includeStarred, AllowAttachments: allowAttachments}, nil
+	return &mailboxReadAccess{Mailbox: &mb, ShareID: shareID, shareVersion: version, Scope: scope, IncludeStarred: includeStarred, AllowAttachments: allowAttachments}, nil
 }
 
 // shareAuthCountPositive 执行授权用的 COUNT 查询。R6 BUG-009：保持「出错即拒绝」，
@@ -668,7 +792,42 @@ func (a *App) mailboxShareCanReadLabel(ctx context.Context, access *mailboxReadA
 	if access.Owner || access.Scope == "all" {
 		return true
 	}
-	return a.shareAuthCountPositive(ctx, "label", `SELECT COUNT(1) FROM mailbox_share_labels WHERE share_id=? AND label_id=?`, access.ShareID, labelID)
+	access.labelsOnce.Do(func() {
+		labels, err := a.sharedLabelIDs(ctx, access)
+		if err != nil {
+			a.log.Warn("mailbox share authorization query failed", "check", "labels", "error", err)
+			return
+		}
+		access.allowedLabels = labels
+	})
+	return ctx.Err() == nil && access.allowedLabels[labelID]
+}
+
+// Check the grant again when materializing the set. Never expose a partial
+// result on a failed scan, or labels from a replacement grant or mailbox.
+func (a *App) sharedLabelIDs(ctx context.Context, access *mailboxReadAccess) (map[string]bool, error) {
+	rows, err := a.db.QueryContext(ctx, `SELECT sl.label_id FROM mailbox_share_labels sl
+  JOIN mailbox_shares s ON s.id=sl.share_id
+  JOIN mail_labels l ON l.id=sl.label_id AND l.mailbox_id=s.mailbox_id
+  WHERE sl.share_id=? AND s.version=? AND s.mailbox_id=? AND s.owner_user_id=?
+  AND s.revoked_at IS NULL AND s.left_at IS NULL AND (s.expires_at IS NULL OR s.expires_at>?)
+  LIMIT 101`, access.ShareID, access.shareVersion, access.Mailbox.ID, access.Mailbox.UserID, queueTimestamp(a.now()))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	labels := make(map[string]bool)
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		labels[id] = true
+	}
+	if len(labels) > 100 {
+		return nil, errors.New("invalid share label count")
+	}
+	return labels, rows.Err()
 }
 
 // mailShareVisibilitySQL 返回「这条 SQL 里哪些邮件对当前访问者可见」的附加条件。
@@ -867,39 +1026,66 @@ func (a *App) validateMailboxShareScope(ctx context.Context, mailboxID string, r
 	if req.Scope == "all" {
 		folderIDs, labelIDs, req.IncludeStarred = nil, nil, false
 	}
-	for _, id := range folderIDs {
-		if !a.folderBelongsToMailbox(ctx, id, mailboxID) {
-			return nil, nil, errors.New("共享文件夹无效")
+	// uniqueNonEmpty 已去重，每个主键只能命中一行。任一 ID 缺失或属于
+	// 其他邮箱时，命中数都会小于请求数。空范围不执行查询。
+	ownsAll := func(check, query string, ids []string) bool {
+		if len(ids) == 0 {
+			return true
 		}
+		args := make([]any, 1, len(ids)+1)
+		args[0] = mailboxID
+		for _, id := range ids {
+			args = append(args, id)
+		}
+		var count int
+		query += strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",") + ")"
+		if err := a.db.QueryRowContext(ctx, query, args...).Scan(&count); err != nil {
+			a.log.Warn("mailbox share authorization query failed", "check", check, "error", err)
+			return false
+		}
+		return count == len(ids)
 	}
-	for _, id := range labelIDs {
-		if !a.labelBelongsToMailbox(ctx, id, mailboxID) {
-			return nil, nil, errors.New("共享标签无效")
-		}
+	if !ownsAll("folder_mailbox", "SELECT COUNT(*) FROM folders WHERE mailbox_id=? AND id IN (", folderIDs) {
+		return nil, nil, errors.New("共享文件夹无效")
+	}
+	if !ownsAll("label_mailbox", "SELECT COUNT(*) FROM mail_labels WHERE mailbox_id=? AND id IN (", labelIDs) {
+		return nil, nil, errors.New("共享标签无效")
 	}
 	return folderIDs, labelIDs, nil
 }
 
-func shareExpiration(now time.Time, days *int, raw *string, keepAllowed bool) (*any, error) {
+// Recheck after waiting for locks and writing notifications, just before commit.
+func checkShareExpiration(deadline *time.Time, now time.Time) error {
+	if deadline != nil && !deadline.After(now) {
+		return errors.New("该共享已过期，请选择新的有效期后再保存")
+	}
+	return nil
+}
+
+func shareExpirationValue(deadline *time.Time) any {
+	if deadline == nil {
+		return nil
+	}
+	return queueTimestamp(*deadline)
+}
+
+func shareExpiration(now time.Time, days *int, raw *string) (*time.Time, error) {
 	if days != nil && raw != nil {
 		return nil, errors.New("只能选择一种有效期")
 	}
-	if days == nil && raw == nil {
-		if keepAllowed {
-			return nil, nil
-		}
-		var permanent any
-		return &permanent, nil
-	}
 	if days != nil {
-		if *days != 0 && *days != 7 && *days != 30 && *days != 90 {
+		switch *days {
+		case 0:
+			return nil, nil
+		case 7, 30, 90:
+			deadline := now.Add(time.Duration(*days) * 24 * time.Hour)
+			return &deadline, nil
+		default:
 			return nil, errors.New("invalid expiration")
 		}
-		var value any
-		if *days > 0 {
-			value = queueTimestamp(now.Add(time.Duration(*days) * 24 * time.Hour))
-		}
-		return &value, nil
+	}
+	if raw == nil {
+		return nil, nil
 	}
 	value := strings.TrimSpace(*raw)
 	parsed, err := time.Parse(time.RFC3339, value)
@@ -909,22 +1095,26 @@ func shareExpiration(now time.Time, days *int, raw *string, keepAllowed bool) (*
 	if err != nil || !parsed.After(now) {
 		return nil, errors.New("自定义到期时间必须晚于当前时间")
 	}
-	var result any = queueTimestamp(parsed)
-	return &result, nil
+	return &parsed, nil
 }
 
 func saveMailboxShareScopes(ctx context.Context, tx *sql.Tx, shareID string, folderIDs, labelIDs []string) error {
-	for _, folderID := range folderIDs {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO mailbox_share_folders(share_id,folder_id) VALUES(?,?)`, shareID, folderID); err != nil {
-			return err
+	// Each list is bounded to 100 IDs during validation.
+	insert := func(query string, ids []string) error {
+		if len(ids) == 0 {
+			return nil
 		}
-	}
-	for _, labelID := range labelIDs {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO mailbox_share_labels(share_id,label_id) VALUES(?,?)`, shareID, labelID); err != nil {
-			return err
+		args := make([]any, 0, 2*len(ids))
+		for _, id := range ids {
+			args = append(args, shareID, id)
 		}
+		_, err := tx.ExecContext(ctx, query+strings.TrimSuffix(strings.Repeat("(?,?),", len(ids)), ","), args...)
+		return err
 	}
-	return nil
+	if err := insert("INSERT INTO mailbox_share_folders(share_id,folder_id) VALUES ", folderIDs); err != nil {
+		return err
+	}
+	return insert("INSERT INTO mailbox_share_labels(share_id,label_id) VALUES ", labelIDs)
 }
 
 // addMailboxShareAudit records who touched a shared mailbox. It cannot return an
@@ -973,34 +1163,63 @@ func (a *App) recordMailboxShareAccess(ctx context.Context, shareID, mailboxID, 
 	}
 }
 
+func expiringShareQuery(driver string) string {
+	// 去重键包含到期时间和接收人。续期后应再次通知，已读的同一提醒则保留原状。
+	keySQL := `'share-expiring:' || ms.id || ':' || ms.expires_at || ':' || ?`
+	if driver == databaseDriverMySQL {
+		keySQL = `CONCAT('share-expiring:',ms.id,':',ms.expires_at,':',?)`
+	}
+	return `SELECT ms.id,ms.mailbox_id,mb.address,ms.expires_at
+ FROM mailbox_shares ms JOIN mailboxes mb ON mb.id=ms.mailbox_id
+ WHERE (ms.owner_user_id=? OR ms.shared_with_user_id=?) AND ms.revoked_at IS NULL AND ms.left_at IS NULL
+ AND ms.expires_at>? AND ms.expires_at<=?
+ AND NOT EXISTS (SELECT 1 FROM user_notifications n WHERE n.dedupe_key=` + keySQL + `)`
+}
+
 func (a *App) generateExpiringShareNotifications(ctx context.Context, userID string) {
 	now := a.now().UTC()
-	rows, err := a.db.QueryContext(ctx, `SELECT ms.id,ms.mailbox_id,mb.address,ms.owner_user_id,ms.shared_with_user_id,ms.expires_at
-		FROM mailbox_shares ms JOIN mailboxes mb ON mb.id=ms.mailbox_id
-		WHERE (ms.owner_user_id=? OR ms.shared_with_user_id=?) AND ms.revoked_at IS NULL AND ms.left_at IS NULL
-		AND ms.expires_at>? AND ms.expires_at<=?`, userID, userID, queueTimestamp(now), queueTimestamp(now.Add(7*24*time.Hour)))
+	driver := a.config().DBDriver
+	rows, err := a.db.QueryContext(ctx, expiringShareQuery(driver),
+		userID, userID, queueTimestamp(now), queueTimestamp(now.Add(7*24*time.Hour)), userID)
 	if err != nil {
+		a.log.Warn("failed to load expiring shares", "error", err)
 		return
 	}
-	type expiring struct{ id, mailboxID, address, ownerID, recipientID, expiresAt string }
-	items := []expiring{}
+	type expiring struct{ id, mailboxID, address, expiresAt string }
+	var items []expiring
 	for rows.Next() {
 		var item expiring
-		if rows.Scan(&item.id, &item.mailboxID, &item.address, &item.ownerID, &item.recipientID, &item.expiresAt) == nil {
-			items = append(items, item)
+		if err := rows.Scan(&item.id, &item.mailboxID, &item.address, &item.expiresAt); err != nil {
+			a.log.Warn("failed to scan expiring share", "error", err)
+			continue
 		}
+		items = append(items, item)
 	}
 	if err := rows.Err(); err != nil {
 		a.log.Warn("expiring share list read incompletely", "error", err)
 	}
 	rows.Close()
-	for _, item := range items {
-		a.addNotification(ctx, a.db, userID, "mailbox_share_expiring", "邮箱共享即将到期", item.address+" 的共享将在 7 天内到期", map[string]any{"shareId": item.id, "mailboxId": item.mailboxID, "expiresAt": item.expiresAt}, "share-expiring:"+item.id+":"+item.expiresAt+":"+userID)
+	// 先释放 SQLite 连接。每批至多 800 个参数，唯一约束兜住并发轮询。
+	const batchSize = 100
+	for len(items) > 0 && ctx.Err() == nil {
+		n := min(len(items), batchSize)
+		args := make([]any, 0, 8*n)
+		for _, item := range items[:n] {
+			data := jsonEncode(map[string]string{"shareId": item.id, "mailboxId": item.mailboxID, "expiresAt": item.expiresAt})
+			key := "share-expiring:" + item.id + ":" + item.expiresAt + ":" + userID
+			args = append(args, newID("ntf"), userID, "mailbox_share_expiring", "邮箱共享即将到期", item.address+" 的共享将在 7 天内到期", data, key, a.now().UTC().Format(time.RFC3339Nano))
+		}
+		query := `INSERT INTO user_notifications(id,user_id,type,title,body,data_json,dedupe_key,created_at) VALUES ` + strings.TrimSuffix(strings.Repeat("(?,?,?,?,?,?,?,?),", n), ",")
+		if driver == databaseDriverMySQL {
+			query += " ON DUPLICATE KEY UPDATE id=id"
+		} else {
+			query += " ON CONFLICT(dedupe_key) DO NOTHING"
+		}
+		if _, err := a.db.ExecContext(ctx, query, args...); err != nil {
+			a.log.Warn("failed to record expiring share notifications", "error", err, "user_id", userID)
+		}
+		items = items[n:]
 	}
-}
-
-func (a *App) folderBelongsToMailbox(ctx context.Context, folderID, mailboxID string) bool {
-	return a.shareAuthCountPositive(ctx, "folder_mailbox", `SELECT COUNT(1) FROM folders WHERE id=? AND mailbox_id=?`, folderID, mailboxID)
 }
 
 func uniqueNonEmpty(values []string) []string {
