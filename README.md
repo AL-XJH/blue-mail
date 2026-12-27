@@ -15,6 +15,24 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/AL-XJH/blue-mail/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/AL-XJH/blue-mail"></a>
+  <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/License-GPLv3-blue.svg"></a>
+</p>
+
+<p align="center">
+  <img alt="Go" src="https://img.shields.io/badge/Go-1.27.5-00ADD8?logo=go">
+  <img alt="React" src="https://img.shields.io/badge/React-19.3.1-61DAFB?logo=react">
+  <img alt="TypeScript" src="https://img.shields.io/badge/TypeScript-7.0.2-3178C6?logo=typescript">
+  <img alt="SQLite" src="https://img.shields.io/badge/SQLite-003B57?logo=sqlite">
+  <img alt="Docker" src="https://img.shields.io/badge/Docker-2496ED?logo=docker">
+  <img alt="Nginx" src="https://img.shields.io/badge/Nginx-009639?logo=nginx">
+  <img alt="Postfix" src="https://img.shields.io/badge/Postfix-5E3C2B">
+  <img alt="Dovecot" src="https://img.shields.io/badge/Dovecot-4B8BBE?logo=dovecot">
+  <img alt="Rspamd" src="https://img.shields.io/badge/Rspamd-FFD045">
+  <img alt="Redis" src="https://img.shields.io/badge/Redis-DC382D?logo=redis">
+</p>
+
+<p align="center">
   <a href="docs/screenshots/webmail-detail.png">
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="docs/readme/webmail-dark.png">
@@ -242,3 +260,4 @@ Blue Mail 派生自 [LanQin996/LanQin-Email](https://github.com/LanQin996/LanQin
 <p align="center">
   <a href="#快速开始">快速开始 ↑</a>　·　<a href="assets/brand/blue-mail-logo.svg">查看 Blue Mail 标志</a>
 </p>
+
