@@ -222,3 +222,39 @@ func TestCredentialChangeExpiresWhileRevokingOtherSessions(t *testing.T) {
 		})
 	}
 }
+
+func TestProfileWritesRecheckSessionAfterRequestBody(t *testing.T) {
+	for _, action := range []string{"profile", "preferences"} {
+		t.Run(action, func(t *testing.T) {
+			a := newTestApp(t)
+			user, _ := defaultAdminUserAndMailbox(t, a)
+			body := `{"displayName":"New display"}`
+			handler := a.handleUpdateProfile
+			if action == "preferences" {
+				body = `{"showRemoteImages":true}`
+				handler = a.handleUpdatePreferences
+			}
+			r := adminMutationRequest(user, "/api/me/"+action, body)
+			cookie, err := a.insertSession(r, a.db, user.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r.AddCookie(cookie)
+			w := httptest.NewRecorder()
+			a.requireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if _, err := a.db.Exec("DELETE FROM sessions WHERE token_hash=?", hashToken(cookie.Value)); err != nil {
+					t.Fatal(err)
+				}
+				handler(w, r)
+			})).ServeHTTP(w, r)
+			var name string
+			if err := a.db.QueryRow("SELECT display_name FROM users WHERE id=?", user.ID).Scan(&name); err != nil {
+				t.Fatal(err)
+			}
+			prefs, err := a.userPreferences(t.Context(), user.ID)
+			if err != nil || w.Code != http.StatusUnauthorized || w.Header().Get("X-BlueMail-Session") != "expired" || name != user.DisplayName || prefs.ShowRemoteImages {
+				t.Fatalf("status=%d name=%q prefs=%+v err=%v", w.Code, name, prefs, err)
+			}
+		})
+	}
+}

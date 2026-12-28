@@ -1,5 +1,6 @@
 import * as React from "react"
 import { buildMailFrameSrcDoc } from "@/components/mail-content"
+import { openReaderMailto, type ComposeToAddress } from "@/lib/mail-mailto"
 import { stripRemoteCss } from "@/lib/mail-remote-css"
 import { rebuildSrcsetWithoutRemote } from "@/lib/srcset"
 import { translateUiText, uiText, useLanguage } from "@/lib/language"
@@ -106,7 +107,9 @@ export function MailHtmlFrame({
   className,
   minHeight = 180,
   cidImages,
+  onComposeTo,
 }: {
+  onComposeTo?: ComposeToAddress
   bodyHtml?: string
   bodyText?: string
   className?: string
@@ -117,6 +120,14 @@ export function MailHtmlFrame({
   const [language] = useLanguage()
   // 路由守卫和 MailPage 已校验会话，切换邮件时只订阅共享偏好，避免反复请求 /api/me。
   const me = useMe({ refetchOnMount: false })
+  // 权限、发件邮箱变化不重载正文，点击时只使用最近一次提交的操作。
+  const compose = React.useRef(onComposeTo)
+  React.useLayoutEffect(() => {
+    compose.current = onComposeTo
+    return () => {
+      compose.current = undefined
+    }
+  }, [onComposeTo])
   const iframeRef = React.useRef<HTMLIFrameElement>(null)
   const [height, setHeight] = React.useState(260)
   const defaultShowRemote = me.data?.preferences?.showRemoteImages === true
@@ -184,7 +195,7 @@ export function MailHtmlFrame({
     })
   }, [measureFrame])
 
-  React.useEffect(() => {
+  React.useLayoutEffect(() => {
     setHeight(260)
     const frame = iframeRef.current
     if (!frame) return
@@ -197,13 +208,18 @@ export function MailHtmlFrame({
     ]
     // 邮件里的「中文 / English」切换按钮是 <a href="#zh">。frame 的高度等于内容高度，
     // 它自己没得滚，所以要把父页面的滚动容器滚到锚点位置，用户才看得到效果。
-    const handleFragmentClick = (event: Event) => {
+    const handleLinkClick = (event: MouseEvent) => {
       const target = event.target as Element | null
-      const anchor = target?.closest?.('a[href^="#"]') as HTMLAnchorElement | null
+      const anchor = target?.closest?.("a, area")
       if (!anchor) return
+      const href = (anchor.getAttribute("href") || anchor.getAttribute("xlink:href") || "").trim()
+      if (!href.startsWith("#")) {
+        openReaderMailto(event, href, compose.current)
+        return
+      }
       const frame = iframeRef.current
       const doc = anchor.ownerDocument
-      const raw = (anchor.getAttribute("href") || "").slice(1)
+      const raw = href.slice(1)
       let id = raw
       try {
         id = decodeURIComponent(raw)
@@ -238,10 +254,10 @@ export function MailHtmlFrame({
       const doc = frame.contentDocument
       if (!doc) return
       observedDocument?.removeEventListener("toggle", resize, true)
-      observedDocument?.removeEventListener("click", handleFragmentClick, true)
+      observedDocument?.removeEventListener("click", handleLinkClick, true)
       observedDocument = doc
       doc.addEventListener("toggle", resize, true)
-      doc.addEventListener("click", handleFragmentClick, true)
+      doc.addEventListener("click", handleLinkClick, true)
       observer?.disconnect()
       // 链接分类处理：
       // - #锚点：邮件里的「中文/English」切换按钮就是这种，必须在 frame 内跳转。
@@ -295,7 +311,7 @@ export function MailHtmlFrame({
       frame.removeEventListener("load", attach)
       observer?.disconnect()
       observedDocument?.removeEventListener("toggle", resize, true)
-      observedDocument?.removeEventListener("click", handleFragmentClick, true)
+      observedDocument?.removeEventListener("click", handleLinkClick, true)
       timers.forEach((timer) => window.clearTimeout(timer))
       if (rafRef.current !== null) {
         window.cancelAnimationFrame(rafRef.current)

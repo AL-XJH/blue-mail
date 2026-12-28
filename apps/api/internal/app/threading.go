@@ -26,18 +26,51 @@ func normalizeMessageID(value string) string {
 }
 
 func messageIDList(value string) []string {
-	// 相邻的尖括号已经界定了两个独立的 msg-id。若把它们作为单个
-	// token 交给 normalizeMessageID，整段引用都会被丢弃。
-	value = strings.ReplaceAll(value, "><", "> <")
 	seen := map[string]bool{}
 	var out []string
-	for _, token := range strings.FieldsFunc(value, func(r rune) bool {
-		return r == ',' || r == ';' || unicode.IsSpace(r)
-	}) {
+	add := func(token string) {
+		if token == "" {
+			return
+		}
 		if id := normalizeMessageID(token); id != "" && !seen[id] {
 			seen[id] = true
 			out = append(out, id)
 		}
+	}
+	// References 和 In-Reply-To 的注释可能含地址甚至完整的 <msg-id>。
+	// 注释相当于分隔空白，可嵌套并用反斜杠转义，不参与会话查询和头部重建。
+	start, depth := 0, 0
+	escaped := false
+	for i, r := range value {
+		if depth > 0 {
+			switch {
+			case escaped:
+				escaped = false
+			case r == '\\':
+				escaped = true
+			case r == '(':
+				depth++
+			case r == ')':
+				depth--
+				start = i + 1
+			}
+			continue
+		}
+		switch {
+		case r == '(':
+			add(value[start:i])
+			depth = 1
+		case r == '<' && i > start && value[i-1] == '>':
+			// 相邻的尖括号也可以分隔两个引用。
+			add(value[start:i])
+			start = i
+		case r == ',' || r == ';' || unicode.IsSpace(r):
+			add(value[start:i])
+			start = i + len(string(r))
+		}
+	}
+	if depth == 0 {
+		add(value[start:])
 	}
 	return out
 }

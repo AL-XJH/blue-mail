@@ -29,9 +29,14 @@ export function resetRevokedCredentials(client: QueryClient, generation: number)
 }
 
 // SQLite 默认按 UTF-8 字节排序。用码点比较，避免把补充平面字符排在 BMP 字符前面。
-function compareText(a: string, b: string) {
+// 内置 LOWER 只转换 ASCII 大写，直接 toLowerCase 会改变非 ASCII 姓名的顺序。
+function sqliteLower(code: number) {
+  return code >= 65 && code <= 90 ? code + 32 : code
+}
+
+function compareLowerText(a: string, b: string) {
   for (let i = 0; i < a.length && i < b.length; i++) {
-    const diff = a.codePointAt(i)! - b.codePointAt(i)!
+    const diff = sqliteLower(a.codePointAt(i)!) - sqliteLower(b.codePointAt(i)!)
     if (diff) return diff
   }
   return a.length - b.length
@@ -82,7 +87,10 @@ export async function writeContact(
       // POST 按邮箱 upsert。其它客户端可能删除后重建过同一个地址。
       next = items.filter((item) => item.id !== change.id && item.email !== change.email)
       const index = next.findIndex(
-        (item) => (compareText(item.name, change.name) || compareText(item.email, change.email)) > 0
+        (item) =>
+          (compareLowerText(item.name, change.name) ||
+            compareLowerText(item.email, change.email) ||
+            (item.id > change.id ? 1 : -1)) > 0
       )
       next.splice(index < 0 ? next.length : index, 0, change)
     }

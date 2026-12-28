@@ -1183,6 +1183,10 @@ func sortPermissionGroups(items []PermissionGroup) {
 // 组定义与成员关系在同一条语句中分别返回，避免按成员重复传输权限 JSON，
 // NULL user_id 表示组定义。
 func (a *App) attachUsersAuthorizationBatch(ctx context.Context, items []AdminUser) error {
+	return a.attachUsersAuthorizationBatchWith(ctx, a.db, items)
+}
+
+func (a *App) attachUsersAuthorizationBatchWith(ctx context.Context, db dbRowsQueryer, items []AdminUser) error {
 	if len(items) == 0 {
 		return nil
 	}
@@ -1203,7 +1207,7 @@ func (a *App) attachUsersAuthorizationBatch(ctx context.Context, items []AdminUs
         UNION ALL
         SELECT user_id,group_id,'','','' FROM ` + membership + ` WHERE group_id NOT IN (?,?)`
 	args = append(args, PermissionGroupRegular, PermissionGroupSuperAdmin, PermissionGroupRegular)
-	rows, err := a.db.QueryContext(ctx, query, args...)
+	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return err
 	}

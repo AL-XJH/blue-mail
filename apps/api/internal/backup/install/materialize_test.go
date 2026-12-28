@@ -230,6 +230,7 @@ func (f *materializeFixture) addRuntimeTables(t *testing.T) {
 	('local-s','source-s','mailbox','synthetic-local-sending','sending','2000-01-01T00:00:00Z','old-lease','2000-01-01T00:00:00Z','2000-01-01T00:00:00Z','2000-01-01T00:00:00Z'),
 	('local-d','source-d','mailbox','','delivered','2000-01-01T00:00:00Z','','','2000-01-01T00:00:00Z','2000-01-01T00:00:00Z'),
 	('local-f','source-f','mailbox','','failed','2000-01-01T00:00:00Z','','','2000-01-01T00:00:00Z','2000-01-01T00:00:00Z'),
+	('local-c','source-c','mailbox','original','canceled','2000-01-01T00:00:00Z','','','2000-01-01T00:00:00Z','2000-01-01T00:00:00Z'),
 	('local-paused','source-p','mailbox','already-paused','restore_paused','2000-01-01T00:00:00Z','','','2000-01-01T00:00:00Z','2000-01-01T00:00:00Z');
 	`)
 	if err != nil {
@@ -278,6 +279,9 @@ func TestPrepareRevokesAuthenticationAndHoldsRuntimeWork(t *testing.T) {
 	var name, hash, scopes, updated string
 	if err := db.QueryRow("SELECT name,token_hash,scopes_json,updated_at FROM api_tokens WHERE id='active-token'").Scan(&name, &hash, &scopes, &updated); err != nil || name != "synthetic API integration" || hash != "synthetic-token-hash" || scopes != `["mail:read"]` || updated != "2020-01-01T00:00:00Z" {
 		t.Fatalf("token metadata lost: %v", err)
+	}
+	if err := db.QueryRow("SELECT COUNT(*) FROM local_delivery_jobs WHERE id='local-c' AND status='canceled' AND payload='original'").Scan(&count); err != nil || count != 1 {
+		t.Fatalf("canceled local delivery changed: %d %v", count, err)
 	}
 	for _, item := range []struct{ id, payload string }{{"local-q", "synthetic-local-queued"}, {"local-s", "synthetic-local-sending"}} {
 		var status, payload, lease string

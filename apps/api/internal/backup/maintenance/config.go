@@ -512,6 +512,16 @@ func ConfigHash(cfg Config) (string, error) {
 	return hex.EncodeToString(sum[:]), nil
 }
 
+// ValidatePrivateWorkspace checks an existing directory before a CLI stages
+// sensitive data there. A writable ancestor could allow workspace replacement.
+func ValidatePrivateWorkspace(name string) error {
+	info, err := checkedPath(name, true)
+	if err != nil || !privateInfo(info) || !trustedParents(name) {
+		return ErrConfig
+	}
+	return nil
+}
+
 // ValidatePlanFile is for a privileged CLI before opening a selected plan. API
 // users must not be able to replace the plan, its parent path or its ownership.
 // The caller should also compare the opened handle's identity while reading.

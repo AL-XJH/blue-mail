@@ -30,6 +30,9 @@ func (a *App) buildStoredMessageMIME(ctx context.Context, msg storedMessage, att
 		Subject: msg.Subject, Text: msg.BodyText, HTML: msg.BodyHTML, MessageID: msg.MessageID,
 		InReplyTo: msg.InReplyTo, References: msg.References, ReplyTo: msg.ReplyTo,
 		Date: messageDate(msg), Attachments: attachments}
+	if msg.VacationReply {
+		return buildVacationMIME(m)
+	}
 	if strings.EqualFold(folder, "Drafts") || strings.EqualFold(folder, "Sent") {
 		return buildPrivateMIME(m)
 	}
@@ -316,6 +319,17 @@ func (a *App) checkPublishedDelivery(path, headerID string) error {
 	return nil
 }
 
+// 用户发起的本地移动和删除可能长时间等待消息锁。在实际写入时复核邮箱归属
+// 及启用状态。后台投递、排期清理和已完成远端操作的镜像回写各有自己的约束。
+func execMaildirMutation(ctx context.Context, db dbExecutor, localAction bool, query string, args ...any) (sql.Result, error) {
+	if user, _ := ctx.Value(userContextKey).(*User); localAction && user != nil {
+		query += ` AND EXISTS(SELECT 1 FROM mailboxes mb JOIN domains d ON d.id=mb.domain_id
+ WHERE mb.id=messages.mailbox_id AND mb.user_id=? AND mb.status='active' AND d.status='active')`
+		args = append(args, user.ID)
+	}
+	return db.ExecContext(ctx, query, args...)
+}
+
 // 改路径与发放 UID、推进源和目标文件夹 MODSEQ 同时提交。若原行已移动或消失，
 // 返回错误让调用方恢复原文件名，避免数据库仍指向旧路径。
 func (a *App) commitMaildirPath(ctx context.Context, id string, state maildirMessageState, folderID, path string, updateFolder bool) error {
@@ -352,7 +366,7 @@ func (a *App) commitMaildirPath(ctx context.Context, id string, state maildirMes
 		if state.moveScope.localTarget {
 			target += " AND NOT EXISTS (SELECT 1 FROM external_imap_folder_states fs WHERE fs.local_folder_id=f.id)"
 		}
-		result, err = tx.ExecContext(ctx, `UPDATE messages SET folder_id=?,raw_path=?,imap_uid=?,imap_modseq=?,updated_at=?`+expectedState+target+")",
+		result, err = execMaildirMutation(ctx, tx, state.moveScope.localMessage, `UPDATE messages SET folder_id=?,raw_path=?,imap_uid=?,imap_modseq=?,updated_at=?`+expectedState+target+")",
 			folderID, path, meta.UID, meta.ModSeq, now, id, state.MailboxID, state.FolderID, state.RawPath,
 			state.IMAPUID, state.IMAPModSeq, boolInt(state.IsRead), boolInt(state.IsStarred), folderID, state.MailboxID)
 	} else {
@@ -360,7 +374,7 @@ func (a *App) commitMaildirPath(ctx context.Context, id string, state maildirMes
 		if metaErr != nil {
 			return metaErr
 		}
-		result, err = tx.ExecContext(ctx, `UPDATE messages SET raw_path=?,imap_modseq=?,updated_at=?`+expectedState,
+		result, err = execMaildirMutation(ctx, tx, state.moveScope.localMessage, `UPDATE messages SET raw_path=?,imap_modseq=?,updated_at=?`+expectedState,
 			path, modSeq, now, id, state.MailboxID, state.FolderID, state.RawPath,
 			state.IMAPUID, state.IMAPModSeq, boolInt(state.IsRead), boolInt(state.IsStarred))
 	}
@@ -485,8 +499,14 @@ func (a *App) moveMessageMaildirChecked(ctx context.Context, messageID, targetFo
 	moved := false
 	if filepath.Clean(targetPath) != filepath.Clean(state.RawPath) {
 		// 同上：rename 前先推 updated_at，避免 cleanup 在 raw_path 更新前介入。
-		if _, err := a.db.ExecContext(ctx, `UPDATE messages SET updated_at=? WHERE id=?`, a.now().UTC().Format(time.RFC3339Nano), messageID); err != nil {
+		result, err := execMaildirMutation(ctx, a.db, scope.localMessage, `UPDATE messages SET updated_at=? WHERE id=?`, a.now().UTC().Format(time.RFC3339Nano), messageID)
+		if err != nil {
 			return err
+		}
+		if n, err := result.RowsAffected(); err != nil {
+			return err
+		} else if n != 1 {
+			return errMessageSourceChanged
 		}
 		if err := renameMaildirNoReplace(state.RawPath, targetPath); err != nil {
 			return err
@@ -595,7 +615,7 @@ func (a *App) deleteMessageVersion(ctx context.Context, msg *MailMessage, sent *
 			))`
 		args = append(args, sent.userID, msg.MailboxID, sent.batchID)
 	}
-	res, err := tx.ExecContext(ctx, deleteSQL, args...)
+	res, err := execMaildirMutation(ctx, tx, !sentDraft && expectedAccount == "", deleteSQL, args...)
 	if err != nil {
 		return err
 	}
@@ -684,18 +704,36 @@ func (a *App) tombstoneMessageMappings(ctx context.Context, tx *sql.Tx, id strin
 	return nil
 }
 
-// 未指定 starred 的请求按锁内最新值取反。鉴权时的快照可能早于另一次切换。
-func (a *App) toggleMessageStar(ctx context.Context, msg *MailMessage) (bool, error) {
+// 单封操作与批量操作一样，在等待消息锁后和写回时复核邮箱归属。
+// 显式标记支持导入件，本地详情自动已读只适用于仍未映射的邮件。
+func (a *App) setUserMessageFlag(ctx context.Context, userID string, msg *MailMessage, action string, value *bool) (bool, error) {
+	scope := flagWriteScope{where: "m.mailbox_id=? AND " + activeFlagOwner, args: []any{msg.MailboxID, userID}}
+	if action == "open" || msg.ExternalAccountID == "" {
+		scope.where += " AND NOT EXISTS (SELECT 1 FROM external_imap_messages em WHERE em.local_message_id=m.id)"
+	} else {
+		scope.where += " AND " + flagAccountSQL + "=?"
+		scope.args = append(scope.args, msg.ExternalAccountID)
+	}
 	defer a.lockMaildirMessage(msg.ID)()
-	state, err := a.maildirMessageState(ctx, msg.ID)
+	query, args := scope.guard(`SELECT `+maildirStateColumns+` FROM messages m WHERE m.id=?`, []any{msg.ID})
+	state, err := scanMaildirState(a.db.QueryRowContext(ctx, query, args...))
 	if err != nil {
 		return false, err
 	}
-	if state.MailboxID != msg.MailboxID {
-		return false, errMessageSourceChanged
+	switch action {
+	case "open", "read":
+		read := value == nil || *value
+		return read, a.persistScopedFlagsLocked(ctx, msg.ID, state, read, state.IsStarred, &scope)
+	case "starred":
+		// 未指定值时对锁内最新状态取反，避免两次并发切换只生效一次。
+		starred := !state.IsStarred
+		if value != nil {
+			starred = *value
+		}
+		return starred, a.persistScopedFlagsLocked(ctx, msg.ID, state, state.IsRead, starred, &scope)
+	default:
+		return false, errors.New("unknown message flag")
 	}
-	starred := !state.IsStarred
-	return starred, a.persistMaildirFlagsLocked(ctx, msg.ID, state, state.IsRead, starred)
 }
 
 func (a *App) updateMessageMaildirFlags(ctx context.Context, messageID string, read, starred *bool) error {

@@ -152,7 +152,7 @@ func TestAdminListUsersFilteredPage(t *testing.T) {
 	if item := read("q=SPECIAL&limit=1&hasMailbox=true&groupId="+PermissionGroupSuperAdmin, 1, false)[0]; item.MailboxCount != 1 || len(item.Mailboxes) != 1 || item.Mailboxes[0] != "special@blue-mail.local" {
 		t.Fatal("address lookup")
 	}
-	for _, q := range []string{"role=bad", "hasMailbox=no", "twoFactor=bad", "status=no", "offset=1", "limit=0", "limit=501", "limit=1&offset=-1", "limit=2&limit=3", "groupId=a&groupId=b"} {
+	for _, q := range []string{"role=bad", "hasMailbox=no", "twoFactor=bad", "status=no", "offset=1", "limit=0", "limit=501", "limit=1&offset=-1", "limit=2&limit=3", "groupId=a&groupId=b", "includeSummary=1", "includeSummary=true&includeSummary=false"} {
 		if got := admin.do("GET", path+q, nil, nil); got != 400 {
 			t.Fatalf("%s got %d", q, got)
 		}
@@ -160,7 +160,7 @@ func TestAdminListUsersFilteredPage(t *testing.T) {
 	group := createPermissionGroupAsAdmin(t, admin, "仅分配邮箱", []string{PermissionMailboxesView})
 	createUserWithGroups(t, admin, "owner-selector@blue-mail.local", []string{group})
 	viewer := loginAs(t, admin.server, "owner-selector@blue-mail.local", "Password123!")
-	for _, q := range []string{"twoFactor=true", "groupId=" + groups[0]} {
+	for _, q := range []string{"twoFactor=true", "groupId=" + groups[0], "includeSummary=true"} {
 		if got := viewer.do("GET", path+q, nil, nil); got != 403 {
 			t.Fatalf("viewer %s got %d", q, got)
 		}
@@ -168,5 +168,91 @@ func TestAdminListUsersFilteredPage(t *testing.T) {
 	var out struct{ Items []AdminUser }
 	if got := viewer.do("GET", path+"q=target&limit=1", nil, &out); got != 200 || len(out.Items) != 1 || out.Items[0].TwoFactorEnabled || len(out.Items[0].PermissionGroups) > 0 {
 		t.Fatal("owner selector leaked details", got)
+	}
+}
+
+func TestAdminUsersLegacyOrphanGroupFallsBack(t *testing.T) {
+	a, admin, _ := newAdminPaginationTest(t)
+	groups := seedAdminTarget(t, a, 1)
+	// Simulate an imported membership whose group definition disappeared.
+	// Use one connection to restore foreign key enforcement before any request.
+	conn, err := a.db.Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(t.Context(), "PRAGMA foreign_keys=OFF"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(t.Context(), "DELETE FROM permission_groups WHERE id=?", groups[0]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(t.Context(), "PRAGMA foreign_keys=ON"); err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	if err := conn.QueryRowContext(t.Context(), "SELECT COUNT(*) FROM user_permission_groups WHERE user_id='target'").Scan(&count); err != nil || count != 1 {
+		t.Fatal(count, err)
+	}
+	if err := conn.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for group, n := range map[string]int{PermissionGroupRegular: 1, groups[0]: 0} {
+		var out struct{ Items []AdminUser }
+		if code := admin.do("GET", "/api/admin/users?groupId="+group, nil, &out); code != 200 || len(out.Items) != n {
+			t.Fatalf("group %s status=%d count=%d", group, code, len(out.Items))
+		}
+		if n == 1 && (out.Items[0].ID != "target" || !reflect.DeepEqual(out.Items[0].PermissionGroupIDs, []string{PermissionGroupRegular})) {
+			t.Fatal("wrong default group", out.Items[0].PermissionGroupIDs)
+		}
+	}
+	var out struct{ Items []PermissionGroup }
+	if code := admin.do("GET", "/api/admin/permission-groups", nil, &out); code != 200 {
+		t.Fatal(code)
+	}
+	for _, item := range out.Items {
+		if item.ID == PermissionGroupRegular {
+			if item.UserCount != 1 {
+				t.Fatalf("default group count=%d", item.UserCount)
+			}
+			return
+		}
+	}
+	t.Fatal("missing default group")
+}
+
+func TestAdminListUsersFilteredSummary(t *testing.T) {
+	a, counts := countedAdminApp(t)
+	actor := benchUser(t, a)
+	groups := seedAdminTarget(t, a, 2)
+	if _, err := a.db.Exec("INSERT INTO users(id,email,display_name,role,password_hash,created_at,updated_at,disabled,two_factor_enabled) VALUES ('off','off@example.test','Off','admin','unused','','',1,0),('protected','protected@example.test','Protected','user','unused','','',0,1)"); err != nil {
+		t.Fatal(err)
+	}
+	all := adminUserSummary{Total: 4, Active: 3, Disabled: 1, ActiveWithoutTwoFactor: 2, ActiveAdminsWithoutTwoFactor: 1, WithoutMailbox: 3}
+	for _, tc := range []struct {
+		query    string
+		summary  adminUserSummary
+		n, reads int
+		more     bool
+	}{
+		{"limit=1", all, 1, 3, true},
+		{"limit=1&offset=4", all, 0, 2, false},
+		{"groupId=" + groups[1], adminUserSummary{Total: 1, Active: 1, ActiveWithoutTwoFactor: 1, WithoutMailbox: 1}, 1, 3, false},
+		{"status=disabled&role=admin", adminUserSummary{Total: 1, Disabled: 1, WithoutMailbox: 1}, 1, 3, false},
+		{"hasMailbox=false&twoFactor=true", adminUserSummary{Total: 1, Active: 1, WithoutMailbox: 1}, 1, 3, false},
+		{"q=admin%40blue-mail.local", adminUserSummary{Total: 1, Active: 1, ActiveWithoutTwoFactor: 1, ActiveAdminsWithoutTwoFactor: 1}, 1, 3, false},
+		{"q=no-match", adminUserSummary{}, 0, 2, false},
+	} {
+		w := httptest.NewRecorder()
+		*counts = adminSQLCounts{}
+		a.handleListUsers(w, benchHandlerReq(t, actor, "/api/admin/users?includeSummary=true&"+tc.query))
+		var out struct {
+			Items   []AdminUser
+			HasMore bool
+			Summary *adminUserSummary
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil || w.Code != 200 || out.Summary == nil || *out.Summary != tc.summary || out.Items == nil || len(out.Items) != tc.n || out.HasMore != tc.more || counts.reads != tc.reads || counts.writes != 0 {
+			t.Fatalf("%s status=%d response=%s counts=%+v", tc.query, w.Code, w.Body.String(), *counts)
+		}
 	}
 }

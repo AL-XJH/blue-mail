@@ -1,4 +1,6 @@
+import type { MailMessage } from "./api-types"
 import {
+  isCancelledError,
   replaceEqualDeep,
   type InfiniteData,
   type QueryClient,
@@ -99,6 +101,40 @@ export function mailPagePosition(pages: readonly MessagePage[], requested: numbe
   return { index, hasNext: next ? !!next.items?.length : !!pages[index]?.nextCursor }
 }
 
+// fetchNextPage 默认会中止重查并沿旧游标追加；单用 cancelRefetch: false
+// 又会只等到重查结果。先等当前请求发布，再按最新页数决定是否需要补页。
+export async function loadNextMailPage(
+  client: QueryClient,
+  queryKey: QueryKey,
+  nextIndex: number,
+  current: () => boolean,
+  fetchNext: (options: { throwOnError: true; cancelRefetch: false }) => Promise<{
+    data?: InfiniteData<MessagePage>
+  }>
+) {
+  const cache = client.getQueryCache()
+  const query = cache.find<InfiniteData<MessagePage>>({ queryKey, exact: true })
+  if (!query) return
+  const active = () => current() && cache.get(query.queryHash) === query
+  if (query.state.fetchStatus !== "idle") {
+    try {
+      await query.promise
+    } catch (error) {
+      if (isCancelledError(error) || !active()) return
+      throw error
+    }
+  }
+  if (!active()) return
+  const { data, fetchStatus, status, fetchMeta, isInvalidated } = query.state
+  if (!data || fetchStatus !== "idle") return
+  const retryPage = status === "error" && fetchMeta?.fetchMore?.direction === "forward"
+  if (!retryPage && (status !== "success" || isInvalidated)) return
+  if (data.pages[nextIndex]) return data.pages[nextIndex]
+  if (data.pages.length !== nextIndex || !data.pages[nextIndex - 1]?.nextCursor) return
+  const result = await fetchNext({ throwOnError: true, cancelRefetch: false })
+  if (active()) return result.data?.pages[nextIndex]
+}
+
 // 游标按 receivedAt 和 id 排序。总数变化也可能来自未加载的后续页。
 export function samePageBoundaries(previous: MessagePage, next: MessagePage): boolean {
   if (previous === next) return true
@@ -112,6 +148,38 @@ export function samePageBoundaries(previous: MessagePage, next: MessagePage): bo
       (item, index) => item.id === after[index].id && item.receivedAt === after[index].receivedAt
     )
   )
+}
+
+// 轮询绕过 Query.fetch。若探测开始时缓存已经是乐观值，成功回执不会再改变
+// 查询引用。只给当时在途的探测记下确认值，保留新邮件和其他字段的变化。
+type ProbeFlags = Partial<Pick<MailMessage, "isRead" | "isStarred">>
+type ActiveProbe = { queryKey: QueryKey; flags: Map<string, ProbeFlags> }
+const probes = new WeakMap<QueryClient, Set<ActiveProbe>>()
+
+export function confirmMailProbeFlag(
+  client: QueryClient,
+  matches: (key: QueryKey) => boolean,
+  id: string,
+  field: keyof ProbeFlags,
+  value: boolean
+) {
+  for (const probe of probes.get(client) ?? []) {
+    if (matches(probe.queryKey)) probe.flags.set(id, { ...probe.flags.get(id), [field]: value })
+  }
+}
+
+function applyProbeFlags(pages: MessagePage[], flags: Map<string, ProbeFlags>) {
+  if (!flags.size) return pages
+  return pages.map((page) => {
+    if (!page.items?.some((row) => flags.has(row.id))) return page
+    return {
+      ...page,
+      items: page.items.map((row) => {
+        const patch = flags.get(row.id)
+        return patch ? { ...row, ...patch } : row
+      }),
+    }
+  })
 }
 
 // 探测期间若已翻页、切换查询或有乐观更新，旧响应不能盖过新状态。
@@ -149,6 +217,10 @@ export async function probeMailPages(
   const previous = current.pages[pageIndex]
   const visibleCursor = pageIndex > 0 && previous && typeof cursor === "string" ? cursor : ""
   const stillCurrent = () => !signal.aborted && client.getQueryState(queryKey) === before
+  const active = probes.get(client) ?? new Set<ActiveProbe>()
+  const probe: ActiveProbe = { queryKey, flags: new Map() }
+  active.add(probe)
+  probes.set(client, active)
   const speculative = parallel && visibleCursor ? new AbortController() : undefined
   try {
     const firstRequest = loadPage("", signal)
@@ -200,20 +272,21 @@ export async function probeMailPages(
         pages.push(page)
         pageParams.push(param)
       }
-      client.setQueryData(queryKey, { pages, pageParams })
+      client.setQueryData(queryKey, { pages: applyProbeFlags(pages, probe.flags), pageParams })
       return
     }
     if (first === current.pages[0] && visible === previous) return
     const pages = current.pages.slice()
     pages[0] = first
     if (visible !== previous) pages[pageIndex] = visible
-    client.setQueryData(queryKey, { ...current, pages })
+    client.setQueryData(queryKey, { ...current, pages: applyProbeFlags(pages, probe.flags) })
   } catch (error) {
     // Failed probes from a superseded cache snapshot must not trigger a retry
     // against newer data or interrupt an in-progress page load.
     if (stillCurrent()) throw error
   } finally {
     // A failed head or a changed cursor can leave the speculative read unused.
+    active.delete(probe)
     speculative?.abort()
   }
 }

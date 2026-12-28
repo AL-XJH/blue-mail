@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import { DatabaseSync } from "node:sqlite"
 import { test } from "node:test"
 import { QueryClient, QueryObserver } from "@tanstack/react-query"
 import { registerHooks } from "node:module"
@@ -497,5 +498,25 @@ test("sender writes reconcile incomplete, changed or malformed data and ignore a
     assert.deepEqual(client.getQueryData(key), initial)
     assert.equal(client.getQueryState(key).isInvalidated, scenario !== "session")
     assert.equal(observer.requests.length, scenario === "session" ? 0 : 1)
+  }
+})
+
+test("contact insertion and renaming preserve the SQLite address book order", async (t) => {
+  const client = new QueryClient()
+  const db = new DatabaseSync(":memory:")
+  t.after(() => db.close())
+  db.exec("CREATE TABLE contacts (id TEXT PRIMARY KEY, name TEXT, email TEXT)")
+  const save = db.prepare("INSERT OR REPLACE INTO contacts VALUES (?, ?, ?)")
+  const list = db.prepare("SELECT id FROM contacts ORDER BY LOWER(name), LOWER(email), id")
+  client.setQueryData(["contacts"], { items: [] })
+  const changes = [["b", "alice"], ["a", "Bob"], ["c", "ALICE"], ["d", "é"], ["e", "É"], ["a", "aLice"]]
+  for (const [id, name] of changes) {
+    const email = id + "@example.org"
+    save.run(id, name, email)
+    await writeContact(client, async () => ({ id, name, email }))
+    assert.deepEqual(
+      client.getQueryData(["contacts"]).items.map((row) => row.id),
+      list.all().map((row) => row.id)
+    )
   }
 })

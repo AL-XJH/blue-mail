@@ -29,6 +29,7 @@ func (a *App) handleListPermissionGroups(w http.ResponseWriter, r *http.Request)
 			WHEN ? THEN uc.non_admin_count - (
 				SELECT COUNT(DISTINCT upg.user_id)
 				FROM user_permission_groups upg JOIN users u ON u.id=upg.user_id
+                JOIN permission_groups assigned ON assigned.id=upg.group_id
 				WHERE u.role<>'admin' AND upg.group_id NOT IN (?,?)
 			)
 			ELSE COALESCE(gc.member_count,0)
@@ -140,6 +141,7 @@ func (a *App) handleCreatePermissionGroup(w http.ResponseWriter, r *http.Request
 		respondError(w, http.StatusInternalServerError, "failed to save permission group")
 		return
 	}
+	a.auditAdmin(r, "permission_group.create", id)
 	group, err := a.permissionGroupByID(r.Context(), id)
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to load permission group")
@@ -297,6 +299,12 @@ func (a *App) handleUpdatePermissionGroup(w http.ResponseWriter, r *http.Request
 		respondError(w, http.StatusInternalServerError, "failed to save permission group")
 		return
 	}
+	a.auditAdminUpdate(r, "permission_group.update", id, map[string]bool{
+		"name":        name != existing.name,
+		"description": strings.TrimSpace(req.Description) != existing.description,
+		"permissions": encodePermissions(permissions) != existing.permissions,
+		"limits":      encodePermissionLimits(limits) != existing.limits,
+	})
 	group, err := a.permissionGroupByID(r.Context(), id)
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to load permission group")
@@ -373,5 +381,6 @@ func (a *App) handleDeletePermissionGroup(w http.ResponseWriter, r *http.Request
 		respondError(w, http.StatusInternalServerError, "failed to delete permission group")
 		return
 	}
+	a.auditAdmin(r, "permission_group.delete", id)
 	respondJSON(w, http.StatusOK, map[string]any{"ok": true})
 }

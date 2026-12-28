@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -487,8 +488,12 @@ func TestMaildirSyncRollsBackSkippedStateUpdate(t *testing.T) {
 			if _, err := a.db.Exec("CREATE TRIGGER skip_sync BEFORE UPDATE OF raw_path ON messages BEGIN SELECT RAISE(IGNORE); END"); err != nil {
 				t.Fatal(err)
 			}
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
 			sync := func() (bool, error) {
-				return a.syncExistingMaildirMessageState(ctx, mb, folder, path, msg.MessageID, true, false)
+				return a.syncExistingMaildirMessageState(ctx, maildirMailbox{ID: mb}, folder, path, msg.MessageID, true, false, raw)
 			}
 			if changed, err := sync(); changed || err == nil {
 				t.Errorf("skipped update changed=%v err=%v", changed, err)
@@ -943,5 +948,181 @@ func TestMaildirRawReadSizeChangesAfterStat(t *testing.T) {
 		} else if err != nil || string(raw) != value {
 			t.Fatalf("stat=%d actual=%d got=%d err=%v", tc.stat, tc.actual, len(raw), err)
 		}
+	}
+}
+
+func TestMaildirImportDoesNotClaimUnrelatedFilelessMessages(t *testing.T) {
+	a, box, inbox, base, mb := maildirCrashFixture(t)
+	stopTestWorkers(a)
+	user := benchUser(t, a)
+	drafts := reconcileTestFolder(t, a, box, "Drafts", "drafts")
+	insertExternalIMAPPendingTestAccount(t, a, "mirror", user.ID, box)
+	if err := os.MkdirAll(filepath.Join(base, "new"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"draft", "remote"} {
+		t.Run(name, func(t *testing.T) {
+			folder := drafts
+			if name == "remote" {
+				folder = inbox
+			}
+			token := name + "@example.test"
+			reconcileTestMessage(t, a, box, folder, token)
+			id := "mail_" + token
+			if name == "remote" {
+				reconcileTestMapping(t, a, "mirror", "INBOX", 1, 1, token)
+			} else if _, err := a.db.Exec(`INSERT INTO scheduled_sends(id,user_id,mailbox_id,draft_id,payload_json,send_at,status,created_at,updated_at) VALUES('pending',?,?,?,'{}','','pending','','')`, user.ID, box, id); err != nil {
+				t.Fatal(err)
+			}
+			before, err := a.maildirMessageState(t.Context(), id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(base, "new", "incoming-"+name)
+			raw := "From: sender@example.test\r\nMessage-ID: <" + token + ">\r\nSubject: separate copy\r\n\r\nnew text"
+			if err := os.WriteFile(path, []byte(raw), 0600); err != nil {
+				t.Fatal(err)
+			}
+			added, changed, err := a.syncMaildirFile(t.Context(), mb, maildirFolder{ID: inbox, Name: "Inbox"}, path)
+			if err != nil || !added || changed {
+				t.Errorf("added=%v changed=%v err=%v", added, changed, err)
+			}
+			if after, err := a.maildirMessageState(t.Context(), id); err != nil || after != before {
+				t.Errorf("original changed: %+v -> %+v err=%v", before, after, err)
+			}
+			var body string
+			if err := a.db.QueryRow("SELECT body_text FROM messages WHERE mailbox_id=? AND folder_id=? AND raw_path=?", box, inbox, path).Scan(&body); err != nil || body != "new text" {
+				t.Errorf("imported body=%q err=%v", body, err)
+			}
+		})
+	}
+	var status string
+	if err := a.db.QueryRow("SELECT status FROM scheduled_sends WHERE id='pending'").Scan(&status); err != nil || status != "pending" {
+		t.Errorf("draft status=%q err=%v", status, err)
+	}
+}
+
+func TestMaildirCleanupPreservesInactiveMailboxMoves(t *testing.T) {
+	for _, duringScan := range []bool{false, true} {
+		name := "before scan"
+		if duringScan {
+			name = "during cleanup"
+		}
+		t.Run(name, func(t *testing.T) {
+			a, box, inbox, base, _ := maildirCrashFixture(t)
+			stopTestWorkers(a)
+			clearMailboxMessagesForTest(t, a, box)
+			id, _ := insertCrashFixtureMessage(t, a, box, inbox, "<keep-move@example.test>")
+			old := trackedRawPath(t, a, id)
+			if _, err := a.db.Exec("UPDATE messages SET updated_at='2000-01-01' WHERE id=?", id); err != nil {
+				t.Fatal(err)
+			}
+			moved := filepath.Join(base, "cur", maildirUniqueName(old)+maildirFlagSeparator()+"S")
+			if !duringScan {
+				if err := os.Rename(old, moved); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := a.db.Exec("UPDATE mailboxes SET status='disabled' WHERE id=?", box); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := os.Remove(old); err != nil {
+				t.Fatal(err)
+			}
+			unlock := sync.OnceFunc(a.lockMaildirMessage(id))
+			defer unlock()
+			done := make(chan error, 1)
+			var counts maildirSyncCounts
+			go func() { var err error; counts, err = a.syncMaildirOnceDetailed(t.Context()); done <- err }()
+			if duringScan {
+				waitForMaildirLockWaiters(t, a, id, 1)
+				if _, err := a.db.Exec("UPDATE domains SET status='disabled' WHERE id=(SELECT domain_id FROM mailboxes WHERE id=?)", box); err != nil {
+					t.Fatal(err)
+				}
+			}
+			unlock()
+			if err := <-done; err != nil || counts.Cleaned != 0 {
+				t.Errorf("scan=%+v err=%v", counts, err)
+			}
+			if got := trackedRawPath(t, a, id); got != old {
+				t.Fatalf("original path=%q want %q", got, old)
+			}
+			if !duringScan {
+				if _, err := a.db.Exec("UPDATE mailboxes SET status='active' WHERE id=?", box); err != nil {
+					t.Fatal(err)
+				}
+				counts, err := a.syncMaildirOnceDetailed(t.Context())
+				if err != nil || counts.Updated != 1 || counts.Imported != 0 || trackedRawPath(t, a, id) != moved {
+					t.Errorf("resumed scan=%+v err=%v", counts, err)
+				}
+			}
+		})
+	}
+}
+
+func TestMaildirMoveRechecksBothFilesAfterLockWait(t *testing.T) {
+	for _, restore := range []bool{true, false} {
+		name := "replace destination"
+		if restore {
+			name = "restore source"
+		}
+		t.Run(name, func(t *testing.T) {
+			a, box, inbox, base, mb := maildirCrashFixture(t)
+			stopTestWorkers(a)
+			id, msg := insertCrashFixtureMessage(t, a, box, inbox, "<waiting@example.test>")
+			before, err := a.maildirMessageState(t.Context(), id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw, err := os.ReadFile(before.RawPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// 客户端生成的新文件名不含内部 ID，扫描器需要按 Message-ID 匹配。
+			path := filepath.Join(base, "cur", "client"+maildirFlagSeparator()+"S")
+			if err := os.Rename(before.RawPath, path); err != nil {
+				t.Fatal(err)
+			}
+			unlock := sync.OnceFunc(a.lockMaildirMessage(id))
+			defer unlock()
+			done := make(chan struct{})
+			var added, changed bool
+			go func() {
+				defer close(done)
+				added, changed, err = a.syncMaildirFile(t.Context(), mb, maildirFolder{ID: inbox, Name: "Inbox"}, path)
+			}()
+			waitForMaildirLockWaiters(t, a, id, 1)
+			if restore {
+				if err := os.WriteFile(before.RawPath, raw, 0600); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if err := os.Remove(path); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, []byte(strings.Replace(string(raw), "waiting@example.test", "changed@example.test", 1)), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			unlock()
+			<-done
+			var moveErr *maildirMoveSyncError
+			if added || changed || !errors.As(err, &moveErr) || moveErr.previousPath != before.RawPath {
+				t.Fatalf("added=%v changed=%v err=%v", added, changed, err)
+			}
+			if after, err := a.maildirMessageState(t.Context(), id); err != nil || after != before {
+				t.Fatalf("before=%+v after=%+v err=%v", before, after, err)
+			}
+			added, changed, err = a.syncMaildirFile(t.Context(), mb, maildirFolder{ID: inbox, Name: "Inbox"}, path)
+			if !added || changed || err != nil || trackedRawPath(t, a, id) != before.RawPath {
+				t.Errorf("retry added=%v changed=%v err=%v", added, changed, err)
+			}
+			want := 1
+			if restore {
+				want++
+			}
+			if n := messageCountByID(t, a, box, msg.MessageID); n != want {
+				t.Errorf("copies=%d want %d", n, want)
+			}
+		})
 	}
 }

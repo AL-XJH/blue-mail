@@ -239,3 +239,25 @@ func TestPauseNativeQueueSingleUpdate(t *testing.T) {
 	}
 	pause(100, errNativeDatabaseBackup, 0)
 }
+
+func TestNativePreparedWorkAllowsCanceledLocalDelivery(t *testing.T) {
+	a := newTestApp(t)
+	ctx := t.Context()
+	tx, err := a.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, "CREATE TEMP TABLE local_delivery_jobs AS SELECT 'canceled' AS status"); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkNativePreparedWork(ctx, tx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(ctx, "UPDATE local_delivery_jobs SET status='unknown'"); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkNativePreparedWork(ctx, tx); err != errNativeDatabaseBackup {
+		t.Fatalf("accepted unknown status: %v", err)
+	}
+}

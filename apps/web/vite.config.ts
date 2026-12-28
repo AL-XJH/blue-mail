@@ -49,6 +49,24 @@ export default defineConfig({
       "react-router": path.join(reactRouterProductionDirectory, "index.mjs"),
     },
   },
+  build: {
+    rolldownOptions: {
+      output: {
+        codeSplitting: {
+          groups: [
+            // 入口引用所有懒加载分块的文件名。单独缓存首屏框架，页面改动时可复用。
+            // 限定首屏依赖，避免把富文本编辑器、二维码等按需模块提前下载。
+            { name: "framework", test: /[\\/]node_modules[\\/]/, tags: ["$initial"], priority: 2 },
+            // 登录、注册共享的导航和认证图标原本各占一个数百字节的请求。
+            {
+              name: "auth-icons",
+              test: /[\\/]lucide-react[\\/]dist[\\/]esm[\\/]icons[\\/](?:arrow-left|arrow-right|key-round|link-horizontal|lock-keyhole|mail|user-plus|eye|eye-off)\.mjs$/,
+            },
+          ],
+        },
+      },
+    },
+  },
   server: {
     port: 5173,
     proxy: {

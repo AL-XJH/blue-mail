@@ -1,6 +1,23 @@
-import type { SendPayload } from "./api-types"
+import { ApiError } from "./ui-errors"
+import type { DraftPayload, SendPayload } from "./api-types"
+import { attachmentLimitProblem, MAX_ATTACHMENT_COUNT } from "./mail-size"
+
+// 解码字节数通过后，服务端仍会校验整封草稿的 MIME 大小。
+const MAX_DRAFT_ATTACHMENT_BYTES = 45 * 1024 * 1024
 
 type EncodedAttachment = SendPayload["attachments"][number]
+
+// 草稿通过数组身份判断附件是否改动。撤销时复用移除前的快照：保存前无需重新
+// 上传，保存后则与新基线不同，下一次保存会把刚恢复的原件重新写回。
+export function removeDraftFiles(files: File[], index: number | "all") {
+  if (!files.length || (index !== "all" && (!Number.isInteger(index) || !files[index]))) return
+  const remaining = index === "all" ? [] : files.filter((_, i) => i !== index)
+  return {
+    remaining,
+    removed: index === "all" ? files : [files[index]],
+    undo: (current: File[]) => (current === remaining ? files : undefined),
+  }
+}
 
 // 另存或 404 重建后，副本没有可保留的原件。仍需上传能读取的文件，
 // 但写入副本不能解除原信的缺件提示。后续补存也按当前目标 ID 判断。
@@ -23,10 +40,21 @@ export async function prepareDraftAttachments(
   files: File[],
   lastSaved: File[] | undefined,
   incompleteOriginals: boolean,
-  encode: (file: File) => Promise<EncodedAttachment>
-): Promise<{ attachments?: EncodedAttachment[]; saved: boolean }> {
+  encode: (file: File) => Promise<EncodedAttachment>,
+  maxFileBytes = 0
+): Promise<{ attachments?: EncodedAttachment[]; saved: boolean; overLimit?: boolean }> {
   if (files === lastSaved) return { saved: true }
   if (incompleteOriginals) return { saved: false }
+  // 转发预载和权限变化可能绕过添加附件时的检查。超限时省略整组，
+  // 保住正文和服务器原件，用户删减后再提交完整附件。
+  if (
+    attachmentLimitProblem(files, {
+      maxCount: MAX_ATTACHMENT_COUNT,
+      maxFileBytes,
+      maxTotalBytes: MAX_DRAFT_ATTACHMENT_BYTES,
+    })
+  )
+    return { saved: false, overLimit: true }
   try {
     return { attachments: await Promise.all(files.map(encode)), saved: true }
   } catch {
@@ -79,4 +107,41 @@ export async function prepareDraftSave<T>(
     return undefined
   }
   return prepared
+}
+
+export function draftPayloadHasContent(payload: DraftPayload) {
+  return (
+    payload.to.length > 0 ||
+    payload.cc.length > 0 ||
+    payload.bcc.length > 0 ||
+    !!payload.subject.trim() ||
+    !!payload.text.trim() ||
+    !!payload.html.trim() ||
+    (payload.attachments?.length || 0) > 0
+  )
+}
+
+// 只有明确拒绝上传的 413 才可补存一次。省略整个字段保留服务端原件，
+// 沿用创建令牌或更新版本，每次请求都经过调用者的权限、排期和回执检查。
+export async function savePreparedDraft<T>(
+  base: DraftPayload,
+  prepared: Awaited<ReturnType<typeof prepareDraftAttachments>>,
+  save: (payload: DraftPayload) => Promise<T>
+) {
+  const { attachments } = prepared
+  if (base.attachments !== undefined) throw new Error("草稿正文中不应包含附件。")
+  try {
+    const saved = await save(attachments ? { ...base, attachments } : base)
+    return { saved, prepared }
+  } catch (error) {
+    if (
+      !(error instanceof ApiError) ||
+      error.status !== 413 ||
+      !attachments?.length ||
+      !draftPayloadHasContent(base)
+    )
+      throw error
+    const saved = await save(base)
+    return { saved, prepared: { saved: false, overLimit: true } }
+  }
 }

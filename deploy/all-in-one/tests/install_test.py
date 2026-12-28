@@ -39,7 +39,7 @@ esac""")
         }
         return subprocess.run(
             ["bash", str(script), action], cwd=self.root, env=env,
-            capture_output=True, text=True, timeout=10,
+            capture_output=True, text=True, timeout=10, start_new_session=True,
         )
 
     def config(self):
@@ -53,6 +53,16 @@ esac""")
                 result = self.run_script(**env)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("启动失败", result.stderr)
+
+    def test_no_docker_without_terminal_does_not_download_installer(self):
+        (self.root / "docker").unlink()
+        (self.root / "bash").symlink_to("/bin/bash")
+        (self.root / "sh").symlink_to("/bin/sh")
+        self.stub("curl", 'echo attempted > "$HOME/download"')
+        result = self.run_script(PATH=str(self.root))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((self.root / "download").exists())
+        self.assertIn("请先安装 Docker", result.stderr)
 
     def test_without_host_curl(self):
         (self.root / "curl").unlink()
@@ -109,6 +119,19 @@ esac""")
                 self.assertIn("docker-compose.override.yml", result.stderr)
                 self.assertEqual(override.read_text(), edited)
                 self.assertEqual((self.install / ".env").read_bytes(), original)
+
+    def test_relative_directory_ignores_cdpath(self):
+        other = self.root / "other" / self.install.name
+        other.mkdir(parents=True)
+        sentinel = other / ".env"
+        sentinel.write_text("BLUE_MAIL_HTTP_PORT=8190\n")
+        for action in ("install", "upgrade"):
+            with self.subTest(action=action):
+                result = self.run_script(action, CDPATH=str(other.parent), BLUE_MAIL_HTTP_PORT="8180")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(sentinel.read_text(), "BLUE_MAIL_HTTP_PORT=8190\n")
+                self.assertEqual(list(other.iterdir()), [sentinel])
+                self.assertEqual(self.config()["BLUE_MAIL_HTTP_PORT"], "8180")
 
     def test_relative_upgrade_preserves_ports_and_timezone(self):
         result = self.run_script(BLUE_MAIL_HTTP_PORT="8180", BLUE_MAIL_HTTPS_PORT="8443",

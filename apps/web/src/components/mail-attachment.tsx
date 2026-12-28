@@ -15,20 +15,31 @@ import {
   ZoomIn,
   ZoomOut,
 } from "lucide-react"
+import { AttachmentPreviewError } from "@/lib/mail-attachment-download"
 import {
-  AttachmentPreviewError,
-  loadAttachmentBlob,
-  isPdfAttachment,
-  previewImageMime,
-} from "@/lib/mail-attachment-download"
+  attachmentPreviewPolicy,
+  prepareAttachmentPreview,
+  type PreviewSource,
+} from "@/lib/mail-attachment-preview"
 import type { Attachment, MailMessage } from "@/lib/api-types"
 import { attachmentHref, indexMailAttachments } from "@/lib/mail-format"
-import { imagePreviewLayout } from "@/lib/mail-image-preview"
+import {
+  imagePreviewLayout,
+  imageDoubleClick,
+  imagePreviewShortcut,
+} from "@/lib/mail-image-preview"
 import { formatBytes } from "@/lib/utils"
 import { copyToClipboard } from "@/lib/clipboard"
 import { toast } from "@/hooks/use-toast"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select"
 import { uiText, useLanguage } from "@/lib/language"
 import {
   Dialog,
@@ -39,12 +50,12 @@ import {
 } from "@/components/ui/dialog"
 import {
   decodeTextAttachment,
-  isPlainTextAttachment,
-  MAX_TEXT_PREVIEW_BYTES,
+  textPreviewEncoding,
+  textPreviewEncodings,
+  type TextPreviewEncoding,
   textPreviewMatches,
 } from "@/lib/mail-text-preview"
 
-const MAX_PREVIEW_BYTES = 25 * 1024 * 1024
 function previewStatusText(allowed: boolean, tooLarge: boolean, previewable: boolean) {
   if (!allowed) return "无附件访问权限"
   if (tooLarge) return "超过 {0} MB，请下载查看"
@@ -83,6 +94,7 @@ function ImageAttachmentPreview({
   onError: () => void
 }) {
   const viewport = React.useRef<HTMLDivElement>(null)
+  const frame = React.useRef<HTMLDivElement>(null)
   const center = React.useRef<{ x: number; y: number } | null>(null)
   const drag = React.useRef<{ x: number; y: number } | null>(null)
   const [size, setSize] = React.useState({ width: 0, height: 0 })
@@ -125,27 +137,45 @@ function ImageAttachmentPreview({
   }, [turns, zoom])
 
   const controls = [
-    { label: "缩小图片", icon: <ZoomOut />, zoom: layout?.zoomOut },
-    { label: "放大图片", icon: <ZoomIn />, zoom: layout?.zoomIn },
-    { label: "原始大小", icon: "1:1", zoom: 1 },
-    { label: "适应窗口", icon: <Maximize />, zoom: null },
-    { label: "顺时针旋转 90°", icon: <RotateCw />, zoom, rotate: true },
+    {
+      action: "zoomOut",
+      shortcut: "-",
+      label: "缩小图片",
+      icon: <ZoomOut />,
+      zoom: layout?.zoomOut,
+    },
+    { action: "zoomIn", shortcut: "+", label: "放大图片", icon: <ZoomIn />, zoom: layout?.zoomIn },
+    { action: "actual", shortcut: "1", label: "原始大小", icon: "1:1", zoom: 1 },
+    { action: "fit", shortcut: "0", label: "适应窗口", icon: <Maximize />, zoom: null },
+    { action: "rotate", shortcut: "R", label: "顺时针旋转 90°", icon: <RotateCw />, zoom },
   ]
   const pannable = layout && (layout.width > size.width || layout.height > size.height)
   return (
-    <div className="flex h-full min-w-0 flex-col">
+    <div
+      className="flex h-full min-w-0 flex-col"
+      onKeyDown={(event) => {
+        if (event.defaultPrevented || !layout) return
+        const action = imagePreviewShortcut(event.nativeEvent)
+        const item = controls.find((control) => control.action === action)
+        if (!item) return
+        event.preventDefault()
+        event.stopPropagation()
+        if (action !== "rotate" || !event.repeat) changeView(item.zoom, action === "rotate")
+      }}
+    >
       <div className="flex shrink-0 flex-wrap items-center justify-center gap-1 border-b p-1">
         {controls.map((item) => (
           <Button
-            key={item.label}
+            key={item.action}
             type="button"
             variant="ghost"
             size="icon"
             className="size-8 text-xs"
-            title={uiText(item.label)}
+            title={uiText("{0} ({1})", [item.label, item.shortcut])}
+            aria-keyshortcuts={item.shortcut === "+" ? "Plus =" : item.shortcut}
             aria-label={uiText(item.label)}
             disabled={!layout || item.zoom === undefined}
-            onClick={() => changeView(item.zoom, item.rotate)}
+            onClick={() => changeView(item.zoom, item.action === "rotate")}
           >
             {item.icon}
           </Button>
@@ -160,7 +190,20 @@ function ImageAttachmentPreview({
         role="region"
         aria-label={uiText("图片预览")}
         className="flex min-h-0 flex-1 overflow-auto overscroll-contain"
+        title={uiText("双击放大或适应窗口，放大后可拖动查看")}
         style={{ cursor: pannable ? "grab" : undefined }}
+        onDoubleClick={(event) => {
+          if (!layout || !frame.current || event.button !== 0) return
+          const point = imageDoubleClick(
+            layout,
+            frame.current.getBoundingClientRect(),
+            event.clientX,
+            event.clientY
+          )
+          if (!point) return
+          center.current = point
+          setZoom(point.zoom)
+        }}
         onPointerDown={(event) => {
           if (!pannable || event.pointerType !== "mouse" || event.button !== 0) return
           const node = event.currentTarget
@@ -177,8 +220,13 @@ function ImageAttachmentPreview({
         }}
       >
         <div
+          ref={frame}
           className="relative m-auto shrink-0 overflow-hidden"
-          style={{ width: layout?.width ?? 0, height: layout?.height ?? 0 }}
+          style={{
+            width: layout?.width ?? 0,
+            height: layout?.height ?? 0,
+            cursor: !pannable ? "zoom-in" : undefined,
+          }}
         >
           <img
             src={url}
@@ -202,19 +250,44 @@ function ImageAttachmentPreview({
 }
 
 function TextAttachmentPreview({
-  text,
+  bytes,
+  contentType,
   searchRef,
 }: {
-  text: string
+  bytes: ArrayBuffer
+  contentType: string
   searchRef: React.RefObject<HTMLInputElement | null>
 }) {
+  // 同一下载快照上切换解码方式，搜索和复制只使用当前预览文本。
+  const [encoding, setEncoding] = React.useState(() => textPreviewEncoding(bytes, contentType))
+  const text = React.useMemo(() => decodeTextAttachment(bytes, encoding), [bytes, encoding])
   const [wrap, setWrap] = React.useState(true)
   const [caseSensitive, setCaseSensitive] = React.useState(false)
   const [query, setQuery] = React.useState("")
   const [index, setIndex] = React.useState(0)
   const active = React.useRef<HTMLElement>(null)
+  const selector = (
+    <Select
+      value={encoding}
+      onValueChange={(value) => {
+        setEncoding(value as TextPreviewEncoding)
+        setIndex(0)
+      }}
+    >
+      <SelectTrigger aria-label={uiText("文本编码")} className="h-8 w-auto gap-2 text-xs">
+        <SelectValue />
+      </SelectTrigger>
+      <SelectContent>
+        {textPreviewEncodings.map((name) => (
+          <SelectItem key={name} value={name}>
+            {name}
+          </SelectItem>
+        ))}
+      </SelectContent>
+    </Select>
+  )
   const matches = React.useMemo(
-    () => textPreviewMatches(text, query, caseSensitive),
+    () => textPreviewMatches(text ?? "", query, caseSensitive),
     [text, query, caseSensitive]
   )
   const offset = matches[index]
@@ -223,129 +296,146 @@ function TextAttachmentPreview({
   }
   React.useLayoutEffect(() => {
     active.current?.scrollIntoView({ block: "center", inline: "nearest" })
-  }, [offset, query, wrap])
-  if (!text) return <p className="p-6 text-sm">{uiText("文件为空。")}</p>
+  }, [offset, query, wrap, encoding])
+  if (!bytes.byteLength) return <p className="p-6 text-sm">{uiText("文件为空。")}</p>
   return (
     <div className="flex h-full min-w-0 flex-col">
       <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-border/70 px-3 py-2">
         <span className="mr-auto text-xs text-muted-foreground">{uiText("纯文本预览")}</span>
-        <Button
-          type="button"
-          size="sm"
-          variant={wrap ? "secondary" : "outline"}
-          aria-pressed={wrap}
-          onClick={() => setWrap((value) => !value)}
-        >
-          {uiText("自动换行")}
-        </Button>
-        <Button
-          type="button"
-          size="sm"
-          variant="outline"
-          onClick={async () => {
-            const copied = await copyToClipboard(text)
-            toast({ title: uiText(copied ? "附件文本已复制" : "复制失败，请手动选择文本") })
-          }}
-        >
-          <Copy />
-          {uiText("复制文本")}
-        </Button>
-      </div>
-      <div className="flex shrink-0 flex-wrap items-center gap-1 border-b border-border/70 px-3 py-2">
-        <Input
-          ref={searchRef}
-          type="search"
-          className="h-8 min-w-0 flex-1 basis-32"
-          aria-label={uiText("在附件中查找")}
-          aria-keyshortcuts="Control+F Meta+F"
-          placeholder={uiText("在附件中查找")}
-          autoComplete="off"
-          spellCheck={false}
-          maxLength={256}
-          value={query}
-          onChange={(event) => {
-            setQuery(event.target.value)
-            setIndex(0)
-          }}
-          onKeyDown={(event) => {
-            if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return
-            if (event.key === "Escape" && query) {
-              event.preventDefault()
-              event.stopPropagation()
-              setQuery("")
-              setIndex(0)
-              return
-            }
-            if (event.key !== "Enter") return
-            event.preventDefault()
-            advance(event.shiftKey ? -1 : 1)
-          }}
-        />
-        <Button
-          type="button"
-          size="sm"
-          className="h-8 px-2"
-          variant={caseSensitive ? "secondary" : "outline"}
-          aria-label={uiText("区分大小写")}
-          title={uiText("区分大小写")}
-          aria-pressed={caseSensitive}
-          onClick={() => {
-            setCaseSensitive((value) => !value)
-            setIndex(0)
-            searchRef.current?.focus()
-          }}
-        >
-          Aa
-        </Button>
-        <span role="status" className="px-1 text-xs tabular-nums text-muted-foreground">
-          {query &&
-            (matches.length ? uiText("{0} / {1}", [index + 1, matches.length]) : uiText("无匹配"))}
-        </span>
-        <Button
-          type="button"
-          size="icon"
-          variant="ghost"
-          className="size-8"
-          disabled={matches.length < 2}
-          aria-label={uiText("上一个匹配项")}
-          title={uiText("上一个匹配项 (Shift + Enter)")}
-          onClick={() => advance(-1)}
-        >
-          <ChevronUp />
-        </Button>
-        <Button
-          type="button"
-          size="icon"
-          variant="ghost"
-          className="size-8"
-          disabled={matches.length < 2}
-          aria-label={uiText("下一个匹配项")}
-          title={uiText("下一个匹配项 (Enter)")}
-          onClick={() => advance(1)}
-        >
-          <ChevronDown />
-        </Button>
-      </div>
-      <pre
-        tabIndex={0}
-        className="min-h-0 flex-1 overflow-auto p-4 text-sm sm:p-6"
-        style={{
-          whiteSpace: wrap ? "pre-wrap" : "pre",
-          overflowWrap: wrap ? "anywhere" : "normal",
-        }}
-      >
-        {offset === undefined ? (
-          text
-        ) : (
+        {selector}
+        {text && (
           <>
-            {text.slice(0, offset)}
-            <mark ref={active} className="bg-amber-300 text-black">
-              {text.slice(offset, offset + query.length)}
-            </mark>
-            {text.slice(offset + query.length)}
+            <Button
+              type="button"
+              size="sm"
+              variant={wrap ? "secondary" : "outline"}
+              aria-pressed={wrap}
+              onClick={() => setWrap((value) => !value)}
+            >
+              {uiText("自动换行")}
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={async () => {
+                const copied = await copyToClipboard(text)
+                toast({ title: uiText(copied ? "附件文本已复制" : "复制失败，请手动选择文本") })
+              }}
+            >
+              <Copy />
+              {uiText("复制文本")}
+            </Button>
           </>
         )}
-      </pre>
+      </div>
+      {text === null ? (
+        <p role="alert" className="p-6 text-sm">
+          {uiText("无法按 {0} 读取文本，请切换编码或下载后查看。", [encoding])}
+        </p>
+      ) : !text ? (
+        <p className="p-6 text-sm">{uiText("文件为空。")}</p>
+      ) : (
+        <>
+          <div className="flex shrink-0 flex-wrap items-center gap-1 border-b border-border/70 px-3 py-2">
+            <Input
+              ref={searchRef}
+              type="search"
+              className="h-8 min-w-0 flex-1 basis-32"
+              aria-label={uiText("在附件中查找")}
+              aria-keyshortcuts="Control+F Meta+F"
+              placeholder={uiText("在附件中查找")}
+              autoComplete="off"
+              spellCheck={false}
+              maxLength={256}
+              value={query}
+              onChange={(event) => {
+                setQuery(event.target.value)
+                setIndex(0)
+              }}
+              onKeyDown={(event) => {
+                if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return
+                if (event.key === "Escape" && query) {
+                  event.preventDefault()
+                  event.stopPropagation()
+                  setQuery("")
+                  setIndex(0)
+                  return
+                }
+                if (event.key !== "Enter") return
+                event.preventDefault()
+                advance(event.shiftKey ? -1 : 1)
+              }}
+            />
+            <Button
+              type="button"
+              size="sm"
+              className="h-8 px-2"
+              variant={caseSensitive ? "secondary" : "outline"}
+              aria-label={uiText("区分大小写")}
+              title={uiText("区分大小写")}
+              aria-pressed={caseSensitive}
+              onClick={() => {
+                setCaseSensitive((value) => !value)
+                setIndex(0)
+                searchRef.current?.focus()
+              }}
+            >
+              Aa
+            </Button>
+            <span role="status" className="px-1 text-xs tabular-nums text-muted-foreground">
+              {query &&
+                (matches.length
+                  ? uiText("{0} / {1}", [index + 1, matches.length])
+                  : uiText("无匹配"))}
+            </span>
+            <Button
+              type="button"
+              size="icon"
+              variant="ghost"
+              className="size-8"
+              disabled={matches.length < 2}
+              aria-label={uiText("上一个匹配项")}
+              title={uiText("上一个匹配项 (Shift + Enter)")}
+              onClick={() => advance(-1)}
+            >
+              <ChevronUp />
+            </Button>
+            <Button
+              type="button"
+              size="icon"
+              variant="ghost"
+              className="size-8"
+              disabled={matches.length < 2}
+              aria-label={uiText("下一个匹配项")}
+              title={uiText("下一个匹配项 (Enter)")}
+              onClick={() => advance(1)}
+            >
+              <ChevronDown />
+            </Button>
+          </div>
+          <pre
+            tabIndex={0}
+            className="min-h-0 flex-1 overflow-auto p-4 text-sm sm:p-6"
+            style={{
+              whiteSpace: wrap ? "pre-wrap" : "pre",
+              overflowWrap: wrap ? "anywhere" : "normal",
+            }}
+          >
+            {offset === undefined ? (
+              text
+            ) : (
+              <>
+                {text.slice(0, offset)}
+                <mark ref={active} className="bg-amber-300 text-black">
+                  {text.slice(offset, offset + query.length)}
+                </mark>
+                {text.slice(offset + query.length)}
+              </>
+            )}
+          </pre>
+        </>
+      )}
     </div>
   )
 }
@@ -477,87 +567,27 @@ export const MailAttachment = React.memo(function MailAttachment({
   allowed: boolean
 }) {
   const [language] = useLanguage()
-  const [text, setText] = React.useState<string | null>(null)
-  const searchRef = React.useRef<HTMLInputElement>(null)
   const [open, setOpen] = React.useState(false)
-  const [url, setUrl] = React.useState("")
-  const [error, setError] = React.useState("")
-  const [retryVersion, setRetryVersion] = React.useState(0)
+  const source = React.useMemo(
+    () => ({
+      href,
+      name: filename,
+      type: contentType,
+      size: storedLocally ? sizeBytes : undefined,
+    }),
+    [href, filename, contentType, storedLocally, sizeBytes]
+  )
+  const { previewable, tooLarge, maxBytes } = attachmentPreviewPolicy(source)
   const mime = contentType.split(";")[0].trim().toLowerCase()
-  const isPdf = isPdfAttachment(filename, mime)
-  // 后端 inlineImageContentType 白名单和 cid 内嵌图都含 avif，预览白名单要一致。
-  const imageMime = previewImageMime(filename, mime)
-  const isText = !isPdf && !imageMime && isPlainTextAttachment(filename, mime)
-  const previewable = isPdf || !!imageMime || isText
-  const maxBytes = isText ? MAX_TEXT_PREVIEW_BYTES : MAX_PREVIEW_BYTES
-  // 直连 IMAP 的 BODYSTRUCTURE 可能是 Base64 编码后的长度，按实际下载字节限制预览。
-  const storedSize = storedLocally ? sizeBytes : undefined
-  const tooLarge = storedSize !== undefined && storedSize > maxBytes
   const t = (value: string) => uiText(value, [maxBytes / (1024 * 1024)], language)
+  const canPreview = allowed && previewable && !tooLarge
 
   React.useEffect(() => {
-    if (!allowed) setOpen(false)
-  }, [allowed])
-
-  React.useEffect(() => {
-    setText(null)
-    if (!open || !allowed || !previewable || tooLarge) {
-      setUrl("")
-      setError("")
-      return
-    }
-    const controller = new AbortController()
-    let objectUrl = ""
-    setUrl("")
-    setError("")
-    void (async () => {
-      try {
-        const { blob } = await loadAttachmentBlob(href, maxBytes, storedSize, controller.signal)
-        if (isText) {
-          const content = decodeTextAttachment(await blob.arrayBuffer())
-          if (controller.signal.aborted) return
-          if (content === null) setError("文本编码不受支持，请下载后查看。")
-          else setText(content)
-          return
-        }
-        // #56：PDF 规范允许文件头出现在前 1024 字节内（可带前导字节）。
-        if (isPdf && !(await blob.slice(0, 1024).text()).includes("%PDF-")) {
-          throw new AttachmentPreviewError("文件不是有效的 PDF，请下载后检查。")
-        }
-        if (controller.signal.aborted) return
-        // Force an allow-listed MIME type; never render attachment HTML or SVG.
-        objectUrl = URL.createObjectURL(
-          new Blob([blob], { type: isPdf ? "application/pdf" : imageMime })
-        )
-        setUrl(objectUrl)
-      } catch (cause) {
-        if (!controller.signal.aborted) {
-          setError(
-            cause instanceof AttachmentPreviewError ? cause.message : "附件加载失败，请稍后重试。"
-          )
-        }
-      }
-    })()
-    return () => {
-      controller.abort()
-      if (objectUrl) URL.revokeObjectURL(objectUrl)
-    }
-  }, [
-    open,
-    allowed,
-    previewable,
-    tooLarge,
-    href,
-    isPdf,
-    imageMime,
-    isText,
-    maxBytes,
-    storedSize,
-    retryVersion,
-  ])
+    if (!canPreview) setOpen(false)
+  }, [canPreview])
 
   return (
-    <Dialog open={open && allowed} onOpenChange={setOpen}>
+    <Dialog open={open && canPreview} onOpenChange={setOpen}>
       <div
         data-blue-mail-i18n-ignore
         className="group flex flex-wrap items-center gap-3 rounded-xl bg-muted/40 p-3 text-sm transition-colors duration-200 ease-out-quart hover:bg-muted/60"
@@ -589,78 +619,135 @@ export const MailAttachment = React.memo(function MailAttachment({
           </div>
         )}
       </div>
-      <DialogContent
-        data-blue-mail-i18n-ignore
-        aria-describedby={undefined}
-        closeLabel={t("关闭")}
-        className="flex h-[85dvh] w-[95vw] max-w-5xl flex-col"
-        onKeyDown={(event) => {
-          const input = searchRef.current
-          if (
-            !input ||
-            event.defaultPrevented ||
-            event.nativeEvent.isComposing ||
-            event.nativeEvent.keyCode === 229 ||
-            !(event.ctrlKey || event.metaKey) ||
-            event.altKey ||
-            event.shiftKey ||
-            event.key.toLowerCase() !== "f"
+      {open && canPreview && <AttachmentPreviewContent source={source} />}
+    </Dialog>
+  )
+})
+
+export function AttachmentPreviewContent({ source }: { source: PreviewSource }) {
+  const [language] = useLanguage()
+  const { name: filename, type: contentType } = source
+  const { maxBytes } = attachmentPreviewPolicy(source)
+  const t = (value: string) => uiText(value, [maxBytes / (1024 * 1024)], language)
+  const searchRef = React.useRef<HTMLInputElement>(null)
+  const [preview, setPreview] = React.useState<
+    { kind: "text"; bytes: ArrayBuffer } | { kind: "image" | "pdf"; url: string }
+  >()
+  const [error, setError] = React.useState("")
+  const [retryVersion, setRetryVersion] = React.useState(0)
+  React.useEffect(() => {
+    const controller = new AbortController()
+    let objectUrl = ""
+    setPreview(undefined)
+    setError("")
+    void prepareAttachmentPreview(source, controller.signal)
+      .then((result) => {
+        if (controller.signal.aborted) return
+        if (result.kind === "text") {
+          setPreview(result)
+          return
+        }
+        objectUrl = URL.createObjectURL(result.blob)
+        setPreview({ kind: result.kind, url: objectUrl })
+      })
+      .catch((cause) => {
+        if (!controller.signal.aborted) {
+          setError(
+            cause instanceof AttachmentPreviewError ? cause.message : "附件加载失败，请稍后重试。"
           )
-            return
+        }
+      })
+    return () => {
+      controller.abort()
+      if (objectUrl) URL.revokeObjectURL(objectUrl)
+    }
+  }, [source, retryVersion])
+  return (
+    <DialogContent
+      data-blue-mail-i18n-ignore
+      aria-describedby={undefined}
+      closeLabel={t("关闭")}
+      className="flex h-[85dvh] w-[95vw] max-w-5xl flex-col"
+      onKeyDown={(event) => {
+        const input = searchRef.current
+        if (
+          !input ||
+          event.defaultPrevented ||
+          event.nativeEvent.isComposing ||
+          event.nativeEvent.keyCode === 229 ||
+          !(event.ctrlKey || event.metaKey) ||
+          event.altKey ||
+          event.shiftKey ||
+          event.key.toLowerCase() !== "f"
+        )
+          return
+        event.preventDefault()
+        event.stopPropagation()
+        input.focus()
+        input.select()
+      }}
+      onEscapeKeyDown={(event) => {
+        const input = searchRef.current
+        if (
+          event.isComposing ||
+          event.keyCode === 229 ||
+          event.repeat ||
+          (input?.value && event.target === input)
+        )
           event.preventDefault()
-          event.stopPropagation()
-          input.focus()
-          input.select()
-        }}
-        onEscapeKeyDown={(event) => {
-          const input = searchRef.current
-          if (input?.value && event.target === input) event.preventDefault()
-        }}
-      >
-        <DialogHeader className="min-w-0 pr-6">
-          <DialogTitle className="break-all">{filename}</DialogTitle>
-        </DialogHeader>
-        <div className="min-h-0 flex-1 overflow-auto rounded-lg border border-border/70 bg-muted/30">
-          {error ? (
-            <div role="alert" className="flex flex-col items-start gap-3 p-6 text-sm">
-              <p>{t(error)}</p>
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                onClick={() => setRetryVersion((version) => version + 1)}
-              >
-                {t("重试")}
-              </Button>
-            </div>
-          ) : isText && text !== null ? (
-            <TextAttachmentPreview text={text} searchRef={searchRef} />
-          ) : !url ? (
-            <p role="status" className="p-6 text-sm text-muted-foreground">
-              {t("正在加载附件…")}
-            </p>
-          ) : isPdf ? (
-            <iframe
-              title={`${t("预览")} ${filename}`}
-              src={url}
-              className="h-full w-full border-0"
-            />
-          ) : (
-            <ImageAttachmentPreview
-              key={url}
-              url={url}
-              filename={filename}
-              onError={() => setError("图片无法预览，请下载后查看。")}
-            />
-          )}
-        </div>
+      }}
+    >
+      <DialogHeader className="min-w-0 pr-6">
+        <DialogTitle className="max-h-20 overflow-auto break-all">
+          <bdi>{filename}</bdi>
+        </DialogTitle>
+      </DialogHeader>
+      <div className="min-h-0 flex-1 overflow-auto rounded-lg border border-border/70 bg-muted/30">
+        {error ? (
+          <div role="alert" className="flex flex-col items-start gap-3 p-6 text-sm">
+            <p>{t(error)}</p>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => setRetryVersion((version) => version + 1)}
+            >
+              {t("重试")}
+            </Button>
+          </div>
+        ) : preview?.kind === "text" ? (
+          <TextAttachmentPreview
+            bytes={preview.bytes}
+            contentType={contentType}
+            searchRef={searchRef}
+          />
+        ) : !preview ? (
+          <p role="status" className="p-6 text-sm text-muted-foreground">
+            {t("正在加载附件…")}
+          </p>
+        ) : preview.kind === "pdf" ? (
+          <iframe
+            title={`${t("预览")} ${filename}`}
+            src={preview.url}
+            className="h-full w-full border-0"
+          />
+        ) : (
+          <ImageAttachmentPreview
+            key={preview.url}
+            url={preview.url}
+            filename={filename}
+            onError={() => setError("图片无法预览，请下载后查看。")}
+          />
+        )}
+      </div>
+      {"href" in source && (
         <div className="flex flex-wrap items-center justify-between gap-2">
           <p className="text-xs text-muted-foreground">
             {t("无法显示或浏览器不支持预览？可下载后查看。")}
           </p>
-          <AttachmentDownloadButton href={href} filename={filename} label={t("下载附件")} />
+          <AttachmentDownloadButton href={source.href} filename={filename} label={t("下载附件")} />
         </div>
-      </DialogContent>
-    </Dialog>
+      )}
+    </DialogContent>
   )
-})
+}

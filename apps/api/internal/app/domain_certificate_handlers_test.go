@@ -2,13 +2,20 @@ package app
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"encoding/pem"
 	"errors"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"blue-mail-api/internal/acmedns"
 )
@@ -223,5 +230,44 @@ func TestDomainCertificateFileRollback(t *testing.T) {
 	}
 	if info, err := os.Stat(filepath.Join(dir, "privkey.pem")); err != nil || info.Mode().Perm() != 0600 {
 		t.Fatal("wrong private key mode", err)
+	}
+}
+
+func TestDomainCertificateAutomaticRenewalChecksConfiguredDomain(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	now := a.now().UTC()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const original = "old.example.test"
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), DNSNames: []string{original}, NotBefore: now.Add(-time.Hour), NotAfter: now.Add(90 * 24 * time.Hour)}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	chain := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	if err := a.saveDomainCertificateValues(t.Context(), map[string]string{certKeyChainPEM: string(chain)}, now); err != nil {
+		t.Fatal(err)
+	}
+	enabled := true
+	req := domainCertificateUpdate{Source: certSourceACMEDNS, Domain: original, ACMEEmail: "admin@example.test", Challenge: "http-01", AutoRenew: &enabled}
+	for _, domain := range []string{original, "new.example.test"} {
+		req.Domain = domain
+		if w := updateTestCertificate(a, req); w.Code != 200 {
+			t.Fatal(w.Code)
+		}
+		called := ""
+		err := a.issueDomainCertificate(t.Context(), true, func(_ context.Context, opts acmedns.Options) (*acmedns.Result, error) {
+			called = opts.Domain
+			return nil, errors.New("test issuer stopped")
+		})
+		if domain == original && (called != "" || err != nil) {
+			t.Fatalf("valid certificate unexpectedly renewed: %v", err)
+		}
+		if domain != original && (called != domain || err == nil) {
+			t.Fatalf("old certificate suppressed order for %s: called=%q err=%v", domain, called, err)
+		}
 	}
 }

@@ -4,6 +4,7 @@ import {
   decodeTextAttachment,
   isPlainTextAttachment,
   textPreviewMatches,
+  textPreviewEncoding,
 } from "./mail-text-preview.js"
 
 test("plain text fallback respects explicit MIME types", () => {
@@ -93,4 +94,44 @@ test("sparse searches retain a small buffer and growing indexes preserve every o
   assert.deepEqual([...textPreviewMatches(lines, "[ID]", true)], expected)
   assert.deepEqual([...textPreviewMatches(lines, "[id]")], expected)
   assert.deepEqual([...textPreviewMatches("📨\ud83d", "\ud83d", true)], [2])
+})
+
+test("attachment text respects MIME charsets and lets users reinterpret the same bytes", () => {
+  const bytes = Uint8Array.of(0xd6, 0xd0, 0xce, 0xc4, 0x2c, 0x31).buffer
+  assert.equal(decodeTextAttachment(bytes), null)
+  for (const mime of [
+    "text/csv; charset=GBK",
+    'text/plain; CHARSET = "gb2312"; name="a.txt"',
+    'text/csv; name="a; charset=UTF-8; b.csv"; charset=gb18030',
+    'text/plain; name="a; charset=UTF-8; b.txt"; charset=cp936',
+  ]) {
+    const encoding = textPreviewEncoding(bytes, mime)
+    assert.equal(encoding, "GB18030")
+    const text = decodeTextAttachment(bytes, encoding)!
+    assert.equal(text, "中文,1")
+    assert.deepEqual([...textPreviewMatches(text, "文")], [1])
+  }
+  assert.equal(decodeTextAttachment(bytes, "UTF-8"), null)
+  assert.equal(decodeTextAttachment(Uint8Array.of(0xa4, 0xa4).buffer, "Big5"), "中")
+  assert.equal(decodeTextAttachment(Uint8Array.of(0x93, 0xfa).buffer, "Shift_JIS"), "日")
+  assert.equal(
+    decodeTextAttachment(Uint8Array.of(0x43, 0x61, 0x66, 0xe9).buffer, "Windows-1252"),
+    "Café"
+  )
+  assert.equal(decodeTextAttachment(Uint8Array.of(0, 0x31).buffer, "GB18030"), null)
+})
+
+test("byte order marks override declarations and unsupported charsets keep UTF-8 behavior", () => {
+  const mime = "text/plain; charset=GBK"
+  assert.equal(textPreviewEncoding(Uint8Array.of(0xff, 0xfe).buffer, mime), "UTF-16LE")
+  assert.equal(textPreviewEncoding(Uint8Array.of(0xfe, 0xff).buffer, mime), "UTF-16BE")
+  assert.equal(textPreviewEncoding(Uint8Array.of(0xef, 0xbb, 0xbf).buffer, mime), "UTF-8")
+  for (const value of [
+    "text/plain; charset=ISO-2022-JP",
+    'text/plain; name="file; charset=gbk; x.txt"',
+    "text/plain; charset=not-real",
+    "text/plain; x-charset=GBK",
+  ]) {
+    assert.equal(textPreviewEncoding(new ArrayBuffer(0), value), "UTF-8")
+  }
 })

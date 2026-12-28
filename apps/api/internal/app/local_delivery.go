@@ -629,19 +629,62 @@ func (a *App) processLocalDelivery(ctx context.Context, id string) {
 	// 跳过、worker 5 秒后又跑一遍；终态行的 updated_at 也会早于实际操作时间。
 	finished := a.now().UTC()
 	// 保留 payload：这是收件人最后一份副本，清掉就真的没了。清理任务会按保留期删掉终态行。
-	res, err = a.db.ExecContext(ctx, "UPDATE local_delivery_jobs SET status=?,next_attempt_at=?,last_error=?,lease_token='',lease_until='',updated_at=? WHERE id=? AND lease_token=?", status, localDeliveryTimestamp(finished.Add(delay)), code, localDeliveryTimestamp(finished), id, token)
-	if err != nil {
-		a.log.Warn("failed to update local delivery job", "job_id", id, "error", err)
+	next := localDeliveryTimestamp(finished.Add(delay))
+	stamp = localDeliveryTimestamp(finished)
+	if err := a.persistLocalDeliveryFailure(ctx, id, token, status, code, next, stamp, attempt); err != nil {
+		a.log.Warn("failed to persist local delivery failure", "job_id", id, "error", err)
+		if status == "failed" && !errors.Is(err, sql.ErrNoRows) {
+			// 终态和回执未能提交时保留最后一次机会。提交结果不明或已被接管时
+			// 原租约条件不会命中，不能覆盖新状态。
+			if _, releaseErr := a.db.ExecContext(ctx, `UPDATE local_delivery_jobs SET status='queued',attempts=attempts-1,
+ next_attempt_at=?,updated_at=?,last_error=?,lease_token='',lease_until=''
+ WHERE id=? AND status='sending' AND lease_token=? AND attempts>0`, next, stamp, code, id, token); releaseErr != nil {
+				a.log.Warn("failed to release local delivery after receipt error", "job_id", id, "error", releaseErr)
+			}
+		}
 		return
-	}
-	if n, _ := res.RowsAffected(); n != 1 {
-		a.log.Warn("failed to update local delivery job", "job_id", id, "reason", "lease_mismatch")
-		return
-	}
-	if status == "failed" {
-		a.recordFailedLocalDeliveryEvent(ctx, id, code, attempt)
 	}
 	a.log.Warn("local delivery deferred", "job_id", id, "status", status, "reason", code)
+}
+
+// 与成功路径一致，SQLite 上所有失败回执和任务终态在同一事务内写入。
+// 普通退避仍只需一次 UPDATE。外部数据库的 queue_id 外键不允许纯本地任务。
+func (a *App) persistLocalDeliveryFailure(ctx context.Context, id, token, status, code, next, stamp string, attempt localDeliveryAttempt) error {
+	var db deliveryEventDB = a.db
+	var tx *sql.Tx
+	if status == "failed" && a.config().DBDriver == databaseDriverSQLite {
+		var err error
+		tx, err = a.db.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		db = tx
+	}
+	res, err := db.ExecContext(ctx, `UPDATE local_delivery_jobs SET status=?,next_attempt_at=?,last_error=?,lease_token='',lease_until='',updated_at=?
+ WHERE id=? AND status='sending' AND lease_token=?`, status, next, code, stamp, id, token)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n != 1 {
+		return sql.ErrNoRows
+	}
+	if status != "failed" {
+		return nil
+	}
+	err = a.insertFailedLocalDeliveryEvents(ctx, db, id, code, attempt)
+	if tx != nil {
+		if err != nil {
+			return err
+		}
+		return tx.Commit()
+	}
+	if err != nil {
+		a.log.Warn("failed to record local delivery events", "job_id", id, "error", err)
+	}
+	return nil
 }
 
 func (a *App) renewLocalDeliveryLease(ctx context.Context, id, token string) error {
@@ -814,6 +857,7 @@ func (a *App) completeLocalDelivery(ctx context.Context, id, token string, attem
 		a.recordLocalDeliveryEvent(ctx, id, sourceID, msg.MessageID, recipients, "delivered", "")
 	}
 	a.applyInboundControls(ctx, messageID, target, msg.From, msg.Subject)
+	a.maybeReplyVacation(ctx, messageID, msg, address, owner)
 	return nil
 }
 
@@ -946,6 +990,7 @@ type localDeliveryJobInfo struct {
 	TargetMailboxID       string `json:"targetMailboxId"`
 	Status                string `json:"status"`
 	DeliveryState         string `json:"deliveryState,omitempty"`
+	ReadyForSeconds       int64  `json:"readyForSeconds,omitempty"`
 	Attempts              int    `json:"attempts"`
 	MaxAttempts           int    `json:"maxAttempts"`
 	LastError             string `json:"lastError"`
@@ -1030,11 +1075,29 @@ func (a *App) handleLocalDeliveryJobs(w http.ResponseWriter, r *http.Request) {
 		badRequest(w, errors.New("invalid delivery status"))
 		return
 	}
-	switch state := strings.TrimSpace(params.Get("deliveryState")); state {
+	minAge, err := deliveryReadyAge(params.Get("minReadySeconds"))
+	if err != nil {
+		badRequest(w, err)
+		return
+	}
+	state := strings.TrimSpace(params.Get("deliveryState"))
+	if minAge >= 0 {
+		if state == "" {
+			state = "ready"
+		} else if state != "ready" {
+			query += " AND 0=1"
+		}
+	}
+	switch state {
 	case "":
 	case "ready":
-		query += " AND status='queued' AND (next_attempt_at='' OR next_attempt_at<=?)"
-		args = append(args, now)
+		query += " AND status='queued' AND next_attempt_at<=?"
+		if minAge > 0 {
+			query += " AND next_attempt_at<>''"
+			args = append(args, localDeliveryTimestamp(snapshot.Add(-minAge)))
+		} else {
+			args = append(args, now)
+		}
 	case "backoff":
 		query += " AND status='queued' AND next_attempt_at>?"
 		args = append(args, now)
@@ -1079,6 +1142,10 @@ func (a *App) handleLocalDeliveryJobs(w http.ResponseWriter, r *http.Request) {
 			item.NextAttemptAt = ""
 		}
 		switch item.DeliveryState {
+		case "ready":
+			if due := parseTime(item.NextAttemptAt); !due.IsZero() && due.Before(snapshot) {
+				item.ReadyForSeconds = int64(snapshot.Sub(due) / time.Second)
+			}
 		case "backoff":
 			item.NextAttemptInSeconds = queueWaitSeconds(parseTime(item.NextAttemptAt), snapshot)
 		case "in_flight":

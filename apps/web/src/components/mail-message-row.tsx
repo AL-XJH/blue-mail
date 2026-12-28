@@ -9,16 +9,20 @@ import type { MailLabel, MailMessage } from "@/lib/api-types"
 import { uiText, useLanguage as useUiLanguage } from "@/lib/language"
 import { copyToClipboard } from "@/lib/clipboard"
 import { labelDotColor, senderDisplayName, senderTitle } from "@/lib/mail-format"
+import { mailRowSelectionAction } from "@/lib/mail-selection"
+import { senderSearchQuery } from "@/lib/mail-search"
 import { cn, formatDate, formatListDate } from "@/lib/utils"
 import { extractVerificationCode } from "@/lib/verification-code"
 
 type MessageRowProps = {
   message: MailMessage
+  highlight?: RegExp
   active: boolean
   checked: boolean
   scheduled?: boolean
   onCheckedChange: (checked: boolean, extend: boolean) => void
   rangeEnabled?: boolean
+  selectionDisabled?: boolean
   onClick: () => void
   onContextMenu: (event: React.MouseEvent) => void
   onStar?: () => void
@@ -93,44 +97,104 @@ function useLongPressMenu(onLongPress?: (x: number, y: number) => void) {
 }
 
 // 行组件的派生展示值，桌面 MessageRow 与手机 CompactMessageRow 共用。
-function useRowDerived(message: MailMessage) {
+function useRowDerived(message: MailMessage, highlight?: RegExp) {
   useUiLanguage()
   const visibleLabels = (message.labels || []).slice(0, 2)
   const hiddenLabelCount = Math.max((message.labels?.length || 0) - visibleLabels.length, 0)
-  const senderName = senderDisplayName(message)
+  const name = senderDisplayName(message)
+  const address =
+    highlight && name.search(highlight) < 0 ? senderSearchQuery(message.from) : undefined
+  const senderName = address && highlight && address.search(highlight) >= 0 ? address : name
+  const subject = message.subject || uiText("(无主题)")
   const readStateLabel = message.isRead ? uiText("已读") : uiText("未读")
   const verificationCode =
     message.verificationCode || extractVerificationCode(message.subject, message.snippet)
-  return { visibleLabels, hiddenLabelCount, senderName, readStateLabel, verificationCode }
+  return {
+    visibleLabels,
+    hiddenLabelCount,
+    sender: highlightedText(senderName, highlight),
+    title: message.subject ? highlightedText(subject, highlight) : subject,
+    preview: highlightedText(message.snippet, highlight, true),
+    ariaLabel: [senderName, subject, readStateLabel].join(" "),
+    verificationCode,
+  }
+}
+
+// 只标注原文中的字面量，不根据本地匹配结果删行。服务器还可能命中正文或附件。
+function highlightedText(text: string, pattern?: RegExp, preview = false) {
+  if (!pattern || !text) return text
+  const parts: React.ReactNode[] = []
+  let end = 0
+  let count = 0
+  for (const match of text.matchAll(pattern)) {
+    const start = match.index
+    // 摘要较长时，把第一处命中移到截断线之前，避免拆开代理对。
+    if (preview && !end && start > 24) {
+      end = start - 10
+      if (/[\uDC00-\uDFFF]/.test(text[end])) end--
+      parts.push("…")
+    }
+    if (start > end) parts.push(text.slice(end, start))
+    parts.push(
+      <mark key={start} className="rounded-sm bg-amber-200/80 text-inherit dark:bg-amber-500/35">
+        {match[0]}
+      </mark>
+    )
+    end = start + match[0].length
+    // 超长主题或重复字符不能为每个命中创建节点。
+    if (++count === 12) break
+  }
+  if (!parts.length) return text
+  parts.push(text.slice(end))
+  return parts
 }
 
 // 行交互（长按菜单、键盘打开）桌面与手机共用，避免两处守卫逻辑漂移。
-function useRowInteraction({
-  ariaLabel,
-  onClick,
-  onContextMenu,
-  onLongPress,
-}: {
+function useRowInteraction(
+  {
+    checked,
+    onCheckedChange,
+    rangeEnabled,
+    selectionDisabled,
+    canOrganize,
+    onClick,
+    onContextMenu,
+    onLongPress,
+  }: MessageRowProps,
   ariaLabel: string
-  onClick: () => void
-  onContextMenu: (event: React.MouseEvent) => void
-  onLongPress?: (x: number, y: number) => void
-}) {
+) {
+  const selectable = canOrganize && rangeEnabled
   const longPress = useLongPressMenu(onLongPress)
   return {
     role: "button" as const,
     tabIndex: 0,
-    "aria-label": ariaLabel,
-    "aria-keyshortcuts": "ArrowUp ArrowDown Home End",
+    "aria-label": selectable && checked ? uiText("已选择") + " " + ariaLabel : ariaLabel,
+    "aria-keyshortcuts":
+      selectable && !selectionDisabled
+        ? "ArrowUp ArrowDown Home End / X Shift+Space"
+        : "ArrowUp ArrowDown Home End /",
     ...longPress.handlers,
-    onClick: () => {
+    onClick: (event: React.MouseEvent<HTMLDivElement>) => {
       if (longPress.consumeClick()) return
+      if (event.target instanceof Element && event.target.closest('[role="checkbox"]')) return
+      const action = selectable && mailRowSelectionAction(event)
+      if (action) {
+        event.preventDefault()
+        if (!selectionDisabled) onCheckedChange(!checked, action === "range")
+        return
+      }
       onClick()
     },
     onKeyDown: (event: React.KeyboardEvent<HTMLDivElement>) => {
       // 事件从星标/验证码按钮冒泡上来时不能抢 Enter/Space，否则按钮点了没反应。
       if (event.target !== event.currentTarget || event.defaultPrevented) return
       if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return
+      const action = selectable && mailRowSelectionAction(event)
+      if (action) {
+        event.preventDefault()
+        if (!event.repeat && !selectionDisabled) onCheckedChange(!checked, action === "range")
+        return
+      }
       if (event.key === "Enter" || event.key === " ") {
         event.preventDefault()
         if (!event.repeat) onClick()
@@ -138,12 +202,20 @@ function useRowInteraction({
       }
       // 方向键只移动焦点，不打开邮件或触发自动已读。
       if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return
-      if (!["ArrowUp", "ArrowDown", "Home", "End"].includes(event.key)) return
+      if (!["ArrowUp", "ArrowDown", "Home", "End", "/"].includes(event.key)) return
       const row = event.currentTarget
       const rows = row.parentElement?.querySelectorAll<HTMLElement>(":scope > [data-mail-row-id]")
       if (!rows?.length) return
       event.preventDefault()
       const index = Array.prototype.indexOf.call(rows, row)
+      if (event.key === "/" || (event.key === "ArrowUp" && index === 0)) {
+        const search = row
+          .closest("[data-mail-list]")
+          ?.querySelector<HTMLInputElement>("[data-mail-list-search]")
+        search?.focus({ preventScroll: true })
+        if (event.key === "/") search?.select()
+        return
+      }
       const target =
         event.key === "Home"
           ? rows[0]
@@ -160,13 +232,21 @@ function useRowInteraction({
 function MessageCheckbox({
   checked,
   rangeEnabled,
+  selectionDisabled,
   onCheckedChange,
   className,
-}: Pick<MessageRowProps, "checked" | "rangeEnabled" | "onCheckedChange"> & { className: string }) {
+}: Pick<MessageRowProps, "checked" | "rangeEnabled" | "selectionDisabled" | "onCheckedChange"> & {
+  className: string
+}) {
   return (
     <Checkbox
       aria-label={uiText("选择邮件")}
-      title={rangeEnabled ? uiText("按住 Shift 连续选择邮件") : undefined}
+      disabled={selectionDisabled}
+      title={
+        rangeEnabled
+          ? uiText("选择邮件") + " (X) · " + uiText("按住 Shift 连续选择邮件")
+          : undefined
+      }
       aria-keyshortcuts={rangeEnabled ? "Shift+Space" : undefined}
       className={className}
       checked={checked}
@@ -189,27 +269,21 @@ function MessageCheckbox({
   )
 }
 
-export function CompactMessageRow({
-  message,
-  active,
-  checked,
-  scheduled,
-  onCheckedChange,
-  rangeEnabled,
-  onClick,
-  onContextMenu,
-  onStar,
-  canOrganize,
-  onLongPress,
-}: MessageRowProps) {
-  const { visibleLabels, hiddenLabelCount, senderName, readStateLabel, verificationCode } =
-    useRowDerived(message)
-  const rowInteraction = useRowInteraction({
-    ariaLabel: `${senderName} ${message.subject} ${readStateLabel}`.trim(),
-    onClick,
-    onContextMenu,
-    onLongPress,
-  })
+export function CompactMessageRow(props: MessageRowProps) {
+  const {
+    message,
+    active,
+    checked,
+    scheduled,
+    onCheckedChange,
+    rangeEnabled,
+    selectionDisabled,
+    onStar,
+    canOrganize,
+  } = props
+  const { visibleLabels, hiddenLabelCount, sender, title, preview, ariaLabel, verificationCode } =
+    useRowDerived(message, props.highlight)
+  const rowInteraction = useRowInteraction(props, ariaLabel)
   return (
     <div
       {...rowInteraction}
@@ -232,6 +306,7 @@ export function CompactMessageRow({
             <MessageCheckbox
               checked={checked}
               rangeEnabled={rangeEnabled}
+              selectionDisabled={selectionDisabled}
               onCheckedChange={onCheckedChange}
               className="mt-1.5 shrink-0 sm:mt-0"
             />
@@ -260,7 +335,7 @@ export function CompactMessageRow({
               )}
               title={senderTitle(message)}
             >
-              {senderName}
+              {sender}
             </div>
             <div className="flex shrink-0 items-center gap-1 sm:hidden">
               <span
@@ -290,7 +365,7 @@ export function CompactMessageRow({
           </div>
           <div className="mt-1 flex min-w-0 items-center gap-2 sm:mt-0">
             <span className={cn("truncate", message.isRead ? "font-normal" : "font-semibold")}>
-              {message.subject}
+              {title}
             </span>
             {message.mailboxAddress && (
               <span
@@ -310,7 +385,7 @@ export function CompactMessageRow({
               </Badge>
             )}
             <span className="hidden min-w-0 truncate text-muted-foreground sm:block">
-              {message.snippet}
+              {preview}
             </span>
             {scheduled && (
               <Badge
@@ -339,7 +414,7 @@ export function CompactMessageRow({
             {verificationCode && (
               <VerificationCodeChip key={verificationCode} code={verificationCode} />
             )}
-            {message.snippet && <span className="min-w-0 flex-1 truncate">{message.snippet}</span>}
+            {message.snippet && <span className="min-w-0 flex-1 truncate">{preview}</span>}
           </div>
         </div>
       </div>
@@ -375,14 +450,14 @@ const VerificationCodeChip = React.memo(function VerificationCodeChip({ code }: 
   useUiLanguage()
   const [copied, setCopied] = React.useState(false)
   const timer = React.useRef<number | undefined>(undefined)
-  const mounted = React.useRef(true)
-  React.useEffect(() => {
-    mounted.current = true
-    return () => {
-      mounted.current = false
+  const attempt = React.useRef(0)
+  React.useEffect(
+    () => () => {
+      attempt.current++
       window.clearTimeout(timer.current)
-    }
-  }, [])
+    },
+    []
+  )
   return (
     <Button
       type="button"
@@ -392,39 +467,26 @@ const VerificationCodeChip = React.memo(function VerificationCodeChip({ code }: 
       className={cn(
         "verification-code-chip group/code inline-flex h-[22px] shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-md border px-2 py-0 text-[13px]",
         "duration-75 ease-out",
-        // 纯 CSS :active 伪类兜底：鼠标刚按下、React 还没重绘的那一刻就已经变绿底绿字，绝不闪灰底。
-        "active:border-success-border active:bg-success-soft active:text-success-strong dark:active:text-success",
-        "active:[&_svg]:opacity-100",
+        "active:bg-accent/70",
         copied
           ? "border-success-border bg-success-soft text-success-strong hover:bg-success-soft hover:text-success-strong dark:text-success"
           : "border-border/70 bg-muted/50 text-foreground hover:border-border hover:bg-accent hover:text-foreground"
       )}
       title={copied ? uiText("已复制") : uiText("点击复制验证码")}
-      onPointerDown={(event) => {
-        if (event.button !== 0) return
+      onClick={async (event) => {
+        // 触屏滑动可能从验证码上开始。等实际点击后再写，键盘与指针共用一次操作。
         event.stopPropagation()
-        // 按下瞬间就给出绿色反馈，不等松开鼠标；随后异步完成剪贴板写入。
-        setCopied(true)
+        const current = ++attempt.current
         window.clearTimeout(timer.current)
-        timer.current = window.setTimeout(() => {
-          if (mounted.current) setCopied(false)
-        }, 1400)
-        void copyToClipboard(code).then((ok) => {
-          if (!ok) toast({ title: uiText("复制失败"), variant: "destructive" })
-        })
-      }}
-      onClick={(event) => {
-        event.stopPropagation()
-        // 键盘（Enter / Space）触发兜底；鼠标点击已在 onPointerDown 处理。
-        if (copied) return
+        setCopied(false)
+        const ok = await copyToClipboard(code)
+        if (attempt.current !== current) return
+        if (!ok) {
+          toast({ title: uiText("复制失败"), variant: "destructive" })
+          return
+        }
         setCopied(true)
-        window.clearTimeout(timer.current)
-        timer.current = window.setTimeout(() => {
-          if (mounted.current) setCopied(false)
-        }, 1400)
-        void copyToClipboard(code).then((ok) => {
-          if (!ok) toast({ title: uiText("复制失败"), variant: "destructive" })
-        })
+        timer.current = window.setTimeout(() => setCopied(false), 1400)
       }}
     >
       <code className="block font-mono text-[13px] font-semibold leading-5 tracking-wide tabular-nums">
@@ -441,27 +503,21 @@ const VerificationCodeChip = React.memo(function VerificationCodeChip({ code }: 
   )
 })
 
-export function MessageRow({
-  message,
-  active,
-  checked,
-  scheduled,
-  onCheckedChange,
-  rangeEnabled,
-  onClick,
-  onContextMenu,
-  onStar,
-  canOrganize,
-  onLongPress,
-}: MessageRowProps) {
-  const { visibleLabels, hiddenLabelCount, senderName, readStateLabel, verificationCode } =
-    useRowDerived(message)
-  const rowInteraction = useRowInteraction({
-    ariaLabel: `${senderName} ${message.subject} ${readStateLabel}`.trim(),
-    onClick,
-    onContextMenu,
-    onLongPress,
-  })
+export function MessageRow(props: MessageRowProps) {
+  const {
+    message,
+    active,
+    checked,
+    scheduled,
+    onCheckedChange,
+    rangeEnabled,
+    selectionDisabled,
+    onStar,
+    canOrganize,
+  } = props
+  const { visibleLabels, hiddenLabelCount, sender, title, preview, ariaLabel, verificationCode } =
+    useRowDerived(message, props.highlight)
+  const rowInteraction = useRowInteraction(props, ariaLabel)
   return (
     <div
       {...rowInteraction}
@@ -483,6 +539,7 @@ export function MessageRow({
             <MessageCheckbox
               checked={checked}
               rangeEnabled={rangeEnabled}
+              selectionDisabled={selectionDisabled}
               onCheckedChange={onCheckedChange}
               className={cn(
                 "hidden h-4 w-4 transition-opacity duration-150 focus-visible:opacity-100 md:block",
@@ -514,7 +571,7 @@ export function MessageRow({
                 )}
                 title={senderTitle(message)}
               >
-                {senderName}
+                {sender}
               </span>
               {message.hasAttachments && (
                 <Paperclip className="h-3 w-3 shrink-0 text-muted-foreground" />
@@ -561,7 +618,7 @@ export function MessageRow({
           </div>
           <div className="mb-0.5 flex items-center gap-1.5 truncate text-sm leading-[18px]">
             <span className={cn("truncate", message.isRead ? "font-normal" : "font-semibold")}>
-              {message.subject}
+              {title}
             </span>
             {scheduled && (
               <Badge
@@ -577,7 +634,7 @@ export function MessageRow({
               {verificationCode && (
                 <VerificationCodeChip key={verificationCode} code={verificationCode} />
               )}
-              {message.snippet && <span className="min-w-0 truncate">{message.snippet}</span>}
+              {message.snippet && <span className="min-w-0 truncate">{preview}</span>}
             </div>
             {(visibleLabels.length > 0 || hiddenLabelCount > 0) && (
               <div className="ml-2 flex flex-shrink-0 items-center gap-1">
@@ -628,23 +685,32 @@ type RowActions = {
 export function MessageRows({
   messages,
   compact = false,
+  searchTerm,
   selectedId,
   selectedIds,
   scheduledDraftIds,
   canOrganize,
+  selectionDisabled,
   ...actions
 }: RowActions & {
   messages: MailMessage[]
   compact?: boolean
+  searchTerm?: string
   selectedId: string | null
   selectedIds: string[]
   scheduledDraftIds: ReadonlySet<string>
   canOrganize: boolean
+  selectionDisabled?: boolean
 }) {
   const handlers = React.useRef(actions)
   React.useLayoutEffect(() => {
     handlers.current = actions
   })
+  const highlight = React.useMemo(
+    () =>
+      searchTerm ? new RegExp(searchTerm.replace(/[.*+?^{}$()|[\]\\]/g, "\\$&"), "giu") : undefined,
+    [searchTerm]
+  )
   // 跨天后需要重新计算“昨天”和当天时间。
   const today = new Date().toDateString()
   return React.useMemo(() => {
@@ -653,27 +719,44 @@ export function MessageRows({
       <ListMessageRow
         key={message.id}
         today={today}
+        highlight={highlight}
         message={message}
         compact={compact}
         active={selectedId === message.id}
         checked={checked.has(message.id)}
         scheduled={scheduledDraftIds.has(message.id)}
         canOrganize={canOrganize}
+        selectionDisabled={selectionDisabled}
         handlers={handlers}
       />
     ))
-  }, [messages, selectedIds, selectedId, scheduledDraftIds, compact, canOrganize, today])
+  }, [
+    messages,
+    highlight,
+    selectedIds,
+    selectedId,
+    scheduledDraftIds,
+    compact,
+    canOrganize,
+    selectionDisabled,
+    today,
+  ])
 }
 
 const ListMessageRow = React.memo(function ListMessageRow({
   compact,
   message,
+  highlight,
   handlers,
   active,
   checked,
   scheduled,
   canOrganize,
-}: Pick<MessageRowProps, "message" | "active" | "checked" | "scheduled" | "canOrganize"> & {
+  selectionDisabled,
+}: Pick<
+  MessageRowProps,
+  "message" | "highlight" | "active" | "checked" | "scheduled" | "canOrganize" | "selectionDisabled"
+> & {
   compact: boolean
   today: string
   handlers: React.RefObject<RowActions>
@@ -682,11 +765,13 @@ const ListMessageRow = React.memo(function ListMessageRow({
   return (
     <Row
       message={message}
+      highlight={highlight}
       active={active}
       checked={checked}
       scheduled={scheduled}
       canOrganize={canOrganize}
       rangeEnabled
+      selectionDisabled={selectionDisabled}
       onCheckedChange={(value, extend) =>
         handlers.current.onToggleSelected(message.id, value, extend)
       }

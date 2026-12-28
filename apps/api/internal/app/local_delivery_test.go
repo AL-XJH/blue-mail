@@ -298,3 +298,43 @@ func TestLocalCatchAllReplaySeparatesSenders(t *testing.T) {
 		}
 	}
 }
+
+func TestLocalDeliveryTerminalReceiptsRollbackTogether(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	now := a.now().UTC()
+	a.setNow(func() time.Time { return now })
+	seedLocalTerminalFailure(t, a, 4)
+	recipients := localDeliveryBatch(deliveryEventBatchSize + 1)
+	if _, err := a.db.Exec(`UPDATE local_delivery_jobs SET target_mailbox_id='catchall',payload=json_set(payload,'$.CatchAll',json(?)) WHERE id='fail-job'`, jsonEncode(recipients)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.db.Exec(`CREATE TRIGGER block_last_receipt BEFORE INSERT ON delivery_events WHEN (SELECT COUNT(*) FROM delivery_events WHERE sent_message_id='fail-source')>=80 BEGIN SELECT RAISE(ABORT,'unavailable'); END`); err != nil {
+		t.Fatal(err)
+	}
+	check := func(status string, attempts, receipts int) {
+		t.Helper()
+		var state, token, payload string
+		var n, count int
+		err := a.db.QueryRow(`SELECT status,lease_token,payload,attempts,(SELECT COUNT(*) FROM delivery_events WHERE sent_message_id='fail-source' AND provider='local' AND status='failed' AND reason='local_delivery_failed') FROM local_delivery_jobs WHERE id='fail-job'`).Scan(&state, &token, &payload, &n, &count)
+		if err != nil || state != status || n != attempts || count != receipts || token != "" || payload == "" {
+			t.Fatalf("state=%s attempts=%d receipts=%d token=%q payload=%d err=%v", state, n, count, token, len(payload), err)
+		}
+	}
+	a.processLocalDelivery(t.Context(), "fail-job")
+	check("queued", localDeliveryMaxAttempts-1, 0)
+	if _, err := a.db.Exec("DROP TRIGGER block_last_receipt"); err != nil {
+		t.Fatal(err)
+	}
+	a.processLocalDelivery(t.Context(), "fail-job")
+	check("queued", localDeliveryMaxAttempts-1, 0)
+	var retry string
+	if err := a.db.QueryRow("SELECT next_attempt_at FROM local_delivery_jobs WHERE id='fail-job'").Scan(&retry); err != nil {
+		t.Fatal(err)
+	}
+	now = parseTime(retry)
+	a.processLocalDelivery(t.Context(), "fail-job")
+	check("failed", localDeliveryMaxAttempts, len(recipients))
+	a.processLocalDelivery(t.Context(), "fail-job")
+	check("failed", localDeliveryMaxAttempts, len(recipients))
+}

@@ -1,3 +1,4 @@
+import { apiTokenScopesEqual } from "./api-token-snapshot"
 import type { SenderRuleInput } from "./sender-rule-change"
 import { ApiError, TimeoutError, errorMessage } from "./ui-errors"
 import { authSessionGeneration, expireAuthSession, handleUnauthorized } from "./auth-session"
@@ -253,17 +254,53 @@ async function endMailboxShare(id: string, leave: boolean) {
   return result
 }
 
+// 与 Go 的 strings.TrimSpace 对齐。
+const trimServerText = (value: string) => value.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "")
+
+async function writeSignature(
+  payload: Partial<SignaturePayload>,
+  id?: string,
+  makeDefault = false
+) {
+  if (id !== undefined && !id.trim()) throw new ApiError(0, "签名 ID 无效")
+  const path =
+    "/api/me/signatures" +
+    (id ? "/" + encodeURIComponent(id) : "") +
+    (makeDefault ? "/default" : "")
+  const item = requireSavedItem(
+    await request<MailSignature>(path, {
+      method: "POST",
+      body: makeDefault ? undefined : JSON.stringify(payload),
+    }),
+    id
+  )
+  // 只核对提交过的字段，局部更新不能要求未编辑的内容仍与旧快照一致。
+  for (const field of ["mailboxId", "name", "content"] as const) {
+    const value = payload[field]
+    if (
+      typeof item[field] !== "string" ||
+      (field !== "mailboxId" && !item[field].trim()) ||
+      (value !== undefined && item[field] !== trimServerText(value))
+    )
+      throw new ApiError(0, "响应内容格式错误")
+  }
+  if (
+    typeof item.isDefault !== "boolean" ||
+    (payload.isDefault !== undefined && item.isDefault !== payload.isDefault)
+  )
+    throw new ApiError(0, "响应内容格式错误")
+  return item
+}
+
 type SenderList = "blocked-senders" | "allowed-senders"
 
 async function saveSender<T extends BlockedSender | AllowedSender>(
   list: SenderList,
   payload: SenderRuleInput
 ) {
-  // 与 Go 的 strings.TrimSpace 对齐。写入后的回读可能已被另一个请求覆盖。
-  const trim = (value: string) => value.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "")
-  const mailboxId = trim(payload.mailboxId)
-  const email = trim(payload.email).toLowerCase()
-  const reason = trim(payload.reason)
+  const mailboxId = trimServerText(payload.mailboxId)
+  const email = trimServerText(payload.email).toLowerCase()
+  const reason = trimServerText(payload.reason)
   const item = requireSavedItem(
     await request<T>(`/api/me/${list}`, {
       method: "POST",
@@ -290,14 +327,25 @@ async function deleteSender(list: SenderList, id: string) {
 
 // 查询缓存会持久化到 sessionStorage。仅复制元数据，防止额外返回的明文凭据进入快照。
 function tokenMetadata(item: APIToken, expectedId?: string): APIToken {
-  const { id, name, disabled, scopes, createdAt, updatedAt, lastUsedAt, expiresAt } =
-    requireSavedItem(item, expectedId)
+  const {
+    id,
+    name,
+    disabled,
+    revoked = false,
+    scopes,
+    createdAt,
+    updatedAt,
+    lastUsedAt,
+    expiresAt,
+  } = requireSavedItem(item, expectedId)
   const validTime = (value: unknown) =>
     typeof value === "string" && Number.isFinite(Date.parse(value))
   if (
     typeof name !== "string" ||
     !name.trim() ||
     typeof disabled !== "boolean" ||
+    typeof revoked !== "boolean" ||
+    (revoked && !disabled) ||
     (scopes !== null &&
       (!Array.isArray(scopes) ||
         scopes.some((scope) => typeof scope !== "string" || !scope.trim()))) ||
@@ -307,8 +355,38 @@ function tokenMetadata(item: APIToken, expectedId?: string): APIToken {
     (expiresAt !== undefined && !validTime(expiresAt))
   )
     throw new ApiError(0, "响应内容格式错误")
-  // 旧记录的空 scopes 可能序列化为 null，沿用 storedTokenScopes 的兼容语义。
-  return { id, name, disabled, scopes: scopes ?? [], createdAt, updatedAt, lastUsedAt, expiresAt }
+  // 旧记录的空 scopes 可能序列化为 null。
+  return {
+    id,
+    name,
+    disabled,
+    revoked,
+    scopes: scopes ?? [],
+    createdAt,
+    updatedAt,
+    lastUsedAt,
+    expiresAt,
+  }
+}
+
+// 写入后服务端重新读取 Token。并发改动可能先于回读生效，不能把冲突当成成功。
+function confirmTokenWrite(
+  raw: APIToken,
+  expected: Partial<Pick<APIToken, "name" | "scopes" | "disabled" | "expiresAt">>,
+  id?: string
+) {
+  const item = tokenMetadata(raw, id)
+  if (
+    item.revoked ||
+    (expected.name !== undefined && item.name !== expected.name.trim()) ||
+    (expected.disabled !== undefined && item.disabled !== expected.disabled) ||
+    (expected.scopes !== undefined && !apiTokenScopesEqual(expected.scopes, item.scopes)) ||
+    (expected.expiresAt !== undefined &&
+      Date.parse(expected.expiresAt) !== Date.parse(item.expiresAt ?? "")) ||
+    (id === undefined && (!item.expiresAt || item.disabled))
+  )
+    throw new ApiError(0, "响应内容格式错误")
+  return item
 }
 
 // 设置会写入查询快照，只保留公开状态，不能把额外返回的机器人令牌带进缓存。
@@ -508,7 +586,7 @@ export const api = {
     })
     if (typeof result?.token !== "string" || !result.token.trim())
       throw new ApiError(0, "响应内容格式错误")
-    return { token: result.token, item: tokenMetadata(result.item) }
+    return { token: result.token, item: confirmTokenWrite(result.item, payload) }
   },
   updateApiToken: async (
     id: string,
@@ -525,7 +603,7 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     })
-    return tokenMetadata(item, id)
+    return confirmTokenWrite(item, payload, id)
   },
   deleteApiToken: async (id: string) => {
     const result = await request<{ ok: boolean }>(`/api/me/api-tokens/${id}`, {
@@ -583,17 +661,16 @@ export const api = {
   deleteContact: (id: string) =>
     request<{ ok: boolean }>(`/api/me/contacts/${id}`, { method: "DELETE" }),
   signatures: () => request<ListResponse<MailSignature>>("/api/me/signatures"),
-  createSignature: (payload: SignaturePayload) =>
-    request<MailSignature>("/api/me/signatures", { method: "POST", body: JSON.stringify(payload) }),
-  updateSignature: (id: string, payload: Partial<SignaturePayload>) =>
-    request<MailSignature>(`/api/me/signatures/${id}`, {
-      method: "POST",
-      body: JSON.stringify(payload),
-    }),
-  setDefaultSignature: (id: string) =>
-    request<MailSignature>(`/api/me/signatures/${id}/default`, { method: "POST" }),
-  deleteSignature: (id: string) =>
-    request<{ ok: boolean }>(`/api/me/signatures/${id}`, { method: "DELETE" }),
+  createSignature: (payload: SignaturePayload) => writeSignature(payload),
+  updateSignature: (id: string, payload: Partial<SignaturePayload>) => writeSignature(payload, id),
+  setDefaultSignature: (id: string) => writeSignature({ isDefault: true }, id, true),
+  deleteSignature: async (id: string) => {
+    const result = await request<{ ok: boolean }>(`/api/me/signatures/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    })
+    if (result?.ok !== true) throw new ApiError(0, "响应内容格式错误")
+    return result
+  },
   defaultSignature: (mailboxId?: string) =>
     request<{ signature: MailSignature | null }>(
       `/api/me/signatures/default${mailboxId ? `?mailboxId=${encodeURIComponent(mailboxId)}` : ""}`
@@ -943,19 +1020,37 @@ export const api = {
     )
   },
   adminDeliveryQueue: (
-    params: { queueType?: string; status?: string; page?: number; limit?: number } = {},
+    params: {
+      queueType?: string
+      status?: string
+      queueId?: string
+      retryState?: AdminDeliveryQueueItem["retryState"]
+      deliveryState?: AdminDeliveryQueueItem["deliveryState"]
+      hasSmtpRejections?: boolean
+      page?: number
+      limit?: number
+    } = {},
     signal?: AbortSignal
   ) => {
     const query = new URLSearchParams()
     if (params.queueType && params.queueType !== "all") query.set("queueType", params.queueType)
     if (params.status && params.status !== "all") query.set("status", params.status)
+    if (params.queueId?.trim()) query.set("queueId", params.queueId.trim())
+    if (params.retryState) query.set("retryState", params.retryState)
+    if (params.deliveryState) query.set("deliveryState", params.deliveryState)
+    if (params.hasSmtpRejections !== undefined)
+      query.set("hasSmtpRejections", String(params.hasSmtpRejections))
     if (params.page) query.set("page", String(params.page))
     if (params.limit) query.set("limit", String(params.limit))
     const suffix = query.toString()
-    return request<ListResponse<AdminDeliveryQueueItem> & { page: number; limit: number }>(
-      `/api/admin/delivery-queue${suffix ? `?${suffix}` : ""}`,
-      { signal }
-    )
+    return request<
+      ListResponse<AdminDeliveryQueueItem> & {
+        page: number
+        limit: number
+        truncated?: boolean
+        hasMore?: boolean
+      }
+    >(`/api/admin/delivery-queue${suffix ? `?${suffix}` : ""}`, { signal })
   },
   retryAdminDeliveryQueue: (queueType: AdminDeliveryQueueItem["queueType"], id: string) =>
     request<{ ok: boolean }>(

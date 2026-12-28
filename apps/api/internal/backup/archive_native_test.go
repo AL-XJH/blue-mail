@@ -106,6 +106,16 @@ func TestNativeVersionedEncryptedArchivePreservesPayloadAndDriver(t *testing.T) 
 			if _, err := WriteOnline(t.Context(), root, &bytes.Buffer{}, identity.Recipient().String(), DefaultLimits()); err == nil {
 				t.Fatal("native archive mislabeled as SQLite")
 			}
+			output := &markerMutationWriter{mutate: func() {
+				replacement := bytes.Repeat([]byte("x"), len(originalPayload))
+				if err := os.WriteFile(filepath.Join(root, filepath.FromSlash(nativedb.Filename)), replacement, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}}
+			if _, err := WriteNative(t.Context(), root, output, identity.Recipient().String(), driver, DefaultLimits()); err == nil || output.mutate != nil {
+				t.Fatalf("expected changed native database rejection after preflight, got %v", err)
+			}
+
 		})
 	}
 }

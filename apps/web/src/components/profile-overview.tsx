@@ -176,11 +176,16 @@ export default function ProfileOverview({
       enabled: !user.twoFactorEnabled,
     })
   }
-  const { data: pendingSetup, reset: discardSetup } = setupTwoFactor
-  React.useEffect(() => {
-    if (pendingSetup && (user.twoFactorEnabled || !twoFactorAvailable)) discardSetup()
-  }, [discardSetup, pendingSetup, twoFactorAvailable, user.twoFactorEnabled])
+  // 二维码可能长时间显示。只在当前组件保留绑定信息，立即解除对含密码的 mutation 的订阅。
+  const [pendingSetup, setPendingSetup] =
+    React.useState<Awaited<ReturnType<typeof api.setupTwoFactor>>>()
   const [setupPassword, setSetupPassword] = React.useState("")
+  React.useEffect(() => {
+    if (user.twoFactorEnabled || !twoFactorAvailable) {
+      setPendingSetup(undefined)
+      setSetupPassword("")
+    }
+  }, [pendingSetup, twoFactorAvailable, user.twoFactorEnabled])
 
   return (
     <div className="space-y-6">
@@ -402,14 +407,18 @@ export default function ProfileOverview({
             </p>
           )}
 
-          {!user.twoFactorEnabled && twoFactorAvailable && !setupTwoFactor.data && (
+          {!user.twoFactorEnabled && twoFactorAvailable && !pendingSetup && (
             <form
               className="flex flex-col gap-2 sm:flex-row"
               onSubmit={(event) => {
                 event.preventDefault()
                 if (twoFactorLocked() || !setupPassword) return
                 setupTwoFactor.mutate(setupPassword, {
-                  onSuccess: () => toast({ title: uiText("双因素密钥已生成") }),
+                  onSuccess: (setup) => {
+                    setPendingSetup(setup)
+                    toast({ title: uiText("双因素密钥已生成") })
+                  },
+                  onSettled: setupTwoFactor.reset,
                   onError: (error) =>
                     toast({
                       title: uiText("生成失败"),
@@ -436,7 +445,7 @@ export default function ProfileOverview({
             </form>
           )}
 
-          {!user.twoFactorEnabled && twoFactorAvailable && setupTwoFactor.data && (
+          {!user.twoFactorEnabled && twoFactorAvailable && pendingSetup && (
             <form className="space-y-4" onSubmit={submitTwoFactor}>
               <div className="grid gap-4 lg:grid-cols-[220px_minmax(0,1fr)]">
                 <div className="flex justify-center rounded-lg border bg-white p-4">
@@ -447,17 +456,17 @@ export default function ProfileOverview({
                       </div>
                     }
                   >
-                    <TwoFactorQRCode value={setupTwoFactor.data.otpauthUrl} />
+                    <TwoFactorQRCode value={pendingSetup.otpauthUrl} />
                   </React.Suspense>
                 </div>
                 <div className="space-y-4">
                   <Field label={uiText("密钥")}>
                     <div className="flex gap-2">
-                      <Input value={setupTwoFactor.data.secret} readOnly />
+                      <Input value={pendingSetup.secret} readOnly />
                       <Button
                         type="button"
                         variant="outline"
-                        onClick={() => onCopy(setupTwoFactor.data!.secret)}
+                        onClick={() => onCopy(pendingSetup.secret)}
                       >
                         <Copy className="h-4 w-4" />
                         {uiText("复制")}
@@ -466,11 +475,11 @@ export default function ProfileOverview({
                   </Field>
                   <Field label={uiText("绑定地址")}>
                     <div className="flex gap-2">
-                      <Input value={setupTwoFactor.data.otpauthUrl} readOnly />
+                      <Input value={pendingSetup.otpauthUrl} readOnly />
                       <Button
                         type="button"
                         variant="outline"
-                        onClick={() => onCopy(setupTwoFactor.data!.otpauthUrl)}
+                        onClick={() => onCopy(pendingSetup.otpauthUrl)}
                       >
                         <Copy className="h-4 w-4" />
                         {uiText("复制")}
@@ -495,7 +504,7 @@ export default function ProfileOverview({
                   type="button"
                   variant="outline"
                   disabled={twoFactorBusy}
-                  onClick={() => setupTwoFactor.reset()}
+                  onClick={() => setPendingSetup(undefined)}
                 >
                   {uiText("取消")}
                 </Button>

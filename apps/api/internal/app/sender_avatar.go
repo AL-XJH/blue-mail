@@ -503,6 +503,7 @@ func sanitizeSenderLogoSVG(data []byte) ([]byte, error) {
 	var out bytes.Buffer
 	encoder := xml.NewEncoder(&out)
 	skipDepth := 0
+	definitionDepth := 0
 	seenRoot := false
 	var palette senderLogoPalette
 	// fill 可能来自中间的 g 元素。离开分组后，兄弟路径仍可使用默认黑色。
@@ -523,18 +524,27 @@ func sanitizeSenderLogoSVG(data []byte) ([]byte, error) {
 				skipDepth++
 				continue
 			}
+			root := len(inheritedFill) == 0
+			if root {
+				if seenRoot || t.Name.Local != "svg" || (t.Name.Space != "" && t.Name.Space != "http://www.w3.org/2000/svg") {
+					return nil, errors.New("invalid svg root")
+				}
+				seenRoot = true
+			}
 			tag := strings.ToLower(t.Name.Local)
 			if !allowedSVGElements[tag] {
 				skipDepth = 1
 				continue
 			}
-			drawable := drawableSVGElements[tag]
-			if drawable {
-				hasDrawable = true
+			// 定义区中的形状保留给 use、裁剪和遮罩，但不能单独证明有可见图案。
+			if definitionDepth == 0 {
+				switch tag {
+				case "defs", "symbol", "clippath", "mask", "marker", "pattern", "filter", "title", "desc":
+					definitionDepth = len(inheritedFill) + 1
+				}
 			}
+			drawable := drawableSVGElements[tag] && tag != "use"
 			clean := xml.StartElement{Name: t.Name}
-			root := !seenRoot && clean.Name.Local == "svg"
-			seenRoot = true
 			hasFill := len(inheritedFill) > 0 && inheritedFill[len(inheritedFill)-1]
 			for _, attr := range t.Attr {
 				// Go 的 xml.Encoder 会按 Name.Space 自动补命名空间声明；原文件里的
@@ -547,7 +557,13 @@ func sanitizeSenderLogoSVG(data []byte) ([]byte, error) {
 					continue
 				}
 				clean.Attr = append(clean.Attr, attr)
+				if tag == "use" && attr.Name.Local == "href" && len(strings.TrimSpace(attr.Value)) > 1 {
+					drawable = true
+				}
 				hasFill = palette.observe(attr) || hasFill
+			}
+			if drawable && definitionDepth == 0 {
+				hasDrawable = true
 			}
 			inheritedFill = append(inheritedFill, hasFill)
 			if drawable && !hasFill {
@@ -568,6 +584,9 @@ func sanitizeSenderLogoSVG(data []byte) ([]byte, error) {
 			if skipDepth > 0 {
 				skipDepth--
 				continue
+			}
+			if len(inheritedFill) == definitionDepth {
+				definitionDepth = 0
 			}
 			inheritedFill = inheritedFill[:len(inheritedFill)-1]
 			if err := encoder.EncodeToken(t); err != nil {

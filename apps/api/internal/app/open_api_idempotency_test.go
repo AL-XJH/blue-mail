@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"errors"
+	"net/http/httptest"
 	"testing"
 	"time"
 )
@@ -35,5 +36,40 @@ func TestOpenAPISendKeyFullRetentionWindow(t *testing.T) {
 			reserve(expires, "other", nil)
 			reserve(expires.Add(time.Nanosecond), "other", errIdempotencyKeyInProgress)
 		})
+	}
+}
+
+func TestOpenAPIFailedSendReleasesKeyAfterDisconnect(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	user, mb := defaultAdminUserAndMailbox(t, a)
+	a.updateConfig(func(cfg *Config) { cfg.SMTPHost = "127.0.0.1" })
+	const key = "client-disconnected"
+	r := adminMutationRequest(user, "/api/open/v1/send", jsonEncode(map[string]any{"mailboxId": mb.ID, "to": []string{"recipient@example.org"}, "subject": "send test"}))
+	r.Header.Set("Idempotency-Key", key)
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	now := a.now()
+	reserved := false
+	a.setNow(func() time.Time {
+		if !reserved {
+			var count int
+			if err := a.db.QueryRow("SELECT COUNT(*) FROM send_idempotency_keys WHERE user_id=? AND idempotency_key=?", user.ID, key).Scan(&count); err != nil {
+				t.Fatal(err)
+			}
+			if count == 1 {
+				reserved = true
+				cancel()
+			}
+		}
+		return now
+	})
+	w := httptest.NewRecorder()
+	a.handleOpenAPISendMail(w, r.WithContext(ctx))
+	if !reserved || w.Code < 400 {
+		t.Fatalf("reserved=%v status=%d", reserved, w.Code)
+	}
+	if _, replayed, err := a.reserveOpenAPISendIdempotency(t.Context(), user.ID, key, "new request"); err != nil || replayed {
+		t.Fatalf("failed request still owns key: %v", err)
 	}
 }

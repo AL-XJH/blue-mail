@@ -1,3 +1,4 @@
+import { useRetryAfter } from "@/hooks/use-retry-after"
 import { errorMessage } from "@/lib/ui-errors"
 import { getInitialLanguage, uiText } from "@/lib/language"
 
@@ -48,6 +49,7 @@ export function TelegramSettingsCard({
   const [twoFactorCode, setTwoFactorCode] = React.useState("")
   const [confirmOpen, setConfirmOpen] = React.useState(false)
   const saving = React.useRef(false)
+  const { remaining, waitForRetry, waitUntil } = useRetryAfter()
   const chatIdEditedRef = React.useRef(false)
   const enabledEditedRef = React.useRef(false)
   const fieldId = React.useId()
@@ -109,6 +111,22 @@ export function TelegramSettingsCard({
   }
 
   const unavailable = item?.available === false
+  const testDisabled = unavailable || pending || !item?.configured || targetChanged || remaining > 0
+  async function sendTest() {
+    if (testDisabled || saving.current) return
+    saving.current = true
+    // 服务端在发送前开始计时。成功后只等待剩余时间，限流时以响应头为准。
+    const deadline = Date.now() + 10_000
+    try {
+      await onTest()
+      waitUntil(deadline)
+    } catch (error) {
+      waitForRetry(error)
+    } finally {
+      saving.current = false
+    }
+  }
+
   return (
     <Card>
       <CardHeader className="gap-2">
@@ -220,16 +238,13 @@ export function TelegramSettingsCard({
             >
               {pending && !failed ? uiText("处理中...") : uiText("保存")}
             </Button>
-            <Button
-              type="button"
-              variant="outline"
-              disabled={unavailable || pending || !item?.configured || targetChanged}
-              onClick={() => {
-                onTest().catch(() => {})
-              }}
-            >
+            <Button type="button" variant="outline" disabled={testDisabled} onClick={sendTest}>
               <RefreshCcw className="h-4 w-4" />
-              {uiText(targetChanged && item?.configured ? "请先保存通知目标" : "发送测试")}
+              {targetChanged && item?.configured
+                ? uiText("请先保存通知目标")
+                : remaining > 0
+                  ? uiText("{0} 秒后可测试", [remaining])
+                  : uiText("发送测试")}
             </Button>
             {item?.configured && (
               <Button

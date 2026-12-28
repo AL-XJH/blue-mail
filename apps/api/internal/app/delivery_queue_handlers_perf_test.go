@@ -122,7 +122,8 @@ func TestAdminDeliveryQueueRetryAtomicChecks(t *testing.T) {
 		a.handleAdminDeliveryQueueRetry(rec, req)
 		wantCode, wantCalls, wantStatus := 409, int64(2), "failed"
 		if tc.reason == "" {
-			wantCode, wantCalls, wantStatus = 200, 1, "queued"
+			// UPDATE RETURNING reads only the envelope, followed by one audit INSERT.
+			wantCode, wantCalls, wantStatus = 200, 2, "queued"
 		}
 		if rec.Code != wantCode || calls.Load() != wantCalls || !strings.Contains(rec.Body.String(), tc.reason) {
 			t.Fatalf("case=%+v code=%d SQL=%d body=%s", tc, rec.Code, calls.Load(), rec.Body.String())
@@ -644,5 +645,75 @@ func TestAdminDeliveryQueueSMTPRejections(t *testing.T) {
 	plan := adminDeliveryQueuePlan(t, a, a.deliveryQueueSelect("send")+" WHERE id=?", id)
 	if !strings.Contains(plan, "idx_delivery_events_smtp_rejected") || strings.Contains(plan, "SCAN delivery_events") {
 		t.Errorf("rejection count plan=%s", plan)
+	}
+}
+
+func TestAdminDeliveryQueueWebhookEventFilter(t *testing.T) {
+	a := newTelegramTestApp(t)
+	stopTestWorkers(a)
+	ts, admin := loginTelegramTestAdmin(t, a)
+	defer ts.Close()
+	now := a.now().UTC()
+	a.setNow(func() time.Time { return now })
+	stamp := queueTimestamp(now)
+	insertQueueRowForTest(t, a, "z", "queued", "YQ==", "", now)
+	for _, tc := range []struct {
+		id, event string
+		attempts  int
+	}{
+		{"z", "delivery.rejected", 1}, {"b", "delivery.rejected", 10}, {"e", "delivery.delivered", 0}, {"a", "send.retry", 0}, {"r", "send.canceled", 0}, {"legacy", "private-address@example.test", 0},
+	} {
+		if _, err := a.db.Exec(`INSERT INTO status_webhook_outbox(id,event_key,event_type,mailbox_id,payload_json,attempt_count,next_attempt_at,created_at,updated_at)
+ VALUES(?,?,?,'','{"data":"private-content"}',?,?,?,?)`, tc.id, "private-key-"+tc.id, tc.event, tc.attempts, stamp, stamp, stamp); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range 2 {
+		if err := a.migrateQueueLeases(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		query, ids string
+		total      int
+	}{
+		{"webhookEvent=delivery.rejected&limit=1&page=2", "b", 2},
+		{"queueType=webhook&webhookEvent=delivery.rejected&retryState=terminal", "b", 1},
+		{"webhookEvent=delivery.rejected&queueId=z&minReadySeconds=0", "z", 1},
+		{"webhookEvent=send.retry", "a", 1},
+		{"webhookEvent=send.canceled", "r", 1},
+		{"webhookEvent=delivery.delivered&status=failed", "", 0},
+		{"queueId=legacy", "legacy", 1},
+		{"limit=2&page=2", "r,legacy", 7},
+	} {
+		var raw json.RawMessage
+		code := admin.do("GET", "/api/admin/delivery-queue?"+tc.query, nil, &raw)
+		var page struct {
+			TotalCount int
+			Items      []struct{ ID, QueueType, WebhookEvent string }
+		}
+		if err := json.Unmarshal(raw, &page); err != nil || code != 200 || strings.Contains(string(raw), "private-") {
+			t.Fatalf("%s code=%d err=%v body=%s", tc.query, code, err, raw)
+		}
+		var ids []string
+		for _, item := range page.Items {
+			ids = append(ids, item.ID)
+			want := map[string]string{"z": "delivery.rejected", "b": "delivery.rejected", "a": "send.retry", "r": "send.canceled"}[item.ID]
+			if item.QueueType != "webhook" || item.WebhookEvent != want {
+				t.Errorf("%s item=%+v want event %q", tc.query, item, want)
+			}
+		}
+		if strings.Join(ids, ",") != tc.ids || page.TotalCount != tc.total {
+			t.Errorf("%s ids=%v total=%d", tc.query, ids, page.TotalCount)
+		}
+	}
+	for _, q := range []string{"webhookEvent=send.unknown", "webhookEvent=bogus", "webhookEvent=delivery.fake", "webhookEvent=send.retry&queueType=send", "webhookEvent=send.retry&source=webmail"} {
+		if code := admin.do("GET", "/api/admin/delivery-queue?"+q, nil, nil); code != 400 {
+			t.Errorf("%s code=%d", q, code)
+		}
+	}
+	plan := adminDeliveryQueuePlan(t, a, a.deliveryQueueSelect("webhook")+" WHERE event_type=? ORDER BY updated_at DESC,id DESC LIMIT ?", stamp, "delivery.rejected", 10)
+	if !strings.Contains(plan, "idx_webhook_event_updated") || strings.Contains(plan, "TEMP B-TREE") {
+		t.Errorf("event query plan: %s", plan)
 	}
 }

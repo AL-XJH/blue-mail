@@ -25,3 +25,38 @@ export function imagePreviewLayout(
     zoomOut: scale <= fit ? undefined : smaller <= fit ? null : smaller,
   }
 }
+
+// 以旋转后的实际图片矩形定位。适配模式下，长截图两侧的大段留白不参与计算。
+export function imageDoubleClick(
+  layout: NonNullable<ReturnType<typeof imagePreviewLayout>>,
+  bounds: Size & { left: number; top: number },
+  clientX: number,
+  clientY: number
+) {
+  if (!bounds.width || !bounds.height) return
+  const x = (clientX - bounds.left) / bounds.width
+  const y = (clientY - bounds.top) / bounds.height
+  if (x < 0 || x > 1 || y < 0 || y > 1) return
+  // 大图切回原始大小，小图适配时已经是原始大小，先放大到两倍。
+  return { x, y, zoom: layout.zoomOut !== undefined ? null : layout.scale < 1 ? 1 : 2 }
+}
+
+export function imagePreviewShortcut(
+  event: Pick<KeyboardEvent, "key" | "ctrlKey" | "metaKey" | "altKey" | "isComposing" | "keyCode">
+) {
+  if (event.ctrlKey || event.metaKey || event.altKey || event.isComposing || event.keyCode === 229)
+    return
+  switch (event.key.toLowerCase()) {
+    case "=":
+    case "+":
+      return "zoomIn"
+    case "-":
+      return "zoomOut"
+    case "0":
+      return "fit"
+    case "1":
+      return "actual"
+    case "r":
+      return "rotate"
+  }
+}

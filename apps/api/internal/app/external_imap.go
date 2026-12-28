@@ -1321,6 +1321,10 @@ func (a *App) handleExternalIMAPMessages(w http.ResponseWriter, r *http.Request)
 			[]any{account.MailboxID, localFolderID, account.ID}, true, account.ID)
 		return
 	}
+	if _, err := externalIMAPPageCursor(cursor); err != nil {
+		badRequest(w, err)
+		return
+	}
 	client, err := a.externalIMAP.openExternalIMAPClient(r.Context(), account)
 	if err != nil {
 		respondError(w, http.StatusBadRequest, externalIMAPGenericConnectError)
@@ -1526,13 +1530,12 @@ func (a *App) handleExternalIMAPAttachment(w http.ResponseWriter, r *http.Reques
 				return
 			}
 			writeInlineImageHeaders(w, mediaType, att.Filename)
-			w.Header().Set("Content-Length", strconv.Itoa(len(data)))
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write(data)
-			return
+		} else {
+			writeAttachmentHeaders(w, att.ContentType, att.Filename, int64(len(data)))
 		}
-		writeAttachmentHeaders(w, att.ContentType, att.Filename, int64(len(data)))
-		_, _ = w.Write(data)
+		// Range 针对解码后的字节。声明类型与完整文件魔数必须先验证，
+		// 不能用客户端选择的片段决定是否允许内联。
+		http.ServeContent(w, r, att.Filename, time.Time{}, bytes.NewReader(data))
 		return
 	}
 	raw, remote, err := client.FetchRaw(r.Context(), folder, uid)
@@ -1544,22 +1547,45 @@ func (a *App) handleExternalIMAPAttachment(w http.ResponseWriter, r *http.Reques
 		respondError(w, http.StatusBadRequest, "failed to load remote message")
 		return
 	}
-	writeAttachmentHeaders(w, "message/rfc822", safeExternalEMLFilename(remote.Subject), int64(len(raw)))
-	_, _ = w.Write(raw)
+	filename := safeExternalEMLFilename(remote.Subject)
+	writeAttachmentHeaders(w, "message/rfc822", filename, int64(len(raw)))
+	http.ServeContent(w, r, filename, time.Time{}, bytes.NewReader(raw))
 }
 
-func (a *App) externalIMAPFlagMapping(ctx context.Context, account externalIMAPAccountRecord, messageID string) (string, uint32, uint32, error) {
-	var folder string
-	var uid, validity uint32
-	// 只取当前 UID 空间里的映射：UIDVALIDITY 变更后残留的旧行 UID 可能
-	// 已经在远端指向另一封信，SetRead 会写错人。
-	err := a.db.QueryRowContext(ctx, `SELECT em.remote_folder,em.uid,em.uid_validity FROM external_imap_messages em
-			JOIN messages m ON m.id=em.local_message_id
+// 等待 Maildir 锁时账号可能已解绑、映射可能已换代。读取和写回都要求
+// 邮件仍属于该账号的当前 UID 空间，文件名、标记和 MODSEQ 只提交一次。
+func (a *App) setExternalIMAPLocalFlag(ctx context.Context, account externalIMAPAccountRecord, messageID string, read, starred *bool) error {
+	scope := flagWriteScope{
+		where: `m.mailbox_id=? AND EXISTS (
+			SELECT 1 FROM external_imap_messages em JOIN external_imap_accounts a ON a.id=em.account_id
 			LEFT JOIN external_imap_folder_states fs ON fs.account_id=em.account_id AND fs.remote_folder=em.remote_folder
-			WHERE em.account_id=? AND em.local_message_id=? AND m.mailbox_id=?
-			  AND (fs.uid_validity IS NULL OR fs.uid_validity=0 OR fs.uid_validity=em.uid_validity)
-			ORDER BY em.uid_validity DESC LIMIT 1`, account.ID, messageID, account.MailboxID).Scan(&folder, &uid, &validity)
-	return folder, uid, validity, err
+			WHERE em.local_message_id=m.id AND a.id=? AND a.user_id=? AND a.mailbox_id=m.mailbox_id
+			AND a.storage_mode=? AND (fs.uid_validity IS NULL OR fs.uid_validity=0 OR fs.uid_validity=em.uid_validity)
+			AND ` + externalIMAPActiveAccountSQL + `)`,
+		args: []any{account.MailboxID, account.ID, account.UserID, externalIMAPStorageLocal},
+	}
+	defer a.lockMaildirMessage(messageID)()
+	query, args := scope.guard(`SELECT `+maildirStateColumns+` FROM messages m WHERE m.id=?`, []any{messageID})
+	state, err := scanMaildirState(a.db.QueryRowContext(ctx, query, args...))
+	if err != nil {
+		return err
+	}
+	nextRead, nextStar := state.IsRead, state.IsStarred
+	if read != nil {
+		nextRead = *read
+	}
+	if starred != nil {
+		nextStar = *starred
+	}
+	return a.persistScopedFlagsLocked(ctx, messageID, state, nextRead, nextStar, &scope)
+}
+
+func respondExternalIMAPFlagError(w http.ResponseWriter, err error) {
+	if errors.Is(err, sql.ErrNoRows) || errors.Is(err, errReadAllScopeChanged) {
+		respondError(w, http.StatusNotFound, "message not found")
+		return
+	}
+	respondError(w, http.StatusInternalServerError, "failed to update message")
 }
 
 func (a *App) handleExternalIMAPMarkRead(w http.ResponseWriter, r *http.Request) {
@@ -1571,56 +1597,19 @@ func (a *App) handleExternalIMAPMarkRead(w http.ResponseWriter, r *http.Request)
 		badRequest(w, errors.New("read state sync is disabled"))
 		return
 	}
-	var req struct {
-		Read *bool `json:"read"`
-	}
-	if err := decodeJSON(r, &req); err != nil && !errors.Is(err, io.EOF) {
+	value, err := decodeMessageFlag(r, "read")
+	if err != nil {
 		badRequest(w, err)
 		return
 	}
-	read := true
-	if req.Read != nil {
-		read = *req.Read
-	}
+	read := value == nil || *value
 	if account.StorageMode == externalIMAPStorageLocal {
 		messageID := chi.URLParam(r, "remoteId")
-		folder, uid, validity, err := a.externalIMAPFlagMapping(r.Context(), account, messageID)
-		if err != nil {
-			respondError(w, http.StatusNotFound, "message not found")
+		if err := a.setExternalIMAPLocalFlag(r.Context(), account, messageID, &read, nil); err != nil {
+			respondExternalIMAPFlagError(w, err)
 			return
 		}
-		msg, err := a.loadMessageForRequest(r, messageID, false)
-		if err != nil || msg.MailboxID != account.MailboxID {
-			respondError(w, http.StatusNotFound, "message not found")
-			return
-		}
-		if err := a.updateMessageMaildirFlags(r.Context(), msg.ID, &read, nil); err != nil {
-			respondError(w, http.StatusInternalServerError, "failed to update message")
-			return
-		}
-		modSeq, err := a.updateMessageModSeq(r.Context(), msg.ID, msg.FolderID)
-		if err != nil {
-			respondError(w, http.StatusInternalServerError, "failed to update message")
-			return
-		}
-		if _, err := a.db.ExecContext(r.Context(), `UPDATE messages SET is_read=?, imap_modseq=CASE WHEN ? > 0 THEN ? ELSE imap_modseq END,updated_at=? WHERE id=?`, boolInt(read), modSeq, modSeq, a.now().UTC().Format(time.RFC3339Nano), msg.ID); err != nil {
-			respondError(w, http.StatusInternalServerError, "failed to update message")
-			return
-		}
-		remoteSynced := false
-		if account.SyncReadState {
-			client, err := a.externalIMAP.openExternalIMAPClient(r.Context(), account)
-			if err == nil {
-				if err = client.SetRead(withExternalIMAPUIDValidity(r.Context(), validity), folder, uid, read); err == nil {
-					remoteSynced = true
-					a.markExternalIMAPMappingsRead(r.Context(), account.ID, folder, validity, []uint32{uid}, read)
-				}
-				_ = client.Close()
-			}
-			if err != nil {
-				a.log.Warn("failed to sync external imap read state", "account", account.ID, "error", err)
-			}
-		}
+		remoteSynced := account.SyncReadState && a.externalIMAPSyncReadForAccount(r.Context(), []string{messageID}, read, account.ID)
 		respondJSON(w, http.StatusOK, map[string]any{"ok": true, "read": read, "remoteSynced": remoteSynced})
 		return
 	}
@@ -1649,33 +1638,19 @@ func (a *App) handleExternalIMAPStar(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	var req struct {
-		Starred *bool `json:"starred"`
-	}
-	if err := decodeJSON(r, &req); err != nil && !errors.Is(err, io.EOF) {
+	value, err := decodeMessageFlag(r, "starred")
+	if err != nil {
 		badRequest(w, err)
 		return
 	}
-	starred := true
-	if req.Starred != nil {
-		starred = *req.Starred
-	}
+	starred := value == nil || *value
 	if account.StorageMode == externalIMAPStorageLocal {
 		messageID := chi.URLParam(r, "remoteId")
-		if _, _, _, err := a.externalIMAPFlagMapping(r.Context(), account, messageID); err != nil {
-			respondError(w, http.StatusNotFound, "message not found")
+		if err := a.setExternalIMAPLocalFlag(r.Context(), account, messageID, nil, &starred); err != nil {
+			respondExternalIMAPFlagError(w, err)
 			return
 		}
-		msg, err := a.loadMessageForRequest(r, messageID, false)
-		if err != nil || msg.MailboxID != account.MailboxID {
-			respondError(w, http.StatusNotFound, "message not found")
-			return
-		}
-		if err := a.applyMessageStar(r.Context(), msg, starred); err != nil {
-			respondError(w, http.StatusInternalServerError, "failed to update message")
-			return
-		}
-		a.externalIMAPSyncStarForAccount(r.Context(), []string{msg.ID}, starred, account.ID)
+		a.externalIMAPSyncStarForAccount(r.Context(), []string{messageID}, starred, account.ID)
 		respondJSON(w, http.StatusOK, map[string]any{"ok": true, "starred": starred})
 		return
 	}
@@ -4189,7 +4164,7 @@ func externalRemoteMessageToMailMessage(account externalIMAPAccountRecord, msg e
 		MessageUID:        id,
 		IMAPUID:           int64(msg.UID),
 		MessageID:         messageID,
-		Subject:           decodeMIMEHeader(msg.Subject),
+		Subject:           msg.Subject,
 		From:              msg.From,
 		FromName:          msg.FromName,
 		To:                msg.To,
@@ -4315,15 +4290,21 @@ func decodeExternalIMAPPartData(data []byte, encoding string) ([]byte, error) {
 	}
 }
 
+// 让 ENVELOPE、附件名和兼容模式的 HEADER.FIELDS 使用相同的字符集解码器。
+func (a *App) externalIMAPClientOptions(host string) *imapclient.Options {
+	return &imapclient.Options{
+		Dialer:      a.externalIMAPDialer(),
+		TLSConfig:   &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12},
+		WordDecoder: &mime.WordDecoder{CharsetReader: charsetReader},
+	}
+}
+
 func (a *App) openExternalIMAPClient(ctx context.Context, account externalIMAPAccountRecord) (externalIMAPClient, error) {
 	if err := a.validateExternalIMAPHost(ctx, account.Host); err != nil {
 		return nil, err
 	}
 	addr := net.JoinHostPort(account.Host, strconv.Itoa(account.Port))
-	options := &imapclient.Options{
-		Dialer:    a.externalIMAPDialer(),
-		TLSConfig: &tls.Config{ServerName: account.Host, MinVersion: tls.VersionTLS12},
-	}
+	options := a.externalIMAPClientOptions(account.Host)
 	var c *imapclient.Client
 	var err error
 	switch account.TLSMode {
@@ -4581,7 +4562,24 @@ func mailboxHasNoSelect(attrs []imap.MailboxAttr) bool {
 	return mailboxHasAttr(attrs, imap.MailboxAttrNoSelect) || mailboxHasAttr(attrs, imap.MailboxAttrNonExistent)
 }
 
+// 旧客户端传裸 UID。无效游标不能静默回到第一页，否则翻页会重复加载。
+func externalIMAPPageCursor(cursor string) (imap.UID, error) {
+	cursor = strings.TrimSpace(cursor)
+	if cursor == "" {
+		return 0, nil
+	}
+	n, err := strconv.ParseUint(strings.TrimPrefix(cursor, "uid:"), 10, 32)
+	if err != nil || n == 0 {
+		return 0, errors.New("invalid remote message cursor")
+	}
+	return imap.UID(n), nil
+}
+
 func (c *goExternalIMAPClient) FetchSummaries(ctx context.Context, folder string, query string, cursor string, limit int, filter string) ([]externalIMAPRemoteMessage, string, int, error) {
+	maxUID, err := externalIMAPPageCursor(cursor)
+	if err != nil {
+		return nil, "", 0, err
+	}
 	selected, err := c.client.Select(folder, nil).Wait()
 	if err != nil {
 		return nil, "", 0, err
@@ -4592,35 +4590,38 @@ func (c *goExternalIMAPClient) FetchSummaries(ctx context.Context, folder string
 	if selected.NumMessages == 0 {
 		return nil, "", 0, nil
 	}
-	maxUID := uint32(0)
-	if strings.TrimSpace(cursor) != "" {
-		parsed, _ := strconv.ParseUint(strings.TrimPrefix(cursor, "uid:"), 10, 32)
-		maxUID = uint32(parsed)
-	}
 	if maxUID == 0 {
-		maxUID = uint32(externalIMAPSearchUpperBound(selected))
+		maxUID = externalIMAPSearchUpperBound(selected)
 	}
 	query = strings.TrimSpace(query)
-	base := externalIMAPSummarySearchCriteria(query, filter)
-	totalCount := int(selected.NumMessages)
-	// 计数必须与列表用同一套条件：只看 Text 会让「未读/星标」筛选后的总数
-	// 仍是整箱数量，页脚出现不存在的页。
-	if query != "" || len(base.Flag) > 0 || len(base.NotFlag) > 0 {
-		totalData, err := c.client.UIDSearch(base, c.uidSearchAllOptions()).Wait()
-		if err != nil {
-			return nil, "", 0, err
-		}
-		totalCount = staticUIDSetCount(totalData.All)
+	criteria := externalIMAPSummarySearchCriteria(query, filter)
+	filtered := query != "" || len(criteria.Flag) > 0 || len(criteria.NotFlag) > 0
+	if !filtered {
+		// 无筛选时 SELECT 已有总数，只向服务端索取游标以内的 UID。
+		var uidRange imap.UIDSet
+		uidRange.AddRange(1, maxUID)
+		criteria.UID = []imap.UIDSet{uidRange}
 	}
-	criteria := base
-	var uidRange imap.UIDSet
-	uidRange.AddRange(1, imap.UID(maxUID))
-	criteria.UID = []imap.UIDSet{uidRange}
 	data, err := c.client.UIDSearch(criteria, c.uidSearchAllOptions()).Wait()
 	if err != nil {
 		return nil, "", 0, err
 	}
-	uids := boundedSearchUIDs(data.All, limit+1, true)
+	matches, err := staticSearchUIDSet(data, "summary")
+	if err != nil {
+		return nil, "", 0, err
+	}
+	totalCount := int(selected.NumMessages)
+	if filtered {
+		// 同一个 SEARCH 快照用于计数和分页。只裁剪最后一个相交区间，
+		// 不展开压缩的 ESEARCH 结果，也无需再执行一次全文搜索。
+		totalCount = staticUIDSetCount(matches)
+		end := sort.Search(len(matches), func(i int) bool { return matches[i].Start > maxUID })
+		matches = matches[:end]
+		if end > 0 {
+			matches[end-1].Stop = min(matches[end-1].Stop, maxUID)
+		}
+	}
+	uids := boundedSearchUIDs(matches, limit+1, true)
 	if len(uids) == 0 {
 		return nil, "", totalCount, nil
 	}
@@ -5284,30 +5285,14 @@ func fetchBufferHeadersToExternalMessage(folder string, uidValidity uint32, msg 
 	out.IsRead, out.IsStarred = externalIMAPMessageFlags(msg.Flags)
 	if len(header) > 0 {
 		if parsed, err := mail.ReadMessage(bytes.NewReader(header)); err == nil {
-			decoder := new(mime.WordDecoder)
-			if subject, err := decoder.DecodeHeader(parsed.Header.Get("Subject")); err == nil {
-				out.Subject = subject
-			} else {
-				out.Subject = parsed.Header.Get("Subject")
-			}
+			out.Subject = decodeMIMEHeader(parsed.Header.Get("Subject"))
 			out.MessageID = strings.Trim(strings.TrimSpace(parsed.Header.Get("Message-ID")), "<>")
 			if sent, err := parsed.Header.Date(); err == nil {
 				out.SentAt = sent
 			}
-			if from, err := parsed.Header.AddressList("From"); err == nil && len(from) > 0 {
-				out.From = normalizeAddressHeader(from[0].Address)
-				out.FromName = from[0].Name
-			}
-			if to, err := parsed.Header.AddressList("To"); err == nil {
-				for _, addr := range to {
-					out.To = append(out.To, normalizeAddressHeader(addr.Address))
-				}
-			}
-			if cc, err := parsed.Header.AddressList("Cc"); err == nil {
-				for _, addr := range cc {
-					out.CC = append(out.CC, normalizeAddressHeader(addr.Address))
-				}
-			}
+			out.From, out.FromName = firstAddressParts(parsed.Header.Get("From"))
+			out.To = addressList(parsed.Header.Get("To"))
+			out.CC = addressList(parsed.Header.Get("Cc"))
 		}
 	}
 	if out.SentAt.IsZero() {

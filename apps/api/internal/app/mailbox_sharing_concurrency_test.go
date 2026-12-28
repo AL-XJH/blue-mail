@@ -1,6 +1,7 @@
 package app
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -181,6 +182,78 @@ func TestMailboxShareExpiryDuringSave(t *testing.T) {
 				}
 			} else if share.Version != 1 || share.ExpiresAt == nil || !share.ExpiresAt.Equal(original) || !share.AllowAttachments {
 				t.Fatalf("original share changed: %+v", share)
+			}
+		})
+	}
+}
+
+func TestMailboxShareWritesRecheckAuthorization(t *testing.T) {
+	for _, tc := range []struct {
+		action, change string
+		want           int
+	}{
+		{"create", "logout", 401}, {"update", "logout", 401}, {"revoke", "logout", 401}, {"leave", "logout", 401},
+		{"leave", "permissions", 403}, {"create", "permissions", 400}, {"revive", "disabled", 400},
+	} {
+		t.Run(tc.action+"/"+tc.change, func(t *testing.T) {
+			a := newTestApp(t)
+			owner, mb := defaultAdminUserAndMailbox(t, a)
+			group := seedAdminTarget(t, a, 1)[0]
+			path, method, actor := "/api/me/mailbox-shares", http.MethodPost, owner.ID
+			payload := map[string]any{"scope": "all", "expiresInDays": 7}
+			wantShares := 1
+			if tc.action == "create" {
+				wantShares = 0
+				payload["mailboxId"], payload["sharedWithUserId"] = mb.ID, "target"
+			} else {
+				path += "/shared"
+				payload["version"] = 1
+				var revoked any
+				if tc.action == "revive" {
+					revoked = queueTimestamp(a.now())
+				}
+				if _, err := a.db.Exec("INSERT INTO mailbox_shares(id,mailbox_id,owner_user_id,shared_with_user_id,scope,created_at,updated_at,revoked_at) VALUES('shared',?,?,'target','all','','',?)", mb.ID, owner.ID, revoked); err != nil {
+					t.Fatal(err)
+				}
+				if tc.action == "revoke" || tc.action == "leave" {
+					method = http.MethodDelete
+				}
+				if tc.action == "leave" {
+					path += "/leave"
+					actor = "target"
+				}
+			}
+			req := httptest.NewRequest(method, path, strings.NewReader(jsonEncode(payload)))
+			req.Header.Set("Content-Type", "application/json")
+			cookie, err := a.insertSession(req, a.db, actor)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.AddCookie(cookie)
+			worker := interleaveBeforeTransaction(t, a, func() {
+				var err error
+				switch tc.change {
+				case "logout":
+					_, err = a.db.Exec("DELETE FROM sessions WHERE user_id=?", actor)
+				case "permissions":
+					_, err = a.db.Exec("UPDATE permission_groups SET permissions_json=? WHERE id=?", encodePermissions([]string{PermissionMailAccess}), group)
+				case "disabled":
+					_, err = a.db.Exec("UPDATE users SET disabled=1 WHERE id='target'")
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+			})
+			w := httptest.NewRecorder()
+			worker.Router().ServeHTTP(w, req)
+			if w.Code != tc.want {
+				t.Errorf("got %d, want %d", w.Code, tc.want)
+			}
+			for query, want := range map[string]int{"SELECT COUNT(*) FROM mailbox_shares WHERE version=1": wantShares, "SELECT COUNT(*) FROM mailbox_share_audit_events": 0, "SELECT COUNT(*) FROM user_notifications": 0} {
+				var n int
+				if err := a.db.QueryRow(query).Scan(&n); err != nil || n != want {
+					t.Errorf("%s got %d want %d err=%v", query, n, want, err)
+				}
 			}
 		})
 	}

@@ -212,6 +212,68 @@ func recipientSearchLiteral(term string) string {
 	return encoded[1 : len(encoded)-1]
 }
 
+// 地址以 JSON 数组存储。分隔符和转义串的一部分也会被 LIKE 和 trigram
+// 命中，例如 r&d 会写成 r\u0026d，不能因此匹配 26d 或 cc:0。
+func recipientJSONMayMatch(term string) bool {
+	if strings.ContainsAny(term, `[],"\`) {
+		return true
+	}
+	// 编码器对 HTML 特殊字符和行分隔符的转义。匹配可能从转义的中间
+	// 开始并延伸到地址后缀，或完全落在转义内部。
+	prefix := strings.ToLower(term[:min(len(term), 5)])
+	for _, esc := range []string{"u0026", "u003c", "u003e", "u2028", "u2029"} {
+		if len(term) <= len(esc) && strings.Contains(esc, prefix) {
+			return true
+		}
+		for i := range len(esc) {
+			if strings.HasPrefix(prefix, esc[i:]) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// 只接受实际地址的子串。旧库中损坏的地址列按空列表处理。
+func decodedRecipientExists(column, condition string) string {
+	return `EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(` + column + `) THEN ` + column + ` ELSE '[]' END) addr
+ WHERE typeof(addr.key)='integer' AND addr.type='text' AND ` + condition + `)`
+}
+
+func decodedRecipientLike(column string) string {
+	return decodedRecipientExists(column, `LOWER(addr.value) LIKE LOWER(?) ESCAPE '\'`)
+}
+
+// 与 cc:/bcc: 使用相同的非空条件，让 SQLite 可复用部分索引。
+func (a *App) hasRecipient(column string) string {
+	present := column + " NOT IN ('[]','null') AND "
+	if a.config().DBDriver == databaseDriverSQLite {
+		return present + decodedRecipientExists(column, "TRIM(addr.value)<>''")
+	}
+	return present + column + " LIKE '%@%'"
+}
+
+func (a *App) recipientLikePattern(term string) (string, bool, error) {
+	literal := recipientSearchLiteral(term)
+	// JSON 转义后可能超过 LIKE 模式长度上限，保留原有校验。
+	if err := validateMessageSearchQuery(literal); err != nil {
+		return "", false, err
+	}
+	decode := a.config().DBDriver == databaseDriverSQLite && recipientJSONMayMatch(term)
+	if decode {
+		literal = term
+	}
+	return "%" + escapeLike(literal) + "%", decode, nil
+}
+
+func recipientLike(column string, decode bool) string {
+	predicate := `LOWER(` + column + `) LIKE LOWER(?) ESCAPE '\'`
+	if decode {
+		predicate = decodedRecipientLike(column)
+	}
+	return column + " NOT IN ('[]','null') AND " + predicate
+}
+
 // 只在地址列补搜转义形式，避免命中正文中的字面转义串。括号保留多词 AND 语义。
 func includeFTSRecipientLiteral(phrase, term string) string {
 	if encoded := recipientSearchLiteral(term); encoded != term {
@@ -466,6 +528,14 @@ func (a *App) messageFieldPredicate(field, value string, access *mailboxReadAcce
 			return messageLabelSearchFilter(access, "", true)
 		}
 	case "has":
+		switch strings.ToLower(value) {
+		case "to":
+			return a.hasRecipient("m.to_addrs"), nil, nil
+		case "cc":
+			return a.hasRecipient("m.cc_addrs"), nil, nil
+		case "bcc":
+			return a.hasRecipient("m.bcc_addrs"), nil, nil
+		}
 		if strings.EqualFold(value, "reply-to") {
 			return a.replyToSearchPredicate("TRIM(COALESCE(m.reply_to,''))<>''"), nil, nil
 		}
@@ -492,7 +562,7 @@ func (a *App) messageFieldPredicate(field, value string, access *mailboxReadAcce
 	case "reply-to", "replyTo":
 		// Reply-To 是独立保存的原始头，可包含多个地址。不要回退到 From 或正文。
 		return a.replyToSearchPredicate(`LOWER(COALESCE(m.reply_to,'')) LIKE LOWER(?) ESCAPE '\'`), []any{"%" + escapeLike(value) + "%"}, nil
-	case "from", "to", "cc", "bcc", "participant":
+	case "from", "to", "header-to", "cc", "bcc", "participant":
 		// participant 合并两个方向。发件人是普通文本，收件人列要另做 JSON 转义。
 		var clauses []string
 		var args []any
@@ -507,19 +577,20 @@ func (a *App) messageFieldPredicate(field, value string, access *mailboxReadAcce
 		}
 		// 三列都是 JSON 地址列表。按入库时的转义匹配 a&b 等地址，排除空列表和 nil 切片。
 		columns := []string{"m.to_addrs", "m.cc_addrs", "m.bcc_addrs"}
-		if field == "cc" {
+		// to: 保留任一收件人的语义。header-to: 只查 To 头。
+		if field == "header-to" {
+			columns = columns[:1]
+		} else if field == "cc" {
 			columns = columns[1:2]
 		} else if field == "bcc" {
 			columns = columns[2:]
 		}
-		literal := recipientSearchLiteral(value)
-		// & 等字符编码后会增长，再检查一次实际传给 LIKE 的模式长度。
-		if err := validateMessageSearchQuery(literal); err != nil {
+		like, decode, err := a.recipientLikePattern(value)
+		if err != nil {
 			return "", nil, err
 		}
-		like := "%" + escapeLike(literal) + "%"
 		for _, column := range columns {
-			clauses = append(clauses, column+" NOT IN ('[]','null') AND LOWER("+column+`) LIKE LOWER(?) ESCAPE '\'`)
+			clauses = append(clauses, recipientLike(column, decode))
 			args = append(args, like)
 		}
 		return "(" + strings.Join(clauses, " OR ") + ")", args, nil
@@ -583,12 +654,11 @@ func (a *App) messageFieldPredicate(field, value string, access *mailboxReadAcce
 }
 
 // 仅使用服务端固定列名，所有搜索词都作为参数绑定。
-func messageSearchLike(term string, searchAttachments bool) (string, []any, error) {
-	literal := recipientSearchLiteral(term)
-	if err := validateMessageSearchQuery(literal); err != nil {
+func (a *App) messageSearchLike(term string, searchAttachments bool) (string, []any, error) {
+	addressLike, decode, err := a.recipientLikePattern(term)
+	if err != nil {
 		return "", nil, err
 	}
-	addressLike := "%" + escapeLike(literal) + "%"
 	like := "%" + escapeLike(term) + "%"
 	var clauses []string
 	var args []any
@@ -596,7 +666,7 @@ func messageSearchLike(term string, searchAttachments bool) (string, []any, erro
 		clause := `LOWER(m.` + column + `) LIKE LOWER(?) ESCAPE '\'`
 		switch column {
 		case "to_addrs", "cc_addrs", "bcc_addrs":
-			clause = "m." + column + " NOT IN ('[]','null') AND " + clause
+			clause = recipientLike("m."+column, decode)
 			args = append(args, addressLike)
 		default:
 			args = append(args, like)
@@ -675,17 +745,38 @@ func (a *App) webmailSearchFilter(q string, access *mailboxReadAccess, now time.
 		// 启动时已核对 FTS 全部列均为 Webmail 搜索列，省去逐条匹配的列过滤。
 		reuseMatches = true
 		phrase := includeFTSRecipientLiteral(messageFTSQuotedLiteral(term), term)
-		if !searchAttachments {
+		decode := recipientJSONMayMatch(term)
+		if !searchAttachments && !decode {
 			ftsPhrases = append(ftsPhrases, phrase)
 			continue
 		}
-		// FTS5 直接返回 messages.rowid，只有命中附件名时才需要从文本 ID 反查。
-		// CROSS JOIN 固定从附件出发，避免 SQLite 反向遍历全库邮件逐封探测附件。
-		// IN 自带集合语义，正文与多个附件同时命中也只返回一封，无需 UNION 去重排序。
-		where.WriteString(` AND m.rowid IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?
- UNION ALL SELECT am.rowid FROM attachments sa CROSS JOIN messages am ON am.id=sa.message_id
- WHERE LOWER(sa.filename) LIKE LOWER(?) ESCAPE '\')`)
-		args = append(args, phrase, "%"+escapeLike(term)+"%")
+		// FTS 先取候选行。只有可能误中 JSON 语法的词才单独复核地址列，
+		// 主题、正文和附件名中的同一字面量始终有效。
+		like := "%" + escapeLike(term) + "%"
+		where.WriteString(` AND m.rowid IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?`)
+		if decode {
+			const recipients = "to_addrs cc_addrs bcc_addrs"
+			args = append(args, "- {"+recipients+"} : "+messageFTSQuotedLiteral(term), messageFTSPhrase(recipientSearchLiteral(term), recipients))
+			where.WriteString(` UNION ALL SELECT addresses.rowid FROM messages_fts CROSS JOIN messages addresses ON addresses.rowid=messages_fts.rowid
+ WHERE messages_fts MATCH ? AND (`)
+			for i, col := range strings.Fields(recipients) {
+				if i != 0 {
+					where.WriteString(" OR ")
+				}
+				where.WriteString(decodedRecipientLike("addresses." + col))
+				args = append(args, like)
+			}
+			where.WriteString(")")
+		} else {
+			args = append(args, phrase)
+		}
+		if searchAttachments {
+			// CROSS JOIN 固定从附件出发，避免逐封邮件探测附件。IN 自带去重语义。
+			where.WriteString(` UNION ALL SELECT am.rowid FROM attachments sa CROSS JOIN messages am ON am.id=sa.message_id
+ WHERE LOWER(sa.filename) LIKE LOWER(?) ESCAPE '\'`)
+			args = append(args, like)
+		}
+		where.WriteString(")")
 	}
 	if len(seen) == 0 {
 		return "", nil, false, fmt.Errorf("search query is empty")
@@ -696,7 +787,7 @@ func (a *App) webmailSearchFilter(q string, access *mailboxReadAccess, now time.
 		args = append(args, strings.Join(ftsPhrases, " AND "))
 	}
 	for _, term := range likeTerms {
-		clause, values, err := messageSearchLike(term, searchAttachments)
+		clause, values, err := a.messageSearchLike(term, searchAttachments)
 		if err != nil {
 			return "", nil, false, err
 		}

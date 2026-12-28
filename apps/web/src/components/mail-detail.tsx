@@ -4,6 +4,8 @@ import {
   ArrowUp,
   Archive,
   ArchiveRestore,
+  ChevronDown,
+  ChevronUp,
   Copy,
   Ellipsis,
   FolderInput,
@@ -26,6 +28,11 @@ import {
 
 import { useMutation, useQuery } from "@tanstack/react-query"
 
+import { searchableMailHtml } from "@/components/mail-content"
+import { Dialog, DialogContent, DialogTitle, DialogTrigger } from "@/components/ui/dialog"
+import { Input } from "@/components/ui/input"
+import { MAX_SEARCH_QUERY_LENGTH } from "@/lib/mail-pagination"
+import { textPreviewMatches } from "@/lib/mail-text-preview"
 import { MailHtmlFrame } from "@/components/mail-html-frame"
 import { SenderAvatar } from "@/components/sender-avatar"
 import { Badge } from "@/components/ui/badge"
@@ -70,6 +77,8 @@ import {
   translationTargetLabel,
 } from "@/lib/mail-format"
 import { mailMessageKey } from "@/lib/mail-message-cache"
+import type { ComposeToAddress } from "@/lib/mail-mailto"
+import { readerThreadWindow, threadUnread } from "@/lib/mail-selection"
 import { senderSearchQuery } from "@/lib/mail-search"
 import { stripHtml } from "@/lib/mail-html-text"
 import { requireMailTranslation, translationSnapshot } from "@/lib/mail-translation"
@@ -168,6 +177,7 @@ export function MessageDetailError({
 }
 
 export function CompactMessageDetail({
+  searchTerm,
   selected,
   threadMessages,
   loading,
@@ -205,6 +215,7 @@ export function CompactMessageDetail({
   language,
 }: {
   selected?: MailMessage
+  searchTerm?: string
   threadMessages: MailMessage[]
   loading: boolean
   failure?: React.ReactNode
@@ -218,7 +229,7 @@ export function CompactMessageDetail({
   onStar: (message: MailMessage) => void
   onReply: (message: MailMessage) => void
   onReplyAll: (message: MailMessage) => void
-  onComposeTo?: (to: string) => void
+  onComposeTo?: ComposeToAddress
   onSearchSender: (query: string) => void
   onForward: (message: MailMessage) => void
   onSendTimeline?: (message: MailMessage) => void
@@ -569,6 +580,7 @@ export function CompactMessageDetail({
                 )}
               </div>
               <MessageMetaPanel
+                searchTerm={searchTerm}
                 message={selected}
                 onSearchSender={onSearchSender}
                 onComposeTo={onComposeTo}
@@ -593,6 +605,7 @@ export function CompactMessageDetail({
                 />
               )}
               <MessageContent
+                onComposeTo={onComposeTo}
                 selected={selected}
                 attachmentTarget={attachmentTarget}
                 language={language}
@@ -624,38 +637,91 @@ function ThreadMessages({
   React.useLayoutEffect(() => {
     select.current = onSelect
   }, [onSelect])
-  return React.useMemo(
-    () => (
-      <div className="mb-6 min-w-0 rounded-xl border border-border/80 bg-muted/30 p-1.5">
-        <div className="mx-2 mb-1 border-b border-border/70 pt-1.5 pb-2 text-xs font-semibold text-muted-foreground">
-          {uiText("同会话邮件 ({0})", [threadMessages.length])}
+  const [expanded, setExpanded] = React.useState(true)
+  const [limit, setLimit] = React.useState(4)
+  const listId = React.useId()
+  return React.useMemo(() => {
+    const { rows, remaining } = readerThreadWindow(threadMessages, selectedId, limit)
+    if (!rows.length) return null
+    const { count, next } = threadUnread(threadMessages, selectedId)
+    return (
+      <div className="mb-5 min-w-0 rounded-xl border border-border/80 bg-muted/30 p-1">
+        <div className="flex flex-wrap items-center justify-between gap-x-1">
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="flex-1 justify-start px-2 text-xs text-muted-foreground"
+            aria-controls={listId}
+            aria-expanded={expanded}
+            onClick={() => {
+              setExpanded(!expanded)
+              setLimit(4)
+            }}
+          >
+            <ChevronDown className={cn("size-4", !expanded && "-rotate-90")} />
+            {uiText("同会话邮件 ({0})", [threadMessages.length])}
+          </Button>
+          {next && (
+            <Button
+              type="button"
+              variant="link"
+              size="sm"
+              className="h-8 px-2 text-xs text-brand-strong"
+              title={uiText("本会话下一封未读 · {0}", [next.subject || uiText("(无主题)")])}
+              onClick={() => select.current(next.id, next)}
+            >
+              {uiText("下一封未读（{0}）", [count])}
+            </Button>
+          )}
         </div>
-        <div className="space-y-0.5">
-          {threadMessages
-            .filter((item) => item.id !== selectedId)
-            .map((item) => (
+        <div id={listId} hidden={!expanded} className="max-h-64 space-y-0.5 overflow-y-auto">
+          {expanded &&
+            rows.map((item) => (
               <Button
                 type="button"
                 variant="ghost"
                 key={item.id}
                 onClick={() => select.current(item.id, item)}
-                className="h-auto min-h-9 w-full min-w-0 justify-between gap-3 px-2 py-1.5 text-left text-sm font-normal hover:bg-card hover:text-brand-strong hover:shadow-[var(--control-shadow)]"
+                className="flex h-auto min-h-10 w-full min-w-0 justify-between gap-3 px-2 py-1 text-left font-normal hover:bg-card hover:text-brand-strong hover:shadow-[var(--control-shadow)]"
               >
-                <span className="min-w-0 truncate">{item.subject || uiText("(无主题)")}</span>
-                <span className="shrink-0 text-xs tabular-nums text-muted-foreground">
+                <span className="min-w-0">
+                  <span className="block truncate text-xs font-medium" title={senderTitle(item)}>
+                    {item.folder === "Drafts" && (
+                      <span className="mr-1 text-brand-strong">{uiText("草稿")}</span>
+                    )}
+                    {item.isRead === false && item.folder !== "Drafts" && (
+                      <span className="mr-1 font-semibold text-brand-strong">{uiText("未读")}</span>
+                    )}
+                    <bdi>{senderDisplayName(item)}</bdi>
+                  </span>
+                  <span className="block truncate text-xs text-muted-foreground">
+                    {item.subject || uiText("(无主题)")}
+                  </span>
+                </span>
+                <span
+                  title={formatDateTime(item.receivedAt, language)}
+                  className="shrink-0 text-xs tabular-nums text-muted-foreground"
+                >
                   {formatDate(item.receivedAt, language)}
                 </span>
               </Button>
             ))}
+          {expanded && remaining > 0 && (
+            <Button type="button" variant="link" size="sm" onClick={() => setLimit(limit + 10)}>
+              {uiText("显示更多（剩余 {0} 项）", [remaining])}
+            </Button>
+          )}
         </div>
       </div>
-    ),
-    [selectedId, threadMessages, language]
-  )
+    )
+  }, [selectedId, threadMessages, language, expanded, limit, listId])
 }
 
 export function DetailedMessageContent({
   message,
+  threadMessages,
+  onSelect,
   language,
   canDownloadAttachments,
   attachmentsStoredLocally,
@@ -664,6 +730,8 @@ export function DetailedMessageContent({
   ...labels
 }: Omit<React.ComponentProps<typeof MessageMetaPanel>, "message" | "attachmentTarget"> & {
   message?: MailMessage
+  threadMessages?: MailMessage[]
+  onSelect?: React.ComponentProps<typeof ThreadMessages>["onSelect"]
   language: Language
   canDownloadAttachments: boolean
   attachmentsStoredLocally: boolean
@@ -687,7 +755,16 @@ export function DetailedMessageContent({
       </div>
       <ScrollArea className="min-h-0 flex-1">
         <div className="p-6">
+          {threadMessages && threadMessages.length > 1 && onSelect && (
+            <ThreadMessages
+              selectedId={message.id}
+              threadMessages={threadMessages}
+              onSelect={onSelect}
+              language={language}
+            />
+          )}
           <MessageContent
+            onComposeTo={labels.onComposeTo}
             selected={message}
             attachmentTarget={attachmentTarget}
             language={language}
@@ -713,11 +790,12 @@ function focusReaderSection(target: HTMLElement | null) {
 
 const MessageContent = React.memo(function MessageContent({
   selected,
+  onComposeTo,
   attachmentTarget,
   language,
   canDownloadAttachments,
   attachmentsStoredLocally,
-}: {
+}: AddressActions & {
   selected: MailMessage
   attachmentTarget: React.RefObject<HTMLDivElement | null>
   language: Language
@@ -729,6 +807,7 @@ const MessageContent = React.memo(function MessageContent({
     <>
       <div ref={bodyTarget} tabIndex={-1} className="scroll-mt-4">
         <TranslatableMailBody
+          onComposeTo={onComposeTo}
           key={selected.id}
           message={selected}
           language={language}
@@ -771,7 +850,11 @@ const MessageContent = React.memo(function MessageContent({
   )
 })
 
-type MailBodyProps = { message: MailMessage; language: Language; canDownloadAttachments: boolean }
+type MailBodyProps = AddressActions & {
+  message: MailMessage
+  language: Language
+  canDownloadAttachments: boolean
+}
 
 function TranslatableMailBody(props: MailBodyProps) {
   const { message, language } = props
@@ -783,6 +866,7 @@ function TranslatableMailBody(props: MailBodyProps) {
   const key = JSON.stringify([message.externalAccountId, message.id, language, next.revision])
   return (
     <MailTranslationView
+      onComposeTo={props.onComposeTo}
       key={key}
       language={language}
       id={message.id}
@@ -797,6 +881,7 @@ function TranslatableMailBody(props: MailBodyProps) {
 
 // 已读、星标和标签更新无需重新解析正文或重建 iframe 文档。
 const MailTranslationView = React.memo(function MailTranslationView({
+  onComposeTo,
   id,
   externalAccountId,
   bodyHtml,
@@ -807,9 +892,10 @@ const MailTranslationView = React.memo(function MailTranslationView({
 }: Pick<
   MailMessage,
   "id" | "externalAccountId" | "bodyHtml" | "bodyText" | "snippet" | "attachments"
-> & {
-  language: Language
-}) {
+> &
+  AddressActions & {
+    language: Language
+  }) {
   useUiLanguage()
 
   const [translatedText, setTranslatedText] = React.useState("")
@@ -926,13 +1012,20 @@ const MailTranslationView = React.memo(function MailTranslationView({
       )}
       {translatedText && showTranslated ? (
         <MailHtmlFrame
+          onComposeTo={onComposeTo}
           key={`${id}:translated`}
           bodyHtml={translatedHtml}
           bodyText={translatedText}
           cidImages={cidImages}
         />
       ) : (
-        <MailHtmlFrame key={id} bodyHtml={bodyHtml} bodyText={bodyText} cidImages={cidImages} />
+        <MailHtmlFrame
+          onComposeTo={onComposeTo}
+          key={id}
+          bodyHtml={bodyHtml}
+          bodyText={bodyText}
+          cidImages={cidImages}
+        />
       )}
     </>
   )
@@ -949,7 +1042,7 @@ function sameMailTime(a?: string, b?: string) {
   return !Number.isNaN(left) && !Number.isNaN(right) && left === right
 }
 
-type AddressActions = { onComposeTo?: (to: string) => void }
+type AddressActions = { onComposeTo?: ComposeToAddress }
 
 // 保持邮件头里的单个地址可换行。仅对可以无损回填写信框的地址开放操作。
 function ReaderAddress({
@@ -1031,6 +1124,7 @@ const MessageRecipients = React.memo(function MessageRecipients({
 })
 
 const MessageMetaPanel = React.memo(function MessageMetaPanel({
+  searchTerm,
   message,
   onSearchSender,
   onComposeTo,
@@ -1041,6 +1135,7 @@ const MessageMetaPanel = React.memo(function MessageMetaPanel({
   labelPending,
 }: AddressActions & {
   message: MailMessage
+  searchTerm?: string
   attachmentTarget?: React.RefObject<HTMLDivElement | null>
   onSearchSender: (query: string) => void
   availableLabels?: MailLabel[]
@@ -1125,6 +1220,34 @@ const MessageMetaPanel = React.memo(function MessageMetaPanel({
             bcc={message.bcc}
             deliveredTo={message.recipientAddress || message.mailboxAddress || ""}
           />
+          {(message.bodyText || message.bodyHtml) && (
+            <Dialog>
+              <DialogTrigger asChild>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  className="h-6 gap-1 px-1 text-xs text-muted-foreground [&_svg]:size-3.5"
+                >
+                  <Search />
+                  {uiText("查找正文")}
+                </Button>
+              </DialogTrigger>
+              <DialogContent
+                aria-describedby={undefined}
+                className="flex h-[80svh] max-w-3xl flex-col gap-3 overflow-hidden p-4 sm:p-6"
+              >
+                <DialogTitle className="truncate pr-6">
+                  {uiText("查找原文 · {0}", [message.subject || uiText("(无主题)")])}
+                </DialogTitle>
+                <BodySearch
+                  bodyText={message.bodyText}
+                  bodyHtml={message.bodyHtml}
+                  initialQuery={searchTerm}
+                />
+              </DialogContent>
+            </Dialog>
+          )}
           {attachmentTarget && attachmentCount > 0 && (
             <Button
               type="button"
@@ -1316,5 +1439,164 @@ function AddressList({
         value={readerAddressInput(values)}
       />
     </div>
+  )
+}
+
+// DialogContent 关闭即卸载。正文和搜索位置不写入导航记录，每次打开都从当前列表词开始。
+function BodySearch({
+  bodyText,
+  bodyHtml,
+  initialQuery,
+}: Pick<MailMessage, "bodyText" | "bodyHtml"> & { initialQuery?: string }) {
+  const [query, setQuery] = React.useState(initialQuery || "")
+  const [index, setIndex] = React.useState(0)
+  const [caseSensitive, setCaseSensitive] = React.useState(false)
+  const [showHtmlText, setShowHtmlText] = React.useState(false)
+  const input = React.useRef<HTMLInputElement>(null)
+  const active = React.useRef<HTMLElement>(null)
+  const hasPlain = React.useMemo(() => !!bodyText?.trim(), [bodyText])
+  const fromHtml = !!bodyHtml && (!hasPlain || showHtmlText)
+  const text = React.useMemo(
+    () => (fromHtml && bodyHtml ? searchableMailHtml(bodyHtml) : bodyText || ""),
+    [fromHtml, bodyHtml, bodyText]
+  )
+  const matches = React.useMemo(
+    () => textPreviewMatches(text, query, caseSensitive),
+    [text, query, caseSensitive]
+  )
+  const current = index < matches.length ? index : 0
+  const offset = matches[current]
+  React.useLayoutEffect(() => {
+    active.current?.scrollIntoView({ block: "center", inline: "nearest" })
+  }, [offset, text, query])
+  function advance(step: number) {
+    if (matches.length) setIndex((current + step + matches.length) % matches.length)
+  }
+  return (
+    <>
+      <div className="flex flex-wrap items-center gap-1">
+        <Input
+          ref={input}
+          type="search"
+          className="h-8 min-w-0 flex-1 basis-32"
+          value={query}
+          maxLength={MAX_SEARCH_QUERY_LENGTH}
+          autoComplete="off"
+          spellCheck={false}
+          placeholder={uiText("在正文中查找")}
+          aria-label={uiText("在正文中查找")}
+          onChange={(event) => {
+            setQuery(event.target.value)
+            setIndex(0)
+          }}
+          onKeyDown={(event) => {
+            if (
+              event.key !== "Enter" ||
+              event.nativeEvent.isComposing ||
+              event.nativeEvent.keyCode === 229
+            )
+              return
+            event.preventDefault()
+            advance(event.shiftKey ? -1 : 1)
+          }}
+        />
+        <Button
+          type="button"
+          size="sm"
+          variant={caseSensitive ? "secondary" : "outline"}
+          className="h-8 px-2"
+          aria-pressed={caseSensitive}
+          aria-label={uiText("区分大小写")}
+          title={uiText("区分大小写")}
+          onClick={() => {
+            setCaseSensitive(!caseSensitive)
+            setIndex(0)
+            input.current?.focus()
+          }}
+        >
+          Aa
+        </Button>
+        <span role="status" className="px-1 text-xs tabular-nums text-muted-foreground">
+          {query &&
+            (matches.length
+              ? uiText("{0} / {1}", [current + 1, matches.length])
+              : uiText("无匹配"))}
+        </span>
+        <Button
+          type="button"
+          size="icon"
+          variant="ghost"
+          className="size-8"
+          disabled={matches.length < 2}
+          aria-label={uiText("上一个匹配项")}
+          title={uiText("上一个匹配项 (Shift + Enter)")}
+          onClick={() => advance(-1)}
+        >
+          <ChevronUp />
+        </Button>
+        <Button
+          type="button"
+          size="icon"
+          variant="ghost"
+          className="size-8"
+          disabled={matches.length < 2}
+          aria-label={uiText("下一个匹配项")}
+          title={uiText("下一个匹配项 (Enter)")}
+          onClick={() => advance(1)}
+        >
+          <ChevronDown />
+        </Button>
+      </div>
+      <pre
+        tabIndex={0}
+        className="min-h-0 flex-1 overflow-auto rounded-md border bg-muted/30 p-3 font-sans text-sm leading-relaxed whitespace-pre-wrap [overflow-wrap:anywhere]"
+        dir="auto"
+      >
+        {!text ? (
+          uiText("正文没有可查找的文字")
+        ) : offset === undefined ? (
+          text
+        ) : (
+          <>
+            {text.slice(0, offset)}
+            <mark ref={active} className="bg-amber-300 text-black">
+              {text.slice(offset, offset + query.length)}
+            </mark>
+            {text.slice(offset + query.length)}
+          </>
+        )}
+      </pre>
+      <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+        <span>{uiText(fromHtml ? "HTML 正文提取文本" : "纯文本正文")}</span>
+        {hasPlain && bodyHtml && (
+          <Button
+            type="button"
+            variant="link"
+            size="sm"
+            className="h-7 px-1 text-xs"
+            onClick={() => {
+              setIndex(0)
+              setShowHtmlText(!showHtmlText)
+            }}
+          >
+            {uiText(fromHtml ? "查看纯文本" : "从 HTML 提取")}
+          </Button>
+        )}
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          className="ml-auto"
+          disabled={!text}
+          onClick={async () => {
+            const copied = await copyToClipboard(text)
+            toast({ title: uiText(copied ? "正文文本已复制" : "复制失败，请手动选择文本") })
+          }}
+        >
+          <Copy />
+          {uiText("复制文本")}
+        </Button>
+      </div>
+    </>
   )
 }

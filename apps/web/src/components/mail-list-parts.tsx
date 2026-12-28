@@ -19,10 +19,12 @@ import { cn } from "@/lib/utils"
 // 只重置滚动位置。用关键词作 React key 会把仍在显示的占位结果整页重新挂载。
 export function MailListScrollArea({
   scope,
+  busy,
   page,
   children,
 }: {
   scope: string
+  busy: boolean
   page: number
   children: React.ReactNode
 }) {
@@ -31,8 +33,11 @@ export function MailListScrollArea({
     root.current?.querySelector("[data-radix-scroll-area-viewport]")?.scrollTo(0, 0)
   }, [scope, page])
   return (
-    <ScrollArea ref={root} className="min-h-0 flex-1">
-      {children}
+    <ScrollArea ref={root} aria-busy={busy} className="min-h-0 flex-1">
+      {/* 占位行仍在 DOM 中。阻止旧邮件被打开、自动已读或通过内嵌按钮修改。 */}
+      <div inert={busy} className={cn(busy && "pointer-events-none opacity-50")}>
+        {children}
+      </div>
     </ScrollArea>
   )
 }

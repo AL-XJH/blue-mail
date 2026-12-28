@@ -76,16 +76,18 @@ function matchesUploadedAttachments(saved: SavedDraft, uploads: SendPayload["att
   return true
 }
 
-export function matchesDraftContent(saved: SavedDraft, payload: DraftPayload) {
-  if (!matchesSentMessage(saved, payload)) return false
+function normalizedSubject(subject: string) {
   // 与 normalizeMailSubject 和 Go 的 strings.TrimSpace 一致。尾部空白从末尾扫描，
   // 避免长主题中间有大段空格时反复回溯。
-  const normalized = payload.subject.replace(/\p{Cc}/gu, (ch) =>
-    ch !== "\t" && ch <= "\x7f" ? " " : ch
-  )
+  const normalized = subject.replace(/\p{Cc}/gu, (ch) => (ch !== "\t" && ch <= "\x7f" ? " " : ch))
   let end = normalized.length
   while (end && /\p{White_Space}/u.test(normalized[end - 1])) end--
-  const subject = normalized.slice(0, end).replace(/^\p{White_Space}+/u, "")
+  return normalized.slice(0, end).replace(/^\p{White_Space}+/u, "")
+}
+
+export function matchesDraftContent(saved: SavedDraft, payload: DraftPayload) {
+  if (!matchesSentMessage(saved, payload)) return false
+  const subject = normalizedSubject(payload.subject)
   if (!subject.includes("=?") && saved.subject !== (subject || "(无主题)")) return false
   if (/\P{White_Space}/u.test(payload.text)) {
     if (saved.bodyText !== payload.text) return false
@@ -93,18 +95,55 @@ export function matchesDraftContent(saved: SavedDraft, payload: DraftPayload) {
   return !payload.attachments || matchesUploadedAttachments(saved, payload.attachments)
 }
 
+// 服务端幂等重放返回当前排期，关联草稿可能已在别处改写。按 snippetFrom
+// 合并空白并按码点截断，避免仅凭相同收件人和时间确认或撤销已改动的任务。
+function matchesSchedulePreview(
+  result: Pick<ScheduledSend, "subject" | "snippet">,
+  payload: Pick<ScheduleSendPayload, "subject" | "text" | "html">
+) {
+  if (typeof result.subject !== "string" || typeof result.snippet !== "string") return false
+  if (normalizedSubject(result.subject) !== (normalizedSubject(payload.subject) || "(no subject)"))
+    return false
+  let snippet = ""
+  let count = 0
+  let space = false
+  for (const ch of payload.text) {
+    if (/\p{White_Space}/u.test(ch)) {
+      space = count > 0
+      continue
+    }
+    if (space && count < 160) {
+      snippet += " "
+      count++
+    }
+    if (count === 160) return result.snippet === snippet + "…"
+    snippet += ch
+    count++
+    space = false
+  }
+  // 纯 HTML 的摘要由后端净化和提取，不能用空白 text 与其比较。
+  return (!count && !!payload.html) || result.snippet === snippet
+}
+
 export function matchesSchedule(
   result:
-    | Pick<ScheduledSend, "id" | "mailboxId" | "draftId" | "sendAt" | "status" | "to">
+    | Pick<
+        ScheduledSend,
+        "id" | "mailboxId" | "draftId" | "sendAt" | "status" | "to" | "subject" | "snippet"
+      >
     | null
     | undefined,
-  payload: Pick<ScheduleSendPayload, "mailboxId" | "draftId" | "sendAt" | "to">
+  payload: Pick<
+    ScheduleSendPayload,
+    "mailboxId" | "draftId" | "sendAt" | "to" | "subject" | "text" | "html"
+  >
 ) {
   return (
     !!result &&
     matchesComposeMailbox(result, payload.mailboxId) &&
     matchesRecipients(result.to, payload.to) &&
     result.draftId === payload.draftId &&
+    matchesSchedulePreview(result, payload) &&
     (result.status === "pending" || result.status === "sending") &&
     typeof result.sendAt === "string" &&
     Date.parse(result.sendAt) === Date.parse(payload.sendAt)

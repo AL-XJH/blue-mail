@@ -143,3 +143,60 @@ func TestExternalIMAPSearchWithoutUIDNext(t *testing.T) {
 		t.Fatalf("list=%v next=%q total=%d err=%v", list, next, total, err)
 	}
 }
+
+func TestExternalIMAPFilteredPagesUseSingleSearch(t *testing.T) {
+	for _, tc := range []struct {
+		name, caps, result, cursor, fetch, next string
+		total                                   int
+	}{
+		{"compressed", " ESEARCH", "1:1000000,2000000:2000001", "uid:77", "58:77", "uid:57", 1000002},
+		{"gap", " ESEARCH", "1:21,50:100", "37", "2:21", "uid:1", 72},
+		{"legacy", "", "1 5 9 13 17", "9", "1,5,9", "", 5},
+		{"before first", " ESEARCH", "10:20", "uid:5", "", "", 11},
+		{"empty", " ESEARCH", "", "", "", "", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conn, peer := net.Pipe()
+			client := imapclient.New(conn, nil)
+			defer client.Close()
+			defer peer.Close()
+			go func() {
+				defer peer.Close()
+				fmt.Fprintf(peer, "* PREAUTH [CAPABILITY IMAP4rev1%s] ready\r\n", tc.caps)
+				lines := bufio.NewScanner(peer)
+				searched := false
+				for lines.Scan() {
+					tag, cmd, _ := strings.Cut(lines.Text(), " ")
+					switch {
+					case strings.HasPrefix(cmd, "SELECT "):
+						fmt.Fprintf(peer, "* 2000001 EXISTS\r\n* OK [UIDVALIDITY 7] selected\r\n%s OK selected\r\n", tag)
+					case strings.HasPrefix(cmd, "UID SEARCH ") && !searched && strings.Contains(cmd, "invoice") && strings.Contains(cmd, "FLAGGED") && !strings.Contains(cmd, " UID "):
+						searched = true
+						if tc.caps == "" {
+							fmt.Fprintf(peer, "* SEARCH %s\r\n", tc.result)
+						} else {
+							all := ""
+							if tc.result != "" {
+								all = " ALL " + tc.result
+							}
+							fmt.Fprintf(peer, "* ESEARCH (TAG %q) UID%s\r\n", tag, all)
+						}
+						fmt.Fprintf(peer, "%s OK searched\r\n", tag)
+					case tc.fetch != "" && strings.HasPrefix(cmd, "UID FETCH "+tc.fetch+" "):
+						fmt.Fprintf(peer, "* 1 FETCH (UID %s FLAGS (\\Flagged))\r\n%s OK fetched\r\n", strings.FieldsFunc(tc.fetch, func(r rune) bool { return r == ':' || r == ',' })[0], tag)
+					default:
+						fmt.Fprintf(peer, "%s BAD unexpected command %s\r\n", tag, cmd)
+					}
+				}
+			}()
+			if err := client.WaitGreeting(); err != nil {
+				t.Fatal(err)
+			}
+			c := &goExternalIMAPClient{client: client}
+			got, next, total, err := c.FetchSummaries(t.Context(), "INBOX", "invoice", tc.cursor, 20, "starred")
+			if err != nil || next != tc.next || total != tc.total || (len(got) > 0) != (tc.fetch != "") {
+				t.Fatalf("items=%v next=%q total=%d err=%v", got, next, total, err)
+			}
+		})
+	}
+}

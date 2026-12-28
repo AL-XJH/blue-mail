@@ -1,8 +1,8 @@
 import type { APIToken } from "./api-types"
 
-// 旧 Token 未存储 scopes 时等同于全部权限。编辑中的空选择不能这样处理。
+// 旧 Token 迁移时已显式写入 "*"。鉴权只匹配实际存储的范围，空列表没有授权。
 export function storedTokenScopes(token: APIToken) {
-  return !token.scopes?.length || token.scopes.includes("*") ? ["*"] : token.scopes
+  return token.scopes?.includes("*") ? ["*"] : (token.scopes ?? [])
 }
 
 export function apiTokenScopesEqual(a: string[], b: string[]) {
@@ -19,6 +19,7 @@ export function tokenSnapshotChanged(original: APIToken, items: readonly APIToke
     !current ||
     current.name !== original.name ||
     current.disabled !== original.disabled ||
+    current.revoked !== original.revoked ||
     current.expiresAt !== original.expiresAt ||
     !apiTokenScopesEqual(storedTokenScopes(original), storedTokenScopes(current))
   )

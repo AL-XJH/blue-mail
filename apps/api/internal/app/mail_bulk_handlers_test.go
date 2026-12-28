@@ -1240,3 +1240,80 @@ func TestBulkFlagsRecheckMappingsBetweenWrites(t *testing.T) {
 		}
 	}
 }
+
+func TestFolderActionsDistinguishStorageFailuresFromMissingScope(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	user, mb := defaultAdminUserAndMailbox(t, a)
+	check := func(handler http.HandlerFunc, field string, want int) {
+		t.Helper()
+		body := fmt.Sprintf(`{"mailboxId":%q,%s}`, mb.ID, field)
+		r := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+		rec := httptest.NewRecorder()
+		handler(rec, r.WithContext(context.WithValue(r.Context(), userContextKey, user)))
+		if rec.Code != want {
+			t.Errorf("%s: status %d, want %d: %s", field, rec.Code, want, rec.Body)
+		}
+	}
+	const folder = `"folder":"Missing"`
+	const folderID = `"folderId":"missing"`
+	const label = `"labelId":"missing"`
+	check(a.handleReadAllFolder, folder, 404)
+	check(a.handleReadAllFolder, label, 404)
+	check(a.handleClearMailFolder, folderID, 404)
+	for _, table := range []string{"mail_labels", "folders", "mailboxes"} {
+		if _, err := a.db.Exec("ALTER TABLE " + table + " RENAME TO unavailable_" + table); err != nil {
+			t.Fatal(err)
+		}
+		if table == "mail_labels" {
+			check(a.handleReadAllFolder, label, 503)
+			continue
+		}
+		check(a.handleReadAllFolder, folder, 503)
+		check(a.handleClearMailFolder, folderID, 503)
+	}
+}
+
+func TestLocalMutationsRecheckActiveMailboxAfterLockWait(t *testing.T) {
+	for _, action := range []string{"clear", "delete", "single", "archive"} {
+		t.Run(action, func(t *testing.T) {
+			a, mb, trash := seedClearBatch(t, 2)
+			user := benchUser(t, a)
+			handler := a.handleBulkMessageAction
+			body := fmt.Sprintf(`{"ids":["bench-msg-0","bench-msg-1"],"action":%q}`, action)
+			if action == "clear" {
+				handler = a.handleClearMailFolder
+				body = fmt.Sprintf(`{"mailboxId":%q,"folderId":%q}`, mb.ID, trash.ID)
+			} else if action == "single" {
+				body = `{"ids":["bench-msg-0"],"action":"delete"}`
+			}
+			req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+			unlock := sync.OnceFunc(a.lockMaildirMessage("bench-msg-0"))
+			defer unlock()
+			done := make(chan *httptest.ResponseRecorder, 1)
+			go func() {
+				rec := httptest.NewRecorder()
+				handler(rec, req.WithContext(context.WithValue(req.Context(), userContextKey, user)))
+				done <- rec
+			}()
+			waitForMaildirLockWaiters(t, a, "bench-msg-0", 1)
+			disable := "UPDATE mailboxes SET status='disabled' WHERE id=?"
+			if action == "clear" || action == "archive" {
+				disable = "UPDATE domains SET status='disabled' WHERE id=(SELECT domain_id FROM mailboxes WHERE id=?)"
+			}
+			if _, err := a.db.Exec(disable, mb.ID); err != nil {
+				t.Fatal(err)
+			}
+			unlock()
+			rec := <-done
+			var result struct{ Updated, Cleared int }
+			if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil || rec.Code != 200 || result.Updated != 0 || result.Cleared != 0 {
+				t.Errorf("response %d %s", rec.Code, rec.Body)
+			}
+			var n int
+			if err := a.db.QueryRow("SELECT COUNT(*) FROM messages WHERE folder_id=?", trash.ID).Scan(&n); err != nil || n != 2 {
+				t.Errorf("trash count=%d, want 2, err=%v", n, err)
+			}
+		})
+	}
+}

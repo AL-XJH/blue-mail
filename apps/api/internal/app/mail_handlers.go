@@ -119,6 +119,9 @@ type storedMessage struct {
 	// SpamVerdict 记录收信时 MTA/过滤器的判定（X-Spam-Status: Yes），
 	// 用于「垃圾判定」统计；与用户黑名单拦截是两条独立来源。
 	SpamVerdict bool
+	// 仅在本地投递快照中携带，原始 SMTP 头不会随收件副本存入 messages。
+	SuppressVacation bool `json:",omitempty"`
+	VacationReply    bool `json:",omitempty"`
 }
 
 func (a *App) handleMyMailboxes(w http.ResponseWriter, r *http.Request) {
@@ -623,7 +626,10 @@ func (a *App) handleMailMessages(w http.ResponseWriter, r *http.Request) {
 	}
 	mb := access.Mailbox
 	if labelID := strings.TrimSpace(r.URL.Query().Get("labelId")); labelID != "" {
-		if !a.labelBelongsToMailbox(r.Context(), labelID, mb.ID) || !a.mailboxShareCanReadLabel(r.Context(), access, labelID) {
+		if !a.requireMailboxLabel(w, r.Context(), labelID, mb.ID) {
+			return
+		}
+		if !a.mailboxShareCanReadLabel(r.Context(), access, labelID) {
 			respondError(w, http.StatusNotFound, "label not found")
 			return
 		}
@@ -1325,8 +1331,7 @@ func (a *App) handleUpdateMailLabel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	labelID := chi.URLParam(r, "id")
-	if labelID == "" || !a.labelBelongsToMailbox(r.Context(), labelID, mb.ID) {
-		respondError(w, http.StatusNotFound, "label not found")
+	if !a.requireMailboxLabel(w, r.Context(), labelID, mb.ID) {
 		return
 	}
 	var req struct {
@@ -1380,8 +1385,7 @@ func (a *App) handleDeleteMailLabel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	if !a.labelBelongsToMailbox(ctx, labelID, mb.ID) {
-		respondError(w, http.StatusNotFound, "label not found")
+	if !a.requireMailboxLabel(w, ctx, labelID, mb.ID) {
 		return
 	}
 	tx, err := a.db.BeginTx(ctx, nil)
@@ -1485,8 +1489,7 @@ func (a *App) handleRemoveMessageLabel(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	} else {
-		if !a.labelBelongsToMailbox(r.Context(), labelID, msg.MailboxID) {
-			respondError(w, http.StatusNotFound, "label not found")
+		if !a.requireMailboxLabel(w, r.Context(), labelID, msg.MailboxID) {
 			return
 		}
 		if _, err := a.db.ExecContext(r.Context(), `DELETE FROM message_labels WHERE message_id=? AND label_id=?`, msg.ID, labelID); err != nil {
@@ -1513,7 +1516,10 @@ func (a *App) handleMailMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if access.Owner && r.URL.Query().Get("markRead") != "0" && !msg.IsRead && userHasPermission(currentUser(r), PermissionMailOrganize) {
-		if err := a.applyMessageRead(r.Context(), msg, true); err != nil {
+		if _, err := a.setUserMessageFlag(ctx, currentUser(r).ID, msg, "open", nil); errors.Is(err, sql.ErrNoRows) || errors.Is(err, errReadAllScopeChanged) {
+			respondError(w, http.StatusNotFound, "message not found")
+			return
+		} else if err != nil {
 			a.log.Warn("failed to persist read flag", "message_id", msg.ID, "error", err)
 		} else {
 			msg.IsRead = true
@@ -2324,6 +2330,22 @@ func (a *App) recordSMTPRate(ctx context.Context, user *User, mb *Mailbox, recip
 	if err := a.lockUserQuotaRowTx(ctx, tx, user.ID); err != nil {
 		return "", err
 	}
+	chargeID, err := chargeSMTPRateTx(ctx, tx, user, mb, recipients, now)
+	if err != nil {
+		return "", err
+	}
+	if err := tx.Commit(); err != nil {
+		return "", err
+	}
+	return chargeID, nil
+}
+
+// 调用方已锁定用户额度行。假期回复需要把额度、限频和投递任务一起提交。
+func chargeSMTPRateTx(ctx context.Context, tx *sql.Tx, user *User, mb *Mailbox, recipients int, now time.Time) (string, error) {
+	limits := user.Limits
+	if user.Role == "admin" || (limits.SMTPDailyLimit == 0 && limits.SMTPMinuteLimit == 0) {
+		return "", nil
+	}
 	if limits.SMTPDailyLimit > 0 {
 		var used int
 		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(SUM(recipients),0) FROM smtp_send_events WHERE user_id=? AND created_at>=?`, user.ID, now.Add(-24*time.Hour).Format(time.RFC3339Nano)).Scan(&used); err != nil {
@@ -2344,9 +2366,6 @@ func (a *App) recordSMTPRate(ctx context.Context, user *User, mb *Mailbox, recip
 	}
 	chargeID := newID("smtp")
 	if _, err := tx.ExecContext(ctx, `INSERT INTO smtp_send_events(id,user_id,mailbox_id,created_at,recipients) VALUES(?,?,?,?,?)`, chargeID, user.ID, mb.ID, now.Format(time.RFC3339Nano), recipients); err != nil {
-		return "", err
-	}
-	if err := tx.Commit(); err != nil {
 		return "", err
 	}
 	return chargeID, nil
@@ -4075,10 +4094,26 @@ func decodeMessageFlag(r *http.Request, field string) (*bool, error) {
 	return value, nil
 }
 
-func (a *App) handleMarkRead(w http.ResponseWriter, r *http.Request) {
-	msg, err := a.loadMessageForRequest(r, chi.URLParam(r, "id"), false)
+// 在读请求体和等待邮件锁之前，用同一快照确定邮箱归属和标记应同步的账号。
+func (a *App) messageFlagTarget(w http.ResponseWriter, r *http.Request) *MailMessage {
+	msg := &MailMessage{ID: chi.URLParam(r, "id")}
+	var account sql.NullString
+	err := a.db.QueryRowContext(r.Context(), `SELECT m.mailbox_id,`+flagAccountSQL+` FROM messages m WHERE m.id=? AND `+activeFlagOwner, msg.ID, currentUser(r).ID).Scan(&msg.MailboxID, &account)
 	if err != nil {
-		respondError(w, http.StatusNotFound, "message not found")
+		respondMailScopeLookupError(w, "message", err)
+		return nil
+	}
+	if !account.Valid {
+		respondError(w, http.StatusConflict, errExternalMessageAmbiguousAccount.Error())
+		return nil
+	}
+	msg.ExternalAccountID = account.String
+	return msg
+}
+
+func (a *App) handleMarkRead(w http.ResponseWriter, r *http.Request) {
+	msg := a.messageFlagTarget(w, r)
+	if msg == nil {
 		return
 	}
 	value, err := decodeMessageFlag(r, "read")
@@ -4086,24 +4121,26 @@ func (a *App) handleMarkRead(w http.ResponseWriter, r *http.Request) {
 		badRequest(w, err)
 		return
 	}
-	read := true
-	if value != nil {
-		read = *value
+	read, err := a.setUserMessageFlag(r.Context(), currentUser(r).ID, msg, "read", value)
+	if errors.Is(err, sql.ErrNoRows) || errors.Is(err, errReadAllScopeChanged) {
+		respondError(w, http.StatusNotFound, "message not found")
+		return
 	}
-	if err := a.applyMessageRead(r.Context(), msg, read); err != nil {
+	if err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to update message")
 		return
 	}
 	// 外部导入件在本地列表里打开时走的就是这个接口；账号开了「同步已读状态」
 	// 就把 \Seen 推到远端，否则网页读了、手机上还是未读。
-	a.externalIMAPSyncReadStateOnServer(r.Context(), []string{msg.ID}, read)
+	if msg.ExternalAccountID != "" {
+		a.externalIMAPSyncReadStateOnServer(r.Context(), []string{msg.ID}, read)
+	}
 	respondJSON(w, http.StatusOK, map[string]any{"ok": true, "read": read})
 }
 
 func (a *App) handleStar(w http.ResponseWriter, r *http.Request) {
-	msg, err := a.loadMessageForRequest(r, chi.URLParam(r, "id"), false)
-	if err != nil {
-		respondError(w, http.StatusNotFound, "message not found")
+	msg := a.messageFlagTarget(w, r)
+	if msg == nil {
 		return
 	}
 	value, err := decodeMessageFlag(r, "starred")
@@ -4111,19 +4148,19 @@ func (a *App) handleStar(w http.ResponseWriter, r *http.Request) {
 		badRequest(w, err)
 		return
 	}
-	var starred bool
-	if value == nil {
-		starred, err = a.toggleMessageStar(r.Context(), msg)
-	} else {
-		starred = *value
-		err = a.applyMessageStar(r.Context(), msg, starred)
+	starred, err := a.setUserMessageFlag(r.Context(), currentUser(r).ID, msg, "starred", value)
+	if errors.Is(err, sql.ErrNoRows) || errors.Is(err, errReadAllScopeChanged) {
+		respondError(w, http.StatusNotFound, "message not found")
+		return
 	}
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to update message")
 		return
 	}
 	// 外部导入件：星标同样要落到原邮箱，否则手机上看到的还是没有星。
-	a.externalIMAPSyncStarStateOnServer(r.Context(), []string{msg.ID}, starred)
+	if msg.ExternalAccountID != "" {
+		a.externalIMAPSyncStarForAccount(r.Context(), []string{msg.ID}, starred, msg.ExternalAccountID)
+	}
 	respondJSON(w, http.StatusOK, map[string]any{"ok": true, "starred": starred})
 }
 
@@ -5106,10 +5143,25 @@ func (a *App) ensureLabel(ctx context.Context, mailboxID, name, color string) (M
 	return existing, nil
 }
 
-func (a *App) labelBelongsToMailbox(ctx context.Context, labelID, mailboxID string) bool {
-	var count int
-	_ = a.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM mail_labels WHERE id=? AND mailbox_id=?`, labelID, mailboxID).Scan(&count)
-	return count > 0
+func respondMailScopeLookupError(w http.ResponseWriter, kind string, err error) {
+	if errors.Is(err, sql.ErrNoRows) {
+		respondError(w, http.StatusNotFound, kind+" not found")
+		return
+	}
+	respondError(w, http.StatusServiceUnavailable, "failed to load "+kind)
+}
+
+func (a *App) requireMailboxLabel(w http.ResponseWriter, ctx context.Context, labelID, mailboxID string) bool {
+	if labelID == "" {
+		respondError(w, http.StatusNotFound, "label not found")
+		return false
+	}
+	var exists int
+	if err := a.db.QueryRowContext(ctx, "SELECT 1 FROM mail_labels WHERE id=? AND mailbox_id=?", labelID, mailboxID).Scan(&exists); err != nil {
+		respondMailScopeLookupError(w, "label", err)
+		return false
+	}
+	return true
 }
 
 func normalizeLabelName(name string) string {

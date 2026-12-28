@@ -6,8 +6,8 @@ import { Button } from "@/components/ui/button"
 import type { Contact } from "@/lib/api-types"
 import {
   contactSuggestions,
-  currentRecipientSegment,
-  replaceCurrentRecipient,
+  selectedRecipientSegment,
+  insertSuggestedRecipient,
 } from "@/lib/compose-recipients"
 
 type RecipientInputProps = {
@@ -35,24 +35,38 @@ export function RecipientInput({
   contacts,
 }: RecipientInputProps) {
   const [open, setOpen] = React.useState(false)
-  const [selectionStart, setSelectionStart] = React.useState<number | null>(null)
+  const [selection, setSelection] = React.useState<{ start: number; end: number }>()
+  const pendingCaret = React.useRef<{ value: string; caret: number } | null>(null)
   const [active, setActive] = React.useState(0)
   const composingRef = React.useRef(false)
   const inputRef = React.useRef<HTMLInputElement>(null)
   const listboxId = React.useId()
   const optionId = (index: number) => `${listboxId}-option-${index}`
 
-  const segment = React.useMemo(() => currentRecipientSegment(value), [value])
-  // 联想和替换只操作最后一段。光标在前面的收件人内，或选区跨段时不能提交末尾建议。
-  const inLastSegment = selectionStart !== null && selectionStart >= segment.start
-  const suggestions = React.useMemo(
-    () => (inLastSegment ? contactSuggestions(contacts, value, undefined, segment) : []),
-    [contacts, inLastSegment, segment, value]
+  function trackSelection(input: HTMLInputElement) {
+    const { selectionStart: start, selectionEnd: end } = input
+    if (start === null || end === null) return
+    setSelection((prev) => (prev?.start === start && prev.end === end ? prev : { start, end }))
+  }
+
+  const segment = React.useMemo(
+    () => selection && selectedRecipientSegment(value, selection.start, selection.end),
+    [selection, value]
   )
+  const suggestions = React.useMemo(
+    () => (segment ? contactSuggestions(contacts, value, undefined, segment) : []),
+    [contacts, segment, value]
+  )
+
+  React.useLayoutEffect(() => {
+    const next = pendingCaret.current
+    pendingCaret.current = null
+    if (next && value === next.value) inputRef.current?.setSelectionRange(next.caret, next.caret)
+  }, [value, open])
 
   React.useEffect(() => {
     setActive(0)
-  }, [segment])
+  }, [segment?.start, segment?.text])
 
   React.useEffect(() => {
     setActive((index) => (index < suggestions.length ? index : 0))
@@ -60,10 +74,18 @@ export function RecipientInput({
 
   const commit = (contact: Contact) => {
     // 鼠标选择和键盘提交都核对实时选区，避免 selectionchange 尚未派发时误替换。
-    if ((inputRef.current?.selectionStart ?? -1) < segment.start) return
-    const next = replaceCurrentRecipient(value, contact)
+    const input = inputRef.current
+    if (!input || !segment || input.value !== value || composingRef.current) return
+    if (
+      (input.selectionStart ?? -1) < segment.start ||
+      (input.selectionEnd ?? Infinity) > segment.start + segment.text.length
+    )
+      return
+    const next = insertSuggestedRecipient(value, contact, segment)
+    pendingCaret.current = next
     onEdited?.()
-    onChange(next)
+    onChange(next.value)
+    setSelection({ start: next.caret, end: next.caret })
     setOpen(false)
     setActive(0)
     inputRef.current?.focus()
@@ -92,14 +114,14 @@ export function RecipientInput({
         role="combobox"
         value={value}
         onChange={(event) => {
-          setSelectionStart(event.currentTarget.selectionStart)
+          trackSelection(event.currentTarget)
           onEdited?.()
           onChange(event.target.value)
           setOpen(true)
         }}
-        onSelect={(event) => setSelectionStart(event.currentTarget.selectionStart)}
+        onSelect={(event) => trackSelection(event.currentTarget)}
         onFocus={(event) => {
-          setSelectionStart(event.currentTarget.selectionStart)
+          trackSelection(event.currentTarget)
           setOpen(true)
         }}
         onCompositionStart={() => {
@@ -107,12 +129,17 @@ export function RecipientInput({
         }}
         onCompositionEnd={(event) => {
           composingRef.current = false
-          setSelectionStart(event.currentTarget.selectionStart)
+          trackSelection(event.currentTarget)
           onChange(event.currentTarget.value)
           setOpen(true)
         }}
         onKeyDown={(event) => {
-          if (event.nativeEvent.isComposing || composingRef.current) return
+          if (
+            event.nativeEvent.isComposing ||
+            event.nativeEvent.keyCode === 229 ||
+            composingRef.current
+          )
+            return
           if (!expanded) {
             if (event.key === "Escape") {
               setOpen(false)

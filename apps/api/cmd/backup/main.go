@@ -32,7 +32,7 @@ func main() {
 
 func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("usage: backup keygen|create|create-online|restore|import-native|install-native|activate-native|rollback-native|verify-native|maintenance-host|maintenance-host-resolve|maintain-plan|maintain|maintain-status|maintain-recover|preservation-verify|preservation-restore|install|rollback|upload|fetch|discover|publish-index|publish (see docs/backup.md)")
+		return errors.New("usage: backup keygen|create|create-online|verify|restore|import-native|install-native|activate-native|rollback-native|verify-native|maintenance-host|maintenance-host-resolve|maintain-plan|maintain|maintain-status|maintain-recover|preservation-verify|preservation-restore|install|rollback|upload|fetch|discover|inspect-index|publish-index|publish (see docs/backup.md)")
 	}
 	if args[0] == "maintenance-host" {
 		return runMaintenanceHost(ctx, args[1:], stdout, stderr)
@@ -70,6 +70,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	if args[0] == "discover" {
 		return runDiscover(ctx, args[1:], stdout, stderr)
 	}
+	if args[0] == "inspect-index" {
+		return runInspectIndex(ctx, args[1:], stdout)
+	}
 	if args[0] == "publish-index" {
 		return runPublishIndex(ctx, args[1:], stdout, stderr)
 	}
@@ -78,6 +81,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	}
 	if args[0] == "create-online" {
 		return runCreateOnline(ctx, args[1:], stdout, stderr)
+	}
+	if args[0] == "verify" {
+		return runVerify(ctx, args[1:], stdout)
 	}
 	flags := flag.NewFlagSet(args[0], flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
@@ -173,41 +179,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		if (*keyFile == "") == (*passwordFile == "") || *recipient != "" || *input == "" || *output == "" || *expectedHash == "" {
 			return errors.New("restore requires exactly one --identity-file or --password-file, --in, --out and --expected-sha256 from a trusted receipt")
 		}
-		want, err := hex.DecodeString(*expectedHash)
-		if err != nil || len(want) != sha256.Size {
-			return errors.New("invalid expected SHA-256")
-		}
-		var key []byte
-		if *passwordFile != "" {
-			key, err = readBackupPasswordFile(*passwordFile)
-			if err != nil {
-				return err
-			}
-		} else {
-			identityFile, err := os.Open(*keyFile)
-			if err != nil {
-				return errors.New("cannot open recovery key file")
-			}
-			var readErr error
-			key, readErr = io.ReadAll(io.LimitReader(identityFile, 4097))
-			closeErr := identityFile.Close()
-			if readErr != nil || closeErr != nil || len(key) > 4096 {
-				clear(key)
-				return errors.New("cannot read recovery key file")
-			}
-		}
-		defer clear(key)
-		archive, err := os.Open(*input)
-		if err != nil {
-			return errors.New("cannot open backup file")
-		}
-		defer archive.Close()
-		var manifest backup.Manifest
-		if *passwordFile != "" {
-			manifest, err = backup.RestorePassword(ctx, archive, *output, string(key), *expectedHash, limits)
-		} else {
-			manifest, err = backup.Restore(ctx, archive, *output, strings.TrimSpace(string(key)), *expectedHash, limits)
-		}
+		manifest, err := restoreArchive(ctx, *input, *output, *keyFile, *passwordFile, *expectedHash, limits)
 		if err != nil {
 			return err
 		}
@@ -226,6 +198,45 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	default:
 		return errors.New("unknown backup command")
 	}
+}
+
+// The restore and verification commands must agree on credential parsing,
+// trusted receipts and all archive validation, including historical passwords.
+func restoreArchive(ctx context.Context, input, output, keyFile, passwordFile, expectedHash string, limits backup.Limits) (backup.Manifest, error) {
+	want, err := hex.DecodeString(expectedHash)
+	if err != nil || len(want) != sha256.Size {
+		return backup.Manifest{}, errors.New("invalid expected SHA-256")
+	}
+	var key []byte
+	if passwordFile != "" {
+		key, err = readBackupPasswordFile(passwordFile)
+		if err != nil {
+			return backup.Manifest{}, err
+		}
+	} else {
+		identityFile, err := os.Open(keyFile)
+		if err != nil {
+			return backup.Manifest{}, errors.New("cannot open recovery key file")
+		}
+		var readErr error
+		key, readErr = io.ReadAll(io.LimitReader(identityFile, 4097))
+		closeErr := identityFile.Close()
+		if readErr != nil || closeErr != nil || len(key) > 4096 {
+			clear(key)
+			return backup.Manifest{}, errors.New("cannot read recovery key file")
+		}
+	}
+	defer clear(key)
+	archive, err := os.Open(input)
+	if err != nil {
+		return backup.Manifest{}, errors.New("cannot open backup file")
+	}
+	defer archive.Close()
+
+	if passwordFile != "" {
+		return backup.RestorePassword(ctx, archive, output, string(key), expectedHash, limits)
+	}
+	return backup.Restore(ctx, archive, output, strings.TrimSpace(string(key)), expectedHash, limits)
 }
 
 // publish uses a same-filesystem hard link as an atomic no-replace publication.

@@ -127,9 +127,15 @@ func (a *App) checkSchemaReady(ctx context.Context) error {
 	// Resolve the columns used on the login, token and delivery paths in one
 	// round trip. A zero-row projection catches partially migrated tables too,
 	// without fetching account, message or credential data.
-	rows, err := a.db.QueryContext(ctx, `SELECT u.two_factor_last_counter, s.expires_at, c.attempts,
-        t.scopes_json, l.subject_hash, m.mailbox_id, q.status, st.updated_at, o.id
+	rows, err := a.db.QueryContext(ctx, `SELECT u.id,u.email,u.display_name,u.role,u.disabled,u.created_at,u.password_hash,
+        u.two_factor_enabled,u.two_factor_secret,u.two_factor_last_counter,u.mailboxes_created_total,u.mailbox_quota_bonus,
+        mb.user_id,pg.id,pg.name,pg.permissions_json,pg.limits_json,upg.user_id,upg.group_id,
+        s.id,s.user_id,s.token_hash,s.expires_at,s.created_at,c.id,c.user_id,c.token_hash,c.attempts,c.expires_at,c.created_at,
+        t.id,t.user_id,t.token_hash,t.disabled,t.scopes_json,t.last_used_at,t.expires_at,
+        l.scope,l.subject_hash,l.failure_count,l.window_started_at,l.blocked_until,l.updated_at,
+        m.mailbox_id,q.status,st.updated_at,o.id
         FROM users u CROSS JOIN sessions s CROSS JOIN login_challenges c
+        CROSS JOIN mailboxes mb CROSS JOIN permission_groups pg CROSS JOIN user_permission_groups upg
         CROSS JOIN api_tokens t CROSS JOIN login_rate_limits l CROSS JOIN messages m
         CROSS JOIN send_queue q CROSS JOIN system_settings st CROSS JOIN telegram_notification_outbox o
         WHERE 1=0`)

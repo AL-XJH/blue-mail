@@ -321,6 +321,7 @@ func (a *App) handleUpdateDomainCertificate(w http.ResponseWriter, r *http.Reque
 			c.AllowInsecureHTTP = nextAllowInsecure
 		})
 	}
+	a.auditAdmin(r, "certificate.update", "")
 	// 证书文件或访问地址变了才需要让 nginx 重新加载；纯改自动续期开关不需要。
 	if fileWrite != nil || transportChanged {
 		a.applyTLSCertificate(ctx)
@@ -340,6 +341,7 @@ func (a *App) handleRenewDomainCertificate(w http.ResponseWriter, r *http.Reques
 		badRequest(w, err)
 		return
 	}
+	a.auditAdmin(r, "certificate.renew", "")
 	view, err := a.domainCertificateSnapshot(r.Context())
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, "读取域名证书设置失败")

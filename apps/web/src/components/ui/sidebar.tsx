@@ -64,6 +64,8 @@ const SidebarProvider = React.forwardRef<
     defaultOpen?: boolean
     open?: boolean
     onOpenChange?: (open: boolean) => void
+    // 由独立面板或抽屉控制布局时，将快捷键交给实际的开关。
+    onShortcutToggle?: () => void
   }
 >(
   (
@@ -71,6 +73,7 @@ const SidebarProvider = React.forwardRef<
       defaultOpen,
       open: openProp,
       onOpenChange: setOpenProp,
+      onShortcutToggle,
       className,
       style,
       children,
@@ -135,13 +138,13 @@ const SidebarProvider = React.forwardRef<
           !isEditableTarget
         ) {
           event.preventDefault()
-          if (!event.repeat) toggleSidebar()
+          if (!event.repeat) (onShortcutToggle ?? toggleSidebar)()
         }
       }
 
       window.addEventListener("keydown", handleKeyDown)
       return () => window.removeEventListener("keydown", handleKeyDown)
-    }, [toggleSidebar])
+    }, [onShortcutToggle, toggleSidebar])
 
     // Close the mobile drawer when switching to desktop so it does not reappear later.
     React.useEffect(() => {

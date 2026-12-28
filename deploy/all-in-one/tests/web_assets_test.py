@@ -264,21 +264,21 @@ class WebAssetsTest(unittest.TestCase):
             self.assertIn("no-store", response.getheader("Cache-Control", ""))
             self.assertEqual(response.getheader("X-Content-Type-Options"), "nosniff")
             self.assertTrue(response.getheader("Content-Security-Policy"))
-        if split:
-            # Upstream $connection identifies the TCP socket, independently of the client.
-            for prefix in ("/assets/", "/api/connection/"):
-                connections = set()
-                for i in range(12):
-                    path = f"{prefix}{i}.js"
-                    conn.request("GET", path)
-                    response = conn.getresponse()
-                    self.assertEqual(response.status, 200)
-                    connection, uri = response.read().decode().split(":", 1)
-                    self.assertEqual(uri, path)
-                    connections.add(connection)
-                    expected = "immutable" if prefix == "/assets/" else "no-store"
-                    self.assertEqual(response.getheader("Cache-Control"), expected)
-                self.assertEqual(len(connections), 1, prefix)
+        prefixes = ("/assets/", "/api/connection/") if split else ("/api/connection/",)
+        # Upstream $connection identifies the TCP socket, independently of the client.
+        for prefix in prefixes:
+            connections = set()
+            for i in range(12):
+                path = f"{prefix}{i}.js"
+                conn.request("GET", path)
+                response = conn.getresponse()
+                self.assertEqual(response.status, 200)
+                connection, uri = response.read().decode().split(":", 1)
+                self.assertEqual(uri, path)
+                connections.add(connection)
+                expected = "immutable" if prefix == "/assets/" else "no-store"
+                self.assertEqual(response.getheader("Cache-Control"), expected)
+            self.assertEqual(len(connections), 1, prefix)
 
     @unittest.skipUnless(NGINX, "nginx unavailable")
     def test_split_stack_forwarded_protocol(self):

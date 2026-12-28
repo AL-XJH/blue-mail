@@ -17,8 +17,12 @@ curl -fsSL https://raw.githubusercontent.com/AL-XJH/blue-mail/main/install.sh | 
   env BLUE_MAIL_ADMIN_EMAIL=admin@example.com bash
 ```
 
-默认目录为 `/opt/blue-mail`（`BLUE_MAIL_DIR` 可改），当前脚本默认镜像版本为 `v1.1.52`（`BLUE_MAIL_VERSION` 可改）。可设 `BLUE_MAIL_PUBLIC_BASE_URL` 和 `BLUE_MAIL_ADMIN_PASSWORD` 覆盖自动选择的值。
+默认目录为 `/opt/blue-mail`（`BLUE_MAIL_DIR` 可改），默认镜像版本见 [install.sh](../install.sh) 中的 `VERSION`（`BLUE_MAIL_VERSION` 可改）。可设 `BLUE_MAIL_PUBLIC_BASE_URL` 和 `BLUE_MAIL_ADMIN_PASSWORD` 覆盖自动选择的值。
 Web 默认占用宿主 `80` 与 `443`：80 既是网页也是 ACME HTTP-01 的验证入口，443 在证书签好后自动提供 https。宿主端口被占用时用 `BLUE_MAIL_HTTP_PORT` / `BLUE_MAIL_HTTPS_PORT` 改，安装脚本会生成 override 覆盖端口映射。若已有自定义 override，安装器不会覆盖，请手动合并端口设置。
+
+安装器管理 `docker-compose.yml`。请为每个实例使用独立目录。若目录中有优先级更高的 `compose.yaml` 或 `compose.yml`，安装器会在写入前停止。升级时请先核对正在运行的项目及其数据目录，避免切换到空目录启动新实例。
+
+默认端口下，安装器会备份并保留单个自定义覆盖文件，支持 `compose.override.yml`、`compose.override.yaml`、`docker-compose.override.yml` 和 `docker-compose.override.yaml`。若同时存在多个覆盖文件，或非默认端口需要新增端口映射且已有自定义覆盖文件，请先手动合并，并用 `docker compose config --quiet` 校验。
 
 也可以完全手工：
 

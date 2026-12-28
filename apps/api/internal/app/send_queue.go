@@ -298,18 +298,31 @@ func (a *App) sendQueueWorker(ctx context.Context) {
 
 // 与管理端一致，历史行即使状态不一致也以 delivered_at 为准，领取和恢复时再次复核。
 // 重试分支与部分索引共用条件，已耗尽次数的历史记录不参与每轮扫描。
+// next_attempt_at 只是排期。即使历史终态排期已到，也不能重新提交结果未知的报文。
+// 轮询、原子领取和管理员重试共用同一守卫。
+const unknownDeliveryReason = "delivery outcome unknown"
+const interruptedFinalReason = "send attempt interrupted after the last allowed attempt"
+const sendQueueUnknownSQL = "(INSTR(COALESCE(last_error,''),'" + unknownDeliveryReason + "')>0 OR INSTR(COALESCE(last_error,''),'" + interruptedFinalReason + "')>0)"
+
+func (a *App) sendQueueOutcomeSQL(query string) string {
+	if a.config().DBDriver == databaseDriverPostgres {
+		return strings.ReplaceAll(query, "INSTR(", "STRPOS(")
+	}
+	return query
+}
+
 const sendQueueRetryWhere = "status='failed' AND attempt_count<max_attempts"
 const sendQueuePollSQL = `SELECT id FROM (
   SELECT id,next_attempt_at,created_at FROM send_queue WHERE status='queued' AND delivered_at IS NULL AND next_attempt_at<=? AND (lease_until IS NULL OR lease_until<=?)
   UNION ALL
-  SELECT id,next_attempt_at,created_at FROM send_queue WHERE ` + sendQueueRetryWhere + ` AND delivered_at IS NULL AND next_attempt_at<=? AND (lease_until IS NULL OR lease_until<=?)
+  SELECT id,next_attempt_at,created_at FROM send_queue WHERE ` + sendQueueRetryWhere + ` AND delivered_at IS NULL AND next_attempt_at<=? AND (lease_until IS NULL OR lease_until<=?) AND NOT ` + sendQueueUnknownSQL + `
   ORDER BY next_attempt_at,created_at LIMIT 20
  )`
 
 func (a *App) dueSendQueueIDs(ctx context.Context) ([]string, error) {
 	// 两个分支按排期合并，先排除仍有租约的行，领取时再原子复核。
 	now := queueTimestamp(a.now())
-	rows, err := a.db.QueryContext(ctx, sendQueuePollSQL, now, now, now, now)
+	rows, err := a.db.QueryContext(ctx, a.sendQueueOutcomeSQL(sendQueuePollSQL), now, now, now, now)
 	if err != nil {
 		return nil, err
 	}
@@ -435,7 +448,7 @@ func (a *App) recoverStaleSendQueueItems(ctx context.Context) error {
 			// 最后一次尝试时进程崩了，没有投递标记 —— 结果未知。
 			// 以前这类行永远停在 sending（查询里被 attempt_count<max_attempts 过滤掉），
 			// 既不发也不报失败。这里收尾成 failed，交给人工/审计。
-			a.failSendQueueRow(ctx, item, "send attempt interrupted after the last allowed attempt")
+			a.failSendQueueRow(ctx, item, interruptedFinalReason)
 			continue
 		}
 		res, err = a.db.ExecContext(ctx, `UPDATE send_queue SET status=?,next_attempt_at=?,last_error=?,updated_at=?,lease_owner='',lease_token='',lease_until=NULL WHERE id=? AND status=? AND delivered_at IS NULL AND lease_token=?`, sendQueueStatusQueued, now, "send attempt interrupted", now, item.ID, sendQueueStatusSending, item.LeaseToken)
@@ -585,7 +598,12 @@ func (a *App) processSendQueueItem(ctx context.Context, id string) {
 		a.releaseUnsentClaim(ctx, item.ID, item.LeaseToken)
 		return
 	}
-	result, err := sendSMTPWithConfig(*cfg, item.MailFrom, item.Recipients, item.MIMEBytes)
+	envelopeFrom := item.MailFrom
+	if item.Source == sendSourceVacation {
+		// RFC 3834 §3.3：信封使用空反向路径，保留队列中的邮箱身份用于鉴权和审计。
+		envelopeFrom = ""
+	}
+	result, err := sendSMTPWithConfig(*cfg, envelopeFrom, item.Recipients, item.MIMEBytes)
 	leaseGone := false
 	select {
 	case <-leaseLost:
@@ -704,7 +722,7 @@ func (a *App) recordRejectedSendRecipients(ctx context.Context, item sendQueueIt
 	return a.recordRejectedSendRecipientsInDB(ctx, a.db, item, rejected, now)
 }
 
-func (a *App) recordRejectedSendRecipientsInDB(ctx context.Context, db dbExecutor, item sendQueueItem, rejected map[string]string, now string) error {
+func (a *App) recordRejectedSendRecipientsInDB(ctx context.Context, db deliveryEventDB, item sendQueueItem, rejected map[string]string, now string) error {
 	args := make([]any, 0, min(len(rejected), deliveryEventBatchSize)*deliveryEventColumns)
 	var firstErr error
 	flush := func() {
@@ -727,7 +745,7 @@ func (a *App) recordRejectedSendRecipientsInDB(ctx context.Context, db dbExecuto
 	return firstErr
 }
 
-func (a *App) recordSMTPRejectionBatch(ctx context.Context, db dbExecutor, queueID string, args []any) error {
+func (a *App) recordSMTPRejectionBatch(ctx context.Context, db deliveryEventDB, queueID string, args []any) error {
 	err := a.insertDeliveryEventBatch(ctx, db, args)
 	if err == nil {
 		return nil
@@ -846,6 +864,9 @@ func (a *App) sendQueueSenderActive(ctx context.Context, item sendQueueItem) (bo
 	if err != nil || from != item.MailFrom {
 		return false, err
 	}
+	if item.Source == sendSourceVacation {
+		return a.vacationRelayActive(ctx, &user, mb, item)
+	}
 	if isRuleForwardSource(item.Source) {
 		if !userHasPermission(&user, PermissionMailRules) || !userHasPermission(&user, PermissionMailAccess) || !userHasPermission(&user, PermissionMailRead) {
 			return false, nil
@@ -874,7 +895,7 @@ func (a *App) claimSendQueueItem(ctx context.Context, id string) (sendQueueItem,
 		return sendQueueItem{}, err
 	}
 	defer tx.Rollback()
-	res, err := tx.ExecContext(ctx, `UPDATE send_queue SET status=?,attempt_count=attempt_count+1,updated_at=?,lease_owner=?,lease_token=?,lease_until=? WHERE id=? AND (status=? OR (status=? AND attempt_count<max_attempts)) AND delivered_at IS NULL AND next_attempt_at<=? AND (lease_until IS NULL OR lease_until<=?)`, sendQueueStatusSending, now, a.workerID, leaseToken, leaseUntil, id, sendQueueStatusQueued, sendQueueStatusFailed, now, now)
+	res, err := tx.ExecContext(ctx, `UPDATE send_queue SET status=?,attempt_count=attempt_count+1,updated_at=?,lease_owner=?,lease_token=?,lease_until=? WHERE id=? AND (status=? OR (status=? AND attempt_count<max_attempts AND NOT `+a.sendQueueOutcomeSQL(sendQueueUnknownSQL)+`)) AND delivered_at IS NULL AND next_attempt_at<=? AND (lease_until IS NULL OR lease_until<=?)`, sendQueueStatusSending, now, a.workerID, leaseToken, leaseUntil, id, sendQueueStatusQueued, sendQueueStatusFailed, now, now)
 	if err != nil {
 		return sendQueueItem{}, err
 	}
@@ -939,8 +960,8 @@ func (a *App) claimSendQueueItem(ctx context.Context, id string) (sendQueueItem,
 // allowed attempt」——同样是结果未知，必须和 delivery outcome unknown 同等对待，
 // 否则队列行会渲染可点的「重试」，用户一点就重复投递。
 func sendQueueFailureOutcomeUnknown(lastError string) bool {
-	return strings.Contains(lastError, "delivery outcome unknown") ||
-		strings.Contains(lastError, "send attempt interrupted after the last allowed attempt")
+	return strings.Contains(lastError, unknownDeliveryReason) ||
+		strings.Contains(lastError, interruptedFinalReason)
 }
 
 func (a *App) markSendQueueFailed(ctx context.Context, item sendQueueItem, sendErr error) {
@@ -1086,6 +1107,22 @@ func sendAuditInputFromQueue(item sendQueueItem, errorText string) sendAuditInpu
 }
 
 func (a *App) recordSendAudit(ctx context.Context, event, status string, in sendAuditInput) {
+	tx, err := a.db.BeginTx(ctx, nil)
+	if err != nil {
+		a.log.Warn("failed to start send audit transaction", "event", event, "error", err)
+		return
+	}
+	defer tx.Rollback()
+	if err := a.insertSendAuditTx(ctx, tx, event, status, in); err != nil {
+		a.log.Warn("failed to record send audit", "event", event, "error", err)
+		return
+	}
+	if err := tx.Commit(); err != nil {
+		a.log.Warn("failed to commit send audit", "event", event, "error", err)
+	}
+}
+
+func (a *App) insertSendAuditTx(ctx context.Context, tx *sql.Tx, event, status string, in sendAuditInput) error {
 	source := strings.TrimSpace(in.Source)
 	if source == "" {
 		source = "unknown"
@@ -1093,25 +1130,16 @@ func (a *App) recordSendAudit(ctx context.Context, event, status string, in send
 	id := newID("audit")
 	createdAt := a.now().UTC()
 	item := SendAuditEvent{ID: id, QueueID: in.QueueID, MailboxID: in.MailboxID, SentMessageID: in.SentMessageID, Source: source, Event: event, Status: status, MailFrom: normalizeEmail(in.MailFrom), HeaderFrom: normalizeEmail(in.HeaderFrom), Recipients: dedupeRecipientAddresses(in.Recipients), Error: in.Error, CreatedAt: createdAt}
-	tx, err := a.db.BeginTx(ctx, nil)
-	if err != nil {
-		a.log.Warn("failed to start send audit transaction", "event", event, "error", err)
-		return
-	}
-	defer tx.Rollback()
 	if _, err := tx.ExecContext(ctx, `INSERT INTO send_audit_events(id,queue_id,user_id,mailbox_id,sent_message_id,source,event,status,mail_from,header_from,recipients_json,error,created_at)
 		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`, id, in.QueueID, in.UserID, in.MailboxID, in.SentMessageID, source, event, status, item.MailFrom, item.HeaderFrom, jsonEncode(item.Recipients), in.Error, queueTimestamp(createdAt)); err != nil {
-		a.log.Warn("failed to record send audit", "event", event, "error", err)
-		return
+		return err
 	}
 	if err := a.enqueueStatusWebhook(ctx, tx, "audit:"+id, "send."+event, in.MailboxID, item); err != nil {
 		// webhook 只是外发通知，入队失败不能把审计行一起回滚：
 		// 审计是本地唯一可信记录，丢了就查不到这封信发生过什么。
 		a.log.Warn("failed to enqueue send status webhook", "event", event, "error", err)
 	}
-	if err := tx.Commit(); err != nil {
-		a.log.Warn("failed to commit send audit", "event", event, "error", err)
-	}
+	return nil
 }
 
 func (a *App) sendQueueDeliveredMarkerPath(id string) string {

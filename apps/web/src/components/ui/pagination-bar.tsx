@@ -16,11 +16,14 @@ export function PaginationBar({
 }) {
   const [draft, setDraft] = React.useState(String(page))
   const errorId = React.useId()
-  React.useEffect(() => setDraft(String(page)), [page, totalPages, totalItems])
+  // 轮询时总数变化只重新校验目标页，不覆盖正在输入的页码。
+  const canJump = totalPages > 2
+  React.useEffect(() => setDraft(String(page)), [page, canJump])
   if (totalPages <= 1) return null
 
-  const target = Number(draft)
-  const valid = /^\d+$/.test(draft) && target >= 1 && target <= totalPages
+  const digits = draft.trim().replace(/[０-９]/g, (digit) => String(digit.charCodeAt(0) - 0xff10))
+  const target = Number(digits)
+  const valid = /^\d+$/.test(digits) && target >= 1 && target <= totalPages
   function jump() {
     if (!valid) return
     setDraft(String(target))
@@ -52,7 +55,7 @@ export function PaginationBar({
             {uiText("下一页")}
           </Button>
         </div>
-        {totalPages > 2 && (
+        {canJump && (
           <div className="flex items-center gap-2">
             <Input
               className="h-8 w-16 px-2 text-center tabular-nums text-foreground"
@@ -87,7 +90,7 @@ export function PaginationBar({
           </div>
         )}
       </div>
-      {totalPages > 2 && !valid && (
+      {canJump && !valid && (
         <span id={errorId} role="status" className="w-full text-destructive">
           {uiText("请输入 1 到 {0} 之间的整数", [String(totalPages)])}
         </span>

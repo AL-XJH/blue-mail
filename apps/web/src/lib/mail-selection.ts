@@ -65,6 +65,21 @@ export function finishBulkSelection(
   }
 }
 
+// 行上的组合点击与键盘勾选共用现有复选框的区间语义。普通空格仍打开邮件，
+// Ctrl/Cmd+X 等系统快捷键不参与勾选。
+export function mailRowSelectionAction(
+  event: Pick<MouseEvent, "shiftKey" | "ctrlKey" | "metaKey" | "altKey"> & { key?: string }
+) {
+  if (event.altKey) return
+  if (event.key === undefined) {
+    if (event.shiftKey) return "range"
+    if (event.ctrlKey || event.metaKey) return "toggle"
+  } else if (!event.ctrlKey && !event.metaKey) {
+    if (event.shiftKey && event.key === " ") return "range"
+    if (!event.shiftKey && event.key.toLowerCase() === "x") return "toggle"
+  }
+}
+
 // 以邮件 ID 定位起点。刷新插入新邮件后，旧行号可能已经指向另一封邮件。
 export function toggleMailSelection(
   selection: MailSelection,
@@ -219,4 +234,42 @@ export function nextUnreadOnPage<T extends Pick<MailMessage, "id" | "isRead" | "
     if (row) return row
   }
   return rows.find(unread)
+}
+
+// 会话由服务端按时间升序排列。先展示正在读的邮件附近的几封，靠近首尾时
+// 由另一侧补足。直接保留原行，跨页打开草稿时仍需它的 folder 和 mailboxId。
+export function readerThreadWindow<T extends { id: string }>(
+  items: readonly T[],
+  selectedId: string,
+  limit: number
+) {
+  const index = items.findIndex((item) => item.id === selectedId)
+  if (index < 0 || items.length < 2) return { rows: [], remaining: 0 }
+  const count = Math.min(limit, items.length - 1)
+  const start = Math.max(0, Math.min(index - Math.ceil(count / 2), items.length - count - 1))
+  const rows = items.slice(start, index).concat(items.slice(index + 1, start + count + 1))
+  return { rows, remaining: items.length - 1 - count }
+}
+
+// 会话与当前页的排序和范围不同。只统计其他未读来信，跳过草稿，
+// 优先从当前邮件往后阅读，末尾再回到最早的未读项。
+export function threadUnread<T extends Pick<MailMessage, "id" | "folder" | "isRead">>(
+  rows: readonly T[],
+  selectedId: string
+) {
+  let first: T | undefined
+  let next: T | undefined
+  let count = 0
+  let found = false
+  for (const row of rows) {
+    if (row.id === selectedId) {
+      found = true
+      continue
+    }
+    if (row.isRead !== false || row.folder === "Drafts") continue
+    count++
+    first ??= row
+    if (found) next ??= row
+  }
+  return found ? { count, next: next ?? first } : { count: 0, next: undefined }
 }

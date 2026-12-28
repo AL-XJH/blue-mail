@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="referrer" content="no-referrer" />
+    <meta name="theme-color" content="#176af9" />
+    <title>暂时无法连接 · Blue Mail</title>
+    <link rel="icon" href="/pwa-192.png" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <style>
+      body {
+        margin: 0;
+        min-height: 100vh;
+        min-height: 100dvh;
+        display: grid;
+        place-items: center;
+        background: #f9fafb;
+        color: #151b28;
+        font:
+          1rem/1.6 system-ui,
+          sans-serif;
+        text-align: center;
+      }
+      main {
+        padding: 1.5rem;
+      }
+      h1 {
+        margin: 1rem 0 0.5rem;
+        font-size: 1.375rem;
+      }
+      p {
+        margin: 0 0 1.5rem;
+        color: #526071;
+      }
+      a {
+        display: inline-block;
+        border-radius: 4px;
+        padding: 0.65rem 1.5rem;
+        color: #fff;
+        background: #151b28;
+        text-decoration: none;
+      }
+      a:focus-visible {
+        outline: 3px solid #176af9;
+        outline-offset: 3px;
+      }
+      @media (prefers-color-scheme: dark) {
+        body {
+          background: #131722;
+          color: #f9fafb;
+        }
+        p {
+          color: #b8c3d4;
+        }
+        a {
+          background: #f9fafb;
+          color: #151b28;
+        }
+      }
+    </style>
+    <script defer src="/offline.js"></script>
+  </head>
+  <body>
+    <main>
+      <img src="/pwa-192.png" alt="Blue Mail" width="64" height="64" />
+      <h1>暂时无法连接邮箱</h1>
+      <p>查看和收发邮件需要网络连接。<br />请检查网络后重试。</p>
+      <a href="">重新连接</a>
+    </main>
+  </body>
+</html>

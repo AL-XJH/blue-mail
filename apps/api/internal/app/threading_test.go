@@ -203,3 +203,30 @@ func TestMalformedMessageIDCannotClaimReferenceOrExactSearch(t *testing.T) {
 		}
 	}
 }
+
+func TestThreadReferencesIgnoreComments(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	_, mb := defaultAdminUserAndMailbox(t, a)
+	inbox := reconcileTestFolder(t, a, mb.ID, "Inbox", "inbox")
+	for _, name := range []string{"comment", "parent"} {
+		id := insertSearchProbeMessage(t, a, mb.ID, inbox, "<"+name+"@example.test>", name, nil, nil)
+		if _, err := a.db.Exec("UPDATE messages SET thread_id=? WHERE id=?", name+"-thread", id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct{ refs, parents, wantHeader string }{
+		{`<root@example.test>(forwarded by <comment@example.test> )<parent@example.test>`, "", "<root@example.test> <parent@example.test>"},
+		{`<parent@example.test> (see (ignored \) ) <comment@example.test> )`, "", "<parent@example.test>"},
+		{`<parent@example.test> (unclosed <comment@example.test> `, "", "<parent@example.test>"},
+		{"<root@example.test>", `(from comment@example.test )<parent@example.test>`, "<root@example.test>"},
+	} {
+		got, err := a.resolveThreadID(t.Context(), mb.ID, "<reply@example.test>", tc.parents, tc.refs)
+		if err != nil || got != "parent-thread" {
+			t.Errorf("%+v thread=%q err=%v", tc, got, err)
+		}
+		if header := normalizeReferencesHeader(tc.refs); header != tc.wantHeader {
+			t.Errorf("rebuilt references=%q want=%q", header, tc.wantHeader)
+		}
+	}
+}

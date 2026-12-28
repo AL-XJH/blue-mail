@@ -788,3 +788,92 @@ func TestBackupDiscoveryConcurrentAdmission(t *testing.T) {
 		})
 	}
 }
+
+func TestBackupDiscoveryEmptyFilteredInventory(t *testing.T) {
+	f := newDiscoveryFixture(t, "s3")
+	f.a.backupDiscoverIndexes = func(context.Context, storage.Destination, []byte, storage.Credentials) ([]storage.RecoveryIndexEntry, error) {
+		return []storage.RecoveryIndexEntry{}, nil
+	}
+	job := f.create(t, "discovery-empty-0001")
+	f.run(t, job)
+	path := "/api/admin/backups/jobs/" + job.ID + "/discovery?"
+	for _, q := range []string{"", "from=2026-01-01", "minBytes=1", "sha256=" + f.entry.SHA256} {
+		var out struct {
+			Items      []backupDiscoveryItem
+			Total      *int
+			NextCursor string
+		}
+		if code := f.client.do("GET", path+q, nil, &out); code != 200 || out.Items == nil || len(out.Items) != 0 || out.Total == nil || *out.Total != 0 || out.NextCursor != "" {
+			t.Errorf("%s code=%d out=%+v", q, code, out)
+		}
+	}
+	for _, q := range []string{"minBytes=-1", "from=invalid", "cursor=bad"} {
+		if code := f.client.do("GET", path+q, nil, nil); code != 400 {
+			t.Errorf("%s code=%d", q, code)
+		}
+	}
+}
+
+func TestBackupDiscoverySourceSummary(t *testing.T) {
+	f := newDiscoveryFixture(t, "s3")
+	entries := discoveryFixtureEntries(t, f, 70)
+	for i := range entries {
+		entries[i].DestinationID = []string{"archive-a", "archive-b"}[i%2]
+		if i%2 == 1 {
+			entries[i].Bytes++
+		}
+	}
+	f.a.backupDiscoverIndexes = func(context.Context, storage.Destination, []byte, storage.Credentials) ([]storage.RecoveryIndexEntry, error) {
+		return entries, nil
+	}
+	job := f.create(t, "discovery-sources-0001")
+	f.run(t, job)
+	path := "/api/admin/backups/jobs/" + job.ID + "/discovery?"
+	type page struct {
+		Items      []backupDiscoveryItem
+		Total      int
+		TotalBytes *int64
+		Sources    []backupDiscoverySource
+		NextCursor string
+	}
+	get := func(q string) page {
+		t.Helper()
+		var out page
+		if status := f.client.do("GET", path+q, nil, &out); status != 200 {
+			t.Fatalf("%s status=%d", q, status)
+		}
+		return out
+	}
+	q := "from=" + url.QueryEscape(entries[2].CompletedAt.Format(time.RFC3339Nano)) + "&originalDestinationId=archive-b"
+	first := get(q + "&includeSummary=true")
+	if first.Total != 34 || len(first.Items) != 32 || first.NextCursor == "" || first.TotalBytes == nil || *first.TotalBytes != 34*entries[1].Bytes || len(first.Sources) != 2 {
+		t.Fatalf("bad summary %+v", first)
+	}
+	for i, s := range first.Sources {
+		if s.OriginalDestinationID != entries[i].DestinationID || s.Count != 34 || s.Bytes != 34*entries[i].Bytes || !s.LatestCompletedAt.Equal(entries[68+i].CompletedAt) {
+			t.Fatalf("bad source %+v", s)
+		}
+	}
+	last := get(q + "&cursor=" + first.NextCursor)
+	if len(last.Items) != 2 || last.NextCursor != "" || last.Total != 34 || last.TotalBytes != nil || last.Sources != nil {
+		t.Fatal("last page", last)
+	}
+	for i, item := range append(first.Items, last.Items...) {
+		if item.ID != discoveryEntryID(entries[3+2*i]) {
+			t.Fatal("wrong item", i)
+		}
+	}
+	all := get("includeSummary=true")
+	if all.Total != 70 || len(all.Sources) != 2 || all.TotalBytes == nil || *all.TotalBytes != 35*(entries[0].Bytes+entries[1].Bytes) || get("cursor=" + all.NextCursor).Items[0].ID != discoveryEntryID(entries[32]) {
+		t.Fatal("unfiltered summary")
+	}
+	empty := get("includeSummary=true&maxBytes=0")
+	if empty.Sources == nil || len(empty.Sources) != 0 || empty.TotalBytes == nil || *empty.TotalBytes != 0 || empty.Total != 0 {
+		t.Fatal(empty)
+	}
+	for _, bad := range []string{"originalDestinationId=", "originalDestinationId=bad/path", q + "&originalDestinationId=archive-b", "includeSummary=1", "includeSummary=true&includeSummary=false", "cursor=" + first.NextCursor, strings.Replace(q, "archive-b", "archive-a", 1) + "&cursor=" + first.NextCursor} {
+		if status := f.client.do("GET", path+bad, nil, nil); status != 400 {
+			t.Errorf("%s status=%d", bad, status)
+		}
+	}
+}

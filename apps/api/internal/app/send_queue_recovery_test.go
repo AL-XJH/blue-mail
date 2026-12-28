@@ -444,3 +444,47 @@ func TestSendQueueDisablingRelayDuringClaimRefundsAttempt(t *testing.T) {
 		t.Fatalf("resumed=%s attempts=%d", status, n)
 	}
 }
+
+func TestSendQueueDueUnknownOutcomeCannotBeReplayed(t *testing.T) {
+	smtp := startQueueFakeSMTP(t)
+	a, id := queueFixture(t, smtp)
+	ts, admin := loginTelegramTestAdmin(t, a)
+	defer ts.Close()
+	// Legacy rows can retain MIME even after a lost final response. An old
+	// next_attempt_at sentinel must never eventually authorize a resend.
+	for _, reason := range []string{"smtp: delivery outcome unknown: EOF", "send attempt interrupted after the last allowed attempt"} {
+		if _, err := a.db.Exec("UPDATE send_queue SET status='failed',attempt_count=1,last_error=?,next_attempt_at='' WHERE id=?", reason, id); err != nil {
+			t.Fatal(err)
+		}
+		if ids, err := a.dueSendQueueIDs(t.Context()); err != nil || len(ids) != 0 {
+			t.Errorf("unknown task selected: %v err=%v", ids, err)
+		}
+		var page struct {
+			Items      []AdminDeliveryQueueItem
+			TotalCount int
+		}
+		path := "/api/admin/delivery-queue?queueId=" + id
+		if code := admin.do("GET", path+"&retryState=terminal", nil, &page); code != 200 || page.TotalCount != 1 || len(page.Items) != 1 || page.Items[0].RetryState != "terminal" || page.Items[0].DeliveryState != "" || page.Items[0].RetryBlockedReason != "outcome_unknown" {
+			t.Errorf("terminal response: %d %+v", code, page)
+		}
+		if code := admin.do("GET", path+"&deliveryState=ready", nil, &page); code != 200 || page.TotalCount != 0 {
+			t.Errorf("ready response: %d %+v", code, page)
+		}
+		a.processSendQueueItem(t.Context(), id)
+		if status, n, last, _ := queueRow(t, a, id); status != "failed" || n != 1 || last != reason {
+			t.Fatalf("status=%s attempts=%d last=%q", status, n, last)
+		}
+	}
+	if sessions, _ := smtp.snapshot(); len(sessions) != 0 {
+		t.Fatalf("sent unknown message: %+v", sessions)
+	}
+	if _, err := a.db.Exec("UPDATE send_queue SET last_error='451 temporary' WHERE id=?", id); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.processDueSendQueue(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, accepted := smtp.snapshot(); accepted != 1 {
+		t.Fatalf("ordinary retry accepted=%d", accepted)
+	}
+}

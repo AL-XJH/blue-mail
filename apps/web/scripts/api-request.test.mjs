@@ -403,6 +403,7 @@ test("token operations reject missing receipts, wrong IDs and malformed metadata
   const item = {
     id: "one",
     name: "Integration",
+    revoked: false,
     scopes: ["messages:read"],
     disabled: false,
     createdAt: "2026-01-01T00:00:00Z",
@@ -427,7 +428,7 @@ test("token operations reject missing receipts, wrong IDs and malformed metadata
   await assert.rejects(api.createApiToken(payload), { status: 0 })
   response = Response.json({ ...item, id: "another" })
   await assert.rejects(api.updateApiToken(item.id, {}), { status: 0 })
-  for (const bad of [null, {}, { id: "" }, { scopes: [{}] }, { disabled: 1 }, { expiresAt: "?" }]) {
+  for (const bad of [null, {}, { id: "" }, { scopes: [{}] }, { disabled: 1 }, { expiresAt: "?" }, { revoked: 1 }, { revoked: true }]) {
     const malformed = bad && Object.keys(bad).length ? { ...item, ...bad } : bad
     response = Response.json({ items: [malformed] })
     await assert.rejects(api.apiTokens(), { status: 0 })
@@ -992,4 +993,102 @@ test("offline domain deletion is not queued and a late failure cannot refresh a 
   rejectRequest(new TypeError("offline"))
   await pending
   assert.equal(client.getQueryState(key).isInvalidated, false)
+})
+
+test("queue filters preserve explicit false and cannot turn task IDs into extra parameters", async (t) => {
+  const paths = []
+  mockRequest(t, (path) => {
+    paths.push(new URL(path, "https://example.org"))
+    return Response.json({ items: [], totalCount: 0, truncated: true })
+  })
+  const data = await api.adminDeliveryQueue({
+    queueId: "  test#1&status=delivered  ",
+    hasSmtpRejections: false,
+    queueType: "send",
+    deliveryState: "backoff",
+    status: "all",
+    page: 1,
+  })
+  assert.equal(data.truncated, true)
+  assert.equal(paths[0].pathname, "/api/admin/delivery-queue")
+  assert.deepEqual(Object.fromEntries(paths[0].searchParams), {
+    queueId: "test#1&status=delivered", hasSmtpRejections: "false", queueType: "send",
+    deliveryState: "backoff", page: "1",
+  })
+  await api.adminDeliveryQueue({ queueId: " ", queueType: "all", retryState: "terminal" })
+  assert.equal(paths[1].search, "?retryState=terminal")
+})
+
+test("token write receipts must confirm the requested grants, expiry and enabled state", async (t) => {
+  const item = {
+    id: "one",
+    name: "Integration",
+    scopes: ["messages:send", "messages:read"],
+    disabled: false,
+    revoked: false,
+    lastUsedAt: undefined,
+    createdAt: "2026-01-01T00:00:00Z",
+    updatedAt: "2026-01-01T00:00:00Z",
+    expiresAt: "2099-01-01T00:00:00Z",
+  }
+  let body
+  mockRequest(t, () => Response.json(body))
+  const request = {
+    name: item.name,
+    expiresAt: "2099-01-01T08:00:00+08:00",
+    scopes: ["messages:read", "messages:send"],
+  }
+  for (const change of [
+    { scopes: ["*"] },
+    { scopes: null },
+    { scopes: ["messages:read"] },
+    { disabled: true },
+    { expiresAt: "2099-01-02T00:00:00Z" },
+    { expiresAt: undefined },
+    { name: "Other" },
+  ]) {
+    body = { ...item, ...change }
+    await assert.rejects(api.updateApiToken(item.id, { ...request, disabled: false }), { status: 0 })
+    body = { item: body, token: "one-time" }
+    await assert.rejects(api.createApiToken(request), { status: 0 })
+  }
+  body = item
+  await assert.rejects(api.updateApiToken(item.id, { disabled: true }), { status: 0 })
+  assert.deepEqual(await api.updateApiToken(item.id, request), item)
+  body = { item, token: "one-time" }
+  assert.deepEqual(await api.createApiToken(request), body)
+})
+
+test("signature forms only reset after a matching receipt, including partial edits", async (t) => {
+  const form = { name: "Work", content: "Ada\nBlue", mailboxId: "box", isDefault: false }
+  const item = { ...form, id: "s1" }
+  let response
+  mockRequest(t, () => response)
+  for (const write of [
+    () => api.createSignature(form),
+    () => api.updateSignature(item.id, { content: form.content }),
+    () => api.setDefaultSignature(item.id),
+    () => api.deleteSignature(item.id),
+  ]) {
+    response = new Response(null, { status: 204 })
+    await assert.rejects(write(), { status: 0 })
+    response = Response.json({ ok: false })
+    await assert.rejects(write(), { status: 0 })
+  }
+  for (const change of [{ mailboxId: "" }, { isDefault: true }, { content: "Different" }, { name: "" }]) {
+    response = Response.json({ ...item, ...change })
+    await assert.rejects(api.createSignature(form), { status: 0 })
+  }
+  response = Response.json(item)
+  await assert.rejects(api.setDefaultSignature(item.id), { status: 0 })
+  response = Response.json(item)
+  await assert.rejects(api.updateSignature("s2", form), { status: 0 })
+  response = Response.json(item)
+  assert.deepEqual(await api.createSignature({ ...form, name: " Work ", content: "\nAda\nBlue " }), item)
+  response = Response.json(item)
+  assert.deepEqual(await api.updateSignature(item.id, { isDefault: false }), item)
+  response = Response.json({ ...item, isDefault: true })
+  assert.equal((await api.setDefaultSignature(item.id)).isDefault, true)
+  response = Response.json({ ok: true })
+  assert.equal((await api.deleteSignature(item.id)).ok, true)
 })

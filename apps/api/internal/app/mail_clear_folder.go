@@ -39,7 +39,7 @@ func (a *App) handleClearMailFolder(w http.ResponseWriter, r *http.Request) {
 	}
 	mb, err := a.mailboxForCurrentUserWithID(r, string(req.MailboxID))
 	if err != nil {
-		respondError(w, http.StatusNotFound, "mailbox not found")
+		respondMailScopeLookupError(w, "mailbox", err)
 		return
 	}
 	ctx := withExternalIMAPFolderSnapshotCache(r.Context())
@@ -57,7 +57,11 @@ func (a *App) handleClearMailFolder(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		account, err := a.externalIMAPAccountByID(ctx, externalID)
-		if err != nil || account.UserID != currentUser(r).ID || account.MailboxID != mb.ID {
+		if err != nil {
+			respondMailScopeLookupError(w, "external account", err)
+			return
+		}
+		if account.UserID != currentUser(r).ID || account.MailboxID != mb.ID {
 			respondError(w, http.StatusNotFound, "external account not found")
 			return
 		}
@@ -114,7 +118,7 @@ func (a *App) handleClearMailFolder(w http.ResponseWriter, r *http.Request) {
 		}
 		folder, err = a.folderByID(ctx, folderID, mb.ID)
 		if err != nil {
-			respondError(w, http.StatusNotFound, "folder not found")
+			respondMailScopeLookupError(w, "folder", err)
 			return
 		}
 		if !clearableFolder(folder) {
@@ -324,7 +328,7 @@ func (a *App) clearFilelessLocalBatch(ctx context.Context, mailboxID, folderID s
 	}
 	defer tx.Rollback()
 	versions := strings.TrimSuffix(strings.Repeat("(?,?,?),", len(items)), ",")
-	res, err := tx.ExecContext(ctx, `DELETE FROM messages WHERE mailbox_id=? AND folder_id=? AND raw_path=''
+	res, err := execMaildirMutation(ctx, tx, true, `DELETE FROM messages WHERE mailbox_id=? AND folder_id=? AND raw_path=''
  AND (id,imap_uid,imap_modseq) IN (VALUES `+versions+`)
  AND NOT EXISTS (SELECT 1 FROM external_imap_messages WHERE local_message_id=messages.id)
  AND NOT EXISTS (SELECT 1 FROM scheduled_sends WHERE draft_id=messages.id)`, args...)

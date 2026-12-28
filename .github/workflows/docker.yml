@@ -50,6 +50,9 @@ jobs:
       - name: Build web
         run: pnpm --dir apps/web run build
 
+      - name: Check web bundle dependencies and size
+        run: node --experimental-vm-modules apps/web/scripts/check-bundle.mjs
+
       - name: Setup Go
         uses: actions/setup-go@v7
         with:

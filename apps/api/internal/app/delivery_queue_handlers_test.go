@@ -417,3 +417,69 @@ func TestAdminDeliveryQueueFiltersDeliveryState(t *testing.T) {
 		t.Fatalf("invalid state: %d", code)
 	}
 }
+
+func TestAdminDeliveryQueueFiltersReadyAge(t *testing.T) {
+	a := newTelegramTestApp(t)
+	stopTestWorkers(a)
+	ts, admin := loginTelegramTestAdmin(t, a)
+	defer ts.Close()
+	now := a.now().UTC().Truncate(time.Second)
+	a.setNow(func() time.Time { return now })
+	stamp := func(d time.Duration) string { return queueTimestamp(now.Add(d)) }
+	user, mb := defaultAdminUserAndMailbox(t, a)
+	for _, v := range []struct{ id, status, due string }{
+		{"send-old", "failed", stamp(-61 * time.Second)},
+		{"send-new", "queued", stamp(-60*time.Second + time.Nanosecond)},
+		{"send-future", "queued", stamp(time.Second)},
+		{"send-legacy", "queued", ""},
+		{"send-done", "delivered", stamp(-time.Hour)},
+		{"send-recover", "sending", stamp(-time.Hour)},
+	} {
+		insertQueueRowForTest(t, a, v.id, v.status, "YQ==", "", now)
+		if _, err := a.db.Exec("UPDATE send_queue SET next_attempt_at=?,updated_at=? WHERE id=?", v.due, stamp(0), v.id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := a.db.Exec(`INSERT INTO status_webhook_outbox(id,event_key,event_type,mailbox_id,payload_json,attempt_count,next_attempt_at,created_at,updated_at,lease_until)
+ VALUES ('web-old','w','send.retry',?,'{}',1,?,?,?,NULL),('web-held','held','send.retry',?,'{}',1,?,?,?,?)`, mb.ID, now.Add(-time.Minute).Format(time.RFC3339), stamp(0), stamp(0), mb.ID, stamp(-time.Hour), stamp(0), stamp(0), stamp(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.db.Exec(`INSERT INTO telegram_notification_outbox(id,event_key,user_id,mailbox_id,message_id,rule_id,payload_json,attempt_count,next_attempt_at,created_at,updated_at)
+ VALUES ('tg-old','tg',?,?,'m','r','{}',0,?,?,?),('tg-exhausted','x',?,?,'m','r','{}',10,?,?,?)`, user.ID, mb.ID, stamp(-60500*time.Millisecond), stamp(0), stamp(0), user.ID, mb.ID, stamp(-time.Hour), stamp(0), stamp(0)); err != nil {
+		t.Fatal(err)
+	}
+	const path = "/api/admin/delivery-queue?minReadySeconds="
+	for _, tc := range []struct {
+		q, ids string
+		total  int
+	}{
+		{"60", "web-old,tg-old,send-old", 3},
+		{"60&limit=1&page=2", "tg-old", 3},
+		{"60&deliveryState=ready&retryState=scheduled", "web-old,send-old", 2},
+		{"60&queueId=send-new", "", 0},
+		{"60&queueType=send", "send-old", 1},
+		{"60&deliveryState=backoff", "", 0},
+		{"0", "web-old,tg-old,send-old,send-new,send-legacy", 5},
+	} {
+		var page struct {
+			Items      []AdminDeliveryQueueItem
+			TotalCount int
+		}
+		code := admin.do("GET", path+tc.q, nil, &page)
+		var ids []string
+		for _, item := range page.Items {
+			ids = append(ids, item.ID)
+			if item.DeliveryState != "ready" || tc.q != "0" && item.ReadyForSeconds < 60 {
+				t.Fatalf("query=%s item=%+v", tc.q, item)
+			}
+		}
+		if code != 200 || page.TotalCount != tc.total || strings.Join(ids, ",") != tc.ids {
+			t.Errorf("%s status=%d total=%d ids=%v", tc.q, code, page.TotalCount, ids)
+		}
+	}
+	for _, invalid := range []string{"-1", "1.1", "9223372037", "abc"} {
+		if code := admin.do("GET", path+invalid, nil, nil); code != 400 {
+			t.Errorf("%s returned %d", invalid, code)
+		}
+	}
+}

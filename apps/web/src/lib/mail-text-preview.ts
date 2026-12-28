@@ -16,14 +16,52 @@ export function isPlainTextAttachment(filename: string, contentType: string) {
   return /\.(txt|csv|tsv|md|markdown|json|log)$/i.test(filename)
 }
 
-export function decodeTextAttachment(bytes: ArrayBuffer): string | null {
-  const [first, second] = new Uint8Array(bytes)
-  const encoding =
-    first === 0xff && second === 0xfe
-      ? "utf-16le"
-      : first === 0xfe && second === 0xff
-        ? "utf-16be"
-        : "utf-8"
+export const textPreviewEncodings = [
+  "UTF-8",
+  "GB18030",
+  "Big5",
+  "Shift_JIS",
+  "Windows-1252",
+  "UTF-16LE",
+  "UTF-16BE",
+] as const
+export type TextPreviewEncoding = (typeof textPreviewEncodings)[number]
+
+// 有 BOM 时优先采用实际字节序。未声明编码的文件仍严格按 UTF-8 读取，
+// 不自动用单字节字符集把损坏文件或二进制数据猜成可读文本。
+export function textPreviewEncoding(bytes: ArrayBuffer, contentType = ""): TextPreviewEncoding {
+  const [first, second, third] = new Uint8Array(bytes)
+  if (first === 0xff && second === 0xfe) return "UTF-16LE"
+  if (first === 0xfe && second === 0xff) return "UTF-16BE"
+  if (first === 0xef && second === 0xbb && third === 0xbf) return "UTF-8"
+  // 分号可出现在带引号的文件名中，只检查独立的 charset 参数。
+  let quoted = false
+  let start = 0
+  for (let i = 0; i <= contentType.length; i++) {
+    const ch = contentType[i]
+    if (quoted && ch === "\\") {
+      i++
+      continue
+    }
+    if (ch === '"') quoted = !quoted
+    if (quoted || (ch !== ";" && i < contentType.length)) continue
+    const part = contentType.slice(start, i)
+    start = i + 1
+    const match = /^charset\s*=\s*(?:"([^"]+)"|([^"\s]+))$/i.exec(part.trim())
+    if (!match) continue
+    const label = (match[1] || match[2]).trim().toLowerCase()
+    if (["gbk", "gb2312", "cp936", "x-gbk"].includes(label)) return "GB18030"
+    if (label === "shift-jis" || label === "sjis") return "Shift_JIS"
+    if (label === "iso-8859-1") return "Windows-1252"
+    return textPreviewEncodings.find((name) => name.toLowerCase() === label) ?? "UTF-8"
+  }
+  return "UTF-8"
+}
+
+export function decodeTextAttachment(
+  bytes: ArrayBuffer,
+  encoding = textPreviewEncoding(bytes)
+): string | null {
   try {
     const text = new TextDecoder(encoding, { fatal: true }).decode(bytes)
     return text.includes("\0") ? null : text

@@ -2,7 +2,9 @@ package app
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"slices"
 	"strings"
 )
@@ -82,12 +84,12 @@ func (a *App) splitRecipientsByLocalDomain(ctx context.Context, recipients []str
 	return local, external, nil
 }
 
-func (a *App) recordFailedLocalDeliveryEvent(ctx context.Context, jobID, reason string, attempt localDeliveryAttempt) {
+func (a *App) insertFailedLocalDeliveryEvents(ctx context.Context, db deliveryEventDB, jobID, reason string, attempt localDeliveryAttempt) error {
 	if !attempt.loaded {
 		// 仅当首次加载失败时，尝试从仍处于失败状态的行恢复回执。
 		var raw []byte
-		if err := a.db.QueryRowContext(ctx, `SELECT source_id,target_mailbox_id,payload FROM local_delivery_jobs WHERE id=? AND status='failed'`, jobID).Scan(&attempt.sourceID, &attempt.target, &raw); err != nil {
-			return
+		if err := db.QueryRowContext(ctx, `SELECT source_id,target_mailbox_id,payload FROM local_delivery_jobs WHERE id=? AND status='failed'`, jobID).Scan(&attempt.sourceID, &attempt.target, &raw); err != nil {
+			return err
 		}
 		var payload localDeliveryPayload
 		_ = json.Unmarshal(raw, &payload)
@@ -96,12 +98,15 @@ func (a *App) recordFailedLocalDeliveryEvent(ctx context.Context, jobID, reason 
 	recipients := attempt.catchAll
 	if len(recipients) == 0 {
 		var address string
-		if err := a.db.QueryRowContext(ctx, `SELECT address FROM mailboxes WHERE id=?`, attempt.target).Scan(&address); err != nil {
-			return
+		if err := db.QueryRowContext(ctx, `SELECT address FROM mailboxes WHERE id=?`, attempt.target).Scan(&address); errors.Is(err, sql.ErrNoRows) {
+			// 目标邮箱已删除，无法恢复原地址；不能为此永久阻止任务收尾。
+			return nil
+		} else if err != nil {
+			return err
 		}
 		recipients = []string{address}
 	}
-	a.recordLocalDeliveryEvent(ctx, jobID, attempt.sourceID, attempt.rfcMessageID, recipients, "failed", reason)
+	return a.insertLocalDeliveryEvents(ctx, db, jobID, attempt.sourceID, attempt.rfcMessageID, recipients, "failed", reason)
 }
 
 // 成功时任务已清空 payload，使用本次持有租约时读取的信封和 Message-ID。
@@ -111,7 +116,7 @@ func (a *App) recordLocalDeliveryEvent(ctx context.Context, jobID, sourceID, mes
 	}
 }
 
-func (a *App) insertLocalDeliveryEvents(ctx context.Context, db dbExecutor, jobID, sourceID, messageID string, recipients []string, status, reason string) error {
+func (a *App) insertLocalDeliveryEvents(ctx context.Context, db deliveryEventDB, jobID, sourceID, messageID string, recipients []string, status, reason string) error {
 	now := queueTimestamp(a.now().UTC())
 	for batch := range slices.Chunk(recipients, deliveryEventBatchSize) {
 		args := make([]any, 0, len(batch)*deliveryEventColumns)
@@ -130,10 +135,34 @@ func (a *App) insertLocalDeliveryEvents(ctx context.Context, db dbExecutor, jobI
 const deliveryEventBatchSize = 80
 const deliveryEventColumns = 11
 
-func (a *App) insertDeliveryEventBatch(ctx context.Context, db dbExecutor, args []any) error {
+type deliveryEventDB interface {
+	dbExecutor
+	dbQueryer
+	dbRowsQueryer
+}
+
+func (a *App) insertDeliveryEventBatch(ctx context.Context, db deliveryEventDB, args []any) error {
 	values := strings.TrimSuffix(strings.Repeat("(?,?,?,?,?,?,?,?,?,?,?),", len(args)/deliveryEventColumns), ",")
 	query := `INSERT INTO delivery_events(id,external_id,provider,queue_id,sent_message_id,rfc_message_id,recipient,status,reason,occurred_at,created_at) VALUES ` + values
 	query = insertIgnoreSQL(a.config().DBDriver, query, `(provider,external_id)`)
-	_, err := db.ExecContext(ctx, query, args...)
-	return err
+	res, err := db.ExecContext(ctx, query, args...)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(a.config().StatusWebhookURL) == "" {
+		return nil
+	}
+	if n, err := res.RowsAffected(); err == nil && n == 0 {
+		return nil
+	}
+	// 每次插入都生成新主键，只通知本批实际写入的回执。按外部键查会把重放
+	// 时被去重的回执也取出来，并可能在原通知清理后再次发送。
+	ids := make([]any, 0, len(args)/deliveryEventColumns)
+	for row := range slices.Chunk(args, deliveryEventColumns) {
+		ids = append(ids, row[0])
+	}
+	if err := a.enqueueReceiptWebhooks(ctx, db, ids); err != nil {
+		a.log.Warn("failed to enqueue delivery status webhooks", "error", err)
+	}
+	return nil
 }

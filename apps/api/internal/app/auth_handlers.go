@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -123,6 +124,7 @@ func (a *App) handleLogin(w http.ResponseWriter, r *http.Request) {
 			a.log.Warn("failed to clear authentication failures", "stage", "totp", "error", err)
 		}
 		a.auditLoginAttempt("totp", "success", user.Email, clientIP)
+		a.auditAdminLogin(r, user, "password_totp")
 		respondJSON(w, http.StatusOK, map[string]any{"user": user})
 		return
 	}
@@ -210,6 +212,7 @@ func (a *App) handleLogin(w http.ResponseWriter, r *http.Request) {
 		a.log.Warn("failed to clear authentication failures", "stage", "password", "error", err)
 	}
 	a.auditPasswordStageSuccess(user.Email, clientIP, false)
+	a.auditAdminLogin(r, user, "password")
 	respondJSON(w, http.StatusOK, map[string]any{"user": user})
 }
 
@@ -754,8 +757,13 @@ func userPreferenceShowRemoteImagesKey(userID string) string {
 }
 
 func (a *App) userPreferences(ctx context.Context, userID string) (UserPreferences, error) {
+	return a.userPreferencesWith(ctx, a.db, userID)
+}
+
+func (a *App) userPreferencesWith(ctx context.Context, db dbQueryer, userID string) (UserPreferences, error) {
 	var value string
-	err := a.db.QueryRowContext(ctx, `SELECT value FROM system_settings WHERE key=?`, userPreferenceShowRemoteImagesKey(userID)).Scan(&value)
+	column := keyColumnSQL(a.config().DBDriver)
+	err := db.QueryRowContext(ctx, "SELECT value FROM system_settings WHERE "+column+"=?", userPreferenceShowRemoteImagesKey(userID)).Scan(&value)
 	if errors.Is(err, sql.ErrNoRows) {
 		return UserPreferences{}, nil
 	}
@@ -783,6 +791,67 @@ func (a *App) respondMePayload(w http.ResponseWriter, r *http.Request, user *Use
 	respondJSON(w, http.StatusOK, map[string]any{"user": u, "preferences": preferences})
 }
 
+// Lock the account before its session, after decoding the body. In particular,
+// a preference has no foreign key and must not reappear after an account purge.
+func (a *App) beginAccountSessionWrite(w http.ResponseWriter, r *http.Request) (*sql.Tx, lockedSession) {
+	ctx := r.Context()
+	tx, err := a.db.BeginTx(ctx, nil)
+	if err != nil {
+		respondError(w, http.StatusInternalServerError, "failed to start transaction")
+		return nil, lockedSession{}
+	}
+	query := "SELECT 1 FROM users WHERE id=? AND disabled=0"
+	switch a.config().DBDriver {
+	case databaseDriverMySQL, databaseDriverPostgres:
+		query += " FOR UPDATE"
+	}
+	userID := currentUser(r).ID
+	var found int
+	if err := tx.QueryRowContext(ctx, query, userID).Scan(&found); err != nil {
+		tx.Rollback()
+		if errors.Is(err, sql.ErrNoRows) {
+			respondExpiredSession(w)
+		} else {
+			respondError(w, http.StatusInternalServerError, "failed to load user")
+		}
+		return nil, lockedSession{}
+	}
+	session, ok := a.requireLockedSessionTx(w, r, tx, userID)
+	if !ok {
+		tx.Rollback()
+		return nil, lockedSession{}
+	}
+	return tx, session
+}
+
+// Lock in the same order as account changes. Preferences live outside the
+// users FK tree, so a write after account deletion could recreate orphan keys.
+func (a *App) beginProfileWrite(w http.ResponseWriter, r *http.Request) (*sql.Tx, lockedSession) {
+	tx, err := a.db.BeginTx(r.Context(), nil)
+	if err != nil {
+		respondError(w, http.StatusInternalServerError, "failed to start profile update")
+		return nil, lockedSession{}
+	}
+	id := currentUser(r).ID
+	var found int
+	query := "SELECT 1 FROM users WHERE id=? AND disabled=0" + a.permissionGroupWriteLock()
+	if err := tx.QueryRowContext(r.Context(), query, id).Scan(&found); err != nil {
+		tx.Rollback()
+		if errors.Is(err, sql.ErrNoRows) {
+			respondExpiredSession(w)
+		} else {
+			respondError(w, http.StatusInternalServerError, "failed to load profile")
+		}
+		return nil, lockedSession{}
+	}
+	session, ok := a.requireLockedSessionTx(w, r, tx, id)
+	if !ok {
+		tx.Rollback()
+		return nil, lockedSession{}
+	}
+	return tx, session
+}
+
 func (a *App) handleUpdatePreferences(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		ShowRemoteImages *bool `json:"showRemoteImages"`
@@ -795,24 +864,22 @@ func (a *App) handleUpdatePreferences(w http.ResponseWriter, r *http.Request) {
 		badRequest(w, errors.New("showRemoteImages is required"))
 		return
 	}
-	value := "false"
-	if *req.ShowRemoteImages {
-		value = "true"
+	tx, session := a.beginAccountSessionWrite(w, r)
+	if tx == nil {
+		return
 	}
-	now := a.now().UTC().Format(time.RFC3339Nano)
-	_, err := a.db.ExecContext(r.Context(), `INSERT INTO system_settings(key,value,updated_at) VALUES(?,?,?)
-		ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at`,
-		userPreferenceShowRemoteImagesKey(currentUser(r).ID), value, now)
-	if err != nil {
+	defer tx.Rollback()
+	driver := a.config().DBDriver
+	column := keyColumnSQL(driver)
+	query := upsertSQL(driver, "INSERT INTO system_settings("+column+",value,updated_at) VALUES(?,?,?)", "("+column+")",
+		"value=excluded.value,updated_at=excluded.updated_at", "value=VALUES(value),updated_at=VALUES(updated_at)")
+	if _, err := tx.ExecContext(r.Context(), query, userPreferenceShowRemoteImagesKey(currentUser(r).ID), strconv.FormatBool(*req.ShowRemoteImages), a.now().UTC().Format(time.RFC3339Nano)); err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to update preferences")
 		return
 	}
-	preferences, err := a.userPreferences(r.Context(), currentUser(r).ID)
-	if err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to load preferences")
-		return
+	if a.commitSessionWrite(w, tx, session, "failed to save preferences") {
+		respondJSON(w, http.StatusOK, map[string]any{"preferences": UserPreferences{ShowRemoteImages: *req.ShowRemoteImages}})
 	}
-	respondJSON(w, http.StatusOK, map[string]any{"preferences": preferences})
 }
 
 func (a *App) handleUpdateProfile(w http.ResponseWriter, r *http.Request) {
@@ -837,20 +904,28 @@ func (a *App) handleUpdateProfile(w http.ResponseWriter, r *http.Request) {
 		badRequest(w, errors.New("显示名称不能超过 80 个字符"))
 		return
 	}
-	_, err := a.db.ExecContext(r.Context(), `UPDATE users SET display_name=?, updated_at=? WHERE id=?`,
+	tx, session := a.beginAccountSessionWrite(w, r)
+	if tx == nil {
+		return
+	}
+	defer tx.Rollback()
+	_, err := tx.ExecContext(r.Context(), `UPDATE users SET display_name=?, updated_at=? WHERE id=?`,
 		displayName, a.now().UTC().Format(time.RFC3339Nano), user.ID)
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to update profile")
 		return
 	}
-	updated, err := a.userByID(r.Context(), user.ID)
+	updated, err := a.userByIDWith(r.Context(), tx, user.ID)
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to load profile")
 		return
 	}
-	preferences, err := a.userPreferences(r.Context(), user.ID)
+	preferences, err := a.userPreferencesWith(r.Context(), tx, user.ID)
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to load preferences")
+		return
+	}
+	if !a.commitSessionWrite(w, tx, session, "failed to save profile") {
 		return
 	}
 	updated.AvatarURL = a.userAvatarURL(updated.ID)
@@ -963,6 +1038,7 @@ func (a *App) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 	if !a.commitSessionWrite(w, tx, session, "failed to save password") {
 		return
 	}
+	a.auditAdmin(r, "auth.password.change", user.ID)
 	respondJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 

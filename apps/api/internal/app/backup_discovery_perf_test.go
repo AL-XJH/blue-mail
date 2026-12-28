@@ -85,6 +85,7 @@ func TestBackupDiscoveryInventoryReadCounts(t *testing.T) {
 		}
 		return page.Items
 	}
+	list("?includeSummary=true", 200)
 	items := list("?from=2026-03-01", 200)
 	if len(items) != 32 {
 		t.Fatal(len(items))
@@ -118,5 +119,8 @@ func TestBackupDiscoveryInventoryReadCounts(t *testing.T) {
 	}
 	if got := list("?from=2026-03-01", 409); len(got) != 0 {
 		t.Fatal("missing page accepted")
+	}
+	if got := list("?includeSummary=true&originalDestinationId=missing", 409); len(got) != 0 {
+		t.Fatal("incomplete summary accepted")
 	}
 }

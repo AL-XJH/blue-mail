@@ -32,8 +32,11 @@ test("normal use and scope ordering do not invalidate the dialog", () => {
   assert.equal(tokenSnapshotChanged(token, [{ ...token, id: "other" }, used]), false)
 })
 
-test("only a stored empty scope list is a legacy wildcard", () => {
-  const legacy = { ...token, scopes: [] }
-  assert.equal(tokenSnapshotChanged(legacy, [{ ...token, scopes: ["*"] }]), false)
-  assert.equal(apiTokenScopesEqual([], storedTokenScopes(legacy)), false)
+test("empty grants cannot stand in for an explicitly migrated wildcard", () => {
+  for (const scopes of [[], null, undefined]) {
+    const empty = { ...token, scopes }
+    assert.deepEqual(storedTokenScopes(empty), [])
+    assert.equal(tokenSnapshotChanged(empty, [{ ...token, scopes: ["*"] }]), true)
+  }
+  assert.equal(apiTokenScopesEqual(["*"], storedTokenScopes({ ...token, scopes: ["*"] })), true)
 })

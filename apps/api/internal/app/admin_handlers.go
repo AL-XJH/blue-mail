@@ -66,13 +66,13 @@ type adminListParams struct {
 	limit, offset int
 }
 
-func parseAdminListParams(r *http.Request, filters ...string) (adminListParams, error) {
+func parseAdminListFilters(r *http.Request, filters ...string) (adminListParams, error) {
 	var p adminListParams
 	q, err := url.ParseQuery(r.URL.RawQuery)
 	if err != nil {
 		return p, errors.New("invalid query")
 	}
-	for _, name := range append(filters, "q", "limit", "offset") {
+	for _, name := range append(filters, "q") {
 		if len(q[name]) > 1 || strings.ContainsRune(q.Get(name), 0) {
 			return p, errors.New("invalid or duplicate query parameter")
 		}
@@ -85,6 +85,15 @@ func parseAdminListParams(r *http.Request, filters ...string) (adminListParams, 
 		// Use a non-backslash escape for MySQL with either string literal mode.
 		p.like = "%" + strings.NewReplacer("!", "!!", "%", "!%", "_", "!_").Replace(strings.ToLower(raw)) + "%"
 	}
+	return p, nil
+}
+
+func parseAdminListParams(r *http.Request, filters ...string) (adminListParams, error) {
+	p, err := parseAdminListFilters(r, append(filters, "limit", "offset")...)
+	if err != nil {
+		return p, err
+	}
+	q := p.values
 	if q.Has("limit") {
 		p.limit, err = strconv.Atoi(q.Get("limit"))
 		if err != nil || p.limit < 1 || p.limit > adminListMaxPageSize {
@@ -107,18 +116,32 @@ func (p adminListParams) pageSQL(query string, args []any) (string, []any) {
 	return query + " LIMIT ? OFFSET ?", append(args, p.limit+1, p.offset)
 }
 
+type adminUserSummary struct {
+	Total                        int64 `json:"total"`
+	Active                       int64 `json:"active"`
+	Disabled                     int64 `json:"disabled"`
+	ActiveWithoutTwoFactor       int64 `json:"activeWithoutTwoFactor"`
+	ActiveAdminsWithoutTwoFactor int64 `json:"activeAdminsWithoutTwoFactor"`
+	WithoutMailbox               int64 `json:"withoutMailbox"`
+}
+
 func (a *App) handleListUsers(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	p, err := parseAdminListParams(r, "role", "status", "twoFactor", "groupId", "hasMailbox")
+	p, err := parseAdminListParams(r, "role", "status", "twoFactor", "groupId", "hasMailbox", "includeSummary")
 	if err != nil {
 		badRequest(w, err)
 		return
 	}
 	q := p.values
+	includeSummary := q.Get("includeSummary") == "true"
+	if q.Has("includeSummary") && !includeSummary && q.Get("includeSummary") != "false" {
+		badRequest(w, errors.New("includeSummary must be true or false"))
+		return
+	}
 	// A mailbox viewer can select an owner, but must not infer 2FA or group
 	// membership by varying the filters and observing the result count.
 	details := userHasPermission(currentUser(r), PermissionUsersView)
-	if !details && (q.Has("twoFactor") || q.Has("groupId")) {
+	if !details && (includeSummary || q.Has("twoFactor") || q.Has("groupId")) {
 		respondError(w, http.StatusForbidden, "user details permission required")
 		return
 	}
@@ -167,19 +190,48 @@ func (a *App) handleListUsers(w http.ResponseWriter, r *http.Request) {
 	case PermissionGroupSuperAdmin:
 		where += " AND u.role='admin'"
 	case PermissionGroupRegular:
-		where += " AND u.role<>'admin' AND NOT EXISTS (SELECT 1 FROM user_permission_groups g WHERE g.user_id=u.id AND g.group_id NOT IN (?,?))"
+		where += " AND u.role<>'admin' AND NOT EXISTS (SELECT 1 FROM user_permission_groups g JOIN permission_groups pg ON pg.id=g.group_id WHERE g.user_id=u.id AND g.group_id NOT IN (?,?))"
 		args = append(args, PermissionGroupSuperAdmin, PermissionGroupRegular)
 	default:
 		if len(group) > 128 {
 			badRequest(w, errors.New("invalid groupId"))
 			return
 		}
-		where += " AND u.role<>'admin' AND EXISTS (SELECT 1 FROM user_permission_groups g WHERE g.user_id=u.id AND g.group_id=?)"
+		where += " AND u.role<>'admin' AND EXISTS (SELECT 1 FROM user_permission_groups g JOIN permission_groups pg ON pg.id=g.group_id WHERE g.user_id=u.id AND g.group_id=?)"
 		args = append(args, group)
 	}
 	fields := "0 AS two_factor_enabled,0 AS mailboxes_created_total,0 AS mailbox_quota_bonus"
 	if details {
 		fields = "u.two_factor_enabled,u.mailboxes_created_total,u.mailbox_quota_bonus"
+	}
+	var db dbRowsQueryer = a.db
+	var tx *sql.Tx
+	var summary adminUserSummary
+	if includeSummary {
+		// Read counters, page and effective groups from the same snapshot.
+		// The ordinary owner selector still issues just one statement.
+		var opts *sql.TxOptions
+		if a.config().DBDriver != databaseDriverSQLite {
+			opts = &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}
+		}
+		tx, err = a.db.BeginTx(r.Context(), opts)
+		if err != nil {
+			respondError(w, http.StatusInternalServerError, "failed to load user summary")
+			return
+		}
+		defer tx.Rollback()
+		db = tx
+		err = tx.QueryRowContext(r.Context(), `SELECT COUNT(*),
+			COUNT(CASE WHEN u.disabled=0 THEN 1 END),
+			COUNT(CASE WHEN u.disabled=0 AND u.two_factor_enabled=0 THEN 1 END),
+			COUNT(CASE WHEN u.disabled=0 AND u.two_factor_enabled=0 AND u.role='admin' THEN 1 END),
+			COUNT(CASE WHEN NOT EXISTS (SELECT 1 FROM mailboxes m WHERE m.user_id=u.id) THEN 1 END)
+			FROM users u`+where, args...).Scan(&summary.Total, &summary.Active, &summary.ActiveWithoutTwoFactor, &summary.ActiveAdminsWithoutTwoFactor, &summary.WithoutMailbox)
+		if err != nil {
+			respondError(w, http.StatusInternalServerError, "failed to load user summary")
+			return
+		}
+		summary.Disabled = summary.Total - summary.Active
 	}
 	// Page users before joining mailboxes, preserving all addresses even when
 	// a search matched only one of them. No password hashes in the subquery.
@@ -188,7 +240,7 @@ func (a *App) handleListUsers(w http.ResponseWriter, r *http.Request) {
 	if p.limit > 0 {
 		query = "SELECT u.*,(SELECT COUNT(*) FROM mailboxes mb WHERE mb.user_id=u.id),COALESCE((SELECT " + a.mailboxAddressAggregate() + " FROM mailboxes mb WHERE mb.user_id=u.id),'') FROM (" + selected + ") u ORDER BY u.created_at DESC,u.id DESC"
 	}
-	rows, err := a.db.QueryContext(r.Context(), query, args...)
+	rows, err := db.QueryContext(r.Context(), query, args...)
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to list users")
 		return
@@ -222,12 +274,20 @@ func (a *App) handleListUsers(w http.ResponseWriter, r *http.Request) {
 		items = items[:p.limit]
 	}
 	if details {
-		if err := a.attachUsersAuthorizationBatch(r.Context(), items); err != nil {
+		if err := a.attachUsersAuthorizationBatchWith(r.Context(), db, items); err != nil {
 			respondError(w, http.StatusInternalServerError, "failed to load user permissions")
 			return
 		}
 	}
-	respondJSON(w, http.StatusOK, map[string]any{"items": items, "hasMore": hasMore})
+	out := map[string]any{"items": items, "hasMore": hasMore}
+	if tx != nil {
+		if err := tx.Commit(); err != nil {
+			respondError(w, http.StatusInternalServerError, "failed to load user summary")
+			return
+		}
+		out["summary"] = summary
+	}
+	respondJSON(w, http.StatusOK, out)
 }
 
 func (a *App) requireAdminReauth(w http.ResponseWriter, r *http.Request, password string) bool {
@@ -431,6 +491,7 @@ func (a *App) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusInternalServerError, "failed to create user")
 		return
 	}
+	a.auditAdmin(r, "user.create", id)
 	user, err := a.adminUserByID(r.Context(), id)
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to load user")
@@ -635,6 +696,12 @@ func (a *App) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 	// 停用是 containment 动作：不撤销现有会话的话，被停用的账号在管理员
 	// 重新启用时，所有旧 Cookie 和 90 天 API token 会一起复活。
 	if disabled && !existing.Disabled {
+		// The UPDATE now holds the same user row that collection admission
+		// locks. Another instance may have bound a target after preflight.
+		if err := a.collectionTargetInUseWith(r.Context(), tx, "user", id); err != nil {
+			respondCollectionGuardError(w, err)
+			return
+		}
 		if err := revokeUserSessionsTx(r.Context(), tx, id, ""); err != nil {
 			respondError(w, http.StatusInternalServerError, "failed to revoke sessions")
 			return
@@ -658,6 +725,12 @@ func (a *App) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusInternalServerError, "failed to update user")
 		return
 	}
+	a.auditAdminUpdate(r, "user.update", id, map[string]bool{
+		"displayName":        displayNameOverride != nil,
+		"disabled":           disabled != existing.Disabled,
+		"role":               roleChanged,
+		"permissionGroupIds": shouldUpdatePermissionGroups,
+	})
 	user, err := a.adminUserByID(r.Context(), id)
 	if err != nil {
 		respondError(w, http.StatusNotFound, "user not found")
@@ -863,6 +936,7 @@ func (a *App) handleResetUserPassword(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusInternalServerError, "failed to save password")
 		return
 	}
+	a.auditAdmin(r, "user.password.reset", id)
 	respondJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -999,12 +1073,17 @@ func (a *App) handleDeleteUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	removeFiles, err := a.purgeUserMailDataTx(r.Context(), tx, id)
+	if errors.Is(err, errCollectionTargetInUse) {
+		respondCollectionGuardError(w, err)
+		return
+	}
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to delete user mail data")
 		return
 	}
 	a.collectionMu.Unlock()
 	collectionLocked = false
+	a.auditAdmin(r, "user.delete", id)
 	removeFiles()
 	respondJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
@@ -1179,6 +1258,9 @@ func (a *App) deleteMailboxTx(ctx context.Context, tx *sql.Tx, mailboxID, expect
 	if expectedUserID != "" && ownerID != expectedUserID {
 		return nil, errMailboxOwnerChanged
 	}
+	if err := a.collectionTargetInUseWith(ctx, tx, "mailbox", mailboxID); err != nil {
+		return nil, err
+	}
 	attachmentRoot := filepath.Join(strings.TrimSpace(a.config().DataDir), "attachments")
 	mailboxes := []mailboxPath{{id: mailboxID, domain: domain, localPart: localPart}}
 	ids, err := mailboxMessageIDs(ctx, tx, mailboxes)
@@ -1268,6 +1350,10 @@ func (a *App) purgeUserMailDataTx(ctx context.Context, tx *sql.Tx, userID string
 		return nil, err
 	}
 	rows.Close()
+	// Recheck after locking the mailboxes and before moving any maildirs.
+	if err := a.collectionTargetInUseWith(ctx, tx, "user", userID); err != nil {
+		return nil, err
+	}
 	attachmentRoot := filepath.Join(strings.TrimSpace(a.config().DataDir), "attachments")
 	ids, err := mailboxMessageIDs(ctx, tx, mailboxes)
 	if err != nil {
@@ -1295,9 +1381,17 @@ func (a *App) purgeUserMailDataTx(ctx context.Context, tx *sql.Tx, userID string
 	}
 	// 偏好与转发验证状态挂在 system_settings 的 `<前缀><userID>:` 键上，用户删了
 	// 也不会被外键带走；不清理会一直留在库里（换同名 id 时会复活）。
+	// Use binary prefix ranges. LIKE treats underscores in IDs as wildcards
+	// and folds case on SQLite, so it can erase another user's settings.
 	keyColumn := keyColumnSQL(a.config().DBDriver)
-	if _, err := tx.ExecContext(ctx, `DELETE FROM system_settings WHERE `+keyColumn+` LIKE ? OR `+keyColumn+` LIKE ?`,
-		"userPreference:"+userID+":%", forwardAddressSettingPrefix+userID+":%"); err != nil {
+	if a.config().DBDriver == databaseDriverPostgres {
+		keyColumn += ` COLLATE "C"`
+	}
+	pref := "userPreference:" + userID
+	lo, hi := forwardAddressKeyRange(userID)
+	within := "(" + keyColumn + ">=? AND " + keyColumn + "<?)"
+	if _, err := tx.ExecContext(ctx, "DELETE FROM system_settings WHERE "+within+" OR "+within,
+		pref+":", pref+";", lo, hi); err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -1323,13 +1417,7 @@ func respondAdminPage[T any](w http.ResponseWriter, items []T, limit int) {
 	respondJSON(w, http.StatusOK, map[string]any{"items": items, "hasMore": more})
 }
 
-func (a *App) handleListDomains(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Cache-Control", "no-store")
-	p, err := parseAdminListParams(r, "status", "dnsStatus")
-	if err != nil {
-		badRequest(w, err)
-		return
-	}
+func domainsListQuery(p adminListParams) (string, []any, error) {
 	query := `SELECT id,name,status,dkim_selector,dkim_public_key,dns_status,dns_checked_at,created_at FROM domains WHERE 1=1`
 	var args []any
 	if p.like != "" {
@@ -1338,19 +1426,43 @@ func (a *App) handleListDomains(w http.ResponseWriter, r *http.Request) {
 	}
 	if value := p.values.Get("status"); value != "" {
 		if value != "active" && value != "disabled" {
-			badRequest(w, errors.New("invalid status"))
-			return
+			return "", nil, errors.New("invalid status")
 		}
 		query += " AND status=?"
 		args = append(args, value)
 	}
+	if p.values.Has("dnsDueBefore") {
+		cutoff, err := time.Parse(time.RFC3339Nano, p.values.Get("dnsDueBefore"))
+		if err != nil || cutoff.IsZero() || cutoff.UTC().Year() < 1 || cutoff.UTC().Year() > 9999 {
+			return "", nil, errors.New("dnsDueBefore must be an RFC3339 timestamp")
+		}
+		// DNS checks are written as UTC RFC3339Nano. Strip the Z so a whole
+		// second sorts before its fractions, including prefix pairs .1 and .12.
+		// Never-checked domains are always due for their first check.
+		query += " AND (dns_checked_at IS NULL OR REPLACE(dns_checked_at,'Z','') < ?)"
+		args = append(args, strings.TrimSuffix(cutoff.UTC().Format(time.RFC3339Nano), "Z"))
+	}
 	if value := p.values.Get("dnsStatus"); value != "" {
 		if value != "ok" && value != "unchecked" && value != "unknown" && value != "error" {
-			badRequest(w, errors.New("invalid DNS status"))
-			return
+			return "", nil, errors.New("invalid DNS status")
 		}
 		query += " AND dns_status=?"
 		args = append(args, value)
+	}
+	return query, args, nil
+}
+
+func (a *App) handleListDomains(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	p, err := parseAdminListParams(r, "status", "dnsStatus", "dnsDueBefore")
+	if err != nil {
+		badRequest(w, err)
+		return
+	}
+	query, args, err := domainsListQuery(p)
+	if err != nil {
+		badRequest(w, err)
+		return
 	}
 	query, args = p.pageSQL(query+" ORDER BY name,id", args)
 	rows, err := a.db.QueryContext(r.Context(), query, args...)
@@ -1516,13 +1628,7 @@ func (a *App) handleDeleteDomain(w http.ResponseWriter, r *http.Request) {
 	respondJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
-func (a *App) handleListMailboxes(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Cache-Control", "no-store")
-	p, err := parseAdminListParams(r, "status", "domainId", "userId")
-	if err != nil {
-		badRequest(w, err)
-		return
-	}
+func mailboxesListQuery(p adminListParams) (string, []any, error) {
 	query := `SELECT mb.id,mb.user_id,u.email,mb.domain_id,mb.local_part,mb.address,mb.display_name,mb.quota_mb,mb.status,mb.created_at
 		FROM mailboxes mb JOIN users u ON u.id=mb.user_id WHERE 1=1`
 	var args []any
@@ -1532,8 +1638,7 @@ func (a *App) handleListMailboxes(w http.ResponseWriter, r *http.Request) {
 	}
 	if value := p.values.Get("status"); value != "" {
 		if value != "active" && value != "disabled" {
-			badRequest(w, errors.New("invalid status"))
-			return
+			return "", nil, errors.New("invalid status")
 		}
 		query += " AND mb.status=?"
 		args = append(args, value)
@@ -1545,6 +1650,21 @@ func (a *App) handleListMailboxes(w http.ResponseWriter, r *http.Request) {
 	if value := p.values.Get("userId"); value != "" {
 		query += " AND mb.user_id=?"
 		args = append(args, value)
+	}
+	return query, args, nil
+}
+
+func (a *App) handleListMailboxes(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	p, err := parseAdminListParams(r, "status", "domainId", "userId")
+	if err != nil {
+		badRequest(w, err)
+		return
+	}
+	query, args, err := mailboxesListQuery(p)
+	if err != nil {
+		badRequest(w, err)
+		return
 	}
 	query, args = p.pageSQL(query+" ORDER BY mb.address,mb.id", args)
 	rows, err := a.db.QueryContext(r.Context(), query, args...)
@@ -1795,7 +1915,8 @@ func (a *App) updateMailbox(w http.ResponseWriter, r *http.Request, openAPI bool
 		respondError(w, http.StatusForbidden, "cannot reassign this mailbox")
 		return
 	}
-	if (status != nil && *status != "active") || userID != existingMailbox.UserID {
+	changesTarget := (status != nil && *status != "active") || userID != existingMailbox.UserID
+	if changesTarget {
 		if err := a.collectionTargetInUse(r.Context(), "mailbox", id); err != nil {
 			respondCollectionGuardError(w, err)
 			return
@@ -1866,6 +1987,14 @@ func (a *App) updateMailbox(w http.ResponseWriter, r *http.Request, openAPI bool
 			respondError(w, http.StatusConflict, "mailbox owner changed, reload and retry")
 		}
 		return
+	}
+	// The mailbox row is locked by UPDATE. Check the latest references
+	// before detaching anything from the previous owner.
+	if changesTarget {
+		if err := a.collectionTargetInUseWith(r.Context(), tx, "mailbox", id); err != nil {
+			respondCollectionGuardError(w, err)
+			return
+		}
 	}
 	var detached detachedMailboxFiles
 	if userID != existingMailbox.UserID {
@@ -1951,6 +2080,10 @@ func (a *App) deleteAuthorizedMailbox(w http.ResponseWriter, r *http.Request, id
 		}
 	}
 	removeFiles, err := a.deleteMailboxTx(r.Context(), tx, id, owner)
+	if errors.Is(err, errCollectionTargetInUse) {
+		respondCollectionGuardError(w, err)
+		return
+	}
 	if err != nil {
 		if errors.Is(err, errMailboxOwnerChanged) {
 			respondError(w, http.StatusConflict, "mailbox was re-assigned by another request; reload and retry")
@@ -1970,13 +2103,7 @@ func (a *App) deleteAuthorizedMailbox(w http.ResponseWriter, r *http.Request, id
 	respondJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
-func (a *App) handleListAliases(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Cache-Control", "no-store")
-	p, err := parseAdminListParams(r, "enabled", "domainId")
-	if err != nil {
-		badRequest(w, err)
-		return
-	}
+func aliasesListQuery(p adminListParams) (string, []any, error) {
 	query := `SELECT id,domain_id,source,destination,enabled,created_at FROM aliases WHERE 1=1`
 	var args []any
 	if p.like != "" {
@@ -1989,11 +2116,25 @@ func (a *App) handleListAliases(w http.ResponseWriter, r *http.Request) {
 	}
 	if value := p.values.Get("enabled"); value != "" {
 		if value != "true" && value != "false" {
-			badRequest(w, errors.New("enabled must be true or false"))
-			return
+			return "", nil, errors.New("enabled must be true or false")
 		}
 		query += " AND enabled=?"
 		args = append(args, boolInt(value == "true"))
+	}
+	return query, args, nil
+}
+
+func (a *App) handleListAliases(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	p, err := parseAdminListParams(r, "enabled", "domainId")
+	if err != nil {
+		badRequest(w, err)
+		return
+	}
+	query, args, err := aliasesListQuery(p)
+	if err != nil {
+		badRequest(w, err)
+		return
 	}
 	query, args = p.pageSQL(query+" ORDER BY source,id", args)
 	rows, err := a.db.QueryContext(r.Context(), query, args...)
@@ -2207,31 +2348,98 @@ func (a *App) handleAdminMessage(w http.ResponseWriter, r *http.Request) {
 const adminSendAuditPageSize = 50
 
 func (a *App) handleAdminSendAudit(w http.ResponseWriter, r *http.Request) {
-	mailboxID := strings.TrimSpace(r.URL.Query().Get("mailboxId"))
-	messageID := strings.TrimSpace(r.URL.Query().Get("messageId"))
-	event := strings.TrimSpace(r.URL.Query().Get("event"))
-	from, err := adminAuditTimeParam(r.URL.Query().Get("from"), false)
+	w.Header().Set("Cache-Control", "no-store")
+	q, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		badRequest(w, errors.New("invalid audit query"))
+		return
+	}
+	for _, name := range []string{"mailboxId", "messageId", "queueId", "event", "source", "status", "hasError", "from", "to", "cursor", "limit"} {
+		if len(q[name]) > 1 || strings.ContainsRune(q.Get(name), 0) {
+			badRequest(w, errors.New("invalid or duplicate audit parameter"))
+			return
+		}
+	}
+	mailboxID := strings.TrimSpace(q.Get("mailboxId"))
+	messageID := strings.TrimSpace(q.Get("messageId"))
+	queueID := strings.TrimSpace(q.Get("queueId"))
+	event := strings.TrimSpace(q.Get("event"))
+	source := strings.TrimSpace(q.Get("source"))
+	status := strings.TrimSpace(q.Get("status"))
+	from, err := adminAuditTimeParam(q.Get("from"), false)
 	if err != nil {
 		badRequest(w, err)
 		return
 	}
-	to, err := adminAuditTimeParam(r.URL.Query().Get("to"), true)
+	to, err := adminAuditTimeParam(q.Get("to"), true)
 	if err != nil {
 		badRequest(w, err)
 		return
 	}
-	cursorCreatedAt, cursorID, offset, err := parseSendQueueCursor(r.URL.Query().Get("cursor"))
-	if err != nil {
-		badRequest(w, err)
+	if from != "" && to != "" && parseTime(from).After(parseTime(to)) {
+		badRequest(w, errors.New("invalid time range"))
+		return
+	}
+	cursorCreatedAt, cursorID, offset, err := parseSendQueueCursor(q.Get("cursor"))
+	if err != nil || strings.ContainsRune(cursorID, 0) {
+		badRequest(w, errors.New("invalid cursor"))
 		return
 	}
 	limit := adminSendAuditPageSize
+	if q.Has("limit") {
+		limit, err = strconv.Atoi(q.Get("limit"))
+		if err != nil || limit < 1 || limit > 100 {
+			badRequest(w, errors.New("limit must be between 1 and 100"))
+			return
+		}
+	}
 
 	where := []string{"1=1"}
 	args := []any{}
 	if mailboxID != "" && mailboxID != "all" {
 		where = append(where, "sae.mailbox_id=?")
 		args = append(args, mailboxID)
+	}
+	// Keep historical lookups independent of the current queue, which may
+	// already be purged or have moved on to another status.
+	if q.Has("queueId") {
+		if queueID == "" || len(queueID) > 64 {
+			badRequest(w, errors.New("invalid queueId"))
+			return
+		}
+		where = append(where, "sae.queue_id=?")
+		args = append(args, queueID)
+	}
+	switch source {
+	case "", "all":
+	case sendSourceRuleForward:
+		// Rule forwarding queues may carry a per-rule suffix.
+		where = append(where, "(sae.source=? OR SUBSTR(sae.source,1,?)=?)")
+		args = append(args, source, len(source)+1, source+":")
+	case sendSourceWebmail, sendSourceSubmission, sendSourceOpenAPI, sendSourceForwardVerification, "unknown":
+		where = append(where, "sae.source=?")
+		args = append(args, source)
+	default:
+		badRequest(w, errors.New("invalid audit source"))
+		return
+	}
+	if status != "" && status != "all" {
+		if !validSendQueueStatus(status) {
+			badRequest(w, errors.New("invalid audit status"))
+			return
+		}
+		where = append(where, "sae.status=?")
+		args = append(args, status)
+	}
+	switch q.Get("hasError") {
+	case "":
+	case "true":
+		where = append(where, "sae.error<>''")
+	case "false":
+		where = append(where, "sae.error=''")
+	default:
+		badRequest(w, errors.New("hasError must be true or false"))
+		return
 	}
 	if messageID != "" {
 		where = append(where, "(sq.message_id=? OR m.message_id=? OR sae.sent_message_id=?)")

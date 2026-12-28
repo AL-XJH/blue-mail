@@ -55,10 +55,10 @@ refreshNextGrant:
 			return "", errBackupDriveOAuth
 		}
 		token, err := refreshBackupDriveAccess(ctx, config, original.Credentials.DriveRefreshToken, client)
-		if !a.driveClientGenerationCurrent(ctx, generation) {
-			return "", errBackupDriveOAuth
-		}
 		if err != nil {
+			if !a.driveClientGenerationCurrent(ctx, generation) {
+				return "", errBackupDriveOAuth
+			}
 			// A concurrent successful refresh may have rotated the refresh token.
 			// Retry only that demonstrated generation-preserving change.
 			current, _, loadErr := a.loadBackupDestinationState(ctx)
@@ -79,11 +79,17 @@ refreshNextGrant:
 		// conflict can be an unrelated destination edit; making another network
 		// refresh with the old token could lose an already rotated grant.
 		rotatedGrant := token.RefreshToken != original.Credentials.DriveRefreshToken
+		// Once the provider rotates a grant the old secret may already be
+		// unusable. Give only the local write a bounded chance to finish,
+		// even if the upload or HTTP request has just been cancelled.
+		persistCtx := ctx
+		if rotatedGrant {
+			var cancel context.CancelFunc
+			persistCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
+		}
 		for attempt := 1; ; attempt++ {
-			if !a.driveClientGenerationCurrent(ctx, generation) {
-				return "", errBackupDriveOAuth
-			}
-			current, currentRaw, err := a.loadBackupDestinationState(ctx)
+			current, currentRaw, err := a.loadBackupDestinationState(persistCtx)
 			if err != nil {
 				return "", errBackupDriveTransient
 			}
@@ -97,13 +103,20 @@ refreshNextGrant:
 			if found < 0 || current.Items[found].Config.Disabled || backupTargetFingerprint(current.Items[found]) != fingerprint {
 				return "", errBackupDriveOAuth
 			}
+			var currentGrant backupDriveGuard
+			if !currentGrant.accepts(persistCtx, a, current.Items[found]) || currentGrant.generation != generation {
+				return "", errBackupDriveOAuth
+			}
 			if current.Items[found].Credentials.DriveRefreshToken != original.Credentials.DriveRefreshToken {
+				if ctx.Err() != nil {
+					return "", errBackupDriveTransient
+				}
 				continue refreshNextGrant // A demonstrated concurrent refresh won.
 			}
 			current.Items[found].Credentials.DriveAccessToken = token.AccessToken
 			current.Items[found].Credentials.DriveTokenExpiry = token.Expiry
 			current.Items[found].Credentials.DriveRefreshToken = token.RefreshToken
-			if err := a.saveBackupDestinationState(ctx, currentRaw, current); err != nil {
+			if err := a.saveBackupDriveRefresh(persistCtx, currentRaw, current, currentGrant); err != nil {
 				if errors.Is(err, errBackupConflict) {
 					if !rotatedGrant && attempt >= 5 {
 						return "", errBackupDriveTransient
@@ -115,9 +128,9 @@ refreshNextGrant:
 						// make the next attempt reuse a dead refresh token.
 						timer := time.NewTimer(25 * time.Millisecond)
 						select {
-						case <-ctx.Done():
+						case <-persistCtx.Done():
 							timer.Stop()
-							a.log.Warn("backup drive rotated refresh token could not be persisted", "destination", id, "error", ctx.Err())
+							a.log.Warn("backup drive rotated refresh token could not be persisted", "destination", id, "error", persistCtx.Err())
 							return "", errBackupDriveTransient
 						case <-timer.C:
 						}
@@ -129,13 +142,37 @@ refreshNextGrant:
 				}
 				return "", errBackupDriveTransient
 			}
-			if !a.driveClientGenerationCurrent(ctx, generation) {
+			if !a.driveClientGenerationCurrent(persistCtx, generation) {
 				return "", errBackupDriveOAuth
+			}
+			if ctx.Err() != nil {
+				return "", errBackupDriveTransient
 			}
 			return token.AccessToken, nil
 		}
 	}
 	return "", errBackupDriveTransient
+}
+
+// Pin the database client in the same transaction as the vault write. As in
+// OAuth binding, lock the vault first. A concurrent edit of either row rolls
+// back the refresh and lets the caller recheck the grant before retrying.
+func (a *App) saveBackupDriveRefresh(ctx context.Context, raw string, current backupDestinationState, grant backupDriveGuard) error {
+	if grant.raw == "" {
+		return a.saveBackupDestinationState(ctx, raw, current)
+	}
+	tx, err := a.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := a.backupCAS(ctx, tx, backupDestinationSetting, raw, current); err != nil {
+		return err
+	}
+	if err := grant.checkTx(ctx, a, tx); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func refreshBackupDriveAccess(ctx context.Context, config *oauth2.Config, refresh string, client *http.Client) (*oauth2.Token, error) {

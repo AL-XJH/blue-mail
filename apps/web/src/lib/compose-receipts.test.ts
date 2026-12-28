@@ -33,17 +33,37 @@ test("only a live schedule for the same time and draft can confirm a row", () =>
     mailboxId: "box",
     to: ["a@example.org"],
     draftId: "draft",
+    subject: "  明天开会  ",
+    text: "  hello\t\nworld  ",
+    html: "",
     sendAt: "2030-01-01T10:00:00.000Z",
   }
   const row = {
     ...payload,
     id: "sched_1",
+    subject: "明天开会",
+    snippet: "hello world",
     sendAt: "2030-01-01T10:00:00Z",
     status: "pending" as const,
   }
   assert.equal(matchesSchedule(row, payload), true)
   assert.equal(matchesSchedule({ ...row, status: "sending" }, payload), true)
   assert.equal(matchesSchedule(undefined, payload), false)
+  assert.equal(matchesSchedule({ ...row, subject: "已修改" }, payload), false)
+  assert.equal(matchesSchedule({ ...row, snippet: "changed" }, payload), false)
+  assert.equal(
+    matchesSchedule({ ...row, subject: "(no subject)" }, { ...payload, subject: " " }),
+    true
+  )
+  const long = "📨".repeat(159) + "  end"
+  assert.equal(
+    matchesSchedule(
+      { ...row, subject: payload.subject, snippet: "📨".repeat(159) + " …" },
+      { ...payload, text: long }
+    ),
+    true
+  )
+  assert.equal(matchesSchedule(row, { ...payload, text: "", html: "<p>hello world</p>" }), true)
   assert.equal(matchesSchedule({ ...row, status: "canceled" }, payload), false)
   assert.equal(matchesSchedule({ ...row, draftId: undefined }, payload), false)
   assert.equal(matchesSchedule({ ...row, sendAt: "2030-01-01T10:01:00Z" }, payload), false)

@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -38,12 +39,28 @@ func (a *App) enqueueStatusWebhook(ctx context.Context, db dbExecutor, eventKey,
 	if strings.TrimSpace(a.config().StatusWebhookURL) == "" {
 		return nil
 	}
+	return a.insertStatusWebhookBatch(ctx, db, a.appendStatusWebhook(nil, eventKey, eventType, mailboxID, data))
+}
+
+const statusWebhookColumns = 8
+
+func (a *App) appendStatusWebhook(args []any, eventKey, eventType, mailboxID string, data any) []any {
 	now := a.now().UTC()
 	id := newID("whk")
 	payload := jsonEncode(statusWebhookEnvelope{ID: id, Type: eventType, CreatedAt: now.Format(time.RFC3339Nano), Data: data})
-	query := insertIgnoreSQL(databaseDriverSQLite, `INSERT INTO status_webhook_outbox(id,event_key,event_type,mailbox_id,payload_json,next_attempt_at,created_at,updated_at)
-		VALUES(?,?,?,?,?,?,?,?)`, `(event_key)`)
-	_, err := db.ExecContext(ctx, query, id, eventKey, eventType, mailboxID, payload, queueTimestamp(now), queueTimestamp(now), queueTimestamp(now))
+	stamp := queueTimestamp(now)
+	return append(args, id, eventKey, eventType, mailboxID, payload, stamp, stamp, stamp)
+}
+
+// 每个回执批次至多 80 行。单条通知和批量通知使用相同的幂等键和载荷。
+func (a *App) insertStatusWebhookBatch(ctx context.Context, db dbExecutor, args []any) error {
+	if len(args) == 0 {
+		return nil
+	}
+	values := strings.TrimSuffix(strings.Repeat("(?,?,?,?,?,?,?,?),", len(args)/statusWebhookColumns), ",")
+	query := insertIgnoreSQL(a.config().DBDriver, `INSERT INTO status_webhook_outbox(id,event_key,event_type,mailbox_id,payload_json,next_attempt_at,created_at,updated_at)
+ VALUES `+values, `(event_key)`)
+	_, err := db.ExecContext(ctx, query, args...)
 	return err
 }
 
@@ -385,4 +402,45 @@ func truncateWebhookError(value string) string {
 		return value[:1000]
 	}
 	return value
+}
+
+// 以发送者邮箱关联通知，删除邮箱时与审计推送一起清理。纯本地投递没有
+// send_queue 行，只能从发件副本取归属，不能把通知挂在收件人名下。
+func (a *App) enqueueReceiptWebhooks(ctx context.Context, db deliveryEventDB, ids []any) error {
+	marks := strings.Repeat("?,", len(ids)-1) + "?"
+	rows, err := db.QueryContext(ctx, `SELECT e.id,e.external_id,e.provider,e.queue_id,e.sent_message_id,e.rfc_message_id,
+ e.recipient,e.status,e.reason,e.occurred_at,e.created_at,COALESCE(q.mailbox_id,m.mailbox_id)
+ FROM delivery_events e
+ LEFT JOIN send_queue q ON e.provider='smtp' AND q.id=e.queue_id
+ LEFT JOIN messages m ON e.provider='local' AND m.id=e.sent_message_id
+ WHERE e.id IN (`+marks+`) AND e.status IN ('delivered','rejected') AND COALESCE(q.mailbox_id,m.mailbox_id,'')<>''`, ids...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	args := make([]any, 0, len(ids)*statusWebhookColumns)
+	for rows.Next() {
+		var mailboxID, occurred, created string
+		var e DeliveryEvent
+		if err := rows.Scan(&e.ID, &e.ExternalID, &e.Provider, &e.QueueID, &e.MessageID, &e.RFCMessageID, &e.Recipient, &e.Status, &e.Reason, &occurred, &created, &mailboxID); err != nil {
+			return err
+		}
+		e.OccurredAt, e.CreatedAt = parseTime(occurred), parseTime(created)
+		// 同一任务在人工重试时可以再次被同一地址拒收，使用新回执 ID 区分两次结果。
+		args = a.appendStatusWebhook(args, "receipt:"+e.ID, "delivery."+e.Status, mailboxID, e)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if err := a.insertStatusWebhookBatch(ctx, db, args); err == nil || len(args) <= statusWebhookColumns || ctx.Err() != nil {
+		return err
+	}
+	// 单条通知出错时其余地址仍需入队。复用相同的 ID 和事件键，避免重复通知。
+	var firstErr error
+	for row := range slices.Chunk(args, statusWebhookColumns) {
+		if err := a.insertStatusWebhookBatch(ctx, db, row); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
 }

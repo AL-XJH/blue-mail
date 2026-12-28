@@ -234,3 +234,42 @@ func BenchmarkLocalDeliveryJobsSparseError(b *testing.B) {
 		b.Fatalf("page=%s err=%v", rec.Body.String(), err)
 	}
 }
+
+func TestLocalDeliveryJobsFiltersReadyAge(t *testing.T) {
+	a := newTelegramTestApp(t)
+	stopTestWorkers(a)
+	ts, admin := loginTelegramTestAdmin(t, a)
+	defer ts.Close()
+	reader := &testClient{t: t, server: ts, bearer: createTestAPITokenWithScopes(t, admin, "age-reader", []string{"domains:read"})}
+	now := a.now().UTC()
+	a.setNow(func() time.Time { return now })
+	for _, tc := range []struct {
+		id, status string
+		due        time.Duration
+	}{
+		{"older", "queued", -90 * time.Second}, {"boundary", "queued", -time.Minute}, {"recent", "queued", -time.Minute + time.Nanosecond}, {"busy", "sending", -time.Hour}, {"done", "delivered", -time.Hour},
+	} {
+		if _, err := a.db.Exec(`INSERT INTO local_delivery_jobs(id,source_id,target_mailbox_id,payload,status,attempts,next_attempt_at,created_at,updated_at)
+ VALUES(?,?,'target','private',?,0,?,?,?)`, tc.id, tc.id, tc.status, queueTimestamp(now.Add(tc.due)), queueTimestamp(now), queueTimestamp(now)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var first, second struct {
+		Items []struct {
+			ID, DeliveryState string
+			ReadyForSeconds   int64
+		}
+		NextCursor string
+		HasMore    bool
+	}
+	if code := admin.do("GET", "/api/admin/local-delivery-jobs?minReadySeconds=60&limit=1", nil, &first); code != 200 || len(first.Items) != 1 || first.Items[0].ID != "older" || first.Items[0].ReadyForSeconds != 90 || !first.HasMore {
+		t.Fatalf("code=%d first=%+v", code, first)
+	}
+	const path = "/api/open/v1/local-delivery-jobs?minReadySeconds="
+	if code := reader.do("GET", path+"60&cursor="+url.QueryEscape(first.NextCursor), nil, &second); code != 200 || len(second.Items) != 1 || second.Items[0].ID != "boundary" || second.Items[0].ReadyForSeconds != 60 || second.Items[0].DeliveryState != "ready" || second.HasMore {
+		t.Fatalf("code=%d second=%+v", code, second)
+	}
+	if code := reader.do("GET", path+"-10", nil, nil); code != 400 {
+		t.Errorf("negative age returned %d", code)
+	}
+}

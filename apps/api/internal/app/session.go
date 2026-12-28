@@ -101,11 +101,7 @@ func deleteUserSessionRowsTx(ctx context.Context, tx *sql.Tx, userID, keepTokenH
 	// 待验证的 2FA 挑战是第三种登录凭据：只要持有 challengeToken + 验证码，
 	// POST /api/auth/login 就不再校验密码。密码重置/修改必须把它一并清掉，
 	// 否则攻击者能在「已封禁会话」之后拿旧挑战换一个新会话。
-	challenges, err := tx.ExecContext(ctx, "DELETE FROM login_challenges WHERE user_id=?", userID)
-	if err != nil {
-		return 0, 0, err
-	}
-	cancelled, err := challenges.RowsAffected()
+	cancelled, err := deleteLoginChallengesTx(ctx, tx, userID)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -121,6 +117,15 @@ func deleteUserSessionRowsTx(ctx context.Context, tx *sql.Tx, userID, keepTokenH
 	}
 	deleted, err := result.RowsAffected()
 	return deleted, cancelled, err
+}
+
+// Also clear spent and expired rows awaiting cleanup, just like allOthers.
+func deleteLoginChallengesTx(ctx context.Context, tx *sql.Tx, userID string) (int64, error) {
+	result, err := tx.ExecContext(ctx, "DELETE FROM login_challenges WHERE user_id=?", userID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
 }
 
 // deleteUserTelegramBindingTx removes the user's Telegram delivery binding.
@@ -329,9 +334,20 @@ func (a *App) requireLockedSessionTx(w http.ResponseWriter, r *http.Request, tx 
 	return session, true
 }
 
+// Account-wide counts are independent of the current list filters. Never
+// expose challenge IDs, token hashes or remaining verification attempts.
+type sessionSummary struct {
+	ActiveSessions         int       `json:"activeSessions"`
+	OtherSessions          int       `json:"otherSessions"`
+	CurrentExpiresAt       time.Time `json:"currentExpiresAt"`
+	PendingChallenges      int       `json:"pendingChallenges"`
+	LatestChallengeAt      time.Time `json:"latestChallengeAt,omitzero"`
+	NextChallengeExpiresAt time.Time `json:"nextChallengeExpiresAt,omitzero"`
+}
+
 type sessionListFilter struct {
 	limit, offset                int
-	othersOnly                   bool
+	othersOnly, includeSummary   bool
 	createdBefore, expiresBefore time.Time
 	sortBy, sortOrder            string
 }
@@ -342,7 +358,7 @@ func parseSessionListFilter(r *http.Request) (sessionListFilter, error) {
 	if err != nil {
 		return f, errors.New("invalid session list query")
 	}
-	for _, name := range []string{"limit", "offset", "othersOnly", "sortBy", "sortOrder", "createdBefore", "expiresBefore"} {
+	for _, name := range []string{"limit", "offset", "othersOnly", "includeSummary", "sortBy", "sortOrder", "createdBefore", "expiresBefore"} {
 		if len(q[name]) > 1 {
 			return f, errors.New("invalid session list query")
 		}
@@ -382,12 +398,17 @@ func parseSessionListFilter(r *http.Request) (sessionListFilter, error) {
 			return f, errors.New("offset must be a non-negative integer")
 		}
 	}
-	if q.Has("othersOnly") {
-		value := q.Get("othersOnly")
-		if value != "true" && value != "false" {
-			return f, errors.New("othersOnly must be true or false")
+	for _, flag := range []struct {
+		name string
+		dst  *bool
+	}{{"othersOnly", &f.othersOnly}, {"includeSummary", &f.includeSummary}} {
+		if q.Has(flag.name) {
+			value := q.Get(flag.name)
+			if value != "true" && value != "false" {
+				return f, errors.New(flag.name + " must be true or false")
+			}
+			*flag.dst = value == "true"
 		}
-		f.othersOnly = value == "true"
 	}
 	return f, nil
 }
@@ -404,8 +425,20 @@ func (a *App) handleListSessions(w http.ResponseWriter, r *http.Request) {
 		badRequest(w, err)
 		return
 	}
-	rows, err := a.db.QueryContext(r.Context(), `SELECT id,created_at,expires_at,CASE WHEN token_hash=? THEN 1 ELSE 0 END AS is_current
-		FROM sessions WHERE user_id=? ORDER BY created_at DESC,id DESC`, hashToken(cookie.Value), currentUser(r).ID)
+	userID := currentUser(r).ID
+	query := `SELECT id,created_at,expires_at,CASE WHEN token_hash=? THEN 1 ELSE 0 END AS kind
+  FROM sessions WHERE user_id=?`
+	args := []any{hashToken(cookie.Value), userID}
+	var summary sessionSummary
+	if filter.includeSummary {
+		// One statement snapshot so a login changing from challenge to session
+		// cannot be counted twice. Kind 2 never enters the session page.
+		query += ` UNION ALL SELECT '',created_at,expires_at,2 FROM login_challenges WHERE user_id=? AND attempts<?`
+		args = append(args, userID, loginChallengeMaxAttempts)
+	} else {
+		query += " ORDER BY created_at DESC,id DESC"
+	}
+	rows, err := a.db.QueryContext(r.Context(), query, args...)
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to list sessions")
 		return
@@ -445,9 +478,9 @@ func (a *App) handleListSessions(w http.ResponseWriter, r *http.Request) {
 	total := 0
 	foundCurrent := false
 	var id, created, raw string
-	var current int
+	var kind int
 	for rows.Next() {
-		if err := rows.Scan(&id, &created, &raw, &current); err != nil {
+		if err := rows.Scan(&id, &created, &raw, &kind); err != nil {
 			respondError(w, http.StatusInternalServerError, "failed to list sessions")
 			return
 		}
@@ -455,11 +488,25 @@ func (a *App) handleListSessions(w http.ResponseWriter, r *http.Request) {
 		if !expires.After(now) {
 			continue
 		}
-		if intBool(current) {
+		if kind == 2 {
+			summary.PendingChallenges++
+			if createdAt := parseTime(created); createdAt.After(summary.LatestChallengeAt) {
+				summary.LatestChallengeAt = createdAt
+			}
+			if summary.NextChallengeExpiresAt.IsZero() || expires.Before(summary.NextChallengeExpiresAt) {
+				summary.NextChallengeExpiresAt = expires
+			}
+			continue
+		}
+		summary.ActiveSessions++
+		if kind == 1 {
 			foundCurrent = true
+			summary.CurrentExpiresAt = expires
 			if filter.othersOnly {
 				continue
 			}
+		} else {
+			summary.OtherSessions++
 		}
 		if !filter.expiresBefore.IsZero() && !expires.Before(filter.expiresBefore) {
 			continue
@@ -469,7 +516,7 @@ func (a *App) handleListSessions(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		total++
-		item := sessionView{ID: id, Current: intBool(current), CreatedAt: createdAt, ExpiresAt: expires}
+		item := sessionView{ID: id, Current: kind == 1, CreatedAt: createdAt, ExpiresAt: expires}
 		// After the first sort, the prefix already has keep rows at least
 		// as good as its last row, even while new contenders accumulate.
 		if len(items) >= keep && compare(item, items[keep-1]) >= 0 {
@@ -496,7 +543,11 @@ func (a *App) handleListSessions(w http.ResponseWriter, r *http.Request) {
 	if hasMore {
 		items = items[:filter.limit]
 	}
-	respondJSON(w, http.StatusOK, map[string]any{"items": items, "total": total, "hasMore": hasMore})
+	out := map[string]any{"items": items, "total": total, "hasMore": hasMore}
+	if filter.includeSummary {
+		out["summary"] = summary
+	}
+	respondJSON(w, http.StatusOK, out)
 }
 
 func (a *App) handleRevokeSessions(w http.ResponseWriter, r *http.Request) {
@@ -504,6 +555,7 @@ func (a *App) handleRevokeSessions(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		SessionID       json.RawMessage `json:"sessionId"`
 		SessionIDs      json.RawMessage `json:"sessionIds"`
+		ChallengesOnly  bool            `json:"challengesOnly"`
 		AllOthers       bool            `json:"allOthers"`
 		CurrentPassword string          `json:"currentPassword"`
 		TwoFactorCode   string          `json:"twoFactorCode"`
@@ -514,13 +566,18 @@ func (a *App) handleRevokeSessions(w http.ResponseWriter, r *http.Request) {
 	}
 	var ids []string
 	// A mixed selection must never expand a targeted request to all sessions.
-	if req.SessionIDs != nil {
+	if req.ChallengesOnly {
+		if req.SessionID != nil || req.SessionIDs != nil || req.AllOthers {
+			respondError(w, http.StatusBadRequest, "取消待验证登录时不能同时选择会话")
+			return
+		}
+	} else if req.SessionIDs != nil {
 		if req.AllOthers || req.SessionID != nil || json.Unmarshal(req.SessionIDs, &ids) != nil || len(ids) == 0 || len(ids) > 100 {
 			respondError(w, http.StatusBadRequest, "请单独选择 1 到 100 个其他会话")
 			return
 		}
 	} else if (req.SessionID != nil) == req.AllOthers {
-		respondError(w, http.StatusBadRequest, "请选择要退出的会话或退出所有其他会话")
+		respondError(w, http.StatusBadRequest, "请选择要退出的会话、退出所有其他会话或取消待验证登录")
 		return
 	} else if !req.AllOthers {
 		var id string
@@ -547,6 +604,14 @@ func (a *App) handleRevokeSessions(w http.ResponseWriter, r *http.Request) {
 	keep := hashToken(cookie.Value)
 	var deleted, cancelled int64
 	write := func(tx *sql.Tx) bool {
+		if req.ChallengesOnly {
+			cancelled, err = deleteLoginChallengesTx(r.Context(), tx, user.ID)
+			if err != nil {
+				respondError(w, http.StatusInternalServerError, "failed to cancel pending logins")
+				return false
+			}
+			return true
+		}
 		if req.AllOthers {
 			// Also cancel pending logins that have already passed the first factor.
 			deleted, cancelled, err = deleteUserSessionRowsTx(r.Context(), tx, user.ID, keep)

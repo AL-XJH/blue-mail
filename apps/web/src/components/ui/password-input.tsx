@@ -11,6 +11,10 @@ export const PasswordInput = React.forwardRef<HTMLInputElement, PasswordInputPro
   ({ className, disabled, ...props }, ref) => {
     const [show, setShow] = React.useState(false)
     const container = React.useRef<HTMLDivElement>(null)
+    // 保存后直接清空受控值不会触发表单 reset，下一份凭据应恢复遮蔽。
+    React.useLayoutEffect(() => {
+      if (props.value === "") setShow(false)
+    }, [props.value])
     React.useEffect(() => {
       if (!show) return
       // reset 会清空输入值，但不会重置 React 的明文开关。绑定实际所属表单（含 form 属性）。

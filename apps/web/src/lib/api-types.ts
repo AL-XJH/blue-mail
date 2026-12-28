@@ -96,6 +96,7 @@ export type User = {
   createdAt: string
 }
 export type APIToken = {
+  revoked: boolean
   id: string
   name: string
   lastUsedAt?: string
@@ -407,7 +408,13 @@ export type AdminDeliveryQueueItem = {
   attemptCount: number
   maxAttempts: number
   nextAttemptAt?: string
-  /** 只对 send 队列的失败行有意义：scheduled 还会自动重试，terminal 不会。 */
+  deliveryState?: "ready" | "backoff" | "in_flight" | "recovery_pending"
+  readyForSeconds?: number
+  smtpRejectionCount?: number
+  inFlight?: boolean
+  leaseRemainingSeconds?: number
+  retryBlockedReason?: "outcome_unknown" | "payload_missing" | "in_flight"
+  /** scheduled 还会自动重试，terminal 不会。通知队列的 scheduled 任务状态是 pending。 */
   retryState?: "scheduled" | "terminal"
   /** send 队列的原始报文是否还在；7 天清理后为 false，重试必然 409。 */
   payloadAvailable?: boolean

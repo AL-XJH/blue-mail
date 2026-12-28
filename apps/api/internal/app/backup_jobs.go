@@ -657,6 +657,13 @@ func (a *App) claimBackupUpload(ctx context.Context) (*backupLease, error) {
 			registry.Active = nil
 			return nil, a.backupCAS(ctx, a.db, backupRegistryKey, raw, registry)
 		}
+		// A stale registry reference does not own a completed job or a different
+		// attempt. Release only the expired slot, just as for an unreadable row.
+		if job.Status != "running" || job.WorkerToken != registry.Active.Token {
+			a.log.Warn("clearing stale expired backup lease", "job", job.ID)
+			registry.Active = nil
+			return nil, a.backupCAS(ctx, a.db, backupRegistryKey, raw, registry)
+		}
 		now := a.now().UTC()
 		job.Status, job.ErrorCode, job.CompletedAt, job.WorkerToken = "interrupted", "lease_expired", &now, ""
 		if job.Restore != nil {

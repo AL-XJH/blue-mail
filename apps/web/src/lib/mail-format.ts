@@ -287,6 +287,36 @@ export function readerAddressInput(addresses: string[]) {
   return storedRecipientInput(addresses)
 }
 
+// 只按当前勾选行的 From 写新邮件。密送地址按页面顺序去重，不能把两个
+// 不同发件身份下的通信混在一起，也不能在遇到异常行时默默跳过其中一人。
+export function selectedSenderDraft(
+  rows: readonly Pick<MailMessage, "id" | "mailboxId" | "externalAccountId" | "from">[],
+  selectedIds: readonly string[]
+) {
+  const selected = new Set(selectedIds)
+  const seen = new Set<string>()
+  const addresses = new Map<string, string>()
+  let source: { mailboxId: string; externalAccountId?: string } | undefined
+  for (const row of rows) {
+    if (!selected.has(row.id)) continue
+    if (!row.mailboxId || seen.has(row.id)) return
+    seen.add(row.id)
+    if (!source) source = { mailboxId: row.mailboxId, externalAccountId: row.externalAccountId }
+    if (source.mailboxId !== row.mailboxId || source.externalAccountId !== row.externalAccountId)
+      throw new Error(uiText("请选择同一邮箱、同一账号中的邮件。"))
+    if (typeof row.from !== "string" || !isPlausibleRecipient(row.from)) {
+      throw new Error(uiText("部分发件人地址无法识别，请核对所选邮件。"))
+    }
+    const address = extractAddress(row.from)
+    const key = mailboxAddressKey(address)
+    if (!addresses.has(key)) addresses.set(key, address)
+  }
+  if (!source || seen.size !== selected.size) return
+  const bcc = readerAddressInput([...addresses.values()])
+  if (!bcc) throw new Error(uiText("部分发件人地址无法识别，请核对所选邮件。"))
+  return { ...source, bcc }
+}
+
 // 展示 Reply-To 头中的首选地址。与写信框使用相同的解析和转义规则，
 // 避免复制后将含中文分隔符的地址拆成多项。回复自己时仍由 replyRecipients 选人。
 export function distinctReplyTo(replyTo: string | undefined, sender: string) {
@@ -314,7 +344,11 @@ export function replyRecipients(
   self: ReadonlySet<string>,
   replyAll: boolean
 ) {
-  const primary = extractAddress(message.replyTo) || extractAddress(message.from)
+  const sender = extractAddress(message.from)
+  const primary = message.replyTo?.trim() ? extractAddress(message.replyTo) : sender
+  if (primary.includes("<") || !isPlausibleRecipient(primary)) {
+    throw new Error(uiText("无法识别回复地址，请核对后手动填写收件人。"))
+  }
   const seen = new Set(self)
   function take(values: string[], result: string[]) {
     // 普通回复找到第一个非自身地址就结束，群发邮件无需解析其余 To/Cc。
@@ -330,7 +364,9 @@ export function replyRecipients(
   const to: string[] = []
   const cc: string[] = []
   const primaryKey = mailboxAddressKey(primary)
-  if (primaryKey && !seen.has(primaryKey)) {
+  // 只有自己发出的邮件才可把原 To/Cc 提升为普通回复目标。来信的 Reply-To
+  // 即使是本人的别名，也不能把私信转给同收件人或邮件列表。
+  if (!seen.has(primaryKey) || (!replyAll && !self.has(mailboxAddressKey(sender)))) {
     seen.add(primaryKey)
     to.push(primary)
   }

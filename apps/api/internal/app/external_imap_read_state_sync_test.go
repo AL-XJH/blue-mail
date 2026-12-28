@@ -6,6 +6,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
+	"sync"
+
+	"github.com/go-chi/chi/v5"
 	"testing"
 	"time"
 
@@ -531,5 +535,104 @@ func TestExternalIMAPStarRequiresAccountMapping(t *testing.T) {
 	star(first, ids[0], http.StatusOK)
 	if err := a.db.QueryRow("SELECT is_starred FROM messages WHERE id=?", ids[0]).Scan(&starred); err != nil || starred != 1 || factory.opens != 1 {
 		t.Fatalf("own changes=%d connections=%d err=%v", starred, factory.opens, err)
+	}
+}
+
+func TestExternalIMAPLocalReadSyncsAllCurrentLabelsOnce(t *testing.T) {
+	a, _, admin := newExternalReadSyncTestApp(t)
+	user, mb := defaultAdminUserAndMailbox(t, a)
+	account, _, ids := seedExternalReadSyncAccount(t, a, mb.ID, user.ID, true, []uint32{41})
+	other, _, _ := seedExternalReadSyncAccount(t, a, mb.ID, user.ID, true, nil)
+	factory := &externalReadSyncFactory{client: &externalReadSyncClient{}}
+	a.externalIMAP = factory
+	for _, tc := range []struct {
+		account, folder string
+		validity, uid   int
+	}{
+		{account, "All Mail", 12, 17}, {account, "INBOX", 6, 23}, {other, "INBOX", 7, 33},
+	} {
+		if _, err := a.db.Exec(`INSERT INTO external_imap_messages(account_id,remote_folder,uid_validity,uid,message_id,local_message_id,is_read,is_starred,created_at,updated_at)
+ SELECT ?,?,?,?,message_id,local_message_id,0,0,created_at,updated_at FROM external_imap_messages WHERE account_id=? AND uid=41`, tc.account, tc.folder, tc.validity, tc.uid, account); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var previous int
+	for i := 0; i < 2; i++ {
+		factory.client.reads = nil
+		var result struct{ Read, RemoteSynced bool }
+		if code := admin.do("POST", "/api/mail/external-accounts/"+account+"/messages/"+ids[0]+"/mark-read", map[string]bool{"read": true}, &result); code != 200 || !result.Read || !result.RemoteSynced {
+			t.Fatalf("code=%d result=%+v", code, result)
+		}
+		want := map[string]uint32{"All Mail": 17, "INBOX": 41}
+		for _, call := range factory.client.reads {
+			if !call.Read || len(call.UIDs) != 1 || call.UIDs[0] != want[call.Folder] {
+				t.Fatalf("unexpected remote write %+v", call)
+			}
+			delete(want, call.Folder)
+		}
+		if len(want) != 0 || factory.opens != i+1 {
+			t.Fatalf("missing=%v connections=%d", want, factory.opens)
+		}
+		var seq, n int
+		if err := a.db.QueryRow("SELECT imap_modseq FROM messages WHERE id=?", ids[0]).Scan(&seq); err != nil || seq <= 0 || i > 0 && seq != previous {
+			t.Fatalf("modseq=%d previous=%d err=%v", seq, previous, err)
+		}
+		previous = seq
+		if err := a.db.QueryRow("SELECT SUM(is_read) FROM external_imap_messages WHERE local_message_id=?", ids[0]).Scan(&n); err != nil || n != 2 {
+			t.Fatalf("synced=%d err=%v", n, err)
+		}
+	}
+}
+
+func TestExternalIMAPLocalFlagsRecheckMappingUnderLock(t *testing.T) {
+	a, _, _ := newExternalReadSyncTestApp(t)
+	user, mb := defaultAdminUserAndMailbox(t, a)
+	factory := &externalReadSyncFactory{client: &externalReadSyncClient{}}
+	a.externalIMAP = factory
+	for _, tc := range []struct {
+		name, body string
+		handle     http.HandlerFunc
+	}{
+		{"read", `{"read":true}`, a.handleExternalIMAPMarkRead},
+		{"star", `{"starred":true}`, a.handleExternalIMAPStar},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			account, _, ids := seedExternalReadSyncAccount(t, a, mb.ID, user.ID, true, []uint32{11})
+			id := ids[0]
+			before, err := a.maildirMessageState(t.Context(), id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			call := func(body string) int {
+				rt := chi.NewRouteContext()
+				rt.URLParams.Add("id", account)
+				rt.URLParams.Add("remoteId", id)
+				ctx := context.WithValue(context.WithValue(t.Context(), userContextKey, user), chi.RouteCtxKey, rt)
+				req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/", strings.NewReader(body))
+				rec := httptest.NewRecorder()
+				tc.handle(rec, req)
+				return rec.Code
+			}
+			for _, bad := range []string{"null", strings.Replace(tc.body, "true", "null", 1), tc.body + "{}", strings.TrimSuffix(tc.body, "}") + "," + tc.body[1:]} {
+				if code := call(bad); code != 400 {
+					t.Fatalf("malformed body %q status=%d", bad, code)
+				}
+			}
+			unlock := sync.OnceFunc(a.lockMaildirMessage(id))
+			defer unlock()
+			done := make(chan int, 1)
+			go func() { done <- call(tc.body) }()
+			waitForMaildirLockWaiters(t, a, id, 1)
+			if _, err := a.db.Exec("UPDATE external_imap_folder_states SET uid_validity=8 WHERE account_id=?", account); err != nil {
+				t.Fatal(err)
+			}
+			unlock()
+			if code := <-done; code != 404 {
+				t.Fatalf("stale request status=%d", code)
+			}
+			if after, err := a.maildirMessageState(t.Context(), id); err != nil || after != before || factory.opens != 0 {
+				t.Fatalf("stale write: before=%+v after=%+v opens=%d err=%v", before, after, factory.opens, err)
+			}
+		})
 	}
 }

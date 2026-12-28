@@ -14,6 +14,7 @@ import {
   replyRecipients,
   replySelfAddresses,
   sameEmailAddress,
+  selectedSenderDraft,
 } from "./mail-format"
 
 test("attachment filters match literal filename terms in any order and retain delivery order", () => {
@@ -356,4 +357,85 @@ test("single replies stop reading group headers once a non-self target is known"
     to: "ann@example.org",
     cc: "",
   })
+})
+
+test("selected senders go only to Bcc in page order with no thread or original recipients", () => {
+  const base = {
+    id: "a",
+    mailboxId: "box",
+    externalAccountId: "imap",
+    from: '"Display <fake@example.org>" <One+tag@example.org>',
+    replyTo: "other@example.org",
+    to: ["me@example.org"],
+    bcc: ["private@example.org"],
+    threadId: "thread",
+    bodyText: "sensitive",
+  }
+  const rows = [
+    base,
+    { ...base, id: "b", from: "、二@example.org" },
+    { ...base, id: "c", from: "one+tag@example.org" },
+    { ...base, id: "ignore", from: "unselected@example.org" },
+  ]
+  const result = selectedSenderDraft(rows, ["c", "b", "a"])!
+  assert.deepEqual(result, {
+    mailboxId: "box",
+    externalAccountId: "imap",
+    bcc: "One+tag@example.org, <、二@example.org>",
+  })
+  assert.deepEqual(splitEmails(result.bcc), ["One+tag@example.org", "<、二@example.org>"])
+})
+
+test("bulk compose rejects mixed sender identities, stale selections and malformed addresses", () => {
+  const row = { id: "a", mailboxId: "box", from: "a@example.org" }
+  const ids = ["a", "b"]
+  const other = { ...row, id: "b", from: "b@example.org" }
+  for (const change of [
+    { mailboxId: "elsewhere" },
+    { externalAccountId: "imap" },
+    { from: "" },
+    { from: "one@example.org two@example.org" },
+    { from: "one@example.org, two@example.org" },
+    { from: "Display only" },
+  ]) {
+    assert.throws(() => selectedSenderDraft([row, { ...other, ...change }], ids))
+  }
+  assert.equal(selectedSenderDraft([row], ids), undefined)
+  assert.equal(selectedSenderDraft([row, row, other], ids), undefined)
+  assert.equal(selectedSenderDraft([row, { ...other, mailboxId: "" }], ids), undefined)
+  assert.equal(selectedSenderDraft([row], []), undefined)
+})
+
+test("a self Reply-To on incoming mail cannot redirect a private reply to another To or Cc", () => {
+  const incoming = {
+    from: "sender@example.org",
+    replyTo: "My Alias <ALIAS@example.org>",
+    to: ["me@example.org", "other@example.org"],
+    cc: ["group@example.org"],
+  }
+  assert.deepEqual(replyRecipients(incoming, self, false), { to: "ALIAS@example.org", cc: "" })
+  assert.deepEqual(replyRecipients({ ...incoming, to: [] }, self, false), {
+    to: "ALIAS@example.org",
+    cc: "",
+  })
+  assert.deepEqual(replyRecipients(incoming, self, true), {
+    to: "other@example.org",
+    cc: "group@example.org",
+  })
+})
+
+test("a missing or malformed reply target cannot fall back to unrelated recipients", () => {
+  for (const source of [
+    { from: "" },
+    { from: "<broken" },
+    { from: "sender@example.org", replyTo: "<broken" },
+    { from: "sender@example.org", replyTo: "invalid" },
+  ]) {
+    for (const all of [true, false]) {
+      assert.throws(
+        () => replyRecipients({ ...source, to: ["other@example.org"], cc: [] }, self, all),
+        /回复地址/
+      )
+    }
+  }
 })

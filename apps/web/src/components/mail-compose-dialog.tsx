@@ -64,20 +64,25 @@ import {
   verifyScheduledDraft,
 } from "@/lib/compose-delivery"
 import { refreshMailDelivery, refreshSavedDraft } from "@/lib/mail-message-cache"
+import { addedDraftFileNames, renameDraftFile } from "@/lib/draft-file-name"
 import { DraftRevision, settleDraftBeforeClose } from "@/lib/draft-revision"
 import { cleanupSentDraft } from "@/lib/draft-cleanup"
 import { checkDraftSchedules, refreshDraftSchedules } from "@/lib/draft-schedule"
 import {
   confirmedDraftReplacement,
   draftAttachmentTarget,
+  draftPayloadHasContent,
+  savePreparedDraft,
   isIncompleteDraftCopy,
   prepareDraftAttachments,
   prepareDraftSave,
+  removeDraftFiles,
 } from "@/lib/draft-attachments"
 import {
   MAX_RECIPIENTS_PER_MESSAGE,
   deduplicateVisibleRecipients,
   groupBccInput,
+  keepComposerOnEscape,
   prepareDraftRecipients,
   messageRecipientCount,
   moveReviewedRecipient,
@@ -232,6 +237,7 @@ export function ComposeDialog({
   const [files, setFiles] = React.useState<File[]>(initialFiles)
   // Keep consecutive file intake events on the latest snapshot before React renders.
   const filesRef = React.useRef(files)
+  const [fileRemoval, setFileRemoval] = React.useState<ReturnType<typeof removeDraftFiles>>()
   const formRef = React.useRef<HTMLFormElement>(null)
   // 草稿/原邮件里成功下载的附件与用户后来新增的文件要分开：同名附件里坏了一个时，
   // 已成功下载的另一个同名文件不能把缺件告警清掉。新增文件按个数逐个抵消同名缺件。
@@ -239,8 +245,10 @@ export function ComposeDialog({
   const [originalsReplaced, setOriginalsReplaced] = React.useState(false)
   const missingAttachments = React.useMemo(() => {
     if (originalsReplaced) return []
-    const addedFileNames = files.filter((file) => !originalFiles.has(file)).map((file) => file.name)
-    return resolveMissingAttachments(draft?.missingAttachments || [], addedFileNames)
+    return resolveMissingAttachments(
+      draft?.missingAttachments || [],
+      addedDraftFileNames(files, originalFiles)
+    )
   }, [draft?.missingAttachments, files, originalFiles, originalsReplaced])
   const attachmentsDetailUnavailable = Boolean(draft?.attachmentsDetailUnavailable)
   const [draftId, setDraftId] = React.useState(draft?.id || "")
@@ -259,7 +267,7 @@ export function ComposeDialog({
     singleLineSubject(draft?.subject || "")
   )
   const [draftStatus, setDraftStatus] = React.useState<
-    "idle" | "saving" | "saved" | "error" | "conflict" | "protected"
+    "idle" | "saving" | "saved" | "partial" | "error" | "conflict" | "protected"
   >("idle")
   const [lastSavedAt, setLastSavedAt] = React.useState<Date | null>(null)
   const [scheduleDialogOpen, setScheduleDialogOpen] = React.useState(false)
@@ -440,18 +448,6 @@ export function ComposeDialog({
       maxWaitTimerRef.current = null
     }
   }, [])
-  function draftPayloadHasContent(payload: DraftPayload) {
-    return (
-      payload.to.length > 0 ||
-      payload.cc.length > 0 ||
-      payload.bcc.length > 0 ||
-      !!payload.subject.trim() ||
-      !!payload.text.trim() ||
-      !!payload.html.trim() ||
-      (payload.attachments?.length || 0) > 0
-    )
-  }
-
   // 所有自动保存都走这一个串行入口：
   // - 两次保存不会并发 POST 出两份草稿（第二次拿到第一次的 draftId）；
   // - 保存期间又有新输入时，等当前请求结束再补一次；
@@ -512,7 +508,8 @@ export function ComposeDialog({
                 latest.files,
                 lastSavedFilesRef.current,
                 preserveOriginals,
-                fileToAttachment
+                fileToAttachment,
+                maxAttachmentBytes
               )
           )
           if (!preparedAttachments) {
@@ -520,50 +517,61 @@ export function ComposeDialog({
             setDraftStatus(revision.conflicted ? "conflict" : "error")
             return false
           }
-          const { attachments, saved: attachmentFilesSaved } = preparedAttachments
-          const payload = attachments ? { ...basePayload, attachments } : basePayload
-          if (!payload.mailboxId) throw new Error(uiText("请选择发件邮箱"))
-          if (submittedId && deliveryAccessRef.current.canSchedule) {
-            // 另一窗口创建排期不会递增草稿版本，保存却会同步改写待发内容。
-            // 编码后重新查询，不复用侧栏的在途请求。查询 404 也不能当作草稿被删除。
-            const schedules = await api.scheduledSends(payload.mailboxId).catch(() => undefined)
-            if (composeSessionRef.current !== session) return true
-            const access = draftSaveAccessRef.current
-            if (
-              !access.open ||
-              !access.canManageDrafts ||
-              access.senderId !== payload.mailboxId ||
-              !deliveryAccessRef.current.canSchedule ||
-              draftIdRef.current !== submittedId
-            ) {
-              setDraftStatus(revision.conflicted ? "conflict" : "error")
-              return false
+          const mailboxId = basePayload.mailboxId
+          if (!mailboxId) throw new Error(uiText("请选择发件邮箱"))
+          const checkSchedules = deliveryAccessRef.current.canSchedule
+          const { saved, prepared } = await savePreparedDraft(
+            basePayload,
+            preparedAttachments,
+            async (payload) => {
+              function checkAccess() {
+                const access = draftSaveAccessRef.current
+                if (
+                  composeSessionRef.current !== session ||
+                  !access.open ||
+                  !access.canManageDrafts ||
+                  access.senderId !== mailboxId ||
+                  (checkSchedules && !deliveryAccessRef.current.canSchedule) ||
+                  draftIdRef.current !== submittedId
+                )
+                  throw new Error("写信窗口、发件邮箱或权限已变化，已停止保存。")
+              }
+              checkAccess()
+              if (submittedId && deliveryAccessRef.current.canSchedule) {
+                // 另一窗口创建排期不会递增草稿版本，补存前也必须重新查询。
+                // 查询 404 不能当作草稿被删除。
+                const schedules = await api.scheduledSends(mailboxId).catch(() => undefined)
+                checkAccess()
+                if (!deliveryAccessRef.current.canSchedule) throw new Error("定时发送权限已变化。")
+                if (checkDraftSchedules(schedules?.items, mailboxId, submittedId)) {
+                  revision.protectSchedule("linked")
+                  throw new Error("原草稿已关联定时发送。")
+                }
+              }
+              return revision.save(
+                () => api.saveDraft(payload, submittedId || undefined),
+                payload,
+                submittedId
+              )
             }
-            if (checkDraftSchedules(schedules?.items, payload.mailboxId, submittedId)) {
-              revision.protectSchedule("linked")
-              setDraftStatus("protected")
-              return false
-            }
-          }
+          )
+          void refreshSavedDraft(qc, mailboxId, saved.id, {
+            id: saved.threadId,
+            newReply: !submittedId && Boolean(basePayload.inReplyTo || basePayload.references),
+          })
+          if (composeSessionRef.current !== session) return true
+          const attachmentFilesSaved = prepared.saved
           if (!attachmentFilesSaved && !attachmentFailureToastRef.current) {
             attachmentFailureToastRef.current = true
             toast({
-              title: uiText("附件保存失败"),
-              description: preserveOriginals
-                ? uiText("原附件未完整加载，本次只尝试保存正文。请补齐缺失的附件后再保存。")
-                : uiText("草稿只保存了正文，请重新添加附件后再发送。"),
+              title: uiText("草稿已保存，附件修改未保存"),
+              description: prepared.overLimit
+                ? uiText("附件数量或邮件大小超限，请删减附件后再保存。")
+                : preserveOriginals
+                  ? uiText("原附件未完整加载，请补齐缺失的附件后再保存。")
+                  : uiText("无法读取附件，请重新添加附件后再保存。"),
             })
           }
-          const saved = await revision.save(
-            () => api.saveDraft(payload, submittedId || undefined),
-            payload,
-            submittedId
-          )
-          void refreshSavedDraft(qc, payload.mailboxId, saved.id, {
-            id: saved.threadId,
-            newReply: !submittedId && Boolean(payload.inReplyTo || payload.references),
-          })
-          if (composeSessionRef.current !== session) return true
           draftIdRef.current = saved.id
           setDraftId(saved.id)
           draftRecreateTriedRef.current = false
@@ -576,7 +584,7 @@ export function ComposeDialog({
           const current = latestDraftRef.current
           if (
             draft?.missingAttachments?.length &&
-            confirmedDraftReplacement(originalTarget, preparedAttachments)
+            confirmedDraftReplacement(originalTarget, prepared)
           ) {
             setOriginalsReplaced(true)
             // 用户可能在请求期间又删除了替补文件。finally 的补存先于下一次渲染，
@@ -598,7 +606,7 @@ export function ComposeDialog({
               markDraftClean()
             } else {
               // 只保存了正文，关闭和离开页面仍需提示，不可丢掉未保存的附件。
-              setDraftStatus("error")
+              setDraftStatus("partial")
             }
           } else {
             // 保存期间用户还在输入：这次存的是旧快照，不能报「已保存」；
@@ -654,7 +662,15 @@ export function ComposeDialog({
       })
       return task
     },
-    [open, canManageDrafts, qc, markDraftClean, draft?.id, draft?.missingAttachments?.length]
+    [
+      open,
+      canManageDrafts,
+      qc,
+      markDraftClean,
+      draft?.id,
+      draft?.missingAttachments?.length,
+      maxAttachmentBytes,
+    ]
   )
 
   function saveDraftNow() {
@@ -919,6 +935,7 @@ export function ComposeDialog({
           : uiText("未能确认原草稿可安全清理，请检查草稿箱和定时发送，无需重新发送。"),
       })
       sentRecipientsRef.current.clear()
+      setFileRemoval(undefined)
       filesRef.current = []
       setFiles([])
       setDraftId("")
@@ -974,6 +991,7 @@ export function ComposeDialog({
             : uiMessage("已定时发送 {0}", [{ date: scheduled[0].sendAt }]),
       })
       setScheduleDialogOpen(false)
+      setFileRemoval(undefined)
       filesRef.current = []
       setFiles([])
       // 新建排期只写 scheduled_sends。幂等重试可能已经在投递，沿用完整刷新。
@@ -1059,6 +1077,7 @@ export function ComposeDialog({
     setShowBcc(nextShowBcc)
     setSendSeparately(false)
     setOriginalsReplaced(false)
+    setFileRemoval(undefined)
     filesRef.current = initialFiles
     setFiles(initialFiles)
     // 只按草稿身份重置编辑器；正文/主题是用户输入，故意不放进依赖数组。
@@ -1109,11 +1128,11 @@ export function ComposeDialog({
         (draftPayloadKeyEquals(payloadKey, lastSavedPayloadRef.current) && attachmentsUnchanged))
     ) {
       markDraftClean()
-      setDraftStatus((status) => (status === "error" ? "idle" : status))
+      setDraftStatus((status) => (status === "error" || status === "partial" ? "idle" : status))
       return
     }
     dirtyRef.current = true
-    setDraftStatus((status) => (status === "saved" ? "idle" : status))
+    setDraftStatus((status) => (status === "saved" || status === "partial" ? "idle" : status))
     if (!canManageDrafts || draftRevisionRef.current.requiresCopy) return
     // 连续打字会不断重置 5 秒防抖，以前可以一整天不落盘；这里加一条
     // 从第一次未保存改动起算的硬上限，最多 15 秒一定存一次。
@@ -1283,17 +1302,44 @@ export function ComposeDialog({
     setQuotedText("")
   }, [markEdited])
   const removeFile = React.useCallback(
-    (index: number) => {
+    (index: number | "all") => {
+      if (preparingRef.current || sendStartedRef.current || filesRef.current !== files) return
+      const change = removeDraftFiles(files, index)
+      if (!change) return
       markEdited()
-      const next = filesRef.current.filter((_, itemIndex) => itemIndex !== index)
-      filesRef.current = next
-      setFiles(next)
+      setFileRemoval(change)
+      filesRef.current = change.remaining
+      setFiles(change.remaining)
     },
-    [markEdited]
+    [files, markEdited]
   )
+  const renameFile = React.useCallback(
+    (index: number, file: File, name: string) => {
+      if (preparingRef.current || sendStartedRef.current || filesRef.current !== files) return false
+      const next = renameDraftFile(files, index, file, name)
+      if (!next) return false
+      if (next !== files) {
+        markEdited()
+        setFileRemoval(undefined)
+        filesRef.current = next
+        setFiles(next)
+      }
+      return true
+    },
+    [files, markEdited]
+  )
+  const undoFileRemoval = React.useCallback(() => {
+    if (preparingRef.current || sendStartedRef.current) return
+    const restored = fileRemoval?.undo(filesRef.current)
+    if (!restored) return
+    markEdited()
+    setFileRemoval(undefined)
+    filesRef.current = restored
+    setFiles(restored)
+  }, [fileRemoval, markEdited])
   const addFiles = React.useCallback(
     (nextFiles: File[]) => {
-      if (nextFiles.length === 0) return
+      if (!nextFiles.length || preparingRef.current || sendStartedRef.current) return
       const currentFiles = filesRef.current
       const plan = planAttachmentAdditions(currentFiles, nextFiles, {
         maxCount: MAX_ATTACHMENT_COUNT,
@@ -1324,6 +1370,7 @@ export function ComposeDialog({
       }
       if (plan.files.length > currentFiles.length) {
         markEdited()
+        setFileRemoval(undefined)
         filesRef.current = plan.files
         setFiles(plan.files)
       }
@@ -1853,13 +1900,13 @@ export function ComposeDialog({
       setSubjectValue(input.value)
       return
     }
-    if (!/[\r\n\t]/.test(text)) return
-    event.preventDefault()
     const addresses = normalizeRecipientPaste(
       text,
       input.value.slice(0, start),
       input.value.slice(end)
     )
+    if (addresses === text) return
+    event.preventDefault()
     if (!addresses) return
     input.setRangeText(addresses, start, end, "end")
     editRecipients()
@@ -1884,13 +1931,8 @@ export function ComposeDialog({
         className="flex h-dvh max-h-dvh w-screen max-w-none overflow-hidden rounded-none border-0 bg-background p-0 sm:h-auto sm:max-h-[92dvh] sm:w-[min(96vw,64rem)] sm:rounded-lg sm:border"
         aria-describedby={undefined}
         onEscapeKeyDown={(event) => {
-          // Dialog 在捕获阶段先收到 Escape，让核对框先清空筛选。
-          if (
-            event.target instanceof HTMLInputElement &&
-            event.target.dataset.recipientFilter === "active"
-          ) {
-            event.preventDefault()
-          }
+          const input = event.target instanceof HTMLInputElement ? event.target : undefined
+          if (keepComposerOnEscape(event, input)) event.preventDefault()
         }}
         onOpenAutoFocus={(event) => {
           if (!draft?.focusSubject) return
@@ -1976,6 +2018,7 @@ export function ComposeDialog({
                 className={cn(
                   "min-w-0 text-xs leading-5 font-normal",
                   draftStatus === "error" ||
+                    draftStatus === "partial" ||
                     draftStatus === "conflict" ||
                     draftStatus === "protected"
                     ? "text-destructive"
@@ -2002,6 +2045,12 @@ export function ComposeDialog({
                         minute: "2-digit",
                       }),
                     ])
+                  )
+                ) : draftStatus === "partial" ? (
+                  uiText(
+                    draftRecipients.invalid !== undefined
+                      ? "附件修改和格式不完整的收件人未保存"
+                      : "草稿已保存，附件修改未保存"
                   )
                 ) : draftStatus === "error" ? (
                   uiText("草稿保存失败")
@@ -2124,6 +2173,9 @@ export function ComposeDialog({
                 onUserEdit={markEdited}
                 onPickFiles={addFiles}
                 onRemoveFile={removeFile}
+                onRenameFile={renameFile}
+                removedFiles={fileRemoval?.removed}
+                onUndoFileRemoval={undoFileRemoval}
               />
             </React.Suspense>
           </div>
@@ -2146,7 +2198,7 @@ export function ComposeDialog({
                 {uiText(
                   draftStatus === "protected"
                     ? "另存草稿"
-                    : draftStatus === "error"
+                    : draftStatus === "error" || draftStatus === "partial"
                       ? "重试保存"
                       : "存草稿"
                 )}

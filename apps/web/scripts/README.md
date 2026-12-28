@@ -19,6 +19,20 @@ pnpm --dir apps/web run check:shadcn
 
 To run one file, use `(cd apps/web && node --test scripts/api-request.test.mjs)`.
 
+### Component interactions
+
+The DOM tests mount the real React components, including Radix dialogs. Install the test-only DOM implementation in a temporary directory to keep it outside the workspace lockfile.
+
+```bash
+dom_deps=$(mktemp -d)
+npm install --prefix "$dom_deps" --ignore-scripts --no-audit --no-fund jsdom@26.1.0
+(cd apps/web && NODE_PATH="$dom_deps/node_modules" node --test scripts/dom/*.test.mjs)
+```
+
+### Production module graph
+
+After a production build, run `node --experimental-vm-modules apps/web/scripts/check-bundle.mjs` with Node 26. The check links the emitted JavaScript modules, verifies the framework cache boundary and deferred routes, and reports the number and combined gzip size of static imports per entry. The numbers exclude dynamic imports, CSS and public assets.
+
 ## Precompressing static assets
 
 The [all-in-one build](../../../deploy/all-in-one/Dockerfile) runs [precompress.sh](./precompress.sh) automatically. To reproduce the step locally after installing dependencies, run the following from the repository root.

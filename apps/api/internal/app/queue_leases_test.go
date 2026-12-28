@@ -236,7 +236,7 @@ func TestQueueLeaseMigrationRunsBeforeTimestampNormalization(t *testing.T) {
 	ctx := context.Background()
 	indexes := []string{
 		"idx_send_queue_lease_expiry", "idx_send_queue_lease_missing",
-		"idx_webhook_exhausted", "idx_telegram_exhausted",
+		"idx_webhook_event_updated", "idx_webhook_exhausted", "idx_telegram_exhausted",
 		"idx_webhook_pending", "idx_telegram_pending",
 		"idx_webhook_scheduled", "idx_telegram_scheduled",
 		"idx_delivery_events_smtp_rejected",

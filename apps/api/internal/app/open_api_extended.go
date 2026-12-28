@@ -454,23 +454,11 @@ func (a *App) handleOpenAPIRetrySend(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusConflict, "delivery outcome unknown (server may have accepted); retrying could send a duplicate")
 		return
 	}
-	var payloadLen int
-	if err := a.db.QueryRowContext(r.Context(), `SELECT LENGTH(COALESCE(mime_base64,'')) FROM send_queue WHERE id=?`, item.ID).Scan(&payloadLen); err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to load send item")
-		return
-	}
-	if payloadLen == 0 {
+	if !item.PayloadAvailable {
 		respondError(w, http.StatusConflict, "stored message payload was pruned; resend the message instead of retrying")
 		return
 	}
-	now := queueTimestamp(a.now().UTC())
-	res, err := a.db.ExecContext(r.Context(), `UPDATE send_queue SET status=?,attempt_count=0,next_attempt_at=?,last_error='',updated_at=?,delivered_at=NULL WHERE id=? AND status=? AND EXISTS (SELECT 1 FROM mailboxes mb WHERE mb.id=send_queue.mailbox_id AND mb.user_id=? AND mb.status='active' AND EXISTS (SELECT 1 FROM domains d WHERE d.id=mb.domain_id AND d.status='active'))`, sendQueueStatusQueued, now, now, item.ID, sendQueueStatusFailed, currentUser(r).ID)
-	if err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to retry send item")
-		return
-	}
-	if affected, _ := res.RowsAffected(); affected == 0 {
-		respondError(w, http.StatusConflict, "send item status changed")
+	if !a.updateOpenAPISend(w, r, item, true) {
 		return
 	}
 	a.recordSendAudit(r.Context(), sendAuditRetry, sendQueueStatusQueued, sendAuditInputFromEntry(item, currentUser(r).ID, ""))
@@ -491,14 +479,7 @@ func (a *App) handleOpenAPICancelSend(w http.ResponseWriter, r *http.Request) {
 		badRequest(w, errors.New("send item cannot be canceled"))
 		return
 	}
-	now := queueTimestamp(a.now().UTC())
-	res, err := a.db.ExecContext(r.Context(), `UPDATE send_queue SET status=?,mime_base64='',last_error='',updated_at=?,lease_owner='',lease_token='',lease_until=NULL WHERE id=? AND status IN (?,?) AND EXISTS (SELECT 1 FROM mailboxes mb WHERE mb.id=send_queue.mailbox_id AND mb.user_id=?)`, sendQueueStatusCanceled, now, item.ID, sendQueueStatusQueued, sendQueueStatusFailed, currentUser(r).ID)
-	if err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to cancel send item")
-		return
-	}
-	if affected, _ := res.RowsAffected(); affected == 0 {
-		respondError(w, http.StatusConflict, "send item status changed")
+	if !a.updateOpenAPISend(w, r, item, false) {
 		return
 	}
 	a.recordSendAudit(r.Context(), sendAuditCanceled, sendQueueStatusCanceled, sendAuditInputFromEntry(item, currentUser(r).ID, ""))
@@ -507,6 +488,58 @@ func (a *App) handleOpenAPICancelSend(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	respondJSON(w, http.StatusOK, openAPISendStatusFromQueue(updated, sendQueueMailboxAddress(updated)))
+}
+
+// A worker can finish another attempt between lookup and mutation, even
+// returning to failed with an uncertain outcome. Match the observed attempt
+// and error, and check lease and payload in the write itself.
+func (a *App) updateOpenAPISend(w http.ResponseWriter, r *http.Request, item SendQueueEntry, retry bool) bool {
+	now := queueTimestamp(a.now())
+	set := "status='canceled',mime_base64=''"
+	// A canceled submission still needs its replay guard when the failure
+	// audit is absent. The UPDATE matches last_error against this exact row.
+	if !sendQueueFailureOutcomeUnknown(item.LastError) && !strings.HasPrefix(item.LastError, "recipients deferred: ") {
+		set += ",last_error=''"
+	}
+	var args []any
+	if retry {
+		set = "status='queued',attempt_count=0,next_attempt_at=?,last_error='',delivered_at=NULL"
+		args = append(args, now)
+	}
+	query := "UPDATE send_queue SET " + set + ",updated_at=?,lease_owner='',lease_token='',lease_until=NULL" +
+		" WHERE id=? AND mailbox_id=? AND status=? AND attempt_count=? AND last_error=? AND (lease_until IS NULL OR lease_until<=?)"
+	args = append(args, now, item.ID, item.MailboxID, item.Status, item.AttemptCount, item.LastError, now)
+	if item.DeliveredAt == nil {
+		query += " AND delivered_at IS NULL"
+	} else {
+		// Older rows can retain a timestamp even after a failure. Match the
+		// original delivery instant in both stored UTC formats.
+		query += " AND delivered_at IN (?,?)"
+		args = append(args, queueTimestamp(*item.DeliveredAt), item.DeliveredAt.Format(time.RFC3339Nano))
+	}
+	if retry {
+		payload, space := a.sendRetryPayloadSQL()
+		query += " AND " + payload
+		args = append(args, space)
+	}
+	query += " AND EXISTS (SELECT 1 FROM mailboxes mb WHERE mb.id=send_queue.mailbox_id AND mb.user_id=?"
+	if retry {
+		query += " AND mb.status='active' AND EXISTS (SELECT 1 FROM domains d WHERE d.id=mb.domain_id AND d.status='active')"
+	}
+	res, err := a.db.ExecContext(r.Context(), query+")", append(args, currentUser(r).ID)...)
+	var affected int64
+	if err == nil {
+		affected, err = res.RowsAffected()
+	}
+	if err != nil {
+		respondError(w, http.StatusInternalServerError, "failed to update send item")
+		return false
+	}
+	if affected != 1 {
+		respondError(w, http.StatusConflict, "send item status changed")
+		return false
+	}
+	return true
 }
 
 // reloadSendQueueEntry 读回刚改过状态的队列行。读不出来时不能回 200 带一条
@@ -528,6 +561,11 @@ func sendAuditInputFromEntry(item SendQueueEntry, userID, errorText string) send
 func (a *App) resolveOpenAPISendQueue(r *http.Request, id string) (SendQueueEntry, error) {
 	user := currentUser(r)
 	id = strings.TrimSpace(id)
+	// Forwarding and verification jobs have no Sent copy. An empty key
+	// must never select the most recent one as a message-ID fallback.
+	if id == "" {
+		return SendQueueEntry{}, sql.ErrNoRows
+	}
 	item, err := a.loadSendQueueEntryForUser(r.Context(), id, user.ID)
 	if err == nil {
 		return item, nil
@@ -558,14 +596,19 @@ func (a *App) handleOpenAPIMessage(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) handleOpenAPIListAliases(w http.ResponseWriter, r *http.Request) {
-	limit := parseOpenAPILimit(r, 50, 100)
-	sortValue, cursorID, err := parseOpenAPIListCursor(r.URL.Query().Get("cursor"))
+	w.Header().Set("Cache-Control", "no-store")
+	page, err := parseOpenAPIResourcePage(r, "aliases", "enabled", "domainId")
 	if err != nil {
 		badRequest(w, err)
 		return
 	}
-	rows, err := a.db.QueryContext(r.Context(), `SELECT id,domain_id,source,destination,enabled,created_at FROM aliases
-		WHERE (?='' OR source>? OR (source=? AND id>?)) ORDER BY source,id LIMIT ?`, sortValue, sortValue, sortValue, cursorID, limit+1)
+	query, args, err := aliasesListQuery(page.filters)
+	if err != nil {
+		badRequest(w, err)
+		return
+	}
+	query, args = page.sql(query, args, "source", "id")
+	rows, err := a.db.QueryContext(r.Context(), query, args...)
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to list aliases")
 		return
@@ -585,10 +628,10 @@ func (a *App) handleOpenAPIListAliases(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	next := ""
-	if len(items) > limit {
-		items = items[:limit]
+	if len(items) > page.limit {
+		items = items[:page.limit]
 		last := items[len(items)-1]
-		next = encodeOpenAPIListCursor(last.Source, last.ID)
+		next = page.nextCursor(last.Source, last.ID)
 	}
 	respondJSON(w, http.StatusOK, map[string]any{"items": items, "nextCursor": next})
 }

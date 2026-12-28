@@ -1,12 +1,20 @@
 import React from "react"
 import ReactDOM from "react-dom/client"
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
-import { Navigate, RouterProvider, createBrowserRouter, useLocation } from "react-router-dom"
+import {
+  Navigate,
+  Outlet,
+  RouterProvider,
+  createBrowserRouter,
+  useLocation,
+  useMatch,
+} from "react-router-dom"
 import { getInitialLanguage, translateUiText } from "@/lib/language"
 import { persistQueryCache, restoreQueryCache } from "@/lib/query-cache"
 import { ApiError } from "@/lib/ui-errors"
 import { clearAccountCache, setUnauthorizedHandler } from "@/lib/auth-session"
 import { RootErrorBoundary, RouteErrorPage } from "@/components/route-error-page"
+import { PwaStatus } from "@/components/pwa-status"
 import "./index.css"
 
 const GlobalEffects = React.lazy(() =>
@@ -87,6 +95,16 @@ function RedirectToRoot() {
   return <Navigate to={{ pathname: "/", search: location.search, hash: location.hash }} replace />
 }
 
+function AppLayout() {
+  const miniApp = useMatch("/tg")
+  return (
+    <>
+      {!miniApp && window.top === window && <PwaStatus production={import.meta.env.PROD} />}
+      <Outlet />
+    </>
+  )
+}
+
 const queryClient = new QueryClient({
   defaultOptions: {
     queries: {
@@ -109,8 +127,9 @@ persistQueryCache(queryClient)
 setUnauthorizedHandler(() => clearAccountCache(queryClient, "registration"))
 const router = createBrowserRouter([
   {
-    // 无路径的父路由只负责兜住子路由的渲染错误：懒加载分块失效时
+    // 无路径的父路由挂载全局状态并兜住子路由的渲染错误：懒加载分块失效时
     // React Router 默认会显示英文错误页，用户没有任何恢复入口。
+    element: <AppLayout />,
     errorElement: <RouteErrorPage />,
     children: [
       { path: "/login", element: lazyPage(<LoginPage />) },

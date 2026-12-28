@@ -1,9 +1,12 @@
 import {
+  isCancelledError,
   notifyManager,
   type InfiniteData,
   type Query,
   type QueryClient,
 } from "@tanstack/react-query"
+import { confirmMailProbeFlag } from "./mail-pagination"
+import { isMailRouteId } from "./mail-selection"
 import { MESSAGE_DETAIL_QUERY_KEY, MESSAGE_THREAD_QUERY_KEY } from "./query-cache"
 import type {
   ExternalImapAccount,
@@ -26,7 +29,7 @@ function pageMessage(items: MailMessage[] | undefined, id: string) {
   let rows = pageRows.get(items)
   if (!rows) {
     rows = new Map()
-    for (const row of items) if (!rows.has(row.id)) rows.set(row.id, row)
+    for (const row of items) if (row && !rows.has(row.id)) rows.set(row.id, row)
     pageRows.set(items, rows)
   }
   return rows.get(id)
@@ -151,7 +154,7 @@ export function mailThreadForReader<T extends ThreadMember>(
   for (const item of items) {
     if (
       typeof item?.id !== "string" ||
-      !item.id.trim() ||
+      !isMailRouteId(item.id) ||
       ids.has(item.id) ||
       item.mailboxId !== selected.mailboxId ||
       item.threadId !== selected.threadId ||
@@ -168,13 +171,52 @@ export function mailThreadForReader<T extends ThreadMember>(
 // 聚合视图没有指定邮箱，仍须确认返回了归属邮箱，才能显示、自动已读或引用。
 export function matchesMailDetail(detail: MailIdentity | null | undefined, expected: MailIdentity) {
   return (
-    !!expected.id &&
+    typeof expected.id === "string" &&
+    isMailRouteId(expected.id) &&
     detail?.id === expected.id &&
     typeof detail.mailboxId === "string" &&
     !!detail.mailboxId.trim() &&
     (!expected.mailboxId || detail.mailboxId === expected.mailboxId) &&
     (detail.externalAccountId || "") === (expected.externalAccountId || "")
   )
+}
+
+// 列表行可直接触发已读、删除和打开草稿。整页核对后再交给分页缓存，
+// 不能跳过异常行后继续沿用原游标和勾选范围。聚合视图仍需每封邮件有归属。
+type MailListRow = MailIdentity &
+  Pick<MailMessage, "folder" | "from" | "subject" | "isRead" | "isStarred">
+
+export function checkedMailPage<T extends ListResponse<MailListRow>>(
+  page: T,
+  cursor: string,
+  mailboxId?: string,
+  externalAccountId?: string
+) {
+  if (
+    !Array.isArray(page?.items) ||
+    (page.nextCursor !== undefined && typeof page.nextCursor !== "string") ||
+    (cursor && page.nextCursor === cursor)
+  ) {
+    throw new Error("无法确认邮件分页，请刷新后重试。")
+  }
+  const ids = new Set<string>()
+  for (const row of page.items) {
+    if (
+      !row ||
+      !matchesMailDetail(row, { id: row.id, mailboxId, externalAccountId }) ||
+      ids.has(row.id) ||
+      typeof row.folder !== "string" ||
+      !row.folder.trim() ||
+      typeof row.from !== "string" ||
+      typeof row.subject !== "string" ||
+      typeof row.isRead !== "boolean" ||
+      typeof row.isStarred !== "boolean"
+    ) {
+      throw new Error("无法确认邮件列表内容，请刷新后重试。")
+    }
+    ids.add(row.id)
+  }
+  return page
 }
 
 // 空正文和纯附件邮件允许省略两个 body 字段，此时服务端返回空摘要。
@@ -301,7 +343,9 @@ export function patchMailCache(
       // 否则某次星标/已读操作会让刚失效的搜索、标签、文件夹缓存再次变成新鲜数据。
       const patch = (next: unknown) => {
         // 翻页失败时已加载的页仍可操作。保留错误和游标，让重试和整链校验继续生效。
-        if (nextPageFailed) {
+        // setQueryData 会把清除失效标记后的状态设为取消时的恢复点。切走视图
+        // 中止重查时会漏刷成员和总数，故保留重查前的失效快照。
+        if (nextPageFailed || (state.isInvalidated && state.fetchStatus !== "idle")) {
           query.setState({ data: next, dataUpdateCount: state.dataUpdateCount + 1 })
           return
         }
@@ -313,6 +357,21 @@ export function patchMailCache(
         if (id !== undefined && (queryKey[1] !== id || message.id !== id)) continue
         const next = update(message, query)
         if (next !== message) patch(next)
+        continue
+      }
+      // 会话缓存是单个可见成员数组，沿用每份查询独立的乐观更新和回滚。
+      // 不取消进行中的会话查询：它可能正在为另一封邮件补查缺失的成员。
+      if (queryKey[0] === MESSAGE_THREAD_QUERY_KEY && id !== undefined) {
+        const thread = state.data as { sourceId: string; items: MailMessage[] }
+        if (!thread.sourceId || !Array.isArray(thread.items)) continue
+        const row = pageMessage(thread.items, id)
+        if (!row || row.externalAccountId) continue
+        const next = update(row, query)
+        if (next !== row) {
+          const items = thread.items.slice()
+          items[items.indexOf(row)] = next
+          patch({ ...thread, items })
+        }
         continue
       }
       if (queryKey[0] !== "messages" && queryKey[0] !== "external-messages") continue
@@ -444,7 +503,15 @@ export function cancelMailRefreshes(client: QueryClient, id?: string, accountId?
   return client.cancelQueries({
     predicate: ({ queryKey, state }) => {
       if (!matchesMailAccount(queryKey, accountId)) return false
-      if (state.fetchStatus === "idle" || !state.data || state.fetchMeta?.fetchMore) return false
+      // 失效后重查还负责重建成员和总数。例如未读列表重查时给另一行加星，
+      // 星标确认不会再刷新未读列表。保留该请求，回执由 reconcileMailFlag 校正。
+      if (
+        state.isInvalidated ||
+        state.fetchStatus === "idle" ||
+        !state.data ||
+        state.fetchMeta?.fetchMore
+      )
+        return false
       if (queryKey[0] === "message") return id === undefined || queryKey[1] === id
       if (queryKey[0] !== "messages" && queryKey[0] !== "external-messages") return false
       const data = state.data as InfiniteData<ListResponse<MailMessage>>
@@ -464,6 +531,7 @@ export async function reconcileMailFlag(
   accountId?: string
 ) {
   if (!isCurrent()) return
+  confirmMailProbeFlag(client, (key) => matchesMailAccount(key, accountId), id, field, value)
   const update = (row: MailMessage) => (row[field] === value ? row : { ...row, [field]: value })
   patchMailCache(client, update, id, undefined, accountId)
   const pending = client.getQueryCache().findAll({
@@ -471,6 +539,7 @@ export async function reconcileMailFlag(
     predicate: ({ queryKey: key }) =>
       matchesMailAccount(key, accountId) &&
       ((key[0] === "message" && key[1] === id) ||
+        key[0] === MESSAGE_THREAD_QUERY_KEY ||
         key[0] === "messages" ||
         key[0] === "external-messages"),
   })
@@ -480,7 +549,13 @@ export async function reconcileMailFlag(
         () => {
           if (isCurrent()) patchMailCache(client, update, id, query, accountId)
         },
-        () => {} // 取消或失败不回填旧数据。
+        (error: unknown) => {
+          // 中止重查时恢复的失效快照可能早于本次写入。只补已确认字段，
+          // 保留失效标记，失败的查询和同名新查询仍由 patchMailCache 跳过。
+          if (isCancelledError(error) && query.state.isInvalidated && isCurrent()) {
+            patchMailCache(client, update, id, query, accountId)
+          }
+        }
       )
     )
   )

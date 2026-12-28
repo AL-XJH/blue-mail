@@ -1,0 +1,16 @@
+{
+  "id": "/",
+  "name": "Blue Mail",
+  "short_name": "Blue Mail",
+  "lang": "zh-CN",
+  "description": "收发和管理邮件",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#f9fafb",
+  "theme_color": "#176af9",
+  "icons": [
+    { "src": "/pwa-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "/pwa-512.png", "sizes": "512x512", "type": "image/png" }
+  ]
+}

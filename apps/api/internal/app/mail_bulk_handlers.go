@@ -428,6 +428,10 @@ func flagUpdateGroups(ids []string, states map[string]maildirMessageState, batch
 const activeFlagOwner = `EXISTS(SELECT 1 FROM mailboxes mb JOIN domains d ON d.id=mb.domain_id
  WHERE mb.id=m.mailbox_id AND mb.user_id=? AND mb.status='active' AND d.status='active')`
 
+// 本地邮件返回空字符串，多账号返回 NULL，单账号的多个目录仍算同一来源。
+const flagAccountSQL = `(SELECT CASE WHEN COUNT(*)=0 THEN '' WHEN MIN(em.account_id)=MAX(em.account_id) THEN MIN(em.account_id) END
+ FROM external_imap_messages em WHERE em.local_message_id=m.id)`
+
 // 复用选中时的账号。一个账号可有多个目录；换绑、解绑、新增第二账号
 // 都不能让旧请求改动邮件。纯本地批次只需按 local_message_id 查一次索引。
 func bulkFlagScope(userID string, ids []string, owned map[string]*MailMessage) flagWriteScope {
@@ -442,8 +446,7 @@ func bulkFlagScope(userID string, ids []string, owned map[string]*MailMessage) f
 	if cases.Len() == 0 {
 		scope.where += " AND NOT EXISTS (SELECT 1 FROM external_imap_messages em WHERE em.local_message_id=m.id)"
 	} else {
-		scope.where += ` AND (SELECT CASE WHEN COUNT(*)=0 THEN '' WHEN MIN(em.account_id)=MAX(em.account_id) THEN MIN(em.account_id) END
- FROM external_imap_messages em WHERE em.local_message_id=m.id)=CASE m.id` + cases.String() + " ELSE '' END"
+		scope.where += ` AND ` + flagAccountSQL + `=CASE m.id` + cases.String() + " ELSE '' END"
 	}
 	return scope
 }
@@ -1163,7 +1166,7 @@ func (a *App) handleReadAllFolder(w http.ResponseWriter, r *http.Request) {
 	}
 	mb, err := a.mailboxForCurrentUserWithID(r, string(req.MailboxID))
 	if err != nil {
-		respondError(w, http.StatusNotFound, "mailbox not found")
+		respondMailScopeLookupError(w, "mailbox", err)
 		return
 	}
 	// 标回未读只作用于本地列表可见的邮件。原有整文件夹标为已读仍同步远端。
@@ -1185,15 +1188,14 @@ func (a *App) handleReadAllFolder(w http.ResponseWriter, r *http.Request) {
 		}
 		var folderID string
 		if err := a.db.QueryRowContext(r.Context(), `SELECT id FROM folders WHERE mailbox_id=? AND lower(name)=lower(?)`, mb.ID, name).Scan(&folderID); err != nil {
-			respondError(w, http.StatusNotFound, "folder not found")
+			respondMailScopeLookupError(w, "folder", err)
 			return
 		}
 		scope.restrictToFolder(folderID)
 	}
 	if req.LabelID != "" {
 		labelID := string(req.LabelID)
-		if !a.labelBelongsToMailbox(r.Context(), labelID, mb.ID) {
-			respondError(w, http.StatusNotFound, "label not found")
+		if !a.requireMailboxLabel(w, r.Context(), labelID, mb.ID) {
 			return
 		}
 		// 选取、等待消息锁后的复核和剩余计数都按 ID 检查，避免删除后重建的同名标签被选中。

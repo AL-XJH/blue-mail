@@ -217,6 +217,11 @@ func TestMailParseKeepsAttachmentsOutOfBody(t *testing.T) {
 		{"conflicting type parameters", "application/pdf; name=a.pdf; name=b.pdf", "", "pdf data", "attachment.bin"},
 		{"conflicting multipart disposition", "multipart/mixed; boundary=inner", "attachment; filename=a; filename=b", "--inner\r\nContent-Type: text/plain\r\n\r\nprivate notes\r\n--inner--", "attachment.bin"},
 		{"attached multipart", "multipart/alternative; boundary=inner", "attachment; filename=parts.mime", "--inner\r\nContent-Type: text/plain\r\n\r\nprivate notes\r\n--inner--", "parts.mime"},
+		{"unquoted spaces", "text/plain", "inline; filename=report 2026.txt", "private notes", "attachment.bin"},
+		{"invalid extended name", "text/html; NaMe*=utf-8''report%XX.html", "", "<p>private notes</p>", "attachment.bin"},
+		{"ambiguous name", "text/plain; name=a.txt; name=b.txt", "", "private notes", "attachment.bin"},
+		{"unsupported filename charset", "text/plain", "inline; FILENAME*=unknown''text.txt", "private notes", "attachment.bin"},
+		{"ambiguous multipart name", "multipart/mixed; boundary=inner", "inline; filename=a; filename=b", "--inner\r\nContent-Type: text/plain\r\n\r\nprivate notes\r\n--inner--", "attachment.bin"},
 		{"named inline text", "text/plain", "inline; filename=notes.txt", "private notes", "notes.txt"},
 		{"legacy named HTML", "text/html; name=report.html", "", "<p>private notes</p>", "report.html"},
 		{"named multipart", "multipart/alternative; boundary=inner; name=parts.mime", "", "--inner\r\nContent-Type: text/plain\r\n\r\nprivate notes\r\n--inner--", "parts.mime"},
@@ -298,5 +303,16 @@ func TestMailParseUnnamedCalendarVariants(t *testing.T) {
 		if err != nil || msg.BodyText != "Meeting" || len(files) != 1 || files[0].Filename != "invite.ics" || string(files[0].decodedContent) != event {
 			t.Errorf("event=%q text=%q files=%v err=%v", event, msg.BodyText, files, err)
 		}
+	}
+}
+
+func TestMailParseIgnoresFilenameTextInsideQuotedParameter(t *testing.T) {
+	raw := strings.Join([]string{"Content-Type: multipart/mixed; boundary=parts", "", "--parts",
+		`Content-Type: text/plain; description="notes; name=not-a-file"`,
+		`Content-Disposition: inline; title="one \"two; filename=not-a-file"`,
+		"", "visible message", "--parts--", ""}, "\r\n")
+	msg, files, err := parseExternalIMAPRawForSnippet([]byte(raw))
+	if err != nil || msg.BodyText != "visible message" || len(files) != 0 {
+		t.Fatalf("body=%q files=%v err=%v", msg.BodyText, files, err)
 	}
 }

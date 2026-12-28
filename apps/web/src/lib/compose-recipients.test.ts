@@ -6,6 +6,7 @@ import {
   draftRecipientInput,
   filterReviewedRecipients,
   groupBccInput,
+  keepComposerOnEscape,
   recipientKey,
   isPlausibleRecipient,
   prepareDraftRecipients,
@@ -18,6 +19,8 @@ import {
   removeReviewedRecipient,
   removeVisibleBccCopies,
   currentRecipientSegment,
+  selectedRecipientSegment,
+  insertSuggestedRecipient,
   replaceCurrentRecipient,
   splitEmails,
   uniqueRecipients,
@@ -583,4 +586,121 @@ test("invalid contact records cannot interrupt suggestions or add extra recipien
   ] as unknown as (typeof contact)[]
   assert.deepEqual(contactSuggestions(contacts, "person"), [contact])
   assert.deepEqual(contactSuggestions({} as typeof contacts, "person"), [])
+})
+
+test("Escape dismisses recipient suggestions or review filters before the composer", () => {
+  const key = { isComposing: false, keyCode: 27, repeat: false }
+  const attributes = new Map([["aria-expanded", "true"]])
+  const input = { getAttribute: (name: string) => attributes.get(name) ?? null }
+  assert.equal(keepComposerOnEscape(key, input), true)
+  attributes.set("aria-expanded", "false")
+  assert.equal(keepComposerOnEscape({ ...key, repeat: true }, input), true)
+  assert.equal(keepComposerOnEscape(key, input), false)
+  attributes.set("data-recipient-filter", "active")
+  assert.equal(keepComposerOnEscape(key, input), true)
+  attributes.set("data-recipient-filter", "idle")
+  assert.equal(keepComposerOnEscape(key, input), false)
+  assert.equal(keepComposerOnEscape({ ...key, isComposing: true }), true)
+  assert.equal(keepComposerOnEscape({ ...key, keyCode: 229 }), true)
+  assert.equal(keepComposerOnEscape(key), false)
+})
+
+test("single-line recipient paste separates complete neighbors and keeps original punctuation", () => {
+  const left = '"Team, West" <one@example.org>'
+  const right = "last@example.org, end@example.org"
+  const paste = "two@example.org；  Third Person <three@example.org>"
+  assert.equal(normalizeRecipientPaste(paste, left, right), ", " + paste + ", ")
+  assert.deepEqual(
+    splitEmails(left + normalizeRecipientPaste(paste, left, right) + right).map(recipientKey),
+    [
+      "one@example.org",
+      "two@example.org",
+      "three@example.org",
+      "last@example.org",
+      "end@example.org",
+    ]
+  )
+  assert.equal(normalizeRecipientPaste(paste, left + ", ", right), paste + ", ")
+  assert.equal(normalizeRecipientPaste(paste, left, ", " + right), ", " + paste)
+  for (const value of [", " + paste + "；", " " + paste + "  ", "、" + paste + ", "]) {
+    assert.equal(normalizeRecipientPaste(value, left, right), value)
+  }
+})
+
+test("native single-line paste remains available for partial edits and existing separators", () => {
+  for (const [paste, before, after] of [
+    ["example.org", "person@", ""],
+    ["two@example.org", "first@example.co", "m"],
+    ["two@example.org", "first", "last@example.org"],
+    ["two@example.org, unfinished", "first@example.org", ""],
+    ["<alice@example.org>", "Alice ", ""],
+    ["lower@example.org", "<", ">"],
+    ["a@example.org", "", ",b@example.org"],
+    ["a@example.org", "one@example.org ", ""],
+    ["two@example.org", "one@example.org, ", " three@example.org"],
+    [";", "one@example.org", "two@example.org"],
+    ["", "a@example.org", ""],
+  ])
+    assert.equal(normalizeRecipientPaste(paste, before, after), paste)
+})
+
+test("multiline paste cannot silently join complete addresses to adjacent fragments", () => {
+  const paste = "a@example.org\nb@example.org"
+  for (const [before, after] of [
+    ["first@example.co", "m"],
+    ["unfinished", ""],
+    ["", "suffix, last@example.org"],
+  ]) {
+    const insertion = normalizeRecipientPaste(paste, before, after)
+    const to = splitEmails(before + insertion + after)
+    assert.deepEqual(to, [
+      ...splitEmails(before),
+      "a@example.org",
+      "b@example.org",
+      ...splitEmails(after),
+    ])
+    assert.ok(prepareDraftRecipients({ to, cc: [], bcc: [] }).invalid)
+  }
+  const name = '"Sales, West" '
+  const named = normalizeRecipientPaste("<a@example.org>\nb@example.org", name)
+  assert.deepEqual(splitEmails(name + named), [name + "<a@example.org>", "b@example.org"])
+})
+
+test("contact suggestions in the middle exclude recipients on both sides and preserve punctuation", () => {
+  const value = '"Doe, John" <JOHN@example.org>；  ali 、Bob <bob@example.org>'
+  const start = value.indexOf("ali")
+  const segment = selectedRecipientSegment(value, start, start + 3)
+  assert.ok(segment)
+  const chosen = { ...contact, name: 'Alice, "A"', email: "alice@example.org" }
+  const contacts = ["john", "bob"].map((key) => ({
+    ...contact,
+    name: "Ali",
+    email: key + "@example.org",
+  }))
+  assert.deepEqual(contactSuggestions([...contacts, chosen], value, 6, segment), [chosen])
+  const result = insertSuggestedRecipient(value, chosen, segment)
+  assert.equal(result.value.slice(result.caret), " 、Bob <bob@example.org>")
+  assert.ok(result.value.startsWith(value.slice(0, start)))
+  assert.deepEqual(splitEmails(result.value).map(recipientKey), [
+    "john@example.org",
+    chosen.email,
+    "bob@example.org",
+  ])
+})
+
+test("suggestion selection respects quotes, delimiter boundaries and cross-address selections", () => {
+  const value = 'ali, "A, B" <x@example.org>; z'
+  assert.deepEqual(selectedRecipientSegment(value, 3), { start: 0, text: "ali" })
+  assert.equal(selectedRecipientSegment(value, 4, 10)?.text.trim(), '"A, B" <x@example.org>')
+  assert.equal(selectedRecipientSegment(value, 3, 4), undefined)
+  assert.equal(selectedRecipientSegment(value, 0, value.length), undefined)
+  assert.equal(selectedRecipientSegment(value, value.length + 1), undefined)
+  for (const position of [0, value.length]) {
+    const segment = selectedRecipientSegment(value, position)
+    assert.ok(segment)
+    const result = insertSuggestedRecipient(value, contact, segment)
+    assert.equal(result.value.slice(result.caret), position ? "" : value.slice(3))
+    assert.equal(splitEmails(result.value).length, 3)
+    assert.equal(result.value.endsWith(", "), Boolean(position))
+  }
 })

@@ -160,8 +160,11 @@ func TestReadinessSchemaSingleQueryDetectsIncompleteAuthMigration(t *testing.T) 
 	}
 	for _, col := range []struct{ table, column string }{
 		{"users", "two_factor_last_counter"}, {"sessions", "expires_at"}, {"api_tokens", "scopes_json"}, {"login_challenges", "attempts"}, {"login_rate_limits", "subject_hash"},
+		{"users", "mailbox_quota_bonus"}, {"users", "mailboxes_created_total"}, {"mailboxes", "user_id"},
+		{"permission_groups", "limits_json"}, {"permission_groups", "permissions_json"}, {"user_permission_groups", "group_id"},
+		{"api_tokens", "last_used_at"}, {"login_rate_limits", "blocked_until"},
 	} {
-		t.Run(col.table, func(t *testing.T) {
+		t.Run(col.table+"/"+col.column, func(t *testing.T) {
 			rename := func(from, to string) {
 				t.Helper()
 				if _, err := a.db.Exec("ALTER TABLE " + col.table + " RENAME COLUMN " + from + " TO " + to); err != nil {

@@ -186,7 +186,7 @@ func prepareNativeDatabaseInstallation(ctx context.Context, cfg Config, snapshot
 		if err != nil {
 			return nil, err
 		}
-		plan.LocalDelivery, err = pauseNativeWork(ctx, tx, "local_delivery_jobs", []string{"queued", "sending"}, []string{"delivered", "failed", "restore_paused"}, "restore_paused", limits.MaxEntries)
+		plan.LocalDelivery, err = pauseNativeWork(ctx, tx, "local_delivery_jobs", []string{"queued", "sending"}, []string{"delivered", "failed", "canceled", "restore_paused"}, "restore_paused", limits.MaxEntries)
 		if err != nil {
 			return nil, err
 		}
@@ -275,7 +275,7 @@ func checkNativePreparedWork(ctx context.Context, db backupSnapshotQuery) error 
   OR EXISTS(SELECT 1 FROM external_imap_accounts WHERE enabled<>0)
   OR EXISTS(SELECT 1 FROM send_queue WHERE status NOT IN ('delivered','canceled'))
   OR EXISTS(SELECT 1 FROM scheduled_sends WHERE status NOT IN ('sent','failed','canceled','cancelled'))
-  OR EXISTS(SELECT 1 FROM local_delivery_jobs WHERE status NOT IN ('delivered','failed','restore_paused'))
+  OR EXISTS(SELECT 1 FROM local_delivery_jobs WHERE status NOT IN ('delivered','failed','canceled','restore_paused'))
   OR EXISTS(SELECT 1 FROM status_webhook_outbox WHERE delivered_at IS NULL AND next_attempt_at<>'9999-12-31T23:59:59Z')
   OR EXISTS(SELECT 1 FROM telegram_notification_outbox WHERE delivered_at IS NULL AND next_attempt_at<>'9999-12-31T23:59:59Z')`
 	var unsafe bool

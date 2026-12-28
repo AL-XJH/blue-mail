@@ -1,11 +1,34 @@
 import { useMemo } from "react"
-import { Paperclip } from "lucide-react"
+import { Paperclip, PenLine } from "lucide-react"
 import type { MailMessage } from "@/lib/api"
-import { attachmentHref, inlineImageSources } from "@/lib/mail-format"
+import { isPlausibleRecipient, storedRecipientInput } from "@/lib/compose-address"
+import { uiText } from "@/lib/language"
+import {
+  attachmentHref,
+  extractAddress,
+  inlineImageSources,
+  readerAddressInput,
+} from "@/lib/mail-format"
 import { MailHtmlFrame } from "@/components/mail-html-frame"
 import { Button } from "@/components/ui/button"
 
-export default function MiniAppMessageBody({ message }: { message: MailMessage }) {
+// Reply-To 是未经解析的头。普通回复只取首选地址，已发送邮件保留原 To 列表。
+// 不能无损回填时留空，避免分隔符改变收件人或把一项展开成多项。
+function replyTarget(message: MailMessage, sent: boolean) {
+  if (!sent) return readerAddressInput([extractAddress(message.replyTo?.trim() || message.from)])
+  if (!message.to.every(isPlausibleRecipient)) return undefined
+  return storedRecipientInput(message.to)
+}
+
+export default function MiniAppMessageBody({
+  message,
+  sent,
+  onReply,
+}: {
+  message: MailMessage
+  sent: boolean
+  onReply?: (to?: string) => void
+}) {
   const cidImages = useMemo(() => inlineImageSources(message), [message])
   return (
     <>
@@ -36,6 +59,17 @@ export default function MiniAppMessageBody({ message }: { message: MailMessage }
           ))}
         </div>
       ) : null}
+      {onReply && (
+        <div className="border-t border-border/60 p-2.5">
+          <Button
+            type="button"
+            className="h-11 w-full text-sm"
+            onClick={() => onReply(replyTarget(message, sent))}
+          >
+            <PenLine className="size-4" /> {uiText("回复")}
+          </Button>
+        </div>
+      )}
     </>
   )
 }

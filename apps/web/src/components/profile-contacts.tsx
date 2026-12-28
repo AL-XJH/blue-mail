@@ -4,6 +4,7 @@ import { Copy, Download, PencilLine, Search, Trash2, X } from "lucide-react"
 import { type Contact as AddressBookContact } from "@/lib/api"
 import { Button } from "@/components/ui/button"
 import { contactsToVCard } from "@/lib/contact-vcard"
+import { PaginationBar } from "@/components/ui/pagination-bar"
 import { Checkbox } from "@/components/ui/checkbox"
 import { Label } from "@/components/ui/label"
 import { Input } from "@/components/ui/input"
@@ -64,6 +65,30 @@ export default function ContactsSection({
   const pages = Math.max(1, Math.ceil(matches.length / contactsPerPage))
   const currentPage = Math.min(page, pages)
   const start = (currentPage - 1) * contactsPerPage
+  const pageItems = matches.slice(start, start + contactsPerPage)
+  const [selectedIds, setSelectedIds] = React.useState<ReadonlySet<string>>(() => new Set())
+  // 跨页、跨搜索保留选择。始终从当前通讯录取值，不导出已删除或编辑前的记录。
+  const selected = React.useMemo(
+    () => (selectedIds.size ? items.filter((item) => selectedIds.has(item.id)) : []),
+    [items, selectedIds]
+  )
+  const selectedEmails = React.useMemo(
+    () => selected.map((item) => item.email).join(", "),
+    [selected]
+  )
+  const pageSelected = pageItems.filter((item) => selectedIds.has(item.id)).length
+  const selectContacts = React.useCallback((contacts: AddressBookContact[], checked: boolean) => {
+    setSelectedIds((current) => {
+      const next = new Set(current)
+      for (const item of contacts) {
+        if (checked) next.add(item.id)
+        else next.delete(item.id)
+      }
+      return next
+    })
+  }, [])
+  const selectPageId = React.useId()
+  const actionsDisabled = loading || failed || pending
   // 删除末页最后一项时回到上一页，后续新增联系人也保留当前页。
   React.useEffect(() => setPage((value) => Math.min(value, pages)), [pages])
   const [editing, setEditing] = React.useState<AddressBookContact | null>(null)
@@ -136,7 +161,7 @@ export default function ContactsSection({
       </Card>
       <Card>
         <CardHeader>
-          <div className="flex items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <CardTitle>{uiText("联系人列表")}</CardTitle>
             <span role="status" className="ml-auto text-xs tabular-nums text-muted-foreground">
               {loading
@@ -144,9 +169,11 @@ export default function ContactsSection({
                 : !failed && uiText("{0} / {1} 人", [matches.length, items.length])}
             </span>
             <ExportContacts
-              items={matches}
+              key={selected.length ? "selected" : "all"}
+              items={selected.length ? selected : matches}
+              selected={!!selected.length}
               filtered={!!search.trim()}
-              disabled={loading || failed || pending || !matches.length}
+              disabled={actionsDisabled || (!selected.length && !matches.length)}
             />
           </div>
           <div className="relative">
@@ -198,38 +225,78 @@ export default function ContactsSection({
               </Button>
             </div>
           )}
+          {(pageItems.length > 0 || selected.length > 0) && (
+            <div className="flex flex-wrap items-center gap-2 px-3">
+              {pageItems.length > 0 && (
+                <>
+                  <Checkbox
+                    id={selectPageId}
+                    checked={
+                      pageSelected === 0
+                        ? false
+                        : pageSelected === pageItems.length
+                          ? true
+                          : "indeterminate"
+                    }
+                    onCheckedChange={(value) => selectContacts(pageItems, value === true)}
+                  />
+                  <Label htmlFor={selectPageId} className="text-xs">
+                    {uiText("全选本页")}
+                  </Label>
+                </>
+              )}
+              {selected.length > 0 && (
+                <>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    className="ml-auto"
+                    disabled={actionsDisabled}
+                    onClick={() => onCopy(selectedEmails)}
+                  >
+                    <Copy />
+                    {uiText("复制已选邮箱（{0}）", [selected.length])}
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => setSelectedIds(new Set())}
+                  >
+                    {uiText("清空选择")}
+                  </Button>
+                  <details className="w-full min-w-0 text-xs text-muted-foreground">
+                    <summary className="cursor-pointer">
+                      {uiText("查看已选（共 {0} 人，本页 {1} 人）", [
+                        selected.length,
+                        pageSelected,
+                      ])}
+                    </summary>
+                    <p className="mt-2 max-h-32 overflow-auto wrap-anywhere select-text">
+                      {selectedEmails}
+                    </p>
+                  </details>
+                </>
+              )}
+            </div>
+          )}
           {pages > 1 && (
-            <nav
-              aria-label={uiText("联系人分页")}
-              className="flex items-center justify-between gap-2 pb-2"
-            >
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                disabled={currentPage === 1}
-                onClick={() => setPage(currentPage - 1)}
-              >
-                {uiText("上一页")}
-              </Button>
-              <span role="status" className="text-xs tabular-nums text-muted-foreground">
-                {uiText("第 {0}/{1} 页", [currentPage, pages])}
-              </span>
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                disabled={currentPage === pages}
-                onClick={() => setPage(currentPage + 1)}
-              >
-                {uiText("下一页")}
-              </Button>
+            <nav aria-label={uiText("联系人分页")} className="pb-2">
+              <PaginationBar
+                page={currentPage}
+                totalPages={pages}
+                totalItems={matches.length}
+                onPageChange={setPage}
+              />
             </nav>
           )}
-          {matches.slice(start, start + contactsPerPage).map((item) => (
+          {pageItems.map((item) => (
             <ContactRow
               key={item.id}
               item={item}
+              selected={selectedIds.has(item.id)}
+              onSelect={selectContacts}
               pending={pending}
               onCopy={onCopy}
               onEdit={setEditing}
@@ -285,20 +352,29 @@ export default function ContactsSection({
 // 搜索和弹窗只改变可见集合或选中项，保留仍在当前页的联系人行。
 const ContactRow = React.memo(function ContactRow({
   item,
+  selected,
+  onSelect,
   pending,
   onCopy,
   onEdit,
   onRemove,
 }: {
   item: AddressBookContact
+  selected: boolean
+  onSelect: (items: AddressBookContact[], checked: boolean) => void
   pending: boolean
   onCopy: (text: string) => void
   onEdit: (item: AddressBookContact) => void
   onRemove: (item: AddressBookContact) => void
 }) {
   return (
-    <div className="flex items-center justify-between gap-3 rounded-lg bg-muted/40 p-3">
-      <div className="min-w-0">
+    <div className="flex items-center gap-2 rounded-lg bg-muted/40 p-3 has-[[aria-checked=true]]:bg-accent">
+      <Checkbox
+        checked={selected}
+        aria-label={uiText("选择联系人 {0}", [item.email])}
+        onCheckedChange={(value) => onSelect([item], value === true)}
+      />
+      <div className="min-w-0 flex-1">
         <div className="truncate text-sm font-medium">{item.name}</div>
         <div className="truncate text-xs text-muted-foreground">
           {item.email}
@@ -425,10 +501,12 @@ function ContactForm({
 
 function ExportContacts({
   items,
+  selected,
   filtered,
   disabled,
 }: {
   items: AddressBookContact[]
+  selected: boolean
   filtered: boolean
   disabled: boolean
 }) {
@@ -465,15 +543,20 @@ function ExportContacts({
       <DialogTrigger asChild>
         <Button type="button" variant="outline" size="sm" disabled={disabled}>
           <Download />
-          {uiText("导出")}
+          {uiText(selected ? "导出已选" : "导出")}
         </Button>
       </DialogTrigger>
       <DialogContent aria-describedby={undefined}>
         <DialogHeader>
           <DialogTitle>
-            {uiText(filtered ? "导出全部匹配联系人（{0} 人）" : "导出全部联系人（{0} 人）", [
-              items.length,
-            ])}
+            {uiText(
+              selected
+                ? "导出已选联系人（{0} 人）"
+                : filtered
+                  ? "导出全部匹配联系人（{0} 人）"
+                  : "导出全部联系人（{0} 人）",
+              [items.length]
+            )}
           </DialogTitle>
         </DialogHeader>
         <div className="flex items-center gap-2">

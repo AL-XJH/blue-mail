@@ -870,12 +870,17 @@ func (a *App) prepareSubmittedMessage(ctx context.Context, user *User, raw []byt
 	}
 	now := a.now().UTC()
 	messageID := strings.TrimSpace(header.Get("Message-Id"))
+	// Message-ID 同时决定 Sent 去重和投递重放。不能只取第一项，否则
+	// 首项恰好是旧 ID 时会返回成功却没有交接新邮件。相同值仍合并为一个字段。
+	for i, value := range header.Values("Message-Id") {
+		if i > 0 && strings.TrimSpace(value) != messageID {
+			return nil, storedMessage{}, nil, smtpError(554, smtpserver.EnhancedCode{5, 6, 0}, "conflicting Message-ID headers; supply a single Message-ID")
+		}
+	}
 	if messageID == "" {
 		messageID = fmt.Sprintf("<%s@%s>", newID("msg"), domainPart(authAddress))
-		header.Set("Message-ID", messageID)
-	} else {
-		header.Set("Message-ID", messageID)
 	}
+	header.Set("Message-ID", messageID)
 	sentAt := parseMailDate(header.Get("Date"))
 	if sentAt.IsZero() {
 		sentAt = now

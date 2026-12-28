@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"net"
@@ -13,31 +14,75 @@ import (
 	"github.com/go-chi/chi/v5"
 )
 
+func respondDNSDomainError(w http.ResponseWriter, err error) {
+	if errors.Is(err, sql.ErrNoRows) {
+		respondError(w, http.StatusNotFound, "domain not found")
+	} else {
+		respondError(w, http.StatusInternalServerError, "failed to load domain")
+	}
+}
+
 func (a *App) handleDNSRecords(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	domain, err := a.domainByID(r.Context(), chi.URLParam(r, "id"))
 	if err != nil {
-		respondError(w, http.StatusNotFound, "domain not found")
+		respondDNSDomainError(w, err)
 		return
 	}
 	respondJSON(w, http.StatusOK, map[string]any{"items": a.dnsRecordsForContext(r.Context(), domain)})
 }
 
 func (a *App) handleDNSCheck(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	domain, err := a.domainByID(r.Context(), chi.URLParam(r, "id"))
 	if err != nil {
-		respondError(w, http.StatusNotFound, "domain not found")
+		respondDNSDomainError(w, err)
 		return
 	}
-	result := a.checkDNS(r.Context(), domain)
+	host := a.config().PublicHostname
+	result := checkDNS(r.Context(), domain, host)
+	a.saveDNSCheck(w, r, domain, host, result)
+}
+
+// Resolve outside the transaction. After the network wait, revalidate the
+// caller and lock the live configuration before publishing this result.
+func (a *App) saveDNSCheck(w http.ResponseWriter, r *http.Request, domain *Domain, host string, result DNSCheckResult) {
+	tx := a.beginAdminMutation(w, r, PermissionDNSCheck, "dns:check")
+	if tx == nil {
+		return
+	}
+	defer tx.Rollback()
+	query := "SELECT id,name,status,dkim_selector,dkim_public_key,dns_status,dns_checked_at,created_at FROM domains WHERE id=?"
+	switch a.config().DBDriver {
+	case databaseDriverMySQL, databaseDriverPostgres:
+		query += " FOR UPDATE"
+	}
+	current, err := scanDomain(tx.QueryRowContext(r.Context(), query, domain.ID))
+	if err != nil {
+		respondDNSDomainError(w, err)
+		return
+	}
+	sameCheck := current.DNSCheckedAt == nil && domain.DNSCheckedAt == nil || current.DNSCheckedAt != nil && domain.DNSCheckedAt != nil && current.DNSCheckedAt.Equal(*domain.DNSCheckedAt)
+	if current.Name != domain.Name || current.DKIMSelector != domain.DKIMSelector || current.DKIMPublicKey != domain.DKIMPublicKey || host != a.config().PublicHostname || !sameCheck || current.DNSStatus != domain.DNSStatus {
+		respondError(w, http.StatusConflict, "域名配置或 DNS 检查结果已更新，请刷新后重试")
+		return
+	}
 	now := a.now().UTC().Format(time.RFC3339Nano)
-	if _, err := a.db.ExecContext(r.Context(), `UPDATE domains SET dns_status=?, dns_checked_at=?, updated_at=? WHERE id=?`, result.Status, now, now, domain.ID); err != nil {
+	if _, err := tx.ExecContext(r.Context(), `UPDATE domains SET dns_status=?, dns_checked_at=?, updated_at=? WHERE id=?`, result.Status, now, now, domain.ID); err != nil {
 		if a.log != nil {
 			a.log.Warn("failed to save dns check result", "domain", domain.ID, "error", err)
 		}
 		respondError(w, http.StatusInternalServerError, "failed to save dns check result")
 		return
 	}
-	respondJSON(w, http.StatusOK, result)
+	if err := tx.Commit(); err != nil {
+		respondError(w, http.StatusInternalServerError, "failed to save dns check result")
+		return
+	}
+	respondJSON(w, http.StatusOK, struct {
+		DNSCheckResult
+		CheckedAt string `json:"checkedAt"`
+	}{result, now})
 }
 
 func (a *App) dnsRecordsForContext(ctx context.Context, d *Domain) []DNSRecord {
@@ -80,7 +125,7 @@ func (a *App) dmarcReportAddressContext(ctx context.Context, d *Domain) string {
 	return "postmaster@" + name
 }
 
-func (a *App) checkDNS(ctx context.Context, d *Domain) DNSCheckResult {
+func checkDNS(ctx context.Context, d *Domain, host string) DNSCheckResult {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	resolver := net.DefaultResolver
@@ -107,14 +152,14 @@ func (a *App) checkDNS(ctx context.Context, d *Domain) DNSCheckResult {
 		for _, item := range mx {
 			entry := fmt.Sprintf("%d %s", item.Pref, strings.TrimSuffix(item.Host, "."))
 			found = append(found, entry)
-			if strings.EqualFold(strings.TrimSuffix(item.Host, "."), strings.TrimSuffix(a.config().PublicHostname, ".")) {
+			if strings.EqualFold(strings.TrimSuffix(item.Host, "."), strings.TrimSuffix(host, ".")) {
 				ok = true
 			}
 		}
 		checks["mx"] = DNSCheckStatus{OK: ok, Message: boolMessage(ok, "MX 指向正确", "MX 未指向当前邮件主机"), Found: found}
 	}
 
-	heloName := strings.TrimSuffix(a.config().PublicHostname, ".")
+	heloName := strings.TrimSuffix(host, ".")
 	// 本机发信出口：公网主机名解析出的地址。SPF 必须授权它，否则自己发出的
 	// 邮件会在接收方 SPF 校验失败——只判断「有没有 SPF 记录」等于没检查。
 	hostIPs, hostIPsErr := resolver.LookupIP(ctx, "ip", heloName)

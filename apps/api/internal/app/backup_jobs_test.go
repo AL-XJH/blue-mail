@@ -992,3 +992,58 @@ func TestBackupCancelRetryPinsAttempt(t *testing.T) {
 		})
 	}
 }
+
+func TestBackupExpiredLeasePreservesUnrelatedJobState(t *testing.T) {
+	for _, mode := range []string{"completed", "other-worker"} {
+		t.Run(mode, func(t *testing.T) {
+			a := newTestApp(t)
+			stopTestWorkers(a)
+			ctx := t.Context()
+			entry, records, _ := backupJobFixture(t, a)
+			job, err := a.enqueueBackupUpload(ctx, "actor", "expired-stale-reference", entry.ID, []string{records[0].Config.ID})
+			if err != nil {
+				t.Fatal(err)
+			}
+			lease, err := a.claimBackupUpload(ctx)
+			if err != nil || lease == nil {
+				t.Fatal("claim", err)
+			}
+			registry, stale, err := a.backupRegistry(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if mode == "completed" {
+				now := a.now().UTC()
+				results := []storage.Result{{DestinationID: records[0].Config.ID, State: "succeeded", ObjectKey: "receipt.age", CompletedAt: &now}}
+				if err := a.finishBackupUpload(ctx, *lease, results, ""); err != nil {
+					t.Fatal(err)
+				}
+				current, raw, err := a.backupRegistry(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				current.Active = registry.Active
+				registry, stale = current, raw
+			} else {
+				registry.Active.Token = "stale-worker"
+			}
+			if err := a.backupCAS(ctx, a.db, backupRegistryKey, stale, registry); err != nil {
+				t.Fatal(err)
+			}
+			_, before, err := a.backupReadJob(ctx, job.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			a.setNow(func() time.Time { return lease.Until })
+			if got, err := a.claimBackupUpload(ctx); err != nil || got != nil {
+				t.Fatal("recover", err)
+			}
+			if stored, after, err := a.backupReadJob(ctx, job.ID); err != nil || before != after {
+				t.Fatal("stale lease overwrote job", stored.Status, err)
+			}
+			if got, _, err := a.backupRegistry(ctx); err != nil || got.Active != nil {
+				t.Fatal("stale lease still active", err)
+			}
+		})
+	}
+}

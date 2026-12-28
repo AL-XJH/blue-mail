@@ -264,3 +264,34 @@ func TestSnapshotRejectsUnscopedFilesAndInvalidDatabase(t *testing.T) {
 		}
 	})
 }
+
+func TestSnapshotRequiresPreflightLayoutInExport(t *testing.T) {
+	key := identityFixture(t)
+	for _, scenario := range []string{"remove-db", "remove-mail", "replace-dkim", "add-wal"} {
+		t.Run(scenario, func(t *testing.T) {
+			root := snapshotFixture(t)
+			output := &markerMutationWriter{mutate: func() {
+				var err error
+				switch scenario {
+				case "remove-db":
+					err = os.Remove(filepath.Join(root, "data", "blue-mail.db"))
+				case "remove-mail":
+					err = os.RemoveAll(filepath.Join(root, "mail"))
+				case "replace-dkim":
+					dir := filepath.Join(root, "dkim")
+					if err = os.RemoveAll(dir); err == nil {
+						err = os.WriteFile(dir, nil, 0600)
+					}
+				case "add-wal":
+					err = os.WriteFile(filepath.Join(root, "data", "blue-mail.db-wal"), nil, 0600)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+			}}
+			if _, err := Write(t.Context(), root, output, key.Recipient().String(), DefaultLimits()); err == nil || output.mutate != nil {
+				t.Fatalf("expected rejection after preflight, got %v", err)
+			}
+		})
+	}
+}

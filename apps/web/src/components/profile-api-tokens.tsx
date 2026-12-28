@@ -181,7 +181,7 @@ export default function ApiTokensSection({
   }
   const toggleTokenDisabled = React.useCallback(
     async (item: APIToken, disabled: boolean, password?: string, code?: string) => {
-      if (togglePendingId) return
+      if (togglePendingId || item.revoked) return
       // 点击事件可能先于到期定时器执行。
       if (!disabled && apiTokenStatus(item, Date.now()).expired) {
         refreshTime()
@@ -223,11 +223,11 @@ export default function ApiTokensSection({
   const revokeToken = React.useCallback(
     (item: APIToken) => {
       setPendingConfirm({
-        title: uiText("撤销 API Token？"),
-        description: uiMessage("Token “{0}” 撤销后无法恢复，正在使用它的集成会立即失效。", [
-          item.name,
-        ]),
-        confirmText: "撤销 Token",
+        title: uiText(item.revoked ? "删除已撤销的 Token 记录？" : "撤销 API Token？"),
+        description: item.revoked
+          ? uiMessage("Token “{0}” 已永久撤销。删除后将无法再查看这条记录。", [item.name])
+          : uiMessage("Token “{0}” 撤销后无法恢复，正在使用它的集成会立即失效。", [item.name]),
+        confirmText: item.revoked ? "删除记录" : "撤销 Token",
         destructive: true,
         onConfirm: async () => {
           try {
@@ -475,6 +475,7 @@ export default function ApiTokensSection({
                 <option value="active">{uiText("可用")}</option>
                 <option value="soon">{uiText("7 天内到期（可用）")}</option>
                 <option value="disabled">{uiText("已禁用")}</option>
+                <option value="revoked">{uiText("已撤销")}</option>
                 <option value="expired">{uiText("已过期")}</option>
               </NativeSelect>
               {filtering && (
@@ -741,7 +742,9 @@ const TokenRow = React.memo(function TokenRow({
             {item.name}
           </div>
           <StatusBadge tone={item.disabled ? "muted" : expired ? "warning" : "success"}>
-            {item.disabled ? uiText("已禁用") : expired ? uiText("已过期") : uiText("可用")}
+            {uiText(
+              item.revoked ? "已撤销" : item.disabled ? "已禁用" : expired ? "已过期" : "可用"
+            )}
           </StatusBadge>
           {expiringSoon && <Badge variant="warning">{uiText("7 天内到期")}</Badge>}
         </div>
@@ -759,6 +762,7 @@ const TokenRow = React.memo(function TokenRow({
           </span>
         </div>
         <div className="mt-2 flex flex-wrap gap-1">
+          {!item.scopes?.length && <Badge variant="outline">{uiText("未授予权限")}</Badge>}
           {storedTokenScopes(item).map((scope) => (
             <Badge key={scope} variant="outline" className="max-w-full" title={scope}>
               <span className="truncate">{scope}</span>
@@ -767,24 +771,28 @@ const TokenRow = React.memo(function TokenRow({
         </div>
       </div>
       <div className="flex shrink-0 flex-wrap gap-2">
-        <Button
-          type="button"
-          variant="outline"
-          size="sm"
-          disabled={pending}
-          onClick={() => onEdit(item)}
-        >
-          {uiText("编辑权限")}
-        </Button>
-        <Button
-          type="button"
-          variant="outline"
-          size="sm"
-          disabled={pending || expired || toggling}
-          onClick={() => onToggle(item)}
-        >
-          {item.disabled ? uiText("启用") : uiText("禁用")}
-        </Button>
+        {!item.revoked && (
+          <>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={pending}
+              onClick={() => onEdit(item)}
+            >
+              {uiText("编辑权限")}
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={pending || expired || toggling}
+              onClick={() => onToggle(item)}
+            >
+              {item.disabled ? uiText("启用") : uiText("禁用")}
+            </Button>
+          </>
+        )}
         <Button
           type="button"
           variant="outline"
@@ -793,7 +801,7 @@ const TokenRow = React.memo(function TokenRow({
           disabled={pending}
           onClick={() => onRevoke(item)}
         >
-          {uiText("撤销")}
+          {uiText(item.revoked ? "删除记录" : "撤销")}
         </Button>
       </div>
     </div>

@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -53,6 +54,13 @@ type backupDiscoveryItem struct {
 	SHA256                string    `json:"sha256"`
 	Bytes                 int64     `json:"bytes"`
 	CompletedAt           time.Time `json:"completedAt"`
+}
+
+type backupDiscoverySource struct {
+	OriginalDestinationID string    `json:"originalDestinationId"`
+	Count                 int       `json:"count"`
+	Bytes                 int64     `json:"bytes"`
+	LatestCompletedAt     time.Time `json:"latestCompletedAt"`
 }
 
 type backupDiscoveryPage struct {
@@ -484,7 +492,11 @@ func (a *App) handleBackupDiscoveryResults(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	q, err := url.ParseQuery(r.URL.RawQuery)
-	if err != nil || len(q["cursor"]) > 1 {
+	sourceID := q.Get("originalDestinationId")
+	includeSummary := q.Get("includeSummary") == "true"
+	if err != nil || len(q["cursor"]) > 1 || len(q["originalDestinationId"]) > 1 ||
+		(q.Has("originalDestinationId") && !backupDiscoveryDestinationPattern.MatchString(sourceID)) ||
+		len(q["includeSummary"]) > 1 || (q.Has("includeSummary") && !includeSummary && q.Get("includeSummary") != "false") {
 		a.backupError(w, errBackupInvalid)
 		return
 	}
@@ -494,12 +506,15 @@ func (a *App) handleBackupDiscoveryResults(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	// 无筛选沿用旧游标和单页读取。筛选后分页位置只对同一组查询条件有效。
-	filtered := filter != (backupArchiveFilter{})
+	filtered := filter != (backupArchiveFilter{}) || sourceID != ""
 	cursorKey := job.ID
 	if filtered {
 		key := filter.From.UTC().Format(time.RFC3339Nano) + "/" + filter.To.UTC().Format(time.RFC3339Nano) + "/" + filter.SHA256
 		if filter.MinBytes != nil || filter.MaxBytes != nil {
 			key += "/" + jsonEncode([]any{filter.MinBytes, filter.MaxBytes})
+		}
+		if sourceID != "" {
+			key += "/source/" + sourceID
 		}
 		digest := sha256.Sum256([]byte(key))
 		cursorKey += "." + hex.EncodeToString(digest[:])
@@ -524,7 +539,9 @@ func (a *App) handleBackupDiscoveryResults(w http.ResponseWriter, r *http.Reques
 	}
 	items := []backupDiscoveryItem{}
 	total := job.Discovery.Count
-	if filtered {
+	var totalBytes int64
+	bySource := map[string]backupDiscoverySource{}
+	if (filtered || includeSummary) && total > 0 {
 		// 库存最多四页。先验证所有分页再返回结果，避免损坏的分页被当成零命中。
 		total = 0
 		seen := map[string]bool{}
@@ -544,6 +561,22 @@ func (a *App) handleBackupDiscoveryResults(w http.ResponseWriter, r *http.Reques
 				if !filter.includes(item.CompletedAt, item.SHA256, item.Bytes) {
 					continue
 				}
+				// Keep other sources visible when switching the selected source.
+				// These are observed receipts, not a claim about remote availability.
+				if includeSummary {
+					s := bySource[item.OriginalDestinationID]
+					s.OriginalDestinationID = item.OriginalDestinationID
+					s.Bytes += item.Bytes
+					if s.Count == 0 || item.CompletedAt.After(s.LatestCompletedAt) {
+						s.LatestCompletedAt = item.CompletedAt
+					}
+					s.Count++
+					bySource[item.OriginalDestinationID] = s
+				}
+				if sourceID != "" && item.OriginalDestinationID != sourceID {
+					continue
+				}
+				totalBytes += item.Bytes
 				if total/backupDiscoveryPageSize == page {
 					items = append(items, item)
 				}
@@ -568,5 +601,16 @@ func (a *App) handleBackupDiscoveryResults(w http.ResponseWriter, r *http.Reques
 	if (page+1)*backupDiscoveryPageSize < total {
 		next = base64.RawURLEncoding.EncodeToString([]byte(cursorKey + ":" + strconv.Itoa(page+1)))
 	}
-	respondJSON(w, http.StatusOK, map[string]any{"items": items, "nextCursor": next, "total": total})
+	out := map[string]any{"items": items, "nextCursor": next, "total": total}
+	if includeSummary {
+		sources := make([]backupDiscoverySource, 0, len(bySource))
+		for _, source := range bySource {
+			sources = append(sources, source)
+		}
+		slices.SortFunc(sources, func(a, b backupDiscoverySource) int {
+			return strings.Compare(a.OriginalDestinationID, b.OriginalDestinationID)
+		})
+		out["sources"], out["totalBytes"] = sources, totalBytes
+	}
+	respondJSON(w, http.StatusOK, out)
 }

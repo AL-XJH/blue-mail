@@ -184,7 +184,7 @@ export function ProfilePage() {
   const sidebarWidthRef = React.useRef(0)
   const sidebarSaveTimerRef = React.useRef<number | null>(null)
   const [sidebarDefaultWidth] = React.useState(getSidebarWidth)
-  const [sidebarCollapsed, setSidebarCollapsed] = React.useState(false)
+  const [desktopCollapsed, setDesktopCollapsed] = React.useState(false)
   const [mailboxId, setMailboxId] = React.useState(readSelectedMailboxId)
   const [darkMode, setDarkMode] = React.useState(getInitialTheme)
   const [blockedMailboxId, setBlockedMailboxId] = React.useState("all")
@@ -197,6 +197,25 @@ export function ProfilePage() {
   const [ruleDialogOpen, setRuleDialogOpen] = React.useState(false)
   const [mobileSidebarOpen, setMobileSidebarOpen] = React.useState(false)
   const isMobile = useIsMobile()
+  const sidebarCollapsed = !isMobile && desktopCollapsed
+  React.useEffect(() => {
+    // 两套布局切换时会重新挂载，新的桌面面板默认展开。
+    if (isMobile) setDesktopCollapsed(false)
+    else setMobileSidebarOpen(false)
+  }, [isMobile])
+  const toggleSidebar = React.useCallback(() => {
+    if (!mobileSidebarOpen && document.querySelector('[role="dialog"], [role="alertdialog"]'))
+      return
+    if (isMobile) {
+      setMobileSidebarOpen((value) => !value)
+    } else if (desktopCollapsed) {
+      sidebarPanelRef.current?.expand()
+      setDesktopCollapsed(false)
+    } else {
+      sidebarPanelRef.current?.collapse()
+      setDesktopCollapsed(true)
+    }
+  }, [isMobile, desktopCollapsed, mobileSidebarOpen])
   // 与邮箱页同一口径：优先恢复浏览器缓存的像素宽度，没有缓存时用 255px。
   React.useEffect(() => {
     if (isMobile) return
@@ -537,62 +556,48 @@ export function ProfilePage() {
         variant: "destructive",
       }),
   })
+  function signatureWrite(success: string, failure: string) {
+    return {
+      mutationKey: ["profile-signature"],
+      networkMode: "always" as const,
+      retry: false,
+      onMutate: authSessionGeneration,
+      onSettled: (_result: unknown, error: Error | null, _input: unknown, generation?: number) => {
+        if (generation !== authSessionGeneration()) return
+        const status = error instanceof ApiError ? error.status : 0
+        const uncertain = !!error && (!status || status === 408 || status >= 500)
+        if (error) {
+          toast({
+            title: uiText(uncertain ? "无法确认签名操作结果，请核对最新列表" : failure),
+            description: errorMessage(error),
+            variant: "destructive",
+          })
+          if (!uncertain && status !== 404 && status !== 409) return
+        } else {
+          toast({ title: uiText(success) })
+        }
+        void refreshAfterWrite(qc, ["signature"])
+        return refreshAfterWrite(qc, ["signatures"])
+      },
+    }
+  }
+  const signaturePending = useIsMutating({ mutationKey: ["profile-signature"] }) > 0
   const createSignature = useMutation({
+    ...signatureWrite("签名已保存", "保存失败"),
     mutationFn: api.createSignature,
-    onSuccess: () => {
-      refreshAfterWrite(qc, ["signatures"])
-      refreshAfterWrite(qc, ["signature"])
-      toast({ title: uiText("签名已保存") })
-    },
-    onError: (error) =>
-      toast({
-        title: uiText("保存失败"),
-        description: errorMessage(error),
-        variant: "destructive",
-      }),
   })
   const updateSignature = useMutation({
+    ...signatureWrite("签名已更新", "保存失败"),
     mutationFn: ({ id, changes }: { id: string; changes: Partial<SignaturePayload> }) =>
       api.updateSignature(id, changes),
-    onSuccess: () => {
-      refreshAfterWrite(qc, ["signatures"])
-      refreshAfterWrite(qc, ["signature"])
-      toast({ title: uiText("签名已更新") })
-    },
-    onError: (error) =>
-      toast({
-        title: uiText("保存失败"),
-        description: errorMessage(error),
-        variant: "destructive",
-      }),
   })
   const setDefaultSignature = useMutation({
+    ...signatureWrite("默认签名已更新", "设置失败"),
     mutationFn: api.setDefaultSignature,
-    onSuccess: () => {
-      refreshAfterWrite(qc, ["signatures"])
-      refreshAfterWrite(qc, ["signature"])
-      toast({ title: uiText("默认签名已更新") })
-    },
-    onError: (error) =>
-      toast({
-        title: uiText("设置失败"),
-        description: errorMessage(error),
-        variant: "destructive",
-      }),
   })
   const deleteSignature = useMutation({
+    ...signatureWrite("签名已删除", "删除失败"),
     mutationFn: api.deleteSignature,
-    onSuccess: () => {
-      refreshAfterWrite(qc, ["signatures"])
-      refreshAfterWrite(qc, ["signature"])
-      toast({ title: uiText("签名已删除") })
-    },
-    onError: (error) =>
-      toast({
-        title: uiText("删除失败"),
-        description: errorMessage(error),
-        variant: "destructive",
-      }),
   })
   function ruleFailure(error: Error, input: unknown, generation?: number) {
     if (generation !== authSessionGeneration()) return
@@ -1046,15 +1051,6 @@ export function ProfilePage() {
     setParams(visibleNext === "profile" ? {} : { tab: visibleNext })
     setMobileSidebarOpen(false)
   }
-  function toggleSidebar() {
-    if (sidebarCollapsed) {
-      sidebarPanelRef.current?.expand()
-      setSidebarCollapsed(false)
-    } else {
-      sidebarPanelRef.current?.collapse()
-      setSidebarCollapsed(true)
-    }
-  }
   if (me.isLoading)
     return (
       <div className="grid h-svh place-items-center text-muted-foreground">
@@ -1098,6 +1094,9 @@ export function ProfilePage() {
                 <SidebarMenuItem key={key}>
                   <SidebarMenuButton
                     isActive={tab === key}
+                    aria-current={tab === key ? "page" : undefined}
+                    aria-label={sidebarCollapsed ? uiText(tabs[key].label) : undefined}
+                    title={sidebarCollapsed ? uiText(tabs[key].label) : undefined}
                     className={cn("h-9 px-3 text-sm", sidebarCollapsed && "justify-center px-0")}
                     onClick={() => setTab(key)}
                   >
@@ -1118,6 +1117,8 @@ export function ProfilePage() {
           variant="ghost"
           size={sidebarCollapsed ? "icon" : "sm"}
           className={cn("text-muted-foreground", !sidebarCollapsed && "w-full justify-start")}
+          aria-label={sidebarCollapsed ? uiText("退出登录") : undefined}
+          title={sidebarCollapsed ? uiText("退出登录") : undefined}
           onClick={logout}
         >
           <LogOut className="h-4 w-4" />
@@ -1132,6 +1133,8 @@ export function ProfilePage() {
               size={sidebarCollapsed ? "icon" : "sm"}
               className={cn(!sidebarCollapsed && "w-full justify-start")}
               aria-label={sidebarCollapsed ? uiText("展开侧栏") : undefined}
+              aria-expanded={!sidebarCollapsed}
+              aria-keyshortcuts="Control+b Meta+b"
               onClick={toggleSidebar}
             >
               {sidebarCollapsed ? (
@@ -1149,7 +1152,7 @@ export function ProfilePage() {
 
   return (
     <div className="h-svh overflow-hidden bg-background">
-      <SidebarProvider className="h-full min-h-0 w-full">
+      <SidebarProvider className="h-full min-h-0 w-full" onShortcutToggle={toggleSidebar}>
         {isMobile ? (
           <div className="flex h-full w-full min-w-0 max-w-full flex-col">
             <header className="flex h-14 shrink-0 items-center gap-2 border-b border-border/70 px-3">
@@ -1196,7 +1199,7 @@ export function ProfilePage() {
               maxSize={SIDEBAR_MAX_WIDTH}
               groupResizeBehavior="preserve-pixel-size"
               onResize={({ inPixels }) => {
-                setSidebarCollapsed(inPixels <= 60)
+                setDesktopCollapsed(inPixels <= 60)
                 const width = inPixels || sidebarPanelRef.current?.getSize().inPixels
                 if (!width || width <= 60) return
                 sidebarWidthRef.current = width
@@ -1376,12 +1379,7 @@ export function ProfilePage() {
           failed={signatures.isError}
           retrying={signatures.isFetching}
           onRetry={() => void signatures.refetch()}
-          pending={
-            createSignature.isPending ||
-            updateSignature.isPending ||
-            setDefaultSignature.isPending ||
-            deleteSignature.isPending
-          }
+          pending={signaturePending}
           onCreate={async (form) => {
             try {
               await createSignature.mutateAsync(form)

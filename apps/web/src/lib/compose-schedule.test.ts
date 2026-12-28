@@ -122,7 +122,7 @@ const scheduled = (payload: ScheduleSendPayload) => ({
   status: "pending" as const,
   createdAt: "",
   updatedAt: "",
-  snippet: "",
+  snippet: payload.text,
 })
 
 test("a fully canceled batch retries at the original time without reusing canceled IDs", async () => {
@@ -261,4 +261,26 @@ test("an invalid schedule ID never becomes a rollback target", async () => {
     ScheduleRollbackError
   )
   assert.deepEqual(canceled, ["batch-a"])
+})
+
+test("a replay returning edited draft content is neither acknowledged nor canceled", async () => {
+  const attempted: string[] = []
+  const canceled: string[] = []
+  await assert.rejects(
+    submitScheduledBatch(
+      makeBatch("batch"),
+      async (payload) => {
+        attempted.push(payload.to[0])
+        return { ...scheduled(payload), snippet: "different message" }
+      },
+      async (id) => {
+        canceled.push(id)
+        return { ok: true }
+      },
+      () => assert.fail()
+    ),
+    ScheduleRollbackError
+  )
+  assert.deepEqual(attempted, ["a@example.org"])
+  assert.deepEqual(canceled, [])
 })

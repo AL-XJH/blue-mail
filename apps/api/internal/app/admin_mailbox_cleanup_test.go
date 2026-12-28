@@ -387,3 +387,35 @@ func TestAdminDeleteRechecksMailboxOwnershipAndSession(t *testing.T) {
 		}
 	}
 }
+
+func TestPurgeUserKeepsSimilarSettingKeys(t *testing.T) {
+	a := newTestApp(t)
+	const target = "usr_A_b"
+	if _, err := a.db.Exec("INSERT INTO users(id,email,display_name,role,password_hash,created_at,updated_at) VALUES (?, 'purge@example.test', 'Target', 'user','unused','','')", target); err != nil {
+		t.Fatal(err)
+	}
+	ids := []string{target, "usr_Axb", "usr_a_b", "usr_A_bx"}
+	for _, id := range ids {
+		for _, key := range []string{userPreferenceShowRemoteImagesKey(id), forwardAddressSettingPrefix + id + ":abc"} {
+			if _, err := a.db.Exec("INSERT INTO system_settings(key,value,updated_at) VALUES(?,?,'')", key, id); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := a.purgeUserMailData(t.Context(), target); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range ids {
+		var n int
+		if err := a.db.QueryRow("SELECT COUNT(*) FROM system_settings WHERE value=?", id).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		want := 2
+		if id == target {
+			want = 0
+		}
+		if n != want {
+			t.Errorf("%s retained %d keys, want %d", id, n, want)
+		}
+	}
+}

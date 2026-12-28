@@ -70,25 +70,11 @@ func runDiscoverWithLister(ctx context.Context, args []string, stdout io.Writer,
 	if _, err := os.Lstat(*output); !errors.Is(err, os.ErrNotExist) {
 		return errors.New("discovery output must be absent")
 	}
-	file, err := os.Open(*config)
+	selected, err := discoveryDestination(*config, *id, policy)
 	if err != nil {
-		return errors.New("cannot open recovery destination config")
+		return err
 	}
-	cfg, err := storage.DecodeConfigWithNetworkPolicy(file, policy)
-	closeErr := file.Close()
-	if err != nil {
-		return errors.New("invalid recovery destination config")
-	}
-	if closeErr != nil {
-		return errors.New("cannot close recovery destination config")
-	}
-	var selected *storage.Destination
-	for i := range cfg.Destinations {
-		if cfg.Destinations[i].ID == *id {
-			selected = &cfg.Destinations[i]
-		}
-	}
-	if selected == nil || discover == nil {
+	if discover == nil {
 		return errors.New("recovery discovery destination unavailable")
 	}
 	credentials, err := fetchCredentials(*selected)
@@ -140,46 +126,100 @@ func runDiscoverWithLister(ctx context.Context, args []string, stdout io.Writer,
 	return nil
 }
 
+func discoveryDestination(config, id string, policy *storage.NetworkPolicy) (*storage.Destination, error) {
+	file, err := os.Open(config)
+	if err != nil {
+		return nil, errors.New("cannot open recovery destination config")
+	}
+	cfg, err := storage.DecodeConfigWithNetworkPolicy(file, policy)
+	closeErr := file.Close()
+	if err != nil {
+		return nil, errors.New("invalid recovery destination config")
+	}
+	if closeErr != nil {
+		return nil, errors.New("cannot close recovery destination config")
+	}
+	for i := range cfg.Destinations {
+		if cfg.Destinations[i].ID == id {
+			return &cfg.Destinations[i], nil
+		}
+	}
+	return nil, errors.New("recovery discovery destination unavailable")
+}
+
 func readDiscoverySelection(path string, d storage.Destination, object string, key []byte) (storage.RecoveryIndexEntry, error) {
-	invalid := errors.New("recovery index bundle is invalid, ambiguous or does not bind the selected destination/object")
-	var empty storage.RecoveryIndexEntry
+	entries, err := readDiscoveryInventory(path, d, key)
+	if err != nil {
+		return storage.RecoveryIndexEntry{}, err
+	}
+	for _, entry := range entries {
+		if entry.ObjectKey == object {
+			return entry, nil
+		}
+	}
+	return storage.RecoveryIndexEntry{}, errors.New("recovery index does not bind the selected object")
+}
+
+// Authenticate the entire inventory before exposing any entry for display or fetch.
+func readDiscoveryInventory(path string, d storage.Destination, key []byte) ([]storage.RecoveryIndexEntry, error) {
+	invalid := errors.New("recovery index bundle is invalid, ambiguous or does not bind the selected destination")
 	info, err := os.Lstat(path)
 	if err != nil || !info.Mode().IsRegular() || info.Size() < 1 || info.Size() > maxDiscoveryFileBytes {
-		return empty, invalid
+		return nil, invalid
 	}
 	file, err := os.Open(path)
 	if err != nil {
-		return empty, invalid
+		return nil, invalid
 	}
 	defer file.Close()
 	opened, err := file.Stat()
 	if err != nil || !os.SameFile(info, opened) {
-		return empty, invalid
+		return nil, invalid
 	}
 	data, err := io.ReadAll(io.LimitReader(file, maxDiscoveryFileBytes+1))
 	if err != nil || int64(len(data)) != info.Size() {
-		return empty, invalid
+		return nil, invalid
 	}
 	var bundle backupDiscoveryBundle
 	decoder := json.NewDecoder(bytes.NewReader(data))
-	decoder.DisallowUnknownFields()
-	if decoder.Decode(&bundle) != nil || decoder.Decode(new(any)) != io.EOF || bundle.Version != 1 || bundle.Indexes == nil || len(bundle.Indexes) > 128 {
-		return empty, invalid
+	// Duplicate envelope keys could hide a set of receipts from inspection.
+	if token, err := decoder.Token(); err != nil || token != json.Delim('{') {
+		return nil, invalid
+	}
+	var versionSeen, indexesSeen bool
+	for decoder.More() {
+		field, err := decoder.Token()
+		name, ok := field.(string)
+		if err != nil || !ok {
+			return nil, invalid
+		}
+		switch strings.ToLower(name) {
+		case "version":
+			if versionSeen || decoder.Decode(&bundle.Version) != nil || bundle.Version != 1 {
+				return nil, invalid
+			}
+			versionSeen = true
+		case "indexes":
+			if indexesSeen || decoder.Decode(&bundle.Indexes) != nil || bundle.Indexes == nil || len(bundle.Indexes) > 128 {
+				return nil, invalid
+			}
+			indexesSeen = true
+		default:
+			return nil, invalid
+		}
+	}
+	if token, err := decoder.Token(); err != nil || token != json.Delim('}') || !versionSeen || !indexesSeen || decoder.Decode(new(any)) != io.EOF {
+		return nil, invalid
 	}
 	seen := map[string]bool{}
-	var selected *storage.RecoveryIndexEntry
+	entries := make([]storage.RecoveryIndexEntry, 0, len(bundle.Indexes))
 	for _, document := range bundle.Indexes {
 		entry, err := storage.OpenRecoveryIndex(d, document, key)
 		if err != nil || seen[entry.ObjectKey] {
-			return empty, invalid
+			return nil, invalid
 		}
 		seen[entry.ObjectKey] = true
-		if entry.ObjectKey == object {
-			selected = &entry
-		}
+		entries = append(entries, entry)
 	}
-	if selected == nil {
-		return empty, invalid
-	}
-	return *selected, nil
+	return entries, nil
 }

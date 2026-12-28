@@ -2,6 +2,8 @@ package app
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"io"
 	"net/http"
@@ -26,10 +28,22 @@ func (a *App) userAvatarURL(userID string) string {
 		return ""
 	}
 	info, err := os.Stat(path)
-	if err != nil || info.IsDir() {
+	if err != nil || !validAvatarFile(info) {
 		return ""
 	}
 	return "/api/me/avatar?v=" + info.ModTime().UTC().Format("20060102150405.000000000")
+}
+
+func validAvatarFile(info os.FileInfo) bool {
+	return info.Mode().IsRegular() && info.Size() > 0 && info.Size() <= maxAvatarBytes
+}
+
+func avatarContentType(data []byte) string {
+	switch mimeType := http.DetectContentType(data); mimeType {
+	case "image/jpeg", "image/png", "image/gif", "image/webp":
+		return mimeType
+	}
+	return ""
 }
 
 func (a *App) handleGetAvatar(w http.ResponseWriter, r *http.Request) {
@@ -53,14 +67,27 @@ func (a *App) handleGetAvatar(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusInternalServerError, "failed to read avatar")
 		return
 	}
-	data, err := io.ReadAll(file)
+	if !validAvatarFile(info) {
+		http.NotFound(w, r)
+		return
+	}
+	data, err := io.ReadAll(io.LimitReader(file, maxAvatarBytes+1))
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to read avatar")
 		return
 	}
-	w.Header().Set("Content-Type", http.DetectContentType(data))
+	contentType := avatarContentType(data)
+	if len(data) > maxAvatarBytes || contentType == "" {
+		http.NotFound(w, r)
+		return
+	}
+	// 路径属于当前登录用户，切换账号和同秒换图都需要重新校验。
+	// ServeContent 优先比较 ETag，避免秒级 Last-Modified 误报 304。
+	sum := sha256.Sum256(data)
+	w.Header().Set("ETag", `"`+hex.EncodeToString(sum[:])+`"`)
+	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("Cache-Control", "private, max-age=3600")
+	w.Header().Set("Cache-Control", "private, no-cache")
 	http.ServeContent(w, r, "avatar", info.ModTime(), bytes.NewReader(data))
 }
 
@@ -84,10 +111,7 @@ func (a *App) handleUploadAvatar(w http.ResponseWriter, r *http.Request) {
 		badRequest(w, errors.New("image must be under 2 MB"))
 		return
 	}
-	contentType := http.DetectContentType(data)
-	switch contentType {
-	case "image/jpeg", "image/png", "image/gif", "image/webp":
-	default:
+	if avatarContentType(data) == "" {
 		badRequest(w, errors.New("avatar must be a JPEG, PNG, GIF or WebP image"))
 		return
 	}

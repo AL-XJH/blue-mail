@@ -57,6 +57,7 @@ func (a *App) migrateQueueLeases(ctx context.Context) error {
 		// 管理端待处理列表必须涵盖旧状态，使用与筛选相同的条件排除历史行。
 		`CREATE INDEX IF NOT EXISTS idx_send_queue_pending_updated ON send_queue(updated_at DESC,id DESC) WHERE ` + sendQueueStatusWhere("pending"),
 		`CREATE INDEX IF NOT EXISTS idx_send_queue_retry_due ON send_queue(status,next_attempt_at,created_at) WHERE ` + sendQueueRetryWhere,
+		`CREATE INDEX IF NOT EXISTS idx_webhook_event_updated ON status_webhook_outbox(event_type,updated_at DESC,id DESC)`,
 		// 耗尽重试的通知保留 30 天，不能让它们排在待投递记录之前反复被扫描。
 		`CREATE INDEX IF NOT EXISTS idx_webhook_ready ON status_webhook_outbox(delivered_at,next_attempt_at,created_at) WHERE ` + webhookReadyWhere,
 		`CREATE INDEX IF NOT EXISTS idx_telegram_ready ON telegram_notification_outbox(delivered_at,next_attempt_at,created_at) WHERE ` + telegramReadyWhere,

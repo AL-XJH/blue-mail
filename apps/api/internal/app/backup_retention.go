@@ -2,9 +2,13 @@ package app
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -629,10 +633,23 @@ func (a *App) pruneBackupDestination(ctx context.Context, lease backupLease, job
 // authenticated receipts participate. Never refresh OAuth or contact storage.
 func (a *App) handlePreviewBackupRetention(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	var req backupRetentionRequest
+	var req struct {
+		backupRetentionRequest
+		Cursor string `json:"cursor"`
+	}
 	if err := decodeBackupRequest(r, &req); err != nil || req.KeepLast < 0 || req.KeepLast > maxBackupKeepLast {
 		a.backupError(w, errBackupInvalid)
 		return
+	}
+	offset := 0
+	if req.Cursor != "" {
+		pos, digest, ok := strings.Cut(req.Cursor, ".")
+		n, err := strconv.Atoi(pos)
+		if !ok || err != nil || n < 1 || n%backupRetentionBatchSize != 0 || strconv.Itoa(n) != pos || !maintenanceSourceDigest(digest) {
+			a.backupError(w, errBackupInvalid)
+			return
+		}
+		offset = n
 	}
 	state, raw, err := a.loadBackupDestinationState(r.Context())
 	if err != nil {
@@ -673,9 +690,14 @@ func (a *App) handlePreviewBackupRetention(w http.ResponseWriter, r *http.Reques
 		Pending     bool      `json:"pending"`
 	}
 	items := make([]previewItem, 0, backupRetentionBatchSize)
+	// The configuration revision alone doesn't change when a worker prunes
+	// a copy. Bind every page to the whole ordered, redacted candidate list.
+	plan := sha256.New()
+	encoder := json.NewEncoder(plan)
+	_ = encoder.Encode([]any{id, req.Revision, req.KeepLast})
 	var candidateBytes int64
 	pending := 0
-	for _, c := range candidates {
+	for i, c := range candidates {
 		if c.Bytes < 1 || c.Bytes > backupMaxBytes {
 			a.backupError(w, errBackupInvalid)
 			return
@@ -684,12 +706,30 @@ func (a *App) handlePreviewBackupRetention(w http.ResponseWriter, r *http.Reques
 		if c.Pending {
 			pending++
 		}
-		if len(items) < backupRetentionBatchSize {
-			items = append(items, previewItem{c.JobID, c.At, c.Bytes, c.Pending})
+		item := previewItem{c.JobID, c.At, c.Bytes, c.Pending}
+		if err := encoder.Encode(item); err != nil {
+			a.backupError(w, errBackupInvalid)
+			return
 		}
+		if i >= offset && len(items) < backupRetentionBatchSize {
+			items = append(items, item)
+		}
+	}
+	digest := hex.EncodeToString(plan.Sum(nil))
+	cursor := func(pos int) string {
+		position := strconv.Itoa(pos)
+		return position + "." + hashToken(position+"."+digest)
+	}
+	if offset > 0 && (offset >= len(candidates) || req.Cursor != cursor(offset)) {
+		a.backupError(w, errBackupConflict)
+		return
+	}
+	next := ""
+	if end := offset + len(items); end < len(candidates) {
+		next = cursor(end)
 	}
 	respondJSON(w, http.StatusOK, map[string]any{
 		"asOf": asOf, "keepLast": req.KeepLast, "currentKeepLast": record.KeepLast, "destinationDisabled": record.Config.Disabled,
-		"candidateCount": len(candidates), "candidateBytes": candidateBytes, "pendingCount": pending, "items": items, "hasMore": len(candidates) > len(items),
+		"candidateCount": len(candidates), "candidateBytes": candidateBytes, "pendingCount": pending, "items": items, "hasMore": next != "", "nextCursor": next, "remoteVerified": false,
 	})
 }

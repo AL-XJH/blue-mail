@@ -17,11 +17,14 @@ export function useRetryAfter() {
     return () => window.clearTimeout(timer)
   }, [visible, deadline, remaining, now])
 
+  function waitUntil(end: number) {
+    setNow(Date.now())
+    setDeadline(end)
+  }
+
   function waitForRetry(error: unknown) {
     if (!(error instanceof ApiError) || !error.retryAfterSeconds) return
-    const start = Date.now()
-    setNow(start)
-    setDeadline(start + error.retryAfterSeconds * 1000)
+    waitUntil(Date.now() + error.retryAfterSeconds * 1000)
   }
-  return { remaining, waitForRetry, resetWait: () => setDeadline(0) }
+  return { remaining, waitForRetry, waitUntil, resetWait: () => setDeadline(0) }
 }

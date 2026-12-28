@@ -1,6 +1,6 @@
 import * as React from "react"
-import { Node } from "@tiptap/core"
 import { DOMParser as ProseMirrorDOMParser } from "@tiptap/pm/model"
+import { Node as TiptapNode } from "@tiptap/core"
 import { EditorContent, useEditor } from "@tiptap/react"
 import StarterKit from "@tiptap/starter-kit"
 import LinkExtension from "@tiptap/extension-link"
@@ -35,7 +35,13 @@ import { cn, formatBytes } from "@/lib/utils"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Badge } from "@/components/ui/badge"
-import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog"
+import {
+  Dialog,
+  DialogContent,
+  DialogHeader,
+  DialogTitle,
+  DialogTrigger,
+} from "@/components/ui/dialog"
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -68,11 +74,13 @@ import {
   normalizeInsertUrl,
   selectedImageAttributes,
 } from "@/lib/composer-helpers"
+import { attachmentPreviewPolicy } from "@/lib/mail-attachment-preview"
 import { applyComposeLink } from "@/lib/compose-link"
 import {
   type InsertDialogState,
   type InsertDialogValue,
   InsertContentDialog,
+  RenameAttachmentDialog,
   ToolbarButton,
   ToolbarTextButton,
 } from "@/components/mail-composer-parts"
@@ -83,7 +91,46 @@ const MailHtmlFrame = React.lazy(() =>
 const FormatToolbar = React.lazy(() => import("@/components/mail-composer-format"))
 const ScheduleDialog = React.lazy(() => import("@/components/mail-composer-schedule"))
 
-const ScheduleCardNode = Node.create({
+const AttachmentPreviewContent = React.lazy(() =>
+  import("@/components/mail-attachment").then(({ AttachmentPreviewContent }) => ({
+    default: AttachmentPreviewContent,
+  }))
+)
+
+function ComposeFilePreview({ file }: { file: File }) {
+  const [selected, setSelected] = React.useState<File>()
+  const { previewable, tooLarge } = attachmentPreviewPolicy(file)
+  if (!previewable || tooLarge) return null
+  return (
+    <Dialog open={selected === file} onOpenChange={(open) => setSelected(open ? file : undefined)}>
+      <DialogTrigger asChild>
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon"
+          className="size-6 shrink-0"
+          title={uiText("预览附件")}
+          aria-label={uiText("预览附件 {0}", [file.name])}
+        >
+          <Eye />
+        </Button>
+      </DialogTrigger>
+      {selected === file && (
+        <React.Suspense
+          fallback={
+            <DialogContent aria-describedby={undefined}>
+              <DialogTitle>{uiText("正在加载附件…")}</DialogTitle>
+            </DialogContent>
+          }
+        >
+          <AttachmentPreviewContent source={file} />
+        </React.Suspense>
+      )}
+    </Dialog>
+  )
+}
+
+const ScheduleCardNode = TiptapNode.create({
   name: "scheduleCard",
   group: "block",
   atom: true,
@@ -164,6 +211,9 @@ export const MailBodyComposer = React.memo(function MailBodyComposer({
   onUserEdit,
   onPickFiles,
   onRemoveFile,
+  onRenameFile,
+  removedFiles,
+  onUndoFileRemoval,
 }: {
   defaultValue: string
   /** Editable body already sanitized by the compose dialog. */
@@ -179,9 +229,27 @@ export const MailBodyComposer = React.memo(function MailBodyComposer({
   onChange: (value: ComposerValue) => void
   onUserEdit?: () => void
   onPickFiles: (files: File[]) => void
-  onRemoveFile: (index: number) => void
+  onRemoveFile: (index: number | "all") => void
+  onRenameFile: (index: number, file: File, name: string) => boolean
+  removedFiles?: File[]
+  onUndoFileRemoval: () => void
 }) {
   const [composerLanguage] = useUiLanguage()
+
+  const undoFileRef = React.useRef<HTMLButtonElement>(null)
+  const attachmentListRef = React.useRef<HTMLDivElement>(null)
+  const restoreFocus = React.useRef(false)
+  React.useLayoutEffect(() => {
+    if (!restoreFocus.current) return
+    restoreFocus.current = false
+    const target = removedFiles ? undoFileRef.current : attachmentListRef.current
+    target?.focus({ preventScroll: true })
+    target?.scrollIntoView({ block: "nearest" })
+  }, [removedFiles])
+  function removeFiles(index: number | "all") {
+    restoreFocus.current = true
+    onRemoveFile(index)
+  }
 
   const fileInputRef = React.useRef<HTMLInputElement>(null)
   const dirtyRef = React.useRef(false)
@@ -643,35 +711,87 @@ export const MailBodyComposer = React.memo(function MailBodyComposer({
           </div>
         </div>
       )}
-      {files.length > 0 && (
-        <div className="border-t border-border/70 px-4 py-3 sm:px-6">
-          <p role="status" className="mb-2 text-xs text-muted-foreground">
-            {uiText("附件 {0}/{1} · 合计 {2}/{3}", [
-              files.length,
-              MAX_ATTACHMENT_COUNT,
-              formatBytes(files.reduce((total, file) => total + file.size, 0)),
-              formatBytes(MAX_TOTAL_ATTACHMENT_BYTES),
-            ])}
-          </p>
+      {(files.length > 0 || removedFiles) && (
+        <div
+          ref={attachmentListRef}
+          role="group"
+          aria-label={uiText("附件")}
+          tabIndex={-1}
+          className="border-t border-border/70 px-4 py-3 sm:px-6"
+        >
+          <div className="mb-2 flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-xs">
+            <p role="status" className="text-muted-foreground">
+              {uiText("附件 {0}/{1} · 合计 {2}/{3}", [
+                files.length,
+                MAX_ATTACHMENT_COUNT,
+                formatBytes(files.reduce((total, file) => total + file.size, 0)),
+                formatBytes(MAX_TOTAL_ATTACHMENT_BYTES),
+              ])}
+            </p>
+            {files.length > 1 && (
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                className="h-7 px-2 text-xs"
+                onClick={() => removeFiles("all")}
+              >
+                {uiText("移除全部附件")}
+              </Button>
+            )}
+          </div>
+          {removedFiles && (
+            <div className="mb-2 flex items-center justify-between gap-2 rounded-md bg-muted/50 px-2 py-1 text-xs">
+              <span className="min-w-0 truncate text-muted-foreground" role="status">
+                {removedFiles.length === 1 ? (
+                  <>
+                    {uiText("已移除附件")}{" "}
+                    <bdi title={removedFiles[0].name}>{removedFiles[0].name}</bdi>
+                  </>
+                ) : (
+                  uiText("已移除 {0} 个附件", [removedFiles.length])
+                )}
+              </span>
+              <Button
+                ref={undoFileRef}
+                type="button"
+                variant="link"
+                size="sm"
+                className="h-7 shrink-0 px-1 text-xs"
+                onClick={() => {
+                  restoreFocus.current = true
+                  onUndoFileRemoval()
+                }}
+              >
+                <Undo2 />
+                {uiText("撤销移除")}
+              </Button>
+            </div>
+          )}
           <div className="flex flex-wrap gap-2">
             {files.map((file, index) => (
               <Badge
-                key={`${file.name}-${file.size}-${index}`}
+                key={`${file.size}-${index}`}
                 variant="outline"
-                className="h-8 gap-2 rounded-lg border-border/70 bg-muted/30 px-2 font-normal"
+                className="h-8 max-w-full gap-2 rounded-lg border-border/70 bg-muted/30 px-2 font-normal"
               >
                 <Paperclip className="h-3.5 w-3.5" />
-                <span className="max-w-48 truncate" title={file.name}>
+                <bdi className="max-w-48 truncate" title={file.name}>
                   {file.name}
-                </span>
+                </bdi>
                 <span className="text-muted-foreground">{formatBytes(file.size)}</span>
+                <ComposeFilePreview file={file} />
+                <RenameAttachmentDialog
+                  file={file}
+                  onRename={(name) => onRenameFile(index, file, name)}
+                />
                 <Button
                   type="button"
                   variant="ghost"
                   size="icon"
-                  className="h-5 w-5 rounded-lg"
+                  className="size-6 shrink-0 rounded-lg"
                   aria-label={uiText("移除附件 {0}", [file.name])}
-                  onClick={() => onRemoveFile(index)}
+                  onClick={() => removeFiles(index)}
                 >
                   <X className="h-3.5 w-3.5" />
                 </Button>

@@ -134,3 +134,145 @@ func TestAPITokenRevokeRollsBackTOTP(t *testing.T) {
 		t.Fatal(status)
 	}
 }
+
+func TestAPITokenRevokeIdleSelection(t *testing.T) {
+	a, client, box := newAdminPaginationTest(t)
+	now := a.now().UTC().Truncate(time.Second)
+	a.setNow(func() time.Time { return now })
+	const path = "/api/me/api-tokens"
+	const revoke = path + "/revoke"
+	var ids []string
+	var bearer *testClient
+	for _, name := range []string{"idle", "recent", "rotated", "unreadable", "idle2"} {
+		token := createTestAPIToken(t, client, name)
+		if name == "recent" {
+			bearer = &testClient{t: t, server: client.server, bearer: token}
+		}
+		var id string
+		if err := a.db.QueryRow("SELECT id FROM api_tokens WHERE token_hash=?", hashToken(token)).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, id)
+	}
+	a.setNow(func() time.Time { return now.Add(2 * time.Hour) })
+	before := now.Add(time.Hour).Format(time.RFC3339Nano)
+	var inventory struct{ Total int }
+	if code := client.do("GET", path+"?inactiveBefore="+before, nil, &inventory); code != 200 || inventory.Total != 5 {
+		t.Fatal(code, inventory)
+	}
+	if code := bearer.do("GET", "/api/open/domains", nil, nil); code != 200 {
+		t.Fatal(code)
+	}
+	if code := client.do("POST", path+"/"+ids[2]+"/rotate", map[string]string{"currentPassword": client.password}, nil); code != 200 {
+		t.Fatal(code)
+	}
+	if _, err := a.db.Exec("UPDATE api_tokens SET last_used_at='broken' WHERE id=?", ids[3]); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		other string
+		want  int
+	}{{ids[1], 409}, {ids[2], 409}, {ids[3], 409}, {"missing", 404}} {
+		req := map[string]any{"currentPassword": client.password, "tokenIds": []string{ids[0], tc.other}, "inactiveBefore": before}
+		if code := client.do("POST", revoke, req, nil); code != tc.want {
+			t.Fatal(code, tc.want)
+		}
+	}
+	for _, id := range ids {
+		item, err := a.apiTokenByID(t.Context(), box.UserID, id)
+		if err != nil || item.Revoked {
+			t.Fatal("partial revoke", err, item)
+		}
+	}
+	req := map[string]any{"currentPassword": client.password, "tokenIds": []string{ids[0], ids[4]}, "inactiveBefore": before}
+	for _, want := range []int{2, 0} {
+		var out struct{ Revoked int }
+		if code := client.do("POST", revoke, req, &out); code != 200 || out.Revoked != want {
+			t.Fatal(code, out)
+		}
+	}
+	if code := bearer.do("GET", "/api/open/domains", nil, nil); code != 200 {
+		t.Fatal(code)
+	}
+}
+
+func TestAPITokenRevokeStrictSelectionAndIdleBoundary(t *testing.T) {
+	a, client, box := newAdminPaginationTest(t)
+	token := createTestAPIToken(t, client, "keep")
+	var id, updated string
+	if err := a.db.QueryRow("SELECT id,updated_at FROM api_tokens WHERE token_hash=?", hashToken(token)).Scan(&id, &updated); err != nil {
+		t.Fatal(err)
+	}
+	const revoke = "/api/me/api-tokens/revoke"
+	for _, req := range []map[string]any{
+		{"tokenId": nil, "all": true}, {"tokenId": "", "all": true}, {"tokenId": nil, "tokenIds": []string{id}}, {"all": true, "inactiveBefore": updated},
+		{"tokenId": id, "inactiveBefore": nil}, {"tokenId": id, "inactiveBefore": ""}, {"tokenId": id, "inactiveBefore": "bad"}, {"tokenId": id, "inactiveBefore": "2099-01-01T00:00:00Z"},
+	} {
+		req["currentPassword"] = client.password
+		if code := client.do("POST", revoke, req, nil); code != 400 {
+			t.Fatal(code)
+		}
+	}
+	req := map[string]any{"tokenId": id, "inactiveBefore": updated, "currentPassword": client.password}
+	if code := client.do("POST", revoke, req, nil); code != 409 {
+		t.Fatal("inclusive cutoff", code)
+	}
+	if item, err := a.apiTokenByID(t.Context(), box.UserID, id); err != nil || item.Revoked {
+		t.Fatal(item, err)
+	}
+	req["inactiveBefore"] = parseTime(updated).Add(time.Nanosecond).Format(time.RFC3339Nano)
+	if code := client.do("POST", revoke, req, nil); code != 200 {
+		t.Fatal(code)
+	}
+}
+
+func TestAPITokenRevokeExpirySelection(t *testing.T) {
+	a, client, box := newAdminPaginationTest(t)
+	const path = "/api/me/api-tokens"
+	cutoff := a.now().UTC().Add(time.Hour).Truncate(time.Second)
+	soon := cutoff.Add(-time.Nanosecond).Format(time.RFC3339Nano)
+	for _, id := range []string{"soon", "changed"} {
+		stamp := messageTimestamp(a.now())
+		if _, err := a.db.Exec("INSERT INTO api_tokens(id,user_id,name,token_hash,created_at,updated_at,expires_at,scopes_json) VALUES(?,?,?,?,?,?,?,?)", id, box.UserID, id, hashToken(id), stamp, stamp, soon, jsonEncode([]string{"messages:read"})); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var page struct{ Total int }
+	if got := client.do("GET", path+"?expiresBefore="+cutoff.Format(time.RFC3339Nano), nil, &page); got != 200 || page.Total != 2 {
+		t.Fatal(got, page)
+	}
+	_, _, code := loginChallengeFixture(t, a)
+	req := map[string]any{"currentPassword": client.password, "twoFactorCode": code, "tokenIds": []string{"soon", "changed"}}
+	revoke := func(want int) {
+		t.Helper()
+		var out struct{ Revoked int }
+		if got := client.do("POST", path+"/revoke", req, &out); got != want || want == 200 && out.Revoked != 2 {
+			t.Fatal(got, want, out)
+		}
+	}
+	for _, bad := range []any{nil, "", false, "broken", "0001-01-01T00:00:00Z"} {
+		req["expiresBefore"] = bad
+		revoke(400)
+	}
+	req["expiresBefore"] = cutoff
+	delete(req, "tokenIds")
+	req["all"] = true
+	revoke(400)
+	delete(req, "all")
+	req["tokenIds"] = []string{"soon", "changed"}
+	for _, stamp := range []string{cutoff.In(time.FixedZone("east", 8*3600)).Format(time.RFC3339Nano), cutoff.Add(time.Hour).Format(time.RFC3339Nano), "invalid", soon} {
+		if _, err := a.db.Exec("UPDATE api_tokens SET expires_at=? WHERE id='changed'", stamp); err != nil {
+			t.Fatal(err)
+		}
+		if stamp == soon {
+			req["inactiveBefore"] = a.now().Add(-time.Hour)
+		}
+		revoke(409)
+		if item, err := a.apiTokenByID(t.Context(), box.UserID, "soon"); err != nil || item.Revoked {
+			t.Fatal("partial revoke", err)
+		}
+	}
+	delete(req, "inactiveBefore")
+	revoke(200)
+	revoke(401)
+}

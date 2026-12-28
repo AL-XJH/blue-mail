@@ -437,6 +437,7 @@ func (a *App) handleTwoFactorSetup(w http.ResponseWriter, r *http.Request) {
 	if !a.commitSessionWrite(w, tx, session, "failed to save two-factor setup") {
 		return
 	}
+	a.auditAdmin(r, "auth.two_factor.setup", user.ID)
 	_ = a.clearLoginAccountFailures(r.Context(), user.Email)
 	respondJSON(w, http.StatusOK, map[string]any{
 		"secret":     secret,
@@ -523,6 +524,7 @@ func (a *App) handleTwoFactorEnable(w http.ResponseWriter, r *http.Request) {
 	if !a.commitSessionWrite(w, tx, session, "failed to enable two-factor authentication") {
 		return
 	}
+	a.auditAdmin(r, "auth.two_factor.enable", user.ID)
 	updated, _, err := a.loadUserAuthByID(r.Context(), user.ID)
 	if err != nil {
 		a.log.Warn("failed to load user after enabling two-factor", "user", user.ID, "error", err)
@@ -605,6 +607,7 @@ func (a *App) handleTwoFactorDisable(w http.ResponseWriter, r *http.Request) {
 	if !a.commitSessionWrite(w, tx, session, "failed to disable two-factor authentication") {
 		return
 	}
+	a.auditAdmin(r, "auth.two_factor.disable", user.ID)
 	if err := a.clearLoginAccountFailures(r.Context(), user.Email); err != nil {
 		a.log.Warn("failed to clear reauthentication failures", "error", err)
 	}
@@ -743,6 +746,7 @@ func (a *App) handleAdminResetTwoFactor(w http.ResponseWriter, r *http.Request) 
 		respondError(w, http.StatusInternalServerError, "failed to reset two-factor authentication")
 		return
 	}
+	a.auditAdmin(r, "user.two_factor.reset", id)
 	a.log.Info("administrator reset two-factor authentication", "target", id, "actor", actorID(r))
 	respondJSON(w, http.StatusOK, map[string]any{"ok": true})
 }

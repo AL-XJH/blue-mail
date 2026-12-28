@@ -220,7 +220,8 @@ func checkSnapshotForDriver(ctx context.Context, root *os.Root, driver string, l
 	}
 	nativeLimits := nativedb.DefaultLimits()
 	nativeLimits.MaxBytes = limits.MaxBytes
-	header, _, err := nativedb.Read(ctx, file, nativeLimits, nil, nil)
+	content := sha256.New()
+	header, _, err := nativedb.Read(ctx, io.TeeReader(file, content), nativeLimits, nil, nil)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return digest, ctxErr
@@ -234,6 +235,7 @@ func checkSnapshotForDriver(ctx context.Context, root *os.Root, driver string, l
 	if err != nil || final.Size() != info.Size() || !final.ModTime().Equal(info.ModTime()) {
 		return digest, invalid
 	}
+	copy(digest[:], content.Sum(nil))
 	return digest, nil
 }
 
@@ -362,7 +364,14 @@ func writeSnapshotRecipient(ctx context.Context, snapshot string, dst io.Writer,
 		return empty, err
 	}
 	remaining, entries := limits.MaxBytes, 0
-	markerArchived := scope != "online-data" && scope != "online-native-data"
+	// The tree can change after preflight, even before WalkDir lists the root.
+	requiredDirs := map[string]bool{"data": true, "mail": true, "dkim": true}
+	databaseName := "data/blue-mail.db"
+	if driver != "sqlite" {
+		databaseName = nativedb.Filename
+	}
+	databaseArchived := false
+	markerArchived := !onlineScope(scope)
 	err = fs.WalkDir(root.FS(), ".", func(name string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return errors.New("cannot enumerate snapshot")
@@ -380,6 +389,20 @@ func writeSnapshotRecipient(ctx context.Context, snapshot string, dst io.Writer,
 		info, err := entry.Info()
 		if err != nil || (!info.Mode().IsRegular() && !info.IsDir()) {
 			return errors.New("snapshot contains a link or unsupported file type")
+		}
+		if requiredDirs[name] {
+			if !info.IsDir() {
+				return errors.New("snapshot directory changed during export")
+			}
+			delete(requiredDirs, name)
+		}
+		if driver == "sqlite" {
+			switch name {
+			case databaseName + "-wal", databaseName + "-shm", databaseName + "-journal":
+				return errors.New("snapshot database sidecar appeared during export")
+			}
+		} else if name == "data/blue-mail.db" {
+			return errors.New("unexpected SQLite database in native snapshot")
 		}
 		if info.Size() < 0 || (!info.IsDir() && info.Size() > remaining) {
 			return errors.New("snapshot exceeds size limit")
@@ -415,9 +438,8 @@ func writeSnapshotRecipient(ctx context.Context, snapshot string, dst io.Writer,
 			actualMarker = sha256.New()
 			targets = append(targets, actualMarker)
 		}
-		if driver == "sqlite" && name == "data/blue-mail.db" {
-			// Bind the archive to the exact database bytes that passed
-			// quick_check before this function returned.
+		if name == databaseName {
+			// Hash the bytes sent to tar, including for typed native exports.
 			actualDatabase = sha256.New()
 			targets = append(targets, actualDatabase)
 		}
@@ -430,8 +452,11 @@ func writeSnapshotRecipient(ctx context.Context, snapshot string, dst io.Writer,
 			}
 			markerArchived = true
 		}
-		if actualDatabase != nil && !bytes.Equal(actualDatabase.Sum(nil), databaseDigest[:]) {
-			return errors.New("snapshot database changed during export")
+		if actualDatabase != nil {
+			if !bytes.Equal(actualDatabase.Sum(nil), databaseDigest[:]) {
+				return errors.New("snapshot database changed during export")
+			}
+			databaseArchived = true
 		}
 		final, err := file.Stat()
 		if err != nil || final.Size() != info.Size() || !final.ModTime().Equal(info.ModTime()) {
@@ -442,6 +467,9 @@ func writeSnapshotRecipient(ctx context.Context, snapshot string, dst io.Writer,
 	})
 	if err != nil {
 		return empty, err
+	}
+	if !databaseArchived || len(requiredDirs) != 0 {
+		return empty, errors.New("required snapshot entry disappeared during export")
 	}
 	if !markerArchived {
 		return empty, errors.New("online completion marker disappeared during export")

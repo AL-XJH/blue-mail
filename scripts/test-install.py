@@ -102,6 +102,44 @@ class InstallTest(unittest.TestCase):
                 self.assertEqual(services["blue-mail"]["image"], "ghcr.io/al-xjh/blue-mail:v1.2.3")
                 self.assertEqual(services["blue-mail"]["environment"]["KEEP_OVERRIDE"], "yes-please")
 
+    def test_another_compose_project_cannot_shadow_the_installed_file(self):
+        for name in ("compose.yml", "compose.yaml"):
+            with self.subTest(name=name):
+                other = self.target / name
+                other.write_text("services:\n  unrelated:\n    image: busybox\n")
+                before = {path.name: path.read_bytes() for path in self.target.iterdir()}
+                result = self.upgrade(success=False)
+                self.assertIn(name, result.stderr)
+                self.assertEqual({path.name: path.read_bytes() for path in self.target.iterdir()}, before)
+                self.assertFalse((self.target.parent / "rendered.json").exists())
+                other.unlink()
+
+    def test_alternative_overrides_are_backed_up_and_never_shadowed_by_port_migration(self):
+        for name in ("compose.override.yml", "compose.override.yaml", "docker-compose.override.yaml"):
+            with self.subTest(name=name):
+                override = self.target / name
+                data = b"services:\n  blue-mail:\n    environment:\n      KEEP_OVERRIDE: yes-please\n"
+                override.write_bytes(data)
+                self.upgrade(BLUE_MAIL_HTTP_PORT="80")
+                self.assertEqual(self.service()["environment"]["KEEP_OVERRIDE"], "yes-please")
+                self.assertTrue(any((directory / name).is_file() and (directory / name).read_bytes() == data
+                                    for directory in self.target.parent.glob("blue-mail-backup-*")))
+                before = self.config.read_bytes()
+                result = self.upgrade(success=False, BLUE_MAIL_HTTP_PORT="9090")
+                self.assertIn(name, result.stderr)
+                self.assertEqual(self.config.read_bytes(), before)
+                self.assertEqual(override.read_bytes(), data)
+                self.assertFalse((self.target / "docker-compose.override.yml").exists())
+                override.unlink()
+
+    def test_competing_overrides_are_rejected_before_either_becomes_inactive(self):
+        self.upgrade()
+        (self.target / "compose.override.yml").write_text("services: {}\n")
+        before = {path.name: path.read_bytes() for path in self.target.iterdir()}
+        result = self.upgrade(success=False, BLUE_MAIL_HTTP_PORT="80")
+        self.assertIn("多个覆盖文件", result.stderr)
+        self.assertEqual({path.name: path.read_bytes() for path in self.target.iterdir()}, before)
+
     def test_similar_origin_is_preserved(self):
         with self.config.open("a") as stream:
             stream.write("BLUE_MAIL_PUBLIC_BASE_URL=http://192.0.2.12:8080/path # proxy\n")

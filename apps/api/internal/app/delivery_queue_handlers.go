@@ -1,8 +1,10 @@
 package app
 
 import (
+	"context"
 	"database/sql"
 	"errors"
+	"math"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -18,6 +20,7 @@ type AdminDeliveryQueueItem struct {
 	ID            string `json:"id"`
 	QueueType     string `json:"queueType"`
 	Source        string `json:"source,omitempty"`
+	WebhookEvent  string `json:"webhookEvent,omitempty"`
 	Status        string `json:"status"`
 	AttemptCount  int    `json:"attemptCount"`
 	MaxAttempts   int    `json:"maxAttempts"`
@@ -103,13 +106,30 @@ func deliveryAttemptFilter(params url.Values, column string) (string, []any, err
 const deliveryQueueSourceSQL = "CASE WHEN SUBSTR(source,1,LENGTH('" + sendSourceRuleForward + ":'))='" + sendSourceRuleForward + ":' THEN '" + sendSourceRuleForward + "' ELSE source END"
 
 // 旧数据可能使用整秒或变宽的小数秒，比较 UTC 排期时移除 Z。
-const deliveryQueueTerminalSend = "(attempt_count>=max_attempts OR REPLACE(next_attempt_at,'Z','')>?)"
+const deliveryQueueTerminalSend = "(attempt_count>=max_attempts OR REPLACE(next_attempt_at,'Z','')>? OR " + sendQueueUnknownSQL + ")"
 
 // 只按队列 ID 关联，规则转发等任务可能没有 Sent 副本。与 worker 的拒收清理口径一致。
 const smtpRejectionWhere = "provider='smtp' AND status='rejected'"
 const queueSMTPRejections = "FROM delivery_events WHERE " + smtpRejectionWhere + " AND queue_id=send_queue.id"
 
-func deliveryQueueStateWhere(name, state string, now time.Time) (string, []any) {
+// 显式的 0 只查已到期的任务。正数要求有可比较的排期，不能把没有
+// 时间的历史记录当成已积压很久。租约、重试资格始终按当前时间判断。
+func deliveryReadyAge(raw string) (time.Duration, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return -1, nil
+	}
+	seconds, err := strconv.ParseUint(raw, 10, 63)
+	if err != nil || seconds > math.MaxInt64/uint64(time.Second) {
+		return 0, errors.New("invalid minReadySeconds")
+	}
+	return time.Duration(seconds) * time.Second, nil
+}
+
+func deliveryQueueStateWhere(name, state string, now time.Time, minAge time.Duration) (string, []any) {
+	if minAge >= 0 && state != "ready" {
+		return "0=1", nil
+	}
 	stamp := queueTimestamp(now)
 	switch state {
 	case "in_flight":
@@ -126,6 +146,10 @@ func deliveryQueueStateWhere(name, state string, now time.Time) (string, []any) 
 			eligible = "(status='queued' OR (status='failed' AND NOT " + deliveryQueueTerminalSend + "))"
 			args = append(args, strings.TrimSuffix(queueTimestamp(now.Add(sendQueueTerminalAttemptHorizon)), "Z"))
 		}
+		if minAge > 0 {
+			eligible += " AND next_attempt_at<>''"
+			stamp = queueTimestamp(now.Add(-minAge))
+		}
 		cmp := "<="
 		if state == "backoff" {
 			cmp = ">"
@@ -134,6 +158,12 @@ func deliveryQueueStateWhere(name, state string, now time.Time) (string, []any) 
 	default:
 		return "1=1", nil
 	}
+}
+
+// 仅展示公开契约中的事件名。历史数据中未知的 event_type 不向管理列表透传。
+func validQueueWebhookEvent(event string) bool {
+	kind, name, ok := strings.Cut(event, ".")
+	return ok && ((kind == "send" && isSendAuditEvent(name)) || (kind == "delivery" && validDeliveryEventStatus(name)))
 }
 
 func (a *App) handleAdminDeliveryQueue(w http.ResponseWriter, r *http.Request) {
@@ -166,6 +196,14 @@ func (a *App) handleAdminDeliveryQueue(w http.ResponseWriter, r *http.Request) {
 		statusFilter = "all"
 	}
 	sourceFilter := strings.TrimSpace(params.Get("source"))
+	webhookEvent := strings.TrimSpace(params.Get("webhookEvent"))
+	if webhookEvent != "" {
+		if !validQueueWebhookEvent(webhookEvent) || (typeFilter != "all" && typeFilter != "webhook") || sourceFilter != "" {
+			badRequest(w, errors.New("invalid webhookEvent filter"))
+			return
+		}
+		typeFilter = "webhook"
+	}
 	retryFilter := strings.TrimSpace(params.Get("retryState"))
 	switch retryFilter {
 	case "", "all", "scheduled", "terminal":
@@ -179,6 +217,14 @@ func (a *App) handleAdminDeliveryQueue(w http.ResponseWriter, r *http.Request) {
 	default:
 		badRequest(w, errors.New("invalid deliveryState filter"))
 		return
+	}
+	minAge, err := deliveryReadyAge(params.Get("minReadySeconds"))
+	if err != nil {
+		badRequest(w, err)
+		return
+	}
+	if minAge >= 0 && (deliveryState == "" || deliveryState == "all") {
+		deliveryState = "ready"
 	}
 	rejectionFilter := strings.TrimSpace(params.Get("hasSmtpRejections"))
 	if rejectionFilter != "" && rejectionFilter != "true" && rejectionFilter != "false" {
@@ -271,6 +317,10 @@ func (a *App) handleAdminDeliveryQueue(w http.ResponseWriter, r *http.Request) {
 			source.where += " AND " + deliveryQueueSourceSQL + "=?"
 			whereArgs = append(whereArgs, sourceFilter)
 		}
+		if webhookEvent != "" {
+			source.where += " AND event_type=?"
+			whereArgs = append(whereArgs, webhookEvent)
+		}
 		if rejectionFilter == "true" {
 			if source.name != "send" {
 				source.where += " AND 0=1"
@@ -284,8 +334,8 @@ func (a *App) handleAdminDeliveryQueue(w http.ResponseWriter, r *http.Request) {
 			source.where += " AND NOT EXISTS (SELECT 1 " + queueSMTPRejections + ")"
 		}
 		if deliveryState != "" && deliveryState != "all" {
-			clause, args := deliveryQueueStateWhere(source.name, deliveryState, now)
-			source.where += " AND " + clause
+			clause, args := deliveryQueueStateWhere(source.name, deliveryState, now, minAge)
+			source.where += " AND " + a.sendQueueOutcomeSQL(clause)
 			whereArgs = append(whereArgs, args...)
 		}
 		if inFlightFilter != "" {
@@ -304,9 +354,9 @@ func (a *App) handleAdminDeliveryQueue(w http.ResponseWriter, r *http.Request) {
 				// 比较前去掉 UTC 尾缀，兼容整秒写入的旧记录。
 				source.where += " AND " + sendQueueStatusWhere("failed")
 				if retryFilter == "terminal" {
-					source.where += " AND " + deliveryQueueTerminalSend
+					source.where += " AND " + a.sendQueueOutcomeSQL(deliveryQueueTerminalSend)
 				} else {
-					source.where += " AND NOT " + deliveryQueueTerminalSend
+					source.where += " AND NOT " + a.sendQueueOutcomeSQL(deliveryQueueTerminalSend)
 				}
 				whereArgs = append(whereArgs, strings.TrimSuffix(queueTimestamp(now.Add(sendQueueTerminalAttemptHorizon)), "Z"))
 			} else {
@@ -400,9 +450,12 @@ func (a *App) handleAdminDeliveryQueue(w http.ResponseWriter, r *http.Request) {
 		var payloadAvailable int
 		var rawStatus string
 		var leaseUntil sql.NullString
-		if err := rows.Scan(&item.ID, &item.QueueType, &item.Source, &item.Status, &item.AttemptCount, &item.MaxAttempts, &item.NextAttemptAt, &item.LastError, &item.CreatedAt, &item.UpdatedAt, &item.DeliveredAt, &payloadAvailable, &rawStatus, &leaseUntil, &item.SMTPRejectionCount); err != nil {
+		if err := rows.Scan(&item.ID, &item.QueueType, &item.Source, &item.Status, &item.AttemptCount, &item.MaxAttempts, &item.NextAttemptAt, &item.LastError, &item.CreatedAt, &item.UpdatedAt, &item.DeliveredAt, &payloadAvailable, &rawStatus, &leaseUntil, &item.SMTPRejectionCount, &item.WebhookEvent); err != nil {
 			respondError(w, http.StatusInternalServerError, "failed to scan delivery queue")
 			return
+		}
+		if !validQueueWebhookEvent(item.WebhookEvent) {
+			item.WebhookEvent = ""
 		}
 		item.PayloadAvailable = payloadAvailable != 0
 		leaseFree := leaseUntil.String <= nowText
@@ -415,6 +468,9 @@ func (a *App) handleAdminDeliveryQueue(w http.ResponseWriter, r *http.Request) {
 			if item.Status == "failed" {
 				nextAttempt = parseTime(item.NextAttemptAt)
 				item.RetryState = sendQueueRetryState(sendQueueStatusFailed, item.AttemptCount, item.MaxAttempts, nextAttempt, now)
+				if sendQueueFailureOutcomeUnknown(item.LastError) {
+					item.RetryState = "terminal"
+				}
 				if item.RetryState == "terminal" {
 					nextAttempt = time.Time{}
 				}
@@ -578,6 +634,46 @@ func (a *App) adminDeliveryQueueConflict(w http.ResponseWriter, r *http.Request,
 	respondJSON(w, http.StatusConflict, map[string]string{"error": msg, "reason": reason})
 }
 
+// 在释放写锁之前取得本次操作的信封并写入审计。worker 可以立即领取重试，
+// 事务外再读会拿到下一次投递收窄后的收件人，甚至已被替换的任务。
+func (a *App) mutateAdminSendQueue(ctx context.Context, id string, retry bool, query string, args ...any) error {
+	tx, err := a.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	const columns = "user_id,mailbox_id,sent_message_id,source,mail_from,header_from,recipients_json"
+	var row *sql.Row
+	if a.config().DBDriver == databaseDriverMySQL {
+		res, err := tx.ExecContext(ctx, query, args...)
+		if err != nil {
+			return err
+		}
+		if n, err := res.RowsAffected(); err != nil {
+			return err
+		} else if n == 0 {
+			return sql.ErrNoRows
+		}
+		row = tx.QueryRowContext(ctx, "SELECT "+columns+" FROM send_queue WHERE id=?", id)
+	} else {
+		row = tx.QueryRowContext(ctx, query+" RETURNING "+columns, args...)
+	}
+	in := sendAuditInput{QueueID: id}
+	var recipients string
+	if err := row.Scan(&in.UserID, &in.MailboxID, &in.SentMessageID, &in.Source, &in.MailFrom, &in.HeaderFrom, &recipients); err != nil {
+		return err
+	}
+	in.Recipients = jsonDecodeSlice(recipients)
+	event, status := sendAuditCanceled, sendQueueStatusCanceled
+	if retry {
+		event, status = sendAuditRetry, sendQueueStatusQueued
+	}
+	if err := a.insertSendAuditTx(ctx, tx, event, status, in); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 func (a *App) adminDeliveryQueueMutation(w http.ResponseWriter, r *http.Request, retry bool) {
 	queueType := strings.TrimSpace(chi.URLParam(r, "queueType"))
 	id := strings.TrimSpace(chi.URLParam(r, "id"))
@@ -597,18 +693,13 @@ func (a *App) adminDeliveryQueueMutation(w http.ResponseWriter, r *http.Request,
 		if retry {
 			// 资格检查与重新入队必须原子执行，避免并发覆盖结果未知、已清理或正在投递的任务。
 			payload, space := a.sendRetryPayloadSQL()
-			instr := "INSTR"
-			if a.config().DBDriver == databaseDriverPostgres {
-				instr = "STRPOS"
-			}
-			res, err = a.db.ExecContext(r.Context(), `UPDATE send_queue SET status='queued',attempt_count=0,next_attempt_at=?,last_error='',updated_at=?,delivered_at=NULL,lease_owner='',lease_token='',lease_until=NULL
+			err = a.mutateAdminSendQueue(r.Context(), id, retry, `UPDATE send_queue SET status='queued',attempt_count=0,next_attempt_at=?,last_error='',updated_at=?,delivered_at=NULL,lease_owner='',lease_token='',lease_until=NULL
  WHERE id=? AND status='failed' AND delivered_at IS NULL AND `+lease+`
- AND `+instr+`(COALESCE(last_error,''),'delivery outcome unknown')=0
- AND `+instr+`(COALESCE(last_error,''),'send attempt interrupted after the last allowed attempt')=0
+ AND NOT `+a.sendQueueOutcomeSQL(sendQueueUnknownSQL)+`
  AND `+payload, now, now, id, now, space)
 		} else {
 			// 即使审计记录暂不可用，取消也不能清掉 SMTP 重放所依赖的结果未知或部分成功标记。
-			res, err = a.db.ExecContext(r.Context(), `UPDATE send_queue SET status='canceled',mime_base64='',
+			err = a.mutateAdminSendQueue(r.Context(), id, retry, `UPDATE send_queue SET status='canceled',mime_base64='',
  last_error=CASE WHEN last_error LIKE '%delivery outcome unknown%' OR last_error LIKE '%send attempt interrupted after the last allowed attempt%'
  OR last_error LIKE 'recipients deferred: %' THEN last_error ELSE '' END,updated_at=?,lease_owner='',lease_token='',lease_until=NULL WHERE id=? AND status IN ('queued','failed') AND delivered_at IS NULL AND `+lease, now, id, now)
 		}
@@ -619,13 +710,20 @@ func (a *App) adminDeliveryQueueMutation(w http.ResponseWriter, r *http.Request,
 		} else {
 			res, err = a.db.ExecContext(r.Context(), `DELETE FROM `+table+` WHERE id=? AND delivered_at IS NULL AND `+lease, id, now)
 		}
+		if err == nil {
+			var n int64
+			n, err = res.RowsAffected()
+			if err == nil && n == 0 {
+				err = sql.ErrNoRows
+			}
+		}
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		a.adminDeliveryQueueConflict(w, r, queueType, id, retry, at)
+		return
 	}
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to update delivery queue item")
-		return
-	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		a.adminDeliveryQueueConflict(w, r, queueType, id, retry, at)
 		return
 	}
 	a.log.Info("admin delivery queue mutation", "actor", currentUser(r).ID, "queue_type", queueType, "item_id", id, "action", map[bool]string{true: "retry", false: "cancel"}[retry])
@@ -658,11 +756,15 @@ const outboxTerminalSQL = "(" + outboxAttemptsExhaustedSQL + " AND (lease_until 
 func (a *App) deliveryQueueSelect(name string) string {
 	switch name {
 	case "webhook", "telegram":
+		event := "''"
+		if name == "webhook" {
+			event = "event_type"
+		}
 		return `SELECT id,'` + name + `' AS queue_type, '' AS source,
 			CASE WHEN delivered_at IS NOT NULL THEN 'delivered' WHEN ` + outboxTerminalSQL + ` THEN 'failed' ELSE 'pending' END AS queue_status,
 			attempt_count,10 AS max_attempts,next_attempt_at,last_error,created_at,updated_at,COALESCE(delivered_at,'') AS delivered_at,
 			0 AS payload_available,
-			'' AS raw_status,COALESCE(lease_until,'') AS lease_until,0 AS smtp_rejections
+			'' AS raw_status,COALESCE(lease_until,'') AS lease_until,0 AS smtp_rejections,` + event + ` AS webhook_event
 			FROM ` + deliveryQueueTable(name)
 	default:
 		// send 的视图状态会把 status='sending' 归成 pending；取消只允许
@@ -678,7 +780,7 @@ func (a *App) deliveryQueueSelect(name string) string {
 			attempt_count,max_attempts,next_attempt_at,last_error,created_at,updated_at,COALESCE(delivered_at,'') AS delivered_at,
 			CASE WHEN ` + length + `(mime_base64)>0 THEN 1 ELSE 0 END AS payload_available,
 			COALESCE(status,'') AS raw_status,lease_until,
-			(SELECT COUNT(*) ` + queueSMTPRejections + `) AS smtp_rejections
+			(SELECT COUNT(*) ` + queueSMTPRejections + `) AS smtp_rejections,'' AS webhook_event
 			FROM send_queue`
 	}
 }

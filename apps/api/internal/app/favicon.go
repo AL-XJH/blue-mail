@@ -88,6 +88,7 @@ func (a *App) handleUploadFavicon(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusInternalServerError, "failed to store favicon")
 		return
 	}
+	a.auditAdmin(r, "settings.favicon.upload", "")
 	respondJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
@@ -96,6 +97,7 @@ func (a *App) handleDeleteFavicon(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusInternalServerError, "failed to remove favicon")
 		return
 	}
+	a.auditAdmin(r, "settings.favicon.delete", "")
 	respondJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 

@@ -29,10 +29,13 @@
 #   BLUE_MAIL_IMAGE          直接指定镜像（默认 ghcr.io/al-xjh/blue-mail:$BLUE_MAIL_VERSION）
 set -euo pipefail
 umask 077
+# 相对路径只能相对于调用目录解析，不能让 cd 搜索并写入另一个同名目录。
+unset CDPATH
 
 REPO="AL-XJH/blue-mail"
-VERSION="${BLUE_MAIL_VERSION:-v1.2.6}"
+VERSION="${BLUE_MAIL_VERSION:-v1.3.0}"
 DIR="${BLUE_MAIL_DIR:-/opt/blue-mail}"
+if [[ $DIR != /* ]]; then DIR="./$DIR"; fi
 HTTP_PORT="${BLUE_MAIL_HTTP_PORT:-80}"
 HTTPS_PORT="${BLUE_MAIL_HTTPS_PORT:-443}"
 IMAGE="${BLUE_MAIL_IMAGE:-ghcr.io/al-xjh/blue-mail:${VERSION}}"
@@ -63,17 +66,27 @@ say() { printf '%s\n' "$*"; }
 die() { printf '错误：%s\n' "$*" >&2; exit 1; }
 step() { printf '\n==> %s\n' "$*"; }
 
+# CI 和容器可能有可读的 /dev/tty 节点，实际却没有控制终端。
+has_terminal() { ( : < /dev/tty ) 2>/dev/null; }
+
 # ---------- 1. 运行环境 ----------
 step "检查 Docker"
 
 if ! command -v docker >/dev/null 2>&1; then
-	if [ -r /dev/tty ]; then
+	if has_terminal; then
 		printf '未检测到 Docker，是否用官方脚本安装（Debian/Ubuntu/CentOS 适用）？[Y/n] '
-		read -r ans < /dev/tty || ans="y"
-		case "${ans:-y}" in
-			n|N|no|NO) die "请先安装 Docker Engine 与 Docker Compose v2" ;;
+		read -r ans < /dev/tty || die "无法读取确认，请先安装 Docker Engine 与 Docker Compose v2"
+		case "${ans,,}" in
+			""|y|yes) ;;
+			*) die "请先安装 Docker Engine 与 Docker Compose v2" ;;
 		esac
-		curl -fsSL https://get.docker.com | sh
+		# 下载成功后才执行，避免网络中断时运行不完整的脚本。
+		docker_installer="$(mktemp)"
+		trap 'rm -f -- "$docker_installer"' EXIT
+		curl -q -fsSL https://get.docker.com -o "$docker_installer"
+		sh "$docker_installer"
+		rm -f -- "$docker_installer"
+		trap - EXIT
 	else
 		die "未检测到 Docker，请先安装 Docker Engine 与 Compose v2"
 	fi
@@ -97,7 +110,7 @@ $SUDO docker compose version >/dev/null 2>&1 || die "未检测到 Docker Compose
 SELF="${BASH_SOURCE[0]:-}"
 SRC=""
 if [ -n "$SELF" ] && [ -f "$SELF" ]; then
-	SCRIPT_DIR="$(cd "$(dirname "$SELF")" && pwd)"
+	SCRIPT_DIR="$(cd -P -- "$(dirname -- "$SELF")" && pwd)"
 	if [ -f "${SCRIPT_DIR}/deploy/docker-compose.yml" ] && [ -f "${SCRIPT_DIR}/deploy/.env.example" ]; then
 		SRC="${SCRIPT_DIR}/deploy"
 	fi
@@ -114,11 +127,11 @@ fetch() { # url dest
 if [ "$ACTION" = "upgrade" ]; then
 	step "准备升级目录 ${DIR}"
 	[ -f "${DIR}/.env" ] || die "未找到 ${DIR}/.env，无法升级；请先执行全新安装（或设置 BLUE_MAIL_DIR）"
-	cd "$DIR"
+	cd -P -- "$DIR"
 else
 	step "准备安装目录 ${DIR}"
 	mkdir -p "$DIR"
-	cd "$DIR"
+	cd -P -- "$DIR"
 fi
 
 DIR="$PWD"
@@ -168,10 +181,27 @@ validate_port "$HTTP_PORT" BLUE_MAIL_HTTP_PORT
 validate_port "$HTTPS_PORT" BLUE_MAIL_HTTPS_PORT
 [ "$HTTP_PORT" != "$HTTPS_PORT" ] || die "HTTP 与 HTTPS 不能使用相同的宿主端口"
 
+# Compose 自动发现时优先选择 compose.yaml / compose.yml，可能让 config、pull、up
+# 操作另一个项目。也不能用新生成的端口文件挤掉自定义挂载或让端口配置被忽略。
+for config in compose.yaml compose.yml; do
+	[ ! -f "$config" ] || die "安装目录内的 $config 会优先于 docker-compose.yml，请核对项目或改用独立的 BLUE_MAIL_DIR"
+done
+OVERRIDE=docker-compose.override.yml
+existing_override=""
+for config in "$OVERRIDE" docker-compose.override.yaml compose.override.yml compose.override.yaml; do
+	[ -f "$config" ] || continue
+	[ -z "$existing_override" ] || die "检测到多个覆盖文件 $existing_override 和 $config，请先合并配置"
+	existing_override="$config"
+done
+if [ -n "$existing_override" ] && [ "$existing_override" != "$OVERRIDE" ] &&
+	{ [ "$HTTP_PORT" != 80 ] || [ "$HTTPS_PORT" != 443 ]; }; then
+	die "检测到自定义 $existing_override，不能再生成 $OVERRIDE，请手动合并端口设置"
+fi
+
 # 直接重跑默认安装命令也会替换已有配置，和显式升级一样先留一份持久备份。
-if [ -f .env ] || [ -f docker-compose.yml ] || [ -f docker-compose.override.yml ]; then
+if [ -f .env ] || [ -f docker-compose.yml ] || [ -n "$existing_override" ]; then
 	BACKUP_DIR="$(mktemp -d "${HOME:-/root}/blue-mail-backup-$(date +%Y%m%d-%H%M%S).XXXXXX")"
-	for config in .env docker-compose.yml docker-compose.override.yml; do
+	for config in .env docker-compose.yml "$existing_override"; do
 		[ -f "$config" ] || continue
 		cp -aL "$config" "$BACKUP_DIR/" || die "备份 $config 失败，停止安装或升级"
 	done
@@ -201,7 +231,7 @@ fi
 ask() { # VARNAME "提示" "默认值"
 	local __name="$1" __prompt="$2" __def="${3:-}" __ans=""
 	if [ -n "${!__name:-}" ]; then return 0; fi
-	if [ -r /dev/tty ]; then
+	if has_terminal; then
 		if [ -n "$__def" ]; then
 			printf '%s [%s]: ' "$__prompt" "$__def"
 		else
@@ -375,7 +405,6 @@ chmod 600 "$ENV_FILE"
 # compose 里默认发布 80/443。宿主端口不是 80/443 时（例如 80 已被 nginx 占用）
 # 写一份 override 用 !override 覆盖整个 ports 列表，避免 compose 的「追加」语义把
 # 两个映射都留下来。
-OVERRIDE=docker-compose.override.yml
 configs=(.env .env.example docker-compose.yml)
 retire_override=false
 render_override() {

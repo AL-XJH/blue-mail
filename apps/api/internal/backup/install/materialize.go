@@ -669,7 +669,7 @@ func remapDatabase(ctx context.Context, database string, report collectionReport
 		return plan, err
 	}
 	if optionalTables["local_delivery_jobs"] {
-		plan.LocalDelivery, err = pauseWork(ctx, tx, "local_delivery_jobs", []string{"queued", "sending"}, []string{"delivered", "failed", "restore_paused"}, "restore_paused", limits.MaxEntries)
+		plan.LocalDelivery, err = pauseWork(ctx, tx, "local_delivery_jobs", []string{"queued", "sending"}, []string{"delivered", "failed", "canceled", "restore_paused"}, "restore_paused", limits.MaxEntries)
 		if err != nil {
 			return plan, err
 		}

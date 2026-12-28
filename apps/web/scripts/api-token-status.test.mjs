@@ -39,11 +39,27 @@ test("disabled tokens retain their badge on expiry but can no longer be enabled"
   })
 })
 
-test("legacy tokens without expiry never schedule a timer", () => {
-  assert.deepEqual(apiTokenStatus({ disabled: false }, Date.now()), {
-    state: "active",
-    expired: false,
-    expiringSoon: false,
-    nextChangeAt: Infinity,
-  })
+test("missing or invalid expiration is never active or eligible for re-enabling", () => {
+  for (const expiresAt of [undefined, "", "invalid"]) {
+    for (const disabled of [true, false]) {
+      assert.deepEqual(apiTokenStatus({ disabled, expiresAt }, Date.now()), {
+        state: disabled ? "disabled" : "expired",
+        expired: true,
+        expiringSoon: false,
+        nextChangeAt: Infinity,
+      })
+    }
+  }
+})
+
+test("revocation takes precedence over disabled and expiry states", () => {
+  for (const expiresAt of [undefined, "2026-01-02T00:00:00Z"]) {
+    const result = apiTokenStatus(
+      { disabled: true, revoked: true, expiresAt },
+      Date.parse("2026-01-01")
+    )
+    assert.equal(result.state, "revoked")
+    assert.equal(result.nextChangeAt, Infinity)
+    assert.equal(result.expiringSoon, false)
+  }
 })

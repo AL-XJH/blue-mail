@@ -40,7 +40,7 @@ const (
 	// 手机 Telegram 气泡里的 16 个汉字或 32 个英文字符；先折行再数行，
 	// 才能真的限制用户看到的行数，而不是只数正文里的换行符。
 	telegramBodyLineMaxColumns = 32
-	// 点「展开」时最多渲染这么多正文字符；再多 Telegram 也发不出去。
+	// 正文按可见字符分页，给标题、发件人、时间和页码留出空间。
 	telegramPreviewBodyMaxRunes = 3000
 	// 只留一个省略号：后面没有可点的地方，写「完整内容请点打开邮件」是废话。
 	telegramTruncatedHint = "…"
@@ -108,12 +108,17 @@ type telegramAPIResponse struct {
 	} `json:"parameters"`
 }
 
-func (r telegramAPIResponse) resultMessageID() int64 {
+func (r telegramAPIResponse) resultTarget(chatID string) (string, int64) {
 	var value struct {
-		MessageID int64 `json:"message_id"`
+		MessageID int64        `json:"message_id"`
+		Chat      telegramChat `json:"chat"`
 	}
 	_ = json.Unmarshal(r.Result, &value)
-	return value.MessageID
+	// sendMessage 接受 @用户名，后续回调和回复使用的是数字 chat.id。
+	if value.Chat.ID != 0 {
+		chatID = strconv.FormatInt(value.Chat.ID, 10)
+	}
+	return chatID, value.MessageID
 }
 
 func (r telegramAPIResponse) resultUsername() string {
@@ -524,7 +529,7 @@ func (a *App) enqueueTelegramNotification(ctx context.Context, userID, mailboxID
 	if err != nil {
 		return false, err
 	}
-	if user.Disabled || !userHasPermission(user, PermissionMailRules) || !userHasPermission(user, PermissionMailAccess) || !userHasPermission(user, PermissionMailRead) {
+	if !canReceiveTelegramMail(user) {
 		return false, nil
 	}
 	if strings.TrimSpace(a.config().NotificationSecretKey) == "" {
@@ -740,24 +745,21 @@ func telegramLooksLikeHTML(text string) bool {
 	return strings.HasPrefix(text, "<b>") && strings.Contains(text, "</b>")
 }
 
-// telegramBodyHTML 把纯文本正文转成引用块里的 HTML。compact 模式按显示
-// 列宽折行后只保留前 12 行，第 13 行固定是省略号；full 模式用于「展开」，
-// 只按总字数截断，不再折行。
+// 展开时传入已经分页的正文。紧凑卡片一般最多 12 行，单个长 URL
+// 可能独占整张卡片，仍需在 HTML 转义之前限制可见字数。
 func telegramBodyHTML(body string, full bool) string {
-	if full {
-		body = normalizePlainBody(body)
-		chunk, rest := takeTelegramChunk([]rune(body), telegramPreviewBodyMaxRunes)
-		lines := strings.Split(chunk, "\n")
-		if len(rest) > 0 {
+	if !full {
+		lines, truncated := telegramWrapBody(body, telegramBodyLineMaxColumns, telegramBodyMaxLines)
+		if truncated {
 			lines = append(lines, telegramTruncatedHint)
 		}
-		return telegramChunkHTML(strings.Join(lines, "\n"))
+		body = strings.Join(lines, "\n")
 	}
-	lines, truncated := telegramWrapBody(body, telegramBodyLineMaxColumns, telegramBodyMaxLines)
-	if truncated {
-		lines = append(lines, telegramTruncatedHint)
+	chunk, rest := takeTelegramChunk(body)
+	if rest != "" {
+		chunk += "\n" + telegramTruncatedHint
 	}
-	return telegramChunkHTML(strings.Join(lines, "\n"))
+	return telegramChunkHTML(chunk)
 }
 
 // 折行时按需处理空白，避免为了 12 行预览把整封信再次 normalizePlainBody。
@@ -887,33 +889,23 @@ func telegramRuneColumns(r rune) int {
 	return 1
 }
 
-// takeTelegramChunk 按 rune 数切一段，返回本段和剩余部分。
-func takeTelegramChunk(value []rune, max int) (string, []rune) {
-	if max <= 0 {
-		max = 1
-	}
-	if len(value) <= max {
-		return strings.TrimSpace(string(value)), nil
-	}
-	cut := max
-	// 200 字截断时尽量停在空白处，别把 "84.00 n" 这种半个单词留下。
-	if cut > 0 && cut < len(value) && !unicode.IsSpace(value[cut]) {
-		for i := cut - 1; i > cut*4/5 && i > 0; i-- {
-			if unicode.IsSpace(value[i]) {
-				cut = i
-				break
-			}
+// 在 UTF-8 边界分页，末尾五分之一内优先按空白分隔。使用原字符串的切片，
+// 翻页时无需为整封信分配 []rune 或保存其他页。
+func takeTelegramChunk(value string) (string, string) {
+	count, boundary := 0, 0
+	for i, r := range value {
+		if count >= telegramPreviewBodyMaxRunes*4/5 && unicode.IsSpace(r) {
+			boundary = i
 		}
+		if count == telegramPreviewBodyMaxRunes {
+			if boundary == 0 {
+				boundary = i
+			}
+			return strings.TrimSpace(value[:boundary]), strings.TrimLeftFunc(value[boundary:], unicode.IsSpace)
+		}
+		count++
 	}
-	if cut <= 0 {
-		cut = max
-	}
-	chunk := strings.TrimSpace(string(value[:cut]))
-	rest := value[cut:]
-	for len(rest) > 0 && unicode.IsSpace(rest[0]) {
-		rest = rest[1:]
-	}
-	return chunk, rest
+	return strings.TrimSpace(value), ""
 }
 
 // telegramMessageURLFor 深链。外部邮箱导入的邮件在网页端只能从「外部账号」视图打开，
@@ -1174,12 +1166,16 @@ func (a *App) lookupTelegramBot(ctx context.Context, token string) (string, erro
 }
 
 // 翻译之前和每次外发之前都核对当前权限。撤权后仅清理自己持有的未完成任务。
+func canReceiveTelegramMail(user *User) bool {
+	return user != nil && !user.Disabled && userHasPermission(user, PermissionMailRules) && userHasPermission(user, PermissionMailAccess) && userHasPermission(user, PermissionMailRead)
+}
+
 func (a *App) checkTelegramDeliveryUser(ctx context.Context, id, userID, token string) error {
 	user, err := a.userByID(ctx, userID)
 	if err != nil && !errors.Is(err, errNotFound) {
 		return err
 	}
-	if err == nil && !user.Disabled && userHasPermission(user, PermissionMailRules) && userHasPermission(user, PermissionMailAccess) && userHasPermission(user, PermissionMailRead) {
+	if err == nil && canReceiveTelegramMail(user) {
 		return nil
 	}
 	if _, err := a.db.ExecContext(ctx, `DELETE FROM telegram_notification_outbox WHERE id=? AND user_id=? AND delivered_at IS NULL AND lease_token=? AND lease_until>?`, id, userID, token, queueTimestamp(a.now())); err != nil {
@@ -1298,7 +1294,8 @@ func (a *App) deliverTelegramMessage(ctx context.Context, settings telegramSetti
 		}
 		// 回复目标与进度一同提交，旧 token 不能覆盖新 worker 的 message_id。
 		if outboxID != "" {
-			if err := a.saveTelegramPart(ctx, outboxID, leaseToken, i, len(parts), settings.ChatID, response.resultMessageID()); err != nil {
+			chatID, messageID := response.resultTarget(settings.ChatID)
+			if err := a.saveTelegramPart(ctx, outboxID, leaseToken, i, len(parts), chatID, messageID); err != nil {
 				return err
 			}
 		}

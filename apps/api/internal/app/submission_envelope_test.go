@@ -808,3 +808,60 @@ func TestSubmissionArchivesVisibleAndBlindRecipients(t *testing.T) {
 		})
 	}
 }
+
+func TestSubmissionRejectsConflictingMessageIDsBeforeReplay(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	a.updateConfig(func(c *Config) { c.SMTPHost = "smtp.example.test" })
+	s := submissionEnvelopeSession(t, a)
+	const recipient = "user@example.test"
+	const oldID = "<original@example.test>"
+	const newID = "<replacement@example.test>"
+	submit := func(id string, extra ...string) error {
+		t.Helper()
+		if err := s.Mail(s.mailbox.Address, nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Rcpt(recipient, nil); err != nil {
+			t.Fatal(err)
+		}
+		return s.Data(strings.NewReader(submissionRaw(s.mailbox.Address, recipient, id, extra...)))
+	}
+	if err := submit(oldID); err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range []string{"mEsSaGe-Id: " + oldID, "Message-ID: ", "Message-ID: <another@example.test>"} {
+		err := submit(newID, field)
+		var reply *smtpserver.SMTPError
+		if !errors.As(err, &reply) || reply.Code != 554 || reply.EnhancedCode != (smtpserver.EnhancedCode{5, 6, 0}) || !strings.Contains(reply.Message, "Message-ID") {
+			t.Errorf("conflicting %q got %v", field, err)
+		}
+	}
+	var rows, copies int
+	if err := a.db.QueryRow("SELECT (SELECT COUNT(*) FROM send_queue WHERE mailbox_id=?),(SELECT COUNT(*) FROM messages WHERE mailbox_id=? AND message_id=?)", s.mailbox.ID, s.mailbox.ID, newID).Scan(&rows, &copies); err != nil || rows != 1 || copies != 0 {
+		t.Fatalf("queued=%d new copies=%d err=%v", rows, copies, err)
+	}
+	// Some clients repeat the same field. Collapse identical values and keep the
+	// usual generated identifier when no value was supplied.
+	if err := submit(newID, "Message-Id:  "+newID+"  "); err != nil {
+		t.Fatal(err)
+	}
+	if err := submit(""); err != nil {
+		t.Fatal(err)
+	}
+	var encoded string
+	if err := a.db.QueryRow("SELECT mime_base64 FROM send_queue WHERE message_id=?", newID).Scan(&encoded); err != nil {
+		t.Fatal(err)
+	}
+	wire, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	headers, _, err := readMessageHeader(wire)
+	if err != nil || strings.Join(headers.Values("Message-Id"), ",") != newID {
+		t.Fatalf("headers=%v err=%v", headers, err)
+	}
+	if err := a.db.QueryRow("SELECT COUNT(*) FROM send_queue WHERE mailbox_id=? AND message_id<>''", s.mailbox.ID).Scan(&rows); err != nil || rows != 3 {
+		t.Fatalf("queued=%d err=%v", rows, err)
+	}
+}
