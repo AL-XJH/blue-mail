@@ -21,6 +21,9 @@ const (
 var (
 	webhookReadyWhere  = fmt.Sprintf("delivered_at IS NULL AND attempt_count<%d", statusWebhookMaxAttempts)
 	telegramReadyWhere = fmt.Sprintf("delivered_at IS NULL AND attempt_count<%d", telegramNotificationMaxAttempts)
+	// The cleanup queries use the same predicates as their SQLite partial indexes.
+	webhookRetentionWhere  = fmt.Sprintf("(delivered_at IS NOT NULL OR attempt_count>=%d)", statusWebhookMaxAttempts)
+	telegramRetentionWhere = fmt.Sprintf("(delivered_at IS NOT NULL OR attempt_count>=%d)", telegramNotificationMaxAttempts)
 )
 
 func (a *App) migrateQueueLeases(ctx context.Context) error {
@@ -47,6 +50,9 @@ func (a *App) migrateQueueLeases(ctx context.Context) error {
 	if err := a.migrateSubmissionReplayGuard(ctx); err != nil {
 		return fmt.Errorf("migrate submission replay state: %w", err)
 	}
+	if err := a.migrateSendQueueTerminalSchedule(ctx); err != nil {
+		return fmt.Errorf("migrate terminal send queue schedules: %w", err)
+	}
 	// Stale recovery must check both expired leases and legacy rows without a lease.
 	// Separate indexes let the UNION below seek each case instead of scanning every
 	// sending row on every worker poll.
@@ -56,11 +62,21 @@ func (a *App) migrateQueueLeases(ctx context.Context) error {
 		"CREATE INDEX IF NOT EXISTS idx_send_queue_source_updated ON send_queue(" + deliveryQueueSourceSQL + ",updated_at DESC,id DESC)",
 		// 管理端待处理列表必须涵盖旧状态，使用与筛选相同的条件排除历史行。
 		`CREATE INDEX IF NOT EXISTS idx_send_queue_pending_updated ON send_queue(updated_at DESC,id DESC) WHERE ` + sendQueueStatusWhere("pending"),
-		`CREATE INDEX IF NOT EXISTS idx_send_queue_retry_due ON send_queue(status,next_attempt_at,created_at) WHERE ` + sendQueueRetryWhere,
+		`CREATE INDEX IF NOT EXISTS idx_send_queue_auto_retry_due ON send_queue(status,next_attempt_at,created_at) WHERE ` + sendQueueRetryWhere,
+		// Build the new index first so upgrades preserve indexed polling.
+		"DROP INDEX IF EXISTS idx_send_queue_retryable_due",
+		"DROP INDEX IF EXISTS idx_send_queue_retry_due",
 		`CREATE INDEX IF NOT EXISTS idx_webhook_event_updated ON status_webhook_outbox(event_type,updated_at DESC,id DESC)`,
 		// 耗尽重试的通知保留 30 天，不能让它们排在待投递记录之前反复被扫描。
 		`CREATE INDEX IF NOT EXISTS idx_webhook_ready ON status_webhook_outbox(delivered_at,next_attempt_at,created_at) WHERE ` + webhookReadyWhere,
+		// 回复定位先按聊天和 Telegram 消息号精确查找，旧推送再按创建时间限定七天。
+		`CREATE INDEX IF NOT EXISTS idx_telegram_reply ON telegram_notification_outbox(user_id,chat_id,telegram_message_id,created_at DESC)`,
+		// Cooldown checks seek a single message even when the user has recent notifications for many others.
+		`CREATE INDEX IF NOT EXISTS idx_telegram_cooldown ON telegram_notification_outbox(user_id,message_id,created_at DESC)`,
 		`CREATE INDEX IF NOT EXISTS idx_telegram_ready ON telegram_notification_outbox(delivered_at,next_attempt_at,created_at) WHERE ` + telegramReadyWhere,
+		// Keep still-retryable notifications out of the outbox retention scans.
+		`CREATE INDEX IF NOT EXISTS idx_webhook_retention ON status_webhook_outbox(updated_at) WHERE ` + webhookRetentionWhere,
+		`CREATE INDEX IF NOT EXISTS idx_telegram_retention ON telegram_notification_outbox(updated_at) WHERE ` + telegramRetentionWhere,
 		`CREATE INDEX IF NOT EXISTS idx_webhook_pending ON status_webhook_outbox(delivered_at,updated_at DESC,id DESC,attempt_count,lease_until) WHERE ` + outboxPendingCandidates,
 		`CREATE INDEX IF NOT EXISTS idx_telegram_pending ON telegram_notification_outbox(delivered_at,updated_at DESC,id DESC,attempt_count,lease_until) WHERE ` + outboxPendingCandidates,
 		// 等待重试的列表跳过尚未尝试的积压通知，按更新顺序直接读租约。
@@ -105,6 +121,40 @@ func (a *App) migrateQueueLeases(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// Older workers parked terminal rows exactly 365 days after updated_at.
+// Match that pattern relative to the original write, even after the date passed.
+func (a *App) migrateSendQueueTerminalSchedule(ctx context.Context) error {
+	const marker = "sendQueueTerminalScheduleV1"
+	var exists int
+	if err := a.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM system_settings WHERE key=?)`, marker).Scan(&exists); err != nil || exists != 0 {
+		return err
+	}
+	tx, err := a.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	res, err := tx.ExecContext(ctx, `INSERT INTO system_settings(key,value,updated_at) VALUES(?,'1',?) ON CONFLICT(key) DO NOTHING`, marker, queueTimestamp(a.now()))
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil || n == 0 {
+		return err
+	}
+	// Both timestamps were written together with the same UTC time of day.
+	// Compare fractional digits separately so padding and whole seconds agree.
+	if _, err := tx.ExecContext(ctx, `UPDATE send_queue SET next_attempt_at=?
+ WHERE status='failed' AND delivered_at IS NULL AND attempt_count<max_attempts
+ AND next_attempt_at<>?
+ AND SUBSTR(next_attempt_at,-1)='Z' AND SUBSTR(updated_at,-1)='Z'
+ AND SUBSTR(next_attempt_at,1,10)=DATE(SUBSTR(updated_at,1,10),'+365 days')
+ AND SUBSTR(next_attempt_at,11,9)=SUBSTR(updated_at,11,9)
+ AND RTRIM(SUBSTR(next_attempt_at,20),'Z0.')=RTRIM(SUBSTR(updated_at,20),'Z0.')`, sendQueueNoAutoRetryAt, sendQueueNoAutoRetryAt); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func sqliteTableColumns(ctx context.Context, db *sql.DB, table string) (map[string]bool, error) {

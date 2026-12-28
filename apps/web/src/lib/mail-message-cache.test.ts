@@ -2,6 +2,8 @@ import assert from "node:assert/strict"
 import { test } from "node:test"
 import { InfiniteQueryObserver, QueryClient, QueryObserver } from "@tanstack/react-query"
 import { MailMutationRevisions } from "./mail-mutation-revisions"
+import { mailPageSharing, probeMailPages } from "./mail-pagination"
+import type { MailMessage, ScheduledSend, SendQueueItem } from "./api-types"
 import {
   activeComposeDetail,
   usableComposeBody,
@@ -20,6 +22,9 @@ import {
   confirmMailStar,
   cachedMailMessage,
   checkedMailPage,
+  checkedMailPages,
+  checkedScheduledSends,
+  checkedSendQueue,
   removeCachedExternalAccount,
   removeCachedMailLabel,
   addCachedMailLabel,
@@ -34,6 +39,73 @@ import {
   hasMailSyncSnapshot,
   refreshSavedDraft,
 } from "./mail-message-cache"
+
+const rowFields = {
+  folder: "Inbox",
+  from: "test@example.org",
+  subject: "",
+  snippet: "",
+  receivedAt: "2026-01-01T00:00:00Z",
+  isRead: false,
+  isStarred: false,
+}
+
+test("list reads and restored pages verify route IDs, cursor progress and account ownership", async () => {
+  const row = {
+    id: "uid",
+    mailboxId: "mail",
+    externalAccountId: "account",
+    ...rowFields,
+    folder: "INBOX",
+  } as MailMessage
+  const page = { items: [row], nextCursor: "next" }
+  const signal = new AbortController().signal
+  const source = checkedMailPages(async () => page, "mail", "account")
+  assert.equal(await source.loadPage("", signal), page)
+  const cached = { pages: [page], pageParams: [""] }
+  assert.equal(source.select(cached), cached)
+  await assert.rejects(source.loadPage("next", signal))
+  for (const invalid of [
+    { items: [row, row] },
+    { items: [null] },
+    { items: null },
+    { items: [], totalCount: -1 },
+    { items: [], nextCursor: 42 },
+    ...[
+      { id: "invalid/id" },
+      { mailboxId: "other" },
+      { externalAccountId: "other" },
+      { from: null },
+      { isRead: "false" },
+      { cc: [null] },
+      { to: "broken" },
+      { mailboxAddress: {} },
+      { bodyHtml: [] },
+      { threadCount: -1 },
+      { sendQueueId: "bad/id" },
+      { labels: [null] },
+    ].map((change) => ({ items: [{ ...row, ...change }] })),
+  ]) {
+    const bad = invalid as typeof page
+    await assert.rejects(checkedMailPages(async () => bad, "mail", "account").loadPage("", signal))
+    assert.throws(() => source.select({ pages: [bad], pageParams: [""] }))
+  }
+  const aggregate = checkedMailPages(async () => page)
+  assert.throws(() => aggregate.select(cached))
+  const local = { ...row, externalAccountId: undefined }
+  const combined = {
+    pages: [{ items: [local, { ...local, id: "second", mailboxId: "other" }] }],
+    pageParams: [""],
+  }
+  assert.equal(aggregate.select(combined), combined)
+  const scoped = (ids: string[]) => checkedMailPages(async () => combined.pages[0], new Set(ids))
+  assert.equal(scoped(["mail", "other"]).select(combined), combined)
+  for (const ids of [["mail"], ["other"], []]) {
+    const narrowed = scoped(ids)
+    assert.throws(() => narrowed.select(combined))
+    await assert.rejects(narrowed.loadPage("", signal))
+  }
+})
 
 test("single-message writes leave unrelated caches and pages untouched", () => {
   const client = new QueryClient()
@@ -533,7 +605,7 @@ test("replies join the current reader and reuse only fresh matching detail", asy
   const client = new QueryClient()
   const key = ["message", "id", "external", "account"]
   const row = { id: "id", mailboxId: "box", externalAccountId: "account" }
-  const full = { ...row, bodyText: "The complete original" }
+  const full = { ...rowFields, ...row, bodyText: "The complete original" }
   let calls = 0
   const observer = new QueryObserver(client, {
     queryKey: key,
@@ -552,7 +624,7 @@ test("replies join the current reader and reuse only fresh matching detail", asy
   }
   client.setQueryData(key, { ...row, snippet: "only the first 160 characters…" })
   assert.equal(await activeComposeDetail(client, key, row), undefined)
-  const empty = { ...row, snippet: "", hasAttachments: true }
+  const empty = { ...rowFields, ...row, snippet: "", hasAttachments: true }
   client.setQueryData(key, empty)
   assert.deepEqual(await activeComposeDetail(client, key, row), empty)
   await client.invalidateQueries({ queryKey: key, refetchType: "none" })
@@ -1101,7 +1173,7 @@ for (const newReply of [true, false]) {
 }
 
 test("a reused thread must cover both readers and contain only unique local members of that mailbox", () => {
-  const first = { id: "a", mailboxId: "box", threadId: "thread" }
+  const first = { ...rowFields, id: "a", mailboxId: "box", threadId: "thread" } as MailMessage
   const second = { ...first, id: "b" }
   const valid = { sourceId: first.id, items: [first, second] }
   assert.equal(mailThreadForReader(second, valid).items, valid.items)
@@ -1111,10 +1183,12 @@ test("a reused thread must cover both readers and contain only unique local memb
     [second],
     [first, second, first],
     [first, { ...second, mailboxId: "other" }],
+    [first, { ...second, from: null as unknown as string }],
     [first, { ...second, externalAccountId: "remote" }],
     [first, { ...second, threadId: "other" }],
     [first, second, { ...first, id: " " }],
-    [first, second, { ...first, id: "../other" }],
+    [first, second, { ...first, id: "malformed/id" }],
+
     null,
   ]) {
     const result = { sourceId: first.id, items: items! }
@@ -1403,7 +1477,7 @@ test("disabled readers ignore late query successes even when the observer retain
 
 test("read changes follow local threads across readers and roll back independently", async () => {
   const client = new QueryClient()
-  const first = { id: "a", mailboxId: "box", threadId: "t", isRead: false }
+  const first = { ...rowFields, id: "a", mailboxId: "box", threadId: "t", isRead: false }
   const second = { ...first, id: "b" }
   const key = mailThreadKey(first, true)
   const thread = { sourceId: "a", items: [first, second] }
@@ -1413,7 +1487,11 @@ test("read changes follow local threads across readers and roll back independent
   client.setQueryData(sharedKey, shared)
   const read = () => client.getQueryData<typeof thread>(key)!
   const undo = applyOptimisticMailFlag(client, "a", "isRead", true, new WeakMap())
-  assert.equal(mailThreadForReader(second, read()).items[0].isRead, true)
+  assert.equal(
+    mailThreadForReader(second as MailMessage, read() as { sourceId: string; items: MailMessage[] })
+      .items[0].isRead,
+    true
+  )
   assert.equal(read().items[1], second)
   assert.equal(client.getQueryState(key)?.dataUpdatedAt, 42)
   undo()
@@ -1428,7 +1506,7 @@ test("read changes follow local threads across readers and roll back independent
 
 test("late conversation membership survives mark-read with the confirmed flag and fresh summary", async () => {
   const client = new QueryClient()
-  const first = { id: "a", mailboxId: "box", threadId: "t", isRead: false }
+  const first = { ...rowFields, id: "a", mailboxId: "box", threadId: "t", isRead: false }
   const second = { ...first, id: "b" }
   const queryKey = mailThreadKey(first, true)
   const thread = { sourceId: "a", items: [first, second] }
@@ -1465,6 +1543,7 @@ test("late conversation membership survives mark-read with the confirmed flag an
 
 test("ordinary, aggregate and direct IMAP pages validate identities before enabling row actions", () => {
   const row = {
+    ...rowFields,
     id: "mail_1",
     mailboxId: "box",
     folder: "Inbox",
@@ -1472,7 +1551,7 @@ test("ordinary, aggregate and direct IMAP pages validate identities before enabl
     subject: "",
     isRead: false,
     isStarred: true,
-  }
+  } as MailMessage
   const page = { items: [row], nextCursor: "next" }
   assert.equal(checkedMailPage(page, "", "box"), page)
   const aggregate = { items: [row, { ...row, id: "mail_2", mailboxId: "other" }] }
@@ -1494,6 +1573,687 @@ test("ordinary, aggregate and direct IMAP pages validate identities before enabl
     { ...row, id: "b", isRead: null },
   ]) {
     assert.throws(() => checkedMailPage({ items: [row, bad as typeof row] }, ""))
+  }
+})
+
+test("thread unread state follows optimistic reads, rollback and late successful loads", async () => {
+  const client = new QueryClient()
+  const first = { ...rowFields, id: "a", mailboxId: "box", threadId: "t" } as MailMessage
+  const second = { ...first, id: "b" }
+  const initial = { sourceId: "a", items: [first, second] }
+  const key = mailThreadKey(first, true)
+  client.setQueryData(key, initial, { updatedAt: 123 })
+  const current = () => client.getQueryData<typeof initial>(key)!
+  const rollback = applyOptimisticMailFlag(client, "a", "isRead", true, new WeakMap())
+  assert.equal(current().items[0].isRead, true)
+  assert.equal(current().items[1], second)
+  assert.equal(current().sourceId, "a")
+  assert.equal(client.getQueryState(key)?.dataUpdatedAt, 123)
+  rollback()
+  assert.deepEqual(current(), initial)
+  await confirmMailRead(client, "a", true, () => true, "remote")
+  assert.deepEqual(current(), initial)
+  let resolve!: (result: typeof initial) => void
+  const load = client.fetchQuery({
+    queryKey: key,
+    queryFn: () =>
+      new Promise<typeof initial>((done) => {
+        resolve = done
+      }),
+  })
+  const write = confirmMailRead(client, "b", true, () => true)
+  resolve(initial)
+  await Promise.all([write, load])
+  assert.deepEqual(mailThreadForReader(second, current()).items, [
+    first,
+    { ...second, isRead: true },
+  ])
+  await assert.rejects(
+    client.fetchQuery({
+      queryKey: key,
+      queryFn: async () => {
+        throw new Error("access revoked")
+      },
+    })
+  )
+  await confirmMailRead(client, "a", true, () => true)
+  assert.equal(client.getQueryState(key)?.status, "error")
+  assert.equal(current().items[0].isRead, false)
+  client.clear()
+})
+
+for (const [field, match, inverse, confirm] of [
+  ["read", "read", "unread", confirmMailRead],
+  ["star", "starred", "unstarred", confirmMailStar],
+] as const) {
+  test(field + " rechecks structured searches even when the changed row was absent", async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity } } })
+    const list = (q: string) => ["messages", "box", "folder", "Inbox", "", q, 30, "all"]
+    const imported = ["external-messages", "account", "INBOX", "is:" + inverse, 30, "all", "local"]
+    const direct = [...imported.slice(0, -1), "remote"]
+    const active = list('from:team　-IS:" ' + inverse.toUpperCase() + ' "')
+    const inactive = [
+      "messages",
+      "__all_mailboxes__",
+      "label",
+      "",
+      "all:team",
+      "is:" + match,
+      30,
+      "all",
+    ]
+    const unchanged = [
+      direct,
+      list('"is:' + match + '"'),
+      list('subject:"x is:' + match + ' y"'),
+      list("is:" + match + "ing"),
+      list(field === "read" ? "is:starred" : "is:unread"),
+    ]
+    const empty = { pages: [{ items: [], totalCount: 0 }], pageParams: [""] }
+    const result = { pages: [{ items: [{ id: "new" }], totalCount: 1 }], pageParams: [""] }
+    for (const key of [imported, inactive, ...unchanged]) client.setQueryData(key, empty)
+    let requests = 0
+    const stop = new QueryObserver(client, {
+      queryKey: active,
+      initialData: empty,
+      queryFn: async () => {
+        requests++
+        return result
+      },
+    }).subscribe(() => {})
+    try {
+      await confirm(client, "new", true, () => true)
+      assert.equal(requests, 1)
+      assert.deepEqual(client.getQueryData(active), result)
+      for (const key of [imported, inactive])
+        assert.equal(client.getQueryState(key)?.isInvalidated, true)
+      for (const key of unchanged) assert.equal(client.getQueryState(key)?.isInvalidated, false)
+    } finally {
+      stop()
+      client.clear()
+    }
+  })
+}
+
+for (const field of ["isRead", "isStarred"] as const) {
+  test(
+    field + " confirmation preserves the flag and other changes from overlapping probes",
+    async () => {
+      const client = new QueryClient()
+      const key = (account: string) => [
+        "external-messages",
+        account,
+        "INBOX",
+        "",
+        30,
+        "all",
+        "remote",
+      ]
+      const row = { id: "uid", receivedAt: "2026-01-01", [field]: false }
+      const page = { items: [row] }
+      const data = { pages: [page], pageParams: [""] }
+      const visible = (account: string) => client.getQueryData<typeof data>(key(account))!.pages[0]
+      for (const id of ["a", "b"]) client.setQueryData(key(id), data)
+      applyOptimisticMailFlag(client, "uid", field, true, new WeakMap(), "a")
+      assert.equal(visible("a").items[0][field], true)
+      let release!: () => void
+      const gate = new Promise<void>((resolve) => {
+        release = resolve
+      })
+      const probe = (id: string) =>
+        probeMailPages(client, {
+          queryKey: key(id),
+          signal: new AbortController().signal,
+          pageIndex: 0,
+          onStart: () => {},
+          loadPage: async () => {
+            await gate
+            return { ...page, totalCount: 1 }
+          },
+        })
+      const overlapping = [probe("a"), probe("b")]
+      const confirm = field === "isRead" ? confirmMailRead : confirmMailStar
+      await confirm(client, "uid", true, () => true, "a")
+      release()
+      await Promise.all(overlapping)
+      assert.deepEqual(visible("b"), { ...page, totalCount: 1 })
+      assert.deepEqual(visible("a"), { items: [{ ...row, [field]: true }], totalCount: 1 })
+      await probe("a")
+      assert.deepEqual(visible("a"), { ...page, totalCount: 1 })
+      client.clear()
+    }
+  )
+}
+
+for (const prefix of ["messages", "external-messages"]) {
+  test(prefix + " keeps a failed flag rollback when a later page arrives", async () => {
+    const client = new QueryClient()
+    const queryKey = [prefix, "box"]
+    const row = { id: "first", receivedAt: "2026-02-02", isStarred: false, isRead: false }
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    let first = row
+    const observer = new InfiniteQueryObserver(client, {
+      queryKey,
+      structuralSharing: mailPageSharing(client, queryKey),
+      initialPageParam: "",
+      getNextPageParam: (page: { items: (typeof row)[]; nextCursor: string }) =>
+        page.nextCursor || undefined,
+      queryFn: async ({ pageParam }) => {
+        if (!pageParam) return { items: [first], nextCursor: "more" }
+        await gate
+        return { items: [{ ...row, id: "second" }], nextCursor: "" }
+      },
+    })
+    const stop = observer.subscribe(() => {})
+    try {
+      await observer.refetch()
+      const rollback = applyOptimisticMailFlag(client, row.id, "isStarred", true, new WeakMap())
+      assert.equal(observer.getCurrentResult().data?.pages[0].items[0].isStarred, true)
+      const next = observer.fetchNextPage()
+      rollback()
+      patchMailCache(client, (item) => ({ ...item, isRead: true }), row.id)
+      const current = observer.getCurrentResult().data!.pages[0]
+      assert.deepEqual(current.items, [{ ...row, isRead: true }])
+      release()
+      const result = await next
+      assert.deepEqual(result.data?.pageParams, ["", "more"])
+      assert.equal(result.data?.pages[1].items[0].id, "second")
+      assert.equal(result.data?.pages[0], current)
+      first = { ...row, isStarred: true }
+      const refreshed = await observer.refetch()
+      assert.deepEqual(refreshed.data?.pages[0].items, [first])
+    } finally {
+      release()
+      stop()
+      client.clear()
+    }
+  })
+}
+
+test("restored tasks require unique mailbox-scoped IDs, valid recipients and advancing cursors", () => {
+  const time = "2026-01-01T00:00:00Z"
+  const common = {
+    id: "task",
+    mailboxId: "box",
+    status: "failed",
+    subject: "Invoice",
+    createdAt: time,
+    updatedAt: time,
+  } as const
+  const queued: SendQueueItem = {
+    ...common,
+    source: "webmail",
+    recipients: [],
+    attemptCount: 1,
+    maxAttempts: 3,
+  }
+  const scheduled: ScheduledSend = { ...common, to: [], snippet: "", sendAt: time }
+  const queue = { items: [queued], nextCursor: "more" }
+  const schedules = { items: [scheduled] }
+  assert.equal(checkedSendQueue(queue, "box", ["first"]), queue)
+  assert.equal(checkedScheduledSends(schedules, "box"), schedules)
+  for (const change of [
+    { mailboxId: "other" },
+    { id: "wrong/id" },
+    { id: ".." },
+    { status: "unknown" },
+  ]) {
+    assert.throws(() =>
+      checkedSendQueue({ items: [{ ...queued, ...change } as SendQueueItem] }, "box", [])
+    )
+    assert.throws(() =>
+      checkedScheduledSends({ items: [{ ...scheduled, ...change } as ScheduledSend] }, "box")
+    )
+  }
+  assert.throws(() => checkedSendQueue({ items: [queued, queued] }, "box", []))
+  assert.throws(() => checkedScheduledSends({ items: [scheduled, scheduled] }, "box"))
+  assert.throws(() =>
+    checkedScheduledSends({ items: [{ ...scheduled, to: [null as unknown as string] }] }, "box")
+  )
+  assert.throws(() => checkedSendQueue(queue, "box", ["more", "other"]))
+  assert.throws(() => checkedSendQueue({ ...queue, total: -1 }, "box", []))
+  assert.throws(() =>
+    checkedSendQueue(
+      { items: [{ ...queued, retryable: "false" as unknown as boolean }] },
+      "box",
+      []
+    )
+  )
+})
+
+test("a broken inactive list cannot block reads, flag rollbacks or label edits elsewhere", async () => {
+  const client = new QueryClient()
+  const active = ["messages", "box", "folder", "Inbox"]
+  const row = { ...rowFields, id: "m", mailboxId: "box" }
+  const broken = [
+    { pages: [{ items: [null] }] },
+    { pages: [null] },
+    { pages: [{ items: "not an array" }] },
+    { pages: {} },
+    { pages: [{ items: [{ ...row, labels: [null] }] }] },
+  ]
+  const keys = broken.map((_, i) => ["messages", "box", "folder", "cached-" + i])
+  keys.forEach((key, i) => client.setQueryData(key, broken[i]))
+  const page = { pages: [{ items: [row] }], pageParams: [""] }
+  client.setQueryData(active, page)
+  assert.equal(cachedMailMessage(client, "m"), row)
+  const rollback = applyOptimisticMailFlag(client, "m", "isRead", true, new WeakMap())
+  assert.equal(cachedMailMessage(client, "m")?.isRead, true)
+  const undoLabel = addCachedMailLabel(client, "m", { id: "label", name: "Work", color: "" })
+  assert.equal(cachedMailMessage(client, "m")?.labels?.length, 1)
+  rollback()
+  undoLabel()
+  assert.equal(cachedMailMessage(client, "m")?.isRead, false)
+  assert.equal(cachedMailMessage(client, "m")?.labels?.length, 0)
+  removeCachedMailLabel(client, "label")
+  keys.forEach((key, i) => assert.equal(client.getQueryData(key), broken[i]))
+  client.clear()
+})
+
+test("a cursor cycle during append cannot reactivate the observer's previous search result", async () => {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  const queryKey = ["messages", "box", "folder", "Inbox"]
+  let cycle = true
+  const page = (id: string, nextCursor: string) => ({
+    items: [{ ...rowFields, id, mailboxId: "box" } as MailMessage],
+    nextCursor,
+  })
+  const source = checkedMailPages(async (cursor) => {
+    if (!cursor) return page("first", "A")
+    if (cursor === "A") return page("second", "B")
+    return page("third", cycle ? "A" : "")
+  }, "box")
+  const observer = new InfiniteQueryObserver(client, {
+    queryKey,
+    initialPageParam: "",
+    select: source.select,
+    queryFn: ({ pageParam, signal }) => source.loadPage(pageParam, signal),
+    getNextPageParam: source.nextPageParam,
+  })
+  const stop = observer.subscribe(() => {})
+  try {
+    await observer.refetch()
+    const second = await observer.fetchNextPage()
+    assert.equal(readableMailData(true, second)?.pages.length, 2)
+    const invalid = await observer.fetchNextPage()
+    assert.equal(invalid.isError, true)
+    assert.equal(invalid.hasNextPage, false)
+    assert.equal(readableMailData(true, invalid), undefined)
+    cycle = false
+    const recovered = await observer.refetch()
+    assert.equal(readableMailData(true, recovered)?.pages.length, 3)
+    const pages = recovered.data!.pages
+    for (const pageParams of [
+      ["", "A"],
+      ["", "B", "A"],
+      ["", "A", "A"],
+    ]) {
+      assert.throws(() => source.select({ pages, pageParams }))
+    }
+  } finally {
+    stop()
+    client.clear()
+  }
+})
+
+for (const saved of [false, true]) {
+  test("a concurrent star cannot cancel unread search reconciliation, saved=" + saved, async () => {
+    const client = new QueryClient()
+    const queryKey = ["messages", "box", "folder", "Inbox", "", "is:unread", 30, "all"]
+    const rows = ["opened", "other"].map((id) => ({ id, isRead: false, isStarred: false }))
+    const initial = { pages: [{ items: rows, totalCount: 2 }], pageParams: [""] }
+    let resolve!: () => void
+    const promise = new Promise<void>((done) => {
+      resolve = done
+    })
+    const observer = new QueryObserver(client, {
+      queryKey,
+      initialData: initial,
+      staleTime: Infinity,
+      queryFn: async () => {
+        await promise
+        return { pages: [{ items: [rows[1]], totalCount: 1 }], pageParams: [""] }
+      },
+    })
+    const stop = observer.subscribe(() => {})
+    try {
+      const read = confirmMailRead(client, "opened", true, () => true)
+      assert.ok(observer.getCurrentResult().isFetching)
+      await cancelMailRefreshes(client, "other")
+      const rollback = applyOptimisticMailFlag(client, "other", "isStarred", true, new WeakMap())
+      const star = saved ? confirmMailStar(client, "other", true, () => true) : rollback()
+      resolve()
+      await Promise.all([read, star])
+      assert.deepEqual(observer.getCurrentResult().data?.pages, [
+        { items: [{ ...rows[1], isStarred: saved }], totalCount: 1 },
+      ])
+      assert.equal(client.getQueryState(queryKey)?.isInvalidated, false)
+    } finally {
+      resolve()
+      stop()
+      client.clear()
+    }
+  })
+}
+
+for (const [filter, field, confirm] of [
+  ["unread", "isRead", confirmMailRead],
+  ["starred", "isStarred", confirmMailStar],
+] as const) {
+  test("local writes leave an in-flight direct IMAP " + filter + " search alone", async () => {
+    const client = new QueryClient()
+    const key = ["external-messages", "a", "INBOX", "invoice", 30, filter, "remote", "scope"]
+    const detail = mailDetailKey("m", "external", "a", undefined, "user", "scope", "remote")
+    const row = { id: "m", isRead: false, isStarred: false }
+    const page = { pages: [{ items: [row] }], pageParams: [""] }
+    client.setQueryData(detail, row)
+    client.setQueryData(key, page)
+    let release!: () => void
+    const gate = new Promise<void>((done) => {
+      release = done
+    })
+    let aborted = false
+    const load = client.fetchQuery({
+      queryKey: key,
+      queryFn: async ({ signal }) => {
+        signal.addEventListener("abort", () => {
+          aborted = true
+        })
+        await gate
+        return page
+      },
+    })
+    const settled = Promise.allSettled([load])
+    try {
+      const write = confirm(client, "different-local-id", true, () => true)
+      release()
+      await Promise.all([write, settled])
+      assert.equal(aborted, false)
+      assert.equal(client.getQueryState(key)?.isInvalidated, false)
+      assert.equal(cachedMailMessage(client, "m"), undefined)
+      applyOptimisticMailFlag(client, "m", field, true, new WeakMap())
+      await confirm(client, "m", true, () => true)
+      assert.equal(client.getQueryData(key), page)
+      assert.equal(client.getQueryData(detail), row)
+      await confirm(client, "m", true, () => true, { id: "a", scope: "scope" })
+      assert.equal(client.getQueryState(key)?.isInvalidated, true)
+      assert.deepEqual(client.getQueryData(detail), { ...row, [field]: true })
+    } finally {
+      release()
+      client.clear()
+    }
+  })
+}
+
+test("mixed search flags share one invalidation scan when no results are mounted", async (t) => {
+  const client = new QueryClient()
+  const cache = client.getQueryCache()
+  const getAll = t.mock.method(cache, "getAll")
+  const term = 'subject:"is:read" -IS:"unread" is:starred'
+  const local = ["messages", "box", "folder", "Inbox", "", term, 30, "all"]
+  const imported = ["external-messages", "imap", "INBOX", term, 30, "all", "local"]
+  const direct = [...imported.slice(0, -1), "remote"]
+  const quoted = [...local.slice(0, 5), 'subject:"is:read is:starred"', 30, "all"]
+  try {
+    for (const confirm of [confirmMailRead, confirmMailStar]) {
+      for (const key of [local, imported, direct, quoted]) {
+        client.setQueryData(key, { pages: [{ items: [] }], pageParams: [""] })
+      }
+      getAll.mock.resetCalls()
+      await confirm(client, "absent", true, () => true)
+      // 行补丁、在途请求和失效处理各取一次快照。
+      assert.equal(getAll.mock.callCount(), 3)
+      for (const key of [local, imported])
+        assert.equal(client.getQueryState(key)?.isInvalidated, true)
+      for (const key of [direct, quoted])
+        assert.equal(client.getQueryState(key)?.isInvalidated, false)
+    }
+  } finally {
+    client.clear()
+  }
+})
+
+test("a verified thread index still checks reader, origin and ownership on every hit", () => {
+  const first = { ...rowFields, id: "first", mailboxId: "box", threadId: "t" } as MailMessage
+  let checks = 0
+  const second = {
+    ...first,
+    id: "second",
+    get from() {
+      checks++
+      return first.from
+    },
+  }
+  const items = [first, second]
+  const thread = { sourceId: first.id, items }
+  const client = new QueryClient()
+  const key = mailThreadKey(first, true)
+  client.setQueryData(key, thread)
+  try {
+    // A patch-only lookup must not bypass the first full validation.
+    patchMailCache(client, () => assert.fail(), "missing")
+    checks = 0
+    assert.equal(mailThreadForReader(first, thread).items, items)
+    assert.equal(checks, 1)
+    assert.equal(mailThreadForReader(second, thread).items, items)
+    for (const changes of [
+      { mailboxId: "other" },
+      { threadId: "different" },
+      { id: "unknown" },
+      { externalAccountId: "remote" },
+    ]) {
+      assert.deepEqual(mailThreadForReader({ ...first, ...changes }, thread).items, [])
+    }
+    assert.deepEqual(mailThreadForReader(second, { sourceId: "absent", items }), {
+      items: [],
+      refetch: true,
+    })
+    assert.equal(checks, 1)
+    const replaced = [first, { ...second, mailboxId: "other" }]
+    assert.deepEqual(mailThreadForReader(first, { sourceId: first.id, items: replaced }).items, [])
+    patchMailCache(client, (row) => ({ ...row, isRead: true }), second.id)
+    const updated = client.getQueryData<typeof thread>(key)!
+    assert.equal(updated.items[0], first)
+    assert.equal(updated.items[1].isRead, true)
+    assert.equal(second.isRead, false)
+    assert.equal(mailThreadForReader(second, updated).items, updated.items)
+  } finally {
+    client.clear()
+  }
+})
+
+test("a partial ID index patches both duplicate rows and leaves missing thread members alone", () => {
+  const client = new QueryClient()
+  const list = ["messages", "box"]
+  const thread = ["message-thread", "m"]
+  const row = { id: "m", isRead: false }
+  const page = { pages: [{ items: [row, { ...row }] }], pageParams: [""] }
+  const broken = { items: [row, null] }
+  client.setQueryData(list, page)
+  client.setQueryData(thread, broken)
+  patchMailCache(client, (message) => ({ ...message, isRead: true }), "m")
+  assert.deepEqual(
+    client.getQueryData<typeof page>(list)?.pages[0].items.map((item) => item.isRead),
+    [true, true]
+  )
+  assert.equal(client.getQueryData(thread), broken)
+  client.clear()
+})
+
+test("message label changes refetch the originating mailbox and aggregate, even after navigation", async () => {
+  const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity } } })
+  const affected = [
+    ["labels", "box"],
+    ["labels-all"],
+    ["messages", "box", "folder"],
+    ["messages", "__all_mailboxes__", "label"],
+    ["external-messages", "imported", "inbox", "has:label", 30, "all", "local"],
+    ["message", "m", "owned", "box"],
+  ]
+  const unrelated = [
+    ["labels", "other"],
+    ["messages", "other", "starred"],
+    ["message", "other", "owned", "box"],
+    ["external-messages", "imap", "INBOX", "", 30, "all", "remote"],
+    ["message", "m", "external", "imap", "scope", "remote"],
+  ]
+  const calls: unknown[] = []
+  const stops = [...affected, ...unrelated].map((queryKey) =>
+    new QueryObserver(client, {
+      queryKey,
+      initialData: 1,
+      queryFn: async () => {
+        calls.push(queryKey)
+        return 2
+      },
+    }).subscribe(() => {})
+  )
+  try {
+    await refreshMailLabels(client, { messageId: "m", mailboxId: "box" })
+    assert.equal(calls.length, affected.length)
+    assert.deepEqual(calls, affected)
+    for (const key of unrelated) assert.equal(client.getQueryData(key), 1)
+  } finally {
+    stops.forEach((stop) => stop())
+    client.clear()
+  }
+})
+
+test("a label receipt supersedes conversation reads started from other members", async (t) => {
+  const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity } } })
+  const owned = ["message-thread", "owned", "box", "thread"]
+  const shared = ["message-thread", "neighbor", "share-scope"]
+  const unrelated = ["message-thread", "owned", "other", "thread"]
+  const label = { id: "work", name: "Work", color: "blue" }
+  const before = { sourceId: "neighbor", items: [{ id: "changed", labels: [] }] }
+  const after = { ...before, items: [{ id: "changed", labels: [label] }] }
+  let finishOld!: () => void
+  const oldRequest = new Promise<void>((resolve) => {
+    finishOld = resolve
+  })
+  let saved = false
+  let otherReads = 0
+  client.setQueryData(unrelated, before)
+  const watches = [owned, shared, unrelated].map((queryKey) =>
+    new QueryObserver(client, {
+      queryKey,
+      queryFn: async () => {
+        if (queryKey === unrelated) otherReads++
+        const snapshot = saved ? after : before
+        if (!saved) await oldRequest
+        return snapshot
+      },
+    }).subscribe(() => {})
+  )
+  t.after(() => {
+    finishOld()
+    watches.forEach((stop) => stop())
+    client.clear()
+  })
+  const stale = client.getQueryCache().find({ queryKey: owned })?.promise
+  const sharedStale = client.getQueryCache().find({ queryKey: shared })?.promise
+  assert.ok(stale && sharedStale)
+  const settled = Promise.allSettled([stale, sharedStale])
+  saved = true
+  await refreshMailLabels(client, { mailboxId: "box", sidebarOnly: true })
+  assert.equal(client.getQueryCache().find({ queryKey: owned })?.promise, stale)
+  assert.equal(client.getQueryCache().find({ queryKey: shared })?.promise, sharedStale)
+  await refreshMailLabels(client, { messageId: "changed", mailboxId: "box" })
+  finishOld()
+  await settled
+  assert.deepEqual(client.getQueryData(owned), after)
+  assert.deepEqual(client.getQueryData(shared), after)
+  assert.equal(client.getQueryData(unrelated), before)
+  assert.equal(otherReads, 0)
+})
+
+test("leaving a refreshing unread search after a star edit cannot make the old list fresh", async () => {
+  const client = new QueryClient()
+  const queryKey = ["messages", "box", "folder", "Inbox", "", "is:unread", 30, "all"]
+  const row = { id: "other", isRead: false, isStarred: false }
+  const oldPage = { items: [{ ...row, id: "opened" }, row], totalCount: 2 }
+  const freshPage = { items: [{ ...row, isStarred: true }], totalCount: 1 }
+
+  let release!: () => void
+  const gate = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  let requests = 0
+  const observer = new QueryObserver(client, {
+    queryKey,
+    staleTime: Infinity,
+    initialData: { pages: [oldPage], pageParams: [""] },
+    queryFn: async ({ signal }) => {
+      requests++
+      await gate
+      signal.throwIfAborted()
+      return { pages: [freshPage], pageParams: [""] }
+    },
+  })
+  let stop = observer.subscribe(() => {})
+  try {
+    const read = confirmMailRead(client, "opened", true, () => true)
+    assert.equal(requests, 1)
+    applyOptimisticMailFlag(client, row.id, "isStarred", true, new WeakMap())
+    assert.equal(observer.getCurrentResult().data?.pages[0].items[1].isStarred, true)
+    stop() // Unmount consumes the abort signal and reverts the interrupted fetch.
+    release()
+    await read
+    assert.equal(client.getQueryState(queryKey)?.isInvalidated, true)
+    stop = observer.subscribe(() => {})
+    await observer.getCurrentQuery().promise
+    assert.equal(requests, 2)
+    assert.deepEqual(observer.getCurrentResult().data?.pages, [freshPage])
+  } finally {
+    release()
+    stop()
+    client.clear()
+  }
+})
+
+test("leaving an invalidated unread list after a star edit still refreshes totals on return", async () => {
+  const client = new QueryClient()
+  const queryKey = ["messages", "box", "folder", "Inbox", "", "", 50, "unread"]
+  const a = { id: "a", isRead: false, isStarred: false }
+  const b = { ...a, id: "b" }
+  const page = (items: (typeof a)[]) => ({
+    pages: [{ items, totalCount: items.length }],
+    pageParams: [""],
+  })
+  client.setQueryData(queryKey, page([a, b]))
+  let requests = 0
+  const observer = new QueryObserver(client, {
+    queryKey,
+    staleTime: 10_000,
+    queryFn: async ({ signal }) => {
+      if (++requests === 1) {
+        await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve()))
+      }
+      return page([{ ...b, isStarred: true }])
+    },
+  })
+  const stop = observer.subscribe(() => {})
+  const read = confirmMailRead(client, "a", true, () => true)
+  applyOptimisticMailFlag(client, "b", "isStarred", true, new WeakMap())
+  const star = confirmMailStar(client, "b", true, () => true)
+  stop()
+  await Promise.all([read, star])
+  assert.equal(client.getQueryState(queryKey)?.isInvalidated, true)
+  assert.equal(
+    client.getQueryData<ReturnType<typeof page>>(queryKey)?.pages[0].items[1].isStarred,
+    true
+  )
+  const leave = observer.subscribe(() => {})
+  try {
+    assert.equal(requests, 2)
+    await client.getQueryCache().find({ queryKey })?.promise
+    assert.deepEqual(observer.getCurrentResult().data, page([{ ...b, isStarred: true }]))
+  } finally {
+    leave()
+    client.clear()
   }
 })
 

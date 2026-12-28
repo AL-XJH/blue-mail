@@ -57,3 +57,70 @@ func TestExternalIMAPFolderCursorWriteFailureIsLogged(t *testing.T) {
 		t.Fatalf("unexpected cursor row for a missing account: %d", count)
 	}
 }
+
+func TestExternalIMAPLateSyncCannotReplaceCursor(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	user, mb := defaultAdminUserAndMailbox(t, a)
+	for _, tc := range []struct {
+		name, change  string
+		validity, uid uint32
+	}{
+		{"new generation", "UPDATE external_imap_folder_states SET uid_validity=8,last_uid=2,rescan_uid_validity=8 WHERE account_id=?", 8, 2},
+		{"orphan reset", "UPDATE external_imap_folder_states SET last_uid=0 WHERE account_id=?", 7, 0},
+		{"removed folder", "DELETE FROM external_imap_folder_states WHERE account_id=?", 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			id, _, _ := seedExternalReadSyncAccount(t, a, mb.ID, user.ID, true, nil)
+			account, err := a.externalIMAPAccountByID(t.Context(), id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			client := &externalIMAPFlagChangeClient{duringSearch: func() {
+				if _, err := a.db.Exec(tc.change, id); err != nil {
+					t.Fatal(err)
+				}
+			}}
+			_, _, _, err = a.syncExternalIMAPFolder(t.Context(), account, client, externalIMAPRemoteFolder{Name: "INBOX", UIDValidity: 7})
+			state, loadErr := a.loadExternalIMAPFolderState(t.Context(), id, "INBOX")
+			if err == nil || loadErr != nil || state.UIDValidity != tc.validity || state.LastUID != tc.uid || (tc.validity == 8 && state.RescanUIDValidity != 8) {
+				t.Fatalf("late sync err=%v cursor=%+v loadErr=%v", err, state, loadErr)
+			}
+		})
+	}
+}
+
+type externalIMAPFailedRescanClient struct{ externalIMAPSyncTestClient }
+
+func (*externalIMAPFailedRescanClient) FetchNew(context.Context, string, uint32, int) ([]externalIMAPRemoteMessage, error) {
+	return nil, errors.New("fetch interrupted")
+}
+
+func TestExternalIMAPGenerationResetSurvivesInterruptedRescan(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	user, mb := defaultAdminUserAndMailbox(t, a)
+	id, _, _ := seedExternalReadSyncAccount(t, a, mb.ID, user.ID, true, []uint32{41})
+	account, err := a.externalIMAPAccountByID(t.Context(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	folder := externalIMAPRemoteFolder{Name: "INBOX", UIDValidity: 8}
+	_, _, _, err = a.syncExternalIMAPFolder(t.Context(), account, &externalIMAPFailedRescanClient{}, folder)
+	state, loadErr := a.loadExternalIMAPFolderState(t.Context(), id, "INBOX")
+	if err == nil || loadErr != nil || state.LastUID != 0 || state.UIDValidity != 8 || state.RescanUIDValidity != 8 {
+		t.Fatalf("interrupted rescan err=%v cursor=%+v loadErr=%v", err, state, loadErr)
+	}
+	var count int
+	if err := a.db.QueryRow("SELECT COUNT(*) FROM external_imap_messages WHERE account_id=?", id).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("stale mappings=%d err=%v", count, err)
+	}
+	client := &externalIMAPSyncTestClient{items: uidValidityRescanItems("after-interruption", 1, 8, 1)}
+	if n, _, _, err := a.syncExternalIMAPFolder(t.Context(), account, client, folder); err != nil || n != 1 {
+		t.Fatalf("resumed imports=%d err=%v", n, err)
+	}
+	state, err = a.loadExternalIMAPFolderState(t.Context(), id, "INBOX")
+	if err != nil || state.LastUID != 1 || state.UIDValidity != 8 || state.RescanUIDValidity != 0 {
+		t.Fatalf("resumed cursor=%+v err=%v", state, err)
+	}
+}

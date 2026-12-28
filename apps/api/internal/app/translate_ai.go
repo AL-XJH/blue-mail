@@ -4,15 +4,16 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
@@ -35,21 +36,49 @@ const (
 
 const translateAIDefaultPrompt = "将邮件原文翻译成目标语言，只输出译文。保留链接、邮箱地址、验证码、订单号和占位符，已是目标语言的内容保持原样。"
 
-var translateAIHTTPClient = &http.Client{Timeout: translateAITimeout}
+var translateAIHTTPClient = &http.Client{
+	Timeout: translateAITimeout,
+	// The configured endpoint is the only recipient of the mail and API key.
+	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+}
 
 // 冷却窗口：AI 端点失败（密钥错、限流、网络不通）后的一段时间里直接走内置
 // 免费接口。没有这个冷却，每个请求都要先白等 translateAITimeout 才退回。
 const translateAICooldownWindow = 5 * time.Minute
 
-var translateAICooldownUntil atomic.Int64 // unix nano
-
-func translateAIStartCooldown(now time.Time) {
-	translateAICooldownUntil.Store(now.Add(translateAICooldownWindow).UnixNano())
+// Only the fingerprint is retained in the cache and cooldown table. Lengths
+// keep arbitrary prompts unambiguous, including embedded separators.
+func (cfg *Config) translateAIScope() string {
+	h := sha256.New()
+	for _, field := range []string{translateAIEndpoint(cfg.TranslateAIBaseURL), strings.TrimSpace(cfg.TranslateAIKey),
+		cfg.TranslateAIModel, strings.TrimSpace(cfg.TranslateAIPrompt), normalizeTranslateAIThinking(cfg.TranslateAIThinking)} {
+		fmt.Fprintf(h, "%d:%s", len(field), field)
+	}
+	return translateProviderAI + string(h.Sum(nil))
 }
 
-func translateAIInCooldown(now time.Time) bool {
-	until := translateAICooldownUntil.Load()
-	return until > 0 && now.UnixNano() < until
+var translateAICooldowns = struct {
+	sync.Mutex
+	until map[string]time.Time
+}{until: make(map[string]time.Time)}
+
+func translateAIStartCooldown(scope string, now time.Time) {
+	c := &translateAICooldowns
+	c.Lock()
+	defer c.Unlock()
+	for key, until := range c.until {
+		if !now.Before(until) {
+			delete(c.until, key)
+		}
+	}
+	c.until[scope] = now.Add(translateAICooldownWindow)
+}
+
+func translateAIInCooldown(scope string, now time.Time) bool {
+	c := &translateAICooldowns
+	c.Lock()
+	defer c.Unlock()
+	return now.Before(c.until[scope])
 }
 
 type translateAIChatRequest struct {
@@ -72,8 +101,9 @@ type translateAIMessage struct {
 
 type translateAIChatResponse struct {
 	Choices []struct {
-		Message translateAIMessage `json:"message"`
-		Delta   translateAIMessage `json:"delta"`
+		Message      translateAIMessage `json:"message"`
+		Delta        translateAIMessage `json:"delta"`
+		FinishReason string             `json:"finish_reason"`
 	} `json:"choices"`
 	Error *struct {
 		Message string `json:"message"`
@@ -133,8 +163,7 @@ func translateTargetName(target string) string {
 }
 
 // aiTranslateConfigured 判断 AI 引擎是否可用：缺密钥或模型名时静默退回内置引擎。
-func (a *App) aiTranslateConfigured() bool {
-	cfg := a.config()
+func (cfg *Config) aiTranslateConfigured() bool {
 	return strings.TrimSpace(cfg.TranslateAIKey) != "" && strings.TrimSpace(cfg.TranslateAIModel) != ""
 }
 
@@ -158,7 +187,7 @@ func translateAISystemPrompt(prompt, target string) string {
 }
 
 // 同一封邮件内相同的原文只发一次请求，按原下标写回所有重复节点。
-func (a *App) aiTranslateTexts(ctx context.Context, texts []string, target string) ([]string, error) {
+func (cfg *Config) aiTranslateTexts(ctx context.Context, texts []string, target string) ([]string, error) {
 	positions := make(map[string][]int)
 	jobs := make(chan string, len(texts))
 	for i, text := range texts {
@@ -173,7 +202,6 @@ func (a *App) aiTranslateTexts(ctx context.Context, texts []string, target strin
 	}
 	close(jobs)
 
-	cfg := a.config()
 	out := slices.Clone(texts)
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
@@ -218,26 +246,30 @@ func aiTranslateSegment(ctx context.Context, cfg *Config, text, target string) (
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, translateAIEndpoint(cfg.TranslateAIBaseURL), bytes.NewReader(body))
 	if err != nil {
-		return "", err
+		return "", errors.New("ai translate: invalid endpoint")
+	}
+	if (req.URL.Scheme != "http" && req.URL.Scheme != "https") || req.URL.Hostname() == "" || req.URL.User != nil {
+		return "", errors.New("ai translate: invalid endpoint")
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(cfg.TranslateAIKey))
 	resp, err := translateAIHTTPClient.Do(req)
 	if err != nil {
-		return "", err
+		// net/http errors include the URL. It may contain private endpoint details.
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		var timeout net.Error
+		if errors.As(err, &timeout) && timeout.Timeout() {
+			return "", errors.New("ai translate: request timed out")
+		}
+		return "", errors.New("ai translate: request failed")
 	}
 	defer resp.Body.Close()
 	limited := &io.LimitedReader{R: resp.Body, N: translateAIMaxResponseBytes + 1}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		raw, err := io.ReadAll(limited)
-		if err != nil {
-			return "", err
-		}
-		var parsed translateAIChatResponse
-		if json.Unmarshal(raw, &parsed) == nil && parsed.Error != nil && parsed.Error.Message != "" {
-			raw = []byte(parsed.Error.Message)
-		}
-		return "", fmt.Errorf("ai translate: http %d: %s", resp.StatusCode, truncateForError(raw))
+		// 上游错误正文可能回显邮件或配置，不能带进日志或设置页。
+		return "", fmt.Errorf("ai translate: http %d", resp.StatusCode)
 	}
 	content, err := parseTranslateAIChatContent(limited)
 	if limited.N == 0 {
@@ -250,6 +282,7 @@ func aiTranslateSegment(ctx context.Context, cfg *Config, text, target string) (
 func parseTranslateAIChatContent(body io.Reader) (string, error) {
 	reader := bufio.NewReader(body)
 	var text strings.Builder
+	var streaming, complete bool
 	for {
 		line, err := reader.ReadBytes('\n')
 		if err != nil && err != io.EOF {
@@ -261,14 +294,19 @@ func parseTranslateAIChatContent(body io.Reader) (string, error) {
 		line = bytes.TrimSpace(line)
 		payload, stream := bytes.CutPrefix(line, []byte("data:"))
 		if stream {
+			streaming = true
 			payload = bytes.TrimSpace(payload)
 			if bytes.Equal(payload, []byte("[DONE]")) {
+				complete = true
 				break
 			}
 			if len(payload) == 0 {
 				continue
 			}
 		} else if bytes.HasPrefix(line, []byte("{")) {
+			if streaming {
+				return "", errors.New("ai translate: mixed response formats")
+			}
 			rest, err := io.ReadAll(reader)
 			if err != nil {
 				return "", err
@@ -283,28 +321,33 @@ func parseTranslateAIChatContent(body io.Reader) (string, error) {
 			return "", fmt.Errorf("ai translate: invalid response: %w", err)
 		}
 		if chunk.Error != nil {
-			return "", fmt.Errorf("ai translate: %s", chunk.Error.Message)
+			return "", errors.New("ai translate: upstream returned an error")
 		}
 		if len(chunk.Choices) == 0 {
 			continue
 		}
+		choice := chunk.Choices[0]
+		// A clean TCP EOF can still be a truncated translation. Compatible
+		// streams may report either a stop reason or the [DONE] marker.
+		switch choice.FinishReason {
+		case "stop":
+			complete = true
+		case "":
+		default:
+			return "", errors.New("ai translate: incomplete translation")
+		}
 		if !stream {
-			text.WriteString(chunk.Choices[0].Message.Content)
+			text.WriteString(choice.Message.Content)
 			break
 		}
-		text.WriteString(chunk.Choices[0].Delta.Content)
+		text.WriteString(choice.Delta.Content)
+	}
+	if streaming && !complete {
+		return "", errors.New("ai translate: interrupted stream")
 	}
 	content := strings.TrimSpace(text.String())
 	if content == "" {
 		return "", errors.New("ai translate: empty response")
 	}
 	return content, nil
-}
-
-func truncateForError(raw []byte) string {
-	value := strings.Join(strings.Fields(string(raw)), " ")
-	if runes := []rune(value); len(runes) > 200 {
-		return string(runes[:200]) + "…"
-	}
-	return value
 }

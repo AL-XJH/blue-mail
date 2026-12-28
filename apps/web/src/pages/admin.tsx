@@ -3,15 +3,32 @@ import { dnsStatusLabel } from "@/lib/diagnostic-messages"
 import { uiText, useLanguage as useUiLanguage } from "@/lib/language"
 import * as React from "react"
 import { useSearchParams } from "react-router-dom"
-import { useQuery } from "@tanstack/react-query"
-import { ArrowRight, CheckCircle2, Circle } from "lucide-react"
+import { useSectionQuery } from "@/hooks/use-section-query"
+import {
+  ArrowRight,
+  CheckCircle2,
+  Circle,
+  ListChecks,
+  Activity,
+  LoaderCircle,
+  Users,
+  Globe2,
+  Mailbox,
+  HardDrive,
+  UserCheck,
+  MailCheck,
+  Copy,
+  Mail,
+} from "lucide-react"
 import { api, AdminOverview, Domain, SystemSettings } from "@/lib/api"
 import { cn, formatBytes } from "@/lib/utils"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
+import { Skeleton } from "@/components/ui/skeleton"
 import { ScrollArea } from "@/components/ui/scroll-area"
 import {
   dnsTone,
+  paginateSlice,
   adminSectionKeys as sectionKeys,
   adminSectionLabels as sectionLabels,
   adminSectionPermissions as sectionPermissions,
@@ -21,27 +38,27 @@ import { StatusBadge } from "@/components/status-badge"
 import { useMe } from "@/hooks/use-me"
 import { hasAnyPermission, hasPermission } from "@/lib/permissions"
 import { ApiError } from "@/lib/ui-errors"
-import { Empty, InfoLine } from "@/components/admin-fields"
+import { Empty, InfoLine, ListSkeleton, PaginationBar } from "@/components/admin-fields"
 
 // 列表查询仍在路由层启动，与当前分区的代码并行加载。
 const UsersSection = React.lazy(() => import("@/components/admin-users"))
 const DomainsSection = React.lazy(() =>
-  import("@/components/admin-addresses").then((module) => ({ default: module.DomainsSection }))
+  import("@/components/admin-domains").then((module) => ({ default: module.DomainsSection }))
 )
 const MailboxesSection = React.lazy(() =>
-  import("@/components/admin-addresses").then((module) => ({ default: module.MailboxesSection }))
+  import("@/components/admin-mailboxes").then((module) => ({ default: module.MailboxesSection }))
 )
 const AliasesSection = React.lazy(() =>
-  import("@/components/admin-addresses").then((module) => ({ default: module.AliasesSection }))
+  import("@/components/admin-aliases").then((module) => ({ default: module.AliasesSection }))
 )
 const PermissionGroupsSection = React.lazy(() => import("@/components/admin-permission-groups"))
 const AdminMessagesSection = React.lazy(() =>
-  import("@/components/admin-mail-activity").then((module) => ({
+  import("@/components/admin-messages").then((module) => ({
     default: module.AdminMessagesSection,
   }))
 )
 const AdminSendAuditSection = React.lazy(() =>
-  import("@/components/admin-mail-activity").then((module) => ({
+  import("@/components/admin-send-audit").then((module) => ({
     default: module.AdminSendAuditSection,
   }))
 )
@@ -91,39 +108,39 @@ export function AdminPage() {
     canAliasesView ||
     canSettingsView ||
     canTemplatesView
-  const overview = useQuery({
+  const overview = useSectionQuery({
     queryKey: ["admin", "overview"],
-    queryFn: api.adminOverview,
+    queryFn: ({ signal }) => api.adminOverview(signal),
     enabled: !!user && canOverview && section === "overview",
   })
-  const users = useQuery({
+  const users = useSectionQuery({
     queryKey: ["admin", "users"],
-    queryFn: api.users,
+    queryFn: ({ signal }) => api.users(signal),
     enabled: !!user && section === "users" && canUsersView,
   })
-  const permissionGroups = useQuery({
+  const permissionGroups = useSectionQuery({
     queryKey: ["admin", "permission-groups"],
-    queryFn: api.permissionGroups,
+    queryFn: ({ signal }) => api.permissionGroups(signal),
     enabled: !!user && section === "permissionGroups" && canPermissionGroupsView,
   })
-  const domains = useQuery({
+  const domains = useSectionQuery({
     queryKey: ["admin", "domains"],
-    queryFn: api.domains,
+    queryFn: ({ signal }) => api.domains(signal),
     enabled: !!user && needsDomains && canListDomains,
   })
-  const mailboxes = useQuery({
+  const mailboxes = useSectionQuery({
     queryKey: ["admin", "mailboxes"],
-    queryFn: api.mailboxes,
+    queryFn: ({ signal }) => api.mailboxes(signal),
     enabled: !!user && section === "mailboxes" && canMailboxesView,
   })
-  const aliases = useQuery({
+  const aliases = useSectionQuery({
     queryKey: ["admin", "aliases"],
-    queryFn: api.aliases,
+    queryFn: ({ signal }) => api.aliases(signal),
     enabled: !!user && canAliasesView && section === "aliases",
   })
-  const settings = useQuery({
+  const settings = useSectionQuery({
     queryKey: ["admin", "settings"],
-    queryFn: api.systemSettings,
+    queryFn: ({ signal }) => api.systemSettings(signal),
     enabled: !!user && canSettingsView && (section === "overview" || section === "settings"),
   })
 
@@ -148,17 +165,18 @@ export function AdminPage() {
   if (!user) return null
   return (
     <AdminLayout user={user} section={section} sections={visibleSections}>
-      <header className="hidden h-20 shrink-0 items-center border-b border-border/70 md:flex">
+      <header className="hidden h-16 shrink-0 items-center border-b border-border/70 bg-card md:flex">
         <div className="mx-auto flex w-full max-w-6xl items-center px-6">
-          <h1 className="text-2xl font-semibold tracking-tight">
-            {uiText(sectionLabels[section])}
-          </h1>
+          <h1 className="text-xl font-semibold tracking-tight">{uiText(sectionLabels[section])}</h1>
         </div>
       </header>
       <ScrollArea className="min-h-0 flex-1">
         <main className="mx-auto w-full max-w-6xl p-4 sm:p-6">
           {failed.length > 0 && (
-            <div role="alert" className="mb-4 flex items-center gap-3 text-sm text-destructive">
+            <div
+              role="alert"
+              className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-destructive/25 bg-destructive/5 px-4 py-3 text-sm text-destructive dark:text-rose-300"
+            >
               {uiText(section === "overview" ? "部分概览数据加载失败" : "系统设置加载失败")}
               <Button
                 type="button"
@@ -175,9 +193,22 @@ export function AdminPage() {
           {section === "overview" && canOverview && (
             <>
               {overviewQueries.some((query) => query.isPending) && (
-                <p role="status" className="mb-4 text-sm text-muted-foreground">
-                  {uiText("正在加载概览…")}
-                </p>
+                <div role="status" aria-busy="true">
+                  {overview.isPending ? (
+                    <>
+                      <span className="sr-only">{uiText("正在加载概览…")}</span>
+                      <OverviewMetrics />
+                    </>
+                  ) : (
+                    <p className="mb-4 flex items-center gap-2 text-sm text-muted-foreground">
+                      <LoaderCircle
+                        aria-hidden="true"
+                        className="size-4 motion-safe:animate-spin"
+                      />
+                      {uiText("正在加载概览…")}
+                    </p>
+                  )}
+                </div>
               )}
               {overview.isSuccess && <OverviewMetrics overview={overview.data} />}
               <OverviewSection
@@ -189,13 +220,7 @@ export function AdminPage() {
               />
             </>
           )}
-          <React.Suspense
-            fallback={
-              <p role="status" className="text-sm text-muted-foreground">
-                {uiText("加载中...")}
-              </p>
-            }
-          >
+          <React.Suspense fallback={<ListSkeleton />}>
             {section === "users" && canUsersView && (
               <UsersSection
                 users={users.data?.items || []}
@@ -230,7 +255,7 @@ export function AdminPage() {
                 canDownload={hasPermission(user, "admin.messages.attachments")}
               />
             )}
-            {section === "sendAudit" && <AdminSendAuditSection />}
+            {section === "sendAudit" && <AdminSendAuditSection canViewQueue={canSettingsView} />}
             {section === "deliveryQueue" && (
               <AdminDeliveryQueueSection canUpdate={canSettingsUpdate} enabled={canSettingsView} />
             )}
@@ -266,27 +291,20 @@ function OverviewSection({
   })
   if (!domains && !settings && !checklist.length) return null
   return (
-    <div className="grid items-start gap-6 xl:grid-cols-2">
+    <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,24rem),1fr))] items-start gap-4 sm:gap-5">
       {(domains || settings) && (
-        <Card>
-          <CardHeader>
-            <CardTitle>{uiText("系统状态")}</CardTitle>
+        <Card className="min-w-0">
+          <CardHeader className="border-b border-border/70 px-4 py-3 sm:px-5">
+            <CardTitle className="flex items-center gap-2.5 leading-6">
+              <Activity aria-hidden="true" className="size-5 text-brand-strong" />
+              {uiText("系统状态")}
+            </CardTitle>
           </CardHeader>
-          <CardContent className="space-y-5">
-            {domains && (
-              <div className="space-y-2">
-                <div className="text-xs font-medium text-muted-foreground">
-                  {uiText("DNS 状态")}
-                </div>
-                {domains.map((domain) => (
-                  <DomainBadgeRow key={domain.id} domain={domain} />
-                ))}
-                {domains.length === 0 && <Empty text={uiText("暂无域名")} />}
-              </div>
-            )}
+          <CardContent className="space-y-4 p-4 sm:p-5">
+            {domains && <OverviewDomains domains={domains} />}
             {settings && (
-              <div className="space-y-3 border-t border-border/70 pt-4 text-sm text-muted-foreground">
-                <div className="text-xs font-medium text-muted-foreground">
+              <div className="space-y-2 border-border/70 text-sm text-muted-foreground [&:not(:first-child)]:border-t [&:not(:first-child)]:pt-4">
+                <div className="text-xs font-semibold tracking-wide text-muted-foreground">
                   {uiText("运行提示")}
                 </div>
                 <InfoLine label={uiText("公网地址")} value={settings?.publicBaseUrl || "-"} />
@@ -314,31 +332,37 @@ function OverviewSection({
         </Card>
       )}
       {checklist.length > 0 && (
-        <Card>
-          <CardHeader>
-            <CardTitle>{uiText("首次配置")}</CardTitle>
+        <Card className="min-w-0">
+          <CardHeader className="border-b border-border/70 px-4 py-3 sm:px-5">
+            <CardTitle className="flex items-center gap-2.5 leading-6">
+              <ListChecks aria-hidden="true" className="size-5 text-brand-strong" />
+              {uiText("首次配置")}
+            </CardTitle>
           </CardHeader>
-          <CardContent className="space-y-2">
+          <CardContent className="space-y-2 p-4 sm:p-5">
             {checklist.map((item) => (
               <Button
                 key={item.key}
                 type="button"
                 variant="ghost"
-                className="h-auto w-full justify-start gap-3 bg-muted/40 px-3 py-2 text-left font-normal"
+                className="group h-auto w-full min-w-0 justify-start gap-3 whitespace-normal border-border/80 bg-card px-3 py-2.5 text-left font-normal hover:border-brand/30 hover:bg-brand-soft/50 focus-visible:border-brand/50 focus-visible:bg-brand-soft/50"
                 onClick={() => onSectionChange(item.section)}
               >
                 {item.done ? (
-                  <CheckCircle2 className="h-4 w-4 shrink-0 text-success-strong dark:text-success" />
+                  <CheckCircle2 className="h-4 w-4 shrink-0 fill-success-soft text-success-strong" />
                 ) : (
                   <Circle className="h-4 w-4 shrink-0 text-muted-foreground" />
                 )}
                 <span className="min-w-0 flex-1">
                   <span className="block font-medium">{uiText(item.title)}</span>
-                  <span className="block truncate text-xs text-muted-foreground">
+                  <span className="mt-0.5 block text-xs leading-5 text-muted-foreground [overflow-wrap:anywhere]">
                     {uiText(item.detail)}
                   </span>
                 </span>
-                <ArrowRight className="h-4 w-4 shrink-0 text-muted-foreground" />
+                <ArrowRight
+                  aria-hidden="true"
+                  className="text-muted-foreground transition-[color,transform] group-hover:text-brand-strong group-focus-visible:text-brand-strong motion-safe:group-hover:translate-x-0.5"
+                />
               </Button>
             ))}
           </CardContent>
@@ -348,7 +372,7 @@ function OverviewSection({
   )
 }
 
-function OverviewMetrics({ overview }: { overview: AdminOverview }) {
+function OverviewMetrics({ overview }: { overview?: AdminOverview }) {
   useUiLanguage()
 
   const {
@@ -360,36 +384,50 @@ function OverviewMetrics({ overview }: { overview: AdminOverview }) {
     activeMailboxes = 0,
     aliases = 0,
     unreadMessages = 0,
-  } = overview
+  } = overview ?? {}
   const metrics = [
-    { label: "用户", value: users },
-    { label: "域名", value: domains },
-    { label: "邮箱账号", value: mailboxes },
-    { label: "存储", value: formatBytes(storageBytes) },
-    { label: "活跃用户", value: activeUsers },
-    { label: "活跃邮箱", value: activeMailboxes },
-    { label: "别名转发", value: aliases },
-    { label: "未读邮件", value: unreadMessages },
+    { label: "用户", value: users, icon: Users },
+    { label: "域名", value: domains, icon: Globe2 },
+    { label: "邮箱账号", value: mailboxes, icon: Mailbox },
+    { label: "存储", value: formatBytes(storageBytes), icon: HardDrive },
+    { label: "活跃用户", value: activeUsers, icon: UserCheck },
+    { label: "活跃邮箱", value: activeMailboxes, icon: MailCheck },
+    { label: "别名转发", value: aliases, icon: Copy },
+    { label: "未读邮件", value: unreadMessages, icon: Mail },
   ]
   return (
-    <Card className="mb-6 overflow-hidden" data-overview-kpi>
-      <div className="grid grid-cols-2 sm:grid-cols-4">
+    <Card
+      className="@container mb-4 overflow-hidden sm:mb-5"
+      aria-hidden={!overview}
+      data-overview-kpi
+    >
+      <div className="grid grid-cols-2 @min-[36rem]:grid-cols-4">
         {metrics.map((metric, index) => (
           <div
             key={metric.label}
             data-overview-metric
             className={cn(
-              "border-border/70 px-4 py-3",
+              "min-w-0 border-border/80 px-3 py-2.5 @min-[36rem]:p-4 @min-[50rem]:px-5",
+              index < 4 && "bg-stats-soft/50",
               index % 2 === 1 && "border-l",
-              index % 4 !== 0 && "sm:border-l",
+              index % 4 !== 0 && "@min-[36rem]:border-l",
               index >= 2 && "border-t",
-              index < 4 && "sm:border-t-0"
+              index < 4 && "@min-[36rem]:border-t-0"
             )}
           >
-            <div className="text-xs leading-4 text-muted-foreground">{uiText(metric.label)}</div>
-            <div className="mt-1 truncate text-lg font-semibold tracking-tight tabular-nums sm:text-xl xl:text-2xl">
-              {typeof metric.value === "string" ? metric.value : uiText("{0}", [metric.value])}
+            <div className="flex items-center justify-between gap-2 text-xs font-medium leading-5 text-muted-foreground @min-[50rem]:text-sm">
+              {uiText(metric.label)}
+              <metric.icon aria-hidden="true" className="size-4 shrink-0 text-stats-strong" />
             </div>
+            {overview ? (
+              <div className="mt-1 text-xl font-semibold tracking-tight tabular-nums wrap-anywhere @min-[50rem]:text-2xl">
+                {typeof metric.value === "string" ? metric.value : uiText("{0}", [metric.value])}
+              </div>
+            ) : (
+              <div className="mt-1 flex h-7 items-center @min-[50rem]:h-8">
+                <Skeleton className="h-5 w-1/2 bg-border" />
+              </div>
+            )}
           </div>
         ))}
       </div>
@@ -453,12 +491,39 @@ function setupChecklist(
   ]
 }
 
-function DomainBadgeRow({ domain }: { domain: Domain }) {
+// 只分页展示 DNS。首次配置仍核对完整目录，其他概览请求完成时无需重绘整页域名。
+const OverviewDomains = React.memo(function OverviewDomains({ domains }: { domains: Domain[] }) {
   useUiLanguage()
-
+  const [page, setPage] = React.useState(1)
+  const slice = paginateSlice(domains, page)
+  React.useEffect(() => setPage(slice.page), [slice.page])
   return (
-    <div className="flex items-center justify-between gap-2 rounded-lg bg-muted/30 p-3">
-      <span className="min-w-0 flex-1 break-all font-medium">{domain.name}</span>
+    <div className="space-y-2">
+      <div className="text-xs font-semibold tracking-wide text-muted-foreground">
+        {uiText("DNS 状态")}
+      </div>
+      {slice.rows.length > 0 && (
+        <div className="divide-y divide-border/70 rounded-lg border border-border/80">
+          {slice.rows.map((domain) => (
+            <DomainBadgeRow key={domain.id} domain={domain} />
+          ))}
+        </div>
+      )}
+      {domains.length === 0 && <Empty text={uiText("暂无域名")} />}
+      <PaginationBar
+        page={slice.page}
+        totalPages={slice.totalPages}
+        totalItems={domains.length}
+        onPageChange={setPage}
+      />
+    </div>
+  )
+})
+
+function DomainBadgeRow({ domain }: { domain: Domain }) {
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5 px-3 py-2.5 text-sm">
+      <span className="min-w-0 max-w-full wrap-anywhere font-medium">{domain.name}</span>
       <StatusBadge tone={dnsTone(domain.dnsStatus)} className="shrink-0">
         {dnsStatusLabel(domain.dnsStatus)}
       </StatusBadge>

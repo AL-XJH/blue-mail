@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"errors"
 	"net/http"
@@ -211,7 +212,7 @@ func TestBackupRestoreRealArchiveAdmissionRecoveryAndPrivacy(t *testing.T) {
 		t.Fatal("concurrent recovery was admitted", err)
 	}
 	a.backupDownloadFile = func(ctx context.Context, d storage.Destination, object, hash, output string, opts storage.Options, c storage.Credentials) (storage.DownloadReceipt, error) {
-		if a.db.Stats().InUse != 0 || hash != source.Artifact.SHA256 || c.SecretAccessKey != "s3-synthetic-secret" || d.ID != req.DestinationID || opts.MaxBytes != int64(len(data)) {
+		if a.db.Stats().InUse != 0 || hash != source.Artifact.SHA256 || c.SecretAccessKey != "s3-synthetic-secret" || d.ID != req.DestinationID || opts.MaxBytes != int64(len(data)) || opts.ExpectedDownloadBytes != int64(len(data)) {
 			t.Fatal("download held business connection or used unbound source")
 		}
 		if err := os.WriteFile(output, data, 0o600); err != nil {
@@ -487,18 +488,20 @@ func TestBackupRestoreSQLiteMetadataContract(t *testing.T) {
 
 func TestBackupRestoreReadinessRequiresCommittedSuccess(t *testing.T) {
 	a := newTestApp(t)
-	_, req, data := restoreJobFixture(t, a)
+	_, req, _ := restoreJobFixture(t, a)
 	job, exec, err := a.admitBackupRestore(t.Context(), "synthetic-admin", req)
 	if err != nil || exec == nil {
 		t.Fatal(err)
 	}
-	defer clear(exec.Identity)
-	a.backupDownloadFile = func(_ context.Context, _ storage.Destination, _, hash, output string, _ storage.Options, _ storage.Credentials) (storage.DownloadReceipt, error) {
-		return storage.DownloadReceipt{SHA256: hash, Bytes: int64(len(data))}, os.WriteFile(output, data, 0o600)
-	}
-	// Simulate a process stopping after validation and before finishBackupUpload.
-	if code := a.executeBackupRestore(t.Context(), *exec); code != "" {
-		t.Fatal(code)
+	defer exec.clearSecrets()
+	// Older workers could stop after staging readiness but before completing
+	// the job. Their persisted records must remain safe across an upgrade.
+	if err := a.mutateBackupRetention(t.Context(), exec.Lease, job.ID, func(current *backupJob) error {
+		current.Phase = "decrypting"
+		current.Restore.Ready = true
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
 	staged, _, err := a.backupReadJob(t.Context(), job.ID)
 	if err != nil || !staged.Restore.Ready || staged.Status != "running" {
@@ -733,6 +736,244 @@ func TestBackupRestoreRechecksLeaseAfterDriveRefresh(t *testing.T) {
 			}
 			if files, err := os.ReadDir(a.config().BackupRestoreDir); err != nil || len(files) != 0 {
 				t.Fatal("workspace leaked", err)
+			}
+		})
+	}
+}
+
+func TestBackupWorkerPanicStopsHeartbeatAndCleansPrivateWorkspace(t *testing.T) {
+	for _, kind := range []string{"upload", "restore"} {
+		t.Run(kind, func(t *testing.T) {
+			a := newTestApp(t)
+			stopTestWorkers(a)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var worker context.Context
+			var run func()
+			var lease backupLease
+			if kind == "restore" {
+				_, req, _ := restoreJobFixture(t, a)
+				_, exec, err := a.admitBackupRestore(ctx, "actor", req)
+				if err != nil || exec == nil {
+					t.Fatal("restore admission", err)
+				}
+				lease = exec.Lease
+				a.backupDownloadFile = func(c context.Context, _ storage.Destination, _, _, _ string, _ storage.Options, _ storage.Credentials) (storage.DownloadReceipt, error) {
+					worker = c
+					panic("synthetic worker failure")
+				}
+				run = func() { a.runBackupRestore(ctx, *exec) }
+			} else {
+				entry, records, _ := backupJobFixture(t, a)
+				if _, err := a.enqueueBackupUpload(ctx, "actor", "worker-panic-test", entry.ID, []string{records[0].Config.ID}); err != nil {
+					t.Fatal(err)
+				}
+				claimed, err := a.claimBackupUpload(ctx)
+				if err != nil || claimed == nil {
+					t.Fatal("claim", err)
+				}
+				lease = *claimed
+				a.backupUploadFile = func(c context.Context, _ *os.File, _ string, _ storage.Config, _ storage.Options, _ func(string) (storage.Credentials, error)) (storage.Report, error) {
+					worker = c
+					panic("synthetic worker failure")
+				}
+				run = func() { a.runBackupUpload(ctx, lease) }
+			}
+			func() {
+				defer func() {
+					if recover() != "synthetic worker failure" {
+						t.Fatal("worker did not propagate failure")
+					}
+				}()
+				run()
+			}()
+			if worker == nil || worker.Err() != context.Canceled {
+				t.Error("orphaned heartbeat can renew failed job")
+			}
+			if kind == "restore" {
+				if entries, err := os.ReadDir(a.config().BackupRestoreDir); err != nil || len(entries) != 0 {
+					t.Error("failed restore retained unverified data", err)
+				}
+			}
+			a.setNow(func() time.Time { return lease.Until })
+			if next, err := a.claimBackupUpload(ctx); err != nil || next != nil {
+				t.Fatal("expired lease", err)
+			}
+			if job, _, err := a.backupReadJob(ctx, lease.ID); err != nil || job.Status != "interrupted" {
+				t.Fatal("failed job not recovered", err)
+			}
+		})
+	}
+}
+
+func TestBackupRestoreRechecksCapacityAtDispatch(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	ctx := t.Context()
+	_, req, _ := restoreJobFixture(t, a)
+	job, execution, err := a.admitBackupRestore(ctx, "actor", req)
+	if err != nil || execution == nil {
+		t.Fatal("admission", err)
+	}
+	root := a.config().BackupRestoreDir
+	for range backupRestoreWorkspaceLimit {
+		if _, err := os.MkdirTemp(root, "retained-"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	downloaded := false
+	a.backupDownloadFile = func(context.Context, storage.Destination, string, string, string, storage.Options, storage.Credentials) (storage.DownloadReceipt, error) {
+		downloaded = true
+		return storage.DownloadReceipt{}, errors.New("unexpected download")
+	}
+	a.runBackupRestore(ctx, *execution)
+	stored, _, err := a.backupReadJob(ctx, job.ID)
+	if err != nil || downloaded || stored.Status != "failed" || stored.ErrorCode != errBackupRestoreWorkspaceLimit.Error() || stored.Restore.Directory != "" || stored.Restore.Ready {
+		t.Fatalf("download=%t status=%s code=%s err=%v", downloaded, stored.Status, stored.ErrorCode, err)
+	}
+	entries, err := os.ReadDir(root)
+	if err != nil || len(entries) != backupRestoreWorkspaceLimit {
+		t.Fatal("changed retained workspaces", err)
+	}
+	for _, entry := range entries {
+		if !strings.HasPrefix(entry.Name(), "retained-") {
+			t.Fatal("unexpected workspace")
+		}
+	}
+}
+
+func TestBackupRestorePublishesOnlyWithFinalLeaseRelease(t *testing.T) {
+	for _, scenario := range []string{"success", "cancel", "expired"} {
+		t.Run(scenario, func(t *testing.T) {
+			a := newTestApp(t)
+			stopTestWorkers(a)
+			ctx := t.Context()
+			_, req, data := restoreJobFixture(t, a)
+			job, execution, err := a.admitBackupRestore(ctx, "actor", req)
+			if err != nil || execution == nil {
+				t.Fatal("admit", err)
+			}
+			worker := cloneTestApp(a)
+			worker.backupRestoreRequests = a.backupRestoreRequests
+			worker.backupDownloadFile = func(_ context.Context, _ storage.Destination, _, hash, output string, _ storage.Options, _ storage.Credentials) (storage.DownloadReceipt, error) {
+				return storage.DownloadReceipt{SHA256: hash, Bytes: int64(len(data))}, os.WriteFile(output, data, 0600)
+			}
+			// Inspect committed state from another connection before each write.
+			// Cancel at the publication boundary after real archive verification.
+			checked := false
+			beforeWrite := func() {
+				current, _, err := a.backupReadJob(ctx, job.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if current.Status == "running" && current.Restore.Ready {
+					t.Error("verified workspace was published separately from lease release")
+					if err := a.cancelBackupUpload(ctx, job.ID); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if checked || current.Phase != "decrypting" {
+					return
+				}
+				if _, err := os.Stat(filepath.Join(current.Restore.Root, current.Restore.Directory, "recovered", "READY")); err != nil {
+					t.Fatal("missing verified archive", err)
+				}
+				checked = true
+				switch scenario {
+				case "cancel":
+					if err := a.cancelBackupUpload(ctx, job.ID); err != nil {
+						t.Fatal(err)
+					}
+				case "expired":
+					a.setNow(func() time.Time { return execution.Lease.Until })
+				}
+			}
+			worker.db = sql.OpenDB(adminInterleavingConnector{a.db.Driver(), sqliteDSN(a.config().DBPath), beforeWrite})
+			worker.db.SetMaxOpenConns(1)
+			defer worker.db.Close()
+			worker.runBackupRestore(ctx, *execution)
+			if !checked {
+				t.Fatal("publication boundary not reached")
+			}
+			if scenario == "expired" {
+				if claimed, err := a.claimBackupUpload(ctx); err != nil || claimed != nil {
+					t.Fatal("recover expired lease", err)
+				}
+			}
+			stored, _, err := a.backupReadJob(ctx, job.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			registry, _, err := a.backupRegistry(ctx)
+			if err != nil || registry.Active != nil || registry.Success[req.DestinationID].JobID != req.SourceJobID {
+				t.Fatal("wrong lease or upload success", err)
+			}
+			entries, err := os.ReadDir(a.config().BackupRestoreDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if scenario == "success" {
+				if !stored.resultReady() || len(stored.Results) != 1 || len(entries) != 1 {
+					t.Fatalf("inconsistent publication: status=%s workspaces=%d", stored.Status, len(entries))
+				}
+			} else if stored.Restore.Ready || len(stored.Results) != 0 || len(entries) != 0 || !backupJobTerminal(stored.Status) {
+				t.Fatalf("uncommitted recovery leaked: status=%s workspaces=%d", stored.Status, len(entries))
+			}
+		})
+	}
+}
+
+func TestBackupRestoreAndDiscoveryFinishWithUnreadableDestinations(t *testing.T) {
+	for _, kind := range []string{"restore", "discover"} {
+		t.Run(kind, func(t *testing.T) {
+			a := newTestApp(t)
+			stopTestWorkers(a)
+			ctx := t.Context()
+			source, req, _ := restoreJobFixture(t, a)
+			var job backupJob
+			var run func()
+			if kind == "restore" {
+				admitted, execution, err := a.admitBackupRestore(ctx, "synthetic-admin", req)
+				if err != nil || execution == nil {
+					t.Fatal("admit restore", err)
+				}
+				job = admitted
+				run = func() { a.runBackupRestore(ctx, *execution) }
+			} else {
+				admitted, err := a.enqueueBackupDiscovery(ctx, "synthetic-admin", backupDiscoveryRequest{
+					DestinationID: req.DestinationID, DestinationsRevision: req.DestinationsRevision, RequestID: "unreadable-discovery-vault",
+				})
+				if err != nil {
+					t.Fatal("enqueue discovery", err)
+				}
+				lease, err := a.claimBackupUpload(ctx)
+				if err != nil || lease == nil || lease.ID != admitted.ID {
+					t.Fatal("claim discovery", err)
+				}
+				job = admitted
+				run = func() { a.runBackupUpload(ctx, *lease) }
+			}
+			const malformed = "synthetic unreadable destination state"
+			if _, err := a.db.ExecContext(ctx, "UPDATE system_settings SET value=? WHERE key=?", malformed, backupDestinationSetting); err != nil {
+				t.Fatal(err)
+			}
+			run()
+			stored, raw, err := a.backupReadJob(ctx, job.ID)
+			if err != nil || stored.Status != "failed" || stored.Phase != "completed" || stored.ErrorCode != "credentials_unavailable" || stored.WorkerToken != "" || stored.CompletedAt == nil {
+				t.Fatal("expected terminal credentials failure", stored.Status, stored.Phase, stored.ErrorCode, err)
+			}
+			if stored.Restore != nil && stored.Restore.Ready || stored.Discovery != nil && stored.Discovery.Ready || strings.Contains(raw, req.Identity) {
+				t.Fatal("failed job advertised readiness or exposed private identity")
+			}
+			registry, _, err := a.backupRegistry(ctx)
+			if err != nil || registry.Active != nil || registry.Success[req.DestinationID].JobID != source.ID {
+				t.Fatal("lease or previous upload receipt changed unexpectedly", err)
+			}
+			if raw, err := a.backupRaw(ctx, backupDestinationSetting); err != nil || raw != malformed {
+				t.Fatal("terminal write changed destination state", err)
+			}
+			if entries, err := os.ReadDir(a.config().BackupRestoreDir); err != nil || len(entries) != 0 {
+				t.Fatal("failed job left a recovery workspace", err)
 			}
 		})
 	}

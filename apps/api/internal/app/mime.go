@@ -13,11 +13,14 @@ import (
 	netmail "net/mail"
 	"net/smtp"
 	"net/textproto"
+	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"golang.org/x/text/unicode/bidi"
+	"golang.org/x/text/width"
 )
 
 const smtpSessionTimeout = 45 * time.Second
@@ -371,9 +374,10 @@ func (p mimeAttachmentPart) write(w *multipart.Writer, payload *mimePartWriter) 
 	if filename == "" {
 		filename = "attachment"
 	}
+	name, dispositionName := mimeFilenameParameters(filename)
 	disposition := "attachment"
 	headers := map[string]string{
-		"Content-Type":              contentType + ";" + mimeFilenameParameter("name", filename),
+		"Content-Type":              contentType + ";" + name,
 		"Content-Transfer-Encoding": "base64",
 	}
 	if p.inline() {
@@ -382,7 +386,7 @@ func (p mimeAttachmentPart) write(w *multipart.Writer, payload *mimePartWriter) 
 	if cid := p.cid; cid != "" {
 		headers["Content-ID"] = "<" + cid + ">"
 	}
-	headers["Content-Disposition"] = disposition + ";" + mimeFilenameParameter("filename", filename)
+	headers["Content-Disposition"] = disposition + ";" + dispositionName
 	part, err := w.CreatePart(textprotoMIMEHeader(headers))
 	if err != nil {
 		return err
@@ -390,11 +394,11 @@ func (p mimeAttachmentPart) write(w *multipart.Writer, payload *mimePartWriter) 
 	return payload.writeBytes(part, data)
 }
 
-// mimeFilenameParameter folds at parameter boundaries and uses RFC 2231
-// continuations for long values. Each encoded segment ends at a rune boundary.
-func mimeFilenameParameter(name, filename string) string {
-	const lineLimit = 78
+// Content-Type and Content-Disposition share the same fallback and escaped
+// bytes. Their parameter names leave different amounts of room for folding.
+func mimeFilenameParameters(filename string) (string, string) {
 	var fallback strings.Builder
+	fallback.Grow(len(filename))
 	for _, r := range filename {
 		switch {
 		case r < 0x20 || r == 0x7f:
@@ -409,11 +413,20 @@ func mimeFilenameParameter(name, filename string) string {
 	if ascii == "" {
 		ascii = "attachment"
 	}
-	// Allow for indentation, parameter name, equals sign, quotes and semicolon.
+	encoded := rfc5987Escape(filename)
+	return foldMIMEFilename("name", filename, ascii, encoded), foldMIMEFilename("filename", filename, ascii, encoded)
+}
+
+// RFC 2231 continuations must end on a rune boundary. Count the already escaped
+// bytes for each rune instead of re-encoding every rune for each header.
+func foldMIMEFilename(name, filename, ascii, encoded string) string {
+	const lineLimit = 78
 	ascii = truncateAttachmentFilename(ascii, lineLimit-len(name)-5)
 	var out strings.Builder
-	fmt.Fprintf(&out, "\r\n %s=\"%s\";", name, ascii)
-	encoded := rfc5987Escape(filename)
+	out.Grow(len(ascii) + len(encoded) + 2*len(name) + 24)
+	out.WriteString("\r\n " + name + "=\"")
+	out.WriteString(ascii)
+	out.WriteString("\";")
 	prefix := "\r\n " + name + "*=UTF-8''"
 	if len(prefix)-2+len(encoded) <= lineLimit {
 		out.WriteString(prefix)
@@ -421,23 +434,29 @@ func mimeFilenameParameter(name, filename string) string {
 		return out.String()
 	}
 	for segment := 0; len(filename) > 0; segment++ {
-		prefix := fmt.Sprintf(" %s*%d*=", name, segment)
+		prefix := " " + name + "*" + strconv.Itoa(segment) + "*="
 		if segment == 0 {
 			prefix += "UTF-8''"
 		}
 		out.WriteString("\r\n")
 		out.WriteString(prefix)
 		room := lineLimit - len(prefix) - 1 // Reserve space for the semicolon.
+		used := 0
 		for len(filename) > 0 {
 			_, n := utf8.DecodeRuneInString(filename)
-			encodedRune := rfc5987Escape(filename[:n])
-			if len(encodedRune) > room {
+			width := n
+			// Only ASCII unreserved bytes pass through. Every other byte is %HH.
+			if encoded[used] == '%' {
+				width *= 3
+			}
+			if used+width > room {
 				break
 			}
-			out.WriteString(encodedRune)
-			room -= len(encodedRune)
+			used += width
 			filename = filename[n:]
 		}
+		out.WriteString(encoded[:used])
+		encoded = encoded[used:]
 		if len(filename) > 0 {
 			out.WriteByte(';')
 		}
@@ -736,12 +755,10 @@ func sendSMTPMessage(client *smtp.Client, auth smtp.Auth, from string, recipient
 	return result, nil
 }
 
+var mailTextEscaper = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;", "\n", "<br>")
+
 func htmlEscape(s string) string {
-	s = strings.ReplaceAll(s, "&", "&amp;")
-	s = strings.ReplaceAll(s, "<", "&lt;")
-	s = strings.ReplaceAll(s, ">", "&gt;")
-	s = strings.ReplaceAll(s, "\n", "<br>")
-	return s
+	return mailTextEscaper.Replace(s)
 }
 
 // plainMailHTML 仅用于没有富文本的邮件。保留 p/br 结构供引用折叠和不支持
@@ -757,40 +774,262 @@ func plainMailHTML(text string) string {
 	// plaintext 让每个换行后的段落独立排版。只支持 dir 的客户端及再次
 	// 清洗过的邮件用首个强方向字符兜底（清洗策略不保留 dir=auto）。
 	dir := plainMailDirection(text)
-	const layout = "margin:0;line-height:1.65;white-space:pre-wrap;word-wrap:break-word;overflow-wrap:anywhere;text-align:start;unicode-bidi:plaintext;"
-	// 普通正文限制宽屏行长，颜色继承阅读器。对齐的报表用等宽字体并留足列宽。
-	typography := "font-family:system-ui,Segoe UI,Arial,sans-serif;font-size:1rem;max-width:72ch"
-	if plainMailHasColumns(text) {
-		typography = "font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:0.9375rem"
-	} else if dir == "rtl" {
-		typography += ";margin-left:auto"
+	const layout = "margin:0;white-space:pre-wrap;word-wrap:break-word;overflow-wrap:anywhere;text-align:start;unicode-bidi:plaintext;"
+	// 仅报表行使用中西文宽度为 2:1 的等宽字体，问候和签名仍按普通正文排版。
+	const prose = "line-height:1.65;font-family:system-ui,Segoe UI,Arial,sans-serif;font-size:1rem"
+	const columns = "line-height:1.55;font-family:Sarasa Mono SC,Noto Sans Mono CJK SC,ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:0.9375rem"
+	const frame = ";border:1px solid rgba(100,116,139,0.48);border-radius:0.5em;padding:0.55em 0.75em"
+	// 清洗后可能只继承 break-word，长编号仍会撑大 inline-block 的最小内容宽度。
+	// 扣除两侧 padding 和边框，不依赖客户端保留 box-sizing。
+	// 报表和引用独立排版，紧邻正文时也留出间距，不插入额外换行。
+	const blockStyle = `" style="display:inline-block;vertical-align:top;text-align:start;margin:0.18em 0;`
+	const reportStyle = `max-width:calc(100% - 1.5em - 2px);` + columns + frame + `">`
+	const spanEnd = "</span>"
+	typography := prose
+	blocks := plainMailColumnBlocks(text)
+	if len(blocks) == 0 {
+		typography += ";max-width:72ch"
+		if dir == "rtl" {
+			typography += ";margin-left:auto"
+		}
 	}
-	return `<p dir="` + dir + `" style="` + layout + typography + `">` + htmlEscape(text) + "</p>"
+	// 不拆开等宽报表。旧式回复需要保持 p/br 结构供阅读器折叠。
+	if len(blocks) == 1 && blocks[0].start == 0 && blocks[0].end == len(text) {
+		typography = columns + frame
+		if plainMailQuotedReport(text) {
+			typography = columns + ";" + plainMailQuoteStyle(dir)
+		}
+		blocks = nil
+	} else {
+		if strings.Contains(text, "> ") && !plainMailHasReplyHeader(text) {
+			blocks = plainMailQuotes(text, blocks)
+		}
+		blocks = plainMailSignature(text, blocks)
+	}
+	// 按实体和换行的实际增量预留容量，正文和标记只写入一次。
+	const start, style, end, closeTag = `<p dir="`, `" style="`, `">`, "</p>"
+	hasEntities := strings.Contains(text, "&") || strings.Contains(text, "<") || strings.Contains(text, ">")
+	if !hasEntities && !strings.Contains(text, "\n") {
+		return start + dir + style + layout + typography + end + text + closeTag
+	}
+	extra := 3*strings.Count(text, "\n") + len(blocks)*len(`<span dir="ltr`+blockStyle+reportStyle+spanEnd)
+	if hasEntities {
+		extra += 4*strings.Count(text, "&") + 3*(strings.Count(text, "<")+strings.Count(text, ">"))
+	}
+	var b strings.Builder
+	b.Grow(len(start+style+layout+end+closeTag) + len(dir) + len(typography) + len(text) + extra)
+	b.WriteString(start)
+	b.WriteString(dir)
+	b.WriteString(style + layout)
+	b.WriteString(typography)
+	b.WriteString(end)
+	if len(blocks) != 0 {
+		offset := 0
+		for _, block := range blocks {
+			_, _ = mailTextEscaper.WriteString(&b, text[offset:block.start])
+			content := text[block.start:block.end]
+			blockDir := plainMailDirection(content)
+			b.WriteString(`<span dir="`)
+			b.WriteString(blockDir)
+			b.WriteString(blockStyle)
+			switch {
+			case block.kind == plainSignature:
+				b.WriteString("max-width:100%;padding-top:0.35em;font-size:0.9375rem;line-height:1.55" + end)
+			case block.kind == plainQuote || plainMailQuotedReport(content):
+				if block.kind != plainQuote {
+					b.WriteString(columns + ";")
+				}
+				b.WriteString(plainMailQuoteStyle(blockDir))
+				b.WriteString(end)
+			default:
+				b.WriteString(reportStyle)
+			}
+			_, _ = mailTextEscaper.WriteString(&b, content)
+			b.WriteString(spanEnd)
+			offset = block.end
+		}
+		_, _ = mailTextEscaper.WriteString(&b, text[offset:])
+	} else if !hasEntities {
+		for {
+			line, rest, ok := strings.Cut(text, "\n")
+			b.WriteString(line)
+			if !ok {
+				break
+			}
+			b.WriteString("<br>")
+			text = rest
+		}
+	} else {
+		_, _ = mailTextEscaper.WriteString(&b, text)
+	}
+	b.WriteString(closeTag)
+	return b.String()
 }
 
-// 连续两行都有制表符分列，或第二列的左边缘或右边缘对齐。忽略段首缩进和行尾空格。
-func plainMailHasColumns(text string) bool {
-	if !strings.Contains(text, "\t") && !strings.Contains(text, "  ") {
+type plainMailBlockKind uint8
+
+const (
+	plainReport plainMailBlockKind = iota
+	plainQuote
+	plainSignature
+)
+
+type plainMailBlock struct {
+	start, end int
+	kind       plainMailBlockKind
+}
+
+// 只为末尾独占一行的「-- 」及其后的短签名留白。保留原分隔符和末尾换行，
+// 不覆盖报表、引用或阅读器依赖 p/br 折叠的旧式回复。
+func plainMailSignature(text string, blocks []plainMailBlock) []plainMailBlock {
+	const separator = "\n-- \n"
+	tail := max(0, len(text)-1024)
+	i := strings.LastIndex(text[tail:], separator)
+	if i < 0 || len(blocks) >= maxPlainMailBlocks {
+		return blocks
+	}
+	i += tail
+	if len(blocks) > 0 && blocks[len(blocks)-1].end > i {
+		return blocks
+	}
+	signature := strings.TrimRight(text[i+len(separator):], "\n")
+	if strings.TrimSpace(signature) == "" || strings.Count(signature, "\n") >= 6 ||
+		strings.TrimSpace(text[:i]) == "" || plainMailHasReplyHeader(text) {
+		return blocks
+	}
+	return append(blocks, plainMailBlock{start: i + 1, end: i + len(separator) + len(signature), kind: plainSignature})
+}
+
+// 报表优先按列排版。只有整段都有明确的引用前缀，才用引用侧线替代四边框。
+func plainMailQuotedReport(text string) bool {
+	if !strings.HasPrefix(text, ">") {
 		return false
 	}
-	prevStart, prevEnd := 0, 0
 	for line := range strings.SplitSeq(text, "\n") {
-		line = strings.Trim(line, " \t")
+		rest := strings.TrimLeft(line, ">")
+		if rest == line || !strings.HasPrefix(rest, " ") || strings.TrimSpace(rest) == "" {
+			return false
+		}
+	}
+	return true
+}
+
+// 仅包住行首有明确引用前缀的连续行。保留符号，关闭样式、复制或重新
+// 提取纯文本时仍能区分层级。按引文本身的阅读方向放置起始侧竖线。
+func plainMailQuoteStyle(dir string) string {
+	const style = `max-width:calc(100% - 1.5em - 3px);padding:0.4em 0.75em;border-radius:0.45em;background-color:rgba(100,116,139,0.12);border-style:solid;border-color:rgba(90,136,197,0.9);border-width:`
+	if dir == "rtl" {
+		return style + `0 3px 0 0`
+	}
+	return style + `0 0 0 3px`
+}
+
+const maxPlainMailBlocks = 32
+
+func plainMailQuotes(text string, reports []plainMailBlock) []plainMailBlock {
+	var blocks []plainMailBlock
+	offset, next := 0, 0
+	for offset < len(text) {
+		if next < len(reports) && reports[next].start == offset {
+			blocks = append(blocks, reports[next])
+			offset = reports[next].end + 1
+			next++
+			continue
+		}
+		line, _, _ := strings.Cut(text[offset:], "\n")
+		end := offset + len(line)
+		if strings.HasPrefix(line, ">") {
+			rest := strings.TrimLeft(line, ">")
+			n := len(blocks)
+			continuation := n > 0 && blocks[n-1].kind == plainQuote && blocks[n-1].end == offset-1
+			if continuation && (rest == "" || strings.HasPrefix(rest, " ")) {
+				blocks[n-1].end = end
+			} else if strings.HasPrefix(rest, " ") && strings.TrimSpace(rest) != "" {
+				if n+len(reports)-next >= maxPlainMailBlocks {
+					return reports
+				}
+				blocks = append(blocks, plainMailBlock{start: offset, end: end, kind: plainQuote})
+			}
+		}
+		offset = end + 1
+	}
+	return blocks
+}
+
+// 与阅读器的旧式回复标题一致。报表中的分列横线也常含有「----- 」。
+func plainMailHasReplyHeader(text string) bool {
+	return strings.Contains(text, "----- ") && (strings.Contains(text, "----- 原始邮件 -----") ||
+		strings.Contains(text, "----- 原始郵件 -----") || strings.Contains(text, "----- Original Message -----"))
+}
+
+// 相邻数据行都有制表符分列，或第二列的左边缘或右边缘对齐。缩进占列，但不作为分隔符。
+func plainMailColumnBlocks(text string) []plainMailBlock {
+	if !strings.Contains(text, "\t") && !strings.Contains(text, "  ") {
+		return nil
+	}
+	var blocks []plainMailBlock
+	prevStart, prevEnd := 0, 0
+	previous, previousEnd, offset := 0, 0, 0
+	for line := range strings.SplitSeq(text, "\n") {
+		lineEnd := offset + len(line)
+		line = strings.TrimRight(line, " \t")
+		content := strings.TrimLeft(line, " \t")
+		// 两行之间允许一条分隔线，仍须由上下两行确认列对齐。签名分隔符「-- 」除外。
+		if prevStart != 0 && offset == previousEnd+1 &&
+			(strings.HasPrefix(content, "---") || strings.HasPrefix(content, "===") || strings.HasPrefix(content, "───")) &&
+			strings.Trim(content, "-=─ \t") == "" {
+			offset = lineEnd + 1
+			continue
+		}
 		start, end := 0, 0
-		if strings.ContainsRune(line, '\t') {
+		if strings.ContainsRune(content, '\t') {
 			start = -1
-		} else if i := strings.Index(line, "  "); i >= 0 {
-			rest := strings.TrimLeft(line[i:], " ")
+		} else if i := strings.Index(content, "  "); i >= 0 {
+			rest := strings.TrimLeft(content[i:], " ")
 			field, _, _ := strings.Cut(rest, " ")
-			start = utf8.RuneCountInString(line[:len(line)-len(rest)])
-			end = start + utf8.RuneCountInString(field)
+			start = plainMailCellWidth(line[:len(line)-len(rest)])
+			end = start + plainMailCellWidth(field)
 		}
 		if (start != 0 && start == prevStart) || (end != 0 && end == prevEnd) {
-			return true
+			// 阅读器仅折叠 p/br 构成的旧式引用。限制分段数，避免大量短行使 HTML 膨胀。
+			if len(blocks) == 0 && plainMailHasReplyHeader(text) {
+				return []plainMailBlock{{end: len(text)}}
+			}
+			if n := len(blocks); n > 0 && blocks[n-1].end == previousEnd {
+				blocks[n-1].end = lineEnd
+			} else {
+				if n >= maxPlainMailBlocks {
+					return []plainMailBlock{{end: len(text)}}
+				}
+				blocks = append(blocks, plainMailBlock{start: previous, end: lineEnd})
+			}
 		}
 		prevStart, prevEnd = start, end
+		previous, previousEnd, offset = offset, lineEnd, lineEnd+1
 	}
-	return false
+	return blocks
+}
+
+// 只估算等宽报表的列位置，不改写正文或展开制表符。
+func plainMailCellWidth(s string) int {
+	cells := 0
+	for _, r := range s {
+		switch {
+		case r == '\t':
+			cells += 8 - cells%8
+		case r < utf8.RuneSelf:
+			cells++
+		case unicode.Is(unicode.Mn, r), unicode.Is(unicode.Me, r), unicode.Is(unicode.Cf, r):
+			continue
+		default:
+			cells++
+			switch width.LookupRune(r).Kind() {
+			case width.EastAsianWide, width.EastAsianFullwidth:
+				cells++
+			}
+		}
+	}
+	return cells
 }
 
 func plainMailDirection(text string) string {

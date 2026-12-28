@@ -17,6 +17,14 @@ func runVerifyNative(ctx context.Context, args []string, stdout, stderr io.Write
 	return runVerifyNativeWithVerifier(ctx, args, stdout, app.VerifyNativeRuntime)
 }
 
+func nativeVerificationReceipt(terminal bool) string {
+	if terminal {
+		return "Native runtime database and installed plan verified.\n" +
+			"  No migrations, services or workers started."
+	}
+	return "Verified native runtime database and installed plan; no migrations, services or workers started."
+}
+
 func runVerifyNativeWithVerifier(ctx context.Context, args []string, stdout io.Writer, verify func(context.Context, app.Config, string) error) error {
 	flags := flag.NewFlagSet("verify-native", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
@@ -45,7 +53,7 @@ func runVerifyNativeWithVerifier(ctx context.Context, args []string, stdout io.W
 		}
 		return errors.New("runtime native database and installed files do not form the verified activated restore pair")
 	}
-	if _, err := fmt.Fprintln(stdout, "Verified native runtime database and installed plan; no migrations, services or workers started."); err != nil {
+	if _, err := fmt.Fprintln(stdout, nativeVerificationReceipt(isReportTerminal(stdout))); err != nil {
 		return errors.New("native runtime pair verified but cannot write verification receipt")
 	}
 	return nil

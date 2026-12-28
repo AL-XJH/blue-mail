@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 
+	"blue-mail-api/internal/backup/storage"
 	"github.com/go-chi/chi/v5"
 )
 
@@ -24,6 +25,8 @@ func (a *App) backupError(w http.ResponseWriter, err error) {
 		respondError(w, http.StatusConflict, errBackupRestoreFinished.Error())
 	case errors.Is(err, errBackupRestoreSource):
 		respondError(w, http.StatusConflict, errBackupRestoreSource.Error())
+	case errors.Is(err, storage.ErrRecoveryIndexTimeTie):
+		respondError(w, http.StatusConflict, "backup_recovery_point_ambiguous")
 	case errors.Is(err, errBackupExecution):
 		a.log.Error("backup request failed", "error", err)
 		respondError(w, http.StatusServiceUnavailable, errBackupExecution.Error())

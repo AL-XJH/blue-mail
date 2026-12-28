@@ -11,10 +11,12 @@ import (
 
 // externalIMAPFolderStateRow 是 external_imap_folder_states 里的一行。
 type externalIMAPFolderStateRow struct {
-	RemoteFolder  string
-	LocalFolderID string
-	UIDValidity   uint32
-	LastUID       uint32
+	RemoteFolder      string
+	LocalFolderID     string
+	UIDValidity       uint32
+	LastUID           uint32
+	RescanUIDValidity uint32
+	UpdatedAt         string
 }
 
 const externalIMAPDetachedFolderSuffix = "（远端已删除）"
@@ -102,7 +104,9 @@ func (a *App) reconcileExternalIMAPFolders(ctx context.Context, account external
 		liveFolders = append(liveFolders, folder)
 	}
 	var gone []externalIMAPFolderStateRow
-	for _, state := range states {
+	current := make(map[string]*externalIMAPFolderStateRow, len(states))
+	for i, state := range states {
+		current[state.RemoteFolder] = &states[i]
 		if _, ok := live[state.RemoteFolder]; !ok {
 			gone = append(gone, state)
 		}
@@ -144,7 +148,8 @@ func (a *App) reconcileExternalIMAPFolders(ctx context.Context, account external
 	}
 	for i, state := range gone {
 		if j, ok := renames[i]; ok {
-			a.renameExternalIMAPFolderState(ctx, account, state, liveFolders[j].Name)
+			target := liveFolders[j].Name
+			a.renameExternalIMAPFolderState(ctx, account, state, target, current[target])
 			continue
 		}
 		if state.UIDValidity == 0 {
@@ -159,7 +164,7 @@ func (a *App) reconcileExternalIMAPFolders(ctx context.Context, account external
 }
 
 func (a *App) externalIMAPFolderStates(ctx context.Context, accountID string) ([]externalIMAPFolderStateRow, error) {
-	rows, err := a.db.QueryContext(ctx, `SELECT remote_folder, COALESCE(local_folder_id,''), uid_validity, last_uid
+	rows, err := a.db.QueryContext(ctx, `SELECT remote_folder, COALESCE(local_folder_id,''), uid_validity, last_uid, rescan_uid_validity, updated_at
 		FROM external_imap_folder_states WHERE account_id=?`, accountID)
 	if err != nil {
 		return nil, err
@@ -168,12 +173,9 @@ func (a *App) externalIMAPFolderStates(ctx context.Context, accountID string) ([
 	var out []externalIMAPFolderStateRow
 	for rows.Next() {
 		var row externalIMAPFolderStateRow
-		var uidValidity, lastUID int64
-		if err := rows.Scan(&row.RemoteFolder, &row.LocalFolderID, &uidValidity, &lastUID); err != nil {
+		if err := rows.Scan(&row.RemoteFolder, &row.LocalFolderID, &row.UIDValidity, &row.LastUID, &row.RescanUIDValidity, &row.UpdatedAt); err != nil {
 			return nil, err
 		}
-		row.UIDValidity = uint32(uidValidity)
-		row.LastUID = uint32(lastUID)
 		out = append(out, row)
 	}
 	return out, rows.Err()
@@ -222,10 +224,21 @@ func (a *App) deleteExternalIMAPRenameConflicts(ctx context.Context, tx *sql.Tx,
 	return ids, nil
 }
 
+// 进程锁无法阻止其他实例先改名或推进游标。先在事务里按快照修改状态行，
+// 失配即回滚，不能继续清理镜像文件夹、映射和重试记录。
+func (state externalIMAPFolderStateRow) mutate(ctx context.Context, tx *sql.Tx, accountID, statement string, args ...any) error {
+	args = append(args, accountID, state.RemoteFolder, state.LocalFolderID, state.UIDValidity, state.LastUID, state.RescanUIDValidity, state.UpdatedAt)
+	res, err := tx.ExecContext(ctx, statement+externalIMAPCursorGuard+" AND updated_at=?", args...)
+	if err != nil {
+		return err
+	}
+	return checkExternalIMAPCursorWrite(res)
+}
+
 // renameExternalIMAPFolderState 把旧名字的状态行、映射、待重试、墓碑、隐藏标记一起
 // 挪到新名字下。映射必须跟着挪：UIDVALIDITY 没变意味着 UID 仍然指向同一封信，
 // 挪过去之后移动 / 删除 / 写标记立刻就能打到新名字上，不用重下一遍邮件。
-func (a *App) renameExternalIMAPFolderState(ctx context.Context, account externalIMAPAccountRecord, state externalIMAPFolderStateRow, target string) {
+func (a *App) renameExternalIMAPFolderState(ctx context.Context, account externalIMAPAccountRecord, state externalIMAPFolderStateRow, target string, previous *externalIMAPFolderStateRow) {
 	now := a.now().UTC().Format(time.RFC3339Nano)
 	tx, err := a.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -234,9 +247,15 @@ func (a *App) renameExternalIMAPFolderState(ctx context.Context, account externa
 	}
 	defer func() { _ = tx.Rollback() }()
 	var orphanLocalFolderID string
-	err = tx.QueryRowContext(ctx, `SELECT COALESCE(local_folder_id,'') FROM external_imap_folder_states WHERE account_id=? AND remote_folder=?`,
-		account.ID, target).Scan(&orphanLocalFolderID)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+	if previous != nil {
+		if err := previous.mutate(ctx, tx, account.ID, "DELETE FROM external_imap_folder_states"); err != nil {
+			a.log.Warn("external imap rename target changed", "account", account.ID, "folder", target, "error", err)
+			return
+		}
+		orphanLocalFolderID = previous.LocalFolderID
+	}
+	// 快照中没有目标，若它刚被创建则主键冲突也会让整个改名回滚。
+	if err := state.mutate(ctx, tx, account.ID, "UPDATE external_imap_folder_states SET remote_folder=?,updated_at=?", target, now); err != nil {
 		a.log.Warn("external imap folder rename failed", "account", account.ID, "from", state.RemoteFolder, "to", target, "error", err)
 		return
 	}
@@ -281,15 +300,6 @@ func (a *App) renameExternalIMAPFolderState(ctx context.Context, account externa
 		return
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE external_imap_messages SET remote_folder=?, updated_at=? WHERE account_id=? AND remote_folder=?`,
-		target, now, account.ID, state.RemoteFolder); err != nil {
-		a.log.Warn("external imap folder rename failed", "account", account.ID, "from", state.RemoteFolder, "to", target, "error", err)
-		return
-	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM external_imap_folder_states WHERE account_id=? AND remote_folder=?`, account.ID, target); err != nil {
-		a.log.Warn("external imap folder rename failed", "account", account.ID, "from", state.RemoteFolder, "to", target, "error", err)
-		return
-	}
-	if _, err := tx.ExecContext(ctx, `UPDATE external_imap_folder_states SET remote_folder=?, updated_at=? WHERE account_id=? AND remote_folder=?`,
 		target, now, account.ID, state.RemoteFolder); err != nil {
 		a.log.Warn("external imap folder rename failed", "account", account.ID, "from", state.RemoteFolder, "to", target, "error", err)
 		return
@@ -437,6 +447,10 @@ func (a *App) detachExternalIMAPFolder(ctx context.Context, account externalIMAP
 		return
 	}
 	defer func() { _ = tx.Rollback() }()
+	if err := state.mutate(ctx, tx, account.ID, "DELETE FROM external_imap_folder_states"); err != nil {
+		a.log.Warn("external imap folder detach skipped", "account", account.ID, "folder", state.RemoteFolder, "error", err)
+		return
+	}
 	var localName string
 	if state.LocalFolderID != "" {
 		err := tx.QueryRowContext(ctx, `SELECT name FROM folders WHERE id=? AND mailbox_id=?`, state.LocalFolderID, account.MailboxID).Scan(&localName)
@@ -464,7 +478,6 @@ func (a *App) detachExternalIMAPFolder(ctx context.Context, account externalIMAP
 		query string
 		args  []any
 	}{
-		{`DELETE FROM external_imap_folder_states WHERE account_id=? AND remote_folder=?`, []any{account.ID, state.RemoteFolder}},
 		{`DELETE FROM external_imap_messages WHERE account_id=? AND remote_folder=?`, []any{account.ID, state.RemoteFolder}},
 		{`DELETE FROM external_imap_pending_fetches WHERE account_id=? AND remote_folder=?`, []any{account.ID, state.RemoteFolder}},
 		{`DELETE FROM external_imap_deleted_messages WHERE account_id=? AND remote_folder=?`, []any{account.ID, state.RemoteFolder}},

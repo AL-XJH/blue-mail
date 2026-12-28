@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -14,7 +15,7 @@ import (
 	"time"
 )
 
-func fileCollectionFixture(t *testing.T) (string, string, *os.Root, *os.Root) {
+func fileCollectionFixture(t testing.TB) (string, string, *os.Root, *os.Root) {
 	t.Helper()
 	source, output := t.TempDir(), t.TempDir()
 	for _, dir := range []string{filepath.Join(source, "nested"), filepath.Join(output, "nested")} {
@@ -304,6 +305,33 @@ func TestCopyFilesBindsExpectedInventoryIdentitySizeAndTime(t *testing.T) {
 				entries, err := os.ReadDir(filepath.Join(output, "nested"))
 				if err != nil || len(entries) != 0 {
 					t.Fatal("stale observation created an output", err)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkCopyFilesVerified(b *testing.B) {
+	for _, size := range []int{2048, 256 << 10} {
+		b.Run(fmt.Sprint(size), func(b *testing.B) {
+			dir, _, src, dst := fileCollectionFixture(b)
+			data := bytes.Repeat([]byte("test"), size/4)
+			if err := os.WriteFile(filepath.Join(dir, "input"), data, 0600); err != nil {
+				b.Fatal(err)
+			}
+			hash := sha256.Sum256(data)
+			digest := hex.EncodeToString(hash[:])
+			files := []FileMapping{{Source: "input", Destination: "nested/output"}}
+			limits := FileLimits{MaxBytes: int64(size), MaxEntries: 1}
+			b.SetBytes(int64(size))
+			b.ReportAllocs()
+			for b.Loop() {
+				items, err := CopyFiles(b.Context(), src, dst, files, limits)
+				if err != nil || len(items) != 1 || items[0].SHA256 != digest {
+					b.Fatal("verified copy failed", err)
+				}
+				if err := dst.Remove(files[0].Destination); err != nil {
+					b.Fatal(err)
 				}
 			}
 		})

@@ -1,5 +1,8 @@
+import { DraftRevision } from "./draft-revision"
+import type { DraftPayload } from "./api-types"
 import assert from "node:assert/strict"
 import { test } from "node:test"
+import { ApiError } from "./ui-errors"
 import { resolveMissingAttachments } from "./compose-types"
 import {
   confirmedDraftReplacement,
@@ -8,6 +11,7 @@ import {
   prepareDraftAttachments,
   prepareDraftSave,
   removeDraftFiles,
+  savePreparedDraft,
 } from "./draft-attachments"
 
 const original = new File(["one"], "one.txt")
@@ -198,4 +202,204 @@ test("oversized forwarded groups preserve the body without encoding or replacing
   const retry = await prepareDraftAttachments([added], previous, false, read, added.size)
   assert.deepEqual(retry, { saved: true, attachments: [await encode(added)] })
   assert.equal(reads, 1)
+})
+
+const draftText = {
+  mailboxId: "box",
+  to: [],
+  cc: [],
+  bcc: [],
+  text: "keep this",
+  html: "",
+  subject: "subject",
+  clientToken: "draft-token",
+}
+const savedText = {
+  ...draftText,
+  id: "draft",
+  folder: "Drafts",
+  bodyText: draftText.text,
+  imapModseq: 12,
+}
+const tooBig = new ApiError(413, "encoded draft too large")
+
+test("a 413 retries just the draft text with the same token or revision and confirms preserved IDs", async () => {
+  const prepared = await prepareDraftAttachments([added], undefined, false, encode)
+  for (const id of ["", "draft"]) {
+    const revision = id ? new DraftRevision(11, ["existing"]) : new DraftRevision()
+    const base = id ? { ...draftText, baseModseq: 11 } : draftText
+    const requests: DraftPayload[] = []
+    const result = await savePreparedDraft(base, prepared, (payload) => {
+      requests.push(payload)
+      return revision.save(
+        async () => {
+          if (payload.attachments) throw tooBig
+          const existing = {
+            id: "existing",
+            messageId: "draft",
+            filename: "one.txt",
+            sizeBytes: 3,
+            contentType: "text/plain",
+            createdAt: "",
+          }
+          return { ...savedText, attachments: id ? [existing] : [] }
+        },
+        payload,
+        id
+      )
+    })
+    assert.deepEqual(requests, [{ ...base, attachments: prepared.attachments }, base])
+    assert.equal("attachments" in requests[1], false)
+    assert.equal(revision.confirmedVersion, 12)
+    assert.deepEqual(result.prepared, { saved: false, overLimit: true })
+    assert.equal(confirmedDraftReplacement(id, result.prepared), false)
+    assert.equal(prepared.saved, true)
+  }
+})
+
+test("a text-only fallback cannot confirm another window's changed attachment set", async () => {
+  const revision = new DraftRevision(11, ["existing"])
+  const prepared = await prepareDraftAttachments([added], undefined, false, encode)
+  await assert.rejects(
+    savePreparedDraft(draftText, prepared, (payload) =>
+      revision.save(
+        async () => {
+          if (payload.attachments) throw tooBig
+          return savedText
+        },
+        payload,
+        "draft"
+      )
+    ),
+    /附件/
+  )
+  assert.equal(revision.requiresCopy, true)
+})
+
+test("autosave never loops on 413 or bypasses a conflict, canceled save, or empty upload", async () => {
+  const upload = await prepareDraftAttachments([added], undefined, false, encode)
+  for (const [base, prepared, error, expected] of [
+    [draftText, upload, tooBig, 2],
+    [draftText, upload, new ApiError(409, "conflict"), 1],
+    [draftText, upload, new TypeError("connection lost"), 1],
+    [draftText, upload, new ApiError(403, "permission"), 1],
+    [draftText, await prepareDraftAttachments([], [added], false, encode), tooBig, 1],
+    [draftText, { saved: false }, tooBig, 1],
+    [{ ...draftText, subject: "", text: "" }, upload, tooBig, 1],
+  ] as const) {
+    let calls = 0
+    await assert.rejects(
+      savePreparedDraft(base, prepared, async () => {
+        calls++
+        throw error
+      }),
+      error
+    )
+    assert.equal(calls, expected)
+  }
+  let permitted = true
+  let writes = 0
+  await assert.rejects(
+    savePreparedDraft(draftText, upload, async () => {
+      if (!permitted) throw new Error("closed")
+      writes++
+      permitted = false
+      throw tooBig
+    }),
+    /closed/
+  )
+  assert.equal(writes, 1)
+})
+
+const body: DraftPayload = {
+  ...draftText,
+  subject: "note",
+  text: "edited",
+  html: "",
+  baseModseq: 7,
+}
+
+test("a rejected MIME upload can save the body at the original version without replacing files", async () => {
+  const revision = new DraftRevision(7, ["original"])
+  const prepared = await prepareDraftAttachments([added], [original], false, encode)
+  const calls: DraftPayload[] = []
+  const result = await savePreparedDraft(body, prepared, (payload) => {
+    calls.push(payload)
+    return revision.save(
+      async () => {
+        if (payload.attachments) throw new ApiError(413, "too large")
+        return {
+          ...body,
+          id: "draft",
+          mailboxId: "box",
+          folder: "Drafts",
+          bodyText: body.text,
+          imapModseq: 8,
+          attachments: [
+            {
+              id: "original",
+              createdAt: "",
+              messageId: "draft",
+              filename: original.name,
+              sizeBytes: original.size,
+              contentType: "text/plain",
+            },
+          ],
+        }
+      },
+      payload,
+      "draft"
+    )
+  })
+  assert.deepEqual(calls, [{ ...body, attachments: [await encode(added)] }, body])
+  assert.equal(revision.confirmedVersion, 8)
+  assert.equal(result.saved.bodyText, body.text)
+  assert.deepEqual(result.prepared, { saved: false, overLimit: true })
+  assert.equal(confirmedDraftReplacement("draft", result.prepared), false)
+})
+
+test("body fallback is bounded, checks access again and never retries uncertain or empty uploads", async () => {
+  const upload = await prepareDraftAttachments([added], undefined, false, encode)
+  for (const status of [403, 409, 413, 500]) {
+    for (const prepared of [upload, { saved: true, attachments: [] }, { saved: false }]) {
+      let checks = 0
+      const retry = status === 413 && prepared === upload
+      await assert.rejects(
+        savePreparedDraft(body, prepared, async () => {
+          if (++checks === 2) throw new Error("access revoked")
+          throw new ApiError(status, "rejected")
+        }),
+        (error) =>
+          retry
+            ? error instanceof Error && error.message === "access revoked"
+            : error instanceof ApiError && error.status === status
+      )
+      assert.equal(checks, retry ? 2 : 1)
+    }
+  }
+})
+
+test("delivery encoding is reusable only for the exact file snapshot after draft protections", async () => {
+  const files = [original]
+  const delivery = { files, attachments: [await encode(original)] }
+  let reads = 0
+  const read = async (file: File) => {
+    reads++
+    return encode(file)
+  }
+  const prepare = (current: File[], saved?: File[], missing = false, limit = 0) =>
+    prepareDraftAttachments(current, saved, missing, read, limit, delivery)
+  assert.deepEqual(await prepare(files, files), { saved: true })
+  assert.deepEqual(await prepare(files, undefined, true), { saved: false })
+  assert.deepEqual(await prepare(files, undefined, false, 1), { saved: false, overLimit: true })
+  assert.equal((await prepare(files)).attachments, delivery.attachments)
+  assert.equal(reads, 0)
+  const namesake = new File(["two"], original.name)
+  assert.deepEqual((await prepare([namesake])).attachments, [await encode(namesake)])
+  assert.equal(reads, 1)
+  assert.deepEqual(
+    (await prepareDraftAttachments(files, undefined, false, read)).attachments,
+    delivery.attachments
+  )
+  assert.equal(reads, 2)
 })

@@ -1,5 +1,28 @@
-// 仅在打开普通网页时提供断网提示。不存储页面、请求地址、邮件或 API 响应。
-const pages = new Set(["/", "/mail", "/mail/starred", "/login", "/register", "/profile", "/admin"])
+// 修改静态离线壳时递增版本并更新对应的完整性摘要（pwa-shell.test.tsx 校验）。
+const cachePrefix = "blue-mail-offline-"
+const cacheName = cachePrefix + "v5"
+// 只预缓存完整性校验通过的静态资源。
+const shell = new Map([
+  ["/apple-touch-icon.png", "sha256-Goj5/BrnyyzkXQCQaTbnedrD5HeN3rmtQrd9KXdvDLY="],
+  ["/icon-192.png", "sha256-nAKRwaze+wV8kgJ0AVcqKnErlPht+kw7NBNSCfXy3Wo="],
+  ["/icon-512.png", "sha256-j1pdUOlP7hav217NO6THSR9T4WTVuJN0LI022z1BI3w="],
+  ["/manifest.webmanifest", "sha256-xl+WsDdq+utJuUjMf5YDl++FeCTbbL/ZPh7bgRApBPA="],
+  ["/maskable-512.png", "sha256-/xETeYFx6aEFq/3ll9KmtJsux8j7bPW+ooAnUQUID2c="],
+  ["/offline.html", "sha256-GvJgxMk52l/rhb3HHQEFOKIfviPR8Pm3yYlJ7De57eY="],
+  ["/offline.js", "sha256-SdVqrqpG7ov/YtNAwpBy8hAIULQRQkW1haow2w5bGRA="],
+  ["/pwa-192.png", "sha256-BczER95IGcIFcEJFGve4CXKWLRNQN5gnRiE6J0Fh5wQ="],
+  ["/pwa-512.png", "sha256-VzgJsm9Deb4odIDHwZBiVtbsWLVrkW30Quk49tb3+UY="],
+])
+const pages = new Set([
+  "/",
+  "/index.html",
+  "/login",
+  "/register",
+  "/mail",
+  "/mail/starred",
+  "/profile",
+  "/admin",
+])
 
 function matchesPage(pathname) {
   try {
@@ -16,14 +39,71 @@ function matchesPage(pathname) {
   }
 }
 
+self.addEventListener("install", (event) => {
+  // 唯一的缓存写入点。固定 URL、无凭据、拒绝重定向，整组成功才安装。
+  const requests = Array.from(
+    shell,
+    ([path, integrity]) =>
+      new Request(new URL(path, self.location.origin), {
+        cache: "no-store",
+        integrity,
+        credentials: "omit",
+        mode: "same-origin",
+        redirect: "error",
+        referrerPolicy: "no-referrer",
+      })
+  )
+  event.waitUntil(caches.open(cacheName).then((cache) => cache.addAll(requests)))
+})
+
+self.addEventListener("activate", (event) => {
+  event.waitUntil(
+    (async () => {
+      const keys = await caches.keys()
+      await Promise.all(
+        keys
+          .filter((key) => key.startsWith(cachePrefix) && key !== cacheName)
+          .map((key) => caches.delete(key))
+      )
+      await self.clients.claim()
+    })()
+  )
+})
+
 self.addEventListener("fetch", (event) => {
   const { request } = event
-  if (request.method !== "GET" || request.mode !== "navigate" || request.destination !== "document")
-    return
+  if (request.method !== "GET") return
   const url = new URL(request.url)
-  if (url.origin !== self.location.origin || !matchesPage(url.pathname)) return
-  // 保留服务器原始响应，包括重定向、认证错误与维护页面。只有网络失败才兜底。
-  event.respondWith(fetch(request).catch(offlinePage))
+  if (url.origin !== self.location.origin) return
+
+  // 只兜底应用的顶层导航。API、附件、邮件 iframe、Telegram 和未知路径均交给浏览器。
+  const page =
+    request.mode === "navigate" &&
+    request.destination === "document" &&
+    matchesPage(url.pathname)
+  if (!page && (url.search || !shell.has(url.pathname))) return
+
+  // 不掩盖 HTTP 错误，不将响应或带邮箱参数的 URL 写入缓存。
+  event.respondWith(
+    fetch(request).catch(async () => {
+      try {
+        const fallback = await caches.match(page ? "/offline.html" : url.pathname, { cacheName })
+        if (fallback && !page) return fallback
+        if (fallback) return new Response(fallback.body, {
+          status: 503,
+          headers: {
+            "Content-Type": "text/html; charset=utf-8",
+            "Cache-Control": "no-store",
+            "Referrer-Policy": "no-referrer",
+            "Content-Security-Policy": "default-src 'none'; script-src 'self'; connect-src 'self'; img-src 'self'; manifest-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+          },
+        })
+      } catch {
+        // 缓存被清理或暂不可用时，仍提供自包含的重试页面。
+      }
+      return page ? offlinePage() : Response.error()
+    })
+  )
 })
 
 function offlinePage() {

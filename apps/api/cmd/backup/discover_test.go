@@ -54,7 +54,7 @@ func discoveryTestEntry(t *testing.T, f fetchFixture, selected string) (storage.
 
 func discoveryTestBundle(t *testing.T, path string, documents ...json.RawMessage) {
 	t.Helper()
-	data, err := json.Marshal(backupDiscoveryBundle{Version: 1, Indexes: documents})
+	data, err := json.Marshal(map[string]any{"version": 1, "indexes": documents})
 	if err != nil || os.WriteFile(path, data, 0o600) != nil {
 		t.Fatal("cannot save discovery bundle fixture", err)
 	}
@@ -106,7 +106,7 @@ func TestDiscoverCLIAuthenticatesReconfiguredDestinationsAndIsolatesCredentials(
 			if err := runDiscoverWithLister(t.Context(), discoveryTestArgs(f, id, output), &stdout, lister); err != nil || calls != 1 {
 				t.Fatal("discovery failed", err)
 			}
-			selected, err := readDiscoverySelection(output, d, entry.ObjectKey, discoveryTestKey())
+			selected, err := readDiscoverySelection(t.Context(), output, d, indexSelection{object: entry.ObjectKey}, discoveryTestKey())
 			if err != nil || selected != entry {
 				t.Fatal("discovery bundle did not preserve original authenticated identity", err)
 			}
@@ -241,14 +241,14 @@ func TestDiscoverySelectionAndIndexedFetchVerifyReceiptAndOriginalDriveID(t *tes
 			bundle := filepath.Join(t.TempDir(), "signed-discovery.json")
 			discoveryTestBundle(t, bundle, document)
 			t.Setenv(discoveryTestKeyEnv, base64.StdEncoding.EncodeToString(discoveryTestKey()))
-			got, err := readDiscoverySelection(bundle, d, entry.ObjectKey, discoveryTestKey())
+			got, err := readDiscoverySelection(t.Context(), bundle, d, indexSelection{object: entry.ObjectKey}, discoveryTestKey())
 			if err != nil || got != entry {
 				t.Fatal("signed selection failed", err)
 			}
 			calls := 0
 			download := func(_ context.Context, selected storage.Destination, object, sha, output string, opts storage.Options, credentials storage.Credentials) (storage.DownloadReceipt, error) {
 				calls++
-				if selected.ID != entry.DestinationID || object != entry.ObjectKey || sha != entry.SHA256 || opts.MaxBytes != entry.Bytes {
+				if selected.ID != entry.DestinationID || object != entry.ObjectKey || sha != entry.SHA256 || opts.MaxBytes != entry.Bytes || opts.ExpectedDownloadBytes != entry.Bytes {
 					t.Fatal("indexed fetch ignored signed object/size/hash/original ID")
 				}
 				if id == "drive_c" && (selected.Drive.FolderID != d.Drive.FolderID || credentials.DriveAccessToken != "c-synthetic-token") {
@@ -271,7 +271,7 @@ func TestDiscoverySelectionAndIndexedFetchVerifyReceiptAndOriginalDriveID(t *tes
 }
 
 func TestIndexedFetchRejectsInvalidBundlesBeforeDownload(t *testing.T) {
-	for _, scenario := range []string{"tamper", "wrong-key", "duplicate", "wrong-location", "wrong-object", "mixed-expected-hash", "missing-index-key", "missing-index-file", "unknown-bundle-field", "trailing-json", "null-indexes", "too-many", "oversized-file", "over-fetch-limit"} {
+	for _, scenario := range []string{"tamper", "wrong-key", "duplicate", "wrong-location", "wrong-object", "mixed-expected-hash", "empty-expected-hash", "repeated-index-key", "repeated-bundle", "missing-index-key", "missing-index-file", "unknown-bundle-field", "trailing-json", "null-indexes", "too-many", "oversized-file", "over-fetch-limit"} {
 		t.Run(scenario, func(t *testing.T) {
 			f := newFetchFixture(t)
 			d, entry, document := discoveryTestEntry(t, f, "dav_b")
@@ -302,6 +302,12 @@ func TestIndexedFetchRejectsInvalidBundlesBeforeDownload(t *testing.T) {
 						args[i+1] = "blue-mail-" + strings.Repeat("b", 32) + ".age"
 					}
 				}
+			case "empty-expected-hash":
+				args = append(args, "--expected-sha256=")
+			case "repeated-index-key":
+				args = append(args, "--index-key-env", discoveryTestKeyEnv)
+			case "repeated-bundle":
+				args = append(args, "--recovery-index-file", bundle)
 			case "mixed-expected-hash":
 				args = append(args, "--expected-sha256", entry.SHA256)
 			case "missing-index-key":
@@ -338,7 +344,7 @@ func TestIndexedFetchRejectsInvalidBundlesBeforeDownload(t *testing.T) {
 				}
 				discoveryTestBundle(t, bundle, documents...)
 			case "oversized-file":
-				if err := os.WriteFile(bundle, bytes.Repeat([]byte{' '}, maxDiscoveryFileBytes+1), 0o600); err != nil {
+				if err := os.WriteFile(bundle, bytes.Repeat([]byte{' '}, storage.MaxRecoveryBundleBytes+1), 0o600); err != nil {
 					t.Fatal(err)
 				}
 			case "over-fetch-limit":
@@ -382,4 +388,135 @@ func TestIndexedFetchRejectsMismatchedActualLengthAndProviderErrors(t *testing.T
 			}
 		})
 	}
+}
+
+func TestIndexedFetchSelectsUniqueDigestAndSource(t *testing.T) {
+	f := newFetchFixture(t)
+	d, entry, document := discoveryTestEntry(t, f, "drive_c")
+	bundle := filepath.Join(t.TempDir(), "discovery.json")
+	t.Setenv(discoveryTestKeyEnv, base64.StdEncoding.EncodeToString(discoveryTestKey()))
+	args := []string{"--config", f.config, "--destination", d.ID, "--recovery-index-file", bundle, "--index-key-env", discoveryTestKeyEnv, "--out", f.output}
+	withDigest := append(args, "--sha256", strings.ToUpper(entry.SHA256))
+	calls := 0
+	download := func(_ context.Context, selected storage.Destination, object, digest, _ string, opts storage.Options, credentials storage.Credentials) (storage.DownloadReceipt, error) {
+		calls++
+		if selected.ID != entry.DestinationID || object != entry.ObjectKey || digest != entry.SHA256 || opts.ExpectedDownloadBytes != entry.Bytes || credentials.DriveAccessToken == "" {
+			t.Fatal("wrong download binding")
+		}
+		return storage.DownloadReceipt{SHA256: digest, Bytes: entry.Bytes}, nil
+	}
+	check := func(args []string, success bool) {
+		t.Helper()
+		var out, stderr bytes.Buffer
+		before := calls
+		err := runFetchWithDownloader(t.Context(), args, &out, &stderr, download)
+		if (err == nil) != success || stderr.Len() != 0 || (out.Len() > 0) != success || calls-before != boolTestInt(success) {
+			t.Fatal("wrong selection outcome", err)
+		}
+	}
+	discoveryTestBundle(t, bundle, document)
+	check(withDigest, true)
+	check(args, false)
+	check(append(withDigest, "--expected-sha256", entry.SHA256), false)
+	check(append(withDigest, "--expected-bytes", fmt.Sprint(entry.Bytes)), false)
+	check(append(withDigest, "--object-key=other-file"), false)
+	check(append(withDigest, "--original-destination", d.ID), false)
+	check(append(withDigest, "--sha256", entry.SHA256), false)
+	check(append(f.args(d.ID), "--sha256", entry.SHA256), false)
+	second, err := storage.SealRecoveryIndex(d, "other-file", entry.SHA256, entry.Bytes, entry.CompletedAt, discoveryTestKey())
+	if err != nil {
+		t.Fatal(err)
+	}
+	discoveryTestBundle(t, bundle, second, document)
+	check(withDigest, false)
+	check(append(withDigest, "--original-destination", entry.DestinationID), true)
+	check(append(withDigest, "--object-key", entry.ObjectKey), true)
+	discoveryTestBundle(t, bundle, document, bytes.Replace(second, []byte("other-file"), []byte("changed-file"), 1))
+	check(append(withDigest, "--original-destination", entry.DestinationID), false)
+}
+
+func TestIndexedFetchAsOfMatchesOfflinePreview(t *testing.T) {
+	f := newFetchFixture(t)
+	d, entry, document := discoveryTestEntry(t, f, "drive_c")
+	t.Setenv(discoveryTestKeyEnv, base64.StdEncoding.EncodeToString(discoveryTestKey()))
+	bundle := filepath.Join(t.TempDir(), "inventory.json")
+	seal := func(source, name string, at time.Time) json.RawMessage {
+		t.Helper()
+		original := d
+		original.ID = source
+		doc, err := storage.SealRecoveryIndex(original, name, entry.SHA256, entry.Bytes, at, discoveryTestKey())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return doc
+	}
+	end := time.Date(2026, 11, 3, 23, 59, 59, 999999999, time.UTC)
+	last := seal(entry.DestinationID, "last-in-day", end)
+	later := seal(entry.DestinationID, "next-day", end.Add(time.Nanosecond))
+	other := seal(d.ID, "other-source", end)
+	discoveryTestBundle(t, bundle, later, last, other, document)
+	base := []string{"--config", f.config, "--destination", d.ID, "--recovery-index-file", bundle, "--index-key-env", discoveryTestKeyEnv}
+	check := func(want string, extra ...string) {
+		t.Helper()
+		args := append(append([]string{}, base...), extra...)
+		var out, stderr bytes.Buffer
+		err := run(t.Context(), append([]string{"inspect-index"}, args...), &out, &stderr)
+		var report struct {
+			Items          []storage.RecoveryIndexEntry
+			Total          int
+			RemoteVerified bool
+		}
+		if want == "" {
+			if err == nil || out.Len() != 0 {
+				t.Fatal("unexpected preview")
+			}
+		} else if err != nil || json.Unmarshal(out.Bytes(), &report) != nil || report.RemoteVerified || report.Total != len(report.Items) {
+			t.Fatal("bad preview", err)
+		} else if want == "none" {
+			if report.Total != 0 || report.Items == nil {
+				t.Fatal("expected empty result")
+			}
+		} else if report.Total != 1 || report.Items[0].ObjectKey != want {
+			t.Fatal("wrong preview")
+		}
+		calls := 0
+		download := func(_ context.Context, selected storage.Destination, object, digest, _ string, opts storage.Options, _ storage.Credentials) (storage.DownloadReceipt, error) {
+			calls++
+			if object != want || selected.ID != entry.DestinationID || digest != entry.SHA256 || opts.ExpectedDownloadBytes != entry.Bytes {
+				t.Fatal("wrong signed binding")
+			}
+			return storage.DownloadReceipt{SHA256: digest, Bytes: entry.Bytes}, nil
+		}
+		out.Reset()
+		err = runFetchWithDownloader(t.Context(), append(args, "--out", f.output), &out, &stderr, download)
+		if want == "" || want == "none" {
+			if err == nil || calls != 0 || out.Len() != 0 {
+				t.Fatal("ambiguous or invalid selection reached provider")
+			}
+		} else if err != nil || calls != 1 || !strings.Contains(out.String(), report.Items[0].CompletedAt.UTC().Format(time.RFC3339Nano)) {
+			t.Fatal("missing selected time", err)
+		}
+	}
+	source := "--original-destination=" + entry.DestinationID
+	cut := "--as-of=2026-11-03"
+	check("last-in-day", source, cut)
+	check(entry.ObjectKey, source, "--as-of=2026-11-03T20:34:56.000000123+08:00")
+	check(entry.ObjectKey, source, "--as-of=2026-11-03T20:34:56.0000001230+08:00")
+	check("none", source, "--as-of=2026-11-03T12:34:56.000000122Z")
+	check("", cut)
+	check("", source, cut, cut)
+	check("", source, cut, "--index-key-env", discoveryTestKeyEnv)
+	check("", source, cut, "--recovery-index-file", bundle)
+	check("", source, "--as-of=invalid")
+	for _, invalid := range []string{"2026-11-03T13:34:56.000000123+00:60", "2026-11-04T12:34:56.000000123+24:00", "2026-11-03T9:00:00Z", "2026-11-03T12:34:56,000000123Z", "2026-11-03T12:34:56.0000001231Z"} {
+		check("", source, "--as-of="+invalid)
+	}
+	check("", source, cut, "--object-key", entry.ObjectKey)
+	check("", source, cut, "--sha256", entry.SHA256)
+	tie := seal(entry.DestinationID, "same-instant", end)
+	discoveryTestBundle(t, bundle, document, last, tie, later)
+	check("", source, cut)
+	check("next-day", source, "--as-of=2026-11-04")
+	discoveryTestBundle(t, bundle, last, bytes.Replace(later, []byte("next-day"), []byte("modified"), 1))
+	check("", source, cut)
 }

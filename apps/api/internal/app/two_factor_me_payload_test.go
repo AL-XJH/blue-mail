@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 // 个人页的「启用/关闭双因素」把接口响应整体写进 ["me"] 查询缓存
@@ -78,4 +79,67 @@ func TestTwoFactorResponsesMatchMePayload(t *testing.T) {
 		t.Fatalf("disable code=%d", status)
 	}
 	checkPayload("disable", disable)
+}
+
+func TestTwoFactorChangeRollsBackWhenPreferencesUnavailable(t *testing.T) {
+	for _, action := range []string{"enable", "disable"} {
+		t.Run(action, func(t *testing.T) {
+			a := newTestApp(t)
+			stopTestWorkers(a)
+			a.updateConfig(func(cfg *Config) { cfg.TwoFactorEnabled = true })
+			user, _ := defaultAdminUserAndMailbox(t, a)
+			now := a.now().UTC()
+			a.setNow(func() time.Time { return now })
+			const secret = "JBSWY3DPEHPK3PXP"
+			wasEnabled := action == "disable"
+			if _, err := a.db.Exec("UPDATE users SET two_factor_enabled=?,two_factor_secret=?,two_factor_last_counter=0 WHERE id=?", boolInt(wasEnabled), secret, user.ID); err != nil {
+				t.Fatal(err)
+			}
+			newSession := func() *http.Cookie {
+				t.Helper()
+				c, err := a.insertSession(httptest.NewRequest(http.MethodGet, "/", nil), a.db, user.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return c
+			}
+			keep, other := newSession(), newSession()
+			code, err := generateTOTP(secret, now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			submit := func() *httptest.ResponseRecorder {
+				return serveLinuxDoRequest(t, a, http.MethodPost, "/api/me/2fa/"+action, map[string]string{"currentPassword": a.config().AdminPassword, "code": code}, keep)
+			}
+			if _, err := a.db.Exec("ALTER TABLE system_settings RENAME TO unavailable_settings"); err != nil {
+				t.Fatal(err)
+			}
+			if rec := submit(); rec.Code != http.StatusInternalServerError {
+				t.Fatalf("failed preference read status=%d", rec.Code)
+			}
+			var enabled, sessions int
+			var counter int64
+			var stored string
+			err = a.db.QueryRow("SELECT two_factor_enabled,two_factor_secret,two_factor_last_counter,(SELECT COUNT(*) FROM sessions WHERE user_id=?) FROM users WHERE id=?", user.ID, user.ID).Scan(&enabled, &stored, &counter, &sessions)
+			if err != nil || enabled != boolInt(wasEnabled) || stored != secret || counter != 0 || sessions != 2 {
+				t.Fatalf("failed change persisted: enabled=%d seed replaced=%v counter=%d sessions=%d err=%v", enabled, stored != secret, counter, sessions, err)
+			}
+			if _, err := a.db.Exec("ALTER TABLE unavailable_settings RENAME TO system_settings"); err != nil {
+				t.Fatal(err)
+			}
+			if rec := submit(); rec.Code != http.StatusOK {
+				t.Fatalf("retry status=%d", rec.Code)
+			}
+			if err := a.db.QueryRow("SELECT two_factor_enabled FROM users WHERE id=?", user.ID).Scan(&enabled); err != nil || enabled != boolInt(!wasEnabled) {
+				t.Fatalf("retry enabled=%d err=%v", enabled, err)
+			}
+			wantOther := http.StatusUnauthorized
+			if wasEnabled {
+				wantOther = http.StatusOK
+			}
+			if rec := serveLinuxDoRequest(t, a, http.MethodGet, "/api/me", nil, other); rec.Code != wantOther {
+				t.Fatalf("other session status=%d, want %d", rec.Code, wantOther)
+			}
+		})
+	}
 }

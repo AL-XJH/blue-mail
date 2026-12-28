@@ -130,6 +130,8 @@ func httpRetryAt(raw string, now time.Time) time.Time {
 var webhookPollSQL = `SELECT id FROM status_webhook_outbox
 		WHERE ` + webhookReadyWhere + ` AND next_attempt_at<=? AND (lease_until IS NULL OR lease_until<=?) ORDER BY next_attempt_at,created_at LIMIT 20`
 
+var webhookCleanupSQL = `DELETE FROM status_webhook_outbox WHERE updated_at<? AND ` + webhookRetentionWhere
+
 func (a *App) processDueStatusWebhooks(ctx context.Context) error {
 	if !a.statusWebhookConfigured() {
 		return nil
@@ -139,8 +141,7 @@ func (a *App) processDueStatusWebhooks(ctx context.Context) error {
 	if _, err := a.validatedStatusWebhookURL(ctx); err != nil {
 		return fmt.Errorf("status webhook target is invalid: %w", err)
 	}
-	if _, err := a.db.ExecContext(ctx, `DELETE FROM status_webhook_outbox
-		WHERE updated_at<? AND (delivered_at IS NOT NULL OR attempt_count>=?)`, queueTimestamp(a.now().UTC().Add(-30*24*time.Hour)), statusWebhookMaxAttempts); err != nil {
+	if _, err := a.db.ExecContext(ctx, webhookCleanupSQL, queueTimestamp(a.now().UTC().Add(-30*24*time.Hour))); err != nil {
 		// 清理失败不影响投递，但必须可见，否则 outbox 无声膨胀（r10 BUG-006）。
 		a.log.Warn("status webhook outbox cleanup failed", "error", err)
 	}
@@ -217,24 +218,38 @@ func (a *App) processDueStatusWebhooks(ctx context.Context) error {
 			continue
 		}
 		now := queueTimestamp(a.now().UTC())
-		a.persistStatusWebhookOutbox(ctx, `UPDATE status_webhook_outbox SET last_error='',updated_at=?,delivered_at=?,lease_owner='',lease_token='',lease_until=NULL WHERE id=? AND delivered_at IS NULL AND lease_token=?`, now, now, value.id, value.leaseToken)
+		if !a.persistStatusWebhookOutbox(ctx, `UPDATE status_webhook_outbox SET last_error='',updated_at=?,delivered_at=?,lease_owner='',lease_token='',lease_until=NULL WHERE id=? AND delivered_at IS NULL AND lease_token=?`, now, now, value.id, value.leaseToken) {
+			// 对端已返回 2xx，无法保存回执时停止自动重发，留给管理员核对。
+			a.persistStatusWebhookOutbox(ctx, `UPDATE status_webhook_outbox SET last_error=?,attempt_count=?,updated_at=?,lease_owner='',lease_token='',lease_until=NULL
+                WHERE id=? AND delivered_at IS NULL AND lease_token=?`,
+				"webhook accepted but receipt could not be saved; check the receiver before retrying", statusWebhookMaxAttempts, now, value.id, value.leaseToken)
+		}
 	}
 	return nil
 }
 
-// persistStatusWebhookOutbox records the outcome of one delivery attempt. It
-// detaches from the worker context on purpose: the context is canceled when the
-// worker shuts down, and losing the UPDATE that marks a delivered event makes
-// the next start POST the same webhook again (up to statusWebhookMaxAttempts
-// times). Failures are logged instead of silently dropped.
-func (a *App) persistStatusWebhookOutbox(parent context.Context, query string, args ...any) {
+// 停机时也要完成写回。所有结果更新都按原租约清空 token，因此即使前一次
+// 实际提交后才报错，重试也不会重复退还次数或覆盖新租约。零行表示无需再写。
+func (a *App) persistStatusWebhookOutbox(parent context.Context, query string, args ...any) bool {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), 5*time.Second)
 	defer cancel()
-	if _, err := a.db.ExecContext(ctx, query, args...); err != nil {
-		if a.log != nil {
-			a.log.Warn("failed to persist status webhook outbox state", "error", err)
+	var err error
+	for attempt := 0; attempt < 3; attempt++ {
+		if _, err = a.db.ExecContext(ctx, query, args...); err == nil {
+			return true
+		}
+		if attempt == 2 || ctx.Err() != nil {
+			break
+		}
+		select {
+		case <-time.After(time.Duration(attempt+1) * 50 * time.Millisecond):
+		case <-ctx.Done():
 		}
 	}
+	if a.log != nil {
+		a.log.Warn("failed to persist status webhook outbox state", "error", err)
+	}
+	return false
 }
 
 func (a *App) claimStatusWebhook(ctx context.Context, id string) (statusWebhookOutboxItem, error) {
@@ -297,11 +312,15 @@ func (a *App) deliverStatusWebhook(ctx context.Context, item statusWebhookOutbox
 		}
 		// 401/403 按可重试处理：对端轮换密钥或临时鉴权故障期间，事件应保留在
 		// 队列里继续退避重试，鉴权恢复后自动投递，而不是直接报废只能改库重排。
-		if resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != 401 && resp.StatusCode != 403 && resp.StatusCode != 408 && resp.StatusCode != 429 {
-			return fmt.Errorf("%w: HTTP %d", errStatusWebhookPermanent, resp.StatusCode)
-		}
-		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable {
+		switch resp.StatusCode {
+		case http.StatusTooManyRequests, http.StatusServiceUnavailable:
 			return &statusWebhookRetryError{code: resp.StatusCode, retryAt: httpRetryAt(resp.Header.Get("Retry-After"), a.now().UTC())}
+		case http.StatusUnauthorized, http.StatusForbidden, http.StatusRequestTimeout, http.StatusTooEarly:
+			// A receiver returning 425 declined processing and can accept a later POST.
+		default:
+			if resp.StatusCode >= 400 && resp.StatusCode < 500 {
+				return fmt.Errorf("%w: HTTP %d", errStatusWebhookPermanent, resp.StatusCode)
+			}
 		}
 		return fmt.Errorf("status webhook returned %d", resp.StatusCode)
 	}
@@ -404,30 +423,42 @@ func truncateWebhookError(value string) string {
 	return value
 }
 
-// 以发送者邮箱关联通知，删除邮箱时与审计推送一起清理。纯本地投递没有
-// send_queue 行，只能从发件副本取归属，不能把通知挂在收件人名下。
+// 以发送者邮箱关联通知，删除邮箱时与审计推送一起清理。本地重试时
+// Sent 可能已删除，只按原副本 ID 回查交接记录，不按收件人或单独的 RFC Message-ID 猜测。
 func (a *App) enqueueReceiptWebhooks(ctx context.Context, db deliveryEventDB, ids []any) error {
 	marks := strings.Repeat("?,", len(ids)-1) + "?"
+	sender := "COALESCE(q.mailbox_id,m.mailbox_id)"
+	if a.config().DBDriver == databaseDriverSQLite {
+		sender = `COALESCE(q.mailbox_id,m.mailbox_id,CASE WHEN e.provider='local' AND e.sent_message_id<>'' THEN
+   COALESCE((SELECT l.mailbox_id FROM local_submission_envelopes l
+       WHERE l.source_id=e.sent_message_id AND l.message_id=e.rfc_message_id),
+     (SELECT sq.mailbox_id FROM send_queue sq WHERE sq.sent_message_id=e.sent_message_id
+       AND sq.message_id=e.rfc_message_id ORDER BY sq.created_at DESC,sq.id DESC LIMIT 1)) END)`
+	}
 	rows, err := db.QueryContext(ctx, `SELECT e.id,e.external_id,e.provider,e.queue_id,e.sent_message_id,e.rfc_message_id,
- e.recipient,e.status,e.reason,e.occurred_at,e.created_at,COALESCE(q.mailbox_id,m.mailbox_id)
+ e.recipient,e.status,e.reason,e.occurred_at,e.created_at,`+sender+`
  FROM delivery_events e
  LEFT JOIN send_queue q ON e.provider='smtp' AND q.id=e.queue_id
  LEFT JOIN messages m ON e.provider='local' AND m.id=e.sent_message_id
- WHERE e.id IN (`+marks+`) AND e.status IN ('delivered','rejected') AND COALESCE(q.mailbox_id,m.mailbox_id,'')<>''`, ids...)
+ WHERE e.id IN (`+marks+`) AND e.status IN ('delivered','rejected')`, ids...)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
 	args := make([]any, 0, len(ids)*statusWebhookColumns)
 	for rows.Next() {
-		var mailboxID, occurred, created string
+		var mailboxID sql.NullString
+		var occurred, created string
 		var e DeliveryEvent
 		if err := rows.Scan(&e.ID, &e.ExternalID, &e.Provider, &e.QueueID, &e.MessageID, &e.RFCMessageID, &e.Recipient, &e.Status, &e.Reason, &occurred, &created, &mailboxID); err != nil {
 			return err
 		}
+		if mailboxID.String == "" {
+			continue
+		}
 		e.OccurredAt, e.CreatedAt = parseTime(occurred), parseTime(created)
 		// 同一任务在人工重试时可以再次被同一地址拒收，使用新回执 ID 区分两次结果。
-		args = a.appendStatusWebhook(args, "receipt:"+e.ID, "delivery."+e.Status, mailboxID, e)
+		args = a.appendStatusWebhook(args, "receipt:"+e.ID, "delivery."+e.Status, mailboxID.String, e)
 	}
 	if err := rows.Err(); err != nil {
 		return err

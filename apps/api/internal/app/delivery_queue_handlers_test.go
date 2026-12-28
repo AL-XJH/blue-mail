@@ -119,6 +119,40 @@ func TestAdminDeliveryQueueFiltersSendSource(t *testing.T) {
 	}
 }
 
+func TestAdminDeliveryQueueFiltersVacationReplies(t *testing.T) {
+	a, ts, admin := vacationFixture(t)
+	_, mb := defaultAdminUserAndMailbox(t, a)
+	a.updateConfig(func(c *Config) { c.SMTPHost = "relay.example.test" })
+	enableVacation(t, admin)
+	importVacationMail(t, a, mb, "away-sender@example.test", "")
+	insertQueueRowForTest(t, a, "webmail-task", sendQueueStatusQueued, "bWltZQ==", "", a.now())
+
+	var id string
+	if err := a.db.QueryRow("SELECT id FROM send_queue WHERE source=?", sendSourceVacation).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	const path = "/api/admin/delivery-queue?source=vacation"
+	for _, suffix := range []string{"", "&queueType=send&status=pending", "&queueId=" + id} {
+		var page struct {
+			Items      []AdminDeliveryQueueItem
+			TotalCount int
+		}
+		code := admin.do("GET", path+suffix, nil, &page)
+		if code != http.StatusOK || page.TotalCount != 1 || len(page.Items) != 1 || page.Items[0].ID != id || page.Items[0].QueueType != "send" || page.Items[0].Source != sendSourceVacation {
+			t.Fatalf("vacation list %q code=%d page=%+v", suffix, code, page)
+		}
+	}
+	if code := admin.do("GET", path+"&queueType=webhook", nil, nil); code != http.StatusBadRequest {
+		t.Fatalf("incompatible queue type code=%d, want 400", code)
+	}
+	group := createPermissionGroupAsAdmin(t, admin, "mail users", []string{PermissionMailRead})
+	createUserWithGroups(t, admin, "queue-reader@blue-mail.local", []string{group})
+	reader := loginAs(t, ts, "queue-reader@blue-mail.local", "Password123!")
+	if code := reader.do("GET", path, nil, nil); code != http.StatusForbidden {
+		t.Fatalf("non-admin code=%d, want 403", code)
+	}
+}
+
 // 管理端投递队列要把 send_queue / webhook / telegram 三张表按 updated_at 归并，
 // 分页时不能只截断某一张表，也不能漏掉来源之间的先后顺序。
 func TestAdminDeliveryQueueMergesSourcesInUpdatedOrder(t *testing.T) {

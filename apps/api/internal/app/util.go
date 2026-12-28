@@ -774,16 +774,33 @@ func nullableTime(v sql.NullString) *time.Time {
 }
 
 func snippetFrom(text, html string) string {
-	s := text
-	if strings.TrimSpace(s) == "" {
-		s = stripTags(html)
+	if strings.TrimSpace(text) == "" {
+		// Match the reader's paragraph, list, cell and image-alt boundaries.
+		// A preview should show link text without expanding the destination.
+		text = mailHTMLText(html, false)
 	}
-	s = strings.Join(strings.Fields(s), " ")
-	if len([]rune(s)) > 160 {
-		r := []rune(s)
-		s = string(r[:160]) + "…"
+	const limit = 160
+	preview := make([]rune, 0, limit)
+	for word := range strings.FieldsSeq(text) {
+		// Newsletter preheaders often pad with alternating nonbreaking spaces
+		// and invisible characters. Keep joiners inside words and emoji intact.
+		if strings.Trim(word, "\u034f\u200b\u200c\u200d\u2060\ufeff") == "" {
+			continue
+		}
+		if len(preview) > 0 {
+			if len(preview) >= limit-1 {
+				return string(preview) + "…"
+			}
+			preview = append(preview, ' ')
+		}
+		for _, r := range word {
+			if len(preview) == limit {
+				return string(preview) + "…"
+			}
+			preview = append(preview, r)
+		}
 	}
-	return s
+	return string(preview)
 }
 
 func stripTags(s string) string {

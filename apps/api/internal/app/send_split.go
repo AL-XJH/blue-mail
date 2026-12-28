@@ -84,6 +84,16 @@ func (a *App) splitRecipientsByLocalDomain(ctx context.Context, recipients []str
 	return local, external, nil
 }
 
+// 附件解码可能在 CatchAll 字段前中断。失败回执只读信封，不再分配附件或正文。
+func (attempt *localDeliveryAttempt) readReceiptFields(raw []byte) {
+	var envelope struct {
+		Message  struct{ MessageID string }
+		CatchAll []string
+	}
+	_ = json.Unmarshal(raw, &envelope)
+	attempt.rfcMessageID, attempt.catchAll = envelope.Message.MessageID, envelope.CatchAll
+}
+
 func (a *App) insertFailedLocalDeliveryEvents(ctx context.Context, db deliveryEventDB, jobID, reason string, attempt localDeliveryAttempt) error {
 	if !attempt.loaded {
 		// 仅当首次加载失败时，尝试从仍处于失败状态的行恢复回执。
@@ -91,9 +101,7 @@ func (a *App) insertFailedLocalDeliveryEvents(ctx context.Context, db deliveryEv
 		if err := db.QueryRowContext(ctx, `SELECT source_id,target_mailbox_id,payload FROM local_delivery_jobs WHERE id=? AND status='failed'`, jobID).Scan(&attempt.sourceID, &attempt.target, &raw); err != nil {
 			return err
 		}
-		var payload localDeliveryPayload
-		_ = json.Unmarshal(raw, &payload)
-		attempt.rfcMessageID, attempt.catchAll = payload.Message.MessageID, payload.CatchAll
+		attempt.readReceiptFields(raw)
 	}
 	recipients := attempt.catchAll
 	if len(recipients) == 0 {

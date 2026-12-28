@@ -1,3 +1,5 @@
+import { QueryClient } from "@tanstack/react-query"
+import { startAuthSession } from "./auth-session"
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import { MAX_TOTAL_ATTACHMENT_BYTES } from "./mail-size"
@@ -430,7 +432,8 @@ test("forwarding direct IMAP verifies HTTP length and retains the response MIME 
 })
 
 test("a stalled attachment does not hold the entire draft open", async (t) => {
-  t.mock.timers.enable({ apis: ["setTimeout"] })
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] })
+  t.mock.method(performance, "now", () => Date.now())
   t.mock.method(console, "warn", () => {})
   const pending = attachmentFilesFromMessage(
     { ...message, attachments: [attachment, { ...attachment, id: "b", filename: "b.txt" }] },
@@ -449,8 +452,30 @@ test("a stalled attachment does not hold the entire draft open", async (t) => {
   assert.equal(await result.files[0].text(), "abc")
 })
 
+test("a burst of attachment chunks shares one idle timer and clears it on completion", async (t) => {
+  const timer = t.mock.method(globalThis, "setTimeout")
+  const clear = t.mock.method(globalThis, "clearTimeout")
+  const { blob } = await loadAttachmentBlob("/test", 256, 256, undefined, async () => {
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (let i = 0; i < 256; i++) controller.enqueue(Uint8Array.of(i))
+        controller.close()
+      },
+    })
+    return new Response(body, { headers })
+  })
+  assert.deepEqual(
+    new Uint8Array(await blob.arrayBuffer()),
+    Uint8Array.from({ length: 256 }, (_, i) => i)
+  )
+  const timers = timer.mock.calls.filter(({ arguments: args }) => args[1] === 60_000)
+  assert.equal(timers.length, 1)
+  assert.ok(clear.mock.calls.some(({ arguments: args }) => args[0] === timers[0].result))
+})
+
 test("preview timeout covers the stream and restarts when data arrives", async (t) => {
-  t.mock.timers.enable({ apis: ["setTimeout"] })
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] })
+  t.mock.method(performance, "now", () => Date.now())
   let stream!: ReadableStreamDefaultController<Uint8Array>
   let aborted = false
   const pending = loadAttachmentBlob("/test", 10, 3, undefined, async (_, init) => {
@@ -475,3 +500,145 @@ test("preview timeout covers the stream and restarts when data arrives", async (
   await assert.rejects(pending, /超时/)
   assert.equal(aborted, true)
 })
+
+test("switching accounts discards pending preview bytes even when the network completes", async () => {
+  const pending = loadAttachmentBlob(
+    "/test",
+    10,
+    3,
+    undefined,
+    async () => new Response("abc", { headers })
+  )
+  startAuthSession(new QueryClient())
+  await assert.rejects(pending, { name: "AbortError" })
+})
+
+test("a previous account's forward cannot start queued downloads or return a partial draft", async () => {
+  let started = 0
+  const pending = attachmentFilesFromMessage(
+    { ...message, attachments: manyAttachments },
+    true,
+    async () => {
+      started++
+      return new Response("abc", { headers })
+    }
+  )
+  assert.equal(started, 4)
+  startAuthSession(new QueryClient())
+  await assert.rejects(pending, { name: "AbortError" })
+  assert.equal(started, 4)
+})
+
+test("superseding a draft releases a stalled stream even when transport cancellation hangs", async () => {
+  const controller = new AbortController()
+  let canceled = 0
+  const stream = new ReadableStream<Uint8Array>({
+    start(source) {
+      source.enqueue(Uint8Array.of(1))
+    },
+    cancel() {
+      canceled++
+      return new Promise<void>(() => {})
+    },
+  })
+  const task = loadAttachmentBlob(
+    "/test",
+    10,
+    3,
+    controller.signal,
+    async () => new Response(stream, { headers })
+  )
+  const result = assert.rejects(task, { name: "AbortError" })
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  assert.ok(stream.locked)
+  controller.abort()
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  assert.equal(canceled, 1)
+  assert.equal(stream.locked, false)
+  await result
+})
+
+test("a rejected response does not hold up a forward while its body is being canceled", async () => {
+  const stream = new ReadableStream<Uint8Array>({ cancel: () => new Promise<void>(() => {}) })
+  const pending = attachmentFilesFromMessage(
+    message,
+    true,
+    async () => new Response(stream, { status: 206, headers })
+  )
+  const result = await Promise.race([
+    pending,
+    new Promise<null>((resolve) => setImmediate(() => resolve(null))),
+  ])
+  assert.deepEqual(result?.missing, [attachment.filename])
+})
+
+test("switching accounts interrupts a continuing stream at the next chunk", async () => {
+  let source!: ReadableStreamDefaultController<Uint8Array>
+  let canceled = false
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      source = controller
+    },
+    cancel() {
+      canceled = true
+    },
+  })
+  const task = loadAttachmentBlob(
+    "/test",
+    10,
+    undefined,
+    undefined,
+    async () => new Response(stream, { headers })
+  )
+  const result = assert.rejects(task, { name: "AbortError" })
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  assert.ok(stream.locked)
+  startAuthSession(new QueryClient())
+  source.enqueue(Uint8Array.of(1))
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  assert.ok(canceled)
+  assert.equal(stream.locked, false)
+  await result
+})
+
+for (const stop of ["timeout", "abort"]) {
+  test("attachment " + stop + " stops waiting for headers and discards late bytes", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout", "Date"] })
+    t.mock.method(performance, "now", () => Date.now())
+    const controller = new AbortController()
+    let respond!: (response: Response) => void
+    const pending = loadAttachmentBlob(
+      "/test",
+      10,
+      3,
+      controller.signal,
+      () =>
+        new Promise<Response>((resolve) => {
+          respond = resolve
+        })
+    )
+    const result = pending.catch((error: unknown) => error)
+    if (stop === "timeout") t.mock.timers.tick(60_000)
+    else controller.abort()
+    const early = await Promise.race([
+      result,
+      new Promise<null>((resolve) => setImmediate(() => resolve(null))),
+    ])
+    let canceled = false
+    respond(
+      new Response(
+        new ReadableStream({
+          cancel() {
+            canceled = true
+          },
+        }),
+        { headers }
+      )
+    )
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    assert.ok(early instanceof Error)
+    if (stop === "timeout") assert.match(early.message, /超时/)
+    else assert.equal(early.name, "AbortError")
+    assert.ok(canceled)
+  })
+}

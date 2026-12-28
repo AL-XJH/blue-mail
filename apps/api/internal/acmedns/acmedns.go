@@ -95,6 +95,10 @@ func NeedsRenewal(notAfter, now time.Time) bool {
 // terms of service. The administrator starts the issuance on purpose, so the
 // package does not ask again.
 func Issue(ctx context.Context, opts Options) (*Result, error) {
+	return issueWithDNSProvider(ctx, opts, newDNSProvider)
+}
+
+func issueWithDNSProvider(ctx context.Context, opts Options, openDNS func(string, string) (dnsProvider, error)) (*Result, error) {
 	domain := strings.ToLower(strings.TrimSpace(opts.Domain))
 	email := strings.TrimSpace(opts.Email)
 	if err := validate(domain, email); err != nil {
@@ -104,7 +108,8 @@ func Issue(ctx context.Context, opts Options) (*Result, error) {
 	if err != nil {
 		return nil, err
 	}
-	if challenge == ChallengeHTTP01 && strings.HasPrefix(domain, "*.") {
+	baseDomain, wildcard := strings.CutPrefix(domain, "*.")
+	if challenge == ChallengeHTTP01 && wildcard {
 		return nil, errors.New("HTTP-01 不支持通配符域名，请改用 DNS-01 或填写具体域名")
 	}
 	// The provider check runs before the ACME account is touched, so a bad
@@ -112,7 +117,7 @@ func Issue(ctx context.Context, opts Options) (*Result, error) {
 	// HTTP-01 does not use a DNS provider at all.
 	var dns dnsProvider
 	if challenge == ChallengeDNS01 {
-		dns, err = newDNSProvider(opts.Provider, opts.APIToken)
+		dns, err = openDNS(opts.Provider, opts.APIToken)
 		if err != nil {
 			return nil, err
 		}
@@ -152,6 +157,11 @@ func Issue(ctx context.Context, opts Options) (*Result, error) {
 		if err != nil {
 			return nil, fmt.Errorf("读取域名授权失败: %w", err)
 		}
+		// A wildcard order names *.example.com, while its authorization and
+		// DNS challenge use example.com (RFC 8555, sections 7.1.3 and 8.4).
+		if authz.Identifier.Type != "dns" || !strings.EqualFold(authz.Identifier.Value, baseDomain) || authz.Wildcard != wildcard {
+			return nil, errors.New("CA 返回的授权与证书域名不一致")
+		}
 		if authz.Status == acme.StatusValid {
 			continue
 		}
@@ -169,7 +179,7 @@ func Issue(ctx context.Context, opts Options) (*Result, error) {
 			if err != nil {
 				return nil, fmt.Errorf("计算 DNS-01 记录值失败: %w", err)
 			}
-			remove, err = dns.present(ctx, domain, value)
+			remove, err = dns.present(ctx, baseDomain, value)
 			if err != nil {
 				return nil, err
 			}
@@ -247,7 +257,7 @@ func validate(domain, email string) error {
 	if domain == "" {
 		return errors.New("请填写用于证书的域名")
 	}
-	if net.ParseIP(domain) != nil {
+	if net.ParseIP(strings.TrimPrefix(domain, "*.")) != nil {
 		return errors.New("ACME 证书不能签发给 IP 地址，请填写域名")
 	}
 	if !strings.Contains(email, "@") {

@@ -39,9 +39,7 @@ func deleteDAVRecoveryIndexSidecar(ctx context.Context, d Destination, object st
 	if err != nil {
 		return errRecoveryRemote
 	}
-	_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4096))
-	response.Body.Close()
-	if response.StatusCode == http.StatusOK || response.StatusCode == http.StatusNoContent || response.StatusCode == http.StatusNotFound {
+	if confirmedDeleteResponse(response) || response.StatusCode == http.StatusNotFound {
 		return nil
 	}
 	return statusError(response.StatusCode)

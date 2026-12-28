@@ -60,7 +60,7 @@ func TestOutboxPollUsesRetryBudgetIndexes(t *testing.T) {
 		sql, index string
 		args       []any
 	}{
-		{sendQueuePollSQL, "idx_send_queue_retry_due", []any{now, now, now, now}},
+		{sendQueuePollSQL, "idx_send_queue_auto_retry_due", []any{now, now, now, now}},
 		{webhookPollSQL, "idx_webhook_ready", []any{now, now}},
 		{telegramPollSQL, "idx_telegram_ready", []any{now, now, now}},
 	} {

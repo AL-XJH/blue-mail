@@ -300,3 +300,36 @@ func TestDownloadProductionClientPreservesGetOnlyNetworkPolicy(t *testing.T) {
 		closeClient()
 	}
 }
+
+func TestDownloadExactLengthBeforePublication(t *testing.T) {
+	_, digest, data := fixture(t)
+	d, c, object := downloadDestination("webdav")
+	var requests atomic.Int32
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		w.Write(data)
+	}))
+	defer server.Close()
+	size := int64(len(data))
+	for _, expected := range []int64{-1, MaxUploadBytes + 1, size - 1, size + 1, size} {
+		dir := t.TempDir()
+		output := filepath.Join(dir, "archive.age")
+		opts := DefaultOptions()
+		opts.ExpectedDownloadBytes = expected
+		got, err := download(t.Context(), d, object, digest, output, opts, c, testClient(t, server))
+		files, readErr := os.ReadDir(dir)
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		if expected == size {
+			if err != nil || got.Bytes != size || got.SHA256 != digest || len(files) != 1 || files[0].Name() != "archive.age" {
+				t.Fatal("valid receipt rejected", err)
+			}
+		} else if err == nil || len(files) != 0 || got != (DownloadReceipt{}) {
+			t.Fatalf("size mismatch %d left a file or receipt", expected)
+		}
+	}
+	if requests.Load() != 3 {
+		t.Fatal("invalid bounds reached remote storage", requests.Load())
+	}
+}

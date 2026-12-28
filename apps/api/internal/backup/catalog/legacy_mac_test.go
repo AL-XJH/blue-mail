@@ -28,7 +28,7 @@ func TestOpenArtifactAcceptsLegacyLanqinMAC(t *testing.T) {
 		Bytes:       int64(len(ageData)),
 		PublishedAt: time.Now().UTC(),
 	}
-	macBytes, err := tagLegacy(entry, key)
+	macBytes, err := tagWithInfo(entry, key, "lanqin/backup/artifact-catalog/v1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -53,5 +53,44 @@ func TestOpenArtifactAcceptsLegacyLanqinMAC(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(dir, id+".json"), raw, 0o600)
 	if _, _, err := Open(dir, id, key, 1<<20); err == nil {
 		t.Fatal("tampered legacy MAC accepted")
+	}
+}
+
+func TestMixedCatalogScanAuthenticatesEachDescriptor(t *testing.T) {
+	dir, key, entries := seedPruneCatalog(t, 6)
+	for i, e := range entries {
+		info := "blue-mail/backup/artifact-catalog/v1"
+		if i%2 == 1 {
+			info = "lanqin/backup/artifact-catalog/v1"
+		}
+		mac, err := tagWithInfo(e, key, info)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i >= 4 {
+			mac[0] ^= 1
+		}
+		data, err := json.Marshal(signedEntry{Entry: e, MAC: hex.EncodeToString(mac)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, e.ID+".json"), data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, k := range [][]byte{key, make([]byte, 32), key} {
+		listed, skipped, err := ListWithSkipped(t.Context(), dir, k, 1<<20)
+		want := 4
+		if k[0] == 0 {
+			want = 0
+		}
+		if err != nil || len(listed) != want || skipped != 6-want {
+			t.Fatalf("listed=%d skipped=%d err=%v", len(listed), skipped, err)
+		}
+		for _, e := range listed {
+			if e.ID == entries[4].ID || e.ID == entries[5].ID {
+				t.Fatal("accepted altered tag")
+			}
+		}
 	}
 }

@@ -455,3 +455,97 @@ func TestInlineAttachmentComparisonBoundaries(t *testing.T) {
 		}
 	}
 }
+
+func TestInlineImageReferencesUseHTMLAttributes(t *testing.T) {
+	body := `<p>cid:example</p><a href="cid:not-an-image">link</a><img alt="cid:decoy" src="CID:a&amp;b%40example.test"><img src='cid:second'>`
+	refs := cidReferencesInHTML(body)
+	if strings.Join(refs, "|") != "a&b%40example.test|second" {
+		t.Fatalf("refs=%q", refs)
+	}
+	ids := map[string]struct{}{}
+	addContentID(ids, "a&b@example.test")
+	if !unresolvedCIDReferences(refs, ids) {
+		t.Fatal("missing second reference")
+	}
+	addContentID(ids, "SECOND")
+	if unresolvedCIDReferences(refs, ids) {
+		t.Fatal("valid references failed to resolve")
+	}
+}
+
+func TestInlineImageMigrationResumesWithIdenticalAttachmentBytes(t *testing.T) {
+	a, ctx, mb := invariantFixture(t)
+	stopTestWorkers(a)
+	id, _, _ := insertInboxMessage(t, a, ctx, mb, "<inline-retry@example.test>", true)
+	raw, _, ok := strings.Cut(inlineImageRawMail, "--rel-boundary--")
+	if !ok {
+		t.Fatal("missing MIME boundary")
+	}
+	partStart := strings.Index(raw, "--rel-boundary\nContent-Type: image/png")
+	if partStart < 0 {
+		t.Fatal("missing image part")
+	}
+	raw = strings.Replace(raw, `<img src="cid:logo@example.test" alt="logo">`, `<img src="cid:logo@example.test"><img src="cid:other@example.test">`, 1) + strings.Replace(raw[partStart:], "<logo@example.test>", "<other@example.test>", 1) + "--rel-boundary--\n"
+	if err := os.WriteFile(trackedRawPath(t, a, id), []byte(raw), 0600); err != nil {
+		t.Fatal(err)
+	}
+	_, parts, err := a.parseMaildirMessage([]byte(raw), "")
+	if err != nil || len(parts) != 2 {
+		t.Fatalf("parts=%d err=%v", len(parts), err)
+	}
+	var attachmentPaths [2]string
+	for i, part := range parts {
+		// One CID was persisted before the preceding run stopped.
+		if i == 1 {
+			part.ContentID = ""
+		}
+		path, err := a.storeAttachmentWithDB(ctx, a.db, id, part)
+		if err != nil {
+			t.Fatal(err)
+		}
+		attachmentPaths[i] = path
+	}
+	if _, err := a.db.Exec("UPDATE messages SET has_attachments=1,body_html='<p>legacy</p>' WHERE id=?", id); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.db.Exec("DELETE FROM system_settings WHERE key=?", inlineImageMigrationMarker); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.migrateInlineImageContentIDs(ctx); err != nil {
+		t.Fatal(err)
+	}
+	type messageState struct {
+		body, updatedAt string
+		size            int64
+	}
+	readState := func() messageState {
+		t.Helper()
+		for i, want := range []string{"logo@example.test", "other@example.test"} {
+			var cid string
+			if err := a.db.QueryRowContext(ctx, "SELECT content_id FROM attachments WHERE storage_path=? AND message_id=?", attachmentPaths[i], id).Scan(&cid); err != nil || cid != want {
+				t.Fatalf("attachment %d: CID=%q want %q err=%v", i, cid, want, err)
+			}
+		}
+		var state messageState
+		if err := a.db.QueryRowContext(ctx, "SELECT body_html,updated_at,size_bytes FROM messages WHERE id=?", id).Scan(&state.body, &state.updatedAt, &state.size); err != nil {
+			t.Fatal(err)
+		}
+		return state
+	}
+	state := readState()
+	if !strings.Contains(state.body, `src="cid:logo@example.test"`) || !strings.Contains(state.body, `src="cid:other@example.test"`) {
+		t.Fatalf("missing restored image references: %q", state.body)
+	}
+	// Force a replay even though the migration marked this run complete.
+	next := a.now().Add(time.Hour)
+	a.setNow(func() time.Time { return next })
+	if _, err := a.db.ExecContext(ctx, "DELETE FROM system_settings WHERE key=?", inlineImageMigrationMarker); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.migrateInlineImageContentIDs(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := readState(); got != state {
+		t.Fatalf("replay changed message state: %+v, want %+v", got, state)
+	}
+}

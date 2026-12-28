@@ -1,7 +1,7 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
 import { click, button } from "./setup.mjs"
-import { act, createElement as h } from "react"
+import { act, createElement as h, Profiler } from "react"
 import { createRoot } from "react-dom/client"
 const { TelegramSettingsCard } = await import("@/components/telegram-settings-card")
 const { api } = await import("@/lib/api")
@@ -34,16 +34,25 @@ test("test notification uses one request, honors Retry-After and resumes without
     return new Response("", { status: 500 })
   })
   const item = { available: true, configured: true, enabled: true, chatId: "123", tokenSet: true }
+  const renders = t.mock.fn()
   await act(async () => {
     root.render(
-      h(TelegramSettingsCard, {
-        item,
-        pending: false,
-        failed: false,
-        onTest: api.testTelegramSettings,
-      })
+      h(
+        Profiler,
+        { id: "telegram", onRender: renders },
+        h(TelegramSettingsCard, {
+          item,
+          pending: false,
+          failed: false,
+          onTest: api.testTelegramSettings,
+        })
+      )
     )
   })
+  const idle = renders.mock.callCount()
+  await visibility(true)
+  await visibility(false)
+  assert.equal(renders.mock.callCount() - idle, 0)
   await act(async () => {
     const send = button("发送测试")
     send.click()

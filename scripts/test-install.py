@@ -34,7 +34,7 @@ class InstallTest(unittest.TestCase):
             "docker": '''case "$*" in
                 info|"compose version"|"compose up -d") ;;
                 "compose config") exec "$REAL_DOCKER" compose config --format json > "$HOME/rendered.json" ;;
-                "compose pull") exit "${PULL_EXIT:-0}" ;;
+                "compose pull") test -z "${COMPOSE_REMOVE_ORPHANS:-}" || exit 2; exit "${PULL_EXIT:-0}" ;;
                 "compose ps --all --quiet blue-mail") echo test-id ;;
                 "inspect --format "*" test-id") echo healthy ;;
                 *) echo "unexpected docker invocation: $*" >&2; exit 2 ;;
@@ -65,6 +65,21 @@ class InstallTest(unittest.TestCase):
         )
         return json.loads(raw)["services"]["blue-mail"]
 
+    def test_upgrade_preserves_compose_colon_assignments_and_utf8_bom(self):
+        original = self.config.read_text()
+        for first in ("\ufeffBLUE_MAIL_NOTIFICATION_SECRET_KEY=", "export BLUE_MAIL_NOTIFICATION_SECRET_KEY : "):
+            with self.subTest(first=first):
+                self.config.write_text(first + "fixture-value\n" + original +
+                                       'BLUE_MAIL_HTTP_PORT: "8180" # effective value\n'
+                                       'BLUE_MAIL_RULE_TIMEZONE:Europe/Paris\n')
+                for _ in range(2):
+                    self.upgrade()
+                    values = self.service()["environment"]
+                    self.assertTrue(values["BLUE_MAIL_NOTIFICATION_SECRET_KEY"] == "fixture-value",
+                                    "upgrade changed an existing value")
+                    self.assertEqual(values["BLUE_MAIL_HTTP_PORT"], "8180")
+                    self.assertEqual(values["BLUE_MAIL_RULE_TIMEZONE"], "Europe/Paris")
+
     def test_port_migration(self):
         self.upgrade(BLUE_MAIL_HTTP_PORT="9090", BLUE_MAIL_PUBLIC_HOSTNAME="mail.example.test")
         service = self.service()
@@ -76,6 +91,53 @@ class InstallTest(unittest.TestCase):
         self.assertIn("BLUE_MAIL_ADMIN_PASSWORD='keep $this # exactly'", self.config.read_text().splitlines())
         self.upgrade(BLUE_MAIL_HTTP_PORT="80")
         self.assertEqual(self.service()["environment"]["BLUE_MAIL_PUBLIC_BASE_URL"], "http://192.0.2.12")
+
+    def test_multiline_values_do_not_override_settings_or_appear_in_summary(self):
+        original = self.config.read_text()
+        for quote in ("'", '"'):
+            with self.subTest(quote=quote):
+                note = (f"export EXTRA_NOTE: {quote}first\\{quote}quoted\n"
+                        "BLUE_MAIL_HTTP_PORT=9191\n"
+                        "BLUE_MAIL_IMAGE=private-note\n"
+                        "BLUE_MAIL_NOTIFICATION_SECRET_KEY=not-an-assignment\n"
+                        f"last{quote} # keep\n")
+                self.config.write_text(original + note + "BLUE_MAIL_RULE_TIMEZONE=Europe/Paris\n")
+                for _ in range(2):
+                    result = self.upgrade()
+                    self.assertNotIn("private-note", result.stdout + result.stderr)
+                    values = self.service()["environment"]
+                    self.assertEqual(values["BLUE_MAIL_HTTP_PORT"], "8080")
+                    self.assertEqual(values["BLUE_MAIL_RULE_TIMEZONE"], "Europe/Paris")
+                    self.assertTrue(bool(values.get("BLUE_MAIL_NOTIFICATION_SECRET_KEY")))
+                    self.assertTrue(note in self.config.read_text())
+
+    def test_multiline_project_examples_are_data_and_real_redirects_are_rejected(self):
+        note = "EXAMPLE='start\nCOMPOSE_FILE=sample.yml\nend'\n"
+        self.config.write_text(self.config.read_text() + note)
+        self.upgrade()
+        self.assertEqual(self.service()["environment"]["EXAMPLE"], "start\nCOMPOSE_FILE=sample.yml\nend")
+        original = self.config.read_text() + "COMPOSE_FILE=another.yml\n"
+        self.config.write_text(original)
+        result = self.upgrade(success=False)
+        self.assertIn("COMPOSE_FILE", result.stderr)
+        self.assertTrue(self.config.read_text() == original)
+
+    def test_multiline_password_is_preserved_or_replaced_as_one_value(self):
+        self.config.write_text("BLUE_MAIL_ADMIN_EMAIL=admin@example.test\n"
+                               "BLUE_MAIL_ADMIN_PASSWORD='first\nsecond'\n")
+        self.upgrade()
+        self.assertTrue(self.service()["environment"]["BLUE_MAIL_ADMIN_PASSWORD"] == "first\nsecond")
+        self.upgrade(BLUE_MAIL_ADMIN_PASSWORD="override-fixture")
+        self.assertTrue(self.service()["environment"]["BLUE_MAIL_ADMIN_PASSWORD"] == "override-fixture")
+        self.assertFalse("second" in self.config.read_text())
+
+    def test_unterminated_value_does_not_publish_or_print_body(self):
+        original = self.config.read_text() + "NOTE='first\nBLUE_MAIL_IMAGE=private-note\n"
+        self.config.write_text(original)
+        result = self.upgrade(success=False)
+        self.assertNotIn("private-note", result.stdout + result.stderr)
+        self.assertTrue(self.config.read_text() == original)
+        self.assertFalse((self.target / "docker-compose.yml").exists())
 
     def test_empty_shell_overrides_do_not_mask_the_selected_image_or_redirect_port(self):
         self.upgrade(BLUE_MAIL_HTTPS_PORT="9443")
@@ -102,6 +164,46 @@ class InstallTest(unittest.TestCase):
                 self.assertEqual(services["blue-mail"]["image"], "ghcr.io/al-xjh/blue-mail:v1.2.3")
                 self.assertEqual(services["blue-mail"]["environment"]["KEEP_OVERRIDE"], "yes-please")
 
+    def test_inherited_project_name_cannot_switch_the_postfix_queue_volume(self):
+        for local_name in ("", "mail-office"):
+            with self.subTest(local_name=local_name):
+                if local_name:
+                    with self.config.open("a") as stream:
+                        stream.write(f"COMPOSE_PROJECT_NAME={local_name}\n")
+                self.upgrade(COMPOSE_PROJECT_NAME="another-stack", COMPOSE_REMOVE_ORPHANS="1")
+                model = json.loads((self.target.parent / "rendered.json").read_text())
+                expected = local_name or self.target.name
+                self.assertEqual(model["name"], expected)
+                self.assertEqual(model["volumes"]["postfix-spool"]["name"], expected + "_postfix-spool")
+
+    def test_restore_config_is_not_replaced_by_standard_install_or_upgrade(self):
+        (self.target / "docker-compose.restore.json").write_text(json.dumps({
+            "services": {"blue-mail": {"image": "fixture:restored", "volumes": ["./_host/mail:/var/mail/vhosts"]}},
+        }))
+        (self.target / "docker-compose.yml").write_text("services: {}")
+        before = {p.name: p.read_bytes() for p in self.target.iterdir()}
+        for action in ("install", "upgrade"):
+            with self.subTest(action=action):
+                result = subprocess.run(["bash", str(ROOT / "install.sh"), action], env=self.env,
+                                        capture_output=True, text=True, timeout=15)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("docker-compose.restore.json", result.stderr)
+                self.assertEqual({p.name: p.read_bytes() for p in self.target.iterdir()}, before)
+                self.assertFalse((self.target.parent / "rendered.json").exists())
+
+    def test_project_env_cannot_redirect_compose_commands(self):
+        (self.target / "another.yml").write_text("services:\n  unrelated:\n    image: busybox\n")
+        original = self.config.read_text()
+        for setting in ("COMPOSE_FILE=another.yml", 'export COMPOSE_FILE = "another.yml"',
+                        "COMPOSE_FILE: another.yml", "\ufeffCOMPOSE_FILE=another.yml"):
+            with self.subTest(setting=setting):
+                self.config.write_text(setting + "\n" + original)
+                before = {p.name: p.read_bytes() for p in self.target.iterdir()}
+                result = self.upgrade(success=False, BLUE_MAIL_HTTP_PORT="80")
+                self.assertIn("COMPOSE_FILE", result.stderr)
+                self.assertEqual({p.name: p.read_bytes() for p in self.target.iterdir()}, before)
+                self.assertFalse((self.target.parent / "rendered.json").exists())
+
     def test_another_compose_project_cannot_shadow_the_installed_file(self):
         for name in ("compose.yml", "compose.yaml"):
             with self.subTest(name=name):
@@ -113,6 +215,15 @@ class InstallTest(unittest.TestCase):
                 self.assertEqual({path.name: path.read_bytes() for path in self.target.iterdir()}, before)
                 self.assertFalse((self.target.parent / "rendered.json").exists())
                 other.unlink()
+
+    def test_install_does_not_displace_existing_docker_compose_yaml(self):
+        alternative = self.target / "docker-compose.yaml"
+        alternative.write_text("services:\n  unrelated:\n    image: busybox\n")
+        before = {p.name: p.read_bytes() for p in self.target.iterdir()}
+        result = self.upgrade(success=False)
+        self.assertIn(alternative.name, result.stderr)
+        self.assertEqual({p.name: p.read_bytes() for p in self.target.iterdir()}, before)
+        self.assertFalse((self.target.parent / "rendered.json").exists())
 
     def test_alternative_overrides_are_backed_up_and_never_shadowed_by_port_migration(self):
         for name in ("compose.override.yml", "compose.override.yaml", "docker-compose.override.yaml"):

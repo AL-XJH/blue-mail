@@ -19,41 +19,6 @@ function pad(value: number) {
   return String(value).padStart(2, "0")
 }
 
-export function defaultScheduledSendValue() {
-  const date = new Date(Date.now() + 30 * 60 * 1000)
-  // 秒归零再向上取整到 5 分钟，否则弹窗里显示的默认值会带秒级偏差，
-  // 且用户不动它直接提交时，服务端读到的时间可能刚好早于当前时间。
-  date.setSeconds(0, 0)
-  const add = (5 - (date.getMinutes() % 5)) % 5
-  date.setMinutes(date.getMinutes() + add)
-  return toDateTimeLocalValue(date)
-}
-
-export function scheduledSendPresets() {
-  return [
-    { label: "30 分钟后", value: toDateTimeLocalValue(new Date(Date.now() + 30 * 60 * 1000)) },
-    { label: "2 小时后", value: toDateTimeLocalValue(new Date(Date.now() + 2 * 60 * 60 * 1000)) },
-    { label: "明早 9 点", value: toDateTimeLocalValue(nextMorningAtNine()) },
-    { label: "下周一 9 点", value: toDateTimeLocalValue(nextMondayAtNine()) },
-  ]
-}
-
-function nextMorningAtNine() {
-  const date = new Date()
-  date.setDate(date.getDate() + 1)
-  date.setHours(9, 0, 0, 0)
-  return date
-}
-
-function nextMondayAtNine() {
-  const date = new Date()
-  const day = date.getDay()
-  const daysUntilMonday = (8 - day) % 7 || 7
-  date.setDate(date.getDate() + daysUntilMonday)
-  date.setHours(9, 0, 0, 0)
-  return date
-}
-
 export function defaultScheduleStartValue() {
   const date = new Date()
   date.setSeconds(0, 0)
@@ -64,7 +29,7 @@ export function defaultScheduleStartValue() {
 }
 
 export function toDateTimeLocalValue(date: Date) {
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`
+  return `${String(date.getFullYear()).padStart(4, "0")}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`
 }
 
 export function normalizeSchedule(schedule: ScheduleDraft): ScheduleDraft {
@@ -83,8 +48,7 @@ export function scheduleToFile(schedule: ScheduleDraft) {
 }
 
 function scheduleToIcs(schedule: ScheduleDraft) {
-  const start = parseScheduleStart(schedule)
-  const end = scheduleEndDate(schedule, start)
+  const { start, end } = requireScheduleDates(schedule)
   const uid = `${Date.now()}-${Math.random().toString(36).slice(2)}@blue-mail`
   const lines = [
     "BEGIN:VCALENDAR",
@@ -102,32 +66,50 @@ function scheduleToIcs(schedule: ScheduleDraft) {
     schedule.description ? `DESCRIPTION:${escapeIcs(schedule.description)}` : "",
     schedule.repeat !== "none" ? `RRULE:FREQ=${schedule.repeat.toUpperCase()}` : "",
   ].filter(Boolean)
-  if (schedule.reminderMinutes > 0) {
-    lines.push(
-      "BEGIN:VALARM",
-      `TRIGGER:-PT${schedule.reminderMinutes}M`,
-      "ACTION:DISPLAY",
-      `DESCRIPTION:${escapeIcs(schedule.title)}`,
-      "END:VALARM"
-    )
-  }
+  // 0 对应「准时」，日历客户端需要显式的零偏移提醒。
+  lines.push(
+    "BEGIN:VALARM",
+    schedule.reminderMinutes === 0 ? "TRIGGER:PT0M" : `TRIGGER:-PT${schedule.reminderMinutes}M`,
+    "ACTION:DISPLAY",
+    `DESCRIPTION:${escapeIcs(schedule.title)}`,
+    "END:VALARM"
+  )
   lines.push("END:VEVENT", "END:VCALENDAR")
   return `${lines.map(foldIcsLine).join("\r\n")}\r\n`
 }
 
-function scheduleEndDate(schedule: ScheduleDraft, start = parseScheduleStart(schedule)) {
-  if (schedule.allDay) {
-    // 全天事件按本地日历日期推进一天，避免 DST 切换日的 23/25 小时日长影响 DTEND。
-    return new Date(start.getFullYear(), start.getMonth(), start.getDate() + 1)
-  }
-  return new Date(start.getTime() + schedule.durationMinutes * 60 * 1000)
+// datetime-local 允许输入夏令时跳过的分钟，Date 会把它推到下一小时。
+// 校验回显值和最终要写入日历的年份，避免导出与用户输入不一致的时间。
+export function scheduleDates(schedule: ScheduleDraft) {
+  const { start: value, durationMinutes, reminderMinutes, allDay } = schedule
+  if (
+    !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(value) ||
+    !Number.isSafeInteger(reminderMinutes) ||
+    reminderMinutes < 0 ||
+    (!allDay && (!Number.isSafeInteger(durationMinutes) || durationMinutes < 1))
+  )
+    return
+  const day = value.slice(0, 10)
+  const start = new Date(allDay ? day + "T00:00" : value)
+  const local = toDateTimeLocalValue(start)
+  if (start.getFullYear() < 1 || (allDay ? local.slice(0, 10) !== day : local !== value)) return
+  const end = new Date(start)
+  // 全天事件按本地日历推进，跨夏令时的一天可能只有 23 小时或长达 25 小时。
+  if (allDay) end.setDate(start.getDate() + 1)
+  else end.setTime(start.getTime() + durationMinutes * 60_000)
+  const year = (date: Date) => (allDay ? date.getFullYear() : date.getUTCFullYear())
+  if (!(end > start && year(start) >= 1 && year(end) <= 9999)) return
+  return { start, end }
 }
 
-export function scheduleTimeLabel(
-  schedule: ScheduleDraft,
-  language: Language = "zh-CN",
-  start = parseScheduleStart(schedule)
-) {
+function requireScheduleDates(schedule: ScheduleDraft) {
+  const dates = scheduleDates(schedule)
+  if (!dates) throw new RangeError("请检查日程的开始时间、持续时间和提醒时间。")
+  return dates
+}
+
+export function scheduleTimeLabel(schedule: ScheduleDraft, language: Language = "zh-CN") {
+  const { start, end } = requireScheduleDates(schedule)
   if (schedule.allDay) {
     return start.toLocaleDateString(language, {
       year: "numeric",
@@ -135,21 +117,19 @@ export function scheduleTimeLabel(
       day: "2-digit",
     })
   }
-  return `${formatDateTime(start.toISOString(), language)} - ${formatTimeOnly(scheduleEndDate(schedule, start), language)}`
-}
-
-function parseScheduleStart(schedule: ScheduleDraft) {
-  const value = schedule.allDay ? `${schedule.start.slice(0, 10)}T00:00` : schedule.start
-  const date = new Date(value)
-  return Number.isNaN(date.getTime()) ? new Date() : date
+  const until =
+    toIcsDate(start) === toIcsDate(end)
+      ? formatTimeOnly(end, language)
+      : formatDateTime(end.toISOString(), language)
+  return formatDateTime(start.toISOString(), language) + " - " + until
 }
 
 function toIcsDateTime(date: Date) {
-  return `${date.getUTCFullYear()}${pad(date.getUTCMonth() + 1)}${pad(date.getUTCDate())}T${pad(date.getUTCHours())}${pad(date.getUTCMinutes())}${pad(date.getUTCSeconds())}Z`
+  return `${String(date.getUTCFullYear()).padStart(4, "0")}${pad(date.getUTCMonth() + 1)}${pad(date.getUTCDate())}T${pad(date.getUTCHours())}${pad(date.getUTCMinutes())}${pad(date.getUTCSeconds())}Z`
 }
 
 function toIcsDate(date: Date) {
-  return `${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}`
+  return `${String(date.getFullYear()).padStart(4, "0")}${pad(date.getMonth() + 1)}${pad(date.getDate())}`
 }
 
 function formatTimeOnly(date: Date, language: Language = "zh-CN") {
@@ -177,19 +157,23 @@ export function repeatLabel(repeat: ScheduleDraft["repeat"]) {
 }
 
 function safeFilename(value: string) {
+  // 与服务端一样去除方向控制符，避免扩展名显示错位。64 个 UTF-16 单元
+  // 加上 .ics 最多 196 字节，截断后还要去掉落单的代理码元。
   return (
     value
+      .replace(/[\p{Bidi_Control}\p{Cc}]/gu, "")
       .trim()
       .replace(/[\\/:*?"<>|]+/g, "-")
       .replace(/\s+/g, "-")
-      .slice(0, 64) || "schedule"
+      .slice(0, 64)
+      .replace(/\p{Cs}/gu, "") || "schedule"
   )
 }
 
 function escapeIcs(value: string) {
   return value
     .replace(/\\/g, "\\\\")
-    .replace(/\n/g, "\\n")
+    .replace(/\r\n?|\n/g, "\\n")
     .replace(/,/g, "\\,")
     .replace(/;/g, "\\;")
 }

@@ -98,6 +98,7 @@ type App struct {
 	externalIMAPSyncLocksMu        sync.Mutex
 	externalIMAPSyncLocks          map[string]*sync.Mutex
 	linuxDoOAuth                   linuxDoOAuthClient
+	outboundWebhookRestoreID       string
 	telegramAPIBaseURL             string
 	messageSearchFTS               bool
 	reauthInFlightMu               sync.Mutex
@@ -230,6 +231,10 @@ func New(cfg Config, logger *slog.Logger) (*App, error) {
 			return nil, err
 		}
 	}
+	if err := a.pauseRestoredOutboundWebhooks(context.Background()); err != nil {
+		db.Close()
+		return nil, err
+	}
 	if err := a.ensureDefaultMailTemplates(context.Background()); err != nil {
 		db.Close()
 		return nil, err
@@ -350,6 +355,21 @@ func (a *App) configureSQLite(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// SQLite autocommits each standalone DDL statement, including a WAL sync
+// for every new table or index. Group static DDL only. Data backfills and
+// migrations that inspect the schema keep their own transaction boundaries.
+func (a *App) execSQLiteDDL(ctx context.Context, statements []string) error {
+	tx, err := a.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, strings.Join(statements, ";\n")); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (a *App) migrate(ctx context.Context) error {
@@ -502,6 +522,7 @@ func (a *App) migrate(ctx context.Context) error {
 			updated_at TEXT NOT NULL
 		)`,
 		"CREATE INDEX IF NOT EXISTS idx_settings_backup_jobs ON system_settings(key) WHERE " + sqliteBackupJobPredicate,
+		"CREATE INDEX IF NOT EXISTS idx_settings_backup_children ON system_settings(key COLLATE NOCASE) WHERE " + sqliteBackupChildPredicate,
 		`CREATE TABLE IF NOT EXISTS mail_templates (
 			key TEXT PRIMARY KEY,
 			name TEXT NOT NULL,
@@ -1045,10 +1066,12 @@ func (a *App) migrate(ctx context.Context) error {
 		statement = strings.Replace(statement, "CREATE INDEX ", "CREATE INDEX IF NOT EXISTS ", 1)
 		stmts = append(stmts, statement)
 	}
-	for _, stmt := range stmts {
-		if _, err := a.db.ExecContext(ctx, stmt); err != nil {
-			return err
-		}
+	stmts = append(stmts, collectionTargetIndex)
+	if err := a.execSQLiteDDL(ctx, stmts); err != nil {
+		return err
+	}
+	if err := ensureOutboundWebhookSchema(ctx, a.db, databaseDriverSQLite); err != nil {
+		return err
 	}
 	if err := a.migrateSpamInterceptionUniqueness(ctx); err != nil {
 		return err
@@ -1201,6 +1224,9 @@ func (a *App) migrate(ctx context.Context) error {
 		return err
 	}
 	if err := a.migrateMailboxShareAuditActors(ctx); err != nil {
+		return err
+	}
+	if err := a.migrateVacation(ctx); err != nil {
 		return err
 	}
 	if err := a.ensureDefaultPermissionGroups(ctx); err != nil {
@@ -1618,81 +1644,28 @@ func (a *App) rebuildHTMLOnlyMessageSnippets(ctx context.Context) error {
 	return a.markStartupRepairDone(ctx, "htmlOnlyMessageSnippetsRebuilt")
 }
 
+// Earlier upgrades assigned labels one row at a time. Complete any unfinished
+// mailbox in one statement, preserving the order users already assigned.
+func (a *App) migrateMailLabelSortOrder(ctx context.Context) error {
+	if err := a.ensureTableColumn(ctx, "mail_labels", "sort_order", `ALTER TABLE mail_labels ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0`); err != nil {
+		return err
+	}
+	var pending bool
+	if err := a.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM mail_labels WHERE sort_order=0)`).Scan(&pending); err != nil || !pending {
+		return err
+	}
+	_, err := a.db.ExecContext(ctx, `WITH last_position AS MATERIALIZED (
+  SELECT mailbox_id,MAX(sort_order) AS last_order FROM mail_labels GROUP BY mailbox_id
+ ), missing AS MATERIALIZED (
+  SELECT l.id,p.last_order+ROW_NUMBER() OVER (PARTITION BY l.mailbox_id ORDER BY l.created_at,l.id) AS position
+  FROM mail_labels l JOIN last_position p ON p.mailbox_id=l.mailbox_id WHERE l.sort_order=0
+ ) UPDATE mail_labels SET sort_order=missing.position FROM missing WHERE mail_labels.id=missing.id`)
+	return err
+}
+
 // migrateLabelColors 一次性把旧的自动颜色（空 / #64748b / 按名字哈希的
 // hsl）重排成按创建顺序均匀分布的色相，避免相邻标签颜色太接近。用户显式
 // 指定的十六进制颜色保持不动。完成后写标记，后续启动不再改已有颜色。
-// migrateMailLabelSortOrder 给旧库补 sort_order 列，并按创建顺序写入初始
-// 顺序。升级前标签是按名称排序的，这里只初始化一次；之后完全由用户拖拽
-// 的顺序决定。
-func (a *App) migrateMailLabelSortOrder(ctx context.Context) error {
-	rows, err := a.db.QueryContext(ctx, `PRAGMA table_info(mail_labels)`)
-	if err != nil {
-		return err
-	}
-	hasColumn := false
-	for rows.Next() {
-		var cid, notnull, pk int
-		var name, typ string
-		var dflt any
-		if err := rows.Scan(&cid, &name, &typ, &notnull, &dflt, &pk); err != nil {
-			_ = rows.Close()
-			return err
-		}
-		if name == "sort_order" {
-			hasColumn = true
-		}
-	}
-	if err := rows.Err(); err != nil {
-		_ = rows.Close()
-		return err
-	}
-	_ = rows.Close()
-	if !hasColumn {
-		if _, err := a.db.ExecContext(ctx, `ALTER TABLE mail_labels ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0`); err != nil {
-			return err
-		}
-	}
-	var assigned int
-	if err := a.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM mail_labels WHERE sort_order<>0`).Scan(&assigned); err != nil {
-		return err
-	}
-	if assigned > 0 {
-		return nil
-	}
-	rows, err = a.db.QueryContext(ctx, `SELECT id,mailbox_id FROM mail_labels ORDER BY mailbox_id, created_at, id`)
-	if err != nil {
-		return err
-	}
-	type labelOrder struct{ id, mailboxID string }
-	var labels []labelOrder
-	for rows.Next() {
-		var item labelOrder
-		if err := rows.Scan(&item.id, &item.mailboxID); err != nil {
-			_ = rows.Close()
-			return err
-		}
-		labels = append(labels, item)
-	}
-	if err := rows.Err(); err != nil {
-		_ = rows.Close()
-		return err
-	}
-	_ = rows.Close()
-	mailboxID := ""
-	order := 0
-	for _, item := range labels {
-		if item.mailboxID != mailboxID {
-			mailboxID = item.mailboxID
-			order = 0
-		}
-		order++
-		if _, err := a.db.ExecContext(ctx, `UPDATE mail_labels SET sort_order=? WHERE id=?`, order, item.id); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 func (a *App) migrateLabelColors(ctx context.Context) error {
 	const scheme = "nippon-v1"
 	var current string
@@ -1775,7 +1748,9 @@ func (a *App) migrateSendQueueMessageID(ctx context.Context) error {
 			return err
 		}
 	}
-	if _, err := a.db.ExecContext(ctx, `DELETE FROM send_queue
+	return a.ensureSQLiteUniqueIndex(ctx,
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_send_queue_mailbox_source_message_id ON send_queue(mailbox_id, source, message_id) WHERE message_id <> ''`,
+		`DELETE FROM send_queue
 		WHERE id IN (
 			SELECT id FROM (
 				SELECT id,
@@ -1796,11 +1771,7 @@ func (a *App) migrateSendQueueMessageID(ctx context.Context) error {
 				WHERE message_id <> ''
 			)
 			WHERE row_num > 1
-		)`); err != nil {
-		return err
-	}
-	_, err = a.db.ExecContext(ctx, `CREATE UNIQUE INDEX IF NOT EXISTS idx_send_queue_mailbox_source_message_id ON send_queue(mailbox_id, source, message_id) WHERE message_id <> ''`)
-	return err
+		)`)
 }
 
 // migrateMailboxQuota adds the per-user mailbox counters.
@@ -1810,46 +1781,37 @@ func (a *App) migrateSendQueueMessageID(ctx context.Context) error {
 // total is a lower bound for pre-existing accounts. That is an accepted,
 // one-time loss of precision, not a bug.
 func (a *App) migrateMailboxQuota(ctx context.Context) error {
-	rows, err := a.db.QueryContext(ctx, `PRAGMA table_info(users)`)
+	columns, err := sqliteTableColumns(ctx, a.db, "users")
+	if err != nil || columns["mailboxes_created_total"] && columns["mailbox_quota_bonus"] && columns["two_factor_last_counter"] {
+		return err
+	}
+	// Column presence marks the one-time count as complete. If the initial
+	// UPDATE fails, roll back the ALTER too so startup can retry safely.
+	tx, err := a.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
-	columns := map[string]bool{}
-	for rows.Next() {
-		var cid int
-		var name, typ string
-		var notnull int
-		var dflt any
-		var pk int
-		if err := rows.Scan(&cid, &name, &typ, &notnull, &dflt, &pk); err != nil {
-			rows.Close()
-			return err
-		}
-		columns[name] = true
-	}
-	if err := rows.Close(); err != nil {
-		return err
-	}
+	defer tx.Rollback()
 	if !columns["mailboxes_created_total"] {
-		if _, err := a.db.ExecContext(ctx, `ALTER TABLE users ADD COLUMN mailboxes_created_total INTEGER NOT NULL DEFAULT 0`); err != nil {
+		if _, err := tx.ExecContext(ctx, `ALTER TABLE users ADD COLUMN mailboxes_created_total INTEGER NOT NULL DEFAULT 0`); err != nil {
 			return err
 		}
-		if _, err := a.db.ExecContext(ctx, `UPDATE users SET mailboxes_created_total =
+		if _, err := tx.ExecContext(ctx, `UPDATE users SET mailboxes_created_total =
 			(SELECT COUNT(*) FROM mailboxes WHERE mailboxes.user_id = users.id)`); err != nil {
 			return err
 		}
 	}
 	if !columns["mailbox_quota_bonus"] {
-		if _, err := a.db.ExecContext(ctx, `ALTER TABLE users ADD COLUMN mailbox_quota_bonus INTEGER NOT NULL DEFAULT 0`); err != nil {
+		if _, err := tx.ExecContext(ctx, `ALTER TABLE users ADD COLUMN mailbox_quota_bonus INTEGER NOT NULL DEFAULT 0`); err != nil {
 			return err
 		}
 	}
 	if !columns["two_factor_last_counter"] {
-		if _, err := a.db.ExecContext(ctx, `ALTER TABLE users ADD COLUMN two_factor_last_counter INTEGER NOT NULL DEFAULT 0`); err != nil {
+		if _, err := tx.ExecContext(ctx, `ALTER TABLE users ADD COLUMN two_factor_last_counter INTEGER NOT NULL DEFAULT 0`); err != nil {
 			return err
 		}
 	}
-	return nil
+	return tx.Commit()
 }
 
 // migrateSMTPRateRecipients adds the per-event recipient weight.
@@ -2095,11 +2057,32 @@ func (a *App) migrateDraftTokens(ctx context.Context) error {
 // 唯一索引。旧版本先查后插，并发或重试会写入重复行，使统计页计数虚高；
 // 建索引前先按最早的 rowid 保留一行，避免升级库因历史重复行启动失败。
 func (a *App) migrateSpamInterceptionUniqueness(ctx context.Context) error {
-	if _, err := a.db.ExecContext(ctx, `DELETE FROM spam_interceptions WHERE rowid NOT IN (SELECT MIN(rowid) FROM spam_interceptions GROUP BY message_id, reason)`); err != nil {
+	return a.ensureSQLiteUniqueIndex(ctx,
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_spam_interceptions_message_reason ON spam_interceptions(message_id, reason)`,
+		`DELETE FROM spam_interceptions WHERE rowid NOT IN (SELECT MIN(rowid) FROM spam_interceptions GROUP BY message_id, reason)`)
+}
+
+// CREATE UNIQUE INDEX IF NOT EXISTS skips the table scan on restart. Only a
+// uniqueness conflict warrants deleting legacy duplicates. SQLite aborts the
+// failed statement, leaving the transaction usable for cleanup and retry.
+func (a *App) ensureSQLiteUniqueIndex(ctx context.Context, create, deduplicate string) error {
+	tx, err := a.db.BeginTx(ctx, nil)
+	if err != nil {
 		return err
 	}
-	_, err := a.db.ExecContext(ctx, `CREATE UNIQUE INDEX IF NOT EXISTS idx_spam_interceptions_message_reason ON spam_interceptions(message_id, reason)`)
-	return err
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, create); err != nil {
+		if !isUniqueViolation(err) {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, deduplicate); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, create); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // migrateHotPathIndexes 补上热路径缺的索引。
@@ -2141,12 +2124,7 @@ func (a *App) migrateHotPathIndexes(ctx context.Context) error {
 		`CREATE INDEX IF NOT EXISTS idx_telegram_outbox_updated_id ON telegram_notification_outbox(updated_at DESC, id DESC)`,
 		`CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_draft_token ON messages(mailbox_id, draft_token) WHERE draft_token<>'' AND mailbox_id IS NOT NULL`,
 	}
-	for _, stmt := range statements {
-		if _, err := a.db.ExecContext(ctx, stmt); err != nil {
-			return err
-		}
-	}
-	return nil
+	return a.execSQLiteDDL(ctx, statements)
 }
 
 func (a *App) migrateMessagesFromName(ctx context.Context) error {
@@ -2698,12 +2676,15 @@ func (a *App) createMailboxWithPasswordHashTx(ctx context.Context, tx *sql.Tx, u
 	return id, nil
 }
 
-// PostgreSQL's scalar maximum is GREATEST. Qualify the stored high-water
-// mark to distinguish it from EXCLUDED and keep the full BIGINT range.
 func (a *App) folderUIDValidity(ctx context.Context, db dbQueryer) (int64, error) {
-	if a.config().DBDriver != databaseDriverPostgres {
+	driver := a.config().DBDriver
+	if driver == databaseDriverMySQL {
+		return a.mysqlFolderUIDValidity(ctx, db)
+	}
+	if driver != databaseDriverPostgres {
 		return a.newUIDValidity(ctx, db)
 	}
+	// PostgreSQL uses GREATEST and requires the stored value to be qualified.
 	now := a.now().UTC()
 	const query = `INSERT INTO system_settings(key,value,updated_at)
   VALUES ('imap.uid_validity',GREATEST(?,(SELECT COALESCE(MAX(uid_validity),0)+1 FROM folders))::text,?)
@@ -2712,6 +2693,49 @@ func (a *App) folderUIDValidity(ctx context.Context, db dbQueryer) (int64, error
 	var next int64
 	if err := db.QueryRowContext(ctx, query, max(now.Unix(), 1), now.Format(time.RFC3339Nano)).Scan(&next); err != nil {
 		return 0, fmt.Errorf("imap uid validity: %w", err)
+	}
+	return next, nil
+}
+
+func (a *App) mysqlFolderUIDValidity(ctx context.Context, db dbQueryer) (int64, error) {
+	tx, callerTx := db.(*sql.Tx)
+	if !callerTx {
+		pool, ok := db.(*sql.DB)
+		if !ok {
+			return 0, fmt.Errorf("imap uid validity: unsupported MySQL database handle %T", db)
+		}
+		var err error
+		tx, err = pool.BeginTx(ctx, nil)
+		if err != nil {
+			return 0, fmt.Errorf("imap uid validity: %w", err)
+		}
+		defer tx.Rollback()
+	}
+	// MySQL has no RETURNING for this upsert. Keep the write lock until the
+	// allocated value has been read, and leave a caller's transaction intact.
+	// A subquery on folders inside INSERT takes InnoDB next-key locks
+	// at REPEATABLE READ. Read the legacy floor without locking folders.
+	// Concurrent allocations still serialize on the current counter row,
+	// even if this transaction already has an older read snapshot.
+	var floor int64
+	if err := tx.QueryRowContext(ctx, "SELECT COALESCE(MAX(uid_validity),0)+1 FROM folders").Scan(&floor); err != nil {
+		return 0, fmt.Errorf("imap uid validity: %w", err)
+	}
+	now := a.now().UTC()
+	const query = "INSERT INTO system_settings(`key`,value,updated_at) " +
+		"VALUES ('imap.uid_validity',?,?) AS incoming " +
+		"ON DUPLICATE KEY UPDATE value=GREATEST(CAST(system_settings.value AS SIGNED)+1,CAST(incoming.value AS SIGNED)),updated_at=incoming.updated_at"
+	if _, err := tx.ExecContext(ctx, query, max(now.Unix(), 1, floor), now.Format(time.RFC3339Nano)); err != nil {
+		return 0, fmt.Errorf("imap uid validity: %w", err)
+	}
+	var next int64
+	if err := tx.QueryRowContext(ctx, "SELECT value FROM system_settings WHERE `key`='imap.uid_validity'").Scan(&next); err != nil {
+		return 0, fmt.Errorf("imap uid validity: %w", err)
+	}
+	if !callerTx {
+		if err := tx.Commit(); err != nil {
+			return 0, fmt.Errorf("imap uid validity: %w", err)
+		}
 	}
 	return next, nil
 }
@@ -2846,6 +2870,104 @@ func mailboxDailyLimitMessage(u *User) string {
 	return fmt.Sprintf("今日创建邮箱数已达上限（每 24 小时最多 %d 个，额度不累积）", u.Limits.MaxMailboxesPerDay)
 }
 
+// Only the original two-paragraph welcome message gets the built-in layout.
+// Keep administrator-authored HTML (including an empty HTML part) untouched.
+const originalWelcomeHTML = "<p>你的自建邮箱 Webmail 已经初始化完成。</p><p>请尽快修改默认管理员密码，并配置 MX/SPF/DKIM/DMARC。</p>"
+
+// Keep the standalone reader canvas and card in the same palette. The wrapper
+// also carries its own palette for quoted mail and clients without :has().
+const welcomeMessageHTML = `<html lang="zh-CN"><head><style type="text/css">
+html:has(body > .bm-welcome:only-child) {
+  background-color: #eef4fc;
+  background-color: light-dark(#eef4fc, #111b2b);
+  color-scheme: light dark;
+}
+body:has(> .bm-welcome:only-child) { background-color: transparent; }
+.bm-welcome {
+  color-scheme: light dark;
+  background-color: #eef4fc;
+  background-color: light-dark(#eef4fc, #111b2b);
+  padding: .75rem;
+  padding: clamp(.5rem, 4vw, 2rem);
+  color: #344762;
+  color: light-dark(#344762, #dbe6f5);
+  font: 1rem/1.65 system-ui, sans-serif;
+  overflow-wrap: anywhere;
+}
+.bm-welcome-card {
+  box-sizing: border-box; max-width: 34rem; margin: 0 auto; padding: 1rem;
+  padding: clamp(.75rem, 5vw, 2rem) clamp(.625rem, 4vw, 2rem);
+  background-color: #fff;
+  background-color: light-dark(#fff, #19263a);
+  border: 1px solid #d7e2f0; border-color: light-dark(#d7e2f0, #3b506d);
+  border-top: .25rem solid #275cab;
+  border-top-color: light-dark(#275cab, #87b7fa);
+  border-radius: 1rem;
+  box-shadow: 0 .5rem 1.5rem rgba(16, 42, 82, .09);
+  box-shadow: 0 .5rem 1.5rem light-dark(rgba(16, 42, 82, .09), rgba(0, 0, 0, .23));
+}
+.bm-welcome-brand, .bm-welcome li::marker, .bm-welcome abbr {
+  color: #174c96; color: light-dark(#174c96, #bcd8ff); font-weight: 700;
+}
+.bm-welcome-brand {
+  margin: 0 0 .75rem; display: flex; align-items: center; gap: .625rem;
+  font-size: .875em; line-height: 1.4; letter-spacing: .02em;
+}
+.bm-welcome-icon {
+  position: relative; box-sizing: border-box; flex: 0 0 auto;
+  width: 2rem; height: 2rem; border-radius: .625rem;
+  background-color: #e3edfb;
+  background-color: light-dark(#e3edfb, #233b60);
+}
+.bm-welcome-icon::before, .bm-welcome-icon::after {
+  content: ""; position: absolute; box-sizing: border-box; border: 2px solid;
+}
+.bm-welcome-icon::before {
+  left: 20%; top: 27%; width: 60%; height: 46%; border-radius: 4px;
+}
+.bm-welcome-icon::after {
+  left: 36%; top: 23%; width: 28%; height: 28%;
+  border-top: 0; border-left: 0; border-radius: 0 0 3px; transform: rotate(45deg);
+}
+.bm-welcome h1 {
+  color: #112744; color: light-dark(#112744, #f4f8ff);
+  margin: 0; font-size: 1.375em; font-size: clamp(1.25em, 4.5vw, 1.875em);
+  line-height: 1.35; text-wrap: balance;
+}
+.bm-welcome h1 span:last-child { display: inline-block; max-width: 100%; }
+.bm-welcome strong {
+  color: #773c0d; color: light-dark(#773c0d, #ffc98f);
+}
+.bm-welcome ol {
+  margin: 1.125em 0 0; padding: .125em 0 0 1.375em;
+  border-top: 1px solid #d7e2f0; border-top-color: light-dark(#d7e2f0, #3b506d);
+}
+.bm-welcome li { padding: .625em 0 .625em .1875em; }
+.bm-welcome li + li {
+  border-top: 1px solid #d7e2f0; border-color: light-dark(#d7e2f0, #3b506d);
+  line-height: 1.9;
+  padding-bottom: .125em;
+}
+.bm-welcome abbr {
+  font-size: .875em; letter-spacing: .015em;
+  padding: .15em .3em; border-radius: .375em;
+  box-decoration-break: clone;
+  text-decoration: underline dotted; text-underline-offset: .2em;
+  cursor: help;
+  background-color: #e3edfb;
+  background-color: light-dark(#e3edfb, #233b60);
+}
+</style></head><body>
+<div class="bm-welcome" lang="zh-CN"><div class="bm-welcome-card">
+  <p class="bm-welcome-brand" lang="en"><span class="bm-welcome-icon" aria-hidden="true"></span>BlueMail Email</p>
+  <h1><span lang="en">Webmail</span> <span>初始化完成</span></h1>
+  <ol>
+    <li>请尽快修改<strong>默认管理员密码。</strong></li>
+    <li>配置 <abbr lang="en" title="Mail Exchange">MX</abbr>、<abbr lang="en" title="Sender Policy Framework">SPF</abbr>、<abbr lang="en" title="DomainKeys Identified Mail">DKIM</abbr> 和 <abbr lang="en" title="Domain-based Message Authentication, Reporting, and Conformance">DMARC</abbr> 记录。</li>
+  </ol>
+</div></div>
+</body></html>`
+
 func (a *App) seedWelcomeMessage(ctx context.Context, mailboxID string) error {
 	folderID, err := a.ensureFolder(ctx, mailboxID, "Inbox")
 	if err != nil {
@@ -2854,7 +2976,7 @@ func (a *App) seedWelcomeMessage(ctx context.Context, mailboxID string) error {
 	now := a.now().UTC()
 	subject := "欢迎使用 BlueMail Email"
 	bodyText := "你的自建邮箱 Webmail 已经初始化完成。请尽快修改默认管理员密码，并配置 MX/SPF/DKIM/DMARC。"
-	bodyHTML := "<p>你的自建邮箱 Webmail 已经初始化完成。</p><p>请尽快修改默认管理员密码，并配置 MX/SPF/DKIM/DMARC。</p>"
+	bodyHTML := welcomeMessageHTML
 	if tpl, err := a.mailTemplate(ctx, "welcome"); err == nil {
 		rendered := renderMailTemplate(tpl, templateRenderData{
 			To:             a.config().AdminEmail,
@@ -2863,7 +2985,10 @@ func (a *App) seedWelcomeMessage(ctx context.Context, mailboxID string) error {
 			PublicBaseURL:  a.config().PublicBaseURL,
 			Time:           now,
 		})
-		subject, bodyText, bodyHTML = rendered.Subject, rendered.Text, rendered.HTML
+		subject, bodyText = rendered.Subject, rendered.Text
+		if tpl.BodyHTML != originalWelcomeHTML {
+			bodyHTML = rendered.HTML
+		}
 	}
 	msg := storedMessage{
 		MailboxID:  mailboxID,

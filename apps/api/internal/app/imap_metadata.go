@@ -29,11 +29,7 @@ func (a *App) migrateIMAPMetadata(ctx context.Context) error {
 	if err := a.ensureTableColumn(ctx, "messages", "imap_modseq", `ALTER TABLE messages ADD COLUMN imap_modseq INTEGER NOT NULL DEFAULT 1`); err != nil {
 		return err
 	}
-	uidValidity, err := a.newUIDValidity(ctx, a.db)
-	if err != nil {
-		return err
-	}
-	if _, err := a.db.ExecContext(ctx, `UPDATE folders SET uid_validity=? WHERE uid_validity=0`, uidValidity); err != nil {
+	if err := a.backfillFolderUIDValidity(ctx); err != nil {
 		return err
 	}
 	if _, err := a.db.ExecContext(ctx, `UPDATE folders SET uid_next=1 WHERE uid_next<1`); err != nil {
@@ -49,8 +45,43 @@ func (a *App) migrateIMAPMetadata(ctx context.Context) error {
 	if err := a.backfillIMAPUIDs(ctx); err != nil {
 		return err
 	}
-	_, err = a.db.ExecContext(ctx, `CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_folder_imap_uid ON messages(folder_id, imap_uid) WHERE folder_id IS NOT NULL AND imap_uid > 0`)
+	_, err := a.db.ExecContext(ctx, `CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_folder_imap_uid ON messages(folder_id, imap_uid) WHERE folder_id IS NOT NULL AND imap_uid > 0`)
 	return err
+}
+
+// 正常启动不消耗 UIDVALIDITY。旧库即使没有待补文件夹，也要保存已有的
+// 最大值，避免删除后重建同名文件夹时复用它。发号和补值必须同时提交。
+func (a *App) backfillFolderUIDValidity(ctx context.Context) error {
+	tx, err := a.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var pending, highest, saved int64
+	err = tx.QueryRowContext(ctx, `SELECT COUNT(*) FILTER (WHERE uid_validity=0), COALESCE(MAX(uid_validity),0),
+ COALESCE((SELECT CAST(value AS INTEGER) FROM system_settings WHERE key='imap.uid_validity'),0) FROM folders`).Scan(&pending, &highest, &saved)
+	if err != nil {
+		return err
+	}
+	if pending == 0 && saved >= highest {
+		return nil
+	}
+	validity, err := a.newUIDValidity(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if pending > 0 {
+		res, err := tx.ExecContext(ctx, `UPDATE folders SET uid_validity=? WHERE uid_validity=0`, validity)
+		if err != nil {
+			return err
+		}
+		if n, err := res.RowsAffected(); err != nil {
+			return err
+		} else if n != pending {
+			return fmt.Errorf("imap uid validity: updated %d of %d folders", n, pending)
+		}
+	}
+	return tx.Commit()
 }
 
 func (a *App) migrateFolderSortOrder(ctx context.Context) error {

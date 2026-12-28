@@ -239,6 +239,7 @@ func (a *App) clearMessagesInFolder(ctx context.Context, mb *Mailbox, folder *Ma
 		return 0, 0, err
 	}
 	rows.Close()
+	var deleteMappings map[string][]externalIMAPRemoteMapping
 	remoteFailed := map[string]error{}
 	var trashID string
 	if accountScope != "" && len(items) > 0 {
@@ -258,7 +259,7 @@ func (a *App) clearMessagesInFolder(ctx context.Context, mb *Mailbox, folder *Ma
 			}
 		}
 		if targetErr == nil {
-			remoteFailed = a.clearExternalFolderOnServer(ctx, items, accountScope, remoteFolder, destination)
+			deleteMappings, remoteFailed = a.clearExternalFolderOnServer(ctx, items, accountScope, remoteFolder, destination)
 		} else {
 			for _, msg := range items {
 				remoteFailed[msg.ID] = targetErr
@@ -293,7 +294,7 @@ func (a *App) clearMessagesInFolder(ctx context.Context, mb *Mailbox, folder *Ma
 			if trashID != "" {
 				err = a.moveMessageMaildirFrom(ctx, msg.ID, trashID, msg)
 			} else {
-				err = a.deleteMessageVersion(ctx, msg, nil, accountScope)
+				err = a.deleteMessageVersion(ctx, msg, nil, deleteMappings[msg.ID])
 			}
 			if err != nil {
 				a.log.Warn("clear folder local cleanup failed", "message", msg.ID, "error", err)
@@ -354,7 +355,7 @@ func (a *App) clearFilelessLocalBatch(ctx context.Context, mailboxID, folderID s
 
 // A local mirror can represent multiple remote folders. Keep the requested source
 // and the resolved destination attached to the batch through the IMAP command.
-func (a *App) clearExternalFolderOnServer(ctx context.Context, items []*MailMessage, accountID, source, destination string) map[string]error {
+func (a *App) clearExternalFolderOnServer(ctx context.Context, items []*MailMessage, accountID, source, destination string) (map[string][]externalIMAPRemoteMapping, map[string]error) {
 	failed := map[string]error{}
 	mappings := a.externalIMAPBulkMappings(ctx, items, failed)
 	type entry struct {
@@ -436,5 +437,5 @@ func (a *App) clearExternalFolderOnServer(ctx context.Context, items []*MailMess
 			}
 		}
 	}
-	return failed
+	return mappings, failed
 }

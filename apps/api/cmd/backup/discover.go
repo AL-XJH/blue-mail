@@ -1,10 +1,8 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"flag"
 	"io"
@@ -13,13 +11,6 @@ import (
 
 	"blue-mail-api/internal/backup/storage"
 )
-
-const maxDiscoveryFileBytes = 3 << 20
-
-type backupDiscoveryBundle struct {
-	Version int               `json:"version"`
-	Indexes []json.RawMessage `json:"indexes"`
-}
 
 type backupIndexDiscoverer func(context.Context, storage.Destination, []byte, storage.Credentials) ([]storage.RecoveryIndexEntry, error)
 
@@ -88,40 +79,37 @@ func runDiscoverWithLister(ctx context.Context, args []string, stdout io.Writer,
 		}
 		return errors.New("cannot authenticate remote recovery indexes; no recovery inventory published")
 	}
-	if len(entries) > 128 {
-		return errors.New("recovery index discovery limit exceeded")
-	}
-	bundle := backupDiscoveryBundle{Version: 1, Indexes: make([]json.RawMessage, 0, len(entries))}
-	seen := map[string]bool{}
-	for _, entry := range entries {
-		if seen[entry.ObjectKey] {
-			return errors.New("ambiguous duplicate recovery index")
-		}
-		seen[entry.ObjectKey] = true
-		original := *selected
-		original.ID = entry.DestinationID
-		document, err := storage.SealRecoveryIndex(original, entry.ObjectKey, entry.SHA256, entry.Bytes, entry.CompletedAt, key)
-		if err != nil {
-			return errors.New("invalid authenticated recovery index result")
-		}
-		verified, err := storage.OpenRecoveryIndex(*selected, document, key)
-		if err != nil || verified != entry {
-			return errors.New("recovery index discovery returned inconsistent source binding")
-		}
-		bundle.Indexes = append(bundle.Indexes, json.RawMessage(document))
-	}
-	data, err := json.Marshal(bundle)
-	if err != nil || len(data) > maxDiscoveryFileBytes {
-		return errors.New("recovery discovery bundle exceeds limit")
-	}
-	if err := publish(*output, func(file *os.File) error { _, err := file.Write(append(data, '\n')); return err }); err != nil {
+	if err := saveDiscoveryBundle(ctx, *output, *selected, entries, key); err != nil {
 		return err
 	}
-	if err := json.NewEncoder(stdout).Encode(struct {
+	if err := writeReportJSON(stdout, struct {
 		Items  []storage.RecoveryIndexEntry `json:"items"`
 		Notice string                       `json:"notice"`
 	}{entries, "Authenticated observed indexes only; remote omission or deletion cannot prove this inventory is complete or newest. Use fetch with this bundle, then restore with the independently held recovery key."}); err != nil {
 		return errors.New("authenticated discovery bundle saved but cannot write its inventory")
+	}
+	return nil
+}
+
+// Only pass authenticated entries from discovery or a fully verified bundle.
+func saveDiscoveryBundle(ctx context.Context, output string, d storage.Destination, entries []storage.RecoveryIndexEntry, key []byte) error {
+	data, err := storage.MarshalRecoveryIndexBundle(d, entries, key)
+	if err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := publish(output, func(file *os.File) error {
+		if _, err := file.Write(append(data, '\n')); err != nil {
+			return err
+		}
+		return ctx.Err()
+	}); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return errors.New("cannot save recovery index bundle; check that the output is new and its directory is writable")
 	}
 	return nil
 }
@@ -147,24 +135,11 @@ func discoveryDestination(config, id string, policy *storage.NetworkPolicy) (*st
 	return nil, errors.New("recovery discovery destination unavailable")
 }
 
-func readDiscoverySelection(path string, d storage.Destination, object string, key []byte) (storage.RecoveryIndexEntry, error) {
-	entries, err := readDiscoveryInventory(path, d, key)
-	if err != nil {
-		return storage.RecoveryIndexEntry{}, err
-	}
-	for _, entry := range entries {
-		if entry.ObjectKey == object {
-			return entry, nil
-		}
-	}
-	return storage.RecoveryIndexEntry{}, errors.New("recovery index does not bind the selected object")
-}
-
 // Authenticate the entire inventory before exposing any entry for display or fetch.
 func readDiscoveryInventory(path string, d storage.Destination, key []byte) ([]storage.RecoveryIndexEntry, error) {
 	invalid := errors.New("recovery index bundle is invalid, ambiguous or does not bind the selected destination")
 	info, err := os.Lstat(path)
-	if err != nil || !info.Mode().IsRegular() || info.Size() < 1 || info.Size() > maxDiscoveryFileBytes {
+	if err != nil || !info.Mode().IsRegular() || info.Size() < 1 || info.Size() > storage.MaxRecoveryBundleBytes {
 		return nil, invalid
 	}
 	file, err := os.Open(path)
@@ -176,50 +151,9 @@ func readDiscoveryInventory(path string, d storage.Destination, key []byte) ([]s
 	if err != nil || !os.SameFile(info, opened) {
 		return nil, invalid
 	}
-	data, err := io.ReadAll(io.LimitReader(file, maxDiscoveryFileBytes+1))
+	data, err := io.ReadAll(io.LimitReader(file, storage.MaxRecoveryBundleBytes+1))
 	if err != nil || int64(len(data)) != info.Size() {
 		return nil, invalid
 	}
-	var bundle backupDiscoveryBundle
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	// Duplicate envelope keys could hide a set of receipts from inspection.
-	if token, err := decoder.Token(); err != nil || token != json.Delim('{') {
-		return nil, invalid
-	}
-	var versionSeen, indexesSeen bool
-	for decoder.More() {
-		field, err := decoder.Token()
-		name, ok := field.(string)
-		if err != nil || !ok {
-			return nil, invalid
-		}
-		switch strings.ToLower(name) {
-		case "version":
-			if versionSeen || decoder.Decode(&bundle.Version) != nil || bundle.Version != 1 {
-				return nil, invalid
-			}
-			versionSeen = true
-		case "indexes":
-			if indexesSeen || decoder.Decode(&bundle.Indexes) != nil || bundle.Indexes == nil || len(bundle.Indexes) > 128 {
-				return nil, invalid
-			}
-			indexesSeen = true
-		default:
-			return nil, invalid
-		}
-	}
-	if token, err := decoder.Token(); err != nil || token != json.Delim('}') || !versionSeen || !indexesSeen || decoder.Decode(new(any)) != io.EOF {
-		return nil, invalid
-	}
-	seen := map[string]bool{}
-	entries := make([]storage.RecoveryIndexEntry, 0, len(bundle.Indexes))
-	for _, document := range bundle.Indexes {
-		entry, err := storage.OpenRecoveryIndex(d, document, key)
-		if err != nil || seen[entry.ObjectKey] {
-			return nil, invalid
-		}
-		seen[entry.ObjectKey] = true
-		entries = append(entries, entry)
-	}
-	return entries, nil
+	return storage.OpenRecoveryIndexBundle(d, data, key)
 }

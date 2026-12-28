@@ -252,6 +252,10 @@ func TestParseIgnoredMIMETextBudgetAndAttachmentExceptions(t *testing.T) {
 		{"explicit", "text/xml", "attachment", "YWJj", false, 5, 2, 0, "attachment.bin"},
 		{"filename fallback", "text/xml; name=data.xml", "inline; filename=a; filename=b", "YWJj", false, 5, 2, 0, "data.xml"},
 		{"filename priority", "text/xml; name=data.xml", "inline; filename=other.xml", "YWJj", false, 5, 2, 0, "other.xml"},
+		{"csv", "text/csv", "", "YWJj", false, 5, 2, 0, "report.csv"},
+		{"tsv", "text/tab-separated-values", "inline", "YWJj", false, 5, 2, 0, "report.tsv"},
+		{"csv over budget", "text/csv", "", "YWJj", false, 2, 0, 1, ""},
+		{"tsv partial", "text/tab-separated-values", "", "YWJj!!!!", false, 5, 2, 1, ""},
 		{"vcard", "text/x-vcard", "", "YWJj", false, 5, 2, 0, "contact.vcf"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

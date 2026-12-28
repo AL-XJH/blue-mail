@@ -2,7 +2,6 @@ import * as React from "react"
 import { ChevronDown, Plus, Trash2 } from "lucide-react"
 import { uiText } from "@/lib/language"
 import type { Mailbox, MailRule } from "@/lib/api"
-import { createTextMatcher } from "@/lib/text-matcher"
 import { ConfirmDialog } from "@/components/confirm-dialog"
 import { actionSummary, conditionSummary } from "@/components/mail-rule-utils"
 import { EmptyState } from "@/components/profile-fields"
@@ -18,25 +17,21 @@ type RuleDeleteProps = {
   deleting: boolean
 }
 
-function summarizeRules(items: MailRule[], mailboxes: Mailbox[]) {
-  const addresses = new Map(mailboxes.map((m) => [m.id, m.address]))
-  // 编号沿用服务端返回的执行顺序，筛选后也能看出中间还有其他规则。
-  return items.map((item, index) => {
-    const mailbox = item.mailboxId
-      ? addresses.get(item.mailboxId) || uiText("指定邮箱（地址不可用）")
-      : uiText("全部邮箱")
-    const conditions = [
-      mailbox,
-      item.matchMode === "any" ? uiText("任一条件") : uiText("所有条件"),
-      conditionSummary(item.conditions ?? [], item.fromContains, item.subjectContains),
-    ].join(" · ")
-    const actions = item.actions?.length
-      ? item.actions.map(actionSummary).join(uiText("、"))
-      : item.action
-        ? actionSummary({ type: item.action })
-        : uiText("无动作")
-    return { item, position: index + 1, conditions, actions }
-  })
+function summarizeRule(item: MailRule, addresses: ReadonlyMap<string, string>) {
+  const mailbox = item.mailboxId
+    ? addresses.get(item.mailboxId) || uiText("指定邮箱（地址不可用）")
+    : uiText("全部邮箱")
+  const conditions = [
+    mailbox,
+    item.matchMode === "any" ? uiText("任一条件") : uiText("所有条件"),
+    conditionSummary(item.conditions ?? [], item.fromContains, item.subjectContains),
+  ].join(" · ")
+  const actions = item.actions?.length
+    ? item.actions.map(actionSummary).join(uiText("、"))
+    : item.action
+      ? actionSummary({ type: item.action })
+      : uiText("无动作")
+  return { conditions, actions }
 }
 
 const rulesPerPage = 50
@@ -64,25 +59,52 @@ export function ProfileRuleList({
   const [status, setStatus] = React.useState("")
   const [mailboxId, setMailboxId] = React.useState("")
   const [page, setPage] = React.useState(1)
-  const scope = mailboxes.some((m) => m.id === mailboxId) ? mailboxId : ""
-  const rows = React.useMemo(() => summarizeRules(items, mailboxes), [items, mailboxes])
+  const addresses = React.useMemo(
+    () => new Map(mailboxes.map((m) => [m.id, m.address])),
+    [mailboxes]
+  )
+  const mailboxOptions = React.useMemo(
+    () =>
+      mailboxes.map((m) => (
+        <option key={m.id} value={m.id}>
+          {m.address}
+        </option>
+      )),
+    [mailboxes]
+  )
+  const scope = addresses.has(mailboxId) ? mailboxId : ""
+  const searching = Boolean(query.trim())
+  // 普通浏览只展开当前页的嵌套条件。首次搜索再为全部规则建索引，细化关键词时复用。
+  const searchText = React.useMemo(() => {
+    if (!searching) return undefined
+    return items.map((item) => {
+      const { conditions, actions } = summarizeRule(item, addresses)
+      return [item.name, conditions, actions].join("\n").toLowerCase()
+    })
+  }, [items, addresses, searching])
   const filtering = Boolean(query || status || scope)
   const filtered = React.useMemo(() => {
-    if (!filtering) return rows
-    const matches = createTextMatcher(query)
-    return rows.filter(({ item, conditions, actions }) => {
-      // 全局规则也会作用于选中的邮箱。
-      if (scope && item.mailboxId && item.mailboxId !== scope) return false
-      if (status === "enabled" && !item.enabled) return false
-      if (status === "disabled" && item.enabled) return false
-      if (status === "stop" && !item.stopProcessing) return false
-      return matches(item.name, conditions, actions)
+    if (!filtering) return undefined
+    const terms = query.toLowerCase().match(/\S+/g) ?? []
+    const indices: number[] = []
+    items.forEach((item, index) => {
+      // 全局规则也会作用于选中的邮箱。保留原序号，避免筛选后误读执行顺序。
+      if (scope && item.mailboxId && item.mailboxId !== scope) return
+      if (status === "enabled" && !item.enabled) return
+      if (status === "disabled" && item.enabled) return
+      if (status === "stop" && !item.stopProcessing) return
+      if (!searchText || terms.every((term) => searchText[index].includes(term)))
+        indices.push(index)
     })
-  }, [filtering, rows, query, scope, status])
-  // 先按全量规则筛选，再分页。删除最后一页的末条规则时立即显示前一页。
-  const pages = Math.max(1, Math.ceil(filtered.length / rulesPerPage))
+    return indices
+  }, [filtering, items, query, scope, status, searchText])
+  const count = filtered?.length ?? items.length
+  const pages = Math.max(1, Math.ceil(count / rulesPerPage))
   const currentPage = Math.min(page, pages)
   const start = (currentPage - 1) * rulesPerPage
+  const visible =
+    filtered?.slice(start, start + rulesPerPage) ??
+    Array.from({ length: Math.min(rulesPerPage, count - start) }, (_, i) => start + i)
   React.useEffect(() => setPage((value) => Math.min(value, pages)), [pages])
   return (
     <Card>
@@ -142,11 +164,7 @@ export function ProfileRuleList({
                 }}
               >
                 <option value="">{uiText("不限邮箱")}</option>
-                {mailboxes.map((m) => (
-                  <option key={m.id} value={m.id}>
-                    {m.address}
-                  </option>
-                ))}
+                {mailboxOptions}
               </NativeSelect>
               <NativeSelect
                 aria-label={uiText("筛选规则")}
@@ -164,9 +182,7 @@ export function ProfileRuleList({
             </div>
             {filtering && (
               <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
-                <span role="status">
-                  {uiText("显示 {0} / {1} 条规则", [filtered.length, items.length])}
-                </span>
+                <span role="status">{uiText("显示 {0} / {1} 条规则", [count, items.length])}</span>
                 <Button
                   type="button"
                   variant="ghost"
@@ -182,7 +198,7 @@ export function ProfileRuleList({
                 </Button>
               </div>
             )}
-            {!filtered.length && <EmptyState text={uiText("没有符合筛选条件的规则")} />}
+            {!count && <EmptyState text={uiText("没有符合筛选条件的规则")} />}
             {pages > 1 && (
               <nav
                 aria-label={uiText("收件规则分页")}
@@ -211,8 +227,15 @@ export function ProfileRuleList({
                 </Button>
               </nav>
             )}
-            {filtered.slice(start, start + rulesPerPage).map((row) => (
-              <RuleListItem key={row.item.id} {...row} onDelete={onDelete} deleting={deleting} />
+            {visible.map((index) => (
+              <RuleListItem
+                key={items[index].id}
+                item={items[index]}
+                position={index + 1}
+                addresses={addresses}
+                onDelete={onDelete}
+                deleting={deleting}
+              />
             ))}
           </>
         )}
@@ -224,11 +247,14 @@ export function ProfileRuleList({
 const RuleListItem = React.memo(function RuleListItem({
   item,
   position,
-  conditions,
-  actions,
+  addresses,
   onDelete,
   deleting,
-}: ReturnType<typeof summarizeRules>[number] & RuleDeleteProps) {
+}: { item: MailRule; position: number; addresses: ReadonlyMap<string, string> } & RuleDeleteProps) {
+  const { conditions, actions } = React.useMemo(
+    () => summarizeRule(item, addresses),
+    [item, addresses]
+  )
   const [confirmOpen, setConfirmOpen] = React.useState(false)
   const [expanded, setExpanded] = React.useState(false)
   const detailClass = expanded ? "min-w-0 wrap-anywhere whitespace-pre-wrap" : "truncate"

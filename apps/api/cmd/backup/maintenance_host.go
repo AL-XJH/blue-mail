@@ -60,7 +60,7 @@ func runMaintenanceHostMode(ctx context.Context, mode string, args []string, std
 		if err != nil {
 			return err
 		}
-		return json.NewEncoder(stdout).Encode(status)
+		return writeReportJSON(stdout, status)
 	}
 	return maintenancehost.Serve(ctx, cfg, func(ctx context.Context, request maintenancehost.Request, plan maintenancehost.ApprovedPlan, phase func(string) error) (maintenancehost.Outcome, error) {
 		return executeHostMaintenance(ctx, cfg, request, plan, phase)

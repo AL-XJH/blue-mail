@@ -1,11 +1,12 @@
 import { uiText, useLanguage as useUiLanguage } from "@/lib/language"
 import * as React from "react"
-import { Copy } from "lucide-react"
+import { CircleAlert, Copy } from "lucide-react"
 import type { Mailbox } from "@/lib/api"
+import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { DirectorySelect } from "@/components/ui/directory-select"
-import { Separator } from "@/components/ui/separator"
+import { Skeleton } from "@/components/ui/skeleton"
 import { Field, EmptyState } from "@/components/profile-fields"
 
 const incoming = [
@@ -62,35 +63,58 @@ export default function ClientSettingsSection({
 
   return (
     <Card>
-      <CardHeader>
+      <CardHeader className="p-4 sm:p-6">
         <CardTitle>{uiText("第三方客户端")}</CardTitle>
-        <p className="text-sm text-muted-foreground">
+        <p className="text-sm leading-relaxed text-muted-foreground">
           {uiText("在 Thunderbird、Apple Mail 或手机邮件客户端中手动添加邮箱时，请使用以下配置。")}
         </p>
       </CardHeader>
-      <CardContent className="space-y-5">
+      <CardContent className="@container space-y-4 px-4 pb-4 sm:px-6 sm:pb-6">
         {failed ? (
-          <div role="alert" className="flex items-center justify-between gap-2 text-sm">
-            {uiText("无法加载客户端配置")}
+          <div
+            role="alert"
+            className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-destructive/30 bg-destructive/5 p-3 text-sm"
+          >
+            <span className="flex items-center gap-2 text-destructive dark:text-rose-300">
+              <CircleAlert aria-hidden="true" className="size-4 shrink-0" />
+              {uiText("无法加载客户端配置")}
+            </span>
             <Button type="button" variant="outline" size="sm" disabled={retrying} onClick={onRetry}>
               {uiText("重试")}
             </Button>
           </div>
         ) : loading ? (
-          <p role="status" className="text-sm text-muted-foreground">
-            {uiText("正在加载客户端配置...")}
-          </p>
+          <div role="status" aria-busy="true" className="space-y-4">
+            <span className="sr-only">{uiText("正在加载客户端配置...")}</span>
+            <div aria-hidden="true" className="grid gap-3 @xl:grid-cols-[1fr_12rem] @xl:items-end">
+              <div className="space-y-2">
+                <Skeleton className="h-4 w-16" />
+                <Skeleton className="h-9" />
+              </div>
+              <Skeleton className="h-9" />
+            </div>
+            <div aria-hidden="true" className="divide-y rounded-lg border">
+              {["w-2/3", "w-1/2", "w-3/5", "w-2/3"].map((width, index) => (
+                <div key={index} className="flex items-center gap-3 px-3 py-4">
+                  <Skeleton className="h-4 w-12" />
+                  <Skeleton className={"h-4 " + width} />
+                  <Skeleton className="ml-auto size-6 shrink-0" />
+                </div>
+              ))}
+            </div>
+          </div>
         ) : !selected ? (
           <EmptyState text={uiText("暂无邮箱账号，创建邮箱后可查看客户端配置")} />
         ) : !server ? (
           <EmptyState text={uiText("服务端尚未配置客户端连接域名，暂时无法显示客户端配置。")} />
         ) : (
           <>
-            <div className="flex flex-col gap-3 sm:flex-row sm:items-end">
+            <div className="flex flex-col gap-3 @xl:flex-row @xl:items-end">
               <div className="min-w-0 flex-1">
                 <Field label={uiText("选择邮箱")}>
                   <DirectorySelect
                     id={mailboxSelectId}
+                    triggerClassName="gap-2 [&>span]:truncate [&>svg]:shrink-0"
                     value={selected.id}
                     items={mailboxes}
                     itemLabel={(mailbox) => mailbox.address}
@@ -103,13 +127,14 @@ export default function ClientSettingsSection({
                 {uiText("复制配置（不含密码）")}
               </Button>
             </div>
-            <div className="space-y-3 rounded-lg bg-muted p-4">
+            <div className="divide-y divide-border/80 rounded-lg border border-border/80">
               <ClientConfigRow label={uiText("服务器")} value={server} onCopy={onCopy} />
               <ClientConfigRow label={uiText("用户名")} value={selected.address} onCopy={onCopy} />
               {groups.map(({ title, rows }) => (
                 <React.Fragment key={title}>
-                  <Separator />
-                  <p className="text-sm font-medium">{title}</p>
+                  <p className="bg-muted/60 px-3 py-2.5 text-sm font-medium leading-relaxed @xl:px-4">
+                    {title}
+                  </p>
                   {rows.map(({ protocol, port, security }) => (
                     <ClientConfigRow
                       key={port}
@@ -122,12 +147,12 @@ export default function ClientSettingsSection({
                 </React.Fragment>
               ))}
               {!canSend && (
-                <p className="text-sm text-muted-foreground">
+                <p className="px-3 py-3 text-sm leading-relaxed text-muted-foreground @xl:px-4">
                   {uiText("当前账号没有发信权限，无法使用 SMTP。")}
                 </p>
               )}
             </div>
-            <p className="text-sm text-muted-foreground">
+            <p className="text-sm leading-relaxed text-muted-foreground">
               {uiText("请使用完整邮箱地址和该邮箱的登录密码。端口为默认值，如有调整请联系管理员。")}
             </p>
           </>
@@ -149,27 +174,30 @@ function ClientConfigRow({
   onCopy: (text: string) => void
 }) {
   return (
-    <div className="grid items-center gap-1 text-sm sm:grid-cols-[100px_minmax(0,1fr)]">
-      <div className="text-muted-foreground">{label}</div>
-      <div className="flex min-w-0 items-center justify-between gap-2">
-        <code className="min-w-0 select-all wrap-anywhere text-xs">{value}</code>
-        <div className="flex shrink-0 items-center gap-1">
-          {security && (
-            <span className="text-xs font-medium text-success-strong dark:text-success">
-              {security}
-            </span>
-          )}
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon"
-            className="size-7"
-            aria-label={uiText("复制{0} {1}", [label, security ?? ""]).trim()}
-            onClick={() => onCopy(value)}
+    <div className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-1 px-3 py-2.5 @xl:grid-cols-[4.5rem_minmax(0,1fr)_auto] @xl:px-4 @xl:py-2">
+      <div className="text-sm font-medium text-muted-foreground">{label}</div>
+      <code className="col-span-full row-start-2 min-w-0 select-all wrap-anywhere text-[13px] leading-5 @xl:col-span-1 @xl:col-start-2 @xl:row-start-1">
+        {value}
+      </code>
+      <div className="flex items-center gap-2">
+        {security && (
+          <Badge
+            variant="success"
+            className="justify-center px-2 tabular-nums dark:text-success-strong"
           >
-            <Copy className="h-4 w-4" />
-          </Button>
-        </div>
+            {security}
+          </Badge>
+        )}
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon"
+          className="text-muted-foreground hover:bg-brand-soft hover:text-brand-strong @xl:size-8"
+          aria-label={uiText("复制{0} {1}", [label, security ?? ""]).trim()}
+          onClick={() => onCopy(value)}
+        >
+          <Copy className="h-4 w-4" />
+        </Button>
       </div>
     </div>
   )

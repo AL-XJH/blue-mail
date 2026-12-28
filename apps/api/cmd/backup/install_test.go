@@ -7,6 +7,7 @@ import (
 	"io"
 	"reflect"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -163,6 +164,60 @@ func TestInstallCLIMappedWebRootPassesSeparateNamespacesAndKeepsFailuresPrivate(
 	}
 }
 
+func TestInstallReceiptSeparatesRollbackTargets(t *testing.T) {
+	info := install.JournalInfo{TransactionID: "txn", Path: "journal", RollbackTargets: install.Targets{
+		Data: "/live/data", Mail: "/live/mail with spaces", DKIM: "/live/dkim\n\x1b",
+	}}
+	terminal := installReceipt(info, true)
+	if strings.ContainsAny(terminal, "\x1b\r") || !strings.Contains(terminal, "Services NOT started") {
+		t.Fatal("receipt lost the service warning or exposed terminal control characters")
+	}
+	sections := strings.Split(terminal, "\n\n")
+	if len(sections) != 4 || strings.Contains(sections[1], ".rollback-") || strings.Count(sections[2], ".rollback-txn") != 3 {
+		t.Fatal("original targets and saved directories must be separate")
+	}
+	var redirected bytes.Buffer
+	if err := writeInstallReceipt(&redirected, info); err != nil {
+		t.Fatal(err)
+	}
+	fields := 0
+	for line := range strings.SplitSeq(redirected.String(), "\n") {
+		if key, value, ok := strings.Cut(line, "="); ok {
+			fields++
+			if !strings.Contains(terminal, "  "+key+strings.Repeat(" ", 17-len(key))+value+"\n") {
+				t.Errorf("terminal missing aligned field %s", key)
+			}
+		}
+	}
+	if fields != 9 {
+		t.Fatalf("expected 9 redirected fields, got %d", fields)
+	}
+}
+
+func TestRestoreReceiptsKeepLongJournalPathsTogether(t *testing.T) {
+	journal := "/host/private backups/" + strings.Repeat("a", 32) + "/journal\n\x1b"
+	quoted := strconv.Quote(journal)
+	for command, receipt := range map[string]string{
+		"install":  installReceipt(install.JournalInfo{Path: journal}, true),
+		"rollback": rollbackReceipt(journal, true),
+	} {
+		if !strings.Contains(receipt, "  journal\n    "+quoted+"\n\n") || strings.ContainsAny(receipt, "\x1b\r") {
+			t.Errorf("%s journal should be on one escaped line", command)
+		}
+		if !strings.HasSuffix(receipt, "Services NOT started. Inspect health before starting.\n") {
+			t.Errorf("%s missing final service warning", command)
+		}
+		for line := range strings.SplitSeq(receipt, "\n") {
+			if len(line) > 80 {
+				t.Errorf("%s wraps a field that fits on its own line", command)
+			}
+		}
+	}
+	if got := rollbackReceipt(journal, false); got != "journal="+quoted+"\nservices NOT started; inspect health before start\n" {
+		t.Fatal("redirected rollback receipt changed")
+	}
+}
+
 func TestInstallCLIFlow(t *testing.T) {
 	for _, customLimits := range []bool{false, true} {
 		t.Run(map[bool]string{false: "defaults", true: "custom"}[customLimits], func(t *testing.T) {
@@ -303,7 +358,7 @@ func TestRollbackCLIValidationAndFlow(t *testing.T) {
 		return nil
 	}}
 	var out bytes.Buffer
-	if err := runRollbackWithActions(context.Background(), valid, &out, io.Discard, actions); err != nil || !called || !strings.Contains(out.String(), "services NOT started") {
+	if err := runRollbackWithActions(context.Background(), valid, &out, io.Discard, actions); err != nil || !called || out.String() != rollbackReceipt("/host/journals/restore.journal", false) {
 		t.Fatal("rollback failed", err)
 	}
 	actions.rollback = func(context.Context, string, install.Targets, bool) error { return errors.New("private provider body") }

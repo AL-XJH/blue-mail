@@ -1,7 +1,8 @@
 import * as React from "react"
 import { useQuery } from "@tanstack/react-query"
 import { Play } from "lucide-react"
-import { api, type BackupDestination, type BackupUploadJob } from "@/lib/api"
+import { backupApi } from "@/lib/backup-api"
+import type { BackupDestination, BackupUploadJob } from "@/lib/api-types"
 import {
   backupDestinationReady,
   backupRecipientUsesPassword,
@@ -28,7 +29,7 @@ export function BackupRunNowButton({
   useLanguage()
   const capabilities = useQuery({
     queryKey: ["admin", "backup-capabilities", userId],
-    queryFn: api.backupCapabilities,
+    queryFn: backupApi.backupCapabilities,
     enabled: !!userId,
     retry: false,
   })
@@ -41,16 +42,18 @@ export function BackupRunNowButton({
   const available =
     editable &&
     backupDestinationReady(destination) &&
-    !!capabilities.data?.onlineBackupAvailable &&
+    capabilities.isSuccess &&
+    capabilities.fetchStatus === "idle" &&
+    capabilities.data.onlineBackupAvailable === true &&
     backupRecipientUsesPassword(capabilities.data.recipient)
   // 灰按钮必须给出原因：权限、地点未就绪、能力不可用、缺备份密码各说一句。
   const unavailable = available
     ? ""
     : !editable
       ? uiText("当前账号无权执行备份")
-      : capabilities.data
-        ? backupUnavailableText(destination, capabilities.data)
-        : ""
+      : capabilities.isError
+        ? errorMessage(capabilities.error)
+        : backupUnavailableText(destination, capabilities.isSuccess ? capabilities.data : undefined)
   async function execute() {
     if (!available || busy.current) return
     busy.current = true
@@ -65,7 +68,7 @@ export function BackupRunNowButton({
       ) {
         attempt.current = { ...binding, requestId: newBackupRequestId() }
       }
-      const job = await api.createBackupSnapshot({
+      const job = await backupApi.createBackupSnapshot({
         destinationIds: [destination.id],
         destinationsRevision: attempt.current.revision,
         expectedRecipient: attempt.current.recipient,
@@ -86,11 +89,7 @@ export function BackupRunNowButton({
   }
   return (
     <div className="space-y-2" data-blue-mail-i18n-ignore>
-      <Button
-        type="button"
-        disabled={!available || pending || capabilities.isFetching}
-        onClick={() => void execute()}
-      >
+      <Button type="button" disabled={!available || pending} onClick={() => void execute()}>
         <Play className="h-4 w-4" aria-hidden="true" />
         {uiText(pending ? "正在提交备份..." : "立即执行")}
       </Button>

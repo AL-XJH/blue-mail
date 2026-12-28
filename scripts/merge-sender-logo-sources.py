@@ -33,21 +33,25 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import filecmp
 import json
+import math
+import os
 import re
-import sys
-import unicodedata
+import runpy
+import shutil
+import tempfile
+import urllib.request
+import uuid
+import xml.etree.ElementTree as ET
 from collections import defaultdict
+from contextlib import ExitStack, contextmanager
+from http.client import HTTPException
 from pathlib import Path
-from urllib.parse import urlparse
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from importlib.machinery import SourceFileLoader
-
-_base = SourceFileLoader("lqlogo", str(Path(__file__).resolve().parent / "build-sender-logo-map.py")).load_module()
-norm = _base.norm
-host_suffixes = _base.host_suffixes
-SECOND_LEVEL_SUFFIXES = _base.SECOND_LEVEL_SUFFIXES
+_base = runpy.run_path(str(Path(__file__).resolve().with_name("build-sender-logo-map.py")))
+norm = _base["norm"]
+host_suffixes = _base["host_suffixes"]
 
 # Personal mailbox / ESP / shared-hosting domains never get a brand logo: the
 # Go resolver has its own copy of the personal-mailbox set, absence here is the
@@ -325,23 +329,54 @@ BLOCK_DOMAINS = {
 }
 
 SVG_ASPECT_OK = 1.75  # widest aspect ratio that still reads at 28px
+MAX_SVG_BYTES = 8 * 1024 * 1024
+SVG_ROOTS = ("svg", "{http://www.w3.org/2000/svg}svg")
+
+
+def read_svg(stream) -> bytes | None:
+    # An error page can contain an inline SVG icon. A partial download can
+    # contain a valid opening tag. Require one complete SVG document.
+    data = stream.read(MAX_SVG_BYTES + 1)
+    if len(data) > MAX_SVG_BYTES:
+        return None
+    try:
+        root = ET.fromstring(data)
+    except (ET.ParseError, ValueError, LookupError):
+        return None
+    return data if root.tag in SVG_ROOTS else None
 
 
 def svg_ratio(path: Path) -> float | None:
+    # Only the root defines the viewport. A nested rect or symbol may have
+    # completely different dimensions. Keep metadata reads bounded.
     try:
-        head = path.read_text(encoding="utf-8", errors="replace")[:800]
-    except OSError:
+        parser = ET.XMLPullParser(events=("start",))
+        with path.open("rb") as svg:
+            parser.feed(svg.read(800))
+        _, root = next(parser.read_events(), (None, None))
+        if root is None or root.tag not in SVG_ROOTS:
+            return None
+        if "viewBox" in root.attrib:
+            _, _, width, height = map(float, root.attrib["viewBox"].replace(",", " ").split())
+        else:
+            width, height = (float(root.get(key, "").strip().removesuffix("px")) for key in ("width", "height"))
+    except (OSError, ET.ParseError, ValueError, LookupError):
         return None
-    m = re.search(r'viewBox="([-\d.]+) ([-\d.]+) ([-\d.]+) ([-\d.]+)"', head)
-    if not m:
-        m2 = re.search(r'width="([\d.]+)(?:px)?"\s+height="([\d.]+)', head)
-        if m2 and float(m2.group(2)):
-            return float(m2.group(1)) / float(m2.group(2))
+    if not all(math.isfinite(value) and value > 0 for value in (width, height)):
         return None
-    w, h = float(m.group(3)), float(m.group(4))
-    if h == 0:
-        return None
-    return w / h
+    return width / height
+
+
+def manual_asset_targets(asset_plan: dict[str, Path], wanted: set[str]) -> dict[str, str]:
+    """Prefer exact stems, then the first hyphen-delimited prefix or suffix in source order."""
+    targets = {slug: slug for slug in wanted if slug in asset_plan}
+    for stem in asset_plan:
+        for i, char in enumerate(stem):
+            if char == "-":
+                for slug in (stem[:i], stem[i + 1:]):
+                    if slug in wanted:
+                        targets.setdefault(slug, stem)
+    return targets
 
 
 def si_slug(title: str) -> str:
@@ -351,6 +386,20 @@ def si_slug(title: str) -> str:
 def ts_field(block: str, key: str) -> str | None:
     m = re.search(rf'(?m)^\s*{key}:\s*("(?:[^"\\]|\\.)*")', block)
     return json.loads(m.group(1)) if m else None
+
+
+@contextmanager
+def atomic_output(dest: Path):
+    # A reader may still have the old file open. Do not truncate it or write
+    # through an installed link, even if a copy fails partway through.
+    staged = dest.with_name(f".logo-{uuid.uuid4().hex}.tmp")
+    stream = staged.open("xb")
+    try:
+        with stream:
+            yield stream
+        staged.replace(dest)
+    finally:
+        staged.unlink(missing_ok=True)
 
 
 def main() -> None:
@@ -369,21 +418,41 @@ def main() -> None:
     ap.add_argument("--svgl-ts", help="src/data/svgs.ts from github.com/pheralb/svgl")
     ap.add_argument("--svgl-remote",
                     default="https://raw.githubusercontent.com/pheralb/svgl/main/static")
+    ap.add_argument("--reuse-downloaded", action="store_true",
+                    help="reuse installed logotyp, thesvg and svgl SVGs by slug for unchanged sources; "
+                         "omit to refresh upstream artwork")
     ap.add_argument("--upgrade-favicons", action="store_true",
                     help="replace a base-map fav-* entry when a vector source covers the same domain")
     ap.add_argument("--out", required=True)
     ap.add_argument("--report")
     ap.add_argument("--apply", action="store_true")
     args = ap.parse_args()
+    # A dry run must not modify installed assets. Separate invocations must
+    # never publish or remove one another's partially downloaded artwork.
+    with ExitStack() as stack:
+        if args.apply and os.name == "posix":
+            import fcntl
 
+            # Read the base map only after the previous merge finished publishing
+            # and pruning. An obsolete plan could otherwise delete its new logos.
+            fd = os.open(args.assets, os.O_RDONLY | os.O_DIRECTORY)
+            stack.callback(os.close, fd)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            if not os.path.samestat(os.fstat(fd), os.stat(args.assets)):
+                ap.error("asset directory changed while waiting for the merge lock")
+        staging = stack.enter_context(tempfile.TemporaryDirectory(prefix="blue-mail-logos-"))
+        merge(args, Path(staging))
+
+
+def merge(args: argparse.Namespace, incoming: Path) -> None:
     base = json.loads(Path(args.base_map).read_text(encoding="utf-8"))
     base_domains: dict[str, str] = dict(base.get("domains") or {})
     base_names: dict[str, str] = dict(base.get("names") or {})
     assets_dir = Path(args.assets)
     existing_assets = {p.stem for p in assets_dir.iterdir() if p.is_file() and p.suffix.lower() in {".svg", ".png", ".ico"}}
-    preexisting_assets = set(existing_assets)
 
-    skip = set(_base.SKIP_DOMAINS) | EXTRA_SKIP | BLOCK_DOMAINS
+    # Direct domain maps (favicon and Logotyp) bypass host_suffixes.
+    skip = set(_base["SKIP_DOMAINS"]) | _base["SECOND_LEVEL_SUFFIXES"] | EXTRA_SKIP | BLOCK_DOMAINS
 
     # logotyp ships a few SVG files byte-identical under two unrelated brands, so
     # at least one of them shows the wrong company. No logo beats a wrong logo.
@@ -392,8 +461,37 @@ def main() -> None:
     # claims[domain] = list of dict(source, slug, brand, score)
     claims: dict[str, list[dict]] = defaultdict(list)
     asset_plan: dict[str, Path] = {}  # destination stem -> source file
-    brand_domains: dict[str, set[str]] = defaultdict(set)
     names_claims: dict[str, set[str]] = defaultdict(set)
+
+    def download_svg(stem: str, urls: list[str]) -> tuple[Path | None, bool]:
+        if Path(stem).name != stem:
+            return None, False
+        dest = incoming / f"{stem}.svg"
+        installed = assets_dir / dest.name
+
+        def cached():
+            if stem in existing_assets and not installed.is_symlink() and installed.is_file():
+                with installed.open("rb") as stream:
+                    return read_svg(stream) is not None
+            return False
+
+        if args.reuse_downloaded and cached():
+            return installed, True
+        for url in urls:
+            try:
+                req = urllib.request.Request(url, headers={"User-Agent": "blue-mail logo sync"})
+                with urllib.request.urlopen(req, timeout=25) as resp:
+                    data = read_svg(resp)
+            except (OSError, HTTPException, ValueError):
+                continue
+            if data is not None:
+                # Local I/O failures must abort before publishing or pruning.
+                dest.write_bytes(data)
+                return dest, False
+        # A failed refresh must not silently remove a previously working logo.
+        if not args.reuse_downloaded and cached():
+            return installed, True
+        return None, False
 
     # ---- VectorLogoZone ----
     vlz_stats = {"brands": 0, "square": 0, "skipped_wide": 0, "no_website": 0}
@@ -430,7 +528,6 @@ def main() -> None:
             asset_plan[slug] = cand
             for dom in host_suffixes(site.group(1)):
                 claims[dom].append({"source": "vlz", "slug": slug, "brand": title, "asset": cand})
-                brand_domains[title].add(dom)
             names_claims[norm(title)].add(slug)
 
     # ---- gilbarbara/logos ----
@@ -440,6 +537,8 @@ def main() -> None:
         data = json.loads((gb_root / "logos.json").read_text(encoding="utf-8"))
         for brand in data:
             gb_stats["brands"] += 1
+            if not brand["shortname"] or Path(brand["shortname"]).name != brand["shortname"]:
+                continue
             f = gb_root / "logos" / f"{brand['shortname']}.svg"
             if not f.is_file():
                 continue
@@ -452,7 +551,6 @@ def main() -> None:
             asset_plan[slug] = f
             for dom in host_suffixes(brand.get("url") or ""):
                 claims[dom].append({"source": "gb", "slug": slug, "brand": brand["name"], "asset": f})
-                brand_domains[brand["name"]].add(dom)
             names_claims[norm(brand["name"])].add(slug)
 
     # ---- logotyp.us (crawled brand pages carry the brand's own website) ----
@@ -486,7 +584,6 @@ def main() -> None:
         return best if best_score >= 2 else None
 
     if args.logotyp_json:
-        import urllib.request
         from concurrent.futures import ThreadPoolExecutor
 
         raw = json.loads(Path(args.logotyp_json).read_text(encoding="utf-8"))
@@ -494,10 +591,9 @@ def main() -> None:
             dom: [row] for dom, row in (raw.get("rows") or {}).items()
         }
         lg_stats["rows"] = sum(len(v) for v in cands.values())
-        incoming = Path(args.assets) / ".incoming"
-        incoming.mkdir(parents=True, exist_ok=True)
 
-        pending: dict[str, tuple[str, dict]] = {}
+        # Multiple domains may use one mark. Schedule one writer per staging file.
+        pending: dict[str, list[tuple[str, dict]]] = defaultdict(list)
         for dom, cl in cands.items():
             dom = dom.strip().lower()
             if dom in skip or "." not in dom:
@@ -515,44 +611,30 @@ def main() -> None:
                 lg_stats["unrelated_brand"] += 1
                 continue
             slug = f"lg-{pick['slug']}"
-            if slug in existing_assets:
-                lg_stats["cached"] += 1
-            pending[dom] = (slug, pick)
+            pending[slug].append((dom, pick))
 
         def download(item):
-            dom, (slug, row) = item
-            dest = incoming / f"{slug}.svg"
-            if dest.is_file() and dest.stat().st_size > 0:
-                return dom, slug, row, dest
-            try:
-                req = urllib.request.Request(row["svg"], headers={"User-Agent": "blue-mail logo sync"})
-                with urllib.request.urlopen(req, timeout=25) as resp:
-                    data = resp.read()
-                if not data.lstrip().startswith(b"<svg") and b"<svg" not in data[:400]:
-                    return dom, slug, row, None
-                dest.write_bytes(data)
-                return dom, slug, row, dest
-            except Exception:  # noqa: BLE001
-                return dom, slug, row, None
+            slug, rows = item
+            urls = list(dict.fromkeys(row["svg"] for _, row in rows))
+            return slug, rows, *download_svg(slug, urls)
 
         with ThreadPoolExecutor(max_workers=16) as pool:
-            for dom, slug, row, dest in pool.map(download, pending.items()):
+            for slug, rows, dest, cached in pool.map(download, pending.items()):
                 if dest is None:
-                    lg_stats["failed"] += 1
+                    lg_stats["failed"] += len(rows)
                     continue
                 ratio = svg_ratio(dest)
                 if ratio is not None and ratio > SVG_ASPECT_OK:
-                    lg_stats["skipped_wide"] += 1
-                    dest.unlink(missing_ok=True)
+                    lg_stats["skipped_wide"] += len(rows)
                     continue
                 asset_plan[slug] = dest
-                if dom not in claims:
-                    lg_stats["picked"] += 1
-                    lg_stats["downloaded"] += 1
-                claims.setdefault(dom, [{"source": "lg", "slug": slug,
-                                         "brand": row.get("brand") or row["slug"], "asset": dest}])
-                brand_domains[row.get("brand") or row["slug"]].add(dom)
-                names_claims[norm(row.get("brand") or row["slug"])].add(slug)
+                lg_stats["cached" if cached else "downloaded"] += 1
+                for dom, row in rows:
+                    if dom not in claims:
+                        lg_stats["picked"] += 1
+                    brand = row.get("brand") or row["slug"]
+                    claims.setdefault(dom, [{"source": "lg", "slug": slug, "brand": brand, "asset": dest}])
+                    names_claims[norm(brand)].add(slug)
 
 
     # ---- svglogo.top (github.com/HeyHuazi/SVGLOGO, MIT) ----
@@ -605,7 +687,6 @@ def main() -> None:
             sv_stats["usable"] += 1
             for dom in targets:
                 claims[dom].append({"source": "sv", "slug": slug, "brand": title, "asset": src})
-                brand_domains[title].add(dom)
             names_claims[norm(title)].add(slug)
 
     # ---- thesvg (github.com/glincker/thesvg, MIT) ----
@@ -615,12 +696,10 @@ def main() -> None:
     ts_stats = {"entries": 0, "no_website": 0, "usable": 0, "covered_by_base": 0,
                 "skipped_wide": 0, "failed": 0}
     if args.thesvg_json:
-        import urllib.request
         from concurrent.futures import ThreadPoolExecutor
 
+        ts_stats["cached"] = 0
         entries = json.loads(Path(args.thesvg_json).read_text(encoding="utf-8"))
-        incoming = Path(args.assets) / ".incoming"
-        incoming.mkdir(parents=True, exist_ok=True)
         ts_plan = {}
         for e in entries:
             ts_stats["entries"] += 1
@@ -645,40 +724,26 @@ def main() -> None:
 
         def download_ts(item):
             stem, (rel, brand, targets) = item
-            dest = incoming / f"{stem}.svg"
-            if dest.is_file() and dest.stat().st_size > 0:
-                return stem, brand, targets, dest
-            # variants in icons.json are site paths (color.svg) while the repo
-            # stores the same marks as default.svg; try both before giving up.
-            for rel_try in (rel, rel.replace("/default.svg", "/color.svg")):
-                try:
-                    req = urllib.request.Request(f"{args.thesvg_remote}/{rel_try}",
-                                                 headers={"User-Agent": "blue-mail logo sync"})
-                    with urllib.request.urlopen(req, timeout=25) as resp:
-                        data = resp.read()
-                    if b"<svg" not in data[:600]:
-                        continue
-                    dest.write_bytes(data)
-                    return stem, brand, targets, dest
-                except Exception:  # noqa: BLE001
-                    continue
-            return stem, brand, targets, None
+            # Some icons only ship the color variant.
+            variants = (rel, rel.replace("/default.svg", "/color.svg"))
+            urls = [f"{args.thesvg_remote}/{path}" for path in variants]
+            return stem, brand, targets, *download_svg(stem, urls)
 
         with ThreadPoolExecutor(max_workers=16) as pool:
-            for stem, brand, targets, dest in pool.map(download_ts, ts_plan.items()):
+            for stem, brand, targets, dest, cached in pool.map(download_ts, ts_plan.items()):
                 if dest is None:
                     ts_stats["failed"] += 1
                     continue
                 ratio = svg_ratio(dest)
                 if ratio is not None and ratio > SVG_ASPECT_OK:
                     ts_stats["skipped_wide"] += 1
-                    dest.unlink(missing_ok=True)
                     continue
                 asset_plan[stem] = dest
                 ts_stats["usable"] += 1
+                if cached:
+                    ts_stats["cached"] += 1
                 for dom in targets:
                     claims[dom].append({"source": "ts", "slug": stem, "brand": brand, "asset": dest})
-                    brand_domains[brand].add(dom)
                 names_claims[norm(brand)].add(stem)
 
     # ---- svgl (github.com/pheralb/svgl, MIT) ----
@@ -687,12 +752,10 @@ def main() -> None:
     svgl_stats = {"entries": 0, "no_website": 0, "usable": 0, "covered_by_base": 0,
                   "skipped_wide": 0, "failed": 0}
     if args.svgl_ts:
-        import urllib.request
         from concurrent.futures import ThreadPoolExecutor
 
+        svgl_stats["cached"] = 0
         body = Path(args.svgl_ts).read_text(encoding="utf-8")
-        incoming = Path(args.assets) / ".incoming"
-        incoming.mkdir(parents=True, exist_ok=True)
         svgl_plan = {}
         for chunk in body.split("\n  {\n")[1:]:
             blk = chunk.split("\n  },", 1)[0]
@@ -728,43 +791,29 @@ def main() -> None:
 
         def download_svgl(item):
             stem, (rel, title, targets) = item
-            dest = incoming / f"{stem}.svg"
-            if dest.is_file() and dest.stat().st_size > 0:
-                return stem, title, targets, dest
-            try:
-                req = urllib.request.Request(f"{args.svgl_remote}/{rel}",
-                                             headers={"User-Agent": "blue-mail logo sync"})
-                with urllib.request.urlopen(req, timeout=25) as resp:
-                    data = resp.read()
-                if b"<svg" not in data[:600]:
-                    return stem, title, targets, None
-                dest.write_bytes(data)
-                return stem, title, targets, dest
-            except Exception:  # noqa: BLE001
-                return stem, title, targets, None
+            return stem, title, targets, *download_svg(stem, [f"{args.svgl_remote}/{rel}"])
 
         with ThreadPoolExecutor(max_workers=16) as pool:
-            for stem, title, targets, dest in pool.map(download_svgl, svgl_plan.items()):
+            for stem, title, targets, dest, cached in pool.map(download_svgl, svgl_plan.items()):
                 if dest is None:
                     svgl_stats["failed"] += 1
                     continue
                 ratio = svg_ratio(dest)
                 if ratio is not None and ratio > SVG_ASPECT_OK:
                     svgl_stats["skipped_wide"] += 1
-                    dest.unlink(missing_ok=True)
                     continue
                 asset_plan[stem] = dest
                 svgl_stats["usable"] += 1
+                if cached:
+                    svgl_stats["cached"] += 1
                 for dom in targets:
                     claims[dom].append({"source": "svgl", "slug": stem, "brand": title, "asset": dest})
-                    brand_domains[title].add(dom)
                 names_claims[norm(title)].add(stem)
 
     # ---- Simple Icons (assets + tint only; domains come from MANUAL_DOMAINS) ----
     si_stats = {"icons": 0}
     if args.si_json:
         si_data = json.loads(Path(args.si_json).read_text(encoding="utf-8"))
-        si_by_title = {x["title"].casefold(): x for x in si_data}
         si_by_slug = {si_slug(x["title"]): x for x in si_data}
         pending_si = {}
         for dom, slug in MANUAL_DOMAINS.items():
@@ -773,7 +822,6 @@ def main() -> None:
             ):
                 pending_si[slug] = si_by_slug[slug]
         si_stats["icons"] = len(pending_si)
-        import urllib.request
         for slug, icon in pending_si.items():
             url = f"https://raw.githubusercontent.com/simple-icons/simple-icons/develop/icons/{slug}.svg"
             try:
@@ -784,12 +832,12 @@ def main() -> None:
                 continue
             color = "#" + (icon.get("hex") or "000000")
             svg = svg.replace("<path ", f'<path fill="{color}" ', 1)
-            tmp = Path(args.assets) / ".incoming" / f"si-{slug}.svg"
-            tmp.parent.mkdir(parents=True, exist_ok=True)
+            tmp = incoming / f"si-{slug}.svg"
             tmp.write_text(svg, encoding="utf-8")
             asset_plan[f"si-{slug}"] = tmp
 
     # ---- manual domains ----
+    targets_by_slug = manual_asset_targets(asset_plan, set(MANUAL_DOMAINS.values()))
     manual_rejected = []
     for dom, slug in MANUAL_DOMAINS.items():
         norm_dom = dom.strip().lower()
@@ -797,11 +845,7 @@ def main() -> None:
             continue
         if norm_dom in skip:
             continue
-        target = None
-        for cand_slug in [slug] + [s for s in asset_plan if s == slug or s.endswith("-" + slug) or s.startswith(slug + "-")]:
-            if cand_slug in asset_plan:
-                target = cand_slug
-                break
+        target = targets_by_slug.get(slug)
         if target is None:
             for cand_slug in (slug, f"vlz-{slug}", f"gb-{slug}", f"si-{slug}"):
                 if cand_slug in existing_assets:
@@ -931,17 +975,17 @@ def main() -> None:
     copied = 0
     for slug, src in to_copy.items():
         dest = assets_dir / f"{slug}{src.suffix}"
-        if dest.exists() and dest.stat().st_size == src.stat().st_size:
+        # SVG color or path changes often preserve both size and checkout time.
+        if src == dest or (not dest.is_symlink() and dest.is_file() and filecmp.cmp(src, dest, shallow=False)):
             continue
-        dest.write_bytes(src.read_bytes())
+        with src.open("rb") as source, atomic_output(dest) as target:
+            shutil.copyfileobj(source, target)
         copied += 1
-    for stale in (assets_dir / ".incoming").glob("*"):
-        dest = assets_dir / f"{stale.stem}{stale.suffix}"
-        # staged files whose asset is now in place (or that nothing asked for) are
-        # pure duplication; leaving them would double the logo payload of the image
-        if stale.stem not in used_slugs or dest.is_file():
-            stale.unlink()
-    (assets_dir / ".incoming").exists() and not any((assets_dir / ".incoming").iterdir()) and (assets_dir / ".incoming").rmdir()
+
+    # Keep the previous map and all its dependencies usable until publication.
+    out = Path(args.out)
+    with atomic_output(out) as target:
+        target.write(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
 
     # A favicon PNG replaced by a proper vector logo (or a library asset that lost
     # its last domain) must not linger in the image. Only prefixed names are ours
@@ -958,8 +1002,6 @@ def main() -> None:
         pruned += 1
     print(f"pruned {pruned} unused generated assets")
 
-    out = Path(args.out)
-    out.write_text(json.dumps(payload, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
     print(f"wrote {out} ({out.stat().st_size} bytes), copied {copied} assets, map domains={len(domains)} names={len(names)}")
 
 

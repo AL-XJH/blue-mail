@@ -51,3 +51,31 @@ data: invalid`,
 		}
 	}
 }
+
+func TestTranslateAIRequiresCompleteResponse(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		ok         bool
+	}{
+		{"interrupted", `data: {"choices":[{"delta":{"content":"partial"}}]}`, false},
+		{"stopped", `data: {"choices":[{"delta":{"content":"complete"},"finish_reason":"stop"}]}`, true},
+		{"length", `data: {"choices":[{"delta":{"content":"partial"},"finish_reason":"length"}]}
+
+data: [DONE]`, false},
+		{"filtered", `{"choices":[{"message":{"content":"partial"},"finish_reason":"content_filter"}]}`, false},
+		{"mixed", `data: {"choices":[{"delta":{"content":"partial"}}]}
+
+{"choices":[{"message":{"content":"complete"}}]}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := parseTranslateAIChatContent(strings.NewReader(tc.body))
+			if tc.ok {
+				if err != nil || got != "complete" {
+					t.Fatalf("content=%q err=%v", got, err)
+				}
+			} else if err == nil || got != "" {
+				t.Fatalf("accepted partial result %q, err=%v", got, err)
+			}
+		})
+	}
+}

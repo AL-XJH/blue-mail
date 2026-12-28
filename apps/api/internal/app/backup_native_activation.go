@@ -75,11 +75,12 @@ func VerifyNativeRuntime(ctx context.Context, cfg Config, expectedPlanSHA256 str
 	if err != nil || validateNativeForeignKeys(ctx, db, cfg.DBDriver, keys) != nil {
 		return errNativeDatabaseBackup
 	}
-	if checkNativeRestoreActivation(ctx, db, cfg.DBDriver, cfg.DataDir, cfg.MaildirRoot) != nil {
-		return errNativeDatabaseBackup
-	}
-	active, _, err := readNativeRestoreMarker(ctx, db, cfg.DBDriver, nativeRestoreActiveKey, false)
-	if err != nil || active.Phase != "active" || active.Operation != plan.Operation || active.PlanSHA256 != hex.EncodeToString(want) {
+	return verifyNativeDeploymentMarker(ctx, db, cfg, plan.Operation, hex.EncodeToString(want))
+}
+
+func verifyNativeDeploymentMarker(ctx context.Context, db backupSnapshotQuery, cfg Config, operation, digest string) error {
+	active, err := validatedNativeActivation(ctx, db, cfg.DBDriver, cfg.DataDir, cfg.MaildirRoot)
+	if err != nil || active == nil || active.Operation != operation || active.PlanSHA256 != digest {
 		return errNativeDatabaseBackup
 	}
 	return ctx.Err()

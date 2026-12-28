@@ -1,5 +1,5 @@
 import * as React from "react"
-import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
+import { useIsMutating, useQuery, useQueryClient } from "@tanstack/react-query"
 import { RefreshCcw } from "lucide-react"
 import { api } from "@/lib/api"
 import { refreshAfterWrite } from "@/lib/query-cache"
@@ -10,6 +10,8 @@ import type {
   DomainCertificateStatus,
   DomainDNSProvider,
 } from "@/lib/api-types"
+import { useCredentialMutation } from "@/hooks/use-credential-mutation"
+import { authSessionGeneration } from "@/lib/auth-session"
 import { useMe } from "@/hooks/use-me"
 import { toast } from "@/hooks/use-toast"
 import { hasPermission } from "@/lib/permissions"
@@ -160,25 +162,44 @@ export function DomainCertificateSection() {
     void qc.cancelQueries({ queryKey: certificateQueryKey, exact: true })
     qc.setQueryData(certificateQueryKey, next)
   }
-  const save = useMutation({
+  const [mutationError, setMutationError] = React.useState<Error | null>(null)
+  const refreshSettings = () => {
+    void refreshAfterWrite(qc, ["admin", "settings"])
+    void refreshAfterWrite(qc, ["public-settings"])
+    void refreshAfterWrite(qc, ["dns-records"])
+  }
+  const save = useCredentialMutation({
     mutationKey: certificateQueryKey,
+    onMutate: authSessionGeneration,
     mutationFn: (payload: DomainCertificatePayload) => api.saveDomainCertificate(payload),
-    onSuccess: (next) => {
+    onSuccess: (next, _, generation) => {
+      if (generation !== authSessionGeneration()) return
       publishStatus(next)
       setDraft(draftFromStatus(next))
-      // 访问地址同时是系统设置里的 publicBaseUrl，系统设置与概览需要同步刷新。
-      void refreshAfterWrite(qc, ["admin", "settings"])
-      void refreshAfterWrite(qc, ["public-settings"])
-      void refreshAfterWrite(qc, ["dns-records"])
+      refreshSettings()
       toast({ title: "域名证书设置已保存" })
     },
+    onError: (error, _, generation) => {
+      if (generation !== authSessionGeneration()) return
+      setMutationError(error)
+      // 写入后读取快照也可能失败。保留非敏感草稿，重新核对访问地址与证书。
+      void refreshAfterWrite(qc, certificateQueryKey)
+      refreshSettings()
+    },
   })
-  const renew = useMutation({
+  const renew = useCredentialMutation({
     mutationKey: certificateQueryKey,
+    onMutate: authSessionGeneration,
     mutationFn: () => api.renewDomainCertificate(),
-    onSuccess: (next) => {
+    onSuccess: (next, _, generation) => {
+      if (generation !== authSessionGeneration()) return
       publishStatus(next)
       toast({ title: "证书已续期" })
+    },
+    onError: (error, _, generation) => {
+      if (generation !== authSessionGeneration()) return
+      setMutationError(error)
+      void refreshAfterWrite(qc, certificateQueryKey)
     },
   })
 
@@ -218,7 +239,6 @@ export function DomainCertificateSection() {
     locked ||
     (needsSecret && !current.secretKeyConfigured) ||
     (tokenRequired && !draft.dnsApiToken.trim())
-  const mutationError = save.isError ? save.error : renew.isError ? renew.error : null
   const expiry = current.certificate ? formatLocalDate(current.certificate.notAfter) : "未配置"
   const lastRenewed = current.acme.lastRenewedAt
     ? formatDateTime(current.acme.lastRenewedAt) || "-"
@@ -229,14 +249,19 @@ export function DomainCertificateSection() {
   const onSubmit = (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault()
     if (saveBlocked || busy()) return
-    save.reset()
-    renew.reset()
-    save.mutate(buildPayload(draft))
+    setMutationError(null)
+    const payload = buildPayload(draft)
+    // 普通设置管理员只能维护证书，不能把打开表单时的旧访问地址写回。
+    if (user?.role !== "admin") {
+      delete payload.accessUrl
+      delete payload.publicHostname
+    }
+    update({ certificatePem: "", privateKeyPem: "", dnsApiToken: "" })
+    save.mutate(payload)
   }
   const onRenew = () => {
     if (locked || busy()) return
-    save.reset()
-    renew.reset()
+    setMutationError(null)
     renew.mutate()
   }
 
@@ -299,7 +324,7 @@ export function DomainCertificateSection() {
                   type="url"
                   placeholder="http://203.0.113.5"
                   value={draft.accessUrl}
-                  disabled={locked}
+                  disabled={locked || user?.role !== "admin"}
                   onChange={(event) => update({ accessUrl: event.target.value })}
                 />
               </div>
@@ -310,7 +335,7 @@ export function DomainCertificateSection() {
                   aria-describedby={`${id}-hostname-hint`}
                   placeholder="mail.example.com"
                   value={draft.publicHostname}
-                  disabled={locked}
+                  disabled={locked || user?.role !== "admin"}
                   onChange={(event) => update({ publicHostname: event.target.value })}
                 />
                 <p id={`${id}-hostname-hint`} className="text-xs text-muted-foreground">
@@ -324,7 +349,14 @@ export function DomainCertificateSection() {
               <Select
                 value={draft.source}
                 disabled={locked}
-                onValueChange={(value) => update({ source: value as DomainCertificateSource })}
+                onValueChange={(value) =>
+                  update({
+                    source: value as DomainCertificateSource,
+                    certificatePem: "",
+                    privateKeyPem: "",
+                    dnsApiToken: "",
+                  })
+                }
               >
                 <SelectTrigger id={`${id}-source`}>
                   <SelectValue />
@@ -378,7 +410,9 @@ export function DomainCertificateSection() {
                   <Select
                     value={draft.challenge}
                     disabled={locked}
-                    onValueChange={(value) => update({ challenge: value as DomainACMEChallenge })}
+                    onValueChange={(value) =>
+                      update({ challenge: value as DomainACMEChallenge, dnsApiToken: "" })
+                    }
                   >
                     <SelectTrigger id={`${id}-challenge`}>
                       <SelectValue />

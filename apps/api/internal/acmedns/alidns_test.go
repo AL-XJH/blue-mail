@@ -2,6 +2,7 @@ package acmedns
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -153,6 +154,26 @@ func TestAliDNSZoneNotFoundCreatesNoRecord(t *testing.T) {
 	for _, a := range actions {
 		if a == "AddDomainRecord" {
 			t.Fatal("AddDomainRecord was called without a zone")
+		}
+	}
+}
+
+func TestAliDNSFailureOmitsSignedRequest(t *testing.T) {
+	provider, err := newAliDNS("test-key-id:test-secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := provider.(*aliDNS)
+	client.endpoint = "http://127.0.0.1/"
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	err = client.call(ctx, "AddDomainRecord", map[string]string{"Value": "test-challenge"}, nil)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("lost cancellation: %v", err)
+	}
+	for _, field := range []string{"Signature=", "test-key-id", "test-challenge", "SignatureNonce="} {
+		if strings.Contains(err.Error(), field) {
+			t.Errorf("transport error contained %q", field)
 		}
 	}
 }

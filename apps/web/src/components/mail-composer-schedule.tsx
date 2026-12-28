@@ -1,14 +1,22 @@
 import * as React from "react"
-import { defaultScheduleStartValue, type ScheduleDraft } from "@/components/mail-schedule-utils"
+import { calendarTimeProblem } from "@/lib/compose-calendar"
+import { CalendarDays } from "lucide-react"
+import { cn } from "@/lib/utils"
+import { ComposerDialogHeading } from "@/components/mail-composer-parts"
+import {
+  type ScheduleDraft,
+  durationLabel,
+  normalizeSchedule,
+  reminderLabel,
+  repeatLabel,
+  scheduleToFile,
+  scheduleTimeLabel,
+  defaultScheduleStartValue,
+  scheduleDates,
+} from "@/components/mail-schedule-utils"
 import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
-import {
-  Dialog,
-  DialogContent,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog"
+import { Dialog, DialogContent, DialogFooter } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import {
@@ -19,7 +27,21 @@ import {
   SelectValue,
 } from "@/components/ui/select"
 import { toast } from "@/hooks/use-toast"
-import { uiText, useLanguage as useUiLanguage } from "@/lib/language"
+import { type Language, uiText, useLanguage as useUiLanguage } from "@/lib/language"
+
+function scheduleToNodeAttributes(schedule: ScheduleDraft, language: Language) {
+  return {
+    title: schedule.title,
+    time: scheduleTimeLabel(schedule, language),
+    duration: schedule.allDay
+      ? uiText("全天", undefined, language)
+      : uiText(durationLabel(schedule.durationMinutes), undefined, language),
+    reminder: uiText(reminderLabel(schedule.reminderMinutes), undefined, language),
+    repeat: uiText(repeatLabel(schedule.repeat), undefined, language),
+    location: schedule.location,
+    description: schedule.description,
+  }
+}
 
 const durationOptions = [
   { value: "15", label: "15分钟" },
@@ -51,9 +73,9 @@ export default function ScheduleDialog({
 }: {
   open: boolean
   onOpenChange: (open: boolean) => void
-  onConfirm: (schedule: ScheduleDraft) => void
+  onConfirm: (file: File, attrs: ReturnType<typeof scheduleToNodeAttributes>) => boolean
 }) {
-  useUiLanguage()
+  const [language] = useUiLanguage()
 
   const [duration, setDuration] = React.useState("60")
   const [reminder, setReminder] = React.useState("15")
@@ -85,25 +107,37 @@ export default function ScheduleDialog({
       toast({ title: uiText("请输入日程主题") })
       return
     }
-    const durationMinutes = customDuration
-      ? Number(form.get("customDuration") || 60)
-      : Number(duration)
-    const reminderMinutes = customReminder
-      ? Number(form.get("customReminder") || 15)
-      : Number(reminder)
-    onConfirm({
-      title,
-      start: startValue || defaultScheduleStartValue(),
-      durationMinutes: Math.max(1, durationMinutes || 60),
-      reminderMinutes: Math.max(0, reminderMinutes || 0),
-      repeat,
+    const time = {
+      start: startValue,
       allDay,
+      durationMinutes: customDuration ? Number(form.get("customDuration")) : Number(duration),
+      reminderMinutes: customReminder
+        ? Number(form.get("customReminder") || NaN)
+        : Number(reminder),
+    }
+    const problem = calendarTimeProblem(time)
+    if (problem) {
+      toast({ title: uiText(problem) })
+      return
+    }
+    const schedule = {
+      title,
+      ...time,
+      repeat,
       customDuration,
       customReminder,
       lunar,
       location: String(form.get("location") || ""),
       description: String(form.get("description") || ""),
-    })
+    }
+    if (!scheduleDates(schedule)) {
+      toast({ title: uiText("请检查日程的开始时间、持续时间和提醒时间。") })
+      return
+    }
+    const normalized = normalizeSchedule(schedule)
+    if (!onConfirm(scheduleToFile(normalized), scheduleToNodeAttributes(normalized, language)))
+      return
+    onOpenChange(false)
     event.currentTarget.reset()
     setDuration("60")
     setReminder("15")
@@ -116,22 +150,21 @@ export default function ScheduleDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="w-[min(92vw,36rem)] max-w-none">
-        <DialogHeader>
-          <DialogTitle>{uiText("新建日程")}</DialogTitle>
-        </DialogHeader>
-        <form className="space-y-5" onSubmit={submit}>
+      <DialogContent className="w-[min(94vw,36rem)] max-w-none gap-3 bg-card p-4 sm:gap-4 sm:p-5">
+        <ComposerDialogHeading icon={<CalendarDays />}>{uiText("新建日程")}</ComposerDialogHeading>
+        <form className="min-w-0 space-y-3 sm:space-y-4" onSubmit={submit}>
           <Input
             name="title"
             placeholder={uiText("输入日程主题")}
             autoFocus
             aria-label={uiText("日程主题")}
-            className="text-sm"
+            className="h-10 bg-background font-medium placeholder:font-normal md:text-base"
           />
-          <div className="grid gap-4">
+          <div className="grid gap-2 sm:gap-3">
             <ScheduleRow label={uiText("开始")}>
               <Input
                 name="start"
+                required
                 type={allDay ? "date" : "datetime-local"}
                 value={allDay ? startValue.slice(0, 10) : startValue}
                 onChange={(event) => changeStart(event.currentTarget.value)}
@@ -143,33 +176,36 @@ export default function ScheduleDialog({
                 onCheckedChange={setAllDay}
               />
             </ScheduleRow>
-            <ScheduleRow label={uiText("持续")}>
-              {customDuration ? (
-                <Input name="customDuration" type="number" min={1} defaultValue="60" />
-              ) : (
-                <Select value={duration} onValueChange={setDuration}>
-                  <SelectTrigger>
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {durationOptions.map((item) => (
-                      <SelectItem key={item.value} value={item.value}>
-                        {uiText(item.label)}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              )}
-              <CheckLabel
-                id="schedule-custom-duration"
-                label={uiText("自定义")}
-                checked={customDuration}
-                onCheckedChange={setCustomDuration}
-              />
-            </ScheduleRow>
+            {/* 全天日程按日历日结束。保留切换前的时长输入，但不让它参与表单校验。 */}
+            <fieldset hidden={allDay} disabled={allDay} className="min-w-0">
+              <ScheduleRow label={uiText("持续")}>
+                {customDuration ? (
+                  <Input name="customDuration" required type="number" min={1} defaultValue="60" />
+                ) : (
+                  <Select value={duration} onValueChange={setDuration}>
+                    <SelectTrigger>
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {durationOptions.map((item) => (
+                        <SelectItem key={item.value} value={item.value}>
+                          {uiText(item.label)}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                )}
+                <CheckLabel
+                  id="schedule-custom-duration"
+                  label={uiText("自定义")}
+                  checked={customDuration}
+                  onCheckedChange={setCustomDuration}
+                />
+              </ScheduleRow>
+            </fieldset>
             <ScheduleRow label={uiText("提醒")}>
               {customReminder ? (
-                <Input name="customReminder" type="number" min={0} defaultValue="15" />
+                <Input name="customReminder" required type="number" min={0} defaultValue="15" />
               ) : (
                 <Select value={reminder} onValueChange={setReminder}>
                   <SelectTrigger>
@@ -221,11 +257,16 @@ export default function ScheduleDialog({
               <Input name="description" placeholder={uiText("输入描述")} />
             </ScheduleRow>
           </div>
-          <DialogFooter>
+          <DialogFooter className="flex-row justify-end border-t pt-3 [&>button]:flex-1 sm:[&>button]:flex-none">
             <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
               {uiText("取消")}
             </Button>
-            <Button type="submit">{uiText("确定")}</Button>
+            <Button
+              type="submit"
+              className="bg-brand-strong text-brand-foreground hover:bg-brand-strong/90 active:bg-brand-strong"
+            >
+              {uiText("确定")}
+            </Button>
           </DialogFooter>
         </form>
       </DialogContent>
@@ -237,8 +278,17 @@ function ScheduleRow({ label, children }: { label: string; children: React.React
   useUiLanguage()
 
   return (
-    <div className="grid gap-2 sm:grid-cols-[3rem_minmax(0,1fr)_5.5rem] sm:items-center">
-      <Label className="text-base font-normal">{uiText(label)}</Label>
+    <div
+      className={cn(
+        "group grid min-w-0 items-center gap-x-3 gap-y-1 [&>input]:min-w-0",
+        React.Children.count(children) === 1
+          ? "grid-cols-[3rem_minmax(0,1fr)]"
+          : "grid-cols-[minmax(0,1fr)_auto] sm:grid-cols-[3rem_minmax(0,1fr)_5.5rem] [&>input]:tabular-nums max-sm:[&>input]:col-span-full max-sm:[&>button]:col-span-full"
+      )}
+    >
+      <Label className="text-[13px] text-muted-foreground transition-colors group-focus-within:text-brand-strong sm:text-sm">
+        {uiText(label)}
+      </Label>
       {children}
     </div>
   )
@@ -258,13 +308,13 @@ function CheckLabel({
   useUiLanguage()
 
   return (
-    <div className="flex items-center gap-2">
+    <div className="col-start-2 row-start-1 flex min-h-6 items-center gap-2 sm:col-start-3">
       <Checkbox
         id={id}
         checked={checked}
         onCheckedChange={(value) => onCheckedChange(value === true)}
       />
-      <Label htmlFor={id} className="cursor-pointer text-sm font-normal">
+      <Label htmlFor={id} className="cursor-pointer text-[13px] font-normal sm:text-sm">
         {uiText(label)}
       </Label>
     </div>

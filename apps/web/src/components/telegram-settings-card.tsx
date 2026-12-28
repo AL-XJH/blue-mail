@@ -1,6 +1,7 @@
 import { useRetryAfter } from "@/hooks/use-retry-after"
 import { errorMessage } from "@/lib/ui-errors"
 import { getInitialLanguage, uiText } from "@/lib/language"
+import { cn } from "@/lib/utils"
 
 import * as React from "react"
 import { Bot, RefreshCcw, Trash2 } from "lucide-react"
@@ -128,11 +129,16 @@ export function TelegramSettingsCard({
   }
 
   return (
-    <Card>
-      <CardHeader className="gap-2">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <CardTitle className="flex items-center gap-2">
-            <Bot className="h-5 w-5" />
+    <Card className="@container min-w-0">
+      <CardHeader className="gap-2 px-4 py-4 sm:px-6 sm:py-5">
+        <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
+          <CardTitle className="flex min-w-0 items-center gap-2.5 leading-snug">
+            <span
+              aria-hidden="true"
+              className="grid size-9 shrink-0 place-items-center rounded-lg bg-brand-soft text-brand-strong"
+            >
+              <Bot className="size-5" />
+            </span>
             {uiText("Telegram 通知")}
           </CardTitle>
           <StatusBadge tone={item?.configured && item.enabled ? "success" : "muted"}>
@@ -147,23 +153,34 @@ export function TelegramSettingsCard({
                   : uiText("未配置")}
           </StatusBadge>
         </div>
-        {item?.botUsername && <p className="text-sm text-muted-foreground">@{item.botUsername}</p>}
+        {item?.botUsername && (
+          <p className="wrap-anywhere text-sm text-muted-foreground">@{item.botUsername}</p>
+        )}
       </CardHeader>
-      <CardContent className="space-y-4">
+      <CardContent className="space-y-4 px-4 pb-4 sm:px-6 sm:pb-6">
         {failed && (
-          <div role="alert" className="flex items-center gap-2 text-sm text-destructive">
-            {uiText("无法读取 Telegram 设置")}
-            <Button type="button" variant="outline" size="sm" onClick={onRetry}>
+          <div
+            role="alert"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-destructive/25 bg-destructive/5 px-3 py-2 text-sm leading-5 text-destructive dark:text-rose-300"
+          >
+            <span className="min-w-0 wrap-anywhere">{uiText("无法读取 Telegram 设置")}</span>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="shrink-0"
+              onClick={onRetry}
+            >
               {uiText("重试")}
             </Button>
           </div>
         )}
         {unavailable && (
-          <div className="rounded-lg border border-destructive/30 bg-destructive/5 px-3 py-2 text-sm text-destructive">
+          <div className="rounded-lg border border-destructive/25 bg-destructive/5 px-3 py-2 text-sm leading-5 text-destructive dark:text-rose-300">
             {uiText("服务端尚未配置通知加密密钥。")}
           </div>
         )}
-        <form className="grid gap-4 md:grid-cols-2" onSubmit={submit}>
+        <form className="grid grid-cols-1 gap-4 @lg:grid-cols-2" onSubmit={submit}>
           <Field label="机器人令牌" htmlFor={botTokenId}>
             <PasswordInput
               id={botTokenId}
@@ -188,7 +205,7 @@ export function TelegramSettingsCard({
             />
           </Field>
           {needsPassword && (
-            <Field label="当前密码" htmlFor={currentPasswordId} className="md:col-span-2">
+            <Field label="当前密码" htmlFor={currentPasswordId} className="col-span-full">
               <PasswordInput
                 id={currentPasswordId}
                 value={currentPassword}
@@ -201,7 +218,7 @@ export function TelegramSettingsCard({
             </Field>
           )}
           {needsPassword && twoFactorEnabled && (
-            <Field label="双因素验证码" htmlFor={twoFactorCodeId} className="md:col-span-2">
+            <Field label="双因素验证码" htmlFor={twoFactorCodeId} className="col-span-full">
               <OneTimeCodeInput
                 id={twoFactorCodeId}
                 value={twoFactorCode}
@@ -212,7 +229,7 @@ export function TelegramSettingsCard({
               />
             </Field>
           )}
-          <div className="flex items-center gap-3 md:col-span-2">
+          <div className="col-span-full flex items-center gap-3 rounded-lg border border-border/70 bg-muted/30 px-3 py-2.5">
             <Switch
               checked={enabled}
               onCheckedChange={(checked) => {
@@ -224,9 +241,10 @@ export function TelegramSettingsCard({
             />
             <span className="text-sm">{uiText("启用通知渠道")}</span>
           </div>
-          <div className="flex flex-wrap gap-2 md:col-span-2">
+          <div className="col-span-full flex flex-wrap items-center gap-2 border-t border-border/70 pt-4">
             <Button
               type="submit"
+              className="h-auto min-h-11 min-w-0 wrap-anywhere whitespace-normal text-center @lg:min-h-9"
               disabled={
                 unavailable ||
                 pending ||
@@ -238,8 +256,14 @@ export function TelegramSettingsCard({
             >
               {pending && !failed ? uiText("处理中...") : uiText("保存")}
             </Button>
-            <Button type="button" variant="outline" disabled={testDisabled} onClick={sendTest}>
-              <RefreshCcw className="h-4 w-4" />
+            <Button
+              type="button"
+              variant="outline"
+              className="h-auto min-h-11 min-w-0 wrap-anywhere whitespace-normal text-center @lg:min-h-9"
+              disabled={testDisabled}
+              onClick={sendTest}
+            >
+              <RefreshCcw aria-hidden="true" />
               {targetChanged && item?.configured
                 ? uiText("请先保存通知目标")
                 : remaining > 0
@@ -251,7 +275,7 @@ export function TelegramSettingsCard({
                 type="button"
                 variant="ghost"
                 size="icon"
-                className="ml-auto size-9 text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+                className="ml-auto size-11 shrink-0 text-muted-foreground hover:bg-destructive/10 hover:text-destructive dark:hover:text-rose-300 @lg:size-9"
                 aria-label={uiText("删除 Telegram 配置")}
                 title={uiText("删除 Telegram 配置")}
                 disabled={pending}
@@ -263,7 +287,7 @@ export function TelegramSettingsCard({
           </div>
         </form>
         {(item?.lastDeliveredAt || item?.lastError) && (
-          <div className="border-t pt-3 text-xs text-muted-foreground">
+          <div className="space-y-1 wrap-anywhere rounded-lg bg-muted/30 px-3 py-2.5 text-xs leading-5 text-muted-foreground">
             {item.lastDeliveredAt && (
               <div>
                 {uiText("最近送达：{0}", [
@@ -272,7 +296,7 @@ export function TelegramSettingsCard({
               </div>
             )}
             {item.lastError && (
-              <div className="mt-1 break-words text-destructive">
+              <div className="text-destructive dark:text-rose-300">
                 {uiText("最近错误：{0}", [uiText(errorMessage(item.lastError))])}
               </div>
             )}
@@ -313,8 +337,10 @@ function Field({
   className?: string
 }) {
   return (
-    <div className={className ? `space-y-2 ${className}` : "space-y-2"}>
-      <Label htmlFor={htmlFor}>{uiText(label)}</Label>
+    <div className={cn("min-w-0 space-y-2", className)}>
+      <Label className="wrap-anywhere leading-5" htmlFor={htmlFor}>
+        {uiText(label)}
+      </Label>
       {children}
     </div>
   )

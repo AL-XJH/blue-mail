@@ -1,7 +1,8 @@
 import * as React from "react"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { Clock3, Download, Plus, RefreshCcw, Trash2, Upload } from "lucide-react"
-import { api, type BackupDestination, type BackupUploadJob } from "@/lib/api"
+import { backupApi } from "@/lib/backup-api"
+import type { BackupDestination, BackupUploadJob } from "@/lib/api-types"
 import {
   backupCapabilityText,
   backupDestinationReady,
@@ -10,9 +11,12 @@ import {
 } from "@/lib/backup-targets"
 import { uiText, useLanguage } from "@/lib/language"
 import { ApiError, errorMessage } from "@/lib/ui-errors"
+import { authSessionGeneration } from "@/lib/auth-session"
+import { refreshAfterWrite } from "@/lib/query-cache"
 import { savedAttempt } from "@/lib/backup-maintenance-attempt"
 import { cn, formatBytes, formatDateTime } from "@/lib/utils"
 import { useMinSpin } from "@/lib/use-min-spin"
+import { Empty, ListSkeleton } from "@/components/admin-fields"
 import { StatusBadge, type StatusTone } from "@/components/status-badge"
 import { ConfirmDialog } from "@/components/confirm-dialog"
 import { Button } from "@/components/ui/button"
@@ -67,6 +71,31 @@ function deletableCopies(job?: BackupUploadJob | null) {
       state !== "missing"
     )
   }).length
+}
+
+// 续传后副本数量可能不变，但对象、地点或删除回执已经变化。
+function sameDeletion(target: BackupUploadJob, current?: BackupUploadJob) {
+  if (!current || active(current) || current.kind === "restore") return false
+  const snapshot = (job: BackupUploadJob) =>
+    JSON.stringify([
+      job.id,
+      job.kind,
+      job.status,
+      job.createdAt,
+      job.completedAt,
+      job.resumeCount,
+      job.artifact.id,
+      job.artifact.sha256,
+      job.artifact.bytes,
+      job.locations,
+      job.results.map((result) => [
+        result.destination_id,
+        result.state,
+        result.object_key,
+        job.pruned?.[result.destination_id]?.state,
+      ]),
+    ])
+  return snapshot(target) === snapshot(current)
 }
 
 function jobStatusText(job: BackupUploadJob) {
@@ -223,10 +252,10 @@ const BackupJobRow = React.memo(function BackupJobRow({
 }) {
   const canDelete = job.kind !== "restore" && !active(job)
   return (
-    <div className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-1 rounded-lg bg-muted/60 py-1.5 pl-3 pr-1.5 transition-colors hover:bg-muted/80">
+    <div className="grid grid-cols-[minmax(0,1fr)_auto] items-start gap-1 rounded-lg border border-border/75 bg-muted/30 p-1.5 transition-colors hover:border-border hover:bg-muted/60 @md:items-center">
       <Button
         variant="ghost"
-        className="h-auto min-w-0 justify-between gap-4 whitespace-normal p-0 text-left shadow-none hover:bg-transparent"
+        className="h-auto min-w-0 flex-col items-start gap-2 whitespace-normal px-2 py-1.5 text-left shadow-none hover:bg-transparent @md:flex-row @md:items-center @md:justify-between @md:gap-4"
         aria-label={uiText(
           job.kind === "discover"
             ? "查看发现任务 {0}"
@@ -238,7 +267,9 @@ const BackupJobRow = React.memo(function BackupJobRow({
         onClick={() => onInspect(job.id)}
       >
         <span className="min-w-0 space-y-1">
-          <span className="block truncate text-sm">{job.destinationNames.join(" / ")}</span>
+          <span className="block text-sm leading-snug wrap-anywhere">
+            {job.destinationNames.join(" / ")}
+          </span>
           <span className="block text-xs font-normal text-muted-foreground">
             {uiText(
               job.kind === "discover"
@@ -256,7 +287,7 @@ const BackupJobRow = React.memo(function BackupJobRow({
         </span>
         <StatusBadge
           tone={jobTone(job.status)}
-          className="h-auto max-w-48 whitespace-normal py-0 leading-[18px]"
+          className="h-auto max-w-full whitespace-normal py-0.5 leading-snug @md:max-w-48"
         >
           {jobStatusText(job)}
         </StatusBadge>
@@ -298,7 +329,7 @@ export const BackupUploadPanel = React.memo(function BackupUploadPanel({
   const client = useQueryClient()
   const capabilities = useQuery({
     queryKey: ["admin", "backup-capabilities", userId],
-    queryFn: api.backupCapabilities,
+    queryFn: backupApi.backupCapabilities,
     enabled: !!userId,
     retry: false,
   })
@@ -308,7 +339,7 @@ export const BackupUploadPanel = React.memo(function BackupUploadPanel({
   const [detailId, setDetailId] = React.useState("")
   const jobs = useQuery({
     queryKey: ["admin", "backup-jobs", userId, cursor],
-    queryFn: () => api.backupUploadJobs(cursor),
+    queryFn: ({ signal }) => backupApi.backupUploadJobs(cursor, signal),
     enabled: !!userId,
     retry: false,
     refetchInterval: (q) => {
@@ -327,20 +358,27 @@ export const BackupUploadPanel = React.memo(function BackupUploadPanel({
   })
   const showJob = React.useCallback(
     (job: BackupUploadJob) => {
-      client.setQueryData(["admin", "backup-job", userId, job.id], job)
+      const detailKey = ["admin", "backup-job", userId, job.id]
+      void client.cancelQueries({ queryKey: detailKey, exact: true })
+      client.setQueryData(detailKey, job)
       setDetailId(job.id)
       setPageCursors([""])
-      void client.invalidateQueries({ queryKey: ["admin", "backup-jobs", userId] })
-      void client.invalidateQueries({ queryKey: ["admin", "backup-destinations", userId] })
+      // 新任务回到首页。所有旧游标都失效，但切换前仍在观察的历史页无需重读。
+      const queryKey = ["admin", "backup-jobs", userId]
+      void client.cancelQueries({ queryKey })
+      void client.invalidateQueries({ queryKey, refetchType: "none" })
+      return client.refetchQueries({ queryKey: [...queryKey, ""], type: "active" })
     },
     [client, userId]
   )
   React.useEffect(() => {
-    if (inspectedJob) showJob(inspectedJob)
-  }, [inspectedJob, showJob])
+    if (!inspectedJob) return
+    void showJob(inspectedJob)
+    void client.invalidateQueries({ queryKey: ["admin", "backup-destinations", userId] })
+  }, [client, inspectedJob, showJob, userId])
   const detail = useQuery({
     queryKey: ["admin", "backup-job", userId, detailId],
-    queryFn: () => api.backupUploadJob(detailId),
+    queryFn: ({ signal }) => backupApi.backupUploadJob(detailId, signal),
     enabled: !!userId && !!detailId,
     retry: false,
     refetchInterval: (q) => (active(q.state.data) ? 2000 : false),
@@ -399,7 +437,8 @@ export const BackupUploadPanel = React.memo(function BackupUploadPanel({
   // 读取目录会遍历并校验宿主机上的归档。任务轮询、在线备份和刷新历史无需扫描。
   const artifacts = useQuery({
     queryKey: ["admin", "backup-artifacts", userId],
-    queryFn: api.backupArtifacts,
+    queryFn: ({ signal }) => backupApi.backupArtifacts(signal),
+    subscribed: upload?.kind === "upload",
     enabled: !!userId && upload?.kind === "upload",
     staleTime: 0,
     retry: false,
@@ -423,6 +462,24 @@ export const BackupUploadPanel = React.memo(function BackupUploadPanel({
   const [deletePending, setDeletePending] = React.useState(false)
   const busy = React.useRef(false)
 
+  const snapshotReady =
+    capabilities.isSuccess &&
+    capabilities.fetchStatus === "idle" &&
+    capabilities.data.onlineBackupAvailable === true &&
+    backupRecipientUsesPassword(capabilities.data.recipient)
+  // 不允许旧弹窗指向已隐藏的地点或使用已轮换的加密设置。
+  const uploadChanged =
+    !!upload &&
+    (upload.revision !== revision ||
+      targetIds.some(
+        (id) => !destinations.some((item) => item.id === id && backupDestinationReady(item))
+      ) ||
+      (upload.kind === "snapshot" &&
+        capabilities.isSuccess &&
+        upload.recipient !== capabilities.data.recipient))
+  const uploadBlocked =
+    !canUpload || uploadChanged || (upload?.kind === "snapshot" && !snapshotReady)
+
   const inspectJob = React.useCallback((id: string) => {
     setDetailId(id)
     setError("")
@@ -443,30 +500,66 @@ export const BackupUploadPanel = React.memo(function BackupUploadPanel({
     setError("")
   }
 
+  const deleteCheck = React.useRef<AbortController | null>(null)
+  React.useEffect(() => () => deleteCheck.current?.abort(), [])
+  const deleteChanged =
+    !!deleteTarget &&
+    !sameDeletion(
+      deleteTarget,
+      jobs.data?.items.find((item) => item.id === deleteTarget.id)
+    )
   async function confirmDelete() {
-    if (!deleteTarget || deletePending) return
+    if (!deleteTarget || deletePending || deleteCheck.current || busy.current) return
     const target = deleteTarget
+    const generation = authSessionGeneration()
+    const check = new AbortController()
+    deleteCheck.current = check
+    const listKey = ["admin", "backup-jobs", userId]
+    const detailKey = ["admin", "backup-job", userId, target.id]
+    const stillCurrent = () => {
+      const page = client.getQueryState<{ items: BackupUploadJob[] }>([...listKey, cursor])
+      return (
+        page?.status === "success" &&
+        !page.isInvalidated &&
+        sameDeletion(
+          target,
+          page.data?.items.find((item) => item.id === target.id)
+        )
+      )
+    }
     setDeletePending(true)
     setError("")
     try {
-      await api.deleteBackupUpload(target.id)
+      if (!stillCurrent()) throw new ApiError(409, "备份任务已变化，请刷新后重试")
+      const current = await backupApi.backupUploadJob(target.id, check.signal)
+      if (check.signal.aborted || generation !== authSessionGeneration()) return
+      if (!stillCurrent() || !sameDeletion(target, current))
+        throw new ApiError(409, "备份任务已变化，请刷新后重试")
+      await backupApi.deleteBackupUpload(target.id)
+      if (generation !== authSessionGeneration()) return
+      client.removeQueries({ queryKey: detailKey, exact: true })
       if (detailId === target.id) setDetailId("")
       const remaining = (jobs.data?.items.length || 0) - 1
       if (remaining <= 0 && pageCursors.length > 1) setPageCursors((prev) => prev.slice(0, -1))
-      setDeleteTarget(null)
-      await client.invalidateQueries({ queryKey: ["admin", "backup-jobs", userId] })
-      await client.invalidateQueries({ queryKey: ["admin", "backup-destinations", userId] })
     } catch (err) {
-      setDeleteTarget(null)
+      if (generation !== authSessionGeneration() || check.signal.aborted) return
       setError(errorMessage(err))
+      void refreshAfterWrite(client, detailKey)
     } finally {
+      // 远端清理可能只完成了一部分，失败时也必须更新副本和地点状态。
+      if (generation === authSessionGeneration()) {
+        void refreshAfterWrite(client, listKey)
+        void refreshAfterWrite(client, ["admin", "backup-destinations", userId])
+      }
+      deleteCheck.current = null
+      setDeleteTarget(null)
       setDeletePending(false)
     }
   }
 
   async function submit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (!upload || busy.current) return
+    if (!upload || busy.current || uploadBlocked) return
     if (
       (upload.kind === "upload" && !artifactSelected) ||
       targetIds.length < 1 ||
@@ -477,6 +570,7 @@ export const BackupUploadPanel = React.memo(function BackupUploadPanel({
       )
       return
     }
+    const generation = authSessionGeneration()
     busy.current = true
     setPending(true)
     setError("")
@@ -488,14 +582,16 @@ export const BackupUploadPanel = React.memo(function BackupUploadPanel({
       }
       const job =
         upload.kind === "snapshot"
-          ? await api.createBackupSnapshot({ ...payload, expectedRecipient: upload.recipient })
-          : await api.createBackupUpload({ ...payload, artifactId })
+          ? await backupApi.createBackupSnapshot({
+              ...payload,
+              expectedRecipient: upload.recipient,
+            })
+          : await backupApi.createBackupUpload({ ...payload, artifactId })
+      if (generation !== authSessionGeneration()) return
       setUpload(null)
-      setPageCursors([""])
-      setDetailId(job.id)
-      client.setQueryData(["admin", "backup-job", userId, job.id], job)
-      await client.invalidateQueries({ queryKey: ["admin", "backup-jobs", userId] })
+      await showJob(job)
     } catch (e) {
+      if (generation !== authSessionGeneration()) return
       // 超时或网络中断时后端可能已入队；保留 requestId 让重试命中同一任务，避免重复上传和采集。
       if (e instanceof ApiError && [400, 409, 422].includes(e.status)) {
         setUpload((prev) => (prev ? { ...prev, requestId: newBackupRequestId() } : prev))
@@ -507,39 +603,54 @@ export const BackupUploadPanel = React.memo(function BackupUploadPanel({
     }
   }
 
-  async function cancelJob(job: BackupUploadJob) {
-    if (busy.current) return
+  async function updateJob(job: BackupUploadJob, action: "cancel" | "resume") {
+    const detailKey = ["admin", "backup-job", userId, job.id]
+    const state = client.getQueryState<BackupUploadJob>(detailKey)
+    if (
+      busy.current ||
+      !state ||
+      state.status !== "success" ||
+      state.data !== job ||
+      state.isInvalidated ||
+      job.id !== detailId
+    )
+      return
+    if (action === "resume" ? !canUpload || !job.canResume : !active(job) || job.cancelRequested)
+      return
+    const generation = authSessionGeneration()
     busy.current = true
     setPending(true)
     setError("")
+    let resumed = false
     try {
-      await api.cancelBackupUpload(job.id)
-      await Promise.all([detail.refetch(), jobs.refetch()])
+      if (action === "resume") {
+        const updated = await backupApi.resumeBackupUpload(job.id, revision)
+        if (generation !== authSessionGeneration()) return
+        if (
+          !active(updated) ||
+          updated.kind !== job.kind ||
+          updated.artifact.id !== job.artifact.id ||
+          updated.artifact.sha256 !== job.artifact.sha256 ||
+          (updated.resumeCount ?? 0) <= (job.resumeCount ?? 0)
+        )
+          throw new ApiError(0, "无法确认续传状态，请刷新后重试")
+        // 续传前的失败详情不能覆盖入队回执，否则轮询会再次停止。
+        void client.cancelQueries({ queryKey: detailKey, exact: true })
+        client.setQueryData(detailKey, updated)
+        resumed = true
+      } else {
+        await backupApi.cancelBackupUpload(job.id)
+      }
     } catch (e) {
-      setError(errorMessage(e))
+      if (generation === authSessionGeneration()) setError(errorMessage(e))
     } finally {
-      busy.current = false
-      setPending(false)
-    }
-  }
-
-  async function resumeJob(job: BackupUploadJob) {
-    if (busy.current) return
-    busy.current = true
-    setPending(true)
-    setError("")
-    try {
-      const updated = await api.resumeBackupUpload(job.id, revision)
-      client.setQueryData(["admin", "backup-job", userId, job.id], updated)
-      await Promise.all([
-        jobs.refetch(),
-        client.invalidateQueries({ queryKey: ["admin", "backup-destinations", userId] }),
-      ])
-    } catch (e) {
-      setError(errorMessage(e))
-      void detail.refetch()
-      void client.invalidateQueries({ queryKey: ["admin", "backup-destinations", userId] })
-    } finally {
+      if (generation === authSessionGeneration()) {
+        // 即使回执丢失也可能已取消或续传，列表和详情都要重新核对。
+        if (!resumed) void refreshAfterWrite(client, detailKey)
+        void refreshAfterWrite(client, ["admin", "backup-jobs", userId])
+        if (action === "resume")
+          void refreshAfterWrite(client, ["admin", "backup-destinations", userId])
+      }
       busy.current = false
       setPending(false)
     }
@@ -547,15 +658,20 @@ export const BackupUploadPanel = React.memo(function BackupUploadPanel({
 
   return (
     <section
-      className="min-w-0 overflow-hidden rounded-lg border border-border/80 bg-card shadow-[var(--panel-shadow)]"
+      className="@container min-w-0 overflow-hidden rounded-lg border border-border/80 bg-card shadow-[var(--panel-shadow)]"
       data-blue-mail-i18n-ignore
     >
       <header className="flex flex-wrap items-center justify-between gap-3 border-b border-border/70 px-4 py-3 sm:px-5">
-        <div className="flex items-center gap-2 text-sm font-medium">
-          <Clock3 className="h-4 w-4" aria-hidden="true" />
+        <div className="flex min-w-0 items-center gap-2.5 text-sm font-semibold">
+          <span
+            className="grid size-8 shrink-0 place-items-center rounded-lg bg-brand-soft text-brand-strong"
+            aria-hidden="true"
+          >
+            <Clock3 className="size-4" />
+          </span>
           {uiText("备份与恢复任务")}
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <Button
             variant="ghost"
             size="icon"
@@ -567,7 +683,7 @@ export const BackupUploadPanel = React.memo(function BackupUploadPanel({
               void capabilities.refetch()
             }}
           >
-            <RefreshCcw className={cn("h-4 w-4", jobsSpin && "animate-spin")} />
+            <RefreshCcw className={cn("h-4 w-4", jobsSpin && "motion-safe:animate-spin")} />
           </Button>
           <Button
             size="sm"
@@ -582,11 +698,7 @@ export const BackupUploadPanel = React.memo(function BackupUploadPanel({
             size="sm"
             onClick={() => openUpload("snapshot")}
             disabled={
-              !canUpload ||
-              pending ||
-              !capabilities.data?.onlineBackupAvailable ||
-              !backupRecipientUsesPassword(capabilities.data.recipient) ||
-              !destinations.some(backupDestinationReady)
+              !canUpload || pending || !snapshotReady || !destinations.some(backupDestinationReady)
             }
           >
             <Plus className="h-4 w-4" />
@@ -595,45 +707,45 @@ export const BackupUploadPanel = React.memo(function BackupUploadPanel({
         </div>
       </header>
       <div className="space-y-3 p-4 sm:p-5">
-        {capabilities.isPending && (
-          <div role="status" className="text-sm text-muted-foreground">
-            {uiText("加载中...")}
-          </div>
-        )}
+        {capabilities.isPending && <Empty state="loading" text="加载中..." />}
         {capabilities.isError && (
-          <div role="alert" className="text-sm text-destructive">
-            {uiText(errorMessage(capabilities.error))}
+          <div role="alert">
+            <Empty state="error" text={errorMessage(capabilities.error)} />
           </div>
         )}
         {capabilities.data && !capabilities.data.onlineBackupAvailable && (
-          <div role="status" className="text-sm text-muted-foreground">
+          <div
+            role="status"
+            className="rounded-md border border-border/70 bg-muted/30 px-3 py-2 text-sm leading-relaxed text-muted-foreground"
+          >
             {backupCapabilityText(capabilities.data.reason)}
           </div>
         )}
         {!destinations.some((d) => !d.disabled) && (
-          <div role="status" className="text-sm text-muted-foreground">
+          <div
+            role="status"
+            className="rounded-md border border-border/70 bg-muted/30 px-3 py-2 text-sm leading-relaxed text-muted-foreground"
+          >
             {uiText("请先启用至少一个备份地点")}
           </div>
         )}
         {jobs.isError && (
-          <div role="alert" className="text-sm text-destructive">
-            {uiText(errorMessage(jobs.error))}
+          <div role="alert">
+            <Empty state="error" text={errorMessage(jobs.error)} />
           </div>
         )}
         {error && !upload && !detailId && (
-          <div role="alert" className="text-sm text-destructive">
-            {uiText(error)}
+          <div role="alert">
+            <Empty state="error" text={error} />
           </div>
         )}
-        {jobs.isPending && <div role="status">{uiText("加载中...")}</div>}
-        {jobs.data && !jobs.data.items.length && (
-          <div className="text-sm text-muted-foreground">{uiText("暂无上传任务")}</div>
-        )}
+        {jobs.isPending && <ListSkeleton />}
+        {jobs.data && !jobs.data.items.length && <Empty text="暂无上传任务" />}
         {jobs.data?.items.map((job) => (
           <BackupJobRow
             key={job.id}
             job={job}
-            deletePending={deletePending}
+            deletePending={deletePending || !jobs.isSuccess || pending}
             onInspect={inspectJob}
             onDelete={setDeleteTarget}
           />
@@ -663,14 +775,17 @@ export const BackupUploadPanel = React.memo(function BackupUploadPanel({
           open={!!deleteTarget}
           title={uiText("删除这条备份记录？")}
           description={
-            deletableCopies(deleteTarget) > 0
-              ? uiText("将同时删除该备份在 {0} 个地点的远端副本，且无法恢复。", [
-                  deletableCopies(deleteTarget),
-                ])
-              : uiText("该备份的远端副本已清理，这里只删除任务记录。")
+            deleteChanged || jobs.isError
+              ? uiText("备份任务已变化，请刷新后重试")
+              : deletableCopies(deleteTarget) > 0
+                ? uiText("将同时删除该备份在 {0} 个地点的远端副本，且无法恢复。", [
+                    deletableCopies(deleteTarget),
+                  ])
+                : uiText("该备份的远端副本已清理，这里只删除任务记录。")
           }
           confirmText={uiText("删除备份")}
           destructive
+          confirmDisabled={deleteChanged || !jobs.isSuccess || pending}
           pending={deletePending}
           onOpenChange={(open) => {
             if (!open && !deletePending) setDeleteTarget(null)
@@ -698,7 +813,7 @@ export const BackupUploadPanel = React.memo(function BackupUploadPanel({
         }}
       >
         <DialogContent
-          className="max-h-[90svh] overflow-y-auto"
+          className="max-h-[90svh] w-[calc(100%-1rem)] overflow-y-auto p-4 sm:p-6"
           aria-describedby={undefined}
           data-blue-mail-i18n-ignore
         >
@@ -805,10 +920,20 @@ export const BackupUploadPanel = React.memo(function BackupUploadPanel({
                   </div>
                 ))}
             </div>
-            {error && (
+            {uploadChanged || (upload?.kind === "snapshot" && capabilities.isError) ? (
               <div role="alert" className="text-sm text-destructive">
-                {uiText(error)}
+                {uiText(
+                  uploadChanged
+                    ? "备份配置已变化，请重新打开后重试"
+                    : errorMessage(capabilities.error)
+                )}
               </div>
+            ) : (
+              error && (
+                <div role="alert" className="text-sm text-destructive">
+                  {uiText(error)}
+                </div>
+              )
             )}
             <DialogFooter>
               <Button
@@ -828,7 +953,7 @@ export const BackupUploadPanel = React.memo(function BackupUploadPanel({
                   pending ||
                   (upload?.kind === "upload" && !artifactSelected) ||
                   !targetIds.length ||
-                  (upload?.kind === "snapshot" && !capabilities.data?.onlineBackupAvailable)
+                  uploadBlocked
                 }
               >
                 {uiText(
@@ -853,7 +978,7 @@ export const BackupUploadPanel = React.memo(function BackupUploadPanel({
         }}
       >
         <DialogContent
-          className="max-h-[90svh] overflow-y-auto sm:max-w-2xl"
+          className="max-h-[90svh] w-[calc(100%-1rem)] overflow-y-auto p-4 sm:max-w-2xl sm:p-6"
           aria-describedby={undefined}
           data-blue-mail-i18n-ignore
         >
@@ -870,13 +995,13 @@ export const BackupUploadPanel = React.memo(function BackupUploadPanel({
               )}
             </DialogTitle>
           </DialogHeader>
-          {detail.isPending && <div role="status">{uiText("加载中...")}</div>}
+          {detail.isPending && <ListSkeleton />}
           {detail.isError && (
-            <div role="alert" className="text-sm text-destructive">
-              {uiText(errorMessage(detail.error))}
+            <div role="alert">
+              <Empty state="error" text={errorMessage(detail.error)} />
             </div>
           )}
-          {detail.data && (
+          {detail.isSuccess && (
             <div className="min-w-0 space-y-4">
               <StatusBadge
                 tone={jobTone(detail.data.status)}
@@ -992,7 +1117,7 @@ export const BackupUploadPanel = React.memo(function BackupUploadPanel({
                 return (
                   <div key={location.id} className="space-y-2 rounded-md bg-muted/60 p-3">
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span className="break-words font-medium">{location.name}</span>
+                      <span className="min-w-0 font-medium wrap-anywhere">{location.name}</span>
                       <StatusBadge
                         tone={jobTone(locationStatus)}
                         className="h-auto whitespace-normal py-0 leading-[18px]"
@@ -1102,7 +1227,9 @@ export const BackupUploadPanel = React.memo(function BackupUploadPanel({
                         source={detail.data}
                         destinations={destinations}
                         revision={revision}
-                        restoreAvailable={!!capabilities.data?.restoreAvailable}
+                        restoreAvailable={
+                          capabilities.isSuccess && capabilities.data.restoreAvailable === true
+                        }
                         restoreMaxBytes={capabilities.data?.restoreMaxBytes || 0}
                         onRestored={showJob}
                       />
@@ -1114,7 +1241,9 @@ export const BackupUploadPanel = React.memo(function BackupUploadPanel({
                         source={detail.data}
                         destinations={destinations}
                         revision={revision}
-                        available={!!capabilities.data?.restoreAvailable}
+                        available={
+                          capabilities.isSuccess && capabilities.data.restoreAvailable === true
+                        }
                         maxBytes={capabilities.data?.restoreMaxBytes || 0}
                         onCreated={showJob}
                       />
@@ -1166,9 +1295,9 @@ export const BackupUploadPanel = React.memo(function BackupUploadPanel({
             {detail.data && active(detail.data) && (
               <Button
                 variant="destructive"
-                disabled={pending || detail.data.cancelRequested}
+                disabled={pending || !detail.isSuccess || detail.data.cancelRequested}
                 onClick={() => {
-                  if (detail.data) void cancelJob(detail.data)
+                  if (detail.data) void updateJob(detail.data, "cancel")
                 }}
               >
                 {uiText(
@@ -1186,9 +1315,9 @@ export const BackupUploadPanel = React.memo(function BackupUploadPanel({
             )}
             {detail.data?.canResume && (
               <Button
-                disabled={pending || !canUpload}
+                disabled={pending || !canUpload || !detail.isSuccess}
                 onClick={() => {
-                  if (detail.data) void resumeJob(detail.data)
+                  if (detail.data) void updateJob(detail.data, "resume")
                 }}
               >
                 {uiText(pending ? "处理中..." : "继续上传")}

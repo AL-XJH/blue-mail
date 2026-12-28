@@ -8,14 +8,23 @@ import { safeExternalRedirectUrl } from "@/lib/safe-redirect"
 import { StatsSummary } from "@/components/profile-stats-summary"
 import * as React from "react"
 import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
-import { useNavigate } from "react-router-dom"
-import { Copy, KeyRound, Link2, Settings } from "lucide-react"
+import {
+  Camera,
+  CircleUserRound,
+  Copy,
+  Gauge,
+  KeyRound,
+  Link2,
+  LockKeyhole,
+  Monitor,
+  ShieldCheck,
+  TriangleAlert,
+} from "lucide-react"
 import { api, type MailStats, type User } from "@/lib/api"
 import { cn } from "@/lib/utils"
 import { DisplayMode, useDisplayMode } from "@/lib/display-mode"
 import { useShowSenderAvatars } from "@/lib/sender-avatars"
-import { patchMe, useMe } from "@/hooks/use-me"
-import { hasAdminAccess } from "@/lib/permissions"
+import { patchMe } from "@/hooks/use-me"
 import { Button } from "@/components/ui/button"
 import { PasswordInput } from "@/components/ui/password-input"
 import { Input } from "@/components/ui/input"
@@ -63,6 +72,7 @@ export default function ProfileOverview({
   password,
   passwordFormRef,
   stats,
+  statsLoading,
   showStats,
   twoFactorAvailable,
   showRemoteImages,
@@ -74,6 +84,7 @@ export default function ProfileOverview({
   password: { mutate: (form: FormData) => void; isPending: boolean }
   passwordFormRef: React.RefObject<HTMLFormElement | null>
   stats?: Partial<MailStats>
+  statsLoading: boolean
   showStats: boolean
   twoFactorAvailable: boolean
   showRemoteImages: boolean
@@ -176,27 +187,36 @@ export default function ProfileOverview({
       enabled: !user.twoFactorEnabled,
     })
   }
-  const { data: pendingSetup, reset: discardSetup } = setupTwoFactor
-  React.useEffect(() => {
-    if (pendingSetup && (user.twoFactorEnabled || !twoFactorAvailable)) discardSetup()
-  }, [discardSetup, pendingSetup, twoFactorAvailable, user.twoFactorEnabled])
+  // 二维码可能长时间显示。只在当前组件保留绑定信息，立即解除对含密码的 mutation 的订阅。
+  const [pendingSetup, setPendingSetup] =
+    React.useState<Awaited<ReturnType<typeof api.setupTwoFactor>>>()
   const [setupPassword, setSetupPassword] = React.useState("")
+  React.useEffect(() => {
+    if (user.twoFactorEnabled || !twoFactorAvailable) {
+      setPendingSetup(undefined)
+      setSetupPassword("")
+    }
+  }, [pendingSetup, twoFactorAvailable, user.twoFactorEnabled])
 
   return (
-    <div className="space-y-6">
+    <div className="@container space-y-4 sm:space-y-5">
       <Card>
-        <CardHeader>
-          <CardTitle>{uiText("账户信息")}</CardTitle>
+        <CardHeader className="p-4 @lg:p-5">
+          <CardTitle className="flex items-center gap-2 leading-5">
+            <CircleUserRound aria-hidden="true" className="size-4 text-brand-strong" />
+            {uiText("账户信息")}
+          </CardTitle>
         </CardHeader>
-        <CardContent className="space-y-6">
-          <div className="flex flex-wrap items-center gap-4">
+        <CardContent className="px-4 pb-4 @lg:px-5 @lg:pb-5 space-y-6">
+          <div className="flex items-center gap-3 @lg:gap-4">
             <UserAvatar
               src={user.avatarUrl}
               name={user.displayName}
-              className="h-16 w-16"
-              fallbackClassName="text-xl font-semibold"
+              className="size-14 ring-1 ring-brand/15 @lg:size-16"
+              imageClassName="object-cover"
+              fallbackClassName="bg-brand-soft text-xl font-semibold text-brand-strong"
             />
-            <div className="space-y-2">
+            <div className="min-w-0 flex-1 space-y-2">
               <div className="flex flex-wrap items-center gap-2">
                 <Button
                   type="button"
@@ -205,6 +225,7 @@ export default function ProfileOverview({
                   onClick={() => avatarInputRef.current?.click()}
                   disabled={avatarPending}
                 >
+                  <Camera aria-hidden="true" />
                   {uploadAvatar.isPending ? uiText("上传中...") : uiText("上传头像")}
                 </Button>
                 {user.avatarUrl && (
@@ -235,7 +256,7 @@ export default function ProfileOverview({
                   </>
                 )}
               </div>
-              <p className="text-xs text-muted-foreground">
+              <p className="text-xs leading-5 text-muted-foreground">
                 {uiText("支持 JPG、PNG、WebP、GIF，最大 2 MB")}
               </p>
             </div>
@@ -259,16 +280,20 @@ export default function ProfileOverview({
               profile.mutate(new FormData(e.currentTarget))
             }}
           >
-            <div className="grid gap-4 md:grid-cols-2">
+            <div className="grid gap-4 @lg:grid-cols-2">
               <Field label={uiText("用户名")}>
-                <Input value={user.email} readOnly />
+                <Input
+                  className="bg-muted/60 text-muted-foreground shadow-none"
+                  value={user.email}
+                  readOnly
+                />
               </Field>
               <Field label={uiText("显示名称")}>
                 <Input name="displayName" defaultValue={user.displayName} maxLength={80} required />
               </Field>
             </div>
             <div className="flex justify-end">
-              <Button disabled={profile.isPending}>
+              <Button className="h-10 w-full @sm:h-9 @sm:w-auto" disabled={profile.isPending}>
                 {profile.isPending ? uiText("保存中...") : uiText("保存资料")}
               </Button>
             </div>
@@ -276,7 +301,7 @@ export default function ProfileOverview({
 
           <Separator />
 
-          <div className="grid gap-4 sm:grid-cols-3">
+          <div className="grid grid-cols-2 gap-4 @lg:grid-cols-[1fr_1fr_1.5fr]">
             <div className="min-w-0">
               <div className="text-xs text-muted-foreground">{uiText("角色")}</div>
               <div className="mt-1">
@@ -291,7 +316,7 @@ export default function ProfileOverview({
                 </StatusBadge>
               </div>
             </div>
-            <div className="min-w-0">
+            <div className="col-span-full min-w-0 @lg:col-span-1">
               <div className="text-xs text-muted-foreground">{uiText("创建时间")}</div>
               <div className="mt-1 text-sm tabular-nums text-foreground/90">
                 {new Date(user.createdAt).toLocaleString(getInitialLanguage())}
@@ -302,11 +327,14 @@ export default function ProfileOverview({
       </Card>
 
       <Card>
-        <CardHeader>
-          <CardTitle>{uiText("账号配额")}</CardTitle>
+        <CardHeader className="p-4 @lg:p-5">
+          <CardTitle className="flex items-center gap-2 leading-5">
+            <Gauge aria-hidden="true" className="size-4 text-brand-strong" />
+            {uiText("账号配额")}
+          </CardTitle>
         </CardHeader>
-        <CardContent>
-          <div className="grid grid-cols-2 gap-x-6 gap-y-4 sm:grid-cols-3 lg:grid-cols-5 lg:gap-x-0">
+        <CardContent className="px-4 pb-4 @lg:px-5 @lg:pb-5">
+          <div className="grid grid-cols-2 gap-2 @min-[41rem]:grid-cols-5">
             <LimitBadge label={uiText("附件上限")} value={user.limits?.maxAttachmentMb} unit="MB" />
             <LimitBadge label={uiText("SMTP 每日")} value={user.limits?.smtpDailyLimit} unit="封" />
             <LimitBadge
@@ -328,13 +356,16 @@ export default function ProfileOverview({
         </CardContent>
       </Card>
 
-      {showStats && <StatsSummary stats={stats} />}
+      {showStats && <StatsSummary stats={stats} loading={!stats && statsLoading} />}
 
       <Card>
-        <CardHeader>
-          <CardTitle>{uiText("界面设置")}</CardTitle>
+        <CardHeader className="p-4 @lg:p-5">
+          <CardTitle className="flex items-center gap-2 leading-5">
+            <Monitor aria-hidden="true" className="size-4 text-brand-strong" />
+            {uiText("界面设置")}
+          </CardTitle>
         </CardHeader>
-        <CardContent className="space-y-3">
+        <CardContent className="px-4 pb-4 @lg:px-5 @lg:pb-5 space-y-3">
           <Field label={uiText("显示模式")}>
             <Select
               value={displayMode}
@@ -349,10 +380,10 @@ export default function ProfileOverview({
               </SelectContent>
             </Select>
           </Field>
-          <div className="flex items-center justify-between gap-4 rounded-lg bg-muted/30 p-3">
+          <div className="flex items-center justify-between gap-4 rounded-lg border border-border/70 bg-muted/20 p-3 transition-colors focus-within:border-brand/50">
             <div className="space-y-1">
               <div className="text-sm font-medium">{uiText("默认显示远程图片")}</div>
-              <p className="text-xs text-muted-foreground">
+              <p className="text-xs leading-5 text-muted-foreground">
                 {uiText(
                   "打开邮件时直接加载发件人的图片；关闭时默认拦截，点「显示远程图片」才加载。"
                 )}
@@ -364,10 +395,10 @@ export default function ProfileOverview({
               disabled={updatePreferences.isPending}
             />
           </div>
-          <div className="flex items-center justify-between gap-4 rounded-lg bg-muted/30 p-3">
+          <div className="flex items-center justify-between gap-4 rounded-lg border border-border/70 bg-muted/20 p-3 transition-colors focus-within:border-brand/50">
             <div className="space-y-1">
               <div className="text-sm font-medium">{uiText("显示发件人图标")}</div>
-              <p className="text-xs text-muted-foreground">
+              <p className="text-xs leading-5 text-muted-foreground">
                 {uiText(
                   "用本地品牌图标替换发件人首字母；不加载任何第三方图片，未知品牌仍显示首字母。"
                 )}
@@ -382,10 +413,13 @@ export default function ProfileOverview({
       </Card>
 
       <Card>
-        <CardHeader>
-          <CardTitle>{uiText("双因素认证")}</CardTitle>
+        <CardHeader className="p-4 @lg:p-5">
+          <CardTitle className="flex items-center gap-2 leading-5">
+            <ShieldCheck aria-hidden="true" className="size-4 text-brand-strong" />
+            {uiText("双因素认证")}
+          </CardTitle>
         </CardHeader>
-        <CardContent className="space-y-4">
+        <CardContent className="px-4 pb-4 @lg:px-5 @lg:pb-5 space-y-4">
           <div className="flex items-center justify-between rounded-lg bg-muted/30 px-3 py-2.5">
             <div className="flex items-center gap-2 text-sm text-muted-foreground">
               <KeyRound className="h-4 w-4" />
@@ -402,14 +436,18 @@ export default function ProfileOverview({
             </p>
           )}
 
-          {!user.twoFactorEnabled && twoFactorAvailable && !setupTwoFactor.data && (
+          {!user.twoFactorEnabled && twoFactorAvailable && !pendingSetup && (
             <form
-              className="flex flex-col gap-2 sm:flex-row"
+              className="flex flex-col gap-2 @sm:flex-row"
               onSubmit={(event) => {
                 event.preventDefault()
                 if (twoFactorLocked() || !setupPassword) return
                 setupTwoFactor.mutate(setupPassword, {
-                  onSuccess: () => toast({ title: uiText("双因素密钥已生成") }),
+                  onSuccess: (setup) => {
+                    setPendingSetup(setup)
+                    toast({ title: uiText("双因素密钥已生成") })
+                  },
+                  onSettled: setupTwoFactor.reset,
                   onError: (error) =>
                     toast({
                       title: uiText("生成失败"),
@@ -436,28 +474,31 @@ export default function ProfileOverview({
             </form>
           )}
 
-          {!user.twoFactorEnabled && twoFactorAvailable && setupTwoFactor.data && (
+          {!user.twoFactorEnabled && twoFactorAvailable && pendingSetup && (
             <form className="space-y-4" onSubmit={submitTwoFactor}>
-              <div className="grid gap-4 lg:grid-cols-[220px_minmax(0,1fr)]">
-                <div className="flex justify-center rounded-lg border bg-white p-4">
+              <div className="grid gap-4 @min-[38rem]:grid-cols-[220px_minmax(0,1fr)]">
+                <div className="mx-auto flex w-full max-w-[220px] items-center justify-center self-start rounded-lg border bg-white p-4">
                   <React.Suspense
                     fallback={
-                      <div role="status" className="size-[184px] text-sm text-black">
+                      <div
+                        role="status"
+                        className="grid size-[184px] place-items-center text-sm text-black"
+                      >
                         {uiText("加载中...")}
                       </div>
                     }
                   >
-                    <TwoFactorQRCode value={setupTwoFactor.data.otpauthUrl} />
+                    <TwoFactorQRCode value={pendingSetup.otpauthUrl} />
                   </React.Suspense>
                 </div>
                 <div className="space-y-4">
                   <Field label={uiText("密钥")}>
                     <div className="flex gap-2">
-                      <Input value={setupTwoFactor.data.secret} readOnly />
+                      <Input value={pendingSetup.secret} readOnly />
                       <Button
                         type="button"
                         variant="outline"
-                        onClick={() => onCopy(setupTwoFactor.data!.secret)}
+                        onClick={() => onCopy(pendingSetup.secret)}
                       >
                         <Copy className="h-4 w-4" />
                         {uiText("复制")}
@@ -466,11 +507,11 @@ export default function ProfileOverview({
                   </Field>
                   <Field label={uiText("绑定地址")}>
                     <div className="flex gap-2">
-                      <Input value={setupTwoFactor.data.otpauthUrl} readOnly />
+                      <Input value={pendingSetup.otpauthUrl} readOnly />
                       <Button
                         type="button"
                         variant="outline"
-                        onClick={() => onCopy(setupTwoFactor.data!.otpauthUrl)}
+                        onClick={() => onCopy(pendingSetup.otpauthUrl)}
                       >
                         <Copy className="h-4 w-4" />
                         {uiText("复制")}
@@ -495,7 +536,7 @@ export default function ProfileOverview({
                   type="button"
                   variant="outline"
                   disabled={twoFactorBusy}
-                  onClick={() => setupTwoFactor.reset()}
+                  onClick={() => setPendingSetup(undefined)}
                 >
                   {uiText("取消")}
                 </Button>
@@ -525,13 +566,17 @@ export default function ProfileOverview({
       </Card>
 
       <Card>
-        <CardHeader>
-          <CardTitle>{uiText("修改密码")}</CardTitle>
-          <p className="text-sm text-muted-foreground">
+        <CardHeader className="p-4 @lg:p-5">
+          <CardTitle className="flex items-center gap-2 leading-5">
+            <LockKeyhole aria-hidden="true" className="size-4 text-brand-strong" />
+            {uiText("修改密码")}
+          </CardTitle>
+          <p className="flex items-start gap-2 rounded-lg border border-warning-border bg-warning-soft px-3 py-2 text-sm leading-6 text-warning-strong">
+            <TriangleAlert aria-hidden="true" className="mt-1 size-4 shrink-0" />
             {uiText("改密后将退出其他会话，撤销所有 API Token，并解除 Linux.do 和 Telegram 绑定。")}
           </p>
         </CardHeader>
-        <CardContent>
+        <CardContent className="px-4 pb-4 @lg:px-5 @lg:pb-5">
           <form
             ref={passwordFormRef}
             className="space-y-4"
@@ -545,7 +590,7 @@ export default function ProfileOverview({
               <Field label={uiText("当前密码")}>
                 <PasswordInput name="currentPassword" autoComplete="current-password" required />
               </Field>
-              <div className="grid gap-4 md:grid-cols-2">
+              <div className="grid gap-4 @lg:grid-cols-2">
                 <Field label={uiText("新密码")}>
                   <NewPasswordInput id="profile-new-password" name="newPassword" />
                 </Field>
@@ -572,8 +617,6 @@ export default function ProfileOverview({
         twoFactorEnabled={user.twoFactorEnabled}
         passwordPending={password.isPending}
       />
-
-      <AdminConsoleCard />
     </div>
   )
 }
@@ -610,42 +653,55 @@ function LinuxDoAuthSection({
   const qc = useQueryClient()
   const mutationKey = [...CREDENTIAL_WRITE_KEY, "linuxdo"]
   const busy = useIsMutating({ mutationKey }) > 0 || passwordPending
+  const queryKey = ["linuxdo-identity"]
   const identity = useQuery({
-    queryKey: ["linuxdo-identity"],
+    queryKey,
     queryFn: api.linuxDoIdentity,
     enabled: nearViewport,
   })
-  const link = useMutation({
+  const write = {
     mutationKey,
     ...credentialMutationOptions,
+    onMutate: () => ({ generation: authSessionGeneration(), before: identity.data }),
+  }
+  const link = useMutation({
+    ...write,
     mutationFn: (form: FormData) =>
       api.startLinuxDoLink({
         currentPassword: String(form.get("currentPassword") || ""),
         twoFactorCode: String(form.get("twoFactorCode") || ""),
       }),
-    onError: (error) =>
+    onError: (error, _, context) => {
+      if (context?.generation !== authSessionGeneration()) return
       toast({
         title: uiText("无法开始绑定"),
         description: errorMessage(error),
         variant: "destructive",
-      }),
+      })
+    },
   })
   const unlink = useMutation({
-    mutationKey,
-    ...credentialMutationOptions,
+    ...write,
     mutationFn: (form: FormData) =>
       api.unlinkLinuxDo({
         currentPassword: String(form.get("currentPassword") || ""),
         twoFactorCode: String(form.get("twoFactorCode") || ""),
       }),
-    onSuccess: () => {
-      void qc.cancelQueries({ queryKey: ["linuxdo-identity"] })
-      qc.setQueryData(["linuxdo-identity"], { linked: false })
+    onSuccess: (_, _form, context) => {
+      if (context.generation !== authSessionGeneration()) return
+      if (context.before !== qc.getQueryData(queryKey)) {
+        // 另一端可能已经重新绑定，迟到的删除回执不能把新身份标成未绑定。
+        clearQueryCacheSnapshot()
+        return refreshAfterWrite(qc, queryKey)
+      }
+      void qc.cancelQueries({ queryKey })
+      qc.setQueryData(queryKey, { linked: false })
       clearQueryCacheSnapshot()
       toast({ title: uiText("Linux.do 账号已解除绑定") })
     },
-    onError: (error) => {
-      void refreshAfterWrite(qc, ["linuxdo-identity"])
+    onError: (error, _, context) => {
+      if (context?.generation !== authSessionGeneration()) return
+      void refreshAfterWrite(qc, queryKey)
       toast({
         title: uiText("解除绑定失败"),
         description: errorMessage(error),
@@ -671,14 +727,16 @@ function LinuxDoAuthSection({
   const disabled = busy || !nearViewport || !confirmed || identity.isFetching
   return (
     <Card ref={sectionRef}>
-      <CardHeader>
-        <CardTitle>Linux.do SSO</CardTitle>
+      <CardHeader className="p-4 @lg:p-5">
+        <CardTitle className="flex items-center gap-2 leading-5">
+          <Link2 aria-hidden="true" className="size-4 text-brand-strong" />
+          Linux.do SSO
+        </CardTitle>
       </CardHeader>
-      <CardContent className="space-y-5">
-        <div className="flex flex-col gap-3 rounded-lg bg-muted/30 p-3 sm:flex-row sm:items-center sm:justify-between">
+      <CardContent className="px-4 pb-4 @lg:px-5 @lg:pb-5 space-y-5">
+        <div className="flex flex-col gap-3 rounded-lg bg-muted/30 p-3 @sm:flex-row @sm:items-center @sm:justify-between">
           <div className="min-w-0">
             <div className="flex items-center gap-2 text-sm font-medium">
-              <Link2 className="h-4 w-4" />
               {uiText("Linux.do 账号")}
             </div>
             {linked && identity.data?.username && (
@@ -708,18 +766,38 @@ function LinuxDoAuthSection({
         )}
         {confirmed && (
           <form
-            key={linked ? "unlink" : "link"}
+            key={JSON.stringify([linked, identity.data?.username, twoFactorEnabled])}
             className="space-y-4"
             onSubmit={(event) => {
               event.preventDefault()
-              if (disabled || qc.isMutating({ mutationKey })) return
+              const latest = qc.getQueryState(queryKey)
+              if (
+                disabled ||
+                latest?.status !== "success" ||
+                latest.fetchStatus !== "idle" ||
+                latest.isInvalidated ||
+                latest.data !== identity.data ||
+                qc.isMutating({ mutationKey }) ||
+                qc.isMutating({ mutationKey: PASSWORD_WRITE_KEY })
+              )
+                return
               const form = new FormData(event.currentTarget)
               if (linked) unlink.mutate(form, { onSettled: unlink.reset })
               // 用户离开页面后，迟到的授权地址不能再把当前页面带走。
-              else link.mutate(form, { onSuccess: redirectToLinuxDo, onSettled: link.reset })
+              else
+                link.mutate(form, {
+                  onSuccess: (data, _, context) => {
+                    if (
+                      context?.generation === authSessionGeneration() &&
+                      context.before === qc.getQueryData(queryKey)
+                    )
+                      redirectToLinuxDo(data)
+                  },
+                  onSettled: link.reset,
+                })
             }}
           >
-            <div className={cn("grid gap-4", twoFactorEnabled && "md:grid-cols-2")}>
+            <div className={cn("grid gap-4", twoFactorEnabled && "@lg:grid-cols-2")}>
               <Field label={uiText("当前密码")}>
                 <PasswordInput name="currentPassword" autoComplete="current-password" required />
               </Field>
@@ -756,43 +834,16 @@ function LimitBadge({ label, value, unit }: { label: string; value?: number; uni
   useUiLanguage()
 
   return (
-    <div className="min-w-0 lg:border-l lg:border-border/60 lg:pl-4 lg:first:border-l-0 lg:first:pl-0">
+    <div className="min-w-0 rounded-lg bg-muted/50 px-3 py-2.5 @max-[41rem]:first:col-span-full @max-[41rem]:first:flex @max-[41rem]:first:items-baseline @max-[41rem]:first:justify-between">
       <div className="text-xs text-muted-foreground">{uiText(label)}</div>
-      <div className="mt-1 flex items-baseline gap-1">
-        <span className="text-base font-semibold tabular-nums tracking-tight">
+      <div className="mt-1 flex flex-wrap items-baseline gap-x-1">
+        <span className="min-w-0 wrap-anywhere text-base font-semibold tabular-nums tracking-tight">
           {value !== undefined && value > 0 ? value : uiText("不限")}
         </span>
         {value !== undefined && value > 0 && (
-          <span className="text-xs text-muted-foreground/80">{uiText(unit)}</span>
+          <span className="text-xs text-muted-foreground">{uiText(unit)}</span>
         )}
       </div>
     </div>
-  )
-}
-
-// 后台管理入口：放在「数据统计」下面，只有拿得到 /admin 权限的人才显示。
-function AdminConsoleCard() {
-  const me = useMe()
-  const navigate = useNavigate()
-  useUiLanguage()
-
-  if (!me.data?.user || !hasAdminAccess(me.data.user)) return null
-  return (
-    <Card>
-      <CardHeader className="flex flex-row items-center justify-between gap-3 space-y-0">
-        <div>
-          <CardTitle className="flex items-center gap-2">
-            <Settings className="h-4 w-4" />
-            {uiText("后台管理")}
-          </CardTitle>
-          <p className="mt-1 text-sm text-muted-foreground">
-            {uiText("域名、邮箱账号、权限组、黑白名单、投递与系统设置都在这里。")}
-          </p>
-        </div>
-        <Button variant="outline" onClick={() => navigate("/admin")}>
-          {uiText("进入后台")}
-        </Button>
-      </CardHeader>
-    </Card>
   )
 }

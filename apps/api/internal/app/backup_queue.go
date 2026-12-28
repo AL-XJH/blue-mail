@@ -3,7 +3,6 @@ package app
 import (
 	"context"
 	"net/http"
-	"strings"
 	"time"
 )
 
@@ -90,75 +89,78 @@ func (a *App) backupQueueSnapshot(ctx context.Context) (backupQueueView, error) 
 	if _, err := a.backupCipher(); err != nil {
 		return empty, err
 	}
+	registry, rows, err := a.readBackupQueueSnapshot(ctx)
+	if err != nil {
+		return empty, err
+	}
+	view := backupQueueView{
+		Pending:    make([]backupQueueItem, 0, len(registry.Pending)),
+		QueueLimit: backupQueueLimit, QueueSlots: backupQueueLimit - len(registry.Pending),
+		RestoreBusy: registry.Active != nil || len(registry.Pending) > 0 || len(a.backupRestoreRequests) > 0,
+	}
+	if registry.Active != nil {
+		active := a.backupQueueEntry(rows, registry.Active.ID, 0, registry.Active.Token)
+		view.Active = &active
+		view.ActiveLeaseExpired = !registry.Active.Until.After(a.now())
+	}
+	for i, id := range registry.Pending {
+		view.Pending = append(view.Pending, a.backupQueueEntry(rows, id, i+1, ""))
+	}
+	return view, nil
+}
+
+// The encrypted registry determines which jobs to fetch. Read it again with
+// those jobs so a concurrent admission, claim or cancellation cannot mix queues.
+func (a *App) readBackupQueueSnapshot(ctx context.Context) (backupRegistry, map[string]string, error) {
 	for range 3 {
 		registry, raw, err := a.backupRegistry(ctx)
 		if err != nil {
-			return empty, err
-		}
-		view := backupQueueView{
-			Pending:    make([]backupQueueItem, 0, len(registry.Pending)),
-			QueueLimit: backupQueueLimit, QueueSlots: backupQueueLimit - len(registry.Pending),
-			RestoreBusy: registry.Active != nil || len(registry.Pending) > 0 || len(a.backupRestoreRequests) > 0,
+			return backupRegistry{}, nil, err
 		}
 		if registry.Active == nil && len(registry.Pending) == 0 {
-			return view, nil
+			return registry, nil, nil
 		}
-		rows, err := a.backupQueueRows(ctx, registry)
-		if err != nil {
-			return empty, err
-		}
-		// Read the encrypted registry again in the same SQL snapshot as the job
-		// rows. A claim or cancellation between reads must not mix two queues.
-		if rows[backupRegistryKey] != raw {
-			continue
-		}
+		keys := []string{backupRegistryKey}
 		if registry.Active != nil {
-			active := a.backupQueueEntry(rows, registry.Active.ID, 0, registry.Active.Token)
-			view.Active = &active
-			view.ActiveLeaseExpired = !registry.Active.Until.After(a.now())
+			keys = append(keys, backupJobPrefix+registry.Active.ID)
 		}
-		for i, id := range registry.Pending {
-			view.Pending = append(view.Pending, a.backupQueueEntry(rows, id, i+1, ""))
+		for _, id := range registry.Pending {
+			keys = append(keys, backupJobPrefix+id)
 		}
-		return view, nil
+		rows, err := a.readSettingValues(ctx, keys)
+		if err != nil {
+			return backupRegistry{}, nil, err
+		}
+		if rows[backupRegistryKey] == raw {
+			return registry, rows, nil
+		}
 	}
-	return empty, errBackupConflict
+	return backupRegistry{}, nil, errBackupConflict
 }
 
-func (a *App) backupQueueRows(ctx context.Context, registry backupRegistry) (map[string]string, error) {
-	args := []any{backupRegistryKey}
-	if registry.Active != nil {
-		args = append(args, backupJobPrefix+registry.Active.ID)
+func (a *App) openBackupQueueJob(rows map[string]string, id, token string) (backupJob, error) {
+	key := backupJobPrefix + id
+	raw, ok := rows[key]
+	if !ok {
+		return backupJob{}, errBackupMissing
 	}
-	for _, id := range registry.Pending {
-		args = append(args, backupJobPrefix+id)
+	var job backupJob
+	if err := a.backupOpen(key, raw, &job); err != nil {
+		return backupJob{}, err
 	}
-	column := keyColumnSQL(a.config().DBDriver)
-	query := "SELECT " + column + ",value FROM system_settings WHERE " + column + " IN (?" + strings.Repeat(",?", len(args)-1) + ")"
-	rows, err := a.db.QueryContext(ctx, query, args...)
-	if err != nil {
-		return nil, err
+	status := "queued"
+	if token != "" {
+		status = "running"
 	}
-	defer rows.Close()
-	values := make(map[string]string, len(args))
-	for rows.Next() {
-		var key, raw string
-		if err := rows.Scan(&key, &raw); err != nil {
-			return nil, err
-		}
-		values[key] = raw
+	if job.ID != id || !validBackupJob(job) || job.Status != status || job.WorkerToken != token {
+		return backupJob{}, errBackupInvalid
 	}
-	return values, rows.Err()
+	return job, nil
 }
 
 func (a *App) backupQueueEntry(rows map[string]string, id string, position int, token string) backupQueueItem {
-	key := backupJobPrefix + id
-	var job backupJob
-	status := "queued"
-	if position == 0 {
-		status = "running"
-	}
-	if err := a.backupOpen(key, rows[key], &job); err != nil || job.ID != id || !validBackupJob(job) || job.Status != status || job.WorkerToken != token {
+	job, err := a.openBackupQueueJob(rows, id, token)
+	if err != nil {
 		// Preserve the slot until the worker actually releases it.
 		return backupQueueItem{ID: id, Position: position, Unavailable: true}
 	}

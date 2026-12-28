@@ -279,6 +279,18 @@ func clearLoginAccountFailures(ctx context.Context, execer loginRateLimitExecer,
 	return err
 }
 
+// A completed login resets the account and this client pair together. Keep
+// IP-wide limits, other clients, and reauthentication counters intact.
+func (a *App) clearSuccessfulLoginFailures(ctx context.Context, account, clientIP string) error {
+	account = normalizeEmail(account)
+	if account == "" {
+		return nil
+	}
+	_, err := a.db.ExecContext(ctx, `DELETE FROM login_rate_limits WHERE scope=? AND subject_hash IN (?,?)`,
+		loginRateLimitAccountScope, loginRateLimitHash(loginRateLimitAccountScope, account), loginRateLimitAccountIPHash(account, clientIP))
+	return err
+}
+
 // clearLoginAccountIPFailures 在凭据验证成功后清除该 (账号, IP) 组合的计数。
 func (a *App) clearLoginAccountIPFailures(ctx context.Context, account, clientIP string) error {
 	if normalizeEmail(account) == "" {

@@ -2,10 +2,10 @@ import { localizePermissionInfo } from "@/lib/permission-translations"
 import { createTextMatcher } from "@/lib/text-matcher"
 import { uiMessage, uiText, useLanguage as useUiLanguage } from "@/lib/language"
 import { parsePermissionQuota } from "@/lib/validation"
-import { errorMessage } from "@/lib/ui-errors"
+import { ApiError, errorMessage } from "@/lib/ui-errors"
 import { useDebouncedValue } from "@/lib/use-debounced-value"
 import * as React from "react"
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
+import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { MoreHorizontal, Plus, RefreshCcw, Search } from "lucide-react"
 import { api, PermissionGroup, PermissionInfo, PermissionLimits } from "@/lib/api"
 import { Button } from "@/components/ui/button"
@@ -34,16 +34,110 @@ import {
   defaultPermissionLimits,
   groupPermissionCatalog,
   paginateSlice,
-  type PendingConfirm,
   permissionLimitText as limitText,
 } from "@/components/admin-config"
 import { useMe } from "@/hooks/use-me"
 import { toast } from "@/hooks/use-toast"
 import { hasPermission } from "@/lib/permissions"
-import type { PermissionKey } from "@/lib/api-types"
+import { authSessionGeneration } from "@/lib/auth-session"
+import type { PermissionKey, User } from "@/lib/api-types"
 import { invalidateAdmin } from "@/lib/admin-cache"
 import { Field } from "@/components/admin-form-fields"
 import { Empty, ListSkeleton, PaginationBar } from "@/components/admin-fields"
+
+const writeKey = ["admin-permission-group-write"]
+type GroupInput = Parameters<typeof api.createPermissionGroup>[0]
+type GroupChange =
+  | { kind: "save"; group?: PermissionGroup; payload: GroupInput }
+  | { kind: "delete"; group: PermissionGroup }
+
+function mayEdit(user: User | undefined, group: PermissionGroup) {
+  return (
+    group.id !== "pg_super_admin" &&
+    hasPermission(user, "admin.permission_groups.update") &&
+    (user?.role === "admin" ||
+      (!group.system &&
+        user?.permissionGroupIds?.includes(group.id) &&
+        group.permissions.every((key) => hasPermission(user, key))))
+  )
+}
+
+function mayDelete(user: User | undefined, group: PermissionGroup) {
+  return (
+    !group.system &&
+    group.userCount === 0 &&
+    hasPermission(user, "admin.permission_groups.delete") &&
+    group.permissions.every((key) => hasPermission(user, key))
+  )
+}
+
+function useGroupWrite(onSuccess: () => void) {
+  const qc = useQueryClient()
+  const generation = authSessionGeneration()
+  const write = useMutation({
+    mutationKey: writeKey,
+    networkMode: "always",
+    retry: false,
+    mutationFn: async ({ change, generation }: { change: GroupChange; generation: number }) => {
+      if (generation !== authSessionGeneration()) throw new ApiError(401, "unauthorized")
+      // 弹窗打开后，列表或成员资格可能已刷新，React 还没渲染出新快照。
+      const latest = qc.getQueryState<{ items: PermissionGroup[] }>(["admin", "permission-groups"])
+      const identity = qc.getQueryState<{ user: User }>(["me"])
+      const actor = identity?.status === "success" ? identity.data?.user : undefined
+      const { group } = change
+      const allowed =
+        change.kind === "delete"
+          ? mayDelete(actor, change.group)
+          : (group
+              ? mayEdit(actor, group)
+              : hasPermission(actor, "admin.permission_groups.create")) &&
+            change.payload.permissions.every((key) => hasPermission(actor, key))
+      if (
+        !allowed ||
+        latest?.status !== "success" ||
+        latest.fetchStatus !== "idle" ||
+        latest.isInvalidated ||
+        (group && !latest.data?.items.includes(group))
+      )
+        throw new ApiError(409, "权限组或操作权限已变化，请刷新后重新核对")
+      if (change.kind === "delete") return api.deletePermissionGroup(change.group.id)
+      return group
+        ? api.updatePermissionGroup(group.id, change.payload)
+        : api.createPermissionGroup(change.payload)
+    },
+    onSuccess: (_, { change, generation }) => {
+      if (generation !== authSessionGeneration()) return
+      onSuccess()
+      invalidateAdmin(qc)
+      toast({
+        title: uiText(
+          change.kind === "delete" ? "权限组已删除" : change.group ? "权限组已更新" : "权限组已创建"
+        ),
+      })
+    },
+    onError: (error, { change, generation }) => {
+      if (generation !== authSessionGeneration()) return
+      const status = error instanceof ApiError ? error.status : 0
+      const uncertain = !status || status === 408 || status >= 500
+      if (uncertain || [403, 404, 409].includes(status)) invalidateAdmin(qc)
+      toast({
+        title: uiText(
+          uncertain
+            ? "无法确认操作结果，请核对最新权限组"
+            : change.kind === "delete"
+              ? "删除失败"
+              : "保存失败"
+        ),
+        description: errorMessage(error),
+        variant: "destructive",
+      })
+    },
+  })
+  function submit(change: GroupChange) {
+    if (!qc.isMutating({ mutationKey: writeKey })) write.mutate({ change, generation })
+  }
+  return { submit, isPending: write.isPending }
+}
 
 export default function PermissionGroupsSection({
   groups,
@@ -64,25 +158,17 @@ export default function PermissionGroupsSection({
 
   const me = useMe()
   const user = me.data?.user
-  const qc = useQueryClient()
+  const busy = useIsMutating({ mutationKey: writeKey }) > 0
   const [query, setQuery] = React.useState("")
   const debouncedQuery = useDebouncedValue(query, 300)
   const [groupPage, setGroupPage] = React.useState(1)
   const [editing, setEditing] = React.useState<PermissionGroup | null>(null)
-  const [pendingConfirm, setPendingConfirm] = React.useState<PendingConfirm | null>(null)
+  const [removing, setRemoving] = React.useState<PermissionGroup | null>(null)
   const unavailable = failed || (!loading && !rawCatalog.length)
   const canCreate = hasPermission(user, "admin.permission_groups.create")
-  const canUpdate = hasPermission(user, "admin.permission_groups.update")
-  const canDelete = hasPermission(user, "admin.permission_groups.delete")
-  const remove = useMutation({
-    mutationFn: api.deletePermissionGroup,
-    onSuccess: () => {
-      setPendingConfirm(null)
-      invalidateAdmin(qc)
-      toast({ title: uiText("权限组已删除") })
-    },
-    onError: (e) => toast({ title: uiText("删除失败"), description: errorMessage(e) }),
-  })
+  const editChanged = editing && (!groups.includes(editing) || !mayEdit(user, editing))
+  const deleteChanged = removing && (!groups.includes(removing) || !mayDelete(user, removing))
+  const remove = useGroupWrite(() => setRemoving(null))
   const catalog = React.useMemo(() => rawCatalog.map(localizePermissionInfo), [rawCatalog])
   const labelByKey = React.useMemo(
     () => new Map(catalog.map((item) => [item.key, item.label])),
@@ -112,8 +198,10 @@ export default function PermissionGroupsSection({
     queryFn: api.defaultPermissionLimits,
     enabled: groupSlice.rows.some((group) => !group.limits),
   })
-  const isEditable = (group: PermissionGroup) => group.id !== "pg_super_admin"
-  const isDeletable = (group: PermissionGroup) => !group.system && group.userCount === 0
+  const grantable = React.useMemo(
+    () => catalog.filter((entry) => hasPermission(user, entry.key)),
+    [catalog, user]
+  )
   return (
     <Card>
       <CardHeader>
@@ -132,7 +220,13 @@ export default function PermissionGroupsSection({
               <RefreshCcw className={refreshing ? "animate-spin" : undefined} />
               {uiText(unavailable ? "重试" : "刷新")}
             </Button>
-            {canCreate && !loading && !unavailable && <PermissionGroupDialog catalog={catalog} />}
+            {canCreate && !!rawCatalog.length && (
+              <PermissionGroupDialog
+                catalog={grantable}
+                disabled={busy || refreshing || unavailable || loading}
+                changed={unavailable}
+              />
+            )}
           </div>
         </div>
       </CardHeader>
@@ -176,16 +270,21 @@ export default function PermissionGroupsSection({
                         : group.description || uiText("未填写说明")}
                     </div>
                   </div>
-                  {!unavailable && (canUpdate || canDelete) && (
+                  {!unavailable && (mayEdit(user, group) || mayDelete(user, group)) && (
                     <DropdownMenu>
                       <DropdownMenuTrigger asChild>
-                        <Button variant="ghost" size="icon" aria-label={uiText("更多操作")}>
+                        <Button
+                          variant="ghost"
+                          size="icon"
+                          disabled={busy || refreshing}
+                          aria-label={uiText("更多操作")}
+                        >
                           <MoreHorizontal className="h-4 w-4" />
                         </Button>
                       </DropdownMenuTrigger>
                       <DropdownMenuContent align="end">
                         <DropdownMenuItem
-                          disabled={!isEditable(group) || !canUpdate}
+                          disabled={!mayEdit(user, group)}
                           onSelect={() => setEditing(group)}
                         >
                           {uiText("编辑权限组")}
@@ -193,15 +292,8 @@ export default function PermissionGroupsSection({
                         <DropdownMenuSeparator />
                         <DropdownMenuItem
                           className="text-destructive"
-                          disabled={!isDeletable(group) || !canDelete}
-                          onSelect={() =>
-                            setPendingConfirm({
-                              title: uiText("删除权限组？"),
-                              description: uiMessage("{0} 删除后不能再分配给用户。", [group.name]),
-                              confirmText: "删除权限组",
-                              onConfirm: () => remove.mutate(group.id),
-                            })
-                          }
+                          disabled={!mayDelete(user, group)}
+                          onSelect={() => setRemoving(group)}
                         >
                           {uiText("删除权限组")}
                         </DropdownMenuItem>
@@ -226,10 +318,12 @@ export default function PermissionGroupsSection({
           onPageChange={setGroupPage}
         />
       </CardContent>
-      {editing && !unavailable && (
+      {editing && (
         <PermissionGroupDialog
           group={editing}
-          catalog={catalog}
+          catalog={grantable}
+          disabled={busy || refreshing || loading}
+          changed={!!editChanged || unavailable}
           open={!!editing}
           onOpenChange={(open) => {
             if (!open) setEditing(null)
@@ -237,18 +331,21 @@ export default function PermissionGroupsSection({
         />
       )}
       <ConfirmDialog
-        open={!!pendingConfirm}
-        title={pendingConfirm?.title || ""}
-        description={pendingConfirm?.description}
-        confirmText={pendingConfirm?.confirmText || uiText("删除")}
+        open={!!removing}
+        title="删除权限组？"
+        description={
+          deleteChanged
+            ? "权限组已变化，请关闭窗口重新核对"
+            : uiMessage("{0} 删除后不能再分配给用户。", [removing?.name || ""])
+        }
+        confirmText="删除权限组"
         destructive
         pending={remove.isPending}
-        confirmDisabled={unavailable}
+        confirmDisabled={unavailable || loading || refreshing || busy || !!deleteChanged}
         onOpenChange={(open) => {
-          if (!open) setPendingConfirm(null)
+          if (!open) setRemoving(null)
         }}
-        onConfirm={(password) => pendingConfirm?.onConfirm(password)}
-        requirePassword={pendingConfirm?.requirePassword ?? false}
+        onConfirm={() => removing && remove.submit({ kind: "delete", group: removing })}
       />
     </Card>
   )
@@ -257,17 +354,20 @@ export default function PermissionGroupsSection({
 function PermissionGroupDialog({
   group,
   catalog,
+  changed,
+  disabled,
   open,
   onOpenChange,
 }: {
   group?: PermissionGroup
+  disabled: boolean
+  changed?: boolean
   catalog: PermissionInfo[]
   open?: boolean
   onOpenChange?: (open: boolean) => void
 }) {
   useUiLanguage()
 
-  const qc = useQueryClient()
   const [internalOpen, setInternalOpen] = React.useState(false)
   const dialogOpen = open ?? internalOpen
   const setDialogOpen = onOpenChange ?? setInternalOpen
@@ -282,41 +382,11 @@ function PermissionGroupDialog({
     if (dialogOpen) setPermissions(group?.permissions || [])
   }, [dialogOpen, group])
   const waitingForDefaultLimits = !group?.limits && defaultLimitsQuery.isPending
-  const submitting = React.useRef(false)
-  const mutation = useMutation({
-    mutationFn: (form: FormData) => {
-      const parsed = { ...limits }
-      for (const key of Object.keys(defaultPermissionLimits) as (keyof PermissionLimits)[]) {
-        const quota = parsePermissionQuota(String(form.get(key) ?? ""))
-        if (quota === null) {
-          throw new Error(uiText("配额必须为非负安全整数"))
-        }
-        parsed[key] = quota
-      }
-      const payload = {
-        name: String(form.get("name") || ""),
-        description: String(form.get("description") || ""),
-        permissions,
-        limits: parsed,
-      }
-      return group
-        ? api.updatePermissionGroup(group.id, payload)
-        : api.createPermissionGroup(payload)
-    },
-    onSettled: () => {
-      submitting.current = false
-    },
-    onSuccess: () => {
-      invalidateAdmin(qc)
-      setDialogOpen(false)
-      toast({ title: uiText(group ? "权限组已更新" : "权限组已创建") })
-    },
-    onError: (e) =>
-      toast({ title: uiText(group ? "更新失败" : "创建失败"), description: errorMessage(e) }),
-  })
+  const mutation = useGroupWrite(() => setDialogOpen(false))
+  const blocked = changed || disabled || waitingForDefaultLimits || mutation.isPending
   const trigger = group ? null : (
     <DialogTrigger asChild>
-      <Button size="sm">
+      <Button size="sm" disabled={disabled}>
         <Plus className="h-4 w-4" />
         {uiText("权限组")}
       </Button>
@@ -326,7 +396,7 @@ function PermissionGroupDialog({
     <Dialog
       open={dialogOpen}
       onOpenChange={(nextOpen) => {
-        if (!nextOpen && (submitting.current || mutation.isPending)) return
+        if (!nextOpen && mutation.isPending) return
         setDialogOpen(nextOpen)
       }}
     >
@@ -354,9 +424,27 @@ function PermissionGroupDialog({
           className="space-y-4"
           onSubmit={(event) => {
             event.preventDefault()
-            if (waitingForDefaultLimits || mutation.isPending || submitting.current) return
-            submitting.current = true
-            mutation.mutate(new FormData(event.currentTarget))
+            if (blocked) return
+            const form = new FormData(event.currentTarget)
+            const parsed = { ...limits }
+            for (const key of Object.keys(defaultPermissionLimits) as (keyof PermissionLimits)[]) {
+              const quota = parsePermissionQuota(String(form.get(key) ?? ""))
+              if (quota === null) {
+                toast({ title: uiText("配额必须为非负安全整数"), variant: "destructive" })
+                return
+              }
+              parsed[key] = quota
+            }
+            mutation.submit({
+              kind: "save",
+              group,
+              payload: {
+                name: String(form.get("name") || ""),
+                description: String(form.get("description") || ""),
+                permissions,
+                limits: parsed,
+              },
+            })
           }}
         >
           <fieldset className="min-w-0 space-y-4" disabled={mutation.isPending}>
@@ -391,8 +479,13 @@ function PermissionGroupDialog({
             <PermissionLimitEditor value={limits} />
             <PermissionPicker catalog={catalog} value={permissions} onChange={setPermissions} />
           </fieldset>
+          {changed && (
+            <p role="alert" className="text-sm text-destructive">
+              {uiText("权限组或操作权限已变化，请关闭窗口重新核对")}
+            </p>
+          )}
           <DialogFooter>
-            <Button disabled={mutation.isPending || waitingForDefaultLimits}>
+            <Button disabled={blocked}>
               {mutation.isPending
                 ? uiText("保存中...")
                 : waitingForDefaultLimits

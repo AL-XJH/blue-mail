@@ -10,6 +10,14 @@ import (
 	"blue-mail-api/internal/app"
 )
 
+func TestNativeVerificationReceipt(t *testing.T) {
+	result, scope, ok := strings.Cut(nativeVerificationReceipt(true), "\n")
+	if !ok || len(result) > 72 || len(scope) > 72 || !strings.Contains(result, "verified") ||
+		scope != "  No migrations, services or workers started." {
+		t.Fatal("keep the verification result and startup boundary on separate lines")
+	}
+}
+
 func TestVerifyNativeUsesOnlyExplicitRuntimeAuthorityWithoutStartup(t *testing.T) {
 	base := []string{"--driver=postgres", "--dsn-env=SYNTHETIC_RUNTIME_DSN", "--data-root=/data", "--mail-root=/var/mail/vhosts", "--expected-plan-sha256=" + strings.Repeat("a", 64)}
 	t.Setenv("SYNTHETIC_RUNTIME_DSN", "private-synthetic-runtime-dsn-do-not-echo")
@@ -46,7 +54,7 @@ func TestVerifyNativeUsesOnlyExplicitRuntimeAuthorityWithoutStartup(t *testing.T
 		if !called || (err != nil) != failure || err != nil && strings.Contains(err.Error(), "do-not-echo") {
 			t.Fatal("runtime check result incorrect", err)
 		}
-		if failure && output.Len() != 0 || !failure && !strings.Contains(output.String(), "no migrations, services or workers") {
+		if failure && output.Len() != 0 || !failure && output.String() != "Verified native runtime database and installed plan; no migrations, services or workers started.\n" {
 			t.Fatal("runtime check startup boundary missing")
 		}
 	}

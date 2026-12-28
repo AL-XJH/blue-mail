@@ -1,13 +1,14 @@
 import * as React from "react"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { CalendarClock, RefreshCcw } from "lucide-react"
-import {
-  api,
-  type BackupDestination,
-  type BackupSchedule,
-  type BackupSchedulePeriod,
-  type BackupScheduleUnit,
-} from "@/lib/api"
+import { backupApi } from "@/lib/backup-api"
+import type {
+  BackupDestination,
+  BackupSchedule,
+  BackupScheduleList,
+  BackupSchedulePeriod,
+  BackupScheduleUnit,
+} from "@/lib/api-types"
 import {
   backupDestinationReady,
   backupRecipientUsesPassword,
@@ -39,6 +40,12 @@ import {
 } from "@/components/ui/select"
 
 const weekdayNames = ["星期日", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六"]
+
+function scheduleRefreshInterval({ data, status }: { data?: BackupScheduleList; status: string }) {
+  // The response covers every destination. An active plan may advance even while another
+  // destination is selected. Keep checking idle catalogs for changes from other sessions.
+  return status === "success" && data && !data.items.some((item) => item.enabled) ? 300_000 : 30_000
+}
 
 const INTERVAL_LIMITS: Record<
   BackupScheduleUnit,
@@ -115,14 +122,15 @@ export function BackupSchedulePanel({
   const client = useQueryClient()
   const schedules = useQuery({
     queryKey: ["admin", "backup-schedules", userId],
-    queryFn: api.backupSchedules,
+    queryFn: backupApi.backupSchedules,
     enabled: !!userId,
     retry: false,
-    refetchInterval: 30000,
+    staleTime: ({ state }) => scheduleRefreshInterval(state),
+    refetchInterval: ({ state }) => scheduleRefreshInterval(state),
   })
   const capabilities = useQuery({
     queryKey: ["admin", "backup-capabilities", userId],
-    queryFn: api.backupCapabilities,
+    queryFn: backupApi.backupCapabilities,
     enabled: !!userId,
     retry: false,
   })
@@ -224,7 +232,7 @@ export function BackupSchedulePanel({
     setPending(true)
     setError("")
     try {
-      await api.updateBackupSchedule(destination.id, {
+      await backupApi.updateBackupSchedule(destination.id, {
         revision: editor.revision,
         destinationsRevision: editor.destinationsRevision,
         expectedRecipient: editor.recipient,

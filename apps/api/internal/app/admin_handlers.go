@@ -66,6 +66,9 @@ type adminListParams struct {
 	limit, offset int
 }
 
+// Use a non-backslash escape for MySQL with either string literal mode.
+var adminLikeEscape = strings.NewReplacer("!", "!!", "%", "!%", "_", "!_")
+
 func parseAdminListFilters(r *http.Request, filters ...string) (adminListParams, error) {
 	var p adminListParams
 	q, err := url.ParseQuery(r.URL.RawQuery)
@@ -82,8 +85,7 @@ func parseAdminListFilters(r *http.Request, filters ...string) (adminListParams,
 		if len([]rune(raw)) > 254 {
 			return p, errors.New("invalid search query")
 		}
-		// Use a non-backslash escape for MySQL with either string literal mode.
-		p.like = "%" + strings.NewReplacer("!", "!!", "%", "!%", "_", "!_").Replace(strings.ToLower(raw)) + "%"
+		p.like = "%" + adminLikeEscape.Replace(strings.ToLower(raw)) + "%"
 	}
 	return p, nil
 }
@@ -123,6 +125,16 @@ type adminUserSummary struct {
 	ActiveWithoutTwoFactor       int64 `json:"activeWithoutTwoFactor"`
 	ActiveAdminsWithoutTwoFactor int64 `json:"activeAdminsWithoutTwoFactor"`
 	WithoutMailbox               int64 `json:"withoutMailbox"`
+}
+
+// A page and its follow-up lookups must observe the same committed state.
+func (a *App) beginAdminReadSnapshot(ctx context.Context) (*sql.Tx, error) {
+	var opts *sql.TxOptions
+	switch a.config().DBDriver {
+	case databaseDriverMySQL, databaseDriverPostgres:
+		opts = &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}
+	}
+	return a.db.BeginTx(ctx, opts)
 }
 
 func (a *App) handleListUsers(w http.ResponseWriter, r *http.Request) {
@@ -190,7 +202,7 @@ func (a *App) handleListUsers(w http.ResponseWriter, r *http.Request) {
 	case PermissionGroupSuperAdmin:
 		where += " AND u.role='admin'"
 	case PermissionGroupRegular:
-		where += " AND u.role<>'admin' AND NOT EXISTS (SELECT 1 FROM user_permission_groups g JOIN permission_groups pg ON pg.id=g.group_id WHERE g.user_id=u.id AND g.group_id NOT IN (?,?))"
+		where += " AND " + regularGroupMemberPredicate
 		args = append(args, PermissionGroupSuperAdmin, PermissionGroupRegular)
 	default:
 		if len(group) > 128 {
@@ -207,20 +219,18 @@ func (a *App) handleListUsers(w http.ResponseWriter, r *http.Request) {
 	var db dbRowsQueryer = a.db
 	var tx *sql.Tx
 	var summary adminUserSummary
-	if includeSummary {
+	if details {
 		// Read counters, page and effective groups from the same snapshot.
 		// The ordinary owner selector still issues just one statement.
-		var opts *sql.TxOptions
-		if a.config().DBDriver != databaseDriverSQLite {
-			opts = &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}
-		}
-		tx, err = a.db.BeginTx(r.Context(), opts)
+		tx, err = a.beginAdminReadSnapshot(r.Context())
 		if err != nil {
 			respondError(w, http.StatusInternalServerError, "failed to load user summary")
 			return
 		}
 		defer tx.Rollback()
 		db = tx
+	}
+	if includeSummary {
 		err = tx.QueryRowContext(r.Context(), `SELECT COUNT(*),
 			COUNT(CASE WHEN u.disabled=0 THEN 1 END),
 			COUNT(CASE WHEN u.disabled=0 AND u.two_factor_enabled=0 THEN 1 END),
@@ -274,7 +284,7 @@ func (a *App) handleListUsers(w http.ResponseWriter, r *http.Request) {
 		items = items[:p.limit]
 	}
 	if details {
-		if err := a.attachUsersAuthorizationBatchWith(r.Context(), db, items); err != nil {
+		if err := a.attachUsersAuthorizationBatch(r.Context(), db, items); err != nil {
 			respondError(w, http.StatusInternalServerError, "failed to load user permissions")
 			return
 		}
@@ -285,6 +295,8 @@ func (a *App) handleListUsers(w http.ResponseWriter, r *http.Request) {
 			respondError(w, http.StatusInternalServerError, "failed to load user summary")
 			return
 		}
+	}
+	if includeSummary {
 		out["summary"] = summary
 	}
 	respondJSON(w, http.StatusOK, out)
@@ -323,7 +335,7 @@ func (a *App) adminReauthHash(w http.ResponseWriter, r *http.Request, password s
 // Session-only admin routes can spend time reading the body and hashing a
 // password. Check the actor again in the write transaction and use the fresh
 // grants for both target access and any new group assignments.
-func (a *App) adminSessionActorTx(w http.ResponseWriter, r *http.Request, tx *sql.Tx, permission, verifiedHash, targetID string) *User {
+func (a *App) adminSessionActorTx(w http.ResponseWriter, r *http.Request, tx *sql.Tx, permission, verifiedHash, targetID string) (*User, lockedSession) {
 	ctx := r.Context()
 	actor := currentUser(r)
 	query := "SELECT role,password_hash FROM users WHERE id=? AND disabled=0"
@@ -336,25 +348,26 @@ func (a *App) adminSessionActorTx(w http.ResponseWriter, r *http.Request, tx *sq
 	if errors.Is(err, sql.ErrNoRows) {
 		w.Header().Set("X-BlueMail-Session", "expired")
 		respondError(w, http.StatusUnauthorized, "authentication required")
-		return nil
+		return nil, lockedSession{}
 	}
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to verify administrator")
-		return nil
+		return nil, lockedSession{}
 	}
-	if _, ok := a.requireSessionTx(w, r, tx, actor.ID); !ok {
-		return nil
+	session, ok := a.requireLockedSessionTx(w, r, tx, actor.ID)
+	if !ok {
+		return nil, lockedSession{}
 	}
 	if verifiedHash != "" && hash != verifiedHash {
 		respondError(w, http.StatusConflict, "account changed concurrently, refresh and try again")
-		return nil
+		return nil, lockedSession{}
 	}
 	if role != actor.Role {
 		respondError(w, http.StatusForbidden, "administrator role changed")
-		return nil
+		return nil, lockedSession{}
 	}
 	if role == "admin" {
-		return actor
+		return actor, session
 	}
 	// Lock the target before the first snapshot read on MySQL. Otherwise a
 	// concurrent assignment could finish while UPDATE waits for the target.
@@ -363,44 +376,49 @@ func (a *App) adminSessionActorTx(w http.ResponseWriter, r *http.Request, tx *sq
 		err := tx.QueryRowContext(ctx, "SELECT 1 FROM users WHERE id=? FOR UPDATE", targetID).Scan(&found)
 		if errors.Is(err, sql.ErrNoRows) {
 			respondError(w, http.StatusNotFound, "user not found")
-			return nil
+			return nil, lockedSession{}
 		}
 		if err != nil {
 			respondError(w, http.StatusInternalServerError, "failed to load user")
-			return nil
+			return nil, lockedSession{}
 		}
 	}
 	auth, err := authorizationForUserWith(ctx, tx, actor.ID, role)
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to load permissions")
-		return nil
+		return nil, lockedSession{}
 	}
 	fresh := &User{ID: actor.ID, Role: role, Permissions: auth.Permissions, Limits: auth.Limits, PermissionGroupIDs: auth.GroupIDs}
 	if !userHasPermission(fresh, permission) {
 		respondError(w, http.StatusForbidden, "permission required")
-		return nil
+		return nil, lockedSession{}
 	}
-	return fresh
+	return fresh, session
 }
 
 // Call only after decoding the request. A slow body must not hold the
 // database connection or extend the lifetime of a previously checked grant.
 func (a *App) beginAdminSessionWrite(w http.ResponseWriter, r *http.Request, permission string) (*sql.Tx, *User) {
+	tx, actor, _ := a.beginAdminSessionWriteWithSession(w, r, permission)
+	return tx, actor
+}
+
+func (a *App) beginAdminSessionWriteWithSession(w http.ResponseWriter, r *http.Request, permission string) (*sql.Tx, *User, lockedSession) {
 	if currentUser(r) == nil {
 		respondError(w, http.StatusUnauthorized, "authentication required")
-		return nil, nil
+		return nil, nil, lockedSession{}
 	}
 	tx, err := a.db.BeginTx(r.Context(), nil)
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to start transaction")
-		return nil, nil
+		return nil, nil, lockedSession{}
 	}
-	actor := a.adminSessionActorTx(w, r, tx, permission, "", "")
+	actor, session := a.adminSessionActorTx(w, r, tx, permission, "", "")
 	if actor == nil {
 		tx.Rollback()
-		return nil, nil
+		return nil, nil, lockedSession{}
 	}
-	return tx, actor
+	return tx, actor, session
 }
 
 func (a *App) handleCreateUser(w http.ResponseWriter, r *http.Request) {
@@ -464,7 +482,7 @@ func (a *App) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer tx.Rollback()
-	actor = a.adminSessionActorTx(w, r, tx, PermissionUsersCreate, verifiedHash, "")
+	actor, _ = a.adminSessionActorTx(w, r, tx, PermissionUsersCreate, verifiedHash, "")
 	if actor == nil {
 		return
 	}
@@ -484,19 +502,10 @@ func (a *App) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 		permissionGroupIDs = nil
 	}
 	if err := a.setUserPermissionGroups(r.Context(), tx, id, permissionGroupIDs, actor); err != nil {
-		badRequest(w, err)
+		respondGroupAssignmentError(w, err)
 		return
 	}
-	if err := tx.Commit(); err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to create user")
-		return
-	}
-	user, err := a.adminUserByID(r.Context(), id)
-	if err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to load user")
-		return
-	}
-	respondJSON(w, http.StatusCreated, user)
+	a.commitAdminUserResponse(w, r, tx, id, http.StatusCreated, func() { a.auditAdmin(r, "user.create", id) })
 }
 
 func (a *App) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
@@ -531,8 +540,12 @@ func (a *App) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 		displayNameOverride = &trimmed
 	}
 	existing, err := a.userByID(r.Context(), id)
-	if err != nil {
+	if errors.Is(err, errNotFound) {
 		respondError(w, http.StatusNotFound, "user not found")
+		return
+	}
+	if err != nil {
+		respondError(w, http.StatusInternalServerError, "failed to load user")
 		return
 	}
 	role := existing.Role
@@ -620,12 +633,7 @@ func (a *App) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 			} else {
 				permissions, err := a.effectivePermissionsForUserGroups(r.Context(), nil, permissionGroupIDs)
 				if err != nil {
-					// 不存在/不可分配的权限组是输入错误，与他改路径一致回 400（BUG-008）。
-					if errors.Is(err, errPermissionGroupNotAssignable) || strings.Contains(err.Error(), "permission group not") {
-						badRequest(w, err)
-						return
-					}
-					a.respondInternalError(w, err)
+					respondGroupAssignmentError(w, err)
 					return
 				}
 				next.Permissions = permissions
@@ -644,7 +652,7 @@ func (a *App) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 	defer tx.Rollback()
 	// Check before UPDATE so a permitted change of the actor's own role
 	// is not mistaken for a concurrent demotion.
-	current = a.adminSessionActorTx(w, r, tx, PermissionUsersUpdate, verifiedHash, id)
+	current, _ = a.adminSessionActorTx(w, r, tx, PermissionUsersUpdate, verifiedHash, id)
 	if current == nil {
 		return
 	}
@@ -695,6 +703,12 @@ func (a *App) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 	// 停用是 containment 动作：不撤销现有会话的话，被停用的账号在管理员
 	// 重新启用时，所有旧 Cookie 和 90 天 API token 会一起复活。
 	if disabled && !existing.Disabled {
+		// The UPDATE now holds the same user row that collection admission
+		// locks. Another instance may have bound a target after preflight.
+		if err := a.collectionTargetInUseWith(r.Context(), tx, "user", id); err != nil {
+			respondCollectionGuardError(w, err)
+			return
+		}
 		if err := revokeUserSessionsTx(r.Context(), tx, id, ""); err != nil {
 			respondError(w, http.StatusInternalServerError, "failed to revoke sessions")
 			return
@@ -710,20 +724,18 @@ func (a *App) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 	}
 	if shouldUpdatePermissionGroups {
 		if err := a.setUserPermissionGroups(r.Context(), tx, id, permissionGroupIDs, current); err != nil {
-			badRequest(w, err)
+			respondGroupAssignmentError(w, err)
 			return
 		}
 	}
-	if err := tx.Commit(); err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to update user")
-		return
-	}
-	user, err := a.adminUserByID(r.Context(), id)
-	if err != nil {
-		respondError(w, http.StatusNotFound, "user not found")
-		return
-	}
-	respondJSON(w, http.StatusOK, user)
+	a.commitAdminUserResponse(w, r, tx, id, http.StatusOK, func() {
+		a.auditAdminUpdate(r, "user.update", id, map[string]bool{
+			"displayName":        displayNameOverride != nil,
+			"disabled":           disabled != existing.Disabled,
+			"role":               roleChanged,
+			"permissionGroupIds": shouldUpdatePermissionGroups,
+		})
+	})
 }
 
 func (a *App) guardAdminResetTx(w http.ResponseWriter, r *http.Request, tx *sql.Tx, targetID, checkedEmail string) bool {
@@ -923,6 +935,7 @@ func (a *App) handleResetUserPassword(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusInternalServerError, "failed to save password")
 		return
 	}
+	a.auditAdmin(r, "user.password.reset", id)
 	respondJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -955,7 +968,7 @@ func (a *App) beginAdminDelete(w http.ResponseWriter, r *http.Request, permissio
 		respondError(w, http.StatusInternalServerError, "failed to start transaction")
 		return nil
 	}
-	actor := a.adminSessionActorTx(w, r, tx, permission, verifiedHash, targetID)
+	actor, _ := a.adminSessionActorTx(w, r, tx, permission, verifiedHash, targetID)
 	if actor == nil {
 		tx.Rollback()
 		return nil
@@ -1059,12 +1072,17 @@ func (a *App) handleDeleteUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	removeFiles, err := a.purgeUserMailDataTx(r.Context(), tx, id)
+	if errors.Is(err, errCollectionTargetInUse) {
+		respondCollectionGuardError(w, err)
+		return
+	}
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to delete user mail data")
 		return
 	}
 	a.collectionMu.Unlock()
 	collectionLocked = false
+	a.auditAdmin(r, "user.delete", id)
 	removeFiles()
 	respondJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
@@ -1239,6 +1257,9 @@ func (a *App) deleteMailboxTx(ctx context.Context, tx *sql.Tx, mailboxID, expect
 	if expectedUserID != "" && ownerID != expectedUserID {
 		return nil, errMailboxOwnerChanged
 	}
+	if err := a.collectionTargetInUseWith(ctx, tx, "mailbox", mailboxID); err != nil {
+		return nil, err
+	}
 	attachmentRoot := filepath.Join(strings.TrimSpace(a.config().DataDir), "attachments")
 	mailboxes := []mailboxPath{{id: mailboxID, domain: domain, localPart: localPart}}
 	ids, err := mailboxMessageIDs(ctx, tx, mailboxes)
@@ -1328,6 +1349,10 @@ func (a *App) purgeUserMailDataTx(ctx context.Context, tx *sql.Tx, userID string
 		return nil, err
 	}
 	rows.Close()
+	// Recheck after locking the mailboxes and before moving any maildirs.
+	if err := a.collectionTargetInUseWith(ctx, tx, "user", userID); err != nil {
+		return nil, err
+	}
 	attachmentRoot := filepath.Join(strings.TrimSpace(a.config().DataDir), "attachments")
 	ids, err := mailboxMessageIDs(ctx, tx, mailboxes)
 	if err != nil {
@@ -1889,7 +1914,8 @@ func (a *App) updateMailbox(w http.ResponseWriter, r *http.Request, openAPI bool
 		respondError(w, http.StatusForbidden, "cannot reassign this mailbox")
 		return
 	}
-	if (status != nil && *status != "active") || userID != existingMailbox.UserID {
+	changesTarget := (status != nil && *status != "active") || userID != existingMailbox.UserID
+	if changesTarget {
 		if err := a.collectionTargetInUse(r.Context(), "mailbox", id); err != nil {
 			respondCollectionGuardError(w, err)
 			return
@@ -1960,6 +1986,14 @@ func (a *App) updateMailbox(w http.ResponseWriter, r *http.Request, openAPI bool
 			respondError(w, http.StatusConflict, "mailbox owner changed, reload and retry")
 		}
 		return
+	}
+	// The mailbox row is locked by UPDATE. Check the latest references
+	// before detaching anything from the previous owner.
+	if changesTarget {
+		if err := a.collectionTargetInUseWith(r.Context(), tx, "mailbox", id); err != nil {
+			respondCollectionGuardError(w, err)
+			return
+		}
 	}
 	var detached detachedMailboxFiles
 	if userID != existingMailbox.UserID {
@@ -2045,6 +2079,10 @@ func (a *App) deleteAuthorizedMailbox(w http.ResponseWriter, r *http.Request, id
 		}
 	}
 	removeFiles, err := a.deleteMailboxTx(r.Context(), tx, id, owner)
+	if errors.Is(err, errCollectionTargetInUse) {
+		respondCollectionGuardError(w, err)
+		return
+	}
 	if err != nil {
 		if errors.Is(err, errMailboxOwnerChanged) {
 			respondError(w, http.StatusConflict, "mailbox was re-assigned by another request; reload and retry")
@@ -2158,14 +2196,14 @@ func adminFolderSelectionMatches(folderName, selection string) bool {
 
 // adminMessageFolderIDs 把管理端消息列表的文件夹筛选解析成 folder_id 列表。
 // mailboxID 为空/全部时不限邮箱；系统角色名会展开到该邮箱的全部镜像文件夹。
-func (a *App) adminMessageFolderIDs(ctx context.Context, mailboxID, folder string) ([]string, error) {
+func adminMessageFolderIDs(ctx context.Context, tx *sql.Tx, mailboxID, folder string) ([]string, error) {
 	query := `SELECT id,name FROM folders`
 	args := []any{}
 	if mailboxID != "" && mailboxID != "all" && mailboxID != "unregistered" {
 		query += ` WHERE mailbox_id=?`
 		args = append(args, mailboxID)
 	}
-	rows, err := a.db.QueryContext(ctx, query, args...)
+	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -2184,6 +2222,44 @@ func (a *App) adminMessageFolderIDs(ctx context.Context, mailboxID, folder strin
 		return nil, err
 	}
 	return ids, nil
+}
+
+// apiMessageSearchLike also checks SQLite's pattern limit after escaping with '!'.
+// validateMessageSearchQuery checks the webmail pattern, which escapes backslashes.
+func apiMessageSearchLike(q string) (string, error) {
+	if err := validateMessageSearchQuery(q); err != nil {
+		return "", err
+	}
+	return apiMessageSearchLikePattern(q)
+}
+
+func apiMessageSearchLikePattern(literal string) (string, error) {
+	const maxPatternBytes = 50000 // SQLite LIKE pattern limit, including wildcards.
+	pattern := "%" + adminLikeEscape.Replace(literal) + "%"
+	if len(pattern) > maxPatternBytes {
+		return "", errSearchPatternTooLong
+	}
+	return pattern, nil
+}
+
+// The recipient lists are JSON. Apply JSON escaping only to those columns,
+// so an encoded address in an attachment name or message body cannot match.
+func apiMessageSearchLikeFilter(q, like string) (string, []any, error) {
+	address, err := apiMessageSearchLikePattern(recipientSearchLiteral(q))
+	if err != nil {
+		return "", nil, err
+	}
+	const filter = `LOWER(m.subject) LIKE LOWER(?) ESCAPE '!'
+		OR LOWER(m.from_addr) LIKE LOWER(?) ESCAPE '!'
+		OR LOWER(m.from_name) LIKE LOWER(?) ESCAPE '!'
+		OR (m.to_addrs NOT IN ('[]','null') AND LOWER(m.to_addrs) LIKE LOWER(?) ESCAPE '!')
+		OR (m.cc_addrs NOT IN ('[]','null') AND LOWER(m.cc_addrs) LIKE LOWER(?) ESCAPE '!')
+		OR (m.bcc_addrs NOT IN ('[]','null') AND LOWER(m.bcc_addrs) LIKE LOWER(?) ESCAPE '!')
+		OR LOWER(m.recipient_addr) LIKE LOWER(?) ESCAPE '!'
+		OR LOWER(m.snippet) LIKE LOWER(?) ESCAPE '!'
+		OR LOWER(m.body_text) LIKE LOWER(?) ESCAPE '!'
+		OR EXISTS (SELECT 1 FROM attachments sa WHERE sa.message_id=m.id AND LOWER(sa.filename) LIKE LOWER(?) ESCAPE '!')`
+	return filter, []any{like, like, like, address, address, address, like, like, like, like}, nil
 }
 
 func (a *App) handleAdminMessages(w http.ResponseWriter, r *http.Request) {
@@ -2205,6 +2281,8 @@ func (a *App) handleAdminMessages(w http.ResponseWriter, r *http.Request) {
 		where = append(where, "m.mailbox_id=?")
 		args = append(args, mailboxID)
 	}
+	var db dbRowsQueryer = a.db
+	var tx *sql.Tx
 	if folder != "" && folder != "all" {
 		if strings.EqualFold(folder, "Unregistered") {
 			where = append(where, "m.mailbox_id IS NULL")
@@ -2212,7 +2290,16 @@ func (a *App) handleAdminMessages(w http.ResponseWriter, r *http.Request) {
 			// 外部 IMAP 的镜像文件夹叫「外部 · Gmail · 收件箱」，按名字直接比较
 			// 选「收件箱」永远 0 行。这里先把目标文件夹解析成 id 列表（系统
 			// 文件夹 + 对应角色的镜像文件夹），再按 folder_id 过滤。
-			folderIDs, err := a.adminMessageFolderIDs(r.Context(), mailboxID, folder)
+			// A rename between ID resolution and message selection must not
+			// return a page whose folder names contradict the active filter.
+			tx, err = a.beginAdminReadSnapshot(r.Context())
+			if err != nil {
+				respondError(w, http.StatusInternalServerError, "failed to resolve folder filter")
+				return
+			}
+			defer tx.Rollback()
+			db = tx
+			folderIDs, err := adminMessageFolderIDs(r.Context(), tx, mailboxID, folder)
 			if err != nil {
 				respondError(w, http.StatusInternalServerError, "failed to resolve folder filter")
 				return
@@ -2229,18 +2316,23 @@ func (a *App) handleAdminMessages(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if q != "" {
-		if err := validateMessageSearchQuery(q); err != nil {
+		like, err := apiMessageSearchLike(q)
+		if err != nil {
 			badRequest(w, err)
 			return
 		}
 		if a.canUseMessageFTS(q) {
-			where = append(where, "(m.id IN (SELECT id FROM messages WHERE rowid IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?) UNION SELECT sa.message_id FROM attachments sa WHERE LOWER(sa.filename) LIKE LOWER(?) ESCAPE '\\') OR LOWER(mb.address) LIKE LOWER(?) ESCAPE '\\' OR LOWER(u.email) LIKE LOWER(?) ESCAPE '\\')")
-			like := "%" + escapeLike(q) + "%"
+			where = append(where, "(m.id IN (SELECT id FROM messages WHERE rowid IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?) UNION SELECT sa.message_id FROM attachments sa WHERE LOWER(sa.filename) LIKE LOWER(?) ESCAPE '!') OR LOWER(mb.address) LIKE LOWER(?) ESCAPE '!' OR LOWER(u.email) LIKE LOWER(?) ESCAPE '!')")
 			args = append(args, messageFTSLiteralQuery(q, adminSearchColumns), like, like, like)
 		} else {
-			where = append(where, "(LOWER(m.subject) LIKE LOWER(?) ESCAPE '\\' OR LOWER(m.from_addr) LIKE LOWER(?) ESCAPE '\\' OR LOWER(m.from_name) LIKE LOWER(?) ESCAPE '\\' OR LOWER(m.to_addrs) LIKE LOWER(?) ESCAPE '\\' OR LOWER(m.cc_addrs) LIKE LOWER(?) ESCAPE '\\' OR LOWER(m.bcc_addrs) LIKE LOWER(?) ESCAPE '\\' OR LOWER(m.recipient_addr) LIKE LOWER(?) ESCAPE '\\' OR LOWER(m.snippet) LIKE LOWER(?) ESCAPE '\\' OR LOWER(m.body_text) LIKE LOWER(?) ESCAPE '\\' OR EXISTS (SELECT 1 FROM attachments sa WHERE sa.message_id=m.id AND LOWER(sa.filename) LIKE LOWER(?) ESCAPE '\\') OR LOWER(mb.address) LIKE LOWER(?) ESCAPE '\\' OR LOWER(u.email) LIKE LOWER(?) ESCAPE '\\')")
-			like := "%" + escapeLike(q) + "%"
-			args = append(args, like, like, like, like, like, like, like, like, like, like, like, like)
+			filter, filterArgs, err := apiMessageSearchLikeFilter(q, like)
+			if err != nil {
+				badRequest(w, err)
+				return
+			}
+			where = append(where, "("+filter+" OR LOWER(mb.address) LIKE LOWER(?) ESCAPE '!' OR LOWER(u.email) LIKE LOWER(?) ESCAPE '!')")
+			args = append(args, filterArgs...)
+			args = append(args, like, like)
 		}
 	}
 	if cursorReceivedAt != "" {
@@ -2260,7 +2352,7 @@ func (a *App) handleAdminMessages(w http.ResponseWriter, r *http.Request) {
 		query += ` OFFSET ?`
 		args = append(args, offset)
 	}
-	rows, err := a.db.QueryContext(r.Context(), query, args...)
+	rows, err := db.QueryContext(r.Context(), query, args...)
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to load messages")
 		return
@@ -2275,7 +2367,7 @@ func (a *App) handleAdminMessages(w http.ResponseWriter, r *http.Request) {
 		}
 		items = append(items, msg)
 	}
-	if err := rows.Err(); err != nil {
+	if err := rows.Err(); err != nil || (tx != nil && tx.Commit() != nil) {
 		respondError(w, http.StatusInternalServerError, "failed to load messages")
 		return
 	}
@@ -2291,8 +2383,12 @@ func (a *App) handleAdminMessages(w http.ResponseWriter, r *http.Request) {
 func (a *App) handleAdminMessage(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
 	msg, err := a.messageByID(r.Context(), id, true)
-	if err != nil {
+	if errors.Is(err, sql.ErrNoRows) {
 		respondError(w, http.StatusNotFound, "message not found")
+		return
+	}
+	if err != nil {
+		respondError(w, http.StatusInternalServerError, "failed to load message")
 		return
 	}
 	if err := a.db.QueryRowContext(r.Context(), `SELECT COALESCE(mb.address,''),COALESCE(u.email,''),COALESCE(m.recipient_addr,'')
@@ -2308,6 +2404,13 @@ func (a *App) handleAdminMessage(w http.ResponseWriter, r *http.Request) {
 
 const adminSendAuditPageSize = 50
 
+// Resolve queue IDs once via the message_id index. Check the sent copy by
+// primary key even if the queue row was pruned or has a different Message-ID.
+// This keeps the display joins out of the filter for unrelated events.
+const adminAuditMessageFilter = `(sae.sent_message_id=?
+    OR sae.queue_id IN (SELECT id FROM send_queue WHERE message_id=?)
+    OR EXISTS (SELECT 1 FROM messages copy_msg WHERE copy_msg.id=sae.sent_message_id AND copy_msg.message_id=?))`
+
 func (a *App) handleAdminSendAudit(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	q, err := url.ParseQuery(r.URL.RawQuery)
@@ -2315,18 +2418,20 @@ func (a *App) handleAdminSendAudit(w http.ResponseWriter, r *http.Request) {
 		badRequest(w, errors.New("invalid audit query"))
 		return
 	}
-	for _, name := range []string{"mailboxId", "messageId", "queueId", "event", "source", "status", "hasError", "from", "to", "cursor", "limit"} {
-		if len(q[name]) > 1 || strings.ContainsRune(q.Get(name), 0) {
-			badRequest(w, errors.New("invalid or duplicate audit parameter"))
+	for _, key := range []string{"mailboxId", "messageId", "queueId", "event", "source", "status", "sender", "recipient", "senderDomain", "recipientDomain", "hasError", "errorContains", "from", "to", "cursor", "limit", "includeSummary"} {
+		if len(q[key]) > 1 || strings.ContainsRune(q.Get(key), 0) {
+			badRequest(w, fmt.Errorf("invalid or duplicate %s", key))
 			return
 		}
 	}
+	includeSummary := q.Get("includeSummary") == "true"
+	if q.Has("includeSummary") && !includeSummary && q.Get("includeSummary") != "false" {
+		badRequest(w, errors.New("includeSummary must be true or false"))
+		return
+	}
 	mailboxID := strings.TrimSpace(q.Get("mailboxId"))
 	messageID := strings.TrimSpace(q.Get("messageId"))
-	queueID := strings.TrimSpace(q.Get("queueId"))
 	event := strings.TrimSpace(q.Get("event"))
-	source := strings.TrimSpace(q.Get("source"))
-	status := strings.TrimSpace(q.Get("status"))
 	from, err := adminAuditTimeParam(q.Get("from"), false)
 	if err != nil {
 		badRequest(w, err)
@@ -2357,6 +2462,99 @@ func (a *App) handleAdminSendAudit(w http.ResponseWriter, r *http.Request) {
 
 	where := []string{"1=1"}
 	args := []any{}
+	queueID := strings.TrimSpace(q.Get("queueId"))
+	if queueID != "" {
+		if len(queueID) > 64 || validateDisplayText(queueID, 64, false) != nil {
+			badRequest(w, errors.New("invalid queueId"))
+			return
+		}
+		where = append(where, "sae.queue_id=?")
+		args = append(args, queueID)
+	}
+	switch source := strings.TrimSpace(q.Get("source")); source {
+	case "", "all":
+	case sendSourceRuleForward:
+		// Both legacy sources and per-rule deduplication keys belong to this source.
+		where = append(where, "(sae.source=? OR SUBSTR(sae.source,1,?)=?)")
+		args = append(args, source, len(source)+1, source+":")
+	case sendSourceOpenAPI, sendSourceWebmail, sendSourceSubmission, sendSourceForwardVerification, "unknown":
+		where = append(where, "sae.source=?")
+		args = append(args, source)
+	default:
+		badRequest(w, errors.New("invalid source"))
+		return
+	}
+	switch status := strings.TrimSpace(q.Get("status")); status {
+	case "", "all":
+	case sendQueueStatusQueued, sendQueueStatusSending, sendQueueStatusDelivered, sendQueueStatusFailed, sendQueueStatusCanceled:
+		where = append(where, "sae.status=?")
+		args = append(args, status)
+	default:
+		badRequest(w, errors.New("invalid status"))
+		return
+	}
+	switch q.Get("hasError") {
+	case "":
+	case "true":
+		where = append(where, "sae.error<>''")
+	case "false":
+		where = append(where, "sae.error=''")
+	default:
+		badRequest(w, errors.New("invalid hasError"))
+		return
+	}
+	if raw := q.Get("errorContains"); raw != "" {
+		term := strings.TrimSpace(raw)
+		if term == "" || validateDisplayText(raw, 200, false) != nil {
+			badRequest(w, errors.New("invalid errorContains"))
+			return
+		}
+		where = append(where, "LOWER(sae.error) LIKE LOWER(?) ESCAPE '!'")
+		args = append(args, "%"+adminLikeEscape.Replace(term)+"%")
+	}
+	// Match the domains recorded on the event, even if the mailbox or queue
+	// no longer exists. The @ and closing delimiter exclude lookalike names
+	// and subdomains. Valid DNS names contain no LIKE wildcards.
+	for _, key := range []string{"senderDomain", "recipientDomain"} {
+		raw := q.Get(key)
+		if raw == "" {
+			continue
+		}
+		domain := normalizeDomain(raw)
+		if !validDomainName(domain) || validateDisplayText(raw, 0, false) != nil {
+			badRequest(w, fmt.Errorf("invalid %s", key))
+			return
+		}
+		pattern := "%@" + domain
+		if key == "senderDomain" {
+			where = append(where, "(LOWER(sae.mail_from) LIKE ? OR LOWER(sae.header_from) LIKE ?)")
+			args = append(args, pattern, pattern)
+		} else {
+			where = append(where, "LOWER(sae.recipients_json) LIKE ?")
+			args = append(args, pattern+"\"%")
+		}
+	}
+	if raw := q.Get("sender"); raw != "" {
+		sender, err := contactEmail(raw)
+		if err != nil {
+			badRequest(w, errors.New("invalid sender"))
+			return
+		}
+		where = append(where, "(LOWER(sae.mail_from)=? OR LOWER(sae.header_from)=?)")
+		args = append(args, sender, sender)
+	}
+	if raw := q.Get("recipient"); raw != "" {
+		recipient, err := contactEmail(raw)
+		if err != nil {
+			badRequest(w, errors.New("invalid recipient"))
+			return
+		}
+		// recordSendAudit stores canonical JSON. Include both string delimiters
+		// so a suffix of a different address cannot match. Escape LIKE wildcards.
+		token := adminLikeEscape.Replace(jsonEncode(recipient))
+		where = append(where, "LOWER(sae.recipients_json) LIKE ? ESCAPE '!'")
+		args = append(args, "%"+token+"%")
+	}
 	if mailboxID != "" && mailboxID != "all" {
 		where = append(where, "sae.mailbox_id=?")
 		args = append(args, mailboxID)
@@ -2371,6 +2569,8 @@ func (a *App) handleAdminSendAudit(w http.ResponseWriter, r *http.Request) {
 		where = append(where, "sae.queue_id=?")
 		args = append(args, queueID)
 	}
+	source := strings.TrimSpace(q.Get("source"))
+	status := strings.TrimSpace(q.Get("status"))
 	switch source {
 	case "", "all":
 	case sendSourceRuleForward:
@@ -2403,7 +2603,7 @@ func (a *App) handleAdminSendAudit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if messageID != "" {
-		where = append(where, "(sq.message_id=? OR m.message_id=? OR sae.sent_message_id=?)")
+		where = append(where, adminAuditMessageFilter)
 		args = append(args, messageID, messageID, messageID)
 	}
 	if event != "" && event != "all" {
@@ -2416,7 +2616,11 @@ func (a *App) handleAdminSendAudit(w http.ResponseWriter, r *http.Request) {
 	}
 	// UTC RFC3339Nano 可省略小数部分或尾零。筛选、分页和排序使用同一个
 	// 定宽时间值，原列上的整秒范围保留索引扫描能力。
-	const stamp = "CONCAT(SUBSTR(sae.created_at,1,19),'.',SUBSTR(CONCAT(REPLACE(SUBSTR(sae.created_at,21),'Z',''),'000000000'),1,9),'Z')"
+	// New events already use queueTimestamp. Only normalize legacy rows.
+	const stamp = `CASE LENGTH(sae.created_at)
+  WHEN 30 THEN sae.created_at
+  WHEN 20 THEN CONCAT(SUBSTR(sae.created_at,1,19),'.000000000Z')
+  ELSE CONCAT(SUBSTR(sae.created_at,1,19),'.',SUBSTR(CONCAT(REPLACE(SUBSTR(sae.created_at,21),'Z',''),'000000000'),1,9),'Z') END`
 	if from != "" {
 		bound := parseTime(from).UTC().Format(messageTimestampLayout)
 		where = append(where, "sae.created_at>=?", stamp+">=?")
@@ -2427,6 +2631,28 @@ func (a *App) handleAdminSendAudit(w http.ResponseWriter, r *http.Request) {
 		where = append(where, "sae.created_at<=?", stamp+"<=?")
 		args = append(args, bound[:19]+"Z", bound)
 	}
+	if offset > math.MaxInt-limit {
+		badRequest(w, errors.New("invalid cursor"))
+		return
+	}
+	// Summarize the entire filter before adding pagination predicates. Both
+	// reads must see the same events even during an active delivery burst.
+	var db dbRowsQueryer = a.db
+	var summary adminSendAuditSummary
+	var tx *sql.Tx
+	if includeSummary {
+		tx, err = a.beginAdminReadSnapshot(r.Context())
+		if err != nil {
+			respondError(w, http.StatusInternalServerError, "failed to load send audit")
+			return
+		}
+		defer tx.Rollback()
+		db = tx
+		if err := summary.load(r.Context(), tx, where, args); err != nil {
+			respondError(w, http.StatusInternalServerError, "failed to summarize send audit")
+			return
+		}
+	}
 	if cursorCreatedAt != "" {
 		bound := parseTime(cursorCreatedAt).UTC().Format(messageTimestampLayout)
 		where = append(where, "sae.created_at<=?", "("+stamp+",sae.id) < (?,?)")
@@ -2434,31 +2660,31 @@ func (a *App) handleAdminSendAudit(w http.ResponseWriter, r *http.Request) {
 	}
 	// 跨秒顺序与原索引一致。先用索引找出本页多取一条时的最后一秒，
 	// 再对包含该整秒的候选行精排，避免每页都排序全部审计记录。
-	if offset > math.MaxInt-limit {
-		badRequest(w, errors.New("invalid cursor"))
-		return
+	// Exact queue and message lookups typically yield only a few events.
+	// Avoid a second scan for a boundary, especially for joined message IDs.
+	if messageID == "" && queueID == "" {
+		boundary := "SELECT SUBSTR(sae.created_at,1,19) FROM send_audit_events sae WHERE " + strings.Join(where, " AND ") + " ORDER BY sae.created_at DESC,sae.id DESC LIMIT 1 OFFSET ?"
+		where = append(where, "sae.created_at>=COALESCE(("+boundary+"),'')")
+		args = append(args, args...)
+		args = append(args, offset+limit)
 	}
-	boundaryFrom := " FROM send_audit_events sae"
-	if messageID != "" {
-		boundaryFrom += " LEFT JOIN send_queue sq ON sq.id=sae.queue_id LEFT JOIN messages m ON m.id=sae.sent_message_id"
-	}
-	boundary := "SELECT SUBSTR(sae.created_at,1,19)" + boundaryFrom + " WHERE " + strings.Join(where, " AND ") + " ORDER BY sae.created_at DESC,sae.id DESC LIMIT 1 OFFSET ?"
-	where = append(where, "sae.created_at>=COALESCE(("+boundary+"),'')")
-	args = append(args, args...)
-	args = append(args, offset+limit, limit+1)
+	args = append(args, limit+1)
 
-	query := `SELECT sae.id,sae.queue_id,sae.mailbox_id,COALESCE(mb.address,''),sae.sent_message_id,COALESCE(sq.message_id,m.message_id,''),sae.source,sae.event,sae.status,sae.mail_from,sae.header_from,sae.recipients_json,sae.error,sae.created_at
-		FROM send_audit_events sae
-		LEFT JOIN mailboxes mb ON mb.id=sae.mailbox_id
-		LEFT JOIN send_queue sq ON sq.id=sae.queue_id
-		LEFT JOIN messages m ON m.id=sae.sent_message_id
-		WHERE ` + strings.Join(where, " AND ") + `
-		ORDER BY ` + stamp + ` DESC,sae.id DESC LIMIT ?`
+	// Sort only keys, then fetch the page and its display joins. The time
+	// index covers unfiltered candidates even for a large same-second burst.
+	page := `SELECT sae.id,` + stamp + ` AS sort_time FROM send_audit_events sae
+  WHERE ` + strings.Join(where, " AND ") + ` ORDER BY sort_time DESC,sae.id DESC LIMIT ?`
 	if offset > 0 {
-		query += ` OFFSET ?`
+		page += " OFFSET ?"
 		args = append(args, offset)
 	}
-	rows, err := a.db.QueryContext(r.Context(), query, args...)
+	query := `SELECT sae.id,sae.queue_id,sae.mailbox_id,COALESCE(mb.address,''),sae.sent_message_id,COALESCE(sq.message_id,m.message_id,''),sae.source,sae.event,sae.status,sae.mail_from,sae.header_from,sae.recipients_json,sae.error,sae.created_at
+  FROM (` + page + `) p JOIN send_audit_events sae ON sae.id=p.id
+  LEFT JOIN mailboxes mb ON mb.id=sae.mailbox_id
+  LEFT JOIN send_queue sq ON sq.id=sae.queue_id
+  LEFT JOIN messages m ON m.id=sae.sent_message_id
+  ORDER BY p.sort_time DESC,p.id DESC`
+	rows, err := db.QueryContext(r.Context(), query, args...)
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to load send audit")
 		return
@@ -2486,7 +2712,15 @@ func (a *App) handleAdminSendAudit(w http.ResponseWriter, r *http.Request) {
 		last := items[len(items)-1]
 		next = encodeSendQueueCursor(last.CreatedAt, last.ID)
 	}
-	respondJSON(w, http.StatusOK, map[string]any{"items": items, "nextCursor": next})
+	out := map[string]any{"items": items, "nextCursor": next}
+	if tx != nil {
+		if err := tx.Commit(); err != nil {
+			respondError(w, http.StatusInternalServerError, "failed to load send audit")
+			return
+		}
+		out["summary"] = summary
+	}
+	respondJSON(w, http.StatusOK, out)
 }
 
 func adminAuditTimeParam(value string, endOfDay bool) (string, error) {
@@ -2788,25 +3022,26 @@ func domainByIDWith(ctx context.Context, db dbQueryer, id string) (*Domain, erro
 	return &d, nil
 }
 
-func (a *App) adminUserByID(ctx context.Context, id string) (*AdminUser, error) {
-	row := a.db.QueryRowContext(ctx, `SELECT u.id,u.email,u.display_name,u.role,u.disabled,u.two_factor_enabled,u.created_at,COUNT(mb.id),COALESCE(`+a.mailboxAddressAggregate()+`, '')
-		FROM users u LEFT JOIN mailboxes mb ON mb.user_id=u.id
-		WHERE u.id=?
-		GROUP BY u.id,u.email,u.display_name,u.role,u.disabled,u.two_factor_enabled,u.created_at`, id)
-	var item AdminUser
-	var disabled, twoFactorEnabled int
-	var created, mailboxCSV string
-	if err := row.Scan(&item.ID, &item.Email, &item.DisplayName, &item.Role, &disabled, &twoFactorEnabled, &created, &item.MailboxCount, &mailboxCSV); err != nil {
-		return nil, err
+// Build the response while the user row is still locked. An incomplete
+// readback must also roll back membership changes and any session revocation.
+func (a *App) commitAdminUserResponse(w http.ResponseWriter, r *http.Request, tx *sql.Tx, id string, status int, audit func()) {
+	ctx := r.Context()
+	row := tx.QueryRowContext(ctx, "SELECT "+authUserColumns+",COALESCE((SELECT "+a.mailboxAddressAggregate()+" FROM mailboxes mb WHERE mb.user_id=u.id),'') FROM users u WHERE u.id=?", id)
+	var addresses string
+	user, err := scanAuthUser(row, &addresses)
+	if err == nil {
+		err = a.attachUserGrants(ctx, tx, user)
 	}
-	item.Disabled = intBool(disabled)
-	item.TwoFactorEnabled = intBool(twoFactorEnabled)
-	item.CreatedAt = parseTime(created)
-	item.Mailboxes = splitCSV(mailboxCSV)
-	if err := a.attachUserAuthorization(ctx, &item.User); err != nil {
-		return nil, err
+	if err != nil {
+		respondError(w, http.StatusInternalServerError, "failed to load user")
+		return
 	}
-	return &item, nil
+	if err := tx.Commit(); err != nil {
+		respondError(w, http.StatusInternalServerError, "failed to save user")
+		return
+	}
+	audit()
+	respondJSON(w, status, AdminUser{User: *user, Mailboxes: splitCSV(addresses)})
 }
 
 // dbRowsQueryer 是 *sql.DB 与 *sql.Tx 的公共查询接口。

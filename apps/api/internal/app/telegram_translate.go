@@ -71,13 +71,7 @@ func (a *App) translateTelegramPayload(ctx context.Context, payload telegramNoti
 	if body == "" {
 		return payload
 	}
-	bodyRunes := []rune(body)
-	translationTail := ""
-	if len(bodyRunes) > telegramTranslateMaxRunes {
-		body = string(bodyRunes[:telegramTranslateMaxRunes])
-		// 超出翻译上限的部分保留原文，后面照样分段发出去，不能因为翻译丢正文。
-		translationTail = string(bodyRunes[telegramTranslateMaxRunes:])
-	}
+	body, translationTail := splitTelegramRunes(body, telegramTranslateMaxRunes)
 	// 判定必须和实际上送、渲染的前缀一致：完整正文里的长引用会掩盖
 	// 用户真正看到的开头部分，导致该翻的不翻或白送引擎。
 	needBody := telegramNeedsTranslation(body, 40)

@@ -18,6 +18,7 @@ import (
 )
 
 const defaultAPITokenTTL = 90 * 24 * time.Hour
+const apiTokenExpiryWarning = 7 * 24 * time.Hour
 
 var validAPITokenScopes = map[string]bool{
 	"*":                    true,
@@ -65,16 +66,24 @@ func (a *App) revokeAPITokensTx(ctx context.Context, tx *sql.Tx, now, userID str
 		return 0, err
 	}
 	n, err := result.RowsAffected()
-	if err == nil && ids != nil && n != int64(len(ids)) {
-		// Already revoked tokens are valid retries. A missing or foreign ID
-		// aborts the entire transaction, including any TOTP consumption.
-		var found int
-		err = tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM api_tokens WHERE "+scope, args[1:]...).Scan(&found)
-		if err == nil && found != len(ids) {
-			return 0, sql.ErrNoRows
-		}
+	if err != nil {
+		return 0, err
 	}
-	return n, err
+	// RowsAffected excludes valid retries. Check the final state as well as
+	// ownership so a suppressed write cannot look like a successful retry,
+	// including during account-wide password resets.
+	var found, revoked int64
+	check := "SELECT COUNT(*),COUNT(CASE WHEN disabled=1 AND token_hash LIKE 'revoked:%' THEN 1 END) FROM api_tokens WHERE " + scope
+	if err := tx.QueryRowContext(ctx, check, args[1:]...).Scan(&found, &revoked); err != nil {
+		return 0, err
+	}
+	if ids != nil && found != int64(len(ids)) {
+		return 0, sql.ErrNoRows
+	}
+	if found != revoked {
+		return 0, errors.New("incomplete api token revocation")
+	}
+	return n, nil
 }
 
 // Recheck selected inventory cutoffs under the revocation locks. A token ID
@@ -100,7 +109,7 @@ func (a *App) checkAPITokenCutoffsTx(ctx context.Context, tx *sql.Tx, userID str
 	defer rows.Close()
 	found, matches := 0, true
 	for rows.Next() {
-		item, err := scanAPITokenFields(rows)
+		item, err := scanAPIToken(rows)
 		if err != nil {
 			return false, err
 		}
@@ -200,6 +209,7 @@ func (a *App) handleRevokeAPITokens(w http.ResponseWriter, r *http.Request) {
 		return true
 	}
 	if a.writeWithSessionReauth(w, r, user, req.CurrentPassword, req.TwoFactorCode, nil, write) {
+		a.auditTokenRevocation(r, ids, revoked)
 		respondJSON(w, http.StatusOK, map[string]any{"ok": true, "revoked": revoked})
 	}
 }
@@ -207,11 +217,10 @@ func (a *App) handleRevokeAPITokens(w http.ResponseWriter, r *http.Request) {
 const apiTokenViewColumns = "id,name,last_used_at,expires_at,disabled,scopes_json,created_at,updated_at,CASE WHEN token_hash LIKE 'revoked:%' THEN 1 ELSE 0 END"
 
 type apiTokenListFilter struct {
-	status, scope, usage, query                  string
-	sortBy, sortOrder                            string
-	expiresBefore, createdBefore, lastUsedBefore time.Time
-	inactiveBefore                               time.Time
-	limit, offset                                int
+	status, scope, usage, query          string
+	sortBy, sortOrder                    string
+	expires, created, lastUsed, activity accountTimeRange
+	limit, offset                        int
 }
 
 func parseAPITokenListFilter(r *http.Request) (apiTokenListFilter, error) {
@@ -242,9 +251,9 @@ func parseAPITokenListFilter(r *http.Request) (apiTokenListFilter, error) {
 		return f, errors.New("sortOrder must be asc or desc")
 	}
 	switch f.status {
-	case "", "active", "disabled", "expired", "revoked":
+	case "", "active", "soon", "disabled", "expired", "revoked":
 	default:
-		return f, errors.New("status must be active, disabled, expired or revoked")
+		return f, errors.New("status must be active, soon, disabled, expired or revoked")
 	}
 	if f.scope != "" && !validAPITokenScopes[f.scope] {
 		return f, errors.New("invalid api token scope")
@@ -255,24 +264,28 @@ func parseAPITokenListFilter(r *http.Request) (apiTokenListFilter, error) {
 	if len([]rune(f.query)) > 80 {
 		return f, errors.New("query cannot exceed 80 characters")
 	}
-	for _, cutoff := range []struct {
-		key string
-		dst *time.Time
+	// Older clients send an empty expiry cutoff when the filter is cleared.
+	if len(q["expiresBefore"]) == 1 && strings.TrimSpace(q.Get("expiresBefore")) == "" {
+		q.Del("expiresBefore")
+	}
+	for _, bounds := range []struct {
+		from, before string
+		dst          *accountTimeRange
 	}{
-		{"expiresBefore", &f.expiresBefore},
-		{"createdBefore", &f.createdBefore},
-		{"lastUsedBefore", &f.lastUsedBefore},
-		{"inactiveBefore", &f.inactiveBefore},
+		{"createdFrom", "createdBefore", &f.created},
+		{"expiresFrom", "expiresBefore", &f.expires},
+		{"lastUsedFrom", "lastUsedBefore", &f.lastUsed},
+		{"lastActivityFrom", "inactiveBefore", &f.activity},
 	} {
-		raw := strings.TrimSpace(q.Get(cutoff.key))
-		if !q.Has(cutoff.key) || (cutoff.key == "expiresBefore" && raw == "") {
-			continue
+		for _, key := range []string{bounds.from, bounds.before} {
+			if len(q[key]) == 1 {
+				q.Set(key, strings.TrimSpace(q.Get(key)))
+			}
 		}
-		stamp, err := time.Parse(time.RFC3339Nano, raw)
-		if err != nil || stamp.IsZero() || len(q[cutoff.key]) != 1 {
-			return f, fmt.Errorf("%s must be a single RFC3339 timestamp", cutoff.key)
+		*bounds.dst, err = parseAccountTimeRange(q, bounds.from, bounds.before)
+		if err != nil {
+			return f, err
 		}
-		*cutoff.dst = stamp
 	}
 	if raw := q.Get("limit"); raw != "" {
 		f.limit, err = strconv.Atoi(raw)
@@ -326,21 +339,22 @@ func (item apiTokenSnapshot) expiresBefore(before time.Time) bool {
 	return item.ExpiresAt != nil && item.ExpiresAt.Before(before)
 }
 
-func (f apiTokenListFilter) matchesExceptStatus(item apiTokenSnapshot) bool {
-	if !f.createdBefore.IsZero() && (item.CreatedAt.IsZero() || !item.CreatedAt.Before(f.createdBefore)) {
-		return false
+func (bounds accountTimeRange) containsOptional(stamp *time.Time) bool {
+	if stamp == nil {
+		return bounds == (accountTimeRange{})
 	}
+	return bounds.contains(*stamp)
+}
+
+func (f apiTokenListFilter) matchesExceptStatus(item apiTokenSnapshot) bool {
 	// Never-used tokens have no last-use date. Use usage=unused with createdBefore for those.
-	if !f.lastUsedBefore.IsZero() && (item.LastUsedAt == nil || !item.LastUsedAt.Before(f.lastUsedBefore)) {
+	if !f.created.contains(item.CreatedAt) || !f.lastUsed.containsOptional(item.LastUsedAt) || !f.expires.containsOptional(item.ExpiresAt) {
 		return false
 	}
 	if f.usage != "" && f.usage != item.usage() {
 		return false
 	}
 	if f.scope != "" && !slices.Contains(item.Scopes, "*") && !slices.Contains(item.Scopes, f.scope) {
-		return false
-	}
-	if !f.expiresBefore.IsZero() && !item.expiresBefore(f.expiresBefore) {
 		return false
 	}
 	return f.query == "" || strings.Contains(strings.ToLower(item.Name), f.query)
@@ -355,8 +369,16 @@ func (a *App) handleListAPITokens(w http.ResponseWriter, r *http.Request) {
 	}
 	user := currentUser(r)
 	now := a.now()
-	rows, err := a.db.QueryContext(r.Context(), `SELECT `+apiTokenViewColumns+`
-		FROM api_tokens WHERE user_id=?`, user.ID)
+	query := "SELECT " + apiTokenViewColumns + " FROM api_tokens WHERE user_id=?"
+	// Only NULL and empty timestamps mean never used. Leave parsing of
+	// nonempty legacy values (including invalid dates) to the Go filter.
+	switch {
+	case filter.usage == "unused":
+		query += " AND (last_used_at IS NULL OR last_used_at='')"
+	case filter.usage == "used" || filter.lastUsed != (accountTimeRange{}):
+		query += " AND last_used_at<>''"
+	}
+	rows, err := a.db.QueryContext(r.Context(), query, user.ID)
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to list api tokens")
 		return
@@ -364,9 +386,11 @@ func (a *App) handleListAPITokens(w http.ResponseWriter, r *http.Request) {
 	defer rows.Close()
 	type tokenView struct {
 		APIToken
-		Status              string    `json:"status"`
-		Usage               string    `json:"usage"`
-		LastActivityAt      time.Time `json:"lastActivityAt,omitzero"`
+		Usage               string     `json:"usage"`
+		Status              string     `json:"status"`
+		LastActivityAt      *time.Time `json:"lastActivityAt,omitempty"`
+		ExpiringSoon        bool       `json:"expiringSoon"`
+		LastUsedUnknown     bool       `json:"lastUsedUnknown,omitempty"`
 		rawScopes, sortName string
 	}
 	// Compare parsed times to preserve ordering across offsets and precision.
@@ -377,18 +401,12 @@ func (a *App) handleListAPITokens(w http.ResponseWriter, r *http.Request) {
 		switch filter.sortBy {
 		case "name":
 			c = strings.Compare(a.sortName, b.sortName)
-		case "lastActivityAt":
-			if a.LastActivityAt.IsZero() != b.LastActivityAt.IsZero() {
-				if a.LastActivityAt.IsZero() {
-					return 1
-				}
-				return -1
-			}
-			c = a.LastActivityAt.Compare(b.LastActivityAt)
-		case "lastUsedAt", "expiresAt":
+		case "lastUsedAt", "lastActivityAt", "expiresAt":
 			left, right := a.LastUsedAt, b.LastUsedAt
 			if filter.sortBy == "expiresAt" {
 				left, right = a.ExpiresAt, b.ExpiresAt
+			} else if filter.sortBy == "lastActivityAt" {
+				left, right = a.LastActivityAt, b.LastActivityAt
 			}
 			switch {
 			case left == nil && right != nil:
@@ -421,8 +439,17 @@ func (a *App) handleListAPITokens(w http.ResponseWriter, r *http.Request) {
 	total := 0
 	// Counts for switching status tabs use all other filters, before pagination.
 	statusCounts := map[string]int{"active": 0, "disabled": 0, "expired": 0, "revoked": 0}
+	// Soon is a subset of active, so keep the four status counts disjoint.
+	expiringSoonCount := 0
+	warningUntil := now.Add(apiTokenExpiryWarning)
+	var nextChangeAt time.Time
+	// Neighboring tokens often share the same scope list. Keep only the
+	// last decoded value, local to this request and read-only throughout.
+	var lastScopes string
+	var scopes []string
+	var fields apiTokenFields
 	for rows.Next() {
-		snapshot, err := scanAPITokenFields(rows)
+		snapshot, err := fields.scan(rows)
 		if err != nil {
 			respondError(w, http.StatusInternalServerError, "failed to scan api tokens")
 			return
@@ -440,25 +467,59 @@ func (a *App) handleListAPITokens(w http.ResponseWriter, r *http.Request) {
 		}
 		// Decode scopes only for the returned page unless needed for filtering.
 		if filter.scope != "" {
-			snapshot.Scopes = jsonDecodeSlice(snapshot.rawScopes)
+			if snapshot.rawScopes != lastScopes {
+				lastScopes = snapshot.rawScopes
+				scopes = jsonDecodeSlice(lastScopes)
+			}
+			snapshot.Scopes = scopes
 		}
 		if !filter.matchesExceptStatus(snapshot) {
 			continue
 		}
-		if !filter.inactiveBefore.IsZero() && !snapshot.inactiveBefore(filter.inactiveBefore) {
-			continue
+		var activity *time.Time
+		if filter.activity != (accountTimeRange{}) || filter.sortBy == "lastActivityAt" {
+			if t := snapshot.lastActivityAt(); !t.IsZero() {
+				activity = &t
+			}
+			if !filter.activity.containsOptional(activity) {
+				continue
+			}
 		}
 		statusCounts[status]++
-		if filter.status != "" && filter.status != status {
+		soon := status == "active" && !snapshot.ExpiresAt.After(warningUntil)
+		if soon {
+			expiringSoonCount++
+		}
+		// A token outside the visible page can enter the warning window,
+		// expire, or become ineligible for re-enabling while the list is open.
+		if expiry := snapshot.ExpiresAt; !snapshot.Revoked && expiry != nil && expiry.After(now) {
+			change := *expiry
+			if status == "active" && !soon {
+				change = change.Add(-apiTokenExpiryWarning)
+			}
+			if nextChangeAt.IsZero() || change.Before(nextChangeAt) {
+				nextChangeAt = change
+			}
+		}
+		if filter.status == "soon" {
+			if !soon {
+				continue
+			}
+		} else if filter.status != "" && filter.status != status {
 			continue
 		}
 		total++
-		view := tokenView{APIToken: snapshot.APIToken, Status: status, Usage: snapshot.usage(), LastActivityAt: snapshot.lastActivityAt(), rawScopes: snapshot.rawScopes}
+		view := tokenView{APIToken: snapshot.APIToken, Status: status, Usage: snapshot.usage(), ExpiringSoon: soon, LastActivityAt: activity, LastUsedUnknown: snapshot.invalidLastUsed, rawScopes: snapshot.rawScopes}
 		if filter.sortBy == "name" {
 			view.sortName = strings.ToLower(view.Name)
 		}
+		// Once sorted, the retained prefix is an upper bound on the rank
+		// of later candidates. Counts above still cover every matching row.
+		if len(items) >= keep && compare(view, items[keep-1]) >= 0 {
+			continue
+		}
 		items = append(items, view)
-		if len(items)/2 >= keep {
+		if len(items) == keep || len(items)/2 >= keep {
 			slices.SortFunc(items, compare)
 			items = items[:keep]
 		}
@@ -473,18 +534,29 @@ func (a *App) handleListAPITokens(w http.ResponseWriter, r *http.Request) {
 	if hasMore {
 		items = items[:filter.limit]
 	}
-	if filter.scope == "" {
-		for i := range items {
+	// Keep metadata stable across sort modes. Defer work that did not affect
+	// sorting or filtering until the result has been paginated.
+	for i := range items {
+		if filter.scope == "" {
 			items[i].Scopes = jsonDecodeSlice(items[i].rawScopes)
 		}
+		if items[i].LastActivityAt == nil && !items[i].LastUsedUnknown {
+			if t := (apiTokenSnapshot{APIToken: items[i].APIToken}).lastActivityAt(); !t.IsZero() {
+				items[i].LastActivityAt = &t
+			}
+		}
 	}
-	respondJSON(w, http.StatusOK, map[string]any{"items": items, "total": total, "hasMore": hasMore, "statusCounts": statusCounts})
+	out := map[string]any{"items": items, "total": total, "hasMore": hasMore, "statusCounts": statusCounts, "expiringSoonCount": expiringSoonCount}
+	if !nextChangeAt.IsZero() {
+		out["nextChangeAt"] = nextChangeAt.UTC()
+	}
+	respondJSON(w, http.StatusOK, out)
 }
 
 // writeAPITokenWithReauth 是签发/加强 API token 前的统一再认证：密码 + 开了
 // 两步验证时的动态码，共用改密/2FA 的失败计数与锁定。只验密码等于给 2FA 用户
 // 留一条 90 天的绕过路径——偷到会话的人可以签一枚 token 然后彻底不需要 2FA。
-func (a *App) writeAPITokenWithReauth(w http.ResponseWriter, r *http.Request, user *User, password, code string, scopes []string, write func(sqlExecer) bool) bool {
+func (a *App) writeAPITokenWithReauth(w http.ResponseWriter, r *http.Request, user *User, password, code string, scopes []string, write func(*sql.Tx) bool) bool {
 	authorize := func(tx *sql.Tx, role string) bool {
 		auth, err := authorizationForUserWith(r.Context(), tx, user.ID, role)
 		if err != nil {
@@ -497,7 +569,7 @@ func (a *App) writeAPITokenWithReauth(w http.ResponseWriter, r *http.Request, us
 		}
 		return true
 	}
-	return a.writeWithSessionReauth(w, r, user, password, code, authorize, func(tx *sql.Tx) bool { return write(tx) })
+	return a.writeWithSessionReauth(w, r, user, password, code, authorize, write)
 }
 
 func (a *App) handleCreateAPIToken(w http.ResponseWriter, r *http.Request) {
@@ -552,34 +624,39 @@ func (a *App) handleCreateAPIToken(w http.ResponseWriter, r *http.Request) {
 	}
 	id := newID("apt")
 	token := "lq_" + randomToken()
-	var nowTime time.Time
-	create := func(db sqlExecer) bool {
+	tokenHash := hashToken(token)
+	var item APIToken
+	create := func(tx *sql.Tx) bool {
 		// Password verification and waiting for the user lock can outlast a
 		// short validity window. Reject inside the transaction to roll back TOTP.
-		nowTime = a.now().UTC()
+		nowTime := a.now().UTC()
 		if !expiresAt.After(nowTime) {
 			badRequest(w, errors.New("expiresAt must be in the future"))
 			return false
 		}
 		now := nowTime.Format(time.RFC3339Nano)
 		expiresValue := expiresAt.UTC().Format(time.RFC3339Nano)
-		if _, err := db.ExecContext(r.Context(), `INSERT INTO api_tokens(id,user_id,name,token_hash,expires_at,disabled,scopes_json,created_at,updated_at)
-		VALUES(?,?,?,?,?,?,?,?,?)`, id, user.ID, name, hashToken(token), expiresValue, 0, jsonEncode(scopes), now, now); err != nil {
+		if _, err := tx.ExecContext(r.Context(), `INSERT INTO api_tokens(id,user_id,name,token_hash,expires_at,disabled,scopes_json,created_at,updated_at)
+		VALUES(?,?,?,?,?,?,?,?,?)`, id, user.ID, name, tokenHash, expiresValue, 0, jsonEncode(scopes), now, now); err != nil {
 			respondError(w, http.StatusInternalServerError, "failed to create api token")
 			return false
 		}
+		saved, err := verifyIssuedAPIToken(r.Context(), tx, user.ID, id, tokenHash)
+		if err != nil || saved.Name != name || !saved.ExpiresAt.Equal(*expiresAt) || !slices.Equal(saved.Scopes, scopes) {
+			respondError(w, http.StatusInternalServerError, "failed to verify new api token")
+			return false
+		}
+		if !saved.ExpiresAt.After(a.now()) {
+			badRequest(w, errors.New("expiresAt must be in the future"))
+			return false
+		}
+		item = saved
 		return true
 	}
 	if !a.writeAPITokenWithReauth(w, r, user, req.CurrentPassword, req.TwoFactorCode, scopes, create) {
 		return
 	}
-	item, err := a.apiTokenByID(r.Context(), user.ID, id)
-	if err != nil {
-		// token 已经落库，明文只在这次响应里出现一次：读回失败不能把 201 变成
-		// 500，否则用户拿不到 token，库里却留下一条永远无法使用的记录。
-		a.log.Warn("failed to read back created api token", "id", id, "error", err)
-		item = APIToken{ID: id, Name: name, ExpiresAt: expiresAt, Scopes: scopes, CreatedAt: nowTime, UpdatedAt: nowTime}
-	}
+	a.auditAdmin(r, "api_token.create", id)
 	respondJSON(w, http.StatusCreated, map[string]any{"token": token, "item": item})
 }
 
@@ -726,7 +803,8 @@ func (a *App) handleUpdateAPIToken(w http.ResponseWriter, r *http.Request) {
 		guarded = true
 	}
 	args = append(args, whereArgs...)
-	update := func(db sqlExecer) bool {
+	var item APIToken
+	update := func(db *sql.Tx) bool {
 		now := a.now().UTC()
 		if nextExpiresAt != nil && !nextExpiresAt.After(now) {
 			badRequest(w, errors.New("expiresAt must be in the future"))
@@ -738,7 +816,10 @@ func (a *App) handleUpdateAPIToken(w http.ResponseWriter, r *http.Request) {
 			respondError(w, http.StatusInternalServerError, "failed to update api token")
 			return false
 		}
-		if affected, _ := res.RowsAffected(); affected == 0 {
+		if affected, err := res.RowsAffected(); err != nil {
+			respondError(w, http.StatusInternalServerError, "failed to update api token")
+			return false
+		} else if affected == 0 {
 			if guarded {
 				respondError(w, http.StatusConflict, "api token changed concurrently; refresh and try again")
 				return false
@@ -746,20 +827,34 @@ func (a *App) handleUpdateAPIToken(w http.ResponseWriter, r *http.Request) {
 			respondError(w, http.StatusNotFound, "api token not found")
 			return false
 		}
+		// Read our own write while the token is still locked. A post-commit
+		// read could return a later edit or fail after a concurrent deletion.
+		saved, err := scanAPIToken(db.QueryRowContext(r.Context(), "SELECT "+apiTokenViewColumns+" FROM api_tokens WHERE id=? AND user_id=?", id, user.ID))
+		if err != nil || req.Name != nil && saved.Name != name ||
+			req.Disabled != nil && saved.Disabled != disabled ||
+			req.Scopes != nil && !slices.Equal(saved.Scopes, scopes) ||
+			nextExpiresAt != nil && (saved.ExpiresAt == nil || !saved.ExpiresAt.Equal(*nextExpiresAt)) {
+			respondError(w, http.StatusInternalServerError, "failed to verify api token update")
+			return false
+		}
+		item = saved.APIToken
 		return true
 	}
 	if needsReauth {
 		if !a.writeAPITokenWithReauth(w, r, user, req.CurrentPassword, req.TwoFactorCode, scopes, update) {
 			return
 		}
-	} else if !update(a.db) {
-		return
+	} else {
+		tx, session := a.beginAccountSessionWrite(w, r)
+		if tx == nil {
+			return
+		}
+		defer tx.Rollback()
+		if !update(tx) || !a.commitSessionWrite(w, tx, session, "failed to update api token") {
+			return
+		}
 	}
-	item, err := a.apiTokenByID(r.Context(), user.ID, id)
-	if err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to load api token")
-		return
-	}
+	a.auditAdminUpdate(r, "api_token.update", id, map[string]bool{"name": item.Name != current.Name, "disabled": item.Disabled != current.Disabled, "scopes": !sameAPITokenScopeSet(item.Scopes, current.Scopes), "expiresAt": nextExpiresAt != nil && (current.ExpiresAt == nil || !nextExpiresAt.Equal(*current.ExpiresAt))})
 	respondJSON(w, http.StatusOK, item)
 }
 
@@ -816,30 +911,66 @@ func (a *App) handleRotateAPIToken(w http.ResponseWriter, r *http.Request) {
 			return false
 		}
 		token = "lq_" + randomToken()
+		tokenHash := hashToken(token)
 		if _, err := tx.ExecContext(ctx, "UPDATE api_tokens SET token_hash=?,last_used_at=NULL,updated_at=? WHERE id=? AND user_id=?",
-			hashToken(token), item.UpdatedAt.Format(time.RFC3339Nano), id, user.ID); err != nil {
+			tokenHash, item.UpdatedAt.Format(time.RFC3339Nano), id, user.ID); err != nil {
 			respondError(w, http.StatusInternalServerError, "failed to rotate api token")
 			return false
 		}
-		item.LastUsedAt = nil
+		saved, err := verifyIssuedAPIToken(ctx, tx, user.ID, id, tokenHash)
+		if err != nil || !saved.ExpiresAt.Equal(*item.ExpiresAt) || !slices.Equal(saved.Scopes, item.Scopes) {
+			respondError(w, http.StatusInternalServerError, "failed to verify rotated api token")
+			return false
+		}
+		if !saved.ExpiresAt.After(a.now()) {
+			respondError(w, http.StatusConflict, "only active api tokens can be rotated")
+			return false
+		}
+		item = saved
 		return true
 	}
 	if a.writeWithSessionReauth(w, r, user, req.CurrentPassword, req.TwoFactorCode, loadAndAuthorize, rotate) {
+		a.auditAdmin(r, "api_token.rotate", item.ID)
 		respondJSON(w, http.StatusOK, map[string]any{"token": token, "item": item})
 	}
 }
 
+// Only publish a one-time credential after verifying that its exact hash
+// and an active token row survived the write in the reauthentication transaction.
+func verifyIssuedAPIToken(ctx context.Context, tx *sql.Tx, userID, id, tokenHash string) (APIToken, error) {
+	snapshot, err := scanAPIToken(tx.QueryRowContext(ctx, "SELECT "+apiTokenViewColumns+" FROM api_tokens WHERE id=? AND user_id=? AND token_hash=? AND last_used_at IS NULL", id, userID, tokenHash))
+	if err != nil {
+		return APIToken{}, err
+	}
+	if snapshot.Disabled || snapshot.ExpiresAt == nil {
+		return APIToken{}, errors.New("issued api token is inactive")
+	}
+	return snapshot.APIToken, nil
+}
+
 func (a *App) handleDeleteAPIToken(w http.ResponseWriter, r *http.Request) {
 	user := currentUser(r)
-	res, err := a.db.ExecContext(r.Context(), `DELETE FROM api_tokens WHERE id=? AND user_id=?`, chi.URLParam(r, "id"), user.ID)
+	tx, session := a.beginAccountSessionWrite(w, r)
+	if tx == nil {
+		return
+	}
+	defer tx.Rollback()
+	res, err := tx.ExecContext(r.Context(), `DELETE FROM api_tokens WHERE id=? AND user_id=?`, chi.URLParam(r, "id"), user.ID)
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to delete api token")
 		return
 	}
-	if affected, _ := res.RowsAffected(); affected == 0 {
+	if affected, err := res.RowsAffected(); err != nil {
+		respondError(w, http.StatusInternalServerError, "failed to delete api token")
+		return
+	} else if affected == 0 {
 		respondError(w, http.StatusNotFound, "api token not found")
 		return
 	}
+	if !a.commitSessionWrite(w, tx, session, "failed to delete api token") {
+		return
+	}
+	a.auditAdmin(r, "api_token.delete", chi.URLParam(r, "id"))
 	respondJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -857,7 +988,11 @@ type apiTokenSnapshot struct {
 }
 
 func (a *App) apiTokenSnapshotByID(ctx context.Context, userID, id string) (apiTokenSnapshot, error) {
-	row := a.db.QueryRowContext(ctx, `SELECT `+apiTokenViewColumns+`
+	return apiTokenSnapshotWith(ctx, a.db, userID, id)
+}
+
+func apiTokenSnapshotWith(ctx context.Context, db dbQueryer, userID, id string) (apiTokenSnapshot, error) {
+	row := db.QueryRowContext(ctx, `SELECT `+apiTokenViewColumns+`
 		FROM api_tokens WHERE id=? AND user_id=?`, id, userID)
 	return scanAPIToken(row)
 }
@@ -865,29 +1000,35 @@ func (a *App) apiTokenSnapshotByID(ctx context.Context, userID, id string) (apiT
 type apiTokenScanner interface{ Scan(dest ...any) error }
 
 func scanAPIToken(row apiTokenScanner) (apiTokenSnapshot, error) {
-	item, err := scanAPITokenFields(row)
+	var fields apiTokenFields
+	item, err := fields.scan(row)
 	if err == nil {
 		item.Scopes = jsonDecodeSlice(item.rawScopes)
 	}
 	return item, err
 }
 
-func scanAPITokenFields(row apiTokenScanner) (apiTokenSnapshot, error) {
-	var item apiTokenSnapshot
-	var lastUsed sql.NullString
-	var disabled, revoked int
-	var created, updated string
-	if err := row.Scan(&item.ID, &item.Name, &lastUsed, &item.rawExpires, &disabled, &item.rawScopes, &created, &updated, &revoked); err != nil {
-		return item, err
-	}
-	item.LastUsedAt = nullableTime(lastUsed)
-	item.invalidLastUsed = lastUsed.Valid && lastUsed.String != "" && item.LastUsedAt == nil
-	item.ExpiresAt = nullableTime(item.rawExpires)
-	item.Revoked = intBool(revoked)
-	item.Disabled = item.Revoked || intBool(disabled)
+// Reuse scan destinations across a list. Each snapshot owns its parsed
+// timestamps and preserves the raw values needed for compare-and-swap.
+type apiTokenFields struct {
+	id, name, scopes, created, updated string
+	lastUsed, expires                  sql.NullString
+	disabled, revoked                  int
+}
 
-	item.CreatedAt = parseTime(created)
-	item.UpdatedAt = parseTime(updated)
+func (f *apiTokenFields) scan(row apiTokenScanner) (apiTokenSnapshot, error) {
+	if err := row.Scan(&f.id, &f.name, &f.lastUsed, &f.expires, &f.disabled, &f.scopes, &f.created, &f.updated, &f.revoked); err != nil {
+		return apiTokenSnapshot{}, err
+	}
+	item := apiTokenSnapshot{rawScopes: f.scopes, rawExpires: f.expires}
+	item.ID, item.Name = f.id, f.name
+	item.LastUsedAt = nullableTime(f.lastUsed)
+	item.invalidLastUsed = f.lastUsed.Valid && f.lastUsed.String != "" && item.LastUsedAt == nil
+	item.ExpiresAt = nullableTime(f.expires)
+	item.Revoked = intBool(f.revoked)
+	item.Disabled = item.Revoked || intBool(f.disabled)
+	item.CreatedAt = parseTime(f.created)
+	item.UpdatedAt = parseTime(f.updated)
 	return item, nil
 }
 
@@ -921,21 +1062,21 @@ func normalizeAPITokenScopes(scopes []string) ([]string, error) {
 // authorizeAPITokenScopes 确认用户自己具备 token scope 对应的权限，避免普通用户预先签发
 // 管理类 token、日后被授权时自动生效（BUG-023）。
 func authorizeAPITokenScopes(user *User, scopes []string) error {
+	adminVerified := false
 	for _, scope := range scopes {
 		switch {
-		case scope == "*":
-			// 决策4：只有具备管理权限的用户可以签发 "*"；普通用户直接 403，不再静默收窄。
-			if !userHasAdminAccess(user) {
-				return fmt.Errorf("insufficient permission for scope: %s", scope)
-			}
 		case scope == "users:reset-password":
 			if !userHasPermission(user, PermissionUsersResetPassword) {
 				return fmt.Errorf("insufficient permission for scope: %s", scope)
 			}
 		case strings.HasPrefix(scope, "messages:"):
 		default:
-			if !userHasAdminAccess(user) {
-				return fmt.Errorf("insufficient permission for scope: %s", scope)
+			// Wildcard and management scopes share the same administrator check.
+			if !adminVerified {
+				if !userHasAdminAccess(user) {
+					return fmt.Errorf("insufficient permission for scope: %s", scope)
+				}
+				adminVerified = true
 			}
 		}
 	}

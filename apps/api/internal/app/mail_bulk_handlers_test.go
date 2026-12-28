@@ -655,7 +655,7 @@ func TestBulkDeleteRejectsMovedSelection(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, target := range []string{"", trash} {
-		if err := a.finishBulkDelete(ctx, selected, "", target, nil); err == nil {
+		if err := a.finishBulkDelete(ctx, selected, nil, target, nil); err == nil {
 			t.Fatalf("accepted stale selection for target %q", target)
 		}
 		if got, err := a.maildirMessageState(ctx, id); err != nil || got != before {
@@ -1313,6 +1313,222 @@ func TestLocalMutationsRecheckActiveMailboxAfterLockWait(t *testing.T) {
 			var n int
 			if err := a.db.QueryRow("SELECT COUNT(*) FROM messages WHERE folder_id=?", trash.ID).Scan(&n); err != nil || n != 2 {
 				t.Errorf("trash count=%d, want 2, err=%v", n, err)
+			}
+		})
+	}
+}
+
+func TestLocalMoveRechecksFolderMembershipAfterLock(t *testing.T) {
+	for _, action := range []string{"archive", "delete", "delete folder", "flag only"} {
+		t.Run(action, func(t *testing.T) {
+			a := newTestApp(t)
+			stopTestWorkers(a)
+			a.updateConfig(func(c *Config) { c.MaildirRoot = "" })
+			user, mb := defaultAdminUserAndMailbox(t, a)
+			ctx := context.WithValue(t.Context(), userContextKey, user)
+			source := reconcileTestFolder(t, a, mb.ID, "Review", "review")
+			inbox := reconcileTestFolder(t, a, mb.ID, "Inbox", "inbox")
+			archive := reconcileTestFolder(t, a, mb.ID, "Archive", "archive")
+			id := insertPaginationTestMessage(t, a, mb, source, a.now(), false)
+			state := func() maildirMessageState {
+				t.Helper()
+				s, err := a.maildirMessageState(ctx, id)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return s
+			}
+			before := state()
+			unlock := sync.OnceFunc(a.lockMaildirMessage(id))
+			defer unlock()
+			rec := httptest.NewRecorder()
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				switch action {
+				case "delete folder":
+					req := httptest.NewRequestWithContext(ctx, http.MethodDelete, "/?mailboxId="+mb.ID, nil)
+					a.handleDeleteMailFolder(rec, withChiParam(req, "id", source))
+				case "delete":
+					req := httptest.NewRequestWithContext(ctx, http.MethodDelete, "/", nil)
+					a.handleDeleteMessage(rec, withChiParam(req, "id", id))
+				default:
+					data, _ := json.Marshal(map[string]any{"action": "archive", "ids": []string{id}})
+					a.handleBulkMessageAction(rec, httptest.NewRequestWithContext(ctx, http.MethodPost, "/", bytes.NewReader(data)))
+				}
+			}()
+			waitForMaildirLockWaiters(t, a, id, 1)
+			if action == "flag only" {
+				if err := a.persistMaildirFlagsLocked(ctx, id, before, before.IsRead, true); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				// Complete two database-only moves while the handler waits for the same message.
+				for _, target := range []string{inbox, source} {
+					if err := a.commitMaildirPath(ctx, id, state(), target, "", true); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if state().IMAPUID == before.IMAPUID {
+					t.Fatal("round trip did not allocate a new UID")
+				}
+			}
+			current := state()
+			unlock()
+			<-done
+			if action == "flag only" {
+				if got := state(); rec.Code != 200 || got.FolderID != archive || !got.IsStarred {
+					t.Fatalf("flag update prevented archive or lost star: %+v, status=%d", got, rec.Code)
+				}
+				return
+			}
+			if got := state(); got != current {
+				t.Fatalf("stale action changed membership: %+v -> %+v", current, got)
+			}
+			if action == "archive" {
+				var res struct {
+					Updated int
+					Failed  []string
+				}
+				if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil || rec.Code != 200 || res.Updated != 0 || len(res.Failed) != 1 || res.Failed[0] != id {
+					t.Fatalf("bulk status=%d result=%+v err=%v", rec.Code, res, err)
+				}
+			} else if rec.Code != http.StatusConflict {
+				t.Fatalf("status=%d, want conflict", rec.Code)
+			}
+		})
+	}
+}
+
+func TestFlagWritesRejectChangedVersionsBetweenGroups(t *testing.T) {
+	for _, action := range []string{"bulk star", "read all"} {
+		t.Run(action, func(t *testing.T) {
+			a, box, inbox, _, _ := maildirCrashFixture(t)
+			stopTestWorkers(a)
+			user, _ := defaultAdminUserAndMailbox(t, a)
+			ctx := t.Context()
+			ids := []string{"first", "file", "moved", "edited", "last"}
+			for i, id := range ids {
+				insertBulkTestMessage(t, a, box, inbox, id, 500+i, false, false)
+				if i < 2 {
+					if err := a.writeMessageToNewMaildirFolder(ctx, id, inbox); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			path := trackedRawPath(t, a, "file")
+			// Simulate another writer after the locked snapshot. The file and
+			// one fileless message have new versions but unchanged flag bits.
+			if _, err := a.db.Exec(`CREATE TRIGGER change_later_versions AFTER UPDATE OF is_starred,is_read ON messages WHEN NEW.id='first' BEGIN
+ UPDATE folders SET highest_modseq=highest_modseq+2 WHERE id=NEW.folder_id;
+ UPDATE messages SET imap_uid=imap_uid+500 WHERE id='moved';
+ UPDATE messages SET imap_modseq=(SELECT highest_modseq FROM folders WHERE id=NEW.folder_id)-(id='file') WHERE id IN ('file','edited'); END`); err != nil {
+				t.Fatal(err)
+			}
+			if action == "bulk star" {
+				data := jsonEncode(map[string]any{"action": "star", "ids": ids})
+				req := httptest.NewRequestWithContext(context.WithValue(ctx, userContextKey, user), http.MethodPost, "/", strings.NewReader(data))
+				rec := httptest.NewRecorder()
+				a.handleBulkMessageAction(rec, req)
+				var result struct {
+					Updated int
+					Failed  []string
+				}
+				if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil || rec.Code != 200 || result.Updated != 2 || strings.Join(result.Failed, ",") != "file,moved,edited" {
+					t.Errorf("status=%d result=%+v err=%v", rec.Code, result, err)
+				}
+			} else if updated, err := a.markFolderMessagesRead(ctx, unreadFolderScope(box, inbox), ids); err != nil || strings.Join(updated, ",") != "first,last" {
+				t.Errorf("updated=%v err=%v", updated, err)
+			}
+			for _, id := range ids {
+				state, err := a.maildirMessageState(ctx, id)
+				changed := id == "first" || id == "last"
+				if err != nil || state.IsStarred != (changed && action == "bulk star") || state.IsRead != (changed && action == "read all") {
+					t.Errorf("id=%s read=%v starred=%v err=%v", id, state.IsRead, state.IsStarred, err)
+				}
+			}
+			if got := trackedRawPath(t, a, "file"); got != path {
+				t.Error("stale flag update changed the stored path")
+			}
+			if _, err := os.Stat(path); err != nil {
+				t.Error("original Maildir file missing after stale flag update")
+			}
+		})
+	}
+}
+
+func TestPermanentDeletePreservesReboundRemoteUIDs(t *testing.T) {
+	for _, action := range []string{"single", "bulk", "clear"} {
+		t.Run(action, func(t *testing.T) {
+			a := newTestApp(t)
+			stopTestWorkers(a)
+			a.updateConfig(func(c *Config) { c.ExternalIMAPEnabled = true })
+			client := audit118Client(t, a)
+			_, mb := defaultAdminUserAndMailbox(t, a)
+			const account, id = "remote_rebind", "mail_rebound"
+			insertExternalIMAPPendingTestAccount(t, a, account, mb.UserID, mb.ID)
+			trash := reconcileTestFolder(t, a, mb.ID, "外部 · Test · Trash", "trash")
+			reconcileTestState(t, a, account, "Trash", trash, 1)
+			reconcileTestMessage(t, a, mb.ID, trash, "rebound")
+			reconcileTestMapping(t, a, account, "Trash", 1, 7, "rebound")
+			a.saveExternalIMAPFolderSnapshot(t.Context(), account, []externalIMAPRemoteFolder{{Name: "Trash", Role: "Trash"}})
+			factory := &bulkDeleteBatchingFactory{client: &bulkDeleteBatchingClient{}}
+			a.externalIMAP = factory
+			unlock := sync.OnceFunc(a.lockMaildirMessage(id))
+			defer unlock()
+			done := make(chan int, 1)
+			var result struct {
+				Updated, Cleared, Remaining int
+				Failed                      []string
+			}
+			go func() {
+				switch action {
+				case "single":
+					done <- client.do("DELETE", "/api/mail/messages/"+id, nil, nil)
+				case "bulk":
+					done <- client.do("POST", "/api/mail/messages/bulk", map[string]any{"ids": []string{id}, "action": "delete"}, &result)
+				case "clear":
+					done <- client.do("POST", "/api/mail/clear-folder", map[string]string{"mailboxId": mb.ID, "externalAccountId": account, "remoteFolder": "Trash"}, &result)
+				}
+			}()
+			// Remote deletion has returned. Reconciliation can change the mapping without the message lock.
+			waitForMaildirLockWaiters(t, a, id, 1)
+			switch action {
+			case "single":
+				if _, err := a.db.Exec("UPDATE external_imap_messages SET uid=8 WHERE local_message_id=?", id); err != nil {
+					t.Fatal(err)
+				}
+			case "bulk":
+				if _, err := a.db.Exec("UPDATE external_imap_messages SET uid_validity=2 WHERE local_message_id=?", id); err != nil {
+					t.Fatal(err)
+				}
+			case "clear":
+				reconcileTestMapping(t, a, account, "Trash", 1, 8, "rebound")
+			}
+			unlock()
+			code := <-done
+			if factory.opens != 1 || action != "single" && fmt.Sprint(factory.client.deleteAll) != "[[7]]" {
+				t.Fatalf("remote opens=%d deletes=%v", factory.opens, factory.client.deleteAll)
+			}
+			switch action {
+			case "single":
+				if code != 409 {
+					t.Errorf("status=%d", code)
+				}
+			case "bulk":
+				if code != 200 || result.Updated != 0 || len(result.Failed) != 1 || result.Failed[0] != id {
+					t.Errorf("status=%d result=%+v", code, result)
+				}
+			case "clear":
+				if code != 200 || result.Cleared != 0 || result.Remaining != 1 {
+					t.Errorf("status=%d result=%+v", code, result)
+				}
+			}
+			var kept, tombstones int
+			err := a.db.QueryRow(`SELECT COUNT(*),(SELECT COUNT(*) FROM external_imap_deleted_messages WHERE account_id=?)
+    FROM messages m JOIN external_imap_messages em ON em.local_message_id=m.id WHERE m.id=? AND m.folder_id=? AND (em.uid=8 OR em.uid_validity=2)`, account, id, trash).Scan(&kept, &tombstones)
+			if err != nil || kept != 1 || tombstones != 0 {
+				t.Fatalf("kept=%d tombstones=%d err=%v", kept, tombstones, err)
 			}
 		})
 	}

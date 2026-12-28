@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
 import react from "@vitejs/plugin-react"
-import { defineConfig } from "vite"
+import { defineConfig, minifySync, type Plugin } from "vite"
 
 // React Router 7.18's package export map points at its development files even
 // for production Vite builds. Resolve the sibling production entry points to
@@ -14,31 +14,65 @@ const reactRouterProductionDirectory = path.resolve(
   "../../react-router/dist/production"
 )
 
-// public 下的启动脚本不会自动带上 Vite 的内容哈希。内容变化时更新 URL，
-// 避免短缓存或同大小、同时间戳的 304 让新入口继续使用旧脚本。
-function startupScriptUrl(name: string) {
-  const source = readFileSync(path.resolve(import.meta.dirname, "public", name))
-  const version = createHash("sha256").update(source).digest("hex").slice(0, 16)
-  return `/${name}?v=${version}`
+// public 下的普通脚本不会经过 Vite 的模块压缩。生产环境仍以同源经典脚本
+// 交付，版本号取实际下发内容的哈希。开发服务器直接提供未压缩的源文件。
+function startupScripts(): Plugin {
+  const assets = new Map<string, string>()
+  let themeScript: string
+
+  function scriptUrl(name: string, build: boolean) {
+    let source = readFileSync(path.resolve(import.meta.dirname, "public", name), "utf8")
+    if (build) {
+      const result = minifySync(name, source, {
+        module: false,
+        codegen: { legalComments: "inline" },
+      })
+      if (result.errors.length)
+        throw new Error(name + " could not be minified", { cause: result.errors })
+      source = result.code
+      assets.set(name, source)
+    }
+    const version = createHash("sha256").update(source).digest("hex").slice(0, 16)
+    return `/${name}?v=${version}`
+  }
+
+  return {
+    name: "startup-scripts",
+    config(_, { command }) {
+      themeScript = scriptUrl("theme-boot.js", command === "build")
+      const sdk = scriptUrl("telegram-web-app.js", command === "build")
+      return { define: { __TELEGRAM_SDK_URL__: JSON.stringify(sdk) } }
+    },
+    generateBundle() {
+      for (const [fileName, source] of assets) this.emitFile({ type: "asset", fileName, source })
+    },
+    transformIndexHtml: {
+      order: "pre",
+      // 只在小程序路由加载 SDK，避免普通页面收集并保存 URL 片段。
+      handler: (html) =>
+        html
+          .replace('<script src="/telegram-web-app.js"></script>', "")
+          .replace('src="/theme-boot.js"', `src="${themeScript}"`),
+    },
+  }
 }
 
-const themeScript = startupScriptUrl("theme-boot.js")
+const startupScreen = readFileSync(path.join(import.meta.dirname, "scripts/startup.html"), "utf8")
+const startupStyles = readFileSync(path.join(import.meta.dirname, "scripts/startup.css"), "utf8")
 
 export default defineConfig({
-  define: {
-    __TELEGRAM_SDK_URL__: JSON.stringify(startupScriptUrl("telegram-web-app.js")),
-  },
   plugins: [
     react(),
+    startupScripts(),
     {
-      name: "miniapp-sdk-on-demand",
-      // 通用 HTML 入口不再同步执行 SDK，避免在普通网页收集并保存 URL 片段。
+      name: "startup-screen",
+      // 首屏样式随 HTML 下发，不等待框架分块。首次渲染时 React 会替换根节点内的占位内容。
       transformIndexHtml: {
         order: "pre",
-        handler: (html) =>
-          html
-            .replace('<script src="/telegram-web-app.js"></script>', "")
-            .replace('src="/theme-boot.js"', `src="${themeScript}"`),
+        handler: (html) => ({
+          html: html.replace('<div id="root"></div>', `<div id="root">${startupScreen}</div>`),
+          tags: [{ tag: "style", children: startupStyles, injectTo: "head" }],
+        }),
       },
     },
   ],
@@ -54,6 +88,43 @@ export default defineConfig({
       output: {
         codeSplitting: {
           groups: [
+            // 合并同一页面会一起请求的小模块。只收录列出的文件，防止把它们
+            // 依赖的通用组件、React Query 或图标一起移入某个页面的分块。
+            {
+              name: "query-hooks",
+              test: /[\\/]@tanstack[\\/](?:react-query|query-core)[\\/]/,
+              includeDependenciesRecursively: false,
+            },
+            {
+              name: "mail-validation",
+              test: /[\\/]src[\\/]lib[\\/](?:mail-validation|draft-identity)\.ts$/,
+              includeDependenciesRecursively: false,
+            },
+            {
+              name: "list-tools",
+              test: /[\\/]src[\\/]lib[\\/](?:clipboard|display-mode|display-preference|use-debounced-value|command-palette)\.tsx?$/,
+              includeDependenciesRecursively: false,
+            },
+            {
+              name: "form-fields",
+              test: /[\\/]src[\\/]components[\\/]ui[\\/](?:input|password-input|label)\.tsx$/,
+              includeDependenciesRecursively: false,
+            },
+            {
+              name: "auth-challenge",
+              test: /[\\/]src[\\/](?:components[\\/]turnstile-box\.tsx|hooks[\\/]use-retry-after\.ts)$/,
+              includeDependenciesRecursively: false,
+            },
+            {
+              name: "mail-state",
+              test: /[\\/]src[\\/]lib[\\/]mail-(?:selection|message-cache|format|search)\.ts$/,
+              includeDependenciesRecursively: false,
+            },
+            {
+              name: "dialogs",
+              test: /[\\/]src[\\/]components[\\/](?:confirm-dialog|ui[\\/]dialog)\.tsx$/,
+              includeDependenciesRecursively: false,
+            },
             // 入口引用所有懒加载分块的文件名。单独缓存首屏框架，页面改动时可复用。
             // 限定首屏依赖，避免把富文本编辑器、二维码等按需模块提前下载。
             { name: "framework", test: /[\\/]node_modules[\\/]/, tags: ["$initial"], priority: 2 },
@@ -61,6 +132,20 @@ export default defineConfig({
             {
               name: "auth-icons",
               test: /[\\/]lucide-react[\\/]dist[\\/]esm[\\/]icons[\\/](?:arrow-left|arrow-right|key-round|link-horizontal|lock-keyhole|mail|user-plus|eye|eye-off)\.mjs$/,
+            },
+            // 只合并原本独立下发的小图标。小程序复用收件箱图标，管理页复用操作图标，
+            // 两者都无需为邮件列表下载整套图标。
+            {
+              name: "inbox-icons",
+              test: /[\\/]lucide-react[\\/]dist[\\/]esm[\\/]icons[\\/](?:inbox|search|send|star|paperclip)\.mjs$/,
+            },
+            {
+              name: "action-icons",
+              test: /[\\/]lucide-react[\\/]dist[\\/]esm[\\/]icons[\\/](?:circle|copy|shield-check|mail-open|check|chevron-down)\.mjs$/,
+            },
+            {
+              name: "message-icons",
+              test: /[\\/]lucide-react[\\/]dist[\\/]esm[\\/]icons[\\/](?:clock-3|rotate-ccw-clock|mail-check|pencil|pencil-line|trash|plus)\.mjs$/,
             },
           ],
         },

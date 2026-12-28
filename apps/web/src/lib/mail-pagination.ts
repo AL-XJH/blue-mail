@@ -1,4 +1,6 @@
+import type { MailMessage } from "./api-types"
 import {
+  isCancelledError,
   replaceEqualDeep,
   type InfiniteData,
   type QueryClient,
@@ -90,13 +92,82 @@ type MessagePage = {
   nextCursor?: string
 }
 
+// fetchNextPage 用请求发出时的旧页拼接新页。等待期间发生的乐观更新、回滚
+// 或其它行补丁必须保留。只在原查询提交追加结果时合并，整链刷新、占位数据
+// 和观察者 select 仍按 React Query 的默认规则处理。
+export function mailPageSharing(client: QueryClient, queryKey: QueryKey) {
+  return (previous: unknown, incoming: unknown) => {
+    const state = client.getQueryState<InfiniteData<MessagePage>>(queryKey)
+    const current = state?.data
+    const next = incoming as InfiniteData<MessagePage> | undefined
+    if (
+      state?.fetchStatus === "fetching" &&
+      state.fetchMeta?.fetchMore?.direction === "forward" &&
+      current &&
+      current === previous &&
+      next?.pages.length === current.pages.length + 1 &&
+      current.pageParams.every((param, index) => param === next.pageParams[index]) &&
+      current.pages.at(-1)?.nextCursor === next.pageParams.at(-1)
+    ) {
+      return { ...next, pages: [...current.pages, next.pages.at(-1)!] }
+    }
+    return replaceEqualDeep(previous, incoming)
+  }
+}
+
+export function isNavigableMailPage(page: MessagePage, allowEmptyWithCursor: boolean) {
+  return !!(page.items?.length || (allowEmptyWithCursor && page.nextCursor))
+}
+
 // 翻页前最后一封可能已被另一端移走。空末页会留在游标缓存里，不能再按
 // 上一页的旧游标反复前进和回退。尚未加载的下一页仍按游标判断。
-export function mailPagePosition(pages: readonly MessagePage[], requested: number) {
+export function mailPagePosition(
+  pages: readonly MessagePage[],
+  requested: number,
+  allowEmptyWithCursor = false
+) {
   let index = clampPageIndex(requested, pages.length)
-  while (index > 0 && pages[index] && !pages[index].items?.length) index--
+  while (index > 0 && pages[index] && !isNavigableMailPage(pages[index], allowEmptyWithCursor))
+    index--
   const next = pages[index + 1]
-  return { index, hasNext: next ? !!next.items?.length : !!pages[index]?.nextCursor }
+  return {
+    index,
+    hasNext: next ? isNavigableMailPage(next, allowEmptyWithCursor) : !!pages[index]?.nextCursor,
+  }
+}
+
+// fetchNextPage 默认会中止重查并沿旧游标追加；单用 cancelRefetch: false
+// 又会只等到重查结果。先等当前请求发布，再按最新页数决定是否需要补页。
+export async function loadNextMailPage(
+  client: QueryClient,
+  queryKey: QueryKey,
+  nextIndex: number,
+  current: () => boolean,
+  fetchNext: (options: { throwOnError: true; cancelRefetch: false }) => Promise<{
+    data?: InfiniteData<MessagePage>
+  }>
+) {
+  const cache = client.getQueryCache()
+  const query = cache.find<InfiniteData<MessagePage>>({ queryKey, exact: true })
+  if (!query) return
+  const active = () => current() && cache.get(query.queryHash) === query
+  if (query.state.fetchStatus !== "idle") {
+    try {
+      await query.promise
+    } catch (error) {
+      if (isCancelledError(error) || !active()) return
+      throw error
+    }
+  }
+  if (!active()) return
+  const { data, fetchStatus, status, fetchMeta, isInvalidated } = query.state
+  if (!data || fetchStatus !== "idle") return
+  const retryPage = status === "error" && fetchMeta?.fetchMore?.direction === "forward"
+  if (!retryPage && (status !== "success" || isInvalidated)) return
+  if (data.pages[nextIndex]) return data.pages[nextIndex]
+  if (data.pages.length !== nextIndex || !data.pages[nextIndex - 1]?.nextCursor) return
+  const result = await fetchNext({ throwOnError: true, cancelRefetch: false })
+  if (active()) return result.data?.pages[nextIndex]
 }
 
 // 游标按 receivedAt 和 id 排序。总数变化也可能来自未加载的后续页。
@@ -112,6 +183,38 @@ export function samePageBoundaries(previous: MessagePage, next: MessagePage): bo
       (item, index) => item.id === after[index].id && item.receivedAt === after[index].receivedAt
     )
   )
+}
+
+// 轮询绕过 Query.fetch。若探测开始时缓存已经是乐观值，成功回执不会再改变
+// 查询引用。只给当时在途的探测记下确认值，保留新邮件和其他字段的变化。
+type ProbeFlags = Partial<Pick<MailMessage, "isRead" | "isStarred">>
+type ActiveProbe = { queryKey: QueryKey; flags: Map<string, ProbeFlags> }
+const probes = new WeakMap<QueryClient, Set<ActiveProbe>>()
+
+export function confirmMailProbeFlag(
+  client: QueryClient,
+  matches: (key: QueryKey) => boolean,
+  id: string,
+  field: keyof ProbeFlags,
+  value: boolean
+) {
+  for (const probe of probes.get(client) ?? []) {
+    if (matches(probe.queryKey)) probe.flags.set(id, { ...probe.flags.get(id), [field]: value })
+  }
+}
+
+function applyProbeFlags(pages: MessagePage[], flags: Map<string, ProbeFlags>) {
+  if (!flags.size) return pages
+  return pages.map((page) => {
+    if (!page.items?.some((row) => flags.has(row.id))) return page
+    return {
+      ...page,
+      items: page.items.map((row) => {
+        const patch = flags.get(row.id)
+        return patch ? { ...row, ...patch } : row
+      }),
+    }
+  })
 }
 
 // 探测期间若已翻页、切换查询或有乐观更新，旧响应不能盖过新状态。
@@ -148,7 +251,13 @@ export async function probeMailPages(
   const cursor = current.pageParams[pageIndex]
   const previous = current.pages[pageIndex]
   const visibleCursor = pageIndex > 0 && previous && typeof cursor === "string" ? cursor : ""
-  const stillCurrent = () => !signal.aborted && client.getQueryState(queryKey) === before
+  const stillCurrent = () =>
+    !signal.aborted && active.has(probe) && client.getQueryState(queryKey) === before
+  const active = probes.get(client) ?? new Set<ActiveProbe>()
+  const probe: ActiveProbe = { queryKey, flags: new Map() }
+  active.add(probe)
+  probes.set(client, active)
+
   const speculative = parallel && visibleCursor ? new AbortController() : undefined
   try {
     const firstRequest = loadPage("", signal)
@@ -179,6 +288,7 @@ export async function probeMailPages(
       // 首页已经拿到。沿新游标只补到可见页，整条链就绪后再一次性发布。
       const pages = [first]
       const pageParams = [""]
+      const seen = new Set(pageParams)
       const last = clampPageIndex(pageIndex, current.pages.length)
       const query = client.getQueryCache().find({ queryKey, exact: true })
       for (let index = 1; index < current.pages.length; index++) {
@@ -197,23 +307,28 @@ export async function probeMailPages(
         }
         page ??= await loadPage(param, signal)
         if (!stillCurrent()) return
+        // loadPage 只认识本次请求的游标。整链发布前拦住跨页循环，
+        // 包括可见末页刚好指回前页的情况，保留上一次可用的列表。
+        seen.add(param)
+        if (page.nextCursor && seen.has(page.nextCursor)) return
         pages.push(page)
         pageParams.push(param)
       }
-      client.setQueryData(queryKey, { pages, pageParams })
+      client.setQueryData(queryKey, { pages: applyProbeFlags(pages, probe.flags), pageParams })
       return
     }
     if (first === current.pages[0] && visible === previous) return
     const pages = current.pages.slice()
     pages[0] = first
     if (visible !== previous) pages[pageIndex] = visible
-    client.setQueryData(queryKey, { ...current, pages })
+    client.setQueryData(queryKey, { ...current, pages: applyProbeFlags(pages, probe.flags) })
   } catch (error) {
     // Failed probes from a superseded cache snapshot must not trigger a retry
     // against newer data or interrupt an in-progress page load.
     if (stillCurrent()) throw error
   } finally {
     // A failed head or a changed cursor can leave the speculative read unused.
+    active.delete(probe)
     speculative?.abort()
   }
 }

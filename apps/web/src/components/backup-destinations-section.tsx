@@ -21,12 +21,8 @@ import {
   Trash2,
   type LucideIcon,
 } from "lucide-react"
-import {
-  api,
-  type BackupDestination,
-  type BackupDestinationPayload,
-  type BackupUploadJob,
-} from "@/lib/api"
+import { backupApi } from "@/lib/backup-api"
+import type { BackupDestination, BackupDestinationPayload, BackupUploadJob } from "@/lib/api-types"
 import { uiMessage, uiText, useLanguage } from "@/lib/language"
 import { errorMessage } from "@/lib/ui-errors"
 import { cn, formatDateTime } from "@/lib/utils"
@@ -104,7 +100,7 @@ export function BackupDestinationsSection() {
   const allowed = me.data?.user.role === "admin"
   const destinations = useQuery({
     queryKey: ["admin", "backup-destinations", me.data?.user.id],
-    queryFn: api.backupDestinations,
+    queryFn: backupApi.backupDestinations,
     enabled: allowed,
     retry: false,
   })
@@ -207,8 +203,8 @@ export function BackupDestinationsSection() {
     void perform(
       () =>
         editor.item
-          ? api.updateBackupDestination(editor.item.id, payload)
-          : api.createBackupDestination(payload),
+          ? backupApi.updateBackupDestination(editor.item.id, payload)
+          : backupApi.createBackupDestination(payload),
       !editor.item
     )
   }
@@ -216,7 +212,7 @@ export function BackupDestinationsSection() {
   function toggle(item: BackupDestination) {
     if (!data) return
     void perform(() =>
-      api.updateBackupDestination(item.id, {
+      backupApi.updateBackupDestination(item.id, {
         revision: data.revision,
         name: item.name,
         type: item.type,
@@ -686,7 +682,9 @@ export function BackupDestinationsSection() {
                   setError("备份配置已变化，请重新打开后重试")
                   return
                 }
-                void perform(() => api.deleteBackupDestination(deletion.item.id, data.revision))
+                void perform(() =>
+                  backupApi.deleteBackupDestination(deletion.item.id, data.revision)
+                )
               }}
             >
               {uiText(pending ? "处理中..." : "删除")}

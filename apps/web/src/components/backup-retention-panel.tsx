@@ -1,5 +1,6 @@
 import * as React from "react"
-import { type BackupDestination, api } from "@/lib/api"
+import { backupApi } from "@/lib/backup-api"
+import type { BackupDestination } from "@/lib/api-types"
 import { type UiText, uiMessage, uiText, useLanguage } from "@/lib/language"
 import { errorMessage } from "@/lib/ui-errors"
 import { Badge } from "@/components/ui/badge"
@@ -67,7 +68,7 @@ export function BackupRetentionPanel({
     setPending(true)
     setError("")
     try {
-      await api.updateBackupRetention(editor.destinationId, {
+      await backupApi.updateBackupRetention(editor.destinationId, {
         revision: editor.revision,
         keepLast: Number(value),
         confirm: confirmed,

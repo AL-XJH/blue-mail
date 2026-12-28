@@ -1,5 +1,6 @@
 import { type UiText, uiText, useLanguage as useUiLanguage } from "@/lib/language"
 import * as React from "react"
+import { Inbox } from "lucide-react"
 import type { Mailbox } from "@/lib/api"
 import { Label } from "@/components/ui/label"
 import { DirectorySelect } from "@/components/ui/directory-select"
@@ -60,8 +61,14 @@ export function EmptyState({ text }: { text: string }) {
   useUiLanguage()
 
   return (
-    <div className="rounded-xl border border-dashed border-border/80 bg-muted/20 p-8 text-center text-sm text-muted-foreground">
-      {uiText(text)}
+    <div className="flex flex-col items-center gap-3 rounded-lg border border-dashed border-border bg-muted/20 px-4 py-7 text-center text-sm leading-6 text-muted-foreground">
+      <span
+        aria-hidden="true"
+        className="grid size-10 place-items-center rounded-lg border border-border/80 bg-card shadow-[var(--control-shadow)]"
+      >
+        <Inbox className="size-5" />
+      </span>
+      <span className="max-w-sm text-pretty wrap-anywhere">{uiText(text)}</span>
     </div>
   )
 }

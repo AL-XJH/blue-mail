@@ -29,6 +29,12 @@ import (
 
 var errInvalid = errors.New("restore staging is unsafe, incomplete, changed, or unsupported")
 
+// Literal, case-sensitive GLOB prefixes let SQLite use the binary primary
+// key for both the preflight count and deletion, including an empty suffix.
+const restoreRuntimePredicate = ` WHERE "key" IN ('backup.queue.v1','backup.schedules.v1')
+ OR "key" GLOB 'backup.job.v1.*' OR "key" GLOB 'backup.drive.oauth.v1.*'
+ OR "key" GLOB 'backup.transfer.v1.*' OR "key" GLOB 'backup.discovery.v1.*'`
+
 const reportName = "data/" + backup.RestoreOnlineReportName
 const sourceReportName = "data/restore-source-report.json"
 const preparedMarkerName = "data/" + backup.RestoreActivationMarkerName
@@ -625,23 +631,9 @@ func remapDatabase(ctx context.Context, database string, report collectionReport
 	if err := checkDatabase(ctx, db); err != nil {
 		return plan, err
 	}
-	for _, table := range []string{"messages", "attachments", "send_queue", "scheduled_sends"} {
-		var kind, schema string
-		if err := db.QueryRowContext(ctx, "SELECT type,sql FROM sqlite_schema WHERE name=?", table).Scan(&kind, &schema); err != nil || kind != "table" || !strings.HasPrefix(strings.ToLower(schema), "create table ") {
-			return plan, errInvalid
-		}
-	}
-	optionalTables := map[string]bool{}
-	for _, table := range []string{"sessions", "login_challenges", "api_tokens", "local_delivery_jobs", "status_webhook_outbox", "telegram_notification_outbox", "system_settings"} {
-		var name, kind, schema string
-		err := db.QueryRowContext(ctx, "SELECT name,type,sql FROM sqlite_schema WHERE name=? COLLATE NOCASE", table).Scan(&name, &kind, &schema)
-		if errors.Is(err, sql.ErrNoRows) {
-			continue
-		}
-		if err != nil || name != table || kind != "table" || !strings.HasPrefix(strings.ToLower(schema), "create table ") {
-			return plan, errInvalid
-		}
-		optionalTables[table] = true
+	tables, err := restoreTables(ctx, db)
+	if err != nil {
+		return plan, err
 	}
 	if err := checkTriggers(ctx, db); err != nil {
 		return plan, err
@@ -668,7 +660,7 @@ func remapDatabase(ctx context.Context, database string, report collectionReport
 	if err != nil {
 		return plan, err
 	}
-	if optionalTables["local_delivery_jobs"] {
+	if tables["local_delivery_jobs"] {
 		plan.LocalDelivery, err = pauseWork(ctx, tx, "local_delivery_jobs", []string{"queued", "sending"}, []string{"delivered", "failed", "canceled", "restore_paused"}, "restore_paused", limits.MaxEntries)
 		if err != nil {
 			return plan, err
@@ -681,11 +673,11 @@ func remapDatabase(ctx context.Context, database string, report collectionReport
 		{"sessions", "", "DELETE FROM sessions", &plan.SessionsRevoked},
 		{"login_challenges", "", "DELETE FROM login_challenges", &plan.LoginChallengesRevoked},
 		{"api_tokens", " WHERE disabled IS NOT 1", "UPDATE api_tokens SET disabled=1 WHERE disabled IS NOT 1", &plan.APITokensDisabled},
-		{"system_settings", ` WHERE "key" IN ('backup.queue.v1','backup.schedules.v1') OR substr("key",1,14)='backup.job.v1.' OR substr("key",1,22)='backup.drive.oauth.v1.' OR substr("key",1,19)='backup.transfer.v1.' OR substr("key",1,20)='backup.discovery.v1.'`, `DELETE FROM system_settings WHERE "key" IN ('backup.queue.v1','backup.schedules.v1') OR substr("key",1,14)='backup.job.v1.' OR substr("key",1,22)='backup.drive.oauth.v1.' OR substr("key",1,19)='backup.transfer.v1.' OR substr("key",1,20)='backup.discovery.v1.'`, &plan.BackupRuntimeSettingsRemoved},
+		{"system_settings", restoreRuntimePredicate, "DELETE FROM system_settings" + restoreRuntimePredicate, &plan.BackupRuntimeSettingsRemoved},
 		{"status_webhook_outbox", " WHERE delivered_at IS NULL", "UPDATE status_webhook_outbox SET next_attempt_at='9999-12-31T23:59:59Z' WHERE delivered_at IS NULL", &plan.WebhookNotificationsHeld},
 		{"telegram_notification_outbox", " WHERE delivered_at IS NULL", "UPDATE telegram_notification_outbox SET next_attempt_at='9999-12-31T23:59:59Z' WHERE delivered_at IS NULL", &plan.TelegramNotificationsHeld},
 	} {
-		if !optionalTables[change.table] {
+		if !tables[change.table] {
 			continue
 		}
 		if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+change.table+change.predicate).Scan(change.count); err != nil || *change.count < 0 || *change.count > limits.MaxEntries {
@@ -712,6 +704,32 @@ func pauseWork(ctx context.Context, tx *sql.Tx, table string, active, terminal [
 		return nil, errInvalid
 	}
 	return counts, nil
+}
+
+// Inspect the catalog once. NOCASE also finds differently cased aliases
+// that SQLite would resolve during writes. Require the canonical name and
+// an ordinary table even for optional runtime data from older snapshots.
+func restoreTables(ctx context.Context, db *sql.DB) (map[string]bool, error) {
+	rows, err := db.QueryContext(ctx, `SELECT name,type,substr(sql,1,13) FROM sqlite_schema
+  WHERE name COLLATE NOCASE IN ('messages','attachments','send_queue','scheduled_sends',
+    'sessions','login_challenges','api_tokens','local_delivery_jobs',
+    'status_webhook_outbox','telegram_notification_outbox','system_settings')`)
+	if err != nil {
+		return nil, errInvalid
+	}
+	defer rows.Close()
+	found := make(map[string]bool, 11)
+	for rows.Next() {
+		var name, kind, prefix string
+		if rows.Scan(&name, &kind, &prefix) != nil || name != strings.ToLower(name) || found[name] || kind != "table" || strings.ToLower(prefix) != "create table " {
+			return nil, errInvalid
+		}
+		found[name] = true
+	}
+	if rows.Err() != nil || !found["messages"] || !found["attachments"] || !found["send_queue"] || !found["scheduled_sends"] {
+		return nil, errInvalid
+	}
+	return found, nil
 }
 
 func checkDatabase(ctx context.Context, db *sql.DB) error {

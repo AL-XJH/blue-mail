@@ -1,11 +1,13 @@
 import * as React from "react"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { Check, Copy, KeyRound, Pencil, RefreshCcw, ShieldCheck } from "lucide-react"
-import { api, type BackupDriveClientConfiguration } from "@/lib/api"
+import { backupApi } from "@/lib/backup-api"
+import type { BackupDriveClientConfiguration } from "@/lib/api-types"
 import { copyToClipboard } from "@/lib/clipboard"
 import { uiText, useLanguage } from "@/lib/language"
 import { ApiError, errorMessage } from "@/lib/ui-errors"
 import { cn } from "@/lib/utils"
+import { refreshAfterWrite } from "@/lib/query-cache"
 import { useMinSpin } from "@/lib/use-min-spin"
 import { StatusBadge } from "@/components/status-badge"
 import { Badge } from "@/components/ui/badge"
@@ -46,7 +48,7 @@ export function BackupDriveClientSettings({ userId }: { userId: string }) {
   const queryKey = ["admin", "backup-drive-client", userId]
   const configuration = useQuery({
     queryKey,
-    queryFn: api.backupDriveClientConfiguration,
+    queryFn: backupApi.backupDriveClientConfiguration,
     enabled: !!userId,
     retry: false,
   })
@@ -75,6 +77,14 @@ export function BackupDriveClientSettings({ userId }: { userId: string }) {
     }
   }
 
+  function refreshDrive() {
+    return Promise.all([
+      refreshAfterWrite(queryClient, queryKey),
+      refreshAfterWrite(queryClient, ["admin", "backup-capabilities", userId]),
+      refreshAfterWrite(queryClient, ["admin", "backup-destinations", userId]),
+    ])
+  }
+
   async function submit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault()
     if (busy.current || !editor?.editable || !clientId.trim() || !editor.revision) return
@@ -84,31 +94,26 @@ export function BackupDriveClientSettings({ userId }: { userId: string }) {
     const secret = clientSecret
     const payload = { revision: editor.revision, clientId: clientId.trim(), clientSecret: secret }
     try {
-      await api.saveBackupDriveClientConfiguration(payload)
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey }),
-        queryClient.invalidateQueries({ queryKey: ["admin", "backup-capabilities", userId] }),
-        queryClient.invalidateQueries({ queryKey: ["admin", "backup-destinations", userId] }),
-      ])
+      await backupApi.saveBackupDriveClientConfiguration(payload)
+      await refreshDrive()
       setOpen(false)
       clearForm()
     } catch (cause) {
       setError(errorMessage(cause))
-      // 409 = 别人在这期间改过配置，我们手里的 revision 已经过期。重新取一次
-      // 并把编辑器刷到新快照，这样用户再点保存不会拿着旧 revision 反复撞。
-      if (cause instanceof ApiError && cause.status === 409) {
-        try {
-          const fresh = await configuration.refetch()
-          if (!fresh.isError && fresh.data) {
-            setEditor(fresh.data)
-            setClientId(fresh.data.clientId)
-          } else {
-            setEditor(null)
-          }
-        } catch {
-          setEditor(null)
-        }
+      // 无法确认是否已经更换客户端。回查版本和各地点授权状态，不复用本次密钥。
+      if (
+        !(cause instanceof ApiError) ||
+        [0, 408, 409].includes(cause.status) ||
+        cause.status >= 500
+      ) {
         setClientSecret("")
+        setEditor(null)
+        await refreshDrive()
+        const fresh = queryClient.getQueryState<BackupDriveClientConfiguration>(queryKey)
+        if (fresh?.status === "success" && !fresh.isInvalidated && fresh.data) {
+          setEditor(fresh.data)
+          setClientId(fresh.data.clientId)
+        }
       }
     } finally {
       payload.clientSecret = ""

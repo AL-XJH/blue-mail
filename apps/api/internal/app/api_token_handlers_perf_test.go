@@ -24,14 +24,21 @@ func BenchmarkAPITokenPage(b *testing.B) {
 	a, counts := countedAdminApp(b)
 	user := benchUser(b, a)
 	seedAPITokenPage(b, a, user)
-	for _, sortBy := range []string{"name", "createdAt"} {
-		b.Run(sortBy, func(b *testing.B) {
-			req := benchHandlerReq(b, user, "/api/me/api-tokens?sortBy="+sortBy+"&limit=20")
+	for _, tc := range []struct{ name, query string }{
+		{"name", "sortBy=name"}, {"createdAt", "sortBy=createdAt"},
+		{"used", "usage=used"}, {"scope", "scope=aliases:read"},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			req := benchHandlerReq(b, user, "/api/me/api-tokens?"+tc.query+"&limit=20")
+			want := `"total":2000`
+			if tc.name == "used" {
+				want = `"total":666`
+			}
 			*counts = adminSQLCounts{}
 			for b.Loop() {
 				w := httptest.NewRecorder()
 				a.handleListAPITokens(w, req)
-				if w.Code != 200 || !strings.Contains(w.Body.String(), `"total":2000`) {
+				if w.Code != 200 || !strings.Contains(w.Body.String(), want) {
 					b.Fatal(w.Code)
 				}
 			}
@@ -74,6 +81,59 @@ func TestAPITokenPageMatchesUnboundedInventory(t *testing.T) {
 			if !reflect.DeepEqual(page.Items, all.Items[first:end]) || page.Total != all.Total || page.HasMore != (end < all.Total) || !reflect.DeepEqual(page.StatusCounts, all.StatusCounts) {
 				t.Fatalf("%s offset=%d total=%d more=%v", q, offset, page.Total, page.HasMore)
 			}
+		}
+	}
+}
+
+func TestAPITokenUsageScopePages(t *testing.T) {
+	a, counts := countedAdminApp(t)
+	user := benchUser(t, a)
+	stamp := "2025-02-01T00:00:00Z"
+	const read = `["messages:read"]`
+	for i, row := range []struct {
+		used   any
+		scopes string
+	}{
+		{nil, read}, {"", read}, {"bad", read}, {stamp, `["*"]`},
+		{stamp, `["aliases:read"]`}, {stamp, read}, {stamp, "not-json"}, {stamp, read},
+	} {
+		id := strconv.Itoa(i)
+		if _, err := a.db.Exec(`INSERT INTO api_tokens(id,user_id,name,token_hash,last_used_at,expires_at,disabled,scopes_json,created_at,updated_at) VALUES(?,?,?,?,?,'2099-01-01T00:00:00Z',0,?,?,?)`, id, user.ID, id, hashToken(id), row.used, row.scopes, stamp, stamp); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		query, ids string
+		total      int
+	}{
+		{"usage=unused", "10", 2}, {"usage=used&offset=1&limit=1", "5", 3},
+		{"lastUsedFrom=" + stamp, "753", 3}, {"usage=unused&lastUsedFrom=" + stamp, "", 0},
+		{"sortOrder=asc&limit=1", "0", 6}, {"limit=1", "7", 6},
+	} {
+		*counts = adminSQLCounts{}
+		w := httptest.NewRecorder()
+		a.handleListAPITokens(w, benchHandlerReq(t, user, "/api/me/api-tokens?scope=messages:read&"+tc.query))
+		var page struct {
+			Items        []APIToken
+			Total        int
+			StatusCounts map[string]int
+		}
+		if w.Code != 200 || counts.reads != 1 || json.Unmarshal(w.Body.Bytes(), &page) != nil || page.Total != tc.total || page.StatusCounts["active"] != tc.total {
+			t.Fatalf("%s status=%d reads=%d total=%d", tc.query, w.Code, counts.reads, page.Total)
+		}
+		ids := ""
+		for _, item := range page.Items {
+			ids += item.ID
+			want := "messages:read"
+			if item.ID == "3" {
+				want = "*"
+			}
+			if len(item.Scopes) != 1 || item.Scopes[0] != want {
+				t.Fatalf("wrong scopes for %s", item.ID)
+			}
+		}
+		if ids != tc.ids {
+			t.Errorf("%s got %q, want %q", tc.query, ids, tc.ids)
 		}
 	}
 }

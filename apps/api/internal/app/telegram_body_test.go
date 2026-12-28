@@ -92,14 +92,25 @@ func TestTelegramCardCarriesBodyInQuote(t *testing.T) {
 		t.Fatalf("卡片应只有一条，实际 %d", len(parts))
 	}
 	card := parts[0]
-	if !strings.HasPrefix(card, "<b>主题</b>\n<code>Sender</code>\n") {
+	if !strings.HasPrefix(card, "<b>主题</b>\nSender\n\n") {
 		t.Fatalf("卡片标题/发件人不对：%q", card)
 	}
 	if !strings.Contains(card, "<blockquote>这段正文应该出现在推送卡片里") {
 		t.Fatalf("正文没有进引用块：%q", card)
 	}
-	if !strings.HasSuffix(card, "</blockquote>\n<code>12/04 10:53</code>") {
+	if !strings.HasSuffix(card, "</blockquote>\n<i>12/04 10:53</i>") {
 		t.Fatalf("卡片尾部时间不对：%q", card)
+	}
+}
+
+func TestTelegramCardWithoutBodyKeepsMetadataCompact(t *testing.T) {
+	pinRuleDateZoneUTC(t)
+	card := telegramCardHTML(telegramMessageContent{
+		Subject: "更新 & 提醒", From: "研发 & 支持", Body: " \n ", ReceivedAt: "2026-12-04T10:53:21Z",
+	}, false)
+	want := "<b>更新 &amp; 提醒</b>\n研发 &amp; 支持\n<i>12/04 10:53</i>"
+	if card != want || !telegramLooksLikeHTML(card) {
+		t.Fatalf("empty card = %q, want %q rendered as HTML", card, want)
 	}
 }
 

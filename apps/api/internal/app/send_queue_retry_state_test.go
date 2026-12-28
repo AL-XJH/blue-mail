@@ -2,11 +2,106 @@ package app
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"testing"
 	"time"
 )
+
+func TestSendQueuePermanentFailureNeverAutomaticallyRetries(t *testing.T) {
+	smtp := startQueueFakeSMTP(t)
+	smtp.setRcptCode("ok@example.test", 550)
+	a, id := queueFixture(t, smtp)
+	now := a.now().UTC()
+	a.setNow(func() time.Time { return now })
+	if err := a.processDueSendQueue(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if status, attempts, _, _ := queueRow(t, a, id); status != "failed" || attempts != 1 {
+		t.Fatalf("first attempt: status=%s count=%d", status, attempts)
+	}
+	// Simulate a clock jump before the retention job has run.
+	now = now.AddDate(2, 0, 0)
+	smtp.setRcptCode("ok@example.test", 250)
+	if ids, err := a.dueSendQueueIDs(t.Context()); err != nil || slices.Contains(ids, id) {
+		t.Errorf("permanent failure in worker poll: ids=%v err=%v", ids, err)
+	}
+	if _, err := a.claimSendQueueItem(t.Context(), id); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("claimed permanent failure: %v", err)
+	}
+	if _, accepted := smtp.snapshot(); accepted != 0 {
+		t.Fatal("permanent failure was automatically delivered")
+	}
+
+	ts, admin := loginTelegramTestAdmin(t, a)
+	defer ts.Close()
+	var page struct{ Items []AdminDeliveryQueueItem }
+	if code := admin.do("GET", "/api/admin/delivery-queue?queueId="+id+"&retryState=terminal", nil, &page); code != 200 || len(page.Items) != 1 || !page.Items[0].Retryable {
+		t.Fatalf("terminal page: code=%d items=%+v", code, page.Items)
+	}
+	if code := admin.do("POST", "/api/admin/delivery-queue/send/"+id+"/retry", nil, nil); code != 200 {
+		t.Fatalf("manual retry: code=%d", code)
+	}
+	if err := a.processDueSendQueue(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, accepted := smtp.snapshot(); accepted != 1 {
+		t.Fatalf("manual retry accepted=%d", accepted)
+	}
+}
+
+func TestSendQueueTerminalMigrationPreservesAttemptsAndBackoff(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	failedAt := time.Date(2023, 5, 1, 9, 0, 10, 120000000, time.UTC)
+	now := failedAt.AddDate(2, 0, 0)
+	a.setNow(func() time.Time { return now })
+	ctx := t.Context()
+	for _, tc := range []struct {
+		id    string
+		delay time.Duration
+		fixed bool
+	}{
+		{"legacy-terminal", 365 * 24 * time.Hour, false},
+		{"mixed-precision-terminal", 365 * 24 * time.Hour, true},
+		{"legacy-backoff", 6 * time.Hour, false},
+	} {
+		id := tc.id
+		insertQueueRowForTest(t, a, id, sendQueueStatusFailed, "YWJj", "prior SMTP failure", failedAt)
+		next := failedAt.Add(tc.delay).Format(time.RFC3339Nano)
+		if tc.fixed {
+			next = queueTimestamp(failedAt.Add(tc.delay))
+		}
+		if _, err := a.db.ExecContext(ctx, "UPDATE send_queue SET attempt_count=1,next_attempt_at=? WHERE id=?", next, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := a.db.ExecContext(ctx, "DELETE FROM system_settings WHERE key='sendQueueTerminalScheduleV1'"); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		if err := a.migrateQueueLeases(ctx); err != nil {
+			t.Fatal(err)
+		}
+		ids, err := a.dueSendQueueIDs(ctx)
+		if err != nil || !slices.Equal(ids, []string{"legacy-backoff"}) {
+			t.Fatalf("after migration %d: due=%v err=%v", i+1, ids, err)
+		}
+		for _, id := range []string{"legacy-terminal", "mixed-precision-terminal", "legacy-backoff"} {
+			wantNext := parseTime(sendQueueNoAutoRetryAt)
+			if id == "legacy-backoff" {
+				wantNext = failedAt.Add(6 * time.Hour)
+			}
+			status, attempts, reason, next := queueRow(t, a, id)
+			if status != sendQueueStatusFailed || attempts != 1 || reason != "prior SMTP failure" || !next.Equal(wantNext) {
+				t.Fatalf("%s: status=%s attempts=%d reason=%s next=%v", id, status, attempts, reason, next)
+			}
+		}
+	}
+}
 
 // 前端以前只看 status='failed'：退避重试中的行被写成「已停止自动重试」，
 // 而尝试次数耗尽 / 永久 5xx 的终态行与它长得一模一样。这里锁住服务端给出的

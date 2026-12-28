@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 
@@ -128,6 +129,9 @@ func (a *App) deleteBackupUpload(ctx context.Context, id string) error {
 		if err := a.deleteBackupJobObject(ctx, job, result); err != nil {
 			return err
 		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 	}
 	return a.deleteBackupJobRecord(ctx, job)
 }
@@ -176,20 +180,9 @@ func (a *App) deleteBackupJobObject(ctx context.Context, job backupJob, result s
 			return errBackupDeleteTarget
 		}
 	}
-	mark := func(state string) error {
-		return a.mutateBackupDeletion(ctx, job.ID, func(current *backupJob) error {
-			if !backupJobTerminal(current.Status) {
-				return errBackupJobActive
-			}
-			if !sameBackupAttempt(job, *current) {
-				return errBackupConflict
-			}
-			return current.recordPrune(target.ID, backupPruned{State: state, At: a.now().UTC(), JobID: job.ID})
-		})
-	}
 	// Record the delete intent first: a crash between remote delete and row
 	// removal must leave a receipt that keeps the job row alive.
-	if err := mark("pending"); err != nil {
+	if err := a.mutateBackupDeletion(ctx, job, target.ID, "pending"); err != nil {
 		return err
 	}
 	// DeleteVerifiedGuarded already performs the full readback (age header,
@@ -221,18 +214,24 @@ func (a *App) deleteBackupJobObject(ctx context.Context, job backupJob, result s
 		}
 		return ctx.Err()
 	}
+	state := "deleted"
 	if err := remove(ctx, record.Config, result.ObjectKey, job.Artifact.SHA256, job.Artifact.Bytes, credentials, guard); err != nil {
 		if errors.Is(err, errBackupDeleteTarget) || errors.Is(err, errBackupConflict) || errors.Is(err, errBackupJobActive) {
 			return err
 		}
 		if errors.Is(err, storage.ErrRemoteObjectMissing) {
-			return mark("missing")
+			state = "missing"
+		} else {
+			// Keep the errors.Is contract for the HTTP mapping while making the
+			// underlying cause visible in the "backup delete failed" log line.
+			return fmt.Errorf("%w: %v", errBackupDeleteRemote, err)
 		}
-		// Keep the errors.Is contract for the HTTP mapping while making the
-		// underlying cause visible in the "backup delete failed" log line.
-		return fmt.Errorf("%w: %v", errBackupDeleteRemote, err)
 	}
-	return mark("deleted")
+	// The provider confirmed the outcome. Save the receipt even if the
+	// request ended, so a retry can skip this copy.
+	finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	return a.mutateBackupDeletion(finish, job, target.ID, state)
 }
 
 // Disabled S3 and WebDAV destinations remain deletable. Drive refresh
@@ -259,18 +258,50 @@ func (a *App) resolveBackupDeletionTarget(ctx context.Context, vault backupDesti
 	return backupTarget{}, backupDestinationRecord{}, false
 }
 
-func (a *App) mutateBackupDeletion(ctx context.Context, id string, change func(*backupJob) error) error {
+func (a *App) mutateBackupDeletion(ctx context.Context, planned backupJob, target, state string) error {
+	id := planned.ID
+	starting := state == "pending"
 	for range 5 {
-		_, registryRaw, err := a.backupDeletionGuard(ctx, id)
-		if err != nil {
-			return err
+		var registryRaw string
+		if starting {
+			var err error
+			_, registryRaw, err = a.backupDeletionGuard(ctx, id)
+			if err != nil {
+				return err
+			}
 		}
 		job, raw, err := a.backupReadJob(ctx, id)
 		if err != nil {
 			return err
 		}
-		if err := change(&job); err != nil {
+		if !backupJobTerminal(job.Status) {
+			return errBackupJobActive
+		}
+		if !sameBackupAttempt(planned, job) {
+			return errBackupConflict
+		}
+		if !starting {
+			// Only settle this copy's existing intent. A restore may already
+			// hold a lease for another copy and does not need to be blocked.
+			previous := job.Pruned[target]
+			if backupPrunedTerminal(previous.State) {
+				return nil
+			}
+			if previous.State != "pending" || previous.JobID != id {
+				return errBackupConflict
+			}
+		}
+		if err := job.recordPrune(target, backupPruned{State: state, At: a.now().UTC(), JobID: id}); err != nil {
 			return err
+		}
+		if !starting {
+			// Admission also compares and reseals this row. Retry on that
+			// change without touching the restore lease or other copy receipts.
+			err = a.backupCAS(ctx, a.db, backupJobPrefix+id, raw, job)
+			if !errors.Is(err, errBackupConflict) {
+				return err
+			}
+			continue
 		}
 		tx, err := a.db.BeginTx(ctx, nil)
 		if err != nil {
@@ -369,8 +400,24 @@ func (a *App) deleteBackupJobRows(ctx context.Context, id, raw string) error {
 	return tx.Commit()
 }
 
+// SQLite LIKE uses ASCII case folding. Only index discovery pages and
+// transfer checkpoints, keeping other settings out of the NOCASE index.
+const sqliteBackupChildPredicate = "(substr(key,1,length('" + backupDiscoveryPrefix + "'))='" + backupDiscoveryPrefix + "' COLLATE NOCASE OR " +
+	"substr(key,1,length('" + backupTransferPrefix + "'))='" + backupTransferPrefix + "' COLLATE NOCASE)"
+
+func backupChildDeleteSQL(driver string) string {
+	match := keyColumnSQL(driver) + " LIKE ? ESCAPE '!'"
+	if driver == databaseDriverSQLite {
+		// Independent subqueries keep both prefix searches on the partial index.
+		lookup := "SELECT key FROM system_settings WHERE " + sqliteBackupChildPredicate + " AND " + match
+		return "DELETE FROM system_settings WHERE key IN (" + lookup + " UNION ALL " + lookup + ")"
+	}
+	return "DELETE FROM system_settings WHERE " + match + " OR " + match
+}
+
 func (a *App) deleteBackupJobRowsTx(ctx context.Context, tx *sql.Tx, id, raw string) error {
-	column := keyColumnSQL(a.config().DBDriver)
+	driver := a.config().DBDriver
+	column := keyColumnSQL(driver)
 	result, err := tx.ExecContext(ctx, "DELETE FROM system_settings WHERE "+column+"=? AND value=?", backupJobPrefix+id, raw)
 	if err != nil {
 		return err
@@ -384,10 +431,6 @@ func (a *App) deleteBackupJobRowsTx(ctx context.Context, tx *sql.Tx, id, raw str
 	}
 	// Job IDs contain a literal underscore, a wildcard in SQL LIKE.
 	suffix := strings.ReplaceAll(id, "_", "!_") + ".%"
-	for _, prefix := range []string{backupDiscoveryPrefix, backupTransferPrefix} {
-		if _, err := tx.ExecContext(ctx, "DELETE FROM system_settings WHERE "+column+" LIKE ? ESCAPE '!'", prefix+suffix); err != nil {
-			return err
-		}
-	}
-	return nil
+	_, err = tx.ExecContext(ctx, backupChildDeleteSQL(driver), backupDiscoveryPrefix+suffix, backupTransferPrefix+suffix)
+	return err
 }

@@ -62,14 +62,37 @@ test("a failed route updates network guidance without reloading or stealing focu
   await act(() => root.render(h(RootErrorBoundary, null, h(Failure))))
   const title = host.querySelector("h1")
   assert.equal(title.textContent, "网络已断开，请联网后重新加载")
+  const retry = () => host.querySelector('input[type="checkbox"]')
+  assert.equal(retry().checked, false)
+  await act(() => retry().click())
+  assert.equal(retry().checked, true)
+  await act(() => retry().click())
   const reload = host.querySelector("button")
   reload.focus()
   online = true
   await act(() => window.dispatchEvent(new Event("online")))
   assert.equal(title.textContent, "页面资源加载失败，请重新加载")
+  assert.equal(retry(), null)
   assert.equal(document.activeElement, reload)
   assert.ok(!host.textContent.includes("private details"))
   online = false
   await act(() => window.dispatchEvent(new Event("offline")))
   assert.equal(title.textContent, "网络已断开，请联网后重新加载")
+  assert.equal(retry().checked, false)
+})
+
+test("offline retry is limited to fatal chunk errors and never offered over an editor", async (t) => {
+  t.mock.getter(window.navigator, "onLine", () => false)
+  const host = document.getElementById("root")
+  const root = createRoot(host, { onCaughtError() {} })
+  t.after(() => act(() => root.unmount()))
+  function Failure({ message }) {
+    throw new Error(message)
+  }
+  await act(() => root.render(h(RootErrorBoundary, null, h(Failure, { message: "render failed" }))))
+  assert.equal(host.querySelector("h1").textContent, "页面加载失败")
+  assert.equal(host.querySelector("input"), null)
+  await act(() => root.render(h(GlobalEffectsBoundary, null, h(Failure, { message: "ChunkLoadError" }))))
+  assert.ok(host.querySelector('[role="alert"]'))
+  assert.equal(host.querySelector("input"), null)
 })

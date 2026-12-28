@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"net/mail"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -320,7 +321,7 @@ func TestBackupDraftSnapshotReads(t *testing.T) {
 	for _, tc := range []struct {
 		attached bool
 		want     int
-	}{{false, 3}, {true, 4}} {
+	}{{false, 2}, {true, 3}} {
 		f := currentDraftFixture(t, tc.attached)
 		snapshot := &countedDraftSnapshot{DB: f.frozen}
 		data, err := rebuildBackupDraft(t.Context(), snapshot, backupDraftFixtureID, f.dataDir, f.staged, 1<<20)
@@ -344,4 +345,76 @@ func TestBackupDraftBoundsThreadHeadersBeforeReadingBody(t *testing.T) {
 	if !errors.Is(err, errBackupDraftLimit) || snapshot.reads != 1 {
 		t.Fatalf("reads=%d err=%v", snapshot.reads, err)
 	}
+}
+
+func TestBackupDraftPreflightRejectsUnsafeAttachmentBeforeBody(t *testing.T) {
+	for _, change := range []string{
+		"size_bytes=-1", "size_bytes=524289", "filename=hex(zeroblob(2049))", "content_type=hex(zeroblob(2049))", "storage_path=hex(zeroblob(2049))",
+	} {
+		f := backupDraftFixture(t, func(db *sql.DB, _ string) {
+			if _, err := db.Exec("ALTER TABLE messages ADD COLUMN reply_to TEXT DEFAULT ''; ALTER TABLE messages ADD COLUMN in_reply_to TEXT DEFAULT ''; ALTER TABLE messages ADD COLUMN msg_references TEXT DEFAULT ''; UPDATE attachments SET " + change); err != nil {
+				t.Fatal(err)
+			}
+		})
+		snapshot := &countedDraftSnapshot{DB: f.frozen}
+		_, err := rebuildBackupDraft(t.Context(), snapshot, backupDraftFixtureID, f.dataDir, f.staged, 1<<20)
+		if !errors.Is(err, errBackupDraftLimit) || snapshot.reads != 1 {
+			t.Fatalf("%s: reads=%d err=%v", change, snapshot.reads, err)
+		}
+	}
+}
+
+func TestBackupDraftPostgresSnapshotWithThreadColumns(t *testing.T) {
+	conn, count := isolatedPostgresSchema(t)
+	ctx := t.Context()
+	for _, stmt := range []string{
+		// The base external schema only includes thread_id. Exercise snapshots
+		// that also have the three MIME header columns.
+		`ALTER TABLE messages ADD COLUMN reply_to TEXT, ADD COLUMN in_reply_to TEXT, ADD COLUMN msg_references TEXT`,
+		`INSERT INTO users(id,email,display_name,role,password_hash,created_at,updated_at) VALUES('u','user@example.test','','user','','','')`,
+		`INSERT INTO domains(id,name,dkim_selector,dkim_public_key,dkim_private_key,created_at,updated_at) VALUES('d','example.test','','','','','')`,
+		`INSERT INTO mailboxes(id,user_id,domain_id,local_part,address,display_name,password_hash,created_at,updated_at) VALUES('mb','u','d','user','user@example.test','','','','')`,
+		`INSERT INTO folders(id,mailbox_id,name,role,created_at) VALUES('f','mb','Drafts','drafts','')`,
+		`INSERT INTO messages(id,mailbox_id,folder_id,message_uid,message_id,subject,from_addr,to_addrs,sent_at,received_at,snippet,body_text,body_html,created_at,updated_at)
+  VALUES('msg','mb','f','uid','<draft@example.test>','draft','user@example.test','["to@example.test"]','2026-01-01T12:00:00Z','','','hello','','','')`,
+	} {
+		if _, err := conn.ExecContext(ctx, stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dataDir := t.TempDir()
+	staged, err := os.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer staged.Close()
+	check := func(wantReply string) {
+		t.Helper()
+		tx, err := conn.BeginTx(ctx, &sql.TxOptions{ReadOnly: true, Isolation: sql.LevelRepeatableRead})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback()
+		header, err := nativeSchemaHeader(ctx, tx, databaseDriverPostgres)
+		if err != nil {
+			t.Fatal(err)
+		}
+		*count = 0
+		data, err := rebuildBackupDraft(ctx, tx, "msg", dataDir, staged, 1<<20, header.Driver)
+		if err != nil || *count != 2 {
+			t.Fatalf("draft snapshot: queries=%d err=%v", *count, err)
+		}
+		msg, err := mail.ReadMessage(bytes.NewReader(data))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := msg.Header.Get("Reply-To"); got != wantReply {
+			t.Fatalf("Reply-To = %q, want %q", got, wantReply)
+		}
+	}
+	check("")
+	if _, err := conn.ExecContext(ctx, "UPDATE messages SET reply_to='reply@example.test' WHERE id='msg'"); err != nil {
+		t.Fatal(err)
+	}
+	check("reply@example.test")
 }

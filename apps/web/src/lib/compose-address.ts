@@ -91,9 +91,15 @@ export function recipientKey(address: string): string {
   return mailboxAddressKey(inside)
 }
 
+// 方向控制符可以改变可见的地址顺序，孤立代理码元跨 JSON 边界后会变成
+// 替换字符。整项提示用户修正，不能删掉字符后寄到另一个地址。
+export function unsafeRecipientText(value: string) {
+  return /[\p{Bidi_Control}\p{Cs}]|(?!\t)\p{Cc}/u.test(value)
+}
+
 // 分别发送要在发出第一封前校验整组。引号内的尖括号只属于显示名。
 export function isPlausibleRecipient(raw: string): boolean {
-  if (/[\r\n]/.test(raw)) return false
+  if (unsafeRecipientText(raw)) return false
   const value = raw.trim()
   const open = value.lastIndexOf("<")
   let address = value

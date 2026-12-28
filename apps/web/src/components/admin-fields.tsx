@@ -1,3 +1,5 @@
+import { CircleAlert, Inbox, LoaderCircle } from "lucide-react"
+import { cn } from "@/lib/utils"
 import { Skeleton } from "@/components/ui/skeleton"
 import { uiText, useLanguage as useUiLanguage } from "@/lib/language"
 import * as React from "react"
@@ -6,10 +8,10 @@ export function InfoLine({ label, value }: { label: string; value: React.ReactNo
   useUiLanguage()
 
   return (
-    <div className="flex items-center justify-between gap-3 rounded-lg bg-muted/30 px-3 py-2">
-      <span className="text-muted-foreground">{uiText(label)}</span>
+    <div className="flex min-w-0 flex-wrap items-baseline justify-between gap-x-3 gap-y-1 rounded-lg bg-muted/50 px-3 py-2.5 text-sm">
+      <span className="shrink-0 text-muted-foreground">{uiText(label)}</span>
       <span
-        className="min-w-0 truncate font-medium tabular-nums text-foreground"
+        className="min-w-0 max-w-full font-medium tabular-nums text-foreground [overflow-wrap:anywhere]"
         title={typeof value === "string" ? uiText(value) : undefined}
       >
         {typeof value === "string" ? uiText(value) : value}
@@ -18,23 +20,64 @@ export function InfoLine({ label, value }: { label: string; value: React.ReactNo
   )
 }
 
-export function Empty({ text }: { text: string }) {
+export function Empty({
+  text,
+  state = "empty",
+}: {
+  text: string
+  state?: "empty" | "loading" | "error"
+}) {
   useUiLanguage()
-
+  const loading = state === "loading"
+  const failed = state === "error"
+  const Icon = loading ? LoaderCircle : failed ? CircleAlert : Inbox
   return (
-    <div className="rounded-lg border border-dashed border-border/80 bg-muted/20 p-8 text-center text-sm text-muted-foreground">
-      {uiText(text)}
+    <div
+      role={loading ? "status" : undefined}
+      className={cn(
+        "flex items-center justify-center gap-3 rounded-lg border px-4 text-center text-sm leading-6",
+        state === "empty"
+          ? "flex-col border-dashed bg-muted/20 py-7 text-muted-foreground"
+          : "py-4",
+        loading && "border-brand/15 bg-brand-soft/40 text-brand-strong",
+        failed && "border-destructive/25 bg-destructive/5 text-destructive dark:text-rose-300"
+      )}
+    >
+      <span
+        aria-hidden="true"
+        className={cn(
+          "shrink-0",
+          state === "empty" &&
+            "grid size-10 place-items-center rounded-lg border border-border/80 bg-card shadow-[var(--control-shadow)]"
+        )}
+      >
+        <Icon className={cn("size-5", loading && "motion-safe:animate-spin")} />
+      </span>
+      <span className="min-w-0 wrap-anywhere text-pretty">{uiText(text)}</span>
     </div>
   )
 }
 
 export { PaginationBar } from "@/components/ui/pagination-bar"
 
-export function ListSkeleton() {
+export function ListSkeleton({ text = "加载中..." }: { text?: string }) {
   return (
-    <div className="space-y-3">
-      {Array.from({ length: 3 }).map((_, idx) => (
-        <Skeleton key={idx} className="h-14 w-full" />
+    <div
+      role="status"
+      aria-busy="true"
+      className="@container divide-y divide-border/70 rounded-lg border border-border/80 bg-card px-4"
+    >
+      <span className="sr-only">{uiText(text)}</span>
+      {["w-1/3", "w-1/2", "w-2/5"].map((width) => (
+        <div key={width} aria-hidden="true" className="flex items-center gap-4 py-4">
+          <div className="min-w-0 flex-1 space-y-2">
+            <Skeleton className={"h-4 " + width} />
+            <Skeleton className="h-3 w-2/3" />
+          </div>
+          <Skeleton className="hidden h-3 w-1/4 @sm:block" />
+          <Skeleton className="h-5 w-14 shrink-0" />
+          <Skeleton className="size-8 shrink-0" />
+        </div>
       ))}
     </div>
   )

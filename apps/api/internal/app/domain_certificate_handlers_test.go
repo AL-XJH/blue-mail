@@ -2,13 +2,21 @@ package app
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"encoding/pem"
 	"errors"
+	"maps"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"blue-mail-api/internal/acmedns"
 )
@@ -36,7 +44,7 @@ func TestDomainCertificateACMERequiresEncryptionKey(t *testing.T) {
 	if err := a.saveDomainCertificateValues(t.Context(), map[string]string{certKeySource: certSourceACMEDNS}, a.now()); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.renewDomainCertificate(t.Context()); err == nil || !strings.Contains(err.Error(), "BLUE_MAIL_NOTIFICATION_SECRET_KEY") {
+	if _, err := a.renewDomainCertificate(t.Context()); err == nil || !strings.Contains(err.Error(), "BLUE_MAIL_NOTIFICATION_SECRET_KEY") {
 		t.Fatalf("renewal error: %v", err)
 	}
 }
@@ -128,10 +136,10 @@ func TestDomainCertificateRenewalSupersededDuringIssuance(t *testing.T) {
 				}
 				return &acmedns.Result{CertificatePEM: []byte("old chain"), PrivateKeyPEM: []byte("old key"), AccountKeyPEM: []byte("old account")}, nil
 			}
-			if err := a.issueDomainCertificate(t.Context(), true, issue); err != nil || called {
+			if _, err := a.issueDomainCertificate(t.Context(), true, issue); err != nil || called {
 				t.Fatal("auto-renew disabled", err)
 			}
-			if err := a.issueDomainCertificate(t.Context(), false, issue); err == nil || !called {
+			if _, err := a.issueDomainCertificate(t.Context(), false, issue); err == nil || !called {
 				t.Fatal("stale order accepted", err)
 			}
 			current, err := a.readCertificateSettings(t.Context())
@@ -172,10 +180,15 @@ func TestDomainCertificateFileRollback(t *testing.T) {
 		}
 	}
 	reject(manual)
-	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
-		t.Fatal("first failed installation left files", entries, err)
+	if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("failed settings write should precede TLS directory creation", err)
 	}
-	if err := writeTLSFiles(root, "previous chain", "previous key"); err != nil {
+	managed, err := openManagedTLSDir(root, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer managed.Close()
+	if err := writeManagedTLSPair(managed, "previous chain", "previous key"); err != nil {
 		t.Fatal(err)
 	}
 	check := func() {
@@ -192,8 +205,8 @@ func TestDomainCertificateFileRollback(t *testing.T) {
 	reject(domainCertificateUpdate{Source: certSourceNone})
 	check()
 	failure := errors.New("second file write failed")
-	err := a.commitDomainCertificate(t.Context(), nil, a.now(), func() error {
-		if err := writeFileReplace(filepath.Join(dir, "fullchain.pem"), []byte("partial"), 0644); err != nil {
+	err = a.commitDomainCertificate(t.Context(), nil, nil, a.now(), func(managed *os.Root) error {
+		if err := writeFileReplace(managed, "fullchain.pem", []byte("partial"), 0644); err != nil {
 			return err
 		}
 		return failure
@@ -202,13 +215,13 @@ func TestDomainCertificateFileRollback(t *testing.T) {
 		t.Fatal(err)
 	}
 	check()
-	if err := a.saveDomainCertificateValues(t.Context(), map[string]string{certKeySource: certSourceACMEDNS, certKeyACMEChallenge: "http-01"}, a.now()); err != nil {
+	if err := a.saveDomainCertificateValues(t.Context(), map[string]string{certKeySource: certSourceACMEDNS, certKeyACMEChallenge: "http-01", certKeyACMEDomain: a.config().PublicHostname}, a.now()); err != nil {
 		t.Fatal(err)
 	}
 	issue := func(context.Context, acmedns.Options) (*acmedns.Result, error) {
 		return &acmedns.Result{CertificatePEM: []byte(manual.CertificatePEM), PrivateKeyPEM: []byte(manual.PrivateKeyPEM), AccountKeyPEM: []byte("account")}, nil
 	}
-	if err := a.issueDomainCertificate(t.Context(), false, issue); err == nil {
+	if _, err := a.issueDomainCertificate(t.Context(), false, issue); err == nil {
 		t.Fatal("renewal unexpectedly persisted")
 	}
 	check()
@@ -223,5 +236,314 @@ func TestDomainCertificateFileRollback(t *testing.T) {
 	}
 	if info, err := os.Stat(filepath.Join(dir, "privkey.pem")); err != nil || info.Mode().Perm() != 0600 {
 		t.Fatal("wrong private key mode", err)
+	}
+}
+
+func TestDomainCertificateAutomaticRenewalChecksConfiguredDomain(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	now := a.now().UTC()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const original = "old.example.test"
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), DNSNames: []string{original}, NotBefore: now.Add(-time.Hour), NotAfter: now.Add(90 * 24 * time.Hour)}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	chain := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	if err := a.saveDomainCertificateValues(t.Context(), map[string]string{certKeyChainPEM: string(chain)}, now); err != nil {
+		t.Fatal(err)
+	}
+	enabled := true
+	req := domainCertificateUpdate{Source: certSourceACMEDNS, Domain: original, ACMEEmail: "admin@example.test", Challenge: "http-01", AutoRenew: &enabled}
+	for _, domain := range []string{original, "new.example.test"} {
+		req.Domain = domain
+		if w := updateTestCertificate(a, req); w.Code != 200 {
+			t.Fatal(w.Code)
+		}
+		called := ""
+		_, err := a.issueDomainCertificate(t.Context(), true, func(_ context.Context, opts acmedns.Options) (*acmedns.Result, error) {
+			called = opts.Domain
+			return nil, errors.New("test issuer stopped")
+		})
+		if domain == original && (called != "" || err != nil) {
+			t.Fatalf("valid certificate unexpectedly renewed: %v", err)
+		}
+		if domain != original && (called != domain || err == nil) {
+			t.Fatalf("old certificate suppressed order for %s: called=%q err=%v", domain, called, err)
+		}
+	}
+}
+
+func testCertificateSettings() map[string]string {
+	return map[string]string{certKeySource: certSourceACMEDNS, certKeyACMEChallenge: "http-01", certKeyACMEDomain: "mail.example.test", certKeyACMEEmail: "admin@example.test", certKeyACMEProvider: "", certKeyAutoRenew: "true", certKeyLastError: ""}
+}
+
+func BenchmarkDomainCertificateSettings(b *testing.B) {
+	a, counts := countedAdminApp(b)
+	values := testCertificateSettings()
+	*counts = adminSQLCounts{}
+	for b.Loop() {
+		if err := a.saveDomainCertificateValues(b.Context(), values, a.now()); err != nil {
+			b.Fatal(err)
+		}
+	}
+	b.ReportMetric(float64(counts.writes)/float64(b.N), "writes/op")
+}
+
+func TestDomainCertificateSettingsSingleWrite(t *testing.T) {
+	a, counts := countedAdminApp(t)
+	values := testCertificateSettings()
+	stamp := a.now().UTC()
+	for _, domain := range []string{"mail.example.test", "other.example.test"} {
+		values[certKeyACMEDomain] = domain
+		*counts = adminSQLCounts{}
+		if err := a.saveDomainCertificateValues(t.Context(), values, stamp); err != nil || counts.writes != 1 || counts.reads != 0 {
+			t.Fatal(err, counts)
+		}
+		stored, err := a.readCertificateSettings(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		for key, want := range values {
+			if got, ok := stored[key]; !ok || got != want {
+				t.Fatal("incorrect setting", key)
+			}
+		}
+	}
+	if _, err := a.db.Exec("CREATE TRIGGER reject_source BEFORE UPDATE ON system_settings WHEN NEW.key='tlsCertificateSource' BEGIN SELECT RAISE(FAIL,'synthetic'); END"); err != nil {
+		t.Fatal(err)
+	}
+	values[certKeyACMEDomain] = "rejected.example.test"
+	if err := a.saveDomainCertificateValues(t.Context(), values, stamp); err == nil {
+		t.Fatal("expected failure")
+	}
+	if stored, err := a.readCertificateSettings(t.Context()); err != nil || stored[certKeyACMEDomain] != "other.example.test" {
+		t.Fatal("partial update", err)
+	}
+}
+
+func TestDomainCertificateInstallationValidatesPairAndStoresOnlyCertificates(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	ctx := t.Context()
+	now := a.now().UTC().Truncate(time.Second)
+	host := a.config().PublicHostname
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyDER, err := x509.MarshalECPrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyPEM := string(pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}))
+	issueChain := func(start time.Time) string {
+		tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), DNSNames: []string{host}, NotBefore: start, NotAfter: start.Add(24 * time.Hour)}
+		der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
+	}
+	valid, future := issueChain(now), issueChain(now.Add(time.Hour))
+	req := domainCertificateUpdate{Source: certSourceManual, CertificatePEM: valid + keyPEM, PrivateKeyPEM: keyPEM}
+	if w := updateTestCertificate(a, req); w.Code != http.StatusOK {
+		t.Fatal(w.Code)
+	}
+	checkOriginal := func() {
+		t.Helper()
+		stored, err := a.readCertificateSettings(ctx)
+		if err != nil || stored[certKeyChainPEM] != strings.TrimSpace(valid) || a.openSettingSecret(stored[certKeyPrivateKey]) != strings.TrimSpace(keyPEM) {
+			t.Error("stored certificate pair changed or contains extra PEM data")
+		}
+		data, err := os.ReadFile(filepath.Join(a.config().DataDir, certFilesDirName, "fullchain.pem"))
+		if err != nil || string(data) != valid {
+			t.Error("installed certificate chain changed or contains extra PEM data")
+		}
+	}
+	checkOriginal()
+	req.CertificatePEM = future
+	if w := updateTestCertificate(a, req); w.Code != http.StatusBadRequest {
+		t.Errorf("future manual certificate returned %d", w.Code)
+	}
+	checkOriginal()
+	if err := a.saveDomainCertificateValues(ctx, map[string]string{certKeySource: certSourceACMEDNS, certKeyACMEChallenge: "http-01", certKeyACMEDomain: host}, now); err != nil {
+		t.Fatal(err)
+	}
+	for _, pair := range [][2]string{{future, keyPEM}, {valid, "invalid"}} {
+		_, err := a.issueDomainCertificate(ctx, false, func(context.Context, acmedns.Options) (*acmedns.Result, error) {
+			return &acmedns.Result{CertificatePEM: []byte(pair[0]), PrivateKeyPEM: []byte(pair[1])}, nil
+		})
+		if err == nil {
+			t.Error("unusable ACME pair installed")
+		}
+		checkOriginal()
+	}
+}
+
+func TestDomainCertificateUpdatesRequireManagedDirectory(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	manual := installTestDomainCertificate(t, a)
+	root := a.config().DataDir
+	dir := filepath.Join(root, certFilesDirName)
+	original := filepath.Join(root, "previous")
+	if err := os.Rename(dir, original); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(original, dir); err != nil {
+		t.Fatal(err)
+	}
+	check := func() {
+		t.Helper()
+		before, err := a.readCertificateSettings(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		key, err := os.Stat(filepath.Join(original, "privkey.pem"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, req := range []domainCertificateUpdate{manual, {Source: certSourceNone}} {
+			if w := updateTestCertificate(a, req); w.Code != http.StatusInternalServerError {
+				t.Errorf("accepted %s update in unmanaged directory, status %d", req.Source, w.Code)
+			}
+			if after, err := os.Stat(filepath.Join(original, "privkey.pem")); err != nil || !os.SameFile(key, after) {
+				t.Fatal("changed original key")
+			}
+			if after, err := a.readCertificateSettings(t.Context()); err != nil || !maps.Equal(before, after) {
+				t.Fatal("changed saved settings")
+			}
+		}
+		if managedTLSFileState(root) != "unavailable" {
+			t.Fatal("unmanaged directory shown as usable")
+		}
+	}
+	check()
+	if err := os.Remove(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(original, dir); err != nil {
+		t.Fatal(err)
+	}
+	original = dir
+	if err := os.Chmod(dir, 0770); err != nil {
+		t.Fatal(err)
+	}
+	check()
+}
+
+func TestDomainCertificateRechecksSettingsAtCommit(t *testing.T) {
+	for _, scenario := range []string{"first-save", "renew", "record-error", "restore"} {
+		t.Run(scenario, func(t *testing.T) {
+			a := newTestApp(t)
+			stopTestWorkers(a)
+			ctx := t.Context()
+			var prior domainCertificateUpdate
+			var fingerprint string
+			if scenario != "first-save" {
+				prior = installTestDomainCertificate(t, a)
+				if scenario == "restore" {
+					snapshot, err := a.domainCertificateSnapshot(ctx)
+					if err != nil || snapshot.Certificate == nil {
+						t.Fatal("snapshot", err)
+					}
+					fingerprint = snapshot.Certificate.FingerprintSHA256
+					if err := removeTLSFiles(a.config().DataDir); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					req := domainCertificateUpdate{Source: certSourceACMEDNS, Challenge: "http-01", Domain: a.config().PublicHostname, ACMEEmail: "admin@example.test"}
+					if w := updateTestCertificate(a, req); w.Code != http.StatusOK {
+						t.Fatal(w.Code)
+					}
+				}
+			}
+			var winner map[string]string
+			var installed domainCertificateUpdate
+			stale := interleaveBeforeTransaction(t, a, func() {
+				if scenario == "restore" {
+					if w := updateTestCertificate(a, domainCertificateUpdate{Source: certSourceNone}); w.Code != http.StatusOK {
+						t.Fatal(w.Code)
+					}
+				} else {
+					installed = installTestDomainCertificate(t, a)
+				}
+				var err error
+				winner, err = a.readCertificateSettings(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+			})
+			switch scenario {
+			case "first-save":
+				w := updateTestCertificate(stale, domainCertificateUpdate{Source: certSourceNone})
+				if w.Code != http.StatusConflict {
+					t.Errorf("stale first save returned %d", w.Code)
+				}
+			case "restore":
+				body := jsonEncode(map[string]any{"expectedFingerprintSHA256": fingerprint, "confirm": true})
+				w := httptest.NewRecorder()
+				stale.handleRestoreDomainCertificateFiles(w, httptest.NewRequest(http.MethodPost, restoreCertificateRoute, strings.NewReader(body)))
+				if w.Code != http.StatusConflict {
+					t.Errorf("stale restore returned %d", w.Code)
+				}
+			default:
+				_, err := stale.issueDomainCertificate(ctx, false, func(context.Context, acmedns.Options) (*acmedns.Result, error) {
+					if scenario == "record-error" {
+						return nil, errors.New("obsolete issuance failure")
+					}
+					return &acmedns.Result{CertificatePEM: []byte(prior.CertificatePEM), PrivateKeyPEM: []byte(prior.PrivateKeyPEM), AccountKeyPEM: []byte("synthetic")}, nil
+				})
+				if err == nil {
+					t.Error("stale renewal succeeded")
+				}
+			}
+			current, err := a.readCertificateSettings(ctx)
+			if err != nil || winner == nil || !maps.Equal(current, winner) {
+				t.Fatal("concurrent certificate settings were lost", err)
+			}
+			if scenario == "restore" {
+				if managedTLSFileState(a.config().DataDir) != "missing" {
+					t.Fatal("removed certificate resurrected")
+				}
+				return
+			}
+			for name, want := range map[string]string{"fullchain.pem": installed.CertificatePEM, "privkey.pem": installed.PrivateKeyPEM} {
+				data, err := os.ReadFile(filepath.Join(a.config().DataDir, certFilesDirName, name))
+				if err != nil || string(data) != want {
+					t.Fatal("concurrent TLS publication was replaced", name, err)
+				}
+			}
+		})
+	}
+}
+
+func TestDomainCertificateWildcardRequiresDNSChallenge(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	req := domainCertificateUpdate{Source: certSourceACMEDNS, Domain: "*.Example.Test.", ACMEEmail: "admin@example.test", Challenge: acmedns.ChallengeDNS01, DNSProvider: "cloudflare", DNSAPIToken: "test-credential"}
+	if w := updateTestCertificate(a, req); w.Code != http.StatusOK {
+		t.Fatalf("DNS wildcard returned %d", w.Code)
+	}
+	req.Challenge = acmedns.ChallengeHTTP01
+	req.Domain = "" // Reused settings must be checked when changing challenge.
+	if w := updateTestCertificate(a, req); w.Code != http.StatusBadRequest {
+		t.Fatalf("HTTP wildcard returned %d", w.Code)
+	}
+	req.Challenge = acmedns.ChallengeDNS01
+	for _, invalid := range []string{"test.*.example.test", "*.*.example.test", "*.127.0.0.1", "*.example..test"} {
+		req.Domain = invalid
+		if w := updateTestCertificate(a, req); w.Code != http.StatusBadRequest {
+			t.Errorf("malformed name %q returned %d", invalid, w.Code)
+		}
+	}
+	stored, err := a.readCertificateSettings(t.Context())
+	if err != nil || stored[certKeyACMEDomain] != "*.example.test" || stored[certKeyACMEChallenge] != acmedns.ChallengeDNS01 {
+		t.Fatal("invalid update changed stored challenge", err)
 	}
 }

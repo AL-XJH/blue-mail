@@ -117,7 +117,10 @@ export default function MaildirSyncHealthCard({
         <div className="space-y-2">
           <div className="text-sm font-medium">{uiText("最近错误")}</div>
           {recentErrors.length === 0 && (
-            <Empty text={loading ? "正在读取同步状态..." : "暂无同步错误"} />
+            <Empty
+              state={loading ? "loading" : "empty"}
+              text={loading ? "正在读取同步状态..." : "暂无同步错误"}
+            />
           )}
           {recentErrors.length > 0 && (
             <div className="space-y-2">

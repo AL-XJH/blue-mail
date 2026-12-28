@@ -1,4 +1,5 @@
 import DOMPurify from "dompurify"
+import { stripHtml } from "@/lib/mail-html-text"
 import { mobileFlushSelectors, paddingNeedsMobileFlush } from "@/lib/mobile-padding"
 import { parseSrcset } from "@/lib/srcset"
 import { translateUiText, type Language } from "@/lib/language"
@@ -274,7 +275,8 @@ export function buildMailFrameSrcDoc(
   bodyHtml: string,
   bodyText: string,
   language: Language = "zh-CN",
-  cidImages: Record<string, string> = {}
+  cidImages: Record<string, string> = {},
+  allowRemoteImages = false
 ) {
   const rawBody = bodyHtml.trim() ? bodyHtml : `<pre>${escapeHtml(bodyText || "")}</pre>`
   const sanitized = DOMPurify.sanitize(rawBody, {
@@ -304,13 +306,44 @@ export function buildMailFrameSrcDoc(
   foldMailQuotes(doc, language)
   rewriteCIDImages(doc, cidImages)
   normalizeMailFrameLayout(doc)
+  normalizeMailFrameLinks(doc)
   // 解析器一定生成 html/head/body，直接补 head 内联内容，不再用正则猜结构。
   const head = ensureMailFrameHead(doc)
   head.insertAdjacentHTML(
     "afterbegin",
     `<meta charset="utf-8"><meta name="referrer" content="no-referrer"><meta name="viewport" content="width=device-width, initial-scale=1"><base target="_self">${mailFrameBaseStyle()}`
   )
+  // 直接放在真正的 head 首位，保持策略先于邮件中的样式和资源生效。
+  const policy = doc.createElement("meta")
+  policy.httpEquiv = "Content-Security-Policy"
+  const imgSrc = allowRemoteImages ? "data: cid: 'self' https: http:" : "data: cid: 'self'"
+  policy.content = `default-src 'none'; img-src ${imgSrc}; style-src 'unsafe-inline'; font-src data:;`
+  head.prepend(policy)
   return `<!doctype html>${doc.documentElement.outerHTML}`
+}
+
+// 慢图片会推迟 iframe 的 load 事件，首屏可点击前就要限制导航目标。
+function normalizeMailFrameLinks(doc: Document) {
+  for (const link of doc.querySelectorAll("a, area")) {
+    const targets = [link.getAttribute("href"), link.getAttribute("xlink:href")]
+      .map((value) => value?.trim() || "")
+      .filter(Boolean)
+    link.removeAttribute("xlink:href")
+    link.removeAttribute("target")
+    link.removeAttribute("rel")
+    if (targets.length && targets.every((value) => value.startsWith("#"))) {
+      link.setAttribute("href", targets[0])
+    } else if (
+      targets.length &&
+      targets.every((value) => /^(?:https?:|mailto:|tel:)/i.test(value))
+    ) {
+      link.setAttribute("href", targets[0])
+      link.setAttribute("target", "_blank")
+      link.setAttribute("rel", "noopener noreferrer")
+    } else {
+      link.removeAttribute("href")
+    }
+  }
 }
 
 function ensureMailFrameHead(doc: Document) {
@@ -359,9 +392,34 @@ function elementPlainText(root: Element) {
   return parts.join("").trim()
 }
 
+// 只在用户打开正文查找时提取 HTML 文本。使用净化后的惰性文档，绝不把邮件
+// 节点挂到主页面，也不依赖 iframe 的加载状态或远程图片设置。
+export function searchableMailHtml(html: string) {
+  const options = {
+    WHOLE_DOCUMENT: false,
+    RETURN_DOM: true,
+    FORBID_TAGS: ["style", "script", "template", "noscript"],
+  }
+  const clean: unknown = DOMPurify.sanitize(html, options)
+  const body =
+    typeof clean === "string" ? new DOMParser().parseFromString(clean, "text/html").body : clean
+  if (!(body instanceof Element)) return ""
+  body
+    .querySelectorAll("[hidden], style, script, template, noscript")
+    .forEach((node) => node.remove())
+  // 复制表格内容时保留列边界，避免相邻的金额和账号拼成一串数字。
+  body.querySelectorAll("td + td, th + td, td + th, th + th").forEach((cell) => cell.before("\t"))
+  return elementPlainText(body)
+}
+export const mailQuoteSelector = "details[data-mail-quoted-history]"
+
 // Only fold our own recognizable reply header, not arbitrary blockquotes (which
 // may be the actual message). Legacy replies used plain paragraphs with `>`.
 function foldMailQuotes(doc: Document, language: Language) {
+  // 查找栏只控制本次生成的引用，不能让发件人用相同的标记代替原邮件。
+  doc
+    .querySelectorAll(mailQuoteSelector)
+    .forEach((node) => node.removeAttribute("data-mail-quoted-history"))
   // 只认回复用的分隔行。转发用另一套标记（mail.tsx quoteMessage），转发正文
   // 就是主体，带留言的转发整封原文不能被默认折叠。
   const header =
@@ -370,6 +428,7 @@ function foldMailQuotes(doc: Document, language: Language) {
   const fold = (quote: Element) => {
     const details = doc.createElement("details")
     details.className = "mail-quoted-history"
+    details.setAttribute("data-mail-quoted-history", "")
     const summary = doc.createElement("summary")
     summary.textContent = translateUiText("显示 / 隐藏原邮件", language)
     quote.replaceWith(details)
@@ -488,6 +547,8 @@ function mailFrameBaseStyle() {
   tr, td, th { white-space: normal !important; }
   pre { white-space: pre-wrap; word-break: break-word; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
   a { color: #2563eb; }
+  ::highlight(mail-find) { color: #422006; background-color: #fde68a; }
+  ::highlight(mail-current) { color: #fff; background-color: #1d4ed8; }
   blockquote { margin: 16px 0; padding-left: 16px; border-left: 3px solid #d1d5db; color: #6b7280; }
   .mail-quoted-history { margin-top: 20px; }
   .mail-quoted-history > summary { cursor: pointer; color: #6b7280; font-size: 13px; }
@@ -503,20 +564,4 @@ export function sanitizeComposerHtml(value: string) {
 
 export function htmlContainsMeaningfulContent(html: string) {
   return /<(img|hr|table)[\s>]/i.test(html) || stripHtml(html).trim().length > 0
-}
-
-function stripHtml(html: string) {
-  // 与 lib/mail-format.ts 的 stripHtml 同一原因：detached div 的 innerHTML 在
-  // Chrome 里仍会加载 <svg><image>/<video poster>/<picture><source>，用惰性的
-  // DOMParser 文档才不会在打开邮件时向发件人发请求。
-  const doc = new DOMParser().parseFromString(DOMPurify.sanitize(html), "text/html")
-  const body = doc.body
-  if (!body) return ""
-  body.querySelectorAll("br").forEach((node) => node.replaceWith("\n"))
-  body
-    .querySelectorAll("p, div, blockquote, pre, li, tr, h1, h2, h3, h4, h5, h6")
-    .forEach((node) => {
-      node.append("\n")
-    })
-  return (body.textContent || "").trim()
 }

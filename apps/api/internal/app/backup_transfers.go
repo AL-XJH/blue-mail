@@ -2,7 +2,6 @@ package app
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 	"net/http"
@@ -51,35 +50,52 @@ func (s *backupTransferStore) key(id string) (string, error) {
 	return backupTransferPrefix + s.lease.ID + "." + id, nil
 }
 
-func (s *backupTransferStore) active(ctx context.Context) (backupRegistry, string, backupJob, string, error) {
-	registry, raw, job, jobRaw, err := s.app.activeBackupJob(ctx, s.lease, s.allowCancellation)
-	if err == nil && job.Kind == "restore" {
-		return registry, "", job, "", errBackupConflict
-	}
-	return registry, raw, job, jobRaw, err
+type backupWorkerState struct {
+	registry backupRegistry
+	job      backupJob
+	rows     map[string]string
 }
 
-// Read the renewed deadline rather than the original worker's lease copy.
-func (a *App) activeBackupJob(ctx context.Context, lease backupLease, allowCancellation bool) (backupRegistry, string, backupJob, string, error) {
-	registry, registryRaw, err := a.backupRegistry(ctx)
+// Read the renewed deadline, active job and any related rows in one statement.
+// Keep the original ciphertexts for the transaction's compare-and-swap checks.
+func (a *App) activeBackupJob(ctx context.Context, lease backupLease, allowCancellation bool, extra ...string) (backupWorkerState, error) {
+	var state backupWorkerState
+	keys := append([]string{backupRegistryKey, backupJobPrefix + lease.ID}, extra...)
+	rows, err := a.readSettingValues(ctx, keys)
 	if err != nil {
-		return registry, "", backupJob{}, "", err
+		return state, err
 	}
-	if registry.Active == nil || registry.Active.ID != lease.ID || registry.Active.Token != lease.Token || !registry.Active.Until.After(a.now()) {
-		return registry, "", backupJob{}, "", errBackupConflict
+	raw, ok := rows[backupRegistryKey]
+	if !ok {
+		return state, errBackupConflict
 	}
-	job, jobRaw, err := a.backupReadJob(ctx, lease.ID)
+	registry, _, err := a.openBackupRegistry(raw)
 	if err != nil {
-		// 读取失败与租约被抢不是同一类：前者要按真实错误上抛，转成
-		// errBackupConflict 会让调用方以为可以重试抢租约，掩盖库故障。
-		return registry, "", job, "", err
+		return state, err
 	}
-	// The job read can block past the deadline checked above. Dispatch,
-	// index publication and remote retention all rely on this final check.
+	if registry.Active == nil || registry.Active.ID != lease.ID || registry.Active.Token != lease.Token {
+		return state, errBackupConflict
+	}
+	raw, ok = rows[backupJobPrefix+lease.ID]
+	if !ok {
+		return state, errBackupMissing
+	}
+	job, _, err := a.openBackupJob(lease.ID, raw)
+	if err != nil {
+		return state, err
+	}
 	if !registry.Active.Until.After(a.now()) || job.Status != "running" || job.WorkerToken != lease.Token || job.CancelRequested && !allowCancellation {
-		return registry, "", job, "", errBackupConflict
+		return state, errBackupConflict
 	}
-	return registry, registryRaw, job, jobRaw, nil
+	return backupWorkerState{registry: registry, job: job, rows: rows}, nil
+}
+
+func (s *backupTransferStore) active(ctx context.Context, extra ...string) (backupWorkerState, error) {
+	state, err := s.app.activeBackupJob(ctx, s.lease, s.allowCancellation, extra...)
+	if err == nil && state.job.Kind == "restore" {
+		return backupWorkerState{}, errBackupConflict
+	}
+	return state, err
 }
 
 func (s *backupTransferStore) Load(ctx context.Context, id string) (*storage.Checkpoint, error) {
@@ -87,10 +103,11 @@ func (s *backupTransferStore) Load(ctx context.Context, id string) (*storage.Che
 	if err != nil {
 		return nil, err
 	}
-	registry, _, job, _, err := s.active(ctx)
+	state, err := s.active(ctx, key)
 	if err != nil {
 		return nil, err
 	}
+	job := state.job
 	var target *backupTarget
 	for i := range job.Targets {
 		if job.Targets[i].ID == id {
@@ -102,10 +119,11 @@ func (s *backupTransferStore) Load(ctx context.Context, id string) (*storage.Che
 		return nil, errBackupInvalid
 	}
 	var checkpoint storage.Checkpoint
-	_, err = s.app.backupRead(ctx, key, &checkpoint)
-	missing := errors.Is(err, sql.ErrNoRows)
-	if err != nil && !missing {
-		return nil, err
+	raw, found := state.rows[key]
+	if found {
+		if err := s.app.backupOpen(key, raw, &checkpoint); err != nil {
+			return nil, err
+		}
 	}
 	// Every provider loads its checkpoint before each attempt, even for a
 	// new transfer. Credentials may have changed during staging or backoff.
@@ -115,10 +133,10 @@ func (s *backupTransferStore) Load(ctx context.Context, id string) (*storage.Che
 			return nil, err
 		}
 	}
-	if !registry.Active.Until.After(s.app.now()) {
+	if !state.registry.Active.Until.After(s.app.now()) {
 		return nil, errBackupConflict
 	}
-	if missing {
+	if !found {
 		if _, known := job.Transfers[id]; known {
 			return nil, errBackupInvalid
 		}
@@ -134,10 +152,11 @@ func (s *backupTransferStore) Save(ctx context.Context, id string, checkpoint st
 	}
 	a := s.app
 	for range 5 {
-		registry, registryRaw, job, jobRaw, err := s.active(ctx)
+		state, err := s.active(ctx, key)
 		if err != nil {
 			return err
 		}
+		job := state.job
 		found := false
 		for _, target := range job.Targets {
 			found = found || target.ID == id && target.Config.Type == checkpoint.Type
@@ -145,16 +164,14 @@ func (s *backupTransferStore) Save(ctx context.Context, id string, checkpoint st
 		if !found || checkpoint.Version != 1 || checkpoint.SHA256 != job.Artifact.SHA256 || checkpoint.Bytes != job.Artifact.Bytes {
 			return errBackupInvalid
 		}
-		var previous storage.Checkpoint
-		previousRaw, err := a.backupRead(ctx, key, &previous)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return err
-		}
-		if errors.Is(err, sql.ErrNoRows) {
-			if _, known := job.Transfers[id]; known {
-				return errBackupInvalid
+		previousRaw, exists := state.rows[key]
+		if exists {
+			var previous storage.Checkpoint
+			if err := a.backupOpen(key, previousRaw, &previous); err != nil {
+				return err
 			}
-			previousRaw = ""
+		} else if _, known := job.Transfers[id]; known {
+			return errBackupInvalid
 		}
 		progress := backupTransferProgress{Phase: checkpoint.Phase, Total: checkpoint.Bytes, Bytes: checkpoint.Offset, CleanupError: checkpoint.CleanupError}
 		if checkpoint.Phase == "completed" {
@@ -171,14 +188,14 @@ func (s *backupTransferStore) Save(ctx context.Context, id string, checkpoint st
 		if err != nil {
 			return err
 		}
-		err = a.backupCAS(ctx, tx, backupRegistryKey, registryRaw, registry)
+		err = a.backupCAS(ctx, tx, backupRegistryKey, state.rows[backupRegistryKey], state.registry)
 		if err == nil {
 			err = a.backupCAS(ctx, tx, key, previousRaw, checkpoint)
 		}
 		if err == nil {
-			err = a.backupCAS(ctx, tx, backupJobPrefix+job.ID, jobRaw, job)
+			err = a.backupCAS(ctx, tx, backupJobPrefix+job.ID, state.rows[backupJobPrefix+job.ID], job)
 		}
-		err = a.endBackupLeaseWrite(tx, registry.Active.Until, err)
+		err = a.endBackupLeaseWrite(tx, state.registry.Active.Until, err)
 		if !errors.Is(err, errBackupConflict) {
 			return err
 		}
@@ -246,10 +263,26 @@ func (a *App) checkBackupResume(ctx context.Context, job backupJob, revision str
 	if revision != backupRevision(vaultRaw) {
 		return nil, errBackupConflict
 	}
-	plan := &backupResumePlan{vaultRaw: vaultRaw}
+	plan := &backupResumePlan{vaultRaw: vaultRaw, targets: make([]backupResumeTarget, 0, len(job.Targets))}
 	succeeded := map[string]bool{}
 	for _, result := range job.Results {
 		succeeded[result.DestinationID] = result.State == "succeeded"
+	}
+	// Read only the checkpoints needed for this attempt in one SQL snapshot.
+	// Keep the job's target order and authenticate each row against its own key.
+	prefix := backupTransferPrefix + job.ID + "."
+	keys := make([]string, 0, len(job.Transfers))
+	for _, target := range job.Targets {
+		if _, known := job.Transfers[target.ID]; known && !succeeded[target.ID] {
+			keys = append(keys, prefix+target.ID)
+		}
+	}
+	var checkpoints map[string]string
+	if len(keys) > 0 {
+		checkpoints, err = a.readSettingValues(ctx, keys)
+		if err != nil {
+			return nil, err
+		}
 	}
 	for _, target := range job.Targets {
 		if succeeded[target.ID] {
@@ -267,14 +300,13 @@ func (a *App) checkBackupResume(ctx context.Context, job backupJob, revision str
 		}
 		next := backupResumeTarget{DestinationID: target.ID, Action: "retry"}
 		if _, known := job.Transfers[target.ID]; known {
-			var checkpoint storage.Checkpoint
-			_, err := a.backupRead(ctx, backupTransferPrefix+job.ID+"."+target.ID, &checkpoint)
-			if errors.Is(err, sql.ErrNoRows) {
+			key := prefix + target.ID
+			raw, ok := checkpoints[key]
+			if !ok {
 				return nil, errBackupResume
 			}
-			if err != nil {
-				// 读取或解码失败要按真实错误上抛；折叠成 errBackupResume 会让
-				// 调用方误以为只是断点不可用，掩盖存储或数据损坏故障。
+			var checkpoint storage.Checkpoint
+			if err := a.backupOpen(key, raw, &checkpoint); err != nil {
 				return nil, err
 			}
 			if checkpoint.Version != 1 || checkpoint.Type != target.Config.Type || checkpoint.SHA256 != job.Artifact.SHA256 || checkpoint.Bytes != job.Artifact.Bytes || checkpoint.Phase == "aborted" || checkpoint.Offset < 0 || checkpoint.Offset > checkpoint.Bytes {
@@ -352,6 +384,14 @@ func (a *App) resumeBackupUpload(ctx context.Context, id, actor, revision string
 	if job.Kind != "restore" && (job.Status == "queued" || job.Status == "running") && job.ResumeCount > 0 {
 		return job, nil
 	}
+	if !canResumeBackupUpload(job) {
+		return empty, errBackupResume
+	}
+	release, err := a.beginBackupArtifactAdmission()
+	if err != nil {
+		return empty, err
+	}
+	defer release()
 	plan, err := a.checkBackupResume(ctx, job, revision)
 	if err != nil {
 		return empty, err

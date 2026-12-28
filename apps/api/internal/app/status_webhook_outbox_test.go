@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -316,6 +317,156 @@ func TestStatusWebhookRechecksLeaseBeforePost(t *testing.T) {
 			}
 			if err := a.db.QueryRow("SELECT attempt_count FROM status_webhook_outbox WHERE event_key='lease' AND delivered_at IS NOT NULL").Scan(&tries); err != nil || tries != statusWebhookMaxAttempts || posts.Load() != 1 {
 				t.Fatalf("tries=%d posts=%d err=%v", tries, posts.Load(), err)
+			}
+		})
+	}
+}
+
+func TestStatusWebhookAcceptedReceiptRecovery(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	now := a.now().UTC()
+	a.setNow(func() time.Time { return now })
+	var calls atomic.Int32
+	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer receiver.Close()
+	a.updateConfig(func(c *Config) {
+		c.StatusWebhookAllowPrivateHosts = true
+		c.StatusWebhookURL = receiver.URL
+		c.StatusWebhookSecret = "test-only"
+	})
+	for _, key := range []string{"transient", "persistent", "reclaimed"} {
+		if err := a.enqueueStatusWebhook(t.Context(), a.db, key, "send.failed", "", nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// FAIL 保留触发器中已执行的写入，模拟首次保存回执失败及另一 worker 在重试前接管。
+	for _, stmt := range []string{
+		"CREATE TABLE webhook_writes (event_key TEXT)",
+		`CREATE TRIGGER block_webhook_receipt BEFORE UPDATE OF delivered_at ON status_webhook_outbox
+   WHEN NEW.event_key='persistent' OR NOT EXISTS (SELECT 1 FROM webhook_writes WHERE event_key=NEW.event_key)
+   BEGIN
+    INSERT INTO webhook_writes VALUES(NEW.event_key);
+    UPDATE status_webhook_outbox SET lease_token='next',lease_owner='other',lease_until='2099-01-01T00:00:00.000000000Z' WHERE id=OLD.id AND OLD.event_key='reclaimed';
+    SELECT RAISE(FAIL,'injected receipt failure');
+   END`,
+	} {
+		if _, err := a.db.Exec(stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range 2 {
+		if err := a.processDueStatusWebhooks(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		now = now.Add(2 * outboxLeaseDuration)
+	}
+	if posts := calls.Load(); posts != 3 {
+		t.Errorf("POSTs=%d, want 3", posts)
+	}
+	for _, key := range []string{"transient", "persistent", "reclaimed"} {
+		var delivered, leased bool
+		var reason string
+		var attempts int
+		if err := a.db.QueryRow(`SELECT delivered_at IS NOT NULL,attempt_count,last_error,lease_until IS NOT NULL FROM status_webhook_outbox WHERE event_key=?`, key).Scan(&delivered, &attempts, &reason, &leased); err != nil {
+			t.Fatal(err)
+		}
+		switch key {
+		case "transient":
+			if !delivered || attempts != 1 || leased || reason != "" {
+				t.Errorf("transient: delivered=%v attempts=%d leased=%v reason=%q", delivered, attempts, leased, reason)
+			}
+		case "persistent":
+			if delivered || attempts != statusWebhookMaxAttempts || leased || !strings.Contains(reason, "accepted") || strings.Contains(reason, "injected") {
+				t.Errorf("persistent: delivered=%v attempts=%d leased=%v reason=%q", delivered, attempts, leased, reason)
+			}
+		case "reclaimed":
+			if delivered || attempts != 1 || !leased || reason != "" {
+				t.Errorf("replacement claim overwritten: delivered=%v attempts=%d leased=%v reason=%q", delivered, attempts, leased, reason)
+			}
+		}
+	}
+}
+
+func TestStatusWebhookRetriesTooEarlyButStopsOnBadRequest(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		retry  bool
+	}{
+		{"too early", http.StatusTooEarly, true},
+		{"bad request", http.StatusBadRequest, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := newTestApp(t)
+			stopTestWorkers(a)
+			start := a.now().UTC()
+			a.setNow(func() time.Time { return start })
+			type request struct{ id, body string }
+			posts := make(chan request, 4)
+			var calls atomic.Int32
+			receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, err := io.ReadAll(r.Body)
+				if err != nil || r.Method != http.MethodPost {
+					t.Errorf("method=%q, read error=%v", r.Method, err)
+				}
+				select {
+				case posts <- request{r.Header.Get("X-BlueMail-Webhook-Id"), string(body)}:
+				default:
+					t.Error("unexpected extra POST")
+				}
+				if calls.Add(1) == 1 {
+					w.WriteHeader(tc.status)
+					return
+				}
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			defer receiver.Close()
+			a.updateConfig(func(cfg *Config) {
+				cfg.StatusWebhookURL = receiver.URL
+				cfg.StatusWebhookSecret = "status-retry-test"
+				cfg.StatusWebhookAllowPrivateHosts = true
+			})
+			if err := a.enqueueStatusWebhook(t.Context(), a.db, "status-retry", "send.failed", "", nil); err != nil {
+				t.Fatal(err)
+			}
+			poll := func(now time.Time, wantCalls int32) {
+				t.Helper()
+				a.setNow(func() time.Time { return now })
+				if err := a.processDueStatusWebhooks(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				if got := calls.Load(); got != wantCalls {
+					t.Fatalf("at %s: POSTs=%d, want %d", now, got, wantCalls)
+				}
+			}
+			check := func(wantAttempts int, wantDue time.Time, wantDelivered bool) {
+				t.Helper()
+				var attempts int
+				var next, token, reason string
+				var lease, delivered sql.NullString
+				err := a.db.QueryRow("SELECT attempt_count,next_attempt_at,lease_token,lease_until,delivered_at,last_error FROM status_webhook_outbox WHERE event_key='status-retry'").Scan(&attempts, &next, &token, &lease, &delivered, &reason)
+				if err != nil || attempts != wantAttempts || next != queueTimestamp(wantDue) || token != "" || lease.Valid || delivered.Valid != wantDelivered || (reason == "") != wantDelivered {
+					t.Fatalf("attempts=%d next=%s token=%q lease=%v delivered=%v reason=%q err=%v", attempts, next, token, lease, delivered, reason, err)
+				}
+			}
+			poll(start, 1)
+			if !tc.retry {
+				check(statusWebhookMaxAttempts, start, false)
+				poll(start.Add(time.Hour), 1)
+				return
+			}
+			due := start.Add(sendRetryDelay(1))
+			check(1, due, false)
+			poll(due.Add(-time.Nanosecond), 1)
+			poll(due, 2)
+			check(2, due, true)
+			first, second := <-posts, <-posts
+			if first.id == "" || first.body == "" || first != second {
+				t.Error("retry changed the event ID or body")
 			}
 		})
 	}

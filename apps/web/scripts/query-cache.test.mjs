@@ -438,7 +438,7 @@ test("alias writes reconcile competing reads, changed addresses and invalid rece
     const confirmed = refreshAliases(client, scenario === "empty delete"
       ? { kind: "delete", alias, before, result: undefined }
       : { kind: "toggle", alias, before, result })
-    assert.equal(confirmed, scenario !== "wrong id" && scenario !== "empty delete")
+    assert.equal(confirmed, scenario === "racing" || scenario === "partial")
     assert.equal(list.requests.length, scenario === "racing" ? 2 : 1)
     assert.equal(client.getQueryData(aliasKey).items[0], alias)
   }
@@ -518,6 +518,46 @@ test("contact insertion and renaming preserve the SQLite address book order", as
       client.getQueryData(["contacts"]).items.map((row) => row.id),
       list.all().map((row) => row.id)
     )
+  }
+})
+
+test("IMAP replacement removes local mirrors, scheduled drafts and late reads from snapshots", async (t) => {
+  const storage = mountStorage(t)
+  const client = new QueryClient()
+  persistQueryCache(client)
+  const message = mailRow("box", "m")
+  const page = { items: [message] }
+  const empty = { pages: [{ items: [] }], pageParams: [""] }
+  const keys = [
+    ["messages", "box", "folder", "Inbox"],
+    ["messages", "__all_mailboxes__", "folder", "Inbox"],
+    ["mail-notifications", "box"],
+    ["scheduled-sends", "box"],
+    ["folders-all"],
+    ["labels-all"],
+    ["message-thread", "owned", "box", "conversation"],
+  ]
+  for (const key of keys) client.setQueryData(key, key[0] === "messages" ? { pages: [page], pageParams: [""] } : page)
+  const detail = ["message", "m", "owned", "box", "user"]
+  client.setQueryData(detail, message)
+  const other = ["messages", "unrelated", "folder", "Inbox"]
+  client.setQueryData(other, empty)
+  const late = ["message", "reading", "owned", "box", "user"]
+  const read = watch(t, client, late)
+  read.stop()
+  window.dispatchEvent(new Event("pagehide"))
+  assert.ok(storage.getItem("blue-mail:query-cache"))
+  refreshExternalImap(client, "a", "replace", "box")
+  assert.equal(storage.getItem("blue-mail:query-cache"), null)
+  read.requests[0](message)
+  await new Promise((resolve) => setImmediate(resolve))
+  window.dispatchEvent(new Event("pagehide"))
+  const restored = new QueryClient()
+  restoreQueryCache(restored)
+  for (const cache of [client, restored]) {
+    for (const key of [...keys, detail, late]) assert.equal(cache.getQueryData(key), undefined, key.join("/"))
+    assert.deepEqual(cache.getQueryData(other), empty)
+    assert.equal(cache.getQueryState(other).isInvalidated, false)
   }
 })
 

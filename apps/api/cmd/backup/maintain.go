@@ -131,7 +131,7 @@ func runMaintenanceWithExecutor(ctx context.Context, mode string, args []string,
 }
 
 func writeMaintenanceJSON(output io.Writer, value any) error {
-	if err := json.NewEncoder(output).Encode(value); err != nil {
+	if err := writeReportJSON(output, value); err != nil {
 		return errors.New("cannot write maintenance receipt; deployment state may already have changed, retain the private state directory")
 	}
 	return nil
@@ -241,9 +241,9 @@ func newMaintenanceInstallActions(cfg maintenance.Config, verifyRuntime func(con
 			configSHA, _ := maintenance.ConfigHash(cfg)
 			binding := maintenancePlanBinding{Version: 1, ConfigSHA256: configSHA, PlanSHA256: hex.EncodeToString(digest[:]), ReportSHA256: reportSHA}
 			if cfg.Driver == "sqlite" {
-				binding.DatabaseSHA256, err = maintenanceFileSHA256(ctx, filepath.Join(prepared.Path, "data", "blue-mail.db"), limits.MaxBytes)
+				binding.DatabaseSHA256, _, err = localFileSHA256(ctx, filepath.Join(prepared.Path, "data", "blue-mail.db"), limits.MaxBytes)
 				if err != nil {
-					return install.JournalInfo{}, err
+					return install.JournalInfo{}, maintenance.ErrState
 				}
 			}
 			if err := writeMaintenanceBinding(cfg, binding); err != nil {
@@ -436,39 +436,4 @@ func readMaintenanceBinding(cfg maintenance.Config) (maintenancePlanBinding, err
 		}
 	}
 	return binding, nil
-}
-
-func maintenanceFileSHA256(ctx context.Context, name string, limit int64) (string, error) {
-	before, err := os.Lstat(name)
-	if err != nil || !before.Mode().IsRegular() || before.Size() < 1 || before.Size() > limit {
-		return "", maintenance.ErrState
-	}
-	file, err := os.Open(name)
-	if err != nil {
-		return "", maintenance.ErrState
-	}
-	defer file.Close()
-	opened, err := file.Stat()
-	if err != nil || !os.SameFile(before, opened) {
-		return "", maintenance.ErrState
-	}
-	hash := sha256.New()
-	n, err := io.Copy(hash, maintenanceContextReader{ctx, io.LimitReader(file, limit+1)})
-	after, statErr := file.Stat()
-	if err != nil || statErr != nil || n != before.Size() || !os.SameFile(opened, after) || after.Size() != opened.Size() || !after.ModTime().Equal(opened.ModTime()) {
-		return "", maintenance.ErrState
-	}
-	return hex.EncodeToString(hash.Sum(nil)), nil
-}
-
-type maintenanceContextReader struct {
-	ctx    context.Context
-	reader io.Reader
-}
-
-func (r maintenanceContextReader) Read(buffer []byte) (int, error) {
-	if r.ctx.Err() != nil {
-		return 0, r.ctx.Err()
-	}
-	return r.reader.Read(buffer)
 }

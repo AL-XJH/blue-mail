@@ -108,7 +108,7 @@ func TestFetchCLIOnlyResolvesChosenCredentialsAndPrintsSafeReceipt(t *testing.T)
 }
 
 func TestFetchCLIPreflightRejectsBeforeDownload(t *testing.T) {
-	for _, scenario := range []string{"missing-flags", "positional", "unknown-destination", "missing-receipt", "invalid-receipt", "zero-limit", "oversized-limit", "existing-output", "missing-parent", "missing-credentials", "default-aws-forbidden", "invalid-config", "cancelled"} {
+	for _, scenario := range []string{"missing-flags", "positional", "unknown-destination", "missing-receipt", "repeated-receipt", "invalid-receipt", "zero-limit", "oversized-limit", "existing-output", "missing-parent", "missing-credentials", "default-aws-forbidden", "invalid-config", "cancelled"} {
 		t.Run(scenario, func(t *testing.T) {
 			f := newFetchFixture(t)
 			args := f.args("s3_a")
@@ -130,6 +130,8 @@ func TestFetchCLIPreflightRejectsBeforeDownload(t *testing.T) {
 				replace("--destination", "missing")
 			case "missing-receipt":
 				replace("--expected-sha256", "")
+			case "repeated-receipt":
+				args = append(args, "--expected-sha256", strings.Repeat("1", 64))
 			case "invalid-receipt":
 				replace("--expected-sha256", "not-sha256")
 			case "zero-limit":
@@ -193,5 +195,28 @@ func TestFetchCLIRedactsTransportFailureAndRejectsInvalidReceipt(t *testing.T) {
 func TestFetchCLIDispatchRequiresExplicitRecoverySource(t *testing.T) {
 	if err := run(t.Context(), []string{"fetch"}, &bytes.Buffer{}, &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), "fetch requires") {
 		t.Fatal("fetch dispatch did not reach its explicit preflight", err)
+	}
+}
+
+func TestFetchCLIExpectedBytes(t *testing.T) {
+	f := newFetchFixture(t)
+	size := int64(len(f.data))
+	calls := 0
+	fetch := func(_ context.Context, _ storage.Destination, _, digest, _ string, opts storage.Options, _ storage.Credentials) (storage.DownloadReceipt, error) {
+		calls++
+		if opts.ExpectedDownloadBytes != size || opts.MaxBytes != size {
+			t.Fatal("size missing from download options")
+		}
+		return storage.DownloadReceipt{SHA256: digest, Bytes: size}, nil
+	}
+	for _, extra := range [][]string{{"--expected-bytes=0"}, {"--expected-bytes=-1"}, {"--expected-bytes=1", "--expected-bytes=2"}, {"--expected-bytes=2", "--max-bytes=1"}, {"--expected-bytes=invalid"}} {
+		var out bytes.Buffer
+		if err := runFetchWithDownloader(t.Context(), append(f.args("dav_b"), extra...), &out, &bytes.Buffer{}, fetch); err == nil || calls != 0 || out.Len() != 0 {
+			t.Fatal("invalid size accepted")
+		}
+	}
+	var out bytes.Buffer
+	if err := runFetchWithDownloader(t.Context(), append(f.args("dav_b"), "--expected-bytes", fmt.Sprint(size)), &out, &bytes.Buffer{}, fetch); err != nil || calls != 1 || !strings.Contains(out.String(), f.receipt) {
+		t.Fatal("fetch with explicit size failed", err)
 	}
 }

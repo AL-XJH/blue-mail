@@ -2,7 +2,7 @@ import { test } from "node:test"
 import assert from "node:assert/strict"
 import { setTimeout as delay } from "node:timers/promises"
 import { click, button } from "./setup.mjs"
-import { act, createElement as h } from "react"
+import { act, createElement as h, Profiler } from "react"
 import { createRoot } from "react-dom/client"
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
 import { MemoryRouter } from "react-router-dom"
@@ -37,7 +37,7 @@ async function resize(matches) {
 
 test("profile shortcuts operate the visible drawer and panel without changing other sidebar preferences", async (t) => {
   const client = new QueryClient({
-    defaultOptions: { queries: { retry: false, gcTime: Infinity } },
+    defaultOptions: { queries: { retry: false, gcTime: Infinity, staleTime: 60000 } },
   })
   const root = createRoot(document.getElementById("root"))
   t.after(async () => {
@@ -54,15 +54,22 @@ test("profile shortcuts operate the visible drawer and panel without changing ot
       permissions: ["mail.contacts.manage"],
     },
   }))
-  t.mock.method(api, "contacts", async () => ({
+  const settings = t.mock.method(api, "publicSettings", async () => ({}))
+  const tokens = t.mock.method(api, "apiTokens", async () => ({ items: [] }))
+  const contacts = t.mock.method(api, "contacts", async () => ({
     items: [{ id: "contact", email: "test@example.org", name: "Test", note: "" }],
   }))
+  const renders = t.mock.fn()
   await act(async () => {
     root.render(
       h(
         QueryClientProvider,
         { client },
-        h(MemoryRouter, { initialEntries: ["/profile?tab=contacts"] }, h(ProfilePage))
+        h(
+          MemoryRouter,
+          { initialEntries: ["/profile?tab=contacts"] },
+          h(Profiler, { id: "profile", onRender: renders }, h(ProfilePage))
+        )
       )
     )
   })
@@ -71,6 +78,41 @@ test("profile shortcuts operate the visible drawer and panel without changing ot
   const drawer = () => document.querySelector("[role=dialog]")
   const search = document.querySelector("input[type=search]")
   assert.ok(search)
+  await act(async () => delay(20))
+  const idle = renders.mock.callCount()
+  for (const value of [true, false]) {
+    await act(async () => {
+      Object.defineProperty(document, "hidden", { value, configurable: true })
+      document.dispatchEvent(new Event("visibilitychange"))
+    })
+  }
+  assert.equal(renders.mock.callCount() - idle, 0)
+  // A write started before navigation may still settle while the contact list is visible.
+  for (const mutationKey of [
+    ["profile-signature"],
+    ["profile-credential", "api-tokens"],
+    ["profile-rule", "forward-address"],
+    ["profile-credential", "telegram"],
+  ]) {
+    const pending = Promise.withResolvers()
+    const mutation = client
+      .getMutationCache()
+      .build(client, { mutationKey, mutationFn: () => pending.promise })
+    let done
+    await act(async () => {
+      done = mutation.execute()
+      await delay(15)
+    })
+    await act(async () => {
+      pending.resolve()
+      await done
+      await delay(15)
+    })
+  }
+  t.diagnostic(
+    "inactive writes triggered " + (renders.mock.callCount() - idle) + " contact commits"
+  )
+  assert.equal(renders.mock.callCount() - idle, 0)
   assert.equal(await shortcut(search), false)
   assert.equal(drawer(), null)
   assert.equal(await shortcut(), true)
@@ -102,4 +144,40 @@ test("profile shortcuts operate the visible drawer and panel without changing ot
   await shortcut(button("取消"))
   assert.ok(button("收起侧栏"))
   await click(button("取消"))
+  await click(button("API Token"))
+  for (let i = 0; i < 50 && !button("创建 Token"); i++) await act(async () => delay(10))
+  assert.ok(button("创建 Token"))
+  await act(async () => delay(30))
+  const observers = client
+    .getQueryCache()
+    .getAll()
+    .filter((q) => q.getObserversCount() > 0)
+  const start = renders.mock.callCount()
+  await act(async () => {
+    client.setQueryData(["contacts"], {
+      items: [{ id: "contact", email: "new@example.org", name: "Updated", note: "" }],
+    })
+    await delay(20)
+  })
+  t.diagnostic(
+    "token tab observed queries=" +
+      observers.length +
+      ", renders from hidden contact refresh=" +
+      (renders.mock.callCount() - start) +
+      ", public settings reads=" +
+      settings.mock.callCount()
+  )
+  assert.equal(renders.mock.callCount(), start)
+  assert.equal(
+    client
+      .getQueryCache()
+      .find({ queryKey: ["contacts"] })
+      .getObserversCount(),
+    0
+  )
+  assert.equal(settings.mock.callCount(), 0)
+  await click(button("联系人管理"))
+  assert.ok(document.querySelector("main").textContent.includes("new@example.org"))
+  assert.equal(contacts.mock.callCount(), 1)
+  assert.equal(tokens.mock.callCount(), 1)
 })

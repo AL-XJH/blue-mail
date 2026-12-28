@@ -187,3 +187,59 @@ func TestIsSpamFolderName(t *testing.T) {
 		}
 	}
 }
+
+func TestExternalIMAPAllMailUsesServerRoleForListAndCounts(t *testing.T) {
+	a := newExternalOAuthTestApp(t)
+	stopTestWorkers(a)
+	server, admin := loginTelegramTestAdmin(t, a)
+	defer server.Close()
+	_, mailbox := defaultAdminUserAndMailbox(t, a)
+	account := insertExternalIMAPPendingTestAccount(t, a, "ximap_server_role", mailbox.UserID, mailbox.ID)
+	const allMail = "Gesamter Posteingang"
+	a.saveExternalIMAPFolderSnapshot(t.Context(), account.ID, []externalIMAPRemoteFolder{
+		{Name: "INBOX", UIDValidity: 1},
+		{Name: allMail, Role: externalIMAPFolderRoleAll, UIDValidity: 2},
+		{Name: "Trash", Role: "Trash", UIDValidity: 3},
+	})
+	for _, folder := range []struct {
+		remote, local, messageID string
+		validity                 uint32
+	}{
+		{"INBOX", "外部 · Inbox", "server-role-inbox", 1},
+		{allMail, "外部 · Gesamter Posteingang", "server-role-all", 2},
+		{"Trash", "外部 · Trash", "server-role-trash", 3},
+	} {
+		id := reconcileTestFolder(t, a, mailbox.ID, folder.local, "")
+		reconcileTestState(t, a, account.ID, folder.remote, id, folder.validity)
+		reconcileTestMessage(t, a, mailbox.ID, id, folder.messageID)
+		reconcileTestMapping(t, a, account.ID, folder.remote, folder.validity, 1, folder.messageID)
+	}
+	base := "/api/mail/external-accounts/" + account.ID
+	var list struct {
+		Items      []MailMessage
+		TotalCount int
+	}
+	if code := admin.do("GET", base+"/messages?folder="+url.QueryEscape(allMail), nil, &list); code != http.StatusOK {
+		t.Fatalf("messages code=%d, want 200", code)
+	}
+	got := map[string]bool{}
+	for _, message := range list.Items {
+		got[message.ID] = true
+	}
+	if list.TotalCount != 2 || len(list.Items) != 2 || !got["mail_server-role-inbox"] || !got["mail_server-role-all"] {
+		t.Errorf("all mail messages=%v total=%d, want inbox and all-mail copies only", got, list.TotalCount)
+	}
+	var folders struct{ Items []ExternalIMAPFolder }
+	if code := admin.do("GET", base+"/folders", nil, &folders); code != http.StatusOK {
+		t.Fatalf("folders code=%d, want 200", code)
+	}
+	for _, folder := range folders.Items {
+		if folder.Name == allMail {
+			if folder.Role != externalIMAPFolderRoleAll || folder.TotalCount != 2 || folder.UnreadCount != 2 {
+				t.Fatalf("all mail folder=%+v, want role All and two unread messages", folder)
+			}
+			return
+		}
+	}
+	t.Fatal("missing server-designated All folder")
+}

@@ -25,6 +25,14 @@ import { labelDotColor, mailLabelMembership } from "@/lib/mail-format"
 import { senderSearchQuery } from "@/lib/mail-search"
 import { cn } from "@/lib/utils"
 
+// 菜单和分组都可滚动，内描边可避免首末项的键盘焦点被裁掉。
+const menuClass =
+  "ui-popover-enter fixed z-[110] max-w-[calc(100vw-1rem)] overflow-y-auto rounded-xl border border-border bg-popover p-1 text-sm text-popover-foreground shadow-[var(--overlay-shadow)]"
+const itemClass =
+  "h-8 w-full justify-start gap-2.5 rounded-md px-2.5 py-1.5 text-left text-sm font-normal hover:bg-brand-soft hover:text-brand-strong focus-visible:bg-brand-soft focus-visible:text-brand-strong focus-visible:ring-1 focus-visible:ring-brand/60 focus-visible:ring-inset focus-visible:ring-offset-0 pointer-coarse:h-10"
+const destructiveItemClass =
+  "text-destructive dark:[--destructive:346_78%_76%] hover:bg-destructive/10 hover:text-destructive focus-visible:bg-destructive/10 focus-visible:text-destructive focus-visible:ring-destructive/60"
+
 export type MessageContextMenuState = { message: MailMessage; x: number; y: number }
 export type SidebarContextMenuState = { item: MailMenuItem; x: number; y: number }
 
@@ -93,8 +101,6 @@ export function SidebarContextMenu({
   const position = useContextMenuPosition(state.x, state.y, menuRef)
 
   const item = state.item
-  const itemClass =
-    "h-8 w-full justify-start rounded-md px-2 py-1.5 text-left text-sm font-normal focus-visible:ring-0"
   const entries = sidebarMenuEntries(item, {
     canOrganize,
     pending,
@@ -107,7 +113,7 @@ export function SidebarContextMenu({
   return (
     <div
       ref={menuRef}
-      className="ui-popover-enter fixed z-[110] w-48 overflow-y-auto rounded-xl border border-border/70 bg-popover p-1 text-sm text-popover-foreground shadow-[var(--overlay-shadow)]"
+      className={cn(menuClass, "w-52")}
       style={{ left: position.x, top: position.y, maxHeight: `calc(100vh - ${position.y + 8}px)` }}
       onPointerDown={(event) => event.stopPropagation()}
       onContextMenu={(event) => event.preventDefault()}
@@ -117,17 +123,16 @@ export function SidebarContextMenu({
     >
       {entries.map((entry) => (
         <React.Fragment key={entry.key}>
-          {entry.separatorBefore && <div role="separator" className="my-1 h-px bg-border/60" />}
+          {entry.separatorBefore && (
+            <div role="separator" className="mx-1 my-1 h-px bg-border/80" />
+          )}
           <Button
             type="button"
             variant="ghost"
             role="menuitem"
             tabIndex={-1}
             disabled={entry.disabled}
-            className={cn(
-              itemClass,
-              entry.destructive && "text-destructive hover:bg-destructive/10 hover:text-destructive"
-            )}
+            className={cn(itemClass, entry.destructive && destructiveItemClass)}
             onClick={entry.onSelect}
           >
             {entry.icon}
@@ -225,12 +230,10 @@ export function LabelContextMenu({
   useContextMenuA11y(menuRef)
   const position = useContextMenuPosition(state.x, state.y, menuRef)
 
-  const itemClass =
-    "h-8 w-full justify-start rounded-md px-2 py-1.5 text-left text-sm font-normal focus-visible:ring-0"
   return (
     <div
       ref={menuRef}
-      className="ui-popover-enter fixed z-[110] w-44 overflow-y-auto rounded-xl border border-border/70 bg-popover p-1 text-sm text-popover-foreground shadow-[var(--overlay-shadow)]"
+      className={cn(menuClass, "w-48")}
       style={{ left: position.x, top: position.y, maxHeight: `calc(100vh - ${position.y + 8}px)` }}
       onPointerDown={(event) => event.stopPropagation()}
       onContextMenu={(event) => event.preventDefault()}
@@ -290,16 +293,13 @@ export function LabelContextMenu({
       </Button>
       {state.label && (
         <>
-          <div role="separator" className="my-1 h-px bg-border/60" />
+          <div role="separator" className="mx-1 my-1 h-px bg-border/80" />
           <Button
             type="button"
             variant="ghost"
             role="menuitem"
             tabIndex={-1}
-            className={cn(
-              itemClass,
-              "text-destructive hover:bg-destructive/10 hover:text-destructive"
-            )}
+            className={cn(itemClass, destructiveItemClass)}
             onClick={() => state.label && onDelete(state.label)}
           >
             <Trash2 className="h-4 w-4" />
@@ -332,12 +332,10 @@ export function ExternalAccountContextMenu({
   useContextMenuA11y(menuRef)
   const position = useContextMenuPosition(state.x, state.y, menuRef)
 
-  const itemClass =
-    "h-8 w-full justify-start rounded-md px-2 py-1.5 text-left text-sm font-normal focus-visible:ring-0"
   return (
     <div
       ref={menuRef}
-      className="ui-popover-enter fixed z-[110] w-48 overflow-y-auto rounded-xl border border-border/70 bg-popover p-1 text-sm text-popover-foreground shadow-[var(--overlay-shadow)]"
+      className={cn(menuClass, "w-52")}
       style={{ left: position.x, top: position.y, maxHeight: `calc(100vh - ${position.y + 8}px)` }}
       onPointerDown={(event) => event.stopPropagation()}
       onContextMenu={(event) => event.preventDefault()}
@@ -378,13 +376,13 @@ export function ExternalAccountContextMenu({
         <Settings className="h-4 w-4" />
         <span>{uiText("在设置中管理")}</span>
       </Button>
-      <div role="separator" className="my-1 h-px bg-border/60" />
+      <div role="separator" className="mx-1 my-1 h-px bg-border/80" />
       <Button
         type="button"
         variant="ghost"
         role="menuitem"
         tabIndex={-1}
-        className={cn(itemClass, "text-destructive hover:bg-destructive/10 hover:text-destructive")}
+        className={cn(itemClass, destructiveItemClass)}
         onClick={onDelete}
       >
         <Trash2 className="h-4 w-4" />
@@ -402,6 +400,7 @@ export function MessageContextMenu({
   folders,
   externalRoles,
   canSend,
+  canEditDrafts,
   canOrganize,
   canManageBlocked,
   canManageLabels,
@@ -421,6 +420,7 @@ export function MessageContextMenu({
   folders: MailFolder[]
   externalRoles: ReadonlySet<string>
   canSend: boolean
+  canEditDrafts: boolean
   canOrganize: boolean
   canManageBlocked: boolean
   canManageLabels: boolean
@@ -454,11 +454,9 @@ export function MessageContextMenu({
 
   const { message } = state
   const draft = message.folder === "Drafts"
+  const editDraft = draft && canEditDrafts
   const senderQuery = !draft && senderSearchQuery(message.from)
   const external = Boolean(message.externalAccountId)
-  // 外部导入件的整理动作由后端按镜像角色解析；「移动到」会按实际角色过滤目标。
-  const itemClass =
-    "h-8 w-full justify-start rounded-md px-2 py-1.5 text-left text-sm font-normal focus-visible:ring-0"
 
   function item(
     label: string,
@@ -472,10 +470,7 @@ export function MessageContextMenu({
         variant="ghost"
         role="menuitem"
         tabIndex={-1}
-        className={cn(
-          itemClass,
-          destructive && "text-destructive hover:bg-destructive/10 hover:text-destructive"
-        )}
+        className={cn(itemClass, destructive && destructiveItemClass)}
         onClick={() => onAction(action, message)}
       >
         {icon}
@@ -492,6 +487,7 @@ export function MessageContextMenu({
     onClose()
   }
   const hasLabel = canManageLabels && labels.length ? mailLabelMembership(message.labels) : null
+  // 外部导入件的整理动作由后端按镜像角色解析；「移动到」会按实际角色过滤目标。
   const movableFolders = folders.filter((folder) => {
     if (folder.name === message.folder || folder.name === "Drafts") return false
     if (external)
@@ -506,7 +502,7 @@ export function MessageContextMenu({
   return (
     <div
       ref={menuRef}
-      className="ui-popover-enter fixed z-[110] w-52 overflow-y-auto rounded-xl border border-border/70 bg-popover p-1 text-popover-foreground shadow-[var(--overlay-shadow)]"
+      className={cn(menuClass, "w-56")}
       style={{ left: position.x, top: position.y, maxHeight: `calc(100vh - ${position.y + 8}px)` }}
       onClick={(event) => event.stopPropagation()}
       onContextMenu={(event) => event.preventDefault()}
@@ -516,8 +512,8 @@ export function MessageContextMenu({
       aria-label={uiText("邮件操作")}
     >
       {item(
-        draft ? uiText("编辑草稿") : uiText("打开邮件"),
-        draft ? <PencilLine className="h-4 w-4" /> : <Mail className="h-4 w-4" />,
+        editDraft ? uiText("编辑草稿") : uiText("打开邮件"),
+        editDraft ? <PencilLine className="h-4 w-4" /> : <Mail className="h-4 w-4" />,
         "open"
       )}
       {!draft && canSend && (
@@ -546,7 +542,7 @@ export function MessageContextMenu({
       )}
       {!draft && canOrganize && (
         <>
-          <div role="separator" className="my-1 h-px bg-border/60" />
+          <div role="separator" className="mx-1 my-1 h-px bg-border/80" />
           {item(
             message.isRead ? uiText("标为未读") : uiText("标为已读"),
             <MailCheck className="h-4 w-4" />,
@@ -554,7 +550,12 @@ export function MessageContextMenu({
           )}
           {item(
             message.isStarred ? uiText("取消星标") : uiText("添加星标"),
-            <Star className={cn("h-4 w-4", message.isStarred && "mail-star-active")} />,
+            <Star
+              className={cn(
+                "h-4 w-4",
+                message.isStarred && "mail-star-active stroke-warning-strong dark:stroke-current"
+              )}
+            />,
             "star"
           )}
           {canManageBlocked && (
@@ -577,11 +578,11 @@ export function MessageContextMenu({
       )}
       {!draft && canOrganize && movableFolders.length > 0 && (
         <>
-          <div role="separator" className="my-1 h-px bg-border/60" />
+          <div role="separator" className="mx-1 my-1 h-px bg-border/80" />
           <div role="group" aria-label={uiText("移动到")}>
             <div
               aria-hidden="true"
-              className="px-3 py-1.5 text-xs font-medium text-muted-foreground"
+              className="px-2.5 pt-1 pb-1.5 text-xs font-semibold text-muted-foreground"
             >
               {uiText("移动到")}
             </div>
@@ -601,7 +602,7 @@ export function MessageContextMenu({
                     {folderLabels[folder.name] ? uiText(folderLabels[folder.name]) : folder.name}
                   </span>
                   {folder.totalCount > 0 && (
-                    <span className="text-xs text-muted-foreground">
+                    <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-xs text-muted-foreground tabular-nums">
                       {uiText("{0}", [folder.totalCount])}
                     </span>
                   )}
@@ -613,11 +614,11 @@ export function MessageContextMenu({
       )}
       {hasLabel && (
         <>
-          <div role="separator" className="my-1 h-px bg-border/60" />
+          <div role="separator" className="mx-1 my-1 h-px bg-border/80" />
           <div role="group" aria-label={uiText("标签")}>
             <div
               aria-hidden="true"
-              className="px-3 py-1.5 text-xs font-medium text-muted-foreground"
+              className="px-2.5 pt-1 pb-1.5 text-xs font-semibold text-muted-foreground"
             >
               {uiText("标签")}
             </div>
@@ -632,20 +633,25 @@ export function MessageContextMenu({
                     variant="ghost"
                     role="menuitem"
                     tabIndex={-1}
-                    className={itemClass}
+                    className={cn(
+                      itemClass,
+                      active && "bg-brand-soft/60 font-medium text-brand-strong"
+                    )}
                     disabled={labelPending}
                     onClick={() => toggleLabel(label)}
                   >
                     <span className="flex h-4 w-4 shrink-0 items-center justify-center">
                       <span
-                        className="h-2.5 w-2.5 rounded-[2px]"
+                        className="size-2.5 rounded-[2px] ring-1 ring-foreground/10 ring-inset"
                         style={{ backgroundColor: colors.backgroundColor }}
                       />
                     </span>
                     <span className="min-w-0 flex-1 truncate text-left">
                       {active ? uiText("移除 {0}", [label.name]) : label.name}
                     </span>
-                    {active ? <Check className="ml-auto h-4 w-4 shrink-0 text-brand" /> : null}
+                    {active ? (
+                      <Check className="ml-auto h-4 w-4 shrink-0 text-brand-strong" />
+                    ) : null}
                   </Button>
                 )
               })}
@@ -655,7 +661,7 @@ export function MessageContextMenu({
       )}
       {canOrganize && (
         <>
-          <div role="separator" className="my-1 h-px bg-border/60" />
+          <div role="separator" className="mx-1 my-1 h-px bg-border/80" />
           {item(uiText("删除"), <Trash2 className="h-4 w-4" />, "delete", true)}
         </>
       )}
@@ -676,7 +682,7 @@ function useContextMenuPosition(
   const update = React.useCallback(() => {
     const menu = menuRef.current
     if (!menu) return
-    // 不同菜单宽度和内容高度差异很大，按实际尺寸夹取，避免把 w-44/w-48 推离右边缘，
+    // 不同菜单宽度和内容高度差异很大，按实际尺寸夹取，避免菜单超出右边缘，
     // 也避免较高的菜单被 312px 的固定估算压扁。
     const style = window.getComputedStyle(menu)
     const borderY =

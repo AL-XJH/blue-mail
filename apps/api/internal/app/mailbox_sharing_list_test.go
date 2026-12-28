@@ -54,11 +54,11 @@ func TestMailboxShareListFiltersAndPages(t *testing.T) {
 		return out
 	}
 	all := list(owner, "", 200)
-	if len(all.Items) != 503 || all.Total != 503 || all.HasMore || counts.reads != 5 {
+	if len(all.Items) != 503 || all.Total != 503 || all.HasMore || counts.reads != 3 {
 		t.Fatalf("legacy count=%d total=%d reads=%d", len(all.Items), all.Total, counts.reads)
 	}
 	page := list(owner, "status=active&limit=1", 200)
-	if page.Total != 2 || !page.HasMore || len(page.Items) != 1 || page.Items[0].SharedWithUserID != "view2" || len(page.Items[0].FolderIDs) != 1 || counts.reads != 3 {
+	if page.Total != 2 || !page.HasMore || len(page.Items) != 1 || page.Items[0].SharedWithUserID != "view2" || len(page.Items[0].FolderIDs) != 1 || counts.reads != 2 {
 		t.Fatalf("page=%+v reads=%d", page, counts.reads)
 	}
 	for status, n := range map[string]int{"active": 2, "expiring": 498, "left": 1, "revoked": 1, "expired": 1} {

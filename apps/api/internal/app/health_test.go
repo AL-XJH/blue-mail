@@ -163,6 +163,9 @@ func TestReadinessSchemaSingleQueryDetectsIncompleteAuthMigration(t *testing.T) 
 		{"users", "mailbox_quota_bonus"}, {"users", "mailboxes_created_total"}, {"mailboxes", "user_id"},
 		{"permission_groups", "limits_json"}, {"permission_groups", "permissions_json"}, {"user_permission_groups", "group_id"},
 		{"api_tokens", "last_used_at"}, {"login_rate_limits", "blocked_until"},
+		{"send_queue", "lease_token"}, {"send_queue", "lease_until"}, {"local_delivery_jobs", "lease_token"},
+		{"local_delivery_jobs", "next_attempt_at"}, {"scheduled_sends", "send_at"},
+		{"telegram_notification_outbox", "lease_until"}, {"status_webhook_outbox", "lease_owner"},
 	} {
 		t.Run(col.table+"/"+col.column, func(t *testing.T) {
 			rename := func(from, to string) {

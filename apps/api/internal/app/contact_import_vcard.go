@@ -1,0 +1,244 @@
+package app
+
+import (
+	"errors"
+	"fmt"
+	"strings"
+)
+
+// Read the UTF-8 text fields used by Blue Mail's .vcf export and common
+// vCard 3/4 address books. Never fetch referenced data or decode attachments.
+// One card expands to one contact per EMAIL, in file order.
+func parseContactVCards(data string) ([]contactFields, error) {
+	var items []contactFields
+	var fields contactFields
+	var emails []string
+	var structuredName string
+	var inCard, version bool
+	number := 0
+	consume := func(line string) error {
+		if line == "" {
+			return nil
+		}
+		if strings.EqualFold(line, "BEGIN:VCARD") {
+			if inCard {
+				return errors.New("nested card")
+			}
+			number++
+			inCard, version = true, false
+			fields, emails = contactFields{}, nil
+			structuredName = ""
+			return nil
+		}
+		if !inCard {
+			return errors.New("expected BEGIN:VCARD")
+		}
+		if strings.EqualFold(line, "END:VCARD") {
+			if !version || len(emails) == 0 {
+				return errors.New("VERSION and EMAIL are required")
+			}
+			if fields.Name == nil && structuredName != "" {
+				name := structuredName
+				fields.Name = &name
+			}
+			for _, email := range emails {
+				fields.Email = &email
+				items = append(items, fields)
+			}
+			inCard = false
+			return nil
+		}
+		key, value, err := contactVCardProperty(line)
+		if err != nil {
+			// N was previously ignored. Unsupported N parameters must not
+			// prevent otherwise valid cards from importing.
+			if key == "N" {
+				return nil
+			}
+			return err
+		}
+		switch key {
+		case "VERSION":
+			if version || (value != "3.0" && value != "4.0") {
+				return errors.New("expected one VERSION of 3.0 or 4.0")
+			}
+			version = true
+		case "FN":
+			if fields.Name != nil {
+				return errors.New("multiple FN properties")
+			}
+			fields.Name = &value
+		case "N":
+			if fields.Name == nil && structuredName == "" {
+				structuredName = contactVCardStructuredName(value)
+			}
+		case "NOTE":
+			if fields.Note != nil {
+				return errors.New("multiple NOTE properties")
+			}
+			fields.Note = &value
+		case "EMAIL":
+			if len(items)+len(emails) >= maxContactImportItems {
+				return errors.New("too many email addresses")
+			}
+			emails = append(emails, value)
+		}
+		return nil
+	}
+	// Unfold before interpreting escapes. Bound logical lines independently of
+	// the request limit, including input made of thousands of continuations.
+	var line strings.Builder
+	for part := range strings.SplitSeq(strings.TrimPrefix(data, "\ufeff"), "\n") {
+		part = strings.TrimSuffix(part, "\r")
+		if strings.ContainsAny(part, "\r\x00") {
+			return nil, errors.New("invalid vCard text")
+		}
+		if strings.HasPrefix(part, " ") || strings.HasPrefix(part, "\t") {
+			if line.Len() == 0 {
+				return nil, errors.New("unexpected vCard continuation")
+			}
+			part = part[1:]
+		} else {
+			if err := consume(line.String()); err != nil {
+				return nil, fmt.Errorf("vCard %d: %w", max(1, number), err)
+			}
+			line.Reset()
+		}
+		if line.Len()+len(part) > 16<<10 {
+			return nil, errors.New("vCard property too long")
+		}
+		line.WriteString(part)
+	}
+	if err := consume(line.String()); err != nil {
+		return nil, fmt.Errorf("vCard %d: %w", max(1, number), err)
+	}
+	if inCard {
+		return nil, fmt.Errorf("vCard %d: missing END:VCARD", number)
+	}
+	return items, nil
+}
+
+// Split only outside quoted parameters (e.g. ALTREP="cid:..."), so their
+// contents cannot become part of the display name or address.
+func contactVCardProperty(line string) (string, string, error) {
+	quoted := false
+	var key string
+	start := 0
+	for i, ch := range line {
+		if ch == '"' {
+			quoted = !quoted
+		}
+		if quoted || (ch != ':' && ch != ';') {
+			continue
+		}
+		part := line[start:i]
+		if start == 0 {
+			if _, name, grouped := strings.Cut(part, "."); grouped {
+				part = name
+			}
+			key = strings.ToUpper(part)
+			switch key {
+			case "", "BEGIN", "END":
+				return "", "", errors.New("invalid property")
+			case "VERSION", "FN", "N", "EMAIL", "NOTE":
+			default:
+				return "", "", nil
+			}
+		} else {
+			name, value, ok := strings.Cut(part, "=")
+			if !ok || name == "" {
+				return key, "", errors.New("invalid property parameter")
+			}
+			value = strings.Trim(value, "\"")
+			switch strings.ToUpper(name) {
+			case "ENCODING":
+				return key, "", errors.New("encoded contact fields are unsupported")
+			case "CHARSET":
+				if !strings.EqualFold(value, "UTF-8") {
+					return key, "", errors.New("expected UTF-8")
+				}
+			case "VALUE":
+				if !strings.EqualFold(value, "text") {
+					return key, "", errors.New("expected a text property")
+				}
+			}
+		}
+		if ch == ':' {
+			if key == "N" {
+				return key, line[i+1:], nil
+			}
+			value, err := unescapeContactVCard(line[i+1:])
+			return key, value, err
+		}
+		start = i + 1
+	}
+	return key, "", errors.New("invalid property")
+}
+
+// N stores family, given, additional, prefix, and suffix components. Each
+// component can contain a list. Split before decoding escaped punctuation.
+func contactVCardStructuredName(raw string) string {
+	var components [5][]string
+	component, start := 0, 0
+	for i := 0; i <= len(raw); i++ {
+		if i < len(raw) {
+			switch raw[i] {
+			case '\\':
+				if i+1 == len(raw) {
+					return ""
+				}
+				i++
+				continue
+			case ',', ';':
+			default:
+				continue
+			}
+		}
+		part, err := unescapeContactVCard(raw[start:i])
+		if err != nil {
+			return ""
+		}
+		if part = strings.TrimSpace(part); part != "" {
+			components[component] = append(components[component], part)
+		}
+		if i < len(raw) && raw[i] == ';' {
+			component++
+			if component == len(components) {
+				return ""
+			}
+		}
+		start = i + 1
+	}
+	var parts []string
+	for _, i := range [...]int{3, 1, 2, 0, 4} {
+		parts = append(parts, components[i]...)
+	}
+	name := strings.Join(parts, " ")
+	if validateDisplayText(name, 120, false) != nil {
+		return ""
+	}
+	return name
+}
+
+func unescapeContactVCard(raw string) (string, error) {
+	var text strings.Builder
+	for i := 0; i < len(raw); i++ {
+		if raw[i] != '\\' {
+			text.WriteByte(raw[i])
+			continue
+		}
+		i++
+		if i == len(raw) {
+			return "", errors.New("unfinished escape")
+		}
+		switch raw[i] {
+		case 'n', 'N':
+			text.WriteByte('\n')
+		case '\\', ',', ';':
+			text.WriteByte(raw[i])
+		default:
+			return "", errors.New("invalid escape")
+		}
+	}
+	return text.String(), nil
+}

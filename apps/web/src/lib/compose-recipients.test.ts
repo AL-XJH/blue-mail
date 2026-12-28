@@ -19,6 +19,8 @@ import {
   removeReviewedRecipient,
   removeVisibleBccCopies,
   currentRecipientSegment,
+  selectedRecipientSegment,
+  insertSuggestedRecipient,
   replaceCurrentRecipient,
   splitEmails,
   uniqueRecipients,
@@ -662,4 +664,175 @@ test("multiline paste cannot silently join complete addresses to adjacent fragme
   const name = '"Sales, West" '
   const named = normalizeRecipientPaste("<a@example.org>\nb@example.org", name)
   assert.deepEqual(splitEmails(name + named), [name + "<a@example.org>", "b@example.org"])
+})
+
+test("contact suggestions in the middle exclude recipients on both sides and preserve punctuation", () => {
+  const value = '"Doe, John" <JOHN@example.org>；  ali 、Bob <bob@example.org>'
+  const start = value.indexOf("ali")
+  const segment = selectedRecipientSegment(value, start, start + 3)
+  assert.ok(segment)
+  const chosen = { ...contact, name: 'Alice, "A"', email: "alice@example.org" }
+  const contacts = ["john", "bob"].map((key) => ({
+    ...contact,
+    name: "Ali",
+    email: key + "@example.org",
+  }))
+  assert.deepEqual(contactSuggestions([...contacts, chosen], value, 6, segment), [chosen])
+  const result = insertSuggestedRecipient(value, chosen, segment)
+  assert.equal(result.value.slice(result.caret), " 、Bob <bob@example.org>")
+  assert.ok(result.value.startsWith(value.slice(0, start)))
+  assert.deepEqual(splitEmails(result.value).map(recipientKey), [
+    "john@example.org",
+    chosen.email,
+    "bob@example.org",
+  ])
+})
+
+test("suggestion selection respects quotes, delimiter boundaries and cross-address selections", () => {
+  const value = 'ali, "A, B" <x@example.org>; z'
+  assert.deepEqual(selectedRecipientSegment(value, 3), { start: 0, text: "ali" })
+  assert.equal(selectedRecipientSegment(value, 4, 10)?.text.trim(), '"A, B" <x@example.org>')
+  assert.equal(selectedRecipientSegment(value, 3, 4), undefined)
+  assert.equal(selectedRecipientSegment(value, 0, value.length), undefined)
+  assert.equal(selectedRecipientSegment(value, value.length + 1), undefined)
+  for (const position of [0, value.length]) {
+    const segment = selectedRecipientSegment(value, position)
+    assert.ok(segment)
+    const result = insertSuggestedRecipient(value, contact, segment)
+    assert.equal(result.value.slice(result.caret), position ? "" : value.slice(3))
+    assert.equal(splitEmails(result.value).length, 3)
+    assert.equal(result.value.endsWith(", "), Boolean(position))
+  }
+})
+
+test("recipient validation blocks invisible direction changes and malformed Unicode across fields", () => {
+  const valid = "سلام@example.org"
+  assert.ok(isPlausibleRecipient(valid))
+  assert.ok(isPlausibleRecipient('"中文名字" <' + valid + ">"))
+  for (const control of ["\u202e", "\u2066", "\u061c", "\ud83d", "\u0000"]) {
+    const email = "al" + control + "ice@example.org"
+    const name = "Team" + control + "HQ"
+    const display = '"' + name + '" <alice@example.org>'
+    const fields = { to: [valid], cc: [email], bcc: [display] }
+    assert.deepEqual(prepareDraftRecipients(fields), {
+      fields: { to: [valid], cc: [], bcc: [] },
+      invalid: email,
+    })
+    assert.deepEqual(
+      reviewRecipients({ to: valid, cc: email, bcc: display }).map((item) => item.valid),
+      [true, false, false]
+    )
+    assert.deepEqual(
+      contactSuggestions(
+        [
+          { ...contact, email },
+          { ...contact, name },
+        ],
+        "example"
+      ),
+      []
+    )
+  }
+})
+
+test("ranked contact searches reuse results across fields without losing excluded or lower-ranked addresses", () => {
+  const people = Array.from({ length: 24 }, (_, i) => ({
+    ...contact,
+    name: "Team " + String(i).padStart(2, "0"),
+    email: i + "@example.org",
+  }))
+  const search = (count: number, limit = 6) => {
+    const prefix = people
+      .slice(0, count)
+      .map((person) => person.email + ", ")
+      .join("")
+    return contactSuggestions(people, prefix + "te", limit)
+  }
+  assert.deepEqual(search(1), people.slice(1, 7))
+  assert.deepEqual(contactSuggestions(people, "Team 2"), people.slice(20))
+  assert.deepEqual(search(0), people.slice(0, 6))
+  assert.deepEqual(search(6), people.slice(6, 12))
+  assert.deepEqual(search(9), people.slice(9, 15))
+  assert.deepEqual(search(2, 15), people.slice(2, 17))
+  assert.deepEqual(search(0, 2), people.slice(0, 2))
+  const updated = people.slice(1)
+  assert.deepEqual(contactSuggestions(updated, "TE"), updated.slice(0, 6))
+})
+
+test("editing a completed recipient updates exclusions while typing in the last segment", () => {
+  const people = [
+    { ...contact, name: "Team East", email: "east@example.org" },
+    { ...contact, name: "Team West", email: "west@example.org" },
+  ]
+  const east = '"Operations, East" <EAST@example.org>, '
+  const west = '"Operations, West" <WEST@example.org>, '
+  assert.deepEqual(contactSuggestions(people, east + "te"), [people[1]])
+  assert.deepEqual(contactSuggestions(people, east + "team"), [people[1]])
+  assert.deepEqual(contactSuggestions(people, west + "team"), [people[0]])
+  assert.deepEqual(contactSuggestions(people, "team"), people)
+  assert.deepEqual(contactSuggestions(people, east + west + "team"), [])
+})
+
+test("pasting complete addresses onto fragments cannot create a different deliverable mailbox", () => {
+  for (const [before, paste, after] of [
+    ["old", "alice@example.org", ""],
+    ["", "alice@example.org", ".net"],
+    ["team@example.org, old", "alice@example.org", "suffix, other@example.org"],
+    ["left", "alice@example.org； bob@example.org", "right"],
+    ["", "alice@example.org", "tail next@example.org"],
+  ]) {
+    const inserted = normalizeRecipientPaste(paste, before, after)
+    const to = splitEmails(before + inserted + after)
+    const { fields, invalid } = prepareDraftRecipients({ to, cc: [], bcc: [] })
+    assert.ok(invalid, before + inserted + after)
+    assert.deepEqual(fields.to, [
+      ...splitEmails(before).filter(isPlausibleRecipient),
+      ...splitEmails(paste),
+      ...splitEmails(after).filter(isPlausibleRecipient),
+    ])
+  }
+})
+
+test("empty contact prefixes survive suffix edits but never hide a shorter query or a refreshed contact", () => {
+  const people = [{ ...contact, name: "Anna", email: "first@example.org" }]
+  assert.deepEqual(contactSuggestions(people, "annb"), [])
+  assert.deepEqual(contactSuggestions(people, "annbc"), [])
+  assert.deepEqual(contactSuggestions(people, "ANNBx"), [])
+  assert.deepEqual(contactSuggestions(people, "ann"), people)
+  assert.deepEqual(contactSuggestions(people, "annb"), [])
+  const added = { ...contact, name: "Annbee" }
+  assert.deepEqual(contactSuggestions([...people, added], "annbe"), [added])
+  assert.deepEqual(contactSuggestions(people, "first@example.org, ann"), [])
+  assert.deepEqual(contactSuggestions(people, "ann", 12), people)
+})
+
+test("review indexes keep occurrence counts across sorting and isolate edited address sets", () => {
+  const fields = {
+    to: "Sales <A@example.org>, broken@, broken@",
+    cc: "a@example.org",
+    bcc: "Private <a@example.org>",
+  }
+  const rows = reviewRecipients(fields).reverse()
+  const [sales] = filterReviewedRecipients(rows, "Sales", true)
+  assert.equal(sales.group?.count, 3)
+  assert.equal(sales.duplicate, false)
+  assert.deepEqual(filterReviewedRecipients(rows, "broken", true), [])
+  assert.deepEqual(filterReviewedRecipients(rows, "a@", true), [rows[0], rows[1], sales])
+  const edited = reviewRecipients({ ...fields, cc: "", bcc: "" })
+  assert.deepEqual(filterReviewedRecipients(edited, "Sales", true), [])
+  assert.equal(edited[0].group?.count, 1)
+  assert.equal(sales.group?.count, 3)
+})
+
+test("a partial paste can complete one address without redirecting the other", () => {
+  for (const [left, paste, right] of [
+    ["old", "alice@example.org, bob", "@example.org"],
+    ["alice@", "example.org； bob@example.org", ".net"],
+    ["old", "alice@example.org, unfinished, bob@example.org", ".net"],
+  ]) {
+    const to = splitEmails(left + normalizeRecipientPaste(paste, left, right) + right)
+    const { fields, invalid } = prepareDraftRecipients({ to, cc: [], bcc: [] })
+    assert.deepEqual(fields.to, ["alice@example.org", "bob@example.org"])
+    assert.ok(invalid)
+  }
 })

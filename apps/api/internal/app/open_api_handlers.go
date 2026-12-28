@@ -18,6 +18,8 @@ import (
 	"golang.org/x/crypto/bcrypt"
 )
 
+const openAPIDomainsSelect = `SELECT id,name,status,dkim_selector,dkim_public_key,dns_status,dns_checked_at,created_at FROM domains`
+
 func (a *App) handleOpenAPIListDomains(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	// Omit the optional field from the key for pre-existing filtered cursors.
@@ -77,6 +79,9 @@ func (a *App) handleOpenAPIGetDomain(w http.ResponseWriter, r *http.Request) {
 	}
 	respondJSON(w, http.StatusOK, domain)
 }
+
+const openAPIMailboxesSelect = `SELECT mb.id,mb.user_id,u.email,mb.domain_id,mb.local_part,mb.address,mb.display_name,mb.quota_mb,mb.status,mb.created_at
+		FROM mailboxes mb JOIN users u ON u.id=mb.user_id`
 
 func (a *App) handleOpenAPIListMailboxes(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
@@ -451,6 +456,7 @@ func (a *App) handleOpenAPIResetMailboxPassword(w http.ResponseWriter, r *http.R
 		respondError(w, http.StatusInternalServerError, "failed to save password")
 		return
 	}
+	a.auditAdmin(r, "user.password.reset", userID)
 	respondJSON(w, http.StatusOK, map[string]any{"ok": true, "affectedMailboxes": affected})
 }
 
@@ -462,7 +468,7 @@ func (a *App) handleOpenAPISendMail(w http.ResponseWriter, r *http.Request) {
 	}
 	mb, err := a.mailboxForCurrentUserWithID(r, req.MailboxID)
 	if err != nil {
-		respondError(w, http.StatusNotFound, "mailbox not found")
+		respondOpenAPILookupError(w, err, "mailbox")
 		return
 	}
 	idempotencyKey := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
@@ -493,14 +499,20 @@ func (a *App) handleOpenAPISendMail(w http.ResponseWriter, r *http.Request) {
 	msg, err := a.sendMailWithSource(r.Context(), currentUser(r), mb, req, sendSourceOpenAPI)
 	if err != nil {
 		if idempotencyKey != "" {
-			_, _ = a.db.ExecContext(r.Context(), `DELETE FROM send_idempotency_keys WHERE user_id=? AND idempotency_key=? AND sent_message_id=''`, currentUser(r).ID, idempotencyKey)
+			// A disconnected client can cancel the send after reserving the key.
+			// Release only this unfinished request, independently of cancellation.
+			cleanup, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+			defer cancel()
+			if _, releaseErr := a.db.ExecContext(cleanup, "DELETE FROM send_idempotency_keys WHERE user_id=? AND idempotency_key=? AND request_hash=? AND sent_message_id=''", currentUser(r).ID, idempotencyKey, requestHash); releaseErr != nil {
+				a.log.Warn("failed to release send idempotency key", "error", releaseErr)
+			}
 		}
 		a.respondSendError(w, err)
 		return
 	}
 	status := openAPISendStatusFromMessage(msg, mb.Address)
 	if msg.SendQueueID != "" {
-		if item, err := a.loadSendQueueEntryForUser(r.Context(), msg.SendQueueID, mb.UserID); err == nil {
+		if item, err := a.loadOpenAPIQueueForSend(r.Context(), msg.SendQueueID, msg.ID, mb.UserID); err == nil {
 			status = openAPISendStatusFromQueue(item, mb.Address)
 		}
 	} else {
@@ -539,19 +551,19 @@ func (a *App) finalizeOpenAPISendIdempotency(ctx context.Context, userID, key, m
 		}
 	}
 	a.log.Warn("failed to finalize send idempotency key",
-		"user", userID, "idempotency_key", key, "message", messageID, "queue", queueID, "error", err)
+		"user", userID, "message", messageID, "queue", queueID, "error", err)
 }
 
 func (a *App) handleOpenAPISendStatus(w http.ResponseWriter, r *http.Request) {
 	user := currentUser(r)
 	id := strings.TrimSpace(chi.URLParam(r, "id"))
-	item, err := a.resolveOpenAPISendQueue(r, id)
+	item, err := a.readOpenAPISendQueue(r, id)
 	var status openAPISendStatus
 	switch {
 	case err == nil:
 		status = openAPISendStatusFromQueue(item, sendQueueMailboxAddress(item))
 	case errors.Is(err, sql.ErrNoRows):
-		// Local-only deliveries have a Sent copy but no queue row.
+		// Local deliveries can have a Sent copy without a queue row.
 		msg, err := a.loadOpenAPISentMessageForUser(r.Context(), id, user.ID)
 		if err != nil {
 			respondOpenAPISendQueueLookupError(w, err)
@@ -569,43 +581,83 @@ func (a *App) handleOpenAPISendStatus(w http.ResponseWriter, r *http.Request) {
 	respondJSON(w, http.StatusOK, status)
 }
 
+// Keep messages first on SQLite. Starting from folders forces a temporary
+// sort across folders even when a small page can use the received_at index.
+const openAPIMessageFrom = ` FROM messages m CROSS JOIN folders f
+	WHERE f.id=m.folder_id AND f.mailbox_id=m.mailbox_id AND m.mailbox_id=?
+	AND EXISTS (SELECT 1 FROM mailboxes WHERE id=? AND user_id=? AND status='active')`
+
 func (a *App) handleOpenAPIMailboxMessages(w http.ResponseWriter, r *http.Request) {
 	user := currentUser(r)
 	mailboxID := strings.TrimSpace(chi.URLParam(r, "id"))
-	if _, err := a.mailboxForUserByID(r.Context(), user.ID, mailboxID); err != nil {
+	params := r.URL.Query()
+	folder := strings.TrimSpace(params.Get("folder"))
+	if folder == "" {
+		folder = "Inbox"
+	}
+	allFolders := strings.EqualFold(folder, "all")
+	// Resolve the folder while checking ownership. A unique match allows the
+	// mailbox/folder/time index to seek directly to even a nearly empty folder.
+	var matches int
+	var folderID sql.NullString
+	var err error
+	if allFolders {
+		err = a.db.QueryRowContext(r.Context(), `SELECT 1 FROM mailboxes WHERE id=? AND user_id=? AND status='active'`, mailboxID, user.ID).Scan(&matches)
+	} else {
+		err = a.db.QueryRowContext(r.Context(), `SELECT COUNT(f.id),MIN(f.id)
+			FROM mailboxes mb LEFT JOIN folders f ON f.mailbox_id=mb.id AND LOWER(f.name)=LOWER(?)
+			WHERE mb.id=? AND mb.user_id=? AND mb.status='active' GROUP BY mb.id`, folder, mailboxID, user.ID).Scan(&matches, &folderID)
+	}
+	if errors.Is(err, sql.ErrNoRows) {
 		respondError(w, http.StatusNotFound, "mailbox not found")
 		return
 	}
+	if err != nil {
+		respondError(w, http.StatusInternalServerError, "failed to load mailbox")
+		return
+	}
 	limit := parseOpenAPILimit(r, 30, 100)
-	cursorReceivedAt, cursorID, offset, err := parseMessageListCursor(r.URL.Query().Get("cursor"))
+	cursorReceivedAt, cursorID, offset, err := parseMessageListCursor(params.Get("cursor"))
 	if err != nil {
 		badRequest(w, err)
 		return
 	}
-	folder := strings.TrimSpace(r.URL.Query().Get("folder"))
-	if folder == "" {
-		folder = "Inbox"
+	q := strings.TrimSpace(params.Get("q"))
+	like, err := apiMessageSearchLike(q)
+	if err != nil {
+		badRequest(w, err)
+		return
 	}
-	where := "m.mailbox_id=?"
-	args := []any{mailboxID}
-	if folder != "" && !strings.EqualFold(folder, "all") {
+	// Recheck the mailbox and name against the rows being returned in case of
+	// a concurrent transfer or rename. Legacy case variants must all match.
+	where := openAPIMessageFrom
+	args := []any{mailboxID, mailboxID, user.ID}
+	if !allFolders {
+		if matches == 0 {
+			respondJSON(w, http.StatusOK, map[string]any{"items": []MailMessage{}, "nextCursor": ""})
+			return
+		}
+		if matches == 1 {
+			where += " AND m.folder_id=?"
+			args = append(args, folderID.String)
+		}
 		where += " AND lower(f.name)=lower(?)"
 		args = append(args, folder)
 	}
-	if q := strings.TrimSpace(r.URL.Query().Get("q")); q != "" {
-		if err := validateMessageSearchQuery(q); err != nil {
-			badRequest(w, err)
-			return
-		}
+	if q != "" {
 		if a.canUseMessageFTS(q) {
 			// 同 webmail：FTS 结果与附件名 UNION 成一个 IN 子查询，避免 OR 让
 			// SQLite 放弃 FTS 索引驱动。
-			where += " AND m.id IN (SELECT id FROM messages WHERE rowid IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?) UNION SELECT sa.message_id FROM attachments sa WHERE LOWER(sa.filename) LIKE LOWER(?) ESCAPE '\\')"
-			args = append(args, messageFTSLiteralQuery(q, openAPISearchColumns), "%"+escapeLike(q)+"%")
+			where += " AND m.id IN (SELECT id FROM messages WHERE rowid IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?) UNION SELECT sa.message_id FROM attachments sa WHERE LOWER(sa.filename) LIKE LOWER(?) ESCAPE '!')"
+			args = append(args, messageFTSLiteralQuery(q, openAPISearchColumns), like)
 		} else {
-			where += ` AND (LOWER(m.subject) LIKE LOWER(?) ESCAPE '\' OR LOWER(m.from_addr) LIKE LOWER(?) ESCAPE '\' OR LOWER(m.from_name) LIKE LOWER(?) ESCAPE '\' OR LOWER(m.to_addrs) LIKE LOWER(?) ESCAPE '\' OR LOWER(m.cc_addrs) LIKE LOWER(?) ESCAPE '\' OR LOWER(m.bcc_addrs) LIKE LOWER(?) ESCAPE '\' OR LOWER(m.recipient_addr) LIKE LOWER(?) ESCAPE '\' OR LOWER(m.snippet) LIKE LOWER(?) ESCAPE '\' OR LOWER(m.body_text) LIKE LOWER(?) ESCAPE '\' OR EXISTS (SELECT 1 FROM attachments sa WHERE sa.message_id=m.id AND LOWER(sa.filename) LIKE LOWER(?) ESCAPE '\'))`
-			like := "%" + escapeLike(q) + "%"
-			args = append(args, like, like, like, like, like, like, like, like, like, like)
+			filter, filterArgs, err := apiMessageSearchLikeFilter(q, like)
+			if err != nil {
+				badRequest(w, err)
+				return
+			}
+			where += " AND (" + filter + ")"
+			args = append(args, filterArgs...)
 		}
 	}
 	if cursorReceivedAt != "" {
@@ -614,8 +666,7 @@ func (a *App) handleOpenAPIMailboxMessages(w http.ResponseWriter, r *http.Reques
 	}
 	args = append(args, limit+1)
 	query := `SELECT m.id,m.mailbox_id,m.folder_id,f.name,m.message_uid,m.imap_uid,m.imap_modseq,m.message_id,COALESCE(m.thread_id,''),m.subject,m.from_addr,COALESCE(m.from_name,''),m.to_addrs,m.cc_addrs,m.bcc_addrs,m.sent_at,m.received_at,m.snippet,m.is_read,m.is_starred,m.has_attachments,m.size_bytes,substr(COALESCE(m.body_text,''),1,8000),` + localThreadCountSQL + `
-		FROM messages m JOIN folders f ON f.id=m.folder_id
-		WHERE ` + where + `
+		` + where + `
 		ORDER BY m.received_at DESC,m.id DESC LIMIT ?`
 	if offset > 0 {
 		query += " OFFSET ?"
@@ -628,7 +679,13 @@ func (a *App) handleOpenAPIMailboxMessages(w http.ResponseWriter, r *http.Reques
 	}
 	defer rows.Close()
 	items := []MailMessage{}
+	nextCursor := ""
 	for rows.Next() {
+		if len(items) == limit {
+			last := items[limit-1]
+			nextCursor = encodeMessageListCursor(last.ReceivedAt, last.ID)
+			break
+		}
 		item, err := scanMessageSummary(rows)
 		if err != nil {
 			respondError(w, http.StatusInternalServerError, "failed to scan messages")
@@ -639,12 +696,6 @@ func (a *App) handleOpenAPIMailboxMessages(w http.ResponseWriter, r *http.Reques
 	if err := rows.Err(); err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to load messages")
 		return
-	}
-	nextCursor := ""
-	if len(items) > limit {
-		items = items[:limit]
-		last := items[len(items)-1]
-		nextCursor = encodeMessageListCursor(last.ReceivedAt, last.ID)
 	}
 	respondJSON(w, http.StatusOK, map[string]any{"items": items, "nextCursor": nextCursor})
 }
@@ -774,37 +825,31 @@ func (a *App) reserveOpenAPISendIdempotency(ctx context.Context, userID, key, re
 	if sentMessageID == "" {
 		return openAPISendStatus{}, false, errIdempotencyKeyInProgress
 	}
-	if queueID == "" {
-		// 本地投递或发送时队列查询失败可能没有存量 queue_id；与首次响应一样，
-		// 优先按消息 id 找回队列和收件状态，避免重放返回另一套状态契约。
-		item, err := a.loadLatestSendQueueForMessage(ctx, sentMessageID, userID)
-		if err == nil {
-			status := openAPISendStatusFromQueue(item, sendQueueMailboxAddress(item))
-			if err := a.applyDeliveryStatus(ctx, &status); err != nil {
-				a.log.Warn("failed to load delivery status for idempotent replay", "message", status.MessageID, "error", err)
-			}
-			return status, true, nil
-		}
-		if !errors.Is(err, sql.ErrNoRows) {
-			a.log.Warn("failed to load send queue for idempotent replay", "message", sentMessageID, "error", err)
-		}
-		status := openAPISendStatus{ID: sentMessageID, MessageID: sentMessageID, Status: sendAuditAccepted}
-		msg, msgErr := a.loadOpenAPISentMessageForUser(ctx, sentMessageID, userID)
-		if msgErr == nil {
-			status = openAPISendStatusFromMessage(msg, msg.MailboxAddress)
-			if err := a.applyDeliveryStatus(ctx, &status); err != nil {
-				a.log.Warn("failed to load delivery status for idempotent replay", "message", status.MessageID, "error", err)
-			}
-		} else if !errors.Is(msgErr, sql.ErrNoRows) {
-			a.log.Warn("failed to load sent message for idempotent replay", "message", sentMessageID, "error", msgErr)
-		}
-		return status, true, nil
+	var item SendQueueEntry
+	if queueID != "" {
+		item, err = a.loadOpenAPIQueueForSend(ctx, queueID, sentMessageID, userID)
 	}
-	item, err := a.loadSendQueueEntryForUser(ctx, queueID, userID)
-	if err != nil {
+	if queueID == "" || errors.Is(err, sql.ErrNoRows) {
+		// Clearing the queue can remove its row before the idempotency key expires.
+		item, err = a.loadLatestSendQueueForMessage(ctx, sentMessageID, userID)
+	}
+	var status openAPISendStatus
+	switch {
+	case err == nil:
+		status = openAPISendStatusFromQueue(item, sendQueueMailboxAddress(item))
+	case errors.Is(err, sql.ErrNoRows):
+		msg, err := a.loadOpenAPISentMessageForUser(ctx, sentMessageID, userID)
+		if errors.Is(err, sql.ErrNoRows) {
+			// The reservation still proves the send was accepted, even if its Sent copy was removed.
+			return openAPISendStatus{ID: sentMessageID, MessageID: sentMessageID, Status: sendAuditAccepted}, true, nil
+		}
+		if err != nil {
+			return openAPISendStatus{}, false, err
+		}
+		status = openAPISendStatusFromMessage(msg, msg.MailboxAddress)
+	default:
 		return openAPISendStatus{}, false, err
 	}
-	status := openAPISendStatusFromQueue(item, sendQueueMailboxAddress(item))
 	if err := a.applyDeliveryStatus(ctx, &status); err != nil {
 		a.log.Warn("failed to load delivery status for idempotent replay", "message", status.MessageID, "error", err)
 	}
@@ -832,6 +877,17 @@ func firstNonEmpty(values ...string) string {
 type openAPIListCursor struct {
 	Sort string `json:"sort"`
 	ID   string `json:"id"`
+}
+
+// columns is a fixed pair of SQL identifiers supplied by the handler. Keep the
+// first page separate so a cursor can seek directly into the sort index.
+func openAPIListPage(query, columns, sortValue, cursorID string, limit int) (string, []any) {
+	var args []any
+	if sortValue != "" {
+		query += " WHERE (" + columns + ") > (?,?)"
+		args = []any{sortValue, cursorID}
+	}
+	return query + " ORDER BY " + columns + " LIMIT ?", append(args, limit+1)
 }
 
 func encodeOpenAPIListCursor(sortValue, id string) string {
@@ -900,27 +956,70 @@ func (a *App) respondSendError(w http.ResponseWriter, err error) {
 	}
 }
 
+const openAPIQueueSelect = `SELECT sq.id,sq.mailbox_id,COALESCE(mb.address,''),sq.sent_message_id,sq.message_id,COALESCE(m.subject,''),sq.source,sq.mail_from,sq.header_from,sq.recipients_json,sq.status,sq.attempt_count,sq.max_attempts,sq.next_attempt_at,sq.last_error,sq.created_at,sq.updated_at,sq.delivered_at,` + sendQueuePayloadAvailableColumn + `
+		FROM send_queue sq JOIN mailboxes mb ON mb.id=sq.mailbox_id LEFT JOIN messages m ON m.id=sq.sent_message_id`
+
+// Status and event readers load their own receipts. Avoid fetching every
+// historical rejection for the webmail retry view. Resolve both ID forms
+// in one snapshot, giving an owned queue ID priority over a Sent ID match.
+const openAPIQueueRead = openAPIQueueSelect + `
+ WHERE sq.id=COALESCE(
+ (SELECT q.id FROM send_queue q JOIN mailboxes b ON b.id=q.mailbox_id WHERE q.id=? AND b.user_id=?),
+ (SELECT q.id FROM send_queue q JOIN mailboxes b ON b.id=q.mailbox_id WHERE q.sent_message_id=? AND b.user_id=?
+ ORDER BY q.created_at DESC,q.id DESC LIMIT 1))`
+
+func (a *App) readOpenAPISendQueue(r *http.Request, id string) (SendQueueEntry, error) {
+	userID := currentUser(r).ID
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return SendQueueEntry{}, sql.ErrNoRows
+	}
+	return scanSendQueueEntry(a.db.QueryRowContext(r.Context(), openAPIQueueRead, id, userID, id, userID))
+}
+
+// A successful send and its replay must retain the queue state even if
+// optional receipts are unavailable. A resubmission can reuse a queue ID
+// for a different Sent copy, so match both identifiers.
+func (a *App) loadOpenAPIQueueForSend(ctx context.Context, queueID, sentMessageID, userID string) (SendQueueEntry, error) {
+	return scanSendQueueEntry(a.db.QueryRowContext(ctx, openAPIQueueSelect+
+		" WHERE sq.id=? AND sq.sent_message_id=? AND mb.user_id=?", queueID, sentMessageID, userID))
+}
+
 func (a *App) loadLatestSendQueueForMessage(ctx context.Context, sentMessageID, userID string) (SendQueueEntry, error) {
-	row := a.db.QueryRowContext(ctx, `SELECT sq.id,sq.mailbox_id,COALESCE(mb.address,''),sq.sent_message_id,sq.message_id,COALESCE(m.subject,''),sq.source,sq.mail_from,sq.header_from,sq.recipients_json,sq.status,sq.attempt_count,sq.max_attempts,sq.next_attempt_at,sq.last_error,sq.created_at,sq.updated_at,sq.delivered_at,`+sendQueuePayloadAvailableColumn+`
-		FROM send_queue sq JOIN mailboxes mb ON mb.id=sq.mailbox_id LEFT JOIN messages m ON m.id=sq.sent_message_id
+	row := a.db.QueryRowContext(ctx, openAPIQueueSelect+`
 		WHERE sq.sent_message_id=? AND mb.user_id=? ORDER BY sq.created_at DESC, sq.id DESC LIMIT 1`, sentMessageID, userID)
 	return scanSendQueueEntry(row)
 }
 
 func (a *App) loadLatestSendQueueForMailboxMessage(ctx context.Context, sentMessageID, mailboxID string) (SendQueueEntry, error) {
-	row := a.db.QueryRowContext(ctx, `SELECT sq.id,sq.mailbox_id,COALESCE(mb.address,''),sq.sent_message_id,sq.message_id,COALESCE(m.subject,''),sq.source,sq.mail_from,sq.header_from,sq.recipients_json,sq.status,sq.attempt_count,sq.max_attempts,sq.next_attempt_at,sq.last_error,sq.created_at,sq.updated_at,sq.delivered_at,`+sendQueuePayloadAvailableColumn+`
-		FROM send_queue sq JOIN mailboxes mb ON mb.id=sq.mailbox_id LEFT JOIN messages m ON m.id=sq.sent_message_id
+	row := a.db.QueryRowContext(ctx, openAPIQueueSelect+`
 		WHERE sq.sent_message_id=? AND sq.mailbox_id=? ORDER BY sq.created_at DESC, sq.id DESC LIMIT 1`, sentMessageID, mailboxID)
 	return scanSendQueueEntry(row)
 }
 
+// Resolve the primary key first. Keeping the RFC fallback separate lets
+// SQLite use the partial (mailbox_id,message_id) index instead of scanning
+// the mailbox for an OR across two different keys. Scope both candidates
+// before choosing a winner, including when an exact ID is outside Sent.
+const openAPISentCandidate = `SELECT m.id FROM mailboxes mb JOIN messages m ON m.mailbox_id=mb.id
+ JOIN folders f ON f.id=m.folder_id AND f.mailbox_id=mb.id
+ WHERE mb.user_id=? AND LOWER(f.name)='sent' AND `
+const openAPISentLookup = `SELECT m.id,m.mailbox_id,mb.address,m.message_id,m.subject,m.to_addrs,m.cc_addrs,m.bcc_addrs,m.received_at
+ FROM messages m JOIN mailboxes mb ON mb.id=m.mailbox_id
+ WHERE m.id=COALESCE((` + openAPISentCandidate + `m.id=?),
+ (` + openAPISentCandidate + `m.message_id<>'' AND m.message_id=? ORDER BY m.received_at DESC,m.id DESC LIMIT 1))`
+
 func (a *App) loadOpenAPISentMessageForUser(ctx context.Context, id, userID string) (*MailMessage, error) {
-	if strings.TrimSpace(id) == "" {
-		return nil, sql.ErrNoRows
+	var msg MailMessage
+	var to, cc, bcc, received string
+	err := a.db.QueryRowContext(ctx, openAPISentLookup, userID, id, userID, id).Scan(&msg.ID, &msg.MailboxID, &msg.MailboxAddress, &msg.MessageID, &msg.Subject, &to, &cc, &bcc, &received)
+	if err != nil {
+		return nil, err
 	}
-	// Read the owner and message in one snapshot, without a second unscoped
-	// lookup after a concurrent mailbox transfer.
-	return a.queryMailMessage(ctx, false, " WHERE (m.id=? OR m.message_id=?) AND mb.user_id=? AND lower(f.name)='sent' ORDER BY m.received_at DESC,m.id DESC LIMIT 1", id, id, userID)
+	msg.Subject = decodeMIMEHeader(msg.Subject)
+	msg.To, msg.CC, msg.BCC = jsonDecodeSlice(to), jsonDecodeSlice(cc), jsonDecodeSlice(bcc)
+	msg.ReceivedAt = parseTime(received)
+	return &msg, nil
 }
 
 func parseOpenAPILimit(r *http.Request, defaultLimit, maxLimit int) int {

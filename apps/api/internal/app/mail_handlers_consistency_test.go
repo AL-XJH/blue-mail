@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"net/http"
@@ -251,7 +252,7 @@ func (a *App) deleteMessageAfterScheduledSend(ctx context.Context, id string) er
 	if err := a.db.QueryRowContext(ctx, "SELECT user_id,batch_id FROM scheduled_sends WHERE draft_id=? AND status='sent' LIMIT 1", id).Scan(&claim.userID, &claim.batchID); err != nil {
 		return err
 	}
-	return a.deleteMessageVersion(ctx, draft, &claim, "")
+	return a.deleteMessageVersion(ctx, draft, &claim, nil)
 }
 
 func TestInsertMessageAttachmentFailureRollsBackMetadata(t *testing.T) {
@@ -1011,5 +1012,68 @@ func TestScheduleBatchRejectsLateRecipientAfterDraftMove(t *testing.T) {
 	var pending int
 	if err := a.db.QueryRow("SELECT COUNT(*) FROM scheduled_sends WHERE batch_id=? AND status='pending'", batch).Scan(&pending); err != nil || pending != 0 {
 		t.Fatalf("late recipients=%d err=%v", pending, err)
+	}
+}
+
+func TestDraftEditRechecksSnapshotBeforeWriting(t *testing.T) {
+	for _, tc := range []struct {
+		name, change string
+		base         bool
+	}{
+		{"legacy client", "UPDATE messages SET subject='other edit',imap_modseq=imap_modseq+1 WHERE id=?", false},
+		{"new membership", "UPDATE messages SET imap_uid=imap_uid+1000 WHERE id=?", true},
+		{"disabled mailbox", "UPDATE mailboxes SET status='disabled' WHERE id=(SELECT mailbox_id FROM messages WHERE id=?)", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, _, draft := draftConsistencyFixture(t)
+			user := benchUser(t, a)
+			before := trackedRawPath(t, a, draft.ID)
+			payload := map[string]any{"mailboxId": draft.MailboxID, "subject": "stale edit", "text": "x"}
+			if tc.base {
+				payload["baseModseq"] = draft.IMAPModSeq
+			}
+			body, err := json.Marshal(payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			writer := a.db
+			changed := false
+			c := &mailQueryConnector{inner: writer.Driver(), dsn: sqliteDSN(a.config().DBPath), beforeQuery: func(n int64) {
+				// After the mailbox and draft snapshots, before the attachment totals.
+				if n == 3 {
+					res, err := writer.Exec(tc.change, draft.ID)
+					if err != nil {
+						t.Fatal(err)
+					}
+					count, err := res.RowsAffected()
+					if err != nil || count != 1 {
+						t.Fatalf("changed rows=%d err=%v", count, err)
+					}
+					changed = true
+				}
+			}}
+			a.db = sql.OpenDB(c)
+			a.db.SetMaxOpenConns(1)
+			t.Cleanup(func() { a.db.Close(); a.db = writer })
+			ctx := context.WithValue(t.Context(), userContextKey, user)
+			req := httptest.NewRequestWithContext(ctx, "POST", "/api/mail/drafts/"+draft.ID, strings.NewReader(string(body)))
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			a.handleSaveDraft(rec, withChiParam(req, "id", draft.ID))
+			if !changed || rec.Code != http.StatusConflict {
+				t.Errorf("changed=%v status=%d", changed, rec.Code)
+			}
+			want := draft.Subject
+			if !tc.base {
+				want = "other edit"
+			}
+			var subject, path string
+			if err := writer.QueryRow("SELECT subject,raw_path FROM messages WHERE id=?", draft.ID).Scan(&subject, &path); err != nil || subject != want || path != before {
+				t.Errorf("subject=%q path changed=%v err=%v", subject, path != before, err)
+			}
+			if _, err := os.Stat(before); err != nil {
+				t.Error(err)
+			}
+		})
 	}
 }

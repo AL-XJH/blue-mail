@@ -443,7 +443,7 @@ func TestLinuxDoLinkAndUnlinkRequireReauthentication(t *testing.T) {
 	if unlink.Code != http.StatusOK {
 		t.Fatalf("unlink status=%d body=%s", unlink.Code, unlink.Body.String())
 	}
-	if _, err := a.userIDForLinuxDoIdentity(context.Background(), fake.profile.Subject); !errors.Is(err, errNotFound) {
+	if _, err := a.linuxDoLoginUser(context.Background(), fake.profile.Subject); !errors.Is(err, errNotFound) {
 		t.Fatalf("identity still linked: %v", err)
 	}
 }
@@ -585,5 +585,25 @@ func TestLinuxDoRegistrationReadFailures(t *testing.T) {
 	}
 	if rec := serveLinuxDoRequest(t, a, http.MethodGet, "/api/auth/linuxdo/pending-registration", nil, cookie); rec.Code != http.StatusInternalServerError || strings.Contains(rec.Body.String(), "oauth_registration_challenges") {
 		t.Fatalf("pending response=%d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestLinuxDoBoundLoginQueries(t *testing.T) {
+	a, counts := countedAdminApp(t)
+	seedAdminTarget(t, a, 2)
+	profile := linuxDoProfile{Subject: "42", Username: "test"}
+	enableLinuxDoForTest(a, false, &fakeLinuxDoOAuthClient{profile: profile})
+	if err := a.bindLinuxDoIdentity(t.Context(), "target", profile); err != nil {
+		t.Fatal(err)
+	}
+	w := httptest.NewRecorder()
+	*counts = adminSQLCounts{}
+	a.finishLinuxDoLogin(w, httptest.NewRequest(http.MethodGet, "/api/auth/linuxdo/callback", nil), profile, linuxDoCallbackGuard{a.config(), a.now().Add(linuxDoOAuthStateTTL)})
+	if redirectResult(t, w) != "success" || len(w.Result().Cookies()) != 1 {
+		t.Fatal("bound login failed")
+	}
+	// Identity and account lookup, then independent locks on the user and binding.
+	if counts.reads != 3 || counts.writes != 2 {
+		t.Fatalf("bound sign-in SQL: %+v", *counts)
 	}
 }

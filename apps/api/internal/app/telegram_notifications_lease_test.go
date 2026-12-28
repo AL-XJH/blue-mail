@@ -243,3 +243,111 @@ func TestTelegramLastAttemptInterruptedBeforePart(t *testing.T) {
 		})
 	}
 }
+
+func TestTelegramInvalidPartProgressFailsWithoutSending(t *testing.T) {
+	a := newTelegramTestApp(t)
+	user, mb := defaultAdminUserAndMailbox(t, a)
+	cipher, err := a.encryptNotificationSecret(testTelegramBotToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stamp := queueTimestamp(a.now())
+	if _, err := a.db.Exec("INSERT INTO telegram_notification_settings(user_id,bot_token_ciphertext,chat_id,enabled,created_at,updated_at) VALUES(?,?,'123',1,?,?)", user.ID, cipher, stamp, stamp); err != nil {
+		t.Fatal(err)
+	}
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		io.WriteString(w, `{"ok":true,"result":{"message_id":42}}`)
+	}))
+	defer server.Close()
+	a.telegramAPIBaseURL = server.URL
+	for _, tc := range []struct {
+		id, payload string
+		parts       int
+	}{
+		{"negative", `{"text":"legacy"}`, -1},
+		{"excess", `{"parts":["single"]}`, 2},
+		{"empty", "null", 0},
+		{"blank-tail", `{"parts":["first","  "]}`, 0},
+	} {
+		if _, err := a.db.Exec(`INSERT INTO telegram_notification_outbox(id,event_key,user_id,mailbox_id,message_id,rule_id,payload_json,delivered_parts,next_attempt_at,created_at,updated_at) VALUES(?,?,?,?,'msg','rule',?,?,?,?,?)`, tc.id, tc.id, user.ID, mb.ID, tc.payload, tc.parts, stamp, stamp, stamp); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := a.processDueTelegramNotifications(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	var failed int
+	if err := a.db.QueryRow("SELECT COUNT(*) FROM telegram_notification_outbox WHERE delivered_at IS NULL AND lease_token='' AND lease_until IS NULL AND attempt_count=? AND last_error<>''", telegramNotificationMaxAttempts).Scan(&failed); err != nil || failed != 4 || calls.Load() != 0 {
+		t.Fatalf("failed=%d requests=%d err=%v", failed, calls.Load(), err)
+	}
+}
+
+func TestTelegramTranslationChecksLease(t *testing.T) {
+	for _, scenario := range []string{"takeover", "canceled", "expired", "revoked", "during-translation"} {
+		t.Run(scenario, func(t *testing.T) {
+			resetTranslateCache(t)
+			defer resetTranslateCache(t)
+			a := newTelegramTestApp(t)
+			a.updateConfig(func(cfg *Config) { cfg.MailTranslateEnabled = true; cfg.TelegramTranslateEnabled = true })
+			user, mb := defaultAdminUserAndMailbox(t, a)
+			cipher, err := a.encryptNotificationSecret(testTelegramBotToken)
+			if err != nil {
+				t.Fatal(err)
+			}
+			stamp := queueTimestamp(a.now())
+			if _, err := a.db.Exec("INSERT INTO telegram_notification_settings(user_id,bot_token_ciphertext,chat_id,enabled,created_at,updated_at) VALUES(?,?,'123',1,?,?)", user.ID, cipher, stamp, stamp); err != nil {
+				t.Fatal(err)
+			}
+			payload := telegramNotificationPayload{Text: "test", Body: "The selected message contains enough text to require a translation before sending."}
+			if _, err := a.db.Exec("INSERT INTO telegram_notification_outbox(id,event_key,user_id,mailbox_id,message_id,rule_id,payload_json,next_attempt_at,created_at,updated_at) VALUES('out','key',?,?,'msg','rule',?,?,?,?)", user.ID, mb.ID, jsonEncode(payload), stamp, stamp, stamp); err != nil {
+				t.Fatal(err)
+			}
+			item, err := a.claimTelegramNotification(t.Context(), "out")
+			if err != nil {
+				t.Fatal(err)
+			}
+			settings, err := a.telegramDeliverySettings(t.Context(), item)
+			if err != nil {
+				t.Fatal(err)
+			}
+			transfer := "UPDATE telegram_notification_outbox SET lease_token='next' WHERE id='out'"
+			query := map[string]string{
+				"takeover": transfer,
+				"canceled": "DELETE FROM telegram_notification_outbox WHERE id='out'",
+				"expired":  "UPDATE telegram_notification_outbox SET lease_until=updated_at WHERE id='out'",
+				"revoked":  "UPDATE mailboxes SET status='disabled'",
+			}[scenario]
+			if query != "" {
+				if _, err := a.db.Exec(query); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var translations, sends atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/translate" {
+					translations.Add(1)
+					if scenario == "during-translation" {
+						if _, err := a.db.Exec(transfer); err != nil {
+							t.Error(err)
+						}
+					}
+					io.WriteString(w, `[["正文译文","en"]]`)
+					return
+				}
+				sends.Add(1)
+				io.WriteString(w, `{"ok":true,"result":{"message_id":1}}`)
+			}))
+			defer server.Close()
+			old := googleDictEndpoint
+			googleDictEndpoint = server.URL + "/translate"
+			defer func() { googleDictEndpoint = old }()
+			a.telegramAPIBaseURL = server.URL
+			err = a.deliverTelegramMessage(t.Context(), settings, payload, item.id, item.leaseToken, 0)
+			if !errors.Is(err, errTelegramPartNotSent) || !errors.Is(err, sql.ErrNoRows) || int(translations.Load()) != boolInt(scenario == "during-translation") || sends.Load() != 0 {
+				t.Fatalf("translations=%d sends=%d err=%v", translations.Load(), sends.Load(), err)
+			}
+		})
+	}
+}

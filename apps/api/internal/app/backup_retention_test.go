@@ -73,7 +73,7 @@ func TestBackupRetentionHTTPValidationAndConfirmation(t *testing.T) {
 	}
 }
 
-func retentionHistoryFixture(t *testing.T, a *App, entry catalog.Entry, records []backupDestinationRecord, index int) backupJob {
+func retentionHistoryFixture(t testing.TB, a *App, entry catalog.Entry, records []backupDestinationRecord, index int) backupJob {
 	t.Helper()
 	job, err := a.enqueueBackupUpload(t.Context(), "retention-actor", fmt.Sprintf("retention-history-%04d", index), entry.ID, []string{records[0].Config.ID, records[1].Config.ID})
 	if err != nil {
@@ -650,5 +650,199 @@ func TestBackupRetentionRechecksDriveClientAfterReadback(t *testing.T) {
 	stored, _, err := a.backupReadJob(ctx, old.ID)
 	if err != nil || !checked || deleted || len(summary) != 1 || summary[0].ErrorCode != "retention_configuration_changed" || stored.Pruned[ids[0]].State != "pending" {
 		t.Fatalf("checked=%t deleted=%t summary=%+v receipt=%s err=%v", checked, deleted, summary, stored.Pruned[ids[0]].State, err)
+	}
+}
+
+func TestBackupRetentionRechecksProtectedCopies(t *testing.T) {
+	for _, during := range []string{"new-readback", "candidate-readback"} {
+		t.Run(during, func(t *testing.T) {
+			a := newTestApp(t)
+			stopTestWorkers(a)
+			ctx := t.Context()
+			entry, records, _ := backupJobFixture(t, a)
+			id := records[0].Config.ID
+			candidate := retentionHistoryFixture(t, a, entry, records, 1)
+			protected := retentionHistoryFixture(t, a, entry, records, 2)
+			_, raw, err := a.loadBackupDestinationState(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := a.saveBackupRetention(ctx, id, backupRetentionRequest{KeepLast: 2, Confirm: true, Revision: backupRevision(raw)}); err != nil {
+				t.Fatal(err)
+			}
+			job, err := a.enqueueBackupUpload(ctx, "actor", "retention-protected-copy", entry.ID, []string{id})
+			if err != nil {
+				t.Fatal(err)
+			}
+			lease, err := a.claimBackupUpload(ctx)
+			if err != nil || lease == nil {
+				t.Fatal("claim", err)
+			}
+			other := cloneTestApp(a)
+			other.backupDeleteRemote = func(ctx context.Context, _ storage.Destination, _, _ string, _ int64, _ storage.Credentials, guard func(context.Context) error) error {
+				return guard(ctx)
+			}
+			manual := func() {
+				t.Helper()
+				if err := other.deleteBackupUpload(ctx, protected.ID); err != nil {
+					t.Fatal("manual delete", err)
+				}
+			}
+			a.backupVerifyRemote = func(context.Context, storage.Destination, string, string, int64, storage.Credentials) error {
+				if during == "new-readback" {
+					manual()
+				}
+				return nil
+			}
+			deletes := 0
+			a.backupDeleteRemote = func(ctx context.Context, _ storage.Destination, _, _ string, _ int64, _ storage.Credentials, guard func(context.Context) error) error {
+				if during == "candidate-readback" {
+					manual()
+				}
+				if err := guard(ctx); err != nil {
+					return err
+				}
+				deletes++
+				return nil
+			}
+			now := a.now().UTC()
+			summary := a.runBackupRetention(ctx, *lease, job, []storage.Result{{DestinationID: id, State: "succeeded", ObjectKey: "synthetic/new.age", CompletedAt: &now}})
+			if deletes != 0 || len(summary) != 1 || summary[0].ErrorCode != "retention_history_unavailable" {
+				t.Fatalf("stale retention deletes=%d summary=%v", deletes, summary)
+			}
+			old, _, err := a.backupReadJob(ctx, candidate.ID)
+			if err != nil || during == "new-readback" && old.Pruned[id].State != "" {
+				t.Fatal("stale delete intent", err)
+			}
+		})
+	}
+}
+
+func TestBackupRetentionProtectedCopyChangesBeforeIntentCommit(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	ctx := t.Context()
+	entry, records, _ := backupJobFixture(t, a)
+	id := records[0].Config.ID
+	candidate := retentionHistoryFixture(t, a, entry, records, 1)
+	protected := retentionHistoryFixture(t, a, entry, records, 2)
+	job, err := a.enqueueBackupUpload(ctx, "actor", "retention-intent-commit", entry.ID, []string{id})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease, err := a.claimBackupUpload(ctx)
+	if err != nil || lease == nil {
+		t.Fatal("claim", err)
+	}
+	history, err := a.backupRetentionCandidates(ctx, job, job.Targets[0])
+	if err != nil || len(history) != 2 || history[0].JobID != protected.ID {
+		t.Fatal("history", err)
+	}
+	a.backupDeleteRemote = func(ctx context.Context, _ storage.Destination, _, _ string, _ int64, _ storage.Credentials, guard func(context.Context) error) error {
+		return guard(ctx)
+	}
+	worker := interleaveBeforeTransaction(t, a, func() {
+		// This operation only changes the protected job. The active lease and
+		// candidate ciphertext are still exactly what the worker read.
+		if err := a.deleteBackupJobObject(ctx, protected, protected.Results[0]); err != nil {
+			t.Fatal("manual deletion", err)
+		}
+	})
+	err = worker.mutateBackupRetention(ctx, *lease, candidate.ID, func(old *backupJob) error {
+		return old.recordPrune(id, backupPruned{State: "pending", At: a.now().UTC(), JobID: job.ID})
+	}, history[0])
+	if !errors.Is(err, errRetentionIntentChanged) {
+		t.Errorf("stale retention intent returned %v", err)
+	}
+	current, _, err := a.backupReadJob(ctx, candidate.ID)
+	if err != nil || current.Pruned[id].State != "" {
+		t.Fatalf("untouched copy became unavailable: %v, %v", current.Pruned, err)
+	}
+}
+
+func TestBackupRetentionConfirmedOutcomeDuringConcurrentChange(t *testing.T) {
+	for _, scenario := range []string{"cancel", "resume", "missing", "lease-lost"} {
+		t.Run(scenario, func(t *testing.T) {
+			a, old, _ := partialTransferFixture(t)
+			ctx := t.Context()
+			id := old.Results[0].DestinationID
+			_, raw, err := a.loadBackupDestinationState(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := a.saveBackupRetention(ctx, id, backupRetentionRequest{Revision: backupRevision(raw), KeepLast: 1, Confirm: true}); err != nil {
+				t.Fatal(err)
+			}
+			_, raw, err = a.loadBackupDestinationState(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			job, err := a.enqueueBackupUpload(ctx, "actor", "retention-post-delete", old.Artifact.ID, []string{id})
+			if err != nil {
+				t.Fatal(err)
+			}
+			lease, err := a.claimBackupUpload(ctx)
+			if err != nil || lease == nil || lease.ID != job.ID {
+				t.Fatal("claim", err)
+			}
+			a.backupVerifyRemote = func(context.Context, storage.Destination, string, string, int64, storage.Credentials) error {
+				return nil
+			}
+			other := cloneTestApp(a)
+			work, cancel := context.WithCancel(ctx)
+			defer cancel()
+			calls := 0
+			a.backupDeleteRemote = func(readCtx context.Context, _ storage.Destination, object, _ string, _ int64, _ storage.Credentials, guard func(context.Context) error) error {
+				calls++
+				if err := guard(readCtx); err != nil || object != old.Results[0].ObjectKey {
+					t.Fatal("guard", err)
+				}
+				// The remote outcome is known. Commit another request before its receipt
+				// can be written, after the final pre-delete check has already succeeded.
+				switch scenario {
+				case "resume":
+					if _, err := other.resumeBackupUpload(ctx, old.ID, "other", backupRevision(raw)); err != nil {
+						t.Fatal("resume", err)
+					}
+				case "lease-lost":
+					a.setNow(func() time.Time { return lease.Until })
+				default:
+					if err := other.cancelBackupUpload(ctx, job.ID); err != nil {
+						t.Fatal("cancel", err)
+					}
+					if scenario == "missing" {
+						cancel()
+						return storage.ErrRemoteObjectMissing
+					}
+				}
+				return nil
+			}
+			now := old.Results[0].CompletedAt.Add(time.Hour)
+			result := storage.Result{DestinationID: id, State: "succeeded", ObjectKey: "synthetic/new.age", CompletedAt: &now}
+			summary := a.runBackupRetention(work, *lease, job, []storage.Result{result})
+			current, _, err := a.backupReadJob(ctx, old.ID)
+			if err != nil || calls != 1 || len(summary) != 1 {
+				t.Fatal("retention", calls, summary, err)
+			}
+			want, deleted := "deleted", 1
+			if scenario == "missing" {
+				want, deleted = "missing", 0
+			}
+			if scenario == "lease-lost" {
+				want, deleted = "pending", 0
+			}
+			if got := current.Pruned[id]; got.State != want || got.JobID != job.ID || summary[0].Deleted != deleted {
+				t.Fatalf("receipt=%s summary=%v", got.State, summary)
+			}
+			if scenario == "resume" && (current.Status != "queued" || current.ResumeCount != 1) {
+				t.Fatal("lost queued resume")
+			}
+			if scenario == "cancel" || scenario == "missing" {
+				active, _, err := a.backupReadJob(ctx, job.ID)
+				if err != nil || !active.CancelRequested {
+					t.Fatal("lost cancellation", err)
+				}
+			}
+		})
 	}
 }

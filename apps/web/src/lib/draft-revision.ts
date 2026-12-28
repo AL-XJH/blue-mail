@@ -7,8 +7,8 @@ import {
 } from "./compose-receipts"
 import { ApiError } from "./ui-errors"
 
-// 关闭时只等在途请求。再次调用保存入口会给同一快照排队，失败时可能一边
-// 询问是否放弃，一边又提交一次。若已有补存，则以最后一次的结果为准。
+// 关闭时等待在途请求及其补存。若提交被明确拒绝，但后续编辑已撤销回已保存的
+// 基线，补存会直接清除 dirty，无需提示用户放弃修改。
 export async function settleDraftBeforeClose(
   current: () => boolean,
   dirty: () => boolean,
@@ -21,7 +21,7 @@ export async function settleDraftBeforeClose(
     if (!inFlight && !dirty()) return "saved"
     const saved = await (inFlight ?? save())
     if (!current()) return "canceled"
-    if (!pending() && !saved) return "failed"
+    if (!pending() && !saved && dirty()) return "failed"
   }
   // 连续输入时保留编辑器，不能在新请求仍在写入时询问是否放弃。
   return pending() || dirty() ? "editing" : "saved"
@@ -33,6 +33,15 @@ export class DraftRevision {
   private version: number | "conflict" | "scheduled" | "linked" | "unverified" | undefined
   private uncertain = false
   private scheduledVersion?: number
+  private readonly originals = new Set<string>()
+
+  // 另存后即使收到内容相同的旧回执，也不能重新绑定原草稿并在发送后删除它。
+  forCopy(id: string) {
+    const copy = new DraftRevision()
+    for (const original of this.originals) copy.originals.add(original)
+    if (id) copy.originals.add(id)
+    return copy
+  }
 
   constructor(
     version?: number,
@@ -84,7 +93,12 @@ export class DraftRevision {
     if (this.requiresCopy) throw new Error("请另存草稿。")
     try {
       const saved = await request()
-      if (this.requiresCopy || !mailboxId || !matchesDraft(saved, mailboxId, draftId)) {
+      if (
+        this.requiresCopy ||
+        !mailboxId ||
+        !matchesDraft(saved, mailboxId, draftId) ||
+        this.originals.has(saved.id)
+      ) {
         // 创建已返回成功，但拿不到可用于版本校验的身份。复用令牌会无条件更新原行。
         if (!draftId && !this.requiresCopy) this.version = "unverified"
         throw new Error("无法确认草稿版本，请重试。")
@@ -97,13 +111,20 @@ export class DraftRevision {
         else this.version = "unverified"
         throw new Error("无法确认草稿内容，请重试。")
       }
-      if (!payload.attachments && !this.verifyPreservedAttachments(saved)) {
+      // 整组替换会删除原行并给每个文件分配新 ID。即便名称和长度一致，
+      // 仍含旧 ID 的明细也不能证明替换成功，更不能据此清理原件。
+      const uploaded = payload.attachments ? draftAttachmentIds(saved) : undefined
+      if (uploaded === null || uploaded?.some((id) => this.attachmentIds?.includes(id))) {
+        this.version = "unverified"
+        throw new Error("无法确认草稿附件，请另存草稿。")
+      }
+      if (!uploaded && !this.verifyPreservedAttachments(saved)) {
         throw new Error("无法确认草稿附件，请另存草稿。")
       }
       if (!this.confirm(saved, mailboxId, draftId, baseModseq)) {
         throw new Error("无法确认草稿版本，请重试。")
       }
-      if (payload.attachments) this.attachmentIds = draftAttachmentIds(saved)
+      if (uploaded) this.attachmentIds = uploaded
       return saved
     } catch (error) {
       const status = error instanceof ApiError ? error.status : undefined

@@ -118,15 +118,29 @@ func TestRevokeOtherSessionsRollsBackWithChallengeAndTOTP(t *testing.T) {
 	}
 	revoke(401)
 	payload["twoFactorCode"] = code
-	if _, err := a.db.Exec("CREATE TRIGGER fail_revoke BEFORE DELETE ON sessions BEGIN SELECT RAISE(ABORT,'synthetic'); END"); err != nil {
-		t.Fatal(err)
-	}
-	revoke(500)
-	if _, err := a.loginChallengeByToken(t.Context(), challenge); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := a.db.Exec("DROP TRIGGER fail_revoke"); err != nil {
-		t.Fatal(err)
+	// Each failed attempt must restore both logins, the pending challenge
+	// and the TOTP counter, so the same code can be retried below.
+	for _, failure := range []string{
+		"BEFORE DELETE ON sessions BEGIN SELECT RAISE(ABORT,'synthetic'); END",
+		"BEFORE DELETE ON sessions BEGIN SELECT RAISE(IGNORE); END",
+		"BEFORE DELETE ON login_challenges BEGIN SELECT RAISE(IGNORE); END",
+		"AFTER DELETE ON sessions BEGIN DELETE FROM sessions WHERE user_id=OLD.user_id; END",
+	} {
+		if _, err := a.db.Exec("CREATE TRIGGER fail_revoke " + failure); err != nil {
+			t.Fatal(err)
+		}
+		revoke(500)
+		if _, err := a.loginChallengeByToken(t.Context(), challenge); err != nil {
+			t.Fatal(err)
+		}
+		for _, session := range []*testClient{client, other} {
+			if status := session.do("GET", "/api/me", nil, nil); status != 200 {
+				t.Fatalf("session changed on rollback: %d", status)
+			}
+		}
+		if _, err := a.db.Exec("DROP TRIGGER fail_revoke"); err != nil {
+			t.Fatal(err)
+		}
 	}
 	var result struct {
 		OK                                 bool
@@ -344,6 +358,55 @@ func TestSessionListTimeFiltersAndSort(t *testing.T) {
 	for _, bad := range []string{"sortBy=invalid", "sortBy=createdAt&sortBy=expiresAt", "sortOrder=up", "sortOrder=asc&sortOrder=asc", "createdBefore=", "createdBefore=2026-01-01", "expiresBefore=bad", "expiresBefore=" + stamp(0) + "&expiresBefore=" + stamp(0)} {
 		if status := client.do("GET", path+bad, nil, nil); status != 400 {
 			t.Fatal(bad, status)
+		}
+	}
+}
+
+func TestSessionListTimeRangesAndOtherCount(t *testing.T) {
+	a, client, _ := newAdminPaginationTest(t)
+	owner := mustAdminUserID(t, a)
+	base := a.now().UTC().Truncate(time.Second)
+	stamp := func(d time.Duration) string { return base.Add(d).Format(time.RFC3339Nano) }
+	if _, err := a.db.Exec("UPDATE sessions SET created_at=?,expires_at=? WHERE user_id=?", stamp(0), stamp(24*time.Hour), owner); err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range []struct{ id, created, expires string }{
+		{"a", stamp(-time.Hour), stamp(2 * time.Hour)},
+		{"b", stamp(-2 * time.Hour), stamp(time.Hour)},
+		{"c", stamp(-2*time.Hour - time.Nanosecond), stamp(time.Hour - time.Nanosecond)},
+		{"unknown", "unavailable", stamp(time.Hour)},
+		{"expired", stamp(-time.Hour), stamp(-time.Second)},
+	} {
+		if _, err := a.db.Exec("INSERT INTO sessions(id,user_id,token_hash,created_at,expires_at) VALUES(?,?,?,?,?)", row.id, owner, hashToken(row.id), row.created, row.expires); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const path = "/api/me/sessions?"
+	east := strings.ReplaceAll(base.Add(-2*time.Hour).In(time.FixedZone("east", 8*3600)).Format(time.RFC3339Nano), "+", "%2B")
+	check := func(query string, total int, more bool, ids ...string) {
+		t.Helper()
+		var result struct {
+			Items                    []sessionView
+			Total, OtherSessionCount int
+			HasMore                  bool
+		}
+		if code := client.do("GET", path+query, nil, &result); code != 200 || result.Total != total || result.OtherSessionCount != 4 || result.HasMore != more || len(result.Items) != len(ids) {
+			t.Fatalf("%s status=%d result=%+v", query, code, result)
+		}
+		for i, item := range result.Items {
+			if item.Current != (ids[i] == "current") || !item.Current && item.ID != ids[i] {
+				t.Fatalf("%s item=%v want=%s", query, item, ids[i])
+			}
+		}
+	}
+	check("createdFrom="+east+"&createdBefore="+stamp(-time.Hour), 1, false, "b")
+	check("expiresFrom="+stamp(time.Hour)+"&expiresBefore="+stamp(2*time.Hour), 2, false, "b", "unknown")
+	check("createdFrom="+east+"&expiresFrom="+stamp(time.Hour)+"&limit=1", 3, true, "current")
+	check("createdFrom="+east+"&expiresFrom="+stamp(time.Hour)+"&othersOnly=true&limit=1&offset=1", 2, false, "b")
+	check("expiresFrom="+stamp(25*time.Hour), 0, false)
+	for _, q := range []string{"createdFrom=", "expiresFrom=bad", "createdFrom=" + east + "&createdFrom=" + east, "expiresFrom=" + stamp(time.Hour) + "&expiresBefore=" + stamp(time.Hour), "createdFrom=" + stamp(0) + "&createdBefore=" + east} {
+		if code := client.do("GET", path+q, nil, nil); code != 400 {
+			t.Fatal(q, code)
 		}
 	}
 }

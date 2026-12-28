@@ -147,6 +147,36 @@ func openDatabase(ctx context.Context, cfg Config) (*sql.DB, error) {
 	return db, nil
 }
 
+// Lock existing settings in key order for a short compare-and-write transaction.
+// Callers serialize insertions separately and acquire SQLite's writer lock first.
+func (a *App) lockedSettingValues(ctx context.Context, tx *sql.Tx, keys []string) (map[string]string, error) {
+	driver := a.config().DBDriver
+	column := keyColumnSQL(driver)
+	args := make([]any, len(keys))
+	for i, key := range keys {
+		args[i] = key
+	}
+	params := strings.TrimSuffix(strings.Repeat("?,", len(args)), ",")
+	query := "SELECT " + column + ",value FROM system_settings WHERE " + column + " IN (" + params + ") ORDER BY " + column
+	if driver == databaseDriverMySQL || driver == databaseDriverPostgres {
+		query += " FOR UPDATE"
+	}
+	rows, err := tx.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	values := make(map[string]string, len(keys))
+	for rows.Next() {
+		var key, value string
+		if err := rows.Scan(&key, &value); err != nil {
+			return nil, err
+		}
+		values[key] = value
+	}
+	return values, rows.Err()
+}
+
 func isUniqueViolation(err error) bool {
 	if err == nil {
 		return false

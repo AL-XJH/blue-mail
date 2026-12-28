@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"io"
 	"mime/multipart"
 	"net/http"
 	"net/textproto"
@@ -58,41 +57,64 @@ func validDriveRecoveryName(filename string, entryObjectKey string) bool {
 	return false
 }
 
-func deleteDriveRecoveryIndexSidecar(ctx context.Context, d Destination, object string, c Credentials, client *http.Client) error {
+type driveRecoveryPage struct {
+	Next       string              `json:"nextPageToken"`
+	Incomplete bool                `json:"incompleteSearch"`
+	Files      []driveRecoveryFile `json:"files"`
+}
+
+// All index operations need a complete list. In particular a missing files
+// array cannot confirm the absence of a receipt after a failed deletion.
+func listDriveRecoveryFiles(ctx context.Context, client *http.Client, c Credentials, query, token string, limit int) (driveRecoveryPage, error) {
+	values := url.Values{"q": {query}, "fields": {"nextPageToken,incompleteSearch,files(id,name,size,mimeType,trashed,parents,appProperties)"}, "pageSize": {strconv.Itoa(limit)}, "spaces": {"drive"}}
+	if token != "" {
+		values.Set("pageToken", token)
+	}
+	response, err := driveRequest(ctx, client, http.MethodGet, driveFiles+"?"+values.Encode(), c.DriveAccessToken, nil)
+	if err != nil {
+		return driveRecoveryPage{}, errRecoveryRemote
+	}
+	if response.StatusCode != http.StatusOK {
+		response.Body.Close()
+		return driveRecoveryPage{}, errRecoveryRemote
+	}
+	data, err := recoveryBody(response, maxRecoveryPageBody)
+	var result driveRecoveryPage
+	if err != nil || recoveryJSON(data, &result) != nil || result.Incomplete || result.Files == nil || len(result.Files) > limit {
+		return driveRecoveryPage{}, errRecoveryRemote
+	}
+	return result, nil
+}
+
+func deleteDriveRecoveryIndexSidecar(ctx context.Context, d Destination, object string, c Credentials, client *http.Client, guard func() error) error {
+	var ids []string
+	seen := map[string]bool{}
 	for _, prefix := range []string{"blue-mail-recovery-", "lanqin-recovery-"} {
 		name := prefix + object + recoveryIndexSuffix
 		query := "'" + d.Drive.FolderID + "' in parents and trashed = false and name = '" + name + "' and (appProperties has { key='blueMailRecoveryIndex' and value='1' } or appProperties has { key='lanqinRecoveryIndex' and value='1' })"
-		values := url.Values{"q": {query}, "fields": {"nextPageToken,files(id,name,size,mimeType,trashed,parents,appProperties)"}, "pageSize": {strconv.Itoa(10)}, "spaces": {"drive"}}
-		response, err := driveRequest(ctx, client, http.MethodGet, driveFiles+"?"+values.Encode(), c.DriveAccessToken, nil)
-		if err != nil {
-			return errRecoveryRemote
-		}
-		if response.StatusCode != http.StatusOK {
-			response.Body.Close()
-			return errRecoveryRemote
-		}
-		data, err := recoveryBody(response, maxRecoveryPageBody)
-		var result struct {
-			Next       string              `json:"nextPageToken"`
-			Incomplete bool                `json:"incompleteSearch"`
-			Files      []driveRecoveryFile `json:"files"`
-		}
-		if err != nil || recoveryJSON(data, &result) != nil || result.Incomplete || result.Next != "" {
+		result, err := listDriveRecoveryFiles(ctx, client, c, query, "", 10)
+		if err != nil || result.Next != "" {
 			return errRecoveryRemote
 		}
 		for _, item := range result.Files {
-			if !validDriveRecoveryFile(d, item) || item.Name != name {
-				continue
-			}
-			resp, err := driveRequest(ctx, client, http.MethodDelete, driveFiles+"/"+url.PathEscape(item.ID), c.DriveAccessToken, nil)
-			if err != nil {
+			if !validDriveRecoveryFile(d, item) || item.Name != name || driveRecoveryProp(item.Properties, "blueMailDestination") != d.ID || item.ID == object || seen[item.ID] {
 				return errRecoveryRemote
 			}
-			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-			resp.Body.Close()
-			if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusNotFound {
-				return statusError(resp.StatusCode)
-			}
+			seen[item.ID] = true
+			ids = append(ids, item.ID)
+		}
+	}
+	// Validate both naming schemes before issuing any irreversible operation.
+	for _, id := range ids {
+		if err := guard(); err != nil {
+			return err
+		}
+		resp, err := driveRequest(ctx, client, http.MethodDelete, driveFiles+"/"+url.PathEscape(id), c.DriveAccessToken, nil)
+		if err != nil {
+			return errRecoveryRemote
+		}
+		if !confirmedDeleteResponse(resp) && resp.StatusCode != http.StatusNotFound {
+			return statusError(resp.StatusCode)
 		}
 	}
 	return nil
@@ -209,22 +231,8 @@ func publishDriveRecoveryIndex(ctx context.Context, d Destination, object string
 
 func findDriveRecoveryIndex(ctx context.Context, d Destination, object, name string, document, key []byte, c Credentials, client *http.Client) ([]byte, error) {
 	query := "'" + d.Drive.FolderID + "' in parents and trashed = false and name = '" + name + "' and appProperties has { key='blueMailRecoveryIndex' and value='1' }"
-	values := url.Values{"q": {query}, "fields": {"nextPageToken,incompleteSearch,files(id,name,size,mimeType,trashed,parents,appProperties)"}, "pageSize": {strconv.Itoa(maxRecoveryIndexes)}, "spaces": {"drive"}}
-	response, err := driveRequest(ctx, client, http.MethodGet, driveFiles+"?"+values.Encode(), c.DriveAccessToken, nil)
-	if err != nil {
-		return nil, errRecoveryRemote
-	}
-	if response.StatusCode != http.StatusOK {
-		response.Body.Close()
-		return nil, errRecoveryRemote
-	}
-	data, err := recoveryBody(response, maxRecoveryPageBody)
-	var result struct {
-		Next       string              `json:"nextPageToken"`
-		Incomplete bool                `json:"incompleteSearch"`
-		Files      []driveRecoveryFile `json:"files"`
-	}
-	if err != nil || recoveryJSON(data, &result) != nil || result.Next != "" || result.Incomplete || len(result.Files) > maxRecoveryIndexes {
+	result, err := listDriveRecoveryFiles(ctx, client, c, query, "", maxRecoveryIndexes)
+	if err != nil || result.Next != "" {
 		return nil, errRecoveryRemote
 	}
 	want, err := OpenRecoveryIndex(d, document, key)
@@ -257,26 +265,9 @@ func discoverDriveRecoveryIndexes(ctx context.Context, d Destination, key []byte
 	seenTokens, seenFiles := map[string]bool{}, map[string]bool{}
 	items := []driveRecoveryFile{}
 	for page := 0; page < maxRecoveryPages; page++ {
-		values := url.Values{"q": {query}, "fields": {"nextPageToken,incompleteSearch,files(id,name,size,mimeType,trashed,parents,appProperties)"}, "pageSize": {strconv.Itoa(maxRecoveryIndexes)}, "spaces": {"drive"}}
-		if next != "" {
-			values.Set("pageToken", next)
-		}
-		response, err := driveRequest(ctx, client, http.MethodGet, driveFiles+"?"+values.Encode(), c.DriveAccessToken, nil)
+		result, err := listDriveRecoveryFiles(ctx, client, c, query, next, maxRecoveryIndexes)
 		if err != nil {
-			return nil, errRecoveryRemote
-		}
-		if response.StatusCode != http.StatusOK {
-			response.Body.Close()
-			return nil, errRecoveryRemote
-		}
-		data, err := recoveryBody(response, maxRecoveryPageBody)
-		var result struct {
-			Next       string              `json:"nextPageToken"`
-			Incomplete bool                `json:"incompleteSearch"`
-			Files      []driveRecoveryFile `json:"files"`
-		}
-		if err != nil || recoveryJSON(data, &result) != nil || result.Incomplete || len(result.Files) > maxRecoveryIndexes {
-			return nil, errRecoveryRemote
+			return nil, err
 		}
 		for _, item := range result.Files {
 			if !validDriveRecoveryFile(d, item) || seenFiles[item.ID] {

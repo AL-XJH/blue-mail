@@ -102,7 +102,11 @@ export function refreshAliases(qc: QueryClient, change?: AliasChange) {
     !change ||
     (change.kind === "delete"
       ? change.result?.ok === true
-      : change.result?.id === change.alias.id && change.result.enabled === !change.alias.enabled)
+      : change.result?.id === change.alias.id &&
+        change.result.enabled === !change.alias.enabled &&
+        change.result.domainId === change.alias.domainId &&
+        change.result.source === change.alias.source &&
+        change.result.destination === change.alias.destination)
   if (
     change &&
     confirmed &&
@@ -113,11 +117,7 @@ export function refreshAliases(qc: QueryClient, change?: AliasChange) {
     state.data &&
     !state.data.nextCursor &&
     state.data.totalCount === undefined &&
-    state.data.items.includes(change.alias) &&
-    (change.kind === "delete" ||
-      (change.result.domainId === change.alias.domainId &&
-        change.result.source === change.alias.source &&
-        change.result.destination === change.alias.destination))
+    state.data.items.includes(change.alias)
   ) {
     const items =
       change.kind === "delete"

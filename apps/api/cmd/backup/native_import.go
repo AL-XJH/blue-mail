@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"flag"
 	"io"
@@ -90,7 +89,7 @@ func runImportNative(ctx context.Context, args []string, stdout, stderr io.Write
 
 func writeNativeImportReceipt(stdout io.Writer, result app.NativeImportResult, err error) error {
 	if result.Rows > 0 {
-		if outputErr := json.NewEncoder(stdout).Encode(result); outputErr != nil {
+		if outputErr := writeReportJSON(stdout, result); outputErr != nil {
 			return errors.New("cannot write native import receipt; inspect the selected target before retrying")
 		}
 	}

@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"math/big"
 	"net/http"
@@ -42,15 +43,16 @@ type ForwardAddress struct {
 }
 
 type forwardAddressState struct {
-	ID         string `json:"id"`
-	Email      string `json:"email"`
-	CodeHash   string `json:"codeHash,omitempty"`
-	ExpiresAt  string `json:"expiresAt,omitempty"`
-	VerifiedAt string `json:"verifiedAt,omitempty"`
-	LastSentAt string `json:"lastSentAt,omitempty"`
-	Attempts   int    `json:"attempts,omitempty"`
-	CreatedAt  string `json:"createdAt"`
-	UpdatedAt  string `json:"updatedAt"`
+	ID                    string `json:"id"`
+	Email                 string `json:"email"`
+	VerificationMessageID string `json:"verificationMessageId,omitempty"`
+	CodeHash              string `json:"codeHash,omitempty"`
+	ExpiresAt             string `json:"expiresAt,omitempty"`
+	VerifiedAt            string `json:"verifiedAt,omitempty"`
+	LastSentAt            string `json:"lastSentAt,omitempty"`
+	Attempts              int    `json:"attempts,omitempty"`
+	CreatedAt             string `json:"createdAt"`
+	UpdatedAt             string `json:"updatedAt"`
 }
 
 type forwardAddressRecord struct {
@@ -208,8 +210,13 @@ func (a *App) handleRequestForwardAddressVerification(w http.ResponseWriter, r *
 	if previous != nil && previous.CreatedAt != "" {
 		createdAt = previous.CreatedAt
 	}
+	domain := strings.TrimSpace(a.config().PublicHostname)
+	if parts := strings.SplitN(mb.Address, "@", 2); len(parts) == 2 && parts[1] != "" {
+		domain = parts[1]
+	}
+	messageID := fmt.Sprintf("<%s@%s>", newID("forward-verify"), domain)
 	state := forwardAddressState{
-		ID: id, Email: email, CodeHash: string(codeHash), ExpiresAt: now.Add(forwardVerificationTTL).Format(time.RFC3339Nano),
+		ID: id, Email: email, VerificationMessageID: messageID, CodeHash: string(codeHash), ExpiresAt: now.Add(forwardVerificationTTL).Format(time.RFC3339Nano),
 		LastSentAt: now.Format(time.RFC3339Nano), CreatedAt: createdAt, UpdatedAt: now.Format(time.RFC3339Nano),
 	}
 	// #31：重发不能重置已用尝试次数，否则每分钟重发一次即可无限猜码。
@@ -229,7 +236,7 @@ func (a *App) handleRequestForwardAddressVerification(w http.ResponseWriter, r *
 		respondError(w, http.StatusConflict, "forward address changed concurrently; retry")
 		return
 	}
-	if err := a.enqueueForwardVerification(r.Context(), user, mb, email, code); err != nil {
+	if err := a.enqueueForwardVerification(r.Context(), user, mb, state, code); err != nil {
 		// 回滚到请求前的状态：冷却期（LastSentAt）和验证码必须一起退回去，
 		// 否则用户手上没有可用验证码却要等整段冷却。用值做 CAS，避免把
 		// 并发请求刚写进去的新状态覆盖成旧快照。
@@ -290,6 +297,7 @@ func (a *App) handleVerifyForwardAddress(w http.ResponseWriter, r *http.Request)
 		valid := bcrypt.CompareHashAndPassword([]byte(state.CodeHash), []byte(code)) == nil
 		if valid {
 			state.CodeHash = ""
+			state.VerificationMessageID = ""
 			state.ExpiresAt = ""
 			state.LastSentAt = ""
 			state.Attempts = 0
@@ -377,7 +385,76 @@ func (a *App) forwardAddressReferencedRules(ctx context.Context, userID, email s
 	return names, rows.Err()
 }
 
-func (a *App) enqueueForwardVerification(ctx context.Context, user *User, mb *Mailbox, email, code string) error {
+// 临时拒收的任务可能晚于下一次申请才恢复。只中继仍有效的那封验证邮件，
+// 不需要解析 MIME 或在队列里另存验证码。
+func (a *App) forwardVerificationActive(ctx context.Context, item sendQueueItem) (bool, error) {
+	if len(item.Recipients) != 1 {
+		return false, nil
+	}
+	email := item.Recipients[0]
+	state, err := a.forwardAddressStateByID(ctx, item.UserID, forwardAddressID(email))
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if state.Email != email || state.VerifiedAt != "" || state.CodeHash == "" || state.Attempts >= forwardVerificationMaxAttempts || !parseTime(state.ExpiresAt).After(a.now()) {
+		return false, nil
+	}
+	if state.VerificationMessageID != "" {
+		return state.VerificationMessageID == item.MessageID, nil
+	}
+	// 旧版未保存 Message-ID，排队时间不得早于最近一次申请。
+	var created string
+	if err := a.db.QueryRowContext(ctx, "SELECT created_at FROM send_queue WHERE id=?", item.ID).Scan(&created); err != nil {
+		return false, err
+	}
+	requested := parseTime(state.LastSentAt)
+	return !requested.IsZero() && !parseTime(created).Before(requested), nil
+}
+
+// 内联样式供移除样式表的邮件客户端使用。验证码保持单个文本节点，
+// 只用字间距分隔数字，复制时不带空格，也不会丢失前导零。
+// 收件端会整段移除含 @ 的样式表，单独保留自适应配色和窄屏排版。
+func forwardVerificationHTML(code string) string {
+	return `<!doctype html>
+<html lang="zh-CN" dir="ltr"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<style>
+.bm-verify { color-scheme:light dark; font-size:1rem !important; padding:clamp(12px,5vw,24px) 10px !important; background-color:light-dark(#f4f7fb,#101827) !important; color:light-dark(#172b47,#f1f5f9) !important; }
+.bm-verify-card { background-color:light-dark(#ffffff,#192538) !important; border-color:light-dark(#dce5f0,#465976) !important; padding:clamp(12px,5vw,24px) !important; }
+.bm-verify-card h1 { font-size:1.375rem !important; }
+.bm-verify-card h1, .bm-verify-intro, .bm-verify-note span { text-wrap:balance; }
+.bm-verify-code { container-type:inline-size; background-color:light-dark(#eaf2ff,#203b62) !important; color:light-dark(#154da1,#dbeafe) !important; border-color:light-dark(#bfdbfe,#5475a6) !important; }
+.bm-verify-code strong { font-size:clamp(20px,11vw,2.25rem) !important; font-size:clamp(18px,21cqi,2.25rem) !important; font-variant-numeric:tabular-nums; }
+.bm-verify-code span, .bm-verify-note { font-size:0.875rem !important; }
+.bm-verify-note b { background-color:light-dark(#eaf2ff,#203b62) !important; color:light-dark(#154da1,#dbeafe) !important; }
+.bm-verify-note { color:light-dark(#485e79,#c5d1e1) !important; border-color:light-dark(#dce5f0,#465976) !important; }
+</style>
+<style>
+@media (prefers-color-scheme:dark) {
+  .bm-verify { background-color:#101827 !important; color:#f1f5f9 !important; }
+  .bm-verify-card { background-color:#192538 !important; border-color:#465976 !important; }
+  .bm-verify-code, .bm-verify-note b { background-color:#203b62 !important; color:#dbeafe !important; border-color:#5475a6 !important; }
+  .bm-verify-note { color:#c5d1e1 !important; border-color:#465976 !important; }
+}
+</style></head>
+<body style="margin:0">
+<div class="bm-verify" style="background-color:#f4f7fb;color:#172b47;padding:16px 10px;font-family:system-ui,Segoe UI,Arial,sans-serif;font-size:16px;line-height:1.6">
+<div class="bm-verify-card" lang="zh-CN" style="max-width:24rem;margin:0 auto;padding:16px 12px;background-color:#ffffff;border:1px solid #dce5f0;border-radius:16px;box-shadow:0 4px 16px rgba(23,43,71,0.08)">
+<h1 style="margin:0 0 8px;font-size:22px;line-height:1.35;font-weight:700">自动转发验证</h1>
+<p class="bm-verify-intro" style="margin:0">你正在验证此邮箱作为自动转发目标。</p>
+<p class="bm-verify-code" style="margin:16px 0;padding:12px 4px;text-align:center;background-color:#eaf2ff;color:#154da1;border:1px solid #bfdbfe;border-radius:10px">
+<span style="display:block;font-size:14px;font-weight:600">验证码</span>
+<strong dir="ltr" style="display:block;margin-top:4px;padding-left:0.1em;font-family:Consolas,Menlo,monospace;font-size:26px;letter-spacing:0.1em;line-height:1.25">` + html.EscapeString(code) + `</strong></p>
+<p class="bm-verify-note" style="margin:0;padding-top:12px;border:1px solid #dce5f0;border-width:1px 0 0;color:#485e79;font-size:14px;line-height:1.65">验证码 <b style="display:inline-block;white-space:nowrap;padding:1px 8px;border-radius:6px;background-color:#eaf2ff;color:#154da1">10 分钟</b>内有效。<span style="display:block;margin-top:6px">若非本人操作，请忽略此邮件。</span></p>
+</div></div></body></html>`
+}
+
+func (a *App) enqueueForwardVerification(ctx context.Context, user *User, mb *Mailbox, state forwardAddressState, code string) error {
 	chargeID, err := a.recordSMTPRate(ctx, user, mb, 1)
 	if err != nil {
 		return err
@@ -388,15 +465,11 @@ func (a *App) enqueueForwardVerification(ctx context.Context, user *User, mb *Ma
 		a.releaseSMTPRateCharge(cleanup, chargeID)
 	}
 	now := a.now().UTC()
-	domain := strings.TrimSpace(a.config().PublicHostname)
-	if parts := strings.SplitN(mb.Address, "@", 2); len(parts) == 2 && parts[1] != "" {
-		domain = parts[1]
-	}
-	messageID := fmt.Sprintf("<%s@%s>", newID("forward-verify"), domain)
+	email, messageID := state.Email, state.VerificationMessageID
 	mimeBytes, err := BuildMIME(MIMEMessage{
 		From: mb.Address, FromName: "BlueMail Email", To: []string{email}, Subject: "BlueMail Email 自动转发验证",
 		Text:      "你正在验证此邮箱作为自动转发目标。\n\n验证码：" + code + "\n\n验证码 10 分钟内有效。若非本人操作，请忽略此邮件。",
-		HTML:      "<p>你正在验证此邮箱作为自动转发目标。</p><p>验证码：<strong>" + code + "</strong></p><p>验证码 10 分钟内有效。若非本人操作，请忽略此邮件。</p>",
+		HTML:      forwardVerificationHTML(code),
 		MessageID: messageID, Date: now,
 	})
 	if err != nil {
@@ -411,12 +484,6 @@ func (a *App) enqueueForwardVerification(ctx context.Context, user *User, mb *Ma
 	if err != nil {
 		refund()
 		return err
-	}
-	if queueID == "" {
-		// SMTP 未配置时 enqueueSend 直接返回空 ID、什么都没入队：不能留下
-		// accepted/queued 的假审计，已扣额度也要退回让调用方回滚状态。
-		refund()
-		return errors.New("failed to queue verification email")
 	}
 	a.recordSendAudit(ctx, sendAuditAccepted, sendQueueStatusQueued, sendAuditInput{
 		QueueID: queueID, UserID: user.ID, MailboxID: mb.ID, Source: sendSourceForwardVerification, MailFrom: mb.Address, HeaderFrom: mb.Address, Recipients: []string{email},
@@ -725,7 +792,7 @@ func (a *App) enqueueRuleForward(ctx context.Context, mailboxID, messageID, rule
 		UserID: user.ID, MailboxID: mb.ID, MessageID: queueMessageID, Source: source,
 		MailFrom: mb.Address, HeaderFrom: stored.From, Recipients: targets, MIMEBytes: mimeBytes, Now: now,
 	})
-	if err != nil || queueID == "" {
+	if err != nil {
 		// 并发转发只由成功插入的一方计费和记录审计。取消请求也要退还未入队的额度。
 		a.releaseSMTPRateCharge(context.WithoutCancel(ctx), chargeID)
 		if errors.Is(err, errRuleForwardAlreadyQueued) {

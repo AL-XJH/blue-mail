@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"unicode"
 	"unicode/utf8"
 )
@@ -157,6 +158,10 @@ func copyFiles(ctx context.Context, source, output *os.Root, files []FileMapping
 	return results, nil
 }
 
+// Maildir collection calls CopyFiles with one message at a time. Reuse the
+// same scratch space for both passes, clearing any private bytes before reuse.
+var pinnedCopyBuffers = sync.Pool{New: func() any { return new([32 << 10]byte) }}
+
 func copyPinnedFile(ctx context.Context, source, output *os.Root, in *os.File, before os.FileInfo, item FileMapping, afterCopy func()) (_ CollectedFile, created os.FileInfo, result error) {
 	var empty CollectedFile
 	opened, err := in.Stat()
@@ -186,8 +191,13 @@ func copyPinnedFile(ctx context.Context, source, output *os.Root, in *os.File, b
 			result = ErrFileIO
 		}
 	}()
+	buf := pinnedCopyBuffers.Get().(*[32 << 10]byte)
+	defer func() {
+		clear(buf[:])
+		pinnedCopyBuffers.Put(buf)
+	}()
 	hash := sha256.New()
-	n, err := io.Copy(io.MultiWriter(out, hash), fileContextReader{ctx, io.NewSectionReader(in, 0, opened.Size())})
+	n, err := io.CopyBuffer(io.MultiWriter(out, hash), fileContextReader{ctx, io.NewSectionReader(in, 0, opened.Size())}, buf[:])
 	if err != nil {
 		if ctx.Err() != nil {
 			return empty, created, ctx.Err()
@@ -206,14 +216,15 @@ func copyPinnedFile(ctx context.Context, source, output *os.Root, in *os.File, b
 	// Re-read through the same pinned descriptor. Size/mtime alone cannot detect
 	// a same-size rewrite whose original timestamp has been restored.
 	verify := sha256.New()
-	n, err = io.Copy(verify, fileContextReader{ctx, io.NewSectionReader(in, 0, opened.Size())})
+	n, err = io.CopyBuffer(verify, fileContextReader{ctx, io.NewSectionReader(in, 0, opened.Size())}, buf[:])
 	if err != nil {
 		if ctx.Err() != nil {
 			return empty, created, ctx.Err()
 		}
 		return empty, created, ErrFileIO
 	}
-	if n != opened.Size() || !bytes.Equal(hash.Sum(nil), verify.Sum(nil)) {
+	digest := hash.Sum(nil)
+	if n != opened.Size() || !bytes.Equal(digest, verify.Sum(nil)) {
 		return empty, created, ErrSourceChanged
 	}
 	after, err := in.Stat()
@@ -255,7 +266,7 @@ func copyPinnedFile(ctx context.Context, source, output *os.Root, in *os.File, b
 	if err := ctx.Err(); err != nil {
 		return empty, created, err
 	}
-	return CollectedFile{Source: item.Source, Destination: item.Destination, SHA256: hex.EncodeToString(hash.Sum(nil)), Bytes: opened.Size()}, created, nil
+	return CollectedFile{Source: item.Source, Destination: item.Destination, SHA256: hex.EncodeToString(digest), Bytes: opened.Size()}, created, nil
 }
 
 func validFilePath(name string) bool {

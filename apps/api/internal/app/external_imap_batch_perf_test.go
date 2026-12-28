@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 func seedExternalIMAPUIDBatch(tb testing.TB, a *App, count int) ([]externalIMAPRemoteMessage, externalIMAPAccountRecord) {
@@ -93,17 +94,21 @@ func BenchmarkExternalIMAPUIDExistence(b *testing.B) {
 
 func BenchmarkExternalIMAPMappingFlagUpdate(b *testing.B) {
 	a := benchNewApp(b)
-	items, account := seedExternalIMAPUIDBatch(b, a, 100)
-	uids := make([]uint32, len(items))
+	items, account := seedExternalIMAPUIDBatch(b, a, 200)
+	targets := make(externalIMAPFlagTargets, 0, len(items)/2)
 	for i, item := range items {
-		uids[i] = item.UID
+		if i%2 == 0 {
+			targets = append(targets, externalIMAPFlagTarget{uid: item.UID})
+		}
 	}
 	calls := countDeliverySQL(b, a)
 	b.Run("batched", func(b *testing.B) {
 		calls.Store(0)
 		b.ResetTimer()
 		for b.Loop() {
-			a.markExternalIMAPMappingsRead(b.Context(), account.ID, "INBOX", 7, uids, true)
+			if err := a.markExternalIMAPMappingsRead(b.Context(), account.ID, "INBOX", 7, targets, true); err != nil {
+				b.Fatal(err)
+			}
 		}
 		b.ReportMetric(float64(calls.Load())/float64(b.N), "sql/op")
 	})
@@ -111,8 +116,10 @@ func BenchmarkExternalIMAPMappingFlagUpdate(b *testing.B) {
 		calls.Store(0)
 		b.ResetTimer()
 		for b.Loop() {
-			for _, uid := range uids {
-				a.markExternalIMAPMappingsRead(b.Context(), account.ID, "INBOX", 7, []uint32{uid}, false)
+			for _, target := range targets {
+				if err := a.markExternalIMAPMappingsRead(b.Context(), account.ID, "INBOX", 7, externalIMAPFlagTargets{target}, false); err != nil {
+					b.Fatal(err)
+				}
 			}
 		}
 		b.ReportMetric(float64(calls.Load())/float64(b.N), "sql/op")
@@ -410,8 +417,8 @@ func TestExternalIMAPMirrorStateReusesAndRepairsFolder(t *testing.T) {
 		t.Fatalf("state=%+v err=%v", state, err)
 	}
 	syncFolder()
-	if n := calls.Load(); n != 4 {
-		t.Fatalf("unchanged mirror SQL=%d want 4", n)
+	if n := calls.Load(); n != 3 {
+		t.Fatalf("unchanged mirror SQL=%d want 3", n)
 	}
 	account.Name = "changed"
 	syncFolder()
@@ -419,7 +426,8 @@ func TestExternalIMAPMirrorStateReusesAndRepairsFolder(t *testing.T) {
 	if err != nil || renamed.LocalFolderID != state.LocalFolderID || !strings.Contains(renamed.LocalFolderName, "changed") {
 		t.Fatalf("rename=%+v err=%v", renamed, err)
 	}
-	if err := a.saveExternalIMAPFolderState(ctx, account.ID, folder.Name, "gone", 7, 42, queueTimestamp(a.now())); err != nil {
+	// 首次保存接口不能覆盖已建立的游标，直接构造旧库中的悬空镜像。
+	if _, err := a.db.ExecContext(ctx, "UPDATE external_imap_folder_states SET local_folder_id='gone',last_uid=42 WHERE account_id=? AND remote_folder=?", account.ID, folder.Name); err != nil {
 		t.Fatal(err)
 	}
 	syncFolder()
@@ -637,5 +645,75 @@ func TestExternalIMAPFolderOrderBatchesAndRollback(t *testing.T) {
 	}
 	if got, err := a.externalIMAPHiddenFolderSet(t.Context(), account.ID); err != nil || len(got) != 500 || !got["Remote 1"] || !got["Remote 500"] {
 		t.Fatalf("hidden count=%d err=%v", len(got), err)
+	}
+}
+
+// Replaying a batch after an interrupted cleanup must not fetch any bodies.
+func BenchmarkExternalIMAPPendingMapped(b *testing.B) {
+	a := benchNewApp(b)
+	calls := countDeliverySQL(b, a)
+	_, account := seedExternalIMAPUIDBatch(b, a, 2*externalIMAPPendingBatch)
+	folder := externalIMAPRemoteFolder{Name: "INBOX", UIDValidity: 7}
+	client := &externalIMAPPendingTestClient{}
+	var total int64
+	for b.Loop() {
+		b.StopTimer()
+		if _, err := a.db.Exec(`INSERT INTO external_imap_pending_fetches(account_id,remote_folder,uid_validity,uid,next_attempt_at,created_at,updated_at)
+ SELECT account_id,remote_folder,uid_validity,uid,'',created_at,updated_at FROM external_imap_messages WHERE account_id=?`, account.ID); err != nil {
+			b.Fatal(err)
+		}
+		calls.Store(0)
+		b.StartTimer()
+		_, skipped, _, stop, err := a.retryExternalIMAPPendingFetches(b.Context(), account, client, folder, "", false)
+		if err != nil || stop || skipped != externalIMAPPendingBatch || len(client.fetchAfter) != 0 {
+			b.Fatalf("skipped=%d stop=%t fetches=%d err=%v", skipped, stop, len(client.fetchAfter), err)
+		}
+		total += calls.Load()
+	}
+	b.ReportMetric(float64(total)/float64(b.N), "sql/op")
+}
+
+func TestExternalIMAPPendingMappedBatchCleanup(t *testing.T) {
+	a := newTestApp(t)
+	calls := countDeliverySQL(t, a)
+	_, account := seedExternalIMAPUIDBatch(t, a, 5)
+	folder := externalIMAPRemoteFolder{Name: "INBOX", UIDValidity: 7}
+	now := a.now().UTC()
+	for _, uid := range []uint32{1, 2, 3, 4} {
+		seedExternalIMAPPendingRow(t, a, account.ID, 7, uid, now)
+	}
+	seedExternalIMAPPendingRow(t, a, account.ID, 8, 1, now)
+	seedExternalIMAPPendingRow(t, a, account.ID, 7, 5, now.Add(time.Hour))
+	if _, err := a.db.Exec("INSERT INTO external_imap_deleted_messages(account_id,remote_folder,uid_validity,uid,created_at) VALUES(?,'INBOX',7,2,?)", account.ID, queueTimestamp(now)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.db.Exec("CREATE TRIGGER block_batch BEFORE DELETE ON external_imap_pending_fetches WHEN OLD.uid=3 BEGIN SELECT RAISE(ABORT,'offline'); END"); err != nil {
+		t.Fatal(err)
+	}
+	client := &externalIMAPPendingTestClient{}
+	checkRemaining := func(want int) {
+		t.Helper()
+		var remaining int
+		if err := a.db.QueryRow("SELECT COUNT(*) FROM external_imap_pending_fetches").Scan(&remaining); err != nil || remaining != want {
+			t.Fatalf("remaining=%d want=%d err=%v", remaining, want, err)
+		}
+	}
+	_, skipped, _, stop, err := a.retryExternalIMAPPendingFetches(t.Context(), account, client, folder, "", false)
+	if err == nil || !stop || skipped != 0 || len(client.fetchAfter) != 0 {
+		t.Fatalf("failed batch skipped=%d stop=%v fetches=%v err=%v", skipped, stop, client.fetchAfter, err)
+	}
+	checkRemaining(6)
+	if _, err := a.db.Exec("DROP TRIGGER block_batch"); err != nil {
+		t.Fatal(err)
+	}
+	calls.Store(0)
+	_, skipped, _, stop, err = a.retryExternalIMAPPendingFetches(t.Context(), account, client, folder, "", false)
+	if err != nil || stop || skipped != 4 || !slices.Equal(client.fetchAfter, []uint32{3}) || calls.Load() != 4 {
+		t.Fatalf("skipped=%d stop=%v fetches=%v SQL=%d err=%v", skipped, stop, client.fetchAfter, calls.Load(), err)
+	}
+	checkRemaining(2)
+	var protected int
+	if err := a.db.QueryRow("SELECT COUNT(*) FROM external_imap_pending_fetches WHERE uid_validity=8 OR uid=5").Scan(&protected); err != nil || protected != 2 {
+		t.Fatalf("protected=%d err=%v", protected, err)
 	}
 }

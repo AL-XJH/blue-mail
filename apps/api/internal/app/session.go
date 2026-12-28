@@ -116,7 +116,24 @@ func deleteUserSessionRowsTx(ctx context.Context, tx *sql.Tx, userID, keepTokenH
 		return 0, 0, err
 	}
 	deleted, err := result.RowsAffected()
-	return deleted, cancelled, err
+	if err != nil {
+		return 0, 0, err
+	}
+	// A successful DELETE can still skip rows. Under the user's write lock,
+	// only the initiating session (if requested) may remain, and no pending
+	// challenge may mint a new login after the credential change.
+	var remaining, kept int64
+	var pending bool
+	err = tx.QueryRowContext(ctx, `SELECT COUNT(*), COUNT(CASE WHEN token_hash=? THEN 1 END),
+  EXISTS(SELECT 1 FROM login_challenges WHERE user_id=?)
+  FROM sessions WHERE user_id=?`, keepTokenHash, userID, userID).Scan(&remaining, &kept, &pending)
+	if err != nil {
+		return 0, 0, err
+	}
+	if pending || remaining != kept || kept != int64(boolInt(keepTokenHash != "")) {
+		return 0, 0, errors.New("incomplete session revocation")
+	}
+	return deleted, cancelled, nil
 }
 
 // Also clear spent and expired rows awaiting cleanup, just like allOthers.
@@ -135,12 +152,42 @@ func deleteUserTelegramBindingTx(ctx context.Context, tx *sql.Tx, userID string)
 	if _, err := tx.ExecContext(ctx, `DELETE FROM telegram_notification_settings WHERE user_id=?`, userID); err != nil {
 		return err
 	}
-	_, err := tx.ExecContext(ctx, `DELETE FROM telegram_notification_outbox WHERE user_id=?`, userID)
-	return err
+	if _, err := tx.ExecContext(ctx, `DELETE FROM telegram_notification_outbox WHERE user_id=?`, userID); err != nil {
+		return err
+	}
+	var remaining bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM telegram_notification_settings WHERE user_id=?)
+		OR EXISTS(SELECT 1 FROM telegram_notification_outbox WHERE user_id=?)`, userID, userID).Scan(&remaining); err != nil {
+		return err
+	}
+	if remaining {
+		return errors.New("incomplete Telegram binding revocation")
+	}
+	return nil
 }
 
-// containUserAfterAdminResetTx ends every way the target user is currently
-// authenticated: sessions and API tokens.
+// Revoke OAuth bindings and pending link authorizations while holding the user
+// lock, which also guards binding and link completion.
+func deleteUserOAuthBindingsTx(ctx context.Context, tx *sql.Tx, userID string) error {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM oauth_identities WHERE user_id=?`, userID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM oauth_login_states WHERE user_id=?`, userID); err != nil {
+		return err
+	}
+	var remaining bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM oauth_identities WHERE user_id=?)
+		OR EXISTS(SELECT 1 FROM oauth_login_states WHERE user_id=?)`, userID, userID).Scan(&remaining); err != nil {
+		return err
+	}
+	if remaining {
+		return errors.New("incomplete OAuth binding revocation")
+	}
+	return nil
+}
+
+// containUserAfterAdminResetTx revokes the target's sessions, API tokens, and
+// third-party login bindings.
 //
 // An administrator-driven password reset is a containment action. Tokens authenticate
 // independently of sessions, so revoking only the sessions would leave an attacker with
@@ -160,14 +207,10 @@ func (a *App) containUserAfterAdminResetTx(ctx context.Context, tx *sql.Tx, user
 	}
 	// Linux.do 是独立于密码的第二条登录通道；不解除绑定，攻击者重置完密码
 	// 还能用绑定的第三方身份直接登回来，2FA 被清掉后也不需要验证码。
-	if _, err := tx.ExecContext(ctx, `DELETE FROM oauth_identities WHERE user_id=?`, userID); err != nil {
+	if err := deleteUserOAuthBindingsTx(ctx, tx, userID); err != nil {
 		return err
 	}
-	if err := deleteUserTelegramBindingTx(ctx, tx, userID); err != nil {
-		return err
-	}
-	_, err := tx.ExecContext(ctx, `DELETE FROM oauth_login_states WHERE user_id=?`, userID)
-	return err
+	return deleteUserTelegramBindingTx(ctx, tx, userID)
 }
 
 const (
@@ -222,6 +265,16 @@ func (a *App) sessionCleanupWorker(ctx context.Context) {
 	}
 }
 
+// These UTC columns use RFC3339Nano with optional fractions. Bound the
+// indexed scan by the whole second, then compare without the trailing Z so
+// .1 sorts before .11 and an exact boundary is retained. Only pass static SQL.
+func (a *App) pruneBeforeUTC(ctx context.Context, table, column string, cutoff time.Time) error {
+	cutoff = cutoff.UTC()
+	query := "DELETE FROM " + table + " WHERE " + column + "<=? AND REPLACE(" + column + ",'Z','')<?"
+	_, err := a.db.ExecContext(ctx, query, cutoff.Format(time.RFC3339), strings.TrimSuffix(cutoff.Format(time.RFC3339Nano), "Z"))
+	return err
+}
+
 func (a *App) cleanupExpiredRows(ctx context.Context) {
 	now := a.now().UTC()
 	sessionCutoff := messageTimestamp(now.Add(-sessionRetentionAfterExpiry))
@@ -231,8 +284,7 @@ func (a *App) cleanupExpiredRows(ctx context.Context) {
 	if _, err := a.db.ExecContext(ctx, `DELETE FROM login_challenges WHERE expires_at<?`, messageTimestamp(now)); err != nil {
 		a.log.Warn("failed to prune expired login challenges", "error", err)
 	}
-	eventCutoff := now.Add(-mailboxCreationEventRetention).Format(time.RFC3339Nano)
-	if _, err := a.db.ExecContext(ctx, `DELETE FROM mailbox_creation_events WHERE created_at<?`, eventCutoff); err != nil {
+	if err := a.pruneBeforeUTC(ctx, "mailbox_creation_events", "created_at", now.Add(-mailboxCreationEventRetention)); err != nil {
 		a.log.Warn("failed to prune mailbox creation events", "error", err)
 	}
 	// Only terminal rows: queued and sending items are still the worker's business.
@@ -242,16 +294,14 @@ func (a *App) cleanupExpiredRows(ctx context.Context) {
 	}
 	// 审计行含 recipients_json、mail_from 和错误文本；每封外发写 1–3 行，
 	// 与终态队列行同口径保留 30 天，否则收件人地址会永久留存且无界增长。
-	auditCutoff := now.Add(-sendAuditRetention).Format(time.RFC3339Nano)
-	if _, err := a.db.ExecContext(ctx, `DELETE FROM send_audit_events WHERE created_at<?`, auditCutoff); err != nil {
+	// Historical audit rows may omit trailing zeros even though new writes use queueTimestamp.
+	if err := a.pruneBeforeUTC(ctx, "send_audit_events", "created_at", now.Add(-sendAuditRetention)); err != nil {
 		a.log.Warn("failed to prune send audit events", "error", err)
 	}
-	runCutoff := now.Add(-externalIMAPSyncRunRetention).Format(time.RFC3339Nano)
-	if _, err := a.db.ExecContext(ctx, `DELETE FROM external_imap_sync_runs WHERE started_at<?`, runCutoff); err != nil {
+	if err := a.pruneBeforeUTC(ctx, "external_imap_sync_runs", "started_at", now.Add(-externalIMAPSyncRunRetention)); err != nil {
 		a.log.Warn("failed to prune external imap sync runs", "error", err)
 	}
-	pendingCutoff := now.Add(-externalIMAPPendingRetention).Format(time.RFC3339Nano)
-	if _, err := a.db.ExecContext(ctx, `DELETE FROM external_imap_pending_fetches WHERE updated_at<?`, pendingCutoff); err != nil {
+	if err := a.pruneBeforeUTC(ctx, "external_imap_pending_fetches", "updated_at", now.Add(-externalIMAPPendingRetention)); err != nil {
 		a.log.Warn("failed to prune external imap pending fetches", "error", err)
 	}
 	// 永久失败的行留着是为了「重试」，但整封 base64（含附件）没必要留 30 天：
@@ -345,11 +395,43 @@ type sessionSummary struct {
 	NextChallengeExpiresAt time.Time `json:"nextChallengeExpiresAt,omitzero"`
 }
 
+// Account inventory filters use [from, before) so adjacent ranges never
+// double count an instant. Unknown legacy dates cannot match a bounded range.
+type accountTimeRange struct{ from, before time.Time }
+
+func parseAccountTimeRange(q url.Values, fromKey, beforeKey string) (accountTimeRange, error) {
+	var bounds accountTimeRange
+	for _, field := range []struct {
+		key string
+		dst *time.Time
+	}{{fromKey, &bounds.from}, {beforeKey, &bounds.before}} {
+		if !q.Has(field.key) {
+			continue
+		}
+		stamp, err := time.Parse(time.RFC3339Nano, q.Get(field.key))
+		if err != nil || stamp.IsZero() || len(q[field.key]) != 1 {
+			return bounds, errors.New(field.key + " must be a single RFC3339 timestamp")
+		}
+		*field.dst = stamp
+	}
+	if !bounds.from.IsZero() && !bounds.before.IsZero() && !bounds.from.Before(bounds.before) {
+		return bounds, errors.New(fromKey + " must be earlier than " + beforeKey)
+	}
+	return bounds, nil
+}
+
+func (bounds accountTimeRange) contains(stamp time.Time) bool {
+	if stamp.IsZero() {
+		return bounds.from.IsZero() && bounds.before.IsZero()
+	}
+	return (bounds.from.IsZero() || !stamp.Before(bounds.from)) && (bounds.before.IsZero() || stamp.Before(bounds.before))
+}
+
 type sessionListFilter struct {
-	limit, offset                int
-	othersOnly, includeSummary   bool
-	createdBefore, expiresBefore time.Time
-	sortBy, sortOrder            string
+	limit, offset              int
+	othersOnly, includeSummary bool
+	created, expires           accountTimeRange
+	sortBy, sortOrder          string
 }
 
 func parseSessionListFilter(r *http.Request) (sessionListFilter, error) {
@@ -358,7 +440,7 @@ func parseSessionListFilter(r *http.Request) (sessionListFilter, error) {
 	if err != nil {
 		return f, errors.New("invalid session list query")
 	}
-	for _, name := range []string{"limit", "offset", "othersOnly", "includeSummary", "sortBy", "sortOrder", "createdBefore", "expiresBefore"} {
+	for _, name := range []string{"limit", "offset", "othersOnly", "includeSummary", "sortBy", "sortOrder"} {
 		if len(q[name]) > 1 {
 			return f, errors.New("invalid session list query")
 		}
@@ -371,18 +453,13 @@ func parseSessionListFilter(r *http.Request) (sessionListFilter, error) {
 	if f.sortOrder != "" && f.sortOrder != "asc" && f.sortOrder != "desc" {
 		return f, errors.New("sortOrder must be asc or desc")
 	}
-	for _, cutoff := range []struct {
-		name string
-		dst  *time.Time
-	}{{"createdBefore", &f.createdBefore}, {"expiresBefore", &f.expiresBefore}} {
-		if !q.Has(cutoff.name) {
-			continue
-		}
-		stamp, err := time.Parse(time.RFC3339Nano, q.Get(cutoff.name))
-		if err != nil || stamp.IsZero() {
-			return f, errors.New(cutoff.name + " must be an RFC3339 timestamp")
-		}
-		*cutoff.dst = stamp
+	f.created, err = parseAccountTimeRange(q, "createdFrom", "createdBefore")
+	if err != nil {
+		return f, err
+	}
+	f.expires, err = parseAccountTimeRange(q, "expiresFrom", "expiresBefore")
+	if err != nil {
+		return f, err
 	}
 	// Omitted limit preserves the full list. Explicit pages fit a single
 	// selected-session revocation request.
@@ -508,11 +585,11 @@ func (a *App) handleListSessions(w http.ResponseWriter, r *http.Request) {
 		} else {
 			summary.OtherSessions++
 		}
-		if !filter.expiresBefore.IsZero() && !expires.Before(filter.expiresBefore) {
+		if !filter.expires.contains(expires) {
 			continue
 		}
 		createdAt := parseTime(created)
-		if !filter.createdBefore.IsZero() && (createdAt.IsZero() || !createdAt.Before(filter.createdBefore)) {
+		if !filter.created.contains(createdAt) {
 			continue
 		}
 		total++
@@ -543,7 +620,7 @@ func (a *App) handleListSessions(w http.ResponseWriter, r *http.Request) {
 	if hasMore {
 		items = items[:filter.limit]
 	}
-	out := map[string]any{"items": items, "total": total, "hasMore": hasMore}
+	out := map[string]any{"items": items, "total": total, "hasMore": hasMore, "otherSessionCount": summary.OtherSessions}
 	if filter.includeSummary {
 		out["summary"] = summary
 	}

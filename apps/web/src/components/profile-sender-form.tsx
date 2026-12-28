@@ -5,7 +5,6 @@ import {
   planSenderRule,
   sameSenderRulePlan,
   type SenderRuleIndex,
-  type SenderRuleInput,
   type SenderRulePlan,
 } from "@/lib/sender-rule-change"
 import { ConfirmDialog } from "@/components/confirm-dialog"
@@ -34,7 +33,7 @@ export function SenderRuleForm({
   mailboxId: string
   scope: string
   onMailboxChange: (value: string) => void
-  onCreate: (input: SenderRuleInput) => Promise<unknown>
+  onCreate: (plan: SenderRulePlan) => Promise<boolean>
   busy: boolean
   checking: boolean
   uncertain: boolean
@@ -63,11 +62,9 @@ export function SenderRuleForm({
     if (disabled || saving.current || stale || (plan.needsConfirmation && !review)) return
     saving.current = true
     try {
-      await onCreate(plan.input)
+      if (!(await onCreate(plan))) return
       setEmail("")
       setReason("")
-    } catch {
-      // Mutation 层已提示失败，保留草稿供修改后重新核对。
     } finally {
       saving.current = false
       setReview(null)

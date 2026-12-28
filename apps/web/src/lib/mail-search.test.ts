@@ -1,6 +1,13 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { createMailSearch, senderSearchQuery } from "./mail-search"
+import {
+  createMailSearch,
+  mailBodyFindTerm,
+  mailBodyFindTerms,
+  mailListPatterns,
+  mailSearchPattern,
+  senderSearchQuery,
+} from "./mail-search"
 import { mailPageActionsReady, MAX_SEARCH_QUERY_LENGTH } from "./mail-pagination"
 
 test("sender search uses the full From mailbox as a literal keyword", () => {
@@ -145,4 +152,91 @@ test("list snapshots share server-trimmed queries without rewriting the editing 
   search.setInput("　 ", true)
   assert.equal(search.getListInput(), "")
   stop()
+})
+
+test("literal highlights preserve source offsets, whitespace semantics and punctuation", () => {
+  assert.equal(mailSearchPattern("　 \u0085"), undefined)
+  for (const query of [".*+?^$()|{}[]\\", "a+b@example.org", "项目  更新", "🔍", "\uFEFF"]) {
+    const pattern = mailSearchPattern("  " + query + "　")!
+    const text = "İ" + query.toUpperCase() + " " + query
+    assert.deepEqual(
+      [...text.matchAll(pattern)].map((hit) => hit.index),
+      [1, query.length + 2]
+    )
+  }
+})
+
+function highlights(text: string, pattern?: RegExp) {
+  return pattern ? (text.match(pattern) ?? []) : []
+}
+
+test("local highlights split unquoted words and keep phrases, punctuation and field scopes", () => {
+  const search = mailListPatterns(
+    'Plan　subject:"Plan A"\u0085participant:a+b BODY:".* test" Plan',
+    true
+  )
+  const text = "Plan A a+b .* test abc test plan"
+  assert.deepEqual(highlights(text, search.subject), ["Plan A", "plan"])
+  assert.deepEqual(highlights(text, search.sender), ["Plan", "a+b", "plan"])
+  assert.deepEqual(highlights(text, search.snippet), ["Plan", ".* test", "plan"])
+  const quoted = mailListPatterns('"from:Alice Smith" -42 -unknown:x subject: "two  words"', true)
+  assert.deepEqual(
+    highlights("from:alice smith -42 -unknown:x subject: two words two  words", quoted.subject),
+    ["from:alice smith", "-42", "-unknown:x", "subject:", "two  words"]
+  )
+})
+
+test("negative fields and metadata cannot expose an unrelated address or highlight a column", () => {
+  const search = mailListPatterns(
+    "-from:team -subject:budget -body:secret to:team has:attachment is:read label:budget filename:team",
+    true
+  )
+  assert.deepEqual(search, { sender: undefined, subject: undefined, snippet: undefined })
+  const remote = mailListPatterns('  from:team "a b"  ', false)
+  assert.deepEqual(highlights('team from:team "a b" a b', remote.sender), ['from:team "a b"'])
+})
+
+test("body find prefers explicit terms and ignores exclusions and header filters", () => {
+  const query = 'subject:Report team -body:private BODY:"Plan  A" body:other'
+  assert.equal(mailBodyFindTerm(query, true), "Plan  A")
+  assert.equal(mailBodyFindTerm(query, false), query)
+  assert.equal(mailBodyFindTerm('is:unread -body:private "Q1 report" 2026', true), "Q1 report")
+  assert.equal(mailBodyFindTerm("from:team subject:budget -body:secret label:reports", true), "")
+  assert.equal(mailBodyFindTerm('"body:literal"', true), "body:literal")
+})
+
+test("body find choices deduplicate phrases and never offer excluded terms or metadata", () => {
+  const q =
+    'alpha from:alice body:"Team  A" -body:hidden body:beta alpha beta filetype:pdf "Q4 budget"'
+  assert.deepEqual(mailBodyFindTerms(q, true), ["Team  A", "beta", "alpha", "Q4 budget"])
+  assert.deepEqual(mailBodyFindTerms(q, false), [q])
+  assert.deepEqual(mailBodyFindTerms("is:unread to:sales -subject:FYI", true), [])
+})
+
+test("malformed field values fall back to literal webmail hits in the list and reader", () => {
+  for (const [filter, literal] of [
+    ["is:unlabeled", "is:open"],
+    ['-HAS:"inline-image"', '-HAS:"inline"'],
+    ["has:eml", "has:images"],
+    ["on:yesterday", "on:monday"],
+    ["on:2026-02", "on:2026-13"],
+    ["after:2028-02-29", "after:2026-02-29"],
+    ["before:2026-01-01", "before:2026"],
+    ["older_than:1m", "older_than:0m"],
+    ['larger:"10 KB"', "larger:10TB"],
+    ["attachment-smaller:1G", "attachment-smaller:9223372036854775808"],
+    ["filetype:.tar.gz", "filetype:*.gz"],
+    ["mime:image/*", "mime:image"],
+    ["message-id:<x@example.org>", "message-id:123"],
+  ]) {
+    const query = filter + " " + literal
+    const expected = literal.replaceAll('"', "")
+    assert.equal(mailBodyFindTerm(query, true), expected, query)
+    for (const pattern of Object.values(mailListPatterns(query, true))) {
+      assert.deepEqual(highlights(expected, pattern), [expected], query)
+    }
+    assert.equal(mailBodyFindTerm(filter, true), "", filter)
+    assert.equal(mailListPatterns(filter, true).subject, undefined, filter)
+    assert.equal(mailBodyFindTerm(query, false), query)
+  }
 })

@@ -8,6 +8,7 @@ import {
   scanRecipientSegments,
   splitEmails,
   storedRecipientInput,
+  unsafeRecipientText,
   utf8ByteLength,
 } from "./compose-address"
 
@@ -53,14 +54,21 @@ export function recipientSelectionRange(fields: RecipientInputs, invalid: string
 }
 
 export function reviewRecipients(fields: RecipientInputs) {
-  const seen = new Set<string>()
+  // 在核对面板展开时按整组地址建索引。排序、筛选不会改变原始出现顺序和次数。
+  const groups = new Map<string, { count: number }>()
   const items = []
   for (const { address, range } of recipientRanges(fields)) {
     const valid = isPlausibleRecipient(address)
     const key = valid ? recipientKey(address) : ""
-    const duplicate = valid && seen.has(key)
-    if (valid) seen.add(key)
-    items.push({ address, range, valid, duplicate })
+    let group = groups.get(key)
+    const duplicate = !!group
+    if (group) group.count++
+    else if (valid) {
+      group = { count: 1 }
+      groups.set(key, group)
+    }
+    const searchText = valid && !address.includes("<") ? key : mailboxAddressKey(address)
+    items.push({ address, range, valid, duplicate, group, searchText })
   }
   return items
 }
@@ -74,17 +82,9 @@ export function filterReviewedRecipients(
 ) {
   const terms = mailboxAddressKey(query).split(/\s+/).filter(Boolean)
   if (!terms.length && !duplicatesOnly) return items
-  // 重复标记只在第二次及以后出现。按完整列表判定，首次出现的地址也要能核对。
-  const repeated = new Set<string>()
-  if (duplicatesOnly) {
-    for (const item of items) {
-      if (item.duplicate) repeated.add(recipientKey(item.address))
-    }
-  }
-  return items.filter(({ address, valid }) => {
-    if (duplicatesOnly && (!valid || !repeated.has(recipientKey(address)))) return false
-    const text = mailboxAddressKey(address)
-    return terms.every((term) => text.includes(term))
+  return items.filter(({ group, searchText }) => {
+    if (duplicatesOnly && (!group || group.count < 2)) return false
+    return terms.every((term) => searchText.includes(term))
   })
 }
 
@@ -157,17 +157,27 @@ export function normalizeRecipientPaste(text: string, before = "", after = ""): 
   if (!pasted.length) return multiline ? "" : text
   // setRangeText 只替换选区。不能把首尾的完整地址拼到选区外的邮箱上，
   // 也不能在补全 a@ 或 Alice <...> 时强行把半个地址拆开。
-  const left = currentRecipientSegment(before).text.trim()
-  const right = after.slice(0, scanRecipientSegments(after)[0].end).trim()
+  const leftSegment = currentRecipientSegment(before).text
+  const left = leftSegment.trim()
+  const rightSegment = after.slice(0, scanRecipientSegments(after)[0].end)
+  const right = rightSegment.trim()
   if (!multiline) {
-    // 光标可能在一个完整域名的中间（例如 example.co|m），不能只验证
-    // 一侧就插入逗号，让另一侧的残片拼到新地址上。
     if (
+      !pasted.every(isPlausibleRecipient) ||
       (left && !isPlausibleRecipient(left)) ||
-      (right && !isPlausibleRecipient(right)) ||
-      !pasted.every(isPlausibleRecipient)
-    )
-      return text
+      (right && !isPlausibleRecipient(right))
+    ) {
+      // 两端独立判断。一端补全半个地址时，另一端的完整地址仍可能与残片
+      // 拼成可投递的其他邮箱。只隔开会改投的那一端，保留原生补全。
+      const joined = splitEmails(leftSegment + text + rightSegment)
+      const redirects = (original: string, address: string) =>
+        isPlausibleRecipient(original) &&
+        isPlausibleRecipient(address) &&
+        recipientKey(address) !== recipientKey(original)
+      const prefix = left && redirects(pasted[0], joined[0])
+      const suffix = right && redirects(pasted[pasted.length - 1], joined[joined.length - 1])
+      return (prefix ? ", " : "") + text + (suffix ? ", " : "")
+    }
     const prefix = left && !/^\s/.test(text) && !recipientSeparators.has(text[0])
     const suffix =
       right &&
@@ -303,7 +313,7 @@ export function separateRecipientPayloads(
   payload: SendPayload,
   sendSeparately: boolean,
   clientToken: string,
-  alreadySent?: ReadonlySet<string>
+  alreadySent?: Pick<ReadonlySet<string>, "has">
 ): SendPayload[] {
   // 重试只跳过分别发送成功的地址，普通群发必须保留完整的 To/Cc/Bcc。
   if (!sendSeparately) return [payload]
@@ -341,20 +351,31 @@ export function scheduledRecipientPayloads(
   }))
 }
 
-// 正在输入的那一段收件人：从上一个顶层分隔符之后到行尾。联想必须只替换这一段
-// ——用整串替换会把已经填好的其他人一起吃掉。
-export function currentRecipientSegment(value: string): { start: number; text: string } {
+type RecipientSegment = { start: number; text: string }
+
+// 光标落在分隔符前时属于前一段。跨段选择不能只替换其中一个地址。
+export function selectedRecipientSegment(value: string, start: number, end = start) {
+  if (start < 0 || end < start || end > value.length) return
+  const segment = scanRecipientSegments(value).find((part) => part.end >= start)
+  if (!segment || end > segment.end) return
+  return { start: segment.start, text: value.slice(segment.start, segment.end) }
+}
+
+export function currentRecipientSegment(value: string): RecipientSegment {
   const segments = scanRecipientSegments(value)
   const { start } = segments[segments.length - 1]
   return { start, text: value.slice(start) }
 }
 
-// 已经填在框里的收件人（不含正在输入的这段）不该再出现在联想里。
-function completedRecipientKeys(value: string, before: number): Set<string> {
+// 编辑中间一项时，光标前后的已填地址都应排除。
+function completedRecipientKeys(value: string, segment: RecipientSegment): Set<string> {
   const keys = new Set<string>()
-  for (const part of splitEmails(value.slice(0, before))) {
-    const key = recipientKey(part)
-    if (key) keys.add(key)
+  const end = segment.start + segment.text.length
+  for (const part of [value.slice(0, segment.start), value.slice(end + 1)]) {
+    for (const address of splitEmails(part)) {
+      const key = recipientKey(address)
+      if (key) keys.add(key)
+    }
   }
   return keys
 }
@@ -368,9 +389,14 @@ type ContactEntry = {
 type ContactGroup = ContactEntry & { email: string; duplicates?: ContactEntry[] }
 
 // 通讯录由查询缓存按不可变数组提供。三个收件框共享同一份索引，换表后旧索引可回收。
+const suggestionLimit = 6
+const rankingLimit = 2 * suggestionLimit
+type RankedContact = { contact: Contact; email: string; score: number; position: number }
 type ContactIndex = {
   groups: ContactGroup[]
+  recent: Map<string, RankedContact[]>
   previous?: { query: string; matches: ContactGroup[] }
+  completed?: { prefix: string; suffix: string; keys: Set<string> }
 }
 const contactIndexes = new WeakMap<Contact[], ContactIndex>()
 
@@ -383,6 +409,7 @@ function contactIndex(contacts: Contact[]) {
     if (
       typeof contact?.email !== "string" ||
       (contact.name != null && typeof contact.name !== "string") ||
+      unsafeRecipientText((contact.name || "").replace(/[\r\n]/g, " ")) ||
       contact.email.includes("<") ||
       !isPlausibleRecipient(contact.email)
     )
@@ -393,7 +420,7 @@ function contactIndex(contacts: Contact[]) {
     if (!group) byEmail.set(email, { contact, name, position, email })
     else (group.duplicates ??= []).push({ contact, name, position })
   })
-  const index: ContactIndex = { groups: [...byEmail.values()] }
+  const index: ContactIndex = { groups: [...byEmail.values()], recent: new Map() }
   contactIndexes.set(contacts, index)
   return index
 }
@@ -411,18 +438,42 @@ function nameScore(name: string, query: string, emailScore: number) {
 export function contactSuggestions(
   contacts: Contact[],
   value: string,
-  limit = 6,
-  segment: { start: number; text: string } = currentRecipientSegment(value)
+  limit = suggestionLimit,
+  segment: RecipientSegment = currentRecipientSegment(value)
 ): Contact[] {
   const query = mailboxAddressKey(segment.text)
   if (!query || limit <= 0 || !Array.isArray(contacts)) return []
-  const present = completedRecipientKeys(value, segment.start)
-  const scored: { contact: Contact; score: number; position: number }[] = []
-  // 追加字符只会缩小子串匹配范围。保留上一轮的全部匹配组，包括被排除的
-  // 已填地址和未进入前六名的候选。切换收件框或变更别名时重新排分。
   const index = contactIndex(contacts)
   const previous = index.previous
-  const groups = previous && query.startsWith(previous.query) ? previous.matches : index.groups
+  // 已经没有匹配时，继续输入不可能重新命中。保留最短的未命中前缀，
+  // 退格和改写后缀也无需重扫通讯录或解析前面已填的地址。
+  const narrowed = previous && query.startsWith(previous.query) ? previous.matches : undefined
+  if (narrowed?.length === 0) return []
+  const prefix = value.slice(0, segment.start)
+  const suffix = value.slice(segment.start + segment.text.length)
+  // 只在当前段以外的地址都没变化时复用排除列表。
+  let completed = index.completed
+  if (completed?.prefix !== prefix || completed.suffix !== suffix) {
+    completed = { prefix, suffix, keys: completedRecipientKeys(value, segment) }
+    if (prefix.length + suffix.length <= 16_384) index.completed = completed
+  }
+  const present = completed.keys
+  // 退格、切换收件栏和继续添加联系人时，已选地址集合会变化。缓存排好序的
+  // 短名单，读取时再排除当前栏的地址；候选不足时仍从匹配组重新选取。
+  const cached = index.recent.get(query)
+  if (cached) {
+    const available = cached.filter((item) => !present.has(item.email))
+    // 未填满短名单时已经包含全部匹配，即使排除已选地址后不足一页也不用补查。
+    if (cached.length < rankingLimit || available.length >= limit)
+      return available.slice(0, limit).map((item) => item.contact)
+  }
+  const cacheable =
+    query.length <= 32 && limit <= suggestionLimit && present.size <= suggestionLimit
+  const capacity = cacheable ? rankingLimit : limit
+  const scored: RankedContact[] = []
+  // 追加字符只会缩小子串匹配范围。保留上一轮的全部匹配组，包括被排除的
+  // 已填地址和未进入前六名的候选。切换收件框或变更别名时重新排分。
+  const groups = narrowed ?? index.groups
   const matches: ContactGroup[] = []
   for (const group of groups) {
     const email = group.email
@@ -445,10 +496,10 @@ export function contactSuggestions(
     }
     if (score === Infinity) continue
     matches.push(group)
-    if (present.size && present.has(email)) continue
+    if (!cacheable && present.has(email)) continue
     const compare = (item: (typeof scored)[number]) =>
       score - item.score || compareContactNames(contact, item.contact) || position - item.position
-    if (scored.length === limit && compare(scored[limit - 1]) >= 0) continue
+    if (scored.length === capacity && compare(scored[capacity - 1]) >= 0) continue
     let low = 0
     let high = scored.length
     while (low < high) {
@@ -456,21 +507,39 @@ export function contactSuggestions(
       if (compare(scored[mid]) < 0) high = mid
       else low = mid + 1
     }
-    scored.splice(low, 0, { contact, score, position })
-    if (scored.length > limit) scored.pop()
+    scored.splice(low, 0, { contact, email, score, position })
+    if (scored.length > capacity) scored.pop()
   }
-  // 每本通讯录最多保留一组候选，不缓存无关输入或无筛选效果的全表副本。
+  // 只有上一轮查询保留完整匹配组，不保留无筛选效果的全表副本。
   index.previous =
-    matches.length && matches.length < index.groups.length ? { query, matches } : undefined
-  return scored.map((item) => item.contact)
+    matches.length < index.groups.length && query.length <= 320 ? { query, matches } : undefined
+  if (!cacheable) return scored.map((item) => item.contact)
+  if (scored.length) {
+    // 每个不可变通讯录快照最多保留 16 个命中词，每词至多 12 项。
+    if (index.recent.size >= 16 && !index.recent.has(query)) {
+      const oldest = index.recent.keys().next().value
+      if (oldest !== undefined) index.recent.delete(oldest)
+    }
+    index.recent.set(query, scored)
+  }
+  return scored
+    .filter((item) => !present.has(item.email))
+    .slice(0, limit)
+    .map((item) => item.contact)
 }
 
-// 选中联想项：把正在输入的那段换成「姓名 <地址>」，保留前面的收件人，末尾补
-// 分隔符以便继续输入。姓名里有分隔符/引号/尖括号时必须加引号，否则后端解析
-// 会把名字拆成两个人。
-export function replaceCurrentRecipient(value: string, contact: Contact): string {
-  const { start } = currentRecipientSegment(value)
-  const prefix = value.slice(0, start)
+// 只在末尾补分隔符，中间项保留原来的分隔符、空白及后续收件人。
+export function insertSuggestedRecipient(
+  value: string,
+  contact: Contact,
+  segment: RecipientSegment
+) {
+  const prefix =
+    value.slice(0, segment.start) +
+    segment.text.slice(0, segment.text.length - segment.text.trimStart().length)
+  const end = segment.start + segment.text.length
+  const suffix =
+    end === value.length ? "" : value.slice(segment.start + segment.text.trimEnd().length)
   const email = (contact.email || "").trim()
   // 单行输入框会去掉姓名中的换行，但 React 状态仍会保留并导致发送失败。
   const name = (contact.name || "").replace(/\p{Cc}+/gu, " ").trim()
@@ -482,5 +551,10 @@ export function replaceCurrentRecipient(value: string, contact: Contact): string
         : name
     address = `${quoted} <${email}>`
   }
-  return `${prefix}${address}, `
+  const inserted = prefix + address + (suffix ? "" : ", ")
+  return { value: inserted + suffix, caret: inserted.length }
+}
+
+export function replaceCurrentRecipient(value: string, contact: Contact): string {
+  return insertSuggestedRecipient(value, contact, currentRecipientSegment(value)).value
 }

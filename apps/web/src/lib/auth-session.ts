@@ -1,4 +1,4 @@
-import { useSyncExternalStore } from "react"
+import { useLayoutEffect, useState, useSyncExternalStore } from "react"
 import type { QueryClient } from "@tanstack/react-query"
 import { clearQueryCacheSnapshot, PENDING_REGISTRATION_KEY } from "./query-cache"
 
@@ -9,6 +9,45 @@ export const credentialMutationOptions = {
   retry: false,
   gcTime: 0,
 } as const
+
+// 登录和注册都会设置同一个会话 Cookie。匿名 /me 的 401 会清空 mutation 缓存，
+// 因此单独跟踪提交状态，直到原请求结束。这里不持有表单或凭据。
+let submitting = false
+const submissionListeners = new Set<() => void>()
+function subscribeSubmission(listener: () => void) {
+  submissionListeners.add(listener)
+  return () => {
+    submissionListeners.delete(listener)
+  }
+}
+const submissionSnapshot = () => submitting
+function beginSubmission() {
+  if (submitting) return false
+  submitting = true
+  submissionListeners.forEach((listener) => listener())
+  return true
+}
+function finishSubmission() {
+  submitting = false
+  submissionListeners.forEach((listener) => listener())
+}
+// 请求结束时原表单可能已经卸载。只通知当前的认证页，不向之后打开的页面重放跳转。
+const completionListeners = new Set<(path: string) => void>()
+function completeSubmission(client: QueryClient, path: string) {
+  startAuthSession(client)
+  completionListeners.forEach((listener) => listener(path))
+}
+export function useAuthSubmission() {
+  const [destination, setDestination] = useState("")
+  useLayoutEffect(() => {
+    completionListeners.add(setDestination)
+    return () => {
+      completionListeners.delete(setDestination)
+    }
+  }, [])
+  const pending = useSyncExternalStore(subscribeSubmission, submissionSnapshot, submissionSnapshot)
+  return { pending, beginSubmission, finishSubmission, completeSubmission, destination }
+}
 
 // Authentication must survive removal of the query that discovered the 401.
 let session = { generation: 0, expired: false }
@@ -43,6 +82,11 @@ export function useAuthSession() {
 
 export function authSessionGeneration() {
   return session.generation
+}
+
+// 只识别这一次会话的失效；重新登录同样递增 generation，不能向新账号发旧通知。
+export function didAuthSessionExpire(generation: number) {
+  return session.expired && session.generation === generation + 1
 }
 
 export function expireAuthSession(generation: number, clearInMemoryCache: () => void) {

@@ -1,8 +1,10 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -334,9 +336,42 @@ type localDeliveryJob struct {
 // 写入时由 JSON 编码器直接将字节编码为 base64，避免再分配整份附件字符串。
 // 字段顺序和标签与 AttachmentInput 保持一致，重投时会按载荷字节比较。
 type localSnapshotAttachment struct {
-	Filename    string `json:"filename"`
-	ContentType string `json:"contentType"`
-	Content     []byte `json:"contentBase64"`
+	Filename    string               `json:"filename"`
+	ContentType string               `json:"contentType"`
+	Content     localAttachmentBytes `json:"contentBase64"`
+}
+
+// 写入仍按 []byte 编码。读取时直接解码 JSON 已解转义的文本，避免先复制
+// 一整份 base64 字符串。TextUnmarshaler 与旧字符串字段一样拒绝数字数组。
+type localAttachmentBytes []byte
+
+func (data *localAttachmentBytes) UnmarshalText(text []byte) error {
+	text = bytes.TrimSpace(text)
+	decoded := make([]byte, base64.StdEncoding.DecodedLen(len(text)))
+	n, err := base64.StdEncoding.Decode(decoded, text)
+	if err != nil {
+		return err
+	}
+	*data = decoded[:n]
+	return nil
+}
+
+func decodeLocalSnapshot(raw []byte) (localDeliveryPayload, error) {
+	var snapshot localDeliveryEnvelope[localSnapshotAttachment]
+	if err := json.Unmarshal(raw, &snapshot); err != nil {
+		return localDeliveryPayload{}, err
+	}
+	if len(snapshot.ContentIDs) > 0 && len(snapshot.ContentIDs) != len(snapshot.Attachments) {
+		return localDeliveryPayload{}, errors.New("inconsistent local attachment metadata")
+	}
+	payload := localDeliveryPayload{Message: snapshot.Message, CatchAll: snapshot.CatchAll, Attachments: make([]AttachmentInput, len(snapshot.Attachments))}
+	for i, att := range snapshot.Attachments {
+		payload.Attachments[i] = AttachmentInput{Filename: att.Filename, ContentType: att.ContentType, decodedContent: att.Content, contentDecoded: true}
+		if len(snapshot.ContentIDs) > 0 {
+			payload.Attachments[i].ContentID = snapshot.ContentIDs[i]
+		}
+	}
+	return payload, nil
 }
 
 func encodeLocalSnapshot(payload localDeliveryEnvelope[localSnapshotAttachment]) (string, error) {
@@ -727,27 +762,18 @@ func (a *App) completeLocalDelivery(ctx context.Context, id, token string, attem
 	}
 	attempt.loaded = true
 	target, sourceID := attempt.target, attempt.sourceID
-	var payload localDeliveryPayload
-	decodeErr := json.Unmarshal(raw, &payload)
+	payload, err := decodeLocalSnapshot(raw)
+	if err != nil {
+		attempt.readReceiptFields(raw)
+		return err
+	}
 	attempt.rfcMessageID, attempt.catchAll = payload.Message.MessageID, payload.CatchAll
-	if decodeErr != nil {
-		return decodeErr
-	}
-	if len(payload.ContentIDs) > 0 {
-		if len(payload.ContentIDs) != len(payload.Attachments) {
-			return errors.New("inconsistent local attachment metadata")
-		}
-		for i, cid := range payload.ContentIDs {
-			payload.Attachments[i].ContentID = cid
-		}
-	}
 	if len(payload.CatchAll) > 0 {
 		return a.completeCatchAllDelivery(ctx, id, token, sourceID, payload)
 	}
 	if address == "" || owner == "" {
 		return sql.ErrNoRows
 	}
-	var err error
 	if inbox == "" {
 		inbox, err = a.ensureFolder(ctx, target, "Inbox")
 		if err != nil {
@@ -762,15 +788,6 @@ func (a *App) completeLocalDelivery(ctx context.Context, id, token string, attem
 	msg.ThreadID, err = a.resolveThreadID(ctx, target, msg.MessageID, msg.InReplyTo, msg.References)
 	if err != nil {
 		return err
-	}
-	// 在获取写锁前解码，释放已处理的 base64。入库、配额计算和 Maildir
-	// 生成都通过 contentBytes 复用同一份字节，避免持锁解码或二次解码。
-	for i := range payload.Attachments {
-		att := &payload.Attachments[i]
-		if _, err := att.contentBytes(); err != nil {
-			return err
-		}
-		att.ContentBase64 = ""
 	}
 	tx, err := a.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -857,6 +874,7 @@ func (a *App) completeLocalDelivery(ctx context.Context, id, token string, attem
 		a.recordLocalDeliveryEvent(ctx, id, sourceID, msg.MessageID, recipients, "delivered", "")
 	}
 	a.applyInboundControls(ctx, messageID, target, msg.From, msg.Subject)
+	a.maybeReplyVacation(ctx, messageID, msg, address, owner)
 	return nil
 }
 

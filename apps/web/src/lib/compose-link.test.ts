@@ -51,3 +51,20 @@ test("a rejected URL leaves the selection intact, and an empty label inserts the
   assert.equal(editor.state.doc.textContent, "a " + url + "label z")
   assert.equal(editor.state.doc.firstChild!.child(1).marks[0].attrs.href, url)
 })
+
+test("a failed replacement across a code block and a paragraph leaves the document and selection intact", (t) => {
+  const editor = createEditor()
+  t.after(() => editor.destroy())
+  editor.commands.setContent({
+    type: "doc",
+    content: ["codeBlock", "paragraph"].map((type) => ({
+      type,
+      content: [{ type: "text", text: "first text" }],
+    })),
+  })
+  editor.commands.setTextSelection({ from: 1, to: 14 })
+  const { doc, selection } = editor.state
+  assert.equal(applyComposeLink(editor, url, "click here", "first text f", false), false)
+  assert.ok(editor.state.doc.eq(doc))
+  assert.ok(editor.state.selection.eq(selection))
+})

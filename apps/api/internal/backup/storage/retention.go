@@ -95,10 +95,7 @@ func retainRemote(ctx context.Context, d Destination, object, expected string, s
 	// receipt retryable until the paired discovery index is gone too.
 	missing := func() error {
 		if remove {
-			if err := checkDelete(); err != nil {
-				return err
-			}
-			if err := deleteRecoveryIndexSidecar(ctx, d, object, c, client); err != nil {
+			if err := deleteRecoveryIndexSidecar(ctx, d, object, c, client, checkDelete); err != nil {
 				return err
 			}
 		}
@@ -155,7 +152,7 @@ func retainRemote(ctx context.Context, d Destination, object, expected string, s
 		_, err := api.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: aws.String(d.S3.Bucket), Key: aws.String(object), IfMatch: aws.String(tag)})
 		// #55：删除已成功就是成功，ctx 恰好到期不应改判失败。
 		if err == nil {
-			if sidecarErr := deleteRecoveryIndexSidecar(ctx, d, object, c, client); sidecarErr != nil {
+			if sidecarErr := deleteRecoveryIndexSidecar(ctx, d, object, c, client, checkDelete); sidecarErr != nil {
 				return sidecarErr
 			}
 			return nil
@@ -195,17 +192,29 @@ func retainRemote(ctx context.Context, d Destination, object, expected string, s
 		}
 		return classify(err)
 	}
-	r.Body.Close()
-	// Delivery is confirmed by 204 everywhere, and by an empty 200 for WebDAV
-	// and Drive (Drive documents files.delete as returning an empty body).
-	confirmed := r.StatusCode == http.StatusNoContent || ((d.Type == "webdav" || d.Type == "drive") && r.StatusCode == http.StatusOK)
-	if !confirmed {
+	if !confirmedDeleteResponse(r) {
 		if r.StatusCode == http.StatusNotFound {
 			return missing()
 		}
 		return classifyRetentionDelete(statusError(r.StatusCode))
 	}
-	return deleteRecoveryIndexSidecar(ctx, d, object, c, client)
+	return deleteRecoveryIndexSidecar(ctx, d, object, c, client, checkDelete)
+}
+
+// Drive and WebDAV can confirm a delete with 204 or an empty 200. A
+// provider error page or a truncated response must leave the receipt retryable.
+func confirmedDeleteResponse(r *http.Response) bool {
+	defer r.Body.Close()
+	switch r.StatusCode {
+	case http.StatusNoContent:
+		return true
+	case http.StatusOK:
+		var first [1]byte
+		_, err := io.ReadFull(r.Body, first[:])
+		return err == io.EOF
+	default:
+		return false
+	}
 }
 
 // classifyRetentionDelete keeps the public missing-object sentinel for a

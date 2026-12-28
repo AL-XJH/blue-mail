@@ -5,6 +5,7 @@ import {
   Archive,
   ArchiveRestore,
   ChevronDown,
+  ChevronUp,
   Copy,
   Ellipsis,
   FolderInput,
@@ -27,7 +28,13 @@ import {
 
 import { useMutation, useQuery } from "@tanstack/react-query"
 
+import { searchableMailHtml } from "@/components/mail-content"
+import { Dialog, DialogContent, DialogTitle, DialogTrigger } from "@/components/ui/dialog"
+import { Input } from "@/components/ui/input"
+import { MAX_SEARCH_QUERY_LENGTH } from "@/lib/mail-pagination"
+import { textPreviewMatches } from "@/lib/mail-text-preview"
 import { MailHtmlFrame } from "@/components/mail-html-frame"
+import { DetailSkeleton, MailEmptyState } from "@/components/mail-list-parts"
 import { SenderAvatar } from "@/components/sender-avatar"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -73,7 +80,8 @@ import {
 import { mailMessageKey } from "@/lib/mail-message-cache"
 import type { ComposeToAddress } from "@/lib/mail-mailto"
 import { readerThreadWindow, threadUnread } from "@/lib/mail-selection"
-import { senderSearchQuery } from "@/lib/mail-search"
+import { mailBodyFindTerms, senderSearchQuery } from "@/lib/mail-search"
+
 import { stripHtml } from "@/lib/mail-html-text"
 import { requireMailTranslation, translationSnapshot } from "@/lib/mail-translation"
 import { shouldOfferTranslation } from "@/lib/translation-offer"
@@ -156,21 +164,27 @@ export function MessageDetailError({
   onRetry: () => void
 }) {
   return (
-    <div role="alert" className="flex h-full min-h-0 flex-1 items-center justify-center p-6">
-      <div className="mail-empty max-w-md text-center">
-        <div className="mx-auto mb-4 flex size-14 items-center justify-center rounded-xl border border-border/70 bg-muted/80 text-destructive/80">
-          <TriangleAlert className="h-6 w-6" />
-        </div>
-        <p className="text-sm font-medium text-muted-foreground">{errorMessage(error)}</p>
-        <Button className="mt-4" variant="outline" size="sm" disabled={retrying} onClick={onRetry}>
-          {uiText(retrying ? "正在重试…" : "重试")}
-        </Button>
+    <div role="alert" className="flex h-full min-h-0 flex-1 overflow-y-auto">
+      <div className="m-auto min-w-0">
+        <MailEmptyState
+          text={errorMessage(error)}
+          tone="danger"
+          icon={<TriangleAlert className="size-6" />}
+          action={
+            <Button variant="outline" size="sm" disabled={retrying} onClick={onRetry}>
+              {uiText(retrying ? "正在重试…" : "重试")}
+            </Button>
+          }
+        />
       </div>
     </div>
   )
 }
 
 export function CompactMessageDetail({
+  searchTerm,
+  searchQuery = "",
+
   selected,
   threadMessages,
   loading,
@@ -200,6 +214,7 @@ export function CompactMessageDetail({
   externalRoles,
   folderLabel,
   canSend,
+  canEditDrafts,
   canOrganize,
   canManageLabels,
   canManageBlocked,
@@ -208,6 +223,9 @@ export function CompactMessageDetail({
   language,
 }: {
   selected?: MailMessage
+  searchTerm?: string
+  searchQuery?: string
+
   threadMessages: MailMessage[]
   loading: boolean
   failure?: React.ReactNode
@@ -218,7 +236,7 @@ export function CompactMessageDetail({
   nextUnreadButton?: React.ReactNode
   onBack: () => void
   onSelect: (id: string | null, message?: MailMessage) => void
-  onStar: (message: MailMessage) => void
+  onStar?: (message: MailMessage) => void
   onReply: (message: MailMessage) => void
   onReplyAll: (message: MailMessage) => void
   onComposeTo?: ComposeToAddress
@@ -236,6 +254,7 @@ export function CompactMessageDetail({
   externalRoles: ReadonlySet<string>
   folderLabel: (folder: MailFolder) => string
   canSend: boolean
+  canEditDrafts: boolean
   canOrganize: boolean
   canManageLabels: boolean
   canManageBlocked: boolean
@@ -261,16 +280,19 @@ export function CompactMessageDetail({
     !selected?.externalAccountId || externalActionAllowed("archive", selected.folder, externalRoles)
   const hasHeaderActions = Boolean(
     selected &&
-    (selected.folder === "Drafts" ||
-      canSend ||
-      Boolean(onSendTimeline && selected.sendQueueId) ||
-      canOrganize)
+    (canOrganize ||
+      (selected.folder === "Drafts"
+        ? canEditDrafts
+        : canSend || Boolean(onSendTimeline && selected.sendQueueId)))
   )
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col bg-background">
-      <div ref={toolbar} className="shrink-0 border-b border-border/70 px-4 py-2 sm:px-8">
-        <div className="flex min-h-10 items-center gap-2 sm:hidden">
+    <div className="@container/reader flex min-h-0 flex-1 flex-col bg-background">
+      <div
+        ref={toolbar}
+        className="shrink-0 border-b border-border/80 bg-card px-2 py-2 @lg/reader:px-4 @3xl/reader:px-6"
+      >
+        <div className="flex min-h-10 items-center gap-1 @xs/reader:gap-2 sm:hidden">
           <Button
             data-reader-back
             variant="ghost"
@@ -302,7 +324,7 @@ export function CompactMessageDetail({
             <ArrowLeft className="h-4 w-4 rotate-180" />
           </Button>
           {nextUnreadButton}
-          {selected && (
+          {selected && (hasHeaderActions || (selected.folder !== "Drafts" && onStar)) && (
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
                 <Button variant="ghost" size="icon" aria-label={uiText("更多操作")}>
@@ -311,10 +333,12 @@ export function CompactMessageDetail({
               </DropdownMenuTrigger>
               <DropdownMenuContent align="end">
                 {selected.folder === "Drafts" ? (
-                  <DropdownMenuItem onSelect={() => onSelect(selected.id, selected)}>
-                    <PencilLine className="h-4 w-4" />
-                    {uiText("编辑草稿")}
-                  </DropdownMenuItem>
+                  canEditDrafts && (
+                    <DropdownMenuItem onSelect={() => onSelect(selected.id, selected)}>
+                      <PencilLine className="h-4 w-4" />
+                      {uiText("编辑草稿")}
+                    </DropdownMenuItem>
+                  )
                 ) : (
                   <>
                     {canSend && (
@@ -365,9 +389,15 @@ export function CompactMessageDetail({
                         {selected.isRead ? uiText("标为未读") : uiText("标为已读")}
                       </DropdownMenuItem>
                     )}
-                    {canOrganize && (
+                    {onStar && (
                       <DropdownMenuItem onSelect={() => onStar(selected)}>
-                        <Star className={cn("h-4 w-4", selected.isStarred && "mail-star-active")} />
+                        <Star
+                          className={cn(
+                            "h-4 w-4",
+                            selected.isStarred &&
+                              "mail-star-active stroke-warning-strong dark:stroke-current"
+                          )}
+                        />
                         {selected.isStarred ? uiText("取消星标") : uiText("添加星标")}
                       </DropdownMenuItem>
                     )}
@@ -376,7 +406,7 @@ export function CompactMessageDetail({
                 {canOrganize && (
                   <DropdownMenuItem
                     onSelect={() => onDelete(selected)}
-                    className="text-destructive"
+                    className="text-destructive dark:[--destructive:346_78%_76%]"
                   >
                     <Trash2 className="h-4 w-4" />
                     {uiText("删除")}
@@ -386,20 +416,25 @@ export function CompactMessageDetail({
             </DropdownMenu>
           )}
         </div>
-        <div className="hidden min-h-10 items-center justify-between gap-3 sm:flex">
-          <div className="flex flex-wrap items-center gap-2">
+        <div className="hidden min-h-10 flex-wrap items-center gap-1.5 sm:flex @4xl/reader:gap-2">
+          <div className="contents @max-4xl/reader:[&>button]:px-2 @max-xl/reader:[&>button]:gap-1 @max-xl/reader:[&>button]:px-1.5">
             <Button data-reader-back variant="outline" size="sm" onClick={onBack}>
               <ArrowLeft className="h-4 w-4" />
               {uiText("返回")}
             </Button>
             {hasHeaderActions && (
-              <span aria-hidden="true" className="mx-0.5 h-5 w-px shrink-0 bg-border/70" />
+              <span
+                aria-hidden="true"
+                className="mx-0.5 hidden h-5 w-px shrink-0 bg-border @5xl/reader:inline"
+              />
             )}
             {selected?.folder === "Drafts" ? (
-              <Button variant="outline" size="sm" onClick={() => onSelect(selected.id, selected)}>
-                <PencilLine className="h-4 w-4" />
-                {uiText("编辑草稿")}
-              </Button>
+              canEditDrafts && (
+                <Button variant="outline" size="sm" onClick={() => onSelect(selected.id, selected)}>
+                  <PencilLine className="h-4 w-4" />
+                  {uiText("编辑草稿")}
+                </Button>
+              )
             ) : (
               <>
                 {selected && canSend && (
@@ -432,7 +467,10 @@ export function CompactMessageDetail({
               selected.folder !== "Drafts" &&
               canOrganize &&
               (canSend || Boolean(onSendTimeline && selected.sendQueueId)) && (
-                <span aria-hidden="true" className="mx-0.5 h-5 w-px shrink-0 bg-border/70" />
+                <span
+                  aria-hidden="true"
+                  className="mx-0.5 hidden h-5 w-px shrink-0 bg-border @5xl/reader:inline"
+                />
               )}
             {selected?.folder !== "Drafts" && (
               <>
@@ -480,21 +518,24 @@ export function CompactMessageDetail({
               </>
             )}
             {selected && canOrganize && (
-              <span aria-hidden="true" className="mx-0.5 h-5 w-px shrink-0 bg-border/70" />
+              <span
+                aria-hidden="true"
+                className="mx-0.5 hidden h-5 w-px shrink-0 bg-border @5xl/reader:inline"
+              />
             )}
             {selected && canOrganize && (
               <Button
                 variant="outline"
                 size="sm"
                 onClick={() => onDelete(selected)}
-                className="border-destructive/30 text-destructive hover:bg-destructive/10 hover:text-destructive"
+                className="border-destructive/30 text-destructive dark:[--destructive:346_78%_76%] hover:bg-destructive/10 hover:text-destructive"
               >
                 <Trash2 className="h-4 w-4" />
                 {uiText("删除")}
               </Button>
             )}
           </div>
-          <div className="flex items-center gap-2">
+          <div className="ml-auto flex items-center gap-1 rounded-lg bg-muted/60 text-muted-foreground">
             <Button
               variant="ghost"
               size="sm"
@@ -515,36 +556,11 @@ export function CompactMessageDetail({
           </div>
         </div>
       </div>
-      {loading && (
-        <div aria-hidden="true" className="space-y-5 p-4 sm:p-8">
-          <div className="flex items-start justify-between gap-4">
-            <Skeleton className="h-6 w-2/3" />
-            <Skeleton className="h-8 w-8 shrink-0" />
-          </div>
-          <div className="flex items-center gap-3 rounded-lg bg-muted/40 p-3">
-            <Skeleton className="size-9 shrink-0 rounded-full" />
-            <div className="min-w-0 flex-1 space-y-2">
-              <Skeleton className="h-3.5 w-1/3" />
-              <Skeleton className="h-3 w-2/5" />
-            </div>
-          </div>
-          <div className="space-y-2.5 pt-2">
-            <Skeleton className="h-4 w-full" />
-            <Skeleton className="h-4 w-[92%]" />
-            <Skeleton className="h-4 w-[87%]" />
-            <Skeleton className="h-4 w-[64%]" />
-          </div>
-        </div>
-      )}
+      {loading && <DetailSkeleton compact />}
       {failure}
       {!loading && !selected && !failure && (
-        <div className="mail-empty grid flex-1 place-items-center p-6">
-          <div className="text-center">
-            <div className="mx-auto mb-3 flex size-14 items-center justify-center rounded-xl border border-border/70 bg-muted/80 text-muted-foreground">
-              <MailX className="h-6 w-6" />
-            </div>
-            <p className="text-sm text-muted-foreground">{uiText("邮件不存在")}</p>
-          </div>
+        <div className="grid flex-1 place-items-center">
+          <MailEmptyState text={uiText("邮件不存在")} icon={<MailX className="size-6" />} />
         </div>
       )}
       {selected && (
@@ -552,26 +568,35 @@ export function CompactMessageDetail({
           key={mailMessageKey(selected.id, selected.externalAccountId)}
           className="min-h-0 flex-1"
         >
-          <div className="w-full px-4 py-4 sm:px-8 sm:py-6">
-            <div className="space-y-5 border-b border-border/60 pb-5">
+          <div className="w-full">
+            <div className="space-y-4 border-b border-border/80 bg-card p-4 @lg/reader:p-6">
               <div className="flex items-start gap-3">
-                <h1 className="min-w-0 flex-1 break-words text-xl font-semibold tracking-tight sm:text-2xl">
+                <h1 className="min-w-0 flex-1 text-xl leading-snug font-semibold tracking-tight [overflow-wrap:anywhere] @xl/reader:text-2xl">
                   {selected.subject || uiText("(无主题)")}
                 </h1>
-                {canOrganize && (
+                {onStar && (
                   <Button
                     type="button"
                     variant="ghost"
                     size="icon"
                     aria-label={selected.isStarred ? uiText("取消星标") : uiText("添加星标")}
-                    className="text-muted-foreground mail-star-hover"
+                    className="shrink-0 text-muted-foreground mail-star-hover [&_svg]:size-5"
                     onClick={() => onStar(selected)}
                   >
-                    <Star className={cn("h-5 w-5", selected.isStarred && "mail-star-active")} />
+                    <Star
+                      className={cn(
+                        "h-5 w-5",
+                        selected.isStarred &&
+                          "mail-star-active stroke-warning-strong dark:stroke-current"
+                      )}
+                    />
                   </Button>
                 )}
               </div>
               <MessageMetaPanel
+                searchTerm={
+                  searchTerm ?? mailBodyFindTerms(searchQuery, attachmentsStoredLocally)[0]
+                }
                 message={selected}
                 onSearchSender={onSearchSender}
                 onComposeTo={onComposeTo}
@@ -586,7 +611,7 @@ export function CompactMessageDetail({
                   : {})}
               />
             </div>
-            <div className="py-6 sm:py-8">
+            <div className="p-4 @lg/reader:px-6">
               {threadMessages.length > 1 && (
                 <ThreadMessages
                   selectedId={selected.id}
@@ -597,6 +622,8 @@ export function CompactMessageDetail({
               )}
               <MessageContent
                 onComposeTo={onComposeTo}
+                searchQuery={searchQuery}
+
                 selected={selected}
                 attachmentTarget={attachmentTarget}
                 language={language}
@@ -628,7 +655,7 @@ function ThreadMessages({
   React.useLayoutEffect(() => {
     select.current = onSelect
   }, [onSelect])
-  const [expanded, setExpanded] = React.useState(true)
+  const [expanded, setExpanded] = React.useState(threadMessages.length <= 4)
   const [limit, setLimit] = React.useState(4)
   const listId = React.useId()
   return React.useMemo(() => {
@@ -710,6 +737,7 @@ function ThreadMessages({
 }
 
 export function DetailedMessageContent({
+  searchQuery = "",
   message,
   threadMessages,
   onSelect,
@@ -721,8 +749,10 @@ export function DetailedMessageContent({
   ...labels
 }: Omit<React.ComponentProps<typeof MessageMetaPanel>, "message" | "attachmentTarget"> & {
   message?: MailMessage
-  threadMessages?: MailMessage[]
-  onSelect?: React.ComponentProps<typeof ThreadMessages>["onSelect"]
+  searchQuery?: string
+  threadMessages: MailMessage[]
+  onSelect: (id: string | null, message?: MailMessage) => void
+
   language: Language
   canDownloadAttachments: boolean
   attachmentsStoredLocally: boolean
@@ -734,19 +764,20 @@ export function DetailedMessageContent({
   return (
     <div
       key={mailMessageKey(message.id, message.externalAccountId)}
-      className="flex h-full min-h-0 flex-col"
+      className="@container/reader flex h-full min-h-0 flex-col bg-background"
     >
-      <div className="max-h-[50%] shrink-0 overflow-y-auto border-b border-border/70 p-5 sm:p-6">
+      <div className="max-h-[50%] shrink-0 overflow-y-auto border-b border-border/80 bg-card p-4 @lg/reader:px-6 @lg/reader:py-5">
         {children}
         <MessageMetaPanel
           message={message}
           attachmentTarget={canDownloadAttachments ? attachmentTarget : undefined}
+          searchTerm={mailBodyFindTerms(searchQuery, attachmentsStoredLocally)[0]}
           {...labels}
         />
       </div>
       <ScrollArea className="min-h-0 flex-1">
-        <div className="p-6">
-          {threadMessages && threadMessages.length > 1 && onSelect && (
+        <div className="p-4 @lg/reader:px-6">
+          {threadMessages.length > 1 && (
             <ThreadMessages
               selectedId={message.id}
               threadMessages={threadMessages}
@@ -756,6 +787,8 @@ export function DetailedMessageContent({
           )}
           <MessageContent
             onComposeTo={labels.onComposeTo}
+            searchQuery={searchQuery}
+
             selected={message}
             attachmentTarget={attachmentTarget}
             language={language}
@@ -780,6 +813,7 @@ function focusReaderSection(target: HTMLElement | null) {
 }
 
 const MessageContent = React.memo(function MessageContent({
+  searchQuery,
   selected,
   onComposeTo,
   attachmentTarget,
@@ -788,17 +822,24 @@ const MessageContent = React.memo(function MessageContent({
   attachmentsStoredLocally,
 }: AddressActions & {
   selected: MailMessage
+  searchQuery: string
   attachmentTarget: React.RefObject<HTMLDivElement | null>
   language: Language
   canDownloadAttachments: boolean
   attachmentsStoredLocally: boolean
 }) {
   const bodyTarget = React.useRef<HTMLDivElement>(null)
+  const findTerms = React.useMemo(
+    () => mailBodyFindTerms(searchQuery, attachmentsStoredLocally),
+    [searchQuery, attachmentsStoredLocally]
+  )
   return (
     <>
       <div ref={bodyTarget} tabIndex={-1} className="scroll-mt-4">
         <TranslatableMailBody
           onComposeTo={onComposeTo}
+          findTerms={findTerms}
+
           key={selected.id}
           message={selected}
           language={language}
@@ -812,9 +853,9 @@ const MessageContent = React.memo(function MessageContent({
             tabIndex={-1}
             role="region"
             aria-label={uiText("邮件附件")}
-            className="mt-8 scroll-mt-4 rounded-xl border border-border/70 p-4"
+            className="mt-5 scroll-mt-4 rounded-lg border border-border/80 bg-card p-3 shadow-[var(--control-shadow)] focus-visible:outline-brand @lg/reader:p-4"
           >
-            <div className="mb-3 flex items-center justify-between gap-2 font-medium">
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2 text-sm font-semibold">
               {uiText("附件")}
               <Button
                 type="button"
@@ -842,6 +883,8 @@ const MessageContent = React.memo(function MessageContent({
 })
 
 type MailBodyProps = AddressActions & {
+  findTerms: readonly string[]
+
   message: MailMessage
   language: Language
   canDownloadAttachments: boolean
@@ -858,6 +901,8 @@ function TranslatableMailBody(props: MailBodyProps) {
   return (
     <MailTranslationView
       onComposeTo={props.onComposeTo}
+      findTerms={props.findTerms}
+
       key={key}
       language={language}
       id={message.id}
@@ -873,6 +918,8 @@ function TranslatableMailBody(props: MailBodyProps) {
 // 已读、星标和标签更新无需重新解析正文或重建 iframe 文档。
 const MailTranslationView = React.memo(function MailTranslationView({
   onComposeTo,
+  findTerms,
+
   id,
   externalAccountId,
   bodyHtml,
@@ -885,6 +932,7 @@ const MailTranslationView = React.memo(function MailTranslationView({
   "id" | "externalAccountId" | "bodyHtml" | "bodyText" | "snippet" | "attachments"
 > &
   AddressActions & {
+    findTerms: readonly string[]
     language: Language
   }) {
   useUiLanguage()
@@ -962,7 +1010,7 @@ const MailTranslationView = React.memo(function MailTranslationView({
   return (
     <>
       {(shouldShow || translatedText) && (
-        <div className="mb-4 rounded-lg border border-border/70 bg-muted/30 p-3 text-sm">
+        <div className="mb-4 rounded-lg border border-brand/20 bg-brand-soft/60 px-3 py-2 text-sm">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="text-muted-foreground">
               {translatedText
@@ -1005,6 +1053,7 @@ const MailTranslationView = React.memo(function MailTranslationView({
         <MailHtmlFrame
           onComposeTo={onComposeTo}
           key={`${id}:translated`}
+          findQuery=""
           bodyHtml={translatedHtml}
           bodyText={translatedText}
           cidImages={cidImages}
@@ -1012,6 +1061,9 @@ const MailTranslationView = React.memo(function MailTranslationView({
       ) : (
         <MailHtmlFrame
           onComposeTo={onComposeTo}
+          findQuery={findTerms[0] ?? ""}
+          findTerms={findTerms}
+
           key={id}
           bodyHtml={bodyHtml}
           bodyText={bodyText}
@@ -1088,25 +1140,25 @@ const MessageRecipients = React.memo(function MessageRecipients({
     ![to, cc, bcc].some((list) => list.some((address) => sameEmailAddress(address, deliveredTo)))
   return (
     <>
-      <div className="flex min-w-0 items-baseline gap-1.5">
-        <span className="shrink-0 text-muted-foreground">{uiText("收件人")}</span>
+      <div className="flex min-w-0 items-start gap-1.5">
+        <span className="shrink-0 leading-6 text-muted-foreground">{uiText("收件人")}</span>
         <AddressList values={to} label={uiText("收件人")} onComposeTo={onComposeTo} />
       </div>
       {cc.length > 0 && (
-        <div className="flex min-w-0 items-baseline gap-1.5">
-          <span className="shrink-0 text-muted-foreground">{uiText("抄送")}</span>
+        <div className="flex min-w-0 items-start gap-1.5">
+          <span className="shrink-0 leading-6 text-muted-foreground">{uiText("抄送")}</span>
           <AddressList values={cc} label={uiText("抄送")} onComposeTo={onComposeTo} />
         </div>
       )}
       {bcc.length > 0 && (
-        <div className="flex min-w-0 items-baseline gap-1.5">
-          <span className="shrink-0 text-muted-foreground">{uiText("密送")}</span>
+        <div className="flex min-w-0 items-start gap-1.5">
+          <span className="shrink-0 leading-6 text-muted-foreground">{uiText("密送")}</span>
           <AddressList values={bcc} label={uiText("密送")} onComposeTo={onComposeTo} />
         </div>
       )}
       {showDeliveredTo && (
-        <div className="flex min-w-0 items-baseline gap-1.5">
-          <span className="shrink-0 text-muted-foreground">{uiText("投递邮箱")}</span>
+        <div className="flex min-w-0 items-start gap-1.5">
+          <span className="shrink-0 leading-6 text-muted-foreground">{uiText("投递邮箱")}</span>
           <span className="break-all text-foreground/80">{deliveredTo}</span>
         </div>
       )}
@@ -1115,6 +1167,7 @@ const MessageRecipients = React.memo(function MessageRecipients({
 })
 
 const MessageMetaPanel = React.memo(function MessageMetaPanel({
+  searchTerm,
   message,
   onSearchSender,
   onComposeTo,
@@ -1125,6 +1178,7 @@ const MessageMetaPanel = React.memo(function MessageMetaPanel({
   labelPending,
 }: AddressActions & {
   message: MailMessage
+  searchTerm?: string
   attachmentTarget?: React.RefObject<HTMLDivElement | null>
   onSearchSender: (query: string) => void
   availableLabels?: MailLabel[]
@@ -1147,7 +1201,7 @@ const MessageMetaPanel = React.memo(function MessageMetaPanel({
   )
   const fromName = senderDisplayName(message)
   const fromAddressRaw = senderAddress(message)
-  const fromInput = readerAddressInput([extractAddress(message.from)])
+  const fromInput = readerAddressInput([fromAddressRaw])
   const senderQuery = senderSearchQuery(message.from)
   const replyTo = distinctReplyTo(message.replyTo, fromAddressRaw)
   const fromAddress = fromAddressRaw || uiText("未知发件人地址")
@@ -1156,12 +1210,15 @@ const MessageMetaPanel = React.memo(function MessageMetaPanel({
   const canManageLabels = Boolean(availableLabels && onAddLabel && onRemoveLabel)
 
   return (
-    <div data-message-meta className="flex min-w-0 items-start gap-3 text-sm">
-      <SenderAvatar name={fromName} address={fromAddressRaw} size={40} />
-      <div className="min-w-0 flex-1">
+    <div
+      data-message-meta
+      className="grid min-w-0 grid-cols-[auto_minmax(0,1fr)] items-start gap-y-2 text-sm"
+    >
+      <SenderAvatar name={fromName} address={fromAddressRaw} size={40} className="mr-3" />
+      <div className="col-start-2 min-w-0">
         <div className="flex min-w-0 flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5">
           <span
-            className="min-w-0 flex-auto basis-28 truncate font-semibold text-foreground"
+            className="min-w-0 flex-[1_1_6rem] truncate text-[15px] font-semibold text-foreground"
             title={senderTitle(message)}
           >
             {fromName}
@@ -1172,12 +1229,7 @@ const MessageMetaPanel = React.memo(function MessageMetaPanel({
         </div>
         <div className="mt-0.5 flex min-w-0 items-center gap-1 text-xs text-muted-foreground">
           <ReaderAddress address={fromAddress} to={fromInput} onComposeTo={onComposeTo} truncate />
-          {fromAddressRaw && (
-            <CopyAddress
-              label={uiText("复制发件人地址")}
-              value={readerAddressInput([fromAddressRaw])}
-            />
-          )}
+          {fromInput && <CopyAddress label={uiText("复制发件人地址")} value={fromInput} />}
           {senderQuery && (
             <Button
               type="button"
@@ -1192,8 +1244,10 @@ const MessageMetaPanel = React.memo(function MessageMetaPanel({
             </Button>
           )}
         </div>
+      </div>
+      <div className="col-span-full min-w-0 space-y-1.5 @sm/reader:col-start-2">
         {replyTo && (
-          <div className="mt-0.5 flex min-w-0 items-center gap-1.5 text-xs">
+          <div className="flex min-w-0 items-center gap-1.5 text-xs">
             <span className="shrink-0 text-muted-foreground" title="Reply-To">
               {uiText("回复地址")}
             </span>
@@ -1201,7 +1255,7 @@ const MessageMetaPanel = React.memo(function MessageMetaPanel({
             <CopyAddress label={uiText("复制回复地址")} value={replyTo} />
           </div>
         )}
-        <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs leading-5">
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs leading-5">
           <MessageRecipients
             onComposeTo={onComposeTo}
             to={message.to}
@@ -1209,6 +1263,34 @@ const MessageMetaPanel = React.memo(function MessageMetaPanel({
             bcc={message.bcc}
             deliveredTo={message.recipientAddress || message.mailboxAddress || ""}
           />
+          {(message.bodyText || message.bodyHtml) && (
+            <Dialog>
+              <DialogTrigger asChild>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  className="h-6 gap-1 px-1 text-xs text-muted-foreground [&_svg]:size-3.5"
+                >
+                  <Search />
+                  {uiText("查找原文")}
+                </Button>
+              </DialogTrigger>
+              <DialogContent
+                aria-describedby={undefined}
+                className="flex h-[80svh] max-w-3xl flex-col gap-3 overflow-hidden p-4 sm:p-6"
+              >
+                <DialogTitle className="truncate pr-6">
+                  {uiText("查找原文 · {0}", [message.subject || uiText("(无主题)")])}
+                </DialogTitle>
+                <BodySearch
+                  bodyText={message.bodyText}
+                  bodyHtml={message.bodyHtml}
+                  initialQuery={searchTerm}
+                />
+              </DialogContent>
+            </Dialog>
+          )}
           {attachmentTarget && attachmentCount > 0 && (
             <Button
               type="button"
@@ -1249,7 +1331,7 @@ const MessageMetaPanel = React.memo(function MessageMetaPanel({
                       <Button
                         type="button"
                         variant="ghost"
-                        className="label-badge-delete -mr-0.5 flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-full p-0 hover:bg-muted [&_svg]:size-2.5"
+                        className="label-badge-delete -mr-1 flex size-4 shrink-0 items-center justify-center rounded-md p-0 text-muted-foreground hover:bg-destructive/10 hover:text-destructive dark:[--destructive:346_78%_76%] [&_svg]:size-3"
                         onClick={() => onRemoveLabel(message, label.id)}
                         disabled={labelPending}
                         aria-label={uiText("移除标签 {0}", [label.name])}
@@ -1266,7 +1348,7 @@ const MessageMetaPanel = React.memo(function MessageMetaPanel({
                     <Button
                       type="button"
                       variant="ghost"
-                      className="inline-flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-lg border border-border/70 p-0 text-xs text-muted-foreground hover:border-brand/30 hover:bg-brand-soft hover:text-brand [&_svg]:size-3"
+                      className="inline-flex size-6 shrink-0 items-center justify-center rounded-lg border border-border/70 p-0 text-xs text-muted-foreground hover:border-brand/30 hover:bg-brand-soft hover:text-brand-strong [&_svg]:size-3.5"
                       aria-label={uiText("添加标签")}
                     >
                       <Plus className="h-3 w-3" />
@@ -1323,10 +1405,10 @@ function MessageLabelOptions({
         }}
       >
         <span
-          className="mr-2 h-2.5 w-2.5 rounded-[2px]"
+          className="mr-2 size-2.5 shrink-0 rounded-[2px] ring-1 ring-foreground/10 ring-inset"
           style={{ backgroundColor: labelDotColor(label) }}
         />
-        <span>{label.name}</span>
+        <span className="min-w-0 [overflow-wrap:anywhere]">{label.name}</span>
       </DropdownMenuCheckboxItem>
     )
   })
@@ -1368,8 +1450,8 @@ function AddressList({
   const foldable = values.length > 2
   const visible = foldable && !expanded ? values.slice(0, 1) : values
   return (
-    <div className="flex min-w-0 items-baseline gap-1">
-      <span id={listId} className="min-w-0 break-all text-foreground/80">
+    <div className="flex min-w-0 items-start gap-1">
+      <span id={listId} className="min-w-0 break-all text-foreground/80 leading-6">
         {visible.map((address, index) => (
           <React.Fragment key={index}>
             {index > 0 && ", "}
@@ -1389,7 +1471,7 @@ function AddressList({
           aria-controls={listId}
           aria-expanded={expanded}
           aria-label={uiText(expanded ? "收起{0}" : "展开全部{1}个{0}地址", [label, values.length])}
-          className="h-6 shrink-0 px-1 font-normal"
+          className="h-6 shrink-0 px-1 font-medium text-brand-strong"
           onClick={() => setExpanded((value) => !value)}
         >
           {expanded ? uiText("收起") : uiText("等 {0} 人", [values.length])}
@@ -1400,5 +1482,164 @@ function AddressList({
         value={readerAddressInput(values)}
       />
     </div>
+  )
+}
+
+// DialogContent 关闭即卸载。正文和搜索位置不写入导航记录，每次打开都从当前列表词开始。
+function BodySearch({
+  bodyText,
+  bodyHtml,
+  initialQuery,
+}: Pick<MailMessage, "bodyText" | "bodyHtml"> & { initialQuery?: string }) {
+  const [query, setQuery] = React.useState(initialQuery || "")
+  const [index, setIndex] = React.useState(0)
+  const [caseSensitive, setCaseSensitive] = React.useState(false)
+  const [showHtmlText, setShowHtmlText] = React.useState(false)
+  const input = React.useRef<HTMLInputElement>(null)
+  const active = React.useRef<HTMLElement>(null)
+  const hasPlain = React.useMemo(() => !!bodyText?.trim(), [bodyText])
+  const fromHtml = !!bodyHtml && (!hasPlain || showHtmlText)
+  const text = React.useMemo(
+    () => (fromHtml && bodyHtml ? searchableMailHtml(bodyHtml) : bodyText || ""),
+    [fromHtml, bodyHtml, bodyText]
+  )
+  const matches = React.useMemo(
+    () => textPreviewMatches(text, query, caseSensitive),
+    [text, query, caseSensitive]
+  )
+  const current = index < matches.length ? index : 0
+  const offset = matches[current]
+  React.useLayoutEffect(() => {
+    active.current?.scrollIntoView({ block: "center", inline: "nearest" })
+  }, [offset, text, query])
+  function advance(step: number) {
+    if (matches.length) setIndex((current + step + matches.length) % matches.length)
+  }
+  return (
+    <>
+      <div className="flex flex-wrap items-center gap-1">
+        <Input
+          ref={input}
+          type="search"
+          className="h-8 min-w-0 flex-1 basis-32"
+          value={query}
+          maxLength={MAX_SEARCH_QUERY_LENGTH}
+          autoComplete="off"
+          spellCheck={false}
+          placeholder={uiText("在正文中查找")}
+          aria-label={uiText("在正文中查找")}
+          onChange={(event) => {
+            setQuery(event.target.value)
+            setIndex(0)
+          }}
+          onKeyDown={(event) => {
+            if (
+              event.key !== "Enter" ||
+              event.nativeEvent.isComposing ||
+              event.nativeEvent.keyCode === 229
+            )
+              return
+            event.preventDefault()
+            advance(event.shiftKey ? -1 : 1)
+          }}
+        />
+        <Button
+          type="button"
+          size="sm"
+          variant={caseSensitive ? "secondary" : "outline"}
+          className="h-8 px-2"
+          aria-pressed={caseSensitive}
+          aria-label={uiText("区分大小写")}
+          title={uiText("区分大小写")}
+          onClick={() => {
+            setCaseSensitive(!caseSensitive)
+            setIndex(0)
+            input.current?.focus()
+          }}
+        >
+          Aa
+        </Button>
+        <span role="status" className="px-1 text-xs tabular-nums text-muted-foreground">
+          {query &&
+            (matches.length
+              ? uiText("{0} / {1}", [current + 1, matches.length])
+              : uiText("无匹配"))}
+        </span>
+        <Button
+          type="button"
+          size="icon"
+          variant="ghost"
+          className="size-8"
+          disabled={matches.length < 2}
+          aria-label={uiText("上一个匹配项")}
+          title={uiText("上一个匹配项 (Shift + Enter)")}
+          onClick={() => advance(-1)}
+        >
+          <ChevronUp />
+        </Button>
+        <Button
+          type="button"
+          size="icon"
+          variant="ghost"
+          className="size-8"
+          disabled={matches.length < 2}
+          aria-label={uiText("下一个匹配项")}
+          title={uiText("下一个匹配项 (Enter)")}
+          onClick={() => advance(1)}
+        >
+          <ChevronDown />
+        </Button>
+      </div>
+      <pre
+        tabIndex={0}
+        className="min-h-0 flex-1 overflow-auto rounded-md border bg-muted/30 p-3 font-sans text-sm leading-relaxed whitespace-pre-wrap [overflow-wrap:anywhere]"
+        dir="auto"
+      >
+        {!text ? (
+          uiText("正文没有可查找的文字")
+        ) : offset === undefined ? (
+          text
+        ) : (
+          <>
+            {text.slice(0, offset)}
+            <mark ref={active} className="bg-amber-300 text-black">
+              {text.slice(offset, offset + query.length)}
+            </mark>
+            {text.slice(offset + query.length)}
+          </>
+        )}
+      </pre>
+      <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+        <span>{uiText(fromHtml ? "HTML 正文提取文本" : "纯文本正文")}</span>
+        {hasPlain && bodyHtml && (
+          <Button
+            type="button"
+            variant="link"
+            size="sm"
+            className="h-7 px-1 text-xs"
+            onClick={() => {
+              setIndex(0)
+              setShowHtmlText(!showHtmlText)
+            }}
+          >
+            {uiText(fromHtml ? "查看纯文本" : "从 HTML 提取")}
+          </Button>
+        )}
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          className="ml-auto"
+          disabled={!text}
+          onClick={async () => {
+            const copied = await copyToClipboard(text)
+            toast({ title: uiText(copied ? "正文文本已复制" : "复制失败，请手动选择文本") })
+          }}
+        >
+          <Copy />
+          {uiText("复制文本")}
+        </Button>
+      </div>
+    </>
   )
 }

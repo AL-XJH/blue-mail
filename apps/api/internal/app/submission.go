@@ -777,11 +777,9 @@ func (a *App) submitSMTPBytes(ctx context.Context, user *User, mb *Mailbox, mail
 			}
 			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 			defer cancel()
-			if err := a.deleteMessage(cleanup, sentID); err != nil {
+			if err := a.rollbackSubmissionCopy(cleanup, sentID, mb.ID, history.folderID, msg.MessageID); err != nil {
 				a.log.Warn("failed to remove unqueued sent copy", "message_id", sentID, "error", err)
-				return
 			}
-			a.deleteSentDedupeKey(cleanup, mb.ID, history.folderID, msg.MessageID)
 		}()
 		if err := a.rewriteMessageMaildir(ctx, sentID); err != nil {
 			return err
@@ -790,6 +788,9 @@ func (a *App) submitSMTPBytes(ctx context.Context, user *User, mb *Mailbox, mail
 	// 预检后有其他进程抢先写入 Sent，不能沿用过期的判重结果继续交接。
 	if !insertedSent && resubmitSentCopyID == "" {
 		return errSendQueueInFlight
+	}
+	if resubmitSentCopyID != "" {
+		priorRelay.adoptFolderID = history.folderID
 	}
 	jobs, err := prepareLocalJobs(sentID, deliveryPlan, msg, attachments)
 	if err != nil {
@@ -800,6 +801,7 @@ func (a *App) submitSMTPBytes(ctx context.Context, user *User, mb *Mailbox, mail
 		relay = &sendQueueInput{UserID: user.ID, MailboxID: mb.ID, SentMessageID: sentID, MessageID: msg.MessageID, Source: sendSourceSubmission, MailFrom: mailFrom, HeaderFrom: msg.From, Recipients: externalRcpts, MIMEBytes: prepared, Now: a.now().UTC()}
 		relay.expectedRelay = &priorRelay
 		relay.submissionRecipients = recipients
+		relay.batchSubmissionAudit = resubmitSentCopyID == "" && a.config().DBDriver == databaseDriverSQLite
 	}
 	var queueID string
 	if relay == nil {
@@ -807,11 +809,11 @@ func (a *App) submitSMTPBytes(ctx context.Context, user *User, mb *Mailbox, mail
 	} else {
 		queueID, err = a.enqueueDelivery(ctx, relay, jobs)
 	}
+	if errors.Is(err, errSendRelayUnavailable) {
+		return smtpError(451, smtpserver.EnhancedCode{4, 3, 0}, "relay unavailable")
+	}
 	if err != nil {
 		return err
-	}
-	if relay != nil && queueID == "" {
-		return smtpError(451, smtpserver.EnhancedCode{4, 3, 0}, "relay unavailable")
 	}
 	handoffDone = true
 	if resubmitSentCopyID != "" {
@@ -821,7 +823,7 @@ func (a *App) submitSMTPBytes(ctx context.Context, user *User, mb *Mailbox, mail
 			a.log.Warn("failed to refresh Sent copy after accepted resubmission", "message_id", msg.MessageID, "error", err)
 		}
 	}
-	if relay != nil {
+	if relay != nil && !relay.batchSubmissionAudit {
 		a.recordSendAudit(ctx, sendAuditAccepted, sendQueueStatusQueued, sendAuditInput{QueueID: queueID, UserID: user.ID, MailboxID: mb.ID, SentMessageID: sentID, Source: sendSourceSubmission, MailFrom: mailFrom, HeaderFrom: msg.From, Recipients: recipients})
 	}
 	a.processLocalJobs(ctx, jobs)
@@ -1273,18 +1275,32 @@ func sentMessageIDByMessageID(ctx context.Context, db dbQueryer, mailboxID, fold
 	return existing, err
 }
 
+const submissionUnsafeFailureSQL = `e.status='failed' AND (e.error LIKE 'recipients deferred: %'
+ OR e.error LIKE '%delivery outcome unknown%' OR e.error LIKE '%send attempt interrupted after the last allowed attempt%')`
+
+const clearedSubmissionAuditSQL = `e.source='` + sendSourceSubmission + `' AND e.queue_id<>''
+ AND (e.event='delivered' OR (` + submissionUnsafeFailureSQL + `))`
+
+func (a *App) clearedSubmissionReceiptSQL() string {
+	join := "JOIN"
+	if a.config().DBDriver == databaseDriverSQLite {
+		// ORDER BY + LIMIT 会诱使 SQLite 从邮箱的最新审计倒扫。先按 Message-ID
+		// 找到发件副本，再按副本和邮箱查审计，只对匹配的交接记录排序。
+		join = "CROSS JOIN"
+	}
+	return `SELECT (SELECT orig.recipients_json FROM send_audit_events orig
+   WHERE orig.queue_id=e.queue_id AND orig.sent_message_id=e.sent_message_id AND orig.event='accepted'
+   ORDER BY orig.created_at DESC,orig.id DESC LIMIT 1)
+ FROM messages m ` + join + ` send_audit_events e ON e.sent_message_id=m.id AND e.mailbox_id=m.mailbox_id
+ WHERE m.mailbox_id=? AND m.message_id=? AND m.message_id<>'' AND ` + clearedSubmissionAuditSQL + `
+ ORDER BY e.created_at DESC,e.id DESC LIMIT 1`
+}
+
 // 清空队列会删除原中继和信封，但仍保留审计。通过发件副本定位交付结果，
 // 包括已移到其他文件夹的副本。仅排队、取消或明确拒收都允许重新提交。
 func (a *App) clearedSubmissionReceipt(ctx context.Context, mailboxID, messageID string) (sql.NullString, bool, error) {
 	var envelope sql.NullString
-	err := a.db.QueryRowContext(ctx, `SELECT (SELECT orig.recipients_json FROM send_audit_events orig
-   WHERE orig.queue_id=e.queue_id AND orig.sent_message_id=e.sent_message_id AND orig.event='accepted'
-   ORDER BY orig.created_at DESC,orig.id DESC LIMIT 1)
- FROM messages m JOIN send_audit_events e ON e.sent_message_id=m.id AND e.mailbox_id=m.mailbox_id
- WHERE m.mailbox_id=? AND m.message_id=? AND m.message_id<>'' AND e.source=? AND e.queue_id<>''
- AND (e.event='delivered' OR (e.status='failed' AND (e.error LIKE 'recipients deferred: %'
-   OR e.error LIKE '%delivery outcome unknown%' OR e.error LIKE '%send attempt interrupted after the last allowed attempt%')))
- ORDER BY e.created_at DESC,e.id DESC LIMIT 1`, mailboxID, messageID, sendSourceSubmission).Scan(&envelope)
+	err := a.db.QueryRowContext(ctx, a.clearedSubmissionReceiptSQL(), mailboxID, messageID).Scan(&envelope)
 	if errors.Is(err, sql.ErrNoRows) {
 		return envelope, false, nil
 	}
@@ -1293,9 +1309,7 @@ func (a *App) clearedSubmissionReceipt(ctx context.Context, mailboxID, messageID
 
 // 旧队列可能只有失败审计保留了部分成功或投递结果未知的记录。
 const submissionUnsafeAuditSQL = `EXISTS (SELECT 1 FROM send_audit_events e WHERE e.queue_id=send_queue.id
- AND e.sent_message_id=send_queue.sent_message_id AND e.status='failed'
- AND (e.error LIKE 'recipients deferred: %' OR e.error LIKE '%delivery outcome unknown%'
- OR e.error LIKE '%send attempt interrupted after the last allowed attempt%'))`
+ AND e.sent_message_id=send_queue.sent_message_id AND ` + submissionUnsafeFailureSQL + `)`
 
 // 预检和实际替换都要核对投递状态，即使并发重试后状态和时间戳又与预检相同。
 func (a *App) submissionReplayGuard() string {
@@ -1310,17 +1324,38 @@ func (a *App) submissionReplayGuard() string {
         SELECT 1 FROM delivery_events e WHERE e.sent_message_id=send_queue.sent_message_id
           AND e.sent_message_id<>'' AND e.provider='local' AND e.status='delivered')`
 	}
-	return guard
+	// 旧任务可能没有持久化重放标记。审计可在预检之后单独提交，
+	// 必须让实际 UPDATE / DELETE 与预检使用同一套不可重放条件。
+	return guard + " AND NOT " + submissionUnsafeAuditSQL + " AND NOT " + a.sendQueueOutcomeSQL(sendQueueUnknownSQL) +
+		" AND COALESCE(last_error,'') NOT LIKE 'recipients deferred: %'"
 }
 
 func (a *App) submissionQueueStateColumns() string {
-	return `send_queue.id,send_queue.updated_at,send_queue.sent_message_id,send_queue.status,send_queue.last_error,
- CASE WHEN ` + a.submissionReplayGuard() + ` AND NOT ` + submissionUnsafeAuditSQL + ` THEN 0 ELSE 1 END`
+	return `send_queue.id,send_queue.updated_at,send_queue.sent_message_id,send_queue.status,
+ CASE WHEN ` + a.submissionReplayGuard() + ` THEN 0 ELSE 1 END`
 }
 
-type submissionRelayVersion struct{ id, updatedAt, status string }
+type submissionRelayVersion struct {
+	id, updatedAt, status string
+	adoptFolderID         string // Recheck an existing Sent copy before adopting it.
+}
 
-// 预检没看到中继时，本地和外发都必须在写入时复核本地交付。
+// SQLite rejects a write that would upgrade a stale read snapshot. Lock the
+// row explicitly on other databases to serialize adoption and rollback.
+func (a *App) lockSubmissionCopy(ctx context.Context, tx *sql.Tx, id, mailboxID, folderID, messageID string) (string, error) {
+	query := `SELECT COALESCE(raw_path,'') FROM messages WHERE id=? AND mailbox_id=? AND folder_id=? AND message_id=?`
+	if a.config().DBDriver != databaseDriverSQLite {
+		query += " FOR UPDATE"
+	}
+	var path string
+	err := tx.QueryRowContext(ctx, query, id, mailboxID, folderID, messageID).Scan(&path)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", errSendQueueInFlight
+	}
+	return path, err
+}
+
+// 预检没看到中继时，写入前还要复核本地交付和并发清理的中继回执。
 // 原信封可定位移动或删除 Sent 后的任务。最后一条任务被清理后，
 // 原信封也会被触发器删除，此时按提交时的副本 ID 检查成功回执。
 const submissionLocalHandoffGuard = `NOT EXISTS (
@@ -1330,7 +1365,9 @@ const submissionLocalHandoffGuard = `NOT EXISTS (
  ) src WHERE EXISTS (SELECT 1 FROM local_delivery_jobs j
    WHERE j.source_id=src.source_id AND j.status NOT IN ('failed','canceled'))
  OR EXISTS (SELECT 1 FROM delivery_events e WHERE e.sent_message_id=src.source_id
-   AND e.sent_message_id<>'' AND e.provider='local' AND e.status='delivered'))`
+   AND e.sent_message_id<>'' AND e.provider='local' AND e.status='delivered')
+ OR EXISTS (SELECT 1 FROM send_audit_events e WHERE e.sent_message_id=src.source_id
+   AND e.sent_message_id<>'' AND ` + clearedSubmissionAuditSQL + `))`
 
 func (a *App) enqueueLocalSubmission(ctx context.Context, prior submissionRelayVersion, jobs []localDeliveryJob, mailboxID, messageID string, recipients []string) error {
 	if len(jobs) == 0 {
@@ -1343,6 +1380,11 @@ func (a *App) enqueueLocalSubmission(ctx context.Context, prior submissionRelayV
 		return err
 	}
 	defer tx.Rollback()
+	if prior.adoptFolderID != "" {
+		if _, err := a.lockSubmissionCopy(ctx, tx, jobs[0].sourceID, mailboxID, prior.adoptFolderID, messageID); err != nil {
+			return err
+		}
+	}
 	if prior.id != "" {
 		res, err := tx.ExecContext(ctx, `DELETE FROM send_queue WHERE id=? AND source=? AND status=? AND status IN ('failed','canceled')
 		AND updated_at=? AND (lease_until IS NULL OR lease_until<=?) AND `+a.submissionReplayGuard(), prior.id, sendSourceSubmission, prior.status, prior.updatedAt, queueTimestamp(a.now()))
@@ -1384,13 +1426,12 @@ func (a *App) enqueueLocalSubmission(ctx context.Context, prior submissionRelayV
 }
 
 func scanSubmissionQueueState(row *sql.Row, version *submissionRelayVersion) (sentID string, handled bool, err error) {
-	var lastError string
 	var unsafeReplay int
-	if err := row.Scan(&version.id, &version.updatedAt, &sentID, &version.status, &lastError, &unsafeReplay); err != nil {
+	if err := row.Scan(&version.id, &version.updatedAt, &sentID, &version.status, &unsafeReplay); err != nil {
 		return "", false, err
 	}
 	if version.status == sendQueueStatusFailed || version.status == sendQueueStatusCanceled {
-		return sentID, unsafeReplay != 0 || strings.HasPrefix(lastError, "recipients deferred: ") || sendQueueFailureOutcomeUnknown(lastError), nil
+		return sentID, unsafeReplay != 0, nil
 	}
 	return sentID, true, nil
 }
@@ -1441,17 +1482,21 @@ func (a *App) localDeliveryForDedupeKey(ctx context.Context, db dbQueryer, mailb
 	if err != nil || total > 0 {
 		return active > 0, err
 	}
-	// 已删除的副本无法再按 source_id 关联。通过收件副本或未清理的信封核对。
+	// Sent 已删除时，收件副本单凭 Message-ID 无法区分发件邮箱。
+	// 已知原信封或混合投递中继属于其他邮箱的任务不能作为本次交接证据。
 	query := `SELECT 1 FROM local_delivery_jobs j
-		WHERE j.status NOT IN ('failed','canceled') AND (
-			EXISTS (SELECT 1 FROM messages m WHERE m.id=j.message_id AND m.message_id=?
-				AND m.mailbox_id=j.target_mailbox_id AND NOT EXISTS (SELECT 1 FROM messages src WHERE src.id=j.source_id))
-		`
-	args := []any{messageID}
+ WHERE j.status NOT IN ('failed','canceled') AND (
+   EXISTS (SELECT 1 FROM messages m WHERE m.id=j.message_id AND m.message_id=?
+     AND m.mailbox_id=j.target_mailbox_id AND NOT EXISTS (SELECT 1 FROM messages src WHERE src.id=j.source_id)
+     AND NOT EXISTS (SELECT 1 FROM send_queue sq WHERE sq.sent_message_id=j.source_id AND sq.mailbox_id<>?)`
+	args := []any{messageID, mailboxID}
 	if a.config().DBDriver == databaseDriverSQLite {
-		query += ` OR (json_extract(CASE WHEN json_valid(j.payload) THEN j.payload ELSE '{}' END,'$.Message.MailboxID')=?
-			AND json_extract(CASE WHEN json_valid(j.payload) THEN j.payload ELSE '{}' END,'$.Message.MessageID')=?)`
+		query += ` AND NOT EXISTS (SELECT 1 FROM local_submission_envelopes l WHERE l.source_id=j.source_id))
+ OR (json_extract(CASE WHEN json_valid(j.payload) THEN j.payload ELSE '{}' END,'$.Message.MailboxID')=?
+ AND json_extract(CASE WHEN json_valid(j.payload) THEN j.payload ELSE '{}' END,'$.Message.MessageID')=?)`
 		args = append(args, mailboxID, messageID)
+	} else {
+		query += ")"
 	}
 	var exists int
 	err = db.QueryRowContext(ctx, query+") LIMIT 1", args...).Scan(&exists)
@@ -1461,13 +1506,49 @@ func (a *App) localDeliveryForDedupeKey(ctx context.Context, db dbQueryer, mailb
 	return err == nil, err
 }
 
-func (a *App) deleteSentDedupeKey(ctx context.Context, mailboxID, folderID, messageID string) {
-	if strings.TrimSpace(messageID) == "" {
-		return
+// Keep adopted copies even when only delivery history remains. Remove a
+// provisional copy and its dedupe key together, then clean up its files.
+func (a *App) rollbackSubmissionCopy(ctx context.Context, id, mailboxID, folderID, messageID string) error {
+	defer a.lockMaildirMessage(id)()
+	tx, err := a.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
 	}
-	if _, err := a.db.ExecContext(ctx, `DELETE FROM sent_message_dedupe_keys WHERE mailbox_id=? AND folder_id=? AND message_id=?`, mailboxID, folderID, messageID); err != nil {
-		a.log.Warn("delete sent dedupe key failed", "mailbox", mailboxID, "error", err)
+	defer tx.Rollback()
+	path, err := a.lockSubmissionCopy(ctx, tx, id, mailboxID, folderID, messageID)
+	if errors.Is(err, errSendQueueInFlight) {
+		return nil
 	}
+	if err != nil {
+		return err
+	}
+	res, err := tx.ExecContext(ctx, `DELETE FROM messages WHERE id=?
+ AND NOT EXISTS (SELECT 1 FROM send_queue WHERE sent_message_id=?)
+ AND NOT EXISTS (SELECT 1 FROM local_delivery_jobs WHERE source_id=?)
+ AND NOT EXISTS (SELECT 1 FROM delivery_events WHERE sent_message_id=?)
+ AND NOT EXISTS (SELECT 1 FROM send_audit_events WHERE sent_message_id=? AND mailbox_id=? AND source='submission')
+ AND NOT EXISTS (SELECT 1 FROM external_imap_messages WHERE local_message_id=?)
+ AND NOT EXISTS (SELECT 1 FROM scheduled_sends WHERE draft_id=?)`, id, id, id, id, id, mailboxID, id, id)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil || n == 0 {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM sent_message_dedupe_keys WHERE mailbox_id=? AND folder_id=? AND message_id=?`, mailboxID, folderID, messageID); err != nil {
+		return err
+	}
+	if _, err := a.bumpFolderModSeqWithDB(ctx, tx, folderID); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	a.removeMessageAttachmentDir(id)
+	if path != "" {
+		return a.removeMaildirPath(context.WithoutCancel(ctx), path)
+	}
+	return nil
 }
 
 func readMessageHeader(raw []byte) (textproto.MIMEHeader, []byte, error) {
@@ -1489,15 +1570,22 @@ func readMessageHeader(raw []byte) (textproto.MIMEHeader, []byte, error) {
 }
 
 func serializeMessage(header textproto.MIMEHeader, body []byte) []byte {
-	// 长收件人列表和多值头很容易超过 512 字节。按未折行的整封邮件大小预分配，
-	// 避免最后写正文时扩容，再分配一块接近两倍附件大小的缓冲区。
-	size := len(body) + len("\r\n")
+	// 普通邮件一次分配。长字段折行会增加 CRLF，先单独写完头部，再按实际
+	// 长度追加正文，避免为多出的几字节再分配两倍附件大小的缓冲区。
+	const lineLimit = 998
+	size := len("\r\n")
+	mayFold := false
 	keys := make([]string, 0, len(header))
 	for key, values := range header {
 		keys = append(keys, key)
 		for _, value := range values {
-			size += len(key) + len(": ") + len(value) + len("\r\n")
+			line := len(key) + len(": ") + len(value)
+			mayFold = mayFold || line > lineLimit
+			size += line + len("\r\n")
 		}
+	}
+	if !mayFold {
+		size += len(body)
 	}
 	var buf bytes.Buffer
 	buf.Grow(size)
@@ -1511,7 +1599,7 @@ func serializeMessage(header textproto.MIMEHeader, body []byte) []byte {
 			value = strings.ReplaceAll(strings.ReplaceAll(value, "\r", ""), "\n", " ")
 			// ReadMIMEHeader 已经展开客户端折行。只对超过 SMTP 行长限制的字段
 			// 重新折行，短字段保留原有空白和编码，避免重复编码 Subject。
-			if len(canonical)+len(": ")+len(value) > 998 {
+			if len(canonical)+len(": ")+len(value) > lineLimit {
 				writeFoldedMIMEHeader(&buf, canonical, value)
 				continue
 			}

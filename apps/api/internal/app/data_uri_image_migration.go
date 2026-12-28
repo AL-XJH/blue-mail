@@ -26,9 +26,6 @@ func (a *App) rebuildDataURIImageBodies(ctx context.Context) error {
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
-	type pendingMessage struct {
-		id, rawPath, updatedAt string
-	}
 	now := a.now().UTC().Format(time.RFC3339Nano)
 	updated := 0
 	lastID := ""
@@ -38,9 +35,9 @@ func (a *App) rebuildDataURIImageBodies(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		batch := make([]pendingMessage, 0, dataURIImageMigrationBatchSize)
+		batch := make([]legacyInlineImageRow, 0, dataURIImageMigrationBatchSize)
 		for rows.Next() {
-			var item pendingMessage
+			var item legacyInlineImageRow
 			if err := rows.Scan(&item.id, &item.rawPath, &item.updatedAt); err != nil {
 				rows.Close()
 				return err
@@ -72,19 +69,11 @@ func (a *App) rebuildDataURIImageBodies(ctx context.Context) error {
 			if parseErr != nil || !containsFoldBytes([]byte(parsed.BodyHTML), []byte(`src="data:image/`)) {
 				continue
 			}
-			// 按 UTF-8 字节差更新配额及大小检索，保留纯文本和附件的计费。
-			// 读取原文期间若有新版本，不能用旧文件覆盖它。
-			result, err := a.db.ExecContext(ctx, `UPDATE messages SET body_html=?,updated_at=?,
- size_bytes=MAX(0,size_bytes-length(CAST(body_html AS BLOB)))+?
- WHERE id=? AND raw_path=? AND updated_at=? AND body_html<>?`, parsed.BodyHTML, now, len(parsed.BodyHTML), item.id, item.rawPath, item.updatedAt, parsed.BodyHTML)
+			n, err := a.restoreImageBody(ctx, item, parsed.BodyHTML, now, cidReferencesInHTML(parsed.BodyHTML))
 			if err != nil {
 				return err
 			}
-			n, err := result.RowsAffected()
-			if err != nil {
-				return err
-			}
-			updated += int(n)
+			updated += n
 		}
 		if len(batch) < dataURIImageMigrationBatchSize {
 			break

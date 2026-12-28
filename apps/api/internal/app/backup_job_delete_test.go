@@ -241,3 +241,202 @@ func TestBackupDeleteRechecksDestinationAfterReadback(t *testing.T) {
 		t.Fatal("lost pending receipt", err)
 	}
 }
+
+func seedBackupDeleteRows(tb testing.TB, a *App) string {
+	tb.Helper()
+	id := "bkj_" + strings.Repeat("a", 32)
+	if _, err := a.db.Exec(`WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<30000)
+ INSERT INTO system_settings(key,value,updated_at) SELECT 'preference.'||n,'keep','now' FROM seq;
+ WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<2000)
+ INSERT INTO system_settings(key,value,updated_at) SELECT 'backup.transfer.v1.bkj_'||printf('%032x',n)||'.target','keep','now' FROM seq;`); err != nil {
+		tb.Fatal(err)
+	}
+	for _, key := range []string{backupJobPrefix + id, backupTransferPrefix + id + ".target", backupDiscoveryPrefix + id + ".0", strings.ToUpper(backupTransferPrefix+id) + ".alias", backupDiscoveryPrefix + id + "."} {
+		if _, err := a.db.Exec("INSERT INTO system_settings(key,value,updated_at) VALUES(?,'remove','now')", key); err != nil {
+			tb.Fatal(err)
+		}
+	}
+	for _, key := range []string{backupTransferPrefix + strings.Replace(id, "_", "x", 1) + ".target", backupDiscoveryPrefix + id + "x.0", backupDiscoveryPrefix + id + "/", backupTransferPrefix + id} {
+		if _, err := a.db.Exec("INSERT INTO system_settings(key,value,updated_at) VALUES(?,'keep','now')", key); err != nil {
+			tb.Fatal(err)
+		}
+	}
+	return id
+}
+
+func BenchmarkBackupDeleteRows(b *testing.B) {
+	a, counts := countedAdminApp(b)
+	id := seedBackupDeleteRows(b, a)
+	*counts = adminSQLCounts{}
+	for b.Loop() {
+		tx, err := a.db.BeginTx(b.Context(), nil)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if err := a.deleteBackupJobRowsTx(b.Context(), tx, id, "remove"); err != nil {
+			b.Fatal(err)
+		}
+		if err := tx.Rollback(); err != nil {
+			b.Fatal(err)
+		}
+	}
+	b.ReportMetric(float64(counts.writes)/float64(b.N), "writes/op")
+}
+
+func TestBackupDeleteRowsPrefixBoundaries(t *testing.T) {
+	a, counts := countedAdminApp(t)
+	id := seedBackupDeleteRows(t, a)
+	*counts = adminSQLCounts{}
+	if err := a.deleteBackupJobRows(t.Context(), id, "remove"); err != nil || counts.writes != 2 {
+		t.Fatal(err, counts)
+	}
+	var keep, removed int
+	if err := a.db.QueryRow("SELECT count(*) FILTER (WHERE value='keep'),count(*) FILTER (WHERE value='remove') FROM system_settings").Scan(&keep, &removed); err != nil || keep != 32004 || removed != 0 {
+		t.Fatal(keep, removed, err)
+	}
+}
+
+func TestBackupDeleteRowsIndexed(t *testing.T) {
+	a, _ := countedAdminApp(t)
+	id := seedBackupDeleteRows(t, a)
+	suffix := strings.ReplaceAll(id, "_", "!_") + ".%"
+	rows, err := a.db.Query("EXPLAIN QUERY PLAN "+backupChildDeleteSQL(databaseDriverSQLite), backupDiscoveryPrefix+suffix, backupTransferPrefix+suffix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var plans []string
+	seeks := 0
+	for rows.Next() {
+		var id, parent, unused int
+		var detail string
+		if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
+			t.Fatal(err)
+		}
+		plans = append(plans, detail)
+		if strings.Contains(detail, "SEARCH system_settings") && strings.Contains(detail, "idx_settings_backup_children") {
+			seeks++
+		}
+	}
+	if err := rows.Err(); err != nil || seeks != 2 {
+		t.Fatal(plans, err)
+	}
+}
+
+func TestBackupManualDeleteKeepsConfirmationAfterDisconnect(t *testing.T) {
+	for _, outcome := range []string{"deleted", "missing", "uncertain"} {
+		t.Run(outcome, func(t *testing.T) {
+			a, job, _ := partialTransferFixture(t)
+			parent := t.Context()
+			ctx, cancel := context.WithCancel(parent)
+			defer cancel()
+			first, second := job.Results[0].DestinationID, job.Results[1].DestinationID
+			_, raw, err := a.backupReadJob(ctx, job.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			job.Results[1] = storage.Result{DestinationID: second, State: "succeeded", CompletedAt: job.Results[0].CompletedAt, ObjectKey: "synthetic/second.age"}
+			if err := a.backupCAS(ctx, a.db, backupJobPrefix+job.ID, raw, job); err != nil {
+				t.Fatal(err)
+			}
+			calls := map[string]int{}
+			a.backupDeleteRemote = func(readCtx context.Context, d storage.Destination, _, _ string, _ int64, _ storage.Credentials, guard func(context.Context) error) error {
+				if err := guard(readCtx); err != nil {
+					return err
+				}
+				calls[d.ID]++
+				if d.ID == first && calls[first] == 1 {
+					// The client disconnects as the provider returns its final response.
+					cancel()
+					switch outcome {
+					case "missing":
+						return storage.ErrRemoteObjectMissing
+					case "uncertain":
+						return context.Canceled
+					}
+				}
+				return nil
+			}
+			wantErr := error(context.Canceled)
+			if outcome == "uncertain" {
+				wantErr = errBackupDeleteRemote
+			}
+			if err := a.deleteBackupUpload(ctx, job.ID); !errors.Is(err, wantErr) {
+				t.Fatalf("delete after disconnect: got %v, want %v", err, wantErr)
+			}
+			current, _, err := a.backupReadJob(parent, job.ID)
+			want := outcome
+			if want == "uncertain" {
+				want = "pending"
+			}
+			if err != nil || current.Pruned[first].State != want || current.Pruned[second].State != "" || calls[second] != 0 {
+				t.Fatalf("first=%s second=%s calls=%v err=%v", current.Pruned[first].State, current.Pruned[second].State, calls, err)
+			}
+			if err := a.deleteBackupUpload(parent, job.ID); err != nil {
+				t.Fatal("retry", err)
+			}
+			expected := 1
+			if outcome == "uncertain" {
+				expected = 2
+			}
+			if calls[first] != expected || calls[second] != 1 {
+				t.Fatalf("unexpected remote calls: %v", calls)
+			}
+		})
+	}
+}
+
+func TestBackupManualDeleteSavesConfirmationDuringRestoreFromAnotherCopy(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	ctx := t.Context()
+	source, req, _ := restoreJobFixture(t, a)
+	current, raw, err := a.backupReadJob(ctx, source.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vault, _, err := a.loadBackupDestinationState(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, second := current.Results[0].DestinationID, vault.Items[1].Config.ID
+	current.Targets = append(current.Targets, backupTarget{ID: second, Fingerprint: backupTargetFingerprint(vault.Items[1])})
+	current.Results = append(current.Results, storage.Result{DestinationID: second, State: "succeeded", CompletedAt: current.Results[0].CompletedAt, ObjectKey: "synthetic/restore-copy.age"})
+	if err := a.backupCAS(ctx, a.db, backupJobPrefix+source.ID, raw, current); err != nil {
+		t.Fatal(err)
+	}
+	req.DestinationID = second
+	other := cloneTestApp(a)
+	other.backupRestoreRequests = make(chan backupRestoreExecution, 1)
+	var restoreID string
+	calls := 0
+	a.backupDeleteRemote = func(work context.Context, d storage.Destination, _, _ string, _ int64, _ storage.Credentials, guard func(context.Context) error) error {
+		calls++
+		if d.ID != first {
+			t.Fatal("attempted to delete the copy the restore needs")
+		}
+		if err := guard(work); err != nil {
+			t.Fatal("final delete guard", err)
+		}
+		// The provider has already received the DELETE. A second instance can
+		// still admit a restore using the unaffected copy before it replies.
+		job, execution, err := other.admitBackupRestore(ctx, "concurrent-restore", req)
+		if err != nil || execution == nil {
+			t.Fatal("restore admission", err)
+		}
+		defer execution.clearSecrets()
+		restoreID = job.ID
+		return nil
+	}
+	if err := a.deleteBackupUpload(ctx, source.ID); !errors.Is(err, errBackupJobActive) {
+		t.Fatal("remaining copy must be protected during restore", err)
+	}
+	stored, _, err := a.backupReadJob(ctx, source.ID)
+	if err != nil || stored.Pruned[first].State != "deleted" || stored.Pruned[first].JobID != source.ID || stored.Pruned[second].State != "" || calls != 1 {
+		t.Fatalf("delete receipts: first=%+v second=%+v calls=%d err=%v", stored.Pruned[first], stored.Pruned[second], calls, err)
+	}
+	registry, _, err := a.backupRegistry(ctx)
+	if err != nil || registry.Active == nil || registry.Active.ID != restoreID {
+		t.Fatal("restore lease was changed", err)
+	}
+}

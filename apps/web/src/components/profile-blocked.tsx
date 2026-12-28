@@ -3,13 +3,9 @@ import * as React from "react"
 import { Trash2 } from "lucide-react"
 import type { BlockedSender, AllowedSender, Mailbox } from "@/lib/api"
 import { Button } from "@/components/ui/button"
+import { useSenderRules } from "@/hooks/use-sender-rules"
 import { SenderRuleForm } from "@/components/profile-sender-form"
-import {
-  hasReviewedSenderRule,
-  indexSenderRules,
-  type SenderRuleInput,
-} from "@/lib/sender-rule-change"
-import { createTextMatcher } from "@/lib/text-matcher"
+import { hasReviewedSenderRule, indexSenderRules } from "@/lib/sender-rule-change"
 import { NativeSelect } from "@/components/ui/native-select"
 import { Input } from "@/components/ui/input"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
@@ -38,11 +34,6 @@ export default function BlockedSection({
   onMailboxChange,
   allowedMailboxId,
   onAllowedMailboxChange,
-  onCreate,
-  onDelete,
-  onCreateAllowed,
-  onDeleteAllowed,
-  pending,
 }: {
   items: BlockedSender[]
   allowedItems: AllowedSender[]
@@ -53,13 +44,9 @@ export default function BlockedSection({
   onMailboxChange: (value: string) => void
   allowedMailboxId: string
   onAllowedMailboxChange: (value: string) => void
-  onCreate: (input: SenderRuleInput) => Promise<unknown>
-  onDelete: (id: string) => Promise<unknown>
-  onCreateAllowed: (input: SenderRuleInput) => Promise<unknown>
-  onDeleteAllowed: (id: string) => Promise<unknown>
-  pending: boolean
 }) {
   useUiLanguage()
+  const { pending, submit } = useSenderRules()
 
   const mailboxAddresses = React.useMemo(
     () => new Map(mailboxes.map(({ id, address }) => [id, address])),
@@ -91,11 +78,7 @@ export default function BlockedSection({
     if (!removal || removalDisabled || pending || removing.current) return
     removing.current = true
     try {
-      const remove = removal.allow ? onDeleteAllowed : onDelete
-      await remove(removal.item.id)
-      setRemoval(null)
-    } catch {
-      // 回查后仅允许对仍匹配的规则重试。
+      if (await submit(removal)) setRemoval(null)
     } finally {
       removing.current = false
     }
@@ -111,7 +94,7 @@ export default function BlockedSection({
           mailboxId={mailboxId}
           scope={scopeLabel(mailboxAddresses, mailboxId === "all" ? "" : mailboxId)}
           onMailboxChange={onMailboxChange}
-          onCreate={onCreate}
+          onCreate={(plan) => submit({ allow: false, plan })}
           busy={pending}
           checking={checking}
           uncertain={uncertain}
@@ -136,7 +119,7 @@ export default function BlockedSection({
           mailboxId={allowedMailboxId}
           scope={scopeLabel(mailboxAddresses, allowedMailboxId === "all" ? "" : allowedMailboxId)}
           onMailboxChange={onAllowedMailboxChange}
-          onCreate={onCreateAllowed}
+          onCreate={(plan) => submit({ allow: true, plan })}
           busy={pending}
           checking={checking}
           uncertain={uncertain}
@@ -215,15 +198,31 @@ function SenderRulesList({
     if (scope && scope !== "all") ids.add(scope)
     return [...ids]
   }, [items, mailboxAddresses, scope])
-  const filtered = React.useMemo(() => {
-    if (!query.trim() && scope === "all") return items
-    const matches = createTextMatcher(query)
-    return items.filter(
-      (item) =>
-        (scope === "all" || scope === item.mailboxId) &&
-        matches(item.email, item.reason, scopeLabel(mailboxAddresses, item.mailboxId))
-    )
-  }, [items, mailboxAddresses, query, scope])
+  const scopedItems = React.useMemo(
+    () => (scope === "all" ? items : items.filter((item) => item.mailboxId === scope)),
+    [items, scope]
+  )
+  const terms = React.useMemo(() => query.toLowerCase().match(/\S+/g) ?? [], [query])
+  const searching = terms.length > 0
+  const searchTexts = React.useMemo(() => {
+    if (!searching) return null
+    const labels = new Map<string, string>()
+    return scopedItems.map(({ email, reason, mailboxId }) => {
+      let label = labels.get(mailboxId)
+      if (label === undefined) {
+        label = scopeLabel(mailboxAddresses, mailboxId)
+        labels.set(mailboxId, label)
+      }
+      return [email, reason, label].join("\n").toLowerCase()
+    })
+  }, [mailboxAddresses, scopedItems, searching])
+  const filtered = React.useMemo(
+    () =>
+      searchTexts
+        ? scopedItems.filter((_, index) => terms.every((term) => searchTexts[index].includes(term)))
+        : scopedItems,
+    [scopedItems, searchTexts, terms]
+  )
   const pages = Math.max(1, Math.ceil(filtered.length / senderRulesPerPage))
   const currentPage = Math.min(page, pages)
   const start = (currentPage - 1) * senderRulesPerPage

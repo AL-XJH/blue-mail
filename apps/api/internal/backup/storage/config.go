@@ -46,6 +46,9 @@ var driveIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,256}$`)
 
 func ValidDriveID(id string) bool { return driveIDPattern.MatchString(id) }
 
+// ValidDestinationID accepts configuration IDs and historical recovery source IDs.
+func ValidDestinationID(id string) bool { return identifierPattern.MatchString(id) }
+
 type S3Config struct {
 	Endpoint           string `json:"endpoint"`
 	Region             string `json:"region"`
@@ -98,7 +101,7 @@ func (c Config) Validate() error {
 	}
 	ids := make(map[string]bool)
 	for _, d := range c.Destinations {
-		if !identifierPattern.MatchString(d.ID) || ids[d.ID] || strings.TrimSpace(d.Name) == "" || len(d.Name) > 128 || strings.IndexFunc(d.Name, unicode.IsControl) >= 0 {
+		if !ValidDestinationID(d.ID) || ids[d.ID] || strings.TrimSpace(d.Name) == "" || len(d.Name) > 128 || strings.IndexFunc(d.Name, unicode.IsControl) >= 0 {
 			return errors.New("destination IDs must be unique; invalid ID or name")
 		}
 		ids[d.ID] = true

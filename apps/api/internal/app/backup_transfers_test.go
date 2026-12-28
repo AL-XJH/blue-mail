@@ -312,11 +312,12 @@ func partialTransferFixture(t *testing.T) (*App, backupJob, string) {
 		{DestinationID: first.ID, State: "succeeded", CompletedAt: &now, ObjectKey: "synthetic/receipt.age", RecoveryIndexState: "succeeded"},
 		{DestinationID: second.ID, State: "failed", ErrorCode: "network_error"},
 	}
-	if err := a.finishBackupUpload(ctx, *lease, results, "upload_failed"); err != nil {
+	retention := []backupRetentionResult{{DestinationID: first.ID, Deleted: 2, ErrorCode: "retention_delete_failed"}}
+	if err := a.finishBackupUpload(ctx, *lease, results, "upload_failed", retention); err != nil {
 		t.Fatal(err)
 	}
 	job, _, err = a.backupReadJob(ctx, job.ID)
-	if err != nil || !canResumeBackupUpload(job) {
+	if err != nil || !canResumeBackupUpload(job) || len(job.Retention) != 1 {
 		t.Fatal("expected resumable job", err)
 	}
 	_, vault, err := a.loadBackupDestinationState(ctx)
@@ -343,6 +344,9 @@ func TestBackupResumePreflightFailureKeepsReceipts(t *testing.T) {
 	after, _, err := a.backupReadJob(ctx, job.ID)
 	if err != nil || after.Status != "partial" || after.ErrorCode != "artifact_unavailable" || jsonEncode(after.Results) != jsonEncode(job.Results) {
 		t.Fatalf("resume lost prior results, status=%s code=%s results=%v err=%v", after.Status, after.ErrorCode, after.Results, err)
+	}
+	if len(after.Retention) != 1 || after.Retention[0] != job.Retention[0] {
+		t.Fatal("failed resume lost prior retention outcome")
 	}
 }
 
@@ -434,6 +438,27 @@ func runPartialTransferResume(t *testing.T, a *App, job backupJob, revision stri
 	finished, _, err := a.backupReadJob(ctx, job.ID)
 	if err != nil || finished.Status != "succeeded" || len(finished.Results) != 2 || jsonEncode(finished.Results[0]) != jsonEncode(job.Results[0]) || finished.Results[1].ObjectKey != "synthetic/resumed.age" {
 		t.Fatal("resume did not persist both receipts", finished.Status, err)
+	}
+}
+
+func TestBackupResumePreservesRetentionWarnings(t *testing.T) {
+	a, job, revision := partialTransferFixture(t)
+	runPartialTransferResume(t, a, job, revision)
+	after, _, err := a.backupReadJob(t.Context(), job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	view := backupJobResponse(after)
+	if len(view.Retention) != 1 || view.Retention[0] != job.Retention[0] {
+		t.Fatal("resume dropped historical deletion count or warning", view.Retention)
+	}
+	filter := backupHistoryFilter{destinationID: job.Results[0].DestinationID, retentionState: "warning"}
+	if !filter.matchesExceptStatus(after) {
+		t.Fatal("warning no longer visible in history")
+	}
+	filter.destinationID = job.Results[1].DestinationID
+	if filter.matchesExceptStatus(after) {
+		t.Fatal("warning moved to retried target")
 	}
 }
 

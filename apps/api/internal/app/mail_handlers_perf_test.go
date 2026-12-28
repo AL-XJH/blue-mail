@@ -109,16 +109,16 @@ func TestOpenLocalMailBoundsShareQueries(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &msg); rec.Code != http.StatusOK || err != nil || msg.BodyText != "body text" || len(msg.Attachments) != 0 || len(msg.Labels) != 2 || msg.Labels[0].Name != "first" || msg.Labels[1].Name != "last" {
 		t.Fatalf("status=%d err=%v body=%s", rec.Code, err, rec.Body.String())
 	}
-	if got := queries.Swap(0); got != 6 {
-		t.Fatalf("shared detail issued %d queries, want 6", got)
+	if got := queries.Swap(0); got != 4 {
+		t.Fatalf("shared detail issued %d queries, want 4", got)
 	}
 	rec = request(true)
 	var page mailMessagePage
 	if err := json.Unmarshal(rec.Body.Bytes(), &page); rec.Code != http.StatusOK || err != nil || len(page.Items) != 4 || len(page.Items[0].Labels) != 2 {
 		t.Fatalf("status=%d err=%v body=%s", rec.Code, err, rec.Body.String())
 	}
-	if got := queries.Load(); got != 6 {
-		t.Fatalf("shared thread detail issued %d queries, want 6", got)
+	if got := queries.Load(); got != 4 {
+		t.Fatalf("shared thread detail issued %d queries, want 4", got)
 	}
 }
 
@@ -201,4 +201,82 @@ func BenchmarkSaveDraftTokenRetry(b *testing.B) {
 		}
 	}
 	b.ReportMetric(float64(queries.Load())/float64(b.N), "queries/op")
+}
+
+func seedSyncMailboxes(tb testing.TB, n int) (*App, string, []string) {
+	tb.Helper()
+	a := benchNewApp(tb)
+	stopTestWorkers(a)
+	owner := benchUser(tb, a).ID
+	if _, err := a.db.Exec(`WITH RECURSIVE numbers(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM numbers WHERE i<?)
+ INSERT INTO mailboxes(id,user_id,domain_id,address,local_part,display_name,password_hash,created_at,updated_at)
+ SELECT 'sync-'||i,user_id,domain_id,'sync-'||i||'@example.test','sync-'||i,'Sync',password_hash,'',''
+ FROM (SELECT * FROM mailboxes LIMIT 1) CROSS JOIN numbers`, n); err != nil {
+		tb.Fatal(err)
+	}
+	ids := make([]string, n)
+	for i := range ids {
+		ids[i] = fmt.Sprintf("sync-%d", i+1)
+	}
+	return a, owner, ids
+}
+
+func BenchmarkMailSyncAudience(b *testing.B) {
+	a, owner, ids := seedSyncMailboxes(b, 128)
+	queries := countMailQueries(b, a)
+	for _, tc := range []struct {
+		name      string
+		n         int
+		listening bool
+	}{{"idle", 1, false}, {"single", 1, true}, {"batch", 128, true}} {
+		b.Run(tc.name, func(b *testing.B) {
+			batch := ids[:tc.n]
+			if tc.listening {
+				_, stop := a.subscribeSyncEvents(owner)
+				defer stop()
+			}
+			queries.Store(0)
+			for b.Loop() {
+				a.publishSyncEventForMailboxes(b.Context(), batch)
+			}
+			b.ReportMetric(float64(queries.Load())/float64(b.N), "queries/op")
+		})
+	}
+}
+
+func TestMailSyncAudienceBatchesLiveRecipients(t *testing.T) {
+	a, owner, ids := seedSyncMailboxes(t, 501)
+	for _, q := range []string{
+		`INSERT INTO users(id,email,display_name,role,password_hash,created_at,updated_at)
+ SELECT id,id||'@example.test','Viewer','user','','','' FROM mailboxes WHERE id IN ('sync-1','sync-2','sync-3')`,
+		`INSERT INTO mailbox_shares(id,mailbox_id,owner_user_id,shared_with_user_id,scope,left_at,expires_at,created_at,updated_at)
+ SELECT id,id,user_id,id,'all',CASE WHEN id='sync-1' THEN 'left' END,CASE WHEN id='sync-2' THEN '2000-01-01' END,'',''
+ FROM mailboxes WHERE id IN ('sync-1','sync-2','sync-3')`,
+		`UPDATE mailboxes SET user_id='sync-1' WHERE id='sync-501'`,
+	} {
+		if _, err := a.db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	queries := countMailQueries(t, a)
+	a.publishSyncEventForMailboxes(t.Context(), ids)
+	if queries.Load() != 0 {
+		t.Fatal("queried audience without subscribers")
+	}
+	users, err := a.usersForMailboxes(t.Context(), append(ids[:500:500], "missing", ids[2]))
+	if err != nil || len(users) != 2 || queries.Load() != 2 {
+		t.Fatalf("users=%v queries=%d err=%v", users, queries.Load(), err)
+	}
+	for _, id := range []string{owner, "sync-3"} {
+		if _, ok := users[id]; !ok {
+			t.Fatalf("missing %s", id)
+		}
+	}
+	events, stop := a.subscribeSyncEvents("sync-1")
+	defer stop()
+	queries.Store(0)
+	a.publishSyncEventForMailboxes(t.Context(), ids)
+	if len(events) != 1 || queries.Load() != 2 {
+		t.Fatalf("events=%d queries=%d", len(events), queries.Load())
+	}
 }

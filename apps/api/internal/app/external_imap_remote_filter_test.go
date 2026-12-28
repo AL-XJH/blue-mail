@@ -104,4 +104,16 @@ func TestExternalIMAPRemoteListForwardsFilterAndStarredFlag(t *testing.T) {
 	if client.gotFilter != "unread" || client.gotQuery != "invoice" {
 		t.Fatalf("remote list forwarded filter=%q query=%q, want unread/invoice", client.gotFilter, client.gotQuery)
 	}
+	for _, query := range []string{"subject:%00", "from:%ff"} {
+		client.gotQuery = "no remote call"
+		if code := admin.do("GET", "/api/mail/external-accounts/"+accountID+"/messages?q="+query, nil, nil); code != http.StatusBadRequest || client.gotQuery != "no remote call" {
+			t.Fatalf("invalid search status=%d query=%q", code, client.gotQuery)
+		}
+	}
+	for _, cursor := range []string{"uid:0", "uid:bad", "4294967296", "-1", "uid:"} {
+		client.gotQuery = "no remote call"
+		if code := admin.do("GET", "/api/mail/external-accounts/"+accountID+"/messages?cursor="+cursor, nil, nil); code != http.StatusBadRequest || client.gotQuery != "no remote call" {
+			t.Fatalf("cursor=%q status=%d query=%q", cursor, code, client.gotQuery)
+		}
+	}
 }

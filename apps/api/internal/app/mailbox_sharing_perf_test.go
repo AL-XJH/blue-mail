@@ -71,7 +71,7 @@ func TestMailboxShareScopeBatches(t *testing.T) {
 		t.Errorf("scope validation and save used %+v", *counts)
 	}
 	share := &MailboxShare{ID: "share"}
-	if err := a.loadMailboxShareScopes(ctx, []*MailboxShare{share}); err != nil || !slices.Equal(share.FolderIDs, folders) || !slices.Equal(share.LabelIDs, labels) {
+	if err := loadMailboxShareScopesWith(ctx, a.db, []*MailboxShare{share}); err != nil || !slices.Equal(share.FolderIDs, folders) || !slices.Equal(share.LabelIDs, labels) {
 		t.Fatalf("scope round trip failed: %v", err)
 	}
 	for _, test := range []mailboxShareRequest{
@@ -179,4 +179,128 @@ func TestMailboxSharedLabelList(t *testing.T) {
 	if w.Code != http.StatusInternalServerError || json.Unmarshal(w.Body.Bytes(), &failure) != nil || failure.Error != "failed to load labels" || len(failure.Items) != 0 || counts.reads > 4 {
 		t.Fatalf("missing share labels: status=%d reads=%d body=%s", w.Code, counts.reads, w.Body.String())
 	}
+}
+
+func BenchmarkMailboxShareAudit(b *testing.B) {
+	a, counts := countedAdminApp(b)
+	owner := benchUser(b, a)
+	mb, scope := seedShareScopes(b, a)
+	tx, err := a.db.Begin()
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer tx.Rollback()
+	if err := saveMailboxShareScopes(b.Context(), tx, "share", scope.FolderIDs, scope.LabelIDs); err != nil {
+		b.Fatal(err)
+	}
+	a.addMailboxShareAudit(b.Context(), tx, "share", mb, owner.ID, "created", nil)
+	if err := tx.Commit(); err != nil {
+		b.Fatal(err)
+	}
+	req := withChiParam(benchHandlerReq(b, owner, "/api/me/mailbox-shares/share/audit"), "id", "share")
+	*counts = adminSQLCounts{}
+	for b.Loop() {
+		w := httptest.NewRecorder()
+		a.handleMailboxShareAudit(w, req)
+		if w.Code != 200 || w.Body.Len() < 50 {
+			b.Fatal(w.Code)
+		}
+	}
+	b.ReportMetric(float64(counts.reads)/float64(b.N), "reads/op")
+}
+
+func TestMailboxShareAuditOwnerSnapshot(t *testing.T) {
+	a, counts := countedAdminApp(t)
+	owner := benchUser(t, a)
+	viewer := &User{ID: "viewer"}
+	mb, _ := seedShareScopes(t, a)
+	read := func(user *User, want int) []MailboxShareAuditEvent {
+		t.Helper()
+		req := withChiParam(benchHandlerReq(t, user, "/api/me/mailbox-shares/share/audit"), "id", "share")
+		*counts = adminSQLCounts{}
+		w := httptest.NewRecorder()
+		a.handleMailboxShareAudit(w, req)
+		var out struct{ Items []MailboxShareAuditEvent }
+		if w.Code != want || counts.reads != 1 || json.Unmarshal(w.Body.Bytes(), &out) != nil || (out.Items != nil) != (want == 200) {
+			t.Fatalf("status=%d reads=%d response=%s", w.Code, counts.reads, w.Body.String())
+		}
+		return out.Items
+	}
+	if len(read(owner, 200)) != 0 {
+		t.Fatal("expected empty audit history")
+	}
+	if _, err := a.db.Exec(`INSERT INTO mailbox_share_audit_events(id,share_id,mailbox_id,actor_user_id,actor_email,event,details_json,created_at) VALUES
+ ('old','share',?,'viewer','','created','{}','2026-01-01T00:00:00Z'),
+ ('new','share',?,NULL,'former@example.test','revoked','{"reason":"test"}','2026-01-02T00:00:00Z')`, mb, mb); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.db.Exec("UPDATE mailbox_shares SET revoked_at='2026-01-02T00:00:00Z' WHERE id='share'"); err != nil {
+		t.Fatal(err)
+	}
+	events := read(owner, 200)
+	if len(events) != 2 || events[0].ID != "new" || events[0].ActorEmail != "former@example.test" || events[0].Details["reason"] != "test" || events[1].ActorEmail != "viewer@example.test" {
+		t.Fatal(events)
+	}
+	read(viewer, 404)
+	if _, err := a.db.Exec("UPDATE mailboxes SET user_id='viewer' WHERE id=?", mb); err != nil {
+		t.Fatal(err)
+	}
+	read(owner, 404)
+	read(viewer, 404)
+}
+
+func BenchmarkMailboxShareList(b *testing.B) {
+	a, counts := countedAdminApp(b)
+	owner := seedExpiringShares(b, a, 100)
+	req := benchHandlerReq(b, &User{ID: owner}, "/api/me/mailbox-shares")
+	*counts = adminSQLCounts{}
+	for b.Loop() {
+		w := httptest.NewRecorder()
+		a.handleListMailboxShares(w, req)
+		if w.Code != 200 || w.Body.Len() < 10000 {
+			b.Fatal(w.Code, w.Body.Len())
+		}
+	}
+	b.ReportMetric(float64(counts.reads)/float64(b.N), "reads/op")
+}
+
+func TestMailboxShareScopeListBatches(t *testing.T) {
+	a, counts := countedAdminApp(t)
+	owner := seedExpiringShares(t, a, 500)
+	seedShareScopes(t, a)
+	if _, err := a.db.Exec(`UPDATE mailbox_shares SET scope='custom' WHERE id='share-view99';
+	UPDATE folders SET sort_order=-1 WHERE id='f001';
+	UPDATE mail_labels SET sort_order=-1 WHERE id='l002';
+	INSERT INTO mailbox_share_folders VALUES ('share','f000'),('share','f001'),('share-view99','f002');
+	INSERT INTO mailbox_share_labels VALUES ('share','l001'),('share','l002'),('share-view99','l000')`); err != nil {
+		t.Fatal(err)
+	}
+	read := func(user string, want, queries int) []MailboxShare {
+		t.Helper()
+		w := httptest.NewRecorder()
+		*counts = adminSQLCounts{}
+		a.handleListMailboxShares(w, benchHandlerReq(t, &User{ID: user}, "/api/me/mailbox-shares"))
+		var page struct{ Items []MailboxShare }
+		if w.Code != 200 || counts.reads != queries || json.Unmarshal(w.Body.Bytes(), &page) != nil || page.Items == nil || len(page.Items) != want {
+			t.Fatalf("status=%d reads=%d got %d shares", w.Code, counts.reads, len(page.Items))
+		}
+		return page.Items
+	}
+	read("viewer", 0, 1)
+	for _, item := range read(owner, 501, 3) {
+		folders, labels := []string{}, []string{}
+		switch item.ID {
+		case "share":
+			folders, labels = []string{"f001", "f000"}, []string{"l002", "l001"}
+		case "share-view99":
+			folders, labels = []string{"f002"}, []string{"l000"}
+		}
+		if item.FolderIDs == nil || item.LabelIDs == nil || item.FolderNames == nil || item.LabelNames == nil || !slices.Equal(item.FolderIDs, folders) || !slices.Equal(item.FolderNames, folders) || !slices.Equal(item.LabelIDs, labels) || !slices.Equal(item.LabelNames, labels) {
+			t.Fatalf("wrong scopes for %s", item.ID)
+		}
+	}
+	if _, err := a.db.Exec("DELETE FROM mailbox_shares WHERE scope='all'"); err != nil {
+		t.Fatal(err)
+	}
+	read(owner, 2, 2)
 }

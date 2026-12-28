@@ -54,12 +54,60 @@ func TestSignatureWritesUseCurrentMailboxAndDefaults(t *testing.T) {
 				path, body, want = "/signatures", jsonEncode(map[string]any{"name": "created", "content": "text", "mailboxId": box.ID, "isDefault": true}), 404
 			}
 			w := httptest.NewRecorder()
-			router.ServeHTTP(w, adminMutationRequest(owner, path, body))
+			req := adminMutationRequest(owner, path, body)
+			cookie, err := a.insertSession(req, a.db, owner.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.AddCookie(cookie)
+			router.ServeHTTP(w, req)
 			var local, global int
 			var current, content string
-			err := a.db.QueryRow("SELECT COUNT(CASE WHEN mailbox_id=? AND is_default=1 THEN 1 END),COUNT(CASE WHEN mailbox_id='' AND is_default=1 THEN 1 END),COALESCE(MAX(CASE WHEN mailbox_id=? AND is_default=1 THEN id END),''),MAX(CASE WHEN id='first' THEN content END) FROM mail_signatures WHERE user_id=?", box.ID, box.ID, owner.ID).Scan(&local, &global, &current, &content)
+			err = a.db.QueryRow("SELECT COUNT(CASE WHEN mailbox_id=? AND is_default=1 THEN 1 END),COUNT(CASE WHEN mailbox_id='' AND is_default=1 THEN 1 END),COALESCE(MAX(CASE WHEN mailbox_id=? AND is_default=1 THEN id END),''),MAX(CASE WHEN id='first' THEN content END) FROM mail_signatures WHERE user_id=?", box.ID, box.ID, owner.ID).Scan(&local, &global, &current, &content)
 			if err != nil || local != 1 || global != 1 || current != wantDefault || w.Code != want || scenario == "rename" && content != "new" {
 				t.Fatalf("status=%d want=%d defaults=%d/%d current=%s content=%s err=%v", w.Code, want, local, global, current, content, err)
+			}
+		})
+	}
+}
+
+func TestSignatureDefaultSwitchRejectsPartialWrites(t *testing.T) {
+	const path = "/api/me/signatures"
+	for _, tc := range []struct {
+		name, trigger, operation string
+		body                     map[string]any
+	}{
+		{"create-keeps-old-default", "BEFORE UPDATE ON mail_signatures WHEN NEW.is_default=0 BEGIN SELECT RAISE(IGNORE); END", "create", map[string]any{"name": "new", "content": "new", "isDefault": true}},
+		{"switch-ignores-target", "BEFORE UPDATE ON mail_signatures WHEN NEW.is_default=1 BEGIN SELECT RAISE(IGNORE); END", "default", nil},
+		{"edit-loses-content", "AFTER UPDATE OF content ON mail_signatures BEGIN UPDATE mail_signatures SET content='other' WHERE id=NEW.id; END", "edit", map[string]any{"content": "changed", "isDefault": true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, client, _ := newAdminPaginationTest(t)
+			create := func(name string, def bool) MailSignature {
+				t.Helper()
+				var sig MailSignature
+				if code := client.do("POST", path, map[string]any{"name": name, "content": "original", "isDefault": def}, &sig); code != 201 {
+					t.Fatal(code)
+				}
+				return sig
+			}
+			first, second := create("first", true), create("second", false)
+			if _, err := a.db.Exec("CREATE TRIGGER incomplete_signature " + tc.trigger); err != nil {
+				t.Fatal(err)
+			}
+			target := path
+			if tc.operation != "create" {
+				target += "/" + second.ID
+			}
+			if tc.operation == "default" {
+				target += "/default"
+			}
+			if code := client.do("POST", target, tc.body, nil); code != 500 {
+				t.Errorf("partial save status=%d", code)
+			}
+			var out struct{ Items []MailSignature }
+			if code := client.do("GET", path, nil, &out); code != 200 || len(out.Items) != 2 || out.Items[0] != first || out.Items[1] != second {
+				t.Errorf("partial save changed defaults or content, status=%d", code)
 			}
 		})
 	}

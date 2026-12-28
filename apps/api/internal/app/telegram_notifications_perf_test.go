@@ -49,8 +49,8 @@ func TestTelegramManualCooldownUsesIndexedTimestampRange(t *testing.T) {
 	if err := rows.Err(); err != nil {
 		t.Fatal(err)
 	}
-	if detail := strings.Join(plan, " | "); !strings.Contains(detail, "idx_telegram_notification_outbox_user") {
-		t.Fatalf("cooldown query did not use user/created_at index: %s", detail)
+	if detail := strings.Join(plan, " | "); !strings.Contains(detail, "USING COVERING INDEX idx_telegram_cooldown") || !strings.Contains(detail, "message_id=? AND created_at>?") {
+		t.Fatalf("cooldown query did not seek the message and time range in the covering index: %s", detail)
 	}
 }
 
@@ -90,6 +90,37 @@ func BenchmarkTelegramManualCooldown(b *testing.B) {
 		}
 		b.ReportMetric(float64(calls.Load())/float64(b.N), "sql/op")
 	})
+}
+
+func BenchmarkTelegramManualCooldownSparseMessage(b *testing.B) {
+	a := benchNewApp(b)
+	var userID, mailboxID string
+	if err := a.db.QueryRowContext(b.Context(), `SELECT user_id,id FROM mailboxes LIMIT 1`).Scan(&userID, &mailboxID); err != nil {
+		b.Fatal(err)
+	}
+	now := a.now().UTC()
+	if _, err := a.db.Exec(`WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<50000)
+ INSERT INTO telegram_notification_outbox(id,event_key,user_id,mailbox_id,message_id,rule_id,payload_json,next_attempt_at,created_at,updated_at)
+ SELECT 'sparse-'||i,'sparse-'||i,?,?,CASE WHEN i=1 THEN 'target' ELSE 'other-'||i END,'rule','{}',?,?,? FROM seq`,
+		userID, mailboxID, queueTimestamp(now), queueTimestamp(now), queueTimestamp(now)); err != nil {
+		b.Fatal(err)
+	}
+	calls := countDeliverySQL(b, a)
+	for _, id := range []string{"target", "missing"} {
+		b.Run(id, func(b *testing.B) {
+			calls.Store(0)
+			var want time.Duration
+			if id == "target" {
+				want = telegramNotificationManualCooldown
+			}
+			for b.Loop() {
+				if remaining, err := a.telegramManualCooldownRemaining(b.Context(), userID, id, now); err != nil || remaining != want {
+					b.Fatalf("cooldown=%s want=%s err=%v", remaining, want, err)
+				}
+			}
+			b.ReportMetric(float64(calls.Load())/float64(b.N), "sql/op")
+		})
+	}
 }
 
 func BenchmarkTelegramOutboxIdlePoll(b *testing.B) {
@@ -244,5 +275,47 @@ func TestTelegramBackfillSkipsBodyAndManualResendKeepsLink(t *testing.T) {
 	var url, body string
 	if err := a.db.QueryRow(`SELECT json_extract(payload_json,'$.url'),json_extract(payload_json,'$.body') FROM telegram_notification_outbox WHERE message_id=?`, id).Scan(&url, &body); err != nil || !strings.Contains(url, "externalAccountId="+account.ID) || body != "manual body" {
 		t.Fatalf("link=%q body=%q err=%v", url, body, err)
+	}
+}
+
+func seedTelegramRuleReplay(tb testing.TB, a *App) (string, string, string) {
+	tb.Helper()
+	user, mailbox, id := seedTelegramBackfill(tb, a)
+	if _, err := a.db.Exec("UPDATE messages SET received_at=? WHERE id=?", queueTimestamp(a.now()), id); err != nil {
+		tb.Fatal(err)
+	}
+	if added, err := a.enqueueTelegramNotification(tb.Context(), user, mailbox, id, "rule", false); !added || err != nil {
+		tb.Fatalf("first enqueue added=%t err=%v", added, err)
+	}
+	return user, mailbox, id
+}
+
+func BenchmarkTelegramRuleReplay(b *testing.B) {
+	a := benchNewApp(b)
+	calls := countDeliverySQL(b, a)
+	user, mailbox, id := seedTelegramRuleReplay(b, a)
+	calls.Store(0)
+	for b.Loop() {
+		if added, err := a.enqueueTelegramNotification(b.Context(), user, mailbox, id, "rule", false); added || err != nil {
+			b.Fatalf("replay added=%t err=%v", added, err)
+		}
+	}
+	b.ReportMetric(float64(calls.Load())/float64(b.N), "sql/op")
+}
+
+func TestTelegramRuleReplaySkipsBody(t *testing.T) {
+	a := newTestApp(t)
+	calls := countDeliverySQL(t, a)
+	user, mailbox, id := seedTelegramRuleReplay(t, a)
+	for _, tc := range []struct {
+		rule  string
+		added bool
+		sql   int64
+	}{{"rule", false, 2}, {"other", true, 4}} {
+		calls.Store(0)
+		added, err := a.enqueueTelegramNotification(t.Context(), user, mailbox, id, tc.rule, false)
+		if err != nil || added != tc.added || calls.Load() != tc.sql {
+			t.Fatalf("rule=%s added=%t SQL=%d err=%v", tc.rule, added, calls.Load(), err)
+		}
 	}
 }

@@ -21,14 +21,15 @@ var ErrPartialFailure = errors.New("one or more backup destinations did not succ
 var ErrRecoveryIndexFailure = errors.New("encrypted backup uploaded but its independent recovery index was not confirmed")
 
 type Options struct {
-	Concurrency        int
-	Attempts           int
-	AttemptTimeout     time.Duration
-	MaxBytes           int64
-	SpoolDir           string
-	Checkpoints        CheckpointStore
-	RecoveryIndexKey   []byte                              `json:"-"`
-	RecoveryIndexGuard func(context.Context, string) error `json:"-"`
+	Concurrency           int
+	Attempts              int
+	AttemptTimeout        time.Duration
+	MaxBytes              int64
+	ExpectedDownloadBytes int64 // Optional exact ciphertext length from a trusted receipt.
+	SpoolDir              string
+	Checkpoints           CheckpointStore
+	RecoveryIndexKey      []byte                              `json:"-"`
+	RecoveryIndexGuard    func(context.Context, string) error `json:"-"`
 }
 
 func DefaultOptions() Options {

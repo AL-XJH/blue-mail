@@ -1,6 +1,7 @@
 package app
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -298,5 +299,50 @@ func assertLoginChallengeRolledBack(t *testing.T, a *App, id string) {
 	err := a.db.QueryRow("SELECT (SELECT COUNT(*) FROM sessions),(SELECT COUNT(*) FROM login_challenges),two_factor_last_counter,(SELECT COUNT(*) FROM login_rate_limits) FROM users WHERE id=?", id).Scan(&sessions, &challenges, &counter, &failures)
 	if err != nil || sessions != 0 || challenges != 1 || counter != 0 || failures != 0 {
 		t.Fatalf("sessions=%d challenges=%d counter=%d failures=%d err=%v", sessions, challenges, counter, failures, err)
+	}
+}
+
+func TestTwoFactorLoginReturnsCurrentAccountAndGrants(t *testing.T) {
+	for _, provider := range []string{"password", "linuxdo"} {
+		t.Run(provider, func(t *testing.T) {
+			a := newTestApp(t)
+			stopTestWorkers(a)
+			if provider == "linuxdo" {
+				enableLinuxDoForTest(a, false, &fakeLinuxDoOAuthClient{})
+			}
+			now := a.now()
+			a.setNow(func() time.Time { return now })
+			seed := seedTwoFactorLogin(t, a)
+			token, err := a.createLoginChallenge(t.Context(), "target")
+			if err != nil {
+				t.Fatal(err)
+			}
+			code, err := generateTOTP(seed, now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			instance := interleaveBeforeTransaction(t, a, func() {
+				if _, err := a.db.Exec("UPDATE users SET display_name='Fresh',mailbox_quota_bonus=1 WHERE id='target'; DELETE FROM user_permission_groups WHERE user_id='target' AND group_id='group001'"); err != nil {
+					t.Fatal(err)
+				}
+			})
+			var w *httptest.ResponseRecorder
+			if provider == "linuxdo" {
+				w = serveLinuxDoRequest(t, instance, http.MethodPost, "/api/auth/linuxdo/2fa", map[string]string{"code": code}, &http.Cookie{Name: a.linuxDoCookieName("2fa"), Value: token})
+			} else {
+				w = submitLoginChallenge(instance, token, code)
+			}
+			var out struct{ User User }
+			if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &out) != nil {
+				t.Fatalf("status=%d", w.Code)
+			}
+			if u := &out.User; u.DisplayName != "Fresh" || u.MailboxQuotaBonus != 1 || len(u.PermissionGroupIDs) != 1 || userHasPermission(u, PermissionUsersView) {
+				t.Fatal("login returned stale account data or grants")
+			}
+			var count int
+			if err := a.db.QueryRow("SELECT COUNT(*) FROM sessions WHERE user_id='target'").Scan(&count); err != nil || count != 1 {
+				t.Fatalf("sessions=%d err=%v", count, err)
+			}
+		})
 	}
 }

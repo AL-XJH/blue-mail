@@ -83,12 +83,19 @@ func (a *aliDNS) call(ctx context.Context, action string, params map[string]stri
 	target := a.endpoint + "?" + canonicalQuery(query) + "&Signature=" + rfc3986Escape(signature)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 	if err != nil {
-		return err
+		return errors.New("创建阿里云 DNS 请求失败")
 	}
 	req.Header.Set("Accept", "application/json")
 	resp, err := a.client.Do(req)
 	if err != nil {
-		return fmt.Errorf("请求阿里云 DNS 失败: %w", err)
+		// net/http includes the full signed query in transport errors. These
+		// errors are persisted as the last issuance error and shown to admins.
+		for _, cause := range []error{context.Canceled, context.DeadlineExceeded} {
+			if errors.Is(err, cause) {
+				return fmt.Errorf("请求阿里云 DNS 失败: %w", cause)
+			}
+		}
+		return errors.New("请求阿里云 DNS 失败，请检查网络连接")
 	}
 	defer resp.Body.Close()
 	data, err := readResponse(resp)

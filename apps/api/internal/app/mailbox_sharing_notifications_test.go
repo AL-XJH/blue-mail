@@ -3,11 +3,16 @@ package app
 import (
 	"encoding/json"
 	"fmt"
+	"log/slog"
+	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/go-chi/chi/v5"
 )
 
 func seedExpiringShares(tb testing.TB, a *App, count int) string {
@@ -280,6 +285,140 @@ func TestExpiringSharePollIndexes(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestExpiringShareNotificationsRecheckBatch(t *testing.T) {
+	a, _ := countedAdminApp(t)
+	owner := seedExpiringShares(t, a, 5)
+	assertExpiringShareNotificationBatchRechecked(t, a, owner)
+}
+
+func TestExpiringShareNotificationsExternalDatabases(t *testing.T) {
+	forEachExternalShareDatabase(t, func(t *testing.T, a *App) {
+		now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+		a.setNow(func() time.Time { return now })
+		for _, stmt := range []string{
+			"CREATE TEMPORARY TABLE mailboxes (id VARCHAR(64) PRIMARY KEY, user_id VARCHAR(64), address VARCHAR(320))",
+			"CREATE TEMPORARY TABLE mailbox_shares (id VARCHAR(64) PRIMARY KEY, mailbox_id VARCHAR(64), owner_user_id VARCHAR(64), shared_with_user_id VARCHAR(64), expires_at VARCHAR(35), revoked_at VARCHAR(35), left_at VARCHAR(35))",
+			testNotificationTable,
+			"INSERT INTO mailboxes VALUES ('mailbox','owner','owner@example.test')",
+		} {
+			if _, err := a.db.Exec(stmt); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for i := 1; i <= 5; i++ {
+			id := fmt.Sprintf("view%d", i)
+			if _, err := a.db.Exec("INSERT INTO mailbox_shares(id,mailbox_id,owner_user_id,shared_with_user_id,expires_at) VALUES(?,'mailbox','owner',?,?)", "share-"+id, id, queueTimestamp(now.Add(7*24*time.Hour))); err != nil {
+				t.Fatal(err)
+			}
+		}
+		assertExpiringShareNotificationBatchRechecked(t, a, "owner")
+	})
+}
+
+const testNotificationTable = "CREATE TEMPORARY TABLE user_notifications (id VARCHAR(64) PRIMARY KEY, user_id VARCHAR(64), type VARCHAR(64), title VARCHAR(255), body TEXT, data_json TEXT, dedupe_key VARCHAR(255) UNIQUE, created_at VARCHAR(35), read_at VARCHAR(35))"
+
+func forEachExternalShareDatabase(t *testing.T, test func(*testing.T, *App)) {
+	t.Helper()
+	for _, db := range []struct{ driver, env string }{
+		{databaseDriverPostgres, "BLUE_MAIL_TEST_SHARE_POSTGRES_DSN"},
+		{databaseDriverMySQL, "BLUE_MAIL_TEST_SHARE_MYSQL_DSN"},
+	} {
+		t.Run(db.driver, func(t *testing.T) {
+			dsn := os.Getenv(db.env)
+			if dsn == "" {
+				t.Skip("isolated test database not configured")
+			}
+			cfg := Config{DBDriver: db.driver, DBDSN: dsn}
+			pool, err := openDatabase(t.Context(), cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = pool.Close() })
+			pool.SetMaxOpenConns(1)
+			a := newTestAppWithConfigValue(cfg)
+			a.db, a.log = pool, slog.Default()
+			test(t, a)
+		})
+	}
+}
+
+func TestShareNotificationReadIsIdempotent(t *testing.T) {
+	check := func(t *testing.T, a *App) {
+		t.Helper()
+		if _, err := a.db.Exec(testNotificationTable); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.db.Exec("INSERT INTO user_notifications (id,user_id,type,title,body,data_json,created_at) VALUES ('notice','owner','test','test','test','{}','')"); err != nil {
+			t.Fatal(err)
+		}
+		now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+		a.setNow(func() time.Time { return now })
+		mux := chi.NewRouter()
+		mux.Post("/notifications/{id}/read", a.handleReadNotification)
+		mark := func(user, id string, want int) {
+			t.Helper()
+			r := benchHandlerReq(t, &User{ID: user}, "/notifications/"+id+"/read")
+			r.Method = http.MethodPost
+			w := httptest.NewRecorder()
+			mux.ServeHTTP(w, r)
+			if w.Code != want {
+				t.Fatalf("read returned %d, want %d", w.Code, want)
+			}
+		}
+		mark("other", "notice", http.StatusNotFound)
+		mark("owner", "missing", http.StatusNotFound)
+		mark("owner", "notice", http.StatusOK)
+		mark("owner", "notice", http.StatusOK)
+		firstRead := now
+		now = now.Add(time.Minute)
+		mark("owner", "notice", http.StatusOK)
+		var stored string
+		if err := a.db.QueryRow("SELECT read_at FROM user_notifications WHERE id='notice'").Scan(&stored); err != nil || !parseTime(stored).Equal(firstRead) {
+			t.Fatalf("first read time changed: %q, %v", stored, err)
+		}
+	}
+	t.Run("sqlite", func(t *testing.T) {
+		a, _ := countedAdminApp(t)
+		check(t, a)
+	})
+	forEachExternalShareDatabase(t, check)
+}
+
+func assertExpiringShareNotificationBatchRechecked(t *testing.T, a *App, owner string) {
+	t.Helper()
+	start := a.now()
+	renewed := queueTimestamp(start.Add(2 * 24 * time.Hour))
+	if _, err := a.db.Exec("UPDATE mailbox_shares SET expires_at=? WHERE shared_with_user_id='view4'", queueTimestamp(start.Add(time.Second))); err != nil {
+		t.Fatal(err)
+	}
+	// The poll has released its read connection and is about to insert the batch.
+	calls := 0
+	a.setNow(func() time.Time {
+		calls++
+		if calls == 1 {
+			return start
+		}
+		if calls == 2 {
+			if _, err := a.db.Exec("UPDATE mailbox_shares SET revoked_at=CASE WHEN shared_with_user_id='view1' THEN ? END, left_at=CASE WHEN shared_with_user_id='view2' THEN ? END, expires_at=CASE WHEN shared_with_user_id='view3' THEN ? ELSE expires_at END", queueTimestamp(start), queueTimestamp(start), renewed); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return start.Add(time.Second)
+	})
+	check := func(want int) {
+		t.Helper()
+		a.generateExpiringShareNotifications(t.Context(), owner)
+		var total, valid int
+		err := a.db.QueryRow("SELECT COUNT(*),COUNT(CASE WHEN dedupe_key IN (?,?) THEN 1 END) FROM user_notifications WHERE type='mailbox_share_expiring'", "share-expiring:share-view5:"+queueTimestamp(start.Add(7*24*time.Hour))+":"+owner, "share-expiring:share-view3:"+renewed+":"+owner).Scan(&total, &valid)
+		if err != nil || total != want || valid != want {
+			t.Fatalf("notifications=%d current=%d want=%d err=%v", total, valid, want, err)
+		}
+	}
+	check(1)
+	check(2)
+	check(2)
 }
 
 func TestNotificationBatchReadIsAtomicAndIdempotent(t *testing.T) {

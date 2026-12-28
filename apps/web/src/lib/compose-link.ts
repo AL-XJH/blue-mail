@@ -12,19 +12,24 @@ export function applyComposeLink(
 ) {
   const attrs = { href, target: "_blank", rel: "noopener noreferrer" }
   if (!href || !editor.can().setLink(attrs)) return false
-  const chain = editor.chain()
-  if (editing) chain.extendMarkRange("link")
   const replacement = label.trim()
   const insert = editor.state.selection.empty && !editing
-  if (!insert && (!replacement || replacement === selectedText)) return chain.setLink(attrs).run()
-  const text = replacement || href
-  return chain
-    .command(({ tr, commands }) => {
+  return editor.commands.command(({ tr, chain }) => {
+    const edit = chain()
+    if (editing) edit.extendMarkRange("link")
+    const replace = insert || (!!replacement && replacement !== selectedText)
+    if (replace) {
+      const text = replacement || href
       const start = tr.selection.from
       tr.insertText(text)
-      return commands.setTextSelection({ from: start, to: start + text.length })
-    })
-    .setLink(attrs)
-    .command(({ tr, commands }) => commands.setTextSelection(tr.selection.to))
-    .run()
+      edit.setTextSelection({ from: start, to: start + text.length })
+    }
+    edit.setLink(attrs)
+    if (replace) edit.setTextSelection(tr.selection.to)
+    // 混合选区中只要有一处可加链接，预检就会通过。替换后的落点可能在
+    // 代码块里，命令失败时必须阻止外层事务提交已经发生的文本替换。
+    const applied = edit.run()
+    if (!applied) tr.setMeta("preventDispatch", true)
+    return applied
+  })
 }

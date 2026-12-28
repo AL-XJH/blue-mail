@@ -3,20 +3,25 @@ package app
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/aymerick/douceur/parser"
 	"github.com/go-chi/chi/v5"
+	"github.com/microcosm-cc/bluemonday"
 	"golang.org/x/net/html"
+	"golang.org/x/net/html/atom"
 )
 
 // 三个上游按顺序尝试，第一个成功即返回。
@@ -42,6 +47,7 @@ const (
 	translateGTXMaxItems      = 40               // gtx 逐条翻译同样要设上限，避免大量短节点串行外呼
 	translateTotalBudget      = 60 * time.Second // 一次翻译调用的总时限，避免逐条回退长期占用请求
 	translateCacheSize        = 2000             // 译文缓存条数
+	translateCacheBytes       = 32 << 20         // 原文键和译文的总字节数
 )
 
 type translateMailMessageRequest struct {
@@ -60,10 +66,24 @@ type translateMailMessageResponse struct {
 }
 
 // 译文缓存：同一封邮件来回切原文/译文、或多人看同一封时不用重复打上游。
-var translateCache = struct {
+var translateCache = translationCache{items: make(map[string]string)}
+
+type translationCache struct {
 	sync.Mutex
 	items map[string]string
-}{items: make(map[string]string)}
+	keys  [translateCacheSize]string // 按写入顺序循环使用，命中不改队列。
+	head  int
+	bytes int
+}
+
+// 缓存跨越容量时只移除最旧的条目，不能让同一次批量翻译刚写入的前半批全部失效。
+func (c *translationCache) evictOldest() {
+	key := c.keys[c.head]
+	c.bytes -= len(key) + len(c.items[key])
+	delete(c.items, key)
+	c.keys[c.head] = ""
+	c.head = (c.head + 1) % len(c.keys)
+}
 
 // 缓存键带引擎名：切换引擎后不能把上一个引擎的译文直接当成新引擎的结果。
 func translateCacheKey(provider, target, text string) string {
@@ -78,12 +98,32 @@ func translateCacheGet(provider, target, text string) (string, bool) {
 }
 
 func translateCachePut(provider, target, text, translated string) {
-	translateCache.Lock()
-	defer translateCache.Unlock()
-	if len(translateCache.items) >= translateCacheSize {
-		translateCache.items = make(map[string]string)
+	if len(text)+len(translated)+len(provider)+len(target)+2 > translateCacheBytes {
+		return
 	}
-	translateCache.items[translateCacheKey(provider, target, text)] = translated
+	key := translateCacheKey(provider, target, text)
+	c := &translateCache
+	c.Lock()
+	defer c.Unlock()
+	// 允许调用方在锁内清空 items，同时丢弃旧队列中的引用。
+	if len(c.items) == 0 && c.bytes != 0 {
+		clear(c.keys[:])
+		c.head, c.bytes = 0, 0
+	}
+	if previous, ok := c.items[key]; ok {
+		c.bytes -= len(previous)
+	} else {
+		if len(c.items) == len(c.keys) {
+			c.evictOldest()
+		}
+		c.keys[(c.head+len(c.items))%len(c.keys)] = key
+		c.bytes += len(key)
+	}
+	c.items[key] = translated
+	c.bytes += len(translated)
+	for c.bytes > translateCacheBytes {
+		c.evictOldest()
+	}
 }
 
 func (a *App) handleTranslateMailMessage(w http.ResponseWriter, r *http.Request) {
@@ -101,19 +141,32 @@ func (a *App) handleTranslateMailMessage(w http.ResponseWriter, r *http.Request)
 		respondError(w, http.StatusBadRequest, "unsupported target language")
 		return
 	}
-	msg, err := a.loadMessageForReadRequest(r, chi.URLParam(r, "id"), true)
+	id := chi.URLParam(r, "id")
+	access, err := a.localMessageReadAccess(r, id)
 	if err != nil {
+		respondStoredMailReadError(w, err)
+		return
+	}
+	where, args := a.localMessageReadSQL(r, id, access)
+	a.translateStoredMail(w, r, target, `SELECT m.body_text,m.body_html,m.snippet FROM messages m JOIN mailboxes mb ON mb.id=m.mailbox_id`+where, args...)
+}
+
+// 翻译只消费正文和摘要。先在同一条查询内核验可见性，释放连接后再调用上游。
+func (a *App) translateStoredMail(w http.ResponseWriter, r *http.Request, target, query string, args ...any) {
+	var text, htmlBody, snippet string
+	if err := a.db.QueryRowContext(r.Context(), query, args...).Scan(&text, &htmlBody, &snippet); err != nil {
+		respondStoredMailReadError(w, err)
+		return
+	}
+	a.translateMailContent(w, r, text, htmlBody, snippet, target)
+}
+
+func respondStoredMailReadError(w http.ResponseWriter, err error) {
+	if errors.Is(err, sql.ErrNoRows) {
 		respondError(w, http.StatusNotFound, "message not found")
 		return
 	}
-	// 外部邮箱导入件只在外部视图里出现：详情/标签/附件接口都按同一口径 404。
-	// 这里漏了这道判定，scope=all 的共享接收人可以用 message id 翻译
-	// 本地视图里看不见的 Gmail/Outlook 导入件正文。
-	if external, err := a.messageIsExternalImport(r.Context(), msg.ID); err != nil || external {
-		respondError(w, http.StatusNotFound, "message not found")
-		return
-	}
-	a.translateMailContent(w, r, msg.BodyText, msg.BodyHTML, msg.Snippet, target)
+	respondError(w, http.StatusInternalServerError, "failed to load message")
 }
 
 func (a *App) translateMailContent(w http.ResponseWriter, r *http.Request, bodyText, bodyHTML, snippet, target string) {
@@ -184,18 +237,11 @@ func (a *App) handleTranslateExternalIMAPMessage(w http.ResponseWriter, r *http.
 	}
 	if account.StorageMode == externalIMAPStorageLocal {
 		messageID := chi.URLParam(r, "remoteId")
-		var mappedID string
-		if err := a.db.QueryRowContext(r.Context(), `SELECT em.local_message_id FROM external_imap_messages em JOIN messages m ON m.id=em.local_message_id
-			WHERE em.account_id=? AND em.local_message_id=? AND m.mailbox_id=? LIMIT 1`, account.ID, messageID, account.MailboxID).Scan(&mappedID); err != nil {
-			respondError(w, http.StatusNotFound, "message not found")
-			return
-		}
-		msg, err := a.messageByID(r.Context(), mappedID, true)
-		if err != nil {
-			respondError(w, http.StatusNotFound, "message not found")
-			return
-		}
-		a.translateMailContent(w, r, msg.BodyText, msg.BodyHTML, msg.Snippet, target)
+		a.translateStoredMail(w, r, target, `SELECT m.body_text,m.body_html,m.snippet
+ FROM external_imap_messages em JOIN messages m ON m.id=em.local_message_id
+ JOIN external_imap_accounts a ON a.id=em.account_id AND a.mailbox_id=m.mailbox_id
+ WHERE em.account_id=? AND em.local_message_id=? AND m.mailbox_id=? AND a.user_id=? AND a.storage_mode=? AND `+externalIMAPActiveAccountSQL+` LIMIT 1`,
+			account.ID, messageID, account.MailboxID, currentUser(r).ID, externalIMAPStorageLocal)
 		return
 	}
 	folder, uid, ok := decodeExternalRemoteID(w, chi.URLParam(r, "remoteId"))
@@ -242,35 +288,65 @@ func (a *App) translateTexts(ctx context.Context, texts []string, target string)
 	out := make([]string, len(texts))
 	copy(out, texts)
 
-	provider := normalizeTranslateProvider(a.config().TranslateProvider)
-	if provider == translateProviderAI && (!a.aiTranslateConfigured() || translateAIInCooldown(a.now())) {
-		provider = translateProviderBuiltin
+	// Settings may be replaced while a request is in flight. Keep the model,
+	// upstream call, cached translations and failure window on one snapshot.
+	cfg := a.config()
+	provider, scope := translateProviderBuiltin, translateProviderBuiltin
+	if normalizeTranslateProvider(cfg.TranslateProvider) == translateProviderAI && cfg.aiTranslateConfigured() {
+		aiScope := cfg.translateAIScope()
+		if !translateAIInCooldown(aiScope, a.now()) {
+			provider, scope = translateProviderAI, aiScope
+		}
 	}
 
-	// 先吃缓存，命中的不再打上游
+	// 同一封邮件里的重复节点共用一次缓存查找和上游请求。只有实际取得
+	// 译文才覆盖对应位置，部分失败时保留各节点原有的空白和内容。
 	pending := make([]int, 0, len(texts))
-	source := ""
+	first := make(map[string]int)
+	duplicates := make(map[int][]int)
 	for i, text := range texts {
 		trimmed := strings.TrimSpace(text)
 		if trimmed == "" {
 			continue
 		}
-		if cached, ok := translateCacheGet(provider, target, trimmed); ok {
-			out[i] = cached
+		if j, ok := first[trimmed]; ok {
+			duplicates[j] = append(duplicates[j], i)
 			continue
 		}
+		first[trimmed] = i
 		pending = append(pending, i)
 	}
+	apply := func(i int, value string) {
+		out[i] = value
+		for _, j := range duplicates[i] {
+			out[j] = value
+		}
+	}
+	loadCached := func() {
+		remaining := pending[:0]
+		for _, i := range pending {
+			if cached, ok := translateCacheGet(scope, target, strings.TrimSpace(texts[i])); ok {
+				apply(i, cached)
+				continue
+			}
+			remaining = append(remaining, i)
+		}
+		pending = remaining
+	}
+	save := func(i int, value string) {
+		apply(i, value)
+		translateCachePut(scope, target, strings.TrimSpace(texts[i]), value)
+	}
+	loadCached()
 	if len(pending) == 0 {
-		return out, source, provider, nil
+		return out, "", provider, nil
 	}
 
 	if provider == translateProviderAI {
-		translated, err := a.aiTranslateTexts(ctx, gather(texts, pending), target)
+		translated, err := cfg.aiTranslateTexts(ctx, gather(texts, pending), target)
 		if err == nil {
 			for n, i := range pending {
-				out[i] = translated[n]
-				translateCachePut(provider, target, strings.TrimSpace(texts[i]), translated[n])
+				save(i, translated[n])
 			}
 			return out, "ai", translateProviderAI, nil
 		}
@@ -282,103 +358,142 @@ func (a *App) translateTexts(ctx context.Context, texts []string, target string)
 		// 请求都白等 30 秒超时再退回免费接口。
 		// 请求上下文结束（客户端断开、总预算耗尽）不是上游健康信号，不触发冷却。
 		if ctx.Err() == nil {
-			translateAIStartCooldown(a.now())
+			translateAIStartCooldown(scope, a.now())
 		}
-		provider = translateProviderBuiltin
+		scope = translateProviderBuiltin
 		// 上次退回 builtin 时写入的是 builtin 键，这里要重新吃一遍缓存，否则
 		// 同一封邮件每次打开都会再打一次免费接口。
-		remaining := pending[:0]
-		for _, i := range pending {
-			if cached, ok := translateCacheGet(provider, target, strings.TrimSpace(texts[i])); ok {
-				out[i] = cached
-				continue
-			}
-			remaining = append(remaining, i)
-		}
-		pending = remaining
+		loadCached()
 		if len(pending) == 0 {
 			return out, "", translateProviderBuiltin, nil
 		}
 	}
 
-	// 1. dict-chrome-ex，可批量
-	translated, src, err := googleDictTranslate(ctx, gather(texts, pending), target)
-	if err == nil {
-		source = src
-		for n, i := range pending {
-			if n < len(translated) && strings.TrimSpace(translated[n]) != "" {
-				out[i] = translated[n]
-				translateCachePut(provider, target, strings.TrimSpace(texts[i]), translated[n])
+	// 一个 HTML 节点（或纯文本整封邮件）也可能超过单批上限。
+	// 先统一分段，让所有回退引擎共享尝试次数和总时限。
+	segments := make([]string, 0, len(pending))
+	separators := make(map[int][]string)
+	for _, i := range pending {
+		text := strings.TrimSpace(texts[i])
+		for {
+			part, sep, rest := nextTranslationSegment(text)
+			segments = append(segments, part)
+			if rest == "" {
+				break
 			}
+			separators[i] = append(separators[i], sep)
+			text = rest
 		}
-		return out, source, translateProviderBuiltin, nil
 	}
-	var failures []string
-	failures = append(failures, "dict: "+err.Error())
+	translated, source, err := translateBuiltinSegments(ctx, segments, target)
+	succeeded := len(first) - len(pending) // 包括已命中缓存的原文
+	for _, i := range pending {
+		seps := separators[i]
+		count := len(seps) + 1
+		value := joinTranslationSegments(translated[:count], seps)
+		translated = translated[count:]
+		if value != "" {
+			save(i, value)
+			succeeded++
+		}
+	}
+	if succeeded > 0 {
+		err = nil
+	}
+	return out, source, translateProviderBuiltin, err
+}
 
-	// 2. gtx，逐条
-	// succeeded 显式记「真的拿回译文」的次数：下面的成功判定不能靠「译文 != 原文」，
-	// 否则整封都是 Re:/型号/专有名词时会被判成整单失败回 502。
-	succeeded := 0
-	gtxDone := make(map[int]bool, len(pending))
-	gtxAttempted := 0
-	for n, i := range pending {
-		if gtxAttempted >= translateGTXMaxItems {
+// 输入已去掉两端空白。优先在后半段的词界或句末切分，找不到时
+// 按完整字符切。把分隔空白留在本地，防止上游裁掉换行或引入重复空格。
+func nextTranslationSegment(text string) (part, separator, rest string) {
+	prefix := clipRunes(text, translateBatchRunes)
+	if len(prefix) == len(text) {
+		return text, "", ""
+	}
+	cut := len(prefix)
+	next, _ := utf8.DecodeRuneInString(text[cut:])
+	if !unicode.IsSpace(next) {
+		pos := cut
+		for range translateBatchRunes / 2 {
+			r, size := utf8.DecodeLastRuneInString(text[:pos])
+			if unicode.IsSpace(r) || strings.ContainsRune("。！？!?", r) {
+				cut = pos
+				break
+			}
+			pos -= size
+		}
+	}
+	part = strings.TrimRightFunc(text[:cut], unicode.IsSpace)
+	rest = strings.TrimLeftFunc(text[cut:], unicode.IsSpace)
+	return part, text[len(part) : len(text)-len(rest)], rest
+}
+
+// 缺一段就保留整个原始节点，避免半段译文被缓存或标注为完整译文。
+func joinTranslationSegments(parts, separators []string) string {
+	if len(parts) == 1 {
+		return parts[0]
+	}
+	var b strings.Builder
+	for i, part := range parts {
+		if part == "" {
+			return ""
+		}
+		if i > 0 {
+			b.WriteString(separators[i-1])
+		}
+		b.WriteString(part)
+	}
+	return b.String()
+}
+
+// 返回与输入对齐的切片，未取得译文的位置为空。仅对失败批次及后续片段回退。
+func translateBuiltinSegments(ctx context.Context, segments []string, target string) ([]string, string, error) {
+	translated, source, err := googleDictTranslate(ctx, segments, target)
+	if err == nil {
+		return translated, source, nil
+	}
+	failures := []string{"dict: " + err.Error()}
+	out := make([]string, len(segments))
+	start := copy(out, translated)
+	for n, text := range segments[start:] {
+		if n >= translateGTXMaxItems {
 			failures = append(failures, "gtx: attempt limit reached")
 			break
 		}
-		gtxAttempted++
-		value, src, gerr := googleGTXTranslate(ctx, strings.TrimSpace(texts[i]), target)
+		value, src, gerr := googleGTXTranslate(ctx, text, target)
 		if gerr != nil {
 			failures = append(failures, "gtx: "+gerr.Error())
+			var status gtxStatusError
+			if errors.As(gerr, &status) && (status == http.StatusRequestEntityTooLarge || status == http.StatusRequestURITooLong || status == http.StatusUnprocessableEntity) {
+				// A rejected segment may still be translated by MyMemory.
+				// Keep trying GTX for the other segments within the same budget.
+				continue
+			}
 			break
 		}
-		if src != "" && source == "" {
+		if source == "" {
 			source = src
 		}
-		out[i] = value
-		succeeded++
-		gtxDone[i] = true
-		translateCachePut(provider, target, strings.TrimSpace(texts[i]), value)
-		if n == len(pending)-1 {
-			return out, source, translateProviderBuiltin, nil
-		}
+		out[start+n] = value
 	}
-
-	// 3. MyMemory，逐条（短文本才行）。
-	//
-	// 必须设上限：一封 HTML 邮件能切出几千个文本节点，每个节点一次串行外呼，
-	// 落到这一级（云厂商 IP 上 gtx 基本全 429）时就是几千次请求、几十分钟，
-	// 一个前台请求占死一个 goroutine，还会连带拖慢 Telegram 翻译。
+	// MyMemory 仅支持短文本。限制逐条回退次数，避免大量节点耗尽请求预算。
 	attempted := 0
-	for _, i := range pending {
-		if gtxDone[i] {
-			// gtx 中途失败前翻好的那些不要再交给 MyMemory 重翻一遍（会把
-			// 更通顺的译文覆盖成免费接口的版本）。
-			continue
-		}
+	for i, text := range segments[start:] {
 		if attempted >= translateMyMemoryMaxItems {
 			break
 		}
-		trimmed := strings.TrimSpace(texts[i])
-		if utf8.RuneCountInString(trimmed) > translateMyMemoryMax {
+		if out[start+i] != "" || utf8.RuneCountInString(text) > translateMyMemoryMax {
 			continue
 		}
 		attempted++
-		value, merr := myMemoryTranslate(ctx, trimmed, target)
+		value, merr := myMemoryTranslate(ctx, text, target)
 		if merr != nil {
 			failures = append(failures, "mymemory: "+merr.Error())
 			continue
 		}
-		out[i] = value
-		succeeded++
-		translateCachePut(provider, target, trimmed, value)
+		out[start+i] = value
 	}
-	// 只要有一段真的翻出来了就算成功（按调用成功计数，不比较译文与原文）。
-	if succeeded == 0 {
-		return out, source, translateProviderBuiltin, fmt.Errorf("%s", strings.Join(failures, "; "))
-	}
-	return out, source, translateProviderBuiltin, nil
+	return out, source, errors.New(strings.Join(failures, "; "))
 }
 
 func gather(texts []string, indexes []int) []string {
@@ -389,7 +504,7 @@ func gather(texts []string, indexes []int) []string {
 	return out
 }
 
-// googleDictTranslate 批量调用 dict-chrome-ex，返回按入参顺序排列的译文。
+// googleDictTranslate 批量调用 dict-chrome-ex，发生错误时仅返回此前完整批次的有序译文。
 func googleDictTranslate(ctx context.Context, texts []string, target string) ([]string, string, error) {
 	if len(texts) == 0 {
 		return nil, "", errors.New("empty input")
@@ -400,6 +515,9 @@ func googleDictTranslate(ctx context.Context, texts []string, target string) ([]
 		end, runes := start, 0
 		for end < len(texts) {
 			n := utf8.RuneCountInString(texts[end])
+			if n > translateBatchRunes {
+				return results, source, errors.New("dict segment too long")
+			}
 			if end > start && (end-start >= translateBatchTexts || runes+n > translateBatchRunes) {
 				break
 			}
@@ -408,18 +526,18 @@ func googleDictTranslate(ctx context.Context, texts []string, target string) ([]
 		}
 		part, src, err := googleDictBatch(ctx, texts[start:end], target)
 		if err != nil {
-			return nil, "", err
-		}
-		if source == "" {
-			source = src
+			return results, source, err
 		}
 		if len(part) != end-start {
-			return nil, "", fmt.Errorf("dict response item count %d, want %d", len(part), end-start)
+			return results, source, fmt.Errorf("dict response item count %d, want %d", len(part), end-start)
 		}
 		for index, value := range part {
 			if strings.TrimSpace(value) == "" {
-				return nil, "", fmt.Errorf("empty dict response item %d", index)
+				return results, source, fmt.Errorf("empty dict response item %d", index)
 			}
+		}
+		if source == "" {
+			source = src
 		}
 		results = append(results, part...)
 		start = end
@@ -504,6 +622,12 @@ func parseChromeDictResponse(raw any) ([]string, string, error) {
 	return out, source, nil
 }
 
+type gtxStatusError int
+
+func (status gtxStatusError) Error() string {
+	return fmt.Sprintf("gtx status %d", int(status))
+}
+
 func googleGTXTranslate(ctx context.Context, text, target string) (string, string, error) {
 	reqCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
@@ -528,7 +652,7 @@ func googleGTXTranslate(ctx context.Context, text, target string) (string, strin
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusOK {
 		_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 1024))
-		return "", "", fmt.Errorf("gtx status %d", res.StatusCode)
+		return "", "", gtxStatusError(res.StatusCode)
 	}
 	var raw any
 	if err := json.NewDecoder(io.LimitReader(res.Body, 8*1024*1024)).Decode(&raw); err != nil {
@@ -551,12 +675,20 @@ func myMemoryTranslate(ctx context.Context, text, target string) (string, error)
 	params.Set("de", "blue-mail@localhost")
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, myMemoryEndpoint+"?"+params.Encode(), nil)
 	if err != nil {
-		return "", err
+		// 请求 URL 包含原文，不能将 url.Error 传给日志或管理页。
+		if reqCtx.Err() != nil {
+			return "", reqCtx.Err()
+		}
+		return "", errors.New("mymemory request failed")
 	}
 	req.Header.Set("User-Agent", "Mozilla/5.0")
 	res, err := translateHTTPClient.Do(req)
 	if err != nil {
-		return "", err
+		// 请求 URL 包含原文，不能将 url.Error 传给日志或管理页。
+		if reqCtx.Err() != nil {
+			return "", reqCtx.Err()
+		}
+		return "", errors.New("mymemory request failed")
 	}
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusOK {
@@ -575,10 +707,18 @@ func myMemoryTranslate(ctx context.Context, text, target string) (string, error)
 	// 免费额度用尽时 MyMemory 仍回 HTTP 200，正文是
 	// "MYMEMORY WARNING: YOU USED ALL AVAILABLE FREE TRANSLATIONS FOR TODAY..."。
 	// 不查 responseStatus 就会把这句警告当成译文写进缓存。
-	if status, isString := payload.ResponseStatus.(string); isString {
-		if code := strings.TrimSpace(status); code != "" && !strings.EqualFold(code, "200") {
-			return "", fmt.Errorf("mymemory response status %s", code)
+	switch code := payload.ResponseStatus.(type) {
+	case nil: // Older responses can omit the status.
+	case float64:
+		if code != http.StatusOK {
+			return "", errors.New("mymemory returned an error status")
 		}
+	case string:
+		if strings.TrimSpace(code) != "200" {
+			return "", errors.New("mymemory returned an error status")
+		}
+	default:
+		return "", errors.New("invalid mymemory response status")
 	}
 	value := strings.TrimSpace(payload.ResponseData.TranslatedText)
 	if value == "" {
@@ -609,33 +749,62 @@ func (a *App) translateHTMLTextNodes(ctx context.Context, policy *HTMLPolicy, bo
 	}
 	remaining := maxChars
 	truncated := false
-	var targets []*html.Node
+	type translationTarget struct {
+		node *html.Node
+		text *string
+	}
+	var targets []translationTarget
+	var containers []*html.Node
 	var snippets []string
 	var walk func(*html.Node)
 	walk = func(n *html.Node) {
 		if n.Type == html.ElementNode && shouldSkipHTMLTranslationElement(n.Data) {
 			return
 		}
+		// 图片关闭加载时 alt 是读者能看到的正文。只翻译该属性，
+		// 不读取图片，也不将图片地址或其他属性发送给翻译服务。
+		var content *string
 		if n.Type == html.TextNode {
-			text := strings.TrimSpace(n.Data)
+			content = &n.Data
+		} else if n.Type == html.ElementNode && n.Data == "img" {
+			for i, attr := range n.Attr {
+				if attr.Namespace == "" && attr.Key == "alt" {
+					content = &n.Attr[i].Val
+					break
+				}
+			}
+		}
+		if content != nil {
+			text := strings.TrimSpace(*content)
 			if containsTranslatableLetter(text) {
 				if remaining <= 0 {
 					truncated = true
 					return
 				}
 				limited, cut := truncateRunes(text, remaining)
-				truncated = truncated || cut
-				remaining -= utf8.RuneCountInString(limited)
-				targets = append(targets, n)
+				if cut {
+					truncated = true
+				} else {
+					remaining -= utf8.RuneCountInString(limited)
+				}
+				targets = append(targets, translationTarget{n, content})
 				snippets = append(snippets, limited)
 			}
 		}
-		for c := n.FirstChild; c != nil; c = c.NextSibling {
+		before := len(targets)
+		for c := n.FirstChild; c != nil && !truncated; c = c.NextSibling {
 			walk(c)
+		}
+		// 只记录含翻译目标的祖先，按从内到外的顺序处理嵌套的行内格式。
+		if len(targets) > before && n.Type == html.ElementNode {
+			containers = append(containers, n)
 		}
 	}
 	for _, n := range nodes {
 		walk(n)
+		if truncated {
+			break
+		}
 	}
 	if len(snippets) == 0 {
 		return nil, nil
@@ -644,19 +813,32 @@ func (a *App) translateHTMLTextNodes(ctx context.Context, policy *HTMLPolicy, bo
 	if err != nil {
 		return nil, err
 	}
-	translatedRuns := make(map[*html.Node]int)
-	for i, n := range targets {
+	fullyTranslated := make(map[*html.Node]bool, len(targets))
+	for i, item := range targets {
 		value := translated[i]
 		if strings.TrimSpace(value) == "" {
 			continue
 		}
-		if strings.TrimSpace(n.Data) == snippets[i] && strings.TrimSpace(value) != snippets[i] && containsTranslatableLetter(value) {
-			translatedRuns[n.Parent]++
+		updated := strings.Replace(*item.text, snippets[i], value, 1)
+		image := item.node.Type == html.ElementNode
+		// UGCPolicy 会删除不符合 Paragraph 的整个 alt。保留原说明，
+		// 不能因为译文含有不支持的符号而让图片失去替代文字。
+		if image && policy != nil && !bluemonday.Paragraph.MatchString(updated) {
+			continue
 		}
-		n.Data = strings.Replace(n.Data, snippets[i], value, 1)
+		complete := strings.TrimSpace(*item.text) == snippets[i] && strings.TrimSpace(value) != snippets[i] && containsTranslatableLetter(value)
+		*item.text = updated
+		if complete {
+			if image {
+				setTranslatedMailAttribute(item.node, "lang", target)
+				setTranslatedMailAttribute(item.node, "dir", "ltr")
+			} else {
+				fullyTranslated[item.node] = true
+			}
+		}
 	}
-	for parent, count := range translatedRuns {
-		markTranslatedMailLanguage(parent, target, count)
+	for _, n := range containers {
+		markTranslatedMailLanguage(n, target, fullyTranslated)
 	}
 	var b bytes.Buffer
 	for _, n := range nodes {
@@ -683,48 +865,146 @@ func (a *App) translateHTMLTextNodes(ctx context.Context, policy *HTMLPolicy, bo
 }
 
 // 仅给整段已翻译的文本标注朗读语言。保留混排、截断及含代码或图片的
-// 容器原有语言，不向表格、列表或内联元素传播新的布局方向。
-func markTranslatedMailLanguage(n *html.Node, target string, translatedRuns int) {
-	if n == nil || n.Type != html.ElementNode {
-		return
-	}
-	paragraph := false
+// 容器原有语言，不改变表格列序、列表标记或未翻译的双向文本。
+func markTranslatedMailLanguage(n *html.Node, target string, fullyTranslated map[*html.Node]bool) {
+	paragraph, inline := false, false
 	switch n.Data {
-	case "p", "div", "h1", "h2", "h3", "h4", "h5", "h6":
+	case "body", "article", "aside", "section", "summary", "center",
+		"p", "div", "h1", "h2", "h3", "h4", "h5", "h6",
+		"blockquote", "caption", "figure", "figcaption", "dt", "dd":
 		paragraph = true
-	case "span", "strong", "em", "a", "li", "td", "th":
+	case "span", "font", "strike", "tt", "strong", "em", "a", "b", "i", "u", "s", "small", "mark", "sub", "sup",
+		"q", "cite", "abbr", "acronym", "dfn", "del", "ins", "time", "bdi", "bdo":
+		inline = true
+	case "li", "td", "th":
 	default:
 		return
 	}
+	hasTranslation := false
 	for child := n.FirstChild; child != nil; child = child.NextSibling {
+		if fullyTranslated[child] {
+			hasTranslation = true
+			continue
+		}
 		switch child.Type {
 		case html.ElementNode:
-			if child.Data != "br" {
+			if child.Data != "br" && child.Data != "wbr" {
 				return
 			}
 		case html.TextNode:
 			if containsTranslatableLetter(child.Data) {
-				translatedRuns--
-			}
-		}
-	}
-	if translatedRuns != 0 {
-		return
-	}
-	set := func(key, value string) {
-		for i, attr := range n.Attr {
-			if attr.Key == key && attr.Namespace == "" {
-				n.Attr[i].Val = value
 				return
 			}
 		}
-		n.Attr = append(n.Attr, html.Attribute{Key: key, Val: value})
 	}
-	set("lang", target)
-	// 目前支持的目标语言（简繁中文、英文）均为从左至右。
-	if paragraph {
-		set("dir", "ltr")
+	if !hasTranslation {
+		return
 	}
+	// 只把已完整翻译的行内内容计入父段落。块级元素仍是独立的布局边界。
+	if inline {
+		fullyTranslated[n] = true
+	}
+	setTranslatedMailAttribute(n, "lang", target)
+	// 短按钮或表头翻译后可能长达一整句。只放开完整译文自身的
+	// nowrap 和链接的固定高度，保留周围邮件的布局设置。
+	for i, attr := range n.Attr {
+		if attr.Namespace == "" && attr.Key == "style" {
+			n.Attr[i].Val = wrapTranslatedMailStyle(attr.Val, n.DataAtom == atom.A)
+		}
+	}
+	// 目前支持的目标语言（简繁中文、英文）均为从左至右。bdo 会强制反转
+	// 译文字符，bdi 则独立于父段落决定方向，两者都需要单独更新。
+	if paragraph || n.Data == "bdo" || n.Data == "bdi" {
+		setTranslatedMailAttribute(n, "dir", "ltr")
+	} else if inline {
+		// 显式 rtl 会把英文句末标点移到开头。未指定方向的行内文字仍随父段落，
+		// 避免把相邻的单词切成多个独立的双向文本片段。
+		for i, attr := range n.Attr {
+			if attr.Namespace == "" && attr.Key == "dir" && strings.EqualFold(attr.Val, "rtl") {
+				n.Attr[i].Val = "ltr"
+			}
+		}
+	} else if translatedMailDirection(n) == "rtl" {
+		// 单独设置单元格或列表项的方向会移动对齐和标记。只隔离内部译文，
+		// 使句末标点留在右侧，同时保留容器的布局和列序。
+		if child := n.FirstChild; child != nil && child == n.LastChild && child.DataAtom == atom.Bdi && translatedMailDirection(child) == "ltr" {
+			return
+		}
+		text := &html.Node{Type: html.ElementNode, DataAtom: atom.Bdi, Data: "bdi", Attr: []html.Attribute{{Key: "dir", Val: "ltr"}}}
+		for n.FirstChild != nil {
+			child := n.FirstChild
+			n.RemoveChild(child)
+			text.AppendChild(child)
+		}
+		n.AppendChild(text)
+	}
+}
+
+func translatedMailDirection(n *html.Node) string {
+	for ; n != nil; n = n.Parent {
+		for _, attr := range n.Attr {
+			if attr.Namespace != "" || attr.Key != "dir" {
+				continue
+			}
+			switch dir := strings.ToLower(attr.Val); dir {
+			case "rtl", "ltr", "auto":
+				return dir
+			}
+		}
+	}
+	return ""
+}
+
+var translatedLinkHeight = regexp.MustCompile(`(?i)^(?:[0-9]*[1-9][0-9]*(?:\.[0-9]*)?|[0-9]*\.[0-9]*[1-9][0-9]*)(?:px|em|rem|pt|pc|cm|mm|in|ex|ch)$`)
+
+func wrapTranslatedMailStyle(style string, link bool) string {
+	lower := strings.ToLower(style)
+	if !strings.Contains(lower, "nowrap") && !(link && strings.Contains(lower, "height")) {
+		return style
+	}
+	// Use the same declaration parser as the HTML policy to preserve quoted
+	// values and distinguish height from line-height and other properties.
+	input := strings.TrimRightFunc(style, unicode.IsSpace)
+	if !strings.HasSuffix(input, ";") {
+		input += ";"
+	}
+	declarations, err := parser.ParseDeclarations(input)
+	if err != nil {
+		return style
+	}
+	changed := false
+	for _, declaration := range declarations {
+		switch strings.ToLower(declaration.Property) {
+		case "white-space":
+			if strings.EqualFold(declaration.Value, "nowrap") {
+				declaration.Value, changed = "normal", true
+			}
+		case "height":
+			// Fixed-height links can overlap the next paragraph when translated
+			// text wraps. Keep zero and percentage heights used by the sender.
+			if link && translatedLinkHeight.MatchString(declaration.Value) {
+				declaration.Value, changed = "auto", true
+			}
+		}
+	}
+	if !changed {
+		return style
+	}
+	var result strings.Builder
+	for _, declaration := range declarations {
+		result.WriteString(declaration.String())
+	}
+	return result.String()
+}
+
+func setTranslatedMailAttribute(n *html.Node, key, value string) {
+	for i, attr := range n.Attr {
+		if attr.Key == key && attr.Namespace == "" {
+			n.Attr[i].Val = value
+			return
+		}
+	}
+	n.Attr = append(n.Attr, html.Attribute{Key: key, Val: value})
 }
 
 func shouldSkipHTMLTranslationElement(tag string) bool {
@@ -761,34 +1041,51 @@ func normalizeTranslateTarget(value string) string {
 }
 
 func truncateRunes(value string, max int) (string, bool) {
-	if max <= 0 || utf8.RuneCountInString(value) <= max {
+	if max <= 0 {
 		return value, false
 	}
-	out := make([]rune, 0, max)
-	for i, r := range value {
-		if len(out) >= max {
-			return string(out), i < len(value)
-		}
-		out = append(out, r)
+	// 只扫描到预算后的第一个字符。未截断时保留原始字节，截断时沿用
+	// 原先 []rune 转换对无效 UTF-8 的替换行为。
+	prefix := clipRunes(value, max)
+	if len(prefix) == len(value) {
+		return value, false
 	}
-	return string(out), false
+	if !utf8.ValidString(prefix) {
+		return string([]rune(prefix)), true
+	}
+	return prefix, true
 }
 
 func parseGoogleTranslateResponse(raw any) (string, string) {
 	root, _ := raw.([]any)
+	if len(root) == 0 {
+		return "", ""
+	}
+	sentences, _ := root[0].([]any)
 	var b strings.Builder
-	if len(root) > 0 {
-		if sentences, ok := root[0].([]any); ok {
-			for _, item := range sentences {
-				parts, ok := item.([]any)
-				if !ok || len(parts) == 0 {
-					continue
-				}
-				if s, ok := parts[0].(string); ok {
-					b.WriteString(s)
-				}
-			}
+	for _, item := range sentences {
+		// A missing segment would silently join unrelated text and cache it.
+		parts, ok := item.([]any)
+		if !ok || len(parts) == 0 {
+			return "", ""
 		}
+		text, ok := parts[0].(string)
+		if !ok {
+			return "", ""
+		}
+		// GTX may return line breaks as separate entries. A blank translation
+		// is safe only when the corresponding source is itself a separator.
+		if strings.TrimSpace(text) == "" {
+			if len(parts) < 2 {
+				return "", ""
+			}
+			original, ok := parts[1].(string)
+			if !ok || strings.TrimSpace(original) != "" {
+				return "", ""
+			}
+			text = original
+		}
+		b.WriteString(text)
 	}
 	source := ""
 	if len(root) > 2 {

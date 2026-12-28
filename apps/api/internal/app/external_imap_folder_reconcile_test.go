@@ -217,6 +217,9 @@ func BenchmarkExternalIMAPRenameOverlap(b *testing.B) {
 	calls := countDeliverySQL(b, a)
 	_, account := seedExternalIMAPUIDBatch(b, a, 1000)
 	src, dst := "INBOX", "Renamed"
+	if err := a.saveExternalIMAPFolderState(b.Context(), account.ID, src, "", 7, 1000, queueTimestamp(a.now())); err != nil {
+		b.Fatal(err)
+	}
 	var total int64
 	for b.Loop() {
 		b.StopTimer()
@@ -224,9 +227,13 @@ func BenchmarkExternalIMAPRenameOverlap(b *testing.B) {
  SELECT account_id,?,uid_validity,uid,'copy-'||uid,created_at,updated_at FROM external_imap_messages WHERE account_id=? AND remote_folder=?`, dst, account.ID, src); err != nil {
 			b.Fatal(err)
 		}
+		states, err := a.externalIMAPFolderStates(b.Context(), account.ID)
+		if err != nil || len(states) != 1 || states[0].RemoteFolder != src {
+			b.Fatalf("states=%v err=%v", states, err)
+		}
 		calls.Store(0)
 		b.StartTimer()
-		a.renameExternalIMAPFolderState(b.Context(), account, externalIMAPFolderStateRow{RemoteFolder: src}, dst)
+		a.renameExternalIMAPFolderState(b.Context(), account, states[0], dst, nil)
 		total += calls.Load()
 		src, dst = dst, src
 	}
@@ -308,5 +315,106 @@ func TestExternalIMAPRenameMergesPendingTombstonesAndPreferences(t *testing.T) {
 	var attempts int
 	if err := a.db.QueryRow("SELECT attempts FROM external_imap_pending_fetches WHERE account_id=? AND remote_folder='New' AND uid=2", account.ID).Scan(&attempts); err != nil || attempts != 2 {
 		t.Errorf("target retry attempts=%d err=%v", attempts, err)
+	}
+}
+
+// 两个实例读到了同一份目录。晚到的改名、解除关联不能清掉已经迁移的镜像。
+func TestExternalIMAPReconcileStaleSource(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	_, account := seedExternalIMAPUIDBatch(t, a, 0)
+	ctx := t.Context()
+	for _, action := range []string{"repeat-rename", "late-detach", "advanced-cursor", "new-generation"} {
+		t.Run(action, func(t *testing.T) {
+			src, dst := "Old-"+action, "New-"+action
+			local := reconcileTestFolder(t, a, account.MailboxID, src, "")
+			reconcileTestState(t, a, account.ID, src, local, 7)
+			reconcileTestMapping(t, a, account.ID, src, 7, 1, action)
+			states, err := a.externalIMAPFolderStates(ctx, account.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var stale externalIMAPFolderStateRow
+			for _, state := range states {
+				if state.RemoteFolder == src {
+					stale = state
+				}
+			}
+			if stale.LocalFolderID != local {
+				t.Fatal("missing source snapshot")
+			}
+			want := dst
+			validity, last := uint32(7), uint32(0)
+			switch action {
+			case "repeat-rename", "late-detach":
+				a.renameExternalIMAPFolderState(ctx, account, stale, dst, nil)
+			case "advanced-cursor", "new-generation":
+				want = src
+				if action == "advanced-cursor" {
+					last = 4
+				} else {
+					validity = 8
+				}
+				if _, err := a.db.Exec("UPDATE external_imap_folder_states SET uid_validity=?,last_uid=? WHERE account_id=? AND remote_folder=?", validity, last, account.ID, src); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if action == "late-detach" || action == "new-generation" {
+				a.detachExternalIMAPFolder(ctx, account, stale)
+			} else {
+				a.renameExternalIMAPFolderState(ctx, account, stale, dst, nil)
+			}
+			current, err := a.loadExternalIMAPFolderState(ctx, account.ID, want)
+			if err != nil || !current.present || current.LocalFolderID != local || current.LocalFolderName != src || current.LastUID != last || current.UIDValidity != validity {
+				t.Errorf("stale %s changed mirror: %+v err=%v", action, current, err)
+			}
+			var mapped string
+			if err := a.db.QueryRow("SELECT remote_folder FROM external_imap_messages WHERE account_id=? AND message_id=?", account.ID, action).Scan(&mapped); err != nil || mapped != want {
+				t.Errorf("mapping=%q want=%q err=%v", mapped, want, err)
+			}
+		})
+	}
+}
+
+func TestExternalIMAPRenameRechecksTarget(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	_, account := seedExternalIMAPUIDBatch(t, a, 0)
+	ctx := t.Context()
+	for _, name := range []string{"Old", "New"} {
+		local := reconcileTestFolder(t, a, account.MailboxID, name, "")
+		reconcileTestState(t, a, account.ID, name, local, 7)
+		reconcileTestMapping(t, a, account.ID, name, 7, 1, name)
+	}
+	states, err := a.externalIMAPFolderStates(ctx, account.ID)
+	if err != nil || len(states) != 2 {
+		t.Fatalf("snapshot=%v err=%v", states, err)
+	}
+	src, dst := states[0], states[1]
+	if src.RemoteFolder != "Old" {
+		src, dst = dst, src
+	}
+	if _, err := a.db.Exec("UPDATE external_imap_folder_states SET last_uid=9 WHERE account_id=? AND remote_folder='New'", account.ID); err != nil {
+		t.Fatal(err)
+	}
+	// 快照中目标不存在、目标已推进时，都不得删除新状态。
+	for _, previous := range []*externalIMAPFolderStateRow{nil, &dst} {
+		a.renameExternalIMAPFolderState(ctx, account, src, "New", previous)
+		for _, state := range states {
+			current, err := a.loadExternalIMAPFolderState(ctx, account.ID, state.RemoteFolder)
+			if err != nil || current.LocalFolderName != state.RemoteFolder || current.LocalFolderID != state.LocalFolderID || state.RemoteFolder == "New" && current.LastUID != 9 {
+				t.Fatalf("cursor=%+v err=%v", current, err)
+			}
+		}
+		var count int
+		if err := a.db.QueryRow("SELECT COUNT(*) FROM external_imap_messages WHERE account_id=? AND message_id=remote_folder", account.ID).Scan(&count); err != nil || count != 2 {
+			t.Fatalf("mappings=%d err=%v", count, err)
+		}
+	}
+	// 重新读取快照后可正常合并。
+	a.reconcileExternalIMAPFolders(ctx, account, []externalIMAPRemoteFolder{{Name: "New", UIDValidity: 7}})
+	current, err := a.loadExternalIMAPFolderState(ctx, account.ID, "New")
+	if err != nil || current.LocalFolderID != src.LocalFolderID {
+		t.Fatalf("fresh rename=%+v err=%v", current, err)
 	}
 }

@@ -2,16 +2,15 @@ import * as React from "react"
 import { Input } from "@/components/ui/input"
 import { SidebarMenuButton } from "@/components/ui/sidebar"
 import { ScrollArea } from "@/components/ui/scroll-area"
-import { ChevronLeft, ChevronRight, MailOpen, Plus } from "lucide-react"
+import { Check, ChevronDown, ChevronLeft, ChevronRight, Mail, MailOpen, Plus } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Skeleton } from "@/components/ui/skeleton"
 import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select"
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu"
 import { uiText, useLanguage as useUiLanguage } from "@/lib/language"
 import { clampPageIndex, type MailPageSize } from "@/lib/mail-pagination"
 import { cn } from "@/lib/utils"
@@ -19,10 +18,14 @@ import { cn } from "@/lib/utils"
 // 只重置滚动位置。用关键词作 React key 会把仍在显示的占位结果整页重新挂载。
 export function MailListScrollArea({
   scope,
+  pending,
+
   page,
   children,
 }: {
   scope: string
+  pending: boolean
+
   page: number
   children: React.ReactNode
 }) {
@@ -31,7 +34,13 @@ export function MailListScrollArea({
     root.current?.querySelector("[data-radix-scroll-area-viewport]")?.scrollTo(0, 0)
   }, [scope, page])
   return (
-    <ScrollArea ref={root} className="min-h-0 flex-1">
+    // 旧快照仍占位时，禁止打开、勾选或右键操作，避免误操作上一份结果。
+    <ScrollArea
+      ref={root}
+      aria-busy={pending}
+      inert={pending}
+      className="@container/mail min-h-0 flex-1 bg-card transition-opacity aria-busy:opacity-60"
+    >
       {children}
     </ScrollArea>
   )
@@ -44,56 +53,103 @@ export function MessageSkeleton({ compact = false }: { compact?: boolean }) {
   const subjectWidths = ["w-[78%]", "w-[62%]", "w-[71%]", "w-[84%]", "w-[57%]", "w-[73%]"]
   const previewWidths = ["w-[54%]", "w-[66%]", "w-[45%]", "w-[61%]", "w-[40%]", "w-[52%]"]
 
-  if (compact) {
-    return (
-      <div aria-hidden="true">
-        {Array.from({ length: 6 }).map((_, index) => (
-          <div
-            key={index}
-            data-mail-skeleton="row"
-            className="flex items-start gap-3 border-b border-border/60 px-3 py-3 sm:grid sm:grid-cols-[28px_minmax(140px,220px)_minmax(0,1fr)_104px] sm:items-center sm:gap-2 sm:px-4 sm:py-2"
-          >
-            <Skeleton className="hidden h-4 w-4 rounded-full sm:block" />
-            <div className="min-w-0 flex-1 sm:contents">
-              <div className="flex items-center justify-between gap-2 sm:block">
-                <Skeleton className="h-3.5 w-2/5 sm:w-3/4" />
-                <Skeleton className="h-3 w-12 sm:hidden" />
-              </div>
-              <div className="mt-2 space-y-1.5 sm:mt-0.5 sm:space-y-1">
-                <Skeleton className={cn("h-3.5", subjectWidths[index])} />
-                <Skeleton className={cn("h-3", previewWidths[index])} />
-              </div>
-            </div>
-            <Skeleton className="hidden h-3 w-14 sm:block" />
-          </div>
-        ))}
-      </div>
-    )
-  }
-
   return (
-    <div aria-hidden="true">
-      {Array.from({ length: 6 }).map((_, index) => (
+    <div aria-hidden="true" className="@container/mail bg-card">
+      {subjectWidths.map((width, index) => (
         <div
           key={index}
           data-mail-skeleton="row"
-          className="flex items-start gap-3 border-b border-border/60 px-3 py-1.5 sm:px-4"
+          className={cn(
+            "flex items-start border-b border-border/70 py-2.5",
+            compact
+              ? "gap-3 px-3 sm:px-4 @xl/mail:grid @xl/mail:grid-cols-[24px_min(20%,14rem)_minmax(0,1fr)_auto] @xl/mail:items-center @xl/mail:py-2"
+              : "gap-2 px-2 @xs/mail:gap-3 @xs/mail:px-3 @sm/mail:px-4"
+          )}
         >
-          <div className="w-5 shrink-0" />
-          <div className="min-w-0 flex-1 space-y-0.5">
-            <div className="flex h-5 items-center justify-between gap-2">
-              <Skeleton className="h-3.5 w-2/5 max-w-[140px] rounded-full md:max-w-[180px]" />
-              <Skeleton className="h-2.5 w-10 rounded-full" />
+          {compact ? (
+            <Skeleton className="mt-1.5 size-4 shrink-0 @xl/mail:mt-0" />
+          ) : (
+            <div className="w-4 shrink-0" />
+          )}
+          <div className={cn("min-w-0 flex flex-1 flex-col gap-1", compact && "@xl/mail:contents")}>
+            <div className={cn("flex h-5 items-center justify-between gap-2", compact && "h-7")}>
+              <Skeleton className={cn("h-3 w-2/5 max-w-40", compact && "@xl/mail:w-3/4")} />
+              <Skeleton className={cn("h-2.5 w-1/5 max-w-16", compact && "@xl/mail:hidden")} />
             </div>
-            <div className="flex h-[18px] items-center">
-              <Skeleton className={cn("h-3.5 rounded-full", subjectWidths[index])} />
+            <div className="flex h-5 items-center">
+              <Skeleton className={cn("h-3.5", width)} />
             </div>
-            <div className="flex h-[18px] items-center">
-              <Skeleton className={cn("h-2.5 rounded-full", previewWidths[index])} />
+            <div
+              className={cn("flex h-[18px] items-center", compact && "mt-0.5 h-5 @xl/mail:hidden")}
+            >
+              <Skeleton className={cn("h-2.5", previewWidths[index])} />
             </div>
           </div>
+          {compact && (
+            <div className="hidden items-center gap-5 @xl/mail:flex">
+              <Skeleton className="h-2.5 w-16" />
+              <Skeleton className="size-4" />
+            </div>
+          )}
         </div>
       ))}
+    </div>
+  )
+}
+
+export function ReaderEmptyState({ text }: { text: string }) {
+  return (
+    <div className="mail-detail-empty relative flex h-full items-center justify-center overflow-hidden bg-background p-6">
+      <div className="mail-detail-empty-inner relative text-center">
+        <div aria-hidden="true" className="relative mx-auto mb-5 size-16">
+          <span className="absolute inset-0 -rotate-12 rounded-lg border border-brand/15 bg-brand-soft" />
+          <div className="mail-detail-empty-icon relative flex size-full items-center justify-center rounded-lg border border-brand/20 bg-card text-brand-strong">
+            <Mail className="size-8" strokeWidth={1.6} />
+          </div>
+        </div>
+        <p className="text-sm font-medium text-muted-foreground">{text}</p>
+      </div>
+    </div>
+  )
+}
+
+export function DetailSkeleton({ compact = false }: { compact?: boolean }) {
+  return (
+    <div aria-hidden="true" className="@container/reader min-h-0 overflow-hidden bg-background">
+      <div className="space-y-4 border-b border-border/80 bg-card p-4 @lg/reader:p-6">
+        <div className="flex items-center justify-between gap-4">
+          <Skeleton className="h-6 w-2/3 max-w-xl" />
+          {compact ? (
+            <Skeleton className="size-8 shrink-0" />
+          ) : (
+            <div className="hidden shrink-0 gap-2 @lg/reader:flex">
+              <Skeleton className="h-8 w-16" />
+              <Skeleton className="h-8 w-16" />
+              <Skeleton className="h-8 w-16" />
+            </div>
+          )}
+        </div>
+        <div className="flex items-center gap-3">
+          <Skeleton className="size-10 shrink-0" />
+          <div className="min-w-0 flex-1 space-y-2">
+            <div className="flex justify-between">
+              <Skeleton className="h-3.5 w-1/3" />
+              <Skeleton className="h-3 w-1/4 max-w-28" />
+            </div>
+            <Skeleton className="h-3 w-2/5" />
+          </div>
+        </div>
+        <Skeleton className="h-3 w-1/2 @sm/reader:ml-13" />
+      </div>
+      <div className="p-4 @lg/reader:px-6">
+        <Skeleton className="mb-3 h-8 w-24" />
+        <div className="space-y-3 rounded-lg border border-border/80 bg-card p-4">
+          <Skeleton className="h-3.5 w-1/4" />
+          <Skeleton className="h-3.5 w-full" />
+          <Skeleton className="h-3.5 w-[92%]" />
+          <Skeleton className="h-3.5 w-[61%]" />
+        </div>
+      </div>
     </div>
   )
 }
@@ -110,19 +166,19 @@ export function MailEmptyState({
   tone?: "brand" | "danger"
 }) {
   return (
-    <div className="mail-empty flex min-h-52 flex-col items-center justify-center gap-3.5 px-6 py-10 text-center">
+    <div className="mail-empty flex min-h-60 flex-col items-center justify-center gap-4 px-3 py-10 @xs/mail:px-6 text-center">
       <div
         aria-hidden="true"
         className={cn(
-          "flex size-14 shrink-0 items-center justify-center rounded-lg border shadow-sm",
+          "flex size-12 shrink-0 items-center justify-center rounded-lg border ring-4",
           tone === "danger"
-            ? "border-destructive/20 bg-destructive/10 text-destructive"
-            : "border-brand/20 bg-brand-soft text-brand"
+            ? "border-destructive/25 bg-destructive/10 text-destructive dark:[--destructive:346_78%_76%] ring-destructive/5"
+            : "border-brand/20 bg-brand-soft text-brand-strong ring-brand/5"
         )}
       >
         {icon ?? <MailOpen className="h-6 w-6" />}
       </div>
-      <div className="max-w-sm break-words text-sm leading-6 font-medium text-foreground/85">
+      <div className="max-w-full text-sm leading-6 font-medium text-balance text-foreground/85 [overflow-wrap:anywhere] sm:max-w-[min(100%,24rem)]">
         {text}
       </div>
       {action}
@@ -169,57 +225,74 @@ export function MailPagination({
   const rangeLabel =
     itemCount > 0 ? `${rangeStart}–${rangeEnd} / ${totalCount ?? ""}` : `0 / ${totalCount ?? 0}`
   return (
-    <div className="flex min-h-12 shrink-0 items-center justify-between gap-2 border-t border-border/70 bg-background px-3 py-2 text-xs text-muted-foreground sm:px-4">
-      <div className="min-w-0 truncate whitespace-nowrap tabular-nums">
-        {typeof totalCount === "number" ? rangeLabel : uiText("第 {0} 页", [pageNumber])}
-      </div>
-      <div className="flex shrink-0 items-center gap-1.5">
-        <span className="hidden whitespace-nowrap min-[420px]:inline">{uiText("每页")}</span>
-        <Select
-          value={String(pageSize)}
-          onValueChange={(value) => onPageSizeChange(Number(value) as MailPageSize)}
-          disabled={loading}
-        >
-          <SelectTrigger
-            className="h-8 w-[68px] bg-background px-2"
-            aria-label={uiText("每页邮件数")}
+    <div className="@container/footer shrink-0 border-t border-border/80 bg-card text-xs text-muted-foreground tabular-nums">
+      <div className="flex min-h-12 flex-wrap items-center justify-between gap-x-1 gap-y-1 px-2 py-1.5 @xs/footer:px-3 @sm/footer:px-4">
+        <div className="min-w-0 flex-auto [overflow-wrap:anywhere]">
+          {typeof totalCount === "number" ? rangeLabel : uiText("第 {0} 页", [pageNumber])}
+        </div>
+        <div className="flex shrink-0 items-center gap-1.5">
+          <span className="hidden whitespace-nowrap @[24rem]/footer:inline">{uiText("每页")}</span>
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild disabled={loading}>
+              <Button
+                type="button"
+                variant="outline"
+                className="h-8 w-14 justify-between gap-1 bg-background px-1.5 text-xs text-foreground hover:border-brand/40 @sm/footer:w-16"
+                aria-label={uiText("每页邮件数") + " " + pageSize}
+              >
+                {pageSize}
+                <ChevronDown className="opacity-50" />
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end" aria-label={uiText("每页邮件数")} className="min-w-20">
+              {([20, 30, 50] as const).map((size) => (
+                <DropdownMenuItem
+                  key={size}
+                  role="menuitemradio"
+                  aria-checked={pageSize === size}
+                  disabled={loading}
+                  className="min-h-9 justify-between"
+                  onSelect={() => {
+                    if (size !== pageSize) onPageSizeChange(size)
+                  }}
+                >
+                  {size}
+                  {pageSize === size && <Check className="text-brand-strong" />}
+                </DropdownMenuItem>
+              ))}
+            </DropdownMenuContent>
+          </DropdownMenu>
+        </div>
+        <div className="flex min-w-0 items-center gap-0.5 @max-[14rem]/footer:w-full @max-[14rem]/footer:justify-between @sm/footer:ml-2">
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon"
+            className="size-8 shrink-0 hover:bg-brand-soft hover:text-brand-strong disabled:opacity-35"
+            disabled={!hasPreviousPage || loading}
+            onClick={onPreviousPage}
+            title={uiText("上一页")}
+            aria-label={uiText("上一页")}
           >
-            <SelectValue />
-          </SelectTrigger>
-          <SelectContent align="end">
-            <SelectItem value="20">20</SelectItem>
-            <SelectItem value="30">30</SelectItem>
-            <SelectItem value="50">50</SelectItem>
-          </SelectContent>
-        </Select>
-        <Button
-          type="button"
-          variant="ghost"
-          size="icon"
-          className="h-8 w-8"
-          disabled={!hasPreviousPage || loading}
-          onClick={onPreviousPage}
-          title={uiText("上一页")}
-          aria-label={uiText("上一页")}
-        >
-          <ChevronLeft className="h-4 w-4" />
-        </Button>
-        <span className="min-w-10 whitespace-nowrap text-center tabular-nums text-foreground">
-          {uiText("{0}", [pageNumber])}
-          {totalPages ? ` / ${totalPages}` : ""}
-        </span>
-        <Button
-          type="button"
-          variant="ghost"
-          size="icon"
-          className="h-8 w-8"
-          disabled={!hasNextPage || loading}
-          onClick={onNextPage}
-          title={uiText("下一页")}
-          aria-label={uiText("下一页")}
-        >
-          <ChevronRight className="h-4 w-4" />
-        </Button>
+            <ChevronLeft className="h-4 w-4" />
+          </Button>
+          <span className="min-w-0 px-1 text-center text-xs font-medium text-foreground [overflow-wrap:anywhere]">
+            {uiText("{0}", [pageNumber])}
+            {totalPages ? ` / ${totalPages}` : ""}
+          </span>
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon"
+            className="size-8 shrink-0 hover:bg-brand-soft hover:text-brand-strong disabled:opacity-35"
+            disabled={!hasNextPage || loading}
+            onClick={onNextPage}
+            title={uiText("下一页")}
+            aria-label={uiText("下一页")}
+          >
+            <ChevronRight className="h-4 w-4" />
+          </Button>
+        </div>
       </div>
     </div>
   )

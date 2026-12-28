@@ -111,3 +111,52 @@ func TestForwardVerificationDisconnectRefundsQuotaAndCooldown(t *testing.T) {
 		t.Fatalf("immediate retry status=%d", code)
 	}
 }
+
+func TestForwardVerificationQueueSkipsSupersededAndExpiredMail(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	user, _ := defaultAdminUserAndMailbox(t, a)
+	relay := startQueueFakeSMTP(t)
+	host, port := relay.addr()
+	a.updateConfig(func(c *Config) { c.SMTPHost = host; c.SMTPPort = port; c.SMTPRequireTLS = false; c.SMTPUsername = "" })
+	start := a.now().UTC()
+	now := start
+	a.setNow(func() time.Time { return now })
+	request := func(email string) string {
+		t.Helper()
+		req := httptest.NewRequestWithContext(context.WithValue(t.Context(), userContextKey, user), http.MethodPost, "/api/me/forward-addresses/request", strings.NewReader(jsonEncode(map[string]string{"email": email})))
+		rec := httptest.NewRecorder()
+		a.handleRequestForwardAddressVerification(rec, req)
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("request status=%d", rec.Code)
+		}
+		var id string
+		if err := a.db.QueryRow("SELECT id FROM send_queue WHERE source=? AND recipients_json=? ORDER BY created_at DESC LIMIT 1", sendSourceForwardVerification, jsonEncode([]string{email})).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	const target = "pending@example.test"
+	old := request(target)
+	expired := request("expired@example.test")
+	relay.setRcptCode(target, 451)
+	a.processSendQueueItem(t.Context(), old)
+	now = start.Add(forwardVerificationCooldown)
+	current := request(target)
+	relay.setRcptCode(target, 250)
+	a.processSendQueueItem(t.Context(), old)
+	a.processSendQueueItem(t.Context(), current)
+	now = start.Add(forwardVerificationTTL)
+	a.processSendQueueItem(t.Context(), expired)
+	if _, accepted := relay.snapshot(); accepted != 1 {
+		t.Errorf("relay accepted %d messages, want only the current verification", accepted)
+	}
+	for _, id := range []string{old, expired} {
+		if status, _, _, next := queueRow(t, a, id); status != "failed" || !next.After(now.Add(sendQueueTerminalAttemptHorizon)) {
+			t.Errorf("obsolete verification status=%s next=%v", status, next)
+		}
+	}
+	if status, _, _, _ := queueRow(t, a, current); status != "delivered" {
+		t.Errorf("current verification status=%s", status)
+	}
+}

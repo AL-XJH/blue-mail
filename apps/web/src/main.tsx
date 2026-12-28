@@ -138,7 +138,7 @@ persistQueryCache(queryClient)
 setUnauthorizedHandler(() => clearAccountCache(queryClient, "registration"))
 const router = createBrowserRouter([
   {
-    // 无路径的父路由只负责兜住子路由的渲染错误：懒加载分块失效时
+    // 无路径的父路由兜住子路由的渲染错误：懒加载分块失效时
     // React Router 默认会显示英文错误页，用户没有任何恢复入口。
     errorElement: <RouteErrorPage />,
     children: [

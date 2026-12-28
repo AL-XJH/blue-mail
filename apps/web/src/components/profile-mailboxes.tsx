@@ -23,6 +23,7 @@ import {
   ExternalImapAccountPayload,
   ExternalImapFolder,
   ExternalImapOAuthProvider,
+  ExternalImapOAuthStartPayload,
   ExternalImapStorageMode,
   ExternalImapTlsMode,
   Mailbox,
@@ -67,9 +68,20 @@ import {
   SelectValue,
 } from "@/components/ui/select"
 import { ConfirmDialog } from "@/components/confirm-dialog"
+import { useOAuthRedirect } from "@/hooks/use-oauth-redirect"
 import { toast } from "@/hooks/use-toast"
 import { Field, EmptyState } from "@/components/profile-fields"
 import { refreshExternalImap } from "@/lib/profile-cache"
+import { authSessionGeneration } from "@/lib/auth-session"
+import {
+  externalAccountWriteKey,
+  externalFolderWriteKey,
+  externalConfig,
+  currentExternalTarget,
+  externalPayloadFromAccount,
+  externalConnectionChanged,
+  externalTargetReady,
+} from "@/lib/external-account"
 import { formatDateTime } from "@/lib/profile-helpers"
 
 export function MailboxManagement({
@@ -85,15 +97,14 @@ export function MailboxManagement({
   externalGmailOAuthConfigured,
   externalOutlookOAuthConfigured,
   externalAccounts,
-  externalPending,
+  externalPending: accountPending,
+  externalFailed,
   externalSyncingId,
   onSelect,
   onCopy,
   onOpen,
   onApply,
   onCreateExternal,
-  onStartExternalOAuth,
-  onReauthorizeExternal,
   onUpdateExternal,
   onDeleteExternal,
   onTestExternal,
@@ -112,21 +123,20 @@ export function MailboxManagement({
   externalOutlookOAuthConfigured: boolean
   externalAccounts: ExternalImapAccount[]
   externalPending: boolean
+  externalFailed: boolean
   externalSyncingId: string
   onSelect: (id: string) => void
   onCopy: (text: string) => void
   onOpen: (id: string) => void
   onApply: (payload: { domainId: string; localPart: string; displayName: string }) => Promise<void>
   onCreateExternal: (payload: ExternalImapAccountPayload) => Promise<boolean>
-  onStartExternalOAuth: (
-    provider: ExternalImapOAuthProvider,
-    payload: { mailboxId: string; email: string; storageMode: ExternalImapStorageMode }
-  ) => void
-  onReauthorizeExternal: (account: ExternalImapAccount) => void
-  onUpdateExternal: (id: string, payload: ExternalImapAccountPayload) => Promise<boolean>
-  onDeleteExternal: (id: string) => void
-  onTestExternal: (id: string) => void
-  onSyncExternal: (id: string) => void
+  onUpdateExternal: (
+    account: ExternalImapAccount,
+    payload: ExternalImapAccountPayload
+  ) => Promise<boolean>
+  onDeleteExternal: (account: ExternalImapAccount) => boolean
+  onTestExternal: (account: ExternalImapAccount) => void
+  onSyncExternal: (account: ExternalImapAccount) => void
 }) {
   useUiLanguage()
 
@@ -135,8 +145,81 @@ export function MailboxManagement({
   const [folderVisibilityTarget, setFolderVisibilityTarget] =
     React.useState<ExternalImapAccount | null>(null)
 
+  const deleteAccount =
+    !externalFailed &&
+    externalImapEnabled &&
+    currentExternalTarget(deleteExternalTarget, externalAccounts)
+  const folderAccount =
+    externalImapEnabled && currentExternalTarget(folderVisibilityTarget, externalAccounts)
+  React.useEffect(() => {
+    if (folderVisibilityTarget && !folderAccount) {
+      setFolderVisibilityTarget(null)
+      toast({ title: uiText("邮箱配置已变化，请关闭窗口重新打开后重试"), variant: "destructive" })
+    }
+  }, [folderVisibilityTarget, folderAccount])
   const canApply = !!applyOptions?.enabled && (applyOptions.domains || []).length > 0
   const selectedMailbox = mailboxes.find((item) => item.id === selectedMailboxId)
+  const qc = useQueryClient()
+  const reauthorizing = React.useRef<ExternalImapAccount | null>(null)
+  const oauth = useOAuthRedirect(
+    externalImapEnabled
+      ? JSON.stringify([
+          selectedMailbox?.id,
+          externalGmailOAuthConfigured,
+          externalOutlookOAuthConfigured,
+        ])
+      : null
+  )
+  // 重新授权的账号可能不属于当前选中的邮箱。轮询只更新状态时保留请求，
+  // 账号被替换、删除或无法再核实时立即撤销旧跳转。
+  const { pending: oauthPending, cancel: cancelOAuth } = oauth
+  React.useLayoutEffect(() => {
+    const target = reauthorizing.current
+    if (!oauthPending) reauthorizing.current = null
+    else if (target && (externalFailed || !currentExternalTarget(target, externalAccounts)))
+      cancelOAuth()
+  }, [cancelOAuth, externalAccounts, externalFailed, oauthPending])
+  const externalPending = accountPending || oauth.pending
+  function startOAuth(
+    provider: ExternalImapOAuthProvider,
+    payload: Omit<ExternalImapOAuthStartPayload, "enabled" | "syncReadState">,
+    target?: ExternalImapAccount
+  ) {
+    if (externalPending || (provider !== "gmail" && provider !== "outlook")) return
+    void oauth.start(
+      provider,
+      async (signal) => {
+        reauthorizing.current = target ?? null
+        function checkTarget() {
+          if (target && !externalTargetReady(qc, target))
+            throw new ApiError(409, "邮箱配置已变化，请关闭窗口重新打开后重试")
+        }
+        checkTarget()
+        const result = await api.startExternalImapOAuth(
+          provider,
+          { ...payload, syncReadState: true, enabled: true },
+          signal
+        )
+        checkTarget()
+        return result?.url
+      },
+      (message) =>
+        toast({ title: uiText("授权失败"), description: message, variant: "destructive" })
+    )
+  }
+  function onReauthorizeExternal(account: ExternalImapAccount) {
+    if (!account.oauthProvider) return
+    startOAuth(
+      account.oauthProvider,
+      {
+        accountId: account.id,
+        mailboxId: account.mailboxId,
+        email: account.username,
+        storageMode: account.storageMode,
+      },
+      account
+    )
+  }
   return (
     <div className="space-y-6">
       <section className="space-y-4">
@@ -213,21 +296,25 @@ export function MailboxManagement({
               <span className="shrink-0">{uiText("或使用 OAuth")}</span>
               <div className="flex flex-wrap items-center gap-2">
                 <ExternalImapOAuthDialog
+                  key={"gmail:" + selectedMailbox?.id}
                   provider="gmail"
                   selectedMailbox={selectedMailbox}
                   configured={externalGmailOAuthConfigured}
                   disabled={!selectedMailbox}
                   pending={externalPending}
-                  onStart={onStartExternalOAuth}
+                  onStart={startOAuth}
+                  onCancel={oauth.cancel}
                   compact
                 />
                 <ExternalImapOAuthDialog
+                  key={"outlook:" + selectedMailbox?.id}
                   provider="outlook"
                   selectedMailbox={selectedMailbox}
                   configured={externalOutlookOAuthConfigured}
                   disabled={!selectedMailbox}
                   pending={externalPending}
-                  onStart={onStartExternalOAuth}
+                  onStart={startOAuth}
+                  onCancel={oauth.cancel}
                   compact
                 />
               </div>
@@ -305,7 +392,7 @@ export function MailboxManagement({
                               variant="outline"
                               size="sm"
                               disabled={externalPending}
-                              onClick={() => onTestExternal(account.id)}
+                              onClick={() => onTestExternal(account)}
                             >
                               <Link2 className="h-4 w-4" />
                               {uiText("测试")}
@@ -316,7 +403,7 @@ export function MailboxManagement({
                                 variant="outline"
                                 size="sm"
                                 disabled={externalPending}
-                                onClick={() => onSyncExternal(account.id)}
+                                onClick={() => onSyncExternal(account)}
                               >
                                 <RefreshCcw
                                   className={cn(
@@ -336,7 +423,7 @@ export function MailboxManagement({
                               // 邮箱并删掉已同步的邮件。
                               mailboxId={account.mailboxId || selectedMailboxId}
                               pending={externalPending}
-                              onSubmit={(payload) => onUpdateExternal(account.id, payload)}
+                              onSubmit={(payload) => onUpdateExternal(account, payload)}
                             />
                             <DropdownMenu>
                               <DropdownMenuTrigger asChild>
@@ -366,7 +453,7 @@ export function MailboxManagement({
                                 <DropdownMenuSeparator />
                                 <DropdownMenuItem
                                   onSelect={() =>
-                                    onUpdateExternal(account.id, {
+                                    onUpdateExternal(account, {
                                       ...externalPayloadFromAccount(account),
                                       enabled: !account.enabled,
                                     })
@@ -398,7 +485,16 @@ export function MailboxManagement({
       <ConfirmDialog
         open={!!deleteExternalTarget}
         title="删除外部邮箱？"
-        description="会同时删除已经同步到本地的全部邮件和镜像文件夹，无法恢复。"
+        description={
+          deleteAccount
+            ? [
+                deleteAccount.username,
+                deleteAccount.host + ":" + deleteAccount.port,
+                uiText("会同时删除已经同步到本地的全部邮件和镜像文件夹，无法恢复。"),
+              ].join("\n")
+            : uiText("邮箱配置已变化，请关闭窗口重新打开后重试")
+        }
+        confirmDisabled={!deleteAccount}
         confirmText="删除"
         destructive
         pending={externalPending}
@@ -406,15 +502,14 @@ export function MailboxManagement({
           if (!next) setDeleteExternalTarget(null)
         }}
         onConfirm={() => {
-          if (!deleteExternalTarget) return
-          onDeleteExternal(deleteExternalTarget.id)
-          setDeleteExternalTarget(null)
+          if (!deleteAccount || externalPending) return
+          if (onDeleteExternal(deleteAccount)) setDeleteExternalTarget(null)
         }}
       />
-      {folderVisibilityTarget && (
+      {folderAccount && (
         <ExternalFolderVisibilityDialog
-          key={folderVisibilityTarget.id}
-          account={folderVisibilityTarget}
+          key={folderAccount.id}
+          account={folderAccount}
           onClose={() => setFolderVisibilityTarget(null)}
         />
       )}
@@ -681,6 +776,7 @@ function ExternalImapOAuthDialog({
   pending,
   compact,
   onStart,
+  onCancel,
 }: {
   provider: ExternalImapOAuthProvider
   selectedMailbox?: Mailbox
@@ -688,6 +784,7 @@ function ExternalImapOAuthDialog({
   disabled?: boolean
   pending: boolean
   compact?: boolean
+  onCancel: () => void
   onStart: (
     provider: ExternalImapOAuthProvider,
     payload: { mailboxId: string; email: string; storageMode: ExternalImapStorageMode }
@@ -699,9 +796,14 @@ function ExternalImapOAuthDialog({
   const [storageMode, setStorageMode] = React.useState<ExternalImapStorageMode>("local")
   const label = provider === "gmail" ? "Gmail OAuth" : "Microsoft 365 / Outlook OAuth"
 
+  function changeOpen(next: boolean) {
+    if (!next) onCancel()
+    setOpen(next)
+  }
+
   function submit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (pending || !selectedMailbox) return
+    if (pending || !configured || !selectedMailbox) return
     const form = new FormData(event.currentTarget)
     onStart(provider, {
       mailboxId: selectedMailbox.id,
@@ -711,7 +813,7 @@ function ExternalImapOAuthDialog({
   }
 
   return (
-    <Dialog open={open} onOpenChange={setOpen}>
+    <Dialog open={open} onOpenChange={changeOpen}>
       <Button
         type="button"
         variant={compact ? "ghost" : "outline"}
@@ -743,6 +845,7 @@ function ExternalImapOAuthDialog({
           </div>
           <Field label={uiText("外部邮箱地址（可选）")}>
             <Input
+              disabled={pending}
               name="email"
               type="email"
               placeholder={selectedMailbox?.address || "name@example.com"}
@@ -755,6 +858,7 @@ function ExternalImapOAuthDialog({
           </div>
           <Field label={uiText("存储模式")}>
             <Select
+              disabled={pending}
               value={storageMode}
               onValueChange={(value) => setStorageMode(value as ExternalImapStorageMode)}
             >
@@ -768,10 +872,10 @@ function ExternalImapOAuthDialog({
             </Select>
           </Field>
           <DialogFooter className="gap-2 [&>button]:w-full sm:[&>button]:w-auto">
-            <Button type="button" variant="outline" onClick={() => setOpen(false)}>
+            <Button type="button" variant="outline" onClick={() => changeOpen(false)}>
               {uiText("取消")}
             </Button>
-            <Button disabled={pending || !selectedMailbox}>
+            <Button disabled={pending || !configured || !selectedMailbox}>
               {pending ? uiText("跳转中...") : uiText("前往授权")}
             </Button>
           </DialogFooter>
@@ -796,20 +900,9 @@ function ExternalImapDialog({
 }) {
   useUiLanguage()
 
-  // 轮询会更新同步状态和时间。只比较可写配置与授权身份，避免刷新冲掉编辑中的输入。
-  function currentConfig() {
-    return JSON.stringify([
-      mailboxId,
-      account?.id,
-      account?.authMode,
-      account?.oauthProvider,
-      account?.oauthEmail,
-      account && externalPayloadFromAccount(account),
-    ])
-  }
   const [initialConfig, setInitialConfig] = React.useState<string | null>(null)
   const open = initialConfig !== null
-  const conflict = open && initialConfig !== currentConfig()
+  const conflict = open && initialConfig !== externalConfig(mailboxId, account)
   const submitting = React.useRef(false)
   const [tlsMode, setTlsMode] = React.useState<ExternalImapTlsMode>(account?.tlsMode || "tls")
   const [port, setPort] = React.useState(
@@ -832,7 +925,7 @@ function ExternalImapDialog({
   }, [conflict, open])
 
   function openDialog() {
-    setInitialConfig(currentConfig())
+    setInitialConfig(externalConfig(mailboxId, account))
     const nextTlsMode = account?.tlsMode || "tls"
     setTlsMode(nextTlsMode)
     setPort(String(account?.port || defaultExternalPort(nextTlsMode)))
@@ -869,15 +962,7 @@ function ExternalImapDialog({
       enabled,
     }
     // 改连接参数会让服务端清空已同步邮件：提交前明确确认。
-    if (
-      account &&
-      (payload.host !== account.host ||
-        payload.port !== account.port ||
-        payload.tlsMode !== account.tlsMode ||
-        payload.username !== account.username ||
-        payload.storageMode !== account.storageMode ||
-        payload.mailboxId !== account.mailboxId)
-    ) {
+    if (account && externalConnectionChanged(account, payload)) {
       setPendingPayload(payload)
       return
     }
@@ -1068,21 +1153,6 @@ function ExternalImapDialog({
   )
 }
 
-function externalPayloadFromAccount(account: ExternalImapAccount): ExternalImapAccountPayload {
-  return {
-    mailboxId: account.mailboxId,
-    name: account.name,
-    host: account.host,
-    port: account.port,
-    tlsMode: account.tlsMode,
-    username: account.username,
-    password: "",
-    storageMode: account.storageMode,
-    syncReadState: account.syncReadState,
-    enabled: account.enabled,
-  }
-}
-
 function defaultExternalPort(tlsMode: ExternalImapTlsMode): number {
   return tlsMode === "tls" ? 993 : 143
 }
@@ -1127,7 +1197,7 @@ function ExternalFolderVisibilityDialog({
   const [draft, setDraft] = React.useState<ExternalImapFolder[] | null>(null)
   const [search, setSearch] = React.useState("")
   const [dragging, setDragging] = React.useState("")
-  const queryKey = ["external-imap-folder-settings", account.id]
+  const queryKey = [...externalFolderWriteKey, account.id]
   // 离开个人中心再回来时，旧实例的两步保存仍可能在执行。
   const saving = useIsMutating({ mutationKey: queryKey }) > 0
   const folders = useQuery({
@@ -1138,23 +1208,49 @@ function ExternalFolderVisibilityDialog({
   })
   const save = useMutation({
     mutationKey: queryKey,
-    mutationFn: async ({ order, hidden }: ReturnType<typeof externalFolderChanges>) => {
+    networkMode: "always",
+    retry: false,
+    mutationFn: async ({
+      order,
+      hidden,
+      generation,
+      baseline,
+    }: ReturnType<typeof externalFolderChanges> & {
+      generation: number
+      baseline: ExternalImapFolder[]
+    }) => {
+      function checkTarget() {
+        const state = qc.getQueryState<{ items: ExternalImapFolder[] }>(queryKey)
+        if (
+          generation !== authSessionGeneration() ||
+          !externalTargetReady(qc, account) ||
+          state?.status !== "success" ||
+          state.isInvalidated ||
+          state.fetchStatus !== "idle" ||
+          state.data?.items !== baseline
+        )
+          throw new ApiError(409, "邮箱配置已变化，请关闭窗口重新打开后重试")
+      }
+      checkTarget()
       if (order) {
         const result = await api.setExternalFolderOrder(account.id, order)
         if (result?.ok !== true || !sameFolderNames(result.folders, order))
           throw new ApiError(0, "无法确认文件夹顺序是否已保存")
       }
       if (hidden) {
+        if (order) checkTarget()
         const result = await api.setExternalHiddenFolders(account.id, hidden)
         if (result?.ok !== true || !sameFolderNames(result.hiddenFolders, hidden))
           throw new ApiError(0, "无法确认文件夹显示设置是否已保存")
       }
     },
-    onSuccess: () => {
+    onSuccess: (_, { generation }) => {
+      if (generation !== authSessionGeneration()) return
       toast({ title: uiText("文件夹显示设置已保存") })
       onClose()
     },
-    onError: (err: Error) => {
+    onError: (err: Error, { generation }) => {
+      if (generation !== authSessionGeneration()) return
       toast({
         title: uiText("保存失败"),
         description: errorMessage(err, err instanceof ApiError ? err.status : undefined),
@@ -1162,7 +1258,8 @@ function ExternalFolderVisibilityDialog({
       })
       setDraft(null)
     },
-    onSettled: async () => {
+    onSettled: async (_, _error, { generation }) => {
+      if (generation !== authSessionGeneration()) return
       // 即使隐藏设置写入失败，顺序也可能已生效。同步远端列表和本地镜像文件夹。
       refreshExternalImap(qc, account.id, "visibility", account.mailboxId)
       // 丢弃旧缓存和写入中途发出的读取。仅在弹窗仍打开（失败或重新挂载）时等待补读。
@@ -1364,7 +1461,13 @@ function ExternalFolderVisibilityDialog({
             type="button"
             disabled={saving || !items.length || !changed}
             onClick={() => {
-              if (!qc.isMutating({ mutationKey: queryKey })) save.mutate(changes)
+              if (
+                !original ||
+                qc.isMutating({ mutationKey: externalFolderWriteKey }) ||
+                qc.isMutating({ mutationKey: externalAccountWriteKey })
+              )
+                return
+              save.mutate({ ...changes, generation: authSessionGeneration(), baseline: original })
             }}
           >
             {saving ? uiText("保存中...") : uiText("保存")}

@@ -6,6 +6,7 @@ import (
 	"database/sql/driver"
 	"encoding/json"
 	"net/http/httptest"
+	"slices"
 	"sync/atomic"
 	"testing"
 )
@@ -176,6 +177,183 @@ func TestMailSearchPageSharesSnapshotWithCountAndLabels(t *testing.T) {
 			}
 			if next := load(); next.TotalCount != 0 || len(next.Items) != 0 {
 				t.Fatalf("next request still sees %d messages", next.TotalCount)
+			}
+		})
+	}
+}
+
+// 用另一条 WAL 连接在授权后撤销访问，或在读到正文、会话 ID 后删除邮件。
+func TestMessageDetailReadSnapshot(t *testing.T) {
+	for _, mode := range []string{"thread", "legacy", "detail", "revoked", "revised", "disabled"} {
+		t.Run(mode, func(t *testing.T) {
+			a, mb, _ := seedSharedLabels(t)
+			user := benchUser(t, a)
+			const id = "bench-msg-0"
+			writer := a.db
+			if mode == "revoked" || mode == "revised" {
+				user = &User{ID: "guest"}
+			}
+			if mode == "legacy" {
+				if _, err := writer.Exec("UPDATE messages SET thread_id='' WHERE id=?", id); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if mode == "detail" {
+				if _, err := writer.Exec("INSERT INTO attachments(id,message_id,filename,content_type,size_bytes,storage_path,created_at) VALUES('file',?,'before.pdf','application/pdf',10,'','')", id); err != nil {
+					t.Fatal(err)
+				}
+			}
+			changed := false
+			connector := &mailQueryConnector{inner: writer.Driver(), dsn: sqliteDSN(a.config().DBPath), beforeQuery: func(n int64) {
+				// 第一次查授权，第二次在事务内复核并读取邮件，第三次加载关联数据。
+				want := int64(3)
+				if mode == "disabled" || mode == "revoked" || mode == "revised" {
+					want = 2
+				}
+				if n != want {
+					return
+				}
+				query, arg := "DELETE FROM messages WHERE id=?", id
+				if mode == "revised" {
+					query, arg = "UPDATE mailbox_shares SET allow_attachments=0,version=version+1 WHERE id=?", "shared"
+				}
+				if mode == "revoked" {
+					query, arg = "UPDATE mailbox_shares SET revoked_at='now',version=version+1 WHERE id=?", "shared"
+				}
+				if mode == "disabled" {
+					query, arg = "UPDATE mailboxes SET status='disabled' WHERE id=?", mb
+				}
+				res, err := writer.Exec(query, arg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				rows, err := res.RowsAffected()
+				if err != nil || rows != 1 {
+					t.Fatalf("rows=%d err=%v", rows, err)
+				}
+				changed = true
+			}}
+			a.db = sql.OpenDB(connector)
+			a.db.SetMaxOpenConns(1)
+			t.Cleanup(func() { a.db.Close(); a.db = writer })
+			load := func() *httptest.ResponseRecorder {
+				req := withChiParam(benchHandlerReq(t, user, "/api/mail/messages/"+id+"?markRead=0&q=subject"), "id", id)
+				rec := httptest.NewRecorder()
+				switch mode {
+				case "detail", "disabled":
+					a.handleMailMessage(rec, req)
+				case "legacy":
+					req.URL.RawQuery = ""
+					a.handleMailMessageThread(rec, req)
+				default:
+					a.handleMailMessageThread(rec, req)
+				}
+				return rec
+			}
+			rec := load()
+			if !changed {
+				t.Fatal("writer did not run")
+			}
+			if mode == "revoked" || mode == "revised" || mode == "disabled" {
+				if rec.Code != 404 {
+					t.Errorf("stale authorization status=%d", rec.Code)
+				}
+				return
+			}
+			if rec.Code != 200 {
+				t.Fatalf("status=%d", rec.Code)
+			}
+			if mode == "detail" {
+				var msg MailMessage
+				if err := json.Unmarshal(rec.Body.Bytes(), &msg); err != nil || msg.ID != id || len(msg.Attachments) != 1 || msg.Attachments[0].Filename != "before.pdf" || len(msg.Labels) != 3 {
+					t.Errorf("attachments=%d labels=%d err=%v", len(msg.Attachments), len(msg.Labels), err)
+				}
+			} else {
+				var page struct {
+					Items             []MailMessage
+					MatchedMessageIDs []string
+				}
+				if err := json.Unmarshal(rec.Body.Bytes(), &page); err != nil {
+					t.Fatal(err)
+				}
+				found := false
+				for _, m := range page.Items {
+					if m.ID == id && len(m.Labels) == 3 {
+						found = true
+					}
+				}
+				if !found || mode == "thread" && !slices.Contains(page.MatchedMessageIDs, id) {
+					t.Errorf("anchor with labels=%t items=%d matches=%v", found, len(page.Items), page.MatchedMessageIDs)
+				}
+			}
+			if next := load(); next.Code != 404 {
+				t.Errorf("deleted message still visible: %d", next.Code)
+			}
+		})
+	}
+}
+
+// Change the grant on a second WAL connection immediately before the page
+// query. A previously authorized request must not read the new snapshot
+// using its old folder, attachment or starred scope.
+func TestMailPageRechecksAccessInSnapshot(t *testing.T) {
+	for _, tc := range []struct {
+		name, change string
+		owner        bool
+		query        int64
+	}{
+		{"folder", "UPDATE mailbox_shares SET revoked_at='now' WHERE id='shared'", false, 4},
+		{"starred", "UPDATE mailbox_shares SET include_starred=0,version=version+1 WHERE id='shared'", false, 3},
+		{"threads", "UPDATE mailbox_shares SET scope='custom',version=version+1 WHERE id='shared'", false, 3},
+		{"owner", "UPDATE mailboxes SET status='disabled'", true, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, mb, _ := seedSharedLabels(t)
+			if _, err := a.db.Exec("UPDATE mailbox_shares SET scope='all',include_starred=1 WHERE id='shared'"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := a.db.Exec("UPDATE messages SET folder_id=(SELECT id FROM folders WHERE mailbox_id=? AND name='Inbox'),is_starred=1,thread_id=id,imap_uid=rowid+1000 WHERE mailbox_id=?", mb, mb); err != nil {
+				t.Fatal(err)
+			}
+			user := &User{ID: "guest"}
+			if tc.owner {
+				user = benchUser(t, a)
+			}
+			handle := a.handleMailMessages
+			if tc.name == "threads" {
+				handle = a.handleMailThreads
+			} else if tc.name == "starred" {
+				handle = a.handleStarredMessages
+			}
+			load := func() mailMessagePage {
+				req := benchHandlerReq(t, user, "/?mailboxId="+mb+"&q=subject&limit=20")
+				rec := httptest.NewRecorder()
+				handle(rec, req)
+				var page mailMessagePage
+				if err := json.Unmarshal(rec.Body.Bytes(), &page); err != nil || rec.Code != 200 {
+					t.Fatalf("status=%d err=%v", rec.Code, err)
+				}
+				return page
+			}
+			if page := load(); len(page.Items) != 20 || page.NextCursor == "" {
+				t.Fatal("missing initial page")
+			}
+			writer := a.db
+			changed := false
+			connector := &mailQueryConnector{inner: writer.Driver(), dsn: sqliteDSN(a.config().DBPath), beforeQuery: func(n int64) {
+				if n == tc.query {
+					if _, err := writer.Exec(tc.change); err != nil {
+						t.Fatal(err)
+					}
+					changed = true
+				}
+			}}
+			a.db = sql.OpenDB(connector)
+			a.db.SetMaxOpenConns(1)
+			t.Cleanup(func() { a.db.Close(); a.db = writer })
+			page := load()
+			if !changed || len(page.Items) != 0 || page.NextCursor != "" || page.TotalCount != 0 {
+				t.Fatalf("changed=%v stale items=%d total=%d cursor=%v", changed, len(page.Items), page.TotalCount, page.NextCursor != "")
 			}
 		})
 	}

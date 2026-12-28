@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -191,7 +190,7 @@ func runNativeMaintenanceWithActions(ctx context.Context, mode string, args []st
 }
 
 func writeNativeMaintenanceReceipt(stdout io.Writer, receipt nativeMaintenanceReceipt) error {
-	if err := json.NewEncoder(stdout).Encode(receipt); err != nil {
+	if err := writeReportJSON(stdout, receipt); err != nil {
 		return fmt.Errorf("cannot write native maintenance receipt; database/directory outcome may already have changed; retain the selected journal directory: %w", err)
 	}
 	return nil

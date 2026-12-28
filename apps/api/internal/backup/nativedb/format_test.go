@@ -139,3 +139,85 @@ func TestFormatAppliesCellLimitPerKind(t *testing.T) {
 		t.Fatal("small cell limit broke read", err)
 	}
 }
+
+func nativeMessages(tb testing.TB, size, n int) []byte {
+	tb.Helper()
+	var data bytes.Buffer
+	limits := DefaultLimits()
+	w, err := NewWriter(&data, headerFixture(), limits)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	body, err := EncodeCell(strings.Repeat("test", size/4), true, limits.MaxCellBytes)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	for range n {
+		if err := w.Row("messages", []Cell{body, {Kind: "int", Data: "1"}, {Kind: "null"}}); err != nil {
+			tb.Fatal(err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		tb.Fatal(err)
+	}
+	return data.Bytes()
+}
+
+func BenchmarkNativeRead(b *testing.B) {
+	for _, tc := range []struct {
+		name    string
+		size, n int
+	}{{"small", 1024, 512}, {"large", 128 << 10, 8}} {
+		b.Run(tc.name, func(b *testing.B) {
+			input := nativeMessages(b, tc.size, tc.n)
+			b.SetBytes(int64(len(input)))
+			for b.Loop() {
+				if _, n, err := Read(b.Context(), bytes.NewReader(input), DefaultLimits(), nil, nil); err != nil || n != int64(tc.n) {
+					b.Fatal(n, err)
+				}
+			}
+		})
+	}
+}
+
+func TestNativeReadSpanningBuffers(t *testing.T) {
+	input := nativeMessages(t, 128<<10, 3)
+	lines := bytes.Split(input, []byte{'\n'})
+	limits := DefaultLimits()
+	limits.MaxRecordBytes = len(lines[1]) + 1
+	var retained []Cell
+	_, n, err := Read(t.Context(), bytes.NewReader(input), limits, nil, func(table string, cells []Cell) error { retained = append(retained, cells[0]); return nil })
+	if err != nil || n != 3 || len(retained) != 3 {
+		t.Fatal(n, err)
+	}
+	for _, cell := range retained {
+		value, err := cell.Value(limits.MaxCellBytes)
+		if err != nil || value != strings.Repeat("test", (128<<10)/4) {
+			t.Fatal("changed body", err)
+		}
+	}
+	limits.MaxRecordBytes--
+	if _, _, err := Read(t.Context(), bytes.NewReader(input), limits, nil, nil); err != ErrInvalid {
+		t.Fatal("excess record accepted", err)
+	}
+}
+
+func TestFormatUTF8ValidationWithoutMaterializing(t *testing.T) {
+	var data bytes.Buffer
+	writer, err := NewWriter(&data, headerFixture(), DefaultLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cells := []Cell{{Kind: "utf8", Data: "/w=="}, {Kind: "int", Data: "1"}, {Kind: "null"}}
+	if err := writer.Row("messages", cells); err != ErrInvalid {
+		t.Fatal("invalid UTF-8 accepted", err)
+	}
+	cells[0].Kind = "binary"
+	if err := writer.Row("messages", cells); err != nil {
+		t.Fatal(err)
+	}
+	cells[0] = Cell{Kind: "utf8", Data: "bWFpbA=="}
+	if value, err := cells[0].Value(4); err != nil || value != "mail" {
+		t.Fatal("text was not materialized", err)
+	}
+}

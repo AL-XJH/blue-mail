@@ -3,16 +3,19 @@ package app
 import (
 	"context"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
 	"net/http"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"github.com/go-chi/chi/v5"
 )
@@ -24,15 +27,16 @@ type MailboxApplyOptions struct {
 }
 
 func (a *App) handleMailboxApplyOptions(w http.ResponseWriter, r *http.Request) {
-	domains, err := a.mailboxApplyDomains(r.Context())
+	cfg := a.config()
+	domains, err := a.mailboxApplyDomains(r.Context(), cfg)
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to load domains")
 		return
 	}
 	respondJSON(w, http.StatusOK, MailboxApplyOptions{
-		Enabled:          a.config().UserMailboxApplyEnabled,
+		Enabled:          cfg.UserMailboxApplyEnabled,
 		Domains:          domains,
-		ReservedPrefixes: parseReservedPrefixes(a.config().ReservedMailboxPrefixes),
+		ReservedPrefixes: parseReservedPrefixes(cfg.ReservedMailboxPrefixes),
 	})
 }
 
@@ -169,131 +173,370 @@ func (a *App) handleApplyMailbox(w http.ResponseWriter, r *http.Request) {
 	respondJSON(w, http.StatusCreated, mailbox)
 }
 
-func (a *App) mailboxApplyDomains(ctx context.Context) ([]Domain, error) {
-	if !a.config().UserMailboxApplyEnabled {
+func (a *App) mailboxApplyDomains(ctx context.Context, cfg *Config) ([]Domain, error) {
+	if !cfg.UserMailboxApplyEnabled {
 		return []Domain{}, nil
 	}
-	ids := cleanIDList(strings.Split(a.config().UserMailboxDomainIDs, ","))
-	if len(ids) == 0 {
-		return []Domain{}, nil
-	}
+	ids := cleanIDList(strings.Split(cfg.UserMailboxDomainIDs, ","))
 	items := make([]Domain, 0, len(ids))
-	for _, id := range ids {
-		domain, err := a.domainByID(ctx, id)
-		if errors.Is(err, sql.ErrNoRows) {
-			continue
+	// IN does not preserve the configured order. Restore it within each batch
+	// and skip missing or disabled domains without fetching private keys.
+	for batch := range slices.Chunk(ids, 500) {
+		args := make([]any, len(batch))
+		for i, id := range batch {
+			args[i] = id
 		}
+		rows, err := a.db.QueryContext(ctx, `SELECT id,name,status,dkim_selector,dkim_public_key,dns_status,dns_checked_at,created_at
+   FROM domains WHERE status='active' AND id IN (?`+strings.Repeat(",?", len(batch)-1)+")", args...)
 		if err != nil {
 			return nil, err
 		}
-		if domain.Status == "active" {
-			items = append(items, *domain)
+		byID := make(map[string]Domain, len(batch))
+		for rows.Next() {
+			domain, err := scanDomain(rows)
+			if err != nil {
+				rows.Close()
+				return nil, err
+			}
+			byID[domain.ID] = domain
+		}
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+		for _, id := range batch {
+			if domain, ok := byID[id]; ok {
+				items = append(items, domain)
+			}
 		}
 	}
 	return items, nil
 }
 
+type contactView struct {
+	Contact
+	Revision string `json:"revision,omitempty"`
+}
+
+// Bind revisions to the owner, identity and visible fields, even if the
+// database clock does not advance between two edits.
+func contactRevision(item Contact) string {
+	return hashToken(jsonEncode(item))
+}
+
+func validContactRevision(value string) bool {
+	if len(value) != 64 {
+		return false
+	}
+	_, err := hex.DecodeString(value)
+	return err == nil
+}
+
 func (a *App) handleListContacts(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	user := currentUser(r)
-	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	page, err := parseAdminListParams(r, "hasNote", "sortBy", "sortOrder", "includeRevision")
+	if err != nil {
+		badRequest(w, err)
+		return
+	}
+	withRevision := page.values.Get("includeRevision") == "true"
+	if page.values.Has("includeRevision") && !withRevision && page.values.Get("includeRevision") != "false" {
+		badRequest(w, errors.New("includeRevision must be true or false"))
+		return
+	}
+	q := strings.TrimSpace(page.values.Get("q"))
 	if len([]rune(q)) > 200 {
 		badRequest(w, errors.New("search query is too long"))
 		return
 	}
-	query := `SELECT id,user_id,name,email,note,created_at FROM contacts WHERE user_id=?`
+	query := contactSelect
 	args := []any{user.ID}
 	if q != "" {
 		like := "%" + strings.NewReplacer("!", "!!", "%", "!%", "_", "!_").Replace(q) + "%"
 		query += ` AND (LOWER(name) LIKE LOWER(?) ESCAPE '!' OR LOWER(email) LIKE LOWER(?) ESCAPE '!' OR LOWER(note) LIKE LOWER(?) ESCAPE '!')`
 		args = append(args, like, like, like)
 	}
-	query += ` ORDER BY LOWER(name),LOWER(email),id`
+	switch page.values.Get("hasNote") {
+	case "":
+	case "true":
+		query += " AND note<>''"
+	case "false":
+		query += " AND note=''"
+	default:
+		badRequest(w, errors.New("hasNote must be true or false"))
+		return
+	}
+	order := " ASC"
+	switch page.values.Get("sortOrder") {
+	case "", "asc":
+	case "desc":
+		order = " DESC"
+	default:
+		badRequest(w, errors.New("sortOrder must be asc or desc"))
+		return
+	}
+	switch page.values.Get("sortBy") {
+	case "", "name":
+		query += " ORDER BY LOWER(name)" + order + ",LOWER(email)" + order + ",id" + order
+	case "email":
+		query += " ORDER BY LOWER(email)" + order + ",id" + order
+	default:
+		badRequest(w, errors.New("sortBy must be name or email"))
+		return
+	}
+	// The composer reads the full address book unless pagination is requested.
+	query, args = page.pageSQL(query, args)
 	rows, err := a.db.QueryContext(r.Context(), query, args...)
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to load contacts")
 		return
 	}
 	defer rows.Close()
-	items := []Contact{}
+	items := []contactView{}
 	for rows.Next() {
 		item, err := scanContact(rows)
 		if err != nil {
 			respondError(w, http.StatusInternalServerError, "failed to scan contacts")
 			return
 		}
-		items = append(items, item)
+		view := contactView{Contact: item}
+		if withRevision {
+			view.Revision = contactRevision(item)
+		}
+		items = append(items, view)
 	}
 	if err := rows.Err(); err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to load items")
 		return
 	}
+	if page.limit > 0 {
+		respondAdminPage(w, items, page.limit)
+		return
+	}
 	respondJSON(w, http.StatusOK, map[string]any{"items": items})
 }
 
-func (a *App) handleCreateContact(w http.ResponseWriter, r *http.Request) {
-	user := currentUser(r)
-	var req struct {
-		Name  string `json:"name"`
-		Email string `json:"email"`
-		Note  string `json:"note"`
+type contactFields struct {
+	Name  *string `json:"name"`
+	Email *string `json:"email"`
+	Note  *string `json:"note"`
+}
+
+// Contacts are recipients, including external addresses. Keep the address
+// book's lowercase lookup keys, but never strip punctuation from local parts.
+func contactEmail(raw string) (string, error) {
+	email := strings.ToLower(strings.TrimSpace(raw))
+	if strings.ContainsAny(raw, "\r\n") || strings.IndexFunc(email, unicode.IsSpace) >= 0 ||
+		validateDisplayText(email, 320, false) != nil || normalizeRecipientAddress(email) != email || !validRecipientAddress(email) {
+		return "", errors.New("invalid email")
 	}
-	if err := decodeJSON(r, &req); err != nil {
+	return email, nil
+}
+
+func (f contactFields) apply(item Contact) (Contact, error) {
+	if f.Email != nil {
+		email, err := contactEmail(*f.Email)
+		if err != nil {
+			return Contact{}, err
+		}
+		if item.Name == item.Email {
+			item.Name = ""
+		}
+		item.Email = email
+	}
+	if item.Email == "" {
+		return Contact{}, errors.New("invalid email")
+	}
+	if f.Name != nil {
+		item.Name = strings.TrimSpace(*f.Name)
+	}
+	if item.Name == "" {
+		item.Name = item.Email
+	}
+	nameLimit := 120
+	if item.Name == item.Email {
+		// The fallback must fit every valid address, including when a vCard
+		// export supplies it explicitly as FN.
+		nameLimit = 320
+	}
+	if err := validateDisplayText(item.Name, nameLimit, false); err != nil {
+		return Contact{}, errors.New("name contains disallowed characters or is too long")
+	}
+	if f.Note != nil {
+		item.Note = strings.TrimSpace(*f.Note)
+	}
+	if err := validateDisplayText(item.Note, 2000, true); err != nil {
+		return Contact{}, errors.New("note contains disallowed characters or is too long")
+	}
+	return item, nil
+}
+
+const contactSelect = "SELECT id,user_id,name,email,note,created_at FROM contacts WHERE user_id=?"
+const contactInsert = "INSERT INTO contacts(id,user_id,name,email,note,created_at,updated_at) VALUES "
+const contactValues = "(?,?,?,?,?,?,?)"
+
+// Always check an edit or delete guard inside the authenticated write transaction.
+func (a *App) lockContact(w http.ResponseWriter, r *http.Request, tx *sql.Tx, userID, id, revision string) (Contact, bool) {
+	item, err := scanContact(tx.QueryRowContext(r.Context(), contactSelect+" AND id=?"+a.permissionGroupWriteLock(), userID, id))
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		respondError(w, http.StatusNotFound, "contact not found")
+	case err != nil:
+		respondError(w, http.StatusInternalServerError, "failed to load contact")
+	case revision != "" && revision != contactRevision(item):
+		respondError(w, http.StatusConflict, "contact changed, reload and try again")
+	default:
+		return item, true
+	}
+	return Contact{}, false
+}
+
+// POST without an ID retains the original email upsert. An explicit ID edits
+// only that record, including its address, and never creates a replacement.
+func (a *App) handleCreateContact(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	var req struct {
+		contactImportRequest
+		contactFields
+		ID         json.RawMessage `json:"id"`
+		Revision   json.RawMessage `json:"revision"`
+		CreateOnly json.RawMessage `json:"createOnly"`
+	}
+	if err := decodeJSONWithLimit(r, &req, 4<<20); err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			respondError(w, http.StatusRequestEntityTooLarge, "request body too large")
+			return
+		}
 		badRequest(w, err)
 		return
 	}
-	email, emailErr := normalizeEmailStrict(req.Email)
-	if emailErr != nil || email == "" || !validRecipientAddress(email) {
-		badRequest(w, errors.New("invalid email"))
+	if req.PreviewRevision != nil || req.VCard != nil || req.CSV != nil || req.Items != nil || req.OnConflict != "" || req.DryRun != nil {
+		if req.ID != nil || req.Revision != nil || req.CreateOnly != nil || req.contactFields != (contactFields{}) {
+			badRequest(w, errors.New("cannot combine contact import and single save"))
+			return
+		}
+		a.importContacts(w, r, req.contactImportRequest)
 		return
 	}
-	name := strings.TrimSpace(req.Name)
-	if name == "" {
-		name = email
-	}
-	if err := validateDisplayText(name, 120, false); err != nil {
-		badRequest(w, errors.New("name contains disallowed characters or is too long"))
+	var id string
+	if req.ID != nil && (json.Unmarshal(req.ID, &id) != nil || id == "" || len(id) > 64 || strings.TrimSpace(id) != id || strings.ContainsRune(id, 0) || req.contactFields == (contactFields{})) {
+		badRequest(w, errors.New("invalid contact edit"))
 		return
 	}
-	note := strings.TrimSpace(req.Note)
-	if err := validateDisplayText(note, 2000, true); err != nil {
-		badRequest(w, errors.New("note contains disallowed characters or is too long"))
+	var revision string
+	if req.Revision != nil && (id == "" || json.Unmarshal(req.Revision, &revision) != nil || !validContactRevision(revision)) {
+		badRequest(w, errors.New("invalid contact revision"))
 		return
 	}
-	id := newID("ctc")
+	var createOnly *bool
+	if req.CreateOnly != nil && (id != "" || json.Unmarshal(req.CreateOnly, &createOnly) != nil || createOnly == nil) {
+		badRequest(w, errors.New("invalid createOnly for contact"))
+		return
+	}
+	tx, user, session := a.beginAdminSessionWriteWithSession(w, r, PermissionMailContacts)
+	if tx == nil {
+		return
+	}
+	defer tx.Rollback()
+	ctx := r.Context()
+	var existing Contact
+	if id != "" {
+		var ok bool
+		existing, ok = a.lockContact(w, r, tx, user.ID, id, revision)
+		if !ok {
+			return
+		}
+	}
+	item, err := req.apply(existing)
+	if err != nil {
+		badRequest(w, err)
+		return
+	}
 	now := a.now().UTC().Format(time.RFC3339Nano)
-	query := upsertSQL(a.config().DBDriver, `INSERT INTO contacts(id,user_id,name,email,note,created_at,updated_at)
-		VALUES(?,?,?,?,?,?,?)`, `(user_id,email)`,
-		`name=excluded.name,note=excluded.note,updated_at=excluded.updated_at`,
-		`name=VALUES(name),note=VALUES(note),updated_at=VALUES(updated_at)`)
-	_, err := a.db.ExecContext(r.Context(), query,
-		id, user.ID, name, email, note, now, now)
-	if err != nil {
-		// 库写入失败是服务端问题，不能当 400 回显原始驱动错误。
-		a.log.Error("failed to create contact", "user", user.ID, "error", err)
-		respondError(w, http.StatusInternalServerError, "failed to create contact")
+	status := http.StatusCreated
+	lookup, key := " AND email=?", item.Email
+	if id != "" {
+		lookup, key = " AND id=?", id
+		status = http.StatusOK
+		_, err = tx.ExecContext(ctx, "UPDATE contacts SET name=?,email=?,note=?,updated_at=? WHERE user_id=? AND id=?", item.Name, item.Email, item.Note, now, user.ID, id)
+	} else if createOnly != nil && *createOnly {
+		item.ID = newID("ctc")
+		lookup, key = " AND id=?", item.ID
+		_, err = tx.ExecContext(ctx, contactInsert+contactValues, item.ID, user.ID, item.Name, item.Email, item.Note, now, now)
+	} else {
+		query := upsertSQL(a.config().DBDriver, contactInsert+contactValues, "(user_id,email)",
+			"name=excluded.name,note=excluded.note,updated_at=excluded.updated_at",
+			"name=VALUES(name),note=VALUES(note),updated_at=VALUES(updated_at)")
+		_, err = tx.ExecContext(ctx, query, newID("ctc"), user.ID, item.Name, item.Email, item.Note, now, now)
+	}
+	if isUniqueViolation(err) {
+		respondError(w, http.StatusConflict, "contact email already in use")
 		return
 	}
-	row := a.db.QueryRowContext(r.Context(), `SELECT id,user_id,name,email,note,created_at FROM contacts WHERE user_id=? AND email=?`, user.ID, email)
-	item, err := scanContact(row)
-	if err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to load contact")
+	// MySQL may report zero rows for a no-op. Verify the actual values
+	// for both edit paths before committing and returning the stored row.
+	var saved Contact
+	if err == nil {
+		saved, err = scanContact(tx.QueryRowContext(ctx, contactSelect+lookup, user.ID, key))
+	}
+	if err != nil || saved.Email != item.Email || saved.Name != item.Name || saved.Note != item.Note {
+		respondError(w, http.StatusInternalServerError, "failed to save contact")
 		return
 	}
-	respondJSON(w, http.StatusCreated, item)
+	if !a.commitSessionWrite(w, tx, session, "failed to save contact") {
+		return
+	}
+	respondJSON(w, status, contactView{Contact: saved, Revision: contactRevision(saved)})
 }
 
-func (a *App) handleDeleteContact(w http.ResponseWriter, r *http.Request) {
-	user := currentUser(r)
-	res, err := a.db.ExecContext(r.Context(), `DELETE FROM contacts WHERE id=? AND user_id=?`, chi.URLParam(r, "id"), user.ID)
-	if err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to delete contact")
+// Use the same account and session locks as saves, even for a single DELETE.
+func (a *App) deletePersonalItem(w http.ResponseWriter, r *http.Request, permission, query, name string) {
+	tx, user, session := a.beginAdminSessionWriteWithSession(w, r, permission)
+	if tx == nil {
 		return
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		respondError(w, http.StatusNotFound, "contact not found")
+	defer tx.Rollback()
+	a.deleteLockedPersonalItem(w, r, tx, session, user.ID, query, name)
+}
+
+func (a *App) deleteLockedPersonalItem(w http.ResponseWriter, r *http.Request, tx *sql.Tx, session lockedSession, userID, query, name string) {
+	res, err := tx.ExecContext(r.Context(), query, chi.URLParam(r, "id"), userID)
+	var n int64
+	if err == nil {
+		n, err = res.RowsAffected()
+	}
+	if err == nil && n == 0 {
+		respondError(w, http.StatusNotFound, name+" not found")
+		return
+	}
+	if err != nil || n != 1 {
+		respondError(w, http.StatusInternalServerError, "failed to delete "+name)
+		return
+	}
+	if !a.commitSessionWrite(w, tx, session, "failed to delete "+name) {
 		return
 	}
 	respondJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (a *App) handleDeleteContact(w http.ResponseWriter, r *http.Request) {
+	q, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil || len(q["revision"]) > 1 || (q.Has("revision") && !validContactRevision(q.Get("revision"))) {
+		badRequest(w, errors.New("invalid contact revision"))
+		return
+	}
+	tx, user, session := a.beginAdminSessionWriteWithSession(w, r, PermissionMailContacts)
+	if tx == nil {
+		return
+	}
+	defer tx.Rollback()
+	if revision := q.Get("revision"); revision != "" {
+		if _, ok := a.lockContact(w, r, tx, user.ID, chi.URLParam(r, "id"), revision); !ok {
+			return
+		}
+	}
+	a.deleteLockedPersonalItem(w, r, tx, session, user.ID, "DELETE FROM contacts WHERE id=? AND user_id=?", "contact")
 }
 
 func (a *App) handleListSignatures(w http.ResponseWriter, r *http.Request) {
@@ -320,25 +563,6 @@ func (a *App) handleListSignatures(w http.ResponseWriter, r *http.Request) {
 	respondJSON(w, http.StatusOK, map[string]any{"items": items})
 }
 
-// Serialize default selection per user, including the first default in an
-// empty scope. Read the target in this transaction before clearing any peers.
-func (a *App) beginSignatureWrite(w http.ResponseWriter, r *http.Request) *sql.Tx {
-	ctx := r.Context()
-	tx, err := a.db.BeginTx(ctx, nil)
-	if err == nil && a.permissionGroupWriteLock() != "" {
-		var found int
-		err = tx.QueryRowContext(ctx, "SELECT 1 FROM users WHERE id=? FOR UPDATE", currentUser(r).ID).Scan(&found)
-	}
-	if err != nil {
-		if tx != nil {
-			tx.Rollback()
-		}
-		respondError(w, http.StatusInternalServerError, "failed to start signature update")
-		return nil
-	}
-	return tx
-}
-
 const signatureSelect = "SELECT id,user_id,mailbox_id,name,content,is_default,created_at,updated_at FROM mail_signatures WHERE id=? AND user_id=?"
 
 func (a *App) lockSignature(w http.ResponseWriter, r *http.Request, tx *sql.Tx, id string) (MailSignature, bool) {
@@ -354,17 +578,51 @@ func (a *App) lockSignature(w http.ResponseWriter, r *http.Request, tx *sql.Tx, 
 	return item, true
 }
 
-func commitSignature(w http.ResponseWriter, r *http.Request, tx *sql.Tx, id string, status int) {
-	item, err := scanSignature(tx.QueryRowContext(r.Context(), signatureSelect, id, currentUser(r).ID))
-	if err != nil || tx.Commit() != nil {
+// The account lock serializes even the first default in an empty scope.
+// Verify both sides of a switch before commit. RowsAffected alone cannot
+// distinguish a skipped write from a valid no-op on MySQL.
+func (a *App) saveSignature(w http.ResponseWriter, r *http.Request, tx *sql.Tx, session lockedSession, want MailSignature) {
+	ctx := r.Context()
+	now := a.now().UTC().Format(time.RFC3339Nano)
+	if want.IsDefault {
+		if _, err := tx.ExecContext(ctx, "UPDATE mail_signatures SET is_default=0, updated_at=? WHERE user_id=? AND mailbox_id=? AND is_default=1 AND id<>?", now, want.UserID, want.MailboxID, want.ID); err != nil {
+			respondError(w, http.StatusInternalServerError, "failed to update default signature")
+			return
+		}
+	}
+	status := http.StatusOK
+	var err error
+	if want.ID == "" {
+		status = http.StatusCreated
+		want.ID = newID("sig")
+		_, err = tx.ExecContext(ctx, "INSERT INTO mail_signatures(id,user_id,mailbox_id,name,content,is_default,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)",
+			want.ID, want.UserID, want.MailboxID, want.Name, want.Content, boolInt(want.IsDefault), now, now)
+	} else {
+		_, err = tx.ExecContext(ctx, "UPDATE mail_signatures SET mailbox_id=?, name=?, content=?, is_default=?, updated_at=? WHERE id=? AND user_id=?",
+			want.MailboxID, want.Name, want.Content, boolInt(want.IsDefault), now, want.ID, want.UserID)
+	}
+	if err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to save signature")
+		return
+	}
+	query := signatureSelect
+	args := []any{want.ID, want.UserID}
+	if want.IsDefault {
+		query += " AND NOT EXISTS (SELECT 1 FROM mail_signatures peer WHERE peer.user_id=? AND peer.mailbox_id=? AND peer.is_default=1 AND peer.id<>?)"
+		args = append(args, want.UserID, want.MailboxID, want.ID)
+	}
+	item, err := scanSignature(tx.QueryRowContext(ctx, query, args...))
+	if err != nil || item.MailboxID != want.MailboxID || item.Name != want.Name || item.Content != want.Content || item.IsDefault != want.IsDefault {
+		respondError(w, http.StatusInternalServerError, "failed to save signature")
+		return
+	}
+	if !a.commitSessionWrite(w, tx, session, "failed to save signature") {
 		return
 	}
 	respondJSON(w, status, item)
 }
 
 func (a *App) handleCreateSignature(w http.ResponseWriter, r *http.Request) {
-	user := currentUser(r)
 	var req struct {
 		MailboxID string `json:"mailboxId"`
 		Name      string `json:"name"`
@@ -375,7 +633,7 @@ func (a *App) handleCreateSignature(w http.ResponseWriter, r *http.Request) {
 		badRequest(w, err)
 		return
 	}
-	tx := a.beginSignatureWrite(w, r)
+	tx, user, session := a.beginAdminSessionWriteWithSession(w, r, PermissionMailSignatures)
 	if tx == nil {
 		return
 	}
@@ -384,24 +642,10 @@ func (a *App) handleCreateSignature(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	id := newID("sig")
-	now := a.now().UTC().Format(time.RFC3339Nano)
-	if req.IsDefault {
-		if _, err := tx.ExecContext(r.Context(), `UPDATE mail_signatures SET is_default=0, updated_at=? WHERE user_id=? AND mailbox_id=? AND is_default=1`, now, user.ID, mailboxID); err != nil {
-			respondError(w, http.StatusInternalServerError, "failed to update default signature")
-			return
-		}
-	}
-	if _, err := tx.ExecContext(r.Context(), `INSERT INTO mail_signatures(id,user_id,mailbox_id,name,content,is_default,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)`,
-		id, user.ID, mailboxID, name, content, boolInt(req.IsDefault), now, now); err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to save signature")
-		return
-	}
-	commitSignature(w, r, tx, id, http.StatusCreated)
+	a.saveSignature(w, r, tx, session, MailSignature{UserID: user.ID, MailboxID: mailboxID, Name: name, Content: content, IsDefault: req.IsDefault})
 }
 
 func (a *App) handleUpdateSignature(w http.ResponseWriter, r *http.Request) {
-	user := currentUser(r)
 	id := chi.URLParam(r, "id")
 	// 部分更新：省略的字段保持原值。以前用非指针字段，API/脚本只改名字时
 	// isDefault 会被当成 false 写回（默认签名被静默清掉），省略 mailboxId
@@ -416,7 +660,7 @@ func (a *App) handleUpdateSignature(w http.ResponseWriter, r *http.Request) {
 		badRequest(w, err)
 		return
 	}
-	tx := a.beginSignatureWrite(w, r)
+	tx, user, session := a.beginAdminSessionWriteWithSession(w, r, PermissionMailSignatures)
 	if tx == nil {
 		return
 	}
@@ -443,39 +687,16 @@ func (a *App) handleUpdateSignature(w http.ResponseWriter, r *http.Request) {
 	if req.IsDefault != nil {
 		isDefault = *req.IsDefault
 	}
-	now := a.now().UTC().Format(time.RFC3339Nano)
-	if isDefault {
-		if _, err := tx.ExecContext(r.Context(), `UPDATE mail_signatures SET is_default=0, updated_at=? WHERE user_id=? AND mailbox_id=? AND is_default=1`, now, user.ID, mailboxID); err != nil {
-			respondError(w, http.StatusInternalServerError, "failed to update default signature")
-			return
-		}
-	}
-	if _, err := tx.ExecContext(r.Context(), `UPDATE mail_signatures SET mailbox_id=?, name=?, content=?, is_default=?, updated_at=? WHERE id=? AND user_id=?`,
-		mailboxID, name, content, boolInt(isDefault), now, id, user.ID); err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to update signature")
-		return
-	}
-	commitSignature(w, r, tx, id, http.StatusOK)
+	a.saveSignature(w, r, tx, session, MailSignature{ID: id, UserID: user.ID, MailboxID: mailboxID, Name: name, Content: content, IsDefault: isDefault})
 }
 
 func (a *App) handleDeleteSignature(w http.ResponseWriter, r *http.Request) {
-	user := currentUser(r)
-	res, err := a.db.ExecContext(r.Context(), `DELETE FROM mail_signatures WHERE id=? AND user_id=?`, chi.URLParam(r, "id"), user.ID)
-	if err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to delete signature")
-		return
-	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		respondError(w, http.StatusNotFound, "signature not found")
-		return
-	}
-	respondJSON(w, http.StatusOK, map[string]any{"ok": true})
+	a.deletePersonalItem(w, r, PermissionMailSignatures, "DELETE FROM mail_signatures WHERE id=? AND user_id=?", "signature")
 }
 
 func (a *App) handleSetDefaultSignature(w http.ResponseWriter, r *http.Request) {
-	user := currentUser(r)
 	id := chi.URLParam(r, "id")
-	tx := a.beginSignatureWrite(w, r)
+	tx, _, session := a.beginAdminSessionWriteWithSession(w, r, PermissionMailSignatures)
 	if tx == nil {
 		return
 	}
@@ -484,28 +705,18 @@ func (a *App) handleSetDefaultSignature(w http.ResponseWriter, r *http.Request) 
 	if !ok || item.MailboxID != "" && !a.lockShareMailboxTx(w, r, tx, item.MailboxID) {
 		return
 	}
-	now := a.now().UTC().Format(time.RFC3339Nano)
-	if _, err := tx.ExecContext(r.Context(), `UPDATE mail_signatures SET is_default=0, updated_at=? WHERE user_id=? AND mailbox_id=? AND is_default=1`, now, user.ID, item.MailboxID); err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to update signature")
-		return
-	}
-	if _, err := tx.ExecContext(r.Context(), `UPDATE mail_signatures SET is_default=1, updated_at=? WHERE id=? AND user_id=?`, now, id, user.ID); err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to update signature")
-		return
-	}
-	commitSignature(w, r, tx, id, http.StatusOK)
+	item.IsDefault = true
+	a.saveSignature(w, r, tx, session, item)
 }
 
 func (a *App) handleDefaultSignature(w http.ResponseWriter, r *http.Request) {
 	user := currentUser(r)
 	mailboxID := strings.TrimSpace(r.URL.Query().Get("mailboxId"))
-	if mailboxID != "" {
-		if _, err := a.mailboxForUserByID(r.Context(), user.ID, mailboxID); err != nil {
-			respondError(w, http.StatusNotFound, "mailbox not found")
-			return
-		}
-	}
 	item, err := a.defaultSignatureForMailbox(r.Context(), user.ID, mailboxID)
+	if errors.Is(err, errNotFound) {
+		respondError(w, http.StatusNotFound, "mailbox not found")
+		return
+	}
 	if errors.Is(err, sql.ErrNoRows) {
 		respondJSON(w, http.StatusOK, map[string]any{"signature": nil})
 		return
@@ -517,12 +728,20 @@ func (a *App) handleDefaultSignature(w http.ResponseWriter, r *http.Request) {
 	respondJSON(w, http.StatusOK, map[string]any{"signature": item})
 }
 
+// A stop-processing rule must take effect at the position shown in the list.
+// Older RFC3339Nano strings can sort out of order within the same second.
+func sortRulesByExecutionOrder(rules []MailRule) {
+	slices.SortFunc(rules, func(left, right MailRule) int {
+		if cmp := left.CreatedAt.Compare(right.CreatedAt); cmp != 0 {
+			return cmp
+		}
+		return strings.Compare(left.ID, right.ID)
+	})
+}
+
 func (a *App) handleListRules(w http.ResponseWriter, r *http.Request) {
 	user := currentUser(r)
-	// 按执行顺序返回：入站引擎用 created_at ASC（见 applyInboundControls），
-	// 列表以前是 DESC，界面顶部的规则最后才执行，带「停止处理」的规则
-	// 看起来优先，实际永远轮不到它去拦截下面的规则。
-	rows, err := a.db.QueryContext(r.Context(), `SELECT id,user_id,mailbox_id,name,match_mode,conditions_json,actions_json,from_contains,subject_contains,action,apply_to_existing,stop_processing,enabled,created_at FROM mail_rules WHERE user_id=? ORDER BY created_at, id`, user.ID)
+	rows, err := a.db.QueryContext(r.Context(), `SELECT id,user_id,mailbox_id,name,match_mode,conditions_json,actions_json,from_contains,subject_contains,action,apply_to_existing,stop_processing,enabled,created_at FROM mail_rules WHERE user_id=?`, user.ID)
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to load rules")
 		return
@@ -531,7 +750,7 @@ func (a *App) handleListRules(w http.ResponseWriter, r *http.Request) {
 	items := []MailRule{}
 	for rows.Next() {
 		item, err := scanRule(rows)
-		if err != nil {
+		if err != nil && !errors.Is(err, errInvalidStoredRule) {
 			respondError(w, http.StatusInternalServerError, "failed to scan rules")
 			return
 		}
@@ -541,11 +760,71 @@ func (a *App) handleListRules(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusInternalServerError, "failed to load items")
 		return
 	}
+	sortRulesByExecutionOrder(items)
 	respondJSON(w, http.StatusOK, map[string]any{"items": items})
 }
 
+// Read delivery settings through the rule transaction. A preflight check on
+// a.db would let a concurrent edit invalidate a destination before the insert.
+func (a *App) lockRuleDeliveryTargets(w http.ResponseWriter, r *http.Request, tx *sql.Tx, user *User, telegram bool, recipients []string) bool {
+	if !telegram && len(recipients) == 0 {
+		return true
+	}
+	canRead := userHasPermission(user, PermissionMailAccess) && userHasPermission(user, PermissionMailRead)
+	if telegram && !canRead {
+		respondError(w, http.StatusForbidden, "Telegram 通知规则需要邮箱访问和读取邮件权限")
+		return false
+	}
+	if len(recipients) > 0 && (!canRead || !userHasPermission(user, PermissionMailSend)) {
+		respondError(w, http.StatusForbidden, "转发规则需要同时拥有发信、邮箱访问和读取邮件权限")
+		return false
+	}
+	if telegram {
+		var found int
+		query := "SELECT 1 FROM telegram_notification_settings WHERE user_id=? AND enabled=1 AND bot_token_ciphertext<>'' AND chat_id<>''"
+		err := tx.QueryRowContext(r.Context(), query+a.permissionGroupWriteLock(), user.ID).Scan(&found)
+		if errors.Is(err, sql.ErrNoRows) || strings.TrimSpace(a.config().NotificationSecretKey) == "" {
+			badRequest(w, errors.New("Telegram notifications must be configured and enabled first"))
+			return false
+		}
+		if err != nil {
+			respondError(w, http.StatusInternalServerError, "failed to check Telegram settings")
+			return false
+		}
+	}
+	if len(recipients) == 0 {
+		return true
+	}
+	// Batch the same owner-scoped keys and state checks used at delivery.
+	keys := make([]string, len(recipients))
+	for i, email := range recipients {
+		keys[i] = forwardAddressSettingKey(user.ID, forwardAddressID(email))
+	}
+	values, err := a.readSettingValuesWith(r.Context(), tx, keys, true)
+	if err != nil {
+		respondError(w, http.StatusInternalServerError, "failed to check forward address verification")
+		return false
+	}
+	for i, email := range recipients {
+		raw, ok := values[keys[i]]
+		if !ok {
+			badRequest(w, errors.New("forward address must be verified first"))
+			return false
+		}
+		state, err := decodeForwardAddressState(forwardAddressID(email), raw)
+		if err != nil {
+			respondError(w, http.StatusInternalServerError, "failed to check forward address verification")
+			return false
+		}
+		if state.VerifiedAt == "" || !strings.EqualFold(state.Email, email) {
+			badRequest(w, errors.New("forward address must be verified first"))
+			return false
+		}
+	}
+	return true
+}
+
 func (a *App) handleCreateRule(w http.ResponseWriter, r *http.Request) {
-	user := currentUser(r)
 	var req struct {
 		MailboxID       string              `json:"mailboxId"`
 		Name            string              `json:"name"`
@@ -563,17 +842,19 @@ func (a *App) handleCreateRule(w http.ResponseWriter, r *http.Request) {
 		badRequest(w, err)
 		return
 	}
-	mailboxID, ok := a.optionalMailboxIDForUser(r, req.MailboxID)
-	if !ok {
-		respondError(w, http.StatusNotFound, "mailbox not found")
-		return
+	mailboxID := strings.TrimSpace(req.MailboxID)
+	if mailboxID == "all" {
+		mailboxID = ""
 	}
-	rawMatchMode := strings.ToLower(strings.TrimSpace(req.MatchMode))
-	if rawMatchMode != "" && rawMatchMode != "all" && rawMatchMode != "and" && rawMatchMode != "any" && rawMatchMode != "or" {
+	if !validRuleMatchMode(req.MatchMode) {
 		badRequest(w, errors.New("invalid match mode"))
 		return
 	}
-	matchMode := normalizeRuleMatchMode(rawMatchMode)
+	matchMode := normalizeRuleMatchMode(req.MatchMode)
+	if err := validateRuleConditionInputs(req.Conditions); err != nil {
+		badRequest(w, err)
+		return
+	}
 	conditions, droppedConditions := normalizeRuleConditionsCount(req.Conditions, req.FromContains, req.SubjectContains)
 	if droppedConditions > 0 {
 		badRequest(w, errors.New("rule condition contains an unsupported field, operator, or empty value"))
@@ -596,7 +877,28 @@ func (a *App) handleCreateRule(w http.ResponseWriter, r *http.Request) {
 		badRequest(w, err)
 		return
 	}
-	resolved, err := a.resolveRuleLabelTargets(r.Context(), user.ID, mailboxID, actions)
+	recipients := ruleForwardRecipients(actions)
+	if len(recipients) > maxRuleForwardRecipients {
+		badRequest(w, fmt.Errorf("at most %d forward recipients are allowed", maxRuleForwardRecipients))
+		return
+	}
+	conditionsJSON, err := json.Marshal(conditions)
+	if err != nil {
+		badRequest(w, err)
+		return
+	}
+	tx, user, session := a.beginAdminSessionWriteWithSession(w, r, PermissionMailRules)
+	if tx == nil {
+		return
+	}
+	defer tx.Rollback()
+	if mailboxID != "" && !a.lockShareMailboxTx(w, r, tx, mailboxID) {
+		return
+	}
+	if !a.lockRuleDeliveryTargets(w, r, tx, user, ruleHasAction(actions, "telegram"), recipients) {
+		return
+	}
+	resolved, err := a.resolveRuleLabelTargets(r.Context(), tx, user.ID, mailboxID, actions)
 	if err != nil {
 		if errors.Is(err, errRuleLabelNotFound) {
 			badRequest(w, err)
@@ -607,44 +909,6 @@ func (a *App) handleCreateRule(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	actions = resolved
-	if ruleHasAction(actions, "telegram") {
-		if !userHasPermission(user, PermissionMailAccess) || !userHasPermission(user, PermissionMailRead) {
-			respondError(w, http.StatusForbidden, "Telegram 通知规则需要邮箱访问和读取邮件权限")
-			return
-		}
-		configured, err := a.telegramConfiguredForUser(r.Context(), user.ID)
-		if err != nil {
-			respondError(w, http.StatusInternalServerError, "failed to check Telegram settings")
-			return
-		}
-		if !configured {
-			badRequest(w, errors.New("Telegram notifications must be configured and enabled first"))
-			return
-		}
-	}
-	if len(ruleForwardRecipients(actions)) > 0 {
-		user := currentUser(r)
-		if !userHasPermission(user, PermissionMailSend) || !userHasPermission(user, PermissionMailAccess) || !userHasPermission(user, PermissionMailRead) {
-			respondError(w, http.StatusForbidden, "转发规则需要同时拥有发信、邮箱访问和读取邮件权限")
-			return
-		}
-	}
-	if len(ruleForwardRecipients(actions)) > maxRuleForwardRecipients {
-		badRequest(w, fmt.Errorf("at most %d forward recipients are allowed", maxRuleForwardRecipients))
-		return
-	}
-	if verified, err := a.ruleForwardAddressesVerified(r.Context(), user.ID, ruleForwardRecipients(actions)); err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to check forward address verification")
-		return
-	} else if !verified {
-		badRequest(w, errors.New("forward address must be verified first"))
-		return
-	}
-	conditionsJSON, err := json.Marshal(conditions)
-	if err != nil {
-		badRequest(w, err)
-		return
-	}
 	actionsJSON, err := json.Marshal(actions)
 	if err != nil {
 		badRequest(w, err)
@@ -662,48 +926,45 @@ func (a *App) handleCreateRule(w http.ResponseWriter, r *http.Request) {
 		enabled = *req.Enabled
 	}
 	id := newID("rule")
-	now := a.now().UTC().Format(time.RFC3339Nano)
-	_, err = a.db.ExecContext(r.Context(), `INSERT INTO mail_rules(id,user_id,mailbox_id,name,match_mode,conditions_json,actions_json,from_contains,subject_contains,action,apply_to_existing,stop_processing,enabled,created_at,updated_at)
+	now := messageTimestamp(a.now())
+	_, err = tx.ExecContext(r.Context(), `INSERT INTO mail_rules(id,user_id,mailbox_id,name,match_mode,conditions_json,actions_json,from_contains,subject_contains,action,apply_to_existing,stop_processing,enabled,created_at,updated_at)
 		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, id, user.ID, mailboxID, name, matchMode, string(conditionsJSON), string(actionsJSON), fromContains, subjectContains, action, boolInt(req.ApplyToExisting), boolInt(req.StopProcessing), boolInt(enabled), now, now)
 	if err != nil {
 		a.log.Error("failed to create mail rule", "user", user.ID, "error", err)
 		respondError(w, http.StatusInternalServerError, "failed to create rule")
 		return
 	}
-	appliedCount := int64(0)
-	failedCount := int64(0)
-	if req.ApplyToExisting && enabled {
-		var applyErr error
-		appliedCount, failedCount, applyErr = a.applyRuleToExistingMessages(r.Context(), user.ID, mailboxID, MailRule{
-			ID: id, UserID: user.ID, MailboxID: mailboxID, Name: name, MatchMode: matchMode,
-			Conditions: conditions, Actions: actions, ApplyToExisting: req.ApplyToExisting, StopProcessing: req.StopProcessing,
-			FromContains: fromContains, SubjectContains: subjectContains, Action: action, Enabled: enabled,
-		})
-		if applyErr != nil {
-			a.log.Warn("failed to apply rule to existing messages", "rule", id, "applied", appliedCount, "failed", failedCount, "error", applyErr)
-		}
-	}
-	row := a.db.QueryRowContext(r.Context(), `SELECT id,user_id,mailbox_id,name,match_mode,conditions_json,actions_json,from_contains,subject_contains,action,apply_to_existing,stop_processing,enabled,created_at FROM mail_rules WHERE id=?`, id)
+	// Never change existing mail for an insert that was skipped or rewritten.
+	// Commit before the scan, which needs the SQLite connection and can touch Maildir.
+	row := tx.QueryRowContext(r.Context(), "SELECT id,user_id,mailbox_id,name,match_mode,conditions_json,actions_json,from_contains,subject_contains,action,apply_to_existing,stop_processing,enabled,created_at FROM mail_rules WHERE id=? AND user_id=? AND conditions_json=? AND actions_json=?", id, user.ID, string(conditionsJSON), string(actionsJSON))
 	item, err := scanRule(row)
-	if err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to load rule")
+	if err != nil || item.MailboxID != mailboxID || item.Name != name || item.MatchMode != matchMode || item.Action != action ||
+		item.FromContains != fromContains || item.SubjectContains != subjectContains || item.ApplyToExisting != req.ApplyToExisting ||
+		item.StopProcessing != req.StopProcessing || item.Enabled != enabled {
+		respondError(w, http.StatusInternalServerError, "failed to save rule")
 		return
 	}
-	item.AppliedExistingCount = appliedCount
-	item.AppliedExistingFailed = failedCount
+	if !a.commitSessionWrite(w, tx, session, "failed to save rule") {
+		return
+	}
+	if item.ApplyToExisting && item.Enabled {
+		var applyErr error
+		item.AppliedExistingCount, item.AppliedExistingFailed, applyErr = a.applyRuleToExistingMessages(r.Context(), user.ID, item.MailboxID, item)
+		if applyErr != nil {
+			a.log.Warn("failed to apply rule to existing messages", "rule", id, "applied", item.AppliedExistingCount, "failed", item.AppliedExistingFailed, "error", applyErr)
+		}
+	}
 	respondJSON(w, http.StatusCreated, item)
 }
 
 func (a *App) handleDeleteRule(w http.ResponseWriter, r *http.Request) {
-	user := currentUser(r)
 	ruleID := chi.URLParam(r, "id")
 	ctx := r.Context()
 	// 删规则必须连带撤掉它已经排下的副作用：信件到达时规则会先插一条
 	// Telegram 推送和一条转发，用户删掉规则后这些队列项仍然会照发，
 	// 而且界面上再也没有任何入口能取消它们。
-	tx, err := a.db.BeginTx(ctx, nil)
-	if err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to delete rule")
+	tx, user, session := a.beginAdminSessionWriteWithSession(w, r, PermissionMailRules)
+	if tx == nil {
 		return
 	}
 	defer tx.Rollback()
@@ -727,8 +988,7 @@ func (a *App) handleDeleteRule(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusInternalServerError, "failed to cancel queued forwards")
 		return
 	}
-	if err := tx.Commit(); err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to delete rule")
+	if !a.commitSessionWrite(w, tx, session, "failed to delete rule") {
 		return
 	}
 	respondJSON(w, http.StatusOK, map[string]any{"ok": true})
@@ -763,7 +1023,6 @@ func (a *App) handleCreateBlockedSender(w http.ResponseWriter, r *http.Request) 
 }
 
 func (a *App) saveSenderRule(w http.ResponseWriter, r *http.Request, allow bool) {
-	user := currentUser(r)
 	var req struct {
 		MailboxID string `json:"mailboxId"`
 		Email     string `json:"email"`
@@ -787,19 +1046,11 @@ func (a *App) saveSenderRule(w http.ResponseWriter, r *http.Request, allow bool)
 	// Serialize opposite writes for the same account, including account-wide
 	// rules that overlap a mailbox-specific rule. Only publish after commit.
 	ctx := r.Context()
-	tx, err := a.db.BeginTx(ctx, nil)
-	if err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to start transaction")
+	tx, user, session := a.beginAdminSessionWriteWithSession(w, r, PermissionMailBlocked)
+	if tx == nil {
 		return
 	}
 	defer tx.Rollback()
-	if a.config().DBDriver == databaseDriverMySQL || a.config().DBDriver == databaseDriverPostgres {
-		var found int
-		if err := tx.QueryRowContext(ctx, "SELECT 1 FROM users WHERE id=? FOR UPDATE", user.ID).Scan(&found); err != nil {
-			respondError(w, http.StatusInternalServerError, "failed to lock sender rules")
-			return
-		}
-	}
 	if mailboxID != "" && !a.lockShareMailboxTx(w, r, tx, mailboxID) {
 		return
 	}
@@ -813,7 +1064,7 @@ func (a *App) saveSenderRule(w http.ResponseWriter, r *http.Request, allow bool)
 		a.log.Error("failed to save sender rule", "user", user.ID, "table", table, "error", err)
 		respondError(w, http.StatusInternalServerError, "failed to save sender rule")
 	}
-	if _, err = tx.ExecContext(ctx, query, newID(prefix), user.ID, mailboxID, email, strings.TrimSpace(req.Reason), now, now); err != nil {
+	if _, err := tx.ExecContext(ctx, query, newID(prefix), user.ID, mailboxID, email, strings.TrimSpace(req.Reason), now, now); err != nil {
 		fail(err)
 		return
 	}
@@ -822,14 +1073,16 @@ func (a *App) saveSenderRule(w http.ResponseWriter, r *http.Request, allow bool)
 		fail(err)
 		return
 	}
-	row := tx.QueryRowContext(ctx, "SELECT id,user_id,mailbox_id,email,reason,created_at FROM "+table+" WHERE user_id=? AND mailbox_id=? AND email=?", user.ID, mailboxID, email)
+	// A skipped delete must not publish conflicting inbound decisions.
+	readback := "SELECT id,user_id,mailbox_id,email,reason,created_at FROM " + table + " WHERE user_id=? AND mailbox_id=? AND email=?" +
+		" AND NOT EXISTS (SELECT 1 FROM " + opposite + " WHERE " + senderRuleOverlap + ")"
+	row := tx.QueryRowContext(ctx, readback, user.ID, mailboxID, email, user.ID, email, mailboxID, mailboxID)
 	item, err := scanBlockedSender(row)
 	if err != nil {
 		fail(err)
 		return
 	}
-	if err := tx.Commit(); err != nil {
-		fail(err)
+	if !a.commitSessionWrite(w, tx, session, "failed to save sender rule") {
 		return
 	}
 	item.RemovedOpposite = removed
@@ -841,17 +1094,7 @@ func (a *App) saveSenderRule(w http.ResponseWriter, r *http.Request, allow bool)
 }
 
 func (a *App) handleDeleteBlockedSender(w http.ResponseWriter, r *http.Request) {
-	user := currentUser(r)
-	res, err := a.db.ExecContext(r.Context(), `DELETE FROM blocked_senders WHERE id=? AND user_id=?`, chi.URLParam(r, "id"), user.ID)
-	if err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to delete blocked sender")
-		return
-	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		respondError(w, http.StatusNotFound, "blocked sender not found")
-		return
-	}
-	respondJSON(w, http.StatusOK, map[string]any{"ok": true})
+	a.deletePersonalItem(w, r, PermissionMailBlocked, "DELETE FROM blocked_senders WHERE id=? AND user_id=?", "blocked sender")
 }
 
 func (a *App) handleListAllowedSenders(w http.ResponseWriter, r *http.Request) {
@@ -883,17 +1126,7 @@ func (a *App) handleCreateAllowedSender(w http.ResponseWriter, r *http.Request) 
 }
 
 func (a *App) handleDeleteAllowedSender(w http.ResponseWriter, r *http.Request) {
-	user := currentUser(r)
-	res, err := a.db.ExecContext(r.Context(), `DELETE FROM allowed_senders WHERE id=? AND user_id=?`, chi.URLParam(r, "id"), user.ID)
-	if err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to delete allowed sender")
-		return
-	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		respondError(w, http.StatusNotFound, "allowed sender not found")
-		return
-	}
-	respondJSON(w, http.StatusOK, map[string]any{"ok": true})
+	a.deletePersonalItem(w, r, PermissionMailBlocked, "DELETE FROM allowed_senders WHERE id=? AND user_id=?", "allowed sender")
 }
 
 // MailStatsSummary 是列表页用的轻量统计：邮件页只需要星标数等几个计数，
@@ -907,135 +1140,112 @@ type MailStatsSummary struct {
 	QuotaUsedPct    float64 `json:"quotaUsedPct"`
 }
 
-// 多邮箱统计的四项指标均只计本地邮件。先按归属和外部映射过滤，
-// 避免在每个 SUM 中重复探测同一映射，也不会把空邮箱计为一封邮件。
-func (a *App) loadUserMailTotals(ctx context.Context, userID string) (mailboxTotals, error) {
-	var totals mailboxTotals
-	err := a.db.QueryRowContext(ctx, `SELECT COUNT(m.id),
+// 单邮箱的星标数包含外部邮件，其余指标只计本地邮件。先限定可见邮箱，
+// 再对邮件做无分组聚合，保留空邮箱的配额并避免逐封处理邮箱字段。
+func (a *App) mailStatsSummary(ctx context.Context, userID, mailboxID string) (MailStatsSummary, error) {
+	var out MailStatsSummary
+	if mailboxID == "" {
+		// 多邮箱视图的四项指标均只计本地邮件。
+		err := a.db.QueryRowContext(ctx, `SELECT COUNT(*),
  COALESCE(SUM(CASE WHEN m.is_read=0 THEN 1 ELSE 0 END),0),
  COALESCE(SUM(CASE WHEN m.is_starred=1 THEN 1 ELSE 0 END),0),
  COALESCE(SUM(m.size_bytes),0)
  FROM mailboxes mb JOIN messages m ON m.mailbox_id=mb.id
  WHERE mb.user_id=? AND NOT EXISTS (SELECT 1 FROM external_imap_messages em
  WHERE em.local_message_id=m.id AND em.local_message_id<>'')`, userID).
-		Scan(&totals.TotalMessages, &totals.UnreadMessages, &totals.StarredMessages, &totals.StorageBytes)
-	return totals, err
+			Scan(&out.TotalMessages, &out.UnreadMessages, &out.StarredMessages, &out.StorageBytes)
+		return out, err
+	}
+	var quotaMB int64
+	err := a.db.QueryRowContext(ctx, `WITH owned AS (
+ SELECT mb.id,mb.quota_mb FROM mailboxes mb JOIN domains d ON d.id=mb.domain_id
+ WHERE mb.id=? AND mb.user_id=? AND mb.status='active' AND d.status='active'
+ ) SELECT mb.quota_mb,mc.total,mc.unread,
+ (SELECT COUNT(*) FROM messages s WHERE s.mailbox_id=mb.id AND s.is_starred=1),mc.bytes
+ FROM owned mb CROSS JOIN (SELECT COUNT(*) AS total,
+ COALESCE(SUM(CASE WHEN m.is_read=0 THEN 1 ELSE 0 END),0) AS unread,
+ COALESCE(SUM(m.size_bytes),0) AS bytes
+ FROM messages m WHERE m.mailbox_id=(SELECT id FROM owned) AND `+a.localStatsMessageSQL()+`) mc`, mailboxID, userID).
+		Scan(&quotaMB, &out.TotalMessages, &out.UnreadMessages, &out.StarredMessages, &out.StorageBytes)
+	if err != nil {
+		return out, err
+	}
+	out.QuotaBytes = quotaMB * 1024 * 1024
+	if out.QuotaBytes > 0 {
+		out.QuotaUsedPct = float64(out.StorageBytes) / float64(out.QuotaBytes) * 100
+	}
+	return out, nil
+}
+
+func respondMailStatsError(w http.ResponseWriter, err error) {
+	if errors.Is(err, sql.ErrNoRows) {
+		respondError(w, http.StatusNotFound, "mailbox not found")
+		return
+	}
+	respondError(w, http.StatusInternalServerError, "failed to load stats")
 }
 
 func (a *App) handleMailStatsSummary(w http.ResponseWriter, r *http.Request) {
-	user := currentUser(r)
-	mailboxID := strings.TrimSpace(r.URL.Query().Get("mailboxId"))
-	var out MailStatsSummary
-	if mailboxID != "" {
-		if _, err := a.mailboxForCurrentUserWithID(r, mailboxID); err != nil {
-			respondError(w, http.StatusNotFound, "mailbox not found")
-			return
-		}
-		totals, err := a.loadMailboxTotals(r.Context(), mailboxID)
-		if err != nil {
-			respondError(w, http.StatusInternalServerError, "failed to load stats")
-			return
-		}
-		out.TotalMessages, out.UnreadMessages = totals.TotalMessages, totals.UnreadMessages
-		out.StarredMessages, out.StorageBytes = totals.StarredMessages, totals.StorageBytes
-		var quotaMB int64
-		if err := a.db.QueryRowContext(r.Context(), `SELECT quota_mb FROM mailboxes WHERE id=? AND user_id=?`, mailboxID, user.ID).Scan(&quotaMB); err != nil {
-			respondError(w, http.StatusInternalServerError, "failed to load quota")
-			return
-		}
-		out.QuotaBytes = quotaMB * 1024 * 1024
-		if out.QuotaBytes > 0 {
-			out.QuotaUsedPct = float64(out.StorageBytes) / float64(out.QuotaBytes) * 100
-		}
-	} else {
-		totals, err := a.loadUserMailTotals(r.Context(), user.ID)
-		if err != nil {
-			respondError(w, http.StatusInternalServerError, "failed to load stats")
-			return
-		}
-		out.TotalMessages, out.UnreadMessages = totals.TotalMessages, totals.UnreadMessages
-		out.StarredMessages, out.StorageBytes = totals.StarredMessages, totals.StorageBytes
+	out, err := a.mailStatsSummary(r.Context(), currentUser(r).ID, strings.TrimSpace(r.URL.Query().Get("mailboxId")))
+	if err != nil {
+		respondMailStatsError(w, err)
+		return
 	}
 	respondJSON(w, http.StatusOK, out)
 }
 
 func (a *App) handleMailStats(w http.ResponseWriter, r *http.Request) {
-	user := currentUser(r)
+	ctx := r.Context()
+	userID := currentUser(r).ID
 	mailboxID := strings.TrimSpace(r.URL.Query().Get("mailboxId"))
-	args := []any{user.ID}
-	where := `mb.user_id=?`
-	if mailboxID != "" {
-		if _, err := a.mailboxForCurrentUserWithID(r, mailboxID); err != nil {
-			respondError(w, http.StatusNotFound, "mailbox not found")
-			return
-		}
-		where += ` AND mb.id=?`
-		args = append(args, mailboxID)
-	}
-	stats := MailStats{ByFolder: []MailStatsFolderCount{}}
-	// 单邮箱视图是 UI 的常态路径：用一次分组聚合拿到总数/未读/星标/占用，
-	// 不再对每封邮件跑三次相关子查询。
-	if mailboxID != "" {
-		totals, err := a.loadMailboxTotals(r.Context(), mailboxID)
-		if err != nil {
-			respondError(w, http.StatusInternalServerError, "failed to load stats")
-			return
-		}
-		stats.TotalMessages, stats.UnreadMessages = totals.TotalMessages, totals.UnreadMessages
-		stats.StarredMessages, stats.StorageBytes = totals.StarredMessages, totals.StorageBytes
-		attCount, attBytes, err := a.loadMailboxAttachmentTotals(r.Context(), mailboxID)
-		if err != nil {
-			respondError(w, http.StatusInternalServerError, "failed to load attachment stats")
-			return
-		}
-		stats.AttachmentCount, stats.AttachmentBytes = attCount, attBytes
-	} else {
-		totals, err := a.loadUserMailTotals(r.Context(), user.ID)
-		if err != nil {
-			respondError(w, http.StatusInternalServerError, "failed to load stats")
-			return
-		}
-		stats.TotalMessages, stats.UnreadMessages = totals.TotalMessages, totals.UnreadMessages
-		stats.StarredMessages, stats.StorageBytes = totals.StarredMessages, totals.StorageBytes
-		if err := a.db.QueryRowContext(r.Context(), `SELECT COUNT(a.id),COALESCE(SUM(a.size_bytes),0) FROM attachments a JOIN messages m ON m.id=a.message_id JOIN mailboxes mb ON mb.id=m.mailbox_id WHERE `+where+` AND NOT EXISTS (SELECT 1 FROM external_imap_messages em WHERE em.local_message_id=m.id AND em.local_message_id<>'')`, args...).Scan(&stats.AttachmentCount, &stats.AttachmentBytes); err != nil {
-			respondError(w, http.StatusInternalServerError, "failed to load attachment stats")
-			return
-		}
-	}
-	if mailboxID != "" {
-		var quotaMB int64
-		if err := a.db.QueryRowContext(r.Context(), `SELECT quota_mb FROM mailboxes WHERE id=? AND user_id=?`, mailboxID, user.ID).Scan(&quotaMB); err != nil {
-			respondError(w, http.StatusInternalServerError, "failed to load quota")
-			return
-		}
-		stats.QuotaBytes = quotaMB * 1024 * 1024
-		if stats.QuotaBytes > 0 {
-			stats.QuotaUsedPct = float64(stats.StorageBytes) / float64(stats.QuotaBytes) * 100
-		}
-	}
-	// 「垃圾判定」次数：按 spam_interceptions 明细算（Rspamd 判定 + 本站黑名单），邮件后来被清空/
-	// 删除也不减。多邮箱视图按 user 汇总。
-	spamQuery := `SELECT COUNT(1) FROM spam_interceptions WHERE user_id=?`
-	spamArgs := []any{user.ID}
-	if mailboxID != "" {
-		spamQuery += ` AND mailbox_id=?`
-		spamArgs = append(spamArgs, mailboxID)
-	}
-	if err := a.db.QueryRowContext(r.Context(), spamQuery, spamArgs...).Scan(&stats.AutoSpamCount); err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to load spam stats")
+	summary, err := a.mailStatsSummary(ctx, userID, mailboxID)
+	if err != nil {
+		respondMailStatsError(w, err)
 		return
 	}
+	stats := MailStats{
+		TotalMessages: summary.TotalMessages, UnreadMessages: summary.UnreadMessages,
+		StarredMessages: summary.StarredMessages, StorageBytes: summary.StorageBytes,
+		QuotaBytes: summary.QuotaBytes, QuotaUsedPct: summary.QuotaUsedPct,
+		ByFolder: []MailStatsFolderCount{},
+	}
+	// 垃圾判定次数来自独立明细，邮件删除后仍保留。
 	if mailboxID != "" {
-		byFolder, err := a.loadFolderBreakdown(r.Context(), mailboxID)
+		stats.AttachmentCount, stats.AttachmentBytes, err = a.loadMailboxAttachmentTotals(ctx, mailboxID)
+		if err != nil {
+			respondError(w, http.StatusInternalServerError, "failed to load attachment stats")
+			return
+		}
+		stats.ByFolder, err = a.loadFolderBreakdown(ctx, mailboxID)
 		if err != nil {
 			respondError(w, http.StatusInternalServerError, "failed to load folder stats")
 			return
 		}
-		stats.ByFolder = byFolder
+		// 附件和文件夹分别读取后，再次核对邮箱归属，避免并发改派泄露统计。
+		err = a.db.QueryRowContext(ctx, `SELECT (SELECT COUNT(*) FROM spam_interceptions si WHERE si.user_id=mb.user_id AND si.mailbox_id=mb.id)
+ FROM mailboxes mb JOIN domains d ON d.id=mb.domain_id
+ WHERE mb.id=? AND mb.user_id=? AND mb.status='active' AND d.status='active'`, mailboxID, userID).Scan(&stats.AutoSpamCount)
+		if err != nil {
+			respondMailStatsError(w, err)
+			return
+		}
 	} else {
-		rows, err := a.db.QueryContext(r.Context(), `SELECT f.name,f.role,COUNT(m.id),COALESCE(SUM(CASE WHEN m.is_read=0 THEN 1 ELSE 0 END),0),COALESCE(SUM(m.size_bytes),0)
-			FROM mailboxes mb JOIN folders f ON f.mailbox_id=mb.id LEFT JOIN messages m ON m.folder_id=f.id AND NOT EXISTS (SELECT 1 FROM external_imap_messages em WHERE em.local_message_id=m.id AND em.local_message_id<>'')
-			WHERE `+where+` AND NOT EXISTS (SELECT 1 FROM external_imap_folder_states efs WHERE efs.local_folder_id=f.id) GROUP BY f.id,f.name,f.role ORDER BY CASE f.role WHEN 'inbox' THEN 1 WHEN 'sent' THEN 2 WHEN 'drafts' THEN 3 WHEN 'archive' THEN 4 WHEN 'spam' THEN 5 WHEN 'trash' THEN 6 ELSE 99 END`, args...)
+		err = a.db.QueryRowContext(ctx, `SELECT COUNT(*),COALESCE(SUM(a.size_bytes),0),
+ (SELECT COUNT(*) FROM spam_interceptions WHERE user_id=?)
+ FROM attachments a JOIN messages m ON m.id=a.message_id JOIN mailboxes mb ON mb.id=m.mailbox_id
+ WHERE mb.user_id=? AND `+a.localStatsMessageSQL(), userID, userID).Scan(&stats.AttachmentCount, &stats.AttachmentBytes, &stats.AutoSpamCount)
+		if err != nil {
+			respondMailStatsError(w, err)
+			return
+		}
+		rows, err := a.db.QueryContext(ctx, `SELECT f.name,f.role,COALESCE(mc.total,0),COALESCE(mc.unread,0),COALESCE(mc.bytes,0)
+ FROM mailboxes mb JOIN folders f ON f.mailbox_id=mb.id
+ LEFT JOIN (SELECT m.mailbox_id,m.folder_id,COUNT(*) AS total,
+ SUM(CASE WHEN m.is_read=0 THEN 1 ELSE 0 END) AS unread,SUM(m.size_bytes) AS bytes
+ FROM messages m WHERE m.mailbox_id IN (SELECT id FROM mailboxes WHERE user_id=?) AND `+a.localStatsMessageSQL()+`
+ GROUP BY m.mailbox_id,m.folder_id) mc ON mc.mailbox_id=mb.id AND mc.folder_id=f.id
+ WHERE mb.user_id=? AND NOT EXISTS (SELECT 1 FROM external_imap_folder_states efs WHERE efs.local_folder_id=f.id)
+ ORDER BY CASE f.role WHEN 'inbox' THEN 1 WHEN 'sent' THEN 2 WHEN 'drafts' THEN 3 WHEN 'archive' THEN 4 WHEN 'spam' THEN 5 WHEN 'trash' THEN 6 ELSE 99 END`, userID, userID)
 		if err != nil {
 			respondError(w, http.StatusInternalServerError, "failed to load folder stats")
 			return
@@ -1068,7 +1278,7 @@ func (a *App) handleMailCleanup(w http.ResponseWriter, r *http.Request) {
 	}
 	mb, err := a.mailboxForCurrentUserWithID(r, req.MailboxID)
 	if err != nil {
-		respondError(w, http.StatusNotFound, "mailbox not found")
+		respondProfileMailboxError(w, err)
 		return
 	}
 	target := strings.TrimSpace(req.Target)
@@ -1091,13 +1301,64 @@ func (a *App) handleMailCleanup(w http.ResponseWriter, r *http.Request) {
 	respondJSON(w, http.StatusOK, map[string]any{"ok": true, "affected": affected})
 }
 
-func (a *App) optionalMailboxIDForUser(r *http.Request, mailboxID string) (string, bool) {
-	mailboxID = strings.TrimSpace(mailboxID)
-	if mailboxID == "" || mailboxID == "all" {
-		return "", true
+func respondProfileMailboxError(w http.ResponseWriter, err error) {
+	if errors.Is(err, sql.ErrNoRows) {
+		respondError(w, http.StatusNotFound, "mailbox not found")
+		return
 	}
-	_, err := a.mailboxForCurrentUserWithID(r, mailboxID)
-	return mailboxID, err == nil
+	respondError(w, http.StatusInternalServerError, "failed to load mailbox")
+}
+
+type cleanupMessageVersion struct {
+	id          string
+	uid, modSeq int64
+	hasFile     int
+}
+
+// SQLite can collect the rowids of a multi-row DELETE before running any
+// triggers. Check each version at its own DELETE so an earlier deletion that
+// restores a later message cannot remove that message too. Share the commit
+// and folder update, and leave schedules and Maildir files to the normal path.
+func (a *App) deleteProfileCleanupBatch(ctx context.Context, mailboxID, folderID string, batch []cleanupMessageVersion) bool {
+	for i, v := range batch {
+		if v.id == "" || (i > 0 && batch[i-1].id >= v.id) {
+			return false
+		}
+		defer a.lockMaildirMessage(v.id)()
+	}
+	tx, err := a.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false
+	}
+	defer tx.Rollback()
+	stmt, err := tx.PrepareContext(ctx, `DELETE FROM messages WHERE id=? AND mailbox_id=? AND folder_id=? AND raw_path=''
+  AND imap_uid=? AND imap_modseq=?
+  AND NOT EXISTS (SELECT 1 FROM external_imap_messages WHERE local_message_id=messages.id)
+  AND NOT EXISTS (SELECT 1 FROM scheduled_sends WHERE draft_id=messages.id)`)
+	if err != nil {
+		return false
+	}
+	defer stmt.Close()
+	for _, v := range batch {
+		res, err := stmt.ExecContext(ctx, v.id, mailboxID, folderID, v.uid, v.modSeq)
+		if err != nil {
+			return false
+		}
+		if n, err := res.RowsAffected(); err != nil || n != 1 {
+			return false
+		}
+	}
+	var last int64
+	if err := tx.QueryRowContext(ctx, `UPDATE folders SET highest_modseq=MAX(highest_modseq,0)+? WHERE id=? AND mailbox_id=? RETURNING highest_modseq`, len(batch), folderID, mailboxID).Scan(&last); err != nil || last < int64(len(batch)) {
+		return false
+	}
+	if err := tx.Commit(); err != nil {
+		return false
+	}
+	for _, v := range batch {
+		a.removeMessageAttachmentDir(v.id)
+	}
+	return true
 }
 
 func (a *App) deleteMessagesInFolder(ctx context.Context, mailboxID, folder string) (int64, error) {
@@ -1105,18 +1366,21 @@ func (a *App) deleteMessagesInFolder(ctx context.Context, mailboxID, folder stri
 	if err != nil {
 		return 0, err
 	}
-	rows, err := a.db.QueryContext(ctx, `SELECT id FROM messages WHERE mailbox_id=? AND folder_id=?`, mailboxID, folderID)
+	// Keep the original selection until each message lock is acquired. A restore
+	// or a new external mapping while the batch runs must survive local cleanup.
+	where, eligible, args := clearFolderSelection(mailboxID, folderID, "", "")
+	rows, err := a.db.QueryContext(ctx, "SELECT m.id,m.imap_uid,m.imap_modseq,CASE WHEN m.raw_path='' THEN 0 ELSE 1 END FROM messages m WHERE "+where+" AND "+eligible+" ORDER BY m.id", args...)
 	if err != nil {
 		return 0, err
 	}
 	defer rows.Close()
-	ids := []string{}
+	var selected []cleanupMessageVersion
 	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
+		var v cleanupMessageVersion
+		if err := rows.Scan(&v.id, &v.uid, &v.modSeq, &v.hasFile); err != nil {
 			return 0, err
 		}
-		ids = append(ids, id)
+		selected = append(selected, v)
 	}
 	if err := rows.Err(); err != nil {
 		return 0, err
@@ -1124,13 +1388,48 @@ func (a *App) deleteMessagesInFolder(ctx context.Context, mailboxID, folder stri
 	if err := rows.Close(); err != nil {
 		return 0, err
 	}
-	deleted := int64(0)
-	for _, id := range ids {
-		if err := a.deleteMessage(ctx, id); err != nil {
-			a.log.Warn("failed to delete message while emptying folder", "message", id, "error", err)
+	var deleted int64
+	var firstErr error
+	batchLocal := a.config().DBDriver == databaseDriverSQLite
+	for start := 0; start < len(selected); {
+		if err := ctx.Err(); err != nil {
+			return deleted, err
+		}
+		end := start + 1
+		if batchLocal && selected[start].hasFile == 0 {
+			for end < len(selected) && end-start < clearFolderBatchSize && selected[end].hasFile == 0 {
+				end++
+			}
+		}
+		group := selected[start:end]
+		start = end
+		if len(group) > 1 && a.deleteProfileCleanupBatch(ctx, mailboxID, folderID, group) {
+			deleted += int64(len(group))
 			continue
 		}
-		deleted++
+		for _, v := range group {
+			if err := ctx.Err(); err != nil {
+				return deleted, err
+			}
+			msg := MailMessage{ID: v.id, MailboxID: mailboxID, FolderID: folderID, Folder: folder, IMAPUID: v.uid, IMAPModSeq: v.modSeq}
+			err := a.permanentlyDeleteMessage(ctx, &msg)
+			if errors.Is(err, errMessageSourceChanged) || errors.Is(err, sql.ErrNoRows) {
+				continue
+			}
+			if err != nil {
+				if firstErr == nil {
+					firstErr = err
+				}
+				continue
+			}
+			deleted++
+		}
+	}
+	if deleted == 0 {
+		return 0, firstErr
+	}
+	if firstErr != nil && a.log != nil {
+		a.log.Warn("empty folder partially failed", "deleted", deleted, "total", len(selected), "error", firstErr)
 	}
 	return deleted, nil
 }
@@ -1144,7 +1443,8 @@ func (a *App) archiveReadInbox(ctx context.Context, mailboxID string) (int64, er
 	if err != nil {
 		return 0, err
 	}
-	rows, err := a.db.QueryContext(ctx, `SELECT id FROM messages WHERE mailbox_id=? AND folder_id=? AND is_read=1`, mailboxID, inboxID)
+	where, eligible, args := clearFolderSelection(mailboxID, inboxID, "", "")
+	rows, err := a.db.QueryContext(ctx, "SELECT m.id FROM messages m WHERE "+where+" AND m.is_read=1 AND "+eligible+" ORDER BY m.id", args...)
 	if err != nil {
 		return 0, err
 	}
@@ -1166,7 +1466,23 @@ func (a *App) archiveReadInbox(ctx context.Context, mailboxID string) (int64, er
 	var moved int64
 	var firstErr error
 	for _, id := range ids {
-		if err := a.moveMessageMaildir(ctx, id, archiveID); err != nil {
+		if err := ctx.Err(); err != nil {
+			return moved, err
+		}
+		// The batch may take a while. Recheck flags before each move and let
+		// the Maildir writer enforce the selected source and local-only scope.
+		state, err := a.maildirMessageState(ctx, id)
+		if err == nil {
+			if !state.IsRead || state.MailboxID != mailboxID || state.FolderID != inboxID {
+				continue
+			}
+			selected := MailMessage{ID: id, MailboxID: mailboxID, FolderID: inboxID}
+			err = a.moveMessageMaildirChecked(ctx, id, archiveID, &selected, maildirMoveScope{localMessage: true, localTarget: true})
+		}
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
 			// 前几封已经挪走了，整批返回 0 会让界面说「归档 0 封」而实际动了 N 封。
 			if firstErr == nil {
 				firstErr = err
@@ -1249,13 +1565,43 @@ func (a *App) mailboxForUserByID(ctx context.Context, userID, mailboxID string) 
 }
 
 func (a *App) defaultSignatureForMailbox(ctx context.Context, userID, mailboxID string) (MailSignature, error) {
-	row := a.db.QueryRowContext(ctx, `SELECT id,user_id,mailbox_id,name,content,is_default,created_at,updated_at
-		FROM mail_signatures
-		WHERE user_id=? AND is_default=1 AND (mailbox_id=? OR mailbox_id='')
-		ORDER BY CASE WHEN mailbox_id=? THEN 0 ELSE 1 END, updated_at DESC
-		LIMIT 1`, userID, mailboxID, mailboxID)
-	return scanSignature(row)
+	if mailboxID == "" {
+		return scanSignature(a.db.QueryRowContext(ctx, `SELECT id,user_id,mailbox_id,name,content,is_default,created_at,updated_at
+			FROM mail_signatures WHERE user_id=? AND mailbox_id='' AND is_default=1
+			ORDER BY updated_at DESC,id DESC LIMIT 1`, userID))
+	}
+	// One statement sees mailbox ownership, activity and defaults together.
+	// No mailbox produces no row. A valid mailbox without a default has a NULL signature ID.
+	const query = `SELECT s.id,m.user_id,COALESCE(s.mailbox_id,''),COALESCE(s.name,''),COALESCE(s.content,''),
+		COALESCE(s.is_default,0),COALESCE(s.created_at,''),COALESCE(s.updated_at,'')
+		FROM mailboxes m JOIN domains d ON d.id=m.domain_id
+		LEFT JOIN mail_signatures s ON s.id=(
+			SELECT id FROM mail_signatures
+			WHERE user_id=m.user_id AND mailbox_id IN (?,'') AND is_default=1
+			ORDER BY CASE WHEN mailbox_id=? THEN 0 ELSE 1 END,updated_at DESC,id DESC LIMIT 1
+		)
+		WHERE m.id=? AND m.user_id=? AND m.status='active' AND d.status='active'`
+	var item MailSignature
+	var id sql.NullString
+	var isDefault int
+	var created, updated string
+	err := a.db.QueryRowContext(ctx, query, mailboxID, mailboxID, mailboxID, userID).
+		Scan(&id, &item.UserID, &item.MailboxID, &item.Name, &item.Content, &isDefault, &created, &updated)
+	if errors.Is(err, sql.ErrNoRows) {
+		return MailSignature{}, errNotFound
+	}
+	if err != nil {
+		return MailSignature{}, err
+	}
+	if !id.Valid {
+		return MailSignature{}, sql.ErrNoRows
+	}
+	item.ID, item.IsDefault = id.String, intBool(isDefault)
+	item.CreatedAt, item.UpdatedAt = parseTime(created), parseTime(updated)
+	return item, nil
 }
+
+var errInvalidStoredRule = errors.New("invalid stored mail rule")
 
 func scanRule(row messageSummaryScanner) (MailRule, error) {
 	var item MailRule
@@ -1263,16 +1609,29 @@ func scanRule(row messageSummaryScanner) (MailRule, error) {
 	var created string
 	var conditionsJSON, actionsJSON string
 	err := row.Scan(&item.ID, &item.UserID, &item.MailboxID, &item.Name, &item.MatchMode, &conditionsJSON, &actionsJSON, &item.FromContains, &item.SubjectContains, &item.Action, &applyToExisting, &stopProcessing, &enabled, &created)
-	if err == nil {
-		item.Conditions = decodeRuleConditions(conditionsJSON, item.FromContains, item.SubjectContains)
-		item.Actions = decodeRuleActions(actionsJSON, item.Action)
-		item.MatchMode = normalizeRuleMatchMode(item.MatchMode)
+	if err != nil {
+		return item, err
 	}
 	item.ApplyToExisting = intBool(applyToExisting)
 	item.StopProcessing = intBool(stopProcessing)
 	item.Enabled = intBool(enabled)
 	item.CreatedAt = parseTime(created)
-	return item, err
+	var conditions []MailRuleCondition
+	var actions []MailRuleAction
+	valid := decodeStoredRuleList(conditionsJSON, &conditions) && decodeStoredRuleList(actionsJSON, &actions) &&
+		validRuleMatchMode(item.MatchMode) && validateRuleConditionInputs(conditions) == nil
+	conditions, droppedConditions := normalizeRuleConditionsCount(conditions, item.FromContains, item.SubjectContains)
+	actions, droppedActions := normalizeRuleActionsCount(actions, item.Action)
+	if !valid || len(conditions) == 0 || len(actions) == 0 || droppedConditions > 0 || droppedActions > 0 || validateRuleMoveTargets(actions) != nil {
+		// Keep the row visible and deletable, but never present a partial plan.
+		item.Enabled = false
+		item.Conditions = []MailRuleCondition{}
+		item.Actions = []MailRuleAction{}
+		return item, errInvalidStoredRule
+	}
+	item.Conditions, item.Actions = conditions, actions
+	item.MatchMode = normalizeRuleMatchMode(item.MatchMode)
+	return item, nil
 }
 
 func scanBlockedSender(row messageSummaryScanner) (BlockedSender, error) {
@@ -1297,13 +1656,15 @@ func (a *App) dropOppositeSenderRule(ctx context.Context, table, userID, mailbox
 	return dropOppositeSenderRuleWith(ctx, a.db, table, userID, mailboxID, email)
 }
 
+// A global rule overlaps every mailbox. A mailbox rule overlaps only that
+// mailbox and the global rule. Keep deletion and verification in sync.
+const senderRuleOverlap = "user_id=? AND email=? AND (?='' OR mailbox_id IN ('',?))"
+
 func dropOppositeSenderRuleWith(ctx context.Context, db sqlExecer, table, userID, mailboxID, email string) (bool, error) {
 	if table != "blocked_senders" && table != "allowed_senders" {
 		return false, errors.New("invalid sender rule table")
 	}
-	// 读取侧的匹配范围是「账号级（mailbox_id=''）或本邮箱」，删除必须同范围：
-	// 只删本邮箱那条，会把同地址的账号级相反条目留下继续生效。
-	res, err := db.ExecContext(ctx, `DELETE FROM `+table+` WHERE user_id=? AND (mailbox_id='' OR mailbox_id=?) AND email=?`, userID, mailboxID, email)
+	res, err := db.ExecContext(ctx, "DELETE FROM "+table+" WHERE "+senderRuleOverlap, userID, email, mailboxID, mailboxID)
 	if err != nil {
 		return false, err
 	}
@@ -1377,7 +1738,7 @@ func (a *App) applyInboundControls(ctx context.Context, messageID, mailboxID, fr
 		a.moveBlockedMessageToSpam(ctx, messageID, mailboxID)
 		return
 	}
-	rows, err := a.db.QueryContext(ctx, `SELECT id,user_id,mailbox_id,name,match_mode,conditions_json,actions_json,from_contains,subject_contains,action,apply_to_existing,stop_processing,enabled,created_at FROM mail_rules WHERE user_id=? AND (mailbox_id='' OR mailbox_id=?) AND enabled=1 ORDER BY created_at, id`, userID, mailboxID)
+	rows, err := a.db.QueryContext(ctx, `SELECT id,user_id,mailbox_id,name,match_mode,conditions_json,actions_json,from_contains,subject_contains,action,apply_to_existing,stop_processing,enabled,created_at FROM mail_rules WHERE user_id=? AND (mailbox_id='' OR mailbox_id=?) AND enabled=1`, userID, mailboxID)
 	if err != nil {
 		a.log.Warn("failed to load inbound mail rules", "mailbox", mailboxID, "error", err)
 		return
@@ -1388,6 +1749,8 @@ func (a *App) applyInboundControls(ctx context.Context, messageID, mailboxID, fr
 		rule, err := scanRule(rows)
 		if err == nil {
 			rules = append(rules, rule)
+		} else if errors.Is(err, errInvalidStoredRule) {
+			a.log.Warn("skipping invalid stored mail rule", "rule", rule.ID, "mailbox", mailboxID)
 		} else {
 			a.log.Warn("failed to scan inbound mail rule", "mailbox", mailboxID, "error", err)
 			loadFailed = true
@@ -1401,13 +1764,14 @@ func (a *App) applyInboundControls(ctx context.Context, messageID, mailboxID, fr
 	if loadFailed || len(rules) == 0 {
 		return
 	}
-	msg, ok := a.ruleMessageByID(ctx, messageID)
+	msg, ok := a.ruleMessageByID(ctx, messageID, rules...)
 	if !ok {
-		// 读不到完整邮件（含附件列表）时不评估规则：临时构造的对象缺
+		// 读不到规则所需的邮件字段时不评估规则：临时构造的对象缺
 		// FromAddress/ToAddrs，精确运算符会误判，not-equals 反而恒真。
 		a.log.Warn("skipping inbound rule evaluation: message not available", "message", messageID)
 		return
 	}
+	sortRulesByExecutionOrder(rules)
 	for _, rule := range rules {
 		if !ruleMatches(rule, msg) {
 			continue
@@ -1549,19 +1913,58 @@ type ruleMessage struct {
 	ReceivedAt       time.Time
 }
 
-func (a *App) ruleMessageByID(ctx context.Context, messageID string) (ruleMessage, bool) {
+// Collect fields across all rules and nested groups. Legacy conditions use
+// only sender and subject. Without a filter, return the full message.
+func ruleMessageColumns(rules []MailRule) (columns string, attachments bool) {
+	to, cc, body := "''", "''", "'',''"
+	var include func([]MailRuleCondition)
+	include = func(conditions []MailRuleCondition) {
+		for _, c := range conditions {
+			if len(c.Conditions) > 0 {
+				include(c.Conditions)
+				continue
+			}
+			switch strings.ToLower(strings.TrimSpace(c.Field)) {
+			case "to":
+				to = "m.to_addrs"
+			case "cc":
+				cc = "m.cc_addrs"
+			case "body":
+				body = "m.snippet,m.body_text"
+			case "attachment":
+				attachments = true
+			}
+		}
+	}
+	for _, rule := range rules {
+		include(rule.Conditions)
+	}
+	if len(rules) == 0 {
+		to, cc, body, attachments = "m.to_addrs", "m.cc_addrs", "m.snippet,m.body_text", true
+	}
+	return `m.id,COALESCE(m.mailbox_id,''),COALESCE(m.from_addr,''),COALESCE(m.from_name,''),` + to + "," + cc + ",m.subject," + body + ",m.size_bytes,m.received_at", attachments
+}
+
+func scanRuleMessage(row messageSummaryScanner) (ruleMessage, error) {
 	var msg ruleMessage
 	var fromAddr, fromName, toAddrs, ccAddrs, receivedAt string
-	// 不要用 `from_addr || ' ' || from_name` 拼：Postgres/SQLite 里是拼接，
-	// MySQL 默认把 `||` 当逻辑或，结果恒为 "0"/"1"，所有按发件人匹配的
-	// 收信规则在 MySQL 部署上会全部失效。拆两列、在 Go 里拼。
-	err := a.db.QueryRowContext(ctx, `SELECT id,COALESCE(mailbox_id,''),COALESCE(from_addr,''),COALESCE(from_name,''),to_addrs,cc_addrs,subject,snippet,body_text,size_bytes,received_at FROM messages WHERE id=?`, messageID).
-		Scan(&msg.ID, &msg.MailboxID, &fromAddr, &fromName, &toAddrs, &ccAddrs, &msg.Subject, &msg.Snippet, &msg.BodyText, &msg.SizeBytes, &receivedAt)
+	if err := row.Scan(&msg.ID, &msg.MailboxID, &fromAddr, &fromName, &toAddrs, &ccAddrs, &msg.Subject, &msg.Snippet, &msg.BodyText, &msg.SizeBytes, &receivedAt, &msg.FolderName); err != nil {
+		return ruleMessage{}, err
+	}
+	msg.ReceivedAt = parseTime(receivedAt)
+	// Build sender text in Go. MySQL interprets SQL || as logical OR.
+	return ruleMessageWithAddressFields(msg, fromAddr, fromName, toAddrs, ccAddrs), nil
+}
+
+func (a *App) ruleMessageByID(ctx context.Context, messageID string, rules ...MailRule) (ruleMessage, bool) {
+	columns, attachments := ruleMessageColumns(rules)
+	msg, err := scanRuleMessage(a.db.QueryRowContext(ctx, "SELECT "+columns+",'' FROM messages m WHERE m.id=?", messageID))
 	if err != nil {
 		return ruleMessage{}, false
 	}
-	msg = ruleMessageWithAddressFields(msg, fromAddr, fromName, toAddrs, ccAddrs)
-	msg.ReceivedAt = parseTime(receivedAt)
+	if !attachments {
+		return msg, true
+	}
 	attachmentValues, err := a.ruleAttachmentValues(ctx, messageID)
 	if err != nil {
 		// 附件读不出来就别评估这条规则：空附件列表会让 not-equals 恒真。
@@ -1584,17 +1987,15 @@ func ruleMessageWithAddressFields(msg ruleMessage, fromAddr, fromName, toAddrs, 
 	msg.FromAddress = strings.TrimSpace(fromAddr)
 	msg.FromName = strings.TrimSpace(fromName)
 	msg.From = strings.TrimSpace(msg.FromAddress + " " + msg.FromName)
-	msg.ToAddrs = ruleAddressList(toAddrs)
-	msg.To = ruleAddressText(toAddrs)
-	msg.CCAddrs = ruleAddressList(ccAddrs)
-	msg.CC = ruleAddressText(ccAddrs)
+	msg.ToAddrs, msg.To = ruleAddressFields(toAddrs)
+	msg.CCAddrs, msg.CC = ruleAddressFields(ccAddrs)
 	return msg
 }
 
-// ruleAddressList keeps the individual recipients for exact operators. The
+// ruleAddressFields keeps the individual recipients for exact operators. The
 // joined form is only safe for "contains": "equals <a@b>" against
 // "a@b c@d" never matches, and "not-equals" matches every message.
-func ruleAddressList(raw string) []string {
+func ruleAddressFields(raw string) ([]string, string) {
 	var items []string
 	if strings.TrimSpace(raw) != "" && json.Unmarshal([]byte(raw), &items) == nil {
 		out := make([]string, 0, len(items)*2)
@@ -1608,20 +2009,12 @@ func ruleAddressList(raw string) []string {
 				out = append(out, address)
 			}
 		}
-		return out
+		return out, strings.Join(items, " ")
 	}
-	if raw = strings.TrimSpace(raw); raw != "" {
-		return []string{raw}
+	if trimmed := strings.TrimSpace(raw); trimmed != "" {
+		return []string{trimmed}, raw
 	}
-	return nil
-}
-
-func ruleAddressText(raw string) string {
-	var items []string
-	if strings.TrimSpace(raw) != "" && json.Unmarshal([]byte(raw), &items) == nil {
-		return strings.Join(items, " ")
-	}
-	return raw
+	return nil, raw
 }
 
 // 查询失败必须返回错误：调用方把空切片当成「这封邮件没有附件」，
@@ -1710,6 +2103,65 @@ func normalizeRuleConditionCount(item MailRuleCondition) (MailRuleCondition, boo
 		return MailRuleCondition{}, false, 0
 	}
 	return MailRuleCondition{Field: field, Operator: operator, Value: value}, true, 0
+}
+
+func validRuleMatchMode(mode string) bool {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "", "all", "and", "any", "or":
+		return true
+	default:
+		return false
+	}
+}
+
+// Check the original input before legacy normalization rewrites groups and
+// catch-all fields. Dropping a bad condition from an AND can broaden a rule.
+func validateRuleConditionInputs(items []MailRuleCondition) error {
+	for _, item := range items {
+		field := strings.ToLower(strings.TrimSpace(item.Field))
+		op := strings.ToLower(strings.TrimSpace(item.Operator))
+		value := strings.TrimSpace(item.Value)
+		if len(item.Conditions) > 0 {
+			if !validRuleMatchMode(item.MatchMode) || field != "" || op != "" || value != "" {
+				return errors.New("invalid rule condition group")
+			}
+			if err := validateRuleConditionInputs(item.Conditions); err != nil {
+				return err
+			}
+			continue
+		}
+		switch field {
+		case "all":
+			if (op != "" && op != "equals") || (value != "" && !strings.EqualFold(value, "true")) {
+				return errors.New("all must match all messages")
+			}
+		case "size":
+			if _, ok := parseRuleSizeValue(value); !ok {
+				return errors.New("invalid rule size")
+			}
+			switch op {
+			case "gt", "gte", "lt", "lte", "equals", "not-equals":
+			default:
+				return errors.New("invalid size operator")
+			}
+		case "date":
+			if _, ok := parseRuleDateValue(value); !ok {
+				return errors.New("invalid rule date")
+			}
+			switch op {
+			case "before", "after", "on", "lt", "gt", "equals", "not-equals":
+			default:
+				return errors.New("invalid date operator")
+			}
+		default:
+			switch op {
+			case "", "contains", "not-contains", "equals", "not-equals", "starts-with", "ends-with":
+			default:
+				return errors.New("invalid text operator")
+			}
+		}
+	}
+	return nil
 }
 
 func normalizeRuleMatchMode(matchMode string) string {
@@ -1806,12 +2258,12 @@ func legacyConditionValue(items []MailRuleCondition, field string) string {
 	return ""
 }
 
-func decodeRuleConditions(raw, legacyFrom, legacySubject string) []MailRuleCondition {
-	var items []MailRuleCondition
-	if strings.TrimSpace(raw) != "" {
-		_ = json.Unmarshal([]byte(raw), &items)
-	}
-	return normalizeRuleConditions(items, legacyFrom, legacySubject)
+// An empty list can be a legacy row. A malformed array can leave json.Unmarshal
+// with a partial result, which must never be used for execution or fallback.
+func decodeStoredRuleList[T any](raw string, items *[]T) bool {
+	// JSON null decodes successfully into a nil slice, but is not a legacy
+	// empty array. Falling back to only the legacy fields can broaden a rule.
+	return strings.TrimSpace(raw) == "" || (json.Unmarshal([]byte(raw), items) == nil && *items != nil)
 }
 
 func decodeRuleActions(raw, legacyAction string) []MailRuleAction {
@@ -1902,7 +2354,7 @@ func ruleConditionMatches(condition MailRuleCondition, msg ruleMessage) bool {
 	source = strings.ToLower(source)
 	value := strings.ToLower(condition.Value)
 	switch strings.ToLower(strings.TrimSpace(condition.Operator)) {
-	case "contains":
+	case "", "contains":
 		return strings.Contains(source, value)
 	case "not-contains":
 		return !strings.Contains(source, value)
@@ -1915,7 +2367,7 @@ func ruleConditionMatches(condition MailRuleCondition, msg ruleMessage) bool {
 	case "ends-with":
 		return strings.HasSuffix(source, value)
 	default:
-		return strings.Contains(source, value)
+		return false
 	}
 }
 
@@ -2104,7 +2556,6 @@ func (a *App) applyRuleActions(ctx context.Context, mailboxID, messageID, ruleID
 }
 
 func (a *App) applyRuleAction(ctx context.Context, mailboxID, messageID, ruleID string, action MailRuleAction, allowExternalDelivery bool) error {
-	now := a.now().UTC().Format(time.RFC3339Nano)
 	switch action.Type {
 	case "archive":
 		return a.applyRuleFolderMove(ctx, mailboxID, messageID, "Archive")
@@ -2112,28 +2563,14 @@ func (a *App) applyRuleAction(ctx context.Context, mailboxID, messageID, ruleID 
 		return a.applyRuleFolderMove(ctx, mailboxID, messageID, "Trash")
 	case "move":
 		return a.applyRuleFolderMove(ctx, mailboxID, messageID, ruleTargetFolder(action.Value))
+	// The Maildir helper commits flags and MODSEQ under the message lock.
+	// A second write here could overwrite a later flag change after unlock.
 	case "star":
 		starred := true
-		if err := a.updateMessageMaildirFlags(ctx, messageID, nil, &starred); err != nil {
-			return err
-		}
-		modSeq, err := a.updateMessageModSeq(ctx, messageID, "")
-		if err != nil {
-			return err
-		}
-		_, err = a.db.ExecContext(ctx, `UPDATE messages SET is_starred=1, imap_modseq=CASE WHEN ? > 0 THEN ? ELSE imap_modseq END, updated_at=? WHERE id=?`, modSeq, modSeq, now, messageID)
-		return err
+		return a.updateMessageMaildirFlags(ctx, messageID, nil, &starred)
 	case "mark-read":
 		read := true
-		if err := a.updateMessageMaildirFlags(ctx, messageID, &read, nil); err != nil {
-			return err
-		}
-		modSeq, err := a.updateMessageModSeq(ctx, messageID, "")
-		if err != nil {
-			return err
-		}
-		_, err = a.db.ExecContext(ctx, `UPDATE messages SET is_read=1, imap_modseq=CASE WHEN ? > 0 THEN ? ELSE imap_modseq END, updated_at=? WHERE id=?`, modSeq, modSeq, now, messageID)
-		return err
+		return a.updateMessageMaildirFlags(ctx, messageID, &read, nil)
 	case "label":
 		return a.applyRuleLabel(ctx, mailboxID, messageID, action)
 	case "telegram":
@@ -2198,7 +2635,7 @@ func (a *App) applyRuleLabel(ctx context.Context, mailboxID, messageID string, a
 // 账号级规则的 label 动作只保留名称：labelId 绑定在某个邮箱上，存下来后
 // 在其它邮箱里永远查不到，规则会 201 保存却一封都不打标签。按名称匹配
 // 才能让规则在每个命中的邮箱里落到各自的同名标签上。
-func (a *App) resolveRuleLabelTargets(ctx context.Context, userID, mailboxID string, actions []MailRuleAction) ([]MailRuleAction, error) {
+func (a *App) resolveRuleLabelTargets(ctx context.Context, tx *sql.Tx, userID, mailboxID string, actions []MailRuleAction) ([]MailRuleAction, error) {
 	for i := range actions {
 		action := &actions[i]
 		if action.Type != "label" || action.LabelID == "" {
@@ -2211,7 +2648,7 @@ func (a *App) resolveRuleLabelTargets(ctx context.Context, userID, mailboxID str
 			args = append(args, mailboxID)
 		}
 		var name string
-		if err := a.db.QueryRowContext(ctx, query, args...).Scan(&name); err != nil {
+		if err := tx.QueryRowContext(ctx, query+a.permissionGroupWriteLock(), args...).Scan(&name); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return nil, fmt.Errorf("%w: label %q does not belong to this mailbox", errRuleLabelNotFound, action.LabelID)
 			}
@@ -2252,6 +2689,26 @@ func ruleTargetFolder(value string) string {
 		}
 		return "Archive"
 	}
+}
+
+// Apply a mailbox-scoped label to one scan batch. Keep the message IDs as
+// the driving lookup and recheck ownership, label scope and external mappings
+// in the write itself. A deleted label must never be recreated by name.
+func (a *App) insertExistingRuleLabels(ctx context.Context, userID, mailboxID, labelID string, ids []string) error {
+	args := make([]any, 0, len(ids)+5)
+	args = append(args, labelID, a.now().UTC().Format(time.RFC3339Nano))
+	for _, id := range ids {
+		args = append(args, id)
+	}
+	args = append(args, labelID, mailboxID, userID)
+	params := strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",")
+	query := insertIgnoreSQL(a.config().DBDriver, `INSERT INTO message_labels(message_id,label_id,created_at)
+ SELECT m.id,?,? FROM messages m WHERE m.id IN (`+params+`)
+ AND EXISTS (SELECT 1 FROM mail_labels l JOIN mailboxes mb ON mb.id=l.mailbox_id
+ WHERE l.id=? AND l.mailbox_id=? AND mb.user_id=? AND mb.id=m.mailbox_id)
+ AND `+a.localStatsMessageSQL(), `(message_id,label_id)`)
+	_, err := a.db.ExecContext(ctx, query, args...)
+	return err
 }
 
 func (a *App) applyRuleToExistingMessages(ctx context.Context, userID, mailboxID string, rule MailRule) (int64, int64, error) {
@@ -2305,20 +2762,25 @@ func (a *App) applyRuleToExistingMessages(ctx context.Context, userID, mailboxID
 	// 十万封的邮箱攒满就是几百 MB，而且是「等全部扫完才开始动第一封」。
 	var applied, failed int64
 	var applyErrs []error
-	applyOne := func(msg ruleMessage) {
-		if err := a.applyRuleActions(ctx, msg.MailboxID, msg.ID, rule.ID, existingActions, false); err != nil {
+	record := func(id string, err error) {
+		if err != nil {
 			failed++
-			applyErrs = append(applyErrs, fmt.Errorf("%s: %w", msg.ID, err))
+			applyErrs = append(applyErrs, fmt.Errorf("%s: %w", id, err))
 			return
 		}
 		applied++
 	}
+	// Mixed actions keep their per-message execution order. Account-wide
+	// labels resolve by name in each mailbox and can require label creation.
+	batchLabel := mailboxID != "" && len(existingActions) == 1 && existingActions[0].Type == "label" && existingActions[0].LabelID != ""
+	var matches []string
 	for start := 0; start < len(ids); start += ruleApplyScanBatch {
 		end := min(start+ruleApplyScanBatch, len(ids))
-		batch, err := a.ruleMessagesByIDs(ctx, ids[start:end])
+		batch, err := a.ruleMessagesByIDs(ctx, ids[start:end], rule)
 		if err != nil {
 			return applied, failed, err
 		}
+		matches = matches[:0]
 		for _, msg := range batch {
 			// 「应用到已有邮件」不动回收站/垃圾邮件里的信：这两处是用户已经
 			// 判定为待删除/垃圾的内容，规则再打标签/星标/移动会把它们拉回
@@ -2326,8 +2788,31 @@ func (a *App) applyRuleToExistingMessages(ctx context.Context, userID, mailboxID
 			if isTrashFolderName(msg.FolderName) || isSpamFolderName(msg.FolderName) {
 				continue
 			}
-			if ruleMatches(rule, msg) {
-				applyOne(msg)
+			if !ruleMatches(rule, msg) {
+				continue
+			}
+			if batchLabel {
+				matches = append(matches, msg.ID)
+			} else {
+				record(msg.ID, a.applyRuleActions(ctx, msg.MailboxID, msg.ID, rule.ID, existingActions, false))
+			}
+		}
+		if len(matches) == 0 {
+			continue
+		}
+		labelID := existingActions[0].LabelID
+		err = a.insertExistingRuleLabels(ctx, userID, mailboxID, labelID, matches)
+		if err == nil {
+			// As with individual actions, count successful matches, including
+			// duplicates and intentionally skipped external messages.
+			applied += int64(len(matches))
+		} else if len(matches) == 1 {
+			record(matches[0], err)
+		} else {
+			// The insert is idempotent. Isolate a failing row without losing the
+			// other matches or bypassing the scope checks on retry.
+			for _, id := range matches {
+				record(id, a.insertExistingRuleLabels(ctx, userID, mailboxID, labelID, []string{id}))
 			}
 		}
 	}
@@ -2341,7 +2826,7 @@ func (a *App) applyRuleToExistingMessages(ctx context.Context, userID, mailboxID
 const ruleApplyScanBatch = 200
 
 // ruleMessagesByIDs 批量取规则匹配需要的列，附件名单独一次查询再按 message_id 归组。
-func (a *App) ruleMessagesByIDs(ctx context.Context, ids []string) ([]ruleMessage, error) {
+func (a *App) ruleMessagesByIDs(ctx context.Context, ids []string, rules ...MailRule) ([]ruleMessage, error) {
 	if len(ids) == 0 {
 		return nil, nil
 	}
@@ -2350,21 +2835,19 @@ func (a *App) ruleMessagesByIDs(ctx context.Context, ids []string) ([]ruleMessag
 	for _, id := range ids {
 		args = append(args, id)
 	}
-	rows, err := a.db.QueryContext(ctx, `SELECT m.id,COALESCE(m.mailbox_id,''),COALESCE(f.name,''),COALESCE(m.from_addr,''),COALESCE(m.from_name,''),m.to_addrs,m.cc_addrs,m.subject,m.snippet,m.body_text,m.size_bytes,m.received_at
-		FROM messages m LEFT JOIN folders f ON f.id=m.folder_id WHERE m.id IN (`+placeholders+`)`, args...)
+	columns, attachments := ruleMessageColumns(rules)
+	rows, err := a.db.QueryContext(ctx, `SELECT `+columns+`,COALESCE(f.name,'')
+        FROM messages m LEFT JOIN folders f ON f.id=m.folder_id WHERE m.id IN (`+placeholders+`)`, args...)
 	if err != nil {
 		return nil, err
 	}
 	messages := make([]ruleMessage, 0, len(ids))
 	for rows.Next() {
-		var msg ruleMessage
-		var fromAddr, fromName, toAddrs, ccAddrs, receivedAt string
-		if err := rows.Scan(&msg.ID, &msg.MailboxID, &msg.FolderName, &fromAddr, &fromName, &toAddrs, &ccAddrs, &msg.Subject, &msg.Snippet, &msg.BodyText, &msg.SizeBytes, &receivedAt); err != nil {
+		msg, err := scanRuleMessage(rows)
+		if err != nil {
 			rows.Close()
 			return nil, err
 		}
-		msg = ruleMessageWithAddressFields(msg, fromAddr, fromName, toAddrs, ccAddrs)
-		msg.ReceivedAt = parseTime(receivedAt)
 		messages = append(messages, msg)
 	}
 	if err := rows.Err(); err != nil {
@@ -2373,6 +2856,9 @@ func (a *App) ruleMessagesByIDs(ctx context.Context, ids []string) ([]ruleMessag
 	}
 	rows.Close()
 
+	if !attachments {
+		return messages, nil
+	}
 	values, err := a.ruleAttachmentValuesByMessages(ctx, ids)
 	if err != nil {
 		return nil, err

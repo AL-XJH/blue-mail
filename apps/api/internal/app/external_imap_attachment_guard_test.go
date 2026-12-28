@@ -1,15 +1,22 @@
 package app
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 
+	"github.com/emersion/go-imap/v2/imapclient"
 	"github.com/go-chi/chi/v5"
 )
 
@@ -291,5 +298,237 @@ func TestDeleteAttachmentsExceptSkipsPathsOutsideAttachmentsRoot(t *testing.T) {
 	var rows int
 	if err := a.db.QueryRow(`SELECT COUNT(*) FROM attachments WHERE message_id=?`, id).Scan(&rows); err != nil || rows != 0 {
 		t.Fatalf("attachment rows=%d err=%v, want 0", rows, err)
+	}
+}
+
+type remoteAttachmentTestFactory struct{ client externalIMAPClient }
+
+func (f remoteAttachmentTestFactory) openExternalIMAPClient(context.Context, externalIMAPAccountRecord) (externalIMAPClient, error) {
+	return f.client, nil
+}
+
+// 多次 HTTP 请求复用测试服务器上的同一个会话。
+type remoteAttachmentTestClient struct{ *goExternalIMAPClient }
+
+func (remoteAttachmentTestClient) Close() error { return nil }
+
+func TestExternalIMAPRemoteRawDownloadRequiresBody(t *testing.T) {
+	a, _, _ := newExternalReadSyncTestApp(t)
+	user, mb := defaultAdminUserAndMailbox(t, a)
+	account, _, _ := seedExternalReadSyncAccount(t, a, mb.ID, user.ID, false, nil)
+	if _, err := a.db.Exec("UPDATE external_imap_accounts SET storage_mode='remote' WHERE id=?", account); err != nil {
+		t.Fatal(err)
+	}
+	const raw = "From: a@example.test\r\nSubject: original\r\n\r\nhello\r\n"
+	for _, tc := range []struct {
+		name, bodyItem, body string
+		status               int
+	}{
+		{"omitted", "", "", http.StatusBadRequest},
+		{"nil", " BODY[] NIL", "", http.StatusBadRequest},
+		{"empty literal", " BODY[] {0}\r\n", "", http.StatusOK},
+		{"full literal", fmt.Sprintf(" BODY[] {%d}\r\n%s", len(raw), raw), raw, http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conn, peer := net.Pipe()
+			client := imapclient.New(conn, nil)
+			defer client.Close()
+			defer peer.Close()
+			go func() {
+				defer peer.Close()
+				fmt.Fprint(peer, "* PREAUTH [CAPABILITY IMAP4rev1] ready\r\n")
+				lines := bufio.NewScanner(peer)
+				for lines.Scan() {
+					tag, cmd, _ := strings.Cut(lines.Text(), " ")
+					switch {
+					case strings.HasPrefix(cmd, "SELECT "):
+						fmt.Fprintf(peer, "* 1 EXISTS\r\n* OK [UIDVALIDITY 7] selected\r\n%s OK selected\r\n", tag)
+					case strings.HasPrefix(cmd, "UID FETCH 1 ") && strings.Contains(cmd, "BODY.PEEK[]"):
+						fmt.Fprintf(peer, "* 1 FETCH (UID 1 FLAGS () RFC822.SIZE %d%s)\r\n%s OK fetched\r\n", len(tc.body), tc.bodyItem, tag)
+					default:
+						fmt.Fprintf(peer, "%s BAD unexpected command\r\n", tag)
+					}
+				}
+			}()
+			if err := client.WaitGreeting(); err != nil {
+				t.Fatal(err)
+			}
+			a.externalIMAP = remoteAttachmentTestFactory{&goExternalIMAPClient{client: client}}
+			rec := externalAttachmentRequest(t, a, user.ID, account, encodeExternalRemoteID("INBOX", 1), "raw", "")
+			if rec.Code != tc.status {
+				t.Fatalf("status=%d, want %d, body=%q", rec.Code, tc.status, rec.Body.String())
+			}
+			if tc.status == http.StatusOK {
+				if rec.Body.String() != tc.body || rec.Header().Get("Content-Type") != "message/rfc822" {
+					t.Fatalf("unexpected download headers=%v body=%q", rec.Header(), rec.Body.String())
+				}
+			} else if rec.Header().Get("Content-Disposition") != "" || !strings.Contains(rec.Body.String(), "failed to load remote message") {
+				t.Fatalf("unexpected error headers=%v body=%q", rec.Header(), rec.Body.String())
+			}
+		})
+	}
+}
+
+func TestExternalIMAPRemoteMessageKeepsAttachmentUIDValidity(t *testing.T) {
+	a, _, _ := newExternalReadSyncTestApp(t)
+	user, mb := defaultAdminUserAndMailbox(t, a)
+	account, _, _ := seedExternalReadSyncAccount(t, a, mb.ID, user.ID, false, nil)
+	if _, err := a.db.Exec("UPDATE external_imap_accounts SET storage_mode='remote' WHERE id=?", account); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name     string
+		validity uint32
+		status   int
+	}{
+		{"unchanged", 7, http.StatusOK},
+		{"changed", 8, http.StatusConflict},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conn, peer := net.Pipe()
+			client := imapclient.New(conn, nil)
+			defer client.Close()
+			defer peer.Close()
+			attachmentFetches := make(chan struct{}, 1)
+			go func() {
+				defer peer.Close()
+				fmt.Fprint(peer, "* PREAUTH [CAPABILITY IMAP4rev1] ready\r\n")
+				lines := bufio.NewScanner(peer)
+				validity := uint32(7)
+				for lines.Scan() {
+					tag, cmd, _ := strings.Cut(lines.Text(), " ")
+					switch {
+					case strings.HasPrefix(cmd, "SELECT "):
+						fmt.Fprintf(peer, "* 1 EXISTS\r\n* OK [UIDVALIDITY %d] selected\r\n%s OK selected\r\n", validity, tag)
+						validity = tc.validity
+					case strings.HasPrefix(cmd, "UID FETCH 1 ") && strings.Contains(cmd, "BODY.PEEK[]"):
+						const raw = "From: a@example.test\r\nSubject: original\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=xyz\r\n\r\n" +
+							"--xyz\r\nContent-Type: text/plain\r\n\r\noriginal body\r\n" +
+							"--xyz\r\nContent-Type: application/octet-stream; name=report.bin\r\nContent-Transfer-Encoding: base64\r\n\r\naGVsbG8=\r\n--xyz--\r\n"
+						fmt.Fprintf(peer, "* 1 FETCH (UID 1 BODY[] {%d}\r\n%s)\r\n%s OK fetched\r\n", len(raw), raw, tag)
+					case strings.HasPrefix(cmd, "UID FETCH 1 ") && strings.Contains(cmd, "BODYSTRUCTURE"):
+						attachmentFetches <- struct{}{}
+						filename := "report.bin"
+						if tc.validity != 7 {
+							filename = "replacement.bin"
+						}
+						fmt.Fprintf(peer, "* 1 FETCH (UID 1 BODYSTRUCTURE ((\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 13 1)(\"APPLICATION\" \"OCTET-STREAM\" (\"NAME\" %q) NIL NIL \"BASE64\" 8) \"MIXED\"))\r\n%s OK fetched\r\n", filename, tag)
+					default:
+						fmt.Fprintf(peer, "%s BAD unexpected command\r\n", tag)
+					}
+				}
+			}()
+			if err := client.WaitGreeting(); err != nil {
+				t.Fatal(err)
+			}
+			a.externalIMAP = remoteAttachmentTestFactory{remoteAttachmentTestClient{&goExternalIMAPClient{client: client}}}
+			id := encodeExternalRemoteID("INBOX", 1)
+			req := httptest.NewRequest(http.MethodGet, "/api/mail/external-accounts/"+account+"/messages/"+id, nil)
+			rctx := chi.NewRouteContext()
+			rctx.URLParams.Add("id", account)
+			rctx.URLParams.Add("remoteId", id)
+			ctx := context.WithValue(req.Context(), chi.RouteCtxKey, rctx)
+			ctx = context.WithValue(ctx, userContextKey, &User{ID: user.ID})
+			rec := httptest.NewRecorder()
+			a.handleExternalIMAPMessage(rec, req.WithContext(ctx))
+			if rec.Code != tc.status {
+				t.Fatalf("status=%d, want %d, body=%s", rec.Code, tc.status, rec.Body)
+			}
+			if tc.status == http.StatusConflict {
+				if len(attachmentFetches) != 0 || strings.Contains(rec.Body.String(), "original body") {
+					t.Fatalf("stale mail was fetched or returned: %s", rec.Body)
+				}
+				return
+			}
+			var msg MailMessage
+			if err := json.Unmarshal(rec.Body.Bytes(), &msg); err != nil {
+				t.Fatal(err)
+			}
+			if msg.ID != id || strings.TrimSpace(msg.BodyText) != "original body" || !msg.HasAttachments || len(msg.Attachments) != 1 || msg.Attachments[0].Filename != "report.bin" || msg.Attachments[0].ID != "2" {
+				t.Fatalf("unexpected message: %+v", msg)
+			}
+		})
+	}
+}
+
+// DebugWriter receives traffic from both the test client and its reader goroutine.
+type remoteAttachmentTestTrace struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (tr *remoteAttachmentTestTrace) Write(p []byte) (int, error) {
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	return tr.buf.Write(p)
+}
+
+func (tr *remoteAttachmentTestTrace) takeCommands() []string {
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	defer tr.buf.Reset()
+	var commands []string
+	for _, line := range strings.Split(tr.buf.String(), "\r\n") {
+		tag, command, _ := strings.Cut(line, " ")
+		if tag == "" || tag[0] != 'T' {
+			continue
+		}
+		if strings.HasPrefix(command, "SELECT ") || strings.HasPrefix(command, "UID FETCH ") {
+			commands = append(commands, command)
+		}
+	}
+	return commands
+}
+
+func TestExternalIMAPRemoteAttachmentRange(t *testing.T) {
+	a, _, _ := newExternalReadSyncTestApp(t)
+	user, mb := defaultAdminUserAndMailbox(t, a)
+	account, _, _ := seedExternalReadSyncAccount(t, a, mb.ID, user.ID, false, nil)
+	if _, err := a.db.Exec("UPDATE external_imap_accounts SET storage_mode='remote' WHERE id=?", account); err != nil {
+		t.Fatal(err)
+	}
+	trace := &remoteAttachmentTestTrace{}
+	client := newDeliveryIMAPClientWithOptions(t, nil, &imapclient.Options{DebugWriter: trace})
+	raw := "From: Alice <a@example.test>\r\nSubject: report\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=xyz\r\n\r\n" +
+		"--xyz\r\nContent-Type: text/plain\r\n\r\nnotes\r\n" +
+		"--xyz\r\nContent-Type: text/html\r\nContent-Disposition: attachment; filename=report.html\r\nContent-Transfer-Encoding: base64\r\n\r\naGVsbG8gd29ybGQ=\r\n--xyz--\r\n"
+	appendCmd := client.Append("INBOX", int64(len(raw)), nil)
+	if _, err := appendCmd.Write([]byte(raw)); err != nil {
+		t.Fatal(err)
+	}
+	if err := appendCmd.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := appendCmd.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	a.externalIMAP = remoteAttachmentTestFactory{remoteAttachmentTestClient{&goExternalIMAPClient{client: client, maxMessageBytes: 1024}}}
+	for _, tc := range []struct {
+		part, requested, body, contentType, contentRange string
+		status                                           int
+	}{
+		{"2", "bytes=6-", "world", "application/octet-stream", "bytes 6-10/11", 206},
+		{"2", "bytes=-3", "rld", "application/octet-stream", "bytes 8-10/11", 206},
+		{"2", "", "hello world", "application/octet-stream", "", 200},
+		{"raw", "bytes=0-4", "From:", "message/rfc822", "bytes 0-4/" + strconv.Itoa(len(raw)), 206},
+		{"2", "bytes=11-20", "", "", "bytes */11", 416},
+	} {
+		rec := externalAttachmentRequest(t, a, user.ID, account, encodeExternalRemoteID("INBOX", 1), tc.part, tc.requested)
+		commands := trace.takeCommands()
+		if tc.part != "raw" && (len(commands) != 3 || !strings.HasPrefix(commands[0], "SELECT ") ||
+			!strings.HasPrefix(commands[1], "UID FETCH 1 ") || !strings.Contains(commands[1], "BODYSTRUCTURE") ||
+			!strings.HasPrefix(commands[2], "UID FETCH 1 ") || !strings.Contains(commands[2], "BODY.PEEK[2]")) {
+			t.Fatalf("part download should send one SELECT and two UID FETCH commands, got %q", commands)
+		}
+		h := rec.Header()
+		if rec.Code != tc.status || h.Get("Content-Range") != tc.contentRange {
+			t.Fatalf("%+v got %d headers=%v body=%s", tc, rec.Code, h, rec.Body)
+		}
+		if rec.Code == 416 {
+			continue
+		}
+		if rec.Body.String() != tc.body || h.Get("Content-Length") != strconv.Itoa(len(tc.body)) || h.Get("Accept-Ranges") != "bytes" || h.Get("Content-Type") != tc.contentType || h.Get("Cache-Control") != "private, no-store" || h.Get("X-Content-Type-Options") != "nosniff" || h.Get("Content-Security-Policy") != attachmentDownloadCSP || !strings.HasPrefix(h.Get("Content-Disposition"), "attachment") {
+			t.Fatalf("%+v got headers=%v body=%s", tc, h, rec.Body)
+		}
 	}
 }

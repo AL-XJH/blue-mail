@@ -325,6 +325,21 @@ func (a *App) loadUserAuthByID(ctx context.Context, id string) (*User, string, e
 // the verified secret would generate a different nonce.
 func (a *App) loadUserAuthWithStoredSecret(ctx context.Context, id string) (*User, string, string, error) {
 	u, stored, err := a.loadUserAuthRecordByID(ctx, id)
+	return a.decryptUserAuthSecret(u, stored, err)
+}
+
+// The challenge preflight only needs to check account status and decrypt the
+// seed. Response grants must be loaded with the final, locked account state.
+func (a *App) loadUserAuthForChallenge(ctx context.Context, id string) (*User, string, string, error) {
+	var stored string
+	user, err := scanAuthUser(a.db.QueryRowContext(ctx, "SELECT "+authUserColumns+",u.two_factor_secret FROM users u WHERE u.id=?", id), &stored)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = errNotFound
+	}
+	return a.decryptUserAuthSecret(user, stored, err)
+}
+
+func (a *App) decryptUserAuthSecret(u *User, stored string, err error) (*User, string, string, error) {
 	if err != nil {
 		return nil, "", "", err
 	}
@@ -344,23 +359,19 @@ func (a *App) loadUserAuthWithStoredSecret(ctx context.Context, id string) (*Use
 // loadUserAuthRecordByID 只读取用户及其存储中的 seed，不解密。
 // 重新设置二次验证会直接覆盖旧 seed，因此不能被「旧 seed 无法解密」挡住。
 func (a *App) loadUserAuthRecordByID(ctx context.Context, id string) (*User, string, error) {
-	row := a.db.QueryRowContext(ctx, `SELECT id,email,display_name,role,disabled,two_factor_enabled,two_factor_secret,created_at FROM users WHERE id=?`, id)
-	var u User
-	var disabled, twoFactorEnabled int
-	var secret, created string
-	if err := row.Scan(&u.ID, &u.Email, &u.DisplayName, &u.Role, &disabled, &twoFactorEnabled, &secret, &created); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, "", errNotFound
-		}
+	row := a.db.QueryRowContext(ctx, `SELECT `+authUserColumns+`,u.two_factor_secret FROM users u WHERE u.id=?`, id)
+	var secret string
+	u, err := scanAuthUser(row, &secret)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, "", errNotFound
+	}
+	if err != nil {
 		return nil, "", err
 	}
-	u.Disabled = intBool(disabled)
-	u.TwoFactorEnabled = intBool(twoFactorEnabled)
-	u.CreatedAt = parseTime(created)
-	if err := a.attachUserAuthorization(ctx, &u); err != nil {
+	if err := a.attachUserGrants(ctx, a.db, u); err != nil {
 		return nil, "", err
 	}
-	return &u, secret, nil
+	return u, secret, nil
 }
 
 func (a *App) handleTwoFactorSetup(w http.ResponseWriter, r *http.Request) {
@@ -437,6 +448,7 @@ func (a *App) handleTwoFactorSetup(w http.ResponseWriter, r *http.Request) {
 	if !a.commitSessionWrite(w, tx, session, "failed to save two-factor setup") {
 		return
 	}
+	a.auditAdmin(r, "auth.two_factor.setup", user.ID)
 	_ = a.clearLoginAccountFailures(r.Context(), user.Email)
 	respondJSON(w, http.StatusOK, map[string]any{
 		"secret":     secret,
@@ -520,16 +532,9 @@ func (a *App) handleTwoFactorEnable(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusInternalServerError, "failed to revoke other sessions")
 		return
 	}
-	if !a.commitSessionWrite(w, tx, session, "failed to enable two-factor authentication") {
-		return
+	if a.commitTwoFactorChange(w, r, tx, session, user.ID, true) {
+		a.auditAdmin(r, "auth.two_factor.enable", user.ID)
 	}
-	updated, _, err := a.loadUserAuthByID(r.Context(), user.ID)
-	if err != nil {
-		a.log.Warn("failed to load user after enabling two-factor", "user", user.ID, "error", err)
-		respondError(w, http.StatusInternalServerError, "failed to load user")
-		return
-	}
-	a.respondMePayload(w, r, updated)
 }
 
 func (a *App) handleTwoFactorDisable(w http.ResponseWriter, r *http.Request) {
@@ -602,19 +607,34 @@ func (a *App) handleTwoFactorDisable(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if !a.commitSessionWrite(w, tx, session, "failed to disable two-factor authentication") {
+	if !a.commitTwoFactorChange(w, r, tx, session, user.ID, false) {
 		return
 	}
+	a.auditAdmin(r, "auth.two_factor.disable", user.ID)
 	if err := a.clearLoginAccountFailures(r.Context(), user.Email); err != nil {
 		a.log.Warn("failed to clear reauthentication failures", "error", err)
 	}
-	updated, _, err := a.loadUserAuthByID(r.Context(), user.ID)
-	if err != nil {
-		a.log.Warn("failed to load user after disabling two-factor", "user", user.ID, "error", err)
-		respondError(w, http.StatusInternalServerError, "failed to load user")
-		return
+}
+
+// Build the account response while a read failure can still roll back the
+// two-factor change, consumed code and any revoked sessions.
+func (a *App) commitTwoFactorChange(w http.ResponseWriter, r *http.Request, tx *sql.Tx, session lockedSession, userID string, enabled bool) bool {
+	updated, err := a.userByIDWith(r.Context(), tx, userID)
+	if err != nil || updated.TwoFactorEnabled != enabled {
+		respondError(w, http.StatusInternalServerError, "failed to verify two-factor authentication")
+		return false
 	}
-	a.respondMePayload(w, r, updated)
+	preferences, err := a.userPreferencesWith(r.Context(), tx, userID)
+	if err != nil {
+		respondError(w, http.StatusInternalServerError, "failed to load preferences")
+		return false
+	}
+	if !a.commitSessionWrite(w, tx, session, "failed to save two-factor authentication") {
+		return false
+	}
+	updated.AvatarURL = a.userAvatarURL(userID)
+	respondJSON(w, http.StatusOK, map[string]any{"user": updated, "preferences": preferences})
+	return true
 }
 
 // Match the state that was verified before writing. Enable and disable run
@@ -743,6 +763,7 @@ func (a *App) handleAdminResetTwoFactor(w http.ResponseWriter, r *http.Request) 
 		respondError(w, http.StatusInternalServerError, "failed to reset two-factor authentication")
 		return
 	}
+	a.auditAdmin(r, "user.two_factor.reset", id)
 	a.log.Info("administrator reset two-factor authentication", "target", id, "actor", actorID(r))
 	respondJSON(w, http.StatusOK, map[string]any{"ok": true})
 }

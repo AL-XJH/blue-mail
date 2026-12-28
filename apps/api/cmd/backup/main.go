@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -18,8 +19,24 @@ import (
 	"syscall"
 
 	"blue-mail-api/internal/backup"
+	"blue-mail-api/internal/backup/storage"
 	"filippo.io/age"
+	"github.com/mattn/go-isatty"
 )
+
+func isReportTerminal(output io.Writer) bool {
+	file, ok := output.(*os.File)
+	return ok && isatty.IsTerminal(file.Fd())
+}
+
+// Keep redirected reports as one JSON record per line for scripts and logs.
+func writeReportJSON(output io.Writer, report any) error {
+	enc := json.NewEncoder(output)
+	if isReportTerminal(output) {
+		enc.SetIndent("", "  ")
+	}
+	return enc.Encode(report)
+}
 
 func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -30,9 +47,32 @@ func main() {
 	}
 }
 
+const backupUsage = `usage: backup <command> [options]
+
+  Snapshots       keygen  create  create-online  verify  restore
+  Storage         publish  upload  fetch
+  Recovery index  publish-index  discover  inspect-index
+
+  Installation    install  rollback
+  Native DB       import-native  install-native  activate-native
+                  verify-native  rollback-native
+  Preservation    preservation-verify  preservation-restore
+
+  Maintenance     maintain-plan  maintain  maintain-status  maintain-recover
+  Host service    maintenance-host  maintenance-host-resolve
+
+Use --help with discover, inspect-index, fetch, verify or restore.
+See docs/backup.md for options and recovery procedures.`
+
 func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("usage: backup keygen|create|create-online|verify|restore|import-native|install-native|activate-native|rollback-native|verify-native|maintenance-host|maintenance-host-resolve|maintain-plan|maintain|maintain-status|maintain-recover|preservation-verify|preservation-restore|install|rollback|upload|fetch|discover|inspect-index|publish-index|publish (see docs/backup.md)")
+		return errors.New(backupUsage)
+	}
+	if len(args) == 2 && (args[1] == "--help" || args[1] == "-h") {
+		if help := recoveryHelp(args[0]); help != "" {
+			_, err := fmt.Fprintln(stdout, help)
+			return err
+		}
 	}
 	if args[0] == "maintenance-host" {
 		return runMaintenanceHost(ctx, args[1:], stdout, stderr)
@@ -93,11 +133,15 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	recipient := flags.String("recipient", "", "age X25519 public recipient")
 	output := flags.String("out", "", "new output file or new restore container directory")
 	input := flags.String("in", "", "encrypted backup file")
-	expectedHash := flags.String("expected-sha256", "", "ciphertext SHA-256 from a separately trusted receipt")
+	expectedHash := registerExpectedSHA256(flags)
 	offline := flags.Bool("confirm-offline-snapshot", false, "acknowledge ALL writers were stopped before preparing the snapshot")
 	defaults := backup.DefaultLimits()
 	maxBytes := flags.Int64("max-bytes", defaults.MaxBytes, "maximum total payload size")
 	maxEntries := flags.Int("max-entries", defaults.MaxEntries, "maximum payload entry count")
+	var receiptFlags archiveReceiptFlags
+	if args[0] == "restore" {
+		receiptFlags.register(flags)
+	}
 	if err := flags.Parse(args[1:]); err != nil {
 		return errors.New("invalid backup arguments; use documented flags and private credential files, never password values")
 	}
@@ -173,13 +217,17 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		}); err != nil {
 			return err
 		}
-		_, err = fmt.Fprintln(stdout, "Encrypted offline DATA snapshot created; deployment secrets and Postfix queue are NOT included.\nKeep this receipt separately trusted: sha256="+hex.EncodeToString(digest.Sum(nil)))
+		_, err = io.WriteString(stdout, snapshotReceipt(nil, hex.EncodeToString(digest.Sum(nil)), isReportTerminal(stdout)))
 		return err
 	case "restore":
-		if (*keyFile == "") == (*passwordFile == "") || *recipient != "" || *input == "" || *output == "" || *expectedHash == "" {
-			return errors.New("restore requires exactly one --identity-file or --password-file, --in, --out and --expected-sha256 from a trusted receipt")
+		if (*keyFile == "") == (*passwordFile == "") || *recipient != "" || *input == "" || *output == "" {
+			return errors.New("restore requires exactly one --identity-file or --password-file, --in, --out and a trusted receipt (--expected-sha256 or signed recovery index)")
 		}
-		manifest, err := restoreArchive(ctx, *input, *output, *keyFile, *passwordFile, *expectedHash, limits)
+		receiptData, err := receiptFlags.resolve(ctx, *input, *expectedHash)
+		if err != nil {
+			return err
+		}
+		manifest, err := restoreArchive(ctx, *input, *output, *keyFile, *passwordFile, receiptData.DownloadReceipt, limits)
 		if err != nil {
 			return err
 		}
@@ -190,23 +238,50 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 				return errors.New("data was staged under --out, but cannot obtain authenticated installation report receipt")
 			}
 		}
-		_, err = fmt.Fprintln(stdout, "Verified data staged under out/snapshot; READY is present. No live services or ownership were changed.")
-		if err == nil && reportSHA != "" {
-			_, err = fmt.Fprintln(stdout, "Keep this installation report receipt separately trusted: report-sha256="+reportSHA)
-		}
-		return err
+		return writeStagedRestoreReceipt(stdout, reportSHA, receiptData.uploadCompletedAt, isReportTerminal(stdout))
 	default:
-		return errors.New("unknown backup command")
+		return errors.New("unknown backup command\n\n" + backupUsage)
 	}
+}
+
+func recoveryUploadTimeRow(stamp string) string {
+	if stamp == "" {
+		return ""
+	}
+	return "  Signed upload completed   " + stamp + "\n"
+}
+
+func recoveryUploadTimePrefix(stamp string) string {
+	if stamp == "" {
+		return ""
+	}
+	return "Selected signed upload completed at " + stamp + "\n"
+}
+
+func writeStagedRestoreReceipt(stdout io.Writer, reportSHA, uploadCompletedAt string, terminal bool) error {
+	status := recoveryUploadTimePrefix(uploadCompletedAt) +
+		"Verified data staged under out/snapshot; READY is present. No live services or ownership were changed.\n"
+	receipt := "Keep this installation report receipt separately trusted: report-sha256="
+	if terminal {
+		status = "Verified data staged\n" +
+			"  Snapshot                  out/snapshot\n" +
+			"  READY marker              Present\n" +
+			recoveryUploadTimeRow(uploadCompletedAt) +
+			"\nNo live services or ownership were changed.\n"
+		receipt = "\nInstallation report receipt\n" +
+			"  Store this digest in a separate trusted location.\nreport-sha256="
+	}
+	_, err := io.WriteString(stdout, status)
+	if err == nil && reportSHA != "" {
+		_, err = io.WriteString(stdout, receipt+reportSHA+"\n")
+	}
+	return err
 }
 
 // The restore and verification commands must agree on credential parsing,
 // trusted receipts and all archive validation, including historical passwords.
-func restoreArchive(ctx context.Context, input, output, keyFile, passwordFile, expectedHash string, limits backup.Limits) (backup.Manifest, error) {
-	want, err := hex.DecodeString(expectedHash)
-	if err != nil || len(want) != sha256.Size {
-		return backup.Manifest{}, errors.New("invalid expected SHA-256")
-	}
+func restoreArchive(ctx context.Context, input, output, keyFile, passwordFile string, receipt storage.DownloadReceipt, limits backup.Limits) (backup.Manifest, error) {
+	var err error
 	var key []byte
 	if passwordFile != "" {
 		key, err = readBackupPasswordFile(passwordFile)
@@ -232,11 +307,17 @@ func restoreArchive(ctx context.Context, input, output, keyFile, passwordFile, e
 		return backup.Manifest{}, errors.New("cannot open backup file")
 	}
 	defer archive.Close()
+	if receipt.Bytes > 0 {
+		info, err := archive.Stat()
+		if err != nil || !info.Mode().IsRegular() || info.Size() != receipt.Bytes {
+			return backup.Manifest{}, errors.New("archive size does not match the trusted receipt")
+		}
+	}
 
 	if passwordFile != "" {
-		return backup.RestorePassword(ctx, archive, output, string(key), expectedHash, limits)
+		return backup.RestorePassword(ctx, archive, output, string(key), receipt.SHA256, limits)
 	}
-	return backup.Restore(ctx, archive, output, strings.TrimSpace(string(key)), expectedHash, limits)
+	return backup.Restore(ctx, archive, output, strings.TrimSpace(string(key)), receipt.SHA256, limits)
 }
 
 // publish uses a same-filesystem hard link as an atomic no-replace publication.

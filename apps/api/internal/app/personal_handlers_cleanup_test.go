@@ -1,0 +1,168 @@
+package app
+
+import "testing"
+
+func TestProfileCleanupKeepsRestoredMail(t *testing.T) {
+	a, client, box := newAdminPaginationTest(t)
+	trash, err := a.ensureFolder(t.Context(), box.ID, "Trash")
+	if err != nil {
+		t.Fatal(err)
+	}
+	inbox, err := a.ensureFolder(t.Context(), box.ID, "Inbox")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, id := range []string{"cleanup-1", "cleanup-2"} {
+		insertBulkTestMessage(t, a, box.ID, trash, id, i+11, false, true)
+	}
+	// Once the first deletion commits, the other selected message is back in Inbox.
+	if _, err := a.db.Exec(`CREATE TRIGGER restore_other AFTER DELETE ON messages BEGIN
+ UPDATE messages SET folder_id=(SELECT id FROM folders WHERE mailbox_id=OLD.mailbox_id AND name='Inbox')
+ WHERE id IN ('cleanup-1','cleanup-2'); END`); err != nil {
+		t.Fatal(err)
+	}
+	var out struct{ Affected int }
+	code := client.do("POST", "/api/me/cleanup", map[string]string{"mailboxId": box.ID, "target": "empty-trash"}, &out)
+	var remaining int
+	if err := a.db.QueryRow("SELECT COUNT(*) FROM messages WHERE folder_id=? AND id IN ('cleanup-1','cleanup-2')", inbox).Scan(&remaining); err != nil {
+		t.Fatal(err)
+	}
+	if code != 200 || out.Affected != 1 || remaining != 1 {
+		t.Fatalf("status=%d deleted=%d restored=%d", code, out.Affected, remaining)
+	}
+}
+
+func TestProfileCleanupLocalSpam(t *testing.T) {
+	a, client, box := newAdminPaginationTest(t)
+	spam, err := a.ensureFolder(t.Context(), box.ID, "Spam")
+	if err != nil {
+		t.Fatal(err)
+	}
+	account, _, _ := seedMirrorAccount(t, a, box.UserID, box.ID)
+	mapped := insertExternalMappedMessage(t, a, box.ID, spam, account, "Junk", "mixed-spam")
+	insertBulkTestMessage(t, a, box.ID, spam, "cleanup-spam", 11, false, false)
+	var out struct{ Affected int }
+	payload := map[string]string{"mailboxId": box.ID, "target": "empty-spam"}
+	if code := client.do("POST", "/api/me/cleanup", payload, &out); code != 200 || out.Affected != 1 {
+		t.Fatalf("status=%d deleted=%d", code, out.Affected)
+	}
+	if messageFolderID(t, a, mapped) != spam {
+		t.Fatal("mapped message moved")
+	}
+	if code := client.do("POST", "/api/me/cleanup", payload, &out); code != 200 || out.Affected != 0 {
+		t.Fatalf("repeat status=%d deleted=%d", code, out.Affected)
+	}
+}
+
+func TestProfileCleanupDeleteFailure(t *testing.T) {
+	a, client, box := newAdminPaginationTest(t)
+	trash, err := a.ensureFolder(t.Context(), box.ID, "Trash")
+	if err != nil {
+		t.Fatal(err)
+	}
+	insertBulkTestMessage(t, a, box.ID, trash, "cleanup-fail", 11, false, false)
+	if _, err := a.db.Exec("CREATE TRIGGER block_delete BEFORE DELETE ON messages BEGIN SELECT RAISE(ABORT,'busy'); END"); err != nil {
+		t.Fatal(err)
+	}
+	if code := client.do("POST", "/api/me/cleanup", map[string]string{"mailboxId": box.ID, "target": "empty-trash"}, nil); code != 500 {
+		t.Fatalf("status=%d", code)
+	}
+	if messageFolderID(t, a, "cleanup-fail") != trash {
+		t.Fatal("failed deletion changed folder")
+	}
+}
+
+func TestProfileCleanupArchiveSkipsChangedAndExternalMail(t *testing.T) {
+	a, client, box := newAdminPaginationTest(t)
+	inbox, err := a.ensureFolder(t.Context(), box.ID, "Inbox")
+	if err != nil {
+		t.Fatal(err)
+	}
+	archive, err := a.ensureFolder(t.Context(), box.ID, "Archive")
+	if err != nil {
+		t.Fatal(err)
+	}
+	account, _, _ := seedMirrorAccount(t, a, box.UserID, box.ID)
+	mapped := insertExternalMappedMessage(t, a, box.ID, inbox, account, "INBOX", "mixed-inbox")
+	if _, err := a.db.Exec("UPDATE messages SET is_read=1 WHERE id=?", mapped); err != nil {
+		t.Fatal(err)
+	}
+	for i, id := range []string{"archive-a", "archive-b", "archive-c"} {
+		insertBulkTestMessage(t, a, box.ID, inbox, id, 11+i, false, true)
+	}
+	// The first move simulates the user moving a second row and marking a third unread.
+	if _, err := a.db.Exec(`CREATE TRIGGER change_other AFTER UPDATE OF folder_id ON messages WHEN NEW.id='archive-a' BEGIN
+ UPDATE messages SET folder_id=(SELECT id FROM folders WHERE mailbox_id=OLD.mailbox_id AND name='Trash') WHERE id='archive-b';
+ UPDATE messages SET is_read=0,imap_modseq=imap_modseq+1 WHERE id='archive-c'; END`); err != nil {
+		t.Fatal(err)
+	}
+	var out struct{ Affected int }
+	if code := client.do("POST", "/api/me/cleanup", map[string]string{"mailboxId": box.ID, "target": "archive-read-inbox"}, &out); code != 200 || out.Affected != 1 {
+		t.Fatalf("status=%d archived=%d", code, out.Affected)
+	}
+	trash, err := a.ensureFolder(t.Context(), box.ID, "Trash")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for id, want := range map[string]string{"archive-a": archive, "archive-b": trash, "archive-c": inbox, mapped: inbox} {
+		if got := messageFolderID(t, a, id); got != want {
+			t.Errorf("message %s folder=%s want=%s", id, got, want)
+		}
+	}
+}
+
+func BenchmarkProfileCleanupTrash(b *testing.B) {
+	a, mb, trash := seedClearBatch(b, 100)
+	reads := countMailQueries(b, a)
+	if _, err := a.db.Exec("CREATE TEMP TABLE originals AS SELECT * FROM messages WHERE folder_id=?", trash.ID); err != nil {
+		b.Fatal(err)
+	}
+	var total int64
+	for b.Loop() {
+		reads.Store(0)
+		n, err := a.deleteMessagesInFolder(b.Context(), mb.ID, "Trash")
+		if err != nil || n != 100 {
+			b.Fatal(n, err)
+		}
+		b.StopTimer()
+		total += reads.Load()
+		if _, err := a.db.Exec("INSERT INTO messages SELECT * FROM originals"); err != nil {
+			b.Fatal(err)
+		}
+		b.StartTimer()
+	}
+	b.ReportMetric(float64(total)/float64(b.N), "queries/op")
+}
+
+func TestProfileCleanupBatches(t *testing.T) {
+	const n = clearFolderBatchSize + 2
+	a, mb, trash := seedClearBatch(t, n)
+	seq := func() int64 {
+		var v int64
+		if err := a.db.QueryRow("SELECT highest_modseq FROM folders WHERE id=?", trash.ID).Scan(&v); err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	before := seq()
+	reads := countMailQueries(t, a)
+	cleared, err := a.deleteMessagesInFolder(t.Context(), mb.ID, "Trash")
+	// Resolve folder, select versions, then UPDATE ... RETURNING once per batch.
+	if err != nil || cleared != n || reads.Load() != 4 {
+		t.Fatal(cleared, err, reads.Load())
+	}
+	if delta := seq() - before; delta != n {
+		t.Fatal(delta)
+	}
+}
+
+func TestProfileCleanupBatchFailure(t *testing.T) {
+	a, mb, trash := seedClearBatch(t, 4)
+	if _, err := a.db.Exec(`CREATE TRIGGER protect_one BEFORE DELETE ON messages WHEN OLD.id='bench-msg-2' BEGIN SELECT RAISE(ABORT,'blocked'); END`); err != nil {
+		t.Fatal(err)
+	}
+	cleared, err := a.deleteMessagesInFolder(t.Context(), mb.ID, "Trash")
+	if err != nil || cleared != 3 || messageFolderID(t, a, "bench-msg-2") != trash.ID {
+		t.Fatal(cleared, err)
+	}
+}

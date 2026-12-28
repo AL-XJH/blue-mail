@@ -121,6 +121,76 @@ func BenchmarkExternalIMAPFolderCounts(b *testing.B) {
 	}
 }
 
+func BenchmarkExternalIMAPFolderCountsWithHiddenMail(b *testing.B) {
+	a, account := seedExternalIMAPArchive(b)
+	ctx := b.Context()
+	for _, name := range []string{"Archive", "Hidden archive"} {
+		id, err := a.ensureFolder(ctx, account.MailboxID, name)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if err := a.saveExternalIMAPFolderState(ctx, account.ID, name, id, 7, 10000, queueTimestamp(a.now())); err != nil {
+			b.Fatal(err)
+		}
+		if name == "Hidden archive" {
+			if _, err := a.db.ExecContext(ctx, "UPDATE external_imap_messages SET remote_folder=? WHERE account_id=? AND uid>10", name, account.ID); err != nil {
+				b.Fatal(err)
+			}
+		}
+		if _, err := a.db.ExecContext(ctx, "UPDATE messages SET folder_id=? WHERE id IN (SELECT local_message_id FROM external_imap_messages WHERE account_id=? AND remote_folder=?)", id, account.ID, name); err != nil {
+			b.Fatal(err)
+		}
+	}
+	a.saveExternalIMAPFolderSnapshot(ctx, account.ID, []externalIMAPRemoteFolder{{Name: "Archive"}, {Name: "Hidden archive"}})
+	if err := a.replaceExternalIMAPHiddenFolders(ctx, account.ID, []string{"Hidden archive"}); err != nil {
+		b.Fatal(err)
+	}
+	if _, err := a.db.ExecContext(ctx, "ANALYZE"); err != nil {
+		b.Fatal(err)
+	}
+	calls := countDeliverySQL(b, a)
+	for _, tc := range []struct {
+		name, query string
+		want        [][2]int
+	}{
+		{"visible", "", [][2]int{{10, 6}}},
+		{"all", "?all=1", [][2]int{{10, 6}, {9990, 6660}}},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			req := externalFolderListRequest(account, tc.query)
+			calls.Store(0)
+			var rec *httptest.ResponseRecorder
+			for b.Loop() {
+				rec = httptest.NewRecorder()
+				a.handleExternalIMAPFolders(rec, req)
+				if rec.Code != http.StatusOK {
+					b.Fatalf("code=%d body=%s", rec.Code, rec.Body.String())
+				}
+			}
+			b.ReportMetric(float64(calls.Load())/float64(b.N), "sql/op")
+			var reply struct{ Items []ExternalIMAPFolder }
+			if err := json.Unmarshal(rec.Body.Bytes(), &reply); err != nil || len(reply.Items) != len(tc.want) {
+				b.Fatalf("folders=%v err=%v", reply.Items, err)
+			}
+			for i, item := range reply.Items {
+				if got := [2]int{item.TotalCount, item.UnreadCount}; got != tc.want[i] || item.Hidden != (i == 1) {
+					b.Fatalf("unexpected folder: %+v, want counts %v", item, tc.want[i])
+				}
+			}
+		})
+	}
+}
+
+func TestExternalIMAPMirrorFolderCountIndex(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	_, account := seedExternalIMAPUIDBatch(t, a, 2)
+	plan := adminDeliveryQueuePlan(t, a, externalIMAPMirrorFolderCountQuery(1), account.ID, account.MailboxID, "INBOX")
+	if !strings.Contains(plan, "SEARCH em USING") || !strings.Contains(plan, "(account_id=? AND remote_folder=?)") {
+		t.Fatalf("mirror count plan=%s", plan)
+	}
+}
+
 func TestExternalIMAPCountsOnlyVisibleViews(t *testing.T) {
 	a := newTestApp(t)
 	calls := countDeliverySQL(t, a)

@@ -230,3 +230,49 @@ func TestThreadReferencesIgnoreComments(t *testing.T) {
 		}
 	}
 }
+
+func TestThreadConflictingMessageIDsUseUnambiguousReferences(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	_, mb := defaultAdminUserAndMailbox(t, a)
+	inbox := reconcileTestFolder(t, a, mb.ID, "Inbox", "inbox")
+	add := func(header, thread string) {
+		t.Helper()
+		id := insertSearchProbeMessage(t, a, mb.ID, inbox, header, "parent copy", nil, nil)
+		if _, err := a.db.Exec("UPDATE messages SET thread_id=? WHERE id=?", thread, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	add("<root@example.test>", "known-root")
+	add("<parent@example.test>", "first-thread")
+	add("<PARENT@example.test>", "second-thread")
+	add("<parent@example.test>", "third-thread")
+	add("<copy@example.test>", "same-thread")
+	add("<COPY@example.test>", "same-thread")
+	for _, order := range []string{"OFF", "ON"} {
+		if _, err := a.db.Exec("PRAGMA reverse_unordered_selects=" + order); err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct{ parent, refs, want string }{
+			{"parent", "<root@example.test> <parent@example.test>", "known-root"},
+			{"parent", "<missing@example.test> <parent@example.test>", "missing@example.test"},
+			{"parent", "", "parent@example.test"},
+			{"copy", "<root@example.test> <copy@example.test>", "same-thread"},
+		} {
+			raw := "From: sender@example.test\r\nMessage-ID: <" + newID("reply") + "@example.test>\r\nIn-Reply-To: <" + tc.parent + "@example.test>\r\nReferences: " + tc.refs + "\r\n\r\nreply"
+			msg, _, err := a.parseMaildirMessage([]byte(raw), mb.Address)
+			if err != nil {
+				t.Fatal(err)
+			}
+			msg.MailboxID, msg.FolderID = mb.ID, inbox
+			id, err := a.insertMessage(t.Context(), msg, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var thread string
+			if err := a.db.QueryRow("SELECT thread_id FROM messages WHERE id=?", id).Scan(&thread); err != nil || thread != tc.want {
+				t.Errorf("reverse=%s parent=%s refs=%q got %q want %q err=%v", order, tc.parent, tc.refs, thread, tc.want, err)
+			}
+		}
+	}
+}

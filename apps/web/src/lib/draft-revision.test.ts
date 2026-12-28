@@ -438,3 +438,56 @@ test("a superseding send or continued typing keeps the editor open", async () =>
   )
   assert.equal(saves, 3)
 })
+
+test("copy receipts cannot rebind any previously detached draft even after retry", async () => {
+  const original = new DraftRevision(11)
+  original.markConflict()
+  const copy = original.forCopy(receipt.id)
+  await assert.rejects(copy.save(async () => receipt, payload, ""))
+  assert.ok(copy.unverified)
+  assert.ok(original.conflicted)
+  const retry = copy.forCopy("")
+  await retry.save(async () => ({ ...receipt, id: "copy" }), payload, "")
+  assert.equal(retry.confirmedVersion, receipt.imapModseq)
+  for (const id of [receipt.id, "copy"]) {
+    const next = retry.forCopy("copy")
+    await assert.rejects(next.save(async () => ({ ...receipt, id }), payload, ""))
+    assert.ok(next.requiresCopy)
+  }
+})
+
+test("a replacement receipt cannot reuse even one of the prior attachment IDs", async () => {
+  const upload = { filename: "a.txt", contentType: "text/plain", contentBase64: "Yg==" }
+  const input = { ...payload, attachments: [upload, upload] }
+  const saved = {
+    ...receipt,
+    attachments: [{ ...originalFile, id: "new" }, originalFile],
+  }
+  for (const overwrite of [true, false]) {
+    const revision = new DraftRevision(10, ["a", "b"])
+    if (overwrite) revision.markConflict()
+    await assert.rejects(
+      revision.save(async () => saved, { ...input, baseModseq: 11 }, "d"),
+      /附件/
+    )
+    assert.equal(revision.confirmedVersion, undefined)
+    assert.equal(revision.planSave(12), null)
+    assert.ok(revision.requiresCopy)
+  }
+})
+
+test("body-only writes preserve IDs but every subsequent replacement needs fresh ones", async () => {
+  const revision = new DraftRevision(10, ["a"])
+  const upload = { filename: "a.txt", contentType: "text/plain", contentBase64: "Yg==" }
+  const replacement = { ...payload, attachments: [upload] }
+  const saved = { ...receipt, attachments: [{ ...originalFile, id: "b" }] }
+  await revision.save(async () => saved, replacement, "d")
+  await revision.save(async () => ({ ...saved, imapModseq: 13 }), payload, "d")
+  assert.equal(revision.confirmedVersion, 13)
+  await assert.rejects(
+    revision.save(async () => ({ ...saved, imapModseq: 14 }), replacement, "d"),
+    /附件/
+  )
+  assert.equal(revision.confirmedVersion, undefined)
+  assert.ok(revision.requiresCopy)
+})

@@ -28,8 +28,13 @@ func (c multipartS3HTTPClient) Do(req *http.Request) (*http.Response, error) {
 	if err != nil {
 		return nil, err
 	}
-	allowed := r.StatusCode == http.StatusOK || req.Method == http.MethodDelete && r.StatusCode == http.StatusNoContent
-	if r.StatusCode >= 200 && r.StatusCode < 300 && !allowed {
+	// AbortMultipartUpload requires a 204 confirmation. Accepting a generic
+	// 200 would discard the upload ID even if the parts still exist.
+	expected := http.StatusOK
+	if req.Method == http.MethodDelete {
+		expected = http.StatusNoContent
+	}
+	if r.StatusCode >= 200 && r.StatusCode < 300 && r.StatusCode != expected {
 		r.Body.Close()
 		return nil, &uploadError{code: "unexpected_success_status"}
 	}

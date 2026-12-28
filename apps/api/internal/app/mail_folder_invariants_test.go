@@ -241,7 +241,11 @@ func TestTrashDeleteFailurePreservesFilesAndMapping(t *testing.T) {
 	if _, err := a.db.Exec(`CREATE TRIGGER block_trash_delete BEFORE DELETE ON messages BEGIN SELECT RAISE(ABORT,'delete failed'); END`); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.finishBulkDelete(ctx, msg, "trash_account", "", nil); err == nil {
+	selected, err := a.externalIMAPMappingsForMessage(ctx, msg.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.finishBulkDelete(ctx, msg, selected, "", nil); err == nil {
 		t.Fatal("expected delete failure")
 	}
 	for _, file := range []string{raw, path} {

@@ -27,6 +27,29 @@ const (
 const messageFTSTableColumns = "subject, from_addr, from_name, to_addrs, cc_addrs, bcc_addrs, recipient_addr, snippet, body_text"
 
 func (a *App) ensureMessageSearchFTS(ctx context.Context) error {
+	if _, err := a.db.ExecContext(ctx, mailboxUsageIndex); err != nil {
+		return fmt.Errorf("create mailbox usage index: %w", err)
+	}
+	// Only index recognized calendar, contact and forwarded-message parts.
+	if _, err := a.db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_attachments_special_kind
+ ON attachments((`+specialAttachmentKindSQL+`),message_id) WHERE (`+specialAttachmentKindSQL+`) IS NOT NULL`); err != nil {
+		return fmt.Errorf("create special attachment index: %w", err)
+	}
+	// 退信、回执和附带邮件通常只占很小一部分。只索引 message/*，普通附件不占索引空间。
+	if _, err := a.db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_attachments_message_mime
+ ON attachments(lower(content_type),message_id) WHERE lower(content_type) GLOB 'message/*'`); err != nil {
+		return fmt.Errorf("create message MIME filter index: %w", err)
+	}
+	if _, err := a.db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_attachments_inline_image
+ ON attachments(message_id) WHERE `+sqliteInlineImageSQL); err != nil {
+		return fmt.Errorf("create inline image filter index: %w", err)
+	}
+	// 全邮箱星标索引按时间混排所有文件夹。文件夹内的星标筛选和总数
+	// 只需读取该文件夹的星标，保留原索引供跨文件夹的星标视图使用。
+	if _, err := a.db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_messages_starred_folder_received_id
+ ON messages(mailbox_id,folder_id,received_at DESC,id DESC) WHERE is_starred=1`); err != nil {
+		return fmt.Errorf("create starred folder filter index: %w", err)
+	}
 	// 未读视图也要按时间和 ID 稳定翻页。只保留未读行，避免从最近的已读邮件逐封回表。
 	if _, err := a.db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_messages_unread_folder_received_id
  ON messages(mailbox_id,folder_id,received_at DESC,id DESC) WHERE is_read=0`); err != nil {
@@ -235,9 +258,22 @@ func recipientJSONMayMatch(term string) bool {
 }
 
 // 只接受实际地址的子串。旧库中损坏的地址列按空列表处理。
-func decodedRecipientLike(column string) string {
+func decodedRecipientExists(column, condition string) string {
 	return `EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(` + column + `) THEN ` + column + ` ELSE '[]' END) addr
- WHERE addr.type='text' AND LOWER(addr.value) LIKE LOWER(?) ESCAPE '\')`
+ WHERE typeof(addr.key)='integer' AND addr.type='text' AND ` + condition + `)`
+}
+
+func decodedRecipientLike(column string) string {
+	return decodedRecipientExists(column, `LOWER(addr.value) LIKE LOWER(?) ESCAPE '\'`)
+}
+
+// 与 cc:/bcc: 使用相同的非空条件，让 SQLite 可复用部分索引。
+func (a *App) hasRecipient(column string) string {
+	present := column + " NOT IN ('[]','null') AND "
+	if a.config().DBDriver == databaseDriverSQLite {
+		return present + decodedRecipientExists(column, "TRIM(addr.value)<>''")
+	}
+	return present + column + " LIKE '%@%'"
 }
 
 func (a *App) recipientLikePattern(term string) (string, bool, error) {
@@ -328,9 +364,9 @@ func messageLabelSearchFilter(access *mailboxReadAccess, name string, unlabeled 
 		filter += " AND LOWER(l.name)=LOWER(?)"
 		args = append(args, strings.Join(strings.Fields(name), " "))
 	}
-	// 单邮箱指定标签时从 (label_id,message_id) 索引取候选集合，避免逐封查标签。
+	// 单邮箱的 label: 和 has:label 从 (label_id,message_id) 索引取候选集合，避免逐封查标签。
 	// 跨邮箱聚合仍需按邮件所在邮箱匹配；无标签过滤也保留逐行短路。
-	if name != "" && access != nil && access.Mailbox != nil && access.Mailbox.ID != "" {
+	if !unlabeled && access != nil && access.Mailbox != nil && access.Mailbox.ID != "" {
 		return `m.id IN (SELECT ml.message_id FROM mail_labels l JOIN message_labels ml ON ml.label_id=l.id
   WHERE l.mailbox_id=?` + filter + ")", append([]any{access.Mailbox.ID}, args...), nil
 	}
@@ -346,6 +382,9 @@ func canSearchAttachmentMetadata(access *mailboxReadAccess) bool {
 	return access == nil || access.Owner || access.AllowAttachments
 }
 
+// 使用 GLOB 保持 SQLite 部分索引与查询条件一致，不依赖连接的 LIKE 设置。
+const sqliteInlineImageSQL = `lower(content_type) GLOB 'image/*' AND trim(coalesce(content_id,''))<>''`
+
 // 只排除带 Content-ID 的图片。普通照片和带 Content-ID 的文档仍是文件，
 // 混合邮件可同时命中两种条件，原 has:attachment 仍覆盖所有附件。
 func attachmentPartFilter(value string) string {
@@ -359,18 +398,63 @@ func attachmentPartFilter(value string) string {
 	return ""
 }
 
+// 附件只提供候选 ID。邮件可见性仍由外层查询决定，IN 也会合并同一封邮件的多个部件。
+func (a *App) messageMIMEFilter(predicate string) string {
+	if a.config().DBDriver == databaseDriverSQLite {
+		return `m.rowid IN (SELECT am.rowid FROM attachments sa CROSS JOIN messages am ON am.id=sa.message_id
+ WHERE lower(sa.content_type) GLOB 'message/*' AND ` + predicate + ")"
+	}
+	return "EXISTS (SELECT 1 FROM attachments sa WHERE sa.message_id=m.id AND " + predicate + ")"
+}
+
+func reportPartFilter(value string) string {
+	// 报告按机器可读部件的 MIME 类型识别。没有可靠的扩展名，
+	// 不能把同名的普通文本文件误判为回执或退信。
+	const delivery = "LOWER(sa.content_type) IN ('message/delivery-status','message/global-delivery-status')"
+	const disposition = "LOWER(sa.content_type) IN ('message/disposition-notification','message/global-disposition-notification')"
+	const feedback = "LOWER(sa.content_type)='message/feedback-report'"
+	switch strings.ToLower(value) {
+	case "report":
+		return "(" + delivery + " OR " + disposition + " OR " + feedback + ")"
+	case "delivery-report":
+		return delivery
+	case "disposition-notification":
+		return disposition
+	case "feedback-report":
+		return feedback
+	}
+	return ""
+}
+
 // 与 Maildir 解析器保留的日历、联系人和邮件部件对应。仅在类型缺失或
 // 为通用二进制时回退到文件扩展名，避免将改名的 PDF 等误报为日历。
-func specialAttachmentKind(value string) (mimeTypes []any, suffix string) {
+const specialAttachmentKindSQL = `CASE
+ WHEN lower(content_type) IN ('text/calendar','application/ics','application/icalendar') THEN 'calendar'
+ WHEN lower(content_type) IN ('text/vcard','text/x-vcard') THEN 'contact'
+ WHEN lower(content_type) IN ('message/rfc822','message/global') THEN 'eml'
+ WHEN lower(content_type) IN ('','application/octet-stream') THEN CASE
+  WHEN lower(filename) LIKE '%.ics' THEN 'calendar'
+  WHEN lower(filename) LIKE '%.vcf' THEN 'contact'
+  WHEN lower(filename) LIKE '%.eml' THEN 'eml'
+ END END`
+
+func isSpecialAttachmentKind(value string) bool {
 	switch strings.ToLower(value) {
-	case "calendar":
-		return []any{"text/calendar", "application/ics", "application/icalendar"}, "%.ics"
-	case "contact":
-		return []any{"text/vcard", "text/x-vcard"}, "%.vcf"
-	case "eml":
-		return []any{"message/rfc822", "message/global"}, "%.eml"
+	case "calendar", "contact", "eml":
+		return true
 	}
-	return nil, ""
+	return false
+}
+
+func (a *App) specialAttachmentFilter() string {
+	// Use the same expression as the partial index. The outer message query
+	// retains mailbox and share checks, and IN collapses duplicate parts.
+	if a.config().DBDriver == databaseDriverSQLite {
+		return `m.rowid IN (SELECT am.rowid FROM
+ (SELECT message_id FROM attachments WHERE (` + specialAttachmentKindSQL + `)=?) sa
+ CROSS JOIN messages am ON am.id=sa.message_id)`
+	}
+	return `EXISTS (SELECT 1 FROM attachments sa WHERE sa.message_id=m.id AND (` + specialAttachmentKindSQL + `)=?)`
 }
 
 // Relative searches share a UTC reference instant across the search box and
@@ -414,6 +498,46 @@ func messageAgeCutoff(now time.Time, value string) (time.Time, error) {
 	return cutoff, nil
 }
 
+// 保存的搜索每次执行时重新定位整个自然周期。与 on:today 一致按 UTC
+// 日历计算，周一为一周的起点。先回到月初，避免 31 日减一个月时跨回当月。
+func messageCalendarPeriod(now time.Time, value string) (time.Time, time.Time, error) {
+	today := now.UTC().Truncate(24 * time.Hour)
+	start := today
+	years, months, days := 0, 0, 1
+	period := strings.ToLower(value)
+	switch period {
+	case "today":
+	case "yesterday":
+		start = today.AddDate(0, 0, -1)
+	case "this-week", "last-week":
+		start = today.AddDate(0, 0, -(int(today.Weekday())+6)%7)
+		days = 7
+	case "this-month", "last-month":
+		start = today.AddDate(0, 0, 1-today.Day())
+		months, days = 1, 0
+	case "this-year", "last-year":
+		start = time.Date(today.Year(), time.January, 1, 0, 0, 0, 0, time.UTC)
+		years, days = 1, 0
+	default:
+		layout := time.DateOnly
+		switch len(value) {
+		case len("2006"):
+			layout, years, days = "2006", 1, 0
+		case len("2006-01"):
+			layout, months, days = "2006-01", 1, 0
+		}
+		var err error
+		start, err = time.Parse(layout, value)
+		if err != nil || start.Year() < 1 {
+			return time.Time{}, time.Time{}, errors.New("invalid on date (use YYYY, YYYY-MM, YYYY-MM-DD, today, yesterday, this-week, last-week, this-month, last-month, this-year or last-year)")
+		}
+	}
+	if strings.HasPrefix(period, "last-") {
+		start = start.AddDate(-years, -months, -days)
+	}
+	return start, start.AddDate(years, months, days).Add(-time.Nanosecond), nil
+}
+
 // 结构化参数与搜索框共用字段匹配规则。未知字段返回空条件，留给普通全文搜索。
 func (a *App) replyToSearchPredicate(predicate string) string {
 	if a.config().DBDriver == databaseDriverSQLite {
@@ -423,9 +547,69 @@ func (a *App) replyToSearchPredicate(predicate string) string {
 	return predicate
 }
 
+// URL parameters and q operators share the same predicate and query plan.
+func canonicalMessageSearchField(field string) string {
+	field = strings.ToLower(field)
+	switch field {
+	case "infolder":
+		return "in"
+	case "attachmentlarger":
+		return "attachment-larger"
+	case "attachmentsmaller":
+		return "attachment-smaller"
+	case "newerthan":
+		return "newer_than"
+	case "olderthan":
+		return "older_than"
+	case "replyto":
+		return "reply-to"
+	case "fromdomain":
+		return "from-domain"
+	case "todomain":
+		return "to-domain"
+	case "participantdomain":
+		return "participant-domain"
+	case "headermessageid":
+		return "message-id"
+	default:
+		return field
+	}
+}
+
+// 仅匹配地址末尾的完整域名，不查显示名。*.example.test 只匹配其子域。
+// validDomainName 排除用户提供的 LIKE 通配符，所有值仍作为参数绑定。
+func (a *App) addressDomainPredicate(field, value string) (string, []any, error) {
+	domain, subdomains := strings.CutPrefix(normalizeDomain(value), "*.")
+	if !validDomainName(domain) {
+		return "", nil, errors.New("invalid address domain")
+	}
+	pattern := "%_@" + domain
+	if subdomains {
+		pattern = "%_@_%." + domain
+	}
+	var clauses []string
+	var args []any
+	if field != "to-domain" {
+		clauses = append(clauses, "LOWER(m.from_addr) LIKE ?")
+		args = append(args, pattern)
+	}
+	if field != "from-domain" {
+		decode := a.config().DBDriver == databaseDriverSQLite
+		if !decode {
+			// 地址以 JSON 字符串入库，匹配到右引号才是地址结尾。
+			pattern += "\"%"
+		}
+		for _, column := range []string{"m.to_addrs", "m.cc_addrs", "m.bcc_addrs"} {
+			clauses = append(clauses, recipientLike(column, decode))
+			args = append(args, pattern)
+		}
+	}
+	return "(" + strings.Join(clauses, " OR ") + ")", args, nil
+}
+
 func (a *App) messageFieldPredicate(field, value string, access *mailboxReadAccess, now time.Time) (string, []any, error) {
 	switch field {
-	case "in", "inFolder":
+	case "in":
 		// 在已有的可见范围内按目录名精确匹配。单邮箱可一次查出目录 ID，
 		// 聚合视图和批量已读则按邮件所属邮箱核对，不创建目录。
 		name := strings.Join(strings.Fields(value), " ")
@@ -435,7 +619,7 @@ func (a *App) messageFieldPredicate(field, value string, access *mailboxReadAcce
 		return "EXISTS (SELECT 1 FROM folders sf WHERE sf.id=m.folder_id AND sf.mailbox_id=m.mailbox_id AND lower(sf.name)=lower(?))", []any{name}, nil
 	case "label":
 		return messageLabelSearchFilter(access, value, false)
-	case "attachment-larger", "attachment-smaller", "attachmentLarger", "attachmentSmaller":
+	case "attachment-larger", "attachment-smaller":
 		// 每个条件匹配至少一个附件，按解码后的原始字节比较，不累计正文或其他附件。
 		size, ok := parseRuleSizeValue(value)
 		if !ok {
@@ -445,7 +629,7 @@ func (a *App) messageFieldPredicate(field, value string, access *mailboxReadAcce
 			return "0", nil, nil
 		}
 		op := "<"
-		if field == "attachment-larger" || field == "attachmentLarger" {
+		if field == "attachment-larger" {
 			op = ">"
 		}
 		return "EXISTS (SELECT 1 FROM attachments sa WHERE sa.message_id=m.id AND sa.size_bytes" + op + "?)", []any{size}, nil
@@ -460,36 +644,22 @@ func (a *App) messageFieldPredicate(field, value string, access *mailboxReadAcce
 			return "m.size_bytes>?", []any{size}, nil
 		}
 		return "m.size_bytes<?", []any{size}, nil
-	case "newer_than", "older_than", "newerThan", "olderThan":
+	case "newer_than", "older_than":
 		cutoff, err := messageAgeCutoff(now, value)
 		if err != nil {
 			return "", nil, err
 		}
-		if field == "newer_than" || field == "newerThan" {
+		if field == "newer_than" {
 			return "m.received_at>=?", []any{messageTimestamp(cutoff)}, nil
 		}
 		return "m.received_at<?", []any{messageTimestamp(cutoff)}, nil
 	case "on":
 		// 与 after/before 共用 UTC 日历。只在 Go 中计算边界，保留 received_at
 		// 上的索引范围查询。闭区间也能表示 9999 年最后一纳秒。
-		switch strings.ToLower(value) {
-		case "today":
-			value = now.UTC().Format(time.DateOnly)
-		case "yesterday":
-			value = now.UTC().AddDate(0, 0, -1).Format(time.DateOnly)
+		start, end, err := messageCalendarPeriod(now, value)
+		if err != nil {
+			return "", nil, err
 		}
-		layout, years, months, days := time.DateOnly, 0, 0, 1
-		switch len(value) {
-		case len("2006"):
-			layout, years, days = "2006", 1, 0
-		case len("2006-01"):
-			layout, months, days = "2006-01", 1, 0
-		}
-		start, err := time.Parse(layout, value)
-		if err != nil || start.Year() < 1 {
-			return "", nil, errors.New("invalid on date (use YYYY, YYYY-MM, YYYY-MM-DD, today or yesterday)")
-		}
-		end := start.AddDate(years, months, days).Add(-time.Nanosecond)
 		return "m.received_at BETWEEN ? AND ?", []any{start.Format(messageTimestampLayout), end.Format(messageTimestampLayout)}, nil
 	case "after", "before":
 		if _, err := time.Parse("2006-01-02", value); err != nil {
@@ -515,6 +685,14 @@ func (a *App) messageFieldPredicate(field, value string, access *mailboxReadAcce
 			return messageLabelSearchFilter(access, "", true)
 		}
 	case "has":
+		switch strings.ToLower(value) {
+		case "to":
+			return a.hasRecipient("m.to_addrs"), nil, nil
+		case "cc":
+			return a.hasRecipient("m.cc_addrs"), nil, nil
+		case "bcc":
+			return a.hasRecipient("m.bcc_addrs"), nil, nil
+		}
 		if strings.EqualFold(value, "reply-to") {
 			return a.replyToSearchPredicate("TRIM(COALESCE(m.reply_to,''))<>''"), nil, nil
 		}
@@ -524,24 +702,42 @@ func (a *App) messageFieldPredicate(field, value string, access *mailboxReadAcce
 		if strings.EqualFold(value, "attachment") {
 			return "m.has_attachments=1", nil, nil
 		}
+		if part := reportPartFilter(value); part != "" {
+			if !canSearchAttachmentMetadata(access) {
+				return "0", nil, nil
+			}
+			return a.messageMIMEFilter(part), nil, nil
+		}
 		if part := attachmentPartFilter(value); part != "" {
 			if !canSearchAttachmentMetadata(access) {
 				return "0", nil, nil
 			}
+			if strings.EqualFold(value, "inline-image") && a.config().DBDriver == databaseDriverSQLite {
+				return `m.rowid IN (SELECT am.rowid FROM
+ (SELECT message_id FROM attachments WHERE ` + sqliteInlineImageSQL + `) sa
+ CROSS JOIN messages am ON am.id=sa.message_id)`, nil, nil
+			}
 			return "EXISTS (SELECT 1 FROM attachments sa WHERE sa.message_id=m.id AND " + part + ")", nil, nil
 		}
-		if types, suffix := specialAttachmentKind(value); len(types) > 0 {
+		if isSpecialAttachmentKind(value) {
 			if !canSearchAttachmentMetadata(access) {
 				return "0", nil, nil
 			}
-			placeholders := "?" + strings.Repeat(",?", len(types)-1)
-			return "EXISTS (SELECT 1 FROM attachments sa WHERE sa.message_id=m.id AND (LOWER(sa.content_type) IN (" + placeholders + ")" +
-				" OR (LOWER(sa.content_type) IN ('','application/octet-stream') AND LOWER(sa.filename) LIKE ?)))", append(types, suffix), nil
+			return a.specialAttachmentFilter(), []any{strings.ToLower(value)}, nil
 		}
-	case "reply-to", "replyTo":
+	case "spf", "dkim", "dmarc":
+		// 仅筛选入库时记录的认证结果。正文和原始头中的文字不参与匹配。
+		status := normalizeAuthStatus(value)
+		if status == "unknown" && !strings.EqualFold(value, "unknown") {
+			return "", nil, fmt.Errorf("invalid %s result", field)
+		}
+		return "COALESCE(NULLIF(LOWER(m.auth_" + field + "),''),'unknown')=?", []any{status}, nil
+	case "reply-to":
 		// Reply-To 是独立保存的原始头，可包含多个地址。不要回退到 From 或正文。
 		return a.replyToSearchPredicate(`LOWER(COALESCE(m.reply_to,'')) LIKE LOWER(?) ESCAPE '\'`), []any{"%" + escapeLike(value) + "%"}, nil
-	case "from", "to", "cc", "bcc", "participant":
+	case "from-domain", "to-domain", "participant-domain":
+		return a.addressDomainPredicate(field, value)
+	case "from", "to", "header-to", "cc", "bcc", "participant":
 		// participant 合并两个方向。发件人是普通文本，收件人列要另做 JSON 转义。
 		var clauses []string
 		var args []any
@@ -556,7 +752,10 @@ func (a *App) messageFieldPredicate(field, value string, access *mailboxReadAcce
 		}
 		// 三列都是 JSON 地址列表。按入库时的转义匹配 a&b 等地址，排除空列表和 nil 切片。
 		columns := []string{"m.to_addrs", "m.cc_addrs", "m.bcc_addrs"}
-		if field == "cc" {
+		// to: 保留任一收件人的语义。header-to: 只查 To 头。
+		if field == "header-to" {
+			columns = columns[:1]
+		} else if field == "cc" {
 			columns = columns[1:2]
 		} else if field == "bcc" {
 			columns = columns[2:]
@@ -577,7 +776,7 @@ func (a *App) messageFieldPredicate(field, value string, access *mailboxReadAcce
 			return `m.rowid IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?)`, []any{messageFTSPhrase(value, "body_text")}, nil
 		}
 		return `LOWER(m.body_text) LIKE LOWER(?) ESCAPE '\'`, []any{"%" + escapeLike(value) + "%"}, nil
-	case "message-id", "headerMessageId":
+	case "message-id":
 		// Match an original Message-ID header, using the same expression as
 		// the existing thread reference index. The caller still scopes visibility.
 		id := normalizeMessageID(value)
@@ -598,6 +797,12 @@ func (a *App) messageFieldPredicate(field, value string, access *mailboxReadAcce
 		}
 		if !canSearchAttachmentMetadata(access) {
 			return "0", nil, nil
+		}
+		if major == "message" {
+			if subtype == "*" {
+				return a.messageMIMEFilter("LOWER(sa.content_type) LIKE 'message/%'"), nil, nil
+			}
+			return a.messageMIMEFilter("LOWER(sa.content_type)=?"), []any{mediaType}, nil
 		}
 		if subtype == "*" {
 			return `EXISTS (SELECT 1 FROM attachments sa WHERE sa.message_id=m.id AND LOWER(sa.content_type) LIKE ? ESCAPE '\')`, []any{escapeLike(major) + "/%"}, nil
@@ -661,12 +866,11 @@ func (a *App) messageSearchLike(term string, searchAttachments bool) (string, []
 // instead let each query choose its own index and let the page stop at LIMIT.
 func shouldReuseSearchMatches(field, value string, access *mailboxReadAccess) bool {
 	switch field {
-	case "body":
+	case "body", "to-domain", "participant-domain":
 		return true
 	case "has":
-		types, _ := specialAttachmentKind(value)
-		return (len(types) > 0 || attachmentPartFilter(value) != "") && canSearchAttachmentMetadata(access)
-	case "attachment", "filename", "filetype", "mime", "attachment-larger", "attachment-smaller", "attachmentLarger", "attachmentSmaller":
+		return (isSpecialAttachmentKind(value) || reportPartFilter(value) != "" || attachmentPartFilter(value) != "") && canSearchAttachmentMetadata(access)
+	case "attachment", "filename", "filetype", "mime", "attachment-larger", "attachment-smaller":
 		return canSearchAttachmentMetadata(access)
 	default:
 		return false
@@ -697,7 +901,7 @@ func (a *App) webmailSearchFilter(q string, access *mailboxReadAccess, now time.
 		if field, raw, ok := strings.Cut(fieldToken, ":"); ok {
 			if value := strings.TrimSpace(strings.ReplaceAll(raw, "\"", "")); value != "" {
 				// 只对有效字段应用排除。-42、-unknown:x 和整段带引号的词仍按原文检索。
-				field = strings.ToLower(field)
+				field = canonicalMessageSearchField(field)
 				clause, params, err := a.messageFieldPredicate(field, value, access, now)
 				if errors.Is(err, errSearchPatternTooLong) {
 					return "", nil, false, err

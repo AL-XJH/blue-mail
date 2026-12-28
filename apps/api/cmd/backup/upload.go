@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"flag"
 	"io"
@@ -81,7 +80,7 @@ func runUpload(ctx context.Context, args []string, stdout, stderr io.Writer) err
 	}
 	report, uploadErr := storage.Upload(ctx, *input, *receipt, cfg, opts)
 	if len(report.Destinations) > 0 {
-		if err := json.NewEncoder(stdout).Encode(report); err != nil {
+		if err := writeReportJSON(stdout, report); err != nil {
 			return errors.New("cannot write upload report; remote uploads may have succeeded")
 		}
 	}

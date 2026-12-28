@@ -488,3 +488,95 @@ func TestSendQueueDueUnknownOutcomeCannotBeReplayed(t *testing.T) {
 		t.Fatalf("ordinary retry accepted=%d", accepted)
 	}
 }
+
+func TestSendQueueRecoveryRequiresConsistentRecipientResults(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	const rcpt = "person@example.com"
+	for name, marker := range map[string]sendQueueMarkerPayload{
+		"wrong-recipient":      {Deferred: map[string]string{"other@example.test": "451 temporary"}},
+		"partial-match":        {Deferred: map[string]string{rcpt: "451 temporary", "other@example.test": "451 temporary"}},
+		"wrong-rejection":      {Rejected: map[string]string{"other@example.test": "550 rejected"}},
+		"overlap":              {Rejected: map[string]string{rcpt: "550 rejected"}, Deferred: map[string]string{rcpt: "451 temporary"}},
+		"conflicting-outcomes": {Unknown: true, Failure: &sendQueueFailure{Reason: "451 temporary"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			insertStuckSendQueueRow(t, a, name, 1, 5, "YWJj")
+			marker.LeaseToken = "lease-" + name
+			if err := a.writeSendQueueMarker(name, marker); err != nil {
+				t.Fatal(err)
+			}
+			if err := a.recoverStaleSendQueueItems(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			var status, envelope, payload string
+			var receipts int
+			if err := a.db.QueryRow("SELECT status,recipients_json,mime_base64,(SELECT COUNT(*) FROM delivery_events WHERE queue_id=?) FROM send_queue WHERE id=?", name, name).Scan(&status, &envelope, &payload, &receipts); err != nil {
+				t.Fatal(err)
+			}
+			if status != "sending" || envelope != jsonEncode([]string{rcpt}) || payload != "YWJj" || receipts != 0 {
+				t.Errorf("status=%s recipients=%s payload bytes=%d receipts=%d", status, envelope, len(payload), receipts)
+			}
+			if _, err := os.Stat(a.sendQueueAttemptMarkerPath(name, marker.LeaseToken)); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestSendQueueRelayDisabledAtHandoff(t *testing.T) {
+	for _, source := range []string{sendSourceWebmail, sendSourceOpenAPI} {
+		t.Run(source, func(t *testing.T) {
+			a := newTestApp(t)
+			stopTestWorkers(a)
+			user, mb := defaultAdminUserAndMailbox(t, a)
+			user.Role = "user"
+			user.Limits.SMTPDailyLimit = 1
+			// 在 Sent 已提交、即将扣额度时停用中继。独立连接只观察已提交的副本。
+			observer := sql.OpenDB(&deliverySQLCounter{driver: a.db.Driver(), dsn: sqliteDSN(a.config().DBPath)})
+			defer observer.Close()
+			now := a.now()
+			disabled := false
+			a.setNow(func() time.Time {
+				if !disabled {
+					var stored bool
+					if err := observer.QueryRow("SELECT EXISTS(SELECT 1 FROM messages WHERE mailbox_id=? AND subject='relay handoff')", mb.ID).Scan(&stored); err != nil {
+						t.Fatal(err)
+					}
+					if stored {
+						disabled = true
+						a.updateConfig(func(c *Config) { c.SMTPHost = " " })
+					}
+				}
+				return now
+			})
+			send := func() (*MailMessage, error) {
+				return a.sendMailWithSource(t.Context(), user, mb, mailComposeInput{To: []string{"recipient@example.test"}, Subject: "relay handoff", Text: "test"}, source)
+			}
+			msg, err := send()
+			var copies, charges, queued, accepted int
+			check := func(want int) {
+				t.Helper()
+				if err := a.db.QueryRow(`SELECT
+ (SELECT count(*) FROM messages WHERE mailbox_id=? AND subject='relay handoff'),
+ (SELECT count(*) FROM smtp_send_events WHERE mailbox_id=?),
+ (SELECT count(*) FROM send_queue WHERE mailbox_id=?),
+ (SELECT count(*) FROM send_audit_events WHERE mailbox_id=? AND event='accepted')`, mb.ID, mb.ID, mb.ID, mb.ID).Scan(&copies, &charges, &queued, &accepted); err != nil {
+					t.Fatal(err)
+				}
+				if copies != want || charges != want || queued != want || accepted != want {
+					t.Errorf("copies=%d charges=%d queued=%d accepted=%d want=%d", copies, charges, queued, accepted, want)
+				}
+			}
+			check(0)
+			if !disabled || msg != nil || !errors.Is(err, errSendRelayUnavailable) {
+				t.Fatalf("disabled=%t accepted=%t err=%v", disabled, msg != nil, err)
+			}
+			a.updateConfig(func(c *Config) { c.SMTPHost = "relay.example.test" })
+			if msg, err := send(); err != nil || msg == nil {
+				t.Fatalf("retry err=%v", err)
+			}
+			check(1)
+		})
+	}
+}

@@ -132,12 +132,12 @@ export function TurnstileBox({
     <div className="w-full space-y-2">
       <div ref={ref} className="w-full" />
       {!siteKey ? (
-        <p role="alert" className="text-sm text-destructive">
+        <p role="alert" className="text-sm leading-relaxed text-destructive dark:text-rose-300">
           {uiText("人机验证尚未配置，请联系管理员")}
         </p>
       ) : failed ? (
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <p role="alert" className="text-sm text-destructive">
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-destructive/25 bg-destructive/5 p-3">
+          <p role="alert" className="text-sm leading-relaxed text-destructive dark:text-rose-300">
             {uiText("人机验证加载失败，请检查网络后重试")}
           </p>
           <Button

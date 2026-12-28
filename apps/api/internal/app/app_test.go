@@ -36,6 +36,7 @@ import (
 	"github.com/emersion/go-sasl"
 	smtpclient "github.com/emersion/go-smtp"
 	"golang.org/x/crypto/bcrypt"
+	"golang.org/x/net/html"
 	"golang.org/x/oauth2"
 )
 
@@ -1252,6 +1253,131 @@ func TestParseMailAuthenticationResults(t *testing.T) {
 	}
 }
 
+func TestSeedWelcomeMessageLayout(t *testing.T) {
+	a := newTestApp(t)
+	ctx := t.Context()
+	_, mb := defaultAdminUserAndMailbox(t, a)
+	read := func(t *testing.T) (subject, plain, body, snippet string) {
+		t.Helper()
+		err := a.db.QueryRowContext(ctx, `SELECT subject,body_text,body_html,snippet FROM messages
+			WHERE mailbox_id=? AND from_addr='system@blue-mail.local'`, mb.ID).Scan(&subject, &plain, &body, &snippet)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	tpl, err := a.mailTemplate(ctx, "welcome")
+	if err != nil {
+		t.Fatal(err)
+	}
+	subject, plain, body, snippet := read(t)
+	if subject != tpl.Subject || plain != tpl.BodyText || snippet != snippetFrom(plain, "") {
+		t.Fatal("welcome layout changed the subject, plain text or preview")
+	}
+	clean := a.policy.Sanitize(body)
+	doc, err := html.Parse(strings.NewReader(clean))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var heading, brand, card, icon, checklist, stylesheet *html.Node
+	definitions := map[string]string{
+		"MX":    "Mail Exchange",
+		"SPF":   "Sender Policy Framework",
+		"DKIM":  "DomainKeys Identified Mail",
+		"DMARC": "Domain-based Message Authentication, Reporting, and Conformance",
+	}
+	for node := range doc.Descendants() {
+		switch node.Data {
+		case "h1":
+			heading = node
+		case "abbr":
+			if node.FirstChild == nil || node.FirstChild.Type != html.TextNode || welcomeNodeAttr(node, "lang") != "en" {
+				t.Fatal("welcome DNS label lost its text or language")
+			}
+			label := node.FirstChild.Data
+			if title, ok := definitions[label]; !ok || welcomeNodeAttr(node, "title") != title {
+				t.Fatalf("missing or incorrect welcome DNS definition for %q", label)
+			}
+			delete(definitions, label)
+		case "ol":
+			checklist = node
+		case "style":
+			stylesheet = node
+		}
+		switch welcomeNodeAttr(node, "class") {
+		case "bm-welcome":
+			card = node
+		case "bm-welcome-brand":
+			brand = node
+		case "bm-welcome-icon":
+			icon = node
+		}
+	}
+	if stylesheet == nil || stylesheet.FirstChild == nil || !strings.Contains(stylesheet.FirstChild.Data, "light-dark(") {
+		t.Fatal("welcome theme lost after sanitization")
+	}
+	if heading == nil || welcomeNodeAttr(heading.FirstChild, "lang") != "en" || welcomeNodeAttr(card, "lang") != "zh-CN" || welcomeNodeAttr(brand, "lang") != "en" {
+		t.Fatal("welcome heading or language hints lost after sanitization")
+	}
+	if icon == nil || icon.Parent != brand || icon.FirstChild != nil {
+		t.Fatal("welcome icon should be decorative")
+	}
+	if len(definitions) > 0 {
+		t.Fatalf("missing welcome DNS labels after sanitization: %v", definitions)
+	}
+	if checklist == nil {
+		t.Fatal("welcome instructions should be an ordered list")
+	}
+	items := 0
+	for node := range checklist.ChildNodes() {
+		if node.Type == html.ElementNode && node.Data == "li" {
+			items++
+		}
+	}
+	if items != 2 {
+		t.Fatalf("welcome checklist has %d items, want 2", items)
+	}
+	stylesheet.Parent.RemoveChild(stylesheet)
+	var unstyled strings.Builder
+	if err := html.Render(&unstyled, doc); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(strings.Fields(htmlToPlainText(unstyled.String())), " "); got != "BlueMail Email Webmail 初始化完成 1. 请尽快修改默认管理员密码。 2. 配置 MX、SPF、DKIM 和 DMARC 记录。" {
+		t.Fatalf("unexpected reading order or decorative content in welcome text: %q", got)
+	}
+	for _, tc := range []struct{ name, setup, want string }{
+		{"custom", "UPDATE mail_templates SET body_html='<p>{{publicHostname}}</p>' WHERE key='welcome'", "<p>" + a.config().PublicHostname + "</p>"},
+		{"plain only", "UPDATE mail_templates SET body_html='' WHERE key='welcome'", ""},
+		{"missing", "DELETE FROM mail_templates WHERE key='welcome'", body},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := a.db.ExecContext(ctx, "DELETE FROM messages WHERE mailbox_id=?", mb.ID); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := a.db.ExecContext(ctx, tc.setup); err != nil {
+				t.Fatal(err)
+			}
+			if err := a.seedWelcomeMessage(ctx, mb.ID); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, got, _ := read(t); got != tc.want {
+				t.Fatal("unexpected welcome HTML")
+			}
+		})
+	}
+}
+
+func welcomeNodeAttr(node *html.Node, name string) string {
+	if node != nil {
+		for _, attr := range node.Attr {
+			if attr.Key == name {
+				return attr.Val
+			}
+		}
+	}
+	return ""
+}
+
 func TestSnippetFromHTMLIgnoresStyleContent(t *testing.T) {
 	html := `<html><head><style>body { margin: 0; padding: 24px; background: #f4f4f5; }</style><title>Hidden title</title></head><body><p>蓝钦AI 余额充值成功</p></body></html>`
 	got := snippetFrom("", html)
@@ -1260,6 +1386,27 @@ func TestSnippetFromHTMLIgnoresStyleContent(t *testing.T) {
 	}
 	if !strings.Contains(got, "蓝钦AI 余额充值成功") {
 		t.Fatalf("snippet missing body text: %q", got)
+	}
+}
+
+func TestSnippetFromReadablePreview(t *testing.T) {
+	const report = `<h2>Research &amp; Design</h2><table><tr><td>总计</td><td>¥80</td></tr></table><p><a href="https://example.test/report"><img alt="查看报告" src="cid:report"></a></p>`
+	const padding = "&nbsp;&zwnj;&#8203;&#8288;"
+	full := strings.Repeat("字", 160)
+	for _, tc := range []struct{ name, text, html, want string }{
+		{"html fallback", " ", report, "Research & Design 总计 ¥80 查看报告"},
+		{"one decode", "", "<p>A &amp;lt; B</p><p>C<br>D</p>", "A &lt; B C D"},
+		{"list", "", "<ol><li>安装</li><li>验证</li></ol>", "1. 安装 2. 验证"},
+		{"preheader", "", "订单更新" + strings.Repeat(padding, 100) + "<p>已发货</p>", "订单更新 已发货"},
+		{"plain preferred", "  A &amp; B\n👩‍💻  ", report, "A &amp; B 👩‍💻"},
+		{"only layout", "", "<style>.x{color:red}</style>" + padding, ""},
+		{"exact", full + " \u200c ", "", full},
+		{"long word", full + "尾", "", full + "…"},
+		{"space at limit", strings.Repeat("字", 159) + " 尾", "", strings.Repeat("字", 159) + "…"},
+	} {
+		if got := snippetFrom(tc.text, tc.html); got != tc.want {
+			t.Errorf("%s: got %q, want %q", tc.name, got, tc.want)
+		}
 	}
 }
 
@@ -5997,4 +6144,82 @@ func hasRecipientStatus(items []openAPIRecipientStatus, recipient, status string
 		}
 	}
 	return false
+}
+
+func TestMailLabelOrderMigrationRetriesWithoutResettingOtherMailboxes(t *testing.T) {
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	a := &App{db: db}
+	ctx := t.Context()
+	if _, err := db.Exec(`CREATE TABLE mail_labels(id TEXT PRIMARY KEY, mailbox_id TEXT, created_at TEXT);
+ INSERT INTO mail_labels VALUES ('a','first','2'), ('b','first','2'), ('c','second','1');
+ CREATE TRIGGER fail_order BEFORE UPDATE ON mail_labels WHEN NEW.id='b' BEGIN SELECT RAISE(ABORT,'interrupted'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.migrateMailLabelSortOrder(ctx); err == nil {
+		t.Fatal("expected an interrupted migration")
+	}
+	var assigned int
+	if err := db.QueryRow("SELECT COUNT(*) FROM mail_labels WHERE sort_order<>0").Scan(&assigned); err != nil || assigned != 0 {
+		t.Errorf("partial migration assigned %d labels: %v", assigned, err)
+	}
+	// Simulate a database already partially initialized by an older release.
+	if _, err := db.Exec("DROP TRIGGER fail_order; UPDATE mail_labels SET sort_order=7 WHERE id='a'; INSERT INTO mail_labels VALUES ('d','first','1',0)"); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := a.migrateMailLabelSortOrder(ctx); err != nil {
+			t.Fatal(err)
+		}
+		for id, want := range map[string]int{"a": 7, "b": 9, "c": 1, "d": 8} {
+			var got int
+			if err := db.QueryRow("SELECT sort_order FROM mail_labels WHERE id=?", id).Scan(&got); err != nil || got != want {
+				t.Fatalf("label %s order=%d want=%d err=%v", id, got, want, err)
+			}
+		}
+	}
+}
+
+func TestMailboxQuotaMigrationRollsBackFailedBackfill(t *testing.T) {
+	ctx := t.Context()
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	a := &App{db: db}
+	if _, err := db.Exec(`CREATE TABLE users(id TEXT PRIMARY KEY);
+ CREATE TABLE mailboxes(user_id TEXT);
+ INSERT INTO users VALUES('owner');
+ INSERT INTO mailboxes VALUES('owner'),('owner');
+ CREATE TRIGGER stop_backfill BEFORE UPDATE ON users BEGIN SELECT RAISE(ABORT,'interrupted'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.migrateMailboxQuota(ctx); err == nil {
+		t.Fatal("expected injected update failure")
+	}
+	cols, err := sqliteTableColumns(ctx, db, "users")
+	if err != nil || cols["mailboxes_created_total"] {
+		t.Fatal("failed backfill left its column in place", err)
+	}
+	if _, err := db.Exec("DROP TRIGGER stop_backfill"); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := a.migrateMailboxQuota(ctx); err != nil {
+			t.Fatal(err)
+		}
+		var total, bonus, counter int
+		if err := db.QueryRow("SELECT mailboxes_created_total,mailbox_quota_bonus,two_factor_last_counter FROM users WHERE id='owner'").Scan(&total, &bonus, &counter); err != nil || total != 2 || bonus != 0 || counter != 0 {
+			t.Fatalf("total=%d bonus=%d counter=%d err=%v", total, bonus, counter, err)
+		}
+		if _, err := db.Exec("DELETE FROM mailboxes"); err != nil {
+			t.Fatal(err)
+		}
+	}
 }

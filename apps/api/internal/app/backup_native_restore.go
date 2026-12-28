@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"time"
@@ -49,7 +50,7 @@ func readNativeForeignKeys(ctx context.Context, db backupSnapshotQuery, driver s
 	}
 	defer rows.Close()
 	keys := []nativeForeignKey{}
-	allowed := map[string]bool{}
+	allowed := map[string]bool{outboundSettingsTable: true, outboundOutboxTable: true}
 	for _, name := range externalSchemaTables {
 		allowed[name] = true
 	}
@@ -282,6 +283,11 @@ func restoreNativeDatabaseRows(ctx context.Context, cfg Config, input string, ma
 	if err := initializeExternalSchemaOnConn(ctx, conn, cfg.DBDriver, true); err != nil {
 		return empty, 0, nativeTargetDatabaseError(ctx, err)
 	}
+	if slices.ContainsFunc(header.Tables, func(t nativedb.Table) bool { return t.Name == outboundSettingsTable }) {
+		if err := ensureOutboundWebhookSchema(ctx, conn, cfg.DBDriver); err != nil {
+			return empty, 0, nativeTargetDatabaseError(ctx, err)
+		}
+	}
 	actual, err := nativeSchemaHeader(ctx, conn, cfg.DBDriver)
 	if err != nil {
 		return empty, 0, nativeTargetDatabaseError(ctx, err)
@@ -373,45 +379,53 @@ func restoreNativeDatabaseRows(ctx context.Context, cfg Config, input string, ma
 
 const nativeRestorePendingKey = "backup.native.restore.pending.v1"
 
-func checkNativeRestoreActivation(ctx context.Context, db *sql.DB, driver string, roots ...string) error {
-	key, _ := nativeIdentifier(driver, "key")
-	var exists int
-	err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM system_settings WHERE "+key+"=?", nativeRestorePendingKey).Scan(&exists)
+func checkNativeRestoreActivation(ctx context.Context, db backupSnapshotQuery, driver string, roots ...string) error {
+	_, err := validatedNativeActivation(ctx, db, driver, roots...)
+	return err
+}
+
+// A clean database with no installed plan returns (nil, nil). Deployment
+// verification requires the active marker from this same statement snapshot.
+func validatedNativeActivation(ctx context.Context, db backupSnapshotQuery, driver string, roots ...string) (*nativeRestoreMarker, error) {
+	key, err := nativeIdentifier(driver, "key")
 	if err != nil {
-		// 查询失败不等于「恢复未激活」：这条文案会让人去跑维护安装，
-		// 而真正的问题是库读不出来。按备份链通用错误上抛。
-		return errNativeDatabaseBackup
+		return nil, errNativeDatabaseBackup
 	}
-	if exists != 0 {
-		return errors.New("native restored database is not activated; complete verified maintenance installation before starting services")
+	// Rollback keeps the active marker and inserts a pending guard. Read both
+	// from one statement snapshot so the checks cannot straddle that commit.
+	lookup := " FROM system_settings WHERE " + key + "=?"
+	var pending bool
+	var raw sql.NullString
+	if err := db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1"+lookup+"),(SELECT value"+lookup+")", nativeRestorePendingKey, nativeRestoreActiveKey).Scan(&pending, &raw); err != nil {
+		return nil, errNativeDatabaseBackup
 	}
-	active, _, activeErr := readNativeRestoreMarker(ctx, db, driver, nativeRestoreActiveKey, false)
-	if activeErr != nil && !errors.Is(activeErr, sql.ErrNoRows) {
-		return errNativeDatabaseBackup
+	if pending {
+		return nil, errors.New("native restored database is not activated; complete verified maintenance installation before starting services")
 	}
 	if len(roots) < 2 {
-		if activeErr == nil {
-			return errNativeDatabaseBackup
+		if raw.Valid {
+			return nil, errNativeDatabaseBackup
 		}
-		return nil
+		return nil, nil
 	}
 	planBytes, planErr := nativeFileBytes(filepath.Join(roots[0], "restore-install-plan.json"), 32<<10)
-	if errors.Is(activeErr, sql.ErrNoRows) {
+	if !raw.Valid {
 		if !errors.Is(planErr, os.ErrNotExist) {
-			return errNativeDatabaseBackup
+			return nil, errNativeDatabaseBackup
 		}
-		return nil
+		return nil, nil
 	}
-	if planErr != nil || active.Phase != "active" || active.Plan == nil || !sameNativePlan(active, active.Plan.Targets) || active.Plan.RuntimeDataRoot != roots[0] || active.Plan.RuntimeMailRoot != roots[1] {
-		return errNativeDatabaseBackup
+	active, err := decodeNativeRestoreMarker(raw.String, driver)
+	if err != nil || planErr != nil || active.Phase != "active" || active.Plan == nil || !sameNativePlan(active, active.Plan.Targets) || active.Plan.RuntimeDataRoot != roots[0] || active.Plan.RuntimeMailRoot != roots[1] {
+		return nil, errNativeDatabaseBackup
 	}
 	digest := sha256.Sum256(planBytes)
 	if hex.EncodeToString(digest[:]) != active.PlanSHA256 {
-		return errNativeDatabaseBackup
+		return nil, errNativeDatabaseBackup
 	}
 	var plan NativeInstallationPlan
-	if json.Unmarshal(planBytes, &plan) != nil || plan.Driver != driver || plan.Operation != active.Operation {
-		return errNativeDatabaseBackup
+	if json.Unmarshal(planBytes, &plan) != nil || !reflect.DeepEqual(&plan, active.Plan) {
+		return nil, errNativeDatabaseBackup
 	}
-	return nil
+	return &active, nil
 }

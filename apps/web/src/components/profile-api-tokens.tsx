@@ -1,10 +1,9 @@
 import { uiMessage, uiText, useLanguage as useUiLanguage } from "@/lib/language"
 import * as React from "react"
-import { Copy } from "lucide-react"
+import { Copy, KeyRound, List } from "lucide-react"
 import type { api, APIToken, User } from "@/lib/api"
 import { usePageVisible } from "@/hooks/use-page-visible"
 import { apiTokenStatus } from "@/lib/api-token-status"
-import { createTextMatcher } from "@/lib/text-matcher"
 import {
   apiTokenScopesEqual,
   storedTokenScopes,
@@ -16,6 +15,7 @@ import { Input } from "@/components/ui/input"
 import { NativeSelect } from "@/components/ui/native-select"
 import { PasswordInput } from "@/components/ui/password-input"
 import { OneTimeCodeInput } from "@/components/ui/one-time-code-input"
+import { Skeleton } from "@/components/ui/skeleton"
 import { Badge } from "@/components/ui/badge"
 import { StatusBadge } from "@/components/status-badge"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
@@ -59,6 +59,9 @@ const apiTokenScopeOptions = [
   ["aliases:read", "查看别名"],
   ["aliases:write", "管理别名"],
 ] as const
+
+const scopeOptionClass =
+  "flex min-h-10 cursor-pointer items-center gap-2.5 rounded-lg border border-border/80 bg-muted/20 px-3 py-2 text-sm transition-colors hover:border-brand/40 has-[[aria-checked=true]]:border-brand/40 has-[[aria-checked=true]]:bg-brand-soft has-[[aria-checked=true]]:text-brand-strong has-[:disabled]:cursor-not-allowed"
 
 const tokensPerPage = 50
 const scopeLabels = new Map<string, string>(apiTokenScopeOptions)
@@ -136,20 +139,39 @@ export default function ApiTokensSection({
   const [togglePendingId, setTogglePendingId] = React.useState("")
   const [query, setQuery] = React.useState("")
   const [status, setStatus] = React.useState("all")
-  const filtering = !!query.trim() || status !== "all"
-  const matches = createTextMatcher(query)
-  const now = Date.now()
-  const rows = items.map((item) => ({ item, ...apiTokenStatus(item, now) }))
-  const visibleRows = rows.filter(({ item, state, expiringSoon }) => {
-    if (status === "soon" ? !expiringSoon : status !== "all" && state !== status) return false
-    if (!query.trim()) return true
-    const grants = storedTokenScopes(item)
-    return matches(
-      item.name,
-      ...grants,
-      ...grants.map((scope) => uiText(scopeLabels.get(scope) ?? ""))
-    )
-  })
+  const keyword = query.trim().toLowerCase()
+  const filtering = !!keyword || status !== "all"
+  // 仅搜索时建立索引，不在翻页、输入密码或动态码时重复展开授权范围。
+  const searching = !!keyword
+  const searchText = React.useMemo(() => {
+    if (!searching) return null
+    return items.map((item) => {
+      const grants = storedTokenScopes(item)
+      return [item.name, ...grants, ...grants.map((scope) => uiText(scopeLabels.get(scope) ?? ""))]
+        .join(" ")
+        .toLowerCase()
+    })
+  }, [items, searching])
+  const [tick, refreshTime] = React.useReducer((count: number) => count + 1, 0)
+  const pageVisible = usePageVisible(refreshTime)
+  const inventory = React.useMemo(() => {
+    const now = Date.now()
+    let nextChangeAt = Infinity
+    const rows = items.map((item) => {
+      const status = apiTokenStatus(item, now)
+      nextChangeAt = Math.min(nextChangeAt, status.nextChangeAt)
+      return { item, ...status }
+    })
+    return { rows, nextChangeAt, tick }
+  }, [items, tick])
+  const visibleRows = React.useMemo(() => {
+    if (!searchText && status === "all") return inventory.rows
+    const terms = keyword.split(/\s+/)
+    return inventory.rows.filter(({ state, expiringSoon }, index) => {
+      if (status === "soon" ? !expiringSoon : status !== "all" && state !== status) return false
+      return !searchText || terms.every((term) => searchText[index].includes(term))
+    })
+  }, [inventory, keyword, status, searchText])
 
   // 筛选、到期提醒和弹窗授权校验仍覆盖完整列表，只挂载当前页的操作按钮。
   const [page, setPage] = React.useState(1)
@@ -159,9 +181,7 @@ export default function ApiTokensSection({
   React.useEffect(() => setPage((value) => Math.min(value, pages)), [pages])
 
   // 仅在最近的状态边界刷新本地视图。长于浏览器定时器上限时分段等待。
-  const pageVisible = usePageVisible()
-  const [tick, refreshTime] = React.useReducer((count: number) => count + 1, 0)
-  const nextChangeAt = rows.reduce((next, row) => Math.min(next, row.nextChangeAt), Infinity)
+  const { nextChangeAt } = inventory
   React.useEffect(() => {
     if (!pageVisible || !Number.isFinite(nextChangeAt)) return
     const timer = window.setTimeout(refreshTime, Math.min(nextChangeAt - Date.now(), 2_147_483_647))
@@ -254,15 +274,22 @@ export default function ApiTokensSection({
   const canSubmitScopes = (values: string[]) =>
     values.length > 0 && values.every((scope) => apiTokenScopeAllowed(user, scope))
   const dialogToken = editingToken ?? enablingToken
+  const changed = React.useMemo(
+    () => dialogToken && tokenSnapshotChanged(dialogToken, items),
+    [dialogToken, items]
+  )
   const dialogError = failed
     ? "无法确认最新权限，请关闭弹窗并重试加载 Token 列表。"
-    : dialogToken && tokenSnapshotChanged(dialogToken, items)
+    : changed
       ? "Token 已变更或撤销，请关闭弹窗并核对最新权限。"
-      : enablingToken && apiTokenStatus(enablingToken, now).expired
+      : enablingToken && apiTokenStatus(enablingToken, Date.now()).expired
         ? "Token 已过期，无法重新启用。"
         : ""
   const conflictAlert = dialogError && !pending && (
-    <p role="alert" className="text-sm text-destructive">
+    <p
+      role="alert"
+      className="rounded-lg border border-destructive/25 bg-destructive/5 p-3 text-sm text-destructive dark:text-rose-300"
+    >
       {uiText(dialogError)}
     </p>
   )
@@ -318,19 +345,22 @@ export default function ApiTokensSection({
   }
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-4 sm:space-y-6">
       <Card>
-        <CardHeader>
-          <CardTitle>{uiText("创建 Token")}</CardTitle>
+        <CardHeader className="p-4 sm:p-6">
+          <CardTitle className="flex items-center gap-2">
+            <KeyRound aria-hidden="true" className="size-4 text-brand-strong" />
+            {uiText("创建 Token")}
+          </CardTitle>
         </CardHeader>
-        <CardContent className="space-y-5">
+        <CardContent className="@container px-4 pb-4 sm:px-6 sm:pb-6 space-y-5">
           {createdToken && (
             <div className="rounded-lg border border-warning-border bg-warning-soft p-4 text-warning-strong dark:text-warning">
               <div className="text-sm font-medium text-warning-strong dark:text-warning">
                 {uiText("只显示一次，请立即复制保存")}
               </div>
-              <div className="mt-2 flex min-w-0 flex-col gap-2 sm:flex-row">
-                <code className="min-w-0 flex-1 select-all overflow-x-auto rounded border border-border/70 bg-background/80 px-3 py-2 text-xs">
+              <div className="mt-2 flex min-w-0 flex-col gap-2 @lg:flex-row">
+                <code className="min-w-0 select-all overflow-x-auto rounded border border-border/70 bg-background/80 px-3 py-2 text-xs leading-5 text-foreground @lg:flex-1">
                   {createdToken.value}
                 </code>
                 <Button type="button" variant="outline" onClick={() => onCopy(createdToken.value)}>
@@ -345,7 +375,7 @@ export default function ApiTokensSection({
           )}
 
           <form className="space-y-4" onSubmit={submit}>
-            <div className="grid gap-4 md:grid-cols-[minmax(0,1fr)_160px_180px_180px] md:items-end">
+            <div className="grid grid-cols-1 items-end gap-4 @min-[26rem]:grid-cols-2 @min-[46rem]:grid-cols-[minmax(0,1fr)_10rem_11rem_12rem]">
               <Field label={uiText("名称")}>
                 <Input
                   name="name"
@@ -386,14 +416,11 @@ export default function ApiTokensSection({
               </Field>
             </div>
             <Field label={uiText("授权范围")}>
-              <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+              <div className="grid grid-cols-1 gap-2 @min-[25rem]:grid-cols-2 @min-[38rem]:grid-cols-3">
                 {apiTokenScopeOptions
                   .filter(([value]) => apiTokenScopeAllowed(user, value))
                   .map(([value, label]) => (
-                    <label
-                      key={value}
-                      className="flex items-center gap-2 rounded-lg border border-border/70 bg-muted/20 px-3 py-2 text-sm"
-                    >
+                    <label key={value} className={scopeOptionClass}>
                       <Checkbox
                         disabled={pending}
                         checked={scopes.includes(value)}
@@ -409,7 +436,10 @@ export default function ApiTokensSection({
               </div>
             </Field>
             <div className="flex justify-end">
-              <Button disabled={pending || !canSubmitScopes(scopes)}>
+              <Button
+                className="h-10 w-full sm:h-9 sm:w-auto"
+                disabled={pending || !canSubmitScopes(scopes)}
+              >
                 {pending ? uiText("创建中...") : uiText("创建 Token")}
               </Button>
             </div>
@@ -418,9 +448,12 @@ export default function ApiTokensSection({
       </Card>
 
       <Card>
-        <CardHeader>
+        <CardHeader className="p-4 sm:p-6">
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <CardTitle>{uiText("已创建的 Token")}</CardTitle>
+            <CardTitle className="flex items-center gap-2">
+              <List aria-hidden="true" className="size-4 text-brand-strong" />
+              {uiText("已创建的 Token")}
+            </CardTitle>
             {!loading && !failed && (
               <Badge role="status" variant="secondary">
                 {filtering
@@ -430,10 +463,23 @@ export default function ApiTokensSection({
             )}
           </div>
         </CardHeader>
-        <CardContent className="space-y-3">
-          {loading && <p role="status">{uiText("加载中...")}</p>}
+        <CardContent className="@container px-4 pb-4 sm:px-6 sm:pb-6 space-y-3">
+          {loading && (
+            <div role="status" aria-busy="true" className="space-y-3">
+              <span className="sr-only">{uiText("加载中...")}</span>
+              <Skeleton className="h-9 w-full" />
+              <div aria-hidden="true" className="space-y-3 rounded-lg border p-4">
+                <Skeleton className="h-4 w-1/3" />
+                <Skeleton className="h-3 w-4/5" />
+                <Skeleton className="h-5 w-1/2" />
+              </div>
+            </div>
+          )}
           {failed && (
-            <div role="alert" className="flex items-center gap-2 text-sm text-destructive">
+            <div
+              role="alert"
+              className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-destructive/25 bg-destructive/5 p-3 text-sm text-destructive dark:text-rose-300"
+            >
               {uiText(
                 items.length ? "刷新失败，当前显示上次加载的数据。" : "Token 列表加载失败，请重试。"
               )}
@@ -452,7 +498,7 @@ export default function ApiTokensSection({
             <div className="flex flex-wrap items-center gap-2">
               <Input
                 type="search"
-                className="min-w-44 flex-1"
+                className="min-w-0 @min-[26rem]:min-w-56 @min-[26rem]:flex-1"
                 autoComplete="off"
                 aria-label={uiText("搜索 Token 名称或授权范围")}
                 placeholder={uiText("搜索 Token 名称或授权范围")}
@@ -463,7 +509,7 @@ export default function ApiTokensSection({
                 }}
               />
               <NativeSelect
-                className="w-auto"
+                className="flex-1 @min-[26rem]:flex-none @min-[26rem]:w-auto"
                 aria-label={uiText("Token 状态")}
                 value={status}
                 onChange={(event) => {
@@ -555,7 +601,7 @@ export default function ApiTokensSection({
         <DialogContent
           aria-describedby={undefined}
           closeDisabled={pending}
-          className="max-h-[92dvh] overflow-y-auto sm:max-w-2xl"
+          className="max-h-[92dvh] w-[calc(100%-1.5rem)] overflow-y-auto p-4 sm:max-w-2xl sm:p-6"
         >
           <DialogHeader>
             <DialogTitle>{uiText("编辑 Token 权限")}</DialogTitle>
@@ -567,10 +613,7 @@ export default function ApiTokensSection({
                 ([value]) => apiTokenScopeAllowed(user, value) || editingScopes.includes(value)
               )
               .map(([value, label]) => (
-                <label
-                  key={value}
-                  className="flex items-center gap-2 rounded-lg border border-border/70 bg-muted/20 px-3 py-2 text-sm"
-                >
+                <label key={value} className={scopeOptionClass}>
                   <Checkbox
                     disabled={pending}
                     checked={editingScopes.includes(value)}
@@ -641,7 +684,11 @@ export default function ApiTokensSection({
           if (!open && !pending && !togglePendingId) closeEnableDialog()
         }}
       >
-        <DialogContent aria-describedby={undefined} closeDisabled={pending} className="sm:max-w-md">
+        <DialogContent
+          aria-describedby={undefined}
+          closeDisabled={pending}
+          className="w-[calc(100%-1.5rem)] p-4 sm:max-w-md sm:p-6"
+        >
           <DialogHeader>
             <DialogTitle>{uiText("重新启用 Token")}</DialogTitle>
           </DialogHeader>
@@ -735,7 +782,7 @@ const TokenRow = React.memo(function TokenRow({
   onRevoke: (item: APIToken) => void
 }) {
   return (
-    <div className="grid gap-3 rounded-lg bg-muted/40 p-4 lg:grid-cols-[minmax(0,1fr)_auto] lg:items-center">
+    <div className="grid grid-cols-1 gap-3 rounded-lg border border-border/80 bg-muted/25 p-3 transition-colors hover:border-brand/25 @lg:p-4 @min-[46rem]:grid-cols-[minmax(0,1fr)_auto] @min-[46rem]:items-center">
       <div className="min-w-0">
         <div className="flex flex-wrap items-center gap-2">
           <div className="min-w-0 truncate font-medium" title={item.name}>
@@ -748,7 +795,7 @@ const TokenRow = React.memo(function TokenRow({
           </StatusBadge>
           {expiringSoon && <Badge variant="warning">{uiText("7 天内到期")}</Badge>}
         </div>
-        <div className="mt-2 grid gap-1 text-xs text-muted-foreground sm:grid-cols-3">
+        <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-xs leading-5 tabular-nums text-muted-foreground">
           <span>{uiText("创建：{0}", [formatDateTime(item.createdAt)])}</span>
           <span>
             {uiText("过期：{0}", [
@@ -764,7 +811,12 @@ const TokenRow = React.memo(function TokenRow({
         <div className="mt-2 flex flex-wrap gap-1">
           {!item.scopes?.length && <Badge variant="outline">{uiText("未授予权限")}</Badge>}
           {storedTokenScopes(item).map((scope) => (
-            <Badge key={scope} variant="outline" className="max-w-full" title={scope}>
+            <Badge
+              key={scope}
+              variant="outline"
+              className="max-w-full bg-card font-mono"
+              title={scope}
+            >
               <span className="truncate">{scope}</span>
             </Badge>
           ))}
@@ -797,7 +849,7 @@ const TokenRow = React.memo(function TokenRow({
           type="button"
           variant="outline"
           size="sm"
-          className="border-destructive/30 text-destructive hover:border-destructive/50 hover:bg-destructive/10 hover:text-destructive"
+          className="border-destructive/30 text-destructive hover:border-destructive/50 hover:bg-destructive/10 hover:text-destructive dark:text-rose-300 dark:hover:text-rose-200"
           disabled={pending}
           onClick={() => onRevoke(item)}
         >

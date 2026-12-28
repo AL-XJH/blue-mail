@@ -7,7 +7,6 @@ import { formatDateTimeFull } from "@/lib/utils"
 import * as React from "react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import {
-  Bell,
   CalendarClock,
   Clock3,
   History,
@@ -28,9 +27,10 @@ import {
   MailboxShareUpdatePayload,
   Mailbox,
   ShareUser,
-  UserNotification,
 } from "@/lib/api"
 import { useDebouncedValue } from "@/lib/use-debounced-value"
+import { NativeSelect } from "@/components/ui/native-select"
+import { PaginationBar } from "@/components/ui/pagination-bar"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Badge } from "@/components/ui/badge"
@@ -57,8 +57,12 @@ import { Separator } from "@/components/ui/separator"
 import { ConfirmDialog } from "@/components/confirm-dialog"
 import { toast } from "@/hooks/use-toast"
 import { DirectorySelect } from "@/components/ui/directory-select"
+import { ShareNotifications } from "@/components/profile-share-notifications"
 import { Field } from "@/components/profile-fields"
 import { folderLabel } from "@/lib/profile-helpers"
+
+type ShareView = "sent" | "received"
+type ShareRemoval = { view: ShareView; share: MailboxShare }
 
 type ShareScope = "all" | "custom"
 
@@ -401,12 +405,9 @@ export function MailboxSharingSection({ mailboxes }: { mailboxes: Mailbox[] }) {
   const [allowAttachments, setAllowAttachments] = React.useState(true)
   const [expiration, setExpiration] = React.useState<"0" | "7" | "30" | "90" | "custom">("0")
   const [customExpiresAt, setCustomExpiresAt] = React.useState("")
-  const [view, setView] = React.useState<"sent" | "received">("sent")
+  const [view, setView] = React.useState<ShareView>("sent")
   const [editing, setEditing] = React.useState<MailboxShare | null>(null)
-  const [removal, setRemoval] = React.useState<{
-    view: typeof view
-    share: MailboxShare
-  } | null>(null)
+  const [removal, setRemoval] = React.useState<ShareRemoval | null>(null)
   const removing = React.useRef(false)
   const [auditShare, setAuditShare] = React.useState<MailboxShare | null>(null)
 
@@ -431,9 +432,9 @@ export function MailboxSharingSection({ mailboxes }: { mailboxes: Mailbox[] }) {
   const sharesKey = view === "sent" ? ["mailbox-shares"] : ["mailbox-shares", "received"]
   const shares = useQuery({
     queryKey: sharesKey,
-    queryFn: view === "sent" ? () => api.mailboxShares() : api.receivedMailboxShares,
+    queryFn: ({ signal }) =>
+      view === "sent" ? api.mailboxShares(undefined, signal) : api.receivedMailboxShares(signal),
   })
-  const notifications = useQuery({ queryKey: ["notifications"], queryFn: api.notifications })
   const customExpirationValid = shareExpirationValid(expiration, customExpiresAt)
   const canSubmit =
     mailboxes.some((mailbox) => mailbox.id === mailboxId) &&
@@ -532,10 +533,12 @@ export function MailboxSharingSection({ mailboxes }: { mailboxes: Mailbox[] }) {
       void refreshAfterWrite(qc, ["mailbox-shares", "received"])
       void refreshAfterWrite(qc, ["notifications"])
       setRemoval(null)
-      // 其他标签页先退出时服务端返回 409。
-      if (error && !(error instanceof ApiError && error.status === 409)) {
+      // 409 也可能是授权版本变化，不能据此断定已退出。
+      if (error) {
         toast({
-          title: uiText("退出失败"),
+          title: uiText(
+            error instanceof ApiError && error.status === 409 ? "未能确认退出共享" : "退出失败"
+          ),
           description: errorMessage(error),
           variant: "destructive",
         })
@@ -565,16 +568,6 @@ export function MailboxSharingSection({ mailboxes }: { mailboxes: Mailbox[] }) {
     if (removal.view === "sent") remove.mutate(removal.share.id)
     else leave.mutate(removal.share)
   }
-  const readNotification = useMutation({
-    mutationFn: api.readNotification,
-    onSuccess: () => refreshAfterWrite(qc, ["notifications"]),
-    onError: (error) =>
-      toast({
-        title: uiText("操作失败"),
-        description: errorMessage(error),
-        variant: "destructive",
-      }),
-  })
   function submit() {
     if (!canSubmit || !selectedUser || creating.current) return
     if (!shareExpirationValid(expiration, customExpiresAt)) {
@@ -598,7 +591,6 @@ export function MailboxSharingSection({ mailboxes }: { mailboxes: Mailbox[] }) {
     })
   }
   const displayedShares = shares.data?.items || []
-  const unreadNotifications = (notifications.data?.items || []).filter((item) => !item.readAt)
 
   return (
     <div className="space-y-6">
@@ -696,32 +688,7 @@ export function MailboxSharingSection({ mailboxes }: { mailboxes: Mailbox[] }) {
         </fieldset>
       </Card>
 
-      {unreadNotifications.length > 0 && (
-        <section className="space-y-2 border-y py-4">
-          <div className="flex items-center gap-2 text-sm font-semibold">
-            <Bell className="h-4 w-4" />
-            {uiText("共享通知")}
-            <Badge variant="secondary">{uiText("{0}", [unreadNotifications.length])}</Badge>
-          </div>
-          {unreadNotifications.slice(0, 3).map((item: UserNotification) => (
-            <Button
-              key={item.id}
-              type="button"
-              variant="ghost"
-              className="h-auto w-full items-start justify-between gap-4 px-3 py-2 text-left font-normal"
-              onClick={() => readNotification.mutate(item.id)}
-            >
-              <span className="min-w-0">
-                <span className="block text-sm font-medium">{item.title}</span>
-                <span className="block truncate text-xs text-muted-foreground">{item.body}</span>
-              </span>
-              <span className="shrink-0 text-xs text-muted-foreground">
-                {formatDateTimeFull(item.createdAt, getInitialLanguage())}
-              </span>
-            </Button>
-          ))}
-        </section>
-      )}
+      <ShareNotifications />
 
       <section className="space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -769,134 +736,16 @@ export function MailboxSharingSection({ mailboxes }: { mailboxes: Mailbox[] }) {
             </div>
           </div>
         ) : (
-          <div className="grid gap-3 lg:grid-cols-2">
-            {displayedShares.map((share) => (
-              <div
-                key={share.id}
-                className="flex min-w-0 items-start gap-3 rounded-lg bg-muted/40 p-4"
-              >
-                <Avatar className="h-10 w-10 shrink-0">
-                  <AvatarFallback>
-                    {Array.from(
-                      view === "sent"
-                        ? share.sharedWithName || share.sharedWithEmail
-                        : share.ownerName || share.ownerEmail
-                    )[0]?.toUpperCase()}
-                  </AvatarFallback>
-                </Avatar>
-                <div className="min-w-0 flex-1 space-y-2">
-                  <div>
-                    <div className="truncate text-sm font-medium">
-                      {view === "sent"
-                        ? share.sharedWithName || share.sharedWithEmail
-                        : share.ownerName || share.ownerEmail}
-                    </div>
-                    <div className="truncate text-xs text-muted-foreground">
-                      {view === "sent" ? share.sharedWithEmail : share.ownerEmail}
-                    </div>
-                  </div>
-                  <div className="flex flex-wrap gap-1.5">
-                    <Badge variant="outline" className="max-w-full" title={share.mailboxAddress}>
-                      <span className="truncate">{share.mailboxAddress}</span>
-                    </Badge>
-                    <span className="shrink-0">
-                      <ShareStatusBadge status={share.status} />
-                    </span>
-                    <Badge variant="secondary" className="max-w-full break-all">
-                      {share.scope === "all" ? uiText("全部内容") : shareScopeText(share)}
-                    </Badge>
-                    <Badge variant="outline" className="shrink-0">
-                      {share.allowAttachments ? uiText("可下载附件") : uiText("仅正文")}
-                    </Badge>
-                  </div>
-                  {share.scope === "custom" && (
-                    <div className="min-w-0 break-words text-xs text-muted-foreground">
-                      {shareScopeNames(share)}
-                    </div>
-                  )}
-                  <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground">
-                    <span className="flex items-center gap-1.5">
-                      <Clock3 className="h-3.5 w-3.5" />
-                      {share.expiresAt
-                        ? uiText("{0} 到期", [
-                            formatDateTimeFull(share.expiresAt, getInitialLanguage()),
-                          ])
-                        : uiText("永不过期")}
-                    </span>
-                    {share.lastAccessedAt && (
-                      <span>
-                        {uiText("最后访问 {0}", [
-                          formatDateTimeFull(share.lastAccessedAt, getInitialLanguage()),
-                        ])}
-                      </span>
-                    )}
-                  </div>
-                </div>
-                <div className="flex shrink-0 items-center gap-1">
-                  {view === "sent" ? (
-                    <>
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="icon"
-                        className="h-8 w-8 text-muted-foreground"
-                        title={uiText("查看审计")}
-                        onClick={() => setAuditShare(share)}
-                      >
-                        <History className="h-4 w-4" />
-                      </Button>
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="icon"
-                        className="h-8 w-8 text-muted-foreground"
-                        title={
-                          share.status === "active" || share.status === "expiring"
-                            ? uiText("编辑共享")
-                            : uiText("续期或恢复")
-                        }
-                        disabled={shares.isFetching}
-                        onClick={() => setEditing(share)}
-                      >
-                        {share.status === "active" || share.status === "expiring" ? (
-                          <PencilLine className="h-4 w-4" />
-                        ) : (
-                          <CalendarClock className="h-4 w-4" />
-                        )}
-                      </Button>
-                      {share.status !== "revoked" && share.status !== "left" && (
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="icon"
-                          className="h-8 w-8 text-muted-foreground hover:text-destructive"
-                          title={uiText("撤销共享")}
-                          disabled={shares.fetchStatus !== "idle"}
-                          onClick={() => setRemoval({ view, share })}
-                        >
-                          <Trash2 className="h-4 w-4" />
-                        </Button>
-                      )}
-                    </>
-                  ) : (
-                    (share.status === "active" || share.status === "expiring") && (
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="icon"
-                        className="h-8 w-8 text-muted-foreground hover:text-destructive"
-                        title={uiText("退出共享")}
-                        disabled={shares.fetchStatus !== "idle"}
-                        onClick={() => setRemoval({ view, share })}
-                      >
-                        <LogOut className="h-4 w-4" />
-                      </Button>
-                    )
-                  )}
-                </div>
-              </div>
-            ))}
-          </div>
+          <ShareHistory
+            key={view}
+            view={view}
+            items={displayedShares}
+            fetching={shares.isFetching}
+            busy={shares.fetchStatus !== "idle"}
+            setAuditShare={setAuditShare}
+            setEditing={setEditing}
+            setRemoval={setRemoval}
+          />
         )}
       </section>
       <MailboxShareEditDialog
@@ -946,6 +795,281 @@ export function MailboxSharingSection({ mailboxes }: { mailboxes: Mailbox[] }) {
     </div>
   )
 }
+
+const sharesPerPage = 24
+const shareStatusLabels: Record<MailboxShare["status"], string> = {
+  active: "生效中",
+  expiring: "即将到期",
+  expired: "已过期",
+  revoked: "已撤销",
+  left: "对方已退出",
+}
+
+// 只对展示分页。确认撤销/退出时，父组件仍按最新的完整授权列表核对版本和双方身份。
+const ShareHistory = React.memo(function ShareHistory({
+  view,
+  items,
+  fetching,
+  busy,
+  setAuditShare,
+  setEditing,
+  setRemoval,
+}: {
+  view: ShareView
+  items: MailboxShare[]
+  fetching: boolean
+  busy: boolean
+  setAuditShare: (share: MailboxShare) => void
+  setEditing: (share: MailboxShare) => void
+  setRemoval: (target: ShareRemoval) => void
+}) {
+  useUiLanguage()
+  const [page, setPage] = React.useState(1)
+  const [query, setQuery] = React.useState("")
+  const [status, setStatus] = React.useState("all")
+  const [attachments, setAttachments] = React.useState("all")
+  const search = React.useRef<HTMLInputElement>(null)
+  const keyword = query.trim().toLowerCase()
+  const searching = !!keyword
+  const filtering = searching || status !== "all" || attachments !== "all"
+  const index = React.useMemo(
+    () =>
+      searching
+        ? items.map((share) =>
+            [
+              share.mailboxAddress,
+              ...(view === "sent"
+                ? [share.sharedWithName, share.sharedWithEmail]
+                : [share.ownerName, share.ownerEmail]),
+              share.scope === "custom" ? shareScopeNames(share) : uiText("全部内容"),
+            ]
+              .join(" ")
+              .toLowerCase()
+          )
+        : null,
+    [items, view, searching]
+  )
+  const matches = React.useMemo(() => {
+    if (!filtering) return items
+    const terms = keyword.split(/\s+/)
+    return items.filter((share, i) => {
+      if (status !== "all" && share.status !== status) return false
+      if (attachments !== "all" && (attachments === "allowed") !== !!share.allowAttachments)
+        return false
+      return !index || terms.every((term) => index[i].includes(term))
+    })
+  }, [items, index, keyword, status, attachments, filtering])
+  const pages = Math.max(1, Math.ceil(matches.length / sharesPerPage))
+  const currentPage = Math.min(page, pages)
+  const start = (currentPage - 1) * sharesPerPage
+  const displayedShares = matches.slice(start, start + sharesPerPage)
+  React.useEffect(() => setPage((previous) => Math.min(previous, pages)), [pages])
+  return (
+    <>
+      <div className="grid grid-cols-2 items-center gap-2 md:grid-cols-[minmax(0,1fr)_9rem_9rem]">
+        <div className="relative col-span-2 md:col-span-1">
+          <Search
+            aria-hidden="true"
+            className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground"
+          />
+          <Input
+            ref={search}
+            type="search"
+            className="pl-9"
+            aria-label={uiText("搜索共享记录")}
+            placeholder={uiText("搜索邮箱、姓名、文件夹或标签")}
+            value={query}
+            onChange={(event) => {
+              setQuery(event.currentTarget.value)
+              setPage(1)
+            }}
+          />
+        </div>
+        <NativeSelect
+          aria-label={uiText("共享状态")}
+          value={status}
+          onChange={(event) => {
+            setStatus(event.currentTarget.value)
+            setPage(1)
+          }}
+        >
+          <option value="all">{uiText("全部状态")}</option>
+          {Object.entries(shareStatusLabels).map(([value, label]) => (
+            <option key={value} value={value}>
+              {uiText(label)}
+            </option>
+          ))}
+        </NativeSelect>
+        <NativeSelect
+          aria-label={uiText("附件权限")}
+          value={attachments}
+          onChange={(event) => {
+            setAttachments(event.currentTarget.value)
+            setPage(1)
+          }}
+        >
+          <option value="all">{uiText("全部附件权限")}</option>
+          <option value="allowed">{uiText("可下载附件")}</option>
+          <option value="body">{uiText("仅正文")}</option>
+        </NativeSelect>
+      </div>
+      {filtering && (
+        <div className="flex items-center justify-between gap-2">
+          <span role="status" className="text-sm tabular-nums text-muted-foreground">
+            {matches.length
+              ? uiText("显示 {0} / {1} 条共享记录", [matches.length, items.length])
+              : uiText("没有匹配的共享记录")}
+          </span>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            onClick={() => {
+              setQuery("")
+              setStatus("all")
+              setAttachments("all")
+              setPage(1)
+              search.current?.focus()
+            }}
+          >
+            {uiText("清除筛选")}
+          </Button>
+        </div>
+      )}
+      <div className="grid gap-3 lg:grid-cols-2">
+        {displayedShares.map((share) => (
+          <div key={share.id} className="flex min-w-0 items-start gap-3 rounded-lg bg-muted/40 p-4">
+            <Avatar className="h-10 w-10 shrink-0">
+              <AvatarFallback>
+                {Array.from(
+                  view === "sent"
+                    ? share.sharedWithName || share.sharedWithEmail
+                    : share.ownerName || share.ownerEmail
+                )[0]?.toUpperCase()}
+              </AvatarFallback>
+            </Avatar>
+            <div className="min-w-0 flex-1 space-y-2">
+              <div>
+                <div className="truncate text-sm font-medium">
+                  {view === "sent"
+                    ? share.sharedWithName || share.sharedWithEmail
+                    : share.ownerName || share.ownerEmail}
+                </div>
+                <div className="truncate text-xs text-muted-foreground">
+                  {view === "sent" ? share.sharedWithEmail : share.ownerEmail}
+                </div>
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                <Badge variant="outline" className="max-w-full" title={share.mailboxAddress}>
+                  <span className="truncate">{share.mailboxAddress}</span>
+                </Badge>
+                <span className="shrink-0">
+                  <ShareStatusBadge status={share.status} />
+                </span>
+                <Badge variant="secondary" className="max-w-full break-all">
+                  {share.scope === "all" ? uiText("全部内容") : shareScopeText(share)}
+                </Badge>
+                <Badge variant="outline" className="shrink-0">
+                  {share.allowAttachments ? uiText("可下载附件") : uiText("仅正文")}
+                </Badge>
+              </div>
+              {share.scope === "custom" && (
+                <div className="min-w-0 break-words text-xs text-muted-foreground">
+                  {shareScopeNames(share)}
+                </div>
+              )}
+              <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground">
+                <span className="flex items-center gap-1.5">
+                  <Clock3 className="h-3.5 w-3.5" />
+                  {share.expiresAt
+                    ? uiText("{0} 到期", [
+                        formatDateTimeFull(share.expiresAt, getInitialLanguage()),
+                      ])
+                    : uiText("永不过期")}
+                </span>
+                {share.lastAccessedAt && (
+                  <span>
+                    {uiText("最后访问 {0}", [
+                      formatDateTimeFull(share.lastAccessedAt, getInitialLanguage()),
+                    ])}
+                  </span>
+                )}
+              </div>
+            </div>
+            <div className="flex shrink-0 items-center gap-1">
+              {view === "sent" ? (
+                <>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon"
+                    className="h-8 w-8 text-muted-foreground"
+                    title={uiText("查看审计")}
+                    onClick={() => setAuditShare(share)}
+                  >
+                    <History className="h-4 w-4" />
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon"
+                    className="h-8 w-8 text-muted-foreground"
+                    title={
+                      share.status === "active" || share.status === "expiring"
+                        ? uiText("编辑共享")
+                        : uiText("续期或恢复")
+                    }
+                    disabled={fetching}
+                    onClick={() => setEditing(share)}
+                  >
+                    {share.status === "active" || share.status === "expiring" ? (
+                      <PencilLine className="h-4 w-4" />
+                    ) : (
+                      <CalendarClock className="h-4 w-4" />
+                    )}
+                  </Button>
+                  {share.status !== "revoked" && share.status !== "left" && (
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon"
+                      className="h-8 w-8 text-muted-foreground hover:text-destructive"
+                      title={uiText("撤销共享")}
+                      disabled={busy}
+                      onClick={() => setRemoval({ view, share })}
+                    >
+                      <Trash2 className="h-4 w-4" />
+                    </Button>
+                  )}
+                </>
+              ) : (
+                (share.status === "active" || share.status === "expiring") && (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon"
+                    className="h-8 w-8 text-muted-foreground hover:text-destructive"
+                    title={uiText("退出共享")}
+                    disabled={busy}
+                    onClick={() => setRemoval({ view, share })}
+                  >
+                    <LogOut className="h-4 w-4" />
+                  </Button>
+                )
+              )}
+            </div>
+          </div>
+        ))}
+      </div>
+      <PaginationBar
+        page={currentPage}
+        totalPages={pages}
+        totalItems={matches.length}
+        onPageChange={setPage}
+      />
+    </>
+  )
+})
 
 function MailboxShareEditDialog({
   share,
@@ -1143,7 +1267,7 @@ function MailboxShareAuditDialog({
 
   const audit = useQuery({
     queryKey: ["mailbox-share-audit", share?.id],
-    queryFn: () => api.mailboxShareAudit(share?.id || ""),
+    queryFn: ({ signal }) => api.mailboxShareAudit(share?.id || "", signal),
     enabled: open && !!share,
   })
   const labels: Record<MailboxShareAuditEvent["event"], string> = {
@@ -1225,13 +1349,6 @@ function MailboxShareAuditDialog({
 function ShareStatusBadge({ status }: { status: MailboxShare["status"] }) {
   useUiLanguage()
 
-  const labels: Record<MailboxShare["status"], string> = {
-    active: "生效中",
-    expiring: "即将到期",
-    expired: "已过期",
-    revoked: "已撤销",
-    left: "对方已退出",
-  }
   return (
     <StatusBadge
       tone={
@@ -1244,7 +1361,7 @@ function ShareStatusBadge({ status }: { status: MailboxShare["status"] }) {
               : "muted"
       }
     >
-      {uiText(labels[status])}
+      {uiText(shareStatusLabels[status])}
     </StatusBadge>
   )
 }

@@ -1,15 +1,17 @@
+import { QueryClient } from "@tanstack/react-query"
+import { startAuthSession } from "./auth-session"
 import type { ScheduleSendPayload } from "./api-types"
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import { ComposeDeliveryInterrupted, guardComposeDelivery } from "./compose-delivery"
 import { ApiError } from "./ui-errors"
 import {
-  submitScheduledBatch,
-  ScheduleRollbackError,
   relativeScheduledTime,
+  scheduledSendPresets,
   scheduledTimeFeedback,
   validateScheduledLocalTime,
-} from "./compose-schedule"
+} from "./compose-schedule-time"
+import { ScheduleRollbackError, submitScheduledBatch } from "./compose-schedule"
 
 test("scheduled local times must be valid, more than a minute ahead, and within one year", () => {
   const now = new Date(2026, 0, 1, 10, 0, 0, 0).getTime()
@@ -152,29 +154,89 @@ test("a fully canceled batch retries at the original time without reusing cancel
   assert.equal((await submit()).length, 3)
 })
 
-test("an ambiguous create or cancellation warns and keeps the batch identity", async () => {
-  for (const failure of [new Error("timeout"), new ApiError(429, "busy")]) {
-    const attempted: string[] = []
-    let renewed = false
+test("a lost receipt preserves the batch so every recipient can be confirmed on replay", async () => {
+  const batch = makeBatch("batch").map((payload, index) => ({
+    ...payload,
+    draftId: index === 0 ? "draft" : undefined,
+  }))
+  const rows = new Map<string, ReturnType<typeof scheduled>>()
+  const canceled = new Set<string>()
+  const actions: string[] = []
+  await assert.rejects(
+    submitScheduledBatch(
+      batch,
+      async (payload) => {
+        const row = scheduled(payload)
+        actions.push("create " + row.id)
+        rows.set(row.id, row)
+        if (row.id === "batch-b") throw new ApiError(0, "receipt lost")
+        return row
+      },
+      async (id) => {
+        actions.push("cancel " + id)
+        canceled.add(id)
+        return { ok: true }
+      },
+      () => assert.fail("the batch ID must remain unchanged")
+    ),
+    ScheduleRollbackError
+  )
+  const result = await submitScheduledBatch(
+    batch,
+    async (payload) => {
+      const row = scheduled(payload)
+      actions.push("replay " + row.id)
+      if (canceled.has(row.id)) throw new ApiError(409, "canceled")
+      if (!rows.has(row.id)) rows.set(row.id, row)
+      return rows.get(row.id)!
+    },
+    async () => assert.fail("replaying this batch must not cancel its rows"),
+    () => assert.fail("the batch ID must remain unchanged")
+  )
+  assert.deepEqual(actions, ["create batch-a", "create batch-b", "replay batch-a", "replay batch-b", "replay batch-c"])
+  assert.deepEqual(result, [...rows.values()])
+  assert.deepEqual(result.map((row) => row.draftId), ["draft", undefined, undefined])
+})
+
+test("a partial rollback warns and keeps the batch identity", async () => {
+  const attempted: string[] = []
+  await assert.rejects(
+    submitScheduledBatch(
+      makeBatch("first"),
+      async (payload) => {
+        if (payload.to[0].startsWith("c")) throw new ApiError(429, "busy")
+        return scheduled(payload)
+      },
+      async (id) => {
+        attempted.push(id)
+        return { ok: id !== "first-a" }
+      },
+      () => assert.fail("a partial rollback must keep the same batch ID")
+    ),
+    (error) => error instanceof ScheduleRollbackError && error.unconfirmed === 1
+  )
+  assert.deepEqual(attempted, ["first-a", "first-b"])
+})
+
+test("a replay can extend the set of tasks whose delivery remains unresolved", async () => {
+  for (const failure of [new ApiError(429, "busy"), new Error("timeout")]) {
+    let attempts = 0
     await assert.rejects(
       submitScheduledBatch(
         makeBatch("first"),
         async (payload) => {
-          if (payload.to[0].startsWith("c")) throw failure
+          if (++attempts === 3) throw failure
           return scheduled(payload)
         },
-        async (id) => {
-          attempted.push(id)
-          return { ok: !(failure instanceof ApiError && id.endsWith("-a")) }
-        },
-        () => {
-          renewed = true
-        }
+        async () => assert.fail("a replay must not cancel the batch"),
+        () => assert.fail("a replay must keep the same batch ID"),
+        1
       ),
-      (error) => error instanceof ScheduleRollbackError && error.unconfirmed === 1
+      (error) =>
+        error instanceof ScheduleRollbackError &&
+        error.unconfirmed === (failure instanceof ApiError ? 2 : 3)
     )
-    assert.equal(renewed, false)
-    assert.equal(attempted.length, 2)
+    assert.equal(attempts, 3)
   }
 })
 
@@ -198,10 +260,10 @@ test("a repeated ID or another recipient's schedule stops the batch before the n
         },
         () => assert.fail("uncertain results must keep the same batch ID")
       ),
-      (error) => error instanceof ScheduleRollbackError && error.unconfirmed === 1
+      (error) => error instanceof ScheduleRollbackError && error.unconfirmed === 2
     )
     assert.equal(attempts, 2)
-    assert.deepEqual(canceled, [first.id])
+    assert.deepEqual(canceled, [])
   }
 })
 
@@ -258,9 +320,9 @@ test("an invalid schedule ID never becomes a rollback target", async () => {
       },
       () => assert.fail()
     ),
-    ScheduleRollbackError
+    (error) => error instanceof ScheduleRollbackError && error.unconfirmed === 2
   )
-  assert.deepEqual(canceled, ["batch-a"])
+  assert.deepEqual(canceled, [])
 })
 
 test("a replay returning edited draft content is neither acknowledged nor canceled", async () => {
@@ -283,4 +345,43 @@ test("a replay returning edited draft content is neither acknowledged nor cancel
   )
   assert.deepEqual(attempted, ["a@example.org"])
   assert.deepEqual(canceled, [])
+})
+
+test("schedule rollback and later rows never cross into a new account", async () => {
+  for (const rejected of [false, true]) {
+    const created: string[] = []
+    let canceled = 0
+    await assert.rejects(
+      submitScheduledBatch(
+        makeBatch("batch"),
+        async (payload) => {
+          created.push(payload.to[0])
+          if (created.length === 2) {
+            startAuthSession(new QueryClient())
+            if (rejected) throw new ApiError(401, "unauthorized")
+          }
+          return scheduled(payload)
+        },
+        async () => {
+          canceled++
+          return { ok: true }
+        },
+        () => assert.fail()
+      ),
+      (error) => error instanceof ScheduleRollbackError && error.unconfirmed === 2
+    )
+    assert.deepEqual(created, ["a@example.org", "b@example.org"])
+    assert.equal(canceled, 0)
+  }
+})
+
+test("schedule presets use the click time, including a Monday rollover and the next calendar year", () => {
+  const [halfHour, twoHours, tomorrow, monday] = scheduledSendPresets
+  const sunday = new Date(2026, 11, 27, 23, 59, 30).getTime()
+  const nextDay = new Date(2026, 11, 28, 0, 0, 1).getTime()
+  assert.equal(monday.resolve(sunday).value, "2026-12-28T09:00")
+  assert.equal(monday.resolve(nextDay).value, "2027-01-04T09:00")
+  assert.equal(tomorrow.resolve(nextDay).value, "2026-12-29T09:00")
+  assert.equal(halfHour.resolve(sunday).value, "2026-12-28T00:30")
+  assert.equal(twoHours.resolve(nextDay).instant, nextDay - 1000 + 121 * 60_000)
 })

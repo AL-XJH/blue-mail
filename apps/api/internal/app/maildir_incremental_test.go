@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -383,7 +384,7 @@ func seedScanMailboxes(tb testing.TB, n int) (*App, string, []maildirMailbox, *a
 func BenchmarkMaildirScanTargets(b *testing.B) {
 	a, root, boxes, queries := seedScanMailboxes(b, 128)
 	for b.Loop() {
-		targets, err := a.maildirScanTargets(b.Context(), root, boxes)
+		targets, _, err := a.maildirScanTargets(b.Context(), root, boxes)
 		if err != nil || len(targets) != 2*len(boxes) {
 			b.Fatalf("targets=%d err=%v", len(targets), err)
 		}
@@ -393,7 +394,7 @@ func BenchmarkMaildirScanTargets(b *testing.B) {
 
 func TestMaildirScanTargetsBatchAcrossMailboxes(t *testing.T) {
 	a, root, boxes, queries := seedScanMailboxes(t, 129)
-	targets, err := a.maildirScanTargets(t.Context(), root, boxes)
+	targets, _, err := a.maildirScanTargets(t.Context(), root, boxes)
 	if err != nil || len(targets) != 2*len(boxes) || queries.Load() != 2 {
 		t.Fatalf("targets=%d queries=%d err=%v", len(targets), queries.Load(), err)
 	}
@@ -511,7 +512,7 @@ func BenchmarkMaildirPathLookup(b *testing.B) {
 	b.Run("new", func(b *testing.B) {
 		queries.Store(0)
 		for b.Loop() {
-			handled, err := a.syncExistingMaildirMessageState(ctx, mb, folder, "new.eml", "<missing@example.test>", false, false)
+			handled, err := a.syncExistingMaildirMessageState(ctx, maildirMailbox{ID: mb}, folder, "new.eml", "<missing@example.test>", false, false, nil)
 			if err != nil || handled {
 				b.Fatalf("handled=%t err=%v", handled, err)
 			}
@@ -820,5 +821,175 @@ func TestMaildirCleanupRechecksDestinationAfterWaitingForLock(t *testing.T) {
 	}
 	if got := trackedRawPath(t, a, id); got != moved {
 		t.Fatalf("tracked path = %q, want %q", got, moved)
+	}
+}
+
+func seedCatchAllScan(tb testing.TB, n int) (*App, string, *atomic.Int64) {
+	tb.Helper()
+	a, ctx, _ := benchSeed(tb, n)
+	stopTestWorkers(a)
+	root := tb.TempDir()
+	a.updateConfig(func(c *Config) { c.MaildirRoot = root; c.CatchAllEnabled = true })
+	dir := filepath.Join(root, "blue-mail.local", "__unregistered__", "Maildir", "new")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		tb.Fatal(err)
+	}
+	if _, err := a.db.Exec("UPDATE messages SET mailbox_id=NULL,folder_id=NULL,raw_path=?||id WHERE id LIKE 'bench-msg-%'", dir+"-other/"); err != nil {
+		tb.Fatal(err)
+	}
+	path := filepath.Join(dir, "known")
+	if _, err := a.db.Exec("UPDATE messages SET raw_path=? WHERE id='bench-msg-0'", path); err != nil {
+		tb.Fatal(err)
+	}
+	// A known file must be skipped before MIME parsing, even with a broken header.
+	if err := os.WriteFile(path, []byte("broken header\n"), 0600); err != nil {
+		tb.Fatal(err)
+	}
+	if _, err := a.db.Exec("DELETE FROM messages WHERE mailbox_id IS NOT NULL"); err != nil {
+		tb.Fatal(err)
+	}
+	if _, err := a.db.Exec("ANALYZE"); err != nil {
+		tb.Fatal(err)
+	}
+	if counts, err := a.syncMaildirOnceDetailed(ctx); err != nil || counts.FileErrors != 0 || counts.FilesScanned != 1 {
+		tb.Fatalf("counts=%+v err=%v", counts, err)
+	}
+	return a, dir, countMailQueries(tb, a)
+}
+
+func BenchmarkMaildirCatchAllIncremental(b *testing.B) {
+	a, dir, queries := seedCatchAllScan(b, 5000)
+	for b.Loop() {
+		a.maildirRuns = 1
+		delete(a.maildirDirs, dir)
+		counts, err := a.syncMaildirOnceDetailed(b.Context())
+		if err != nil || counts.FilesScanned != 1 || counts.FileErrors != 0 || counts.DirectoriesScanned != 1 {
+			b.Fatalf("counts=%+v err=%v", counts, err)
+		}
+	}
+	b.ReportMetric(float64(queries.Load())/float64(b.N), "queries/op")
+}
+
+func TestMaildirCatchAllIncrementalPaths(t *testing.T) {
+	a, dir, queries := seedCatchAllScan(t, 100)
+	for _, check := range []bool{false, true} {
+		q, args := a.catchAllPathsSQL([]string{dir, filepath.Join(filepath.Dir(dir), "cur")}, check)
+		var count int
+		if err := a.db.QueryRow("SELECT COUNT(*) FROM ("+q+")", args...).Scan(&count); err != nil || count != 1 {
+			t.Fatalf("check=%v paths=%d err=%v", check, count, err)
+		}
+	}
+	// An unchanged signature must not hide a missing tracked file.
+	if err := os.Remove(filepath.Join(dir, "known")); err != nil {
+		t.Fatal(err)
+	}
+	sig, err := statMaildirDirectory(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.maildirDirs[dir] = sig
+	queries.Store(0)
+	counts, err := a.syncMaildirOnceDetailed(t.Context())
+	if err != nil || counts.DirectoriesScanned != 1 || counts.Cleaned != 0 || queries.Load() > 7 {
+		t.Fatalf("counts=%+v queries=%d err=%v", counts, queries.Load(), err)
+	}
+}
+
+func TestMaildirCleanupDefersMoveIntoNewFolder(t *testing.T) {
+	a, _, fresh := prepareIncrementalMaildirTest(t)
+	stopTestWorkers(a)
+	ctx := t.Context()
+	old := writeIncrementalMaildirMessage(t, fresh, "new-folder-move", "<new-folder-move@example.test>")
+	if counts, err := a.syncMaildirOnceDetailed(ctx); err != nil || counts.Imported != 1 {
+		t.Fatalf("initial scan: %+v, %v", counts, err)
+	}
+	var id string
+	if err := a.db.QueryRowContext(ctx, "UPDATE messages SET updated_at='2000-01-01' WHERE raw_path=? RETURNING id", old).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	base := filepath.Dir(fresh)
+	tmp := filepath.Join(base, "tmp", filepath.Base(old))
+	if err := os.MkdirAll(filepath.Dir(tmp), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(old, tmp); err != nil {
+		t.Fatal(err)
+	}
+	forceDirectoryChange(t, fresh)
+	unlock := sync.OnceFunc(a.lockMaildirMessage(id))
+	type result struct {
+		counts maildirSyncCounts
+		err    error
+	}
+	done := make(chan result, 1)
+	go func() {
+		counts, err := a.syncMaildirOnceDetailed(ctx)
+		done <- result{counts, err}
+		close(done)
+	}()
+	defer func() { unlock(); <-done }()
+	waitForMaildirLockWaiters(t, a, id, 1)
+
+	// A client creates a folder after scan targets have already been selected.
+	dest := filepath.Join(maildirFolderPath(base, "New Project"), "cur")
+	if err := os.MkdirAll(dest, 0700); err != nil {
+		t.Fatal(err)
+	}
+	moved := filepath.Join(dest, filepath.Base(old)+maildirFlagSeparator()+"S")
+	if err := os.Rename(tmp, moved); err != nil {
+		t.Fatal(err)
+	}
+	forceDirectoryChange(t, base)
+	unlock()
+	if got := <-done; got.err != nil || got.counts.Cleaned != 0 {
+		t.Fatalf("cleanup during move to new folder: %+v, %v", got.counts, got.err)
+	}
+	if counts, err := a.syncMaildirOnceDetailed(ctx); err != nil || counts.Updated != 1 || counts.Imported != 0 {
+		t.Fatalf("retry after discovering new folder: %+v, %v", counts, err)
+	}
+	if got := trackedRawPath(t, a, id); got != moved {
+		t.Fatalf("tracked path = %q, want %q", got, moved)
+	}
+}
+
+func TestTrackedMaildirCancellationRetriesUnfinishedDirectory(t *testing.T) {
+	a, mb, dir := prepareIncrementalMaildirTest(t)
+	stopTestWorkers(a)
+	events, stop := a.subscribeSyncEvents(mb.UserID)
+	defer stop()
+	other, stopOther := a.subscribeSyncEvents("unrelated")
+	defer stopOther()
+	// ReadDir is ordered by name. Pause at the second file after importing the first.
+	writeIncrementalMaildirMessage(t, dir, "000-first", "<first@example.test>")
+	writeIncrementalMaildirMessage(t, dir, "100.mail_waiting.blocked", "<second@example.test>")
+	writeIncrementalMaildirMessage(t, dir, "200-last", "<last@example.test>")
+	unlock := sync.OnceFunc(a.lockMaildirMessage("mail_waiting"))
+	defer unlock()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	var counts maildirSyncCounts
+	go func() {
+		var err error
+		counts, err = a.syncMaildirOnceTracked(ctx, time.Second)
+		done <- err
+	}()
+	waitForMaildirLockWaiters(t, a, "mail_waiting", 1)
+	cancel()
+	unlock()
+	if err := <-done; err != context.Canceled || counts.Imported != 1 || counts.FileErrors != 0 {
+		t.Errorf("interrupted scan: %+v err=%v", counts, err)
+	}
+	if len(events) != 1 || len(other) != 0 {
+		t.Errorf("SSE owner=%d other=%d", len(events), len(other))
+	}
+	retry, err := a.syncMaildirOnceDetailed(t.Context())
+	if err != nil || retry.Imported != 2 || retry.FileErrors != 0 {
+		t.Errorf("retry: %+v err=%v", retry, err)
+	}
+	for _, header := range []string{"<first@example.test>", "<second@example.test>", "<last@example.test>"} {
+		if n := messageCountByID(t, a, mb.ID, header); n != 1 {
+			t.Errorf("%s copies=%d", header, n)
+		}
 	}
 }

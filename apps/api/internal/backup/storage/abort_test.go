@@ -8,7 +8,7 @@ import (
 )
 
 func TestMultipartAbortNeverDeletesCompletedObjects(t *testing.T) {
-	for _, status := range []int{204, 404, 403, 202, 302} {
+	for _, status := range []int{204, 404, 403, 200, 202, 302} {
 		t.Run(http.StatusText(status), func(t *testing.T) {
 			requests := 0
 			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

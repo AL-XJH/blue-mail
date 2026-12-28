@@ -6,8 +6,8 @@ import { usePageVisible } from "@/hooks/use-page-visible"
 export function useRetryAfter() {
   const [deadline, setDeadline] = React.useState(0)
   const [now, setNow] = React.useState(Date.now)
-  const visible = usePageVisible(() => setNow(Date.now()))
   const remaining = Math.max(0, Math.ceil((deadline - now) / 1000))
+  const visible = usePageVisible(() => setNow(Date.now()), remaining > 0)
   React.useEffect(() => {
     if (!visible || !remaining) return
     const timer = window.setTimeout(

@@ -629,7 +629,9 @@ export type MailTemplate = {
   subject: string
   bodyText: string
   bodyHtml: string
-  updatedAt: string
+  updatedAt: string | null
+  revision: string
+  customized: boolean
 }
 export type MailboxApplyOptions = {
   enabled: boolean
@@ -866,12 +868,14 @@ export type RegisterPayload = {
 }
 export type RegistrationInvite = {
   id: string
+  revision: string
   code: string
   maxUses: number
   usedCount: number
   remainingUses: number
   permissionGroupIds: string[]
   permissionGroups: PermissionGroupSummary[]
+  unavailableGroupIds?: string[]
   createdByEmail?: string
   createdAt: string
 }
@@ -1011,6 +1015,7 @@ export type BackupUploadJob = {
   retention?: { destinationId: string; deleted: number; errorCode?: string }[]
   pruned?: Record<string, { state: "pending" | "deleted" | "missing"; at: string; jobId: string }>
   restore?: {
+    discoveryEntryId?: string
     sourceJobId: string
     destinationId: string
     ready: boolean

@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
@@ -10,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
@@ -436,12 +438,15 @@ func BenchmarkStatsIndexAB(b *testing.B) {
 			}
 		})
 	}
+	if _, err := a.db.ExecContext(ctx, `DROP INDEX idx_messages_mailbox_usage`); err != nil {
+		b.Fatal(err)
+	}
 	phase("1_no_index")
-	if _, err := a.db.ExecContext(ctx, `CREATE INDEX idx_ab_cover ON messages(mailbox_id, folder_id, is_read, size_bytes)`); err != nil {
+	if _, err := a.db.ExecContext(ctx, mailboxUsageIndex); err != nil {
 		b.Fatal(err)
 	}
 	phase("2_with_index")
-	if _, err := a.db.ExecContext(ctx, `DROP INDEX idx_ab_cover`); err != nil {
+	if _, err := a.db.ExecContext(ctx, `DROP INDEX idx_messages_mailbox_usage`); err != nil {
 		b.Fatal(err)
 	}
 	phase("3_no_index_again")
@@ -558,6 +563,109 @@ func TestMailboxStatsFolderSources(t *testing.T) {
 		}
 		if sidebar != 1 || stats != 1 {
 			t.Errorf("folder %s appears %d/%d times", tc.name, sidebar, stats)
+		}
+	}
+}
+
+func BenchmarkLocalFolderPage(b *testing.B) {
+	for _, source := range []string{"local", "mixed"} {
+		b.Run(source, func(b *testing.B) {
+			const size = 8000
+			var a *App
+			var mb string
+			want := size
+			if source == "local" {
+				a, _, mb = benchSeed(b, size)
+			} else {
+				a, _, mb, _ = seedAttachmentTotals(b, size, 101)
+				want = size/2 - 1
+			}
+			stopTestWorkers(a)
+			folder, err := a.ensureFolder(b.Context(), mb, "large")
+			if err != nil {
+				b.Fatal(err)
+			}
+			if _, err := a.db.Exec("UPDATE messages SET folder_id=? WHERE mailbox_id=? AND id LIKE 'bench-msg-%'", folder, mb); err != nil {
+				b.Fatal(err)
+			}
+			if _, err := a.db.Exec("ANALYZE"); err != nil {
+				b.Fatal(err)
+			}
+			user := benchUser(b, a)
+			req := benchHandlerReq(b, user, "/api/mail/messages?mailboxId="+mb+"&folder=large")
+			queries := countMailQueries(b, a)
+			b.Run("page", func(b *testing.B) {
+				queries.Store(0)
+				var rec *httptest.ResponseRecorder
+				for b.Loop() {
+					rec = httptest.NewRecorder()
+					a.handleMailMessages(rec, req)
+					if rec.Code != 200 {
+						b.Fatal(rec.Code)
+					}
+				}
+				var page mailMessagePage
+				if err := json.Unmarshal(rec.Body.Bytes(), &page); err != nil || page.TotalCount != want || len(page.Items) != mailMessagesPageSize || page.NextCursor == "" {
+					b.Fatalf("total=%d want=%d size=%d err=%v", page.TotalCount, want, len(page.Items), err)
+				}
+				b.ReportMetric(float64(queries.Load())/float64(b.N), "queries/op")
+			})
+			for _, tc := range []struct{ name, pred string }{
+				{"exists", "NOT EXISTS (SELECT 1 FROM external_imap_messages em WHERE em.local_message_id=m.id)"},
+				{"indexed", localListMessageSQLite},
+			} {
+				b.Run(tc.name, func(b *testing.B) {
+					for b.Loop() {
+						var n int
+						if err := a.db.QueryRow("SELECT COUNT(*) FROM messages m WHERE m.mailbox_id=? AND m.folder_id=? AND "+tc.pred, mb, folder).Scan(&n); err != nil || n != want {
+							b.Fatalf("count=%d want=%d err=%v", n, want, err)
+						}
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestLocalListSkipsRepeatedImportLookups(t *testing.T) {
+	a, ctx, mb, _ := seedAttachmentTotals(t, 80, 1)
+	for _, clause := range []string{localListMessageSQLite, a.localStatsMessageSQL()} {
+		plan := messageSearchPlan(t, a, mb, " AND "+clause, nil)
+		if strings.Contains(plan, "CORRELATED") || !strings.Contains(plan, "FOR IN-OPERATOR") {
+			t.Fatal(plan)
+		}
+	}
+	// Repeated mappings, one message belonging to another mailbox, and a remote
+	// message without a local copy must not affect this folder's total.
+	if _, err := a.db.ExecContext(ctx, `INSERT INTO external_imap_messages(account_id,remote_folder,uid_validity,uid,local_message_id,created_at,updated_at)
+ VALUES ('stats-remote','other',1,1,'','','')`); err != nil {
+		t.Fatal(err)
+	}
+	user := benchUser(t, a)
+	for _, tc := range []struct {
+		name  string
+		total int
+	}{{"mixed", 39}, {"local", 79}} {
+		if tc.name == "local" {
+			if _, err := a.db.Exec("DELETE FROM external_imap_messages"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		req := benchHandlerReq(t, user, "/api/mail/messages?limit=20")
+		rec := httptest.NewRecorder()
+		a.respondMailMessageList(rec, req, nil, "m.mailbox_id=? AND m.id LIKE 'bench-msg-%'", []any{mb})
+		var page mailMessagePage
+		if err := json.Unmarshal(rec.Body.Bytes(), &page); err != nil || rec.Code != 200 || page.TotalCount != tc.total || len(page.Items) != 20 || page.NextCursor == "" {
+			t.Fatalf("%s code=%d total=%d size=%d err=%v", tc.name, rec.Code, page.TotalCount, len(page.Items), err)
+		}
+		for i, item := range page.Items {
+			step := 1
+			if tc.name == "mixed" {
+				step = 2
+			}
+			if item.ID != fmt.Sprintf("bench-msg-%d", 79-step*i) {
+				t.Fatalf("%s item %d=%s", tc.name, i, item.ID)
+			}
 		}
 	}
 }

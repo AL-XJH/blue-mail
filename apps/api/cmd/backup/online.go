@@ -128,9 +128,44 @@ func runCreateOnline(ctx context.Context, args []string, stdout, stderr io.Write
 	}); err != nil {
 		return err
 	}
-	summary := prepared.Report.Summary
-	_, err = fmt.Fprintf(stdout, "Encrypted online DATA snapshot created; no services were stopped.\nCaptured messages=%d drafts=%d attachments=%d unindexed=%d dkim_keys=%d attempts=%d external_cached_only=%d\nPostfix queue, deployment secrets and remote-only IMAP content are NOT included.\nExternal cached-only records include database/attachment data, not original upstream MIME.\nUnindexed delivery candidates remain quarantined for restore reconciliation.\nKeep this receipt separately trusted: sha256=%s\n", summary.Messages, summary.Drafts, summary.Attachments, summary.Unindexed, summary.DKIMKeys, summary.Attempts, summary.ExternalCachedMessagesOnly, hex.EncodeToString(digest.Sum(nil)))
+	_, err = io.WriteString(stdout, snapshotReceipt(&prepared.Report.Summary, hex.EncodeToString(digest.Sum(nil)), isReportTerminal(stdout)))
 	return err
+}
+
+// Offline snapshots have no collection summary. Preserve the existing lines for
+// redirected output, including the last sha256= field consumed by scripts.
+func snapshotReceipt(summary *app.OnlineBackupSummary, digest string, terminal bool) string {
+	if !terminal {
+		if summary == nil {
+			return "Encrypted offline DATA snapshot created; deployment secrets and Postfix queue are NOT included.\nKeep this receipt separately trusted: sha256=" + digest + "\n"
+		}
+		return fmt.Sprintf("Encrypted online DATA snapshot created; no services were stopped.\n"+
+			"Captured messages=%d drafts=%d attachments=%d unindexed=%d dkim_keys=%d attempts=%d external_cached_only=%d\n"+
+			"Postfix queue, deployment secrets and remote-only IMAP content are NOT included.\n"+
+			"External cached-only records include database/attachment data, not original upstream MIME.\n"+
+			"Unindexed delivery candidates remain quarantined for restore reconciliation.\n"+
+			"Keep this receipt separately trusted: sha256=%s\n", summary.Messages, summary.Drafts, summary.Attachments, summary.Unindexed, summary.DKIMKeys, summary.Attempts, summary.ExternalCachedMessagesOnly, digest)
+	}
+	receipt := "\nStore this receipt in a separate trusted location.\nsha256=" + digest + "\n"
+	if summary == nil {
+		return "Encrypted offline data snapshot created.\nDeployment secrets and the Postfix queue are NOT included.\n" + receipt
+	}
+	return fmt.Sprintf(`Encrypted online data snapshot created. No services were stopped.
+
+  Messages                %10d
+  Drafts                  %10d
+  Attachments             %10d
+  Unindexed candidates    %10d
+  DKIM keys               %10d
+  External cached only    %10d
+  Capture attempts        %10d
+
+Snapshot scope
+  Deployment secrets, the Postfix queue and remote-only IMAP are NOT included.
+  Cached external records include database entries and attachments only.
+  Original upstream MIME is excluded from those records.
+  Unindexed deliveries remain quarantined for restore reconciliation.
+`, summary.Messages, summary.Drafts, summary.Attachments, summary.Unindexed, summary.DKIMKeys, summary.ExternalCachedMessagesOnly, summary.Attempts) + receipt
 }
 
 var nativeDSNEnvPattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,127}$`)

@@ -2,14 +2,18 @@ package app
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"io"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 var testAvatarPNG, _ = base64.StdEncoding.DecodeString("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")
@@ -135,5 +139,128 @@ func TestAvatarRejectsOversizedUpload(t *testing.T) {
 	}
 	if strings.Contains(resp.Header.Get("Content-Type"), "json") {
 		// response body is consumed by the helper; status is the contract.
+	}
+}
+
+func TestProfileImageRevalidation(t *testing.T) {
+	a := newTestApp(t)
+	user, _ := defaultAdminUserAndMailbox(t, a)
+	ctx := context.WithValue(t.Context(), userContextKey, user)
+	ico := []byte{0, 0, 1, 0, 1, 0, 16, 16, 0, 0, 1, 0, 32, 0, 1, 0, 0, 0, 22, 0, 0, 0, 0x42}
+	for _, tc := range []struct {
+		name, path string
+		data       []byte
+		get        http.HandlerFunc
+	}{
+		{"avatar", a.avatarPath(user.ID), testAvatarPNG, a.handleGetAvatar},
+		{"favicon", a.faviconPath(), ico, a.handleGetFavicon},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := os.MkdirAll(filepath.Dir(tc.path), 0700); err != nil {
+				t.Fatal(err)
+			}
+			stamp := time.Unix(1700000000, 0).UTC()
+			put := func(data []byte) {
+				t.Helper()
+				if err := os.WriteFile(tc.path, data, 0600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chtimes(tc.path, stamp, stamp); err != nil {
+					t.Fatal(err)
+				}
+			}
+			get := func(tag string) *httptest.ResponseRecorder {
+				req := httptest.NewRequestWithContext(ctx, "GET", "/", nil)
+				if tag != "" {
+					req.Header.Set("If-None-Match", tag)
+				}
+				req.Header.Set("If-Modified-Since", stamp.Format(http.TimeFormat))
+				w := httptest.NewRecorder()
+				tc.get(w, req)
+				return w
+			}
+			put(tc.data)
+			first := get("")
+			tag := first.Header().Get("ETag")
+			if first.Code != 200 || tag == "" || !strings.Contains(first.Header().Get("Cache-Control"), "no-cache") {
+				t.Fatalf("first status=%d tag=%q cache=%q", first.Code, tag, first.Header().Get("Cache-Control"))
+			}
+			if w := get(tag); w.Code != 304 || w.Body.Len() != 0 {
+				t.Fatalf("unchanged status=%d", w.Code)
+			}
+			next := bytes.Clone(tc.data)
+			next[len(next)-1] ^= 1
+			put(next)
+			if w := get(tag); w.Code != 200 || w.Header().Get("ETag") == tag || !bytes.Equal(w.Body.Bytes(), next) {
+				t.Fatalf("replacement status=%d", w.Code)
+			}
+		})
+	}
+}
+
+func TestAvatarRejectsInvalidStoredData(t *testing.T) {
+	a := newTestApp(t)
+	user, _ := defaultAdminUserAndMailbox(t, a)
+	ctx := context.WithValue(t.Context(), userContextKey, user)
+	path := a.avatarPath(user.ID)
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, data := range [][]byte{[]byte("<html>invalid</html>"), append(bytes.Clone(testAvatarPNG), make([]byte, maxAvatarBytes)...)} {
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		w := httptest.NewRecorder()
+		a.handleGetAvatar(w, httptest.NewRequestWithContext(ctx, "GET", "/", nil))
+		if w.Code != 404 || bytes.Contains(w.Body.Bytes(), data) {
+			t.Fatalf("invalid stored avatar status=%d", w.Code)
+		}
+	}
+}
+
+func BenchmarkAvatarConditional(b *testing.B) {
+	a := &App{}
+	a.setConfig(Config{DataDir: b.TempDir()})
+	user := &User{ID: "reader"}
+	path := a.avatarPath(user.ID)
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		b.Fatal(err)
+	}
+	// Exercise the full content hash even when ServeContent can omit the body.
+	data := make([]byte, maxAvatarBytes)
+	copy(data, testAvatarPNG)
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		b.Fatal(err)
+	}
+	ctx := context.WithValue(b.Context(), userContextKey, user)
+	req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/api/me/avatar", nil)
+	first := httptest.NewRecorder()
+	a.handleGetAvatar(first, req)
+	if first.Code != 200 || first.Header().Get("ETag") == "" {
+		b.Fatal("missing avatar")
+	}
+	req.Header.Set("If-None-Match", first.Header().Get("ETag"))
+	b.SetBytes(int64(len(data)))
+	for b.Loop() {
+		rec := httptest.NewRecorder()
+		a.handleGetAvatar(rec, req)
+		if rec.Code != http.StatusNotModified || rec.Body.Len() != 0 {
+			b.Fatal("invalid conditional response")
+		}
+	}
+}
+
+func TestReadSizedImageRejectsSizeChanges(t *testing.T) {
+	for _, tc := range []struct {
+		body  string
+		size  int64
+		valid bool
+	}{
+		{"abc", 3, true}, {"abc", 2, false}, {"abc", 4, false}, {"abcd", 4, false}, {"", 0, false}, {"", 1, false},
+	} {
+		data, err := readSizedImage(strings.NewReader(tc.body), tc.size, 3)
+		if tc.valid && (err != nil || string(data) != tc.body) || !tc.valid && (err != os.ErrNotExist || data != nil) {
+			t.Fatalf("length=%d declared=%d data=%q err=%v", len(tc.body), tc.size, data, err)
+		}
 	}
 }

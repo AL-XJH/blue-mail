@@ -1,15 +1,17 @@
 import * as React from "react"
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
+import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
+import { useSearchParams } from "react-router-dom"
 import { Copy, RefreshCcw } from "lucide-react"
 import { api, type AdminDeliveryQueueItem } from "@/lib/api"
 import { uiMessage, uiText, useLanguage as useUiLanguage } from "@/lib/language"
+import { authSessionGeneration, useAuthSession } from "@/lib/auth-session"
 import { refreshAfterWrite } from "@/lib/query-cache"
 import { ApiError, deliveryErrorMessage, errorMessage } from "@/lib/ui-errors"
 import { copyToClipboard } from "@/lib/clipboard"
 import { cn, formatDate, formatDateTime } from "@/lib/utils"
 import { destructiveOutlineClass } from "@/components/admin-config"
 import { Input } from "@/components/ui/input"
-import { Empty, PaginationBar } from "@/components/admin-fields"
+import { Empty, ListSkeleton, PaginationBar } from "@/components/admin-fields"
 import { ConfirmDialog } from "@/components/confirm-dialog"
 import { StatusBadge, type StatusTone } from "@/components/status-badge"
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog"
@@ -39,6 +41,17 @@ import { toast } from "@/hooks/use-toast"
 // 避免视图自己推导 status 后渲染出必然被服务端拒绝的按钮。
 const cancellable = (item: AdminDeliveryQueueItem) => item.cancelable === true
 const retryable = (item: AdminDeliveryQueueItem) => item.retryable === true
+
+function sameAttempt(current: AdminDeliveryQueueItem, reviewed: AdminDeliveryQueueItem) {
+  return (
+    current.queueType === reviewed.queueType &&
+    current.id === reviewed.id &&
+    current.status === reviewed.status &&
+    current.attemptCount === reviewed.attemptCount &&
+    current.updatedAt === reviewed.updatedAt &&
+    current.createdAt === reviewed.createdAt
+  )
+}
 
 function queueTone(status: string): StatusTone {
   if (status === "failed") return "danger"
@@ -210,20 +223,73 @@ function TaskDetail({ item }: { item: AdminDeliveryQueueItem }) {
   )
 }
 
-export default function AdminDeliveryQueueSection({
-  canUpdate,
+// 输入草稿不影响过滤条件，提交时才更新队列和分页。
+function QueueSearch({
   enabled,
+  queueId,
+  onSearch,
 }: {
-  canUpdate: boolean
   enabled: boolean
+  queueId: string
+  onSearch: (id: string) => void
 }) {
+  const [idDraft, setIdDraft] = React.useState(queueId)
+  React.useEffect(() => setIdDraft(queueId), [queueId])
+  return (
+    <form
+      className="flex flex-wrap items-center gap-2"
+      role="search"
+      onSubmit={(event) => {
+        event.preventDefault()
+        const id = idDraft.trim()
+        if (id && enabled) onSearch(id)
+      }}
+    >
+      <Input
+        className="h-8 min-w-36 flex-1"
+        aria-label={uiText("任务 ID")}
+        placeholder={uiText("输入完整任务 ID，查询所有类型和状态")}
+        autoComplete="off"
+        value={idDraft}
+        onChange={(event) => setIdDraft(event.target.value)}
+      />
+      <Button size="sm" type="submit" disabled={!idDraft.trim() || !enabled}>
+        {uiText("查询任务")}
+      </Button>
+      {queueId && (
+        <Button
+          variant="outline"
+          size="sm"
+          type="button"
+          onClick={() => {
+            setIdDraft("")
+            onSearch("")
+          }}
+        >
+          {uiText("返回筛选列表")}
+        </Button>
+      )}
+    </form>
+  )
+}
+
+type QueueProps = { canUpdate: boolean; enabled: boolean }
+
+export default function AdminDeliveryQueueSection(props: QueueProps) {
+  const { generation } = useAuthSession()
+  // 更换账号后不能继承打开的详情或取消确认，即使新账号也能管理同一任务。
+  return <QueueView key={generation} {...props} generation={generation} />
+}
+
+function QueueView({ canUpdate, enabled, generation }: QueueProps & { generation: number }) {
   useUiLanguage()
 
   const qc = useQueryClient()
+  const [params, setParams] = useSearchParams()
   const [type, setType] = React.useState("all")
   const [view, setView] = React.useState("failed")
-  const [queueId, setQueueId] = React.useState("")
-  const [idDraft, setIdDraft] = React.useState("")
+  const queueId = params.get("queueId")?.trim() || ""
+  const sendLookup = !!queueId && params.get("queueType") === "send"
   const [listPage, setPage] = React.useState(1)
   // 同一 ID 在每种队列至多命中一次，查询期间保留原筛选页码。
   const page = queueId ? 1 : listPage
@@ -235,9 +301,14 @@ export default function AdminDeliveryQueueSection({
   })
   const limit = 50
   // 每次只刷新当前页。筛选条件和页码共同区分缓存，翻回已访问页时可以复用结果。
-  const filter = queueId ? { queueId } : { queueType: type, ...queueFilter(view) }
+  const filter = queueId
+    ? sendLookup
+      ? { queueId, queueType: "send" }
+      : { queueId }
+    : { queueType: type, ...queueFilter(view) }
+  const queryKey = ["admin", "delivery-queue", filter, page] as const
   const queue = useQuery({
-    queryKey: ["admin", "delivery-queue", filter, page],
+    queryKey,
     queryFn: ({ signal }) => api.adminDeliveryQueue({ ...filter, page, limit }, signal),
     enabled,
     refetchInterval: enabled && isVisible && autoRefresh && !detail ? 15000 : false,
@@ -252,41 +323,78 @@ export default function AdminDeliveryQueueSection({
     if (lastPage !== undefined && page > lastPage) setPage(lastPage)
   }, [lastPage, page])
   const [confirmCancel, setConfirmCancel] = React.useState<AdminDeliveryQueueItem | null>(null)
-  // 写入后等当前页回查完成再开放操作。状态或租约已变化时也要刷新，避免反复提交过期任务。
-  function refreshQueue() {
-    return refreshAfterWrite(qc, ["admin", "delivery-queue"])
+  // 浏览器前进或后退可能改变精确查询，此时关闭上一个查询的详情与确认。
+  React.useLayoutEffect(() => {
+    setDetail(null)
+    setConfirmCancel(null)
+  }, [queueId, sendLookup])
+  // 跨页共享写入状态。离线也只尝试一次，不能在恢复连接后自动重发或取消任务。
+  const writes = { mutationKey: ["admin-delivery-queue-write"] }
+  const pending = useIsMutating(writes) > 0
+  const unavailable = !enabled || !canUpdate || !queue.isSuccess || queue.fetchStatus !== "idle"
+  type QueueWrite = {
+    item: AdminDeliveryQueueItem
+    retry: boolean
+    session: number
+    key: typeof queryKey
   }
-  function handleWriteError(title: string, error: unknown) {
-    toast({ title: uiText(title), description: errorMessage(error), variant: "destructive" })
-    if (error instanceof ApiError && (error.status === 404 || error.status === 409)) {
+  const write = useMutation({
+    ...writes,
+    networkMode: "always",
+    retry: false,
+    gcTime: 0,
+    mutationFn: ({ item, retry, session, key }: QueueWrite) => {
+      if (session !== authSessionGeneration()) throw new ApiError(401, "unauthorized")
+      // 自动刷新可以先更新缓存，随后 React 才收到通知。按提交时所在页核对任务及租约。
+      const state = qc.getQueryState<Awaited<ReturnType<typeof api.adminDeliveryQueue>>>(key)
+      const current = state?.data?.items.find((row) => sameAttempt(row, item))
+      if (
+        !current ||
+        state?.status !== "success" ||
+        state.fetchStatus !== "idle" ||
+        state.isInvalidated ||
+        !(retry ? retryable(current) : cancellable(current))
+      )
+        throw new ApiError(409, "任务状态已变化，请刷新后重新核对。")
+      return retry
+        ? api.retryAdminDeliveryQueue(item.queueType, item.id)
+        : api.cancelAdminDeliveryQueue(item.queueType, item.id)
+    },
+    onSettled: (_, error, { retry, item, session }) => {
+      if (session !== authSessionGeneration()) return
+      if (error) {
+        toast({
+          title: uiText(retry ? "重试失败" : "取消失败"),
+          description: errorMessage(error),
+          variant: "destructive",
+        })
+        // 请求超时、回执丢失也可能已经执行。先同步列表，再允许操作。
+        if (
+          error instanceof ApiError &&
+          error.status >= 400 &&
+          error.status < 500 &&
+          ![404, 408, 409].includes(error.status)
+        )
+          return
+      } else {
+        toast({ title: uiText(retry ? "已重新加入队列" : "任务已取消") })
+      }
       setConfirmCancel(null)
-      return refreshQueue()
-    }
+      if (item.queueType === "send") {
+        // 发信重试与取消同时写入审计，用户侧的队列及该任务的时间线也会变化。
+        void refreshAfterWrite(qc, ["admin", "send-audit"])
+        void refreshAfterWrite(qc, ["send-queue"])
+        void refreshAfterWrite(qc, ["send-queue-audit", item.id])
+      }
+      return refreshAfterWrite(qc, ["admin", "delivery-queue"])
+    },
+  })
+  function submit(item: AdminDeliveryQueueItem, retry: boolean) {
+    if (!unavailable && !qc.isMutating(writes))
+      write.mutate({ item, retry, session: generation, key: queryKey })
   }
-  const retry = useMutation({
-    mutationFn: (item: AdminDeliveryQueueItem) =>
-      api.retryAdminDeliveryQueue(item.queueType, item.id),
-    onSuccess: () => {
-      toast({ title: uiText("已重新加入队列") })
-      return refreshQueue()
-    },
-    onError: (error) => handleWriteError("重试失败", error),
-  })
-  const cancel = useMutation({
-    mutationFn: (item: AdminDeliveryQueueItem) =>
-      api.cancelAdminDeliveryQueue(item.queueType, item.id),
-    onSuccess: () => {
-      setConfirmCancel(null)
-      toast({ title: uiText("任务已取消") })
-      return refreshQueue()
-    },
-    onError: (error) => handleWriteError("取消失败", error),
-  })
-  const pending = retry.isPending || cancel.isPending
-  const currentCancel =
-    confirmCancel &&
-    items.find((item) => item.queueType === confirmCancel.queueType && item.id === confirmCancel.id)
-  const canCancel = canUpdate && !queue.isError && !!currentCancel && cancellable(currentCancel)
+  const currentCancel = confirmCancel && items.find((item) => sameAttempt(item, confirmCancel))
+  const canCancel = !unavailable && !!currentCancel && cancellable(currentCancel)
   const detailTrigger = React.useRef<HTMLButtonElement>(null)
   function taskLink(item: AdminDeliveryQueueItem) {
     return (
@@ -314,7 +422,7 @@ export default function AdminDeliveryQueueSection({
           <div className="grid flex-1 grid-cols-2 gap-3 sm:flex sm:items-center">
             <Select
               disabled={!!queueId}
-              value={queueId ? "all" : type}
+              value={sendLookup ? "send" : queueId ? "all" : type}
               onValueChange={(value) => {
                 setType(value)
                 if (
@@ -388,45 +496,26 @@ export default function AdminDeliveryQueueSection({
             {queue.isFetching ? uiText("刷新中...") : uiText("刷新")}
           </Button>
         </div>
-        <form
-          className="flex flex-wrap items-center gap-2"
-          role="search"
-          onSubmit={(event) => {
-            event.preventDefault()
-            const id = idDraft.trim()
-            if (!id) return
-            if (queueId === id) void queue.refetch({ cancelRefetch: false })
-            setQueueId(id)
+        <QueueSearch
+          enabled={enabled}
+          queueId={queueId}
+          onSearch={(id) => {
+            if (id === queueId && !sendLookup) {
+              void queue.refetch({ cancelRefetch: false })
+              return
+            }
+            const next = new URLSearchParams(params)
+            next.delete("queueType")
+            if (id) next.set("queueId", id)
+            else next.delete("queueId")
+            setParams(next)
           }}
-        >
-          <Input
-            className="h-8 min-w-36 flex-1"
-            aria-label={uiText("任务 ID")}
-            placeholder={uiText("输入完整任务 ID，查询所有类型和状态")}
-            autoComplete="off"
-            value={idDraft}
-            onChange={(event) => setIdDraft(event.target.value)}
-          />
-          <Button size="sm" type="submit" disabled={!idDraft.trim() || !enabled}>
-            {uiText("查询任务")}
-          </Button>
-          {queueId && (
-            <Button
-              variant="outline"
-              size="sm"
-              type="button"
-              onClick={() => {
-                setIdDraft("")
-                setQueueId("")
-              }}
-            >
-              {uiText("返回筛选列表")}
-            </Button>
-          )}
-        </form>
+        />
         {queueId && (
           <p role="status" className="text-sm text-muted-foreground wrap-anywhere">
-            {uiText("正在查看所有类型和状态下的任务 {0}", [queueId])}
+            {uiText(sendLookup ? "正在查看发信任务 {0}" : "正在查看所有类型和状态下的任务 {0}", [
+              queueId,
+            ])}
           </p>
         )}
         {queue.data?.truncated && (
@@ -471,8 +560,8 @@ export default function AdminDeliveryQueueSection({
                     <Button
                       size="sm"
                       variant="outline"
-                      onClick={() => retry.mutate(item)}
-                      disabled={pending || queue.isError}
+                      onClick={() => submit(item, true)}
+                      disabled={pending || unavailable}
                     >
                       {uiText("重试")}
                     </Button>
@@ -483,7 +572,7 @@ export default function AdminDeliveryQueueSection({
                       variant="outline"
                       className={destructiveOutlineClass}
                       onClick={() => setConfirmCancel(item)}
-                      disabled={pending || queue.isError}
+                      disabled={pending || unavailable}
                     >
                       {uiText("取消")}
                     </Button>
@@ -538,8 +627,8 @@ export default function AdminDeliveryQueueSection({
                         <Button
                           size="sm"
                           variant="outline"
-                          onClick={() => retry.mutate(item)}
-                          disabled={pending || queue.isError}
+                          onClick={() => submit(item, true)}
+                          disabled={pending || unavailable}
                         >
                           {uiText("重试")}
                         </Button>
@@ -550,7 +639,7 @@ export default function AdminDeliveryQueueSection({
                           variant="outline"
                           className={destructiveOutlineClass}
                           onClick={() => setConfirmCancel(item)}
-                          disabled={pending || queue.isError}
+                          disabled={pending || unavailable}
                         >
                           {uiText("取消")}
                         </Button>
@@ -562,10 +651,10 @@ export default function AdminDeliveryQueueSection({
             </TableBody>
           </Table>
         )}
-        {queue.isLoading && <Empty text={uiText("加载中...")} />}
+        {queue.isLoading && <ListSkeleton />}
         {!queue.isLoading && queue.isError && items.length === 0 && (
           <div role="alert">
-            <Empty text={uiText("无法加载队列任务，请刷新重试")} />
+            <Empty state="error" text={uiText("无法加载队列任务，请刷新重试")} />
           </div>
         )}
         {!queue.isLoading && !queue.isError && items.length === 0 && (
@@ -633,7 +722,13 @@ export default function AdminDeliveryQueueSection({
       </Dialog>
       <ConfirmDialog
         open={!!confirmCancel}
-        title={uiText(canCancel || pending ? "取消这个任务？" : "任务状态已变化，暂时无法取消")}
+        title={uiText(
+          pending || canCancel
+            ? "取消这个任务？"
+            : queue.isFetching
+              ? "正在核对任务状态…"
+              : "任务状态已变化，暂时无法取消"
+        )}
         description={
           canCancel || pending
             ? uiMessage(
@@ -647,12 +742,12 @@ export default function AdminDeliveryQueueSection({
         cancelText="返回"
         confirmText="取消任务"
         destructive
-        pending={cancel.isPending}
+        pending={pending}
         onOpenChange={(open) => {
           if (!open) setConfirmCancel(null)
         }}
         onConfirm={() => {
-          if (canCancel && currentCancel && !pending) cancel.mutate(currentCancel)
+          if (canCancel && currentCancel && !pending) submit(currentCancel, false)
         }}
       />
     </Card>

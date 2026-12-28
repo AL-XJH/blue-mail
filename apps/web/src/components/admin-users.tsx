@@ -3,10 +3,10 @@ import { newPasswordProblem } from "@/lib/validation"
 import { NewPasswordInput } from "@/components/new-password-input"
 import { localizePermissionInfo, permissionMessages } from "@/lib/permission-translations"
 import { uiMessage, uiText, useLanguage as useUiLanguage } from "@/lib/language"
-import { errorMessage } from "@/lib/ui-errors"
+import { ApiError, errorMessage } from "@/lib/ui-errors"
 import { useDebouncedValue } from "@/lib/use-debounced-value"
 import * as React from "react"
-import { useQuery, useQueryClient } from "@tanstack/react-query"
+import { useIsMutating, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query"
 import {
   CheckCircle2,
   Circle,
@@ -22,6 +22,7 @@ import { cn, formatDateTime } from "@/lib/utils"
 import { useMinSpin } from "@/lib/use-min-spin"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
+import { NativeSelect } from "@/components/ui/native-select"
 import { Label } from "@/components/ui/label"
 import { Badge } from "@/components/ui/badge"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
@@ -61,7 +62,6 @@ import { ConfirmDialog } from "@/components/confirm-dialog"
 import {
   groupPermissionCatalog,
   paginateSlice,
-  type PendingConfirm,
   permissionLimitText as limitText,
 } from "@/components/admin-config"
 import { StatusBadge } from "@/components/status-badge"
@@ -70,9 +70,69 @@ import { toast } from "@/hooks/use-toast"
 import { hasPermission } from "@/lib/permissions"
 import type { User } from "@/lib/api-types"
 import { authSessionGeneration } from "@/lib/auth-session"
+import { refreshAfterWrite } from "@/lib/query-cache"
 import { cacheCreatedUser, invalidateAdmin } from "@/lib/admin-cache"
-import { Empty, PaginationBar } from "@/components/admin-fields"
+import { Empty, ListSkeleton, PaginationBar } from "@/components/admin-fields"
 import { Field, SelectField } from "@/components/admin-form-fields"
+
+function userWriteFailure(qc: QueryClient, error: Error, title: string, generation?: number) {
+  if (generation !== authSessionGeneration()) return
+  const status = error instanceof ApiError ? error.status : 0
+  const uncertain = status === 0 || status === 408 || status >= 500
+  if (uncertain || status === 404 || status === 409) {
+    invalidateAdmin(qc)
+    void refreshAfterWrite(qc, ["share-users"])
+  }
+  toast({
+    title: uiText(uncertain ? "无法确认操作结果，请核对最新用户列表" : title),
+    description: errorMessage(error),
+    variant: "destructive",
+  })
+}
+
+function userWriteKey(id?: string) {
+  return ["admin-user-write", id]
+}
+
+// 行会随筛选或分页卸载。按目标账号互斥，并在提交时核对 React 尚未渲染的列表刷新。
+function useUserWrite<T, R>(
+  target: AdminUser | null,
+  options: {
+    mutationFn: (input: T) => Promise<R>
+    onSuccess: () => void
+    failure: string
+  }
+) {
+  const qc = useQueryClient()
+  const mutationKey = userWriteKey(target?.id)
+  const write = useCredentialMutation({
+    mutationKey,
+    onMutate: authSessionGeneration,
+    mutationFn: options.mutationFn,
+    onSuccess: (_, _input, generation) => {
+      if (generation !== authSessionGeneration()) return
+      invalidateAdmin(qc)
+      void refreshAfterWrite(qc, ["share-users"])
+      options.onSuccess()
+    },
+    onError: (error, _, generation) => userWriteFailure(qc, error, options.failure, generation),
+  })
+  function mutate(input: T) {
+    if (!target || qc.isMutating({ mutationKey })) return
+    const latest = qc.getQueryState<{ items: AdminUser[] }>(["admin", "users"])
+    if (
+      latest?.status !== "success" ||
+      latest.fetchStatus !== "idle" ||
+      latest.isInvalidated ||
+      latest.data?.items.find((item) => item.id === target.id) !== target
+    ) {
+      toast({ title: uiText("用户列表已变化或正在刷新，请重新核对后操作"), variant: "destructive" })
+      return
+    }
+    write.mutate(input)
+  }
+  return { mutate, isPending: write.isPending }
+}
 
 export default function UsersSection({
   users,
@@ -92,79 +152,110 @@ export default function UsersSection({
 
   const me = useMe()
   const currentUser = me.data?.user
-  const qc = useQueryClient()
   const [query, setQuery] = React.useState("")
-  const debouncedQuery = useDebouncedValue(query, 300)
+  const searchInput = React.useRef<HTMLInputElement>(null)
+  const debounced = useDebouncedValue(query.trim().toLowerCase(), 300)
+  const keyword = query.trim() ? debounced : ""
   const [userPage, setUserPage] = React.useState(1)
   const [roleFilter, setRoleFilter] = React.useState("all")
   const [statusFilter, setStatusFilter] = React.useState("all")
   const [securityFilter, setSecurityFilter] = React.useState("all")
+  const [groupFilter, setGroupFilter] = React.useState("")
+  const filtering =
+    !!query ||
+    !!groupFilter ||
+    roleFilter !== "all" ||
+    statusFilter !== "all" ||
+    securityFilter !== "all"
+  function resetFilters() {
+    setQuery("")
+    setGroupFilter("")
+    setRoleFilter("all")
+    setStatusFilter("all")
+    setSecurityFilter("all")
+    setUserPage(1)
+    searchInput.current?.focus()
+  }
   const [detailUserId, setDetailUserId] = React.useState<string | null>(null)
   const detailTrigger = React.useRef<HTMLButtonElement | null>(null)
-  const detailUser = users.find((item) => item.id === detailUserId)
-  const [pendingConfirm, setPendingConfirm] = React.useState<PendingConfirm | null>(null)
+  const detailUser = React.useMemo(
+    () => (detailUserId ? users.find((item) => item.id === detailUserId) : undefined),
+    [users, detailUserId]
+  )
+  const [removal, setRemoval] = React.useState<AdminUser | null>(null)
   const canCreate = hasPermission(currentUser, "admin.users.create")
   const canDelete = hasPermission(currentUser, "admin.users.delete")
-  const keyword = debouncedQuery.trim().toLowerCase()
-  const filteredUsers = React.useMemo(
+  // 只在搜索期间保留文本索引。单行输入无法跨换行匹配相邻字段。
+  const searching = !!keyword
+  const searchText = React.useMemo(
     () =>
-      users.filter((item) => {
-        if (roleFilter !== "all" && item.role !== roleFilter) return false
-        if (statusFilter !== "all" && (statusFilter === "active" ? item.disabled : !item.disabled))
-          return false
-        if (
-          securityFilter !== "all" &&
-          (securityFilter === "enabled" ? !item.twoFactorEnabled : item.twoFactorEnabled)
-        )
-          return false
-        return (
-          !keyword ||
-          [item.id, item.email, item.displayName, ...(item.mailboxes || [])].some((value) =>
-            value?.toLowerCase().includes(keyword)
+      searching
+        ? users.map((item) =>
+            [item.id, item.email, item.displayName, ...(item.mailboxes || [])]
+              .join("\n")
+              .toLowerCase()
           )
-        )
-      }),
-    [users, keyword, roleFilter, statusFilter, securityFilter]
+        : undefined,
+    [users, searching]
   )
+  const filteredUsers = React.useMemo(() => {
+    if (
+      !searchText &&
+      !groupFilter &&
+      roleFilter === "all" &&
+      statusFilter === "all" &&
+      securityFilter === "all"
+    )
+      return users
+    return users.filter((item, index) => {
+      if (groupFilter && !userGroupSummaries(item).some((group) => group.id === groupFilter))
+        return false
+      if (roleFilter !== "all" && item.role !== roleFilter) return false
+      if (statusFilter !== "all" && (statusFilter === "active" ? item.disabled : !item.disabled))
+        return false
+      if (
+        securityFilter !== "all" &&
+        (securityFilter === "enabled" ? !item.twoFactorEnabled : item.twoFactorEnabled)
+      )
+        return false
+      return !searchText || searchText[index].includes(keyword)
+    })
+  }, [users, searchText, keyword, groupFilter, roleFilter, statusFilter, securityFilter])
   const counts = React.useMemo(() => {
     let disabled = 0
     let secured = 0
+    // 使用用户列表随附的组摘要；无需向仅有用户查看权限的管理员请求权限组目录。
+    const groups = new Map<string, string>()
     for (const item of users) {
+      for (const group of userGroupSummaries(item)) groups.set(group.id, group.name)
       if (item.disabled) disabled++
       if (item.twoFactorEnabled) secured++
     }
-    return { disabled, secured }
+    return {
+      disabled,
+      secured,
+      groups: Array.from(groups).sort((a, b) => a[1].localeCompare(b[1], "zh-CN")),
+    }
   }, [users])
   React.useEffect(() => {
     setUserPage(1)
-  }, [debouncedQuery, roleFilter, statusFilter, securityFilter])
+  }, [keyword, groupFilter, roleFilter, statusFilter, securityFilter])
   const userSlice = paginateSlice(filteredUsers, userPage)
-  const { mutate: removeUser, isPending: removing } = useCredentialMutation({
+  const removalChanged =
+    removal && (!users.includes(removal) || removal.protected || !canDelete || failed)
+  const remove = useUserWrite(removal, {
     mutationFn: (input: { id: string; password?: string }) =>
       api.deleteUser(input.id, input.password),
     onSuccess: () => {
-      setPendingConfirm(null)
-      invalidateAdmin(qc)
+      setRemoval(null)
       toast({ title: uiText("用户已删除") })
     },
-    onError: (e) => toast({ title: uiText("删除失败"), description: errorMessage(e) }),
+    failure: "删除失败",
   })
   const showDetails = React.useCallback((id: string, trigger: HTMLButtonElement) => {
     detailTrigger.current = trigger
     setDetailUserId(id)
   }, [])
-  const confirmDelete = React.useCallback(
-    (user: AdminUser) => {
-      setPendingConfirm({
-        title: uiText("删除用户？"),
-        description: uiMessage("将删除 {0} 及其关联数据。", [user.email]),
-        confirmText: "删除用户",
-        requirePassword: true,
-        onConfirm: (password) => removeUser({ id: user.id, password }),
-      })
-    },
-    [removeUser]
-  )
   return (
     <div className="space-y-4" data-blue-mail-i18n-ignore>
       {!loading && !failed && (
@@ -202,20 +293,20 @@ export default function UsersSection({
         </CardHeader>
         <CardContent className="space-y-4" aria-busy={refreshing}>
           {loading ? (
-            <div role="status">
-              <Empty text={uiText("正在加载用户...")} />
-            </div>
+            <ListSkeleton text="正在加载用户..." />
           ) : failed ? (
             <div role="alert">
-              <Empty text={uiText("无法加载用户列表，请刷新重试")} />
+              <Empty state="error" text={uiText("无法加载用户列表，请刷新重试")} />
             </div>
           ) : (
             <>
-              <div className="grid grid-cols-2 gap-2 xl:flex xl:items-center">
-                <div className="col-span-2 flex min-w-0 items-center gap-2 xl:contents">
-                  <div className="relative min-w-0 flex-1 xl:max-w-md">
+              <div className="grid grid-cols-2 gap-2 md:grid-cols-4">
+                <div className="col-span-full flex min-w-0 flex-wrap items-center gap-2">
+                  <div className="relative min-w-0 basis-full sm:max-w-md sm:flex-1">
                     <Search className="absolute left-3 top-2.5 h-4 w-4 text-muted-foreground" />
                     <Input
+                      ref={searchInput}
+                      type="search"
                       value={query}
                       onChange={(event) => setQuery(event.target.value)}
                       placeholder={uiText("搜索用户或邮箱")}
@@ -223,15 +314,20 @@ export default function UsersSection({
                       className="pl-9"
                     />
                   </div>
+                  {filtering && (
+                    <Button type="button" size="sm" variant="outline" onClick={resetFilters}>
+                      {uiText("清除筛选")}
+                    </Button>
+                  )}
                   <div
-                    className="shrink-0 text-xs tabular-nums text-muted-foreground xl:order-last xl:ml-auto xl:text-sm"
+                    className="ml-auto shrink-0 text-xs tabular-nums text-muted-foreground xl:text-sm"
                     role="status"
                   >
                     {uiText("显示 {0} / {1} 位用户", [filteredUsers.length, users.length])}
                   </div>
                 </div>
                 <Select value={roleFilter} onValueChange={setRoleFilter}>
-                  <SelectTrigger className="w-full xl:w-36" aria-label={uiText("身份")}>
+                  <SelectTrigger className="w-full min-w-0" aria-label={uiText("身份")}>
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
@@ -241,7 +337,7 @@ export default function UsersSection({
                   </SelectContent>
                 </Select>
                 <Select value={statusFilter} onValueChange={setStatusFilter}>
-                  <SelectTrigger className="w-full xl:w-36" aria-label={uiText("状态")}>
+                  <SelectTrigger className="w-full min-w-0" aria-label={uiText("状态")}>
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
@@ -251,10 +347,7 @@ export default function UsersSection({
                   </SelectContent>
                 </Select>
                 <Select value={securityFilter} onValueChange={setSecurityFilter}>
-                  <SelectTrigger
-                    className="col-span-2 w-full xl:w-48"
-                    aria-label={uiText("双因素认证")}
-                  >
+                  <SelectTrigger className="w-full min-w-0" aria-label={uiText("双因素认证")}>
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
@@ -263,6 +356,23 @@ export default function UsersSection({
                     <SelectItem value="disabled">{uiText("未启用")}</SelectItem>
                   </SelectContent>
                 </Select>
+                <NativeSelect
+                  aria-label={uiText("筛选权限组")}
+                  value={groupFilter}
+                  onChange={(event) => setGroupFilter(event.currentTarget.value)}
+                >
+                  <option value="">{uiText("全部权限组")}</option>
+                  {groupFilter && !counts.groups.some(([id]) => id === groupFilter) && (
+                    <option value={groupFilter} disabled>
+                      {uiText("所选组已无成员")}
+                    </option>
+                  )}
+                  {counts.groups.map(([id, name]) => (
+                    <option key={id} value={id}>
+                      {name}
+                    </option>
+                  ))}
+                </NativeSelect>
               </div>
               <div className="w-0 min-w-full">
                 <Table className="max-md:block md:[&_td]:whitespace-nowrap md:[&_th]:whitespace-nowrap">
@@ -287,7 +397,7 @@ export default function UsersSection({
                         user={user}
                         currentUser={currentUser}
                         onDetails={showDetails}
-                        onDelete={canDelete ? confirmDelete : undefined}
+                        onDelete={canDelete ? setRemoval : undefined}
                       />
                     ))}
                   </TableBody>
@@ -306,17 +416,24 @@ export default function UsersSection({
           )}
         </CardContent>
         <ConfirmDialog
-          open={!!pendingConfirm}
-          title={pendingConfirm?.title || ""}
-          description={pendingConfirm?.description}
-          confirmText={pendingConfirm?.confirmText || uiText("删除")}
+          open={!!removal}
+          title="删除用户？"
+          description={
+            removalChanged
+              ? uiText("用户资料已变化，请取消后重新核对。")
+              : uiMessage("将删除 {0} 及其关联数据。", [removal?.email || ""])
+          }
+          confirmText="删除用户"
           destructive
-          pending={removing}
+          pending={remove.isPending}
+          confirmDisabled={!!removalChanged || loading || refreshing}
           onOpenChange={(open) => {
-            if (!open) setPendingConfirm(null)
+            if (!open) setRemoval(null)
           }}
-          onConfirm={(password) => pendingConfirm?.onConfirm(password)}
-          requirePassword={pendingConfirm?.requirePassword ?? false}
+          onConfirm={(password) => {
+            if (removal && !removalChanged) remove.mutate({ id: removal.id, password })
+          }}
+          requirePassword
         />
       </Card>
       {detailUser && !loading && !failed && (
@@ -603,10 +720,24 @@ function UserDetailsDialog({
   )
 }
 
+// 旧接口可能只有 ID。仅按实际返回的成员关系筛选，不从角色推断自定义权限。
+function userGroupSummaries(user: AdminUser) {
+  if (user.permissionGroups?.length) return user.permissionGroups
+  return (user.permissionGroupIds || []).map((id) => ({
+    id,
+    name:
+      id === "pg_regular_user"
+        ? uiText("普通用户")
+        : id === "pg_super_admin"
+          ? uiText("超级管理员")
+          : id,
+  }))
+}
+
 function UserPermissionGroupsCell({ user }: { user: AdminUser }) {
   useUiLanguage()
 
-  const groups = user.permissionGroups || []
+  const groups = userGroupSummaries(user)
   if (groups.length === 0)
     return <span className="text-muted-foreground">{uiText("普通用户")}</span>
   return (
@@ -643,7 +774,7 @@ function assignableGroups(data: Awaited<ReturnType<typeof api.permissionGroups>>
 function useAssignableGroups(enabled: boolean) {
   return useQuery({
     queryKey: ["admin", "permission-groups"],
-    queryFn: api.permissionGroups,
+    queryFn: ({ signal }) => api.permissionGroups(signal),
     enabled,
     select: assignableGroups,
   })
@@ -745,12 +876,18 @@ function UserActions({
 }) {
   useUiLanguage()
 
-  const qc = useQueryClient()
+  const busy = useIsMutating({ mutationKey: userWriteKey(user.id) }) > 0
   const [editOpen, setEditOpen] = React.useState(false)
   const [passwordOpen, setPasswordOpen] = React.useState(false)
-  const [pendingStatus, setPendingStatus] = React.useState<boolean | null>(null)
-  const [pendingRoleChange, setPendingRoleChange] = React.useState<"admin" | "user" | null>(null)
-  const [resetTwoFactorOpen, setResetTwoFactorOpen] = React.useState(false)
+  const [confirmation, setConfirmation] = React.useState<{
+    action: "role" | "status" | "two-factor"
+    target: AdminUser
+  } | null>(null)
+  const target = confirmation?.target ?? user
+  const changed = target !== user
+  const pendingStatus = confirmation?.action === "status" ? !target.disabled : null
+  const pendingRoleChange =
+    confirmation?.action === "role" ? (target.role === "admin" ? "user" : "admin") : null
   const canUpdate = hasPermission(currentUser, "admin.users.update")
   // 目标是超级管理员时，只有超级管理员才能对其做敏感操作（停用/重置密码/重置 2FA）。
   // 后端必须有同等校验，这里只是不暴露入口。
@@ -759,29 +896,27 @@ function UserActions({
   // 角色变更（提权/降权）仅限超级管理员。
   const canChangeRole = canUpdate && currentUser?.role === "admin"
   const canResetPassword = hasPermission(currentUser, "admin.users.reset_password")
-  const resetTwoFactor = useCredentialMutation({
+  const resetTwoFactor = useUserWrite(target, {
     mutationFn: (currentPassword: string) => api.resetUserTwoFactor(user.id, currentPassword),
     onSuccess: () => {
-      setResetTwoFactorOpen(false)
-      invalidateAdmin(qc)
+      setConfirmation(null)
       toast({
         title: uiText("已重置双因素认证"),
         description: uiText("该用户的会话与 API Token 已同时失效"),
       })
     },
-    onError: (e) => toast({ title: uiText("重置失败"), description: errorMessage(e) }),
+    failure: "重置失败",
   })
-  const update = useCredentialMutation({
+  const update = useUserWrite(target, {
     mutationFn: (payload: Parameters<typeof api.updateUser>[1]) => api.updateUser(user.id, payload),
     onSuccess: () => {
-      setPendingStatus(null)
-      setPendingRoleChange(null)
-      invalidateAdmin(qc)
+      setConfirmation(null)
       toast({ title: uiText("用户已更新") })
     },
-    onError: (e) => toast({ title: uiText("更新失败"), description: errorMessage(e) }),
+    failure: "更新失败",
   })
-  if (!canUpdate && !canResetPassword && !onDelete) return null
+  if (!canManageTarget || (!canUpdate && !canResetPassword && !onDelete)) return null
+  const warning = changed ? uiText("用户资料已变化，请取消后重新核对。") : undefined
   return (
     <div className="flex shrink-0 items-center justify-end gap-1" data-row-actions="user">
       {canChangeStatus && (
@@ -789,10 +924,10 @@ function UserActions({
           variant="outline"
           size="sm"
           className="w-[4.75rem] px-0"
-          disabled={user.protected || update.isPending}
+          disabled={user.protected || busy}
           title={user.protected ? uiText("默认管理员不可停用") : undefined}
           aria-label={uiText(user.disabled ? "启用用户：{0}" : "停用用户：{0}", [user.email])}
-          onClick={() => setPendingStatus(!user.disabled)}
+          onClick={() => setConfirmation({ action: "status", target: user })}
         >
           {user.protected ? uiText("不可停用") : user.disabled ? uiText("启用") : uiText("停用")}
         </Button>
@@ -803,14 +938,14 @@ function UserActions({
             variant="ghost"
             size="icon"
             className="h-8 w-8 text-muted-foreground hover:text-foreground"
-            disabled={update.isPending}
+            disabled={busy}
             aria-label={uiText("用户操作：{0}", [user.email])}
           >
             <MoreHorizontal className="h-4 w-4" />
           </Button>
         </DropdownMenuTrigger>
         <DropdownMenuContent align="end">
-          {canUpdate && (
+          {canUpdate && canManageTarget && (
             <DropdownMenuItem onSelect={() => setEditOpen(true)}>
               {uiText("编辑用户")}
             </DropdownMenuItem>
@@ -823,7 +958,7 @@ function UserActions({
           {canResetPassword && canManageTarget && user.twoFactorEnabled && (
             <DropdownMenuItem
               disabled={resetTwoFactor.isPending}
-              onSelect={() => setResetTwoFactorOpen(true)}
+              onSelect={() => setConfirmation({ action: "two-factor", target: user })}
             >
               {uiText("重置双因素认证")}
             </DropdownMenuItem>
@@ -831,9 +966,7 @@ function UserActions({
           {!user.protected && canChangeRole && (
             <>
               <DropdownMenuSeparator />
-              <DropdownMenuItem
-                onSelect={() => setPendingRoleChange(user.role === "admin" ? "user" : "admin")}
-              >
+              <DropdownMenuItem onSelect={() => setConfirmation({ action: "role", target: user })}>
                 {user.role === "admin" ? uiText("设为普通用户") : uiText("设为超级管理员")}
               </DropdownMenuItem>
             </>
@@ -854,11 +987,13 @@ function UserActions({
           title={uiMessage(pendingStatus ? "确认停用用户 {0}？" : "确认启用用户 {0}？", [
             user.email,
           ])}
+          description={warning}
           confirmText={pendingStatus ? "停用用户" : "启用用户"}
           destructive={pendingStatus === true}
           pending={update.isPending}
+          confirmDisabled={changed || !canChangeStatus || user.protected}
           onOpenChange={(open) => {
-            if (!open && !update.isPending) setPendingStatus(null)
+            if (!open && !update.isPending) setConfirmation(null)
           }}
           onConfirm={() => {
             if (pendingStatus !== null && canChangeStatus && !user.protected && !update.isPending)
@@ -866,20 +1001,31 @@ function UserActions({
           }}
         />
       )}
-      {resetTwoFactorOpen && (
+      {confirmation?.action === "two-factor" && (
         <ConfirmDialog
           open
           title={uiMessage("重置 {0} 的双因素认证？", [user.email])}
-          description="该用户的所有会话与 API Token 会立即失效，需要重新绑定验证器才能再次登录。"
+          description={
+            warning ?? "该用户的所有会话与 API Token 会立即失效，需要重新绑定验证器才能再次登录。"
+          }
           confirmText="重置双因素"
           destructive
           pending={resetTwoFactor.isPending}
+          confirmDisabled={
+            changed || !canResetPassword || !canManageTarget || !user.twoFactorEnabled
+          }
           requirePassword
           onOpenChange={(open) => {
-            if (!open && !resetTwoFactor.isPending) setResetTwoFactorOpen(false)
+            if (!open && !resetTwoFactor.isPending) setConfirmation(null)
           }}
           onConfirm={(password) => {
-            if (!resetTwoFactor.isPending) resetTwoFactor.mutate(password || "")
+            if (
+              canResetPassword &&
+              canManageTarget &&
+              user.twoFactorEnabled &&
+              !resetTwoFactor.isPending
+            )
+              resetTwoFactor.mutate(password || "")
           }}
         />
       )}
@@ -891,27 +1037,29 @@ function UserActions({
             [user.email]
           )}
           description={
-            pendingRoleChange === "admin"
+            warning ??
+            (pendingRoleChange === "admin"
               ? "超级管理员拥有全部管理权限，可管理所有用户、邮箱和系统设置。"
-              : "该用户将失去全部管理权限，只能使用自己的邮箱。"
+              : "该用户将失去全部管理权限，只能使用自己的邮箱。")
           }
           confirmText={pendingRoleChange === "admin" ? "设为超级管理员" : "设为普通用户"}
           destructive={pendingRoleChange === "user"}
           requirePassword
           pending={update.isPending}
+          confirmDisabled={changed || !canChangeRole || user.protected}
           onOpenChange={(open) => {
-            if (!open && !update.isPending) setPendingRoleChange(null)
+            if (!open && !update.isPending) setConfirmation(null)
           }}
           onConfirm={(password) => {
-            if (pendingRoleChange !== null && !user.protected && !update.isPending)
+            if (pendingRoleChange !== null && canChangeRole && !user.protected && !update.isPending)
               update.mutate({ role: pendingRoleChange, currentPassword: password || "" })
           }}
         />
       )}
-      {canUpdate && editOpen && (
+      {canUpdate && canManageTarget && editOpen && (
         <EditUserDialog key={user.id} user={user} open={editOpen} onOpenChange={setEditOpen} />
       )}
-      {canResetPassword && passwordOpen && (
+      {canResetPassword && canManageTarget && passwordOpen && (
         <ResetPasswordDialog user={user} open={passwordOpen} onOpenChange={setPasswordOpen} />
       )}
     </div>
@@ -935,7 +1083,7 @@ function CreateUserDialog() {
     mutationFn: (form: FormData) => {
       const password = String(form.get("password") || "")
       const problem = newPasswordProblem(password)
-      if (problem) throw new Error(uiText(problem))
+      if (problem) throw new ApiError(400, uiText(problem))
       return api.createUser({
         email: String(form.get("email") || ""),
         displayName: String(form.get("displayName") || ""),
@@ -947,6 +1095,7 @@ function CreateUserDialog() {
       })
     },
     onSuccess: (user, _form, generation) => {
+      if (generation !== authSessionGeneration()) return
       cacheCreatedUser(qc, user, generation)
       setOpen(false)
       setPermissionGroupIds([])
@@ -954,7 +1103,7 @@ function CreateUserDialog() {
       setStatus("active")
       toast({ title: uiText("用户已创建") })
     },
-    onError: (e) => toast({ title: uiText("创建失败"), description: errorMessage(e) }),
+    onError: (e, _, generation) => userWriteFailure(qc, e, "创建失败", generation),
   })
   return (
     <Dialog
@@ -1052,7 +1201,6 @@ function EditUserDialog({
 }) {
   useUiLanguage()
 
-  const qc = useQueryClient()
   // 弹窗关闭即卸载。以打开时的值判断用户改动，后台刷新不能重置输入或改变比较基准。
   const [initial] = React.useState(user)
   const [role, setRole] = React.useState(initial.role)
@@ -1066,7 +1214,7 @@ function EditUserDialog({
   const needsGroups = role === "user" && !user.protected
   const groups = useAssignableGroups(open && needsGroups)
   const waitingForGroups = needsGroups && !groups.data
-  const mut = useCredentialMutation({
+  const mut = useUserWrite(initial, {
     mutationFn: (form: FormData) => {
       const displayName = String(form.get("displayName") || "").trim()
       const isDisabled = disabled === "disabled"
@@ -1080,11 +1228,10 @@ function EditUserDialog({
       })
     },
     onSuccess: () => {
-      invalidateAdmin(qc)
       onOpenChange(false)
       toast({ title: uiText("用户已更新") })
     },
-    onError: (e) => toast({ title: uiText("更新失败"), description: errorMessage(e) }),
+    failure: "更新失败",
   })
   return (
     <Dialog
@@ -1150,8 +1297,13 @@ function EditUserDialog({
               onChange={setPermissionGroupIds}
             />
           )}
+          {initial !== user && (
+            <p role="alert" className="text-sm text-destructive">
+              {uiText("用户资料已变化，请取消后重新核对。")}
+            </p>
+          )}
           <DialogFooter>
-            <Button disabled={mut.isPending || waitingForGroups}>
+            <Button disabled={initial !== user || mut.isPending || waitingForGroups}>
               {mut.isPending ? uiText("保存中...") : uiText("保存")}
             </Button>
           </DialogFooter>
@@ -1172,12 +1324,13 @@ function ResetPasswordDialog({
 }) {
   const passwordId = React.useId()
   useUiLanguage()
+  const [initial] = React.useState(user)
 
-  const mut = useCredentialMutation({
+  const mut = useUserWrite(initial, {
     mutationFn: (form: FormData) => {
       const password = String(form.get("password") || "")
       const problem = newPasswordProblem(password)
-      if (problem) throw new Error(uiText(problem))
+      if (problem) throw new ApiError(400, uiText(problem))
       return api.resetUserPassword(user.id, password, String(form.get("currentPassword") || ""))
     },
     onSuccess: () => {
@@ -1185,7 +1338,7 @@ function ResetPasswordDialog({
       formRef.current?.reset()
       toast({ title: uiText("密码已重置") })
     },
-    onError: (e) => toast({ title: uiText("重置失败"), description: errorMessage(e) }),
+    failure: "重置失败",
   })
   const formRef = React.useRef<HTMLFormElement>(null)
   return (
@@ -1219,8 +1372,13 @@ function ResetPasswordDialog({
             label={uiText("你的当前密码（确认操作）")}
             type="password"
           />
+          {initial !== user && (
+            <p role="alert" className="text-sm text-destructive">
+              {uiText("用户资料已变化，请取消后重新核对。")}
+            </p>
+          )}
           <DialogFooter>
-            <Button disabled={mut.isPending}>
+            <Button disabled={initial !== user || mut.isPending}>
               {mut.isPending ? uiText("重置中...") : uiText("重置")}
             </Button>
           </DialogFooter>

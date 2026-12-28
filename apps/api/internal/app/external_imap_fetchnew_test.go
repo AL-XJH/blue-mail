@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"strings"
 	"testing"
@@ -17,7 +18,12 @@ import (
 	"github.com/emersion/go-imap/v2/imapserver/imapmemserver"
 )
 
-func newDeliveryIMAPClient(t *testing.T, caps imap.CapSet) *imapclient.Client {
+func newDeliveryIMAPClient(t testing.TB, caps imap.CapSet) *imapclient.Client {
+	t.Helper()
+	return newDeliveryIMAPClientWithOptions(t, caps, nil)
+}
+
+func newDeliveryIMAPClientWithOptions(t testing.TB, caps imap.CapSet, options *imapclient.Options) *imapclient.Client {
 	t.Helper()
 	memServer := imapmemserver.New()
 	user := imapmemserver.NewUser("tester", "secret")
@@ -42,7 +48,7 @@ func newDeliveryIMAPClient(t *testing.T, caps imap.CapSet) *imapclient.Client {
 		_ = ln.Close()
 	})
 
-	client, err := imapclient.DialInsecure(ln.Addr().String(), nil)
+	client, err := imapclient.DialInsecure(ln.Addr().String(), options)
 	if err != nil {
 		t.Fatalf("dial: %v", err)
 	}
@@ -52,6 +58,74 @@ func newDeliveryIMAPClient(t *testing.T, caps imap.CapSet) *imapclient.Client {
 	}
 
 	return client
+}
+
+func BenchmarkExternalIMAPFetchRaw(b *testing.B) {
+	for _, size := range []int{4 << 10, externalIMAPInlineBodyMaxBytes} {
+		b.Run(fmt.Sprintf("%dKiB", size>>10), func(b *testing.B) {
+			client := newDeliveryIMAPClient(b, nil)
+			header := []byte("From: sender@example.test\r\nSubject: fetch benchmark\r\n\r\n")
+			raw := append(header, bytes.Repeat([]byte("x"), size-len(header))...)
+			cmd := client.Append("INBOX", int64(size), nil)
+			if _, err := cmd.Write(raw); err != nil {
+				b.Fatal(err)
+			}
+			if err := cmd.Close(); err != nil {
+				b.Fatal(err)
+			}
+			if _, err := cmd.Wait(); err != nil {
+				b.Fatal(err)
+			}
+			remote := &goExternalIMAPClient{client: client, maxMessageBytes: int64(size)}
+			b.SetBytes(int64(size))
+			b.ReportAllocs()
+			for b.Loop() {
+				got, _, err := remote.FetchRaw(b.Context(), "INBOX", 1)
+				if err != nil || len(got) != size {
+					b.Fatalf("FetchRaw: bytes=%d err=%v", len(got), err)
+				}
+			}
+		})
+	}
+}
+
+func TestExternalIMAPFetchRejectsTruncatedLiteral(t *testing.T) {
+	for _, size := range []int{1024, externalIMAPInlineBodyMaxBytes + 1} {
+		t.Run(fmt.Sprint(size), func(t *testing.T) {
+			conn, peer := net.Pipe()
+			client := imapclient.New(conn, nil)
+			defer client.Close()
+			defer peer.Close()
+			_ = peer.SetDeadline(time.Now().Add(5 * time.Second))
+			go func() {
+				defer peer.Close()
+				fmt.Fprint(peer, "* PREAUTH [CAPABILITY IMAP4rev1] ready\r\n")
+				lines := bufio.NewScanner(peer)
+				for lines.Scan() {
+					tag, command, _ := strings.Cut(lines.Text(), " ")
+					switch {
+					case strings.HasPrefix(command, "SELECT "):
+						fmt.Fprintf(peer, "* 1 EXISTS\r\n* OK [UIDVALIDITY 7] selected\r\n%s OK selected\r\n", tag)
+					case strings.HasPrefix(command, "UID FETCH ") && strings.Contains(command, "BODY.PEEK"):
+						fmt.Fprintf(peer, "* 1 FETCH (UID 1 BODY[] {%d}\r\npartial", size)
+						return
+					case strings.HasPrefix(command, "UID FETCH "):
+						fmt.Fprintf(peer, "* 1 FETCH (UID 1 RFC822.SIZE %d)\r\n%s OK size\r\n", size, tag)
+					default:
+						fmt.Fprintf(peer, "%s BAD unexpected command\r\n", tag)
+					}
+				}
+			}()
+			if err := client.WaitGreeting(); err != nil {
+				t.Fatal(err)
+			}
+			remote := &goExternalIMAPClient{client: client, headerOnly: true, maxMessageBytes: int64(size)}
+			raw, _, err := remote.FetchRaw(t.Context(), "INBOX", 1)
+			if raw != nil || !errors.Is(err, io.ErrUnexpectedEOF) {
+				t.Fatalf("truncated literal: raw=%q err=%v", raw, err)
+			}
+		})
+	}
 }
 
 func TestFetchNewInlinesSmallBodiesOnly(t *testing.T) {
@@ -120,8 +194,8 @@ func TestFetchNewInlinesSmallBodiesOnly(t *testing.T) {
 	if err != nil {
 		t.Fatalf("FetchRaw: %v", err)
 	}
-	if len(raw) != len(big) {
-		t.Fatalf("FetchRaw got %d bytes, want %d", len(raw), len(big))
+	if !bytes.Equal(raw, big) {
+		t.Fatalf("FetchRaw returned a different body, got %d bytes, want %d", len(raw), len(big))
 	}
 	// 旧游标已经越过最后一封时，仍须先核对 SELECT 的 UIDVALIDITY。
 	stale := withExternalIMAPUIDValidity(ctx, messages[0].UIDValidity+1)

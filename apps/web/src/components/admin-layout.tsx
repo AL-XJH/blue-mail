@@ -77,15 +77,15 @@ export function AdminLayout({
   return (
     <SidebarProvider>
       <Sidebar collapsible="icon" className="border-r border-border/70">
-        <SidebarHeader>
+        <SidebarHeader className="h-16 shrink-0 justify-center border-b border-sidebar-border">
           <SidebarMenu>
             <SidebarMenuItem>
               <SidebarMenuButton size="lg" asChild>
-                <Link to="/">
-                  <div className="flex aspect-square size-8 items-center justify-center rounded-lg bg-brand-soft text-brand-strong ring-1 ring-inset ring-brand/20">
+                <Link to="/" aria-label={publicSettings.data?.siteTitle || DEFAULT_SITE_TITLE}>
+                  <div className="flex aspect-square size-8 shrink-0 items-center justify-center rounded-lg bg-brand-soft text-brand-strong ring-1 ring-inset ring-brand/20">
                     <Mail className="size-4" />
                   </div>
-                  <div className="grid flex-1 text-left text-sm leading-tight">
+                  <div className="grid min-w-0 flex-1 gap-0.5 text-left text-sm leading-tight group-data-[collapsible=icon]:hidden">
                     <span className="truncate font-semibold">
                       {publicSettings.data?.siteTitle || DEFAULT_SITE_TITLE}
                     </span>
@@ -95,9 +95,9 @@ export function AdminLayout({
             </SidebarMenuItem>
           </SidebarMenu>
         </SidebarHeader>
-        <SidebarContent>
+        <SidebarContent className="group-data-[collapsible=icon]:overflow-y-auto">
           {sections.length > 0 && (
-            <SidebarGroup className="p-0 pr-px">
+            <SidebarGroup className="py-3">
               <SidebarGroupContent>
                 <SidebarMenu>
                   <AdminSectionItems activeSection={section} sections={sections} />
@@ -106,26 +106,26 @@ export function AdminLayout({
             </SidebarGroup>
           )}
         </SidebarContent>
-        <SidebarFooter>
+        <SidebarFooter className="shrink-0 border-t border-sidebar-border">
           <SidebarMenu>
             <SidebarMenuItem>
               <SidebarMenuButton size="lg" className="group-data-[collapsible=icon]:!p-0" asChild>
-                <Link to="/profile">
+                <Link to="/profile" aria-label={uiText("个人中心")}>
                   <Avatar className="h-8 w-8 rounded-lg">
                     {user.avatarUrl ? (
                       <AvatarImage src={user.avatarUrl} alt={user.displayName} />
                     ) : null}
-                    <AvatarFallback className="rounded-lg bg-muted text-foreground">
+                    <AvatarFallback className="rounded-lg bg-brand-soft font-semibold text-brand-strong">
                       {user.displayName.slice(0, 1).toUpperCase()}
                     </AvatarFallback>
                   </Avatar>
-                  <div className="grid flex-1 text-left text-sm leading-tight">
+                  <div className="grid min-w-0 flex-1 gap-0.5 text-left text-sm leading-tight group-data-[collapsible=icon]:hidden">
                     <span className="truncate font-semibold">{user.displayName}</span>
                     <span className="truncate text-xs text-muted-foreground">{user.email}</span>
                   </div>
                   <Badge
                     variant={user.role === "admin" ? "default" : "secondary"}
-                    className="ml-auto text-[10px]"
+                    className="ml-auto shrink-0 text-[11px] group-data-[collapsible=icon]:hidden"
                   >
                     {user.role === "admin" ? uiText("超级管理员") : uiText("普通用户")}
                   </Badge>
@@ -133,24 +133,27 @@ export function AdminLayout({
               </SidebarMenuButton>
             </SidebarMenuItem>
           </SidebarMenu>
-          <div className="p-2">
-            <Button variant="outline" size="sm" className="w-full gap-2 text-xs" onClick={logout}>
-              <LogOut className="h-3.5 w-3.5" />
-              {uiText("退出登录")}
-            </Button>
-          </div>
+          <Button
+            variant="outline"
+            size="sm"
+            className="h-9 w-full text-sm group-data-[collapsible=icon]:size-8 group-data-[collapsible=icon]:p-0"
+            onClick={logout}
+          >
+            <LogOut aria-hidden="true" />
+            <span className="group-data-[collapsible=icon]:sr-only">{uiText("退出登录")}</span>
+          </Button>
         </SidebarFooter>
         <SidebarRail />
       </Sidebar>
       <SidebarInset>
         <div className="flex min-h-svh flex-col bg-muted/20">
-          <div className="flex h-12 items-center gap-3 border-b bg-background px-3 md:hidden">
+          <div className="flex h-14 shrink-0 items-center gap-2 border-b border-border/70 bg-card px-3 md:hidden">
             <SidebarTrigger aria-label={uiText("打开导航")} />
-            <div className="min-w-0 flex-1 truncate text-sm font-semibold">
+            <div className="min-w-0 flex-1 truncate text-lg font-semibold tracking-tight">
               {uiText(adminSectionLabels[section])}
             </div>
           </div>
-          <div className="flex h-[calc(100svh-3rem)] flex-col md:h-svh">{children}</div>
+          <div className="flex h-[calc(100svh-3.5rem)] flex-col md:h-svh">{children}</div>
         </div>
       </SidebarInset>
     </SidebarProvider>
@@ -177,9 +180,13 @@ function AdminSectionItems({
         asChild
         isActive={activeSection === key}
         tooltip={uiText(adminSectionLabels[key])}
-        className="h-9 w-full px-3 text-sm"
+        className="h-10 w-full gap-3 px-3 text-sm data-[active=true]:text-brand-strong md:h-9"
       >
-        <Link to={`/admin?section=${key}`} onClick={closeMobile}>
+        <Link
+          to={`/admin?section=${key}`}
+          aria-current={activeSection === key ? "page" : undefined}
+          onClick={closeMobile}
+        >
           {adminSectionIcons[key]}
           <span>{uiText(adminSectionLabels[key])}</span>
         </Link>

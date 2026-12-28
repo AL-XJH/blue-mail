@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"blue-mail-api/internal/backup/catalog"
+	"blue-mail-api/internal/backup/storage"
 	"github.com/go-chi/chi/v5"
 )
 
@@ -96,10 +97,13 @@ func (a *App) handleGetBackupUpload(w http.ResponseWriter, r *http.Request) {
 		a.backupError(w, err)
 		return
 	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	enc := json.NewEncoder(w)
 	if r.URL.Query().Get("download") == "1" {
 		w.Header().Set("Content-Disposition", `attachment; filename="`+job.ID+`.json"`)
+		enc.SetIndent("", "  ")
 	}
-	respondJSON(w, http.StatusOK, backupJobResponse(job))
+	_ = enc.Encode(backupJobResponse(job))
 }
 
 func (a *App) handleCancelBackupUpload(w http.ResponseWriter, r *http.Request) {
@@ -157,16 +161,24 @@ func parseBackupArchiveFilter(q url.Values) (backupArchiveFilter, error) {
 	if f.SHA256 != "" && (len(f.SHA256) != 64 || !maintenanceSourceDigest(f.SHA256)) {
 		return f, errBackupInvalid
 	}
-	from, err := adminAuditTimeParam(q.Get("from"), false)
-	if err != nil {
-		return f, errBackupInvalid
+	for _, bound := range []struct {
+		name  string
+		upper bool
+		dst   *time.Time
+	}{{"from", false, &f.From}, {"to", true, &f.To}} {
+		value := strings.TrimSpace(q.Get(bound.name))
+		if value == "" {
+			continue
+		}
+		stamp, ok := storage.ParseRecoveryIndexTime(value, bound.upper)
+		stamp = stamp.UTC()
+		if !ok || stamp.Year() < 0 || stamp.Year() > 9999 {
+			return f, errBackupInvalid
+		}
+		// Preserve the UTC representation used in existing cursor hashes.
+		*bound.dst = stamp
 	}
-	to, err := adminAuditTimeParam(q.Get("to"), true)
-	if err != nil {
-		return f, errBackupInvalid
-	}
-	f.From, f.To = parseTime(from), parseTime(to)
-	if from != "" && f.From.IsZero() || to != "" && f.To.IsZero() || !f.To.IsZero() && f.From.After(f.To) {
+	if !f.To.IsZero() && f.From.After(f.To) {
 		return f, errBackupInvalid
 	}
 	return f, nil

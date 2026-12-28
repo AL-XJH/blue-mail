@@ -1,3 +1,5 @@
+import { QueryClient } from "@tanstack/react-query"
+import { startAuthSession } from "./auth-session"
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import {
@@ -81,4 +83,48 @@ test("malformed task IDs never reach a retry or cancel endpoint", async () => {
     assert.equal(result.failed, 1)
   }
   assert.equal(calls, 0)
+})
+
+test("a delayed batch confirmation cannot issue requests in the next account", async () => {
+  for (const action of ["retry", "cancel", "cancelSchedule"] as const) {
+    const selected = eligibleDeliveryTasks([failed], action)
+    startAuthSession(new QueryClient())
+    let calls = 0
+    const unexpected = async () => {
+      calls++
+      return assert.fail()
+    }
+    const result = await runDeliveryTasks(selected, action, {
+      retrySendQueue: unexpected,
+      cancelSendQueue: unexpected,
+      cancelScheduledSend: unexpected,
+    })
+    assert.equal(calls, 0)
+    assert.equal(result.failed, 1)
+    assert.equal(result.completed.size, 0)
+    assert.equal(
+      (await runDeliveryTasks(eligibleDeliveryTasks([failed], action), action, api)).failed,
+      0
+    )
+  }
+})
+
+test("switching account during a batch discards late receipts and skips the remaining rows", async () => {
+  const selected = eligibleDeliveryTasks(
+    Array.from({ length: 8 }, (_, i) => ({ ...failed, id: String(i) })),
+    "cancelSchedule"
+  )
+  const requested: string[] = []
+  const pending = runDeliveryTasks(selected, "cancelSchedule", {
+    ...api,
+    cancelScheduledSend: async (id) => {
+      requested.push(id)
+      return { ok: true }
+    },
+  })
+  startAuthSession(new QueryClient())
+  const result = await pending
+  assert.deepEqual(requested, ["0", "1", "2", "3"])
+  assert.equal(result.completed.size, 0)
+  assert.equal(result.failed, 8)
 })

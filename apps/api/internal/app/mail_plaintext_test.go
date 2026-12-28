@@ -112,9 +112,30 @@ func TestMailHTMLTextKeepsOrderedListCounters(t *testing.T) {
 		{"<ol reversed><li>A<ol><li>Nested</li></ol></li><li>B</li></ol>", "2. A\n1. Nested\n1. B"},
 		{"<ol reversed start='0'><li>A<ul><li>Detail</li></ul></li><li>B</li></ol>", "0. A\n• Detail\n-1. B"},
 		{"<ol start='invalid'><li>A</li><li value='4294967296'>B</li></ol>", "1. A\n2. B"},
+		{"<ol reversed><li>A</li><li style='display:none' value='8'>Hidden</li><li>B</li></ol>", "2. A\n1. B"},
 	} {
 		if got := htmlToPlainText(tc.source); got != tc.want {
 			t.Errorf("html=%q text=%q want=%q", tc.source, got, tc.want)
+		}
+	}
+}
+
+func TestMailPlainTextKeepsDistinctAnchorDestinations(t *testing.T) {
+	const target = "https://example.test/report"
+	for _, tc := range []struct{ label, want string }{
+		{target, target},
+		{"Open " + target + " now", "Open " + target + " now"},
+		{target + "/archive", target + "/archive (" + target + ")"},
+		{target + "?year=2025", target + "?year=2025 (" + target + ")"},
+		{"https://other.test/?url=" + target, "https://other.test/?url=" + target + " (" + target + ")"},
+	} {
+		rich := `<p>Summary</p><p><a href="` + target + `">` + tc.label + `</a></p>`
+		stored := mailHTMLText(rich, false)
+		if stored != "Summary\n\n"+tc.label {
+			t.Errorf("unexpected stored text %q", stored)
+		}
+		if got := emailPlainBody(stored, rich, ""); got != "Summary\n\n"+tc.want {
+			t.Errorf("label=%q notification=%q want=%q", tc.label, got, tc.want)
 		}
 	}
 }
@@ -164,6 +185,56 @@ func TestNormalizeMailBodyCanonical(t *testing.T) {
 	} {
 		if got := normalizePlainBody(tc.input); got != tc.want || normalizePlainBody(got) != got {
 			t.Fatalf("input=%q got=%q want=%q", tc.input, got, tc.want)
+		}
+	}
+}
+
+func TestMailParseIgnoresHiddenPreviewInPlainText(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	client := audit118Client(t, a)
+	_, mb := defaultAdminUserAndMailbox(t, a)
+	inbox := reconcileTestFolder(t, a, mb.ID, "Inbox", "inbox")
+	const raw = "From: notes@example.test\r\nMessage-ID: <preview@example.test>\r\nContent-Type: text/html; charset=utf-8\r\n\r\n" +
+		`<div style="color:red;display:none"><a href="https://example.test/hidden">OTP: 112233</a><img alt="preheaderonly" src="cid:wrong"></div>` +
+		`<p>Verification code: 765432</p><p><a href="https://example.test/open">Sign in</a></p>`
+	msg, files, err := a.parseMaildirMessage([]byte(raw), mb.Address)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const want = "Verification code: 765432\n\nSign in"
+	if msg.BodyText != want || msg.Snippet != "Verification code: 765432 Sign in" {
+		t.Errorf("body=%q preview=%q", msg.BodyText, msg.Snippet)
+	}
+	if got := emailPlainBody(msg.BodyText, msg.BodyHTML, msg.Snippet); got != want+" (https://example.test/open)" {
+		t.Errorf("notification=%q", got)
+	}
+	msg.MailboxID, msg.FolderID = mb.ID, inbox
+	id, err := a.insertMessage(t.Context(), msg, files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := "/api/mail/messages?mailboxId=" + mb.ID + "&q=body:"
+	page := getMailMessagePage(t, client, base+"765432")
+	if len(page.Items) != 1 || page.Items[0].ID != id || page.Items[0].VerificationCode != "765432" {
+		t.Error("visible verification code missing from mail list")
+	}
+	if page := getMailMessagePage(t, client, base+"preheaderonly"); page.TotalCount != 0 {
+		t.Error("hidden image appeared in search")
+	}
+}
+
+func TestMailPlainTextInlineDisplayPrecedence(t *testing.T) {
+	for _, tc := range []struct{ attrs, want string }{
+		{`hidden`, "AB"}, {`style="DISPLAY : None !important; display:block"`, "AB"},
+		{`style="display:none; display:inline"`, "AXB"},
+		{`style="display:block!important;display:none"`, "AXB"},
+		{`style="font-family:'display:none'"`, "AXB"},
+		{`style="--display:none"`, "AXB"},
+		{`style="display : none ! important"`, "AB"},
+	} {
+		if got := htmlToPlainText("A<span " + tc.attrs + "><b>X</b></span>B"); got != tc.want {
+			t.Errorf("%s got %q want %q", tc.attrs, got, tc.want)
 		}
 	}
 }

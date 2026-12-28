@@ -246,3 +246,21 @@ func TestSendQueueMIMEEncoding(t *testing.T) {
 		}
 	}
 }
+
+// Old unknown-outcome rows can outlive their parking date with unused attempts.
+func BenchmarkSendQueueUnknownOutcomes(b *testing.B) {
+	a := benchNewApp(b)
+	calls := countDeliverySQL(b, a)
+	seedDueSendQueue(b, a, 10020)
+	if _, err := a.db.Exec("UPDATE send_queue SET status='failed',last_error=CASE WHEN rowid%2=0 THEN ? ELSE ? END WHERE id<='due-010000'", unknownDeliveryReason, interruptedFinalReason); err != nil {
+		b.Fatal(err)
+	}
+	calls.Store(0)
+	for b.Loop() {
+		ids, err := a.dueSendQueueIDs(b.Context())
+		if err != nil || len(ids) != 20 || ids[0] != "due-010001" || ids[19] != "due-010020" {
+			b.Fatalf("ids=%v err=%v", ids, err)
+		}
+	}
+	b.ReportMetric(float64(calls.Load())/float64(b.N), "sql/op")
+}

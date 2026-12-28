@@ -143,3 +143,20 @@ func TestSubmissionRefoldsLongHeadersBeforeRelay(t *testing.T) {
 		t.Fatal("visible or blind recipients changed")
 	}
 }
+
+// A long address list expands on folding. Start at an allocation boundary so
+// even a few additional CRLFs require more space for the attachment.
+func BenchmarkSerializeSubmissionFoldedAttachment(b *testing.B) {
+	to := strings.Repeat("recipient@example.test, ", 99) + "last@example.test"
+	header := textproto.MIMEHeader{"To": {to}}
+	body := bytes.Repeat([]byte{'x'}, (4<<20)-len(to)-len("To: \r\n\r\n"))
+	b.SetBytes(int64(len(body)))
+	var out []byte
+	for b.Loop() {
+		out = serializeMessage(header, body)
+	}
+	h, decoded, err := readMessageHeader(out)
+	if err != nil || h.Get("To") != to || !bytes.Equal(body, decoded) {
+		b.Fatalf("folded message changed: %v", err)
+	}
+}

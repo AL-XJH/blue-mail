@@ -11,6 +11,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"hash"
 	"io"
 	"io/fs"
@@ -19,6 +20,7 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 	"unicode"
 
@@ -63,6 +65,22 @@ func (r contextReader) Read(p []byte) (int, error) {
 	return r.r.Read(p)
 }
 
+// Reuse one buffer per archive, never across callers. LimitReader leaves
+// the next tar member untouched. CopyBuffer treats EOF as success, so reject
+// short input explicitly even when the reader reports no other error.
+type archiveBuffer [32 << 10]byte
+
+func (buf *archiveBuffer) copyEntry(ctx context.Context, dst io.Writer, src io.Reader, size int64) error {
+	n, err := io.CopyBuffer(dst, io.LimitReader(contextReader{ctx, src}, size), buf[:])
+	if err != nil {
+		return err
+	}
+	if n != size {
+		return io.ErrUnexpectedEOF
+	}
+	return nil
+}
+
 func allowed(name string) bool {
 	if name == "" || len(name) > 4096 || strings.Count(name, "/") > 64 || strings.ContainsAny(name, "\\\x00") || strings.IndexFunc(name, unicode.IsControl) >= 0 || path.Clean(name) != name || !filepath.IsLocal(filepath.FromSlash(name)) {
 		return false
@@ -96,7 +114,7 @@ func integrityCheckTimeout(size int64) time.Duration {
 
 // checkSnapshot returns the SHA-256 of the pinned database bytes so the export
 // walk can prove it archives exactly the content that passed quick_check.
-func checkSnapshot(ctx context.Context, root *os.Root) ([sha256.Size]byte, error) {
+func checkSnapshot(ctx context.Context, root *os.Root, maxBytes int64) ([sha256.Size]byte, error) {
 	var digest [sha256.Size]byte
 	for _, name := range []string{"data", "mail", "dkim"} {
 		info, err := root.Lstat(name)
@@ -112,6 +130,14 @@ func checkSnapshot(ctx context.Context, root *os.Root) ([sha256.Size]byte, error
 	info, err := root.Lstat("data/blue-mail.db")
 	if err != nil || !info.Mode().IsRegular() {
 		return digest, errors.New("snapshot requires a regular SQLite data/blue-mail.db")
+	}
+	// SQLite treats a zero-length file as a fresh database, so quick_check
+	// alone cannot distinguish a truncated snapshot. Bound the scan up front.
+	if info.Size() == 0 {
+		return digest, errors.New("snapshot database is empty")
+	}
+	if info.Size() > maxBytes {
+		return digest, errors.New("snapshot exceeds size limit")
 	}
 	// Pin the file inside the snapshot root and bind its identity before the
 	// path is handed to the driver, which cannot open through *os.Root.
@@ -189,7 +215,7 @@ func checkSnapshot(ctx context.Context, root *os.Root) ([sha256.Size]byte, error
 
 func checkSnapshotForDriver(ctx context.Context, root *os.Root, driver string, limits Limits) ([sha256.Size]byte, error) {
 	if driver == "sqlite" {
-		return checkSnapshot(ctx, root)
+		return checkSnapshot(ctx, root, limits.MaxBytes)
 	}
 	var digest [sha256.Size]byte
 	invalid := errors.New("native snapshot data is invalid or incomplete")
@@ -372,6 +398,7 @@ func writeSnapshotRecipient(ctx context.Context, snapshot string, dst io.Writer,
 	}
 	databaseArchived := false
 	markerArchived := !onlineScope(scope)
+	var buf archiveBuffer
 	err = fs.WalkDir(root.FS(), ".", func(name string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return errors.New("cannot enumerate snapshot")
@@ -431,19 +458,19 @@ func writeSnapshotRecipient(ctx context.Context, snapshot string, dst io.Writer,
 			return errors.New("snapshot changed during export")
 		}
 		var actualMarker, actualDatabase hash.Hash
-		targets := []io.Writer{archive}
+		var target io.Writer = archive
 		if onlineScope(scope) && name == onlineMarkerName {
 			// Bind the preflight check to the marker bytes actually archived,
 			// rather than rechecking a potentially different file afterward.
 			actualMarker = sha256.New()
-			targets = append(targets, actualMarker)
+			target = io.MultiWriter(target, actualMarker)
 		}
 		if name == databaseName {
 			// Hash the bytes sent to tar, including for typed native exports.
 			actualDatabase = sha256.New()
-			targets = append(targets, actualDatabase)
+			target = io.MultiWriter(target, actualDatabase)
 		}
-		if _, err := io.CopyN(io.MultiWriter(targets...), contextReader{ctx, file}, info.Size()); err != nil {
+		if err := buf.copyEntry(ctx, target, file, info.Size()); err != nil {
 			return err
 		}
 		if actualMarker != nil {
@@ -515,6 +542,16 @@ func RestorePassword(ctx context.Context, src io.Reader, destination, password, 
 	return restoreIdentity(ctx, src, destination, key, expectedSHA256, limits)
 }
 
+// The restore CLI prints these errors. Preserve useful system errors such as
+// a full disk, but never print local paths or names from the encrypted tar.
+func restoreStagingError(message string, err error) error {
+	var cause syscall.Errno
+	if errors.As(err, &cause) {
+		return fmt.Errorf("%s: %w", message, cause)
+	}
+	return errors.New(message)
+}
+
 func restoreIdentity(ctx context.Context, src io.Reader, destination string, key age.Identity, expectedSHA256 string, limits Limits) (Manifest, error) {
 	var manifest Manifest
 	if err := ctx.Err(); err != nil {
@@ -552,17 +589,18 @@ func restoreIdentity(ctx context.Context, src io.Reader, destination string, key
 	}
 	root, err := os.OpenRoot(destination)
 	if err != nil {
-		return manifest, err
+		return manifest, restoreStagingError("cannot open restore destination", err)
 	}
 	defer root.Close()
 	if err := root.Mkdir(".partial", 0o700); err != nil {
-		return manifest, err
+		return manifest, restoreStagingError("cannot create staging directory", err)
 	}
 	stage, err := root.OpenRoot(".partial")
 	if err != nil {
-		return manifest, err
+		return manifest, restoreStagingError("cannot open staging directory", err)
 	}
 	defer stage.Close()
+	var buf archiveBuffer
 	seen := map[string]bool{}
 	remaining := limits.MaxBytes
 	for entries := 0; ; entries++ {
@@ -587,20 +625,21 @@ func restoreIdentity(ctx context.Context, src io.Reader, destination string, key
 				return manifest, errors.New("invalid directory entry")
 			}
 			if err := stage.MkdirAll(filepath.FromSlash(name), 0o700); err != nil {
-				return manifest, err
+				return manifest, restoreStagingError("cannot stage backup directory", err)
 			}
 		case tar.TypeReg:
 			if strings.HasSuffix(header.Name, "/") {
 				return manifest, errors.New("invalid regular-file path")
 			}
 			if err := stage.MkdirAll(filepath.FromSlash(path.Dir(name)), 0o700); err != nil {
-				return manifest, err
+				return manifest, restoreStagingError("cannot stage backup parent directory", err)
 			}
 			file, err := stage.OpenFile(filepath.FromSlash(name), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 			if err != nil {
-				return manifest, err
+				return manifest, restoreStagingError("cannot create staged backup file", err)
 			}
-			_, copyErr := io.CopyN(file, contextReader{ctx, archive}, header.Size)
+			// Hide File.ReadFrom so CopyBuffer uses our storage for every file.
+			copyErr := buf.copyEntry(ctx, struct{ io.Writer }{file}, archive, header.Size)
 			closeErr := file.Close()
 			if copyErr != nil || closeErr != nil {
 				return manifest, errors.New("cannot stage complete backup file")
@@ -632,10 +671,7 @@ func restoreIdentity(ctx context.Context, src io.Reader, destination string, key
 		return manifest, err
 	}
 	if err := stage.Close(); err != nil {
-		return manifest, err
-	}
-	if err := root.Rename(".partial", "snapshot"); err != nil {
-		return manifest, err
+		return manifest, restoreStagingError("cannot close staging directory", err)
 	}
 	ready := "Verified offline data snapshot; NOT an in-place service restore.\n"
 	if manifest.Scope == "online-data" {
@@ -644,10 +680,40 @@ func restoreIdentity(ctx context.Context, src io.Reader, destination string, key
 	if manifest.Scope == "online-native-data" {
 		ready = "Verified typed native database archive staged; NOT activated. Native database import and maintenance-window installation are still required.\n"
 	}
-	if err := root.WriteFile("READY", []byte(ready), 0o600); err != nil {
+	if err := publishRestoredSnapshot(ctx, root, ready); err != nil {
 		return manifest, err
 	}
 	return manifest, nil
+}
+
+// Installers accept a nonempty READY file. Write it privately first so a
+// short write or failed close can never make a failed restore look complete.
+func publishRestoredSnapshot(ctx context.Context, root *os.Root, ready string) error {
+	const pending = ".ready.partial"
+	file, err := root.OpenFile(pending, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return errors.New("cannot create private restore marker")
+	}
+	defer root.Remove(pending)
+	_, err = file.WriteString(ready)
+	if closeErr := file.Close(); err != nil || closeErr != nil {
+		return errors.New("cannot write restore marker")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// Refuse an occupied marker before exposing snapshot. Link also prevents
+	// overwrites if another writer claims READY after this check.
+	if _, err := root.Lstat("READY"); !errors.Is(err, os.ErrNotExist) {
+		return errors.New("restore marker already exists or cannot be inspected")
+	}
+	if err := root.Rename(".partial", "snapshot"); err != nil {
+		return errors.New("cannot publish restored snapshot")
+	}
+	if err := root.Link(pending, "READY"); err != nil {
+		return errors.New("snapshot staged but cannot publish READY without replacement")
+	}
+	return nil
 }
 
 // checkOnlineMarker only validates the versioned collector completion contract.

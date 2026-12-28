@@ -1,8 +1,10 @@
 import { uiMessage, uiText, useLanguage as useUiLanguage } from "@/lib/language"
 import * as React from "react"
-import { Copy, Download, PencilLine, Search, Trash2, X } from "lucide-react"
+import { Copy, Download, PencilLine, Search, Trash2, Upload, X } from "lucide-react"
 import { type Contact as AddressBookContact } from "@/lib/api"
 import { Button } from "@/components/ui/button"
+import { contactProblems } from "@/lib/profile-contact-input"
+import { sameContact } from "@/lib/profile-contact"
 import { contactsToVCard } from "@/lib/contact-vcard"
 import { PaginationBar } from "@/components/ui/pagination-bar"
 import { Checkbox } from "@/components/ui/checkbox"
@@ -21,6 +23,7 @@ import {
 import { ConfirmDialog } from "@/components/confirm-dialog"
 import { Field, EmptyState } from "@/components/profile-fields"
 
+const ContactImport = React.lazy(() => import("@/components/profile-contact-import"))
 const contactsPerPage = 50
 
 export default function ContactsSection({
@@ -37,13 +40,14 @@ export default function ContactsSection({
   loading: boolean
   failed: boolean
   onRetry: () => void
-  onSave: (form: FormData) => Promise<boolean>
-  onDelete: (id: string) => Promise<unknown>
+  onSave: (form: FormData, previous: AddressBookContact | null) => Promise<boolean>
+  onDelete: (previous: AddressBookContact) => Promise<boolean>
   onCopy: (text: string) => void
   pending: boolean
 }) {
   useUiLanguage()
 
+  const [importing, setImporting] = React.useState(false)
   const [search, setSearch] = React.useState("")
   const [page, setPage] = React.useState(1)
   const searchInput = React.useRef<HTMLInputElement>(null)
@@ -62,10 +66,6 @@ export default function ContactsSection({
     const terms = query.split(/\s+/)
     return items.filter((_, index) => terms.every((term) => searchText[index].includes(term)))
   }, [items, search, searchText])
-  const pages = Math.max(1, Math.ceil(matches.length / contactsPerPage))
-  const currentPage = Math.min(page, pages)
-  const start = (currentPage - 1) * contactsPerPage
-  const pageItems = matches.slice(start, start + contactsPerPage)
   const [selectedIds, setSelectedIds] = React.useState<ReadonlySet<string>>(() => new Set())
   // 跨页、跨搜索保留选择。始终从当前通讯录取值，不导出已删除或编辑前的记录。
   const selected = React.useMemo(
@@ -76,6 +76,26 @@ export default function ContactsSection({
     () => selected.map((item) => item.email).join(", "),
     [selected]
   )
+  const [onlySelected, setOnlySelected] = React.useState(false)
+  const reviewing = onlySelected && selected.length > 0
+  React.useEffect(() => {
+    if (!selected.length) setOnlySelected(false)
+  }, [selected.length])
+  const selectedMatches = React.useMemo(
+    () =>
+      matches === items
+        ? selected
+        : selected.length
+          ? matches.filter((item) => selectedIds.has(item.id))
+          : [],
+    [matches, items, selected, selectedIds]
+  )
+  const visible = reviewing ? selectedMatches : matches
+  const pages = Math.max(1, Math.ceil(visible.length / contactsPerPage))
+  const currentPage = Math.min(page, pages)
+  const start = (currentPage - 1) * contactsPerPage
+  const pageItems = visible.slice(start, start + contactsPerPage)
+  const allMatched = selectedMatches.length === matches.length
   const pageSelected = pageItems.filter((item) => selectedIds.has(item.id)).length
   const selectContacts = React.useCallback((contacts: AddressBookContact[], checked: boolean) => {
     setSelectedIds((current) => {
@@ -96,10 +116,12 @@ export default function ContactsSection({
     () => new Map(items.map((item) => [item.email.toLowerCase(), item])),
     [items]
   )
+  const latest = editing ? contactsByEmail.get(editing.email.toLowerCase()) : undefined
+  const editConflict = !!editing && !sameContact(latest, editing)
   const saving = React.useRef(false)
   async function submitContact(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (saving.current || pending) return
+    if (saving.current || actionsDisabled || editConflict) return
     const form = event.currentTarget
     const data = new FormData(form)
     // 服务端按邮箱地址更新联系人。修改地址会创建另一条记录。
@@ -107,7 +129,6 @@ export default function ContactsSection({
       data.set("email", editing.email)
     } else {
       // 新增与更新共用同一个接口。即使浏览器自动填充未触发 change，也不能静默覆盖已有备注。
-      if (loading || failed) return
       const existing = contactsByEmail.get(
         String(data.get("email") || "")
           .trim()
@@ -120,7 +141,7 @@ export default function ContactsSection({
     }
     saving.current = true
     try {
-      if (await onSave(data)) {
+      if (await onSave(data, editing)) {
         if (editing) setEditing(null)
         else form.reset()
       }
@@ -130,14 +151,13 @@ export default function ContactsSection({
   }
   const [deleteTargetId, setDeleteTargetId] = React.useState("")
   const [removing, setRemoving] = React.useState<AddressBookContact | null>(null)
-  async function removeContact(id: string) {
-    if (deleteTargetId) return
-    setDeleteTargetId(id)
+  const deleteConflict =
+    !!removing && !sameContact(contactsByEmail.get(removing.email.toLowerCase()), removing)
+  async function removeContact() {
+    if (!removing || deleteTargetId || actionsDisabled || deleteConflict) return
+    setDeleteTargetId(removing.id)
     try {
-      await onDelete(id)
-      setRemoving(null)
-    } catch {
-      // 错误 toast 由 mutation 层处理，保留弹窗方便重试。
+      if (await onDelete(removing)) setRemoving(null)
     } finally {
       setDeleteTargetId("")
     }
@@ -146,11 +166,36 @@ export default function ContactsSection({
     <div className="grid gap-6 lg:grid-cols-[380px_minmax(0,1fr)]">
       <Card>
         <CardHeader>
-          <CardTitle>{uiText("新增联系人")}</CardTitle>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <CardTitle>{uiText("新增联系人")}</CardTitle>
+            <Dialog open={importing} onOpenChange={setImporting}>
+              <DialogTrigger asChild>
+                <Button type="button" size="sm" variant="outline" disabled={actionsDisabled}>
+                  <Upload />
+                  {uiText("导入 vCard")}
+                </Button>
+              </DialogTrigger>
+              {importing && (
+                <React.Suspense
+                  fallback={
+                    <DialogContent aria-describedby={undefined}>
+                      <DialogTitle>{uiText("加载中...")}</DialogTitle>
+                    </DialogContent>
+                  }
+                >
+                  <ContactImport
+                    directory={contactsByEmail}
+                    disabled={actionsDisabled}
+                    onClose={() => setImporting(false)}
+                  />
+                </React.Suspense>
+              )}
+            </Dialog>
+          </div>
         </CardHeader>
         <CardContent>
           <ContactForm
-            pending={pending && !editing && !deleteTargetId}
+            pending={pending}
             onSubmit={submitContact}
             contactsByEmail={contactsByEmail}
             checking={loading}
@@ -166,7 +211,11 @@ export default function ContactsSection({
             <span role="status" className="ml-auto text-xs tabular-nums text-muted-foreground">
               {loading
                 ? uiText("加载中...")
-                : !failed && uiText("{0} / {1} 人", [matches.length, items.length])}
+                : !failed &&
+                  uiText(reviewing ? "已选联系人 {0} / {1} 人" : "{0} / {1} 人", [
+                    visible.length,
+                    reviewing ? selected.length : items.length,
+                  ])}
             </span>
             <ExportContacts
               key={selected.length ? "selected" : "all"}
@@ -186,7 +235,7 @@ export default function ContactsSection({
               type="search"
               className="px-9 [&::-webkit-search-cancel-button]:hidden"
               aria-label={uiText("搜索联系人")}
-              placeholder={uiText("搜索姓名、邮箱或备注")}
+              placeholder={uiText(reviewing ? "在已选联系人中搜索" : "搜索姓名、邮箱或备注")}
               value={search}
               onChange={(event) => changeSearch(event.target.value)}
               onKeyDown={(event) => {
@@ -231,6 +280,7 @@ export default function ContactsSection({
                 <>
                   <Checkbox
                     id={selectPageId}
+                    disabled={actionsDisabled}
                     checked={
                       pageSelected === 0
                         ? false
@@ -241,12 +291,37 @@ export default function ContactsSection({
                     onCheckedChange={(value) => selectContacts(pageItems, value === true)}
                   />
                   <Label htmlFor={selectPageId} className="text-xs">
-                    {uiText("全选本页")}
+                    {uiText(reviewing ? "取消选择本页" : "全选本页")}
                   </Label>
+                  {!reviewing && pages > 1 && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      disabled={actionsDisabled}
+                      onClick={() => selectContacts(matches, !allMatched)}
+                    >
+                      {uiText(allMatched ? "取消选择全部匹配（{0}）" : "选择全部匹配（{0}）", [
+                        matches.length,
+                      ])}
+                    </Button>
+                  )}
                 </>
               )}
               {selected.length > 0 && (
                 <>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant={reviewing ? "secondary" : "ghost"}
+                    aria-pressed={reviewing}
+                    onClick={() => {
+                      setOnlySelected(!reviewing)
+                      setPage(1)
+                    }}
+                  >
+                    {uiText("只看已选")}
+                  </Button>
                   <Button
                     type="button"
                     variant="outline"
@@ -266,6 +341,13 @@ export default function ContactsSection({
                   >
                     {uiText("清空选择")}
                   </Button>
+                  {selected.length > selectedMatches.length && (
+                    <p role="status" className="w-full text-xs text-muted-foreground">
+                      {uiText("复制和导出将包含搜索结果之外的 {0} 位已选联系人。", [
+                        selected.length - selectedMatches.length,
+                      ])}
+                    </p>
+                  )}
                   <details className="w-full min-w-0 text-xs text-muted-foreground">
                     <summary className="cursor-pointer">
                       {uiText("查看已选（共 {0} 人，本页 {1} 人）", [
@@ -286,7 +368,7 @@ export default function ContactsSection({
               <PaginationBar
                 page={currentPage}
                 totalPages={pages}
-                totalItems={matches.length}
+                totalItems={visible.length}
                 onPageChange={setPage}
               />
             </nav>
@@ -297,14 +379,22 @@ export default function ContactsSection({
               item={item}
               selected={selectedIds.has(item.id)}
               onSelect={selectContacts}
-              pending={pending}
+              pending={actionsDisabled}
               onCopy={onCopy}
               onEdit={setEditing}
               onRemove={setRemoving}
             />
           ))}
-          {!loading && !failed && matches.length === 0 && (
-            <EmptyState text={uiText(items.length ? "没有匹配的联系人" : "暂无联系人")} />
+          {!loading && !failed && visible.length === 0 && (
+            <EmptyState
+              text={uiText(
+                reviewing
+                  ? "已选联系人中没有匹配项"
+                  : items.length
+                    ? "没有匹配的联系人"
+                    : "暂无联系人"
+              )}
+            />
           )}
         </CardContent>
       </Card>
@@ -318,10 +408,41 @@ export default function ContactsSection({
           <DialogHeader>
             <DialogTitle>{uiText("编辑联系人")}</DialogTitle>
           </DialogHeader>
+          {editConflict && !pending && !loading && !failed && (
+            <div role="alert" className="space-y-1 wrap-anywhere text-sm text-muted-foreground">
+              {latest ? (
+                <>
+                  <p>{uiText("联系人已变化。继续编辑时将保留你修改的字段，其余使用最新值。")}</p>
+                  <p>{uiText("最新姓名：{0}", [latest.name])}</p>
+                  <p className="max-h-24 overflow-auto whitespace-pre-wrap">
+                    {uiText("最新备注：{0}", [latest.note || "无"])}
+                  </p>
+                  {latest.id === editing?.id && latest.createdAt === editing.createdAt ? (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={() => setEditing(latest)}
+                    >
+                      {uiText("已核对，继续编辑")}
+                    </Button>
+                  ) : (
+                    <p>{uiText("此邮箱已重新添加，请关闭后重新打开联系人。")}</p>
+                  )}
+                </>
+              ) : (
+                uiText("该联系人已不存在，请复制需要保留的内容后关闭。")
+              )}
+            </div>
+          )}
           {editing && (
             <ContactForm
               key={editing.id}
               item={editing}
+              checking={loading}
+              checkFailed={failed}
+              onRetry={onRetry}
+              conflict={editConflict}
               pending={pending}
               onSubmit={submitContact}
               onCancel={() => setEditing(null)}
@@ -333,17 +454,22 @@ export default function ContactsSection({
         open={!!removing}
         title="删除联系人？"
         description={
-          removing ? uiMessage("{0} 将从联系人列表中移除。", [removing.email]) : undefined
+          failed
+            ? "联系人加载失败，请取消并重试。"
+            : deleteConflict && !deleteTargetId
+              ? "联系人已变化或已删除，请取消后重新核对。"
+              : removing
+                ? uiMessage("{0} 将从联系人列表中移除。", [removing.email])
+                : undefined
         }
         confirmText="删除联系人"
         destructive
         pending={!!deleteTargetId}
+        confirmDisabled={actionsDisabled || deleteConflict}
         onOpenChange={(open) => {
           if (!open) setRemoving(null)
         }}
-        onConfirm={() => {
-          if (removing) void removeContact(removing.id)
-        }}
+        onConfirm={() => void removeContact()}
       />
     </div>
   )
@@ -371,6 +497,7 @@ const ContactRow = React.memo(function ContactRow({
     <div className="flex items-center gap-2 rounded-lg bg-muted/40 p-3 has-[[aria-checked=true]]:bg-accent">
       <Checkbox
         checked={selected}
+        disabled={pending}
         aria-label={uiText("选择联系人 {0}", [item.email])}
         onCheckedChange={(value) => onSelect([item], value === true)}
       />
@@ -425,6 +552,7 @@ function ContactForm({
   contactsByEmail,
   checking,
   checkFailed,
+  conflict,
   onRetry,
 }: {
   item?: AddressBookContact
@@ -434,22 +562,52 @@ function ContactForm({
   contactsByEmail?: Map<string, AddressBookContact>
   checking?: boolean
   checkFailed?: boolean
+  conflict?: boolean
   onRetry?: () => void
 }) {
+  // 只记录用户改过的字段，核对新版本后其余字段自动跟随原记录。
+  const [nameDraft, setNameDraft] = React.useState<string>()
+  const [noteDraft, setNoteDraft] = React.useState<string>()
   const [address, setAddress] = React.useState("")
   const existing = contactsByEmail?.get(address)
   const hintId = React.useId()
+  const nameId = React.useId()
+  const noteId = React.useId()
+  const name = nameDraft ?? item?.name ?? ""
+  const note = noteDraft ?? item?.note ?? ""
+  const problems = contactProblems({ name, note, email: item?.email ?? address })
+  // 重复邮箱只打开原记录，新增草稿的姓名和备注不会用于该次提交。
+  const invalid = !existing && !!(problems.name || problems.note || (address && problems.email))
   return (
-    <form onSubmit={onSubmit} onReset={() => setAddress("")}>
+    <form
+      onSubmit={(event) => {
+        if (invalid) event.preventDefault()
+        else onSubmit(event)
+      }}
+      onReset={() => {
+        setAddress("")
+        setNameDraft(undefined)
+        setNoteDraft(undefined)
+      }}
+    >
       <fieldset className="min-w-0 space-y-4" disabled={pending}>
         <Field label={uiText("姓名")}>
           <Input
             name="name"
-            defaultValue={item?.name}
+            value={name}
+            aria-invalid={!!problems.name}
+            aria-describedby={problems.name ? nameId : undefined}
+            onChange={({ currentTarget: { value } }) =>
+              setNameDraft(value === item?.name ? undefined : value)
+            }
             placeholder={uiText("张三")}
-            maxLength={80}
           />
         </Field>
+        {problems.name && (
+          <p id={nameId} role="alert" className="text-sm text-destructive">
+            {uiText(problems.name)}
+          </p>
+        )}
         <Field label={uiText(item ? "邮箱（不可更改）" : "邮箱")}>
           <Input
             name="email"
@@ -457,11 +615,16 @@ function ContactForm({
             defaultValue={item?.email}
             readOnly={!!item}
             onChange={(event) => setAddress(event.currentTarget.value.trim().toLowerCase())}
-            aria-describedby={existing ? hintId : undefined}
-            maxLength={254}
+            aria-invalid={!!address && !!problems.email}
+            aria-describedby={existing || (address && problems.email) ? hintId : undefined}
             required
           />
         </Field>
+        {!existing && address && problems.email && (
+          <p id={hintId} role="alert" className="text-sm text-destructive">
+            {uiText(problems.email)}
+          </p>
+        )}
         {existing && (
           <p id={hintId} role="status" className="wrap-anywhere text-sm text-muted-foreground">
             {uiText("该邮箱已属于联系人「{0}」。请打开原记录编辑，当前填写的内容将保留。", [
@@ -470,8 +633,22 @@ function ContactForm({
           </p>
         )}
         <Field label={uiText("备注")}>
-          <Textarea name="note" defaultValue={item?.note} rows={2} />
+          <Textarea
+            name="note"
+            value={note}
+            aria-invalid={!!problems.note}
+            aria-describedby={problems.note ? noteId : undefined}
+            rows={2}
+            onChange={({ currentTarget: { value } }) =>
+              setNoteDraft(value === item?.note?.replace(/\r\n?/g, "\n") ? undefined : value)
+            }
+          />
         </Field>
+        {problems.note && (
+          <p id={noteId} role="alert" className="text-sm text-destructive">
+            {uiText(problems.note)}
+          </p>
+        )}
         <div className="flex justify-end gap-2">
           {onCancel && (
             <Button type="button" variant="outline" onClick={onCancel}>
@@ -483,7 +660,11 @@ function ContactForm({
               {uiText("无法核对邮箱，重新加载联系人")}
             </Button>
           ) : (
-            <Button type="submit" disabled={checking} className={item ? undefined : "w-full"}>
+            <Button
+              type="submit"
+              disabled={checking || conflict || invalid}
+              className={item ? undefined : "w-full"}
+            >
               {pending
                 ? uiText("保存中...")
                 : checking
@@ -510,14 +691,24 @@ function ExportContacts({
   filtered: boolean
   disabled: boolean
 }) {
-  const [open, setOpen] = React.useState(false)
+  const [reviewed, setReviewed] = React.useState<AddressBookContact[] | null>(null)
+  const changed =
+    !!reviewed &&
+    reviewed !== items &&
+    (reviewed.length !== items.length ||
+      reviewed.some((item, index) => !sameContact(items[index], item)))
   const [includeNotes, setIncludeNotes] = React.useState(false)
   const [failed, setFailed] = React.useState(false)
   const notesId = React.useId()
+  function review(next: boolean) {
+    setIncludeNotes(false)
+    setFailed(false)
+    setReviewed(next ? items : null)
+  }
   function download() {
-    if (disabled) return
+    if (!reviewed || changed || disabled) return
     try {
-      const file = new Blob([contactsToVCard(items, includeNotes)], {
+      const file = new Blob([contactsToVCard(reviewed, includeNotes)], {
         type: "text/vcard;charset=utf-8",
       })
       const link = document.createElement("a")
@@ -526,20 +717,13 @@ function ExportContacts({
       link.href = url
       link.download = "blue-mail-contacts.vcf"
       link.click()
-      setOpen(false)
+      review(false)
     } catch {
       setFailed(true)
     }
   }
   return (
-    <Dialog
-      open={open}
-      onOpenChange={(next) => {
-        setIncludeNotes(false)
-        setFailed(false)
-        setOpen(next)
-      }}
-    >
+    <Dialog open={!!reviewed} onOpenChange={review}>
       <DialogTrigger asChild>
         <Button type="button" variant="outline" size="sm" disabled={disabled}>
           <Download />
@@ -559,10 +743,24 @@ function ExportContacts({
             )}
           </DialogTitle>
         </DialogHeader>
+        {changed && (
+          <p role="alert" className="text-sm text-destructive">
+            {uiText("联系人或备注已变化，请重新核对导出范围。")}
+          </p>
+        )}
+        {reviewed && (
+          <details className="min-w-0 text-sm">
+            <summary className="cursor-pointer">{uiText("查看导出邮箱")}</summary>
+            <p className="mt-2 max-h-32 overflow-auto wrap-anywhere select-text text-muted-foreground">
+              {items.map((item) => item.email).join(", ")}
+            </p>
+          </details>
+        )}
         <div className="flex items-center gap-2">
           <Checkbox
             id={notesId}
-            checked={includeNotes}
+            checked={includeNotes && !changed}
+            disabled={changed || disabled}
             onCheckedChange={(value) => setIncludeNotes(value === true)}
           />
           <Label htmlFor={notesId}>{uiText("同时导出备注")}</Label>
@@ -573,12 +771,18 @@ function ExportContacts({
           </p>
         )}
         <DialogFooter>
-          <Button type="button" variant="outline" onClick={() => setOpen(false)}>
+          <Button type="button" variant="outline" onClick={() => review(false)}>
             {uiText("取消")}
           </Button>
-          <Button type="button" disabled={disabled} onClick={download}>
-            {uiText("下载 vCard (.vcf)")}
-          </Button>
+          {changed ? (
+            <Button type="button" disabled={disabled} onClick={() => review(true)}>
+              {uiText("重新核对")}
+            </Button>
+          ) : (
+            <Button type="button" disabled={disabled} onClick={download}>
+              {uiText("下载 vCard (.vcf)")}
+            </Button>
+          )}
         </DialogFooter>
       </DialogContent>
     </Dialog>

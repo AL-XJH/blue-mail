@@ -203,8 +203,59 @@ func runInstallWithActions(ctx context.Context, args []string, stdout, _ io.Writ
 	return nil
 }
 
+// Give long paths their own line. Keep each quoted value intact for copying,
+// including when the terminal has to soft-wrap the path itself.
+func restoreReceiptField(label, value string) string {
+	quoted := fmt.Sprintf("%q", value)
+	row := fmt.Sprintf("  %-17s%s", label, quoted)
+	if len(row) > 80 {
+		return "  " + label + "\n    " + quoted
+	}
+	return row
+}
+
+const restoreServiceWarning = "  Services NOT started. Inspect health before starting.\n"
+
+// Receipts also accompany partial switches. Only the journal can confirm which
+// of the saved directories exist, so keep them separate from rollback inputs.
+func installReceipt(info install.JournalInfo, terminal bool) string {
+	targets := info.RollbackTargets
+	suffix := ".rollback-" + info.TransactionID
+	plan := filepath.Join(targets.Data, "restore-install-plan.json")
+	if terminal {
+		return "Restore transaction\n" +
+			restoreReceiptField("transaction", info.TransactionID) + "\n" +
+			restoreReceiptField("journal", info.Path) + "\n\n" +
+			"Original live targets for rollback\n" +
+			restoreReceiptField("rollback-data", targets.Data) + "\n" +
+			restoreReceiptField("rollback-mail", targets.Mail) + "\n" +
+			restoreReceiptField("rollback-dkim", targets.DKIM) + "\n\n" +
+			"Saved directories (check the journal before use)\n" +
+			restoreReceiptField("saved-old-data", targets.Data+suffix) + "\n" +
+			restoreReceiptField("saved-old-mail", targets.Mail+suffix) + "\n" +
+			restoreReceiptField("saved-old-dkim", targets.DKIM+suffix) + "\n\n" +
+			"Before starting services\n" +
+			restoreReceiptField("review-plan", plan) + "\n" + restoreServiceWarning
+	}
+	return fmt.Sprintf(`transaction=%q
+journal=%q
+rollback-data=%q
+rollback-mail=%q
+rollback-dkim=%q
+rollback-targets above are the original live target arguments, not the saved trees
+saved-old-data=%q
+saved-old-mail=%q
+saved-old-dkim=%q
+review-plan=%q
+services NOT started; inspect health before start
+`, info.TransactionID, info.Path,
+		targets.Data, targets.Mail, targets.DKIM,
+		targets.Data+suffix, targets.Mail+suffix, targets.DKIM+suffix,
+		plan)
+}
+
 func writeInstallReceipt(stdout io.Writer, info install.JournalInfo) error {
-	_, err := fmt.Fprintf(stdout, "transaction=%q\njournal=%q\nrollback-data=%q\nrollback-mail=%q\nrollback-dkim=%q\nrollback-targets above are the original live target arguments, not the saved trees\nsaved-old-data=%q\nsaved-old-mail=%q\nsaved-old-dkim=%q\nreview-plan=%q\nservices NOT started; inspect health before start\n", info.TransactionID, info.Path, info.RollbackTargets.Data, info.RollbackTargets.Mail, info.RollbackTargets.DKIM, info.RollbackTargets.Data+".rollback-"+info.TransactionID, info.RollbackTargets.Mail+".rollback-"+info.TransactionID, info.RollbackTargets.DKIM+".rollback-"+info.TransactionID, filepath.Join(info.RollbackTargets.Data, "restore-install-plan.json"))
+	_, err := io.WriteString(stdout, installReceipt(info, isReportTerminal(stdout)))
 	if err != nil {
 		return errors.New("cannot write restore transaction receipt; retain journal; services NOT started")
 	}
@@ -213,6 +264,14 @@ func writeInstallReceipt(stdout io.Writer, info install.JournalInfo) error {
 
 func runRollback(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	return runRollbackWithActions(ctx, args, stdout, stderr, productionInstallActions())
+}
+
+func rollbackReceipt(journal string, terminal bool) string {
+	if terminal {
+		return "Rollback completed\n" + restoreReceiptField("journal", journal) +
+			"\n\nBefore starting services\n" + restoreServiceWarning
+	}
+	return fmt.Sprintf("journal=%q\nservices NOT started; inspect health before start\n", journal)
 }
 
 func runRollbackWithActions(ctx context.Context, args []string, stdout, _ io.Writer, actions installActions) error {
@@ -239,7 +298,7 @@ func runRollbackWithActions(ctx context.Context, args []string, stdout, _ io.Wri
 	if err := actions.rollback(ctx, *journal, *targets, *confirmed); err != nil {
 		return errors.New("restore rollback failed; retain journal and all transaction directories; services NOT started")
 	}
-	if _, err := fmt.Fprintf(stdout, "journal=%q\nservices NOT started; inspect health before start\n", *journal); err != nil {
+	if _, err := io.WriteString(stdout, rollbackReceipt(*journal, isReportTerminal(stdout))); err != nil {
 		return errors.New("cannot write rollback receipt; retain journal; services NOT started")
 	}
 	return nil

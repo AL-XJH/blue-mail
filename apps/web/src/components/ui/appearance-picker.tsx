@@ -325,4 +325,3 @@ function reconcilePreferences(current: Preferences, next: Preferences) {
     ? current
     : next
 }
-

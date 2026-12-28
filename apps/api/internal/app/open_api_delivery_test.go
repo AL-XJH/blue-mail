@@ -149,3 +149,21 @@ func TestOpenAPIDeliveryWebhookRequiresCompleteBatch(t *testing.T) {
 		t.Fatalf("stored=%d err=%v", count, err)
 	}
 }
+
+func TestOpenAPIDeliveryOutboxPreservesEventPairs(t *testing.T) {
+	a, events := deliveryBatchFixture(t, 3)
+	a.updateConfig(func(c *Config) { c.StatusWebhookURL = "https://hooks.example.test/status" })
+	events[0].Provider, events[0].ID = "relay:west", "123"
+	events[1].Provider, events[1].ID = "relay", "west:123"
+	events[2].Provider, events[2].ID = strings.Repeat("a", 80), strings.Repeat("b", 200)
+	if got := submitDeliveryBatch(t, a, events, 200); got != (deliveryBatchResult{Accepted: 3}) {
+		t.Fatal(got)
+	}
+	if got := submitDeliveryBatch(t, a, events, 200); got != (deliveryBatchResult{Duplicates: 3}) {
+		t.Fatal(got)
+	}
+	var count, longest int
+	if err := a.db.QueryRow("SELECT COUNT(*), MAX(LENGTH(event_key)) FROM status_webhook_outbox WHERE event_type='delivery.delivered'").Scan(&count, &longest); err != nil || count != 3 || longest > 255 {
+		t.Fatalf("notifications=%d longest key=%d err=%v", count, longest, err)
+	}
+}

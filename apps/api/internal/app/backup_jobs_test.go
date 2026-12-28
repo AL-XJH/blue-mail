@@ -7,10 +7,12 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -21,7 +23,7 @@ import (
 	"blue-mail-api/internal/backup/storage"
 )
 
-func backupJobFixture(t *testing.T, a *App) (catalog.Entry, []backupDestinationRecord, []byte) {
+func backupJobFixture(t testing.TB, a *App) (catalog.Entry, []backupDestinationRecord, []byte) {
 	t.Helper()
 	a.config().BackupSecretKey = backupTestKey
 	a.config().BackupArtifactDir = t.TempDir()
@@ -526,6 +528,47 @@ func TestBackupUploadHTTPDeleteKeepsRecordWhenRemoteDeleteFails(t *testing.T) {
 	}
 }
 
+func TestBackupJobReportDownload(t *testing.T) {
+	a := newTestApp(t)
+	entry, records, _ := backupJobFixture(t, a)
+	client := backupLoggedInAdmin(t, a)
+	job, err := a.enqueueBackupUpload(t.Context(), "report-actor", "report-download-001", entry.ID, []string{records[0].Config.ID, records[1].Config.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	read := func(query, disposition string) []byte {
+		t.Helper()
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, client.server.URL+"/api/admin/backups/jobs/"+job.ID+query, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.AddCookie(client.cookie)
+		res, err := client.server.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		if res.StatusCode != http.StatusOK || res.Header.Get("Cache-Control") != "no-store" ||
+			res.Header.Get("Content-Disposition") != disposition || res.Header.Get("Content-Type") != "application/json; charset=utf-8" {
+			t.Fatalf("unexpected report response for query %q, status %d", query, res.StatusCode)
+		}
+		body, err := io.ReadAll(res.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return body
+	}
+	detail := read("", "")
+	report := read("?download=1", `attachment; filename="`+job.ID+`.json"`)
+	if bytes.Count(detail, []byte("\n")) != 1 || !bytes.Contains(report, []byte("\n  \"locations\": [\n    {")) {
+		t.Fatal("expected compact job details and indented download locations")
+	}
+	var compact bytes.Buffer
+	if err := json.Compact(&compact, report); err != nil || !bytes.Equal(compact.Bytes(), bytes.TrimSpace(detail)) {
+		t.Fatal("download must match the redacted job details")
+	}
+}
+
 func TestBackupUploadHTTPQueueHistoryAndLimits(t *testing.T) {
 	a := newTestApp(t)
 	entry, records, _ := backupJobFixture(t, a)
@@ -748,12 +791,25 @@ func TestBackupHistoryArchiveFiltersAndCounts(t *testing.T) {
 	if cursor == "" || get(q+"&cursor="+cursor, 1, 11) != "" {
 		t.Fatal("pagination")
 	}
+	equivalent := url.Values{
+		"from":   {"2026-01-02T01:00:00+01:00"},
+		"to":     {"2026-01-03T00:59:59.999999999+01:00"},
+		"sha256": {entry.SHA256},
+		"cursor": {cursor},
+	}
+	get(equivalent.Encode(), 1, 11)
 	get("artifactId="+entry.ID, 10, 13)
 	get("artifactId="+entry.ID+"&sha256="+strings.Repeat("d", 64), 0, 0)
 	get("from=2026-01-02T01:00:00%2B01:00&to=2026-01-02T00:00:00.000000001Z", 2, 2)
-	for _, q := range []string{"sha256=bad", "artifactId=bad", "from=2026-02-29", "from=2026-01-03&to=2026-01-02", "from=yesterday", "to=bad", "sha256=&sha256=", "from=%ff"} {
+	get("from=2026-01-02T00:00:00.0000000010Z&to=2026-01-02T00:00:00.00000000100Z", 1, 1)
+	for _, q := range []string{"sha256=bad", "artifactId=bad", "from=2026-02-29", "from=2026-01-03&to=2026-01-02", "from=yesterday", "to=bad", "sha256=&sha256=", "from=%ff",
+		"from=" + url.QueryEscape("2026-01-02T0:00:00Z"),
+		"from=2026-01-02T00:00:00.0000000011Z",
+		"to=" + url.QueryEscape("2026-01-02T00:00:00,5Z"),
+		"to=" + url.QueryEscape("2026-01-02T00:00:00+00:60"),
+	} {
 		if status := client.do("GET", path+q, nil, nil); status != 400 {
-			t.Fatalf("%s status=%d", q, status)
+			t.Errorf("%s status=%d", q, status)
 		}
 	}
 }

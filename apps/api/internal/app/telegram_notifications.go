@@ -22,6 +22,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/go-chi/chi/v5"
 )
@@ -40,11 +41,11 @@ const (
 	// 手机 Telegram 气泡里的 16 个汉字或 32 个英文字符；先折行再数行，
 	// 才能真的限制用户看到的行数，而不是只数正文里的换行符。
 	telegramBodyLineMaxColumns = 32
-	// 点「展开」时最多渲染这么多正文字符；再多 Telegram 也发不出去。
+	// 正文按可见字符分页，给标题、发件人、时间和页码留出空间。
 	telegramPreviewBodyMaxRunes = 3000
 	// 只留一个省略号：后面没有可点的地方，写「完整内容请点打开邮件」是废话。
 	telegramTruncatedHint = "…"
-	// 摘要卡片里分隔标题与正文的那一行。
+	// 旧版纯文本卡片里分隔标题与正文的那一行。
 	telegramCardDivider = "-----------"
 )
 
@@ -82,7 +83,9 @@ type telegramNotificationPayload struct {
 	Text string `json:"text"`
 	// Parts 是整封邮件拆出来的多条消息（按顺序发）。为空时退回发 Text。
 	Parts []string `json:"parts,omitempty"`
-	URL   string   `json:"url,omitempty"`
+	// 已投递的译文卡片供「返回」还原，原始主题和全文仍供展开和摘要使用。
+	TranslatedCard string `json:"translatedCard,omitempty"`
+	URL            string `json:"url,omitempty"`
 	// Code 是识别出的验证码，仅用于给消息挂「复制验证码」按钮。
 	Code string `json:"code,omitempty"`
 	// 下面四个是原文，发送前如果判定为外文会在 worker 里翻成中文重新拼 Parts。
@@ -108,12 +111,17 @@ type telegramAPIResponse struct {
 	} `json:"parameters"`
 }
 
-func (r telegramAPIResponse) resultMessageID() int64 {
+func (r telegramAPIResponse) resultTarget(chatID string) (string, int64) {
 	var value struct {
-		MessageID int64 `json:"message_id"`
+		MessageID int64        `json:"message_id"`
+		Chat      telegramChat `json:"chat"`
 	}
 	_ = json.Unmarshal(r.Result, &value)
-	return value.MessageID
+	// sendMessage 接受 @用户名，后续回调和回复使用的是数字 chat.id。
+	if value.Chat.ID != 0 {
+		chatID = strconv.FormatInt(value.Chat.ID, 10)
+	}
+	return chatID, value.MessageID
 }
 
 func (r telegramAPIResponse) resultUsername() string {
@@ -448,7 +456,7 @@ func (a *App) handleResendTelegramNotification(w http.ResponseWriter, r *http.Re
 const telegramNotificationRecentQuery = `SELECT created_at FROM telegram_notification_outbox
  WHERE user_id=? AND message_id=? AND created_at>? ORDER BY created_at DESC LIMIT 1`
 
-// 用定宽 UTC 时间沿用户时间索引倒序查找。多条规则同时命中时，以最近一次入队为准。
+// 按用户、邮件和定宽 UTC 时间查找。多条规则同时命中时，以最近一次入队为准。
 func (a *App) telegramManualCooldownRemaining(ctx context.Context, userID, messageID string, now time.Time) (time.Duration, error) {
 	var created string
 	cutoff := now.Add(-telegramNotificationManualCooldown)
@@ -524,20 +532,23 @@ func (a *App) enqueueTelegramNotification(ctx context.Context, userID, mailboxID
 	if err != nil {
 		return false, err
 	}
-	if user.Disabled || !userHasPermission(user, PermissionMailRules) || !userHasPermission(user, PermissionMailAccess) || !userHasPermission(user, PermissionMailRead) {
+	if !canReceiveTelegramMail(user) {
 		return false, nil
 	}
 	if strings.TrimSpace(a.config().NotificationSecretKey) == "" {
 		return false, nil
 	}
-	// 同步历史邮件时，先随通知设置读取收件时间，避免把整封旧邮件读进内存。
+	// 随设置预检查事件键和收件时间，避免为重复事件或历史邮件加载正文、生成卡片。
+	// 并发入队仍由 INSERT 的唯一约束裁决。
+	eventKey := "telegram:" + ruleID + ":" + messageID
 	var settings telegramSettingsRecord
 	var receivedAt string
 	err = a.db.QueryRowContext(ctx, `SELECT s.bot_token_ciphertext,s.chat_id,s.webhook_secret,
         COALESCE((SELECT m.received_at FROM messages m JOIN mailboxes mb ON mb.id=m.mailbox_id
             WHERE m.id=? AND m.mailbox_id=? AND mb.user_id=s.user_id),'')
-        FROM telegram_notification_settings s WHERE s.user_id=? AND s.enabled=1 AND s.bot_token_ciphertext<>'' AND s.chat_id<>''`,
-		messageID, mailboxID, userID).Scan(&settings.BotTokenCiphertext, &settings.ChatID, &settings.WebhookSecret, &receivedAt)
+        FROM telegram_notification_settings s WHERE s.user_id=? AND s.enabled=1 AND s.bot_token_ciphertext<>'' AND s.chat_id<>''
+        AND NOT EXISTS (SELECT 1 FROM telegram_notification_outbox WHERE event_key=?)`,
+		messageID, mailboxID, userID, eventKey).Scan(&settings.BotTokenCiphertext, &settings.ChatID, &settings.WebhookSecret, &receivedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -594,7 +605,6 @@ func (a *App) enqueueTelegramNotification(ctx context.Context, userID, mailboxID
 	}
 	at := a.now().UTC()
 	now := queueTimestamp(at)
-	eventKey := "telegram:" + ruleID + ":" + messageID
 	// 保存设置会清空待发通知。若组装正文期间绑定已变，不能在清理后又把旧邮件排给新目标。
 	// 同一目标重新启用也会轮换 webhook_secret，正常投递进度则只会改变 updated_at 等字段。
 	query := `INSERT INTO telegram_notification_outbox(id,event_key,user_id,mailbox_id,message_id,rule_id,payload_json,next_attempt_at,created_at,updated_at)
@@ -663,16 +673,27 @@ func telegramReceivedStamp(receivedAt string) string {
 	return received.In(ruleDateLocation()).Format("01/02 15:04")
 }
 
+// 只扫描需要的前缀，在 UTF-8 字符边界切开，长正文的剩余部分无需复制。
+func splitTelegramRunes(value string, limit int) (string, string) {
+	for i := range value {
+		if limit == 0 {
+			return value[:i], value[i:]
+		}
+		limit--
+	}
+	return value, ""
+}
+
 // telegramTruncateRunes 按可见字符数截断，超出时补省略号。
 func telegramTruncateRunes(value string, max int) string {
 	if max <= 0 {
 		return value
 	}
-	runes := []rune(value)
-	if len(runes) <= max {
+	prefix, tail := splitTelegramRunes(value, max)
+	if tail == "" {
 		return value
 	}
-	return strings.TrimSpace(string(runes[:max])) + "…"
+	return strings.TrimSpace(prefix) + "…"
 }
 
 // telegramCardText 是历史 outbox 的纯文本回退卡片：旧 payload 只有 Text 时
@@ -723,12 +744,12 @@ func telegramCardHTML(content telegramMessageContent, full bool) string {
 		rawSender = content.FromAddress
 	}
 	sender := telegramTruncateRunes(telegramDisplayName(rawSender), 80)
-	text := "<b>" + telegramEscapeText(subject) + "</b>\n<code>" + telegramEscapeText(sender) + "</code>"
+	text := "<b>" + telegramEscapeText(subject) + "</b>\n" + telegramEscapeText(sender)
 	if body := telegramBodyHTML(content.Body, full); body != "" {
-		text += "\n<blockquote>" + body + "</blockquote>"
+		text += "\n\n<blockquote>" + body + "</blockquote>"
 	}
 	if stamp := telegramReceivedStamp(content.ReceivedAt); stamp != "" {
-		text += "\n<code>" + telegramEscapeText(stamp) + "</code>"
+		text += "\n<i>" + telegramEscapeText(stamp) + "</i>"
 	}
 	return text
 }
@@ -740,24 +761,21 @@ func telegramLooksLikeHTML(text string) bool {
 	return strings.HasPrefix(text, "<b>") && strings.Contains(text, "</b>")
 }
 
-// telegramBodyHTML 把纯文本正文转成引用块里的 HTML。compact 模式按显示
-// 列宽折行后只保留前 12 行，第 13 行固定是省略号；full 模式用于「展开」，
-// 只按总字数截断，不再折行。
+// 展开时传入已经分页的正文。紧凑卡片一般最多 12 行，单个长 URL
+// 可能独占整张卡片，仍需在 HTML 转义之前限制可见字数。
 func telegramBodyHTML(body string, full bool) string {
-	if full {
-		body = normalizePlainBody(body)
-		chunk, rest := takeTelegramChunk([]rune(body), telegramPreviewBodyMaxRunes)
-		lines := strings.Split(chunk, "\n")
-		if len(rest) > 0 {
+	if !full {
+		lines, truncated := telegramWrapBody(body, telegramBodyLineMaxColumns, telegramBodyMaxLines)
+		if truncated {
 			lines = append(lines, telegramTruncatedHint)
 		}
-		return telegramChunkHTML(strings.Join(lines, "\n"))
+		body = strings.Join(lines, "\n")
 	}
-	lines, truncated := telegramWrapBody(body, telegramBodyLineMaxColumns, telegramBodyMaxLines)
-	if truncated {
-		lines = append(lines, telegramTruncatedHint)
+	chunk, rest := takeTelegramChunk(body)
+	if rest != "" {
+		chunk += "\n" + telegramTruncatedHint
 	}
-	return telegramChunkHTML(strings.Join(lines, "\n"))
+	return telegramChunkHTML(chunk)
 }
 
 // 折行时按需处理空白，避免为了 12 行预览把整封信再次 normalizePlainBody。
@@ -832,6 +850,10 @@ func telegramWrapLine(line string, maxColumns int) iter.Seq2[string, int] {
 				current.WriteString(chunk)
 				width += columns
 				word = word[len(chunk):]
+				// 为标点提前换行时，剩余列数不能用来在同一词内补空格。
+				if word != "" && !flush() {
+					return
+				}
 			}
 		}
 		flush()
@@ -842,25 +864,68 @@ func telegramIsLongURL(word string) bool {
 	return len(word) >= 7 && strings.EqualFold(word[:7], "http://") || len(word) >= 8 && strings.EqualFold(word[:8], "https://")
 }
 
-// 沿 UTF-8 字符边界取一段，至少消耗一个字符（即使单个全角字符已超宽）。
+// 优先在标点外侧换行，避免书名号落在行尾或句号单独占行。
+// 连续标点找不到合适断点时仍按列宽折行，最少保留一个显示单元。
 func telegramWordPrefix(word string, maxColumns int) (string, int) {
-	width := 0
-	for i, r := range word {
-		w := telegramRuneColumns(r)
-		if i > 0 && width+w > maxColumns {
-			return word[:i], width
+	width, cut, cutWidth := 0, 0, 0
+	var prev rune
+	for i := 0; i < len(word); {
+		r, n, w := telegramDisplayCell(word[i:])
+		if i > 0 {
+			if !strings.ContainsRune("“‘（【《〈「『〔", prev) && !strings.ContainsRune("，。！？、：；”’）】》〉」』〕", r) {
+				cut, cutWidth = i, width
+			}
+			if width+w > maxColumns {
+				if cut > 0 {
+					return word[:cut], cutWidth
+				}
+				return word[:i], width
+			}
 		}
+		prev = r
 		width += w
+		i += n
 	}
 	return word, width
 }
 
 func telegramDisplayWidth(value string) int {
 	width := 0
-	for _, r := range value {
-		width += telegramRuneColumns(r)
+	for len(value) > 0 {
+		_, n, w := telegramDisplayCell(value)
+		width += w
+		value = value[n:]
 	}
 	return width
+}
+
+// 预览按列估算宽度时把重音、肤色和常见的组合 emoji 留在同一行。
+// 仅处理当前字符及紧跟的修饰符，不为整封邮件构造字符切片。
+func telegramDisplayCell(text string) (first rune, size, width int) {
+	first, size = utf8.DecodeRuneInString(text)
+	width = telegramRuneColumns(first)
+	if first >= 0x1f1e6 && first <= 0x1f1ff {
+		if r, n := utf8.DecodeRuneInString(text[size:]); r >= 0x1f1e6 && r <= 0x1f1ff {
+			return first, size + n, 2
+		}
+	}
+	for size < len(text) && text[size] >= utf8.RuneSelf {
+		r, n := utf8.DecodeRuneInString(text[size:])
+		switch {
+		case r == '\ufe0f':
+			width = 2
+		case r == '\u200d':
+			next, extra := utf8.DecodeRuneInString(text[size+n:])
+			width = max(width, telegramRuneColumns(next))
+			n += extra
+		case r >= 0x1f3fb && r <= 0x1f3ff, unicode.Is(unicode.M, r):
+			// 附加符号不另占一列。
+		default:
+			return first, size, width
+		}
+		size += n
+	}
+	return first, size, width
 }
 
 // telegramRuneColumns 估算一个字符在手机 Telegram 气泡里占的列数。
@@ -887,33 +952,23 @@ func telegramRuneColumns(r rune) int {
 	return 1
 }
 
-// takeTelegramChunk 按 rune 数切一段，返回本段和剩余部分。
-func takeTelegramChunk(value []rune, max int) (string, []rune) {
-	if max <= 0 {
-		max = 1
-	}
-	if len(value) <= max {
-		return strings.TrimSpace(string(value)), nil
-	}
-	cut := max
-	// 200 字截断时尽量停在空白处，别把 "84.00 n" 这种半个单词留下。
-	if cut > 0 && cut < len(value) && !unicode.IsSpace(value[cut]) {
-		for i := cut - 1; i > cut*4/5 && i > 0; i-- {
-			if unicode.IsSpace(value[i]) {
-				cut = i
-				break
-			}
+// 在 UTF-8 边界分页，末尾五分之一内优先按空白分隔。使用原字符串的切片，
+// 翻页时无需为整封信分配 []rune 或保存其他页。
+func takeTelegramChunk(value string) (string, string) {
+	count, boundary := 0, 0
+	for i, r := range value {
+		if count >= telegramPreviewBodyMaxRunes*4/5 && unicode.IsSpace(r) {
+			boundary = i
 		}
+		if count == telegramPreviewBodyMaxRunes {
+			if boundary == 0 {
+				boundary = i
+			}
+			return strings.TrimSpace(value[:boundary]), strings.TrimLeftFunc(value[boundary:], unicode.IsSpace)
+		}
+		count++
 	}
-	if cut <= 0 {
-		cut = max
-	}
-	chunk := strings.TrimSpace(string(value[:cut]))
-	rest := value[cut:]
-	for len(rest) > 0 && unicode.IsSpace(rest[0]) {
-		rest = rest[1:]
-	}
-	return chunk, rest
+	return strings.TrimSpace(value), ""
 }
 
 // telegramMessageURLFor 深链。外部邮箱导入的邮件在网页端只能从「外部账号」视图打开，
@@ -967,6 +1022,9 @@ const telegramDueSQL = `julianday(next_attempt_at) IS NOT NULL AND RTRIM(next_at
 var telegramPollSQL = `SELECT id FROM telegram_notification_outbox
   WHERE ` + telegramReadyWhere + ` AND next_attempt_at<? AND ` + telegramDueSQL + ` ORDER BY next_attempt_at,created_at LIMIT 20`
 
+var telegramCleanupSQL = `DELETE FROM telegram_notification_outbox
+ WHERE updated_at<? AND julianday(updated_at)<julianday(?) AND ` + telegramRetentionWhere
+
 func (a *App) processDueTelegramNotifications(ctx context.Context) error {
 	if strings.TrimSpace(a.config().NotificationSecretKey) == "" {
 		return nil
@@ -975,9 +1033,8 @@ func (a *App) processDueTelegramNotifications(ctx context.Context) error {
 	// 直接用 julianday 包住列会让每次空轮询也遍历整张表和所有未来任务。
 	now := a.now().UTC()
 	cutoff := now.Add(-30 * 24 * time.Hour)
-	_, _ = a.db.ExecContext(ctx, `DELETE FROM telegram_notification_outbox
-  WHERE updated_at<? AND julianday(updated_at)<julianday(?) AND (delivered_at IS NOT NULL OR attempt_count>=?)`,
-		queueTimestamp(cutoff.Truncate(time.Second).Add(time.Second)), queueTimestamp(cutoff), telegramNotificationMaxAttempts)
+	_, _ = a.db.ExecContext(ctx, telegramCleanupSQL,
+		queueTimestamp(cutoff.Truncate(time.Second).Add(time.Second)), queueTimestamp(cutoff))
 	nowText := queueTimestamp(now)
 	rows, err := a.db.QueryContext(ctx, telegramPollSQL, queueTimestamp(now.Truncate(time.Second).Add(time.Second)), nowText, nowText)
 	if err != nil {
@@ -1030,10 +1087,6 @@ func (a *App) processDueTelegramNotifications(ctx context.Context) error {
 				return batchErr
 			}
 			continue
-		}
-		// 已有进度的旧多段通知必须沿用原分段，重新翻译可能把剩余内容合并到第一段。
-		if value.deliveredParts == 0 {
-			payload = a.translateTelegramPayload(ctx, payload)
 		}
 		if err := a.deliverTelegramMessage(ctx, settings, payload, value.id, value.leaseToken, value.deliveredParts); err != nil {
 			if errors.Is(err, errTelegramPartNotSent) {
@@ -1174,12 +1227,16 @@ func (a *App) lookupTelegramBot(ctx context.Context, token string) (string, erro
 }
 
 // 翻译之前和每次外发之前都核对当前权限。撤权后仅清理自己持有的未完成任务。
+func canReceiveTelegramMail(user *User) bool {
+	return user != nil && !user.Disabled && userHasPermission(user, PermissionMailRules) && userHasPermission(user, PermissionMailAccess) && userHasPermission(user, PermissionMailRead)
+}
+
 func (a *App) checkTelegramDeliveryUser(ctx context.Context, id, userID, token string) error {
 	user, err := a.userByID(ctx, userID)
 	if err != nil && !errors.Is(err, errNotFound) {
 		return err
 	}
-	if err == nil && !user.Disabled && userHasPermission(user, PermissionMailRules) && userHasPermission(user, PermissionMailAccess) && userHasPermission(user, PermissionMailRead) {
+	if err == nil && canReceiveTelegramMail(user) {
 		return nil
 	}
 	if _, err := a.db.ExecContext(ctx, `DELETE FROM telegram_notification_outbox WHERE id=? AND user_id=? AND delivered_at IS NULL AND lease_token=? AND lease_until>?`, id, userID, token, queueTimestamp(a.now())); err != nil {
@@ -1209,7 +1266,7 @@ func (a *App) renewTelegramPartLease(ctx context.Context, id, userID, token stri
 }
 
 // Telegram 已接受的段必须在退出前记录。只要 token 未变，允许保存请求途中到期的租约。
-func (a *App) saveTelegramPart(parent context.Context, id, token string, part, total int, chatID string, messageID int64) error {
+func (a *App) saveTelegramPart(parent context.Context, id, token string, part, total int, chatID string, messageID int64, updatedPayload string) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), 5*time.Second)
 	defer cancel()
 	now := a.now().UTC()
@@ -1225,16 +1282,47 @@ func (a *App) saveTelegramPart(parent context.Context, id, token string, part, t
 		state = "delivered_at=?,last_error='',lease_owner='',lease_token='',lease_until=NULL"
 		stamp = queueTimestamp(now)
 	}
-	var saved string
-	return a.db.QueryRowContext(ctx, `UPDATE telegram_notification_outbox SET delivered_parts=?,updated_at=?,
+	args := []any{next, queueTimestamp(now), first, messageID, first, chatID, stamp}
+	if updatedPayload != "" {
+		state += ",payload_json=?"
+		args = append(args, updatedPayload)
+	}
+	args = append(args, id, token, part)
+	// Telegram 已确认收信。只重试本地写入，租约或进度变化即停止。
+	// 若始终无法记录进度，自动重发会让用户反复收到同一段；保留人工核对入口。
+	for attempt := 0; attempt < 3; attempt++ {
+		var saved string
+		err := a.db.QueryRowContext(ctx, `UPDATE telegram_notification_outbox SET delivered_parts=?,updated_at=?,
   telegram_message_id=CASE WHEN ? THEN ? ELSE telegram_message_id END,
   chat_id=CASE WHEN ? THEN ? ELSE chat_id END,`+state+`
   WHERE id=? AND delivered_at IS NULL AND lease_token=? AND delivered_parts=? RETURNING id`,
-		next, queueTimestamp(now), first, messageID, first, chatID, stamp, id, token, part).Scan(&saved)
+			args...).Scan(&saved)
+		if err == nil || errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if attempt == 2 || ctx.Err() != nil {
+			break
+		}
+		select {
+		case <-time.After(time.Duration(attempt+1) * 50 * time.Millisecond):
+		case <-ctx.Done():
+		}
+		if ctx.Err() != nil {
+			break
+		}
+	}
+	return &telegramDeliveryError{message: "Telegram accepted the message but delivery progress could not be saved; check the chat before retrying", permanent: true}
 }
 
 // 仅标记尚未发起请求的中断。请求发出后即使上下文取消也可能已经送达。
 var errTelegramPartNotSent = errors.New("Telegram part not sent")
+
+func (payload telegramNotificationPayload) messageParts() []string {
+	if len(payload.Parts) > 0 {
+		return payload.Parts
+	}
+	return []string{payload.Text}
+}
 
 // deliverTelegramMessage 发送拆段后的推送。alreadySent 是上次尝试已经发出去的
 // 段数：重试时跳过它们，否则第 2 段失败会让用户把第 1 段再收一遍。
@@ -1243,15 +1331,31 @@ func (a *App) deliverTelegramMessage(ctx context.Context, settings telegramSetti
 	if err != nil {
 		return &telegramDeliveryError{message: "failed to decrypt Telegram credentials", permanent: true}
 	}
-	parts := payload.Parts
-	if len(parts) == 0 {
-		parts = []string{payload.Text}
+	// 翻译或发送首段之前检查整条通知，避免发到一半才发现后续分段无效。
+	parts := payload.messageParts()
+	if alreadySent < 0 || alreadySent > len(parts) {
+		return &telegramDeliveryError{message: "invalid Telegram notification progress", permanent: true}
 	}
-	if alreadySent < 0 {
-		alreadySent = 0
+	for _, part := range parts {
+		if strings.TrimSpace(part) == "" {
+			return &telegramDeliveryError{message: "invalid Telegram notification payload", permanent: true}
+		}
 	}
-	if outboxID != "" && alreadySent >= len(parts) {
-		return a.saveTelegramPart(ctx, outboxID, leaseToken, alreadySent, len(parts), "", 0)
+	if outboxID != "" && alreadySent == len(parts) {
+		return a.saveTelegramPart(ctx, outboxID, leaseToken, alreadySent, len(parts), "", 0, "")
+	}
+	// 已有进度的旧多段通知必须沿用原分段，重新翻译可能把剩余内容合并到第一段。
+	cfg := a.config()
+	if outboxID != "" && alreadySent == 0 && cfg.MailTranslateEnabled && cfg.TelegramTranslateEnabled && strings.TrimSpace(payload.Body) != "" {
+		// 翻译服务同样会收到邮件内容。翻译前检查一次，返回后发送首段仍须重新检查。
+		if err := a.renewTelegramPartLease(ctx, outboxID, settings.UserID, leaseToken, 0); err != nil {
+			return fmt.Errorf("%w: %w", errTelegramPartNotSent, err)
+		}
+		translated := a.translateTelegramPayload(ctx, payload)
+		if translated.messageParts()[0] != parts[0] {
+			parts = translated.messageParts()
+			payload.TranslatedCard = parts[0]
+		}
 	}
 	for i, part := range parts {
 		if i < alreadySent {
@@ -1298,7 +1402,12 @@ func (a *App) deliverTelegramMessage(ctx context.Context, settings telegramSetti
 		}
 		// 回复目标与进度一同提交，旧 token 不能覆盖新 worker 的 message_id。
 		if outboxID != "" {
-			if err := a.saveTelegramPart(ctx, outboxID, leaseToken, i, len(parts), settings.ChatID, response.resultMessageID()); err != nil {
+			chatID, messageID := response.resultTarget(settings.ChatID)
+			var updatedPayload string
+			if i == 0 && payload.TranslatedCard != "" {
+				updatedPayload = jsonEncode(payload)
+			}
+			if err := a.saveTelegramPart(ctx, outboxID, leaseToken, i, len(parts), chatID, messageID, updatedPayload); err != nil {
 				return err
 			}
 		}
@@ -1319,7 +1428,11 @@ func (a *App) deliverTelegramMessage(ctx context.Context, settings telegramSetti
 func telegramReplyMarkup(payload telegramNotificationPayload, outboxID string, withCopy, withSummary bool) map[string]any {
 	rows := [][]map[string]any{}
 	if outboxID != "" {
-		row := []map[string]any{{"text": "展开", "callback_data": "p:" + outboxID}}
+		label := "展开"
+		if payload.TranslatedCard != "" {
+			label = "展开原文"
+		}
+		row := []map[string]any{{"text": label, "callback_data": "p:" + outboxID}}
 		if withSummary {
 			row = append(row, map[string]any{"text": "摘要", "callback_data": "s:" + outboxID})
 		}
@@ -1329,15 +1442,16 @@ func telegramReplyMarkup(payload telegramNotificationPayload, outboxID string, w
 		rows = append(rows, []map[string]any{{"text": "打开邮件", "url": payload.URL}})
 	}
 	if withCopy && payload.Code != "" {
-		rows = append(rows, []map[string]any{{
-			"text":      "复制验证码 " + payload.Code,
-			"copy_text": map[string]string{"text": payload.Code},
-		}})
+		rows = append(rows, telegramCopyCodeRow(payload.Code))
 	}
 	if len(rows) == 0 {
 		return nil
 	}
 	return map[string]any{"inline_keyboard": rows}
+}
+
+func telegramCopyCodeRow(code string) []map[string]any {
+	return []map[string]any{{"text": "复制验证码 " + code, "copy_text": map[string]string{"text": code}}}
 }
 
 func telegramCopyButtonUnsupported(err error) bool {

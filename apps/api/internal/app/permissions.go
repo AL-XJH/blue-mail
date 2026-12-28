@@ -416,16 +416,6 @@ func allPermissionKeys() []string {
 	return out
 }
 
-func adminPermissionKeys() []string {
-	out := make([]string, 0, len(permissionCatalogItems))
-	for _, item := range permissionCatalogItems {
-		if strings.HasPrefix(item.Key, "admin.") {
-			out = append(out, item.Key)
-		}
-	}
-	return out
-}
-
 func addPermissionToSet(item string, seen map[string]bool) bool {
 	item = strings.TrimSpace(item)
 	if item == "" {
@@ -778,6 +768,9 @@ func summarizeAuthorization(groups []PermissionGroupSummary, seen map[string]boo
 		groups = append(groups, PermissionGroupSummary{ID: PermissionGroupRegular, Name: "普通用户"})
 		limits = defaultPermissionLimits()
 	}
+	if len(groups) == 1 {
+		return userAuthorization{Permissions: orderedPermissions(seen), Limits: limits, GroupIDs: []string{groups[0].ID}, Groups: groups}
+	}
 
 	sort.SliceStable(groups, func(i, j int) bool {
 		left, leftOK := order[groups[i].ID]
@@ -855,11 +848,26 @@ func (a *App) loadGroupGrants(ctx context.Context, tx *sql.Tx, ids []string) (ma
 	return grants, nil
 }
 
+// Only validation and grant-policy failures are safe to return to callers.
+// A driver error during lookup or replacement is a failed server operation.
+type groupAssignmentInputError string
+
+func (e groupAssignmentInputError) Error() string { return string(e) }
+
+func respondGroupAssignmentError(w http.ResponseWriter, err error) {
+	var input groupAssignmentInputError
+	if errors.As(err, &input) {
+		badRequest(w, input)
+		return
+	}
+	respondError(w, http.StatusInternalServerError, "failed to save user permission groups")
+}
+
 func (a *App) effectiveGroupGrant(ctx context.Context, tx *sql.Tx, groupIDs []string) ([]string, PermissionLimits, error) {
 	ids := cleanIDList(groupIDs)
 	for _, id := range ids {
 		if !isAssignablePermissionGroupID(id) {
-			return nil, PermissionLimits{}, fmt.Errorf("permission group not assignable: %s", id)
+			return nil, PermissionLimits{}, groupAssignmentInputError("permission group not assignable: " + id)
 		}
 	}
 	if len(ids) == 0 {
@@ -877,7 +885,7 @@ func (a *App) effectiveGroupGrant(ctx context.Context, tx *sql.Tx, groupIDs []st
 			if id == PermissionGroupRegular {
 				return []string{}, defaultPermissionLimits(), nil
 			}
-			return nil, PermissionLimits{}, fmt.Errorf("permission group not found: %s", id)
+			return nil, PermissionLimits{}, groupAssignmentInputError("permission group not found: " + id)
 		}
 		// Malformed stored permissions contribute no keys, as on login.
 		_ = addStoredPermissions(grant.permissions, seen)
@@ -922,7 +930,20 @@ func userHasAnyPermission(user *User, permissions ...string) bool {
 }
 
 func userHasAdminAccess(user *User) bool {
-	return userHasAnyPermission(user, adminPermissionKeys()...)
+	if user == nil {
+		return false
+	}
+	if user.Role == "admin" {
+		return true
+	}
+	// Require a catalog entry as well as the prefix. A stale or unknown
+	// admin.* key must not confer access to management routes.
+	for _, key := range user.Permissions {
+		if strings.HasPrefix(key, "admin.") && permissionSetIndex[key] {
+			return true
+		}
+	}
+	return false
 }
 
 func (a *App) requireAdminAccess(next http.Handler) http.Handler {
@@ -1039,10 +1060,10 @@ func (a *App) setUserPermissionGroups(ctx context.Context, tx *sql.Tx, userID st
 		return err
 	}
 	if !actorCanGrantPermissions(actor, groupPermissions) {
-		return errors.New("cannot assign permissions you do not hold")
+		return groupAssignmentInputError("cannot assign permissions you do not hold")
 	}
 	if !actorCanGrantLimits(actor, groupLimits) {
-		return errors.New("cannot assign limits above your own")
+		return groupAssignmentInputError("cannot assign limits above your own")
 	}
 	return a.writeUserPermissionGroups(ctx, tx, userID, groupIDs)
 }
@@ -1077,7 +1098,7 @@ func (a *App) writeUserPermissionGroups(ctx context.Context, tx *sql.Tx, userID 
 	groupIDs = cleanIDList(groupIDs)
 	for _, groupID := range groupIDs {
 		if !isAssignablePermissionGroupID(groupID) {
-			return fmt.Errorf("permission group not assignable: %s", groupID)
+			return groupAssignmentInputError("permission group not assignable: " + groupID)
 		}
 	}
 	// 没有调用方事务时自己开一个：先 DELETE 全部成员关系再分批 INSERT，
@@ -1103,8 +1124,18 @@ func (a *App) writeUserPermissionGroups(ctx context.Context, tx *sql.Tx, userID 
 			args = append(args, userID, id, now)
 		}
 		values := strings.TrimSuffix(strings.Repeat("(?,?,?),", len(batch)), ",")
-		if _, err := tx.ExecContext(ctx, "INSERT INTO user_permission_groups(user_id,group_id,created_at) VALUES "+values, args...); err != nil {
+		result, err := tx.ExecContext(ctx, "INSERT INTO user_permission_groups(user_id,group_id,created_at) VALUES "+values, args...)
+		if err != nil {
 			return err
+		}
+		// Each cleaned ID must create one membership. An ignored row must roll
+		// back the previous DELETE and any batches already inserted.
+		n, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n != int64(len(batch)) {
+			return fmt.Errorf("inserted %d of %d group memberships", n, len(batch))
 		}
 	}
 	return nil
@@ -1135,13 +1166,23 @@ func (a *App) validateAssignableGroupIDsTx(ctx context.Context, tx *sql.Tx, grou
 	return nil
 }
 
-func (a *App) permissionGroupByID(ctx context.Context, id string) (*PermissionGroup, error) {
+// The user list filter and the single-group response must include implicit
+// regular members and ignore legacy system-only assignments.
+const regularGroupMemberPredicate = "u.role<>'admin' AND NOT EXISTS (SELECT 1 FROM user_permission_groups g JOIN permission_groups pg ON pg.id=g.group_id WHERE g.user_id=u.id AND g.group_id NOT IN (?,?))"
+
+func (a *App) permissionGroupByID(ctx context.Context, db dbQueryer, id string) (*PermissionGroup, error) {
 	systemColumn := "pg." + permissionGroupSystemColumnSQL(a.config().DBDriver)
-	row := a.db.QueryRowContext(ctx, `SELECT pg.id,pg.name,pg.description,pg.permissions_json,pg.limits_json,`+systemColumn+`,pg.created_at,pg.updated_at,COUNT(upg.user_id)
-		FROM permission_groups pg
-		LEFT JOIN user_permission_groups upg ON upg.group_id=pg.id
-		WHERE pg.id=?
-		GROUP BY pg.id,pg.name,pg.description,pg.permissions_json,pg.limits_json,`+systemColumn+`,pg.created_at,pg.updated_at`, id)
+	// Keep custom group reads on the group membership index.
+	count := "SELECT COUNT(*) FROM user_permission_groups WHERE group_id=pg.id"
+	var args []any
+	switch id {
+	case PermissionGroupRegular:
+		count = "SELECT COUNT(*) FROM users u WHERE " + regularGroupMemberPredicate
+		args = []any{PermissionGroupSuperAdmin, PermissionGroupRegular}
+	case PermissionGroupSuperAdmin:
+		count = "SELECT COUNT(*) FROM users WHERE role='admin'"
+	}
+	row := db.QueryRowContext(ctx, "SELECT pg.id,pg.name,pg.description,pg.permissions_json,pg.limits_json,"+systemColumn+",pg.created_at,pg.updated_at,("+count+") FROM permission_groups pg WHERE pg.id=?", append(args, id)...)
 	var group PermissionGroup
 	var rawPermissions, rawLimits, created, updated string
 	var system int
@@ -1182,12 +1223,21 @@ func sortPermissionGroups(items []PermissionGroup) {
 // attachUsersAuthorizationBatch 用于用户列表，邮箱计数与配额已由列表 SQL 读取。
 // 组定义与成员关系在同一条语句中分别返回，避免按成员重复传输权限 JSON，
 // NULL user_id 表示组定义。
-func (a *App) attachUsersAuthorizationBatch(ctx context.Context, items []AdminUser) error {
-	return a.attachUsersAuthorizationBatchWith(ctx, a.db, items)
-}
-
-func (a *App) attachUsersAuthorizationBatchWith(ctx context.Context, db dbRowsQueryer, items []AdminUser) error {
-	if len(items) == 0 {
+func (a *App) attachUsersAuthorizationBatch(ctx context.Context, db dbRowsQueryer, items []AdminUser) error {
+	// Administrators get their grants from the role alone. Don't query group
+	// membership for them, even when the page contains only administrators.
+	memberCount := 0
+	for i := range items {
+		u := &items[i].User
+		if u.Role == "admin" {
+			if err := a.attachUserGrants(ctx, db, u); err != nil {
+				return err
+			}
+		} else {
+			memberCount++
+		}
+	}
+	if memberCount == 0 {
 		return nil
 	}
 	// Restrict both halves to the requested users for bounded pages. Large
@@ -1195,11 +1245,14 @@ func (a *App) attachUsersAuthorizationBatchWith(ctx context.Context, db dbRowsQu
 	var args []any
 	membership := "user_permission_groups"
 	query := ""
-	if len(items) <= adminListMaxPageSize {
+	if memberCount <= adminListMaxPageSize {
 		membership = "selected_members"
-		query = "WITH selected_members AS (SELECT user_id,group_id FROM user_permission_groups WHERE user_id IN (" + strings.TrimSuffix(strings.Repeat("?,", len(items)), ",") + ")) "
-		for _, item := range items {
-			args = append(args, item.ID)
+		query = "WITH selected_members AS (SELECT user_id,group_id FROM user_permission_groups WHERE user_id IN (" + strings.TrimSuffix(strings.Repeat("?,", memberCount), ",") + ")) "
+		args = make([]any, 0, memberCount+3)
+		for i := range items {
+			if items[i].Role != "admin" {
+				args = append(args, items[i].ID)
+			}
 		}
 	}
 	query += `SELECT NULL,pg.id,pg.name,pg.permissions_json,pg.limits_json
@@ -1237,15 +1290,26 @@ func (a *App) attachUsersAuthorizationBatchWith(ctx context.Context, db dbRowsQu
 	order := defaultGroupOrder
 	for i := range items {
 		u := &items[i]
-		u.Protected = a.isDefaultAdminUser(&u.User)
 		if u.Role == "admin" {
-			u.Permissions = allPermissionKeys()
-			u.Limits = PermissionLimits{}
-			u.PermissionGroupIDs = []string{PermissionGroupSuperAdmin}
-			u.PermissionGroups = []PermissionGroupSummary{{ID: PermissionGroupSuperAdmin, Name: "超级管理员"}}
 			continue
 		}
+		u.Protected = a.isDefaultAdminUser(&u.User)
 		ids := assignments[u.ID]
+		// A single group's permissions are already normalized in catalog order.
+		// Copy the slice so edits to one user's response cannot affect a peer.
+		if len(ids) <= 1 {
+			id := PermissionGroupRegular
+			if len(ids) == 1 {
+				id = ids[0]
+			}
+			if g, ok := grants[id]; ok {
+				u.Permissions = append([]string{}, g.permissions...)
+				u.Limits = g.limits
+				u.PermissionGroupIDs = []string{id}
+				u.PermissionGroups = []PermissionGroupSummary{{ID: id, Name: g.name}}
+				continue
+			}
+		}
 		groups := make([]PermissionGroupSummary, 0, max(1, len(ids)))
 		seen := map[string]bool{}
 		limits := minimalLimits()

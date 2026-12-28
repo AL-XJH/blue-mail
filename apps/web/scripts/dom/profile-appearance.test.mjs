@@ -3,21 +3,16 @@ import { test } from "node:test"
 import { button, click } from "./setup.mjs"
 import { act, createElement as h } from "react"
 import { createRoot } from "react-dom/client"
-const { AdminAppearance } = await import("@/components/ui/admin-appearance")
-const { SidebarProvider, SidebarFooter } = await import("@/components/ui/sidebar")
+const { AppearancePicker } = await import("@/components/ui/appearance-picker")
 
 window.matchMedia = () => Object.assign(new window.EventTarget(), { matches: true })
 
-test("only the admin layout adds appearance controls, changes survive remount and reset", async () => {
+test("profile appearance changes survive remount and reset", async () => {
   const root = createRoot(document.getElementById("root"))
   const html = document.documentElement
-  const sidebar = () => h(SidebarProvider, null, h(SidebarFooter))
-  const admin = () => h(AdminAppearance, null, sidebar())
-  const open = () => click(document.querySelector('button[aria-label="主题外观"]'))
+  const open = () => click(button("主题外观"))
   try {
-    await act(() => root.render(sidebar()))
-    assert.equal(button("主题外观"), undefined)
-    await act(() => root.render(admin()))
+    await act(() => root.render(h(AppearancePicker)))
     await open()
     await click(button("青竹"))
     await click(button("柔和"))
@@ -27,7 +22,7 @@ test("only the admin layout adds appearance controls, changes survive remount an
     assert.ok(html.classList.contains("dark"))
     await click(button("完成"))
     await act(() => root.render(null))
-    await act(() => root.render(admin()))
+    await act(() => root.render(h(AppearancePicker)))
     await open()
     assert.equal(button("青竹").getAttribute("aria-pressed"), "true")
     assert.equal(button("柔和").getAttribute("aria-pressed"), "true")
@@ -41,13 +36,12 @@ test("only the admin layout adds appearance controls, changes survive remount an
   }
 })
 
-function mountAdmin(t) {
+function mountPicker(t) {
   const root = createRoot(document.getElementById("root"))
   const storage = window.localStorage
   const html = document.documentElement
-  const render = () =>
-    act(() => root.render(h(AdminAppearance, null, h(SidebarProvider, null, h(SidebarFooter)))))
-  const open = () => click(document.querySelector('button[aria-label="主题外观"]'))
+  const render = () => act(() => root.render(h(AppearancePicker)))
+  const open = () => click(button("主题外观"))
   const broadcast = (key, storageArea = storage, newValue = null) =>
     act(() =>
       window.dispatchEvent(new window.StorageEvent("storage", { key, storageArea, newValue }))
@@ -59,8 +53,8 @@ function mountAdmin(t) {
   return { root, storage, html, render, open, broadcast }
 }
 
-test("admin reconciles the first paint and merges edits with the latest tab preferences", async (t) => {
-  const { storage, html, render, open, broadcast } = mountAdmin(t)
+test("profile reconciles the first paint and merges edits with the latest tab preferences", async (t) => {
+  const { storage, html, render, open, broadcast } = mountPicker(t)
   storage.setItem("blue-mail:appearance", "jade:flat")
   storage.setItem("blue-mail:theme", "dark")
   await render()
@@ -87,7 +81,7 @@ test("admin reconciles the first paint and merges edits with the latest tab pref
 })
 
 test("unsaved mode and appearance survive remount and recover independently", async (t) => {
-  const { root, storage, html, render, open, broadcast } = mountAdmin(t)
+  const { root, storage, html, render, open, broadcast } = mountPicker(t)
   await render()
   await open()
   const blocked = t.mock.method(window.Storage.prototype, "setItem", () => {
@@ -117,7 +111,7 @@ test("unsaved mode and appearance survive remount and recover independently", as
 
 test("other routes follow palette changes and page restores without overriding their mode switch", async (t) => {
   const { watchAppearance } = await import("@/lib/theme")
-  const { storage, html, broadcast } = mountAdmin(t)
+  const { storage, html, broadcast } = mountPicker(t)
   const stop = watchAppearance()
   t.after(stop)
   const dark = html.classList.contains("dark")
@@ -135,16 +129,13 @@ test("other routes follow palette changes and page restores without overriding t
   assert.equal(html.dataset.palette, "clay")
 })
 
-test("history restores without changes leave the root attributes and footer untouched", async (t) => {
-  const { Profiler } = await import("react")
+test("history restores without changes leave root attributes untouched and reconcile new selections", async (t) => {
   const { watchAppearance } = await import("@/lib/theme")
-  const { root, html, storage } = mountAdmin(t)
+  const { html, storage, render, open } = mountPicker(t)
   const stop = watchAppearance()
   t.after(stop)
-  let renders = 0
-  const footer = h(Profiler, { id: "footer", onRender: () => renders++ }, h(SidebarFooter))
-  await act(() => root.render(h(AdminAppearance, null, h(SidebarProvider, null, footer))))
-  const before = renders
+  await render()
+  await open()
   const changes = []
   const observer = new MutationObserver((records) => {
     for (const record of records) changes.push(record.attributeName)
@@ -156,16 +147,16 @@ test("history restores without changes leave the root attributes and footer unto
   })))
   await restore()
   assert.deepEqual(changes, [])
-  assert.equal(renders, before)
+  assert.equal(button("海蓝").getAttribute("aria-pressed"), "true")
   storage.setItem("blue-mail:appearance", "jade:classic")
   await restore()
   assert.equal(html.dataset.palette, "jade")
   assert.deepEqual(changes, ["data-palette"])
-  assert.ok(renders > before)
+  assert.equal(button("青竹").getAttribute("aria-pressed"), "true")
 })
 
-test("local admin edits render the same snapshot as the picker before storage events arrive", async (t) => {
-  const { storage, html, render, open, broadcast } = mountAdmin(t)
+test("local profile edits render the same snapshot as the picker before storage events arrive", async (t) => {
+  const { storage, html, render, open, broadcast } = mountPicker(t)
   storage.clear()
   await render()
   await open()
@@ -187,10 +178,11 @@ test("local admin edits render the same snapshot as the picker before storage ev
 })
 
 test("only collapsed admin links expose a tooltip and keyboard toggles keep focus", async (t) => {
-  const { root } = mountAdmin(t)
-  const { Sidebar, SidebarMenuButton } = await import("@/components/ui/sidebar")
+  const { root } = mountPicker(t)
+  const { Sidebar, SidebarMenuButton, SidebarProvider } = await import("@/components/ui/sidebar")
+  const { SidebarTooltips } = await import("@/components/ui/sidebar-tooltip")
   const menu = h(SidebarMenuButton, { tooltip: "Settings", asChild: true }, h("a", { href: "/admin" }, "Settings"))
-  await act(() => root.render(h(AdminAppearance, null,
+  await act(() => root.render(h(SidebarTooltips, null,
     h(SidebarProvider, { defaultOpen: true }, h(Sidebar, { collapsible: "icon" }, menu)))))
   const link = document.querySelector("a")
   const toggle = () => act(() => link.dispatchEvent(new window.KeyboardEvent("keydown", {
@@ -211,9 +203,9 @@ test("only collapsed admin links expose a tooltip and keyboard toggles keep focu
   assert.equal(document.querySelector('[role="tooltip"]'), null)
 })
 
-test("global and admin subscribers share each snapshot and release mode sync on exit", async (t) => {
+test("global and full preference subscribers share each snapshot and release mode sync on exit", async (t) => {
   const { watchAppearance } = await import("@/lib/theme")
-  const { storage, html, broadcast } = mountAdmin(t)
+  const { storage, html, broadcast } = mountPicker(t)
   const snapshots = []
   const stop = watchAppearance()
   const listen = (snapshot) => snapshots.push(snapshot)
@@ -246,7 +238,7 @@ test("global and admin subscribers share each snapshot and release mode sync on 
 })
 
 test("contrast merges with color and shape edits and syncs independently across tabs", async (t) => {
-  const { storage, html, render, open, broadcast } = mountAdmin(t)
+  const { storage, html, render, open, broadcast } = mountPicker(t)
   const key = "blue-mail:appearance"
   storage.setItem(key, "violet:flat")
   await render()
@@ -270,7 +262,7 @@ test("contrast merges with color and shape edits and syncs independently across 
 })
 
 test("retry saves only pending preferences, preserves concurrent edits and moves focus on success", async (t) => {
-  const { storage, render, open, html } = mountAdmin(t)
+  const { storage, render, open, html } = mountPicker(t)
   await render()
   await open()
   const mode = "blue-mail:theme"
@@ -306,7 +298,7 @@ test("retry saves only pending preferences, preserves concurrent edits and moves
 })
 
 test("keyboard users can traverse palette rows and styles without tabbing through every option", async (t) => {
-  const { storage, render, open } = mountAdmin(t)
+  const { storage, render, open } = mountPicker(t)
   await render()
   await open()
   const press = async (key, options) => {
@@ -348,7 +340,7 @@ test("keyboard users can traverse palette rows and styles without tabbing throug
 })
 
 test("retry merges a pending color with newer shape and contrast before or after the storage event", async (t) => {
-  const { storage, html, render, open, broadcast } = mountAdmin(t)
+  const { storage, html, render, open, broadcast } = mountPicker(t)
   const key = "blue-mail:appearance"
   storage.setItem(key, "blue:classic")
   await render()
@@ -379,7 +371,7 @@ test("retry merges a pending color with newer shape and contrast before or after
 })
 
 test("a retry with temporarily unreadable storage cannot clobber a concurrent style edit", async (t) => {
-  const { storage, html, render, open } = mountAdmin(t)
+  const { storage, html, render, open } = mountPicker(t)
   const key = "blue-mail:appearance"
   storage.setItem(key, "blue:classic")
   await render()
@@ -404,7 +396,7 @@ test("a retry with temporarily unreadable storage cannot clobber a concurrent st
 })
 
 test("history restore settles externally saved edits and never resurrects superseded fields", async (t) => {
-  const { storage, html, render, open } = mountAdmin(t)
+  const { storage, html, render, open } = mountPicker(t)
   const key = "blue-mail:appearance"
   const restore = () => act(() => window.dispatchEvent(new window.PageTransitionEvent("pageshow", {
     persisted: true,
@@ -431,7 +423,7 @@ test("history restore settles externally saved edits and never resurrects supers
 })
 
 test("the motion switch merges failed edits, follows other tabs and resets independently of OS settings", async (t) => {
-  const { storage, html, render, open, broadcast } = mountAdmin(t)
+  const { storage, html, render, open, broadcast } = mountPicker(t)
   const key = "blue-mail:appearance"
   storage.setItem(key, "violet:soft")
   await render()
@@ -459,7 +451,7 @@ test("the motion switch merges failed edits, follows other tabs and resets indep
 for (const allowWrite of [true, false]) {
   test("a palette edit during a storage read failure preserves concurrent settings, writes " +
     (allowWrite ? "available" : "blocked"), async (t) => {
-    const { storage, html, render, open } = mountAdmin(t)
+    const { storage, html, render, open } = mountPicker(t)
     const key = "blue-mail:appearance"
     storage.setItem(key, "violet:soft")
     await render()
@@ -483,7 +475,7 @@ for (const allowWrite of [true, false]) {
 }
 
 test("a delayed clear notification preserves edits made after storage was cleared", async (t) => {
-  const { storage, html, render, open, broadcast } = mountAdmin(t)
+  const { storage, html, render, open, broadcast } = mountPicker(t)
   storage.setItem("blue-mail:appearance", "rose:flat")
   storage.setItem("blue-mail:theme", "light")
   await render()

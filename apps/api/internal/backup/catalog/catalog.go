@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"os"
 	"path/filepath"
@@ -22,6 +23,7 @@ import (
 	"golang.org/x/crypto/hkdf"
 )
 
+var ErrBusy = errors.New("backup catalog busy")
 var ErrInvalid = errors.New("invalid or unavailable backup artifact")
 var idPattern = regexp.MustCompile(`^bac_[a-f0-9]{32}$`)
 
@@ -51,29 +53,64 @@ type signedEntry struct {
 
 func ValidID(id string) bool { return idPattern.MatchString(id) }
 
-func tag(entry Entry, key []byte) ([]byte, error) {
-	return tagWithInfo(entry, key, "blue-mail/backup/artifact-catalog/v1")
-}
+const catalogMACInfo = "blue-mail/backup/artifact-catalog/v1"
+const legacyCatalogMACInfo = "lanqin/backup/artifact-catalog/v1"
 
-func tagLegacy(entry Entry, key []byte) ([]byte, error) {
-	return tagWithInfo(entry, key, "lanqin/backup/artifact-catalog/v1")
-}
-
-func tagWithInfo(entry Entry, key []byte, info string) ([]byte, error) {
+func newCatalogMAC(key []byte, info string) (hash.Hash, error) {
 	if len(key) != 32 {
 		return nil, ErrInvalid
 	}
 	derived := make([]byte, 32)
+	defer clear(derived)
 	if _, err := io.ReadFull(hkdf.New(sha256.New, key, nil, []byte(info)), derived); err != nil {
 		return nil, ErrInvalid
+	}
+	return hmac.New(sha256.New, derived), nil
+}
+
+func tagWithInfo(entry Entry, key []byte, info string) ([]byte, error) {
+	mac, err := newCatalogMAC(key, info)
+	if err != nil {
+		return nil, err
 	}
 	data, err := json.Marshal(entry)
 	if err != nil {
 		return nil, ErrInvalid
 	}
-	mac := hmac.New(sha256.New, derived)
 	mac.Write(data)
 	return mac.Sum(nil), nil
+}
+
+// One verifier per sequential catalog scan. Reset starts a new message under
+// the same derived key. Legacy keys are only needed on a current-tag miss.
+type catalogVerifier struct {
+	key             []byte
+	current, legacy hash.Hash
+}
+
+func (v *catalogVerifier) valid(entry Entry, got []byte) bool {
+	if len(got) != sha256.Size {
+		return false
+	}
+	data, err := json.Marshal(entry)
+	if err != nil {
+		return false
+	}
+	matches := func(mac *hash.Hash, info string) bool {
+		if *mac == nil {
+			h, err := newCatalogMAC(v.key, info)
+			if err != nil {
+				return false
+			}
+			*mac = h
+		}
+		h := *mac
+		h.Reset()
+		h.Write(data)
+		var sum [sha256.Size]byte
+		return hmac.Equal(h.Sum(sum[:0]), got)
+	}
+	return matches(&v.current, catalogMACInfo) || matches(&v.legacy, legacyCatalogMACInfo)
 }
 
 // Publish copies the verified ciphertext, then publishes the authenticated
@@ -141,7 +178,7 @@ func Publish(ctx context.Context, directory, source, expected string, key []byte
 		return empty, ErrInvalid
 	}
 	entry := Entry{Version: 1, ID: id, SHA256: hex.EncodeToString(want), Bytes: n, PublishedAt: time.Now().UTC()}
-	mac, err := tag(entry, key)
+	mac, err := tagWithInfo(entry, key, catalogMACInfo)
 	if err != nil {
 		return empty, err
 	}
@@ -221,29 +258,44 @@ func removeStalePartials(root *os.Root) {
 		}
 	}
 	for _, name := range orphanAges {
-		// 只有完全缺少描述符时才回收。存在坏描述符的工件保留给人工判断，
-		// 避免把仍可恢复的密文提前删掉。发布过程中的 .partial 仍可能存在，
-		// 必须在两个 link 之间保留新密文。
-		id := strings.TrimSuffix(name, ".age")
-		if _, err := root.Lstat(id + ".json"); err == nil || !errors.Is(err, os.ErrNotExist) {
+		// Most objects are already published. Only pay for the full recheck
+		// when the descriptor initially appears to be missing.
+		if _, err := root.Lstat(strings.TrimSuffix(name, ".age") + ".json"); !errors.Is(err, os.ErrNotExist) {
 			continue
 		}
-		if _, err := root.Lstat(".partial-" + id); err == nil || !errors.Is(err, os.ErrNotExist) {
-			continue
+		if orphanCiphertext(root, name) {
+			root.Remove(name)
 		}
-		info, err := root.Lstat(name)
-		if err != nil || !info.Mode().IsRegular() {
-			continue
-		}
-		root.Remove(name)
 	}
+}
+
+// Publish links the ciphertext, then the descriptor, then removes the partial.
+// Check the partial before the descriptor: reversing those checks could miss
+// both if a publisher completes between the two stats.
+func orphanCiphertext(root *os.Root, name string) bool {
+	info, err := root.Lstat(name)
+	if err != nil || !info.Mode().IsRegular() {
+		return false
+	}
+	id := strings.TrimSuffix(name, ".age")
+	if _, err := root.Lstat(".partial-" + id); !errors.Is(err, os.ErrNotExist) {
+		return false
+	}
+	_, err = root.Lstat(id + ".json")
+	return errors.Is(err, os.ErrNotExist)
 }
 
 // PruneExcept is Prune but always retains the given artifact IDs. Callers use
 // this to protect artifacts still referenced by queued jobs, which may be older
 // than the newest keep entries.
 func PruneExcept(ctx context.Context, directory string, keep int, protected map[string]struct{}, key []byte, maxBytes int64) (int, error) {
-	if keep < 1 || keep > 100 || len(key) != 32 {
+	return PruneWithProtection(ctx, directory, keep, key, maxBytes, func() (map[string]struct{}, error) { return protected, nil })
+}
+
+// PruneWithProtection reads current queue references after scanning the catalog
+// and only when deletion is possible. A failed lookup leaves all files intact.
+func PruneWithProtection(ctx context.Context, directory string, keep int, key []byte, maxBytes int64, loadProtected func() (map[string]struct{}, error)) (int, error) {
+	if keep < 1 || keep > 100 || len(key) != 32 || loadProtected == nil {
 		return 0, ErrInvalid
 	}
 	root, err := os.OpenRoot(directory)
@@ -266,29 +318,45 @@ func PruneExcept(ctx context.Context, directory string, keep int, protected map[
 	}
 	items := []published{}
 	broken := []published{}
-	descriptors := map[string]struct{}{}
-	orphanAges := []string{}
+	descriptors := make(map[string]os.DirEntry)
+	orphanAges := make(map[string]struct{})
 	for _, file := range entries {
-		name := file.Name()
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
 		if !file.Type().IsRegular() {
 			continue
 		}
-		if strings.HasSuffix(name, ".json") && ValidID(strings.TrimSuffix(name, ".json")) {
-			id := strings.TrimSuffix(name, ".json")
-			descriptors[id] = struct{}{}
-			handle, entry, err := openArtifact(root, id, key, maxBytes)
-			if err != nil {
-				// 坏描述符记下修改时间，等下面和正常条目一起按时间回收。
-				if info, statErr := file.Info(); statErr == nil {
-					broken = append(broken, published{id: id, at: info.ModTime()})
-				}
-				continue
-			}
-			handle.Close()
-			items = append(items, published{id: id, at: entry.PublishedAt})
-		} else if strings.HasSuffix(name, ".age") && ValidID(strings.TrimSuffix(name, ".age")) {
-			orphanAges = append(orphanAges, name)
+		name := file.Name()
+		if id, ok := strings.CutSuffix(name, ".json"); ok && ValidID(id) {
+			descriptors[id] = file
+		} else if id, ok := strings.CutSuffix(name, ".age"); ok && ValidID(id) {
+			orphanAges[id] = struct{}{}
 		}
+	}
+	verifier := catalogVerifier{key: key}
+	for id, file := range descriptors {
+		delete(orphanAges, id)
+		// Authentication can only reduce this upper bound. No published pair
+		// can be pruned at or below the limit, even if some are unreadable.
+		if len(descriptors) <= keep {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		handle, entry, err := verifier.openArtifact(root, id, maxBytes)
+		if err != nil {
+			if info, statErr := file.Info(); statErr == nil {
+				broken = append(broken, published{id: id, at: info.ModTime()})
+			}
+			continue
+		}
+		handle.Close()
+		items = append(items, published{id: id, at: entry.PublishedAt})
+	}
+	if len(items) <= keep && len(orphanAges) == 0 {
+		return 0, nil
 	}
 	sort.Slice(items, func(i, j int) bool {
 		if items[i].at.Equal(items[j].at) {
@@ -296,6 +364,17 @@ func PruneExcept(ctx context.Context, directory string, keep int, protected map[
 		}
 		return items[i].at.After(items[j].at)
 	})
+	// Keep the potentially slow catalog scan outside the critical section.
+	// No admission can validate a file and commit after this queue snapshot.
+	release, err := lockCatalog(root, true)
+	if err != nil {
+		return 0, err
+	}
+	defer release()
+	protected, err := loadProtected()
+	if err != nil {
+		return 0, err
+	}
 	removed := 0
 	// 打不开的描述符不参与保留计数，但过了保留窗口也要连同对应密文一起清掉：
 	// 否则一次崩溃留下的半截 .json 会永久占位，既不能列举也不能回收，只能登机器
@@ -341,23 +420,9 @@ func PruneExcept(ctx context.Context, directory string, keep int, protected map[
 		}
 		removed++
 	}
-	for _, name := range orphanAges {
-		id := strings.TrimSuffix(name, ".age")
-		if _, ok := descriptors[id]; ok {
-			continue
-		}
-		if _, ok := protected[id]; ok {
-			continue
-		}
-		// 目录扫描后可能有并发发布补上描述符或仍在写 .partial，删除前再确认一次。
-		if _, err := root.Lstat(id + ".json"); err == nil || !errors.Is(err, os.ErrNotExist) {
-			continue
-		}
-		if _, err := root.Lstat(".partial-" + id); err == nil || !errors.Is(err, os.ErrNotExist) {
-			continue
-		}
-		info, err := root.Lstat(name)
-		if err != nil || !info.Mode().IsRegular() {
+	for id := range orphanAges {
+		name := id + ".age"
+		if _, ok := protected[id]; ok || !orphanCiphertext(root, name) {
 			continue
 		}
 		if err := ctx.Err(); err != nil {
@@ -369,6 +434,17 @@ func PruneExcept(ctx context.Context, directory string, keep int, protected map[
 		removed++
 	}
 	return removed, nil
+}
+
+// BeginAdmission prevents pruning between catalog validation and queue commit.
+// Multiple admissions can proceed concurrently. Call release even on rollback.
+func BeginAdmission(directory string) (release func(), err error) {
+	root, err := os.OpenRoot(directory)
+	if err != nil {
+		return nil, ErrInvalid
+	}
+	defer root.Close()
+	return lockCatalog(root, false)
 }
 
 // Open validates the authenticated descriptor and pins a regular file handle.
@@ -383,11 +459,12 @@ func Open(directory, id string, key []byte, maxBytes int64) (*os.File, Entry, er
 		return nil, empty, ErrInvalid
 	}
 	defer root.Close()
-	return openArtifact(root, id, key, maxBytes)
+	verifier := catalogVerifier{key: key}
+	return verifier.openArtifact(root, id, maxBytes)
 }
 
 // openArtifact 在已打开的目录上完成校验，避免调用方再次按路径解析。
-func openArtifact(root *os.Root, id string, key []byte, maxBytes int64) (*os.File, Entry, error) {
+func (v *catalogVerifier) openArtifact(root *os.Root, id string, maxBytes int64) (*os.File, Entry, error) {
 	var empty Entry
 	info, err := root.Lstat(id + ".json")
 	if err != nil || !info.Mode().IsRegular() || info.Size() > 8192 {
@@ -409,12 +486,9 @@ func openArtifact(root *os.Root, id string, key []byte, maxBytes int64) (*os.Fil
 		return nil, empty, ErrInvalid
 	}
 	e := signed.Entry
-	want, err := tag(e, key)
-	wantLegacy, legacyErr := tagLegacy(e, key)
 	got, decodeErr := hex.DecodeString(signed.MAC)
 	digest, digestErr := hex.DecodeString(e.SHA256)
-	macOK := (err == nil && hmac.Equal(want, got)) || (legacyErr == nil && hmac.Equal(wantLegacy, got))
-	if !macOK || decodeErr != nil || e.Version != 1 || e.ID != id || e.Bytes < 1 || e.Bytes > maxBytes || e.PublishedAt.IsZero() || digestErr != nil || len(digest) != sha256.Size {
+	if decodeErr != nil || e.Version != 1 || e.ID != id || e.Bytes < 1 || e.Bytes > maxBytes || e.PublishedAt.IsZero() || digestErr != nil || len(digest) != sha256.Size || !v.valid(e, got) {
 		return nil, empty, ErrInvalid
 	}
 	info, err = root.Lstat(id + ".age")
@@ -437,8 +511,12 @@ func openArtifact(root *os.Root, id string, key []byte, maxBytes int64) (*os.Fil
 // failed authentication or were unreadable. Callers can surface that count so
 // corruption is observable without breaking the valid part of the listing.
 func ListWithSkipped(ctx context.Context, directory string, key []byte, maxBytes int64) ([]Entry, int, error) {
+	if len(key) != 32 || maxBytes < 1 {
+		return nil, 0, ErrInvalid
+	}
+	verifier := catalogVerifier{key: key}
 	root, err := os.OpenRoot(directory)
-	if err != nil || len(key) != 32 || maxBytes < 1 {
+	if err != nil {
 		return nil, 0, ErrInvalid
 	}
 	defer root.Close()
@@ -459,7 +537,7 @@ func ListWithSkipped(ctx context.Context, directory string, key []byte, maxBytes
 			if filepath.Ext(name) != ".json" || !ValidID(strings.TrimSuffix(name, ".json")) {
 				continue
 			}
-			handle, entry, err := openArtifact(root, strings.TrimSuffix(name, ".json"), key, maxBytes)
+			handle, entry, err := verifier.openArtifact(root, strings.TrimSuffix(name, ".json"), maxBytes)
 			if err != nil {
 				// 单个坏描述符不能拖垮整页：计数后跳过，并在 Prune 里按时间回收。
 				skipped++

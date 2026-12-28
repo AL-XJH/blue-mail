@@ -133,11 +133,17 @@ func (a *App) checkSchemaReady(ctx context.Context) error {
         s.id,s.user_id,s.token_hash,s.expires_at,s.created_at,c.id,c.user_id,c.token_hash,c.attempts,c.expires_at,c.created_at,
         t.id,t.user_id,t.token_hash,t.disabled,t.scopes_json,t.last_used_at,t.expires_at,
         l.scope,l.subject_hash,l.failure_count,l.window_started_at,l.blocked_until,l.updated_at,
-        m.mailbox_id,q.status,st.updated_at,o.id
+        m.mailbox_id,st.updated_at,
+        q.status,q.next_attempt_at,q.lease_owner,q.lease_token,q.lease_until,
+        j.status,j.next_attempt_at,j.attempts,j.lease_token,j.lease_until,
+        ss.status,ss.send_at,ss.draft_id,
+        o.id,o.delivered_at,o.next_attempt_at,o.lease_owner,o.lease_token,o.lease_until,
+        wh.delivered_at,wh.next_attempt_at,wh.lease_owner,wh.lease_token,wh.lease_until
         FROM users u CROSS JOIN sessions s CROSS JOIN login_challenges c
         CROSS JOIN mailboxes mb CROSS JOIN permission_groups pg CROSS JOIN user_permission_groups upg
         CROSS JOIN api_tokens t CROSS JOIN login_rate_limits l CROSS JOIN messages m
         CROSS JOIN send_queue q CROSS JOIN system_settings st CROSS JOIN telegram_notification_outbox o
+        CROSS JOIN local_delivery_jobs j CROSS JOIN scheduled_sends ss CROSS JOIN status_webhook_outbox wh
         WHERE 1=0`)
 	if err != nil {
 		return err

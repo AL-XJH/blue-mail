@@ -36,7 +36,7 @@ func rebuildBackupDraft(ctx context.Context, frozen backupSnapshotQuery, message
 	}
 	// Bound Go allocations before loading potentially large draft strings. The
 	// independent snapshot connection is the only DB connection used here.
-	var headerBytes, bodyBytes int64
+	var headerBytes, bodyBytes, count int64
 	driver := databaseDriverSQLite
 	if len(drivers) > 0 {
 		driver = drivers[0]
@@ -45,17 +45,25 @@ func rebuildBackupDraft(ctx context.Context, frozen backupSnapshotQuery, message
 	// SQLite snapshots can lack these columns.
 	const threadLengths = `COALESCE(length(CAST(m.reply_to AS BLOB)),0)+
   COALESCE(length(CAST(m.in_reply_to AS BLOB)),0)+COALESCE(length(CAST(m.msg_references AS BLOB)),0)+`
+	// Check attachment bounds in the same read, before loading either the
+	// body or attachment metadata. The aggregate returns 0 for an empty set
+	// and -1 for a limit violation. The frozen snapshot keeps the count stable.
 	measure := func(extra string) error {
 		query := `SELECT ` + extra + `
 		length(CAST(m.subject AS BLOB))+length(CAST(m.from_addr AS BLOB))+length(CAST(m.from_name AS BLOB))+
 		length(CAST(m.to_addrs AS BLOB))+length(CAST(m.cc_addrs AS BLOB))+length(CAST(m.bcc_addrs AS BLOB))+length(CAST(m.message_id AS BLOB)),
-		length(CAST(m.body_text AS BLOB))+length(CAST(m.body_html AS BLOB))
+		length(CAST(m.body_text AS BLOB))+length(CAST(m.body_html AS BLOB)),
+		(SELECT CASE WHEN min(size_bytes)<0 OR sum(size_bytes)>?
+		     OR max(length(CAST(filename AS BLOB)))>4096
+		     OR max(length(CAST(content_type AS BLOB)))>4096
+		     OR max(length(CAST(storage_path AS BLOB)))>4096
+		     THEN -1 ELSE count(*) END FROM attachments WHERE message_id=m.id)
 		FROM messages m JOIN folders f ON f.id=m.folder_id AND f.mailbox_id=m.mailbox_id
 		JOIN mailboxes mb ON mb.id=m.mailbox_id
 		WHERE m.id=? AND lower(f.name)='drafts' AND f.role='drafts'
 		AND NOT EXISTS(SELECT 1 FROM external_imap_messages em WHERE em.local_message_id=m.id)
 		AND NOT EXISTS(SELECT 1 FROM external_imap_folder_states efs WHERE efs.local_folder_id=f.id)`
-		return frozen.QueryRowContext(ctx, backupNativeLengthSQL(query, driver), messageID).Scan(&headerBytes, &bodyBytes)
+		return frozen.QueryRowContext(ctx, backupNativeLengthSQL(query, driver), maxMIMEBytes/2, messageID).Scan(&headerBytes, &bodyBytes, &count)
 	}
 	threads := `COALESCE(reply_to,''),COALESCE(in_reply_to,''),COALESCE(msg_references,'')`
 	err := measure(threadLengths)
@@ -77,7 +85,7 @@ func rebuildBackupDraft(ctx context.Context, frozen backupSnapshotQuery, message
 		return nil, errBackupDraftLimit
 	}
 	estimated := int64(8192) + 8*headerBytes + 2*bodyBytes
-	if estimated > maxMIMEBytes {
+	if count < 0 || count > 1024 || estimated > maxMIMEBytes {
 		return nil, errBackupDraftLimit
 	}
 	// Read just the MIME inputs once. Unlike the general message getter,
@@ -104,7 +112,7 @@ func rebuildBackupDraft(ctx context.Context, frozen backupSnapshotQuery, message
 	if msg.Date.IsZero() {
 		return nil, errBackupDraftInvalid // Never manufacture a current-time date.
 	}
-	msg.Attachments, err = backupDraftAttachments(ctx, frozen, messageID, sourceDataDir, snapshotData, driver, estimated, maxMIMEBytes)
+	msg.Attachments, err = backupDraftAttachments(ctx, frozen, messageID, sourceDataDir, snapshotData, count, estimated, maxMIMEBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -127,17 +135,7 @@ func rebuildBackupDraft(ctx context.Context, frozen backupSnapshotQuery, message
 	return result, nil
 }
 
-func backupDraftAttachments(ctx context.Context, frozen backupSnapshotQuery, messageID, sourceDataDir string, snapshotData *os.Root, driver string, estimated, maxMIMEBytes int64) ([]AttachmentInput, error) {
-	var count, minimum, total, nameBytes, typeBytes, pathBytes int64
-	query := `SELECT count(*),COALESCE(min(size_bytes),0),COALESCE(sum(size_bytes),0),
-		COALESCE(max(length(CAST(filename AS BLOB))),0),COALESCE(max(length(CAST(content_type AS BLOB))),0),
-		COALESCE(max(length(CAST(storage_path AS BLOB))),0) FROM attachments WHERE message_id=?`
-	if err := frozen.QueryRowContext(ctx, backupNativeLengthSQL(query, driver), messageID).Scan(&count, &minimum, &total, &nameBytes, &typeBytes, &pathBytes); err != nil {
-		return nil, errBackupDraftInvalid
-	}
-	if count > 1024 || minimum < 0 || total < 0 || total > maxMIMEBytes/2 || nameBytes > 4096 || typeBytes > 4096 || pathBytes > 4096 {
-		return nil, errBackupDraftLimit
-	}
+func backupDraftAttachments(ctx context.Context, frozen backupSnapshotQuery, messageID, sourceDataDir string, snapshotData *os.Root, count, estimated, maxMIMEBytes int64) ([]AttachmentInput, error) {
 	if count == 0 {
 		return nil, nil
 	}

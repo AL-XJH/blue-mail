@@ -72,3 +72,39 @@ func TestLocalDeliveryReceiptsBeforePayloadCleanup(t *testing.T) {
 		}
 	}
 }
+
+func TestSubmissionLocalOrphanKeyIgnoresAnotherSendersDeletedCopy(t *testing.T) {
+	a, admin, first := newAdminPaginationTest(t)
+	user, _ := defaultAdminUserAndMailbox(t, a)
+	second := createTestMailbox(t, admin, first.DomainID, "second-source", "Second", "", map[string]any{"userId": user.ID})
+	recipient := createTestMailbox(t, admin, first.DomainID, "shared-target", "Target", "", map[string]any{"userId": user.ID})
+	const mid = "<same-local-id@example.test>"
+	ctx := t.Context()
+	submit := func(mb *Mailbox) {
+		t.Helper()
+		raw := submissionRaw(mb.Address, recipient.Address, mid)
+		if err := a.submitSMTPBytes(ctx, user, mb, mb.Address, []string{recipient.Address}, []byte(raw)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	submit(first)
+	sent, _, _, _, _ := sentCopyForTest(t, a, first.ID, mid)
+	if err := a.deleteMessage(ctx, sent); err != nil {
+		t.Fatal(err)
+	}
+	// 第二个邮箱的旧交接记录已清理，只留下去重键。第一个邮箱仍有完整的本地交接信封。
+	folder, err := a.ensureFolder(ctx, second.ID, "Sent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.insertSentDedupeKeyWithDB(ctx, a.db, second.ID, folder, mid); err != nil {
+		t.Fatal(err)
+	}
+	submit(&second)
+	submit(first)
+	submit(&second)
+	var copies, senders int
+	if err := a.db.QueryRow("SELECT COUNT(*),COUNT(DISTINCT from_addr) FROM messages WHERE mailbox_id=? AND message_id=?", recipient.ID, mid).Scan(&copies, &senders); err != nil || copies != 2 || senders != 2 {
+		t.Fatalf("copies=%d senders=%d err=%v", copies, senders, err)
+	}
+}

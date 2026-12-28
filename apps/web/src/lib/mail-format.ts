@@ -32,8 +32,11 @@ function displayNameFromAddress(value: string) {
   const text = decodeMimeHeader(value.trim())
   const namedAddress = text.match(/^"?([^"<]+?)"?\s*<[^>]+>$/)
   const name = namedAddress?.[1]?.trim()
-  if (name) return name
-  const address = text.match(/<([^>]+)>/)?.[1]?.trim() || text
+  if (name && !name.includes("@")) return name
+  // 显示名解码后也可能包含尖括号地址。复杂邮件头只展示从原始 From
+  // 提取的完整地址，避免把显示名里的地址误当成列表和通知中的发件人。
+  const address = text.includes("<") || text.includes("(") ? extractAddress(value) : text
+  if (address.includes("@") && address !== text) return address
   const localPart = address.split("@")[0]?.trim()
   return localPart || text || uiText("未知发件人")
 }
@@ -210,7 +213,7 @@ export function accountInitial(name: string, email?: string) {
 }
 
 export function senderAddress(message: MailMessage) {
-  return extractAddress(message.from) || extractAddress(message.fromName || "")
+  return extractAddress(message.from)
 }
 
 // 空 mailboxId 在名单接口表示全局规则。仅使用邮件自身的归属和 From 地址，
@@ -445,6 +448,21 @@ export function isTrashFolder(folder: string) {
     "已删除邮件",
     "回收站",
   ].includes(leaf)
+}
+
+// 跨文件夹列表中，只有选中行都属于同一系统角色时才提供对应的移出操作。
+export function selectedBulkFolder(
+  rows: readonly Pick<MailMessage, "id" | "folder">[],
+  ids: readonly string[]
+) {
+  if (!ids.length) return ""
+  const selected = new Set(ids)
+  const folders = rows.filter((row) => selected.has(row.id)).map((row) => row.folder)
+  if (folders.length !== selected.size) return ""
+  if (folders.every(isArchiveFolder)) return "Archive"
+  if (folders.every(isTrashFolder)) return "Trash"
+  if (folders.every(isSpamFolder)) return "Spam"
+  return ""
 }
 
 // 星标和标签列表可能跨文件夹，服务端按每封的实际位置决定是否永久删除。

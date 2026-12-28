@@ -238,13 +238,17 @@ func userAuthoredFolderName(name string) bool {
 }
 
 // 批量远端操作已完成。指定镜像时直接移入镜像，否则按选中时的文件夹执行本地删除。
-func (a *App) finishBulkDelete(ctx context.Context, msg *MailMessage, accountID, mirrorID string, selected map[string]bool) error {
+func (a *App) finishBulkDelete(ctx context.Context, msg *MailMessage, mappings []externalIMAPRemoteMapping, mirrorID string, selected map[string]bool) error {
+	var accountID string
+	if len(mappings) > 0 {
+		accountID = mappings[0].AccountID
+	}
 	var err error
 	if mirrorID != "" {
 		err = a.moveMessageMaildirFrom(ctx, msg.ID, mirrorID, msg)
 	} else if accountID != "" && isTrashFolderName(msg.Folder) {
 		// 批量远端删除已成功，沿用删除前的账号快照确认镜像归属。
-		err = a.deleteMessageVersion(ctx, msg, nil, accountID)
+		err = a.deleteMessageVersion(ctx, msg, nil, mappings)
 	} else {
 		err = a.finishTrashMove(ctx, msg, accountID == "")
 	}
@@ -328,7 +332,7 @@ func (a *App) applyMessageDeleteOne(ctx context.Context, msg *MailMessage, ownAc
 			if err := a.externalIMAPDeleteOnServer(ctx, msg); err != nil {
 				return err
 			}
-			return a.deleteMessageVersion(ctx, msg, nil, accountID)
+			return a.deleteMessageVersion(ctx, msg, nil, mappings)
 		} else {
 			// 远端没有 Trash 角色时 externalIMAPMoveOnServer 会静默只做本地移动，
 			// 用户以为服务器上的信也删了。这里直接拒绝并说明原因。
@@ -378,7 +382,8 @@ func (a *App) withLockedFlagStates(ctx context.Context, ids []string, scope *fla
 		defer a.lockMaildirMessage(id)()
 		args = append(args, id)
 	}
-	query := `SELECT m.id,COALESCE(m.mailbox_id,''),COALESCE(m.folder_id,''),m.raw_path,m.is_read,m.is_starred FROM messages m WHERE m.id IN (?` + strings.Repeat(",?", len(ids)-1) + `)`
+	defer a.holdMaildirPaths()()
+	query := `SELECT m.id,COALESCE(m.mailbox_id,''),COALESCE(m.folder_id,''),m.raw_path,m.is_read,m.is_starred,m.imap_uid,m.imap_modseq FROM messages m WHERE m.id IN (?` + strings.Repeat(",?", len(ids)-1) + `)`
 	// 等锁期间星标、标签、正文或外部映射都可能变化。复用选取候选时的条件与时间边界。
 	query, args = scope.guard(query, args)
 	rows, err := a.db.QueryContext(ctx, query, args...)
@@ -391,7 +396,7 @@ func (a *App) withLockedFlagStates(ctx context.Context, ids []string, scope *fla
 		var id string
 		var state maildirMessageState
 		var read, starred int
-		if err := rows.Scan(&id, &state.MailboxID, &state.FolderID, &state.RawPath, &read, &starred); err != nil {
+		if err := rows.Scan(&id, &state.MailboxID, &state.FolderID, &state.RawPath, &read, &starred, &state.IMAPUID, &state.IMAPModSeq); err != nil {
 			return err
 		}
 		state.IsRead, state.IsStarred = intBool(read), intBool(starred)
@@ -428,6 +433,10 @@ func flagUpdateGroups(ids []string, states map[string]maildirMessageState, batch
 const activeFlagOwner = `EXISTS(SELECT 1 FROM mailboxes mb JOIN domains d ON d.id=mb.domain_id
  WHERE mb.id=m.mailbox_id AND mb.user_id=? AND mb.status='active' AND d.status='active')`
 
+// 本地邮件返回空字符串，多账号返回 NULL，单账号的多个目录仍算同一来源。
+const flagAccountSQL = `(SELECT CASE WHEN COUNT(*)=0 THEN '' WHEN MIN(em.account_id)=MAX(em.account_id) THEN MIN(em.account_id) END
+ FROM external_imap_messages em WHERE em.local_message_id=m.id)`
+
 // 复用选中时的账号。一个账号可有多个目录；换绑、解绑、新增第二账号
 // 都不能让旧请求改动邮件。纯本地批次只需按 local_message_id 查一次索引。
 func bulkFlagScope(userID string, ids []string, owned map[string]*MailMessage) flagWriteScope {
@@ -442,8 +451,7 @@ func bulkFlagScope(userID string, ids []string, owned map[string]*MailMessage) f
 	if cases.Len() == 0 {
 		scope.where += " AND NOT EXISTS (SELECT 1 FROM external_imap_messages em WHERE em.local_message_id=m.id)"
 	} else {
-		scope.where += ` AND (SELECT CASE WHEN COUNT(*)=0 THEN '' WHEN MIN(em.account_id)=MAX(em.account_id) THEN MIN(em.account_id) END
- FROM external_imap_messages em WHERE em.local_message_id=m.id)=CASE m.id` + cases.String() + " ELSE '' END"
+		scope.where += ` AND ` + flagAccountSQL + `=CASE m.id` + cases.String() + " ELSE '' END"
 	}
 	return scope
 }
@@ -763,7 +771,7 @@ func (a *App) handleBulkMessageAction(w http.ResponseWriter, r *http.Request) {
 	columns, folderJoin := "COALESCE(m.folder_id,''),COALESCE(f.name,''),COALESCE(m.message_id,''),m.imap_uid,m.imap_modseq", " LEFT JOIN folders f ON f.id=m.folder_id"
 	bulkTrash := action == "delete" && len(ids) > 1 && a.config().DBDriver == databaseDriverSQLite
 	if action == "delete" {
-		columns += ",CASE WHEN m.raw_path='' THEN 0 ELSE 1 END"
+		columns += `,CASE WHEN m.raw_path='' THEN 0 ELSE 1 END,COALESCE(em.remote_folder,''),COALESCE(em.uid_validity,0),COALESCE(em.uid,0)`
 	}
 	if flagAction {
 		// 标记操作在加锁后重读实际状态，这里只判断是否适合合并批次。
@@ -781,6 +789,7 @@ func (a *App) handleBulkMessageAction(w http.ResponseWriter, r *http.Request) {
 	owned := make(map[string]*MailMessage, len(ids))
 	externalAccounts := map[string]string{}
 	ambiguousExternal := map[string]bool{}
+	deleteMappings := make(map[string][]externalIMAPRemoteMapping)
 	fileless := true
 	for rows.Next() {
 		var msg MailMessage
@@ -791,7 +800,12 @@ func (a *App) handleBulkMessageAction(w http.ResponseWriter, r *http.Request) {
 			fileless = fileless && hasFile == 0
 		} else if action == "delete" {
 			var hasFile int
-			err = rows.Scan(&msg.ID, &msg.MailboxID, &account, &msg.FolderID, &msg.Folder, &msg.MessageID, &msg.IMAPUID, &msg.IMAPModSeq, &hasFile)
+			var mapping externalIMAPRemoteMapping
+			err = rows.Scan(&msg.ID, &msg.MailboxID, &account, &msg.FolderID, &msg.Folder, &msg.MessageID, &msg.IMAPUID, &msg.IMAPModSeq, &hasFile, &mapping.RemoteFolder, &mapping.UIDValidity, &mapping.UID)
+			if account.Valid {
+				mapping.AccountID = account.String
+				deleteMappings[msg.ID] = append(deleteMappings[msg.ID], mapping)
+			}
 			fileless = fileless && hasFile == 0
 		} else {
 			err = rows.Scan(&msg.ID, &msg.MailboxID, &account, &msg.FolderID, &msg.Folder, &msg.MessageID, &msg.IMAPUID, &msg.IMAPModSeq)
@@ -972,7 +986,7 @@ func (a *App) handleBulkMessageAction(w http.ResponseWriter, r *http.Request) {
 				break
 			}
 			if target, ok := batchTargets[msg.ID]; ok {
-				itemErr = a.finishBulkDelete(r.Context(), msg, externalAccounts[msg.ID], target, seen)
+				itemErr = a.finishBulkDelete(r.Context(), msg, deleteMappings[msg.ID], target, seen)
 			} else {
 				// 批次快照中没有远端映射。沿用空账号集合做复核，不能像单封
 				// 删除那样重新选取账号，否则会对等待期间新增的映射执行远端删除。
@@ -1371,17 +1385,24 @@ func (a *App) setFilelessFlagsBatch(ctx context.Context, states map[string]maild
 		column = "is_starred"
 	}
 	args := make([]any, 0, 4*len(ids)+3)
+	var values strings.Builder
 	for _, id := range ids {
 		state := states[id]
+		if values.Len() > 0 {
+			values.WriteByte(',')
+		}
+		// Only format the two int64 counters. Keep IDs bound and the existing
+		// four parameters per row so a 200-message batch still fits SQLite.
+		fmt.Fprintf(&values, "(?,?,?,?,%d,%d)", state.IMAPUID, state.IMAPModSeq)
 		args = append(args, id, sequences[id], state.MailboxID, state.FolderID)
 	}
 	args = append(args, boolInt(value), a.now().UTC().Format(time.RFC3339Nano), boolInt(!value))
-	values := strings.TrimSuffix(strings.Repeat("(?,?,?,?),", len(ids)), ",")
-	// Each sequence is reserved in a specific folder. If a writer moved a
-	// message since the snapshot, roll back the entire reservation and update.
-	query, args := scope.guard(`WITH batch(mid,seq,mailbox,folder) AS (VALUES `+values+`)
+	// Another writer can change a message and leave the folder and flags
+	// unchanged. Reject the stale batch before retrying individual rows.
+	query, args := scope.guard(`WITH batch(mid,seq,mailbox,folder,uid,oldseq) AS (VALUES `+values.String()+`)
  UPDATE messages AS m SET `+column+`=?,imap_modseq=batch.seq,updated_at=? FROM batch
 	 WHERE m.id=batch.mid AND m.mailbox_id=batch.mailbox AND m.folder_id=batch.folder
+	 AND m.imap_uid=batch.uid AND m.imap_modseq=batch.oldseq
 	 AND raw_path='' AND `+column+`=?`, args)
 	result, err := tx.ExecContext(ctx, query, args...)
 	if err != nil {

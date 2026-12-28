@@ -135,6 +135,67 @@ func TestAPITokenRevokeRollsBackTOTP(t *testing.T) {
 	}
 }
 
+func TestAPITokenRevokeSelectionIsAtomic(t *testing.T) {
+	a, client, _ := newAdminPaginationTest(t)
+	const path = "/api/me/api-tokens/revoke"
+	for _, name := range []string{"first", "second", "spare"} {
+		createTestAPIToken(t, client, name)
+	}
+	idFor := func(name string) string {
+		t.Helper()
+		var id string
+		if err := a.db.QueryRow("SELECT id FROM api_tokens WHERE name=?", name).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	first, second := idFor("first"), idFor("second")
+	selected := []string{first, second}
+	run := func(payload map[string]any, want, count int) {
+		t.Helper()
+		payload["currentPassword"] = client.password
+		var out struct{ Revoked int }
+		if status := client.do("POST", path, payload, &out); status != want || out.Revoked != count {
+			t.Fatalf("status=%d revoked=%d want=%d/%d", status, out.Revoked, want, count)
+		}
+	}
+	verify := func(active int) {
+		t.Helper()
+		var n int
+		if err := a.db.QueryRow("SELECT COUNT(*) FROM api_tokens WHERE disabled=0 AND token_hash NOT LIKE 'revoked:%'").Scan(&n); err != nil || n != active {
+			t.Fatalf("active=%d want=%d err=%v", n, active, err)
+		}
+	}
+	for _, payload := range []map[string]any{
+		{"tokenIds": nil}, {"tokenIds": []string{}}, {"tokenIds": []string{first, first}}, {"tokenIds": []string{first, " "}},
+		{"tokenIds": selected, "all": true}, {"tokenIds": selected, "tokenId": first}, {"tokenIds": selected, "tokenId": nil},
+		{"tokenId": "", "all": true}, {"tokenId": nil, "all": true},
+	} {
+		run(payload, 400, 0)
+	}
+	verify(3)
+	run(map[string]any{"tokenIds": []string{first, "missing"}}, 404, 0)
+	verify(3)
+	if _, err := a.db.Exec("CREATE TRIGGER skip_revoke BEFORE UPDATE ON api_tokens WHEN OLD.name='second' BEGIN SELECT RAISE(IGNORE); END"); err != nil {
+		t.Fatal(err)
+	}
+	for _, payload := range []map[string]any{{"tokenIds": selected}, {"all": true}, {"tokenId": second}} {
+		run(payload, 500, 0)
+		verify(3)
+	}
+	if _, err := a.db.Exec("DROP TRIGGER skip_revoke"); err != nil {
+		t.Fatal(err)
+	}
+	run(map[string]any{"tokenId": first}, 200, 1)
+	run(map[string]any{"tokenIds": selected}, 200, 1)
+	run(map[string]any{"tokenIds": selected}, 200, 0)
+	verify(1)
+	var name string
+	if err := a.db.QueryRow("SELECT name FROM api_tokens WHERE disabled=0").Scan(&name); err != nil || name != "spare" {
+		t.Fatal("unselected token changed", err)
+	}
+}
+
 func TestAPITokenRevokeIdleSelection(t *testing.T) {
 	a, client, box := newAdminPaginationTest(t)
 	now := a.now().UTC().Truncate(time.Second)

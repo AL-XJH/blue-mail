@@ -1,4 +1,7 @@
+import type { QueryClient } from "@tanstack/react-query"
 import type { MailLabel } from "./api-types"
+import { authSessionGeneration } from "./auth-session"
+import { ApiError } from "./ui-errors"
 
 // 标签写入返回操作后的完整列表。移除最后一个标签应收到空数组，空响应不能确认成功。
 export function requireMailLabelReceipt(
@@ -32,9 +35,28 @@ export function requireMailMutationReceipt(
   }
 }
 
+// 页面离开后写请求仍会结算。再次进入时同一会话必须沿用原队列和回滚基准，
+// 切换登录身份则不能继续发送旧意图，也不能把旧回执应用到新缓存。
+const sessions = new WeakMap<QueryClient, MailMutationRevisions>()
+
+export function mailSessionRevisions(client: QueryClient) {
+  let revisions = sessions.get(client)
+  if (!revisions?.active) {
+    revisions = new MailMutationRevisions()
+    sessions.set(client, revisions)
+  }
+  return revisions
+}
+
 // Concurrent optimistic writes to the same message field can finish out of order.
 // A failed older write must not roll back a newer user intent.
 export class MailMutationRevisions {
+  private readonly generation = authSessionGeneration()
+
+  get active() {
+    return this.generation === authSessionGeneration()
+  }
+
   private readonly revisions = new Map<string, number>()
   private readonly queues = new Map<string, Promise<void>>()
   private readonly flags = new Map<
@@ -47,7 +69,6 @@ export class MailMutationRevisions {
     }
   >()
   private nextRevision = 0
-
   begin(key: string): number {
     const revision = ++this.nextRevision
     this.revisions.set(key, revision)
@@ -55,7 +76,7 @@ export class MailMutationRevisions {
   }
 
   isCurrent(key: string, revision: number): boolean {
-    return this.revisions.get(key) === revision
+    return this.active && this.revisions.get(key) === revision
   }
 
   // 连续点击以最后一次意图为准，行组件可能还没渲染新的缓存值。
@@ -100,7 +121,10 @@ export class MailMutationRevisions {
 
   run<T>(key: string, operation: () => Promise<T>): Promise<T> {
     const previous = this.queues.get(key) || Promise.resolve()
-    const result = previous.catch(() => undefined).then(operation)
+    const result = previous.then(() => {
+      if (!this.active) throw new ApiError(401, "unauthorized")
+      return operation()
+    })
     const tail = result.then(
       () => undefined,
       () => undefined
@@ -134,3 +158,5 @@ export class MailAutoRead {
     return true
   }
 }
+
+export { mailSessionRevisions as mailMutationRevisions }

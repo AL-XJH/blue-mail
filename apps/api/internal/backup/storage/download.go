@@ -37,8 +37,8 @@ var backupObjectName = regexp.MustCompile(`^blue-mail-[a-f0-9]{32}\.age$`)
 // Download fetches one explicitly selected encrypted backup, validates its
 // separately trusted ciphertext receipt and publishes a NEW local file. It does
 // not decrypt, overwrite, list unrelated objects, use ambient AWS credentials or
-// delete remote data. Only MaxBytes/AttemptTimeout from Options are used; GET
-// is not automatically retried. The caller may retry into another absent path.
+// delete remote data. An optional ExpectedDownloadBytes is checked
+// before publication. GET is not automatically retried.
 func Download(ctx context.Context, destination Destination, objectKey, expectedSHA256, output string, opts Options, credentials Credentials) (DownloadReceipt, error) {
 	return download(ctx, destination, objectKey, expectedSHA256, output, opts, credentials, nil)
 }
@@ -57,6 +57,12 @@ func download(ctx context.Context, d Destination, object, expected, output strin
 	}
 	if opts.MaxBytes < 1 || opts.MaxBytes > MaxUploadBytes || opts.AttemptTimeout < 0 || opts.AttemptTimeout > time.Hour {
 		return empty, errors.New("invalid download limits")
+	}
+	if opts.ExpectedDownloadBytes < 0 || opts.ExpectedDownloadBytes > opts.MaxBytes {
+		return empty, errors.New("invalid expected download length")
+	}
+	if opts.ExpectedDownloadBytes > 0 {
+		opts.MaxBytes = opts.ExpectedDownloadBytes
 	}
 	if opts.AttemptTimeout == 0 {
 		opts.AttemptTimeout = DefaultOptions().AttemptTimeout
@@ -107,7 +113,7 @@ func download(ctx context.Context, d Destination, object, expected, output strin
 	}()
 	hash := sha256.New()
 	n, err := io.Copy(io.MultiWriter(file, hash), io.LimitReader(contextReader{ctx, body}, opts.MaxBytes+1))
-	if err != nil || ctx.Err() != nil || n > opts.MaxBytes || !bytes.Equal(hash.Sum(nil), want) {
+	if err != nil || ctx.Err() != nil || n > opts.MaxBytes || (opts.ExpectedDownloadBytes > 0 && n != opts.ExpectedDownloadBytes) || !bytes.Equal(hash.Sum(nil), want) {
 		return empty, errors.New("download failed, exceeded limit or did not match trusted ciphertext receipt")
 	}
 	const ageHeader = "age-encryption.org/v1\n"

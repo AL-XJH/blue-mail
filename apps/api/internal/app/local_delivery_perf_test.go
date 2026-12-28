@@ -765,3 +765,26 @@ func TestLocalDeliveryLoadsInboxWithEnvelope(t *testing.T) {
 		t.Fatalf("inbox=%q want %q err=%v", folder, inbox, err)
 	}
 }
+
+func TestLocalDeliveryDecodeSnapshot(t *testing.T) {
+	raw := []byte(`{"Message":{"MessageID":"original"},"Attachments":[{"filename":"demo","contentType":"image/png","contentBase64":" YWJj\n"},{"contentBase64":""}],"contentIDs":["photo",""],"CatchAll":["lost@example.test"]}`)
+	payload, err := decodeLocalSnapshot(raw)
+	if err != nil || len(payload.Attachments) != 2 || payload.Message.MessageID != "original" || len(payload.CatchAll) != 1 {
+		t.Fatalf("decode failed: %v", err)
+	}
+	att := payload.Attachments[0]
+	if att.Filename != "demo" || att.ContentType != "image/png" || att.ContentID != "photo" || att.ContentBase64 != "" || !att.contentDecoded || string(att.decodedContent) != "abc" || len(payload.Attachments[1].decodedContent) != 0 {
+		t.Fatal("decoded attachment or metadata changed")
+	}
+	for _, bad := range []string{`"invalid!"`, `[65,66]`} {
+		damaged := []byte(strings.Replace(string(raw), `" YWJj\n"`, bad, 1))
+		if _, err := decodeLocalSnapshot(damaged); err == nil {
+			t.Fatal("accepted damaged attachment")
+		}
+		var attempt localDeliveryAttempt
+		attempt.readReceiptFields(damaged)
+		if attempt.rfcMessageID != "original" || len(attempt.catchAll) != 1 || attempt.catchAll[0] != "lost@example.test" {
+			t.Fatal("lost receipt after invalid attachment")
+		}
+	}
+}

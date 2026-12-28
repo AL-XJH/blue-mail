@@ -308,3 +308,97 @@ func TestVerificationCodeBodySubjectBoundary(t *testing.T) {
 		}
 	}
 }
+
+func TestVerificationCodeKeepsAddressAndURLDigitsOutOfBadges(t *testing.T) {
+	for _, body := range []string{
+		"Your verification code was sent to 123456@example.org",
+		"OTP sent to abc12+tag@example.org",
+		"OTP for user@foo-123456.org",
+		"123456@example.org requested a sign-in code",
+		"Enter the code to verify your account 123456@example.org",
+		"Visit https://example.org/?otp=123456",
+		"Visit https://example.org/?login-otp=123456",
+		"OTP: https://example.org/v/654321",
+		"https://example.org/?otp=123456\n\n654321",
+		"Write to otp@example.org\n\n654321",
+	} {
+		if got := extractVerificationCode("Login code: 765432", body); got != "765432" {
+			t.Errorf("%q got %q", body, got)
+		}
+	}
+	for _, tc := range []struct{ body, want string }{
+		{"你好，a@example.org，验证码=857149", "857149"}, {"验证码=857149", "857149"}, {"verification code-1234", "1234"}, {"Your code is 482913", "482913"},
+		{"Your verification code: 482913,contact user@example.org", "482913"},
+		{"Error code 5001. Your login code is 876543", "876543"},
+		{"OTP 123456@example.org, 543210", "543210"},
+		{"Your discount code is 653279", ""}, {"OTP: order=123456", ""},
+	} {
+		if got := extractVerificationCode("", tc.body); got != tc.want {
+			t.Errorf("%q got %q want %q", tc.body, got, tc.want)
+		}
+	}
+}
+
+func TestVerificationCodeVisualDigitGroups(t *testing.T) {
+	for _, tc := range []struct{ body, want string }{
+		{"Verification code: 012 345", "012345"},
+		{"OTP: １\u20092\u2009３\u2009４\u20095\u20096", "123456"},
+		{"您的驗證碼為 ０１２\u00a0３４５。", "012345"},
+		{"登入驗證碼：\r\n\r\n** ０１ ２３ ４５ **", "012345"},
+		{"認証コード：０９８７６５", "098765"},
+		{"123\u202f456 is your verification code", "123456"},
+		{"Enter the code to verify your account. 1 2 3 4 5 6", "123456"},
+		{"Your login code: １２３-４５６", "123-456"},
+		{"Verification code: 123 456 789", ""},
+		{"Verification code: 1 2 3 4 5 6 7", ""},
+		{"Verification code: 123 456@example.test", ""},
+		{"Verification code sent to +1 123 456", ""},
+		{"https://example.test/?otp=１２３４５６", ""},
+		{"クーポンコード: １２３ ４５６", ""},
+		{"Order number ０１２ ３４５", ""},
+		{"OTP: 123\n456", ""},
+	} {
+		if got := extractVerificationCode("", tc.body); got != tc.want {
+			t.Errorf("%q got=%q want=%q", tc.body, got, tc.want)
+		}
+	}
+	if got := extractVerificationCode("安全碼：１２３４５６", "no code here"); got != "123456" {
+		t.Errorf("subject fallback %q", got)
+	}
+}
+
+func TestVerificationCodeTableInMailList(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	client := audit118Client(t, a)
+	_, mb := defaultAdminUserAndMailbox(t, a)
+	clearMailboxMessagesForTest(t, a, mb.ID)
+	raw := "From: sender@example.test\r\nSubject: Login\r\nContent-Type: text/html; charset=utf-8\r\n\r\n" + `<p>Verification code</p><table><tr><td>0</td><td>1</td><td>2</td><td>3</td><td>4</td><td>5</td></tr></table>`
+	msg, files, err := a.parseMaildirMessage([]byte(raw), mb.Address)
+	if err != nil {
+		t.Fatal(err)
+	}
+	msg.MailboxID, msg.FolderID = mb.ID, reconcileTestFolder(t, a, mb.ID, "Inbox", "inbox")
+	id, err := a.insertMessage(t.Context(), msg, files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, endpoint := range []string{"messages", "threads"} {
+		page := getMailMessagePage(t, client, "/api/mail/"+endpoint+"?mailboxId="+mb.ID)
+		assertMailMessageIDs(t, page.Items, []string{id})
+		if got := page.Items[0].VerificationCode; got != "012345" {
+			t.Errorf("%s code=%q text=%q", endpoint, got, msg.BodyText)
+		}
+	}
+	var detail MailMessage
+	if code := client.do("GET", "/api/mail/messages/"+id+"?markRead=0", nil, &detail); code != 200 || detail.IsRead || detail.VerificationCode != "012345" || detail.BodyText != msg.BodyText {
+		t.Errorf("detail status=%d read=%t code=%q", code, detail.IsRead, detail.VerificationCode)
+	}
+	if _, err := a.db.Exec("UPDATE messages SET body_text='',snippet='OTP: 654 321' WHERE id=?", id); err != nil {
+		t.Fatal(err)
+	}
+	detail = MailMessage{}
+	if code := client.do("GET", "/api/mail/messages/"+id+"?markRead=0", nil, &detail); code != 200 || detail.IsRead || detail.VerificationCode != "654321" {
+		t.Errorf("snippet fallback status=%d read=%t code=%q", code, detail.IsRead, detail.VerificationCode)
+	}
+}

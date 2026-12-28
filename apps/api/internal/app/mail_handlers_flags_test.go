@@ -192,3 +192,63 @@ func TestSingleMessageFlagsRecheckMailboxAfterLockWait(t *testing.T) {
 		})
 	}
 }
+
+func TestSingleMessageFlagsKeepSelectedAccount(t *testing.T) {
+	a, first, second, mb := seedMixedThread(t)
+	stopTestWorkers(a)
+	user := &User{ID: mb.UserID}
+	factory := &externalReadSyncFactory{client: &externalReadSyncClient{}}
+	a.externalIMAP = factory
+	for _, tc := range []struct {
+		id      string
+		handler http.HandlerFunc
+		change  func(*testing.T)
+	}{
+		{"mail_local", a.handleStar, func(t *testing.T) { reconcileTestMapping(t, a, first, "INBOX", 1, 10, "local") }},
+		{"mail_one", a.handleMarkRead, func(t *testing.T) { reconcileTestMapping(t, a, second, "INBOX", 1, 11, "one") }},
+		{"mail_two", a.handleStar, func(t *testing.T) {
+			if _, err := a.db.Exec("UPDATE external_imap_messages SET account_id=?,uid=13 WHERE local_message_id='mail_two'", first); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"mail_three", a.handleMarkRead, func(t *testing.T) {
+			if _, err := a.db.Exec("DELETE FROM external_imap_messages WHERE local_message_id='mail_three'"); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"mail_joint", a.handleStar, nil},
+	} {
+		t.Run(tc.id, func(t *testing.T) {
+			before, err := a.maildirMessageState(t.Context(), tc.id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := httptest.NewRequest(http.MethodPost, "/", nil)
+			req = withChiParam(req.WithContext(context.WithValue(req.Context(), userContextKey, user)), "id", tc.id)
+			want := http.StatusConflict
+			rec := httptest.NewRecorder()
+			if tc.change != nil {
+				want = http.StatusNotFound
+				unlock := sync.OnceFunc(a.lockMaildirMessage(tc.id))
+				defer unlock()
+				done := make(chan struct{})
+				go func() { defer close(done); tc.handler(rec, req) }()
+				waitForMaildirLockWaiters(t, a, tc.id, 1)
+				tc.change(t)
+				unlock()
+				<-done
+			} else {
+				tc.handler(rec, req)
+			}
+			if rec.Code != want {
+				t.Errorf("status=%d want %d: %s", rec.Code, want, rec.Body)
+			}
+			if after, err := a.maildirMessageState(t.Context(), tc.id); err != nil || after != before {
+				t.Errorf("state changed: %+v -> %+v err=%v", before, after, err)
+			}
+		})
+	}
+	if factory.opens != 0 {
+		t.Errorf("unexpected remote connections: %d", factory.opens)
+	}
+}

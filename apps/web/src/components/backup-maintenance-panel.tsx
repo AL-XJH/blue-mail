@@ -1,7 +1,8 @@
 import * as React from "react"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { RefreshCcw, TriangleAlert } from "lucide-react"
-import { api, type BackupMaintenanceStatus, type BackupUploadJob } from "@/lib/api"
+import { backupApi } from "@/lib/backup-api"
+import type { BackupMaintenanceStatus, BackupUploadJob } from "@/lib/api-types"
 import { formatDateTime } from "@/lib/utils"
 import {
   forgetAttempt,
@@ -314,7 +315,7 @@ export function BackupMaintenancePanel({
     source?.kind === "restore" && source.status === "succeeded" && !!source.restore?.ready
   const plans = useQuery({
     queryKey: ["admin", "backup-maintenance-plans", userId],
-    queryFn: api.backupMaintenancePlans,
+    queryFn: backupApi.backupMaintenancePlans,
     enabled: !!userId && ready,
     retry: false,
   })
@@ -325,7 +326,7 @@ export function BackupMaintenancePanel({
   const statusKey = ["admin", "backup-maintenance-status", userId, attempt?.requestId]
   const status = useQuery({
     queryKey: statusKey,
-    queryFn: () => api.backupMaintenanceStatus(attempt!.statusId),
+    queryFn: () => backupApi.backupMaintenanceStatus(attempt!.statusId),
     enabled: !!userId && !!attempt && !submitting,
     retry: false,
     refetchInterval: (query) =>
@@ -408,7 +409,7 @@ export function BackupMaintenancePanel({
       saveAttempt(userId, pending)
       setAttempt(pending)
       requestSent = true
-      const result = await api.createBackupMaintenance(payload)
+      const result = await backupApi.createBackupMaintenance(payload)
       if (generation === authSessionGeneration()) {
         client.setQueryData(
           ["admin", "backup-maintenance-status", userId, payload.requestId],

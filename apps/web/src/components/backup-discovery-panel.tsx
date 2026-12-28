@@ -1,8 +1,10 @@
 import * as React from "react"
 import { useQuery } from "@tanstack/react-query"
 import { Search } from "lucide-react"
-import { api, type BackupDestination, type BackupUploadJob } from "@/lib/api"
+import { backupApi } from "@/lib/backup-api"
+import type { BackupDestination, BackupUploadJob } from "@/lib/api-types"
 import { uiText, useLanguage } from "@/lib/language"
+import { newBackupRequestId } from "@/lib/backup-targets"
 import { errorMessage } from "@/lib/ui-errors"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -34,28 +36,41 @@ export function BackupDiscoveryPanel({
   const id = React.useId()
   const capabilities = useQuery({
     queryKey: ["admin", "backup-capabilities", userId],
-    queryFn: api.backupCapabilities,
+    queryFn: backupApi.backupCapabilities,
     enabled: !!userId,
     retry: false,
   })
-  const [destinationId, setDestinationId] = React.useState(preferredId || "")
-  const [sourceFolderId, setSourceFolderId] = React.useState("")
+  const choices = destinations.filter((d) => !d.disabled && d.credentialsSet)
+  const [destinationId, setDestinationId] = React.useState(
+    () => choices.find((d) => d.id === preferredId)?.id || choices[0]?.id || ""
+  )
+  const [folderDraft, setFolderDraft] = React.useState<{
+    id: string
+    revision: string
+    value: string
+  } | null>(null)
   const [pending, setPending] = React.useState(false)
   const [error, setError] = React.useState("")
+  const previousPreferred = React.useRef(preferredId)
   React.useEffect(() => {
-    if (!preferredId) return
-    setDestinationId(preferredId)
-    setSourceFolderId("")
+    if (preferredId === previousPreferred.current) return
+    previousPreferred.current = preferredId
+    setDestinationId(preferredId || "")
+    setFolderDraft(null)
     setError("")
   }, [preferredId])
   const busy = React.useRef(false)
   const request = React.useRef<{ fingerprint: string; id: string } | null>(null)
-  const choices = destinations.filter((d) => !d.disabled && d.credentialsSet)
-  const selected =
-    choices.find((d) => d.id === destinationId) ||
-    choices.find((d) => d.id === preferredId) ||
-    choices[0]
-  const available = canDiscover && !!capabilities.data?.discoveryAvailable && !!selected
+  // 目标被禁用或取消授权时要求重新选择，不能把原文件夹带到另一账号。
+  const selected = choices.find((d) => d.id === destinationId)
+  const sourceFolderId =
+    folderDraft?.id === destinationId && folderDraft.revision === revision ? folderDraft.value : ""
+  const available =
+    canDiscover &&
+    capabilities.isSuccess &&
+    capabilities.fetchStatus === "idle" &&
+    capabilities.data.discoveryAvailable === true &&
+    !!selected
 
   async function submit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -65,16 +80,14 @@ export function BackupDiscoveryPanel({
     if (request.current?.fingerprint !== fingerprint) {
       request.current = {
         fingerprint,
-        id: Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) =>
-          b.toString(16).padStart(2, "0")
-        ).join(""),
+        id: newBackupRequestId(),
       }
     }
     busy.current = true
     setPending(true)
     setError("")
     try {
-      const job = await api.createBackupDiscovery({
+      const job = await backupApi.createBackupDiscovery({
         destinationId: selected.id,
         destinationsRevision: revision,
         requestId: request.current.id,
@@ -105,7 +118,7 @@ export function BackupDiscoveryPanel({
               disabled={pending || !canDiscover || !choices.length}
               onValueChange={(value) => {
                 setDestinationId(value)
-                setSourceFolderId("")
+                setFolderDraft(null)
                 setError("")
               }}
             >
@@ -127,7 +140,9 @@ export function BackupDiscoveryPanel({
               <Input
                 id={`${id}-folder`}
                 value={sourceFolderId}
-                onChange={(event) => setSourceFolderId(event.target.value)}
+                onChange={(event) =>
+                  setFolderDraft({ id: destinationId, revision, value: event.target.value })
+                }
                 maxLength={256}
                 pattern="[A-Za-z0-9_-]*"
                 autoComplete="off"

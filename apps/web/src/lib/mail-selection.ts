@@ -1,9 +1,8 @@
 import type { ExternalImapAccount, MailMessage } from "./api-types"
+import type { MailFilter } from "./mail-pagination"
 
-// 本地 ID 与直连 IMAP 的远端 ID 都使用 URL 安全字符，路由参数只允许单段 ID。
-export function isMailRouteId(value: string) {
-  return /^[A-Za-z0-9_-]+$/.test(value)
-}
+import { isMailRouteId } from "./mail-validation"
+export { isMailRouteId } from "./mail-validation"
 
 // 外部账号可独立于侧栏邮箱选择，但深链必须属于指定邮箱。undefined 表示
 // 还在加载账号，null 表示不可用。未核对之前不切换视图、不发起详情请求。
@@ -23,6 +22,7 @@ export function mailDeepLinkStatus(
 }
 
 export type MailSelection = { ids: string[]; anchor?: string }
+export type MailReaderSelection = { id: string }
 
 // 只对当前页可见行做集合运算。预设会替换原选择，同时清除旧的 Shift 起点。
 export function mailPageSelections(
@@ -58,10 +58,16 @@ export function finishBulkSelection(
   const completed = new Set(ids.filter((id) => !failures.has(id)))
   return {
     completed,
-    reader: (current: string | null) => (current && completed.has(current) ? null : current),
-    // 用户在请求期间翻页、切换邮箱或重新勾选时，保留新的选择。
-    selection: (current: MailSelection): MailSelection =>
-      current === submitted ? { ids: ids.filter((id) => failures.has(id)) } : current,
+    reader: (current: MailReaderSelection | null, started: MailReaderSelection | null) =>
+      current && current === started && completed.has(current.id) ? null : current,
+    // 调用方已核对页面作用域。同页内保留用户的新选择和取消勾选，只移除已结算项。
+    selection: (current: MailSelection): MailSelection => {
+      if (current === submitted) return { ids: ids.filter((id) => failures.has(id)) }
+      const remaining = current.ids.filter((id) => !completed.has(id))
+      const anchor = current.anchor
+      if (anchor && completed.has(anchor)) return { ids: remaining }
+      return remaining.length === current.ids.length ? current : { ...current, ids: remaining }
+    },
   }
 }
 
@@ -75,7 +81,7 @@ export function mailRowSelectionAction(
     if (event.shiftKey) return "range"
     if (event.ctrlKey || event.metaKey) return "toggle"
   } else if (!event.ctrlKey && !event.metaKey) {
-    if (event.shiftKey && event.key === " ") return "range"
+    if (event.shiftKey && (event.key === " " || event.key.toLowerCase() === "x")) return "range"
     if (!event.shiftKey && event.key.toLowerCase() === "x") return "toggle"
   }
 }
@@ -148,6 +154,49 @@ export async function submitMailDeletion(
       .filter(Boolean)
       .join("；"),
   }
+}
+
+export type MailReadAction =
+  { mailboxId: string; folder: string } | { ids: string[]; externalAccountId?: string }
+
+// read-all 只接受具体邮箱和文件夹。搜索、星标、附件和聚合视图必须固定当前页的 ID。
+// 只有未读筛选与整文件夹已读等价，沿用原来的跨页确认。
+export function planMailRead({
+  view,
+  mailboxId,
+  aggregate,
+  folder,
+  query,
+  filter,
+  externalAccountId,
+  rows,
+}: {
+  view: string
+  mailboxId: string
+  aggregate: boolean
+  folder: string
+  query: string | undefined
+  filter: MailFilter
+  externalAccountId?: string
+  rows: readonly Pick<MailMessage, "id" | "isRead">[]
+}): MailReadAction | undefined {
+  if (query === undefined) return
+  if (view === "external") {
+    if (!externalAccountId) return
+  } else {
+    if (!aggregate && !mailboxId) return
+    if (view === "folder") {
+      if (!folder) return
+      if (!aggregate && query === "" && (filter === "all" || filter === "unread")) {
+        return { mailboxId, folder }
+      }
+    } else if (view !== "label" && view !== "starred") return
+  }
+  const ids = [
+    ...new Set(rows.filter((row) => row.isRead === false && row.id).map((row) => row.id)),
+  ]
+  if (!ids.length) return
+  return view === "external" ? { ids, externalAccountId } : { ids }
 }
 
 // 当前页至多 50 封，低于批量接口的 200 封上限。missing 未实际写入，不能计入成功。

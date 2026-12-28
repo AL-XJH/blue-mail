@@ -39,7 +39,7 @@ func TestAttachUsersAuthorizationBatchMatchesPerUser(t *testing.T) {
 	for i, r := range all {
 		batchItems[i] = AdminUser{User: User{ID: r.id, Email: r.email, Role: r.role}}
 	}
-	if err := a.attachUsersAuthorizationBatch(ctx, batchItems); err != nil {
+	if err := a.attachUsersAuthorizationBatch(ctx, a.db, batchItems); err != nil {
 		t.Fatal(err)
 	}
 	for i, r := range all {
@@ -235,12 +235,12 @@ func TestAdminListUsersFilteredSummary(t *testing.T) {
 		n, reads int
 		more     bool
 	}{
-		{"limit=1", all, 1, 3, true},
+		{"limit=1", all, 1, 2, true},
 		{"limit=1&offset=4", all, 0, 2, false},
 		{"groupId=" + groups[1], adminUserSummary{Total: 1, Active: 1, ActiveWithoutTwoFactor: 1, WithoutMailbox: 1}, 1, 3, false},
-		{"status=disabled&role=admin", adminUserSummary{Total: 1, Disabled: 1, WithoutMailbox: 1}, 1, 3, false},
+		{"status=disabled&role=admin", adminUserSummary{Total: 1, Disabled: 1, WithoutMailbox: 1}, 1, 2, false},
 		{"hasMailbox=false&twoFactor=true", adminUserSummary{Total: 1, Active: 1, WithoutMailbox: 1}, 1, 3, false},
-		{"q=admin%40blue-mail.local", adminUserSummary{Total: 1, Active: 1, ActiveWithoutTwoFactor: 1, ActiveAdminsWithoutTwoFactor: 1}, 1, 3, false},
+		{"q=admin%40blue-mail.local", adminUserSummary{Total: 1, Active: 1, ActiveWithoutTwoFactor: 1, ActiveAdminsWithoutTwoFactor: 1}, 1, 2, false},
 		{"q=no-match", adminUserSummary{}, 0, 2, false},
 	} {
 		w := httptest.NewRecorder()

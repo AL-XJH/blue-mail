@@ -96,28 +96,19 @@ func (a *App) handleSaveBackupRetention(w http.ResponseWriter, r *http.Request) 
 
 // Both the active lease and changed job are CAS-guarded in one short transaction.
 // Filesystem/network work is deliberately outside this transaction.
-func (a *App) mutateBackupRetention(ctx context.Context, lease backupLease, id string, change func(*backupJob) error) error {
+func (a *App) mutateBackupRetention(ctx context.Context, lease backupLease, id string, change func(*backupJob) error, protected ...backupRetentionCandidate) error {
+	return a.writeBackupRetention(ctx, lease, id, protected, false, change)
+}
+
+func (a *App) writeBackupRetention(ctx context.Context, lease backupLease, id string, protected []backupRetentionCandidate, allowCancellation bool, change func(*backupJob) error) error {
 	for range 5 {
-		registry, registryRaw, err := a.backupRegistry(ctx)
+		state, job, err := a.readRetentionSnapshot(ctx, lease, id, protected, allowCancellation)
 		if err != nil {
 			return err
 		}
-		if registry.Active == nil || registry.Active.ID != lease.ID || registry.Active.Token != lease.Token || !registry.Active.Until.After(a.now()) {
-			return errBackupConflict
-		}
-		active, activeRaw, err := a.backupReadJob(ctx, lease.ID)
-		if err != nil || active.Status != "running" || active.WorkerToken != lease.Token || active.CancelRequested {
-			return errBackupConflict
-		}
-		// Bind the write to the exact active row checked above. Cancellation
-		// changes that row without rotating the registry ciphertext.
-		job, raw := active, activeRaw
-		if id != lease.ID {
-			job, raw, err = a.backupReadJob(ctx, id)
-			if err != nil {
-				return err
-			}
-		}
+		registry, registryRaw := state.registry, state.rows[backupRegistryKey]
+		// Cancellation changes the active row without rotating the registry.
+		raw := state.rows[backupJobPrefix+id]
 		if err := change(&job); err != nil {
 			return err
 		}
@@ -127,7 +118,22 @@ func (a *App) mutateBackupRetention(ctx context.Context, lease backupLease, id s
 		}
 		err = a.backupCAS(ctx, tx, backupRegistryKey, registryRaw, registry)
 		if err == nil && id != lease.ID {
-			err = a.backupCASCompare(ctx, tx, backupJobPrefix+lease.ID, activeRaw)
+			// Manual deletion only locks the registry, so its ciphertext can
+			// remain unchanged while a protected copy becomes unavailable.
+			keys := []string{backupJobPrefix + lease.ID}
+			for _, item := range protected {
+				keys = append(keys, backupJobPrefix+item.JobID)
+			}
+			var locked map[string]string
+			locked, err = a.lockedSettingValues(ctx, tx, keys)
+			if err == nil {
+				for _, key := range keys {
+					if locked[key] != state.rows[key] {
+						err = errBackupConflict
+						break
+					}
+				}
+			}
 		}
 		if err == nil && !registry.Active.Until.After(a.now()) {
 			err = errBackupConflict
@@ -144,6 +150,7 @@ func (a *App) mutateBackupRetention(ctx context.Context, lease backupLease, id s
 }
 
 type backupRetentionCandidate struct {
+	RowDigest [sha256.Size]byte
 	backupAttempt
 	Object, SHA256 string
 	Bytes          int64
@@ -213,7 +220,7 @@ func (a *App) backupRetentionCandidates(ctx context.Context, current backupJob, 
 				}
 				seen[r.ObjectKey] = true
 				items = append(items, backupRetentionCandidate{
-					backupAttempt: job.attempt(), Object: r.ObjectKey, SHA256: job.Artifact.SHA256,
+					RowDigest: sha256.Sum256([]byte(raw)), backupAttempt: job.attempt(), Object: r.ObjectKey, SHA256: job.Artifact.SHA256,
 					Bytes: job.Artifact.Bytes, At: *r.CompletedAt, Pending: pruned.State != "",
 				})
 			}
@@ -470,19 +477,18 @@ func backupRetentionErrorCode(ctx context.Context, err error) string {
 	return ""
 }
 
-func planBackupRetention(items []backupRetentionCandidate, keep int, result storage.Result) []backupRetentionCandidate {
+func planBackupRetention(items []backupRetentionCandidate, keep int, result storage.Result) (candidates, protected []backupRetentionCandidate) {
 	if keep <= 0 {
-		return nil
+		return nil, nil
 	}
 	// New object is always protected, irrespective of provider clock or ordering.
-	protected := 1
-	candidates := []backupRetentionCandidate{}
+
 	for _, item := range items {
 		if item.Object == result.ObjectKey || result.CompletedAt == nil || !item.At.Before(*result.CompletedAt) {
 			continue
 		}
-		if !item.Pending && protected < keep {
-			protected++
+		if !item.Pending && len(protected) < keep-1 {
+			protected = append(protected, item)
 			continue
 		}
 		candidates = append(candidates, item)
@@ -491,7 +497,73 @@ func planBackupRetention(items []backupRetentionCandidate, keep int, result stor
 	// 先处理没有历史删除意图的候选，pending 复核排在最后：否则一个永久失败的
 	// 候选每轮都排在最前，更旧的副本永远轮不到，保留策略不收敛。
 	sort.SliceStable(candidates, func(i, j int) bool { return !candidates[i].Pending && candidates[j].Pending })
-	return candidates
+	return candidates, protected
+}
+
+var errRetentionIntentChanged = errors.New("backup retention intent changed during readback")
+
+// Pin the lease, candidate and all keepLast receipts to the same SQL snapshot.
+// At most maxBackupKeepLast-1 protected jobs plus the candidate and worker rows.
+func (a *App) readRetentionSnapshot(ctx context.Context, lease backupLease, id string, protected []backupRetentionCandidate, allowCancellation bool) (backupWorkerState, backupJob, error) {
+	keys := make([]string, 0, len(protected)+1)
+	if id != lease.ID {
+		keys = append(keys, backupJobPrefix+id)
+	}
+	for _, item := range protected {
+		keys = append(keys, backupJobPrefix+item.JobID)
+	}
+	state, err := a.activeBackupJob(ctx, lease, allowCancellation, keys...)
+	if err != nil {
+		return state, backupJob{}, err
+	}
+	job := state.job
+	if id != lease.ID {
+		raw, ok := state.rows[backupJobPrefix+id]
+		if !ok {
+			return state, backupJob{}, errRetentionIntentChanged
+		}
+		job, _, err = a.openBackupJob(id, raw)
+		if err != nil {
+			return state, backupJob{}, errRetentionIntentChanged
+		}
+	}
+	for _, item := range protected {
+		raw, ok := state.rows[backupJobPrefix+item.JobID]
+		if !ok || sha256.Sum256([]byte(raw)) != item.RowDigest {
+			return state, backupJob{}, errRetentionIntentChanged
+		}
+	}
+	if !state.registry.Active.Until.After(a.now()) {
+		return state, backupJob{}, errBackupConflict
+	}
+	return state, job, nil
+}
+
+// A confirmed provider outcome still needs a receipt if the current worker
+// was cancelled or the historical job was requeued after the last guard.
+// A resume carries successful objects forward unchanged. Check the actual
+// receipt and its pending intent before updating that newer attempt.
+func (a *App) finishBackupPrune(ctx context.Context, lease backupLease, item backupRetentionCandidate, target string, state string) error {
+	finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	return a.writeBackupRetention(finish, lease, item.JobID, nil, true, func(old *backupJob) error {
+		if !old.CreatedAt.Equal(item.CreatedAt) || old.Kind != item.Kind || old.RequestFingerprint != item.RequestFingerprint || old.ResumeCount < item.ResumeCount || old.Artifact.SHA256 != item.SHA256 || old.Artifact.Bytes != item.Bytes {
+			return errRetentionIntentChanged
+		}
+		previous := old.Pruned[target]
+		if backupPrunedTerminal(previous.State) {
+			return nil
+		}
+		if previous.State != "pending" || previous.JobID != lease.ID && previous.JobID != old.ID {
+			return errRetentionIntentChanged
+		}
+		for _, receipt := range old.Results {
+			if receipt.DestinationID == target && receipt.State == "succeeded" && receipt.ObjectKey == item.Object && receipt.CompletedAt != nil && receipt.CompletedAt.Equal(item.At) {
+				return old.recordPrune(target, backupPruned{State: state, At: a.now().UTC(), JobID: lease.ID})
+			}
+		}
+		return errRetentionIntentChanged
+	})
 }
 
 func (a *App) pruneBackupDestination(ctx context.Context, lease backupLease, job backupJob, target backupTarget, result storage.Result) (int, string) {
@@ -510,7 +582,7 @@ func (a *App) pruneBackupDestination(ctx context.Context, lease backupLease, job
 		}
 		return 0, "retention_history_unavailable"
 	}
-	candidates := planBackupRetention(items, keep, result)
+	candidates, protected := planBackupRetention(items, keep, result)
 	if len(candidates) == 0 {
 		return 0, ""
 	}
@@ -538,7 +610,6 @@ func (a *App) pruneBackupDestination(ctx context.Context, lease backupLease, job
 	deleted := 0
 	attempts := 0
 	failed := false
-	errIntentChanged := errors.New("backup retention intent changed during readback")
 	for _, item := range candidates {
 		if attempts >= backupRetentionBatchSize { // Bounded work; the next successful backup continues.
 			if failed {
@@ -553,25 +624,19 @@ func (a *App) pruneBackupDestination(ctx context.Context, lease backupLease, job
 			return deleted, backupRetentionFailureCode(ctx, "retention_configuration_changed")
 		}
 		var intent backupPruned
-		mark := func(state string) error {
-			return a.mutateBackupRetention(ctx, lease, item.JobID, func(old *backupJob) error {
-				if !old.CreatedAt.Equal(item.CreatedAt) || !backupJobTerminal(old.Status) {
-					return errBackupConflict
-				}
-				// A resume followed by queued cancellation is terminal again.
-				// Fence new intents, but retain outcomes of completed deletes.
-				if state == "pending" && (!item.matches(*old) || !backupRetentionEligible(*old)) {
-					return errBackupConflict
-				}
-				if err := old.recordPrune(target.ID, backupPruned{State: state, At: a.now().UTC(), JobID: job.ID}); err != nil {
-					return err
-				}
-				// A retry can inherit a manual delete. Pin the intent actually stored.
-				intent = old.Pruned[target.ID]
-				return nil
-			})
-		}
-		if err := mark("pending"); err != nil {
+		err := a.mutateBackupRetention(ctx, lease, item.JobID, func(old *backupJob) error {
+			// A resume followed by queued cancellation is terminal again.
+			if !item.matches(*old) || !backupRetentionEligible(*old) {
+				return errBackupConflict
+			}
+			if err := old.recordPrune(target.ID, backupPruned{State: "pending", At: a.now().UTC(), JobID: job.ID}); err != nil {
+				return err
+			}
+			// A retry can inherit a manual delete. Pin the intent actually stored.
+			intent = old.Pruned[target.ID]
+			return nil
+		}, protected...)
+		if err != nil {
 			return deleted, backupRetentionFailureCode(ctx, "retention_history_unavailable")
 		}
 		guard := func(ctx context.Context) error {
@@ -580,13 +645,15 @@ func (a *App) pruneBackupDestination(ctx context.Context, lease backupLease, job
 			}
 			// A manual deletion or resume can supersede the historical row during
 			// remote verification without invalidating the active worker's lease.
-			old, _, err := a.backupReadJob(ctx, item.JobID)
-			if err != nil || !item.matches(old) || !backupRetentionEligible(old) || old.Pruned[target.ID] != intent {
-				return errIntentChanged
-			}
-			store := backupTransferStore{app: a, lease: lease}
-			if _, _, _, _, err := store.active(ctx); err != nil {
+			state, old, err := a.readRetentionSnapshot(ctx, lease, item.JobID, protected, false)
+			if err != nil {
 				return err
+			}
+			if state.job.Kind == "restore" {
+				return errBackupConflict
+			}
+			if !item.matches(old) || !backupRetentionEligible(old) || old.Pruned[target.ID] != intent {
+				return errRetentionIntentChanged
 			}
 			return ctx.Err()
 		}
@@ -595,7 +662,7 @@ func (a *App) pruneBackupDestination(ctx context.Context, lease backupLease, job
 			// A prior delete may have succeeded before its response/DB update was
 			// lost. A missing object is unavailable, not a confirmed new deletion.
 			if errors.Is(err, storage.ErrRemoteObjectMissing) {
-				if err := mark("missing"); err != nil {
+				if err := a.finishBackupPrune(ctx, lease, item, target.ID, "missing"); err != nil {
 					return deleted, backupRetentionFailureCode(ctx, "retention_history_unavailable")
 				}
 				continue
@@ -606,7 +673,7 @@ func (a *App) pruneBackupDestination(ctx context.Context, lease backupLease, job
 			if code := backupRetentionErrorCode(ctx, err); code != "" {
 				return deleted, code
 			}
-			if errors.Is(err, errIntentChanged) {
+			if errors.Is(err, errRetentionIntentChanged) {
 				return deleted, "retention_history_unavailable"
 			}
 			if errors.Is(err, errBackupConflict) {
@@ -618,7 +685,7 @@ func (a *App) pruneBackupDestination(ctx context.Context, lease backupLease, job
 			failed = true
 			continue
 		}
-		if err := mark("deleted"); err != nil {
+		if err := a.finishBackupPrune(ctx, lease, item, target.ID, "deleted"); err != nil {
 			return deleted, backupRetentionFailureCode(ctx, "retention_history_unavailable")
 		}
 		deleted++
@@ -681,7 +748,7 @@ func (a *App) handlePreviewBackupRetention(w http.ResponseWriter, r *http.Reques
 			a.backupError(w, err)
 			return
 		}
-		candidates = planBackupRetention(history, req.KeepLast, storage.Result{CompletedAt: &asOf})
+		candidates, _ = planBackupRetention(history, req.KeepLast, storage.Result{CompletedAt: &asOf})
 	}
 	type previewItem struct {
 		JobID       string    `json:"jobId"`

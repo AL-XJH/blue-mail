@@ -58,7 +58,6 @@ type NativeInstallationPlan struct {
 }
 
 func readNativeRestoreMarker(ctx context.Context, query backupSnapshotQuery, driver, keyName string, forUpdate bool) (nativeRestoreMarker, string, error) {
-	var marker nativeRestoreMarker
 	var raw string
 	column, _ := nativeIdentifier(driver, "key")
 	sql := "SELECT value FROM system_settings WHERE " + column + "=?"
@@ -66,28 +65,37 @@ func readNativeRestoreMarker(ctx context.Context, query backupSnapshotQuery, dri
 		sql += " FOR UPDATE"
 	}
 	if err := query.QueryRowContext(ctx, sql, keyName).Scan(&raw); err != nil {
+		return nativeRestoreMarker{}, "", err
+	}
+	marker, err := decodeNativeRestoreMarker(raw, driver)
+	if err != nil {
 		return marker, "", err
 	}
+	return marker, raw, nil
+}
+
+func decodeNativeRestoreMarker(raw, driver string) (nativeRestoreMarker, error) {
+	var marker nativeRestoreMarker
 	if len(raw) > 60<<10 {
-		return marker, "", errNativeDatabaseBackup
+		return marker, errNativeDatabaseBackup
 	}
 	decoder := json.NewDecoder(strings.NewReader(raw))
 	decoder.DisallowUnknownFields()
 	if decoder.Decode(&marker) != nil || decoder.Decode(new(any)) != io.EOF || marker.Version != 1 || marker.Driver != driver || len(marker.Operation) != 32 || marker.CreatedAt.IsZero() {
-		return marker, "", errNativeDatabaseBackup
+		return marker, errNativeDatabaseBackup
 	}
 	operation, err := hex.DecodeString(marker.Operation)
 	if err != nil || len(operation) != 16 {
-		return marker, "", errNativeDatabaseBackup
+		return marker, errNativeDatabaseBackup
 	}
 	digest, err := hex.DecodeString(marker.DatabaseSHA256)
 	if err != nil || len(digest) != sha256.Size {
-		return marker, "", errNativeDatabaseBackup
+		return marker, errNativeDatabaseBackup
 	}
 	if marker.Phase == "" {
 		marker.Phase = "imported"
 	}
-	return marker, raw, nil
+	return marker, nil
 }
 
 func nativeRuntimeRoot(value string) bool {

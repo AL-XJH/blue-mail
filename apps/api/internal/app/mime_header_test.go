@@ -2,6 +2,7 @@ package app
 
 import (
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"mime"
 	"net/http"
@@ -10,6 +11,7 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 
 	"golang.org/x/text/encoding"
 	"golang.org/x/text/encoding/japanese"
@@ -324,5 +326,51 @@ func TestMailParseDecodesHeaderWordsExactlyOnce(t *testing.T) {
 		if err != nil || msg.FromName != literal || msg.From != "sender@example.test" || msg.Subject != "why?=  one two" {
 			t.Errorf("header=%q From=%q name=%q subject=%q err=%v", name, msg.From, msg.FromName, msg.Subject, err)
 		}
+	}
+}
+
+func TestMailBodyCharsetFallback(t *testing.T) {
+	const want = "中文邮件正文"
+	gbk, err := simplifiedchinese.GBK.NewEncoder().String(want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ name, media, payload, text string }{
+		{"legacy meta", "text/html", `<meta charset=gb2312><p>` + gbk + `</p><script>alert(1)</script>`, want},
+		{"http equiv", "text/html", `<meta http-equiv="Content-Type" content="text/html; charset=gbk"><p>` + gbk + `</p>`, want},
+		{"no declaration", "text/html", "<p>Caf\xe9</p>", "Café"},
+		{"UTF-8 beats stale meta", "text/html", "<meta charset=gbk><p>" + want + "</p>", want},
+		{"explicit MIME beats meta", "text/html; charset=gb2312", "<meta charset=windows-1252><p>" + gbk + "</p>", want},
+		{"little endian BOM", "text/plain", "\xff\xfe\x2d\x4e\x87\x65", "中文"},
+		{"big endian BOM", "text/html", "\xfe\xff\x4e\x2d\x65\x87", "中文"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := "Content-Type: " + tc.media + "\r\nContent-Transfer-Encoding: base64\r\n\r\n" + base64.StdEncoding.EncodeToString([]byte(tc.payload))
+			msg, files, err := parseExternalIMAPRawForSnippet([]byte(raw))
+			if err != nil || len(files) != 0 || msg.BodyText != tc.text || msg.Snippet != tc.text || !strings.Contains(msg.BodyHTML, tc.text) || strings.Contains(msg.BodyHTML, "alert") {
+				t.Fatalf("text=%q html=%q snippet=%q files=%d err=%v", msg.BodyText, msg.BodyHTML, msg.Snippet, len(files), err)
+			}
+		})
+	}
+}
+
+func TestMailDateMustRemainRepresentableInUTC(t *testing.T) {
+	for _, date := range []string{"31 Dec 9999 23:59:59 -0100", "01 Jan 0000 00:00:00 +0100"} {
+		t.Run(date, func(t *testing.T) {
+			raw := []byte("From: sender@example.test\r\nDate: " + date + "\r\n\r\nBody")
+			msg, _, err := parseExternalIMAPRawForSnippet(raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !msg.SentAt.IsZero() || msg.ReceivedAt.IsZero() || !parseTime(messageTimestamp(msg.ReceivedAt)).Equal(msg.ReceivedAt) {
+				t.Errorf("sent=%v received=%v", msg.SentAt, msg.ReceivedAt)
+			}
+			if _, err := json.Marshal([]time.Time{msg.SentAt, msg.ReceivedAt}); err != nil {
+				t.Errorf("mail dates cannot be serialized: %v", err)
+			}
+		})
+	}
+	if got := parseMailDate("31 Dec 9999 23:59:59 +0100"); got.Year() != 9999 || got.Hour() != 22 {
+		t.Errorf("valid boundary date=%v", got)
 	}
 }

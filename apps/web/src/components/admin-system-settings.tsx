@@ -1,10 +1,11 @@
 import { useCredentialMutation } from "@/hooks/use-credential-mutation"
 import { uiText, useLanguage as useUiLanguage } from "@/lib/language"
-import { errorMessage } from "@/lib/ui-errors"
+import { authSessionGeneration } from "@/lib/auth-session"
+import { ApiError, errorMessage } from "@/lib/ui-errors"
 import { refreshAfterWrite } from "@/lib/query-cache"
 import { DEFAULT_SITE_TITLE } from "@/lib/constants"
 import * as React from "react"
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
+import { useIsMutating, useQuery, useQueryClient } from "@tanstack/react-query"
 import { Download, Trash2, Upload } from "lucide-react"
 import {
   api,
@@ -51,6 +52,8 @@ const RegistrationInvitesPanel = React.lazy(() => import("@/components/admin-reg
 const AboutProjectCard = React.lazy(() => import("@/components/admin-about"))
 const MailTemplatesPanel = React.lazy(() => import("@/components/admin-mail-templates"))
 const MaildirSyncHealthCard = React.lazy(() => import("@/components/admin-maildir-health"))
+const faviconKey = ["admin", "favicon"]
+const logoPackKey = ["admin", "sender-logo-pack"]
 const EMPTY_MAIL_TEMPLATES: MailTemplate[] = []
 
 export default function SystemSettingsSection({ settings }: { settings?: SystemSettings }) {
@@ -111,7 +114,7 @@ export default function SystemSettingsSection({ settings }: { settings?: SystemS
   // 一进设置页就会打出一条必然 403 的请求。
   const settingsPermissionGroups = useQuery({
     queryKey: ["admin", "permission-groups"],
-    queryFn: api.permissionGroups,
+    queryFn: ({ signal }) => api.permissionGroups(signal),
     enabled:
       settingsTab === "security" &&
       isSuperAdmin &&
@@ -141,33 +144,50 @@ export default function SystemSettingsSection({ settings }: { settings?: SystemS
     const icon = document.querySelector<HTMLLinkElement>('link[rel="icon"]')
     if (icon) icon.href = `/api/favicon.ico?v=${Date.now()}`
   }, [])
-  const faviconUpload = useMutation({
-    mutationFn: api.uploadFavicon,
-    onSuccess: () => {
-      refreshFavicon()
-      toast({ title: uiText("网站图标已更新") })
+  // 上传和删除在页面重新挂载后仍互斥，离线操作不排队重放。
+  const faviconBusy = useIsMutating({ mutationKey: faviconKey }) > 0
+  const logoPackBusy = useIsMutating({ mutationKey: logoPackKey }) > 0
+  const favicon = useCredentialMutation({
+    mutationKey: faviconKey,
+    mutationFn: ({ file, generation }: { file?: File; generation: number }) => {
+      if (generation !== authSessionGeneration()) throw new ApiError(401, "unauthorized")
+      return file ? api.uploadFavicon(file) : api.deleteFavicon()
     },
-    onError: (error) => toast({ title: uiText("图标上传失败"), description: errorMessage(error) }),
-  })
-  const faviconDelete = useMutation({
-    mutationFn: api.deleteFavicon,
-    onSuccess: () => {
+    onSuccess: (_, { file, generation }) => {
+      if (generation !== authSessionGeneration()) return
       refreshFavicon()
-      toast({ title: uiText("网站图标已移除") })
+      toast({ title: uiText(file ? "网站图标已更新" : "网站图标已移除") })
     },
-    onError: (error) => toast({ title: uiText("移除图标失败"), description: errorMessage(error) }),
+    onError: (error, { file, generation }) => {
+      if (generation !== authSessionGeneration()) return
+      toast({
+        title: uiText(file ? "图标上传失败" : "移除图标失败"),
+        description: errorMessage(error),
+      })
+    },
   })
+  function changeFavicon(file?: File) {
+    if (canUpdateSettings && !qc.isMutating({ mutationKey: faviconKey }))
+      favicon.mutate({ file, generation: me.generation })
+  }
   const logoPack = useQuery({
-    queryKey: ["admin", "sender-logo-pack"],
+    queryKey: logoPackKey,
     queryFn: api.senderLogoPack,
     enabled: canSettingsView && settingsTab === "base",
   })
   const [logoPackConfirmOpen, setLogoPackConfirmOpen] = React.useState(false)
   const [faviconDeleteConfirmOpen, setFaviconDeleteConfirmOpen] = React.useState(false)
-  const logoPackUpdate = useMutation({
-    mutationFn: api.updateSenderLogoPack,
-    onSuccess: (result) => {
-      qc.invalidateQueries({ queryKey: ["admin", "sender-logo-pack"] })
+  const logoPackUpdate = useCredentialMutation({
+    mutationKey: logoPackKey,
+    mutationFn: (generation: number) => {
+      if (generation !== authSessionGeneration()) throw new ApiError(401, "unauthorized")
+      return api.updateSenderLogoPack()
+    },
+    onSettled: (_, __, generation) => {
+      if (generation === authSessionGeneration()) void refreshAfterWrite(qc, logoPackKey)
+    },
+    onSuccess: (result, generation) => {
+      if (generation !== authSessionGeneration()) return
       toast({
         title: uiText("品牌图标库已更新"),
         description: uiText("{0} · {1} 个文件 · {2} · {3}s", [
@@ -178,8 +198,10 @@ export default function SystemSettingsSection({ settings }: { settings?: SystemS
         ]),
       })
     },
-    onError: (error) =>
-      toast({ title: uiText("图标库更新失败"), description: errorMessage(error) }),
+    onError: (error, generation) => {
+      if (generation !== authSessionGeneration()) return
+      toast({ title: uiText("图标库更新失败"), description: errorMessage(error) })
+    },
   })
   const applySettingsState = React.useCallback((value?: SystemSettings) => {
     if (!value) return
@@ -523,15 +545,11 @@ export default function SystemSettingsSection({ settings }: { settings?: SystemS
                     <Button
                       type="button"
                       variant="outline"
-                      disabled={logoPackUpdate.isPending}
+                      disabled={logoPackBusy}
                       onClick={() => setLogoPackConfirmOpen(true)}
                     >
-                      <Download
-                        className={cn("h-4 w-4", logoPackUpdate.isPending && "animate-pulse")}
-                      />
-                      {logoPackUpdate.isPending
-                        ? uiText("正在下载并解压...")
-                        : uiText("从 GitHub 下载并应用")}
+                      <Download className={cn("h-4 w-4", logoPackBusy && "animate-pulse")} />
+                      {logoPackBusy ? uiText("正在下载并解压...") : uiText("从 GitHub 下载并应用")}
                     </Button>
                     <ConfirmDialog
                       open={logoPackConfirmOpen}
@@ -541,11 +559,12 @@ export default function SystemSettingsSection({ settings }: { settings?: SystemS
                       )}
                       confirmText={uiText("下载并应用")}
                       destructive
-                      pending={logoPackUpdate.isPending}
+                      pending={logoPackBusy}
                       onOpenChange={setLogoPackConfirmOpen}
                       onConfirm={() => {
                         setLogoPackConfirmOpen(false)
-                        logoPackUpdate.mutate()
+                        if (!qc.isMutating({ mutationKey: logoPackKey }))
+                          logoPackUpdate.mutate(me.generation)
                       }}
                     />
                   </div>
@@ -561,24 +580,25 @@ export default function SystemSettingsSection({ settings }: { settings?: SystemS
                   <div className="flex flex-wrap items-center gap-2">
                     <Input
                       ref={faviconInput}
+                      disabled={faviconBusy}
                       type="file"
                       accept=".ico,image/x-icon,image/vnd.microsoft.icon"
                       className="hidden"
                       aria-label={uiText("选择 ICO 文件")}
                       onChange={(event) => {
                         const file = event.currentTarget.files?.[0]
-                        if (file) faviconUpload.mutate(file)
+                        if (file) changeFavicon(file)
                         event.currentTarget.value = ""
                       }}
                     />
                     <Button
                       type="button"
                       variant="outline"
-                      disabled={faviconUpload.isPending || faviconDelete.isPending}
+                      disabled={faviconBusy}
                       onClick={() => faviconInput.current?.click()}
                     >
                       <Upload className="h-4 w-4" />
-                      {uiText(faviconUpload.isPending ? "正在上传..." : "上传 ICO")}
+                      {uiText(faviconBusy ? "处理中..." : "上传 ICO")}
                     </Button>
                     <Button
                       type="button"
@@ -587,7 +607,7 @@ export default function SystemSettingsSection({ settings }: { settings?: SystemS
                       className={cn("h-9 w-9", destructiveOutlineClass)}
                       aria-label={uiText("移除网站图标")}
                       title={uiText("移除网站图标")}
-                      disabled={faviconUpload.isPending || faviconDelete.isPending}
+                      disabled={faviconBusy}
                       onClick={() => setFaviconDeleteConfirmOpen(true)}
                     >
                       <Trash2 className="h-4 w-4" />
@@ -598,11 +618,11 @@ export default function SystemSettingsSection({ settings }: { settings?: SystemS
                       description={uiText("移除后将恢复为默认图标。")}
                       confirmText={uiText("移除")}
                       destructive
-                      pending={faviconDelete.isPending}
+                      pending={faviconBusy}
                       onOpenChange={setFaviconDeleteConfirmOpen}
                       onConfirm={() => {
                         setFaviconDeleteConfirmOpen(false)
-                        faviconDelete.mutate()
+                        changeFavicon()
                       }}
                     />
                   </div>
@@ -1126,7 +1146,9 @@ export default function SystemSettingsSection({ settings }: { settings?: SystemS
             {isSuperAdmin && (
               <Card>
                 <CardContent className="pt-6">
-                  <React.Suspense fallback={<Empty text={uiText("正在加载邀请码...")} />}>
+                  <React.Suspense
+                    fallback={<Empty state="loading" text={uiText("正在加载邀请码...")} />}
+                  >
                     <RegistrationInvitesPanel />
                   </React.Suspense>
                 </CardContent>
@@ -1259,7 +1281,7 @@ export default function SystemSettingsSection({ settings }: { settings?: SystemS
       {canViewTemplates && templatesVisited && (
         // 保持挂载：模板正文是长 HTML，切到别的标签就卸载会把未保存内容静默丢掉。
         <div className={settingsTab === "templates" ? "" : "hidden"}>
-          <React.Suspense fallback={<Empty text={uiText("加载中...")} />}>
+          <React.Suspense fallback={<Empty state="loading" text={uiText("加载中...")} />}>
             <MailTemplatesPanel
               templates={templates.data?.items || EMPTY_MAIL_TEMPLATES}
               loading={templates.isLoading}
@@ -1272,7 +1294,7 @@ export default function SystemSettingsSection({ settings }: { settings?: SystemS
       )}
 
       {settingsTab === "about" && (
-        <React.Suspense fallback={<Empty text={uiText("加载中...")} />}>
+        <React.Suspense fallback={<Empty state="loading" text={uiText("加载中...")} />}>
           <AboutProjectCard />
         </React.Suspense>
       )}
@@ -1303,7 +1325,7 @@ function MaildirHealthSection({ fallbackRoot }: { fallbackRoot: string }) {
     refetchInterval: (query) => (isPageVisible && query.state.data?.running ? 2000 : false),
   })
   return (
-    <React.Suspense fallback={<Empty text={uiText("正在读取同步状态...")} />}>
+    <React.Suspense fallback={<Empty state="loading" text={uiText("正在读取同步状态...")} />}>
       <MaildirSyncHealthCard
         health={maildirHealth.data}
         loading={maildirHealth.isLoading}
@@ -1323,7 +1345,10 @@ function ApplicationDomains({
   selected: string[]
   onChange: React.Dispatch<React.SetStateAction<string[]>>
 }) {
-  const query = useQuery({ queryKey: ["admin", "domains"], queryFn: api.domains })
+  const query = useQuery({
+    queryKey: ["admin", "domains"],
+    queryFn: ({ signal }) => api.domains(signal),
+  })
   const domains = query.data?.items || []
   const selectedIds = new Set(selected)
   return (

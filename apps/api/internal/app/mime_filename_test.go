@@ -48,6 +48,7 @@ func TestBuildMIMEFoldsLongAttachmentFilenameParameters(t *testing.T) {
 	for _, filename := range []string{
 		strings.Repeat("项目资料", 16) + ".pdf",
 		strings.Repeat("é-档案📎", 36) + ".pdf",
+		strings.Repeat("%20 a*'文📎", 24) + ".txt",
 		strings.Repeat("abcdef", 200) + ".txt",
 	} {
 		raw, err := BuildMIME(MIMEMessage{
@@ -314,5 +315,50 @@ func TestMailParseIgnoresFilenameTextInsideQuotedParameter(t *testing.T) {
 	msg, files, err := parseExternalIMAPRawForSnippet([]byte(raw))
 	if err != nil || msg.BodyText != "visible message" || len(files) != 0 {
 		t.Fatalf("body=%q files=%v err=%v", msg.BodyText, files, err)
+	}
+}
+
+func TestMailLegacyExtendedAttachmentNames(t *testing.T) {
+	for _, tc := range []struct{ name, media, disposition, want string }{
+		{"GB2312 before ASCII fallback", "text/plain; name=legacy.txt", "attachment; filename=backup.txt; filename*=GB2312'zh'%D6%D0%CE%C4+1.txt", "中文+1.txt"},
+		{"Latin-1 in type", "text/plain; NAME*=ISO-8859-1''caf%E9.txt", "inline", "café.txt"},
+		{"folded split character", "text/plain", "attachment; filename*2=.txt;\r\n filename*0*=gbk''%D6; filename*1*=%D0%CE%C4", "中文.txt"},
+		{"quoted path", "text/plain", `attachment; filename*="gbk''..%5C%D6%D0%CE%C4%0A.txt"`, "中文.txt"},
+		{"quoted decoy", "text/plain", `attachment; title="x; filename*=gbk''%D6%D0"; filename=actual.txt`, "actual.txt"},
+		{"invalid escape", "text/plain", "attachment; filename*=gbk''%ZZ.txt; filename=backup.txt", "backup.txt"},
+		{"split unknown", "text/plain", "attachment; filename*0*=unknown''%D6; filename*1=.txt", "attachment.bin"},
+		{"missing segment", "text/plain", "attachment; filename=backup.txt; filename*0*=gbk''%D6%D0; filename*2=.txt", "backup.txt"},
+		{"collision", "text/plain", "attachment; filename*=gbk''%D6%D0; filename*=gbk''%CE%C4", "attachment.bin"},
+		{"literal encoded word", "text/plain", "attachment; filename*=UTF-8''%3D%3Futf-8%3FQ%3Fnotes%3F%3D.txt", "=?utf-8?Q?notes?=.txt"},
+		{"plain continuations", "text/plain", `attachment; filename*0="=?utf-8?Q?notes?="; filename*1=.txt`, "notes.txt"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := strings.Join([]string{"Content-Type: multipart/mixed; boundary=parts", "", "--parts", "Content-Type: " + tc.media, "Content-Disposition: " + tc.disposition, "", "file bytes", "--parts", "Content-Type: text/plain", "", "body", "--parts--", ""}, "\r\n")
+			msg, files, err := parseExternalIMAPRawForSnippet([]byte(raw))
+			if err != nil || msg.BodyText != "body" || len(files) != 1 {
+				t.Fatalf("text=%q files=%d err=%v", msg.BodyText, len(files), err)
+			}
+			data, err := files[0].contentBytes()
+			if err != nil || string(data) != "file bytes" || files[0].Filename != tc.want {
+				t.Errorf("filename=%q want %q data=%q err=%v", files[0].Filename, tc.want, data, err)
+			}
+		})
+	}
+}
+
+func BenchmarkMIMEFilenameHeaders(b *testing.B) {
+	for _, tc := range []struct{ name, filename string }{
+		{"simple", "invoice.pdf"},
+		{"unicode", strings.Repeat("合同 50%📎", 12) + ".pdf"},
+		{"legacy", strings.Repeat("abcdef", 200) + ".txt"},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			m := MIMEMessage{Text: "hello", Attachments: []AttachmentInput{{Filename: tc.filename, ContentType: "application/octet-stream", contentDecoded: true}}}
+			for b.Loop() {
+				if _, err := BuildMIME(m); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }

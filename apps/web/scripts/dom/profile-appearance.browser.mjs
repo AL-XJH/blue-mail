@@ -6,7 +6,7 @@ import { createServer, preview } from "vite"
 
 const { chromium } = createRequire(import.meta.url)("playwright-core")
 
-async function adminContext(t, users = []) {
+async function appContext(t, users = [], identity = {}) {
   const options = { host: "127.0.0.1", port: 0 }
   const server = process.env.APPEARANCE_TEST_DEV
     ? await createServer({ server: options })
@@ -19,9 +19,16 @@ async function adminContext(t, users = []) {
   context.setDefaultTimeout(8000)
   await context.route("**/api/**", (route) => {
     const path = new URL(route.request().url()).pathname
-    const user = { id: "demo", role: "admin", displayName: "Demo", permissions: [] }
+    const user = {
+      id: "demo",
+      role: "admin",
+      displayName: "Demo",
+      email: "demo@example.test",
+      permissions: [],
+      ...identity,
+    }
     if (path === "/api/admin/permission-groups") {
-      const catalog = ["mail.access", "mail.messages.read"].map((key) => ({ key }))
+      const catalog = ["mail.access", "mail.messages.read"].map((key) => ({ key, category: "邮箱前台", label: key, description: "" }))
       return route.fulfill({ json: { items: [], catalog } })
     }
     const json = path === "/api/me" ? { user } : { items: path === "/api/admin/users" ? users : [] }
@@ -43,9 +50,9 @@ const style = (locator) =>
     return { borderRadius, boxShadow, backgroundColor, color }
   })
 
-test("admin presets keep keyboard focus visible and apply consistent shapes", async (t) => {
-  const open = await adminContext(t)
-  const page = await open()
+test("profile presets keep keyboard focus visible and apply consistent shapes", async (t) => {
+  const open = await appContext(t)
+  const page = await open(undefined, "/profile")
   const button = (name) => page.getByRole("button", { name, exact: true })
   await button("主题外观").click()
   const dialog = page.getByRole("dialog")
@@ -124,16 +131,16 @@ test("admin presets keep keyboard focus visible and apply consistent shapes", as
 })
 
 test("mobile and desktop tabs share appearance even while the mobile drawer is closed", async (t) => {
-  const open = await adminContext(t)
-  const desktop = await open()
-  const mobile = await open({ width: 320, height: 568 })
+  const open = await appContext(t)
+  const desktop = await open(undefined, "/profile")
+  const mobile = await open({ width: 320, height: 568 }, "/profile")
   const nav = mobile.getByRole("button", { name: "打开导航" })
   await nav.waitFor()
   await desktop.getByRole("button", { name: "主题外观" }).click()
   await desktop.getByRole("button", { name: "紫藤" }).click()
   await desktop.getByRole("switch", { name: "深色模式" }).click()
   await mobile.locator('html.dark[data-palette="violet"]').waitFor({ state: "attached" })
-  await nav.click()
+  assert.equal(await nav.getAttribute("aria-expanded"), "false")
   await mobile.getByRole("button", { name: "主题外观" }).click()
   const picker = mobile.getByRole("dialog", { name: "主题外观" })
   const dark = picker.getByRole("switch", { name: "深色模式" })
@@ -185,9 +192,8 @@ function luminance(rgb) {
 }
 
 test("switches and checkbox states stay visible with system forced colors", async (t) => {
-  const open = await adminContext(t)
-  const page = await open(undefined, "/admin?section=permissionGroups")
-  await page.emulateMedia({ forcedColors: "active" })
+  const open = await appContext(t)
+  const page = await open(undefined, "/profile", (page) => page.emulateMedia({ forcedColors: "active" }))
   const read = (locator) => locator.evaluate((el) => {
     const { backgroundColor, borderTopColor, outlineColor, outlineStyle, outlineWidth } =
       getComputedStyle(el)
@@ -230,8 +236,11 @@ test("switches and checkbox states stay visible with system forced colors", asyn
   await page.keyboard.press("Escape")
   await appearance.waitFor({ state: "hidden" })
 
-  await page.getByRole("button", { name: "权限组", exact: true }).click()
-  const editor = page.getByRole("dialog", { name: "创建权限组" })
+  const admin = await open(undefined, "/admin?section=permissionGroups", (page) =>
+    page.emulateMedia({ forcedColors: "active" })
+  )
+  await admin.getByRole("button", { name: "权限组", exact: true }).click()
+  const editor = admin.getByRole("dialog", { name: "创建权限组" })
   const category = editor.getByRole("checkbox", { name: "邮箱前台", exact: true })
   const item = editor.getByRole("checkbox", { name: /访问邮箱前台/ })
   const empty = await read(category)
@@ -250,7 +259,7 @@ test("switches and checkbox states stay visible with system forced colors", asyn
 })
 
 test("loading skeletons retain a static outline in both system forced-color palettes", async (t) => {
-  const open = await adminContext(t)
+  const open = await appContext(t)
   let releaseIdentity
   const pendingIdentity = new Promise((resolve) => { releaseIdentity = resolve })
   try {
@@ -307,7 +316,7 @@ test("pagination keeps its controls and validation readable at narrow widths", a
     createdAt: "2026-01-01T00:00:00Z",
     role: "user",
   }))
-  const open = await adminContext(t, users)
+  const open = await appContext(t, users)
   const page = await open({ width: 1100, height: 700 })
   const status = page.getByText("共 101 条，第 1/3 页", { exact: true })
   const bar = status.locator("..")
@@ -358,7 +367,7 @@ test("pagination keeps its controls and validation readable at narrow widths", a
 })
 
 test("password reveal keeps its active style after hover in light and dark forms", async (t) => {
-  const open = await adminContext(t)
+  const open = await appContext(t)
   const page = await open({ width: 320, height: 640 }, "/profile")
   const field = page.locator('input[name="currentPassword"]').first()
   const toggle = field.locator("..").getByRole("button")
@@ -390,8 +399,8 @@ test("password reveal keeps its active style after hover in light and dark forms
 })
 
 test("high contrast strengthens muted text and control borders in both modes", async (t) => {
-  const open = await adminContext(t)
-  const page = await open()
+  const open = await appContext(t)
+  const page = await open(undefined, "/profile")
   await page.getByRole("button", { name: "主题外观" }).click()
   const dialog = page.getByRole("dialog")
   const contrast = dialog.getByRole("switch", { name: "高对比度" })
@@ -411,8 +420,9 @@ test("high contrast strengthens muted text and control borders in both modes", a
       assert.ok(ratio(luminance(background), luminance(border)) >= 3, label)
     }
   }
-  const search = page.getByPlaceholder("搜索用户或邮箱")
   await dialog.getByRole("button", { name: "完成" }).click()
+  const admin = await open()
+  const search = admin.getByPlaceholder("搜索用户或邮箱")
   await search.waitFor()
   const inputContrast = () => search.evaluate((el) => {
     const { borderTopColor, backgroundColor } = getComputedStyle(el)
@@ -420,9 +430,9 @@ test("high contrast strengthens muted text and control borders in both modes", a
   })
   const strong = await inputContrast()
   // Simulate booting a preference that contains only the high-contrast flag.
-  await page.locator("html").evaluate((el) => el.removeAttribute("data-palette"))
+  await admin.locator("html").evaluate((el) => el.removeAttribute("data-palette"))
   assert.equal((await inputContrast()).borderTopColor, strong.borderTopColor)
-  await page.locator("html").evaluate((el) => { delete el.dataset.contrast })
+  await admin.locator("html").evaluate((el) => { delete el.dataset.contrast })
   const normal = await inputContrast()
   assert.ok(luminance(strong.borderTopColor) > luminance(normal.borderTopColor))
   await page.reload()
@@ -431,8 +441,8 @@ test("high contrast strengthens muted text and control borders in both modes", a
 })
 
 test("the picker has one tab stop per grid and displays the keyboard hint on focus", async (t) => {
-  const open = await adminContext(t)
-  const page = await open()
+  const open = await appContext(t)
+  const page = await open(undefined, "/profile")
   const button = (name) => page.getByRole("button", { name, exact: true })
   await button("主题外观").click()
   await page.getByRole("switch", { name: "高对比度" }).focus()
@@ -452,8 +462,8 @@ test("the picker has one tab stop per grid and displays the keyboard hint on foc
 })
 
 test("in-app reduced motion stops CSS effects even without an OS preference", async (t) => {
-  const open = await adminContext(t)
-  const page = await open()
+  const open = await appContext(t)
+  const page = await open(undefined, "/profile")
   await page.emulateMedia({ reducedMotion: "no-preference" })
   const picker = page.getByRole("button", { name: "主题外观" })
   await picker.click()
@@ -482,7 +492,7 @@ test("table focus and pane separators provide visual feedback without changing t
     createdAt: "2026-01-01T00:00:00Z",
     role: "user",
   }))
-  const open = await adminContext(t, users)
+  const open = await appContext(t, users)
   const page = await open({ width: 1100, height: 700 })
   const table = page.getByRole("table")
   const row = table.locator("tbody tr").first()
@@ -516,4 +526,49 @@ test("table focus and pane separators provide visual feedback without changing t
   assert.equal(grip.width, "4px")
   assert.notEqual(grip.backgroundColor, "rgba(0, 0, 0, 0)")
   assert.deepEqual(await separator.boundingBox(), bounds)
+})
+
+test("profile moves the admin entry into the expanded and collapsed desktop sidebar", async (t) => {
+  const open = await appContext(t)
+  const page = await open({ width: 1100, height: 700 }, "/profile")
+  const sidebar = page.locator('[data-sidebar="menu"]')
+  const entry = sidebar.getByRole("button", { name: "后台管理", exact: true })
+  await entry.waitFor()
+  assert.equal(await entry.textContent(), "后台管理")
+  await page.locator('input[name="currentPassword"]').first().waitFor()
+  assert.equal(await page.locator("main").getByText("后台管理", { exact: true }).count(), 0)
+  assert.equal(await page.getByRole("button", { name: "进入后台", exact: true }).count(), 0)
+  await page.getByRole("button", { name: "收起侧栏", exact: true }).click()
+  await page.getByRole("button", { name: "展开侧栏", exact: true }).waitFor()
+  assert.equal(await entry.textContent(), "")
+  assert.equal(await entry.getAttribute("aria-label"), "后台管理")
+  assert.equal(await entry.getAttribute("title"), "后台管理")
+  assert.ok(await entry.locator('svg[aria-hidden="true"]').isVisible())
+  await entry.press("Enter")
+  await page.waitForURL(/\/admin(?:[?#]|$)/)
+  await page.getByRole("heading", { name: "概览", exact: true }).waitFor()
+  assert.equal(await page.getByRole("button", { name: "主题外观", exact: true }).count(), 0)
+})
+
+test("only users with admin access can open admin from the mobile profile drawer", async (t) => {
+  const viewport = { width: 320, height: 568 }
+  for (const permissions of [["mail.access"], ["admin.users.view"]]) {
+    const open = await appContext(t, [], { role: "user", permissions })
+    const page = await open(viewport, "/profile")
+    const drawer = page.getByRole("dialog", { name: "个人中心导航" })
+    await page.getByRole("button", { name: "打开导航" }).click()
+    await drawer.waitFor()
+    const entry = drawer.getByRole("button", { name: "后台管理", exact: true })
+    if (permissions.includes("admin.users.view")) {
+      await entry.click()
+      await page.waitForURL(/\/admin(?:[?#]|$)/)
+      await drawer.waitFor({ state: "hidden" })
+      await page.getByPlaceholder("搜索用户或邮箱").waitFor()
+      await page.goBack()
+      await page.waitForURL(/\/profile$/)
+      await page.getByRole("button", { name: "打开导航", expanded: false }).waitFor()
+    } else {
+      assert.equal(await entry.count(), 0)
+    }
+  }
 })

@@ -5,8 +5,9 @@ import type {
   ScheduleSendPayload,
   SendPayload,
 } from "./api-types"
-import { recipientKey } from "./compose-address"
+import { isPlausibleRecipient, recipientKey } from "./compose-address"
 import { draftAttachmentIds, matchesComposeMailbox, type SavedDraft } from "./draft-identity"
+import { decodeMimeHeader } from "./utils"
 
 export { draftAttachmentIds, matchesComposeMailbox, type SavedDraft }
 export { matchesDraft } from "./draft-identity"
@@ -19,12 +20,15 @@ function matchesRecipients(actual: string[] | null | undefined, expected: string
   return (
     actual.length === remaining.size &&
     actual.every(
-      (address) => typeof address === "string" && remaining.delete(recipientKey(address))
+      (address) =>
+        typeof address === "string" &&
+        isPlausibleRecipient(address) &&
+        remaining.delete(recipientKey(address))
     )
   )
 }
 
-export function matchesSentMessage(
+function matchesEnvelope(
   result: Pick<MailMessage, "id" | "mailboxId" | "to" | "cc" | "bcc"> | null | undefined,
   payload: Pick<SendPayload, "mailboxId" | "to" | "cc" | "bcc">
 ) {
@@ -58,9 +62,14 @@ function storedFilename(raw: string) {
 }
 
 // 回读按文件名排序，同名文件也可以有不同大小。每项只能确认一次。
-function matchesUploadedAttachments(saved: SavedDraft, uploads: SendPayload["attachments"]) {
+function matchesUploadedAttachments(
+  saved: Pick<SavedDraft, "id" | "attachments" | "hasAttachments">,
+  uploads: SendPayload["attachments"]
+) {
   const attachments = saved.attachments ?? []
   if (!Array.isArray(attachments) || attachments.length !== uploads.length) return false
+  if (saved.hasAttachments !== undefined && saved.hasAttachments !== uploads.length > 0)
+    return false
   const remaining = uploads.map(({ filename, contentBase64 }) => {
     const padding = contentBase64.endsWith("==") ? 2 : contentBase64.endsWith("=") ? 1 : 0
     return { name: storedFilename(filename), size: (contentBase64.length / 4) * 3 - padding }
@@ -85,13 +94,56 @@ function normalizedSubject(subject: string) {
   return normalized.slice(0, end).replace(/^\p{White_Space}+/u, "")
 }
 
+type MessageContent = Pick<MailMessage, "subject" | "bodyText">
+type SubmittedContent = Pick<SendPayload, "subject" | "text" | "html">
+
+// 即时发送的详情和回读失败时的兜底回执都有主题、纯文本和文件夹，
+// 但兜底回执不提供附件明细。空白正文可能由服务端从 HTML 提取。
+function matchesMessageContent(result: MessageContent, payload: SubmittedContent, draft: boolean) {
+  if (
+    typeof result.subject !== "string" ||
+    (result.bodyText !== undefined && typeof result.bodyText !== "string")
+  )
+    return false
+  const subject = normalizedSubject(payload.subject) || (draft ? "(无主题)" : "(no subject)")
+  const actual = draft ? result.subject : normalizedSubject(result.subject)
+  // 详情读取会解码 MIME 词，入队后的兜底回执保留原文。普通主题里的 =?
+  // 也可能只是标点，不能因此跳过整条主题校验。
+  if (actual !== subject) {
+    const decoded = decodeMimeHeader(subject)
+    if (actual !== (draft ? decoded : normalizedSubject(decoded))) return false
+  }
+  if (/\P{White_Space}/u.test(payload.text)) return result.bodyText === payload.text
+  return !!payload.html || !result.bodyText
+}
+
+export function matchesSentMessage(
+  result:
+    | (MessageContent &
+        Pick<MailMessage, "id" | "mailboxId" | "folder" | "to" | "cc" | "bcc" | "attachments"> &
+        Partial<Pick<MailMessage, "hasAttachments" | "imapUid" | "imapModseq">>)
+    | null
+    | undefined,
+  payload: SendPayload
+) {
+  return (
+    !!result &&
+    typeof result.folder === "string" &&
+    result.folder.toLowerCase() === "sent" &&
+    matchesEnvelope(result, payload) &&
+    matchesMessageContent(result, payload, false) &&
+    // sentMessageFallback 在投递已入队但详情回读失败时返回零值 IMAP 字段，
+    // 没有附件元数据。正常详情必须核对附件，避免错认回执后清理原草稿。
+    ((result.imapUid === 0 &&
+      result.imapModseq === 0 &&
+      result.hasAttachments === false &&
+      result.attachments === undefined) ||
+      matchesUploadedAttachments(result, payload.attachments))
+  )
+}
+
 export function matchesDraftContent(saved: SavedDraft, payload: DraftPayload) {
-  if (!matchesSentMessage(saved, payload)) return false
-  const subject = normalizedSubject(payload.subject)
-  if (!subject.includes("=?") && saved.subject !== (subject || "(无主题)")) return false
-  if (/\P{White_Space}/u.test(payload.text)) {
-    if (saved.bodyText !== payload.text) return false
-  } else if (!payload.html && saved.bodyText) return false
+  if (!matchesEnvelope(saved, payload) || !matchesMessageContent(saved, payload, true)) return false
   return !payload.attachments || matchesUploadedAttachments(saved, payload.attachments)
 }
 

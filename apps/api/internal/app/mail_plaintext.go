@@ -30,6 +30,32 @@ func mailHTMLText(source string, includeLinks bool) string {
 	return renderMailText(doc, includeLinks, true)
 }
 
+// 邮件模板常用 display:none 放预览文案。只处理节点自身的明确隐藏声明，
+// 不解析外部或嵌入样式表。相同优先级取最后一条 display 声明。
+func mailTextHidden(n *html.Node) bool {
+	var hidden, important bool
+	for _, attr := range n.Attr {
+		switch attr.Key {
+		case "hidden":
+			return true
+		case "style":
+			for declaration := range strings.SplitSeq(attr.Val, ";") {
+				key, value, ok := strings.Cut(declaration, ":")
+				if !ok || !strings.EqualFold(strings.TrimSpace(key), "display") {
+					continue
+				}
+				value, priority, marked := strings.Cut(value, "!")
+				if marked && !strings.EqualFold(strings.TrimSpace(priority), "important") || important && !marked {
+					continue
+				}
+				hidden = strings.EqualFold(strings.TrimSpace(value), "none")
+				important = marked
+			}
+		}
+	}
+	return hidden
+}
+
 func renderMailText(doc *html.Node, includeLinks, numberLists bool) string {
 	var b strings.Builder
 	lineBreak := func() {
@@ -45,6 +71,9 @@ func renderMailText(doc *html.Node, includeLinks, numberLists bool) string {
 		var childList *mailOrderedList
 		orderedItem := false
 		if n.Type == html.ElementNode {
+			if mailTextHidden(n) {
+				return
+			}
 			tag := strings.ToLower(n.Data)
 			switch tag {
 			case "script", "style", "head", "title", "noscript", "template", "svg":
@@ -132,7 +161,7 @@ func renderMailText(doc *html.Node, includeLinks, numberLists bool) string {
 				switch {
 				case linkText == "":
 					b.WriteString(anchorHref)
-				case !strings.Contains(linkText, anchorHref):
+				case !mailLinkTextShowsTarget(linkText, anchorHref):
 					// 锚点文字和地址不同（如「点击这里」）时补上目标地址，
 					// 否则纯文本正文里链接目的地会彻底丢失。
 					b.WriteString(" (")
@@ -157,6 +186,19 @@ func renderMailText(doc *html.Node, includeLinks, numberLists bool) string {
 	return normalizePlainBody(b.String())
 }
 
+// URL 可能只是另一个地址的路径前缀或参数。仅在独立显示完整地址时去重。
+func mailLinkTextShowsTarget(text, target string) bool {
+	if len(text) <= len(target) {
+		return text == target
+	}
+	for word := range strings.FieldsSeq(text) {
+		if word == target {
+			return true
+		}
+	}
+	return false
+}
+
 type mailOrderedList struct {
 	next, step int64
 }
@@ -174,7 +216,7 @@ func newMailOrderedList(n *html.Node) mailOrderedList {
 	} else if list.step < 0 {
 		list.next = 0
 		for c := n.FirstChild; c != nil; c = c.NextSibling {
-			if c.Type == html.ElementNode && c.Data == "li" {
+			if c.Type == html.ElementNode && c.Data == "li" && !mailTextHidden(c) {
 				list.next++
 			}
 		}

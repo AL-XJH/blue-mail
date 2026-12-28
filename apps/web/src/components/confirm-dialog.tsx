@@ -1,6 +1,6 @@
 import { type UiText, uiText } from "@/lib/language"
 import * as React from "react"
-import { TriangleAlert } from "lucide-react"
+import { LoaderCircle, TriangleAlert } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { PasswordInput } from "@/components/ui/password-input"
 import {
@@ -54,33 +54,36 @@ export function ConfirmDialog({
       }}
     >
       <DialogContent
+        className="w-[calc(100%-2rem)] max-w-md grid-cols-[minmax(0,1fr)] gap-4 bg-card p-5 sm:p-6"
         aria-describedby={description ? descriptionId : undefined}
         closeDisabled={pending}
         aria-busy={pending}
       >
-        <DialogHeader>
-          <div className="flex items-center justify-center gap-3 sm:justify-start">
+        <DialogHeader className="text-left">
+          <div className="flex items-center gap-3 pr-6">
             {destructive && (
               <span
                 aria-hidden="true"
-                className="flex size-8 shrink-0 items-center justify-center rounded-lg border border-destructive/20 bg-destructive/10 text-destructive dark:border-destructive/30 dark:bg-destructive/15"
+                className="grid size-9 shrink-0 place-items-center rounded-lg border border-destructive/25 bg-destructive/10 text-destructive dark:bg-destructive/15 dark:text-rose-300"
               >
-                <TriangleAlert className="h-4 w-4" />
+                <TriangleAlert className="size-5" />
               </span>
             )}
-            <DialogTitle className="min-w-0 wrap-anywhere pr-5">{uiText(title)}</DialogTitle>
+            <DialogTitle className="min-w-0 wrap-anywhere leading-snug">
+              {uiText(title)}
+            </DialogTitle>
           </div>
         </DialogHeader>
         {description && (
           <div
             id={descriptionId}
-            className="wrap-anywhere whitespace-pre-line text-sm text-muted-foreground"
+            className="wrap-anywhere whitespace-pre-line text-sm leading-6 text-foreground/80"
           >
             {uiText(description)}
           </div>
         )}
         <form
-          className="grid gap-4"
+          className="grid min-w-0 grid-cols-[minmax(0,1fr)] gap-4"
           onSubmit={(event) => {
             event.preventDefault()
             // Portal 中的提交也会沿 React 组件树冒泡，不能触发外层编辑表单。
@@ -90,6 +93,7 @@ export function ConfirmDialog({
         >
           {requirePassword && (
             <PasswordInput
+              className="h-11 sm:h-10"
               key={pending ? "submitting" : "editing"}
               disabled={pending}
               required
@@ -100,7 +104,7 @@ export function ConfirmDialog({
               onChange={(event) => setPassword(event.target.value)}
             />
           )}
-          <DialogFooter>
+          <DialogFooter className="border-t border-border/70 pt-4 sm:flex-wrap [&>button]:h-auto [&>button]:min-h-11 [&>button]:min-w-0 [&>button]:wrap-anywhere [&>button]:whitespace-normal sm:[&>button]:min-h-9">
             <Button
               type="button"
               variant="outline"
@@ -114,6 +118,7 @@ export function ConfirmDialog({
               variant={destructive ? "destructive" : "default"}
               disabled={disabled}
             >
+              {pending && <LoaderCircle aria-hidden="true" className="motion-safe:animate-spin" />}
               {pending ? uiText("处理中...") : uiText(confirmText)}
             </Button>
           </DialogFooter>

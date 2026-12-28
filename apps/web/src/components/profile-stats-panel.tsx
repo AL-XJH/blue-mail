@@ -1,5 +1,5 @@
 import * as React from "react"
-import { MailCheck, MailX, RefreshCcw, Trash2 } from "lucide-react"
+import { CircleAlert, MailCheck, MailX, RefreshCcw, Trash2 } from "lucide-react"
 import { ConfirmDialog } from "@/components/confirm-dialog"
 import { MailStatistics } from "@/components/mail-statistics"
 import { EmptyState } from "@/components/profile-fields"
@@ -7,6 +7,7 @@ import { StatsSummary } from "@/components/profile-stats-summary"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { DirectorySelect } from "@/components/ui/directory-select"
+import { Skeleton } from "@/components/ui/skeleton"
 import type { api, Mailbox, MailStats } from "@/lib/api"
 import { uiText, useLanguage as useUiLanguage } from "@/lib/language"
 import { folderLabel } from "@/lib/profile-helpers"
@@ -56,7 +57,7 @@ export default function StatsSection({
     }
   }
   return (
-    <div className="space-y-6" data-blue-mail-i18n-ignore>
+    <div className="@container space-y-4" data-blue-mail-i18n-ignore>
       <div className="flex items-center gap-2">
         <DirectorySelect
           value={mailbox?.id || ""}
@@ -65,7 +66,7 @@ export default function StatsSection({
           itemLabel={(item) => item.address}
           placeholder={uiText("未选择邮箱")}
           disabled={mailboxes.length === 0}
-          triggerClassName="min-w-0 flex-1 sm:w-72 sm:flex-none"
+          triggerClassName="min-w-0 flex-1 gap-2 @lg:max-w-md [&>span]:truncate [&>svg]:shrink-0"
           aria-label={uiText("选择邮箱")}
         />
         <Button
@@ -74,7 +75,7 @@ export default function StatsSection({
           onClick={() => void refresh()}
           disabled={refreshing || !mailbox}
         >
-          <RefreshCcw className={cn("h-4 w-4", refreshing && "animate-spin")} />
+          <RefreshCcw className={cn("h-4 w-4", refreshing && "motion-safe:animate-spin")} />
           {refreshing ? uiText("刷新中...") : uiText("刷新")}
         </Button>
       </div>
@@ -83,21 +84,43 @@ export default function StatsSection({
       ) : failed ? (
         <div
           role="alert"
-          className="rounded-lg border border-destructive/30 p-6 text-sm text-destructive"
+          className="flex items-center gap-3 rounded-lg border border-destructive/30 bg-destructive/5 p-4 text-sm text-destructive dark:text-rose-300"
         >
+          <CircleAlert aria-hidden="true" className="size-4 shrink-0" />
           {uiText("统计加载失败，请刷新重试")}
         </div>
       ) : loading || !stats ? (
-        <div
-          role="status"
-          className="rounded-lg bg-muted/30 p-12 text-center text-sm text-muted-foreground"
-        >
-          {uiText("正在加载统计数据...")}
+        <div role="status" aria-busy="true" className="space-y-4">
+          <span className="sr-only">{uiText("正在加载统计数据...")}</span>
+          <StatsSummary loading />
+          <Card aria-hidden="true">
+            <CardHeader>
+              <Skeleton className="h-5 w-24" />
+            </CardHeader>
+            <CardContent className="space-y-5">
+              {["w-4/5", "w-1/2", "w-1/3"].map((width) => (
+                <div key={width} className="space-y-2">
+                  <Skeleton className="h-4 w-16" />
+                  <Skeleton className={cn("h-2", width)} />
+                </div>
+              ))}
+            </CardContent>
+          </Card>
         </div>
       ) : (
         <>
           {stats.totalMessages > 0 && <StatsSummary stats={stats} />}
-          <MailStatistics stats={stats} folderLabel={folderLabel} />
+          {/* 个人中心内容区最多 53rem，三等分后右栏放不下圆环和长计数。 */}
+          <div
+            className={cn(
+              "xl:[&_[data-stats-split]]:grid-cols-[1fr_1fr_22rem]",
+              "@max-[22rem]:[&_[data-stats-split]>div:first-child>div]:px-4",
+              "@max-[22rem]:[&_[data-read-state-card]_div:has(>dl)]:flex-col",
+              "@max-[22rem]:[&_[data-read-state-card]_dl]:w-full"
+            )}
+          >
+            <MailStatistics stats={stats} folderLabel={folderLabel} />
+          </div>
           {canCleanup && (
             <CleanupSection
               key={mailbox.id}
@@ -159,10 +182,10 @@ function CleanupSection({
   return (
     <div className="space-y-6">
       <Card>
-        <CardHeader>
+        <CardHeader className="p-4 @sm:p-6">
           <CardTitle>{uiText("清理当前邮箱")}</CardTitle>
         </CardHeader>
-        <CardContent className="grid gap-3 md:grid-cols-3">
+        <CardContent className="grid gap-3 px-4 pb-4 @sm:px-6 @sm:pb-6 @min-[42rem]:grid-cols-3">
           <CleanupButton
             icon={<MailCheck className="h-4 w-4" />}
             title={uiText("归档已读收件箱")}
@@ -234,27 +257,33 @@ function CleanupButton({
     <Button
       variant="outline"
       className={cn(
-        "h-auto items-start justify-start gap-3 p-4 text-left font-normal shadow-none",
+        "h-auto min-w-0 items-center justify-start gap-3 p-3 text-left font-normal whitespace-normal shadow-none @min-[42rem]:p-4",
         danger
           ? "border-destructive/25 bg-destructive/5 hover:border-destructive/40 hover:bg-destructive/10"
-          : "border-border/70 bg-muted/20 hover:border-border hover:bg-muted/40"
+          : "border-stats/30 bg-stats-soft/50 hover:border-stats/60 hover:bg-stats-soft"
       )}
       disabled={disabled}
       onClick={onClick}
     >
       <div
         className={cn(
-          "mt-0.5 rounded-lg p-2",
-          danger ? "bg-destructive/10 text-destructive" : "bg-muted text-muted-foreground"
+          "shrink-0 rounded-lg p-2",
+          danger
+            ? "bg-destructive/10 text-destructive dark:text-rose-300"
+            : "bg-stats-soft text-stats-strong"
         )}
       >
         {icon}
       </div>
       <div className="min-w-0">
-        <div className={cn("text-sm font-medium", danger && "text-destructive")}>
+        <div className={cn("text-sm font-medium", danger && "text-destructive dark:text-rose-300")}>
           {uiText(title)}
         </div>
-        {detail && <div className="mt-0.5 text-xs font-normal text-muted-foreground">{detail}</div>}
+        {detail && (
+          <div className="mt-0.5 text-xs font-normal tabular-nums text-muted-foreground">
+            {detail}
+          </div>
+        )}
       </div>
     </Button>
   )

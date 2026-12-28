@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"flag"
 	"io"
@@ -115,7 +114,7 @@ func runPreservation(ctx context.Context, mode string, args []string, stdout, st
 	if strings.Contains(receipt.OperationID, "AGE-SECRET-KEY-") {
 		return errors.New("preservation metadata cannot be reported safely; retain any authenticated isolated output")
 	}
-	if err := json.NewEncoder(stdout).Encode(receipt); err != nil {
+	if err := writeReportJSON(stdout, receipt); err != nil {
 		return errors.New("cannot write preservation verification receipt; authenticated isolated output may already exist")
 	}
 	return nil

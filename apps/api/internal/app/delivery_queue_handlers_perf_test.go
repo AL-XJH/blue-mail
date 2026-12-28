@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -184,7 +185,8 @@ func TestAdminDeliveryQueueSingleSourcePartialLastPage(t *testing.T) {
 			TotalCount         int
 			Truncated, HasMore bool
 		}
-		if err := json.Unmarshal(rec.Body.Bytes(), &page); err != nil || rec.Code != 200 || calls.Load() != 2 || len(page.Items) != tc.count || page.TotalCount != 5000 || !page.Truncated || page.HasMore || tc.count > 0 && page.Items[tc.count-1].ID != tc.last {
+		wantSQL := int64(1 + boolInt(tc.count > 0))
+		if err := json.Unmarshal(rec.Body.Bytes(), &page); err != nil || rec.Code != 200 || calls.Load() != wantSQL || page.Items == nil || len(page.Items) != tc.count || page.TotalCount != 5000 || !page.Truncated || page.HasMore || tc.count > 0 && page.Items[tc.count-1].ID != tc.last {
 			t.Fatalf("%s status=%d SQL=%d count=%d total=%d err=%v", tc.query, rec.Code, calls.Load(), len(page.Items), page.TotalCount, err)
 		}
 	}
@@ -715,5 +717,61 @@ func TestAdminDeliveryQueueWebhookEventFilter(t *testing.T) {
 	plan := adminDeliveryQueuePlan(t, a, a.deliveryQueueSelect("webhook")+" WHERE event_type=? ORDER BY updated_at DESC,id DESC LIMIT ?", stamp, "delivery.rejected", 10)
 	if !strings.Contains(plan, "idx_webhook_event_updated") || strings.Contains(plan, "TEMP B-TREE") {
 		t.Errorf("event query plan: %s", plan)
+	}
+}
+
+func TestAdminDeliveryQueueCountAndPageShareSnapshot(t *testing.T) {
+	for _, filter := range []string{"queueType=send&limit=2", "queueType=all&limit=1&page=2"} {
+		t.Run(filter, func(t *testing.T) {
+			a := newTestApp(t)
+			stopTestWorkers(a)
+			seedDueSendQueue(t, a, 4)
+			// 第一个查询已读到两条 pending 项。另一个连接在分页查询前取消这两项。
+			changed := false
+			connector := &mailQueryConnector{inner: a.db.Driver(), dsn: sqliteDSN(a.config().DBPath), beforeQuery: func(n int64) {
+				if n != 2 {
+					return
+				}
+				res, err := a.db.Exec("UPDATE send_queue SET status='canceled' WHERE status='queued'")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if n, err := res.RowsAffected(); err != nil || n != 2 {
+					t.Fatalf("canceled=%d err=%v", n, err)
+				}
+				changed = true
+			}}
+			reader := cloneTestApp(a)
+			reader.db = sql.OpenDB(connector)
+			defer reader.db.Close()
+			reader.db.SetMaxOpenConns(1)
+			read := func(total int, ids ...string) {
+				t.Helper()
+				w := httptest.NewRecorder()
+				reader.handleAdminDeliveryQueue(w, httptest.NewRequest("GET", "/api/admin/delivery-queue?status=pending&"+filter, nil))
+				var page struct {
+					Items      []AdminDeliveryQueueItem
+					TotalCount int
+					HasMore    bool
+				}
+				if err := json.Unmarshal(w.Body.Bytes(), &page); err != nil || w.Code != 200 || page.TotalCount != total || len(page.Items) != len(ids) || page.HasMore {
+					t.Fatalf("code=%d total=%d items=%d more=%v err=%v", w.Code, page.TotalCount, len(page.Items), page.HasMore, err)
+				}
+				for i, id := range ids {
+					if page.Items[i].ID != id || page.Items[i].Status != "pending" {
+						t.Fatalf("item %d id=%q status=%q", i, page.Items[i].ID, page.Items[i].Status)
+					}
+				}
+			}
+			if strings.Contains(filter, "page=2") {
+				read(2, "due-000002")
+			} else {
+				read(2, "due-000004", "due-000002")
+			}
+			if !changed {
+				t.Fatal("concurrent cancellation did not run")
+			}
+			read(0)
+		})
 	}
 }

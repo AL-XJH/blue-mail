@@ -14,7 +14,7 @@ import (
 func TestRetentionProtocolsVerifyBeforeConditionalDelete(t *testing.T) {
 	_, hash, data := fixture(t)
 	for _, kind := range []string{"s3", "webdav", "drive"} {
-		for _, scenario := range []string{"success", "wrong-hash", "changed", "weak-tag", "no-tag", "wrong-parent", "delete-async", "delete-200", "redirect", "missing", "revoked-during-readback"} {
+		for _, scenario := range []string{"success", "wrong-hash", "changed", "weak-tag", "no-tag", "wrong-parent", "delete-async", "delete-200", "delete-body", "delete-truncated", "redirect", "missing", "revoked-during-readback"} {
 			t.Run(kind+"/"+scenario, func(t *testing.T) {
 				d, c, object := downloadDestination(kind)
 				var deletes atomic.Int32
@@ -38,6 +38,12 @@ func TestRetentionProtocolsVerifyBeforeConditionalDelete(t *testing.T) {
 						}
 						if scenario == "delete-200" {
 							w.WriteHeader(http.StatusOK)
+						} else if scenario == "delete-body" {
+							w.(http.Flusher).Flush()
+							_, _ = w.Write([]byte("unexpected provider page"))
+						} else if scenario == "delete-truncated" {
+							w.Header().Set("Content-Length", "123")
+							w.WriteHeader(http.StatusOK)
 						} else if scenario == "changed" {
 							w.WriteHeader(412)
 						} else if scenario == "delete-async" {
@@ -49,6 +55,10 @@ func TestRetentionProtocolsVerifyBeforeConditionalDelete(t *testing.T) {
 					}
 					if r.Method != "GET" {
 						t.Error("unexpected method", r.Method)
+					}
+					if kind == "drive" && r.URL.Query().Has("q") {
+						json.NewEncoder(w).Encode(map[string]any{"files": []driveRecoveryFile{}})
+						return
 					}
 					if scenario == "missing" {
 						w.WriteHeader(404)
@@ -93,7 +103,10 @@ func TestRetentionProtocolsVerifyBeforeConditionalDelete(t *testing.T) {
 				if (err == nil) != success {
 					t.Fatal("unexpected result", err)
 				}
-				expectDelete := success || scenario == "changed" || scenario == "delete-async" || scenario == "delete-200"
+				expectDelete := success || scenario == "changed" || scenario == "delete-async" || scenario == "delete-200" || scenario == "delete-body" || scenario == "delete-truncated"
+				if !success && scenario != "missing" && sidecarDeletes.Load() != 0 {
+					t.Fatal("unconfirmed delete removed index")
+				}
 				if (deletes.Load() == 1) != expectDelete {
 					t.Fatal("unsafe delete count", deletes.Load())
 				}
@@ -171,5 +184,147 @@ func TestRetentionMissingObjectRequiresGuardedIndexCleanup(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestRetentionUnconfirmedIndexDeleteKeepsReceipt(t *testing.T) {
+	_, hash, data := fixture(t)
+	for _, kind := range []string{"webdav", "drive"} {
+		t.Run(kind, func(t *testing.T) {
+			d, c, object := downloadDestination(kind)
+			var deletes atomic.Int32
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodDelete {
+					if deletes.Add(1) == 1 {
+						_, _ = w.Write([]byte("unexpected page"))
+					} else {
+						w.WriteHeader(http.StatusOK)
+					}
+					return
+				}
+				if kind == "drive" && r.URL.Query().Has("q") {
+					files := []driveRecoveryFile{}
+					if strings.Contains(r.URL.Query().Get("q"), "blue-mail-recovery-") {
+						files = append(files, driveRecoveryFile{ID: "synthetic-index-id", Name: "blue-mail-recovery-" + object + recoveryIndexSuffix, Size: "500", MIME: "application/json", Parents: []string{d.Drive.FolderID}, Properties: map[string]string{"blueMailDestination": d.ID, "blueMailRecoveryIndex": "1"}})
+					}
+					json.NewEncoder(w).Encode(map[string]any{"files": files})
+					return
+				}
+				w.WriteHeader(http.StatusNotFound)
+			}))
+			defer server.Close()
+			client := testClient(t, server)
+			remove := func() error { return retainRemote(t.Context(), d, object, hash, int64(len(data)), c, true, client) }
+			if err := remove(); err == nil || errors.Is(err, ErrRemoteObjectMissing) || deletes.Load() != 1 {
+				t.Fatal("unconfirmed index cleanup", err, deletes.Load())
+			}
+			if err := remove(); !errors.Is(err, ErrRemoteObjectMissing) || deletes.Load() != 2 {
+				t.Fatal("retry", err, deletes.Load())
+			}
+		})
+	}
+}
+
+func TestRetentionRechecksGuardBeforeIndexDelete(t *testing.T) {
+	_, hash, data := fixture(t)
+	for _, kind := range []string{"s3", "webdav", "drive"} {
+		t.Run(kind, func(t *testing.T) {
+			d, c, object := downloadDestination(kind)
+			var revoked atomic.Bool
+			var deletes atomic.Int32
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodDelete {
+					deletes.Add(1)
+					if kind != "drive" {
+						revoked.Store(true)
+					}
+					w.WriteHeader(http.StatusNoContent)
+					return
+				}
+				if kind == "drive" && r.URL.Query().Has("q") {
+					if strings.Contains(r.URL.Query().Get("q"), "lanqin-recovery-") {
+						json.NewEncoder(w).Encode(map[string]any{"files": []driveRecoveryFile{}})
+						return
+					}
+					revoked.Store(true)
+					item := driveRecoveryFile{ID: "synthetic-index-id", Name: "blue-mail-recovery-" + object + recoveryIndexSuffix, Size: "500", MIME: "application/json", Parents: []string{d.Drive.FolderID}, Properties: map[string]string{"blueMailDestination": d.ID, "blueMailRecoveryIndex": "1"}}
+					json.NewEncoder(w).Encode(map[string]any{"files": []driveRecoveryFile{item}})
+					return
+				}
+				if kind == "drive" && r.URL.Query().Get("alt") == "" {
+					json.NewEncoder(w).Encode(map[string]any{"parents": []string{d.Drive.FolderID}, "appProperties": map[string]string{"blueMailDestination": d.ID, "blueMailSHA256": hash}})
+					return
+				}
+				w.Header().Set("ETag", "\"synthetic\"")
+				w.Write(data)
+			}))
+			defer server.Close()
+			lost := errors.New("lease changed")
+			err := retainRemote(t.Context(), d, object, hash, int64(len(data)), c, true, testClient(t, server), func(context.Context) error {
+				if revoked.Load() {
+					return lost
+				}
+				return nil
+			})
+			if !errors.Is(err, lost) || deletes.Load() != 1 {
+				t.Fatalf("deletes=%d err=%v", deletes.Load(), err)
+			}
+		})
+	}
+}
+
+func TestRetentionDriveValidatesIndexListBeforeDeleting(t *testing.T) {
+	d, c, object := downloadDestination("drive")
+	for _, scenario := range []string{"incomplete", "missing-list", "wrong-destination", "wrong-name", "repeated-id", "malformed", "legacy"} {
+		t.Run(scenario, func(t *testing.T) {
+			var deletes atomic.Int32
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodDelete {
+					deletes.Add(1)
+					w.WriteHeader(http.StatusNoContent)
+					return
+				}
+				q := r.URL.Query()
+				legacy := strings.Contains(q.Get("q"), "lanqin-recovery-")
+				if legacy != (scenario == "legacy") {
+					json.NewEncoder(w).Encode(map[string]any{"files": []driveRecoveryFile{}})
+					return
+				}
+				item := driveRecoveryFile{ID: "synthetic-index-id", Name: "blue-mail-recovery-" + object + recoveryIndexSuffix, Size: "500", MIME: "application/json", Parents: []string{d.Drive.FolderID}, Properties: map[string]string{"blueMailDestination": d.ID, "blueMailRecoveryIndex": "1"}}
+				files := []driveRecoveryFile{item}
+				switch scenario {
+				case "missing-list":
+					json.NewEncoder(w).Encode(map[string]bool{"incompleteSearch": false})
+					return
+				case "wrong-destination":
+					files[0].Properties["blueMailDestination"] = "different"
+				case "wrong-name":
+					files[0].Name = "blue-mail-recovery-different" + recoveryIndexSuffix
+				case "repeated-id":
+					files = append(files, item)
+				case "malformed":
+					files = append(files, driveRecoveryFile{})
+				case "legacy":
+					files[0].Name = "lanqin-recovery-" + object + recoveryIndexSuffix
+					files[0].Properties = map[string]string{"lanqinDestination": d.ID, "lanqinRecoveryIndex": "1"}
+				}
+				result := map[string]any{"files": files}
+				if strings.Contains(q.Get("fields"), "incompleteSearch") {
+					result["incompleteSearch"] = scenario == "incomplete"
+				}
+				json.NewEncoder(w).Encode(result)
+			}))
+			defer server.Close()
+			err := deleteDriveRecoveryIndexSidecar(t.Context(), d, object, c, testClient(t, server), func() error { return nil })
+			if scenario == "legacy" {
+				if err != nil || deletes.Load() != 1 {
+					t.Fatal("legacy cleanup", err, deletes.Load())
+				}
+				return
+			}
+			if err == nil || deletes.Load() != 0 {
+				t.Fatal("invalid list accepted", err, deletes.Load())
+			}
+		})
 	}
 }

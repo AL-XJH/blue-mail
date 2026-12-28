@@ -36,6 +36,7 @@ const hook = registerHooks({
 const { toast, useToasts } = await import("../src/hooks/use-toast.ts")
 const { fetchMe, patchMe } = await import("../src/hooks/use-me.ts")
 const { api } = await import("../src/lib/api.ts")
+const { backupApi } = await import("../src/lib/backup-api.ts")
 const { domainWriteOptions } = await import("../src/lib/admin-domain-write.ts")
 const { ruleWriteOptions } = await import("../src/lib/rule-write.ts")
 const { createMiniAppSession, readTelegramInitData } = await import("../src/lib/miniapp-session.ts")
@@ -550,7 +551,7 @@ test("offline credential submissions settle once and never resume after leaving 
 
 test("invite creation verifies the code, use limit and granted groups before confirmation", async (t) => {
   const item = {
-    id: "inv_1", code: "TEAM-2026", usedCount: 0, maxUses: 2, remainingUses: 2,
+    id: "inv_1", revision: "initial", code: "TEAM-2026", usedCount: 0, maxUses: 2, remainingUses: 2,
     permissionGroupIds: ["team"], permissionGroups: [{ id: "team", name: "Team" }],
   }
   const payload = { code: "team-2026", maxUses: 2, permissionGroupIds: ["team"] }
@@ -559,6 +560,7 @@ test("invite creation verifies the code, use limit and granted groups before con
   for (const patch of [
     { id: "" }, { code: "OTHER" }, { maxUses: 3, remainingUses: 3 },
     { permissionGroupIds: [], permissionGroups: [] }, { permissionGroups: [] },
+    { revision: "" }, { unavailableGroupIds: ["team"] },
     { usedCount: 1, remainingUses: 1 },
   ]) {
     reply = { ...item, ...patch }
@@ -569,6 +571,10 @@ test("invite creation verifies the code, use limit and granted groups before con
   assert.deepEqual(await api.createRegistrationInvite({ ...payload, code: undefined }), item)
   reply = { items: [null] }
   await assert.rejects(api.registrationInvites(0, 10), { status: 0 })
+  for (const patch of [{ unavailableGroupIds: ["other"] }, { usedCount: 3, remainingUses: -1 }]) {
+    reply = { items: [{ ...item, ...patch }] }
+    await assert.rejects(api.registrationInvites(0, 10), { status: 0 })
+  }
   reply = { items: [item] }
   assert.deepEqual(await api.registrationInvites(0, 10), reply)
   for (reply of [null, {}, { ok: false }, { ok: "true" }])
@@ -627,6 +633,28 @@ test("ambiguous Mini App receipts never start an authenticated session", async (
   }
 })
 
+test("sender directories require complete, uniquely scoped rows and discard write-only fields", async (t) => {
+  const row = {
+    id: "r1", mailboxId: "", email: "alice@example.org", reason: "", createdAt: "2026-12-01T00:00:00Z",
+  }
+  const local = { ...row, id: "r2", mailboxId: "box" }
+  let reply
+  mockRequest(t, () => Response.json(reply))
+  for (const read of [api.blockedSenders, api.allowedSenders]) {
+    for (reply of [
+      null, {}, { items: [null] }, { items: [row], nextCursor: "more" }, { items: [row], totalCount: 2 },
+      { items: [row, { ...local, id: row.id }] },
+      { items: [row, { ...row, id: "r2", email: row.email.toUpperCase() }] },
+      ...[{ id: " " }, { mailboxId: null }, { email: 42 }, { reason: null }, { createdAt: "bad" }]
+        .map((patch) => ({ items: [{ ...row, ...patch }] })),
+    ]) await assert.rejects(read(), { status: 0 })
+    // Pre-validation addresses must remain visible so the owner can remove them.
+    const legacy = { ...row, id: "legacy", email: "a@b@c" }
+    reply = { items: [{ ...row, removedOpposite: true, userId: "owner" }, local, legacy] }
+    assert.deepEqual(await read(), { items: [row, local, legacy] })
+  }
+})
+
 test("sender writes only confirm the submitted scope, address and note, without replay", async (t) => {
   const payload = { mailboxId: "box", email: " Alice@EXAMPLE.org ", reason: " note\u0085" }
   const item = {
@@ -642,7 +670,7 @@ test("sender writes only confirm the submitted scope, address and note, without 
     for (reply of [
       undefined, null, {}, { ...item, id: " " }, { ...item, mailboxId: "" },
       { ...item, email: "bob@example.org" }, { ...item, reason: "concurrent overwrite" },
-      { ...item, removedOpposite: "false" },
+      { ...item, removedOpposite: "false" }, { ...item, createdAt: "bad" },
     ]) {
       const calls = fetch.mock.callCount()
       await assert.rejects(create(payload), { status: 0 })
@@ -1057,4 +1085,959 @@ test("token write receipts must confirm the requested grants, expiry and enabled
   assert.deepEqual(await api.updateApiToken(item.id, request), item)
   body = { item, token: "one-time" }
   assert.deepEqual(await api.createApiToken(request), body)
+})
+
+test("signature forms only reset after a matching receipt, including partial edits", async (t) => {
+  const form = { name: "Work", content: "Ada\nBlue", mailboxId: "box", isDefault: false }
+  const item = { ...form, id: "s1" }
+  let response
+  mockRequest(t, () => response)
+  for (const write of [
+    () => api.createSignature(form),
+    () => api.updateSignature(item.id, { content: form.content }),
+    () => api.setDefaultSignature(item.id),
+    () => api.deleteSignature(item.id),
+  ]) {
+    response = new Response(null, { status: 204 })
+    await assert.rejects(write(), { status: 0 })
+    response = Response.json({ ok: false })
+    await assert.rejects(write(), { status: 0 })
+  }
+  for (const change of [{ mailboxId: "" }, { isDefault: true }, { content: "Different" }, { name: "" }]) {
+    response = Response.json({ ...item, ...change })
+    await assert.rejects(api.createSignature(form), { status: 0 })
+  }
+  response = Response.json(item)
+  await assert.rejects(api.setDefaultSignature(item.id), { status: 0 })
+  response = Response.json(item)
+  await assert.rejects(api.updateSignature("s2", form), { status: 0 })
+  response = Response.json(item)
+  assert.deepEqual(await api.createSignature({ ...form, name: " Work ", content: "\nAda\nBlue " }), item)
+  response = Response.json(item)
+  assert.deepEqual(await api.updateSignature(item.id, { isDefault: false }), item)
+  response = Response.json({ ...item, isDefault: true })
+  assert.equal((await api.setDefaultSignature(item.id)).isDefault, true)
+  response = Response.json({ ok: true })
+  assert.equal((await api.deleteSignature(item.id)).ok, true)
+})
+
+test("queue writes require explicit confirmation for both retry and cancellation", async (t) => {
+  let receipt
+  const { fetch } = mockRequest(t, () =>
+    receipt === undefined ? new Response(null, { status: 204 }) : Response.json(receipt)
+  )
+  for (const write of [api.retryAdminDeliveryQueue, api.cancelAdminDeliveryQueue]) {
+    for (receipt of [undefined, null, {}, { ok: false }, { ok: "true" }]) {
+      await assert.rejects(write("send", "job+1"), { name: "ApiError", status: 0 })
+    }
+    receipt = { ok: true }
+    assert.deepEqual(await write("send", "job+1"), receipt)
+    const [path, init] = fetch.mock.calls.at(-1).arguments
+    const retry = write === api.retryAdminDeliveryQueue
+    assert.equal(path, "/api/admin/delivery-queue/send/job%2B1" + (retry ? "/retry" : ""))
+    assert.equal(init.method, retry ? "POST" : "DELETE")
+  }
+})
+
+test("profile receipts must match the account, saved name and explicit image preference", async (t) => {
+  let result
+  mockRequest(t, () => Response.json(result))
+  const invalid = { name: "ApiError", status: 0 }
+  for (const showRemoteImages of [false, true]) {
+    for (const value of [undefined, null, !showRemoteImages, String(showRemoteImages)]) {
+      result = { preferences: { showRemoteImages: value } }
+      await assert.rejects(api.updatePreferences({ showRemoteImages }), invalid)
+    }
+    result = { preferences: { showRemoteImages, extra: true } }
+    assert.deepEqual(await api.updatePreferences({ showRemoteImages }), {
+      preferences: { showRemoteImages },
+    })
+  }
+  const save = () => api.updateProfile("me", { displayName: "  Alice  " })
+  for (const user of [
+    null,
+    {},
+    { id: "other", displayName: "Alice" },
+    { id: "me", displayName: "Bob" },
+  ]) {
+    result = { user }
+    await assert.rejects(save(), invalid)
+  }
+  result = { user: { id: "me", displayName: "Alice" } }
+  assert.deepEqual(await save(), result)
+})
+
+test("cleanup never falls back to a default mailbox and requires a confirmed count", async (t) => {
+  let reply
+  const { fetch } = mockRequest(t, () => Response.json(reply))
+  const target = "empty-trash"
+  for (const mailboxId of ["", " ", " box ", undefined]) {
+    await assert.rejects(api.cleanupMail({ mailboxId, target }), { status: 400 })
+  }
+  assert.equal(fetch.mock.callCount(), 0)
+  const payload = { mailboxId: "box", target }
+  for (reply of [
+    null,
+    {},
+    { ok: false, affected: 0 },
+    { ok: true },
+    { ok: true, affected: -1 },
+    { ok: true, affected: 1.5 },
+    { ok: true, affected: "5" },
+  ]) {
+    await assert.rejects(api.cleanupMail(payload), { status: 0 })
+  }
+  for (const affected of [0, 42]) {
+    reply = { ok: true, affected }
+    assert.deepEqual(await api.cleanupMail(payload), reply)
+    assert.deepEqual(JSON.parse(fetch.mock.calls.at(-1).arguments[1].body), payload)
+  }
+})
+
+test("external account removal requires a concrete target and a positive receipt", async (t) => {
+  let receipt
+  const { fetch } = mockRequest(t, () =>
+    receipt === undefined ? new Response(null, { status: 204 }) : Response.json(receipt)
+  )
+  for (const id of [" ", ".", ".."]) {
+    await assert.rejects(api.deleteExternalImapAccount(id), { status: 400 })
+  }
+  assert.equal(fetch.mock.callCount(), 0)
+  for (receipt of [undefined, { ok: false }, { ok: "true" }]) {
+    await assert.rejects(api.deleteExternalImapAccount("external"), { status: 0 })
+  }
+  receipt = { ok: true }
+  assert.deepEqual(await api.deleteExternalImapAccount("external"), receipt)
+  const [path, init] = fetch.mock.calls.at(-1).arguments
+  assert.equal(path, "/api/me/external-imap-accounts/external")
+  assert.equal(init.method, "DELETE")
+})
+
+test("auth endpoints distinguish an authenticated user from a password-stage challenge", async (t) => {
+  let body
+  mockRequest(t, () =>
+    body === undefined ? new Response(null, { status: 204 }) : Response.json(body)
+  )
+  const challenge = { twoFactorRequired: true, challengeToken: "test-challenge" }
+  const done = { user: { id: "user" } }
+  const invalid = { name: "ApiError", status: 0 }
+  const complete = [
+    () => api.login({ challengeToken: challenge.challengeToken, twoFactorCode: "000000" }),
+    () => api.register({}),
+    () => api.linuxDoTwoFactor("000000"),
+    () => api.linuxDoRegister({}),
+  ]
+  for (const submit of [() => api.login({}), ...complete]) {
+    for (body of [
+      undefined,
+      null,
+      {},
+      { user: { id: " " } },
+      { user: { id: 1 } },
+      { user: { id: "user", disabled: true } },
+      { ...done, ...challenge },
+      { ...done, twoFactorRequired: "false" },
+      { ...done, challengeToken: "unexpected" },
+    ]) {
+      await assert.rejects(submit(), invalid)
+    }
+    body = done
+    assert.deepEqual(await submit(), done)
+  }
+  for (const challengeToken of [" ", null, 7]) {
+    body = { twoFactorRequired: true, challengeToken }
+    await assert.rejects(api.login({}), invalid)
+  }
+  body = challenge
+  assert.deepEqual(await api.login({}), challenge)
+  for (const submit of complete) await assert.rejects(submit(), invalid)
+})
+
+test("backup configuration and destructive actions require explicit confirmation", async (t) => {
+  let result
+  mockRequest(t, () =>
+    result === undefined ? new Response(null, { status: 204 }) : Response.json(result)
+  )
+  const payload = { revision: "one" }
+  for (const save of [
+    () => backupApi.updateBackupRetention("primary", payload),
+    () => backupApi.saveBackupDriveClientConfiguration(payload),
+    () => backupApi.saveBackupEncryptionConfiguration(payload),
+    () => backupApi.updateBackupSchedule("primary", payload),
+    () => backupApi.createBackupDestination(payload),
+    () => backupApi.updateBackupDestination("primary", payload),
+    () => backupApi.deleteBackupDestination("primary", "one"),
+    () => backupApi.cancelBackupUpload("job"),
+    () => backupApi.deleteBackupUpload("job"),
+  ]) {
+    for (result of [undefined, null, { ok: false }, { ok: 1 }]) {
+      await assert.rejects(save(), { name: "ApiError", status: 0 })
+    }
+    result = { ok: true }
+    assert.deepEqual(await save(), result)
+  }
+})
+
+test("IMAP saves verify the normalized connection and mailbox before acknowledging a write", async (t) => {
+  const payload = {
+    mailboxId: "box",
+    name: "Work   mail ",
+    host: " IMAP.example.org ",
+    username: " work@example.org ",
+    port: 993,
+    tlsMode: "tls",
+    storageMode: "local",
+    syncReadState: false,
+    enabled: true,
+  }
+  const saved = {
+    ...payload,
+    id: "account",
+    authMode: "password",
+    name: "Work mail",
+    host: "imap.example.org",
+    username: "work@example.org",
+  }
+  let receipt
+  const { fetch } = mockRequest(t, () =>
+    receipt === undefined ? new Response(null, { status: 204 }) : Response.json(receipt)
+  )
+  for (const id of [undefined, "", ".", ".."]) {
+    await assert.rejects(api.updateExternalImapAccount(id, payload), { status: 400 })
+  }
+  assert.equal(fetch.mock.callCount(), 0)
+  for (receipt of [
+    undefined,
+    { ...saved, id: " " },
+    { ...saved, name: "Old" },
+    { ...saved, host: "other.example.org" },
+    { ...saved, mailboxId: "other" },
+    { ...saved, username: "other@example.org" },
+    { ...saved, storageMode: "remote" },
+    { ...saved, syncReadState: true },
+    { ...saved, enabled: false },
+  ]) {
+    await assert.rejects(api.createExternalImapAccount(payload), { status: 0 })
+    await assert.rejects(api.updateExternalImapAccount(saved.id, payload), { status: 0 })
+  }
+  receipt = saved
+  await assert.rejects(api.updateExternalImapAccount("other", payload), { status: 0 })
+  assert.deepEqual(await api.createExternalImapAccount(payload), saved)
+  receipt = { ...saved, name: payload.username, authMode: "oauth2" }
+  assert.deepEqual(await api.updateExternalImapAccount(saved.id, { ...payload, name: "" }), receipt)
+})
+
+test("IMAP test and sync acknowledge only successful results for the requested account", async (t) => {
+  let receipt
+  mockRequest(t, () => Response.json(receipt))
+  for (receipt of [null, { ok: false, folders: 1 }, { ok: true }, { ok: true, folders: -1 }]) {
+    await assert.rejects(api.testExternalImapAccount("a"), { status: 0 })
+  }
+  receipt = { ok: true, folders: 0 }
+  assert.deepEqual(await api.testExternalImapAccount("a"), receipt)
+  const run = { id: "run", accountId: "a", status: "ok", imported: 1, skipped: 0, failed: 0 }
+  for (receipt of [
+    null,
+    { ...run, accountId: "b" },
+    { ...run, status: "partial" },
+    { ...run, failed: 1 },
+    { ...run, imported: 0.5 },
+    { ...run, skipped: -1 },
+  ]) {
+    await assert.rejects(api.syncExternalImapAccount("a"), { status: 0 })
+  }
+  receipt = run
+  assert.deepEqual(await api.syncExternalImapAccount("a"), run)
+})
+
+test("mail template writes require a revision and a matching new server version", async (t) => {
+  const original = {
+    key: "welcome",
+    name: "Welcome",
+    subject: "Hi",
+    bodyText: "Hello",
+    bodyHtml: "<p>Hello</p>",
+    updatedAt: null,
+    revision: "v1",
+    customized: false,
+  }
+  const { key, revision, subject, bodyText, bodyHtml } = original
+  const change = { revision, subject, bodyText, bodyHtml }
+  let response
+  const { fetch } = mockRequest(t, () =>
+    response === undefined ? new Response(null, { status: 204 }) : Response.json(response)
+  )
+  for (const invalid of [undefined, "", " "]) {
+    await assert.rejects(api.updateMailTemplate(key, { ...change, revision: invalid }), {
+      status: 409,
+    })
+    await assert.rejects(api.resetMailTemplate(key, invalid), { status: 409 })
+  }
+  assert.equal(fetch.mock.callCount(), 0)
+  response = { items: [original] }
+  assert.deepEqual(await api.mailTemplates(), response)
+  for (response of [
+    {},
+    { items: [original, original] },
+    { items: [{ ...original, revision: null }] },
+  ]) {
+    await assert.rejects(api.mailTemplates(), { status: 0 })
+  }
+  const result = { ...original, revision: "v2", updatedAt: "2026-01-02T00:00:00Z" }
+  for (response of [
+    undefined,
+    original,
+    { ...result, key: "other" },
+    { ...result, bodyHtml: null },
+    { ...result, revision: "" },
+  ]) {
+    await assert.rejects(api.updateMailTemplate(key, change), { status: 0 })
+    await assert.rejects(api.resetMailTemplate(key, revision), { status: 0 })
+  }
+  response = { ...result, customized: true }
+  await assert.rejects(api.resetMailTemplate(key, revision), { status: 0 })
+  assert.deepEqual(await api.updateMailTemplate(key, change), response)
+  assert.deepEqual(JSON.parse(fetch.mock.calls.at(-1).arguments[1].body), change)
+  response = result
+  assert.deepEqual(await api.resetMailTemplate(key, revision), result)
+  assert.deepEqual(JSON.parse(fetch.mock.calls.at(-1).arguments[1].body), { revision })
+})
+
+test("invite cursor pages reject ambiguous boundaries and duplicate rows", async (t) => {
+  const row = {
+    id: "row",
+    revision: "initial",
+    code: "TEST-ROW",
+    maxUses: 2,
+    usedCount: 0,
+    remainingUses: 2,
+    permissionGroupIds: [],
+    permissionGroups: [],
+  }
+  let page
+  mockRequest(t, () => Response.json(page))
+  for (page of [
+    { items: [row], hasMore: true },
+    { items: [row], hasMore: false, nextCursor: "other" },
+    { items: [row], hasMore: true, nextCursor: "same" },
+    { items: [row], hasMore: true, nextCursor: " " },
+    { items: [], hasMore: true, nextCursor: "other" },
+  ]) {
+    await assert.rejects(api.registrationInvites("same", 1), { status: 0 })
+  }
+  page = { items: [row, row], hasMore: false }
+  await assert.rejects(api.registrationInvites("", 2), { status: 0 })
+})
+
+test("signature writes require a matching receipt before clearing edits or reporting success", async (t) => {
+  const payload = { name: "\u0085Work  ", content: "  A\r\nB\t", mailboxId: "", isDefault: false }
+  const saved = {
+    ...payload,
+    id: "sig1",
+    name: "Work",
+    content: "A\r\nB",
+    createdAt: "2026-01-01T00:00:00Z",
+    updatedAt: "2026-01-01T00:00:00Z",
+  }
+  let response
+  mockRequest(t, () => response)
+  const invalid = { name: "ApiError", status: 0 }
+  for (const write of [
+    () => api.createSignature(payload),
+    () => api.updateSignature(saved.id, payload),
+    () => api.setDefaultSignature(saved.id),
+    () => api.deleteSignature(saved.id),
+  ]) {
+    for (response of [
+      new Response(null, { status: 204 }),
+      Response.json({ ok: false }),
+      Response.json(null),
+    ]) {
+      await assert.rejects(write(), invalid)
+    }
+  }
+  for (const change of [
+    { name: "Home" },
+    { mailboxId: "box" },
+    { content: "Old" },
+    { isDefault: true },
+  ]) {
+    response = Response.json({ ...saved, ...change })
+    await assert.rejects(api.createSignature(payload), invalid)
+  }
+  response = Response.json(saved, { status: 201 })
+  assert.deepEqual(await api.createSignature(payload), saved)
+  response = Response.json(saved)
+  await assert.rejects(api.updateSignature("other", { name: "Work" }), invalid)
+  response = Response.json(saved)
+  await assert.rejects(api.updateSignature(saved.id, { isDefault: true }), invalid)
+  response = Response.json(saved)
+  assert.deepEqual(await api.updateSignature(saved.id, { mailboxId: "", isDefault: false }), saved)
+  response = Response.json(saved)
+  await assert.rejects(api.setDefaultSignature(saved.id), invalid)
+  response = Response.json({ ...saved, isDefault: true })
+  assert.equal((await api.setDefaultSignature(saved.id)).isDefault, true)
+  response = Response.json({ ok: true })
+  assert.deepEqual(await api.deleteSignature(saved.id), { ok: true })
+})
+
+test("signature reads reject ambiguous lists and accept only a mailbox default or global fallback", async (t) => {
+  const item = {
+    id: "sig1",
+    name: "Work",
+    content: "Hello",
+    mailboxId: "box",
+    isDefault: true,
+    createdAt: "2026-01-01T00:00:00Z",
+    updatedAt: "2026-01-01T00:00:00Z",
+  }
+  let body
+  mockRequest(t, () => Response.json(body))
+  for (body of [
+    {},
+    { items: [null] },
+    { items: [{ ...item, content: 1 }] },
+    { items: [item, item] },
+  ]) {
+    await assert.rejects(api.signatures(), { status: 0 })
+  }
+  body = { items: [item] }
+  assert.deepEqual(await api.signatures(), body)
+  for (body of [
+    {},
+    { signature: { ...item, mailboxId: "other" } },
+    { signature: { ...item, isDefault: false } },
+  ]) {
+    await assert.rejects(api.defaultSignature("box"), { status: 0 })
+  }
+  for (const signature of [null, item, { ...item, mailboxId: "" }]) {
+    body = { signature }
+    assert.deepEqual(await api.defaultSignature("box"), body)
+  }
+})
+
+const pendingForward = {
+  id: "forward-1",
+  email: "O'Brien+work@example.org",
+  createdAt: "2026-03-02T03:04:05Z",
+  verified: false,
+  expiresAt: "2026-03-02T03:14:05Z",
+}
+const verifiedForward = {
+  ...pendingForward,
+  expiresAt: undefined,
+  verified: true,
+  verifiedAt: "2026-03-02T03:05:05Z",
+}
+
+test("forwarding receipts match the exact recipient and verification state before reporting success", async (t) => {
+  let response
+  mockRequest(t, () => response)
+  const send = () => api.requestForwardAddressVerification(" O'Brien+work@EXAMPLE.ORG ")
+  const verify = () => api.verifyForwardAddress(pendingForward.id, "000000", pendingForward.email)
+  const remove = () => api.deleteForwardAddress(pendingForward.id)
+  const invalid = { name: "ApiError", status: 0 }
+  for (const write of [send, verify, remove]) {
+    response = new Response(null, { status: 204 })
+    await assert.rejects(write(), invalid)
+    response = Response.json({ ok: false })
+    await assert.rejects(write(), invalid)
+  }
+  for (const email of ["obrien+work@example.org", "o'Brien+work@example.org"]) {
+    response = Response.json({ ...verifiedForward, email })
+    await assert.rejects(send(), invalid)
+    response = Response.json({ ...verifiedForward, email })
+    await assert.rejects(verify(), invalid)
+  }
+  for (const item of [pendingForward, { ...verifiedForward, id: "other" }]) {
+    response = Response.json(item)
+    await assert.rejects(verify(), invalid)
+  }
+  for (const item of [pendingForward, verifiedForward]) {
+    response = Response.json(item)
+    assert.equal((await send()).verified, item.verified)
+  }
+  response = Response.json(verifiedForward)
+  assert.equal((await verify()).verified, true)
+  response = Response.json({ ok: true })
+  assert.deepEqual(await remove(), { ok: true })
+})
+
+test("forwarding directory rejects ambiguous or malformed recipients and caches only public fields", async (t) => {
+  let body
+  mockRequest(t, () => Response.json(body))
+  for (body of [
+    null,
+    {},
+    { items: [null] },
+    { items: [pendingForward, verifiedForward] },
+    { items: [pendingForward, { ...verifiedForward, id: "other" }] },
+    { items: [{ ...pendingForward, verified: "false" }] },
+    { items: [{ ...pendingForward, email: "" }] },
+    { items: [{ ...pendingForward, expiresAt: "invalid" }] },
+    { items: [{ ...pendingForward, verifiedAt: pendingForward.createdAt }] },
+  ]) {
+    await assert.rejects(api.forwardAddresses(), { status: 0 })
+  }
+  body = { items: [{ ...pendingForward, unexpected: true }] }
+  assert.deepEqual(await api.forwardAddresses(), { items: [pendingForward] })
+})
+
+test("rule receipts must preserve nested matching logic, label identity and exact delivery targets", async (t) => {
+  const payload = {
+    mailboxId: "box",
+    name: "Routing",
+    enabled: true,
+    stopProcessing: true,
+    applyToExisting: false,
+    matchMode: "all",
+    conditions: [
+      { field: "from", value: " example.org " },
+      { matchMode: "any", conditions: [{ field: "all" }, { field: "subject", operator: "equals", value: "notice" }] },
+    ],
+    actions: [
+      { type: "forward", value: "O'Brien@EXAMPLE.ORG" },
+      { type: "label", labelId: "tag", value: " Work " },
+      { type: "move", value: " Archive " },
+    ],
+  }
+  const saved = {
+    ...payload,
+    id: "rule",
+    conditions: [
+      { field: "from", operator: "contains", value: "example.org" },
+      { matchMode: "any", conditions: [{ field: "all", operator: "equals", value: "true" }, { field: "subject", operator: "equals", value: "notice" }] },
+    ],
+    actions: [
+      { type: "forward", value: "O'Brien@example.org" },
+      { type: "label", labelId: "tag", value: "Work" },
+      { type: "move", value: "Archive" },
+    ],
+  }
+  let reply = saved
+  mockRequest(t, () => Response.json(reply))
+  assert.deepEqual(await api.createRule(payload), saved)
+  for (const alter of [
+    (r) => (r.conditions[0] = null),
+    (r) => (r.conditions[0].field = "all"),
+    (r) => (r.conditions[0].conditions = [r.conditions[1]]),
+    (r) => (r.conditions[1].matchMode = "all"),
+    (r) => (r.conditions[1].conditions[1].operator = "not-equals"),
+    (r) => (r.conditions[1].conditions[1].value = "other"),
+    (r) => (r.actions[0].value = "obrien@example.org"),
+    (r) => (r.actions[1].labelId = "other"),
+    (r) => (r.actions[2].value = "Trash"),
+  ]) {
+    reply = structuredClone(saved)
+    alter(reply)
+    await assert.rejects(api.createRule(payload), { status: 0 })
+  }
+  reply = { ...saved, mailboxId: "", actions: [{ type: "label", value: "Work" }] }
+  assert.deepEqual(await api.createRule({ ...payload, mailboxId: "", actions: [payload.actions[1]] }), reply)
+})
+
+test("admin user changes verify the exact target, submitted fields and effective group fallback", async (t) => {
+  const user = {
+    id: "account",
+    email: "new@example.org",
+    displayName: "Name",
+    role: "user",
+    disabled: false,
+    permissionGroupIds: ["a", "b"],
+  }
+  const create = {
+    email: "NEW@example.org",
+    displayName: " Name ",
+    role: "user",
+    disabled: false,
+    permissionGroupIds: ["b", "a"],
+  }
+  let body = user
+  mockRequest(t, () => Response.json(body))
+  assert.deepEqual(await api.createUser(create), user)
+  assert.deepEqual(await api.updateUser(user.id, { disabled: false }), user)
+  for (const change of [
+    { email: "other@example.org" },
+    { displayName: "Other" },
+    { role: "admin" },
+    { disabled: true },
+    { permissionGroupIds: ["a", "a"] },
+  ]) {
+    body = { ...user, ...change }
+    await assert.rejects(api.createUser(create), { status: 0 })
+  }
+  body = { ...user, id: "other" }
+  await assert.rejects(api.updateUser(user.id, { disabled: false }), { status: 0 })
+  body = user
+  for (const patch of [{ role: "admin" }, { disabled: true }, { displayName: "New" }, { permissionGroupIds: [] }]) {
+    await assert.rejects(api.updateUser(user.id, patch), { status: 0 })
+  }
+  body = { ...user, permissionGroupIds: ["pg_regular_user"] }
+  assert.deepEqual(await api.updateUser(user.id, { permissionGroupIds: [] }), body)
+  body = { ...user, role: "admin", permissionGroupIds: ["pg_super_admin"] }
+  assert.deepEqual(await api.updateUser(user.id, { role: "admin" }), body)
+  await assert.rejects(api.updateUser(user.id, { permissionGroupIds: ["a"] }), { status: 0 })
+})
+
+test("admin account deletion and resets require positive acknowledgement", async (t) => {
+  let response
+  mockRequest(t, () => response)
+  for (const write of [
+    () => api.deleteUser("account"),
+    () => api.resetUserPassword("account", "", ""),
+    () => api.resetUserTwoFactor("account", ""),
+  ]) {
+    for (response of [new Response(null, { status: 204 }), Response.json({ ok: false }), Response.json({ ok: 1 })]) {
+      await assert.rejects(write(), { status: 0 })
+    }
+    response = Response.json({ ok: true })
+    assert.deepEqual(await write(), { ok: true })
+  }
+})
+
+test("contacts require a complete unambiguous directory and return only contact fields", async (t) => {
+  const row = {
+    id: "ctc1",
+    name: "Ada",
+    email: "ada@example.org",
+    note: "",
+    createdAt: "2026-01-02T03:04:05Z",
+  }
+  let body
+  mockRequest(t, () => Response.json(body))
+  for (body of [
+    null,
+    { items: null },
+    { items: [null] },
+    { items: [{ ...row, id: " " }] },
+    { items: [{ ...row, name: {} }] },
+    { items: [{ ...row, note: null }] },
+    { items: [{ ...row, createdAt: "invalid" }] },
+    { items: [{ ...row, email: "ada@example.org,b@example.org" }] },
+    { items: [row, { ...row, email: "b@example.org" }] },
+    { items: [row, { ...row, id: "other", email: "ADA@example.org" }] },
+    { items: [row], nextCursor: "more" },
+    { items: [row], totalCount: 2 },
+  ]) {
+    await assert.rejects(api.contacts(), { name: "ApiError", status: 0 })
+  }
+  body = { items: [] }
+  assert.deepEqual(await api.contacts(), body)
+  body = { items: [{ ...row, deletedId: "other" }] }
+  assert.deepEqual(await api.contacts(), { items: [row] })
+})
+
+test("contact receipts match the reviewed ID and the server's normalized upsert fields", async (t) => {
+  const draft = { email: " Ada@Example.org ", name: "\u0085 Ada ", note: " A\nB\t" }
+  const saved = {
+    id: "ctc1",
+    name: "Ada",
+    email: "ada@example.org",
+    note: "A\nB",
+    createdAt: "2026-01-02T03:04:05Z",
+  }
+  let body
+  const { fetch } = mockRequest(t, () => Response.json(body))
+  const invalid = { name: "ApiError", status: 0 }
+  for (body of [
+    null,
+    { ...saved, id: "other" },
+    { ...saved, name: "Other" },
+    { ...saved, note: "old" },
+    { ...saved, email: "other@example.org" },
+  ]) {
+    await assert.rejects(api.createContact(draft, saved.id), invalid)
+  }
+  body = { ...saved, deletedId: "other" }
+  assert.deepEqual(await api.createContact(draft, saved.id), saved)
+  assert.deepEqual(JSON.parse(fetch.mock.calls.at(-1).arguments[1].body), draft)
+  body = { ...saved, name: saved.email }
+  assert.deepEqual(await api.createContact({ ...draft, name: "  " }), body)
+  for (body of [null, {}, { ok: false }, { ok: 1 }]) {
+    await assert.rejects(api.deleteContact(saved.id), invalid)
+  }
+  body = { ok: true }
+  assert.deepEqual(await api.deleteContact("ctc/1?x"), body)
+  assert.equal(fetch.mock.calls.at(-1).arguments[0], "/api/me/contacts/ctc%2F1%3Fx")
+})
+
+const groupLimits = {
+  maxAttachmentMb: 25,
+  smtpDailyLimit: 200,
+  smtpMinuteLimit: 20,
+  imapMinuteLimit: 200,
+  pop3MinuteLimit: 150,
+  maxMailboxes: 0,
+  maxMailboxesPerDay: 1,
+}
+const team = {
+  id: "team",
+  name: "Team",
+  description: "Inbox",
+  system: false,
+  userCount: 0,
+  permissions: ["mail.access", "mail.messages.read"],
+  limits: groupLimits,
+}
+
+test("permission group reads reject ambiguous grants and partial quotas", async (t) => {
+  const catalog = team.permissions.map((key) => ({ key, category: "Mail", label: key, description: "" }))
+  let body = { items: [team], catalog }
+  mockRequest(t, () => Response.json(body))
+  assert.deepEqual(await api.permissionGroups(), body)
+  for (const items of [
+    [team, team],
+    [{ ...team, permissions: null }],
+    [{ ...team, permissions: ["mail.access", "mail.access"] }],
+    [{ ...team, permissions: ["missing"] }],
+    [{ ...team, limits: { maxMailboxes: 0 } }],
+    [{ ...team, userCount: -1 }],
+    [{ ...team, id: "pg_regular_user" }],
+  ]) {
+    body = { items, catalog }
+    await assert.rejects(api.permissionGroups(), { status: 0 })
+  }
+  body = { items: [team], catalog: [...catalog, catalog[0]] }
+  await assert.rejects(api.permissionGroups(), { status: 0 })
+  body = groupLimits
+  assert.deepEqual(await api.defaultPermissionLimits(), groupLimits)
+  body = { ...groupLimits, smtpDailyLimit: null }
+  await assert.rejects(api.defaultPermissionLimits(), { status: 0 })
+})
+
+test("group receipts match normalized text, exact grants and explicit unlimited quotas", async (t) => {
+  const input = {
+    name: " Team ", description: " Inbox ", permissions: [...team.permissions].reverse(), limits: groupLimits,
+  }
+  let body = team
+  const { fetch } = mockRequest(t, () => Response.json(body))
+  assert.deepEqual(await api.createPermissionGroup(input), team)
+  assert.deepEqual(await api.updatePermissionGroup(team.id, input), team)
+  body = { ...team, permissions: [] }
+  assert.deepEqual(await api.updatePermissionGroup(team.id, { ...input, permissions: [] }), body)
+  for (const change of [
+    { id: "other" }, { name: "Other" }, { description: "Changed" }, { permissions: [] },
+    { permissions: ["mail.access", "mail.access"] },
+    { permissions: ["mail.access", "mail.messages.send"] },
+    { limits: { ...groupLimits, maxMailboxes: 1 } },
+    { limits: { ...groupLimits, smtpMinuteLimit: 0 } },
+  ]) {
+    body = { ...team, ...change }
+    await assert.rejects(api.updatePermissionGroup(team.id, input), { status: 0 })
+  }
+  body = { ...team, system: true }
+  await assert.rejects(api.createPermissionGroup(input), { status: 0 })
+  body = { ok: false }
+  await assert.rejects(api.deletePermissionGroup(team.id), { status: 0 })
+  body = { ok: true }
+  await api.deletePermissionGroup("a/b")
+  assert.equal(fetch.mock.calls.at(-1).arguments[0], "/api/admin/permission-groups/a%2Fb")
+  const count = fetch.mock.callCount()
+  await assert.rejects(api.deletePermissionGroup(".."), { status: 400 })
+  await assert.rejects(api.updatePermissionGroup("", input), { status: 400 })
+  assert.equal(fetch.mock.callCount(), count)
+})
+
+test("mailbox transfer requires all four valid counts, including explicit zeroes", async (t) => {
+  const counts = { importedMessages: 0, externalAccounts: 1, scheduledSends: 2, activeShares: 3 }
+  let body = counts
+  const { fetch } = mockRequest(t, () => Response.json(body))
+  assert.deepEqual(await api.mailboxTransferImpact("mail/box"), counts)
+  assert.equal(fetch.mock.calls[0].arguments[0], "/api/admin/mailboxes/mail%2Fbox/transfer-impact")
+  for (const key of Object.keys(counts)) {
+    for (const value of [undefined, null, "0", -1, 0.5, Number.MAX_SAFE_INTEGER + 1]) {
+      body = { ...counts, [key]: value }
+      await assert.rejects(api.mailboxTransferImpact("box"), { status: 0 })
+    }
+  }
+})
+
+test("admin mailbox writes confirm ownership, quota, address, status and deletion", async (t) => {
+  const input = { domainId: "domain", userId: "owner", localPart: " Team ", displayName: " Inbox ", quotaMb: 0 }
+  const row = { ...input, id: "box", localPart: "team", address: "team@example.org", displayName: "Inbox", status: "active" }
+  let body = row
+  const { fetch } = mockRequest(t, () => Response.json(body))
+  assert.deepEqual(await api.createMailbox(input), row)
+  assert.deepEqual(await api.updateMailbox(row.id, { quotaMb: 0 }), row)
+  for (const change of [{ userId: "other" }, { quotaMb: 1024 }, { status: "disabled" }, { displayName: "Other" }]) {
+    await assert.rejects(api.updateMailbox(row.id, change), { status: 0 })
+    body = { ...row, ...change }
+    await assert.rejects(api.createMailbox(input), { status: 0 })
+    body = row
+  }
+  await assert.rejects(api.updateMailbox("other", {}), { status: 0 })
+  await assert.rejects(api.createMailbox({ ...input, domainId: "another" }), { status: 0 })
+  await assert.rejects(api.createMailbox({ ...input, localPart: "another" }), { status: 0 })
+  body = { items: [row] }
+  assert.deepEqual(await api.mailboxes(), body)
+  for (const items of [[row, row], [{ ...row, userId: "" }], [{ ...row, address: "another@example.org" }]]) {
+    body = { items }
+    await assert.rejects(api.mailboxes(), { status: 0 })
+  }
+  body = { ok: false }
+  await assert.rejects(api.deleteMailbox(row.id), { status: 0 })
+  body = { ok: true }
+  assert.deepEqual(await api.deleteMailbox(row.id), body)
+  const count = fetch.mock.callCount()
+  await assert.rejects(api.deleteMailbox(".."), { status: 400 })
+  await assert.rejects(api.mailboxTransferImpact(""), { status: 400 })
+  assert.equal(fetch.mock.callCount(), count)
+})
+
+test("queue pages bind actionable rows to the requested page, filters and task identity", async (t) => {
+  const row = {
+    id: "job", queueType: "send", status: "failed", attemptCount: 1, maxAttempts: 3,
+    createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-01T01:00:00Z",
+    cancelable: true, retryable: true, payloadAvailable: true, inFlight: false,
+  }
+  const page = { items: [row], page: 1, limit: 50, hasMore: false, totalCount: 1 }
+  let reply
+  mockRequest(t, () => Response.json(reply))
+  const read = () => api.adminDeliveryQueue({ queueId: " job ", queueType: "send", status: "failed" })
+  for (reply of [
+    null, {}, { ...page, items: [null] }, { ...page, page: 2 }, { ...page, limit: 1 },
+    { ...page, hasMore: "false" }, { ...page, totalCount: -1 }, { ...page, items: [row, row] },
+    ...[
+      { id: "different" }, { queueType: "telegram" }, { status: "pending" }, { attemptCount: -1 },
+      { updatedAt: null }, { lastError: {} }, { retryable: 1 }, { cancelable: "true" },
+      { inFlight: true }, { retryBlockedReason: "outcome_unknown" }, { payloadAvailable: false },
+    ].map((patch) => ({ ...page, items: [{ ...row, ...patch }] })),
+  ]) await assert.rejects(read(), { status: 0 })
+  reply = page
+  assert.deepEqual(await read(), page)
+  reply = { ...page, totalCount: 2, items: [row, { ...row, queueType: "webhook" }] }
+  assert.deepEqual(await api.adminDeliveryQueue({ queueId: "job" }), reply)
+  // The count and page reads can race a worker. A changed count is not an identity mismatch.
+  reply = { ...page, totalCount: 0 }
+  assert.deepEqual(await read(), reply)
+})
+
+test("alias receipts preserve the selected domain, source and ordered list of destinations", async (t) => {
+  const row = {
+    id: "alias", domainId: "domain", source: "sales@example.org",
+    destination: "a@example.org,b+team@example.org", enabled: true,
+  }
+  const input = { domainId: row.domainId, source: " Sales ", destination: " A@example.org, B+Team@EXAMPLE.ORG ", enabled: true }
+  let body = row
+  mockRequest(t, () => Response.json(body))
+  assert.deepEqual(await api.createAlias(input), row)
+  assert.deepEqual(await api.createAlias({ ...input, source: "SALES@example.org" }), row)
+  for (const change of [
+    { domainId: "other" }, { source: "s@example.org" }, { destination: "a@example.org" },
+    { destination: "b+team@example.org,a@example.org" }, { enabled: false },
+  ]) {
+    body = { ...row, ...change }
+    await assert.rejects(api.createAlias(input), { status: 0 })
+  }
+  body = { ...row, source: "invalid", destination: "", enabled: false }
+  assert.deepEqual(await api.updateAlias(row.id, { enabled: false }), body)
+  await assert.rejects(api.updateAlias("other", { enabled: false }), { status: 0 })
+  await assert.rejects(api.updateAlias(row.id, { enabled: true }), { status: 0 })
+  body = { items: [body] }
+  assert.deepEqual(await api.aliases(), body)
+  body = { items: [row, row] }
+  await assert.rejects(api.aliases(), { status: 0 })
+  body = { ok: false }
+  await assert.rejects(api.deleteAlias(row.id), { status: 0 })
+  body = { ok: true }
+  assert.deepEqual(await api.deleteAlias(row.id), body)
+})
+
+test("notification pages preserve legacy reads and encode unread cursors with cancellation", async (t) => {
+  const item = {
+    id: "notice-1",
+    type: "mailbox_share_created",
+    title: "Share",
+    body: "New share",
+    createdAt: "2026-03-01T00:00:00Z",
+    data: {},
+  }
+  let response = { items: [item] }
+  const { fetch } = mockRequest(t, async () => Response.json(response))
+  assert.deepEqual(await api.notifications(), response)
+  assert.equal(fetch.mock.calls[0].arguments[0], "/api/me/notifications")
+  const options = { unread: true, limit: 5, cursor: "next+/=" }
+  response = { items: [item], nextCursor: "after", unreadCount: 12 }
+  assert.deepEqual(await api.notifications(options), response)
+  const url = new URL(fetch.mock.calls[1].arguments[0], "https://example.org")
+  assert.deepEqual(Object.fromEntries(url.searchParams), {
+    unread: "true",
+    limit: "5",
+    cursor: "next+/=",
+  })
+  await assert.rejects(api.notifications({ ...options, signal: AbortSignal.abort() }), {
+    name: "AbortError",
+  })
+  assert.equal(fetch.mock.callCount(), 2)
+  for (const bad of [
+    null,
+    { items: [item, item] },
+    { items: [{ ...item, id: "bad/id" }] },
+    { items: [{ ...item, title: 1 }] },
+    { items: [item], unreadCount: 0 },
+    { items: [], unreadCount: -1 },
+    { items: [item], nextCursor: options.cursor },
+    { items: [], nextCursor: "next" },
+  ]) {
+    response = bad
+    await assert.rejects(api.notifications(options), { status: 0 })
+  }
+})
+
+test("notification read receipts only acknowledge explicit distinct IDs and bounded counts", async (t) => {
+  let response = { ok: true }
+  const { fetch } = mockRequest(t, async () => Response.json(response))
+  const ids = ["notice-1", "notice-2"]
+  assert.deepEqual(await api.readNotification(ids[0]), response)
+  assert.equal(fetch.mock.calls[0].arguments[0], "/api/me/notifications/notice-1/read")
+  for (const invalid of [
+    [],
+    [ids[0], ids[0]],
+    ["bad/path"],
+    Array.from({ length: 101 }, (_, i) => "n" + i),
+  ]) {
+    await assert.rejects(api.readNotifications(invalid))
+  }
+  await assert.rejects(api.readNotification(".."))
+  assert.equal(fetch.mock.callCount(), 1)
+  response = { ok: true, updated: 1, unreadCount: 4 }
+  assert.deepEqual(await api.readNotifications(ids), response)
+  const [path, init] = fetch.mock.calls[1].arguments
+  assert.equal(path, "/api/me/notifications/read")
+  assert.equal(init.method, "POST")
+  assert.deepEqual(JSON.parse(init.body), { ids })
+  for (const bad of [
+    null,
+    { ok: true },
+    { ...response, updated: 3 },
+    { ...response, updated: 0.5 },
+    { ...response, unreadCount: -1 },
+    { ...response, ok: false },
+  ]) {
+    response = bad
+    await assert.rejects(api.readNotifications(ids), { status: 0 })
+  }
+  await assert.rejects(api.readNotification(ids[1]), { status: 0 })
+})
+
+test("admin branding writes require explicit success and valid pack metadata", async (t) => {
+  const pack = { ok: true, version: "v1", files: 1, bytes: 0, durationMs: 0 }
+  let body
+  const { fetch } = mockRequest(t, () => body ? Response.json(body) : new Response(null, { status: 204 }))
+  for (body of [undefined, {}, { ok: false }]) {
+    await assert.rejects(api.deleteFavicon(), { status: 0 })
+    await assert.rejects(api.uploadFavicon(new File([], "sample.ico")), { status: 0 })
+    await assert.rejects(api.updateSenderLogoPack(), { status: 0 })
+  }
+  for (const patch of [{ version: "" }, { files: 0 }, { bytes: -1 }, { durationMs: null }]) {
+    body = { ...pack, ...patch }
+    await assert.rejects(api.updateSenderLogoPack(), { status: 0 })
+  }
+  body = pack
+  assert.deepEqual(await api.updateSenderLogoPack(), pack)
+  body = { ok: true }
+  await api.uploadFavicon(new File([], "sample.ico"))
+  const upload = fetch.mock.calls.at(-1).arguments[1]
+  assert.equal(upload.body.get("file").name, "sample.ico")
+  assert.equal(upload.headers["Content-Type"], undefined)
 })

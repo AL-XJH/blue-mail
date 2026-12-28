@@ -20,7 +20,7 @@ import (
 var japanesePromoCodeSuffix = regexp.MustCompile(`(?:クーポン|プロモ(?:ーション)?|割引|紹介|招待|キャンペーン|ポイント|ギフト|特典|商品|シリアル|郵便|エラー|二次元)\s*コード\s*[:：]?\s*$`)
 
 var (
-	verificationKeywordPattern = regexp.MustCompile(`(?i)(验证码|校验码|动态码|安全码|确认码|绑定确认|输入以下数字|填写以下数字|输入此数字|一次性(?:代码|密码|验证码|口令)|临时(?:代码|密码|验证码|口令)|登录(?:代码|密码|码)|认证代码|verification\s*code|verify\s*code|confirmation\s*code|single[\s-]?use\s*code|security\s*code|login\s*code|sign[\s-]?in\s*code|authentication\s*code|passcode|認証コード|確認コード|セキュリティコード|ログインコード|サインインコード|ワンタイム(?:パスワード|コード)|一時(?:パスワード|コード|認証コード|確認コード|ログインコード)|コード|one[\s-]?time\s*(?:code|password)|\botp\b)`)
+	verificationKeywordPattern = regexp.MustCompile(`(?i)(验证码|校验码|动态码|安全码|确认码|驗證碼|校驗碼|動態碼|安全碼|確認碼|一次性密碼|登入碼|绑定确认|输入以下数字|填写以下数字|输入此数字|一次性(?:代码|密码|验证码|口令)|临时(?:代码|密码|验证码|口令)|登录(?:代码|密码|码)|认证代码|verification\s*code|verify\s*code|confirmation\s*code|single[\s-]?use\s*code|security\s*code|login\s*code|sign[\s-]?in\s*code|authentication\s*code|passcode|認証コード|確認コード|セキュリティコード|ログインコード|サインインコード|ワンタイム(?:パスワード|コード)|一時(?:パスワード|コード|認証コード|確認コード|ログインコード)|コード|one[\s-]?time\s*(?:code|password)|\byour\s+code\s+is\b|\botp\b)`)
 	// 有些服务把说明写成一句话，验证码放在句末：
 	// "Please enter the code to verify your account. 264248"
 	// 通用窗口只有 24 字，够不到句末数字；只在明确的
@@ -52,14 +52,39 @@ const (
 	verificationWindow = 24
 )
 
-// URL 参数或标识符里的数字不算验证码（?code=8800 / /8800.html / user@abc12）。
-const verificationGlueChars = "/=-_.%&?@<>#'+"
+// 邮箱本地部分也可能从数字开始，例如 123456+tag@example.org。
+// 只检查当前地址，后面另附的联系邮箱不能使真实验证码失效。
+var verificationMailboxSuffix = regexp.MustCompile(`(?i)^[a-z0-9._%+-]+@`)
+var verificationBusinessPrefix = regexp.MustCompile(`(?i)\b(?:promo(?:tional|tion)?|coupon|discount|zip|postal|error|qr)\s+code\s*[:：]?\s*$`)
 
-func gluedToURL(window string, index int) bool {
-	if index <= 0 {
+func verificationInMailbox(line string, index int) bool {
+	return verificationMailboxSuffix.MatchString(line[index:min(len(line), index+320)])
+}
+
+// 默认排除紧挨 URL 和标识符分隔符的候选。仅在关键词紧接等号或
+// 短横线时放行，例如「验证码=857149」，链接里的关键词已在入口排除。
+func skipVerificationCandidate(line string, index, keywordEnd int) bool {
+	if verificationInMailbox(line, index) {
+		return true
+	}
+	if index == 0 {
 		return false
 	}
-	return strings.ContainsRune(verificationGlueChars, rune(window[index-1]))
+	prev := line[index-1]
+	if index == keywordEnd+1 && (prev == '=' || prev == '-') {
+		return false
+	}
+	return strings.ContainsRune("/=-_.%&?@<>#'+", rune(prev))
+}
+
+func skipVerificationKeyword(line string, start int) bool {
+	// 关键词可能在查询参数名或路径中间（例如 ?login-otp=...）。
+	prefix := line[max(0, start-320):start]
+	prefix = prefix[strings.LastIndexAny(prefix, " \t<>()\"',;，。；、！？：")+1:]
+	if strings.ContainsAny(prefix, "/?&#=@") {
+		return true
+	}
+	return verificationInMailbox(line, start)
 }
 
 // clipRunes 只取前 limit 个 rune，避免对整行后缀做正则扫描。
@@ -77,15 +102,15 @@ func clipRunes(s string, limit int) string {
 	return s
 }
 
-func codeInWindow(rest string) string {
+func codeInWindow(line string, start int) string {
 	// 匹配起点不超过窗口，最长验证码 8 位，再多留 1 个字符供 \b 判断右边界。
-	rest = clipRunes(rest, verificationWindow+9)
+	rest := clipRunes(line[start:], verificationWindow+9)
 	// 先匹配 3~4 位分组码（1234-5678 / 501-126），不能先被裸数字截走前半段。
 	for _, loc := range verificationGroupedPattern.FindAllStringSubmatchIndex(rest, -1) {
 		if utf8.RuneCountInString(rest[:loc[2]]) > verificationWindow {
 			break
 		}
-		if !gluedToURL(rest, loc[2]) {
+		if !skipVerificationCandidate(line, start+loc[2], start) {
 			return verificationDashSpacePattern.ReplaceAllString(rest[loc[2]:loc[3]], "-")
 		}
 	}
@@ -93,7 +118,7 @@ func codeInWindow(rest string) string {
 		if utf8.RuneCountInString(rest[:loc[2]]) > verificationWindow {
 			break
 		}
-		if !gluedToURL(rest, loc[2]) {
+		if !skipVerificationCandidate(line, start+loc[2], start) {
 			// 4+4 分组码单独被 numeric 截到前 4 位时，回退让 grouped 处理。
 			if strings.HasPrefix(rest[loc[3]:], "-") {
 				continue
@@ -106,7 +131,7 @@ func codeInWindow(rest string) string {
 			break
 		}
 		code := rest[loc[2]:loc[3]]
-		if strings.ContainsAny(code, "0123456789") && !gluedToURL(rest, loc[2]) {
+		if strings.ContainsAny(code, "0123456789") && !skipVerificationCandidate(line, start+loc[2], start) {
 			return code
 		}
 	}
@@ -115,7 +140,7 @@ func codeInWindow(rest string) string {
 			break
 		}
 		code := rest[loc[2]:loc[3]]
-		if strings.ContainsAny(code, "0123456789") && !gluedToURL(rest, loc[2]) {
+		if strings.ContainsAny(code, "0123456789") && !skipVerificationCandidate(line, start+loc[2], start) {
 			return code
 		}
 	}
@@ -153,7 +178,7 @@ func verificationStandaloneCode(line string) string {
 func hasVerificationHint(line string) bool {
 	for i, c := range line {
 		switch c {
-		case '码', 'ſ':
+		case '码', '碼', 'ſ':
 			return true
 		case '确', '数', '口', 'コ', 'パ':
 			suffix := line[i:]
@@ -177,13 +202,50 @@ func hasVerificationHint(line string) bool {
 	return false
 }
 
+// 邮件表格会在每个单元格之间插入空格。只合并完整的六位等宽分组，
+// 不能从电话号码或更长的编号里截出两组。先保留整行上下文，再走邮箱、
+// URL 和促销词排除规则。每行独立处理，不跨段拼接数字。
+var verificationDigitGroups = regexp.MustCompile(`\b[0-9]+(?:[\p{Zs}\t]+[0-9]+)+\b`)
+
+const fullWidthDigitPrefix = "\xef\xbc" // 全角数字 U+FF10 到 U+FF19 的 UTF-8 前缀
+
+func normalizeVerificationDigits(line string) string {
+	if strings.Contains(line, fullWidthDigitPrefix) {
+		line = strings.Map(func(r rune) rune {
+			if r >= '０' && r <= '９' {
+				return '0' + r - '０'
+			}
+			return r
+		}, line)
+	}
+	if len(line) < 7 || !verificationDigitGroups.MatchString(line) {
+		return line
+	}
+	return verificationDigitGroups.ReplaceAllStringFunc(line, func(group string) string {
+		if len(group) > 64 {
+			return group
+		}
+		fields := strings.Fields(group)
+		if len(fields) != 2 && len(fields) != 3 && len(fields) != 6 {
+			return group
+		}
+		for _, field := range fields {
+			if len(field) != 6/len(fields) {
+				return group
+			}
+		}
+		return strings.Join(fields, "")
+	})
+}
+
 // 正文优先、主题兜底：主题里常出现日期、期号这类数字，
 // 真正的验证码基本都在正文那句「验证码：xxxx」里。
 func extractVerificationCode(subject, text string) string {
 	// 先截断正文再拼主题，否则长正文会把末尾的主题（兜底来源）整体截掉。
 	text = clipRunes(text, verificationScanLimit)
 	const digits = "0123456789"
-	if !strings.ContainsAny(text, digits) && !strings.ContainsAny(subject, digits) {
+	if !strings.ContainsAny(text, digits) && !strings.ContainsAny(subject, digits) &&
+		!strings.Contains(text, fullWidthDigitPrefix) && !strings.Contains(subject, fullWidthDigitPrefix) {
 		return ""
 	}
 	for _, part := range []string{text, subject} {
@@ -192,7 +254,12 @@ func extractVerificationCode(subject, text string) string {
 		for line := range strings.SplitSeq(strings.TrimSpace(part), "\n") {
 			index++
 			line = strings.TrimSuffix(line, "\r")
-			if !hasVerificationHint(line) {
+			hint := hasVerificationHint(line)
+			if !hint && (keywordLine < 0 || index-keywordLine > verificationStandaloneLines) {
+				continue
+			}
+			line = normalizeVerificationDigits(line)
+			if !hint {
 				if code := standaloneAfterKeyword(keywordLine, index, line); code != "" {
 					return code
 				}
@@ -200,25 +267,26 @@ func extractVerificationCode(subject, text string) string {
 			}
 			hasDigits := strings.ContainsAny(line, digits)
 			if hasDigits {
-				for _, loc := range verificationInstructionPattern.FindAllStringSubmatchIndex(line, -1) {
-					// 链接路径里的数字（https://example.com/v/12345678）不是验证码。
-					if !gluedToURL(line, loc[2]) {
-						return line[loc[2]:loc[3]]
-					}
-				}
-				for _, loc := range verificationCodeFirstPattern.FindAllStringSubmatchIndex(line, -1) {
-					if !gluedToURL(line, loc[2]) {
+				for _, pattern := range []*regexp.Regexp{verificationInstructionPattern, verificationCodeFirstPattern} {
+					for _, loc := range pattern.FindAllStringSubmatchIndex(line, -1) {
+						// 说明句与前置数字都不能截取邮箱、链接或上一个业务编号。
+						if skipVerificationCandidate(line, loc[2], -1) || verificationBusinessPrefix.MatchString(line[max(0, loc[2]-64):loc[2]]) {
+							continue
+						}
 						return line[loc[2]:loc[3]]
 					}
 				}
 			}
 			for _, loc := range verificationKeywordPattern.FindAllStringIndex(line, -1) {
+				if skipVerificationKeyword(line, loc[0]) {
+					continue
+				}
 				if strings.HasSuffix(line[:loc[1]], "コード") && japanesePromoCodeSuffix.MatchString(line[:loc[1]]) {
 					continue
 				}
 				keywordLine = index
 				if hasDigits {
-					if code := codeInWindow(line[loc[1]:]); code != "" {
+					if code := codeInWindow(line, loc[1]); code != "" {
 						return code
 					}
 				}

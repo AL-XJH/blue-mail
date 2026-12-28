@@ -585,3 +585,168 @@ func TestBackupDriveOAuthStartRejectsConcurrentBinding(t *testing.T) {
 		t.Fatal("stale start replaced the existing state", err)
 	}
 }
+
+func TestBackupDriveRefreshClientRotationAtVaultWrite(t *testing.T) {
+	a, ids := backupDriveRefreshFixture(t)
+	ctx := t.Context()
+	vault, _, err := a.loadBackupDestinationState(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rotate := bindTestDriveClient(t, a, vault)
+	_, before, err := a.loadBackupDestinationState(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Rotate after the last preflight read, immediately before the write. The
+	// clock hook also covers an autocommit write without an explicit Begin.
+	var changed atomic.Bool
+	change := func() {
+		if changed.CompareAndSwap(false, true) {
+			rotate()
+		}
+	}
+	worker := interleaveBeforeTransaction(t, a, change)
+	worker.setNow(func() time.Time { change(); return time.Now() })
+	var calls atomic.Int32
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]any{"access_token": "late-access", "refresh_token": "late-refresh", "token_type": "Bearer", "expires_in": 3600})
+	}))
+	defer server.Close()
+	worker.backupDriveOAuthClient = backupDriveTLSClient(t, server)
+	token, err := worker.backupDriveToken(ctx, ids[0])
+	if token != "" || !errors.Is(err, errBackupDriveOAuth) || calls.Load() != 1 || !changed.Load() {
+		t.Fatalf("refresh calls=%d rotation=%v error=%v", calls.Load(), changed.Load(), err)
+	}
+	if _, after, err := a.loadBackupDestinationState(ctx); err != nil || after != before {
+		t.Fatal("stale refresh changed the destination vault", err)
+	}
+}
+
+func TestBackupDriveRefreshPersistsRotationOnCancellation(t *testing.T) {
+	for _, source := range []string{"environment", "database"} {
+		t.Run(source, func(t *testing.T) {
+			a, ids := backupDriveRefreshFixture(t)
+			stopTestWorkers(a)
+			vault, _, err := a.loadBackupDestinationState(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if source == "database" {
+				bindTestDriveClient(t, a, vault)
+			}
+			fingerprint := backupTargetFingerprint(vault.Items[0])
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var calls atomic.Int32
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				n := calls.Add(1)
+				if err := r.ParseForm(); err != nil {
+					t.Error(err)
+				}
+				want := ids[0] + "_refresh"
+				if n == 2 {
+					want = "rotated-refresh"
+				}
+				if r.Form.Get("refresh_token") != want {
+					t.Error("refresh reused an obsolete grant")
+				}
+				w.Header().Set("Content-Type", "application/json")
+				json.NewEncoder(w).Encode(map[string]any{"access_token": "fresh-access", "refresh_token": "rotated-refresh", "token_type": "Bearer", "expires_in": 3600})
+			}))
+			defer server.Close()
+			a.backupDriveOAuthClient = backupDriveTLSClient(t, server)
+			// Cancel after the provider returned the replacement, just before SQL.
+			a.setNow(func() time.Time { cancel(); return time.Now() })
+			token, err := a.backupDriveToken(ctx, ids[0], fingerprint)
+			a.setNow(time.Now)
+			if ctx.Err() == nil || token != "" || err == nil || calls.Load() != 1 {
+				t.Fatalf("cancelled refresh calls=%d error=%v", calls.Load(), err)
+			}
+			after, raw, err := a.loadBackupDestinationState(t.Context())
+			if err != nil || after.Items[0].Credentials.DriveRefreshToken != "rotated-refresh" || strings.Contains(raw, "rotated-refresh") || backupTargetFingerprint(after.Items[0]) != fingerprint {
+				t.Fatal("lost rotated grant on cancellation", err)
+			}
+			if token, err := a.backupDriveToken(t.Context(), ids[0], fingerprint); err != nil || token != "fresh-access" || calls.Load() != 2 {
+				t.Fatal("next refresh failed", err)
+			}
+		})
+	}
+}
+
+func TestBackupDriveRefreshSavesRotationWhenDestinationIsDisabledInFlight(t *testing.T) {
+	a, ids := backupDriveRefreshFixture(t)
+	client := backupLoggedInAdmin(t, a)
+	configure := func(disabled bool) {
+		t.Helper()
+		_, raw, err := a.loadBackupDestinationState(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		code := client.do(http.MethodPost, "/api/admin/backups/destinations/"+ids[0], map[string]any{
+			"type": "drive", "name": ids[0], "drive": map[string]any{}, "revision": backupRevision(raw), "disabled": disabled,
+		}, nil)
+		if code != http.StatusOK {
+			t.Fatal("destination update", code)
+		}
+	}
+	arrived, proceed := make(chan struct{}), make(chan struct{})
+	var calls atomic.Int32
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseForm(); err != nil {
+			t.Error("parse refresh form", err)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if calls.Add(1) == 1 {
+			close(arrived)
+			select {
+			case <-proceed:
+			case <-r.Context().Done():
+				return
+			}
+			fmt.Fprint(w, `{"access_token":"synthetic-first-access","refresh_token":"synthetic-rotated-grant","token_type":"Bearer","expires_in":3600}`)
+			return
+		}
+		if r.Form.Get("refresh_token") != "synthetic-rotated-grant" {
+			w.WriteHeader(http.StatusBadRequest)
+			fmt.Fprint(w, `{"error":"invalid_grant"}`)
+			return
+		}
+		fmt.Fprint(w, `{"access_token":"synthetic-second-access","token_type":"Bearer","expires_in":3600}`)
+	}))
+	defer server.Close()
+	a.backupDriveOAuthClient = backupDriveTLSClient(t, server)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	result := make(chan error, 1)
+	go func() {
+		value, err := a.backupDriveToken(ctx, ids[0])
+		if value != "" {
+			t.Error("disabled destination obtained an access token")
+		}
+		result <- err
+	}()
+	select {
+	case <-arrived:
+	case <-ctx.Done():
+		t.Fatal("refresh did not reach provider", ctx.Err())
+	}
+	configure(true)
+	close(proceed)
+	if err := <-result; !errors.Is(err, errBackupDriveOAuth) {
+		t.Fatal("disabled destination did not reject the caller", err)
+	}
+	vault, _, err := a.loadBackupDestinationState(t.Context())
+	if err != nil || !vault.Items[0].Config.Disabled || vault.Items[0].Credentials.DriveRefreshToken != "synthetic-rotated-grant" || vault.Items[0].Credentials.DriveAccessToken == "synthetic-first-access" {
+		t.Fatal("disabled destination did not retain only the rotated refresh token", err)
+	}
+	if value, err := a.backupDriveToken(t.Context(), ids[0]); value != "" || !errors.Is(err, errBackupDriveOAuth) || calls.Load() != 1 {
+		t.Fatal("disabled destination contacted the provider again", err)
+	}
+	configure(false)
+	if value, err := a.backupDriveToken(t.Context(), ids[0]); value != "synthetic-second-access" || err != nil || calls.Load() != 2 {
+		t.Fatal("re-enabled destination could not refresh", err)
+	}
+}

@@ -439,3 +439,65 @@ func TestTelegramFailureDoesNotOverwriteNewBinding(t *testing.T) {
 		}
 	}
 }
+
+func TestTelegramReceiptFailureDoesNotResendAcceptedMessage(t *testing.T) {
+	for _, name := range []string{"transient", "persistent"} {
+		t.Run(name, func(t *testing.T) {
+			a := newTelegramTestApp(t)
+			user, mb := defaultAdminUserAndMailbox(t, a)
+			cipher, err := a.encryptNotificationSecret(testTelegramBotToken)
+			if err != nil {
+				t.Fatal(err)
+			}
+			now := a.now().UTC()
+			a.setNow(func() time.Time { return now })
+			stamp := queueTimestamp(now)
+			if _, err := a.db.Exec("INSERT INTO telegram_notification_settings(user_id,bot_token_ciphertext,chat_id,enabled,created_at,updated_at) VALUES(?,?,'123',1,?,?)", user.ID, cipher, stamp, stamp); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := a.db.Exec(`INSERT INTO telegram_notification_outbox(id,event_key,user_id,mailbox_id,message_id,rule_id,payload_json,next_attempt_at,created_at,updated_at) VALUES('out','key',?,?,'msg','rule','{"text":"hello"}',?,?,?)`, user.ID, mb.ID, stamp, stamp, stamp); err != nil {
+				t.Fatal(err)
+			}
+			// SQLite RAISE(FAIL) 保留此前的计数写入，可以只让首次回执更新失败。
+			if _, err := a.db.Exec("CREATE TABLE receipt_attempts (n INTEGER)"); err != nil {
+				t.Fatal(err)
+			}
+			guard := "WHEN NOT EXISTS (SELECT 1 FROM receipt_attempts)"
+			if name == "persistent" {
+				guard = ""
+			}
+			if _, err := a.db.Exec("CREATE TRIGGER block_receipt BEFORE UPDATE OF delivered_parts ON telegram_notification_outbox " + guard + " BEGIN INSERT INTO receipt_attempts VALUES(1); SELECT RAISE(FAIL,'private database detail'); END"); err != nil {
+				t.Fatal(err)
+			}
+			var calls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				io.WriteString(w, `{"ok":true,"result":{"message_id":42}}`)
+			}))
+			defer server.Close()
+			a.telegramAPIBaseURL = server.URL
+			for range 2 {
+				if err := a.processDueTelegramNotifications(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				now = now.Add(time.Hour)
+			}
+			var attempts, parts, mid int
+			var delivered bool
+			var reason string
+			if err := a.db.QueryRow("SELECT attempt_count,delivered_parts,telegram_message_id,delivered_at IS NOT NULL,last_error FROM telegram_notification_outbox WHERE id='out' AND lease_token='' AND lease_until IS NULL").Scan(&attempts, &parts, &mid, &delivered, &reason); err != nil {
+				t.Fatal(err)
+			}
+			if calls.Load() != 1 {
+				t.Errorf("sendMessage called %d times", calls.Load())
+			}
+			if name == "persistent" {
+				if delivered || attempts != telegramNotificationMaxAttempts || !strings.Contains(reason, "accepted") || strings.Contains(reason, "private") {
+					t.Errorf("delivered=%v attempts=%d error=%q", delivered, attempts, reason)
+				}
+			} else if !delivered || parts != 1 || attempts != 1 || mid != 42 || reason != "" {
+				t.Errorf("delivered=%v attempts=%d parts=%d id=%d error=%q", delivered, attempts, parts, mid, reason)
+			}
+		})
+	}
+}

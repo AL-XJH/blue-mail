@@ -3,6 +3,8 @@ package app
 import (
 	"database/sql"
 	"errors"
+	"slices"
+	"strings"
 	"testing"
 
 	smtpserver "github.com/emersion/go-smtp"
@@ -47,9 +49,19 @@ func BenchmarkSubmissionReplayEnvelope(b *testing.B) {
 }
 
 func BenchmarkSubmissionNewEnvelope(b *testing.B) {
+	b.Run("without-webhook", func(b *testing.B) { benchmarkSubmissionNewEnvelope(b, false) })
+	b.Run("with-webhook", func(b *testing.B) { benchmarkSubmissionNewEnvelope(b, true) })
+}
+
+func benchmarkSubmissionNewEnvelope(b *testing.B, webhook bool) {
 	a := benchNewApp(b)
 	calls := countDeliverySQL(b, a)
-	a.updateConfig(func(c *Config) { c.SMTPHost = "smtp.example.test" })
+	a.updateConfig(func(c *Config) {
+		c.SMTPHost = "smtp.example.test"
+		if webhook {
+			c.StatusWebhookURL = "https://example.test/status"
+		}
+	})
 	user, mb, err := a.authenticateSubmission(b.Context(), "admin@blue-mail.local", "ChangeMe123!")
 	if err != nil {
 		b.Fatal(err)
@@ -63,6 +75,92 @@ func BenchmarkSubmissionNewEnvelope(b *testing.B) {
 		}
 	}
 	b.ReportMetric(float64(calls.Load())/float64(b.N), "sql/op")
+}
+
+func TestSubmissionBatchesAuditAndIsolatesFailures(t *testing.T) {
+	for _, tc := range []struct {
+		name, trigger         string
+		wantAudits, wantHooks int
+		wantSQL               int64
+	}{
+		{name: "batched", wantAudits: 2, wantHooks: 2, wantSQL: 15},
+		{name: "accepted audit fails", trigger: `CREATE TRIGGER deny_accepted BEFORE INSERT ON send_audit_events
+ WHEN NEW.event='accepted' BEGIN SELECT RAISE(ABORT,'audit unavailable'); END `, wantAudits: 1, wantHooks: 1},
+		{name: "queued webhook fails", trigger: `CREATE TRIGGER deny_queued_hook BEFORE INSERT ON status_webhook_outbox
+ WHEN NEW.event_type='send.queued' BEGIN SELECT RAISE(ABORT,'outbox unavailable'); END `, wantAudits: 2, wantHooks: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := newTestApp(t)
+			calls := countDeliverySQL(t, a)
+			a.updateConfig(func(c *Config) {
+				c.SMTPHost = "smtp.example.test"
+				c.StatusWebhookURL = "https://example.test/status"
+			})
+			s := submissionEnvelopeSession(t, a)
+			const alias, recipient = "alias@blue-mail.local", "recipient@example.test"
+			stamp := queueTimestamp(a.now())
+			if _, err := a.db.Exec(`INSERT INTO aliases(id,domain_id,source,destination,enabled,created_at,updated_at) VALUES(?,?,?,?,1,?,?)`, newID("als"), s.mailbox.DomainID, alias, recipient, stamp, stamp); err != nil {
+				t.Fatal(err)
+			}
+			if tc.trigger != "" {
+				if _, err := a.db.Exec(tc.trigger); err != nil {
+					t.Fatal(err)
+				}
+			}
+			submit := func(to string) error {
+				raw := submissionRaw(s.mailbox.Address, alias, "<batch-audit@example.test>")
+				return a.submitSMTPBytes(t.Context(), s.user, s.mailbox, s.mailbox.Address, []string{to}, []byte(raw))
+			}
+			calls.Store(0)
+			if err := submit(alias); err != nil {
+				t.Fatal(err)
+			}
+			if tc.wantSQL != 0 && calls.Load() != tc.wantSQL {
+				t.Errorf("first submission used %d SQL calls, want %d", calls.Load(), tc.wantSQL)
+			}
+			rows, err := a.db.Query(`SELECT a.event,json_extract(a.recipients_json,'$[0]'),COALESCE(w.event_type,'')
+ FROM send_audit_events a JOIN send_queue q ON q.id=a.queue_id
+ LEFT JOIN status_webhook_outbox w ON w.event_key='audit:'||a.id
+ AND json_extract(w.payload_json,'$.data.id')=a.id
+ AND json_extract(w.payload_json,'$.data.recipients[0]')=json_extract(a.recipients_json,'$[0]')
+ ORDER BY a.created_at,a.id`)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer rows.Close()
+			var events []string
+			hooks := 0
+			for rows.Next() {
+				var event, rcpt, hook string
+				if err := rows.Scan(&event, &rcpt, &hook); err != nil {
+					t.Fatal(err)
+				}
+				wantRecipient := recipient
+				if event == sendAuditAccepted {
+					wantRecipient = alias
+				}
+				if rcpt != wantRecipient || (hook != "" && hook != "send."+event) {
+					t.Fatalf("event=%s recipient=%q hook=%q", event, rcpt, hook)
+				}
+				events = append(events, event)
+				hooks += boolInt(hook != "")
+			}
+			if err := rows.Err(); err != nil {
+				t.Fatal(err)
+			}
+			if want := []string{sendAuditQueued, sendAuditAccepted}[:tc.wantAudits]; !slices.Equal(events, want) || hooks != tc.wantHooks {
+				t.Fatalf("audits=%v hooks=%d, want %v and %d hooks", events, hooks, want, tc.wantHooks)
+			}
+			calls.Store(0)
+			if err := submit(alias); err != nil || calls.Load() != 1 {
+				t.Fatalf("same envelope replay used %d SQL calls, err=%v", calls.Load(), err)
+			}
+			var smtpErr *smtpserver.SMTPError
+			if err := submit(recipient); !errors.As(err, &smtpErr) || smtpErr.Code != 554 {
+				t.Fatalf("expanded address was accepted as an original RCPT, err=%v", err)
+			}
+		})
+	}
 }
 
 func TestSubmissionReplayHistoryAndLegacyEnvelope(t *testing.T) {
@@ -165,4 +263,53 @@ func BenchmarkSubmissionLocalReplay(b *testing.B) {
 		submit()
 	}
 	b.ReportMetric(float64(calls.Load())/float64(b.N), "sql/op")
+}
+
+func BenchmarkSubmissionClearedReceipt(b *testing.B) {
+	a, ctx, mb := benchSeed(b, 1)
+	calls := countDeliverySQL(b, a)
+	if _, err := a.db.Exec(`INSERT INTO send_audit_events(id,queue_id,mailbox_id,sent_message_id,source,event,status,recipients_json,created_at)
+ VALUES ('origin','relay',?,'bench-msg-0','submission','accepted','queued','["one@example.test"]','2025'),
+ ('done','relay',?,'bench-msg-0','submission','delivered','delivered','[]','2025')`, mb, mb); err != nil {
+		b.Fatal(err)
+	}
+	if _, err := a.db.Exec(`WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<20000)
+ INSERT INTO send_audit_events(id,queue_id,mailbox_id,sent_message_id,source,event,status,created_at)
+ SELECT 'audit-'||i,'queue-'||i,?,'copy-'||i,'submission','delivered','delivered','2026' FROM seq`, mb); err != nil {
+		b.Fatal(err)
+	}
+	calls.Store(0)
+	for b.Loop() {
+		envelope, found, err := a.clearedSubmissionReceipt(ctx, mb, "<bench-0@example.test>")
+		if err != nil || !found || envelope.String != `["one@example.test"]` {
+			b.Fatalf("receipt found=%t err=%v", found, err)
+		}
+	}
+	b.ReportMetric(float64(calls.Load())/float64(b.N), "sql/op")
+}
+
+func TestSubmissionClearedReceiptSeeksSentCopy(t *testing.T) {
+	a, ctx, mb := benchSeed(t, 1)
+	calls := countDeliverySQL(t, a)
+	const mid = "<bench-0@example.test>"
+	plan := adminDeliveryQueuePlan(t, a, a.clearedSubmissionReceiptSQL(), mb, mid)
+	if !strings.Contains(plan, "(mailbox_id=? AND message_id=?)") || !strings.Contains(plan, "(sent_message_id=? AND mailbox_id=? AND source=?)") {
+		t.Fatalf("expected Message-ID then copy lookup: %s", plan)
+	}
+	if _, err := a.db.Exec(`INSERT INTO send_audit_events(id,queue_id,mailbox_id,sent_message_id,source,event,status,created_at)
+ VALUES ('wrong','other','other-mailbox','bench-msg-0','submission','delivered','delivered','2027'),
+ ('partial','old',?,'bench-msg-0','submission','delivered','delivered','2026')`, mb); err != nil {
+		t.Fatal(err)
+	}
+	calls.Store(0)
+	envelope, found, err := a.clearedSubmissionReceipt(ctx, mb, mid)
+	if err != nil || !found || envelope.Valid || calls.Load() != 1 {
+		t.Fatalf("missing original envelope found=%t valid=%t sql=%d err=%v", found, envelope.Valid, calls.Load(), err)
+	}
+	if _, err := a.db.Exec("DELETE FROM send_audit_events WHERE id='partial'"); err != nil {
+		t.Fatal(err)
+	}
+	if _, found, err := a.clearedSubmissionReceipt(ctx, mb, mid); err != nil || found {
+		t.Fatalf("unrelated receipt found=%t err=%v", found, err)
+	}
 }

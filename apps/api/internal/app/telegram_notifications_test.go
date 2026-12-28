@@ -586,7 +586,7 @@ func TestTelegramNotificationCarriesVerificationCodeButton(t *testing.T) {
 	mu.Lock()
 	defer mu.Unlock()
 	text, _ := delivered["text"].(string)
-	if !strings.HasPrefix(text, "<b>您的临时 ChatGPT 验证码</b>\n<code>ChatGPT</code>\n<blockquote>") {
+	if !strings.HasPrefix(text, "<b>您的临时 ChatGPT 验证码</b>\nChatGPT\n\n<blockquote>") {
 		t.Fatalf("卡片应为标题、发件人、正文引用块: %q", text)
 	}
 	if !strings.Contains(text, "输入此临时验证码以继续：857149") {
@@ -734,5 +734,33 @@ func TestTelegramManualResendCooldownHint(t *testing.T) {
 	var count int
 	if err := a.db.QueryRow("SELECT COUNT(*) FROM telegram_notification_outbox WHERE message_id=?", id).Scan(&count); err != nil || count != 2 {
 		t.Fatalf("count=%d err=%v", count, err)
+	}
+}
+
+func TestTelegramCompactPreviewLineBreaks(t *testing.T) {
+	cjk := strings.Repeat("文", 15)
+	text := strings.Repeat("x", 30)
+	for _, tc := range []struct{ name, first, second string }{
+		{"closing punctuation", cjk, "好，明天见"},
+		{"closing pair", strings.Repeat("文", 14), "好！”"},
+		{"opening bracket", cjk, "《通知》"},
+		{"accent", text + "ae\u0301", "z"},
+		{"skin tone", text + "👍🏽", "好"},
+		{"joined emoji", text + "👩‍💻", "完成"},
+		{"flag", text + "x", "🇨🇳行程"},
+		{"emoji variation", text + "x", "✈️出发"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := tc.first + tc.second
+			if got := telegramBodyHTML(body, false); got != tc.first+"\n"+tc.second {
+				t.Errorf("compact preview = %q", got)
+			}
+			if got := telegramBodyHTML(body, true); got != body {
+				t.Errorf("expanded text changed: %q", got)
+			}
+			if width := telegramDisplayWidth(tc.first); width > telegramBodyLineMaxColumns {
+				t.Errorf("line width = %d", width)
+			}
+		})
 	}
 }

@@ -159,6 +159,12 @@ func EncodeCell(value any, textual bool, limit int) (Cell, error) {
 }
 
 func (c Cell) Value(limit int) (any, error) {
+	return c.decode(limit, true)
+}
+
+// Validation still decodes and checks every byte, but need not allocate a
+// second copy of a potentially large UTF-8 body for a discarded SQL value.
+func (c Cell) decode(limit int, materialize bool) (any, error) {
 	if !utf8.ValidString(c.Data) {
 		return nil, ErrInvalid
 	}
@@ -173,24 +179,18 @@ func (c Cell) Value(limit int) (any, error) {
 			return nil, ErrInvalid
 		}
 		return c.Data, nil
-	case "binary":
+	case "binary", "utf8":
 		if len(c.Data) > base64.StdEncoding.EncodedLen(limit) {
 			return nil, ErrInvalid
 		}
 		data, err := base64.StdEncoding.Strict().DecodeString(c.Data)
-		if err != nil || len(data) > limit {
+		if err != nil || len(data) > limit || c.Kind == "utf8" && !utf8.Valid(data) {
 			return nil, ErrInvalid
+		}
+		if c.Kind == "utf8" && materialize {
+			return string(data), nil
 		}
 		return data, nil
-	case "utf8":
-		if len(c.Data) > base64.StdEncoding.EncodedLen(limit) {
-			return nil, ErrInvalid
-		}
-		data, err := base64.StdEncoding.Strict().DecodeString(c.Data)
-		if err != nil || len(data) > limit || !utf8.Valid(data) {
-			return nil, ErrInvalid
-		}
-		return string(data), nil
 	case "int":
 		if len(c.Data) > 20 {
 			return nil, ErrInvalid
@@ -272,7 +272,7 @@ func validateRow(columns []Column, values []Cell, limit int) error {
 		return ErrInvalid
 	}
 	for i, cell := range values {
-		value, err := cell.Value(limit)
+		value, err := cell.decode(limit, false)
 		if err != nil || value == nil && !columns[i].Nullable {
 			return ErrInvalid
 		}
@@ -331,11 +331,12 @@ func Read(ctx context.Context, source io.Reader, limits Limits, onHeader func(He
 	digest := sha256.New()
 	var tables map[string][]Column
 	var total, rows int64
+	var scratch []byte
 	for index := int64(0); ; index++ {
 		if ctx.Err() != nil {
 			return header, rows, ctx.Err()
 		}
-		line, err := readLine(reader, limits.MaxRecordBytes)
+		line, err := readLine(reader, limits.MaxRecordBytes, &scratch)
 		if err != nil {
 			return header, rows, ErrInvalid
 		}
@@ -385,15 +386,25 @@ func Read(ctx context.Context, source io.Reader, limits Limits, onHeader func(He
 	}
 }
 
-func readLine(reader *bufio.Reader, limit int) ([]byte, error) {
-	line := []byte{}
+// The returned bytes are valid until the next read. Read hashes and
+// decodes the entire record before advancing the buffered reader.
+func readLine(reader *bufio.Reader, limit int, scratch *[]byte) ([]byte, error) {
+	line := (*scratch)[:0]
 	for {
 		part, err := reader.ReadSlice('\n')
 		if len(part) > limit-len(line) {
 			return nil, ErrInvalid
 		}
+		if err == nil && len(line) == 0 {
+			return part, nil
+		}
 		line = append(line, part...)
 		if err == nil {
+			// Reuse multi-buffer storage without retaining exceptional records
+			// (up to 128 MiB) for the rest of a long import.
+			if cap(line) <= 1<<20 {
+				*scratch = line
+			}
 			return line, nil
 		}
 		if err != bufio.ErrBufferFull {

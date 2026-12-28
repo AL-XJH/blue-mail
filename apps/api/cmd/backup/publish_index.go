@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"flag"
 	"io"
@@ -76,7 +75,7 @@ func runPublishIndexWithPublisher(ctx context.Context, args []string, stdout io.
 	if err := publishIndex(ctx, *selected, *object, hex.EncodeToString(digest), *size, time.Now().UTC(), key, credentials); err != nil {
 		return errors.New("cannot publish and verify recovery index; preserve the ciphertext receipt and inspect remote state before retry")
 	}
-	if err := json.NewEncoder(stdout).Encode(struct {
+	if err := writeReportJSON(stdout, struct {
 		DestinationID string `json:"destinationId"`
 		ObjectKey     string `json:"objectKey"`
 		IndexState    string `json:"indexState"`

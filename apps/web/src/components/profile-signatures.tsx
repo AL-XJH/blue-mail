@@ -1,4 +1,4 @@
-import { uiMessage, uiText, useLanguage as useUiLanguage } from "@/lib/language"
+import { uiText, useLanguage as useUiLanguage } from "@/lib/language"
 import * as React from "react"
 import { Copy, PencilLine, Trash2 } from "lucide-react"
 import type { Mailbox, MailSignature, SignaturePayload } from "@/lib/api"
@@ -22,7 +22,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog"
 import { ConfirmDialog } from "@/components/confirm-dialog"
-import { type PendingConfirm, Field, EmptyState, MailboxSelect } from "@/components/profile-fields"
+import { Field, EmptyState, MailboxSelect } from "@/components/profile-fields"
 
 const pageSize = 20
 
@@ -77,9 +77,9 @@ export default function SignaturesSection({
   onRetry: () => void
   pending: boolean
   onCreate: (form: SignaturePayload) => Promise<boolean>
-  onUpdate: (id: string, changes: Partial<SignaturePayload>) => Promise<unknown>
+  onUpdate: (id: string, changes: Partial<SignaturePayload>) => Promise<boolean>
   onSetDefault: (id: string) => void
-  onDelete: (id: string) => Promise<unknown>
+  onDelete: (id: string) => Promise<boolean>
 }) {
   useUiLanguage()
 
@@ -122,10 +122,31 @@ export default function SignaturesSection({
   const editing = editor?.original
   const copying = editing?.id === null
   // 设置默认签名会更新同范围所有签名的时间戳，只比较实际字段。副本独立于原记录。
-  const latest = editing && !copying ? items.find((item) => item.id === editing.id) : null
-  const conflict =
-    !!editing && !copying && (!latest || Object.keys(signatureChanges(editing, latest)).length > 0)
-  const [pendingConfirm, setPendingConfirm] = React.useState<PendingConfirm | null>(null)
+  function hasChanged(original: SignatureEditor | null | undefined) {
+    if (!original || original.id === null) return false
+    const latest = items.find((item) => item.id === original.id)
+    return !latest || Object.keys(signatureChanges(original, latest)).length > 0
+  }
+  const conflict = hasChanged(editing)
+  const unavailable = loading || failed || retrying
+  const editDisabled = conflict || ((!copying || !!editor?.isDefault) && unavailable)
+  const [removal, setRemoval] = React.useState<MailSignature | null>(null)
+  const removalWarning = failed
+    ? uiText("签名列表刷新失败，请取消后重试。")
+    : hasChanged(removal)
+      ? uiText("签名已被修改或删除，请取消后重新核对。")
+      : ""
+  async function confirmRemove() {
+    if (!removal || pending || saving.current || unavailable || removalWarning) return
+    saving.current = true
+    try {
+      if (await onDelete(removal.id)) setRemoval(null)
+    } catch {
+      // 删除失败时保留确认框，待列表核对后再重试。
+    } finally {
+      saving.current = false
+    }
+  }
   const editingMailboxId = editor?.mailboxId || "all"
   const editingIsDefault = editor?.isDefault || false
   function resetCreateForm(form: HTMLFormElement) {
@@ -135,7 +156,7 @@ export default function SignaturesSection({
   }
   async function save(event: React.FormEvent<HTMLFormElement>, target?: SignatureEditor) {
     event.preventDefault()
-    if (pending || saving.current || (target && conflict)) return
+    if (pending || saving.current || (target ? editDisabled : isDefault && unavailable)) return
     const element = event.currentTarget
     const form = signatureForm(
       element,
@@ -147,7 +168,7 @@ export default function SignaturesSection({
     try {
       if (target && target.id !== null) {
         const changes = signatureChanges(target, form)
-        if (Object.keys(changes).length) await onUpdate(target.id, changes)
+        if (Object.keys(changes).length && !(await onUpdate(target.id, changes))) return
         setEditor(null)
       } else if (await onCreate(form)) {
         // 副本在独立弹窗中编辑，保留上方新建表单里未保存的签名。
@@ -217,7 +238,9 @@ export default function SignaturesSection({
               />
               <span>{uiText("设为当前范围默认签名")}</span>
             </label>
-            <Button disabled={pending}>{pending ? uiText("保存中...") : uiText("创建签名")}</Button>
+            <Button disabled={pending || (isDefault && unavailable)}>
+              {pending ? uiText("保存中...") : uiText("创建签名")}
+            </Button>
           </form>
         </CardContent>
       </Card>
@@ -304,7 +327,7 @@ export default function SignaturesSection({
                       <Button
                         variant="outline"
                         size="sm"
-                        disabled={pending}
+                        disabled={pending || unavailable}
                         onClick={() => onSetDefault(item.id)}
                       >
                         {uiText("设为默认")}
@@ -337,22 +360,8 @@ export default function SignaturesSection({
                       size="icon"
                       aria-label={uiText("删除签名 {0}", [item.name])}
                       className="size-8 text-destructive"
-                      disabled={pending}
-                      onClick={() =>
-                        setPendingConfirm({
-                          title: uiText("删除签名？"),
-                          description: uiMessage("签名“{0}”将被删除。", [item.name]),
-                          confirmText: "删除签名",
-                          onConfirm: async () => {
-                            try {
-                              await onDelete(item.id)
-                              setPendingConfirm(null)
-                            } catch {
-                              // 删除失败时保留确认框以便重试。
-                            }
-                          },
-                        })
-                      }
+                      disabled={pending || unavailable}
+                      onClick={() => setRemoval(item)}
                     >
                       <Trash2 className="h-4 w-4" />
                     </Button>
@@ -431,6 +440,20 @@ export default function SignaturesSection({
                 />
                 <span>{uiText("设为当前范围默认签名")}</span>
               </label>
+              {(!copying || editingIsDefault) && failed && (
+                <div role="alert" className="flex items-center gap-2 text-sm text-destructive">
+                  {uiText("签名列表加载失败，请重试。")}
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={retrying}
+                    onClick={onRetry}
+                  >
+                    {uiText("重试")}
+                  </Button>
+                </div>
+              )}
               {conflict && (
                 <p role="alert" className="text-sm text-destructive">
                   {uiText("签名已被修改或删除。请先复制要保留的内容，再关闭弹窗核对最新签名。")}
@@ -445,7 +468,7 @@ export default function SignaturesSection({
                 >
                   {uiText("取消")}
                 </Button>
-                <Button disabled={pending || conflict}>
+                <Button disabled={pending || editDisabled}>
                   {pending ? uiText("保存中...") : uiText(copying ? "创建副本" : "保存修改")}
                 </Button>
               </DialogFooter>
@@ -454,16 +477,23 @@ export default function SignaturesSection({
         </DialogContent>
       </Dialog>
       <ConfirmDialog
-        open={!!pendingConfirm}
-        title={pendingConfirm?.title || ""}
-        description={pendingConfirm?.description}
-        confirmText={pendingConfirm?.confirmText || uiText("删除")}
+        open={!!removal}
+        title={uiText("删除签名？")}
+        description={
+          removal
+            ? [uiText("签名“{0}”将被删除。", [removal.name]), removalWarning]
+                .filter(Boolean)
+                .join("\n")
+            : undefined
+        }
+        confirmText={uiText("删除签名")}
         destructive
         pending={pending}
+        confirmDisabled={unavailable || !!removalWarning}
         onOpenChange={(open) => {
-          if (!open) setPendingConfirm(null)
+          if (!open && !saving.current) setRemoval(null)
         }}
-        onConfirm={() => pendingConfirm?.onConfirm()}
+        onConfirm={() => void confirmRemove()}
       />
     </div>
   )

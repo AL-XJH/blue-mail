@@ -51,6 +51,19 @@ func (a *App) backupUploadWorker(ctx context.Context) {
 	}
 }
 
+// Stop before reading the result, and also on panic before the supervisor
+// recovers. Otherwise an abandoned job can renew its lease for a full hour.
+func (a *App) startBackupHeartbeat(parent context.Context, lease backupLease) (context.Context, <-chan string, func()) {
+	ctx, cancel := context.WithTimeout(parent, time.Hour)
+	reason := make(chan string, 1)
+	done := make(chan struct{})
+	go a.monitorBackupUpload(ctx, lease, cancel, reason, done)
+	return ctx, reason, func() {
+		cancel()
+		<-done
+	}
+}
+
 func (a *App) monitorBackupUpload(ctx context.Context, lease backupLease, cancel context.CancelFunc, reason chan<- string, done chan<- struct{}) {
 	defer close(done)
 	ticker := time.NewTicker(time.Second)
@@ -144,7 +157,8 @@ func (a *App) runBackupUpload(parent context.Context, lease backupLease) {
 	// A process can be suspended between claim and dispatch. Check ownership
 	// before the first provider call, without waiting for the heartbeat.
 	store := backupTransferStore{app: a, lease: lease, allowCancellation: true}
-	_, _, job, _, err := store.active(parent)
+	state, err := store.active(parent)
+	job := state.job
 	if err != nil {
 		if errors.Is(err, errBackupConflict) {
 			return
@@ -152,10 +166,8 @@ func (a *App) runBackupUpload(parent context.Context, lease backupLease) {
 		a.log.Warn("failed to load claimed backup job", "job", lease.ID, "error", err)
 		return
 	}
-	ctx, cancel := context.WithTimeout(parent, time.Hour)
-	reason := make(chan string, 1)
-	done := make(chan struct{})
-	go a.monitorBackupUpload(ctx, lease, cancel, reason, done)
+	ctx, reason, stopHeartbeat := a.startBackupHeartbeat(parent, lease)
+	defer stopHeartbeat()
 	var results []storage.Result
 	var retention []backupRetentionResult
 	code := ""
@@ -175,8 +187,7 @@ func (a *App) runBackupUpload(parent context.Context, lease backupLease) {
 		retention = a.runBackupRetention(ctx, lease, job, results)
 	}
 	deadline := errors.Is(ctx.Err(), context.DeadlineExceeded)
-	cancel()
-	<-done
+	stopHeartbeat()
 	select {
 	case why := <-reason:
 		code = why
@@ -346,7 +357,7 @@ func (a *App) guardBackupRecoveryIndex(ctx context.Context, lease backupLease, t
 		return err
 	}
 	store := backupTransferStore{app: a, lease: lease}
-	if _, _, _, _, err := store.active(ctx); err != nil {
+	if _, err := store.active(ctx); err != nil {
 		return err
 	}
 	return ctx.Err()
@@ -357,17 +368,12 @@ func (a *App) finishBackupUpload(ctx context.Context, lease backupLease, results
 retryFinish:
 	for range 5 {
 		retryErr = nil
-		job, raw, err := a.backupReadJob(ctx, lease.ID)
+		state, err := a.activeBackupJob(ctx, lease, true)
 		if err != nil {
 			return err
 		}
-		registry, registryRaw, err := a.backupRegistry(ctx)
-		if err != nil {
-			return err
-		}
-		if job.Status != "running" || job.WorkerToken != lease.Token || registry.Active == nil || registry.Active.ID != lease.ID || registry.Active.Token != lease.Token || !registry.Active.Until.After(a.now()) {
-			return errBackupConflict
-		}
+		job, registry := state.job, state.registry
+		raw, registryRaw := state.rows[backupJobPrefix+job.ID], state.rows[backupRegistryKey]
 		now := a.now().UTC()
 		job.CompletedAt = &now
 		job.Phase = "completed"
@@ -386,7 +392,9 @@ retryFinish:
 		if job.ResumeCount == 0 || len(results) != 0 || code == "" {
 			job.Results = results
 		}
-		if len(retention) > 0 {
+		// Resumes skip retention. Their empty report must preserve cleanup
+		// outcomes from the original attempt, including partial failures.
+		if job.ResumeCount == 0 && len(retention) > 0 {
 			job.Retention = retention[0]
 		}
 		job.ErrorCode = code
@@ -418,26 +426,33 @@ retryFinish:
 			job.Status = "interrupted"
 		}
 		job.WorkerToken = ""
-		// Last-success applies only to the same destination configuration. A
-		// renamed/disabled target retains history; a new endpoint/key does not.
-		vault, vaultRaw, err := a.loadBackupDestinationState(ctx)
-		if err != nil {
-			return err
-		}
+		// Only uploads and snapshots maintain last-success bindings. A
+		// restore or discovery must still settle its lease if destination
+		// configuration could not be loaded during execution.
+		updatesSuccess := backupJobKind(job) != "restore" && backupJobKind(job) != "discover"
+		var vaultRaw string
 		current := map[string]string{}
-		for _, r := range vault.Items {
-			current[r.Config.ID] = backupTargetFingerprint(r)
-		}
-		for id := range registry.Success {
-			if _, ok := current[id]; !ok {
-				delete(registry.Success, id)
+		if updatesSuccess {
+			// A renamed/disabled target retains history; a new endpoint/key does not.
+			vault, raw, err := a.loadBackupDestinationState(ctx)
+			if err != nil {
+				return err
+			}
+			vaultRaw = raw
+			for _, r := range vault.Items {
+				current[r.Config.ID] = backupTargetFingerprint(r)
+			}
+			for id := range registry.Success {
+				if _, ok := current[id]; !ok {
+					delete(registry.Success, id)
+				}
 			}
 		}
 		for _, r := range results {
 			if carried[r.DestinationID] || job.Pruned[r.DestinationID].State != "" {
 				continue
 			}
-			if backupJobKind(job) != "restore" && backupJobKind(job) != "discover" && r.State == "succeeded" && r.CompletedAt != nil {
+			if updatesSuccess && r.State == "succeeded" && r.CompletedAt != nil {
 				for _, t := range job.Targets {
 					if t.ID == r.DestinationID && current[t.ID] == t.Fingerprint {
 						previous := registry.Success[t.ID]

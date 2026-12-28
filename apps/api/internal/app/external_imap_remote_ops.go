@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -769,14 +770,29 @@ type externalIMAPFlagFolder struct {
 	validity uint32
 }
 
+type externalIMAPFlagTarget struct {
+	uid     uint32
+	localID string
+}
+
+type externalIMAPFlagTargets []externalIMAPFlagTarget
+
+func (targets externalIMAPFlagTargets) uids() []uint32 {
+	uids := make([]uint32, len(targets))
+	for i, target := range targets {
+		uids[i] = target.uid
+	}
+	return uids
+}
+
 // externalIMAPRemoteFlagTargets 把本地邮件 ID 翻成远端 (账号, 文件夹, UID)。
 // 只收 storage_mode=local 的账号；requireReadSync=true 时额外要求该账号开了
 // 「同步已读状态」——已读回写是批量噪声，要用户显式打开；星标是用户点一次
 // 就写一次的操作，与移动/删除同级，不受这个开关限制。
 // 只认当前 UID 空间里的映射：UIDVALIDITY 变更后残留的旧行 UID 在新空间里
 // 可能是另一封信，STORE 会把别人标错。
-func (a *App) externalIMAPRemoteFlagTargets(ctx context.Context, messageIDs []string, requireReadSync bool) map[string]map[externalIMAPFlagFolder][]uint32 {
-	targets := map[string]map[externalIMAPFlagFolder][]uint32{}
+func (a *App) externalIMAPRemoteFlagTargets(ctx context.Context, messageIDs []string, requireReadSync bool) map[string]map[externalIMAPFlagFolder]externalIMAPFlagTargets {
+	targets := map[string]map[externalIMAPFlagFolder]externalIMAPFlagTargets{}
 	for start := 0; start < len(messageIDs); start += 200 {
 		end := min(start+200, len(messageIDs))
 		chunk := messageIDs[start:end]
@@ -787,7 +803,7 @@ func (a *App) externalIMAPRemoteFlagTargets(ctx context.Context, messageIDs []st
 			args = append(args, id)
 		}
 		args = append(args, externalIMAPStorageLocal)
-		query := `SELECT em.account_id,em.remote_folder,em.uid_validity,em.uid
+		query := `SELECT em.account_id,em.remote_folder,em.uid_validity,em.uid,em.local_message_id
 			FROM external_imap_messages em JOIN external_imap_accounts a ON a.id=em.account_id
 			LEFT JOIN external_imap_folder_states fs ON fs.account_id=em.account_id AND fs.remote_folder=em.remote_folder
 			WHERE em.local_message_id IN (` + strings.Join(marks, ",") + `)
@@ -799,27 +815,27 @@ func (a *App) externalIMAPRemoteFlagTargets(ctx context.Context, messageIDs []st
 		rows, err := a.db.QueryContext(ctx, query, args...)
 		if err != nil {
 			a.log.Warn("failed to load external imap flag targets", "error", err)
-			return targets
+			return nil
 		}
 		for rows.Next() {
 			var accountID string
 			var folder externalIMAPFlagFolder
-			var uid uint32
-			if err := rows.Scan(&accountID, &folder.name, &folder.validity, &uid); err != nil {
+			var target externalIMAPFlagTarget
+			if err := rows.Scan(&accountID, &folder.name, &folder.validity, &target.uid, &target.localID); err != nil {
 				a.log.Warn("failed to scan external imap flag target", "error", err)
 				rows.Close()
-				return targets
+				return nil
 			}
 			if targets[accountID] == nil {
-				targets[accountID] = map[externalIMAPFlagFolder][]uint32{}
+				targets[accountID] = map[externalIMAPFlagFolder]externalIMAPFlagTargets{}
 			}
-			targets[accountID][folder] = append(targets[accountID][folder], uid)
+			targets[accountID][folder] = append(targets[accountID][folder], target)
 		}
 		err = rows.Err()
 		rows.Close()
 		if err != nil {
 			a.log.Warn("failed to read external imap flag targets", "error", err)
-			return targets
+			return nil
 		}
 	}
 	return targets
@@ -830,50 +846,84 @@ func (a *App) externalIMAPRemoteFlagTargets(ctx context.Context, messageIDs []st
 // 由 handleExternalIMAPMarkRead 直接写远端。远端失败只记日志：本地状态已经
 // 改完，不能让远端不可达把网页操作变成失败。
 func (a *App) externalIMAPSyncReadStateOnServer(ctx context.Context, messageIDs []string, read bool) {
+	a.externalIMAPSyncReadForAccount(ctx, messageIDs, read, "")
+}
+
+// 外部账号视图只回写当前账号的全部有效标签。超时或部分失败均不能声称已同步。
+func (a *App) externalIMAPSyncReadForAccount(ctx context.Context, messageIDs []string, read bool, accountFilter string) bool {
+	return a.syncExternalIMAPFlagWithBudget(ctx, messageIDs, "read", func(base context.Context, ids []string) bool {
+		return a.syncExternalIMAPReadTargets(base, ids, read, accountFilter)
+	})
+}
+
+// 超过请求等待时间只能报告尚未确认，后台仍可在硬上限内完成 STORE。
+func (a *App) syncExternalIMAPFlagWithBudget(ctx context.Context, messageIDs []string, flag string, syncFlag func(context.Context, []string) bool) bool {
 	ids := cleanMessageIDs(messageIDs)
 	if len(ids) == 0 {
-		return
+		return false
 	}
 	// 请求返回后远端写入还要继续（页面不需要等 IMAP），所以剥掉取消信号。
 	// 但必须给这段后台工作自己的硬上限：WithoutCancel 连同 deadline 一起剥掉，
 	// 远端卡住时每个请求都会留下一条永久挂着的拨号/登录。
 	base, cancel := context.WithTimeout(context.WithoutCancel(ctx), externalIMAPReadSyncHardBudget)
-	done := make(chan struct{})
+	done := make(chan bool, 1)
 	go func() {
-		defer close(done)
 		defer cancel()
-		a.externalIMAPSyncReadStateNow(base, ids, read)
+		done <- syncFlag(base, ids)
 	}()
 	select {
-	case <-done:
+	case synced := <-done:
+		return synced
 	case <-time.After(externalIMAPReadSyncBudget):
-		a.log.Warn("external imap read state sync exceeded budget", "messages", len(ids), "read", read)
+		a.log.Warn("external imap flag sync exceeded budget", "messages", len(ids), "flag", flag)
 	case <-ctx.Done():
 	}
+	return false
 }
 
 func (a *App) externalIMAPSyncReadStateNow(ctx context.Context, messageIDs []string, read bool) {
+	a.syncExternalIMAPReadTargets(ctx, messageIDs, read, "")
+}
+
+func (a *App) syncExternalIMAPReadTargets(ctx context.Context, messageIDs []string, read bool, accountFilter string) bool {
 	targets := a.externalIMAPRemoteFlagTargets(ctx, messageIDs, true)
+	synced := false
+	failed := false
 	for accountID, folders := range targets {
+		if accountFilter != "" && accountID != accountFilter {
+			continue
+		}
 		account, err := a.externalIMAPAccountByID(ctx, accountID)
 		if err != nil {
+			failed = true
 			a.log.Warn("external imap read-state sync skipped account", "account", accountID, "error", err)
+			continue
+		}
+		if !account.SyncReadState || account.StorageMode != externalIMAPStorageLocal {
 			continue
 		}
 		client, err := a.externalIMAP.openExternalIMAPClient(ctx, account)
 		if err != nil {
+			failed = true
 			a.log.Warn("external imap read-state sync connection failed", "account", accountID, "error", err)
 			continue
 		}
-		for folder, uids := range folders {
-			if err := setExternalIMAPReadState(withExternalIMAPUIDValidity(ctx, folder.validity), client, folder.name, uids, read); err != nil {
-				a.log.Warn("failed to sync external imap read state", "account", accountID, "folder", folder.name, "messages", len(uids), "error", err)
+		for folder, batch := range folders {
+			if err := setExternalIMAPReadState(withExternalIMAPUIDValidity(ctx, folder.validity), client, folder.name, batch.uids(), read); err != nil {
+				failed = true
+				a.log.Warn("failed to sync external imap read state", "account", accountID, "folder", folder.name, "messages", len(batch), "error", err)
 				continue
 			}
-			a.markExternalIMAPMappingsRead(ctx, accountID, folder.name, folder.validity, uids, read)
+			if err := a.markExternalIMAPMappingsRead(ctx, accountID, folder.name, folder.validity, batch, read); err != nil {
+				failed = true
+				a.log.Warn("failed to save external imap read state", "account", accountID, "folder", folder.name, "error", err)
+				continue
+			}
+			synced = true
 		}
 		_ = client.Close()
 	}
+	return synced && !failed
 }
 
 // externalIMAPSyncStarStateOnServer 把网页里的星标推到外部邮箱。与已读不同，
@@ -883,27 +933,14 @@ func (a *App) externalIMAPSyncStarStateOnServer(ctx context.Context, messageIDs 
 	a.externalIMAPSyncStarForAccount(ctx, messageIDs, starred, "")
 }
 
-func (a *App) externalIMAPSyncStarForAccount(ctx context.Context, messageIDs []string, starred bool, accountFilter string) {
-	ids := cleanMessageIDs(messageIDs)
-	if len(ids) == 0 {
-		return
-	}
-	base, cancel := context.WithTimeout(context.WithoutCancel(ctx), externalIMAPReadSyncHardBudget)
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		defer cancel()
-		a.externalIMAPSyncStarStateNow(base, ids, starred, accountFilter)
-	}()
-	select {
-	case <-done:
-	case <-time.After(externalIMAPReadSyncBudget):
-		a.log.Warn("external imap star state sync exceeded budget", "messages", len(ids), "starred", starred)
-	case <-ctx.Done():
-	}
+func (a *App) externalIMAPSyncStarForAccount(ctx context.Context, messageIDs []string, starred bool, accountFilter string) bool {
+	return a.syncExternalIMAPFlagWithBudget(ctx, messageIDs, "starred", func(base context.Context, ids []string) bool {
+		return a.externalIMAPSyncStarStateNow(base, ids, starred, accountFilter)
+	})
 }
 
-func (a *App) externalIMAPSyncStarStateNow(ctx context.Context, messageIDs []string, starred bool, accountFilter string) {
+func (a *App) externalIMAPSyncStarStateNow(ctx context.Context, messageIDs []string, starred bool, accountFilter string) bool {
+	synced, failed := false, false
 	targets := a.externalIMAPRemoteFlagTargets(ctx, messageIDs, false)
 	for accountID, folders := range targets {
 		if accountFilter != "" && accountID != accountFilter {
@@ -911,23 +948,36 @@ func (a *App) externalIMAPSyncStarStateNow(ctx context.Context, messageIDs []str
 		}
 		account, err := a.externalIMAPAccountByID(ctx, accountID)
 		if err != nil {
+			failed = true
 			a.log.Warn("external imap star sync skipped account", "account", accountID, "error", err)
+			continue
+		}
+		if account.StorageMode != externalIMAPStorageLocal {
+			failed = true
 			continue
 		}
 		client, err := a.externalIMAP.openExternalIMAPClient(ctx, account)
 		if err != nil {
+			failed = true
 			a.log.Warn("external imap star sync connection failed", "account", accountID, "error", err)
 			continue
 		}
-		for folder, uids := range folders {
-			if err := setExternalIMAPStarState(withExternalIMAPUIDValidity(ctx, folder.validity), client, folder.name, uids, starred); err != nil {
-				a.log.Warn("failed to sync external imap star state", "account", accountID, "folder", folder.name, "messages", len(uids), "error", err)
+		for folder, batch := range folders {
+			if err := setExternalIMAPStarState(withExternalIMAPUIDValidity(ctx, folder.validity), client, folder.name, batch.uids(), starred); err != nil {
+				failed = true
+				a.log.Warn("failed to sync external imap star state", "account", accountID, "folder", folder.name, "messages", len(batch), "error", err)
 				continue
 			}
-			a.markExternalIMAPMappingsStarred(ctx, accountID, folder.name, folder.validity, uids, starred)
+			if err := a.markExternalIMAPMappingsStarred(ctx, accountID, folder.name, folder.validity, batch, starred); err != nil {
+				failed = true
+				a.log.Warn("failed to save external imap star state", "account", accountID, "folder", folder.name, "error", err)
+				continue
+			}
+			synced = true
 		}
 		_ = client.Close()
 	}
+	return synced && !failed
 }
 
 // cleanMessageIDs 去空去重，保持入参顺序。
@@ -978,33 +1028,47 @@ func setExternalIMAPStarState(ctx context.Context, client externalIMAPClient, fo
 var errExternalIMAPStarUnsupported = errors.New("external imap client has no star flag writer")
 
 // 远端写入成功后只更新该代 UID 的映射，即使 STORE 期间已发生重建。
-func (a *App) markExternalIMAPMappingsRead(ctx context.Context, accountID, folder string, validity uint32, uids []uint32, read bool) {
-	a.markExternalIMAPMappingFlags(ctx, accountID, folder, validity, uids, "is_read", read)
+func (a *App) markExternalIMAPMappingsRead(ctx context.Context, accountID, folder string, validity uint32, targets externalIMAPFlagTargets, read bool) error {
+	return a.markExternalIMAPMappingFlags(ctx, accountID, folder, validity, targets, "is_read", read)
 }
 
-func (a *App) markExternalIMAPMappingsStarred(ctx context.Context, accountID, folder string, validity uint32, uids []uint32, starred bool) {
-	a.markExternalIMAPMappingFlags(ctx, accountID, folder, validity, uids, "is_starred", starred)
+func (a *App) markExternalIMAPMappingsStarred(ctx context.Context, accountID, folder string, validity uint32, targets externalIMAPFlagTargets, starred bool) error {
+	return a.markExternalIMAPMappingFlags(ctx, accountID, folder, validity, targets, "is_starred", starred)
 }
 
-func (a *App) markExternalIMAPMappingFlags(ctx context.Context, accountID, folder string, validity uint32, uids []uint32, column string, value bool) {
-	if len(uids) == 0 {
-		return
+func (a *App) markExternalIMAPMappingFlags(ctx context.Context, accountID, folder string, validity uint32, targets externalIMAPFlagTargets, column string, value bool) error {
+	if len(targets) == 0 {
+		return nil
 	}
 	now := a.now().UTC().Format(time.RFC3339Nano)
-	for start := 0; start < len(uids); start += 200 {
-		end := min(start+200, len(uids))
-		chunk := uids[start:end]
-		marks := make([]string, len(chunk))
-		args := make([]any, 0, len(chunk)+5)
+	guard := externalIMAPGenerationArgs(ctx, accountID, folder, validity)
+	for chunk := range slices.Chunk(targets, 200) {
+		// 等待 STORE 或本地锁期间 UID 可能被重新挂接。两个独立的 IN 无法识别同批内交换。
+		pairs := strings.Repeat("(?,?),", len(chunk)-1) + "(?,?)"
+		where := " WHERE account_id=? AND remote_folder=? AND uid_validity=? AND (uid,local_message_id) IN (" + pairs + ") AND " + externalIMAPGenerationGuard
+		args := make([]any, 0, 5+2*len(chunk)+len(guard))
 		args = append(args, boolInt(value), now, accountID, folder, validity)
-		for i, uid := range chunk {
-			marks[i] = "?"
-			args = append(args, uid)
+		for _, target := range chunk {
+			args = append(args, target.uid, target.localID)
 		}
-		if _, err := a.db.ExecContext(ctx, `UPDATE external_imap_messages SET `+column+`=?,updated_at=?
-			WHERE account_id=? AND remote_folder=? AND uid_validity=? AND uid IN (`+strings.Join(marks, ",")+`)`, args...); err != nil {
-			a.log.Warn("failed to update external imap mapping flag state", "account", accountID, "folder", folder, "error", err)
-			return
+		args = append(args, guard...)
+		res, err := a.db.ExecContext(ctx, "UPDATE external_imap_messages SET "+column+"=?,updated_at=?"+where, args...)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n != int64(len(chunk)) && a.config().DBDriver == databaseDriverMySQL {
+			// MySQL 默认只统计变化行。相同值重写时复查实际命中的映射。
+			if err := a.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM external_imap_messages"+where+" AND "+column+"=?", append(args[2:], boolInt(value))...).Scan(&n); err != nil {
+				return err
+			}
+		}
+		if n != int64(len(chunk)) {
+			return errExternalIMAPUIDChanged
 		}
 	}
+	return nil
 }

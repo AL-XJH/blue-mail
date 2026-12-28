@@ -586,7 +586,7 @@ func TestBackupDiscoveryRoutesRejectSettingsOperatorsTokensAndArbitraryInputs(t 
 	token := createTestAPIToken(t, f.client, "synthetic discovery token")
 	tokenClient := &testClient{t: t, server: f.client.server, bearer: token}
 	anonymous := &testClient{t: t, server: f.client.server}
-	for _, route := range []struct{ method, path string }{{"POST", "/api/admin/backups/discoveries"}, {"GET", "/api/admin/backups/jobs/bkj_00000000000000000000000000000000/discovery"}} {
+	for _, route := range []struct{ method, path string }{{"POST", "/api/admin/backups/discoveries"}, {"GET", "/api/admin/backups/jobs/bkj_00000000000000000000000000000000/discovery"}, {"GET", "/api/admin/backups/jobs/bkj_00000000000000000000000000000000/discovery/index"}} {
 		if status := ops.do(route.method, route.path, f.request("unauthorized-discovery"), &response); status != 403 {
 			t.Fatal("delegated settings operator accessed discovery", status)
 		}
@@ -734,6 +734,11 @@ func TestBackupDiscoveryFilteredPages(t *testing.T) {
 			t.Fatal("invalid filter or cursor", status)
 		}
 	}
+	for _, bad := range []string{"2026-01-02T00:00:00+00:60", "2026-01-02T00:00:00+24:00", "2026-01-02T00:00:00.12345678901Z"} {
+		if status := f.client.do("GET", path+"to="+url.QueryEscape(bad), nil, nil); status != 400 {
+			t.Errorf("invalid upper bound %q returned %d", bad, status)
+		}
+	}
 	if _, err := f.a.db.Exec("DELETE FROM system_settings WHERE "+keyColumnSQL(f.a.config().DBDriver)+"=?", backupDiscoveryPageKey(job.ID, 2)); err != nil {
 		t.Fatal(err)
 	}
@@ -875,5 +880,68 @@ func TestBackupDiscoverySourceSummary(t *testing.T) {
 		if status := f.client.do("GET", path+bad, nil, nil); status != 400 {
 			t.Errorf("%s status=%d", bad, status)
 		}
+	}
+}
+
+func TestBackupDiscoveryRecreatedRequestCannotMixInventories(t *testing.T) {
+	f := newDiscoveryFixture(t, "s3")
+	ctx := t.Context()
+	entries := discoveryFixtureEntries(t, f, 66)
+	const request = "discovery-reused-request"
+	run := func(batch []storage.RecoveryIndexEntry) backupJob {
+		t.Helper()
+		f.a.backupDiscoverIndexes = func(context.Context, storage.Destination, []byte, storage.Credentials) ([]storage.RecoveryIndexEntry, error) {
+			return batch, nil
+		}
+		stored := f.run(t, f.create(t, request))
+		if !stored.resultReady() || stored.Discovery.Pages != 2 {
+			t.Fatal("inventory unavailable")
+		}
+		return stored
+	}
+	old := run(entries[:33])
+	first, status := f.results(t, old.ID, "")
+	if status != 200 || first.NextCursor == "" {
+		t.Fatal("missing first cursor", status)
+	}
+	key := backupDiscoveryPageKey(old.ID, 0)
+	original, err := f.a.backupRaw(ctx, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.a.deleteBackupUpload(ctx, old.ID); err != nil {
+		t.Fatal(err)
+	}
+	current := run(entries[33:])
+	if current.ID != old.ID {
+		t.Fatal("request did not reuse its job ID")
+	}
+	// A page reader can still hold the old parent snapshot across delete/create.
+	if _, err := f.a.readBackupDiscoveryPage(ctx, old, 0); !errors.Is(err, errBackupRestoreSource) {
+		t.Errorf("page crossed inventories: %v", err)
+	}
+	if _, err := f.a.readBackupDiscoveryPages(ctx, old); !errors.Is(err, errBackupRestoreSource) {
+		t.Errorf("batch crossed inventories: %v", err)
+	}
+	if _, status := f.results(t, current.ID, first.NextCursor); status != http.StatusBadRequest {
+		t.Errorf("stale cursor returned %d", status)
+	}
+	fresh, status := f.results(t, current.ID, "")
+	if status != 200 || len(fresh.Items) != 32 || fresh.Items[0].ObjectKey != entries[33].ObjectKey {
+		t.Fatal("fresh page unavailable", status)
+	}
+	last, status := f.results(t, current.ID, fresh.NextCursor)
+	if status != 200 || len(last.Items) != 1 || last.Items[0].ObjectKey != entries[65].ObjectKey {
+		t.Fatal("fresh cursor failed", status)
+	}
+	// A stale but authentic child row must also fail restore lookup and export.
+	if _, err := f.a.db.ExecContext(ctx, "UPDATE system_settings SET value=? WHERE key=?", original, key); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := f.a.readBackupDiscoveryEntry(ctx, current, first.Items[0].ID); !errors.Is(err, errBackupRestoreSource) {
+		t.Errorf("stale restore entry accepted: %v", err)
+	}
+	if _, err := f.a.backupDiscoveryIndex(ctx, current, ""); !errors.Is(err, errBackupRestoreSource) {
+		t.Errorf("mixed export accepted: %v", err)
 	}
 }

@@ -3,15 +3,21 @@ import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { uiMessage, uiText, useLanguage as useUiLanguage } from "@/lib/language"
 import { toast } from "@/hooks/use-toast"
-import { useMutation, useQueryClient } from "@tanstack/react-query"
+import { useIsMutating, useMutation, useQueryClient } from "@tanstack/react-query"
 import { api, type MailTemplate } from "@/lib/api"
-import { errorMessage } from "@/lib/ui-errors"
+import { authSessionGeneration, credentialMutationOptions } from "@/lib/auth-session"
+import { refreshAfterWrite } from "@/lib/query-cache"
+import { ApiError, errorMessage } from "@/lib/ui-errors"
 import { Empty } from "@/components/admin-fields"
 import { SelectField } from "@/components/admin-form-fields"
 import { ConfirmDialog } from "@/components/confirm-dialog"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Textarea } from "@/components/ui/textarea"
+
+const templateKey = ["admin", "mail-templates"]
+type TemplateList = Awaited<ReturnType<typeof api.mailTemplates>>
+type TemplateWrite = { kind: "save" | "reset"; template: MailTemplate }
 
 const MailTemplatesPanel = React.memo(function MailTemplatesPanel({
   templates,
@@ -30,7 +36,7 @@ const MailTemplatesPanel = React.memo(function MailTemplatesPanel({
 
   const qc = useQueryClient()
   const [selectedKey, setSelectedKey] = React.useState("")
-  const [confirmReset, setConfirmReset] = React.useState(false)
+  const [confirmReset, setConfirmReset] = React.useState<MailTemplate | null>(null)
   const [pendingTemplateKey, setPendingTemplateKey] = React.useState<string | null>(null)
   const selected = templates.find((template) => template.key === selectedKey) || templates[0]
   React.useEffect(() => {
@@ -38,42 +44,93 @@ const MailTemplatesPanel = React.memo(function MailTemplatesPanel({
   }, [selected])
   // 只为实际编辑保留草稿。未编辑时直接展示查询中的服务端规范化结果。
   const [draft, setDraft] = React.useState<MailTemplate | null>(null)
-  function applyTemplate(template: MailTemplate) {
-    const queryKey = ["admin", "mail-templates"]
-    void qc.cancelQueries({ queryKey, exact: true })
-    qc.setQueryData<Awaited<ReturnType<typeof api.mailTemplates>>>(
-      queryKey,
-      (current) =>
-        current && {
-          ...current,
-          items: current.items.map((item) => (item.key === template.key ? template : item)),
-        }
-    )
-    setDraft((current) => (current?.key === template.key ? null : current))
+  const busy = useIsMutating({ mutationKey: templateKey }) > 0
+  const currentList = () => qc.getQueryState<TemplateList>(templateKey)
+  const reload = () => void refreshAfterWrite(qc, templateKey)
+  const write = useMutation({
+    ...credentialMutationOptions,
+    mutationKey: templateKey,
+    onMutate: () => ({ generation: authSessionGeneration(), before: currentList() }),
+    mutationFn: ({ kind, template }: TemplateWrite) => {
+      const { key, revision, subject, bodyText, bodyHtml } = template
+      return kind === "reset"
+        ? api.resetMailTemplate(key, revision)
+        : api.updateMailTemplate(key, { revision, subject, bodyText, bodyHtml })
+    },
+    onSettled: (saved, failure, { kind, template }, context) => {
+      if (!context || context.generation !== authSessionGeneration()) return
+      if (!saved) {
+        if (
+          !(failure instanceof ApiError) ||
+          [0, 404, 408, 409].includes(failure.status) ||
+          failure.status >= 500
+        )
+          reload()
+        toast({
+          title: uiText(kind === "reset" ? "恢复失败" : "保存失败"),
+          description: errorMessage(failure),
+          variant: "destructive",
+        })
+        return
+      }
+      // 只在原列表未被其他刷新替换时合并，保留其他模板的缓存时间。
+      const state = currentList()
+      if (
+        state?.data &&
+        state === context.before &&
+        state.status === "success" &&
+        state.fetchStatus === "idle" &&
+        !state.isInvalidated &&
+        state.data.items.some(
+          (item) => item.key === template.key && item.revision === template.revision
+        )
+      ) {
+        qc.setQueryData(
+          templateKey,
+          {
+            ...state.data,
+            items: state.data.items.map((item) => (item.key === saved.key ? saved : item)),
+          },
+          { updatedAt: state.dataUpdatedAt }
+        )
+      } else reload()
+      setDraft((current) =>
+        current?.key === template.key && current.revision === template.revision ? null : current
+      )
+      toast({ title: uiText(kind === "reset" ? "模板已恢复" : "模板已保存") })
+    },
+  })
+  function submit(kind: TemplateWrite["kind"], template: MailTemplate) {
+    if (qc.isMutating({ mutationKey: templateKey }) || (kind === "reset" ? !canReset : !canUpdate))
+      return
+    const state = currentList()
+    const current = state?.data?.items.find((item) => item.key === template.key)
+    if (
+      state?.status !== "success" ||
+      state.isInvalidated ||
+      !template.revision ||
+      current?.revision !== template.revision
+    ) {
+      toast({ title: uiText("邮件模板已更改，请核对最新版本"), variant: "destructive" })
+      return
+    }
+    write.mutate({ kind, template })
   }
-  const save = useMutation({
-    mutationFn: ({ key, subject, bodyText, bodyHtml }: MailTemplate) =>
-      api.updateMailTemplate(key, { subject, bodyText, bodyHtml }),
-    onSuccess: (template) => {
-      applyTemplate(template)
-      toast({ title: uiText("模板已保存") })
-    },
-    onError: (e) => toast({ title: uiText("保存失败"), description: errorMessage(e) }),
-  })
-  const reset = useMutation({
-    mutationFn: api.resetMailTemplate,
-    onSuccess: (template) => {
-      applyTemplate(template)
-      toast({ title: uiText("模板已恢复") })
-    },
-    onError: (e) => toast({ title: uiText("恢复失败"), description: errorMessage(e) }),
-  })
-  const busy = save.isPending || reset.isPending
+  React.useEffect(() => {
+    if (
+      confirmReset &&
+      (!canReset ||
+        error ||
+        selected?.key !== confirmReset.key ||
+        selected.revision !== confirmReset.revision)
+    )
+      setConfirmReset(null)
+  }, [canReset, confirmReset, error, selected])
   if (error && templates.length === 0)
     return (
       <Card>
         <CardContent className="p-6" role="alert">
-          <Empty text={uiText("无法加载模板，请刷新重试")} />
+          <Empty state="error" text={uiText("无法加载模板，请刷新重试")} />
         </CardContent>
       </Card>
     )
@@ -81,7 +138,7 @@ const MailTemplatesPanel = React.memo(function MailTemplatesPanel({
     return (
       <Card>
         <CardContent className="p-6">
-          <Empty text={uiText("加载中...")} />
+          <Empty state="loading" text={uiText("加载中...")} />
         </CardContent>
       </Card>
     )
@@ -95,6 +152,9 @@ const MailTemplatesPanel = React.memo(function MailTemplatesPanel({
     )
   const editor = draft?.key === selected.key ? draft : selected
   const { subject, bodyText, bodyHtml } = editor
+  const unavailable = error || !selected.revision
+  const conflict = editor.revision !== selected.revision
+  const locked = busy || unavailable || conflict
   return (
     <Card>
       <CardHeader>
@@ -119,10 +179,36 @@ const MailTemplatesPanel = React.memo(function MailTemplatesPanel({
           }}
           items={templates.map((template) => [template.key, template.name])}
         />
+        {unavailable ? (
+          <div role="alert" className="flex items-center gap-2 text-sm text-destructive">
+            {uiText("无法加载模板，请刷新重试")}
+            <Button type="button" variant="outline" disabled={busy} onClick={reload}>
+              {uiText("重试")}
+            </Button>
+          </div>
+        ) : (
+          conflict && (
+            <div role="alert" className="flex items-center gap-2 text-sm text-destructive">
+              {uiText("邮件模板已更改。请先复制要保留的草稿，再载入最新模板。")}
+              <Button
+                type="button"
+                variant="outline"
+                disabled={busy}
+                onClick={() => setPendingTemplateKey(selected.key)}
+              >
+                {uiText("载入最新模板")}
+              </Button>
+            </div>
+          )
+        )}
         <ConfirmDialog
           open={pendingTemplateKey !== null}
           title={uiText("放弃未保存的修改？")}
-          description={uiText("切换模板会丢弃当前未保存的编辑内容。")}
+          description={uiText(
+            pendingTemplateKey === selected.key
+              ? "载入最新模板会丢弃当前未保存的编辑内容。"
+              : "切换模板会丢弃当前未保存的编辑内容。"
+          )}
           confirmText="放弃修改"
           destructive
           pending={false}
@@ -174,32 +260,38 @@ const MailTemplatesPanel = React.memo(function MailTemplatesPanel({
               <Button
                 type="button"
                 variant="outline"
-                disabled={busy}
-                onClick={() => setConfirmReset(true)}
+                disabled={locked}
+                onClick={() => setConfirmReset(selected)}
               >
-                {reset.isPending ? uiText("恢复中...") : uiText("恢复默认")}
+                {write.isPending && write.variables.kind === "reset"
+                  ? uiText("恢复中...")
+                  : uiText("恢复默认")}
               </Button>
             )}
             {canUpdate && (
-              <Button type="button" disabled={busy} onClick={() => save.mutate(editor)}>
-                {save.isPending ? uiText("保存中...") : uiText("保存模板")}
+              <Button type="button" disabled={locked} onClick={() => submit("save", editor)}>
+                {write.isPending && write.variables.kind === "save"
+                  ? uiText("保存中...")
+                  : uiText("保存模板")}
               </Button>
             )}
           </div>
         )}
         <ConfirmDialog
-          open={confirmReset}
+          open={!!confirmReset && canReset && !locked}
           title={uiText("恢复默认模板？")}
           description={uiMessage("将覆盖「{0}」当前的主题与正文，恢复为内置内容，且无法撤销。", [
-            selected.name,
+            confirmReset?.name || "",
           ])}
           confirmText={uiText("恢复默认")}
           destructive
-          pending={reset.isPending}
-          onOpenChange={setConfirmReset}
+          pending={busy}
+          onOpenChange={(open) => {
+            if (!open) setConfirmReset(null)
+          }}
           onConfirm={() => {
-            setConfirmReset(false)
-            reset.mutate(selected.key)
+            setConfirmReset(null)
+            if (confirmReset && !locked) submit("reset", confirmReset)
           }}
         />
       </CardContent>

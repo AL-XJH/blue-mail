@@ -32,14 +32,19 @@ func PublishRecoveryIndex(ctx context.Context, d Destination, object, sha string
 // deleteRecoveryIndexSidecar removes the .index.json discovery receipt paired
 // with an object that is being deleted. Without this the index roster grows
 // forever until discovery hits maxRecoveryIndexes and fails permanently.
-func deleteRecoveryIndexSidecar(ctx context.Context, d Destination, object string, c Credentials, client *http.Client) error {
+func deleteRecoveryIndexSidecar(ctx context.Context, d Destination, object string, c Credentials, client *http.Client, guard func() error) error {
+	// The original DELETE can outlive the lease, or the destination may
+	// have changed while waiting for the provider to confirm it.
+	if err := guard(); err != nil {
+		return err
+	}
 	switch d.Type {
 	case "s3":
 		return deleteS3RecoveryIndexSidecar(ctx, d, object, c, client)
 	case "webdav":
 		return deleteDAVRecoveryIndexSidecar(ctx, d, object, c, client)
 	case "drive":
-		return deleteDriveRecoveryIndexSidecar(ctx, d, object, c, client)
+		return deleteDriveRecoveryIndexSidecar(ctx, d, object, c, client, guard)
 	default:
 		return nil
 	}

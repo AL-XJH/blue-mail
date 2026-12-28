@@ -17,9 +17,6 @@ func TestLogoutReportsRevocationFailureAndClearsBrowserCookie(t *testing.T) {
 	if status := client.do("POST", "/api/auth/login", map[string]string{"email": a.config().AdminEmail, "password": a.config().AdminPassword}, nil); status != http.StatusOK || client.cookie == nil {
 		t.Fatal("login", status)
 	}
-	if _, err := a.db.Exec("CREATE TRIGGER fail_logout BEFORE DELETE ON sessions BEGIN SELECT RAISE(ABORT,'synthetic database failure'); END"); err != nil {
-		t.Fatal(err)
-	}
 	logout := func(want int) {
 		t.Helper()
 		req := httptest.NewRequest(http.MethodPost, "https://mail.example.test/api/auth/logout", nil)
@@ -34,9 +31,17 @@ func TestLogoutReportsRevocationFailureAndClearsBrowserCookie(t *testing.T) {
 			t.Fatal("database detail in response")
 		}
 	}
-	logout(http.StatusInternalServerError)
-	if _, err := a.db.Exec("DROP TRIGGER fail_logout"); err != nil {
-		t.Fatal(err)
+	for _, action := range []string{"ABORT,'synthetic database failure'", "IGNORE"} {
+		if _, err := a.db.Exec("CREATE TRIGGER fail_logout BEFORE DELETE ON sessions BEGIN SELECT RAISE(" + action + "); END"); err != nil {
+			t.Fatal(err)
+		}
+		logout(http.StatusInternalServerError)
+		if status := client.do(http.MethodGet, "/api/me", nil, nil); status != http.StatusOK {
+			t.Fatalf("session status after failed logout=%d", status)
+		}
+		if _, err := a.db.Exec("DROP TRIGGER fail_logout"); err != nil {
+			t.Fatal(err)
+		}
 	}
 	logout(http.StatusOK)
 	logout(http.StatusOK)

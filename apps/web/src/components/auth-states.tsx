@@ -15,7 +15,7 @@ function renderSidebarSection(titleWidth: string, className = "space-y-1.5 px-3"
 
 export function AuthLoading() {
   return (
-    <div className="flex h-screen bg-background" role="status" aria-busy="true">
+    <div className="flex h-dvh overflow-hidden bg-background" role="status" aria-busy="true">
       <span className="sr-only">{uiText("加载中...")}</span>
       <div
         className="hidden w-[255px] shrink-0 flex-col border-r border-border/70 bg-sidebar md:flex"
@@ -74,20 +74,22 @@ export function AuthLoading() {
 
 export function AuthError({ message, onRetry }: { message: string; onRetry: () => void }) {
   return (
-    <div className="flex min-h-screen flex-col items-center justify-center bg-muted/20 px-4 py-10">
+    <div className="flex min-h-dvh flex-col items-center justify-center bg-muted/30 px-4 py-10">
       <div
         className="auth-card w-full max-w-sm rounded-lg border border-border/80 bg-card p-6 text-center"
         role="alert"
       >
         <div
-          className="mx-auto mb-4 flex size-12 items-center justify-center rounded-lg border border-destructive/25 bg-destructive/10 text-destructive"
+          className="mx-auto mb-4 flex size-12 items-center justify-center rounded-lg border border-destructive/25 bg-destructive/10 text-destructive dark:text-rose-300"
           aria-hidden="true"
         >
           <TriangleAlert className="h-6 w-6" />
         </div>
-        <div className="text-base font-semibold">{uiText("无法连接后端服务")}</div>
-        <div className="mt-1.5 text-sm text-muted-foreground">{uiText(message)}</div>
-        <Button type="button" variant="outline" className="mt-5 w-full" onClick={onRetry}>
+        <div className="text-lg font-semibold tracking-tight">{uiText("无法连接后端服务")}</div>
+        <div className="mt-2 text-sm leading-relaxed text-muted-foreground [overflow-wrap:anywhere]">
+          {uiText(message)}
+        </div>
+        <Button type="button" variant="outline" className="mt-6 h-11 w-full" onClick={onRetry}>
           <RefreshCcw className="h-4 w-4" />
           {uiText("重新加载")}
         </Button>

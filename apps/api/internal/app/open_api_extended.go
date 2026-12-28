@@ -79,8 +79,13 @@ func (a *App) handleOpenAPIDeliveryWebhook(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	defer tx.Rollback()
+	queues, err := deliveryQueuesByID(r.Context(), tx, payload.Events)
+	if err != nil {
+		respondError(w, http.StatusInternalServerError, "failed to load delivery queues")
+		return
+	}
 	for index, event := range payload.Events {
-		inserted, err := a.storeDeliveryEvent(r, tx, event)
+		inserted, err := a.storeDeliveryEvent(r, tx, event, queues)
 		if err != nil {
 			if errors.Is(err, errDeliveryEventInvalid) {
 				// 格式错误是调用方 bug：回 400 让它改，别悄悄丢回执。
@@ -114,7 +119,42 @@ var errDeliveryEventSkipped = errors.New("delivery event skipped")
 // 时间解析不了）。与 skipped 分开：调用方写错了要回 400，而不是 200 假装收下。
 var errDeliveryEventInvalid = errors.New("invalid delivery event")
 
-func (a *App) storeDeliveryEvent(r *http.Request, tx *sql.Tx, event deliveryWebhookEvent) (bool, error) {
+type deliveryQueue struct {
+	id, sentID, rfcID, recipientsJSON, mailboxID string
+}
+
+const deliveryQueueSelect = "SELECT id,sent_message_id,message_id,recipients_json,mailbox_id FROM send_queue WHERE "
+
+// The signed request is limited to 100 events. An explicit queue ID must
+// match exactly, even when another identifier is supplied, so missing IDs
+// never need a second lookup by a potentially non-unique Message-ID.
+func deliveryQueuesByID(ctx context.Context, tx *sql.Tx, events []deliveryWebhookEvent) (map[string]deliveryQueue, error) {
+	var args []any
+	for _, event := range events {
+		if id := strings.TrimSpace(event.QueueID); id != "" {
+			args = append(args, id)
+		}
+	}
+	if len(args) == 0 {
+		return nil, nil
+	}
+	rows, err := tx.QueryContext(ctx, deliveryQueueSelect+"id IN (?"+strings.Repeat(",?", len(args)-1)+")", args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	queues := make(map[string]deliveryQueue, len(args))
+	for rows.Next() {
+		var q deliveryQueue
+		if err := rows.Scan(&q.id, &q.sentID, &q.rfcID, &q.recipientsJSON, &q.mailboxID); err != nil {
+			return nil, err
+		}
+		queues[q.id] = q
+	}
+	return queues, rows.Err()
+}
+
+func (a *App) storeDeliveryEvent(r *http.Request, tx *sql.Tx, event deliveryWebhookEvent, queues map[string]deliveryQueue) (bool, error) {
 	event.ID = strings.TrimSpace(event.ID)
 	event.Provider = strings.ToLower(strings.TrimSpace(event.Provider))
 	event.QueueID = strings.TrimSpace(event.QueueID)
@@ -139,38 +179,28 @@ func (a *App) storeDeliveryEvent(r *http.Request, tx *sql.Tx, event deliveryWebh
 	if err != nil || occurredAt.IsZero() || occurredAt.Year() < 0 || occurredAt.Year() > 9999 {
 		return false, fmt.Errorf("%w: occurredAt must be an RFC3339 timestamp representable in UTC", errDeliveryEventInvalid)
 	}
-	var queueID, sentMessageID, rfcMessageID, recipientsJSON, mailboxID string
-	// 三次点查代替一条 OR：`a=? OR b=? OR c=?` 在 SQLite 里只能全表扫，
-	// 每条 provider 回执都会扫完整张 send_queue。按 id → sent_message_id →
-	// message_id 的顺序查，每个条件都能走索引。
-	const selectQueue = `SELECT id,sent_message_id,message_id,recipients_json,mailbox_id FROM send_queue WHERE `
-	found := false
-	for _, lookup := range []struct{ query, value string }{
-		{selectQueue + "id=?", event.QueueID},
-		{selectQueue + "sent_message_id=? ORDER BY created_at DESC LIMIT 1", event.MessageID},
-		{selectQueue + "message_id=? ORDER BY created_at DESC LIMIT 1", event.RFCMessageID},
-	} {
-		if lookup.value == "" {
-			continue
+	q, found := queues[event.QueueID]
+	if event.QueueID == "" {
+		// Without a primary key, retain the indexed newest-row lookup and
+		// verify all supplied identifiers against that same row below.
+		field, value := "sent_message_id", event.MessageID
+		if value == "" {
+			field, value = "message_id", event.RFCMessageID
 		}
-		err := tx.QueryRowContext(r.Context(), lookup.query, lookup.value).Scan(&queueID, &sentMessageID, &rfcMessageID, &recipientsJSON, &mailboxID)
-		if errors.Is(err, sql.ErrNoRows) {
-			continue
-		}
-		if err != nil {
+		err := tx.QueryRowContext(r.Context(), deliveryQueueSelect+field+"=? ORDER BY created_at DESC LIMIT 1", value).Scan(&q.id, &q.sentID, &q.rfcID, &q.recipientsJSON, &q.mailboxID)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return false, err
 		}
-		found = true
-		break
+		found = err == nil
 	}
 	if !found {
 		return false, fmt.Errorf("%w: send item not found", errDeliveryEventSkipped)
 	}
-	if (event.QueueID != "" && event.QueueID != queueID) || (event.MessageID != "" && event.MessageID != sentMessageID) || (event.RFCMessageID != "" && event.RFCMessageID != rfcMessageID) {
+	if (event.MessageID != "" && event.MessageID != q.sentID) || (event.RFCMessageID != "" && event.RFCMessageID != q.rfcID) {
 		return false, fmt.Errorf("%w: delivery event identifiers do not refer to the same send item", errDeliveryEventSkipped)
 	}
 	foundRecipient := false
-	for _, recipient := range jsonDecodeSlice(recipientsJSON) {
+	for _, recipient := range jsonDecodeSlice(q.recipientsJSON) {
 		if strings.ToLower(recipient) == recipientKey {
 			// Use the queued spelling for storage and outbound status notifications.
 			event.Recipient = recipient
@@ -186,7 +216,7 @@ func (a *App) storeDeliveryEvent(r *http.Request, tx *sql.Tx, event deliveryWebh
 	reason := strings.TrimSpace(event.Reason)
 	query := insertIgnoreSQL(a.config().DBDriver, `INSERT INTO delivery_events(id,external_id,provider,queue_id,sent_message_id,rfc_message_id,recipient,status,reason,occurred_at,created_at)
 		VALUES(?,?,?,?,?,?,?,?,?,?,?)`, `(provider,external_id)`)
-	res, err := tx.ExecContext(r.Context(), query, id, event.ID, event.Provider, queueID, sentMessageID, rfcMessageID, event.Recipient, event.Status, reason, queueTimestamp(occurredAt.UTC()), queueTimestamp(createdAt))
+	res, err := tx.ExecContext(r.Context(), query, id, event.ID, event.Provider, q.id, q.sentID, q.rfcID, event.Recipient, event.Status, reason, queueTimestamp(occurredAt.UTC()), queueTimestamp(createdAt))
 	if err != nil {
 		return false, err
 	}
@@ -195,8 +225,11 @@ func (a *App) storeDeliveryEvent(r *http.Request, tx *sql.Tx, event deliveryWebh
 		return false, err
 	}
 	if n > 0 {
-		item := DeliveryEvent{ID: id, ExternalID: event.ID, Provider: event.Provider, QueueID: queueID, MessageID: sentMessageID, RFCMessageID: rfcMessageID, Recipient: event.Recipient, Status: event.Status, Reason: reason, OccurredAt: occurredAt.UTC(), CreatedAt: createdAt}
-		if err := a.enqueueStatusWebhook(r.Context(), tx, "delivery:"+event.Provider+":"+event.ID, "delivery."+event.Status, mailboxID, item); err != nil {
+		item := DeliveryEvent{ID: id, ExternalID: event.ID, Provider: event.Provider, QueueID: q.id, MessageID: q.sentID, RFCMessageID: q.rfcID, Recipient: event.Recipient, Status: event.Status, Reason: reason, OccurredAt: occurredAt.UTC(), CreatedAt: createdAt}
+		// Both fields can contain colons, and together can exceed the outbox's
+		// 255-character key. Preserve the same tuple as the receipt constraint.
+		eventKey := "delivery-pair:" + hashToken(jsonEncode([2]string{event.Provider, event.ID}))
+		if err := a.enqueueStatusWebhook(r.Context(), tx, eventKey, "delivery."+event.Status, q.mailboxID, item); err != nil {
 			// 状态 webhook 是旁路通知：它写不进去不能让整批投递回执回滚，
 			// 否则 provider 重试同一批、同一条事件永远卡住所有回执。
 			a.log.Warn("failed to enqueue status webhook for delivery event", "event", event.ID, "error", err)
@@ -231,14 +264,16 @@ func (a *App) handleOpenAPIListSends(w http.ResponseWriter, r *http.Request) {
 		where += " AND sq.status=?"
 		args = append(args, status)
 	}
-	cursorCreatedAt, cursorID, cursorOffset, err := parseSendQueueCursor(r.URL.Query().Get("cursor"))
+	// Match send_queue's fixed-width UTC timestamps even when the wire cursor
+	// omits trailing zeros. Seek on both index columns for equal timestamps.
+	cursorCreatedAt, cursorID, cursorOffset, err := parseSendCursorWithLayout(r.URL.Query().Get("cursor"), messageTimestampLayout)
 	if err != nil {
 		badRequest(w, err)
 		return
 	}
 	if cursorCreatedAt != "" {
-		where += " AND (sq.created_at<? OR (sq.created_at=? AND sq.id<?))"
-		args = append(args, cursorCreatedAt, cursorCreatedAt, cursorID)
+		where += " AND (sq.created_at,sq.id)<(?,?)"
+		args = append(args, cursorCreatedAt, cursorID)
 	}
 	args = append(args, limit+1)
 	limitClause := " LIMIT ?"
@@ -247,16 +282,21 @@ func (a *App) handleOpenAPIListSends(w http.ResponseWriter, r *http.Request) {
 		limitClause += " OFFSET ?"
 		args = append(args, cursorOffset)
 	}
-	rows, err := a.db.QueryContext(r.Context(), `SELECT sq.id,sq.mailbox_id,COALESCE(mb.address,''),sq.sent_message_id,sq.message_id,COALESCE(m.subject,''),sq.source,sq.mail_from,sq.header_from,sq.recipients_json,sq.status,sq.attempt_count,sq.max_attempts,sq.next_attempt_at,sq.last_error,sq.created_at,sq.updated_at,sq.delivered_at,`+sendQueuePayloadAvailableColumn+`
-		FROM send_queue sq JOIN mailboxes mb ON mb.id=sq.mailbox_id LEFT JOIN messages m ON m.id=sq.sent_message_id
+	rows, err := a.db.QueryContext(r.Context(), openAPIQueueSelect+`
 		WHERE `+where+` ORDER BY sq.created_at DESC,sq.id DESC`+limitClause, args...)
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to list sends")
 		return
 	}
 	defer rows.Close()
-	items := []openAPISendStatus{}
+	items := make([]openAPISendStatus, 0, limit)
+	next := ""
 	for rows.Next() {
+		if len(items) == limit {
+			last := items[limit-1]
+			next = encodeSendQueueCursor(last.CreatedAt, last.QueueID)
+			break
+		}
 		item, err := scanSendQueueEntry(rows)
 		if err != nil {
 			respondError(w, http.StatusInternalServerError, "failed to scan sends")
@@ -269,15 +309,14 @@ func (a *App) handleOpenAPIListSends(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusInternalServerError, "failed to list sends")
 		return
 	}
+	// Release the connection before fetching receipts for the visible page.
+	if err := rows.Close(); err != nil {
+		respondError(w, http.StatusInternalServerError, "failed to list sends")
+		return
+	}
 	if err := a.applyDeliveryStatusBatch(r.Context(), items); err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to load delivery status")
 		return
-	}
-	next := ""
-	if len(items) > limit {
-		items = items[:limit]
-		last := items[len(items)-1]
-		next = encodeSendQueueCursor(last.CreatedAt, last.QueueID)
 	}
 	respondJSON(w, http.StatusOK, map[string]any{"items": items, "nextCursor": next})
 }
@@ -311,59 +350,31 @@ func (a *App) applyDeliveryStatusBatch(ctx context.Context, statuses []openAPISe
 	if len(messageIDs) == 0 && len(queueIDs) == 0 {
 		return nil
 	}
-	where := make([]string, 0, 2)
-	args := make([]any, 0, len(messageIDs)+len(queueIDs))
-	if len(messageIDs) > 0 {
-		placeholders := make([]string, len(messageIDs))
-		for i, id := range messageIDs {
-			placeholders[i] = "?"
-			args = append(args, id)
-		}
-		where = append(where, `sent_message_id IN (`+strings.Join(placeholders, ",")+`)`)
-	}
-	if len(queueIDs) > 0 {
-		placeholders := make([]string, len(queueIDs))
-		for i, id := range queueIDs {
-			placeholders[i] = "?"
-			args = append(args, id)
-		}
-		where = append(where, `queue_id IN (`+strings.Join(placeholders, ",")+`)`)
-	}
-	rows, err := a.db.QueryContext(ctx, `SELECT sent_message_id,queue_id,recipient,status,reason,provider,occurred_at FROM delivery_events
-		WHERE `+strings.Join(where, " OR ")+` ORDER BY occurred_at DESC,id DESC`, args...)
+	rows, err := a.latestSendReceiptRows(ctx, messageIDs, queueIDs)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
-	// Keep queue-only lookups separate from message IDs. Rows arrive newest
-	// first, so retain only the latest receipt for each recipient.
 	type lookup struct{ messageID, queueID string }
-	type receiptKey struct {
-		lookup
-		recipient string
-	}
 	events := make(map[lookup][]openAPIRecipientStatus, len(messageIDs)+len(queueIDs))
-	seen := make(map[receiptKey]bool)
-	add := func(key lookup, item openAPIRecipientStatus) {
-		k := receiptKey{key, item.Recipient}
-		if !seen[k] {
-			seen[k] = true
-			events[key] = append(events[key], item)
-		}
-	}
 	for rows.Next() {
-		var messageID, queueID, occurredAt string
+		var lookupID, occurredAt string
+		var byQueue int
 		var item openAPIRecipientStatus
-		if err := rows.Scan(&messageID, &queueID, &item.Recipient, &item.Status, &item.Reason, &item.Provider, &occurredAt); err != nil {
+		if err := rows.Scan(&byQueue, &lookupID, &item.Recipient, &item.Status, &item.Reason, &item.Provider, &occurredAt); err != nil {
 			return err
 		}
+		key := lookup{messageID: lookupID}
+		if byQueue == 1 {
+			if !seenQueues[lookupID] {
+				continue
+			}
+			key = lookup{queueID: lookupID}
+		} else if !seenMessages[lookupID] {
+			continue
+		}
 		item.OccurredAt = parseTime(occurredAt)
-		if seenMessages[messageID] {
-			add(lookup{messageID: messageID}, item)
-		}
-		if seenQueues[queueID] {
-			add(lookup{queueID: queueID}, item)
-		}
+		events[key] = append(events[key], item)
 	}
 	if err := rows.Err(); err != nil {
 		return err
@@ -378,6 +389,39 @@ func (a *App) applyDeliveryStatusBatch(ctx context.Context, statuses []openAPISe
 		}
 	}
 	return nil
+}
+
+// latestSendReceiptRows only reads lookups for the visible page. Rank narrow
+// rows first so older receipts do not carry reasons and provider data through
+// the sort or across the DB connection. A receipt can win in both lookup types.
+func (a *App) latestSendReceiptRows(ctx context.Context, messageIDs, queueIDs []string) (*sql.Rows, error) {
+	branches := make([]string, 0, 2)
+	args := make([]any, 0, len(messageIDs)+len(queueIDs))
+	add := func(column string, ids []string, byQueue string) {
+		if len(ids) == 0 {
+			return
+		}
+		params := strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",")
+		branches = append(branches, `SELECT id,occurred_at,recipient,`+column+` AS lookup_id,`+byQueue+` AS by_queue
+			FROM delivery_events WHERE `+column+` IN (`+params+`)`)
+		for _, id := range ids {
+			args = append(args, id)
+		}
+	}
+	add("sent_message_id", messageIDs, "0")
+	add("queue_id", queueIDs, "1")
+	partition := "lookup_id,recipient"
+	if a.config().DBDriver == databaseDriverMySQL {
+		// Preserve Go's case-sensitive grouping under a case-insensitive collation.
+		partition = "CAST(lookup_id AS BINARY),CAST(recipient AS BINARY)"
+	}
+	return a.db.QueryContext(ctx, `WITH candidates AS (`+strings.Join(branches, " UNION ALL ")+`),
+		ranked AS (SELECT id,occurred_at,lookup_id,by_queue,
+			ROW_NUMBER() OVER (PARTITION BY by_queue,`+partition+` ORDER BY occurred_at DESC,id DESC) AS rn
+			FROM candidates)
+		SELECT r.by_queue,r.lookup_id,d.recipient,d.status,d.reason,d.provider,r.occurred_at
+		FROM ranked r JOIN delivery_events d ON d.id=r.id WHERE r.rn=1
+		ORDER BY r.occurred_at DESC,r.id DESC`, args...)
 }
 
 func applyDeliveryStatusEvents(status *openAPISendStatus, events []openAPIRecipientStatus) {
@@ -421,7 +465,7 @@ func applyDeliveryStatusEvents(status *openAPISendStatus, events []openAPIRecipi
 }
 
 func (a *App) handleOpenAPISendEvents(w http.ResponseWriter, r *http.Request) {
-	item, err := a.resolveOpenAPISendQueue(r, chi.URLParam(r, "id"))
+	item, err := a.readOpenAPISendQueue(r, chi.URLParam(r, "id"))
 	if err != nil {
 		respondOpenAPISendQueueLookupError(w, err)
 		return
@@ -439,6 +483,9 @@ func (a *App) handleOpenAPISendEvents(w http.ResponseWriter, r *http.Request) {
 	respondJSON(w, http.StatusOK, map[string]any{"auditEvents": audit, "deliveryEvents": delivery})
 }
 
+// A failed send may fail again, or be replaced in-place with a new payload.
+// Compare the snapshot at the write, including the outcome checked for retry.
+// Older databases may have variable-width UTC timestamps.
 func (a *App) handleOpenAPIRetrySend(w http.ResponseWriter, r *http.Request) {
 	item, err := a.resolveOpenAPISendQueue(r, chi.URLParam(r, "id"))
 	if err != nil {
@@ -507,8 +554,8 @@ func (a *App) updateOpenAPISend(w http.ResponseWriter, r *http.Request, item Sen
 		args = append(args, now)
 	}
 	query := "UPDATE send_queue SET " + set + ",updated_at=?,lease_owner='',lease_token='',lease_until=NULL" +
-		" WHERE id=? AND mailbox_id=? AND status=? AND attempt_count=? AND last_error=? AND (lease_until IS NULL OR lease_until<=?)"
-	args = append(args, now, item.ID, item.MailboxID, item.Status, item.AttemptCount, item.LastError, now)
+		" WHERE id=? AND mailbox_id=? AND status=? AND attempt_count=? AND last_error=? AND sent_message_id=? AND updated_at IN (?,?) AND (lease_until IS NULL OR lease_until<=?)"
+	args = append(args, now, item.ID, item.MailboxID, item.Status, item.AttemptCount, item.LastError, item.SentMessageID, queueTimestamp(item.UpdatedAt), item.UpdatedAt.UTC().Format(time.RFC3339Nano), now)
 	if item.DeliveredAt == nil {
 		query += " AND delivered_at IS NULL"
 	} else {
@@ -579,21 +626,27 @@ func (a *App) resolveOpenAPISendQueue(r *http.Request, id string) (SendQueueEntr
 }
 
 func respondOpenAPISendQueueLookupError(w http.ResponseWriter, err error) {
+	respondOpenAPILookupError(w, err, "send item")
+}
+
+func respondOpenAPILookupError(w http.ResponseWriter, err error, resource string) {
 	if errors.Is(err, sql.ErrNoRows) {
-		respondError(w, http.StatusNotFound, "send item not found")
+		respondError(w, http.StatusNotFound, resource+" not found")
 		return
 	}
-	respondError(w, http.StatusInternalServerError, "failed to load send item")
+	respondError(w, http.StatusInternalServerError, "failed to load "+resource)
 }
 
 func (a *App) handleOpenAPIMessage(w http.ResponseWriter, r *http.Request) {
 	msg, err := a.loadMessageForRequest(r, chi.URLParam(r, "id"), true)
 	if err != nil {
-		respondError(w, http.StatusNotFound, "message not found")
+		respondOpenAPILookupError(w, err, "message")
 		return
 	}
 	respondJSON(w, http.StatusOK, msg)
 }
+
+const openAPIAliasesSelect = `SELECT id,domain_id,source,destination,enabled,created_at FROM aliases`
 
 func (a *App) handleOpenAPIListAliases(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
@@ -639,7 +692,7 @@ func (a *App) handleOpenAPIListAliases(w http.ResponseWriter, r *http.Request) {
 func (a *App) handleOpenAPIGetAlias(w http.ResponseWriter, r *http.Request) {
 	item, err := scanOpenAPIAlias(a.db.QueryRowContext(r.Context(), `SELECT id,domain_id,source,destination,enabled,created_at FROM aliases WHERE id=?`, chi.URLParam(r, "id")))
 	if err != nil {
-		respondError(w, http.StatusNotFound, "alias not found")
+		respondOpenAPILookupError(w, err, "alias")
 		return
 	}
 	respondJSON(w, http.StatusOK, item)

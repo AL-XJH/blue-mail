@@ -4,13 +4,13 @@ import * as React from "react"
 import { Link, Navigate, useLocation, useSearchParams } from "react-router-dom"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { ArrowRight, KeyRound, Link2, LockKeyhole } from "lucide-react"
-import { api, type LoginResponse } from "@/lib/api"
-import { credentialMutationOptions, startAuthSession } from "@/lib/auth-session"
+import { api } from "@/lib/api"
+import { credentialMutationOptions, useAuthSubmission } from "@/lib/auth-session"
 import { DEFAULT_SITE_TITLE } from "@/lib/constants"
 import { safeInternalRedirectPath } from "@/lib/safe-redirect"
 import { useRetryAfter } from "@/hooks/use-retry-after"
 import { useMe } from "@/hooks/use-me"
-import { AuthShell } from "@/components/auth-shell"
+import { AuthShell, AuthSpinner } from "@/components/auth-shell"
 import { TurnstileBox } from "@/components/turnstile-box"
 import { PasswordInput } from "@/components/ui/password-input"
 import { Button } from "@/components/ui/button"
@@ -35,14 +35,11 @@ export function LoginPage() {
   const emailRef = React.useRef<HTMLInputElement>(null)
   const codeRef = React.useRef<HTMLInputElement>(null)
   const [challengeToken, setChallengeToken] = React.useState("")
-  // 同步锁：isPending 生效前的连点不会重复发登录请求。
-  const submittingRef = React.useRef(false)
-  const [signedIn, setSignedIn] = React.useState(false)
-  const completeLogin = (data: LoginResponse) => {
-    if (!data?.user?.id) throw new Error("响应内容格式错误")
-    startAuthSession(qc)
+  const { pending, beginSubmission, finishSubmission, completeSubmission, destination } =
+    useAuthSubmission()
+  const completeLogin = () => {
     // 此时验证码已经消费。交给目标页的 AuthGuard 校验 /me，失败时只重试身份查询。
-    setSignedIn(true)
+    completeSubmission(qc, returnTo)
   }
   const login = useMutation({
     ...credentialMutationOptions,
@@ -55,13 +52,12 @@ export function LoginPage() {
             turnstileToken,
           }),
     onSuccess: (data) => {
-      if (data?.twoFactorRequired) {
-        if (!data.challengeToken) throw new Error("响应内容格式错误")
+      if (data.twoFactorRequired && data.challengeToken) {
         setChallengeToken(data.challengeToken)
         toast({ title: uiText("请输入双因素验证码") })
         return
       }
-      completeLogin(data)
+      completeLogin()
     },
     onError: (e) => {
       // token 已被后端消费/拒绝；换一个 widget，清掉旧 token，下一次提交才可能过。
@@ -102,19 +98,17 @@ export function LoginPage() {
       description: uiText(message || "Linux.do 登录未完成"),
       variant: "destructive",
     })
-    setParams({}, { replace: true })
-  }, [params, setParams])
-  const requestedPath =
-    typeof location.state === "object" && location.state !== null && "from" in location.state
-      ? String((location.state as { from?: unknown }).from || "")
-      : ""
+    setParams({}, { replace: true, state: location.state })
+  }, [params, setParams, location.state])
+  const requestedPath = typeof location.state?.from === "string" ? location.state.from : ""
   const returnTo = safeInternalRedirectPath(requestedPath, window.location.origin) ?? "/"
   const turnstileRequired = !!publicSettings.data?.turnstileEnabled
   // 同样不能相信 hydrate 回来的 me：等挂载后的校验完成再跳转。
-  if (signedIn || (!me.isError && me.data?.user && me.isFetchedAfterMount))
+  if (destination) return <Navigate to={destination} replace />
+  if (!me.isError && me.data?.user && me.isFetchedAfterMount)
     return <Navigate to={returnTo} replace />
   const verifying = !!challengeToken || linuxDoTwoFactorRequired
-  const submitting = login.isPending || linuxDoTwoFactor.isPending
+  const submitting = pending || login.isPending || linuxDoTwoFactor.isPending
   // 设置尚在加载时仍可填写账号密码，等验证码开关明确后再提交。加载失败时保留
   // 旧站点的密码登录入口，服务端仍负责校验 Turnstile。已有双因素挑战无需等待。
   const loadingSettings =
@@ -145,7 +139,8 @@ export function LoginPage() {
             <span>{uiText("没有账号？")}</span>
             <Link
               to="/register"
-              className="font-medium text-foreground underline decoration-border underline-offset-4 transition-colors hover:decoration-foreground"
+              state={{ from: returnTo }}
+              className="rounded-sm font-medium text-brand-strong underline decoration-brand/40 underline-offset-4 transition-colors hover:decoration-current focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-ring"
             >
               {uiText("注册账号")}
             </Link>
@@ -159,7 +154,7 @@ export function LoginPage() {
         noValidate
         onSubmit={async (e) => {
           e.preventDefault()
-          if (submittingRef.current || submitDisabled) return
+          if (submitDisabled) return
           const values = new FormData(e.currentTarget)
           if (verifying) {
             if (!/^\d{6}$/.test(String(values.get("twoFactorCode") || "").trim())) {
@@ -181,7 +176,7 @@ export function LoginPage() {
             toast({ title: uiText("请先完成人机验证"), variant: "destructive" })
             return
           }
-          submittingRef.current = true
+          if (!beginSubmission()) return
           const mutation = linuxDoTwoFactorRequired ? linuxDoTwoFactor : login
           try {
             await mutation.mutateAsync(values)
@@ -207,13 +202,13 @@ export function LoginPage() {
             codeRef.current.select()
           } finally {
             mutation.reset()
-            submittingRef.current = false
+            finishSubmission()
           }
         }}
       >
         {!challengeToken && !linuxDoTwoFactorRequired ? (
           <>
-            <div className="space-y-2">
+            <div className="space-y-1.5">
               <Label htmlFor="email" className="text-sm font-medium">
                 {uiText("邮箱")}
               </Label>
@@ -229,7 +224,7 @@ export function LoginPage() {
                 className="h-11 text-base"
               />
             </div>
-            <div className="space-y-2">
+            <div className="space-y-1.5">
               <Label htmlFor="password" className="text-sm font-medium">
                 {uiText("密码")}
               </Label>
@@ -244,7 +239,7 @@ export function LoginPage() {
             </div>
           </>
         ) : (
-          <div className="space-y-2">
+          <div className="space-y-1.5">
             <Label htmlFor="twoFactorCode" className="text-sm font-medium">
               {uiText("双因素验证码")}
             </Label>
@@ -254,13 +249,13 @@ export function LoginPage() {
               id="twoFactorCode"
               name="twoFactorCode"
               required
-              className="h-11 text-center text-lg tracking-[0.35em]"
+              className="h-14 bg-brand-soft/40 text-center font-mono text-2xl font-semibold tracking-[0.35em] tabular-nums md:text-2xl"
             />
           </div>
         )}
         {!verifying && publicSettings.isError && (
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <p role="alert" className="text-sm text-destructive">
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-destructive/25 bg-destructive/5 p-3">
+            <p role="alert" className="text-sm leading-relaxed text-destructive dark:text-rose-300">
               {uiText("登录设置加载失败，验证码或第三方登录可能不可用")}
             </p>
             <Button
@@ -281,9 +276,18 @@ export function LoginPage() {
             onToken={setTurnstileToken}
           />
         )}
-        <Button className="mt-1 h-11 w-full text-base" disabled={submitDisabled}>
+        <Button
+          className="group min-h-11 h-auto w-full whitespace-normal bg-brand-strong text-base font-semibold tabular-nums text-background hover:bg-brand-strong/90 active:bg-brand-strong/90 disabled:opacity-75"
+          disabled={submitDisabled}
+        >
+          {(loadingSettings || submitting) && <AuthSpinner />}
           {submitLabel()}
-          {!submitDisabled && <ArrowRight className="h-4 w-4" />}
+          {!submitDisabled && (
+            <ArrowRight
+              aria-hidden="true"
+              className="transition-transform motion-safe:group-hover:translate-x-0.5 motion-safe:group-focus-visible:translate-x-0.5"
+            />
+          )}
         </Button>
         {verifying && (
           <Button
@@ -292,7 +296,7 @@ export function LoginPage() {
             className="w-full"
             disabled={submitting}
             onClick={() => {
-              if (submittingRef.current) return
+              if (submitting) return
               leaveChallenge()
             }}
           >
@@ -302,10 +306,10 @@ export function LoginPage() {
       </form>
       {!challengeToken && !linuxDoTwoFactorRequired && publicSettings.data?.linuxDoSSOEnabled && (
         <>
-          <div className="my-4 flex items-center gap-3 text-xs text-muted-foreground">
-            <div className="h-px flex-1 bg-border/60" />
+          <div className="my-5 flex items-center gap-3 text-xs text-muted-foreground">
+            <div className="h-px flex-1 bg-border" />
             <span>{uiText("或")}</span>
-            <div className="h-px flex-1 bg-border/60" />
+            <div className="h-px flex-1 bg-border" />
           </div>
           <Button
             type="button"
@@ -314,7 +318,7 @@ export function LoginPage() {
             disabled={submitting}
             onClick={() => window.location.assign("/api/auth/linuxdo/start")}
           >
-            <Link2 className="h-4 w-4" />
+            <Link2 aria-hidden="true" className="text-brand-strong" />
             {uiText("使用 Linux.do 登录")}
           </Button>
         </>

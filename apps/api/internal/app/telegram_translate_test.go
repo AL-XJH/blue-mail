@@ -84,7 +84,7 @@ func TestTranslateTelegramPayloadTranslatesEnglish(t *testing.T) {
 	if len(got.Parts) == 0 || !strings.Contains(got.Parts[0], "机器翻译") {
 		t.Fatalf("正文没翻译: %#v", got.Parts)
 	}
-	if !strings.HasPrefix(got.Parts[0], "<b>这是机器翻译的中文内容。</b>\n<code>Stripe</code>\n<blockquote>") {
+	if !strings.HasPrefix(got.Parts[0], "<b>这是机器翻译的中文内容。</b>\nStripe\n\n<blockquote>") {
 		t.Fatalf("卡片应为译文主题、发件人、正文引用块: %q", got.Parts[0])
 	}
 	if strings.Contains(got.Parts[0], "Your invoice for November") {
@@ -134,12 +134,13 @@ func TestTelegramWorkerSendsTranslatedText(t *testing.T) {
 		cfg.MailTranslateEnabled = true
 		cfg.TelegramTranslateEnabled = true
 	})
-	var sent []string
+	var sent, buttons []string
 	telegram := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		if text, ok := body["text"].(string); ok {
 			sent = append(sent, text)
+			buttons = append(buttons, jsonEncode(body["reply_markup"]))
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"ok":true,"result":{"message_id":1}}`))
@@ -194,7 +195,7 @@ func TestTelegramWorkerSendsTranslatedText(t *testing.T) {
 	if strings.Contains(first, "Your monthly invoice is now available") {
 		t.Fatalf("原文没被替换掉: %q", first)
 	}
-	if !strings.HasPrefix(first, "<b>这是译文正文。</b>\n<code>Stripe Billing</code>\n<blockquote>这是译文正文。") {
+	if !strings.HasPrefix(first, "<b>这是译文正文。</b>\nStripe Billing\n\n<blockquote>这是译文正文。") {
 		t.Fatalf("卡片应为译文主题、发件人、正文引用块: %q", first)
 	}
 	var delivered string
@@ -203,5 +204,70 @@ func TestTelegramWorkerSendsTranslatedText(t *testing.T) {
 	}
 	if delivered == "" {
 		t.Fatal("推送没有标记为已送达")
+	}
+	// 只在投递时调用翻译服务，展开仍读原文，返回应还原实际发出的卡片。
+	a.updateConfig(func(cfg *Config) { cfg.TelegramTranslateEnabled = false })
+	settings, err := a.telegramSettingsRecord(t.Context(), user.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cb telegramCallbackQuery
+	if err := json.Unmarshal([]byte(`{"id":"callback","message":{"message_id":1,"chat":{"id":123456789}}}`), &cb); err != nil {
+		t.Fatal(err)
+	}
+	for _, action := range []string{"p", "l"} {
+		cb.Data = action + ":tgn_translate"
+		a.handleTelegramCallback(t.Context(), settings, &cb)
+	}
+	if len(sent) != 3 || !strings.Contains(sent[1], payload.Subject) || !strings.Contains(sent[1], payload.Body) {
+		t.Fatal("expanded preview must keep the original subject and full body")
+	}
+	if sent[2] != first || buttons[2] != buttons[0] || !strings.Contains(buttons[0], "展开原文") {
+		t.Fatal("return must restore the translated card and its original-text button")
+	}
+}
+
+func BenchmarkTelegramLongBodyTranslationCheck(b *testing.B) {
+	a := &App{}
+	a.updateConfig(func(cfg *Config) {
+		cfg.MailTranslateEnabled = true
+		cfg.TelegramTranslateEnabled = true
+	})
+	payload := telegramNotificationPayload{Body: strings.Repeat("通知正文", 1<<17)}
+	for b.Loop() {
+		if got := a.translateTelegramPayload(b.Context(), payload); got.Body != payload.Body || got.Parts != nil {
+			b.Fatal("unexpected translation")
+		}
+	}
+}
+
+func TestTranslateTelegramPayloadKeepsMultibyteTail(t *testing.T) {
+	resetTranslateCache(t)
+	defer resetTranslateCache(t)
+	prefix := strings.Repeat("a", telegramTranslateMaxRunes-1) + "📩"
+	tail := "界面原文" + strings.Repeat("正文", 512)
+	var hits atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		if err := r.ParseForm(); err != nil || len(r.Form["q"]) != 1 || r.Form.Get("q") != prefix {
+			t.Errorf("unexpected translation input length %d, err=%v", len(r.Form.Get("q")), err)
+		}
+		_ = json.NewEncoder(w).Encode([][]string{{"译文", "en"}})
+	}))
+	defer server.Close()
+	old := googleDictEndpoint
+	googleDictEndpoint = server.URL
+	defer func() { googleDictEndpoint = old }()
+	a := &App{}
+	a.updateConfig(func(cfg *Config) {
+		cfg.MailTranslateEnabled = true
+		cfg.TelegramTranslateEnabled = true
+	})
+	got := a.translateTelegramPayload(t.Context(), telegramNotificationPayload{Body: prefix + tail})
+	if hits.Load() != 1 || got.Body != "译文"+tail {
+		t.Fatalf("requests=%d translated length=%d", hits.Load(), len(got.Body))
+	}
+	if telegramTruncateRunes(prefix, telegramTranslateMaxRunes) != prefix || telegramTruncateRunes(prefix+tail, telegramTranslateMaxRunes) != prefix+"…" {
+		t.Fatal("wrong truncation at UTF-8 boundary")
 	}
 }

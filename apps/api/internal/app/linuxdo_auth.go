@@ -436,10 +436,9 @@ func (a *App) finishLinuxDoLink(r *http.Request, state linuxDoLoginState, profil
 }
 
 func (a *App) finishLinuxDoLogin(w http.ResponseWriter, r *http.Request, profile linuxDoProfile, guard linuxDoCallbackGuard) {
-	userID, err := a.userIDForLinuxDoIdentity(r.Context(), profile.Subject)
+	user, err := a.linuxDoLoginUser(r.Context(), profile.Subject)
 	if err == nil {
-		user, loadErr := a.userByID(r.Context(), userID)
-		if loadErr != nil || user.Disabled {
+		if user.Disabled {
 			a.redirectLinuxDoResult(w, r, "/login", "disabled")
 			return
 		}
@@ -454,6 +453,11 @@ func (a *App) finishLinuxDoLogin(w http.ResponseWriter, r *http.Request, profile
 			return
 		}
 		http.SetCookie(w, cookie)
+		if actor, err := a.userByIDWith(r.Context(), a.db, user.ID); err == nil {
+			a.auditAdminLogin(r, actor, "linuxdo")
+		} else {
+			a.log.Warn("failed to load LinuxDo audit actor", "error", err)
+		}
 		a.redirectLinuxDoResult(w, r, "/", "success")
 		return
 	}
@@ -696,7 +700,7 @@ func (a *App) handleLinuxDoTwoFactor(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusUnauthorized, "验证已过期，请重新登录")
 		return
 	}
-	user, secret, stored, err := a.loadUserAuthWithStoredSecret(r.Context(), challenge.UserID)
+	user, secret, stored, err := a.loadUserAuthForChallenge(r.Context(), challenge.UserID)
 	if err != nil && !errors.Is(err, errNotFound) || err == nil && !user.Disabled && user.TwoFactorEnabled && strings.TrimSpace(secret) == "" {
 		a.log.Warn("failed to load two-factor configuration", "stage", "linuxdo_totp", "error", err)
 		respondError(w, http.StatusInternalServerError, "登录失败，请稍后重试")
@@ -718,7 +722,7 @@ func (a *App) handleLinuxDoTwoFactor(w http.ResponseWriter, r *http.Request) {
 		respondLoginRateLimited(w, retryAfter)
 		return
 	}
-	session, totpErr := a.completeLoginChallenge(r, challenge, secret, stored, req.Code, cfg)
+	session, totpErr := a.completeLoginChallenge(r, challenge, user, secret, stored, req.Code, cfg)
 	if errors.Is(totpErr, errLoginChallengeInvalid) {
 		a.clearLinuxDoCookie(w, "2fa", "/api/auth/linuxdo")
 		respondError(w, http.StatusUnauthorized, "验证已过期，请重新登录")
@@ -735,13 +739,11 @@ func (a *App) handleLinuxDoTwoFactor(w http.ResponseWriter, r *http.Request) {
 	}
 	a.clearLinuxDoCookie(w, "2fa", "/api/auth/linuxdo")
 	http.SetCookie(w, session)
-	if err := a.clearLoginAccountFailures(r.Context(), user.Email); err != nil {
-		a.log.Warn("failed to clear authentication failures", "stage", "linuxdo_totp", "error", err)
-	}
-	if err := a.clearLoginAccountIPFailures(r.Context(), user.Email, clientIP); err != nil {
+	if err := a.clearSuccessfulLoginFailures(r.Context(), user.Email, clientIP); err != nil {
 		a.log.Warn("failed to clear authentication failures", "stage", "linuxdo_totp", "error", err)
 	}
 	a.auditLoginAttempt("linuxdo_totp", "success", user.Email, clientIP)
+	a.auditAdminLogin(r, user, "linuxdo_totp")
 	respondJSON(w, http.StatusOK, map[string]any{"user": user})
 }
 
@@ -772,14 +774,8 @@ func (a *App) handleLinuxDoUnlink(w http.ResponseWriter, r *http.Request) {
 	user := currentUser(r)
 	var affected int64
 	if !a.writeLinuxDoLink(w, r, user, req.CurrentPassword, req.TwoFactorCode, func(tx *sql.Tx) bool {
-		result, err := tx.ExecContext(r.Context(), `DELETE FROM oauth_identities WHERE provider=? AND user_id=?`, linuxDoProvider, user.ID)
-		if err == nil {
-			affected, err = result.RowsAffected()
-		}
-		if err == nil {
-			// 即使尚未绑定，也要撤销此前已通过再认证的授权请求。
-			_, err = tx.ExecContext(r.Context(), `DELETE FROM oauth_login_states WHERE user_id=? AND purpose='link'`, user.ID)
-		}
+		var err error
+		affected, err = unlinkLinuxDoIdentityTx(r.Context(), tx, user.ID)
 		if err != nil {
 			respondError(w, http.StatusInternalServerError, "解除绑定失败")
 			return false
@@ -789,6 +785,36 @@ func (a *App) handleLinuxDoUnlink(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	respondJSON(w, http.StatusOK, map[string]any{"ok": true, "unlinked": affected > 0})
+}
+
+// The user lock serializes unlink with binding callbacks and login completion.
+// Login challenges do not record the first factor, so revoke all pending
+// challenges for this user while preserving established sessions.
+func unlinkLinuxDoIdentityTx(ctx context.Context, tx *sql.Tx, userID string) (int64, error) {
+	result, err := tx.ExecContext(ctx, `DELETE FROM oauth_identities WHERE provider=? AND user_id=?`, linuxDoProvider, userID)
+	if err != nil {
+		return 0, err
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM oauth_login_states WHERE user_id=? AND purpose='link'`, userID); err != nil {
+		return 0, err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM login_challenges WHERE user_id=?`, userID); err != nil {
+		return 0, err
+	}
+	var remaining bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM oauth_identities WHERE provider=? AND user_id=?)
+		OR EXISTS(SELECT 1 FROM oauth_login_states WHERE user_id=? AND purpose='link')
+		OR EXISTS(SELECT 1 FROM login_challenges WHERE user_id=?)`, linuxDoProvider, userID, userID, userID).Scan(&remaining); err != nil {
+		return 0, err
+	}
+	if remaining {
+		return 0, errors.New("incomplete Linux.do unlink")
+	}
+	return affected, nil
 }
 
 var errLinuxDoIdentityConflict = errors.New("linux.do identity conflict")
@@ -822,13 +848,23 @@ func (a *App) bindLinuxDoIdentityTx(ctx context.Context, tx *sql.Tx, userID stri
 	return err
 }
 
-func (a *App) userIDForLinuxDoIdentity(ctx context.Context, subject string) (string, error) {
-	var userID string
-	err := a.db.QueryRowContext(ctx, `SELECT user_id FROM oauth_identities WHERE provider=? AND subject=?`, linuxDoProvider, subject).Scan(&userID)
+// The callback returns a redirect, so only load the account fields needed
+// by finishFirstFactor. A dangling binding must never enable registration.
+func (a *App) linuxDoLoginUser(ctx context.Context, subject string) (*User, error) {
+	var user User
+	var disabled, enabled int
+	err := a.db.QueryRowContext(ctx, `SELECT oi.user_id,COALESCE(u.email,''),COALESCE(u.disabled,1),COALESCE(u.two_factor_enabled,0)
+  FROM oauth_identities oi LEFT JOIN users u ON u.id=oi.user_id
+  WHERE oi.provider=? AND oi.subject=?`, linuxDoProvider, subject).Scan(&user.ID, &user.Email, &disabled, &enabled)
 	if errors.Is(err, sql.ErrNoRows) {
-		return "", errNotFound
+		return nil, errNotFound
 	}
-	return userID, err
+	if err != nil {
+		return nil, err
+	}
+	user.Disabled = intBool(disabled)
+	user.TwoFactorEnabled = intBool(enabled)
+	return &user, nil
 }
 
 func (a *App) verifyLinuxDoReauthentication(ctx context.Context, userID, password, code, clientIP string) error {

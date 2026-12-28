@@ -172,28 +172,26 @@ func (a *App) handleListRegistrationInvites(w http.ResponseWriter, r *http.Reque
 		query += " WHERE " + strings.Join(conditions, " AND ")
 	}
 	query += " ORDER BY i.created_at DESC, i.id DESC LIMIT ? OFFSET ?"
-	var db dbRowsQueryer = a.db
-	var tx *sql.Tx
+	// Counters, revisions and group availability must describe one snapshot,
+	// even if the caller did not request usage totals.
+	var opts *sql.TxOptions
+	if a.config().DBDriver != databaseDriverSQLite {
+		opts = &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}
+	}
+	tx, err := a.db.BeginTx(r.Context(), opts)
+	if err != nil {
+		respondError(w, http.StatusInternalServerError, "无法加载邀请码")
+		return
+	}
+	defer tx.Rollback()
 	var summary inviteUsageSummary
 	if includeSummary {
-		// A concurrent redemption must be reflected in both reads or neither.
-		var opts *sql.TxOptions
-		if a.config().DBDriver != databaseDriverSQLite {
-			opts = &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}
-		}
-		tx, err = a.db.BeginTx(r.Context(), opts)
-		if err != nil {
-			respondError(w, http.StatusInternalServerError, "无法加载邀请码统计")
-			return
-		}
-		defer tx.Rollback()
 		if err := summary.load(r.Context(), tx, createdBy, status); err != nil {
 			respondError(w, http.StatusInternalServerError, "无法加载邀请码统计")
 			return
 		}
-		db = tx
 	}
-	rows, err := db.QueryContext(r.Context(), query, append(args, limit+1, offset)...)
+	rows, err := tx.QueryContext(r.Context(), query, append(args, limit+1, offset)...)
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, "无法加载邀请码")
 		return
@@ -234,13 +232,6 @@ func (a *App) handleListRegistrationInvites(w http.ResponseWriter, r *http.Reque
 		respondError(w, http.StatusInternalServerError, "无法加载邀请码")
 		return
 	}
-	// Release SQLite's single connection before looking up group names.
-	if tx != nil {
-		if err := tx.Commit(); err != nil {
-			respondError(w, http.StatusInternalServerError, "无法加载邀请码统计")
-			return
-		}
-	}
 	referenced := make([]string, 0)
 	seen := map[string]bool{}
 	for i := range items {
@@ -252,9 +243,13 @@ func (a *App) handleListRegistrationInvites(w http.ResponseWriter, r *http.Reque
 			referenced = append(referenced, id)
 		}
 	}
-	names, err := a.permissionGroupNamesByID(r.Context(), nil, referenced)
+	names, err := permissionGroupNamesByID(r.Context(), tx, referenced, "")
 	if err != nil {
 		a.log.Error("failed to load permission group names for registration invites", "error", err)
+		respondError(w, http.StatusInternalServerError, "无法加载邀请码")
+		return
+	}
+	if err := tx.Commit(); err != nil {
 		respondError(w, http.StatusInternalServerError, "无法加载邀请码")
 		return
 	}
@@ -324,57 +319,49 @@ func registrationInviteGroupSummaries(ids []string, names map[string]string) []P
 	return out
 }
 
-func (a *App) permissionGroupNamesByID(ctx context.Context, tx *sql.Tx, ids []string) (map[string]string, error) {
-	out := map[string]string{}
-	if len(ids) == 0 {
-		return out, nil
+func permissionGroupNamesByID(ctx context.Context, tx *sql.Tx, ids []string, lock string) (map[string]string, error) {
+	out := make(map[string]string, len(ids))
+	// A full page can reference more groups than one SQL statement can bind.
+	// Writers must acquire locks in a stable order even across chunk boundaries.
+	if lock != "" {
+		ids = slices.Clone(ids)
+		slices.Sort(ids)
 	}
-	placeholders := make([]string, len(ids))
-	args := make([]any, len(ids))
-	for i, id := range ids {
-		placeholders[i] = "?"
-		args[i] = id
-	}
-	var db dbRowsQueryer = a.db
-	query := "SELECT id,name FROM permission_groups WHERE id IN (" + strings.Join(placeholders, ",") + ")"
-	if tx != nil {
-		// Lock the groups in a stable order through invite creation.
-		db = tx
-		query += " ORDER BY id" + a.permissionGroupWriteLock()
-	}
-	rows, err := db.QueryContext(ctx, query, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var id, name string
-		if err := rows.Scan(&id, &name); err != nil {
+	for batch := range slices.Chunk(ids, 500) {
+		args := make([]any, len(batch))
+		for i, id := range batch {
+			args[i] = id
+		}
+		query := "SELECT id,name FROM permission_groups WHERE id IN (?" + strings.Repeat(",?", len(batch)-1) + ")"
+		if lock != "" {
+			query += " ORDER BY id" + lock
+		}
+		rows, err := tx.QueryContext(ctx, query, args...)
+		if err != nil {
 			return nil, err
 		}
-		out[id] = name
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
+		for rows.Next() {
+			var id, name string
+			if err := rows.Scan(&id, &name); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			out[id] = name
+		}
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
 	}
 	return out, nil
 }
 
-func (a *App) beginRegistrationInviteWrite(w http.ResponseWriter, r *http.Request) *sql.Tx {
+func (a *App) beginRegistrationInviteWrite(w http.ResponseWriter, r *http.Request) (*sql.Tx, lockedSession) {
 	if user := currentUser(r); user == nil || user.Role != "admin" {
 		respondError(w, http.StatusForbidden, "super administrator required")
-		return nil
+		return nil, lockedSession{}
 	}
-	tx, err := a.db.BeginTx(r.Context(), nil)
-	if err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to start transaction")
-		return nil
-	}
-	if a.adminSessionActorTx(w, r, tx, "", "", "") == nil {
-		tx.Rollback()
-		return nil
-	}
-	return tx
+	tx, _, session := a.beginAdminSessionWriteWithSession(w, r, "")
+	return tx, session
 }
 
 type registrationInviteOptions struct {
@@ -422,7 +409,7 @@ func (a *App) handleCreateRegistrationInvite(w http.ResponseWriter, r *http.Requ
 		}
 		code = normalized
 	}
-	tx := a.beginRegistrationInviteWrite(w, r)
+	tx, session := a.beginRegistrationInviteWrite(w, r)
 	if tx == nil {
 		return
 	}
@@ -431,10 +418,10 @@ func (a *App) handleCreateRegistrationInvite(w http.ResponseWriter, r *http.Requ
 	if items == nil {
 		return
 	}
-	if err := tx.Commit(); err != nil {
-		respondError(w, http.StatusInternalServerError, "创建邀请码失败")
+	if !a.commitSessionWrite(w, tx, session, "创建邀请码失败") {
 		return
 	}
+	a.auditInviteCreation(r, items)
 	respondJSON(w, http.StatusCreated, items[0])
 }
 
@@ -465,15 +452,33 @@ func (a *App) handleBatchCreateRegistrationInvites(w http.ResponseWriter, r *htt
 		return items != nil
 	}
 	if a.writeWithSessionReauth(w, r, currentUser(r), req.CurrentPassword, req.TwoFactorCode, requireSuperAdminTx(w), write) {
+		a.auditInviteCreation(r, items)
 		respondJSON(w, http.StatusCreated, map[string]any{"items": items})
 	}
+}
+
+// Call only for inserts and non-no-op edits. An incomplete write must
+// roll back the entire operation, including any second factor consumption.
+func writeInviteRows(ctx context.Context, tx *sql.Tx, want int, query string, args ...any) error {
+	result, err := tx.ExecContext(ctx, query, args...)
+	if err != nil {
+		return err
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != int64(want) {
+		return fmt.Errorf("invite write affected %d rows, expected %d", n, want)
+	}
+	return nil
 }
 
 // All codes in a batch share the same locked group snapshot. Only the
 // single-invite endpoint accepts a caller-supplied code.
 func (a *App) insertRegistrationInvites(w http.ResponseWriter, r *http.Request, tx *sql.Tx, opts registrationInviteOptions, count int, customCode string) []RegistrationInvite {
 	groupIDs := opts.PermissionGroupIDs
-	names, err := a.permissionGroupNamesByID(r.Context(), tx, groupIDs)
+	names, err := permissionGroupNamesByID(r.Context(), tx, groupIDs, a.permissionGroupWriteLock())
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, "无法加载邀请码用户组")
 		return nil
@@ -505,7 +510,7 @@ func (a *App) insertRegistrationInvites(w http.ResponseWriter, r *http.Request, 
 		args = append(args, item.ID, item.Code, item.MaxUses, 0, raw, user.ID, nowText, nowText)
 	}
 	values := strings.TrimSuffix(strings.Repeat("(?,?,?,?,?,?,?,?),", count), ",")
-	_, err = tx.ExecContext(r.Context(), `INSERT INTO registration_invites(id,code,max_uses,used_count,permission_group_ids_json,created_by,created_at,updated_at) VALUES `+values, args...)
+	err = writeInviteRows(r.Context(), tx, count, `INSERT INTO registration_invites(id,code,max_uses,used_count,permission_group_ids_json,created_by,created_at,updated_at) VALUES `+values, args...)
 	if err != nil {
 		if isUniqueViolation(err) {
 			respondError(w, http.StatusConflict, "该邀请码已存在")
@@ -600,20 +605,23 @@ func (a *App) handleUpdateRegistrationInvite(w http.ResponseWriter, r *http.Requ
 			}
 		}
 		now := a.now().UTC().Format(registrationInviteTimestampLayout)
-		if _, err := tx.ExecContext(ctx, "UPDATE registration_invites SET max_uses=?,updated_at=? WHERE id=?", req.MaxUses, now, id); err != nil {
+		if err := writeInviteRows(ctx, tx, 1, "UPDATE registration_invites SET max_uses=?,updated_at=? WHERE id=?", req.MaxUses, now, id); err != nil {
 			respondError(w, http.StatusInternalServerError, "调整邀请码使用上限失败")
 			return false
 		}
 		return true
 	}
 	if a.editRegistrationInvite(w, r, req.registrationInviteEdit, update) {
+		if req.MaxUses != req.ExpectedMaxUses {
+			a.auditAdmin(r, "invite.update", chi.URLParam(r, "id"), "maxUses")
+		}
 		respondJSON(w, http.StatusOK, map[string]any{"ok": true, "maxUses": req.MaxUses, "usedCount": *req.ExpectedUsedCount, "remainingUses": req.MaxUses - *req.ExpectedUsedCount})
 	}
 }
 
 func (a *App) handleDeleteRegistrationInvite(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	tx := a.beginRegistrationInviteWrite(w, r)
+	tx, session := a.beginRegistrationInviteWrite(w, r)
 	if tx == nil {
 		return
 	}
@@ -632,10 +640,10 @@ func (a *App) handleDeleteRegistrationInvite(w http.ResponseWriter, r *http.Requ
 		respondError(w, http.StatusNotFound, "邀请码不存在")
 		return
 	}
-	if err := tx.Commit(); err != nil {
-		respondError(w, http.StatusInternalServerError, "删除邀请码失败")
+	if !a.commitSessionWrite(w, tx, session, "删除邀请码失败") {
 		return
 	}
+	a.auditAdmin(r, "invite.delete", chi.URLParam(r, "id"))
 	respondJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -748,7 +756,7 @@ func (a *App) handleUpdateRegistrationInviteGroups(w http.ResponseWriter, r *htt
 			respondError(w, http.StatusConflict, "邀请码绑定的用户组已变更，请刷新后重试")
 			return false
 		}
-		names, err := a.permissionGroupNamesByID(r.Context(), tx, req.GroupIDs)
+		names, err := permissionGroupNamesByID(r.Context(), tx, req.GroupIDs, a.permissionGroupWriteLock())
 		if err != nil {
 			respondError(w, http.StatusInternalServerError, "无法加载邀请码用户组")
 			return false
@@ -764,13 +772,16 @@ func (a *App) handleUpdateRegistrationInviteGroups(w http.ResponseWriter, r *htt
 			return true
 		}
 		now := a.now().UTC().Format(registrationInviteTimestampLayout)
-		if _, err := tx.ExecContext(r.Context(), "UPDATE registration_invites SET permission_group_ids_json=?,updated_at=? WHERE id=?", jsonEncode(req.GroupIDs), now, id); err != nil {
+		if err := writeInviteRows(r.Context(), tx, 1, "UPDATE registration_invites SET permission_group_ids_json=?,updated_at=? WHERE id=?", jsonEncode(req.GroupIDs), now, id); err != nil {
 			respondError(w, http.StatusInternalServerError, "调整邀请码用户组失败")
 			return false
 		}
 		return true
 	}
 	if a.editRegistrationInvite(w, r, req.registrationInviteEdit, update) {
+		if !slices.Equal(req.ExpectedGroupIDs, req.GroupIDs) {
+			a.auditAdmin(r, "invite.update", chi.URLParam(r, "id"), "permissionGroupIds")
+		}
 		respondJSON(w, http.StatusOK, map[string]any{"ok": true, "permissionGroupIds": req.GroupIDs, "permissionGroups": groups})
 	}
 }
@@ -854,6 +865,11 @@ func (a *App) handleRevokeRegistrationInvites(w http.ResponseWriter, r *http.Req
 		return true
 	}
 	if a.writeWithSessionReauth(w, r, currentUser(r), req.CurrentPassword, req.TwoFactorCode, requireSuperAdminTx(w), write) {
+		ids := make([]string, len(req.Items))
+		for i, item := range req.Items {
+			ids[i] = item.ID
+		}
+		a.auditAdminTargets(r, "invite.revoke", ids)
 		respondJSON(w, http.StatusOK, map[string]any{"ok": true, "revoked": len(args)})
 	}
 }

@@ -35,6 +35,9 @@ type backupDiscoveryRequest struct {
 }
 
 type backupDiscoveryState struct {
+	// A deleted request can be recreated with the same deterministic job ID.
+	// Older jobs and their pages both omit this publication identifier.
+	InventoryID    string `json:"inventoryId,omitempty"`
 	Count          int    `json:"count"`
 	Ready          bool   `json:"ready"`
 	SourceFolderID string `json:"sourceFolderId,omitempty"`
@@ -64,10 +67,11 @@ type backupDiscoverySource struct {
 }
 
 type backupDiscoveryPage struct {
-	Version int                          `json:"version"`
-	JobID   string                       `json:"jobId"`
-	Page    int                          `json:"page"`
-	Entries []storage.RecoveryIndexEntry `json:"entries"`
+	InventoryID string                       `json:"inventoryId,omitempty"`
+	Version     int                          `json:"version"`
+	JobID       string                       `json:"jobId"`
+	Page        int                          `json:"page"`
+	Entries     []storage.RecoveryIndexEntry `json:"entries"`
 }
 
 type backupDiscoveryPageGuard struct {
@@ -190,7 +194,7 @@ func (a *App) enqueueBackupDiscovery(ctx context.Context, actor string, req back
 		err = drive.checkTx(ctx, a, tx)
 	}
 	if err == nil {
-		err = a.backupCAS(ctx, tx, backupJobPrefix+id, "", job)
+		err = a.insertSealedBackupRows(ctx, tx, sealedBackupRow{backupJobPrefix + id, sealed})
 	}
 	if errors.Is(err, errBackupConflict) {
 		// Release SQLite's single connection before looking up the winner.
@@ -309,15 +313,13 @@ func (a *App) publishBackupDiscovery(ctx context.Context, lease backupLease, ent
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		registry, registryRaw, err := a.backupRegistry(ctx)
+		state, err := a.activeBackupJob(ctx, lease, false)
 		if err != nil {
 			return err
 		}
-		if registry.Active == nil || registry.Active.ID != lease.ID || registry.Active.Token != lease.Token || !registry.Active.Until.After(a.now()) {
-			return errBackupConflict
-		}
-		job, jobRaw, err := a.backupReadJob(ctx, lease.ID)
-		if err != nil || job.Kind != "discover" || job.Status != "running" || job.WorkerToken != lease.Token || job.CancelRequested || job.Discovery.Ready {
+		job, registry := state.job, state.registry
+		jobRaw, registryRaw := state.rows[backupJobPrefix+job.ID], state.rows[backupRegistryKey]
+		if job.Kind != "discover" || job.Discovery.Ready {
 			return errBackupConflict
 		}
 		vault, vaultRaw, err := a.loadBackupDestinationState(ctx)
@@ -335,13 +337,16 @@ func (a *App) publishBackupDiscovery(ctx context.Context, lease backupLease, ent
 		if !bound {
 			return errBackupConflict
 		}
-		pages := []backupDiscoveryPage{}
+		job.Discovery.InventoryID = newID("inv")
+		pages := make([]sealedBackupRow, 0, backupDiscoveryMaxEntries/backupDiscoveryPageSize)
 		for start := 0; start < len(entries); start += backupDiscoveryPageSize {
-			page := backupDiscoveryPage{Version: 1, JobID: job.ID, Page: len(pages), Entries: append([]storage.RecoveryIndexEntry{}, entries[start:min(start+backupDiscoveryPageSize, len(entries))]...)}
-			if _, err := a.backupSeal(backupDiscoveryPageKey(job.ID, page.Page), page); err != nil {
+			page := backupDiscoveryPage{Version: 1, JobID: job.ID, InventoryID: job.Discovery.InventoryID, Page: len(pages), Entries: entries[start:min(start+backupDiscoveryPageSize, len(entries))]}
+			key := backupDiscoveryPageKey(job.ID, page.Page)
+			raw, err := a.backupSeal(key, page)
+			if err != nil {
 				return err
 			}
-			pages = append(pages, page)
+			pages = append(pages, sealedBackupRow{key, raw})
 		}
 		job.Discovery.Count, job.Discovery.Pages, job.Discovery.Ready = len(entries), len(pages), true
 		tx, err := a.db.BeginTx(ctx, nil)
@@ -356,10 +361,8 @@ func (a *App) publishBackupDiscovery(ctx context.Context, lease backupLease, ent
 		if err == nil {
 			err = drive.checkTx(ctx, a, tx)
 		}
-		for _, page := range pages {
-			if err == nil {
-				err = a.backupCAS(ctx, tx, backupDiscoveryPageKey(job.ID, page.Page), "", page)
-			}
+		if err == nil {
+			err = a.insertSealedBackupRows(ctx, tx, pages...)
 		}
 		if err == nil {
 			err = a.backupCAS(ctx, tx, backupJobPrefix+job.ID, jobRaw, job)
@@ -374,6 +377,11 @@ func (a *App) publishBackupDiscovery(ctx context.Context, lease backupLease, ent
 
 func backupDiscoveryPageKey(jobID string, page int) string {
 	return backupDiscoveryPrefix + jobID + "." + strconv.Itoa(page)
+}
+
+func (value backupDiscoveryPage) matches(job backupJob, page int) bool {
+	wantCount := min(backupDiscoveryPageSize, job.Discovery.Count-page*backupDiscoveryPageSize)
+	return value.Version == 1 && value.JobID == job.ID && value.InventoryID == job.Discovery.InventoryID && value.Page == page && len(value.Entries) == wantCount
 }
 
 func (a *App) readBackupDiscoveryPages(ctx context.Context, job backupJob) ([]backupDiscoveryPageGuard, error) {
@@ -414,8 +422,7 @@ func (a *App) readBackupDiscoveryPages(ctx context.Context, job backupJob) ([]ba
 		if err := a.backupOpen(key, raw, &value); err != nil {
 			return nil, errBackupRestoreSource
 		}
-		wantCount := min(backupDiscoveryPageSize, job.Discovery.Count-page*backupDiscoveryPageSize)
-		if value.Version != 1 || value.JobID != job.ID || value.Page != page || len(value.Entries) != wantCount {
+		if !value.matches(job, page) {
 			return nil, errBackupRestoreSource
 		}
 		pages[page] = backupDiscoveryPageGuard{key: key, raw: raw, value: value}
@@ -442,8 +449,7 @@ func (a *App) readBackupDiscoveryPage(ctx context.Context, job backupJob, page i
 	if err != nil {
 		return backupDiscoveryPageGuard{}, errBackupRestoreSource
 	}
-	wantCount := min(backupDiscoveryPageSize, job.Discovery.Count-page*backupDiscoveryPageSize)
-	if value.Version != 1 || value.JobID != job.ID || value.Page != page || len(value.Entries) != wantCount {
+	if !value.matches(job, page) {
 		return backupDiscoveryPageGuard{}, errBackupRestoreSource
 	}
 	return backupDiscoveryPageGuard{key: key, raw: raw, value: value}, nil
@@ -480,6 +486,32 @@ func (a *App) readBackupDiscoveryEntry(ctx context.Context, job backupJob, id st
 	return matched, guard, nil
 }
 
+func (a *App) backupDiscoveryAt(ctx context.Context, job backupJob, source string, cutoff time.Time) (storage.RecoveryIndexEntry, bool, error) {
+	if job.Discovery.Count == 0 {
+		return storage.RecoveryIndexEntry{}, false, nil
+	}
+	pages, err := a.readBackupDiscoveryPages(ctx, job)
+	if err != nil {
+		return storage.RecoveryIndexEntry{}, false, err
+	}
+	entries := make([]storage.RecoveryIndexEntry, 0, job.Discovery.Count)
+	for _, page := range pages {
+		entries = append(entries, page.value.Entries...)
+	}
+	return storage.LatestRecoveryIndexAt(entries, source, cutoff)
+}
+
+func parseBackupDiscoveryCutoff(q url.Values) (string, time.Time, error) {
+	// Require one original source and keep the cutoff separate from pagination
+	// and other selectors. Otherwise the same cutoff could pick another receipt.
+	source := q.Get("originalDestinationId")
+	cutoff, ok := storage.ParseRecoveryIndexTime(q.Get("asOf"), true)
+	if len(q) != 2 || len(q["asOf"]) != 1 || len(q["originalDestinationId"]) != 1 || !ok || !storage.ValidDestinationID(source) {
+		return "", time.Time{}, errBackupInvalid
+	}
+	return source, cutoff, nil
+}
+
 func (a *App) handleBackupDiscoveryResults(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	job, _, err := a.backupReadJob(r.Context(), chi.URLParam(r, "id"))
@@ -492,9 +524,31 @@ func (a *App) handleBackupDiscoveryResults(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	q, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		a.backupError(w, errBackupInvalid)
+		return
+	}
+	if q.Has("asOf") {
+		source, cutoff, err := parseBackupDiscoveryCutoff(q)
+		if err != nil {
+			a.backupError(w, err)
+			return
+		}
+		entry, found, err := a.backupDiscoveryAt(r.Context(), job, source, cutoff)
+		if err != nil {
+			a.backupError(w, err)
+			return
+		}
+		items := []backupDiscoveryItem{}
+		if found {
+			items = append(items, discoveryEntryView(entry))
+		}
+		respondJSON(w, http.StatusOK, map[string]any{"items": items, "nextCursor": "", "total": len(items)})
+		return
+	}
 	sourceID := q.Get("originalDestinationId")
 	includeSummary := q.Get("includeSummary") == "true"
-	if err != nil || len(q["cursor"]) > 1 || len(q["originalDestinationId"]) > 1 ||
+	if len(q["cursor"]) > 1 || len(q["originalDestinationId"]) > 1 ||
 		(q.Has("originalDestinationId") && !backupDiscoveryDestinationPattern.MatchString(sourceID)) ||
 		len(q["includeSummary"]) > 1 || (q.Has("includeSummary") && !includeSummary && q.Get("includeSummary") != "false") {
 		a.backupError(w, errBackupInvalid)
@@ -508,6 +562,9 @@ func (a *App) handleBackupDiscoveryResults(w http.ResponseWriter, r *http.Reques
 	// 无筛选沿用旧游标和单页读取。筛选后分页位置只对同一组查询条件有效。
 	filtered := filter != (backupArchiveFilter{}) || sourceID != ""
 	cursorKey := job.ID
+	if job.Discovery.InventoryID != "" {
+		cursorKey += "." + job.Discovery.InventoryID
+	}
 	if filtered {
 		key := filter.From.UTC().Format(time.RFC3339Nano) + "/" + filter.To.UTC().Format(time.RFC3339Nano) + "/" + filter.SHA256
 		if filter.MinBytes != nil || filter.MaxBytes != nil {

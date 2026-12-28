@@ -232,11 +232,11 @@ type backupRestoreView struct {
 const sqliteBackupJobPredicate = "substr(key,1,length('" + backupJobPrefix + "'))='" + backupJobPrefix + "' COLLATE NOCASE"
 const backupJobScanSize = 100
 
-type sealedBackupJob struct{ key, raw string }
+type sealedBackupRow struct{ key, raw string }
 
 // A zero limit reads a single snapshot for the history API. Background tasks
 // release the connection between pages. Never hold it during decryption.
-func (a *App) readSealedBackupJobs(ctx context.Context, cursor string, limit int) ([]sealedBackupJob, error) {
+func (a *App) readSealedBackupJobs(ctx context.Context, cursor string, limit int) ([]sealedBackupRow, error) {
 	driver := a.config().DBDriver
 	column := keyColumnSQL(driver)
 	query := "SELECT " + column + ",value FROM system_settings WHERE "
@@ -256,9 +256,9 @@ func (a *App) readSealedBackupJobs(ctx context.Context, cursor string, limit int
 		return nil, err
 	}
 	defer rows.Close()
-	var page []sealedBackupJob
+	var page []sealedBackupRow
 	for rows.Next() {
-		var job sealedBackupJob
+		var job sealedBackupRow
 		if err := rows.Scan(&job.key, &job.raw); err != nil {
 			return nil, err
 		}
@@ -311,9 +311,14 @@ func (a *App) backupOpen(key, raw string, dst any) error {
 	return nil
 }
 
-func (a *App) backupRead(ctx context.Context, key string, dst any) (string, error) {
+func (a *App) backupRaw(ctx context.Context, key string) (string, error) {
 	var raw string
 	err := a.db.QueryRowContext(ctx, `SELECT value FROM system_settings WHERE `+keyColumnSQL(a.config().DBDriver)+`=?`, key).Scan(&raw)
+	return raw, err
+}
+
+func (a *App) backupRead(ctx context.Context, key string, dst any) (string, error) {
+	raw, err := a.backupRaw(ctx, key)
 	if err != nil {
 		return "", err
 	}
@@ -321,12 +326,23 @@ func (a *App) backupRead(ctx context.Context, key string, dst any) (string, erro
 }
 
 func (a *App) backupRegistry(ctx context.Context) (backupRegistry, string, error) {
-	value := backupRegistry{Version: 1, Pending: []string{}, Success: map[string]backupSuccess{}}
-	raw, err := a.backupRead(ctx, backupRegistryKey, &value)
+	raw, err := a.backupRaw(ctx, backupRegistryKey)
 	if errors.Is(err, sql.ErrNoRows) {
-		return value, "", nil
+		return newBackupRegistry(), "", nil
 	}
 	if err != nil {
+		return backupRegistry{}, "", err
+	}
+	return a.openBackupRegistry(raw)
+}
+
+func newBackupRegistry() backupRegistry {
+	return backupRegistry{Version: 1, Pending: []string{}, Success: map[string]backupSuccess{}}
+}
+
+func (a *App) openBackupRegistry(raw string) (backupRegistry, string, error) {
+	value := newBackupRegistry()
+	if err := a.backupOpen(backupRegistryKey, raw, &value); err != nil {
 		return value, "", err
 	}
 	if value.Version != 1 || len(value.Pending) > backupQueueLimit || len(value.Success) > 64 {
@@ -351,11 +367,19 @@ func (a *App) backupReadJob(ctx context.Context, id string) (backupJob, string, 
 	if !backupJobIDPattern.MatchString(id) {
 		return job, "", errBackupMissing
 	}
-	raw, err := a.backupRead(ctx, backupJobPrefix+id, &job)
+	raw, err := a.backupRaw(ctx, backupJobPrefix+id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return job, "", errBackupMissing
 	}
 	if err != nil {
+		return job, "", err
+	}
+	return a.openBackupJob(id, raw)
+}
+
+func (a *App) openBackupJob(id, raw string) (backupJob, string, error) {
+	var job backupJob
+	if err := a.backupOpen(backupJobPrefix+id, raw, &job); err != nil {
 		return job, "", err
 	}
 	if job.ID != id || !validBackupJob(job) {
@@ -371,14 +395,34 @@ func (a *App) backupCAS(ctx context.Context, db dbExecutor, key, previous string
 	if err != nil {
 		return err
 	}
-	column := keyColumnSQL(a.config().DBDriver)
-	var result sql.Result
 	if previous == "" {
-		query := insertIgnoreSQL(a.config().DBDriver, `INSERT INTO system_settings(`+column+`,value,updated_at) VALUES(?,?,?)`, `(`+column+`)`)
-		result, err = db.ExecContext(ctx, query, key, raw, a.now().UTC().Format(backupSQLTime))
-	} else {
-		result, err = db.ExecContext(ctx, `UPDATE system_settings SET value=?,updated_at=? WHERE `+column+`=? AND value=?`, raw, a.now().UTC().Format(backupSQLTime), key, previous)
+		return a.insertSealedBackupRows(ctx, db, sealedBackupRow{key, raw})
 	}
+	column := keyColumnSQL(a.config().DBDriver)
+	result, err := db.ExecContext(ctx, `UPDATE system_settings SET value=?,updated_at=? WHERE `+column+`=? AND value=?`, raw, a.now().UTC().Format(backupSQLTime), key, previous)
+	return backupAffectedRows(result, err, 1)
+}
+
+// Insert authenticated rows exactly as preflight sized them. Multi-row callers
+// must roll back their transaction on any conflict, including a partial insert.
+func (a *App) insertSealedBackupRows(ctx context.Context, db dbExecutor, rows ...sealedBackupRow) error {
+	if len(rows) == 0 {
+		return nil
+	}
+	driver := a.config().DBDriver
+	column := keyColumnSQL(driver)
+	stamp := a.now().UTC().Format(backupSQLTime)
+	args := make([]any, 0, len(rows)*3)
+	for _, row := range rows {
+		args = append(args, row.key, row.raw, stamp)
+	}
+	tuples := strings.TrimSuffix(strings.Repeat("(?,?,?),", len(rows)), ",")
+	query := insertIgnoreSQL(driver, "INSERT INTO system_settings("+column+",value,updated_at) VALUES"+tuples, "("+column+")")
+	result, err := db.ExecContext(ctx, query, args...)
+	return backupAffectedRows(result, err, int64(len(rows)))
+}
+
+func backupAffectedRows(result sql.Result, err error, want int64) error {
 	if err != nil {
 		return err
 	}
@@ -386,7 +430,7 @@ func (a *App) backupCAS(ctx context.Context, db dbExecutor, key, previous string
 	if err != nil {
 		return err
 	}
-	if n != 1 {
+	if n != want {
 		return errBackupConflict
 	}
 	return nil
@@ -483,6 +527,17 @@ func (a *App) replayBackupRequest(ctx context.Context, id, kind, fingerprint str
 	return existing, nil
 }
 
+func (a *App) beginBackupArtifactAdmission() (func(), error) {
+	release, err := catalog.BeginAdmission(a.config().BackupArtifactDir)
+	if errors.Is(err, catalog.ErrBusy) {
+		return nil, errBackupConflict
+	}
+	if err != nil {
+		return nil, errBackupExecution
+	}
+	return release, nil
+}
+
 func (a *App) enqueueBackupUpload(ctx context.Context, actorID, requestID, artifactID string, ids []string, expectedRevision ...string) (backupJob, error) {
 	return a.enqueueBackupJob(ctx, actorID, requestID, artifactID, ids, "upload", "", expectedRevision...)
 }
@@ -548,6 +603,12 @@ func (a *App) enqueueBackupJobGuarded(ctx context.Context, actorID, requestID, a
 		if err != nil {
 			return empty, err
 		}
+		defer clear(key)
+		release, err := a.beginBackupArtifactAdmission()
+		if err != nil {
+			return empty, err
+		}
+		defer release()
 		file, opened, err := catalog.Open(a.config().BackupArtifactDir, artifactID, key, backupMaxBytes)
 		if err != nil {
 			return empty, errBackupExecution
@@ -617,7 +678,7 @@ func (a *App) enqueueBackupJobGuarded(ctx context.Context, actorID, requestID, a
 			return empty, err
 		}
 	}
-	if err := a.backupCAS(ctx, tx, backupJobPrefix+job.ID, "", job); err != nil {
+	if err := a.insertSealedBackupRows(ctx, tx, sealedBackupRow{backupJobPrefix + job.ID, sealed}); err != nil {
 		if errors.Is(err, errBackupConflict) {
 			return replayConflict()
 		}

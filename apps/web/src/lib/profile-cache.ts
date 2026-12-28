@@ -206,6 +206,13 @@ export function refreshExternalImap(
             key === "external-imap-folder-settings")) ||
         (key === MESSAGE_DETAIL_QUERY_KEY && view === "external" && externalId === accountId),
     })
+    if (mailboxId) {
+      // 服务端还会清空原邮箱中的独占副本，并取消关联草稿的整批排期。
+      // 仅标记失效仍会把已删除的摘要写回下一次 sessionStorage 快照。
+      void client.resetQueries({ queryKey: ["scheduled-sends", mailboxId] })
+      resetMailAfterBulkWrite(client, mailboxId)
+      return
+    }
     clearQueryCacheSnapshot()
   } else {
     void refreshAfterWrite(client, ["mail-external-folders", accountId])

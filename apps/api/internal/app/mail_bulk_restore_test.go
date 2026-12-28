@@ -198,7 +198,11 @@ func TestBulkPermanentDeleteHandlesTwinCopies(t *testing.T) {
 		t.Fatal(err)
 	}
 	msg := &MailMessage{ID: trashCopy, MailboxID: mailbox.ID, FolderID: trashID, Folder: "Trash", MessageID: messageID}
-	if err := a.finishBulkDelete(ctx, msg, accountID, "", map[string]bool{trashCopy: true}); err != nil {
+	mappings, err := a.externalIMAPMappingsForMessage(ctx, msg.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.finishBulkDelete(ctx, msg, mappings, "", map[string]bool{trashCopy: true}); err != nil {
 		t.Fatalf("permanent delete: %v", err)
 	}
 	var deleted int
@@ -313,9 +317,9 @@ func TestBulkPermanentDeleteRechecksSelectedAccount(t *testing.T) {
 	if _, err := a.db.Exec("UPDATE external_imap_messages SET account_id='replacement' WHERE local_message_id=?", msg.ID); err != nil {
 		t.Fatal(err)
 	}
-	for _, account := range []string{"original", ""} {
-		if err := a.finishBulkDelete(t.Context(), msg, account, "", nil); err != errMessageSourceChanged {
-			t.Fatalf("selected account %q err=%v", account, err)
+	for _, mappings := range [][]externalIMAPRemoteMapping{{{AccountID: "original", RemoteFolder: "Trash", UIDValidity: 1, UID: 5}}, nil} {
+		if err := a.finishBulkDelete(t.Context(), msg, mappings, "", nil); err != errMessageSourceChanged {
+			t.Fatalf("selected mappings %+v err=%v", mappings, err)
 		}
 		if got := messageFolderID(t, a, msg.ID); got != trash {
 			t.Fatalf("folder=%s", got)

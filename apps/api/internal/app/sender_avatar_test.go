@@ -1,11 +1,17 @@
 package app
 
 import (
+	"bytes"
 	"encoding/xml"
 	"errors"
 	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestResolveSenderLogoSlug(t *testing.T) {
@@ -29,6 +35,8 @@ func TestResolveSenderLogoSlug(t *testing.T) {
 		{name: "no logo without domain match", domain: "example.com", from: "Microsoft Account Team", want: ""},
 		// 有域名但解析不出合法主机名时也不能退回显示名匹配（R2-169）。
 		{name: "malformed domain does not fall back", domain: "microsoft.com:25", from: "Microsoft Account Team", want: ""},
+		{name: "deep subdomain", domain: "notice.alerts.mail.github.com", want: "github"},
+		{name: "free mailbox subdomain", domain: "mail.gmail.com", from: "Google", want: ""},
 		{name: "free mailbox", domain: "gmail.com", from: "Google", want: ""},
 		{name: "personal", domain: "example.com", from: "Hang Huang", want: ""},
 	}
@@ -157,6 +165,14 @@ func TestSanitizeSenderLogoSVGViewport(t *testing.T) {
 func TestSanitizeSenderLogoSVGContrast(t *testing.T) {
 	for _, tc := range []struct{ name, attrs, shapes, want string }{
 		{"default black", "", `<path d="M0 0h4v4z"/>`, "light-dark(transparent,#e2e8f0)"},
+		{"black through white clip", `fill="none"`, `<g clip-path="url(#a)"><path fill="#000"/></g><defs><clipPath id="a"><path fill="#fff"/></clipPath></defs>`, "light-dark(transparent,#e2e8f0)"},
+		{"white through mask", "", `<defs><mask id="m" style="mask-type:luminance"><rect fill="white"/><g><circle/></g></mask></defs><path mask="url(#m)" fill="white"/>`, "light-dark(#334155,transparent)"},
+		{"theme through clip", "", `<clipPath id="c"><rect/></clipPath><g clip-path="url(#c)"><path fill="currentColor"/></g>`, "color-scheme:light dark;"},
+		{"white line", "", `<line stroke="white" x2="24" y2="24"/>`, "light-dark(#334155,transparent)"},
+		{"visible siblings after clip", "", `<defs><clipPath id="c"><path/></clipPath></defs><path fill="#fff"/><rect/>`, ""},
+		{"symbol paints count", "", `<defs><symbol id="s"><path fill="#26b"/></symbol></defs><use href="#s"/>`, ""},
+		{"clipped brand color", "", `<g fill="#eb1000" clip-path="url(#a)"><path/></g><defs><clipPath id="a"><path fill="white"/></clipPath></defs>`, ""},
+		{"inline stroke geometry", "", `<path style="fill-rule:evenodd;clip-rule:evenodd;stroke-linejoin:round;stroke-miterlimit:2"/>`, "light-dark(transparent,#e2e8f0)"},
 		{"inline charcoal", "", `<path style="fill:#24292e"/>`, "light-dark(transparent,#e2e8f0)"},
 		{"inline white group", "", `<g style="fill: white; fill-rule:evenodd"><path/></g>`, "light-dark(#334155,transparent)"},
 		{"inline stroke", "", `<path style="fill:none; stroke: #222; stroke-width:2"/>`, "light-dark(transparent,#e2e8f0)"},
@@ -166,11 +182,40 @@ func TestSanitizeSenderLogoSVGContrast(t *testing.T) {
 		{"custom root background", `style="fill:white;background:#234"`, `<path/>`, "fill:white;background:#234"},
 		{"custom root with color path", `style="fill:white"`, `<path fill="#367"/>`, "fill:white"},
 		{"graphite", "", `<path fill="#343434"/>`, "light-dark(transparent,#e2e8f0)"},
+		{"warm ink", `fill="none"`, `<path fill="#231815"/>`, "light-dark(transparent,#e2e8f0)"},
+		{"cool ink", "", `<path style="fill:#111827"/>`, "light-dark(transparent,#e2e8f0)"},
+		{"warm white", "", `<path fill="#fff9ef"/>`, "light-dark(#334155,transparent)"},
+		{"cool white stroke", `fill="none"`, `<path stroke="rgb(240, 248, 255)"/>`, "light-dark(#334155,transparent)"},
+		{"saturated midnight", "", `<path fill="#00002f"/>`, ""},
+		{"pastel yellow", "", `<path fill="#fff2ca"/>`, ""},
+		{"translucent ink", "", `<path fill="#23181580"/>`, ""},
+		{"ink with brand accent", "", `<path fill="#231815"/><circle fill="#ff5500"/>`, ""},
+		{"ink on warm white", "", `<rect fill="#fff9ef"/><path fill="#111827"/>`, ""},
 		{"charcoal stroke", `fill="none"`, `<path stroke="#222"/>`, "light-dark(transparent,#e2e8f0)"},
 		{"off white", "", `<path fill="#f8f8F5"/>`, "light-dark(#334155,transparent)"},
 		{"pale gray", `fill="#eee"`, `<path/>`, "light-dark(#334155,transparent)"},
 		{"rgb charcoal", "", `<path fill="RGB(32, 34, 36)"/>`, "light-dark(transparent,#e2e8f0)"},
 		{"rgb pale", "", `<path fill="rgb(248 248 248)"/>`, "light-dark(#334155,transparent)"},
+		{"percent ink", "", `<path fill="rgb(10%, 10%, 10%)"/>`, "light-dark(transparent,#e2e8f0)"},
+		{"percent snow", "", `<path style="fill:rgba(99.6% 98.5% 97% / 100%)"/>`, "light-dark(#334155,transparent)"},
+		{"percent stroke", `fill="none"`, `<path stroke="rgba(0%,.5%,2%,1)"/>`, "light-dark(transparent,#e2e8f0)"},
+		{"percent brand", "", `<path fill="rgb(10% 20% 90%)"/>`, ""},
+		{"percent translucent", "", `<path fill="rgb(100% 100% 100% / 80%)"/>`, ""},
+		{"percent faded group", "", `<g opacity=".4"><path fill="rgb(10%,10%,10%)"/></g>`, ""},
+		{"percent out of range", "", `<path fill="rgb(101% 100% 100%)"/>`, ""},
+		{"percent mixed legacy units", "", `<path fill="rgb(0%,0,0%)"/>`, ""},
+		{"percent invalid", "", `<path fill="rgb(0% NaN% 0%)"/>`, ""},
+		{"percent bad decimal", "", `<path fill="rgb(0% 0.% 0%)"/>`, ""},
+		{"opaque short hex", "", `<path fill="#222F"/>`, "light-dark(transparent,#e2e8f0)"},
+		{"opaque long hex", "", `<path fill="#f8f8f5ff"/>`, "light-dark(#334155,transparent)"},
+		{"opaque rgba", "", `<path style="fill:rgba(245,245,245,1.00);fill-opacity:1;opacity:100%"/>`, "light-dark(#334155,transparent)"},
+		{"opaque rgb stroke", `fill="none"`, `<path style="stroke:rgb(32 32 32 / 100.0%);stroke-opacity:1.0;paint-order:stroke fill"/>`, "light-dark(transparent,#e2e8f0)"},
+		{"opaque brand", "", `<path fill="rgba(20,80,85,1)"/>`, ""},
+		{"translucent hex", "", `<path fill="#fff8"/>`, ""},
+		{"translucent rgba", "", `<path fill="rgba(0,0,0,0.7)"/>`, ""},
+		{"inline opacity", "", `<path style="fill:#000;opacity:0.75"/>`, ""},
+		{"extra alpha", "", `<path fill="rgba(0,0,0,1,1)"/>`, ""},
+		{"mixed alpha syntax", "", `<path fill="rgba(0,0,0 / 1)"/>`, ""},
 		{"rgb brand", "", `<path fill="rgb(20,80,85)"/>`, ""},
 		{"rgb alpha", "", `<path fill="rgb(10 10 10 / 0.1)"/>`, ""},
 		{"rgb out of range", "", `<path fill="rgb(256,256,256)"/>`, ""},
@@ -184,12 +229,41 @@ func TestSanitizeSenderLogoSVGContrast(t *testing.T) {
 		{"group white", "", `<g fill="#fff"><g><path/></g></g>`, "light-dark(#334155,transparent)"},
 		{"group and black sibling", "", `<g fill="#fff"><path/></g><path/>`, ""},
 		{"group theme color", "", `<g fill="currentColor"><g><path/></g></g>`, "color-scheme:light dark;"},
+		{"fixed group paint", "", `<g fill="currentColor" color="white"><circle cx="12" cy="12" r="7"/></g>`, "light-dark(#334155,transparent)"},
+		{"inherited group color", "", `<g style="color:#222"><g><path fill="currentColor"/></g></g>`, "light-dark(transparent,#e2e8f0)"},
+		{"fixed inline stroke", "", `<path style="stroke:currentColor;fill:none;color:white"/>`, "light-dark(#334155,transparent)"},
+		{"theme before fixed group", "", `<path fill="currentColor"/><g color="white"><path fill="currentColor"/></g>`, ""},
+		{"theme after nested group", "", `<g color="white"><g color="white"><path fill="currentColor"/></g></g><path fill="currentColor"/>`, ""},
+		{"group brand color", "", `<g color="#26b"><path fill="currentColor"/></g>`, ""},
 		{"theme path", `fill="none"`, `<path fill="currentColor"/>`, "color-scheme:light dark;"},
+		{"root paint resolved on group", `fill="currentColor"`, `<g color="white"><circle cx="12" cy="12" r="7"/></g>`, "light-dark(#334155,transparent)"},
+		{"inherited stroke resolved on line", `stroke="currentColor"`, `<g><line x2="24" y2="24" style="color:#222"/></g>`, "light-dark(transparent,#e2e8f0)"},
+		{"group paint resolved on child", "", `<g style="fill:currentColor"><g color="#fff"><path/></g></g>`, "light-dark(#334155,transparent)"},
+		{"overridden inherited color", `color="#111" fill="currentColor"`, `<path color="white"/>`, "light-dark(#334155,transparent)"},
+		{"root paint replaced by inline style", `fill="currentColor"`, `<path style="fill:white" fill="black"/>`, "light-dark(#334155,transparent)"},
+		{"mixed group and theme sibling", `fill="currentColor"`, `<g color="white"><path/></g><path/>`, ""},
+		{"inherited paint and brand", `fill="currentColor"`, `<g color="white"><path/></g><path fill="#26b"/>`, ""},
+		{"inherited paint with background", `fill="currentColor" style="background:#111"`, `<g color="white"><path/></g>`, "background:#111"},
 		{"root theme color", `fill=" currentColor "`, `<path/>`, "color-scheme:light dark;"},
+		{"theme with exported layout", `fill="currentColor" style="flex:none;line-height:1"`, `<path/>`, "color-scheme:light dark;flex:none;line-height:1"},
+		{"theme with icon dimensions", `fill="currentColor" style="width:1em;height:1em;display:block"`, `<circle cx="12" cy="12" r="7"/>`, "color-scheme:light dark;width:1em;height:1em;display:block"},
+		{"white with icon dimensions", `fill="#fff" style="width:1em;height:1em;display:block"`, `<circle cx="12" cy="12" r="7"/>`, "color-scheme:light dark;background-color:#334155;background-color:light-dark(#334155,transparent);width:1em;height:1em;display:block"},
+		{"sized brand", `style="display:inline-block;width:24px;height:24px"`, `<path fill="#2563eb"/>`, "display:inline-block;width:24px;height:24px"},
+		{"sized with own background", `fill="white" style="width:100%;background:#111;height:100%"`, `<path/>`, "width:100%;background:#111;height:100%"},
+		{"white with exported layout", `fill="#ffff" style="flex:none;line-height:1"`, `<path/>`, "color-scheme:light dark;background-color:#334155;background-color:light-dark(#334155,transparent);flex:none;line-height:1"},
+		{"brand with exported layout", `style="flex:none;line-height:1"`, `<path fill="#0f6fff"/>`, "flex:none;line-height:1"},
+		{"fixed black theme path", `color="#000"`, `<circle fill="none" stroke="currentColor"/><path fill="currentColor"/>`, "light-dark(transparent,#e2e8f0)"},
+		{"fixed white theme root", `fill="currentColor" color="white"`, `<path/>`, "light-dark(#334155,transparent)"},
+		{"fixed theme stroke", `color="#222" stroke="currentColor" fill="none"`, `<path/>`, "light-dark(transparent,#e2e8f0)"},
+		{"fixed brand", `color="#26b"`, `<path fill="currentColor"/>`, ""},
+		{"fixed with opposite child", `color="white"`, `<path fill="currentColor"/><path color="black" fill="currentColor"/>`, ""},
+		{"scoped color", "", `<path color="white" fill="currentColor"/><path fill="currentColor"/>`, ""},
 		{"theme stroke", "", `<path fill="none" stroke="currentColor"/>`, "color-scheme:light dark;"},
 		{"mixed fixed white", "", `<path fill="currentColor"/><path fill="#fff"/>`, ""},
 		{"mixed fixed black", "", `<path/><path fill="currentColor"/>`, ""},
 		{"theme and gradient", "", `<path fill="currentColor"/><path fill="url(#g)"/>`, ""},
+		{"theme attribute on fixed background", `fill="currentColor" style="background:white"`, `<path/>`, "background:white"},
+		{"translucent foreground", "", `<path fill="white" fill-opacity=".5"/>`, ""},
 		{"theme with own background", `style="background:white"`, `<path fill="currentColor"/>`, "background:white"},
 		{"two colors", "", `<path/><path fill="#fff"/>`, ""},
 		{"brand colors", "", `<path fill="#000"/><path fill="#2563eb"/>`, ""},
@@ -226,7 +300,15 @@ func TestSanitizeSenderLogoSVGInlineRootStyle(t *testing.T) {
 	for _, tc := range []struct{ style, prefix string }{
 		{"fill:#222", "color-scheme:light dark;background-color:#e2e8f0;background-color:light-dark(transparent,#e2e8f0);"},
 		{"fill: none; stroke: white; stroke-width:2", "color-scheme:light dark;background-color:#334155;background-color:light-dark(#334155,transparent);"},
+		{"fill:currentColor;flex:none", "color-scheme:light dark;"},
+		{"flex:0 0 auto;fill:none;stroke:currentColor", "color-scheme:light dark;"},
+		{"fill:currentColor;flex:none;background:white", ""},
+		{"fill:currentColor;line-height:1;background:white", ""},
+		{"fill:white;line-height:1;opacity:.5", ""},
+		{"fill:currentColor;flex:none;color:#26b", ""},
 		{"fill:currentColor;", "color-scheme:light dark;"},
+		{"color:#09090b;fill:currentColor", "color-scheme:light dark;background-color:#e2e8f0;background-color:light-dark(transparent,#e2e8f0);"},
+		{"fill:currentColor; COLOR: white", "color-scheme:light dark;background-color:#334155;background-color:light-dark(#334155,transparent);"},
 	} {
 		raw := "<svg style='" + tc.style + "' aria-label='A &amp; style=&quot;B&quot;'><path d='M0 0h6v6z'/></svg>"
 		clean, err := sanitizeSenderLogoSVG([]byte(raw))
@@ -244,5 +326,170 @@ func TestSanitizeSenderLogoSVGInlineRootStyle(t *testing.T) {
 		if root.Style != tc.prefix+tc.style || root.Label != "A & style=\"B\"" {
 			t.Errorf("lost style or label: %s", clean)
 		}
+	}
+}
+
+func TestSenderAvatarFallsBackFromUnrenderedSVG(t *testing.T) {
+	dir := t.TempDir()
+	a := &App{}
+	a.setConfig(Config{SenderLogoDir: dir})
+	svg := filepath.Join(dir, "github.svg")
+	png := filepath.Join(dir, "github.png")
+	t.Cleanup(func() { removeSenderLogoCache(svg); removeSenderLogoCache(png) })
+	if err := os.WriteFile(png, testAvatarPNG, 0600); err != nil {
+		t.Fatal(err)
+	}
+	get := func(tag string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "/api/mail/sender-avatar?domain=github.com", nil)
+		if tag != "" {
+			req.Header.Set("If-None-Match", tag)
+		}
+		rec := httptest.NewRecorder()
+		a.handleMailSenderAvatar(rec, req)
+		return rec
+	}
+	const shape = `<path d="M0 0h8v8z"/>`
+	const symbol = `<symbol id="icon">` + shape + `</symbol>`
+	for _, source := range []string{
+		"<svg><defs><g>" + shape + "</g></defs></svg>",
+		"<svg>" + symbol + "</svg>", "<svg><clipPath>" + shape + "</clipPath></svg>",
+		`<svg><use href="https://example.test/logo"/></svg>`,
+		"<g>" + shape + "</g>", "<svg>" + shape + "</svg><svg/>",
+	} {
+		if err := os.WriteFile(svg, []byte(source), 0600); err != nil {
+			t.Fatal(err)
+		}
+		rec := get("")
+		if rec.Code != 200 || rec.Header().Get("Content-Type") != "image/png" || !bytes.Equal(rec.Body.Bytes(), testAvatarPNG) {
+			t.Errorf("%q: status=%d type=%s", source, rec.Code, rec.Header().Get("Content-Type"))
+		}
+	}
+	info, err := os.Stat(svg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if entry, ok := loadSenderLogoCache(svg, info); !ok || !entry.rejected || entry.data != nil {
+		t.Fatal("rejected SVG should cache only the rejection")
+	}
+	tag := get("").Header().Get("ETag")
+	if tag == "" || get("W/"+tag).Code != 304 {
+		t.Fatal("fallback does not revalidate")
+	}
+	if err := os.Remove(png); err != nil {
+		t.Fatal(err)
+	}
+	if rec := get(tag); rec.Code != http.StatusNotFound {
+		t.Fatalf("removed fallback status=%d", rec.Code)
+	}
+	source := `<svg><defs>` + symbol + `</defs><use href="#icon"/></svg>`
+	if err := os.WriteFile(svg, []byte(source), 0600); err != nil {
+		t.Fatal(err)
+	}
+	rec := get(tag)
+	if rec.Code != 200 || rec.Header().Get("Content-Type") != "image/svg+xml" || !strings.Contains(rec.Body.String(), `href="#icon"`) {
+		t.Fatalf("repaired logo status=%d body=%q", rec.Code, rec.Body.String())
+	}
+	assertWellFormedSVG(t, rec.Body.String())
+}
+
+func BenchmarkSenderAvatarConditional(b *testing.B) {
+	for _, fallback := range []bool{false, true} {
+		name := "svg"
+		if fallback {
+			name = "png-fallback"
+		}
+		b.Run(name, func(b *testing.B) {
+			dir := b.TempDir()
+			a := &App{}
+			a.setConfig(Config{SenderLogoDir: dir})
+			svg, png := filepath.Join(dir, "github.svg"), filepath.Join(dir, "github.png")
+			b.Cleanup(func() { removeSenderLogoCache(svg); removeSenderLogoCache(png) })
+			content := "<svg><circle r='4'/></svg>"
+			if fallback {
+				content = "<svg><defs>" + strings.Repeat("<path d='M0 0h8v8z'/>", 200) + "</defs></svg>"
+			}
+			if err := os.WriteFile(svg, []byte(content), 0600); err != nil {
+				b.Fatal(err)
+			}
+			if err := os.WriteFile(png, testAvatarPNG, 0600); err != nil {
+				b.Fatal(err)
+			}
+			req := httptest.NewRequest(http.MethodGet, "/api/mail/sender-avatar?domain=notifications.mail.github.com&name=GitHub", nil)
+			rec := httptest.NewRecorder()
+			a.handleMailSenderAvatar(rec, req)
+			if rec.Code != 200 || rec.Header().Get("ETag") == "" || fallback != (rec.Header().Get("Content-Type") == "image/png") {
+				b.Fatal("bad initial response")
+			}
+			req.Header.Set("If-None-Match", "W/"+rec.Header().Get("ETag"))
+			for b.Loop() {
+				rec := httptest.NewRecorder()
+				a.handleMailSenderAvatar(rec, req)
+				if rec.Code != http.StatusNotModified || rec.Body.Len() != 0 {
+					b.Fatal("bad conditional response")
+				}
+			}
+		})
+	}
+}
+
+func TestSenderAvatarRevalidatesAtomicReplacementAndFallsBack(t *testing.T) {
+	dir := t.TempDir()
+	a := &App{}
+	a.setConfig(Config{SenderLogoDir: dir})
+	const url = "/api/mail/sender-avatar?domain=github.com"
+	get := func(tag string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, url, nil)
+		req.Header.Set("If-None-Match", tag)
+		rec := httptest.NewRecorder()
+		a.handleMailSenderAvatar(rec, req)
+		return rec
+	}
+	svg, png, ico := filepath.Join(dir, "github.svg"), filepath.Join(dir, "github.png"), filepath.Join(dir, "github.ico")
+	t.Cleanup(func() {
+		for _, path := range []string{svg, png, ico} {
+			removeSenderLogoCache(path)
+		}
+	})
+	stamp := time.Unix(1600000000, 0)
+	replace := func(path string, data []byte) {
+		t.Helper()
+		tmp := path + ".new"
+		if err := os.WriteFile(tmp, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(tmp, stamp, stamp); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(tmp, path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	replace(svg, []byte("<svg><circle r='4'/></svg>"))
+	first := get("").Header().Get("ETag")
+	if first == "" || get(first).Code != 304 {
+		t.Fatal("initial logo did not revalidate")
+	}
+	replace(svg, []byte("<svg><circle r='5'/></svg>"))
+	if rec := get(first); rec.Code != 200 || rec.Header().Get("ETag") == first || !strings.Contains(rec.Body.String(), "r=\"5\"") {
+		t.Errorf("same-size replacement served stale logo, status=%d", rec.Code)
+	}
+	replace(svg, []byte("<svg/>"))
+	icon := append([]byte{0, 0, 1, 0, 1, 0, 1, 1, 0, 0, 1, 0, 32, 0, byte(len(testAvatarPNG)), 0, 0, 0, 22, 0, 0, 0}, testAvatarPNG...)
+	replace(ico, icon)
+	damaged := bytes.Clone(testAvatarPNG)
+	damaged[len(damaged)-1] ^= 1
+	replace(png, damaged)
+	rec := get("")
+	if rec.Code != 200 || rec.Header().Get("Content-Type") != "image/x-icon" || !bytes.Equal(rec.Body.Bytes(), icon) {
+		t.Errorf("damaged PNG prevented ICO fallback, status=%d", rec.Code)
+	}
+	replace(png, testAvatarPNG)
+	if repaired := get(rec.Header().Get("ETag")); repaired.Code != 200 || !bytes.Equal(repaired.Body.Bytes(), testAvatarPNG) {
+		t.Error("repaired PNG ignored")
+	}
+	replace(png, nil)
+	replace(ico, icon[:22])
+	if rec := get("*"); rec.Code != 404 {
+		t.Errorf("bad logo candidates returned %d", rec.Code)
 	}
 }

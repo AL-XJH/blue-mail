@@ -145,8 +145,13 @@ func (a *App) resolveThreadIDWithDB(ctx context.Context, db dbExecutor, mailboxI
 				ref = normalizeMessageID(ref)
 				threadID = strings.TrimSpace(threadID)
 				if ref != "" && threadID != "" {
-					if _, exists := found[ref]; !exists {
+					if previous, exists := found[ref]; !exists {
 						found[ref] = threadID
+					} else if previous != threadID {
+						// Copies can share a Message-ID but belong to different threads.
+						// Keep conflicts ambiguous even if another copy follows, so
+						// the next usable reference wins regardless of SQL row order.
+						found[ref] = ""
 					}
 				}
 			}

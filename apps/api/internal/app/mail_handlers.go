@@ -19,6 +19,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -119,6 +120,9 @@ type storedMessage struct {
 	// SpamVerdict 记录收信时 MTA/过滤器的判定（X-Spam-Status: Yes），
 	// 用于「垃圾判定」统计；与用户黑名单拦截是两条独立来源。
 	SpamVerdict bool
+	// 仅在本地投递快照中携带，原始 SMTP 头不会随收件副本存入 messages。
+	SuppressVacation bool `json:",omitempty"`
+	VacationReply    bool `json:",omitempty"`
 }
 
 func (a *App) handleMyMailboxes(w http.ResponseWriter, r *http.Request) {
@@ -385,7 +389,11 @@ func (a *App) handleRenameMailFolder(w http.ResponseWriter, r *http.Request) {
 	// 同一个事务里改 folders 与 messages.raw_path。事务失败就把目录改回去。
 	oldDir, newDir := "", ""
 	movedDir := false
+	releasePaths := func() {}
 	if root := strings.TrimSpace(a.config().MaildirRoot); root != "" {
+		maildirPathsMu.Lock()
+		releasePaths = sync.OnceFunc(maildirPathsMu.Unlock)
+		defer releasePaths()
 		maildirMB, err := a.maildirMailboxByID(r.Context(), mb.ID)
 		if err != nil {
 			respondError(w, http.StatusInternalServerError, "failed to load mailbox")
@@ -478,6 +486,7 @@ func (a *App) handleRenameMailFolder(w http.ResponseWriter, r *http.Request) {
 		respondRenameFailure("failed to rename folder", rollbackDir())
 		return
 	}
+	releasePaths()
 	folder, err := a.folderByID(r.Context(), folderID, mb.ID)
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to load folder")
@@ -520,20 +529,24 @@ func (a *App) handleDeleteMailFolder(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusInternalServerError, "failed to load inbox")
 		return
 	}
-	rows, err := a.db.QueryContext(r.Context(), `SELECT id FROM messages WHERE mailbox_id=? AND folder_id=? ORDER BY received_at,id`, mb.ID, folderID)
+	rows, err := a.db.QueryContext(r.Context(), `SELECT id,imap_uid,imap_modseq FROM messages WHERE mailbox_id=? AND folder_id=? ORDER BY received_at,id`, mb.ID, folderID)
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to load folder messages")
 		return
 	}
-	var messageIDs []string
+	type folderMember struct {
+		id          string
+		uid, modSeq int64
+	}
+	var members []folderMember
 	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
+		var member folderMember
+		if err := rows.Scan(&member.id, &member.uid, &member.modSeq); err != nil {
 			rows.Close()
 			respondError(w, http.StatusInternalServerError, "failed to scan folder messages")
 			return
 		}
-		messageIDs = append(messageIDs, id)
+		members = append(members, member)
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
@@ -545,8 +558,9 @@ func (a *App) handleDeleteMailFolder(w http.ResponseWriter, r *http.Request) {
 	// 只改库的话 maildir 文件还留在旧目录里，IMAP 客户端仍能看到这个文件夹，
 	// 之后重建同名文件夹时旧邮件又会被同步吸回来。
 	failed, moved := 0, 0
-	for _, messageID := range messageIDs {
-		selected := &MailMessage{ID: messageID, MailboxID: mb.ID, FolderID: folderID}
+	for _, member := range members {
+		messageID := member.id
+		selected := &MailMessage{ID: messageID, MailboxID: mb.ID, FolderID: folderID, IMAPUID: member.uid, IMAPModSeq: member.modSeq}
 		err := a.moveMessageMaildirChecked(r.Context(), messageID, inboxID, selected, maildirMoveScope{localMessage: true, localTarget: true})
 		if errors.Is(err, errMessageSourceChanged) || errors.Is(err, sql.ErrNoRows) {
 			// 已离开源文件夹的行不计入移动数量，最后仍由条件 DELETE 检查是否为空。
@@ -587,6 +601,10 @@ func (a *App) handleDeleteMailFolder(w http.ResponseWriter, r *http.Request) {
 func (a *App) deleteEmptyMailFolder(ctx context.Context, mailboxID, folderID, name, role string) (bool, error) {
 	a.maildirSyncMu.Lock()
 	defer a.maildirSyncMu.Unlock()
+	if strings.TrimSpace(a.config().MaildirRoot) != "" {
+		maildirPathsMu.Lock()
+		defer maildirPathsMu.Unlock()
+	}
 	result, err := a.db.ExecContext(ctx, `DELETE FROM folders WHERE id=? AND mailbox_id=? AND name=? AND role=?
     AND NOT EXISTS (SELECT 1 FROM messages WHERE folder_id=folders.id)
     AND NOT EXISTS (SELECT 1 FROM external_imap_folder_states WHERE local_folder_id=folders.id)`, folderID, mailboxID, name, role)
@@ -615,6 +633,20 @@ func (a *App) nextCustomFolderSortOrder(ctx context.Context, mailboxID string) (
 	return maxOrder + 1, nil
 }
 
+// Resolve the mailbox again inside the page and count queries. A grant
+// checked before opening the read transaction may have been revoked or
+// narrowed. The scalar subquery is independent of the message rows.
+func (a *App) mailboxPageSQL(r *http.Request, access *mailboxReadAccess) (string, []any) {
+	where := `m.mailbox_id=(SELECT mb.id FROM mailboxes mb JOIN domains d ON d.id=mb.domain_id
+ WHERE mb.id=? AND mb.status='active' AND d.status='active' AND mb.user_id=?`
+	userID := currentUser(r).ID
+	if access.Owner {
+		return where + ")", []any{access.Mailbox.ID, userID}
+	}
+	where += ` AND EXISTS (SELECT 1 FROM mailbox_shares ms WHERE ms.id=? AND ms.version=? AND ` + localMessageGrant + "))"
+	return where, []any{access.Mailbox.ID, access.Mailbox.UserID, access.ShareID, access.shareVersion, userID, queueTimestamp(a.now())}
+}
+
 func (a *App) handleMailMessages(w http.ResponseWriter, r *http.Request) {
 	access, err := a.mailboxReadAccessForRequest(r)
 	if err != nil {
@@ -630,7 +662,8 @@ func (a *App) handleMailMessages(w http.ResponseWriter, r *http.Request) {
 			respondError(w, http.StatusNotFound, "label not found")
 			return
 		}
-		a.respondMailMessageList(w, r, access, `m.mailbox_id=? AND m.id IN (SELECT ml.message_id FROM message_labels ml WHERE ml.label_id=?)`, []any{mb.ID, labelID})
+		where, args := a.mailboxPageSQL(r, access)
+		a.respondMailMessageList(w, r, access, where+" AND m.id IN (SELECT ml.message_id FROM message_labels ml WHERE ml.label_id=?)", append(args, labelID))
 		return
 	}
 	folder := r.URL.Query().Get("folder")
@@ -661,7 +694,8 @@ func (a *App) handleMailMessages(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusNotFound, "folder not found")
 		return
 	}
-	a.respondMailMessageList(w, r, access, `m.mailbox_id=? AND m.folder_id=?`, []any{mb.ID, folderID})
+	where, args := a.mailboxPageSQL(r, access)
+	a.respondMailMessageList(w, r, access, where+" AND m.folder_id=?", append(args, folderID))
 }
 
 // handleAllMailFolders 把当前用户各自有邮箱的文件夹按名字合并，返回合并后的未读/总数。
@@ -789,7 +823,7 @@ func (a *App) handleMailThreads(w http.ResponseWriter, r *http.Request) {
 	// 会话计数必须和列表/详情同口径：只按整个邮箱数会把没共享的 Sent / 私人
 	// 文件夹里的邮件也算进「会话 N 封」，和打开后实际返回的封数对不上。
 	countExpr, countArgs := a.localThreadCountExpr(access, "m")
-	threadArgs := []any{mb.ID}
+	pageScope, threadArgs := a.mailboxPageSQL(r, access)
 	threadArgs = append(threadArgs, shareArgs...)
 	threadArgs = append(threadArgs, anchorShareArgs...)
 	// 游标只能限制已经选出的会话代表。若同时限制 m2，上一页会话的旧邮件会再次当选。
@@ -832,7 +866,7 @@ func (a *App) handleMailThreads(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer tx.Rollback()
-	rows, err := tx.QueryContext(r.Context(), `SELECT m.id,m.mailbox_id,m.folder_id,COALESCE(f.name,''),m.message_uid,m.imap_uid,m.imap_modseq,m.message_id,COALESCE(m.thread_id,''),m.subject,m.from_addr,COALESCE(m.from_name,''),m.to_addrs,m.cc_addrs,m.bcc_addrs,m.sent_at,m.received_at,m.snippet,m.is_read,m.is_starred,m.has_attachments,m.size_bytes,substr(COALESCE(m.body_text,''),1,8000),`+countExpr+` FROM messages m LEFT JOIN folders f ON f.id=m.folder_id WHERE m.mailbox_id=? AND m.thread_id<>'' AND NOT EXISTS (SELECT 1 FROM external_imap_messages em WHERE em.local_message_id=m.id)`+shareClause+` AND m.id=(SELECT m2.id FROM messages m2 WHERE m2.mailbox_id=m.mailbox_id AND m2.thread_id=m.thread_id AND m2.thread_id<>'' AND NOT EXISTS (SELECT 1 FROM external_imap_messages em2 WHERE em2.local_message_id=m2.id)`+anchorShareClause+` ORDER BY m2.received_at DESC,m2.id DESC LIMIT 1)`+pageSQL, queryArgs...)
+	rows, err := tx.QueryContext(r.Context(), `SELECT m.id,m.mailbox_id,m.folder_id,COALESCE(f.name,''),m.message_uid,m.imap_uid,m.imap_modseq,m.message_id,COALESCE(m.thread_id,''),m.subject,m.from_addr,COALESCE(m.from_name,''),m.to_addrs,m.cc_addrs,m.bcc_addrs,m.sent_at,m.received_at,m.snippet,m.is_read,m.is_starred,m.has_attachments,m.size_bytes,substr(COALESCE(m.body_text,''),1,8000),`+countExpr+` FROM messages m LEFT JOIN folders f ON f.id=m.folder_id WHERE `+pageScope+` AND m.thread_id<>'' AND NOT EXISTS (SELECT 1 FROM external_imap_messages em WHERE em.local_message_id=m.id)`+shareClause+` AND m.id=(SELECT m2.id FROM messages m2 WHERE m2.mailbox_id=m.mailbox_id AND m2.thread_id=m.thread_id AND m2.thread_id<>'' AND NOT EXISTS (SELECT 1 FROM external_imap_messages em2 WHERE em2.local_message_id=m2.id)`+anchorShareClause+` ORDER BY m2.received_at DESC,m2.id DESC LIMIT 1)`+pageSQL, queryArgs...)
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to load threads")
 		return
@@ -869,11 +903,12 @@ func (a *App) handleMailThreads(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) handleMailMessageThread(w http.ResponseWriter, r *http.Request) {
-	msg, access, err := a.loadLocalMessageForRead(r, chi.URLParam(r, "id"), false)
+	msg, access, tx, err := a.beginLocalMessageRead(r, chi.URLParam(r, "id"), false)
 	if err != nil {
 		respondError(w, http.StatusNotFound, "message not found")
 		return
 	}
+	defer tx.Rollback()
 	filters, filterArgs, _, err := a.mailListFilters(r.URL.Query(), access)
 	if err != nil {
 		badRequest(w, err)
@@ -881,9 +916,13 @@ func (a *App) handleMailMessageThread(w http.ResponseWriter, r *http.Request) {
 	}
 	if msg.ThreadID == "" && filters == "" {
 		// Legacy messages without a thread ID are displayed on their own.
-		msg.Labels, err = a.visibleMessageLabels(r.Context(), msg.ID, access)
+		msg.Labels, err = visibleMessageLabels(r.Context(), tx, msg.ID, access)
 		if err != nil {
 			respondError(w, http.StatusNotFound, "message not found")
+			return
+		}
+		if err := tx.Commit(); err != nil {
+			respondError(w, http.StatusInternalServerError, "failed to finish mail query")
 			return
 		}
 		respondMailThread(w, []MailMessage{*msg}, nil)
@@ -910,13 +949,6 @@ func (a *App) handleMailMessageThread(w http.ResponseWriter, r *http.Request) {
 	threadArgs = append(threadArgs, shareArgs...)
 	// 详情一次取回全部可见成员，扫描完后统一填入数量，避免每行重新统计整条会话。
 	query := `SELECT m.id,m.mailbox_id,m.folder_id,COALESCE(f.name,''),m.message_uid,m.imap_uid,m.imap_modseq,m.message_id,COALESCE(m.thread_id,''),m.subject,m.from_addr,COALESCE(m.from_name,''),m.to_addrs,m.cc_addrs,m.bcc_addrs,m.sent_at,m.received_at,m.snippet,m.is_read,m.is_starred,m.has_attachments,m.size_bytes,substr(COALESCE(m.body_text,''),1,8000),0` + matchColumn + ` FROM messages m LEFT JOIN folders f ON f.id=m.folder_id WHERE m.mailbox_id=? AND ` + member + ` AND NOT EXISTS (SELECT 1 FROM external_imap_messages em WHERE em.local_message_id=m.id)` + shareClause + ` ORDER BY m.received_at,m.id`
-	// 分页、计数和标签共用同一读取快照，响应前释放连接。
-	tx, err := a.db.BeginTx(r.Context(), nil)
-	if err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to start mail query")
-		return
-	}
-	defer tx.Rollback()
 	rows, err := tx.QueryContext(r.Context(), query, threadArgs...)
 	if err != nil {
 		respondError(w, 500, "failed to load thread")
@@ -984,7 +1016,8 @@ func (a *App) handleStarredMessages(w http.ResponseWriter, r *http.Request) {
 	}
 	// 星标是跨来源的一个口径：外部账号导入/直连的邮件被加星后也必须出现在这里，
 	// 否则用户在外部视图里点的星在「星标邮件」里找不到。
-	a.respondMailMessageListInternal(w, r, access, `m.mailbox_id=? AND m.is_starred=1`, []any{access.Mailbox.ID}, true, "")
+	where, args := a.mailboxPageSQL(r, access)
+	a.respondMailMessageListInternal(w, r, access, where+" AND m.is_starred=1", args, true, "")
 }
 
 func (a *App) respondMailMessageList(w http.ResponseWriter, r *http.Request, access *mailboxReadAccess, where string, args []any) {
@@ -993,7 +1026,10 @@ func (a *App) respondMailMessageList(w http.ResponseWriter, r *http.Request, acc
 
 // 邮件列表和会话搜索使用相同的条件。调用方负责限制邮箱、共享范围和来源。
 func (a *App) mailListFilters(values url.Values, access *mailboxReadAccess) (string, []any, bool, error) {
-	now := a.now()
+	return a.mailListFiltersAt(values, access, a.now())
+}
+
+func (a *App) mailListFiltersAt(values url.Values, access *mailboxReadAccess, now time.Time) (string, []any, bool, error) {
 	var where string
 	var args []any
 	var reuseMatches bool
@@ -1020,14 +1056,15 @@ func (a *App) mailListFilters(values url.Values, access *mailboxReadAccess) (str
 		where += clause
 		args = append(args, params...)
 	}
-	for _, field := range []string{"inFolder", "from", "to", "cc", "bcc", "participant", "replyTo", "subject", "body", "attachment", "filetype", "mime", "on", "after", "before", "newerThan", "olderThan", "larger", "smaller", "attachmentLarger", "attachmentSmaller", "headerMessageId"} {
-		value := strings.TrimSpace(values.Get(field))
+	for _, key := range []string{"inFolder", "from", "to", "cc", "bcc", "participant", "fromDomain", "toDomain", "participantDomain", "replyTo", "subject", "body", "attachment", "filetype", "mime", "on", "after", "before", "newerThan", "olderThan", "larger", "smaller", "attachmentLarger", "attachmentSmaller", "headerMessageId", "spf", "dkim", "dmarc"} {
+		value := strings.TrimSpace(values.Get(key))
 		if value == "" {
 			continue
 		}
 		if err := validateMessageSearchQuery(value); err != nil {
 			return "", nil, false, err
 		}
+		field := canonicalMessageSearchField(key)
 		clause, params, err := a.messageFieldPredicate(field, value, access, now)
 		if err != nil {
 			return "", nil, false, err
@@ -1040,8 +1077,13 @@ func (a *App) mailListFilters(values url.Values, access *mailboxReadAccess) (str
 }
 
 func (a *App) respondMailMessageListInternal(w http.ResponseWriter, r *http.Request, access *mailboxReadAccess, where string, args []any, includeExternal bool, externalAccountID string) {
+	sqlite := a.config().DBDriver == databaseDriverSQLite
 	if !includeExternal {
-		where += ` AND NOT EXISTS (SELECT 1 FROM external_imap_messages em WHERE em.local_message_id=m.id)`
+		if sqlite {
+			where += " AND " + localListMessageSQLite
+		} else {
+			where += ` AND NOT EXISTS (SELECT 1 FROM external_imap_messages em WHERE em.local_message_id=m.id)`
+		}
 	}
 	values := r.URL.Query()
 	cursorReceivedAt, cursorID, offset, err := parseMessageListCursor(values.Get("cursor"))
@@ -1098,7 +1140,7 @@ func (a *App) respondMailMessageListInternal(w http.ResponseWriter, r *http.Requ
 	var query string
 	var totalCount int
 	var pageTotal *int
-	if a.config().DBDriver == databaseDriverSQLite {
+	if sqlite {
 		// 同一页的多封邮件可能属于同一条长会话。先分页，再按邮箱和会话分组，
 		// 每组只统计一次全部可见成员。固定物化计数，防止 SQLite 展开后逐行重算。
 		pageSQL := `SELECT m.rowid AS rid FROM messages m` + pageFilter
@@ -1504,9 +1546,13 @@ func (a *App) handleRemoveMessageLabel(w http.ResponseWriter, r *http.Request) {
 
 func (a *App) handleMailMessage(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	msg, access, err := a.loadLocalMessageForRead(r, chi.URLParam(r, "id"), true)
+	msg, access, tx, err := a.beginLocalMessageRead(r, chi.URLParam(r, "id"), true)
 	if err == nil {
-		err = a.loadMessageDetails(ctx, msg, true, access)
+		defer tx.Rollback()
+		err = loadMessageDetails(ctx, tx, msg, true, access)
+		if err == nil {
+			err = tx.Commit()
+		}
 	}
 	if err != nil {
 		respondError(w, http.StatusNotFound, "message not found")
@@ -1522,6 +1568,7 @@ func (a *App) handleMailMessage(w http.ResponseWriter, r *http.Request) {
 			msg.IsRead = true
 		}
 	}
+	msg.populateVerificationCode(msg.BodyText)
 	respondJSON(w, http.StatusOK, msg)
 }
 
@@ -2327,6 +2374,22 @@ func (a *App) recordSMTPRate(ctx context.Context, user *User, mb *Mailbox, recip
 	if err := a.lockUserQuotaRowTx(ctx, tx, user.ID); err != nil {
 		return "", err
 	}
+	chargeID, err := chargeSMTPRateTx(ctx, tx, user, mb, recipients, now)
+	if err != nil {
+		return "", err
+	}
+	if err := tx.Commit(); err != nil {
+		return "", err
+	}
+	return chargeID, nil
+}
+
+// 调用方已锁定用户额度行。假期回复需要把额度、限频和投递任务一起提交。
+func chargeSMTPRateTx(ctx context.Context, tx *sql.Tx, user *User, mb *Mailbox, recipients int, now time.Time) (string, error) {
+	limits := user.Limits
+	if user.Role == "admin" || (limits.SMTPDailyLimit == 0 && limits.SMTPMinuteLimit == 0) {
+		return "", nil
+	}
 	if limits.SMTPDailyLimit > 0 {
 		var used int
 		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(SUM(recipients),0) FROM smtp_send_events WHERE user_id=? AND created_at>=?`, user.ID, now.Add(-24*time.Hour).Format(time.RFC3339Nano)).Scan(&used); err != nil {
@@ -2347,9 +2410,6 @@ func (a *App) recordSMTPRate(ctx context.Context, user *User, mb *Mailbox, recip
 	}
 	chargeID := newID("smtp")
 	if _, err := tx.ExecContext(ctx, `INSERT INTO smtp_send_events(id,user_id,mailbox_id,created_at,recipients) VALUES(?,?,?,?,?)`, chargeID, user.ID, mb.ID, now.Format(time.RFC3339Nano), recipients); err != nil {
-		return "", err
-	}
-	if err := tx.Commit(); err != nil {
 		return "", err
 	}
 	return chargeID, nil
@@ -2495,6 +2555,10 @@ func (a *App) handleSaveDraft(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusNotFound, "draft not found")
 		return
 	}
+	if req.BaseModseq != nil && *req.BaseModseq != existing.IMAPModSeq {
+		respondError(w, http.StatusConflict, "草稿已在其他窗口修改，请刷新后重新保存")
+		return
+	}
 	size := int64(len(compose.Text) + len(compose.HTML))
 	hasAttachments := existing.HasAttachments
 	var replacedPaths []string
@@ -2546,6 +2610,10 @@ func (a *App) handleSaveDraft(w http.ResponseWriter, r *http.Request) {
 	}()
 	if size > existing.SizeBytes {
 		if err := a.ensureMailboxQuotaAvailable(r.Context(), tx, mb.ID, size-existing.SizeBytes); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				respondError(w, http.StatusConflict, "邮箱状态已变化，请刷新后重试")
+				return
+			}
 			if errors.Is(err, errMailboxQuotaExceeded) {
 				respondError(w, http.StatusInsufficientStorage, err.Error())
 				return
@@ -2576,11 +2644,11 @@ func (a *App) handleSaveDraft(w http.ResponseWriter, r *http.Request) {
 	updateArgs := []any{
 		subject, jsonEncode(compose.To), jsonEncode(compose.CC), jsonEncode(compose.BCC), now.Format(time.RFC3339Nano), messageTimestamp(now), snippetFrom(compose.Text, compose.HTML), compose.Text, compose.HTML, boolInt(hasAttachments), size, compose.InReplyTo, compose.References, threadID, modSeq, now.Format(time.RFC3339Nano), draftID, mb.ID, existing.FolderID,
 	}
-	if req.BaseModseq != nil {
-		updateSQL += ` AND imap_modseq=?`
-		updateArgs = append(updateArgs, *req.BaseModseq)
-	}
-	res, err := tx.ExecContext(r.Context(), updateSQL, updateArgs...)
+	// The process lock cannot protect against another writer. Even legacy
+	// clients rely on the version used for quota, attachment and thread data.
+	updateSQL += " AND imap_uid=? AND imap_modseq=?"
+	updateArgs = append(updateArgs, existing.IMAPUID, existing.IMAPModSeq)
+	res, err := execMaildirMutation(r.Context(), tx, true, updateSQL, updateArgs...)
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to update draft")
 		return
@@ -3257,10 +3325,14 @@ func (a *App) refreshPendingScheduledSendContent(ctx context.Context, userID, dr
 
 // batch_id 由客户端提供，可能在同一用户的不同邮箱重复。保存与删除草稿
 // 只影响当前邮箱的直接排期和未直接绑定草稿的同批收件人。
-const pendingDraftSchedules = `status='pending'
-    AND (user_id,mailbox_id) IN (SELECT mb.user_id,mb.id FROM messages m JOIN mailboxes mb ON mb.id=m.mailbox_id WHERE m.id=?)
+const draftScheduleScope = `(user_id,mailbox_id) IN (SELECT mb.user_id,mb.id FROM messages m JOIN mailboxes mb ON mb.id=m.mailbox_id WHERE m.id=?)
     AND (draft_id=? OR (draft_id IS NULL AND (user_id,mailbox_id,batch_id) IN (
         SELECT user_id,mailbox_id,batch_id FROM scheduled_sends WHERE draft_id=? AND batch_id<>'')))`
+
+// 领取后 worker 使用内存快照，发送中的库内正文仅供后续重试。
+// 空正文表示草稿删除或移出后已撤销重试，保存也不能恢复。
+const retryableSchedule = `(status='pending' OR (status='sending' AND payload_json<>''))`
+const retryableDraftSchedules = retryableSchedule + " AND " + draftScheduleScope
 
 func (a *App) refreshDraftSchedulesTx(ctx context.Context, tx *sql.Tx, userID, draftID string, compose mailComposeInput, subject string, attachments *[]AttachmentInput) error {
 	if strings.TrimSpace(draftID) == "" {
@@ -3270,7 +3342,7 @@ func (a *App) refreshDraftSchedulesTx(ctx context.Context, tx *sql.Tx, userID, d
 	// payload_json 全读进内存；「分别发送 + 定时」每行都带一份完整附件 base64，
 	// 收件人一多，一次自动保存就能把几十 MB 常驻下来（单容器可能 OOM）。
 	// 也不能一边开 rows 游标一边 UPDATE：SQLite 只有一个连接，会死锁。
-	rows, err := tx.QueryContext(ctx, `SELECT id FROM scheduled_sends WHERE user_id=? AND `+pendingDraftSchedules, userID, draftID, draftID, draftID)
+	rows, err := tx.QueryContext(ctx, `SELECT id FROM scheduled_sends WHERE user_id=? AND `+retryableDraftSchedules, userID, draftID, draftID, draftID)
 	if err != nil {
 		return err
 	}
@@ -3294,9 +3366,9 @@ func (a *App) refreshDraftSchedulesTx(ctx context.Context, tx *sql.Tx, userID, d
 	now := queueTimestamp(a.now())
 	for _, id := range ids {
 		var raw string
-		if err := tx.QueryRowContext(ctx, `SELECT payload_json FROM scheduled_sends WHERE id=? AND status='pending'`, id).Scan(&raw); err != nil {
+		if err := tx.QueryRowContext(ctx, `SELECT payload_json FROM scheduled_sends WHERE id=? AND `+retryableSchedule, id).Scan(&raw); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
-				// 排队期间被取消/发出：跳过，不要用旧内容把它写回 pending。
+				// 跳过已经结束或撤销重试的排期。
 				continue
 			}
 			return err
@@ -3326,7 +3398,13 @@ func (a *App) refreshDraftSchedulesTx(ctx context.Context, tx *sql.Tx, userID, d
 			if attachments != nil {
 				payload.Attachments = *attachments
 			}
-			result, err := tx.ExecContext(ctx, `UPDATE scheduled_sends SET payload_json=?,updated_at=? WHERE id=? AND status='pending'`, jsonEncode(payload), now, id)
+			next := jsonEncode(payload)
+			if next == raw {
+				continue
+			}
+			// updated_at 在 sending 时是领取标识，必须保留给 worker 的收尾写入。
+			result, err := tx.ExecContext(ctx, `UPDATE scheduled_sends SET payload_json=?,
+ updated_at=CASE WHEN status='sending' THEN updated_at ELSE ? END WHERE id=? AND `+retryableSchedule, next, now, id)
 			if err != nil {
 				return err
 			}
@@ -3895,8 +3973,13 @@ func (a *App) processScheduledSendByID(ctx context.Context, id, cutoff string) {
 	if _, err := a.sendMailNow(ctx, user, mb, compose); err != nil {
 		// 限流是临时性的：改回 pending 并顺延 60 秒，而不是直接终态失败（BUG-015）。
 		if errors.Is(err, errSMTPRateLimited) {
-			retryAt := queueTimestamp(a.now().Add(time.Minute))
-			if _, uerr := a.db.ExecContext(ctx, `UPDATE scheduled_sends SET status='pending',send_at=?,error=?,updated_at=? WHERE id=?`+scheduledClaimGuard, retryAt, "发送限流，已顺延重试："+err.Error(), queueTimestamp(a.now()), id, claim.claimedAt); uerr == nil {
+			now := a.now()
+			// 在同一条写入中判断草稿是否已撤销重试。删除草稿可能已将 draft_id 置空。
+			if _, uerr := a.db.ExecContext(ctx, `UPDATE scheduled_sends SET
+ status=CASE WHEN payload_json='' THEN 'canceled' ELSE 'pending' END,
+ send_at=CASE WHEN payload_json='' THEN send_at ELSE ? END,
+ error=CASE WHEN payload_json='' THEN error ELSE ? END,updated_at=? WHERE id=?`+scheduledClaimGuard,
+				queueTimestamp(now.Add(time.Minute)), "发送限流，已顺延重试："+err.Error(), queueTimestamp(now), id, claim.claimedAt); uerr == nil {
 				return
 			}
 		}
@@ -3918,7 +4001,7 @@ func (a *App) processScheduledSendByID(ctx context.Context, id, cutoff string) {
 	if draftID != "" {
 		// 发送期间用户仍可保存或移动草稿，只清理领取时那一版。批次内其他排期继续发送。
 		draft := MailMessage{ID: draftID, MailboxID: claim.mailboxID, FolderID: claim.draftFolderID, IMAPModSeq: claim.draftModSeq}
-		if err := a.deleteMessageVersion(ctx, &draft, claim, ""); err != nil {
+		if err := a.deleteMessageVersion(ctx, &draft, claim, nil); err != nil {
 			a.log.Warn("failed to remove draft after scheduled send", "draft_id", draftID, "error", err)
 		}
 	}
@@ -4003,15 +4086,17 @@ func (a *App) cancelDraftSchedules(ctx context.Context, tx *sql.Tx, draftID, rea
 	if draftID == "" {
 		return nil
 	}
-	_, err := tx.ExecContext(ctx, `UPDATE scheduled_sends SET status='canceled',error=?,payload_json='',updated_at=?
-  WHERE `+pendingDraftSchedules,
+	_, err := tx.ExecContext(ctx, `UPDATE scheduled_sends SET error=?,payload_json='',
+ updated_at=CASE WHEN status='sending' THEN updated_at ELSE ? END,
+ status=CASE WHEN status='sending' THEN status ELSE 'canceled' END
+ WHERE `+retryableDraftSchedules,
 		reason, queueTimestamp(a.now()), draftID, draftID, draftID)
 	if err != nil {
 		return err
 	}
 	// 触发器可能静默跳过部分更新。此时直接删除草稿会让遗漏的排期脱离草稿继续发送。
 	var pending bool
-	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM scheduled_sends WHERE `+pendingDraftSchedules+`)`,
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM scheduled_sends WHERE `+retryableDraftSchedules+`)`,
 		draftID, draftID, draftID).Scan(&pending); err != nil {
 		return err
 	}
@@ -4078,10 +4163,26 @@ func decodeMessageFlag(r *http.Request, field string) (*bool, error) {
 	return value, nil
 }
 
-func (a *App) handleMarkRead(w http.ResponseWriter, r *http.Request) {
-	msg, err := a.loadMessageForRequest(r, chi.URLParam(r, "id"), false)
+// 在读请求体和等待邮件锁之前，用同一快照确定邮箱归属和标记应同步的账号。
+func (a *App) messageFlagTarget(w http.ResponseWriter, r *http.Request) *MailMessage {
+	msg := &MailMessage{ID: chi.URLParam(r, "id")}
+	var account sql.NullString
+	err := a.db.QueryRowContext(r.Context(), `SELECT m.mailbox_id,`+flagAccountSQL+` FROM messages m WHERE m.id=? AND `+activeFlagOwner, msg.ID, currentUser(r).ID).Scan(&msg.MailboxID, &account)
 	if err != nil {
-		respondError(w, http.StatusNotFound, "message not found")
+		respondMailScopeLookupError(w, "message", err)
+		return nil
+	}
+	if !account.Valid {
+		respondError(w, http.StatusConflict, errExternalMessageAmbiguousAccount.Error())
+		return nil
+	}
+	msg.ExternalAccountID = account.String
+	return msg
+}
+
+func (a *App) handleMarkRead(w http.ResponseWriter, r *http.Request) {
+	msg := a.messageFlagTarget(w, r)
+	if msg == nil {
 		return
 	}
 	value, err := decodeMessageFlag(r, "read")
@@ -4100,14 +4201,15 @@ func (a *App) handleMarkRead(w http.ResponseWriter, r *http.Request) {
 	}
 	// 外部导入件在本地列表里打开时走的就是这个接口；账号开了「同步已读状态」
 	// 就把 \Seen 推到远端，否则网页读了、手机上还是未读。
-	a.externalIMAPSyncReadStateOnServer(r.Context(), []string{msg.ID}, read)
+	if msg.ExternalAccountID != "" {
+		a.externalIMAPSyncReadStateOnServer(r.Context(), []string{msg.ID}, read)
+	}
 	respondJSON(w, http.StatusOK, map[string]any{"ok": true, "read": read})
 }
 
 func (a *App) handleStar(w http.ResponseWriter, r *http.Request) {
-	msg, err := a.loadMessageForRequest(r, chi.URLParam(r, "id"), false)
-	if err != nil {
-		respondError(w, http.StatusNotFound, "message not found")
+	msg := a.messageFlagTarget(w, r)
+	if msg == nil {
 		return
 	}
 	value, err := decodeMessageFlag(r, "starred")
@@ -4125,7 +4227,9 @@ func (a *App) handleStar(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// 外部导入件：星标同样要落到原邮箱，否则手机上看到的还是没有星。
-	a.externalIMAPSyncStarStateOnServer(r.Context(), []string{msg.ID}, starred)
+	if msg.ExternalAccountID != "" {
+		a.externalIMAPSyncStarForAccount(r.Context(), []string{msg.ID}, starred, msg.ExternalAccountID)
+	}
 	respondJSON(w, http.StatusOK, map[string]any{"ok": true, "starred": starred})
 }
 
@@ -4575,6 +4679,12 @@ func (a *App) publishSyncEventForCounts(ctx context.Context, counts maildirSyncC
 // The audience is resolved at publish time rather than at subscribe time on purpose: a
 // mailbox created or shared during a long-lived stream still reaches that stream.
 func (a *App) publishSyncEventForMailboxes(ctx context.Context, mailboxIDs []string) {
+	a.syncEventsMu.Lock()
+	listening := len(a.syncEventClients) > 0
+	a.syncEventsMu.Unlock()
+	if !listening {
+		return
+	}
 	users, err := a.usersForMailboxes(ctx, mailboxIDs)
 	if err != nil {
 		// A failed lookup must not cost anyone their live refresh.
@@ -4588,27 +4698,29 @@ func (a *App) publishSyncEventForMailboxes(ctx context.Context, mailboxIDs []str
 func (a *App) usersForMailboxes(ctx context.Context, mailboxIDs []string) (map[string]struct{}, error) {
 	users := map[string]struct{}{}
 	now := queueTimestamp(a.now())
-	for _, mailboxID := range mailboxIDs {
-		var owner string
-		if err := a.db.QueryRowContext(ctx, `SELECT user_id FROM mailboxes WHERE id=?`, mailboxID).Scan(&owner); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				continue
-			}
-			return nil, err
+	// Keep the share predicate on the join so an owner still receives updates
+	// when every grant has expired. Bound the number of SQL parameters per batch.
+	for batch := range slices.Chunk(mailboxIDs, 500) {
+		args := make([]any, 1, len(batch)+1)
+		args[0] = now
+		for _, id := range batch {
+			args = append(args, id)
 		}
-		if strings.TrimSpace(owner) != "" {
-			users[owner] = struct{}{}
-		}
-		rows, err := a.db.QueryContext(ctx, `SELECT shared_with_user_id FROM mailbox_shares
-			WHERE mailbox_id=? AND revoked_at IS NULL AND left_at IS NULL AND (expires_at IS NULL OR expires_at>?)`, mailboxID, now)
+		rows, err := a.db.QueryContext(ctx, `SELECT mb.user_id,COALESCE(ms.shared_with_user_id,'')
+ FROM mailboxes mb LEFT JOIN mailbox_shares ms ON ms.mailbox_id=mb.id
+ AND ms.revoked_at IS NULL AND ms.left_at IS NULL AND (ms.expires_at IS NULL OR ms.expires_at>?)
+ WHERE mb.id IN (?`+strings.Repeat(",?", len(batch)-1)+")", args...)
 		if err != nil {
 			return nil, err
 		}
 		for rows.Next() {
-			var sharedWith string
-			if err := rows.Scan(&sharedWith); err != nil {
+			var owner, sharedWith string
+			if err := rows.Scan(&owner, &sharedWith); err != nil {
 				rows.Close()
 				return nil, err
+			}
+			if strings.TrimSpace(owner) != "" {
+				users[owner] = struct{}{}
 			}
 			if strings.TrimSpace(sharedWith) != "" {
 				users[sharedWith] = struct{}{}
@@ -4669,30 +4781,83 @@ func (a *App) loadMessageForRequest(r *http.Request, id string, includeBody bool
 		return nil, err
 	}
 	if includeBody {
-		if err := a.loadMessageDetails(r.Context(), msg, true, nil); err != nil {
+		if err := loadMessageDetails(r.Context(), a.db, msg, true, nil); err != nil {
 			return nil, err
 		}
 	}
 	return msg, nil
 }
 
-// loadLocalMessageForRead resolves access once and applies it while fetching
-// the row. External imports are excluded before loading their body or labels.
-func (a *App) loadLocalMessageForRead(r *http.Request, id string, includeBody bool) (*MailMessage, *mailboxReadAccess, error) {
+// 首次查找和读取快照内的复核都必须绑定当前所有者、接收人及生效期限。
+const localMessageGrant = `ms.mailbox_id=mb.id AND ms.owner_user_id=mb.user_id AND ms.shared_with_user_id=?
+ AND ms.revoked_at IS NULL AND ms.left_at IS NULL AND (ms.expires_at IS NULL OR ms.expires_at>?)
+ AND EXISTS (SELECT 1 FROM users u WHERE u.id=ms.owner_user_id AND u.disabled=0)`
+
+func (a *App) localMessageReadAccess(r *http.Request, id string) (*mailboxReadAccess, error) {
+	user := currentUser(r)
+	if user == nil || user.ID == "" {
+		return nil, sql.ErrNoRows
+	}
+	// 邮箱与接收人唯一确定一条授权。只取详情、会话和翻译需要的字段，
+	// 不依赖请求中的 mailboxId，也不在记录共享访问之前读取正文。
+	access := &mailboxReadAccess{Mailbox: &Mailbox{}}
+	mb := access.Mailbox
+	row := a.db.QueryRowContext(r.Context(), `SELECT mb.id,mb.user_id,COALESCE(ms.id,''),COALESCE(ms.version,0),
+ COALESCE(ms.scope,''),COALESCE(ms.include_starred,0),COALESCE(ms.allow_attachments,0)
+ FROM messages m JOIN mailboxes mb ON mb.id=m.mailbox_id JOIN domains d ON d.id=mb.domain_id
+ LEFT JOIN mailbox_shares ms ON `+localMessageGrant+`
+ WHERE m.id=? AND mb.status='active' AND d.status='active' AND (mb.user_id=? OR ms.id IS NOT NULL)`,
+		user.ID, queueTimestamp(a.now()), id, user.ID)
+	if err := row.Scan(&mb.ID, &mb.UserID, &access.ShareID, &access.shareVersion, &access.Scope, &access.IncludeStarred, &access.AllowAttachments); err != nil {
+		return nil, err
+	}
+	if mb.UserID == user.ID {
+		access.Owner, access.Scope, access.AllowAttachments = true, "all", true
+	} else {
+		if access.ShareID == "" {
+			return nil, sql.ErrNoRows
+		}
+		if err := a.recordMailboxShareAccess(r.Context(), access.ShareID, mb.ID, user.ID, access.shareVersion); err != nil {
+			return nil, err
+		}
+	}
+	return access, nil
+}
+
+// 详情、会话和翻译共用同一授权条件，约定邮件和邮箱别名为 m、mb。
+func (a *App) localMessageReadSQL(r *http.Request, id string, access *mailboxReadAccess) (string, []any) {
+	visibility, shareArgs := a.mailShareVisibilitySQL(access, "m")
+	// 读取共享授权也会记录访问时间。取得连接后在首条 SELECT 中确认授权仍有效，
+	// 避免在授权被撤销或范围缩小时沿用之前的附件和可见性设置。
+	where := ` JOIN domains d ON d.id=mb.domain_id WHERE m.id=? AND m.mailbox_id=?
+ AND mb.user_id=? AND mb.status='active' AND d.status='active'
+ AND NOT EXISTS (SELECT 1 FROM external_imap_messages em WHERE em.local_message_id=m.id)`
+	args := []any{id, access.Mailbox.ID, access.Mailbox.UserID}
+	if !access.Owner {
+		where += ` AND EXISTS (SELECT 1 FROM mailbox_shares ms WHERE ms.id=? AND ms.version=? AND ` + localMessageGrant + ")"
+		args = append(args, access.ShareID, access.shareVersion, currentUser(r).ID, queueTimestamp(a.now()))
+	}
+	return where + visibility, append(args, shareArgs...)
+}
+
+// 调用方在同一快照中读取原邮件、附件、标签或会话成员。响应或写标记前须结束事务。
+func (a *App) beginLocalMessageRead(r *http.Request, id string, includeBody bool) (*MailMessage, *mailboxReadAccess, *sql.Tx, error) {
 	ctx := r.Context()
-	var mailboxID string
-	if err := a.db.QueryRowContext(ctx, `SELECT COALESCE(mailbox_id,'') FROM messages WHERE id=?`, id).Scan(&mailboxID); err != nil || mailboxID == "" {
-		return nil, nil, sql.ErrNoRows
-	}
-	access, err := a.mailboxReadAccessWithID(r, mailboxID)
+	access, err := a.localMessageReadAccess(r, id)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
-	visibility, args := a.mailShareVisibilitySQL(access, "m")
-	msg, err := a.queryMailMessage(ctx, includeBody, ` WHERE m.id=? AND m.mailbox_id=?
-		AND NOT EXISTS (SELECT 1 FROM external_imap_messages em WHERE em.local_message_id=m.id)`+visibility,
-		append([]any{id, mailboxID}, args...)...)
-	return msg, access, err
+	tx, err := a.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	where, args := a.localMessageReadSQL(r, id, access)
+	msg, err := queryMailMessageWithDB(ctx, tx, includeBody, where, args...)
+	if err != nil {
+		tx.Rollback()
+		return nil, nil, nil, err
+	}
+	return msg, access, tx, nil
 }
 
 func (a *App) messageByID(ctx context.Context, id string, includeBody bool) (*MailMessage, error) {
@@ -4700,39 +4865,48 @@ func (a *App) messageByID(ctx context.Context, id string, includeBody bool) (*Ma
 	if err != nil {
 		return nil, err
 	}
-	if err := a.loadMessageDetails(ctx, msg, includeBody, nil); err != nil {
+	if err := loadMessageDetails(ctx, a.db, msg, includeBody, nil); err != nil {
 		return nil, err
 	}
 	return msg, nil
 }
 
 func (a *App) queryMailMessage(ctx context.Context, includeBody bool, where string, args ...any) (*MailMessage, error) {
+	return queryMailMessageWithDB(ctx, a.db, includeBody, where, args...)
+}
+
+func queryMailMessageWithDB(ctx context.Context, db dbQueryer, includeBody bool, where string, args ...any) (*MailMessage, error) {
 	// 标记、移动和会话鉴权只用元数据。保留扫描列位置，避免把大正文复制到 Go 后丢弃。
 	bodyColumns := "'',''"
 	if includeBody {
 		bodyColumns = "m.body_text,m.body_html"
 	}
-	row := a.db.QueryRowContext(ctx, `SELECT m.id,COALESCE(m.mailbox_id,''),COALESCE(m.recipient_addr,''),COALESCE(m.folder_id,''),COALESCE(f.name,'Unregistered'),m.message_uid,m.imap_uid,m.imap_modseq,m.message_id,COALESCE(m.thread_id,''),m.subject,m.from_addr,COALESCE(m.from_name,''),m.to_addrs,m.cc_addrs,m.bcc_addrs,m.sent_at,m.received_at,m.snippet,`+bodyColumns+`,m.is_read,m.is_starred,m.has_attachments,m.size_bytes,COALESCE(m.auth_results,''),COALESCE(m.auth_spf,'unknown'),COALESCE(m.auth_dkim,'unknown'),COALESCE(m.auth_dmarc,'unknown'),COALESCE(m.received_spf,''),COALESCE(m.reply_to,''),COALESCE(m.in_reply_to,''),COALESCE(m.msg_references,''),COALESCE(mb.address,'')
+	row := db.QueryRowContext(ctx, `SELECT m.id,COALESCE(m.mailbox_id,''),COALESCE(m.recipient_addr,''),COALESCE(m.folder_id,''),COALESCE(f.name,'Unregistered'),m.message_uid,m.imap_uid,m.imap_modseq,m.message_id,COALESCE(m.thread_id,''),m.subject,m.from_addr,COALESCE(m.from_name,''),m.to_addrs,m.cc_addrs,m.bcc_addrs,m.sent_at,m.received_at,m.snippet,`+bodyColumns+`,m.is_read,m.is_starred,m.has_attachments,m.size_bytes,COALESCE(m.auth_results,''),COALESCE(m.auth_spf,'unknown'),COALESCE(m.auth_dkim,'unknown'),COALESCE(m.auth_dmarc,'unknown'),COALESCE(m.received_spf,''),COALESCE(m.reply_to,''),COALESCE(m.in_reply_to,''),COALESCE(m.msg_references,''),COALESCE(mb.address,'')
 		FROM messages m LEFT JOIN folders f ON f.id=m.folder_id LEFT JOIN mailboxes mb ON mb.id=m.mailbox_id `+where, args...)
 	msg, err := scanMessageFull(row, includeBody)
 	return &msg, err
 }
 
-func (a *App) loadMessageDetails(ctx context.Context, msg *MailMessage, includeBody bool, access *mailboxReadAccess) error {
+type mailDetailReader interface {
+	dbQueryer
+	dbRowsQueryer
+}
+
+func loadMessageDetails(ctx context.Context, db mailDetailReader, msg *MailMessage, includeBody bool, access *mailboxReadAccess) error {
 	if includeBody && (access == nil || access.Owner || access.AllowAttachments) {
-		atts, err := a.attachmentsForMessage(ctx, msg.ID)
+		atts, err := attachmentsForMessage(ctx, db, msg.ID)
 		if err != nil {
 			return err
 		}
 		msg.Attachments = atts
 	}
-	labels, err := a.visibleMessageLabels(ctx, msg.ID, access)
+	labels, err := visibleMessageLabels(ctx, db, msg.ID, access)
 	if err != nil {
 		return err
 	}
 	msg.Labels = labels
 	if includeBody {
-		_ = a.db.QueryRowContext(ctx, `SELECT id,status FROM send_queue WHERE sent_message_id=? ORDER BY created_at DESC,id DESC LIMIT 1`, msg.ID).Scan(&msg.SendQueueID, &msg.SendQueueStatus)
+		_ = db.QueryRowContext(ctx, `SELECT id,status FROM send_queue WHERE sent_message_id=? ORDER BY created_at DESC,id DESC LIMIT 1`, msg.ID).Scan(&msg.SendQueueID, &msg.SendQueueStatus)
 	}
 	return nil
 }
@@ -4878,22 +5052,18 @@ func (a *App) ensureMailboxQuotaAvailable(ctx context.Context, db dbExecutor, ma
 	// Serialize quota consumers before the first read in a transaction. Under
 	// MySQL repeatable-read, a waiting transaction then establishes its quota
 	// snapshot after the preceding consumer commits. A standalone *sql.DB
-	// statement would release this lock before the quota reads below.
+	// statement would release this lock before the quota read below.
 	if _, transactional := db.(*sql.Tx); transactional {
 		if _, err := db.ExecContext(ctx, "UPDATE mailboxes SET quota_mb=quota_mb WHERE id=?", mailboxID); err != nil {
 			return err
 		}
 	}
-	var quotaMB int64
-	if err := rowDB.QueryRowContext(ctx, `SELECT quota_mb FROM mailboxes WHERE id=? AND status='active'`, mailboxID).Scan(&quotaMB); err != nil {
+	var quotaMB, used int64
+	if err := rowDB.QueryRowContext(ctx, mailboxQuotaSQL, mailboxID).Scan(&quotaMB, &used); err != nil {
 		return err
 	}
 	if quotaMB <= 0 {
 		return nil
-	}
-	var used int64
-	if err := rowDB.QueryRowContext(ctx, `SELECT COALESCE(SUM(size_bytes),0) FROM messages WHERE mailbox_id=?`, mailboxID).Scan(&used); err != nil {
-		return err
 	}
 	quotaBytes := quotaMB * 1024 * 1024
 	if used+addBytes > quotaBytes {
@@ -4939,8 +5109,8 @@ func (a *App) storeAttachmentBytesWithDB(ctx context.Context, db dbExecutor, mes
 	return path, nil
 }
 
-func (a *App) attachmentsForMessage(ctx context.Context, messageID string) ([]Attachment, error) {
-	rows, err := a.db.QueryContext(ctx, `SELECT id,message_id,filename,content_type,size_bytes,created_at,COALESCE(content_id,'') FROM attachments WHERE message_id=? ORDER BY filename`, messageID)
+func attachmentsForMessage(ctx context.Context, db dbRowsQueryer, messageID string) ([]Attachment, error) {
+	rows, err := db.QueryContext(ctx, `SELECT id,message_id,filename,content_type,size_bytes,created_at,COALESCE(content_id,'') FROM attachments WHERE message_id=? ORDER BY filename`, messageID)
 	if err != nil {
 		return nil, err
 	}
@@ -4999,12 +5169,12 @@ func (a *App) queryMailboxLabels(ctx context.Context, scopeAndOrder string, args
 }
 
 func (a *App) labelsForMessage(ctx context.Context, messageID string) ([]MailLabel, error) {
-	return a.visibleMessageLabels(ctx, messageID, nil)
+	return visibleMessageLabels(ctx, a.db, messageID, nil)
 }
 
-func (a *App) visibleMessageLabels(ctx context.Context, messageID string, access *mailboxReadAccess) ([]MailLabel, error) {
+func visibleMessageLabels(ctx context.Context, db dbRowsQueryer, messageID string, access *mailboxReadAccess) ([]MailLabel, error) {
 	filter, args := sharedLabelFilter(access, []any{messageID})
-	rows, err := a.db.QueryContext(ctx, `SELECT l.id,l.mailbox_id,l.name,l.color,l.sort_order
+	rows, err := db.QueryContext(ctx, `SELECT l.id,l.mailbox_id,l.name,l.color,l.sort_order
 		FROM mail_labels l JOIN message_labels ml ON ml.label_id=l.id
 		WHERE ml.message_id=?`+filter+`
 		ORDER BY l.sort_order,l.created_at,l.id`, args...)
@@ -5248,6 +5418,7 @@ func (a *App) deleteMessage(ctx context.Context, messageID string) error {
 		return nil
 	}
 	defer a.lockMaildirMessage(messageID)()
+	defer a.holdMaildirPaths()()
 	// 发送回滚、文件夹清理也必须整笔提交。删行失败时仍需保留排期和远端映射。
 	tx, err := a.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -5334,11 +5505,16 @@ func scanMessageSummaryWithExtraInt(row messageSummaryScanner, extra *int) (Mail
 	msg.To, msg.CC, msg.BCC = jsonDecodeSlice(toJSON), jsonDecodeSlice(ccJSON), jsonDecodeSlice(bccJSON)
 	msg.SentAt, msg.ReceivedAt = parseTime(sent), parseTime(received)
 	msg.IsRead, msg.IsStarred, msg.HasAttachments = intBool(read), intBool(starred), intBool(hasAtt)
+	msg.populateVerificationCode(bodyText)
+	return msg, nil
+}
+
+// 列表只读正文前缀，详情使用已授权的正文。两处沿用相同的扫描上限和摘要回退。
+func (msg *MailMessage) populateVerificationCode(bodyText string) {
 	if bodyText == "" {
 		bodyText = msg.Snippet
 	}
 	msg.VerificationCode = extractVerificationCode(msg.Subject, bodyText)
-	return msg, nil
 }
 
 func scanMessageFull(row messageSummaryScanner, includeBody bool) (MailMessage, error) {

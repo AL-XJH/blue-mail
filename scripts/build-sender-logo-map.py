@@ -135,19 +135,19 @@ SECOND_LEVEL_SUFFIXES = {
 
 def host_suffixes(url: str) -> list[str]:
     try:
-        host = (urlparse(url).hostname or "").lower().strip(".")
+        host = (urlparse(url).hostname or "").lower().removesuffix(".")
     except ValueError:
         return []
-    if not host or host.startswith(".") or ".." in host:
-        return []
     labels = host.split(".")
-    if len(labels) < 2:
+    # Reject empty labels and address literals before taking the suffix. An
+    # IPv4 address, for example, would otherwise become a two-number domain.
+    if len(labels) < 2 or not all(labels) or ":" in host or labels[-1].isdecimal():
         return []
     # Keep only the registrable domain. Mapping every subdomain makes product
     # pages (support.apple.com -> QuickTime) hijack the parent brand; the Go
     # resolver already walks parent suffixes for real sender subdomains.
-    size = 3 if ".".join(labels[-2:]) in SECOND_LEVEL_SUFFIXES and len(labels) >= 3 else 2
-    return [".".join(labels[-size:])]
+    size = 3 if ".".join(labels[-2:]) in SECOND_LEVEL_SUFFIXES else 2
+    return [".".join(labels[-size:])] if len(labels) >= size else []
 
 
 def rank_key(slug: str, root: str | None = None) -> tuple:
@@ -172,9 +172,16 @@ def main() -> None:
             assets[entry.stem.casefold()] = entry.stem
 
     def canonical(slug: str) -> str | None:
-        if slug in assets.values():
-            return slug
+        # The index already stores the on-disk spelling for each folded key.
         return assets.get(slug.casefold())
+
+    def preferred(slugs: set[str], root: str) -> str | None:
+        if len(slugs) == 1:
+            return canonical(next(iter(slugs)))
+        for slug in sorted(slugs, key=lambda slug: rank_key(slug, root)):
+            if resolved := canonical(slug):
+                return resolved
+        return None
 
     names: dict[str, set[str]] = defaultdict(set)
     with open(args.index, newline="", encoding="utf-8-sig") as fh:
@@ -212,12 +219,8 @@ def main() -> None:
 
     domains: dict[str, str] = {}
     for domain, slugs in sources.items():
-        root = domain.split(".")[0]
-        for slug in sorted(slugs, key=lambda slug: rank_key(slug, root)):
-            resolved = canonical(slug)
-            if resolved:
-                domains[domain] = resolved
-                break
+        if resolved := preferred(slugs, domain.split(".")[0]):
+            domains[domain] = resolved
     for domain, slug in MANUAL_DOMAINS.items():
         resolved = canonical(slug)
         if resolved:
@@ -227,11 +230,8 @@ def main() -> None:
     for name, slugs in names.items():
         if not name:
             continue
-        for slug in sorted(slugs, key=lambda slug: rank_key(slug, name)):
-            resolved = canonical(slug)
-            if resolved:
-                name_map[name] = resolved
-                break
+        if resolved := preferred(slugs, name):
+            name_map[name] = resolved
     for name, slug in MANUAL_NAMES.items():
         resolved = canonical(slug)
         if resolved:

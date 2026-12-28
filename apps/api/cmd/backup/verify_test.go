@@ -56,6 +56,9 @@ func TestVerifyCLIRestoreDrill(t *testing.T) {
 				t.Fatal(err)
 			}
 			checkClean()
+			if bytes.Count(out.Bytes(), []byte("\n")) != 1 || !bytes.HasSuffix(out.Bytes(), []byte("\n")) {
+				t.Fatal("redirected verification report must remain a single JSON line")
+			}
 			var report struct {
 				Verified bool
 				SHA256   string
@@ -75,7 +78,23 @@ func TestVerifyCLIRestoreDrill(t *testing.T) {
 			reject := func(extra ...string) {
 				t.Helper()
 				out.Reset()
-				if err := run(t.Context(), append(verify, extra...), &out, &stderr); err == nil || out.Len() != 0 || stderr.Len() != 0 || strings.Contains(err.Error(), f.work) || strings.Contains(err.Error(), secret) {
+				// Replace existing arguments so invalid archives still reach decryption.
+				args := append([]string{}, verify...)
+				for len(extra) > 0 {
+					found := false
+					for i := 1; i < len(args); i += 2 {
+						if args[i] == extra[0] {
+							args[i+1] = extra[1]
+							found = true
+							break
+						}
+					}
+					if !found {
+						args = append(args, extra[:2]...)
+					}
+					extra = extra[2:]
+				}
+				if err := run(t.Context(), args, &out, &stderr); err == nil || out.Len() != 0 || stderr.Len() != 0 || strings.Contains(err.Error(), f.work) || strings.Contains(err.Error(), secret) {
 					t.Fatal("unexpected success or diagnostic", err)
 				}
 				checkClean()

@@ -106,7 +106,10 @@ func deliveryAttemptFilter(params url.Values, column string) (string, []any, err
 const deliveryQueueSourceSQL = "CASE WHEN SUBSTR(source,1,LENGTH('" + sendSourceRuleForward + ":'))='" + sendSourceRuleForward + ":' THEN '" + sendSourceRuleForward + "' ELSE source END"
 
 // 旧数据可能使用整秒或变宽的小数秒，比较 UTC 排期时移除 Z。
-const deliveryQueueTerminalSend = "(attempt_count>=max_attempts OR REPLACE(next_attempt_at,'Z','')>? OR " + sendQueueUnknownSQL + ")"
+const deliveryQueueTerminalSend = "(attempt_count>=max_attempts OR next_attempt_at='" + sendQueueNoAutoRetryAt + "' OR REPLACE(next_attempt_at,'Z','')>? OR " + sendQueueUnknownSQL + ")"
+
+// 与 worker 共用部分索引。先按下一秒缩小范围，再精确比较旧版 UTC 小数秒。
+const deliveryQueueScheduledSend = sendQueueRetryWhere + " AND next_attempt_at<? AND REPLACE(next_attempt_at,'Z','')<=?"
 
 // 只按队列 ID 关联，规则转发等任务可能没有 Sent 副本。与 worker 的拒收清理口径一致。
 const smtpRejectionWhere = "provider='smtp' AND status='rejected'"
@@ -143,18 +146,23 @@ func deliveryQueueStateWhere(name, state string, now time.Time, minAge time.Dura
 		eligible := "attempt_count<10"
 		args := []any{stamp}
 		if name == "send" {
-			eligible = "(status='queued' OR (status='failed' AND NOT " + deliveryQueueTerminalSend + "))"
+			eligible = "status IN ('queued','failed') AND (status='queued' OR NOT " + deliveryQueueTerminalSend + ")"
 			args = append(args, strings.TrimSuffix(queueTimestamp(now.Add(sendQueueTerminalAttemptHorizon)), "Z"))
 		}
 		if minAge > 0 {
 			eligible += " AND next_attempt_at<>''"
-			stamp = queueTimestamp(now.Add(-minAge))
+			now = now.Add(-minAge)
 		}
-		cmp := "<="
+		// 先沿 worker 的排期索引做范围查找，再精确比较变宽的 UTC 时间。
+		// 同秒的旧数据可能以 Z 提前结尾，ready 的粗筛上界需放宽到下一秒。
+		cutoff := strings.TrimSuffix(queueTimestamp(now), "Z")
+		window := "next_attempt_at<? AND REPLACE(next_attempt_at,'Z','')<=?"
+		bound := queueTimestamp(now.Truncate(time.Second).Add(time.Second))
 		if state == "backoff" {
-			cmp = ">"
+			window = "next_attempt_at>? AND REPLACE(next_attempt_at,'Z','')>?"
+			bound = cutoff
 		}
-		return "delivered_at IS NULL AND (lease_until IS NULL OR lease_until<=?) AND " + eligible + " AND REPLACE(next_attempt_at,'Z','')" + cmp + "?", append(args, strings.TrimSuffix(stamp, "Z"))
+		return "delivered_at IS NULL AND (lease_until IS NULL OR lease_until<=?) AND " + eligible + " AND " + window, append(args, bound, cutoff)
 	default:
 		return "1=1", nil
 	}
@@ -255,7 +263,7 @@ func (a *App) handleAdminDeliveryQueue(w http.ResponseWriter, r *http.Request) {
 	validStatuses := map[string]bool{"all": true, "pending": true, "failed": true, "delivered": true, "canceled": true}
 	validSources := map[string]bool{
 		sendSourceWebmail: true, sendSourceSubmission: true, sendSourceOpenAPI: true,
-		sendSourceRuleForward: true, sendSourceForwardVerification: true,
+		sendSourceRuleForward: true, sendSourceForwardVerification: true, sendSourceVacation: true,
 	}
 	if !validTypes[typeFilter] || !validStatuses[statusFilter] || (sourceFilter != "" && !validSources[sourceFilter]) || (sourceFilter != "" && typeFilter != "all" && typeFilter != "send") {
 		badRequest(w, errors.New("invalid queue filter"))
@@ -352,13 +360,14 @@ func (a *App) handleAdminDeliveryQueue(w http.ResponseWriter, r *http.Request) {
 			if source.name == "send" {
 				// 与 sendQueueRetryState 同一截止点，等于上限时仍然属于 scheduled。
 				// 比较前去掉 UTC 尾缀，兼容整秒写入的旧记录。
-				source.where += " AND " + sendQueueStatusWhere("failed")
+				horizon := now.Add(sendQueueTerminalAttemptHorizon)
 				if retryFilter == "terminal" {
-					source.where += " AND " + a.sendQueueOutcomeSQL(deliveryQueueTerminalSend)
+					source.where += " AND " + sendQueueStatusWhere("failed") + " AND " + a.sendQueueOutcomeSQL(deliveryQueueTerminalSend)
 				} else {
-					source.where += " AND NOT " + a.sendQueueOutcomeSQL(deliveryQueueTerminalSend)
+					source.where += " AND " + a.sendQueueOutcomeSQL(deliveryQueueScheduledSend)
+					whereArgs = append(whereArgs, queueTimestamp(horizon.Truncate(time.Second).Add(time.Second)))
 				}
-				whereArgs = append(whereArgs, strings.TrimSuffix(queueTimestamp(now.Add(sendQueueTerminalAttemptHorizon)), "Z"))
+				whereArgs = append(whereArgs, strings.TrimSuffix(queueTimestamp(horizon), "Z"))
 			} else {
 				// 通知领取即计次。最后一次投递在租约释放或过期之前仍在进行中。
 				if retryFilter == "terminal" {
@@ -406,9 +415,24 @@ func (a *App) handleAdminDeliveryQueue(w http.ResponseWriter, r *http.Request) {
 			listArgs = append(listArgs, need)
 		}
 	}
+	// 统计和分页之间 worker 可能投递、取消或领取任务。两次查询共享快照，
+	// 避免 totalCount、hasMore 与本页互相矛盾。按 ID 查找仍只执行一条查询。
+	var db dbRowsQueryer = a.db
+	var tx *sql.Tx
 	if queueID == "" {
+		var opts *sql.TxOptions
+		if a.config().DBDriver != databaseDriverSQLite {
+			opts = &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}
+		}
+		tx, err = a.db.BeginTx(r.Context(), opts)
+		if err != nil {
+			respondError(w, http.StatusInternalServerError, "failed to load delivery queue")
+			return
+		}
+		defer tx.Rollback()
+		db = tx
 		countSQL := "SELECT " + strings.Join(countParts, ",")
-		if err := a.db.QueryRowContext(r.Context(), countSQL, countArgs...).Scan(countDest...); err != nil {
+		if err := tx.QueryRowContext(r.Context(), countSQL, countArgs...).Scan(countDest...); err != nil {
 			respondError(w, http.StatusInternalServerError, "failed to count delivery queue")
 			return
 		}
@@ -417,6 +441,21 @@ func (a *App) handleAdminDeliveryQueue(w http.ResponseWriter, r *http.Request) {
 	for _, count := range counts {
 		total += min(count, deliveryQueueMaxScan)
 		truncated = truncated || count > deliveryQueueMaxScan
+	}
+	respondPage := func(items []AdminDeliveryQueueItem) {
+		// 在写 HTTP 响应前归还 SQLite 连接。
+		if tx != nil {
+			if err := tx.Commit(); err != nil {
+				respondError(w, http.StatusInternalServerError, "failed to load delivery queue")
+				return
+			}
+		}
+		respondJSON(w, http.StatusOK, map[string]any{"items": items, "page": page, "limit": limit, "totalCount": total, "hasMore": offset+len(items) < total, "truncated": truncated})
+	}
+	// 按 ID 查询跳过了计数，其他查询可直接从有界计数判定空页。
+	if queueID == "" && offset >= total {
+		respondPage([]AdminDeliveryQueueItem{})
+		return
 	}
 	const order = " ORDER BY updated_at DESC,id DESC,queue_type"
 	query := strings.Join(branches, " UNION ALL ")
@@ -438,7 +477,7 @@ func (a *App) handleAdminDeliveryQueue(w http.ResponseWriter, r *http.Request) {
 		}
 		query = "WITH page_keys AS (" + query + ") " + strings.Join(details, " UNION ALL ") + order
 	}
-	rows, err := a.db.QueryContext(r.Context(), query, listArgs...)
+	rows, err := db.QueryContext(r.Context(), query, listArgs...)
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to list delivery queue")
 		return
@@ -473,6 +512,9 @@ func (a *App) handleAdminDeliveryQueue(w http.ResponseWriter, r *http.Request) {
 				}
 				if item.RetryState == "terminal" {
 					nextAttempt = time.Time{}
+					if item.NextAttemptAt == sendQueueNoAutoRetryAt {
+						item.NextAttemptAt = ""
+					}
 				}
 				item.RetryBlockedReason = sendRetryBlockedReason(item.LastError, item.PayloadAvailable, item.InFlight)
 				item.Retryable = item.RetryBlockedReason == ""
@@ -522,7 +564,7 @@ func (a *App) handleAdminDeliveryQueue(w http.ResponseWriter, r *http.Request) {
 		total = len(items)
 		items = items[min(offset, total):min(offset+limit, total)]
 	}
-	respondJSON(w, http.StatusOK, map[string]any{"items": items, "page": page, "limit": limit, "totalCount": total, "hasMore": offset+len(items) < total, "truncated": truncated})
+	respondPage(items)
 }
 
 // 倒计时与 Retry-After 共用向上取整规则，避免客户端提前重试。

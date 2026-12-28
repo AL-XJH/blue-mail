@@ -1,0 +1,175 @@
+import { useState } from "react"
+import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
+import { Bell } from "lucide-react"
+import { Badge } from "@/components/ui/badge"
+import { Button } from "@/components/ui/button"
+import { toast } from "@/hooks/use-toast"
+import { api } from "@/lib/api"
+import {
+  authSessionGeneration,
+  credentialMutationOptions,
+  useAuthSession,
+} from "@/lib/auth-session"
+import { getInitialLanguage, uiText } from "@/lib/language"
+import { refreshAfterWrite } from "@/lib/query-cache"
+import { errorMessage } from "@/lib/ui-errors"
+import { formatDateTimeFull } from "@/lib/utils"
+
+const pageSize = 5
+const mutationKey = ["notifications", "read"]
+
+export function ShareNotifications() {
+  const { generation, expired } = useAuthSession()
+  return expired ? null : <ShareNotificationList key={generation} generation={generation} />
+}
+
+function ShareNotificationList({ generation }: { generation: number }) {
+  const client = useQueryClient()
+  const [cursors, setCursors] = useState<string[]>([])
+  const [legacyPage, setLegacyPage] = useState(0)
+  const cursor = cursors.at(-1)
+  const queryKey = ["notifications", "unread", pageSize, cursor]
+  const notices = useQuery({
+    queryKey,
+    queryFn: ({ signal }) => api.notifications({ unread: true, limit: pageSize, cursor, signal }),
+    staleTime: 0,
+    gcTime: 0,
+  })
+  const writing = useIsMutating({ mutationKey }) > 0
+  const read = useMutation({
+    ...credentialMutationOptions,
+    mutationKey,
+    mutationFn: async (ids: string[]) => {
+      if (generation !== authSessionGeneration()) return
+      return ids.length === 1 ? api.readNotification(ids[0]) : api.readNotifications(ids)
+    },
+    onSettled: (_, error) => {
+      if (generation !== authSessionGeneration()) return
+      if (error)
+        toast({
+          title: uiText("未能确认已读状态"),
+          description: errorMessage(error),
+          variant: "destructive",
+        })
+      // 回执丢失时服务端可能已写入。重新读取当前页，同时使其他游标页失效。
+      return refreshAfterWrite(client, ["notifications"])
+    },
+  })
+  const data = notices.data
+  const unread = data?.items.filter((item) => !item.readAt) ?? []
+  const legacy = data?.unreadCount === undefined
+  // 旧服务端忽略 limit 和 unread，按过滤后的结果在本地分页。
+  const page = legacy
+    ? Math.min(legacyPage, Math.max(0, Math.ceil(unread.length / pageSize) - 1))
+    : cursors.length
+  const visible = legacy ? unread.slice(page * pageSize, (page + 1) * pageSize) : unread
+  const next = data?.nextCursor
+  const hasNext = legacy ? (page + 1) * pageSize < unread.length : !!next && !cursors.includes(next)
+  const busy = writing || notices.fetchStatus !== "idle"
+  function markRead(ids: string[]) {
+    const current = client.getQueryState(queryKey)
+    if (
+      busy ||
+      generation !== authSessionGeneration() ||
+      client.isMutating({ mutationKey }) ||
+      current?.status !== "success" ||
+      current.fetchStatus !== "idle" ||
+      current.isInvalidated ||
+      current.data !== data
+    )
+      return
+    read.mutate(ids)
+  }
+  if (notices.isSuccess && !visible.length && !cursor && !hasNext) return null
+  return (
+    <section aria-label={uiText("共享通知")} className="space-y-2 border-y py-4" aria-busy={busy}>
+      <div className="flex flex-wrap items-center gap-2 text-sm font-semibold">
+        <Bell className="h-4 w-4" />
+        {uiText("共享通知")}
+        {notices.isSuccess && (
+          <Badge role="status" variant="secondary">
+            {uiText("{0} 条未读", [data?.unreadCount ?? unread.length])}
+          </Badge>
+        )}
+        {!legacy && notices.isSuccess && visible.length > 1 && (
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            className="ml-auto"
+            disabled={busy}
+            onClick={() => markRead(visible.map((item) => item.id))}
+          >
+            {uiText("本页标为已读")}
+          </Button>
+        )}
+      </div>
+      {notices.isPending && (
+        <div role="status" className="text-sm text-muted-foreground">
+          {uiText("加载中...")}
+        </div>
+      )}
+      {notices.isError && (
+        <div role="alert" className="flex items-center gap-2 text-sm text-destructive">
+          {uiText("共享通知加载失败")}
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            disabled={busy}
+            onClick={() => void notices.refetch()}
+          >
+            {uiText("重试")}
+          </Button>
+        </div>
+      )}
+      {notices.isSuccess && !visible.length && (
+        <p className="text-sm text-muted-foreground">{uiText("本页已无未读通知")}</p>
+      )}
+      {notices.isSuccess &&
+        visible.map((item) => (
+          <Button
+            key={item.id}
+            type="button"
+            variant="ghost"
+            disabled={busy}
+            className="h-auto w-full flex-col items-start justify-between gap-1 whitespace-normal px-3 py-2 text-left font-normal sm:flex-row sm:gap-4"
+            onClick={() => markRead([item.id])}
+          >
+            <span className="min-w-0 max-w-full [overflow-wrap:anywhere]">
+              <span className="block text-sm font-medium">{item.title}</span>
+              <span className="block text-xs text-muted-foreground">{item.body}</span>
+            </span>
+            <span className="shrink-0 text-xs text-muted-foreground">
+              {formatDateTimeFull(item.createdAt, getInitialLanguage())}
+              <span className="block text-brand-strong sm:text-right">{uiText("标为已读")}</span>
+            </span>
+          </Button>
+        ))}
+      {(cursor || page > 0 || hasNext) && (
+        <div className="flex flex-wrap items-center justify-end gap-2">
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            disabled={writing || (!cursor && !page)}
+            onClick={() => (cursor ? setCursors(cursors.slice(0, -1)) : setLegacyPage(page - 1))}
+          >
+            {uiText("上一页通知")}
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            disabled={busy || !notices.isSuccess || !hasNext}
+            onClick={() =>
+              legacy ? setLegacyPage(page + 1) : next && setCursors([...cursors, next])
+            }
+          >
+            {uiText("下一页通知")}
+          </Button>
+        </div>
+      )}
+    </section>
+  )
+}

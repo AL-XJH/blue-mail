@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -22,27 +23,57 @@ const mailboxDomainIndex = "idx_mailboxes_domain_page ON mailboxes(domain_id,add
 const shareOwnerIndex = "idx_mailbox_shares_owner ON mailbox_shares(owner_user_id,expires_at,mailbox_id)"
 const mailboxUserIndex = "idx_mailboxes_user_page ON mailboxes(user_id,address,id)"
 
+// Snapshot and draft collection check ownership by local folder across accounts.
+const externalIMAPLocalFolderIndex = "idx_external_imap_folder_local ON external_imap_folder_states(local_folder_id,account_id)"
+
 // Revocation deletes challenges by user in the same transaction as sessions.
 // InnoDB already indexes this foreign key. SQLite and PostgreSQL need the DDL.
 const loginChallengeUserIndex = "CREATE INDEX IF NOT EXISTS idx_login_challenges_user ON login_challenges(user_id)"
+
+// Collection guards look up every referring domain by the target mailbox.
+// InnoDB already supplies this index for the target foreign key.
+const collectionTargetIndex = "CREATE INDEX IF NOT EXISTS idx_domain_collections_target ON domain_collections(target_mailbox_id)"
 
 // Only link flows have a user to revoke. Keep anonymous login traffic out
 // of this index. InnoDB already supplies a full index for the foreign key.
 const oauthStateUserIndex = "CREATE INDEX IF NOT EXISTS idx_oauth_login_states_user ON oauth_login_states(user_id) WHERE user_id IS NOT NULL"
 
 func ensureAdminPageIndexes(ctx context.Context, conn *sql.Conn, driver string) error {
+	if driver == databaseDriverPostgres {
+		// pgx executes parameter-free statements together in a single round trip.
+		_, err := conn.ExecContext(ctx, "CREATE INDEX IF NOT EXISTS "+strings.Join([]string{
+			inviteCreatorIndex, aliasDomainIndex, mailboxDomainIndex, mailboxUserIndex, shareOwnerIndex, userRoleIndex, externalIMAPLocalFolderIndex,
+		}, ";CREATE INDEX IF NOT EXISTS "))
+		return err
+	}
 	var invites, aliases, domains, owners, shareOwners, roles int
-	if driver == databaseDriverMySQL {
-		// Avoid a DDL lock on every startup. Check all indexes in one round
-		// trip under the schema lock, including retries after a partial upgrade.
-		err := conn.QueryRowContext(ctx, `SELECT
+	var recipient, pending, pendingColumn, localFolder int
+	if driver != databaseDriverMySQL {
+		return errors.New("unsupported index dialect")
+	}
+	// Avoid a DDL lock on every startup. Check all indexes in one round
+	// trip under the schema lock, including retries after a partial upgrade.
+	err := conn.QueryRowContext(ctx, `SELECT
     EXISTS(SELECT 1 FROM information_schema.statistics WHERE table_schema=DATABASE() AND table_name='registration_invites' AND index_name='idx_registration_invites_creator_page'),
     EXISTS(SELECT 1 FROM information_schema.statistics WHERE table_schema=DATABASE() AND table_name='aliases' AND index_name='idx_aliases_domain_page'),
     EXISTS(SELECT 1 FROM information_schema.statistics WHERE table_schema=DATABASE() AND table_name='mailboxes' AND index_name='idx_mailboxes_domain_page'),
     EXISTS(SELECT 1 FROM information_schema.statistics WHERE table_schema=DATABASE() AND table_name='mailboxes' AND index_name='idx_mailboxes_user_page'),
     EXISTS(SELECT 1 FROM information_schema.statistics WHERE table_schema=DATABASE() AND table_name='mailbox_shares' AND index_name='idx_mailbox_shares_owner'),
-    EXISTS(SELECT 1 FROM information_schema.statistics WHERE table_schema=DATABASE() AND table_name='users' AND index_name='idx_users_role_page')`).Scan(&invites, &aliases, &domains, &owners, &shareOwners, &roles)
-		if err != nil {
+    EXISTS(SELECT 1 FROM information_schema.statistics WHERE table_schema=DATABASE() AND table_name='users' AND index_name='idx_users_role_page'),
+    EXISTS(SELECT 1 FROM information_schema.statistics WHERE table_schema=DATABASE() AND table_name='mailbox_push_requests' AND index_name='idx_mailbox_push_recipient'),
+    EXISTS(SELECT 1 FROM information_schema.statistics WHERE table_schema=DATABASE() AND table_name='mailbox_push_requests' AND index_name='idx_mailbox_push_one_pending'),
+    EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='mailbox_push_requests' AND column_name='pending_mailbox_id'),
+    EXISTS(SELECT 1 FROM information_schema.statistics WHERE table_schema=DATABASE() AND table_name='external_imap_folder_states' AND index_name='idx_external_imap_folder_local')`).Scan(&invites, &aliases, &domains, &owners, &shareOwners, &roles, &recipient, &pending, &pendingColumn, &localFolder)
+	if err != nil {
+		return err
+	}
+	if pendingColumn == 0 {
+		if _, err := conn.ExecContext(ctx, `ALTER TABLE mailbox_push_requests ADD COLUMN pending_mailbox_id VARCHAR(64) GENERATED ALWAYS AS (CASE WHEN status='pending' THEN mailbox_id ELSE NULL END) VIRTUAL`); err != nil {
+			return err
+		}
+	}
+	if pending == 0 {
+		if _, err := conn.ExecContext(ctx, `CREATE UNIQUE INDEX idx_mailbox_push_one_pending ON mailbox_push_requests(pending_mailbox_id)`); err != nil {
 			return err
 		}
 	}
@@ -53,16 +84,13 @@ func ensureAdminPageIndexes(ctx context.Context, conn *sql.Conn, driver string) 
 		{inviteCreatorIndex, invites}, {aliasDomainIndex, aliases},
 		{mailboxDomainIndex, domains}, {mailboxUserIndex, owners},
 		{shareOwnerIndex, shareOwners}, {userRoleIndex, roles},
+		{"idx_mailbox_push_recipient ON mailbox_push_requests(to_user_id,status,created_at DESC)", recipient},
+		{externalIMAPLocalFolderIndex, localFolder},
 	} {
-		if idx.present != 0 {
-			continue
-		}
-		statement := "CREATE INDEX IF NOT EXISTS " + idx.definition
-		if driver == databaseDriverMySQL {
-			statement = "CREATE INDEX " + idx.definition
-		}
-		if _, err := conn.ExecContext(ctx, statement); err != nil {
-			return err
+		if idx.present == 0 {
+			if _, err := conn.ExecContext(ctx, "CREATE INDEX "+idx.definition); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -141,14 +169,11 @@ func initializeExternalSchema(ctx context.Context, db *sql.DB, driver string) er
 // commits, and requires an empty database rather than migrating existing data.
 func initializeExternalSchemaOnConn(ctx context.Context, conn *sql.Conn, driver string, requireEmpty bool) (err error) {
 	driver = strings.ToLower(strings.TrimSpace(driver))
-	var statements []string
 	var migrationName string
 	switch driver {
 	case databaseDriverPostgres:
-		statements = append(postgresFreshSchema(), loginChallengeUserIndex, oauthStateUserIndex)
 		migrationName = "external_schema_v1_postgres"
 	case databaseDriverMySQL:
-		statements = mysqlFreshSchema()
 		migrationName = "external_schema_v1_mysql"
 	default:
 		return fmt.Errorf("external schema: unsupported database driver %q", driver)
@@ -196,90 +221,24 @@ func initializeExternalSchemaOnConn(ctx context.Context, conn *sql.Conn, driver 
 		}()
 	}
 	if len(tables) != 0 {
-		if err := migrateExternalSchemaV2(ctx, conn, driver, tables, migrationName); err != nil {
+		if err := applyExternalSchemaMigrations(ctx, conn, driver, tables, migrationName); err != nil {
 			return err
 		}
-		tables, err = listExternalSchemaTables(ctx, conn, driver)
-		if err != nil {
+		if err := ensureOutboundWebhookSchema(ctx, conn, driver); err != nil {
 			return err
 		}
-		if err := migrateExternalSchemaV3(ctx, conn, driver, tables); err != nil {
-			return err
-		}
-		tables, err = listExternalSchemaTables(ctx, conn, driver)
-		if err != nil {
-			return err
-		}
-		if err := migrateExternalSchemaV4(ctx, conn, driver, tables); err != nil {
-			return err
-		}
-		tables, err = listExternalSchemaTables(ctx, conn, driver)
-		if err != nil {
-			return err
-		}
-		if err := migrateExternalSchemaV5(ctx, conn, driver, tables); err != nil {
-			return err
-		}
-		tables, err = listExternalSchemaTables(ctx, conn, driver)
-		if err != nil {
-			return err
-		}
-		if err := migrateExternalSchemaV6(ctx, conn, driver); err != nil {
-			return err
-		}
-		if err := migrateExternalSchemaV7(ctx, conn, driver); err != nil {
-			return err
-		}
-		if err := migrateExternalSchemaV8(ctx, conn, driver); err != nil {
-			return err
-		}
-		tables, err = listExternalSchemaTables(ctx, conn, driver)
-		if err != nil {
-			return err
-		}
-		if err := migrateExternalSchemaV9(ctx, conn, driver, tables); err != nil {
-			return err
-		}
-		if err := migrateExternalSchemaV10(ctx, conn, driver); err != nil {
-			return err
-		}
-		if err := migrateExternalSchemaV11(ctx, conn, driver); err != nil {
-			return err
-		}
-		if err := migrateExternalSchemaV12(ctx, conn, driver); err != nil {
-			return err
-		}
-		if err := migrateExternalSchemaV13(ctx, conn, driver); err != nil {
-			return err
-		}
-		if err := migrateExternalSchemaV14(ctx, conn, driver); err != nil {
-			return err
-		}
-		pushTable := strings.Replace(mailboxPushExternalTable(driver), "CREATE TABLE ", "CREATE TABLE IF NOT EXISTS ", 1)
-		if _, err := conn.ExecContext(ctx, pushTable); err != nil {
-			return err
-		}
-		idx := `CREATE INDEX IF NOT EXISTS idx_mailbox_push_recipient ON mailbox_push_requests(to_user_id,status,created_at DESC)`
-		if driver == databaseDriverMySQL {
-			idx = `CREATE INDEX idx_mailbox_push_recipient ON mailbox_push_requests(to_user_id,status,created_at)`
-		}
-		if _, err := conn.ExecContext(ctx, idx); err != nil && !(driver == databaseDriverMySQL && strings.Contains(strings.ToLower(err.Error()), "duplicate key name")) {
-			return err
+		if !slices.Contains(tables, "mailbox_push_requests") {
+			pushTable := strings.Replace(mailboxPushExternalTable(driver), "CREATE TABLE ", "CREATE TABLE IF NOT EXISTS ", 1)
+			if _, err := conn.ExecContext(ctx, pushTable); err != nil {
+				return err
+			}
 		}
 		if driver == databaseDriverPostgres {
-			for _, statement := range []string{loginChallengeUserIndex, oauthStateUserIndex} {
-				if _, err := conn.ExecContext(ctx, statement); err != nil {
-					return err
-				}
-			}
-			if _, err := conn.ExecContext(ctx, `CREATE UNIQUE INDEX IF NOT EXISTS idx_mailbox_push_one_pending ON mailbox_push_requests(mailbox_id) WHERE status='pending'`); err != nil {
-				return err
-			}
-		} else {
-			if _, err := conn.ExecContext(ctx, `ALTER TABLE mailbox_push_requests ADD COLUMN pending_mailbox_id VARCHAR(64) GENERATED ALWAYS AS (CASE WHEN status='pending' THEN mailbox_id ELSE NULL END) VIRTUAL`); err != nil && !strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
-				return err
-			}
-			if _, err := conn.ExecContext(ctx, `CREATE UNIQUE INDEX idx_mailbox_push_one_pending ON mailbox_push_requests(pending_mailbox_id)`); err != nil && !strings.Contains(strings.ToLower(err.Error()), "duplicate key name") {
+			if _, err := conn.ExecContext(ctx, strings.Join([]string{
+				loginChallengeUserIndex, oauthStateUserIndex, collectionTargetIndex,
+				`CREATE INDEX IF NOT EXISTS idx_mailbox_push_recipient ON mailbox_push_requests(to_user_id,status,created_at DESC)`,
+				`CREATE UNIQUE INDEX IF NOT EXISTS idx_mailbox_push_one_pending ON mailbox_push_requests(mailbox_id) WHERE status='pending'`,
+			}, ";")); err != nil {
 				return err
 			}
 		}
@@ -293,6 +252,12 @@ func initializeExternalSchemaOnConn(ctx context.Context, conn *sql.Conn, driver 
 		return ensureAdminPageIndexes(ctx, conn, driver)
 	}
 
+	var statements []string
+	if driver == databaseDriverPostgres {
+		statements = append(postgresFreshSchema(), loginChallengeUserIndex, oauthStateUserIndex, collectionTargetIndex)
+	} else {
+		statements = mysqlFreshSchema()
+	}
 	var executor externalSchemaExecutor = conn
 	var tx *sql.Tx
 	if driver == databaseDriverPostgres {
@@ -308,6 +273,11 @@ func initializeExternalSchemaOnConn(ctx context.Context, conn *sql.Conn, driver 
 			return fmt.Errorf("external schema: apply v%d statement %d: %w", externalSchemaVersion, i+1, err)
 		}
 	}
+	if !requireEmpty {
+		if err := ensureOutboundWebhookSchema(ctx, executor, driver); err != nil {
+			return err
+		}
+	}
 	if err := recordExternalSchemaHistory(ctx, executor, migrationName); err != nil {
 		return err
 	}
@@ -315,6 +285,81 @@ func initializeExternalSchemaOnConn(ctx context.Context, conn *sql.Conn, driver 
 		if err := tx.Commit(); err != nil {
 			return fmt.Errorf("external schema: commit PostgreSQL migration: %w", err)
 		}
+	}
+	return nil
+}
+
+// Called under the schema lock. On a current database avoid one version
+// probe per historical migration and the intervening catalog reloads. This
+// check only controls migration dispatch. The caller still repairs additive
+// indexes and validates every marker and table before accepting the database.
+func applyExternalSchemaMigrations(ctx context.Context, conn *sql.Conn, driver string, tables []string, migrationName string) error {
+	var count, version int
+	if err := conn.QueryRowContext(ctx, "SELECT COUNT(*),COALESCE(MAX(version),0) FROM schema_migrations").Scan(&count, &version); err != nil {
+		return fmt.Errorf("external schema: read migration version: %w", err)
+	}
+	if count == externalSchemaVersion && version == externalSchemaVersion {
+		return nil
+	}
+	var err error
+	if err := migrateExternalSchemaV2(ctx, conn, driver, tables, migrationName); err != nil {
+		return err
+	}
+	tables, err = listExternalSchemaTables(ctx, conn, driver)
+	if err != nil {
+		return err
+	}
+	if err := migrateExternalSchemaV3(ctx, conn, driver, tables); err != nil {
+		return err
+	}
+	tables, err = listExternalSchemaTables(ctx, conn, driver)
+	if err != nil {
+		return err
+	}
+	if err := migrateExternalSchemaV4(ctx, conn, driver, tables); err != nil {
+		return err
+	}
+	tables, err = listExternalSchemaTables(ctx, conn, driver)
+	if err != nil {
+		return err
+	}
+	if err := migrateExternalSchemaV5(ctx, conn, driver, tables); err != nil {
+		return err
+	}
+	tables, err = listExternalSchemaTables(ctx, conn, driver)
+	if err != nil {
+		return err
+	}
+	if err := migrateExternalSchemaV6(ctx, conn, driver); err != nil {
+		return err
+	}
+	if err := migrateExternalSchemaV7(ctx, conn, driver); err != nil {
+		return err
+	}
+	if err := migrateExternalSchemaV8(ctx, conn, driver); err != nil {
+		return err
+	}
+	tables, err = listExternalSchemaTables(ctx, conn, driver)
+	if err != nil {
+		return err
+	}
+	if err := migrateExternalSchemaV9(ctx, conn, driver, tables); err != nil {
+		return err
+	}
+	if err := migrateExternalSchemaV10(ctx, conn, driver); err != nil {
+		return err
+	}
+	if err := migrateExternalSchemaV11(ctx, conn, driver); err != nil {
+		return err
+	}
+	if err := migrateExternalSchemaV12(ctx, conn, driver); err != nil {
+		return err
+	}
+	if err := migrateExternalSchemaV13(ctx, conn, driver); err != nil {
+		return err
+	}
+	if err := migrateExternalSchemaV14(ctx, conn, driver); err != nil {
+		return err
 	}
 	return nil
 }
@@ -469,6 +514,22 @@ func cleanupIncompleteMySQLFreshSchema(ctx context.Context, conn *sql.Conn) erro
 	if len(tables) == 0 {
 		return nil
 	}
+	// Recheck the exact list we are about to drop. This also covers the
+	// deferred cleanup after a failed fresh installation.
+	safe, err := incompleteMySQLFreshSchema(ctx, conn, tables)
+	if err != nil {
+		return err
+	}
+	if !safe {
+		return errors.New("external schema: refusing to drop unrecognized or populated tables")
+	}
+	// Keep the first-created table until the end so interrupted cleanup can retry.
+	for i, table := range tables {
+		if table == "schema_migrations" {
+			tables[i], tables[len(tables)-1] = tables[len(tables)-1], tables[i]
+			break
+		}
+	}
 	if _, err := conn.ExecContext(ctx, `SET FOREIGN_KEY_CHECKS=0`); err != nil {
 		return fmt.Errorf("disable foreign key checks: %w", err)
 	}
@@ -491,35 +552,50 @@ func cleanupIncompleteMySQLFreshSchema(ctx context.Context, conn *sql.Conn) erro
 	return nil
 }
 
-// incompleteMySQLFreshSchema reports whether the database holds only BlueMail
-// tables but no recorded migration. MySQL commits DDL immediately, so a crash
-// during a fresh installation leaves those tables behind without a marker; the
-// next startup must recognize and clean them instead of rejecting the database.
+// A fresh install creates schema_migrations first and writes its first rows
+// only after all DDL succeeds. Never infer ownership from table names alone.
+// Existing user data, an absent marker table or an unreadable catalog must
+// preclude automatic cleanup, including on the failed-installation path.
 func incompleteMySQLFreshSchema(ctx context.Context, conn *sql.Conn, tables []string) (bool, error) {
-	known := make(map[string]bool, len(externalSchemaTables)+1)
+	known := make(map[string]bool, len(externalSchemaTables))
 	for _, table := range externalSchemaTables {
 		known[table] = true
 	}
 	// mailbox_push_requests is created via mailboxPushExternalTable and is
 	// not part of the versioned table set.
 	known["mailbox_push_requests"] = true
+	known[outboundSettingsTable], known[outboundOutboxTable] = true, true
+	hasHistory := false
 	for _, table := range tables {
 		if !known[table] {
 			return false, nil
 		}
+		if table == "schema_migrations" {
+			hasHistory = true
+		}
 	}
-	var tableCount int
-	if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name='schema_migrations'`).Scan(&tableCount); err != nil {
-		return false, fmt.Errorf("external schema: inspect migration table: %w", err)
+	if !hasHistory {
+		return false, nil
 	}
-	if tableCount == 0 {
-		return true, nil
+	var populated bool
+	if err := conn.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM schema_migrations)").Scan(&populated); err != nil {
+		return false, fmt.Errorf("external schema: inspect migration history: %w", err)
 	}
-	var count int
-	if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations`).Scan(&count); err != nil {
-		return false, fmt.Errorf("external schema: read migration version: %w", err)
+	if populated {
+		return false, nil
 	}
-	return count == 0, nil
+	for _, table := range tables {
+		if table == "schema_migrations" {
+			continue
+		}
+		if err := conn.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM `"+table+"`)").Scan(&populated); err != nil {
+			return false, fmt.Errorf("external schema: inspect incomplete table %s: %w", table, err)
+		}
+		if populated {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 func listExternalSchemaTables(ctx context.Context, conn *sql.Conn, driver string) ([]string, error) {
@@ -588,6 +664,9 @@ var errUnsupportedMigrationHistory = errors.New("external schema: unsupported mi
 
 func validateExternalSchema(ctx context.Context, conn dbRowsQueryer, actual []string, migrationName string) error {
 	expected := append([]string(nil), externalSchemaTables...)
+	if slices.Contains(actual, outboundSettingsTable) {
+		expected = append(expected, outboundSettingsTable, outboundOutboxTable)
+	}
 	sort.Strings(expected)
 	actual = append([]string(nil), actual...)
 	sort.Strings(actual)

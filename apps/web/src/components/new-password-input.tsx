@@ -1,6 +1,7 @@
 import * as React from "react"
 import { PasswordInput } from "@/components/ui/password-input"
 import { uiText } from "@/lib/language"
+import { cn } from "@/lib/utils"
 import { newPasswordProblem } from "@/lib/validation"
 
 export function NewPasswordInput({
@@ -32,7 +33,10 @@ export function NewPasswordInput({
         required
         minLength={10}
         autoComplete="new-password"
-        className={className}
+        className={cn(
+          "aria-invalid:border-destructive aria-invalid:ring-destructive/20",
+          className
+        )}
         aria-describedby={hintId}
         aria-invalid={!!problem}
         onChange={({ currentTarget }) =>
@@ -42,9 +46,20 @@ export function NewPasswordInput({
       <p
         id={hintId}
         aria-live="polite"
-        className={problem ? "text-xs text-destructive" : "text-xs text-muted-foreground"}
+        className={cn(
+          "flex items-start gap-1.5 text-xs leading-5 transition-colors",
+          problem ? "text-destructive dark:text-rose-300" : "text-muted-foreground"
+        )}
       >
-        {uiText(problem || "至少 10 个字符，包含字母和数字，最多 72 字节")}
+        <span
+          aria-hidden="true"
+          className="mt-0.5 grid size-4 shrink-0 place-items-center rounded-full border-[1.5px] border-current font-bold leading-none"
+        >
+          {problem ? "!" : "i"}
+        </span>
+        <span className="text-balance">
+          {uiText(problem || "至少 10 个字符，包含字母和数字，最多 72 字节")}
+        </span>
       </p>
     </div>
   )

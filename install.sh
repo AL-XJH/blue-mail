@@ -12,6 +12,7 @@
 #   curl -fsSL https://raw.githubusercontent.com/AL-XJH/blue-mail/main/install.sh | bash -s -- upgrade
 #   curl -fsSL https://raw.githubusercontent.com/AL-XJH/blue-mail/main/install.sh | bash -s -- upgrade v1.1.13
 #
+# 只读检查现有标准安装：bash install.sh status
 # 默认占用宿主 80 与 443：装完用 http://<本机IP> 访问即可登录。
 # 域名、证书（HTTP-01 或 DNS-01 自动签发）与续期在后台 /admin「域名证书」里配置；
 # 签好证书后同一个 443 端口直接提供 https，邮件服务（Postfix/Dovecot/提交端口）共用同一份证书。
@@ -33,7 +34,7 @@ umask 077
 unset CDPATH
 
 REPO="AL-XJH/blue-mail"
-VERSION="${BLUE_MAIL_VERSION:-v1.3.2}"
+VERSION="${BLUE_MAIL_VERSION:-v1.4.0}"
 DIR="${BLUE_MAIL_DIR:-/opt/blue-mail}"
 if [[ $DIR != /* ]]; then DIR="./$DIR"; fi
 HTTP_PORT="${BLUE_MAIL_HTTP_PORT:-80}"
@@ -41,40 +42,90 @@ HTTPS_PORT="${BLUE_MAIL_HTTPS_PORT:-443}"
 IMAGE="${BLUE_MAIL_IMAGE:-ghcr.io/al-xjh/blue-mail:${VERSION}}"
 RAW="${BLUE_MAIL_RAW_BASE:-https://raw.githubusercontent.com/${REPO}/${VERSION}}"
 
-# 子命令：默认 install；upgrade 用于升级已有安装，可带目标版本号。
+# 只在支持样式的终端突出步骤和结果。分别判断两个输出流，重定向时保留纯文本。
+installer_tty() { [[ -t $1 && -n ${TERM:-} && $TERM != dumb && -z ${NO_COLOR:-} ]]; }
+bold='' success='' warning='' underline='' reset=''
+if installer_tty 1; then
+	bold=$'\033[1m' success=$'\033[1;32m' warning=$'\033[1;33m' underline=$'\033[4m' reset=$'\033[0m'
+fi
+say() { printf '%s\n' "$*"; }
+die() {
+	if installer_tty 2; then
+		printf '\033[1;31m错误：\033[0m%s\n' "$*" >&2
+	else
+		printf '错误：%s\n' "$*" >&2
+	fi
+	exit 1
+}
+step_number=0
+step() {
+	if [[ -n $bold ]]; then
+		printf '\n\033[1;36m[%d/6]\033[0m %s%s%s\n' "$((++step_number))" "$bold" "$*" "$reset"
+	else
+		printf '\n==> %s\n' "$*"
+	fi
+}
+
+usage() {
+	cat <<'HELP'
+用法：bash install.sh [install | upgrade [版本] | status]
+  install             在安装目录生成或更新配置，拉取镜像并启动（默认）
+  upgrade [版本]      升级已有安装，保留 .env，备份配置并重启
+  status              只读检查已有标准安装的容器健康状态和宿主 HTTP 端口
+                      仅检查一次，未就绪时退出 1。缺少 curl 时仅检查容器
+  -h, --help          显示帮助并退出，不连接 Docker
+
+常用环境变量
+  BLUE_MAIL_DIR               安装目录（默认 /opt/blue-mail）
+  BLUE_MAIL_VERSION           镜像版本，upgrade 的版本参数优先
+  BLUE_MAIL_IMAGE             自定义完整镜像名，优先于版本选择
+  BLUE_MAIL_HTTP_PORT         宿主 HTTP 端口（默认 80）
+  BLUE_MAIL_HTTPS_PORT        宿主 HTTPS 端口（默认 443）
+  BLUE_MAIL_PUBLIC_BASE_URL   访问地址（默认按本机 IP 和 HTTP 端口生成）
+  BLUE_MAIL_HOSTNAME          邮件域名，可在安装后设置
+  BLUE_MAIL_ADMIN_EMAIL       初始管理员邮箱
+  BLUE_MAIL_ADMIN_PASSWORD    初始管理员密码，新安装留空时随机生成并显示一次
+HELP
+}
+
+invalid_usage() {
+	usage >&2
+	exit 2
+}
+
+# 在访问 Docker、下载或写文件前检查所有参数，避免误把选项当成镜像版本。
 ACTION="${1:-install}"
 case "$ACTION" in
-upgrade | --upgrade)
-	ACTION="upgrade"
-	shift || true
-	if [ -n "${1:-}" ]; then
-		VERSION="$1"
+-h | --help | help)
+	(( $# == 1 )) || invalid_usage
+	usage
+	exit 0
+	;;
+install | --install | upgrade | --upgrade | status | --status) ACTION="${ACTION#--}" ;;
+*) invalid_usage ;;
+esac
+if (( $# == 2 )) && [[ $2 == -h || $2 == --help ]]; then
+	usage
+	exit 0
+fi
+if (( $# > 1 )); then
+	[[ $ACTION == upgrade && $# == 2 && $2 != -* ]] || invalid_usage
+	if [[ -n $2 ]]; then
+		VERSION="$2"
 		IMAGE="${BLUE_MAIL_IMAGE:-ghcr.io/al-xjh/blue-mail:${VERSION}}"
 		RAW="${BLUE_MAIL_RAW_BASE:-https://raw.githubusercontent.com/${REPO}/${VERSION}}"
 	fi
-	;;
-install | --install)
-	ACTION="install"
-	;;
-*)
-	printf '错误：未知参数 %s（用法：install.sh [upgrade [版本]]）\n' "$ACTION" >&2
-	exit 1
-	;;
-esac
-
-say() { printf '%s\n' "$*"; }
-die() { printf '错误：%s\n' "$*" >&2; exit 1; }
-step() { printf '\n==> %s\n' "$*"; }
+fi
 
 # CI 和容器可能有可读的 /dev/tty 节点，实际却没有控制终端。
 has_terminal() { ( : < /dev/tty ) 2>/dev/null; }
 
 # ---------- 1. 运行环境 ----------
-step "检查 Docker"
+if [[ $ACTION != status ]]; then step "检查 Docker"; fi
 
 if ! command -v docker >/dev/null 2>&1; then
-	if has_terminal; then
-		printf '未检测到 Docker，是否用官方脚本安装（Debian/Ubuntu/CentOS 适用）？[Y/n] '
+	if [[ $ACTION != status ]] && has_terminal; then
+		printf '未检测到 Docker，是否用官方脚本安装（Debian/Ubuntu/CentOS 适用）？%s[Y/n]%s ' "$bold" "$reset"
 		read -r ans < /dev/tty || die "无法读取确认，请先安装 Docker Engine 与 Docker Compose v2"
 		case "${ans,,}" in
 			""|y|yes) ;;
@@ -95,6 +146,7 @@ fi
 SUDO=""
 if ! docker info >/dev/null 2>&1; then
 	if [ "$(id -u)" = 0 ]; then
+		[[ $ACTION != status ]] || die "Docker 守护进程不可用"
 		systemctl start docker >/dev/null 2>&1 || true
 		docker info >/dev/null 2>&1 || die "docker 已安装但守护进程不可用（systemctl start docker 失败）"
 	elif command -v sudo >/dev/null 2>&1 && sudo -n docker info >/dev/null 2>&1; then
@@ -118,13 +170,17 @@ fi
 
 fetch() { # url dest
 	if command -v curl >/dev/null 2>&1; then
-		curl -fsSL "$1" -o "$2"
+		# 与 Docker 安装及就绪检查一致，忽略用户配置中的额外 URL、输出和限额。
+		curl -q -fsSL "$1" -o "$2"
 	else
 		wget -qO "$2" "$1"
 	fi
 }
 
-if [ "$ACTION" = "upgrade" ]; then
+if [[ $ACTION == status ]]; then
+	[[ -d $DIR ]] || die "未找到安装目录，请检查 BLUE_MAIL_DIR"
+	cd -P -- "$DIR"
+elif [ "$ACTION" = "upgrade" ]; then
 	step "准备升级目录 ${DIR}"
 	[ -f "${DIR}/.env" ] || die "未找到 ${DIR}/.env，无法升级；请先执行全新安装（或设置 BLUE_MAIL_DIR）"
 	cd -P -- "$DIR"
@@ -140,13 +196,207 @@ DIR="$PWD"
 command -v flock >/dev/null 2>&1 || die "请安装 util-linux（需要 flock 锁定安装目录）"
 exec 9<.
 flock -n 9 || die "无法锁定安装目录 ${DIR}，请确认没有其他安装或升级进程正在运行"
+# 恢复程序可能在 cd 之后、取得锁之前以原子重命名发布了新目录。
+[[ . -ef "$DIR" ]] || die "安装目录已被替换，请重新核对 ${DIR} 后再试"
+
+# 恢复集的运行配置保存了重映射的挂载、独立的队列卷和解析后的环境。
+# 自动发现只会选到旧主机的模板，可能让重建的容器接入错误的数据目录。
+if [ -f docker-compose.restore.json ]; then
+	die "检测到 docker-compose.restore.json，请使用 docker compose -f docker-compose.restore.json 管理恢复实例。如已将挂载、队列卷和环境迁回标准配置，请先移走该恢复配置再执行安装或升级。"
+fi
+
+# Compose 自动发现时优先选择 compose.yaml / compose.yml，可能让 config、pull、up
+# 操作另一个项目。也不能用新生成的端口文件挤掉自定义挂载或让端口配置被忽略。
+# 新建 docker-compose.yml 也会反过来遮住已经使用的 docker-compose.yaml。
+for config in compose.yaml compose.yml docker-compose.yaml; do
+	[ ! -f "$config" ] || die "安装目录内的 $config 与 docker-compose.yml 存在项目选择冲突，请核对项目或改用独立的 BLUE_MAIL_DIR"
+done
+OVERRIDE=docker-compose.override.yml
+existing_override=""
+for config in "$OVERRIDE" docker-compose.override.yaml compose.override.yml compose.override.yaml; do
+	[ -f "$config" ] || continue
+	[ -z "$existing_override" ] || die "检测到多个覆盖文件 $existing_override 和 $config，请先合并配置"
+	existing_override="$config"
+done
+
+# Compose 引号内允许换行。逐行匹配会把正文当作配置，甚至把正文中的镜像名
+# 打印到升级摘要。先合并完整赋值，读取、检查和替换时使用相同的记录边界。
+# shellcheck disable=SC2016 # $0 是 awk 的当前记录
+env_records='
+	NR == 1 { sub(/^\357\273\277/, "") }
+	{
+		part = $0
+		if (sub(/^[[:space:]]*(export[[:space:]]+)?[^#[:space:]:=]+[[:space:]]*[:=][[:space:]]*/, "", part) &&
+		    part ~ /^[\047"]/) {
+			quote = substr(part, 1, 1)
+			part = substr(part, 2)
+			while (1) {
+				# 只在查找结束引号的副本里跳过转义对，保留原文。
+				gsub(/\\./, "", part)
+				if (index(part, quote)) break
+				if ((getline part) <= 0) {
+					print "无法读取完整的 .env 引号值" > "/dev/stderr"
+					exit 1
+				}
+				$0 = $0 "\n" part
+			}
+		}
+	}
+'
+check_compose_file() {
+	# Compose 也从项目 .env 读取 COMPOSE_FILE，即使已 unset 调用方变量。
+	# 显式文件列表还会停用自动加载的端口覆盖文件，不能按标准项目直接升级。
+	LC_ALL=C awk "$env_records"'
+		/^[[:space:]]*(export[[:space:]]+)?COMPOSE_FILE[[:space:]]*[:=]/ { exit 1 }
+	' "$1" || die "无法确认项目配置，请检查 .env 并移除自定义 COMPOSE_FILE 后再使用标准安装脚本"
+}
+
+reset_compose_env() {
+	# 镜像和端口已按安装参数解析并写入 .env。Compose 优先读取导出的空变量，
+	# 会把指定版本退回 latest，或让 HTTPS 跳转端口与实际映射不一致。
+	unset BLUE_MAIL_IMAGE BLUE_MAIL_HTTP_PORT BLUE_MAIL_HTTPS_PORT
+	# 只从安装目录读取项目和 .env，保留该项目自己的 override。调用者所在项目
+	# 导出的 Compose 路径或项目名可能让 up 替换另一实例，甚至接入它的 Postfix 队列。
+	# 需要固定项目名时由安装目录的 .env 设置 COMPOSE_PROJECT_NAME。
+	unset COMPOSE_FILE COMPOSE_ENV_FILES COMPOSE_DISABLE_ENV_FILE COMPOSE_PROJECT_NAME COMPOSE_REMOVE_ORPHANS
+}
+
+select_container() {
+	local prefix="启动后的 "
+	if [[ $ACTION == status ]]; then prefix=""; fi
+	container_id="$($SUDO docker compose ps --all --quiet blue-mail 2>/dev/null)" ||
+		die "无法查询${prefix}blue-mail 容器，请检查 Docker 连接"
+	[[ -n $container_id ]] || die "找不到${prefix}blue-mail 容器"
+	[[ $container_id != *$'\n'* ]] || die "检测到多个 blue-mail 容器，请检查 docker compose ps"
+}
+
+# 状态查询使用正在运行的映射，不能信任尚未生效的 .env 或调用者的端口。
+# 只允许访问回环地址，双栈发布优先 IPv4。
+published_http_port() {
+	local bindings binding port ipv4="" ipv6=""
+	bindings="$($SUDO docker port "$container_id" 80/tcp 2>/dev/null)" || return 1
+	while IFS= read -r binding; do
+		port="${binding##*:}"
+		case "${binding%:*}" in
+		0.0.0.0 | 127.0.0.1)
+			[[ -z $ipv4 || $ipv4 == "$port" ]] || return 1
+			ipv4="$port" ;;
+		'[::]' | '[::1]')
+			[[ -z $ipv6 || $ipv6 == "$port" ]] || return 1
+			ipv6="$port" ;;
+		esac
+	done <<< "$bindings"
+	HTTP_PORT="${ipv4:-$ipv6}"
+	[[ $HTTP_PORT =~ ^[1-9][0-9]{0,4}$ && $HTTP_PORT -le 65535 ]] || return 1
+	published_host=127.0.0.1
+	if [[ -z $ipv4 ]]; then published_host='[::1]'; fi
+}
+
+# 容器健康检查还覆盖邮件服务、Redis 与 DNS。仅凭 HTTP 可访问不能判定安装成功。
+ready() {
+	local status host=127.0.0.1
+	if ! health="$($SUDO docker inspect --format '{{if ne .State.Status "running"}}{{.State.Status}}{{else if .State.Health}}{{.State.Health.Status}}{{else}}no_healthcheck{{end}}' "$container_id" 2>/dev/null)"; then
+		health=""
+		ready_detail="无法读取容器状态，请检查 Docker 连接以及容器是否仍存在。"
+		return 1
+	fi
+	case "$health" in
+	healthy) ;;
+	starting | unhealthy | created | restarting | paused | exited | dead | removing)
+		ready_detail="容器状态为 $health。"
+		return 1
+		;;
+	no_healthcheck)
+		ready_detail="容器未配置健康检查，请检查镜像和 Compose 配置。"
+		return 1
+		;;
+	*)
+		ready_detail="无法识别容器状态，请检查 Docker 和 Compose 配置。"
+		return 1
+		;;
+	esac
+	# wget 安装路径不要求宿主机有 curl，容器内已检查 API 和反向代理。
+	if ! command -v curl >/dev/null 2>&1; then
+		ready_detail="容器健康。未安装 curl，已跳过宿主 HTTP 检查。"
+		return 0
+	fi
+	if [[ $ACTION == status ]]; then
+		if ! published_http_port; then
+			ready_detail="容器健康，但无法确定唯一的本机 HTTP 端口，请检查 docker compose ps。"
+			return 1
+		fi
+		host="$published_host"
+	fi
+	if status="$(curl -q --noproxy '*' -s -m 3 -o /dev/null -w '%{http_code}' "http://$host:${HTTP_PORT}/readyz" 2>/dev/null)"; then
+		case "$status" in
+		200) ready_detail="容器健康，宿主 HTTP 端口 $HTTP_PORT 的 /readyz 返回 HTTP 200。"; return 0 ;;
+		[1-5][0-9][0-9]) ready_detail="容器健康，但宿主 HTTP 端口 $HTTP_PORT 的 /readyz 返回 HTTP $status。" ;;
+		*) ready_detail="容器健康，但宿主 HTTP 端口 $HTTP_PORT 的 /readyz 响应无法识别。" ;;
+		esac
+	else
+		case $? in
+		28) ready_detail="容器健康，但宿主 HTTP 端口 $HTTP_PORT 的 /readyz 响应超时。" ;;
+		*) ready_detail="容器健康，但无法访问宿主 HTTP 端口 $HTTP_PORT 的 /readyz。" ;;
+		esac
+	fi
+	return 1
+}
+
+read_last_probe() {
+	local last_probe
+	probe_detail=""
+	if [ "$health" = unhealthy ]; then
+		# Docker may retain arbitrary output from older images or custom healthchecks.
+		# Only print the fixed diagnostic format emitted by the bundled probe.
+		# shellcheck disable=SC2016 # $last belongs to the Docker template.
+		last_probe="$($SUDO docker inspect --format '{{ $last := "" }}{{ with .State.Health }}{{ range .Log }}{{ $last = .Output }}{{ end }}{{ end }}{{ $last }}' "$container_id" 2>/dev/null)" || last_probe=""
+		if [[ $last_probe =~ ^blue-mail-healthcheck:\ (api|nginx|postfix|dovecot|rspamd|redis|dns)\ (http_[1-5][0-9][0-9]|timeout|connection_failed|unexpected_reply|failed)$ ]]; then
+			probe_detail="${BASH_REMATCH[1]} ${BASH_REMATCH[2]}"
+		fi
+	fi
+}
+
+if [[ $ACTION == status ]]; then
+	[[ -f .env && -f docker-compose.yml ]] || die "未找到标准安装的 .env 和 docker-compose.yml，请检查 BLUE_MAIL_DIR"
+	check_compose_file .env
+	reset_compose_env
+	select_container
+	if ready; then
+		say "${success}服务已就绪。${reset}$ready_detail"
+		exit 0
+	fi
+	read_last_probe
+	say "服务未就绪。$ready_detail" >&2
+	if [[ -n $probe_detail ]]; then say "最近一次容器健康检查：$probe_detail" >&2; fi
+	exit 1
+fi
+
+command -v cmp >/dev/null 2>&1 || die "请安装 cmp（用于核对安装期间的配置变化）"
+# 直接重跑默认安装命令也会替换已有配置，和显式升级一样先留一份持久备份。
+BACKUP_DIR=""
+saved_env=""
+if [ -f .env ] || [ -f .env.example ] || [ -f docker-compose.yml ] || [ -n "$existing_override" ]; then
+	BACKUP_DIR="$(mktemp -d "${HOME:-/root}/blue-mail-backup-$(date +%Y%m%d-%H%M%S).XXXXXX")"
+	for config in .env .env.example docker-compose.yml "$existing_override"; do
+		[ -f "$config" ] || continue
+		cp -aL "$config" "$BACKUP_DIR/" || die "备份 $config 失败，停止安装或升级"
+		if [ "$config" = .env ]; then saved_env="$BACKUP_DIR/.env"; fi
+	done
+	say "已备份现有配置到 ${BACKUP_DIR}"
+fi
+
+# 升级前检查与取得目录锁之间，原文件仍可能被移走。所有旧值都从同一份
+# 备份读取，发布前再和现场比对，避免读到不同版本或临时退回全新安装。
+if [ "$ACTION" = upgrade ] && [ -z "$saved_env" ]; then
+	die "未找到 $DIR/.env，无法升级"
+fi
 
 # 已进入安装目录，相对路径不能再拼一次 DIR。先核对端口，再覆盖配置文件。
 # Compose 以最后一次赋值为准。用户可能保留模板中的空项，在末尾追加真实密钥。
 # 仅读取原文字面值，不执行 .env，也不重复转义已有密码。
 get_env() {
-	awk -v key="$1" '
-		BEGIN { prefix = "^[[:space:]]*(export[[:space:]]+)?" key "[[:space:]]*=[[:space:]]*" }
+	LC_ALL=C awk -v key="$1" "$env_records"'
+		BEGIN { prefix = "^[[:space:]]*(export[[:space:]]+)?" key "[[:space:]]*[:=][[:space:]]*" }
 		sub(prefix, "") { sub(/\r$/, ""); value = $0 }
 		END {
 			# 只解析数字端口及明确的空字符串，不展开变量、不去掉非空密钥的引号。
@@ -159,11 +409,12 @@ get_env() {
 			if (value ~ /^(""|\047\047)[[:space:]]*(#.*)?$/) value = ""
 			print value
 		}
-	' "${2:-.env}"
+	' "${2:-$saved_env}"
 }
 _OLD_TIMEZONE=""
 _OLD_BASE_URL=""
-if [ -f .env ]; then
+if [ -n "$saved_env" ]; then
+	if [ "$ACTION" = upgrade ]; then OLD_IMAGE="$(get_env BLUE_MAIL_IMAGE)"; fi
 	_OLD_HTTP_PORT="$(get_env BLUE_MAIL_HTTP_PORT)"
 	_OLD_HTTPS_PORT="$(get_env BLUE_MAIL_HTTPS_PORT)"
 	HTTP_PORT="${BLUE_MAIL_HTTP_PORT:-${_OLD_HTTP_PORT:-80}}"
@@ -181,37 +432,29 @@ validate_port "$HTTP_PORT" BLUE_MAIL_HTTP_PORT
 validate_port "$HTTPS_PORT" BLUE_MAIL_HTTPS_PORT
 [ "$HTTP_PORT" != "$HTTPS_PORT" ] || die "HTTP 与 HTTPS 不能使用相同的宿主端口"
 
-# Compose 自动发现时优先选择 compose.yaml / compose.yml，可能让 config、pull、up
-# 操作另一个项目。也不能用新生成的端口文件挤掉自定义挂载或让端口配置被忽略。
-for config in compose.yaml compose.yml; do
-	[ ! -f "$config" ] || die "安装目录内的 $config 会优先于 docker-compose.yml，请核对项目或改用独立的 BLUE_MAIL_DIR"
-done
-OVERRIDE=docker-compose.override.yml
-existing_override=""
-for config in "$OVERRIDE" docker-compose.override.yaml compose.override.yml compose.override.yaml; do
-	[ -f "$config" ] || continue
-	[ -z "$existing_override" ] || die "检测到多个覆盖文件 $existing_override 和 $config，请先合并配置"
-	existing_override="$config"
-done
 if [ -n "$existing_override" ] && [ "$existing_override" != "$OVERRIDE" ] &&
 	{ [ "$HTTP_PORT" != 80 ] || [ "$HTTPS_PORT" != 443 ]; }; then
 	die "检测到自定义 $existing_override，不能再生成 $OVERRIDE，请手动合并端口设置"
 fi
 
-# 直接重跑默认安装命令也会替换已有配置，和显式升级一样先留一份持久备份。
-if [ -f .env ] || [ -f docker-compose.yml ] || [ -n "$existing_override" ]; then
-	BACKUP_DIR="$(mktemp -d "${HOME:-/root}/blue-mail-backup-$(date +%Y%m%d-%H%M%S).XXXXXX")"
-	for config in .env docker-compose.yml "$existing_override"; do
-		[ -f "$config" ] || continue
-		cp -aL "$config" "$BACKUP_DIR/" || die "备份 $config 失败，停止安装或升级"
-	done
-	if [ "$ACTION" = "upgrade" ]; then OLD_IMAGE="$(get_env BLUE_MAIL_IMAGE)"; fi
-	say "已备份现有配置到 ${BACKUP_DIR}"
-fi
-
 # 两个模板都取齐再替换，下载中断时保留正在使用的文件。
-STAGE="$(mktemp -d ./.blue-mail-install.XXXXXX)"
-trap 'rm -rf -- "$STAGE"' EXIT
+STAGE_PATH="$(mktemp -d ./.blue-mail-install.XXXXXX)"
+# 目录锁无法阻止外部换名。所有临时文件和回滚副本都通过原目录描述符访问，
+# 清理前另行确认原路径，不能删除后来占用这个名字的目录。
+exec 8<"$STAGE_PATH"
+STAGE=/proc/self/fd/8
+stage_unchanged() {
+	[[ ! -L $STAGE_PATH && $STAGE_PATH -ef $STAGE ]]
+}
+cleanup_stage() {
+	if stage_unchanged; then
+		rm -rf -- "$STAGE_PATH"
+	else
+		say "安装临时目录已被替换，未清理 $STAGE_PATH，请核对移走的配置副本" >&2
+	fi
+}
+trap cleanup_stage EXIT
+stage_unchanged || die "无法确认安装临时目录"
 if [ -n "$SRC" ]; then
 	cp "${SRC}/docker-compose.yml" "$STAGE/docker-compose.yml"
 	cp "${SRC}/.env.example" "$STAGE/.env.example"
@@ -233,9 +476,9 @@ ask() { # VARNAME "提示" "默认值"
 	if [ -n "${!__name:-}" ]; then return 0; fi
 	if has_terminal; then
 		if [ -n "$__def" ]; then
-			printf '%s [%s]: ' "$__prompt" "$__def"
+			printf '%s%s%s [%s]: ' "$bold" "$__prompt" "$reset" "$__def"
 		else
-			printf '%s: ' "$__prompt"
+			printf '%s%s%s: ' "$bold" "$__prompt" "$reset"
 		fi
 		read -r __ans < /dev/tty || true
 	fi
@@ -276,7 +519,7 @@ is_default_base_url() {
 }
 DEFAULT_BASE_URL="$(default_base_url "$HTTP_PORT")"
 
-if [ -f .env ]; then
+if [ -n "$saved_env" ]; then
 	# 已有配置：缺什么补什么，不覆盖用户已填内容
 	HOSTNAME_V="${BLUE_MAIL_HOSTNAME:-${BLUE_MAIL_PUBLIC_HOSTNAME:-$(get_env BLUE_MAIL_PUBLIC_HOSTNAME)}}"
 	BASE_URL_V="${BLUE_MAIL_PUBLIC_BASE_URL:-$_OLD_BASE_URL}"
@@ -297,7 +540,7 @@ fi
 
 # 域名可选。填了 IP 或其它非域名的值时清空：Postfix 只接受域名，域名之后在后台配置。
 if [ -n "$HOSTNAME_V" ] && printf '%s' "$HOSTNAME_V" | grep -Eq '^[0-9.]+$|:'; then
-	say "提示：BLUE_MAIL_HOSTNAME=${HOSTNAME_V} 不是域名，本次忽略。外部收信需要域名，请在后台「域名证书」配置。"
+	say "${warning}提示：${reset}BLUE_MAIL_HOSTNAME=${HOSTNAME_V} 不是域名，本次忽略。外部收信需要域名，请在后台「域名证书」配置。"
 	HOSTNAME_V=""
 fi
 [ -n "$BASE_URL_V" ] || BASE_URL_V="$DEFAULT_BASE_URL"
@@ -325,19 +568,20 @@ step "生成 .env"
 
 ENV_FILE="$STAGE/.env"
 env_source="$STAGE/.env.example"
-if [ -f .env ]; then
-	env_source=.env
+if [ -n "$saved_env" ]; then
+	env_source="$saved_env"
 fi
-# 统一 CRLF 并补齐末行换行，避免追加缺失项时把镜像名拼进已有密钥。
-awk '{ sub(/\r$/, ""); print }' "$env_source" > "$ENV_FILE"
+check_compose_file "$env_source"
+# 与 Compose 一样忽略首行 UTF-8 BOM，统一 CRLF 并补齐末行换行。
+LC_ALL=C awk 'NR == 1 { sub(/^\357\273\277/, "") } { sub(/\r$/, ""); print }' "$env_source" > "$ENV_FILE"
 
 set_env() { # KEY VALUE（值按字面写入，不做替换）
 	local k="$1" v="$2"
 	case "$v" in
 	*$'\n'* | *$'\r'*) die "环境变量 ${k} 的值不能包含换行" ;;
 	esac
-	K="$k" V="$v" awk '
-		BEGIN { k = ENVIRON["K"]; v = ENVIRON["V"]; prefix = "^[[:space:]]*(export[[:space:]]+)?" k "[[:space:]]*=" }
+	K="$k" V="$v" LC_ALL=C awk "$env_records"'
+		BEGIN { k = ENVIRON["K"]; v = ENVIRON["V"]; prefix = "^[[:space:]]*(export[[:space:]]+)?" k "[[:space:]]*[:=]" }
 		$0 ~ prefix { print k "=" v; found = 1; next }
 		{ print }
 		END { if (!found) print k "=" v }
@@ -345,7 +589,12 @@ set_env() { # KEY VALUE（值按字面写入，不做替换）
 	mv "$ENV_FILE.tmp" "$ENV_FILE"
 }
 
-is_empty() { [ -z "$(get_env "$1" "$ENV_FILE")" ]; }
+is_empty() {
+	local value
+	# 条件中的命令替换失败不会触发 errexit，不能把读取错误当成缺少密钥。
+	value="$(get_env "$1" "$ENV_FILE")" || die "读取配置项 $1 失败，停止安装或升级"
+	[ -z "$value" ]
+}
 
 set_env BLUE_MAIL_IMAGE "$IMAGE"
 set_env BLUE_MAIL_HTTP_PORT "$HTTP_PORT"
@@ -360,7 +609,7 @@ if [ -n "${BLUE_MAIL_ADMIN_PASSWORD:-}" ] && [[ ! $ADMIN_PW_V =~ ^[[:alnum:]_.@!
 	encoded="${encoded//\"/\\\"}"
 	encoded="${encoded//\$/\$\$}"
 	set_env BLUE_MAIL_ADMIN_PASSWORD "\"$encoded\""
-else
+elif [ "$PW_GENERATED" = 1 ] || [ -n "${BLUE_MAIL_ADMIN_PASSWORD:-}" ]; then
 	set_env BLUE_MAIL_ADMIN_PASSWORD "$ADMIN_PW_V"
 fi
 set_env BLUE_MAIL_RULE_TIMEZONE "${BLUE_MAIL_RULE_TIMEZONE:-${_OLD_TIMEZONE:-Asia/Shanghai}}"
@@ -375,7 +624,7 @@ origin_scheme() {
 case "$(origin_scheme "$_OLD_BASE_URL"):$(origin_scheme "$BASE_URL_V")" in
 	http:https) set_env BLUE_MAIL_ALLOW_INSECURE_HTTP "false" ;;
 	*:http)
-		if [ ! -f .env ] || is_empty BLUE_MAIL_ALLOW_INSECURE_HTTP; then
+		if [ -z "$saved_env" ] || is_empty BLUE_MAIL_ALLOW_INSECURE_HTTP; then
 			set_env BLUE_MAIL_ALLOW_INSECURE_HTTP "true"
 		fi
 		;;
@@ -456,133 +705,291 @@ fi
 
 # Compose 必须在实际项目目录校验相对路径、env_file 和用户自定义的 override。
 # 只发布已生成的完整文件，校验或拉取失败时恢复原文件（包括符号链接）。
-mkdir "$STAGE/original"
+mkdir "$STAGE/original" "$STAGE/expected"
 for config in "${configs[@]}"; do
 	[ ! -d "$config" ] || die "$config 不能是目录"
 	if [ -e "$config" ] || [ -L "$config" ]; then
 		cp -a "$config" "$STAGE/original/"
 	fi
+	if [ -f "$STAGE/$config" ]; then
+		cp "$STAGE/$config" "$STAGE/expected/"
+	fi
 done
+# 目录锁只约束协作的安装、恢复和备份进程。编辑器等外部写入者仍可能在
+# config 或 pull 期间改写文件。仅允许回滚本次实际发布且内容未变的文件。
+matches_published() {
+	if [ -f "$STAGE/expected/$1" ]; then
+		[ -f "$1" ] && [ ! -L "$1" ] && cmp -s "$STAGE/expected/$1" "$1"
+	else
+		[ ! -e "$1" ] && [ ! -L "$1" ]
+	fi
+}
+matches_original() {
+	if [ -n "$BACKUP_DIR" ] && [ -f "$BACKUP_DIR/$1" ]; then
+		[ -f "$1" ] && cmp -s "$BACKUP_DIR/$1" "$1"
+	else
+		[ ! -e "$1" ] && [ ! -L "$1" ]
+	fi
+}
+matches_retired_override() {
+	local retired="$STAGE/retired" original="$STAGE/original/$OVERRIDE" link
+	if [ -L "$original" ]; then
+		[ -L "$retired" ] || return 1
+		# The suffix preserves a link target ending with a newline.
+		link="$(readlink -n -- "$retired" && printf .)" || return 1
+		[ "$link" = "$(readlink -n -- "$original" && printf .)" ] || return 1
+		link="${link%.}"
+		# A relative symlink moves back beside its referent on rollback.
+		case "$link" in /*) retired="$link" ;; *) retired="./$link" ;; esac
+	else
+		[ ! -L "$retired" ] || return 1
+	fi
+	[ -f "$retired" ] && cmp -s -- "$BACKUP_DIR/$OVERRIDE" "$retired"
+}
+publish_new_file() {
+	# mv -n 跳过同名目标时也可能返回成功，必须确认源文件已移走。
+	mv -nT -- "$1" "$2" && [ ! -e "$1" ] && [ ! -L "$1" ] ||
+		die "无法发布 $2，文件可能已被其他进程创建，已停止部署"
+}
+check_project_files() {
+	local config phase="${1:-published}"
+	stage_unchanged || die "安装临时目录已被替换，已停止部署"
+	[[ . -ef "$DIR" ]] || die "安装目录已被替换，请重新核对 ${DIR} 后再试"
+	for config in .env .env.example docker-compose.yml compose.yaml compose.yml docker-compose.yaml \
+		docker-compose.restore.json "$OVERRIDE" docker-compose.override.yaml compose.override.yml compose.override.yaml; do
+		if [ "$phase" = original ] || { [ "$config" = "$existing_override" ] && [ "$generated_override" = false ]; }; then
+			matches_original "$config" || die "$config 在安装期间发生变化，已停止部署"
+		else
+			matches_published "$config" || die "$config 在安装期间发生变化，已停止部署"
+		fi
+	done
+}
 rollback_config() {
 	local config original failed=false
 	for config in "${configs[@]}"; do
+		[ ! -f "$STAGE/$config" ] || continue
+		# 回到默认端口时没有待发布的 override，用实际移出的文件判断是否需要回滚。
+		if [ "$config" = "$OVERRIDE" ] && [ "$retire_override" = true ] &&
+			[ ! -e "$STAGE/retired" ] && [ ! -L "$STAGE/retired" ]; then continue; fi
+		if ! matches_published "$config"; then
+			say "$config 已被外部修改，保留现场，未自动覆盖" >&2
+			failed=true
+			continue
+		fi
 		original="$STAGE/original/$config"
-		if [ -e "$original" ] || [ -L "$original" ]; then
-			mv -f "$original" "$config" || failed=true
+		if [ "$config" = "$OVERRIDE" ] && [ "$retire_override" = true ]; then
+			# original 可能已发布为 .bak-*。恢复实际移出的文件，保留后来创建的覆盖文件。
+			mv -nT -- "$STAGE/retired" "$config" && [ ! -e "$STAGE/retired" ] &&
+				[ ! -L "$STAGE/retired" ] || failed=true
+		elif [ -e "$original" ] || [ -L "$original" ]; then
+			mv -fT "$original" "$config" || failed=true
 		else
 			rm -f -- "$config" || failed=true
 		fi
 	done
 	if [ "$failed" = true ]; then
-		say "配置回滚未完成，请检查 ${DIR}/${STAGE}/original" >&2
+		say "配置回滚未完成，请检查 ${DIR}/${STAGE_PATH} 中的 original 和 retired" >&2
 	else
-		rm -rf -- "$STAGE"
+		cleanup_stage
 	fi
 }
+# 下载模板和生成配置可能耗时较长，发布前再次核对原始项目。
+check_project_files original
 trap rollback_config EXIT
 for config in "${configs[@]}"; do
+	# 上一个文件发布期间，尚未替换的文件也可能被编辑。
+	matches_original "$config" || die "$config 在安装期间发生变化，已停止部署"
 	if [ "$config" = "$OVERRIDE" ] && [ "$retire_override" = true ]; then
-		rm -- "$OVERRIDE"
+		mv -T "$OVERRIDE" "$STAGE/retired"
+		# Compare the file actually moved. An editor can still save between
+		# matches_original and mv. The exit trap restores the moved version.
+		matches_retired_override || die "$OVERRIDE 在安装期间发生变化，已停止部署"
+	elif [ ! -e "$STAGE/original/$config" ] && [ ! -L "$STAGE/original/$config" ]; then
+		publish_new_file "$STAGE/$config" "$config"
 	else
-		mv -f "$STAGE/$config" "$config"
+		mv -fT "$STAGE/$config" "$config"
 	fi
 done
 
-# 镜像和端口已按安装参数解析并写入 .env。Compose 优先读取导出的空变量，
-# 会把指定版本退回 latest，或让 HTTPS 跳转端口与实际映射不一致。
-unset BLUE_MAIL_IMAGE BLUE_MAIL_HTTP_PORT BLUE_MAIL_HTTPS_PORT
-# 只从安装目录读取项目和 .env，保留该项目自己的 override。调用者所在项目
-# 导出的 Compose 路径可能让 pull/up 操作另一个服务或使用错误版本。
-unset COMPOSE_FILE COMPOSE_ENV_FILES COMPOSE_DISABLE_ENV_FILE
+reset_compose_env
+check_project_files
 $SUDO docker compose config >/dev/null || die "docker compose config 校验失败，检查 ${DIR}/.env"
 
 # ---------- 6. 启动 ----------
 step "拉取镜像 ${IMAGE}"
+check_project_files
 $SUDO docker compose pull
+check_project_files
 if [ "$retire_override" = true ]; then
-	mv "$STAGE/original/$OVERRIDE" "${OVERRIDE}.bak-$(date +%Y%m%d%H%M%S)"
+	# 同一秒多次切换端口也应保留每份备份，复用本次临时目录的唯一后缀。
+	backup_override="${OVERRIDE}.bak-$(date +%Y%m%d%H%M%S).${STAGE_PATH##*.}"
+	publish_new_file "$STAGE/original/$OVERRIDE" "$backup_override"
 	say "已把旧的 docker-compose.override.yml 改名为 .bak-*（端口回到默认 80/443）。"
 fi
-# up 可能已替换运行中的容器，此后不能单独回退磁盘配置。
-trap 'rm -rf -- "$STAGE"' EXIT
-
 step "启动服务"
+# 发布 .bak-* 时也可能出现优先级更高的 Compose 文件。最后一次核对成功后
+# 才解除回滚，up 可能已替换运行中的容器，此后不能单独回退磁盘配置。
+check_project_files
+trap cleanup_stage EXIT
 $SUDO docker compose up -d
 
 step "等待就绪"
-# 容器健康检查还覆盖邮件服务、Redis 与 DNS。仅凭 HTTP 可访问不能判定安装成功。
-container_id="$($SUDO docker compose ps --all --quiet blue-mail)"
-[ -n "$container_id" ] || die "找不到启动后的 blue-mail 容器"
-ready() {
-	local health status
-	health="$($SUDO docker inspect --format '{{.State.Health.Status}}' "$container_id" 2>/dev/null)" || return 1
-	[ "$health" = healthy ] || return 1
-	# wget 安装路径不要求宿主机有 curl，容器内已检查 API 和反向代理。
-	command -v curl >/dev/null 2>&1 || return 0
-	status="$(curl -q --noproxy '*' -s -m 3 -o /dev/null -w '%{http_code}' "http://127.0.0.1:${HTTP_PORT}/readyz")" || return 1
-	[ "$status" = 200 ]
-}
+select_container
 ok=""
-for _ in $(seq 1 40); do
+for attempt in $(seq 1 40); do
 	if ready; then
 		ok=1
 		break
 	fi
+	if [[ -n $bold ]]; then
+		printf '\r  就绪检查  %2d / 40' "$attempt"
+	fi
 	sleep 3
 done
+if [[ -n $bold && $attempt != 1 ]]; then printf '\r\033[K'; fi
 if [ -z "$ok" ]; then
-	say "服务未在 120 秒内就绪，查看日志："
-	$SUDO docker compose logs --tail 40 blue-mail
+	read_last_probe
+	# 故障提示走标准错误，独立于标准输出上的进度和汇总样式。
+	if installer_tty 2; then
+		printf '\n\033[1;33m服务未就绪。\033[0m\n  %s\n' "$ready_detail" >&2
+		if [[ -n $probe_detail ]]; then
+			printf '\n\033[1m最近一次容器健康检查\033[0m\n  %s\n' "$probe_detail" >&2
+		fi
+		printf '\n\033[1m查看容器状态和日志\033[0m\n  安装目录：%s\n' "$DIR" >&2
+	else
+		say "服务未就绪。$ready_detail" >&2
+		if [[ -n $probe_detail ]]; then say "最近一次容器健康检查：$probe_detail" >&2; fi
+		say "在安装目录 ${DIR} 下查看容器状态和日志：" >&2
+	fi
+	say "  ${SUDO:+$SUDO }docker compose ps --all blue-mail" >&2
+	say "  ${SUDO:+$SUDO }docker compose logs --tail 40 blue-mail" >&2
 	die "启动失败"
 fi
 
 # ---------- 7. 汇总 ----------
+# 只查看标准输出的窗口尺寸。管道安装时标准输入仍是脚本，不能从中读取。
+compact_summary=false
+check_summary_width() {
+	local size columns
+	size="$(stty size 2>/dev/null)" || return 0
+	columns="${size##* }"
+	if [[ $columns =~ ^[1-9][0-9]?$ ]] && ((columns < 68)); then
+		compact_summary=true
+	fi
+}
+if [[ -n $bold ]]; then check_summary_width <&1; fi
+
+# 窄屏将标签和值分行，地址、镜像和一次性密码保留完整文本，便于复制。
+summary_field() {
+	local label="$1" gap
+	shift
+	if $compact_summary; then
+		printf '%s%s%s\n' "$bold" "$label" "$reset"
+		printf '  %s\n' "$@"
+	else
+		case "$label" in
+		镜像) gap='        ' ;;
+		原镜像 | 新镜像) gap='      ' ;;
+		管理员账号 | 管理员密码 | 证书与续期) gap='  ' ;;
+		*) gap='    ' ;;
+		esac
+		printf '  %s%s%s%s%s\n' "$bold" "$label" "$reset" "$gap" "$1"
+		shift
+		if (( $# )); then printf '              %s\n' "$@"; fi
+	fi
+}
+
 if [ "$ACTION" = "upgrade" ]; then
-	printf '\n升级完成。\n\n'
-	printf '  安装目录    %s\n' "$DIR"
-	printf '  版本        %s → %s\n' "${OLD_IMAGE:-未知}" "$IMAGE"
-	printf '  备份目录    %s\n' "$BACKUP_DIR"
-	printf '  访问地址    %s\n' "$BASE_URL_V"
-	printf '\n回滚：把 %s/.env 里的 BLUE_MAIL_IMAGE 改回 %s，再执行 docker compose up -d\n' "$DIR" "${OLD_IMAGE:-旧镜像}"
+	say
+	say "${success}升级完成。${reset}"
+	say
+	summary_field 安装目录 "$DIR"
+	if [[ -n $bold ]]; then
+		summary_field 原镜像 "${OLD_IMAGE:-未知}"
+		summary_field 新镜像 "$IMAGE"
+	else
+		say "  版本        ${OLD_IMAGE:-未知} → ${IMAGE}"
+	fi
+	summary_field 备份目录 "$BACKUP_DIR"
+	summary_field 访问地址 "${underline}${BASE_URL_V}${reset}"
+	say
+	if [[ -n $bold ]]; then
+		say "${warning}回滚${reset}"
+		if $compact_summary; then
+			say '  1. 编辑安装目录下的 .env'
+			say '     将 BLUE_MAIL_IMAGE 改回原镜像。'
+		else
+			say '  1. 编辑安装目录下的 .env，将 BLUE_MAIL_IMAGE 改回原镜像。'
+		fi
+		say '  2. 在安装目录下执行'
+		say
+		say '  docker compose up -d'
+	else
+		say "回滚：把 ${DIR}/.env 里的 BLUE_MAIL_IMAGE 改回 ${OLD_IMAGE:-旧镜像}，再执行 docker compose up -d"
+	fi
 	exit 0
 fi
 
-cat <<EOF
-
-安装完成。
-
-  安装目录    ${DIR}
-  镜像        ${IMAGE}
-  访问地址    ${BASE_URL_V}
-  管理员账号  ${ADMIN_EMAIL_V}
-EOF
+say
+say "${success}安装完成。${reset}"
+say
+summary_field 安装目录 "$DIR"
+summary_field 镜像 "$IMAGE"
+summary_field 访问地址 "${underline}${BASE_URL_V}${reset}"
+summary_field 管理员账号 "$ADMIN_EMAIL_V"
 if [ "$PW_GENERATED" = "1" ]; then
-	cat <<EOF
-  管理员密码  ${ADMIN_PW_V}   （已写入 .env，只显示这一次）
-EOF
+	if [[ -n $bold ]]; then
+		summary_field 管理员密码 "$ADMIN_PW_V" "${warning}已写入 .env，只显示这一次${reset}"
+	else
+		say "  管理员密码  ${ADMIN_PW_V}   （已写入 .env，只显示这一次）"
+	fi
 else
-	cat <<EOF
-  管理员密码  （沿用 .env 中的 BLUE_MAIL_ADMIN_PASSWORD）
-EOF
+	summary_field 管理员密码 '（沿用 .env 中的 BLUE_MAIL_ADMIN_PASSWORD）'
 fi
-if [ -z "$HOSTNAME_V" ]; then
+if [[ -n $bold ]]; then
+	say
+	summary_field 管理后台 "${underline}${BASE_URL_V}/admin${reset}"
+	if [ -z "$HOSTNAME_V" ]; then
+		summary_field 邮件域名 "${warning}未配置${reset}，可以登录，暂时无法接收外部邮件。"
+		ports='签发后网页（443）和邮件服务（25/465/587/993/995）'
+		if $compact_summary; then
+			ports=$'签发后网页（443）和邮件服务\n  （25/465/587/993/995）'
+		fi
+		summary_field 证书与续期 '在「域名证书」中配置域名与证书。' \
+			'支持 HTTP-01、DNS-01 自动签发或手动上传 PEM。' \
+			"$ports" '自动启用 TLS，无需重启容器。'
+	else
+		summary_field 邮件域名 "$HOSTNAME_V"
+		summary_field 外部收发 '先配置 MX / SPF / DKIM / DMARC。' '在「域名与 DNS 检查」中核对记录。'
+		summary_field 证书与续期 '在「域名证书」中配置，推荐 HTTP-01。' '需要设置 A 记录并放行 80 端口。'
+	fi
+elif [ -z "$HOSTNAME_V" ]; then
 	cat <<EOF
 
-未配置域名：可以用上面的访问地址登录，外部收信不可用。
-域名、证书（HTTP-01 或 DNS-01 自动签发、也可手动上传 PEM）与续期，在后台 ${BASE_URL_V}/admin 的「域名证书」里配置；
+${warning}未配置域名：${reset}可以用上面的访问地址登录，外部收信不可用。
+域名、证书（HTTP-01 或 DNS-01 自动签发、也可手动上传 PEM）与续期，在后台 ${underline}${BASE_URL_V}/admin${reset} 的「域名证书」里配置；
 证书签好后网页与邮件（25/465/587/993/995 之外的 443）自动切到 https，无需重启容器。
 EOF
 else
 	cat <<EOF
 
 域名 ${HOSTNAME_V}：配置 MX / SPF / DKIM / DMARC 后才能收发外部邮件，检查项见后台「域名与 DNS 检查」。
-证书在后台 ${BASE_URL_V}/admin 的「域名证书」里配置（推荐 HTTP-01，只需 A 记录与放行 80）。
+证书在后台 ${underline}${BASE_URL_V}/admin${reset} 的「域名证书」里配置（推荐 HTTP-01，只需 A 记录与放行 80）。
 EOF
 fi
-cat <<EOF
-
-常用命令（都在 ${DIR} 下执行）：
-  docker compose logs -f blue-mail      # 日志
-  docker compose down                   # 停止
-  docker compose pull && docker compose up -d   # 升级（先改 .env 里的 BLUE_MAIL_IMAGE）
-EOF
+say
+if $compact_summary; then
+	say "${bold}常用命令${reset}（在安装目录下执行）"
+else
+	say "${bold}常用命令${reset}（都在 ${DIR} 下执行）："
+fi
+command_hint() {
+	if [[ -n $bold ]]; then
+		printf '\n  %s# %s%s\n  %s\n' "$bold" "$1" "$reset" "$2"
+	else
+		printf '  %-35s   # %s\n' "$2" "$1"
+	fi
+}
+command_hint '日志' 'docker compose logs -f blue-mail'
+command_hint '停止' 'docker compose down'
+command_hint '升级（先改 .env 里的 BLUE_MAIL_IMAGE）' 'docker compose pull && docker compose up -d'

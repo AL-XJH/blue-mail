@@ -4,14 +4,17 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"database/sql"
 	"encoding/pem"
 	"errors"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -71,12 +74,19 @@ type domainCertificateView struct {
 	Certificate         *domainCertificateInfo `json:"certificate"`
 	ACME                domainCertificateACME  `json:"acme"`
 	SecretKeyConfigured bool                   `json:"secretKeyConfigured"`
+	ManagedFileState    string                 `json:"managedFileState"`
+	ApplyStatus         string                 `json:"applyStatus,omitempty"`
 }
 
 type domainCertificateInfo struct {
-	Subject  string    `json:"subject"`
-	DNSNames []string  `json:"dnsNames"`
-	NotAfter time.Time `json:"notAfter"`
+	Subject               string    `json:"subject"`
+	Issuer                string    `json:"issuer"`
+	FingerprintSHA256     string    `json:"fingerprintSHA256"`
+	NotBefore             time.Time `json:"notBefore"`
+	TimeStatus            string    `json:"timeStatus"`
+	MatchesPublicHostname *bool     `json:"matchesPublicHostname,omitempty"`
+	DNSNames              []string  `json:"dnsNames"`
+	NotAfter              time.Time `json:"notAfter"`
 }
 
 // domainCertificateACME never carries the DNS API token or the account key. The
@@ -89,6 +99,7 @@ type domainCertificateACME struct {
 	APITokenConfigured bool   `json:"apiTokenConfigured"`
 	APITokenHint       string `json:"apiTokenHint"`
 	AutoRenew          bool   `json:"autoRenew"`
+	RenewalDue         bool   `json:"renewalDue"`
 	LastRenewedAt      string `json:"lastRenewedAt"`
 	LastError          string `json:"lastError"`
 }
@@ -103,7 +114,7 @@ func (a *App) handleGetDomainCertificate(w http.ResponseWriter, r *http.Request)
 }
 
 // handleUpdateDomainCertificate validates the whole request first and only then
-// writes anything: certificate files, then system_settings, then the in-memory
+// publishes anything: certificate files, then system_settings, then the in-memory
 // config. A rejected request leaves the stored state and the running config
 // unchanged.
 func (a *App) handleUpdateDomainCertificate(w http.ResponseWriter, r *http.Request) {
@@ -182,7 +193,7 @@ func (a *App) handleUpdateDomainCertificate(w http.ResponseWriter, r *http.Reque
 
 	// Files written to disk for nginx. Written before the database update so a
 	// failed write does not leave settings that claim a certificate is in place.
-	var fileWrite func() error
+	var fileWrite func(*os.Root) error
 
 	switch source {
 	case certSourceNone:
@@ -190,13 +201,13 @@ func (a *App) handleUpdateDomainCertificate(w http.ResponseWriter, r *http.Reque
 		values[certKeyChainPEM] = ""
 		values[certKeyPrivateKey] = ""
 		values[certKeyLastError] = ""
-		fileWrite = func() error { return removeTLSFiles(cfg.DataDir) }
+		fileWrite = removeManagedTLSPair
 	case certSourceManual:
 		if secretKey == "" {
 			badRequest(w, errors.New("未配置 BLUE_MAIL_NOTIFICATION_SECRET_KEY，拒绝保存证书私钥"))
 			return
 		}
-		leaf, err := parseCertificateChain(req.CertificatePEM, req.PrivateKeyPEM, now)
+		leaf, chainPEM, err := parseCertificateChain(req.CertificatePEM, req.PrivateKeyPEM, now)
 		if err != nil {
 			badRequest(w, err)
 			return
@@ -205,7 +216,6 @@ func (a *App) handleUpdateDomainCertificate(w http.ResponseWriter, r *http.Reque
 			badRequest(w, errors.New("证书不包含域名 "+nextHostname+"，请上传覆盖该域名的证书"))
 			return
 		}
-		chainPEM := strings.TrimSpace(req.CertificatePEM)
 		keyPEM := strings.TrimSpace(req.PrivateKeyPEM)
 		sealedKey, err := a.sealSettingSecret(keyPEM)
 		if err != nil {
@@ -216,7 +226,7 @@ func (a *App) handleUpdateDomainCertificate(w http.ResponseWriter, r *http.Reque
 		values[certKeyChainPEM] = chainPEM
 		values[certKeyPrivateKey] = sealedKey
 		values[certKeyLastError] = ""
-		fileWrite = func() error { return writeTLSFiles(cfg.DataDir, chainPEM, keyPEM) }
+		fileWrite = func(dir *os.Root) error { return writeManagedTLSPair(dir, chainPEM, keyPEM) }
 	case certSourceACMEDNS:
 		// Both challenge types persist a private key and ACME account key.
 		if secretKey == "" {
@@ -231,11 +241,16 @@ func (a *App) handleUpdateDomainCertificate(w http.ResponseWriter, r *http.Reque
 			badRequest(w, errors.New("请填写用于证书的域名"))
 			return
 		}
-		if net.ParseIP(domain) != nil {
+		baseDomain := strings.TrimPrefix(domain, "*.")
+		if net.ParseIP(baseDomain) != nil {
 			badRequest(w, errors.New("ACME 证书不能签发给 IP 地址，请填写域名"))
 			return
 		}
-		if problem := publicHostnameProblem(domain); problem != "" {
+		if len(domain) > 253 || baseDomain == "" {
+			badRequest(w, errors.New("证书域名过长或为空"))
+			return
+		}
+		if problem := publicHostnameProblem(baseDomain); problem != "" {
 			badRequest(w, errors.New("证书域名无效："+problem))
 			return
 		}
@@ -309,7 +324,11 @@ func (a *App) handleUpdateDomainCertificate(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	if err := a.commitDomainCertificate(ctx, values, now, fileWrite); err != nil {
+	if err := a.commitDomainCertificate(ctx, stored, values, now, fileWrite); err != nil {
+		if errors.Is(err, errCertificateSettingsChanged) {
+			respondError(w, http.StatusConflict, err.Error())
+			return
+		}
 		a.log.Error("domain certificate update failed", "error", err)
 		respondError(w, http.StatusInternalServerError, "保存域名证书设置失败")
 		return
@@ -321,30 +340,36 @@ func (a *App) handleUpdateDomainCertificate(w http.ResponseWriter, r *http.Reque
 			c.AllowInsecureHTTP = nextAllowInsecure
 		})
 	}
+	a.auditAdmin(r, "certificate.update", "")
 	// 证书文件或访问地址变了才需要让 nginx 重新加载；纯改自动续期开关不需要。
+	var applyStatus string
 	if fileWrite != nil || transportChanged {
-		a.applyTLSCertificate(ctx)
+		applyStatus = a.applyTLSCertificate(context.WithoutCancel(ctx))
 	}
 	view, err := a.domainCertificateSnapshot(ctx)
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, "读取域名证书设置失败")
 		return
 	}
+	view.ApplyStatus = applyStatus
 	respondJSON(w, http.StatusOK, view)
 }
 
-// handleRenewDomainCertificate runs an ACME DNS-01 issuance now, without waiting
+// handleRenewDomainCertificate runs an ACME issuance now, without waiting
 // for the daily worker.
 func (a *App) handleRenewDomainCertificate(w http.ResponseWriter, r *http.Request) {
-	if err := a.renewDomainCertificate(r.Context()); err != nil {
+	applyStatus, err := a.renewDomainCertificate(r.Context())
+	if err != nil {
 		badRequest(w, err)
 		return
 	}
+	a.auditAdmin(r, "certificate.renew", "")
 	view, err := a.domainCertificateSnapshot(r.Context())
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, "读取域名证书设置失败")
 		return
 	}
+	view.ApplyStatus = applyStatus
 	respondJSON(w, http.StatusOK, view)
 }
 
@@ -376,26 +401,40 @@ func currentPublicBaseURLOrigin(raw string) string {
 	return publicBaseURLOrigin(parsed)
 }
 
-// parseCertificateChain checks that the PEM chain and private key pair up, and
-// that the leaf certificate is not expired. The leaf must come first in the chain.
-func parseCertificateChain(chainPEM, keyPEM string, now time.Time) (*x509.Certificate, error) {
+// X509KeyPair ignores non-certificate PEM blocks in its first input. Rebuild
+// the public chain so a combined PEM never stores a key in plaintext.
+func parseCertificateChain(chainPEM, keyPEM string, now time.Time) (*x509.Certificate, string, error) {
 	chainPEM = strings.TrimSpace(chainPEM)
 	keyPEM = strings.TrimSpace(keyPEM)
 	if chainPEM == "" || keyPEM == "" {
-		return nil, errors.New("手动上传需要同时提供证书链和私钥")
+		return nil, "", errors.New("需要同时提供证书链和私钥")
 	}
 	pair, err := tls.X509KeyPair([]byte(chainPEM), []byte(keyPEM))
 	if err != nil {
-		return nil, errors.New("证书链与私钥无法配对，请检查 PEM 内容（叶子证书需在最前）")
+		return nil, "", errors.New("证书链与私钥无法配对，请检查 PEM 内容（叶子证书需在最前）")
 	}
 	leaf, err := x509.ParseCertificate(pair.Certificate[0])
 	if err != nil {
-		return nil, errors.New("证书 PEM 无法解析")
+		return nil, "", errors.New("证书 PEM 无法解析")
+	}
+	if now.Before(leaf.NotBefore) {
+		return nil, "", errors.New("证书尚未生效，请使用当前有效的证书")
 	}
 	if now.After(leaf.NotAfter) {
-		return nil, errors.New("证书已过期，请上传有效证书")
+		return nil, "", errors.New("证书已过期，请上传有效证书")
 	}
-	return leaf, nil
+	var chain strings.Builder
+	for i, der := range pair.Certificate {
+		if i > 0 {
+			if _, err := x509.ParseCertificate(der); err != nil {
+				return nil, "", errors.New("无法解析中间证书")
+			}
+		}
+		if err := pem.Encode(&chain, &pem.Block{Type: "CERTIFICATE", Bytes: der}); err != nil {
+			return nil, "", errors.New("证书 PEM 无法编码")
+		}
+	}
+	return leaf, strings.TrimSpace(chain.String()), nil
 }
 
 // parseLeafCertificate returns the first CERTIFICATE block in a stored chain.
@@ -467,38 +506,112 @@ func (a *App) acmeWebroot() string {
 // binary is logged and ignored rather than failing the request.
 var tlsApplyCommand = "/usr/local/bin/blue-mail-tls-apply"
 
+// The helper can exit successfully after a service reload warning. Keep
+// the signal without retaining any stderr text or private paths.
+type tlsApplyStderr bool
+
+func (seen *tlsApplyStderr) Write(p []byte) (int, error) {
+	if len(p) > 0 {
+		*seen = true
+	}
+	return len(p), nil
+}
+
 // applyTLSCertificate makes a freshly written certificate take effect. nginx
 // holds the certificate in memory until it reloads; Postfix and Dovecot read it
 // on reload as well.
-func (a *App) applyTLSCertificate(ctx context.Context) {
+func (a *App) applyTLSCertificate(ctx context.Context) string {
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, tlsApplyCommand)
 	// 后台保存的域名存在 DB 里；调用时显式传进去，tls-apply 才能更新 nginx
 	// 的 80→443 跳转与 Postfix myhostname，而不是永远读容器初始 env。
 	cmd.Env = append(os.Environ(), "BLUE_MAIL_PUBLIC_HOSTNAME="+a.config().PublicHostname)
-	out, err := cmd.CombinedOutput()
-	output := strings.TrimSpace(string(out))
-	if err != nil {
+	var warnings tlsApplyStderr
+	cmd.Stderr = &warnings
+	cmd.WaitDelay = time.Second
+	if err := cmd.Run(); err != nil {
 		var missing *exec.Error
-		if errors.As(err, &missing) {
-			a.log.Warn("tls apply helper not found, skipped", "path", tlsApplyCommand)
-			return
+		if errors.As(err, &missing) || errors.Is(err, os.ErrNotExist) {
+			a.log.Warn("tls apply helper not found, skipped")
+			return "unavailable"
 		}
-		a.log.Warn("tls apply failed", "error", err, "output", output)
-		return
+		a.log.Warn("tls apply failed", "error", err)
+		return "failed"
 	}
-	a.log.Info("tls applied", "output", output)
+	if warnings {
+		a.log.Warn("tls apply helper completed with diagnostics; check service reloads")
+		return "completed_with_warnings"
+	}
+	a.log.Info("tls apply helper completed")
+	return "completed"
 }
 
 // A renewal compares only its own settings. Unrelated writes, including
 // high-volume backup jobs in the same table, must not supersede it.
 func (a *App) readCertificateSettings(ctx context.Context) (map[string]string, error) {
-	return a.readSettingValues(ctx, []string{
+	return a.readSettingValues(ctx, certificateSettingKeys())
+}
+
+func certificateSettingKeys() []string {
+	return []string{
 		certKeySource, certKeyChainPEM, certKeyPrivateKey, certKeyACMEProvider, certKeyACMEToken,
 		certKeyACMEChallenge, certKeyACMEDomain, certKeyACMEEmail, certKeyACMEAccount,
 		certKeyAutoRenew, certKeyLastRenewed, certKeyLastError,
-	})
+	}
+}
+
+var errCertificateSettingsChanged = errors.New("证书设置已变更，请刷新后重试")
+
+// settingsUpdateMu is local to one process. Serialize cooperating instances
+// on the source row before checking the complete certificate snapshot. This
+// also covers settings (such as a new account key) that do not yet exist.
+func (a *App) withCertificateUpdate(ctx context.Context, expected map[string]string, publish func(*sql.Tx) error) error {
+	conn, err := a.db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	// Keep the lock through file rollback even if the request disconnects.
+	// All SQL statements still use the request context.
+	tx, err := conn.BeginTx(context.WithoutCancel(ctx), nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	driver := a.config().DBDriver
+	column := keyColumnSQL(driver)
+	_, exists := expected[certKeySource]
+	if exists {
+		// Acquire the writer lock before reading on SQLite, too.
+		_, err = tx.ExecContext(ctx, "UPDATE system_settings SET value=value WHERE "+column+"=?", certKeySource)
+	} else {
+		// Only the first writer may initialize an absent source.
+		query := insertIgnoreSQL(driver, "INSERT INTO system_settings("+column+",value,updated_at) VALUES(?,?,?)", "("+column+")")
+		var result sql.Result
+		result, err = tx.ExecContext(ctx, query, certKeySource, certSourceNone, a.now().UTC().Format(time.RFC3339Nano))
+		if err == nil {
+			var n int64
+			n, err = result.RowsAffected()
+			if err == nil && n != 1 {
+				err = errCertificateSettingsChanged
+			}
+		}
+	}
+	if err != nil {
+		return err
+	}
+	current, err := a.lockedSettingValues(ctx, tx, certificateSettingKeys())
+	if err != nil {
+		return err
+	}
+	if !exists {
+		delete(current, certKeySource)
+	}
+	if !maps.Equal(expected, current) {
+		return errCertificateSettingsChanged
+	}
+	return publish(tx)
 }
 
 // saveDomainCertificateValues upserts the given keys in one transaction, using
@@ -507,22 +620,35 @@ func (a *App) saveDomainCertificateValues(ctx context.Context, values map[string
 	if len(values) == 0 {
 		return nil
 	}
-	keyColumn := keyColumnSQL(a.config().DBDriver)
-	stamp := now.Format(time.RFC3339Nano)
 	tx, err := a.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	for key, value := range values {
-		query := upsertSQL(a.config().DBDriver, `INSERT INTO system_settings(`+keyColumn+`,value,updated_at) VALUES(?,?,?)`, `(`+keyColumn+`)`,
-			`value=excluded.value,updated_at=excluded.updated_at`,
-			`value=VALUES(value),updated_at=VALUES(updated_at)`)
-		if _, err := tx.ExecContext(ctx, query, key, value, stamp); err != nil {
-			return err
-		}
+	if err := a.writeCertificateSettings(ctx, tx, values, now); err != nil {
+		return err
 	}
 	return tx.Commit()
+}
+
+func (a *App) writeCertificateSettings(ctx context.Context, tx *sql.Tx, values map[string]string, now time.Time) error {
+	if len(values) == 0 {
+		return nil
+	}
+	driver := a.config().DBDriver
+	column := keyColumnSQL(driver)
+	stamp := now.Format(time.RFC3339Nano)
+	// A certificate change has a fixed, small set of settings. Bind the whole
+	// update at once and acquire row locks in a consistent order.
+	args := make([]any, 0, 3*len(values))
+	for _, key := range slices.Sorted(maps.Keys(values)) {
+		args = append(args, key, values[key], stamp)
+	}
+	tuples := strings.TrimSuffix(strings.Repeat("(?,?,?),", len(values)), ",")
+	query := upsertSQL(driver, "INSERT INTO system_settings("+column+",value,updated_at) VALUES"+tuples, "("+column+")",
+		"value=excluded.value,updated_at=excluded.updated_at", "value=VALUES(value),updated_at=VALUES(updated_at)")
+	_, err := tx.ExecContext(ctx, query, args...)
+	return err
 }
 
 func (a *App) domainCertificateSnapshot(ctx context.Context) (domainCertificateView, error) {
@@ -536,6 +662,7 @@ func (a *App) domainCertificateSnapshot(ctx context.Context) (domainCertificateV
 		AccessURL:           cfg.PublicBaseURL,
 		PublicHostname:      cfg.PublicHostname,
 		Source:              certificateSourceOf(stored),
+		ManagedFileState:    managedTLSFileState(cfg.DataDir),
 		SecretKeyConfigured: strings.TrimSpace(cfg.NotificationSecretKey) != "",
 		ACME: domainCertificateACME{
 			DNSProvider:        stored[certKeyACMEProvider],
@@ -549,12 +676,11 @@ func (a *App) domainCertificateSnapshot(ctx context.Context) (domainCertificateV
 			LastError:          stored[certKeyLastError],
 		},
 	}
-	if leaf, err := parseLeafCertificate(stored[certKeyChainPEM]); err == nil {
-		view.Certificate = &domainCertificateInfo{
-			Subject:  leaf.Subject.CommonName,
-			DNSNames: leaf.DNSNames,
-			NotAfter: leaf.NotAfter.UTC(),
-		}
+	now := a.now().UTC()
+	leaf, _ := parseLeafCertificate(stored[certKeyChainPEM])
+	view.ACME.RenewalDue = automaticCertificateRenewalDue(stored, leaf, now)
+	if leaf != nil {
+		view.Certificate = describeDomainCertificate(leaf, cfg.PublicHostname, now)
 	}
 	return view, nil
 }
@@ -573,22 +699,37 @@ func tokenHint(token string) string {
 	return "****" + string(runes[len(runes)-4:])
 }
 
-// Call with settingsUpdateMu held. Keep the original inodes until both
-// files and the settings transaction succeed. A hard link preserves file
-// ownership and permissions and leaves the live paths readable during staging.
-func (a *App) commitDomainCertificate(ctx context.Context, values map[string]string, now time.Time, changeFiles func() error) error {
-	if changeFiles == nil {
-		return a.saveDomainCertificateValues(ctx, values, now)
-	}
-	root := a.config().DataDir
-	if strings.TrimSpace(root) == "" {
-		return errors.New("数据目录未配置")
-	}
-	dir := filepath.Join(root, certFilesDirName)
+// Call with settingsUpdateMu held. Only local file operations run under
+// the database lock. ACME requests and service reloads run outside it.
+func (a *App) commitDomainCertificate(ctx context.Context, expected, values map[string]string, now time.Time, changeFiles func(*os.Root) error) error {
+	return a.withCertificateUpdate(ctx, expected, func(tx *sql.Tx) error {
+		if err := a.writeCertificateSettings(ctx, tx, values, now); err != nil {
+			return err
+		}
+		if changeFiles == nil {
+			return tx.Commit()
+		}
+		dir, err := openManagedTLSDir(a.config().DataDir, true)
+		if err != nil {
+			return err
+		}
+		defer dir.Close()
+		return a.publishCertificateFiles(dir, changeFiles, func() error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			return tx.Commit()
+		})
+	})
+}
+
+// Keep the original inodes until both files and the transaction succeed.
+// Hard links preserve ownership and permissions while staging.
+func (a *App) publishCertificateFiles(dir *os.Root, changeFiles func(*os.Root) error, commit func() error) error {
 	var staging string
 	defer func() {
 		if staging != "" {
-			if err := os.RemoveAll(staging); err != nil {
+			if err := dir.RemoveAll(staging); err != nil {
 				a.log.Warn("could not remove TLS rollback directory", "error", err)
 			}
 		}
@@ -596,8 +737,8 @@ func (a *App) commitDomainCertificate(ctx context.Context, values map[string]str
 	type original struct{ path, backup string }
 	var files []original
 	for _, name := range []string{"fullchain.pem", "privkey.pem"} {
-		path := filepath.Join(dir, name)
-		info, err := os.Lstat(path)
+		path := name
+		info, err := dir.Lstat(path)
 		if errors.Is(err, os.ErrNotExist) {
 			files = append(files, original{path: path})
 			continue
@@ -609,20 +750,21 @@ func (a *App) commitDomainCertificate(ctx context.Context, values map[string]str
 			return errors.New("证书文件类型异常")
 		}
 		if staging == "" {
-			staging, err = os.MkdirTemp(dir, ".tls-rollback-*")
-			if err != nil {
+			tmp := newID(".tls-rollback")
+			if err := dir.Mkdir(tmp, 0700); err != nil {
 				return err
 			}
+			staging = tmp
 		}
 		backup := filepath.Join(staging, name)
-		if err := os.Link(path, backup); err != nil {
+		if err := dir.Link(path, backup); err != nil {
 			return err
 		}
 		files = append(files, original{path: path, backup: backup})
 	}
-	err := changeFiles()
+	err := changeFiles(dir)
 	if err == nil {
-		err = a.saveDomainCertificateValues(ctx, values, now)
+		err = commit()
 	}
 	if err == nil {
 		return nil
@@ -630,8 +772,8 @@ func (a *App) commitDomainCertificate(ctx context.Context, values map[string]str
 	var rollback error
 	for _, file := range files {
 		if file.backup != "" {
-			rollback = errors.Join(rollback, os.Rename(file.backup, file.path))
-		} else if removeErr := os.Remove(file.path); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+			rollback = errors.Join(rollback, dir.Rename(file.backup, file.path))
+		} else if removeErr := dir.Remove(file.path); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
 			rollback = errors.Join(rollback, removeErr)
 		}
 	}
@@ -642,54 +784,35 @@ func (a *App) commitDomainCertificate(ctx context.Context, values map[string]str
 	return errors.Join(err, rollback)
 }
 
-// writeTLSFiles puts the chain and key where nginx can read them. The key is
-// written with mode 0600. The directory is refused when DataDir is empty, so a
-// relative path cannot send the key into the working directory.
-func writeTLSFiles(dataDir, chainPEM, keyPEM string) error {
-	if strings.TrimSpace(dataDir) == "" {
-		return errors.New("数据目录未配置，无法写入证书文件")
-	}
-	dir := filepath.Join(dataDir, certFilesDirName)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+func writeManagedTLSPair(dir *os.Root, chainPEM, keyPEM string) error {
+	if err := writeFileReplace(dir, "fullchain.pem", []byte(chainPEM+"\n"), 0644); err != nil {
 		return err
 	}
-	if err := writeFileReplace(filepath.Join(dir, "fullchain.pem"), []byte(chainPEM+"\n"), 0o644); err != nil {
-		return err
-	}
-	return writeFileReplace(filepath.Join(dir, "privkey.pem"), []byte(keyPEM+"\n"), 0o600)
+	return writeFileReplace(dir, "privkey.pem", []byte(keyPEM+"\n"), 0600)
 }
 
-func removeTLSFiles(dataDir string) error {
-	if strings.TrimSpace(dataDir) == "" {
-		return errors.New("数据目录未配置，无法删除证书文件")
-	}
-	dir := filepath.Join(dataDir, certFilesDirName)
+func removeManagedTLSPair(dir *os.Root) error {
 	for _, name := range []string{"fullchain.pem", "privkey.pem"} {
-		if err := os.Remove(filepath.Join(dir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := dir.Remove(name); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
 	}
 	return nil
 }
 
-// writeFileReplace writes through a temp file in the same directory and renames
-// it into place, so a reader never sees a half-written PEM.
-func writeFileReplace(path string, data []byte, mode os.FileMode) error {
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".tls-*")
+// Rename a complete file into place so readers never see a partial PEM.
+func writeFileReplace(dir *os.Root, name string, data []byte, mode os.FileMode) error {
+	tmpName := newID(".tls")
+	tmp, err := dir.OpenFile(tmpName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
 		return err
 	}
-	tmpName := tmp.Name()
-	defer os.Remove(tmpName)
-	if _, err := tmp.Write(data); err != nil {
-		tmp.Close()
+	defer dir.Remove(tmpName)
+	if _, err = tmp.Write(data); err == nil {
+		err = tmp.Chmod(mode)
+	}
+	if err = errors.Join(err, tmp.Close()); err != nil {
 		return err
 	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Chmod(tmpName, mode); err != nil {
-		return err
-	}
-	return os.Rename(tmpName, path)
+	return dir.Rename(tmpName, name)
 }

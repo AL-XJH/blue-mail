@@ -440,25 +440,33 @@ func (a *App) checkBackupRestore(ctx context.Context, root string, req backupRes
 	if !valid {
 		return nil, errBackupRestoreSource
 	}
-	// Bound private retained data as well as active execution; no automatic
-	// deletion of a previous successful recovery or operator-owned contents.
-	directory, err := os.Open(root)
+	slots, err := backupRestoreWorkspaceSlots(root)
 	if err != nil {
-		return nil, errBackupExecution
+		return nil, err
 	}
-	entries, readErr := directory.ReadDir(backupRestoreWorkspaceLimit)
-	directory.Close()
-	if readErr != nil && !errors.Is(readErr, io.EOF) {
-		return nil, errBackupExecution
-	}
-	if len(entries) >= backupRestoreWorkspaceLimit {
+	if slots <= 0 {
 		return nil, errBackupRestoreWorkspaceLimit
 	}
 	return &backupRestorePlan{
 		drive: drive, registry: registry, registryRaw: registryRaw, source: source, sourceRaw: sourceRaw, vaultRaw: vaultRaw,
 		target: *target, artifact: artifact, object: object, sourceDestinationID: sourceDestinationID, sourceFolderID: sourceFolderID,
-		discoveryGuard: discoveryGuard, workspaceSlots: backupRestoreWorkspaceLimit - len(entries),
+		discoveryGuard: discoveryGuard, workspaceSlots: slots,
 	}, nil
+}
+
+// Count one extra entry so dispatch can distinguish the last available
+// slot from an overfull directory after creating its own private workspace.
+func backupRestoreWorkspaceSlots(root string) (int, error) {
+	directory, err := os.Open(root)
+	if err != nil {
+		return 0, errBackupExecution
+	}
+	defer directory.Close()
+	entries, err := directory.ReadDir(backupRestoreWorkspaceLimit + 1)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return 0, errBackupExecution
+	}
+	return backupRestoreWorkspaceLimit - len(entries), nil
 }
 
 func (a *App) handleBackupRestorePreflight(w http.ResponseWriter, r *http.Request) {
@@ -499,13 +507,15 @@ func (a *App) handleBackupRestorePreflight(w http.ResponseWriter, r *http.Reques
 func (a *App) runBackupRestore(parent context.Context, execution backupRestoreExecution) {
 	defer execution.clearSecrets()
 	lease := execution.Lease
-	ctx, cancel := context.WithTimeout(parent, time.Hour)
-	reason := make(chan string, 1)
-	done := make(chan struct{})
-	go a.monitorBackupUpload(ctx, lease, cancel, reason, done)
+	ctx, reason, stopHeartbeat := a.startBackupHeartbeat(parent, lease)
+	defer stopHeartbeat()
 	code := a.executeBackupRestore(ctx, execution)
-	cancel()
-	<-done
+	stopHeartbeat()
+	// Successful publication already committed the final result and released
+	// the lease. A late heartbeat or shutdown cannot undo it.
+	if code == "" {
+		return
+	}
 	select {
 	case why := <-reason:
 		code = why
@@ -516,28 +526,51 @@ func (a *App) runBackupRestore(parent context.Context, execution backupRestoreEx
 	}
 	finishCtx, stop := context.WithTimeout(context.Background(), 5*time.Second)
 	defer stop()
-	results := []storage.Result{}
-	job, _, err := a.backupReadJob(finishCtx, lease.ID)
-	if err != nil {
-		// 读不到 job 时不能按空结果收尾：finishBackupUpload 会依据并发来的
-		// results 把刚校验成功的恢复判成 failed，却保留 Restore.Ready，
-		// 留下自相矛盾的状态。这里直接放弃收尾，让租约过期后由 claim 处理。
-		a.log.Warn("backup restore result read failed", "job", lease.ID)
-		return
+	if err := a.finishBackupUpload(finishCtx, lease, nil, code); err != nil && !errors.Is(err, errBackupConflict) {
+		a.log.Warn("backup restore result persistence failed")
 	}
-	if code == "" && job.Restore != nil && job.Restore.Ready {
-		now := a.now().UTC()
-		results = append(results, storage.Result{DestinationID: job.Restore.DestinationID, State: "succeeded", CompletedAt: &now})
-	}
-	if err := a.finishBackupUpload(finishCtx, lease, results, code); err != nil {
-		if !errors.Is(err, errBackupConflict) {
-			a.log.Warn("backup restore result persistence failed")
+}
+
+// Publish readiness, the verified receipt and lease release in one transaction.
+// Only a failed Commit leaves publication uncertain. Keep the workspace in
+// that case because a maintenance reader may already have seen success.
+func (a *App) publishBackupRestore(ctx context.Context, lease backupLease, directory string, manifest backup.Manifest, reportSHA256 string) (retain bool, err error) {
+	for range 5 {
+		state, err := a.activeBackupJob(ctx, lease, false)
+		if err != nil {
+			return false, err
 		}
-		return
+		job, registry := state.job, state.registry
+		if job.Kind != "restore" || job.Phase != "decrypting" || job.Restore.Directory != directory {
+			return false, errBackupConflict
+		}
+		now := a.now().UTC()
+		job.Restore.Manifest, job.Restore.Ready, job.Restore.ReportSHA256 = &manifest, true, reportSHA256
+		job.Results = []storage.Result{{DestinationID: job.Restore.DestinationID, State: "succeeded", CompletedAt: &now}}
+		job.Status, job.Phase, job.CompletedAt, job.WorkerToken = "succeeded", "completed", &now, ""
+		until := registry.Active.Until
+		registry.Active = nil
+		tx, err := a.db.BeginTx(ctx, nil)
+		if err != nil {
+			return false, err
+		}
+		err = a.backupCAS(ctx, tx, backupRegistryKey, state.rows[backupRegistryKey], registry)
+		if err == nil {
+			key := backupJobPrefix + job.ID
+			err = a.backupCAS(ctx, tx, key, state.rows[key], job)
+		}
+		if err == nil && !until.After(a.now()) {
+			err = errBackupConflict
+		}
+		if err == nil {
+			return true, tx.Commit()
+		}
+		tx.Rollback()
+		if !errors.Is(err, errBackupConflict) {
+			return false, err
+		}
 	}
-	if len(results) > 0 && !job.CancelRequested {
-		a.pruneBackupRestoreWorkspaces(finishCtx, job.Restore.Root, job.Restore.Directory, 3)
-	}
+	return false, errBackupConflict
 }
 
 func (a *App) pruneBackupRestoreWorkspaces(ctx context.Context, root, current string, keep int) {
@@ -558,26 +591,61 @@ func (a *App) pruneBackupRestoreWorkspaces(ctx context.Context, root, current st
 	if err != nil {
 		return
 	}
-	// A name prefix alone cannot establish ownership. Failed and interrupted
-	// restores retain their authenticated job records even after history pruning.
-	var items []os.FileInfo
+	// An installer may be consuming a READY tree. Exclude it up front, then
+	// recheck before counting and deleting in case it became ready during SQL.
+	readyOrUnknown := func(name string) bool {
+		_, err := parent.Lstat(filepath.Join(name, "recovered", "READY"))
+		return !errors.Is(err, os.ErrNotExist)
+	}
+	candidates := make(map[string]string)
+	ids := make(map[string]bool)
+	var keys []string
 	for _, entry := range entries {
+		if ctx.Err() != nil {
+			return
+		}
 		name := entry.Name()
 		id, _, _ := strings.Cut(name, "-")
-		if !entry.IsDir() || name == current || !backupJobIDPattern.MatchString(id) {
+		if !entry.IsDir() || name == current || !backupJobIDPattern.MatchString(id) || readyOrUnknown(name) {
 			continue
 		}
-		job, _, err := a.backupReadJob(ctx, id)
-		if err != nil || job.Kind != "restore" || !backupJobTerminal(job.Status) || job.Status == "succeeded" || job.Restore.Ready || job.Restore.Root != root || job.Restore.Directory != name {
-			continue
+		candidates[name] = id
+		if !ids[id] {
+			ids[id] = true
+			keys = append(keys, backupJobPrefix+id)
 		}
-		// The external installer has no read lock. Always preserve a READY tree.
-		if _, err := parent.Lstat(filepath.Join(name, "recovered", "READY")); !errors.Is(err, os.ErrNotExist) {
-			continue
+	}
+	// Each authenticated job owns at most one directory. The current workspace
+	// occupies one slot, so no database read is needed below this bound.
+	if len(keys) < keep {
+		return
+	}
+	var items []os.FileInfo
+	for len(keys) > 0 {
+		n := min(len(keys), backupJobScanSize)
+		rows, err := a.readSettingValues(ctx, keys[:n])
+		if err != nil {
+			return
 		}
-		if info, err := parent.Lstat(name); err == nil && info.IsDir() {
-			items = append(items, info)
+		for _, key := range keys[:n] {
+			raw, ok := rows[key]
+			if !ok {
+				continue
+			}
+			id := strings.TrimPrefix(key, backupJobPrefix)
+			job, _, err := a.openBackupJob(id, raw)
+			if err != nil || job.Kind != "restore" || !backupJobTerminal(job.Status) || job.Status == "succeeded" || job.Restore.Ready || job.Restore.Root != root {
+				continue
+			}
+			name := job.Restore.Directory
+			if candidates[name] != id || readyOrUnknown(name) {
+				continue
+			}
+			if info, err := parent.Lstat(name); err == nil && info.IsDir() {
+				items = append(items, info)
+			}
 		}
+		keys = keys[n:]
 	}
 	sort.Slice(items, func(i, j int) bool { return items[i].ModTime().After(items[j].ModTime()) })
 	for _, item := range items[min(keep-1, len(items)):] {
@@ -588,7 +656,7 @@ func (a *App) pruneBackupRestoreWorkspaces(ctx context.Context, root, current st
 		if info, err := parent.Lstat(name); err != nil || !os.SameFile(item, info) {
 			continue
 		}
-		if _, err := parent.Lstat(filepath.Join(name, "recovered", "READY")); !errors.Is(err, os.ErrNotExist) {
+		if readyOrUnknown(name) {
 			continue
 		}
 		if err := parent.RemoveAll(name); err != nil {
@@ -598,7 +666,8 @@ func (a *App) pruneBackupRestoreWorkspaces(ctx context.Context, root, current st
 }
 
 func (a *App) executeBackupRestore(ctx context.Context, execution backupRestoreExecution) (code string) {
-	_, _, job, _, err := a.activeBackupJob(ctx, execution.Lease, false)
+	state, err := a.activeBackupJob(ctx, execution.Lease, false)
+	job := state.job
 	if err != nil || job.Kind != "restore" || job.Restore == nil {
 		return "restore_interrupted"
 	}
@@ -625,9 +694,12 @@ func (a *App) executeBackupRestore(ctx context.Context, execution backupRestoreE
 		}
 		return "restore_workspace_unavailable"
 	}
+	// A panic leaves the named result at its zero value. Keep the workspace
+	// only once publication has reached Commit.
+	retain := false
 	defer func() {
-		if code == "" {
-			return // Verified private data is retained for maintenance installation.
+		if retain {
+			return
 		}
 		current, err := parent.Lstat(name)
 		if err != nil || !os.SameFile(created, current) {
@@ -640,6 +712,15 @@ func (a *App) executeBackupRestore(ctx context.Context, execution backupRestoreE
 			a.log.Warn("backup restore workspace cleanup failed", "job", job.ID, "errorCode", code)
 		}
 	}()
+	// Admission does not reserve disk space. Other retained data may have
+	// appeared during reauthentication or while the worker was queued.
+	slots, err := backupRestoreWorkspaceSlots(root)
+	if err != nil {
+		return "restore_workspace_unavailable"
+	}
+	if slots < 0 {
+		return errBackupRestoreWorkspaceLimit.Error()
+	}
 	if err := a.mutateBackupRetention(ctx, execution.Lease, job.ID, func(job *backupJob) error { job.Restore.Directory = name; return nil }); err != nil {
 		return "restore_interrupted"
 	}
@@ -675,6 +756,7 @@ func (a *App) executeBackupRestore(ctx context.Context, execution backupRestoreE
 	output := filepath.Join(path, "ciphertext.age")
 	opts := storage.DefaultOptions()
 	opts.MaxBytes = job.Artifact.Bytes
+	opts.ExpectedDownloadBytes = job.Artifact.Bytes
 	config := record.Config
 	if job.Restore.SourceDestinationID != "" {
 		config.ID = job.Restore.SourceDestinationID
@@ -693,7 +775,7 @@ func (a *App) executeBackupRestore(ctx context.Context, execution backupRestoreE
 	if err := a.checkBackupTransferTarget(ctx, job.Targets[0]); err != nil {
 		return "restore_interrupted"
 	}
-	if _, _, current, _, err := a.activeBackupJob(ctx, execution.Lease, false); err != nil || current.Kind != "restore" || ctx.Err() != nil {
+	if current, err := a.activeBackupJob(ctx, execution.Lease, false); err != nil || current.job.Kind != "restore" || ctx.Err() != nil {
 		return "restore_interrupted"
 	}
 	receipt, err := download(ctx, config, job.Restore.ObjectKey, job.Artifact.SHA256, output, opts, credentials)
@@ -755,12 +837,15 @@ func (a *App) executeBackupRestore(ctx context.Context, execution backupRestoreE
 		// 这次成功恢复变成失败，也不能触发 defer 删除已验证工作区。
 		a.log.Warn("backup restore ciphertext cleanup failed", "job", job.ID)
 	}
-	// One last fencing/cancellation check before publishing verified readiness.
-	if err := a.mutateBackupRetention(ctx, execution.Lease, job.ID, func(job *backupJob) error {
-		job.Restore.Manifest, job.Restore.Ready, job.Restore.ReportSHA256 = &manifest, true, reportSHA256
-		return nil
-	}); err != nil {
+	retain, err = a.publishBackupRestore(ctx, execution.Lease, name, manifest, reportSHA256)
+	if err != nil {
+		if retain {
+			a.log.Warn("backup restore commit outcome uncertain", "job", job.ID)
+		}
 		return "restore_interrupted"
 	}
+	pruneCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	a.pruneBackupRestoreWorkspaces(pruneCtx, root, name, 3)
 	return ""
 }

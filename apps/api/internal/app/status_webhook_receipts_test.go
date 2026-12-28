@@ -152,3 +152,44 @@ func TestStatusWebhookBatchIsolatesOutboxFailure(t *testing.T) {
 		t.Fatalf("receipts=%d notifications=%d err=%v", receipts, hooks, err)
 	}
 }
+
+func TestStatusWebhookLocalRetryAfterSentDeletion(t *testing.T) {
+	a, admin, sender := newAdminPaginationTest(t)
+	user, _ := defaultAdminUserAndMailbox(t, a)
+	recipient := createTestMailbox(t, admin, sender.DomainID, "retry-hook", "Retry", "", map[string]any{"userId": user.ID})
+	a.updateConfig(func(c *Config) { c.StatusWebhookURL = "https://example.test/status"; c.SMTPHost = "smtp.example.test" })
+	for _, name := range []string{"local", "mixed"} {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			mid := "<retry-" + name + "@example.test>"
+			rcpts := []string{recipient.Address}
+			if name == "mixed" {
+				rcpts = append(rcpts, "external@example.test")
+			}
+			if _, err := a.db.Exec("CREATE TRIGGER defer_receipt BEFORE INSERT ON delivery_events BEGIN SELECT RAISE(ABORT,'unavailable'); END"); err != nil {
+				t.Fatal(err)
+			}
+			if err := a.submitSMTPBytes(ctx, user, sender, sender.Address, rcpts, []byte(submissionRaw(sender.Address, recipient.Address, mid))); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := a.db.Exec("DROP TRIGGER defer_receipt"); err != nil {
+				t.Fatal(err)
+			}
+			sent, _, _, _, _ := sentCopyForTest(t, a, sender.ID, mid)
+			var job string
+			if err := a.db.QueryRow("UPDATE local_delivery_jobs SET next_attempt_at='' WHERE source_id=? AND status='queued' RETURNING id", sent).Scan(&job); err != nil {
+				t.Fatal(err)
+			}
+			if err := a.deleteMessage(ctx, sent); err != nil {
+				t.Fatal(err)
+			}
+			a.processLocalDelivery(ctx, job)
+			a.processLocalDelivery(ctx, job)
+			var total, matched int
+			err := a.db.QueryRow("SELECT COUNT(*),COUNT(w.id) FROM delivery_events e LEFT JOIN status_webhook_outbox w ON w.event_key='receipt:'||e.id AND w.mailbox_id=? AND w.event_type='delivery.delivered' WHERE e.sent_message_id=? AND e.provider='local' AND e.status='delivered'", sender.ID, sent).Scan(&total, &matched)
+			if err != nil || total != 1 || matched != 1 {
+				t.Fatalf("receipts=%d sender notifications=%d err=%v", total, matched, err)
+			}
+		})
+	}
+}

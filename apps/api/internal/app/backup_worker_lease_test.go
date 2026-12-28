@@ -168,12 +168,9 @@ func TestBackupLeaseExpiresWhileReadingWorkerState(t *testing.T) {
 	// before loading the job or multipart checkpoint will still see a live lease.
 	for _, action := range []string{"dispatch", "index", "checkpoint"} {
 		t.Run(action, func(t *testing.T) {
-			reads := 2 // registry and job
+			reads := 1 // registry, job and optional checkpoint in one snapshot
 			if action != "dispatch" {
 				reads++ // destination
-			}
-			if action == "checkpoint" {
-				reads++ // checkpoint
 			}
 			expireAt := counts.reads + reads
 			a.setNow(func() time.Time {
@@ -186,7 +183,7 @@ func TestBackupLeaseExpiresWhileReadingWorkerState(t *testing.T) {
 			var err error
 			switch action {
 			case "dispatch":
-				_, _, _, _, err = store.active(ctx)
+				_, err = store.active(ctx)
 			case "index":
 				err = a.guardBackupRecoveryIndex(ctx, *lease, job.Targets[0])
 			case "checkpoint":

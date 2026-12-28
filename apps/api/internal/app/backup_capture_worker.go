@@ -140,20 +140,33 @@ func (a *App) updateBackupCapture(ctx context.Context, lease backupLease, phase 
 // backupProtectedArtifacts returns the artifact IDs still referenced by queued
 // jobs. An unreadable queue returns an error so retention is skipped rather than
 // deleting a source that a later claim may still need.
-func (a *App) backupProtectedArtifacts(ctx context.Context, extra string) (map[string]struct{}, error) {
-	protected := map[string]struct{}{extra: struct{}{}}
-	registry, _, err := a.backupRegistry(ctx)
+func (a *App) backupProtectedArtifacts(ctx context.Context, lease backupLease, extra string) (map[string]struct{}, error) {
+	registry, rows, err := a.readBackupQueueSnapshot(ctx)
 	if err != nil {
 		return nil, err
 	}
+	if registry.Active == nil || registry.Active.ID != lease.ID || registry.Active.Token != lease.Token {
+		return nil, errBackupConflict
+	}
+	active, err := a.openBackupQueueJob(rows, lease.ID, lease.Token)
+	if err != nil {
+		return nil, err
+	}
+	if active.Kind != "snapshot" || active.CancelRequested {
+		return nil, errBackupConflict
+	}
+	protected := map[string]struct{}{extra: {}}
 	for _, id := range registry.Pending {
-		job, _, err := a.backupReadJob(ctx, id)
+		job, err := a.openBackupQueueJob(rows, id, "")
 		if err != nil {
 			return nil, err
 		}
 		if job.Artifact.ID != "" {
 			protected[job.Artifact.ID] = struct{}{}
 		}
+	}
+	if !registry.Active.Until.After(a.now()) {
+		return nil, errBackupConflict
 	}
 	return protected, nil
 }
@@ -277,12 +290,12 @@ func (a *App) createBackupArtifact(ctx context.Context, lease backupLease, job b
 	// prune failure must not invalidate the just-published verified artifact.
 	// 排队中的 upload job 仍可能引用较旧的 artifact，因此按引用保护，不能只靠
 	// 保留份数大于 pending 上限（16）来避免 claim 时报 artifact_unavailable。
-	protected, err := a.backupProtectedArtifacts(ctx, entry.ID)
+	_, err = catalog.PruneWithProtection(ctx, a.config().BackupArtifactDir, 20, key, backupMaxBytes, func() (map[string]struct{}, error) {
+		return a.backupProtectedArtifacts(ctx, lease, entry.ID)
+	})
 	if err != nil {
-		// 读不出队列时宁可不清理，也不能删掉之后可能需要 claim 的源文件。
-		a.log.Warn("backup artifact retention skipped", "error", err)
-	} else {
-		catalog.PruneExcept(ctx, a.config().BackupArtifactDir, 20, protected, key, backupMaxBytes)
+		// Filesystem errors may include private catalog paths.
+		a.log.Warn("backup artifact retention incomplete", "job", lease.ID)
 	}
 	job, err = a.updateBackupCapture(ctx, lease, "uploading", &entry, nil)
 	if err != nil {

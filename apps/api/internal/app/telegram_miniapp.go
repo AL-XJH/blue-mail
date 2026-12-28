@@ -209,6 +209,7 @@ func (a *App) handleTelegramMiniAppSession(w http.ResponseWriter, r *http.Reques
 			respondError(w, http.StatusInternalServerError, "failed to create session")
 			return
 		}
+		a.auditAdminLogin(r, account, "telegram")
 		respondJSON(w, http.StatusOK, map[string]any{
 			"ok":   true,
 			"user": map[string]any{"id": account.ID, "email": account.Email, "displayName": account.DisplayName},

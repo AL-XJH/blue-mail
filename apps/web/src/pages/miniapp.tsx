@@ -1,4 +1,5 @@
 import {
+  type ComponentProps,
   lazy,
   memo,
   Suspense,
@@ -17,6 +18,8 @@ import { useMinSpin } from "@/lib/use-min-spin"
 import {
   ArrowLeft,
   Inbox,
+  LoaderCircle,
+  MailWarning,
   Paperclip,
   PenLine,
   RefreshCw,
@@ -26,17 +29,63 @@ import {
   X,
 } from "lucide-react"
 import { api, type MailMessage, type Mailbox } from "@/lib/api"
-import { splitEmails } from "@/lib/compose-address"
+import { mailFilterValues, type MailFilter } from "@/lib/mail-pagination"
+import { checkedMailPage, matchesMailDetail } from "@/lib/mail-validation"
+import { isPlausibleRecipient, splitEmails } from "@/lib/compose-address"
+import {
+  MAX_RECIPIENTS_PER_MESSAGE,
+  messageRecipientCount,
+  visibleBccAddresses,
+} from "@/lib/compose-recipients"
 import { ApiError, errorMessage as safeErrorMessage } from "@/lib/ui-errors"
 import { uiText, useLanguage } from "@/lib/language"
-import { ConfirmDialog } from "@/components/confirm-dialog"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
+import { Skeleton } from "@/components/ui/skeleton"
 import { Textarea } from "@/components/ui/textarea"
 import { NativeSelect } from "@/components/ui/native-select"
 
 const loadMessageBody = () => import("@/components/miniapp-message-body")
 const MiniAppMessageBody = lazy(loadMessageBody)
+const loadSendReceipt = () => import("@/lib/compose-receipts")
+
+// 写信时才预加载弹窗。分块下载失败不能让路由错误页卸载未发送的草稿。
+const DiscardDialog = lazy(() =>
+  import("@/components/confirm-dialog").then(
+    ({ ConfirmDialog }) => ({ default: ConfirmDialog }),
+    () => ({ default: InlineDiscard })
+  )
+)
+
+function InlineDiscard({
+  open,
+  title,
+  description,
+  cancelText,
+  confirmText,
+  onOpenChange,
+  onConfirm,
+}: ComponentProps<typeof import("@/components/confirm-dialog").ConfirmDialog>) {
+  if (!open) return null
+  return (
+    <section
+      role="alert"
+      className="shrink-0 space-y-3 border-t border-destructive/30 bg-card p-3 text-sm leading-6"
+    >
+      <p>
+        {uiText(title)} {description && uiText(description)}
+      </p>
+      <div className="flex flex-wrap gap-2 [&>button]:h-11 [&>button]:flex-1">
+        <Button type="button" onClick={() => onOpenChange(false)}>
+          {uiText(cancelText || "取消")}
+        </Button>
+        <Button type="button" variant="destructive" onClick={() => onConfirm()}>
+          {uiText(confirmText || "确认")}
+        </Button>
+      </div>
+    </section>
+  )
+}
 
 const GENERIC_ERROR_MESSAGE = safeErrorMessage(undefined)
 
@@ -67,15 +116,23 @@ declare global {
   }
 }
 
+const filterLabels: Record<MailFilter, string> = {
+  all: "全部",
+  unread: "未读",
+  starred: "星标",
+  attachments: "有附件",
+}
+
 type ListFolder = "Inbox" | "Sent"
 type ListAction = "initial" | "refresh" | { cursor: string }
 
 // WebView 桥接可能在切后台或关闭时断开。原生 UI 失败不能中断页面或丢掉草稿。
-function updateNativeUI(update: () => void) {
+function tryNativeUI<T>(action: () => T): T | undefined {
   try {
-    update()
+    return action()
   } catch {
     // 仍可使用页内返回按钮和放弃确认框。
+    return undefined
   }
 }
 
@@ -84,24 +141,32 @@ function useTelegramNavigation(showBack: boolean, protectDraft: boolean, onBack:
   const back = useEffectEvent(onBack)
   useLayoutEffect(() => {
     if (!showBack) return
-    const app = window.Telegram?.WebApp
-    const button = app?.BackButton
-    if (!button || !app?.isVersionAtLeast?.("6.1")) return
+    const button = tryNativeUI(() => {
+      const app = window.Telegram?.WebApp
+      const button = app?.BackButton
+      return button && app?.isVersionAtLeast?.("6.1") ? button : undefined
+    })
+    if (!button) return
     const handleClick = () => back()
-    updateNativeUI(() => button.onClick(handleClick))
-    updateNativeUI(() => button.show())
+    tryNativeUI(() => button.onClick(handleClick))
+    tryNativeUI(() => button.show())
     return () => {
-      updateNativeUI(() => button.offClick(handleClick))
-      updateNativeUI(() => button.hide())
+      tryNativeUI(() => button.offClick(handleClick))
+      tryNativeUI(() => button.hide())
     }
   }, [showBack])
 
   useLayoutEffect(() => {
     if (!protectDraft) return
-    const app = window.Telegram?.WebApp
-    if (!app?.isVersionAtLeast?.("6.2") || app.isClosingConfirmationEnabled) return
-    updateNativeUI(() => app.enableClosingConfirmation?.())
-    return () => updateNativeUI(() => app.disableClosingConfirmation?.())
+    const app = tryNativeUI(() => {
+      const app = window.Telegram?.WebApp
+      return app?.isVersionAtLeast?.("6.2") && !app.isClosingConfirmationEnabled ? app : undefined
+    })
+    if (!app) return
+    tryNativeUI(() => app.enableClosingConfirmation?.())
+    return () => {
+      tryNativeUI(() => app.disableClosingConfirmation?.())
+    }
   }, [protectDraft])
 }
 
@@ -119,13 +184,39 @@ type Draft = {
   clientToken: string
   mailboxId: string
   to: string
+  cc: string
+  bcc: string
   subject: string
   text: string
   inReplyTo?: string
   references?: string
 }
 
-const emptyDraft: Draft = { clientToken: "", mailboxId: "", to: "", subject: "", text: "" }
+const emptyDraft: Draft = {
+  clientToken: "",
+  mailboxId: "",
+  to: "",
+  cc: "",
+  bcc: "",
+  subject: "",
+  text: "",
+}
+const addressFields = ["to", "cc", "bcc"] as const
+const addressLabels = { to: "收件人", cc: "抄送", bcc: "密送" }
+
+function checkRecipients(to: string, cc: string, bcc: string) {
+  const fields = { to: splitEmails(to), cc: splitEmails(cc), bcc: splitEmails(bcc) }
+  const invalid = addressFields.find((field) => !fields[field].every(isPlausibleRecipient))
+  const count = messageRecipientCount(fields)
+  const problem = invalid
+    ? uiText("请检查{0}地址格式。", [addressLabels[invalid]])
+    : visibleBccAddresses(fields).length
+      ? uiText("密送地址也出现在收件人或抄送中，其他人可见。请移除重复地址。")
+      : count > MAX_RECIPIENTS_PER_MESSAGE
+        ? uiText("每封邮件最多可填写 {0} 个收件地址。", [MAX_RECIPIENTS_PER_MESSAGE])
+        : ""
+  return { fields, invalid, problem, ready: count > 0 && !problem }
+}
 
 function formatStamp(value?: string) {
   if (!value) return ""
@@ -151,28 +242,28 @@ const MiniAppMessageRow = memo(function MiniAppMessageRow({
 }: {
   message: MailMessage
   divider: boolean
-  onOpen: (id: string) => void
+  onOpen: (message: MailMessage) => void
 }) {
   const sender = senderLabel(message)
   return (
     <Button
       type="button"
       variant="ghost"
-      className={`h-auto w-full flex-col items-stretch justify-start gap-0 whitespace-normal rounded-none px-3 py-3 text-left font-normal active:scale-100 ${
-        divider ? "border-t border-border/50" : ""
-      } ${!message.isRead ? "bg-brand-soft/25 hover:bg-brand-soft/35" : ""}`}
-      onClick={() => onOpen(message.id)}
+      className={`h-auto w-full flex-col items-stretch justify-start gap-0 whitespace-normal rounded-none border-0 px-3 py-3 text-left font-normal focus-visible:ring-inset focus-visible:ring-offset-0 active:translate-y-0 active:scale-100 ${
+        divider ? "border-t border-border/75" : ""
+      } ${!message.isRead ? "bg-brand-soft/50 hover:bg-brand-soft/80" : ""}`}
+      onClick={() => onOpen(message)}
     >
       <div className="flex items-start gap-2.5">
         <span
           aria-hidden
-          className={`mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-lg text-xs font-semibold ${
-            message.isRead ? "bg-brand-soft text-brand" : "bg-brand text-brand-foreground"
+          className={`mt-0.5 flex size-9 shrink-0 items-center justify-center rounded-lg text-sm font-semibold ${
+            message.isRead ? "bg-muted text-muted-foreground" : "bg-brand-strong text-background"
           }`}
         >
           {senderInitial(sender)}
         </span>
-        <div className="min-w-0 flex-1 space-y-0.5">
+        <div className="min-w-0 flex-1 space-y-1">
           <div className="flex items-baseline gap-2">
             <span className="flex min-w-0 flex-1 items-center gap-1.5 text-sm">
               {!message.isRead ? (
@@ -182,7 +273,7 @@ const MiniAppMessageRow = memo(function MiniAppMessageRow({
                 {sender}
               </span>
               {message.isStarred ? (
-                <Star className="size-3 shrink-0 fill-[hsl(var(--star))] text-[hsl(var(--star))]" />
+                <Star className="size-3 shrink-0 fill-[hsl(var(--star))] text-warning-strong" />
               ) : null}
             </span>
             <span className="shrink-0 text-xs tabular-nums text-muted-foreground">
@@ -203,7 +294,7 @@ const MiniAppMessageRow = memo(function MiniAppMessageRow({
               <Paperclip className="size-3 shrink-0 text-muted-foreground" />
             ) : null}
           </div>
-          <p className="line-clamp-1 text-xs leading-relaxed text-muted-foreground">
+          <p className="truncate text-[13px] leading-5 text-muted-foreground">
             {message.snippet || uiText("（无摘要）")}
           </p>
         </div>
@@ -263,15 +354,18 @@ export function MiniAppPage() {
 function MiniAppError({ error, retry }: { error: string; retry: () => void }) {
   return (
     <div className="flex min-h-dvh items-center justify-center bg-background px-4">
-      <div className="w-full max-w-sm rounded-lg border border-border/60 bg-card p-6 text-center shadow-sm">
-        <span className="mx-auto flex size-11 items-center justify-center rounded-lg bg-brand-soft text-brand">
-          <Inbox className="size-5" />
+      <div
+        role="alert"
+        className="auth-card w-full min-w-0 max-w-sm rounded-lg border border-border/80 bg-card p-6 text-center"
+      >
+        <span className="mx-auto grid size-12 place-items-center rounded-lg border border-destructive/25 bg-destructive/10 text-destructive dark:text-rose-300">
+          <MailWarning aria-hidden="true" className="size-6" />
         </span>
         <p className="mt-3 text-base font-semibold">{uiText("打不开邮箱")}</p>
-        <p className="mt-1.5 text-xs leading-relaxed text-muted-foreground">
+        <p className="mt-2 text-sm leading-6 text-pretty wrap-anywhere text-muted-foreground">
           {error ? uiText(error) : uiText("没有找到可用的邮箱。")}
         </p>
-        <Button type="button" className="mt-5 h-10 w-full" onClick={retry}>
+        <Button type="button" className="mt-5 h-11 w-full" onClick={retry}>
           {uiText("重试")}
         </Button>
       </div>
@@ -280,7 +374,17 @@ function MiniAppError({ error, retry }: { error: string; retry: () => void }) {
 }
 
 // 输入留在搜索框内，提交时才查询服务器，避免每次键入都重绘长列表。
-function MiniAppSearch({ query, onSearch }: { query: string; onSearch: (value: string) => void }) {
+function MiniAppSearch({
+  query,
+  onSearch,
+  filter,
+  onFilter,
+}: {
+  query: string
+  onSearch: (value: string) => void
+  filter: MailFilter
+  onFilter: (value: MailFilter) => void
+}) {
   const [value, setValue] = useState(query)
   const input = useRef<HTMLInputElement>(null)
   const clear = () => {
@@ -301,6 +405,18 @@ function MiniAppSearch({ query, onSearch }: { query: string; onSearch: (value: s
       }}
     >
       <div className="flex items-center gap-1.5">
+        <NativeSelect
+          aria-label={uiText("筛选邮件")}
+          value={filter}
+          className={`h-10 w-[5.25rem] shrink-0 px-2 text-sm ${filter === "all" ? "bg-card" : "border-brand/40 bg-brand-soft text-brand-strong"}`}
+          onChange={(event) => onFilter(event.currentTarget.value as MailFilter)}
+        >
+          {mailFilterValues.map((value) => (
+            <option key={value} value={value}>
+              {uiText(filterLabels[value])}
+            </option>
+          ))}
+        </NativeSelect>
         <div className="relative min-w-0 flex-1">
           <Input
             ref={input}
@@ -311,7 +427,7 @@ function MiniAppSearch({ query, onSearch }: { query: string; onSearch: (value: s
             maxLength={256}
             enterKeyHint="search"
             autoComplete="off"
-            className="pr-9"
+            className="h-10 bg-card pr-10"
             onChange={(event) => {
               setValue(event.target.value)
               if (!event.target.value) onSearch("")
@@ -325,7 +441,7 @@ function MiniAppSearch({ query, onSearch }: { query: string; onSearch: (value: s
               type="button"
               variant="ghost"
               size="icon"
-              className="absolute right-0 top-0 size-9 text-muted-foreground"
+              className="absolute right-0 top-0 size-10 text-muted-foreground"
               aria-label={uiText("清除搜索")}
               onClick={clear}
             >
@@ -337,7 +453,7 @@ function MiniAppSearch({ query, onSearch }: { query: string; onSearch: (value: s
           type="submit"
           size="icon"
           variant="outline"
-          className="size-9"
+          className="size-10 text-brand-strong"
           aria-label={uiText("搜索")}
         >
           <Search className="size-4" />
@@ -358,7 +474,14 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
   const [view, setView] = useState<View>({ kind: "list" })
   const [mailboxes, setMailboxes] = useState<Mailbox[]>([])
   const [mailboxId, setMailboxId] = useState("")
-  const [messages, setMessages] = useState<MailMessage[]>([])
+  const [filter, setFilter] = useState<MailFilter>("all")
+  const [rows, setRows] = useState<MailMessage[]>([])
+  // 服务端负责整箱筛选。保留原页，读信后隐藏已读项，取消星标失败时原位恢复。
+  const messages = useMemo(() => {
+    if (filter === "unread") return rows.filter((item) => !item.isRead)
+    if (filter === "starred") return rows.filter((item) => item.isStarred)
+    return rows
+  }, [filter, rows])
   const [folder, setFolder] = useState<ListFolder>("Inbox")
   const [query, setQuery] = useState("")
   const [nextCursor, setNextCursor] = useState("")
@@ -374,6 +497,7 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
   const [bootAttempt, setBootAttempt] = useState(0)
   const [open, setOpen] = useState<MailMessage | null>(null)
   const [draft, setDraft] = useState(emptyDraft)
+  const [showCopies, setShowCopies] = useState(false)
   const [confirmDiscard, setConfirmDiscard] = useState(false)
   const sendingRef = useRef(false)
   const [sending, setSending] = useState(false)
@@ -384,8 +508,8 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
   useEffect(() => {
     const webApp = window.Telegram?.WebApp
     // 宿主桥接失效时，仍能用启动参数或 Cookie 加载邮箱。
-    updateNativeUI(() => webApp?.ready())
-    updateNativeUI(() => webApp?.expand())
+    tryNativeUI(() => webApp?.ready())
+    tryNativeUI(() => webApp?.expand())
     // 内置 Telegram SDK 仅识别 RGB/十六进制，6.9 之前的顶栏还只能使用主题键。
     const syncChromeColor = () => {
       try {
@@ -398,7 +522,7 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
       }
     }
     syncChromeColor()
-    updateNativeUI(() => webApp?.onEvent?.("themeChanged", syncChromeColor))
+    tryNativeUI(() => webApp?.onEvent?.("themeChanged", syncChromeColor))
     let cancelled = false
     const boot = async () => {
       try {
@@ -472,39 +596,45 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
     void boot()
     return () => {
       cancelled = true
-      updateNativeUI(() => webApp?.offEvent?.("themeChanged", syncChromeColor))
+      tryNativeUI(() => webApp?.offEvent?.("themeChanged", syncChromeColor))
     }
   }, [authenticate, bootAttempt, client, onReady])
 
   // 仅在写入期间保护星标。写入结束后发起的读请求可以看到其他客户端的更改。
   const pendingStars = useRef(new Map<string, { value: boolean }>())
   const [starring, setStarring] = useState<ReadonlySet<string>>(new Set())
-  const listRequest = useRef<AbortController | null>(null)
+  const listRequest = useRef<{ controller: AbortController; readIds: Set<string> } | null>(null)
   const loadMessages = useCallback(
     async (id: string, target: ListFolder, action: ListAction = "initial") => {
       const cursor = typeof action === "object" ? action.cursor : ""
       // 追加不能打断刷新或重复请求同一页。切换列表与刷新则可以抢占追加。
       if (!id || (cursor && listRequest.current)) return
-      listRequest.current?.abort()
+      listRequest.current?.controller.abort()
       const request = new AbortController()
-      listRequest.current = request
+      const readIds = new Set<string>()
+      listRequest.current = { controller: request, readIds }
       setListActivity(action)
       setMoreError("")
       setListError("")
       if (action === "initial") {
-        setMessages([])
+        setRows([])
         setNextCursor("")
       }
       try {
         // 浅拷贝保留在途写入的引用，即使请求返回前写入失败，也能读到回滚值。
         const starsAtStart = new Map(pendingStars.current)
-        const result = await api.messages(target, query, cursor, id, 50, "all", request.signal)
+        const result = await api.messages(target, query, cursor, id, 50, filter, request.signal)
         if (request.signal.aborted) return
-        const page = result.items.map((item) => {
+        const page = checkedMailPage(result, cursor, id).items.map((item) => {
           const star = pendingStars.current.get(item.id) ?? starsAtStart.get(item.id)
-          return star ? { ...item, isStarred: star.value } : item
+          if (!star && !readIds.has(item.id)) return item
+          return {
+            ...item,
+            isStarred: star?.value ?? item.isStarred,
+            isRead: item.isRead || readIds.has(item.id),
+          }
         })
-        setMessages((current) => {
+        setRows((current) => {
           if (!cursor) return page
           // 翻页有重叠时优先保留已有邮件的已读和星标状态。
           const seen = new Set(current.map((item) => item.id))
@@ -516,7 +646,7 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
             })
           )
         })
-        setNextCursor(result.nextCursor === cursor ? "" : result.nextCursor || "")
+        setNextCursor(result.nextCursor || "")
       } catch (err) {
         if (request.signal.aborted) return
         const message = errorMessage(err, "加载失败")
@@ -529,7 +659,7 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
         }
       }
     },
-    [query]
+    [filter, query]
   )
 
   // 提交新视图后，短内容已经把 scrollTop 夹到了顶部。因此离开列表的
@@ -551,13 +681,14 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
     if (mainRef.current) mainRef.current.scrollTop = 0
     void loadMessages(mailboxId, folder)
     return () => {
-      listRequest.current?.abort()
+      listRequest.current?.controller.abort()
     }
   }, [mailboxId, folder, loadMessages])
 
   const selectMailbox = (id: string) => {
     if (id === mailboxId) return
     setQuery("")
+    setFilter("all")
     setMailboxId(id)
   }
 
@@ -573,41 +704,65 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
     currentView.current = view
   }, [view])
   const detailRequest = useRef<AbortController | null>(null)
-  useEffect(() => () => detailRequest.current?.abort(), [])
-  const openMessage = useCallback(async (id: string) => {
-    listScrollRef.current = mainRef.current?.scrollTop ?? 0
-    // 刷新发起于打开之前，迟到的列表不能覆盖详情返回的已读和星标状态。
-    listRequest.current?.abort()
-    listRequest.current = null
-    setListActivity(null)
-    const star = pendingStars.current.get(id)
-    detailRequest.current?.abort()
-    const request = new AbortController()
-    detailRequest.current = request
-    setOpen(null)
-    setListError("")
-    setError("")
-    setView({ kind: "read", id })
-    try {
-      // 与详情请求并行加载沙箱阅读器，列表和写信无需下载正文依赖。
-      // 预加载失败时由 React.lazy 在实际渲染时处理。
-      void loadMessageBody().catch(() => {})
-      const message = await api.message(id, { signal: request.signal })
-      if (request.signal.aborted) return
-      const currentStar = pendingStars.current.get(id) ?? star
-      const flags = { isRead: message.isRead, isStarred: currentStar?.value ?? message.isStarred }
-      setOpen({ ...message, ...flags })
-      setMessages((current) =>
-        current.map((item) => (item.id === id ? { ...item, ...flags } : item))
-      )
-    } catch (err) {
-      if (request.signal.aborted) return
-      setListError(errorMessage(err, "打开邮件失败"))
-      setView({ kind: "list" })
-    } finally {
-      if (detailRequest.current === request) detailRequest.current = null
+  // 自有邮箱的未读详情可能写入已读状态。返回后只接收该回执，切换邮箱即取消。
+  const pendingReads = useRef(new Map<string, AbortController>())
+  useLayoutEffect(() => {
+    const reads = pendingReads.current
+    return () => {
+      detailRequest.current?.abort()
+      for (const request of reads.values()) request.abort()
+      reads.clear()
     }
+  }, [mailboxId])
+  const reconcileRead = useCallback((id: string) => {
+    // 同时刷新的列表可能是更早的快照，仅修正这一次请求。
+    listRequest.current?.readIds.add(id)
+    setRows((current) => current.map((item) => (item.id === id ? { ...item, isRead: true } : item)))
   }, [])
+  const openMessage = useCallback(
+    async ({ id, isRead }: MailMessage) => {
+      listScrollRef.current = mainRef.current?.scrollTop ?? 0
+      // 刷新发起于打开之前，迟到的列表不能覆盖详情返回的已读和星标状态。
+      listRequest.current?.controller.abort()
+      listRequest.current = null
+      setListActivity(null)
+      const star = pendingStars.current.get(id)
+      detailRequest.current?.abort()
+      pendingReads.current.get(id)?.abort()
+      const request = new AbortController()
+      if (!isRead && activeMailbox?.access !== "read") pendingReads.current.set(id, request)
+      detailRequest.current = request
+      setOpen(null)
+      setListError("")
+      setError("")
+      setView({ kind: "read", id })
+      try {
+        // 与详情请求并行加载沙箱阅读器，列表和写信无需下载正文依赖。
+        // 预加载失败时由 React.lazy 在实际渲染时处理。
+        void loadMessageBody().catch(() => {})
+        const message = await api.message(id, { signal: request.signal })
+        if (request.signal.aborted) return
+        if (!matchesMailDetail(message, { id, mailboxId }))
+          throw new Error("无法确认邮件所属邮箱，请刷新后重试。")
+        if (detailRequest.current !== request) {
+          if (message.isRead) reconcileRead(id)
+          return
+        }
+        const currentStar = pendingStars.current.get(id) ?? star
+        const flags = { isRead: message.isRead, isStarred: currentStar?.value ?? message.isStarred }
+        setOpen({ ...message, ...flags })
+        setRows((current) => current.map((item) => (item.id === id ? { ...item, ...flags } : item)))
+      } catch (err) {
+        if (request.signal.aborted || detailRequest.current !== request) return
+        setListError(errorMessage(err, "打开邮件失败"))
+        setView({ kind: "list" })
+      } finally {
+        if (pendingReads.current.get(id) === request) pendingReads.current.delete(id)
+        if (detailRequest.current === request) detailRequest.current = null
+      }
+    },
+    [mailboxId, activeMailbox?.access, reconcileRead]
+  )
 
   const toggleStar = async (message: MailMessage) => {
     const { id, isStarred } = message
@@ -618,7 +773,7 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
     const update = (value: boolean) => {
       const patch = (item: MailMessage) => (item.id === id ? { ...item, isStarred: value } : item)
       setOpen((current) => current && patch(current))
-      setMessages((current) => current.map(patch))
+      setRows((current) => current.map(patch))
     }
     setError("")
     update(star.value)
@@ -637,6 +792,8 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
   }
 
   const startCompose = (message?: MailMessage, to?: string) => {
+    // 写信时预取回执校验。弱网加载失败时，发送按钮仍可重试加载并保留草稿。
+    void loadSendReceipt().catch(() => {})
     // 从阅读页回复时沿用打开邮件前的位置。
     if (view.kind === "list") listScrollRef.current = mainRef.current?.scrollTop ?? 0
     // 和主站一样，一次写信共用一个幂等键。响应丢失后的重试由服务端重放，
@@ -651,6 +808,8 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
         sendableMailboxes[0]?.id ||
         "",
       to: to ?? "",
+      cc: "",
+      bcc: "",
       subject: message
         ? message.subject.toLowerCase().startsWith("re:")
           ? message.subject
@@ -663,13 +822,15 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
           ? [message.references, message.messageId].filter(Boolean).join(" ")
           : undefined,
     }
+    setShowCopies(false)
     setDraft(initial)
     setError(message && !to ? "无法确认回复地址，请核对后手动填写收件人。" : "")
     setView({ kind: "compose", initial })
   }
 
   const returnToList = () => {
-    detailRequest.current?.abort()
+    if (view.kind === "read" && !pendingReads.current.has(view.id)) detailRequest.current?.abort()
+    detailRequest.current = null
     setConfirmDiscard(false)
     setDraft(emptyDraft)
     setOpen(null)
@@ -682,7 +843,7 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
     view.kind === "compose" &&
     (!!error ||
       !!draft.text ||
-      draft.to !== view.initial.to ||
+      addressFields.some((field) => draft[field] !== view.initial[field]) ||
       draft.subject !== view.initial.subject ||
       draft.mailboxId !== view.initial.mailboxId)
   const handleBack = () => {
@@ -693,37 +854,48 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
   }
   useTelegramNavigation(view.kind !== "list", hasDraftChanges || sending, handleBack)
 
-  const recipients = useMemo(() => splitEmails(draft.to), [draft.to])
+  const recipients = useMemo(
+    () => checkRecipients(draft.to, draft.cc, draft.bcc),
+    [draft.to, draft.cc, draft.bcc]
+  )
   const sendDraft = async () => {
     const sender = sendableMailboxes.find((item) => item.id === draft.mailboxId)
-    if (!sender || recipients.length === 0 || sendingRef.current || confirmDiscard) return
+    if (!sender || !recipients.ready || sendingRef.current || confirmDiscard) return
+    const generation = authSessionGeneration()
+    const isCurrent = () => !!mainRef.current && generation === authSessionGeneration()
     sendingRef.current = true
     setError("")
     setSending(true)
     try {
-      await api.send({
+      const { matchesSentMessage } = await loadSendReceipt().catch(() => {
+        throw new Error("发送失败，请稍后重试。")
+      })
+      if (!isCurrent()) return
+      const payload = {
         clientToken: draft.clientToken,
         mailboxId: sender.id,
         from: sender.address,
-        to: recipients,
-        cc: [],
-        bcc: [],
+        ...recipients.fields,
         subject: draft.subject,
         text: draft.text,
         html: "",
         inReplyTo: draft.inReplyTo,
         references: draft.references,
         attachments: [],
-      })
+      }
+      const sent = await api.send(payload)
+      // 同主站一样，只有发件邮箱和所有收件人都匹配时才能清空草稿。
+      if (!matchesSentMessage(sent, payload))
+        throw new Error("无法确认发送结果，请先检查已发送邮件。")
       // 投递可以在离开页面后完成，但不能在列表清理后重新发起请求或触发震动。
-      if (!mainRef.current) return
+      if (!isCurrent()) return
       impact("medium")
       selectMailbox(sender.id)
       returnToList()
       // 更换发件邮箱时由 mailboxId 的 effect 加载一次。
       if (sender.id === mailboxId) void loadMessages(sender.id, folder, "refresh")
     } catch (err) {
-      setError(errorMessage(err, "发送失败"))
+      if (isCurrent()) setError(errorMessage(err, "发送失败"))
     } finally {
       sendingRef.current = false
       setSending(false)
@@ -733,9 +905,12 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
   if (booting) {
     return (
       <div className="flex min-h-dvh items-center justify-center bg-background px-4 text-foreground">
-        <div className="flex flex-col items-center gap-3 text-sm text-muted-foreground">
-          <span className="flex size-11 items-center justify-center rounded-lg bg-brand-soft text-brand">
-            <RefreshCw className="size-4 animate-spin" />
+        <div
+          role="status"
+          className="flex flex-col items-center gap-3 text-sm text-muted-foreground"
+        >
+          <span className="flex size-11 items-center justify-center rounded-lg bg-brand-soft text-brand-strong">
+            <LoaderCircle aria-hidden="true" className="size-5 motion-safe:animate-spin" />
           </span>
           {uiText("正在打开邮箱…")}
         </div>
@@ -764,7 +939,7 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
       // 优先用客户端注入的稳定视口高度，老客户端退回 100dvh。
       style={{ height: "var(--tg-viewport-stable-height, 100dvh)" }}
     >
-      <header className="z-10 shrink-0 border-b border-border/60 bg-background/90 backdrop-blur">
+      <header className="z-10 shrink-0 border-b border-border/80 bg-background">
         <div className="flex items-center gap-2.5 px-3 py-2.5">
           {view.kind !== "list" ? (
             <Button
@@ -779,8 +954,12 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
               <ArrowLeft className="size-4" />
             </Button>
           ) : (
-            <span className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-brand-soft text-brand">
-              <Inbox className="size-4" />
+            <span className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-brand-soft text-brand-strong">
+              {folder === "Sent" ? (
+                <Send aria-hidden="true" className="size-5" />
+              ) : (
+                <Inbox aria-hidden="true" className="size-5" />
+              )}
             </span>
           )}
           <div className="min-w-0 flex-1">
@@ -793,66 +972,74 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
                     ? uiText("已发送")
                     : uiText("收件箱")}
             </h1>
-            {view.kind === "list" && activeMailbox ? (
-              <p className="truncate text-xs text-muted-foreground">{activeMailbox.address}</p>
+            {view.kind === "list" && mailboxes.length > 1 ? (
+              <NativeSelect
+                value={mailboxId}
+                onChange={(event) => selectMailbox(event.currentTarget.value)}
+                className="mt-1 h-9 max-w-sm bg-card px-2 text-sm font-medium"
+                aria-label={uiText("选择邮箱")}
+              >
+                <MailboxOptions items={mailboxes} />
+              </NativeSelect>
+            ) : view.kind === "list" && activeMailbox ? (
+              <p className="mt-0.5 truncate text-xs text-muted-foreground">
+                {activeMailbox.address}
+              </p>
             ) : null}
           </div>
           {view.kind === "list" ? (
-            <div className="flex shrink-0 items-center gap-1.5">
-              {mailboxes.length > 1 ? (
-                <NativeSelect
-                  value={mailboxId}
-                  onChange={(event) => selectMailbox(event.currentTarget.value)}
-                  className="h-8 max-w-[8.5rem] text-xs font-medium"
-                  aria-label={uiText("选择邮箱")}
-                >
-                  <MailboxOptions items={mailboxes} />
-                </NativeSelect>
-              ) : null}
+            <div className="flex shrink-0 items-center">
               <Button
                 type="button"
                 variant="outline"
                 size="icon"
-                className="size-8"
+                className="size-10"
                 disabled={listActivity === "initial" || refreshing}
                 onClick={() => void loadMessages(mailboxId, folder, "refresh")}
                 aria-label={uiText("刷新")}
               >
-                <RefreshCw className={refreshSpin ? "size-3.5 animate-spin" : "size-3.5"} />
+                <RefreshCw
+                  className={refreshSpin ? "size-3.5 motion-safe:animate-spin" : "size-3.5"}
+                />
               </Button>
             </div>
           ) : null}
         </div>
-        {view.kind === "list" ? (
-          <div className="px-3 pb-2.5">
-            <div className="flex rounded-lg border border-border/60 bg-muted/60 p-0.5">
-              {(["Inbox", "Sent"] as ListFolder[]).map((item) => (
-                <Button
-                  key={item}
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  aria-pressed={folder === item}
-                  className={
-                    folder === item
-                      ? "h-auto flex-1 rounded-md bg-card px-3 py-1.5 text-xs font-medium text-foreground shadow-sm hover:bg-card"
-                      : "h-auto flex-1 rounded-md px-3 py-1.5 text-xs text-muted-foreground hover:bg-card/60"
-                  }
-                  onClick={() => setFolder(item)}
-                >
-                  {uiText(item === "Inbox" ? "收件箱" : "已发送")}
-                </Button>
-              ))}
-            </div>
-            <MiniAppSearch key={mailboxId + folder} query={query} onSearch={setQuery} />
+        {/* 读信和写信期间保留同一列表的搜索输入，切换邮箱或文件夹时由 key 重置。 */}
+        <div hidden={view.kind !== "list"} className="px-3 pb-2.5">
+          <div className="flex rounded-lg border border-border/80 bg-muted/70 p-0.5">
+            {(["Inbox", "Sent"] as ListFolder[]).map((item) => (
+              <Button
+                key={item}
+                type="button"
+                variant="ghost"
+                size="sm"
+                aria-pressed={folder === item}
+                className={
+                  folder === item
+                    ? "h-9 flex-1 border-brand/20 bg-card text-sm font-semibold text-brand-strong shadow-[var(--control-shadow)] hover:bg-card hover:text-brand-strong dark:bg-brand-soft dark:hover:bg-brand-soft"
+                    : "h-9 flex-1 text-sm text-muted-foreground hover:bg-card/60"
+                }
+                onClick={() => setFolder(item)}
+              >
+                {uiText(item === "Inbox" ? "收件箱" : "已发送")}
+              </Button>
+            ))}
           </div>
-        ) : null}
+          <MiniAppSearch
+            key={mailboxId + folder}
+            query={query}
+            onSearch={setQuery}
+            filter={filter}
+            onFilter={setFilter}
+          />
+        </div>
       </header>
 
       {visibleError ? (
         <p
           role="alert"
-          className="mx-3 mt-2 shrink-0 rounded-lg border border-destructive/25 bg-destructive/5 px-3 py-2 text-xs leading-relaxed text-destructive"
+          className="mx-3 mt-2 shrink-0 rounded-lg border border-destructive/25 bg-destructive/5 px-3 py-2 text-sm leading-6 wrap-anywhere text-destructive dark:text-rose-300"
         >
           {uiText(visibleError)}
         </p>
@@ -860,24 +1047,34 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
 
       <main
         ref={mainRef}
-        className="min-h-0 flex-1 overflow-y-scroll overscroll-contain px-3 py-3 [-ms-overflow-style:none] [scrollbar-gutter:stable] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+        className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-3 py-3 [-ms-overflow-style:none] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
       >
         {view.kind === "list" ? (
           listActivity === "initial" || (refreshing && !messages.length && !nextCursor) ? (
-            <div className="overflow-hidden rounded-lg border border-border/60 bg-card shadow-sm">
+            <div
+              role="status"
+              aria-busy="true"
+              className="overflow-hidden rounded-lg border border-border/80 bg-card shadow-[var(--panel-shadow)]"
+            >
+              <span className="sr-only">{uiText("加载中…")}</span>
               {[0, 1, 2, 3, 4].map((index) => (
                 <div
                   key={index}
-                  className={`flex gap-2.5 px-3 py-3 ${index > 0 ? "border-t border-border/50" : ""}`}
+                  aria-hidden="true"
+                  className={`flex items-start gap-2.5 px-3 py-3 ${index > 0 ? "border-t border-border/75" : ""}`}
                 >
-                  <div className="size-8 shrink-0 animate-pulse rounded-lg bg-muted" />
-                  <div className="min-w-0 flex-1 space-y-2">
-                    <div className="flex items-center justify-between gap-3">
-                      <div className="h-3 w-24 animate-pulse rounded bg-muted" />
-                      <div className="h-2.5 w-10 animate-pulse rounded bg-muted" />
+                  <Skeleton className="mt-0.5 size-9 shrink-0" />
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <div className="flex h-5 items-center justify-between gap-3">
+                      <Skeleton className="h-3 w-2/5" />
+                      <Skeleton className="h-3 w-16" />
                     </div>
-                    <div className="h-3 w-3/4 animate-pulse rounded bg-muted" />
-                    <div className="h-2.5 w-1/2 animate-pulse rounded bg-muted" />
+                    <div className="flex h-5 items-center">
+                      <Skeleton className="h-3 w-3/4" />
+                    </div>
+                    <div className="flex h-5 items-center">
+                      <Skeleton className="h-3 w-1/2" />
+                    </div>
                   </div>
                 </div>
               ))}
@@ -893,21 +1090,39 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
             </Button>
           ) : messages.length === 0 && !nextCursor ? (
             <div className="flex flex-col items-center rounded-lg border border-dashed border-border/70 bg-card/60 px-4 py-16 text-center">
-              <span className="flex size-11 items-center justify-center rounded-lg bg-muted text-muted-foreground">
-                <Inbox className="size-4" />
+              <span className="grid size-12 place-items-center rounded-lg border border-brand/15 bg-brand-soft text-brand-strong">
+                {query || filter !== "all" ? (
+                  <Search aria-hidden="true" className="size-5" />
+                ) : folder === "Sent" ? (
+                  <Send aria-hidden="true" className="size-5" />
+                ) : (
+                  <Inbox aria-hidden="true" className="size-5" />
+                )}
               </span>
               <p className="mt-3 text-sm font-medium">
                 {uiText(
-                  query
-                    ? "当前搜索没有匹配的邮件"
-                    : folder === "Sent"
-                      ? "已发送是空的"
-                      : "收件箱是空的"
+                  filter !== "all"
+                    ? "没有符合筛选条件的邮件"
+                    : query
+                      ? "当前搜索没有匹配的邮件"
+                      : folder === "Sent"
+                        ? "已发送是空的"
+                        : "收件箱是空的"
                 )}
               </p>
+              {filter !== "all" && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  className="mt-3"
+                  onClick={() => setFilter("all")}
+                >
+                  {uiText("清除筛选")}
+                </Button>
+              )}
             </div>
-          ) : (
-            <div className="overflow-hidden rounded-lg border border-border/60 bg-card shadow-sm">
+          ) : messages.length > 0 ? (
+            <div className="overflow-hidden rounded-lg border border-border/80 bg-card shadow-[var(--panel-shadow)]">
               {messages.map((message, index) => (
                 <MiniAppMessageRow
                   key={message.id}
@@ -917,13 +1132,13 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
                 />
               ))}
             </div>
-          )
+          ) : null
         ) : null}
 
         {view.kind === "list" && nextCursor ? (
           <div className="mt-3 space-y-2 text-center">
             {moreError ? (
-              <p role="alert" className="text-xs text-destructive">
+              <p role="alert" className="text-sm text-destructive dark:text-rose-300">
                 {uiText(moreError)}
               </p>
             ) : null}
@@ -941,24 +1156,27 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
 
         {view.kind === "read" ? (
           !open ? (
-            <div className="flex flex-col items-center gap-3 py-16 text-sm text-muted-foreground">
-              <span className="flex size-11 items-center justify-center rounded-lg bg-brand-soft text-brand">
-                <RefreshCw className="size-4 animate-spin" />
+            <div
+              role="status"
+              className="flex flex-col items-center gap-3 py-16 text-sm text-muted-foreground"
+            >
+              <span className="flex size-11 items-center justify-center rounded-lg bg-brand-soft text-brand-strong">
+                <LoaderCircle aria-hidden="true" className="size-5 motion-safe:animate-spin" />
               </span>
               {uiText("加载中…")}
             </div>
           ) : (
-            <article className="overflow-hidden rounded-lg border border-border/60 bg-card shadow-sm">
+            <article className="overflow-hidden rounded-lg border border-border/80 bg-card shadow-[var(--panel-shadow)]">
               <div className="border-b border-border/60 px-3.5 py-3">
                 <div className="flex items-start gap-2">
-                  <h2 className="min-w-0 flex-1 break-words text-base font-semibold leading-snug">
+                  <h2 className="min-w-0 flex-1 wrap-anywhere text-lg font-semibold leading-snug">
                     {open.subject || uiText("(无主题)")}
                   </h2>
                   <Button
                     type="button"
                     variant="outline"
                     size="icon"
-                    className="size-8 shrink-0"
+                    className="size-10 shrink-0"
                     disabled={starring.has(open.id) || activeMailbox?.access === "read"}
                     onClick={() => void toggleStar(open)}
                     aria-label={uiText("星标")}
@@ -967,18 +1185,18 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
                     <Star
                       className={
                         open.isStarred
-                          ? "size-4 fill-[hsl(var(--star))] text-[hsl(var(--star))]"
+                          ? "size-4 fill-[hsl(var(--star))] text-warning-strong"
                           : "size-4 text-muted-foreground"
                       }
                     />
                   </Button>
                 </div>
                 <div className="mt-3 flex items-center gap-2">
-                  <span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-brand-soft text-xs font-semibold text-brand">
+                  <span className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-brand-soft text-sm font-semibold text-brand-strong">
                     {senderInitial(senderLabel(open))}
                   </span>
                   <div className="min-w-0 flex-1">
-                    <p className="truncate text-xs font-medium">{senderLabel(open)}</p>
+                    <p className="truncate text-sm font-medium">{senderLabel(open)}</p>
                     <p className="truncate text-xs text-muted-foreground">{open.from}</p>
                   </div>
                   <span className="shrink-0 text-xs tabular-nums text-muted-foreground">
@@ -988,9 +1206,12 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
               </div>
               <Suspense
                 fallback={
-                  <p role="status" className="p-3 text-sm">
-                    {uiText("加载中…")}
-                  </p>
+                  <div role="status" className="min-h-44 space-y-3 p-4">
+                    <span className="sr-only">{uiText("加载中…")}</span>
+                    <Skeleton className="h-4 w-1/3" />
+                    <Skeleton className="h-4 w-full" />
+                    <Skeleton className="h-4 w-3/4" />
+                  </div>
                 }
               >
                 <MiniAppMessageBody
@@ -1004,8 +1225,8 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
         ) : null}
 
         {view.kind === "compose" ? (
-          <div className="space-y-3.5 rounded-lg border border-border/60 bg-card p-3.5 shadow-sm">
-            <label className="block text-xs font-medium text-muted-foreground">
+          <div className="space-y-4 rounded-lg border border-border/80 bg-card p-3.5 shadow-[var(--panel-shadow)]">
+            <label className="block text-sm font-medium text-foreground transition-colors focus-within:text-brand-strong">
               {uiText("发件人")}
               <span className="mt-1.5 flex items-center">
                 <NativeSelect
@@ -1022,26 +1243,66 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
                 </NativeSelect>
               </span>
               {draftMailbox ? (
-                <span className="mt-1 block text-xs font-normal text-muted-foreground">
+                <span className="mt-1 block wrap-anywhere text-xs leading-5 font-normal text-muted-foreground">
                   {uiText("从 {0} 发出", [draftMailbox.address])}
                 </span>
               ) : null}
             </label>
-            <label className="block text-xs font-medium text-muted-foreground">
-              {uiText("收件人")}
-              <Input
-                className="mt-1.5 h-11 px-2.5 text-base text-foreground"
-                value={draft.to}
-                disabled={sending}
-                onChange={(event) =>
-                  setDraft((current) => ({ ...current, to: event.target.value }))
-                }
-                inputMode="email"
-                autoComplete="email"
-                placeholder="name@example.com"
-              />
-            </label>
-            <label className="block text-xs font-medium text-muted-foreground">
+            <div className="space-y-2">
+              {addressFields.map(
+                (field) =>
+                  (field === "to" || showCopies) && (
+                    <div key={field}>
+                      <div className="flex items-center justify-between gap-2">
+                        <label htmlFor={`mini-${field}`} className="text-sm font-medium">
+                          {uiText(addressLabels[field])}
+                        </label>
+                        {field === "to" && !draft.cc && !draft.bcc && (
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="sm"
+                            className="text-brand-strong"
+                            disabled={sending}
+                            aria-expanded={showCopies}
+                            onClick={() => setShowCopies((value) => !value)}
+                          >
+                            {uiText(showCopies ? "收起抄送 / 密送" : "抄送 / 密送")}
+                          </Button>
+                        )}
+                      </div>
+                      <Input
+                        id={`mini-${field}`}
+                        name={field}
+                        className="mt-1.5 h-11 px-2.5 text-base text-foreground"
+                        value={draft[field]}
+                        disabled={sending}
+                        aria-invalid={recipients.invalid === field}
+                        aria-describedby={recipients.problem ? "mini-recipient-problem" : undefined}
+                        onChange={(event) => {
+                          const value = event.currentTarget.value
+                          setDraft((current) => ({ ...current, [field]: value }))
+                        }}
+                        inputMode="email"
+                        autoComplete={field === "to" ? "email" : "off"}
+                        autoCapitalize="none"
+                        spellCheck={false}
+                        placeholder="name@example.com"
+                      />
+                    </div>
+                  )
+              )}
+              {recipients.problem && (
+                <p
+                  role="status"
+                  id="mini-recipient-problem"
+                  className="text-sm leading-6 text-destructive dark:text-rose-300"
+                >
+                  {recipients.problem}
+                </p>
+              )}
+            </div>
+            <label className="block text-sm font-medium text-foreground transition-colors focus-within:text-brand-strong">
               {uiText("主题")}
               <Input
                 className="mt-1.5 h-11 px-2.5 text-base text-foreground"
@@ -1055,7 +1316,7 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
                 }
               />
             </label>
-            <label className="block text-xs font-medium text-muted-foreground">
+            <label className="block text-sm font-medium text-foreground transition-colors focus-within:text-brand-strong">
               {uiText("正文")}
               <Textarea
                 className="mt-1.5 min-h-44 resize-y px-2.5 py-2 text-base leading-6 text-foreground"
@@ -1071,23 +1332,38 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
       </main>
 
       {view.kind === "compose" ? (
-        <ConfirmDialog
-          open={confirmDiscard}
-          onOpenChange={setConfirmDiscard}
-          title="放弃这封邮件？"
-          description="返回列表后，当前填写的内容将丢失。"
-          cancelText="继续编辑"
-          confirmText="放弃编辑"
-          destructive
-          onConfirm={returnToList}
-        />
+        <Suspense
+          fallback={
+            <InlineDiscard
+              open={confirmDiscard}
+              onOpenChange={setConfirmDiscard}
+              title="放弃这封邮件？"
+              description="返回列表后，当前填写的内容将丢失。"
+              cancelText="继续编辑"
+              confirmText="放弃编辑"
+              destructive
+              onConfirm={returnToList}
+            />
+          }
+        >
+          <DiscardDialog
+            open={confirmDiscard}
+            onOpenChange={setConfirmDiscard}
+            title="放弃这封邮件？"
+            description="返回列表后，当前填写的内容将丢失。"
+            cancelText="继续编辑"
+            confirmText="放弃编辑"
+            destructive
+            onConfirm={returnToList}
+          />
+        </Suspense>
       ) : null}
 
       {view.kind === "list" && sendableMailboxes.length > 0 ? (
         <div className="shrink-0 border-t border-border/60 bg-background/95 px-3 pt-2.5 pb-[calc(0.75rem+max(env(safe-area-inset-bottom),var(--tg-safe-area-inset-bottom,0px)))] backdrop-blur">
           <Button
             type="button"
-            className="h-11 w-full gap-1.5 text-sm font-medium shadow-sm"
+            className="h-11 w-full gap-2 bg-brand-strong text-base font-semibold text-background hover:bg-brand-strong/90 active:bg-brand-strong/90"
             onClick={() => startCompose()}
           >
             <PenLine className="size-4" /> {uiText("写信")}
@@ -1099,11 +1375,16 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
         <div className="shrink-0 border-t border-border/60 bg-background/95 px-3 pt-2.5 pb-[calc(0.75rem+max(env(safe-area-inset-bottom),var(--tg-safe-area-inset-bottom,0px)))] backdrop-blur">
           <Button
             type="button"
-            className="h-11 w-full gap-1.5 text-sm font-medium shadow-sm"
-            disabled={sending || recipients.length === 0 || !draftMailbox}
+            className="h-11 w-full gap-2 bg-brand-strong text-base font-semibold text-background hover:bg-brand-strong/90 active:bg-brand-strong/90 disabled:border-border disabled:bg-muted disabled:text-muted-foreground disabled:opacity-100 disabled:shadow-none"
+            disabled={sending || confirmDiscard || !recipients.ready || !draftMailbox}
             onClick={() => void sendDraft()}
           >
-            <Send className="size-4" /> {uiText(sending ? "发送中…" : "发送")}
+            {sending ? (
+              <LoaderCircle aria-hidden="true" className="motion-safe:animate-spin" />
+            ) : (
+              <Send className="size-4" />
+            )}{" "}
+            {uiText(sending ? "发送中…" : "发送")}
           </Button>
         </div>
       ) : null}

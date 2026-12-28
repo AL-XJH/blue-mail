@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 	"unicode"
 
 	"blue-mail-api/internal/backup/storage"
@@ -29,26 +30,30 @@ func runFetchWithDownloader(ctx context.Context, args []string, stdout, stderr i
 	flags.SetOutput(io.Discard)
 	configFile := flags.String("config", "", "JSON destination config containing credential environment references")
 	destinationID := flags.String("destination", "", "one configured destination ID")
-	objectKey := flags.String("object-key", "", "object key or Drive file ID from the upload report")
-	receipt := flags.String("expected-sha256", "", "ciphertext SHA-256 from a separately trusted receipt")
-	indexFile := flags.String("recovery-index-file", "", "authenticated bundle from discover, instead of --expected-sha256")
-	indexKeyEnv := flags.String("index-key-env", "", "environment reference for original recovery index authentication key")
+	var lookup indexLookup
+	lookup.register(flags)
+	receipt := registerExpectedSHA256(flags)
 	output := flags.String("out", "", "new encrypted output file (parent directory must exist)")
 	networkPolicyEnv := flags.String("network-policy-env", "", "explicit environment reference for a deployment host/port/private-IP allowlist; default public-only")
 	opts := storage.DefaultOptions()
+	registerExpectedBytes(flags, &opts.ExpectedDownloadBytes)
 	flags.Int64Var(&opts.MaxBytes, "max-bytes", opts.MaxBytes, "maximum ciphertext bytes (up to 5 GiB)")
 	if err := flags.Parse(args); err != nil {
-		return errors.New("invalid fetch arguments; use documented flags and environment references only")
+		return errors.New("invalid fetch arguments; use fetch --help for options")
 	}
-	indexed := *indexFile != "" || *indexKeyEnv != ""
-	if flags.NArg() != 0 || *configFile == "" || *destinationID == "" || *objectKey == "" || !indexed && *receipt == "" || indexed && (*indexFile == "" || *indexKeyEnv == "" || *receipt != "") || *output == "" {
-		return errors.New("fetch requires --config, --destination, --object-key, --out and either --expected-sha256 or both --recovery-index-file and --index-key-env; no positional arguments")
+	if !lookup.validAsOf() {
+		return errors.New("use --as-of with --original-destination only, without other selectors")
+	}
+	indexed := lookup.valid() && *receipt == "" && opts.ExpectedDownloadBytes == 0
+	manual := lookup.asOf.IsZero() && lookup.object != "" && *receipt != "" && lookup.bundle == "" && lookup.keyEnv == "" && lookup.source == "" && lookup.digest == ""
+	if flags.NArg() != 0 || *configFile == "" || *destinationID == "" || *output == "" || (!manual && !indexed) {
+		return errors.New("fetch requires --config, --destination, --out and either --object-key with --expected-sha256 [--expected-bytes] or --recovery-index-file and --index-key-env with --object-key, --sha256 or --as-of and --original-destination")
 	}
 	want, err := hex.DecodeString(*receipt)
 	if !indexed && (err != nil || len(want) != sha256.Size) {
 		return errors.New("invalid trusted ciphertext SHA-256 receipt")
 	}
-	if opts.MaxBytes < 1 || opts.MaxBytes > storage.MaxUploadBytes {
+	if opts.MaxBytes < 1 || opts.MaxBytes > storage.MaxUploadBytes || opts.ExpectedDownloadBytes > opts.MaxBytes {
 		return errors.New("invalid fetch size limit")
 	}
 	if err := ctx.Err(); err != nil {
@@ -77,36 +82,14 @@ func runFetchWithDownloader(ctx context.Context, args []string, stdout, stderr i
 		return errors.New("cannot resolve fetch output")
 	}
 	canonicalOutput := filepath.Join(parent, filepath.Base(*output))
-	file, err := os.Open(*configFile)
+	selected, err := discoveryDestination(*configFile, *destinationID, networkPolicy)
 	if err != nil {
-		return errors.New("cannot open destination config")
+		return err
 	}
-	cfg, configErr := storage.DecodeConfigWithNetworkPolicy(file, networkPolicy)
-	closeErr := file.Close()
-	if configErr != nil {
-		return configErr
-	}
-	if closeErr != nil {
-		return errors.New("cannot close destination config")
-	}
-	var selected *storage.Destination
-	for i := range cfg.Destinations {
-		if cfg.Destinations[i].ID == *destinationID {
-			selected = &cfg.Destinations[i]
-			break
-		}
-	}
-	if selected == nil {
-		return errors.New("fetch destination is not configured")
-	}
-	expectedBytes := int64(0)
+	var completedAt time.Time
+	objectKey := lookup.object
 	if indexed {
-		key, err := backupIndexKeyFromEnv(*indexKeyEnv)
-		if err != nil {
-			return err
-		}
-		defer clear(key)
-		entry, err := readDiscoverySelection(*indexFile, *selected, *objectKey, key)
+		entry, err := lookup.lookup(ctx, *selected)
 		if err != nil {
 			return err
 		}
@@ -114,11 +97,16 @@ func runFetchWithDownloader(ctx context.Context, args []string, stdout, stderr i
 		if err != nil || len(want) != sha256.Size || entry.Bytes > opts.MaxBytes {
 			return errors.New("selected recovery index exceeds fetch limits")
 		}
-		expectedBytes, opts.MaxBytes = entry.Bytes, entry.Bytes
+		completedAt = entry.CompletedAt
+		objectKey = entry.ObjectKey
+		opts.ExpectedDownloadBytes = entry.Bytes
 		// Google media metadata belongs to the original destination identity.
 		// Authentication bound that identity and folder; a new instance's UI ID
 		// must not be substituted for the source binding during recovery.
 		selected.ID = entry.DestinationID
+	}
+	if opts.ExpectedDownloadBytes > 0 {
+		opts.MaxBytes = opts.ExpectedDownloadBytes
 	}
 	credentials, err := fetchCredentials(*selected)
 	if err != nil {
@@ -129,7 +117,7 @@ func runFetchWithDownloader(ctx context.Context, args []string, stdout, stderr i
 	}
 	// A selected disabled destination may be read for recovery without enabling
 	// automatic backups or changing its persisted state. Only this ID is used.
-	verified, err := download(ctx, *selected, *objectKey, hex.EncodeToString(want), canonicalOutput, opts, credentials)
+	verified, err := download(ctx, *selected, objectKey, hex.EncodeToString(want), canonicalOutput, opts, credentials)
 	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -138,13 +126,32 @@ func runFetchWithDownloader(ctx context.Context, args []string, stdout, stderr i
 		// not part of CLI diagnostics, even if an adapter ever returns them.
 		return errors.New("cannot fetch and verify encrypted backup; no verified download was reported")
 	}
-	if !strings.EqualFold(verified.SHA256, hex.EncodeToString(want)) || verified.Bytes < 1 || verified.Bytes > opts.MaxBytes || expectedBytes > 0 && verified.Bytes != expectedBytes {
+	if !strings.EqualFold(verified.SHA256, hex.EncodeToString(want)) || verified.Bytes < 1 || verified.Bytes > opts.MaxBytes || opts.ExpectedDownloadBytes > 0 && verified.Bytes != opts.ExpectedDownloadBytes {
 		return errors.New("fetch transport returned an invalid verification receipt")
 	}
-	if _, err := fmt.Fprintf(stdout, "Encrypted file verified: bytes=%d sha256=%s\nUse restore with an independently held recovery key to a NEW staging directory; this is NOT a production overwrite.\n", verified.Bytes, strings.ToLower(verified.SHA256)); err != nil {
+	var stamp string
+	if !lookup.asOf.IsZero() {
+		stamp = completedAt.UTC().Format(time.RFC3339Nano)
+	}
+	if _, err := io.WriteString(stdout, fetchReceipt(verified, stamp, isReportTerminal(stdout))); err != nil {
 		return errors.New("verified encrypted file was published, but its receipt could not be written")
 	}
 	return nil
+}
+
+func fetchReceipt(receipt storage.DownloadReceipt, uploadCompletedAt string, terminal bool) string {
+	digest := strings.ToLower(receipt.SHA256)
+	if terminal {
+		return "Encrypted file verified\n" +
+			fmt.Sprintf("  Ciphertext bytes          %d\n", receipt.Bytes) +
+			recoveryUploadTimeRow(uploadCompletedAt) +
+			"\nVerified ciphertext digest\nsha256=" + digest + "\n\n" +
+			"Next step\n" +
+			"  Use backup restore with a separately held key or password file.\n" +
+			"  Choose a new staging directory to leave production unchanged.\n"
+	}
+	return recoveryUploadTimePrefix(uploadCompletedAt) +
+		fmt.Sprintf("Encrypted file verified: bytes=%d sha256=%s\nUse restore with an independently held recovery key to a NEW staging directory; this is NOT a production overwrite.\n", receipt.Bytes, digest)
 }
 
 func fetchCredentials(d storage.Destination) (storage.Credentials, error) {

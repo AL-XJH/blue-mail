@@ -75,3 +75,24 @@ func TestAdminMessagesFolderFilterCoversExternalMirrorFolders(t *testing.T) {
 		t.Fatalf("invalid cursor code=%d, want %d", code, http.StatusBadRequest)
 	}
 }
+
+func TestAdminMessageDetailReadFailure(t *testing.T) {
+	a, admin, box := newAdminPaginationTest(t)
+	folder, err := a.ensureFolder(t.Context(), box.ID, "Detail")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := insertAdminPaginationMessages(t, a, box.ID, folder, a.now(), 1, "detail")[0]
+	const base = "/api/admin/messages/"
+	if code := admin.do("GET", base+id, nil, nil); code != 200 {
+		t.Fatal(code)
+	}
+	if _, err := a.db.Exec("UPDATE messages SET size_bytes='bad' WHERE id=?", id); err != nil {
+		t.Fatal(err)
+	}
+	for key, want := range map[string]int{id: 500, "missing": 404} {
+		if code := admin.do("GET", base+key, nil, nil); code != want {
+			t.Errorf("status=%d want=%d", code, want)
+		}
+	}
+}

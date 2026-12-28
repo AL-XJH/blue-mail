@@ -243,18 +243,21 @@ func (a *App) collectionTargetInUseWith(ctx context.Context, db dbQueryer, kind,
 	return errCollectionTargetInUse
 }
 
+const collectionAliasTargetSQL = "SELECT 1 FROM domain_collections c JOIN mailboxes m ON m.id=c.target_mailbox_id WHERE m.address=? LIMIT 1"
+
 func (a *App) collectionAliasAllowed(ctx context.Context, source, destination string, enabled bool) error {
 	if !enabled || strings.EqualFold(source, destination) {
 		return nil
 	}
-	var n int
-	if err := a.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM domain_collections c JOIN mailboxes m ON m.id=c.target_mailbox_id WHERE m.address=?", normalizeEmail(source)).Scan(&n); err != nil {
+	var hit int
+	err := a.db.QueryRowContext(ctx, collectionAliasTargetSQL, normalizeEmail(source)).Scan(&hit)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
 		return err
 	}
-	if n > 0 {
-		return errCollectionAlias
-	}
-	return nil
+	return errCollectionAlias
 }
 
 var errCollectionTargetInUse = errors.New("resource is a unified collection target; change or disable collection first")

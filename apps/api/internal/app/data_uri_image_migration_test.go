@@ -87,3 +87,55 @@ func TestDataURIMigrationRetriesEncodedHTMLAfterRootReturns(t *testing.T) {
 		t.Fatalf("html=%q size=%d err=%v", html, n, err)
 	}
 }
+
+func TestDataURIMigrationHonorsInlineImageMappings(t *testing.T) {
+	a, ctx, mb := invariantFixture(t)
+	stopTestWorkers(a)
+	const old = "<p>旧正文</p>"
+	const src = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
+	var ids []string
+	for _, name := range []string{"missing", "mapped", "text-only"} {
+		id, _, _ := insertInboxMessage(t, a, ctx, mb, "<"+name+"@example.test>", true)
+		ids = append(ids, id)
+		raw := strings.Replace(inlineImageRawMail, "Hello inline", `cid:ordinary-text<img src="`+src+`">`, 1)
+		if name == "text-only" {
+			raw = strings.Replace(raw, `src="cid:logo@example.test"`, `alt="cid:example"`, 1)
+		}
+		if err := os.WriteFile(trackedRawPath(t, a, id), []byte(raw), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.db.Exec("UPDATE messages SET body_html=?,size_bytes=?,has_attachments=1 WHERE id=?", old, len(old)+23, id); err != nil {
+			t.Fatal(err)
+		}
+		if name == "mapped" {
+			if _, err := a.db.Exec(`INSERT INTO attachments(id,message_id,filename,content_type,size_bytes,storage_path,content_id,created_at) VALUES(?,?,?,?,?,?,?,?)`, newID("att"), id, "logo.png", "image/png", 23, "logo.png", "LOGO@example.test", messageTimestamp(a.now())); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if _, err := a.db.Exec("DELETE FROM system_settings WHERE key IN (?,?)", inlineImageMigrationMarker, dataURIImageBodiesRebuilt); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.migrateInlineImageContentIDs(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.rebuildDataURIImageBodies(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for i, id := range ids {
+		var body string
+		var size int
+		if err := a.db.QueryRow("SELECT body_html,size_bytes FROM messages WHERE id=?", id).Scan(&body, &size); err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 && body != old {
+			t.Error("data URI migration restored a dangling CID")
+		}
+		if i != 0 && !strings.Contains(body, src) {
+			t.Errorf("case %d lost data image", i)
+		}
+		if size != len(body)+23 {
+			t.Errorf("case %d size=%d", i, size)
+		}
+	}
+}

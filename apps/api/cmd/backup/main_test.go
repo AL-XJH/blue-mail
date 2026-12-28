@@ -15,6 +15,27 @@ import (
 	"filippo.io/age"
 )
 
+func TestBackupUsageFitsTerminal(t *testing.T) {
+	for _, args := range [][]string{nil, {"unrecognized-input"}} {
+		var out, diagnostic bytes.Buffer
+		err := run(t.Context(), args, &out, &diagnostic)
+		if err == nil || out.Len() != 0 || diagnostic.Len() != 0 || strings.Contains(err.Error(), "unrecognized-input") {
+			t.Fatal("invalid invocation should return usage without echoing input or writing a receipt")
+		}
+		lines := strings.Split(err.Error(), "\n")
+		for _, line := range lines {
+			if len(line) > 80 || strings.ContainsAny(line, "\t\x1b") {
+				t.Fatalf("unexpected terminal formatting on line %q", line)
+			}
+		}
+		for _, command := range []string{"create-online", "inspect-index", "rollback-native", "maintenance-host-resolve", "preservation-restore"} {
+			if !strings.Contains(err.Error(), command) {
+				t.Errorf("usage missing %s", command)
+			}
+		}
+	}
+}
+
 func TestKeygenDoesNotPrintPrivateKeyOrOverwrite(t *testing.T) {
 	file := filepath.Join(t.TempDir(), "recovery-key.txt")
 	var stdout, stderr bytes.Buffer
@@ -153,5 +174,50 @@ func TestCLIEncryptedSnapshotRoundTrip(t *testing.T) {
 	}
 	if err := run(t.Context(), []string{"create", "--confirm-offline-snapshot", "--snapshot", source, "--recipient", recipient, "--out", filepath.Join(source, "backup.age")}, &stdout, &stderr); err == nil {
 		t.Fatal("backup was created inside its own source")
+	}
+}
+
+func TestRecoveryHelpWithoutCredentials(t *testing.T) {
+	for command, option := range map[string]string{"discover": "--out", "inspect-index": "--newest-first", "fetch": "--expected-bytes", "verify": "--workspace", "restore": "--password-file"} {
+		var longHelp string
+		for _, flag := range []string{"--help", "-h"} {
+			var stdout, stderr bytes.Buffer
+			if err := run(t.Context(), []string{command, flag}, &stdout, &stderr); err != nil || stderr.Len() != 0 || !strings.HasPrefix(stdout.String(), "backup "+command+" ") || !strings.Contains(stdout.String(), option) || !strings.Contains(stdout.String(), "--index-key-env") {
+				t.Fatal("missing recovery help", command, err)
+			}
+			if flag == "--help" {
+				longHelp = stdout.String()
+			} else if longHelp != stdout.String() {
+				t.Errorf("%s help differs between --help and -h", command)
+			}
+			// Leave space for the prompt on a 24-line recovery console.
+			if strings.Count(stdout.String(), "\n") > 23 {
+				t.Errorf("%s help scrolls past the command synopsis", command)
+			}
+			for line := range strings.SplitSeq(stdout.String(), "\n") {
+				if len(line) > 72 || strings.ContainsAny(line, "\t\x1b\r") || strings.HasSuffix(line, " ") {
+					t.Fatal("help line wraps or contains terminal formatting", line)
+				}
+			}
+			if (command == "verify" || command == "restore") != strings.Contains(stdout.String(), "--match-input") {
+				t.Errorf("%s help does not reflect local receipt selection", command)
+			}
+			if command == "fetch" || command == "verify" || command == "restore" {
+				direct, indexed, ok := strings.Cut(stdout.String(), "B. Signed index")
+				if !ok || !strings.Contains(direct, "--expected-sha256") || strings.Contains(direct, "--recovery-index-file") || strings.Contains(direct, "--as-of") ||
+					!strings.Contains(indexed, "--recovery-index-file") || !strings.Contains(indexed, "--as-of TIME --original-destination ID") {
+					t.Errorf("%s help should separate direct receipts from index selection", command)
+				}
+			}
+			if command == "inspect-index" {
+				filters, cutoff, ok := strings.Cut(stdout.String(), "Select one signed upload by time")
+				if !ok || !strings.Contains(filters, "--match-file") || strings.Contains(filters, "--as-of") || !strings.Contains(cutoff, "--as-of TIME --original-destination ID") {
+					t.Error("inspect-index help should group the cutoff separately from search filters")
+				}
+				if !strings.Contains(cutoff, "--summary") || !strings.Contains(cutoff, "--newest-first") || !strings.Contains(cutoff, "--compare-with FILE") || !strings.Contains(cutoff, "--latest-per-source") {
+					t.Error("inspect-index help is missing report options")
+				}
+			}
+		}
 	}
 }

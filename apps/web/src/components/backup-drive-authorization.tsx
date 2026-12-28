@@ -1,7 +1,9 @@
+import { useOAuthRedirect } from "@/hooks/use-oauth-redirect"
 import * as React from "react"
 import { useQuery } from "@tanstack/react-query"
 import { KeyRound } from "lucide-react"
-import { api, type BackupDestination } from "@/lib/api"
+import { backupApi } from "@/lib/backup-api"
+import type { BackupDestination } from "@/lib/api-types"
 import { uiText, useLanguage } from "@/lib/language"
 import { errorMessage } from "@/lib/ui-errors"
 import { Button } from "@/components/ui/button"
@@ -22,40 +24,28 @@ export function BackupDriveAuthorization({
   useLanguage()
   const capabilities = useQuery({
     queryKey: ["admin", "backup-capabilities", userId],
-    queryFn: api.backupCapabilities,
+    queryFn: backupApi.backupCapabilities,
     enabled: !!userId,
     retry: false,
   })
-  const [pending, setPending] = React.useState(false)
   const [error, setError] = React.useState("")
-  const busy = React.useRef(false)
+  const allowed =
+    editable &&
+    !destination.disabled &&
+    !capabilities.isError &&
+    capabilities.data?.driveOAuthAvailable
+  const { pending, start } = useOAuthRedirect(
+    allowed ? JSON.stringify([userId, destination.id, revision]) : null
+  )
 
-  async function authorize() {
-    if (busy.current || capabilities.isError || !capabilities.data?.driveOAuthAvailable) return
-    busy.current = true
-    setPending(true)
+  function authorize() {
     setError("")
-    try {
-      const result = await api.authorizeBackupDrive(destination.id, revision)
-      const url = new URL(result.authorizationUrl)
-      if (
-        url.protocol !== "https:" ||
-        url.host !== "accounts.google.com" ||
-        url.pathname !== "/o/oauth2/v2/auth" ||
-        url.username ||
-        url.password ||
-        url.hash
-      ) {
-        setError("Google Drive 授权地址无效，请联系管理员")
-        return
-      }
-      window.location.assign(url.href)
-    } catch (cause) {
-      setError(errorMessage(cause))
-    } finally {
-      busy.current = false
-      setPending(false)
-    }
+    return start(
+      "drive",
+      async (signal) =>
+        (await backupApi.authorizeBackupDrive(destination.id, revision, signal)).authorizationUrl,
+      setError
+    )
   }
 
   return (
@@ -71,13 +61,7 @@ export function BackupDriveAuthorization({
           type="button"
           variant="outline"
           size="sm"
-          disabled={
-            !editable ||
-            destination.disabled ||
-            pending ||
-            capabilities.isError ||
-            !capabilities.data?.driveOAuthAvailable
-          }
+          disabled={!allowed || pending}
           onClick={() => void authorize()}
         >
           <KeyRound className="h-4 w-4" />

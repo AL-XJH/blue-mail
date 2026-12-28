@@ -1,10 +1,42 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { click, input } from "./setup.mjs"
+import { button, click, input } from "./setup.mjs"
 import { act, createElement as h } from "react"
 import { createRoot } from "react-dom/client"
 
 const { PasswordInput } = await import("@/components/ui/password-input")
+test("clearing controlled credentials resets reveal just like native form.reset()", async (t) => {
+  const root = createRoot(document.getElementById("root"))
+  t.after(async () => {
+    await act(async () => root.unmount())
+  })
+  const render = (value) => act(async () => root.render(h(PasswordInput, { value, onChange() {} })))
+  await render("")
+  const field = document.querySelector("input")
+  await click(button("显示密码"))
+  await render("a")
+  await render("abc")
+  assert.equal(field.type, "text")
+  await render("")
+  assert.equal(field.type, "password")
+  await render("replacement")
+  assert.equal(field.type, "password")
+  await act(async () =>
+    root.render(
+      h(
+        "div",
+        null,
+        h("form", { id: "credentials" }),
+        h(PasswordInput, { form: "credentials", defaultValue: "secret" })
+      )
+    )
+  )
+  await click(button("显示密码"))
+  assert.equal(document.querySelector("input").type, "text")
+  await act(async () => document.querySelector("form").reset())
+  assert.equal(document.querySelector("input").type, "password")
+})
+
 const { TelegramSettingsCard } = await import("@/components/telegram-settings-card")
 
 function mount(t) {
@@ -120,4 +152,55 @@ test("backgrounding the tab hides a revealed password without clearing it", asyn
   await act(() => document.dispatchEvent(new Event("visibilitychange")))
   masked(true)
   assert.equal(field().value, "sample")
+})
+
+const capsKey = (field, type, enabled, key = "CapsLock") =>
+  act(() => field.dispatchEvent(new window.KeyboardEvent(type, {
+    key, modifierCapsLock: enabled, bubbles: true,
+  })))
+
+test("the Caps Lock hint preserves form values, caller keyboard handlers and descriptions", async (t) => {
+  const { render, field, toggle } = mount(t)
+  const events = []
+  await render(h("form", null,
+    h(PasswordInput, {
+      name: "password",
+      defaultValue: "Demo1234",
+      "aria-describedby": "rules",
+      onKeyDown: (event) => events.push([event.type, event.key]),
+      onKeyUp: (event) => events.push([event.type, event.key]),
+    }),
+    h("p", { id: "rules" }, "Password rules")
+  ))
+  const hint = document.querySelector('[role="status"]')
+  assert.equal(hint.textContent, "")
+  assert.equal(field().getAttribute("aria-describedby"), "rules")
+  await act(() => field().focus())
+  await capsKey(field(), "keydown", true, "A")
+  assert.match(hint.textContent, /Caps Lock/)
+  assert.deepEqual(field().getAttribute("aria-describedby").split(" "), ["rules", hint.id])
+  await click(toggle())
+  assert.equal(field().type, "text")
+  assert.match(hint.textContent, /Caps Lock/)
+  await capsKey(field(), "keyup", false)
+  assert.equal(hint.textContent, "")
+  assert.equal(field().getAttribute("aria-describedby"), "rules")
+  assert.deepEqual(events, [["keydown", "A"], ["keyup", "CapsLock"]])
+  assert.equal(new window.FormData(field().form).get("password"), "Demo1234")
+})
+
+test("the Caps Lock hint expires when focus leaves or a password field is reused", async (t) => {
+  const { render, field, toggle } = mount(t)
+  const show = (name) => render(h(PasswordInput, { name }))
+  await show("current")
+  await act(() => field().focus())
+  await capsKey(field(), "keyup", true)
+  assert.match(document.querySelector('[role="status"]').textContent, /Caps Lock/)
+  await act(() => toggle().focus())
+  assert.equal(document.querySelector('[role="status"]').textContent, "")
+  await act(() => field().focus())
+  await capsKey(field(), "keydown", true)
+  await show("replacement")
+  assert.equal(document.activeElement, field())
+  assert.equal(document.querySelector('[role="status"]').textContent, "")
 })

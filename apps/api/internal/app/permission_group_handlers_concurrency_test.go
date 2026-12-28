@@ -53,7 +53,7 @@ func TestPermissionGroupUpdatePreservesConcurrentEdits(t *testing.T) {
 			if w.Code != http.StatusConflict {
 				t.Fatalf("concurrent edit returned %d, want 409", w.Code)
 			}
-			group, err := a.permissionGroupByID(t.Context(), id)
+			group, err := a.permissionGroupByID(t.Context(), a.db, id)
 			if err != nil || group.Name == "stale" || group.Description == "stale" || len(group.Permissions) != 3 {
 				t.Fatal("stale edit changed the group", group, err)
 			}
@@ -119,10 +119,35 @@ func TestPermissionGroupWriteRechecksActor(t *testing.T) {
 			if err := a.db.QueryRow("SELECT COUNT(*) FROM permission_groups WHERE name='unexpected' OR id=?", team).Scan(&count); err != nil {
 				t.Fatal(err)
 			}
-			group, err := a.permissionGroupByID(t.Context(), team)
+			group, err := a.permissionGroupByID(t.Context(), a.db, team)
 			if !changed || w.Code != want || count != 1 || err != nil || group.Name != "team" {
 				t.Fatalf("interleaved=%v status=%d want=%d count=%d err=%v", changed, w.Code, want, count, err)
 			}
 		})
+	}
+}
+
+func TestPermissionGroupWritesRollBackWhenSessionExpires(t *testing.T) {
+	a, counts := countedAdminApp(t)
+	user, _ := defaultAdminUserAndMailbox(t, a)
+	call := sessionWriteRequests(t, a, counts, user.ID)
+	const base = "/api/admin/permission-groups"
+	if w := call(http.MethodPost, base, `{"name":"Original","permissions":[]}`, false); w.Code != http.StatusCreated {
+		t.Fatal(w.Code)
+	}
+	var id string
+	if err := a.db.QueryRow("SELECT id FROM permission_groups WHERE name='Original'").Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	call(http.MethodPost, base, `{"name":"New"}`, true)
+	call(http.MethodPost, base+"/"+id, jsonEncode(map[string]any{"name": "Edited", "permissions": []string{PermissionMailAccess}}), true)
+	group, err := a.permissionGroupByID(t.Context(), a.db, id)
+	if err != nil || group.Name != "Original" || len(group.Permissions) != 0 {
+		t.Errorf("edit persisted or group unavailable: %v", err)
+	}
+	call(http.MethodDelete, base+"/"+id, "", true)
+	var created, retained int
+	if err := a.db.QueryRow("SELECT COUNT(CASE WHEN name='New' THEN 1 END), COUNT(CASE WHEN id=? THEN 1 END) FROM permission_groups", id).Scan(&created, &retained); err != nil || created != 0 || retained != 1 {
+		t.Fatalf("created=%d retained=%d err=%v", created, retained, err)
 	}
 }

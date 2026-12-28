@@ -1,8 +1,10 @@
 import * as React from "react"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
-import { api, type BackupEncryptionConfiguration } from "@/lib/api"
+import { backupApi } from "@/lib/backup-api"
+import type { BackupEncryptionConfiguration } from "@/lib/api-types"
 import { uiText, useLanguage } from "@/lib/language"
 import { ApiError, errorMessage } from "@/lib/ui-errors"
+import { refreshAfterWrite } from "@/lib/query-cache"
 import { validNewBackupPassword } from "@/lib/backup-password"
 import { StatusBadge } from "@/components/status-badge"
 import { Button } from "@/components/ui/button"
@@ -27,7 +29,7 @@ export function BackupEncryptionSettings({
   const client = useQueryClient()
   const configuration = useQuery({
     queryKey: ["admin", "backup-encryption", userId],
-    queryFn: api.backupEncryptionConfiguration,
+    queryFn: backupApi.backupEncryptionConfiguration,
     enabled: !!userId,
     retry: false,
   })
@@ -40,9 +42,9 @@ export function BackupEncryptionSettings({
   const formId = React.useId()
   function refreshEncryption() {
     return Promise.all([
-      client.invalidateQueries({ queryKey: ["admin", "backup-encryption", userId] }),
-      client.invalidateQueries({ queryKey: ["admin", "backup-capabilities", userId] }),
-      client.invalidateQueries({ queryKey: ["admin", "backup-schedules", userId] }),
+      refreshAfterWrite(client, ["admin", "backup-encryption", userId]),
+      refreshAfterWrite(client, ["admin", "backup-capabilities", userId]),
+      refreshAfterWrite(client, ["admin", "backup-schedules", userId]),
     ])
   }
 
@@ -72,14 +74,18 @@ export function BackupEncryptionSettings({
     setPending(true)
     setError("")
     try {
-      await api.saveBackupEncryptionConfiguration(payload)
+      await backupApi.saveBackupEncryptionConfiguration(payload)
       form.reset()
       setEditor(null)
       await refreshEncryption()
     } catch (cause) {
       setError(errorMessage(cause))
-      if (cause instanceof ApiError && cause.status === 409) {
-        // 另一个管理员已改密。丢弃旧表单，重新读取版本和依赖该版本的计划能力。
+      if (
+        !(cause instanceof ApiError) ||
+        [0, 408, 409].includes(cause.status) ||
+        cause.status >= 500
+      ) {
+        // 版本冲突或回执丢失，密码可能已经改变。清掉旧凭据并回查依赖该版本的计划能力。
         form.reset()
         setEditor(null)
         await refreshEncryption()

@@ -1,10 +1,6 @@
 import * as React from "react"
-import {
-  api,
-  type BackupDestination,
-  type BackupDiscoveryEntry,
-  type BackupUploadJob,
-} from "@/lib/api"
+import { backupApi } from "@/lib/backup-api"
+import type { BackupDestination, BackupDiscoveryEntry, BackupUploadJob } from "@/lib/api-types"
 import { backupRecipientMode, newBackupRequestId } from "@/lib/backup-targets"
 import { uiText, useLanguage } from "@/lib/language"
 import { ApiError, errorMessage } from "@/lib/ui-errors"
@@ -165,7 +161,7 @@ export function BackupRestoreDialog({
     // Clear controls as soon as the request has been constructed, also on errors.
     form.reset()
     try {
-      const job = await api.createBackupRestore(payload)
+      const job = await backupApi.createBackupRestore(payload)
       setEditor(null)
       setConfirmed(false)
       onCreated(job)

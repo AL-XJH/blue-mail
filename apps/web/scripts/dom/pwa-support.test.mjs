@@ -20,16 +20,16 @@ test("install metadata and worker registration respect the page environment and 
     register: async (...args) => registered.push(args),
   }
   const secure = Object.getOwnPropertyDescriptor(window, "isSecureContext")
-  const worker = Object.getOwnPropertyDescriptor(navigator, "serviceWorker")
+  const worker = Object.getOwnPropertyDescriptor(window.navigator, "serviceWorker")
   t.after(async () => {
     await act(() => root.unmount())
     window.history.replaceState({}, "", "/")
-    delete navigator.serviceWorker
+    delete window.navigator.serviceWorker
     delete window.isSecureContext
     if (secure) Object.defineProperty(window, "isSecureContext", secure)
-    if (worker) Object.defineProperty(navigator, "serviceWorker", worker)
+    if (worker) Object.defineProperty(window.navigator, "serviceWorker", worker)
   })
-  Object.defineProperty(navigator, "serviceWorker", { configurable: true, value: workers })
+  Object.defineProperty(window.navigator, "serviceWorker", { configurable: true, value: workers })
   const render = async (path, enabled = true) => {
     await act(() => root.render(null))
     Object.defineProperty(window, "isSecureContext", { configurable: true, value: enabled })
@@ -64,13 +64,13 @@ test("a route change withdraws install links and cancels a late worker lookup in
     getRegistration: () => { checks++; return lookup.promise },
     register: async () => { registrations++ },
   }
-  Object.defineProperty(navigator, "serviceWorker", { configurable: true, value: workers })
+  Object.defineProperty(window.navigator, "serviceWorker", { configurable: true, value: workers })
   Object.defineProperty(window, "isSecureContext", { configurable: true, value: true })
   t.after(async () => {
     await act(async () => root.unmount())
     router.dispose()
     window.history.replaceState({}, "", "/")
-    delete navigator.serviceWorker
+    delete window.navigator.serviceWorker
     delete window.isSecureContext
   })
   const manifest = () => document.head.querySelector('link[rel="manifest"]')

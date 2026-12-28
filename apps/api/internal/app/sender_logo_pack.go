@@ -54,6 +54,10 @@ type logoPackStatus struct {
 
 var logoPackUpdateMu sync.Mutex
 
+// Readers can continue during download and extraction. Only publication,
+// rollback and cache invalidation need exclusive access to the live files.
+var logoPackFilesMu sync.RWMutex
+
 func logoPackManifestURL() string {
 	return getenv("BLUE_MAIL_LOGO_MANIFEST_URL", defaultLogoPackManifestURL)
 }
@@ -115,6 +119,7 @@ func (a *App) senderLogoDir() string {
 func (a *App) handleGetSenderLogoPack(w http.ResponseWriter, r *http.Request) {
 	dir := a.senderLogoDir()
 	status := logoPackStatus{Dir: dir, Source: logoPackManifestURL()}
+	logoPackFilesMu.RLock()
 	if dir != "" {
 		if entries, err := os.ReadDir(dir); err == nil {
 			for _, entry := range entries {
@@ -131,6 +136,7 @@ func (a *App) handleGetSenderLogoPack(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	logoPackFilesMu.RUnlock()
 	respondJSON(w, http.StatusOK, status)
 }
 
@@ -183,6 +189,7 @@ func (a *App) handleUpdateSenderLogoPack(w http.ResponseWriter, r *http.Request)
 	if a.log != nil {
 		a.log.Info("sender logo pack updated", "version", manifest.Version, "files", files, "duration", time.Since(started))
 	}
+	a.auditAdmin(r, "settings.sender_logos.update", "")
 	respondJSON(w, http.StatusOK, map[string]any{
 		"ok":         true,
 		"version":    manifest.Version,
@@ -305,9 +312,12 @@ func applyLogoPack(dir, archive string, manifest logoPackManifest) (int, error) 
 	}
 	defer os.RemoveAll(staging)
 
-	names := make(map[string]struct{}, manifest.Files)
+	names := make(map[string]struct{})
 	var total int64
-	reader := tar.NewReader(gz)
+	// Bound the entire stream, including tar headers, padding and the data
+	// consumed while checking the gzip footer. Allow for long-name records.
+	stream := &io.LimitedReader{R: gz, N: manifest.Bytes + int64(manifest.Files)*2048 + (1 << 20)}
+	reader := tar.NewReader(stream)
 	for {
 		header, err := reader.Next()
 		if errors.Is(err, io.EOF) {
@@ -336,7 +346,10 @@ func applyLogoPack(dir, archive string, manifest logoPackManifest) (int, error) 
 		if _, exists := names[name]; exists {
 			return 0, fmt.Errorf("duplicate file %q in logo pack", name)
 		}
-		if header.Size < 0 || header.Size > maxLogoPackUnpackedBytes || total+header.Size > maxLogoPackUnpackedBytes {
+		if len(names) >= manifest.Files {
+			return 0, errors.New("logo pack exceeds declared file count")
+		}
+		if header.Size < 0 || header.Size > maxLogoPackUnpackedBytes-total || header.Size > manifest.Bytes-total {
 			return 0, errors.New("logo pack expands beyond the size limit")
 		}
 		target := filepath.Join(staging, name)
@@ -358,16 +371,16 @@ func applyLogoPack(dir, archive string, manifest logoPackManifest) (int, error) 
 		total += written
 		names[name] = struct{}{}
 	}
-	if len(names) != manifest.Files {
-		return 0, fmt.Errorf("logo pack contains %d files, manifest declares %d", len(names), manifest.Files)
+	// tar stops on its own end blocks, before gzip necessarily checks the CRC.
+	if _, err := io.Copy(io.Discard, stream); err != nil {
+		return 0, err
 	}
-
-	for name := range names {
-		if err := os.Rename(filepath.Join(staging, name), filepath.Join(dir, name)); err != nil {
-			return 0, err
-		}
+	if stream.N == 0 {
+		return 0, errors.New("logo pack stream exceeds size limit")
 	}
-	pruneStaleLogoFiles(dir, names)
+	if len(names) != manifest.Files || total != manifest.Bytes {
+		return 0, fmt.Errorf("logo pack contains %d files and %d bytes, manifest declares %d and %d", len(names), total, manifest.Files, manifest.Bytes)
+	}
 
 	meta := installedLogoPack{
 		Version:   manifest.Version,
@@ -376,34 +389,100 @@ func applyLogoPack(dir, archive string, manifest logoPackManifest) (int, error) 
 		Bytes:     manifest.Bytes,
 		AppliedAt: time.Now().UTC(),
 	}
-	if err := writeInstalledLogoPack(dir, meta); err != nil {
+	// Stage metadata and detect blocked destinations before replacing or
+	// pruning any live files. Publish the version only after the files succeed.
+	if err := writeInstalledLogoPack(staging, meta); err != nil {
 		return 0, err
 	}
-	clearSenderLogoCache()
-	return len(names), nil
+	return publishLogoPack(dir, staging, names)
 }
 
-func pruneStaleLogoFiles(dir string, keep map[string]struct{}) {
+func publishLogoPack(dir, staging string, names map[string]struct{}) (int, error) {
+	// Use a separate directory so cleanup of an interrupted extraction can
+	// never remove the only surviving copy after a rollback error.
+	backup, err := os.MkdirTemp(dir, ".rollback-")
+	if err != nil {
+		return 0, err
+	}
+	keepBackup := false
+	defer func() {
+		if !keepBackup {
+			_ = os.RemoveAll(backup)
+		}
+	}()
+	logoPackFilesMu.Lock()
+	defer logoPackFilesMu.Unlock()
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return
+		return 0, err
 	}
+	var replaced, stale []string
 	for _, entry := range entries {
-		if entry.IsDir() {
-			continue
-		}
 		name := entry.Name()
-		if strings.HasPrefix(name, ".") {
+		if _, keep := names[name]; keep || name == logoPackMetaFile {
+			if entry.IsDir() {
+				return 0, fmt.Errorf("logo destination %q is a directory", name)
+			}
+			if keep {
+				replaced = append(replaced, name)
+			}
 			continue
 		}
-		if _, ok := keep[name]; ok {
+		if entry.IsDir() || strings.HasPrefix(name, ".") {
 			continue
 		}
 		switch strings.ToLower(filepath.Ext(name)) {
 		case ".svg", ".png", ".ico":
-			_ = os.Remove(filepath.Join(dir, name))
+			stale = append(stale, name)
 		}
 	}
+	defer clearSenderLogoCache()
+	var saved, installed []string
+	rollback := func(cause error) (int, error) {
+		var restoreErr error
+		for _, name := range installed {
+			if err := os.Remove(filepath.Join(dir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+				restoreErr = errors.Join(restoreErr, err)
+			}
+		}
+		for _, name := range saved {
+			if err := os.Rename(filepath.Join(backup, name), filepath.Join(dir, name)); err != nil {
+				restoreErr = errors.Join(restoreErr, err)
+			}
+		}
+		if restoreErr != nil {
+			keepBackup = true
+			return 0, errors.Join(cause, fmt.Errorf("logo rollback failed, backup retained at %s: %w", backup, restoreErr))
+		}
+		return 0, cause
+	}
+	for _, name := range replaced {
+		// Hard links keep each old file visible until its atomic replacement.
+		// Filesystems without hard links can still rename within the directory.
+		from, to := filepath.Join(dir, name), filepath.Join(backup, name)
+		if err := os.Link(from, to); err != nil {
+			if err := os.Rename(from, to); err != nil {
+				return rollback(err)
+			}
+		}
+		saved = append(saved, name)
+	}
+	for name := range names {
+		if err := os.Rename(filepath.Join(staging, name), filepath.Join(dir, name)); err != nil {
+			return rollback(err)
+		}
+		installed = append(installed, name)
+	}
+	for _, name := range stale {
+		if err := os.Rename(filepath.Join(dir, name), filepath.Join(backup, name)); err != nil {
+			return rollback(err)
+		}
+		saved = append(saved, name)
+	}
+	if err := os.Rename(filepath.Join(staging, logoPackMetaFile), filepath.Join(dir, logoPackMetaFile)); err != nil {
+		return rollback(err)
+	}
+	return len(names), nil
 }
 
 func writeInstalledLogoPack(dir string, meta installedLogoPack) error {

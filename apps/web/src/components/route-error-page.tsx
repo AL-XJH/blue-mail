@@ -1,5 +1,5 @@
 import * as React from "react"
-import { isRouteErrorResponse, useRouteError } from "react-router-dom"
+import { isRouteErrorResponse, useLocation, useRouteError } from "react-router-dom"
 import { Home, RefreshCcw, TriangleAlert, WifiOff, X } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { uiText } from "@/lib/language"
@@ -25,6 +25,15 @@ function errorTitle(error: unknown, online: boolean): string {
 function ErrorPanel({ error }: { error: unknown }) {
   const online = useOnline()
   const offline = !online && isChunkLoadError(error)
+  // 只在当前错误页保留授权。先清掉选择，即使刷新被阻止也不会反复重试。
+  const retry = React.useRef(false)
+  function reload() {
+    retry.current = false
+    window.location.reload()
+  }
+  React.useEffect(() => {
+    if (online && retry.current && isChunkLoadError(error)) reload()
+  }, [online, error])
   return (
     <div
       className="grid min-h-dvh place-items-center bg-muted/20 px-4 py-8"
@@ -48,7 +57,7 @@ function ErrorPanel({ error }: { error: unknown }) {
           {uiText(errorTitle(error, online))}
         </h1>
         <div className="grid gap-2 min-[320px]:grid-cols-2 sm:gap-3">
-          <Button type="button" className="px-2" onClick={() => window.location.reload()}>
+          <Button type="button" className="px-2" onClick={reload}>
             <RefreshCcw aria-hidden="true" />
             {uiText("重新加载")}
           </Button>
@@ -56,12 +65,28 @@ function ErrorPanel({ error }: { error: unknown }) {
             variant="outline"
             type="button"
             className="px-2"
-            onClick={() => window.location.assign("/")}
+            onClick={() => {
+              retry.current = false
+              window.location.assign("/")
+            }}
           >
             <Home aria-hidden="true" />
             {uiText("返回首页")}
           </Button>
         </div>
+        {offline && (
+          <label className="mt-3 flex min-h-11 cursor-pointer items-center justify-center gap-2 rounded-lg border bg-muted/40 px-2 text-sm hover:bg-accent">
+            <input
+              type="checkbox"
+              autoComplete="off"
+              className="size-4 shrink-0 accent-brand focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+              onChange={(event) => {
+                retry.current = event.currentTarget.checked
+              }}
+            />
+            {uiText("联网后自动重试一次")}
+          </label>
+        )}
       </div>
     </div>
   )
@@ -69,7 +94,8 @@ function ErrorPanel({ error }: { error: unknown }) {
 
 export function RouteErrorPage() {
   const error = useRouteError()
-  return <ErrorPanel error={error} />
+  const location = useLocation()
+  return <ErrorPanel key={location.key} error={error} />
 }
 
 type RootErrorBoundaryState = { error: unknown; hasError: boolean }

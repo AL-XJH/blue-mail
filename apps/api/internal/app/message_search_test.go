@@ -235,6 +235,7 @@ func TestMessageSearchHidesRestrictedAttachmentNames(t *testing.T) {
 		{Filename: "date.ics", ContentType: "text/calendar", ContentBase64: "YQ=="},
 		{Filename: "card.vcf", ContentType: "application/octet-stream", ContentBase64: "YQ=="},
 		{Filename: "note.eml", ContentType: "message/rfc822", ContentBase64: "YQ=="},
+		{Filename: "diagnostic.txt", ContentType: "message/delivery-status", ContentBase64: "YQ=="},
 	})
 	owner := loginAs(t, ts, mb.Address, "Password123!")
 	if code := owner.do("POST", "/api/me/mailbox-shares", map[string]any{"mailboxId": mb.ID, "sharedWithUserId": guest.UserID, "scope": "all", "allowAttachments": false}, nil); code != http.StatusCreated {
@@ -248,9 +249,10 @@ func TestMessageSearchHidesRestrictedAttachmentNames(t *testing.T) {
 	assertSearchResult(t, reader, base+"q=visible+-filename%3Aprivate", id)
 	assertSearchResult(t, reader, base+"q=visible+-filetype%3Apdf", id)
 	assertSearchResult(t, reader, base+"q=visible+-mime:application/*", id)
-	assertSearchResult(t, reader, base+"q=visible+-has:calendar+-has:contact+-has:eml+-has:file+-has:inline-image", id)
+	assertSearchResult(t, reader, base+"q=visible+-has:report+-has:delivery-report+-has:calendar+-has:contact+-has:eml+-has:file+-has:inline-image", id)
 	assertSearchResult(t, reader, base+"q=visible+-attachment-larger:1+-attachment-smaller:2", id)
-	for _, query := range []string{"q=has:file", "q=has:inline-image", "q=attachment-larger:2", "attachmentSmaller=2", "q=has:calendar", "q=has:contact", "q=has:eml", "q=private", "q=zz", "filetype=pdf", "q=filetype%3Apdf", "mime=application/pdf", "q=mime:application/*", "attachment=private", "q=filename%3Aprivate", "q=visible+private", "q=subject+zz"} {
+	assertSearchResult(t, reader, base+"q=visible+-attachmentLarger:1+-attachmentSmaller:2", id)
+	for _, query := range []string{"q=has:report", "q=has:delivery-report", "q=has:file", "q=has:inline-image", "q=attachment-larger:2", "q=attachmentLarger:2", "attachmentSmaller=2", "q=has:calendar", "q=has:contact", "q=has:eml", "q=private", "q=zz", "filetype=pdf", "q=filetype%3Apdf", "mime=application/pdf", "q=mime:application/*", "attachment=private", "q=filename%3Aprivate", "q=visible+private", "q=subject+zz"} {
 		assertSearchResult(t, owner, base+query, id)
 		var page mailMessagePage
 		if code := reader.do("GET", base+query, nil, &page); code != http.StatusOK || page.TotalCount != 0 || len(page.Items) != 0 {
@@ -369,6 +371,28 @@ func BenchmarkWebmailSearchTerms(b *testing.B) {
 	}
 }
 
+func messageSearchPlan(t *testing.T, a *App, mb, clause string, args []any) string {
+	t.Helper()
+	rows, err := a.db.Query(`EXPLAIN QUERY PLAN SELECT m.id FROM messages m WHERE m.mailbox_id=?`+clause+` ORDER BY m.received_at DESC,m.id DESC LIMIT 31`, append([]any{mb}, args...)...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var plan []string
+	for rows.Next() {
+		var id, parent, unused int
+		var detail string
+		if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
+			t.Fatal(err)
+		}
+		plan = append(plan, detail)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return strings.Join(plan, " | ")
+}
+
 func TestWebmailSearchPlan(t *testing.T) {
 	a, _, mb := benchSeed(t, 120)
 	stopTestWorkers(a)
@@ -377,24 +401,7 @@ func TestWebmailSearchPlan(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		rows, err := a.db.Query(`EXPLAIN QUERY PLAN SELECT m.id FROM messages m WHERE m.mailbox_id=?`+clause+` ORDER BY m.received_at DESC,m.id DESC LIMIT 31`, append([]any{mb}, args...)...)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var plan []string
-		for rows.Next() {
-			var id, parent, unused int
-			var detail string
-			if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
-				t.Fatal(err)
-			}
-			plan = append(plan, detail)
-		}
-		rows.Close()
-		if err := rows.Err(); err != nil {
-			t.Fatal(err)
-		}
-		joined := strings.Join(plan, " | ")
+		joined := messageSearchPlan(t, a, mb, clause, args)
 		if !strings.Contains(joined, "messages_fts VIRTUAL TABLE") || strings.Contains(joined, "SCAN am ") || strings.Contains(joined, "UNION USING TEMP B-TREE") {
 			t.Fatalf("attachments=%v, unexpected query plan: %s", searchAttachments, joined)
 		}
@@ -604,7 +611,9 @@ func TestWebmailSearchUsesOnlyVisibleLabels(t *testing.T) {
 				{reader, `LABEL:"project A" invoice`, shown},
 				{reader, "label:Project", ""},
 				{reader, "label:private", ""},
+				{owner, "has:label -label:private", ""},
 				{reader, "has:label", shown},
+				{reader, "-has:label", hidden},
 				{reader, "is:unlabeled", hidden},
 				{reader, `-label:"Project A"`, hidden},
 				{reader, "-label:private has:label", shown},
@@ -700,6 +709,7 @@ func TestWebmailSearchFindsExactMessageID(t *testing.T) {
 		}
 		for _, tc := range []struct{ field, value, want string }{
 			{"headerMessageId", "case+test@EXAMPLE.test", want},
+			{"q", "HeaderMessageID:<case+test@example.test>", want},
 			{"q", "Message-ID:\"<case+test@example.test>\" subject:monthly", want},
 			{"q", "message-id:case+test@example.test subject:other", ""},
 			{"headerMessageId", "test@example.test", ""},
@@ -892,10 +902,12 @@ func TestWebmailSearchRelativeAge(t *testing.T) {
 			want  []string
 		}{
 			{"q=newer_than:1h", []string{recent}},
+			{"q=newerThan:1h", []string{recent}},
 			{"q=invoice+NEWER_THAN:1W", []string{recent, week}},
 			{"newerThan=7d&olderThan=24h", []string{week}},
 			{"q=older_than:1w&newerThan=1m", []string{month}},
 			{"q=older_than:1M", []string{old}},
+			{"q=OLDERTHAN:1M", []string{old}},
 			{"q=-newer_than:31d", []string{old}},
 			{"q=older_than:bad", []string{old}},
 			{"q=older_than:1y", nil},
@@ -1050,6 +1062,8 @@ func BenchmarkSparseMailboxSearch(b *testing.B) {
 	for _, tc := range []struct{ name, path, want string }{
 		{"labelID", "messages?labelId=" + label.ID, "bench-msg-0"},
 		{"labelName", "messages?q=label:Rare", "bench-msg-0"},
+		{"hasLabel", "messages?q=has:label", "bench-msg-0"},
+		{"threadHasLabel", "threads?q=has:label", "bench-msg-3"},
 		{"threadLabel", "threads?q=label:Rare", "bench-msg-3"},
 		{"threadHeader", "threads?headerMessageId=bench-0@example.test", "bench-msg-3"},
 		{"threadKeyword", "threads?q=bench-no-such-phrase", ""},
@@ -1103,6 +1117,7 @@ func TestWebmailSearchInFolder(t *testing.T) {
 		{owner, "starred", "q=IN:%22project++NOTES%22", older, 0},
 		{owner, "starred", "q=-in:%22Project+Notes%22", latest, 0},
 		{owner, "starred", "inFolder=Project+Notes", older, 0},
+		{owner, "starred", "q=inFolder:%22Project+Notes%22", older, 0},
 		{owner, "starred", "q=in:Project%25", "", 0},
 		{owner, "messages", "q=in:%22Project+Notes%22", "", 0},
 		{owner, "messages", "q=%22in:Archive%22", latest, 0},
@@ -1181,6 +1196,17 @@ func TestWebmailSearchSpecialAttachments(t *testing.T) {
 			})
 		}
 	}
+	// Changing an attachment from generic to an explicit non-contact MIME
+	// type must remove the extension fallback and its search index entry.
+	if _, err := a.db.Exec("UPDATE attachments SET content_type='application/pdf' WHERE message_id=?", contact); err != nil {
+		t.Fatal(err)
+	}
+	page := getMailMessagePage(t, client, "/api/mail/messages?mailboxId="+mb.ID+"&q=has:contact")
+	assertMailMessageIDs(t, page.Items, []string{meeting})
+	var result struct{ Updated, Remaining int }
+	if code := client.do("POST", "/api/mail/read-all", map[string]any{"mailboxId": mb.ID, "folder": "Inbox", "q": "has:calendar"}, &result); code != 200 || result.Updated != 2 || result.Remaining != 0 {
+		t.Fatalf("status=%d result=%+v", code, result)
+	}
 }
 
 func seedSparseFolderFilters(tb testing.TB, n int) (*App, string, string) {
@@ -1207,6 +1233,33 @@ func seedSparseFolderFilters(tb testing.TB, n int) (*App, string, string) {
 	return a, mb, inbox
 }
 
+// 邮箱的星标主要在归档中。收件箱筛选不应读取其它文件夹的星标。
+func seedStarredFolderFilter(tb testing.TB, n int) (*App, string, string) {
+	tb.Helper()
+	a, mb, inbox := seedSparseFolderFilters(tb, n)
+	archive, err := a.ensureFolder(tb.Context(), mb, "Archive")
+	if err != nil {
+		tb.Fatal(err)
+	}
+	if _, err := a.db.Exec("UPDATE messages SET is_starred=(rowid%100=0 OR rowid%4=1), folder_id=CASE WHEN rowid%4=1 THEN ? ELSE ? END WHERE id LIKE 'bench-msg-%'", archive, inbox); err != nil {
+		tb.Fatal(err)
+	}
+	if _, err := a.db.Exec("ANALYZE"); err != nil {
+		tb.Fatal(err)
+	}
+	return a, mb, inbox
+}
+
+func TestMessageSearchStarredFolderIndex(t *testing.T) {
+	a, mb, inbox := seedStarredFolderFilter(t, 500)
+	checkFolderSearchPlan(t, a, mb, inbox, "is:starred", "idx_messages_starred_folder_received_id")
+}
+
+func BenchmarkStarredFolderSearch(b *testing.B) {
+	a, mb, _ := seedStarredFolderFilter(b, 8000)
+	benchmarkFolderSearchIndex(b, a, mb, "filter=starred", "idx_messages_starred_folder_received_id")
+}
+
 func TestMessageSearchAttachmentFolderIndex(t *testing.T) {
 	checkFolderSearchIndex(t, "has:attachment", "idx_messages_with_attachments")
 }
@@ -1224,7 +1277,7 @@ func TestMessageSearchReplyToFolderIndex(t *testing.T) {
 }
 
 func TestMessageSearchCopyRecipientFolderIndex(t *testing.T) {
-	for _, filter := range []string{"cc:team", "bcc:team"} {
+	for _, filter := range []string{"cc:team", "bcc:team", "has:cc", "has:bcc"} {
 		t.Run(filter, func(t *testing.T) {
 			checkFolderSearchIndex(t, filter, "idx_messages_with_copy_recipients")
 		})
@@ -1234,6 +1287,11 @@ func TestMessageSearchCopyRecipientFolderIndex(t *testing.T) {
 func checkFolderSearchIndex(t *testing.T, filter, index string) {
 	t.Helper()
 	a, mb, inbox := seedSparseFolderFilters(t, 500)
+	checkFolderSearchPlan(t, a, mb, inbox, filter, index)
+}
+
+func checkFolderSearchPlan(t *testing.T, a *App, mb, inbox, filter, index string) {
+	t.Helper()
 	clause, args, _, err := a.webmailSearchFilter(filter, nil, a.now())
 	if err != nil {
 		t.Fatal(err)
@@ -1283,6 +1341,11 @@ func BenchmarkCopyRecipientFolderSearch(b *testing.B) {
 
 func benchmarkSparseFolderFilter(b *testing.B, filter, index string) {
 	a, mb, _ := seedSparseFolderFilters(b, 8000)
+	benchmarkFolderSearchIndex(b, a, mb, filter, index)
+}
+
+func benchmarkFolderSearchIndex(b *testing.B, a *App, mb, filter, index string) {
+	b.Helper()
 	user := benchUser(b, a)
 	queries := countMailQueries(b, a)
 	for _, indexed := range []bool{true, false} {
@@ -1332,9 +1395,10 @@ func TestWebmailSearchAttachmentSize(t *testing.T) {
 	for _, endpoint := range []string{"messages", "threads"} {
 		base := "/api/mail/" + endpoint + "?mailboxId=" + mb.ID + "&"
 		for _, tc := range []struct{ query, want string }{
-			{"q=ATTACHMENT-LARGER:1kb", big}, {"attachmentLarger=1024", big},
-			{"q=attachment-smaller:1K", split}, {"attachmentSmaller=1024", split},
+			{"q=ATTACHMENT-LARGER:1kb", big}, {"attachmentLarger=1024", big}, {"q=attachmentLarger:1KB", big},
+			{"q=attachment-smaller:1K", split}, {"attachmentSmaller=1024", split}, {"q=AttachmentSmaller:1024", split},
 			{"q=has:attachment+-attachment-larger:1KB+-attachment-smaller:1024B", boundary},
+			{"q=has:attachment+-attachmentLarger:1KB+-attachmentSmaller:1024B", boundary},
 			{"q=attachment-larger:2KB", ""}, {"q=attachment-smaller:600", ""},
 			{"q=%22attachment-larger:1KB%22", literal}, {"q=larger:10kb+-attachment-larger:1KB", literal},
 		} {
@@ -1353,7 +1417,7 @@ func TestWebmailSearchAttachmentSize(t *testing.T) {
 			}
 		}
 	}
-	req := map[string]any{"mailboxId": mb.ID, "folder": "Inbox", "q": "attachment-larger:1KB", "preview": true}
+	req := map[string]any{"mailboxId": mb.ID, "folder": "Inbox", "q": "attachmentLarger:1KB", "preview": true}
 	var res struct{ Updated, Remaining int }
 	if code := client.do("POST", "/api/mail/read-all", req, &res); code != 200 || res.Updated != 0 || res.Remaining != 1 {
 		t.Fatalf("preview status=%d result=%+v", code, res)
@@ -1476,6 +1540,7 @@ func TestWebmailReplyToSearchAndReadAll(t *testing.T) {
 			want       []string
 		}{
 			{"replyTo", strings.ToUpper(address), ids[:1]},
+			{"q", "replyTO:" + address, ids[:1]},
 			{"q", "REPLY-TO:" + address, ids[:1]},
 			{"q", "reply-to:\"sales desk\" subject:quote", ids[:1]},
 			{"q", "reply-to:assist@example.test", ids[:1]},
@@ -1578,4 +1643,419 @@ func TestWebmailSearchDoesNotMatchRecipientJSONSyntax(t *testing.T) {
 	if code := client.do("POST", "/api/mail/read-all", map[string]any{"mailboxId": mb.ID, "folder": "Inbox", "q": "cc:0026"}, &result); code != 200 || result.Updated != 1 || result.Remaining != 0 {
 		t.Errorf("read-all status=%d result=%+v", code, result)
 	}
+}
+
+func TestWebmailSearchRecipientHeaders(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	client := audit118Client(t, a)
+	_, mb := defaultAdminUserAndMailbox(t, a)
+	clearMailboxMessagesForTest(t, a, mb.ID)
+	inbox := reconcileTestFolder(t, a, mb.ID, "Inbox", "inbox")
+	now := a.now().UTC()
+	const addr = "ops&team_50%@example.test"
+	var ids []string
+	for i, recipients := range []struct{ to, cc, bcc []string }{
+		{[]string{addr}, nil, nil},
+		{[]string{"ops&teamX500@example.test"}, []string{addr}, []string{}},
+		{nil, []string{}, []string{addr}},
+		{[]string{}, nil, nil},
+	} {
+		id, err := a.insertMessage(t.Context(), storedMessage{MailboxID: mb.ID, FolderID: inbox, MessageUID: newID("uid"), MessageID: "<" + newID("msg") + "@example.test>", From: "sender@example.test", Subject: "has:cc", To: recipients.to, CC: recipients.cc, BCC: recipients.bcc, SentAt: now, ReceivedAt: now.Add(-time.Duration(i) * time.Minute)}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, id)
+	}
+	for _, endpoint := range []string{"messages", "threads"} {
+		for _, tc := range []struct {
+			query string
+			want  []string
+		}{
+			{"to:" + addr, ids[:3]}, {"HEADER-TO:" + strings.ToUpper(addr), ids[:1]},
+			{"has:to -header-to:" + addr, ids[1:2]}, {"HAS:CC -has:bcc", ids[1:2]},
+			{"has:bcc -has:to", ids[2:3]}, {"-has:to -has:cc -has:bcc", ids[3:]},
+			{"header-to:26team", nil}, {`"has:cc"`, ids},
+		} {
+			path := "/api/mail/" + endpoint + "?mailboxId=" + mb.ID + "&q=" + url.QueryEscape(tc.query)
+			page := getMailMessagePage(t, client, path)
+			assertMailMessageIDs(t, page.Items, tc.want)
+			if endpoint == "messages" && page.TotalCount != len(tc.want) {
+				t.Errorf("%s total=%d", path, page.TotalCount)
+			}
+		}
+	}
+	req := map[string]any{"mailboxId": mb.ID, "folder": "Inbox", "q": "has:cc -header-to:" + addr}
+	var res struct{ Updated, Remaining int }
+	if code := client.do("POST", "/api/mail/read-all", req, &res); code != 200 || res.Updated != 1 || res.Remaining != 0 {
+		t.Fatalf("status=%d result=%+v", code, res)
+	}
+	for i, id := range ids {
+		if state, err := a.maildirMessageState(t.Context(), id); err != nil || state.IsRead != (i == 1) {
+			t.Errorf("id=%s state=%+v err=%v", id, state, err)
+		}
+	}
+}
+
+func TestWebmailSearchAuthenticationResults(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	client := audit118Client(t, a)
+	_, mb := defaultAdminUserAndMailbox(t, a)
+	clearMailboxMessagesForTest(t, a, mb.ID)
+	inbox := reconcileTestFolder(t, a, mb.ID, "Inbox", "inbox")
+	now := a.now().UTC()
+	insert := func(n int, extra string) string {
+		t.Helper()
+		raw := fmt.Sprintf("From: sender@example.test\r\nTo: %s\r\nMessage-ID: <auth%d@example.test>\r\nSubject: Report\r\n%s\r\nspf:pass dkim:fail dmarc:pass", mb.Address, n, extra)
+		msg, files, err := a.parseMaildirMessage([]byte(raw), mb.Address)
+		if err != nil {
+			t.Fatal(err)
+		}
+		msg.MailboxID, msg.FolderID, msg.ReceivedAt = mb.ID, inbox, now.Add(time.Duration(n)*time.Minute)
+		id, err := a.insertMessage(t.Context(), msg, files)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	fail := insert(0, "Authentication-Results: mx.test; spf=softfail; dkim=pass; dmarc=fail\r\n")
+	pass := insert(1, "In-Reply-To: <auth0@example.test>\r\nAuthentication-Results: mx.test; spf=pass; dkim=fail; dmarc=pass\r\n")
+	other := insert(2, "Received-SPF: TempError (lookup)\r\nAuthentication-Results: mx.test; dkim=none\r\n")
+	missing := insert(3, "")
+	base := "/api/mail/messages?mailboxId=" + mb.ID + "&"
+	for _, tc := range []struct {
+		query string
+		want  []string
+	}{
+		{"q=SPF:softFail+DKIM:pass", []string{fail}},
+		{"spf=PASS&q=dkim:fail", []string{pass}},
+		{"q=dmarc:unknown+-dkim:none", []string{missing}},
+		{"dkim=none&spf=temperror", []string{other}},
+		{"q=-spf:pass&dmarc=fail", []string{fail}},
+		{"q=spf:pass+dmarc:fail", nil},
+		{"q=%22spf:pass%22", []string{missing, other, pass, fail}},
+	} {
+		page := getMailMessagePage(t, client, base+tc.query)
+		assertMailMessageIDs(t, page.Items, tc.want)
+		if page.TotalCount != len(tc.want) {
+			t.Errorf("%s total=%d", tc.query, page.TotalCount)
+		}
+	}
+	for _, bad := range []string{"spf=typo", "dkim=pass%20extra", "dmarc=pass%25"} {
+		if code := client.do("GET", base+bad, nil, nil); code != http.StatusBadRequest {
+			t.Errorf("%s status=%d", bad, code)
+		}
+	}
+	page := getMailMessagePage(t, client, "/api/mail/threads?mailboxId="+mb.ID+"&q=dmarc:fail")
+	assertMailMessageIDs(t, page.Items, []string{pass})
+	var thread struct {
+		Items             []MailMessage
+		MatchedMessageIDs []string
+	}
+	if code := client.do("GET", "/api/mail/messages/"+pass+"/thread?dmarc=fail", nil, &thread); code != 200 || len(thread.MatchedMessageIDs) != 1 || thread.MatchedMessageIDs[0] != fail {
+		t.Fatalf("thread status=%d matches=%v", code, thread.MatchedMessageIDs)
+	}
+	assertMailMessageIDs(t, thread.Items, []string{fail, pass})
+	var res struct{ Updated, Remaining int }
+	if code := client.do("POST", "/api/mail/read-all", map[string]any{"mailboxId": mb.ID, "folder": "Inbox", "q": "dmarc:fail"}, &res); code != 200 || res.Updated != 1 || res.Remaining != 0 {
+		t.Fatalf("read status=%d result=%+v", code, res)
+	}
+	assertMailMessageIDs(t, getMailMessagePage(t, client, base+"q=is:read").Items, []string{fail})
+}
+
+func TestWebmailSearchRollingCalendarPeriods(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	// Sunday in UTC, already Monday and April in the server zone.
+	now := time.Date(2024, 4, 1, 1, 0, 0, 0, time.FixedZone("local", 8*3600))
+	a.setNow(func() time.Time { return now })
+	client := audit118Client(t, a)
+	_, mb := defaultAdminUserAndMailbox(t, a)
+	clearMailboxMessagesForTest(t, a, mb.ID)
+	inbox := reconcileTestFolder(t, a, mb.ID, "Inbox", "inbox")
+	insert := func(at string) string {
+		t.Helper()
+		id := insertSearchProbeMessage(t, a, mb.ID, inbox, "<"+newID("date")+"@example.test>", "Report", nil, nil)
+		if _, err := a.db.Exec("UPDATE messages SET received_at=? WHERE id=?", at, id); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	prev := insert("2023-12-31T23:59:59.999999999Z")
+	leap := insert("2024-02-29T23:59:59.999999999Z")
+	last := insert("2024-03-24T23:59:59.999999999Z")
+	monday := insert("2024-03-25T00:00:00.000000000Z")
+	sunday := insert("2024-03-31T23:59:59.999999999Z")
+	april := insert("2024-04-01T00:00:00.000000000Z")
+	for _, endpoint := range []string{"messages", "threads"} {
+		base := "/api/mail/" + endpoint + "?mailboxId=" + mb.ID + "&"
+		for _, tc := range []struct {
+			q    string
+			want []string
+		}{
+			{"q=on:this-week", []string{sunday, monday}},
+			{"on=LAST-WEEK", []string{last}},
+			{"q=on:this-month+-on:this-week", []string{last}},
+			{"on=last-month", []string{leap}},
+			{"q=on:last-year", []string{prev}},
+			{"on=this-year", []string{april, sunday, monday, last, leap}},
+		} {
+			page := getMailMessagePage(t, client, base+tc.q)
+			assertMailMessageIDs(t, page.Items, tc.want)
+			if endpoint == "messages" && page.TotalCount != len(tc.want) {
+				t.Errorf("%s total=%d", tc.q, page.TotalCount)
+			}
+		}
+	}
+	a.setNow(func() time.Time { return now.Add(7 * time.Hour) })
+	base := "/api/mail/messages?mailboxId=" + mb.ID + "&q=on:"
+	assertMailMessageIDs(t, getMailMessagePage(t, client, base+"this-week").Items, []string{april})
+	assertMailMessageIDs(t, getMailMessagePage(t, client, base+"last-month").Items, []string{sunday, monday, last})
+}
+
+func TestWebmailSearchReports(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	client := audit118Client(t, a)
+	_, mb := defaultAdminUserAndMailbox(t, a)
+	clearMailboxMessagesForTest(t, a, mb.ID)
+	inbox := reconcileTestFolder(t, a, mb.ID, "Inbox", "inbox")
+	now := a.now()
+	var ids []string
+	for i, media := range []string{"message/delivery-status", "message/global-delivery-status", "message/disposition-notification", "message/global-disposition-notification", "message/feedback-report", "text/plain; name=delivery-status.txt"} {
+		raw := strings.Join([]string{"From: sender@example.test", "Subject: has:report", "Message-ID: <" + newID("report") + "@example.test>", "Content-Type: multipart/report; boundary=r", "",
+			"--r", "Content-Type: text/plain", "", "Status update", "--r", "Content-Type: " + media, "", "Status data", "--r--", ""}, "\r\n")
+		msg, files, err := a.parseMaildirMessage([]byte(raw), mb.Address)
+		if err != nil {
+			t.Fatal(err)
+		}
+		msg.MailboxID, msg.FolderID, msg.ReceivedAt = mb.ID, inbox, now.Add(time.Duration(i)*time.Minute)
+		id, err := a.insertMessage(t.Context(), msg, files)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, id)
+	}
+	for _, endpoint := range []string{"messages", "threads"} {
+		for _, tc := range []struct {
+			q    string
+			want []string
+		}{
+			{"has:DELIVERY-report", []string{ids[1], ids[0]}},
+			{"has:disposition-notification", []string{ids[3], ids[2]}},
+			{"has:report -has:delivery-report -has:disposition-notification", []string{ids[4]}},
+			{"has:feedback-report", []string{ids[4]}},
+			{"-has:report", []string{ids[5]}},
+		} {
+			page := getMailMessagePage(t, client, "/api/mail/"+endpoint+"?mailboxId="+mb.ID+"&q="+url.QueryEscape(tc.q))
+			assertMailMessageIDs(t, page.Items, tc.want)
+			if endpoint == "messages" && page.TotalCount != len(tc.want) {
+				t.Errorf("%s total=%d", tc.q, page.TotalCount)
+			}
+		}
+	}
+	var res struct{ Updated int }
+	if code := client.do("POST", "/api/mail/read-all", map[string]any{"mailboxId": mb.ID, "folder": "Inbox", "q": "has:delivery-report"}, &res); code != 200 || res.Updated != 2 {
+		t.Fatalf("status=%d updated=%d", code, res.Updated)
+	}
+	assertMailMessageIDs(t, getMailMessagePage(t, client, "/api/mail/messages?mailboxId="+mb.ID+"&q=is:read").Items, []string{ids[1], ids[0]})
+}
+
+func TestWebmailSearchAddressDomains(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	client := audit118Client(t, a)
+	_, mb := defaultAdminUserAndMailbox(t, a)
+	clearMailboxMessagesForTest(t, a, mb.ID)
+	inbox := reconcileTestFolder(t, a, mb.ID, "Inbox", "inbox")
+	stamp := a.now().UTC()
+	var ids []string
+	for i, field := range []string{"from", "subdomain", "to", "cc", "bcc", "decoy"} {
+		msg := storedMessage{MailboxID: mb.ID, FolderID: inbox, MessageUID: newID("uid"), MessageID: "<" + field + "@example.test>", Subject: "Domain", From: "sender@notexample.test", FromName: "team@example.test", To: []string{"sales@example.test.other"}, ReceivedAt: stamp.Add(-time.Duration(i) * time.Minute), SentAt: stamp, BodyText: "support@example.test"}
+		switch field {
+		case "from":
+			msg.From = "owner@EXAMPLE.test"
+		case "subdomain":
+			msg.From = "alerts@eu.mail.example.test"
+		case "to":
+			msg.To = append(msg.To, "one&two@example.test")
+		case "cc":
+			msg.CC = []string{"team@EXAMPLE.test"}
+		case "bcc":
+			msg.BCC = []string{"hidden@sub.example.test"}
+		case "decoy":
+			msg.Subject = "from-domain:example.test"
+		}
+		id, err := a.insertMessage(t.Context(), msg, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, id)
+	}
+	for _, endpoint := range []string{"messages", "threads"} {
+		base := "/api/mail/" + endpoint + "?mailboxId=" + mb.ID + "&"
+		for _, tc := range []struct {
+			key, query string
+			want       []string
+		}{
+			{"q", "FROM-domain:EXAMPLE.TEST.", ids[:1]},
+			{"fromDomain", "*.example.test", ids[1:2]},
+			{"q", "fromDomain:*.example.test", ids[1:2]},
+			{"toDomain", "example.test", ids[2:4]},
+			{"q", "TODOMAIN:example.test", ids[2:4]},
+			{"q", "to-domain:*.example.test", ids[4:5]},
+			{"participantDomain", "*.example.test", []string{ids[1], ids[4]}},
+			{"q", "participantDomain:*.example.test", []string{ids[1], ids[4]}},
+			{"q", "participant-domain:example.test -from-domain:example.test", ids[2:4]},
+			{"q", "-participant-domain:example.test -participant-domain:*.example.test", ids[5:]},
+			{"q", "\"from-domain:example.test\"", ids[5:]},
+		} {
+			page := getMailMessagePage(t, client, base+tc.key+"="+url.QueryEscape(tc.query))
+			assertMailMessageIDs(t, page.Items, tc.want)
+			if endpoint == "messages" && page.TotalCount != len(tc.want) {
+				t.Errorf("%s total=%d", tc.query, page.TotalCount)
+			}
+		}
+		for _, bad := range []string{"fromDomain=mail%40example.test", "toDomain=_.example.test", "participantDomain=example..test", "fromDomain=*example.test"} {
+			if code := client.do("GET", base+bad, nil, nil); code != 400 {
+				t.Errorf("%s status=%d", bad, code)
+			}
+		}
+	}
+	var result struct{ Updated int }
+	if code := client.do("POST", "/api/mail/read-all", map[string]any{"mailboxId": mb.ID, "folder": "Inbox", "q": "participant-domain:*.example.test"}, &result); code != 200 || result.Updated != 2 {
+		t.Fatalf("status=%d updated=%d", code, result.Updated)
+	}
+	assertMailMessageIDs(t, getMailMessagePage(t, client, "/api/mail/messages?mailboxId="+mb.ID+"&q=is:read").Items, []string{ids[1], ids[4]})
+}
+
+// A rare report can sit behind thousands of messages with ordinary attachments.
+// Two diagnostic parts on the same message must still produce one result.
+func BenchmarkMailReportSearch(b *testing.B) {
+	a, _, mb := benchSeed(b, 8000)
+	stopTestWorkers(a)
+	user := benchUser(b, a)
+	for _, stmt := range []string{
+		`INSERT INTO attachments(id,message_id,filename,content_type,size_bytes,storage_path,created_at)
+  SELECT 'att-'||id,id,'notes.txt','text/plain',42,'','' FROM messages WHERE id LIKE 'bench-msg-%'`,
+		`INSERT INTO attachments(id,message_id,filename,content_type,size_bytes,storage_path,created_at) VALUES
+  ('report1','bench-msg-0','report.txt','Message/Delivery-Status',42,'',''),
+  ('report2','bench-msg-0','report.txt','message/global-delivery-status',42,'',''),
+  ('meeting','bench-msg-0','invite.dat','Text/Calendar',42,'',''),
+  ('meeting2','bench-msg-0','invite.ICS','application/octet-stream',42,'',''),
+  ('contact','bench-msg-0','person.VCF','',42,'',''),
+  ('forward','bench-msg-0','attached.dat','message/rfc822',42,'','')`,
+		`INSERT INTO attachments(id,message_id,filename,content_type,content_id,size_bytes,storage_path,created_at) VALUES
+  ('logo','bench-msg-0','logo.png','Image/PNG','logo',42,'',''),
+  ('icon','bench-msg-0','icon.jpg','image/jpeg','icon',42,'','')`,
+		"ANALYZE",
+	} {
+		if _, err := a.db.Exec(stmt); err != nil {
+			b.Fatal(err)
+		}
+	}
+	queries := countMailQueries(b, a)
+	for _, search := range []string{"has:report", "has:delivery-report", "mime:message/delivery-status", "has:calendar", "has:contact", "has:eml", "has:inline-image"} {
+		b.Run(search, func(b *testing.B) {
+			req := benchHandlerReq(b, user, "/api/mail/messages?q="+url.QueryEscape(search))
+			queries.Store(0)
+			for b.Loop() {
+				rec := httptest.NewRecorder()
+				a.respondMailMessageList(rec, req, nil, "m.mailbox_id=?", []any{mb})
+				var page mailMessagePage
+				if err := json.Unmarshal(rec.Body.Bytes(), &page); err != nil || rec.Code != 200 || page.TotalCount != 1 || len(page.Items) != 1 || page.Items[0].ID != "bench-msg-0" {
+					b.Fatalf("status=%d total=%d err=%v", rec.Code, page.TotalCount, err)
+				}
+			}
+			b.ReportMetric(float64(queries.Load())/float64(b.N), "queries/op")
+		})
+	}
+}
+
+func TestReportSearchUsesPartialMIMEIndex(t *testing.T) {
+	a, _, mb := benchSeed(t, 100)
+	stopTestWorkers(a)
+	for _, search := range []string{"has:report", "has:delivery-report", "has:disposition-notification", "has:feedback-report", "mime:message/*", "mime:message/rfc822"} {
+		t.Run(search, func(t *testing.T) {
+			filter, args, _, err := a.webmailSearchFilter(search, nil, a.now())
+			if err != nil {
+				t.Fatal(err)
+			}
+			details := messageSearchPlan(t, a, mb, filter, args)
+			if !strings.Contains(details, "idx_attachments_message_mime") || strings.Contains(details, "CORRELATED") {
+				t.Fatal(details)
+			}
+		})
+	}
+}
+
+func TestSpecialAttachmentSearchUsesPartialIndex(t *testing.T) {
+	a, _, mb := benchSeed(t, 100)
+	stopTestWorkers(a)
+	for _, search := range []string{"has:calendar", "has:contact", "has:eml", "-has:calendar"} {
+		filter, args, _, err := a.webmailSearchFilter(search, nil, a.now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		details := messageSearchPlan(t, a, mb, filter, args)
+		if !strings.Contains(details, "idx_attachments_special_kind") || strings.Contains(details, "CORRELATED") {
+			t.Errorf("%s: %s", search, details)
+		}
+	}
+}
+
+func TestInlineImageSearchUsesPartialIndex(t *testing.T) {
+	a, ctx, mb := benchSeed(t, 100)
+	stopTestWorkers(a)
+	// Recreate search indexes over existing mail, including a duplicate image,
+	// a blank Content-ID, and a document with a Content-ID.
+	for _, stmt := range []string{
+		"DROP INDEX IF EXISTS idx_attachments_inline_image",
+		`INSERT INTO attachments(id,message_id,filename,content_type,content_id,size_bytes,storage_path,created_at)
+   SELECT 'att-'||id,id,'notes.txt','text/plain','',42,'','' FROM messages WHERE id LIKE 'bench-msg-%'`,
+		`INSERT INTO attachments(id,message_id,filename,content_type,content_id,size_bytes,storage_path,created_at) VALUES
+   ('logo','bench-msg-0','logo.png','Image/PNG','logo',42,'',''),
+   ('icon','bench-msg-0','icon.jpg','image/jpeg','icon',42,'',''),
+   ('photo','bench-msg-1','photo.png','image/png','   ',42,'',''),
+   ('doc','bench-msg-2','doc.pdf','application/pdf','doc',42,'','')`,
+	} {
+		if _, err := a.db.Exec(stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range 2 {
+		if err := a.ensureMessageSearchFTS(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := a.db.Exec("ANALYZE"); err != nil {
+		t.Fatal(err)
+	}
+	for _, search := range []string{"HAS:INLINE-IMAGE", "-has:inline-image"} {
+		filter, args, _, err := a.webmailSearchFilter(search, nil, a.now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		details := messageSearchPlan(t, a, mb, filter, args)
+		if !strings.Contains(details, "idx_attachments_inline_image") || strings.Contains(details, "CORRELATED") {
+			t.Errorf("%s: %s", search, details)
+		}
+	}
+	filter, args, _, err := a.webmailSearchFilter("has:inline-image", nil, a.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(want string) {
+		t.Helper()
+		var ids string
+		if err := a.db.QueryRow("SELECT group_concat(m.id) FROM messages m WHERE m.mailbox_id=?"+filter, append([]any{mb}, args...)...).Scan(&ids); err != nil || ids != want {
+			t.Fatalf("matches=%q want=%q err=%v", ids, want, err)
+		}
+	}
+	check("bench-msg-0")
+	if _, err := a.db.Exec(`UPDATE attachments SET content_id=CASE WHEN id='photo' THEN 'cid' ELSE '' END WHERE id IN ('logo','icon','photo')`); err != nil {
+		t.Fatal(err)
+	}
+	check("bench-msg-1")
 }

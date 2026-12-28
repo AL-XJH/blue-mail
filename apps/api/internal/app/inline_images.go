@@ -5,13 +5,14 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"html"
 	"io"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
+
+	"golang.org/x/net/html"
 )
 
 // inlineImageMigrationMarker 记录内嵌图修复是否已经跑过。历史邮件需要重读
@@ -70,43 +71,46 @@ type legacyAttachmentRow struct {
 	used        bool
 }
 
-// cidReferencesInHTML 提取正文里的 cid: 目标。正文已经过 HTML 消毒，这里只做
-// 保守的 URL 片段扫描：协议大小写不敏感，目标在空白、引号、括号或分隔符处结束。
+// Match the reader's image attributes. Visible text, alt text and links can
+// mention cid: without referring to an image. Tokenization decodes entities
+// once and preserves punctuation inside a Content-ID.
 func cidReferencesInHTML(bodyHTML string) []string {
-	body := []byte(bodyHTML)
-	scheme := []byte("cid:")
+	z := html.NewTokenizer(strings.NewReader(bodyHTML))
 	var refs []string
-	for offset := 0; offset+len(scheme) <= len(body); {
-		rel := indexFoldBytes(body[offset:], scheme)
-		if rel < 0 {
-			break
-		}
-		start := offset + rel
-		offset = start + len(scheme)
-		if start > 0 && isCIDTokenByte(body[start-1]) {
-			continue
-		}
-		end := offset
-		for end < len(body) && !isCIDTerminator(body[end]) {
-			end++
-		}
-		if ref := strings.TrimSpace(string(body[offset:end])); ref != "" {
-			refs = append(refs, ref)
+	add := func(src string) {
+		src = strings.TrimSpace(src)
+		if len(src) > 4 && strings.EqualFold(src[:4], "cid:") {
+			refs = append(refs, strings.TrimSpace(src[4:]))
 		}
 	}
-	return refs
-}
-
-func isCIDTokenByte(b byte) bool {
-	return b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '.' || b == '+' || b == '-' || b == '_'
-}
-
-func isCIDTerminator(b byte) bool {
-	switch b {
-	case ' ', '\t', '\r', '\n', '"', '\'', '<', '>', '(', ')', ',', ';':
-		return true
+	for {
+		switch z.Next() {
+		case html.ErrorToken:
+			return refs
+		case html.StartTagToken, html.SelfClosingTagToken:
+			tag, more := z.TagName()
+			img := string(tag) == "img"
+			if !img && string(tag) != "source" {
+				continue
+			}
+			for more {
+				key, value, next := z.TagAttr()
+				more = next
+				switch string(key) {
+				case "src":
+					if img {
+						add(string(value))
+					}
+				case "srcset":
+					for candidate := range strings.SplitSeq(string(value), ",") {
+						if fields := strings.Fields(candidate); len(fields) > 0 {
+							add(fields[0])
+						}
+					}
+				}
+			}
+		}
 	}
-	return false
 }
 
 func addContentID(contentIDs map[string]struct{}, contentID string) {
@@ -118,33 +122,70 @@ func addContentID(contentIDs map[string]struct{}, contentID string) {
 	contentIDs[strings.ToLower(contentID)] = struct{}{}
 }
 
-// cidReferenceResolved 按阅读器的查找顺序匹配 Content-ID：原值、HTML 实体
-// 解码后的值，以及百分号解码后的值，并额外接受不区分大小写的别名。
-func cidReferenceResolved(ref string, contentIDs map[string]struct{}) bool {
-	ref = strings.TrimSpace(ref)
-	unescaped := html.UnescapeString(ref)
-	candidates := []string{ref, unescaped}
-	if decoded, err := url.PathUnescape(unescaped); err == nil && decoded != unescaped {
-		candidates = append(candidates, decoded)
-	}
-	for _, candidate := range candidates {
-		if _, ok := contentIDs[candidate]; ok {
-			return true
+func unresolvedCIDReferences(refs []string, contentIDs map[string]struct{}) bool {
+	for _, ref := range refs {
+		if _, ok := contentIDs[strings.ToLower(ref)]; ok {
+			continue
 		}
-		if _, ok := contentIDs[strings.ToLower(candidate)]; ok {
-			return true
+		if decoded, err := url.PathUnescape(ref); err == nil {
+			if _, ok := contentIDs[strings.ToLower(decoded)]; ok {
+				continue
+			}
 		}
+		return true
 	}
 	return false
 }
 
-func unresolvedCIDReferences(bodyHTML string, contentIDs map[string]struct{}) bool {
-	for _, ref := range cidReferencesInHTML(bodyHTML) {
-		if !cidReferenceResolved(ref, contentIDs) {
-			return true
+// Both migrations restore the whole sanitized HTML. Verify its CID targets
+// in the same transaction as the version check and the size adjustment.
+func (a *App) restoreImageBody(ctx context.Context, item legacyInlineImageRow, body, now string, refs []string) (int, error) {
+	tx, err := a.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	if len(refs) > 0 {
+		rows, err := tx.QueryContext(ctx, `SELECT content_id,content_type FROM attachments WHERE message_id=? AND content_id<>''`, item.id)
+		if err != nil {
+			return 0, err
+		}
+		ids := make(map[string]struct{})
+		for rows.Next() {
+			var cid, kind string
+			if err := rows.Scan(&cid, &kind); err != nil {
+				rows.Close()
+				return 0, err
+			}
+			if _, ok := inlineImageContentType(kind); ok {
+				addContentID(ids, cid)
+			}
+		}
+		if err := rows.Close(); err != nil {
+			return 0, err
+		}
+		if err := rows.Err(); err != nil {
+			return 0, err
+		}
+		if unresolvedCIDReferences(refs, ids) {
+			if a.log != nil {
+				a.log.Warn("inline image migration skipped unmatched message", "message", item.id)
+			}
+			return 0, nil
 		}
 	}
-	return false
+	result, err := tx.ExecContext(ctx, `UPDATE messages SET body_html=?,updated_at=?,
+ size_bytes=MAX(0,size_bytes-length(CAST(COALESCE(body_html,'') AS BLOB)))+?
+ WHERE id=? AND raw_path=? AND updated_at=? AND COALESCE(body_html,'')<>?`,
+		body, now, len(body), item.id, item.rawPath, item.updatedAt, body)
+	if err != nil {
+		return 0, err
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	return int(n), tx.Commit()
 }
 
 // attachmentFileMatchesBytes 比对磁盘上的附件与刚从原文解出的字节。
@@ -277,7 +318,7 @@ func (a *App) migrateInlineImageContentIDs(ctx context.Context) error {
 			return err
 		}
 		var existing []legacyAttachmentRow
-		contentIDs := make(map[string]struct{})
+		assigned := make(map[string][]legacyAttachmentRow)
 		for attRows.Next() {
 			var row legacyAttachmentRow
 			var contentID string
@@ -285,9 +326,11 @@ func (a *App) migrateInlineImageContentIDs(ctx context.Context) error {
 				attRows.Close()
 				return err
 			}
-			addContentID(contentIDs, contentID)
 			if contentID == "" {
 				existing = append(existing, row)
+			} else {
+				key := strings.ToLower(strings.TrimSpace(contentID))
+				assigned[key] = append(assigned[key], row)
 			}
 		}
 		if err := attRows.Err(); err != nil {
@@ -295,8 +338,27 @@ func (a *App) migrateInlineImageContentIDs(ctx context.Context) error {
 			return err
 		}
 		attRows.Close()
-		matched := 0
+		findMatch := func(rows []legacyAttachmentRow, name string, decoded []byte) int {
+			for i := range rows {
+				row := &rows[i]
+				if row.used || row.filename != name || row.size != int64(len(decoded)) {
+					continue
+				}
+				same, err := a.attachmentFileMatchesBytes(row.storagePath, decoded)
+				if err != nil && a.log != nil {
+					a.log.Warn("inline image migration could not compare attachment bytes", "message", item.id, "attachment", row.id, "error", err)
+				}
+				if same {
+					row.used = true
+					return i
+				}
+			}
+			return -1
+		}
 		for _, attachment := range attachments {
+			if len(existing) == 0 {
+				break
+			}
 			contentID := strings.TrimSpace(attachment.ContentID)
 			if contentID == "" {
 				continue
@@ -310,74 +372,37 @@ func (a *App) migrateInlineImageContentIDs(ctx context.Context) error {
 				continue
 			}
 			name := sanitizeAttachmentFilename(attachment.Filename)
-			for i := range existing {
-				if existing[i].used || existing[i].filename != name || existing[i].size != int64(len(decoded)) {
-					continue
-				}
-				// 同名同大小的两张内嵌图（两个 logo.png、表格 spacer）只有
-				// 比对字节才能分清；按顺序分配会把 Content-ID 张冠李戴，
-				// 正文里的图串位。
-				same, err := a.attachmentFileMatchesBytes(existing[i].storagePath, decoded)
-				if err != nil {
-					if a.log != nil {
-						a.log.Warn("inline image migration could not compare attachment bytes", "message", item.id, "attachment", existing[i].id, "error", err)
-					}
-					continue
-				}
-				if !same {
-					continue
-				}
-				result, err := a.db.ExecContext(ctx, `UPDATE attachments SET content_id=?
-					WHERE id=? AND message_id=? AND storage_path=? AND COALESCE(content_id,'')=''
-					AND EXISTS (SELECT 1 FROM messages WHERE id=? AND raw_path=? AND updated_at=?)`,
-					contentID, existing[i].id, item.id, existing[i].storagePath, item.id, item.rawPath, item.updatedAt)
-				if err != nil {
-					return err
-				}
-				n, err := result.RowsAffected()
-				if err != nil {
-					return err
-				}
-				existing[i].used = true
-				if n == 0 {
-					continue
-				}
-				addContentID(contentIDs, contentID)
-				updatedAttachments++
-				matched++
-				break
+			// Consume matches from a previous run first. Different CIDs can
+			// have the same filename and bytes (for example repeated logos).
+			if findMatch(assigned[strings.ToLower(contentID)], name, decoded) >= 0 {
+				continue
 			}
-		}
-		if unresolvedCIDReferences(parsed.BodyHTML, contentIDs) {
-			// 只要正文里还有一个 cid: 找不到附件行，就不能改写 body_html：
-			// 新正文会留下永久悬空的引用，而且 marker 写入后不会再重试。
-			skipped++
-			if a.log != nil {
-				a.log.Warn("inline image migration skipped unmatched message", "message", item.id)
+			i := findMatch(existing, name, decoded)
+			if i < 0 {
+				continue
 			}
+			result, err := a.db.ExecContext(ctx, `UPDATE attachments SET content_id=?
+				WHERE id=? AND message_id=? AND storage_path=? AND COALESCE(content_id,'')=''
+				AND EXISTS (SELECT 1 FROM messages WHERE id=? AND raw_path=? AND updated_at=?)`,
+				contentID, existing[i].id, item.id, existing[i].storagePath, item.id, item.rawPath, item.updatedAt)
+			if err != nil {
+				return err
+			}
+			n, err := result.RowsAffected()
+			if err != nil {
+				return err
+			}
+			updatedAttachments += int(n)
+		}
+		refs := cidReferencesInHTML(parsed.BodyHTML)
+		if len(refs) == 0 {
 			continue
 		}
-		if matched == 0 && len(contentIDs) == 0 {
-			// 正文没有 cid: 引用，也没有任何附件行可映射：保持旧正文。
-			continue
-		}
-		if parsed.BodyHTML == "" {
-			continue
-		}
-		// Restore only the version that supplied the MIME and keep its stored
-		// size in sync with the change in UTF-8 body bytes.
-		result, err := a.db.ExecContext(ctx, `UPDATE messages SET body_html=?,updated_at=?,
-			size_bytes=MAX(0,size_bytes-length(CAST(COALESCE(body_html,'') AS BLOB)))+?
-			WHERE id=? AND raw_path=? AND updated_at=? AND COALESCE(body_html,'')<>?`,
-			parsed.BodyHTML, now, len(parsed.BodyHTML), item.id, item.rawPath, item.updatedAt, parsed.BodyHTML)
+		n, err := a.restoreImageBody(ctx, item, parsed.BodyHTML, now, refs)
 		if err != nil {
 			return err
 		}
-		n, err := result.RowsAffected()
-		if err != nil {
-			return err
-		}
-		updatedMessages += int(n)
+		updatedMessages += n
 	}
 
 	if deferred > 0 {

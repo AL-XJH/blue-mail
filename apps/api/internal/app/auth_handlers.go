@@ -65,7 +65,7 @@ func (a *App) handleLogin(w http.ResponseWriter, r *http.Request) {
 			respondError(w, http.StatusUnauthorized, "验证已过期，请重新登录")
 			return
 		}
-		user, secret, stored, err := a.loadUserAuthWithStoredSecret(r.Context(), challenge.UserID)
+		user, secret, stored, err := a.loadUserAuthForChallenge(r.Context(), challenge.UserID)
 		// A failed account lookup or seed decryption is retryable. Preserve
 		// the challenge and do not charge the user's failure budget.
 		if err != nil && !errors.Is(err, errNotFound) || err == nil && !user.Disabled && user.TwoFactorEnabled && strings.TrimSpace(secret) == "" {
@@ -102,7 +102,7 @@ func (a *App) handleLogin(w http.ResponseWriter, r *http.Request) {
 			respondLoginRateLimited(w, retryAfter)
 			return
 		}
-		cookie, totpErr := a.completeLoginChallenge(r, challenge, secret, stored, req.TwoFactorCode, nil)
+		cookie, totpErr := a.completeLoginChallenge(r, challenge, user, secret, stored, req.TwoFactorCode, nil)
 		if errors.Is(totpErr, errLoginChallengeInvalid) {
 			respondError(w, http.StatusUnauthorized, "验证已过期，请重新登录")
 			return
@@ -117,13 +117,11 @@ func (a *App) handleLogin(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		http.SetCookie(w, cookie)
-		if err := a.clearLoginAccountFailures(r.Context(), user.Email); err != nil {
-			a.log.Warn("failed to clear authentication failures", "stage", "totp", "error", err)
-		}
-		if err := a.clearLoginAccountIPFailures(r.Context(), user.Email, clientIP); err != nil {
+		if err := a.clearSuccessfulLoginFailures(r.Context(), user.Email, clientIP); err != nil {
 			a.log.Warn("failed to clear authentication failures", "stage", "totp", "error", err)
 		}
 		a.auditLoginAttempt("totp", "success", user.Email, clientIP)
+		a.auditAdminLogin(r, user, "password_totp")
 		respondJSON(w, http.StatusOK, map[string]any{"user": user})
 		return
 	}
@@ -173,12 +171,6 @@ func (a *App) handleLogin(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusUnauthorized, "邮箱或密码错误")
 		return
 	}
-	if !user.TwoFactorEnabled {
-		if err := a.attachUserAuthorization(r.Context(), user); err != nil {
-			respondError(w, http.StatusInternalServerError, "登录失败，请稍后重试")
-			return
-		}
-	}
 	cookie, challengeToken, err := a.finishFirstFactor(r, user, passwordHash, nil, func() error {
 		if !turnstilePolicySatisfied(verified, a.config()) {
 			return errTurnstileRequired
@@ -204,13 +196,11 @@ func (a *App) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	http.SetCookie(w, cookie)
-	if err := a.clearLoginAccountFailures(r.Context(), user.Email); err != nil {
-		a.log.Warn("failed to clear authentication failures", "stage", "password", "error", err)
-	}
-	if err := a.clearLoginAccountIPFailures(r.Context(), user.Email, clientIP); err != nil {
+	if err := a.clearSuccessfulLoginFailures(r.Context(), user.Email, clientIP); err != nil {
 		a.log.Warn("failed to clear authentication failures", "stage", "password", "error", err)
 	}
 	a.auditPasswordStageSuccess(user.Email, clientIP, false)
+	a.auditAdminLogin(r, user, "password")
 	respondJSON(w, http.StatusOK, map[string]any{"user": user})
 }
 
@@ -231,7 +221,19 @@ func (a *App) finishFirstFactor(r *http.Request, user *User, verifiedHash string
 	}
 	var hash, stored string
 	var enabled int
-	err = tx.QueryRowContext(ctx, "SELECT password_hash,two_factor_enabled,two_factor_secret FROM users WHERE id=? AND email=? AND disabled=0"+lock, user.ID, user.Email).Scan(&hash, &enabled, &stored)
+	var fresh *User
+	const account = " FROM users u WHERE u.id=? AND u.email=? AND u.disabled=0"
+	// Only a completed password login returns a user. Read the response and
+	// counters at the credential recheck, after the slow password comparison.
+	if profile == nil && !user.TwoFactorEnabled {
+		row := tx.QueryRowContext(ctx, "SELECT "+authUserColumns+",u.password_hash"+account+lock, user.ID, user.Email)
+		fresh, err = scanAuthUser(row, &hash)
+		if err == nil {
+			enabled = boolInt(fresh.TwoFactorEnabled)
+		}
+	} else {
+		err = tx.QueryRowContext(ctx, "SELECT u.password_hash,u.two_factor_enabled,u.two_factor_secret"+account+lock, user.ID, user.Email).Scan(&hash, &enabled, &stored)
+	}
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, "", errAuthenticationFailed
 	}
@@ -267,6 +269,11 @@ func (a *App) finishFirstFactor(r *http.Request, user *User, verifiedHash string
 		}
 		challenge, err = a.insertLoginChallenge(ctx, tx, user.ID)
 	} else {
+		if fresh != nil {
+			if err := a.attachUserGrants(ctx, tx, fresh); err != nil {
+				return nil, "", err
+			}
+		}
 		cookie, err = a.insertSession(r, tx, user.ID)
 	}
 	if err != nil {
@@ -280,13 +287,16 @@ func (a *App) finishFirstFactor(r *http.Request, user *User, verifiedHash string
 	if err := tx.Commit(); err != nil {
 		return nil, "", err
 	}
+	if fresh != nil {
+		*user = *fresh
+	}
 	return cookie, challenge, nil
 }
 
 // A nil cookie with no error means the code did not match or was already used.
 // Consume the step, challenge and session in one transaction so a failed write
 // leaves the challenge usable and a concurrent revocation cannot issue a cookie.
-func (a *App) completeLoginChallenge(r *http.Request, challenge *loginChallenge, secret, stored, code string, linuxDoClient *Config) (*http.Cookie, error) {
+func (a *App) completeLoginChallenge(r *http.Request, challenge *loginChallenge, user *User, secret, stored, code string, linuxDoClient *Config) (*http.Cookie, error) {
 	ctx := r.Context()
 	tx, err := a.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -300,7 +310,7 @@ func (a *App) completeLoginChallenge(r *http.Request, challenge *loginChallenge,
 	// The counter update holds the user row until commit. Compare the exact
 	// stored seed, including the nonce of encrypted configurations.
 	var current string
-	err = tx.QueryRowContext(ctx, "SELECT two_factor_secret FROM users WHERE id=? AND disabled=0 AND two_factor_enabled=1", challenge.UserID).Scan(&current)
+	fresh, err := scanAuthUser(tx.QueryRowContext(ctx, "SELECT "+authUserColumns+",u.two_factor_secret FROM users u WHERE u.id=? AND u.disabled=0 AND u.two_factor_enabled=1", challenge.UserID), &current)
 	if errors.Is(err, sql.ErrNoRows) || err == nil && current != stored {
 		return nil, errLoginChallengeInvalid
 	}
@@ -318,6 +328,10 @@ func (a *App) completeLoginChallenge(r *http.Request, challenge *loginChallenge,
 	if n != 1 || !challenge.ExpiresAt.After(a.now()) {
 		return nil, errLoginChallengeInvalid
 	}
+	// Return the account and grants from the transaction that issues the session.
+	if err := a.attachUserGrants(ctx, tx, fresh); err != nil {
+		return nil, err
+	}
 	cookie, err := a.insertSession(r, tx, challenge.UserID)
 	if err != nil {
 		return nil, err
@@ -330,15 +344,16 @@ func (a *App) completeLoginChallenge(r *http.Request, challenge *loginChallenge,
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
+	*user = *fresh
 	return cookie, nil
 }
 
 func (a *App) loadLoginUserByEmail(ctx context.Context, email string) (*User, string, error) {
-	row := a.db.QueryRowContext(ctx, `SELECT id,email,display_name,role,password_hash,disabled,two_factor_enabled,created_at FROM users WHERE email=?`, email)
+	row := a.db.QueryRowContext(ctx, `SELECT id,email,password_hash,disabled,two_factor_enabled FROM users WHERE email=?`, email)
 	var user User
-	var passwordHash, created string
+	var passwordHash string
 	var disabled, twoFactorEnabled int
-	if err := row.Scan(&user.ID, &user.Email, &user.DisplayName, &user.Role, &passwordHash, &disabled, &twoFactorEnabled, &created); err != nil {
+	if err := row.Scan(&user.ID, &user.Email, &passwordHash, &disabled, &twoFactorEnabled); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, "", errNotFound
 		}
@@ -346,7 +361,6 @@ func (a *App) loadLoginUserByEmail(ctx context.Context, email string) (*User, st
 	}
 	user.Disabled = intBool(disabled)
 	user.TwoFactorEnabled = intBool(twoFactorEnabled)
-	user.CreatedAt = parseTime(created)
 	return &user, passwordHash, nil
 }
 
@@ -739,13 +753,34 @@ func (a *App) handleLogout(w http.ResponseWriter, r *http.Request) {
 		// 页面跳转或关闭会取消请求，服务端撤销仍需完成。限制独立写入的等待时间。
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
 		defer cancel()
-		if _, err := a.db.ExecContext(ctx, `DELETE FROM sessions WHERE token_hash=?`, hashToken(cookie.Value)); err != nil {
+		if err := a.revokeLogoutSession(ctx, hashToken(cookie.Value)); err != nil {
 			a.log.Warn("failed to revoke session during logout", "error", err)
 			respondError(w, http.StatusInternalServerError, "failed to revoke session")
 			return
 		}
 	}
 	respondJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (a *App) revokeLogoutSession(ctx context.Context, tokenHash string) error {
+	tx, err := a.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, "DELETE FROM sessions WHERE token_hash=?", tokenHash); err != nil {
+		return err
+	}
+	// An absent session is already logged out. Verify the postcondition inside
+	// the transaction so a skipped delete cannot be reported as success.
+	var remains bool
+	if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sessions WHERE token_hash=?)", tokenHash).Scan(&remains); err != nil {
+		return err
+	}
+	if remains {
+		return errors.New("incomplete logout session revocation")
+	}
+	return tx.Commit()
 }
 
 const userPreferenceShowRemoteImages = "showRemoteImages"
@@ -760,8 +795,8 @@ func (a *App) userPreferences(ctx context.Context, userID string) (UserPreferenc
 
 func (a *App) userPreferencesWith(ctx context.Context, db dbQueryer, userID string) (UserPreferences, error) {
 	var value string
-	column := keyColumnSQL(a.config().DBDriver)
-	err := db.QueryRowContext(ctx, "SELECT value FROM system_settings WHERE "+column+"=?", userPreferenceShowRemoteImagesKey(userID)).Scan(&value)
+	query := "SELECT value FROM system_settings WHERE " + keyColumnSQL(a.config().DBDriver) + "=?"
+	err := db.QueryRowContext(ctx, query, userPreferenceShowRemoteImagesKey(userID)).Scan(&value)
 	if errors.Is(err, sql.ErrNoRows) {
 		return UserPreferences{}, nil
 	}
@@ -791,7 +826,7 @@ func (a *App) respondMePayload(w http.ResponseWriter, r *http.Request, user *Use
 
 // Lock the account before its session, after decoding the body. In particular,
 // a preference has no foreign key and must not reappear after an account purge.
-func (a *App) beginProfileWrite(w http.ResponseWriter, r *http.Request) (*sql.Tx, lockedSession) {
+func (a *App) beginAccountSessionWrite(w http.ResponseWriter, r *http.Request) (*sql.Tx, lockedSession) {
 	ctx := r.Context()
 	tx, err := a.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -834,7 +869,7 @@ func (a *App) handleUpdatePreferences(w http.ResponseWriter, r *http.Request) {
 		badRequest(w, errors.New("showRemoteImages is required"))
 		return
 	}
-	tx, session := a.beginProfileWrite(w, r)
+	tx, session := a.beginAccountSessionWrite(w, r)
 	if tx == nil {
 		return
 	}
@@ -843,13 +878,21 @@ func (a *App) handleUpdatePreferences(w http.ResponseWriter, r *http.Request) {
 	column := keyColumnSQL(driver)
 	query := upsertSQL(driver, "INSERT INTO system_settings("+column+",value,updated_at) VALUES(?,?,?)", "("+column+")",
 		"value=excluded.value,updated_at=excluded.updated_at", "value=VALUES(value),updated_at=VALUES(updated_at)")
-	if _, err := tx.ExecContext(r.Context(), query, userPreferenceShowRemoteImagesKey(currentUser(r).ID), strconv.FormatBool(*req.ShowRemoteImages), a.now().UTC().Format(time.RFC3339Nano)); err != nil {
+	now := a.now().UTC().Format(time.RFC3339Nano)
+	_, err := tx.ExecContext(r.Context(), query, userPreferenceShowRemoteImagesKey(currentUser(r).ID), strconv.FormatBool(*req.ShowRemoteImages), now)
+	if err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to update preferences")
 		return
 	}
-	if a.commitSessionWrite(w, tx, session, "failed to save preferences") {
-		respondJSON(w, http.StatusOK, map[string]any{"preferences": UserPreferences{ShowRemoteImages: *req.ShowRemoteImages}})
+	preferences, err := a.userPreferencesWith(r.Context(), tx, currentUser(r).ID)
+	if err != nil || preferences.ShowRemoteImages != *req.ShowRemoteImages {
+		respondError(w, http.StatusInternalServerError, "failed to verify preferences")
+		return
 	}
+	if !a.commitSessionWrite(w, tx, session, "failed to update preferences") {
+		return
+	}
+	respondJSON(w, http.StatusOK, map[string]any{"preferences": preferences})
 }
 
 func (a *App) handleUpdateProfile(w http.ResponseWriter, r *http.Request) {
@@ -874,7 +917,7 @@ func (a *App) handleUpdateProfile(w http.ResponseWriter, r *http.Request) {
 		badRequest(w, errors.New("显示名称不能超过 80 个字符"))
 		return
 	}
-	tx, session := a.beginProfileWrite(w, r)
+	tx, session := a.beginAccountSessionWrite(w, r)
 	if tx == nil {
 		return
 	}
@@ -886,7 +929,7 @@ func (a *App) handleUpdateProfile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	updated, err := a.userByIDWith(r.Context(), tx, user.ID)
-	if err != nil {
+	if err != nil || updated.DisplayName != displayName {
 		respondError(w, http.StatusInternalServerError, "failed to load profile")
 		return
 	}
@@ -895,7 +938,7 @@ func (a *App) handleUpdateProfile(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusInternalServerError, "failed to load preferences")
 		return
 	}
-	if !a.commitSessionWrite(w, tx, session, "failed to save profile") {
+	if !a.commitSessionWrite(w, tx, session, "failed to update profile") {
 		return
 	}
 	updated.AvatarURL = a.userAvatarURL(updated.ID)
@@ -988,12 +1031,8 @@ func (a *App) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 	// Linux.do 是绕过密码的第二条登录通道。改密后保留绑定等于给攻击者留门：
 	// 攻击者只要在受害期间绑过自己的第三方身份，改密也踢不掉他。与管理员重置
 	// 保持一致，自助改密也解除绑定，让用户重新授权一次。
-	if _, err := tx.ExecContext(r.Context(), `DELETE FROM oauth_identities WHERE user_id=?`, user.ID); err != nil {
+	if err := deleteUserOAuthBindingsTx(r.Context(), tx, user.ID); err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to revoke linked identities")
-		return
-	}
-	if _, err := tx.ExecContext(r.Context(), `DELETE FROM oauth_login_states WHERE user_id=?`, user.ID); err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to revoke login states")
 		return
 	}
 	if err := deleteUserTelegramBindingTx(r.Context(), tx, user.ID); err != nil {
@@ -1008,6 +1047,7 @@ func (a *App) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 	if !a.commitSessionWrite(w, tx, session, "failed to save password") {
 		return
 	}
+	a.auditAdmin(r, "auth.password.change", user.ID)
 	respondJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 

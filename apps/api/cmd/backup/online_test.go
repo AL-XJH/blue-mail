@@ -90,6 +90,28 @@ func (f onlineCLITestFixture) args(extra ...string) []string {
 	return append(args, extra...)
 }
 
+func TestSnapshotReceiptTerminalLayout(t *testing.T) {
+	digest := strings.Repeat("a", 64)
+	summary := &app.OnlineBackupSummary{Messages: 123456, Drafts: 2, Attachments: 450, Unindexed: 9, DKIMKeys: 3, ExternalCachedMessagesOnly: 65, Attempts: 1}
+	for _, input := range []*app.OnlineBackupSummary{nil, summary} {
+		out := snapshotReceipt(input, digest, true)
+		if !strings.HasSuffix(out, "\nsha256="+digest+"\n") || !strings.Contains(out, "NOT included") {
+			t.Fatal("receipt needs a standalone digest and a scope warning")
+		}
+		for line := range strings.SplitSeq(out, "\n") {
+			if len(line) > 80 {
+				t.Fatalf("receipt wraps on an 80-column terminal: %q", line)
+			}
+		}
+	}
+	lines := strings.Split(snapshotReceipt(summary, digest, true), "\n")
+	for i, count := range []string{"123456", "2", "450", "9", "3", "65", "1"} {
+		if len(lines) <= i+2 || len(lines[i+2]) != len(lines[2]) || !strings.HasSuffix(lines[i+2], " "+count) {
+			t.Fatalf("misaligned or incorrect snapshot count at row %d", i+1)
+		}
+	}
+}
+
 func TestCreateOnlineCLIActualSQLiteEncryptionAndStagedRecovery(t *testing.T) {
 	f := newOnlineCLIFixture(t)
 	// An explicit online CLI must not use service configuration or start App.

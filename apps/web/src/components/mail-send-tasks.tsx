@@ -4,7 +4,6 @@ import {
   ChevronLeft,
   Clock3,
   History,
-  Mail,
   MailOpen,
   RefreshCcw,
   RotateCcw,
@@ -13,7 +12,12 @@ import {
   Trash2,
   X,
 } from "lucide-react"
-import { MailEmptyState, MailPagination, MessageSkeleton } from "@/components/mail-list-parts"
+import {
+  MailEmptyState,
+  MailPagination,
+  MessageSkeleton,
+  ReaderEmptyState,
+} from "@/components/mail-list-parts"
 import { CompactMessageRow, MessageRow } from "@/components/mail-message-row"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -180,7 +184,7 @@ export function ScheduledSendView(props: {
                 <Button
                   variant="outline"
                   size="sm"
-                  className="border-destructive/30 text-destructive hover:border-destructive/50 hover:bg-destructive/10 hover:text-destructive"
+                  className="border-destructive/30 text-destructive dark:[--destructive:346_78%_76%] hover:border-destructive/50 hover:bg-destructive/10 hover:text-destructive"
                   disabled={props.pendingIds.has(item.id)}
                   onClick={() => props.onCancel(item)}
                 >
@@ -224,7 +228,7 @@ export function ScheduledSendView(props: {
               </p>
             )}
             {item.status === "failed" && item.error && (
-              <div className="rounded-xl border border-destructive/25 bg-destructive/5 p-4 text-xs text-destructive">
+              <div className="rounded-lg border border-destructive/25 bg-destructive/5 p-4 text-sm leading-relaxed text-destructive [overflow-wrap:anywhere] dark:[--destructive:346_78%_76%]">
                 <div className="mb-1.5 font-medium">{uiText("失败原因")}</div>
                 <div className="whitespace-pre-wrap break-words leading-relaxed">
                   {uiText(deliveryErrorMessage(item.error))}
@@ -299,7 +303,8 @@ function ScheduledStatusBadge({ status }: { status: ScheduledSend["status"] }) {
   const styles: Record<ScheduledSend["status"], string> = {
     pending: "border-border bg-muted/60 text-muted-foreground",
     sending: "border-warning-border bg-warning-soft text-warning-strong dark:text-warning",
-    failed: "border-destructive/30 bg-destructive/10 text-destructive",
+    failed:
+      "border-destructive/30 bg-destructive/10 text-destructive dark:[--destructive:346_78%_76%]",
     sent: "border-success-border bg-success-soft text-success-strong dark:text-success",
     canceled: "border-border bg-muted text-muted-foreground/80",
     cancelled: "border-border bg-muted text-muted-foreground/80",
@@ -508,7 +513,7 @@ export function SendQueueView({
                 <Button
                   variant="outline"
                   size="sm"
-                  className="border-destructive/30 text-destructive hover:border-destructive/50 hover:bg-destructive/10 hover:text-destructive"
+                  className="border-destructive/30 text-destructive dark:[--destructive:346_78%_76%] hover:border-destructive/50 hover:bg-destructive/10 hover:text-destructive"
                   disabled={clearing || pendingIds.has(item.id)}
                   onClick={() => onCancel(item)}
                 >
@@ -591,7 +596,7 @@ export function SendQueueView({
               </div>
             )}
             {failure && (
-              <div className="rounded-xl border border-destructive/25 bg-destructive/5 p-4 text-xs text-destructive">
+              <div className="rounded-lg border border-destructive/25 bg-destructive/5 p-4 text-sm leading-relaxed text-destructive [overflow-wrap:anywhere] dark:[--destructive:346_78%_76%]">
                 <div className="mb-1.5 font-medium">{uiText("失败原因")}</div>
                 <div className="whitespace-pre-wrap break-words leading-relaxed">
                   {uiText(deliveryErrorMessage(failure))}
@@ -924,7 +929,7 @@ function MailboxStyleListView({
           )}
           {onBatchCancel && (
             <DropdownMenuItem
-              className="text-destructive"
+              className="text-destructive dark:[--destructive:346_78%_76%]"
               disabled={batchPending}
               onSelect={() => {
                 onBatchCancel(checkedRows)
@@ -944,15 +949,17 @@ function MailboxStyleListView({
         <Button
           type="button"
           variant="ghost"
+          aria-label={uiText(filterLabel)}
+          title={uiText(filterLabel)}
           className={cn(
             "relative inline-flex h-9 flex-none items-center gap-1.5 rounded-lg border px-2.5 text-xs font-normal transition-[border-color,background-color,color,box-shadow] duration-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/20",
             filterActive
-              ? "border-brand/30 bg-brand-soft text-brand"
-              : "border-input bg-background/80 text-muted-foreground shadow-[var(--control-shadow)] hover:border-brand/30 hover:bg-accent/70 hover:text-foreground"
+              ? "border-brand/30 bg-brand-soft text-brand-strong"
+              : "border-input bg-card text-muted-foreground shadow-[var(--control-shadow)] hover:border-brand/30 hover:bg-accent/70 hover:text-foreground"
           )}
         >
           <SlidersHorizontal className="h-4 w-4" />
-          <span className="hidden sm:inline">{uiText(filterLabel)}</span>
+          <span className="hidden @[18rem]/tools:inline">{uiText(filterLabel)}</span>
         </Button>
       </DropdownMenuTrigger>
       <DropdownMenuContent align="end">
@@ -974,16 +981,16 @@ function MailboxStyleListView({
     </DropdownMenu>
   )
 
-  const searchInput = (placeholder: string, heightClass: string) => (
+  const searchInput = (
     <div className="group relative min-w-0 flex-1">
-      <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground transition-colors duration-200 group-focus-within:text-brand/80" />
+      <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground transition-colors duration-200 group-focus-within:text-brand-strong" />
       <Input
         value={query}
         onChange={(event) => onQueryChange(event.target.value)}
-        placeholder={uiText(placeholder)}
-        aria-label={uiText(placeholder)}
+        placeholder={uiText("搜索主题、收件人...")}
+        aria-label={uiText("搜索主题、收件人...")}
         maxLength={MAX_SEARCH_QUERY_LENGTH}
-        className={cn(heightClass, "py-2 pl-9 pr-8 text-sm")}
+        className="h-9 min-w-0 bg-muted/50 py-2 pl-9 pr-2 text-sm shadow-none hover:border-brand/35 focus-visible:bg-card"
       />
     </div>
   )
@@ -993,7 +1000,7 @@ function MailboxStyleListView({
       <Button
         variant="ghost"
         size="icon"
-        className="size-8 flex-none text-muted-foreground"
+        className="size-8 flex-none text-muted-foreground hover:bg-brand-soft hover:text-brand-strong"
         onClick={onRefresh}
         disabled={refreshing}
         title={uiText("刷新")}
@@ -1005,7 +1012,7 @@ function MailboxStyleListView({
         <Button
           variant="ghost"
           size="icon"
-          className="size-8 flex-none text-muted-foreground"
+          className="size-8 flex-none text-muted-foreground hover:bg-brand-soft hover:text-brand-strong"
           onClick={onClearFilters}
           title={uiText("重置筛选")}
           aria-label={uiText("重置筛选")}
@@ -1018,7 +1025,7 @@ function MailboxStyleListView({
           type="button"
           variant="ghost"
           size="icon"
-          className="size-8 flex-none text-destructive hover:text-destructive"
+          className="size-8 flex-none text-destructive dark:[--destructive:346_78%_76%] hover:bg-destructive/10 hover:text-destructive"
           onClick={onClearAll.onClear}
           disabled={onClearAll.disabled}
           title={onClearAll.label}
@@ -1033,7 +1040,7 @@ function MailboxStyleListView({
   const listContent = (
     <ScrollArea
       key={`task-mail-list-${pageIndex}-${pageSize}-${filterLabel}`}
-      className="min-h-0 flex-1"
+      className="@container/mail min-h-0 flex-1 bg-card"
     >
       {loadError && <TaskLoadError message={loadError} retrying={refreshing} onRetry={onRefresh} />}
       {loading && <MessageSkeleton compact={compactMode} />}
@@ -1089,6 +1096,36 @@ function MailboxStyleListView({
     />
   )
 
+  const singlePane = (
+    <div className="@container/tools flex min-h-0 flex-1 flex-col bg-card">
+      <div className="flex min-h-12 shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border/80 px-3 py-2 sm:px-4">
+        <div className="flex min-w-0 flex-[1_1_10rem] items-center gap-2">
+          {canOrganize && (
+            <Checkbox
+              aria-label={uiText("选择当前页任务")}
+              checked={allChecked ? true : someChecked ? "indeterminate" : false}
+              onCheckedChange={(value) => toggleSelectAll(value === true)}
+              className="flex-none"
+            />
+          )}
+          {searchInput}
+        </div>
+        <div className="ml-auto flex shrink-0 items-center gap-1">
+          {checkedCount > 0 ? (
+            batchActionMenu
+          ) : (
+            <>
+              {filterMenu}
+              {toolbarActions}
+            </>
+          )}
+        </div>
+      </div>
+      {listContent}
+      {pagination}
+    </div>
+  )
+
   if (compactMode) {
     if (selectedId) {
       return (
@@ -1097,48 +1134,20 @@ function MailboxStyleListView({
         </div>
       )
     }
-    return (
-      <div className="flex min-h-0 flex-1 flex-col bg-background">
-        <div className="flex min-h-12 shrink-0 items-center justify-between gap-2 border-b border-border/70 px-2 sm:px-4">
-          <div className="flex min-w-0 flex-1 items-center gap-2">
-            {canOrganize && (
-              <Checkbox
-                aria-label={uiText("选择当前页任务")}
-                checked={allChecked ? true : someChecked ? "indeterminate" : false}
-                onCheckedChange={(value) => toggleSelectAll(value === true)}
-                className="flex-none"
-              />
-            )}
-            {searchInput("搜索主题、收件人...", "h-8 text-xs")}
-          </div>
-          <div className="flex shrink-0 items-center gap-1">
-            {checkedCount > 0 ? (
-              batchActionMenu
-            ) : (
-              <>
-                {filterMenu}
-                {toolbarActions}
-              </>
-            )}
-          </div>
-        </div>
-        {listContent}
-        {pagination}
-      </div>
-    )
+    return singlePane
   }
 
   const leftPane = (
-    <div className="flex h-full min-h-0 flex-col">
-      <div className="relative z-20 shrink-0 px-4 pb-3 pt-3">
+    <div className="@container/tools flex h-full min-h-0 flex-col bg-card">
+      <div className="relative z-20 shrink-0 px-2 pt-3 @xs/tools:px-3 @sm/tools:px-4">
         <div className="flex items-center gap-2">
-          {searchInput("搜索主题、收件人...", "h-9 text-sm")}
+          {searchInput}
           {filterMenu}
         </div>
       </div>
-      <div className="shrink-0 border-b border-border/70 p-3 md:p-4">
+      <div className="shrink-0 border-b border-border/80 px-2 py-2 @xs/tools:px-3 @sm/tools:px-4">
         <div className="flex items-center justify-between gap-2">
-          <div className="flex min-w-0 flex-1 items-center gap-2">
+          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1 @xs/tools:gap-2">
             {canOrganize && (
               <Checkbox
                 aria-label={uiText("选择当前页任务")}
@@ -1147,7 +1156,7 @@ function MailboxStyleListView({
                 className="h-4 w-4 flex-none"
               />
             )}
-            <h1 className="min-w-0 flex-1 truncate whitespace-nowrap text-lg font-semibold md:text-xl">
+            <h1 className="min-w-0 flex-[1_1_4rem] truncate text-base font-semibold tracking-tight @xs/tools:text-lg">
               {title}
             </h1>
             {checkedCount > 0 ? (
@@ -1172,48 +1181,13 @@ function MailboxStyleListView({
       {selectedId ? (
         renderDetail(selectedId, () => setSelectedId(null))
       ) : (
-        <div className="mail-detail-empty relative flex h-full items-center justify-center overflow-hidden p-6 text-muted-foreground">
-          <div className="mail-detail-empty-inner relative text-center">
-            <div className="mail-detail-empty-icon mx-auto mb-4 flex size-16 items-center justify-center rounded-xl border border-border/70 bg-muted/80">
-              <Mail className="h-7 w-7 text-brand/70" />
-            </div>
-            <p className="text-sm">{uiText("点击一封任务以查看详情")}</p>
-          </div>
-        </div>
+        <ReaderEmptyState text={uiText("点击一封任务以查看详情")} />
       )}
     </section>
   )
   if (part === "left") return leftPane
   if (part === "right") return rightPane
-  return (
-    <div className="flex min-h-0 flex-1 flex-col bg-background">
-      <div className="flex min-h-12 shrink-0 items-center justify-between gap-2 border-b border-border/70 px-2 sm:px-4">
-        <div className="flex min-w-0 flex-1 items-center gap-2">
-          {canOrganize && (
-            <Checkbox
-              aria-label={uiText("选择当前页任务")}
-              checked={allChecked ? true : someChecked ? "indeterminate" : false}
-              onCheckedChange={(value) => toggleSelectAll(value === true)}
-              className="flex-none"
-            />
-          )}
-          {searchInput("搜索主题、收件人...", "h-8 text-xs")}
-        </div>
-        <div className="flex shrink-0 items-center gap-1">
-          {checkedCount > 0 ? (
-            batchActionMenu
-          ) : (
-            <>
-              {filterMenu}
-              {toolbarActions}
-            </>
-          )}
-        </div>
-      </div>
-      {listContent}
-      {pagination}
-    </div>
-  )
+  return singlePane
 }
 
 function SendQueueStatusBadge({
@@ -1239,7 +1213,8 @@ function SendQueueStatusBadge({
     queued: "border-border bg-muted/60 text-muted-foreground",
     sending: "border-warning-border bg-warning-soft text-warning-strong dark:text-warning",
     delivered: "border-success-border bg-success-soft text-success-strong dark:text-success",
-    failed: "border-destructive/30 bg-destructive/10 text-destructive",
+    failed:
+      "border-destructive/30 bg-destructive/10 text-destructive dark:[--destructive:346_78%_76%]",
     canceled: "border-border bg-muted text-muted-foreground/80",
     warning: "border-warning-border bg-warning-soft text-warning-strong dark:text-warning",
   }
@@ -1266,7 +1241,9 @@ function TaskLoadError({
 }) {
   return (
     <div role="alert" className="space-y-3 p-6 text-center text-sm">
-      <p className="text-destructive">{uiText(message)}</p>
+      <p className="text-destructive [overflow-wrap:anywhere] dark:[--destructive:346_78%_76%]">
+        {uiText(message)}
+      </p>
       <Button type="button" variant="outline" size="sm" onClick={onRetry} disabled={retrying}>
         {uiText(retrying ? "正在重试…" : "重试")}
       </Button>
@@ -1332,7 +1309,7 @@ export function SendQueueAuditDialog({
                       <span>{uiText("尝试次数：{0}", [event.attemptCount])}</span>
                     )}
                     {event.error && (
-                      <span className="w-full rounded bg-destructive/[0.08] px-2 py-1.5 text-destructive">
+                      <span className="w-full rounded bg-destructive/[0.08] px-2 py-1.5 leading-relaxed text-destructive [overflow-wrap:anywhere] dark:[--destructive:346_78%_76%]">
                         {uiText(deliveryErrorMessage(event.error))}
                       </span>
                     )}

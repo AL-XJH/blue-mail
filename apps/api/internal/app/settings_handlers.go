@@ -3,6 +3,7 @@ package app
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,6 +23,8 @@ type SystemSettings struct {
 	PublicHostname                      string   `json:"publicHostname"`
 	PublicBaseURL                       string   `json:"publicBaseUrl"`
 	SiteTitle                           string   `json:"siteTitle"`
+	DefaultTheme                        string   `json:"defaultTheme"`
+	AvailableThemes                     []string `json:"availableThemes"`
 	SMTPHost                            string   `json:"smtpHost"`
 	SMTPPort                            string   `json:"smtpPort"`
 	SMTPUsername                        string   `json:"smtpUsername"`
@@ -89,6 +92,8 @@ type systemSettingsUpdate struct {
 	PublicHostname                  string   `json:"publicHostname"`
 	PublicBaseURL                   string   `json:"publicBaseUrl"`
 	SiteTitle                       string   `json:"siteTitle"`
+	DefaultTheme                    string   `json:"defaultTheme"`
+	AvailableThemes                 []string `json:"availableThemes"`
 	SMTPHost                        string   `json:"smtpHost"`
 	SMTPPort                        string   `json:"smtpPort"`
 	SMTPUsername                    string   `json:"smtpUsername"`
@@ -179,21 +184,23 @@ func (u systemSettingsUpdate) has(key string) bool {
 }
 
 type PublicSettings struct {
-	OpenRegistration           bool   `json:"openRegistration"`
-	InviteRegistrationEnabled  bool   `json:"inviteRegistrationEnabled"`
-	TurnstileEnabled           bool   `json:"turnstileEnabled"`
-	TurnstileSiteKey           string `json:"turnstileSiteKey"`
-	PublicHostname             string `json:"publicHostname"`
-	SiteTitle                  string `json:"siteTitle"`
-	MailAutoRefresh            bool   `json:"mailAutoRefresh"`
-	MailRefreshMs              int    `json:"mailRefreshMs"`
-	MailTranslateAuto          bool   `json:"mailTranslateAuto"`
-	MaxOutboundMessageBytes    int64  `json:"maxOutboundMessageBytes"`
-	ExternalIMAPEnabled        bool   `json:"externalImapEnabled"`
-	ExternalIMAPGmailOAuth     bool   `json:"externalImapGmailOAuth"`
-	ExternalIMAPOutlookOAuth   bool   `json:"externalImapOutlookOAuth"`
-	LinuxDoSSOEnabled          bool   `json:"linuxDoSSOEnabled"`
-	LinuxDoRegistrationEnabled bool   `json:"linuxDoRegistrationEnabled"`
+	OpenRegistration           bool     `json:"openRegistration"`
+	InviteRegistrationEnabled  bool     `json:"inviteRegistrationEnabled"`
+	TurnstileEnabled           bool     `json:"turnstileEnabled"`
+	TurnstileSiteKey           string   `json:"turnstileSiteKey"`
+	PublicHostname             string   `json:"publicHostname"`
+	SiteTitle                  string   `json:"siteTitle"`
+	DefaultTheme               string   `json:"defaultTheme"`
+	AvailableThemes            []string `json:"availableThemes"`
+	MailAutoRefresh            bool     `json:"mailAutoRefresh"`
+	MailRefreshMs              int      `json:"mailRefreshMs"`
+	MailTranslateAuto          bool     `json:"mailTranslateAuto"`
+	MaxOutboundMessageBytes    int64    `json:"maxOutboundMessageBytes"`
+	ExternalIMAPEnabled        bool     `json:"externalImapEnabled"`
+	ExternalIMAPGmailOAuth     bool     `json:"externalImapGmailOAuth"`
+	ExternalIMAPOutlookOAuth   bool     `json:"externalImapOutlookOAuth"`
+	LinuxDoSSOEnabled          bool     `json:"linuxDoSSOEnabled"`
+	LinuxDoRegistrationEnabled bool     `json:"linuxDoRegistrationEnabled"`
 	// TwoFactorEnabled is the site-wide switch. When it is off every
 	// /me/2fa/setup returns 400, so the profile page must not offer the button.
 	TwoFactorEnabled bool `json:"twoFactorEnabled"`
@@ -243,6 +250,9 @@ func (a *App) handlePublicSettings(w http.ResponseWriter, r *http.Request) {
 	gmailOAuthConfigured := strings.TrimSpace(snap.ExternalIMAPGmailClientID) != "" && strings.TrimSpace(snap.ExternalIMAPGmailClientSecret) != ""
 	outlookOAuthConfigured := strings.TrimSpace(snap.ExternalIMAPOutlookClientID) != "" && strings.TrimSpace(snap.ExternalIMAPOutlookClientSecret) != ""
 	settings := PublicSettings{OpenRegistration: snap.OpenRegistration, InviteRegistrationEnabled: snap.InviteRegistrationEnabled, TurnstileEnabled: enabled, TurnstileSiteKey: snap.TurnstileSiteKey, PublicHostname: snap.PublicHostname, SiteTitle: snap.SiteTitle, MailAutoRefresh: snap.MailAutoRefresh, MailRefreshMs: refreshSeconds * 1000, MailTranslateAuto: snap.MailTranslateAuto, MaxOutboundMessageBytes: outboundMessageSizeLimit(snap), ExternalIMAPEnabled: snap.ExternalIMAPEnabled, ExternalIMAPGmailOAuth: gmailOAuthConfigured, ExternalIMAPOutlookOAuth: outlookOAuthConfigured, LinuxDoSSOEnabled: linuxDoEnabled, LinuxDoRegistrationEnabled: linuxDoEnabled && snap.LinuxDoRegistrationEnabled, TwoFactorEnabled: snap.TwoFactorEnabled, TelegramMiniAppEnabled: snap.TelegramMiniAppEnabled}
+
+	settings.DefaultTheme = snap.DefaultTheme
+	settings.AvailableThemes = strings.Split(snap.AvailableThemes, ",")
 
 	// Include available domains for mailbox creation during registration
 	if snap.OpenRegistration || snap.InviteRegistrationEnabled || (linuxDoEnabled && snap.LinuxDoRegistrationEnabled) {
@@ -299,6 +309,10 @@ func (a *App) handleUpdateSystemSettings(w http.ResponseWriter, r *http.Request)
 	defer a.settingsUpdateMu.Unlock()
 	snapshot := *a.config()
 	next := snapshot
+	if err := next.updateThemes(req); err != nil {
+		badRequest(w, err)
+		return
+	}
 	// 未提交的字段一律沿用当前值；否则部分 POST 会把安全开关/连接参数清空。
 	if !req.has("publicHostname") {
 		req.PublicHostname = next.PublicHostname
@@ -805,14 +819,29 @@ func (a *App) handleUpdateSystemSettings(w http.ResponseWriter, r *http.Request)
 		}
 	}
 
-	if err := a.saveSystemSettings(r.Context(), next); err != nil {
-		// 落库失败（锁库、磁盘满、schema 漂移）必须留下服务端线索，
-		// 否则只剩一句通用提示，问题无法定位。
+	// The request may have waited for another save or spent time validating
+	// settings. Recheck the session, role and grant before writing anything.
+	tx, _, session := a.beginAdminSessionWriteWithSession(w, r, PermissionSettingsUpdate)
+	if tx == nil {
+		return
+	}
+	defer tx.Rollback()
+	if err := a.writeSystemSettings(r.Context(), tx, next); err != nil {
 		a.log.Error("failed to save system settings", "error", err)
 		respondError(w, http.StatusInternalServerError, "failed to save settings")
 		return
 	}
+	if !session.expiresAt.After(a.now()) {
+		respondExpiredSession(w)
+		return
+	}
+	if err := tx.Commit(); err != nil {
+		a.log.Error("failed to commit system settings", "error", err)
+		respondError(w, http.StatusInternalServerError, "failed to save settings")
+		return
+	}
 	a.setConfig(next)
+	a.auditSettingsUpdate(r, snapshot, next)
 	if normalizeHostname(next.PublicHostname) != currentPublicHostname {
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 20*time.Second)
 		a.applyTLSCertificate(ctx)
@@ -948,7 +977,7 @@ func (a *App) handleTestSMTP(w http.ResponseWriter, r *http.Request) {
 	now := a.now().UTC()
 	subject := "BlueMail Email SMTP 测试"
 	bodyText := "这是一封 SMTP 测试邮件。"
-	bodyHTML := "<p>这是一封 SMTP 测试邮件。</p>"
+	bodyHTML := smtpTestIntro + noticeEnd
 	if tpl, err := a.mailTemplate(r.Context(), smtpTestTemplateKey); err == nil {
 		rendered := renderMailTemplate(tpl, templateRenderData{
 			To:             to,
@@ -989,6 +1018,8 @@ func (a *App) systemSettingsSnapshot() SystemSettings {
 		PublicHostname:                      snap.PublicHostname,
 		PublicBaseURL:                       snap.PublicBaseURL,
 		SiteTitle:                           snap.SiteTitle,
+		DefaultTheme:                        snap.DefaultTheme,
+		AvailableThemes:                     strings.Split(snap.AvailableThemes, ","),
 		SMTPHost:                            snap.SMTPHost,
 		SMTPPort:                            snap.SMTPPort,
 		SMTPUsername:                        snap.SMTPUsername,
@@ -1055,13 +1086,21 @@ func (a *App) systemSettingsSnapshot() SystemSettings {
 var persistedSystemSettingKeys = slices.Sorted(maps.Keys(systemSettingValues(Config{}, func(string) string { return "" })))
 
 func (a *App) readSettingValues(ctx context.Context, keys []string) (map[string]string, error) {
+	return a.readSettingValuesWith(ctx, a.db, keys, false)
+}
+
+func (a *App) readSettingValuesWith(ctx context.Context, db dbRowsQueryer, keys []string, forUpdate bool) (map[string]string, error) {
 	column := keyColumnSQL(a.config().DBDriver)
 	args := make([]any, len(keys))
 	for i, key := range keys {
 		args[i] = key
 	}
 	params := strings.TrimSuffix(strings.Repeat("?,", len(args)), ",")
-	rows, err := a.db.QueryContext(ctx, "SELECT "+column+",value FROM system_settings WHERE "+column+" IN ("+params+")", args...)
+	query := "SELECT " + column + ",value FROM system_settings WHERE " + column + " IN (" + params + ")"
+	if forUpdate {
+		query += a.permissionGroupWriteLock()
+	}
+	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -1083,6 +1122,7 @@ func (a *App) loadPersistedSystemSettings(ctx context.Context) error {
 		return err
 	}
 	cfg := *a.config()
+	cfg.loadThemes(values)
 	for key, value := range values {
 		switch key {
 		case "publicHostname":
@@ -1341,6 +1381,8 @@ func systemSettingValues(cfg Config, seal func(string) string) map[string]string
 		"publicHostname":                  cfg.PublicHostname,
 		"publicBaseUrl":                   cfg.PublicBaseURL,
 		"siteTitle":                       cfg.SiteTitle,
+		"availableThemes":                 cfg.AvailableThemes,
+		"defaultTheme":                    cfg.DefaultTheme,
 		"smtpHost":                        cfg.SMTPHost,
 		"smtpPort":                        cfg.SMTPPort,
 		"smtpUsername":                    cfg.SMTPUsername,
@@ -1394,6 +1436,18 @@ func systemSettingValues(cfg Config, seal func(string) string) map[string]string
 }
 
 func (a *App) saveSystemSettings(ctx context.Context, cfg Config) error {
+	tx, err := a.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := a.writeSystemSettings(ctx, tx, cfg); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (a *App) writeSystemSettings(ctx context.Context, tx *sql.Tx, cfg Config) error {
 	var sealErr error
 	seal := func(v string) string {
 		sealed, err := a.sealSettingSecret(v)
@@ -1417,15 +1471,26 @@ func (a *App) saveSystemSettings(ctx context.Context, cfg Config) error {
 	tuples := strings.TrimSuffix(strings.Repeat("(?,?,?),", len(persistedSystemSettingKeys)), ",")
 	query := upsertSQL(driver, "INSERT INTO system_settings("+column+",value,updated_at) VALUES"+tuples, "("+column+")",
 		"value=excluded.value,updated_at=excluded.updated_at", "value=VALUES(value),updated_at=VALUES(updated_at)")
-	tx, err := a.db.BeginTx(ctx, nil)
+	result, err := tx.ExecContext(ctx, query, args...)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx, query, args...); err != nil {
+	// A skipped upsert must not publish a partially persisted snapshot.
+	// MySQL counts changed duplicates twice and unchanged ones as zero.
+	if driver == databaseDriverMySQL {
+		stored, err := a.readSettingValuesWith(ctx, tx, persistedSystemSettingKeys, false)
+		if err != nil {
+			return err
+		}
+		if !maps.Equal(stored, values) {
+			return errors.New("incomplete system settings update")
+		}
+	} else if n, err := result.RowsAffected(); err != nil {
 		return err
+	} else if n != int64(len(persistedSystemSettingKeys)) {
+		return fmt.Errorf("incomplete system settings update: wrote %d of %d rows", n, len(persistedSystemSettingKeys))
 	}
-	return tx.Commit()
+	return nil
 }
 
 func cleanIDList(items []string) []string {

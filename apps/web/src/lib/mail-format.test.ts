@@ -3,6 +3,7 @@ import { test } from "node:test"
 import { splitEmails } from "./compose-recipients"
 import {
   planMailDeletion,
+  selectedBulkFolder,
   allowMessageSender,
   distinctReplyTo,
   extractAddress,
@@ -16,6 +17,25 @@ import {
   sameEmailAddress,
   selectedSenderDraft,
 } from "./mail-format"
+
+test("bulk restore actions follow selected rows across folders in starred and label results", () => {
+  const rows = ["Inbox", "Archive", "Archives", "Spam", "Junk", "Trash", "回收站"].map(
+    (folder) => ({ id: folder, folder })
+  )
+  assert.equal(selectedBulkFolder(rows, ["Archive", "Archives"]), "Archive")
+  assert.equal(selectedBulkFolder(rows, ["Spam", "Junk"]), "Spam")
+  assert.equal(selectedBulkFolder(rows, ["Trash"]), "Trash")
+  for (const ids of [
+    [],
+    ["回收站"],
+    ["Inbox"],
+    ["Trash", "Archive"],
+    ["Spam", "Inbox"],
+    ["Archive", "missing"],
+  ]) {
+    assert.equal(selectedBulkFolder(rows, ids), "")
+  }
+})
 
 test("attachment filters match literal filename terms in any order and retain delivery order", () => {
   const msg = { id: "mail", externalAccountId: "external" }

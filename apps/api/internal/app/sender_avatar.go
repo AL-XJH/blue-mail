@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"encoding/xml"
 	"errors"
+	"image/png"
 	"io"
 	"io/fs"
 	"net/http"
@@ -17,7 +18,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"time"
 	"unicode"
 )
 
@@ -229,7 +229,7 @@ func normalizeSenderDomain(raw string) string {
 	if len(raw) > 253 || !strings.Contains(raw, ".") {
 		return ""
 	}
-	for _, label := range strings.Split(raw, ".") {
+	for label := range strings.SplitSeq(raw, ".") {
 		if label == "" || len(label) > 63 {
 			return ""
 		}
@@ -284,11 +284,16 @@ func resolveSenderLogoSlug(domain, name string) string {
 		// when the display name happens to contain a brand word.
 		return ""
 	}
-	labels := strings.Split(host, ".")
-	for i := 0; i < len(labels)-1; i++ {
-		if slug, ok := m.Domains[strings.Join(labels[i:], ".")]; ok {
+	// 直接切取主机名后缀，保留最具体的域名优先级，不匹配顶级域。
+	for {
+		_, suffix, ok := strings.Cut(host, ".")
+		if !ok {
+			break
+		}
+		if slug, ok := m.Domains[host]; ok {
 			return slug
 		}
+		host = suffix
 	}
 	// 域名不在品牌表里就到此为止：否则任何域名都能用显示名（或裸 local part）
 	// 冒充品牌，阅读页就会显示对方的品牌徽标。
@@ -337,42 +342,26 @@ func senderLogoByName(m *senderLogoMap, name string) string {
 
 // 独立的 image/svg+xml 需要 SVG 命名空间。部分图标只声明了固定像素尺寸，
 // 补齐等效的 viewBox，让它们在不同头像尺寸下按原比例缩放。
-func prepareSenderLogoRoot(root *xml.StartElement) (currentColor bool) {
+func prepareSenderLogoRoot(root *xml.StartElement) {
 	if root.Name.Space == "" {
 		root.Attr = append(root.Attr, xml.Attr{Name: xml.Name{Local: "xmlns"}, Value: "http://www.w3.org/2000/svg"})
 	}
 	var width, height string
 	var hasViewBox bool
-	var style *xml.Attr
 	for i := range root.Attr {
 		attr := &root.Attr[i]
 		switch attr.Name.Local {
 		case "viewBox":
 			hasViewBox = true
-		case "style":
-			style = attr
-		case "fill", "stroke":
-			currentColor = currentColor || strings.EqualFold(strings.TrimSpace(attr.Value), "currentColor")
 		case "width":
 			width = senderLogoPixels(attr.Value)
 		case "height":
 			height = senderLogoPixels(attr.Value)
 		}
 	}
-	// 独立 img 不继承页面文字颜色。允许 currentColor 随页面主题变化，
-	// 保留路径自己的彩色填充（如 AWS 的橙色箭头）。
-	if currentColor {
-		const scheme = "color-scheme:light dark;"
-		if style == nil {
-			root.Attr = append(root.Attr, xml.Attr{Name: xml.Name{Local: "style"}, Value: scheme})
-		} else if !strings.Contains(strings.ToLower(style.Value), "color-scheme") {
-			style.Value = scheme + style.Value
-		}
-	}
 	if !hasViewBox && width != "" && height != "" {
 		root.Attr = append(root.Attr, xml.Attr{Name: xml.Name{Local: "viewBox"}, Value: "0 0 " + width + " " + height})
 	}
-	return currentColor
 }
 
 func senderLogoPixels(length string) string {
@@ -387,62 +376,80 @@ func senderLogoPixels(length string) string {
 }
 
 // 只识别常见的单色徽标。多色、渐变和自定义样式使用原稿，避免反转品牌色。
-type senderLogoPalette struct {
-	dark, light, custom bool
-	currentColor        bool
-}
+type senderLogoPaint uint8
 
-// 返回是否显式设置了填充。仅有 stroke 或 fill-rule 的路径仍会继承填充。
-func (p *senderLogoPalette) observe(attr xml.Attr) bool {
-	if p.custom {
-		return false
-	}
-	switch attr.Name.Local {
-	case "fill", "stroke", "color", "stop-color":
-		p.observeColor(attr.Value)
-		return attr.Name.Local == "fill"
-	case "style":
-		hasFill := false
-		for decl := range strings.SplitSeq(attr.Value, ";") {
-			if strings.TrimSpace(decl) == "" {
-				continue
-			}
-			key, value, _ := strings.Cut(decl, ":")
-			switch strings.ToLower(strings.TrimSpace(key)) {
-			case "fill":
-				hasFill = true
-				p.observeColor(value)
-			case "stroke":
-				p.observeColor(value)
-			case "fill-rule", "clip-rule", "stroke-width", "stroke-linecap", "stroke-linejoin":
-				// 几何属性不影响衬底颜色。
-			default:
-				p.custom = true
-			}
-			if p.custom {
-				return false
-			}
-		}
-		return hasFill
-	}
-	return false
-}
+const (
+	logoNoPaint senderLogoPaint = iota
+	logoCurrentColor
+	logoDark
+	logoLight
+	logoOther
+)
 
-func (p *senderLogoPalette) observeColor(value string) {
+func senderLogoPaintValue(value string) senderLogoPaint {
 	value = strings.ToLower(strings.TrimSpace(value))
 	switch value {
 	case "none", "transparent":
+		return logoNoPaint
 	case "currentcolor":
-		p.currentColor = true
+		return logoCurrentColor
 	case "black":
-		p.dark = true
+		return logoDark
 	case "white":
+		return logoLight
+	}
+	dark, light := senderLogoNeutral(value)
+	if dark {
+		return logoDark
+	}
+	if light {
+		return logoLight
+	}
+	return logoOther
+}
+
+type senderLogoScope struct{ fill, stroke, color senderLogoPaint }
+type senderLogoPalette struct{ dark, light, currentColor, other, custom bool }
+
+// currentColor 随 fill/stroke 继承，直到真正绘制时才取该元素的 color。
+func (p *senderLogoPalette) observe(paint, color senderLogoPaint) {
+	if paint == logoCurrentColor {
+		paint = color
+	}
+	switch paint {
+	case logoDark:
+		p.dark = true
+	case logoLight:
 		p.light = true
+	case logoCurrentColor:
+		p.currentColor = true
+	case logoOther:
+		p.other = true
+	}
+}
+
+func (s *senderLogoScope) apply(key, value string, inline bool, p *senderLogoPalette) {
+	switch key {
+	case "fill":
+		s.fill = senderLogoPaintValue(value)
+	case "stroke":
+		s.stroke = senderLogoPaintValue(value)
+	case "color":
+		if color := senderLogoPaintValue(value); color != logoCurrentColor {
+			s.color = color
+		}
+	case "stop-color":
+		p.observe(senderLogoPaintValue(value), s.color)
+	case "opacity", "fill-opacity", "stroke-opacity":
+		p.custom = p.custom || !senderLogoOpaque(value)
+	case "fill-rule", "clip-rule", "stroke-width", "stroke-linecap", "stroke-linejoin",
+		"stroke-miterlimit", "stroke-dasharray", "stroke-dashoffset", "paint-order",
+		"flex", "flex-shrink", "vertical-align", "line-height", "width", "height", "display":
+		// 几何与布局属性不影响衬底颜色。
 	default:
-		dark, light := senderLogoNeutral(value)
-		p.dark = p.dark || dark
-		p.light = p.light || light
-		p.custom = !dark && !light
+		if inline {
+			p.custom = true
+		}
 	}
 }
 
@@ -454,34 +461,88 @@ func senderLogoNeutral(value string) (dark, light bool) {
 		return false, false
 	}
 	lo, hi := min(r, g, b), max(r, g, b)
+	// 印刷黑（#231815）和冷灰黑（#111827）略有偏色，但在深色头像上
+	// 同样难以辨认。仅在三个通道都接近黑或白时放宽偏色范围。
+	if hi <= 0x30 && hi-lo <= 0x18 {
+		return true, false
+	}
+	if lo >= 0xef {
+		return false, true
+	}
 	if hi-lo > 10 {
 		return false, false
 	}
 	return hi <= 0x55, lo >= 0xdd
 }
 
-// 只读不透明的整数通道。跳过百分比、透明度和其他 CSS 表达式。
+func senderLogoOpaque(value string) bool {
+	value = strings.TrimSpace(value)
+	if len(value) > 32 {
+		return false
+	}
+	value, percent := strings.CutSuffix(value, "%")
+	whole, fraction, decimal := strings.Cut(value, ".")
+	if decimal && (fraction == "" || strings.Trim(fraction, "0") != "") {
+		return false
+	}
+	return (!percent && whole == "1") || (percent && whole == "100")
+}
+
+// 只用通道值判断对比度，保留原始 SVG 的精度和颜色写法。
+func senderLogoChannel(value string) (byte, bool) {
+	if number, percent := strings.CutSuffix(value, "%"); percent {
+		if strings.HasSuffix(number, ".") || strings.Trim(number, "0123456789.") != "" {
+			return 0, false
+		}
+		n, err := strconv.ParseFloat(number, 64)
+		if err != nil || n > 100 {
+			return 0, false
+		}
+		return byte(n*255/100 + 0.5), true
+	}
+	n, err := strconv.ParseUint(value, 10, 8)
+	return byte(n), err == nil
+}
+
+// 导出工具可能把相同的颜色写成 #000f、rgba(0,0,0,1) 或 rgb(0% 0% 0% / 100%)。
 func senderLogoRGB(value string) (byte, byte, byte, bool) {
-	if len(value) <= 64 && strings.HasPrefix(value, "rgb(") && strings.HasSuffix(value, ")") {
-		body := value[4 : len(value)-1]
+	if len(value) <= 64 && (strings.HasPrefix(value, "rgb(") || strings.HasPrefix(value, "rgba(")) && strings.HasSuffix(value, ")") {
+		_, body, _ := strings.Cut(value[:len(value)-1], "(")
 		var fields []string
-		if strings.Contains(body, ",") {
+		legacy := strings.Contains(body, ",")
+		if legacy {
 			fields = strings.SplitN(body, ",", 4)
+			if len(fields) == 4 && senderLogoOpaque(fields[3]) {
+				fields = fields[:3]
+			}
 		} else {
-			fields = strings.Fields(body)
+			channels, alpha, hasAlpha := strings.Cut(body, "/")
+			if hasAlpha && !senderLogoOpaque(alpha) {
+				return 0, 0, 0, false
+			}
+			fields = strings.Fields(channels)
 		}
 		var rgb [3]byte
 		if len(fields) != len(rgb) {
 			return 0, 0, 0, false
 		}
+		// 旧式逗号语法要求三个通道使用相同单位。
+		percent := strings.HasSuffix(strings.TrimSpace(fields[0]), "%")
 		for i, field := range fields {
-			channel, err := strconv.ParseUint(strings.TrimSpace(field), 10, 8)
-			if err != nil {
+			field = strings.TrimSpace(field)
+			channel, ok := senderLogoChannel(field)
+			if !ok || (legacy && strings.HasSuffix(field, "%") != percent) {
 				return 0, 0, 0, false
 			}
-			rgb[i] = byte(channel)
+			rgb[i] = channel
 		}
 		return rgb[0], rgb[1], rgb[2], true
+	}
+	switch len(value) {
+	case 5:
+		value = strings.TrimSuffix(value, "f")
+	case 9:
+		value = strings.TrimSuffix(value, "ff")
 	}
 	if (len(value) != 4 && len(value) != 7) || value[0] != '#' {
 		return 0, 0, 0, false
@@ -503,10 +564,13 @@ func sanitizeSenderLogoSVG(data []byte) ([]byte, error) {
 	var out bytes.Buffer
 	encoder := xml.NewEncoder(&out)
 	skipDepth := 0
+	definitionDepth := 0
+	maskDepth := 0
 	seenRoot := false
 	var palette senderLogoPalette
-	// fill 可能来自中间的 g 元素。离开分组后，兄弟路径仍可使用默认黑色。
-	var inheritedFill []bool
+	// fill 和固定的 color 都只向下继承，离开分组后恢复父级状态。
+	var scopes []senderLogoScope
+	var rootTheme bool
 	var rootEnd int
 	hasDrawable := false
 	for {
@@ -523,19 +587,37 @@ func sanitizeSenderLogoSVG(data []byte) ([]byte, error) {
 				skipDepth++
 				continue
 			}
+			root := len(scopes) == 0
+			if root {
+				if seenRoot || t.Name.Local != "svg" || (t.Name.Space != "" && t.Name.Space != "http://www.w3.org/2000/svg") {
+					return nil, errors.New("invalid svg root")
+				}
+				seenRoot = true
+			}
 			tag := strings.ToLower(t.Name.Local)
 			if !allowedSVGElements[tag] {
 				skipDepth = 1
 				continue
 			}
-			drawable := drawableSVGElements[tag]
-			if drawable {
-				hasDrawable = true
+			// 定义区中的形状保留给 use、裁剪和遮罩，但不能单独证明有可见图案。
+			if definitionDepth == 0 {
+				switch tag {
+				case "defs", "symbol", "clippath", "mask", "marker", "pattern", "filter", "title", "desc":
+					definitionDepth = len(scopes) + 1
+				}
 			}
+			// 裁剪和遮罩只决定哪些区域可见，内部的黑白色不属于徽标配色。
+			// 不能忽略整个 defs，use 引用的 symbol 仍可能带品牌色。
+			if maskDepth == 0 && (tag == "clippath" || tag == "mask") {
+				maskDepth = len(scopes) + 1
+			}
+			drawable := drawableSVGElements[tag] && tag != "use"
 			clean := xml.StartElement{Name: t.Name}
-			root := !seenRoot && clean.Name.Local == "svg"
-			seenRoot = true
-			hasFill := len(inheritedFill) > 0 && inheritedFill[len(inheritedFill)-1]
+			scope := senderLogoScope{fill: logoDark, color: logoCurrentColor}
+			if !root {
+				scope = scopes[len(scopes)-1]
+			}
+			var inlineStyle string
 			for _, attr := range t.Attr {
 				// Go 的 xml.Encoder 会按 Name.Space 自动补命名空间声明；原文件里的
 				// xmlns 再保留一份就会拼出重复属性，浏览器判定 XML 非法后整张图标
@@ -547,18 +629,45 @@ func sanitizeSenderLogoSVG(data []byte) ([]byte, error) {
 					continue
 				}
 				clean.Attr = append(clean.Attr, attr)
-				hasFill = palette.observe(attr) || hasFill
+				if tag == "use" && attr.Name.Local == "href" && len(strings.TrimSpace(attr.Value)) > 1 {
+					drawable = true
+				}
+				if maskDepth == 0 && !palette.custom {
+					if attr.Name.Local == "style" {
+						inlineStyle = attr.Value
+					} else {
+						scope.apply(attr.Name.Local, attr.Value, false, &palette)
+					}
+				}
 			}
-			inheritedFill = append(inheritedFill, hasFill)
-			if drawable && !hasFill {
-				palette.dark = true // SVG 默认填充为黑色，不能误当成全白徽标。
+			if drawable && definitionDepth == 0 {
+				hasDrawable = true
 			}
-			rootThemed := root && prepareSenderLogoRoot(&clean)
+			// 行内样式优先于表现属性，与 XML 属性顺序无关。
+			if inlineStyle != "" {
+				for decl := range strings.SplitSeq(inlineStyle, ";") {
+					if strings.TrimSpace(decl) == "" {
+						continue
+					}
+					key, value, _ := strings.Cut(decl, ":")
+					scope.apply(strings.ToLower(strings.TrimSpace(key)), value, true, &palette)
+				}
+			}
+			scopes = append(scopes, scope)
+			if drawable && maskDepth == 0 {
+				if tag != "line" {
+					palette.observe(scope.fill, scope.color)
+				}
+				palette.observe(scope.stroke, scope.color)
+			}
+			if root {
+				prepareSenderLogoRoot(&clean)
+				rootTheme = scope.color == logoCurrentColor && (scope.fill == logoCurrentColor || scope.stroke == logoCurrentColor)
+			}
 			if err := encoder.EncodeToken(clean); err != nil {
 				return nil, err
 			}
-			// 根元素上的 currentColor 已由 prepareSenderLogoRoot 处理。
-			if root && !palette.custom && !rootThemed {
+			if root && !palette.custom {
 				if err := encoder.Flush(); err != nil {
 					return nil, err
 				}
@@ -569,7 +678,13 @@ func sanitizeSenderLogoSVG(data []byte) ([]byte, error) {
 				skipDepth--
 				continue
 			}
-			inheritedFill = inheritedFill[:len(inheritedFill)-1]
+			if len(scopes) == definitionDepth {
+				definitionDepth = 0
+			}
+			if len(scopes) == maskDepth {
+				maskDepth = 0
+			}
+			scopes = scopes[:len(scopes)-1]
 			if err := encoder.EncodeToken(t); err != nil {
 				return nil, err
 			}
@@ -594,15 +709,21 @@ func sanitizeSenderLogoSVG(data []byte) ([]byte, error) {
 	}
 	// 只追加固定的可信属性。由嵌入页面的 color-scheme 选择衬底，浅色和
 	// 暗色共用同一份缓存。不支持 light-dark() 的阅读器保留第一条纯色衬底。
+	themeColor := palette.currentColor
 	var style string
 	switch {
 	case rootEnd == 0, palette.custom, palette.dark && palette.light:
 		return out.Bytes(), nil
-	case palette.currentColor && (palette.dark || palette.light):
+	case themeColor && (palette.dark || palette.light):
 		// 子路径混有固定黑白色时切换主题可能令图案同色。
 		return out.Bytes(), nil
-	case palette.currentColor:
+	case palette.other && !(rootTheme && themeColor):
+		return out.Bytes(), nil
+	case themeColor:
+		// 根配色实际用于图形时，保留其主题适配和独立的品牌色点缀。
 		style = `color-scheme:light dark;`
+	case !palette.dark && !palette.light:
+		return out.Bytes(), nil
 	case palette.light:
 		style = `color-scheme:light dark;background-color:#334155;background-color:light-dark(#334155,transparent)`
 	default:
@@ -618,28 +739,28 @@ func sanitizeSenderLogoSVG(data []byte) ([]byte, error) {
 }
 
 type senderLogoCacheEntry struct {
-	size        int64
-	modTime     time.Time
+	rejected    bool
+	info        os.FileInfo
 	data        []byte
 	contentType string
 	etag        string
 }
 
 // 品牌图标在两次部署之间是静态文件。按路径缓存清洗后的字节和 ETag，
-// 每次请求只 stat 校验大小和修改时间；304 因而不必重新读盘、解析 SVG 和哈希。
+// 每次请求只校验文件身份、大小和修改时间；304 因而不必重新读盘、解析 SVG 和哈希。
 var senderLogoCache = struct {
 	mu      sync.Mutex
 	entries map[string]senderLogoCacheEntry
 }{entries: map[string]senderLogoCacheEntry{}}
 
-func loadSenderLogoCache(path string, size int64, modTime time.Time) (senderLogoCacheEntry, bool) {
+func loadSenderLogoCache(path string, info os.FileInfo) (senderLogoCacheEntry, bool) {
 	senderLogoCache.mu.Lock()
 	defer senderLogoCache.mu.Unlock()
 	entry, ok := senderLogoCache.entries[path]
 	if !ok {
 		return senderLogoCacheEntry{}, false
 	}
-	if entry.size != size || !entry.modTime.Equal(modTime) {
+	if !os.SameFile(entry.info, info) || entry.info.Size() != info.Size() || !entry.info.ModTime().Equal(info.ModTime()) {
 		delete(senderLogoCache.entries, path)
 		return senderLogoCacheEntry{}, false
 	}
@@ -669,7 +790,7 @@ func clearSenderLogoCache() {
 func senderLogoETagMatches(ifNoneMatch []string, etag string) bool {
 	target := strings.TrimPrefix(strings.TrimSpace(etag), "W/")
 	for _, header := range ifNoneMatch {
-		for _, candidate := range strings.Split(header, ",") {
+		for candidate := range strings.SplitSeq(header, ",") {
 			candidate = strings.TrimSpace(candidate)
 			if candidate == "*" {
 				return true
@@ -682,9 +803,33 @@ func senderLogoETagMatches(ifNoneMatch []string, etag string) bool {
 	return false
 }
 
+// 图标包与手工安装的图标走相同的校验。解码前先限制像素数，
+// 只有首次读取或替换后才解码 PNG，以免损坏图片挡住后备图标。
+func senderLogoImage(ext string, body []byte) ([]byte, string) {
+	switch ext {
+	case ".svg":
+		if clean, err := sanitizeSenderLogoSVG(body); err == nil {
+			return clean, "image/svg+xml"
+		}
+	case ".png":
+		const maxLogoPixels = 8 << 20
+		config, err := png.DecodeConfig(bytes.NewReader(body))
+		if err == nil && int64(config.Width)*int64(config.Height) <= maxLogoPixels {
+			if _, err := png.Decode(bytes.NewReader(body)); err == nil {
+				return body, "image/png"
+			}
+		}
+	case ".ico":
+		if validICO(body) {
+			return body, "image/x-icon"
+		}
+	}
+	return nil, ""
+}
+
 func (a *App) handleMailSenderAvatar(w http.ResponseWriter, r *http.Request) {
-	domain := r.URL.Query().Get("domain")
-	name := r.URL.Query().Get("name")
+	query := r.URL.Query()
+	domain, name := query.Get("domain"), query.Get("name")
 	if len(domain) > 253 || len(name) > 256 {
 		http.NotFound(w, r)
 		return
@@ -699,93 +844,18 @@ func (a *App) handleMailSenderAvatar(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	dirInfo, err := os.Stat(dir)
+	entry, err := a.readSenderLogo(dir, slug)
 	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			if a.log != nil {
+		respondError(w, http.StatusInternalServerError, "failed to read sender logo")
+		return
+	}
+	data, contentType, etag := entry.data, entry.contentType, entry.etag
+	if data == nil {
+		if a.log != nil {
+			if _, err := os.Stat(dir); errors.Is(err, fs.ErrNotExist) {
 				a.log.Warn("sender logo directory not found", "dir", dir)
 			}
-			http.NotFound(w, r)
-			return
 		}
-		if a.log != nil {
-			a.log.Error("failed to stat sender logo directory", "dir", dir, "error", err)
-		}
-		respondError(w, http.StatusInternalServerError, "failed to read sender logo")
-		return
-	}
-	if !dirInfo.IsDir() {
-		if a.log != nil {
-			a.log.Error("sender logo path is not a directory", "dir", dir)
-		}
-		respondError(w, http.StatusInternalServerError, "failed to read sender logo")
-		return
-	}
-	var data []byte
-	var contentType string
-	var etag string
-	for _, candidate := range []string{".svg", ".png", ".ico"} {
-		path := filepath.Join(dir, slug+candidate)
-		info, err := os.Stat(path)
-		if err != nil {
-			if errors.Is(err, fs.ErrNotExist) {
-				removeSenderLogoCache(path)
-				continue
-			}
-			if a.log != nil {
-				a.log.Error("failed to stat sender logo", "path", path, "error", err)
-			}
-			respondError(w, http.StatusInternalServerError, "failed to read sender logo")
-			return
-		}
-		if !info.Mode().IsRegular() {
-			if a.log != nil {
-				a.log.Error("sender logo is not a regular file", "path", path)
-			}
-			respondError(w, http.StatusInternalServerError, "failed to read sender logo")
-			return
-		}
-		entry, ok := loadSenderLogoCache(path, info.Size(), info.ModTime())
-		if !ok {
-			body, err := os.ReadFile(path)
-			if err != nil {
-				if errors.Is(err, fs.ErrNotExist) {
-					removeSenderLogoCache(path)
-					continue
-				}
-				if a.log != nil {
-					a.log.Error("failed to read sender logo", "path", path, "error", err)
-				}
-				respondError(w, http.StatusInternalServerError, "failed to read sender logo")
-				return
-			}
-			if candidate == ".svg" {
-				clean, err := sanitizeSenderLogoSVG(body)
-				if err != nil {
-					// 畸形 SVG 不能让同名的有效 PNG/ICO 一起失效。
-					continue
-				}
-				body = clean
-			}
-			entry = senderLogoCacheEntry{
-				size:        info.Size(),
-				modTime:     info.ModTime(),
-				data:        body,
-				contentType: "image/svg+xml",
-			}
-			if candidate == ".png" {
-				entry.contentType = "image/png"
-			} else if candidate == ".ico" {
-				entry.contentType = "image/x-icon"
-			}
-			sum := sha256.Sum256(body)
-			entry.etag = `"` + hex.EncodeToString(sum[:]) + `"`
-			storeSenderLogoCache(path, entry)
-		}
-		data, contentType, etag = entry.data, entry.contentType, entry.etag
-		break
-	}
-	if data == nil {
 		http.NotFound(w, r)
 		return
 	}
@@ -803,4 +873,56 @@ func (a *App) handleMailSenderAvatar(w http.ResponseWriter, r *http.Request) {
 	}
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(data)
+}
+
+// Take one snapshot across SVG/PNG/ICO fallback and release the lock before
+// writing to a potentially slow client. Cache entries contain immutable bytes.
+func (a *App) readSenderLogo(dir, slug string) (senderLogoCacheEntry, error) {
+	logoPackFilesMu.RLock()
+	defer logoPackFilesMu.RUnlock()
+	// Lstat on the candidate already checks its parent. Avoid a separate
+	// directory lookup on every cache hit, including conditional requests.
+	for _, candidate := range []string{".svg", ".png", ".ico"} {
+		path := filepath.Join(dir, slug+candidate)
+		info, err := os.Lstat(path)
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				removeSenderLogoCache(path)
+				continue
+			}
+			if a.log != nil {
+				a.log.Error("failed to stat sender logo", "path", path, "error", err)
+			}
+			return senderLogoCacheEntry{}, err
+		}
+		entry, ok := loadSenderLogoCache(path, info)
+		if ok && entry.rejected {
+			continue
+		}
+		if !ok {
+			body, err := readImageFile(path, info, maxAvatarBytes)
+			if err != nil {
+				if errors.Is(err, fs.ErrNotExist) {
+					removeSenderLogoCache(path)
+					continue
+				}
+				if a.log != nil {
+					a.log.Error("failed to read sender logo", "path", path, "error", err)
+				}
+				return senderLogoCacheEntry{}, err
+			}
+			body, kind := senderLogoImage(candidate, body)
+			if body == nil {
+				// 只缓存拒绝结果，替换图标后重新检查。
+				storeSenderLogoCache(path, senderLogoCacheEntry{info: info, rejected: true})
+				continue
+			}
+			entry = senderLogoCacheEntry{info: info, data: body, contentType: kind}
+			sum := sha256.Sum256(body)
+			entry.etag = `"` + hex.EncodeToString(sum[:]) + `"`
+			storeSenderLogoCache(path, entry)
+		}
+		return entry, nil
+	}
+	return senderLogoCacheEntry{}, nil
 }
