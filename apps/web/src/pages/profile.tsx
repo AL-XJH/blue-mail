@@ -21,13 +21,11 @@ import {
   Laptop,
   LogOut,
   Mail,
-  Moon,
   PanelLeftClose,
   PanelLeftOpen,
   Settings,
   Share2,
   SlidersHorizontal,
-  Sun,
 } from "lucide-react"
 import {
   api,
@@ -41,7 +39,6 @@ import {
   type SignaturePayload,
 } from "@/lib/api"
 import { cn } from "@/lib/utils"
-import { applyTheme, getInitialTheme } from "@/lib/theme"
 import {
   getSidebarWidth,
   saveSidebarWidth,
@@ -55,6 +52,7 @@ import { usePageVisible } from "@/hooks/use-page-visible"
 import { useIsMobile } from "@/hooks/use-mobile"
 import { newPasswordProblem, validatePasswordConfirm } from "@/lib/validation"
 import { Button } from "@/components/ui/button"
+import { AppearancePicker } from "@/components/ui/appearance-picker"
 import { UserAvatar } from "@/components/user-avatar"
 import { Sheet, SheetContent, SheetTitle, SheetTrigger } from "@/components/ui/sheet"
 import { Separator } from "@/components/ui/separator"
@@ -186,7 +184,6 @@ export function ProfilePage() {
   const [sidebarDefaultWidth] = React.useState(getSidebarWidth)
   const [desktopCollapsed, setDesktopCollapsed] = React.useState(false)
   const [mailboxId, setMailboxId] = React.useState(readSelectedMailboxId)
-  const [darkMode, setDarkMode] = React.useState(getInitialTheme)
   const [blockedMailboxId, setBlockedMailboxId] = React.useState("all")
   // 拦截与白名单是两张独立表单，共用一份邮箱选择会让「在一处切换，另一处跟着变」，
   // 多邮箱用户随手提交就写错作用域。
@@ -237,7 +234,6 @@ export function ProfilePage() {
       if (sidebarWidthRef.current) saveSidebarWidth(sidebarWidthRef.current)
     }
   }, [])
-  const themeMountedRef = React.useRef(false)
 
   const rawTab = params.get("tab") as Tab | null
   const user = me.data?.user
@@ -1009,10 +1005,6 @@ export function ProfilePage() {
     saveSelectedMailboxId(mailboxId)
   }, [mailboxId])
   React.useEffect(() => {
-    applyTheme(darkMode, themeMountedRef.current)
-    themeMountedRef.current = true
-  }, [darkMode])
-  React.useEffect(() => {
     const result = params.get("linuxdo")
     const externalImapAuthorized = params.get("externalImapOauth") === "ok"
     if ((!result && !externalImapAuthorized) || handledOAuthLocation.current === location) return
@@ -1088,8 +1080,6 @@ export function ProfilePage() {
           name={user.displayName || selectedMailbox?.address || "BlueMail"}
           email={user.email || selectedMailbox?.address}
           avatarUrl={user.avatarUrl}
-          darkMode={darkMode}
-          onToggleTheme={() => setDarkMode((v) => !v)}
           onBack={() => navigate("/")}
         />
       </SidebarHeader>
@@ -1185,9 +1175,10 @@ export function ProfilePage() {
                   <div className="h-svh pb-[env(safe-area-inset-bottom)]">{sidebarContent}</div>
                 </SheetContent>
               </Sheet>
-              <div className="min-w-0 flex-1 text-lg font-semibold tracking-tight">
+              <div className="min-w-0 flex-1 truncate text-lg font-semibold tracking-tight">
                 {uiText(tabs[tab].label)}
               </div>
+              <AppearancePicker />
               <Button
                 type="button"
                 variant="ghost"
@@ -1232,10 +1223,11 @@ export function ProfilePage() {
             <ResizablePanel defaultSize="85%" minSize="60%">
               <section className="flex h-full min-h-0 flex-col">
                 <header className="flex h-20 shrink-0 items-center border-b border-border/70">
-                  <div className="mx-auto flex w-full max-w-4xl items-center px-6">
+                  <div className="mx-auto flex w-full max-w-4xl items-center justify-between gap-3 px-6">
                     <div className="text-2xl font-semibold tracking-tight">
                       {uiText(tabs[tab].label)}
                     </div>
+                    <AppearancePicker />
                   </div>
                 </header>
                 <ScrollArea className="min-h-0 flex-1">
@@ -1534,16 +1526,12 @@ function AccountHeader({
   name,
   email,
   avatarUrl,
-  darkMode,
-  onToggleTheme,
   onBack,
 }: {
   collapsed: boolean
   name: string
   email?: string
   avatarUrl?: string
-  darkMode: boolean
-  onToggleTheme: () => void
   onBack: () => void
 }) {
   useUiLanguage()
@@ -1574,15 +1562,6 @@ function AccountHeader({
         </div>
       </div>
       <div className="flex shrink-0 items-center gap-1">
-        <Button
-          type="button"
-          variant="ghost"
-          size="icon"
-          className="size-8 rounded-lg text-muted-foreground"
-          onClick={onToggleTheme}
-        >
-          {darkMode ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
-        </Button>
         <Button
           type="button"
           variant="ghost"

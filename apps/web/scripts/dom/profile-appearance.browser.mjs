@@ -27,9 +27,10 @@ async function adminContext(t, users = []) {
     const json = path === "/api/me" ? { user } : { items: path === "/api/admin/users" ? users : [] }
     return route.fulfill({ json })
   })
-  return async (viewport, path = "/admin?section=users") => {
+  return async (viewport, path = "/admin?section=users", beforeNavigation) => {
     const page = await context.newPage()
     if (viewport) await page.setViewportSize(viewport)
+    await beforeNavigation?.(page)
     await page.goto(new URL(path, server.resolvedUrls.local[0]).href)
     return page
   }
@@ -246,6 +247,56 @@ test("switches and checkbox states stay visible with system forced colors", asyn
   assert.equal(await category.getAttribute("aria-checked"), "true")
   assert.ok(contrast(await stroke(), (await read(category)).backgroundColor) >= 3, "check mark")
   await checkFocus(category, empty.backgroundColor)
+})
+
+test("loading skeletons retain a static outline in both system forced-color palettes", async (t) => {
+  const open = await adminContext(t)
+  let releaseIdentity
+  const pendingIdentity = new Promise((resolve) => { releaseIdentity = resolve })
+  try {
+    const page = await open({ width: 375, height: 667 }, undefined, async (page) => {
+      await page.emulateMedia({ reducedMotion: "no-preference" })
+      await page.route("**/api/me", async (route) => {
+        await pendingIdentity
+        await route.fallback()
+      })
+    })
+    const loading = page.locator('[role="status"][aria-busy="true"]').filter({
+      has: page.locator("main .skeleton-shimmer"),
+    })
+    const bar = loading.locator("main .skeleton-shimmer:visible").first()
+    await bar.waitFor()
+    const read = () => bar.evaluate((el) => {
+      const { borderRadius, outlineColor, outlineStyle, outlineWidth } = getComputedStyle(el)
+      const surface = getComputedStyle(el.closest('[aria-busy="true"]')).backgroundColor
+      const animation = getComputedStyle(el, "::after").animationName
+      return { borderRadius, outlineColor, outlineStyle, outlineWidth, surface, animation }
+    })
+    assert.equal((await read()).animation, "ui-shimmer")
+    const geometry = await bar.boundingBox()
+    const radius = (await read()).borderRadius
+    const surfaces = new Set()
+    for (const colorScheme of ["light", "dark"]) {
+      await page.emulateMedia({ forcedColors: "active", colorScheme })
+      const forced = await read()
+      surfaces.add(forced.surface)
+      assert.equal(forced.outlineStyle, "dashed", colorScheme)
+      assert.equal(forced.outlineWidth, "1px", colorScheme)
+      const a = luminance(forced.outlineColor)
+      const b = luminance(forced.surface)
+      assert.ok((Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05) >= 3, colorScheme)
+      assert.equal(forced.animation, "none", colorScheme)
+      assert.equal(forced.borderRadius, radius, colorScheme)
+      assert.deepEqual(await bar.boundingBox(), geometry, colorScheme)
+    }
+    assert.equal(surfaces.size, 2, "the emulation used distinct light and dark canvases")
+    await page.emulateMedia({ forcedColors: "none", reducedMotion: "reduce" })
+    assert.equal((await read()).animation, "none")
+    releaseIdentity()
+    await loading.waitFor({ state: "hidden" })
+  } finally {
+    releaseIdentity()
+  }
 })
 
 test("pagination keeps its controls and validation readable at narrow widths", async (t) => {

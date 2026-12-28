@@ -431,9 +431,17 @@
   }
 }
 
-/* 系统强制色会抹掉开关的轨道、滑块和焦点阴影。仅在这两个自绘控件内
-   显式配对系统颜色，保留用户选择的明暗方案和禁用色。 */
 @media (forced-colors: active) {
+  /* 系统会覆盖背景色和焦点阴影，改用可见的边框与轮廓。 */
+  .status-badge-dot {
+    border: 3px solid CanvasText;
+  }
+  .ui-badge:focus-visible {
+    outline: 2px solid CanvasText;
+    outline-offset: 2px;
+  }
+
+  /* 为自绘开关和复选框配对系统颜色，保留轨道、滑块和禁用态。 */
   .ui-switch,
   .ui-checkbox {
     forced-color-adjust: none;
@@ -617,8 +625,16 @@ html[data-input="pointer"] .mail-focus-row:focus-visible {
   );
 }
 
+/* 强制色模式会移除渐变。用系统文字色勾勒占位条，不占布局空间。 */
+@media (forced-colors: active) {
+  .skeleton-shimmer {
+    outline: 1px dashed CanvasText;
+    outline-offset: -1px;
+  }
+}
+
 /* 只移动高光层，保留各处骨架条自定义的底色和透明度。 */
-@media (prefers-reduced-motion: no-preference) {
+@media (prefers-reduced-motion: no-preference) and (forced-colors: none) {
   :root:not([data-motion="reduce"]) .skeleton-shimmer::after {
     content: "";
     position: absolute;

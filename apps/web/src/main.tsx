@@ -40,15 +40,15 @@ const MailPage = React.lazy(() =>
   import("@/pages/mail").then((module) => ({ default: module.MailPage }))
 )
 const AdminPage = React.lazy(async () => {
-  const [{ AdminPage }, { AdminAppearance }] = await Promise.all([
+  const [{ AdminPage }, { SidebarTooltips }] = await Promise.all([
     import("@/pages/admin"),
-    import("@/components/ui/admin-appearance"),
+    import("@/components/ui/sidebar-tooltip"),
   ])
   return {
     default: () => (
-      <AdminAppearance>
+      <SidebarTooltips>
         <AdminPage />
-      </AdminAppearance>
+      </SidebarTooltips>
     ),
   }
 })

@@ -5,6 +5,7 @@ import { act, createElement as h, useState } from "react"
 import { createRoot } from "react-dom/client"
 
 const { DirectorySelect } = await import("@/components/ui/directory-select")
+const { SelectItem } = await import("@/components/ui/select")
 HTMLElement.prototype.scrollIntoView = () => {}
 HTMLElement.prototype.hasPointerCapture = () => false
 
@@ -299,4 +300,77 @@ test("input method candidates do not type ahead, open or commit a directory sele
   await press(second, "Enter")
   assert.deepEqual(changes, ["beta"])
   assert.equal(list(), null)
+})
+
+test("an open directory skips unchanged option renders with inline callbacks", async (t) => {
+  const root = createRoot(document.getElementById("root"))
+  t.after(() => act(() => root.unmount()))
+  const originalRender = SelectItem.render
+  let itemRenders = 0
+  t.mock.method(SelectItem, "render", (props, ref) => {
+    itemRenders++
+    return originalRender(props, ref)
+  })
+
+  const items = Array.from({ length: 100 }, (_, index) => ({
+    id: String(index),
+    address: "mail" + index + "@example.test",
+  }))
+  const changes = []
+  const render = (revision, suffix = "", directory = items) => act(() => root.render(
+    h(DirectorySelect, {
+      value: "0",
+      items: directory,
+      itemLabel: (item) => item.address + (item.id === "1" ? suffix : ""),
+      onValueChange: (id) => changes.push([revision, id]),
+    })
+  ))
+  const options = () => [...document.querySelectorAll('[role="option"]')]
+  await render(0)
+  await click(document.querySelector('[role="combobox"]'))
+  assert.equal(options().length, items.length)
+  assert.ok(itemRenders >= items.length)
+  const focusedOption = document.activeElement
+  itemRenders = 0
+  for (let revision = 1; revision <= 5; revision++) await render(revision)
+  assert.equal(itemRenders, 0)
+  assert.equal(document.activeElement, focusedOption)
+
+  await render(6, " (已停用)")
+  assert.equal(options()[1].textContent, "mail1@example.test (已停用)")
+  await render(7, " (已停用)", [items[0], items[2], items[1], ...items.slice(3)])
+  assert.equal(options()[1].textContent, "mail2@example.test")
+  assert.equal(options()[2].textContent, "mail1@example.test (已停用)")
+  await chooseSecond(document.querySelector('[role="listbox"]'))
+  assert.deepEqual(changes, [[7, "2"]])
+})
+
+test("active typeahead does not rescan unchanged items with a stable label callback", async (t) => {
+  const root = createRoot(document.getElementById("root"))
+  t.after(() => act(() => root.unmount()))
+  const items = Array.from({ length: 999 }, (_, index) => ({ id: "item-" + index }))
+  items.push({ id: "beta" }, { id: "bravo" })
+  let labelCalls = 0
+  const itemLabel = (item) => {
+    labelCalls++
+    return item.id
+  }
+  const changes = []
+  const render = (value, revision) => act(() => root.render(h(DirectorySelect, {
+    value, items, itemLabel, onValueChange: (id) => changes.push([revision, id]),
+  })))
+  await render("item-0", 0)
+  const trigger = document.querySelector('[role="combobox"]')
+  await act(() => trigger.focus())
+  const press = (key) => act(() => trigger.dispatchEvent(
+    new window.KeyboardEvent("keydown", { key, bubbles: true, cancelable: true })
+  ))
+  await press("b")
+  assert.deepEqual(changes, [[0, "beta"]])
+  await render("beta", 1)
+  labelCalls = 0
+  for (let revision = 2; revision <= 6; revision++) await render("beta", revision)
+  assert.equal(labelCalls, 0)
+  await press("r")
+  assert.deepEqual(changes, [[0, "beta"], [6, "bravo"]])
 })

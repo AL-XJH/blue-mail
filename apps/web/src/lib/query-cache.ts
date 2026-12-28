@@ -61,14 +61,22 @@ class QueryGroup {
     if (!entries.all.size) this.scopes.delete(scope)
   }
 
-  candidates(key: QueryKey): Set<Query> | undefined {
+  candidates(key: QueryKey): QueryGroup | undefined {
     const scope = key[this.depth]
-    if (this.depth > 2 || typeof scope !== "string" || this.all.size < 2) return this.all
+    if (this.depth > 2 || typeof scope !== "string" || this.all.size < 2) return this
     if (!this.scopes) {
       this.scopes = new Map()
       for (const query of this.all) this.index(query)
     }
     return this.scopes.get(scope)?.candidates(key)
+  }
+
+  // 只有逐段命中整个字符串前缀，才可以省略原生键匹配。单条候选提前停止、
+  // 混合键或更深的前缀仍需完整匹配，其他过滤条件始终交给 React Query。
+  matcher(filters: QueryFilters) {
+    const { queryKey, ...rest } = filters
+    const remaining = queryKey?.length === this.depth ? rest : filters
+    return (query: Query) => matchQuery(remaining, query)
   }
 }
 
@@ -110,7 +118,7 @@ export class IndexedQueryCache extends QueryCache {
       const candidates = this.groups.get(queryKey[0])?.candidates(queryKey)
       return (
         candidates &&
-        ([...candidates].find((query) => matchQuery(filters, query)) as
+        ([...candidates.all].find(candidates.matcher(filters)) as
           Query<TQueryFnData, TError, TData> | undefined)
       )
     }
@@ -129,7 +137,7 @@ export class IndexedQueryCache extends QueryCache {
     const { queryKey } = filters
     if (filters.exact || typeof queryKey?.[0] !== "string") return super.findAll(filters)
     const candidates = this.groups.get(queryKey[0])?.candidates(queryKey)
-    return candidates ? [...candidates].filter((query) => matchQuery(filters, query)) : []
+    return candidates ? [...candidates.all].filter(candidates.matcher(filters)) : []
   }
 }
 

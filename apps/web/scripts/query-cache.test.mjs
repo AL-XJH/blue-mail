@@ -1146,3 +1146,51 @@ test("a backup refresh only inspects the selected user's cached pages and refetc
   assert.equal(cache.find(filter), undefined)
   assert.equal(cache.findAll({ queryKey: jobs }).length, unrelated.length)
 })
+
+test("refreshing 400 pages in one indexed scope only reads keys needed for the live request", async (t) => {
+  const cache = new IndexedQueryCache()
+  const client = new QueryClient({ queryCache: cache })
+  const scope = ["admin", "backup-jobs", "selected"]
+  const activeKey = [...scope, "active"]
+  const hiddenKey = [...scope, "hidden"]
+  const active = watch(t, client, activeKey)
+  const hidden = watch(t, client, hiddenKey)
+  hidden.stop()
+  for (let i = 2; i < 400; i++) client.setQueryData([...scope, String(i)], [i])
+  const pages = cache.findAll({ queryKey: scope })
+  assert.equal(pages.length, 400)
+  let reads = 0
+  for (const query of pages) {
+    const key = query.queryKey
+    Object.defineProperty(query, "queryKey", { get() { reads++; return key } })
+  }
+  const pending = refreshAfterWrite(client, scope)
+  const synchronousReads = reads
+  t.diagnostic("synchronous queryKey reads: " + synchronousReads)
+  assert.equal(active.requests.length, 2)
+  assert.equal(hidden.requests.length, 1)
+  active.requests[1](["new"])
+  await pending
+  active.requests[0](["old"])
+  hidden.requests[0](["old"])
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.deepEqual(client.getQueryData(activeKey), ["new"])
+  assert.equal(client.getQueryData(hiddenKey), undefined)
+  assert.equal(client.getQueryState(hiddenKey).isInvalidated, true)
+  assert.deepEqual(cache.findAll({ queryKey: scope, type: "active", stale: false }), [pages[0]])
+  const filter = { queryKey: scope, exact: false, type: "inactive", stale: true,
+    fetchStatus: "idle", predicate: (query) => query === pages.at(-1) }
+  assert.deepEqual(cache.findAll(filter), [pages.at(-1)])
+  assert.equal(cache.find(filter), pages.at(-1))
+  assert.ok(synchronousReads < 10, "the three prefix lookups must not reread every page key")
+})
+
+test("a single candidate still checks any prefix segments beyond the index", () => {
+  const cache = new IndexedQueryCache()
+  const client = new QueryClient({ queryCache: cache })
+  client.setQueryData(["messages", "box", "inbox"], [])
+  for (const queryKey of [["messages", "other"], ["messages", "box", "sent"]]) {
+    assert.deepEqual(cache.findAll({ queryKey }), [])
+    assert.equal(cache.find({ queryKey, exact: false }), undefined)
+  }
+})

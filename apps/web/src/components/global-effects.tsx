@@ -1,4 +1,4 @@
-import { useEffect } from "react"
+import { useEffect, useSyncExternalStore } from "react"
 import { watchAppearance } from "@/lib/theme"
 import { InputModalitySync } from "@/components/input-modality-sync"
 import { PwaSupport, type PwaSupportProps } from "@/components/pwa-support"
@@ -9,8 +9,13 @@ import { SiteTitleSync } from "@/components/site-title-sync"
 // These effects are required across the app after startup, but none is needed
 // to paint the initial HTML shell. Keeping them together avoids loading their
 // query and toast dependencies in the public entry chunk.
+const syncAdminTheme = () => {}
+
 export function GlobalEffects({ router }: PwaSupportProps) {
-  useEffect(() => watchAppearance(), [])
+  const admin = useSyncExternalStore(router.subscribe, () =>
+    router.state.matches.some(({ route }) => route.path === "admin")
+  )
+  useEffect(() => watchAppearance(admin ? syncAdminTheme : undefined), [admin])
   return (
     <>
       <SiteTitleSync router={router} />

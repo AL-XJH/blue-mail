@@ -9,15 +9,8 @@ import {
   DialogTitle,
   DialogTrigger,
 } from "@/components/ui/dialog"
-import { SidebarTooltip } from "@/components/ui/sidebar-tooltip"
-import { TooltipProvider } from "@/components/ui/tooltip"
-import {
-  SidebarFooterProvider,
-  SidebarMenuButton,
-  SidebarTooltipProvider,
-} from "@/components/ui/sidebar"
 import { Switch } from "@/components/ui/switch"
-import { uiText } from "@/lib/language"
+import { uiText, useLanguage } from "@/lib/language"
 import {
   applyAppearance,
   applyTheme,
@@ -82,13 +75,14 @@ function moveOption(event: React.KeyboardEvent<HTMLDivElement>, columns: number)
   options[next].click()
 }
 
-function AppearancePicker({
-  preferences: { appearance, dark, saved },
-  update,
-}: {
-  preferences: Preferences
-  update: () => void
-}) {
+export function AppearancePicker() {
+  useLanguage()
+  const [{ appearance, dark, saved }, setPreferences] = React.useReducer(
+    reconcilePreferences,
+    undefined,
+    getThemePreferences
+  )
+  React.useLayoutEffect(() => watchAppearance(setPreferences), [])
   const [open, setOpen] = React.useState(false)
   const [retryFailed, setRetryFailed] = React.useState(false)
   const doneRef = React.useRef<HTMLButtonElement>(null)
@@ -98,6 +92,10 @@ function AppearancePicker({
   const motionLabelId = React.useId()
   const motionHintId = React.useId()
   const label = uiText("主题外观")
+
+  function update() {
+    setPreferences(syncThemePreferences())
+  }
 
   function change(patch: Partial<Appearance>) {
     setRetryFailed(false)
@@ -113,10 +111,10 @@ function AppearancePicker({
   return (
     <Dialog open={open} onOpenChange={setOpen}>
       <DialogTrigger asChild>
-        <SidebarMenuButton type="button" tooltip={label} aria-label={label}>
-          <Palette className="text-brand-strong" />
-          <span className="group-data-[collapsible=icon]:hidden">{label}</span>
-        </SidebarMenuButton>
+        <Button type="button" variant="outline" className="shrink-0 px-2.5 sm:px-4">
+          <Palette aria-hidden="true" className="text-brand-strong" />
+          {label}
+        </Button>
       </DialogTrigger>
       <DialogContent
         className="w-[calc(100%-2rem)] max-w-sm grid-rows-[auto_minmax(0,1fr)_auto] gap-3.5 overflow-hidden bg-card p-4 sm:gap-5 sm:p-5"
@@ -328,27 +326,3 @@ function reconcilePreferences(current: Preferences, next: Preferences) {
     : next
 }
 
-export function AdminAppearance({ children }: React.PropsWithChildren) {
-  const [preferences, setPreferences] = React.useReducer(
-    reconcilePreferences,
-    undefined,
-    getThemePreferences
-  )
-  React.useLayoutEffect(() => watchAppearance(setPreferences), [])
-  return (
-    <TooltipProvider delayDuration={0}>
-      <SidebarTooltipProvider value={SidebarTooltip}>
-        <SidebarFooterProvider
-          value={
-            <AppearancePicker
-              preferences={preferences}
-              update={() => setPreferences(syncThemePreferences())}
-            />
-          }
-        >
-          {children}
-        </SidebarFooterProvider>
-      </SidebarTooltipProvider>
-    </TooltipProvider>
-  )
-}

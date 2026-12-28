@@ -8,6 +8,39 @@ import {
   SelectValue,
 } from "@/components/ui/select"
 
+type DirectoryOption = { id: string; label: string }
+
+const DirectoryOptions = React.memo(function DirectoryOptions({
+  options,
+  guardSelection,
+}: {
+  options: readonly DirectoryOption[]
+  guardSelection: (event: React.SyntheticEvent) => void
+}) {
+  return options.map(({ id, label }) => (
+    <SelectItem
+      // Radix 将首次挂载的文本作为键盘检索值。目录刷新改名时只重建对应项。
+      key={JSON.stringify([id, label])}
+      value={id}
+      textValue={label.trim()}
+      onClick={guardSelection}
+      onPointerUp={guardSelection}
+      onKeyDown={guardSelection}
+    >
+      {label}
+    </SelectItem>
+  ))
+}, (previous, next) => {
+  // 调用方可以内联标签函数。即使重新计算了标签，实际选项不变时仍复用列表。
+  if (previous.guardSelection !== next.guardSelection) return false
+  return previous.options === next.options || (
+    previous.options.length === next.options.length &&
+    previous.options.every(({ id, label }, index) =>
+      id === next.options[index].id && label === next.options[index].label
+    )
+  )
+})
+
 // Radix 在关闭时也会为每个选项挂载隐藏节点。大型目录平时只需要当前项，
 // 展开时恢复列表，Tab 经过或关闭弹层归还焦点时不展开目录。
 export function DirectorySelect<T extends { id: string }>({
@@ -62,10 +95,10 @@ export function DirectorySelect<T extends { id: string }>({
         : [{ id: selectedId, label: selectedLabel }],
     [selectedId, selectedLabel]
   )
-  let options = closed
-  if (open || search) {
+  const options = React.useMemo(() => {
+    if (!open && !search) return closed
     // 保留已输入的首字母组和原选项，避免受控值更新时重建隐藏的 select 导致表单漏收 change。
-    options = []
+    const matches: DirectoryOption[] = []
     for (const item of items) {
       const label = itemLabel(item)
       if (
@@ -74,16 +107,17 @@ export function DirectorySelect<T extends { id: string }>({
         item.id === search?.start ||
         search?.initials.includes(label.trim().toLowerCase()[0])
       ) {
-        options.push({ id: item.id, label })
+        matches.push({ id: item.id, label })
       }
     }
-  }
+    return matches
+  }, [closed, open, search, items, selected, itemLabel])
+  // 弹层在 fieldset 外，同一事件中锁定时 MutationObserver 尚未执行。
+  // 在 Radix 记录选择前拦截，避免隐藏的 select 触发 change。
+  const guardSelection = React.useCallback((event: React.SyntheticEvent) => {
+    if (trigger.current?.matches(":disabled")) event.preventDefault()
+  }, [])
   return React.useMemo(() => {
-    // 弹层在 fieldset 外，同一事件中锁定时 MutationObserver 尚未执行。
-    // 在 Radix 记录选择前拦截，避免隐藏的 select 触发 change。
-    function guardSelection(event: React.SyntheticEvent) {
-      if (trigger.current?.matches(":disabled")) event.preventDefault()
-    }
     return (
       <Select
         open={open}
@@ -120,21 +154,7 @@ export function DirectorySelect<T extends { id: string }>({
           <SelectValue placeholder={placeholder} />
         </SelectTrigger>
         <SelectContent data-blue-mail-i18n-ignore>
-          {options.map(({ id, label }) => {
-            // Radix 将首次挂载的文本作为键盘检索值。目录刷新改名时只重建对应项。
-            return (
-              <SelectItem
-                key={JSON.stringify([id, label])}
-                value={id}
-                textValue={label.trim()}
-                onClick={guardSelection}
-                onPointerUp={guardSelection}
-                onKeyDown={guardSelection}
-              >
-                {label}
-              </SelectItem>
-            )
-          })}
+          <DirectoryOptions options={options} guardSelection={guardSelection} />
         </SelectContent>
       </Select>
     )
@@ -149,5 +169,6 @@ export function DirectorySelect<T extends { id: string }>({
     triggerClassName,
     placeholder,
     options,
+    guardSelection,
   ])
 }

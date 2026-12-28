@@ -1,4 +1,5 @@
 import * as React from "react"
+import { SidebarTooltipProvider } from "@/components/ui/sidebar"
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip"
 
 export type SidebarTooltipProps = {
@@ -7,7 +8,7 @@ export type SidebarTooltipProps = {
   hidden: boolean
 }
 
-export function SidebarTooltip({ children, tooltip, hidden }: SidebarTooltipProps) {
+function SidebarTooltip({ children, tooltip, hidden }: SidebarTooltipProps) {
   const content = typeof tooltip === "string" ? { children: tooltip } : tooltip
   const disabled = content.hidden ?? hidden
   const [open, setOpen] = React.useState(false)
@@ -19,6 +20,14 @@ export function SidebarTooltip({ children, tooltip, hidden }: SidebarTooltipProp
       <TooltipTrigger asChild>{children}</TooltipTrigger>
       {!disabled && <TooltipContent side="right" align="center" {...content} />}
     </Tooltip>
+  )
+}
+
+export function SidebarTooltips({ children }: React.PropsWithChildren) {
+  return (
+    <TooltipProvider delayDuration={0}>
+      <SidebarTooltipProvider value={SidebarTooltip}>{children}</SidebarTooltipProvider>
+    </TooltipProvider>
   )
 }
 
