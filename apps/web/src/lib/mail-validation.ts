@@ -1,4 +1,4 @@
-import type { ListResponse, MailMessage } from "./api-types"
+import type { ExternalImapAccount, ListResponse, MailMessage } from "./api-types"
 import { ApiError } from "./ui-errors"
 
 // 本地 ID 与直连 IMAP 的远端 ID 都使用 URL 安全字符，路由参数只允许单段 ID。
@@ -116,5 +116,45 @@ export function checkedMailPage<T extends ListResponse<MailMessage>>(
 ): T {
   if (page?.nextCursor && page.nextCursor === cursor) throw new ApiError(0, "响应内容格式错误")
   validateMailRows(page, mailboxId, accountId)
+  return page
+}
+
+// 与服务端 resetExternalIMAPAccount 的条件一致。连接变化后相同 UID 可能指向
+// 另一封信，改显示名或后台同步则不应打断阅读。
+export function externalMailScope(account?: ExternalImapAccount) {
+  if (!account) return
+  return JSON.stringify([
+    account.id,
+    account.mailboxId,
+    account.storageMode,
+    account.host,
+    account.port,
+    account.tlsMode,
+    account.username,
+  ])
+}
+
+// 目录、列表和详情共用账号 ID，存储模式还决定整理操作走本地还是远端。
+// 从缓存恢复的数据也要核对，不能用重复 ID 中的第一项推断归属。
+export function checkedExternalAccounts(page: ListResponse<ExternalImapAccount>) {
+  if (!Array.isArray(page?.items)) throw new ApiError(0, "响应内容格式错误")
+  const ids = new Set<string>()
+  for (const account of page.items) {
+    if (
+      typeof account?.id !== "string" ||
+      !isMailRouteId(account.id) ||
+      ids.has(account.id) ||
+      typeof account.mailboxId !== "string" ||
+      !account.mailboxId.trim() ||
+      account.enabled !== true ||
+      (account.storageMode !== "local" && account.storageMode !== "remote") ||
+      (account.syncReadState !== undefined && typeof account.syncReadState !== "boolean") ||
+      [account.name, account.username, account.oauthEmail, account.host].some(
+        (value) => value != null && typeof value !== "string"
+      )
+    )
+      throw new ApiError(0, "响应内容格式错误")
+    ids.add(account.id)
+  }
   return page
 }

@@ -29,6 +29,8 @@ type Config struct {
 	AdminPassword            string
 	PublicHostname           string
 	PublicBaseURL            string
+	HTTPPort                 int // Host mappings, independent of the API listener.
+	HTTPSPort                int
 	SiteTitle                string
 	DefaultTheme             string
 	AvailableThemes          string
@@ -146,6 +148,8 @@ func LoadConfig() Config {
 		AdminPassword:                   getenv("BLUE_MAIL_ADMIN_PASSWORD", ""),
 		PublicHostname:                  getenv("BLUE_MAIL_PUBLIC_HOSTNAME", "mail.blue-mail.local"),
 		PublicBaseURL:                   getenv("BLUE_MAIL_PUBLIC_BASE_URL", "http://localhost:5173"),
+		HTTPPort:                        getenvPort("BLUE_MAIL_HTTP_PORT", 80),
+		HTTPSPort:                       getenvPort("BLUE_MAIL_HTTPS_PORT", 443),
 		SiteTitle:                       getenv("BLUE_MAIL_SITE_TITLE", defaultSiteTitle),
 		RuleTimezone:                    getenv("BLUE_MAIL_RULE_TIMEZONE", ""),
 		SMTPHost:                        getenv("BLUE_MAIL_SMTP_HOST", ""),
@@ -239,6 +243,15 @@ func getenvBool(key string, fallback bool) bool {
 		return fallback
 	}
 	return v == "1" || v == "true" || v == "yes" || v == "on"
+}
+
+func getenvPort(key string, fallback int) int {
+	port := getenvInt(key, fallback)
+	if port > 65535 {
+		slog.Warn("ignoring out-of-range port", "key", key, "max", 65535)
+		return fallback
+	}
+	return port
 }
 
 func getenvInt(key string, fallback int) int {

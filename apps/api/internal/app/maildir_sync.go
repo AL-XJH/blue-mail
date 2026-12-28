@@ -2345,7 +2345,7 @@ func normalizeAddressHeader(value string) string {
 // 在解析地址结构时解码显示名。若先解码整个头，GBK 等编码词中的逗号
 // 会被当成地址分隔符，可能使整组收件人解析失败。
 func parseAddressHeader(value string) ([]*netmail.Address, error) {
-	parser := netmail.AddressParser{WordDecoder: &mime.WordDecoder{CharsetReader: charsetReader}}
+	parser := netmail.AddressParser{WordDecoder: &mime.WordDecoder{CharsetReader: headerCharsetReader}}
 	return parser.ParseList(value)
 }
 
@@ -2376,7 +2376,7 @@ func firstAddressParts(value string) (string, string) {
 // stripped before decoding.
 func decodeMIMEHeader(value string) string {
 	// WordDecoder 只在相邻两个词都解码成功时移除折行空白。普通文本也可能以 ?= 结尾。
-	decoder := mime.WordDecoder{CharsetReader: charsetReader}
+	decoder := mime.WordDecoder{CharsetReader: headerCharsetReader}
 	decoded, err := decoder.DecodeHeader(value)
 	if err != nil {
 		return value
@@ -2384,11 +2384,41 @@ func decodeMIMEHeader(value string) string {
 	return decoded
 }
 
-// charsetReader converts a non-UTF-8 charset stream into UTF-8 using x/text encodings.
+// WordDecoder 给每个编码词传入独立的 bytes.Reader。短词直接转换，避免为每个词
+// 分配流式转换缓冲区和 io.Copy 的临时缓冲区。超长词和未知长度仍走流式路径。
+func headerCharsetReader(charset string, input io.Reader) (io.Reader, error) {
+	src, ok := input.(*bytes.Reader)
+	if !ok || src.Len() > 1024 {
+		return charsetReader(charset, input)
+	}
+	decoder, err := mailCharsetDecoder(charset)
+	if err != nil || decoder == nil {
+		return input, err
+	}
+	word := make([]byte, src.Len())
+	if _, err := io.ReadFull(src, word); err != nil {
+		return nil, err
+	}
+	decoded, err := decoder.Bytes(word)
+	if err != nil {
+		return nil, err
+	}
+	return bytes.NewReader(decoded), nil
+}
+
 func charsetReader(charset string, input io.Reader) (io.Reader, error) {
+	decoder, err := mailCharsetDecoder(charset)
+	if err != nil || decoder == nil {
+		return input, err
+	}
+	return decoder.Reader(input), nil
+}
+
+// UTF-8 和 ASCII 的原始字节可直接读取，无需转换。
+func mailCharsetDecoder(charset string) (*encoding.Decoder, error) {
 	charset = strings.ToLower(strings.TrimSpace(charset))
 	if charset == "utf-8" || charset == "us-ascii" {
-		return input, nil
+		return nil, nil
 	}
 	// IANA lists GB2312 but x/text has no decoder for that entry. GBK is
 	// compatible with GB2312 and also handles GBK bytes mislabeled as GB2312.
@@ -2403,7 +2433,7 @@ func charsetReader(charset string, input io.Reader) (io.Reader, error) {
 	if enc == nil || enc == encoding.Nop || enc == encoding.Replacement {
 		return nil, fmt.Errorf("unsupported charset %q", charset)
 	}
-	return enc.NewDecoder().Reader(input), nil
+	return enc.NewDecoder(), nil
 }
 
 // splitNameAndEmail attempts to extract a display name and email address from

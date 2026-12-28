@@ -23,6 +23,7 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   Settings,
+  Send,
   Share2,
   Signature,
   Shield,
@@ -44,7 +45,7 @@ import { useIsMobile } from "@/hooks/use-mobile"
 import { newPasswordProblem, validatePasswordConfirm } from "@/lib/validation"
 import { Button } from "@/components/ui/button"
 import { AppearancePicker } from "@/components/ui/appearance-picker"
-import { UserAvatar } from "@/components/user-avatar"
+import { AccountHeader } from "@/components/account-header"
 import { Sheet, SheetContent, SheetTitle, SheetTrigger } from "@/components/ui/sheet"
 import { Skeleton } from "@/components/ui/skeleton"
 import { Separator } from "@/components/ui/separator"
@@ -78,6 +79,7 @@ const MailboxSharingSection = React.lazy(() =>
     default: module.MailboxSharingSection,
   }))
 )
+const TelegramTab = React.lazy(() => import("@/components/profile-telegram-tab"))
 const RulesSection = React.lazy(() => import("@/components/profile-rules-tab"))
 const MailboxSettings = React.lazy(() => import("@/components/profile-mailbox-settings"))
 
@@ -96,6 +98,7 @@ type Tab =
   | "signatures"
   | "contacts"
   | "rules"
+  | "telegram"
   | "blocked"
   | "stats"
 const tabs: Record<Tab, { label: string; icon: React.ReactNode }> = {
@@ -107,6 +110,7 @@ const tabs: Record<Tab, { label: string; icon: React.ReactNode }> = {
   signatures: { label: "签名管理", icon: <Signature className="h-4 w-4" /> },
   contacts: { label: "联系人管理", icon: <Contact className="h-4 w-4" /> },
   rules: { label: "收件规则", icon: <SlidersHorizontal className="h-4 w-4" /> },
+  telegram: { label: "Telegram 通知", icon: <Send className="size-4" /> },
   blocked: { label: "被拦截邮件", icon: <Ban className="h-4 w-4" /> },
   stats: { label: "数据统计", icon: <BarChart3 className="h-4 w-4" /> },
 }
@@ -228,7 +232,7 @@ export function ProfilePage() {
     if (key === "clients") return canAccessMail
     if (key === "signatures") return canManageSignatures
     if (key === "contacts") return canManageContacts
-    if (key === "rules") return canManageRules
+    if (key === "rules" || key === "telegram") return canManageRules
     if (key === "blocked") return canManageBlocked
     if (key === "stats") return canViewStats
     return false
@@ -238,7 +242,8 @@ export function ProfilePage() {
   const needsMailboxFallback = !user?.displayName || !user.email
   const needsMailboxes =
     tab !== "apiTokens" &&
-    (needsMailboxFallback || (tab !== "contacts" && (tab !== "profile" || canViewStats)))
+    (needsMailboxFallback ||
+      (tab !== "contacts" && tab !== "telegram" && (tab !== "profile" || canViewStats)))
   const mailboxes = useSectionQuery({
     queryKey: ["mailboxes", "owned"],
     queryFn: api.myOwnedMailboxes,
@@ -283,7 +288,7 @@ export function ProfilePage() {
   const telegramSettings = useSectionQuery({
     queryKey: ["telegram-settings"],
     queryFn: api.telegramSettings,
-    enabled: canManageRules && tab === "rules",
+    enabled: canManageRules && (tab === "rules" || tab === "telegram"),
   })
   const allowed = useSectionQuery({
     queryKey: ["allowed-senders"],
@@ -889,6 +894,14 @@ export function ProfilePage() {
           directory={canManageForwardAddresses ? forwardDirectory : undefined}
           telegram={passwordPending || telegramSettings.isError ? undefined : telegramSettings.data}
           telegramPending={passwordPending || telegramSettings.isFetching}
+        />
+      )
+    if (tab === "telegram")
+      return (
+        <TelegramTab
+          key={authSessionGeneration()}
+          telegram={passwordPending || telegramSettings.isError ? undefined : telegramSettings.data}
+          pending={passwordPending || telegramSettings.isFetching}
           telegramFailed={telegramSettings.isError}
           onRetryTelegram={() => void telegramSettings.refetch()}
           twoFactorEnabled={Boolean(user?.twoFactorEnabled)}
@@ -988,68 +1001,4 @@ function ProfileTabSkeleton() {
       </div>
     </div>
   )
-}
-
-function AccountHeader({
-  collapsed,
-  name,
-  email,
-  avatarUrl,
-  onBack,
-}: {
-  collapsed: boolean
-  name: string
-  email?: string
-  avatarUrl?: string
-  onBack: () => void
-}) {
-  useUiLanguage()
-
-  const displayName = cleanAccountName(name, email)
-  if (collapsed)
-    return (
-      <div className="flex justify-center">
-        <UserAvatar
-          src={avatarUrl}
-          name={displayName}
-          className="size-8 rounded-full"
-          fallbackClassName="bg-brand-soft text-sm font-semibold text-brand-strong"
-          imageClassName="object-cover"
-        />
-      </div>
-    )
-  return (
-    <div className="flex h-8 items-center justify-between gap-2">
-      <div className="flex min-w-0 items-center gap-2">
-        <UserAvatar
-          src={avatarUrl}
-          name={displayName}
-          className="size-8 shrink-0 rounded-full"
-          fallbackClassName="bg-brand-soft text-xs font-semibold text-brand-strong"
-          imageClassName="object-cover"
-        />
-        <div className="min-w-0 text-sm">
-          <div className="truncate text-sm font-semibold leading-5">{displayName}</div>
-        </div>
-      </div>
-      <div className="flex shrink-0 items-center gap-1">
-        <Button
-          type="button"
-          variant="ghost"
-          size="icon"
-          className="size-8 rounded-lg text-muted-foreground"
-          aria-label={uiText("返回邮箱")}
-          onClick={onBack}
-        >
-          <ArrowLeft className="h-4 w-4" />
-        </Button>
-      </div>
-    </div>
-  )
-}
-function cleanAccountName(name: string, email?: string) {
-  const value = name.trim()
-  if (!value || (email && value.toLowerCase() === email.toLowerCase()))
-    return email?.split("@")[0] || "用户"
-  return value
 }

@@ -123,7 +123,11 @@ export const PaginationBar = React.memo(function PaginationBar({
               </Button>
             </div>
             {!valid && (
-              <span id={errorId} role="status" className="flex items-start gap-1.5 text-destructive">
+              <span
+                id={errorId}
+                role="status"
+                className="flex items-start gap-1.5 text-destructive"
+              >
                 <CircleAlert aria-hidden="true" className="mt-0.5 size-3 shrink-0" />
                 <span className="wrap-anywhere">
                   {uiText("请输入 1 到 {0} 之间的整数", [String(totalPages)])}

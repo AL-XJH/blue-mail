@@ -1,6 +1,7 @@
 import * as React from "react"
 import { isRouteErrorResponse, useLocation, useRouteError } from "react-router-dom"
 import { Home, RefreshCcw, TriangleAlert, WifiOff, X } from "lucide-react"
+import { NativeCheckbox } from "@/components/ui/native-checkbox"
 import { Button } from "@/components/ui/button"
 import { uiText } from "@/lib/language"
 import { useOnline } from "@/lib/use-online"
@@ -76,10 +77,7 @@ function ErrorPanel({ error }: { error: unknown }) {
         </div>
         {offline && (
           <label className="mt-3 flex min-h-11 cursor-pointer items-center justify-center gap-2 rounded-lg border bg-muted/40 px-2 text-sm hover:bg-accent">
-            <input
-              type="checkbox"
-              autoComplete="off"
-              className="size-4 shrink-0 accent-brand focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+            <NativeCheckbox
               onChange={(event) => {
                 retry.current = event.currentTarget.checked
               }}

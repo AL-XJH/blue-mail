@@ -169,6 +169,7 @@ export function MailStatistics({
                       strokeWidth="10"
                       pathLength="100"
                       strokeDasharray={`${readRatio * 100} 100`}
+                      data-stats-fill
                       className="text-stats transition-[stroke-dasharray] duration-500 ease-out-quart motion-reduce:transition-none"
                     />
                   </svg>
@@ -182,7 +183,11 @@ export function MailStatistics({
                 <dl className="flex-[1_1_8rem] space-y-2 whitespace-nowrap text-sm">
                   <div className="flex items-baseline justify-between gap-2">
                     <dt className="flex items-center gap-2 text-muted-foreground">
-                      <span className="h-1.5 w-1.5 rounded-full bg-stats" aria-hidden />
+                      <span
+                        data-stats-fill
+                        className="h-1.5 w-1.5 rounded-full bg-stats"
+                        aria-hidden
+                      />
                       {uiText("已读")}
                     </dt>
                     <dd className="font-medium tabular-nums">{number(read)}</dd>
@@ -218,7 +223,7 @@ export function MailStatistics({
                 </div>
                 <Badge
                   variant={quotaRatio >= 0.9 ? "destructive" : "secondary"}
-                  className="tabular-nums dark:[--destructive:346_78%_76%]"
+                  className="tabular-nums"
                 >
                   {stats.quotaBytes > 0 ? percent(quotaRatio) : uiText("未设置容量上限")}
                 </Badge>
@@ -229,11 +234,10 @@ export function MailStatistics({
                   aria-hidden
                 >
                   <div
+                    data-stats-fill
                     className={cn(
                       "h-full rounded-full transition-[width] duration-500 ease-out-quart motion-reduce:transition-none",
-                      quotaRatio >= 0.9
-                        ? "bg-destructive dark:[--destructive:346_78%_76%]"
-                        : "bg-stats"
+                      quotaRatio >= 0.9 ? "bg-destructive" : "bg-stats"
                     )}
                     style={{ width: `${Math.min(100, Math.max(0, quotaRatio * 100))}%` }}
                   />

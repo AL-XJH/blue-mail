@@ -1,6 +1,6 @@
 import { uiText, useLanguage as useUiLanguage } from "@/lib/language"
 import * as React from "react"
-import { Link } from "react-router-dom"
+import { Link, useNavigate } from "react-router-dom"
 import {
   BarChart3,
   Copy,
@@ -10,7 +10,6 @@ import {
   ListOrdered,
   LockKeyhole,
   LogOut,
-  Mail,
   Mailbox,
   ScrollText,
   Settings,
@@ -18,13 +17,9 @@ import {
   Users,
 } from "lucide-react"
 import type { User } from "@/lib/api"
-import { api } from "@/lib/api"
-import { DEFAULT_SITE_TITLE } from "@/lib/constants"
-import { useQuery } from "@tanstack/react-query"
+import { AccountHeader } from "@/components/account-header"
 import { useLogout } from "@/hooks/use-logout"
 import { Button } from "@/components/ui/button"
-import { Badge } from "@/components/ui/badge"
-import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar"
 import { adminSectionLabels, type AdminSection } from "@/components/admin-config"
 import {
   Sidebar,
@@ -71,30 +66,12 @@ export function AdminLayout({
   children: React.ReactNode
 }) {
   useUiLanguage()
-  const publicSettings = useQuery({ queryKey: ["public-settings"], queryFn: api.publicSettings })
   const logout = useLogout()
 
   return (
     <SidebarProvider>
       <Sidebar collapsible="icon" className="border-r border-border/70">
-        <SidebarHeader className="h-16 shrink-0 justify-center border-b border-sidebar-border">
-          <SidebarMenu>
-            <SidebarMenuItem>
-              <SidebarMenuButton size="lg" asChild>
-                <Link to="/" aria-label={publicSettings.data?.siteTitle || DEFAULT_SITE_TITLE}>
-                  <div className="flex aspect-square size-8 shrink-0 items-center justify-center rounded-lg bg-brand-soft text-brand-strong ring-1 ring-inset ring-brand/20">
-                    <Mail className="size-4" />
-                  </div>
-                  <div className="grid min-w-0 flex-1 gap-0.5 text-left text-sm leading-tight group-data-[collapsible=icon]:hidden">
-                    <span className="truncate font-semibold">
-                      {publicSettings.data?.siteTitle || DEFAULT_SITE_TITLE}
-                    </span>
-                  </div>
-                </Link>
-              </SidebarMenuButton>
-            </SidebarMenuItem>
-          </SidebarMenu>
-        </SidebarHeader>
+        <AdminAccount user={user} />
         <SidebarContent className="group-data-[collapsible=icon]:overflow-y-auto">
           {sections.length > 0 && (
             <SidebarGroup className="py-3">
@@ -107,32 +84,6 @@ export function AdminLayout({
           )}
         </SidebarContent>
         <SidebarFooter className="shrink-0 border-t border-sidebar-border">
-          <SidebarMenu>
-            <SidebarMenuItem>
-              <SidebarMenuButton size="lg" className="group-data-[collapsible=icon]:!p-0" asChild>
-                <Link to="/profile" aria-label={uiText("个人中心")}>
-                  <Avatar className="h-8 w-8 rounded-lg">
-                    {user.avatarUrl ? (
-                      <AvatarImage src={user.avatarUrl} alt={user.displayName} />
-                    ) : null}
-                    <AvatarFallback className="rounded-lg bg-brand-soft font-semibold text-brand-strong">
-                      {user.displayName.slice(0, 1).toUpperCase()}
-                    </AvatarFallback>
-                  </Avatar>
-                  <div className="grid min-w-0 flex-1 gap-0.5 text-left text-sm leading-tight group-data-[collapsible=icon]:hidden">
-                    <span className="truncate font-semibold">{user.displayName}</span>
-                    <span className="truncate text-xs text-muted-foreground">{user.email}</span>
-                  </div>
-                  <Badge
-                    variant={user.role === "admin" ? "default" : "secondary"}
-                    className="ml-auto shrink-0 text-[11px] group-data-[collapsible=icon]:hidden"
-                  >
-                    {user.role === "admin" ? uiText("超级管理员") : uiText("普通用户")}
-                  </Badge>
-                </Link>
-              </SidebarMenuButton>
-            </SidebarMenuItem>
-          </SidebarMenu>
           <Button
             variant="outline"
             size="sm"
@@ -193,4 +144,21 @@ function AdminSectionItems({
       </SidebarMenuButton>
     </SidebarMenuItem>
   ))
+}
+
+function AdminAccount({ user }: { user: User }) {
+  const { state, isMobile } = useSidebar()
+  const navigate = useNavigate()
+  return (
+    <SidebarHeader className="h-14 shrink-0 justify-center border-b border-border/70 px-3 group-data-[collapsible=icon]:px-2 md:h-16">
+      <AccountHeader
+        collapsed={!isMobile && state === "collapsed"}
+        name={user.displayName}
+        email={user.email}
+        avatarUrl={user.avatarUrl}
+        profileLink
+        onBack={() => navigate("/")}
+      />
+    </SidebarHeader>
+  )
 }

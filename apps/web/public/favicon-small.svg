@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16" role="img" aria-label="Blue Mail">
+  <title>Blue Mail</title>
+  <defs>
+    <linearGradient id="blue" x1=".28" y1="0" x2=".67" y2="1">
+      <stop stop-color="#3397FF"/>
+      <stop offset=".5" stop-color="#1058ED"/>
+      <stop offset="1" stop-color="#1937CB"/>
+    </linearGradient>
+    <linearGradient id="wing" x1=".7" y1="0" x2=".34" y2="1">
+      <stop stop-color="#A8FBFF"/>
+      <stop offset="1" stop-color="#54B7FF"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#blue)" d="M8 0C11 0 12.7 0 13.9 .8A4.1 4.1 0 0 1 15.2 2.1C16 3.3 16 5 16 8S16 12.7 15.2 13.9A4.1 4.1 0 0 1 13.9 15.2C12.7 16 11 16 8 16S3.3 16 2.1 15.2A4.1 4.1 0 0 1 .8 13.9C0 12.7 0 11 0 8S0 3.3 .8 2.1A4.1 4.1 0 0 1 2.1 .8C3.3 0 5 0 8 0Z"/>
+  <path fill="#FFF" d="M2.18 4.85Q2.6 4 3.9 4H6C9 4 11.5 3.54 13.75 2.3C14.2 2.05 14.52 2.33 14.38 2.8C13.56 5.41 10.6 6.47 7.8 8.08Q7.05 8.51 6.32 8.03L2.37 5.35Q2.05 5.14 2.18 4.85Z"/>
+  <path fill="#F3FAFF" d="M2 7.27Q2 6.87 2.34 7.1L5.56 9.35Q7 10.35 8.5 9.46L12.7 8.25 13 9.1V10.3Q13 12 11.2 12H3.8Q2 12 2 10.3Z"/>
+  <path fill="url(#wing)" d="M8.5 9.46C10.5 8.3 12.5 7.47 13.75 6.34Q14.26 5.95 14.13 6.61Q13.74 8.23 13 9.1V10.3Q13 11.05 12.54 11.56Z"/>
+</svg>

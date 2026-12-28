@@ -1,5 +1,4 @@
 import type { ReactNode } from "react"
-import { Mail } from "lucide-react"
 
 // Keep the loading indicator in the existing auth chunk on the critical sign-in path.
 export function AuthSpinner() {
@@ -30,12 +29,12 @@ export function AuthShell({
     <div className="flex min-h-dvh flex-col items-center justify-center bg-muted/25 px-3 py-6 sm:px-6 sm:py-10">
       <div className="w-full min-w-0 max-w-[440px]">
         <div className="mb-5 flex items-center justify-center gap-3 px-2 sm:mb-6">
-          <span
-            aria-hidden="true"
-            className="grid size-10 shrink-0 place-items-center rounded-lg bg-brand-strong text-background shadow-[var(--button-ink-shadow)]"
-          >
-            <Mail className="size-6" strokeWidth={1.8} />
-          </span>
+          <img
+            className="size-12 shrink-0 object-contain dark:hidden"
+            src="/blue-mail-mark.svg"
+            alt=""
+          />
+          <img className="hidden size-12 shrink-0 dark:block" src="/blue-mail-logo.svg" alt="" />
           <div className="min-w-0 wrap-anywhere text-balance text-xl font-semibold tracking-tight sm:text-2xl">
             {siteTitle}
           </div>

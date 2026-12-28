@@ -6,6 +6,7 @@ import {
   Language,
   useLanguage,
 } from "@/lib/language"
+import { checkedExternalAccounts, externalMailScope } from "@/lib/mail-validation"
 import { ApiError, errorMessage } from "@/lib/ui-errors"
 import { copyToClipboard } from "@/lib/clipboard"
 
@@ -41,7 +42,6 @@ import {
   PanelLeftOpen,
   Pencil,
   PencilLine,
-  RefreshCcw,
   Reply,
   ReplyAll,
   Search,
@@ -79,7 +79,6 @@ import { CommandPalette } from "@/components/command-palette"
 import { MailListSearch } from "@/components/mail-list-search"
 import { Input } from "@/components/ui/input"
 import { Badge } from "@/components/ui/badge"
-import { Checkbox } from "@/components/ui/checkbox"
 import {
   Dialog,
   DialogContent,
@@ -239,6 +238,9 @@ import {
   DetailSkeleton,
   MailEmptyState,
   MailListScrollArea,
+  MailListTitle,
+  MailRefreshButton,
+  MailPageSelection,
   MailPagination,
   MessageSkeleton,
   NewLabelButton,
@@ -520,46 +522,6 @@ function readMailNavigation(): MailNavigationState | null {
   }
 }
 
-// 与服务端 resetExternalIMAPAccount 的条件一致。连接变化后相同 UID 可能指向
-// 另一封信，改显示名或后台同步则不应打断阅读。
-function externalMailScope(account?: ExternalImapAccount) {
-  if (!account) return
-  return JSON.stringify([
-    account.id,
-    account.mailboxId,
-    account.storageMode,
-    account.host,
-    account.port,
-    account.tlsMode,
-    account.username,
-  ])
-}
-
-// 目录、列表和详情共用账号 ID，存储模式还决定整理操作走本地还是远端。
-// 从缓存恢复的数据也要核对，不能用重复 ID 中的第一项推断归属。
-function checkedExternalAccounts(page: ListResponse<ExternalImapAccount>) {
-  if (!Array.isArray(page?.items)) throw new ApiError(0, "响应内容格式错误")
-  const ids = new Set<string>()
-  for (const account of page.items) {
-    if (
-      typeof account?.id !== "string" ||
-      !isMailRouteId(account.id) ||
-      ids.has(account.id) ||
-      typeof account.mailboxId !== "string" ||
-      !account.mailboxId.trim() ||
-      account.enabled !== true ||
-      (account.storageMode !== "local" && account.storageMode !== "remote") ||
-      (account.syncReadState !== undefined && typeof account.syncReadState !== "boolean") ||
-      [account.name, account.username, account.oauthEmail, account.host].some(
-        (value) => value != null && typeof value !== "string"
-      )
-    )
-      throw new ApiError(0, "响应内容格式错误")
-    ids.add(account.id)
-  }
-  return page
-}
-
 export function MailPage() {
   const qc = useQueryClient()
   const revisions = mailSessionRevisions(qc)
@@ -597,10 +559,10 @@ export function MailPage() {
   const searchInput = React.useRef<HTMLInputElement>(null)
   const focusSearch = React.useRef(false)
   const debouncedQuery = React.useSyncExternalStore(search.subscribe, search.getRequest)
-  // 定时任务按输入即时过滤，队列也有独立的受控输入框。邮件列表只在防抖起止时更新。
+  // 定时任务按输入即时过滤，服务端搜索在输入法组合和防抖期间锁定旧结果。
   const query = React.useSyncExternalStore(
     search.subscribe,
-    mailView === "scheduled" || mailView === "sendQueue" ? search.getInput : search.getListInput
+    mailView === "scheduled" ? search.getInput : search.getListInput
   )
   const { messagePageIndex, setMessagePageIndex, selection, setSelection } =
     useMailListPage(debouncedQuery)
@@ -1354,7 +1316,6 @@ export function MailPage() {
       ...checkedMailPages(loadPage, selectedExternalAccount?.mailboxId, selectedExternalAccountId),
     }
   }, [
-    selectedExternalAccount?.mailboxId,
     debouncedQuery,
     externalFolder,
     externalMode,
@@ -2693,7 +2654,13 @@ export function MailPage() {
     if (messagePageIndex === pagePosition.index || messageList.isPlaceholderData) return
     setMessagePageIndex(pagePosition.index)
     setSelection({ ids: [] })
-  }, [messagePageIndex, pagePosition.index, messageList.isPlaceholderData])
+  }, [
+    messagePageIndex,
+    pagePosition.index,
+    messageList.isPlaceholderData,
+    setMessagePageIndex,
+    setSelection,
+  ])
   const readerRemote = readTarget?.remote
   const readerKey = selectedId ? mailMessageKey(selectedId, readerRemote) : ""
 
@@ -2763,7 +2730,8 @@ export function MailPage() {
   const filteredScheduledItems = React.useMemo(
     () =>
       scheduledItems.filter((item) => {
-        if (scheduledStatusFilter !== "all" && item.status !== scheduledStatusFilter) {
+        const status = item.status === "cancelled" ? "canceled" : item.status
+        if (scheduledStatusFilter !== "all" && status !== scheduledStatusFilter) {
           return false
         }
         if (!scheduledQuery) return true
@@ -3005,12 +2973,22 @@ export function MailPage() {
         ? folder
         : selectedBulkFolder(visibleMessages, selectedIdsOnPage)
 
+  const pageChoices = React.useMemo(
+    () => mailPageSelections(visibleMessages, selectedIdsOnPage),
+    [visibleMessages, selectedIdsOnPage]
+  )
   const pageSelection = canOrganizeCurrentView ? (
     <MailPageSelection
-      rows={visibleMessages}
-      selectedIds={selectedIdsOnPage}
+      all={pageChoices.all}
+      inverse={pageChoices.inverse}
+      options={[
+        ["未读邮件", pageChoices.unread],
+        ["已读邮件", pageChoices.read],
+        ["星标邮件", pageChoices.starred],
+        ["带附件的邮件", pageChoices.attachments],
+      ]}
       disabled={selectionDisabled || bulkPending}
-      onChange={setSelection}
+      onChange={(ids) => setSelection({ ids })}
     />
   ) : null
   const hasPreviousMessagePage = messagePageIndex > 0
@@ -4969,14 +4947,24 @@ export function MailPage() {
     }
   }
 
-  const queueSelectionScope = mailView === "sendQueue" ? sendQueueFilterKey : undefined
+  const taskSelectionScope =
+    mailView === "sendQueue"
+      ? JSON.stringify([sendQueueFilterKey, sendQueuePageIndex, queueSearchPending])
+      : mailView === "scheduled"
+        ? JSON.stringify([
+            scheduledStatusFilter,
+            scheduledQuery,
+            currentScheduledPage,
+            scheduledPageSize,
+          ])
+        : undefined
   const [selectedTaskId, setSelectedTaskId] = React.useState<string | null>(null)
 
   React.useEffect(() => {
     setSelectedTaskId(null)
     setCheckedTaskIds([])
     setSendQueueAuditId("")
-  }, [mailView, folder, activeMailboxId, selectedExternalAccountId, queueSelectionScope])
+  }, [mailView, folder, activeMailboxId, selectedExternalAccountId, taskSelectionScope])
 
   const canResetSearch = pageActionsReady && (listSearchQuery !== "" || mailFilter !== "all")
   const messageEmptyState = messageListError ? (
@@ -5047,22 +5035,15 @@ export function MailPage() {
           <div className="flex items-center justify-between gap-2">
             <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-1 gap-y-1 @xs/tools:gap-x-2">
               {pageSelection}
-              <h1
-                className="min-w-0 flex-[1_1_4rem] truncate text-base font-semibold tracking-tight @xs/tools:text-lg"
+              <MailListTitle
                 title={mailView === "label" && selectedLabel ? selectedLabel.name : viewTitle}
-              >
-                {mailView === "label" && selectedLabel ? selectedLabel.name : viewTitle}
-              </h1>
-              <Button
-                variant="ghost"
-                size="icon"
-                className="size-8 flex-none text-muted-foreground hover:bg-brand-soft hover:text-brand-strong"
-                onClick={refreshMail}
+              />
+              <MailRefreshButton
+                onRefresh={refreshMail}
                 disabled={refreshing || autoRefreshing}
-                title={autoRefreshing ? uiText("自动刷新中") : uiText("刷新邮件")}
-              >
-                <RefreshCcw className={cn("h-4 w-4", mailRefreshSpin && "animate-spin")} />
-              </Button>
+                spinning={mailRefreshSpin}
+                label={autoRefreshing ? uiText("自动刷新中") : uiText("刷新邮件")}
+              />
               {selectedCountOnPage > 0 && canOrganizeCurrentView && (
                 <BulkActionMenu
                   pending={bulkPending || selectionDisabled}
@@ -5342,14 +5323,15 @@ export function MailPage() {
         refreshing={scheduledSends.isFetching}
         loadError={scheduledSends.isError ? errorMessage(scheduledSends.error) : undefined}
         query={query ?? ""}
-        onQueryChange={setQuery}
+        search={search}
+        inputRef={searchInput}
         statusFilter={scheduledStatusFilter}
         onStatusFilterChange={setScheduledStatusFilter}
-        onRefresh={() => void scheduledSends.refetch()}
+        onRefresh={() => void refreshTasks?.()}
         pendingIds={pendingTaskIds}
         onCancel={(item) => submitDeliveryTasks([item], "cancelSchedule")}
         onBatchCancel={(items) => submitDeliveryTasks(items, "cancelSchedule", true)}
-        canMutate={canScheduleSelectedMailbox}
+        canMutate={scheduledEnabled}
         pageIndex={currentScheduledPage}
         pageSize={scheduledPageSize}
         onPageIndexChange={setScheduledPageIndex}
@@ -5402,7 +5384,8 @@ export function MailPage() {
         activeCount={sendQueueCount}
         canMutate={queueEnabled && canSendSelectedMailbox}
         searchQuery={query ?? ""}
-        onSearchQueryChange={setQuery}
+        search={search}
+        inputRef={searchInput}
         pageIndex={sendQueuePageIndex}
         pageSize={sendQueuePageSize}
         onPreviousPage={previousSendQueuePage}
@@ -6122,86 +6105,6 @@ function datetimeLocalToISO(value: string) {
   return Number.isNaN(date.getTime()) ? "" : date.toISOString()
 }
 
-const MailPageSelection = React.memo(function MailPageSelection({
-  rows,
-  selectedIds,
-  disabled,
-  onChange,
-}: {
-  rows: MailMessage[]
-  selectedIds: string[]
-  disabled: boolean
-  onChange: (selection: MailSelection) => void
-}) {
-  useUiLanguage()
-  const choices = mailPageSelections(rows, selectedIds)
-  const unavailable = disabled || !choices.all.length
-  const options = [
-    ["全部邮件", choices.all],
-    ["未读邮件", choices.unread],
-    ["已读邮件", choices.read],
-    ["星标邮件", choices.starred],
-    ["带附件的邮件", choices.attachments],
-  ] as const
-  return (
-    <div className="flex shrink-0 items-center gap-0.5">
-      <Checkbox
-        aria-label={uiText("选择当前页邮件")}
-        checked={!selectedIds.length ? false : choices.inverse.length ? "indeterminate" : true}
-        disabled={unavailable}
-        onCheckedChange={(value) => onChange({ ids: value === true ? choices.all : [] })}
-        className="h-4 w-4"
-      />
-      <DropdownMenu>
-        <DropdownMenuTrigger asChild>
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon"
-            className="h-8 w-6"
-            disabled={unavailable}
-            title={uiText("按条件选择本页邮件")}
-            aria-label={uiText("按条件选择本页邮件")}
-          >
-            <ChevronDown className="h-4 w-4" />
-          </Button>
-        </DropdownMenuTrigger>
-        <DropdownMenuContent align="start" className="min-w-44">
-          <DropdownMenuLabel>{uiText("选择当前页邮件")}</DropdownMenuLabel>
-          {options.map(([label, ids]) => (
-            <DropdownMenuItem
-              key={label}
-              disabled={unavailable || !ids.length}
-              onSelect={() => onChange({ ids })}
-            >
-              {uiText(label)}
-              <span className="ml-auto pl-3 text-xs tabular-nums text-muted-foreground">
-                {uiText("{0} 封", [ids.length])}
-              </span>
-            </DropdownMenuItem>
-          ))}
-          <DropdownMenuSeparator />
-          <DropdownMenuItem
-            disabled={unavailable}
-            onSelect={() => onChange({ ids: choices.inverse })}
-          >
-            {uiText("反选")}
-            <span className="ml-auto pl-3 text-xs tabular-nums text-muted-foreground">
-              {uiText("{0} 封", [choices.inverse.length])}
-            </span>
-          </DropdownMenuItem>
-          <DropdownMenuItem
-            disabled={unavailable || !selectedIds.length}
-            onSelect={() => onChange({ ids: [] })}
-          >
-            {uiText("取消选择")}
-          </DropdownMenuItem>
-        </DropdownMenuContent>
-      </DropdownMenu>
-    </div>
-  )
-})
-
 type BulkAction =
   | "read"
   | "unread"
@@ -6739,18 +6642,11 @@ function CompactMailView({
             </>
           ) : (
             <>
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon"
-                className="size-8 flex-none text-muted-foreground hover:bg-brand-soft hover:text-brand-strong"
-                onClick={onRefresh}
+              <MailRefreshButton
+                onRefresh={onRefresh}
                 disabled={refreshing}
-                title={uiText("刷新邮件")}
-                aria-label={uiText("刷新邮件")}
-              >
-                <RefreshCcw className={cn("h-4 w-4", refreshing && "animate-spin")} />
-              </Button>
+                label={uiText("刷新邮件")}
+              />
               {canOrganize && (
                 <Button
                   variant="ghost"

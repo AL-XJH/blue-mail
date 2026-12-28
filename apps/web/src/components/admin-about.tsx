@@ -60,6 +60,11 @@ export default function AboutProjectCard() {
         <CardTitle>{uiText("我们的项目")}</CardTitle>
       </CardHeader>
       <CardContent className="space-y-4 text-sm">
+        <img
+          src="/blue-mail-horizontal.png"
+          alt="Blue Mail"
+          className="w-40 max-w-full rounded-lg bg-white p-2"
+        />
         <AboutRow label={uiText("版本")}>
           {projectTag ? (
             <div className="flex flex-wrap items-center gap-2">
@@ -94,6 +99,15 @@ export default function AboutProjectCard() {
               {uiText("未发布版本")}
             </Button>
           )}
+        </AboutRow>
+        <AboutRow label={uiText("字体")}>
+          <a
+            className="text-brand-strong underline underline-offset-4"
+            href="/fonts/misans/LICENSE"
+            download="MiSans-LICENSE.txt"
+          >
+            {uiText("使用了 MiSans 字体")} · {uiText("下载许可")}
+          </a>
         </AboutRow>
         <AboutRow label={uiText("交流")}>
           <div className="flex flex-wrap gap-3">

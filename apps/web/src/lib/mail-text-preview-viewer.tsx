@@ -180,7 +180,10 @@ export function TextAttachmentPreview({
               role="status"
               className={cn(
                 "min-w-11 flex-1 rounded-md px-1.5 text-center text-xs leading-6 font-medium tabular-nums empty:p-0 @sm:flex-none",
-                query && (matches.length ? "bg-brand-soft text-brand-strong" : "bg-warning-soft text-warning-strong")
+                query &&
+                  (matches.length
+                    ? "bg-brand-soft text-brand-strong"
+                    : "bg-warning-soft text-warning-strong")
               )}
             >
               {query &&

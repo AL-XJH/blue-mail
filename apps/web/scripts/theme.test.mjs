@@ -105,7 +105,7 @@ test("blocked storage still allows a local style change and a later reset", asyn
   const storage = window.localStorage
   window.localStorage = { getItem: blocked, setItem: blocked }
   runInNewContext(boot, window)
-  const choice = { palette: "jade", shape: "soft" }
+  const choice = { palette: "matcha", shape: "soft" }
   assert.equal(theme.applyAppearance(choice), false)
   assert.deepEqual(theme.getAppearance(), choice)
   window.localStorage = storage
@@ -127,7 +127,7 @@ test("route initialization respects removal of dark mode while a storage event i
 test("reconciling another tab's palette preserves a running mode transition", async (t) => {
   const { theme, values, root } = await mount(t)
   theme.applyTheme(true, true)
-  values.set("blue-mail:appearance", "jade:soft")
+  values.set("blue-mail:appearance", "matcha:soft")
   const current = theme.syncThemePreferences()
   assert.deepEqual(root.dataset, current.appearance)
   assert.ok(root.classList.contains("theme-transition"))
@@ -139,21 +139,25 @@ test("reconciling another tab's palette preserves a running mode transition", as
 
 test("contrast survives first paint, retries and legacy preferences without rewriting storage", async (t) => {
   const key = "blue-mail:appearance"
-  const { theme, values, root } = await mount(t, { [key]: "lagoon:soft:more" })
-  const choice = { palette: "lagoon", shape: "soft", contrast: "more" }
+  const { theme, values, root } = await mount(t, { [key]: "kon:soft:more" })
+  const choice = { palette: "kon", shape: "soft", contrast: "more" }
   assert.deepEqual(root.dataset, choice)
   assert.deepEqual(theme.getAppearance(), choice)
   const storage = window.localStorage
-  window.localStorage = { getItem() { throw new Error("blocked") } }
+  window.localStorage = {
+    getItem() {
+      throw new Error("blocked")
+    },
+  }
   assert.deepEqual(theme.getAppearance(), choice)
   window.localStorage = storage
-  values.set(key, "jade:flat:unsupported")
+  values.set(key, "matcha:flat:unsupported")
   theme.syncThemePreferences()
-  assert.deepEqual(root.dataset, { palette: "jade", shape: "flat" })
-  assert.equal(values.get(key), "jade:flat:unsupported")
+  assert.deepEqual(root.dataset, { palette: "matcha", shape: "flat" })
+  assert.equal(values.get(key), "matcha:flat:unsupported")
   theme.applyAppearance(choice)
   theme.applyAppearance(theme.getAppearance())
-  assert.equal(values.get(key), "lagoon:soft:more")
+  assert.equal(values.get(key), "kon:soft:more")
   theme.applyAppearance(theme.defaultAppearance)
   assert.equal(values.get(key), "blue:classic")
   assert.equal(root.dataset.contrast, undefined)
@@ -161,24 +165,24 @@ test("contrast survives first paint, retries and legacy preferences without rewr
 
 test("reduced motion is applied before paint, is opt-in and leaves legacy formats intact", async (t) => {
   const key = "blue-mail:appearance"
-  const { root, theme, values } = await mount(t, { [key]: "jade:soft::reduce" })
-  const choice = { palette: "jade", shape: "soft", motion: "reduce" }
+  const { root, theme, values } = await mount(t, { [key]: "matcha:soft::reduce" })
+  const choice = { palette: "matcha", shape: "soft", motion: "reduce" }
   assert.deepEqual(root.dataset, choice)
   assert.deepEqual(theme.getAppearance(), choice)
   theme.applyTheme(true, true)
   assert.equal(root.classList.contains("theme-transition"), false)
   theme.applyAppearance({ ...choice, contrast: "more" })
-  assert.equal(values.get(key), "jade:soft:more:reduce")
+  assert.equal(values.get(key), "matcha:soft:more:reduce")
   root.dataset = {}
   runInNewContext(boot, window)
   assert.deepEqual(root.dataset, { ...choice, contrast: "more" })
   theme.applyAppearance(theme.getAppearance())
-  assert.equal(values.get(key), "jade:soft:more:reduce")
-  values.set(key, "jade:soft:more:unexpected")
+  assert.equal(values.get(key), "matcha:soft:more:reduce")
+  values.set(key, "matcha:soft:more:unexpected")
   theme.syncThemePreferences()
   assert.equal(root.dataset.motion, undefined)
   assert.equal(theme.getAppearance().motion, undefined)
-  assert.equal(values.get(key), "jade:soft:more:unexpected")
+  assert.equal(values.get(key), "matcha:soft:more:unexpected")
   theme.applyTheme(false, true)
   assert.ok(root.classList.contains("theme-transition"))
   theme.applyAppearance(choice)
@@ -192,14 +196,27 @@ test("reduced motion is applied before paint, is opt-in and leaves legacy format
 
 test("a first edit can use the boot preset when storage is already unavailable at mount", async (t) => {
   const key = "blue-mail:appearance"
-  const { theme, values } = await mount(t, { [key]: "violet:soft" })
+  const { theme, values } = await mount(t, { [key]: "fuji:soft" })
   const storage = window.localStorage
   window.localStorage = undefined
   theme.syncThemePreferences()
-  assert.equal(theme.patchAppearance({ palette: "jade" }), false)
+  assert.equal(theme.patchAppearance({ palette: "matcha" }), false)
   assert.equal(theme.patchAppearance({ motion: "reduce" }), false)
   window.localStorage = storage
-  values.set(key, "violet:flat:more")
+  values.set(key, "fuji:flat:more")
   assert.equal(theme.retryThemePreferences(), true)
-  assert.equal(values.get(key), "jade:flat:more:reduce")
+  assert.equal(values.get(key), "matcha:flat:more:reduce")
+})
+
+test("legacy colors resolve identically before and after hydration without rewriting storage", async (t) => {
+  const key = "blue-mail:appearance"
+  const { theme, root, values } = await mount(t, { [key]: "rose:soft:more:reduce" })
+  assert.deepEqual(root.dataset, {
+    palette: "sakura",
+    shape: "soft",
+    contrast: "more",
+    motion: "reduce",
+  })
+  assert.deepEqual(theme.getAppearance(), root.dataset)
+  assert.equal(values.get(key), "rose:soft:more:reduce")
 })

@@ -53,6 +53,9 @@ test("Mini App ignores delayed refresh and abandoned reader bodies after opening
     id: "first",
     mailboxId: box.id,
     from: "desk@example.test",
+    folder: "Inbox",
+    snippet: "",
+    receivedAt: "2026-01-05T08:00:00Z",
     subject: "First message",
     to: [box.address],
     cc: [],
@@ -119,7 +122,8 @@ test("Mini App ignores delayed refresh and abandoned reader bodies after opening
   assert.equal(signals.get("/api/mail/messages")?.aborted, true)
   assert.equal(abandoned.response.bodyUsed, true, "first detail is waiting on its response body")
   await click("返回")
-  assert.equal(signals.get("/api/mail/messages/first")?.aborted, true)
+  // Keep a pending read receipt alive when leaving the reader.
+  assert.equal(signals.get("/api/mail/messages/first")?.aborted, false)
   await click(second.subject)
   assert.equal(document.querySelector("article h2")?.textContent, second.subject)
   assert.equal(clickTarget("星标").getAttribute("aria-pressed"), "true")
@@ -138,6 +142,6 @@ test("Mini App ignores delayed refresh and abandoned reader bodies after opening
   assert.deepEqual(requests, [list, list, "/api/mail/messages/first", "/api/mail/messages/second"])
   await click("刷新")
   assert.equal(requests.at(-1), list)
-  assert.equal(clickTarget(first.subject).classList.contains("bg-brand-soft/25"), false)
+  assert.equal(clickTarget(first.subject).classList.contains("bg-brand-soft/50"), false)
   assert.ok(clickTarget(second.subject).querySelector(".lucide-star"))
 })

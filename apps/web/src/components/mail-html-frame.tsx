@@ -128,7 +128,7 @@ function stylePlainMessage(event: React.SyntheticEvent<HTMLIFrameElement>) {
   const style = doc.createElement("style")
   style.textContent = `html, body { background: hsl(var(--card)); color: hsl(var(--foreground)); }
     body { padding: 16px; font-size: 15px; line-height: 1.8; }
-    pre { margin: 0; font: inherit; }
+    pre { margin: 0; font: inherit; unicode-bidi: plaintext; }
     a { color: hsl(var(--brand-strong)); text-underline-offset: 3px; }
     blockquote, .mail-quoted-history > summary { color: hsl(var(--muted-foreground)); }
     blockquote { border-color: hsl(var(--border)); }`
@@ -196,12 +196,15 @@ export function MailHtmlFrame({
     [activeHtml, bodyText, language, showRemote, cidImages]
   )
 
-  const plainReader = findQuery !== undefined && !activeHtml.trim()
+  const plainReader = !activeHtml.trim()
   React.useEffect(() => {
     const frame = iframeRef.current
     if (!plainReader || !frame) return
     const observer = new MutationObserver(() => syncPlainTheme(frame))
-    observer.observe(document.documentElement, { attributes: true, attributeFilter: ["class"] })
+    observer.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["class", "data-palette", "data-contrast"],
+    })
     return () => observer.disconnect()
   }, [plainReader])
 

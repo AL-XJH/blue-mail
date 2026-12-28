@@ -79,6 +79,7 @@ test("Ctrl/Cmd+K, IME, wraparound, filtering, folder activation and focus restor
   await key("Enter")
   assert.ok(search())
   await input(search(), "inbox")
+  assert.equal(active().textContent, "收件箱")
   await key("Enter")
   assert.equal(onOpen.mock.calls[0].arguments[0], items[0])
   assert.equal(search(), null)

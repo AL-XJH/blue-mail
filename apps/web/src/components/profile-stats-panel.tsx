@@ -84,7 +84,7 @@ export default function StatsSection({
       ) : failed ? (
         <div
           role="alert"
-          className="flex items-center gap-3 rounded-lg border border-destructive/30 bg-destructive/5 p-4 text-sm text-destructive dark:text-rose-300"
+          className="flex items-center gap-3 rounded-lg border border-destructive/30 bg-destructive/5 p-4 text-sm text-destructive"
         >
           <CircleAlert aria-hidden="true" className="size-4 shrink-0" />
           {uiText("统计加载失败，请刷新重试")}
@@ -268,15 +268,13 @@ function CleanupButton({
       <div
         className={cn(
           "shrink-0 rounded-lg p-2",
-          danger
-            ? "bg-destructive/10 text-destructive dark:text-rose-300"
-            : "bg-stats-soft text-stats-strong"
+          danger ? "bg-destructive/10 text-destructive" : "bg-stats-soft text-stats-strong"
         )}
       >
         {icon}
       </div>
       <div className="min-w-0">
-        <div className={cn("text-sm font-medium", danger && "text-destructive dark:text-rose-300")}>
+        <div className={cn("text-sm font-medium", danger && "text-destructive")}>
           {uiText(title)}
         </div>
         {detail && (

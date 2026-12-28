@@ -1234,3 +1234,15 @@ test("a single candidate still checks any prefix segments beyond the index", () 
     assert.equal(cache.find({ queryKey, exact: false }), undefined)
   }
 })
+
+test("Mini App external account and folder lists stay in memory only", (t) => {
+  const storage = mountStorage(t)
+  const client = new QueryClient()
+  persistQueryCache(client)
+  client.setQueryData(["miniapp-external", "reader"], { items: [] })
+  client.setQueryData(["miniapp-folders", "reader", "box"], { items: [] })
+  client.setQueryData(["public-settings"], { externalImapEnabled: true })
+  window.dispatchEvent(new Event("pagehide"))
+  const snapshot = JSON.parse(storage.getItem("blue-mail:query-cache"))
+  assert.deepEqual(snapshot.state.queries.map((q) => q.queryKey), [["public-settings"]])
+})

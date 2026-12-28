@@ -679,6 +679,13 @@ export type DomainDNSProvider = "cloudflare" | "alidns" | "dnspod"
 // ACME 验证方式：http-01 走 80 端口文件，不需要任何 DNS 凭据；dns-01 走服务商 API。
 export type DomainACMEChallenge = "http-01" | "dns-01"
 
+export type DomainCertificatePorts = {
+  httpPort: number
+  httpsPort: number
+  http01Available: boolean
+  reason: "" | "port_80_required" | "challenge_unreachable"
+}
+
 export type DomainCertificateStatus = {
   accessUrl: string
   publicHostname: string

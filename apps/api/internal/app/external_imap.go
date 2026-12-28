@@ -109,13 +109,22 @@ type externalIMAPRemoteMessage struct {
 	Snippet     string
 	IsRead      bool
 	// IsStarred 只对远端直连列表有意义：来自 FETCH FLAGS 的 \\Flagged。
-	IsStarred   bool
-	SizeBytes   int64
-	Raw         []byte
-	Attachments []Attachment
+	IsStarred bool
+	// HEADER、ENVELOPE 和完整 MIME 解析均已处理编码词，结果本身也可能长得像编码词。
+	subjectDecoded bool
+	SizeBytes      int64
+	Raw            []byte
+	Attachments    []Attachment
 	// parsed 缓存同一份 raw 的完整解析结果：取正文时已经解析过一次，导入时
 	// 直接复用，避免同一封邮件做第二次 MIME 解析与 HTML 净化。
 	parsed *externalIMAPParsedMessage
+}
+
+func (m *externalIMAPRemoteMessage) displaySubject() string {
+	if m.subjectDecoded {
+		return m.Subject
+	}
+	return decodeMIMEHeader(m.Subject)
 }
 
 type externalIMAPParsedMessage struct {
@@ -1594,7 +1603,7 @@ func (a *App) handleExternalIMAPAttachment(w http.ResponseWriter, r *http.Reques
 		respondError(w, http.StatusBadRequest, "failed to load remote message")
 		return
 	}
-	filename := safeExternalEMLFilename(remote.Subject)
+	filename := safeExternalEMLFilename(remote.displaySubject())
 	writeAttachmentHeaders(w, "message/rfc822", filename, int64(len(raw)))
 	http.ServeContent(w, r, filename, time.Time{}, bytes.NewReader(raw))
 }
@@ -4403,7 +4412,7 @@ func externalRemoteMessageToMailMessage(account externalIMAPAccountRecord, msg e
 		MessageUID:        id,
 		IMAPUID:           int64(msg.UID),
 		MessageID:         messageID,
-		Subject:           msg.Subject,
+		Subject:           msg.displaySubject(),
 		From:              msg.From,
 		FromName:          msg.FromName,
 		To:                msg.To,
@@ -4534,7 +4543,7 @@ func (a *App) externalIMAPClientOptions(host string) *imapclient.Options {
 	return &imapclient.Options{
 		Dialer:      a.externalIMAPDialer(),
 		TLSConfig:   &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12},
-		WordDecoder: &mime.WordDecoder{CharsetReader: charsetReader},
+		WordDecoder: &mime.WordDecoder{CharsetReader: headerCharsetReader},
 	}
 }
 
@@ -5540,6 +5549,7 @@ func fetchBufferHeadersToExternalMessage(folder string, uidValidity uint32, msg 
 	if len(header) > 0 {
 		if parsed, err := mail.ReadMessage(bytes.NewReader(header)); err == nil {
 			out.Subject = decodeMIMEHeader(parsed.Header.Get("Subject"))
+			out.subjectDecoded = true
 			out.MessageID = strings.Trim(strings.TrimSpace(parsed.Header.Get("Message-ID")), "<>")
 			if sent, err := parsed.Header.Date(); err == nil {
 				out.SentAt = sent
@@ -5560,6 +5570,7 @@ func fetchBufferToExternalMessage(folder string, uidValidity uint32, msg *imapcl
 	if msg.Envelope != nil {
 		out.MessageID = msg.Envelope.MessageID
 		out.Subject = msg.Envelope.Subject
+		out.subjectDecoded = true
 		out.SentAt = msg.Envelope.Date
 		out.From, out.FromName = firstIMAPAddress(msg.Envelope.From)
 		out.To = imapAddresses(msg.Envelope.To)
@@ -5584,6 +5595,7 @@ func fetchBufferToExternalMessage(folder string, uidValidity uint32, msg *imapcl
 			}
 			if out.Subject == "" {
 				out.Subject = stored.Subject
+				out.subjectDecoded = true
 			}
 			if out.MessageID == "" {
 				out.MessageID = strings.Trim(stored.MessageID, "<>")

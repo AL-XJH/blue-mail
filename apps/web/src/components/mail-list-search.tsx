@@ -44,18 +44,29 @@ export const MailListSearch = React.memo(function MailListSearch({
   inputRef,
   search,
   pending,
-  filter,
+  filter = "all",
   onFilterChange,
-  attachmentsStoredLocally,
+  attachmentsStoredLocally = false,
+  taskFilter,
 }: {
   compact: boolean
   inputRef: React.RefObject<HTMLInputElement | null>
   search: ReturnType<typeof createMailSearch>
   pending: boolean
-  filter: MailFilter
-  onFilterChange: (value: MailFilter) => void
-  attachmentsStoredLocally: boolean
-}) {
+} & (
+  | {
+      taskFilter: React.ReactElement
+      filter?: never
+      onFilterChange?: never
+      attachmentsStoredLocally?: never
+    }
+  | {
+      taskFilter?: never
+      filter: MailFilter
+      onFilterChange: (value: MailFilter) => void
+      attachmentsStoredLocally: boolean
+    }
+)) {
   const query = React.useSyncExternalStore(search.subscribe, search.getEditingInput)
   // 切换布局可能直接卸载输入框，浏览器不会再触发 compositionend。
   React.useEffect(() => search.cancelComposition, [search])
@@ -142,8 +153,14 @@ export const MailListSearch = React.memo(function MailListSearch({
             }
             search.setInput(event.key === "Escape" ? "" : event.currentTarget.value, true)
           }}
-          placeholder={uiText(compact ? "搜索邮件..." : "搜索发件人、主题、内容...")}
-          aria-label={uiText("搜索邮件")}
+          placeholder={uiText(
+            taskFilter
+              ? "搜索主题、收件人..."
+              : compact
+                ? "搜索邮件..."
+                : "搜索发件人、主题、内容..."
+          )}
+          aria-label={uiText(taskFilter ? "搜索主题、收件人..." : "搜索邮件")}
           maxLength={MAX_SEARCH_QUERY_LENGTH}
           className={cn(
             "h-9 min-w-0 text-ellipsis bg-muted/40 shadow-none hover:border-brand/45 focus-visible:bg-card focus-visible:border-brand focus-visible:ring-brand/30",
@@ -176,99 +193,101 @@ export const MailListSearch = React.memo(function MailListSearch({
           </Button>
         )}
       </div>
-      <div
-        className={cn(
-          "flex shrink-0 items-center rounded-lg border shadow-[var(--control-shadow)] transition-colors hover:border-brand/45 focus-within:border-brand @max-[11rem]/search:w-full @max-[11rem]/search:[&>button:first-child]:flex-1",
-          active
-            ? "border-brand/30 bg-brand-soft text-brand-strong"
-            : "border-input bg-card text-muted-foreground"
-        )}
-      >
-        <DropdownMenu>
-          <DropdownMenuTrigger asChild>
-            <Button
-              ref={trigger}
-              type="button"
-              variant="ghost"
-              title={menuLabel}
-              aria-label={menuLabel}
-              className={cn(
-                "h-[34px] gap-1.5 rounded-[inherit] px-2 text-xs hover:bg-accent hover:text-foreground focus-visible:ring-inset focus-visible:ring-offset-0 data-[state=open]:bg-brand-soft data-[state=open]:text-brand-strong",
-                active && "rounded-r-none pr-1.5 hover:bg-brand/10 hover:text-brand-strong"
-              )}
-            >
-              <FilterIcon className="size-4" />
-              <span
+      {taskFilter ?? (
+        <div
+          className={cn(
+            "flex shrink-0 items-center rounded-lg border shadow-[var(--control-shadow)] transition-colors hover:border-brand/45 focus-within:border-brand @max-[11rem]/search:w-full @max-[11rem]/search:[&>button:first-child]:flex-1",
+            active
+              ? "border-brand/30 bg-brand-soft text-brand-strong"
+              : "border-input bg-card text-muted-foreground"
+          )}
+        >
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button
+                ref={trigger}
+                type="button"
+                variant="ghost"
+                title={menuLabel}
+                aria-label={menuLabel}
                 className={cn(
-                  "hidden @max-[11rem]/search:inline",
-                  compact ? "@[16rem]/search:inline" : "@[21rem]/search:inline"
+                  "h-[34px] gap-1.5 rounded-[inherit] px-2 text-xs hover:bg-accent hover:text-foreground focus-visible:ring-inset focus-visible:ring-offset-0 data-[state=open]:bg-brand-soft data-[state=open]:text-brand-strong",
+                  active && "rounded-r-none pr-1.5 hover:bg-brand/10 hover:text-brand-strong"
                 )}
               >
-                {active ? label : uiText("筛选")}
-              </span>
-            </Button>
-          </DropdownMenuTrigger>
-          <DropdownMenuContent
-            align="end"
-            className="min-w-44 space-y-0.5"
-            onCloseAutoFocus={(event) => {
-              if (advanced) event.preventDefault()
-            }}
-          >
-            {availableMailFilters(attachmentsStoredLocally).map((value) => {
-              const Icon = filterIcons[value]
-              return (
-                <DropdownMenuItem
-                  key={value}
-                  role="menuitemradio"
-                  aria-checked={value === filter}
+                <FilterIcon className="size-4" />
+                <span
                   className={cn(
-                    "min-h-9 gap-3 px-2.5",
-                    value === filter && "bg-brand-soft font-medium text-brand-strong"
+                    "hidden @max-[11rem]/search:inline",
+                    compact ? "@[16rem]/search:inline" : "@[21rem]/search:inline"
                   )}
-                  onSelect={() => onFilterChange(value)}
                 >
-                  <Icon
-                    className={value === filter ? "text-brand-strong" : "text-muted-foreground"}
-                  />
-                  {uiText(filterLabels[value])}
-                  {value === filter && <Check className="ml-auto text-brand-strong" />}
-                </DropdownMenuItem>
-              )
-            })}
-            {attachmentsStoredLocally && (
-              <>
-                <DropdownMenuSeparator />
-                <DropdownMenuItem
-                  className="min-h-9 gap-3 px-2.5"
-                  onSelect={() => setAdvanced(true)}
-                >
-                  <Search className="text-muted-foreground" />
-                  {uiText("高级搜索")}
-                  <kbd className="ml-auto hidden rounded border border-border bg-muted px-1.5 py-0.5 font-sans text-[11px] leading-none text-muted-foreground sm:inline">
-                    Ctrl+Enter
-                  </kbd>
-                </DropdownMenuItem>
-              </>
-            )}
-          </DropdownMenuContent>
-        </DropdownMenu>
-        {active && (
-          <Button
-            type="button"
-            size="icon"
-            variant="ghost"
-            aria-label={uiText("清除筛选 {0}", [label])}
-            className="relative mr-0.5 size-7 rounded-l-none before:absolute before:left-0 before:h-3.5 before:w-px before:bg-brand/30 hover:bg-brand/10 hover:text-brand-strong focus-visible:ring-inset focus-visible:ring-offset-0 [&_svg]:size-3.5"
-            onClick={() => {
-              onFilterChange("all")
-              trigger.current?.focus()
-            }}
-          >
-            <X className="size-3.5" />
-          </Button>
-        )}
-      </div>
+                  {active ? label : uiText("筛选")}
+                </span>
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent
+              align="end"
+              className="min-w-44 space-y-0.5"
+              onCloseAutoFocus={(event) => {
+                if (advanced) event.preventDefault()
+              }}
+            >
+              {availableMailFilters(attachmentsStoredLocally).map((value) => {
+                const Icon = filterIcons[value]
+                return (
+                  <DropdownMenuItem
+                    key={value}
+                    role="menuitemradio"
+                    aria-checked={value === filter}
+                    className={cn(
+                      "min-h-9 gap-3 px-2.5",
+                      value === filter && "bg-brand-soft font-medium text-brand-strong"
+                    )}
+                    onSelect={() => onFilterChange(value)}
+                  >
+                    <Icon
+                      className={value === filter ? "text-brand-strong" : "text-muted-foreground"}
+                    />
+                    {uiText(filterLabels[value])}
+                    {value === filter && <Check className="ml-auto text-brand-strong" />}
+                  </DropdownMenuItem>
+                )
+              })}
+              {attachmentsStoredLocally && (
+                <>
+                  <DropdownMenuSeparator />
+                  <DropdownMenuItem
+                    className="min-h-9 gap-3 px-2.5"
+                    onSelect={() => setAdvanced(true)}
+                  >
+                    <Search className="text-muted-foreground" />
+                    {uiText("高级搜索")}
+                    <kbd className="ml-auto hidden rounded border border-border bg-muted px-1.5 py-0.5 font-sans text-[11px] leading-none text-muted-foreground sm:inline">
+                      Ctrl+Enter
+                    </kbd>
+                  </DropdownMenuItem>
+                </>
+              )}
+            </DropdownMenuContent>
+          </DropdownMenu>
+          {active && (
+            <Button
+              type="button"
+              size="icon"
+              variant="ghost"
+              aria-label={uiText("清除筛选 {0}", [label])}
+              className="relative mr-0.5 size-7 rounded-l-none before:absolute before:left-0 before:h-3.5 before:w-px before:bg-brand/30 hover:bg-brand/10 hover:text-brand-strong focus-visible:ring-inset focus-visible:ring-offset-0 [&_svg]:size-3.5"
+              onClick={() => {
+                onFilterChange("all")
+                trigger.current?.focus()
+              }}
+            >
+              <X className="size-3.5" />
+            </Button>
+          )}
+        </div>
+      )}
       {advanced && attachmentsStoredLocally && (
         <MailListAdvancedSearch
           initial={search.getInput()}

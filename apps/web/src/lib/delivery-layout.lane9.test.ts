@@ -167,12 +167,21 @@ for (const dark of [false, true]) {
           svg.getAnimations().some((a) => a.effect?.getComputedTiming().iterations === Infinity)
         )
       assert.equal(spinning, !dark)
-      const loading = await text("加载中...").boundingBox()
+      // The skeleton announces its state via sr-only text. Measure the visible
+      // pagination control directly below the results in both states.
+      await main
+        .locator('[role="status"][aria-busy="true"]')
+        .filter({ hasText: "加载中..." })
+        .waitFor()
+      await page.evaluate(() => document.fonts.ready)
+      const loading = await button("上一页").boundingBox()
       release()
-      const empty = await text("暂无队列任务").boundingBox()
+      await text("暂无队列任务").waitFor()
+      const empty = await button("上一页").boundingBox()
       assert.ok(
         loading &&
           empty &&
+          Math.abs(loading.x - empty.x) < 1 &&
           Math.abs(loading.y - empty.y) < 1 &&
           Math.abs(loading.height - empty.height) < 1,
         "loading and empty states should occupy the same space"
@@ -198,12 +207,7 @@ for (const dark of [false, true]) {
         for (const name of ["失败", "待处理", "已投递", "已取消"]) {
           const badge = await text(name).evaluate(measureBadge)
           assert.ok(badge.dotCentered && badge.fits, name)
-          // The dark destructive tone is below 4.5 on both surfaces. Report
-          // that gap and guard against further loss while it is being fixed.
-          const minimum = dark && name === "失败" ? (mobile ? 2.9 : 3) : 4.5
-          if (badge.ratio < 4.5)
-            t.diagnostic(width + "px " + name + " contrast below target: " + badge.ratio.toFixed(2))
-          assert.ok(badge.ratio >= minimum, name + " contrast " + badge.ratio)
+          assert.ok(badge.ratio >= 4.5, name + " contrast " + badge.ratio)
           palette.add(badge.color)
         }
         assert.equal(palette.size, 4)

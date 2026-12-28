@@ -72,6 +72,7 @@ import type {
   PermissionLimits,
   APIToken,
   DomainCertificatePayload,
+  DomainCertificatePorts,
   DomainCertificateStatus,
 } from "./api-types"
 
@@ -1916,8 +1917,7 @@ export const api = {
       body: form,
     })
   },
-  deleteFavicon: () =>
-    confirmAdminAction("/api/admin/settings/favicon", { method: "DELETE" }),
+  deleteFavicon: () => confirmAdminAction("/api/admin/settings/favicon", { method: "DELETE" }),
   senderLogoPack: () => request<SenderLogoPack>("/api/admin/settings/sender-logos"),
   updateSenderLogoPack: async () => {
     const result = await request<{
@@ -2011,6 +2011,23 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
+  domainCertificatePorts: async (signal?: AbortSignal): Promise<DomainCertificatePorts> => {
+    const data = await request<DomainCertificatePorts>(
+      "/api/admin/domain-certificate/port-status",
+      { signal, cache: "no-store" }
+    )
+    const { httpPort, httpsPort, http01Available, reason } = data ?? {}
+    if (
+      ![httpPort, httpsPort].every((port) => Number.isInteger(port) && port > 0 && port <= 65535) ||
+      typeof http01Available !== "boolean" ||
+      (http01Available
+        ? reason !== ""
+        : reason !== "port_80_required" && reason !== "challenge_unreachable")
+    ) {
+      throw new ApiError(0, "响应内容格式错误")
+    }
+    return { httpPort, httpsPort, http01Available, reason }
+  },
   domainCertificate: () =>
     request<DomainCertificateStatus>("/api/admin/domain-certificate").then(certificateStatus),
   // 后端同步签发或续期 ACME 证书，沿用较长的请求超时。
@@ -2114,12 +2131,13 @@ export const api = {
       { signal }
     )
   },
-  externalMessage: (id: string, remoteId: string) =>
+  externalMessage: (id: string, remoteId: string, signal?: AbortSignal) =>
     request<MailMessage>(
-      `/api/mail/external-accounts/${id}/messages/${encodeURIComponent(remoteId)}`
+      `/api/mail/external-accounts/${id}/messages/${encodeURIComponent(remoteId)}`,
+      { signal }
     ),
   markExternalRead: (id: string, remoteId: string, read: boolean) =>
-    request<{ ok: boolean }>(
+    request<{ ok: boolean; read: boolean }>(
       `/api/mail/external-accounts/${id}/messages/${encodeURIComponent(remoteId)}/mark-read`,
       { method: "POST", body: JSON.stringify({ read }) }
     ),

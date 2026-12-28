@@ -79,7 +79,7 @@ test("favicon changes wait for an affirmative receipt and stay exclusive across 
   fetch.mock.mockImplementation(async () => Response.json({ ok: true }))
   await click(remove())
   await click(confirm())
-  await waitFor(() => icon.getAttribute("href").startsWith("/api/favicon.ico?"))
+  await waitFor(() => icon.getAttribute("href") === "/favicon.ico")
   assert.equal(fetch.mock.callCount(), 2)
 })
 
@@ -106,4 +106,35 @@ test("a pack update survives navigation and checks the final state on an uncerta
   await waitFor(() => button("从 GitHub 下载并应用"))
   assert.equal(api.senderLogoPack.mock.callCount(), reads + 1)
   assert.equal(fetch.mock.callCount(), 1)
+})
+
+test("a decoded custom icon overrides all defaults and a stale probe cannot undo removal", async (t) => {
+  const { watchSiteIcon, setSiteIcon } = await import("@/lib/site-icon")
+  const ico = document.createElement("link")
+  ico.rel = "icon"
+  ico.href = "/favicon.ico"
+  const svg = ico.cloneNode()
+  svg.dataset.defaultIcon = ""
+  svg.href = "/favicon-small.svg"
+  document.head.append(ico, svg)
+  const previous = globalThis.Image
+  let probe
+  globalThis.Image = class { constructor() { probe = this } }
+  t.after(() => {
+    ico.remove()
+    svg.remove()
+    globalThis.Image = previous
+  })
+  const cleanup = watchSiteIcon()
+  assert.equal(svg.rel, "icon")
+  probe.onload()
+  assert.equal(ico.getAttribute("href"), "/api/favicon.ico")
+  assert.equal(svg.rel, "")
+  cleanup()
+  const stop = watchSiteIcon()
+  setSiteIcon(false)
+  probe.onload()
+  assert.equal(ico.getAttribute("href"), "/favicon.ico")
+  assert.equal(svg.rel, "icon")
+  stop()
 })

@@ -22,6 +22,7 @@ class InstallTest(unittest.TestCase):
     echo "${TEST_HEALTH:-healthy}" ;;
 esac""")
         self.stub("curl", 'echo "${TEST_HTTP:-200}"')
+        self.stub("ss", "exit 0")
         self.stub("sleep", "exit 0")
 
     def stub(self, name, body):
@@ -46,6 +47,16 @@ esac""")
         return dict(line.split("=", 1) for line in (self.install / ".env").read_text().splitlines()
                     if line.startswith("BLUE_MAIL_"))
 
+    def fixed_ports_installer(self):
+        script = self.root / "install.sh"
+        script.write_bytes(SCRIPT.read_bytes())
+        deploy = self.root / "deploy"
+        deploy.mkdir()
+        (deploy / ".env.example").symlink_to(SCRIPT.parent / "deploy/.env.example")
+        (deploy / "docker-compose.yml").write_text(
+            'services:\n  blue-mail:\n    image: example.test/mail:1\n    ports:\n      - "80:80"\n      - "443:443"\n')
+        return script
+
     def test_readiness_requires_healthy_container_and_http_200(self):
         for env in ({"TEST_HTTP": "301"}, {"TEST_HEALTH": "starting"},
                     {"TEST_HEALTH": "unhealthy"}):
@@ -67,7 +78,7 @@ esac""")
     def test_without_host_curl(self):
         (self.root / "curl").unlink()
         for cmd in ("bash", "dirname", "mkdir", "flock", "mktemp", "cp", "hostname", "awk",
-                    "openssl", "grep", "mv", "head", "sed", "tr", "chmod", "seq", "cat", "rm"):
+                    "openssl", "grep", "mv", "head", "sed", "tr", "chmod", "seq", "cat", "rm", "cmp", "ln"):
             (self.root / cmd).symlink_to("/usr/bin/" + cmd)
         result = self.run_script(PATH=str(self.root))
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -106,7 +117,7 @@ esac""")
             self.assertEqual(self.config()["BLUE_MAIL_PUBLIC_BASE_URL"], origin)
 
     def test_upgrade_protects_edited_generated_override(self):
-        result = self.run_script(BLUE_MAIL_HTTP_PORT="8180")
+        result = self.run_script(script=self.fixed_ports_installer(), BLUE_MAIL_HTTP_PORT="8180")
         self.assertEqual(result.returncode, 0, result.stderr)
         override = self.install / "docker-compose.override.yml"
         edited = override.read_text() + "    volumes:\n      - ./archives:/archives\n"
@@ -246,7 +257,7 @@ esac""")
         self.assertEqual(len(base64.b64decode(config["BLUE_MAIL_BACKUP_SECRET_KEY"], validate=True)), 32)
 
     def test_repeated_install_backs_up_existing_project_before_replacement(self):
-        result = self.run_script(BLUE_MAIL_HTTP_PORT="8180")
+        result = self.run_script(script=self.fixed_ports_installer(), BLUE_MAIL_HTTP_PORT="8180")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(list(self.root.glob("blue-mail-backup-*")))
         (self.install / "docker-compose.yml").write_text("previous compose")

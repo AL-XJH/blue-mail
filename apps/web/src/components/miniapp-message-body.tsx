@@ -7,6 +7,7 @@ import {
   attachmentHref,
   extractAddress,
   inlineImageSources,
+  indexMailAttachments,
   readerAddressInput,
 } from "@/lib/mail-format"
 import { MailHtmlFrame } from "@/components/mail-html-frame"
@@ -16,7 +17,7 @@ import { Button } from "@/components/ui/button"
 // 不能无损回填时留空，避免分隔符改变收件人或把一项展开成多项。
 function replyTarget(message: MailMessage, sent: boolean) {
   if (!sent) return readerAddressInput([extractAddress(message.replyTo?.trim() || message.from)])
-  if (!message.to.every(isPlausibleRecipient)) return undefined
+  if (!message.to?.length || !message.to.every(isPlausibleRecipient)) return undefined
   return storedRecipientInput(message.to)
 }
 
@@ -29,20 +30,33 @@ export default function MiniAppMessageBody({
   sent: boolean
   onReply?: (to?: string) => void
 }) {
+  const { files, invalidCount } = useMemo(
+    () => indexMailAttachments(message, message.attachments ?? []),
+    [message]
+  )
   const cidImages = useMemo(() => inlineImageSources(message), [message])
   return (
     <>
-      <div className="bg-card px-2 py-2">
+      <div className="min-w-0 bg-card p-2 sm:p-3">
         <MailHtmlFrame
           bodyHtml={message.bodyHtml}
           bodyText={message.bodyText}
           cidImages={cidImages}
           minHeight={160}
+          findQuery=""
         />
       </div>
-      {message.attachments?.length ? (
+      {files.length || invalidCount ? (
         <div className="space-y-2 border-t border-border/70 bg-muted/30 p-3">
-          {message.attachments.map((item) => (
+          <h3 className="text-sm font-medium text-muted-foreground">
+            {uiText("附件")} · {files.length}
+          </h3>
+          {invalidCount > 0 && (
+            <p role="status" className="text-sm text-warning-strong">
+              {uiText("部分附件信息异常，无法下载")}
+            </p>
+          )}
+          {files.map((item) => (
             // 复用主站附件下载接口（服务端授权），Mini App 内只提供下载。
             <Button
               asChild
@@ -60,7 +74,7 @@ export default function MiniAppMessageBody({
         </div>
       ) : null}
       {onReply && (
-        <div className="border-t border-border/70 p-3">
+        <div className="border-t border-border/70 p-3 pb-[calc(0.75rem+max(env(safe-area-inset-bottom),var(--tg-safe-area-inset-bottom,0px)))]">
           <Button
             type="button"
             className="h-11 w-full bg-brand-strong text-base font-semibold text-background hover:bg-brand-strong/90 active:bg-brand-strong/90"

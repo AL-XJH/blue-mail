@@ -2,14 +2,61 @@ package acmedns
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
+
+func TestCheckHTTP01VerifiesCurrentWebrootAndCleansUp(t *testing.T) {
+	root := t.TempDir()
+	var serving atomic.Bool
+	files := http.FileServer(http.Dir(root))
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Host != "mail.example.test" || !strings.HasPrefix(r.URL.Path, "/.well-known/acme-challenge/check-") {
+			t.Error("unexpected virtual host or path")
+		}
+		if !serving.Load() {
+			_, _ = w.Write([]byte("another site"))
+			return
+		}
+		files.ServeHTTP(w, r)
+	}))
+	defer server.Close()
+	for _, direct := range []bool{true, false} {
+		lookup := func(context.Context, string, string) ([]net.IP, error) {
+			if direct {
+				t.Error("local check performed DNS lookup")
+			}
+			return []net.IP{net.ParseIP("8.8.8.8")}, nil
+		}
+		dial := func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if direct && addr == "127.0.0.1:80" {
+				return nil, errors.New("IPv6 only")
+			}
+			if (direct && addr != "[::1]:80") || (!direct && addr != "mail.example.test:80") {
+				t.Errorf("unexpected target %q", addr)
+			}
+			return (&net.Dialer{}).DialContext(ctx, network, server.Listener.Addr().String())
+		}
+		for _, up := range []bool{false, true, false} {
+			serving.Store(up)
+			err := checkHTTP01(t.Context(), root, "mail.example.test", direct, lookup, dial)
+			if (err == nil) != up {
+				t.Fatalf("direct=%v serving=%v err=%v", direct, up, err)
+			}
+			entries, err := os.ReadDir(HTTP01FilePath(root, ""))
+			if err != nil || len(entries) != 0 {
+				t.Fatal("probe left challenge files behind", err)
+			}
+		}
+	}
+}
 
 func TestProbeHTTP01RejectsPrivateAndMixedDNSAnswers(t *testing.T) {
 	for _, addresses := range [][]net.IP{{net.ParseIP("127.0.0.1")}, {net.ParseIP("8.8.8.8"), net.ParseIP("10.0.0.1")}} {

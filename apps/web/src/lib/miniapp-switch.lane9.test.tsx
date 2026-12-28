@@ -20,7 +20,9 @@ function pending() {
 }
 async function click(label: string) {
   const button = [...document.querySelectorAll("button")].find(
-    (b) => b.getAttribute("aria-label") === label || b.textContent.includes(label)
+    (b) =>
+      !b.closest("[hidden]") &&
+      (b.getAttribute("aria-label") === label || b.textContent.includes(label))
   )
   assert.ok(button && !button.disabled, "missing enabled button " + label)
   await act(async () => button.click())
@@ -77,6 +79,9 @@ for (const status of [201, 401]) {
         mailboxId: "first",
         subject: "First ticket",
         from: "desk@example.test",
+        folder: "Inbox",
+        snippet: "",
+        receivedAt: "2026-01-05T08:00:00Z",
         to: ["first@example.test"],
         cc: [],
         isRead: true,

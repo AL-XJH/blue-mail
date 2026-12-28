@@ -10,7 +10,6 @@ import { StatusBadge } from "@/components/status-badge"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { ConfirmDialog } from "@/components/confirm-dialog"
-import { TelegramSettingsCard } from "@/components/telegram-settings-card"
 import { isForwardEmail, type RuleCreatePayload } from "@/components/mail-rule-utils"
 import { EmptyState } from "@/components/profile-fields"
 
@@ -40,10 +39,7 @@ export function RulesSection({
   onRetryForward,
   telegram,
   telegramPending,
-  telegramFailed,
-  onRetryTelegram,
   canNotify,
-  twoFactorEnabled,
   open,
   creating,
   onOpenChange,
@@ -53,9 +49,6 @@ export function RulesSection({
   onRequestForwardAddress,
   onVerifyForwardAddress,
   onDeleteForwardAddress,
-  onSaveTelegram,
-  onTestTelegram,
-  onDeleteTelegram,
   pending,
 }: {
   items: MailRule[]
@@ -74,9 +67,6 @@ export function RulesSection({
   onRetryForward: () => void
   telegram?: TelegramSettings
   telegramPending: boolean
-  telegramFailed: boolean
-  onRetryTelegram: () => void
-  twoFactorEnabled?: boolean
   open: boolean
   creating: boolean
   onOpenChange: (open: boolean) => void
@@ -86,15 +76,6 @@ export function RulesSection({
   onRequestForwardAddress: (email: string) => Promise<ForwardAddress>
   onVerifyForwardAddress: (id: string, code: string, email: string) => Promise<ForwardAddress>
   onDeleteForwardAddress: (id: string) => void
-  onSaveTelegram: (payload: {
-    botToken?: string
-    chatId: string
-    enabled: boolean
-    currentPassword?: string
-    twoFactorCode?: string
-  }) => Promise<TelegramSettings>
-  onTestTelegram: () => Promise<void>
-  onDeleteTelegram: () => Promise<void>
   pending: boolean
 }) {
   useUiLanguage()
@@ -128,16 +109,6 @@ export function RulesSection({
           onDelete={onDeleteForwardAddress}
         />
       )}
-      <TelegramSettingsCard
-        item={telegram}
-        twoFactorEnabled={twoFactorEnabled}
-        pending={telegramPending || !telegram}
-        failed={telegramFailed}
-        onRetry={onRetryTelegram}
-        onSave={onSaveTelegram}
-        onTest={onTestTelegram}
-        onDelete={onDeleteTelegram}
-      />
       <Dialog
         open={open}
         onOpenChange={(next) => {

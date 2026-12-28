@@ -13,9 +13,9 @@
 #   curl -fsSL https://raw.githubusercontent.com/AL-XJH/blue-mail/main/install.sh | bash -s -- upgrade v1.1.13
 #
 # 只读检查现有标准安装：bash install.sh status
-# 默认占用宿主 80 与 443：装完用 http://<本机IP> 访问即可登录。
+# 默认发布宿主 80 与 443，冲突时自动换端口。装完按汇总中的访问地址登录。
 # 域名、证书（HTTP-01 或 DNS-01 自动签发）与续期在后台 /admin「域名证书」里配置；
-# 签好证书后同一个 443 端口直接提供 https，邮件服务（Postfix/Dovecot/提交端口）共用同一份证书。
+# 签好证书后通过选定的 HTTPS 端口访问，邮件服务（Postfix/Dovecot/提交端口）共用同一份证书。
 #
 # 主要环境变量：
 #   BLUE_MAIL_VERSION        镜像版本（默认用脚本内置版本），决定拉取 COMPOSE/ENV 与镜像 tag
@@ -24,7 +24,7 @@
 #   BLUE_MAIL_PUBLIC_BASE_URL 访问地址（默认 http://<本机IP>，端口非 80 时自动带上）
 #   BLUE_MAIL_ADMIN_EMAIL    初始管理员邮箱（默认 admin@blue-mail.local）
 #   BLUE_MAIL_ADMIN_PASSWORD 初始管理员密码（留空则随机生成并回显一次）
-#   BLUE_MAIL_HTTP_PORT      宿主 HTTP 端口（默认 80，映射到容器 80；被占用时改成别的）
+#   BLUE_MAIL_HTTP_PORT      宿主 HTTP 端口（默认 80，映射到容器 80）
 #   BLUE_MAIL_HTTPS_PORT     宿主 HTTPS 端口（默认 443，映射到容器 443）
 #   BLUE_MAIL_RAW_BASE       下载源前缀（调试用，默认 GitHub raw）
 #   BLUE_MAIL_IMAGE          直接指定镜像（默认 ghcr.io/al-xjh/blue-mail:$BLUE_MAIL_VERSION）
@@ -34,7 +34,7 @@ umask 077
 unset CDPATH
 
 REPO="AL-XJH/blue-mail"
-VERSION="${BLUE_MAIL_VERSION:-v1.4.0}"
+VERSION="${BLUE_MAIL_VERSION:-v1.4.1}"
 DIR="${BLUE_MAIL_DIR:-/opt/blue-mail}"
 if [[ $DIR != /* ]]; then DIR="./$DIR"; fi
 HTTP_PORT="${BLUE_MAIL_HTTP_PORT:-80}"
@@ -79,8 +79,10 @@ usage() {
   BLUE_MAIL_DIR               安装目录（默认 /opt/blue-mail）
   BLUE_MAIL_VERSION           镜像版本，upgrade 的版本参数优先
   BLUE_MAIL_IMAGE             自定义完整镜像名，优先于版本选择
-  BLUE_MAIL_HTTP_PORT         宿主 HTTP 端口（默认 80）
-  BLUE_MAIL_HTTPS_PORT        宿主 HTTPS 端口（默认 443）
+  BLUE_MAIL_HTTP_PORT         宿主 HTTP 端口（80 被占用时自动选 8080～8179）
+  BLUE_MAIL_HTTPS_PORT        宿主 HTTPS 端口（443 被占用时自动选 8443～8542）
+                              升级沿用已有端口。非默认端口冲突时停止并提示重新指定。
+                              固定邮件端口 25/465/587/993/995 冲突时停止，不自动改号。
   BLUE_MAIL_PUBLIC_BASE_URL   访问地址（默认按本机 IP 和 HTTP 端口生成）
   BLUE_MAIL_HOSTNAME          邮件域名，可在安装后设置
   BLUE_MAIL_ADMIN_EMAIL       初始管理员邮箱
@@ -432,9 +434,77 @@ validate_port "$HTTP_PORT" BLUE_MAIL_HTTP_PORT
 validate_port "$HTTPS_PORT" BLUE_MAIL_HTTPS_PORT
 [ "$HTTP_PORT" != "$HTTPS_PORT" ] || die "HTTP 与 HTTPS 不能使用相同的宿主端口"
 
-if [ -n "$existing_override" ] && [ "$existing_override" != "$OVERRIDE" ] &&
-	{ [ "$HTTP_PORT" != 80 ] || [ "$HTTPS_PORT" != 443 ]; }; then
-	die "检测到自定义 $existing_override，不能再生成 $OVERRIDE，请手动合并端口设置"
+# ss 覆盖 IPv4、IPv6 和仅绑定单个地址的进程。精简系统直接读取内核 TCP 表。
+listening_ports() {
+	local sockets port tables=(/proc/net/tcp)
+	if sockets="$(ss -H -ltn 2>/dev/null)"; then
+		awk '$1 == "LISTEN" { sub(/^.*:/, "", $4); print $4 }' <<< "$sockets"
+	else
+		if [[ -r /proc/net/tcp6 ]]; then tables+=(/proc/net/tcp6); fi
+		awk '$4 == "0A" { sub(/^.*:/, "", $2); print $2 }' "${tables[@]}" |
+			while read -r port; do printf '%d\n' "0x$port"; done
+	fi
+}
+
+# Docker 关闭 userland-proxy 时，已发布的端口可能没有本机监听进程。
+# 只豁免本项目正在运行的服务，不能仅凭旧 .env 就认定端口属于自己。
+busy_ports() {
+	local current='' published listeners
+	if [[ -f docker-compose.yml && -f .env ]]; then
+		check_compose_file .env
+		current="$(reset_compose_env; $SUDO docker compose ps --quiet blue-mail 2>/dev/null)" || return 1
+		[[ $current != *$'\n'* ]] || return 1
+	fi
+	published="$($SUDO docker ps --no-trunc --format '{{.ID}} {{.Ports}}')" || return 1
+	listeners="$(listening_ports)" || return 1
+	# 只取 -> 左侧的宿主端口，兼容双栈、连续区间和单独暴露的容器端口。
+	LC_ALL=C awk -v current="$current" '
+		NF == 1 && $1 ~ /^[0-9]+$/ { listening[$1] = 1; next }
+		{
+			for (i = 2; i <= NF; i++) {
+				if ($i !~ /->[0-9-]+\/tcp,?$/) continue
+				sub(/->.*/, "", $i); sub(/^.*:/, "", $i)
+				n = split($i, ports, "-")
+				last = ports[n] + 0
+				for (p = ports[1] + 0; p <= last && p <= 65535; p++) {
+					if ($1 == current) own[p] = 1
+					else other[p] = 1
+				}
+			}
+		}
+		END {
+			for (p in listening) if (!(p in own)) other[p] = 1
+			for (p in other) print p
+		}
+	' <<< "$published
+$listeners"
+}
+check_ports() {
+	local ports
+	ports="$(busy_ports)" || die "无法确认宿主端口，请检查 Docker 项目、ss 或 /proc/net 后重试"
+	busy=$'\n'"$ports"$'\n'
+}
+port_busy() { [[ $busy == *$'\n'"$1"$'\n'* ]]; }
+choose_port() {
+	local protocol=$1 requested=$2 standard=$3 start=$4 reserved=$5 candidate
+	port_busy "$requested" || return 0
+	[[ $requested == "$standard" ]] || die "$protocol 端口 $requested 已被占用，请指定其他 BLUE_MAIL_${protocol}_PORT 后重试"
+	for ((candidate=start; candidate<start+100; candidate++)); do
+		if [[ $candidate != "$reserved" ]] && ! port_busy "$candidate"; then
+			printf -v "${protocol}_PORT" '%s' "$candidate"
+			say "${warning}$protocol 端口 $requested 已被占用，自动改用 $candidate。请确认防火墙已放行该端口。${reset}"
+			return
+		fi
+	done
+	die "$protocol 端口 $requested 已被占用，$start～$((start+99)) 无可用端口，请指定 BLUE_MAIL_${protocol}_PORT"
+}
+say "检查宿主 TCP 端口（HTTP $HTTP_PORT，HTTPS $HTTPS_PORT）"
+check_ports
+choose_port HTTP "$HTTP_PORT" 80 8080 "$HTTPS_PORT"
+choose_port HTTPS "$HTTPS_PORT" 443 8443 "$HTTP_PORT"
+say "本次端口映射：HTTP $HTTP_PORT → 80，HTTPS $HTTPS_PORT → 443"
+if [[ $HTTP_PORT != 80 ]]; then
+	say "HTTP-01 需要公网 80 端口。请选 DNS-01，或将公网 80 的挑战路径转发到本机 $HTTP_PORT。"
 fi
 
 # 两个模板都取齐再替换，下载中断时保留正在使用的文件。
@@ -530,7 +600,7 @@ if [ -n "$saved_env" ]; then
 	fi
 	ADMIN_EMAIL_V="${BLUE_MAIL_ADMIN_EMAIL:-$(get_env BLUE_MAIL_ADMIN_EMAIL)}"
 	ADMIN_PW_V="${BLUE_MAIL_ADMIN_PASSWORD:-$(get_env BLUE_MAIL_ADMIN_PASSWORD)}"
-	say "检测到已有 .env，保留现有配置，仅补全缺失项与更新镜像标签"
+	say "检测到已有 .env，沿用原设置，更新镜像、选定的端口及显式指定的参数。"
 else
 	HOSTNAME_V="${BLUE_MAIL_HOSTNAME:-${BLUE_MAIL_PUBLIC_HOSTNAME:-}}"
 	BASE_URL_V="${BLUE_MAIL_PUBLIC_BASE_URL:-}"
@@ -651,15 +721,29 @@ fi
 chmod 600 "$ENV_FILE"
 
 # ---------- 5. 端口 ----------
-# compose 里默认发布 80/443。宿主端口不是 80/443 时（例如 80 已被 nginx 占用）
-# 写一份 override 用 !override 覆盖整个 ports 列表，避免 compose 的「追加」语义把
-# 两个映射都留下来。
+# 标准模板直接按 .env 发布端口。另写固定映射会遮住后续 .env 修改，
+# 还会让本来可用的 Compose 依赖 !override。只识别已知的双端口模板，
+# 旧模板仍用 !override 替换整个列表，避免同时发布默认端口和备用端口。
+template_maps_web_ports() {
+	LC_ALL=C awk '
+		{ sub(/\r$/, "") }
+		/^[^ ]/ { services = ($0 == "services:") }
+		/^(  )?[^ ]/ { mail = services && ($0 == "  blue-mail:") }
+		mail && $0 == "    ports:" { start = NR }
+		start && NR == start + 1 { http = ($0 == "      - \"${BLUE_MAIL_HTTP_PORT:-80}:80\"") }
+		http && NR == start + 2 && $0 == "      - \"${BLUE_MAIL_HTTPS_PORT:-443}:443\"" { found = 1 }
+		END { exit !found }
+	' "$STAGE/docker-compose.yml"
+}
+
 configs=(.env .env.example docker-compose.yml)
 retire_override=false
 render_override() {
+	local hint='恢复默认端口请运行 BLUE_MAIL_HTTP_PORT=80 BLUE_MAIL_HTTPS_PORT=443 bash install.sh upgrade，沿用原安装目录和目标版本。'
+	if [[ ${3:-} == legacy ]]; then hint='需要回到默认端口就删掉这个文件再 docker compose up -d。'; fi
 	cat <<EOF
 # 由 install.sh 生成：宿主端口 $1/$2（默认 80/443 被占用时）。
-# 需要回到默认端口就删掉这个文件再 docker compose up -d。
+# $hint
 services:
   blue-mail:
     ports: !override
@@ -679,25 +763,27 @@ if [ -f "$OVERRIDE" ]; then
 	header="$(head -n 1 "$OVERRIDE")"
 	if [[ $header =~ ^#\ 由\ install\.sh\ 生成：宿主端口\ ([0-9]+)/([0-9]+) ]]; then
 		render_override "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" > "$STAGE/expected-override"
-		cmp -s "$STAGE/expected-override" "$OVERRIDE" ||
-			die "检测到生成后被修改的 $OVERRIDE，请先手动合并端口设置并移除生成标记"
+		if ! cmp -s "$STAGE/expected-override" "$OVERRIDE"; then
+			# 旧版仅第二行恢复说明不同，仍须逐字核对全部挂载和映射。
+			render_override "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" legacy > "$STAGE/expected-override"
+			cmp -s "$STAGE/expected-override" "$OVERRIDE" ||
+				die "检测到生成后被修改的 $OVERRIDE，请先手动合并端口设置并移除生成标记"
+		fi
 		generated_override=true
 	fi
 fi
-if [ "$HTTP_PORT" = "80" ] && [ "$HTTPS_PORT" = "443" ]; then
-	if [ -f "$OVERRIDE" ]; then
-		if [ "$generated_override" = true ]; then
-			configs+=("$OVERRIDE")
-			retire_override=true
-		else
-			# 用户自己写的 override 可能挂了备份目录、IPv6 网络等，不能当端口文件删掉。
-			say "检测到自定义 docker-compose.override.yml（非本脚本生成），保留不动。"
-		fi
+custom_override=false
+if [[ -n $existing_override && $generated_override == false ]]; then
+	# 不改写自定义文件，也不能生成另一个优先级更高的覆盖文件。
+	# 允许仅增加挂载或环境变量的配置，稍后用 Compose 合并结果核对实际端口。
+	custom_override=true
+	say "保留自定义 $existing_override，将校验合并后的网页端口。"
+elif { [ "$HTTP_PORT" = 80 ] && [ "$HTTPS_PORT" = 443 ]; } || template_maps_web_ports; then
+	if [ "$generated_override" = true ]; then
+		configs+=("$OVERRIDE")
+		retire_override=true
 	fi
 else
-	if [ -f "$OVERRIDE" ] && [ "$generated_override" = false ]; then
-		die "检测到自定义 docker-compose.override.yml，无法自动写入端口映射；请先手动合并端口设置或删除旧的 override。"
-	fi
 	configs+=("$OVERRIDE")
 	render_override "$HTTP_PORT" "$HTTPS_PORT" > "$STAGE/$OVERRIDE"
 	say "生成 docker-compose.override.yml：HTTP ${HTTP_PORT} → 80，HTTPS ${HTTPS_PORT} → 443"
@@ -768,7 +854,7 @@ rollback_config() {
 	local config original failed=false
 	for config in "${configs[@]}"; do
 		[ ! -f "$STAGE/$config" ] || continue
-		# 回到默认端口时没有待发布的 override，用实际移出的文件判断是否需要回滚。
+		# 停用旧映射时没有待发布的 override，用实际移出的文件判断是否需要回滚。
 		if [ "$config" = "$OVERRIDE" ] && [ "$retire_override" = true ] &&
 			[ ! -e "$STAGE/retired" ] && [ ! -L "$STAGE/retired" ]; then continue; fi
 		if ! matches_published "$config"; then
@@ -790,6 +876,7 @@ rollback_config() {
 	if [ "$failed" = true ]; then
 		say "配置回滚未完成，请检查 ${DIR}/${STAGE_PATH} 中的 original 和 retired" >&2
 	else
+		say "启动前已停止，已回退本次配置变更。排除故障后可重试。" >&2
 		cleanup_stage
 	fi
 }
@@ -811,26 +898,142 @@ for config in "${configs[@]}"; do
 	fi
 done
 
+# 仅处理 Compose 规范化后的 blue-mail 配置，不输出其他环境变量。
+# 自定义覆盖文件可能改变网页映射或容器内供 HTTP-01 检测和 HTTPS 跳转使用的端口。
+compose_ports() {
+	LC_ALL=C awk -v custom="$custom_override" -v http="$HTTP_PORT" -v https="$HTTPS_PORT" '
+		function matches_scalar(value, expected) {
+			return value "" == expected "" || value == "\"" expected "\"" || value == "\047" expected "\047"
+		}
+		# 未指定宿主地址的映射同时占用两族。显式的 IPv4 和 IPv6 可分别发布同一端口。
+		function record_target(family) {
+			if ((family, published) in targets && targets[family, published] != target)
+				duplicate = published
+			targets[family, published] = target
+		}
+		function check_binding() {
+			# 省略端口、0 和可选范围由 Docker 分配，无固定的宿主端口可检查。
+			if (protocol != "tcp" || published !~ /^[1-9][0-9]*$/) return
+			if (published == http || published == https) {
+				if (target == (published == http ? 80 : 443)) mapped[target] = 1
+				else duplicate = published
+			}
+			if (host != "" && host != "0.0.0.0" && host != "::") return
+			if (host != "::") record_target(4)
+			if (host != "0.0.0.0") record_target(6)
+			if (published == http || published == https || checked[published]++) return
+			if (target ~ /^(25|465|587|993|995)$/) print "mail", published
+			else print "extra", published
+		}
+		function finish() {
+			check_binding()
+			published = target = host = ""; protocol = "tcp"
+		}
+		/^[^ ]/ { finish(); services = ($0 == "services:"); width = mail = ports = env = 0; next }
+		services && NF {
+			indent = match($0, /[^ ]/) - 1
+			if (!width) width = indent
+			if (indent == width) { finish(); mail = ($1 == "blue-mail:"); ports = env = 0; next }
+			if (mail && indent == 2 * width) {
+				finish(); ports = ($1 == "ports:"); env = ($1 == "environment:"); next
+			}
+			if (env && indent == 3 * width && NF == 2) {
+				if ($1 == "BLUE_MAIL_HTTP_PORT:") http_ok = matches_scalar($2, http)
+				if ($1 == "BLUE_MAIL_HTTPS_PORT:") https_ok = matches_scalar($2, https)
+			}
+		}
+		ports {
+			if ($1 == "-") { finish(); sub(/^[ ]*-[ ]+/, "") }
+			if ($1 == "host_ip:") { host = $2; gsub(/["\047]/, "", host) }
+			if ($1 == "protocol:") protocol = $2
+			if ($1 == "target:") target = $2
+			if ($1 == "published:") { published = $2; gsub(/["\047]/, "", published) }
+		}
+		END {
+			finish()
+			if (custom == "true" && (!mapped[80] || !mapped[443] || !http_ok || !https_ok))
+				print "mismatch"
+			else if (duplicate) print "duplicate", duplicate
+		}
+	'
+}
+check_compose_ports() {
+	local kind port conflicts=""
+	while read -r kind port; do
+		case "$kind" in
+		duplicate)
+			die "合并 $existing_override 后，TCP 端口 $port 被重复映射到不同服务端口。请调整 Compose 端口映射后重试。"
+			;;
+		mismatch)
+			die "合并 $existing_override 后网页端口不一致。请核对 TCP 映射 $HTTP_PORT:80、$HTTPS_PORT:443 和容器环境变量 BLUE_MAIL_HTTP_PORT、BLUE_MAIL_HTTPS_PORT，或手动管理自定义映射。"
+			;;
+		extra)
+			if port_busy "$port"; then die "$existing_override 额外发布的 TCP 端口 $port 已被占用，请调整映射或释放端口后重试"; fi
+			;;
+		mail)
+			if port_busy "$port"; then conflicts+="${conflicts:+、}$port"; fi
+			;;
+		esac
+	done <<< "$configured_ports"
+	if [[ -n $conflicts ]]; then
+		die "邮件服务需要的 TCP 端口 $conflicts 已被占用，不能自动改号。请用 ss -ltn 和 docker ps 核对占用情况，释放冲突端口后重试。"
+	fi
+}
+
 reset_compose_env
 check_project_files
-$SUDO docker compose config >/dev/null || die "docker compose config 校验失败，检查 ${DIR}/.env"
+if ! configured_ports="$($SUDO docker compose config | compose_ports)"; then
+	if [ -f "$STAGE/expected/$OVERRIDE" ]; then
+		die "docker compose config 校验失败，请检查 ${DIR}/.env 和 Compose 是否支持端口覆盖 !override"
+	fi
+	die "docker compose config 校验失败，请检查 ${DIR} 下的 .env 和 Compose 配置"
+fi
+check_compose_ports
 
 # ---------- 6. 启动 ----------
 step "拉取镜像 ${IMAGE}"
 check_project_files
-$SUDO docker compose pull
+$SUDO docker compose pull || { code=$?; say "镜像拉取失败，请检查网络、镜像名和版本。" >&2; exit "$code"; }
 check_project_files
+# 镜像下载期间端口可能被占用。此时仍可安全回退，不能只改已校验配置的一部分。
+check_ports
+check_compose_ports
+for port in "$HTTP_PORT" "$HTTPS_PORT"; do
+	if port_busy "$port"; then die "端口 $port 刚被占用，请重新执行安装或升级以再次选端口"; fi
+done
 if [ "$retire_override" = true ]; then
 	# 同一秒多次切换端口也应保留每份备份，复用本次临时目录的唯一后缀。
 	backup_override="${OVERRIDE}.bak-$(date +%Y%m%d%H%M%S).${STAGE_PATH##*.}"
 	publish_new_file "$STAGE/original/$OVERRIDE" "$backup_override"
-	say "已把旧的 docker-compose.override.yml 改名为 .bak-*（端口回到默认 80/443）。"
+	say "已将旧端口映射备份到 $backup_override，当前使用 HTTP $HTTP_PORT、HTTPS $HTTPS_PORT。"
 fi
 step "启动服务"
 # 发布 .bak-* 时也可能出现优先级更高的 Compose 文件。最后一次核对成功后
 # 才解除回滚，up 可能已替换运行中的容器，此后不能单独回退磁盘配置。
 check_project_files
-trap cleanup_stage EXIT
+rollback_guidance() {
+	say "回退前请确认旧镜像兼容当前数据，此操作不会回退数据库。"
+	say "从 ${BACKUP_DIR} 恢复原配置到 ${DIR}（包括 .env 和 Compose 文件）。"
+	if [[ -z $existing_override && -f $OVERRIDE ]]; then
+		say "备份中没有 $OVERRIDE，回退时请核对并移走本次新增的 $OVERRIDE。"
+	fi
+	say "确认原端口可用后，在安装目录执行 ${SUDO:+$SUDO }docker compose config --quiet && ${SUDO:+$SUDO }docker compose up -d"
+}
+after_start() {
+	local code=$?
+	if (( code != 0 )); then
+		say "服务可能已部分启动。请在 ${DIR} 执行 ${SUDO:+$SUDO }docker compose ps --all blue-mail，核对端口与容器状态。" >&2
+		if [[ -n $BACKUP_DIR ]]; then
+			rollback_guidance >&2
+		else
+			say "已保留配置和数据。请先排除启动故障，妥善保管安装目录下的 .env。" >&2
+			say "核对端口后在安装目录执行 ${SUDO:+$SUDO }docker compose up -d。" >&2
+		fi
+		say "恢复后用原安装目录运行 bash install.sh status 检查就绪状态。" >&2
+	fi
+	cleanup_stage
+}
+trap after_start EXIT
 $SUDO docker compose up -d
 
 step "等待就绪"
@@ -911,22 +1114,11 @@ if [ "$ACTION" = "upgrade" ]; then
 		say "  版本        ${OLD_IMAGE:-未知} → ${IMAGE}"
 	fi
 	summary_field 备份目录 "$BACKUP_DIR"
+	summary_field 网页端口 "HTTP $HTTP_PORT，HTTPS $HTTPS_PORT"
 	summary_field 访问地址 "${underline}${BASE_URL_V}${reset}"
 	say
-	if [[ -n $bold ]]; then
-		say "${warning}回滚${reset}"
-		if $compact_summary; then
-			say '  1. 编辑安装目录下的 .env'
-			say '     将 BLUE_MAIL_IMAGE 改回原镜像。'
-		else
-			say '  1. 编辑安装目录下的 .env，将 BLUE_MAIL_IMAGE 改回原镜像。'
-		fi
-		say '  2. 在安装目录下执行'
-		say
-		say '  docker compose up -d'
-	else
-		say "回滚：把 ${DIR}/.env 里的 BLUE_MAIL_IMAGE 改回 ${OLD_IMAGE:-旧镜像}，再执行 docker compose up -d"
-	fi
+	say "${warning}如需回滚${reset}"
+	rollback_guidance
 	exit 0
 fi
 
@@ -935,6 +1127,7 @@ say "${success}安装完成。${reset}"
 say
 summary_field 安装目录 "$DIR"
 summary_field 镜像 "$IMAGE"
+summary_field 网页端口 "HTTP $HTTP_PORT，HTTPS $HTTPS_PORT"
 summary_field 访问地址 "${underline}${BASE_URL_V}${reset}"
 summary_field 管理员账号 "$ADMIN_EMAIL_V"
 if [ "$PW_GENERATED" = "1" ]; then
@@ -951,9 +1144,9 @@ if [[ -n $bold ]]; then
 	summary_field 管理后台 "${underline}${BASE_URL_V}/admin${reset}"
 	if [ -z "$HOSTNAME_V" ]; then
 		summary_field 邮件域名 "${warning}未配置${reset}，可以登录，暂时无法接收外部邮件。"
-		ports='签发后网页（443）和邮件服务（25/465/587/993/995）'
+		ports="签发后网页（$HTTPS_PORT）和邮件服务（25/465/587/993/995）"
 		if $compact_summary; then
-			ports=$'签发后网页（443）和邮件服务\n  （25/465/587/993/995）'
+			ports="签发后网页（$HTTPS_PORT）和邮件服务"$'\n  （25/465/587/993/995）'
 		fi
 		summary_field 证书与续期 '在「域名证书」中配置域名与证书。' \
 			'支持 HTTP-01、DNS-01 自动签发或手动上传 PEM。' \
@@ -961,20 +1154,20 @@ if [[ -n $bold ]]; then
 	else
 		summary_field 邮件域名 "$HOSTNAME_V"
 		summary_field 外部收发 '先配置 MX / SPF / DKIM / DMARC。' '在「域名与 DNS 检查」中核对记录。'
-		summary_field 证书与续期 '在「域名证书」中配置，推荐 HTTP-01。' '需要设置 A 记录并放行 80 端口。'
+		summary_field 证书与续期 '在「域名证书」中配置。' 'HTTP-01 需要公网 80 端口，否则请用 DNS-01。'
 	fi
 elif [ -z "$HOSTNAME_V" ]; then
 	cat <<EOF
 
 ${warning}未配置域名：${reset}可以用上面的访问地址登录，外部收信不可用。
 域名、证书（HTTP-01 或 DNS-01 自动签发、也可手动上传 PEM）与续期，在后台 ${underline}${BASE_URL_V}/admin${reset} 的「域名证书」里配置；
-证书签好后网页与邮件（25/465/587/993/995 之外的 443）自动切到 https，无需重启容器。
+证书签好后网页通过 $HTTPS_PORT 提供 HTTPS，邮件服务自动启用 TLS，无需重启容器。
 EOF
 else
 	cat <<EOF
 
 域名 ${HOSTNAME_V}：配置 MX / SPF / DKIM / DMARC 后才能收发外部邮件，检查项见后台「域名与 DNS 检查」。
-证书在后台 ${underline}${BASE_URL_V}/admin${reset} 的「域名证书」里配置（推荐 HTTP-01，只需 A 记录与放行 80）。
+证书在后台 ${underline}${BASE_URL_V}/admin${reset} 的「域名证书」里配置（HTTP-01 需要公网 80 端口，否则请用 DNS-01）。
 EOF
 fi
 say

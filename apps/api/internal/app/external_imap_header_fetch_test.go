@@ -2,8 +2,11 @@ package app
 
 import (
 	"bufio"
+	"context"
 	"fmt"
+	"mime"
 	"net"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -121,8 +124,93 @@ func TestExternalIMAPLegacyCharsetHeadersAndEnvelope(t *testing.T) {
 			t.Errorf("%s: subject=%q from=%q %q to=%v cc=%v", path, msg.Subject, msg.From, msg.FromName, msg.To, msg.CC)
 		}
 	}
-	literal := fetchBufferHeadersToExternalMessage("INBOX", 1, &imapclient.FetchMessageBuffer{UID: 1}, []byte("Subject: =?UTF-8?B?PT9VVEYtOD9RP2xpdGVyYWw/PQ==?=\r\n\r\n"))
-	if got := externalRemoteMessageToMailMessage(externalIMAPAccountRecord{}, literal, false).Subject; got != "=?UTF-8?Q?literal?=" {
-		t.Errorf("subject decoded twice: %q", got)
+}
+
+func TestExternalIMAPRemoteSubjectDecodedOnce(t *testing.T) {
+	const encoded = "=?UTF-8?B?PT9VVEYtOD9RP2xpdGVyYWw/PQ==?="
+	const literal = "=?UTF-8?Q?literal?="
+	raw := []byte("From: a@example.test\r\nSubject: " + encoded + "\r\n\r\nbody")
+	buf := &imapclient.FetchMessageBuffer{UID: 1}
+	// go-imap 已经对 ENVELOPE 调用了 WordDecoder。
+	envelope := &imapclient.FetchMessageBuffer{UID: 1, Envelope: &imap.Envelope{Subject: literal}}
+	for path, remote := range map[string]externalIMAPRemoteMessage{
+		"unparsed": {UID: 1, Folder: "INBOX", Subject: encoded},
+		"header":   fetchBufferHeadersToExternalMessage("INBOX", 1, buf, raw),
+		"envelope": fetchBufferToExternalMessage("INBOX", 1, envelope, nil),
+		"body":     fetchBufferToExternalMessage("INBOX", 1, buf, raw),
+	} {
+		for _, detail := range []bool{false, true} {
+			if got := externalRemoteMessageToMailMessage(externalIMAPAccountRecord{}, remote, detail).Subject; got != literal {
+				t.Errorf("%s detail=%v: subject=%q, want %q", path, detail, got, literal)
+			}
+		}
+	}
+}
+
+type remoteSubjectTestClient struct{ remoteFilterTestClient }
+
+func (c *remoteSubjectTestClient) FetchRaw(context.Context, string, uint32) ([]byte, externalIMAPRemoteMessage, error) {
+	return c.items[0].Raw, c.items[0], nil
+}
+
+func (*remoteSubjectTestClient) FetchAttachments(context.Context, string, uint32) ([]Attachment, error) {
+	return nil, nil
+}
+
+func TestExternalIMAPRemoteSubjectHTTP(t *testing.T) {
+	a, _, admin := newExternalReadSyncTestApp(t)
+	user, mailbox := defaultAdminUserAndMailbox(t, a)
+	account, _, _ := seedExternalReadSyncAccount(t, a, mailbox.ID, user.ID, false, nil)
+	if _, err := a.db.Exec("UPDATE external_imap_accounts SET storage_mode='remote' WHERE id=?", account); err != nil {
+		t.Fatal(err)
+	}
+	const encoded = "=?gb2312?B?suLK1Nb3zOI=?="
+	const raw = "From: a@example.test\r\nSubject: " + encoded + "\r\n\r\nbody"
+	client := &remoteSubjectTestClient{}
+	client.items = []externalIMAPRemoteMessage{{UID: 1, Folder: "INBOX", Subject: encoded, Raw: []byte(raw)}}
+	a.externalIMAP = remoteAttachmentTestFactory{client}
+	path := "/api/mail/external-accounts/" + account + "/messages"
+	var list struct{ Items []MailMessage }
+	if code := admin.do(http.MethodGet, path, nil, &list); code != http.StatusOK || len(list.Items) != 1 {
+		t.Fatalf("list code=%d items=%d", code, len(list.Items))
+	}
+	if list.Items[0].Subject != "测试主题" {
+		t.Errorf("list subject=%q", list.Items[0].Subject)
+	}
+	id := list.Items[0].ID
+	var detail MailMessage
+	if code := admin.do(http.MethodGet, path+"/"+id, nil, &detail); code != http.StatusOK || detail.Subject != "测试主题" ||
+		len(detail.Attachments) != 1 || detail.Attachments[0].Filename != "测试主题.eml" {
+		t.Errorf("detail code=%d subject=%q attachments=%v", code, detail.Subject, detail.Attachments)
+	}
+	rec := externalAttachmentRequest(t, a, user.ID, account, id, "raw", "")
+	_, params, err := mime.ParseMediaType(rec.Header().Get("Content-Disposition"))
+	if rec.Code != http.StatusOK || err != nil || params["filename"] != "测试主题.eml" || rec.Body.String() != raw {
+		t.Errorf("download code=%d filename=%q err=%v original=%t", rec.Code, params["filename"], err, rec.Body.String() == raw)
+	}
+}
+
+func BenchmarkExternalIMAPRemoteSubject(b *testing.B) {
+	const encoded = "=?gb2312?B?suLK1Nb3zOI=?="
+	buf := &imapclient.FetchMessageBuffer{UID: 1}
+	header := []byte("Subject: " + encoded + "\r\n\r\n")
+	b.Run("fetch", func(b *testing.B) {
+		for b.Loop() {
+			msg := fetchBufferHeadersToExternalMessage("INBOX", 1, buf, header)
+			externalRemoteMessageToMailMessage(externalIMAPAccountRecord{}, msg, false)
+		}
+	})
+	for _, tc := range []struct {
+		name string
+		msg  externalIMAPRemoteMessage
+	}{
+		{"header", fetchBufferHeadersToExternalMessage("INBOX", 1, buf, header)},
+		{"unparsed", externalIMAPRemoteMessage{UID: 1, Folder: "INBOX", Subject: encoded}},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			for b.Loop() {
+				externalRemoteMessageToMailMessage(externalIMAPAccountRecord{}, tc.msg, false)
+			}
+		})
 	}
 }

@@ -2,13 +2,25 @@ import * as React from "react"
 import { Input } from "@/components/ui/input"
 import { SidebarMenuButton } from "@/components/ui/sidebar"
 import { ScrollArea } from "@/components/ui/scroll-area"
-import { Check, ChevronDown, ChevronLeft, ChevronRight, Mail, MailOpen, Plus } from "lucide-react"
+import {
+  Check,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  RefreshCcw,
+  Mail,
+  MailOpen,
+  Plus,
+} from "lucide-react"
+import { Checkbox } from "@/components/ui/checkbox"
 import { Button } from "@/components/ui/button"
 import { Skeleton } from "@/components/ui/skeleton"
 import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu"
 import { uiText, useLanguage as useUiLanguage } from "@/lib/language"
@@ -363,5 +375,119 @@ export function NewLabelButton({
       <Plus className="h-4 w-4" />
       <span>{uiText("新建标签")}</span>
     </SidebarMenuButton>
+  )
+}
+
+export function MailListTitle({ title }: { title: string }) {
+  return (
+    <h1
+      className="min-w-0 flex-[1_1_4rem] truncate text-base font-semibold tracking-tight @xs/tools:text-lg"
+      title={title}
+    >
+      {title}
+    </h1>
+  )
+}
+
+export function MailRefreshButton({
+  label,
+  onRefresh,
+  disabled,
+  spinning = disabled,
+}: {
+  label: string
+  onRefresh: () => void
+  disabled: boolean
+  spinning?: boolean
+}) {
+  return (
+    <Button
+      type="button"
+      variant="ghost"
+      size="icon"
+      className="size-8 flex-none text-muted-foreground hover:bg-brand-soft hover:text-brand-strong"
+      onClick={onRefresh}
+      disabled={disabled}
+      title={label}
+      aria-label={label}
+    >
+      <RefreshCcw
+        className={cn("h-4 w-4", spinning && "animate-spin motion-reduce:animate-none")}
+      />
+    </Button>
+  )
+}
+
+export function MailPageSelection({
+  tasks = false,
+  all,
+  inverse,
+  options: extra,
+  disabled,
+  onChange,
+}: {
+  tasks?: boolean
+  all: string[]
+  inverse: string[]
+  options: ReadonlyArray<readonly [string, string[]]>
+  disabled: boolean
+  onChange: (ids: string[]) => void
+}) {
+  useUiLanguage()
+  const selectLabel = uiText(tasks ? "选择当前页任务" : "选择当前页邮件")
+  const menuLabel = uiText(tasks ? "按条件选择本页任务" : "按条件选择本页邮件")
+  const selected = inverse.length !== all.length
+  const unavailable = disabled || !all.length
+  const options = [[tasks ? "全部任务" : "全部邮件", all], ...extra] as const
+  return (
+    <div className="flex shrink-0 items-center gap-0.5">
+      <Checkbox
+        aria-label={selectLabel}
+        checked={!selected ? false : inverse.length ? "indeterminate" : true}
+        disabled={unavailable}
+        onCheckedChange={(value) => onChange(value === true ? all : [])}
+        className="h-4 w-4"
+      />
+      <DropdownMenu>
+        <DropdownMenuTrigger asChild>
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon"
+            className="h-8 w-6"
+            disabled={unavailable}
+            title={menuLabel}
+            aria-label={menuLabel}
+          >
+            <ChevronDown className="h-4 w-4" />
+          </Button>
+        </DropdownMenuTrigger>
+        <DropdownMenuContent align="start" className="min-w-44">
+          <DropdownMenuLabel>{selectLabel}</DropdownMenuLabel>
+          {options.map(([label, ids]) => (
+            <DropdownMenuItem
+              key={label}
+              disabled={unavailable || !ids.length}
+              onSelect={() => onChange(ids)}
+            >
+              {uiText(label)}
+              <span className="ml-auto pl-3 text-xs tabular-nums text-muted-foreground">
+                {uiText(tasks ? "{0} 项" : "{0} 封", [ids.length])}
+              </span>
+            </DropdownMenuItem>
+          ))}
+          <DropdownMenuSeparator />
+          <DropdownMenuItem disabled={unavailable} onSelect={() => onChange(inverse)}>
+            {uiText("反选")}
+            <span className="ml-auto pl-3 text-xs tabular-nums text-muted-foreground">
+              {uiText(tasks ? "{0} 项" : "{0} 封", [inverse.length])}
+            </span>
+          </DropdownMenuItem>
+          <DropdownMenuItem disabled={unavailable || !selected} onSelect={() => onChange([])}>
+            {uiText("取消选择")}
+          </DropdownMenuItem>
+        </DropdownMenuContent>
+      </DropdownMenu>
+    </div>
   )
 }

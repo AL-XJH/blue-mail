@@ -157,7 +157,8 @@ test("a successful move reconciles the reviewed opposite even if it was already 
   await click(button("确认保存"))
   const receipt = { ...rule, id: "a1", reason: "" }
   await act(async () => request.resolve(receipt))
-  await until(() => readBlocked.mock.callCount() === 2)
+  // Query dispatch can precede the React commit that disables the fields.
+  await until(() => readBlocked.mock.callCount() === 2 && email().disabled)
   assert.ok(email().disabled)
   assert.equal(readAllowed.mock.callCount(), 1)
   await act(async () => reload.resolve({ items: [] }))

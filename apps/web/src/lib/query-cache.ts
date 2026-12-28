@@ -167,6 +167,9 @@ function shouldPersistQueryKey(queryKey: readonly unknown[]) {
   return (
     // 补全注册的身份由短期 Cookie 决定，旧快照不能代表本次授权。
     queryKey[0] !== PENDING_REGISTRATION_KEY &&
+    // Mini App 的账号和目录只能在当前 Telegram 登录会话中复用。
+    queryKey[0] !== "miniapp-external" &&
+    queryKey[0] !== "miniapp-folders" &&
     !MESSAGE_BODY_QUERY_KEY_PREFIXES.has(String(queryKey[0])) &&
     // 邀请码可直接用于注册并授予指定的权限组，不能把明文随查询快照落盘。
     !(

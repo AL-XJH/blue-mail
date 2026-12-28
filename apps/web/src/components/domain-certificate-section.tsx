@@ -149,6 +149,19 @@ export function DomainCertificateSection() {
     enabled: !!user && canView && !writing,
   })
   const [draft, setDraft] = React.useState<CertificateDraft | null>(null)
+  const renewViaHttp =
+    status.data?.source === "acme_dns" && status.data.acme.challenge === "http-01"
+  // 独立检测，避免轮询覆盖草稿。反向代理也能通过公网 80 端口提供验证文件。
+  const ports = useQuery({
+    queryKey: ["admin", "domain-certificate-ports"],
+    queryFn: ({ signal }) => api.domainCertificatePorts(signal),
+    enabled: !!user && canView && !writing && (draft?.source === "acme_dns" || renewViaHttp),
+    retry: false,
+    refetchInterval: 15000,
+    refetchOnMount: "always",
+    refetchOnWindowFocus: "always",
+    gcTime: 0,
+  })
   // 表单只在首次加载和保存成功时按服务端快照回填。后台刷新（窗口聚焦等）只更新顶部只读区，
   // 不覆盖管理员正在编辑的内容。私钥和 Token 服务端不回显，保存后回填会清空这两个输入。
   React.useEffect(() => {
@@ -229,6 +242,17 @@ export function DomainCertificateSection() {
 
   const current = status.data
   const locked = !canUpdate || writing
+  const httpUnavailable = !ports.isSuccess || !ports.data.http01Available
+  const renewBlocked = locked || (renewViaHttp && httpUnavailable)
+  const portHint = ports.isError
+    ? "HTTP-01 需使用 80 端口，暂时无法检测，请稍后重试或使用 DNS-01。"
+    : !ports.data
+      ? "HTTP-01 需使用 80 端口，正在检测…"
+      : ports.data.http01Available
+        ? "HTTP-01 验证文件可通过 80 端口访问。"
+        : ports.data.reason === "port_80_required"
+          ? `HTTP-01 需使用 80 端口。80 或 443 端口可能被占用，当前映射为 ${ports.data.httpPort}/${ports.data.httpsPort}，请检查端口映射或反向代理。`
+          : "HTTP-01 需使用 80 端口。端口可能被占用或验证文件无法访问，请检查代理转发。"
   const needsSecret = draft.source === "manual" || draft.source === "acme_dns"
   // 已保存的 Token 属于原服务商，切换服务商后必须重新填写。
   const canReuseToken =
@@ -237,6 +261,7 @@ export function DomainCertificateSection() {
     draft.source === "acme_dns" && draft.challenge === "dns-01" && !canReuseToken
   const saveBlocked =
     locked ||
+    (draft.source === "acme_dns" && draft.challenge === "http-01" && httpUnavailable) ||
     (needsSecret && !current.secretKeyConfigured) ||
     (tokenRequired && !draft.dnsApiToken.trim())
   const expiry = current.certificate ? formatLocalDate(current.certificate.notAfter) : "未配置"
@@ -260,7 +285,7 @@ export function DomainCertificateSection() {
     save.mutate(payload)
   }
   const onRenew = () => {
-    if (locked || busy()) return
+    if (renewBlocked || busy()) return
     setMutationError(null)
     renew.mutate()
   }
@@ -271,7 +296,14 @@ export function DomainCertificateSection() {
         <CardHeader className="flex-row items-center justify-between space-y-0">
           <CardTitle>当前状态</CardTitle>
           {current.source === "acme_dns" && canUpdate && (
-            <Button type="button" variant="outline" size="sm" disabled={locked} onClick={onRenew}>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={renewBlocked}
+              title={renewViaHttp ? portHint : undefined}
+              onClick={onRenew}
+            >
               <RefreshCcw className={cn(renew.isPending && "animate-spin")} />
               {renew.isPending ? "续期中..." : "手动续期"}
             </Button>
@@ -290,6 +322,11 @@ export function DomainCertificateSection() {
               }
             />
           ) : null}
+          {renewViaHttp && draft.source !== "acme_dns" && (
+            <p role="status" className="text-sm text-muted-foreground">
+              {portHint}
+            </p>
+          )}
           <StatusRow label="到期时间" value={expiry} />
           <StatusRow label="最近续期" value={lastRenewed} />
           {current.acme.lastError ? (
@@ -414,17 +451,54 @@ export function DomainCertificateSection() {
                       update({ challenge: value as DomainACMEChallenge, dnsApiToken: "" })
                     }
                   >
-                    <SelectTrigger id={`${id}-challenge`}>
+                    <SelectTrigger
+                      id={`${id}-challenge`}
+                      aria-describedby={`${id}-ports`}
+                      title={portHint}
+                    >
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
                       {challengeOptions.map(([value, label]) => (
-                        <SelectItem key={value} value={value}>
-                          {label}
+                        <SelectItem
+                          key={value}
+                          value={value}
+                          disabled={value === "http-01" && httpUnavailable}
+                          title={value === "http-01" ? portHint : undefined}
+                          className="data-[disabled]:pointer-events-auto data-[disabled]:cursor-not-allowed"
+                        >
+                          {value === "http-01" && httpUnavailable
+                            ? "HTTP-01 文件验证（需使用 80 端口）"
+                            : label}
                         </SelectItem>
                       ))}
                     </SelectContent>
                   </Select>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <p
+                      role="status"
+                      id={`${id}-ports`}
+                      className={cn(
+                        "flex-1 text-xs",
+                        httpUnavailable
+                          ? "text-warning-strong dark:text-warning"
+                          : "text-muted-foreground"
+                      )}
+                    >
+                      {portHint}
+                    </p>
+                    {httpUnavailable && (
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        disabled={writing || ports.isFetching}
+                        onClick={() => void ports.refetch()}
+                      >
+                        重新检测
+                      </Button>
+                    )}
+                  </div>
                   <p className="text-xs text-muted-foreground">
                     {draft.challenge === "http-01"
                       ? "需要域名的 A 记录指向本机，且 80 端口从公网可达；签发和续期时会访问 /.well-known/acme-challenge/。"

@@ -102,7 +102,7 @@ export default defineConfig({
             },
             {
               name: "list-tools",
-              test: /[\\/]src[\\/]lib[\\/](?:clipboard|display-mode|display-preference|use-debounced-value|command-palette)\.tsx?$/,
+              test: /[\\/]src[\\/]lib[\\/](?:clipboard|display-mode|display-preference|mail-storage|permissions|use-min-spin|use-debounced-value|command-palette)\.tsx?$/,
               includeDependenciesRecursively: false,
             },
             {
@@ -116,8 +116,13 @@ export default defineConfig({
               includeDependenciesRecursively: false,
             },
             {
+              name: "mail-reader-tools",
+              test: /[\\/]src[\\/]lib[\\/]mail-(?:format|search)\.ts$/,
+              includeDependenciesRecursively: false,
+            },
+            {
               name: "mail-state",
-              test: /[\\/]src[\\/]lib[\\/]mail-(?:selection|message-cache|format|search)\.ts$/,
+              test: /[\\/]src[\\/]lib[\\/]mail-(?:selection|message-cache)\.ts$/,
               includeDependenciesRecursively: false,
             },
             {

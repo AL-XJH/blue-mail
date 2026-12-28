@@ -14,17 +14,17 @@ test("profile appearance changes survive remount and reset", async () => {
   try {
     await act(() => root.render(h(AppearancePicker)))
     await open()
-    await click(button("青竹"))
+    await click(button("抹茶"))
     await click(button("柔和"))
     await click(document.querySelector('[role="switch"]'))
-    assert.equal(html.dataset.palette, "jade")
+    assert.equal(html.dataset.palette, "matcha")
     assert.equal(html.dataset.shape, "soft")
     assert.ok(html.classList.contains("dark"))
     await click(button("完成"))
     await act(() => root.render(null))
     await act(() => root.render(h(AppearancePicker)))
     await open()
-    assert.equal(button("青竹").getAttribute("aria-pressed"), "true")
+    assert.equal(button("抹茶").getAttribute("aria-pressed"), "true")
     assert.equal(button("柔和").getAttribute("aria-pressed"), "true")
     assert.equal(document.querySelector('[role="switch"]').getAttribute("aria-checked"), "true")
     await click(button("恢复默认"))
@@ -55,22 +55,22 @@ function mountPicker(t) {
 
 test("profile reconciles the first paint and merges edits with the latest tab preferences", async (t) => {
   const { storage, html, render, open, broadcast } = mountPicker(t)
-  storage.setItem("blue-mail:appearance", "jade:flat")
+  storage.setItem("blue-mail:appearance", "matcha:flat")
   storage.setItem("blue-mail:theme", "dark")
   await render()
-  assert.equal(html.dataset.palette, "jade")
+  assert.equal(html.dataset.palette, "matcha")
   assert.equal(html.dataset.shape, "flat")
   assert.equal(html.style.colorScheme, "dark")
   await open()
-  storage.setItem("blue-mail:appearance", "violet:soft")
-  await broadcast("blue-mail:appearance", storage, "clay:classic")
-  assert.equal(button("紫藤").getAttribute("aria-pressed"), "true")
+  storage.setItem("blue-mail:appearance", "fuji:soft")
+  await broadcast("blue-mail:appearance", storage, "kaki:classic")
+  assert.equal(button("藤紫").getAttribute("aria-pressed"), "true")
   assert.equal(html.dataset.shape, "soft")
   // Another tab saves just before a click, while its storage event is still queued.
-  storage.setItem("blue-mail:appearance", "clay:soft")
+  storage.setItem("blue-mail:appearance", "kaki:soft")
   await click(button("平直"))
-  assert.equal(storage.getItem("blue-mail:appearance"), "clay:flat")
-  assert.equal(button("陶红").getAttribute("aria-pressed"), "true")
+  assert.equal(storage.getItem("blue-mail:appearance"), "kaki:flat")
+  assert.equal(button("柿茶").getAttribute("aria-pressed"), "true")
   storage.clear()
   await broadcast(null)
   assert.equal(html.dataset.palette, "blue")
@@ -104,8 +104,8 @@ test("unsaved mode and appearance survive remount and recover independently", as
   assert.ok(!html.classList.contains("dark"))
   assert.equal(html.dataset.shape, "soft")
   assert.match(status(), /无法保存偏好/)
-  await click(button("青竹"))
-  assert.equal(storage.getItem("blue-mail:appearance"), "jade:soft")
+  await click(button("抹茶"))
+  assert.equal(storage.getItem("blue-mail:appearance"), "matcha:soft")
   assert.equal(status(), "仅在此浏览器生效")
 })
 
@@ -116,17 +116,17 @@ test("other routes follow palette changes and page restores without overriding t
   t.after(stop)
   const dark = html.classList.contains("dark")
   storage.setItem("blue-mail:theme", dark ? "light" : "dark")
-  storage.setItem("blue-mail:appearance", "violet:flat")
+  storage.setItem("blue-mail:appearance", "fuji:flat")
   await broadcast("blue-mail:appearance")
-  assert.equal(html.dataset.palette, "violet")
+  assert.equal(html.dataset.palette, "fuji")
   assert.equal(html.classList.contains("dark"), dark)
-  storage.setItem("blue-mail:appearance", "clay:soft")
+  storage.setItem("blue-mail:appearance", "kaki:soft")
   window.dispatchEvent(new Event("pageshow"))
   assert.equal(html.dataset.shape, "soft")
   stop()
   storage.clear()
   await broadcast(null)
-  assert.equal(html.dataset.palette, "clay")
+  assert.equal(html.dataset.palette, "kaki")
 })
 
 test("history restores without changes leave root attributes untouched and reconcile new selections", async (t) => {
@@ -142,17 +142,22 @@ test("history restores without changes leave root attributes untouched and recon
   })
   observer.observe(html, { attributeFilter: ["data-palette", "data-shape", "class", "style"] })
   t.after(() => observer.disconnect())
-  const restore = () => act(() => window.dispatchEvent(new window.PageTransitionEvent("pageshow", {
-    persisted: true,
-  })))
+  const restore = () =>
+    act(() =>
+      window.dispatchEvent(
+        new window.PageTransitionEvent("pageshow", {
+          persisted: true,
+        })
+      )
+    )
   await restore()
   assert.deepEqual(changes, [])
   assert.equal(button("海蓝").getAttribute("aria-pressed"), "true")
-  storage.setItem("blue-mail:appearance", "jade:classic")
+  storage.setItem("blue-mail:appearance", "matcha:classic")
   await restore()
-  assert.equal(html.dataset.palette, "jade")
+  assert.equal(html.dataset.palette, "matcha")
   assert.deepEqual(changes, ["data-palette"])
-  assert.equal(button("青竹").getAttribute("aria-pressed"), "true")
+  assert.equal(button("抹茶").getAttribute("aria-pressed"), "true")
 })
 
 test("local profile edits render the same snapshot as the picker before storage events arrive", async (t) => {
@@ -162,32 +167,51 @@ test("local profile edits render the same snapshot as the picker before storage 
   await open()
   const toggle = document.querySelector('[role="switch"]')
   storage.setItem("blue-mail:theme", "dark")
-  await click(button("青竹"))
+  await click(button("抹茶"))
   assert.equal(toggle.getAttribute("aria-checked"), "true")
   assert.equal(html.style.colorScheme, "dark")
   assert.ok(html.classList.contains("dark"))
 
-  storage.setItem("blue-mail:appearance", "clay:flat")
+  storage.setItem("blue-mail:appearance", "kaki:flat")
   await click(toggle)
-  assert.equal(button("陶红").getAttribute("aria-pressed"), "true")
-  assert.equal(html.dataset.palette, "clay")
+  assert.equal(button("柿茶").getAttribute("aria-pressed"), "true")
+  assert.equal(html.dataset.palette, "kaki")
   assert.equal(html.dataset.shape, "flat")
   await broadcast("blue-mail:theme", storage, "dark")
   assert.equal(html.style.colorScheme, "light")
-  assert.equal(storage.getItem("blue-mail:appearance"), "clay:flat")
+  assert.equal(storage.getItem("blue-mail:appearance"), "kaki:flat")
 })
 
 test("only collapsed admin links expose a tooltip and keyboard toggles keep focus", async (t) => {
   const { root } = mountPicker(t)
   const { Sidebar, SidebarMenuButton, SidebarProvider } = await import("@/components/ui/sidebar")
   const { SidebarTooltips } = await import("@/components/ui/sidebar-tooltip")
-  const menu = h(SidebarMenuButton, { tooltip: "Settings", asChild: true }, h("a", { href: "/admin" }, "Settings"))
-  await act(() => root.render(h(SidebarTooltips, null,
-    h(SidebarProvider, { defaultOpen: true }, h(Sidebar, { collapsible: "icon" }, menu)))))
+  const menu = h(
+    SidebarMenuButton,
+    { tooltip: "Settings", asChild: true },
+    h("a", { href: "/admin" }, "Settings")
+  )
+  await act(() =>
+    root.render(
+      h(
+        SidebarTooltips,
+        null,
+        h(SidebarProvider, { defaultOpen: true }, h(Sidebar, { collapsible: "icon" }, menu))
+      )
+    )
+  )
   const link = document.querySelector("a")
-  const toggle = () => act(() => link.dispatchEvent(new window.KeyboardEvent("keydown", {
-    key: "b", ctrlKey: true, bubbles: true, cancelable: true,
-  })))
+  const toggle = () =>
+    act(() =>
+      link.dispatchEvent(
+        new window.KeyboardEvent("keydown", {
+          key: "b",
+          ctrlKey: true,
+          bubbles: true,
+          cancelable: true,
+        })
+      )
+    )
   await act(() => link.focus())
   assert.equal(link.getAttribute("aria-describedby"), null)
   assert.equal(document.querySelector('[role="tooltip"]'), null)
@@ -211,14 +235,21 @@ test("global and full preference subscribers share each snapshot and release mod
   const listen = (snapshot) => snapshots.push(snapshot)
   const first = watchAppearance(listen)
   const second = watchAppearance(listen)
-  t.after(() => { first(); second(); stop() })
+  t.after(() => {
+    first()
+    second()
+    stop()
+  })
   const reads = t.mock.method(window.Storage.prototype, "getItem")
-  storage.setItem("blue-mail:appearance", "clay:soft")
+  storage.setItem("blue-mail:appearance", "kaki:soft")
   storage.setItem("blue-mail:theme", "dark")
   await broadcast("blue-mail:appearance")
-  assert.deepEqual(reads.mock.calls.map((call) => call.arguments[0]), ["blue-mail:appearance", "blue-mail:theme"])
+  assert.deepEqual(
+    reads.mock.calls.map((call) => call.arguments[0]),
+    ["blue-mail:appearance", "blue-mail:theme"]
+  )
   assert.equal(snapshots.at(-1), snapshots.at(-2))
-  assert.equal(html.dataset.palette, "clay")
+  assert.equal(html.dataset.palette, "kaki")
   first()
   first()
   storage.setItem("blue-mail:theme", "light")
@@ -232,7 +263,7 @@ test("global and full preference subscribers share each snapshot and release mod
   await broadcast("blue-mail:appearance")
   assert.equal(html.dataset.palette, "blue")
   stop()
-  storage.setItem("blue-mail:appearance", "clay:soft")
+  storage.setItem("blue-mail:appearance", "kaki:soft")
   window.dispatchEvent(new Event("pageshow"))
   assert.equal(html.dataset.palette, "blue")
 })
@@ -240,17 +271,19 @@ test("global and full preference subscribers share each snapshot and release mod
 test("contrast merges with color and shape edits and syncs independently across tabs", async (t) => {
   const { storage, html, render, open, broadcast } = mountPicker(t)
   const key = "blue-mail:appearance"
-  storage.setItem(key, "violet:flat")
+  storage.setItem(key, "fuji:flat")
   await render()
   await open()
-  const contrast = [...document.querySelectorAll("label")].find((label) => label.textContent === "高对比度")
+  const contrast = [...document.querySelectorAll("label")].find(
+    (label) => label.textContent === "高对比度"
+  )
   await click(contrast)
   assert.equal(contrast.control.getAttribute("aria-checked"), "true")
-  assert.equal(storage.getItem(key), "violet:flat:more")
+  assert.equal(storage.getItem(key), "fuji:flat:more")
   await click(button("琥珀"))
   await click(button("柔和"))
-  assert.equal(storage.getItem(key), "amber:soft:more")
-  storage.setItem(key, "amber:soft")
+  assert.equal(storage.getItem(key), "kohaku:soft:more")
+  storage.setItem(key, "kohaku:soft")
   await broadcast(key)
   assert.equal(contrast.control.getAttribute("aria-checked"), "false")
   assert.equal(html.dataset.contrast, undefined)
@@ -273,7 +306,7 @@ test("retry saves only pending preferences, preserves concurrent edits and moves
     if (blocked.has(key)) throw new Error("blocked")
     original.call(this, key, value)
   })
-  await click(button("湖青"))
+  await click(button("藏青"))
   await click(document.querySelector('[role="switch"]'))
   assert.ok(html.classList.contains("dark"))
   blocked.delete(mode)
@@ -289,7 +322,10 @@ test("retry saves only pending preferences, preserves concurrent edits and moves
   writes.mock.resetCalls()
   blocked.clear()
   await click(retry)
-  assert.deepEqual(writes.mock.calls.map((call) => call.arguments), [[appearance, "lagoon:classic"]])
+  assert.deepEqual(
+    writes.mock.calls.map((call) => call.arguments),
+    [[appearance, "kon:classic"]]
+  )
   assert.equal(storage.getItem(mode), "light")
   assert.equal(html.classList.contains("dark"), false)
   assert.equal(document.activeElement, button("完成"))
@@ -302,7 +338,12 @@ test("keyboard users can traverse palette rows and styles without tabbing throug
   await render()
   await open()
   const press = async (key, options) => {
-    const event = new window.KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...options })
+    const event = new window.KeyboardEvent("keydown", {
+      key,
+      bubbles: true,
+      cancelable: true,
+      ...options,
+    })
     await act(() => document.activeElement.dispatchEvent(event))
     return event.defaultPrevented
   }
@@ -310,15 +351,19 @@ test("keyboard users can traverse palette rows and styles without tabbing throug
     assert.equal(document.activeElement, button(label))
     assert.equal(button(label).getAttribute("aria-pressed"), "true")
     assert.equal(button(label).tabIndex, 0)
-    assert.equal([...document.querySelectorAll("fieldset button")].filter((node) => node.tabIndex === 0).length, 2)
+    assert.equal(
+      [...document.querySelectorAll("fieldset button")].filter((node) => node.tabIndex === 0)
+        .length,
+      2
+    )
   }
   button("海蓝").focus()
   assert.equal(await press("ArrowDown"), true)
   check("琥珀")
   await press("ArrowRight")
-  check("蔷薇")
+  check("樱色")
   await press("ArrowUp")
-  check("青竹")
+  check("抹茶")
   await press("Home")
   check("海蓝")
   await press("ArrowLeft")
@@ -350,19 +395,22 @@ test("retry merges a pending color with newer shape and contrast before or after
     const blocked = t.mock.method(window.Storage.prototype, "setItem", () => {
       throw new Error("quota")
     })
-    await click(button("青竹"))
+    await click(button("抹茶"))
     original.call(storage, key, "blue:soft:more")
     if (dispatched) {
       const reads = t.mock.method(window.Storage.prototype, "getItem")
       await broadcast(key)
-      assert.deepEqual(reads.mock.calls.map((call) => call.arguments[0]), [key, "blue-mail:theme"])
+      assert.deepEqual(
+        reads.mock.calls.map((call) => call.arguments[0]),
+        [key, "blue-mail:theme"]
+      )
       reads.mock.restore()
     }
     blocked.mock.restore()
     assert.ok(button("重试保存"))
     await click(button("重试保存"))
-    assert.equal(storage.getItem(key), "jade:soft:more")
-    assert.equal(html.dataset.palette, "jade")
+    assert.equal(storage.getItem(key), "matcha:soft:more")
+    assert.equal(html.dataset.palette, "matcha")
     assert.equal(html.dataset.shape, "soft")
     assert.equal(html.dataset.contrast, "more")
     assert.equal(button("重试保存"), undefined)
@@ -379,7 +427,7 @@ test("a retry with temporarily unreadable storage cannot clobber a concurrent st
   const blocked = t.mock.method(window.Storage.prototype, "setItem", () => {
     throw new Error("quota")
   })
-  await click(button("青竹"))
+  await click(button("抹茶"))
   blocked.mock.restore()
   storage.setItem(key, "blue:soft:more")
   const unreadable = t.mock.method(window.Storage.prototype, "getItem", () => {
@@ -388,9 +436,9 @@ test("a retry with temporarily unreadable storage cannot clobber a concurrent st
   await click(button("重试保存"))
   unreadable.mock.restore()
   assert.equal(storage.getItem(key), "blue:soft:more")
-  assert.equal(html.dataset.palette, "jade")
+  assert.equal(html.dataset.palette, "matcha")
   await click(button("重试保存"))
-  assert.equal(storage.getItem(key), "jade:soft:more")
+  assert.equal(storage.getItem(key), "matcha:soft:more")
   assert.equal(html.dataset.shape, "soft")
   assert.equal(html.dataset.contrast, "more")
 })
@@ -398,21 +446,26 @@ test("a retry with temporarily unreadable storage cannot clobber a concurrent st
 test("history restore settles externally saved edits and never resurrects superseded fields", async (t) => {
   const { storage, html, render, open } = mountPicker(t)
   const key = "blue-mail:appearance"
-  const restore = () => act(() => window.dispatchEvent(new window.PageTransitionEvent("pageshow", {
-    persisted: true,
-  })))
+  const restore = () =>
+    act(() =>
+      window.dispatchEvent(
+        new window.PageTransitionEvent("pageshow", {
+          persisted: true,
+        })
+      )
+    )
   storage.setItem(key, "blue:classic")
   await render()
   await open()
   const blocked = t.mock.method(window.Storage.prototype, "setItem", () => {
     throw new Error("quota")
   })
-  await click(button("青竹"))
+  await click(button("抹茶"))
   await click(button("柔和"))
   blocked.mock.restore()
-  storage.setItem(key, "rose:classic")
+  storage.setItem(key, "sakura:classic")
   await restore()
-  assert.equal(html.dataset.palette, "rose")
+  assert.equal(html.dataset.palette, "sakura")
   assert.equal(html.dataset.shape, "soft")
   assert.ok(button("重试保存"))
   storage.setItem(key, "blue:soft")
@@ -425,20 +478,24 @@ test("history restore settles externally saved edits and never resurrects supers
 test("the motion switch merges failed edits, follows other tabs and resets independently of OS settings", async (t) => {
   const { storage, html, render, open, broadcast } = mountPicker(t)
   const key = "blue-mail:appearance"
-  storage.setItem(key, "violet:soft")
+  storage.setItem(key, "fuji:soft")
   await render()
   await open()
-  const label = [...document.querySelectorAll("label")].find((el) => el.textContent.includes("减少动态效果"))
+  const label = [...document.querySelectorAll("label")].find((el) =>
+    el.textContent.includes("减少动态效果")
+  )
   assert.equal(label.control.getAttribute("aria-checked"), "false")
-  const blocked = t.mock.method(window.Storage.prototype, "setItem", () => { throw new Error("quota") })
+  const blocked = t.mock.method(window.Storage.prototype, "setItem", () => {
+    throw new Error("quota")
+  })
   await click(label)
   blocked.mock.restore()
   assert.equal(html.dataset.motion, "reduce")
-  storage.setItem(key, "amber:soft:more")
+  storage.setItem(key, "kohaku:soft:more")
   await broadcast(key)
   await click(button("重试保存"))
-  assert.equal(storage.getItem(key), "amber:soft:more:reduce")
-  storage.setItem(key, "amber:soft:more")
+  assert.equal(storage.getItem(key), "kohaku:soft:more:reduce")
+  storage.setItem(key, "kohaku:soft:more")
   await broadcast(key)
   assert.equal(label.control.getAttribute("aria-checked"), "false")
   assert.equal(html.dataset.motion, undefined)
@@ -449,34 +506,41 @@ test("the motion switch merges failed edits, follows other tabs and resets indep
 })
 
 for (const allowWrite of [true, false]) {
-  test("a palette edit during a storage read failure preserves concurrent settings, writes " +
-    (allowWrite ? "available" : "blocked"), async (t) => {
-    const { storage, html, render, open } = mountPicker(t)
-    const key = "blue-mail:appearance"
-    storage.setItem(key, "violet:soft")
-    await render()
-    await open()
-    storage.setItem(key, "violet:flat:more:reduce")
-    const unavailable = () => { throw new Error("storage unavailable") }
-    const reads = t.mock.method(window.Storage.prototype, "getItem", unavailable)
-    const writes = allowWrite ? null : t.mock.method(window.Storage.prototype, "setItem", unavailable)
-    await click(button("青竹"))
-    reads.mock.restore()
-    writes?.mock.restore()
-    assert.equal(html.dataset.palette, "jade")
-    assert.equal(storage.getItem(key), "violet:flat:more:reduce")
-    await click(button("重试保存"))
-    assert.equal(storage.getItem(key), "jade:flat:more:reduce")
-    assert.equal(html.dataset.shape, "flat")
-    assert.equal(html.dataset.contrast, "more")
-    assert.equal(html.dataset.motion, "reduce")
-    assert.equal(button("重试保存"), undefined)
-  })
+  test(
+    "a palette edit during a storage read failure preserves concurrent settings, writes " +
+      (allowWrite ? "available" : "blocked"),
+    async (t) => {
+      const { storage, html, render, open } = mountPicker(t)
+      const key = "blue-mail:appearance"
+      storage.setItem(key, "fuji:soft")
+      await render()
+      await open()
+      storage.setItem(key, "fuji:flat:more:reduce")
+      const unavailable = () => {
+        throw new Error("storage unavailable")
+      }
+      const reads = t.mock.method(window.Storage.prototype, "getItem", unavailable)
+      const writes = allowWrite
+        ? null
+        : t.mock.method(window.Storage.prototype, "setItem", unavailable)
+      await click(button("抹茶"))
+      reads.mock.restore()
+      writes?.mock.restore()
+      assert.equal(html.dataset.palette, "matcha")
+      assert.equal(storage.getItem(key), "fuji:flat:more:reduce")
+      await click(button("重试保存"))
+      assert.equal(storage.getItem(key), "matcha:flat:more:reduce")
+      assert.equal(html.dataset.shape, "flat")
+      assert.equal(html.dataset.contrast, "more")
+      assert.equal(html.dataset.motion, "reduce")
+      assert.equal(button("重试保存"), undefined)
+    }
+  )
 }
 
 test("a delayed clear notification preserves edits made after storage was cleared", async (t) => {
   const { storage, html, render, open, broadcast } = mountPicker(t)
-  storage.setItem("blue-mail:appearance", "rose:flat")
+  storage.setItem("blue-mail:appearance", "sakura:flat")
   storage.setItem("blue-mail:theme", "light")
   await render()
   await open()
@@ -484,14 +548,14 @@ test("a delayed clear notification preserves edits made after storage was cleare
   const blocked = t.mock.method(window.Storage.prototype, "setItem", () => {
     throw new Error("quota")
   })
-  await click(button("青竹"))
+  await click(button("抹茶"))
   await click(document.querySelector('[role="switch"]'))
   blocked.mock.restore()
   await broadcast(null)
-  assert.equal(html.dataset.palette, "jade")
+  assert.equal(html.dataset.palette, "matcha")
   assert.equal(html.dataset.shape, "classic")
   assert.equal(html.style.colorScheme, "dark")
   await click(button("重试保存"))
-  assert.equal(storage.getItem("blue-mail:appearance"), "jade:classic")
+  assert.equal(storage.getItem("blue-mail:appearance"), "matcha:classic")
   assert.equal(storage.getItem("blue-mail:theme"), "dark")
 })

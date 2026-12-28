@@ -60,6 +60,18 @@ func TestDecodeMIMEHeaderCharsets(t *testing.T) {
 	}
 }
 
+func TestDecodeMIMEHeaderWordSizes(t *testing.T) {
+	// 非标准的长编码词也要完整读取，短词和流式路径在分界处应解码出相同的中文后缀。
+	for _, size := range []int{8, 1023, 1024, 1025, 8193} {
+		prefix := strings.Repeat("a", size-8)
+		data := prefix + "\xb2\xe2\xca\xd4\xd6\xf7\xcc\xe2"
+		word := "=?gb2312?B?" + base64.StdEncoding.EncodeToString([]byte(data)) + "?="
+		if got := decodeMIMEHeader(word + "\r\n\t=?utf-8?Q?_end?="); got != prefix+"测试主题 end" {
+			t.Errorf("word size=%d: unexpected decoded value (length=%d)", size, len(got))
+		}
+	}
+}
+
 func TestDecodeMIMEHeaderHZKeepsItsOwnDecoder(t *testing.T) {
 	const want = "中文 Test"
 	encoded, err := simplifiedchinese.HZGB2312.NewEncoder().String(want)

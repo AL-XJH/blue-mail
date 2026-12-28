@@ -1,3 +1,4 @@
+import { watchSiteIcon } from "@/lib/site-icon"
 import { useEffect, useSyncExternalStore } from "react"
 import { watchAppearance } from "@/lib/theme"
 import { InputModalitySync } from "@/components/input-modality-sync"
@@ -15,6 +16,7 @@ export function GlobalEffects({ router }: PwaSupportProps) {
   const admin = useSyncExternalStore(router.subscribe, () =>
     router.state.matches.some(({ route }) => route.path === "admin")
   )
+  useEffect(watchSiteIcon, [])
   useEffect(() => watchAppearance(admin ? syncAdminTheme : undefined), [admin])
   return (
     <>

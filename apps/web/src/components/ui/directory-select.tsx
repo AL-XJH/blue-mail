@@ -10,36 +10,41 @@ import {
 
 type DirectoryOption = { id: string; label: string }
 
-const DirectoryOptions = React.memo(function DirectoryOptions({
-  options,
-  guardSelection,
-}: {
-  options: readonly DirectoryOption[]
-  guardSelection: (event: React.SyntheticEvent) => void
-}) {
-  return options.map(({ id, label }) => (
-    <SelectItem
-      // Radix 将首次挂载的文本作为键盘检索值。目录刷新改名时只重建对应项。
-      key={JSON.stringify([id, label])}
-      value={id}
-      textValue={label.trim()}
-      onClick={guardSelection}
-      onPointerUp={guardSelection}
-      onKeyDown={guardSelection}
-    >
-      {label}
-    </SelectItem>
-  ))
-}, (previous, next) => {
-  // 调用方可以内联标签函数。即使重新计算了标签，实际选项不变时仍复用列表。
-  if (previous.guardSelection !== next.guardSelection) return false
-  return previous.options === next.options || (
-    previous.options.length === next.options.length &&
-    previous.options.every(({ id, label }, index) =>
-      id === next.options[index].id && label === next.options[index].label
+const DirectoryOptions = React.memo(
+  function DirectoryOptions({
+    options,
+    guardSelection,
+  }: {
+    options: readonly DirectoryOption[]
+    guardSelection: (event: React.SyntheticEvent) => void
+  }) {
+    return options.map(({ id, label }) => (
+      <SelectItem
+        // Radix 将首次挂载的文本作为键盘检索值。目录刷新改名时只重建对应项。
+        key={JSON.stringify([id, label])}
+        value={id}
+        textValue={label.trim()}
+        onClick={guardSelection}
+        onPointerUp={guardSelection}
+        onKeyDown={guardSelection}
+      >
+        {label}
+      </SelectItem>
+    ))
+  },
+  (previous, next) => {
+    // 调用方可以内联标签函数。即使重新计算了标签，实际选项不变时仍复用列表。
+    if (previous.guardSelection !== next.guardSelection) return false
+    return (
+      previous.options === next.options ||
+      (previous.options.length === next.options.length &&
+        previous.options.every(
+          ({ id, label }, index) =>
+            id === next.options[index].id && label === next.options[index].label
+        ))
     )
-  )
-})
+  }
+)
 
 // Radix 在关闭时也会为每个选项挂载隐藏节点。大型目录平时只需要当前项，
 // 展开时恢复列表，Tab 经过或关闭弹层归还焦点时不展开目录。

@@ -22,7 +22,7 @@
 <p align="center">
   <img alt="Go" src="https://img.shields.io/badge/Go-1.27.5-00ADD8?logo=go">
   <img alt="React" src="https://img.shields.io/badge/React-19.3.1-61DAFB?logo=react">
-  <img alt="TypeScript" src="https://img.shields.io/badge/TypeScript-7.0.2-3178C6?logo=typescript">
+  <img alt="TypeScript" src="https://img.shields.io/badge/TypeScript-7.1.2-3178C6?logo=typescript">
   <img alt="SQLite" src="https://img.shields.io/badge/SQLite-003B57?logo=sqlite">
   <img alt="Docker" src="https://img.shields.io/badge/Docker-2496ED?logo=docker">
   <img alt="Nginx" src="https://img.shields.io/badge/Nginx-009639?logo=nginx">
@@ -89,7 +89,7 @@ curl -fsSL https://raw.githubusercontent.com/AL-XJH/blue-mail/main/install.sh | 
 | 邮件客户端发信 | `465`、`587` |
 | 邮件客户端收信 | `993` IMAP、`995` POP3 |
 
-如果服务器已经有程序占用 `80` 或 `443`，可以在安装时改用其他端口。`8080` 和内部 DNS 端口只在容器内部使用，无需对公网开放。
+安装器会检查宿主机的 TCP 端口。如果 `80` 或 `443` 已被占用，会分别从 `8080–8179` 和 `8443–8542` 选取可用端口。请按安装结果显示的地址访问，并按需放行实际使用的端口。即使宿主机选中了 `8080`，流量也会转到容器的网页入口 `80`。容器内的 API 和 DNS 服务无需单独发布。
 
 申请 Let's Encrypt 证书时，HTTP-01 方式要求域名已经解析到这台服务器，并且公网可以访问 `80` 端口。需要通配符证书，或无法开放 `80` 端口时，可以使用 DNS-01。系统支持 Cloudflare、阿里云 DNS 和腾讯云 DNSPod。
 
@@ -156,7 +156,7 @@ curl -fsSL https://raw.githubusercontent.com/AL-XJH/blue-mail/main/install.sh | 
 - **手动切换版本**　修改安装目录中的 `BLUE_MAIL_IMAGE`，然后运行 `docker compose pull && docker compose up -d`。
 - **回滚版本**　把 `BLUE_MAIL_IMAGE` 改回升级前的镜像版本，再运行 `docker compose up -d`。切换版本不会回退已经写入数据库的数据。
 
-升级完成后，用原来的网页地址登录，确认邮箱、域名和邮件收发都正常，再删除旧版本的临时文件。
+升级会沿用已选端口。升级完成后，用汇总显示的地址登录，确认邮箱、域名和邮件收发都正常，再删除旧版本的临时文件。需要恢复默认端口或处理启动失败时，参见[端口与配置回退](deploy/README.md#端口与配置回退)。
 
 ### 备份与恢复
 

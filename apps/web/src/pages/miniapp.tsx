@@ -29,8 +29,14 @@ import {
   X,
 } from "lucide-react"
 import { api, type MailMessage, type Mailbox } from "@/lib/api"
-import { mailFilterValues, type MailFilter } from "@/lib/mail-pagination"
-import { checkedMailPage, matchesMailDetail } from "@/lib/mail-validation"
+import { useMiniAppExternal } from "@/hooks/use-miniapp-external"
+import { availableMailFilters, type MailFilter } from "@/lib/mail-pagination"
+import {
+  checkedMailPage,
+  externalMailScope,
+  matchesMailDetail,
+  validMailRow,
+} from "@/lib/mail-validation"
 import { isPlausibleRecipient, splitEmails } from "@/lib/compose-address"
 import {
   MAX_RECIPIENTS_PER_MESSAGE,
@@ -379,7 +385,9 @@ function MiniAppSearch({
   onSearch,
   filter,
   onFilter,
+  local,
 }: {
+  local: boolean
   query: string
   onSearch: (value: string) => void
   filter: MailFilter
@@ -387,6 +395,7 @@ function MiniAppSearch({
 }) {
   const [value, setValue] = useState(query)
   const input = useRef<HTMLInputElement>(null)
+  const beforeComposition = useRef<string | null>(null)
   const clear = () => {
     setValue("")
     onSearch("")
@@ -398,6 +407,7 @@ function MiniAppSearch({
       className="mt-2"
       onSubmit={(event) => {
         event.preventDefault()
+        if (beforeComposition.current !== null) return
         const term = value.trim()
         setValue(term)
         onSearch(term)
@@ -411,7 +421,7 @@ function MiniAppSearch({
           className={`h-10 w-[5.25rem] shrink-0 px-2 text-sm ${filter === "all" ? "bg-card" : "border-brand/40 bg-brand-soft text-brand-strong"}`}
           onChange={(event) => onFilter(event.currentTarget.value as MailFilter)}
         >
-          {mailFilterValues.map((value) => (
+          {availableMailFilters(local).map((value) => (
             <option key={value} value={value}>
               {uiText(filterLabels[value])}
             </option>
@@ -430,10 +440,25 @@ function MiniAppSearch({
             className="h-10 bg-card pr-10"
             onChange={(event) => {
               setValue(event.target.value)
-              if (!event.target.value) onSearch("")
+              if (beforeComposition.current === null && !event.target.value) onSearch("")
+            }}
+            onCompositionStart={() => {
+              beforeComposition.current = value
+            }}
+            onCompositionEnd={(event) => {
+              const previous = beforeComposition.current
+              beforeComposition.current = null
+              if (previous !== null && !event.data) setValue(previous)
+              else setValue(event.currentTarget.value)
             }}
             onKeyDown={(event) => {
-              if (event.key === "Escape" && !event.nativeEvent.isComposing) clear()
+              if (
+                beforeComposition.current !== null ||
+                event.nativeEvent.isComposing ||
+                event.nativeEvent.keyCode === 229
+              )
+                return
+              if (event.key === "Escape") clear()
             }}
           />
           {value ? (
@@ -474,6 +499,14 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
   const [view, setView] = useState<View>({ kind: "list" })
   const [mailboxes, setMailboxes] = useState<Mailbox[]>([])
   const [mailboxId, setMailboxId] = useState("")
+  const [externalEnabled, setExternalEnabled] = useState(false)
+  const [selection, setSelection] = useState<{ id: string; scope: string }>()
+  const accountId = selection?.id ?? ""
+  const [folderName, setFolderName] = useState("")
+  const external = useMiniAppExternal(externalEnabled, mailboxes, selection, folderName)
+  const remoteFolder = external.folder?.name
+  const externalAccount = external.account
+  const { refreshFolders } = external
   const [filter, setFilter] = useState<MailFilter>("all")
   const [rows, setRows] = useState<MailMessage[]>([])
   // 服务端负责整箱筛选。保留原页，读信后隐藏已读项，取消星标失败时原位恢复。
@@ -483,6 +516,7 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
     return rows
   }, [filter, rows])
   const [folder, setFolder] = useState<ListFolder>("Inbox")
+  const sentFolder = accountId ? external.folder?.role === "Sent" : folder === "Sent"
   const [query, setQuery] = useState("")
   const [nextCursor, setNextCursor] = useState("")
   const [moreError, setMoreError] = useState("")
@@ -582,6 +616,7 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
         // 没有 initData 时，邮箱接口验证了当前 Cookie。重试可能已经换了账号。
         if (!initData) startAuthSession(client)
         onReady(authSessionGeneration())
+        setExternalEnabled(publicSettings?.externalImapEnabled === true)
         setMailboxes(list.items)
         const stored = readStoredMailboxId()
         const preferred = list.items.find((item) => item.id === stored) || list.items[0]
@@ -609,6 +644,7 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
       const cursor = typeof action === "object" ? action.cursor : ""
       // 追加不能打断刷新或重复请求同一页。切换列表与刷新则可以抢占追加。
       if (!id || (cursor && listRequest.current)) return
+      if (accountId && (!remoteFolder || externalAccount?.mailboxId !== id)) return
       listRequest.current?.controller.abort()
       const request = new AbortController()
       const readIds = new Set<string>()
@@ -623,17 +659,30 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
       try {
         // 浅拷贝保留在途写入的引用，即使请求返回前写入失败，也能读到回滚值。
         const starsAtStart = new Map(pendingStars.current)
-        const result = await api.messages(target, query, cursor, id, 50, filter, request.signal)
+        const result =
+          accountId && remoteFolder
+            ? await api.externalMessages(
+                accountId,
+                remoteFolder,
+                cursor,
+                query,
+                50,
+                filter,
+                request.signal
+              )
+            : await api.messages(target, query, cursor, id, 50, filter, request.signal)
         if (request.signal.aborted) return
-        const page = checkedMailPage(result, cursor, id).items.map((item) => {
-          const star = pendingStars.current.get(item.id) ?? starsAtStart.get(item.id)
-          if (!star && !readIds.has(item.id)) return item
-          return {
-            ...item,
-            isStarred: star?.value ?? item.isStarred,
-            isRead: item.isRead || readIds.has(item.id),
+        const page = checkedMailPage(result, cursor, id, accountId || undefined).items.map(
+          (item) => {
+            const star = pendingStars.current.get(item.id) ?? starsAtStart.get(item.id)
+            if (!star && !readIds.has(item.id)) return item
+            return {
+              ...item,
+              isStarred: star?.value ?? item.isStarred,
+              isRead: item.isRead || readIds.has(item.id),
+            }
           }
-        })
+        )
         setRows((current) => {
           if (!cursor) return page
           // 翻页有重叠时优先保留已有邮件的已读和星标状态。
@@ -659,7 +708,7 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
         }
       }
     },
-    [filter, query]
+    [filter, query, accountId, remoteFolder, externalAccount?.mailboxId]
   )
 
   // 提交新视图后，短内容已经把 scrollTop 夹到了顶部。因此离开列表的
@@ -679,24 +728,49 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
   useLayoutEffect(() => {
     if (!mailboxId) return
     if (mainRef.current) mainRef.current.scrollTop = 0
+    if (accountId && !remoteFolder) {
+      setRows([])
+      setNextCursor("")
+      setListActivity("initial")
+      setListError("")
+      return
+    }
     void loadMessages(mailboxId, folder)
     return () => {
       listRequest.current?.controller.abort()
     }
-  }, [mailboxId, folder, loadMessages])
+  }, [mailboxId, folder, loadMessages, accountId, remoteFolder])
 
-  const selectMailbox = (id: string) => {
-    if (id === mailboxId) return
+  const selectMailbox = (value: string) => {
+    const account = external.accounts.find((item) => "external:" + item.id === value)
+    const scope = externalMailScope(account)
+    const id = account?.mailboxId ?? value
+    if (
+      !mailboxes.some((item) => item.id === id) ||
+      (id === mailboxId && scope === selection?.scope)
+    )
+      return
+    setSelection(account && scope ? { id: account.id, scope } : undefined)
+    setFolderName("")
+    if (accountId || account) setFolder("Inbox")
     setQuery("")
     setFilter("all")
     setMailboxId(id)
   }
 
   const sendableMailboxes = useMemo(
-    () => mailboxes.filter((item) => item.access !== "read"),
-    [mailboxes]
+    () =>
+      mailboxes.filter(
+        (item) =>
+          item.access !== "read" &&
+          (!accountId || (external.canSend && item.id === externalAccount?.mailboxId))
+      ),
+    [mailboxes, accountId, external.canSend, externalAccount?.mailboxId]
   )
   const activeMailbox = mailboxes.find((item) => item.id === mailboxId)
+  const canOrganize =
+    activeMailbox?.access !== "read" && (!accountId || (!!externalAccount && external.canOrganize))
+  const canDownload = !accountId || external.canDownload
   const draftMailbox = sendableMailboxes.find((item) => item.id === draft.mailboxId)
 
   const currentView = useRef(view)
@@ -708,12 +782,22 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
   const pendingReads = useRef(new Map<string, AbortController>())
   useLayoutEffect(() => {
     const reads = pendingReads.current
+    const stars = pendingStars.current
+    setStarring((previous) => (previous.size ? new Set() : previous))
     return () => {
       detailRequest.current?.abort()
       for (const request of reads.values()) request.abort()
       reads.clear()
+      stars.clear()
     }
-  }, [mailboxId])
+  }, [mailboxId, accountId, externalAccount?.id])
+  // 同一账号更换连接后可以复用 UID。关闭旧正文，不把星标、附件或回复带到新连接。
+  useLayoutEffect(() => {
+    if (accountId && !externalAccount && view.kind === "read") {
+      setOpen(null)
+      setView({ kind: "list" })
+    }
+  }, [accountId, externalAccount, view.kind])
   const reconcileRead = useCallback((id: string) => {
     // 同时刷新的列表可能是更早的快照，仅修正这一次请求。
     listRequest.current?.readIds.add(id)
@@ -730,7 +814,7 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
       detailRequest.current?.abort()
       pendingReads.current.get(id)?.abort()
       const request = new AbortController()
-      if (!isRead && activeMailbox?.access !== "read") pendingReads.current.set(id, request)
+      if (!isRead && canOrganize && !accountId) pendingReads.current.set(id, request)
       detailRequest.current = request
       setOpen(null)
       setListError("")
@@ -740,9 +824,18 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
         // 与详情请求并行加载沙箱阅读器，列表和写信无需下载正文依赖。
         // 预加载失败时由 React.lazy 在实际渲染时处理。
         void loadMessageBody().catch(() => {})
-        const message = await api.message(id, { signal: request.signal })
+        const message = accountId
+          ? await api.externalMessage(accountId, id, request.signal)
+          : await api.message(id, { signal: request.signal })
         if (request.signal.aborted) return
-        if (!matchesMailDetail(message, { id, mailboxId }))
+        if (
+          !matchesMailDetail(message, {
+            id,
+            mailboxId,
+            externalAccountId: accountId || undefined,
+          }) ||
+          (accountId && !validMailRow(message))
+        )
           throw new Error("无法确认邮件所属邮箱，请刷新后重试。")
         if (detailRequest.current !== request) {
           if (message.isRead) reconcileRead(id)
@@ -750,8 +843,28 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
         }
         const currentStar = pendingStars.current.get(id) ?? star
         const flags = { isRead: message.isRead, isStarred: currentStar?.value ?? message.isStarred }
-        setOpen({ ...message, ...flags })
+        setOpen({ ...message, ...flags, attachments: canDownload ? message.attachments : [] })
         setRows((current) => current.map((item) => (item.id === id ? { ...item, ...flags } : item)))
+        // 外部详情只读。按账号写回已读，不让慢速 IMAP 拖延正文显示。
+        if (
+          externalAccount &&
+          canOrganize &&
+          !message.isRead &&
+          (externalAccount.storageMode === "local" || externalAccount.syncReadState)
+        ) {
+          pendingReads.current.set(id, request)
+          try {
+            const receipt = await api.markExternalRead(externalAccount.id, id, true)
+            if (request.signal.aborted) return
+            if (receipt?.ok !== true || receipt.read !== true) throw new Error("无法确认已读状态")
+            reconcileRead(id)
+            // 同一封镜像邮件可能出现在多个目录，只刷新目录计数，保留当前分页和滚动位置。
+            void refreshFolders()
+          } catch {
+            if (!request.signal.aborted && detailRequest.current === request)
+              setError("未能同步已读状态")
+          }
+        }
       } catch (err) {
         if (request.signal.aborted || detailRequest.current !== request) return
         setListError(errorMessage(err, "打开邮件失败"))
@@ -761,12 +874,12 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
         if (detailRequest.current === request) detailRequest.current = null
       }
     },
-    [mailboxId, activeMailbox?.access, reconcileRead]
+    [mailboxId, accountId, externalAccount, canOrganize, canDownload, reconcileRead, refreshFolders]
   )
 
   const toggleStar = async (message: MailMessage) => {
     const { id, isStarred } = message
-    if (pendingStars.current.has(id)) return
+    if (!canOrganize || pendingStars.current.has(id)) return
     const star = { value: !isStarred }
     pendingStars.current.set(id, star)
     setStarring(new Set(pendingStars.current.keys()))
@@ -778,16 +891,21 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
     setError("")
     update(star.value)
     try {
-      await api.star(id, star.value)
+      if (accountId) await api.externalStar(accountId, id, star.value)
+      else await api.star(id, star.value)
+      if (pendingStars.current.get(id) !== star) return
       if (mainRef.current) impact("light")
     } catch (err) {
+      if (pendingStars.current.get(id) !== star) return
       star.value = isStarred
       update(isStarred)
       const active = currentView.current
       if (active.kind === "read" && active.id === id) setError(errorMessage(err, "星标操作失败"))
     } finally {
-      pendingStars.current.delete(id)
-      setStarring(new Set(pendingStars.current.keys()))
+      if (pendingStars.current.get(id) === star) {
+        pendingStars.current.delete(id)
+        setStarring(new Set(pendingStars.current.keys()))
+      }
     }
   }
 
@@ -890,7 +1008,7 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
       // 投递可以在离开页面后完成，但不能在列表清理后重新发起请求或触发震动。
       if (!isCurrent()) return
       impact("medium")
-      selectMailbox(sender.id)
+      if (!accountId) selectMailbox(sender.id)
       returnToList()
       // 更换发件邮箱时由 mailboxId 的 effect 加载一次。
       if (sender.id === mailboxId) void loadMessages(sender.id, folder, "refresh")
@@ -934,12 +1052,12 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
   const visibleError = view.kind === "list" ? listError : error
   return (
     <div
-      className="flex flex-col overflow-hidden bg-background text-foreground"
+      className="mx-auto flex max-w-3xl flex-col overflow-hidden bg-background text-foreground sm:border-x sm:border-border/70"
       // Telegram 的键盘/顶栏动画会让 100dvh 上下变化，底栏跟着抖；
       // 优先用客户端注入的稳定视口高度，老客户端退回 100dvh。
       style={{ height: "var(--tg-viewport-stable-height, 100dvh)" }}
     >
-      <header className="z-10 shrink-0 border-b border-border/80 bg-background">
+      <header className="z-10 shrink-0 border-b border-border/80 bg-card pt-[max(env(safe-area-inset-top),var(--tg-content-safe-area-inset-top,0px))] shadow-[var(--control-shadow)]">
         <div className="flex items-center gap-2.5 px-3 py-2.5">
           {view.kind !== "list" ? (
             <Button
@@ -955,7 +1073,7 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
             </Button>
           ) : (
             <span className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-brand-soft text-brand-strong">
-              {folder === "Sent" ? (
+              {sentFolder ? (
                 <Send aria-hidden="true" className="size-5" />
               ) : (
                 <Inbox aria-hidden="true" className="size-5" />
@@ -968,18 +1086,35 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
                 ? uiText("写邮件")
                 : view.kind === "read"
                   ? uiText("邮件详情")
-                  : folder === "Sent"
-                    ? uiText("已发送")
-                    : uiText("收件箱")}
+                  : accountId
+                    ? uiText("外部接入邮箱")
+                    : sentFolder
+                      ? uiText("已发送")
+                      : uiText("收件箱")}
             </h1>
-            {view.kind === "list" && mailboxes.length > 1 ? (
+            {view.kind === "list" &&
+            (mailboxes.length > 1 || external.accounts.length > 0 || accountId) ? (
               <NativeSelect
-                value={mailboxId}
+                value={accountId ? "external:" + (externalAccount?.id ?? "") : mailboxId}
                 onChange={(event) => selectMailbox(event.currentTarget.value)}
-                className="mt-1 h-9 max-w-sm bg-card px-2 text-sm font-medium"
+                className="mt-1 h-10 w-full min-w-0 max-w-sm bg-muted/50 px-2 text-sm font-medium"
                 aria-label={uiText("选择邮箱")}
               >
                 <MailboxOptions items={mailboxes} />
+                {accountId && !externalAccount && (
+                  <option value="external:" disabled>
+                    {uiText("外部邮箱不可用")}
+                  </option>
+                )}
+                {external.accounts.length > 0 && (
+                  <optgroup label={uiText("外部接入邮箱")}>
+                    {external.accounts.map((item) => (
+                      <option key={item.id} value={"external:" + item.id}>
+                        {uiText("外部邮箱")} · {item.name || item.username || item.host}
+                      </option>
+                    ))}
+                  </optgroup>
+                )}
               </NativeSelect>
             ) : view.kind === "list" && activeMailbox ? (
               <p className="mt-0.5 truncate text-xs text-muted-foreground">
@@ -1007,27 +1142,45 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
         </div>
         {/* 读信和写信期间保留同一列表的搜索输入，切换邮箱或文件夹时由 key 重置。 */}
         <div hidden={view.kind !== "list"} className="px-3 pb-2.5">
-          <div className="flex rounded-lg border border-border/80 bg-muted/70 p-0.5">
-            {(["Inbox", "Sent"] as ListFolder[]).map((item) => (
-              <Button
-                key={item}
-                type="button"
-                variant="ghost"
-                size="sm"
-                aria-pressed={folder === item}
-                className={
-                  folder === item
-                    ? "h-9 flex-1 border-brand/20 bg-card text-sm font-semibold text-brand-strong shadow-[var(--control-shadow)] hover:bg-card hover:text-brand-strong dark:bg-brand-soft dark:hover:bg-brand-soft"
-                    : "h-9 flex-1 text-sm text-muted-foreground hover:bg-card/60"
-                }
-                onClick={() => setFolder(item)}
-              >
-                {uiText(item === "Inbox" ? "收件箱" : "已发送")}
-              </Button>
-            ))}
-          </div>
+          {accountId ? (
+            <NativeSelect
+              aria-label={uiText("外部文件夹")}
+              value={remoteFolder || ""}
+              className="h-10 w-full min-w-0 bg-card px-3 text-sm font-medium"
+              disabled={!remoteFolder}
+              onChange={(event) => setFolderName(event.currentTarget.value)}
+            >
+              {external.folders.map((item) => (
+                <option key={item.name} value={item.name}>
+                  {item.displayName || item.name}
+                  {item.unreadCount > 0 ? " · " + item.unreadCount : ""}
+                </option>
+              ))}
+            </NativeSelect>
+          ) : (
+            <div className="flex rounded-lg border border-border/80 bg-muted/70 p-0.5">
+              {(["Inbox", "Sent"] as ListFolder[]).map((item) => (
+                <Button
+                  key={item}
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  aria-pressed={folder === item}
+                  className={
+                    folder === item
+                      ? "h-9 flex-1 border-brand/20 bg-card text-sm font-semibold text-brand-strong shadow-[var(--control-shadow)] hover:bg-card hover:text-brand-strong dark:bg-brand-soft dark:hover:bg-brand-soft"
+                      : "h-9 flex-1 text-sm text-muted-foreground hover:bg-card/60"
+                  }
+                  onClick={() => setFolder(item)}
+                >
+                  {uiText(item === "Inbox" ? "收件箱" : "已发送")}
+                </Button>
+              ))}
+            </div>
+          )}
           <MiniAppSearch
-            key={mailboxId + folder}
+            key={JSON.stringify([mailboxId, folder, accountId, remoteFolder])}
+            local={externalAccount?.storageMode !== "remote"}
             query={query}
             onSearch={setQuery}
             filter={filter}
@@ -1036,6 +1189,17 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
         </div>
       </header>
 
+      {(view.kind === "list" || (accountId && !externalAccount)) && external.error && (
+        <div
+          role="alert"
+          className="mx-3 mt-2 flex items-center justify-between gap-2 rounded-lg border border-warning-border bg-warning-soft px-3 text-sm text-warning-strong"
+        >
+          {uiText(external.error)}
+          <Button variant="ghost" size="sm" onClick={external.retry}>
+            {uiText("重试")}
+          </Button>
+        </div>
+      )}
       {visibleError ? (
         <p
           role="alert"
@@ -1050,7 +1214,8 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
         className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-3 py-3 [-ms-overflow-style:none] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
       >
         {view.kind === "list" ? (
-          listActivity === "initial" || (refreshing && !messages.length && !nextCursor) ? (
+          accountId && external.error && !remoteFolder ? null : listActivity === "initial" ||
+            (refreshing && !messages.length && !nextCursor) ? (
             <div
               role="status"
               aria-busy="true"
@@ -1093,7 +1258,7 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
               <span className="grid size-12 place-items-center rounded-lg border border-brand/15 bg-brand-soft text-brand-strong">
                 {query || filter !== "all" ? (
                   <Search aria-hidden="true" className="size-5" />
-                ) : folder === "Sent" ? (
+                ) : sentFolder ? (
                   <Send aria-hidden="true" className="size-5" />
                 ) : (
                   <Inbox aria-hidden="true" className="size-5" />
@@ -1105,9 +1270,11 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
                     ? "没有符合筛选条件的邮件"
                     : query
                       ? "当前搜索没有匹配的邮件"
-                      : folder === "Sent"
-                        ? "已发送是空的"
-                        : "收件箱是空的"
+                      : accountId
+                        ? "当前文件夹为空"
+                        : sentFolder
+                          ? "已发送是空的"
+                          : "收件箱是空的"
                 )}
               </p>
               {filter !== "all" && (
@@ -1177,7 +1344,7 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
                     variant="outline"
                     size="icon"
                     className="size-10 shrink-0"
-                    disabled={starring.has(open.id) || activeMailbox?.access === "read"}
+                    disabled={starring.has(open.id) || !canOrganize}
                     onClick={() => void toggleStar(open)}
                     aria-label={uiText("星标")}
                     aria-pressed={open.isStarred}
@@ -1216,7 +1383,7 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
               >
                 <MiniAppMessageBody
                   message={open}
-                  sent={folder === "Sent" || open.folder === "Sent"}
+                  sent={sentFolder || open.folder === "Sent"}
                   onReply={sendableMailboxes.length ? (to) => startCompose(open, to) : undefined}
                 />
               </Suspense>

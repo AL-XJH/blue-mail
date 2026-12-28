@@ -7,6 +7,7 @@
 @custom-variant dark (&:where(.dark, .dark *));
 
 @theme inline {
+  --font-sans: "MiSans VF", system-ui, "PingFang SC", "Microsoft YaHei", sans-serif;
   --color-border: hsl(var(--border));
   --color-input: hsl(var(--input));
   --color-ring: hsl(var(--ring));
@@ -109,10 +110,9 @@
     --brand-foreground: 0 0% 100%;
     --brand-soft: 221 90% 96%;
     --brand-strong: 221 72% 42%;
-    /* 数据统计专用强调色：#51A8DD（hsl 202 67% 59%），文字用深一档的 #1F5E80。 */
-    --stats: 202 67% 59%;
-    --stats-strong: 202 68% 35%;
-    --stats-soft: 202 70% 95%;
+    --stats: var(--brand);
+    --stats-strong: var(--brand-strong);
+    --stats-soft: var(--brand-soft);
     /* 全站统一的「成功/已复制」绿：NIPPON COLORS 常磐緑 #1B813E。 */
     --success: 140 65% 31%;
     --success-strong: 140 70% 24%;
@@ -154,7 +154,7 @@
     @apply border-border;
   }
   body {
-    @apply bg-background text-foreground antialiased;
+    @apply bg-background font-sans text-foreground antialiased;
     font-feature-settings:
       "cv02" 1,
       "cv03" 1,
@@ -204,9 +204,6 @@
     --brand-foreground: 224 30% 10%;
     --brand-soft: 221 40% 18%;
     --brand-strong: 217 91% 72%;
-    --stats: 202 55% 66%;
-    --stats-strong: 202 60% 82%;
-    --stats-soft: 202 40% 17%;
     --success: 140 45% 55%;
     --success-strong: 140 50% 72%;
     --success-soft: 145 28% 15%;
@@ -247,41 +244,47 @@
     --swatch: var(--blue);
     --hue: 221;
   }
-  :root[data-palette="jade"],
-  [data-swatch="jade"] {
-    --hue: 169;
-    --tone: 26%;
-    --swatch: var(--hue) 78% var(--tone);
-  }
-  :root[data-palette="violet"],
-  [data-swatch="violet"] {
-    --hue: 263;
-    --tone: 48%;
-    --swatch: var(--hue) 60% var(--tone);
-  }
-  :root[data-palette="clay"],
-  [data-swatch="clay"] {
-    --hue: 13;
-    --tone: 39%;
-    --swatch: var(--hue) 66% var(--tone);
-  }
-  :root[data-palette="amber"],
-  [data-swatch="amber"] {
-    --hue: 36;
-    --tone: 28%;
-    --swatch: var(--hue) 96% var(--tone);
-  }
-  :root[data-palette="rose"],
-  [data-swatch="rose"] {
-    --hue: 331;
-    --tone: 40%;
-    --swatch: var(--hue) 69% var(--tone);
-  }
-  :root[data-palette="lagoon"],
-  [data-swatch="lagoon"] {
-    --hue: 195;
+  :root[data-palette="matcha"],
+  [data-swatch="matcha"] {
+    --hue: 90;
     --tone: 30%;
-    --swatch: var(--hue) 86% var(--tone);
+    --accent-saturation: 25%;
+    --swatch: var(--hue) var(--accent-saturation) var(--tone);
+  }
+  :root[data-palette="fuji"],
+  [data-swatch="fuji"] {
+    --hue: 266;
+    --tone: 41%;
+    --accent-saturation: 24%;
+    --swatch: var(--hue) var(--accent-saturation) var(--tone);
+  }
+  :root[data-palette="kaki"],
+  [data-swatch="kaki"] {
+    --hue: 19;
+    --tone: 36%;
+    --accent-saturation: 36%;
+    --swatch: var(--hue) var(--accent-saturation) var(--tone);
+  }
+  :root[data-palette="kohaku"],
+  [data-swatch="kohaku"] {
+    --hue: 36;
+    --tone: 31%;
+    --accent-saturation: 46%;
+    --swatch: var(--hue) var(--accent-saturation) var(--tone);
+  }
+  :root[data-palette="sakura"],
+  [data-swatch="sakura"] {
+    --hue: 345;
+    --tone: 41%;
+    --accent-saturation: 30%;
+    --swatch: var(--hue) var(--accent-saturation) var(--tone);
+  }
+  :root[data-palette="kon"],
+  [data-swatch="kon"] {
+    --hue: 212;
+    --tone: 32%;
+    --accent-saturation: 32%;
+    --swatch: var(--hue) var(--accent-saturation) var(--tone);
   }
   :root[data-palette="graphite"],
   [data-swatch="graphite"] {
@@ -370,6 +373,8 @@
     --popover-foreground: var(--foreground);
     --sidebar-border: var(--border);
     --secondary-foreground: var(--foreground);
+    --stats: var(--brand-strong);
+    --stats-strong: var(--foreground);
     --ring: var(--foreground);
     --scroll-thumb: var(--muted-foreground);
   }
@@ -441,6 +446,12 @@
     outline-offset: 2px;
   }
 
+  .stats-bar-grow,
+  [data-stats-fill] {
+    forced-color-adjust: none;
+    background-color: Highlight;
+    color: Highlight;
+  }
   /* 为自绘开关和复选框配对系统颜色，保留轨道、滑块和禁用态。 */
   .ui-switch,
   .ui-checkbox {

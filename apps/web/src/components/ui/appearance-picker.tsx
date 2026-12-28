@@ -28,12 +28,12 @@ import { cn } from "@/lib/utils"
 
 const paletteLabels = {
   blue: "海蓝",
-  jade: "青竹",
-  violet: "紫藤",
-  clay: "陶红",
-  amber: "琥珀",
-  rose: "蔷薇",
-  lagoon: "湖青",
+  matcha: "抹茶",
+  fuji: "藤紫",
+  kaki: "柿茶",
+  kohaku: "琥珀",
+  sakura: "樱色",
+  kon: "藏青",
   graphite: "石墨",
 }
 const shapeLabels = { classic: "经典", soft: "柔和", raised: "立体", flat: "平直" }

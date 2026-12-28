@@ -405,6 +405,91 @@ test("a mailbox lookup failure offers retry before showing the no-mailbox state"
 })
 
 for (const view of ["scheduled", "sendQueue"]) {
+  for (const desktop of [false, true]) {
+    test(
+      view +
+        " shares page selection, range selection and search on " +
+        (desktop ? "desktop" : "mobile"),
+      async (t) => {
+        const scheduled = view === "scheduled"
+        const items = [scheduled ? "pending" : "queued", "sending", "failed"].map((status, i) => ({
+          id: "task" + i,
+          mailboxId: "box",
+          subject: "invoice " + i,
+          status,
+          source: "webmail",
+          recipients: [],
+          to: [],
+          createdAt: "2026-01-01T00:00:00Z",
+          sendAt: "2026-01-02T00:00:00Z",
+        }))
+        await mountMail(t, {
+          view,
+          desktop,
+          permissions: ["mail.messages.send", "mail.messages.schedule"],
+          mailboxes: async () => ({
+            items: [{ id: "box", userId: "u", address: "me@example.org" }],
+          }),
+          [scheduled ? "scheduledSends" : "sendQueue"]: async () => ({
+            items,
+            total: items.length,
+          }),
+        })
+        const row = (i) => document.querySelector('[data-mail-row-id="task' + i + '"]')
+        await waitForMailPage(() => row(0))
+        const key = async (el, key, shiftKey = false) =>
+          act(async () => {
+            el.focus()
+            el.dispatchEvent(
+              new window.KeyboardEvent("keydown", {
+                key,
+                shiftKey,
+                bubbles: true,
+                cancelable: true,
+              })
+            )
+          })
+        const choose = async (label) => {
+          await key(document.querySelector('[aria-label="按条件选择本页任务"]'), "Enter")
+          await click(
+            [...document.querySelectorAll('[role="menuitem"]')].find((item) =>
+              item.textContent.startsWith(label)
+            )
+          )
+          await settle()
+        }
+        const state = () =>
+          document.querySelector('[aria-label="选择当前页任务"]').getAttribute("aria-checked")
+        const picks = () =>
+          items.map(
+            (_, i) =>
+              row(i).querySelector('[role="checkbox"]').getAttribute("aria-checked") === "true"
+          )
+        await choose("可取消的任务")
+        assert.equal(state(), "mixed")
+        assert.deepEqual(picks(), [true, false, true])
+        await choose("反选")
+        assert.deepEqual(picks(), [false, true, false])
+        if (!scheduled) {
+          await choose("可重试的任务")
+          assert.deepEqual(picks(), [false, false, true])
+        }
+        await choose("取消选择")
+        assert.equal(state(), "false")
+        await key(row(0), "x")
+        await key(row(2), "X", true)
+        assert.equal(state(), "true")
+        await choose("取消选择")
+        const field = document.querySelector("[data-mail-search]")
+        await key(field, "ArrowDown")
+        assert.equal(document.activeElement, row(0))
+        await input(field, "invoice")
+        await click(document.querySelector('[aria-label="清除搜索"]'))
+        assert.equal(field.value, "")
+        assert.equal(document.activeElement, field)
+      }
+    )
+  }
   test("foreground refresh skips disabled " + view + " queries", async (t) => {
     await mountMail(t, {
       view,

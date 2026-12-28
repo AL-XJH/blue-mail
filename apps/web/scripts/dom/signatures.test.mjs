@@ -53,7 +53,9 @@ test("lost signature receipts preserve the form and refresh defaults without rep
   assert.equal(writes.mock.callCount(), 1)
   assert.equal(writes.mock.calls[0].arguments[0], "/api/me/signatures")
   assert.equal(list.mock.callCount(), before + 1)
-  assert.ok(client.getQueryState(key).isInvalidated)
+  // A composer uses cached defaults immediately. A reset must remove the snapshot.
+  assert.equal(client.getQueryData(key), undefined)
+  assert.equal(client.getQueryState(key)?.status, "pending")
   assert.equal(name.value, "Work")
   assert.equal(content.value, "Saved locally")
 })

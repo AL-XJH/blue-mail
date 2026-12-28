@@ -191,9 +191,7 @@ function useRowInteraction(
     tabIndex: 0,
     "aria-label": selectable && checked ? uiText("已选择") + " " + ariaLabel : ariaLabel,
     "aria-keyshortcuts":
-      selectable && !selectionDisabled
-        ? navigationKeys + " X Shift+X Shift+Space"
-        : navigationKeys,
+      selectable && !selectionDisabled ? navigationKeys + " X Shift+X Shift+Space" : navigationKeys,
     "aria-description":
       selectable && !selectionDisabled
         ? uiText(checked ? "已选择，按 X 取消选择" : "按 X 选择，按 Shift+空格连续选择")
@@ -233,7 +231,8 @@ function useRowInteraction(
         if (!event.repeat && !selectionDisabled) onCheckedChange(!checked, action === "range")
         return
       }
-      if (event.key === " " && (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey)) return
+      if (event.key === " " && (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey))
+        return
 
       if (event.key === "Enter" || event.key === " ") {
         event.preventDefault()

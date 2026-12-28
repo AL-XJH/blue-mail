@@ -293,9 +293,6 @@ function CommandSearch({
                 {entry.id === "compose" ? "C" : "?"}
               </kbd>
             )}
-            {entry.id.startsWith("folder:") && (
-              <span className="ml-auto text-xs text-muted-foreground">文件夹</span>
-            )}
           </Button>
         ))}
       </div>

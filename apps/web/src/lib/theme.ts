@@ -129,14 +129,22 @@ export function applyTheme(dark: boolean, animated = false) {
 const APPEARANCE_KEY = "blue-mail:appearance"
 export const palettes = [
   "blue",
-  "jade",
-  "violet",
-  "clay",
-  "amber",
-  "rose",
-  "lagoon",
+  "matcha",
+  "fuji",
+  "kaki",
+  "kohaku",
+  "sakura",
+  "kon",
   "graphite",
 ] as const
+const legacyPalettes = new Map<string, Appearance["palette"]>([
+  ["jade", "matcha"],
+  ["violet", "fuji"],
+  ["clay", "kaki"],
+  ["amber", "kohaku"],
+  ["rose", "sakura"],
+  ["lagoon", "kon"],
+])
 export const shapes = ["classic", "soft", "raised", "flat"] as const
 export type Appearance = {
   palette: (typeof palettes)[number]
@@ -158,7 +166,10 @@ function parseAppearance(raw: string | null | undefined): Appearance {
       ? [dataset.palette, dataset.shape, dataset.contrast, dataset.motion]
       : (raw ?? "").split(":")
   return {
-    palette: palettes.find((name) => name === palette) ?? defaultAppearance.palette,
+    palette:
+      palettes.find((name) => name === palette) ??
+      legacyPalettes.get(palette ?? "") ??
+      defaultAppearance.palette,
     ...(contrast === "more" && { contrast }),
     ...(motion === "reduce" && { motion }),
     shape: shapes.find((name) => name === shape) ?? defaultAppearance.shape,

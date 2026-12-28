@@ -28,7 +28,12 @@ async function appContext(t, users = [], identity = {}) {
       ...identity,
     }
     if (path === "/api/admin/permission-groups") {
-      const catalog = ["mail.access", "mail.messages.read"].map((key) => ({ key, category: "邮箱前台", label: key, description: "" }))
+      const catalog = ["mail.access", "mail.messages.read"].map((key) => ({
+        key,
+        category: "邮箱前台",
+        label: key,
+        description: "",
+      }))
       return route.fulfill({ json: { items: [], catalog } })
     }
     const json = path === "/api/me" ? { user } : { items: path === "/api/admin/users" ? users : [] }
@@ -79,7 +84,7 @@ test("profile presets keep keyboard focus visible and apply consistent shapes", 
       assert.equal(shadow, "0 0 transparent")
     }
     await page.keyboard.press("Tab")
-    for (const control of [done, button("青竹")]) {
+    for (const control of [done, button("抹茶")]) {
       await toggle.focus()
       const unfocused = await style(control)
       await control.focus()
@@ -97,17 +102,19 @@ test("profile presets keep keyboard focus visible and apply consistent shapes", 
     }
     const colors = new Set()
     const previews = () =>
-      dialog.locator("[data-swatch]").evaluateAll((nodes) =>
-        nodes.map((node) =>
-          [node, ...Array.from(node.children).slice(1)].map(
-            (part) => getComputedStyle(part).backgroundColor
+      dialog
+        .locator("[data-swatch]")
+        .evaluateAll((nodes) =>
+          nodes.map((node) =>
+            [node, ...Array.from(node.children).slice(1)].map(
+              (part) => getComputedStyle(part).backgroundColor
+            )
           )
         )
-      )
     const initial = await previews()
     assert.equal(new Set(initial.map(([fill]) => fill)).size, 8)
     assert.ok(initial.every((parts) => new Set(parts).size === 3))
-    for (const label of ["海蓝", "青竹", "紫藤", "琥珀", "蔷薇", "湖青", "石墨", "陶红"]) {
+    for (const label of ["海蓝", "抹茶", "藤紫", "琥珀", "樱色", "藏青", "石墨", "柿茶"]) {
       await button(label).click()
       const { backgroundColor, color } = await style(done)
       colors.add(backgroundColor)
@@ -125,7 +132,7 @@ test("profile presets keep keyboard focus visible and apply consistent shapes", 
   await done.click()
   await page.reload()
   await button("主题外观").click()
-  assert.equal(await button("陶红").getAttribute("aria-pressed"), "true")
+  assert.equal(await button("柿茶").getAttribute("aria-pressed"), "true")
   assert.equal(await toggle.getAttribute("aria-checked"), "true")
   assert.equal((await style(dialog)).borderRadius, "0px")
 })
@@ -137,9 +144,9 @@ test("mobile and desktop tabs share appearance even while the mobile drawer is c
   const nav = mobile.getByRole("button", { name: "打开导航" })
   await nav.waitFor()
   await desktop.getByRole("button", { name: "主题外观" }).click()
-  await desktop.getByRole("button", { name: "紫藤" }).click()
+  await desktop.getByRole("button", { name: "藤紫" }).click()
   await desktop.getByRole("switch", { name: "深色模式" }).click()
-  await mobile.locator('html.dark[data-palette="violet"]').waitFor({ state: "attached" })
+  await mobile.locator('html.dark[data-palette="fuji"]').waitFor({ state: "attached" })
   assert.equal(await nav.getAttribute("aria-expanded"), "false")
   await mobile.getByRole("button", { name: "主题外观" }).click()
   const picker = mobile.getByRole("dialog", { name: "主题外观" })
@@ -168,7 +175,7 @@ test("mobile and desktop tabs share appearance even while the mobile drawer is c
   await desktop.getByRole("switch", { name: "高对比度", checked: true }).waitFor()
   await picker.getByRole("button", { name: "柔和" }).click()
   await desktop
-    .locator('html.dark[data-palette="violet"][data-shape="soft"]')
+    .locator('html.dark[data-palette="fuji"][data-shape="soft"]')
     .waitFor({ state: "attached" })
   await desktop.getByRole("button", { name: "柔和", pressed: true }).waitFor()
   await desktop.getByRole("button", { name: "恢复默认" }).click()
@@ -193,13 +200,23 @@ function luminance(rgb) {
 
 test("switches and checkbox states stay visible with system forced colors", async (t) => {
   const open = await appContext(t)
-  const page = await open(undefined, "/profile", (page) => page.emulateMedia({ forcedColors: "active" }))
-  const read = (locator) => locator.evaluate((el) => {
-    const { backgroundColor, borderTopColor, outlineColor, outlineStyle, outlineWidth } =
-      getComputedStyle(el)
-    const borderWidth = getComputedStyle(el).borderTopWidth
-    return { backgroundColor, borderTopColor, borderWidth, outlineColor, outlineStyle, outlineWidth }
-  })
+  const page = await open(undefined, "/profile", (page) =>
+    page.emulateMedia({ forcedColors: "active" })
+  )
+  const read = (locator) =>
+    locator.evaluate((el) => {
+      const { backgroundColor, borderTopColor, outlineColor, outlineStyle, outlineWidth } =
+        getComputedStyle(el)
+      const borderWidth = getComputedStyle(el).borderTopWidth
+      return {
+        backgroundColor,
+        borderTopColor,
+        borderWidth,
+        outlineColor,
+        outlineStyle,
+        outlineWidth,
+      }
+    })
   // Chromium's emulated Highlight is translucent over the light system canvas.
   const composite = (color) => {
     const [r, g, b, alpha = 1] = color.match(/[\d.]+/g).map(Number)
@@ -230,7 +247,10 @@ test("switches and checkbox states stay visible with system forced colors", asyn
   const on = await read(toggle)
   assert.equal(await toggle.getAttribute("aria-checked"), "true")
   assert.ok(contrast(on.backgroundColor, off.backgroundColor) >= 3, "on switch track")
-  assert.ok(contrast((await read(thumb)).backgroundColor, on.backgroundColor) >= 3, "on switch thumb")
+  assert.ok(
+    contrast((await read(thumb)).backgroundColor, on.backgroundColor) >= 3,
+    "on switch thumb"
+  )
   await checkFocus(toggle, off.backgroundColor)
   await toggle.press("Space")
   await page.keyboard.press("Escape")
@@ -261,7 +281,9 @@ test("switches and checkbox states stay visible with system forced colors", asyn
 test("loading skeletons retain a static outline in both system forced-color palettes", async (t) => {
   const open = await appContext(t)
   let releaseIdentity
-  const pendingIdentity = new Promise((resolve) => { releaseIdentity = resolve })
+  const pendingIdentity = new Promise((resolve) => {
+    releaseIdentity = resolve
+  })
   try {
     const page = await open({ width: 375, height: 667 }, undefined, async (page) => {
       await page.emulateMedia({ reducedMotion: "no-preference" })
@@ -275,12 +297,13 @@ test("loading skeletons retain a static outline in both system forced-color pale
     })
     const bar = loading.locator("main .skeleton-shimmer:visible").first()
     await bar.waitFor()
-    const read = () => bar.evaluate((el) => {
-      const { borderRadius, outlineColor, outlineStyle, outlineWidth } = getComputedStyle(el)
-      const surface = getComputedStyle(el.closest('[aria-busy="true"]')).backgroundColor
-      const animation = getComputedStyle(el, "::after").animationName
-      return { borderRadius, outlineColor, outlineStyle, outlineWidth, surface, animation }
-    })
+    const read = () =>
+      bar.evaluate((el) => {
+        const { borderRadius, outlineColor, outlineStyle, outlineWidth } = getComputedStyle(el)
+        const surface = getComputedStyle(el.closest('[aria-busy="true"]')).backgroundColor
+        const animation = getComputedStyle(el, "::after").animationName
+        return { borderRadius, outlineColor, outlineStyle, outlineWidth, surface, animation }
+      })
     assert.equal((await read()).animation, "ui-shimmer")
     const geometry = await bar.boundingBox()
     const radius = (await read()).borderRadius
@@ -409,7 +432,7 @@ test("high contrast strengthens muted text and control borders in both modes", a
   const ratio = (x, y) => (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05)
   for (const dark of [false, true]) {
     if (dark) await dialog.getByRole("switch", { name: "深色模式" }).click()
-    for (const label of ["海蓝", "石墨", "青竹"]) {
+    for (const label of ["海蓝", "石墨", "抹茶"]) {
       await dialog.getByRole("button", { name: label }).click()
       const [background, text, border] = await dialog.evaluate((el) => [
         getComputedStyle(el).backgroundColor,
@@ -424,15 +447,18 @@ test("high contrast strengthens muted text and control borders in both modes", a
   const admin = await open()
   const search = admin.getByPlaceholder("搜索用户或邮箱")
   await search.waitFor()
-  const inputContrast = () => search.evaluate((el) => {
-    const { borderTopColor, backgroundColor } = getComputedStyle(el)
-    return { borderTopColor, backgroundColor }
-  })
+  const inputContrast = () =>
+    search.evaluate((el) => {
+      const { borderTopColor, backgroundColor } = getComputedStyle(el)
+      return { borderTopColor, backgroundColor }
+    })
   const strong = await inputContrast()
   // Simulate booting a preference that contains only the high-contrast flag.
   await admin.locator("html").evaluate((el) => el.removeAttribute("data-palette"))
   assert.equal((await inputContrast()).borderTopColor, strong.borderTopColor)
-  await admin.locator("html").evaluate((el) => { delete el.dataset.contrast })
+  await admin.locator("html").evaluate((el) => {
+    delete el.dataset.contrast
+  })
   const normal = await inputContrast()
   assert.ok(luminance(strong.borderTopColor) > luminance(normal.borderTopColor))
   await page.reload()
@@ -458,7 +484,9 @@ test("the picker has one tab stop per grid and displays the keyboard hint on foc
   assert.ok(await focused("平直"))
   await page.keyboard.press("Shift+Tab")
   assert.ok(await focused("琥珀"))
-  await page.locator('html[data-shape="flat"][data-palette="amber"]').waitFor({ state: "attached" })
+  await page
+    .locator('html[data-shape="flat"][data-palette="kohaku"]')
+    .waitFor({ state: "attached" })
 })
 
 test("in-app reduced motion stops CSS effects even without an OS preference", async (t) => {
@@ -473,7 +501,10 @@ test("in-app reduced motion stops CSS effects even without an OS preference", as
   await motion.press("Space")
   assert.equal(await duration(), "0s")
   await page.getByRole("switch", { name: "深色模式" }).click()
-  assert.equal(await page.locator("html.dark").evaluate((el) => el.classList.contains("theme-transition")), false)
+  assert.equal(
+    await page.locator("html.dark").evaluate((el) => el.classList.contains("theme-transition")),
+    false
+  )
   await page.keyboard.press("Escape")
   await page.getByRole("dialog").waitFor({ state: "hidden" })
   await page.reload()
@@ -547,6 +578,13 @@ test("profile moves the admin entry into the expanded and collapsed desktop side
   await entry.press("Enter")
   await page.waitForURL(/\/admin(?:[?#]|$)/)
   await page.getByRole("heading", { name: "概览", exact: true }).waitFor()
+  const account = page.locator('[data-sidebar="header"]').getByRole("link", { name: "个人中心" })
+  await account.waitFor()
+  assert.ok((await account.textContent()).includes("Demo"))
+  await page.keyboard.press("Control+b")
+  await page.locator('[data-state="collapsed"] [data-sidebar="header"]').waitFor()
+  assert.ok(await account.isVisible())
+  assert.equal(await account.getAttribute("href"), "/profile")
   assert.equal(await page.getByRole("button", { name: "主题外观", exact: true }).count(), 0)
 })
 
@@ -564,11 +602,93 @@ test("only users with admin access can open admin from the mobile profile drawer
       await page.waitForURL(/\/admin(?:[?#]|$)/)
       await drawer.waitFor({ state: "hidden" })
       await page.getByPlaceholder("搜索用户或邮箱").waitFor()
+      await page.getByRole("button", { name: "打开导航" }).click()
+      await page
+        .locator('[data-sidebar="header"]')
+        .getByRole("link", { name: "个人中心" })
+        .waitFor()
+      await page.keyboard.press("Escape")
       await page.goBack()
       await page.waitForURL(/\/profile$/)
       await page.getByRole("button", { name: "打开导航", expanded: false }).waitFor()
     } else {
       assert.equal(await entry.count(), 0)
+    }
+  }
+})
+
+test("personal Telegram settings follow mail.rules.manage independently of admin access", async (t) => {
+  for (const allowed of [true, false]) {
+    const open = await appContext(t, [], {
+      role: "user",
+      permissions: allowed ? ["mail.rules.manage"] : [],
+    })
+    let reads = 0
+    const page = await open(undefined, "/profile?tab=telegram", (page) =>
+      page.route("**/api/me/telegram", (route) => {
+        reads++
+        return route.fulfill({
+          json: {
+            available: true,
+            configured: false,
+            botUsername: "",
+            tokenSet: false,
+            enabled: false,
+            chatId: "",
+          },
+        })
+      })
+    )
+    await page.getByRole("button", { name: "账户资料" }).waitFor()
+    if (allowed) await page.getByRole("switch", { name: "启用 Telegram 通知" }).waitFor()
+    else await page.getByRole("button", { name: "保存资料" }).waitFor()
+    assert.equal(await page.getByRole("button", { name: "Telegram 通知" }).count(), Number(allowed))
+    assert.equal(await page.getByRole("button", { name: "后台管理" }).count(), 0)
+    assert.equal(reads, Number(allowed))
+  }
+})
+
+test("statistic fills and captions follow the live palette and contrast", async (t) => {
+  const open = await appContext(t)
+  const page = await open(undefined, "/profile")
+  await page.getByRole("button", { name: "主题外观" }).waitFor()
+  const samples = await page.evaluate(() => {
+    const root = document.documentElement
+    const sample = document.createElement("span")
+    root.dataset.motion = "reduce"
+    sample.className = "bg-stats text-stats-strong"
+    document.body.append(sample)
+    const colors = []
+    for (const dark of [false, true]) {
+      root.classList.toggle("dark", dark)
+      for (const palette of [
+        "blue",
+        "matcha",
+        "fuji",
+        "kaki",
+        "kohaku",
+        "sakura",
+        "kon",
+        "graphite",
+      ]) {
+        root.dataset.palette = palette
+        for (const contrast of ["", "more"]) {
+          root.dataset.contrast = contrast
+          const { backgroundColor, color } = getComputedStyle(sample)
+          colors.push([backgroundColor, color, getComputedStyle(document.body).backgroundColor])
+        }
+      }
+    }
+    return colors
+  })
+  assert.equal(new Set(samples.map(([fill]) => fill)).size, 32)
+  for (const [fill, text, bg] of samples) {
+    for (const [color, threshold] of [
+      [fill, 3],
+      [text, 4.5],
+    ]) {
+      const [a, b] = [color, bg].map(luminance)
+      assert.ok((Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05) >= threshold)
     }
   }
 })

@@ -279,7 +279,9 @@ test("choosing a body search phrase supersedes a pending IME composition", async
   })
   await act(async () =>
     root.render(
-      h(QueryClientProvider, { client },
+      h(
+        QueryClientProvider,
+        { client },
         h(MailHtmlFrame, {
           bodyHtml: "<p>first second 候选</p>",
           findQuery: "first",
@@ -310,9 +312,13 @@ test("choosing a body search phrase supersedes a pending IME composition", async
   await act(async () => {
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(field, "候选")
     composition("compositionend", "候选")
-    field.dispatchEvent(new window.InputEvent("input", {
-      bubbles: true, data: "候选", inputType: "insertFromComposition",
-    }))
+    field.dispatchEvent(
+      new window.InputEvent("input", {
+        bubbles: true,
+        data: "候选",
+        inputType: "insertFromComposition",
+      })
+    )
   })
   assert.equal(field.value, "second")
   assert.equal(phrase.getAttribute("aria-current"), "true")
@@ -376,4 +382,28 @@ test("body find expands only reader-folded original mail and reindexes after col
   })
   assert.equal(status(), "1/1")
   assert.equal(button("展开原邮件查找"), undefined)
+})
+
+test("UTF-8 reader keeps decoded text, body attributes, spacers and unmarked quotes intact", () => {
+  const text = "مرحبا · こんにちは · 简体字 · café · 👋"
+  const parse = (html, plain = "") =>
+    new DOMParser().parseFromString(buildMailFrameSrcDoc(html, plain), "text/html")
+  for (const encoding of ["GB18030", "Shift_JIS", "windows-1252"]) {
+    const doc = parse(
+      '<html lang="ar" dir="rtl"><head><meta charset="' +
+        encoding +
+        '"></head><body bgcolor="#ffeedd"><blockquote>' +
+        text +
+        '</blockquote><img width="20" height="40" src="cid:badge"></body></html>'
+    )
+    assert.equal(doc.querySelector("meta[charset]").getAttribute("charset"), "utf-8")
+    assert.equal(doc.documentElement.dir, "rtl")
+    assert.equal(doc.body.getAttribute("bgcolor"), "#ffeedd")
+    assert.equal(doc.querySelector("body>blockquote").textContent, text)
+    assert.equal(doc.querySelector("img").height, 40)
+    assert.equal(doc.querySelector("img").hasAttribute("data-lq-fluid-image"), false)
+  }
+  const plain = parse("", text + " <b>plain</b>")
+  assert.equal(plain.querySelector("pre").dir, "auto")
+  assert.equal(plain.body.textContent, text + " <b>plain</b>")
 })

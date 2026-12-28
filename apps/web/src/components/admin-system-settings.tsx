@@ -1,3 +1,4 @@
+import { setSiteIcon } from "@/lib/site-icon"
 import { useCredentialMutation } from "@/hooks/use-credential-mutation"
 import { uiText, useLanguage as useUiLanguage } from "@/lib/language"
 import { authSessionGeneration } from "@/lib/auth-session"
@@ -140,10 +141,6 @@ export default function SystemSettingsSection({ settings }: { settings?: SystemS
   const [summaryAiThinking, setSummaryAiThinking] =
     React.useState<SystemSettings["summaryAiThinking"]>("off")
   const faviconInput = React.useRef<HTMLInputElement>(null)
-  const refreshFavicon = React.useCallback(() => {
-    const icon = document.querySelector<HTMLLinkElement>('link[rel="icon"]')
-    if (icon) icon.href = `/api/favicon.ico?v=${Date.now()}`
-  }, [])
   // 上传和删除在页面重新挂载后仍互斥，离线操作不排队重放。
   const faviconBusy = useIsMutating({ mutationKey: faviconKey }) > 0
   const logoPackBusy = useIsMutating({ mutationKey: logoPackKey }) > 0
@@ -155,7 +152,7 @@ export default function SystemSettingsSection({ settings }: { settings?: SystemS
     },
     onSuccess: (_, { file, generation }) => {
       if (generation !== authSessionGeneration()) return
-      refreshFavicon()
+      setSiteIcon(Boolean(file))
       toast({ title: uiText(file ? "网站图标已更新" : "网站图标已移除") })
     },
     onError: (error, { file, generation }) => {
@@ -367,7 +364,7 @@ export default function SystemSettingsSection({ settings }: { settings?: SystemS
             { key: "smtp" as const, label: "SMTP" },
             { key: "storage" as const, label: "存储" },
             { key: "mail" as const, label: "邮件" },
-            { key: "telegram" as const, label: "Telegram" },
+            { key: "telegram" as const, label: "Telegram 全站设置" },
             { key: "externalImap" as const, label: "外部 IMAP" },
           ]
         : []),

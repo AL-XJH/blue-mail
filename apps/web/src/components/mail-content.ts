@@ -124,10 +124,13 @@ export function quotedHtmlComposerValue(
 // 否则收件人只能看到一串不可点的文本。
 const bareURLPattern = /https?:\/\/[^\s<>"']+/g
 
-function linkifyBareURLsInDocument(doc: Document) {
+function linkifyBareURLsInDocument(doc: Document, reader = false) {
   const walker = doc.createTreeWalker(doc.body, NodeFilter.SHOW_TEXT, {
     acceptNode(node) {
       const parent = node.parentElement
+      // 只对连续长文本放宽最小列宽，普通状态列仍保留单词宽度。
+      if (reader && parent?.localName !== "style" && /[^\s\u200b]{32}/u.test(node.nodeValue || ""))
+        parent?.setAttribute("data-lq-wrap", "")
       if (!parent || parent.closest("a, style, script, textarea, pre, code")) {
         return NodeFilter.FILTER_REJECT
       }
@@ -240,6 +243,13 @@ function normalizeMailFrameLayout(doc: Document) {
       }
     }
   }
+  // 宽幅图片缩小时解除内联固定高度。保留小图标、占位图和签名的指定高度。
+  for (const image of doc.images) {
+    const width = image.style.width || image.getAttribute("width") || ""
+    const pixels = /^(\d+(?:\.\d+)?)(?:px)?$/i.exec(width.trim())
+    if ((pixels && Number(pixels[1]) >= 160) || width.endsWith("%"))
+      image.setAttribute("data-lq-fluid-image", "")
+  }
   for (const el of Array.from(doc.querySelectorAll<HTMLElement>("[style]"))) {
     // 只按左右分量判断：`padding: 32px 16px` 的横向 16px 不该被清零。
     if (paddingNeedsMobileFlush(el.getAttribute("style") || "")) {
@@ -278,7 +288,7 @@ export function buildMailFrameSrcDoc(
   cidImages: Record<string, string> = {},
   allowRemoteImages = false
 ) {
-  const rawBody = bodyHtml.trim() ? bodyHtml : `<pre>${escapeHtml(bodyText || "")}</pre>`
+  const rawBody = bodyHtml.trim() ? bodyHtml : `<pre dir="auto">${escapeHtml(bodyText || "")}</pre>`
   const sanitized = DOMPurify.sanitize(rawBody, {
     ADD_ATTR: [
       "style",
@@ -293,16 +303,10 @@ export function buildMailFrameSrcDoc(
       "height",
     ],
     ADD_TAGS: ["html", "head", "body", "style", "center", "font"],
-    WHOLE_DOCUMENT: /<html[\s>]/i.test(rawBody) || /<body[\s>]/i.test(rawBody),
+    // 片段开头的样式也会进入 head。只取 body 会丢掉模板字体和响应式布局。
+    WHOLE_DOCUMENT: true,
   })
-  // 消毒只解析一次：折叠引用、改写 cid 图片、布局规范化都在同一份文档上完成，
-  // 长邮件打开时不再把整份正文重复解析四遍。
-  const wholeDocument = /<html[\s>]|<body[\s>]/i.test(sanitized)
-  // 片段包一层显式 body，保持 <style> 留在 body 里的旧行为。
-  const doc = new DOMParser().parseFromString(
-    wholeDocument ? sanitized : `<html><body>${sanitized}</body></html>`,
-    "text/html"
-  )
+  const doc = new DOMParser().parseFromString(sanitized, "text/html")
   foldMailQuotes(doc, language)
   rewriteCIDImages(doc, cidImages)
   normalizeMailFrameLayout(doc)
@@ -490,7 +494,7 @@ function foldMailQuotes(doc: Document, language: Language) {
     siblings.forEach((node) => node.remove())
     if (hasContentBefore(quote)) fold(quote)
   }
-  linkifyBareURLsInDocument(doc)
+  linkifyBareURLsInDocument(doc, true)
 }
 
 function rewriteCIDImages(doc: Document, sources: Record<string, string>) {
@@ -525,7 +529,11 @@ function rewriteCIDImages(doc: Document, sources: Record<string, string>) {
 
 function mailFrameBaseStyle() {
   return `<style>
-  html, body { margin: 0; padding: 0; background: #fff; color: #111827; }
+  html, body { margin: 0; padding: 0; }
+  html { background: #fff; color: #111827; }
+  :where(body, div, section, article, main, center, figure, blockquote, pre) { max-width: 100%; min-width: 0 !important; }
+  [data-lq-wrap] { overflow-wrap: anywhere; }
+  [data-lq-wrap]:is(td, th, a) { white-space: normal !important; }
   body {
     box-sizing: border-box;
     /* 不能写 anywhere：它会参与 min-content 计算，让邮件里的自动布局表格（GitHub
@@ -538,18 +546,18 @@ function mailFrameBaseStyle() {
     line-height: 1.5;
   }
   *, *::before, *::after { box-sizing: border-box; }
-  img { max-width: 100%; height: auto; }
+  img { max-width: 100% !important; }
+  img[src][data-lq-fluid-image] { height: auto !important; }
   /* 保留按钮、签名和正文表格的声明宽度，只限制超过阅读区的部分。 */
   table { max-width: 100% !important; }
   :where(table[data-lq-fixed-width]) { width: min(var(--lq-table-width), 100%); }
   table[data-lq-fixed-width] { min-width: 0 !important; }
-  td, th { max-width: 100% !important; }
-  tr, td, th { white-space: normal !important; }
+  td, th { max-width: 100% !important; min-width: 0 !important; }
   pre { white-space: pre-wrap; word-break: break-word; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
   a { color: #2563eb; }
   ::highlight(mail-find) { color: #422006; background-color: #fde68a; }
   ::highlight(mail-current) { color: #fff; background-color: #1d4ed8; }
-  blockquote { margin: 16px 0; padding-left: 16px; border-left: 3px solid #d1d5db; color: #6b7280; }
+  blockquote { margin: 16px 0; padding-inline-start: 16px; border-inline-start: 3px solid #d1d5db; }
   .mail-quoted-history { margin-top: 20px; }
   .mail-quoted-history > summary { cursor: pointer; color: #6b7280; font-size: 13px; }
   @media (max-width: 640px) {

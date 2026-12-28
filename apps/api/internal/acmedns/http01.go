@@ -2,6 +2,7 @@ package acmedns
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
@@ -162,16 +163,7 @@ func probeHTTP01With(ctx context.Context, domain, token, keyAuth string, lookup 
 			return errors.New("private or local HTTP-01 domains are not allowed")
 		}
 	}
-	host := domain
-	if parsed, parseErr := netip.ParseAddr(domain); parseErr == nil && parsed.Is6() {
-		host = "[" + domain + "]"
-	}
-	target := &url.URL{Scheme: "http", Host: host, Path: "/.well-known/acme-challenge/" + url.PathEscape(token)}
-	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, target.String(), nil)
-	if err != nil {
-		return err
-	}
-	transport := &http.Transport{Proxy: nil, DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+	return fetchHTTP01(probeCtx, domain, token, keyAuth, func(ctx context.Context, network, address string) (net.Conn, error) {
 		if dial != nil {
 			return dial(ctx, network, address)
 		}
@@ -189,7 +181,51 @@ func probeHTTP01With(ctx context.Context, domain, token, keyAuth string, lookup 
 			lastErr = dialErr
 		}
 		return nil, lastErr
-	}}
+	})
+}
+
+// CheckHTTP01 verifies a fresh, short-lived file without placing an ACME order.
+// A container's own port 80 proves nothing about a remapped host port. In that
+// case only a successful read via the configured public hostname counts.
+func CheckHTTP01(ctx context.Context, webroot, domain string, direct bool) error {
+	return checkHTTP01(ctx, webroot, domain, direct, lookupHTTP01IPs, nil)
+}
+
+func checkHTTP01(ctx context.Context, webroot, domain string, direct bool, lookup func(context.Context, string, string) ([]net.IP, error), dial func(context.Context, string, string) (net.Conn, error)) (err error) {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	token, proof := "check-"+rand.Text(), rand.Text()
+	remove, err := presentHTTP01(ctx, webroot, domain, token, proof, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, remove(ctx)) }()
+	if !direct {
+		return probeHTTP01With(ctx, domain, token, proof, lookup, dial)
+	}
+	if dial == nil {
+		dial = (&net.Dialer{}).DialContext
+	}
+	// Keep the virtual host, but never resolve or dial it for a local check.
+	return fetchHTTP01(ctx, domain, token, proof, func(ctx context.Context, network, _ string) (net.Conn, error) {
+		conn, err := dial(ctx, network, "127.0.0.1:80")
+		if err != nil {
+			return dial(ctx, network, "[::1]:80")
+		}
+		return conn, nil
+	})
+}
+
+func fetchHTTP01(ctx context.Context, host, token, keyAuth string, dial func(context.Context, string, string) (net.Conn, error)) error {
+	if parsed, err := netip.ParseAddr(host); err == nil && parsed.Is6() {
+		host = "[" + host + "]"
+	}
+	target := &url.URL{Scheme: "http", Host: host, Path: "/.well-known/acme-challenge/" + url.PathEscape(token)}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target.String(), nil)
+	if err != nil {
+		return err
+	}
+	transport := &http.Transport{Proxy: nil, DialContext: dial}
 	defer transport.CloseIdleConnections()
 	client := &http.Client{Timeout: http01ProbeTimeout, Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	resp, err := client.Do(req)
