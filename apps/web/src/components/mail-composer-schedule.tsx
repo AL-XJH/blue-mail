@@ -1,6 +1,5 @@
 import * as React from "react"
 import { defaultScheduleStartValue, type ScheduleDraft } from "@/components/mail-schedule-utils"
-import { calendarTimeProblem } from "@/lib/compose-calendar"
 import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
 import {
@@ -86,23 +85,19 @@ export default function ScheduleDialog({
       toast({ title: uiText("请输入日程主题") })
       return
     }
-    const time = {
-      start: startValue,
-      allDay,
-      durationMinutes: customDuration ? Number(form.get("customDuration")) : Number(duration),
-      reminderMinutes: customReminder
-        ? Number(form.get("customReminder") || NaN)
-        : Number(reminder),
-    }
-    const problem = calendarTimeProblem(time)
-    if (problem) {
-      toast({ title: uiText(problem) })
-      return
-    }
+    const durationMinutes = customDuration
+      ? Number(form.get("customDuration") || 60)
+      : Number(duration)
+    const reminderMinutes = customReminder
+      ? Number(form.get("customReminder") || 15)
+      : Number(reminder)
     onConfirm({
       title,
-      ...time,
+      start: startValue || defaultScheduleStartValue(),
+      durationMinutes: Math.max(1, durationMinutes || 60),
+      reminderMinutes: Math.max(0, reminderMinutes || 0),
       repeat,
+      allDay,
       customDuration,
       customReminder,
       lunar,
@@ -137,7 +132,6 @@ export default function ScheduleDialog({
             <ScheduleRow label={uiText("开始")}>
               <Input
                 name="start"
-                required
                 type={allDay ? "date" : "datetime-local"}
                 value={allDay ? startValue.slice(0, 10) : startValue}
                 onChange={(event) => changeStart(event.currentTarget.value)}
@@ -151,13 +145,7 @@ export default function ScheduleDialog({
             </ScheduleRow>
             <ScheduleRow label={uiText("持续")}>
               {customDuration ? (
-                <Input
-                  name="customDuration"
-                  type="number"
-                  required={!allDay}
-                  min={1}
-                  defaultValue="60"
-                />
+                <Input name="customDuration" type="number" min={1} defaultValue="60" />
               ) : (
                 <Select value={duration} onValueChange={setDuration}>
                   <SelectTrigger>
@@ -181,7 +169,7 @@ export default function ScheduleDialog({
             </ScheduleRow>
             <ScheduleRow label={uiText("提醒")}>
               {customReminder ? (
-                <Input name="customReminder" type="number" required min={0} defaultValue="15" />
+                <Input name="customReminder" type="number" min={0} defaultValue="15" />
               ) : (
                 <Select value={reminder} onValueChange={setReminder}>
                   <SelectTrigger>

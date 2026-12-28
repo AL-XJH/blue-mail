@@ -235,22 +235,9 @@ func recipientJSONMayMatch(term string) bool {
 }
 
 // 只接受实际地址的子串。旧库中损坏的地址列按空列表处理。
-func decodedRecipientExists(column, condition string) string {
-	return `EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(` + column + `) THEN ` + column + ` ELSE '[]' END) addr
- WHERE typeof(addr.key)='integer' AND addr.type='text' AND ` + condition + `)`
-}
-
 func decodedRecipientLike(column string) string {
-	return decodedRecipientExists(column, `LOWER(addr.value) LIKE LOWER(?) ESCAPE '\'`)
-}
-
-// 与 cc:/bcc: 使用相同的非空条件，让 SQLite 可复用部分索引。
-func (a *App) hasRecipient(column string) string {
-	present := column + " NOT IN ('[]','null') AND "
-	if a.config().DBDriver == databaseDriverSQLite {
-		return present + decodedRecipientExists(column, "TRIM(addr.value)<>''")
-	}
-	return present + column + " LIKE '%@%'"
+	return `EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(` + column + `) THEN ` + column + ` ELSE '[]' END) addr
+ WHERE addr.type='text' AND LOWER(addr.value) LIKE LOWER(?) ESCAPE '\')`
 }
 
 func (a *App) recipientLikePattern(term string) (string, bool, error) {
@@ -528,14 +515,6 @@ func (a *App) messageFieldPredicate(field, value string, access *mailboxReadAcce
 			return messageLabelSearchFilter(access, "", true)
 		}
 	case "has":
-		switch strings.ToLower(value) {
-		case "to":
-			return a.hasRecipient("m.to_addrs"), nil, nil
-		case "cc":
-			return a.hasRecipient("m.cc_addrs"), nil, nil
-		case "bcc":
-			return a.hasRecipient("m.bcc_addrs"), nil, nil
-		}
 		if strings.EqualFold(value, "reply-to") {
 			return a.replyToSearchPredicate("TRIM(COALESCE(m.reply_to,''))<>''"), nil, nil
 		}
@@ -562,7 +541,7 @@ func (a *App) messageFieldPredicate(field, value string, access *mailboxReadAcce
 	case "reply-to", "replyTo":
 		// Reply-To 是独立保存的原始头，可包含多个地址。不要回退到 From 或正文。
 		return a.replyToSearchPredicate(`LOWER(COALESCE(m.reply_to,'')) LIKE LOWER(?) ESCAPE '\'`), []any{"%" + escapeLike(value) + "%"}, nil
-	case "from", "to", "header-to", "cc", "bcc", "participant":
+	case "from", "to", "cc", "bcc", "participant":
 		// participant 合并两个方向。发件人是普通文本，收件人列要另做 JSON 转义。
 		var clauses []string
 		var args []any
@@ -577,10 +556,7 @@ func (a *App) messageFieldPredicate(field, value string, access *mailboxReadAcce
 		}
 		// 三列都是 JSON 地址列表。按入库时的转义匹配 a&b 等地址，排除空列表和 nil 切片。
 		columns := []string{"m.to_addrs", "m.cc_addrs", "m.bcc_addrs"}
-		// to: 保留任一收件人的语义。header-to: 只查 To 头。
-		if field == "header-to" {
-			columns = columns[:1]
-		} else if field == "cc" {
+		if field == "cc" {
 			columns = columns[1:2]
 		} else if field == "bcc" {
 			columns = columns[2:]

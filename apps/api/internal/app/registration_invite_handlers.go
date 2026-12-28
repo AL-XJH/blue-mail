@@ -435,7 +435,6 @@ func (a *App) handleCreateRegistrationInvite(w http.ResponseWriter, r *http.Requ
 		respondError(w, http.StatusInternalServerError, "创建邀请码失败")
 		return
 	}
-	a.auditInviteCreation(r, items)
 	respondJSON(w, http.StatusCreated, items[0])
 }
 
@@ -466,7 +465,6 @@ func (a *App) handleBatchCreateRegistrationInvites(w http.ResponseWriter, r *htt
 		return items != nil
 	}
 	if a.writeWithSessionReauth(w, r, currentUser(r), req.CurrentPassword, req.TwoFactorCode, requireSuperAdminTx(w), write) {
-		a.auditInviteCreation(r, items)
 		respondJSON(w, http.StatusCreated, map[string]any{"items": items})
 	}
 }
@@ -609,9 +607,6 @@ func (a *App) handleUpdateRegistrationInvite(w http.ResponseWriter, r *http.Requ
 		return true
 	}
 	if a.editRegistrationInvite(w, r, req.registrationInviteEdit, update) {
-		if req.MaxUses != req.ExpectedMaxUses {
-			a.auditAdmin(r, "invite.update", chi.URLParam(r, "id"), "maxUses")
-		}
 		respondJSON(w, http.StatusOK, map[string]any{"ok": true, "maxUses": req.MaxUses, "usedCount": *req.ExpectedUsedCount, "remainingUses": req.MaxUses - *req.ExpectedUsedCount})
 	}
 }
@@ -641,7 +636,6 @@ func (a *App) handleDeleteRegistrationInvite(w http.ResponseWriter, r *http.Requ
 		respondError(w, http.StatusInternalServerError, "删除邀请码失败")
 		return
 	}
-	a.auditAdmin(r, "invite.delete", chi.URLParam(r, "id"))
 	respondJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -777,9 +771,6 @@ func (a *App) handleUpdateRegistrationInviteGroups(w http.ResponseWriter, r *htt
 		return true
 	}
 	if a.editRegistrationInvite(w, r, req.registrationInviteEdit, update) {
-		if !slices.Equal(req.ExpectedGroupIDs, req.GroupIDs) {
-			a.auditAdmin(r, "invite.update", chi.URLParam(r, "id"), "permissionGroupIds")
-		}
 		respondJSON(w, http.StatusOK, map[string]any{"ok": true, "permissionGroupIds": req.GroupIDs, "permissionGroups": groups})
 	}
 }
@@ -863,11 +854,6 @@ func (a *App) handleRevokeRegistrationInvites(w http.ResponseWriter, r *http.Req
 		return true
 	}
 	if a.writeWithSessionReauth(w, r, currentUser(r), req.CurrentPassword, req.TwoFactorCode, requireSuperAdminTx(w), write) {
-		ids := make([]string, len(req.Items))
-		for i, item := range req.Items {
-			ids[i] = item.ID
-		}
-		a.auditAdminTargets(r, "invite.revoke", ids)
 		respondJSON(w, http.StatusOK, map[string]any{"ok": true, "revoked": len(args)})
 	}
 }

@@ -454,7 +454,6 @@ func (a *App) finishLinuxDoLogin(w http.ResponseWriter, r *http.Request, profile
 			return
 		}
 		http.SetCookie(w, cookie)
-		a.auditAdminLogin(r, user, "linuxdo")
 		a.redirectLinuxDoResult(w, r, "/", "success")
 		return
 	}
@@ -743,7 +742,6 @@ func (a *App) handleLinuxDoTwoFactor(w http.ResponseWriter, r *http.Request) {
 		a.log.Warn("failed to clear authentication failures", "stage", "linuxdo_totp", "error", err)
 	}
 	a.auditLoginAttempt("linuxdo_totp", "success", user.Email, clientIP)
-	a.auditAdminLogin(r, user, "linuxdo_totp")
 	respondJSON(w, http.StatusOK, map[string]any{"user": user})
 }
 

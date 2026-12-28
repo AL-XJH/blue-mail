@@ -511,7 +511,7 @@ func BenchmarkMaildirPathLookup(b *testing.B) {
 	b.Run("new", func(b *testing.B) {
 		queries.Store(0)
 		for b.Loop() {
-			handled, err := a.syncExistingMaildirMessageState(ctx, maildirMailbox{ID: mb}, folder, "new.eml", "<missing@example.test>", false, false, nil)
+			handled, err := a.syncExistingMaildirMessageState(ctx, mb, folder, "new.eml", "<missing@example.test>", false, false)
 			if err != nil || handled {
 				b.Fatalf("handled=%t err=%v", handled, err)
 			}

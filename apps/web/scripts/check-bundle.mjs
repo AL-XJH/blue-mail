@@ -47,11 +47,7 @@ const login = graph("login")
 const register = graph("register")
 const profile = graph("profile")
 const admin = graph("admin")
-const miniapp = graph("miniapp")
-for (const deferred of ["confirm-dialog", "miniapp-message-body"]) {
-  assert.ok(!miniapp.seen.has(entry(deferred).identifier), deferred + " must load on demand")
-}
-for (const route of [login, register, profile, admin, miniapp]) {
+for (const route of [login, register, profile, admin]) {
   assert.ok(!route.seen.has(entry("mail-body-composer").identifier))
   assert.ok(!route.seen.has(entry("backup-destinations-section").identifier))
 }

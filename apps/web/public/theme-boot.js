@@ -10,3 +10,15 @@ try {
 } catch (error) {
   /* localStorage 被禁用时忽略，跟随后续 React 初始化 */
 }
+
+// 只允许内置配色与样式名，不把存储内容当成 CSS。
+try {
+  const [palette, shape, contrast, motion] = (localStorage.getItem("blue-mail:appearance") || "").split(":")
+  const { dataset } = document.documentElement
+  if (["blue", "jade", "violet", "clay", "amber", "rose", "lagoon", "graphite"].includes(palette)) dataset.palette = palette
+  if (["classic", "soft", "raised", "flat"].includes(shape)) dataset.shape = shape
+  if (contrast === "more") dataset.contrast = contrast
+  if (motion === "reduce") dataset.motion = motion
+} catch {
+  /* 保留默认配色与样式 */
+}

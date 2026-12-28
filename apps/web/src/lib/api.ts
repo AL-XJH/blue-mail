@@ -254,53 +254,17 @@ async function endMailboxShare(id: string, leave: boolean) {
   return result
 }
 
-// 与 Go 的 strings.TrimSpace 对齐。
-const trimServerText = (value: string) => value.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "")
-
-async function writeSignature(
-  payload: Partial<SignaturePayload>,
-  id?: string,
-  makeDefault = false
-) {
-  if (id !== undefined && !id.trim()) throw new ApiError(0, "签名 ID 无效")
-  const path =
-    "/api/me/signatures" +
-    (id ? "/" + encodeURIComponent(id) : "") +
-    (makeDefault ? "/default" : "")
-  const item = requireSavedItem(
-    await request<MailSignature>(path, {
-      method: "POST",
-      body: makeDefault ? undefined : JSON.stringify(payload),
-    }),
-    id
-  )
-  // 只核对提交过的字段，局部更新不能要求未编辑的内容仍与旧快照一致。
-  for (const field of ["mailboxId", "name", "content"] as const) {
-    const value = payload[field]
-    if (
-      typeof item[field] !== "string" ||
-      (field !== "mailboxId" && !item[field].trim()) ||
-      (value !== undefined && item[field] !== trimServerText(value))
-    )
-      throw new ApiError(0, "响应内容格式错误")
-  }
-  if (
-    typeof item.isDefault !== "boolean" ||
-    (payload.isDefault !== undefined && item.isDefault !== payload.isDefault)
-  )
-    throw new ApiError(0, "响应内容格式错误")
-  return item
-}
-
 type SenderList = "blocked-senders" | "allowed-senders"
 
 async function saveSender<T extends BlockedSender | AllowedSender>(
   list: SenderList,
   payload: SenderRuleInput
 ) {
-  const mailboxId = trimServerText(payload.mailboxId)
-  const email = trimServerText(payload.email).toLowerCase()
-  const reason = trimServerText(payload.reason)
+  // 与 Go 的 strings.TrimSpace 对齐。写入后的回读可能已被另一个请求覆盖。
+  const trim = (value: string) => value.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "")
+  const mailboxId = trim(payload.mailboxId)
+  const email = trim(payload.email).toLowerCase()
+  const reason = trim(payload.reason)
   const item = requireSavedItem(
     await request<T>(`/api/me/${list}`, {
       method: "POST",
@@ -661,16 +625,17 @@ export const api = {
   deleteContact: (id: string) =>
     request<{ ok: boolean }>(`/api/me/contacts/${id}`, { method: "DELETE" }),
   signatures: () => request<ListResponse<MailSignature>>("/api/me/signatures"),
-  createSignature: (payload: SignaturePayload) => writeSignature(payload),
-  updateSignature: (id: string, payload: Partial<SignaturePayload>) => writeSignature(payload, id),
-  setDefaultSignature: (id: string) => writeSignature({ isDefault: true }, id, true),
-  deleteSignature: async (id: string) => {
-    const result = await request<{ ok: boolean }>(`/api/me/signatures/${encodeURIComponent(id)}`, {
-      method: "DELETE",
-    })
-    if (result?.ok !== true) throw new ApiError(0, "响应内容格式错误")
-    return result
-  },
+  createSignature: (payload: SignaturePayload) =>
+    request<MailSignature>("/api/me/signatures", { method: "POST", body: JSON.stringify(payload) }),
+  updateSignature: (id: string, payload: Partial<SignaturePayload>) =>
+    request<MailSignature>(`/api/me/signatures/${id}`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  setDefaultSignature: (id: string) =>
+    request<MailSignature>(`/api/me/signatures/${id}/default`, { method: "POST" }),
+  deleteSignature: (id: string) =>
+    request<{ ok: boolean }>(`/api/me/signatures/${id}`, { method: "DELETE" }),
   defaultSignature: (mailboxId?: string) =>
     request<{ signature: MailSignature | null }>(
       `/api/me/signatures/default${mailboxId ? `?mailboxId=${encodeURIComponent(mailboxId)}` : ""}`

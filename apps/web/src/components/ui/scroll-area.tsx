@@ -37,7 +37,7 @@ function ScrollBar({
       )}
       {...props}
     >
-      <ScrollAreaPrimitive.ScrollAreaThumb className="relative flex-1 rounded-full bg-border" />
+      <ScrollAreaPrimitive.ScrollAreaThumb className="relative flex-1 rounded-full bg-[hsl(var(--scroll-thumb))] transition-colors hover:bg-muted-foreground active:bg-brand forced-colors:bg-[ButtonText] forced-colors:forced-color-adjust-none" />
     </ScrollAreaPrimitive.ScrollAreaScrollbar>
   )
 }

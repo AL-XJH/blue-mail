@@ -49,7 +49,7 @@ func readNativeForeignKeys(ctx context.Context, db backupSnapshotQuery, driver s
 	}
 	defer rows.Close()
 	keys := []nativeForeignKey{}
-	allowed := map[string]bool{outboundSettingsTable: true, outboundOutboxTable: true}
+	allowed := map[string]bool{}
 	for _, name := range externalSchemaTables {
 		allowed[name] = true
 	}
@@ -281,11 +281,6 @@ func restoreNativeDatabaseRows(ctx context.Context, cfg Config, input string, ma
 	}
 	if err := initializeExternalSchemaOnConn(ctx, conn, cfg.DBDriver, true); err != nil {
 		return empty, 0, nativeTargetDatabaseError(ctx, err)
-	}
-	if slices.ContainsFunc(header.Tables, func(t nativedb.Table) bool { return t.Name == outboundSettingsTable }) {
-		if err := ensureOutboundWebhookSchema(ctx, conn, cfg.DBDriver); err != nil {
-			return empty, 0, nativeTargetDatabaseError(ctx, err)
-		}
 	}
 	actual, err := nativeSchemaHeader(ctx, conn, cfg.DBDriver)
 	if err != nil {

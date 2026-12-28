@@ -124,7 +124,6 @@ func (a *App) handleLogin(w http.ResponseWriter, r *http.Request) {
 			a.log.Warn("failed to clear authentication failures", "stage", "totp", "error", err)
 		}
 		a.auditLoginAttempt("totp", "success", user.Email, clientIP)
-		a.auditAdminLogin(r, user, "password_totp")
 		respondJSON(w, http.StatusOK, map[string]any{"user": user})
 		return
 	}
@@ -212,7 +211,6 @@ func (a *App) handleLogin(w http.ResponseWriter, r *http.Request) {
 		a.log.Warn("failed to clear authentication failures", "stage", "password", "error", err)
 	}
 	a.auditPasswordStageSuccess(user.Email, clientIP, false)
-	a.auditAdminLogin(r, user, "password")
 	respondJSON(w, http.StatusOK, map[string]any{"user": user})
 }
 
@@ -793,7 +791,7 @@ func (a *App) respondMePayload(w http.ResponseWriter, r *http.Request, user *Use
 
 // Lock the account before its session, after decoding the body. In particular,
 // a preference has no foreign key and must not reappear after an account purge.
-func (a *App) beginAccountSessionWrite(w http.ResponseWriter, r *http.Request) (*sql.Tx, lockedSession) {
+func (a *App) beginProfileWrite(w http.ResponseWriter, r *http.Request) (*sql.Tx, lockedSession) {
 	ctx := r.Context()
 	tx, err := a.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -824,34 +822,6 @@ func (a *App) beginAccountSessionWrite(w http.ResponseWriter, r *http.Request) (
 	return tx, session
 }
 
-// Lock in the same order as account changes. Preferences live outside the
-// users FK tree, so a write after account deletion could recreate orphan keys.
-func (a *App) beginProfileWrite(w http.ResponseWriter, r *http.Request) (*sql.Tx, lockedSession) {
-	tx, err := a.db.BeginTx(r.Context(), nil)
-	if err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to start profile update")
-		return nil, lockedSession{}
-	}
-	id := currentUser(r).ID
-	var found int
-	query := "SELECT 1 FROM users WHERE id=? AND disabled=0" + a.permissionGroupWriteLock()
-	if err := tx.QueryRowContext(r.Context(), query, id).Scan(&found); err != nil {
-		tx.Rollback()
-		if errors.Is(err, sql.ErrNoRows) {
-			respondExpiredSession(w)
-		} else {
-			respondError(w, http.StatusInternalServerError, "failed to load profile")
-		}
-		return nil, lockedSession{}
-	}
-	session, ok := a.requireLockedSessionTx(w, r, tx, id)
-	if !ok {
-		tx.Rollback()
-		return nil, lockedSession{}
-	}
-	return tx, session
-}
-
 func (a *App) handleUpdatePreferences(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		ShowRemoteImages *bool `json:"showRemoteImages"`
@@ -864,7 +834,7 @@ func (a *App) handleUpdatePreferences(w http.ResponseWriter, r *http.Request) {
 		badRequest(w, errors.New("showRemoteImages is required"))
 		return
 	}
-	tx, session := a.beginAccountSessionWrite(w, r)
+	tx, session := a.beginProfileWrite(w, r)
 	if tx == nil {
 		return
 	}
@@ -904,7 +874,7 @@ func (a *App) handleUpdateProfile(w http.ResponseWriter, r *http.Request) {
 		badRequest(w, errors.New("显示名称不能超过 80 个字符"))
 		return
 	}
-	tx, session := a.beginAccountSessionWrite(w, r)
+	tx, session := a.beginProfileWrite(w, r)
 	if tx == nil {
 		return
 	}
@@ -1038,7 +1008,6 @@ func (a *App) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 	if !a.commitSessionWrite(w, tx, session, "failed to save password") {
 		return
 	}
-	a.auditAdmin(r, "auth.password.change", user.ID)
 	respondJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 

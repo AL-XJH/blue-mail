@@ -1058,37 +1058,3 @@ test("token write receipts must confirm the requested grants, expiry and enabled
   body = { item, token: "one-time" }
   assert.deepEqual(await api.createApiToken(request), body)
 })
-
-test("signature forms only reset after a matching receipt, including partial edits", async (t) => {
-  const form = { name: "Work", content: "Ada\nBlue", mailboxId: "box", isDefault: false }
-  const item = { ...form, id: "s1" }
-  let response
-  mockRequest(t, () => response)
-  for (const write of [
-    () => api.createSignature(form),
-    () => api.updateSignature(item.id, { content: form.content }),
-    () => api.setDefaultSignature(item.id),
-    () => api.deleteSignature(item.id),
-  ]) {
-    response = new Response(null, { status: 204 })
-    await assert.rejects(write(), { status: 0 })
-    response = Response.json({ ok: false })
-    await assert.rejects(write(), { status: 0 })
-  }
-  for (const change of [{ mailboxId: "" }, { isDefault: true }, { content: "Different" }, { name: "" }]) {
-    response = Response.json({ ...item, ...change })
-    await assert.rejects(api.createSignature(form), { status: 0 })
-  }
-  response = Response.json(item)
-  await assert.rejects(api.setDefaultSignature(item.id), { status: 0 })
-  response = Response.json(item)
-  await assert.rejects(api.updateSignature("s2", form), { status: 0 })
-  response = Response.json(item)
-  assert.deepEqual(await api.createSignature({ ...form, name: " Work ", content: "\nAda\nBlue " }), item)
-  response = Response.json(item)
-  assert.deepEqual(await api.updateSignature(item.id, { isDefault: false }), item)
-  response = Response.json({ ...item, isDefault: true })
-  assert.equal((await api.setDefaultSignature(item.id)).isDefault, true)
-  response = Response.json({ ok: true })
-  assert.equal((await api.deleteSignature(item.id)).ok, true)
-})

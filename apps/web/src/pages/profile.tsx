@@ -556,48 +556,62 @@ export function ProfilePage() {
         variant: "destructive",
       }),
   })
-  function signatureWrite(success: string, failure: string) {
-    return {
-      mutationKey: ["profile-signature"],
-      networkMode: "always" as const,
-      retry: false,
-      onMutate: authSessionGeneration,
-      onSettled: (_result: unknown, error: Error | null, _input: unknown, generation?: number) => {
-        if (generation !== authSessionGeneration()) return
-        const status = error instanceof ApiError ? error.status : 0
-        const uncertain = !!error && (!status || status === 408 || status >= 500)
-        if (error) {
-          toast({
-            title: uiText(uncertain ? "无法确认签名操作结果，请核对最新列表" : failure),
-            description: errorMessage(error),
-            variant: "destructive",
-          })
-          if (!uncertain && status !== 404 && status !== 409) return
-        } else {
-          toast({ title: uiText(success) })
-        }
-        void refreshAfterWrite(qc, ["signature"])
-        return refreshAfterWrite(qc, ["signatures"])
-      },
-    }
-  }
-  const signaturePending = useIsMutating({ mutationKey: ["profile-signature"] }) > 0
   const createSignature = useMutation({
-    ...signatureWrite("签名已保存", "保存失败"),
     mutationFn: api.createSignature,
+    onSuccess: () => {
+      refreshAfterWrite(qc, ["signatures"])
+      refreshAfterWrite(qc, ["signature"])
+      toast({ title: uiText("签名已保存") })
+    },
+    onError: (error) =>
+      toast({
+        title: uiText("保存失败"),
+        description: errorMessage(error),
+        variant: "destructive",
+      }),
   })
   const updateSignature = useMutation({
-    ...signatureWrite("签名已更新", "保存失败"),
     mutationFn: ({ id, changes }: { id: string; changes: Partial<SignaturePayload> }) =>
       api.updateSignature(id, changes),
+    onSuccess: () => {
+      refreshAfterWrite(qc, ["signatures"])
+      refreshAfterWrite(qc, ["signature"])
+      toast({ title: uiText("签名已更新") })
+    },
+    onError: (error) =>
+      toast({
+        title: uiText("保存失败"),
+        description: errorMessage(error),
+        variant: "destructive",
+      }),
   })
   const setDefaultSignature = useMutation({
-    ...signatureWrite("默认签名已更新", "设置失败"),
     mutationFn: api.setDefaultSignature,
+    onSuccess: () => {
+      refreshAfterWrite(qc, ["signatures"])
+      refreshAfterWrite(qc, ["signature"])
+      toast({ title: uiText("默认签名已更新") })
+    },
+    onError: (error) =>
+      toast({
+        title: uiText("设置失败"),
+        description: errorMessage(error),
+        variant: "destructive",
+      }),
   })
   const deleteSignature = useMutation({
-    ...signatureWrite("签名已删除", "删除失败"),
     mutationFn: api.deleteSignature,
+    onSuccess: () => {
+      refreshAfterWrite(qc, ["signatures"])
+      refreshAfterWrite(qc, ["signature"])
+      toast({ title: uiText("签名已删除") })
+    },
+    onError: (error) =>
+      toast({
+        title: uiText("删除失败"),
+        description: errorMessage(error),
+        variant: "destructive",
+      }),
   })
   function ruleFailure(error: Error, input: unknown, generation?: number) {
     if (generation !== authSessionGeneration()) return
@@ -1379,7 +1393,12 @@ export function ProfilePage() {
           failed={signatures.isError}
           retrying={signatures.isFetching}
           onRetry={() => void signatures.refetch()}
-          pending={signaturePending}
+          pending={
+            createSignature.isPending ||
+            updateSignature.isPending ||
+            setDefaultSignature.isPending ||
+            deleteSignature.isPending
+          }
           onCreate={async (form) => {
             try {
               await createSignature.mutateAsync(form)

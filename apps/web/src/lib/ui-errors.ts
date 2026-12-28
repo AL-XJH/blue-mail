@@ -55,16 +55,20 @@ const knownErrors: Record<string, string> = {
   "oauth provider did not return an email address": "服务商未返回邮箱地址，请确认授权的是邮箱账号",
   "oauth account email does not match requested external email": "授权邮箱与填写的邮箱不一致",
   "delivery queue item is no longer eligible": "队列任务状态已变化，请刷新后重试",
+  "delivery outcome unknown; refusing to resend": "投递结果未知，为避免重复投递，服务器已拒绝重发",
   "failed to list folders": "无法读取文件夹，请稍后重试",
   "failed to load remote messages": "无法读取远端邮件，请稍后重试",
   "failed to load remote message": "无法读取远端邮件，请稍后重试",
   "failed to update remote message": "无法更新远端邮件，请稍后重试",
 }
 
-/** Keep a safe source message in query state; translate only when rendering it. */
+// ApiError 构造时已经翻译过，界面再次调用时保留内置操作提示中的公开路径。
+const knownMessages = new Set(Object.values(knownErrors))
+
 export function errorMessage(error: unknown, status?: number): string {
   const message = error instanceof Error ? error.message : typeof error === "string" ? error : ""
   if (Object.prototype.hasOwnProperty.call(knownErrors, message)) return knownErrors[message]
+  if (knownMessages.has(message)) return message
   // 已经是中文的界面文案（例如服务端直接回的中文字符串）原样展示，
   // 不要再盖成「操作未完成」。以前靠词条表判断，词条表随语言锁定一起删了。
   // 但含汉字不等于面向用户：服务端会把底层错误拼在中文前缀后返回，
@@ -87,7 +91,6 @@ export function errorMessage(error: unknown, status?: number): string {
 // 内部原因逐条翻译；协议层/网络层错误不给原始文本。
 const deliveryErrorText: Record<string, string> = {
   "send attempt interrupted": "发送过程被中断，稍后会自动重试",
-  "send attempt interrupted after the last allowed attempt": "发送过程多次中断，已停止自动重试",
   "stored message payload is missing": "原始报文已被清理，请重新发送",
   "stored message payload is corrupt": "原始报文已损坏，请重新发送",
   "smtp: no recipient accepted": "所有收件人地址都被邮件服务器拒收",
@@ -105,24 +108,38 @@ export function deliveryErrorMessage(error: unknown): string {
   ).trim()
   if (!raw) return ""
   if (Object.prototype.hasOwnProperty.call(deliveryErrorText, raw)) return deliveryErrorText[raw]
-  // 与 errorMessage 一致：中文前缀后拼接的底层错误（内网地址、端口等）不原样展示。
-  if (isUserFacingCJK(raw)) return raw
-  if (raw.toLowerCase().includes("delivery outcome unknown")) {
+  // 与后端 sendQueueFailureOutcomeUnknown 保持一致。最后一次尝试中断也可能已投递。
+  const lower = raw.toLowerCase()
+  if (
+    lower.includes("delivery outcome unknown") ||
+    lower.includes("send attempt interrupted after the last allowed attempt")
+  ) {
     return "投递结果未知：服务器可能已经收下，为避免重复投递不会自动重试"
   }
+  // 部分投递回执包含地址及远端原始应答，不能退回到通用中文或网络错误分支。
+  if (lower.startsWith("recipients deferred:")) {
+    return "部分收件人暂未接收，其他收件人可能已收到邮件"
+  }
+  const firstLine = raw.split(/[\r\n\u2028\u2029]/, 1)[0].trim()
+  if (/^[45]\d\d(?:[ -]|$)/.test(firstLine)) {
+    if (hasTechnicalDetails(firstLine)) return "邮件服务器返回错误 " + firstLine.slice(0, 3)
+    return firstLine.length > 200 ? firstLine.slice(0, 200) + "…" : firstLine
+  }
+  if (isUserFacingCJK(raw)) return raw
   // 只展示 SMTP 应答本身。多行协议文本、TLS/网络内部错误（dial tcp、EOF）
   // 对用户没有可操作信息，仍回通用提示；但 TLS 证书校验失败单独说明，避免误报成「连不上服务器」。
-  if (raw.toLowerCase().includes("x509") || raw.toLowerCase().includes("tls:")) {
+  if (lower.includes("x509") || lower.includes("tls:")) {
     return "邮件服务器 TLS 证书校验失败，请联系管理员检查本机邮件服务证书"
-  }
-  const firstLine = raw.split(/\r?\n/, 1)[0].trim()
-  if (/^[45]\d\d(?:[ -]|$)/.test(firstLine)) {
-    return firstLine.length > 200 ? `${firstLine.slice(0, 200)}…` : firstLine
   }
   return "无法连接邮件服务器，请稍后重试"
 }
 
 export class ApiError extends Error {
+  // 响应格式不符或请求本身无效时，重试只会让旧的占位列表多停留几秒。
+  get retryableQuery() {
+    return !(this.status === 0 || (this.status >= 400 && this.status < 500))
+  }
+
   constructor(
     readonly status: number,
     message: unknown,
@@ -160,20 +177,26 @@ const technicalDetailPatterns = [
   /(?:^|[\s（(：,，])\/(?:[^\s/]+\/)+/,
   /\b[A-Za-z]:\\/,
   /\b(?:\d{1,3}\.){3}\d{1,3}\b/,
-  /[\w.-]+:\d{2,5}\b/,
+  /::|\b(?:[\da-f]{1,4}:){7}[\da-f]{1,4}\b/i,
+  /[\w.-]:\d{1,5}\b/,
+  /\b(?:authorization|cookie|(?:access|refresh)[_-]?token|password|api[_-]?key|client[_-]?secret)\s*[:=]|\bbearer\s+\S/i,
+  /[\p{Bidi_Control}\u2028\u2029]/u,
   /\b(?:dial tcp|i\/o timeout|x509|certificate|handshake|connection refused|no such host|context deadline exceeded|syntax error|permission denied|no such file|sqlstate|EOF)\b/i,
 ]
 
-function isUserFacingCJK(value: string): boolean {
-  if (!containsCJK(value)) return false
+function hasTechnicalDetails(value: string): boolean {
   for (const char of value) {
     const code = char.codePointAt(0) ?? 0
-    if (code < 0x20 || code === 0x7f) return false
+    if (code < 0x20 || (code >= 0x7f && code <= 0x9f)) return true
   }
-  if (technicalDetailPatterns.some((pattern) => pattern.test(value))) return false
+  return technicalDetailPatterns.some((pattern) => pattern.test(value))
+}
+
+function isUserFacingCJK(value: string): boolean {
+  if (!containsCJK(value) || hasTechnicalDetails(value)) return false
   // 冒号后只跟非中文内容，通常是拼接进来的原始错误；界面文案的冒号后面
   // 仍会有中文（例如「……使用：a@b、c@d。请先修改」），不受影响。
-  const lastColon = value.lastIndexOf("：")
+  const lastColon = Math.max(value.lastIndexOf("："), value.lastIndexOf(":"))
   if (lastColon >= 0) {
     const tail = value.slice(lastColon + 1).trim()
     if (tail && !containsCJK(tail)) return false

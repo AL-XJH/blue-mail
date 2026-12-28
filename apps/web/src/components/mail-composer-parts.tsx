@@ -1,5 +1,5 @@
 import * as React from "react"
-import { ChevronDown, Clock3, Pencil } from "lucide-react"
+import { ChevronDown, Clock3 } from "lucide-react"
 
 import { scheduledSendPresets, toDateTimeLocalValue } from "@/components/mail-schedule-utils"
 import { Button } from "@/components/ui/button"
@@ -9,13 +9,11 @@ import {
   DialogFooter,
   DialogHeader,
   DialogTitle,
-  DialogTrigger,
 } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { toast } from "@/hooks/use-toast"
 import { uiText, useLanguage as useUiLanguage } from "@/lib/language"
-import { draftFilenameError, filenameStemEnd } from "@/lib/draft-file-name"
 import { cn } from "@/lib/utils"
 import {
   filterReviewedRecipients,
@@ -318,97 +316,6 @@ const RecipientReviewRow = React.memo(function RecipientReviewRow({
     </div>
   )
 })
-
-export function RenameAttachmentDialog({
-  file,
-  onRename,
-}: {
-  file: File
-  onRename: (name: string) => boolean
-}) {
-  const [editing, setEditing] = React.useState<File>()
-  const [value, setValue] = React.useState("")
-  const input = React.useRef<HTMLInputElement>(null)
-  const id = React.useId()
-  const open = editing === file
-  const error = open ? draftFilenameError(file, value) : ""
-  return (
-    <Dialog
-      open={open}
-      onOpenChange={(next) => {
-        setEditing(next ? file : undefined)
-        if (next) setValue(file.name)
-      }}
-    >
-      <DialogTrigger asChild>
-        <Button
-          type="button"
-          variant="ghost"
-          size="icon"
-          className="size-6 shrink-0"
-          title={uiText("重命名附件")}
-          aria-label={uiText("重命名附件 {0}", [file.name])}
-        >
-          <Pencil />
-        </Button>
-      </DialogTrigger>
-      {open && (
-        <DialogContent
-          className="sm:max-w-md"
-          aria-describedby={undefined}
-          onOpenAutoFocus={(event) => {
-            event.preventDefault()
-            input.current?.focus()
-            input.current?.setSelectionRange(0, filenameStemEnd(file.name))
-          }}
-          onEscapeKeyDown={(event) => {
-            if (event.isComposing || event.keyCode === 229 || event.repeat) event.preventDefault()
-          }}
-        >
-          <form
-            className="grid gap-4"
-            onSubmit={(event) => {
-              event.preventDefault()
-              event.stopPropagation()
-              if (!error && onRename(value)) setEditing(undefined)
-            }}
-          >
-            <DialogHeader>
-              <DialogTitle>{uiText("重命名附件")}</DialogTitle>
-            </DialogHeader>
-            <div className="grid gap-2">
-              <Label htmlFor={id}>{uiText("文件名")}</Label>
-              <Input
-                id={id}
-                ref={input}
-                value={value}
-                autoComplete="off"
-                aria-describedby={id + "-hint"}
-                aria-invalid={!!error}
-                onChange={(event) => setValue(event.target.value)}
-              />
-              <p
-                id={id + "-hint"}
-                role="status"
-                className={cn("text-sm", error ? "text-destructive" : "text-muted-foreground")}
-              >
-                {uiText(error || "仅更改这封邮件中的附件名称，本地文件不受影响。")}
-              </p>
-            </div>
-            <DialogFooter>
-              <Button type="button" variant="outline" onClick={() => setEditing(undefined)}>
-                {uiText("取消")}
-              </Button>
-              <Button type="submit" disabled={!!error || value.trim() === file.name}>
-                {uiText("重命名")}
-              </Button>
-            </DialogFooter>
-          </form>
-        </DialogContent>
-      )}
-    </Dialog>
-  )
-}
 
 export function ScheduleSendDialog({
   open,

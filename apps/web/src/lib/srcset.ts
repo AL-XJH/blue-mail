@@ -9,33 +9,52 @@
 //   `auto` 候选，`url, url2`（逗号后带空格）也不会被整体读成 descriptor。
 type SrcsetCandidate = { url: string; descriptor: string }
 
-const DESCRIPTOR = /^(?:\d+w|(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?x)$/
+const SPACE = /[\t\n\f\r ]/
+const DESCRIPTOR = /^(?:0*[1-9]\d*w|(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?x)$/
 
-export function parseSrcset(value: string): SrcsetCandidate[] {
+function collectCandidates(value: string, isRemote?: (url: string) => boolean) {
+  // 内嵌图片可能有数百 KB。一次搜索 URL 结尾，避免对每个 Base64 字符调用
+  // 正则。游标仅属于本轮解析，isRemote 回调可安全地再次调用解析器。
+  const urlEnd = new RegExp(SPACE, "g")
   const out: SrcsetCandidate[] = []
+  let removed = false
   let i = 0
   while (i < value.length) {
-    while (i < value.length && /[\s,]/.test(value[i])) i++
+    while (i < value.length && (SPACE.test(value[i]) || value[i] === ",")) i++
     if (i >= value.length) break
     const start = i
-    while (i < value.length && !/\s/.test(value[i])) i++
-    const rawUrl = value.slice(start, i)
-    const endedWithComma = /,$/.test(rawUrl)
-    const url = rawUrl.replace(/,+$/, "").trim()
+    urlEnd.lastIndex = start
+    i = urlEnd.exec(value)?.index ?? value.length
+    let end = i
+    while (end > start && value[end - 1] === ",") end--
+    const url = value.slice(start, end)
+    // 即便描述符不在支持的子集内，也要检查原 URL，避免把远程候选原样保留。
+    const remote = isRemote?.(url) ?? false
+    if (remote) removed = true
     let descriptor = ""
-    if (!endedWithComma) {
-      let end = i
-      while (end < value.length && value[end] !== ",") end++
-      const candidate = value.slice(i, end).trim()
-      if (candidate !== "" && DESCRIPTOR.test(candidate)) {
-        descriptor = candidate
+    if (end === i) {
+      while (i < value.length && SPACE.test(value[i])) i++
+      const descriptorStart = i
+      let inParens = false
+      while (i < value.length) {
+        if (value[i] === "," && !inParens) break
+        if (value[i] === "(") inParens = true
+        if (value[i] === ")") inParens = false
+        i++
       }
-      i = end
+      end = i
+      while (end > descriptorStart && SPACE.test(value[end - 1])) end--
+      descriptor = value.slice(descriptorStart, end)
+      // 丢弃整个无效候选，不能在重建时将它变成可加载的默认图。
+      if (descriptor && !DESCRIPTOR.test(descriptor)) continue
     }
-    if (url) out.push({ url, descriptor })
-    if (i < value.length && value[i] === ",") i++
+    if (url && !remote) out.push({ url, descriptor })
   }
-  return out
+  return { candidates: out, removed }
+}
+
+export function parseSrcset(value: string): SrcsetCandidate[] {
+  return collectCandidates(value).candidates
 }
 
 // 返回 null 表示没有远程候选（srcset 原样保留）；否则返回只含安全候选的
@@ -44,10 +63,9 @@ export function rebuildSrcsetWithoutRemote(
   value: string,
   isRemote: (url: string) => boolean
 ): string | null {
-  const candidates = parseSrcset(value)
-  if (!candidates.some((candidate) => isRemote(candidate.url))) return null
+  const { candidates, removed } = collectCandidates(value, isRemote)
+  if (!removed) return null
   return candidates
-    .filter((candidate) => !isRemote(candidate.url))
     .map((candidate) =>
       candidate.descriptor ? `${candidate.url} ${candidate.descriptor}` : candidate.url
     )

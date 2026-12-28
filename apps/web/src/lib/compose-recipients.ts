@@ -341,31 +341,20 @@ export function scheduledRecipientPayloads(
   }))
 }
 
-type RecipientSegment = { start: number; text: string }
-
-// 光标落在分隔符前时属于前一段。跨段选择不能只替换其中一个地址。
-export function selectedRecipientSegment(value: string, start: number, end = start) {
-  if (start < 0 || end < start || end > value.length) return
-  const segment = scanRecipientSegments(value).find((part) => part.end >= start)
-  if (!segment || end > segment.end) return
-  return { start: segment.start, text: value.slice(segment.start, segment.end) }
-}
-
-export function currentRecipientSegment(value: string): RecipientSegment {
+// 正在输入的那一段收件人：从上一个顶层分隔符之后到行尾。联想必须只替换这一段
+// ——用整串替换会把已经填好的其他人一起吃掉。
+export function currentRecipientSegment(value: string): { start: number; text: string } {
   const segments = scanRecipientSegments(value)
   const { start } = segments[segments.length - 1]
   return { start, text: value.slice(start) }
 }
 
-// 编辑中间一项时，光标前后的已填地址都应排除。
-function completedRecipientKeys(value: string, segment: RecipientSegment): Set<string> {
+// 已经填在框里的收件人（不含正在输入的这段）不该再出现在联想里。
+function completedRecipientKeys(value: string, before: number): Set<string> {
   const keys = new Set<string>()
-  const end = segment.start + segment.text.length
-  for (const part of [value.slice(0, segment.start), value.slice(end + 1)]) {
-    for (const address of splitEmails(part)) {
-      const key = recipientKey(address)
-      if (key) keys.add(key)
-    }
+  for (const part of splitEmails(value.slice(0, before))) {
+    const key = recipientKey(part)
+    if (key) keys.add(key)
   }
   return keys
 }
@@ -423,11 +412,11 @@ export function contactSuggestions(
   contacts: Contact[],
   value: string,
   limit = 6,
-  segment: RecipientSegment = currentRecipientSegment(value)
+  segment: { start: number; text: string } = currentRecipientSegment(value)
 ): Contact[] {
   const query = mailboxAddressKey(segment.text)
   if (!query || limit <= 0 || !Array.isArray(contacts)) return []
-  const present = completedRecipientKeys(value, segment)
+  const present = completedRecipientKeys(value, segment.start)
   const scored: { contact: Contact; score: number; position: number }[] = []
   // 追加字符只会缩小子串匹配范围。保留上一轮的全部匹配组，包括被排除的
   // 已填地址和未进入前六名的候选。切换收件框或变更别名时重新排分。
@@ -476,18 +465,12 @@ export function contactSuggestions(
   return scored.map((item) => item.contact)
 }
 
-// 只在末尾补分隔符，中间项保留原来的分隔符、空白及后续收件人。
-export function insertSuggestedRecipient(
-  value: string,
-  contact: Contact,
-  segment: RecipientSegment
-) {
-  const prefix =
-    value.slice(0, segment.start) +
-    segment.text.slice(0, segment.text.length - segment.text.trimStart().length)
-  const end = segment.start + segment.text.length
-  const suffix =
-    end === value.length ? "" : value.slice(segment.start + segment.text.trimEnd().length)
+// 选中联想项：把正在输入的那段换成「姓名 <地址>」，保留前面的收件人，末尾补
+// 分隔符以便继续输入。姓名里有分隔符/引号/尖括号时必须加引号，否则后端解析
+// 会把名字拆成两个人。
+export function replaceCurrentRecipient(value: string, contact: Contact): string {
+  const { start } = currentRecipientSegment(value)
+  const prefix = value.slice(0, start)
   const email = (contact.email || "").trim()
   // 单行输入框会去掉姓名中的换行，但 React 状态仍会保留并导致发送失败。
   const name = (contact.name || "").replace(/\p{Cc}+/gu, " ").trim()
@@ -499,10 +482,5 @@ export function insertSuggestedRecipient(
         : name
     address = `${quoted} <${email}>`
   }
-  const inserted = prefix + address + (suffix ? "" : ", ")
-  return { value: inserted + suffix, caret: inserted.length }
-}
-
-export function replaceCurrentRecipient(value: string, contact: Contact): string {
-  return insertSuggestedRecipient(value, contact, currentRecipientSegment(value)).value
+  return `${prefix}${address}, `
 }

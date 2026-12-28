@@ -1224,7 +1224,7 @@ func TestMessageSearchReplyToFolderIndex(t *testing.T) {
 }
 
 func TestMessageSearchCopyRecipientFolderIndex(t *testing.T) {
-	for _, filter := range []string{"cc:team", "bcc:team", "has:cc", "has:bcc"} {
+	for _, filter := range []string{"cc:team", "bcc:team"} {
 		t.Run(filter, func(t *testing.T) {
 			checkFolderSearchIndex(t, filter, "idx_messages_with_copy_recipients")
 		})
@@ -1577,57 +1577,5 @@ func TestWebmailSearchDoesNotMatchRecipientJSONSyntax(t *testing.T) {
 	var result struct{ Updated, Remaining int }
 	if code := client.do("POST", "/api/mail/read-all", map[string]any{"mailboxId": mb.ID, "folder": "Inbox", "q": "cc:0026"}, &result); code != 200 || result.Updated != 1 || result.Remaining != 0 {
 		t.Errorf("read-all status=%d result=%+v", code, result)
-	}
-}
-
-func TestWebmailSearchRecipientHeaders(t *testing.T) {
-	a := newTestApp(t)
-	stopTestWorkers(a)
-	client := audit118Client(t, a)
-	_, mb := defaultAdminUserAndMailbox(t, a)
-	clearMailboxMessagesForTest(t, a, mb.ID)
-	inbox := reconcileTestFolder(t, a, mb.ID, "Inbox", "inbox")
-	now := a.now().UTC()
-	const addr = "ops&team_50%@example.test"
-	var ids []string
-	for i, recipients := range []struct{ to, cc, bcc []string }{
-		{[]string{addr}, nil, nil},
-		{[]string{"ops&teamX500@example.test"}, []string{addr}, []string{}},
-		{nil, []string{}, []string{addr}},
-		{[]string{}, nil, nil},
-	} {
-		id, err := a.insertMessage(t.Context(), storedMessage{MailboxID: mb.ID, FolderID: inbox, MessageUID: newID("uid"), MessageID: "<" + newID("msg") + "@example.test>", From: "sender@example.test", Subject: "has:cc", To: recipients.to, CC: recipients.cc, BCC: recipients.bcc, SentAt: now, ReceivedAt: now.Add(-time.Duration(i) * time.Minute)}, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		ids = append(ids, id)
-	}
-	for _, endpoint := range []string{"messages", "threads"} {
-		for _, tc := range []struct {
-			query string
-			want  []string
-		}{
-			{"to:" + addr, ids[:3]}, {"HEADER-TO:" + strings.ToUpper(addr), ids[:1]},
-			{"has:to -header-to:" + addr, ids[1:2]}, {"HAS:CC -has:bcc", ids[1:2]},
-			{"has:bcc -has:to", ids[2:3]}, {"-has:to -has:cc -has:bcc", ids[3:]},
-			{"header-to:26team", nil}, {`"has:cc"`, ids},
-		} {
-			path := "/api/mail/" + endpoint + "?mailboxId=" + mb.ID + "&q=" + url.QueryEscape(tc.query)
-			page := getMailMessagePage(t, client, path)
-			assertMailMessageIDs(t, page.Items, tc.want)
-			if endpoint == "messages" && page.TotalCount != len(tc.want) {
-				t.Errorf("%s total=%d", path, page.TotalCount)
-			}
-		}
-	}
-	req := map[string]any{"mailboxId": mb.ID, "folder": "Inbox", "q": "has:cc -header-to:" + addr}
-	var res struct{ Updated, Remaining int }
-	if code := client.do("POST", "/api/mail/read-all", req, &res); code != 200 || res.Updated != 1 || res.Remaining != 0 {
-		t.Fatalf("status=%d result=%+v", code, res)
-	}
-	for i, id := range ids {
-		if state, err := a.maildirMessageState(t.Context(), id); err != nil || state.IsRead != (i == 1) {
-			t.Errorf("id=%s state=%+v err=%v", id, state, err)
-		}
 	}
 }

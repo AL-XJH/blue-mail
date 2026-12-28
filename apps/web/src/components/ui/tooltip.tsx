@@ -18,7 +18,7 @@ const TooltipContent = React.forwardRef<
       ref={ref}
       sideOffset={sideOffset}
       className={cn(
-        "z-50 overflow-hidden rounded-lg bg-primary px-3 py-1.5 text-xs text-primary-foreground shadow-[var(--overlay-shadow)] animate-in fade-in-0 zoom-in-95 data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=closed]:zoom-out-95 origin-[var(--radix-tooltip-content-transform-origin)]",
+        "z-50 max-w-[min(20rem,calc(100vw-1rem),var(--radix-tooltip-content-available-width))] overflow-hidden wrap-anywhere rounded-lg bg-primary px-3 py-1.5 text-xs leading-5 text-primary-foreground shadow-[var(--overlay-shadow)] animate-in fade-in-0 zoom-in-95 data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=closed]:zoom-out-95 origin-[var(--radix-tooltip-content-transform-origin)]",
         className
       )}
       {...props}

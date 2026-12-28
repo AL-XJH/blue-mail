@@ -27,94 +27,122 @@ function paddingLengthToPx(token: string): number {
   return amount * UNIT_TO_PX[unit]
 }
 
-function horizontalPaddingValues(values: number[]): number[] {
-  if (values.length === 1) return [values[0]]
-  if (values.length === 2 || values.length === 3) return [values[1]]
-  if (values.length >= 4) return [values[1], values[3]]
-  return []
+// 保留顶层的分隔符；函数整体算一个未知长度，字符串中的分号和括号不参与解析。
+function maskCssValues(css: string) {
+  // 只在语法边界切片。普通行内样式直接返回，长 URL 不逐字符复制或拆分。
+  const boundary = /[\\'"()]|\/\*/g
+  let result = ""
+  let start = 0
+  let depth = 0
+  let quote = ""
+  let match
+  while ((match = boundary.exec(css))) {
+    const ch = match[0]
+    if (!quote && !depth) {
+      if (ch === ")") continue
+      result += css.slice(start, match.index)
+    }
+    if (ch === "\\") {
+      if (!quote && !depth) result += "?"
+      boundary.lastIndex++
+    } else if (quote) {
+      if (ch === quote) quote = ""
+    } else if (ch === "/*") {
+      const end = css.indexOf("*/", boundary.lastIndex)
+      if (end < 0) return result
+      if (!depth) result += " "
+      boundary.lastIndex = end + 2
+    } else if (ch === '"' || ch === "'") {
+      quote = ch
+      if (!depth) result += "?"
+    } else if (ch === "(") {
+      if (!depth) result += "()"
+      depth++
+    } else {
+      depth--
+    }
+    start = boundary.lastIndex
+  }
+  return depth || quote ? result : result + css.slice(start)
+}
+
+type Side = { px: number; important: boolean }
+type Padding = { left?: Side; right?: Side }
+
+function readPadding(style: string) {
+  const padding: Padding = {}
+  for (const match of style.matchAll(PADDING)) {
+    const side = match[1]?.toLowerCase()
+    const priority = /!\s*important\s*$/i
+    const important = priority.test(match[2])
+    const value = match[2].replace(priority, "").trim()
+    if (!value) continue
+    const tokens = value.split(/\s+/)
+    if (tokens.length > (side ? 1 : 4)) continue
+    const values = tokens.map(paddingLengthToPx)
+    if (values.some((px) => px < 0)) continue
+    const right = values[1] ?? values[0]
+    if (side !== "left" && (important || !padding.right?.important)) {
+      padding.right = { px: right, important }
+    }
+    if (side !== "right" && (important || !padding.left?.important)) {
+      padding.left = { px: values[3] ?? right, important }
+    }
+  }
+  return padding
+}
+
+function needsFlush(padding: Padding, threshold: number) {
+  return [padding.left, padding.right].some(
+    (side) => side && Number.isFinite(side.px) && side.px > threshold
+  )
 }
 
 export function paddingNeedsMobileFlush(style: string, threshold = 24): boolean {
-  for (const match of style.matchAll(PADDING)) {
-    const side = (match[1] || "").toLowerCase()
-    const values = match[2]
-      .trim()
-      // `!important` 不是简写的一部分，留着会被当成第二个分量。
-      .replace(/!\s*important\s*$/i, "")
-      .split(/\s+/)
-      .filter(Boolean)
-      .map(paddingLengthToPx)
-    const horizontal =
-      side === "left" || side === "right"
-        ? Number.isFinite(values[0])
-          ? [values[0]]
-          : []
-        : horizontalPaddingValues(values)
-    if (horizontal.some((value) => Number.isFinite(value) && value > threshold)) return true
-  }
-  return false
+  if (!/padding/i.test(style)) return false
+  return needsFlush(readPadding(maskCssValues(style)), threshold)
 }
 
-// 只接受「最简单」的选择器：单个 class / id / 标签名。复合选择器、后代选择器、
-// 伪类和属性选择器一律跳过——宁可漏压一份留白，也不要把不该改的元素改掉。
+// 只处理顶层的单个 class、id、标签名。忽略媒体查询、嵌套规则和复合选择器。
 const SIMPLE_SELECTOR = /^(?:[.#][A-Za-z0-9_-]+|[a-zA-Z][A-Za-z0-9]*)$/
 
-// 从 <style> 里挑出「横向留白 > 阈值」的简单选择器。媒体查询、
-// @font-face 之类整块跳过：它们的生效条件由邮件自己控制，不该被我们重写。
-// 只有顶层的 `@` 才是 at-rule 起点：字符串里的 `content: "@"`、data URI 里的
-// `@` 都不是，否则下面的深度扫描会把后面合法的规则整块吞掉。
-function isAtRuleStart(css: string, at: number): boolean {
-  if (at === 0) return true
-  for (let i = at - 1; i >= 0; i--) {
-    const char = css[i]
-    if (/\s/.test(char)) continue
-    return char === "}" || char === ";"
-  }
-  return true
-}
-
 export function mobileFlushSelectors(css: string, threshold = 24): string[] {
-  const withoutComments = css.replace(/\/\*[\s\S]*?\*\//g, "")
-  let scannable = ""
-  let index = 0
-  let searchFrom = 0
-  while (index < withoutComments.length) {
-    const at = withoutComments.indexOf("@", searchFrom)
-    if (at < 0) {
-      scannable += withoutComments.slice(index)
-      break
+  if (!/padding/i.test(css)) return []
+  const rules = new Map<string, Padding>()
+  const source = maskCssValues(css)
+  let start = 0
+  let open = 0
+  let depth = 0
+  let nested = false
+  for (let i = 0; i < source.length; i++) {
+    const ch = source[i]
+    if (ch === ";" && !depth) start = i + 1
+    if (ch === "{") {
+      if (!depth) open = i
+      nested = depth > 0
+      depth++
     }
-    if (!isAtRuleStart(withoutComments, at)) {
-      searchFrom = at + 1
-      continue
-    }
-    scannable += withoutComments.slice(index, at)
-    const open = withoutComments.indexOf("{", at)
-    if (open < 0) break
-    const semicolon = withoutComments.indexOf(";", at)
-    if (semicolon >= 0 && semicolon < open) {
-      // @import / @charset 这类无块语句，只跳过分号，别把后面的规则一起吞掉。
-      index = semicolon + 1
-      searchFrom = index
-      continue
-    }
-    let depth = 1
-    let cursor = open + 1
-    while (cursor < withoutComments.length && depth > 0) {
-      if (withoutComments[cursor] === "{") depth++
-      else if (withoutComments[cursor] === "}") depth--
-      cursor++
-    }
-    index = cursor
-    searchFrom = index
-  }
-  const selectors: string[] = []
-  for (const rule of scannable.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
-    if (!paddingNeedsMobileFlush(rule[2], threshold)) continue
-    for (const raw of rule[1].split(",")) {
+    if (ch !== "}" || !depth) continue
+    depth--
+    if (depth) continue
+    const selectorList = source.slice(start, open).trim()
+    start = i + 1
+    if (nested || selectorList.startsWith("@")) continue
+    const next = readPadding(source.slice(open + 1, i))
+    if (!next.left && !next.right) continue
+    for (const raw of selectorList.split(",")) {
       const selector = raw.trim()
-      if (SIMPLE_SELECTOR.test(selector) && !selectors.includes(selector)) selectors.push(selector)
+      if (!SIMPLE_SELECTOR.test(selector)) continue
+      const padding = rules.get(selector) ?? {}
+      for (const side of ["left", "right"] as const) {
+        if (next[side] && (next[side].important || !padding[side]?.important)) {
+          padding[side] = next[side]
+        }
+      }
+      rules.set(selector, padding)
     }
   }
-  return selectors
+  return Array.from(rules)
+    .filter(([, padding]) => needsFlush(padding, threshold))
+    .map(([selector]) => selector)
 }

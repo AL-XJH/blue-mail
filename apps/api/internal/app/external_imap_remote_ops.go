@@ -830,73 +830,50 @@ func (a *App) externalIMAPRemoteFlagTargets(ctx context.Context, messageIDs []st
 // 由 handleExternalIMAPMarkRead 直接写远端。远端失败只记日志：本地状态已经
 // 改完，不能让远端不可达把网页操作变成失败。
 func (a *App) externalIMAPSyncReadStateOnServer(ctx context.Context, messageIDs []string, read bool) {
-	a.externalIMAPSyncReadForAccount(ctx, messageIDs, read, "")
-}
-
-// 外部账号视图只回写当前账号的全部有效标签。超时或部分失败均不能声称已同步。
-func (a *App) externalIMAPSyncReadForAccount(ctx context.Context, messageIDs []string, read bool, accountFilter string) bool {
 	ids := cleanMessageIDs(messageIDs)
 	if len(ids) == 0 {
-		return false
+		return
 	}
 	// 请求返回后远端写入还要继续（页面不需要等 IMAP），所以剥掉取消信号。
 	// 但必须给这段后台工作自己的硬上限：WithoutCancel 连同 deadline 一起剥掉，
 	// 远端卡住时每个请求都会留下一条永久挂着的拨号/登录。
 	base, cancel := context.WithTimeout(context.WithoutCancel(ctx), externalIMAPReadSyncHardBudget)
-	done := make(chan bool, 1)
+	done := make(chan struct{})
 	go func() {
+		defer close(done)
 		defer cancel()
-		done <- a.syncExternalIMAPReadTargets(base, ids, read, accountFilter)
+		a.externalIMAPSyncReadStateNow(base, ids, read)
 	}()
 	select {
-	case synced := <-done:
-		return synced
+	case <-done:
 	case <-time.After(externalIMAPReadSyncBudget):
 		a.log.Warn("external imap read state sync exceeded budget", "messages", len(ids), "read", read)
 	case <-ctx.Done():
 	}
-	return false
 }
 
 func (a *App) externalIMAPSyncReadStateNow(ctx context.Context, messageIDs []string, read bool) {
-	a.syncExternalIMAPReadTargets(ctx, messageIDs, read, "")
-}
-
-func (a *App) syncExternalIMAPReadTargets(ctx context.Context, messageIDs []string, read bool, accountFilter string) bool {
 	targets := a.externalIMAPRemoteFlagTargets(ctx, messageIDs, true)
-	synced := false
-	failed := false
 	for accountID, folders := range targets {
-		if accountFilter != "" && accountID != accountFilter {
-			continue
-		}
 		account, err := a.externalIMAPAccountByID(ctx, accountID)
 		if err != nil {
-			failed = true
 			a.log.Warn("external imap read-state sync skipped account", "account", accountID, "error", err)
-			continue
-		}
-		if !account.SyncReadState || account.StorageMode != externalIMAPStorageLocal {
 			continue
 		}
 		client, err := a.externalIMAP.openExternalIMAPClient(ctx, account)
 		if err != nil {
-			failed = true
 			a.log.Warn("external imap read-state sync connection failed", "account", accountID, "error", err)
 			continue
 		}
 		for folder, uids := range folders {
 			if err := setExternalIMAPReadState(withExternalIMAPUIDValidity(ctx, folder.validity), client, folder.name, uids, read); err != nil {
-				failed = true
 				a.log.Warn("failed to sync external imap read state", "account", accountID, "folder", folder.name, "messages", len(uids), "error", err)
 				continue
 			}
-			synced = true
 			a.markExternalIMAPMappingsRead(ctx, accountID, folder.name, folder.validity, uids, read)
 		}
 		_ = client.Close()
 	}
-	return synced && !failed
 }
 
 // externalIMAPSyncStarStateOnServer 把网页里的星标推到外部邮箱。与已读不同，

@@ -68,24 +68,3 @@ func TestCloudflarePresentAndCleanup(t *testing.T) {
 		t.Fatalf("calls = %s, want %s", got, want)
 	}
 }
-
-func TestCloudflareProviderRejectsRedirects(t *testing.T) {
-	for _, method := range []string{http.MethodGet, http.MethodPost, http.MethodDelete} {
-		t.Run(method, func(t *testing.T) {
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path == "/other" {
-					t.Error("followed redirect")
-					fmt.Fprint(w, "{\"success\":true}")
-					return
-				}
-				http.Redirect(w, r, "/other", http.StatusTemporaryRedirect)
-			}))
-			defer srv.Close()
-			c := newCloudflareDNS("synthetic")
-			c.baseURL = srv.URL
-			if err := c.do(t.Context(), method, "/zones", nil, nil); err == nil {
-				t.Fatal("redirect accepted")
-			}
-		})
-	}
-}

@@ -1,11 +1,9 @@
 import {
-  isCancelledError,
   notifyManager,
   type InfiniteData,
   type Query,
   type QueryClient,
 } from "@tanstack/react-query"
-import { confirmMailProbeFlag } from "./mail-pagination"
 import { isMailRouteId } from "./mail-selection"
 import { MESSAGE_DETAIL_QUERY_KEY, MESSAGE_THREAD_QUERY_KEY } from "./query-cache"
 import type {
@@ -343,9 +341,7 @@ export function patchMailCache(
       // 否则某次星标/已读操作会让刚失效的搜索、标签、文件夹缓存再次变成新鲜数据。
       const patch = (next: unknown) => {
         // 翻页失败时已加载的页仍可操作。保留错误和游标，让重试和整链校验继续生效。
-        // setQueryData 会把清除失效标记后的状态设为取消时的恢复点。切走视图
-        // 中止重查时会漏刷成员和总数，故保留重查前的失效快照。
-        if (nextPageFailed || (state.isInvalidated && state.fetchStatus !== "idle")) {
+        if (nextPageFailed) {
           query.setState({ data: next, dataUpdateCount: state.dataUpdateCount + 1 })
           return
         }
@@ -531,7 +527,6 @@ export async function reconcileMailFlag(
   accountId?: string
 ) {
   if (!isCurrent()) return
-  confirmMailProbeFlag(client, (key) => matchesMailAccount(key, accountId), id, field, value)
   const update = (row: MailMessage) => (row[field] === value ? row : { ...row, [field]: value })
   patchMailCache(client, update, id, undefined, accountId)
   const pending = client.getQueryCache().findAll({
@@ -549,13 +544,7 @@ export async function reconcileMailFlag(
         () => {
           if (isCurrent()) patchMailCache(client, update, id, query, accountId)
         },
-        (error: unknown) => {
-          // 中止重查时恢复的失效快照可能早于本次写入。只补已确认字段，
-          // 保留失效标记，失败的查询和同名新查询仍由 patchMailCache 跳过。
-          if (isCancelledError(error) && query.state.isInvalidated && isCurrent()) {
-            patchMailCache(client, update, id, query, accountId)
-          }
-        }
+        () => {} // 取消或失败不回填旧数据。
       )
     )
   )

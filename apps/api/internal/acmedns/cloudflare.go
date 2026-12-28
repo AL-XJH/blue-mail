@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 )
 
 // cloudflareAPIBase is the root of the Cloudflare v4 API.
@@ -37,7 +38,7 @@ func newCloudflareDNS(token string) *cloudflareDNS {
 	return &cloudflareDNS{
 		token:   token,
 		baseURL: cloudflareAPIBase,
-		client:  newProviderHTTPClient(),
+		client:  &http.Client{Timeout: 30 * time.Second},
 	}
 }
 

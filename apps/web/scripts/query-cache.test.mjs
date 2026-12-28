@@ -1,21 +1,21 @@
 import assert from "node:assert/strict"
 import { DatabaseSync } from "node:sqlite"
 import { test } from "node:test"
-import { QueryClient, QueryObserver } from "@tanstack/react-query"
+import { dehydrate, InfiniteQueryObserver, QueryClient, QueryObserver } from "@tanstack/react-query"
 import { registerHooks } from "node:module"
-import { persistQueryCache, refreshAfterWrite, restoreQueryCache } from "../src/lib/query-cache.ts"
 
 // Match Vite's extensionless TypeScript imports for the profile helpers.
 const hook = registerHooks({
   resolve(specifier, context, nextResolve) {
     return nextResolve(
-      specifier === "./query-cache" || specifier === "./auth-session"
+      specifier === "./query-cache" || specifier === "./auth-session" || specifier === "./verification-code"
         ? specifier + ".ts"
         : specifier,
       context
     )
   },
 })
+const { IndexedQueryCache, persistQueryCache, refreshAfterWrite, restoreQueryCache } = await import("../src/lib/query-cache.ts")
 const { clearLeftMailbox, refreshExternalImap, resetMailAfterBulkWrite, resetRevokedCredentials, writeContact, writeSenderRule } = await import(
   "../src/lib/profile-cache.ts"
 )
@@ -519,4 +519,630 @@ test("contact insertion and renaming preserve the SQLite address book order", as
       list.all().map((row) => row.id)
     )
   }
+})
+
+function mailRow(mailboxId, id, extra = {}) {
+  return { id, mailboxId, folder: "Inbox", from: "test", subject: "Normal", isRead: false, isStarred: false, ...extra }
+}
+
+test("writing fresh settings does not extend the lifetime of old mail", (t) => {
+  const storage = mountStorage(t)
+  const client = new QueryClient()
+  persistQueryCache(client)
+  const expired = ["messages", "old"]
+  const fresh = ["public-settings"]
+  const page = { pages: [{ items: [mailRow("old", "one")] }], pageParams: [""] }
+  client.setQueryData(expired, page, { updatedAt: Date.now() - 86_400_001 })
+  client.setQueryData(fresh, { title: "current" })
+  window.dispatchEvent(new Event("pagehide"))
+  const snapshot = JSON.parse(storage.getItem("blue-mail:query-cache"))
+  assert.deepEqual(snapshot.state.queries.map((q) => q.queryKey), [fresh])
+  assert.deepEqual(client.getQueryData(expired), page)
+  client.setQueryData(expired, page)
+  window.dispatchEvent(new Event("pagehide"))
+  const restored = new QueryClient()
+  restoreQueryCache(restored)
+  assert.deepEqual(restored.getQueryData(expired), page)
+})
+
+test("restore drops invalid entries without losing valid siblings", (t) => {
+  const storage = mountStorage(t)
+  const client = new QueryClient()
+  persistQueryCache(client)
+  const key = "blue-mail:query-cache"
+  const fresh = ["public-settings"]
+  const stale = ["contacts"]
+  client.setQueryData(fresh, { title: "current" })
+  client.setQueryData(stale, ["old"])
+  window.dispatchEvent(new Event("pagehide"))
+  const original = storage.getItem(key)
+  for (const corrupt of [
+    (query) => (query.state.dataUpdatedAt = Date.now() - 86_400_001),
+    (query) => (query.state.dataUpdatedAt = Date.now() + 60_000),
+    (query) => (query.state.dataUpdatedAt = "invalid"),
+    (query) => (query.queryKey = ["folders"]),
+    (query) => (query.promise = {}),
+    (query) => (query.state = null),
+  ]) {
+    const snapshot = JSON.parse(original)
+    corrupt(snapshot.state.queries[1])
+    storage.setItem(key, JSON.stringify(snapshot))
+    const after = new QueryClient()
+    restoreQueryCache(after)
+    assert.equal(after.getQueryData(stale), undefined)
+    assert.deepEqual(after.getQueryData(fresh), { title: "current" })
+    assert.equal(storage.getItem(key), null)
+  }
+})
+
+test("message lists with extracted codes or full bodies stay in memory on write and restore", (t) => {
+  const storage = mountStorage(t)
+  const client = new QueryClient()
+  persistQueryCache(client)
+  const key = "blue-mail:query-cache"
+  const ordinary = ["messages", "archive"]
+  const summary = { items: [mailRow("archive", "one", { snippet: "Postal code: 123456" })] }
+  const ordinaryData = { pages: [summary], pageParams: [""] }
+  const code = mailRow("inbox", "two", { verificationCode: "example" })
+  const sensitive = [
+    ...[
+      { subject: "登录验证码：０１２３４５" },
+      { snippet: "Your login code is ٠١٢‑٣٤٥" },
+      { snippet: "Your verification code: ۱۲۳ ۴۵۶" },
+      { subject: "验证码 123 456" },
+      { subject: "登录验证码", snippet: "012345" },
+    ].map((fields, index) => [
+      ["mail-notifications", "inbox", index],
+      { items: [mailRow("inbox", "localized", fields)] },
+    ]),
+    [["messages", "inbox", "subject"], {
+      pages: [{ items: [mailRow("inbox", "subject", { subject: "登录验证码：123456" })] }],
+      pageParams: [""],
+    }],
+    [["mail-notifications", "archive"], {
+      items: [mailRow("archive", "snippet", { snippet: "Your confirmation code is 123-456" })],
+    }],
+    [["admin", "messages", "archive"], {
+      pages: [{ items: [mailRow("archive", "legacy", { snippet: { text: "old format" } })] }],
+      pageParams: [""],
+    }],
+    [["messages", "inbox"], {
+      pages: [{ items: [mailRow("inbox", "one")], nextCursor: "next" }, { items: [code] }],
+      pageParams: ["", "next"],
+    }],
+    [["mail-notifications", "inbox"], { items: [code] }],
+    [["external-messages", "account"], {
+      pages: [{ items: [mailRow("box", "one", { externalAccountId: "account", bodyHtml: "example" })] }],
+      pageParams: [""],
+    }],
+    [["admin", "messages", "all"], {
+      pages: [{ items: [mailRow("box", "one", { bodyText: "example" })] }], pageParams: [""],
+    }],
+  ]
+  client.setQueryData(ordinary, ordinaryData)
+  for (const [queryKey, data] of sensitive) client.setQueryData(queryKey, data)
+  window.dispatchEvent(new Event("pagehide"))
+  const saved = JSON.parse(storage.getItem(key))
+  assert.deepEqual(saved.state.queries.map((query) => query.queryKey), [ordinary])
+  for (const [queryKey, data] of sensitive) assert.deepEqual(client.getQueryData(queryKey), data)
+
+  storage.setItem(key, JSON.stringify({ at: Date.now(), state: dehydrate(client) }))
+  const restored = new QueryClient()
+  restoreQueryCache(restored)
+  assert.deepEqual(restored.getQueryData(ordinary), ordinaryData)
+  for (const [queryKey] of sensitive) assert.equal(restored.getQueryData(queryKey), undefined)
+  assert.equal(storage.getItem(key), null)
+})
+
+test("reloading during a write refresh never brings back the invalidated directory", async (t) => {
+  const storage = mountStorage(t)
+  const client = new QueryClient()
+  persistQueryCache(client)
+  const key = ["contacts"]
+  const settings = ["public-settings"]
+  client.setQueryData(key, { items: [{ id: "removed" }] })
+  client.setQueryData(settings, { title: "current" })
+  const active = watch(t, client, key)
+  const refresh = refreshAfterWrite(client, key)
+  assert.equal(active.requests.length, 1)
+  window.dispatchEvent(new Event("pagehide"))
+  const saved = JSON.parse(storage.getItem("blue-mail:query-cache"))
+  assert.deepEqual(saved.state.queries.map((q) => q.queryKey), [settings])
+  storage.setItem("blue-mail:query-cache", JSON.stringify({ at: Date.now(), state: dehydrate(client) }))
+  const restored = new QueryClient()
+  restoreQueryCache(restored)
+  assert.equal(restored.getQueryData(key), undefined)
+  assert.deepEqual(restored.getQueryData(settings), { title: "current" })
+  active.requests[0]({ items: [] })
+  await refresh
+  window.dispatchEvent(new Event("pagehide"))
+  const fresh = new QueryClient()
+  restoreQueryCache(fresh)
+  assert.deepEqual(fresh.getQueryData(key), { items: [] })
+})
+
+test("a background refresh interrupted after a clean snapshot resumes on the next mount", async (t) => {
+  const storage = mountStorage(t)
+  const client = new QueryClient()
+  persistQueryCache(client)
+  const key = ["folders", "box"]
+  const old = { items: [{ id: "before" }] }
+  client.setQueryData(key, old)
+  window.dispatchEvent(new Event("pagehide"))
+  const active = watch(t, client, key)
+  const refresh = client.refetchQueries({ queryKey: key })
+  assert.equal(active.requests.length, 1)
+  Object.assign(document, { visibilityState: "hidden" })
+  document.dispatchEvent(new Event("visibilitychange"))
+  const writes = t.mock.method(storage, "setItem")
+  window.dispatchEvent(new Event("pagehide"))
+  assert.equal(writes.mock.callCount(), 0)
+  const after = new QueryClient()
+  restoreQueryCache(after)
+  assert.deepEqual(after.getQueryData(key), old)
+  const reopened = watch(t, after, key)
+  assert.equal(reopened.requests.length, 1)
+  reopened.requests[0]({ items: [] })
+  active.requests[0](old)
+  await refresh
+  window.dispatchEvent(new Event("pagehide"))
+  assert.deepEqual(after.getQueryData(key), { items: [] })
+})
+
+test("retry progress is local to the live query and never copied to the next page", async (t) => {
+  const storage = mountStorage(t)
+  const client = new QueryClient()
+  persistQueryCache(client)
+  const key = ["labels", "box"]
+  client.setQueryData(key, { items: [] })
+  const retrying = Promise.withResolvers()
+  const unsubscribe = client.getQueryCache().subscribe((event) => {
+    if (event.type === "updated" && event.action.type === "failed") retrying.resolve()
+  })
+  t.after(unsubscribe)
+  const read = client.fetchQuery({
+    queryKey: key,
+    queryFn: async () => { throw Object.assign(new Error("offline"), { context: "temporary" }) },
+    retry: 1,
+    retryDelay: 20,
+  }).catch(() => {})
+  await retrying.promise
+  window.dispatchEvent(new Event("pagehide"))
+  const raw = storage.getItem("blue-mail:query-cache")
+  const saved = JSON.parse(raw).state.queries[0].state
+  assert.equal(saved.fetchFailureReason, null)
+  assert.equal(saved.fetchFailureCount, 0)
+  assert.equal(client.getQueryState(key).fetchFailureCount, 1)
+  storage.setItem("blue-mail:query-cache", JSON.stringify({ at: Date.now(), state: dehydrate(client) }))
+  const after = new QueryClient()
+  restoreQueryCache(after)
+  assert.equal(after.getQueryState(key).fetchFailureReason, null)
+  assert.equal(after.getQueryState(key).fetchFailureCount, 0)
+  await client.cancelQueries({ queryKey: key })
+  await read
+  window.dispatchEvent(new Event("pagehide"))
+})
+
+test("hydrated mail pages must form a continuous cursor chain before an observer can resume", async (t) => {
+  const storage = mountStorage(t)
+  const client = new QueryClient()
+  persistQueryCache(client)
+  const key = ["messages", "current"]
+  const first = { items: [mailRow("current", "one")], nextCursor: "second" }
+  const second = { items: [mailRow("current", "two")], nextCursor: "third" }
+  const valid = { pages: [first, second], pageParams: ["", "second"] }
+  client.setQueryData(key, valid)
+  const invalid = [
+    [["messages", "legacy"], first],
+    [["messages", "missing"], { pages: [first] }],
+    [["external-messages", "short"], { ...valid, pageParams: [""] }],
+    [["messages", "current", "gap"], { ...valid, pageParams: ["", "elsewhere"] }],
+    [["admin", "messages", "current"], { ...valid, pages: [first, { ...second, nextCursor: "second" }] }],
+    [["admin", "messages", "empty"], { pages: [], pageParams: [] }],
+    [["mail-notifications", "wrong-shape"], valid],
+    [["mail-notifications", "ambiguous"], { ...valid, items: [{ bodyText: "example" }] }],
+  ]
+  for (const [queryKey, data] of invalid) client.setQueryData(queryKey, data)
+  window.dispatchEvent(new Event("pagehide"))
+  const saved = JSON.parse(storage.getItem("blue-mail:query-cache"))
+  assert.deepEqual(saved.state.queries.map((query) => query.queryKey), [key])
+  storage.setItem("blue-mail:query-cache", JSON.stringify({ at: Date.now(), state: dehydrate(client) }))
+  const after = new QueryClient()
+  restoreQueryCache(after)
+  for (const [queryKey] of invalid) assert.equal(after.getQueryData(queryKey), undefined)
+  const calls = []
+  const observer = new InfiniteQueryObserver(after, {
+    queryKey: key,
+    staleTime: 60_000,
+    initialPageParam: "",
+    queryFn: async ({ pageParam }) => {
+      calls.push(pageParam)
+      return { items: [] }
+    },
+    getNextPageParam: (lastPage) => lastPage.nextCursor || undefined,
+  })
+  t.after(observer.subscribe(() => {}))
+  const result = await observer.fetchNextPage()
+  assert.deepEqual(calls, ["third"])
+  assert.deepEqual(result.data.pageParams, ["", "second", "third"])
+})
+
+test("unchanged polls defer timestamp-only snapshots until the tab is hidden", async (t) => {
+  const storage = mountStorage(t)
+  const client = new QueryClient()
+  const schedule = t.mock.method(window, "setTimeout", () => 1)
+  const writes = t.mock.method(storage, "setItem")
+  persistQueryCache(client)
+  const queryKey = ["mail-notifications", "box"]
+  const poll = (id) => client.fetchQuery({ queryKey, queryFn: async () => ({ items: [mailRow("box", id)] }) })
+  await poll("first")
+  window.dispatchEvent(new Event("pagehide"))
+  for (let i = 0; i < 5; i++) await poll("first")
+  assert.equal(schedule.mock.callCount(), 1)
+  assert.equal(writes.mock.callCount(), 1)
+  Object.assign(document, { visibilityState: "hidden" })
+  document.dispatchEvent(new Event("visibilitychange"))
+  window.dispatchEvent(new Event("pagehide"))
+  assert.equal(writes.mock.callCount(), 2)
+  const restored = new QueryClient()
+  restoreQueryCache(restored)
+  assert.equal(restored.getQueryState(queryKey).dataUpdateCount, 6)
+  assert.equal(restored.getQueryState(queryKey).isInvalidated, false)
+  Object.assign(document, { visibilityState: "visible" })
+  await poll("next")
+  assert.equal(schedule.mock.callCount(), 2)
+  window.dispatchEvent(new Event("pagehide"))
+  const after = new QueryClient()
+  restoreQueryCache(after)
+  assert.deepEqual(after.getQueryData(queryKey), { items: [mailRow("box", "next")] })
+})
+
+test("equal results must replace an interrupted refresh or a previously invalidated snapshot", async (t) => {
+  mountStorage(t)
+  const client = new QueryClient()
+  const schedule = t.mock.method(window, "setTimeout", () => 1)
+  persistQueryCache(client)
+  const queryKey = ["folders", "box"]
+  client.setQueryData(queryKey, { items: [] })
+  window.dispatchEvent(new Event("pagehide"))
+  const active = watch(t, client, queryKey)
+  const refresh = client.refetchQueries({ queryKey })
+  window.dispatchEvent(new Event("pagehide"))
+  active.requests[0]({ items: [] })
+  await refresh
+  assert.equal(schedule.mock.callCount(), 2)
+  window.dispatchEvent(new Event("pagehide"))
+  await client.invalidateQueries({ queryKey, refetchType: "none" })
+  window.dispatchEvent(new Event("pagehide"))
+  const reload = client.refetchQueries({ queryKey })
+  active.requests[1]({ items: [] })
+  await reload
+  assert.equal(schedule.mock.callCount(), 4)
+  window.dispatchEvent(new Event("pagehide"))
+  const restored = new QueryClient()
+  restoreQueryCache(restored)
+  assert.deepEqual(restored.getQueryData(queryKey), { items: [] })
+  assert.equal(restored.getQueryState(queryKey).isInvalidated, false)
+})
+
+test("prefix refresh avoids full scans and only refetches active matching queries", async (t) => {
+  const cache = new IndexedQueryCache()
+  const client = new QueryClient({ queryCache: cache })
+  for (let i = 0; i < 100; i++) client.setQueryData(["message", i], { id: i })
+  const first = ["messages", "box", { folder: "Inbox", unread: true }]
+  const second = ["messages", "box", { folder: "Inbox", unread: false }]
+  const other = ["messages", "box", { folder: "Archive" }]
+  for (const key of [first, second, other]) client.setQueryData(key, [])
+  const seen = watch(t, client, first)
+  const untouched = watch(t, client, other)
+  const scans = t.mock.method(cache, "getAll")
+  const queryKey = ["messages", "box", { folder: "Inbox" }]
+  const pending = refreshAfterWrite(client, queryKey)
+  assert.equal(seen.requests.length, 1)
+  assert.equal(untouched.requests.length, 0)
+  seen.requests[0](["current"])
+  await pending
+  assert.deepEqual(client.getQueryData(first), ["current"])
+  assert.equal(client.getQueryState(second).isInvalidated, true)
+  assert.equal(client.getQueryState(other).isInvalidated, false)
+  assert.deepEqual(cache.findAll({ queryKey, type: "inactive" }).map((q) => q.queryKey), [second])
+  assert.equal(scans.mock.callCount(), 0)
+})
+
+test("the prefix index follows hydration, replacement, removal and account clearing", (t) => {
+  mountStorage(t)
+  const previous = new QueryClient()
+  persistQueryCache(previous)
+  previous.setQueryData(["folders", "a"], ["old"])
+  previous.setQueryData(["folders", "b"], [])
+  window.dispatchEvent(new Event("pagehide"))
+  const cache = new IndexedQueryCache()
+  const client = new QueryClient({ queryCache: cache })
+  restoreQueryCache(client)
+  const folders = () => cache.findAll({ queryKey: ["folders"] })
+  const [old, sibling] = folders()
+  assert.deepEqual(old.state.data, ["old"])
+  client.removeQueries({ queryKey: ["folders", "a"], exact: true })
+  client.setQueryData(["folders", "a"], ["new"])
+  assert.equal(folders().length, 2)
+  assert.equal(folders()[0], sibling)
+  assert.deepEqual(folders()[1].state.data, ["new"])
+  assert.deepEqual(cache.findAll({ queryKey: ["folders"], predicate: (q) => q === old }), [])
+  client.setQueryData([{ group: 1, id: 2 }], true)
+  assert.equal(cache.findAll({ queryKey: [{ group: 1 }] }).length, 1)
+  assert.equal(cache.findAll({ queryKey: [] }).length, 3)
+  client.clear()
+  assert.deepEqual(folders(), [])
+  assert.deepEqual(cache.findAll(), [])
+})
+
+test("exact cache reads, cancellations and invalidations bypass unrelated message details", async (t) => {
+  const cache = new IndexedQueryCache()
+  const client = new QueryClient({ queryCache: cache })
+  for (let i = 0; i < 100; i++) client.setQueryData(["message", i], { id: i })
+  const key = ["messages", "box", { folder: "Inbox", unread: true }]
+  const sibling = [...key, "other"]
+  client.setQueryData(key, [1])
+  client.setQueryData(sibling, [2])
+  const { requests } = watch(t, client, key)
+  const scans = t.mock.method(cache, "getAll")
+  const filters = { queryKey: ["messages", "box", { unread: true, folder: "Inbox" }] }
+  const hit = cache.find(filters)
+  assert.deepEqual(hit.state.data, [1])
+  assert.equal(cache.find({ ...filters, type: "inactive" }), undefined)
+  assert.equal(cache.find({ ...filters, predicate: () => false }), undefined)
+  assert.deepEqual(cache.findAll({ ...filters, exact: true, stale: false }), [hit])
+  assert.deepEqual(cache.findAll({ ...filters, exact: true, fetchStatus: "fetching" }), [])
+  assert.equal(cache.find({ queryKey: ["message", -1] }), undefined)
+  await client.cancelQueries({ ...filters, exact: true })
+  const refreshing = client.invalidateQueries({ ...filters, exact: true })
+  assert.equal(requests.length, 1)
+  requests[0]([3])
+  await refreshing
+  assert.deepEqual(client.getQueryData(key), [3])
+  assert.equal(client.getQueryState(sibling).isInvalidated, false)
+  assert.equal(scans.mock.callCount(), 0)
+  assert.equal(cache.find({ queryKey: ["messages"], exact: false }), hit)
+})
+
+test("exact filters retain insertion order and all matches with mixed hash functions", (t) => {
+  const cache = new IndexedQueryCache()
+  const client = new QueryClient({ queryCache: cache })
+  const queryKey = ["folders", "a"]
+  const custom = cache.build(client, {
+    queryKey: ["folders", "A"],
+    queryKeyHashFn: (key) => JSON.stringify(key).toLowerCase() + "-custom",
+  })
+  client.setQueryData(queryKey, ["inbox"])
+  const standard = cache.find({ queryKey, predicate: (query) => query !== custom })
+  assert.deepEqual(standard.state.data, ["inbox"])
+  assert.equal(cache.find({ queryKey }), custom)
+  assert.deepEqual(cache.findAll({ queryKey, exact: true }), [custom, standard])
+  cache.remove(custom)
+  const scans = t.mock.method(cache, "getAll")
+  assert.equal(cache.find({ queryKey }), standard)
+  assert.deepEqual(cache.findAll({ queryKey, exact: true }), [standard])
+  assert.equal(scans.mock.callCount(), 0)
+})
+
+test("mail snapshots enforce mailbox and account scope and reject ambiguous rows on both paths", (t) => {
+  const storage = mountStorage(t)
+  const client = new QueryClient({ queryCache: new IndexedQueryCache() })
+  persistQueryCache(client)
+  const pages = (...items) => ({ pages: [{ items }], pageParams: [""] })
+  const a = mailRow("a", "one")
+  const b = mailRow("b", "two")
+  const remote = { ...a, externalAccountId: "remote" }
+  const valid = [
+    [["messages", "__all_mailboxes__", "folder"], pages(a, b)],
+    [["messages", "a", "labeled"], pages({
+      ...a, fromName: "Sender", to: ["one@example.test"], labels: [{ id: "id", name: "Work" }],
+    })],
+    [["admin", "messages", "all"], pages(a, b)],
+    [["mail-notifications", "a"], { items: [a] }],
+    [["external-messages", "remote"], pages(remote)],
+  ]
+  const invalid = [
+    [["messages", "a", "folder"], pages(a, b)],
+    [["messages", "a", "starred"], pages(remote)],
+    [["mail-notifications", "b"], { items: [a] }],
+    [["external-messages", "other"], pages(remote)],
+    [["admin", "messages", "a"], pages(b)],
+    [["messages", "a", "duplicate"], pages(a, a)],
+    [["messages", "a", "overlap"], {
+      pages: [{ items: [a], nextCursor: "next" }, { items: [a] }], pageParams: ["", "next"],
+    }],
+    [["messages", "a", "missing"], pages({ ...a, mailboxId: undefined })],
+    [["messages", "a", "invalid"], pages({ ...a, isRead: "false" })],
+    [["messages", "a", "bad-name"], pages({ ...a, fromName: {} })],
+    [["messages", "a", "bad-labels"], pages({ ...a, labels: [null] })],
+    [["messages", "a", "bad-label-name"], pages({ ...a, labels: [{ id: "id", name: {} }] })],
+    [["admin", "messages", "all", "bad-recipient"], pages({ ...a, recipientAddress: {} })],
+    [["admin", "messages", "all", "bad-to"], pages({ ...a, to: "one@example.test" })],
+  ]
+  for (const [key, data] of [...valid, ...invalid]) client.setQueryData(key, data)
+  window.dispatchEvent(new Event("pagehide"))
+  const key = "blue-mail:query-cache"
+  assert.deepEqual(JSON.parse(storage.getItem(key)).state.queries.map((q) => q.queryKey), valid.map(([k]) => k))
+  storage.setItem(key, JSON.stringify({ at: Date.now(), state: dehydrate(client) }))
+  const after = new QueryClient({ queryCache: new IndexedQueryCache() })
+  restoreQueryCache(after)
+  for (const [key] of invalid) assert.equal(after.getQueryData(key), undefined)
+  for (const [key, data] of valid) assert.deepEqual(after.getQueryData(key), data)
+})
+
+test("scoped refresh skips unrelated accounts and tracks replacements after a cold lookup", async (t) => {
+  const cache = new IndexedQueryCache()
+  const client = new QueryClient({ queryCache: cache })
+  const prefix = ["external-messages", "a"]
+  const active = [...prefix, { folder: "Inbox", unread: true }]
+  const hidden = [...prefix, { folder: "Inbox", unread: false }]
+  const other = ["external-messages", "b", { folder: "Inbox" }]
+  client.setQueryData(other, [0])
+  client.setQueryData(active, [1])
+  // Build the secondary index on a miss, then append to an existing scope.
+  assert.deepEqual(cache.findAll({ queryKey: [prefix[0], "missing"] }), [])
+  client.setQueryData(hidden, [2])
+  const { requests } = watch(t, client, active)
+  const unrelated = cache.find({ queryKey: other })
+  let reads = 0
+  Object.defineProperty(unrelated, "queryKey", { get() { reads++; return other } })
+  const scans = t.mock.method(cache, "getAll")
+  const filter = { queryKey: [...prefix, { folder: "Inbox" }], exact: false }
+  const pending = refreshAfterWrite(client, filter.queryKey)
+  assert.equal(requests.length, 1)
+  requests[0]([3])
+  await pending
+  assert.equal(cache.find(filter).queryKey, active)
+  assert.equal(client.getQueryState(hidden).isInvalidated, true)
+  assert.equal(unrelated.state.isInvalidated, false)
+  assert.equal(reads, 0)
+  assert.equal(scans.mock.callCount(), 0)
+  client.removeQueries({ queryKey: active, exact: true })
+  client.setQueryData(active, [4])
+  assert.deepEqual(cache.findAll(filter).map((q) => q.queryKey), [hidden, active])
+  client.removeQueries({ queryKey: prefix })
+  assert.equal(cache.find(filter), undefined)
+  client.setQueryData(hidden, [5])
+  assert.deepEqual(cache.find(filter).state.data, [5])
+  client.clear()
+  assert.deepEqual(cache.findAll(filter), [])
+})
+
+test("mixed second key types preserve native partial matching and insertion order", () => {
+  const cache = new IndexedQueryCache()
+  const client = new QueryClient({ queryCache: cache })
+  const keys = [["admin"], ["admin", ""], ["admin", 0], ["admin", "0"], ["admin", { id: 0, page: 3 }]]
+  for (const key of keys) client.setQueryData(key, true)
+  const matches = (queryKey) => cache.findAll({ queryKey }).map((q) => q.queryKey)
+  assert.deepEqual(matches(["admin", "0"]), [keys[3]])
+  assert.deepEqual(matches(["admin", ""]), [keys[1]])
+  assert.deepEqual(matches(["admin", 0]), [keys[2]])
+  assert.deepEqual(matches(["admin", { id: 0 }]), [keys[4]])
+  assert.deepEqual(matches(["admin"]), keys)
+})
+
+test("a failed quota retry clears stale data and a later smaller snapshot can recover", (t) => {
+  const storage = mountStorage(t)
+  const client = new QueryClient()
+  persistQueryCache(client)
+  const key = ["folders", "box"]
+  const flush = () => window.dispatchEvent(new Event("pagehide"))
+  client.setQueryData(key, ["old"])
+  flush()
+  const fail = t.mock.method(storage, "setItem", () => {
+    throw new DOMException("Full", "QuotaExceededError")
+  })
+  client.setQueryData(key, ["new"])
+  client.setQueryData(["contacts"], [])
+  flush()
+  assert.equal(fail.mock.callCount(), 2)
+  assert.equal(storage.getItem("blue-mail:query-cache"), null)
+  fail.mock.restore()
+  client.setQueryData(["contacts"], ["new"])
+  flush()
+  const next = new QueryClient()
+  restoreQueryCache(next)
+  assert.deepEqual(next.getQueryData(key), ["new"])
+  assert.deepEqual(next.getQueryData(["contacts"]), ["new"])
+})
+
+test("folder snapshots reuse only unchanged safe previews and recheck modified rows", async (t) => {
+  // Count calls to the real extractor without changing the application API.
+  const target = new URL("../src/lib/verification-code.ts", import.meta.url)
+  const counted = "data:text/javascript," + encodeURIComponent(
+    `import { extractVerificationCode as extract } from "${target.href}";
+     export let calls = 0;
+     export function extractVerificationCode(...args) { calls++; return extract(...args) }`
+  )
+  const counter = await import(counted)
+  const hooks = registerHooks({
+    resolve(name, context, next) {
+      return next(name === "./verification-code" ? counted : name, context)
+    },
+  })
+  const cache = await import("../src/lib/query-cache.ts?preview-counts").finally(() => hooks.deregister())
+  const client = new QueryClient({ queryCache: new cache.IndexedQueryCache() })
+  let stop
+  t.after(() => stop?.())
+  const storage = mountStorage(t)
+  stop = cache.persistQueryCache(client)
+  const key = ["messages", "box", "folder"]
+  const items = Array.from({ length: 50 }, (_, i) => mailRow("box", "id-" + i, {
+    subject: "Project update " + i, snippet: "Review 42 items before Monday",
+  }))
+  client.setQueryData(key, { pages: [{ items }], pageParams: [""] })
+  let count = 0
+  function flush() {
+    client.setQueryData(["folders", "box"], { count: ++count })
+    window.dispatchEvent(new Event("pagehide"))
+    const { state } = JSON.parse(storage.getItem("blue-mail:query-cache"))
+    assert.equal(state.queries.find((q) => q.queryKey[0] === "folders").state.data.count, count)
+    return state.queries.find((q) => q.queryKey[0] === "messages")?.state.data.pages[0].items
+  }
+  assert.deepEqual(flush(), items)
+  assert.equal(counter.calls, 50)
+  assert.deepEqual(flush(), items)
+  assert.equal(counter.calls, 50)
+  items[3].snippet = "Updated schedule 12:00"
+  assert.deepEqual(flush(), items)
+  assert.equal(counter.calls, 51)
+  for (const patch of [
+    { subject: "登录验证码：123456" }, { snippet: "Your login code is 123456" },
+    { bodyText: "private" }, { verificationCode: "example" }, { mailboxId: "other" },
+  ]) {
+    const row = items[3]
+    const previous = { ...row }
+    Object.assign(row, patch)
+    assert.equal(flush(), undefined)
+    for (const field of Object.keys(patch)) delete row[field]
+    Object.assign(row, previous)
+  }
+  assert.deepEqual(flush(), items)
+})
+
+test("a backup refresh only inspects the selected user's cached pages and refetches active matches", async (t) => {
+  const cache = new IndexedQueryCache()
+  const client = new QueryClient({ queryCache: cache })
+  const jobs = ["admin", "backup-jobs"]
+  const scope = [...jobs, "selected"]
+  const activeKey = [...scope, ""]
+  const hiddenKey = [...scope, "after-first"]
+  const unrelated = []
+  for (let user = 0; user < 80; user++) {
+    for (let page = 0; page < 5; page++) {
+      const queryKey = [...jobs, "user-" + user, String(page)]
+      client.setQueryData(queryKey, [])
+      unrelated.push(cache.find({ queryKey }))
+    }
+  }
+  client.setQueryData(activeKey, [1])
+  client.setQueryData(hiddenKey, [2])
+  const active = watch(t, client, activeKey)
+  const other = watch(t, client, unrelated.at(-1).queryKey)
+  const filter = { queryKey: scope, exact: false }
+  // Warm the index, as subsequent receipts refresh the same prefix.
+  assert.deepEqual(cache.findAll(filter).map((query) => query.queryKey), [activeKey, hiddenKey])
+  const reads = unrelated.map((query) => {
+    const key = query.queryKey
+    const read = t.mock.fn(() => key)
+    Object.defineProperty(query, "queryKey", { get: read })
+    return read
+  })
+  const fetch = refreshAfterWrite(client, scope)
+  assert.equal(active.requests.length, 1)
+  assert.equal(other.requests.length, 0)
+  active.requests[0]([3])
+  await fetch
+  assert.deepEqual(cache.find(filter).state.data, [3])
+  assert.equal(client.getQueryState(hiddenKey).isInvalidated, true)
+  assert.equal(unrelated.at(-1).state.isInvalidated, false)
+  assert.equal(reads.reduce((count, read) => count + read.mock.callCount(), 0), 0)
+
+  client.removeQueries({ queryKey: activeKey, exact: true })
+  client.setQueryData(activeKey, [4])
+  assert.deepEqual(cache.findAll(filter).map((query) => query.queryKey), [hiddenKey, activeKey])
+  client.removeQueries(filter)
+  assert.equal(cache.find(filter), undefined)
+  assert.equal(cache.findAll({ queryKey: jobs }).length, unrelated.length)
 })

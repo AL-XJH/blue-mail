@@ -200,7 +200,6 @@ func (a *App) handleRevokeAPITokens(w http.ResponseWriter, r *http.Request) {
 		return true
 	}
 	if a.writeWithSessionReauth(w, r, user, req.CurrentPassword, req.TwoFactorCode, nil, write) {
-		a.auditTokenRevocation(r, ids, revoked)
 		respondJSON(w, http.StatusOK, map[string]any{"ok": true, "revoked": revoked})
 	}
 }
@@ -485,7 +484,7 @@ func (a *App) handleListAPITokens(w http.ResponseWriter, r *http.Request) {
 // writeAPITokenWithReauth 是签发/加强 API token 前的统一再认证：密码 + 开了
 // 两步验证时的动态码，共用改密/2FA 的失败计数与锁定。只验密码等于给 2FA 用户
 // 留一条 90 天的绕过路径——偷到会话的人可以签一枚 token 然后彻底不需要 2FA。
-func (a *App) writeAPITokenWithReauth(w http.ResponseWriter, r *http.Request, user *User, password, code string, scopes []string, write func(*sql.Tx) bool) bool {
+func (a *App) writeAPITokenWithReauth(w http.ResponseWriter, r *http.Request, user *User, password, code string, scopes []string, write func(sqlExecer) bool) bool {
 	authorize := func(tx *sql.Tx, role string) bool {
 		auth, err := authorizationForUserWith(r.Context(), tx, user.ID, role)
 		if err != nil {
@@ -498,7 +497,7 @@ func (a *App) writeAPITokenWithReauth(w http.ResponseWriter, r *http.Request, us
 		}
 		return true
 	}
-	return a.writeWithSessionReauth(w, r, user, password, code, authorize, write)
+	return a.writeWithSessionReauth(w, r, user, password, code, authorize, func(tx *sql.Tx) bool { return write(tx) })
 }
 
 func (a *App) handleCreateAPIToken(w http.ResponseWriter, r *http.Request) {
@@ -554,7 +553,7 @@ func (a *App) handleCreateAPIToken(w http.ResponseWriter, r *http.Request) {
 	id := newID("apt")
 	token := "lq_" + randomToken()
 	var nowTime time.Time
-	create := func(db *sql.Tx) bool {
+	create := func(db sqlExecer) bool {
 		// Password verification and waiting for the user lock can outlast a
 		// short validity window. Reject inside the transaction to roll back TOTP.
 		nowTime = a.now().UTC()
@@ -574,7 +573,6 @@ func (a *App) handleCreateAPIToken(w http.ResponseWriter, r *http.Request) {
 	if !a.writeAPITokenWithReauth(w, r, user, req.CurrentPassword, req.TwoFactorCode, scopes, create) {
 		return
 	}
-	a.auditAdmin(r, "api_token.create", id)
 	item, err := a.apiTokenByID(r.Context(), user.ID, id)
 	if err != nil {
 		// token 已经落库，明文只在这次响应里出现一次：读回失败不能把 201 变成
@@ -728,8 +726,7 @@ func (a *App) handleUpdateAPIToken(w http.ResponseWriter, r *http.Request) {
 		guarded = true
 	}
 	args = append(args, whereArgs...)
-	var item APIToken
-	update := func(db *sql.Tx) bool {
+	update := func(db sqlExecer) bool {
 		now := a.now().UTC()
 		if nextExpiresAt != nil && !nextExpiresAt.After(now) {
 			badRequest(w, errors.New("expiresAt must be in the future"))
@@ -749,29 +746,19 @@ func (a *App) handleUpdateAPIToken(w http.ResponseWriter, r *http.Request) {
 			respondError(w, http.StatusNotFound, "api token not found")
 			return false
 		}
-		// Read our own write before releasing the row to a concurrent
-		// rotation or deletion. A failed read also rolls back the update.
-		snapshot, err := apiTokenSnapshotWith(r.Context(), db, user.ID, id)
-		if err != nil {
-			respondError(w, http.StatusInternalServerError, "failed to load api token")
-			return false
-		}
-		item = snapshot.APIToken
 		return true
 	}
 	if needsReauth {
 		if !a.writeAPITokenWithReauth(w, r, user, req.CurrentPassword, req.TwoFactorCode, scopes, update) {
 			return
 		}
-	} else {
-		tx, session := a.beginAccountSessionWrite(w, r)
-		if tx == nil {
-			return
-		}
-		defer tx.Rollback()
-		if !update(tx) || !a.commitSessionWrite(w, tx, session, "failed to update api token") {
-			return
-		}
+	} else if !update(a.db) {
+		return
+	}
+	item, err := a.apiTokenByID(r.Context(), user.ID, id)
+	if err != nil {
+		respondError(w, http.StatusInternalServerError, "failed to load api token")
+		return
 	}
 	respondJSON(w, http.StatusOK, item)
 }
@@ -838,19 +825,13 @@ func (a *App) handleRotateAPIToken(w http.ResponseWriter, r *http.Request) {
 		return true
 	}
 	if a.writeWithSessionReauth(w, r, user, req.CurrentPassword, req.TwoFactorCode, loadAndAuthorize, rotate) {
-		a.auditAdmin(r, "api_token.rotate", item.ID)
 		respondJSON(w, http.StatusOK, map[string]any{"token": token, "item": item})
 	}
 }
 
 func (a *App) handleDeleteAPIToken(w http.ResponseWriter, r *http.Request) {
 	user := currentUser(r)
-	tx, session := a.beginAccountSessionWrite(w, r)
-	if tx == nil {
-		return
-	}
-	defer tx.Rollback()
-	res, err := tx.ExecContext(r.Context(), `DELETE FROM api_tokens WHERE id=? AND user_id=?`, chi.URLParam(r, "id"), user.ID)
+	res, err := a.db.ExecContext(r.Context(), `DELETE FROM api_tokens WHERE id=? AND user_id=?`, chi.URLParam(r, "id"), user.ID)
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to delete api token")
 		return
@@ -859,9 +840,7 @@ func (a *App) handleDeleteAPIToken(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusNotFound, "api token not found")
 		return
 	}
-	if a.commitSessionWrite(w, tx, session, "failed to delete api token") {
-		respondJSON(w, http.StatusOK, map[string]any{"ok": true})
-	}
+	respondJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 func (a *App) apiTokenByID(ctx context.Context, userID, id string) (APIToken, error) {
@@ -878,11 +857,7 @@ type apiTokenSnapshot struct {
 }
 
 func (a *App) apiTokenSnapshotByID(ctx context.Context, userID, id string) (apiTokenSnapshot, error) {
-	return apiTokenSnapshotWith(ctx, a.db, userID, id)
-}
-
-func apiTokenSnapshotWith(ctx context.Context, db dbQueryer, userID, id string) (apiTokenSnapshot, error) {
-	row := db.QueryRowContext(ctx, `SELECT `+apiTokenViewColumns+`
+	row := a.db.QueryRowContext(ctx, `SELECT `+apiTokenViewColumns+`
 		FROM api_tokens WHERE id=? AND user_id=?`, id, userID)
 	return scanAPIToken(row)
 }

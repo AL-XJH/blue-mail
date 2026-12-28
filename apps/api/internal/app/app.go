@@ -98,7 +98,6 @@ type App struct {
 	externalIMAPSyncLocksMu        sync.Mutex
 	externalIMAPSyncLocks          map[string]*sync.Mutex
 	linuxDoOAuth                   linuxDoOAuthClient
-	outboundWebhookRestoreID       string
 	telegramAPIBaseURL             string
 	messageSearchFTS               bool
 	reauthInFlightMu               sync.Mutex
@@ -230,10 +229,6 @@ func New(cfg Config, logger *slog.Logger) (*App, error) {
 			db.Close()
 			return nil, err
 		}
-	}
-	if err := a.pauseRestoredOutboundWebhooks(context.Background()); err != nil {
-		db.Close()
-		return nil, err
 	}
 	if err := a.ensureDefaultMailTemplates(context.Background()); err != nil {
 		db.Close()
@@ -1055,9 +1050,6 @@ func (a *App) migrate(ctx context.Context) error {
 			return err
 		}
 	}
-	if err := ensureOutboundWebhookSchema(ctx, a.db, databaseDriverSQLite); err != nil {
-		return err
-	}
 	if err := a.migrateSpamInterceptionUniqueness(ctx); err != nil {
 		return err
 	}
@@ -1209,9 +1201,6 @@ func (a *App) migrate(ctx context.Context) error {
 		return err
 	}
 	if err := a.migrateMailboxShareAuditActors(ctx); err != nil {
-		return err
-	}
-	if err := a.migrateVacation(ctx); err != nil {
 		return err
 	}
 	if err := a.ensureDefaultPermissionGroups(ctx); err != nil {

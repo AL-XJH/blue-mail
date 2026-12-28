@@ -1,0 +1,32 @@
+import * as React from "react"
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip"
+
+export type SidebarTooltipProps = {
+  children: React.ReactElement
+  tooltip: string | React.ComponentProps<typeof TooltipContent>
+  hidden: boolean
+}
+
+export function SidebarTooltip({ children, tooltip, hidden }: SidebarTooltipProps) {
+  const content = typeof tooltip === "string" ? { children: tooltip } : tooltip
+  const disabled = content.hidden ?? hidden
+  const [open, setOpen] = React.useState(false)
+  // 仅隐藏内容仍会挂载定位层、测量菜单并关联不可见的说明。保留触发器，
+  // 以免快捷键折叠侧栏时重建链接，丢失键盘焦点。
+  if (disabled && open) setOpen(false)
+  return (
+    <Tooltip open={!disabled && open} onOpenChange={disabled ? undefined : setOpen}>
+      <TooltipTrigger asChild>{children}</TooltipTrigger>
+      {!disabled && <TooltipContent side="right" align="center" {...content} />}
+    </Tooltip>
+  )
+}
+
+// 独立使用菜单时按需加载，后台菜单共用外层 Provider。
+export default function StandaloneSidebarTooltip(props: SidebarTooltipProps) {
+  return (
+    <TooltipProvider delayDuration={0}>
+      <SidebarTooltip {...props} />
+    </TooltipProvider>
+  )
+}

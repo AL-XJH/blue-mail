@@ -73,9 +73,7 @@ import { useDisplayMode } from "@/lib/display-mode"
 import { SELECTED_MAILBOX_STORAGE_KEY } from "@/lib/mail-storage"
 import { Button } from "@/components/ui/button"
 import type { ComposeToAddress } from "@/lib/mail-mailto"
-import { useMailListPage } from "@/lib/mail-list-page"
 import { createMailSearch } from "@/lib/mail-search"
-import { CommandPalette } from "@/components/command-palette"
 import { MailListSearch } from "@/components/mail-list-search"
 import { Input } from "@/components/ui/input"
 import { Badge } from "@/components/ui/badge"
@@ -142,7 +140,6 @@ import {
   mailPagePosition,
   mailPageActionsReady,
   mailSearchPlaceholder,
-  loadNextMailPage,
   probeMailPages,
   shouldProbeInboxNotifications,
   taskPageIndex,
@@ -219,7 +216,7 @@ import {
 import { prepareQueueClear } from "@/lib/mail-send-queue"
 import {
   MailAutoRead,
-  mailMutationRevisions,
+  MailMutationRevisions,
   requireMailLabelReceipt,
   requireMailMutationReceipt,
 } from "@/lib/mail-mutation-revisions"
@@ -508,7 +505,7 @@ function readMailNavigation(): MailNavigationState | null {
 
 export function MailPage() {
   const qc = useQueryClient()
-  const messageRevisions = mailMutationRevisions(qc)
+  const messageMutationRevisionsRef = React.useRef(new MailMutationRevisions())
   const navigate = useNavigate()
   const [urlParams, setURLParams] = useSearchParams()
   const deepLinkMailboxId = urlParams.get("mailboxId") || ""
@@ -547,10 +544,10 @@ export function MailPage() {
     search.subscribe,
     mailView === "scheduled" || mailView === "sendQueue" ? search.getInput : search.getListInput
   )
-  const { messagePageIndex, setMessagePageIndex, selection, setSelection } =
-    useMailListPage(debouncedQuery)
+  const [messagePageIndex, setMessagePageIndex] = React.useState(0)
   const [messagePageSize, setMessagePageSize] = React.useState<MailPageSize>(getInitialMailPageSize)
   const [selectedId, setSelectedId] = React.useState<string | null>(null)
+  const [selection, setSelection] = React.useState<MailSelection>({ ids: [] })
   const [composeOpen, setComposeOpen] = React.useState(false)
   const [composeDraft, setComposeDraft] = React.useState<ComposeDraft | undefined>()
   const composeGenerationRef = React.useRef(0)
@@ -1263,8 +1260,7 @@ export function MailPage() {
     mailFilter,
     mailView,
     messagePageSize,
-    setMessagePageIndex,
-    setSelection,
+    query,
     selectedMailboxId,
     selectedExternalAccountId,
     selectedLabelId,
@@ -1321,8 +1317,7 @@ export function MailPage() {
     folderAccountId?: string
   ) {
     const key = mailMessageKey(id, accountId)
-    if (!messageRevisions.active) return
-    const flag = messageRevisions.beginFlag(
+    const flag = messageMutationRevisionsRef.current.beginFlag(
       key + ":" + field,
       cachedMailMessage(qc, id, accountId)?.[field],
       value
@@ -1372,7 +1367,7 @@ export function MailPage() {
   }
   const star = useMutation({
     mutationFn: ({ id, starred }: { id: string; starred: boolean }) =>
-      messageRevisions.run(`${id}:isStarred`, async () => {
+      messageMutationRevisionsRef.current.run(`${id}:isStarred`, async () => {
         requireMailMutationReceipt(await api.star(id, starred), "starred", starred)
       }),
     onMutate: ({ id, starred }) => beginMessageFlag(id, "isStarred", starred),
@@ -1381,13 +1376,16 @@ export function MailPage() {
   // 远端直连视图的星标：没有本地导入行，只能直接对远端 UID 写 \Flagged。
   const starExternal = useMutation({
     mutationFn: ({ id, remoteId, starred }: { id: string; remoteId: string; starred: boolean }) =>
-      messageRevisions.run(`${mailMessageKey(remoteId, id)}:isStarred`, async () => {
-        requireMailMutationReceipt(
-          await api.externalStar(id, remoteId, starred),
-          "starred",
-          starred
-        )
-      }),
+      messageMutationRevisionsRef.current.run(
+        `${mailMessageKey(remoteId, id)}:isStarred`,
+        async () => {
+          requireMailMutationReceipt(
+            await api.externalStar(id, remoteId, starred),
+            "starred",
+            starred
+          )
+        }
+      ),
     onMutate: ({ id, remoteId, starred }) => beginMessageFlag(remoteId, "isStarred", starred, id),
     onSettled: (_, error, _variables, context) => settleMessageFlag(context, error),
   })
@@ -1397,14 +1395,14 @@ export function MailPage() {
       starExternal.mutate({
         id: selectedExternalAccountId,
         remoteId: message.id,
-        starred: messageRevisions.toggleFlag(key, message.isStarred),
+        starred: messageMutationRevisionsRef.current.toggleFlag(key, message.isStarred),
       })
       return
     }
     const key = mailMessageKey(message.id) + ":isStarred"
     star.mutate({
       id: message.id,
-      starred: messageRevisions.toggleFlag(key, message.isStarred),
+      starred: messageMutationRevisionsRef.current.toggleFlag(key, message.isStarred),
     })
   }
   const deleteExternalAccount = useMutation({
@@ -1445,12 +1443,15 @@ export function MailPage() {
       read,
       accountId,
     }: { id: string; read: boolean } & NonNullable<typeof readTarget>) =>
-      messageRevisions.run(mailMessageKey(id, accountId) + ":isRead", async () => {
-        const receipt = accountId
-          ? await api.markExternalRead(accountId, id, read)
-          : await api.markRead(id, read)
-        requireMailMutationReceipt(receipt, "read", read)
-      }),
+      messageMutationRevisionsRef.current.run(
+        mailMessageKey(id, accountId) + ":isRead",
+        async () => {
+          const receipt = accountId
+            ? await api.markExternalRead(accountId, id, read)
+            : await api.markRead(id, read)
+          requireMailMutationReceipt(receipt, "read", read)
+        }
+      ),
     onMutate: ({ id, read, accountId, folderAccountId }) =>
       beginMessageFlag(id, "isRead", read, accountId, folderAccountId),
     onSettled: (_, error, _variables, context) => settleMessageFlag(context, error),
@@ -1460,7 +1461,7 @@ export function MailPage() {
     const key = mailMessageKey(message.id, readTarget.accountId) + ":isRead"
     markRead.mutate({
       id: message.id,
-      read: messageRevisions.toggleFlag(key, message.isRead),
+      read: messageMutationRevisionsRef.current.toggleFlag(key, message.isRead),
       ...readTarget,
     })
   }
@@ -2040,7 +2041,7 @@ export function MailPage() {
     setMailFilter("all")
     setMessagePageIndex(0)
     setSelection({ ids: [] })
-  }, [setQuery, setMessagePageIndex, setSelection])
+  }, [setQuery])
 
   React.useEffect(() => {
     if (selectedMailboxId) writeMailStorage(SELECTED_MAILBOX_STORAGE_KEY, selectedMailboxId)
@@ -2508,13 +2509,7 @@ export function MailPage() {
     if (messagePageIndex === pagePosition.index || messageList.isPlaceholderData) return
     setMessagePageIndex(pagePosition.index)
     setSelection({ ids: [] })
-  }, [
-    messagePageIndex,
-    pagePosition.index,
-    messageList.isPlaceholderData,
-    setMessagePageIndex,
-    setSelection,
-  ])
+  }, [messagePageIndex, pagePosition.index, messageList.isPlaceholderData])
   const readerAccountId = readTarget?.accountId
   const readerKey = selectedId ? mailMessageKey(selectedId, readerAccountId) : ""
   // 深链（Telegram 推送里的「打开邮件」）与会话面板会直接 setSelectedId，绕过
@@ -2895,8 +2890,8 @@ export function MailPage() {
   React.useEffect(() => {
     if (messageContextMenu && !menuRow) setMessageContextMenu(null)
   }, [messageContextMenu, menuRow])
-  const searchPending = messageList.isPlaceholderData || query !== debouncedQuery
-  const messagePageLoading = messageList.isFetchingNextPage || searchPending
+  const messagePageLoading =
+    messageList.isFetchingNextPage || messageList.isPlaceholderData || query !== debouncedQuery
   function toggleCompactSelect(messageId: string, checked: boolean, extend: boolean) {
     if (!canOrganizeCurrentView || selectionDisabled) return
     setSelection((current) =>
@@ -2915,22 +2910,25 @@ export function MailPage() {
     setSelection({ ids: [] })
   }
   async function nextMessagePage() {
-    if (!hasNextMessagePage || messagePageLoading || !refreshList) return
+    if (!hasNextMessagePage || messagePageLoading) return
     const scopeAtStart = pageRequestScope
     const nextIndex = messagePageIndex + 1
+    if (messagePages[nextIndex]) {
+      setMessagePageIndex(nextIndex)
+      setSelection({ ids: [] })
+      return
+    }
     try {
-      const next = await loadNextMailPage(
-        qc,
-        refreshList.queryKey,
-        nextIndex,
-        () => mailListScopeRef.current === scopeAtStart,
-        messageList.fetchNextPage
-      )
+      const result = await messageList.fetchNextPage({ throwOnError: true })
       if (mailListScopeRef.current !== scopeAtStart) return
+      // 必须用 result 里最新的 pages，不能用这次渲染闭包里的 messages/externalMessages：
+      // 那是 await 之前的快照，页数永远差一页，导致第一次点「下一页」只拉数据不翻页，
+      // 需要再点一次才生效。
+      const next = result.data?.pages[nextIndex]
       if (next?.items?.length) {
         setMessagePageIndex(nextIndex)
         setSelection({ ids: [] })
-      } else if (next) {
+      } else if (next && refreshList) {
         // 游标已经过期。留在本页，重查总数与分页边界，不清空用户的勾选。
         await qc.invalidateQueries({ queryKey: refreshList.queryKey, exact: true })
       }
@@ -3411,8 +3409,6 @@ export function MailPage() {
     setMessageContextMenu(null)
   }
   function openMessageMenuAt(x: number, y: number, message: MailMessage) {
-    // 长按计时器可能在输入关键词前就已启动。
-    if (searchPending || mailListScopeRef.current !== pageRequestScope) return
     if (mailView === "external" && !externalMessagesStoredLocally) return
     setMessageContextMenu({ scope: pageRequestScope, message, x, y })
   }
@@ -4317,20 +4313,6 @@ export function MailPage() {
     </MailMenuBoundary>
   )
 
-  const commandPalette = (
-    <CommandPalette
-      trigger={
-        isMobile && selectedId ? undefined : isMobile || sidebarCollapsed ? "icon" : "sidebar"
-      }
-      disabled={composeOpen}
-      mail={{
-        items: canReadMail && hasMailboxes ? mailMenuItems : [],
-        onOpen: activateSidebarItem,
-        searchInput: canReadMail && hasMailboxes ? searchInput : undefined,
-        onCompose: canComposeMail ? () => openCompose() : undefined,
-      }}
-    />
-  )
   const sidebarContent = (
     <Sidebar collapsible="none" className="h-full w-full border-r border-border/70 bg-sidebar">
       <SidebarHeader
@@ -4659,7 +4641,6 @@ export function MailPage() {
             sidebarCollapsed ? "flex flex-col items-center gap-1" : ""
           )}
         >
-          {commandPalette}
           <Button
             type="button"
             variant="ghost"
@@ -4737,7 +4718,6 @@ export function MailPage() {
     setSendQueueAuditId("")
   }, [mailView, folder, activeMailboxId, selectedExternalAccountId])
 
-  const canResetSearch = pageActionsReady && (debouncedQuery !== "" || mailFilter !== "all")
   const messageEmptyState = messageListError ? (
     <div role="alert">
       <MailEmptyState
@@ -4754,33 +4734,9 @@ export function MailPage() {
   ) : (
     <MailEmptyState
       text={
-        allMessages.length > 0 && hasNextMessagePage
+        allMessages.length > 0
           ? uiText("本页没有符合筛选的邮件，可翻到下一页")
           : uiText(emptyMessage)
-      }
-      action={
-        canResetSearch && (
-          <Button
-            variant="outline"
-            size="sm"
-            type="button"
-            onClick={() => {
-              setQuery("", true)
-              setMailFilter("all")
-              setMessagePageIndex(0)
-              setSelection({ ids: [] })
-              searchInput.current?.focus({ preventScroll: true })
-            }}
-          >
-            {uiText(
-              debouncedQuery
-                ? mailFilter === "all"
-                  ? "清除搜索条件"
-                  : "清除搜索和筛选"
-                : "清除筛选条件"
-            )}
-          </Button>
-        )
       }
       icon={emptyMailIcon(
         mailView,
@@ -4789,7 +4745,6 @@ export function MailPage() {
       )}
     />
   )
-  const searchTerm = pageActionsReady ? debouncedQuery : undefined
   const listSearch = (
     <MailListSearch
       inputRef={searchInput}
@@ -4801,7 +4756,7 @@ export function MailPage() {
     />
   )
   const normalMailLeftPane = (
-    <div data-mail-list className="flex h-full min-h-0 flex-col">
+    <div className="flex h-full min-h-0 flex-col">
       <div className="flex h-full min-h-0 flex-col">
         <div className="relative z-20 shrink-0 px-4 pb-3 pt-3">
           <div className="flex items-center gap-2">{listSearch}</div>
@@ -4871,11 +4826,10 @@ export function MailPage() {
             </div>
           </div>
         </div>
-        <MailListScrollArea busy={searchPending} scope={mailListScope} page={messagePageIndex}>
+        <MailListScrollArea scope={mailListScope} page={messagePageIndex}>
           {messageList.isLoading && <MessageSkeleton />}
           <MessageRows
             messages={displayedMessages}
-            searchTerm={searchTerm}
             selectedId={selectedId}
             selectedIds={selectedIdsOnPage}
             selectionDisabled={selectionDisabled}
@@ -4934,7 +4888,6 @@ export function MailPage() {
         <React.Suspense fallback={<DetailSkeleton />}>
           {detailFailure || (
             <DetailedMessageContent
-              searchTerm={searchTerm}
               message={selected}
               threadMessages={readerThread?.items}
               onSelect={openMessage}
@@ -5215,7 +5168,6 @@ export function MailPage() {
       title={viewTitle}
       hideTitle={isMobile}
       listSearch={listSearch}
-      searchPending={searchPending}
       currentFolder={currentBulkFolder}
       icon={
         mailView === "label" && selectedLabel ? (
@@ -5229,7 +5181,6 @@ export function MailPage() {
         ) : undefined
       }
       messages={displayedMessages}
-      searchTerm={searchTerm}
       pageItemCount={visibleMessages.length}
       total={messageTotalCount}
       selectedIds={selectedIdsOnPage}
@@ -5339,7 +5290,6 @@ export function MailPage() {
       <SidebarProvider className="h-full min-h-0 w-full flex-col">
         {isMobile ? (
           <div className="flex h-full min-h-0 flex-col">
-            {selectedId && commandPalette}
             {!selectedId && (
               <header className="flex min-h-14 shrink-0 flex-wrap items-center gap-2 border-b border-border/70 px-3 py-2">
                 <Sheet open={mobileSidebarOpen} onOpenChange={setMobileSidebarOpen}>
@@ -5373,7 +5323,6 @@ export function MailPage() {
                     viewTitle
                   )}
                 </div>
-                {commandPalette}
                 {canComposeMail && (
                   <Button
                     type="button"
@@ -6222,8 +6171,6 @@ function CompactMailView({
   title,
   hideTitle,
   listSearch,
-  searchPending,
-  searchTerm,
   icon,
   currentFolder,
   messages,
@@ -6300,8 +6247,6 @@ function CompactMailView({
   hideTitle?: boolean
   mailListScope: string
   listSearch: React.ReactNode
-  searchPending: boolean
-  searchTerm?: string
   icon?: React.ReactNode
   currentFolder: string
   messages: MailMessage[]
@@ -6414,7 +6359,6 @@ function CompactMailView({
   if (selectedId) {
     return (
       <CompactMessageDetail
-        searchTerm={searchTerm}
         selected={selected}
         threadMessages={threadMessages}
         loading={detailLoading}
@@ -6455,7 +6399,7 @@ function CompactMailView({
   }
 
   return (
-    <div ref={listRoot} data-mail-list className="flex min-h-0 flex-1 flex-col bg-background">
+    <div ref={listRoot} className="flex min-h-0 flex-1 flex-col bg-background">
       <div className="flex min-h-12 shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border/70 px-2 py-1.5 sm:px-4">
         <div className="flex min-w-0 flex-[1_1_17rem] items-center gap-2 sm:gap-3">
           {pageSelection}
@@ -6533,12 +6477,11 @@ function CompactMailView({
           )}
         </div>
       </div>
-      <MailListScrollArea busy={searchPending} scope={mailListScope} page={pageIndex}>
+      <MailListScrollArea scope={mailListScope} page={pageIndex}>
         {loading && <MessageSkeleton compact />}
         <MessageRows
           compact
           messages={messages}
-          searchTerm={searchTerm}
           selectedId={selectedId}
           selectedIds={selectedIds}
           selectionDisabled={selectionDisabled}

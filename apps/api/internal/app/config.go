@@ -30,8 +30,6 @@ type Config struct {
 	PublicHostname           string
 	PublicBaseURL            string
 	SiteTitle                string
-	DefaultTheme             string
-	AvailableThemes          string
 	// RuleTimezone 是收件规则「日期」条件的解释时区（IANA 名称）。留空跟随进程
 	// 时区；容器里进程时区通常是 UTC，凌晨邮件会被算到前一天。
 	RuleTimezone                    string

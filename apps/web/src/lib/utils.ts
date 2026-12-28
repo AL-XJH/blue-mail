@@ -6,20 +6,35 @@ export function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs))
 }
 
-// Intl.DateTimeFormat 的构造本身就不便宜（要加载 locale 数据）。列表里每行
-// 每次渲染都 new 一个，50 行翻页/勾选时就是几千次构造。按语言+配置缓存。
-const dateFormatters = new Map<string, Intl.DateTimeFormat>()
-const numberFormatters = new Map<string, Intl.NumberFormat>()
-
-function dateFormatter(language: Language, options: Intl.DateTimeFormatOptions) {
-  const key = `${language}|${JSON.stringify(options)}`
-  let formatter = dateFormatters.get(key)
-  if (!formatter) {
-    formatter = new Intl.DateTimeFormat(language, options)
-    dateFormatters.set(key, formatter)
+// 固定格式各自按语言惰性缓存。翻页时不必为每一行重新创建和序列化选项。
+function dateFormat(options: Intl.DateTimeFormatOptions) {
+  const formatters = new Map<Language, Intl.DateTimeFormat>()
+  return (date: Date, language: Language) => {
+    let formatter = formatters.get(language)
+    if (!formatter) {
+      formatter = new Intl.DateTimeFormat(language, options)
+      formatters.set(language, formatter)
+    }
+    return formatter.format(date)
   }
-  return formatter
 }
+
+const monthDay = { month: "2-digit", day: "2-digit" } as const
+const yearMonthDay = { year: "numeric", ...monthDay } as const
+const hourMinute = { hour: "2-digit", minute: "2-digit" } as const
+const listTime = dateFormat({ ...hourMinute, hour12: false })
+const listDay = dateFormat(monthDay)
+const listFullDate = dateFormat(yearMonthDay)
+const shortDateTime = dateFormat({ ...monthDay, ...hourMinute })
+const dateTime = dateFormat({ ...yearMonthDay, ...hourMinute })
+const dateTimeFull = dateFormat({
+  ...yearMonthDay,
+  ...hourMinute,
+  second: "2-digit",
+  hourCycle: "h23",
+})
+
+const numberFormatters = new Map<string, Intl.NumberFormat>()
 
 export function numberFormatter(language: Language, options: Intl.NumberFormatOptions = {}) {
   const key = `${language}|${JSON.stringify(options)}`
@@ -34,56 +49,39 @@ export function numberFormatter(language: Language, options: Intl.NumberFormatOp
 export function formatDate(value: string, language: Language = getInitialLanguage()) {
   const date = new Date(value)
   if (Number.isNaN(date.getTime())) return ""
-  return dateFormatter(language, {
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-  }).format(date)
+  return shortDateTime(date, language)
+}
+
+function sameLocalDay(a: Date, b: Date) {
+  return (
+    a.getFullYear() === b.getFullYear() &&
+    a.getMonth() === b.getMonth() &&
+    a.getDate() === b.getDate()
+  )
 }
 
 export function formatListDate(value: string, language: Language = getInitialLanguage()) {
   const date = new Date(value)
   if (Number.isNaN(date.getTime())) return ""
   const now = new Date()
-  if (date.toDateString() === now.toDateString()) {
-    return dateFormatter(language, {
-      hour: "2-digit",
-      minute: "2-digit",
-      hour12: false,
-    }).format(date)
-  }
-  const yesterday = new Date(now)
-  yesterday.setDate(now.getDate() - 1)
-  if (date.toDateString() === yesterday.toDateString()) {
-    return language.toLowerCase().startsWith("zh") ? "昨天" : "Yesterday"
-  }
-  if (date.getFullYear() === now.getFullYear()) {
-    return dateFormatter(language, { month: "2-digit", day: "2-digit" }).format(date)
-  }
-  return dateFormatter(language, {
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-  }).format(date)
+  if (sameLocalDay(date, now)) return listTime(date, language)
+  const sameYear = date.getFullYear() === now.getFullYear()
+  // 按本地日历回退，跨年与夏令时切换时也能识别昨天。
+  now.setDate(now.getDate() - 1)
+  if (sameLocalDay(date, now)) return language === "en" ? "Yesterday" : "昨天"
+  return sameYear ? listDay(date, language) : listFullDate(date, language)
 }
 
 export function formatDateTime(value: string, language: Language = getInitialLanguage()) {
   const date = new Date(value)
   if (Number.isNaN(date.getTime())) return ""
-  return dateFormatter(language, {
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-  }).format(date)
+  return dateTime(date, language)
 }
 
 export function formatDateTimeFull(value: string, language: Language = getInitialLanguage()) {
   const date = new Date(value)
   if (Number.isNaN(date.getTime())) return ""
-  return dateFormatter(language, {}).format(date)
+  return dateTimeFull(date, language)
 }
 
 export function formatBytes(bytes: number) {
@@ -102,28 +100,47 @@ export function formatBytes(bytes: number) {
   return `${formatter.format(size)} ${units[idx]}`
 }
 
+const charsetAliases: Record<string, string> = {
+  gb2312: "gbk",
+  cp936: "gbk",
+  cp932: "shift_jis",
+  cp950: "big5",
+  cp65001: "utf-8",
+  "x-gbk": "gbk",
+  "euc-cn": "gbk",
+  "shift-jis": "shift_jis",
+  sjis: "shift_jis",
+  "windows-31j": "shift_jis",
+  "ks_c_5601-1987": "euc-kr",
+  ksc5601: "euc-kr",
+  "windows-949": "euc-kr",
+  "iso-8859-1": "windows-1252",
+}
+
+// 仅以浏览器认可的标准编码名复用解码器，不保留来自邮件的任意标签、原文或结果。
+const headerDecoders = new Map<string, TextDecoder>()
+
+function decodeHeaderBytes(charset: string, decoded: string) {
+  let decoder = headerDecoders.get(charset)
+  if (!decoder) {
+    decoder = new TextDecoder(charset, { fatal: true })
+    headerDecoders.set(decoder.encoding, decoder)
+  }
+  const bytes = new Uint8Array(decoded.length)
+  for (let i = 0; i < decoded.length; i++) bytes[i] = decoded.charCodeAt(i)
+  // 每个编码词独立解码，不在相邻词或不同邮件间续接多字节字符。
+  return decoder.decode(bytes)
+}
+
 /**
  * Normalize charset aliases to canonical names supported by the browser's TextDecoder.
  * Only contains aliases that differ from their canonical name — standard names like
  * "gb18030", "big5", "euc-kr" are passed through directly to TextDecoder.
  */
 function normalizeCharset(charset: string): string {
-  const c = charset.toLowerCase().trim()
-  const aliases: Record<string, string> = {
-    gb2312: "gbk",
-    "x-gbk": "gbk",
-    "euc-cn": "gbk",
-    "shift-jis": "shift_jis",
-    sjis: "shift_jis",
-    "windows-31j": "shift_jis",
-    "ks_c_5601-1987": "euc-kr",
-    ksc5601: "euc-kr",
-    "windows-949": "euc-kr",
-    "iso-8859-1": "windows-1252",
-  }
-  const mapped = aliases[c]
-  if (mapped) return mapped
-  // cpXXX / cpXXX windows code pages: cp936→windows-936, cp943→windows-943, etc.
+  // 带语言标识的编码词形如 UTF-8*zh，TextDecoder 只接受字符集部分。
+  const c = charset.split("*", 1)[0].toLowerCase().trim()
+  if (Object.hasOwn(charsetAliases, c)) return charsetAliases[c]
   if (/^cp\d+$/.test(c)) return "windows-" + c.slice(2)
   return c
 }
@@ -137,38 +154,36 @@ function normalizeCharset(charset: string): string {
  */
 export function decodeMimeHeader(value: string): string {
   if (!value || !value.includes("=?")) return value
-  // RFC 2047 §6.2: ignore whitespace between adjacent encoded words.
-  const collapsed = value.replace(/(\?=)\s+(=\?)/g, "$1$2")
-  return collapsed.replace(
-    /=\?([^?]+)\?([bBqQ])\?([^?]*)\?=/g,
-    (_match, charset, encoding, encoded) => {
-      try {
-        const lowerEncoding = String(encoding).toLowerCase()
-        let decoded: string
-        if (lowerEncoding === "b") {
-          const sanitized = encoded.replace(/\s+/g, "")
-          const padded = sanitized + "=".repeat((4 - (sanitized.length % 4)) % 4)
-          decoded = atob(padded)
-        } else {
-          decoded = encoded
-            .replace(/_/g, " ")
-            .replace(/=([0-9a-fA-F]{2})/g, (_m: string, hex: string) =>
-              String.fromCharCode(parseInt(hex, 16))
-            )
-        }
-        const bytes = new Uint8Array(Array.from(decoded, (ch) => ch.charCodeAt(0)))
-        const normalized = normalizeCharset(charset) || "utf-8"
-        // HZ is a 7-bit escape encoding (~{...~}); decoding it as GBK would leak
-        // the markers into the text. TextDecoder maps this label to the
-        // "replacement" encoding, so treat it as unsupported and keep the raw word.
-        if (normalized === "hz-gb-2312") return _match
-        const decoder = new TextDecoder(normalized)
-        return decoder.decode(bytes)
-      } catch {
-        return _match
+  let result = ""
+  let cursor = 0
+  for (const match of value.matchAll(/=\?([^?\s]+)\?([bBqQ])\?([^?]+)\?=/g)) {
+    const [word, charset, encoding, encoded] = match
+    let text: string
+    try {
+      let decoded: string
+      if (encoding.toLowerCase() === "b") {
+        const sanitized = encoded.replace(/\s+/g, "")
+        decoded = atob(sanitized + "=".repeat((4 - (sanitized.length % 4)) % 4))
+      } else {
+        if (/=(?![0-9a-f]{2})|[^\x20-\x7e]/i.test(encoded)) continue
+        decoded = encoded
+          .replace(/_/g, " ")
+          .replace(/=([0-9a-f]{2})/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)))
       }
+      const normalized = normalizeCharset(charset)
+      if (normalized === "hz-gb-2312") continue
+      text = decodeHeaderBytes(normalized, decoded)
+    } catch {
+      // 保留原始编码词与两侧的分隔符，继续尝试后面的合法部分。
+      continue
     }
-  )
+    // 仅在相邻的两个编码词都成功解码时忽略折行空白。
+    const gap = value.slice(cursor, match.index)
+    if (cursor === 0 || !/^[ \t\r\n]*$/.test(gap)) result += gap
+    result += text
+    cursor = match.index + word.length
+  }
+  return result + value.slice(cursor)
 }
 
 interface LabelColorStyle {

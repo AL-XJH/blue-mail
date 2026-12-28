@@ -1,58 +1,285 @@
 const THEME_TRANSITION_MS = 180
+const THEME_KEY = "blue-mail:theme"
 let themeTimer: number | undefined
-let themeFrame: number | undefined
 
-export function getInitialTheme() {
+// 部分浏览器仍能读到旧值，但拒绝写入。此时切换路由也要保留本页的选择。
+type Pending = { value: string; base: string | null | undefined }
+const unsaved = new Map<string, Pending>()
+function readStorage(key: string) {
   try {
-    return (
-      localStorage.getItem("blue-mail:theme") === "dark" ||
-      document.documentElement.classList.contains("dark")
-    )
+    return window.localStorage.getItem(key)
   } catch {
-    // 存储被禁用（如 Safari 隐私模式）时按当前 DOM 状态判断，别让渲染期抛错白屏。
-    return document.documentElement.classList.contains("dark")
+    return undefined
   }
 }
 
-export function applyTheme(dark: boolean, animated = false) {
+// 外观选项合存在一个键中。另一标签页只改了部分字段时，
+// 保留本页其余改动；同一字段冲突以较新的存储值为准。
+function mergePending(key: string, pending: Pending, raw: string | null) {
+  if (pending.base === undefined || raw === pending.base) return pending.value
+  if (key !== APPEARANCE_KEY || raw === null) return raw
+  const base = parseAppearance(pending.base)
+  const local = parseAppearance(pending.value)
+  const latest = parseAppearance(raw)
+  return serializeAppearance({
+    palette: latest.palette === base.palette ? local.palette : latest.palette,
+    shape: latest.shape === base.shape ? local.shape : latest.shape,
+    contrast: latest.contrast === base.contrast ? local.contrast : latest.contrast,
+    motion: latest.motion === base.motion ? local.motion : latest.motion,
+  })
+}
+
+// 渲染时只读快照。挂载、历史恢复和跨标签页通知时，再确认已落盘或被覆盖的字段，
+// 避免远端值改回原值后，之前已解决的冲突再次出现。
+type Sync = { changedKey?: string | null }
+let lastAppearance: string | null | undefined
+function readPreference(key: string, sync?: Sync) {
+  const pending = unsaved.get(key)
+  const raw = readStorage(key)
+  if (sync && key === APPEARANCE_KEY && raw !== undefined) lastAppearance = raw
+  if (!pending || raw === undefined) return pending?.value ?? raw
+  // clear 通知也可能晚于本页编辑。有基准时按实际存储变化合并，只有无基准时才依赖通知。
+  const reset =
+    pending.base === undefined && (sync?.changedKey === null || sync?.changedKey === key)
+  const value = reset ? raw : mergePending(key, pending, raw)
+  if (sync) {
+    if (value === raw || value === null) unsaved.delete(key)
+    else if (pending.base !== undefined) unsaved.set(key, { value, base: raw })
+  }
+  return value
+}
+
+function savePreference(key: string, value: string, base?: string | null) {
+  try {
+    window.localStorage.setItem(key, value)
+    if (key === APPEARANCE_KEY) lastAppearance = value
+    unsaved.delete(key)
+    return true
+  } catch {
+    const raw = base === undefined ? readStorage(key) : base
+    unsaved.set(key, { value, base: raw === undefined ? unsaved.get(key)?.base : raw })
+    return false
+  }
+}
+
+// 只重试仍未写入的项，以免把另一标签页刚修改的其他偏好覆盖掉。
+export function retryThemePreferences() {
+  for (const [key, pending] of unsaved) {
+    const raw = readStorage(key)
+    // 读取失败时既不能盲写旧值，也不能丢掉上次可读时的合并基准。
+    if (raw === undefined) continue
+    const value = mergePending(key, pending, raw)
+    if (value === null || value === raw) unsaved.delete(key)
+    else savePreference(key, value, raw)
+  }
+  return unsaved.size === 0
+}
+
+export function getInitialTheme() {
+  return parseTheme(readPreference(THEME_KEY))
+}
+
+function parseTheme(saved: string | null | undefined) {
+  // 删掉偏好后恢复首帧默认值。只有读取失败才沿用当前页面的模式。
+  return saved === undefined
+    ? document.documentElement.classList.contains("dark")
+    : saved === "dark"
+}
+
+function finishThemeTransition() {
+  if (themeTimer === undefined) return
+  window.clearTimeout(themeTimer)
   const root = document.documentElement
-  const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches
-  const updateTheme = () => {
-    root.classList.toggle("dark", dark)
-    root.style.colorScheme = dark ? "dark" : "light"
-    try {
-      localStorage.setItem("blue-mail:theme", dark ? "dark" : "light")
-    } catch {
-      /* 存储被禁用时只保留当前会话内的主题 */
-    }
-  }
+  root.classList.remove("theme-transition")
+  root.style.removeProperty("--theme-fade-bg")
+  themeTimer = undefined
+}
 
-  // 先取消上一轮尚未执行的帧和定时器，避免同一帧内重复调用互相覆盖引用。
-  if (themeFrame !== undefined) {
-    window.cancelAnimationFrame(themeFrame)
-    themeFrame = undefined
-  }
-  if (themeTimer !== undefined) {
-    window.clearTimeout(themeTimer)
-    themeTimer = undefined
-  }
+export function prefersReducedMotion() {
+  return (
+    document.documentElement.dataset.motion === "reduce" ||
+    window.matchMedia?.("(prefers-reduced-motion: reduce)").matches === true
+  )
+}
 
-  if (!animated || reduceMotion) {
-    root.classList.remove("theme-transition")
-    root.style.removeProperty("--theme-fade-bg")
-    updateTheme()
+function renderTheme(dark: boolean, animated = false, preserveTransition = false) {
+  const root = document.documentElement
+  const scheme = dark ? "dark" : "light"
+  const unchanged = root.classList.contains("dark") === dark && root.style.colorScheme === scheme
+  if (unchanged && preserveTransition) return
+  finishThemeTransition()
+
+  if (unchanged) return
+  if (animated && !prefersReducedMotion()) {
+    // 先读取旧背景触发样式计算。只延迟清理动画，路由切换和刷新立即可见新主题。
+    root.style.setProperty("--theme-fade-bg", getComputedStyle(document.body).backgroundColor)
+    root.classList.add("theme-transition")
+    themeTimer = window.setTimeout(finishThemeTransition, THEME_TRANSITION_MS)
+  }
+  root.classList.toggle("dark", dark)
+  root.style.colorScheme = scheme
+}
+
+export function applyTheme(dark: boolean, animated = false) {
+  renderTheme(dark, animated)
+  return savePreference(THEME_KEY, dark ? "dark" : "light")
+}
+
+// 与 public/theme-boot.js 的首帧白名单保持一致。
+const APPEARANCE_KEY = "blue-mail:appearance"
+export const palettes = [
+  "blue",
+  "jade",
+  "violet",
+  "clay",
+  "amber",
+  "rose",
+  "lagoon",
+  "graphite",
+] as const
+export const shapes = ["classic", "soft", "raised", "flat"] as const
+export type Appearance = {
+  palette: (typeof palettes)[number]
+  shape: (typeof shapes)[number]
+  contrast?: "more"
+  motion?: "reduce"
+}
+export const defaultAppearance: Appearance = { palette: "blue", shape: "classic" }
+
+export function getAppearance(): Appearance {
+  return parseAppearance(readPreference(APPEARANCE_KEY))
+}
+
+function parseAppearance(raw: string | null | undefined): Appearance {
+  // 读取临时被拒时保留首帧或上次成功应用的样式。null 则表示偏好已被删除。
+  const { dataset } = document.documentElement
+  const [palette, shape, contrast, motion] =
+    raw === undefined
+      ? [dataset.palette, dataset.shape, dataset.contrast, dataset.motion]
+      : (raw ?? "").split(":")
+  return {
+    palette: palettes.find((name) => name === palette) ?? defaultAppearance.palette,
+    ...(contrast === "more" && { contrast }),
+    ...(motion === "reduce" && { motion }),
+    shape: shapes.find((name) => name === shape) ?? defaultAppearance.shape,
+  }
+}
+
+function renderAppearance({ palette, shape, contrast, motion }: Appearance) {
+  const { dataset } = document.documentElement
+  if (dataset.palette !== palette) dataset.palette = palette
+  if (dataset.shape !== shape) dataset.shape = shape
+  if (motion) finishThemeTransition()
+  if (dataset.motion !== motion) {
+    if (motion) dataset.motion = motion
+    else delete dataset.motion
+  }
+  if (dataset.contrast !== contrast) {
+    if (contrast) dataset.contrast = contrast
+    else delete dataset.contrast
+  }
+}
+
+function serializeAppearance(next: Appearance) {
+  // 默认保持旧格式。第四段启用时保留第三段空位，旧版仍可按位置读取。
+  const preset = [next.palette, next.shape].join(":")
+  if (next.motion) return [preset, next.contrast ?? "", next.motion].join(":")
+  return next.contrast ? preset + ":more" : preset
+}
+
+// 只改一个字段时必须先读到完整偏好。读取被拒时仅预览，并沿用首次编辑前的
+// 基准，避免直接写入或稍后重试时覆盖其他标签页对不同字段的修改。
+export function patchAppearance(patch: Partial<Appearance>) {
+  const raw = readStorage(APPEARANCE_KEY)
+  const pending = unsaved.get(APPEARANCE_KEY)
+  const snapshot =
+    pending && raw !== undefined
+      ? mergePending(APPEARANCE_KEY, pending, raw)
+      : (pending?.value ?? raw)
+  const current = parseAppearance(snapshot)
+  const next = { ...current, ...patch }
+  const value = serializeAppearance(next)
+  renderAppearance(next)
+  if (raw !== undefined) return savePreference(APPEARANCE_KEY, value, raw)
+  // 脚本首帧之后存储就不可读时，只能以当时的根元素为基准。
+  let base = lastAppearance
+  if (pending) base = pending.base
+  else if (base === undefined) {
+    const initial = serializeAppearance(current)
+    base = initial === serializeAppearance(defaultAppearance) ? null : initial
+  }
+  unsaved.set(APPEARANCE_KEY, { value, base })
+  return false
+}
+
+export function applyAppearance(next: Appearance) {
+  renderAppearance(next)
+  return savePreference(APPEARANCE_KEY, serializeAppearance(next))
+}
+
+export function getThemePreferences() {
+  return readThemePreferences()
+}
+
+function readThemePreferences(sync?: Sync) {
+  return {
+    appearance: parseAppearance(readPreference(APPEARANCE_KEY, sync)),
+    dark: parseTheme(readPreference(THEME_KEY, sync)),
+    saved: !unsaved.size,
+  }
+}
+
+// 另一项偏好可能已由其他标签页改写，但 storage 事件尚未到达。控件和页面
+// 使用同一份快照，重复通知也不应提前结束刚启动的模式过渡。
+export function syncThemePreferences(sync: Sync = {}) {
+  const next = readThemePreferences(sync)
+  renderAppearance(next.appearance)
+  renderTheme(next.dark, false, true)
+  return next
+}
+
+type AppearanceListener = (next: ReturnType<typeof getThemePreferences>) => void
+const watchers = new Set<{ onChange?: AppearanceListener }>()
+
+// 全局组件与后台同时挂载时，共用一次存储读取与根元素更新。邮件与个人设置页
+// 自行管理深色开关，离开后台后仅跟随外观选项。
+function syncAppearance(sync: Sync) {
+  let next: ReturnType<typeof getThemePreferences> | undefined
+  for (const { onChange } of watchers) {
+    if (onChange) onChange((next ??= syncThemePreferences(sync)))
+  }
+  if (!next) renderAppearance(parseAppearance(readPreference(APPEARANCE_KEY, sync)))
+}
+
+function onPageShow() {
+  syncAppearance({})
+}
+
+function onStorage(event: StorageEvent) {
+  const { key } = event
+  if (key !== null && key !== APPEARANCE_KEY && key !== THEME_KEY) return
+  if (key === THEME_KEY && !Array.from(watchers).some(({ onChange }) => onChange)) return
+  try {
+    const storage = window.localStorage
+    if (event.storageArea && event.storageArea !== storage) return
+  } catch {
     return
   }
+  syncAppearance({ changedKey: key })
+}
 
-  root.style.setProperty("--theme-fade-bg", getComputedStyle(document.body).backgroundColor)
-  root.classList.add("theme-transition")
-  themeFrame = requestAnimationFrame(() => {
-    themeFrame = undefined
-    updateTheme()
-    themeTimer = window.setTimeout(() => {
-      root.classList.remove("theme-transition")
-      root.style.removeProperty("--theme-fade-bg")
-      themeTimer = undefined
-    }, THEME_TRANSITION_MS)
-  })
+export function watchAppearance(onChange?: AppearanceListener) {
+  const watcher = { onChange }
+  watchers.add(watcher)
+  if (watchers.size === 1) {
+    window.addEventListener("storage", onStorage)
+    window.addEventListener("pageshow", onPageShow)
+  }
+  if (onChange) onChange(syncThemePreferences())
+  else if (watchers.size === 1) syncAppearance({})
+  return () => {
+    if (!watchers.delete(watcher) || watchers.size) return
+    window.removeEventListener("storage", onStorage)
+    window.removeEventListener("pageshow", onPageShow)
+  }
 }

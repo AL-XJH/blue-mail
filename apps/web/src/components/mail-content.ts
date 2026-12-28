@@ -359,26 +359,6 @@ function elementPlainText(root: Element) {
   return parts.join("").trim()
 }
 
-// 只在用户打开正文查找时提取 HTML 文本。使用净化后的惰性文档，绝不把邮件
-// 节点挂到主页面，也不依赖 iframe 的加载状态或远程图片设置。
-export function searchableMailHtml(html: string) {
-  const options = {
-    WHOLE_DOCUMENT: false,
-    RETURN_DOM: true,
-    FORBID_TAGS: ["style", "script", "template", "noscript"],
-  }
-  const clean: unknown = DOMPurify.sanitize(html, options)
-  const body =
-    typeof clean === "string" ? new DOMParser().parseFromString(clean, "text/html").body : clean
-  if (!(body instanceof Element)) return ""
-  body
-    .querySelectorAll("[hidden], style, script, template, noscript")
-    .forEach((node) => node.remove())
-  // 复制表格内容时保留列边界，避免相邻的金额和账号拼成一串数字。
-  body.querySelectorAll("td + td, th + td, td + th, th + th").forEach((cell) => cell.before("\t"))
-  return elementPlainText(body)
-}
-
 // Only fold our own recognizable reply header, not arbitrary blockquotes (which
 // may be the actual message). Legacy replies used plain paragraphs with `>`.
 function foldMailQuotes(doc: Document, language: Language) {

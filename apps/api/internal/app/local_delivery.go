@@ -857,7 +857,6 @@ func (a *App) completeLocalDelivery(ctx context.Context, id, token string, attem
 		a.recordLocalDeliveryEvent(ctx, id, sourceID, msg.MessageID, recipients, "delivered", "")
 	}
 	a.applyInboundControls(ctx, messageID, target, msg.From, msg.Subject)
-	a.maybeReplyVacation(ctx, messageID, msg, address, owner)
 	return nil
 }
 

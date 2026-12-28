@@ -308,33 +308,3 @@ func TestVerificationCodeBodySubjectBoundary(t *testing.T) {
 		}
 	}
 }
-
-func TestVerificationCodeKeepsAddressAndURLDigitsOutOfBadges(t *testing.T) {
-	for _, body := range []string{
-		"Your verification code was sent to 123456@example.org",
-		"OTP sent to abc12+tag@example.org",
-		"OTP for user@foo-123456.org",
-		"123456@example.org requested a sign-in code",
-		"Enter the code to verify your account 123456@example.org",
-		"Visit https://example.org/?otp=123456",
-		"Visit https://example.org/?login-otp=123456",
-		"OTP: https://example.org/v/654321",
-		"https://example.org/?otp=123456\n\n654321",
-		"Write to otp@example.org\n\n654321",
-	} {
-		if got := extractVerificationCode("Login code: 765432", body); got != "765432" {
-			t.Errorf("%q got %q", body, got)
-		}
-	}
-	for _, tc := range []struct{ body, want string }{
-		{"你好，a@example.org，验证码=857149", "857149"}, {"验证码=857149", "857149"}, {"verification code-1234", "1234"}, {"Your code is 482913", "482913"},
-		{"Your verification code: 482913,contact user@example.org", "482913"},
-		{"Error code 5001. Your login code is 876543", "876543"},
-		{"OTP 123456@example.org, 543210", "543210"},
-		{"Your discount code is 653279", ""}, {"OTP: order=123456", ""},
-	} {
-		if got := extractVerificationCode("", tc.body); got != tc.want {
-			t.Errorf("%q got %q want %q", tc.body, got, tc.want)
-		}
-	}
-}

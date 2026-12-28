@@ -18,7 +18,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/mail"
 	"strconv"
 	"strings"
 	"time"
@@ -109,18 +108,7 @@ func (a *App) migrateTelegramWebhookSecrets(ctx context.Context) error {
 }
 
 type telegramChat struct {
-	ID       int64  `json:"id"`
-	Username string `json:"username"`
-}
-
-// Bot API 只允许通过 @用户名向群组或频道投递。私聊用户的同名 username
-// 不能代替绑定的目标。老推送保存的是配置值，新推送保存实际的数字 ID。
-func (chat telegramChat) matches(target string) bool {
-	if chat.ID < 0 && chat.Username != "" && strings.HasPrefix(target, "@") {
-		return strings.EqualFold(target, "@"+chat.Username)
-	}
-	id, err := strconv.ParseInt(target, 10, 64)
-	return err == nil && id != 0 && id == chat.ID
+	ID int64 `json:"id"`
 }
 
 type telegramReplyTo struct {
@@ -335,7 +323,7 @@ func (a *App) handleTelegramWebhook(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// handleTelegramCallback 处理展开、翻页、摘要和返回。
+// handleTelegramCallback 处理预览 / 摘要 / 返回三个按钮。
 func (a *App) handleTelegramCallback(ctx context.Context, settings telegramSettingsRecord, cb *telegramCallbackQuery) {
 	token, err := a.decryptNotificationSecret(settings.BotTokenCiphertext)
 	if err != nil || cb.Message == nil {
@@ -343,86 +331,62 @@ func (a *App) handleTelegramCallback(ctx context.Context, settings telegramSetti
 	}
 	chatID := strconv.FormatInt(cb.Message.Chat.ID, 10)
 	action, outboxID, ok := strings.Cut(strings.TrimSpace(cb.Data), ":")
-	page := 1
-	if strings.HasPrefix(action, "p") && action != "p" {
-		n, err := strconv.ParseUint(action[1:], 10, 31)
-		if err != nil || n < 2 {
-			a.answerTelegramCallback(ctx, token, cb.ID, "")
-			return
-		}
-		action, page = "p", int(n)
-	}
-	if !ok || outboxID == "" || len(cb.Data) > 64 || (action != "p" && action != "l" && action != "s") {
+	if !ok || outboxID == "" {
 		a.answerTelegramCallback(ctx, token, cb.ID, "")
 		return
 	}
 	// 先 ack 再查库：Telegram 的按钮转圈要等 answerCallbackQuery，查库和编辑
 	// 必须发生在转圈消失之后，否则一次出网抖动就卡到 10s。
 	a.answerTelegramCallback(ctx, token, cb.ID, "")
-	if !cb.Message.Chat.matches(settings.ChatID) || cb.Message.MessageID <= 0 {
-		return
-	}
-	card, payload, err := a.telegramOutboxContent(ctx, settings, outboxID, cb.Message.Chat, cb.Message.MessageID)
+	card, body, payload, err := a.telegramOutboxContent(ctx, settings.UserID, outboxID)
 	if err != nil {
 		a.sendTelegramPlain(ctx, token, chatID, "这条推送已经找不到了")
 		return
 	}
-	var text string
-	var markup map[string]any
-	asHTML := false
+	back := map[string]any{"inline_keyboard": [][]map[string]any{
+		{{"text": "返回", "callback_data": "l:" + outboxID}},
+		{{"text": "打开邮件", "url": payload.URL}},
+	}}
 	switch action {
 	case "p":
-		var pages int
-		text, pages = telegramPreviewPage(payload, page)
-		asHTML = payload.hasTelegramCardHeader()
-		if page > pages {
-			return
+		text := telegramPreviewText(payload, body)
+		markup := map[string]any{"inline_keyboard": [][]map[string]any{
+			{{"text": "返回", "callback_data": "l:" + outboxID}},
+		}}
+		if payload.URL != "" {
+			markup = back
 		}
-		markup = telegramExpandedMarkup(payload.URL, outboxID, page, pages)
+		if err := a.editTelegramMessage(ctx, token, chatID, cb.Message.MessageID, text, markup); err != nil {
+			a.log.Warn("Telegram callback edit failed", "action", action, "outbox", outboxID, "error", err)
+		}
 	case "l":
-		asHTML = telegramLooksLikeHTML(card)
-		text, markup = card, telegramReplyMarkup(payload, outboxID, payload.Code != "", a.telegramSummaryConfigured())
+		if err := a.editTelegramMessage(ctx, token, chatID, cb.Message.MessageID, card, telegramReplyMarkup(payload, outboxID, payload.Code != "", a.telegramSummaryConfigured())); err != nil {
+			a.log.Warn("Telegram callback edit failed", "action", action, "outbox", outboxID, "error", err)
+		}
 	case "s":
 		if !a.telegramSummaryConfigured() {
 			a.sendTelegramPlain(ctx, token, chatID, "没有配置 AI 摘要")
 			return
 		}
-		summary, err := a.telegramSummarize(ctx, payload.Body)
+		summary, err := a.telegramSummarize(ctx, body)
 		if err != nil {
 			// 回调已经 ack，不能再 answer 第二次（Telegram 会拒绝过期查询），
 			// 单独发一条提示，原卡片保持不动。
 			a.sendTelegramPlain(ctx, token, chatID, "摘要失败，请稍后再试。")
 			return
 		}
-		text = "摘要\n" + telegramCardDivider + "\n" + summary
-		markup = telegramExpandedMarkup(payload.URL, outboxID, 1, 1)
-	}
-	if err := a.editTelegramMessage(ctx, token, chatID, cb.Message.MessageID, text, asHTML, markup); err != nil {
-		a.log.Warn("Telegram callback edit failed", "action", action, "outbox", outboxID, "error", err)
-	}
-}
-
-func telegramExpandedMarkup(url, outboxID string, page, pages int) map[string]any {
-	button := func(label string, target int) map[string]any {
-		action := "p" // 兼容已经发出的「展开」按钮。
-		if target > 1 {
-			action += strconv.Itoa(target)
+		text := telegramTruncateRunes("摘要\n"+telegramCardDivider+"\n"+summary, 4000)
+		markup := map[string]any{"inline_keyboard": [][]map[string]any{
+			{{"text": "返回", "callback_data": "l:" + outboxID}},
+		}}
+		if payload.URL != "" {
+			markup = back
 		}
-		return map[string]any{"text": label, "callback_data": action + ":" + outboxID}
+		if err := a.editTelegramMessage(ctx, token, chatID, cb.Message.MessageID, text, markup); err != nil {
+			a.log.Warn("Telegram callback edit failed", "action", action, "outbox", outboxID, "error", err)
+		}
+	default:
 	}
-	row := []map[string]any{}
-	if page > 1 {
-		row = append(row, button("上一页", page-1))
-	}
-	row = append(row, map[string]any{"text": "返回", "callback_data": "l:" + outboxID})
-	if page < pages {
-		row = append(row, button("下一页", page+1))
-	}
-	rows := [][]map[string]any{row}
-	if url != "" {
-		rows = append(rows, []map[string]any{{"text": "打开邮件", "url": url}})
-	}
-	return map[string]any{"inline_keyboard": rows}
 }
 
 // telegramReplyOutboxTarget 用用户回复的那条推送找回原邮件。先按 Telegram
@@ -450,24 +414,11 @@ func (a *App) telegramReplyOutboxTarget(ctx context.Context, userID, chatID stri
 	return mailboxID, messageID, nil
 }
 
-// RFC 5322 §3.6.4：回信的直接父级是被回复的邮件。原信无 References
-// 且仅有一个 In-Reply-To 时，才用它补齐祖先。
-func telegramReplyHeaders(originalID, parent, references string) (string, string) {
-	id := formatMessageIDHeader(originalID)
-	refs := normalizeReferencesHeader(references)
-	if refs == "" {
-		if parents := messageIDList(parent); len(parents) == 1 {
-			refs = formatMessageIDHeader(parents[0])
-		}
-	}
-	return id, normalizeReferencesHeader(refs + " " + id)
-}
-
 // handleTelegramReply 把「回复推送消息」变成回信：用 outbox 里记下的
 // chat_id + telegram_message_id 找回原邮件，走与网页端相同的发信路径。
 func (a *App) handleTelegramReply(ctx context.Context, settings telegramSettingsRecord, msg *telegramIncomingMessage) {
 	text := strings.TrimSpace(msg.Text)
-	if text == "" || msg.ReplyToMessage == nil || msg.ReplyToMessage.MessageID <= 0 || !msg.Chat.matches(settings.ChatID) {
+	if text == "" || msg.ReplyToMessage == nil {
 		return
 	}
 	token, err := a.decryptNotificationSecret(settings.BotTokenCiphertext)
@@ -482,7 +433,7 @@ func (a *App) handleTelegramReply(ctx context.Context, settings telegramSettings
 		return
 	}
 	user, err := a.userByID(ctx, settings.UserID)
-	if err != nil || !canReceiveTelegramMail(user) || !userHasPermission(user, PermissionMailSend) {
+	if err != nil || user.Disabled || !userHasPermission(user, PermissionMailSend) {
 		a.sendTelegramPlain(ctx, token, chatID, "当前账号没有发信权限，无法回复。")
 		return
 	}
@@ -491,25 +442,16 @@ func (a *App) handleTelegramReply(ctx context.Context, settings telegramSettings
 		a.sendTelegramPlain(ctx, token, chatID, "原邮箱已不存在，无法回复。")
 		return
 	}
-	// 地址与会话头必须来自推送所属邮箱里的同一封原信。
-	var fromAddr, replyTo, subject, originalID, parent, references string
-	if err := a.db.QueryRowContext(ctx, `SELECT from_addr,COALESCE(reply_to,''),subject,message_id,
-		COALESCE(in_reply_to,''),COALESCE(msg_references,'') FROM messages WHERE id=? AND mailbox_id=?`,
-		messageID, mailbox.ID).Scan(&fromAddr, &replyTo, &subject, &originalID, &parent, &references); err != nil {
+	var fromAddr, subject string
+	if err := a.db.QueryRowContext(ctx, `SELECT from_addr,subject FROM messages WHERE id=?`, messageID).Scan(&fromAddr, &subject); err != nil {
 		a.sendTelegramPlain(ctx, token, chatID, "原邮件已不存在，无法回复。")
 		return
 	}
-	if strings.TrimSpace(replyTo) != "" {
-		fromAddr = replyTo
-	}
-	// 单人回复不能猜测列表中的收件人，也不能在 Reply-To 损坏时改投 From。
-	address, err := mail.ParseAddress(strings.TrimSpace(fromAddr))
-	if err != nil || strings.ContainsAny(fromAddr, "\r\n") {
-		a.sendTelegramPlain(ctx, token, chatID, "无法确定唯一的回复地址，请在网页端核对收件人。")
+	_, inReplyTo, references, err := a.messageThreadingHeaders(ctx, messageID)
+	if err != nil {
+		a.sendTelegramPlain(ctx, token, chatID, "读取原邮件头失败，无法回复。")
 		return
 	}
-	recipient := normalizeRecipientAddress(address.Address)
-	inReplyTo, references := telegramReplyHeaders(originalID, parent, references)
 	replySubject := strings.TrimSpace(subject)
 	if !strings.HasPrefix(strings.ToLower(replySubject), "re:") {
 		replySubject = "Re: " + replySubject
@@ -517,7 +459,7 @@ func (a *App) handleTelegramReply(ctx context.Context, settings telegramSettings
 	_, err = a.sendMailWithSource(ctx, user, mailbox, mailComposeInput{
 		MailboxID:  mailbox.ID,
 		From:       mailbox.Address,
-		To:         []string{recipient},
+		To:         []string{fromAddr},
 		Subject:    replySubject,
 		Text:       text,
 		InReplyTo:  inReplyTo,
@@ -528,34 +470,18 @@ func (a *App) handleTelegramReply(ctx context.Context, settings telegramSettings
 		a.sendTelegramPlain(ctx, token, chatID, "回复失败："+err.Error())
 		return
 	}
-	a.sendTelegramPlain(ctx, token, chatID, "已回复 "+recipient)
+	a.sendTelegramPlain(ctx, token, chatID, "已回复 "+fromAddr)
 }
 
 // telegramOutboxContent 取推送卡片、完整正文与 payload，供预览/返回复用。
-func (a *App) telegramOutboxContent(ctx context.Context, settings telegramSettingsRecord, outboxID string, chat telegramChat, messageID int64) (string, telegramNotificationPayload, error) {
-	var raw, target string
-	// 在按钮应答之后复核设置、邮箱归属及投递回执。旧版没有回执时仍校验当前聊天。
-	err := a.db.QueryRowContext(ctx, `SELECT o.payload_json,o.chat_id FROM telegram_notification_outbox o
-		JOIN telegram_notification_settings s ON s.user_id=o.user_id
-		JOIN mailboxes mb ON mb.id=o.mailbox_id AND mb.user_id=o.user_id
-		JOIN domains d ON d.id=mb.domain_id
-		WHERE o.id=? AND o.user_id=? AND (o.telegram_message_id=0 OR o.telegram_message_id=?)
-		AND s.enabled=1 AND s.webhook_secret=? AND s.chat_id=? AND s.bot_token_ciphertext=?
-		AND mb.status='active' AND d.status='active'`,
-		outboxID, settings.UserID, messageID, settings.WebhookSecret, settings.ChatID, settings.BotTokenCiphertext).Scan(&raw, &target)
-	if err != nil {
-		return "", telegramNotificationPayload{}, err
-	}
-	if target != "" && !chat.matches(target) {
-		return "", telegramNotificationPayload{}, sql.ErrNoRows
-	}
-	user, err := a.userByID(ctx, settings.UserID)
-	if err != nil || !canReceiveTelegramMail(user) {
-		return "", telegramNotificationPayload{}, sql.ErrNoRows
+func (a *App) telegramOutboxContent(ctx context.Context, userID, outboxID string) (string, string, telegramNotificationPayload, error) {
+	var raw string
+	if err := a.db.QueryRowContext(ctx, `SELECT payload_json FROM telegram_notification_outbox WHERE id=? AND user_id=?`, outboxID, userID).Scan(&raw); err != nil {
+		return "", "", telegramNotificationPayload{}, err
 	}
 	var payload telegramNotificationPayload
 	if err := json.Unmarshal([]byte(raw), &payload); err != nil {
-		return "", payload, err
+		return "", "", payload, err
 	}
 	card := payload.Text
 	if len(payload.Parts) > 0 {
@@ -564,7 +490,7 @@ func (a *App) telegramOutboxContent(ctx context.Context, settings telegramSettin
 	if strings.TrimSpace(card) == "" {
 		card = telegramCardText(payload.Subject, payload.From, payload.FromAddress, payload.Mailbox, payload.SentAt)
 	}
-	return card, payload, nil
+	return card, payload.Body, payload, nil
 }
 
 func (a *App) telegramSummaryConfigured() bool {
@@ -629,57 +555,33 @@ func (a *App) telegramSummarize(ctx context.Context, body string) (string, error
 	return out, nil
 }
 
-func (payload telegramNotificationPayload) hasTelegramCardHeader() bool {
-	return strings.TrimSpace(payload.Subject) != "" || strings.TrimSpace(payload.From) != ""
+func telegramPreviewText(payload telegramNotificationPayload, body string) string {
+	if strings.TrimSpace(payload.Subject) == "" && strings.TrimSpace(payload.From) == "" {
+		text := strings.TrimSpace(payload.Text)
+		if body = strings.TrimSpace(body); body != "" {
+			text += "\n\n" + body
+		}
+		return telegramTruncateRunes(text, 4000)
+	}
+	return telegramCardHTML(telegramMessageContent{
+		From:        payload.From,
+		FromAddress: payload.FromAddress,
+		Subject:     payload.Subject,
+		Body:        body,
+		Mailbox:     payload.Mailbox,
+		ReceivedAt:  payload.SentAt,
+	}, true)
 }
 
-func telegramPreviewPage(payload telegramNotificationPayload, page int) (string, int) {
-	legacy := !payload.hasTelegramCardHeader()
-	body := normalizePlainBody(payload.Body)
-	if legacy {
-		body = strings.TrimSpace(strings.TrimSpace(payload.Text) + "\n\n" + body)
-	}
-	var text string
-	pages := 0
-	for {
-		chunk, rest := takeTelegramChunk(body)
-		pages++
-		if pages == page {
-			text = chunk
-		}
-		if rest == "" {
-			break
-		}
-		body = rest
-	}
-	if page < 1 || page > pages {
-		return "", pages
-	}
-	if !legacy {
-		text = telegramCardHTML(telegramMessageContent{
-			From: payload.From, FromAddress: payload.FromAddress, Subject: payload.Subject,
-			Body: text, Mailbox: payload.Mailbox, ReceivedAt: payload.SentAt,
-		}, true)
-	}
-	if pages > 1 {
-		text += fmt.Sprintf("\n%d / %d", page, pages)
-	}
-	return text, pages
-}
-
-func (a *App) editTelegramMessage(ctx context.Context, token, chatID string, messageID int64, text string, asHTML bool, markup map[string]any) error {
+func (a *App) editTelegramMessage(ctx context.Context, token, chatID string, messageID int64, text string, markup map[string]any) error {
 	body := map[string]any{
 		"chat_id":                  chatID,
 		"message_id":               messageID,
-		"text":                     text,
+		"text":                     telegramTruncateRunes(text, 4000),
 		"disable_web_page_preview": true,
 	}
-	if asHTML {
-		// Telegram 按解析实体后的字符数限长。卡片已在转义前限长，
-		// 再截 HTML 会破坏标签或截断 &amp; 等实体。
+	if telegramLooksLikeHTML(text) {
 		body["parse_mode"] = "HTML"
-	} else {
-		body["text"] = telegramTruncateRunes(text, 4000)
 	}
 	if markup != nil {
 		body["reply_markup"] = markup

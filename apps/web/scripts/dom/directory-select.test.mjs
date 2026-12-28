@@ -1,0 +1,302 @@
+import assert from "node:assert/strict"
+import { test } from "node:test"
+import { click } from "./setup.mjs"
+import { act, createElement as h, useState } from "react"
+import { createRoot } from "react-dom/client"
+
+const { DirectorySelect } = await import("@/components/ui/directory-select")
+HTMLElement.prototype.scrollIntoView = () => {}
+HTMLElement.prototype.hasPointerCapture = () => false
+
+function mount(t) {
+  const root = createRoot(document.getElementById("root"))
+  t.after(() => act(async () => root.unmount()))
+  const changes = []
+  const items = [{ id: "alpha" }, { id: "beta" }]
+  const render = ({ disabled = false, pending = false, value = "alpha", options = items } = {}) =>
+    act(async () =>
+      root.render(
+        h(
+          "form",
+          null,
+          h(
+            "fieldset",
+            { disabled: pending },
+            h(DirectorySelect, {
+              value,
+              items: options,
+              itemLabel: (item) => item.id,
+              disabled,
+              placeholder: "Choose",
+              onValueChange: (next) => changes.push(next),
+            })
+          )
+        )
+      )
+    )
+  const trigger = () => document.querySelector('[role="combobox"]')
+  const list = () => document.querySelector('[role="listbox"]')
+  const open = async () => {
+    await click(trigger())
+    assert.ok(list())
+  }
+  return { render, changes, trigger, list, open }
+}
+
+test("disabling an open directory closes the portal and re-enabling cannot reopen it", async (t) => {
+  const { render, changes, open, list } = mount(t)
+  await render()
+  await open()
+  await render({ disabled: true })
+  assert.ok(!list())
+  await render()
+  assert.ok(!list())
+  assert.deepEqual(changes, [])
+})
+
+test("a pending fieldset cannot accept edits from an already open directory portal", async (t) => {
+  const { render, changes, open, list } = mount(t)
+  await render()
+  await open()
+  await render({ pending: true })
+  assert.ok(!list())
+  assert.deepEqual(changes, [])
+  await render()
+  assert.ok(!list())
+  await open()
+  await chooseSecond(list())
+  assert.deepEqual(changes, ["beta"])
+})
+
+test("a native fieldset lock closes an open directory without another render or input", async (t) => {
+  const { render, changes, trigger, open, list } = mount(t)
+  await render()
+  await open()
+  const fieldset = trigger().closest("fieldset")
+  await act(async () => {
+    fieldset.disabled = true
+    assert.equal(trigger().disabled, false)
+    assert.equal(trigger().matches(":disabled"), true)
+  })
+  assert.equal(list(), null)
+  await act(async () => {
+    fieldset.disabled = false
+  })
+  assert.equal(list(), null)
+  assert.deepEqual(changes, [])
+  await open()
+  await chooseSecond(list())
+  assert.deepEqual(changes, ["beta"])
+})
+
+test("a removed selection shows its placeholder until the directory returns without selecting a replacement", async (t) => {
+  const { render, changes, trigger } = mount(t)
+  await render()
+  assert.equal(trigger().textContent, "alpha")
+  await render({ options: [{ id: "beta" }] })
+  assert.equal(trigger().textContent, "Choose")
+  await render()
+  assert.equal(trigger().textContent, "alpha")
+  assert.deepEqual(changes, [])
+})
+
+function chooseSecond(list) {
+  return act(async () =>
+    list
+      .querySelectorAll('[role="option"]')[1]
+      .dispatchEvent(
+        new window.KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true })
+      )
+  )
+}
+
+test("tabbing through a closed directory keeps only the selection mounted until typeahead", async (t) => {
+  const { render, trigger, list, changes } = mount(t)
+  const options = Array.from({ length: 40 }, (_, i) => ({ id: "item-" + i }))
+  options.push({ id: "alpha" }, { id: "beta" }, { id: "bravo" })
+  await render({ options })
+  const button = trigger()
+  const nativeValues = () => [...document.querySelector("select").options].map((o) => o.value)
+  const key = (key, extra = {}) =>
+    act(async () =>
+      button.dispatchEvent(
+        new window.KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...extra })
+      )
+    )
+  await act(async () => button.focus())
+  await key("b", { ctrlKey: true })
+  await key("Tab")
+  await render({ options })
+  assert.deepEqual(nativeValues(), ["alpha"])
+  assert.deepEqual(changes, [])
+  await key("b")
+  assert.deepEqual(changes, ["beta"])
+  assert.deepEqual(nativeValues().sort(), ["alpha", "beta", "bravo"])
+  await render({ options, value: "beta" })
+  await key("r")
+  assert.deepEqual(changes, ["beta", "bravo"])
+  assert.equal(list(), null)
+  await render({ options, value: "bravo" })
+  await act(async () => button.blur())
+  assert.deepEqual(nativeValues(), ["bravo"])
+  assert.equal(button.textContent, "bravo")
+})
+
+test("typeahead cycles matching labels and bubbles one form change per controlled selection", async (t) => {
+  const root = createRoot(document.getElementById("root"))
+  t.after(() => act(async () => root.unmount()))
+  const items = ["Alpha", "Bravo", "Charlie", "Beta"].map((label, i) => ({ id: String(i), label }))
+  const changes = []
+  function Form() {
+    const [value, setValue] = useState("0")
+    return h(
+      "form",
+      { onChange: (event) => changes.push(event.target.value) },
+      h(DirectorySelect, { value, items, itemLabel: (item) => item.label, onValueChange: setValue })
+    )
+  }
+  await act(async () => root.render(h(Form)))
+  const button = document.querySelector('[role="combobox"]')
+  await act(async () => button.focus())
+  for (const label of ["Bravo", "Beta", "Bravo"]) {
+    await act(async () =>
+      button.dispatchEvent(new window.KeyboardEvent("keydown", { key: "b", bubbles: true }))
+    )
+    assert.equal(button.textContent, label)
+  }
+  assert.deepEqual(changes, ["1", "3", "1"])
+})
+
+test("closing the keyboard menu restores focus without keeping the directory mounted", async (t) => {
+  const { render, trigger, list, changes } = mount(t)
+  await render()
+  const button = trigger()
+  await act(async () => button.focus())
+  await act(async () =>
+    button.dispatchEvent(new window.KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }))
+  )
+  assert.equal(list().querySelectorAll('[role="option"]').length, 2)
+  await chooseSecond(list())
+  await act(async () => new Promise((resolve) => setTimeout(resolve, 0)))
+  assert.equal(list(), null)
+  assert.equal(document.activeElement, button)
+  assert.deepEqual(changes, ["beta"])
+  assert.equal(document.querySelectorAll("select option").length, 1)
+})
+
+test("typeahead follows a renamed mailbox while the prefix is being typed", async (t) => {
+  const root = createRoot(document.getElementById("root"))
+  t.after(() => act(() => root.unmount()))
+  const changes = []
+  const view = (value, lastLabel) =>
+    act(() =>
+      root.render(
+        h(DirectorySelect, {
+          value,
+          items: [
+            { id: "1", label: "Alpha" },
+            { id: "2", label: "Beta" },
+            { id: "3", label: lastLabel },
+          ],
+          itemLabel: (item) => item.label,
+          onValueChange: (id) => changes.push(id),
+        })
+      )
+    )
+  await view("1", "Bravo")
+  const trigger = document.querySelector('[role="combobox"]')
+  const type = (key) =>
+    act(() => trigger.dispatchEvent(new window.KeyboardEvent("keydown", { key, bubbles: true })))
+  await act(() => trigger.focus())
+  await type("b")
+  assert.deepEqual(changes, ["2"])
+  await view("2", "Boston")
+  await type("o")
+  assert.deepEqual(changes, ["2", "3"])
+  assert.equal(document.activeElement, trigger)
+})
+
+for (const eventName of ["keydown", "click", "pointerup"]) {
+  test("a portal cannot commit after a fieldset lock during " + eventName, async (t) => {
+    const { render, open, list, changes } = mount(t)
+    await render()
+    await open()
+    const edits = []
+    document
+      .querySelector("form")
+      .addEventListener("change", (event) => edits.push(event.target.value))
+    const item = list().querySelectorAll('[role="option"]')[1]
+    list().addEventListener(
+      eventName,
+      () => {
+        document.querySelector("fieldset").disabled = true
+      },
+      { capture: true, once: true }
+    )
+    if (eventName === "keydown") await chooseSecond(list())
+    else if (eventName === "click") await click(item)
+    else {
+      await act(async () => {
+        for (const name of ["pointerdown", "pointerup"]) {
+          const event = new Event(name, { cancelable: true, bubbles: true })
+          Object.defineProperty(event, "pointerType", { value: "mouse" })
+          item.dispatchEvent(event)
+        }
+      })
+    }
+    assert.deepEqual(changes, [])
+    assert.deepEqual(edits, [])
+    assert.equal(list(), null)
+  })
+}
+
+test("a closed selection reuses its label but opens with the latest directory and callback", async (t) => {
+  const root = createRoot(document.getElementById("root"))
+  t.after(() => act(() => root.unmount()))
+  const changes = []
+  const select = (value) => changes.push(value)
+  const render = (suffix, other, onValueChange = select) => act(() => root.render(
+    h(DirectorySelect, {
+      value: "a",
+      items: [{ id: "a", name: "Alpha" }, { id: other, name: other }],
+      itemLabel: (item) => item.name + suffix,
+      onValueChange,
+    })
+  ))
+  await render("", "Beta")
+  const trigger = document.querySelector('[role="combobox"]')
+  await render("", "Charlie")
+  await click(trigger)
+  const list = () => document.querySelector('[role="listbox"]')
+  assert.deepEqual([...list().querySelectorAll('[role="option"]')].map((el) => el.textContent), ["Alpha", "Charlie"])
+  await chooseSecond(list())
+  assert.deepEqual(changes, ["Charlie"])
+  await render("!", "Delta", (value) => changes.push(value + "!"))
+  assert.equal(trigger.textContent, "Alpha!")
+  await click(trigger)
+  await chooseSecond(list())
+  assert.deepEqual(changes, ["Charlie", "Delta!"])
+})
+
+test("input method candidates do not type ahead, open or commit a directory selection", async (t) => {
+  const { render, trigger, open, list, changes } = mount(t)
+  await render()
+  const press = (node, key, options) => act(() => node.dispatchEvent(
+    new window.KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...options })
+  ))
+  await act(() => trigger().focus())
+  await press(trigger(), "b", { isComposing: true })
+  assert.deepEqual(changes, [])
+  assert.equal(document.querySelectorAll("select option").length, 1)
+  await press(trigger(), "Enter", { keyCode: 229 })
+  assert.equal(list(), null)
+  await open()
+  const second = list().querySelectorAll('[role="option"]')[1]
+  await press(second, "Enter", { isComposing: true })
+  await press(second, " ", { keyCode: 229 })
+  assert.deepEqual(changes, [])
+  assert.ok(list())
+  await press(second, "Enter")
+  assert.deepEqual(changes, ["beta"])
+  assert.equal(list(), null)
+})

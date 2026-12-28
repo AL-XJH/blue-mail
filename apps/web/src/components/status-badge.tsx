@@ -6,8 +6,7 @@ import { cn } from "@/lib/utils"
 export type StatusTone = "success" | "warning" | "danger" | "info" | "muted"
 
 /**
- * 状态徽章：与发送队列/协议能力共用「柔和色块 + 发丝边 + 1.5px 圆点」。
- * 品牌蓝留给身份与交互（角色、选中、链接），状态用语义色，深色下不发光。
+ * 状态徽章与发送队列共用语义色，圆点跟随文字颜色和全站圆角。
  */
 const toneVariants: Record<StatusTone, NonNullable<BadgeProps["variant"]>> = {
   success: "success",
@@ -22,7 +21,7 @@ type StatusBadgeProps = React.ComponentProps<typeof Badge> & {
   dot?: boolean
 }
 
-function StatusBadge({
+const StatusBadge = React.memo(function StatusBadge({
   tone = "muted",
   dot = true,
   className,
@@ -32,13 +31,13 @@ function StatusBadge({
   return (
     <Badge
       variant={toneVariants[tone]}
-      className={cn("h-5 shrink-0 gap-1 px-1.5 text-[11px] font-medium", className)}
+      className={cn("min-h-5 shrink-0 gap-1.5 px-1.5 py-0 text-xs leading-4", className)}
       {...props}
     >
-      {dot && <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-current" />}
+      {dot && <span aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-current" />}
       {children}
     </Badge>
   )
-}
+})
 
 export { StatusBadge }

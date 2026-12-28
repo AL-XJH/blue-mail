@@ -4,7 +4,6 @@ import { InfiniteQueryObserver, QueryClient } from "@tanstack/react-query"
 import {
   availableMailFilters,
   externalMailFilter,
-  loadNextMailPage,
   mailPageActionsReady,
   mailSearchPlaceholder,
   mailPagePosition,
@@ -624,125 +623,6 @@ test("search placeholders cannot revive a denied list during a new request", asy
     })
     assert.equal(observer.getCurrentResult().status, "pending")
     assert.equal(observer.getCurrentResult().data, undefined)
-  } finally {
-    stop()
-    client.clear()
-  }
-})
-
-test("a poll between optimistic edits and their receipts cannot undo confirmed flags", async () => {
-  const { applyOptimisticMailFlag, confirmMailRead, confirmMailStar } =
-    await import("./mail-message-cache")
-  const client = new QueryClient()
-  const row = { id: "uid", receivedAt: "2026-01-01", isRead: false, isStarred: false }
-  const key = (account: string) => ["external-messages", account, "INBOX", "", 20, "all", "remote"]
-  const data = { pages: [{ items: [row] }], pageParams: [""] }
-  for (const account of ["a", "b"]) client.setQueryData(key(account), data)
-  applyOptimisticMailFlag(client, row.id, "isRead", true, new WeakMap(), "a")
-  applyOptimisticMailFlag(client, row.id, "isStarred", true, new WeakMap(), "a")
-  let release!: () => void
-  const gate = new Promise<void>((resolve) => {
-    release = resolve
-  })
-  const poll = (account: string) =>
-    probeMailPages(client, {
-      queryKey: key(account),
-      pageIndex: 0,
-      signal: new AbortController().signal,
-      onStart() {},
-      loadPage: async () => {
-        await gate
-        return { items: [row, { ...row, id: "new" }] }
-      },
-    })
-  const pending = Promise.all([poll("a"), poll("b")])
-  await confirmMailRead(client, row.id, true, () => true, "a")
-  await confirmMailStar(client, row.id, true, () => true, "a")
-  release()
-  await pending
-  const items = (id: string) => client.getQueryData<typeof data>(key(id))!.pages[0].items
-  assert.deepEqual(items("a"), [
-    { ...row, isRead: true, isStarred: true },
-    { ...row, id: "new" },
-  ])
-  assert.deepEqual(items("b"), [row, { ...row, id: "new" }])
-  await poll("a")
-  assert.deepEqual(items("a"), items("b"))
-})
-
-for (const switched of [false, true]) {
-  test("next page waits for the new cursor during invalidation, switched=" + switched, async () => {
-    const client = new QueryClient()
-    const queryKey = ["messages", "box", "folder", "Inbox", "", "", 20, "unread"]
-    const page = (id: string, nextCursor = "") => ({
-      items: [{ id, receivedAt: "2026-01-01" }],
-      nextCursor,
-    })
-    client.setQueryData(queryKey, { pages: [page("read", "old")], pageParams: [""] })
-    let release!: () => void
-    const gate = new Promise<void>((resolve) => {
-      release = resolve
-    })
-    const requests: string[] = []
-    const observer = new InfiniteQueryObserver(client, {
-      queryKey,
-      staleTime: Infinity,
-      initialPageParam: "",
-      queryFn: async ({ pageParam, signal }) => {
-        requests.push(pageParam)
-        if (pageParam) return page(pageParam)
-        await gate
-        signal.throwIfAborted()
-        return page("unread", "fresh")
-      },
-      getNextPageParam: (last) => last.nextCursor || undefined,
-    })
-    const stop = observer.subscribe(() => {})
-    try {
-      const refresh = client.invalidateQueries({ queryKey })
-      let active = true
-      const next = loadNextMailPage(client, queryKey, 1, () => active, observer.fetchNextPage)
-      active = !switched
-      release()
-      await refresh
-      assert.deepEqual(await next, switched ? undefined : page("fresh"))
-      assert.deepEqual(requests, switched ? [""] : ["", "fresh"])
-      assert.deepEqual(observer.getCurrentResult().data?.pages[0], page("unread", "fresh"))
-    } finally {
-      release()
-      stop()
-      client.clear()
-    }
-  })
-}
-
-test("a failed page can be retried but a denied list cannot append to the old cursor", async () => {
-  const client = new QueryClient()
-  const queryKey = ["messages", "box"]
-  const first = { items: [{ id: "a", receivedAt: "2026-01-01" }], nextCursor: "next" }
-  const last = { items: [{ id: "b", receivedAt: "2025-01-01" }], nextCursor: "" }
-  client.setQueryData(queryKey, { pages: [first], pageParams: [""] })
-  let requests = 0
-  const observer = new InfiniteQueryObserver(client, {
-    queryKey,
-    retry: false,
-    staleTime: Infinity,
-    initialPageParam: "",
-    queryFn: async ({ pageParam }) => {
-      if (++requests === 1 || !pageParam) throw new Error("denied")
-      return last
-    },
-    getNextPageParam: (page) => page.nextCursor || undefined,
-  })
-  const stop = observer.subscribe(() => {})
-  const next = () => loadNextMailPage(client, queryKey, 1, () => true, observer.fetchNextPage)
-  try {
-    await assert.rejects(next(), /denied/)
-    assert.deepEqual(await next(), last)
-    assert.deepEqual(await next(), last)
-    await observer.refetch()
-    assert.equal(await next(), undefined)
-    assert.equal(requests, 3)
   } finally {
     stop()
     client.clear()

@@ -451,7 +451,6 @@ func (a *App) handleOpenAPIResetMailboxPassword(w http.ResponseWriter, r *http.R
 		respondError(w, http.StatusInternalServerError, "failed to save password")
 		return
 	}
-	a.auditAdmin(r, "user.password.reset", userID)
 	respondJSON(w, http.StatusOK, map[string]any{"ok": true, "affectedMailboxes": affected})
 }
 
@@ -494,13 +493,7 @@ func (a *App) handleOpenAPISendMail(w http.ResponseWriter, r *http.Request) {
 	msg, err := a.sendMailWithSource(r.Context(), currentUser(r), mb, req, sendSourceOpenAPI)
 	if err != nil {
 		if idempotencyKey != "" {
-			// A disconnected client can cancel the send after reserving the key.
-			// Release only this unfinished request, independently of cancellation.
-			cleanup, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
-			defer cancel()
-			if _, releaseErr := a.db.ExecContext(cleanup, "DELETE FROM send_idempotency_keys WHERE user_id=? AND idempotency_key=? AND request_hash=? AND sent_message_id=''", currentUser(r).ID, idempotencyKey, requestHash); releaseErr != nil {
-				a.log.Warn("failed to release send idempotency key", "error", releaseErr)
-			}
+			_, _ = a.db.ExecContext(r.Context(), `DELETE FROM send_idempotency_keys WHERE user_id=? AND idempotency_key=? AND sent_message_id=''`, currentUser(r).ID, idempotencyKey)
 		}
 		a.respondSendError(w, err)
 		return

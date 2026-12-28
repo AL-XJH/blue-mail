@@ -1,9 +1,6 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { QueryClient } from "@tanstack/react-query"
-import { startAuthSession } from "./auth-session"
 import {
-  mailMutationRevisions,
   MailAutoRead,
   MailMutationRevisions,
   requireMailLabelReceipt,
@@ -216,68 +213,4 @@ test("a third click during rollback reverses the confirmed value and survives st
   assert.deepEqual(third.settle(), { value: false, confirmed: true })
   third.release()
   assert.equal(revisions.toggleFlag(key, true), false)
-})
-
-test("a remounted reader serializes a manual unread behind a slow auto-read", async () => {
-  const client = new QueryClient()
-  const first = mailMutationRevisions(client)
-  const key = "m:isRead"
-  const automatic = first.beginFlag(key, false, true)
-  let finish!: () => void
-  const gate = new Promise<void>((resolve) => {
-    finish = resolve
-  })
-  const writes: boolean[] = []
-  const reading = first.run(key, async () => {
-    await gate
-    writes.push(true)
-    return automatic.settle(true)
-  })
-  const next = mailMutationRevisions(client)
-  const manual = next.beginFlag(key, true, false)
-  const marking = next.run(key, async () => {
-    writes.push(false)
-    return manual.settle(false)
-  })
-  await new Promise<void>((resolve) => setImmediate(resolve))
-  finish()
-  const results = await Promise.all([reading, marking])
-  assert.deepEqual(writes, [true, false])
-  assert.deepEqual(results, [undefined, { value: false, confirmed: true }])
-  assert.notEqual(mailMutationRevisions(new QueryClient()), first)
-  manual.release()
-})
-
-test("changing sessions discards queued writes and invalidates pending flag receipts", async () => {
-  const client = new QueryClient()
-  const previous = mailMutationRevisions(client)
-  const key = "m:isStarred"
-  const old = previous.beginFlag(key, false, true)
-  let started!: () => void
-  const pending = new Promise<void>((resolve) => {
-    started = resolve
-  })
-  let finish!: () => void
-  const gate = new Promise<void>((resolve) => {
-    finish = resolve
-  })
-  const writing = previous.run(key, async () => {
-    started()
-    await gate
-    return old.settle(true)
-  })
-  await pending
-  let submitted = false
-  const queued = previous.run(key, async () => {
-    submitted = true
-  })
-  startAuthSession(client)
-  const next = mailMutationRevisions(client)
-  finish()
-  await assert.rejects(queued)
-  assert.equal(submitted, false)
-  assert.equal(await writing, undefined)
-  assert.equal(old.isCurrent(), false)
-  assert.equal(next.toggleFlag(key, false), true)
-  assert.equal(await next.run(key, async () => "new"), "new")
 })

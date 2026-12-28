@@ -199,7 +199,6 @@ func (a *App) handleBackupDriveClient(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	a.auditAdmin(r, "backup.drive_client.update", "")
 	respondJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 

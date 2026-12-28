@@ -28,11 +28,7 @@ func (a *App) issueDomainCertificate(ctx context.Context, automatic bool, issue 
 		if certificateSourceOf(stored) != certSourceACMEDNS || stored[certKeyAutoRenew] != "true" {
 			return nil
 		}
-		// A domain edit keeps the old pair live until issuance succeeds.
-		// Only a certificate usable for the requested domain can defer renewal.
-		now := a.now().UTC()
-		if leaf, err := parseLeafCertificate(stored[certKeyChainPEM]); err == nil && !now.Before(leaf.NotBefore) &&
-			!certificateNeedsRenewal(leaf.NotAfter, now) && leaf.VerifyHostname(stored[certKeyACMEDomain]) == nil {
+		if leaf, err := parseLeafCertificate(stored[certKeyChainPEM]); err == nil && !certificateNeedsRenewal(leaf.NotAfter, a.now().UTC()) {
 			return nil
 		}
 	}

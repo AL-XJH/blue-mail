@@ -16,3 +16,19 @@ test("empty searches match all rows and punctuation stays literal", () => {
   assert.equal(createTextMatcher("mail.read")("mailXread"), false)
   assert.equal(createTextMatcher("abc")("ab", "c"), false)
 })
+
+test("mailbox and permission filters tolerate full-width keyboard input in either direction", () => {
+  const matches = createTextMatcher("　Ｍａｉｌ＋０１＠ｅｘａｍｐｌｅ．ｔｅｓｔ　收件箱 ")
+  assert.ok(matches("收件箱", "mail+01@example.test"))
+  assert.equal(matches("收件箱", "mail01@example.test"), false)
+  assert.ok(createTextMatcher("messages:read")("ＭＥＳＳＡＧＥＳ：ｒｅａｄ"))
+  assert.equal(createTextMatcher("ｍａｉｌ．＊")("mail.read"), false)
+  assert.equal(createTextMatcher("ａｂｃ")("a", "bc"), false)
+})
+
+test("canonical accents match across keyboards while distinct symbols and accents stay distinct", () => {
+  assert.ok(createTextMatcher("Café")("Café"))
+  assert.ok(createTextMatcher("Café")("CAFÉ"))
+  assert.equal(createTextMatcher("café")("Cafe"), false)
+  assert.equal(createTextMatcher("①")("1"), false)
+})

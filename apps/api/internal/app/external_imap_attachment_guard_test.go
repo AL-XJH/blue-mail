@@ -7,7 +7,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"testing"
 
@@ -292,62 +291,5 @@ func TestDeleteAttachmentsExceptSkipsPathsOutsideAttachmentsRoot(t *testing.T) {
 	var rows int
 	if err := a.db.QueryRow(`SELECT COUNT(*) FROM attachments WHERE message_id=?`, id).Scan(&rows); err != nil || rows != 0 {
 		t.Fatalf("attachment rows=%d err=%v, want 0", rows, err)
-	}
-}
-
-type remoteAttachmentTestFactory struct{ client externalIMAPClient }
-
-func (f remoteAttachmentTestFactory) openExternalIMAPClient(context.Context, externalIMAPAccountRecord) (externalIMAPClient, error) {
-	return f.client, nil
-}
-
-// 多次 HTTP 请求复用测试服务器上的同一个会话。
-type remoteAttachmentTestClient struct{ *goExternalIMAPClient }
-
-func (remoteAttachmentTestClient) Close() error { return nil }
-
-func TestExternalIMAPRemoteAttachmentRange(t *testing.T) {
-	a, _, _ := newExternalReadSyncTestApp(t)
-	user, mb := defaultAdminUserAndMailbox(t, a)
-	account, _, _ := seedExternalReadSyncAccount(t, a, mb.ID, user.ID, false, nil)
-	if _, err := a.db.Exec("UPDATE external_imap_accounts SET storage_mode='remote' WHERE id=?", account); err != nil {
-		t.Fatal(err)
-	}
-	client := newDeliveryIMAPClient(t, nil)
-	raw := "From: Alice <a@example.test>\r\nSubject: report\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=xyz\r\n\r\n" +
-		"--xyz\r\nContent-Type: text/plain\r\n\r\nnotes\r\n" +
-		"--xyz\r\nContent-Type: text/html\r\nContent-Disposition: attachment; filename=report.html\r\nContent-Transfer-Encoding: base64\r\n\r\naGVsbG8gd29ybGQ=\r\n--xyz--\r\n"
-	appendCmd := client.Append("INBOX", int64(len(raw)), nil)
-	if _, err := appendCmd.Write([]byte(raw)); err != nil {
-		t.Fatal(err)
-	}
-	if err := appendCmd.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := appendCmd.Wait(); err != nil {
-		t.Fatal(err)
-	}
-	a.externalIMAP = remoteAttachmentTestFactory{remoteAttachmentTestClient{&goExternalIMAPClient{client: client, maxMessageBytes: 1024}}}
-	for _, tc := range []struct {
-		part, requested, body, contentType, contentRange string
-		status                                           int
-	}{
-		{"2", "bytes=6-", "world", "application/octet-stream", "bytes 6-10/11", 206},
-		{"2", "bytes=-3", "rld", "application/octet-stream", "bytes 8-10/11", 206},
-		{"2", "", "hello world", "application/octet-stream", "", 200},
-		{"raw", "bytes=0-4", "From:", "message/rfc822", "bytes 0-4/" + strconv.Itoa(len(raw)), 206},
-		{"2", "bytes=11-20", "", "", "bytes */11", 416},
-	} {
-		rec := externalAttachmentRequest(t, a, user.ID, account, encodeExternalRemoteID("INBOX", 1), tc.part, tc.requested)
-		h := rec.Header()
-		if rec.Code != tc.status || h.Get("Content-Range") != tc.contentRange {
-			t.Fatalf("%+v got %d headers=%v body=%s", tc, rec.Code, h, rec.Body)
-		}
-		if rec.Code == 416 {
-			continue
-		}
-		if rec.Body.String() != tc.body || h.Get("Content-Length") != strconv.Itoa(len(tc.body)) || h.Get("Accept-Ranges") != "bytes" || h.Get("Content-Type") != tc.contentType || h.Get("Cache-Control") != "private, no-store" || h.Get("X-Content-Type-Options") != "nosniff" || h.Get("Content-Security-Policy") != attachmentDownloadCSP || !strings.HasPrefix(h.Get("Content-Disposition"), "attachment") {
-			t.Fatalf("%+v got headers=%v body=%s", tc, h, rec.Body)
-		}
 	}
 }

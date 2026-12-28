@@ -1,14 +1,9 @@
 package app
 
 import (
-	"bytes"
 	"encoding/xml"
 	"errors"
 	"io"
-	"net/http"
-	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -250,54 +245,4 @@ func TestSanitizeSenderLogoSVGInlineRootStyle(t *testing.T) {
 			t.Errorf("lost style or label: %s", clean)
 		}
 	}
-}
-
-func TestSenderAvatarFallsBackFromUnrenderedSVG(t *testing.T) {
-	dir := t.TempDir()
-	a := &App{}
-	a.setConfig(Config{SenderLogoDir: dir})
-	svg := filepath.Join(dir, "github.svg")
-	png := filepath.Join(dir, "github.png")
-	t.Cleanup(func() { removeSenderLogoCache(svg); removeSenderLogoCache(png) })
-	if err := os.WriteFile(png, testAvatarPNG, 0600); err != nil {
-		t.Fatal(err)
-	}
-	get := func(tag string) *httptest.ResponseRecorder {
-		req := httptest.NewRequest(http.MethodGet, "/api/mail/sender-avatar?domain=github.com", nil)
-		if tag != "" {
-			req.Header.Set("If-None-Match", tag)
-		}
-		rec := httptest.NewRecorder()
-		a.handleMailSenderAvatar(rec, req)
-		return rec
-	}
-	const shape = `<path d="M0 0h8v8z"/>`
-	const symbol = `<symbol id="icon">` + shape + `</symbol>`
-	for _, source := range []string{
-		"<svg><defs><g>" + shape + "</g></defs></svg>",
-		"<svg>" + symbol + "</svg>", "<svg><clipPath>" + shape + "</clipPath></svg>",
-		`<svg><use href="https://example.test/logo"/></svg>`,
-		"<g>" + shape + "</g>", "<svg>" + shape + "</svg><svg/>",
-	} {
-		if err := os.WriteFile(svg, []byte(source), 0600); err != nil {
-			t.Fatal(err)
-		}
-		rec := get("")
-		if rec.Code != 200 || rec.Header().Get("Content-Type") != "image/png" || !bytes.Equal(rec.Body.Bytes(), testAvatarPNG) {
-			t.Errorf("%q: status=%d type=%s", source, rec.Code, rec.Header().Get("Content-Type"))
-		}
-	}
-	tag := get("").Header().Get("ETag")
-	if tag == "" || get("W/"+tag).Code != 304 {
-		t.Fatal("fallback does not revalidate")
-	}
-	source := `<svg><defs>` + symbol + `</defs><use href="#icon"/></svg>`
-	if err := os.WriteFile(svg, []byte(source), 0600); err != nil {
-		t.Fatal(err)
-	}
-	rec := get(tag)
-	if rec.Code != 200 || rec.Header().Get("Content-Type") != "image/svg+xml" || !strings.Contains(rec.Body.String(), `href="#icon"`) {
-		t.Fatalf("repaired logo status=%d body=%q", rec.Code, rec.Body.String())
-	}
-	assertWellFormedSVG(t, rec.Body.String())
 }

@@ -22,8 +22,6 @@ type SystemSettings struct {
 	PublicHostname                      string   `json:"publicHostname"`
 	PublicBaseURL                       string   `json:"publicBaseUrl"`
 	SiteTitle                           string   `json:"siteTitle"`
-	DefaultTheme                        string   `json:"defaultTheme"`
-	AvailableThemes                     []string `json:"availableThemes"`
 	SMTPHost                            string   `json:"smtpHost"`
 	SMTPPort                            string   `json:"smtpPort"`
 	SMTPUsername                        string   `json:"smtpUsername"`
@@ -91,8 +89,6 @@ type systemSettingsUpdate struct {
 	PublicHostname                  string   `json:"publicHostname"`
 	PublicBaseURL                   string   `json:"publicBaseUrl"`
 	SiteTitle                       string   `json:"siteTitle"`
-	DefaultTheme                    string   `json:"defaultTheme"`
-	AvailableThemes                 []string `json:"availableThemes"`
 	SMTPHost                        string   `json:"smtpHost"`
 	SMTPPort                        string   `json:"smtpPort"`
 	SMTPUsername                    string   `json:"smtpUsername"`
@@ -183,23 +179,21 @@ func (u systemSettingsUpdate) has(key string) bool {
 }
 
 type PublicSettings struct {
-	OpenRegistration           bool     `json:"openRegistration"`
-	InviteRegistrationEnabled  bool     `json:"inviteRegistrationEnabled"`
-	TurnstileEnabled           bool     `json:"turnstileEnabled"`
-	TurnstileSiteKey           string   `json:"turnstileSiteKey"`
-	PublicHostname             string   `json:"publicHostname"`
-	SiteTitle                  string   `json:"siteTitle"`
-	DefaultTheme               string   `json:"defaultTheme"`
-	AvailableThemes            []string `json:"availableThemes"`
-	MailAutoRefresh            bool     `json:"mailAutoRefresh"`
-	MailRefreshMs              int      `json:"mailRefreshMs"`
-	MailTranslateAuto          bool     `json:"mailTranslateAuto"`
-	MaxOutboundMessageBytes    int64    `json:"maxOutboundMessageBytes"`
-	ExternalIMAPEnabled        bool     `json:"externalImapEnabled"`
-	ExternalIMAPGmailOAuth     bool     `json:"externalImapGmailOAuth"`
-	ExternalIMAPOutlookOAuth   bool     `json:"externalImapOutlookOAuth"`
-	LinuxDoSSOEnabled          bool     `json:"linuxDoSSOEnabled"`
-	LinuxDoRegistrationEnabled bool     `json:"linuxDoRegistrationEnabled"`
+	OpenRegistration           bool   `json:"openRegistration"`
+	InviteRegistrationEnabled  bool   `json:"inviteRegistrationEnabled"`
+	TurnstileEnabled           bool   `json:"turnstileEnabled"`
+	TurnstileSiteKey           string `json:"turnstileSiteKey"`
+	PublicHostname             string `json:"publicHostname"`
+	SiteTitle                  string `json:"siteTitle"`
+	MailAutoRefresh            bool   `json:"mailAutoRefresh"`
+	MailRefreshMs              int    `json:"mailRefreshMs"`
+	MailTranslateAuto          bool   `json:"mailTranslateAuto"`
+	MaxOutboundMessageBytes    int64  `json:"maxOutboundMessageBytes"`
+	ExternalIMAPEnabled        bool   `json:"externalImapEnabled"`
+	ExternalIMAPGmailOAuth     bool   `json:"externalImapGmailOAuth"`
+	ExternalIMAPOutlookOAuth   bool   `json:"externalImapOutlookOAuth"`
+	LinuxDoSSOEnabled          bool   `json:"linuxDoSSOEnabled"`
+	LinuxDoRegistrationEnabled bool   `json:"linuxDoRegistrationEnabled"`
 	// TwoFactorEnabled is the site-wide switch. When it is off every
 	// /me/2fa/setup returns 400, so the profile page must not offer the button.
 	TwoFactorEnabled bool `json:"twoFactorEnabled"`
@@ -249,9 +243,6 @@ func (a *App) handlePublicSettings(w http.ResponseWriter, r *http.Request) {
 	gmailOAuthConfigured := strings.TrimSpace(snap.ExternalIMAPGmailClientID) != "" && strings.TrimSpace(snap.ExternalIMAPGmailClientSecret) != ""
 	outlookOAuthConfigured := strings.TrimSpace(snap.ExternalIMAPOutlookClientID) != "" && strings.TrimSpace(snap.ExternalIMAPOutlookClientSecret) != ""
 	settings := PublicSettings{OpenRegistration: snap.OpenRegistration, InviteRegistrationEnabled: snap.InviteRegistrationEnabled, TurnstileEnabled: enabled, TurnstileSiteKey: snap.TurnstileSiteKey, PublicHostname: snap.PublicHostname, SiteTitle: snap.SiteTitle, MailAutoRefresh: snap.MailAutoRefresh, MailRefreshMs: refreshSeconds * 1000, MailTranslateAuto: snap.MailTranslateAuto, MaxOutboundMessageBytes: outboundMessageSizeLimit(snap), ExternalIMAPEnabled: snap.ExternalIMAPEnabled, ExternalIMAPGmailOAuth: gmailOAuthConfigured, ExternalIMAPOutlookOAuth: outlookOAuthConfigured, LinuxDoSSOEnabled: linuxDoEnabled, LinuxDoRegistrationEnabled: linuxDoEnabled && snap.LinuxDoRegistrationEnabled, TwoFactorEnabled: snap.TwoFactorEnabled, TelegramMiniAppEnabled: snap.TelegramMiniAppEnabled}
-
-	settings.DefaultTheme = snap.DefaultTheme
-	settings.AvailableThemes = strings.Split(snap.AvailableThemes, ",")
 
 	// Include available domains for mailbox creation during registration
 	if snap.OpenRegistration || snap.InviteRegistrationEnabled || (linuxDoEnabled && snap.LinuxDoRegistrationEnabled) {
@@ -308,10 +299,6 @@ func (a *App) handleUpdateSystemSettings(w http.ResponseWriter, r *http.Request)
 	defer a.settingsUpdateMu.Unlock()
 	snapshot := *a.config()
 	next := snapshot
-	if err := next.updateThemes(req); err != nil {
-		badRequest(w, err)
-		return
-	}
 	// 未提交的字段一律沿用当前值；否则部分 POST 会把安全开关/连接参数清空。
 	if !req.has("publicHostname") {
 		req.PublicHostname = next.PublicHostname
@@ -826,7 +813,6 @@ func (a *App) handleUpdateSystemSettings(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	a.setConfig(next)
-	a.auditSettingsUpdate(r, snapshot, next)
 	if normalizeHostname(next.PublicHostname) != currentPublicHostname {
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 20*time.Second)
 		a.applyTLSCertificate(ctx)
@@ -1003,8 +989,6 @@ func (a *App) systemSettingsSnapshot() SystemSettings {
 		PublicHostname:                      snap.PublicHostname,
 		PublicBaseURL:                       snap.PublicBaseURL,
 		SiteTitle:                           snap.SiteTitle,
-		DefaultTheme:                        snap.DefaultTheme,
-		AvailableThemes:                     strings.Split(snap.AvailableThemes, ","),
 		SMTPHost:                            snap.SMTPHost,
 		SMTPPort:                            snap.SMTPPort,
 		SMTPUsername:                        snap.SMTPUsername,
@@ -1099,7 +1083,6 @@ func (a *App) loadPersistedSystemSettings(ctx context.Context) error {
 		return err
 	}
 	cfg := *a.config()
-	cfg.loadThemes(values)
 	for key, value := range values {
 		switch key {
 		case "publicHostname":
@@ -1358,8 +1341,6 @@ func systemSettingValues(cfg Config, seal func(string) string) map[string]string
 		"publicHostname":                  cfg.PublicHostname,
 		"publicBaseUrl":                   cfg.PublicBaseURL,
 		"siteTitle":                       cfg.SiteTitle,
-		"availableThemes":                 cfg.AvailableThemes,
-		"defaultTheme":                    cfg.DefaultTheme,
 		"smtpHost":                        cfg.SMTPHost,
 		"smtpPort":                        cfg.SMTPPort,
 		"smtpUsername":                    cfg.SMTPUsername,

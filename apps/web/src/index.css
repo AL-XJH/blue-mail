@@ -64,7 +64,7 @@
   --radius-4xl: var(--radius);
 }
 
-/* 全站统一 4px 圆角：v4 内建的 rounded-full 是 calc(infinity*1px)，
+/* 全站圆角跟随样式：v4 内建的 rounded-full 是 calc(infinity*1px)，
    会盖掉这条自定义 utility，所以必须 !important 才能压住。 */
 @utility rounded-full {
   border-radius: var(--radius) !important;
@@ -97,14 +97,15 @@
     --accent-foreground: 222 30% 16%;
     --destructive: 345.8 45.6% 38.2%;
     --destructive-foreground: 0 0% 98%;
-    --destructive-hover: 350 42.5% 49.8%;
+    --destructive-hover: 348 52% 43%;
     --destructive-active: 345.4 47% 32.5%;
     --star: 49.5 91.4% 63.3%;
     --star-hover: 49.5 95% 70%;
     --border: 215 20% 89%;
-    --input: 215 20% 86%;
-    --ring: 221 83% 58%;
-    --brand: 221 83% 58%;
+    --input: 215 20% 81%;
+    --blue: 221 76% 47%;
+    --brand: var(--blue);
+    --ring: var(--brand);
     --brand-foreground: 0 0% 100%;
     --brand-soft: 221 90% 96%;
     --brand-strong: 221 72% 42%;
@@ -135,7 +136,8 @@
     --sidebar-accent: 214 45% 94%;
     --sidebar-accent-foreground: 222 32% 15%;
     --sidebar-border: 214 20% 89%;
-    --sidebar-ring: 221 83% 58%;
+    --sidebar-ring: var(--ring);
+    --scroll-thumb: 215 12% 52%;
     --table-row-hover: hsl(214 32% 97.4%);
     --control-shadow: inset 0 1px 0 hsl(0 0% 100% / 0.55), 0 1px 2px hsl(222 32% 12% / 0.07);
     --control-shadow-hover:
@@ -160,7 +162,7 @@
       "cv11" 1;
     background-image:
       radial-gradient(ellipse 70% 55% at 8% -10%, hsl(var(--brand) / 0.06), transparent 60%),
-      radial-gradient(ellipse 55% 45% at 100% 0%, hsl(190 80% 55% / 0.04), transparent 65%);
+      radial-gradient(ellipse 55% 45% at 100% 0%, hsl(var(--brand) / 0.035), transparent 65%);
     background-attachment: fixed;
   }
   html,
@@ -190,16 +192,15 @@
     --muted-foreground: 215 16% 70%;
     --accent: 224 22% 17%;
     --accent-foreground: 210 30% 96%;
-    --destructive: 346 42% 48%;
-    --destructive-foreground: 0 0% 98%;
-    --destructive-hover: 350 43% 55%;
-    --destructive-active: 346 45% 40%;
+    --destructive: 348 88% 74%;
+    --destructive-foreground: 346 52% 13%;
+    --destructive-hover: 348 92% 80%;
+    --destructive-active: 348 84% 68%;
     --star: 49.5 91.4% 63.3%;
     --star-hover: 49.5 95% 70%;
     --border: 224 16% 20%;
-    --input: 224 16% 24%;
-    --ring: 217 91% 65%;
-    --brand: 217 91% 65%;
+    --input: 224 16% 32%;
+    --blue: 217 91% 65%;
     --brand-foreground: 224 30% 10%;
     --brand-soft: 221 40% 18%;
     --brand-strong: 217 91% 72%;
@@ -227,7 +228,8 @@
     --sidebar-accent: 224 22% 16%;
     --sidebar-accent-foreground: 210 25% 96%;
     --sidebar-border: 224 16% 18%;
-    --sidebar-ring: 217 91% 65%;
+    --sidebar-ring: var(--ring);
+    --scroll-thumb: 215 12% 48%;
     --table-row-hover: hsl(224 20% 13.2%);
     --control-shadow: inset 0 1px 0 hsl(210 25% 96% / 0.06), 0 1px 2px hsl(0 0% 0% / 0.45);
     --control-shadow-hover:
@@ -238,6 +240,230 @@
     --overlay-shadow:
       inset 0 1px 0 hsl(210 25% 96% / 0.05), 0 1px 2px hsl(0 0% 0% / 0.4),
       0 18px 44px -22px hsl(0 0% 0% / 0.8);
+  }
+
+  /* 用同一组色相生成控件、选中态和侧栏，不改动危险、成功等状态色。 */
+  [data-swatch="blue"] {
+    --swatch: var(--blue);
+    --hue: 221;
+  }
+  :root[data-palette="jade"],
+  [data-swatch="jade"] {
+    --hue: 169;
+    --tone: 26%;
+    --swatch: var(--hue) 78% var(--tone);
+  }
+  :root[data-palette="violet"],
+  [data-swatch="violet"] {
+    --hue: 263;
+    --tone: 48%;
+    --swatch: var(--hue) 60% var(--tone);
+  }
+  :root[data-palette="clay"],
+  [data-swatch="clay"] {
+    --hue: 13;
+    --tone: 39%;
+    --swatch: var(--hue) 66% var(--tone);
+  }
+  :root[data-palette="amber"],
+  [data-swatch="amber"] {
+    --hue: 36;
+    --tone: 28%;
+    --swatch: var(--hue) 96% var(--tone);
+  }
+  :root[data-palette="rose"],
+  [data-swatch="rose"] {
+    --hue: 331;
+    --tone: 40%;
+    --swatch: var(--hue) 69% var(--tone);
+  }
+  :root[data-palette="lagoon"],
+  [data-swatch="lagoon"] {
+    --hue: 195;
+    --tone: 30%;
+    --swatch: var(--hue) 86% var(--tone);
+  }
+  :root[data-palette="graphite"],
+  [data-swatch="graphite"] {
+    --hue: 215;
+    --tone: 31%;
+    --swatch: var(--hue) 10% var(--tone);
+    --accent-saturation: 10%;
+  }
+  /* 石墨只降低自身的饱和度，不影响其他深色色样。 */
+  :where([data-swatch]) {
+    --accent-saturation: initial;
+  }
+  [data-swatch] {
+    --swatch-soft: var(--hue) var(--accent-saturation, 54%) 88%;
+    --swatch-surface: var(--hue) var(--accent-saturation, 24%) 96%;
+    background-color: hsl(var(--swatch));
+    color: hsl(var(--brand-foreground));
+  }
+  .dark [data-swatch] {
+    --swatch-soft: var(--hue) var(--accent-saturation, 35%) 30%;
+    --swatch-surface: var(--hue) var(--accent-saturation, 17%) 16%;
+  }
+  .dark [data-swatch]:not([data-swatch="blue"]),
+  :root.dark[data-palette]:not([data-palette="blue"]) {
+    --swatch: var(--hue) var(--accent-saturation, 74%) 74%;
+  }
+  :root:where([data-palette]:not([data-palette="blue"])) {
+    --brand: var(--swatch);
+    --brand-strong: var(--hue) var(--accent-saturation, 68%) 22%;
+    --brand-soft: var(--hue) var(--accent-saturation, 54%) 93%;
+    --primary: var(--brand);
+    --primary-foreground: var(--brand-foreground);
+    --button-ink: var(--brand);
+    --button-ink-foreground: var(--brand-foreground);
+    --button-ink-hover: var(--hue) var(--accent-saturation, 68%) calc(var(--tone) - 4%);
+    --button-ink-active: var(--hue) var(--accent-saturation, 70%) calc(var(--tone) - 8%);
+    --background: var(--hue) 24% 98%;
+    --secondary: var(--hue) 20% 94%;
+    --muted: var(--hue) 18% 95%;
+    --muted-foreground: var(--hue) 10% 38%;
+    --border: var(--hue) 16% 88%;
+    --input: var(--hue) 16% 82%;
+    --sidebar-border: var(--border);
+    --accent-foreground: var(--brand-strong);
+    --accent: var(--hue) 36% 94%;
+    --sidebar-background: var(--hue) 26% 97%;
+    --sidebar-accent: var(--accent);
+    --sidebar-accent-foreground: var(--brand-strong);
+    --sidebar-primary: var(--primary);
+    --sidebar-primary-foreground: var(--primary-foreground);
+    --sidebar-ring: var(--ring);
+    --table-row-hover: hsl(var(--accent));
+  }
+  :root.dark:where([data-palette]:not([data-palette="blue"])) {
+    --brand-strong: var(--hue) var(--accent-saturation, 82%) 82%;
+    --brand-soft: var(--hue) var(--accent-saturation, 35%) 19%;
+    --button-ink-hover: var(--hue) var(--accent-saturation, 75%) 80%;
+    --button-ink-active: var(--hue) var(--accent-saturation, 70%) 70%;
+    --background: var(--hue) 16% 8%;
+    --card: var(--hue) 14% 11%;
+    --popover: var(--card);
+    --secondary: var(--hue) 15% 18%;
+    --muted: var(--hue) 14% 15%;
+    --muted-foreground: var(--hue) 10% 72%;
+    --border: var(--hue) 13% 23%;
+    --input: var(--hue) 14% 31%;
+    --accent: var(--hue) 23% 17%;
+    --sidebar-background: var(--hue) 17% 10%;
+  }
+  /* 增强界面文字、分隔线与控件边界，保留配色和状态色。 */
+  :root[data-contrast="more"]:not(.dark) {
+    --foreground: 222 40% 5%;
+    --muted-foreground: 222 20% 24%;
+    --border: 222 12% 50%;
+    --input: 222 18% 37%;
+  }
+  :root.dark[data-contrast="more"] {
+    --foreground: 0 0% 100%;
+    --muted-foreground: 210 20% 87%;
+    --border: 215 12% 54%;
+    --input: 215 18% 68%;
+  }
+  :root[data-contrast="more"] {
+    --sidebar-foreground: var(--foreground);
+    --card-foreground: var(--foreground);
+    --popover-foreground: var(--foreground);
+    --sidebar-border: var(--border);
+    --secondary-foreground: var(--foreground);
+    --ring: var(--foreground);
+    --scroll-thumb: var(--muted-foreground);
+  }
+  :root[data-contrast="more"] :focus-visible {
+    outline: 2px solid hsl(var(--ring));
+    outline-offset: 2px;
+  }
+  [data-shape="classic"] {
+    --radius: 4px;
+  }
+  [data-shape="soft"] {
+    --radius: 12px;
+    --panel-shadow:
+      0 2px 4px hsl(var(--foreground) / 0.035), 0 14px 36px -20px hsl(var(--brand) / 0.2);
+  }
+  .dark[data-shape="soft"] {
+    --panel-shadow: inset 0 1px 0 hsl(0 0% 100% / 0.05), 0 12px 32px -14px hsl(0 0% 0% / 0.7);
+  }
+  /* 用配色生成清晰的底边和投影，避免改变控件尺寸和焦点环。 */
+  [data-shape="raised"] {
+    --radius: 8px;
+    --control-shadow: 0 2px 0 hsl(var(--brand) / 0.24);
+    --control-shadow-hover:
+      0 2px 0 hsl(var(--brand) / 0.48), 0 5px 10px -6px hsl(var(--brand) / 0.35);
+    --button-ink-shadow: 0 2px 0 hsl(var(--brand-strong) / 0.5);
+    --button-ink-shadow-hover:
+      0 2px 0 hsl(var(--brand-strong) / 0.7), 0 6px 12px -5px hsl(var(--brand) / 0.35);
+    --panel-shadow: 0 3px 0 hsl(var(--brand) / 0.16), 0 8px 18px -12px hsl(var(--brand) / 0.35);
+    --overlay-shadow: 0 3px 0 hsl(var(--brand) / 0.32), 0 18px 36px -12px hsl(0 0% 0% / 0.4);
+  }
+  [data-shape="flat"] {
+    --radius: 0px;
+    /* Tailwind 将阴影与键盘焦点环合并为一条 box-shadow。none 会让整条声明失效。 */
+    --control-shadow: 0 0 transparent;
+    --control-shadow-hover: 0 0 transparent;
+    --panel-shadow: 0 0 transparent;
+    --overlay-shadow: 0 0 transparent;
+    --button-ink-shadow: 0 0 transparent;
+    --button-ink-shadow-hover: 0 0 transparent;
+  }
+}
+
+/* 原生表单与 Radix 选择器共用边框状态，页面仍可通过工具类覆盖。 */
+@layer components {
+  .ui-field {
+    @apply border-input;
+  }
+  @media (hover: hover) {
+    .ui-field:where(:enabled:hover) {
+      @apply border-muted-foreground/60;
+    }
+  }
+  .ui-field:focus-visible,
+  .ui-field[data-state="open"] {
+    @apply border-ring outline-hidden ring-2 ring-ring/25;
+  }
+  .ui-field[aria-invalid="true"] {
+    @apply border-destructive ring-destructive/25;
+  }
+}
+
+/* 系统强制色会抹掉开关的轨道、滑块和焦点阴影。仅在这两个自绘控件内
+   显式配对系统颜色，保留用户选择的明暗方案和禁用色。 */
+@media (forced-colors: active) {
+  .ui-switch,
+  .ui-checkbox {
+    forced-color-adjust: none;
+    background: ButtonFace;
+    color: ButtonText;
+    border: 1px solid ButtonText;
+    box-shadow: none;
+    transition: none;
+  }
+  .ui-switch {
+    padding: calc(0.125rem - 1px);
+  }
+  .ui-switch > span {
+    background: currentColor;
+    box-shadow: none;
+  }
+  :is(.ui-switch, .ui-checkbox):is([data-state="checked"], [data-state="indeterminate"]) {
+    background: Highlight;
+    border-color: Highlight;
+    color: HighlightText;
+  }
+  :is(.ui-switch, .ui-checkbox):disabled {
+    background: ButtonFace;
+    border-color: GrayText;
+    color: GrayText;
+    opacity: 1;
+  }
+  :is(.ui-switch, .ui-checkbox):focus-visible {
+    outline: 2px solid ButtonText;
+    outline-offset: 2px;
   }
 }
 
@@ -290,10 +516,10 @@ html.theme-transition::before {
 
 @keyframes ui-shimmer {
   from {
-    background-position: 200% 0;
+    transform: translateX(-100%);
   }
   to {
-    background-position: -200% 0;
+    transform: translateX(100%);
   }
 }
 
@@ -382,15 +608,25 @@ html[data-input="pointer"] .mail-focus-row:focus-visible {
   box-shadow: none;
 }
 
+/* 浅色侧栏中的次级占位条也要能与背景分辨，减少动效时保留这一层。 */
 .skeleton-shimmer {
   background-image: linear-gradient(
-    100deg,
-    hsl(var(--muted)) 20%,
-    hsl(var(--muted-foreground) / 0.12) 40%,
-    hsl(var(--muted)) 60%
+    90deg,
+    hsl(var(--foreground) / 0.055),
+    hsl(var(--foreground) / 0.035)
   );
-  background-size: 220% 100%;
-  animation: ui-shimmer 1.6s ease-in-out infinite;
+}
+
+/* 只移动高光层，保留各处骨架条自定义的底色和透明度。 */
+@media (prefers-reduced-motion: no-preference) {
+  :root:not([data-motion="reduce"]) .skeleton-shimmer::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    background: linear-gradient(105deg, transparent 10%, hsl(var(--brand) / 0.09), transparent 90%);
+    animation: ui-shimmer 1.8s ease-in-out infinite;
+  }
 }
 
 /* 自绘浮层（右键菜单 / 下拉）：只做一下很短的上浮，关掉也不影响定位与交互 */
@@ -441,13 +677,19 @@ html[data-input="pointer"] .mail-focus-row:focus-visible {
 }
 
 .mail-detail-empty-inner {
+  font-weight: 500;
+  text-wrap: balance;
   animation: mail-empty-in 320ms var(--ease-out-quart) both;
 }
 
 .mail-detail-empty-icon {
-  box-shadow:
-    0 1px 2px hsl(var(--foreground) / 0.04),
-    0 22px 44px -32px hsl(var(--brand) / 0.55);
+  background-color: hsl(var(--brand-soft));
+  border-color: hsl(var(--brand) / 0.25);
+  box-shadow: var(--panel-shadow);
+}
+
+.mail-detail-empty-icon > svg {
+  color: hsl(var(--brand-strong));
 }
 
 /* 管理端数据表格：表头做成安静的分隔带，悬停只提亮整行，右侧操作列同步底色 */
@@ -459,16 +701,29 @@ html[data-input="pointer"] .mail-focus-row:focus-visible {
   transition: background-color 160ms var(--ease-out-quart);
 }
 
-.data-table tbody tr:hover {
+.data-table tbody tr:has(:focus-visible) {
   background-color: var(--table-row-hover);
 }
 
 .data-table tbody td[data-sticky-column] {
   background-color: hsl(var(--card));
+  transition: background-color 160ms var(--ease-out-quart);
 }
 
-.data-table tbody tr:hover td[data-sticky-column] {
+.data-table tbody tr:has(:focus-visible) td[data-sticky-column] {
   background-color: var(--table-row-hover);
+}
+
+@media (hover: hover) {
+  .data-table tbody tr:hover,
+  .data-table tbody tr:hover td[data-sticky-column] {
+    background-color: var(--table-row-hover);
+  }
+}
+
+.data-table tbody tr[data-state="selected"],
+.data-table tbody tr[data-state="selected"] td[data-sticky-column] {
+  background-color: hsl(var(--brand-soft));
 }
 
 /* ===== 邮件 HTML 内容渲染 ===== */
@@ -550,12 +805,12 @@ html[data-input="pointer"] .mail-focus-row:focus-visible {
 /* ===== 滚动条美化 ===== */
 * {
   scrollbar-width: thin;
-  scrollbar-color: hsl(var(--border)) transparent;
+  scrollbar-color: hsl(var(--scroll-thumb)) transparent;
 }
 
 /* ===== 选中文本 ===== */
 ::selection {
-  background-color: hsl(var(--primary) / 0.15);
+  background-color: hsl(var(--brand) / 0.2);
   color: inherit;
 }
 
@@ -679,4 +934,16 @@ vue-devtools-anchor,
   .verification-code-chip[data-copied="true"] svg {
     animation: none !important;
   }
+}
+
+/* 应用内选择只会进一步减少动画，不覆盖系统的减少动态效果设置。 */
+html[data-motion="reduce"],
+html[data-motion="reduce"] *,
+html[data-motion="reduce"]::before,
+html[data-motion="reduce"]::after,
+html[data-motion="reduce"] *::before,
+html[data-motion="reduce"] *::after {
+  animation: none !important;
+  transition: none !important;
+  scroll-behavior: auto !important;
 }

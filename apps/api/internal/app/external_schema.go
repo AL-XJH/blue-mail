@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -256,9 +255,6 @@ func initializeExternalSchemaOnConn(ctx context.Context, conn *sql.Conn, driver 
 		if err := migrateExternalSchemaV14(ctx, conn, driver); err != nil {
 			return err
 		}
-		if err := ensureOutboundWebhookSchema(ctx, conn, driver); err != nil {
-			return err
-		}
 		pushTable := strings.Replace(mailboxPushExternalTable(driver), "CREATE TABLE ", "CREATE TABLE IF NOT EXISTS ", 1)
 		if _, err := conn.ExecContext(ctx, pushTable); err != nil {
 			return err
@@ -310,11 +306,6 @@ func initializeExternalSchemaOnConn(ctx context.Context, conn *sql.Conn, driver 
 	for i, statement := range statements {
 		if _, err := executor.ExecContext(ctx, statement); err != nil {
 			return fmt.Errorf("external schema: apply v%d statement %d: %w", externalSchemaVersion, i+1, err)
-		}
-	}
-	if !requireEmpty {
-		if err := ensureOutboundWebhookSchema(ctx, executor, driver); err != nil {
-			return err
 		}
 	}
 	if err := recordExternalSchemaHistory(ctx, executor, migrationName); err != nil {
@@ -512,7 +503,6 @@ func incompleteMySQLFreshSchema(ctx context.Context, conn *sql.Conn, tables []st
 	// mailbox_push_requests is created via mailboxPushExternalTable and is
 	// not part of the versioned table set.
 	known["mailbox_push_requests"] = true
-	known[outboundSettingsTable], known[outboundOutboxTable] = true, true
 	for _, table := range tables {
 		if !known[table] {
 			return false, nil
@@ -598,9 +588,6 @@ var errUnsupportedMigrationHistory = errors.New("external schema: unsupported mi
 
 func validateExternalSchema(ctx context.Context, conn dbRowsQueryer, actual []string, migrationName string) error {
 	expected := append([]string(nil), externalSchemaTables...)
-	if slices.Contains(actual, outboundSettingsTable) {
-		expected = append(expected, outboundSettingsTable, outboundOutboxTable)
-	}
 	sort.Strings(expected)
 	actual = append([]string(nil), actual...)
 	sort.Strings(actual)

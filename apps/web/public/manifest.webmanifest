@@ -1,16 +1,17 @@
 {
   "id": "/",
-  "name": "Blue Mail",
-  "short_name": "Blue Mail",
+  "name": "BlueMail 邮箱",
+  "short_name": "BlueMail",
   "lang": "zh-CN",
-  "description": "收发和管理邮件",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
   "background_color": "#f9fafb",
-  "theme_color": "#176af9",
+  "theme_color": "#1d56d3",
   "icons": [
-    { "src": "/pwa-192.png", "sizes": "192x192", "type": "image/png" },
-    { "src": "/pwa-512.png", "sizes": "512x512", "type": "image/png" }
-  ]
+    { "src": "/icon-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "/icon-512.png", "sizes": "512x512", "type": "image/png" },
+    { "src": "/maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ],
+  "shortcuts": [{ "name": "个人设置", "url": "/profile" }]
 }

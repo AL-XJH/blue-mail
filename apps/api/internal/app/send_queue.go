@@ -598,12 +598,7 @@ func (a *App) processSendQueueItem(ctx context.Context, id string) {
 		a.releaseUnsentClaim(ctx, item.ID, item.LeaseToken)
 		return
 	}
-	envelopeFrom := item.MailFrom
-	if item.Source == sendSourceVacation {
-		// RFC 3834 §3.3：信封使用空反向路径，保留队列中的邮箱身份用于鉴权和审计。
-		envelopeFrom = ""
-	}
-	result, err := sendSMTPWithConfig(*cfg, envelopeFrom, item.Recipients, item.MIMEBytes)
+	result, err := sendSMTPWithConfig(*cfg, item.MailFrom, item.Recipients, item.MIMEBytes)
 	leaseGone := false
 	select {
 	case <-leaseLost:
@@ -863,9 +858,6 @@ func (a *App) sendQueueSenderActive(ctx context.Context, item sendQueueItem) (bo
 	}
 	if err != nil || from != item.MailFrom {
 		return false, err
-	}
-	if item.Source == sendSourceVacation {
-		return a.vacationRelayActive(ctx, &user, mb, item)
 	}
 	if isRuleForwardSource(item.Source) {
 		if !userHasPermission(&user, PermissionMailRules) || !userHasPermission(&user, PermissionMailAccess) || !userHasPermission(&user, PermissionMailRead) {

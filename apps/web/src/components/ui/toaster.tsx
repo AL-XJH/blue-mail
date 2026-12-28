@@ -4,6 +4,7 @@ import { uiText, type UiMessage } from "@/lib/language"
 import { lazy, Suspense, type ReactNode } from "react"
 import { useToasts } from "@/hooks/use-toast"
 import { Button } from "@/components/ui/button"
+import { cn } from "@/lib/utils"
 
 type ToastListProps = { toasts: ReturnType<typeof useToasts> }
 
@@ -19,7 +20,7 @@ const ToastList = lazy(async () => {
             {toasts.map(function ({ id, title, description, action, ...props }) {
               return (
                 <Toast key={id} {...props}>
-                  <div className="grid gap-1">
+                  <div className="grid min-w-0 gap-1 wrap-anywhere">
                     {title && <ToastTitle>{localizeNotice(title)}</ToastTitle>}
                     {description && (
                       <ToastDescription>{localizeNotice(description)}</ToastDescription>
@@ -55,10 +56,21 @@ function OfflineNotices({ toasts }: ToastListProps) {
   return (
     <ul
       aria-live="polite"
-      className="fixed right-4 top-4 z-[100] max-w-[calc(100vw-2rem)] sm:max-w-sm"
+      className="fixed right-3 top-[max(0.75rem,env(safe-area-inset-top))] z-[100] grid w-[calc(100%-1.5rem)] gap-2 sm:right-4 sm:max-w-sm"
     >
       {toasts.map(
-        ({ id, open, title, description, onOpenChange, role, tabIndex, onClick, onKeyDown }) =>
+        ({
+          id,
+          open,
+          title,
+          description,
+          variant,
+          onOpenChange,
+          role,
+          tabIndex,
+          onClick,
+          onKeyDown,
+        }) =>
           open && (
             <li
               key={id}
@@ -66,16 +78,32 @@ function OfflineNotices({ toasts }: ToastListProps) {
               tabIndex={tabIndex}
               onClick={onClick}
               onKeyDown={onKeyDown}
-              className="flex items-start gap-2 rounded-xl border bg-card p-4 text-sm text-card-foreground shadow-lg [&[role=button]]:cursor-pointer"
+              className={cn(
+                "flex items-start justify-between gap-2 rounded-xl border bg-card px-4 py-3 text-sm text-card-foreground shadow-[var(--overlay-shadow)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring",
+                variant === "destructive" &&
+                  "border-destructive/45 border-l-[3px] border-l-destructive",
+                onClick && "cursor-pointer hover:border-brand"
+              )}
             >
-              <div className="min-w-0 wrap-anywhere">
-                <div className="font-semibold">{localizeNotice(title)}</div>
-                {localizeNotice(description)}
+              <div className="grid min-w-0 gap-1 wrap-anywhere">
+                {title && (
+                  <div
+                    className={cn("font-semibold", variant === "destructive" && "text-destructive")}
+                  >
+                    {localizeNotice(title)}
+                  </div>
+                )}
+                {description && (
+                  <div className="text-[0.8125rem] leading-5 text-muted-foreground">
+                    {localizeNotice(description)}
+                  </div>
+                )}
               </div>
               <Button
                 type="button"
                 size="sm"
                 variant="outline"
+                className="shrink-0"
                 onKeyDown={(event) => {
                   if (event.key === "Enter" || event.key === " ") event.stopPropagation()
                 }}

@@ -11,18 +11,46 @@ export const PasswordInput = React.forwardRef<HTMLInputElement, PasswordInputPro
   ({ className, disabled, ...props }, ref) => {
     const [show, setShow] = React.useState(false)
     const container = React.useRef<HTMLDivElement>(null)
-    // 保存后直接清空受控值不会触发表单 reset，下一份凭据应恢复遮蔽。
+    // 同一个组件可能被复用于另一个字段。保存后受控值也可能直接清空，
+    // 不触发表单 reset。新一轮输入需要重新显式选择显示。
+    const empty = props.value === ""
+    React.useLayoutEffect(() => setShow(false), [props.id, props.name, props.form, disabled])
     React.useLayoutEffect(() => {
-      if (props.value === "") setShow(false)
-    }, [props.value])
-    React.useEffect(() => {
+      if (empty) setShow(false)
+    }, [empty])
+    React.useLayoutEffect(() => {
       if (!show) return
-      // reset 会清空输入值，但不会重置 React 的明文开关。绑定实际所属表单（含 form 属性）。
-      const form = container.current?.querySelector("input")?.form
-      if (!form) return
+      const input = container.current?.querySelector("input")
+      const form = input?.form
       const hide = () => setShow(false)
-      form.addEventListener("reset", hide)
-      return () => form.removeEventListener("reset", hide)
+      const hideIfCleared = () => {
+        if (!input?.value) hide()
+      }
+      const hideIfInactive = () => {
+        if (document.visibilityState === "hidden" || input?.matches(":disabled")) hide()
+      }
+      // 个人资料页保存时只禁用外层 fieldset，输入框自身的 disabled 属性不会变化。
+      // 让浏览器判断实际禁用状态，保留第一个 legend 内可编辑控件的例外。
+      const observer = new MutationObserver(hideIfInactive)
+      for (
+        let group = input?.closest("fieldset");
+        group;
+        group = group.parentElement?.closest("fieldset")
+      ) {
+        observer.observe(group, { attributeFilter: ["disabled"] })
+      }
+      hideIfInactive()
+      form?.addEventListener("reset", hide)
+      input?.addEventListener("input", hideIfCleared)
+      document.addEventListener("visibilitychange", hideIfInactive)
+      window.addEventListener("pagehide", hide)
+      return () => {
+        observer.disconnect()
+        document.removeEventListener("visibilitychange", hideIfInactive)
+        form?.removeEventListener("reset", hide)
+        input?.removeEventListener("input", hideIfCleared)
+        window.removeEventListener("pagehide", hide)
+      }
     }, [show, props.form])
     return (
       <div ref={container} className="relative">
@@ -37,13 +65,18 @@ export const PasswordInput = React.forwardRef<HTMLInputElement, PasswordInputPro
           type="button"
           variant="ghost"
           size="icon"
-          className="absolute inset-y-0 right-1 my-auto h-8 w-8 text-muted-foreground hover:text-foreground"
+          className={cn(
+            "absolute inset-y-0 right-1 my-auto h-8 w-8 text-muted-foreground hover:text-foreground",
+            "focus-visible:inset-ring-2 focus-visible:inset-ring-ring focus-visible:ring-0 focus-visible:ring-offset-0",
+            "aria-pressed:bg-brand-soft aria-pressed:text-brand-strong aria-pressed:hover:bg-brand-soft aria-pressed:hover:text-brand-strong",
+            "forced-colors:focus-visible:outline-solid forced-colors:focus-visible:outline-2 forced-colors:focus-visible:-outline-offset-2 forced-colors:focus-visible:outline-[ButtonText] forced-colors:aria-pressed:border-[ButtonText]"
+          )}
           disabled={disabled}
           aria-pressed={show}
           // 鼠标点击显隐时保留输入框焦点，用户可以直接继续输入。
           // 键盘激活仍保留按钮焦点，避免破坏 Tab 导航顺序。
           onMouseDown={(event) => event.preventDefault()}
-          onClick={() => setShow(!show)}
+          onClick={() => setShow((visible) => !visible)}
         >
           {show ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
           <span className="sr-only">{show ? uiText("隐藏密码") : uiText("显示密码")}</span>

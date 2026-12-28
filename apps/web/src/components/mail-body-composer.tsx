@@ -1,6 +1,6 @@
 import * as React from "react"
+import { Node } from "@tiptap/core"
 import { DOMParser as ProseMirrorDOMParser } from "@tiptap/pm/model"
-import { Node as TiptapNode } from "@tiptap/core"
 import { EditorContent, useEditor } from "@tiptap/react"
 import StarterKit from "@tiptap/starter-kit"
 import LinkExtension from "@tiptap/extension-link"
@@ -35,13 +35,7 @@ import { cn, formatBytes } from "@/lib/utils"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Badge } from "@/components/ui/badge"
-import {
-  Dialog,
-  DialogContent,
-  DialogHeader,
-  DialogTitle,
-  DialogTrigger,
-} from "@/components/ui/dialog"
+import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -74,13 +68,11 @@ import {
   normalizeInsertUrl,
   selectedImageAttributes,
 } from "@/lib/composer-helpers"
-import { attachmentPreviewPolicy } from "@/lib/mail-attachment-preview"
 import { applyComposeLink } from "@/lib/compose-link"
 import {
   type InsertDialogState,
   type InsertDialogValue,
   InsertContentDialog,
-  RenameAttachmentDialog,
   ToolbarButton,
   ToolbarTextButton,
 } from "@/components/mail-composer-parts"
@@ -91,46 +83,7 @@ const MailHtmlFrame = React.lazy(() =>
 const FormatToolbar = React.lazy(() => import("@/components/mail-composer-format"))
 const ScheduleDialog = React.lazy(() => import("@/components/mail-composer-schedule"))
 
-const AttachmentPreviewContent = React.lazy(() =>
-  import("@/components/mail-attachment").then(({ AttachmentPreviewContent }) => ({
-    default: AttachmentPreviewContent,
-  }))
-)
-
-function ComposeFilePreview({ file }: { file: File }) {
-  const [selected, setSelected] = React.useState<File>()
-  const { previewable, tooLarge } = attachmentPreviewPolicy(file)
-  if (!previewable || tooLarge) return null
-  return (
-    <Dialog open={selected === file} onOpenChange={(open) => setSelected(open ? file : undefined)}>
-      <DialogTrigger asChild>
-        <Button
-          type="button"
-          variant="ghost"
-          size="icon"
-          className="size-6 shrink-0"
-          title={uiText("预览附件")}
-          aria-label={uiText("预览附件 {0}", [file.name])}
-        >
-          <Eye />
-        </Button>
-      </DialogTrigger>
-      {selected === file && (
-        <React.Suspense
-          fallback={
-            <DialogContent aria-describedby={undefined}>
-              <DialogTitle>{uiText("正在加载附件…")}</DialogTitle>
-            </DialogContent>
-          }
-        >
-          <AttachmentPreviewContent source={file} />
-        </React.Suspense>
-      )}
-    </Dialog>
-  )
-}
-
-const ScheduleCardNode = TiptapNode.create({
+const ScheduleCardNode = Node.create({
   name: "scheduleCard",
   group: "block",
   atom: true,
@@ -211,7 +164,6 @@ export const MailBodyComposer = React.memo(function MailBodyComposer({
   onUserEdit,
   onPickFiles,
   onRemoveFile,
-  onRenameFile,
   removedFiles,
   onUndoFileRemoval,
 }: {
@@ -230,7 +182,6 @@ export const MailBodyComposer = React.memo(function MailBodyComposer({
   onUserEdit?: () => void
   onPickFiles: (files: File[]) => void
   onRemoveFile: (index: number | "all") => void
-  onRenameFile: (index: number, file: File, name: string) => boolean
   removedFiles?: File[]
   onUndoFileRemoval: () => void
 }) {
@@ -771,7 +722,7 @@ export const MailBodyComposer = React.memo(function MailBodyComposer({
           <div className="flex flex-wrap gap-2">
             {files.map((file, index) => (
               <Badge
-                key={`${file.size}-${index}`}
+                key={`${file.name}-${file.size}-${index}`}
                 variant="outline"
                 className="h-8 max-w-full gap-2 rounded-lg border-border/70 bg-muted/30 px-2 font-normal"
               >
@@ -780,16 +731,11 @@ export const MailBodyComposer = React.memo(function MailBodyComposer({
                   {file.name}
                 </bdi>
                 <span className="text-muted-foreground">{formatBytes(file.size)}</span>
-                <ComposeFilePreview file={file} />
-                <RenameAttachmentDialog
-                  file={file}
-                  onRename={(name) => onRenameFile(index, file, name)}
-                />
                 <Button
                   type="button"
                   variant="ghost"
                   size="icon"
-                  className="size-6 shrink-0 rounded-lg"
+                  className="h-5 w-5 rounded-lg"
                   aria-label={uiText("移除附件 {0}", [file.name])}
                   onClick={() => removeFiles(index)}
                 >

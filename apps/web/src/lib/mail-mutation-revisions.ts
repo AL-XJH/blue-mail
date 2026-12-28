@@ -1,7 +1,4 @@
-import type { QueryClient } from "@tanstack/react-query"
 import type { MailLabel } from "./api-types"
-import { authSessionGeneration } from "./auth-session"
-import { ApiError } from "./ui-errors"
 
 // 标签写入返回操作后的完整列表。移除最后一个标签应收到空数组，空响应不能确认成功。
 export function requireMailLabelReceipt(
@@ -50,11 +47,6 @@ export class MailMutationRevisions {
     }
   >()
   private nextRevision = 0
-  private readonly generation = authSessionGeneration()
-
-  get active() {
-    return this.generation === authSessionGeneration()
-  }
 
   begin(key: string): number {
     const revision = ++this.nextRevision
@@ -63,7 +55,7 @@ export class MailMutationRevisions {
   }
 
   isCurrent(key: string, revision: number): boolean {
-    return this.active && this.revisions.get(key) === revision
+    return this.revisions.get(key) === revision
   }
 
   // 连续点击以最后一次意图为准，行组件可能还没渲染新的缓存值。
@@ -108,11 +100,7 @@ export class MailMutationRevisions {
 
   run<T>(key: string, operation: () => Promise<T>): Promise<T> {
     const previous = this.queues.get(key) || Promise.resolve()
-    const result = previous.then(() => {
-      // 请求层从实际发起请求时捕获会话，不能让旧会话排队的写入借用新身份。
-      if (!this.active) throw new ApiError(401, "unauthorized")
-      return operation()
-    })
+    const result = previous.catch(() => undefined).then(operation)
     const tail = result.then(
       () => undefined,
       () => undefined
@@ -145,17 +133,4 @@ export class MailAutoRead {
     this.suppressed = true
     return true
   }
-}
-
-// 离开邮件页不会取消正在执行的 mutation。返回时必须沿用同一缓存的写队列
-// 和回滚基准，否则旧阅读器的自动已读可能晚于新阅读器的手动未读。
-const revisionsByClient = new WeakMap<QueryClient, MailMutationRevisions>()
-
-export function mailMutationRevisions(client: QueryClient) {
-  let revisions = revisionsByClient.get(client)
-  if (!revisions?.active) {
-    revisions = new MailMutationRevisions()
-    revisionsByClient.set(client, revisions)
-  }
-  return revisions
 }

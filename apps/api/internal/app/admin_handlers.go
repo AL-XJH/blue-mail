@@ -491,7 +491,6 @@ func (a *App) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusInternalServerError, "failed to create user")
 		return
 	}
-	a.auditAdmin(r, "user.create", id)
 	user, err := a.adminUserByID(r.Context(), id)
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to load user")
@@ -696,12 +695,6 @@ func (a *App) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 	// 停用是 containment 动作：不撤销现有会话的话，被停用的账号在管理员
 	// 重新启用时，所有旧 Cookie 和 90 天 API token 会一起复活。
 	if disabled && !existing.Disabled {
-		// The UPDATE now holds the same user row that collection admission
-		// locks. Another instance may have bound a target after preflight.
-		if err := a.collectionTargetInUseWith(r.Context(), tx, "user", id); err != nil {
-			respondCollectionGuardError(w, err)
-			return
-		}
 		if err := revokeUserSessionsTx(r.Context(), tx, id, ""); err != nil {
 			respondError(w, http.StatusInternalServerError, "failed to revoke sessions")
 			return
@@ -725,12 +718,6 @@ func (a *App) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusInternalServerError, "failed to update user")
 		return
 	}
-	a.auditAdminUpdate(r, "user.update", id, map[string]bool{
-		"displayName":        displayNameOverride != nil,
-		"disabled":           disabled != existing.Disabled,
-		"role":               roleChanged,
-		"permissionGroupIds": shouldUpdatePermissionGroups,
-	})
 	user, err := a.adminUserByID(r.Context(), id)
 	if err != nil {
 		respondError(w, http.StatusNotFound, "user not found")
@@ -936,7 +923,6 @@ func (a *App) handleResetUserPassword(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusInternalServerError, "failed to save password")
 		return
 	}
-	a.auditAdmin(r, "user.password.reset", id)
 	respondJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -1073,17 +1059,12 @@ func (a *App) handleDeleteUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	removeFiles, err := a.purgeUserMailDataTx(r.Context(), tx, id)
-	if errors.Is(err, errCollectionTargetInUse) {
-		respondCollectionGuardError(w, err)
-		return
-	}
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to delete user mail data")
 		return
 	}
 	a.collectionMu.Unlock()
 	collectionLocked = false
-	a.auditAdmin(r, "user.delete", id)
 	removeFiles()
 	respondJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
@@ -1258,9 +1239,6 @@ func (a *App) deleteMailboxTx(ctx context.Context, tx *sql.Tx, mailboxID, expect
 	if expectedUserID != "" && ownerID != expectedUserID {
 		return nil, errMailboxOwnerChanged
 	}
-	if err := a.collectionTargetInUseWith(ctx, tx, "mailbox", mailboxID); err != nil {
-		return nil, err
-	}
 	attachmentRoot := filepath.Join(strings.TrimSpace(a.config().DataDir), "attachments")
 	mailboxes := []mailboxPath{{id: mailboxID, domain: domain, localPart: localPart}}
 	ids, err := mailboxMessageIDs(ctx, tx, mailboxes)
@@ -1350,10 +1328,6 @@ func (a *App) purgeUserMailDataTx(ctx context.Context, tx *sql.Tx, userID string
 		return nil, err
 	}
 	rows.Close()
-	// Recheck after locking the mailboxes and before moving any maildirs.
-	if err := a.collectionTargetInUseWith(ctx, tx, "user", userID); err != nil {
-		return nil, err
-	}
 	attachmentRoot := filepath.Join(strings.TrimSpace(a.config().DataDir), "attachments")
 	ids, err := mailboxMessageIDs(ctx, tx, mailboxes)
 	if err != nil {
@@ -1915,8 +1889,7 @@ func (a *App) updateMailbox(w http.ResponseWriter, r *http.Request, openAPI bool
 		respondError(w, http.StatusForbidden, "cannot reassign this mailbox")
 		return
 	}
-	changesTarget := (status != nil && *status != "active") || userID != existingMailbox.UserID
-	if changesTarget {
+	if (status != nil && *status != "active") || userID != existingMailbox.UserID {
 		if err := a.collectionTargetInUse(r.Context(), "mailbox", id); err != nil {
 			respondCollectionGuardError(w, err)
 			return
@@ -1987,14 +1960,6 @@ func (a *App) updateMailbox(w http.ResponseWriter, r *http.Request, openAPI bool
 			respondError(w, http.StatusConflict, "mailbox owner changed, reload and retry")
 		}
 		return
-	}
-	// The mailbox row is locked by UPDATE. Check the latest references
-	// before detaching anything from the previous owner.
-	if changesTarget {
-		if err := a.collectionTargetInUseWith(r.Context(), tx, "mailbox", id); err != nil {
-			respondCollectionGuardError(w, err)
-			return
-		}
 	}
 	var detached detachedMailboxFiles
 	if userID != existingMailbox.UserID {
@@ -2080,10 +2045,6 @@ func (a *App) deleteAuthorizedMailbox(w http.ResponseWriter, r *http.Request, id
 		}
 	}
 	removeFiles, err := a.deleteMailboxTx(r.Context(), tx, id, owner)
-	if errors.Is(err, errCollectionTargetInUse) {
-		respondCollectionGuardError(w, err)
-		return
-	}
 	if err != nil {
 		if errors.Is(err, errMailboxOwnerChanged) {
 			respondError(w, http.StatusConflict, "mailbox was re-assigned by another request; reload and retry")

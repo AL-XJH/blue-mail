@@ -8,10 +8,8 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"testing"
-	"time"
 )
 
 var testAvatarPNG, _ = base64.StdEncoding.DecodeString("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")
@@ -137,88 +135,5 @@ func TestAvatarRejectsOversizedUpload(t *testing.T) {
 	}
 	if strings.Contains(resp.Header.Get("Content-Type"), "json") {
 		// response body is consumed by the helper; status is the contract.
-	}
-}
-
-func TestAvatarRevalidationOnRapidReplacement(t *testing.T) {
-	a := newTestApp(t)
-	stopTestWorkers(a)
-	client := audit118Client(t, a)
-	user, _ := defaultAdminUserAndMailbox(t, a)
-	path := a.avatarPath(user.ID)
-	stamp := time.Unix(1712345678, 0)
-	upload := func(data []byte) {
-		t.Helper()
-		if resp, body := uploadTestAvatar(t, client, data, ""); resp.StatusCode != 200 {
-			t.Fatalf("upload=%d %s", resp.StatusCode, body)
-		}
-		// 同一秒内的上传，或仅支持秒级时间戳的存储。
-		if err := os.Chtimes(path, stamp, stamp); err != nil {
-			t.Fatal(err)
-		}
-	}
-	get := func(tag string, wantStatus int, want []byte) string {
-		t.Helper()
-		req, err := http.NewRequest("GET", client.server.URL+"/api/me/avatar", nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		req.AddCookie(client.cookie)
-		if tag != "" {
-			req.Header.Set("If-None-Match", "W/"+tag)
-			req.Header.Set("If-Modified-Since", stamp.UTC().Format(http.TimeFormat))
-		}
-		res, err := http.DefaultClient.Do(req)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer res.Body.Close()
-		data, err := io.ReadAll(res.Body)
-		if err != nil || res.StatusCode != wantStatus || !bytes.Equal(data, want) {
-			t.Fatalf("status=%d bytes=%d err=%v", res.StatusCode, len(data), err)
-		}
-		if cache := res.Header.Get("Cache-Control"); !strings.Contains(cache, "private") || !strings.Contains(cache, "no-cache") {
-			t.Errorf("avatar cache=%q", cache)
-		}
-		if res.Header.Get("ETag") == "" {
-			t.Fatal("missing ETag")
-		}
-		return res.Header.Get("ETag")
-	}
-	upload(testAvatarPNG)
-	tag := get("", 200, testAvatarPNG)
-	if got := get(tag, 304, nil); got != tag {
-		t.Fatalf("304 etag=%q want %q", got, tag)
-	}
-	gif, err := base64.StdEncoding.DecodeString("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==")
-	if err != nil {
-		t.Fatal(err)
-	}
-	upload(gif)
-	next := get(tag, 200, gif)
-	if next == tag {
-		t.Fatal("stale avatar validator")
-	}
-	get(next, 304, nil)
-}
-
-func TestAvatarRejectsInvalidStoredContent(t *testing.T) {
-	a := newTestApp(t)
-	stopTestWorkers(a)
-	client := audit118Client(t, a)
-	user, _ := defaultAdminUserAndMailbox(t, a)
-	if res, _ := uploadTestAvatar(t, client, testAvatarPNG, ""); res.StatusCode != 200 {
-		t.Fatal(res.StatusCode)
-	}
-	for _, data := range [][]byte{[]byte("<html>broken</html>"), nil, append(bytes.Clone(testAvatarPNG), make([]byte, maxAvatarBytes)...)} {
-		if err := os.WriteFile(a.avatarPath(user.ID), data, 0600); err != nil {
-			t.Fatal(err)
-		}
-		if status := client.do("GET", "/api/me/avatar", nil, nil); status != http.StatusNotFound {
-			t.Errorf("size=%d status=%d", len(data), status)
-		}
-		if len(data) > maxAvatarBytes && a.userAvatarURL(user.ID) != "" {
-			t.Error("oversized avatar advertised")
-		}
 	}
 }

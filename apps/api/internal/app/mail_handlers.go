@@ -119,9 +119,6 @@ type storedMessage struct {
 	// SpamVerdict 记录收信时 MTA/过滤器的判定（X-Spam-Status: Yes），
 	// 用于「垃圾判定」统计；与用户黑名单拦截是两条独立来源。
 	SpamVerdict bool
-	// 仅在本地投递快照中携带，原始 SMTP 头不会随收件副本存入 messages。
-	SuppressVacation bool `json:",omitempty"`
-	VacationReply    bool `json:",omitempty"`
 }
 
 func (a *App) handleMyMailboxes(w http.ResponseWriter, r *http.Request) {
@@ -2330,22 +2327,6 @@ func (a *App) recordSMTPRate(ctx context.Context, user *User, mb *Mailbox, recip
 	if err := a.lockUserQuotaRowTx(ctx, tx, user.ID); err != nil {
 		return "", err
 	}
-	chargeID, err := chargeSMTPRateTx(ctx, tx, user, mb, recipients, now)
-	if err != nil {
-		return "", err
-	}
-	if err := tx.Commit(); err != nil {
-		return "", err
-	}
-	return chargeID, nil
-}
-
-// 调用方已锁定用户额度行。假期回复需要把额度、限频和投递任务一起提交。
-func chargeSMTPRateTx(ctx context.Context, tx *sql.Tx, user *User, mb *Mailbox, recipients int, now time.Time) (string, error) {
-	limits := user.Limits
-	if user.Role == "admin" || (limits.SMTPDailyLimit == 0 && limits.SMTPMinuteLimit == 0) {
-		return "", nil
-	}
 	if limits.SMTPDailyLimit > 0 {
 		var used int
 		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(SUM(recipients),0) FROM smtp_send_events WHERE user_id=? AND created_at>=?`, user.ID, now.Add(-24*time.Hour).Format(time.RFC3339Nano)).Scan(&used); err != nil {
@@ -2366,6 +2347,9 @@ func chargeSMTPRateTx(ctx context.Context, tx *sql.Tx, user *User, mb *Mailbox, 
 	}
 	chargeID := newID("smtp")
 	if _, err := tx.ExecContext(ctx, `INSERT INTO smtp_send_events(id,user_id,mailbox_id,created_at,recipients) VALUES(?,?,?,?,?)`, chargeID, user.ID, mb.ID, now.Format(time.RFC3339Nano), recipients); err != nil {
+		return "", err
+	}
+	if err := tx.Commit(); err != nil {
 		return "", err
 	}
 	return chargeID, nil
@@ -4094,26 +4078,10 @@ func decodeMessageFlag(r *http.Request, field string) (*bool, error) {
 	return value, nil
 }
 
-// 在读请求体和等待邮件锁之前，用同一快照确定邮箱归属和标记应同步的账号。
-func (a *App) messageFlagTarget(w http.ResponseWriter, r *http.Request) *MailMessage {
-	msg := &MailMessage{ID: chi.URLParam(r, "id")}
-	var account sql.NullString
-	err := a.db.QueryRowContext(r.Context(), `SELECT m.mailbox_id,`+flagAccountSQL+` FROM messages m WHERE m.id=? AND `+activeFlagOwner, msg.ID, currentUser(r).ID).Scan(&msg.MailboxID, &account)
-	if err != nil {
-		respondMailScopeLookupError(w, "message", err)
-		return nil
-	}
-	if !account.Valid {
-		respondError(w, http.StatusConflict, errExternalMessageAmbiguousAccount.Error())
-		return nil
-	}
-	msg.ExternalAccountID = account.String
-	return msg
-}
-
 func (a *App) handleMarkRead(w http.ResponseWriter, r *http.Request) {
-	msg := a.messageFlagTarget(w, r)
-	if msg == nil {
+	msg, err := a.loadMessageForRequest(r, chi.URLParam(r, "id"), false)
+	if err != nil {
+		respondError(w, http.StatusNotFound, "message not found")
 		return
 	}
 	value, err := decodeMessageFlag(r, "read")
@@ -4132,15 +4100,14 @@ func (a *App) handleMarkRead(w http.ResponseWriter, r *http.Request) {
 	}
 	// 外部导入件在本地列表里打开时走的就是这个接口；账号开了「同步已读状态」
 	// 就把 \Seen 推到远端，否则网页读了、手机上还是未读。
-	if msg.ExternalAccountID != "" {
-		a.externalIMAPSyncReadStateOnServer(r.Context(), []string{msg.ID}, read)
-	}
+	a.externalIMAPSyncReadStateOnServer(r.Context(), []string{msg.ID}, read)
 	respondJSON(w, http.StatusOK, map[string]any{"ok": true, "read": read})
 }
 
 func (a *App) handleStar(w http.ResponseWriter, r *http.Request) {
-	msg := a.messageFlagTarget(w, r)
-	if msg == nil {
+	msg, err := a.loadMessageForRequest(r, chi.URLParam(r, "id"), false)
+	if err != nil {
+		respondError(w, http.StatusNotFound, "message not found")
 		return
 	}
 	value, err := decodeMessageFlag(r, "starred")
@@ -4158,9 +4125,7 @@ func (a *App) handleStar(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// 外部导入件：星标同样要落到原邮箱，否则手机上看到的还是没有星。
-	if msg.ExternalAccountID != "" {
-		a.externalIMAPSyncStarForAccount(r.Context(), []string{msg.ID}, starred, msg.ExternalAccountID)
-	}
+	a.externalIMAPSyncStarStateOnServer(r.Context(), []string{msg.ID}, starred)
 	respondJSON(w, http.StatusOK, map[string]any{"ok": true, "starred": starred})
 }
 

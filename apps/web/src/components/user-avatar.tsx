@@ -16,7 +16,12 @@ type UserAvatarProps = {
  * Avatar with no letter flash while the remote image is still loading.
  * The fallback initial is only rendered when there is no image or it failed.
  */
-export function UserAvatar({
+export const UserAvatar = React.memo(function UserAvatar(props: UserAvatarProps) {
+  // 图片来源改变时同时重置加载状态与失败记录，移除再上传同一地址也能重试。
+  return <AvatarContent key={props.src} {...props} />
+})
+
+function AvatarContent({
   src,
   name,
   className,
@@ -24,17 +29,16 @@ export function UserAvatar({
   fallbackText = "?",
   imageClassName,
 }: UserAvatarProps) {
-  const [failedSrc, setFailedSrc] = React.useState<string | null>(null)
-  const failed = Boolean(src) && failedSrc === src
+  const [failed, setFailed] = React.useState(false)
   const showFallback = !src || failed
-  // 名称为空时使用中性占位符，避免写死中文。
-  const initial = Array.from(name.trim())[0]?.toUpperCase() || fallbackText
+  // 有图片时不解析名称。回退时按码点读取首字，避免拆开代理对。
+  const first = showFallback ? name.trimStart().codePointAt(0) : undefined
 
   return (
     <Avatar
       className={cn(
-        "bg-muted transition-colors duration-200",
-        showFallback && "text-foreground",
+        "bg-muted transition-colors duration-200 after:pointer-events-none after:absolute after:inset-0 after:rounded-[inherit] after:border after:border-foreground/10",
+        showFallback && "bg-brand-soft font-semibold text-brand-strong",
         className
       )}
     >
@@ -42,15 +46,18 @@ export function UserAvatar({
         <AvatarImage
           src={src}
           alt={name}
-          className={cn("transition-opacity duration-200", imageClassName)}
+          className={cn(
+            "object-cover motion-safe:animate-in motion-safe:fade-in-0 motion-safe:duration-200",
+            imageClassName
+          )}
           onLoadingStatusChange={(status) => {
-            if (status === "error") setFailedSrc(src)
+            if (status === "error") setFailed(true)
           }}
         />
       ) : null}
       {showFallback ? (
         <AvatarFallback className={cn("bg-transparent", fallbackClassName)}>
-          {initial}
+          {first === undefined ? fallbackText : String.fromCodePoint(first).toUpperCase()}
         </AvatarFallback>
       ) : null}
     </Avatar>

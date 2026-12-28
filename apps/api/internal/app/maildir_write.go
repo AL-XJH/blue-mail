@@ -30,9 +30,6 @@ func (a *App) buildStoredMessageMIME(ctx context.Context, msg storedMessage, att
 		Subject: msg.Subject, Text: msg.BodyText, HTML: msg.BodyHTML, MessageID: msg.MessageID,
 		InReplyTo: msg.InReplyTo, References: msg.References, ReplyTo: msg.ReplyTo,
 		Date: messageDate(msg), Attachments: attachments}
-	if msg.VacationReply {
-		return buildVacationMIME(m)
-	}
 	if strings.EqualFold(folder, "Drafts") || strings.EqualFold(folder, "Sent") {
 		return buildPrivateMIME(m)
 	}
@@ -708,11 +705,8 @@ func (a *App) tombstoneMessageMappings(ctx context.Context, tx *sql.Tx, id strin
 // 显式标记支持导入件，本地详情自动已读只适用于仍未映射的邮件。
 func (a *App) setUserMessageFlag(ctx context.Context, userID string, msg *MailMessage, action string, value *bool) (bool, error) {
 	scope := flagWriteScope{where: "m.mailbox_id=? AND " + activeFlagOwner, args: []any{msg.MailboxID, userID}}
-	if action == "open" || msg.ExternalAccountID == "" {
+	if action == "open" {
 		scope.where += " AND NOT EXISTS (SELECT 1 FROM external_imap_messages em WHERE em.local_message_id=m.id)"
-	} else {
-		scope.where += " AND " + flagAccountSQL + "=?"
-		scope.args = append(scope.args, msg.ExternalAccountID)
 	}
 	defer a.lockMaildirMessage(msg.ID)()
 	query, args := scope.guard(`SELECT `+maildirStateColumns+` FROM messages m WHERE m.id=?`, []any{msg.ID})

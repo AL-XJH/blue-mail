@@ -1,5 +1,5 @@
 import { invalidateMailQueries } from "./mail-message-cache"
-import { isCancelledError, type QueryClient } from "@tanstack/react-query"
+import type { QueryClient } from "@tanstack/react-query"
 import type { ListResponse, ScheduledSend } from "./api-types"
 
 type ScheduleLink = Pick<ScheduledSend, "draftId" | "mailboxId" | "status">
@@ -37,35 +37,13 @@ export async function draftHasSchedule(
   draftId: string,
   load: (mailboxId: string) => Promise<ListResponse<ScheduledSend>>
 ) {
-  const queryKey = ["scheduled-sends", mailboxId]
-  const before = client.getQueryState(queryKey)?.dataUpdateCount ?? 0
-  const request = client.fetchQuery({
-    queryKey,
+  const result = await client.fetchQuery({
+    queryKey: ["scheduled-sends", mailboxId],
     queryFn: () => load(mailboxId),
     staleTime: 0,
     retry: false,
   })
-  const cache = client.getQueryCache()
-  const query = cache.find<ListResponse<ScheduledSend>>({ queryKey, exact: true })
-  try {
-    await request
-  } catch (error) {
-    if (!isCancelledError(error)) throw error
-  }
-  // 有旧缓存时，取消 fetchQuery 也会正常返回取消前的快照。若新建或取消排期
-  // 已经触发补查，跟随同一查询的新请求；没有新结果就不能凭旧列表放行。
-  if (query?.state.fetchStatus === "fetching") await query.promise
-  if (
-    !query ||
-    cache.get(query.queryHash) !== query ||
-    query.state.fetchStatus !== "idle" ||
-    query.state.status !== "success" ||
-    query.state.isInvalidated ||
-    query.state.dataUpdateCount <= before
-  ) {
-    throw new Error("无法确认草稿的定时发送状态，请刷新后重试。")
-  }
-  return checkDraftSchedules(query.state.data?.items, mailboxId, draftId)
+  return checkDraftSchedules(result?.items, mailboxId, draftId)
 }
 
 // Checking a schedule and reading the draft are independent. Delay using the

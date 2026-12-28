@@ -183,7 +183,6 @@ func (a *App) handleUpdateSenderLogoPack(w http.ResponseWriter, r *http.Request)
 	if a.log != nil {
 		a.log.Info("sender logo pack updated", "version", manifest.Version, "files", files, "duration", time.Since(started))
 	}
-	a.auditAdmin(r, "settings.sender_logos.update", "")
 	respondJSON(w, http.StatusOK, map[string]any{
 		"ok":         true,
 		"version":    manifest.Version,

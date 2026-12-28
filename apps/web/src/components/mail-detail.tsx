@@ -5,7 +5,6 @@ import {
   Archive,
   ArchiveRestore,
   ChevronDown,
-  ChevronUp,
   Copy,
   Ellipsis,
   FolderInput,
@@ -28,11 +27,6 @@ import {
 
 import { useMutation, useQuery } from "@tanstack/react-query"
 
-import { searchableMailHtml } from "@/components/mail-content"
-import { Dialog, DialogContent, DialogTitle, DialogTrigger } from "@/components/ui/dialog"
-import { Input } from "@/components/ui/input"
-import { MAX_SEARCH_QUERY_LENGTH } from "@/lib/mail-pagination"
-import { textPreviewMatches } from "@/lib/mail-text-preview"
 import { MailHtmlFrame } from "@/components/mail-html-frame"
 import { SenderAvatar } from "@/components/sender-avatar"
 import { Badge } from "@/components/ui/badge"
@@ -177,7 +171,6 @@ export function MessageDetailError({
 }
 
 export function CompactMessageDetail({
-  searchTerm,
   selected,
   threadMessages,
   loading,
@@ -215,7 +208,6 @@ export function CompactMessageDetail({
   language,
 }: {
   selected?: MailMessage
-  searchTerm?: string
   threadMessages: MailMessage[]
   loading: boolean
   failure?: React.ReactNode
@@ -580,7 +572,6 @@ export function CompactMessageDetail({
                 )}
               </div>
               <MessageMetaPanel
-                searchTerm={searchTerm}
                 message={selected}
                 onSearchSender={onSearchSender}
                 onComposeTo={onComposeTo}
@@ -1124,7 +1115,6 @@ const MessageRecipients = React.memo(function MessageRecipients({
 })
 
 const MessageMetaPanel = React.memo(function MessageMetaPanel({
-  searchTerm,
   message,
   onSearchSender,
   onComposeTo,
@@ -1135,7 +1125,6 @@ const MessageMetaPanel = React.memo(function MessageMetaPanel({
   labelPending,
 }: AddressActions & {
   message: MailMessage
-  searchTerm?: string
   attachmentTarget?: React.RefObject<HTMLDivElement | null>
   onSearchSender: (query: string) => void
   availableLabels?: MailLabel[]
@@ -1220,34 +1209,6 @@ const MessageMetaPanel = React.memo(function MessageMetaPanel({
             bcc={message.bcc}
             deliveredTo={message.recipientAddress || message.mailboxAddress || ""}
           />
-          {(message.bodyText || message.bodyHtml) && (
-            <Dialog>
-              <DialogTrigger asChild>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  className="h-6 gap-1 px-1 text-xs text-muted-foreground [&_svg]:size-3.5"
-                >
-                  <Search />
-                  {uiText("查找正文")}
-                </Button>
-              </DialogTrigger>
-              <DialogContent
-                aria-describedby={undefined}
-                className="flex h-[80svh] max-w-3xl flex-col gap-3 overflow-hidden p-4 sm:p-6"
-              >
-                <DialogTitle className="truncate pr-6">
-                  {uiText("查找原文 · {0}", [message.subject || uiText("(无主题)")])}
-                </DialogTitle>
-                <BodySearch
-                  bodyText={message.bodyText}
-                  bodyHtml={message.bodyHtml}
-                  initialQuery={searchTerm}
-                />
-              </DialogContent>
-            </Dialog>
-          )}
           {attachmentTarget && attachmentCount > 0 && (
             <Button
               type="button"
@@ -1439,164 +1400,5 @@ function AddressList({
         value={readerAddressInput(values)}
       />
     </div>
-  )
-}
-
-// DialogContent 关闭即卸载。正文和搜索位置不写入导航记录，每次打开都从当前列表词开始。
-function BodySearch({
-  bodyText,
-  bodyHtml,
-  initialQuery,
-}: Pick<MailMessage, "bodyText" | "bodyHtml"> & { initialQuery?: string }) {
-  const [query, setQuery] = React.useState(initialQuery || "")
-  const [index, setIndex] = React.useState(0)
-  const [caseSensitive, setCaseSensitive] = React.useState(false)
-  const [showHtmlText, setShowHtmlText] = React.useState(false)
-  const input = React.useRef<HTMLInputElement>(null)
-  const active = React.useRef<HTMLElement>(null)
-  const hasPlain = React.useMemo(() => !!bodyText?.trim(), [bodyText])
-  const fromHtml = !!bodyHtml && (!hasPlain || showHtmlText)
-  const text = React.useMemo(
-    () => (fromHtml && bodyHtml ? searchableMailHtml(bodyHtml) : bodyText || ""),
-    [fromHtml, bodyHtml, bodyText]
-  )
-  const matches = React.useMemo(
-    () => textPreviewMatches(text, query, caseSensitive),
-    [text, query, caseSensitive]
-  )
-  const current = index < matches.length ? index : 0
-  const offset = matches[current]
-  React.useLayoutEffect(() => {
-    active.current?.scrollIntoView({ block: "center", inline: "nearest" })
-  }, [offset, text, query])
-  function advance(step: number) {
-    if (matches.length) setIndex((current + step + matches.length) % matches.length)
-  }
-  return (
-    <>
-      <div className="flex flex-wrap items-center gap-1">
-        <Input
-          ref={input}
-          type="search"
-          className="h-8 min-w-0 flex-1 basis-32"
-          value={query}
-          maxLength={MAX_SEARCH_QUERY_LENGTH}
-          autoComplete="off"
-          spellCheck={false}
-          placeholder={uiText("在正文中查找")}
-          aria-label={uiText("在正文中查找")}
-          onChange={(event) => {
-            setQuery(event.target.value)
-            setIndex(0)
-          }}
-          onKeyDown={(event) => {
-            if (
-              event.key !== "Enter" ||
-              event.nativeEvent.isComposing ||
-              event.nativeEvent.keyCode === 229
-            )
-              return
-            event.preventDefault()
-            advance(event.shiftKey ? -1 : 1)
-          }}
-        />
-        <Button
-          type="button"
-          size="sm"
-          variant={caseSensitive ? "secondary" : "outline"}
-          className="h-8 px-2"
-          aria-pressed={caseSensitive}
-          aria-label={uiText("区分大小写")}
-          title={uiText("区分大小写")}
-          onClick={() => {
-            setCaseSensitive(!caseSensitive)
-            setIndex(0)
-            input.current?.focus()
-          }}
-        >
-          Aa
-        </Button>
-        <span role="status" className="px-1 text-xs tabular-nums text-muted-foreground">
-          {query &&
-            (matches.length
-              ? uiText("{0} / {1}", [current + 1, matches.length])
-              : uiText("无匹配"))}
-        </span>
-        <Button
-          type="button"
-          size="icon"
-          variant="ghost"
-          className="size-8"
-          disabled={matches.length < 2}
-          aria-label={uiText("上一个匹配项")}
-          title={uiText("上一个匹配项 (Shift + Enter)")}
-          onClick={() => advance(-1)}
-        >
-          <ChevronUp />
-        </Button>
-        <Button
-          type="button"
-          size="icon"
-          variant="ghost"
-          className="size-8"
-          disabled={matches.length < 2}
-          aria-label={uiText("下一个匹配项")}
-          title={uiText("下一个匹配项 (Enter)")}
-          onClick={() => advance(1)}
-        >
-          <ChevronDown />
-        </Button>
-      </div>
-      <pre
-        tabIndex={0}
-        className="min-h-0 flex-1 overflow-auto rounded-md border bg-muted/30 p-3 font-sans text-sm leading-relaxed whitespace-pre-wrap [overflow-wrap:anywhere]"
-        dir="auto"
-      >
-        {!text ? (
-          uiText("正文没有可查找的文字")
-        ) : offset === undefined ? (
-          text
-        ) : (
-          <>
-            {text.slice(0, offset)}
-            <mark ref={active} className="bg-amber-300 text-black">
-              {text.slice(offset, offset + query.length)}
-            </mark>
-            {text.slice(offset + query.length)}
-          </>
-        )}
-      </pre>
-      <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-        <span>{uiText(fromHtml ? "HTML 正文提取文本" : "纯文本正文")}</span>
-        {hasPlain && bodyHtml && (
-          <Button
-            type="button"
-            variant="link"
-            size="sm"
-            className="h-7 px-1 text-xs"
-            onClick={() => {
-              setIndex(0)
-              setShowHtmlText(!showHtmlText)
-            }}
-          >
-            {uiText(fromHtml ? "查看纯文本" : "从 HTML 提取")}
-          </Button>
-        )}
-        <Button
-          type="button"
-          variant="outline"
-          size="sm"
-          className="ml-auto"
-          disabled={!text}
-          onClick={async () => {
-            const copied = await copyToClipboard(text)
-            toast({ title: uiText(copied ? "正文文本已复制" : "复制失败，请手动选择文本") })
-          }}
-        >
-          <Copy />
-          {uiText("复制文本")}
-        </Button>
-      </div>
-    </>
   )
 }

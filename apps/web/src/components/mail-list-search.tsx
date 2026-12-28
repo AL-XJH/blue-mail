@@ -58,9 +58,6 @@ export function MailListSearch({
         />
         <Input
           ref={inputRef}
-          data-mail-list-search
-          aria-keyshortcuts="ArrowDown"
-          title={uiText("按 ↓ 聚焦首封邮件，列表中按 / 返回搜索")}
           value={query}
           enterKeyHint="search"
           onCompositionStart={(event) => search.setComposition(event.currentTarget.value)}
@@ -73,31 +70,11 @@ export function MailListSearch({
           }}
           onKeyDown={(event) => {
             if (
-              event.defaultPrevented ||
               search.isComposing() ||
               event.nativeEvent.isComposing ||
               event.nativeEvent.keyCode === 229
             )
               return
-            if (event.key === "ArrowDown") {
-              if (
-                event.altKey ||
-                event.ctrlKey ||
-                event.metaKey ||
-                event.shiftKey ||
-                search.getListInput() === undefined
-              )
-                return
-              // 只在同一布局的有效页内移动焦点，不能打开或自动读信。
-              const row = event.currentTarget
-                .closest("[data-mail-list]")
-                ?.querySelector<HTMLElement>("[data-mail-row-id]")
-              if (!row || row.closest("[inert]")) return
-              event.preventDefault()
-              row.focus({ preventScroll: true })
-              row.scrollIntoView({ block: "nearest" })
-              return
-            }
             if (event.key !== "Enter" && !(event.key === "Escape" && query)) return
             event.preventDefault()
             event.stopPropagation()

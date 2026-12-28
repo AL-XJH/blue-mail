@@ -187,74 +187,98 @@ func TestMailboxShareExpiryDuringSave(t *testing.T) {
 	}
 }
 
-func TestMailboxShareWritesRecheckAuthorization(t *testing.T) {
-	for _, tc := range []struct {
-		action, change string
-		want           int
-	}{
-		{"create", "logout", 401}, {"update", "logout", 401}, {"revoke", "logout", 401}, {"leave", "logout", 401},
-		{"leave", "permissions", 403}, {"create", "permissions", 400}, {"revive", "disabled", 400},
+func TestMailboxShareScopeReceiptBeforeCommit(t *testing.T) {
+	a := newTestApp(t)
+	owner, mb := defaultAdminUserAndMailbox(t, a)
+	seedShareScopes(t, a)
+	if _, err := a.db.Exec("DELETE FROM mailbox_shares"); err != nil {
+		t.Fatal(err)
+	}
+	path := "/api/me/mailbox-shares"
+	payload := map[string]any{"mailboxId": mb.ID, "sharedWithUserId": "viewer", "scope": "custom", "folderIds": []string{"f003", "f001"}, "labelIds": []string{"l002"}}
+	cookie, err := a.insertSession(httptest.NewRequest("GET", "/", nil), a.db, owner.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	save := func(want int) MailboxShare {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(jsonEncode(payload)))
+		req.Header.Set("Content-Type", "application/json")
+		req.AddCookie(cookie)
+		w := httptest.NewRecorder()
+		a.Router().ServeHTTP(w, req)
+		var item MailboxShare
+		if w.Code != want || json.Unmarshal(w.Body.Bytes(), &item) != nil {
+			t.Fatalf("save %s: %d %s", path, w.Code, w.Body.String())
+		}
+		return item
+	}
+	// Simulate a changed selection after the scope inserts, before the receipt.
+	for i := range 2 {
+		if _, err := a.db.Exec("CREATE TRIGGER change_scope AFTER INSERT ON user_notifications BEGIN UPDATE mailbox_share_labels SET label_id='l099'; END"); err != nil {
+			t.Fatal(err)
+		}
+		save(http.StatusConflict)
+		for _, table := range []string{"mailbox_shares", "user_notifications", "mailbox_share_audit_events", "mailbox_share_labels"} {
+			var n int
+			if err := a.db.QueryRow("SELECT count(*) FROM " + table).Scan(&n); err != nil || n != i {
+				t.Fatalf("%s: n=%d err=%v", table, n, err)
+			}
+		}
+		if _, err := a.db.Exec("DROP TRIGGER change_scope"); err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 {
+			item := save(http.StatusCreated)
+			if item.Version != 1 || strings.Join(item.FolderIDs, ",") != "f001,f003" || strings.Join(item.LabelIDs, ",") != "l002" {
+				t.Fatalf("receipt: %+v", item)
+			}
+			path += "/" + item.ID
+			payload = map[string]any{"version": 1, "scope": "custom", "labelIds": []string{"l003"}}
+		} else {
+			item := save(http.StatusOK)
+			if item.Version != 2 || len(item.FolderIDs) != 0 || strings.Join(item.LabelIDs, ",") != "l003" {
+				t.Fatalf("receipt: %+v", item)
+			}
+		}
+	}
+}
+
+func TestMailboxShareRemovalReviewedVersion(t *testing.T) {
+	a := newTestApp(t)
+	owner := seedExpiringShares(t, a, 2)
+	if _, err := a.db.Exec("UPDATE mailbox_shares SET version=3"); err != nil {
+		t.Fatal(err)
+	}
+	for _, action := range []struct{ actor, path string }{
+		{owner, "/api/me/mailbox-shares/share-view1"},
+		{"view2", "/api/me/mailbox-shares/share-view2/leave"},
 	} {
-		t.Run(tc.action+"/"+tc.change, func(t *testing.T) {
-			a := newTestApp(t)
-			owner, mb := defaultAdminUserAndMailbox(t, a)
-			group := seedAdminTarget(t, a, 1)[0]
-			path, method, actor := "/api/me/mailbox-shares", http.MethodPost, owner.ID
-			payload := map[string]any{"scope": "all", "expiresInDays": 7}
-			wantShares := 1
-			if tc.action == "create" {
-				wantShares = 0
-				payload["mailboxId"], payload["sharedWithUserId"] = mb.ID, "target"
-			} else {
-				path += "/shared"
-				payload["version"] = 1
-				var revoked any
-				if tc.action == "revive" {
-					revoked = queueTimestamp(a.now())
-				}
-				if _, err := a.db.Exec("INSERT INTO mailbox_shares(id,mailbox_id,owner_user_id,shared_with_user_id,scope,created_at,updated_at,revoked_at) VALUES('shared',?,?,'target','all','','',?)", mb.ID, owner.ID, revoked); err != nil {
-					t.Fatal(err)
-				}
-				if tc.action == "revoke" || tc.action == "leave" {
-					method = http.MethodDelete
-				}
-				if tc.action == "leave" {
-					path += "/leave"
-					actor = "target"
-				}
-			}
-			req := httptest.NewRequest(method, path, strings.NewReader(jsonEncode(payload)))
-			req.Header.Set("Content-Type", "application/json")
-			cookie, err := a.insertSession(req, a.db, actor)
-			if err != nil {
-				t.Fatal(err)
-			}
+		cookie, err := a.insertSession(httptest.NewRequest("GET", "/", nil), a.db, action.actor)
+		if err != nil {
+			t.Fatal(err)
+		}
+		remove := func(query string, want int) {
+			t.Helper()
+			req := httptest.NewRequest(http.MethodDelete, action.path+"?"+query, nil)
 			req.AddCookie(cookie)
-			worker := interleaveBeforeTransaction(t, a, func() {
-				var err error
-				switch tc.change {
-				case "logout":
-					_, err = a.db.Exec("DELETE FROM sessions WHERE user_id=?", actor)
-				case "permissions":
-					_, err = a.db.Exec("UPDATE permission_groups SET permissions_json=? WHERE id=?", encodePermissions([]string{PermissionMailAccess}), group)
-				case "disabled":
-					_, err = a.db.Exec("UPDATE users SET disabled=1 WHERE id='target'")
-				}
-				if err != nil {
-					t.Fatal(err)
-				}
-			})
 			w := httptest.NewRecorder()
-			worker.Router().ServeHTTP(w, req)
-			if w.Code != tc.want {
-				t.Errorf("got %d, want %d", w.Code, tc.want)
+			a.Router().ServeHTTP(w, req)
+			if w.Code != want {
+				t.Fatalf("%s %s got %d %s", action.path, query, w.Code, w.Body.String())
 			}
-			for query, want := range map[string]int{"SELECT COUNT(*) FROM mailbox_shares WHERE version=1": wantShares, "SELECT COUNT(*) FROM mailbox_share_audit_events": 0, "SELECT COUNT(*) FROM user_notifications": 0} {
-				var n int
-				if err := a.db.QueryRow(query).Scan(&n); err != nil || n != want {
-					t.Errorf("%s got %d want %d err=%v", query, n, want, err)
-				}
-			}
-		})
+		}
+		for _, q := range []string{"version=0", "version=", "version=3&version=3", "version=-1", "version=3;version=1", "version=unknown", "version=99999999999999999999"} {
+			remove(q, 400)
+		}
+		remove("version=2", 409)
+		remove("version=3", 200)
+		remove("version=3", 409)
+	}
+	for _, q := range []string{"SELECT count(*) FROM mailbox_shares WHERE version=4 AND (revoked_at IS NOT NULL OR left_at IS NOT NULL)", "SELECT count(*) FROM user_notifications", "SELECT count(*) FROM mailbox_share_audit_events"} {
+		var n int
+		if err := a.db.QueryRow(q).Scan(&n); err != nil || n != 2 {
+			t.Fatal(q, n, err)
+		}
 	}
 }

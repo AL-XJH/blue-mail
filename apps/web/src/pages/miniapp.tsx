@@ -29,6 +29,7 @@ import { api, type MailMessage, type Mailbox } from "@/lib/api"
 import { splitEmails } from "@/lib/compose-address"
 import { ApiError, errorMessage as safeErrorMessage } from "@/lib/ui-errors"
 import { uiText, useLanguage } from "@/lib/language"
+import { ConfirmDialog } from "@/components/confirm-dialog"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Textarea } from "@/components/ui/textarea"
@@ -36,52 +37,6 @@ import { NativeSelect } from "@/components/ui/native-select"
 
 const loadMessageBody = () => import("@/components/miniapp-message-body")
 const MiniAppMessageBody = lazy(loadMessageBody)
-
-type DiscardProps = { open: boolean; onCancel: () => void; onDiscard: () => void }
-
-// 进入写信页后再下载弹窗依赖。分块失效或网络中断时，仍可在本页继续编辑或明确放弃。
-const DiscardDialog = lazy(async () => {
-  try {
-    const { ConfirmDialog } = await import("@/components/confirm-dialog")
-    return {
-      default: ({ open, onCancel, onDiscard }: DiscardProps) => (
-        <ConfirmDialog
-          open={open}
-          onOpenChange={(next) => {
-            if (!next) onCancel()
-          }}
-          title="放弃这封邮件？"
-          description="返回列表后，当前填写的内容将丢失。"
-          cancelText="继续编辑"
-          confirmText="放弃编辑"
-          destructive
-          onConfirm={onDiscard}
-        />
-      ),
-    }
-  } catch {
-    return { default: InlineDiscard }
-  }
-})
-
-function InlineDiscard({ open, onCancel, onDiscard }: DiscardProps) {
-  if (!open) return null
-  return (
-    <div className="shrink-0 space-y-2 border-t p-3">
-      <p role="alert" className="text-sm">
-        {uiText("返回列表后，当前填写的内容将丢失。")}
-      </p>
-      <div className="flex gap-2">
-        <Button type="button" variant="outline" onClick={onCancel}>
-          {uiText("继续编辑")}
-        </Button>
-        <Button type="button" variant="destructive" onClick={onDiscard}>
-          {uiText("放弃编辑")}
-        </Button>
-      </div>
-    </div>
-  )
-}
 
 const GENERIC_ERROR_MESSAGE = safeErrorMessage(undefined)
 
@@ -1116,13 +1071,16 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
       </main>
 
       {view.kind === "compose" ? (
-        <Suspense
-          fallback={
-            <InlineDiscard open={confirmDiscard} onCancel={handleBack} onDiscard={returnToList} />
-          }
-        >
-          <DiscardDialog open={confirmDiscard} onCancel={handleBack} onDiscard={returnToList} />
-        </Suspense>
+        <ConfirmDialog
+          open={confirmDiscard}
+          onOpenChange={setConfirmDiscard}
+          title="放弃这封邮件？"
+          description="返回列表后，当前填写的内容将丢失。"
+          cancelText="继续编辑"
+          confirmText="放弃编辑"
+          destructive
+          onConfirm={returnToList}
+        />
       ) : null}
 
       {view.kind === "list" && sendableMailboxes.length > 0 ? (
@@ -1142,7 +1100,7 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
           <Button
             type="button"
             className="h-11 w-full gap-1.5 text-sm font-medium shadow-sm"
-            disabled={sending || confirmDiscard || recipients.length === 0 || !draftMailbox}
+            disabled={sending || recipients.length === 0 || !draftMailbox}
             onClick={() => void sendDraft()}
           >
             <Send className="size-4" /> {uiText(sending ? "发送中…" : "发送")}

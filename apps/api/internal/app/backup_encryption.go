@@ -204,7 +204,6 @@ func (a *App) handleBackupEncryption(w http.ResponseWriter, r *http.Request) {
 		backupEncryptionError(w, err)
 		return
 	}
-	a.auditAdmin(r, "backup.encryption.update", "")
 	a.auditLoginAttempt("backup_encryption", "success", user.Email, clientIP)
 	if request.CurrentPassword != "" {
 		_ = a.clearLoginAccountFailures(r.Context(), user.Email)
