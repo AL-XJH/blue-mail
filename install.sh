@@ -33,7 +33,7 @@ umask 077
 unset CDPATH
 
 REPO="AL-XJH/blue-mail"
-VERSION="${BLUE_MAIL_VERSION:-v1.2.6}"
+VERSION="${BLUE_MAIL_VERSION:-v1.3.1}"
 DIR="${BLUE_MAIL_DIR:-/opt/blue-mail}"
 if [[ $DIR != /* ]]; then DIR="./$DIR"; fi
 HTTP_PORT="${BLUE_MAIL_HTTP_PORT:-80}"
