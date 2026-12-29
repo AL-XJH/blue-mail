@@ -7,7 +7,7 @@ function originalDraftFile(file: File) {
   return originals.get(file) ?? file
 }
 
-export function addedDraftFileNames(files: File[], initial: ReadonlySet<File>) {
+export function addedDraftFileNames(files: File[], initial: Pick<ReadonlySet<File>, "has">) {
   return files
     .map(originalDraftFile)
     .filter((file) => !initial.has(file))

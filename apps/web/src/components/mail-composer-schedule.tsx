@@ -121,6 +121,7 @@ export default function ScheduleDialog({
     const schedule = {
       title,
       start: startValue,
+      allDay,
       durationMinutes,
       reminderMinutes,
       repeat,

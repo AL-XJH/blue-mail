@@ -33,7 +33,7 @@ export function GlobalEffects({ router }: PwaSupportProps) {
   return (
     <>
       <SiteTitleSync router={router} />
-      {import.meta.env.PROD && <PwaSupport router={router} />}
+      <PwaSupport router={router} production={import.meta.env.PROD} />
       <Toaster />
       <LanguageDomSync />
       <InputModalitySync />

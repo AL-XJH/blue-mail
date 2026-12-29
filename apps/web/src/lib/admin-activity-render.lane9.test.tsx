@@ -5,7 +5,8 @@ import { setTimeout as delay } from "node:timers/promises"
 import { act, Profiler } from "react"
 import { createRoot } from "react-dom/client"
 import { QueryClient, QueryClientProvider, type InfiniteData } from "@tanstack/react-query"
-import { AdminMessagesSection, AdminSendAuditSection } from "../components/admin-mail-activity"
+import { AdminMessagesSection } from "../components/admin-messages"
+import { AdminSendAuditSection } from "../components/admin-send-audit"
 
 const viewport = Object.assign(new window.EventTarget(), { matches: true })
 window.matchMedia = () => viewport as MediaQueryList
@@ -33,6 +34,11 @@ function activity(i: number) {
     mailboxAddress: "box-" + i + "@example.test",
     from: "sender@example.test",
     subject: "Report " + i,
+    snippet: "",
+    to: [],
+    cc: [],
+    isRead: false,
+    isStarred: false,
     receivedAt: stamp,
     folder: "Inbox",
     createdAt: stamp,

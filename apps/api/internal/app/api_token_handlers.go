@@ -108,8 +108,9 @@ func (a *App) checkAPITokenCutoffsTx(ctx context.Context, tx *sql.Tx, userID str
 	}
 	defer rows.Close()
 	found, matches := 0, true
+	var fields apiTokenFields
 	for rows.Next() {
-		item, err := scanAPITokenFields(rows)
+		item, err := fields.scan(rows)
 		if err != nil {
 			return false, err
 		}
@@ -119,7 +120,7 @@ func (a *App) checkAPITokenCutoffsTx(ctx context.Context, tx *sql.Tx, userID str
 		if item.Revoked {
 			continue
 		}
-		if !inactiveBefore.IsZero() && !item.inactiveBefore(inactiveBefore) || !expiresBefore.IsZero() && !item.expiresBefore(expiresBefore) {
+		if !inactiveBefore.IsZero() && !((accountTimeRange{before: inactiveBefore}).contains(item.lastActivityAt())) || !expiresBefore.IsZero() && !((accountTimeRange{before: expiresBefore}).containsOptional(item.ExpiresAt)) {
 			matches = false
 		}
 	}
@@ -172,6 +173,29 @@ func (a *App) handleRevokeAPITokens(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		seen[id] = true
+	}
+	var before, expiresBefore time.Time
+	for _, cutoff := range []struct {
+		raw  json.RawMessage
+		name string
+		dst  *time.Time
+	}{
+		{req.InactiveBefore, "inactiveBefore", &before}, {req.ExpiresBefore, "expiresBefore", &expiresBefore},
+	} {
+		if cutoff.raw == nil {
+			continue
+		}
+		var raw string
+		if req.All || json.Unmarshal(cutoff.raw, &raw) != nil {
+			badRequest(w, errors.New(cutoff.name+" requires selected tokens and an RFC3339 timestamp"))
+			return
+		}
+		bounds, err := parseAccountTimeRange(url.Values{cutoff.name: {strings.TrimSpace(raw)}}, "", cutoff.name)
+		if err != nil {
+			badRequest(w, err)
+			return
+		}
+		*cutoff.dst = bounds.before
 	}
 	user := currentUser(r)
 	var revoked int64
@@ -320,6 +344,14 @@ func (item apiTokenSnapshot) lastActivityAt() time.Time {
 	return latest
 }
 
+func (item apiTokenSnapshot) optionalLastActivityAt() *time.Time {
+	stamp := item.lastActivityAt()
+	if stamp.IsZero() {
+		return nil
+	}
+	return &stamp
+}
+
 func (bounds accountTimeRange) containsOptional(stamp *time.Time) bool {
 	if stamp == nil {
 		return bounds == (accountTimeRange{})
@@ -332,7 +364,7 @@ func (f apiTokenListFilter) matchesExceptStatus(item apiTokenSnapshot) bool {
 	if !f.created.contains(item.CreatedAt) || !f.lastUsed.containsOptional(item.LastUsedAt) || !f.expires.containsOptional(item.ExpiresAt) {
 		return false
 	}
-	if f.usage != "" && (item.invalidLastUsed || (f.usage == "used") != (item.LastUsedAt != nil)) {
+	if f.usage != "" && f.usage != item.usage() {
 		return false
 	}
 	if f.scope != "" && !slices.Contains(item.Scopes, "*") && !slices.Contains(item.Scopes, f.scope) {
@@ -366,6 +398,7 @@ func (a *App) handleListAPITokens(w http.ResponseWriter, r *http.Request) {
 	}
 	defer rows.Close()
 	type tokenView struct {
+		Usage string `json:"usage"`
 		APIToken
 		Status              string     `json:"status"`
 		LastActivityAt      *time.Time `json:"lastActivityAt,omitempty"`
@@ -381,17 +414,12 @@ func (a *App) handleListAPITokens(w http.ResponseWriter, r *http.Request) {
 		switch filter.sortBy {
 		case "name":
 			c = strings.Compare(a.sortName, b.sortName)
-		case "lastActivityAt":
-			if a.LastActivityAt.IsZero() != b.LastActivityAt.IsZero() {
-				if a.LastActivityAt.IsZero() {
-					return 1
-				}
-				return -1
-			}
-			c = a.LastActivityAt.Compare(b.LastActivityAt)
-		case "lastUsedAt", "expiresAt":
+		case "lastActivityAt", "lastUsedAt", "expiresAt":
 			left, right := a.LastUsedAt, b.LastUsedAt
-			if filter.sortBy == "expiresAt" {
+			switch filter.sortBy {
+			case "lastActivityAt":
+				left, right = a.LastActivityAt, b.LastActivityAt
+			case "expiresAt":
 				left, right = a.ExpiresAt, b.ExpiresAt
 			}
 			switch {
@@ -464,7 +492,7 @@ func (a *App) handleListAPITokens(w http.ResponseWriter, r *http.Request) {
 		}
 		var activity *time.Time
 		if filter.activity != (accountTimeRange{}) || filter.sortBy == "lastActivityAt" {
-			activity = snapshot.lastActivityAt()
+			activity = snapshot.optionalLastActivityAt()
 			if !filter.activity.containsOptional(activity) {
 				continue
 			}
@@ -493,7 +521,7 @@ func (a *App) handleListAPITokens(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		total++
-		view := tokenView{APIToken: snapshot.APIToken, Status: status, ExpiringSoon: soon, LastActivityAt: activity, LastUsedUnknown: snapshot.invalidLastUsed, rawScopes: snapshot.rawScopes}
+		view := tokenView{APIToken: snapshot.APIToken, Status: status, Usage: snapshot.usage(), ExpiringSoon: soon, LastActivityAt: activity, LastUsedUnknown: snapshot.invalidLastUsed, rawScopes: snapshot.rawScopes}
 		if filter.sortBy == "name" {
 			view.sortName = strings.ToLower(view.Name)
 		}
@@ -525,7 +553,7 @@ func (a *App) handleListAPITokens(w http.ResponseWriter, r *http.Request) {
 			items[i].Scopes = jsonDecodeSlice(items[i].rawScopes)
 		}
 		if items[i].LastActivityAt == nil && !items[i].LastUsedUnknown {
-			items[i].LastActivityAt = apiTokenSnapshot{APIToken: items[i].APIToken}.lastActivityAt()
+			items[i].LastActivityAt = apiTokenSnapshot{APIToken: items[i].APIToken}.optionalLastActivityAt()
 		}
 	}
 	out := map[string]any{"items": items, "total": total, "hasMore": hasMore, "statusCounts": statusCounts, "expiringSoonCount": expiringSoonCount}

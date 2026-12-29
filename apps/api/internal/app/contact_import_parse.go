@@ -21,7 +21,7 @@ type contactImportError struct {
 	Error string `json:"error"`
 }
 
-type contactImportResult struct {
+type contactUploadResult struct {
 	Total            int                  `json:"total"`
 	Imported         int                  `json:"imported"`
 	Duplicates       int                  `json:"duplicates"`
@@ -38,7 +38,7 @@ type contactImportEntry struct {
 }
 
 type contactImportBatch struct {
-	result      contactImportResult
+	result      contactUploadResult
 	entries     []contactImportEntry
 	memberships int
 }
@@ -127,7 +127,7 @@ func contactCSVField(value string) string {
 	return value
 }
 
-func parseContactCSV(data string, b *contactImportBatch) error {
+func parseContactUploadCSV(data string, b *contactImportBatch) error {
 	// Bound csv.Reader's per-column metadata even on a delimiter-only upload.
 	if strings.Count(data, ",") > 250000 {
 		return errContactImportLimit

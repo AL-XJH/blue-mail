@@ -53,18 +53,11 @@ type mailboxShareRequest struct {
 var shareUserLikeEscape = strings.NewReplacer("!", "!!", "%", "!%", "_", "!_")
 
 func (a *App) handleSearchShareUsers(w http.ResponseWriter, r *http.Request) {
-	user := currentUser(r)
-	query := strings.TrimSpace(r.URL.Query().Get("q"))
-	if len([]rune(query)) < 2 {
-		respondJSON(w, http.StatusOK, map[string]any{"items": []any{}})
-		return
-	}
-	like := "%" + shareUserLikeEscape.Replace(strings.ToLower(query)) + "%"
-	rows, err := a.db.QueryContext(r.Context(), `SELECT id,email,display_name,role FROM users
-		WHERE id<>? AND disabled=0 AND (lower(email) LIKE ? ESCAPE '!' OR lower(display_name) LIKE ? ESCAPE '!')
-		ORDER BY display_name,email LIMIT 10`, user.ID, like, like)
-	if err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to search users")
+	w.Header().Set("Cache-Control", "no-store")
+	params, err := url.ParseQuery(r.URL.RawQuery)
+	query := strings.ToLower(strings.TrimSpace(params.Get("q")))
+	if err != nil || len(params["q"]) > 1 || validateDisplayText(query, 320, false) != nil {
+		badRequest(w, errors.New("invalid share user search"))
 		return
 	}
 	type shareUser struct {
@@ -77,7 +70,7 @@ func (a *App) handleSearchShareUsers(w http.ResponseWriter, r *http.Request) {
 		respondJSON(w, http.StatusOK, map[string]any{"items": items})
 		return
 	}
-	like := "%" + strings.NewReplacer("!", "!!", "%", "!%", "_", "!_").Replace(query) + "%"
+	like := "%" + shareUserLikeEscape.Replace(query) + "%"
 	// Check effective permissions before applying the ten-result cap. Keep
 	// memberships for a candidate together and use the regular group only if
 	// no existing custom group is assigned, all in one statement snapshot.
@@ -139,43 +132,107 @@ func (a *App) handleListReceivedMailboxShares(w http.ResponseWriter, r *http.Req
 	a.respondMailboxShareList(w, r, true)
 }
 
-func (a *App) respondMailboxShareList(w http.ResponseWriter, r *http.Request, where string, args ...any) {
-	// The version returned to the editor must describe both scope lists.
-	var opts *sql.TxOptions
-	switch a.config().DBDriver {
-	case databaseDriverMySQL, databaseDriverPostgres:
-		opts = &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}
-	}
-	tx, err := a.db.BeginTx(r.Context(), opts)
+func (a *App) respondMailboxShareList(w http.ResponseWriter, r *http.Request, received bool) {
+	w.Header().Set("Cache-Control", "no-store")
+	p, err := parseAdminListParams(r, "mailboxId", "status", "scope", "allowAttachments")
 	if err != nil {
 		badRequest(w, err)
 		return
 	}
-	defer tx.Rollback()
-	rows, err := tx.QueryContext(r.Context(), mailboxShareSelect+` WHERE `+where+` ORDER BY ms.created_at DESC,ms.id DESC`, args...)
-	if err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to load mailbox shares")
+	counts := map[string]int{"active": 0, "expiring": 0, "expired": 0, "revoked": 0, "left": 0}
+	status := p.values.Get("status")
+	if _, ok := counts[status]; status != "" && !ok {
+		badRequest(w, errors.New("invalid share status"))
 		return
 	}
-	items := []*MailboxShare{}
+	where, peer := "ms.owner_user_id=?", "recipient"
+	if received {
+		where, peer = "ms.shared_with_user_id=?", "own"
+	}
+	where += " AND ms.owner_user_id=mb.user_id"
+	args := []any{currentUser(r).ID}
+	if p.like != "" {
+		where += " AND (LOWER(mb.address) LIKE ? ESCAPE '!' OR LOWER(" + peer + ".email) LIKE ? ESCAPE '!' OR LOWER(" + peer + ".display_name) LIKE ? ESCAPE '!')"
+		args = append(args, p.like, p.like, p.like)
+	}
+	if scope := p.values.Get("scope"); scope != "" {
+		if scope != "all" && scope != "custom" {
+			badRequest(w, errors.New("invalid share scope"))
+			return
+		}
+		where += " AND ms.scope=?"
+		args = append(args, scope)
+	}
+	if p.values.Has("allowAttachments") {
+		switch p.values.Get("allowAttachments") {
+		case "true":
+			where += " AND ms.allow_attachments=1"
+		case "false":
+			where += " AND ms.allow_attachments=0"
+		default:
+			badRequest(w, errors.New("allowAttachments must be true or false"))
+			return
+		}
+	}
+	if mailboxID := strings.TrimSpace(p.values.Get("mailboxId")); mailboxID != "" {
+		if !received {
+			if _, err := a.mailboxForCurrentUserWithID(r, mailboxID); err != nil {
+				respondError(w, http.StatusNotFound, "mailbox not found")
+				return
+			}
+		}
+		where += " AND ms.mailbox_id=?"
+		args = append(args, mailboxID)
+	}
+	// Keep each share version and its folders and labels in one snapshot.
+	var opts *sql.TxOptions
+	if a.config().DBDriver != databaseDriverSQLite {
+		opts = &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}
+	}
+	fail := func() { respondError(w, http.StatusInternalServerError, "failed to load mailbox shares") }
+	tx, err := a.db.BeginTx(r.Context(), opts)
+	if err != nil {
+		fail()
+		return
+	}
+	defer tx.Rollback()
+	rows, err := tx.QueryContext(r.Context(), mailboxShareSelect+` WHERE `+where+` ORDER BY REPLACE(ms.created_at,'Z','') DESC,ms.id DESC`, args...)
+	if err != nil {
+		fail()
+		return
+	}
+	defer rows.Close()
+	// Use the same expiry rules as grant reads, including legacy time offsets.
+	// Counts span all status tabs, but only the requested page needs scopes.
+	now, total := a.now().UTC(), 0
+	items := []MailboxShare{}
 	for rows.Next() {
 		item, err := scanMailboxShare(rows)
 		if err != nil {
 			fail()
 			return
 		}
-		items = append(items, item)
+		item.Status = mailboxShareStatus(item, now)
+		counts[item.Status]++
+		if status != "" && item.Status != status {
+			continue
+		}
+		total++
+		if total <= p.offset || p.limit > 0 && len(items) == p.limit {
+			continue
+		}
+		items = append(items, *item)
 	}
 	if rows.Err() != nil || rows.Close() != nil {
 		fail()
 		return
 	}
-	now := a.now().UTC()
-	for _, item := range items {
-		item.Status = mailboxShareStatus(item, now)
+	refs := make([]*MailboxShare, len(items))
+	for i := range items {
+		refs[i] = &items[i]
 	}
-	if err := loadMailboxShareScopes(r.Context(), tx, items); err != nil || tx.Commit() != nil {
-		respondError(w, http.StatusInternalServerError, "failed to load mailbox share scope")
+	if err := loadMailboxShareScopes(r.Context(), tx, refs); err != nil {
+		fail()
 		return
 	}
 	if err := tx.Commit(); err != nil {
@@ -265,21 +322,6 @@ func (a *App) lockShareMailboxTx(w http.ResponseWriter, r *http.Request, tx *sql
 	return true
 }
 
-// Check the session and both route permissions again inside the write
-// transaction. Authorization can change while a request waits for locks.
-func (a *App) beginMailboxShareWrite(w http.ResponseWriter, r *http.Request) (*sql.Tx, lockedSession) {
-	tx, actor, session := a.beginAdminSessionWriteWithSession(w, r, PermissionMailAccess)
-	if tx == nil {
-		return nil, lockedSession{}
-	}
-	if !userHasPermission(actor, PermissionMailRead) {
-		tx.Rollback()
-		respondError(w, http.StatusForbidden, "permission required")
-		return nil, lockedSession{}
-	}
-	return tx, session
-}
-
 func (a *App) handleCreateMailboxShare(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		MailboxID        string `json:"mailboxId"`
@@ -315,8 +357,9 @@ func (a *App) handleCreateMailboxShare(w http.ResponseWriter, r *http.Request) {
 	if req.AllowAttachments != nil {
 		allowAttachments = *req.AllowAttachments
 	}
-	tx, session := a.beginMailboxShareWrite(w, r)
-	if tx == nil {
+	tx, err := a.db.BeginTx(r.Context(), nil)
+	if err != nil {
+		respondError(w, http.StatusInternalServerError, "failed to start mailbox share write")
 		return
 	}
 	defer tx.Rollback()
@@ -332,7 +375,7 @@ func (a *App) handleCreateMailboxShare(w http.ResponseWriter, r *http.Request) {
 	var existingID string
 	var priorVersion int
 	var revokedAt, leftAt sql.NullString
-	err = tx.QueryRowContext(r.Context(), `SELECT id,revoked_at,left_at,version FROM mailbox_shares WHERE mailbox_id=? AND shared_with_user_id=?`, mb.ID, target.ID).Scan(&existingID, &revokedAt, &leftAt, &priorVersion)
+	err = tx.QueryRowContext(r.Context(), `SELECT id,revoked_at,left_at,version FROM mailbox_shares WHERE mailbox_id=? AND shared_with_user_id=?`, mb.ID, targetID).Scan(&existingID, &revokedAt, &leftAt, &priorVersion)
 	if err == nil {
 		if !revokedAt.Valid && !leftAt.Valid {
 			respondError(w, http.StatusConflict, "该邮箱已共享给此用户")
@@ -370,9 +413,9 @@ func (a *App) handleCreateMailboxShare(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusInternalServerError, "failed to record mailbox share audit")
 		return
 	}
-	a.addNotification(r.Context(), tx, target.ID, "mailbox_share_created", "收到邮箱共享", currentUser(r).Email+" 向你共享了 "+mb.Address, map[string]any{"shareId": id, "mailboxId": mb.ID}, "")
+	a.addNotification(r.Context(), tx, targetID, "mailbox_share_created", "收到邮箱共享", currentUser(r).Email+" 向你共享了 "+mb.Address, map[string]any{"shareId": id, "mailboxId": mb.ID}, "")
 	a.commitMailboxShare(w, r, tx, session, MailboxShare{
-		ID: id, MailboxID: mb.ID, SharedWithUserID: target.ID, Version: priorVersion + 1,
+		ID: id, MailboxID: mb.ID, SharedWithUserID: targetID, Version: priorVersion + 1,
 		Scope: req.Scope, IncludeStarred: req.IncludeStarred, AllowAttachments: allowAttachments,
 		FolderIDs: folderIDs, LabelIDs: labelIDs, ExpiresAt: expiresAt,
 	}, http.StatusCreated)
@@ -441,8 +484,9 @@ func (a *App) handleUpdateMailboxShare(w http.ResponseWriter, r *http.Request) {
 	if req.AllowAttachments != nil {
 		allowAttachments = *req.AllowAttachments
 	}
-	tx, session := a.beginMailboxShareWrite(w, r)
-	if tx == nil {
+	tx, err := a.db.BeginTx(r.Context(), nil)
+	if err != nil {
+		respondError(w, http.StatusInternalServerError, "failed to start mailbox share write")
 		return
 	}
 	defer tx.Rollback()
@@ -514,16 +558,45 @@ func (a *App) handleUpdateMailboxShare(w http.ResponseWriter, r *http.Request) {
 	}, http.StatusOK)
 }
 
+func checkShareRemoval(w http.ResponseWriter, r *http.Request, share *MailboxShare, err error) bool {
+	if errors.Is(err, sql.ErrNoRows) {
+		respondError(w, http.StatusNotFound, "mailbox share not found")
+		return false
+	}
+	if err != nil {
+		respondError(w, http.StatusInternalServerError, "failed to load mailbox share")
+		return false
+	}
+	q, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil || len(q["version"]) > 1 {
+		badRequest(w, errors.New("invalid share version"))
+		return false
+	}
+	if !q.Has("version") {
+		return true
+	}
+	version, err := strconv.Atoi(q.Get("version"))
+	if err != nil || version < 1 || strconv.Itoa(version) != q.Get("version") {
+		badRequest(w, errors.New("invalid share version"))
+		return false
+	}
+	if version != share.Version {
+		respondError(w, http.StatusConflict, "共享设置已变更，请刷新后重试")
+		return false
+	}
+	return true
+}
+
 func (a *App) handleDeleteMailboxShare(w http.ResponseWriter, r *http.Request) {
 	user := currentUser(r)
 	id := strings.TrimSpace(chi.URLParam(r, "id"))
 	share, err := a.ownedMailboxShare(r.Context(), a.db, id, user.ID)
-	if err != nil {
-		respondError(w, http.StatusNotFound, "mailbox share not found")
+	if !checkShareRemoval(w, r, share, err) {
 		return
 	}
-	tx, session := a.beginMailboxShareWrite(w, r)
-	if tx == nil {
+	tx, err := a.db.BeginTx(r.Context(), nil)
+	if err != nil {
+		respondError(w, http.StatusInternalServerError, "failed to start mailbox share write")
 		return
 	}
 	defer tx.Rollback()
@@ -541,7 +614,10 @@ func (a *App) handleDeleteMailboxShare(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusConflict, "共享已撤销或已变更，请刷新后重试")
 		return
 	}
-	a.addMailboxShareAudit(r.Context(), tx, id, share.MailboxID, user.ID, "revoked", nil)
+	if err := a.addMailboxShareAudit(r.Context(), tx, id, share.MailboxID, user.ID, "revoked", nil); err != nil {
+		respondError(w, http.StatusInternalServerError, "failed to record mailbox share audit")
+		return
+	}
 	a.addNotification(r.Context(), tx, share.SharedWithUserID, "mailbox_share_revoked", "邮箱共享已撤销", user.Email+" 撤销了 "+share.MailboxAddress+" 的共享", map[string]any{"shareId": id, "mailboxId": share.MailboxID}, "")
 	if !a.commitSessionWrite(w, tx, session, "failed to revoke mailbox share") {
 		return
@@ -556,8 +632,9 @@ func (a *App) handleLeaveMailboxShare(w http.ResponseWriter, r *http.Request) {
 	if !checkShareRemoval(w, r, share, err) {
 		return
 	}
-	tx, session := a.beginMailboxShareWrite(w, r)
-	if tx == nil {
+	tx, err := a.db.BeginTx(r.Context(), nil)
+	if err != nil {
+		respondError(w, http.StatusInternalServerError, "failed to start mailbox share write")
 		return
 	}
 	defer tx.Rollback()
@@ -575,7 +652,10 @@ func (a *App) handleLeaveMailboxShare(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusConflict, "已退出该共享或共享已变更，请刷新后重试")
 		return
 	}
-	a.addMailboxShareAudit(r.Context(), tx, id, share.MailboxID, user.ID, "left", nil)
+	if err := a.addMailboxShareAudit(r.Context(), tx, id, share.MailboxID, user.ID, "left", nil); err != nil {
+		respondError(w, http.StatusInternalServerError, "failed to record mailbox share audit")
+		return
+	}
 	a.addNotification(r.Context(), tx, share.OwnerUserID, "mailbox_share_left", "接收人已退出共享", user.Email+" 已退出 "+share.MailboxAddress+" 的共享", map[string]any{"shareId": id, "mailboxId": share.MailboxID}, "")
 	if !a.commitSessionWrite(w, tx, session, "failed to leave mailbox share") {
 		return
@@ -586,21 +666,65 @@ func (a *App) handleLeaveMailboxShare(w http.ResponseWriter, r *http.Request) {
 func (a *App) handleMailboxShareAudit(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	id := strings.TrimSpace(chi.URLParam(r, "id"))
-	// Check ownership in the same snapshot as the events. An owned share with
-	// no history yields one NULL event, while an inaccessible share yields no row.
-	rows, err := a.db.QueryContext(r.Context(), `SELECT e.id,ms.id,COALESCE(NULLIF(e.actor_email,''),u.email,''),
-		COALESCE(e.event,''),COALESCE(e.details_json,''),COALESCE(e.created_at,'')
-		FROM mailbox_shares ms JOIN mailboxes mb ON mb.id=ms.mailbox_id AND mb.user_id=ms.owner_user_id
-		JOIN users own ON own.id=ms.owner_user_id JOIN users recipient ON recipient.id=ms.shared_with_user_id
-		LEFT JOIN mailbox_share_audit_events e ON e.share_id=ms.id
-		LEFT JOIN users u ON u.id=e.actor_user_id
-		WHERE ms.id=? AND ms.owner_user_id=?`, id, currentUser(r).ID)
+	owner := currentUser(r).ID
+	params, err := parseAdminListFilters(r, "event", "limit", "cursor")
+	if err != nil {
+		badRequest(w, err)
+		return
+	}
+	event := params.values.Get("event")
+	switch event {
+	case "", "created", "updated", "renewed", "revoked", "left", "accessed":
+	default:
+		badRequest(w, errors.New("invalid share audit event"))
+		return
+	}
+	// Existing clients omit limit and expect the entire timeline.
+	page := openAPIResourcePage{filterKey: hashToken(jsonEncode([]string{"shareAudit", owner, id, event}))}
+	if params.values.Has("limit") {
+		page.limit, err = strconv.Atoi(params.values.Get("limit"))
+		if err != nil || page.limit < 1 || page.limit > 100 {
+			badRequest(w, errors.New("limit must be between 1 and 100"))
+			return
+		}
+	}
+	page, err = page.withCursor(params.values.Get("cursor"))
+	if err != nil || page.after.ID != "" && (len(page.after.ID) > 64 || parseTime(page.after.Sort).IsZero() || !strings.HasSuffix(page.after.Sort, "Z")) {
+		badRequest(w, errors.New("invalid share audit cursor"))
+		return
+	}
+	// Join to the current owner in the same snapshot. An empty LEFT JOIN
+	// distinguishes an empty filtered timeline from an inaccessible share.
+	const sortTime = "REPLACE(e.created_at,'Z','')"
+	query := `SELECT ms.id,e.id,COALESCE(NULLIF(e.actor_email,''),u.email,''),e.event,e.details_json,e.created_at
+  FROM mailbox_shares ms JOIN mailboxes mb ON mb.id=ms.mailbox_id AND mb.user_id=ms.owner_user_id
+  JOIN users own ON own.id=ms.owner_user_id JOIN users recipient ON recipient.id=ms.shared_with_user_id
+  LEFT JOIN mailbox_share_audit_events e ON e.share_id=ms.id AND e.mailbox_id=ms.mailbox_id`
+	var args []any
+	if event != "" {
+		query += " AND e.event=?"
+		args = append(args, event)
+	}
+	if page.after.ID != "" {
+		query += " AND (" + sortTime + ",e.id)<(?,?)"
+		args = append(args, strings.TrimSuffix(page.after.Sort, "Z"), page.after.ID)
+	}
+	query += " LEFT JOIN users u ON u.id=e.actor_user_id WHERE ms.id=? AND ms.owner_user_id=?"
+	args = append(args, id, owner)
+	if page.limit > 0 {
+		query += " ORDER BY " + sortTime + " DESC,e.id DESC LIMIT ?"
+		args = append(args, page.limit+1)
+	}
+	fail := func() { respondError(w, http.StatusInternalServerError, "failed to load mailbox share audit") }
+	rows, err := a.db.QueryContext(r.Context(), query, args...)
 	if err != nil {
 		fail()
 		return
 	}
 	defer rows.Close()
-	var items []MailboxShareAuditEvent
+	items := []MailboxShareAuditEvent{}
+	var found bool
+	var next, lastCreated string
 	for rows.Next() {
 		found = true
 		if page.limit > 0 && len(items) == page.limit {
@@ -608,17 +732,16 @@ func (a *App) handleMailboxShareAudit(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 		var item MailboxShareAuditEvent
-		var eventID sql.NullString
-		var details, created string
-		if err := rows.Scan(&eventID, &item.ShareID, &item.ActorEmail, &item.Event, &details, &created); err != nil {
-			respondError(w, http.StatusInternalServerError, "failed to scan mailbox share audit")
+		var eventID, kind, details, created sql.NullString
+		if err := rows.Scan(&item.ShareID, &eventID, &item.ActorEmail, &kind, &details, &created); err != nil {
+			fail()
 			return
 		}
 		if !eventID.Valid {
-			items = []MailboxShareAuditEvent{}
 			continue
 		}
-		item.ID = eventID.String
+		lastCreated = created.String
+		item.ID, item.Event, item.CreatedAt = eventID.String, kind.String, parseTime(lastCreated)
 		item.Details = map[string]any{}
 		_ = json.Unmarshal([]byte(details.String), &item.Details)
 		items = append(items, item)
@@ -627,19 +750,20 @@ func (a *App) handleMailboxShareAudit(w http.ResponseWriter, r *http.Request) {
 		fail()
 		return
 	}
-	if items == nil {
+	if !found {
 		respondError(w, http.StatusNotFound, "mailbox share not found")
 		return
 	}
-	// Older audit timestamps omit fractional zeros. The endpoint returns
-	// the complete history, so order parsed instants once and break ties by ID.
-	slices.SortFunc(items, func(a, b MailboxShareAuditEvent) int {
-		if c := b.CreatedAt.Compare(a.CreatedAt); c != 0 {
-			return c
-		}
-		return strings.Compare(b.ID, a.ID)
-	})
-	respondJSON(w, http.StatusOK, map[string]any{"items": items})
+	if page.limit == 0 {
+		// Legacy timestamps may differ in precision. Sort the full history by instant.
+		slices.SortFunc(items, func(a, b MailboxShareAuditEvent) int {
+			if c := b.CreatedAt.Compare(a.CreatedAt); c != 0 {
+				return c
+			}
+			return strings.Compare(b.ID, a.ID)
+		})
+	}
+	respondJSON(w, http.StatusOK, map[string]any{"items": items, "nextCursor": next})
 }
 
 // The two notification writers store UTC RFC3339Nano. Removing the final
@@ -746,32 +870,81 @@ func (a *App) handleListNotifications(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) handleReadNotification(w http.ResponseWriter, r *http.Request) {
+	a.markNotificationsRead(w, r, []string{strings.TrimSpace(chi.URLParam(r, "id"))})
+}
+
+func (a *App) handleReadNotifications(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		IDs []string `json:"ids"`
+	}
+	if err := decodeAuthJSON(r, &req); err != nil {
+		badRequest(w, err)
+		return
+	}
+	a.markNotificationsRead(w, r, req.IDs)
+}
+
+// Only acknowledge explicit IDs. Notifications that arrive after the user
+// loaded the page stay unread, and retries preserve the first read timestamp.
+func (a *App) markNotificationsRead(w http.ResponseWriter, r *http.Request, ids []string) {
+	w.Header().Set("Cache-Control", "no-store")
+	if len(ids) < 1 || len(ids) > 100 {
+		badRequest(w, errors.New("select 1 to 100 notifications"))
+		return
+	}
 	ctx := r.Context()
-	id, userID := strings.TrimSpace(chi.URLParam(r, "id")), currentUser(r).ID
-	result, err := a.db.ExecContext(ctx, `UPDATE user_notifications SET read_at=? WHERE id=? AND user_id=? AND read_at IS NULL`, a.now().UTC().Format(time.RFC3339Nano), id, userID)
+	userID := currentUser(r).ID
+	args := []any{a.now().UTC().Format(time.RFC3339Nano), userID}
+	seen := map[string]bool{}
+	for _, id := range ids {
+		if id == "" || len(id) > 64 || strings.TrimSpace(id) != id || strings.ContainsRune(id, 0) || seen[id] {
+			badRequest(w, errors.New("invalid or duplicate notification ID"))
+			return
+		}
+		seen[id] = true
+		args = append(args, id)
+	}
+	fail := func() { respondError(w, http.StatusInternalServerError, "failed to mark notifications read") }
+	tx, err := a.db.BeginTx(ctx, nil)
 	if err != nil {
 		fail()
 		return
 	}
-	affected, err := result.RowsAffected()
+	defer tx.Rollback()
+	scope := "user_id=? AND id IN (" + strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",") + ")"
+	res, err := tx.ExecContext(ctx, "UPDATE user_notifications SET read_at=? WHERE read_at IS NULL AND "+scope, args...)
 	if err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to read notification")
+		fail()
 		return
 	}
-	if affected == 0 {
-		// A repeated request succeeds without changing the original read time.
-		var readAt sql.NullString
-		err := a.db.QueryRowContext(ctx, `SELECT read_at FROM user_notifications WHERE id=? AND user_id=?`, id, userID).Scan(&readAt)
-		if errors.Is(err, sql.ErrNoRows) {
+	changed, err := res.RowsAffected()
+	if err != nil {
+		fail()
+		return
+	}
+	if changed != int64(len(ids)) {
+		// A missing or foreign ID rolls back the whole selection. Already read
+		// notifications still count as valid members of the requested set.
+		var found int
+		if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM user_notifications WHERE read_at IS NOT NULL AND "+scope, args[1:]...).Scan(&found); err != nil {
+			fail()
+			return
+		}
+		if found != len(ids) {
 			respondError(w, http.StatusNotFound, "notification not found")
 			return
 		}
-		if err != nil || !readAt.Valid {
-			respondError(w, http.StatusInternalServerError, "failed to read notification")
-			return
-		}
 	}
-	respondJSON(w, http.StatusOK, map[string]any{"ok": true})
+	var unreadCount int64
+	if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM user_notifications WHERE user_id=? AND read_at IS NULL", userID).Scan(&unreadCount); err != nil {
+		fail()
+		return
+	}
+	if err := tx.Commit(); err != nil {
+		fail()
+		return
+	}
+	respondJSON(w, http.StatusOK, map[string]any{"ok": true, "updated": changed, "unreadCount": unreadCount})
 }
 
 func (a *App) mailboxReadAccessForRequest(r *http.Request) (*mailboxReadAccess, error) {

@@ -145,20 +145,20 @@ export default function SystemSettingsSection({ settings }: { settings?: SystemS
     const icon = document.querySelector<HTMLLinkElement>('link[rel="icon"]')
     if (icon) icon.href = `${path}?v=${Date.now()}`
   }, [])
-  const faviconUpload = useMutation({
-    mutationFn: api.uploadFavicon,
-    onSuccess: () => {
-      refreshFavicon("/api/favicon.ico")
-      toast({ title: uiText("网站图标已更新") })
+  const faviconBusy = useIsMutating({ mutationKey: faviconKey }) > 0
+  const logoPackBusy = useIsMutating({ mutationKey: logoPackKey }) > 0
+  const favicon = useCredentialMutation({
+    mutationKey: faviconKey,
+    mutationFn: ({ file, generation }: { file?: File; generation: number }) => {
+      if (generation !== authSessionGeneration()) throw new ApiError(401, "unauthorized")
+      return file ? adminApi.uploadFavicon(file) : adminApi.deleteFavicon()
     },
-    onError: (error) => toast({ title: uiText("图标上传失败"), description: errorMessage(error) }),
-  })
-  const faviconDelete = useMutation({
-    mutationFn: api.deleteFavicon,
-    onSuccess: () => {
-      refreshFavicon("/favicon.ico")
-      toast({ title: uiText("网站图标已移除") })
+    onSuccess: (_, { file }) => {
+      refreshFavicon(file ? "/api/favicon.ico" : "/favicon.ico")
+      toast({ title: uiText(file ? "网站图标已更新" : "网站图标已移除") })
     },
+    onError: (error, { file }) =>
+      toast({ title: uiText(file ? "图标上传失败" : "图标移除失败"), description: errorMessage(error) }),
   })
   function changeFavicon(file?: File) {
     if (canUpdateSettings && !qc.isMutating({ mutationKey: faviconKey }))

@@ -1177,7 +1177,7 @@ func (a *App) validateAssignableGroupIDsTx(ctx context.Context, tx *sql.Tx, grou
 
 // The user list filter and the single-group response must include implicit
 // regular members and ignore legacy system-only assignments.
-const regularGroupMemberPredicate = "u.role<>'admin' AND NOT EXISTS (SELECT 1 FROM user_permission_groups g WHERE g.user_id=u.id AND g.group_id NOT IN (?,?))"
+const regularGroupMemberPredicate = "u.role<>'admin' AND NOT EXISTS (SELECT 1 FROM user_permission_groups g JOIN permission_groups pg ON pg.id=g.group_id WHERE g.user_id=u.id AND g.group_id NOT IN (?,?))"
 
 func (a *App) permissionGroupByID(ctx context.Context, db dbQueryer, id string) (*PermissionGroup, error) {
 	systemColumn := "pg." + permissionGroupSystemColumnSQL(a.config().DBDriver)

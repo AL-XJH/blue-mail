@@ -7,7 +7,6 @@ import {
   RouterProvider,
   createBrowserRouter,
   useLocation,
-  useMatch,
 } from "react-router-dom"
 import { getInitialLanguage, translateUiText } from "@/lib/language"
 import {
@@ -121,16 +120,6 @@ function RedirectToRoot() {
   return <Navigate to={{ pathname: "/", search: location.search, hash: location.hash }} replace />
 }
 
-function AppLayout() {
-  const miniApp = useMatch("/tg")
-  return (
-    <>
-      {!miniApp && window.top === window && <PwaStatus production={import.meta.env.PROD} />}
-      <Outlet />
-    </>
-  )
-}
-
 const queryClient = new QueryClient({
   queryCache: new IndexedQueryCache(),
   defaultOptions: {
@@ -151,7 +140,7 @@ const router = createBrowserRouter([
   {
     // 无路径的父路由挂载全局状态并兜住子路由的渲染错误：懒加载分块失效时
     // React Router 默认会显示英文错误页，用户没有任何恢复入口。
-    element: <AppLayout />,
+    element: <Outlet />,
     errorElement: <RouteErrorPage />,
     children: [
       { path: "/login", element: lazyPage(<LoginPage />) },

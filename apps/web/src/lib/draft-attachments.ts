@@ -109,6 +109,7 @@ export async function savePreparedDraft<T>(
     attachmentsOverLimit: () => boolean
   }
 ) {
+  if (base.attachments !== undefined) throw new Error("草稿正文中不应包含附件。")
   function withinCurrentLimit(candidate: PreparedDraftAttachments): PreparedDraftAttachments {
     return candidate.attachments?.length && checks?.attachmentsOverLimit()
       ? { saved: false, overLimit: true }
@@ -123,7 +124,13 @@ export async function savePreparedDraft<T>(
     const saved = await submit(attachments ? { ...base, attachments } : base)
     return { saved, prepared: current }
   } catch (error) {
-    if (!(error instanceof ApiError && error.status === 413 && attachments?.length)) throw error
+    if (
+      !(error instanceof ApiError) ||
+      error.status !== 413 ||
+      !attachments?.length ||
+      !draftPayloadHasContent(base)
+    )
+      throw error
     if (checks) await checks.beforeSubmit(false)
     const saved = await submit(base)
     return { saved, prepared: { saved: false, overLimit: true } }
@@ -186,29 +193,4 @@ export function draftPayloadHasContent(payload: DraftPayload) {
     !!payload.html.trim() ||
     (payload.attachments?.length || 0) > 0
   )
-}
-
-// 只有明确拒绝上传的 413 才可补存一次。省略整个字段保留服务端原件，
-// 沿用创建令牌或更新版本，每次请求都经过调用者的权限、排期和回执检查。
-export async function savePreparedDraft<T>(
-  base: DraftPayload,
-  prepared: Awaited<ReturnType<typeof prepareDraftAttachments>>,
-  save: (payload: DraftPayload) => Promise<T>
-) {
-  const { attachments } = prepared
-  if (base.attachments !== undefined) throw new Error("草稿正文中不应包含附件。")
-  try {
-    const saved = await save(attachments ? { ...base, attachments } : base)
-    return { saved, prepared }
-  } catch (error) {
-    if (
-      !(error instanceof ApiError) ||
-      error.status !== 413 ||
-      !attachments?.length ||
-      !draftPayloadHasContent(base)
-    )
-      throw error
-    const saved = await save(base)
-    return { saved, prepared: { saved: false, overLimit: true } }
-  }
 }

@@ -104,9 +104,9 @@ function useConnection() {
   return connection
 }
 
-export function PwaStatus({ production }: { production: boolean }) {
+export function PwaStatus({ production, managed = false }: { production: boolean; managed?: boolean }) {
   const enabled = production && window.isSecureContext
-  useOfflineShell(enabled)
+  useOfflineShell(enabled && !managed)
   const connection = useConnection()
   const offline = connection === "offline"
   const Icon = offline ? WifiOff : Wifi
@@ -114,9 +114,13 @@ export function PwaStatus({ production }: { production: boolean }) {
     <>
       {enabled && (
         <>
-          <link rel="manifest" href="/manifest.webmanifest" />
-          <link rel="apple-touch-icon" href="/pwa-192.png" />
-          <meta name="theme-color" content="#176af9" />
+          {!managed && (
+            <>
+              <link rel="manifest" href="/manifest.webmanifest" />
+              <link rel="apple-touch-icon" href="/pwa-192.png" />
+              <meta name="theme-color" content="#176af9" />
+            </>
+          )}
           <PwaInstall online={!offline} />
         </>
       )}

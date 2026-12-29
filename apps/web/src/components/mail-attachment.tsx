@@ -14,7 +14,6 @@ import {
   RotateCcw,
   Search,
 } from "lucide-react"
-import { AttachmentPreviewError } from "@/lib/mail-attachment-download"
 import {
   AttachmentPreviewError,
   checkAttachmentSession,

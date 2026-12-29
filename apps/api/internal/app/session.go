@@ -482,11 +482,20 @@ func (bounds accountTimeRange) contains(stamp time.Time) bool {
 	return (bounds.from.IsZero() || !stamp.Before(bounds.from)) && (bounds.before.IsZero() || stamp.Before(bounds.before))
 }
 
+type sessionSummary struct {
+	OtherSessions          int       `json:"otherSessions"`
+	ActiveSessions         int       `json:"activeSessions"`
+	PendingChallenges      int       `json:"pendingChallenges"`
+	CurrentExpiresAt       time.Time `json:"currentExpiresAt,omitzero"`
+	LatestChallengeAt      time.Time `json:"latestChallengeAt,omitzero"`
+	NextChallengeExpiresAt time.Time `json:"nextChallengeExpiresAt,omitzero"`
+}
+
 type sessionListFilter struct {
-	limit, offset     int
-	othersOnly        bool
-	created, expires  accountTimeRange
-	sortBy, sortOrder string
+	limit, offset              int
+	othersOnly, includeSummary bool
+	created, expires           accountTimeRange
+	sortBy, sortOrder          string
 }
 
 func parseSessionListFilter(r *http.Request) (sessionListFilter, error) {
@@ -495,7 +504,7 @@ func parseSessionListFilter(r *http.Request) (sessionListFilter, error) {
 	if err != nil {
 		return f, errors.New("invalid session list query")
 	}
-	for _, name := range []string{"limit", "offset", "othersOnly", "sortBy", "sortOrder"} {
+	for _, name := range []string{"limit", "offset", "othersOnly", "includeSummary", "sortBy", "sortOrder"} {
 		if len(q[name]) > 1 {
 			return f, errors.New("invalid session list query")
 		}
@@ -608,7 +617,6 @@ func (a *App) handleListSessions(w http.ResponseWriter, r *http.Request) {
 	}
 	items := []sessionView{}
 	total := 0
-	otherSessionCount := 0
 	foundCurrent := false
 	var id, created, raw string
 	var kind int
@@ -640,7 +648,7 @@ func (a *App) handleListSessions(w http.ResponseWriter, r *http.Request) {
 			}
 		} else {
 			// The all-others action applies across pages and time filters.
-			otherSessionCount++
+			summary.OtherSessions++
 		}
 		if !filter.expires.contains(expires) {
 			continue
@@ -677,7 +685,11 @@ func (a *App) handleListSessions(w http.ResponseWriter, r *http.Request) {
 	if hasMore {
 		items = items[:filter.limit]
 	}
-	respondJSON(w, http.StatusOK, map[string]any{"items": items, "total": total, "hasMore": hasMore, "otherSessionCount": otherSessionCount})
+	out := map[string]any{"items": items, "total": total, "hasMore": hasMore, "otherSessionCount": summary.OtherSessions}
+	if filter.includeSummary {
+		out["summary"] = summary
+	}
+	respondJSON(w, http.StatusOK, out)
 }
 
 func (a *App) handleRevokeSessions(w http.ResponseWriter, r *http.Request) {

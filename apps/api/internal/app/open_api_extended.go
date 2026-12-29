@@ -691,7 +691,12 @@ func (a *App) handleOpenAPIListAliases(w http.ResponseWriter, r *http.Request) {
 		badRequest(w, err)
 		return
 	}
-	query, args := openAPIListPage(openAPIAliasesSelect, "source,id", sortValue, cursorID, limit)
+	query, args, err := aliasesListQuery(page.filters)
+	if err != nil {
+		badRequest(w, err)
+		return
+	}
+	query, args = page.sql(query, args, "source", "id")
 	rows, err := a.db.QueryContext(r.Context(), query, args...)
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to list aliases")

@@ -5,6 +5,7 @@ import {
   Archive,
   ArchiveRestore,
   ChevronDown,
+  ChevronUp,
   Copy,
   Ellipsis,
   FolderInput,
@@ -78,7 +79,8 @@ import {
   translationTargetLabel,
 } from "@/lib/mail-format"
 import { mailMessageKey } from "@/lib/mail-message-cache"
-import { mailBodyFindTerms, mailRecipientPatterns, senderSearchQuery } from "@/lib/mail-search"
+import type { ComposeToAddress } from "@/lib/mail-mailto"
+import { mailBodyFindTerm, mailBodyFindTerms, mailRecipientPatterns, senderSearchQuery } from "@/lib/mail-search"
 import { stripHtml } from "@/lib/mail-html-text"
 import { requireMailTranslation, translationSnapshot } from "@/lib/mail-translation"
 import { shouldOfferTranslation } from "@/lib/translation-offer"
@@ -180,6 +182,7 @@ export function MessageDetailError({
 
 export function CompactMessageDetail({
   searchQuery = "",
+  searchTerm,
   selected,
   threadMessages,
   loading,
@@ -218,6 +221,7 @@ export function CompactMessageDetail({
   language,
 }: {
   selected?: MailMessage
+  searchTerm?: string
   searchQuery?: string
   threadMessages: MailMessage[]
   loading: boolean
@@ -587,7 +591,7 @@ export function CompactMessageDetail({
                 )}
               </div>
               <MessageMetaPanel
-                searchTerm={searchTerm}
+                searchTerm={searchTerm ?? mailBodyFindTerm(searchQuery, attachmentsStoredLocally)}
                 message={selected}
                 recipientQuery={attachmentsStoredLocally ? searchQuery : ""}
                 onSearchSender={onSearchSender}
@@ -615,6 +619,7 @@ export function CompactMessageDetail({
               <MessageContent
                 searchQuery={searchQuery}
                 selected={selected}
+                onComposeTo={onComposeTo}
                 attachmentTarget={attachmentTarget}
                 language={language}
                 canDownloadAttachments={canDownloadAttachments}
@@ -760,6 +765,8 @@ export function DetailedMessageContent({
   attachmentsStoredLocally,
   placeholder,
   children,
+  searchTerm,
+  onComposeTo,
   ...labels
 }: Omit<
   React.ComponentProps<typeof MessageMetaPanel>,
@@ -786,6 +793,8 @@ export function DetailedMessageContent({
         {children}
         <MessageMetaPanel
           message={message}
+          onComposeTo={onComposeTo}
+          searchTerm={searchTerm ?? mailBodyFindTerm(searchQuery, attachmentsStoredLocally)}
           recipientQuery={attachmentsStoredLocally ? searchQuery : ""}
           attachmentTarget={canDownloadAttachments ? attachmentTarget : undefined}
           {...labels}
@@ -804,6 +813,7 @@ export function DetailedMessageContent({
           <MessageContent
             searchQuery={searchQuery}
             selected={message}
+            onComposeTo={onComposeTo}
             attachmentTarget={attachmentTarget}
             language={language}
             canDownloadAttachments={canDownloadAttachments}
@@ -852,6 +862,7 @@ const MessageContent = React.memo(function MessageContent({
       <div ref={bodyTarget} tabIndex={-1} className="scroll-mt-4">
         <TranslatableMailBody
           findTerms={findTerms}
+          onComposeTo={onComposeTo}
           key={selected.id}
           message={selected}
           language={language}
@@ -894,7 +905,7 @@ const MessageContent = React.memo(function MessageContent({
   )
 })
 
-type MailBodyProps = {
+type MailBodyProps = AddressActions & {
   findTerms: readonly string[]
   message: MailMessage
   language: Language
@@ -912,6 +923,7 @@ function TranslatableMailBody(props: MailBodyProps) {
   return (
     <MailTranslationView
       findTerms={props.findTerms}
+      onComposeTo={props.onComposeTo}
       key={key}
       language={language}
       id={message.id}
@@ -932,12 +944,13 @@ const MailTranslationView = React.memo(function MailTranslationView({
   bodyHtml,
   bodyText,
   snippet,
+  onComposeTo,
   attachments,
   language,
 }: Pick<
   MailMessage,
   "id" | "externalAccountId" | "bodyHtml" | "bodyText" | "snippet" | "attachments"
-> & {
+> & AddressActions & {
   findTerms: readonly string[]
   language: Language
 }) {
@@ -1066,6 +1079,7 @@ const MailTranslationView = React.memo(function MailTranslationView({
         />
       ) : (
         <MailHtmlFrame
+          onComposeTo={onComposeTo}
           findQuery={findTerms[0] ?? ""}
           findTerms={findTerms}
           key={id}
@@ -1209,6 +1223,7 @@ const MessageMetaPanel = React.memo(function MessageMetaPanel({
   labelPending,
 }: AddressActions & {
   message: MailMessage
+  searchTerm?: string
   recipientQuery: string
   attachmentTarget?: React.RefObject<HTMLDivElement | null>
   onSearchSender: (query: string) => void

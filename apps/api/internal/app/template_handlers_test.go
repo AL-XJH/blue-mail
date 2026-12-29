@@ -109,10 +109,10 @@ func TestMailTemplateNoticesWithoutStylesheet(t *testing.T) {
 			}
 			switch n.Data {
 			case "h1":
-				title = renderMailText(n, false, false)
+				title = renderMailText(n, false, mailTextBullets)
 			case "p":
 				if slices.Contains(n.Attr, html.Attribute{Key: "lang", Val: "en"}) {
-					brand = renderMailText(n, false, false)
+					brand = renderMailText(n, false, mailTextBullets)
 				}
 			case "img", "svg":
 				t.Fatal("notice branding should work with images blocked")
@@ -143,13 +143,13 @@ func assertSMTPTable(t *testing.T, source string, wantRows []string) {
 		}
 		switch n.Data {
 		case "caption":
-			caption = renderMailText(n, false, false)
+			caption = renderMailText(n, false, mailTextBullets)
 		case "tr":
 			header := n.FirstChild
 			if header == nil || header.Data != "th" || !slices.Contains(header.Attr, html.Attribute{Key: "scope", Val: "row"}) {
 				t.Fatal("SMTP details need a row header for every field")
 			}
-			rows = append(rows, renderMailText(n, false, false))
+			rows = append(rows, renderMailText(n, false, mailTextBullets))
 		}
 	}
 	if caption != "投递信息" || !slices.Equal(rows, wantRows) {

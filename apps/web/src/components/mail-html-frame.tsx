@@ -1,4 +1,5 @@
 import * as React from "react"
+import { openReaderMailto, type ComposeToAddress } from "@/lib/mail-mailto"
 import { buildMailFrameSrcDoc, mailQuoteSelector } from "@/components/mail-content"
 import { stripRemoteCss } from "@/lib/mail-remote-css"
 import { rebuildSrcsetWithoutRemote } from "@/lib/srcset"
@@ -151,6 +152,7 @@ export function MailHtmlFrame({
   minHeight?: number
   /** cid: → 附件内嵌地址映射；由调用方按 Message.attachments 构建。 */
   cidImages?: Record<string, string>
+  onComposeTo?: ComposeToAddress
 }) {
   const [language] = useLanguage()
   // 路由守卫和 MailPage 已校验会话，切换邮件时只订阅共享偏好，避免反复请求 /api/me。
@@ -262,6 +264,8 @@ export function MailHtmlFrame({
       if (!anchor) return
       const href = anchor.getAttribute("href") || ""
       if (!href.startsWith("#")) {
+        if ("button" in event) openReaderMailto(event as MouseEvent, href, compose.current)
+        if (event.defaultPrevented) return
         // 一些浏览器不遵循 SVG 链接的 target，沿用显式的新标签打开方式。
         if (anchor.namespaceURI === "http://www.w3.org/2000/svg") {
           event.preventDefault()

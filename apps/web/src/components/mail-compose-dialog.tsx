@@ -75,6 +75,7 @@ import {
   verifyScheduledDraft,
 } from "@/lib/compose-delivery"
 import { refreshMailDelivery, refreshSavedDraft } from "@/lib/mail-message-cache"
+import { composeSizeProblem } from "@/lib/compose-size"
 import { addedDraftFileNames, renameDraftFile } from "@/lib/draft-file-name"
 import { DraftRevision, settleDraftBeforeClose } from "@/lib/draft-revision"
 import { cleanupSentDraft } from "@/lib/draft-cleanup"
@@ -492,6 +493,10 @@ function ComposeSession({
     () => composeMessageBody(body, quotedText, quotedHtml),
     [body, quotedText, quotedHtml]
   )
+  const sizeWarning = React.useMemo(() => {
+    const problem = composeSizeProblem(files, composed, maxAttachmentBytes, maxEncodedMessageBytes)
+    return problem && uiText(sizeProblemMessage(problem, maxAttachmentBytes, maxEncodedMessageBytes).description)
+  }, [files, composed, maxAttachmentBytes, maxEncodedMessageBytes])
   const to = React.useMemo(() => splitEmails(toValue), [toValue])
   const cc = React.useMemo(() => splitEmails(ccValue), [ccValue])
   const bcc = React.useMemo(() => splitEmails(bccValue), [bccValue])
@@ -1656,7 +1661,7 @@ function ComposeSession({
       if (!next) return false
       if (next !== files) {
         markEdited()
-        setFileRemoval(undefined)
+        setFileChange(undefined)
         filesRef.current = next
         setFiles(next)
       }
@@ -2373,7 +2378,8 @@ function ComposeSession({
     draftStatus === "error" || draftStatus === "conflict" || draftStatus === "protected"
   const saved = draftStatus === "saved" && lastSavedAt
   const partialSave =
-    draftRecipients.invalid !== undefined && (saved || (draftStatus === "idle" && draftId))
+    draftStatus === "partial" ||
+    (draftRecipients.invalid !== undefined && (saved || (draftStatus === "idle" && draftId)))
 
   return (
     <Dialog
@@ -2518,6 +2524,8 @@ function ComposeSession({
                   )
                 ) : draftStatus === "idle" && draftId && draftRecipients.invalid !== undefined ? (
                   uiText("部分收件人未保存")
+                ) : draftStatus === "partial" ? (
+                  uiText("附件修改未保存")
                 ) : draftStatus === "error" ? (
                   uiText("草稿保存失败")
                 ) : draftStatus === "conflict" ? (
@@ -2635,11 +2643,12 @@ function ComposeSession({
                 signatureText={signatureText}
                 maxAttachmentText={maxAttachmentText}
                 maxAttachmentBytes={maxAttachmentBytes}
-                messageSizeWarning={sizeWarning?.files === files ? sizeWarning.message : undefined}
+                messageSizeWarning={sizeWarning || undefined}
                 onChange={setBody}
                 onUserEdit={markEdited}
                 onPickFiles={addFiles}
                 onRemoveFile={removeFile}
+                onRenameFile={renameFile}
                 onReplaceFile={replaceFile}
                 replacement={fileChange?.replacement}
                 removedFiles={fileChange?.removed}
@@ -2674,7 +2683,7 @@ function ComposeSession({
                 ) : (
                   <Save aria-hidden="true" className="hidden sm:block" />
                 )}
-                {uiText(offerCopy ? "另存草稿" : draftStatus === "error" ? "重试保存" : "存草稿")}
+                {uiText(offerCopy ? "另存草稿" : draftStatus === "error" || draftStatus === "partial" ? "重试保存" : "存草稿")}
               </Button>
             )}
             <Button

@@ -9,13 +9,13 @@ function normalizeNonbreakingSpaces(text: string) {
 }
 
 // 仅供按需加载的阅读器和写信组件使用，避免普通列表格式化引入 HTML 解析依赖。
-export function stripHtml(html: string) {
+export function stripHtml(html: string, forSearch = false) {
   // 直接读取 DOMPurify 净化后的惰性文档，避免序列化整封信再解析一次。
   // 不把节点插入当前页面或游离 div，以免图片、视频封面等触发外部请求。
   const clean: unknown = DOMPurify.sanitize(html, textOptions)
   const body =
     typeof clean === "string" ? new DOMParser().parseFromString(clean, "text/html").body : clean
-  return body instanceof Element ? elementPlainText(body) : ""
+  return body instanceof Element ? elementPlainText(body, forSearch) : ""
 }
 
 // 翻译、纯文本引用和阅读器折叠引用共用换行规则。只读遍历净化后的节点，
@@ -36,7 +36,7 @@ const textBlocks = new Set([
 ])
 const skipText = new Set(["style", "script", "title", "template"])
 
-export function elementPlainText(root: Element) {
+export function elementPlainText(root: Element, forSearch = false) {
   const parts: string[] = []
   const walker = root.ownerDocument.createTreeWalker(
     root,
@@ -51,7 +51,8 @@ export function elementPlainText(root: Element) {
         continue
       }
       const tag = (node as Element).localName
-      if (skipText.has(tag)) continue
+      if (skipText.has(tag) || (forSearch && (node as Element).matches("[hidden],noscript,textarea"))) continue
+      if (forSearch && (tag === "td" || tag === "th") && (node as Element).previousElementSibling?.matches("td,th")) parts.push("	")
       readChildren()
       if (tag === "br" || textBlocks.has(tag)) parts.push("\n")
     } while (walker.nextSibling())

@@ -69,7 +69,7 @@ type adminListParams struct {
 // Use a non-backslash escape for MySQL with either string literal mode.
 var adminLikeEscape = strings.NewReplacer("!", "!!", "%", "!%", "_", "!_")
 
-func parseAdminListParams(r *http.Request, filters ...string) (adminListParams, error) {
+func parseAdminListFilters(r *http.Request, filters ...string) (adminListParams, error) {
 	var p adminListParams
 	q, err := url.ParseQuery(r.URL.RawQuery)
 	if err != nil {
@@ -126,6 +126,15 @@ func (a *App) beginAdminReadSnapshot(ctx context.Context) (*sql.Tx, error) {
 		opts = &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}
 	}
 	return a.db.BeginTx(ctx, opts)
+}
+
+type adminUserSummary struct {
+	Total                        int `json:"total"`
+	Active                       int `json:"active"`
+	Disabled                     int `json:"disabled"`
+	ActiveWithoutTwoFactor       int `json:"activeWithoutTwoFactor"`
+	ActiveAdminsWithoutTwoFactor int `json:"activeAdminsWithoutTwoFactor"`
+	WithoutMailbox               int `json:"withoutMailbox"`
 }
 
 func (a *App) handleListUsers(w http.ResponseWriter, r *http.Request) {
@@ -210,20 +219,17 @@ func (a *App) handleListUsers(w http.ResponseWriter, r *http.Request) {
 	var db dbRowsQueryer = a.db
 	var tx *sql.Tx
 	var summary adminUserSummary
-	if includeSummary {
-		// Read counters, page and effective groups from the same snapshot.
-		// The ordinary owner selector still issues just one statement.
-		var opts *sql.TxOptions
-		if a.config().DBDriver != databaseDriverSQLite {
-			opts = &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}
-		}
-		tx, err = a.db.BeginTx(r.Context(), opts)
+	// Keep the page, optional counters and effective grants in one snapshot.
+	if details {
+		tx, err = a.beginAdminReadSnapshot(r.Context())
 		if err != nil {
-			respondError(w, http.StatusInternalServerError, "failed to load user summary")
+			respondError(w, http.StatusInternalServerError, "failed to list users")
 			return
 		}
 		defer tx.Rollback()
 		db = tx
+	}
+	if includeSummary {
 		err = tx.QueryRowContext(r.Context(), `SELECT COUNT(*),
 			COUNT(CASE WHEN u.disabled=0 THEN 1 END),
 			COUNT(CASE WHEN u.disabled=0 AND u.two_factor_enabled=0 THEN 1 END),
@@ -242,20 +248,6 @@ func (a *App) handleListUsers(w http.ResponseWriter, r *http.Request) {
 	query := "SELECT u.*,COALESCE(m.cnt,0),COALESCE(m.addresses,'') FROM (" + selected + ") u LEFT JOIN (SELECT mb.user_id,COUNT(*) AS cnt," + a.mailboxAddressAggregate() + " AS addresses FROM mailboxes mb GROUP BY mb.user_id) m ON m.user_id=u.id ORDER BY u.created_at DESC,u.id DESC"
 	if p.limit > 0 {
 		query = "SELECT u.*,(SELECT COUNT(*) FROM mailboxes mb WHERE mb.user_id=u.id),COALESCE((SELECT " + a.mailboxAddressAggregate() + " FROM mailboxes mb WHERE mb.user_id=u.id),'') FROM (" + selected + ") u ORDER BY u.created_at DESC,u.id DESC"
-	}
-	// A membership change between selection and grant loading could return
-	// users who no longer match their own group filter. Owner selectors only
-	// issue one statement and need no transaction.
-	var db dbRowsQueryer = a.db
-	var tx *sql.Tx
-	if details {
-		tx, err = a.beginAdminReadSnapshot(r.Context())
-		if err != nil {
-			respondError(w, http.StatusInternalServerError, "failed to list users")
-			return
-		}
-		defer tx.Rollback()
-		db = tx
 	}
 	rows, err := db.QueryContext(r.Context(), query, args...)
 	if err != nil {
@@ -291,7 +283,7 @@ func (a *App) handleListUsers(w http.ResponseWriter, r *http.Request) {
 		items = items[:p.limit]
 	}
 	if tx != nil {
-		if err := a.attachUsersAuthorizationBatch(r.Context(), tx, items); err != nil || tx.Commit() != nil {
+		if err := a.attachUsersAuthorizationBatch(r.Context(), tx, items); err != nil {
 			respondError(w, http.StatusInternalServerError, "failed to load user permissions")
 			return
 		}
@@ -299,9 +291,11 @@ func (a *App) handleListUsers(w http.ResponseWriter, r *http.Request) {
 	out := map[string]any{"items": items, "hasMore": hasMore}
 	if tx != nil {
 		if err := tx.Commit(); err != nil {
-			respondError(w, http.StatusInternalServerError, "failed to load user summary")
+			respondError(w, http.StatusInternalServerError, "failed to list users")
 			return
 		}
+	}
+	if includeSummary {
 		out["summary"] = summary
 	}
 	respondJSON(w, http.StatusOK, out)
@@ -2493,8 +2487,8 @@ func (a *App) handleAdminSendAudit(w http.ResponseWriter, r *http.Request) {
 	where := []string{"1=1"}
 	args := []any{}
 	queueID := strings.TrimSpace(q.Get("queueId"))
-	if queueID != "" {
-		if len(queueID) > 64 || validateDisplayText(queueID, 64, false) != nil {
+	if q.Has("queueId") {
+		if queueID == "" || len(queueID) > 64 || validateDisplayText(queueID, 64, false) != nil {
 			badRequest(w, errors.New("invalid queueId"))
 			return
 		}
@@ -2588,47 +2582,6 @@ func (a *App) handleAdminSendAudit(w http.ResponseWriter, r *http.Request) {
 	if mailboxID != "" && mailboxID != "all" {
 		where = append(where, "sae.mailbox_id=?")
 		args = append(args, mailboxID)
-	}
-	// Keep historical lookups independent of the current queue, which may
-	// already be purged or have moved on to another status.
-	if q.Has("queueId") {
-		if queueID == "" || len(queueID) > 64 {
-			badRequest(w, errors.New("invalid queueId"))
-			return
-		}
-		where = append(where, "sae.queue_id=?")
-		args = append(args, queueID)
-	}
-	switch source {
-	case "", "all":
-	case sendSourceRuleForward:
-		// Rule forwarding queues may carry a per-rule suffix.
-		where = append(where, "(sae.source=? OR SUBSTR(sae.source,1,?)=?)")
-		args = append(args, source, len(source)+1, source+":")
-	case sendSourceWebmail, sendSourceSubmission, sendSourceOpenAPI, sendSourceForwardVerification, "unknown":
-		where = append(where, "sae.source=?")
-		args = append(args, source)
-	default:
-		badRequest(w, errors.New("invalid audit source"))
-		return
-	}
-	if status != "" && status != "all" {
-		if !validSendQueueStatus(status) {
-			badRequest(w, errors.New("invalid audit status"))
-			return
-		}
-		where = append(where, "sae.status=?")
-		args = append(args, status)
-	}
-	switch q.Get("hasError") {
-	case "":
-	case "true":
-		where = append(where, "sae.error<>''")
-	case "false":
-		where = append(where, "sae.error=''")
-	default:
-		badRequest(w, errors.New("hasError must be true or false"))
-		return
 	}
 	if messageID != "" {
 		where = append(where, adminAuditMessageFilter)

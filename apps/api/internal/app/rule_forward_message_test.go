@@ -62,7 +62,7 @@ func TestForwardVerificationMailPresentation(t *testing.T) {
 				theme += n.FirstChild.Data
 			}
 		case "h1":
-			if strings.TrimSpace(renderMailText(n, false, false)) == "自动转发验证" {
+			if strings.TrimSpace(renderMailText(n, false, mailTextBullets)) == "自动转发验证" {
 				headings++
 			}
 		case "div":
@@ -72,17 +72,17 @@ func TestForwardVerificationMailPresentation(t *testing.T) {
 		case "p":
 			switch verificationAttr(n, "class") {
 			case "bm-verify-note":
-				if strings.Contains(verificationAttr(n, "style"), "border-width: 1px 0 0") && renderMailText(n, false, false) == "验证码 10 分钟内有效。" {
+				if strings.Contains(verificationAttr(n, "style"), "border-width: 1px 0 0") && renderMailText(n, false, mailTextBullets) == "验证码 10 分钟内有效。" {
 					notices++
 				}
 			case "bm-verify-safety":
-				if renderMailText(n, false, false) == "若非本人操作，请忽略此邮件。" {
+				if renderMailText(n, false, mailTextBullets) == "若非本人操作，请忽略此邮件。" {
 					safetyNotes++
 				}
 			}
 		case "b":
 			if n.Parent != nil && verificationAttr(n.Parent, "class") == "bm-verify-note" &&
-				renderMailText(n, false, false) == "10 分钟" && strings.Contains(verificationAttr(n, "style"), "white-space: nowrap") {
+				renderMailText(n, false, mailTextBullets) == "10 分钟" && strings.Contains(verificationAttr(n, "style"), "white-space: nowrap") {
 				durations++
 			}
 		case "strong":
@@ -96,7 +96,7 @@ func TestForwardVerificationMailPresentation(t *testing.T) {
 	if !strings.Contains(theme, "color-scheme:light dark") || !strings.Contains(theme, "light-dark(") || !strings.Contains(theme, "clamp(") {
 		t.Error("verification mail lost adaptive colors or narrow-screen code sizing on import")
 	}
-	visible := renderMailText(doc, false, false)
+	visible := renderMailText(doc, false, mailTextBullets)
 	if headings != 1 || codes != 1 || strings.Count(visible, code) != 1 || strings.Count(visible, "你正在验证此邮箱作为自动转发目标。") != 1 {
 		t.Errorf("verification mail lost heading, purpose or code (headings=%d codes=%d)", headings, codes)
 	}

@@ -4940,7 +4940,7 @@ func (a *App) localMessageReadAccess(r *http.Request, id string) (*mailboxReadAc
 		if access.ShareID == "" {
 			return nil, sql.ErrNoRows
 		}
-		a.recordMailboxShareAccess(r.Context(), access.ShareID, mb.ID, user.ID)
+		a.recordMailboxShareAccess(r.Context(), access.ShareID, mb.ID, user.ID, access.shareVersion)
 	}
 	return access, nil
 }

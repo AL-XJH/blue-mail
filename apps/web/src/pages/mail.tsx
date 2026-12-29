@@ -194,6 +194,7 @@ import {
   confirmMailRead,
   confirmMailStar,
   cachedMailMessage,
+  checkedMailPage,
   checkedMailPages,
   checkedScheduledSends,
   checkedSendQueue,
@@ -610,7 +611,6 @@ export function MailPage() {
   const setSelectedId = React.useCallback((id: string | null) => {
     setReaderSelection(id === null ? null : { id })
   }, [])
-  const [selection, setSelection] = React.useState<MailSelection>({ ids: [] })
   const [composeOpen, setComposeOpen] = React.useState(false)
   const [composeDraft, setComposeDraft] = React.useState<ComposeDraft | undefined>()
   const composeGenerationRef = React.useRef(0)
@@ -2877,6 +2877,7 @@ export function MailPage() {
     messagePages[messagePageIndex],
     messageList
   )
+  const selectionDisabled = !pageActionsReady
   const listSearchQuery = pageActionsReady ? debouncedQuery : ""
   const readAction = React.useMemo(
     () =>
@@ -5430,6 +5431,7 @@ export function MailPage() {
       }
       messages={displayedMessages}
       searchTerm={searchTerm}
+      selectionDisabled={selectionDisabled}
       pageItemCount={visibleMessages.length}
       total={messageTotalCount}
       selectedIds={selectedIdsOnPage}
@@ -6397,6 +6399,7 @@ function CompactMailView({
   icon,
   currentFolder,
   messages,
+  searchTerm,
   pageItemCount,
   total,
   selectedIds,
@@ -6476,6 +6479,7 @@ function CompactMailView({
   icon?: React.ReactNode
   currentFolder: string
   messages: MailMessage[]
+  searchTerm?: string
   pageItemCount: number
   total?: number
   selectedIds: string[]

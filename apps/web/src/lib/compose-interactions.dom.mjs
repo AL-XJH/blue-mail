@@ -109,7 +109,9 @@ test("composer previews local text, searches it and renames the attachment witho
   assert.equal(edits, 0)
   await click(byLabel("重命名附件 notes.txt"))
   const name = document.querySelector('[role="dialog"] input')
-  assert.equal(name.value.slice(name.selectionStart, name.selectionEnd), "notes")
+  await t.waitFor(() => {
+    assert.equal(name.value.slice(name.selectionStart, name.selectionEnd), "notes")
+  })
   await input(name, "test.html")
   assert.ok(button("重命名").disabled)
   await input(name, "新版.txt")
@@ -173,7 +175,7 @@ for (const linked of [false, true]) {
               id: "draft",
               mailboxId: "box",
               imapModseq: 5,
-              subject: "Keep my text",
+              subject: "Original draft",
               files: [],
             },
             open: true,
@@ -187,14 +189,19 @@ for (const linked of [false, true]) {
           })
         )
       )
-      const picker = document.querySelector("input[type=file]")
+      const picker = document.querySelector("input[type=file][multiple]")
       Object.defineProperty(picker, "files", {
         value: [new window.File(["data"], "test.txt", { type: "text/plain" })],
       })
       await act(async () => picker.dispatchEvent(new Event("change", { bubbles: true })))
+      assert.ok(document.querySelector('[aria-label="移除附件 test.txt"]'))
+      await input(document.querySelector('input[name="subject"]'), "Keep my text")
       await click(button("存草稿"))
       await act(async () => {
-        await t.waitFor(() => checks === 2, { interval: 10, timeout: 2000 })
+        await t.waitFor(() => {
+          assert.equal(checks, 2)
+          assert.equal(requests.length, linked ? 1 : 2)
+        }, { interval: 10, timeout: 2000 })
       })
       assert.equal(checks, 2)
       assert.equal(requests.length, linked ? 1 : 2)

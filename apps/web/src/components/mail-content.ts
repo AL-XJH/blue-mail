@@ -4,6 +4,10 @@ import { mobileFlushSelectors, paddingNeedsMobileFlush } from "@/lib/mobile-padd
 import { parseSrcset } from "@/lib/srcset"
 import { translateUiText, type Language } from "@/lib/language"
 
+export function searchableMailHtml(html: string) {
+  return stripHtml(html, true)
+}
+
 export type ComposerValue = { text: string; html: string }
 
 export function withPrefix(subject: string, prefix: "Re:" | "Fwd:") {

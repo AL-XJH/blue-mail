@@ -5,8 +5,6 @@ import {
   type Query,
   type QueryClient,
 } from "@tanstack/react-query"
-import { confirmMailProbeFlag } from "./mail-pagination"
-import { isMailRouteId } from "./mail-selection"
 import { MESSAGE_DETAIL_QUERY_KEY, MESSAGE_THREAD_QUERY_KEY } from "./query-cache"
 import { isMailRouteId } from "./mail-selection"
 import { mailSearchFlags } from "./mail-search"
@@ -364,6 +362,46 @@ export function checkedSendQueue(
   return page
 }
 
+function validateMailPage(
+  page: ListResponse<MailMessage>,
+  mailbox?: string | ReadonlySet<string>,
+  externalAccountId?: string,
+  FormatError = ApiError
+) {
+  const mailboxId = typeof mailbox === "string" ? mailbox : undefined
+  const owned = typeof mailbox === "string" ? undefined : mailbox
+  if (
+    !Array.isArray(page?.items) ||
+    (page.nextCursor !== undefined && typeof page.nextCursor !== "string") ||
+    (page.totalCount !== undefined &&
+      (!Number.isSafeInteger(page.totalCount) || page.totalCount < 0))
+  )
+    throw new FormatError(0, "响应内容格式错误")
+  const positions = new Map<string, number>()
+  for (const row of page.items) {
+    if (
+      !validMailRow(row) ||
+      positions.has(row.id) ||
+      (owned && !owned.has(row.mailboxId ?? "")) ||
+      !matchesMailDetail(row, { id: row.id, mailboxId, externalAccountId })
+    )
+      throw new FormatError(0, "响应内容格式错误")
+    positions.set(row.id, positions.size)
+  }
+  pageRows.set(page.items, { positions })
+}
+
+export function checkedMailPage(
+  page: ListResponse<MailMessage>,
+  cursor: string,
+  mailbox?: string | ReadonlySet<string>,
+  externalAccountId?: string
+) {
+  if (page?.nextCursor && page.nextCursor === cursor) throw new ApiError(0, "响应内容格式错误")
+  validateMailPage(page, mailbox, externalAccountId)
+  return page
+}
+
 // 列表行可以直接触发已读、星标和批量操作，不能等打开详情后才检查归属。
 // 首载、翻页和自动探测共用 loadPage。select 也要检查从会话快照恢复的旧页。
 export function checkedMailPages(
@@ -371,31 +409,11 @@ export function checkedMailPages(
   mailbox?: string | ReadonlySet<string>,
   externalAccountId?: string
 ) {
-  const mailboxId = typeof mailbox === "string" ? mailbox : undefined
-  const owned = typeof mailbox === "string" ? undefined : mailbox
   const checked = new WeakSet<ListResponse<MailMessage>>()
   function validate(page: ListResponse<MailMessage>, cursor: unknown, FormatError = ApiError) {
     if (page?.nextCursor && page.nextCursor === cursor) throw new FormatError(0, "响应内容格式错误")
     if (checked.has(page)) return
-    if (
-      !Array.isArray(page?.items) ||
-      (page.nextCursor !== undefined && typeof page.nextCursor !== "string") ||
-      (page.totalCount !== undefined &&
-        (!Number.isSafeInteger(page.totalCount) || page.totalCount < 0))
-    )
-      throw new FormatError(0, "响应内容格式错误")
-    const positions = new Map<string, number>()
-    for (const row of page.items) {
-      if (
-        !validMailRow(row) ||
-        positions.has(row.id) ||
-        (owned && !owned.has(row.mailboxId ?? "")) ||
-        !matchesMailDetail(row, { id: row.id, mailboxId, externalAccountId })
-      )
-        throw new FormatError(0, "响应内容格式错误")
-      positions.set(row.id, positions.size)
-    }
-    pageRows.set(page.items, { positions })
+    validateMailPage(page, mailbox, externalAccountId, FormatError)
     checked.add(page)
   }
   return {

@@ -41,6 +41,32 @@ const (
 	mailTextBlocks
 )
 
+// 邮件模板常用 display:none 放预览文案。只处理节点自身的明确隐藏声明，
+// 不解析外部或嵌入样式表。相同优先级取最后一条 display 声明。
+func mailTextHidden(n *html.Node) bool {
+	var hidden, important bool
+	for _, attr := range n.Attr {
+		switch attr.Key {
+		case "hidden":
+			return true
+		case "style":
+			for declaration := range strings.SplitSeq(attr.Val, ";") {
+				key, value, ok := strings.Cut(declaration, ":")
+				if !ok || !strings.EqualFold(strings.TrimSpace(key), "display") {
+					continue
+				}
+				value, priority, marked := strings.Cut(value, "!")
+				if marked && !strings.EqualFold(strings.TrimSpace(priority), "important") || important && !marked {
+					continue
+				}
+				hidden = strings.EqualFold(strings.TrimSpace(value), "none")
+				important = marked
+			}
+		}
+	}
+	return hidden
+}
+
 func renderMailText(doc *html.Node, includeLinks bool, format mailTextFormat) string {
 	var b strings.Builder
 	lineBreak := func() {

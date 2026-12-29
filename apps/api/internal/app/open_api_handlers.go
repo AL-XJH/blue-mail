@@ -33,7 +33,12 @@ func (a *App) handleOpenAPIListDomains(w http.ResponseWriter, r *http.Request) {
 		badRequest(w, err)
 		return
 	}
-	query, args := openAPIListPage(openAPIDomainsSelect, "name,id", sortValue, cursorID, limit)
+	query, args, err := domainsListQuery(page.filters)
+	if err != nil {
+		badRequest(w, err)
+		return
+	}
+	query, args = page.sql(query, args, "name", "id")
 	rows, err := a.db.QueryContext(r.Context(), query, args...)
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to list domains")
@@ -86,7 +91,12 @@ func (a *App) handleOpenAPIListMailboxes(w http.ResponseWriter, r *http.Request)
 		badRequest(w, err)
 		return
 	}
-	query, args := openAPIListPage(openAPIMailboxesSelect, "mb.address,mb.id", sortValue, cursorID, limit)
+	query, args, err := mailboxesListQuery(page.filters)
+	if err != nil {
+		badRequest(w, err)
+		return
+	}
+	query, args = page.sql(query, args, "mb.address", "mb.id")
 	rows, err := a.db.QueryContext(r.Context(), query, args...)
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to list mailboxes")

@@ -853,10 +853,6 @@ func (a *App) handleUpdatePreferences(w http.ResponseWriter, r *http.Request) {
 		badRequest(w, errors.New("showRemoteImages is required"))
 		return
 	}
-	tx, session := a.beginAccountSessionWrite(w, r)
-	if tx == nil {
-		return
-	}
 	tx, session := a.beginProfileWrite(w, r)
 	if tx == nil {
 		return
@@ -867,7 +863,7 @@ func (a *App) handleUpdatePreferences(w http.ResponseWriter, r *http.Request) {
 	query := upsertSQL(driver, "INSERT INTO system_settings("+column+",value,updated_at) VALUES(?,?,?)", "("+column+")",
 		"value=excluded.value,updated_at=excluded.updated_at", "value=VALUES(value),updated_at=VALUES(updated_at)")
 	now := a.now().UTC().Format(time.RFC3339Nano)
-	_, err := tx.ExecContext(r.Context(), query, userPreferenceShowRemoteImagesKey(currentUser(r).ID), value, now)
+	_, err := tx.ExecContext(r.Context(), query, userPreferenceShowRemoteImagesKey(currentUser(r).ID), strconv.FormatBool(*req.ShowRemoteImages), now)
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to update preferences")
 		return
@@ -880,6 +876,7 @@ func (a *App) handleUpdatePreferences(w http.ResponseWriter, r *http.Request) {
 	if !a.commitSessionWrite(w, tx, session, "failed to update preferences") {
 		return
 	}
+	respondJSON(w, http.StatusOK, map[string]any{"preferences": preferences})
 }
 
 func (a *App) handleUpdateProfile(w http.ResponseWriter, r *http.Request) {

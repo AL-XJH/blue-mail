@@ -9,6 +9,7 @@ import type { MailLabel, MailMessage } from "@/lib/api-types"
 import { translateUiText, uiText, useLanguage as useUiLanguage } from "@/lib/language"
 import { copyToClipboard } from "@/lib/clipboard"
 import { labelDotColor, mailSizeLabel, senderDisplayName, senderTitle } from "@/lib/mail-format"
+import { mailRowSelectionAction } from "@/lib/mail-selection"
 import { type mailListPatterns, mailListPresentation, senderSearchQuery } from "@/lib/mail-search"
 import { cn, formatDate, formatListDate } from "@/lib/utils"
 import { extractVerificationCode } from "@/lib/verification-code"
@@ -54,7 +55,6 @@ function highlightMatches(text: string, pattern?: RegExp, preview = false) {
 type MessageRowProps = {
   patterns?: ReturnType<typeof mailListPatterns> & { showSize?: boolean }
   message: MailMessage
-  highlight?: RegExp
   active: boolean
   checked: boolean
   scheduled?: boolean
@@ -195,6 +195,7 @@ function useRowInteraction({
   checked,
   onStar,
   onCheckedChange,
+  selectionDisabled,
   onClick,
   onContextMenu,
   onLongPress,
@@ -203,6 +204,7 @@ function useRowInteraction({
   checked: boolean
   onStar?: MessageRowProps["onStar"]
   onCheckedChange?: MessageRowProps["onCheckedChange"]
+  selectionDisabled?: boolean
   onClick: () => void
   onContextMenu: (event: React.MouseEvent) => void
   onLongPress?: (x: number, y: number) => void
@@ -213,18 +215,18 @@ function useRowInteraction({
     role: "button" as const,
     tabIndex: 0,
     "aria-label": ariaLabel,
-    "aria-keyshortcuts": onCheckedChange
+    "aria-keyshortcuts": onCheckedChange && !selectionDisabled
       ? navigationKeys + " X Shift+X Shift+Space"
       : navigationKeys,
-    "aria-description": onCheckedChange
+    "aria-description": onCheckedChange && !selectionDisabled
       ? uiText(checked ? "已选择，按 X 取消选择" : "按 X 选择，按 Shift+空格连续选择")
       : undefined,
     ...longPress.handlers,
     onClick: (event: React.MouseEvent<HTMLDivElement>) => {
       if (longPress.consumeClick()) return
       if (event.target instanceof Element && event.target.closest('[role="checkbox"]')) return
-      const action = selectable && mailRowSelectionAction(event)
-      if (action) {
+      const action = mailRowSelectionAction(event)
+      if (onCheckedChange && action) {
         event.preventDefault()
         if (!selectionDisabled) onCheckedChange(!checked, action === "range")
         return
@@ -256,7 +258,7 @@ function useRowInteraction({
       if (event.key.toLowerCase() === "x" || (event.shiftKey && event.key === " ")) {
         if (!onCheckedChange || event.altKey || event.ctrlKey || event.metaKey) return
         event.preventDefault()
-        if (!event.repeat) onCheckedChange(!checked, event.shiftKey)
+        if (!event.repeat && !selectionDisabled) onCheckedChange(!checked, event.shiftKey)
         return
       }
       if (event.key === " " && (event.altKey || event.ctrlKey || event.metaKey)) return
@@ -309,6 +311,7 @@ function MessageCheckbox({
       aria-keyshortcuts={rangeEnabled ? "Shift+Space" : undefined}
       className={className}
       checked={checked}
+      disabled={selectionDisabled}
       onCheckedChange={(value) => onCheckedChange(value === true, false)}
       onKeyDown={(event) => {
         if (rangeEnabled && event.shiftKey && event.key === " ") {
@@ -342,6 +345,7 @@ export function CompactMessageRow({
   scheduled,
   onCheckedChange,
   rangeEnabled,
+  selectionDisabled,
   onClick,
   onContextMenu,
   onStar,
@@ -365,6 +369,7 @@ export function CompactMessageRow({
     checked,
     onStar,
     onCheckedChange: canOrganize && rangeEnabled ? onCheckedChange : undefined,
+    selectionDisabled,
     onClick,
     onContextMenu,
     onLongPress,
@@ -631,6 +636,7 @@ export function MessageRow({
   scheduled,
   onCheckedChange,
   rangeEnabled,
+  selectionDisabled,
   onClick,
   onContextMenu,
   onStar,
@@ -654,6 +660,7 @@ export function MessageRow({
     checked,
     onStar,
     onCheckedChange: canOrganize && rangeEnabled ? onCheckedChange : undefined,
+    selectionDisabled,
     onClick,
     onContextMenu,
     onLongPress,
@@ -841,7 +848,8 @@ type RowActions = {
 export function MessageRows({
   messages,
   compact = false,
-  searchQuery = "",
+  searchQuery,
+  searchTerm,
   structuredSearch = true,
   selectedId,
   selectedIds,
@@ -853,6 +861,7 @@ export function MessageRows({
   messages: MailMessage[]
   compact?: boolean
   searchQuery?: string
+  searchTerm?: string
   structuredSearch?: boolean
   selectedId: string | null
   selectedIds: string[]
@@ -861,19 +870,14 @@ export function MessageRows({
   selectionDisabled?: boolean
 }) {
   const patterns = React.useMemo(
-    () => mailListPresentation(searchQuery, structuredSearch),
-    [searchQuery, structuredSearch]
+    () => mailListPresentation(searchQuery ?? searchTerm ?? "", searchQuery === undefined ? false : structuredSearch),
+    [searchQuery, searchTerm, structuredSearch]
   )
   const canStar = !!actions.onStar
   const handlers = React.useRef(actions)
   React.useLayoutEffect(() => {
     handlers.current = actions
   })
-  const highlight = React.useMemo(
-    () =>
-      searchTerm ? new RegExp(searchTerm.replace(/[.*+?^{}$()|[\]\\]/g, "\\$&"), "giu") : undefined,
-    [searchTerm]
-  )
   // 跨天后需要重新计算“昨天”和当天时间。
   const today = new Date().toDateString()
   return React.useMemo(() => {
@@ -890,6 +894,7 @@ export function MessageRows({
         scheduled={scheduledDraftIds.has(message.id)}
         canOrganize={canOrganize}
         canStar={canStar}
+        selectionDisabled={selectionDisabled}
         handlers={handlers}
       />
     ))
@@ -902,6 +907,7 @@ export function MessageRows({
     compact,
     canOrganize,
     canStar,
+    selectionDisabled,
     today,
   ])
 }
@@ -916,9 +922,10 @@ const ListMessageRow = React.memo(function ListMessageRow({
   scheduled,
   canOrganize,
   canStar,
+  selectionDisabled,
 }: Pick<
   MessageRowProps,
-  "patterns" | "message" | "active" | "checked" | "scheduled" | "canOrganize"
+  "patterns" | "message" | "active" | "checked" | "scheduled" | "canOrganize" | "selectionDisabled"
 > & {
   compact: boolean
   canStar: boolean
@@ -930,7 +937,6 @@ const ListMessageRow = React.memo(function ListMessageRow({
     <Row
       patterns={patterns}
       message={message}
-      highlight={highlight}
       active={active}
       checked={checked}
       scheduled={scheduled}

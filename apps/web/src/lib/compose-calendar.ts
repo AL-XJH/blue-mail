@@ -27,6 +27,6 @@ export function calendarTimeProblem({
     year(end) > 9999
   )
     return "请检查日程开始时间和持续时长。"
-  if (!Number.isSafeInteger(reminderMinutes) || reminderMinutes < 0)
+  if (reminderMinutes !== null && (!Number.isSafeInteger(reminderMinutes) || reminderMinutes < 0))
     return "请填写有效的提醒分钟数。"
 }

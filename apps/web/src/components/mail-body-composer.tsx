@@ -24,6 +24,7 @@ import {
   Image,
   Link,
   Paperclip,
+  Pencil,
   Plus,
   Redo2,
   Replace,
@@ -40,7 +41,7 @@ import { cn, formatBytes } from "@/lib/utils"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Badge } from "@/components/ui/badge"
-import { Dialog, DialogContent } from "@/components/ui/dialog"
+import { Dialog, DialogContent, DialogTitle, DialogTrigger } from "@/components/ui/dialog"
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -63,7 +64,7 @@ import {
   normalizeInsertUrl,
   selectedImageAttributes,
 } from "@/lib/composer-helpers"
-import { attachmentPreviewPolicy } from "@/lib/mail-attachment-preview"
+import { draftFilenameError, filenameStemEnd } from "@/lib/draft-file-name"
 import { applyComposeLink } from "@/lib/compose-link"
 import { editableQuoteClass } from "@/lib/compose-draft-body"
 import {
@@ -123,45 +124,6 @@ function readScheduleCard(element: HTMLElement) {
     attrs[field[0]] = row.textContent.slice(label.length)
   }
   return attrs.time && attrs.duration && attrs.reminder && attrs.repeat ? attrs : false
-}
-
-const AttachmentPreviewContent = React.lazy(() =>
-  import("@/components/mail-attachment").then(({ AttachmentPreviewContent }) => ({
-    default: AttachmentPreviewContent,
-  }))
-)
-
-function ComposeFilePreview({ file }: { file: File }) {
-  const [selected, setSelected] = React.useState<File>()
-  const { previewable, tooLarge } = attachmentPreviewPolicy(file)
-  if (!previewable || tooLarge) return null
-  return (
-    <Dialog open={selected === file} onOpenChange={(open) => setSelected(open ? file : undefined)}>
-      <DialogTrigger asChild>
-        <Button
-          type="button"
-          variant="ghost"
-          size="icon"
-          className="size-6 shrink-0"
-          title={uiText("预览附件")}
-          aria-label={uiText("预览附件 {0}", [file.name])}
-        >
-          <Eye />
-        </Button>
-      </DialogTrigger>
-      {selected === file && (
-        <React.Suspense
-          fallback={
-            <DialogContent aria-describedby={undefined}>
-              <DialogTitle>{uiText("正在加载附件…")}</DialogTitle>
-            </DialogContent>
-          }
-        >
-          <AttachmentPreviewContent source={file} />
-        </React.Suspense>
-      )}
-    </Dialog>
-  )
 }
 
 const ScheduleCardNode = Node.create({
@@ -531,6 +493,7 @@ export const MailBodyComposer = React.memo(function MailBodyComposer({
         ref={fileInputRef}
         type="file"
         multiple
+        aria-label={uiText("添加附件")}
         className="hidden"
         onChange={handlePickedFiles}
       />
@@ -727,9 +690,12 @@ export const MailBodyComposer = React.memo(function MailBodyComposer({
           原邮件有附件，但附件明细尚未加载，发送时不会包含这些附件。请重新添加后再发送。
         </AttachmentAlert>
       )}
+      {messageSizeWarning && <AttachmentAlert>{messageSizeWarning}</AttachmentAlert>}
       {(files.length > 0 || removedFiles) && (
         <ComposeAttachments
           files={files}
+          maxAttachmentBytes={maxAttachmentBytes}
+          onRenameFile={onRenameFile}
           onReplaceFile={onReplaceFile}
           replacement={replacement}
           removedFiles={removedFiles}
@@ -823,8 +789,47 @@ const ComposeAttachmentName = React.lazy(() =>
     .catch(() => ({ default: AttachmentFilename }))
 )
 
+function RenameAttachment({ file, onRename }: { file: File; onRename: (name: string) => boolean }) {
+  const [open, setOpen] = React.useState(false)
+  const [name, setName] = React.useState(file.name)
+  const field = React.useRef<HTMLInputElement>(null)
+  const problem = draftFilenameError(file, name)
+  function rename() {
+    if (!problem && onRename(name)) setOpen(false)
+  }
+  return (
+    <Dialog open={open} onOpenChange={(next) => { setOpen(next); if (next) setName(file.name) }}>
+      <DialogTrigger asChild>
+        <Button type="button" size="icon" variant="ghost" className="size-8 shrink-0"
+          aria-label={uiText("重命名附件 {0}", [file.name])}>
+          <Pencil className="size-3.5" />
+        </Button>
+      </DialogTrigger>
+      <DialogContent aria-describedby={undefined} onOpenAutoFocus={(event) => {
+        event.preventDefault()
+        field.current?.focus()
+        field.current?.setSelectionRange(0, filenameStemEnd(file.name))
+      }}>
+        <DialogTitle>{uiText("重命名附件")}</DialogTitle>
+        <Input ref={field} aria-label={uiText("文件名")} aria-invalid={!!problem} value={name}
+          onChange={(event) => setName(event.currentTarget.value)}
+          onKeyDown={(event) => {
+            if (event.key !== "Enter" || event.nativeEvent.isComposing) return
+            event.preventDefault()
+            event.stopPropagation()
+            rename()
+          }} />
+        {problem && <p role="status" className="text-sm text-destructive">{uiText(problem)}</p>}
+        <Button type="button" disabled={!!problem} onClick={rename}>{uiText("重命名")}</Button>
+      </DialogContent>
+    </Dialog>
+  )
+}
+
 const ComposeAttachments = React.memo(function ComposeAttachments({
   files,
+  maxAttachmentBytes,
+  onRenameFile,
   onReplaceFile,
   replacement,
   removedFiles,
@@ -832,6 +837,8 @@ const ComposeAttachments = React.memo(function ComposeAttachments({
   onUndoFileRemoval,
 }: {
   files: File[]
+  maxAttachmentBytes: number
+  onRenameFile: (index: number, file: File, name: string) => boolean
   onReplaceFile?: (index: number, replacement: File) => boolean
   replacement?: File
   removedFiles?: File[]
@@ -964,7 +971,11 @@ const ComposeAttachments = React.memo(function ComposeAttachments({
             </React.Suspense>
             <span className="mx-1 shrink-0 tabular-nums text-muted-foreground">
               {formatBytes(file.size)}
+              {maxAttachmentBytes > 0 && file.size > maxAttachmentBytes && (
+                <span className="text-destructive"> {uiText("· 超限")}</span>
+              )}
             </span>
+            <RenameAttachment file={file} onRename={(name) => onRenameFile(index, file, name)} />
             {onReplaceFile && (
               <Button
                 type="button"

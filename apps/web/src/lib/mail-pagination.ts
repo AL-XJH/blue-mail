@@ -302,14 +302,14 @@ export async function probeMailPages(
         pages.push(page)
         pageParams.push(param)
       }
-      client.setQueryData(queryKey, { pages: applyProbeFlags(pages, probe.flags), pageParams })
+      client.setQueryData(queryKey, { pages, pageParams })
       return
     }
     if (first === current.pages[0] && visible === previous) return
     const pages = current.pages.slice()
     pages[0] = first
     if (visible !== previous) pages[pageIndex] = visible
-    client.setQueryData(queryKey, { ...current, pages: applyProbeFlags(pages, probe.flags) })
+    client.setQueryData(queryKey, { ...current, pages })
   } catch (error) {
     // Failed probes from a superseded cache snapshot must not trigger a retry
     // against newer data or interrupt an in-progress page load.
@@ -317,7 +317,6 @@ export async function probeMailPages(
   } finally {
     probes.delete(probe)
     // A failed head or a changed cursor can leave the speculative read unused.
-    active.delete(probe)
     speculative?.abort()
   }
 }

@@ -469,32 +469,6 @@ func (a *App) handleTelegramCallback(ctx context.Context, settings telegramSetti
 	if err != nil {
 		a.log.Warn("Telegram callback edit failed", "action", action, "outbox", outboxID, "error", err)
 	}
-	if err := a.editTelegramMessage(ctx, token, chatID, cb.Message.MessageID, text, asHTML, markup); err != nil {
-		a.log.Warn("Telegram callback edit failed", "action", action, "outbox", outboxID, "error", err)
-	}
-}
-
-func telegramExpandedMarkup(url, outboxID string, page, pages int) map[string]any {
-	button := func(label string, target int) map[string]any {
-		action := "p" // 兼容已经发出的「展开」按钮。
-		if target > 1 {
-			action += strconv.Itoa(target)
-		}
-		return map[string]any{"text": label, "callback_data": action + ":" + outboxID}
-	}
-	row := []map[string]any{}
-	if page > 1 {
-		row = append(row, button("上一页", page-1))
-	}
-	row = append(row, map[string]any{"text": "返回", "callback_data": "l:" + outboxID})
-	if page < pages {
-		row = append(row, button("下一页", page+1))
-	}
-	rows := [][]map[string]any{row}
-	if url != "" {
-		rows = append(rows, []map[string]any{{"text": "打开邮件", "url": url}})
-	}
-	return map[string]any{"inline_keyboard": rows}
 }
 
 func (cb *telegramCallbackQuery) privateOwner(settings telegramSettingsRecord) bool {

@@ -38,7 +38,8 @@ export function RecipientInput({
   contacts,
 }: RecipientInputProps) {
   const [open, setOpen] = React.useState(false)
-  const [selectionStart, setSelectionStart] = React.useState<number | null>(null)
+  const [selection, setSelection] = React.useState<{ start: number; end: number }>()
+  const pendingCaret = React.useRef<{ value: string; caret: number } | null>(null)
   const [active, setActive] = React.useState<{ value: string; email: string }>()
   const composingRef = React.useRef(false)
   const inputRef = React.useRef<HTMLInputElement>(null)
@@ -47,25 +48,28 @@ export function RecipientInput({
   const listboxId = React.useId()
   const optionId = (index: number) => `${listboxId}-option-${index}`
 
-  const segment = React.useMemo(() => currentRecipientSegment(value), [value])
-  // 联想和替换只操作最后一段。光标在前面的收件人内，或选区跨段时不能提交末尾建议。
-  const inLastSegment = selectionStart !== null && selectionStart >= segment.start
-  // 只在列表可见且存在查询词时订阅通讯录。收起后仍可用方向键从缓存重新打开。
-  const searching = open && inLastSegment && !!segment.text.trim()
+  const segment = React.useMemo(
+    () => selection && selectedRecipientSegment(value, selection.start, selection.end),
+    [value, selection]
+  )
+  // 只在列表打开且有查询词时订阅通讯录。收起后可用方向键从缓存重新打开。
+  const searching = open && !!segment?.text.trim()
   React.useEffect(() => {
     if (!searching || !onSearchChange) return
     onSearchChange(true)
     return () => onSearchChange(false)
   }, [searching, onSearchChange])
   const suggestions = React.useMemo(
-    () =>
-      searching && contacts.length ? contactSuggestions(contacts, value, undefined, segment) : [],
+    () => searching && segment ? contactSuggestions(contacts, value, undefined, segment) : [],
     [contacts, searching, segment, value]
   )
-  const suggestions = React.useMemo(
-    () => (segment ? contactSuggestions(contacts, value, undefined, segment) : []),
-    [contacts, segment, value]
-  )
+  function trackSelection(input: HTMLInputElement) {
+    const start = input.selectionStart
+    const end = input.selectionEnd
+    if (start !== null && end !== null) {
+      setSelection((current) => current?.start === start && current.end === end ? current : { start, end })
+    }
+  }
 
   React.useLayoutEffect(() => {
     const next = pendingCaret.current
@@ -151,7 +155,7 @@ export function RecipientInput({
         }}
         onSelect={(event) => trackSelection(event.currentTarget)}
         onFocus={(event) => {
-          setSelectionStart(event.currentTarget.selectionStart)
+          trackSelection(event.currentTarget)
           setOpen(!composingRef.current)
         }}
         onCompositionStart={() => {
@@ -161,7 +165,7 @@ export function RecipientInput({
         }}
         onCompositionEnd={(event) => {
           composingRef.current = false
-          setSelectionStart(event.currentTarget.selectionStart)
+          trackSelection(event.currentTarget)
           // 最终输入可能只在 compositionend 到达。与普通输入一样，先标记
           // 用户编辑，再更新收件人，否则草稿会把新地址当作初始值。
           if (event.currentTarget.value !== value) {
@@ -187,7 +191,7 @@ export function RecipientInput({
               return
             }
             if (event.key === "ArrowDown" || event.key === "ArrowUp") {
-              if (!inLastSegment || !contacts.length) return
+              if (!segment || !contacts.length) return
               // 收起时不随通讯录刷新重复匹配，方向键按需读取最新缓存。
               const choices = open
                 ? suggestions

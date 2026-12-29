@@ -1276,7 +1276,7 @@ func (a *App) mailStatsSummary(ctx context.Context, userID, mailboxID string) (M
  FROM owned mb CROSS JOIN (SELECT COUNT(*) AS total,
  COALESCE(SUM(CASE WHEN m.is_read=0 THEN 1 ELSE 0 END),0) AS unread,
  COALESCE(SUM(m.size_bytes),0) AS bytes
- FROM messages m WHERE m.mailbox_id=(SELECT id FROM owned) AND `+localStatsMessage+`) mc`, mailboxID, userID).
+ FROM messages m WHERE m.mailbox_id=(SELECT id FROM owned) AND `+a.localStatsMessageSQL()+`) mc`, mailboxID, userID).
 		Scan(&quotaMB, &out.TotalMessages, &out.UnreadMessages, &out.StarredMessages, &out.StorageBytes)
 	if err != nil {
 		return out, err
@@ -1328,7 +1328,7 @@ func (a *App) loadProfileFolderStats(ctx context.Context, userID, mailboxID stri
 		rows, err = a.db.QueryContext(ctx, `WITH grouped AS (
  SELECT m.mailbox_id,m.folder_id,COUNT(*) AS total,
  SUM(CASE WHEN m.is_read=0 THEN 1 ELSE 0 END) AS unread,SUM(m.size_bytes) AS bytes,
- `+stars+` AS starred FROM messages m WHERE m.mailbox_id`+scope+" AND "+localStatsMessage+`
+ `+stars+` AS starred FROM messages m WHERE m.mailbox_id`+scope+" AND "+a.localStatsMessageSQL()+`
  GROUP BY m.mailbox_id,m.folder_id
  ) SELECT 0 AS position_key,'','',COALESCE(SUM(total),0),COALESCE(SUM(unread),0),COALESCE(SUM(bytes),0),COALESCE(SUM(starred),0) FROM grouped
  UNION ALL
@@ -1378,7 +1378,7 @@ func (a *App) handleMailStats(w http.ResponseWriter, r *http.Request) {
  NOT EXISTS (SELECT 1 FROM messages m WHERE m.mailbox_id=mb.id)
  FROM owned mb CROSS JOIN (SELECT COUNT(*) AS total,COALESCE(SUM(a.size_bytes),0) AS bytes
  FROM attachments a JOIN messages m ON m.id=a.message_id
- WHERE m.mailbox_id=(SELECT id FROM owned) AND `+localStatsMessage+`) att`, mailboxID, userID).Scan(&quotaMB, &stats.StarredMessages, &stats.AttachmentCount, &stats.AttachmentBytes, &empty)
+ WHERE m.mailbox_id=(SELECT id FROM owned) AND `+a.localStatsMessageSQL()+`) att`, mailboxID, userID).Scan(&quotaMB, &stats.StarredMessages, &stats.AttachmentCount, &stats.AttachmentBytes, &empty)
 		if err != nil {
 			respondMailStatsError(w, err)
 			return
@@ -1388,7 +1388,7 @@ func (a *App) handleMailStats(w http.ResponseWriter, r *http.Request) {
 		err := a.db.QueryRowContext(ctx, `SELECT COUNT(*),COALESCE(SUM(a.size_bytes),0),
  (SELECT COUNT(*) FROM spam_interceptions WHERE user_id=?)
  FROM attachments a JOIN messages m ON m.id=a.message_id JOIN mailboxes mb ON mb.id=m.mailbox_id
- WHERE mb.user_id=? AND `+localStatsMessage, userID, userID).Scan(&stats.AttachmentCount, &stats.AttachmentBytes, &stats.AutoSpamCount)
+ WHERE mb.user_id=? AND `+a.localStatsMessageSQL(), userID, userID).Scan(&stats.AttachmentCount, &stats.AttachmentBytes, &stats.AutoSpamCount)
 		if err != nil {
 			respondMailStatsError(w, err)
 			return
@@ -2853,7 +2853,7 @@ func (a *App) insertExistingRuleLabels(ctx context.Context, userID, mailboxID, l
  SELECT m.id,?,? FROM messages m WHERE m.id IN (`+params+`)
  AND EXISTS (SELECT 1 FROM mail_labels l JOIN mailboxes mb ON mb.id=l.mailbox_id
  WHERE l.id=? AND l.mailbox_id=? AND mb.user_id=? AND mb.id=m.mailbox_id)
- AND `+localStatsMessage, `(message_id,label_id)`)
+ AND `+a.localStatsMessageSQL(), `(message_id,label_id)`)
 	_, err := a.db.ExecContext(ctx, query, args...)
 	return err
 }

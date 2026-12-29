@@ -26,6 +26,7 @@ import {
   Share2,
   Shield,
   SlidersHorizontal,
+  Signature,
 } from "lucide-react"
 import { api, Mailbox, type MailStats, type ListResponse } from "@/lib/api"
 import { cn } from "@/lib/utils"
@@ -70,6 +71,10 @@ import {
 } from "@/lib/profile-cache"
 
 const ContactsSection = React.lazy(() => import("@/components/profile-contacts-tab"))
+function ProfileTabSkeleton() {
+  return <Skeleton className="h-40 w-full" aria-busy="true" />
+}
+
 const SignaturesSection = React.lazy(() => import("@/components/profile-signatures-tab"))
 const ApiTokensSection = React.lazy(() => import("@/components/profile-api-tokens-tab"))
 const MailboxSharingSection = React.lazy(() =>

@@ -393,7 +393,7 @@ type ContactIndex = {
   groups: ContactGroup[]
   recent: Map<string, RankedContact[]>
   previous?: { query: string; matches: ContactGroup[] }
-  completed?: { prefix: string; keys: Set<string> }
+  completed?: { prefix: string; suffix: string; keys: Set<string> }
 }
 const contactIndexes = new WeakMap<Contact[], ContactIndex>()
 
@@ -447,11 +447,14 @@ export function contactSuggestions(
   const narrowed = previous && query.startsWith(previous.query) ? previous.matches : undefined
   if (narrowed?.length === 0) return []
   const prefix = value.slice(0, segment.start)
-  // 连续编辑最后一段时复用前面地址的解析结果。通讯录索引只保留一份有界的前缀。
+  const suffix = value.slice(segment.start + segment.text.length)
+  // Cache the addresses outside the edited segment, including later recipients.
   let completed = index.completed
-  if (completed?.prefix !== prefix) {
-    completed = { prefix, keys: completedRecipientKeys(prefix) }
-    if (prefix.length <= 16_384) index.completed = completed
+  if (completed?.prefix !== prefix || completed.suffix !== suffix) {
+    const keys = completedRecipientKeys(prefix)
+    for (const key of completedRecipientKeys(suffix)) keys.add(key)
+    completed = { prefix, suffix, keys }
+    if (prefix.length + suffix.length <= 16_384) index.completed = completed
   }
   const present = completed.keys
   // 退格、切换收件栏和继续添加联系人时，已选地址集合会变化。缓存排好序的

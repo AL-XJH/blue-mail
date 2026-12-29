@@ -1,10 +1,11 @@
 import { useEffect, useSyncExternalStore } from "react"
+import { PwaStatus } from "./pwa-status"
 import type { createBrowserRouter } from "react-router-dom"
 
 export type PwaSupportProps = { router: ReturnType<typeof createBrowserRouter> }
 
 function canInstall({ state }: PwaSupportProps["router"]) {
-  if (!window.isSecureContext || window.top !== window) return false
+  if (window.top !== window) return false
   if (state.matches.some(({ route }) => route.path === "/tg")) return false
   // 子路径可能只匹配兜底路由，按路由规则单独解码首段再判断小程序范围。
   try {
@@ -21,7 +22,7 @@ async function registerWorker(router: PwaSupportProps["router"], signal: AbortSi
     // 同域部署可能已经有其他应用管理根作用域，不能替换它的 worker。
     const registration = await workers.getRegistration("/")
     // 查询期间可能已切换到小程序，或本次挂载已被 StrictMode 清理。
-    if (signal.aborted || !canInstall(router)) return
+    if (signal.aborted || !window.isSecureContext || !canInstall(router)) return
     const url = new URL("/service-worker.js", window.location.origin).href
     if (registration) {
       const { installing, waiting, active } = registration
@@ -56,9 +57,10 @@ function syncToolbarColor() {
   }
 }
 
-export function PwaSupport({ router }: PwaSupportProps) {
+export function PwaSupport({ router, production = true }: PwaSupportProps & { production?: boolean }) {
   // 全局效果在 RouterProvider 外部，只订阅是否允许安装，普通路由切换无需重新注册。
-  const enabled = useSyncExternalStore(router.subscribe, () => canInstall(router))
+  const visible = useSyncExternalStore(router.subscribe, () => canInstall(router))
+  const enabled = visible && production && window.isSecureContext
   useEffect(() => {
     if (enabled) return syncToolbarColor()
   }, [enabled])
@@ -68,16 +70,23 @@ export function PwaSupport({ router }: PwaSupportProps) {
     const register = () => void registerWorker(router, controller.signal)
     if (document.readyState === "complete") register()
     else window.addEventListener("load", register, { once: true })
+    window.addEventListener("online", register)
     return () => {
       controller.abort()
       window.removeEventListener("load", register)
+      window.removeEventListener("online", register)
     }
   }, [enabled, router])
-  if (!enabled) return null
+  if (!visible) return null
   return (
     <>
-      <link rel="manifest" href="/manifest.webmanifest" />
-      <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
+      {enabled && (
+        <>
+          <link rel="manifest" href="/manifest.webmanifest" />
+          <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
+        </>
+      )}
+      <PwaStatus production={production} managed />
     </>
   )
 }
