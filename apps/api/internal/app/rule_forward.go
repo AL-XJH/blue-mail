@@ -428,17 +428,17 @@ func forwardVerificationHTML(code string) string {
 .bm-verify-card { background-color:light-dark(#ffffff,#192538) !important; border-color:light-dark(#dce5f0,#465976) !important; padding:clamp(12px,5vw,24px) !important; }
 .bm-verify-card h1 { font-size:1.375rem !important; }
 .bm-verify-card h1, .bm-verify-intro, .bm-verify-note span { text-wrap:balance; }
-.bm-verify-code { container-type:inline-size; background-color:light-dark(#eef2ff,#312e5e) !important; color:light-dark(#3730a3,#e0e7ff) !important; border-color:light-dark(#c7d2fe,#6366a1) !important; }
+.bm-verify-code { container-type:inline-size; background-color:light-dark(#edf4ff,#203758) !important; color:light-dark(#1d56d3,#dceaff) !important; border-color:light-dark(#bcd5ff,#516e99) !important; }
 .bm-verify-code strong { font-size:clamp(20px,11vw,2.25rem) !important; font-size:clamp(18px,21cqi,2.25rem) !important; font-variant-numeric:tabular-nums; }
 .bm-verify-code span, .bm-verify-note { font-size:0.875rem !important; }
-.bm-verify-note b { background-color:light-dark(#eef2ff,#312e5e) !important; color:light-dark(#3730a3,#e0e7ff) !important; }
+.bm-verify-note b { background-color:light-dark(#edf4ff,#203758) !important; color:light-dark(#1d56d3,#dceaff) !important; }
 .bm-verify-note { color:light-dark(#485e79,#c5d1e1) !important; border-color:light-dark(#dce5f0,#465976) !important; }
 </style>
 <style>
 @media (prefers-color-scheme:dark) {
   .bm-verify { background-color:#101827 !important; color:#f1f5f9 !important; }
   .bm-verify-card { background-color:#192538 !important; border-color:#465976 !important; }
-  .bm-verify-code, .bm-verify-note b { background-color:#312e5e !important; color:#e0e7ff !important; border-color:#6366a1 !important; }
+  .bm-verify-code, .bm-verify-note b { background-color:#203758 !important; color:#dceaff !important; border-color:#516e99 !important; }
   .bm-verify-note { color:#c5d1e1 !important; border-color:#465976 !important; }
 }
 </style></head>
@@ -447,10 +447,10 @@ func forwardVerificationHTML(code string) string {
 <div class="bm-verify-card" lang="zh-CN" style="max-width:24rem;margin:0 auto;padding:16px 12px;background-color:#ffffff;border:1px solid #dce5f0;border-radius:16px;box-shadow:0 4px 16px rgba(23,43,71,0.08)">
 <h1 style="margin:0 0 8px;font-size:22px;line-height:1.35;font-weight:700">自动转发验证</h1>
 <p class="bm-verify-intro" style="margin:0">你正在验证此邮箱作为自动转发目标。</p>
-<p class="bm-verify-code" style="margin:16px 0;padding:12px 4px;text-align:center;background-color:#eef2ff;color:#3730a3;border:1px solid #c7d2fe;border-radius:10px">
+<p class="bm-verify-code" style="margin:16px 0;padding:12px 4px;text-align:center;background-color:#edf4ff;color:#1d56d3;border:1px solid #bcd5ff;border-radius:10px">
 <span style="display:block;font-size:14px;font-weight:600">验证码</span>
 <strong dir="ltr" style="display:block;margin-top:4px;padding-left:0.1em;font-family:Consolas,Menlo,monospace;font-size:26px;letter-spacing:0.1em;line-height:1.25">` + html.EscapeString(code) + `</strong></p>
-<p class="bm-verify-note" style="margin:0;padding-top:12px;border:1px solid #dce5f0;border-width:1px 0 0;color:#485e79;font-size:14px;line-height:1.65">验证码 <b style="display:inline-block;white-space:nowrap;padding:1px 8px;border-radius:6px;background-color:#eef2ff;color:#3730a3">10 分钟</b>内有效。<span style="display:block;margin-top:6px">若非本人操作，请忽略此邮件。</span></p>
+<p class="bm-verify-note" style="margin:0;padding-top:12px;border:1px solid #dce5f0;border-width:1px 0 0;color:#485e79;font-size:14px;line-height:1.65">验证码 <b style="display:inline-block;white-space:nowrap;padding:1px 8px;border-radius:6px;background-color:#edf4ff;color:#1d56d3">10 分钟</b>内有效。<span style="display:block;margin-top:6px">若非本人操作，请忽略此邮件。</span></p>
 </div></div></body></html>`
 }
 

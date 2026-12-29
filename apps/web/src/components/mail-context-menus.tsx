@@ -34,7 +34,7 @@ const destructiveItemClass =
   "text-destructive dark:[--destructive:346_78%_76%] hover:bg-destructive/10 hover:text-destructive focus-visible:bg-destructive/10 focus-visible:text-destructive focus-visible:ring-destructive/60"
 
 export type MessageContextMenuState = { message: MailMessage; x: number; y: number }
-export type SidebarContextMenuState = { item: MailMenuItem; x: number; y: number }
+export type SidebarContextMenuState = { item: MailMenuItem | null; x: number; y: number }
 
 export type MailMenuItem =
   | {
@@ -104,11 +104,11 @@ export function SidebarContextMenu({
   const entries = sidebarMenuEntries(item, {
     canOrganize,
     pending,
-    onOpen: () => onOpen(item),
+    onOpen: () => item && onOpen(item),
     onRefresh,
-    onRename: () => onRename(item),
+    onRename: () => item && onRename(item),
     onCreateFolder,
-    onDelete: () => onDelete(item),
+    onDelete: () => item && onDelete(item),
   })
   return (
     <div
@@ -157,7 +157,7 @@ type SidebarMenuEntry = {
 }
 
 function sidebarMenuEntries(
-  item: MailMenuItem,
+  item: MailMenuItem | null,
   actions: {
     canOrganize: boolean
     pending: boolean
@@ -168,16 +168,23 @@ function sidebarMenuEntries(
     onDelete: () => void
   }
 ): SidebarMenuEntry[] {
-  const entries: SidebarMenuEntry[] = [
-    { key: "open", label: "打开", icon: <Inbox className="h-4 w-4" />, onSelect: actions.onOpen },
-    {
-      key: "refresh",
-      label: "刷新",
-      icon: <RefreshCcw className="h-4 w-4" />,
-      onSelect: actions.onRefresh,
-    },
-  ]
-  if (actions.canOrganize && item.type === "folder" && item.custom) {
+  const entries: SidebarMenuEntry[] = item
+    ? [
+        {
+          key: "open",
+          label: "打开",
+          icon: <Inbox className="h-4 w-4" />,
+          onSelect: actions.onOpen,
+        },
+        {
+          key: "refresh",
+          label: "刷新",
+          icon: <RefreshCcw className="h-4 w-4" />,
+          onSelect: actions.onRefresh,
+        },
+      ]
+    : []
+  if (actions.canOrganize && item?.type === "folder" && item.custom) {
     entries.push({
       key: "rename",
       label: "重命名",
@@ -194,7 +201,7 @@ function sidebarMenuEntries(
       onSelect: actions.onCreateFolder,
     })
   }
-  if (actions.canOrganize && item.type === "folder" && item.custom) {
+  if (actions.canOrganize && item?.type === "folder" && item.custom) {
     entries.push({
       key: "delete",
       label: "删除",

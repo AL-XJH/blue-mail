@@ -131,12 +131,13 @@
     --destructive-active: 345.4 47% 32.5%;
     --border: 215 20% 89%;
     --input: 215 20% 81%;
-    --blue: 233 66% 47%;
+    --blue: 221 76% 47%;
+    --ultramarine: 233 66% 47%;
     --brand: var(--blue);
     --ring: var(--brand);
     --brand-foreground: 0 0% 100%;
-    --brand-soft: 233 90% 96%;
-    --brand-strong: 233 66% 40%;
+    --brand-soft: 221 90% 96%;
+    --brand-strong: 221 72% 42%;
     --stats: var(--brand);
     --stats-strong: var(--brand-strong);
     --stats-soft: var(--brand-soft);
@@ -225,10 +226,11 @@
     --destructive-active: 348 84% 68%;
     --border: 224 16% 20%;
     --input: 224 16% 32%;
-    --blue: 233 92% 77%;
+    --blue: 217 91% 65%;
+    --ultramarine: 233 92% 77%;
     --brand-foreground: 224 30% 10%;
-    --brand-soft: 233 40% 20%;
-    --brand-strong: 233 96% 84%;
+    --brand-soft: 221 40% 18%;
+    --brand-strong: 217 91% 72%;
     --success: 140 45% 55%;
     --success-strong: 140 50% 72%;
     --success-soft: 145 28% 15%;
@@ -265,13 +267,13 @@
   }
 
   /* 用同一组色相生成控件、选中态和侧栏，不改动危险、成功等状态色。 */
-  :root:where(:not([data-palette]), [data-palette="blue"]) {
+  :root:where(:not([data-palette]), [data-palette="blue"], [data-palette="ultramarine"]) {
     --primary: var(--brand);
     --primary-foreground: var(--brand-foreground);
     --button-ink: var(--brand);
     --button-ink-foreground: var(--brand-foreground);
     --button-ink-hover: var(--brand-strong);
-    --button-ink-active: 233 66% 35%;
+    --button-ink-active: 221 72% 35%;
     --accent: var(--brand-soft);
     --accent-foreground: var(--brand-strong);
     --sidebar-primary: var(--primary);
@@ -280,11 +282,26 @@
     --sidebar-accent-foreground: var(--accent-foreground);
     --table-row-hover: hsl(var(--accent));
   }
-  :root.dark:where(:not([data-palette]), [data-palette="blue"]) {
-    --button-ink-active: 233 92% 71%;
+  :root.dark:where(:not([data-palette]), [data-palette="blue"], [data-palette="ultramarine"]) {
+    --button-ink-active: 217 91% 60%;
   }
   [data-swatch="blue"] {
     --swatch: var(--blue);
+    --hue: 221;
+  }
+  :root[data-palette="ultramarine"] {
+    --brand: var(--ultramarine);
+    --brand-soft: 233 90% 96%;
+    --brand-strong: 233 66% 40%;
+    --button-ink-active: 233 66% 35%;
+  }
+  :root.dark[data-palette="ultramarine"] {
+    --brand-soft: 233 40% 20%;
+    --brand-strong: 233 96% 84%;
+    --button-ink-active: 233 92% 71%;
+  }
+  [data-swatch="ultramarine"] {
+    --swatch: var(--ultramarine);
     --hue: 233;
   }
   :root[data-palette="matcha"],
@@ -350,11 +367,11 @@
     --swatch-soft: var(--hue) var(--accent-saturation, 35%) 30%;
     --swatch-surface: var(--hue) var(--accent-saturation, 17%) 16%;
   }
-  .dark [data-swatch]:not([data-swatch="blue"]),
-  :root.dark[data-palette]:not([data-palette="blue"]) {
+  .dark [data-swatch]:not([data-swatch="blue"], [data-swatch="ultramarine"]),
+  :root.dark[data-palette]:not([data-palette="blue"], [data-palette="ultramarine"]) {
     --swatch: var(--hue) var(--accent-saturation, 74%) 74%;
   }
-  :root:where([data-palette]:not([data-palette="blue"])) {
+  :root:where([data-palette]:not([data-palette="blue"], [data-palette="ultramarine"])) {
     --brand: var(--swatch);
     --brand-strong: var(--hue) var(--accent-saturation, 68%) 22%;
     --brand-soft: var(--hue) var(--accent-saturation, 54%) 93%;
@@ -381,7 +398,7 @@
     --sidebar-ring: var(--ring);
     --table-row-hover: hsl(var(--accent));
   }
-  :root.dark:where([data-palette]:not([data-palette="blue"])) {
+  :root.dark:where([data-palette]:not([data-palette="blue"], [data-palette="ultramarine"])) {
     --brand-strong: var(--hue) var(--accent-saturation, 82%) 82%;
     --brand-soft: var(--hue) var(--accent-saturation, 35%) 19%;
     --button-ink-hover: var(--hue) var(--accent-saturation, 75%) 80%;

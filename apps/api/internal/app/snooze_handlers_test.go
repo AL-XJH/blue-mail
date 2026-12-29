@@ -315,6 +315,36 @@ func TestSnoozeWakeRangeAndOriginalFolder(t *testing.T) {
 	}
 }
 
+func TestSnoozeUnsnoozeSkipsCurrentFolder(t *testing.T) {
+	a, client, mb, inbox := snoozeHTTPFixture(t)
+	id := insertPaginationTestMessage(t, a, mb, inbox, a.now(), false)
+	path := "/api/mail/messages/" + id
+	var s snoozeInfo
+	if code := client.do("POST", path+"/snooze", map[string]time.Time{"until": a.now().Add(time.Hour)}, &s); code != http.StatusOK {
+		t.Fatal(code)
+	}
+	// A stale original ID must not turn a no-op move into a successful restore.
+	if _, err := a.db.Exec("UPDATE message_snoozes SET original_folder_id=folder_id WHERE message_id=?", id); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.db.Exec("UPDATE folders SET name='Renamed' WHERE id=?", inbox); err != nil {
+		t.Fatal(err)
+	}
+	request := map[string]string{"ifVersion": s.Version}
+	if code := client.do("POST", path+"/unsnooze", request, nil); code != http.StatusConflict {
+		t.Fatalf("no usable destination: status=%d", code)
+	}
+	checkSnoozeCount(t, a, 1)
+	if _, err := a.db.Exec("UPDATE folders SET name='Inbox' WHERE id=?", inbox); err != nil {
+		t.Fatal(err)
+	}
+	var response struct{ Restored bool }
+	if code := client.do("POST", path+"/unsnooze", request, &response); code != http.StatusOK || !response.Restored || messageFolderID(t, a, id) != inbox {
+		t.Fatalf("restore to Inbox: status=%d restored=%v", code, response.Restored)
+	}
+	checkSnoozeCount(t, a, 0)
+}
+
 func TestSnoozeVersionConflicts(t *testing.T) {
 	a, client, mb, inbox := snoozeHTTPFixture(t)
 	now := a.now().UTC()

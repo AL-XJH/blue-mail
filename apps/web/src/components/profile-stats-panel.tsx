@@ -79,17 +79,23 @@ export default function StatsSection({
           {refreshing ? uiText("刷新中...") : uiText("刷新")}
         </Button>
       </div>
-      {!mailbox ? (
-        <EmptyState text={uiText("请先选择一个本地邮箱")} />
-      ) : failed ? (
+      {mailbox && failed && (
         <div
           role="alert"
-          className="flex items-center gap-3 rounded-lg border border-destructive/30 bg-destructive/5 p-4 text-sm text-destructive"
+          className={cn(
+            "flex items-center gap-3 rounded-lg border p-4 text-sm",
+            stats
+              ? "border-warning-border bg-warning-soft text-warning-strong"
+              : "border-destructive/30 bg-destructive/5 text-destructive"
+          )}
         >
           <CircleAlert aria-hidden="true" className="size-4 shrink-0" />
-          {uiText("统计加载失败，请刷新重试")}
+          {uiText(stats ? "统计刷新失败，当前显示上次结果" : "统计加载失败，请刷新重试")}
         </div>
-      ) : loading || !stats ? (
+      )}
+      {!mailbox ? (
+        <EmptyState text={uiText("请先选择一个本地邮箱")} />
+      ) : failed && !stats ? null : loading || !stats ? (
         <div role="status" aria-busy="true" className="space-y-4">
           <span className="sr-only">{uiText("正在加载统计数据...")}</span>
           <StatsSummary loading />
@@ -127,6 +133,7 @@ export default function StatsSection({
               mailbox={mailbox}
               stats={stats}
               pending={cleanupPending}
+              disabled={failed}
               onCleanup={onCleanup}
             />
           )}
@@ -140,11 +147,13 @@ function CleanupSection({
   mailbox,
   stats,
   pending,
+  disabled,
   onCleanup,
 }: {
   mailbox?: Mailbox
   stats?: MailStats
   pending: boolean
+  disabled: boolean
   onCleanup: (payload: Parameters<typeof api.cleanupMail>[0]) => void
 }) {
   useUiLanguage()
@@ -164,7 +173,7 @@ function CleanupSection({
     destructive = false,
     note?: string
   ) {
-    if (pending || !mailbox) return
+    if (pending || disabled || !mailbox) return
     setPendingConfirm({
       title,
       description: [uiText("将对 {0} 执行此清理操作。", [mailbox.address]), note]
@@ -192,7 +201,7 @@ function CleanupSection({
             detail={
               readInboxCount !== undefined ? uiText("{0} 封已读", [readInboxCount]) : undefined
             }
-            disabled={!mailbox || pending}
+            disabled={!mailbox || pending || disabled}
             onClick={() => confirmCleanup("archive-read-inbox", "归档已读收件箱？")}
           />
           <CleanupButton
@@ -200,7 +209,7 @@ function CleanupSection({
             title={uiText("清空垃圾邮件")}
             detail={spamCount !== undefined ? uiText("{0} 封邮件", [spamCount]) : undefined}
             danger
-            disabled={!mailbox || pending}
+            disabled={!mailbox || pending || disabled}
             onClick={() => confirmCleanup("empty-spam", "清空垃圾邮件？", true)}
           />
           <CleanupButton
@@ -208,7 +217,7 @@ function CleanupSection({
             title={uiText("清空回收站")}
             detail={trashCount !== undefined ? uiText("{0} 封邮件", [trashCount]) : undefined}
             danger
-            disabled={!mailbox || pending}
+            disabled={!mailbox || pending || disabled}
             onClick={() =>
               confirmCleanup(
                 "empty-trash",
@@ -227,6 +236,7 @@ function CleanupSection({
         confirmText={pendingConfirm?.confirmText || uiText("确认")}
         destructive={!!pendingConfirm?.destructive}
         pending={pending}
+        confirmDisabled={disabled}
         onOpenChange={(open) => {
           if (!open) setPendingConfirm(null)
         }}

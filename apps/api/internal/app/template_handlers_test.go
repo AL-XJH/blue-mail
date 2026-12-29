@@ -2,6 +2,8 @@ package app
 
 import (
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -61,7 +63,7 @@ func TestMailTemplateDefaultLayoutSurvivesPreviewAndDelivery(t *testing.T) {
 		if status := client.do("POST", path+"/preview", map[string]string{"to": to}, &preview); status != 200 {
 			t.Fatal(status)
 		}
-		for _, want := range []string{`<body`, `lang="zh-CN"`, `<h1`, "color-scheme: light dark", "overflow-wrap: anywhere"} {
+		for _, want := range []string{`<body`, `lang="zh-CN"`, `<h1`, "color-scheme: light dark", "overflow-wrap: anywhere", "light-dark(#1d56d3, #5593f7)"} {
 			if !strings.Contains(preview.BodyHTML, want) {
 				t.Fatalf("%s preview lost %q", base.Key, want)
 			}
@@ -118,7 +120,7 @@ func TestMailTemplateNoticesWithoutStylesheet(t *testing.T) {
 				t.Fatal("notice branding should work with images blocked")
 			}
 		}
-		if brand != "LapisMail" || title == "" || !strings.Contains(base.Subject, title) || !strings.Contains(inline, "#3730a3") {
+		if brand != "LapisMail" || title == "" || !strings.Contains(base.Subject, title) || !strings.Contains(inline, "#1d56d3") {
 			t.Fatalf("%s lost the accessible wordmark or heading", base.Key)
 		}
 		if base.Key == "welcome" {
@@ -237,6 +239,30 @@ func TestMailTemplateLegacyLayoutPreservesRevisionsAndCustomizations(t *testing.
 			if !view.Customized || view.Subject != custom.Subject || view.BodyHTML != custom.BodyHTML || strings.Contains(renderMailTemplate(custom, data).HTML, "bm-notice") {
 				t.Fatalf("custom %s ignored for %s", field, base.Key)
 			}
+		}
+	}
+}
+
+func TestMailTemplatePreviousPaletteUpdatesOnlyExactDefaults(t *testing.T) {
+	for _, base := range defaultMailTemplates() {
+		previous, err := os.ReadFile(filepath.Join("testdata", "previous_mail_palette", base.Key+".html"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		old := base
+		old.BodyHTML = string(previous)
+		view := templateView(old)
+		if view.Customized || view.BodyHTML != base.BodyHTML || view.Revision != hashToken(jsonEncode(old)) {
+			t.Fatalf("%s: prior built-in template did not inherit the current palette", base.Key)
+		}
+		data := templateRenderData{To: "recipient@example.test"}
+		if renderMailTemplate(old, data).HTML != renderMailTemplate(base, data).HTML {
+			t.Fatalf("%s: delivery still uses the prior palette", base.Key)
+		}
+		old.BodyHTML = strings.Replace(old.BodyHTML, "#3730a3", "#007755", 1)
+		view = templateView(old)
+		if !view.Customized || view.BodyHTML != old.BodyHTML {
+			t.Fatalf("%s: custom palette was changed", base.Key)
 		}
 	}
 }

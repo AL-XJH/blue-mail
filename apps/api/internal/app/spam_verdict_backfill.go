@@ -27,8 +27,7 @@ func messageJudgedSpamHeader(value string) bool {
 }
 
 // backfillSpamVerdicts 把历史上落在垃圾文件夹里的邮件补记成一次 Rspamd 判定。
-// 统计页的「垃圾判定」按 spam_interceptions 明细算，而这张表以前只记本站黑名单
-// 命中，导致 Rspamd 明明拦了几十封、指标却一直是 0。
+// 「邮件拦截」统计基于 spam_interceptions 明细，旧版只记录黑名单命中。
 //
 // 只扫 role='spam' 的文件夹：范围小，而且不会把用户手工归档的信误算进来；
 // 判定仍以原文 X-Spam-Status 为准，手动拖进垃圾箱的邮件不会被计入。

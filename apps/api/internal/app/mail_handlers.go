@@ -118,7 +118,7 @@ type storedMessage struct {
 	RawPath        string
 	Authentication MailAuthentication
 	// SpamVerdict 记录收信时 MTA/过滤器的判定（X-Spam-Status: Yes），
-	// 用于「垃圾判定」统计；与用户黑名单拦截是两条独立来源。
+	// 与用户黑名单分别记录原因，供「邮件拦截」统计。
 	SpamVerdict bool
 	// 仅在本地投递快照中携带，原始 SMTP 头不会随收件副本存入 messages。
 	SuppressVacation bool `json:",omitempty"`

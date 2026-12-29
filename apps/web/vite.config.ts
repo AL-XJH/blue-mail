@@ -151,6 +151,11 @@ export default defineConfig({
               name: "action-icons",
               test: /[\\/]lucide-react[\\/]dist[\\/]esm[\\/]icons[\\/](?:circle|copy|shield-check|mail-open|check|chevron-down)\.mjs$/,
             },
+            // 个人资料和邮件界面的重试、提示图标共用一次请求。
+            {
+              name: "feedback-icons",
+              test: /[\\/]lucide-react[\\/]dist[\\/]esm[\\/]icons[\\/](?:rotate-ccw|circle-exclamation-point)\.mjs$/,
+            },
             {
               name: "message-icons",
               test: /[\\/]lucide-react[\\/]dist[\\/]esm[\\/]icons[\\/](?:clock-3|rotate-ccw-clock|mail-check|reply|trash|plus)\.mjs$/,

@@ -6,33 +6,14 @@ import (
 	"strings"
 )
 
+const defaultThemeID = "blue"
+
 // Only IDs from this list cross the wire. CSS values live in the web client.
-const ultramarineTheme = "ultramarine"
-
-var builtInThemes = []string{ultramarineTheme, "jade", "iris", "amber"}
-
-func canonicalThemeID(id string) string {
-	if id == "blue" {
-		return ultramarineTheme
-	}
-	return id
-}
-
-// Keep the original storage ID so older builds still read the same selection.
-func persistedThemeIDs(value string) string {
-	ids := strings.Split(value, ",")
-	for i, id := range ids {
-		if id == ultramarineTheme {
-			ids[i] = "blue"
-		}
-	}
-	return strings.Join(ids, ",")
-}
+var builtInThemes = []string{defaultThemeID, "ultramarine", "jade", "iris", "amber"}
 
 func validThemes(themes []string) []string {
 	var result []string
 	for _, id := range themes {
-		id = canonicalThemeID(id)
 		if slices.Contains(builtInThemes, id) && !slices.Contains(result, id) {
 			result = append(result, id)
 		}
@@ -47,9 +28,12 @@ func (cfg *Config) loadThemes(values map[string]string) {
 		themes = builtInThemes
 	}
 	cfg.AvailableThemes = strings.Join(themes, ",")
-	cfg.DefaultTheme = canonicalThemeID(values["defaultTheme"])
+	cfg.DefaultTheme = values["defaultTheme"]
 	if !slices.Contains(themes, cfg.DefaultTheme) {
-		cfg.DefaultTheme = themes[0]
+		cfg.DefaultTheme = defaultThemeID
+		if !slices.Contains(themes, cfg.DefaultTheme) {
+			cfg.DefaultTheme = themes[0]
+		}
 	}
 }
 
@@ -62,7 +46,7 @@ func (cfg *Config) updateThemes(req systemSettingsUpdate) error {
 		}
 	}
 	if req.has("defaultTheme") {
-		cfg.DefaultTheme = canonicalThemeID(req.DefaultTheme)
+		cfg.DefaultTheme = req.DefaultTheme
 	}
 	if !slices.Contains(themes, cfg.DefaultTheme) {
 		return errors.New("默认主题必须在可用主题列表中")

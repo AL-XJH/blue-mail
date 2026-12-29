@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"mime"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/emersion/go-imap/v2/imapclient"
 	"github.com/go-chi/chi/v5"
@@ -320,20 +322,33 @@ func TestExternalIMAPRemoteRawDownloadRequiresBody(t *testing.T) {
 		t.Fatal(err)
 	}
 	const raw = "From: a@example.test\r\nSubject: original\r\n\r\nhello\r\n"
+	const encoded = "From: a@example.test\r\nSubject: =?gb2312?B?suLK1Nb3zOI=?=\r\nContent-Type: multipart/mixed; boundary=xyz\r\n\r\n--xyz\r\ninvalid part header\r\n"
 	for _, tc := range []struct {
-		name, bodyItem, body string
-		status               int
+		name, body, filename    string
+		bodyItem, envelope      string
+		sizeLimit, reportedSize int
+		status                  int
 	}{
-		{"omitted", "", "", http.StatusBadRequest},
-		{"nil", " BODY[] NIL", "", http.StatusBadRequest},
-		{"empty literal", " BODY[] {0}\r\n", "", http.StatusOK},
-		{"full literal", fmt.Sprintf(" BODY[] {%d}\r\n%s", len(raw), raw), raw, http.StatusOK},
+		{name: "omitted", status: http.StatusBadRequest},
+		{name: "nil", bodyItem: " BODY[] NIL", status: http.StatusBadRequest},
+		{name: "empty literal", bodyItem: " BODY[] {0}\r\n", filename: "message.eml", status: http.StatusOK},
+		{name: "full literal", body: raw, filename: "original.eml", status: http.StatusOK},
+		{name: "empty envelope subject", envelope: "NIL", body: raw, filename: "original.eml", status: http.StatusOK},
+		// The decoded envelope subject is itself an encoded word. Only sanitize it for the filename.
+		{name: "decode envelope once", envelope: "\"=?UTF-8?B?PT9VVEYtOD9RP2xpdGVyYWw/PQ==?=\"", body: raw, filename: "=-UTF-8-Q-literal-=.eml", status: http.StatusOK},
+		{name: "no subject", body: "From: a@example.test\r\n\r\nbody", filename: "(no subject).eml", status: http.StatusOK},
+		{name: "encoded subject with malformed MIME body", body: encoded, filename: "测试主题.eml", status: http.StatusOK},
+		{name: "size preflight", body: raw, sizeLimit: len(raw) - 1, reportedSize: len(raw), status: http.StatusRequestEntityTooLarge},
+		{name: "literal size", body: raw, sizeLimit: len(raw) - 1, reportedSize: 1, status: http.StatusRequestEntityTooLarge},
+		{name: "at size limit", body: raw, filename: "original.eml", sizeLimit: len(raw), reportedSize: len(raw), status: http.StatusOK},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			conn, peer := net.Pipe()
-			client := imapclient.New(conn, nil)
+			trace := &remoteAttachmentTestTrace{}
+			client := imapclient.New(conn, &imapclient.Options{DebugWriter: trace})
 			defer client.Close()
 			defer peer.Close()
+			_ = peer.SetDeadline(time.Now().Add(5 * time.Second))
 			go func() {
 				defer peer.Close()
 				fmt.Fprint(peer, "* PREAUTH [CAPABILITY IMAP4rev1] ready\r\n")
@@ -344,7 +359,16 @@ func TestExternalIMAPRemoteRawDownloadRequiresBody(t *testing.T) {
 					case strings.HasPrefix(cmd, "SELECT "):
 						fmt.Fprintf(peer, "* 1 EXISTS\r\n* OK [UIDVALIDITY 7] selected\r\n%s OK selected\r\n", tag)
 					case strings.HasPrefix(cmd, "UID FETCH 1 ") && strings.Contains(cmd, "BODY.PEEK[]"):
-						fmt.Fprintf(peer, "* 1 FETCH (UID 1 FLAGS () RFC822.SIZE %d%s)\r\n%s OK fetched\r\n", len(tc.body), tc.bodyItem, tag)
+						bodyItem := tc.bodyItem
+						if tc.body != "" {
+							bodyItem = fmt.Sprintf(" BODY[] {%d}\r\n%s", len(tc.body), tc.body)
+						}
+						if tc.envelope != "" {
+							bodyItem = " ENVELOPE (NIL " + tc.envelope + " NIL NIL NIL NIL NIL NIL NIL NIL)" + bodyItem
+						}
+						fmt.Fprintf(peer, "* 1 FETCH (UID 1%s)\r\n%s OK fetched\r\n", bodyItem, tag)
+					case strings.HasPrefix(cmd, "UID FETCH 1 ") && strings.Contains(cmd, "RFC822.SIZE"):
+						fmt.Fprintf(peer, "* 1 FETCH (UID 1 RFC822.SIZE %d)\r\n%s OK fetched\r\n", tc.reportedSize, tag)
 					default:
 						fmt.Fprintf(peer, "%s BAD unexpected command\r\n", tag)
 					}
@@ -353,17 +377,30 @@ func TestExternalIMAPRemoteRawDownloadRequiresBody(t *testing.T) {
 			if err := client.WaitGreeting(); err != nil {
 				t.Fatal(err)
 			}
-			a.externalIMAP = remoteAttachmentTestFactory{&goExternalIMAPClient{client: client}}
+			a.externalIMAP = remoteAttachmentTestFactory{&goExternalIMAPClient{client: client, headerOnly: tc.envelope == "", maxMessageBytes: int64(tc.sizeLimit)}}
 			rec := externalAttachmentRequest(t, a, user.ID, account, encodeExternalRemoteID("INBOX", 1), "raw", "")
+			commands := trace.takeCommands()
 			if rec.Code != tc.status {
-				t.Fatalf("status=%d, want %d, body=%q", rec.Code, tc.status, rec.Body.String())
+				t.Fatalf("status=%d, want %d, commands=%q", rec.Code, tc.status, commands)
 			}
-			if tc.status == http.StatusOK {
-				if rec.Body.String() != tc.body || rec.Header().Get("Content-Type") != "message/rfc822" {
-					t.Fatalf("unexpected download headers=%v body=%q", rec.Header(), rec.Body.String())
+			if len(commands) < 2 || strings.Contains(commands[len(commands)-1], "ENVELOPE") != (tc.envelope != "") {
+				t.Fatalf("unexpected fetch commands: %q", commands)
+			}
+			switch tc.status {
+			case http.StatusOK:
+				_, params, err := mime.ParseMediaType(rec.Header().Get("Content-Disposition"))
+				if rec.Body.String() != tc.body || rec.Header().Get("Content-Type") != "message/rfc822" || err != nil || params["filename"] != tc.filename {
+					t.Fatalf("unexpected download headers=%v original=%t", rec.Header(), rec.Body.String() == tc.body)
 				}
-			} else if rec.Header().Get("Content-Disposition") != "" || !strings.Contains(rec.Body.String(), "failed to load remote message") {
-				t.Fatalf("unexpected error headers=%v body=%q", rec.Header(), rec.Body.String())
+			case http.StatusRequestEntityTooLarge:
+				wantBodyFetch := tc.reportedSize <= tc.sizeLimit
+				if rec.Header().Get("Content-Disposition") != "" || strings.Contains(commands[len(commands)-1], "BODY.PEEK[]") != wantBodyFetch {
+					t.Fatalf("unexpected oversize response headers=%v commands=%q", rec.Header(), commands)
+				}
+			default:
+				if rec.Header().Get("Content-Disposition") != "" || !strings.Contains(rec.Body.String(), "failed to load remote message") {
+					t.Fatalf("unexpected error headers=%v body=%q", rec.Header(), rec.Body.String())
+				}
 			}
 		})
 	}
@@ -473,7 +510,7 @@ func (tr *remoteAttachmentTestTrace) takeCommands() []string {
 		if tag == "" || tag[0] != 'T' {
 			continue
 		}
-		if strings.HasPrefix(command, "SELECT ") || strings.HasPrefix(command, "UID FETCH ") {
+		if strings.HasPrefix(command, "SELECT ") || strings.HasPrefix(command, "UID FETCH ") || strings.HasPrefix(command, "UID SEARCH ") {
 			commands = append(commands, command)
 		}
 	}
@@ -511,6 +548,7 @@ func TestExternalIMAPRemoteAttachmentRange(t *testing.T) {
 		{"2", "bytes=-3", "rld", "application/octet-stream", "bytes 8-10/11", 206},
 		{"2", "", "hello world", "application/octet-stream", "", 200},
 		{"raw", "bytes=0-4", "From:", "message/rfc822", "bytes 0-4/" + strconv.Itoa(len(raw)), 206},
+		{"raw", "", raw, "message/rfc822", "", 200},
 		{"2", "bytes=11-20", "", "", "bytes */11", 416},
 	} {
 		rec := externalAttachmentRequest(t, a, user.ID, account, encodeExternalRemoteID("INBOX", 1), tc.part, tc.requested)
@@ -521,6 +559,17 @@ func TestExternalIMAPRemoteAttachmentRange(t *testing.T) {
 			t.Fatalf("part download should send one SELECT and two UID FETCH commands, got %q", commands)
 		}
 		h := rec.Header()
+		if tc.part == "raw" {
+			if len(commands) != 3 || !strings.HasPrefix(commands[0], "SELECT ") ||
+				!strings.HasPrefix(commands[1], "UID FETCH 1 ") || !strings.Contains(commands[1], "RFC822.SIZE") || strings.Contains(commands[1], "BODY") ||
+				!strings.HasPrefix(commands[2], "UID FETCH 1 ") || !strings.Contains(commands[2], "BODY.PEEK[]") ||
+				strings.Contains(commands[2], "FLAGS") || strings.Contains(commands[2], "INTERNALDATE") || strings.Contains(commands[2], "RFC822.SIZE") {
+				t.Fatalf("raw download should send a size preflight and a body fetch without detail metadata, got %q", commands)
+			}
+			if !strings.Contains(h.Get("Content-Disposition"), "report.eml") {
+				t.Fatalf("unexpected EML filename: %q", h.Get("Content-Disposition"))
+			}
+		}
 		if rec.Code != tc.status || h.Get("Content-Range") != tc.contentRange {
 			t.Fatalf("%+v got %d headers=%v body=%s", tc, rec.Code, h, rec.Body)
 		}

@@ -128,22 +128,28 @@ test("profile presets keep keyboard focus visible and apply consistent shapes", 
           )
         )
     const initial = await previews()
-    assert.equal(new Set(initial.map(([fill]) => fill)).size, 8)
+    assert.equal(new Set(initial.map(([fill]) => fill)).size, 9)
     assert.ok(initial.every((parts) => new Set(parts).size === 3))
-    for (const label of ["群青", "抹茶", "藤紫", "琥珀", "樱色", "藏青", "石墨", "柿茶"]) {
+    for (const label of ["海蓝", "群青", "抹茶", "藤紫", "琥珀", "樱色", "藏青", "石墨", "柿茶"]) {
       await button(label).click()
       const { backgroundColor, color } = await style(done)
       colors.add(backgroundColor)
       assert.deepEqual(await previews(), initial)
-      if (label !== "群青") {
-        const swatch = button(label).locator("[data-swatch]")
-        assert.equal((await style(swatch)).backgroundColor, backgroundColor, label)
+      const swatch = button(label).locator("[data-swatch]")
+      assert.equal((await style(swatch)).backgroundColor, backgroundColor, label)
+      if (label === "海蓝" || label === "群青") {
+        const expected =
+          label === "海蓝" ? ["221 76% 47%", "217 91% 65%"] : ["233 66% 47%", "233 92% 77%"]
+        assert.equal(
+          await swatch.evaluate((el) => getComputedStyle(el).getPropertyValue("--brand").trim()),
+          expected[Number(dark)]
+        )
       }
       const a = luminance(backgroundColor)
       const b = luminance(color)
       assert.ok((Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05) >= 4.5, label)
     }
-    assert.equal(colors.size, 8)
+    assert.equal(colors.size, 9)
   }
   await done.click()
   await page.reload()
@@ -164,7 +170,10 @@ test("mobile and desktop tabs share appearance even while the mobile drawer is c
   await desktop.getByRole("switch", { name: "深色模式" }).click()
   await mobile.locator('html.dark[data-palette="fuji"]').waitFor({ state: "attached" })
   assert.equal(await nav.getAttribute("aria-expanded"), "false")
-  await mobile.getByRole("button", { name: "主题外观" }).click()
+  await nav.click()
+  const drawer = mobile.getByRole("dialog", { name: "个人中心导航" })
+  const trigger = drawer.getByRole("button", { name: "主题外观" })
+  await trigger.click()
   const picker = mobile.getByRole("dialog", { name: "主题外观" })
   const dark = picker.getByRole("switch", { name: "深色模式" })
   const title = picker.getByRole("heading", { name: "主题外观" })
@@ -195,15 +204,20 @@ test("mobile and desktop tabs share appearance even while the mobile drawer is c
     .waitFor({ state: "attached" })
   await desktop.getByRole("button", { name: "柔和", pressed: true }).waitFor()
   await desktop.getByRole("button", { name: "恢复默认" }).click()
-  await picker.getByRole("button", { name: "群青", pressed: true }).waitFor()
+  await picker.getByRole("button", { name: "海蓝", pressed: true }).waitFor()
   await picker.getByRole("switch", { name: "深色模式", checked: false }).waitFor()
   await picker.getByRole("switch", { name: "高对比度", checked: false }).waitFor()
   await close.click()
   await picker.waitFor({ state: "hidden" })
-  await mobile.getByRole("button", { name: "主题外观" }).click()
+  assert.ok(await trigger.evaluate((el) => el === document.activeElement))
+  await trigger.press("Enter")
   await done.click()
   await picker.waitFor({ state: "hidden" })
-  assert.ok(await mobile.getByRole("button", { name: "主题外观" }).isVisible())
+  assert.ok(await trigger.isVisible())
+  await mobile.setViewportSize({ width: 568, height: 320 })
+  await trigger.click()
+  await picker.waitFor()
+  assert.ok(await done.isVisible())
 })
 
 function luminance(rgb) {
@@ -452,7 +466,7 @@ test("high contrast strengthens muted text and control borders in both modes", a
   const ratio = (x, y) => (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05)
   for (const dark of [false, true]) {
     if (dark) await dialog.getByRole("switch", { name: "深色模式" }).click()
-    for (const label of ["群青", "石墨", "抹茶"]) {
+    for (const label of ["海蓝", "群青", "石墨", "抹茶"]) {
       await dialog.getByRole("button", { name: label }).click()
       const [background, text, border] = await dialog.evaluate((el) => [
         getComputedStyle(el).backgroundColor,
@@ -494,19 +508,17 @@ test("the picker has one tab stop per grid and displays the keyboard hint on foc
   await page.getByRole("switch", { name: "高对比度" }).focus()
   await page.keyboard.press("Tab")
   const focused = (name) => button(name).evaluate((el) => document.activeElement === el)
-  assert.ok(await focused("群青"))
+  assert.ok(await focused("海蓝"))
   await page.getByText("方向键切换").first().waitFor({ state: "visible" })
   await page.keyboard.press("ArrowDown")
-  assert.ok(await focused("琥珀"))
+  assert.ok(await focused("藤紫"))
   await page.keyboard.press("Tab")
   assert.ok(await focused("经典"))
   await page.keyboard.press("End")
   assert.ok(await focused("平直"))
   await page.keyboard.press("Shift+Tab")
-  assert.ok(await focused("琥珀"))
-  await page
-    .locator('html[data-shape="flat"][data-palette="kohaku"]')
-    .waitFor({ state: "attached" })
+  assert.ok(await focused("藤紫"))
+  await page.locator('html[data-shape="flat"][data-palette="fuji"]').waitFor({ state: "attached" })
 })
 
 test("in-app reduced motion stops CSS effects even without an OS preference", async (t) => {
@@ -600,12 +612,31 @@ test("profile moves the admin entry into the expanded and collapsed desktop side
   await page.locator('input[name="currentPassword"]').first().waitFor()
   assert.equal(await page.locator("main").getByText("后台管理", { exact: true }).count(), 0)
   assert.equal(await page.getByRole("button", { name: "进入后台", exact: true }).count(), 0)
+  const footer = page.locator('[data-sidebar="footer"]')
+  const appearance = footer.getByRole("button", { name: "主题外观", exact: true })
+  const logout = footer.getByRole("button", { name: "退出登录", exact: true })
+  const [upper, lower] = await Promise.all([appearance.boundingBox(), logout.boundingBox()])
+  assert.equal(upper.x, lower.x)
+  assert.equal(upper.width, lower.width)
+  assert.ok(upper.y + upper.height <= lower.y)
+  assert.equal(await appearance.evaluate((el) => el.nextElementSibling?.textContent), "退出登录")
   await page.getByRole("button", { name: "收起侧栏", exact: true }).click()
   await page.getByRole("button", { name: "展开侧栏", exact: true }).waitFor()
   assert.equal(await entry.textContent(), "")
   assert.equal(await entry.getAttribute("aria-label"), "后台管理")
   assert.equal(await entry.getAttribute("title"), "后台管理")
   assert.ok(await entry.locator('svg[aria-hidden="true"]').isVisible())
+  assert.equal(await appearance.textContent(), "")
+  await page.waitForFunction(() =>
+    document.querySelector('[data-sidebar="footer"] [aria-label="主题外观"]:not([title])')
+  )
+  await appearance.hover()
+  await page.getByRole("tooltip", { name: "主题外观", exact: true }).waitFor()
+  await appearance.press("Enter")
+  await page.getByRole("dialog", { name: "主题外观" }).waitFor()
+  await page.keyboard.press("Escape")
+  await page.getByRole("dialog", { name: "主题外观" }).waitFor({ state: "hidden" })
+  assert.ok(await appearance.evaluate((el) => el === document.activeElement))
   await entry.press("Enter")
   await page.waitForURL(/\/admin(?:[?#]|$)/)
   await page.getByRole("heading", { name: "概览", exact: true }).waitFor()
@@ -616,7 +647,7 @@ test("profile moves the admin entry into the expanded and collapsed desktop side
   await page.locator('[data-state="collapsed"] [data-sidebar="header"]').waitFor()
   assert.ok(await account.isVisible())
   assert.equal(await account.getAttribute("href"), "/profile")
-  assert.equal(await page.getByRole("button", { name: "主题外观", exact: true }).count(), 0)
+  assert.equal(await page.getByRole("button", { name: "主题外观", exact: true }).count(), 1)
 })
 
 test("only users with admin access can open admin from the mobile profile drawer", async (t) => {
@@ -694,6 +725,7 @@ test("statistic fills and captions follow the live palette and contrast", async 
       root.classList.toggle("dark", dark)
       for (const palette of [
         "blue",
+        "ultramarine",
         "matcha",
         "fuji",
         "kaki",
@@ -712,7 +744,7 @@ test("statistic fills and captions follow the live palette and contrast", async 
     }
     return colors
   })
-  assert.equal(new Set(samples.map(([fill]) => fill)).size, 32)
+  assert.equal(new Set(samples.map(([fill]) => fill)).size, 36)
   for (const [fill, text, bg] of samples) {
     for (const [color, threshold] of [
       [fill, 3],

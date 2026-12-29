@@ -304,6 +304,17 @@ const activeSnoozes = ` FROM message_snoozes s
  JOIN folders f ON f.id=s.folder_id AND f.mailbox_id=mb.id
  WHERE ` + snoozeLocalScope
 
+func scanSnoozeTarget(row *sql.Row) (string, error) {
+	var id, name, role string
+	if err := row.Scan(&id, &name, &role); err != nil {
+		return "", err
+	}
+	if !snoozeSourceAllowed(name, role) {
+		return "", sql.ErrNoRows
+	}
+	return id, nil
+}
+
 // A zero cutoff is an explicit unsnooze. Workers recheck the deadline when
 // claiming each item so a queued candidate cannot override a reschedule.
 func (a *App) restoreSnooze(ctx context.Context, userID, id string, cutoff time.Time) (string, error) {
@@ -369,11 +380,13 @@ func (a *App) restoreSnoozeIfVersion(ctx context.Context, userID, id string, cut
 	if (expected != "" && version != expected) || lease > queueTimestamp(now) || (!cutoff.IsZero() && next > queueTimestamp(cutoff)) {
 		return "", errSnoozeBusy
 	}
-	var target, name, role string
-	err = tx.QueryRowContext(ctx, `SELECT id,name,role FROM folders f WHERE id=? AND mailbox_id=?
-	 AND NOT EXISTS (SELECT 1 FROM external_imap_folder_states fs WHERE fs.local_folder_id=f.id)`, original, mailboxID).Scan(&target, &name, &role)
-	if errors.Is(err, sql.ErrNoRows) || (err == nil && !snoozeSourceAllowed(name, role)) {
-		err = tx.QueryRowContext(ctx, `SELECT id FROM folders WHERE mailbox_id=? AND lower(name)='inbox'`, mailboxID).Scan(&target)
+	// A same-folder move returns success without completing the reminder.
+	// Apply the same local destination checks before leasing either target.
+	const destination = `SELECT f.id,f.name,f.role FROM folders f WHERE f.mailbox_id=? AND f.id<>?
+	 AND NOT EXISTS (SELECT 1 FROM external_imap_folder_states fs WHERE fs.local_folder_id=f.id)`
+	target, err := scanSnoozeTarget(tx.QueryRowContext(ctx, destination+` AND f.id=?`, mailboxID, folderID, original))
+	if errors.Is(err, sql.ErrNoRows) {
+		target, err = scanSnoozeTarget(tx.QueryRowContext(ctx, destination+` AND lower(f.name)='inbox'`, mailboxID, folderID))
 	}
 	if errors.Is(err, sql.ErrNoRows) {
 		if !cutoff.IsZero() {

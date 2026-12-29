@@ -279,3 +279,73 @@ test("sender actions never promote a display name into the From mailbox", async 
   assert.ok(action("搜索发件人地址"))
   assert.ok(action("复制回复地址"))
 })
+
+test("translation engine and body find share one wrapping toolbar in both readers", async (t) => {
+  const root = createRoot(document.getElementById("root"))
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false, staleTime: Infinity, gcTime: Infinity } },
+  })
+  client.setQueryData(["me"], { user: { id: "u" } })
+  client.setQueryData(["public-settings"], {})
+  t.after(async () => {
+    await act(async () => root.unmount())
+    client.clear()
+  })
+  const { api } = await import("@/lib/api")
+  const translate = t.mock.method(api, "translateMessage", async (_, targetLanguage) => ({
+    translatedText: "测试译文",
+    targetLanguage,
+    truncated: false,
+    provider: "ai",
+  }))
+  const message = {
+    id: "translated",
+    folder: "Inbox",
+    from: "team@example.org",
+    subject: "Report",
+    bodyText: "Please read this important report and let us know what you think about the plan.",
+    receivedAt: "2026-01-02T00:00:00Z",
+    to: [],
+    cc: [],
+  }
+  for (const component of [DetailedMessageContent, CompactMessageDetail]) {
+    await act(async () =>
+      root.render(
+        h(
+          QueryClientProvider,
+          { client },
+          h(component, {
+            message,
+            selected: message,
+            threadMessages: [],
+            labels: [],
+            folders: [],
+            externalRoles: new Set(),
+            language: "zh-CN",
+          })
+        )
+      )
+    )
+    for (const [provider, engine] of [
+      ["ai", "AI翻译"],
+      ["builtin", "谷歌翻译"],
+    ]) {
+      translate.mock.mockImplementationOnce(async (_, targetLanguage) => ({
+        translatedText: "测试译文",
+        targetLanguage,
+        truncated: false,
+        provider,
+      }))
+      await click(button(provider === "ai" ? "翻译" : "重新翻译"))
+      const toolbar = button("查找正文").parentElement.parentElement
+      assert.ok(toolbar.classList.contains("flex-wrap"))
+      assert.equal(
+        toolbar.querySelector('[role="status"]').textContent,
+        "已翻译，当前使用" + engine
+      )
+    }
+    await click(button("显示原文"))
+    await click(button("查找正文"))
+    assert.ok(document.querySelector('[aria-label="查找可见正文"]'))
+  }
+})

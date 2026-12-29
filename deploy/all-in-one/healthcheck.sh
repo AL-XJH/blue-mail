@@ -37,10 +37,8 @@ fi
 # an external hostname: readiness above has already checked the API itself.
 http_probe nginx 1 http://127.0.0.1/livez
 
-raw_pid=$(cat /var/spool/postfix/pid/master.pid 2>/dev/null) || fail postfix failed
-# postfix master pads its pid file with leading spaces; keep digits only.
-postfix_pid=$(printf '%s' "$raw_pid" | tr -cd '0-9')
-case "$postfix_pid" in '') fail postfix unexpected_reply ;; esac
+postfix_pid=$(cat /var/spool/postfix/pid/master.pid 2>/dev/null) || fail postfix failed
+case "$postfix_pid" in '' | *[!0-9]*) fail postfix unexpected_reply ;; esac
 [ "$postfix_pid" -gt 0 ] || fail postfix unexpected_reply
 kill -0 "$postfix_pid" 2>/dev/null || fail postfix failed
 doveadm service status >/dev/null 2>&1 || fail dovecot failed

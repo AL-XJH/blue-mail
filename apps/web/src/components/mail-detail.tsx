@@ -34,7 +34,12 @@ import { Input } from "@/components/ui/input"
 import { MAX_SEARCH_QUERY_LENGTH } from "@/lib/mail-pagination"
 import { textPreviewMatches } from "@/lib/mail-text-preview"
 import { MailHtmlFrame } from "@/components/mail-html-frame"
-import { DetailSkeleton, MailEmptyState } from "@/components/mail-list-parts"
+import {
+  DetailSkeleton,
+  MailEmptyState,
+  MailReader,
+  MailReaderScrollArea,
+} from "@/components/mail-list-parts"
 import { SenderAvatar } from "@/components/sender-avatar"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -48,7 +53,6 @@ import {
   DropdownMenuSubTrigger,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu"
-import { ScrollArea } from "@/components/ui/scroll-area"
 import { Skeleton } from "@/components/ui/skeleton"
 import { api } from "@/lib/api"
 import { copyToClipboard } from "@/lib/clipboard"
@@ -75,7 +79,6 @@ import {
   senderDisplayName,
   senderTitle,
   sameEmailAddress,
-  translationTargetLabel,
 } from "@/lib/mail-format"
 import { mailMessageKey } from "@/lib/mail-message-cache"
 import type { ComposeToAddress } from "@/lib/mail-mailto"
@@ -558,10 +561,7 @@ export function CompactMessageDetail({
         </div>
       )}
       {selected && (
-        <ScrollArea
-          key={mailMessageKey(selected.id, selected.externalAccountId)}
-          className="min-h-0 flex-1"
-        >
+        <MailReaderScrollArea messageKey={mailMessageKey(selected.id, selected.externalAccountId)}>
           <div className="w-full">
             <div className="space-y-4 border-b border-border/80 bg-card p-4 @lg/reader:p-6">
               <div className="flex items-start gap-3">
@@ -620,7 +620,7 @@ export function CompactMessageDetail({
               />
             </div>
           </div>
-        </ScrollArea>
+        </MailReaderScrollArea>
       )}
     </div>
   )
@@ -749,43 +749,43 @@ export function DetailedMessageContent({
 }) {
   const attachmentTarget = React.useRef<HTMLDivElement>(null)
   if (!message) return placeholder
+  const messageKey = mailMessageKey(message.id, message.externalAccountId)
   return (
-    <div
-      key={mailMessageKey(message.id, message.externalAccountId)}
-      className="@container/reader flex h-full min-h-0 flex-col bg-background"
+    <MailReader
+      messageKey={messageKey}
+      header={
+        <>
+          {children}
+          <MessageMetaPanel
+            message={message}
+            attachmentTarget={canDownloadAttachments ? attachmentTarget : undefined}
+            searchTerm={mailBodyFindTerms(searchQuery, attachmentsStoredLocally)[0]}
+            {...labels}
+          />
+        </>
+      }
     >
-      <div className="max-h-[50%] shrink-0 overflow-y-auto border-b border-border/80 bg-card p-4 @lg/reader:px-6 @lg/reader:py-5">
-        {children}
-        <MessageMetaPanel
-          message={message}
-          attachmentTarget={canDownloadAttachments ? attachmentTarget : undefined}
-          searchTerm={mailBodyFindTerms(searchQuery, attachmentsStoredLocally)[0]}
-          {...labels}
+      <div key={messageKey} className="p-4 @lg/reader:px-6">
+        {threadMessages.length > 1 && (
+          <ThreadMessages
+            selectedId={message.id}
+            threadMessages={threadMessages}
+            onSelect={onSelect}
+            language={language}
+          />
+        )}
+        <MessageContent
+          onComposeTo={labels.onComposeTo}
+          searchQuery={searchQuery}
+
+          selected={message}
+          attachmentTarget={attachmentTarget}
+          language={language}
+          canDownloadAttachments={canDownloadAttachments}
+          attachmentsStoredLocally={attachmentsStoredLocally}
         />
       </div>
-      <ScrollArea className="min-h-0 flex-1">
-        <div className="p-4 @lg/reader:px-6">
-          {threadMessages.length > 1 && (
-            <ThreadMessages
-              selectedId={message.id}
-              threadMessages={threadMessages}
-              onSelect={onSelect}
-              language={language}
-            />
-          )}
-          <MessageContent
-            onComposeTo={labels.onComposeTo}
-            searchQuery={searchQuery}
-
-            selected={message}
-            attachmentTarget={attachmentTarget}
-            language={language}
-            canDownloadAttachments={canDownloadAttachments}
-            attachmentsStoredLocally={attachmentsStoredLocally}
-          />
-        </div>
-      </ScrollArea>
-    </div>
+    </MailReader>
   )
 }
 
@@ -995,70 +995,57 @@ const MailTranslationView = React.memo(function MailTranslationView({
     translate,
   ])
 
-  return (
+  const translated = Boolean(translatedText && showTranslated)
+  const translationStatus = (shouldShow || translatedText) && (
+    <div role="status" className="text-muted-foreground">
+      {translatedText
+        ? uiText("已翻译，当前使用{0}", [
+            translatedProvider === "ai" ? uiText("AI翻译") : uiText("谷歌翻译"),
+          ])
+        : uiText("可翻译为中文")}
+      {truncated && <span className="ml-1">{uiText("（内容较长，仅翻译前半部分）")}</span>}
+    </div>
+  )
+  const translationActions = (shouldShow || translatedText) && (
     <>
-      {(shouldShow || translatedText) && (
-        <div className="mb-4 rounded-lg border border-brand/20 bg-brand-soft/60 px-3 py-2 text-sm">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="text-muted-foreground">
-              {translatedText
-                ? uiText("已翻译为 {0}，当前使用{1}", [
-                    uiText(translationTargetLabel(language)),
-                    translatedProvider === "ai" ? uiText("AI翻译") : uiText("谷歌翻译"),
-                  ])
-                : uiText("可翻译为中文")}
-              {truncated && <span className="ml-1">{uiText("（内容较长，仅翻译前半部分）")}</span>}
-            </div>
-            <div className="flex items-center gap-2">
-              {translatedText && (
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  onClick={() => setShowTranslated((value) => !value)}
-                >
-                  {showTranslated ? uiText("显示原文") : uiText("显示译文")}
-                </Button>
-              )}
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                disabled={translationPending}
-                onClick={() => translate()}
-              >
-                {translationPending
-                  ? uiText("翻译中...")
-                  : translatedText
-                    ? uiText("重新翻译")
-                    : uiText("翻译")}
-              </Button>
-            </div>
-          </div>
-        </div>
+      {translatedText && (
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          onClick={() => setShowTranslated((value) => !value)}
+        >
+          {showTranslated ? uiText("显示原文") : uiText("显示译文")}
+        </Button>
       )}
-      {translatedText && showTranslated ? (
-        <MailHtmlFrame
-          onComposeTo={onComposeTo}
-          key={`${id}:translated`}
-          findQuery=""
-          bodyHtml={translatedHtml}
-          bodyText={translatedText}
-          cidImages={cidImages}
-        />
-      ) : (
-        <MailHtmlFrame
-          onComposeTo={onComposeTo}
-          findQuery={findTerms[0] ?? ""}
-          findTerms={findTerms}
-
-          key={id}
-          bodyHtml={bodyHtml}
-          bodyText={bodyText}
-          cidImages={cidImages}
-        />
-      )}
+      <Button
+        type="button"
+        variant="outline"
+        size="sm"
+        disabled={translationPending}
+        onClick={translate}
+      >
+        {translationPending
+          ? uiText("翻译中...")
+          : translatedText
+            ? uiText("重新翻译")
+            : uiText("翻译")}
+      </Button>
     </>
+  )
+
+  return (
+    <MailHtmlFrame
+      key={translated ? `${id}:translated` : id}
+      onComposeTo={onComposeTo}
+      findQuery={translated ? "" : (findTerms[0] ?? "")}
+      findTerms={translated ? undefined : findTerms}
+      bodyHtml={translated ? translatedHtml : bodyHtml}
+      bodyText={translated ? translatedText : bodyText}
+      cidImages={cidImages}
+      toolbarStatus={translationStatus}
+      toolbarActions={translationActions}
+    />
   )
 })
 

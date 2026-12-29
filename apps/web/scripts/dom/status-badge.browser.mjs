@@ -6,13 +6,13 @@ import { createServer } from "vite"
 
 const { chromium } = createRequire(import.meta.url)("playwright-core")
 
-const fixture = `<!doctype html><meta charset="utf-8"><div id="root"></div>
+const fixture = `<!doctype html><meta charset="utf-8"><div id="badge-fixture"></div>
 <script type="module">
   import { createElement as h } from "react"
   import { createRoot } from "react-dom/client"
   import { StatusBadge } from "/src/components/status-badge.tsx"
   import "/src/index.css"
-  createRoot(document.getElementById("root")).render(h(StatusBadge, { tone: "success", tabIndex: 0 }, "Ready"))
+  createRoot(document.getElementById("badge-fixture")).render(h(StatusBadge, { tone: "success", tabIndex: 0 }, "Ready"))
 </script>`
 
 function contrast(a, b) {

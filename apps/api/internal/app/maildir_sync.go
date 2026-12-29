@@ -52,7 +52,16 @@ type knownMaildirFile struct {
 	IsStarred bool
 }
 
+type mimeSelection uint8
+
+const (
+	mimeFullMessage mimeSelection = iota
+	mimeHTMLOnly
+	mimeHTMLWithCID
+)
+
 type parsedMail struct {
+	selection   mimeSelection
 	Text        string
 	HTML        string
 	Attachments []AttachmentInput
@@ -1183,8 +1192,7 @@ func (a *App) syncMaildirFile(ctx context.Context, mb maildirMailbox, folder mai
 	}
 	id, err := a.insertMessage(ctx, msg, attachments)
 	if err == nil && msg.SpamVerdict {
-		// Rspamd 已经把它判成垃圾并投进 Spam；明细写入后统计页的「垃圾判定」
-		// 才能反映真实判定量，而不是只有本站黑名单这一条来源。
+		// 保留 Rspamd 判定原因，供「邮件拦截」统计汇总。
 		a.recordSpamInterception(ctx, id, mb.ID, spamReasonRspamd)
 	}
 	if err == nil {
@@ -1788,15 +1796,20 @@ func unregisteredRecipientFromMessage(msg storedMessage, domain string) string {
 	return ""
 }
 
+func messageHeaderSubject(header netmail.Header) string {
+	subject := decodeMIMEHeader(header.Get("Subject"))
+	if strings.TrimSpace(subject) == "" {
+		return "(no subject)"
+	}
+	return subject
+}
+
 func (a *App) parseMaildirMessage(raw []byte, fallbackTo string) (storedMessage, []AttachmentInput, error) {
 	m, err := netmail.ReadMessage(bytes.NewReader(raw))
 	if err != nil {
 		return storedMessage{}, nil, err
 	}
-	subject := decodeMIMEHeader(m.Header.Get("Subject"))
-	if strings.TrimSpace(subject) == "" {
-		subject = "(no subject)"
-	}
+	subject := messageHeaderSubject(m.Header)
 	from, fromName := firstAddressParts(m.Header.Get("From"))
 	to := addressList(m.Header.Get("To"))
 	cc := addressList(m.Header.Get("Cc"))
@@ -1809,14 +1822,11 @@ func (a *App) parseMaildirMessage(raw []byte, fallbackTo string) (storedMessage,
 		to = []string{fallbackTo}
 	}
 	sentAt := parseMailDate(m.Header.Get("Date"))
-	parsed := &parsedMail{}
-	if err := parseMailPart(textproto.MIMEHeader(m.Header), m.Body, parsed); err != nil {
+	parsed, err := a.readMaildirParts(m, mimeFullMessage)
+	if err != nil {
 		return storedMessage{}, nil, err
 	}
-	if parsed.DroppedParts > 0 && a.log != nil {
-		a.log.Warn("dropped oversized or undecodable MIME parts", "count", parsed.DroppedParts, "limit_bytes", maxMIMEPartBytes)
-	}
-	bodyHTML := a.policy.Sanitize(parsed.HTML)
+	bodyHTML := parsed.HTML
 	bodyText := parsed.Text
 	// 无纯文本或误将 CSS 填进 text/plain 时，从清洗后的 HTML 提取可见文字。
 	if strings.TrimSpace(bodyText) == "" || (strings.TrimSpace(bodyHTML) != "" && looksLikeStyleSheet(bodyText)) {
@@ -1859,6 +1869,28 @@ func (a *App) parseMaildirMessage(raw []byte, fallbackTo string) (storedMessage,
 
 		SuppressVacation: suppressVacation,
 	}, parsed.Attachments, nil
+}
+
+// Image repair only uses original HTML. The escaped plain text fallback cannot
+// supply image elements, and repairing CID mappings also needs attachment bytes.
+func (a *App) imageRepairParts(raw []byte, selection mimeSelection) (parsedMail, error) {
+	m, err := netmail.ReadMessage(bytes.NewReader(raw))
+	if err != nil {
+		return parsedMail{}, err
+	}
+	return a.readMaildirParts(m, selection)
+}
+
+func (a *App) readMaildirParts(m *netmail.Message, selection mimeSelection) (parsedMail, error) {
+	parsed := parsedMail{selection: selection}
+	if err := parseMailPart(textproto.MIMEHeader(m.Header), m.Body, &parsed); err != nil {
+		return parsedMail{}, err
+	}
+	if parsed.DroppedParts > 0 && a.log != nil {
+		a.log.Warn("dropped oversized or undecodable MIME parts", "count", parsed.DroppedParts, "limit_bytes", maxMIMEPartBytes)
+	}
+	parsed.HTML = a.policy.Sanitize(parsed.HTML)
+	return parsed, nil
 }
 
 func parseMailPart(header textproto.MIMEHeader, body io.Reader, parsed *parsedMail) error {
@@ -2004,12 +2036,23 @@ func parseMailPartDepth(header textproto.MIMEHeader, body io.Reader, parsed *par
 	// related 资源、显式附件和带文件名的文本仍需保留原字节。
 	discardText := !isAttachment && !isBody && strings.HasPrefix(mediaType, "text/") &&
 		mediaType != "text/calendar" && unnamedTextAttachment(mediaType) == ""
+	// Stream skipped parts through the same decoder and size limits. Otherwise
+	// repair could select HTML beyond the original message's decoded budget.
+	discard := discardBody || discardText
+	var contentID string
+	if !discard && !isBody && parsed.selection == mimeHTMLWithCID {
+		contentID = normalizeContentID(header.Get("Content-ID"))
+	}
+	if parsed.selection != mimeFullMessage {
+		keepHTML := isBody && mediaType == "text/html"
+		discard = discard || (!keepHTML && contentID == "")
+	}
 	readLimit := min(int64(maxMIMEPartBytes), *bytesRemaining)
 	limited := io.LimitReader(transferReader(header.Get("Content-Transfer-Encoding"), body), readLimit+1)
 	var decoded []byte
 	var size int64
 	var decodeErr error
-	if discardBody || discardText {
+	if discard {
 		size, decodeErr = io.Copy(io.Discard, limited)
 	} else {
 		decoded, decodeErr = io.ReadAll(limited)
@@ -2021,7 +2064,10 @@ func parseMailPartDepth(header textproto.MIMEHeader, body io.Reader, parsed *par
 		parsed.DroppedParts++
 		return nil
 	}
-	if discardBody || discardText {
+	if discard {
+		if decodeErr != nil && !isBody && !discardText {
+			parsed.DroppedParts++
+		}
 		return nil
 	}
 	if isBody {
@@ -2041,7 +2087,9 @@ func parseMailPartDepth(header textproto.MIMEHeader, body io.Reader, parsed *par
 		}
 		return nil
 	}
-	contentID := normalizeContentID(header.Get("Content-ID"))
+	if parsed.selection == mimeFullMessage {
+		contentID = normalizeContentID(header.Get("Content-ID"))
+	}
 	if filename == "" && len(decoded) > 0 {
 		// 会议邀请常作为 multipart/alternative 的第三个部件，没有文件名或
 		// disposition。保留原字节，便于下载导入，不能把它当成正文丢弃。

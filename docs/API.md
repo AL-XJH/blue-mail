@@ -822,11 +822,21 @@ The target must be a public HTTPS URL by default. Redirects, URL credentials, lo
 
 | 接口 | 契约 |
 | --- | --- |
-| `GET /api/public/settings`、`GET /api/admin/settings` | 默认 `siteTitle` 为 `LapisMail`，默认主题 ID 为 `ultramarine`。旧配置中的 `blue` 读取时映射为 `ultramarine`，管理设置写入仍接受 `blue`。同一请求的 `availableThemes` 不能同时包含两个别名。 |
+| `GET /api/public/settings`、`GET /api/admin/settings` | 默认 `siteTitle` 为 `LapisMail`，`defaultTheme` 为 `blue`（海蓝），`availableThemes` 为 `["blue","ultramarine","jade","iris","amber"]`。群青 `ultramarine` 是独立 ID。 |
 | `GET /api/me/stats/summary` | 提供总数、未读、星标、存储与配额，供个人概览及邮件页复用。 |
 | `GET /api/me/stats` | 同一范围的公共计数与轻量接口口径一致，另有附件、邮件拦截计数 `autoSpamCount` 和文件夹明细 `byFolder`。省略 `mailboxId` 时按 `(folder, role)` 合并文件夹行，累加邮件数、未读数和字节数。 |
 
-统计请求需要登录及原有统计权限。指定 `mailboxId` 时仅返回指定自有邮箱的统计。对于相同邮箱范围和数据状态，选择一种响应作为公共计数的来源，避免重复展示或相加。
+管理设置可同时启用 `blue` 和 `ultramarine`，显式设置的默认主题必须在启用列表中。已有主题列表保留其顺序和范围。旧版本存为 `blue` 的值升级后显示为海蓝，该值此前也用于保存群青，数据库中没有字段区分这两种历史选择。回滚至不支持 `ultramarine` 的版本时，该版本会读取列表内支持的主题，若无可用选项则使用自身默认值。
+
+统计请求需要登录及 `mail.stats.view` 权限。指定 `mailboxId` 时仅返回指定自有邮箱的统计。个人概览只需请求轻量接口。需要附件、邮件拦截和文件夹明细的页面可单独请求完整接口，其中已包含相同范围的公共计数。
+
+`autoSpamCount` 在 SQLite 上按内部邮件 ID 计数。同一封邮件命中多个拦截原因时只计一次。删除邮件后仍保留其历史拦截计数。MySQL 和 PostgreSQL 的标准 schema 不存储拦截历史，该字段返回 `0`。
+
+## Webmail Snooze Restore / Webmail 稍后提醒恢复
+
+`POST /api/mail/messages/{id}/unsnooze` 是 SQLite 部署的 Webmail 内部接口，需要登录及 `mail.access`、`mail.messages.read`、`mail.messages.organize` 权限。请求可携带提醒的 `ifVersion`。恢复成功时返回 `{"ok":true,"restored":true}`。
+
+恢复优先使用原文件夹，其次使用同一邮箱的本地 Inbox。当前文件夹、外部 IMAP 镜像、草稿箱、垃圾箱和垃圾邮件目录均不可作为目标。没有可用目标时，手动恢复返回 HTTP 409，保留提醒和已有重试时间。后台到期扫描会在一分钟后重试，原提醒时间不变。
 
 ## Webmail Message Threads / Webmail 邮件会话
 

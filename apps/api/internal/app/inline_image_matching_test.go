@@ -4,12 +4,86 @@ import (
 	"encoding/base64"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
-// 迁移只能按 filename+size 找候选（旧库没有 content_id）。同名同大小的
-// 两张内嵌图（邮件里两个 logo.png、表格 spacer）按行顺序分配会把
-// Content-ID 张冠李戴：正文里的图串位，A 图显示成 B 图。必须比对字节。
+func TestInlineImageMigrationMatchesMIMEType(t *testing.T) {
+	const cid = "logo@example.test"
+	const legacy = "<p>legacy</p>"
+	for _, tc := range []struct {
+		name, otherType, priorCID string
+		havePNG                   bool
+	}{
+		{"downloadOnly", "application/octet-stream", "", false},
+		{"differentImageFormat", "image/jpeg", "", false},
+		{"downloadAndPNG", "application/octet-stream", "", true},
+		{"resumeWithDownloadCID", "application/octet-stream", cid, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, ctx, mailbox := invariantFixture(t)
+			stopTestWorkers(a)
+			id, _, _ := insertInboxMessage(t, a, ctx, mailbox, "<matching@example.test>", true)
+			raw := strings.Replace(inlineImageRawMail, "Content-Disposition: inline", "Content-Disposition: inline; filename=logo.png", 1)
+			if err := os.WriteFile(trackedRawPath(t, a, id), []byte(raw), 0600); err != nil {
+				t.Fatal(err)
+			}
+			_, parts, err := a.parseMaildirMessage([]byte(raw), "")
+			if err != nil || len(parts) != 1 || parts[0].ContentID != cid {
+				t.Fatalf("unexpected MIME fixture, parts=%d err=%v", len(parts), err)
+			}
+			// Both rows contain the same bytes under the same filename. A prior
+			// run may already have assigned the CID to the download.
+			store := func(kind, contentID string) string {
+				t.Helper()
+				part := parts[0]
+				part.ContentType, part.ContentID = kind, contentID
+				path, err := a.storeAttachmentWithDB(ctx, a.db, id, part)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return path
+			}
+			otherPath := store(tc.otherType, tc.priorCID)
+			want := map[string]string{otherPath: tc.priorCID}
+			if tc.havePNG {
+				path := store("image/png", "")
+				// Historical rows can retain case and MIME parameters.
+				if _, err := a.db.ExecContext(ctx, `UPDATE attachments SET content_type='IMAGE/PNG; name="logo.png"' WHERE storage_path=?`, path); err != nil {
+					t.Fatal(err)
+				}
+				want[path] = cid
+			}
+			if _, err := a.db.ExecContext(ctx, "UPDATE messages SET has_attachments=1, body_html=? WHERE id=?", legacy, id); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := a.db.ExecContext(ctx, "DELETE FROM system_settings WHERE key=?", inlineImageMigrationMarker); err != nil {
+				t.Fatal(err)
+			}
+			if err := a.migrateInlineImageContentIDs(ctx); err != nil {
+				t.Fatal(err)
+			}
+			for path, expected := range want {
+				var kind, got string
+				if err := a.db.QueryRowContext(ctx, "SELECT content_type, content_id FROM attachments WHERE storage_path=?", path).Scan(&kind, &got); err != nil {
+					t.Fatal(err)
+				}
+				if got != expected {
+					t.Errorf("%s CID=%q, want %q", kind, got, expected)
+				}
+			}
+			var body string
+			if err := a.db.QueryRowContext(ctx, "SELECT body_html FROM messages WHERE id=?", id).Scan(&body); err != nil {
+				t.Fatal(err)
+			}
+			if (tc.havePNG && !strings.Contains(body, "cid:"+cid)) || (!tc.havePNG && body != legacy) {
+				t.Errorf("unexpected body with PNG=%t: %q", tc.havePNG, body)
+			}
+		})
+	}
+}
+
+// 同名、同类型、同大小的内嵌图仍需比对字节，避免按行顺序分配时图片串位。
 func TestInlineImageMigrationMatchesAttachmentsByContent(t *testing.T) {
 	a, ctx, mailboxID := invariantFixture(t)
 	id, _, _ := insertInboxMessage(t, a, ctx, mailboxID, "<dup-inline@example.test>", true)

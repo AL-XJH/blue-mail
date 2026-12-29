@@ -60,7 +60,85 @@ func newDeliveryIMAPClientWithOptions(t testing.TB, caps imap.CapSet, options *i
 	return client
 }
 
+func TestExternalIMAPConcurrentSnippetIsolation(t *testing.T) {
+	for i := range 12 {
+		marker := fmt.Sprintf("message-%02d", i)
+		t.Run(marker, func(t *testing.T) {
+			t.Parallel()
+			raw := []byte("Subject: " + marker + "\r\nContent-Type: multipart/mixed; boundary=parts\r\n\r\n" +
+				"--parts\r\nContent-Type: text/html; charset=utf-8\r\n\r\n" +
+				`<style>.` + marker + `{color:blue}</style><p onclick="discard()">` + marker +
+				`</p><img src="cid:` + marker + `"><script>discard()</script>` +
+				"\r\n--parts\r\nContent-Type: text/plain\r\nContent-Disposition: attachment; filename=" +
+				marker + ".txt\r\n\r\n" + marker + "\r\n--parts--\r\n")
+			buf := &imapclient.FetchMessageBuffer{UID: imap.UID(i + 1)}
+			item := fetchBufferToExternalMessage("INBOX", 1, buf, raw)
+			if item.parsed == nil || item.Subject != marker || item.Snippet != marker {
+				t.Fatalf("parsed=%t subject=%q snippet=%q", item.parsed != nil, item.Subject, item.Snippet)
+			}
+			msg, files, err := (&App{}).externalIMAPMessageParts(item, raw, "")
+			if err != nil || msg.BodyText != marker || msg.ReceivedAt.IsZero() {
+				t.Fatalf("body=%q received=%v err=%v", msg.BodyText, msg.ReceivedAt, err)
+			}
+			if !strings.Contains(msg.BodyHTML, "."+marker+"{color:blue}") ||
+				!strings.Contains(msg.BodyHTML, "cid:"+marker) || strings.Count(msg.BodyHTML, "message-") != 3 ||
+				strings.Contains(msg.BodyHTML, "discard") || strings.Contains(msg.BodyHTML, "onclick") {
+				t.Fatalf("unexpected sanitized HTML: %s", msg.BodyHTML)
+			}
+			if len(files) != 1 || files[0].Filename != marker+".txt" {
+				t.Fatalf("expected only %s.txt", marker)
+			}
+			data, err := files[0].contentBytes()
+			if err != nil || string(data) != marker {
+				t.Fatalf("attachment=%q err=%v", data, err)
+			}
+		})
+	}
+}
+
+func TestExternalIMAPSnippetPolicyReuse(t *testing.T) {
+	// Compare with the cost of building one policy instead of pinning an
+	// allocation count to a particular Go or bluemonday version.
+	build := testing.AllocsPerRun(10, func() { NewHTMLPolicy() })
+	raw := []byte("Content-Type: text/plain\r\n\r\nDigest")
+	parse := testing.AllocsPerRun(10, func() {
+		msg, _, err := parseExternalIMAPRawForSnippet(raw)
+		if err != nil || msg.Snippet != "Digest" {
+			t.Fatalf("snippet=%q err=%v", msg.Snippet, err)
+		}
+	})
+	if parse >= build {
+		t.Errorf("small snippet used %.0f allocations, building an HTML policy takes %.0f", parse, build)
+	}
+}
+
+func BenchmarkExternalIMAPSnippet(b *testing.B) {
+	for _, tc := range []struct{ kind, body string }{
+		{"plain", "Weekly digest"},
+		{"html", mailLayoutSample},
+	} {
+		b.Run(tc.kind, func(b *testing.B) {
+			raw := []byte("Subject: Digest\r\nContent-Type: text/" + tc.kind + "; charset=utf-8\r\n\r\n" + tc.body)
+			b.ReportAllocs()
+			for b.Loop() {
+				msg, _, err := parseExternalIMAPRawForSnippet(raw)
+				if err != nil || msg.Snippet == "" {
+					b.Fatalf("snippet=%q err=%v", msg.Snippet, err)
+				}
+			}
+		})
+	}
+}
+
 func BenchmarkExternalIMAPFetchRaw(b *testing.B) {
+	benchmarkExternalIMAPRawFetch(b, false)
+}
+
+func BenchmarkExternalIMAPRawDownload(b *testing.B) {
+	benchmarkExternalIMAPRawFetch(b, true)
+}
+
+func benchmarkExternalIMAPRawFetch(b *testing.B, downloadOnly bool) {
 	for _, size := range []int{4 << 10, externalIMAPInlineBodyMaxBytes} {
 		b.Run(fmt.Sprintf("%dKiB", size>>10), func(b *testing.B) {
 			client := newDeliveryIMAPClient(b, nil)
@@ -80,7 +158,13 @@ func BenchmarkExternalIMAPFetchRaw(b *testing.B) {
 			b.SetBytes(int64(size))
 			b.ReportAllocs()
 			for b.Loop() {
-				got, _, err := remote.FetchRaw(b.Context(), "INBOX", 1)
+				var got []byte
+				var err error
+				if downloadOnly {
+					got, _, err = fetchExternalIMAPDownload(b.Context(), remote, "INBOX", 1)
+				} else {
+					got, _, err = remote.FetchRaw(b.Context(), "INBOX", 1)
+				}
 				if err != nil || len(got) != size {
 					b.Fatalf("FetchRaw: bytes=%d err=%v", len(got), err)
 				}
@@ -228,6 +312,78 @@ func TestFetchNewInlinesSmallBodiesOnly(t *testing.T) {
 	}
 	if items, err := wrapper.FetchNew(ctx, "INBOX", 0, 10); err != nil || len(items) != 2 {
 		t.Fatalf("inbox after stale commands: count=%d err=%v", len(items), err)
+	}
+}
+
+func TestExternalIMAPSyncBodyBatchSize(t *testing.T) {
+	trace := &remoteAttachmentTestTrace{}
+	client := newDeliveryIMAPClientWithOptions(t, nil, &imapclient.Options{DebugWriter: trace})
+	const folder = "INBOX"
+	raw := append([]byte("Subject: large\r\n\r\n"), bytes.Repeat([]byte("x"), externalIMAPInlineBodyMaxBytes)...)
+	size := int64(len(raw))
+	cmd := client.Append(folder, size, nil)
+	if _, err := cmd.Write(raw); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cmd.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	a := &App{}
+	a.setConfig(Config{ExternalIMAPMaxMessageMB: 3})
+	remote := &goExternalIMAPClient{client: client, maxMessageBytes: size}
+	batch, err := remote.FetchNew(t.Context(), folder, 0, 1)
+	if err != nil || len(batch) != 1 {
+		t.Fatalf("batch count=%d err=%v", len(batch), err)
+	}
+	item := batch[0]
+	if item.UID == 0 || item.UIDValidity == 0 || item.SizeBytes != size || len(item.Raw) != 0 {
+		t.Fatal("expected metadata only for a large message")
+	}
+	for _, tc := range []struct {
+		name     string
+		folder   string
+		validity uint32
+		reported int64
+		limit    int64
+		wantErr  error
+		fetch    string
+	}{
+		{"at limit", folder, item.UIDValidity, size, size, nil, "BODY.PEEK[]"},
+		{"low report", folder, item.UIDValidity, size - 1, size - 1, errExternalIMAPMessageTooLarge, "BODY.PEEK[]"},
+		{"over limit", folder, item.UIDValidity, size, size - 1, errExternalIMAPMessageTooLarge, ""},
+		{"changed generation", folder, item.UIDValidity + 1, size, size - 1, errExternalIMAPUIDChanged, ""},
+		{"unknown generation", folder, 0, size - 1, size - 1, errExternalIMAPMessageTooLarge, "RFC822.SIZE"},
+		{"other folder", "Archive", item.UIDValidity, size - 1, size - 1, errExternalIMAPMessageTooLarge, "RFC822.SIZE"},
+		{"unknown size", folder, item.UIDValidity, 0, size - 1, errExternalIMAPMessageTooLarge, "RFC822.SIZE"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			meta := item
+			meta.Folder, meta.UIDValidity, meta.SizeBytes = tc.folder, tc.validity, tc.reported
+			remote.maxMessageBytes = tc.limit
+			trace.takeCommands()
+			got, body, err := a.externalIMAPMessageBody(t.Context(), remote, folder, meta)
+			if !errors.Is(err, tc.wantErr) || (err != nil && body != nil) {
+				t.Errorf("body bytes=%d err=%v, want %v", len(body), err, tc.wantErr)
+			}
+			if err == nil && (!bytes.Equal(body, raw) || got.UID != item.UID || got.SizeBytes != size || got.Subject != "large" || got.parsed == nil) {
+				t.Error("large message content or metadata changed")
+			}
+			commands := trace.takeCommands()
+			if len(commands) == 0 || commands[0] != "SELECT INBOX" {
+				t.Fatalf("expected SELECT first, got %q", commands)
+			}
+			if tc.fetch == "" {
+				if len(commands) != 1 {
+					t.Errorf("unexpected FETCH after SELECT: %q", commands)
+				}
+			} else if len(commands) != 2 || !strings.HasPrefix(commands[1], fmt.Sprintf("UID FETCH %d ", item.UID)) ||
+				!strings.Contains(commands[1], tc.fetch) || (tc.fetch == "RFC822.SIZE" && strings.Contains(commands[1], "BODY")) {
+				t.Errorf("expected only %s FETCH after SELECT, got %q", tc.fetch, commands)
+			}
+		})
 	}
 }
 

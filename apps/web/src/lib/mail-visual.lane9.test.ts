@@ -96,9 +96,24 @@ function contrast(element: HTMLElement) {
 
 // Serve the real production shell and lazy chunks on loopback. Gate responses instead
 // of relying on network throttling to catch short-lived loading states.
-async function mailbox() {
+async function mailbox(deliveryTasks: boolean) {
   const auth = gate()
   const list = gate()
+  const tasks = ["a", "b"].map((id) => ({
+    id: "task-" + id,
+    mailboxId: "box",
+    subject: "Delivery " + id,
+    snippet: ("Preview " + id + " ").repeat(1500),
+    rejectedRecipients: Array.from({ length: 40 }, (_, index) => ({
+      recipient: id + index + "@example.test",
+      reason: "Mailbox unavailable",
+    })),
+    source: "webmail",
+    recipients: [email],
+    to: [email],
+    sendAt: date,
+    createdAt: date,
+  }))
   let retry = false
   const user = {
     id: "reader",
@@ -111,6 +126,7 @@ async function mailbox() {
       "mail.messages.read",
       "mail.messages.organize",
       "mail.attachments.download",
+      ...(deliveryTasks ? ["mail.messages.send", "mail.messages.schedule"] : []),
     ],
   }
   const server = await preview({
@@ -180,8 +196,17 @@ async function mailbox() {
                 res.writeHead(204).end()
                 return
               case "/mail/labels":
+                return send({ items: [] })
+              case "/mail/scheduled-sends":
+                return send({
+                  items: deliveryTasks ? tasks.map((task) => ({ ...task, status: "pending" })) : [],
+                })
               case "/mail/send-queue":
-                return send({ items: [], total: 0, activeCount: 0 })
+                return send({
+                  items: deliveryTasks ? tasks.map((task) => ({ ...task, status: "failed" })) : [],
+                  total: deliveryTasks ? tasks.length : 0,
+                  activeCount: deliveryTasks ? tasks.length : 0,
+                })
               default:
                 return send({ error: "Unexpected request" }, 404)
             }
@@ -197,9 +222,14 @@ const browserOptions = {
   skip: !process.env.CHROMIUM_PATH && "set CHROMIUM_PATH and NODE_PATH for browser tests",
 }
 
-async function openInbox(t: TestContext, mobile: boolean, reduceMotion: boolean) {
+async function openInbox(
+  t: TestContext,
+  mobile: boolean,
+  reduceMotion: boolean,
+  taskView?: string
+) {
   const { chromium } = createRequire(import.meta.url)("playwright-core")
-  const inbox = await mailbox()
+  const inbox = await mailbox(!!taskView)
   const browser = await chromium
     .launch({ executablePath: process.env.CHROMIUM_PATH })
     .catch(async (error: unknown) => {
@@ -224,8 +254,84 @@ async function openInbox(t: TestContext, mobile: boolean, reduceMotion: boolean)
   const errors: string[] = []
   page.on("pageerror", (error: Error) => errors.push(error.message))
   if (mobile) await page.addInitScript(() => localStorage.setItem("blue-mail:theme", "dark"))
+  if (taskView) {
+    await page.addInitScript((mailView: string) => {
+      localStorage.setItem(
+        "blue-mail:mail-navigation",
+        JSON.stringify({ mailView, mailboxId: "box" })
+      )
+    }, taskView)
+    inbox.auth.resolve()
+    inbox.list.resolve()
+  }
   await page.goto(inbox.url)
   return { inbox, page, errors }
+}
+
+for (const view of ["scheduled", "sendQueue"]) {
+  test(
+    view + " switches tasks in the same reader without loading again",
+    browserOptions,
+    async (t) => {
+      const { page, errors } = await openInbox(t, false, false, view)
+      const reader = page.locator("[data-mail-reader]")
+      const row = (id: string) => page.locator(`[data-mail-row-id="task-${id}"]`)
+      await row("a").click()
+      const heading = reader.getByRole("heading", { name: "Delivery a", exact: true })
+      await heading.waitFor()
+      const apiReads: string[] = []
+      page.on("request", (request: { url(): string }) => {
+        const path = new URL(request.url()).pathname
+        if (/^\/api\/mail\/(scheduled-sends|send-queue|messages)(?:\/|$)/.test(path))
+          apiReads.push(path)
+      })
+      const viewport = reader.locator("[data-radix-scroll-area-viewport]")
+      const readerNode = await reader.elementHandle()
+      const bodyNode = await viewport.elementHandle()
+      const flash = await page.evaluateHandle(() => {
+        const selector = "#bm-startup, .route-loading, [data-mail-skeleton], .skeleton-shimmer"
+        const state = { flashed: false }
+        new MutationObserver((entries) => {
+          for (const entry of entries)
+            for (const node of entry.addedNodes)
+              if (
+                node instanceof Element &&
+                (node.matches(selector) || node.querySelector(selector))
+              )
+                state.flashed = true
+        }).observe(document.getElementById("root")!, { childList: true, subtree: true })
+        return state
+      })
+      for (const id of ["b", "a"]) {
+        await viewport.evaluate((el: HTMLElement) => {
+          el.scrollTop = el.scrollHeight
+          if (el.scrollTop === 0)
+            throw new Error(
+              `Expected a scrollable task body (${el.clientHeight}/${el.scrollHeight}): ${el.textContent?.slice(0, 160)}`
+            )
+        })
+        await row(id).click()
+        await reader.getByRole("heading", { name: "Delivery " + id, exact: true }).waitFor()
+        assert.equal(
+          await reader.evaluate(
+            (node: Element, original: Element) => node === original,
+            readerNode
+          ),
+          true
+        )
+        assert.equal(
+          await viewport.evaluate(
+            (node: HTMLElement, original: HTMLElement) => node === original && node.scrollTop === 0,
+            bodyNode
+          ),
+          true
+        )
+      }
+      assert.deepEqual(await flash.jsonValue(), { flashed: false })
+      assert.deepEqual(apiReads, [])
+      assert.deepEqual(errors, [])
+    }
+  )
 }
 
 for (const mobile of [false, true]) {
@@ -325,7 +431,9 @@ for (const mobile of [false, true]) {
             getComputedStyle(document.activeElement).opacity === "1"
         )
         assert.ok(await checkbox.evaluate((el: HTMLElement) => el === document.activeElement))
-        await page.getByRole("button", { name: "切换到深色" }).click()
+        await page.getByRole("button", { name: "主题外观" }).click()
+        await page.getByRole("switch", { name: "深色模式" }).click()
+        await page.getByRole("button", { name: "完成", exact: true }).click()
         await page.waitForFunction(
           () =>
             getComputedStyle(document.documentElement).colorScheme === "dark" &&

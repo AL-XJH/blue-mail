@@ -79,6 +79,7 @@ test("a saved light preference overrides a stale dark class, blocked writes stay
 
 test("the synchronous boot script and the picker agree on every saved preset", async (t) => {
   const { theme, values, root } = await mount(t)
+  assert.deepEqual(theme.palettes.slice(0, 2), ["blue", "ultramarine"])
   for (const palette of theme.palettes) {
     for (const shape of theme.shapes) {
       const preference = { palette, shape }

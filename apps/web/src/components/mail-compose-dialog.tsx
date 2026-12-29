@@ -316,7 +316,14 @@ function ComposeSession({
   const [lastSavedAt, setLastSavedAt] = React.useState<Date | null>(null)
   const scheduleTrigger = React.useRef<HTMLButtonElement>(null)
   const [scheduleDialogOpen, setScheduleDialogOpen] = React.useState<boolean | null>(null)
-  const [sendIntent, setSendIntent] = React.useState<ComposeSendIntent | null>(null)
+  const [sendIntent, setSendIntent] = React.useState<
+    (ComposeSendIntent & { discard?: true }) | null
+  >(null)
+  const confirmingDiscard = sendIntent?.discard === true
+  const confirmingDiscardRef = React.useRef(false)
+  React.useLayoutEffect(() => {
+    confirmingDiscardRef.current = confirmingDiscard
+  }, [confirmingDiscard])
   const [fileDragActive, setFileDragActive] = React.useState(false)
   const fileDragDepthRef = React.useRef(0)
   const sendStartedRef = React.useRef(false)
@@ -565,7 +572,8 @@ function ComposeSession({
       delivery,
     }: { overrideVersion?: number; delivery?: DeliveryAttachments } = {}): Promise<boolean> => {
       if (!sameAccount()) return Promise.resolve(false)
-      if (!open || !canManageDrafts || sendStartedRef.current) return Promise.resolve(true)
+      if (!open || !canManageDrafts || sendStartedRef.current || confirmingDiscardRef.current)
+        return Promise.resolve(true)
       const latest = latestDraftRef.current
       if (!latest) return Promise.resolve(true)
       if (!latest.payload.mailboxId || latest.payload.mailboxId !== senderIdRef.current)
@@ -649,6 +657,7 @@ function ComposeSession({
             if (
               !sameAccount() ||
               composeSessionRef.current !== session ||
+              confirmingDiscardRef.current ||
               !access.open ||
               !access.canManageDrafts ||
               access.senderId !== mailboxId ||
@@ -852,8 +861,15 @@ function ComposeSession({
     void flushDraft()
   }
 
+  function confirmDraftDiscard(intent: ComposeSendIntent) {
+    // 立即拦住计时器和排队补存，等用户返回编辑后再安排保存。
+    confirmingDiscardRef.current = true
+    cancelDraftTimers()
+    setSendIntent({ ...intent, discard: true })
+  }
+
   function closeWithoutSaving(discard: () => void) {
-    setSendIntent({
+    confirmDraftDiscard({
       title: uiText("草稿未保存"),
       description: {
         key: "",
@@ -871,7 +887,7 @@ function ComposeSession({
   }
 
   async function requestClose() {
-    if (sendStartedRef.current) return
+    if (sendStartedRef.current || confirmingDiscardRef.current) return
     // 关闭确认期间不能让迟到的版本查询触发覆盖。取消关闭后仍可再次选择覆盖。
     overrideRequestRef.current?.abort()
     overrideRequestRef.current = null
@@ -891,7 +907,7 @@ function ComposeSession({
       if (current()) onOpenChange(false)
     }
     if (!canManageDrafts && dirtyRef.current) {
-      setSendIntent({
+      confirmDraftDiscard({
         title: uiText("草稿未保存"),
         description: { key: "", lines: ["当前账号没有保存草稿的权限。仍然关闭会丢失这次修改。"] },
         confirmText: "仍然关闭",
@@ -914,7 +930,7 @@ function ComposeSession({
     }
     if (result === "failed") {
       if (draftRevisionRef.current.conflicted) {
-        setSendIntent({
+        confirmDraftDiscard({
           title: uiText("草稿已在其他窗口修改"),
           description: {
             key: "",
@@ -935,7 +951,7 @@ function ComposeSession({
     )
     const invalidRecipients = latest?.invalidRecipient !== undefined
     if (incompleteCopy || invalidRecipients) {
-      setSendIntent({
+      confirmDraftDiscard({
         title: uiText(incompleteCopy ? "附件保存失败" : "部分收件人未保存"),
         description: {
           key: "",
@@ -1284,6 +1300,7 @@ function ComposeSession({
     sendStartedRef.current = false
     deliveryConfirmedRef.current = false
     setPreparingSend(false)
+    setSendIntent(null)
     prepareSeqRef.current += 1
     // 「分别发送」中途失败后这批收件人键会留在 ref 里，用来在同一个对话框内
     // 重试时跳过已发出的。换了新对话框（重新打开）就是新一次发送，必须清空，
@@ -1356,7 +1373,7 @@ function ComposeSession({
       files,
     }
     if (!canManageDrafts) cancelDraftTimers()
-    if (sendStartedRef.current) return
+    if (sendStartedRef.current || confirmingDiscard) return
     const attachmentsUnchanged = files === lastSavedFilesRef.current
     if (!userEditedRef.current) {
       // 转发预载的附件和编辑器规范化的正文都不是用户修改。预载附件仍未上传，
@@ -1407,6 +1424,7 @@ function ComposeSession({
     markDraftClean,
     composePayload,
     draftRecipients,
+    confirmingDiscard,
     canManageDrafts,
     flushDraft,
     files,

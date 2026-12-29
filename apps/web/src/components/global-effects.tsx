@@ -10,14 +10,19 @@ import { SiteTitleSync } from "@/components/site-title-sync"
 // These effects are required across the app after startup, but none is needed
 // to paint the initial HTML shell. Keeping them together avoids loading their
 // query and toast dependencies in the public entry chunk.
-const syncAdminTheme = () => {}
+const syncSidebarTheme = () => {}
 
 export function GlobalEffects({ router }: PwaSupportProps) {
-  const admin = useSyncExternalStore(router.subscribe, () =>
-    router.state.matches.some(({ route }) => route.path === "admin")
+  const hasAppearancePicker = useSyncExternalStore(router.subscribe, () =>
+    router.state.matches.some(
+      ({ route }) => route.index || route.path === "profile" || route.path === "admin"
+    )
   )
   useEffect(watchSiteIcon, [])
-  useEffect(() => watchAppearance(admin ? syncAdminTheme : undefined), [admin])
+  useEffect(
+    () => watchAppearance(hasAppearancePicker ? syncSidebarTheme : undefined),
+    [hasAppearancePicker]
+  )
   return (
     <>
       <SiteTitleSync router={router} />

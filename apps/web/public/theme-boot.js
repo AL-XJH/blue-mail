@@ -12,9 +12,8 @@ try {
   const [saved, shape, contrast, motion] = (get("appearance") || "").split(":")
   const data = root.dataset
   // 按顺序映射旧偏好，首帧只接收内置色名。
-  const colors = "matcha fuji kaki kohaku sakura kon blue graphite".split(" ")
+  const colors = "matcha fuji kaki kohaku sakura kon blue ultramarine graphite".split(" ")
   const palette = colors["jade violet clay amber rose lagoon".split(" ").indexOf(saved)] || saved
-  // blue 是群青的持久化标识，旧默认偏好直接沿用。
   data.palette = colors.includes(palette) ? palette : "blue"
   if (["classic", "soft", "raised", "flat"].includes(shape)) data.shape = shape
   if (contrast === "more") data.contrast = contrast

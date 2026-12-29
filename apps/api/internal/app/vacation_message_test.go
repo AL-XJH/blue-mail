@@ -115,7 +115,7 @@ func TestVacationReplyHTMLRoundTrip(t *testing.T) {
 			if mailHTMLText(got.BodyHTML, false) != mailHTMLText(plainMailHTML(want), false) || strings.Contains(got.BodyHTML, "<img") || strings.Contains(got.BodyHTML, "<script") {
 				t.Error("letter must contain only the original reply as text")
 			}
-			for _, part := range []string{"dir=\"" + tc.dir + "\"", tc.font, "pre-wrap", "light-dark(", "border-radius", "max-width", "padding:clamp(", "text-align:start", "tab-size:4"} {
+			for _, part := range []string{"dir=\"" + tc.dir + "\"", tc.font, "pre-wrap", "light-dark(#1d56d3,#5593f7)", "border-radius", "max-width", "padding:clamp(", "text-align:start", "tab-size:4"} {
 				if !strings.Contains(got.BodyHTML, part) {
 					t.Errorf("missing %q after import", part)
 				}

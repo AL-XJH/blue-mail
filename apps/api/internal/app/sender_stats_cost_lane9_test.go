@@ -104,15 +104,23 @@ func TestLane9SenderPolicyStatsCost(t *testing.T) {
 		if len(trace.reads) > tc.budget || len(plans) != 1 || strings.Count(plans[0], "SEARCH spam_interceptions ") != 1 {
 			t.Fatalf("expected one indexed history lookup within %d reads", tc.budget)
 		}
-		if tc.scope != "" && !strings.Contains(plans[0], "USING COVERING INDEX idx_spam_interceptions_user_mailbox (user_id=? AND mailbox_id=?)") {
+		if tc.scope != "" && !strings.Contains(plans[0], "USING COVERING INDEX idx_spam_interceptions_user_mailbox_message (user_id=? AND mailbox_id=?)") {
 			t.Fatalf("mailbox lookup must skip other mailboxes of the same user: %s", plans[0])
+		}
+		if tc.scope == "" && !strings.Contains(plans[0], "USING COVERING INDEX idx_spam_interceptions_user_message (user_id=?)") {
+			t.Fatalf("account lookup must use the message index: %s", plans[0])
+		}
+		if strings.Contains(plans[0], "TEMP B-TREE FOR count(DISTINCT)") {
+			t.Fatalf("interception lookup must deduplicate in index order: %s", plans[0])
 		}
 	}
 }
 
 func TestSpamInterceptionStatsIndexUpgrade(t *testing.T) {
 	a, user, _ := lane9SpamHistory(t, 32)
-	if _, err := a.db.Exec("DROP INDEX idx_spam_interceptions_user_mailbox"); err != nil {
+	if _, err := a.db.Exec(`DROP INDEX idx_spam_interceptions_user_mailbox_message;
+ DROP INDEX idx_spam_interceptions_user_message;
+ CREATE INDEX idx_spam_interceptions_user_mailbox ON spam_interceptions(user_id, mailbox_id)`); err != nil {
 		t.Fatal(err)
 	}
 	for range 2 {
@@ -120,10 +128,18 @@ func TestSpamInterceptionStatsIndexUpgrade(t *testing.T) {
 			t.Fatal(err)
 		}
 		var count int
-		err := a.db.QueryRow(`SELECT COUNT(*) FROM spam_interceptions INDEXED BY idx_spam_interceptions_user_mailbox
+		err := a.db.QueryRow(`SELECT COUNT(DISTINCT message_id) FROM spam_interceptions INDEXED BY idx_spam_interceptions_user_mailbox_message
  WHERE user_id=? AND mailbox_id='history'`, user.ID).Scan(&count)
 		if err != nil || count != 32 {
 			t.Fatalf("indexed history after migration: count=%d err=%v", count, err)
+		}
+		err = a.db.QueryRow(`SELECT COUNT(DISTINCT message_id) FROM spam_interceptions INDEXED BY idx_spam_interceptions_user_message WHERE user_id=?`, user.ID).Scan(&count)
+		if err != nil || count != 32 {
+			t.Fatalf("indexed account history after migration: count=%d err=%v", count, err)
+		}
+		var oldIndexCount int
+		if err := a.db.QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_spam_interceptions_user_mailbox'").Scan(&oldIndexCount); err != nil || oldIndexCount != 0 {
+			t.Fatalf("obsolete index after migration: count=%d err=%v", oldIndexCount, err)
 		}
 	}
 }
@@ -157,7 +173,7 @@ func BenchmarkLane9SparseInterceptionStats(b *testing.B) {
 			b.ReportMetric(float64(reads.Load())/float64(b.N), "queries/op")
 		})
 	}
-	const dropIndex = "DROP INDEX idx_spam_interceptions_user_mailbox"
+	const dropIndex = "DROP INDEX idx_spam_interceptions_user_mailbox_message"
 	if _, err := a.db.Exec(dropIndex); err != nil {
 		b.Fatal(err)
 	}

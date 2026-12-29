@@ -65,11 +65,11 @@ func (a *App) rebuildDataURIImageBodies(ctx context.Context) error {
 			if !containsFoldBytes(raw, []byte("text/html")) {
 				continue
 			}
-			parsed, _, parseErr := a.parseMaildirMessage(raw, "")
-			if parseErr != nil || !containsFoldBytes([]byte(parsed.BodyHTML), []byte(`src="data:image/`)) {
+			parsed, parseErr := a.imageRepairParts(raw, mimeHTMLOnly)
+			if parseErr != nil || !containsFoldBytes([]byte(parsed.HTML), []byte(`src="data:image/`)) {
 				continue
 			}
-			n, err := a.restoreImageBody(ctx, item, parsed.BodyHTML, now, cidReferencesInHTML(parsed.BodyHTML))
+			n, err := a.restoreImageBody(ctx, item, parsed.HTML, now, cidReferencesInHTML(parsed.HTML))
 			if err != nil {
 				return err
 			}

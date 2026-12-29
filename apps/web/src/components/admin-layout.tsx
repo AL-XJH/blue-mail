@@ -9,7 +9,6 @@ import {
   Inbox,
   ListOrdered,
   LockKeyhole,
-  LogOut,
   Mailbox,
   ScrollText,
   Settings,
@@ -18,8 +17,7 @@ import {
 } from "lucide-react"
 import type { User } from "@/lib/api"
 import { AccountHeader } from "@/components/account-header"
-import { useLogout } from "@/hooks/use-logout"
-import { Button } from "@/components/ui/button"
+import { SidebarAccountActions } from "@/components/sidebar-account-actions"
 import { adminSectionLabels, type AdminSection } from "@/components/admin-config"
 import {
   Sidebar,
@@ -66,7 +64,6 @@ export function AdminLayout({
   children: React.ReactNode
 }) {
   useUiLanguage()
-  const logout = useLogout()
 
   return (
     <SidebarProvider>
@@ -83,17 +80,7 @@ export function AdminLayout({
             </SidebarGroup>
           )}
         </SidebarContent>
-        <SidebarFooter className="shrink-0 border-t border-sidebar-border">
-          <Button
-            variant="outline"
-            size="sm"
-            className="h-9 w-full text-sm group-data-[collapsible=icon]:size-8 group-data-[collapsible=icon]:p-0"
-            onClick={logout}
-          >
-            <LogOut aria-hidden="true" />
-            <span className="group-data-[collapsible=icon]:sr-only">{uiText("退出登录")}</span>
-          </Button>
-        </SidebarFooter>
+        <AdminSidebarFooter />
         <SidebarRail />
       </Sidebar>
       <SidebarInset>
@@ -160,5 +147,14 @@ function AdminAccount({ user }: { user: User }) {
         onBack={() => navigate("/")}
       />
     </SidebarHeader>
+  )
+}
+
+function AdminSidebarFooter() {
+  const { state, isMobile } = useSidebar()
+  return (
+    <SidebarFooter className="shrink-0 gap-1 border-t border-sidebar-border pb-[max(0.5rem,env(safe-area-inset-bottom))]">
+      <SidebarAccountActions collapsed={!isMobile && state === "collapsed"} />
+    </SidebarFooter>
   )
 }

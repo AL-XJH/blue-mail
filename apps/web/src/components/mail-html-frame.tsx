@@ -176,7 +176,11 @@ export function MailHtmlFrame({
   minHeight = 180,
   cidImages,
   onComposeTo,
+  toolbarStatus,
+  toolbarActions,
 }: {
+  toolbarStatus?: React.ReactNode
+  toolbarActions?: React.ReactNode
   onComposeTo?: ComposeToAddress
   findQuery?: string
   findTerms?: readonly string[]
@@ -379,44 +383,57 @@ export function MailHtmlFrame({
 
   return (
     <div className="relative min-w-0">
-      {blocked.count > 0 && !showRemote && (
-        <Button
-          type="button"
-          variant="outline"
-          size="sm"
-          onClick={() => setShowRemote(true)}
-          className="mr-2 mb-3 h-8 gap-1.5 border-warning-border bg-warning-soft px-2 text-xs text-warning-strong shadow-none hover:border-warning/50 hover:bg-warning-soft hover:text-warning-strong [&_svg]:size-3.5"
+      {(toolbarStatus || findQuery !== undefined || (blocked.count > 0 && !showRemote)) && (
+        <div
+          className={cn(
+            "mb-3 flex flex-wrap items-center justify-between gap-2",
+            toolbarStatus && "rounded-lg border border-brand/20 bg-brand-soft/60 px-3 py-2 text-sm"
+          )}
         >
-          <ImageOff />
-          {uiText("显示远程图片")}
-        </Button>
+          {toolbarStatus}
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
+            {toolbarActions}
+            {blocked.count > 0 && !showRemote && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => setShowRemote(true)}
+                className="h-8 gap-1.5 border-warning-border bg-warning-soft px-2 text-xs text-warning-strong shadow-none hover:border-warning/50 hover:bg-warning-soft hover:text-warning-strong [&_svg]:size-3.5"
+              >
+                <ImageOff />
+                {uiText("显示远程图片")}
+              </Button>
+            )}
+            {findQuery !== undefined &&
+              (finding ? (
+                <DeferredBodyFind
+                  frameRef={iframeRef}
+                  initial={findQuery}
+                  terms={findTerms}
+                  onClose={() => {
+                    setFinding(false)
+                    window.requestAnimationFrame(() =>
+                      findTrigger.current?.focus({ preventScroll: true })
+                    )
+                  }}
+                />
+              ) : (
+                <Button
+                  ref={findTrigger}
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  className="h-8 gap-1.5 border-border/80 bg-card px-2 text-xs text-muted-foreground hover:border-brand/30 hover:bg-brand-soft hover:text-brand-strong [&_svg]:size-3.5"
+                  onClick={() => setFinding(true)}
+                >
+                  <Search className="size-3.5" />
+                  {uiText("查找正文")}
+                </Button>
+              ))}
+          </div>
+        </div>
       )}
-      {findQuery !== undefined &&
-        (finding ? (
-          <DeferredBodyFind
-            frameRef={iframeRef}
-            initial={findQuery}
-            terms={findTerms}
-            onClose={() => {
-              setFinding(false)
-              window.requestAnimationFrame(() =>
-                findTrigger.current?.focus({ preventScroll: true })
-              )
-            }}
-          />
-        ) : (
-          <Button
-            ref={findTrigger}
-            type="button"
-            variant="ghost"
-            size="sm"
-            className="mb-3 h-8 gap-1.5 border-border/80 bg-card px-2 text-xs text-muted-foreground hover:border-brand/30 hover:bg-brand-soft hover:text-brand-strong [&_svg]:size-3.5"
-            onClick={() => setFinding(true)}
-          >
-            <Search className="size-3.5" />
-            {uiText("查找正文")}
-          </Button>
-        ))}
       <iframe
         ref={iframeRef}
         data-blue-mail-i18n-ignore

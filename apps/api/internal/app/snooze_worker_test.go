@@ -535,3 +535,79 @@ func TestSnoozeWorkerMissingDestinationDoesNotStarveBatch(t *testing.T) {
 		t.Fatal("did not retry after inbox recovery")
 	}
 }
+
+func TestSnoozeWorkerRejectsInvalidInbox(t *testing.T) {
+	for _, reason := range []string{"current folder", "external mirror", "trash role"} {
+		t.Run(reason, func(t *testing.T) {
+			a, user, mb := snoozeFixture(t)
+			ctx := t.Context()
+			inbox := reconcileTestFolder(t, a, mb.ID, "Inbox", "")
+			id := insertPaginationTestMessage(t, a, mb, inbox, a.now(), false)
+			due := a.now().Add(time.Hour)
+			s, err := a.snoozeMessage(ctx, user.ID, id, due)
+			if err != nil {
+				t.Fatal(err)
+			}
+			switch reason {
+			case "current folder":
+				if _, err := a.db.Exec("DELETE FROM folders WHERE id=?", inbox); err != nil {
+					t.Fatal(err)
+				}
+				_, err = a.db.Exec("UPDATE folders SET name='Inbox' WHERE id=?", s.FolderID)
+			case "external mirror":
+				insertUIDValidityRescanAccount(t, a, "external", user.ID, mb.ID)
+				reconcileTestState(t, a, "external", "INBOX", inbox, 1)
+			case "trash role":
+				_, err = a.db.Exec("UPDATE folders SET role='trash' WHERE id=?", inbox)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			events, stop := a.subscribeSyncEvents(user.ID)
+			defer stop()
+			checkNotifications := func(want int) {
+				t.Helper()
+				var n int
+				if err := a.db.QueryRow("SELECT COUNT(*) FROM user_notifications WHERE user_id=? AND type='mail.snooze_due'", user.ID).Scan(&n); err != nil || n != want {
+					t.Fatalf("notifications=%d want=%d err=%v", n, want, err)
+				}
+			}
+			a.setNow(func() time.Time { return due })
+			if err := a.processDueSnoozes(ctx); err != nil {
+				t.Fatal(err)
+			}
+			checkNotifications(0)
+			if len(events) != 0 || messageFolderID(t, a, id) != s.FolderID {
+				t.Errorf("invalid destination triggered a move or sync event (events=%d)", len(events))
+			}
+			if _, err := a.restoreSnoozeIfVersion(ctx, user.ID, id, time.Time{}, s.Version); !errors.Is(err, errSnoozeFolder) {
+				t.Errorf("manual restore with invalid Inbox: %v", err)
+			}
+			retry := due.Add(time.Minute)
+			var wake, next, lease string
+			if err := a.db.QueryRow("SELECT wake_at,next_attempt_at,lease_until FROM message_snoozes WHERE message_id=? AND version=?", id, s.Version).Scan(&wake, &next, &lease); err != nil || wake != s.Until || next != queueTimestamp(retry) || lease != "" {
+				t.Fatalf("wake=%s next=%s lease=%s err=%v", wake, next, lease, err)
+			}
+
+			// Make a different local Inbox available before the retry deadline.
+			if _, err := a.db.Exec("UPDATE folders SET name='Renamed' WHERE mailbox_id=? AND name='Inbox'", mb.ID); err != nil {
+				t.Fatal(err)
+			}
+			replacement := reconcileTestFolder(t, a, mb.ID, "Inbox", "")
+			if err := a.processDueSnoozes(ctx); err != nil {
+				t.Fatal(err)
+			}
+			checkSnoozeCount(t, a, 1)
+			a.setNow(func() time.Time { return retry })
+			if err := a.processDueSnoozes(ctx); err != nil {
+				t.Fatal(err)
+			}
+			checkSnoozeCount(t, a, 0)
+			checkNotifications(1)
+			if messageFolderID(t, a, id) != replacement || len(events) != 1 {
+				t.Fatal("retry did not restore to the replacement Inbox exactly once")
+			}
+		})
+	}
+}

@@ -130,6 +130,7 @@ export function applyTheme(dark: boolean, animated = false) {
 const APPEARANCE_KEY = "blue-mail:appearance"
 export const palettes = [
   "blue",
+  "ultramarine",
   "matcha",
   "fuji",
   "kaki",
@@ -253,7 +254,7 @@ export function syncThemePreferences(sync: Sync = {}) {
 type AppearanceListener = (next: ReturnType<typeof getThemePreferences>) => void
 const watchers = new Set<{ onChange?: AppearanceListener }>()
 
-// 全局效果与个人中心选择器共用一次存储读取与根元素更新。邮件页自行管理深色开关，
+// 全局效果与外观选择器共用一次存储读取与根元素更新。
 // 只有同步完整偏好的订阅者存在时才跟随其他标签页的深色设置。
 function syncAppearance(sync: Sync) {
   let next: ReturnType<typeof getThemePreferences> | undefined

@@ -63,10 +63,18 @@ func containsFoldBytes(data, needle []byte) bool {
 	return indexFoldBytes(data, needle) >= 0
 }
 
+// Compare the same metadata used when storing a MIME part. A download and
+// an inline image can share both filename and bytes.
+type legacyAttachmentKey struct {
+	filename  string
+	mediaType string
+	size      int64
+}
+
 type legacyAttachmentRow struct {
 	id          string
-	filename    string
-	size        int64
+	key         legacyAttachmentKey
+	contentType string // original database value for the conditional update
 	storagePath string
 	used        bool
 }
@@ -189,8 +197,7 @@ func (a *App) restoreImageBody(ctx context.Context, item legacyInlineImageRow, b
 }
 
 // attachmentFileMatchesBytes 比对磁盘上的附件与刚从原文解出的字节。
-// 迁移的候选只能按 filename+size 缩小范围（旧库没有 content_id），
-// 同名同大小的两张内嵌图必须再比内容才不会张冠李戴。
+// 文件名、媒体类型和大小都匹配时，仍需比对内容以区分不同图片。
 // 路径先过附件根目录校验：数据库里的路径写脏时不能拿来做任意文件读取。
 func (a *App) attachmentFileMatchesBytes(storagePath string, want []byte) (bool, error) {
 	root := filepath.Join(a.config().DataDir, "attachments")
@@ -230,7 +237,7 @@ func (a *App) attachmentFileMatchesBytes(storagePath string, want []byte) (bool,
 //  2. attachments 表没有 content_id，阅读器无法把 cid 映射到具体附件。
 //
 // 只处理 raw_path 非空且有附件的邮件：重新解析原始 MIME，把 body_html 换回
-// 保留 cid 的版本，并按 filename+size 给缺失 content_id 的附件行补值。
+// 保留 cid 的版本，并给元数据和内容都匹配的附件行补全 content_id。
 // marker 写入后不再执行；单封坏信只跳过该封，不阻塞启动。
 func (a *App) migrateInlineImageContentIDs(ctx context.Context) error {
 	var marker string
@@ -302,7 +309,7 @@ func (a *App) migrateInlineImageContentIDs(ctx context.Context) error {
 		if !containsFoldBytes(raw, contentIDHeaderName) {
 			continue
 		}
-		parsed, attachments, err := a.parseMaildirMessage(raw, "")
+		parsed, err := a.imageRepairParts(raw, mimeHTMLWithCID)
 		if err != nil {
 			// 文件读得到、但 MIME 解析不了：重试也不会变好，因此不拦 marker，
 			// 但必须留痕——以前这里静默 continue，那封信的内嵌图修不回来也
@@ -313,7 +320,7 @@ func (a *App) migrateInlineImageContentIDs(ctx context.Context) error {
 			}
 			continue
 		}
-		attRows, err := a.db.QueryContext(ctx, `SELECT id,filename,size_bytes,storage_path,COALESCE(content_id,'') FROM attachments WHERE message_id=?`, item.id)
+		attRows, err := a.db.QueryContext(ctx, `SELECT id,filename,size_bytes,content_type,storage_path,COALESCE(content_id,'') FROM attachments WHERE message_id=?`, item.id)
 		if err != nil {
 			return err
 		}
@@ -322,10 +329,11 @@ func (a *App) migrateInlineImageContentIDs(ctx context.Context) error {
 		for attRows.Next() {
 			var row legacyAttachmentRow
 			var contentID string
-			if err := attRows.Scan(&row.id, &row.filename, &row.size, &row.storagePath, &contentID); err != nil {
+			if err := attRows.Scan(&row.id, &row.key.filename, &row.key.size, &row.contentType, &row.storagePath, &contentID); err != nil {
 				attRows.Close()
 				return err
 			}
+			row.key.mediaType = safeOutboundAttachmentContentType(row.contentType)
 			if contentID == "" {
 				existing = append(existing, row)
 			} else {
@@ -338,10 +346,10 @@ func (a *App) migrateInlineImageContentIDs(ctx context.Context) error {
 			return err
 		}
 		attRows.Close()
-		findMatch := func(rows []legacyAttachmentRow, name string, decoded []byte) int {
+		findMatch := func(rows []legacyAttachmentRow, key legacyAttachmentKey, decoded []byte) *legacyAttachmentRow {
 			for i := range rows {
 				row := &rows[i]
-				if row.used || row.filename != name || row.size != int64(len(decoded)) {
+				if row.used || row.key != key {
 					continue
 				}
 				same, err := a.attachmentFileMatchesBytes(row.storagePath, decoded)
@@ -350,12 +358,12 @@ func (a *App) migrateInlineImageContentIDs(ctx context.Context) error {
 				}
 				if same {
 					row.used = true
-					return i
+					return row
 				}
 			}
-			return -1
+			return nil
 		}
-		for _, attachment := range attachments {
+		for _, attachment := range parsed.Attachments {
 			if len(existing) == 0 {
 				break
 			}
@@ -371,20 +379,24 @@ func (a *App) migrateInlineImageContentIDs(ctx context.Context) error {
 				}
 				continue
 			}
-			name := sanitizeAttachmentFilename(attachment.Filename)
+			key := legacyAttachmentKey{
+				filename:  sanitizeAttachmentFilename(attachment.Filename),
+				mediaType: safeOutboundAttachmentContentType(attachment.ContentType),
+				size:      int64(len(decoded)),
+			}
 			// Consume matches from a previous run first. Different CIDs can
 			// have the same filename and bytes (for example repeated logos).
-			if findMatch(assigned[strings.ToLower(contentID)], name, decoded) >= 0 {
+			if findMatch(assigned[strings.ToLower(contentID)], key, decoded) != nil {
 				continue
 			}
-			i := findMatch(existing, name, decoded)
-			if i < 0 {
+			match := findMatch(existing, key, decoded)
+			if match == nil {
 				continue
 			}
 			result, err := a.db.ExecContext(ctx, `UPDATE attachments SET content_id=?
-				WHERE id=? AND message_id=? AND storage_path=? AND COALESCE(content_id,'')=''
+				WHERE id=? AND message_id=? AND storage_path=? AND content_type=? AND COALESCE(content_id,'')=''
 				AND EXISTS (SELECT 1 FROM messages WHERE id=? AND raw_path=? AND updated_at=?)`,
-				contentID, existing[i].id, item.id, existing[i].storagePath, item.id, item.rawPath, item.updatedAt)
+				contentID, match.id, item.id, match.storagePath, match.contentType, item.id, item.rawPath, item.updatedAt)
 			if err != nil {
 				return err
 			}
@@ -394,11 +406,11 @@ func (a *App) migrateInlineImageContentIDs(ctx context.Context) error {
 			}
 			updatedAttachments += int(n)
 		}
-		refs := cidReferencesInHTML(parsed.BodyHTML)
+		refs := cidReferencesInHTML(parsed.HTML)
 		if len(refs) == 0 {
 			continue
 		}
-		n, err := a.restoreImageBody(ctx, item, parsed.BodyHTML, now, refs)
+		n, err := a.restoreImageBody(ctx, item, parsed.HTML, now, refs)
 		if err != nil {
 			return err
 		}

@@ -1,6 +1,4 @@
 import * as React from "react"
-import { Input } from "@/components/ui/input"
-import { SidebarMenuButton } from "@/components/ui/sidebar"
 import { ScrollArea } from "@/components/ui/scroll-area"
 import {
   Check,
@@ -10,7 +8,6 @@ import {
   RefreshCcw,
   Mail,
   MailOpen,
-  Plus,
 } from "lucide-react"
 import { Checkbox } from "@/components/ui/checkbox"
 import { Button } from "@/components/ui/button"
@@ -121,6 +118,51 @@ export function ReaderEmptyState({ text }: { text: string }) {
         </div>
         <p className="text-sm font-medium text-muted-foreground">{text}</p>
       </div>
+    </div>
+  )
+}
+
+export function MailReaderScrollArea({
+  messageKey,
+  children,
+}: {
+  messageKey: string
+  children: React.ReactNode
+}) {
+  const root = React.useRef<HTMLDivElement>(null)
+  React.useLayoutEffect(() => {
+    const viewport = root.current?.querySelector<HTMLElement>("[data-radix-scroll-area-viewport]")
+    if (viewport) viewport.scrollTop = viewport.scrollLeft = 0
+  }, [messageKey])
+  return (
+    <ScrollArea ref={root} className="min-h-0 flex-1">
+      {children}
+    </ScrollArea>
+  )
+}
+
+export function MailReader({
+  messageKey,
+  header,
+  children,
+}: {
+  messageKey: string
+  header: React.ReactNode
+  children: React.ReactNode
+}) {
+  const headerRef = React.useRef<HTMLDivElement>(null)
+  React.useLayoutEffect(() => {
+    if (headerRef.current) headerRef.current.scrollTop = 0
+  }, [messageKey])
+  return (
+    <div className="@container/reader flex h-full min-h-0 flex-col bg-background">
+      <div
+        ref={headerRef}
+        className="max-h-[50%] shrink-0 overflow-y-auto border-b border-border/80 bg-card p-4 @lg/reader:px-6 @lg/reader:py-5"
+      >
+        {header}
+      </div>
+      <MailReaderScrollArea messageKey={messageKey}>{children}</MailReaderScrollArea>
     </div>
   )
 }
@@ -307,74 +349,6 @@ export function MailPagination({
         </div>
       </div>
     </div>
-  )
-}
-
-export function NewLabelButton({
-  collapsed,
-  pending,
-  onCreate,
-  editing,
-  onEditingChange,
-  onExpand,
-}: {
-  collapsed: boolean
-  pending: boolean
-  onCreate: (name: string) => void
-  editing?: boolean
-  onEditingChange?: (v: boolean) => void
-  onExpand?: () => void
-}) {
-  useUiLanguage()
-
-  const [internalEditing, setInternalEditing] = React.useState(false)
-  const isEditing = editing ?? internalEditing
-  const setEditingState = onEditingChange ?? setInternalEditing
-  const [value, setValue] = React.useState("")
-  if (collapsed) {
-    return (
-      <SidebarMenuButton
-        className="justify-center px-0"
-        onClick={() => {
-          setEditingState(true)
-          onExpand?.()
-        }}
-      >
-        <Plus className="h-4 w-4" />
-      </SidebarMenuButton>
-    )
-  }
-  if (isEditing) {
-    return (
-      <form
-        className="px-2 py-1"
-        onSubmit={(event) => {
-          event.preventDefault()
-          const name = value.trim()
-          if (!name) return
-          onCreate(name)
-          setValue("")
-          setEditingState(false)
-        }}
-      >
-        <Input
-          autoFocus
-          value={value}
-          onChange={(event) => setValue(event.target.value)}
-          onBlur={() => {
-            if (!value.trim()) setEditingState(false)
-          }}
-          placeholder={uiText("新建标签")}
-          disabled={pending}
-        />
-      </form>
-    )
-  }
-  return (
-    <SidebarMenuButton className="text-muted-foreground" onClick={() => setEditingState(true)}>
-      <Plus className="h-4 w-4" />
-      <span>{uiText("新建标签")}</span>
-    </SidebarMenuButton>
   )
 }
 

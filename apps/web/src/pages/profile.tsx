@@ -19,7 +19,6 @@ import {
   Contact,
   KeyRound,
   Laptop,
-  LogOut,
   Mail,
   PanelLeftClose,
   PanelLeftOpen,
@@ -40,21 +39,20 @@ import {
 } from "@/lib/sidebar-width"
 import { patchMe, useMe } from "@/hooks/use-me"
 import { hasAdminAccess, hasPermission } from "@/lib/permissions"
-import { useLogout } from "@/hooks/use-logout"
 import { usePageVisible } from "@/hooks/use-page-visible"
 import { useIsMobile } from "@/hooks/use-mobile"
 import { newPasswordProblem, validatePasswordConfirm } from "@/lib/validation"
 import { Button } from "@/components/ui/button"
-import { AppearancePicker } from "@/components/ui/appearance-picker"
+import { SidebarAccountActions } from "@/components/sidebar-account-actions"
 import { AccountHeader } from "@/components/account-header"
 import { Sheet, SheetContent, SheetTitle, SheetTrigger } from "@/components/ui/sheet"
 import { Skeleton } from "@/components/ui/skeleton"
-import { Separator } from "@/components/ui/separator"
 import { ScrollArea } from "@/components/ui/scroll-area"
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@/components/ui/resizable"
 import {
   Sidebar,
   SidebarContent,
+  SidebarFooter,
   SidebarGroup,
   SidebarGroupContent,
   SidebarGroupLabel,
@@ -548,7 +546,6 @@ export function ProfilePage() {
     )
   }, [location, navigate, params, qc])
 
-  const logout = useLogout()
   async function copy(text: string) {
     const ok = await copyToClipboard(text)
     toast({ title: uiText(ok ? "已复制" : "复制失败，请手动选择文本") })
@@ -632,47 +629,33 @@ export function ProfilePage() {
           </SidebarGroupContent>
         </SidebarGroup>
       </SidebarContent>
-      <div
-        className={cn("mt-auto border-t p-2", sidebarCollapsed ? "flex flex-col items-center" : "")}
-      >
-        <Button
-          type="button"
-          variant="ghost"
-          size={sidebarCollapsed ? "icon" : "sm"}
-          className={cn(
-            "h-9 gap-3 text-sm text-muted-foreground hover:bg-destructive/10 hover:text-destructive dark:hover:text-rose-300",
-            !sidebarCollapsed && "w-full justify-start"
-          )}
-          aria-label={sidebarCollapsed ? uiText("退出登录") : undefined}
-          title={sidebarCollapsed ? uiText("退出登录") : undefined}
-          onClick={logout}
-        >
-          <LogOut className="h-4 w-4" />
-          {!sidebarCollapsed && <span>{uiText("退出登录")}</span>}
-        </Button>
-        {!isMobile && (
-          <>
-            <Separator className="my-2" />
-            <Button
-              type="button"
-              variant="ghost"
-              size={sidebarCollapsed ? "icon" : "sm"}
-              className={cn("h-9 gap-3 text-sm", !sidebarCollapsed && "w-full justify-start")}
-              aria-label={sidebarCollapsed ? uiText("展开侧栏") : undefined}
-              aria-expanded={!sidebarCollapsed}
-              aria-keyshortcuts="Control+b Meta+b"
-              onClick={toggleSidebar}
-            >
-              {sidebarCollapsed ? (
-                <PanelLeftOpen className="h-4 w-4" />
-              ) : (
-                <PanelLeftClose className="h-4 w-4" />
-              )}
-              {!sidebarCollapsed && <span>{uiText("收起侧栏")}</span>}
-            </Button>
-          </>
+      <SidebarFooter
+        className={cn(
+          "shrink-0 gap-1 border-t pb-[max(0.5rem,env(safe-area-inset-bottom))]",
+          sidebarCollapsed && "items-center"
         )}
-      </div>
+      >
+        {!isMobile && (
+          <Button
+            type="button"
+            variant="ghost"
+            size={sidebarCollapsed ? "icon" : "sm"}
+            className={cn("h-9 gap-3 text-sm", !sidebarCollapsed && "w-full justify-start")}
+            aria-label={sidebarCollapsed ? uiText("展开侧栏") : undefined}
+            aria-expanded={!sidebarCollapsed}
+            aria-keyshortcuts="Control+b Meta+b"
+            onClick={toggleSidebar}
+          >
+            {sidebarCollapsed ? (
+              <PanelLeftOpen className="h-4 w-4" />
+            ) : (
+              <PanelLeftClose className="h-4 w-4" />
+            )}
+            {!sidebarCollapsed && <span>{uiText("收起侧栏")}</span>}
+          </Button>
+        )}
+        <SidebarAccountActions collapsed={sidebarCollapsed} />
+      </SidebarFooter>
     </Sidebar>
   )
 
@@ -694,13 +677,12 @@ export function ProfilePage() {
                   aria-describedby={undefined}
                 >
                   <SheetTitle className="sr-only">{uiText("个人中心导航")}</SheetTitle>
-                  <div className="h-svh pb-[env(safe-area-inset-bottom)]">{sidebarContent}</div>
+                  <div className="h-svh">{sidebarContent}</div>
                 </SheetContent>
               </Sheet>
               <div className="min-w-0 flex-1 truncate text-lg font-semibold tracking-tight">
                 {uiText(tabs[tab].label)}
               </div>
-              <AppearancePicker />
               <Button
                 type="button"
                 variant="ghost"
@@ -749,7 +731,6 @@ export function ProfilePage() {
                     <div className="text-xl font-semibold tracking-tight">
                       {uiText(tabs[tab].label)}
                     </div>
-                    <AppearancePicker />
                   </div>
                 </header>
                 <ScrollArea className="min-h-0 flex-1">
@@ -931,10 +912,14 @@ export function ProfilePage() {
           onAllowedMailboxChange={setAllowedMailboxId}
         />
       )
-    if (tab === "stats")
+    if (tab === "stats") {
+      // 访问被撤销或邮箱已移除时，不再展示该邮箱的缓存报告。
+      const status = stats.error instanceof ApiError ? stats.error.status : 0
+      const hasTransientError =
+        stats.isRefetchError && ([0, 408, 429].includes(status) || status >= 500)
       return (
         <StatsSection
-          stats={stats.data}
+          stats={!stats.isError || hasTransientError ? stats.data : undefined}
           loading={stats.isPending}
           failed={stats.isError}
           mailboxes={mailboxes.data?.items || []}
@@ -946,6 +931,7 @@ export function ProfilePage() {
           onCleanup={(payload) => {
             if (
               canOrganizeMail &&
+              !stats.isError &&
               payload.mailboxId === statsMailbox?.id &&
               !qc.isMutating(cleanupWrites)
             )
@@ -953,6 +939,7 @@ export function ProfilePage() {
           }}
         />
       )
+    }
     return (
       <ProfileOverview
         user={user!}

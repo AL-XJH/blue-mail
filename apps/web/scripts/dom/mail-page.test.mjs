@@ -404,7 +404,200 @@ test("a mailbox lookup failure offers retry before showing the no-mailbox state"
   assert.ok(document.body.textContent.includes("还没有可用邮箱"))
 })
 
+for (const desktop of [true, false]) {
+  test(
+    "folder and label creation use accessible sidebar controls on " +
+      (desktop ? "desktop" : "mobile"),
+    async (t) => {
+      const folder = { id: "projects", name: "Projects", role: "", unreadCount: 0, totalCount: 0 }
+      t.mock.method(api, "createFolder", async ({ name }) => {
+        if (name === "拒绝创建") throw new Error("Folder creation rejected")
+        return { id: "created-folder", name }
+      })
+      const rename = t.mock.method(api, "renameFolder", async (id, name) => ({ id, name }))
+      t.mock.method(api, "createLabel", async ({ mailboxId, name }) => ({
+        id: "created-label",
+        mailboxId,
+        name,
+      }))
+      await mountMail(t, {
+        desktop,
+        permissions: ["mail.messages.organize", "mail.labels.manage"],
+        mailboxes: async () => ({ items: [{ id: "box", userId: "u", address: "me@example.org" }] }),
+        folders: async () => ({ items: [folder] }),
+      })
+      if (!desktop) await click(document.querySelector('[aria-label="打开导航"]'))
+      const folderTitle = button("文件夹")
+      const folderMenu = () => document.querySelector('[role="menu"][aria-label="文件夹操作"]')
+      const menuLabels = () =>
+        [...folderMenu().querySelectorAll('[role="menuitem"]')].map((el) => el.textContent)
+      const key = (node, name, shiftKey = false) =>
+        act(async () =>
+          node.dispatchEvent(
+            new window.KeyboardEvent("keydown", {
+              key: name,
+              shiftKey,
+              bubbles: true,
+              cancelable: true,
+            })
+          )
+        )
+      if (desktop) {
+        const rightClick = (node) =>
+          act(async () =>
+            node.dispatchEvent(
+              new window.MouseEvent("contextmenu", { bubbles: true, cancelable: true })
+            )
+          )
+        await rightClick(folderTitle)
+        await waitForMailPage(folderMenu)
+        assert.deepEqual(menuLabels(), ["新建"])
+        await click(folderMenu().querySelector('[role="menuitem"]'))
+        assert.equal(document.querySelector('[role="dialog"] form label').textContent, "文件夹名称")
+        await click(button("取消"))
+        await waitForMailPage(() => !document.querySelector('[role="dialog"] form'))
+
+        const row = document.querySelector('[data-touch-folder="projects"] button')
+        await rightClick(row)
+        await waitForMailPage(folderMenu)
+        assert.deepEqual(menuLabels(), ["打开", "刷新", "重命名", "新建", "删除"])
+        await key(document.activeElement, "Escape")
+        await act(async () => row.focus())
+        await key(row, "F10", true)
+        await waitForMailPage(folderMenu)
+        assert.equal(document.activeElement.textContent, "打开")
+        await key(document.activeElement, "Escape")
+        assert.equal(document.activeElement, row)
+        await key(row, "ContextMenu")
+        await waitForMailPage(folderMenu)
+        await click(
+          [...folderMenu().querySelectorAll('[role="menuitem"]')].find(
+            (item) => item.textContent === "重命名"
+          )
+        )
+        const field = document.querySelector('[role="dialog"] form input')
+        assert.equal(field.value, "Projects")
+        await input(field, " Renamed project ")
+        await click(button("保存"))
+        await waitForMailPage(() => !document.querySelector('[role="dialog"] form'))
+        assert.deepEqual(rename.mock.calls.map((call) => call.arguments), [
+          ["projects", "Renamed project", "box"],
+        ])
+      } else {
+        const touch = (type, touches) =>
+          act(async () => {
+            const event = new window.Event(type, { bubbles: true, cancelable: true })
+            Object.defineProperty(event, "touches", { value: touches })
+            folderTitle.dispatchEvent(event)
+          })
+        await touch("touchstart", [{ clientX: 40, clientY: 90 }])
+        await act(async () => new Promise((resolve) => window.setTimeout(resolve, 470)))
+        await touch("touchend", [])
+        await waitForMailPage(folderMenu)
+        assert.deepEqual(menuLabels(), ["新建"])
+        await key(document.activeElement, "Escape")
+        await waitForMailPage(() => !folderMenu())
+      }
+      for (const [label, name, create] of [
+        ["新建标签", "新标签", api.createLabel],
+        ["新建文件夹", "新项目", api.createFolder],
+      ]) {
+        const trigger = document.querySelector('[aria-label="' + label + '"]')
+        assert.ok(trigger)
+        await act(async () => trigger.focus())
+        await click(trigger)
+        const field = document.querySelector('[role="dialog"] form input')
+        assert.ok(field)
+        assert.equal(document.activeElement, field)
+        await input(field, " " + name + " ")
+        await click(button("创建"))
+        await waitForMailPage(() => !document.querySelector('[role="dialog"] form'))
+        assert.deepEqual(
+          create.mock.calls.map(({ arguments: args }) => args),
+          [[{ mailboxId: "box", name }]]
+        )
+      }
+      // Creating a folder opens it and closes the mobile navigation sheet.
+      if (!desktop) await click(document.querySelector('[aria-label="打开导航"]'))
+      await click(document.querySelector('[aria-label="新建文件夹"]'))
+      const field = document.querySelector('[role="dialog"] form input')
+      await input(field, "拒绝创建")
+      await click(button("创建"))
+      await settle()
+      assert.equal(document.querySelector('[role="dialog"] form input'), field)
+      assert.equal(field.value, "拒绝创建")
+      assert.equal(button("创建").disabled, false)
+      assert.deepEqual(api.createFolder.mock.calls.at(-1).arguments, [
+        { mailboxId: "box", name: "拒绝创建" },
+      ])
+    }
+  )
+}
+
 for (const view of ["scheduled", "sendQueue"]) {
+  test(view + " keeps the reader and cached data when selecting A, B, A", async (t) => {
+    const scheduled = view === "scheduled"
+    const items = ["a", "b"].map((id) => ({
+      id,
+      mailboxId: "box",
+      subject: "Task " + id,
+      status: scheduled ? "pending" : "queued",
+      source: "webmail",
+      snippet: "Preview " + id,
+      recipients: [id + "@example.test"],
+      to: [id + "@example.test"],
+      createdAt: "2026-01-01T00:00:00Z",
+      sendAt: "2026-01-02T00:00:00Z",
+    }))
+    const detailRequest = t.mock.method(api, "message", async () => assert.fail("message detail"))
+    const auditRequest = t.mock.method(api, "sendQueueAudit", async () => assert.fail("timeline"))
+    await mountMail(t, {
+      view,
+      desktop: true,
+      permissions: ["mail.messages.send", "mail.messages.schedule"],
+      mailboxes: async () => ({
+        items: [{ id: "box", userId: "u", address: "me@example.org" }],
+      }),
+      [scheduled ? "scheduledSends" : "sendQueue"]: async () => ({ items, total: items.length }),
+    })
+    const row = (id) => document.querySelector('[data-mail-row-id="' + id + '"]')
+    await waitForMailPage(() => row("a"))
+    const list = document.querySelector("[data-mail-list]")
+    const requests = api[scheduled ? "scheduledSends" : "sendQueue"].mock.callCount()
+    const reader = document.querySelector("[data-mail-reader]")
+    assert.ok(reader)
+    const selector = '[data-mail-skeleton], .skeleton-shimmer, .route-loading, #bm-startup'
+    let flashed = false
+    const observer = new window.MutationObserver((entries) => {
+      for (const entry of entries) {
+        for (const node of entry.addedNodes) {
+          if (node.matches?.(selector) || node.querySelector?.(selector)) flashed = true
+        }
+      }
+    })
+    observer.observe(document.getElementById("root"), { childList: true, subtree: true })
+    t.after(() => observer.disconnect())
+    let body
+    for (const id of ["a", "b", "a"]) {
+      await click(row(id))
+      assert.equal(document.querySelector("[data-mail-reader]"), reader)
+      assert.equal(document.querySelector("[data-mail-list]"), list)
+      assert.equal(reader.querySelector("h2")?.textContent, "Task " + id)
+      assert.ok(reader.textContent.includes(id + "@example.test"))
+      const viewport = reader.querySelector("[data-radix-scroll-area-viewport]")
+      assert.ok(viewport)
+      body ??= viewport
+      assert.equal(viewport, body)
+      assert.equal(reader.querySelector(selector), null)
+    }
+    assert.equal(flashed, false)
+    assert.equal(api[scheduled ? "scheduledSends" : "sendQueue"].mock.callCount(), requests)
+    assert.equal(detailRequest.mock.callCount(), 0)
+    assert.equal(auditRequest.mock.callCount(), 0)
+    assert.ok(button(scheduled ? "取消发送" : "取消任务"))
+    assert.ok(reader.textContent.includes(scheduled ? "计划发送时间" : "投递次数"))
+  })
+
   for (const desktop of [false, true]) {
     test(
       view +

@@ -70,14 +70,28 @@ async function openComposer(t, overrides = {}) {
     onSent: t.mock.fn(),
     ...overrides,
   }
-  await act(async () =>
-    root.render(createElement(QueryClientProvider, { client }, createElement(ComposeDialog, props)))
-  )
+  const rerender = (changes) =>
+    act(async () =>
+      root.render(
+        createElement(
+          QueryClientProvider,
+          { client },
+          createElement(ComposeDialog, { ...props, ...changes })
+        )
+      )
+    )
+  await rerender()
   const runTimers = () =>
     act(async () => {
       for (const [id, fn] of [...timers]) if (timers.delete(id)) fn()
     })
-  return { props, client, runTimers, subject: document.querySelector('input[name="subject"]') }
+  return {
+    props,
+    client,
+    runTimers,
+    rerender,
+    subject: document.querySelector('input[name="subject"]'),
+  }
 }
 
 test("the schedule form loads on demand, preserves the draft on failure, and restores focus", async (t) => {
@@ -138,6 +152,79 @@ test("failed close cannot silently retry an autosave under the discard dialog", 
   assert.equal(save.mock.callCount(), 1)
   await click(button("仍然关闭"))
   assert.deepEqual(props.onOpenChange.mock.calls[0].arguments, [false])
+})
+
+for (const discard of [true, false]) {
+  test(`restored draft permission waits for the discard decision (discard=${discard})`, async (t) => {
+    const save = t.mock.method(api, "saveDraft", async (payload) => ({
+      ...payload,
+      id: "saved",
+      folder: "Drafts",
+      imapModseq: 1,
+      bodyText: payload.text,
+    }))
+    const { props, subject, rerender, runTimers } = await openComposer(t, {
+      canManageDrafts: false,
+    })
+    await input(subject, "unsaved subject")
+    await click(button("取消"))
+    const confirm = button("仍然关闭")
+    assert.ok(confirm)
+
+    await rerender({ canManageDrafts: true })
+    await runTimers()
+    assert.equal(save.mock.callCount(), 0)
+    assert.ok(unloadBlocked())
+
+    const cancel = [...confirm.form.querySelectorAll("button")].find(
+      (item) => item.textContent === "取消"
+    )
+    await click(discard ? confirm : cancel)
+    await runTimers()
+    assert.equal(props.onOpenChange.mock.callCount(), Number(discard))
+    assert.equal(save.mock.callCount(), Number(!discard))
+    if (!discard) {
+      assert.equal(subject.value, "unsaved subject")
+      assert.equal(save.mock.calls[0].arguments[0].subject, "unsaved subject")
+      assert.equal(unloadBlocked(), false)
+    }
+  })
+}
+
+test("a draft save awaiting its schedule check cannot write during discard confirmation", async (t) => {
+  const gate = Promise.withResolvers()
+  const schedules = t.mock.method(api, "scheduledSends", () => gate.promise)
+  const save = t.mock.method(api, "saveDraft", async (payload) => ({
+    ...payload,
+    id: "draft",
+    folder: "Drafts",
+    imapModseq: 2,
+    bodyText: payload.text,
+  }))
+  const { subject, rerender, runTimers } = await openComposer(t, {
+    canSchedule: true,
+    draft: { key: "draft", id: "draft", mailboxId: "box", imapModseq: 1 },
+  })
+  await input(subject, "waiting for schedule check")
+  await runTimers()
+  assert.equal(schedules.mock.callCount(), 1)
+
+  await rerender({ canManageDrafts: false })
+  await click(button("取消"))
+  const confirm = button("仍然关闭")
+  assert.ok(confirm)
+  await rerender({ canManageDrafts: true })
+  await act(async () => gate.resolve({ items: [] }))
+  await runTimers()
+  assert.equal(save.mock.callCount(), 0)
+  assert.ok(unloadBlocked())
+
+  await click(
+    [...confirm.form.querySelectorAll("button")].find((item) => item.textContent === "取消")
+  )
+  await runTimers()
+  assert.equal(save.mock.callCount(), 1)
+  assert.equal(save.mock.calls[0].arguments[0].subject, "waiting for schedule check")
 })
 
 test("slow manual save consumes old timers while later edits still schedule a follow-up", async (t) => {

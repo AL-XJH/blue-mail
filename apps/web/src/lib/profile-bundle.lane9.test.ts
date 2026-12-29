@@ -64,10 +64,10 @@ test(
     )
 
     const deferredSections = [
-      ["API tokens", "profile-api-tokens", { bytes: 12_000, files: 8 }],
-      ["mailbox rules", "profile-rules", { bytes: 18_000, files: 12 }],
+      ["API tokens", "profile-api-tokens-tab", { bytes: 12_000, files: 8 }],
+      ["mailbox rules", "profile-rules-tab", { bytes: 18_000, files: 12 }],
       ["statistics", "profile-stats-panel", { bytes: 8_000, files: 10 }],
-      ["contacts", "profile-contacts", { bytes: 13_000, files: 11 }],
+      ["contacts", "profile-contacts-tab", { bytes: 13_000, files: 11 }],
     ] as const
     for (const [label, name, budget] of deferredSections) {
       const key = "src/components/" + name + ".tsx"

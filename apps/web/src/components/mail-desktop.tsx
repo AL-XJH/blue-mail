@@ -66,7 +66,9 @@ export default function MailDesktop({
                 </ResizablePanel>
                 <ResizableHandle />
                 <ResizablePanel defaultSize="72%" minSize="44%">
-                  <section className="h-full min-h-0">{split.right}</section>
+                  <section data-mail-reader className="h-full min-h-0">
+                    {split.right}
+                  </section>
                 </ResizablePanel>
               </ResizablePanelGroup>
             ) : (

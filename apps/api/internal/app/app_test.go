@@ -1271,7 +1271,7 @@ func TestSeedWelcomeMessageLayout(t *testing.T) {
 		t.Fatal(err)
 	}
 	subject, plain, body, snippet := read(t)
-	if subject != "欢迎使用 LapisMail" || subject != tpl.Subject || plain != tpl.BodyText || snippet != snippetFrom(plain, "") || !strings.Contains(body, "#3730a3") {
+	if subject != "欢迎使用 LapisMail" || subject != tpl.Subject || plain != tpl.BodyText || snippet != snippetFrom(plain, "") || !strings.Contains(body, "#1d56d3") {
 		t.Fatal("welcome layout changed the subject, plain text or preview")
 	}
 	// The full welcome card with DNS definitions is used when the template is missing.

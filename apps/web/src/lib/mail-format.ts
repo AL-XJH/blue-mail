@@ -193,12 +193,6 @@ export function normalizeTranslationLanguage(language: Language) {
   return ""
 }
 
-export function translationTargetLabel(language: Language) {
-  if (language === "zh-CN") return "简体中文"
-  if (language === "zh-TW") return "繁體中文"
-  return "English"
-}
-
 export function cleanAccountName(name: string, email?: string) {
   const value = name.trim()
   if (!value || (email && value.toLowerCase() === email.toLowerCase()))

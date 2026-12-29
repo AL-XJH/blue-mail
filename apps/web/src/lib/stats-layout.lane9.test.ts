@@ -47,7 +47,11 @@ function gate() {
   return { promise, resolve }
 }
 
-async function openStats(t: TestContext, narrow: boolean) {
+async function openStats(
+  t: TestContext,
+  narrow: boolean,
+  error?: { request: number; code: number }
+) {
   const { chromium } = createRequire(import.meta.url)("playwright-core")
   const folder = narrow ? "设计" : longName
   const stats = mailboxStats(folder)
@@ -64,7 +68,7 @@ async function openStats(t: TestContext, narrow: boolean) {
     email: items[0].address,
     role: "user",
     limits: {},
-    permissions: ["mail.access", "mail.stats.view"],
+    permissions: ["mail.access", "mail.stats.view", "mail.messages.organize"],
   }
   const load = gate()
   const refresh = gate()
@@ -92,6 +96,10 @@ async function openStats(t: TestContext, narrow: boolean) {
               if (id === "work") {
                 const initial = requests.length === 1
                 await (initial ? load : refresh).promise
+                if (error && requests.length === error.request) {
+                  res.writeHead(error.code).end(JSON.stringify({ error: "unavailable" }))
+                  return
+                }
                 return send(initial ? stats : { ...stats, quotaBytes: 5 * mb, quotaUsedPct: 120 })
               }
             }
@@ -113,6 +121,69 @@ async function openStats(t: TestContext, narrow: boolean) {
   if (narrow) await page.addInitScript(() => localStorage.setItem("blue-mail:theme", "dark"))
   await page.goto(new URL("profile?tab=stats", server.resolvedUrls!.local[0]).href)
   return { page, load, refresh, requests, folder }
+}
+
+test(
+  "statistics retain the last report and selected metric when refreshing fails",
+  { skip: !process.env.CHROMIUM_PATH && "set CHROMIUM_PATH and NODE_PATH for browser tests" },
+  async (t) => {
+    const { page, load, refresh, requests } = await openStats(t, false, { request: 2, code: 429 })
+    load.resolve()
+    const main = page.getByRole("main")
+    const panel = main.locator("[data-stats-split]")
+    const metric = panel.getByRole("button", { name: "存储用量" })
+    await metric.click()
+    const quota = panel.locator("[data-read-state-card] + div")
+    await quota.getByText("75%", { exact: true }).waitFor()
+    const archive = main.getByRole("button", { name: /归档已读收件箱/ })
+    assert.equal(await archive.isEnabled(), true)
+
+    const reload = main.getByRole("button", { name: "刷新", exact: true })
+    await reload.click()
+    refresh.resolve()
+    await main.getByRole("alert").waitFor()
+    assert.equal(await panel.isVisible(), true)
+    assert.equal(await metric.getAttribute("aria-pressed"), "true")
+    assert.equal(await quota.getByText("75%", { exact: true }).isVisible(), true)
+    assert.equal(await archive.isEnabled(), false)
+    assert.match(await main.getByRole("alert").innerText(), /统计刷新失败，当前显示上次结果/)
+
+    await reload.click()
+    await quota.getByText("120%", { exact: true }).waitFor()
+    assert.equal(await main.getByRole("alert").count(), 0)
+    assert.equal(await metric.getAttribute("aria-pressed"), "true")
+    assert.equal(await archive.isEnabled(), true)
+    assert.deepEqual(requests, ["work", "work", "work"])
+  }
+)
+
+for (const error of [
+  { request: 1, code: 429 },
+  { request: 2, code: 404 },
+]) {
+  test(
+    error.request === 1
+      ? "initial statistics failure renders an error without a report"
+      : "removed mailbox hides its cached statistics",
+    { skip: !process.env.CHROMIUM_PATH && "set CHROMIUM_PATH and NODE_PATH for browser tests" },
+    async (t) => {
+      const { page, load, refresh, requests } = await openStats(t, false, error)
+      const main = page.getByRole("main")
+      const panel = main.locator("[data-stats-split]")
+      const reload = main.getByRole("button", { name: "刷新", exact: true })
+      load.resolve()
+      if (error.request === 2) {
+        await panel.waitFor()
+        await reload.click()
+      }
+      refresh.resolve()
+      const alert = main.getByRole("alert").filter({ hasText: "统计加载失败，请刷新重试" })
+      await alert.waitFor()
+      assert.equal(await panel.count(), 0)
+      assert.equal(await main.getByRole("button", { name: /归档已读收件箱/ }).count(), 0)
+      assert.equal(requests.length, error.request)
+    }
+  )
 }
 
 // Composite translucent badge fills over the actual card before comparing the text.

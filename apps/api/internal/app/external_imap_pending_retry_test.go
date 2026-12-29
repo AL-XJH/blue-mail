@@ -3,8 +3,14 @@ package app
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/emersion/go-imap/v2"
+	"github.com/emersion/go-imap/v2/imapclient"
 )
 
 // 同步里单封取信/解析/入库失败时，last_uid 仍然前进（不能一封坏信卡死后面
@@ -269,6 +275,115 @@ func TestExternalIMAPPendingFetchDroppedWhenMessageDeletedRemotely(t *testing.T)
 	}
 	if copies != 0 {
 		t.Fatalf("deleted remote message was re-imported %d times", copies)
+	}
+}
+
+func TestExternalIMAPPendingFetchUsesExactUID(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	a.updateConfig(func(c *Config) { c.ExternalIMAPMaxMessageMB = 1 })
+	_, mailbox := defaultAdminUserAndMailbox(t, a)
+	account := insertExternalIMAPPendingTestAccount(t, a, "ximap_pending_exact", mailbox.UserID, mailbox.ID)
+	trace := &remoteAttachmentTestTrace{}
+	client := newDeliveryIMAPClientWithOptions(t, imap.CapSet{imap.CapIMAP4rev1: {}, imap.CapUIDPlus: {}}, &imapclient.Options{DebugWriter: trace})
+	ctx := t.Context()
+	remote := &goExternalIMAPClient{client: client, headerOnly: true, maxMessageBytes: a.externalIMAPMaxMessageBytes()}
+	const folderName = "INBOX"
+	appendMessage := func(raw string) uint32 {
+		t.Helper()
+		cmd := client.Append(folderName, int64(len(raw)), nil)
+		if _, err := io.WriteString(cmd, raw); err != nil {
+			t.Fatal(err)
+		}
+		if err := cmd.Close(); err != nil {
+			t.Fatal(err)
+		}
+		data, err := cmd.Wait()
+		if err != nil || data.UID == 0 {
+			t.Fatalf("APPEND data=%v err=%v", data, err)
+		}
+		return uint32(data.UID)
+	}
+	raw := func(id string) string {
+		return submissionRaw("sender@example.test", "receiver@example.test", "<"+id+"@example.test>")
+	}
+	gone := appendMessage(raw("deleted"))
+	small := appendMessage(raw("small"))
+	large := appendMessage(raw("large") + strings.Repeat("x", 1<<20))
+	selected, err := client.Select(folderName, nil).Wait()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := remote.DeleteMessage(ctx, folderName, gone); err != nil {
+		t.Fatal(err)
+	}
+	local, err := a.ensureFolder(ctx, mailbox.ID, "Retry")
+	if err != nil {
+		t.Fatal(err)
+	}
+	folder := externalIMAPRemoteFolder{Name: folderName, UIDValidity: selected.UIDValidity}
+	now := a.now()
+	if err := a.saveExternalIMAPFolderState(ctx, account.ID, folderName, local, folder.UIDValidity, large, queueTimestamp(now)); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name                  string
+		uid, validity         uint32
+		imported, skipped     int
+		metadata, body, stale bool
+	}{
+		{name: "deleted", uid: gone, validity: folder.UIDValidity, skipped: 1, metadata: true},
+		{name: "present", uid: small, validity: folder.UIDValidity, imported: 1, metadata: true, body: true},
+		{name: "oversized", uid: large, validity: folder.UIDValidity, skipped: 1, metadata: true},
+		{name: "past end", uid: large + 1, validity: folder.UIDValidity, skipped: 1},
+		{name: "stale generation", uid: small, validity: folder.UIDValidity + 1, stale: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			retryFolder := folder
+			retryFolder.UIDValidity = tc.validity
+			seedExternalIMAPPendingRow(t, a, account.ID, tc.validity, tc.uid, now.Add(-time.Minute))
+			trace.takeCommands()
+			imported, skipped, failed, stop, err := a.retryExternalIMAPPendingFetches(ctx, account, remote, retryFolder, local, false)
+			if imported != tc.imported || skipped != tc.skipped || failed != 0 || stop != tc.stale ||
+				(tc.stale && !errors.Is(err, errExternalIMAPUIDChanged)) || (!tc.stale && err != nil) {
+				t.Fatalf("imported=%d skipped=%d failed=%d stop=%t err=%v", imported, skipped, failed, stop, err)
+			}
+			var pending, attempts int
+			wantPending := 0
+			if tc.stale {
+				wantPending = 1
+			}
+			if err := a.db.QueryRow(`SELECT COUNT(*), COALESCE(SUM(attempts),0) FROM external_imap_pending_fetches WHERE account_id=?`, account.ID).Scan(&pending, &attempts); err != nil || pending != wantPending || attempts != wantPending {
+				t.Fatalf("pending=%d attempts=%d want=%d err=%v", pending, attempts, wantPending, err)
+			}
+			commands := trace.takeCommands()
+			want := 1
+			if tc.metadata {
+				want++
+			}
+			if tc.body {
+				want++
+			}
+			if len(commands) != want || !strings.HasPrefix(commands[0], "SELECT ") {
+				t.Fatalf("expected one SELECT and %d UID FETCH commands, got %q", want-1, commands)
+			}
+			prefix := fmt.Sprintf("UID FETCH %d ", tc.uid)
+			if tc.metadata && (!strings.HasPrefix(commands[1], prefix) || !strings.Contains(commands[1], "RFC822.SIZE") || strings.Contains(commands[1], "BODY")) {
+				t.Errorf("unexpected metadata command: %q", commands[1])
+			}
+			if tc.body && (!strings.HasPrefix(commands[2], prefix) || !strings.Contains(commands[2], "BODY.PEEK[]")) {
+				t.Errorf("unexpected body command: %q", commands[2])
+			}
+		})
+	}
+	for _, uid := range []uint32{gone, small, large, large + 1} {
+		if got := a.externalIMAPRemoteMessageExists(ctx, account.ID, folderName, folder.UIDValidity, uid); got != (uid == small) {
+			t.Errorf("unexpected mapping for UID %d: %t", uid, got)
+		}
+	}
+	state, err := a.loadExternalIMAPFolderState(ctx, account.ID, folderName)
+	if err != nil || state.LastUID != large || state.UIDValidity != folder.UIDValidity {
+		t.Errorf("retry changed the cursor: %+v err=%v", state, err)
 	}
 }
 

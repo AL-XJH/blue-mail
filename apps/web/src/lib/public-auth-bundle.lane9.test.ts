@@ -106,7 +106,10 @@ test(
 
       await page.goto(origin + "/" + first)
       await ready(first)
-      await page.waitForFunction((expected: string) => document.title === expected, title)
+      await page.waitForFunction(
+        (expected: string) => document.title === expected,
+        (first === "login" ? "登录" : "注册") + " · " + title
+      )
       assert.ok(assets.has(routeAsset(first)))
       assert.ok(!assets.has(routeAsset(second)), first + " eagerly loaded " + second)
       await check("cold " + first, 190_000, 29)

@@ -7,6 +7,7 @@ import (
 	"net"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/emersion/go-imap/v2"
 	"github.com/emersion/go-imap/v2/imapclient"
@@ -48,8 +49,39 @@ func TestStaticSearchUIDSetRejectsWrongKinds(t *testing.T) {
 	}
 }
 
-// 通过真实的 go-imap 客户端读取范围压缩的 ESEARCH 响应。
-func flagSearchClient(tb testing.TB, ranges string) *goExternalIMAPClient {
+func TestStaticSearchUIDSetMetadata(t *testing.T) {
+	set := imap.UIDSet{{Start: 3, Stop: 5}, {Start: 9, Stop: 9}}
+	for _, tc := range []struct {
+		name  string
+		data  imap.SearchData
+		valid bool
+	}{
+		{"count only", imap.SearchData{Count: 1}, false},
+		{"min only", imap.SearchData{Min: 3}, false},
+		{"max only", imap.SearchData{Max: 9}, false},
+		{"missing uid", imap.SearchData{All: set, Count: 5}, false},
+		{"extra uid", imap.SearchData{All: set, Count: 3}, false},
+		{"wrong min", imap.SearchData{All: set, Min: 2}, false},
+		{"wrong max", imap.SearchData{All: set, Max: 10}, false},
+		{"sparse", imap.SearchData{All: set, Count: 4, Min: 3, Max: 9}, true},
+		{"optional count", imap.SearchData{All: set, Max: 9}, true},
+		{"full range", imap.SearchData{All: imap.UIDSet{{Start: 1, Stop: 4294967295}}, Count: 4294967295}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := staticSearchUIDSet(&tc.data, "test")
+			if tc.valid {
+				if err != nil || got.String() != tc.data.All.String() {
+					t.Fatalf("set=%v err=%v", got, err)
+				}
+			} else if err == nil || len(got) != 0 {
+				t.Fatalf("inconsistent result returned set=%v err=%v", got, err)
+			}
+		})
+	}
+}
+
+// 通过真实的 go-imap 客户端读取 ESEARCH，保留缺少 ALL 的响应。
+func imapESearchClient(tb testing.TB, result string) *goExternalIMAPClient {
 	tb.Helper()
 	conn, peer := net.Pipe()
 	client := imapclient.New(conn, nil)
@@ -64,7 +96,7 @@ func flagSearchClient(tb testing.TB, ranges string) *goExternalIMAPClient {
 			case strings.HasPrefix(cmd, "SELECT "):
 				fmt.Fprintf(peer, "* 1000000 EXISTS\r\n* OK [UIDVALIDITY 7] selected\r\n%s OK selected\r\n", tag)
 			case strings.HasPrefix(cmd, "UID SEARCH "):
-				fmt.Fprintf(peer, "* ESEARCH (TAG %q) UID ALL %s\r\n%s OK searched\r\n", tag, ranges, tag)
+				fmt.Fprintf(peer, "* ESEARCH (TAG %q) %s\r\n%s OK searched\r\n", tag, result, tag)
 			default:
 				fmt.Fprintf(peer, "%s BAD unexpected command\r\n", tag)
 			}
@@ -76,8 +108,63 @@ func flagSearchClient(tb testing.TB, ranges string) *goExternalIMAPClient {
 	return &goExternalIMAPClient{client: client}
 }
 
+func TestExternalIMAPIncompleteSearch(t *testing.T) {
+	for _, result := range []string{"UID COUNT 2", "UID MIN 41 MAX 42", "ALL 41:42"} {
+		t.Run(result, func(t *testing.T) {
+			c := imapESearchClient(t, result)
+			if batch, err := c.FetchNew(t.Context(), "INBOX", 40, 10); err == nil || len(batch) != 0 {
+				t.Errorf("incremental search returned %d messages, err=%v", len(batch), err)
+			}
+			if page, next, total, err := c.FetchSummaries(t.Context(), "INBOX", "invoice", "", 20, ""); err == nil || len(page) != 0 || next != "" || total != 0 {
+				t.Errorf("summary returned %d messages, next=%q total=%d err=%v", len(page), next, total, err)
+			}
+		})
+	}
+}
+
+func TestExternalIMAPESearchFlagReconciliation(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	user, mb := defaultAdminUserAndMailbox(t, a)
+	id, local, ids := seedExternalReadSyncAccount(t, a, mb.ID, user.ID, true, []uint32{42})
+	account := externalIMAPAccountRecord{ExternalIMAPAccount: ExternalIMAPAccount{ID: id, MailboxID: mb.ID, StorageMode: externalIMAPStorageLocal, SyncReadState: true}}
+	folder := externalIMAPRemoteFolder{Name: "INBOX", UIDValidity: 7}
+	for _, tc := range []struct {
+		result             string
+		wantErr            bool
+		wantRead, wantStar int
+	}{
+		{"UID COUNT 1", true, 0, 1},
+		{"UID ALL 41 COUNT 2", true, 0, 1},
+		{"UID ALL 41 MAX 42", true, 0, 1},
+		{"UID ALL 41:42 COUNT 2 MIN 41 MAX 42", false, 0, 1},
+		{"UID COUNT 0", false, 1, 0},
+		{"UID", false, 1, 0},
+	} {
+		t.Run(tc.result, func(t *testing.T) {
+			stamp := messageTimestamp(a.now().Add(-externalIMAPLocalReadGuard - time.Minute))
+			if _, err := a.db.Exec("UPDATE messages SET is_read=0,is_starred=1,updated_at=? WHERE id=?", stamp, ids[0]); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := a.db.Exec("UPDATE external_imap_messages SET is_read=0,is_starred=1 WHERE local_message_id=?", ids[0]); err != nil {
+				t.Fatal(err)
+			}
+			n, err := a.reconcileExternalIMAPFlags(t.Context(), account, imapESearchClient(t, tc.result), folder, local)
+			if (err != nil) != tc.wantErr || n != tc.wantRead+(1-tc.wantStar) {
+				t.Errorf("changed=%d err=%v", n, err)
+			}
+			var read, star, mappedRead, mappedStar int
+			err = a.db.QueryRow(`SELECT m.is_read,m.is_starred,e.is_read,e.is_starred FROM messages m
+				JOIN external_imap_messages e ON e.local_message_id=m.id WHERE m.id=?`, ids[0]).Scan(&read, &star, &mappedRead, &mappedStar)
+			if err != nil || read != tc.wantRead || star != tc.wantStar || mappedRead != read || mappedStar != star {
+				t.Fatalf("local=(%d,%d) mapping=(%d,%d) err=%v", read, star, mappedRead, mappedStar, err)
+			}
+		})
+	}
+}
+
 func BenchmarkExternalIMAPCompressedFlags(b *testing.B) {
-	c := flagSearchClient(b, "1:1000000")
+	c := imapESearchClient(b, "UID ALL 1:1000000")
 	ctx := withExternalIMAPUIDValidity(b.Context(), 7)
 	for b.Loop() {
 		unseen, err := c.FetchUnseenUIDs(ctx, "INBOX")
@@ -88,7 +175,7 @@ func BenchmarkExternalIMAPCompressedFlags(b *testing.B) {
 }
 
 func TestExternalIMAPCompressedFlagRanges(t *testing.T) {
-	c := flagSearchClient(t, "1:999998,4294967294:4294967295")
+	c := imapESearchClient(t, "UID ALL 1:999998,4294967294:4294967295")
 	ctx := withExternalIMAPUIDValidity(t.Context(), 7)
 	for _, fetch := range []func(context.Context, string) (imap.UIDSet, error){c.FetchUnseenUIDs, c.FetchFlaggedUIDs} {
 		set, err := fetch(ctx, "INBOX")
@@ -119,7 +206,11 @@ func TestExternalIMAPSearchWithoutUIDNext(t *testing.T) {
 					fmt.Fprintf(peer, "* SEARCH 17\r\n%s OK searched\r\n", tag)
 				}
 			case strings.HasPrefix(cmd, "UID FETCH "):
-				fmt.Fprintf(peer, "* 1 FETCH (UID 17 RFC822.SIZE 3000000 FLAGS ())\r\n%s OK fetched\r\n", tag)
+				if strings.HasPrefix(cmd, "UID FETCH 17 ") && !strings.Contains(cmd, "BODY") {
+					fmt.Fprintf(peer, "* 1 FETCH (UID 17 RFC822.SIZE 3000000 FLAGS ())\r\n%s OK fetched\r\n", tag)
+				} else {
+					fmt.Fprintf(peer, "%s BAD unexpected fetch\r\n", tag)
+				}
 			default:
 				fmt.Fprintf(peer, "%s BAD unexpected command\r\n", tag)
 			}
@@ -132,7 +223,11 @@ func TestExternalIMAPSearchWithoutUIDNext(t *testing.T) {
 	ctx := withExternalIMAPUIDValidity(t.Context(), 7)
 	batch, err := c.FetchNew(ctx, "INBOX", 16, 1)
 	if err != nil || len(batch) != 1 || batch[0].UID != 17 {
-		t.Fatalf("pending UID lookup: batch=%v err=%v", batch, err)
+		t.Fatalf("incremental UID lookup: batch=%v err=%v", batch, err)
+	}
+	pending, err := c.fetchSyncUID(ctx, "INBOX", 17)
+	if err != nil || len(pending) != 1 || pending[0].UID != 17 || pending[0].UIDValidity != 7 {
+		t.Fatalf("pending UID lookup without UIDNEXT: batch=%v err=%v", pending, err)
 	}
 	batch, err = c.FetchNew(ctx, "INBOX", 17, 1)
 	if err != nil || len(batch) != 0 {

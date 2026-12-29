@@ -1195,79 +1195,125 @@ func (a *App) handleMailStatsSummary(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) handleMailStats(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-	userID := currentUser(r).ID
-	mailboxID := strings.TrimSpace(r.URL.Query().Get("mailboxId"))
-	summary, err := a.mailStatsSummary(ctx, userID, mailboxID)
+	stats, err := a.mailStats(r.Context(), a.db, currentUser(r).ID, strings.TrimSpace(r.URL.Query().Get("mailboxId")))
 	if err != nil {
 		respondMailStatsError(w, err)
 		return
 	}
-	stats := MailStats{
-		TotalMessages: summary.TotalMessages, UnreadMessages: summary.UnreadMessages,
-		StarredMessages: summary.StarredMessages, StorageBytes: summary.StorageBytes,
-		QuotaBytes: summary.QuotaBytes, QuotaUsedPct: summary.QuotaUsedPct,
-		ByFolder: []MailStatsFolderCount{},
+	respondJSON(w, http.StatusOK, stats)
+}
+
+type mailStatsQueryer interface {
+	dbQueryer
+	dbRowsQueryer
+}
+
+func (a *App) mailStats(ctx context.Context, db mailStatsQueryer, userID, mailboxID string) (MailStats, error) {
+	stats, err := a.loadProfileFolderStats(ctx, db, userID, mailboxID)
+	if err != nil {
+		return stats, err
 	}
-	// 垃圾判定次数来自独立明细，邮件删除后仍保留。
+	// Only SQLite stores interception history. Count distinct messages even
+	// when a message has multiple reasons or has already been deleted.
+	hasInterceptionHistory := a.config().DBDriver == databaseDriverSQLite
 	if mailboxID != "" {
-		stats.AttachmentCount, stats.AttachmentBytes, err = a.loadMailboxAttachmentTotals(ctx, mailboxID)
-		if err != nil {
-			respondError(w, http.StatusInternalServerError, "failed to load attachment stats")
-			return
+		// Recheck ownership after the folder query to reject concurrent transfers.
+		// Single-mailbox stars include imported messages and use the star index.
+		interceptions := "0"
+		if hasInterceptionHistory {
+			interceptions = "(SELECT COUNT(DISTINCT message_id) FROM spam_interceptions WHERE user_id=mb.user_id AND mailbox_id=mb.id)"
 		}
-		stats.ByFolder, err = a.loadFolderBreakdown(ctx, mailboxID)
+		var quotaMB int64
+		err = db.QueryRowContext(ctx, `SELECT mb.quota_mb,
+ (SELECT COUNT(*) FROM messages s WHERE s.mailbox_id=mb.id AND s.is_starred=1),`+interceptions+`,
+ att.total,att.bytes
+ FROM mailboxes mb JOIN domains d ON d.id=mb.domain_id CROSS JOIN (
+ SELECT COUNT(*) AS total,COALESCE(SUM(a.size_bytes),0) AS bytes
+ FROM attachments a JOIN messages m ON m.id=a.message_id
+ WHERE m.mailbox_id=? AND `+a.localStatsMessageSQL()+`) att
+ WHERE mb.id=? AND mb.user_id=? AND mb.status='active' AND d.status='active'`, mailboxID, mailboxID, userID).
+			Scan(&quotaMB, &stats.StarredMessages, &stats.AutoSpamCount, &stats.AttachmentCount, &stats.AttachmentBytes)
 		if err != nil {
-			respondError(w, http.StatusInternalServerError, "failed to load folder stats")
-			return
+			return stats, err
 		}
-		// 附件和文件夹分别读取后，再次核对邮箱归属，避免并发改派泄露统计。
-		err = a.db.QueryRowContext(ctx, `SELECT (SELECT COUNT(*) FROM spam_interceptions WHERE user_id=mb.user_id AND mailbox_id=mb.id)
- FROM mailboxes mb JOIN domains d ON d.id=mb.domain_id
- WHERE mb.id=? AND mb.user_id=? AND mb.status='active' AND d.status='active'`, mailboxID, userID).Scan(&stats.AutoSpamCount)
-		if err != nil {
-			respondMailStatsError(w, err)
-			return
+		stats.QuotaBytes = quotaMB * 1024 * 1024
+		if stats.QuotaBytes > 0 {
+			stats.QuotaUsedPct = float64(stats.StorageBytes) / float64(stats.QuotaBytes) * 100
 		}
 	} else {
-		err = a.db.QueryRowContext(ctx, `SELECT COUNT(*),COALESCE(SUM(a.size_bytes),0),
- (SELECT COUNT(*) FROM spam_interceptions WHERE user_id=?)
+		interceptions := "0"
+		args := []any{userID}
+		if hasInterceptionHistory {
+			interceptions = "(SELECT COUNT(DISTINCT message_id) FROM spam_interceptions WHERE user_id=?)"
+			args = []any{userID, userID}
+		}
+		err = db.QueryRowContext(ctx, `SELECT COUNT(*),COALESCE(SUM(a.size_bytes),0),`+interceptions+`
  FROM attachments a JOIN messages m ON m.id=a.message_id JOIN mailboxes mb ON mb.id=m.mailbox_id
- WHERE mb.user_id=? AND `+a.localStatsMessageSQL(), userID, userID).Scan(&stats.AttachmentCount, &stats.AttachmentBytes, &stats.AutoSpamCount)
-		if err != nil {
-			respondMailStatsError(w, err)
-			return
+ WHERE mb.user_id=? AND `+a.localStatsMessageSQL(), args...).Scan(&stats.AttachmentCount, &stats.AttachmentBytes, &stats.AutoSpamCount)
+	}
+	return stats, err
+}
+
+// Totals include unfiled local mail and local mail in hidden mirror folders.
+// Both result sets reuse the same groups before applying folder visibility.
+func (a *App) loadProfileFolderStats(ctx context.Context, db dbRowsQueryer, userID, mailboxID string) (MailStats, error) {
+	scope := "SELECT id FROM mailboxes WHERE user_id=?"
+	messageScope := "m.mailbox_id IN (SELECT id FROM scoped_mailboxes)"
+	stars := "SUM(CASE WHEN m.is_starred=1 THEN 1 ELSE 0 END)"
+	groupFolders := " GROUP BY f.name,f.role"
+	counts := "COALESCE(SUM(g.total),0),COALESCE(SUM(g.unread),0),COALESCE(SUM(g.bytes),0)"
+	totalsGuard := ""
+	args := []any{userID}
+	if mailboxID != "" {
+		scope = `SELECT mb.id FROM mailboxes mb JOIN domains d ON d.id=mb.domain_id
+ WHERE mb.id=? AND mb.user_id=? AND mb.status='active' AND d.status='active'`
+		messageScope = "m.mailbox_id=(SELECT id FROM scoped_mailboxes)"
+		stars = "0"
+		groupFolders = ""
+		counts = "COALESCE(g.total,0),COALESCE(g.unread,0),COALESCE(g.bytes,0)"
+		totalsGuard = " HAVING EXISTS (SELECT 1 FROM scoped_mailboxes)"
+		args = []any{mailboxID, userID}
+	}
+	stats := MailStats{ByFolder: []MailStatsFolderCount{}}
+	rows, err := db.QueryContext(ctx, `WITH scoped_mailboxes AS (`+scope+`), grouped AS (
+ SELECT m.mailbox_id,m.folder_id,COUNT(*) AS total,
+ SUM(CASE WHEN m.is_read=0 THEN 1 ELSE 0 END) AS unread,SUM(m.size_bytes) AS bytes,`+stars+` AS starred
+ FROM messages m WHERE `+messageScope+` AND `+a.localStatsMessageSQL()+`
+ GROUP BY m.mailbox_id,m.folder_id
+ ) SELECT 0 AS position_key,'' AS name,'' AS role,COALESCE(SUM(total),0),COALESCE(SUM(unread),0),
+ COALESCE(SUM(bytes),0),COALESCE(SUM(starred),0) FROM grouped`+totalsGuard+`
+ UNION ALL
+ SELECT CASE f.role WHEN 'inbox' THEN 1 WHEN 'sent' THEN 2 WHEN 'drafts' THEN 3 WHEN 'archive' THEN 4 WHEN 'spam' THEN 5 WHEN 'trash' THEN 6 ELSE 99 END,
+ f.name,f.role,`+counts+`,0 FROM folders f JOIN scoped_mailboxes mb ON mb.id=f.mailbox_id
+ LEFT JOIN grouped g ON g.mailbox_id=f.mailbox_id AND g.folder_id=f.id
+ WHERE NOT EXISTS (SELECT 1 FROM external_imap_folder_states efs WHERE efs.local_folder_id=f.id)`+groupFolders+`
+ ORDER BY position_key,name,role`, args...)
+	if err != nil {
+		return stats, err
+	}
+	defer rows.Close()
+	haveTotals := false
+	for rows.Next() {
+		var item MailStatsFolderCount
+		var position int
+		var starred int64
+		if err := rows.Scan(&position, &item.Folder, &item.Role, &item.Count, &item.Unread, &item.Bytes, &starred); err != nil {
+			return stats, err
 		}
-		// The all-mailbox response identifies rows by name and role. Combine
-		// matching folders across mailboxes so clients can render each row once.
-		rows, err := a.db.QueryContext(ctx, `SELECT f.name,f.role,COALESCE(SUM(mc.total),0),COALESCE(SUM(mc.unread),0),COALESCE(SUM(mc.bytes),0)
- FROM mailboxes mb JOIN folders f ON f.mailbox_id=mb.id
- LEFT JOIN (SELECT m.mailbox_id,m.folder_id,COUNT(*) AS total,
- SUM(CASE WHEN m.is_read=0 THEN 1 ELSE 0 END) AS unread,SUM(m.size_bytes) AS bytes
- FROM messages m WHERE m.mailbox_id IN (SELECT id FROM mailboxes WHERE user_id=?) AND `+a.localStatsMessageSQL()+`
- GROUP BY m.mailbox_id,m.folder_id) mc ON mc.mailbox_id=mb.id AND mc.folder_id=f.id
- WHERE mb.user_id=? AND NOT EXISTS (SELECT 1 FROM external_imap_folder_states efs WHERE efs.local_folder_id=f.id)
- GROUP BY f.name,f.role
- ORDER BY CASE f.role WHEN 'inbox' THEN 1 WHEN 'sent' THEN 2 WHEN 'drafts' THEN 3 WHEN 'archive' THEN 4 WHEN 'spam' THEN 5 WHEN 'trash' THEN 6 ELSE 99 END,f.name,f.role`, userID, userID)
-		if err != nil {
-			respondError(w, http.StatusInternalServerError, "failed to load folder stats")
-			return
-		}
-		defer rows.Close()
-		for rows.Next() {
-			var item MailStatsFolderCount
-			if err := rows.Scan(&item.Folder, &item.Role, &item.Count, &item.Unread, &item.Bytes); err != nil {
-				respondError(w, http.StatusInternalServerError, "failed to scan folder stats")
-				return
-			}
+		if position == 0 {
+			haveTotals = true
+			stats.TotalMessages, stats.UnreadMessages, stats.StorageBytes, stats.StarredMessages = item.Count, item.Unread, item.Bytes, starred
+		} else {
 			stats.ByFolder = append(stats.ByFolder, item)
 		}
-		if err := rows.Err(); err != nil {
-			respondError(w, http.StatusInternalServerError, "failed to load folder stats")
-			return
-		}
 	}
-	respondJSON(w, http.StatusOK, stats)
+	if err := rows.Err(); err != nil {
+		return stats, err
+	}
+	if !haveTotals {
+		return stats, sql.ErrNoRows
+	}
+	return stats, nil
 }
 
 func (a *App) handleMailCleanup(w http.ResponseWriter, r *http.Request) {
