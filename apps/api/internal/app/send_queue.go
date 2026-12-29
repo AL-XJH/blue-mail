@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/textproto"
 	"os"
 	"path/filepath"
@@ -400,13 +401,21 @@ dispatch:
 // 固定在恢复租约里，后续接管只换前缀，崩溃或回执写失败后仍能识别标记。
 // newID 的 URL 安全字符集不含冒号，两个 token 合计小于租约列的 128 字节。
 func sendQueueAttemptToken(lease string) string {
-	if strings.HasPrefix(lease, "recovery_") {
+	if strings.HasPrefix(lease, sendQueueRecoveryPrefix) {
 		if _, attempt, ok := strings.Cut(lease, ":"); ok {
 			return attempt
 		}
 	}
 	return lease
 }
+
+const (
+	sendQueueClaimPrefix    = "claim_"
+	sendQueueSMTPPrefix     = "smtp_"
+	sendQueueRecoveryPrefix = "recovery_"
+	// Allow the original session to publish its result after losing its lease.
+	sendQueueRecoveryLease = time.Minute
+)
 
 const sendQueueRecoveryDue = "(lease_until<=? OR (lease_until IS NULL AND updated_at<=?))"
 
@@ -443,10 +452,12 @@ func (a *App) recoverStaleSendQueueItems(ctx context.Context) error {
 		// 先按扫描时的期限接管，再检查标记。原 worker 续租不会换 token，
 		// 所以所有分支（包括末次失败、部分成功）都必须在这里复核期限。
 		// 短租约也让坏标记暂时退出候选集，避免占满每轮的 20 个名额。
-		token := newID("recovery") + ":" + sendQueueAttemptToken(item.LeaseToken)
+		previousLease := item.LeaseToken
+		attempt := sendQueueAttemptToken(previousLease)
+		token := newID("recovery") + ":" + attempt
 		res, err := a.db.ExecContext(ctx, `UPDATE send_queue SET lease_owner=?,lease_token=?,lease_until=?
 			WHERE id=? AND status=? AND delivered_at IS NULL AND lease_token=? AND `+sendQueueRecoveryDue,
-			a.workerID, token, queueTimestamp(recoveryTime.Add(time.Minute)), item.ID, sendQueueStatusSending, item.LeaseToken, nowText, cutoff)
+			a.workerID, token, queueTimestamp(recoveryTime.Add(sendQueueRecoveryLease)), item.ID, sendQueueStatusSending, item.LeaseToken, nowText, cutoff)
 		if err != nil {
 			return err
 		}
@@ -462,6 +473,18 @@ func (a *App) recoverStaleSendQueueItems(ctx context.Context) error {
 			continue
 		}
 		if handled {
+			continue
+		}
+		if strings.HasPrefix(attempt, sendQueueSMTPPrefix) {
+			// Keep the first recovery lease open for a late result. With no result
+			// by the next takeover, SMTP may already have accepted the envelope.
+			if strings.HasPrefix(previousLease, sendQueueRecoveryPrefix) {
+				a.markSendQueueFailed(ctx, item, fmt.Errorf("%w: SMTP attempt interrupted without a result", errDeliveryUnknown))
+			}
+			continue
+		}
+		if strings.HasPrefix(attempt, sendQueueClaimPrefix) {
+			a.releaseUnsentClaim(ctx, item.ID, token)
 			continue
 		}
 		if item.AttemptCount >= item.MaxAttempts {
@@ -505,9 +528,7 @@ func (a *App) renewSendQueueLeaseCtx(ctx context.Context, item sendQueueItem) (b
 	return true, nil
 }
 
-// startSendLeaseRenewal 在投递期间定期续租，返回停止函数和「租约已丢」信号。
-// 信号必须在投递结束后被检查：租约在 SMTP 对话中途丢失时，另一个 worker 可能
-// 已经接管这一行并重新投递，本次发送的结果无论成功失败都不能再当作唯一真相。
+// startSendLeaseRenewal keeps recovery from taking over an active SMTP session.
 func (a *App) startSendLeaseRenewal(ctx context.Context, item sendQueueItem) (func(), <-chan struct{}) {
 	done := make(chan struct{})
 	lost := make(chan struct{})
@@ -544,22 +565,34 @@ func (a *App) startSendLeaseRenewal(ctx context.Context, item sendQueueItem) (fu
 	return stop, lost
 }
 
-// sendQueueLeaseHeld 在真正开始 SMTP 对话前再确认一次租约仍在自己手上。
-// 续租走的是每分钟一次的后台协程，最长有 1 分钟的空窗：如果这段时间里本行被
-// 取消/重排/接管，接着投递就是一次重复投递。
-func (a *App) sendQueueLeaseHeld(ctx context.Context, item sendQueueItem) bool {
-	var n int
-	if err := a.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM send_queue WHERE id=? AND status=? AND delivered_at IS NULL AND lease_token=? AND lease_until>?`, item.ID, sendQueueStatusSending, item.LeaseToken, queueTimestamp(a.now())).Scan(&n); err != nil {
-		// 查不出来时不投递，调用方按本次 token 尝试释放，不能覆盖接管者。
-		a.log.Warn("failed to confirm send queue lease; skipping delivery", "id", item.ID, "error", err)
-		return false
+// beginSendQueueSMTP atomically persists the handoff before any network call.
+// The new token fences a worker which lost its claim during preflight, and
+// distinguishes sessions whose outcome might be unknown from unsent claims.
+func (a *App) beginSendQueueSMTP(ctx context.Context, item sendQueueItem, now time.Time) (string, error) {
+	token := newID("smtp")
+	stamp := queueTimestamp(now)
+	res, err := a.db.ExecContext(ctx, `UPDATE send_queue SET lease_token=?,lease_until=?,updated_at=?
+ WHERE id=? AND status=? AND delivered_at IS NULL AND lease_token=? AND lease_until>?`,
+		token, queueTimestamp(now.Add(sendQueueLeaseDuration)), stamp, item.ID, sendQueueStatusSending, item.LeaseToken, stamp)
+	if err != nil {
+		return "", err
 	}
-	return n > 0
+	n, err := res.RowsAffected()
+	if err != nil {
+		return "", err
+	}
+	if n == 0 {
+		return "", sql.ErrNoRows
+	}
+	return token, nil
 }
 
 // 只在尚未开始 SMTP 对话时退还中断的尝试。否则最后一次领取会在
 // 租约过期后被当成投递结果未知，导致从未发出的邮件无法重试。
 func (a *App) releaseUnsentClaim(parent context.Context, id, token string) {
+	if !strings.HasPrefix(sendQueueAttemptToken(token), sendQueueClaimPrefix) {
+		return
+	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), 5*time.Second)
 	defer cancel()
 	if _, err := a.db.ExecContext(ctx, `UPDATE send_queue SET status=?,attempt_count=attempt_count-1,
@@ -578,8 +611,7 @@ func (a *App) processSendQueueItem(ctx context.Context, id string) {
 		}
 		return
 	}
-	stopRenewal, leaseLost := a.startSendLeaseRenewal(ctx, item)
-	defer stopRenewal()
+
 	// 已入库的旧信封也必须完整有效。缺失或损坏的 RCPT 不应连接中继。
 	if len(item.Recipients) == 0 || slices.ContainsFunc(item.Recipients, func(rcpt string) bool { return !validRecipientAddress(rcpt) }) {
 		a.failSendQueueRow(ctx, item, "stored recipient envelope is invalid")
@@ -600,15 +632,10 @@ func (a *App) processSendQueueItem(ctx context.Context, id string) {
 		a.failSendQueueRow(ctx, item, "sender or forwarding authorization no longer valid")
 		return
 	}
-	held := a.sendQueueLeaseHeld(ctx, item)
+	// Sample the time before taking the relay configuration snapshot.
+	now := a.now().UTC()
 	if ctx.Err() != nil {
 		a.releaseUnsentClaim(ctx, item.ID, item.LeaseToken)
-		return
-	}
-	if !held {
-		// 预检期间即使租约已经过期，只要尚未被接管，仍可确认本次未发信。
-		a.releaseUnsentClaim(ctx, item.ID, item.LeaseToken)
-		a.log.Warn("send queue lease unavailable before delivery; skipping", "id", item.ID)
 		return
 	}
 	// 扫描到领取之间可能已停用中继。用同一份配置判断并拨号，避免
@@ -623,7 +650,18 @@ func (a *App) processSendQueueItem(ctx context.Context, id string) {
 		// RFC 3834 §3.3：信封使用空反向路径，保留队列中的邮箱身份用于鉴权和审计。
 		envelopeFrom = ""
 	}
+	token, err := a.beginSendQueueSMTP(ctx, item, now)
+	if err != nil {
+		// The old token can only refund a claim that never changed phase.
+		a.releaseUnsentClaim(ctx, item.ID, item.LeaseToken)
+		a.log.Warn("could not start SMTP attempt", "id", item.ID, "error", err)
+		return
+	}
+	item.LeaseToken = token
+	stopRenewal, leaseLost := a.startSendLeaseRenewal(ctx, item)
+	defer stopRenewal()
 	result, err := sendSMTPWithConfig(*cfg, envelopeFrom, item.Recipients, item.MIMEBytes)
+	accepted := err == nil
 	leaseGone := false
 	select {
 	case <-leaseLost:
@@ -652,7 +690,6 @@ func (a *App) processSendQueueItem(ctx context.Context, id string) {
 	persist, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
 	ctx = persist
-	markerSaved := false
 	// 明确的 5xx 也必须跨崩溃保留，否则恢复会重发整封。临时失败中
 	// 已有永久拒收时保留完整结果，确保先补齐回执再收窄重试信封。
 	marker := sendQueueMarkerPayload{LeaseToken: item.LeaseToken, Rejected: permanentRejected}
@@ -660,18 +697,16 @@ func (a *App) processSendQueueItem(ctx context.Context, id string) {
 		marker.Deferred = result.Deferred
 	} else if errors.Is(err, errDeliveryUnknown) {
 		marker.Unknown = true
-	} else if permanentSMTPFailure(err) || len(permanentRejected) > 0 {
+	} else {
 		marker.Failure = &sendQueueFailure{Reason: err.Error(), Permanent: permanentSMTPFailure(err)}
 	}
-	if err == nil || marker.Unknown || marker.Failure != nil {
-		markerErr := a.writeSendQueueMarker(item.ID, marker)
-		markerSaved = markerErr == nil
-		if markerErr != nil {
-			a.log.Warn("failed to persist send queue delivery marker", "id", item.ID, "error", markerErr)
-		}
-		if leaseGone {
-			a.log.Error("send queue lease lost during delivery", "id", item.ID, "message", item.SentMessageID)
-		}
+	markerErr := a.writeSendQueueMarker(item.ID, marker)
+	markerSaved := markerErr == nil
+	if markerErr != nil {
+		a.log.Warn("failed to persist send queue delivery marker", "id", item.ID, "error", markerErr)
+	}
+	if leaseGone {
+		a.log.Warn("send queue lease lost during delivery", "id", item.ID, "message", item.SentMessageID)
 	}
 	if len(permanentRejected) > 0 {
 		if receiptErr := a.recordRejectedSendRecipients(ctx, item, permanentRejected); receiptErr != nil {
@@ -699,14 +734,22 @@ func (a *App) processSendQueueItem(ctx context.Context, id string) {
 		return
 	}
 	if len(result.Deferred) > 0 {
-		if err := a.deferSendQueueRecipients(ctx, item, result.Deferred); err != nil && !errors.Is(err, sql.ErrNoRows) {
-			a.log.Warn("failed to reschedule deferred recipients", "id", item.ID, "error", err)
-		}
+		err = a.deferSendQueueRecipients(ctx, item, result.Deferred)
+	} else {
+		err = a.markSendQueueDelivered(ctx, item)
+	}
+	if err == nil {
 		return
 	}
-	if err := a.markSendQueueDelivered(ctx, item); err != nil {
-		a.log.Warn("failed to mark send queue delivered", "id", item.ID, "error", err)
-		return
+	if !errors.Is(err, sql.ErrNoRows) {
+		a.log.Warn("failed to persist send queue result", "id", item.ID, "error", err)
+	}
+	if accepted && !markerSaved {
+		// 中继已接受 DATA，且没有可恢复的标记。原写回可能已耗尽时间，
+		// 独立限时阻止整封重放，仍由原租约约束，不能覆盖接管者。
+		fallback, stop := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer stop()
+		a.markSendQueueFailed(fallback, item, fmt.Errorf("%w: relay accepted DATA but result could not be saved", errDeliveryUnknown))
 	}
 }
 
@@ -909,7 +952,7 @@ func (a *App) domainActive(ctx context.Context, domainID string) (bool, error) {
 func (a *App) claimSendQueueItem(ctx context.Context, id string) (sendQueueItem, error) {
 	nowTime := a.now().UTC()
 	now := queueTimestamp(nowTime)
-	leaseToken := newID("lease")
+	leaseToken := newID("claim")
 	leaseUntil := queueTimestamp(nowTime.Add(sendQueueLeaseDuration))
 	// 读取完整信封和载荷后才提交领取。读取失败或被取消时，回滚到
 	// 原有的排队或失败状态，避免耗尽最后一次尚未开始的 SMTP 尝试。
@@ -1013,24 +1056,28 @@ func (a *App) persistSendQueueFailure(ctx context.Context, item sendQueueItem, f
 	// 只有「正文已写完但没读到 250」这类结果未知的行才清掉报文：重发等于
 	// 重复投递，报文再留着也没人会发。普通 5xx 终态保留报文——列表页的
 	// 手工「重试」要靠它，7 天后由清理任务统一清空（清空后接口标不可重试）。
-	clearMIME := 0
+	const update = `UPDATE send_queue SET status=?,next_attempt_at=?,last_error=?,updated_at=?,lease_owner='',lease_token='',lease_until=NULL`
+	const guard = ` WHERE id=? AND status=? AND delivered_at IS NULL AND lease_token=? AND lease_until>?`
+	var res sql.Result
+	var err error
+	stamp := queueTimestamp(now)
 	if failure.unknown {
-		clearMIME = 1
+		// 收窄信封失败时也能写回，不再依赖 recipients_json 或 delivered_at 的更新。
+		res, err = a.persistOutboxResult(ctx, update+`,mime_base64=''`+a.blockSubmissionReplaySQL(item, true)+guard,
+			status, nextAttempt, failure.Reason, stamp, item.ID, sendQueueStatusSending, item.LeaseToken, stamp)
+	} else {
+		res, err = a.db.ExecContext(ctx, update+`,recipients_json=?`+guard,
+			status, nextAttempt, failure.Reason, stamp, jsonEncode(item.Recipients), item.ID, sendQueueStatusSending, item.LeaseToken, stamp)
 	}
-	res, err := a.db.ExecContext(ctx, `UPDATE send_queue SET status=?,recipients_json=?,next_attempt_at=?,last_error=?,updated_at=?,mime_base64=CASE WHEN ?=1 THEN '' ELSE mime_base64 END,lease_owner='',lease_token='',lease_until=NULL`+a.blockSubmissionReplaySQL(item, clearMIME == 1)+` WHERE id=? AND status=? AND delivered_at IS NULL AND lease_token=? AND lease_until>?`, status, jsonEncode(item.Recipients), nextAttempt, failure.Reason, queueTimestamp(now), clearMIME, item.ID, sendQueueStatusSending, item.LeaseToken, queueTimestamp(now))
 	if err != nil {
 		a.log.Warn("failed to mark send queue failed", "id", item.ID, "error", err)
 		return
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
-		if failure.Permanent || len(rejected) > 0 {
-			a.discardSupersededMarker(ctx, item)
-		}
+		a.discardSupersededMarker(ctx, item)
 		return
 	}
-	if failure.Permanent || len(rejected) > 0 {
-		_ = a.deleteSendQueueResultMarker(item)
-	}
+	_ = a.deleteSendQueueResultMarker(item)
 	event := sendAuditRetry
 	if terminal {
 		event = sendAuditFailed

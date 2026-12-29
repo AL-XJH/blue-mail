@@ -7,7 +7,8 @@ import { createRoot } from "react-dom/client"
 import { onlineManager, QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query"
 
 const { default: MailTemplatesPanel } = await import("@/components/admin-mail-templates")
-const { api } = await import("@/lib/api")
+const { adminApi } = await import("@/lib/admin-api")
+const { startAuthSession, useAuthSession } = await import("@/lib/auth-session")
 const key = ["admin", "mail-templates"]
 const initial = {
   key: "welcome",
@@ -30,8 +31,12 @@ const subject = () => document.querySelector("input")
 const settle = () => act(async () => delay(20))
 after(() => window.close())
 
-function Panel({ canReset }) {
-  const query = useQuery({ queryKey: key, queryFn: api.mailTemplates })
+// Mirror the session boundary in AuthGuard, including unmounting pending mutations.
+function Panel(props) {
+  return h(TemplateQuery, { ...props, key: useAuthSession().generation })
+}
+function TemplateQuery({ canReset }) {
+  const query = useQuery({ queryKey: key, queryFn: adminApi.mailTemplates })
   return h(MailTemplatesPanel, {
     templates: query.data?.items ?? [],
     loading: query.isLoading,
@@ -147,4 +152,37 @@ test("an unconfirmed template write keeps the draft and retries only the read", 
   assert.equal(requests.filter((r) => r.body).length, 1)
   assert.equal(subject().value, "Unsaved")
   assert.equal(button("保存模板").disabled, false)
+})
+
+for (const operation of ["save", "reset"]) {
+  test(`template ${operation} cannot be dispatched into a replacement session with the same revision`, async (t) => {
+    const { client, requests } = await mount(t, () => Response.json({ items: [initial] }))
+    await input(subject(), "Previous administrator's draft")
+    if (operation === "reset") await click(button("恢复默认"))
+    const submit = operation === "reset"
+      ? document.querySelector("[role=dialog] button[type=submit]")
+      : button("保存模板")
+    await act(async () => {
+      submit.click()
+      startAuthSession(client)
+      client.setQueryData(key, { items: [initial] })
+    })
+    await settle()
+    assert.equal(requests.filter((r) => r.body).length, 0)
+    assert.equal(subject().value, initial.subject)
+    assert.equal(document.querySelector("[role=dialog]"), null)
+  })
+}
+
+test("template save rechecks the revision after the click and keeps the conflicting draft", async (t) => {
+  const { client, requests } = await mount(t, () => Response.json({ items: [newer] }))
+  await input(subject(), "Keep this draft")
+  await act(async () => {
+    button("保存模板").click()
+    client.setQueryData(key, { items: [newer] })
+  })
+  await settle()
+  assert.equal(requests.length, 0)
+  assert.equal(subject().value, "Keep this draft")
+  assert.ok(button("保存模板").disabled)
 })

@@ -453,11 +453,7 @@ func (a *App) finishLinuxDoLogin(w http.ResponseWriter, r *http.Request, profile
 			return
 		}
 		http.SetCookie(w, cookie)
-		if actor, err := a.userByIDWith(r.Context(), a.db, user.ID); err == nil {
-			a.auditAdminLogin(r, actor, "linuxdo")
-		} else {
-			a.log.Warn("failed to load LinuxDo audit actor", "error", err)
-		}
+		a.auditAdminLogin(r, user, "linuxdo")
 		a.redirectLinuxDoResult(w, r, "/", "success")
 		return
 	}

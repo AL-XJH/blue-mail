@@ -8,6 +8,8 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
 
 const { BackupRunNowButton } = await import("@/components/backup-run-now-button")
 const { backupApi } = await import("@/lib/backup-api")
+const { BackupRestoreDialog } = await import("@/components/backup-restore-dialog")
+const { BackupDiscoveryResults } = await import("@/components/backup-discovery-results")
 after(() => window.close())
 
 const destination = { id: "primary", type: "drive", name: "Example", credentialsSet: true }
@@ -542,4 +544,119 @@ test("saving a backup schedule refreshes the idle catalog immediately", async (t
   assert.equal(write.mock.callCount(), 1)
   assert.equal(reads.mock.callCount(), 2)
   assert.ok(document.body.textContent.includes("计划已启用"))
+})
+
+const discovered = {
+  id: "bdi_" + "a".repeat(64),
+  originalDestinationId: destination.id,
+  objectKey: "first-archive",
+  sha256: "b".repeat(64),
+  bytes: 120,
+  completedAt: job.createdAt,
+}
+const discoveryProps = {
+  source: { ...finished, kind: "discover", discovery: { ready: true, count: 2 } },
+  destinations: [destination],
+  restoreAvailable: true,
+  restoreMaxBytes: 200,
+}
+
+test("discovery pages reject ambiguous restore targets and broken cursors", async (t) => {
+  let reply
+  t.mock.method(globalThis, "fetch", async () => Response.json(reply))
+  const read = () => backupApi.backupDiscoveryEntries(job.id, "current")
+  const valid = { items: [discovered], nextCursor: "" }
+  for (reply of [
+    null,
+    {},
+    { items: [null], nextCursor: "" },
+    { ...valid, nextCursor: "current" },
+    { ...valid, nextCursor: 1 },
+    { items: [], nextCursor: "another" },
+    { items: [discovered, discovered], nextCursor: "" },
+    ...[
+      { sha256: undefined },
+      { sha256: "ab" },
+      { bytes: null },
+      { bytes: 0 },
+      { bytes: 1.5 },
+      { id: "" },
+      { objectKey: {} },
+      { completedAt: "bad" },
+      { originalDestinationId: " " },
+    ].map((change) => ({ ...valid, items: [{ ...discovered, ...change }] })),
+  ])
+    await assert.rejects(read, invalid)
+  reply = valid
+  assert.deepEqual(await read(), valid)
+})
+
+test("paging cloud indexes withdraws the old restore action until the new page arrives", async (t) => {
+  const { render } = renderPanel(t)
+  const next = Promise.withResolvers()
+  t.mock.method(globalThis, "fetch", async (url) =>
+    url.endsWith("?cursor=another")
+      ? next.promise
+      : Response.json({ items: [discovered], nextCursor: "another" })
+  )
+  await render(BackupDiscoveryResults, discoveryProps)
+  assert.equal(button("恢复此备份").disabled, false)
+  await click(button("下一页"))
+  assert.equal(!!button("恢复此备份"), false)
+  await act(async () => {
+    next.resolve(
+      Response.json({
+        items: [
+          { ...discovered, id: "bdi_" + "c".repeat(64), objectKey: "second-archive", bytes: 300 },
+        ],
+        nextCursor: "",
+      })
+    )
+    await delay(25)
+  })
+  assert.match(document.body.textContent, /second-archive/)
+  assert.equal(button("恢复此备份").disabled, true)
+  await click(button("上一页"))
+  assert.equal(button("恢复此备份").disabled, false)
+})
+
+test("a rejected discovery refresh cannot leave cached restore actions active", async (t) => {
+  const { client, render } = renderPanel(t)
+  let item = discovered
+  t.mock.method(globalThis, "fetch", async () => Response.json({ items: [item], nextCursor: "" }))
+  await render(BackupDiscoveryResults, discoveryProps)
+  assert.equal(button("恢复此备份").disabled, false)
+  item = { ...item, sha256: "" }
+  await act(async () => {
+    await client.invalidateQueries({ queryKey: ["admin", "backup-discovery-entries"] })
+    await delay(20)
+  })
+  assert.ok(document.querySelector("[role=alert]"))
+  assert.equal(!!button("恢复此备份"), false)
+  item = discovered
+  await click(button("重试"))
+  await act(async () => delay(20))
+  assert.equal(button("恢复此备份").disabled, false)
+})
+
+test("restore confirmation needs the selected index's own size and digest", async (t) => {
+  const { render } = renderPanel(t)
+  const show = (change) =>
+    render(BackupRestoreDialog, {
+      ...discoveryProps,
+      available: true,
+      maxBytes: 200,
+      discoveryEntry: { ...discovered, ...change },
+    })
+  await show({})
+  await click(button("恢复此备份"))
+  assert.ok(document.querySelector("[role=dialog]").textContent.includes(discovered.sha256))
+  await show({ sha256: "" })
+  assert.equal(document.querySelector("[role=dialog]"), null)
+  assert.equal(button("恢复此备份").disabled, true)
+  await show({ bytes: undefined })
+  assert.equal(button("恢复此备份").disabled, true)
+  await show({})
+  assert.equal(button("恢复此备份").disabled, false)
+  assert.equal(document.querySelector("[role=dialog]"), null)
 })

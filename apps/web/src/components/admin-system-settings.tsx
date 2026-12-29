@@ -1,4 +1,3 @@
-import { setSiteIcon } from "@/lib/site-icon"
 import { useCredentialMutation } from "@/hooks/use-credential-mutation"
 import { uiText, useLanguage as useUiLanguage } from "@/lib/language"
 import { authSessionGeneration } from "@/lib/auth-session"
@@ -8,14 +7,14 @@ import { DEFAULT_SITE_TITLE } from "@/lib/constants"
 import * as React from "react"
 import { useIsMutating, useQuery, useQueryClient } from "@tanstack/react-query"
 import { Download, Trash2, Upload } from "lucide-react"
-import {
-  api,
+import { adminApi } from "@/lib/admin-api"
+import type {
   MailTemplate,
   SmtpTestOverrides,
   TranslateTestOverrides,
   SystemSettings,
   SystemSettingsPayload,
-} from "@/lib/api"
+} from "@/lib/api-types"
 import { cn, formatBytes, formatDateTime } from "@/lib/utils"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -53,6 +52,7 @@ const RegistrationInvitesPanel = React.lazy(() => import("@/components/admin-reg
 const AboutProjectCard = React.lazy(() => import("@/components/admin-about"))
 const MailTemplatesPanel = React.lazy(() => import("@/components/admin-mail-templates"))
 const MaildirSyncHealthCard = React.lazy(() => import("@/components/admin-maildir-health"))
+const settingsSaveKey = ["admin", "settings", "save"]
 const faviconKey = ["admin", "favicon"]
 const logoPackKey = ["admin", "sender-logo-pack"]
 const EMPTY_MAIL_TEMPLATES: MailTemplate[] = []
@@ -94,7 +94,7 @@ export default function SystemSettingsSection({ settings }: { settings?: SystemS
   // 隐藏挂载的 MailTemplatesPanel 继续拿到原 props，不会丢未保存编辑。
   const templates = useQuery({
     queryKey: ["admin", "mail-templates"],
-    queryFn: api.mailTemplates,
+    queryFn: adminApi.mailTemplates,
     enabled: canViewTemplates && settingsTab === "templates",
   })
   // 有未保存修改时待确认切换的目标标签（替代原生 window.confirm）。
@@ -115,7 +115,7 @@ export default function SystemSettingsSection({ settings }: { settings?: SystemS
   // 一进设置页就会打出一条必然 403 的请求。
   const settingsPermissionGroups = useQuery({
     queryKey: ["admin", "permission-groups"],
-    queryFn: ({ signal }) => api.permissionGroups(signal),
+    queryFn: ({ signal }) => adminApi.permissionGroups(signal),
     enabled:
       settingsTab === "security" &&
       isSuperAdmin &&
@@ -141,26 +141,23 @@ export default function SystemSettingsSection({ settings }: { settings?: SystemS
   const [summaryAiThinking, setSummaryAiThinking] =
     React.useState<SystemSettings["summaryAiThinking"]>("off")
   const faviconInput = React.useRef<HTMLInputElement>(null)
-  // 上传和删除在页面重新挂载后仍互斥，离线操作不排队重放。
-  const faviconBusy = useIsMutating({ mutationKey: faviconKey }) > 0
-  const logoPackBusy = useIsMutating({ mutationKey: logoPackKey }) > 0
-  const favicon = useCredentialMutation({
-    mutationKey: faviconKey,
-    mutationFn: ({ file, generation }: { file?: File; generation: number }) => {
-      if (generation !== authSessionGeneration()) throw new ApiError(401, "unauthorized")
-      return file ? api.uploadFavicon(file) : api.deleteFavicon()
+  const refreshFavicon = React.useCallback((path: string) => {
+    const icon = document.querySelector<HTMLLinkElement>('link[rel="icon"]')
+    if (icon) icon.href = `${path}?v=${Date.now()}`
+  }, [])
+  const faviconUpload = useMutation({
+    mutationFn: api.uploadFavicon,
+    onSuccess: () => {
+      refreshFavicon("/api/favicon.ico")
+      toast({ title: uiText("网站图标已更新") })
     },
-    onSuccess: (_, { file, generation }) => {
-      if (generation !== authSessionGeneration()) return
-      setSiteIcon(Boolean(file))
-      toast({ title: uiText(file ? "网站图标已更新" : "网站图标已移除") })
-    },
-    onError: (error, { file, generation }) => {
-      if (generation !== authSessionGeneration()) return
-      toast({
-        title: uiText(file ? "图标上传失败" : "移除图标失败"),
-        description: errorMessage(error),
-      })
+    onError: (error) => toast({ title: uiText("图标上传失败"), description: errorMessage(error) }),
+  })
+  const faviconDelete = useMutation({
+    mutationFn: api.deleteFavicon,
+    onSuccess: () => {
+      refreshFavicon("/favicon.ico")
+      toast({ title: uiText("网站图标已移除") })
     },
   })
   function changeFavicon(file?: File) {
@@ -169,7 +166,7 @@ export default function SystemSettingsSection({ settings }: { settings?: SystemS
   }
   const logoPack = useQuery({
     queryKey: logoPackKey,
-    queryFn: api.senderLogoPack,
+    queryFn: adminApi.senderLogoPack,
     enabled: canSettingsView && settingsTab === "base",
   })
   const [logoPackConfirmOpen, setLogoPackConfirmOpen] = React.useState(false)
@@ -178,7 +175,7 @@ export default function SystemSettingsSection({ settings }: { settings?: SystemS
     mutationKey: logoPackKey,
     mutationFn: (generation: number) => {
       if (generation !== authSessionGeneration()) throw new ApiError(401, "unauthorized")
-      return api.updateSenderLogoPack()
+      return adminApi.updateSenderLogoPack()
     },
     onSettled: (_, __, generation) => {
       if (generation === authSessionGeneration()) void refreshAfterWrite(qc, logoPackKey)
@@ -318,12 +315,24 @@ export default function SystemSettingsSection({ settings }: { settings?: SystemS
   }
   const saving = React.useRef(false)
   const [savedRevision, setSavedRevision] = React.useState(0)
+  const savingSettings = useIsMutating({ mutationKey: settingsSaveKey }) > 0
   const save = useCredentialMutation({
-    mutationFn: api.updateSystemSettings,
+    mutationKey: settingsSaveKey,
+    mutationFn: ({
+      generation,
+      changes,
+    }: {
+      generation: number
+      changes: Partial<SystemSettingsPayload>
+    }) => {
+      if (generation !== authSessionGeneration()) throw new ApiError(401, "unauthorized")
+      return adminApi.updateSystemSettings(changes)
+    },
     onSettled: () => {
       saving.current = false
     },
-    onSuccess: (updated, changes) => {
+    onSuccess: (updated, { generation, changes }) => {
+      if (generation !== authSessionGeneration()) return
       const key = ["admin", "settings"]
       void qc.cancelQueries({ queryKey: key, exact: true })
       qc.setQueryData(key, updated)
@@ -343,7 +352,8 @@ export default function SystemSettingsSection({ settings }: { settings?: SystemS
       }
       toast({ title: uiText("系统设置已保存") })
     },
-    onError: (e) => {
+    onError: (e, { generation }) => {
+      if (generation !== authSessionGeneration()) return
       // 保存失败时开关停留在未持久化的位置会被当成「已生效」。回滚到当前
       // 服务端快照（不用 invalidate：那会重挂表单、丢掉其它标签的未保存编辑）。
       applySettingsState(settings)
@@ -364,7 +374,7 @@ export default function SystemSettingsSection({ settings }: { settings?: SystemS
             { key: "smtp" as const, label: "SMTP" },
             { key: "storage" as const, label: "存储" },
             { key: "mail" as const, label: "邮件" },
-            { key: "telegram" as const, label: "Telegram 全站设置" },
+            { key: "telegram" as const, label: "Telegram" },
             { key: "externalImap" as const, label: "外部 IMAP" },
           ]
         : []),
@@ -389,7 +399,8 @@ export default function SystemSettingsSection({ settings }: { settings?: SystemS
           !canUpdateSettings ||
           !settings ||
           saving.current ||
-          save.isPending ||
+          savingSettings ||
+          qc.isMutating({ mutationKey: settingsSaveKey }) ||
           settingsTab === "templates" ||
           settingsTab === "about"
         )
@@ -402,7 +413,7 @@ export default function SystemSettingsSection({ settings }: { settings?: SystemS
         }
         const changes = settingsChanges(form, settings)
         saving.current = true
-        save.mutate(changes)
+        save.mutate({ generation: authSessionGeneration(), changes })
       }}
       className="space-y-6"
     >
@@ -417,7 +428,7 @@ export default function SystemSettingsSection({ settings }: { settings?: SystemS
               settingsTab !== tab.key && "text-muted-foreground hover:text-foreground"
             )}
             aria-pressed={settingsTab === tab.key}
-            disabled={save.isPending}
+            disabled={savingSettings}
             size="sm"
             onClick={(event) => {
               if (settingsTab === tab.key || saving.current) return
@@ -457,7 +468,12 @@ export default function SystemSettingsSection({ settings }: { settings?: SystemS
 
       {/* 设置字段仍随快照重挂载，避免未控输入框停在上一次的值；模板面板放到这个
           容器外面，否则保存设置触发的重挂载会把未保存的模板正文静默丢掉。 */}
-      <fieldset key={formKey} disabled={save.isPending || !settings} className="min-w-0 space-y-6">
+      <SettingsFields
+        key={settingsTab + formKey}
+        disabled={savingSettings || !settings}
+        canClear={isSuperAdmin}
+        canUpdate={canUpdateSettings}
+      >
         {settingsTab === "base" && (
           <div className="space-y-6">
             <Card>
@@ -811,6 +827,10 @@ export default function SystemSettingsSection({ settings }: { settings?: SystemS
                   checked={mailTranslateEnabled}
                   onCheckedChange={setMailTranslateEnabled}
                 />
+                {(!mailTranslateEnabled || translateProvider !== "ai") &&
+                  settings?.translateAiKeySet && (
+                    <SecretField name="translateAiKey" label="AI API Key" isSet clearOnly />
+                  )}
                 {mailTranslateEnabled && (
                   <div className="space-y-5 rounded-lg bg-muted/30 p-4">
                     <SwitchRow
@@ -882,7 +902,7 @@ export default function SystemSettingsSection({ settings }: { settings?: SystemS
                         )}
                       </p>
                       <TestTranslateButton
-                        disabled={!settings}
+                        disabled={!settings || !canUpdateSettings}
                         overrides={() =>
                           translateTestOverrides(
                             settingsFormRef.current,
@@ -952,6 +972,9 @@ export default function SystemSettingsSection({ settings }: { settings?: SystemS
                   checked={telegramSummaryEnabled}
                   onCheckedChange={setTelegramSummaryEnabled}
                 />
+                {!telegramSummaryEnabled && settings?.summaryAiKeySet && (
+                  <SecretField name="summaryAiKey" label="摘要 API Key" isSet clearOnly />
+                )}
                 {telegramSummaryEnabled && (
                   <div className="space-y-5 rounded-lg bg-muted/30 p-4">
                     <Field
@@ -1014,6 +1037,25 @@ export default function SystemSettingsSection({ settings }: { settings?: SystemS
                   checked={externalImapEnabled}
                   onCheckedChange={setExternalImapEnabled}
                 />
+                {!externalImapEnabled && settings?.externalImapSecretSet && (
+                  <SecretField name="externalImapSecretKey" label="密码加密密钥" isSet clearOnly />
+                )}
+                {!externalImapEnabled && settings?.externalImapGmailClientSecretSet && (
+                  <SecretField
+                    name="externalImapGmailClientSecret"
+                    label="Gmail Client Secret"
+                    isSet
+                    clearOnly
+                  />
+                )}
+                {!externalImapEnabled && settings?.externalImapOutlookClientSecretSet && (
+                  <SecretField
+                    name="externalImapOutlookClientSecret"
+                    label="Outlook Client Secret"
+                    isSet
+                    clearOnly
+                  />
+                )}
               </CardContent>
             </Card>
             {externalImapEnabled && (
@@ -1168,6 +1210,9 @@ export default function SystemSettingsSection({ settings }: { settings?: SystemS
                   checked={turnstileEnabled}
                   onCheckedChange={setTurnstileEnabled}
                 />
+                {!turnstileEnabled && settings?.turnstileSecretSet && (
+                  <SecretField name="turnstileSecretKey" label="Secret Key" isSet clearOnly />
+                )}
                 {turnstileEnabled && (
                   <div className="grid gap-4 rounded-lg bg-muted/30 p-4 md:grid-cols-2">
                     <Field
@@ -1273,7 +1318,7 @@ export default function SystemSettingsSection({ settings }: { settings?: SystemS
             </Card>
           </div>
         )}
-      </fieldset>
+      </SettingsFields>
 
       {canViewTemplates && templatesVisited && (
         // 保持挂载：模板正文是长 HTML，切到别的标签就卸载会把未保存内容静默丢掉。
@@ -1298,8 +1343,8 @@ export default function SystemSettingsSection({ settings }: { settings?: SystemS
 
       {settingsTab !== "about" && settingsTab !== "templates" && canUpdateSettings && (
         <div className="flex justify-end">
-          <Button type="submit" disabled={save.isPending || !settings}>
-            {save.isPending ? uiText("保存中...") : uiText("保存设置")}
+          <Button type="submit" disabled={savingSettings || !settings}>
+            {savingSettings ? uiText("保存中...") : uiText("保存设置")}
           </Button>
         </div>
       )}
@@ -1318,7 +1363,7 @@ function MaildirHealthSection({ fallbackRoot }: { fallbackRoot: string }) {
   })
   const maildirHealth = useQuery({
     queryKey: ["admin", "maildir-sync", "health"],
-    queryFn: api.maildirSyncHealth,
+    queryFn: adminApi.maildirSyncHealth,
     refetchInterval: (query) => (isPageVisible && query.state.data?.running ? 2000 : false),
   })
   return (
@@ -1344,7 +1389,7 @@ function ApplicationDomains({
 }) {
   const query = useQuery({
     queryKey: ["admin", "domains"],
-    queryFn: ({ signal }) => api.domains(signal),
+    queryFn: ({ signal }) => adminApi.domains(signal),
   })
   const domains = query.data?.items || []
   const selectedIds = new Set(selected)
@@ -1408,8 +1453,11 @@ function smtpTestOverrides(
   settings: SystemSettings | null | undefined,
   requireTls: boolean
 ): SmtpTestOverrides {
-  if (!form || !settings) return {}
+  if (!form || !settings) throw new ApiError(400, "请重新打开设置后重试")
   const data = new FormData(form)
+  // 探测接口把空值当作沿用已存凭据，无法模拟尚未提交的清除。
+  if (data.getAll("clearSecrets").includes("smtpPassword"))
+    throw new ApiError(400, "请先保存设置或撤销清除操作，再进行测试")
   const overrides: SmtpTestOverrides = {}
   const read = (name: string) => String(data.get(name) ?? "").trim()
   const host = read("smtpHost")
@@ -1433,11 +1481,15 @@ function translateTestOverrides(
   provider: string,
   thinking: SystemSettings["translateAiThinking"]
 ): TranslateTestOverrides {
-  if (!form || !settings) return {}
+  if (!form || !settings) throw new ApiError(400, "请重新打开设置后重试")
   const data = new FormData(form)
   const read = (name: string) => String(data.get(name) ?? "").trim()
   const overrides: TranslateTestOverrides = {}
   if (provider !== (settings.translateProvider || "builtin")) overrides.provider = provider
+  // 内置引擎没有 AI 输入框，不能将未渲染的字段作为空串覆盖已保存的参数。
+  if (provider !== "ai") return overrides
+  if (data.getAll("clearSecrets").includes("translateAiKey"))
+    throw new ApiError(400, "请先保存设置或撤销清除操作，再进行测试")
   const baseUrl = read("translateAiBaseUrl")
   if (baseUrl !== (settings.translateAiBaseUrl || "")) overrides.translateAiBaseUrl = baseUrl
   const key = String(data.get("translateAiKey") ?? "")
@@ -1461,7 +1513,7 @@ function TestTranslateButton({
   useUiLanguage()
 
   const test = useCredentialMutation({
-    mutationFn: () => api.testTranslate(overrides()),
+    mutationFn: () => adminApi.testTranslate(overrides()),
     onSuccess: (result) => {
       toast({
         title: uiText("翻译测试成功"),
@@ -1499,7 +1551,7 @@ function TestSMTPDialog({
       sending.current = false
     },
     mutationFn: (form: FormData) =>
-      api.testSmtp(String(form.get("to") || ""), overrides ? overrides() : undefined),
+      adminApi.testSmtp(String(form.get("to") || ""), overrides ? overrides() : undefined),
     onSuccess: () => {
       setOpen(false)
       toast({ title: uiText("测试邮件已发送") })
@@ -1605,33 +1657,75 @@ function SwitchRow({
     </div>
   )
 }
+
+// 关闭服务会卸载配置输入框。清除意图只按当前标签和快照保存，不能随开关丢失，
+// 也不能让已隐藏的输入框提交新值。这里只记录字段名。
+const SecretClears = React.createContext<{
+  pending: Set<string>
+  change: (name: string, clear: boolean) => void
+  allowed: (name: string) => boolean
+} | null>(null)
+
+function SettingsFields({
+  disabled,
+  canClear,
+  canUpdate,
+  children,
+}: React.PropsWithChildren<{ disabled: boolean; canClear: boolean; canUpdate: boolean }>) {
+  const [pending, setPending] = React.useState(new Set<string>())
+  function change(name: string, clear: boolean) {
+    setPending((previous) => {
+      const next = new Set(previous)
+      if (clear) next.add(name)
+      else next.delete(name)
+      return next
+    })
+  }
+  const allowed = (name: string) => canUpdate && (canClear || name === "externalImapSecretKey")
+  return (
+    <SecretClears.Provider value={{ pending, change, allowed }}>
+      <fieldset disabled={disabled} className="min-w-0 space-y-6">
+        {children}
+      </fieldset>
+    </SecretClears.Provider>
+  )
+}
+
 // SecretField 与 Field 的唯一区别：已设置时多一个显式「清除」动作。空串仍表示
 // 「不修改」，清除只能通过 clearSecrets 提交，免得同时改别的字段时把口令清掉。
 function SecretField({
+  name,
+  clearOnly = false,
   label,
   isSet,
   hint,
   required = false,
   ...props
 }: React.InputHTMLAttributes<HTMLInputElement> & {
+  name: string
+  clearOnly?: boolean
   label: string
   isSet?: boolean
   hint?: string
 }) {
   useUiLanguage()
-  const [pendingClear, setPendingClear] = React.useState(false)
+  const clears = React.useContext(SecretClears)
+  if (!clears) throw new Error("SecretField requires SettingsFields")
+  const canClear = clears.allowed(name)
+  const pendingClear = canClear && clears.pending.has(name)
+  if (clearOnly && !canClear) return null
 
   return (
     <div className="space-y-2">
       <div className="flex min-h-6 items-center justify-between gap-2">
         <Label>{uiText(label)}</Label>
-        {isSet && !pendingClear && (
+        {canClear && isSet && !pendingClear && (
           <Button
             type="button"
             variant="ghost"
             size="sm"
             className="h-6 px-2 text-xs text-muted-foreground"
-            onClick={() => setPendingClear(true)}
+            onClick={() => clears.change(name, true)}
           >
             {uiText("清除")}
           </Button>
@@ -1645,14 +1739,15 @@ function SecretField({
             variant="ghost"
             size="sm"
             className="h-6 px-2 text-xs"
-            onClick={() => setPendingClear(false)}
+            onClick={() => clears.change(name, false)}
           >
             {uiText("撤销")}
           </Button>
-          <Input type="hidden" name="clearSecrets" value={String(props.name || "")} readOnly />
+          <Input type="hidden" name="clearSecrets" value={name} readOnly />
         </div>
-      ) : (
+      ) : clearOnly ? null : (
         <Input
+          name={name}
           required={required}
           {...props}
           placeholder={props.placeholder ?? (isSet ? hint : undefined)}

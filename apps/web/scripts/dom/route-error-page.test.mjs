@@ -96,3 +96,51 @@ test("offline retry is limited to fatal chunk errors and never offered over an e
   assert.ok(host.querySelector('[role="alert"]'))
   assert.equal(host.querySelector("input"), null)
 })
+
+test("offline route recovery covers failed CSS preloads and named chunk errors", async (t) => {
+  t.mock.getter(window.navigator, "onLine", () => false)
+  const host = document.getElementById("root")
+  const root = createRoot(host, { onCaughtError() {} })
+  t.after(() => act(() => root.unmount()))
+  function Failure({ error }) {
+    throw error
+  }
+  const errors = [
+    new Error("Unable to preload CSS for /assets/settings.css"),
+    Object.assign(new Error("Loading chunk 12 failed"), { name: "ChunkLoadError" }),
+  ]
+  for (const [key, error] of errors.entries()) {
+    await act(() => root.render(h(RootErrorBoundary, { key }, h(Failure, { error }))))
+    assert.equal(host.querySelector("h1").textContent, "网络已断开，请联网后重新加载")
+    assert.equal(host.querySelector('input[type="checkbox"]').checked, false)
+    assert.ok(!host.textContent.includes(error.message))
+  }
+})
+
+test("reconnecting moves keyboard focus off the disappearing retry choice only when it owns focus", async (t) => {
+  let online = false
+  t.mock.getter(window.navigator, "onLine", () => online)
+  const host = document.getElementById("root")
+  const root = createRoot(host, { onCaughtError() {} })
+  t.after(() => act(() => root.unmount()))
+  function Failure() {
+    throw new Error("Failed to fetch dynamically imported module")
+  }
+  await act(() => root.render(h(RootErrorBoundary, null, h(Failure))))
+  const [reload, home] = host.querySelectorAll("button")
+  const retry = () => host.querySelector('input[type="checkbox"]')
+  const change = (next, type) => act(() => {
+    online = next
+    window.dispatchEvent(new Event(type))
+  })
+  retry().focus()
+  assert.ok(document.activeElement === retry())
+  await change(true, "pageshow")
+  assert.equal(retry(), null)
+  assert.ok(document.activeElement === reload, document.activeElement.tagName)
+  await change(false, "offline")
+  retry().focus()
+  home.focus()
+  await change(true, "online")
+  assert.ok(document.activeElement === home)
+})

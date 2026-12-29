@@ -31,7 +31,7 @@ export function InputModalitySync() {
       "Escape",
     ])
     const onKeyDown = (event: KeyboardEvent) => {
-      if (!navigationKeys.has(event.key)) return
+      if (event.isComposing || event.keyCode === 229 || !navigationKeys.has(event.key)) return
       setModality("keyboard")
     }
 

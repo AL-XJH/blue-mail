@@ -2,11 +2,31 @@
 
 import { uiText, type UiMessage } from "@/lib/language"
 import { lazy, Suspense, type ReactNode } from "react"
+import { CircleAlert, Info } from "lucide-react"
 import { useToasts } from "@/hooks/use-toast"
 import { Button } from "@/components/ui/button"
 import { cn } from "@/lib/utils"
 
 type ToastListProps = { toasts: ReturnType<typeof useToasts> }
+
+// 长通知只滚动文字，避免标题被居中裁切，也让关闭按钮始终留在原位。
+function NoticeBody({ destructive, children }: { destructive: boolean; children: ReactNode }) {
+  const Icon = destructive ? CircleAlert : Info
+  return (
+    <div className="flex min-w-0 flex-1 items-start gap-2">
+      <Icon
+        aria-hidden="true"
+        className={cn(
+          "mt-px size-[1.125rem] shrink-0",
+          destructive ? "text-destructive" : "text-brand-strong"
+        )}
+      />
+      <div className="grid max-h-[min(18rem,50dvh)] min-w-0 gap-1 overflow-y-auto overscroll-contain wrap-anywhere focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring">
+        {children}
+      </div>
+    </div>
+  )
+}
 
 // 仅在第一条通知到达时加载 Radix。订阅留在外层，加载期间的替换、撤销也会生效。
 const ToastList = lazy(async () => {
@@ -20,12 +40,12 @@ const ToastList = lazy(async () => {
             {toasts.map(function ({ id, title, description, action, ...props }) {
               return (
                 <Toast key={id} {...props}>
-                  <div className="grid min-w-0 gap-1 wrap-anywhere">
+                  <NoticeBody destructive={props.variant === "destructive"}>
                     {title && <ToastTitle>{localizeNotice(title)}</ToastTitle>}
                     {description && (
                       <ToastDescription>{localizeNotice(description)}</ToastDescription>
                     )}
-                  </div>
+                  </NoticeBody>
                   {action}
                   <ToastClose />
                 </Toast>
@@ -79,13 +99,13 @@ function OfflineNotices({ toasts }: ToastListProps) {
               onClick={onClick}
               onKeyDown={onKeyDown}
               className={cn(
-                "flex items-start justify-between gap-2 rounded-xl border bg-card px-4 py-3 text-sm text-card-foreground shadow-[var(--overlay-shadow)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring",
+                "flex items-start justify-between gap-2 rounded-xl border bg-card p-3 text-sm leading-5 text-card-foreground shadow-[var(--overlay-shadow)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring",
                 variant === "destructive" &&
                   "border-destructive/45 border-l-[3px] border-l-destructive",
                 onClick && "cursor-pointer hover:border-brand"
               )}
             >
-              <div className="grid min-w-0 gap-1 wrap-anywhere">
+              <NoticeBody destructive={variant === "destructive"}>
                 {title && (
                   <div
                     className={cn("font-semibold", variant === "destructive" && "text-destructive")}
@@ -98,12 +118,12 @@ function OfflineNotices({ toasts }: ToastListProps) {
                     {localizeNotice(description)}
                   </div>
                 )}
-              </div>
+              </NoticeBody>
               <Button
                 type="button"
                 size="sm"
                 variant="outline"
-                className="shrink-0"
+                className="-my-1.5 shrink-0 px-2"
                 onKeyDown={(event) => {
                   if (event.key === "Enter" || event.key === " ") event.stopPropagation()
                 }}

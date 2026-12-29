@@ -122,6 +122,10 @@ func activateNativeInstallation(ctx context.Context, cfg Config, journal string,
 		return install.JournalInfo{}, errNativeDatabaseBackup
 	}
 	defer conn.Close()
+	return activateNativeInstallationOnConn(ctx, conn, cfg, journal, targets)
+}
+
+func activateNativeInstallationOnConn(ctx context.Context, conn *sql.Conn, cfg Config, journal string, targets install.Targets) (install.JournalInfo, error) {
 	unlock, err := lockExternalSchema(ctx, conn, cfg.DBDriver)
 	if err != nil {
 		return install.JournalInfo{}, errNativeDatabaseBackup
@@ -138,6 +142,10 @@ func activateNativeInstallation(ctx context.Context, cfg Config, journal string,
 	info, err := install.VerifyNativeInstalled(ctx, journal, targets, cfg.DBDriver, marker.Plan.ReportSHA256, marker.PlanSHA256, backup.DefaultLimits())
 	if err != nil {
 		return install.JournalInfo{}, err
+	}
+	planBytes, err := nativeFileBytes(filepath.Join(targets.Data, "restore-install-plan.json"), 32<<10)
+	if err != nil || !marker.matchesInstalledPlan(planBytes) {
+		return install.JournalInfo{}, errNativeDatabaseBackup
 	}
 	if marker.Transaction != "" && (marker.Transaction != info.TransactionID || marker.Journal != info.Path) {
 		return install.JournalInfo{}, errNativeDatabaseBackup

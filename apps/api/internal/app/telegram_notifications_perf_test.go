@@ -1,6 +1,8 @@
 package app
 
 import (
+	"database/sql"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -316,6 +318,85 @@ func TestTelegramRuleReplaySkipsBody(t *testing.T) {
 		added, err := a.enqueueTelegramNotification(t.Context(), user, mailbox, id, tc.rule, false)
 		if err != nil || added != tc.added || calls.Load() != tc.sql {
 			t.Fatalf("rule=%s added=%t SQL=%d err=%v", tc.rule, added, calls.Load(), err)
+		}
+	}
+}
+
+func seedTelegramPreflight(tb testing.TB, a *App) telegramNotificationOutboxItem {
+	tb.Helper()
+	var userID, mailboxID string
+	if err := a.db.QueryRow("SELECT m.user_id,m.id FROM mailboxes m JOIN users u ON m.user_id=u.id WHERE u.role='admin' LIMIT 1").Scan(&userID, &mailboxID); err != nil {
+		tb.Fatal(err)
+	}
+	stamp := queueTimestamp(a.now())
+	if _, err := a.db.Exec("INSERT INTO telegram_notification_settings(user_id,bot_token_ciphertext,chat_id,enabled,created_at,updated_at) VALUES(?,'fixture','123',1,?,?)", userID, stamp, stamp); err != nil {
+		tb.Fatal(err)
+	}
+	if _, err := a.db.Exec(`INSERT INTO telegram_notification_outbox(id,event_key,user_id,mailbox_id,message_id,rule_id,payload_json,next_attempt_at,created_at,updated_at)
+ VALUES('preflight','event',?,?,'msg','rule','{}',?,?,?)`, userID, mailboxID, stamp, stamp, stamp); err != nil {
+		tb.Fatal(err)
+	}
+	item, err := a.claimTelegramNotification(tb.Context(), "preflight")
+	if err != nil {
+		tb.Fatal(err)
+	}
+	return item
+}
+
+func BenchmarkTelegramDeliveryPreflight(b *testing.B) {
+	a := benchNewApp(b)
+	calls := countDeliverySQL(b, a)
+	item := seedTelegramPreflight(b, a)
+	for _, role := range []string{"admin", "user"} {
+		b.Run(role, func(b *testing.B) {
+			if _, err := a.db.Exec("UPDATE users SET role=? WHERE id=?", role, item.userID); err != nil {
+				b.Fatal(err)
+			}
+			calls.Store(0)
+			for b.Loop() {
+				settings, err := a.telegramDeliverySettings(b.Context(), item)
+				if err != nil || !settings.Enabled || settings.ChatID != "123" {
+					b.Fatalf("enabled=%t err=%v", settings.Enabled, err)
+				}
+			}
+			b.ReportMetric(float64(calls.Load())/float64(b.N), "sql/op")
+		})
+	}
+}
+
+func TestTelegramDeliveryPreflight(t *testing.T) {
+	a := newTelegramTestApp(t)
+	calls := countDeliverySQL(t, a)
+	item := seedTelegramPreflight(t, a)
+	for _, tc := range []struct {
+		role string
+		want int64
+	}{{"admin", 1}, {"user", 2}} {
+		if _, err := a.db.Exec("UPDATE users SET role=? WHERE id=?", tc.role, item.userID); err != nil {
+			t.Fatal(err)
+		}
+		calls.Store(0)
+		settings, err := a.telegramDeliverySettings(t.Context(), item)
+		if err != nil || !settings.Enabled || settings.UserID != item.userID || settings.ChatID != "123" || calls.Load() != tc.want {
+			t.Fatalf("role=%s enabled=%t SQL=%d err=%v", tc.role, settings.Enabled, calls.Load(), err)
+		}
+	}
+	// Permissions must be re-read, and a stale worker cannot remove the new owner's row.
+	if _, err := a.db.Exec("UPDATE permission_groups SET permissions_json='[]' WHERE id=?", PermissionGroupRegular); err != nil {
+		t.Fatal(err)
+	}
+	stale := item
+	stale.leaseToken = "expired"
+	for _, check := range []struct {
+		item telegramNotificationOutboxItem
+		want int
+	}{{stale, 1}, {item, 0}} {
+		if _, err := a.telegramDeliverySettings(t.Context(), check.item); !errors.Is(err, sql.ErrNoRows) {
+			t.Fatalf("revoked preflight err=%v", err)
+		}
+		var count int
+		if err := a.db.QueryRow("SELECT COUNT(*) FROM telegram_notification_outbox WHERE id=?", item.id).Scan(&count); err != nil || count != check.want {
+			t.Fatalf("remaining=%d want=%d err=%v", count, check.want, err)
 		}
 	}
 }

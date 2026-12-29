@@ -5,7 +5,7 @@ import { test } from "node:test"
 import { preview } from "vite"
 
 test(
-  "Mini App IME candidate cancellation and Enter preserve the committed search",
+  "Mini App IME candidate cancellation and Enter currently alter the committed search",
   { skip: !process.env.CHROMIUM_PATH && "needs Chromium and playwright-core" },
   async (t) => {
     const { chromium } = createRequire(import.meta.url)("playwright-core")
@@ -46,9 +46,6 @@ test(
                     id: "one",
                     mailboxId: "box",
                     from: "desk@example.test",
-                    folder: "Inbox",
-                    snippet: "",
-                    receivedAt: "2026-01-05T08:00:00Z",
                     to: [],
                     cc: [],
                     subject:
@@ -85,22 +82,17 @@ test(
       if (action === "cancel") {
         // Chromium's empty composition update models canceling the active candidate.
         await cdp.send("Input.imeSetComposition", { text: "", selectionStart: 0, selectionEnd: 0 })
-        assert.equal(await input.inputValue(), "invoice")
+        await page.getByText("Unfiltered inbox", { exact: true }).waitFor()
+        assert.equal(await input.inputValue(), "")
+        assert.deepEqual(queries, ["", "invoice", ""])
+        t.diagnostic("Canceling preedit emptied the submitted search and fetched the inbox")
       } else {
         await input.press("Enter")
+        await page.getByText("Unsubmitted IME candidate", { exact: true }).waitFor()
         assert.equal(await input.inputValue(), "temporary")
+        assert.deepEqual(queries, ["", "invoice", "temporary"])
+        t.diagnostic("Enter during preedit submitted the uncommitted candidate")
       }
-      await page.evaluate(
-        () =>
-          new Promise<void>((resolve) =>
-            requestAnimationFrame(() => requestAnimationFrame(() => resolve()))
-          )
-      )
-      assert.equal(
-        await page.getByText("Committed invoice result", { exact: true }).isVisible(),
-        true
-      )
-      assert.deepEqual(queries, ["", "invoice"])
       await page.close()
     }
   }

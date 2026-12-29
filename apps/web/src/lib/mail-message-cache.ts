@@ -6,19 +6,11 @@ import {
   type QueryClient,
 } from "@tanstack/react-query"
 import { confirmMailProbeFlag } from "./mail-pagination"
+import { isMailRouteId } from "./mail-selection"
 import { MESSAGE_DETAIL_QUERY_KEY, MESSAGE_THREAD_QUERY_KEY } from "./query-cache"
-import {
-  type MailIdentity,
-  isMailRouteId,
-  matchesMailDetail,
-  optionalText,
-  patchableMailRow,
-  validAddresses,
-  validMailRow,
-  validateMailRows,
-} from "./mail-validation"
-export { checkedMailPage, matchesMailDetail, validMailRow } from "./mail-validation"
+import { isMailRouteId } from "./mail-selection"
 import { mailSearchFlags } from "./mail-search"
+import { indexedMailQuery, supersedeMailProbes } from "./mail-pagination"
 import { ApiError } from "./ui-errors"
 import type {
   ExternalImapAccount,
@@ -91,6 +83,7 @@ export function cachedMailMessage(client: QueryClient, id: string, accountId?: M
   return undefined
 }
 
+type MailIdentity = Pick<MailMessage, "id" | "mailboxId" | "externalAccountId">
 type ThreadMember = MailIdentity & Pick<MailMessage, "threadId">
 
 // select 拒绝整条游标链时，React Query 仍可能带着上一次成功选择的结果，
@@ -98,15 +91,19 @@ type ThreadMember = MailIdentity & Pick<MailMessage, "threadId">
 class InvalidMailPagesError extends ApiError {}
 
 // 禁用查询不会清掉缓存，迟到的首载也可能仍然成功。权限收回后，旧结果
-// 不能继续驱动阅读器自动已读、右键菜单或通知。翻页失败仍可使用已有页。
+// 不能继续驱动右键菜单或通知。邮件列表接口也会用 404 隐藏不可访问的邮箱、文件夹或标签。
 export function readableMailData<T>(
   enabled: boolean,
   result: { data?: T; isError: boolean; isFetchNextPageError?: boolean; error?: unknown }
 ) {
+  const { error } = result
   if (
     !enabled ||
     (result.isError &&
-      (!result.isFetchNextPageError || result.error instanceof InvalidMailPagesError))
+      (!result.isFetchNextPageError ||
+        error instanceof InvalidMailPagesError ||
+        (error instanceof ApiError &&
+          (error.status === 401 || error.status === 403 || error.status === 404))))
   )
     return undefined
   return result.data
@@ -223,6 +220,76 @@ export function mailThreadForReader<T extends MailMessage>(
   return { items, refetch: false }
 }
 
+// 深链可能指向另一个邮箱，直连账号间还可能复用同一 UID。
+// 聚合视图没有指定邮箱，仍须确认返回了归属邮箱，才能显示、自动已读或引用。
+export function matchesMailDetail(detail: MailIdentity | null | undefined, expected: MailIdentity) {
+  return (
+    typeof expected.id === "string" &&
+    isMailRouteId(expected.id) &&
+    detail?.id === expected.id &&
+    typeof detail.mailboxId === "string" &&
+    !!detail.mailboxId.trim() &&
+    (!expected.mailboxId || detail.mailboxId === expected.mailboxId) &&
+    (detail.externalAccountId || "") === (expected.externalAccountId || "")
+  )
+}
+
+// 列表、会话和详情都能直接触发写操作。缺失的已读标志不能按未读处理，
+// 地址和正文类型异常时也不能交给阅读器或用于回复。Go 的空地址列表可为 null。
+function optionalText(value: unknown) {
+  return value == null || typeof value === "string"
+}
+
+function validAddresses(value: unknown) {
+  return value == null || (Array.isArray(value) && value.every((item) => typeof item === "string"))
+}
+
+// 未挂载的缓存还没经过 select。建立索引和跨查询写回时，只访问 ID、标签和
+// 标志，跳过损坏的行，避免一份旧快照中断其它邮箱的写入或回滚。
+function patchableMailRow(row: MailMessage) {
+  return (
+    typeof row?.id === "string" &&
+    isMailRouteId(row.id) &&
+    (row.labels == null ||
+      (Array.isArray(row.labels) &&
+        row.labels.every(
+          (label) =>
+            typeof label?.name === "string" &&
+            typeof label.id === "string" &&
+            optionalText(label.color)
+        )))
+  )
+}
+
+export function validMailRow(row: MailMessage) {
+  return (
+    patchableMailRow(row) &&
+    typeof row.folder === "string" &&
+    typeof row.from === "string" &&
+    optionalText(row.fromName) &&
+    optionalText(row.replyTo) &&
+    optionalText(row.mailboxAddress) &&
+    optionalText(row.recipientAddress) &&
+    validAddresses(row.to) &&
+    validAddresses(row.cc) &&
+    validAddresses(row.bcc) &&
+    typeof row.subject === "string" &&
+    typeof row.snippet === "string" &&
+    optionalText(row.bodyText) &&
+    optionalText(row.bodyHtml) &&
+    optionalText(row.verificationCode) &&
+    optionalText(row.sentAt) &&
+    typeof row.receivedAt === "string" &&
+    typeof row.isRead === "boolean" &&
+    typeof row.isStarred === "boolean" &&
+    (row.hasAttachments == null || typeof row.hasAttachments === "boolean") &&
+    optionalText(row.threadId) &&
+    (row.threadCount == null || (Number.isSafeInteger(row.threadCount) && row.threadCount >= 0)) &&
+    (row.sendQueueId == null ||
+      (typeof row.sendQueueId === "string" && (!row.sendQueueId || isMailRouteId(row.sendQueueId))))
+  )
+}
+
 // 重试、取消和时间线都按任务 ID 操作，不再传邮箱。包括会话恢复在内，
 // 必须在显示任务之前核对归属，避免同一 ID 被多行选中并重复提交。
 function checkTaskRows<T extends ScheduledSend | SendQueueItem>(
@@ -304,16 +371,34 @@ export function checkedMailPages(
   mailbox?: string | ReadonlySet<string>,
   externalAccountId?: string
 ) {
+  const mailboxId = typeof mailbox === "string" ? mailbox : undefined
+  const owned = typeof mailbox === "string" ? undefined : mailbox
   const checked = new WeakSet<ListResponse<MailMessage>>()
   function validate(page: ListResponse<MailMessage>, cursor: unknown, FormatError = ApiError) {
     if (page?.nextCursor && page.nextCursor === cursor) throw new FormatError(0, "响应内容格式错误")
     if (checked.has(page)) return
-    const positions = validateMailRows(page, mailbox, externalAccountId, FormatError)
+    if (
+      !Array.isArray(page?.items) ||
+      (page.nextCursor !== undefined && typeof page.nextCursor !== "string") ||
+      (page.totalCount !== undefined &&
+        (!Number.isSafeInteger(page.totalCount) || page.totalCount < 0))
+    )
+      throw new FormatError(0, "响应内容格式错误")
+    const positions = new Map<string, number>()
+    for (const row of page.items) {
+      if (
+        !validMailRow(row) ||
+        positions.has(row.id) ||
+        (owned && !owned.has(row.mailboxId ?? "")) ||
+        !matchesMailDetail(row, { id: row.id, mailboxId, externalAccountId })
+      )
+        throw new FormatError(0, "响应内容格式错误")
+      positions.set(row.id, positions.size)
+    }
     pageRows.set(page.items, { positions })
     checked.add(page)
   }
   return {
-    validate,
     async loadPage(cursor: string, signal: AbortSignal) {
       const page = await request(cursor, signal)
       validate(page, cursor)
@@ -376,7 +461,7 @@ export async function activeComposeDetail(
   if (readerKey[0] !== "message" || readerKey[1] !== row.id) return
   const account = readerKey[2] === "external" ? readerKey[3] : undefined
   if ((account || "") !== (row.externalAccountId || "")) return
-  const query = client.getQueryCache().find<MailMessage>({ queryKey: readerKey, exact: true })
+  const query = indexedMailQuery<MailMessage>(client, readerKey)
   if (!query?.isActive()) return
   if (query.state.fetchStatus === "fetching") await query.promise
   const { data, status, fetchStatus, isInvalidated } = query.state
@@ -535,7 +620,6 @@ export function patchMailCache(
         const current = state.data as ListResponse<MailMessage>
         const items = patchItems(current.items, true)
         if (items) patch({ ...current, items })
-
         continue
       }
       if (queryKey[0] !== "messages" && queryKey[0] !== "external-messages") continue
@@ -664,7 +748,6 @@ export function cancelMailRefreshes(client: QueryClient, id?: string, accountId?
       // 写入成功，也未必会重查同一筛选。保留请求，迟到的标志由确认逻辑校正。
       if (state.isInvalidated) return false
       if (state.fetchStatus === "idle" || !state.data || state.fetchMeta?.fetchMore) return false
-
       if (queryKey[0] === "message") return id === undefined || queryKey[1] === id
       if (queryKey[0] !== "messages" && queryKey[0] !== "external-messages") return false
       const data = state.data as InfiniteData<ListResponse<MailMessage>>
@@ -687,8 +770,7 @@ export async function reconcileMailFlag(
   accountId?: MailAccount
 ) {
   if (!isCurrent()) return
-  confirmMailProbeFlag(client, (key) => matchesMailAccount(key, accountId), id, field, value)
-
+  supersedeMailProbes(client, (key) => matchesMailAccount(key, accountId))
   const update = (row: MailMessage) => (row[field] === value ? row : { ...row, [field]: value })
   patchMailCache(client, update, id, undefined, accountId)
   const pending = client.getQueryCache().findAll({
@@ -871,6 +953,15 @@ export function refreshSyncedMail(client: QueryClient, manual = false) {
   })
 }
 
+// 单封移动或删除只写本地邮件或导入副本。回执不确定时不传邮箱，保留完整核对。
+export function refreshRemovedMail(client: QueryClient, id: string, mailboxId?: string) {
+  return invalidateMailQueries(client, (key) => {
+    if (!matchesMailAccount(key) || !matchesRefreshMailbox(key, mailboxId)) return false
+    if (key[0] === MESSAGE_DETAIL_QUERY_KEY) return key[1] === id
+    return mailListQueries.has(String(key[0])) || key[0] === "scheduled-sends"
+  })
+}
+
 // 整箱处理没有逐封 ID，可能改变任一缓存页、会话或尚在首载的详情。
 // 勾选操作和当前页已读只重取提交过的详情。超时或部分失败时也可能已有写入。
 export function refreshMailBatch(
@@ -881,10 +972,16 @@ export function refreshMailBatch(
 ) {
   return invalidateMailQueries(client, (key) => {
     if (!matchesMailAccount(key)) return false
-    if (key[0] === MESSAGE_DETAIL_QUERY_KEY) return !ids || ids.has(String(key[1]))
+    if (key[0] === MESSAGE_DETAIL_QUERY_KEY) {
+      if (ids) return ids.has(String(key[1]))
+      // 整箱已读没有逐封 ID。仅明确归属其他自有邮箱的详情可以跳过。
+      if (action === "read" && mailboxId && key[2] === "owned" && key[3])
+        return key[3] === mailboxId
+      return true
+    }
     // 标志不改变标签成员和投递任务。只有已读会影响文件夹未读数。
     if (action === "read" || action === "star") {
-      if (!matchesFlagRefreshMailbox(key, mailboxId)) return false
+      if (!matchesRefreshMailbox(key, mailboxId)) return false
       return (
         key[0] === "messages" ||
         key[0] === "external-messages" ||
@@ -937,12 +1034,20 @@ export function mailListUsesFlag(key: readonly unknown[], flag: "read" | "starre
   return flags[flag]
 }
 
-// 本地标志写入只影响原邮箱及聚合视图。外部导入列表的键只有账号 ID，
+// 本地写入只影响原邮箱及聚合视图。外部导入列表的键只有账号 ID，
 // 仍按原来的命名空间处理；直连写入继续用账号和连接指纹隔离。
-function matchesFlagRefreshMailbox(key: readonly unknown[], mailboxId?: string) {
+function matchesRefreshMailbox(key: readonly unknown[], mailboxId?: string) {
   if (!mailboxId) return true
   if (key[0] === "messages") return key[1] === mailboxId || key[1] === ALL_MAILBOXES_ID
-  if (key[0] === "folders" || key[0] === "mail-stats") return key[1] === mailboxId || !key[1]
+  if (key[0] === MESSAGE_THREAD_QUERY_KEY && key[1] === "owned" && key.length === 4)
+    return key[2] === mailboxId
+  if (
+    key[0] === "folders" ||
+    key[0] === "mail-stats" ||
+    key[0] === "labels" ||
+    key[0] === "scheduled-sends"
+  )
+    return key[1] === mailboxId || !key[1]
   return true
 }
 
@@ -967,7 +1072,7 @@ export async function confirmMailRead(
         (typeof accountId !== "object" || key[2] === accountId.scope)
       )
     if (!matchesMailAccount(key, accountId)) return false
-    if (!matchesFlagRefreshMailbox(key, mailboxId)) return false
+    if (!matchesRefreshMailbox(key, mailboxId)) return false
     if (mailListUsesFlag(key, "read")) return true
     return key[0] === "folders" || key[0] === "folders-all" || key[0] === "mail-stats"
   })
@@ -987,7 +1092,7 @@ export async function confirmMailStar(
   const reconciliation = reconcileMailFlag(client, id, "isStarred", starred, isCurrent, accountId)
   const refresh = invalidateMailQueries(client, (key) => {
     if (!matchesMailAccount(key, accountId)) return false
-    if (!matchesFlagRefreshMailbox(key, mailboxId)) return false
+    if (!matchesRefreshMailbox(key, mailboxId)) return false
     return mailListUsesFlag(key, "starred") || key[0] === "mail-stats"
   })
   await Promise.all([reconciliation, refresh])

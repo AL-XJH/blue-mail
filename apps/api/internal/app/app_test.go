@@ -1328,14 +1328,32 @@ func TestSeedWelcomeMessageLayout(t *testing.T) {
 	if checklist == nil {
 		t.Fatal("welcome instructions should be an ordered list")
 	}
-	items := 0
+	var items []*html.Node
 	for node := range checklist.ChildNodes() {
 		if node.Type == html.ElementNode && node.Data == "li" {
-			items++
+			items = append(items, node)
 		}
 	}
-	if items != 2 {
-		t.Fatalf("welcome checklist has %d items, want 2", items)
+	if len(items) != 2 {
+		t.Fatalf("welcome checklist has %d items, want 2", len(items))
+	}
+	var warning bool
+	for node := range items[0].ChildNodes() {
+		if node.Type == html.ElementNode && node.Data == "strong" && node.FirstChild != nil && node.FirstChild.Data == "默认管理员密码。" {
+			warning = true
+		}
+	}
+	if !warning {
+		t.Fatal("the first step must emphasize the password even without color")
+	}
+	badges := 0
+	for node := range items[1].ChildNodes() {
+		if node.Type == html.ElementNode && node.Data == "abbr" {
+			badges++
+		}
+	}
+	if badges != 4 {
+		t.Fatalf("the DNS step has %d abbreviations, want 4", badges)
 	}
 	stylesheet.Parent.RemoveChild(stylesheet)
 	var unstyled strings.Builder

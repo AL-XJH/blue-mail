@@ -69,6 +69,12 @@ export class MailMutationRevisions {
     }
   >()
   private nextRevision = 0
+  private readonly generation = authSessionGeneration()
+
+  get active() {
+    return this.generation === authSessionGeneration()
+  }
+
   begin(key: string): number {
     const revision = ++this.nextRevision
     this.revisions.set(key, revision)
@@ -159,4 +165,15 @@ export class MailAutoRead {
   }
 }
 
-export { mailSessionRevisions as mailMutationRevisions }
+// 离开邮件页不会取消正在执行的 mutation。返回时必须沿用同一缓存的写队列
+// 和回滚基准，否则旧阅读器的自动已读可能晚于新阅读器的手动未读。
+const revisionsByClient = new WeakMap<QueryClient, MailMutationRevisions>()
+
+export function mailMutationRevisions(client: QueryClient) {
+  let revisions = revisionsByClient.get(client)
+  if (!revisions?.active) {
+    revisions = new MailMutationRevisions()
+    revisionsByClient.set(client, revisions)
+  }
+  return revisions
+}

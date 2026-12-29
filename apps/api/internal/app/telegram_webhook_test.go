@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -193,13 +194,20 @@ func TestTelegramReplyAddressesAndThread(t *testing.T) {
 		t.Fatal(err)
 	}
 	settings := telegramSettingsRecord{UserID: user.ID, ChatID: "123", BotTokenCiphertext: token, Enabled: true}
-	receipts := make(chan string, 8)
+	type receipt struct {
+		Text  string
+		Reply struct {
+			MessageID    int64 `json:"message_id"`
+			AllowMissing bool  `json:"allow_sending_without_reply"`
+		} `json:"reply_parameters"`
+	}
+	receipts := make(chan receipt, 8)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var body struct{ Text string }
+		var body receipt
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			t.Error(err)
 		}
-		receipts <- body.Text
+		receipts <- body
 		io.WriteString(w, `{"ok":true,"result":{"message_id":77}}`)
 	}))
 	defer server.Close()
@@ -224,19 +232,25 @@ func TestTelegramReplyAddressesAndThread(t *testing.T) {
 		VALUES ('notice','evt',?,?,?,'','{}',?,?,?,?,77,'123')`, user.ID, mb.ID, id, stamp, stamp, stamp, stamp); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := a.db.Exec(`INSERT INTO telegram_notification_settings(user_id,bot_token_ciphertext,chat_id,enabled,created_at,updated_at)
+		VALUES(?,?,'123',1,?,?)`, user.ID, token, stamp, stamp); err != nil {
+		t.Fatal(err)
+	}
+	incomingID := int64(77)
 	reply := func(want string) {
 		t.Helper()
-		a.handleTelegramReply(ctx, settings, &telegramIncomingMessage{Chat: telegramChat{ID: 123}, MessageID: 78, Text: "received", ReplyToMessage: &telegramReplyTo{MessageID: 77}})
+		incomingID++
+		a.handleTelegramReply(ctx, settings, &telegramIncomingMessage{Chat: telegramChat{ID: 123}, MessageID: incomingID, Text: "received", ReplyToMessage: &telegramReplyTo{MessageID: 77}})
 		select {
 		case got := <-receipts:
-			if !strings.Contains(got, want) {
-				t.Fatalf("receipt=%q want %q", got, want)
+			if !strings.Contains(got.Text, want) || got.Reply.MessageID != incomingID || !got.Reply.AllowMissing || strings.Contains(got.Text, "internal-test") {
+				t.Fatalf("receipt did not match incoming message %d and expected hint %q", incomingID, want)
 			}
 		default:
 			t.Fatal("missing receipt")
 		}
 	}
-	reply("已回复 Help+Case@example.test")
+	reply("已提交回复给 Help+Case@example.test")
 	var mime string
 	if err := a.db.QueryRow(`SELECT mime_base64 FROM send_queue`).Scan(&mime); err != nil {
 		t.Fatal(err)
@@ -266,7 +280,27 @@ func TestTelegramReplyAddressesAndThread(t *testing.T) {
 	if _, err := a.db.Exec("UPDATE messages SET reply_to='' WHERE id=?", id); err != nil {
 		t.Fatal(err)
 	}
-	reply("已回复 noreply@example.test")
+	reply("已提交回复给 noreply@example.test")
+	if _, err := a.db.Exec(`CREATE TRIGGER fail_reply BEFORE INSERT ON send_queue BEGIN SELECT RAISE(ABORT, 'internal-test'); END`); err != nil {
+		t.Fatal(err)
+	}
+	reply("避免重复发送")
+	a.updateConfig(func(cfg *Config) { cfg.SMTPHost = "" })
+	reply("核对收件人和邮箱配置")
+	if err := a.db.QueryRow("SELECT COUNT(*) FROM send_queue").Scan(&count); err != nil || count != 2 {
+		t.Fatalf("queued=%d err=%v", count, err)
+	}
+}
+
+func TestTelegramReplyFailureHints(t *testing.T) {
+	for cause, hint := range map[error]string{
+		errSMTPRateLimited: "发送次数", errMailboxQuotaExceeded: "邮箱空间", errMessageTooLarge: "缩短正文", errSenderNotAuthorized: "发件身份", errInvalidRecipient: "核对收件人", context.DeadlineExceeded: "避免重复发送",
+	} {
+		got := telegramReplyFailure(fmt.Errorf("internal-test: %w", cause))
+		if !strings.Contains(got, hint) || strings.Contains(got, "internal-test") {
+			t.Errorf("unexpected hint for %v", cause)
+		}
+	}
 }
 
 func TestTelegramReplyHeaders(t *testing.T) {
@@ -428,12 +462,12 @@ func TestTelegramPreviewPagination(t *testing.T) {
 			t.Fatalf("edits for %q=%d", data, len(edits))
 		}
 		item := <-edits
-		want := "<b>A&amp;B</b>\nSender\n\n<blockquote>" + telegramEscapeText(chunk) + "</blockquote>\n" + footer
+		want := "<b>A&amp;B</b>\nSender\n\n<blockquote>" + telegramEscapeText(chunk) + "</blockquote>\n<i>" + footer + "</i>"
 		if item.MessageID != 55 || item.Mode != "HTML" || item.Text != want {
 			t.Fatalf("%q bad edit: message=%d mode=%q text bytes=%d want=%d", data, item.MessageID, item.Mode, len(item.Text), len(want))
 		}
 		rows := item.Markup.Rows
-		if len(rows) != 2 || len(rows[1]) != 2 || rows[1][0].Text != "返回" || rows[1][1].Text != "打开邮件" {
+		if len(rows) != 2 || len(rows[1]) != 2 || rows[1][0].Text != "返回通知" || rows[1][1].Text != "打开邮件" {
 			t.Fatalf("unexpected preview action row: %v", rows)
 		}
 		if len(rows[0]) != boolInt(prev != "")+boolInt(next != "") || (prev != "" && rows[0][0].Data != prev) {
@@ -448,16 +482,16 @@ func TestTelegramPreviewPagination(t *testing.T) {
 				buttons[b.Text] = b.Data + b.URL
 			}
 		}
-		if buttons["← 上一页"] != prev || buttons["下一页 →"] != next || buttons["返回"] != "l:notice" || buttons["打开邮件"] != payload.URL {
+		if buttons["← 上一页"] != prev || buttons["下一页 →"] != next || buttons["返回通知"] != "l:notice" || buttons["打开邮件"] != payload.URL {
 			t.Fatalf("bad navigation %v", buttons)
 		}
 		return buttons
 	}
-	buttons := page("p:notice", first, "1 / 3", "", "p2:notice")
-	buttons = page(buttons["下一页 →"], second, "2 / 3", "p:notice", "p3:notice")
-	buttons = page(buttons["下一页 →"], "最后一段", "3 / 3", "p2:notice", "")
-	buttons = page(buttons["← 上一页"], second, "2 / 3", "p:notice", "p3:notice")
-	click(buttons["返回"])
+	buttons := page("p:notice", first, "第 1 页，共 3 页", "", "p2:notice")
+	buttons = page(buttons["下一页 →"], second, "第 2 页，共 3 页", "p:notice", "p3:notice")
+	buttons = page(buttons["下一页 →"], "最后一段", "第 3 页，共 3 页", "p2:notice", "")
+	buttons = page(buttons["← 上一页"], second, "第 2 页，共 3 页", "p:notice", "p3:notice")
+	click(buttons["返回通知"])
 	if len(edits) != 1 || (<-edits).Text != "card" {
 		t.Fatal("failed to restore original card")
 	}
@@ -470,10 +504,18 @@ func TestTelegramPreviewPagination(t *testing.T) {
 
 	t.Run("summary and return", func(t *testing.T) {
 		const content = "明天确认 A & B\n</blockquote><b>请核对</b>"
+		inputs := make(chan string, 8)
 		ai := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path != "/chat/completions" {
 				t.Errorf("unexpected summary endpoint %q", r.URL.Path)
 			}
+			var req translateAIChatRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.Messages) != 2 {
+				t.Error("expected summary prompt and body")
+				http.Error(w, "bad request", 400)
+				return
+			}
+			inputs <- req.Messages[1].Content
 			io.WriteString(w, `{"choices":[{"message":{"content":`+jsonEncode(content+strings.Repeat("&", 4000))+`}}]}`)
 		}))
 		defer ai.Close()
@@ -488,7 +530,7 @@ func TestTelegramPreviewPagination(t *testing.T) {
 			t.Fatalf("summary edits = %d", len(edits))
 		}
 		item := <-edits
-		want := "<b>摘要</b>\n<blockquote>明天确认 A &amp; B\n&lt;/blockquote&gt;&lt;b&gt;请核对&lt;/b&gt;" + strings.Repeat("&amp;", 3985-len([]rune(content))) + "…</blockquote>"
+		want := "<b>AI 摘要</b>\n\n<blockquote>明天确认 A &amp; B\n&lt;/blockquote&gt;&lt;b&gt;请核对&lt;/b&gt;" + strings.Repeat("&amp;", 3985-len([]rune(content))) + "…</blockquote>"
 		if item.MessageID != 55 || item.Mode != "HTML" || item.Text != want {
 			t.Fatal("summary must be a single escaped quote with the original text budget")
 		}
@@ -499,6 +541,45 @@ func TestTelegramPreviewPagination(t *testing.T) {
 		click(rows[0][0].Data)
 		if len(edits) != 1 || (<-edits).Text != "card" {
 			t.Fatal("failed to return from summary")
+		}
+		if len(inputs) != 1 || <-inputs != telegramTruncateRunes(payload.Body, 6000) {
+			t.Fatal("notification summary changed")
+		}
+		for _, bad := range []string{"s0:notice", "s-1:notice", "s4:notice", "s99999999999:notice"} {
+			click(bad)
+		}
+		if len(inputs) != 0 || len(edits) != 0 {
+			t.Fatal("invalid page requested summary")
+		}
+		for _, tc := range []struct{ action, summary, body, number string }{
+			{"p:notice", "s1:notice", first, "1"},
+			{"p3:notice", "s3:notice", "最后一段", "3"},
+		} {
+			click(tc.action)
+			if len(edits) != 1 {
+				t.Fatal("missing preview")
+			}
+			original := <-edits
+			button := original.Markup.Rows[0][0]
+			if button.Data != tc.summary || button.Text != "本页摘要" {
+				t.Fatalf("unexpected summary button: %+v", button)
+			}
+			click(button.Data)
+			if len(inputs) != 1 || <-inputs != tc.body || len(edits) != 1 {
+				t.Fatalf("wrong summary input for page %s", tc.number)
+			}
+			summary := <-edits
+			if !strings.HasPrefix(summary.Text, "<b>AI 摘要 · 第 "+tc.number+" 页，共 3 页</b>") || telegramVisibleRuneLen(summary.Text) > 4096 {
+				t.Fatal("wrong page label or too long")
+			}
+			back := summary.Markup.Rows[0][0]
+			if back.Data != tc.action || back.Text != "返回第 "+tc.number+" 页" {
+				t.Fatalf("unexpected return button: %+v", back)
+			}
+			click(back.Data)
+			if len(edits) != 1 || jsonEncode(<-edits) != jsonEncode(original) {
+				t.Fatal("original page was not restored")
+			}
 		}
 	})
 
@@ -533,9 +614,32 @@ func TestTelegramPreviewActionsWithoutLink(t *testing.T) {
 			t.Fatalf("unexpected keyboard for page %d/%d: %v", tc.page, tc.pages, rows)
 		}
 		bottom := rows[len(rows)-1]
-		if len(bottom) != 1 || bottom[0]["text"] != "返回" || bottom[0]["callback_data"] != "l:notice" {
+		if len(bottom) != 1 || bottom[0]["text"] != "返回通知" || bottom[0]["callback_data"] != "l:notice" {
 			t.Fatalf("unexpected action row without URL: %v", bottom)
 		}
+	}
+}
+
+func TestTelegramPreviewFooter(t *testing.T) {
+	pinRuleDateZoneUTC(t)
+	payload := telegramNotificationPayload{
+		Subject: "日程", From: "Team", SentAt: "2026-12-04T10:53:21Z",
+		Body: strings.Repeat("&", telegramPreviewBodyMaxRunes),
+	}
+	single, pages := telegramPreviewPage(payload, 1)
+	if pages != 1 || !strings.HasSuffix(single, "</blockquote>\n<i>12/04 10:53</i>") {
+		t.Fatal("single page should show only the receipt time")
+	}
+	payload.Body += "结束"
+	first, pages := telegramPreviewPage(payload, 1)
+	if pages != 2 || !strings.HasSuffix(first, "</blockquote>\n<i>12/04 10:53 · 第 1 页，共 2 页</i>") ||
+		strings.Count(first, "&amp;") != telegramPreviewBodyMaxRunes || telegramVisibleRuneLen(first) > 4096 {
+		t.Fatal("date and page should share one footer without cutting off content")
+	}
+	payload.SentAt = "invalid"
+	last, _ := telegramPreviewPage(payload, 2)
+	if !strings.HasSuffix(last, "<blockquote>结束</blockquote>\n<i>第 2 页，共 2 页</i>") {
+		t.Fatal("missing timestamp should not leave a separator before the page")
 	}
 }
 
@@ -581,6 +685,7 @@ func TestTelegramPrivatePreviewFlags(t *testing.T) {
 		Text   string
 		Markup struct {
 			Rows [][]struct {
+				Text string `json:"text"`
 				Data string `json:"callback_data"`
 			} `json:"inline_keyboard"`
 		} `json:"reply_markup"`
@@ -614,8 +719,12 @@ func TestTelegramPrivatePreviewFlags(t *testing.T) {
 		}
 		item := <-edits
 		rows := item.Markup.Rows
-		if !strings.Contains(item.Text, "第二页") || !strings.HasSuffix(item.Text, "2 / 2") || len(rows) != 3 || len(rows[0]) != 2 || rows[0][0].Data != read+":2:notice" || rows[0][1].Data != star+":2:notice" || rows[1][0].Data != "p:notice" || rows[2][0].Data != "l:notice" {
+		if !strings.Contains(item.Text, "第二页") || !strings.HasSuffix(item.Text, "<i>第 2 页，共 2 页</i>") || len(rows) != 3 || len(rows[0]) != 2 || rows[0][0].Data != read+":2:notice" || rows[0][1].Data != star+":2:notice" || rows[1][0].Data != "p:notice" || rows[2][0].Data != "l:notice" {
 			t.Fatalf("%s lost page or controls: %+v", data, rows)
+		}
+		labels := map[string]string{"read": "标为已读", "unread": "标为未读", "star": "添加星标", "unstar": "取消星标"}
+		if rows[0][0].Text != labels[read] || rows[0][1].Text != labels[star] {
+			t.Fatalf("%s labels do not describe the next actions: %+v", data, rows[0])
 		}
 		state, err := a.maildirMessageState(ctx, ids[0])
 		if err != nil || state.IsRead != (read == "unread") || state.IsStarred != (star == "unstar") {
@@ -692,5 +801,85 @@ func BenchmarkTelegramReplyHistory(b *testing.B) {
 			}
 			b.ReportMetric(float64(calls.Load())/float64(b.N), "sql/op")
 		})
+	}
+}
+
+func TestTelegramWebhookReplyRedelivery(t *testing.T) {
+	a := newTelegramTestApp(t)
+	user, mailbox, original := seedTelegramRuleReplay(t, a)
+	a.updateConfig(func(cfg *Config) { cfg.SMTPHost = "127.0.0.1"; cfg.SMTPPort = "1" })
+	bot, err := a.encryptNotificationSecret(testTelegramBotToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const secret = "reply-test"
+	if _, err := a.db.Exec("UPDATE telegram_notification_settings SET bot_token_ciphertext=?,webhook_secret=? WHERE user_id=?", bot, hashTelegramWebhookSecret(secret), user); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.db.Exec("UPDATE telegram_notification_outbox SET delivered_at=?,telegram_message_id=77,chat_id='123' WHERE message_id=?", queueTimestamp(a.now()), original); err != nil {
+		t.Fatal(err)
+	}
+	receipts := make(chan struct{}, 16)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		receipts <- struct{}{}
+		io.WriteString(w, `{"ok":true,"result":{"message_id":99}}`)
+	}))
+	defer server.Close()
+	a.telegramAPIBaseURL = server.URL
+	router := a.Router()
+	post := func(id int) {
+		body := fmt.Sprintf(`{"update_id":1,"message":{"message_id":%d,"text":"confirmed","chat":{"id":123,"type":"private"},"reply_to_message":{"message_id":77}}}`, id)
+		req := httptest.NewRequest(http.MethodPost, "/api/telegram/webhook/"+secret, strings.NewReader(body))
+		req.Header.Set(telegramWebhookSecretHeader, secret)
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Errorf("webhook status %d", rec.Code)
+		}
+	}
+	check := func(want int) {
+		t.Helper()
+		var queued, sent int
+		if err := a.db.QueryRow("SELECT COUNT(*) FROM send_queue WHERE mailbox_id=?", mailbox).Scan(&queued); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.db.QueryRow("SELECT COUNT(*) FROM messages m JOIN folders f ON m.folder_id=f.id WHERE m.mailbox_id=? AND f.name='Sent'", mailbox).Scan(&sent); err != nil {
+			t.Fatal(err)
+		}
+		if queued != want || sent != want || len(receipts) != want {
+			t.Fatalf("queued=%d Sent=%d receipts=%d want=%d", queued, sent, len(receipts), want)
+		}
+	}
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() { post(78) })
+	}
+	wg.Wait()
+	check(1)
+	if err := a.migrateQueueLeases(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	post(78)
+	check(1)
+	settings, err := a.telegramSettingsRecord(t.Context(), user)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.db.Exec("UPDATE telegram_notification_settings SET enabled=0 WHERE user_id=?", user); err != nil {
+		t.Fatal(err)
+	}
+	a.handleTelegramReply(t.Context(), settings, &telegramIncomingMessage{Chat: telegramChat{ID: 123}, MessageID: 79, Text: "confirmed", ReplyToMessage: &telegramReplyTo{MessageID: 77}})
+	check(1)
+	if _, err := a.db.Exec("UPDATE telegram_notification_settings SET enabled=1 WHERE user_id=?", user); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.db.Exec("INSERT INTO telegram_reply_claims(reply_hash,created_at) VALUES('expired',?)", queueTimestamp(a.now().Add(-31*24*time.Hour))); err != nil {
+		t.Fatal(err)
+	}
+	post(79)
+	check(2)
+	var claims int
+	if err := a.db.QueryRow("SELECT COUNT(*) FROM telegram_reply_claims").Scan(&claims); err != nil || claims != 2 {
+		t.Fatalf("claims=%d err=%v", claims, err)
 	}
 }

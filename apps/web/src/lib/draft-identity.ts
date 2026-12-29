@@ -1,5 +1,5 @@
 import type { MailMessage } from "./api-types"
-import { isMailRouteId } from "./mail-validation"
+import { isMailRouteId } from "./mail-selection"
 
 // 通用请求层允许 204 和空响应。只有收到对应邮箱的实体才能推进保存或发送状态。
 export function matchesComposeMailbox(

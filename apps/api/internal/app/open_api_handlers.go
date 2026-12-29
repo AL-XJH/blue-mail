@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -32,12 +33,7 @@ func (a *App) handleOpenAPIListDomains(w http.ResponseWriter, r *http.Request) {
 		badRequest(w, err)
 		return
 	}
-	query, args, err := domainsListQuery(page.filters)
-	if err != nil {
-		badRequest(w, err)
-		return
-	}
-	query, args = page.sql(query, args, "name", "id")
+	query, args := openAPIListPage(openAPIDomainsSelect, "name,id", sortValue, cursorID, limit)
 	rows, err := a.db.QueryContext(r.Context(), query, args...)
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to list domains")
@@ -90,12 +86,7 @@ func (a *App) handleOpenAPIListMailboxes(w http.ResponseWriter, r *http.Request)
 		badRequest(w, err)
 		return
 	}
-	query, args, err := mailboxesListQuery(page.filters)
-	if err != nil {
-		badRequest(w, err)
-		return
-	}
-	query, args = page.sql(query, args, "mb.address", "mb.id")
+	query, args := openAPIListPage(openAPIMailboxesSelect, "mb.address,mb.id", sortValue, cursorID, limit)
 	rows, err := a.db.QueryContext(r.Context(), query, args...)
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to list mailboxes")
@@ -240,8 +231,10 @@ func (a *App) handleOpenAPICreateMailbox(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	defer tx.Rollback()
+	var write *adminWriteTx
 	if userID == "" {
-		if !a.guardAdminCredentialTx(w, r, tx, "mailboxes:write") {
+		write = a.guardAdminCredentialTx(w, r, tx, "mailboxes:write")
+		if write == nil {
 			return
 		}
 		actor := currentUser(r)
@@ -266,7 +259,8 @@ func (a *App) handleOpenAPICreateMailbox(w http.ResponseWriter, r *http.Request)
 			return
 		}
 	} else {
-		if !a.guardAdminTargetTx(w, r, tx, userID, checkedEmail, PermissionMailboxesCreate, "mailboxes:write") {
+		write = a.guardAdminTargetTx(w, r, tx, userID, checkedEmail, PermissionMailboxesCreate, "mailboxes:write")
+		if write == nil {
 			return
 		}
 		var disabled int
@@ -286,13 +280,12 @@ func (a *App) handleOpenAPICreateMailbox(w http.ResponseWriter, r *http.Request)
 		a.respondOpenAPICreateMailboxError(w, err)
 		return
 	}
-	if err := tx.Commit(); err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to create mailbox")
-		return
-	}
-	mailbox, err := a.mailboxByID(r.Context(), mailboxID)
+	mailbox, err := createdMailboxTx(r.Context(), tx, Mailbox{ID: mailboxID, UserID: userID, DomainID: req.DomainID, LocalPart: localPart, DisplayName: displayName, QuotaMB: quotaMB})
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to load mailbox")
+		return
+	}
+	if !write.commitOrRespond(w, "failed to create mailbox") {
 		return
 	}
 	respondJSON(w, http.StatusCreated, mailbox)
@@ -348,17 +341,18 @@ func (a *App) handleOpenAPIDeleteMailbox(w http.ResponseWriter, r *http.Request)
 		respondError(w, http.StatusUnauthorized, "authentication required")
 		return
 	}
-	a.deleteAuthorizedMailbox(w, r, id, func(owner string) *sql.Tx {
+	a.deleteAuthorizedMailbox(w, r, id, func(owner string) *adminWriteTx {
 		tx, err := a.db.BeginTx(r.Context(), nil)
 		if err != nil {
 			respondError(w, http.StatusInternalServerError, "failed to start transaction")
 			return nil
 		}
-		if !a.guardAdminTargetTx(w, r, tx, owner, "", PermissionMailboxesDelete, "mailboxes:write") {
+		write := a.guardAdminTargetTx(w, r, tx, owner, "", PermissionMailboxesDelete, "mailboxes:write")
+		if write == nil {
 			tx.Rollback()
 			return nil
 		}
-		return tx
+		return write
 	})
 }
 
@@ -409,7 +403,8 @@ func (a *App) handleOpenAPIResetMailboxPassword(w http.ResponseWriter, r *http.R
 		return
 	}
 	defer tx.Rollback()
-	if !a.guardAdminResetTx(w, r, tx, userID, targetEmail) {
+	write := a.guardAdminResetTx(w, r, tx, userID, targetEmail)
+	if write == nil {
 		return
 	}
 	if _, err := tx.ExecContext(r.Context(), `UPDATE users SET password_hash=?,updated_at=? WHERE id=?`, string(hash), now, userID); err != nil {
@@ -452,8 +447,11 @@ func (a *App) handleOpenAPIResetMailboxPassword(w http.ResponseWriter, r *http.R
 		respondError(w, http.StatusInternalServerError, "failed to revoke sessions")
 		return
 	}
-	if err := tx.Commit(); err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to save password")
+	if total, err := verifyPasswordChangeTx(r.Context(), tx, userID, string(hash)); err != nil || total != affected {
+		respondError(w, http.StatusInternalServerError, "failed to verify password update")
+		return
+	}
+	if !write.commitOrRespond(w, "failed to save password") {
 		return
 	}
 	a.auditAdmin(r, "user.password.reset", userID)
@@ -499,12 +497,12 @@ func (a *App) handleOpenAPISendMail(w http.ResponseWriter, r *http.Request) {
 	msg, err := a.sendMailWithSource(r.Context(), currentUser(r), mb, req, sendSourceOpenAPI)
 	if err != nil {
 		if idempotencyKey != "" {
-			// A disconnected client can cancel the send after reserving the key.
-			// Release only this unfinished request, independently of cancellation.
-			cleanup, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+			// The request itself may have been canceled during delivery. Release
+			// only this pending request so a retry need not wait for expiry.
+			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
 			defer cancel()
-			if _, releaseErr := a.db.ExecContext(cleanup, "DELETE FROM send_idempotency_keys WHERE user_id=? AND idempotency_key=? AND request_hash=? AND sent_message_id=''", currentUser(r).ID, idempotencyKey, requestHash); releaseErr != nil {
-				a.log.Warn("failed to release send idempotency key", "error", releaseErr)
+			if _, cleanupErr := a.db.ExecContext(cleanupCtx, `DELETE FROM send_idempotency_keys WHERE user_id=? AND idempotency_key=? AND request_hash=? AND sent_message_id=''`, currentUser(r).ID, idempotencyKey, requestHash); cleanupErr != nil {
+				a.log.Warn("failed to release send idempotency key", "error", cleanupErr)
 			}
 		}
 		a.respondSendError(w, err)
@@ -587,10 +585,58 @@ const openAPIMessageFrom = ` FROM messages m CROSS JOIN folders f
 	WHERE f.id=m.folder_id AND f.mailbox_id=m.mailbox_id AND m.mailbox_id=?
 	AND EXISTS (SELECT 1 FROM mailboxes WHERE id=? AND user_id=? AND status='active')`
 
+// openAPIMessageFilters adds optional flag filters and a half-open received_at
+// range. Compare against the stored UTC format so the time indexes stay usable.
+func openAPIMessageFilters(params url.Values) (string, []any, error) {
+	var where strings.Builder
+	var args []any
+	for _, filter := range []struct{ name, clause string }{
+		{"isRead", " AND m.is_read=?"},
+		{"isStarred", " AND m.is_starred=?"},
+		{"hasAttachments", " AND m.has_attachments=?"},
+	} {
+		values, exists := params[filter.name]
+		if !exists {
+			continue
+		}
+		if len(values) != 1 || values[0] != "true" && values[0] != "false" {
+			return "", nil, fmt.Errorf("%s must be a single true or false value", filter.name)
+		}
+		where.WriteString(filter.clause)
+		args = append(args, boolInt(values[0] == "true"))
+	}
+	bounds, err := parseAccountTimeRange(params, "receivedFrom", "receivedBefore")
+	if err != nil {
+		return "", nil, err
+	}
+	for _, filter := range []struct {
+		name, clause string
+		stamp        time.Time
+	}{
+		{"receivedFrom", " AND m.received_at>=?", bounds.from},
+		{"receivedBefore", " AND m.received_at<?", bounds.before},
+	} {
+		if filter.stamp.IsZero() {
+			continue
+		}
+		utc := filter.stamp.UTC()
+		if utc.Year() < 0 || utc.Year() > 9999 {
+			return "", nil, fmt.Errorf("%s is outside the supported UTC range", filter.name)
+		}
+		where.WriteString(filter.clause)
+		args = append(args, utc.Format(messageTimestampLayout))
+	}
+	if bounds.from.IsZero() && !bounds.before.IsZero() {
+		// An empty legacy timestamp is unknown and would otherwise sort before every bound.
+		where.WriteString(" AND m.received_at>''")
+	}
+	return where.String(), args, nil
+}
+
 func (a *App) handleOpenAPIMailboxMessages(w http.ResponseWriter, r *http.Request) {
 	user := currentUser(r)
 	mailboxID := strings.TrimSpace(chi.URLParam(r, "id"))
-	params := r.URL.Query()
+	params, paramsErr := url.ParseQuery(r.URL.RawQuery)
 	folder := strings.TrimSpace(params.Get("folder"))
 	if folder == "" {
 		folder = "Inbox"
@@ -616,6 +662,10 @@ func (a *App) handleOpenAPIMailboxMessages(w http.ResponseWriter, r *http.Reques
 		respondError(w, http.StatusInternalServerError, "failed to load mailbox")
 		return
 	}
+	if paramsErr != nil {
+		badRequest(w, errors.New("invalid query parameters"))
+		return
+	}
 	limit := parseOpenAPILimit(r, 30, 100)
 	cursorReceivedAt, cursorID, offset, err := parseMessageListCursor(params.Get("cursor"))
 	if err != nil {
@@ -628,10 +678,16 @@ func (a *App) handleOpenAPIMailboxMessages(w http.ResponseWriter, r *http.Reques
 		badRequest(w, err)
 		return
 	}
+	filters, filterArgs, err := openAPIMessageFilters(params)
+	if err != nil {
+		badRequest(w, err)
+		return
+	}
 	// Recheck the mailbox and name against the rows being returned in case of
 	// a concurrent transfer or rename. Legacy case variants must all match.
-	where := openAPIMessageFrom
+	where := openAPIMessageFrom + filters
 	args := []any{mailboxID, mailboxID, user.ID}
+	args = append(args, filterArgs...)
 	if !allFolders {
 		if matches == 0 {
 			respondJSON(w, http.StatusOK, map[string]any{"items": []MailMessage{}, "nextCursor": ""})
@@ -718,9 +774,14 @@ func scanDomain(row domainScanner) (Domain, error) {
 type mailboxScanner interface{ Scan(dest ...any) error }
 
 func scanMailbox(row mailboxScanner) (Mailbox, error) {
+	return scanMailboxWith(row)
+}
+
+func scanMailboxWith(row mailboxScanner, extra ...any) (Mailbox, error) {
 	var item Mailbox
 	var created string
-	err := row.Scan(&item.ID, &item.UserID, &item.UserEmail, &item.DomainID, &item.LocalPart, &item.Address, &item.DisplayName, &item.QuotaMB, &item.Status, &created)
+	dest := []any{&item.ID, &item.UserID, &item.UserEmail, &item.DomainID, &item.LocalPart, &item.Address, &item.DisplayName, &item.QuotaMB, &item.Status, &created}
+	err := row.Scan(append(dest, extra...)...)
 	if err != nil {
 		return item, err
 	}
@@ -750,6 +811,7 @@ type openAPISendStatus struct {
 }
 
 type openAPIRecipientStatus struct {
+	queueID    string
 	Recipient  string    `json:"recipient"`
 	Status     string    `json:"status"`
 	Reason     string    `json:"reason,omitempty"`

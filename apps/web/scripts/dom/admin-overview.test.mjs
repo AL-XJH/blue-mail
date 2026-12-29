@@ -11,6 +11,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
 window.matchMedia = () => Object.assign(new window.EventTarget(), { matches: true })
 const { AdminPage } = await import("@/pages/admin")
 const { api } = await import("@/lib/api")
+const { adminApi } = await import("@/lib/admin-api")
 const { clientPageSize } = await import("@/components/admin-config")
 after(() => window.close())
 
@@ -32,10 +33,10 @@ test("the overview pages DNS locally and still evaluates setup across the entire
     user: { id: "admin", role: "admin", displayName: "Test", permissions: [] },
   }))
   t.mock.method(api, "publicSettings", async () => ({}))
-  t.mock.method(api, "adminOverview", async () => ({ domains: 1000 }))
-  t.mock.method(api, "systemSettings", async () => ({}))
+  t.mock.method(adminApi, "adminOverview", async () => ({ domains: 1000 }))
+  t.mock.method(adminApi, "systemSettings", async () => ({}))
   const directory = Promise.withResolvers()
-  const list = t.mock.method(api, "domains", () => directory.promise)
+  const list = t.mock.method(adminApi, "domains", () => directory.promise)
   const items = Array.from({ length: 1000 }, (_, index) => ({
     id: String(index),
     name: "domain-" + index + ".example.org",
@@ -84,9 +85,9 @@ test("the overview pages DNS locally and still evaluates setup across the entire
   assert.equal(button("下一页"), undefined)
   assert.ok(!main().includes("至少一个域名 DNS 正常"))
 
-  const mailboxes = t.mock.method(api, "mailboxes", async () => ({ items: [] }))
-  const aliases = t.mock.method(api, "aliases", async () => ({ items: [] }))
-  const users = t.mock.method(api, "users", async () => ({ items: [] }))
+  const mailboxes = t.mock.method(adminApi, "mailboxes", async () => ({ items: [] }))
+  const aliases = t.mock.method(adminApi, "aliases", async () => ({ items: [] }))
+  const users = t.mock.method(adminApi, "users", async () => ({ items: [] }))
   const navigate = (section) =>
     click(document.querySelector('a[href="/admin?section=' + section + '"]'))
   const imports = []
@@ -122,8 +123,8 @@ test("the overview pages DNS locally and still evaluates setup across the entire
   await navigate("mailboxes")
   await waitFor(() => mailboxes.mock.callCount() === 2 && main().includes("暂无邮箱"))
 
-  const messages = t.mock.method(api, "adminMessages", async () => ({ items: [] }))
-  const audit = t.mock.method(api, "adminSendAudit", async () => ({ items: [] }))
+  const messages = t.mock.method(adminApi, "adminMessages", async () => ({ items: [] }))
+  const audit = t.mock.method(adminApi, "adminSendAudit", async () => ({ items: [] }))
   await navigate("messages")
   await waitFor(() => main().includes("暂无邮件"))
   assert.deepEqual(imports, ["@/components/admin-messages"])

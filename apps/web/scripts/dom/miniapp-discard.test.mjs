@@ -74,7 +74,7 @@ test("the inbox skips receipt verification code and a failed import keeps the dr
     },
   })
   t.after(() => loader.deregister())
-  const send = t.mock.method(api, "send", async (payload) => ({ ...payload, id: "sent", folder: "Sent", subject: payload.subject || "(no subject)", bodyText: payload.text }))
+  const send = t.mock.method(api, "send", async (payload) => ({ ...payload, id: "sent" }))
   await mount(t)
   assert.equal(imports, 0)
   await click(button("写信"))

@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"errors"
+	"slices"
 	"time"
 
 	"blue-mail-api/internal/backup/catalog"
@@ -331,19 +332,29 @@ func (a *App) executeBackupUpload(ctx context.Context, job backupJob, leases ...
 	return ordered, code
 }
 
-func (a *App) checkBackupTransferTarget(ctx context.Context, target backupTarget) error {
+// Use the same statement snapshot for the lease, cancellation, destination
+// and independently rotated Drive client. None of these checks alone grants
+// permission to start a transfer.
+func (a *App) checkBackupTransferTarget(ctx context.Context, state backupWorkerState, target backupTarget) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	vault, _, err := a.loadBackupDestinationState(ctx)
+	raw, ok := state.rows[backupDestinationSetting]
+	if !ok {
+		return errBackupConflict
+	}
+	policy, err := a.backupNetworkPolicy()
+	if err != nil {
+		return err
+	}
+	vault, _, err := a.openBackupDestinationState(raw, policy)
 	if err != nil {
 		return err
 	}
 	for _, record := range vault.Items {
 		if record.Config.ID == target.ID && !record.Config.Disabled && backupTargetFingerprint(record) == target.Fingerprint {
-			// The Drive client can rotate without changing the destination vault.
-			var drive backupDriveGuard
-			if drive.accepts(ctx, a, record) {
+			drive := backupDriveGuard{snapshot: state.rows}
+			if drive.accepts(ctx, a, record) && state.registry.Active.Until.After(a.now()) {
 				return ctx.Err()
 			}
 			break
@@ -353,14 +364,17 @@ func (a *App) checkBackupTransferTarget(ctx context.Context, target backupTarget
 }
 
 func (a *App) guardBackupRecoveryIndex(ctx context.Context, lease backupLease, target backupTarget) error {
-	if err := a.checkBackupTransferTarget(ctx, target); err != nil {
-		return err
-	}
 	store := backupTransferStore{app: a, lease: lease}
-	if _, err := store.active(ctx); err != nil {
+	state, err := store.active(ctx, backupDestinationSetting, backupDriveClientSetting)
+	if err != nil {
 		return err
 	}
-	return ctx.Err()
+	for _, bound := range state.job.Targets {
+		if bound.ID == target.ID && bound.Fingerprint == target.Fingerprint {
+			return a.checkBackupTransferTarget(ctx, state, bound)
+		}
+	}
+	return errBackupConflict
 }
 
 func (a *App) finishBackupUpload(ctx context.Context, lease backupLease, results []storage.Result, code string, retention ...[]backupRetentionResult) error {
@@ -426,33 +440,41 @@ retryFinish:
 			job.Status = "interrupted"
 		}
 		job.WorkerToken = ""
-		// Only uploads and snapshots maintain last-success bindings. A
-		// restore or discovery must still settle its lease if destination
-		// configuration could not be loaded during execution.
-		updatesSuccess := backupJobKind(job) != "restore" && backupJobKind(job) != "discover"
+		// A failed upload may itself be caused by an unreadable vault. Only
+		// depend on that vault when a fresh receipt can change last success.
+		fresh := func(r storage.Result) bool {
+			return r.State == "succeeded" && r.CompletedAt != nil &&
+				!carried[r.DestinationID] && job.Pruned[r.DestinationID].State == ""
+		}
+		kind := backupJobKind(job)
+		updatesSuccess := (kind == "upload" || kind == "snapshot") && slices.ContainsFunc(results, fresh)
 		var vaultRaw string
 		current := map[string]string{}
 		if updatesSuccess {
 			// A renamed/disabled target retains history; a new endpoint/key does not.
 			vault, raw, err := a.loadBackupDestinationState(ctx)
-			if err != nil {
+			switch {
+			case errors.Is(err, errBackupStore), errors.Is(err, errBackupKey), errors.Is(err, errBackupExecution):
+				// A confirmed upload still owns its remote object. Preserve its
+				// receipt without inferring any bindings from an unreadable vault.
+				updatesSuccess = false
+				a.log.Warn("backup destinations unreadable; keeping previous success bindings", "job", job.ID)
+			case err != nil:
 				return err
-			}
-			vaultRaw = raw
-			for _, r := range vault.Items {
-				current[r.Config.ID] = backupTargetFingerprint(r)
-			}
-			for id := range registry.Success {
-				if _, ok := current[id]; !ok {
-					delete(registry.Success, id)
+			default:
+				vaultRaw = raw
+				for _, r := range vault.Items {
+					current[r.Config.ID] = backupTargetFingerprint(r)
+				}
+				for id := range registry.Success {
+					if _, ok := current[id]; !ok {
+						delete(registry.Success, id)
+					}
 				}
 			}
 		}
 		for _, r := range results {
-			if carried[r.DestinationID] || job.Pruned[r.DestinationID].State != "" {
-				continue
-			}
-			if updatesSuccess && r.State == "succeeded" && r.CompletedAt != nil {
+			if updatesSuccess && fresh(r) {
 				for _, t := range job.Targets {
 					if t.ID == r.DestinationID && current[t.ID] == t.Fingerprint {
 						previous := registry.Success[t.ID]

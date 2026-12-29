@@ -17,9 +17,6 @@ const letter = {
   id: "ticket",
   subject: "Re: Shipping",
   from: "robot@example.test",
-  folder: "Inbox",
-  snippet: "",
-  receivedAt: "2026-01-05T08:00:00Z",
   replyTo: "Support <support@example.test>",
   to: [shared.address],
   cc: null,
@@ -108,10 +105,7 @@ test("a shared Mini App reply survives an incomplete acknowledgement and refresh
       case "/api/mail/send":
         sent.push(JSON.parse(String(init.body)))
         if (sent.length === 1) return first.promise
-        return Response.json(
-          { ...sent[1], id: "saved", folder: "Sent", bodyText: sent[1].text },
-          { status: 201 }
-        )
+        return Response.json({ id: "saved" }, { status: 201 })
       default:
         throw new Error("unexpected request " + path)
     }

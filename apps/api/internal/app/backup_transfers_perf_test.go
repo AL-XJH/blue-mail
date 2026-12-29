@@ -137,7 +137,7 @@ func TestBackupCheckpointWorkerSnapshot(t *testing.T) {
 	store, id, cp := seedBackupCheckpoint(t, a)
 	ctx := t.Context()
 	*counts = adminSQLCounts{}
-	if got, err := store.Load(ctx, id); err != nil || got == nil || got.Offset != cp.Offset || counts.reads != 2 || counts.writes != 0 {
+	if got, err := store.Load(ctx, id); err != nil || got == nil || got.Offset != cp.Offset || counts.reads != 1 || counts.writes != 0 {
 		t.Fatalf("load SQL=%+v err=%v", *counts, err)
 	}
 	*counts = adminSQLCounts{}

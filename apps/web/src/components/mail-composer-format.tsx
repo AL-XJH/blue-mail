@@ -22,7 +22,11 @@ import {
   Underline,
 } from "lucide-react"
 
-import { activeToolClass, ToolbarButton } from "@/components/mail-composer-parts"
+import {
+  activeToolClass,
+  formatToolbarClass,
+  ToolbarButton,
+} from "@/components/mail-composer-parts"
 import { Button } from "@/components/ui/button"
 import {
   DropdownMenu,
@@ -84,7 +88,7 @@ export default function FormatToolbar({ editor }: { editor: Editor }) {
   }
 
   return (
-    <div className="grid min-h-12 shrink-0 gap-1 border-b bg-muted/45 px-3 py-2 min-[520px]:grid-cols-2 sm:px-6 lg:flex lg:gap-3">
+    <div className={formatToolbarClass}>
       <div className="flex items-center gap-1">
         <ToolbarButton
           label={uiText("清除格式")}

@@ -4,11 +4,12 @@ import { setTimeout as delay } from "node:timers/promises"
 import { input, click, button } from "./setup.mjs"
 import { act, createElement as h } from "react"
 import { createRoot } from "react-dom/client"
-import { onlineManager, QueryClient, QueryClientProvider } from "@tanstack/react-query"
+import { onlineManager, QueryClient, QueryClientProvider, QueryObserver } from "@tanstack/react-query"
 
 const { default: Groups } = await import("@/components/admin-permission-groups")
 const { defaultPermissionLimits: limits } = await import("@/components/admin-config")
 const { api } = await import("@/lib/api")
+const { adminApi } = await import("@/lib/admin-api")
 const { startAuthSession } = await import("@/lib/auth-session")
 after(() => window.close())
 const directory = ["admin", "permission-groups"]
@@ -45,11 +46,11 @@ async function manage(t, user = { id: "viewer", role: "admin", permissions: [] }
     globalThis.FormData = oldForm
   })
   t.mock.method(api, "me", async () => ({ user }))
-  t.mock.method(api, "defaultPermissionLimits", async () => limits)
+  t.mock.method(adminApi, "defaultPermissionLimits", async () => limits)
   const receipt = Promise.withResolvers()
-  const update = t.mock.method(api, "updatePermissionGroup", () => receipt.promise)
-  const remove = t.mock.method(api, "deletePermissionGroup", async () => ({ ok: true }))
-  const create = t.mock.method(api, "createPermissionGroup", async () => team)
+  const update = t.mock.method(adminApi, "updatePermissionGroup", () => receipt.promise)
+  const remove = t.mock.method(adminApi, "deletePermissionGroup", async () => ({ ok: true }))
+  const create = t.mock.method(adminApi, "createPermissionGroup", async () => team)
   const show = async (items, key = "list", props = {}) => {
     if (items) client.setQueryData(directory, { items, catalog })
     await act(async () =>
@@ -163,3 +164,70 @@ test("creating a group with no grants and server defaults closes the dialog", as
   })
   assert.equal(document.querySelector("[role=dialog]"), null)
 })
+
+// Keep the route query active while the dialog writes and count actual HTTP reads.
+function observeGroups(t, client, items) {
+  const fetch = t.mock.method(globalThis, "fetch", async (path) => {
+    assert.equal(path, "/api/admin/permission-groups")
+    return Response.json({
+      items,
+      catalog: catalog.map(({ key }) => ({ key, label: key, description: "", category: "mail" })),
+    })
+  })
+  const observer = new QueryObserver(client, {
+    queryKey: directory,
+    queryFn: ({ signal }) => adminApi.permissionGroups(signal),
+  })
+  t.after(observer.subscribe(() => {}))
+  return fetch
+}
+
+for (const action of ["edit", "delete"]) {
+  test("confirmed custom group " + action + " keeps the ordered directory without another count query", async (t) => {
+    const { client, receipt, show } = await manage(t)
+    const other = { ...team, id: "second", name: "Work" }
+    await show([team, other])
+    const updated = { ...team, description: "Changed" }
+    const expected = action === "edit" ? [updated, other] : [other]
+    const reads = observeGroups(t, client, expected)
+    const before = client.getQueryState(directory)
+    client.setQueryData(["admin", "users"], { items: [] })
+    if (action === "edit") {
+      await choose("编辑权限组")
+      await input(document.querySelector('[name="description"]'), updated.description)
+      await click(button("保存"))
+      await act(async () => receipt.resolve(updated))
+    } else {
+      await choose("删除权限组")
+      await click(button("删除权限组"))
+    }
+    await act(async () => delay(20))
+    t.diagnostic(action + " directory GETs=" + reads.mock.callCount())
+    assert.equal(reads.mock.callCount(), 0)
+    assert.deepEqual(client.getQueryData(directory), { items: expected, catalog })
+    assert.equal(client.getQueryState(directory).dataUpdatedAt, before.dataUpdatedAt)
+    assert.ok(client.getQueryState(["admin", "users"]).isInvalidated)
+    assert.equal(api.me.mock.callCount(), 2)
+  })
+}
+
+for (const reason of ["rename", "concurrent refresh", "system group"]) {
+  test("a " + reason + " requires a new permission group directory", async (t) => {
+    const { client, receipt, show } = await manage(t)
+    const group = { ...team, system: reason === "system group" }
+    await show([group])
+    const saved = { ...group, name: reason === "rename" ? "Renamed" : team.name }
+    const current = { ...saved, userCount: 3 }
+    const reads = observeGroups(t, client, [current])
+    await choose("编辑权限组")
+    await input(document.querySelector('[name="name"]'), saved.name)
+    await click(button("保存"))
+    if (reason === "concurrent refresh") client.setQueryData(directory, { items: [current], catalog })
+    await act(async () => {
+      receipt.resolve(saved)
+      await delay(20)
+    })
+    assert.equal(reads.mock.callCount(), 1)
+    assert.deepEqual(client.getQueryData(directory).items, [current])
+  })
+}

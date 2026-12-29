@@ -1,13 +1,16 @@
 package app
 
 import (
+	"bytes"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func TestContactWritesRollBackWhenSessionExpires(t *testing.T) {
@@ -368,5 +371,134 @@ func TestContactLongEmailCanBeItsDisplayName(t *testing.T) {
 	var listed struct{ Items []Contact }
 	if code := client.do("GET", path+"?sortBy=email", nil, &listed); code != 200 || len(listed.Items) != 2 || listed.Items[0] != edited.Contact || listed.Items[1].Email != address("c") || listed.Items[1].Name != address("c") {
 		t.Fatalf("list status=%d contacts=%+v", code, listed.Items)
+	}
+}
+
+func TestContactVCardDownloadRoundTrip(t *testing.T) {
+	_, client, _ := newAdminPaginationTest(t)
+	const path = "/api/me/contacts"
+	group := createPermissionGroupAsAdmin(t, client, "Export contacts", []string{PermissionMailContacts})
+	createUserWithGroups(t, client, "other@example.org", []string{group})
+	other := loginAs(t, client.server, "other@example.org", "Password123!")
+	if status := other.do("POST", path, map[string]string{"email": "foreign@example.org", "note": "Other user"}, nil); status != 201 {
+		t.Fatal(status)
+	}
+	name := strings.Repeat("名", 23) + "🙂,A;B\\C"
+	note := strings.Repeat("甲", 30) + "\r\nEND:VCARD\nEMAIL:extra@example.org\nLiteral \\n,;\tmore"
+	for _, contact := range []map[string]string{
+		{"email": "a@example.org", "name": name, "note": note},
+		{"email": "b@example.org", "name": "Another"},
+		{"email": "c@example.net", "note": "Separate"},
+	} {
+		if status := client.do("POST", path, contact, nil); status != 201 {
+			t.Fatal(status)
+		}
+	}
+	download := func(query, more string) string {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodGet, client.server.URL+path+"?format=vcard"+query, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.AddCookie(client.cookie)
+		resp, err := client.server.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		data, err := io.ReadAll(resp.Body)
+		if err != nil || resp.StatusCode != 200 || resp.ContentLength != int64(len(data)) {
+			t.Fatalf("status=%d length=%d read=%d err=%v", resp.StatusCode, resp.ContentLength, len(data), err)
+		}
+		h := resp.Header
+		if h.Get("Content-Type") != "text/vcard" || !strings.Contains(h.Get("Content-Disposition"), "blue-mail-contacts.vcf") ||
+			!strings.Contains(h.Get("Cache-Control"), "no-store") || h.Get("X-Content-Type-Options") != "nosniff" ||
+			h.Get("X-BlueMail-Has-More") != more {
+			t.Fatal("unexpected download headers")
+		}
+		body := string(data)
+		for _, line := range strings.Split(body, "\r\n") {
+			if !utf8.ValidString(line) || len(line) > 75 || strings.ContainsAny(line, "\r\n") {
+				t.Fatalf("invalid physical line of %d bytes", len(line))
+			}
+		}
+		return body
+	}
+	all := download("&sortBy=email", "")
+	if got := download("&q=Separate&hasNote=true&limit=1", "false"); !strings.Contains(got, "FN:c@example.net") || strings.Contains(got, "Separate") {
+		t.Fatal("note search must work without exporting the matching note")
+	}
+	if strings.Count(all, "BEGIN:VCARD") != 3 || strings.Contains(all, "NOTE:") || strings.Contains(all, "foreign") ||
+		!strings.Contains(all, "\r\n 🙂\\,A\\;B\\\\C") || !strings.Contains(all, "FN:c@example.net") {
+		t.Fatal("wrong contacts, escaping or notes in default export")
+	}
+	const search = "&q=example.org&sortBy=email&sortOrder=desc&limit=1"
+	if got := download(search, "true"); got != "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Another\r\nEMAIL:b@example.org\r\nEND:VCARD\r\n" {
+		t.Fatal("first page included an extra row or metadata")
+	}
+	data := download(search+"&offset=1&includeNotes=true", "false")
+	if !strings.Contains(data, "NOTE:") || strings.Count(data, "\r\nEND:VCARD\r\n") != 1 || strings.Count(data, "\r\nEMAIL:") != 1 {
+		t.Fatal("note became extra properties")
+	}
+	if got := download("&hasNote=true&q=example.org&includeNotes=true", ""); got != data {
+		t.Fatal("filters changed exported card")
+	}
+	if got := download("&q=notfound", ""); got != "" {
+		t.Fatal("unexpected contacts in empty export")
+	}
+	var result contactImportResult
+	if status := other.do("POST", path, map[string]string{"vCard": data}, &result); status != 200 || result.Created != 1 {
+		t.Fatalf("reimport status=%d", status)
+	}
+	var list struct{ Items []contactView }
+	if status := other.do("GET", path+"?format=json&includeRevision=true&q=a%40example.org", nil, &list); status != 200 || len(list.Items) != 1 {
+		t.Fatalf("list status=%d", status)
+	}
+	got := list.Items[0]
+	if got.Name != name || got.Email != "a@example.org" || got.Revision == "" || got.Note != strings.ReplaceAll(note, "\r\n", "\n") {
+		t.Fatal("contact did not round trip")
+	}
+}
+
+func TestContactVCardDownloadValidation(t *testing.T) {
+	_, client, _ := newAdminPaginationTest(t)
+	const path = "/api/me/contacts?"
+	for _, q := range []string{"format=invalid", "format=vcard&format=json", "includeNotes=true", "format=vcard&includeNotes=yes", "format=vcard&includeNotes=true&includeNotes=false", "format=vcard&includeRevision=true", "format=vcard&offset=1"} {
+		if status := client.do("GET", path+q, nil, nil); status != 400 {
+			t.Fatalf("query=%s status=%d", q, status)
+		}
+	}
+	guest := &testClient{t: t, server: client.server}
+	if status := guest.do("GET", path+"format=vcard&includeNotes=true", nil, nil); status != 401 {
+		t.Fatalf("unauthenticated download status=%d", status)
+	}
+}
+
+func BenchmarkContactRead(b *testing.B) {
+	a, counts := countedAdminApp(b)
+	user := benchUser(b, a)
+	_, err := a.db.Exec(`WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<5000)
+ INSERT INTO contacts(id,user_id,name,email,note,created_at,updated_at)
+ SELECT 'id'||n,?,printf('Person %05d',5001-n),printf('person%05d@example.test',n),?, '2026-01-01T00:00:00Z','' FROM seq`, user.ID, strings.Repeat("note", 500))
+	if err != nil {
+		b.Fatal(err)
+	}
+	for _, tc := range []struct{ name, query, match string }{
+		{"page", "limit=20", "Person 00001"},
+		{"deep", "limit=20&offset=4000", "Person 04001"},
+		{"vcard", "format=vcard", "FN:Person 05000"},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			req := benchHandlerReq(b, user, "/api/me/contacts?"+tc.query)
+			*counts = adminSQLCounts{}
+			for b.Loop() {
+				w := httptest.NewRecorder()
+				a.handleListContacts(w, req)
+				if w.Code != 200 || !bytes.Contains(w.Body.Bytes(), []byte(tc.match)) {
+					b.Fatal(w.Code)
+				}
+			}
+			b.ReportMetric(float64(counts.reads)/float64(b.N), "reads/op")
+		})
 	}
 }

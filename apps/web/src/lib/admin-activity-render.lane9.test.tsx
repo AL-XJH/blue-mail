@@ -5,8 +5,7 @@ import { setTimeout as delay } from "node:timers/promises"
 import { act, Profiler } from "react"
 import { createRoot } from "react-dom/client"
 import { QueryClient, QueryClientProvider, type InfiniteData } from "@tanstack/react-query"
-import { AdminMessagesSection } from "../components/admin-messages"
-import { AdminSendAuditSection } from "../components/admin-send-audit"
+import { AdminMessagesSection, AdminSendAuditSection } from "../components/admin-mail-activity"
 
 const viewport = Object.assign(new window.EventTarget(), { matches: true })
 window.matchMedia = () => viewport as MediaQueryList

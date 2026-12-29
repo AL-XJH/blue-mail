@@ -240,6 +240,91 @@ func TestMailTemplateLegacyLayoutPreservesRevisionsAndCustomizations(t *testing.
 	}
 }
 
+// Historical built-in markup is fixed independently of the current layout.
+const previousNoticeEmblem = `<span class="bm-emblem" style="display: inline-block; width: 32px; height: 32px; margin-right: 10px; vertical-align: middle; border-radius: 10px; background-color: #1761cd; box-shadow: 0 2px 5px rgba(20,83,172,0.2)">` +
+	`<span style="display: block; margin: 9px 6px; height: 14px; border-radius: 3px; background-color: #ffffff">` +
+	`<span style="display: block; width: 0; border-style: solid; border-width: 8px 10px 0; border-color: #1761cd transparent transparent">` +
+	`<span style="display: block; width: 0; margin: -8px 0 0 -8px; border-style: solid; border-width: 6px 8px 0; border-color: #ffffff transparent transparent"></span></span></span></span>`
+
+const previousNoticeTypography = `.bm-notice, .bm-notice caption { font-size: max(16px, 1rem) !important; }
+.bm-notice .bm-card { max-width: max(560px, 35rem) !important; }
+.bm-notice .bm-brand, .bm-notice table, .bm-notice .bm-advice [lang="en"] { font-size: max(15px, 0.9375rem) !important; }
+.bm-notice .bm-brand { line-height: max(32px, 1.5em) !important; }
+.bm-notice h1 { font-size: clamp(max(24px, 1.5rem), 4vw, max(28px, 1.75rem)) !important; }`
+
+const previousNoticeStart = `<style type="text/css">body.bm-mail, html:has(> body.bm-mail) { color-scheme: light dark; background-color: light-dark(#f2f6fc, #0d1626) !important; }
+.bm-notice { color-scheme: light dark; overflow-wrap: anywhere; padding: clamp(12px, 4vw, 32px) clamp(8px, 2.5vw, 20px) !important; }
+.bm-notice .bm-card { box-sizing: border-box; padding: clamp(20px, 5vw, 32px) clamp(12px, 4vw, 32px) !important; background-color: light-dark(#ffffff, #162438) !important; color: light-dark(#132e50, #f1f6ff) !important; border-color: light-dark(#d7e3f2, #364c67) !important; }
+.bm-notice .bm-brand, .bm-notice strong, .bm-notice caption { color: light-dark(#1155aa, #a3d1ff) !important; }
+.bm-notice .bm-emblem { background-image: linear-gradient(145deg, #3186f5, #114ab7); }
+` + previousNoticeTypography + `
+.bm-notice .bm-intro { color: light-dark(#405a78, #c3d5ec) !important; text-wrap: balance; }
+.bm-notice .bm-panel { background-color: light-dark(#f0f6ff, #203550) !important; padding-inline: clamp(10px, 3vw, 18px) !important; }
+.bm-notice .bm-advice { border-color: light-dark(#2870da, #83bbff) !important; text-wrap: balance; }
+.bm-notice table { table-layout: fixed; font-variant-numeric: tabular-nums; }
+.bm-notice tr { border-color: light-dark(#cfdef1, #425d7c) !important; }
+.bm-notice th { width: clamp(3.8em, 15vw, 5.5em) !important; color: light-dark(#405c7e, #b7cde7) !important; }
+.bm-notice td { text-wrap: balance; unicode-bidi: isolate; }</style>
+<body class="bm-mail" lang="zh-CN" style="margin: 0; background-color: #f2f6fc">
+<div class="bm-notice" lang="zh-CN" dir="ltr" style="padding: 16px 8px; font-family: system-ui, Segoe UI, Arial, sans-serif; font-size: 16px; line-height: 1.65; text-align: left">
+  <div class="bm-card" style="max-width: 560px; margin: 0 auto; padding: 20px 12px; border: 1px solid #d7e3f2; border-radius: 20px; background-color: #ffffff; color: #132e50; box-shadow: 0 8px 24px rgba(21,49,85,0.08)">
+    <p class="bm-brand" lang="en" style="margin: 0 0 20px; color: #1155aa; font-size: 15px; font-weight: 700; letter-spacing: 0.2px; line-height: 32px">` + previousNoticeEmblem + `BlueMail Email</p>
+    <h1 style="margin: 0 0 6px; font-size: 24px; line-height: 1.35">`
+
+const previousNoticeEnd = `
+  </div>
+</div>
+</body>`
+
+const previousWelcomeHTML = previousNoticeStart + `欢迎使用</h1>
+    <p class="bm-intro" style="margin: 0; color: #405a78">你的自建邮箱 <span lang="en">Webmail</span> 已经初始化完成。</p>
+    <p class="bm-panel bm-advice" style="margin: 20px 0 0; padding: 14px 10px; border: 1px solid #2870da; border-width: 0 0 0 4px; border-radius: 12px; background-color: #f0f6ff">请尽快<span style="display: inline-block"><strong>修改默认管理员密码</strong>，</span><span style="display: inline-block">并配置 <span lang="en" style="font-size: 15px; font-weight: 500">MX/<wbr>SPF/<wbr>DKIM/<wbr>DMARC</span>。</span></p>` + previousNoticeEnd
+
+const previousSmtpTestIntro = previousNoticeStart + `SMTP 测试</h1>
+    <p class="bm-intro" style="margin: 0; color: #405a78">这是一封 SMTP 测试邮件。</p>`
+
+const previousSmtpRowStart = `<tr style="border: 1px solid #cfdef1; border-width: 1px 0 0"><th scope="row" style="width: 3.8em; padding: 10px 0; text-align: left; vertical-align: top; color: #405c7e">`
+const previousSmtpRowValue = `</th><td dir="ltr" style="padding: 10px 0; vertical-align: top">`
+
+const previousSmtpTestHTML = previousSmtpTestIntro + `
+    <div class="bm-panel" style="margin: 20px 0 0; padding: 4px 6px; border-radius: 14px; background-color: #f0f6ff">
+      <table width="100%" cellpadding="0" cellspacing="0" style="width: 100%; border-collapse: collapse; font-size: 15px; line-height: 1.6; color: inherit">
+        <caption style="padding: 10px 0; text-align: left; font-size: 16px; font-weight: 700; color: #1155aa">投递信息</caption>
+        <tbody>
+          ` + previousSmtpRowStart + "发件人" + previousSmtpRowValue + `{{from}}</td></tr>
+          ` + previousSmtpRowStart + "收件人" + previousSmtpRowValue + `{{to}}</td></tr>
+          ` + previousSmtpRowStart + "时间" + previousSmtpRowValue + `{{time}}</td></tr>
+          ` + previousSmtpRowStart + "主机" + previousSmtpRowValue + `{{publicHostname}}</td></tr>
+        </tbody>
+      </table>
+    </div>` + previousNoticeEnd
+
+func TestMailTemplateReaderSizeUpgrade(t *testing.T) {
+	const previousHeading = ".bm-notice h1 { font-size: clamp(24px, 4vw, 28px) !important; }"
+	policy := NewHTMLPolicy()
+	previous := map[string]string{"welcome": previousWelcomeHTML, smtpTestTemplateKey: previousSmtpTestHTML}
+	for _, base := range defaultMailTemplates() {
+		for _, markup := range []string{previous[base.Key], strings.Replace(previous[base.Key], previousNoticeTypography, previousHeading, 1)} {
+			old := base
+			old.BodyHTML = markup
+			view := templateView(old)
+			if old.BodyHTML == base.BodyHTML || view.Customized || view.Revision != hashToken(jsonEncode(old)) || view.BodyHTML != base.BodyHTML {
+				t.Fatalf("%s: previous built-in should use the new layout with its stored revision", base.Key)
+			}
+			rendered := renderMailTemplate(old, templateRenderData{To: "dev@example.test"})
+			styles, fallback := extractSafeEmailStyles(policy.Sanitize(rendered.HTML))
+			if len(styles) != 1 || !strings.Contains(styles[0], noticeTypography) || !strings.Contains(fallback, "font-size: 24px") || !strings.Contains(fallback, "font-size: 16px") {
+				t.Fatalf("%s: reader sizing or inline fallback missing", base.Key)
+			}
+			custom := old
+			custom.BodyHTML = strings.Replace(old.BodyHTML, "font-size: 24px", "font-size: 26px", 1)
+			if got := templateView(custom); !got.Customized || got.BodyHTML != custom.BodyHTML {
+				t.Fatalf("%s: custom heading size overwritten", base.Key)
+			}
+		}
+	}
+}
+
 func TestMailTemplateSingleFormatAlternatives(t *testing.T) {
 	a, client, _ := newAdminPaginationTest(t)
 	const path = "/api/admin/mail-templates/smtp_test"
@@ -484,5 +569,36 @@ func TestMailTemplateRollsBackUnexpectedStoredRevision(t *testing.T) {
 		if _, err := a.db.Exec("DROP TRIGGER change_template"); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+func TestMailTemplateExpiryRollsBackUpdateAndReset(t *testing.T) {
+	a, counts := countedAdminApp(t)
+	user, _ := defaultAdminUserAndMailbox(t, a)
+	call := sessionWriteRequests(t, a, counts, user.ID)
+	const path = "/api/admin/mail-templates/welcome"
+	if w := call("POST", path, `{"subject":"keep","bodyText":"original"}`, false); w.Code != 200 {
+		t.Fatalf("seed status=%d", w.Code)
+	}
+	revision := func() string {
+		t.Helper()
+		tpl, err := a.mailTemplate(t.Context(), "welcome")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return templateView(tpl).Revision
+	}
+	before := revision()
+	for _, tc := range []struct{ suffix, body string }{
+		{"", `{"subject":"edit","bodyText":"changed"}`},
+		{"/reset", ""},
+	} {
+		call("POST", path+tc.suffix, tc.body, true)
+		if revision() != before {
+			t.Errorf("expired POST %s changed the stored template revision", path+tc.suffix)
+		}
+	}
+	if w := call("POST", path+"/reset", `{"revision":"`+before+`"}`, false); w.Code != 200 || revision() == before {
+		t.Fatalf("retry status=%d", w.Code)
 	}
 }

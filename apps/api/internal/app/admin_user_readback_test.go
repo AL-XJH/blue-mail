@@ -93,3 +93,27 @@ func TestAdminUserLookupDistinguishesReadFailure(t *testing.T) {
 		}
 	}
 }
+
+func TestAdminUserRejectsIncompleteGroupReplacement(t *testing.T) {
+	a, admin, _ := newAdminPaginationTest(t)
+	groups := seedAdminTarget(t, a, 2)
+	if _, err := a.db.Exec(`CREATE TRIGGER keep_group BEFORE DELETE ON user_permission_groups WHEN OLD.user_id='target' AND OLD.group_id='group001' BEGIN SELECT RAISE(IGNORE); END`); err != nil {
+		t.Fatal(err)
+	}
+	const path = "/api/admin/users/target"
+	update := map[string]any{"displayName": "Edited", "permissionGroupIds": []string{}}
+	if code := admin.do("POST", path, update, nil); code != 500 {
+		t.Errorf("skipped membership deletion status=%d", code)
+	}
+	got, err := a.userByID(t.Context(), "target")
+	if err != nil || got.DisplayName != "Target" || len(got.PermissionGroupIDs) != len(groups) {
+		t.Fatalf("group replacement partially persisted, err=%v", err)
+	}
+	if _, err := a.db.Exec("DROP TRIGGER keep_group"); err != nil {
+		t.Fatal(err)
+	}
+	var saved AdminUser
+	if code := admin.do("POST", path, update, &saved); code != 200 || len(saved.PermissionGroupIDs) != 1 || saved.PermissionGroupIDs[0] != PermissionGroupRegular {
+		t.Fatalf("retry status=%d or unexpected fallback", code)
+	}
+}

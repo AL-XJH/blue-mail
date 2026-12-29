@@ -1,10 +1,10 @@
 import { DomainCollectionDialog } from "@/components/domain-collection-dialog"
 import { dnsCheckMessage, dnsStatusLabel } from "@/lib/diagnostic-messages"
 import { uiMessage, uiText, useLanguage as useUiLanguage } from "@/lib/language"
-import { errorMessage } from "@/lib/ui-errors"
+import { ApiError, errorMessage } from "@/lib/ui-errors"
 import { copyToClipboard } from "@/lib/clipboard"
 import * as React from "react"
-import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
+import { useIsMutating, useQuery, useQueryClient } from "@tanstack/react-query"
 import {
   CheckCircle2,
   CircleHelp,
@@ -15,7 +15,8 @@ import {
   RefreshCcw,
   Trash2,
 } from "lucide-react"
-import { api, DNSRecord, Domain } from "@/lib/api"
+import { adminApi } from "@/lib/admin-api"
+import type { DNSRecord, Domain } from "@/lib/api-types"
 import { cn } from "@/lib/utils"
 import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
@@ -32,10 +33,13 @@ import { Separator } from "@/components/ui/separator"
 import { ConfirmDialog } from "@/components/confirm-dialog"
 import { dnsTone, destructiveOutlineClass, type PendingConfirm } from "@/components/admin-config"
 import { StatusBadge } from "@/components/status-badge"
+import { useSessionMutation } from "@/hooks/use-credential-mutation"
 import { useMe } from "@/hooks/use-me"
 import { toast } from "@/hooks/use-toast"
 import { hasPermission } from "@/lib/permissions"
 import { authSessionGeneration } from "@/lib/auth-session"
+import { domainListState } from "@/lib/admin-cache"
+import { refreshAfterWrite } from "@/lib/query-cache"
 import { domainWriteKey, domainWriteOptions } from "@/lib/admin-domain-write"
 import { Empty, ListSkeleton, PaginationBar } from "@/components/admin-fields"
 import { Field } from "@/components/admin-form-fields"
@@ -62,7 +66,7 @@ export function DomainsSection({
   const canDelete = hasPermission(user, "admin.domains.delete")
   const canViewDNS = hasPermission(user, "admin.dns.view")
   const writing = useIsMutating({ mutationKey: domainWriteKey }) > 0
-  const write = useMutation({
+  const write = useSessionMutation({
     ...domainWriteOptions(qc),
     onSuccess: (_, change, context) => {
       if (context.generation !== authSessionGeneration()) return
@@ -78,12 +82,16 @@ export function DomainsSection({
       })
     },
   })
+  function submit(change: Parameters<typeof write.mutate>[0]) {
+    if (!qc.isMutating({ mutationKey: domainWriteKey })) write.mutate(change)
+  }
+  const blocked = writing || request.isFetching || request.isError
   return (
     <Card className="@container min-w-0">
       <CardHeader className="p-4 @lg:p-5">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <CardTitle>{uiText("域名管理")}</CardTitle>
-          {canCreate && <CreateDomainDialog />}
+          {canCreate && <CreateDomainDialog writing={writing} />}
         </div>
       </CardHeader>
       <CardContent className="px-4 pb-4 @lg:px-5 @lg:pb-5 space-y-3">
@@ -123,10 +131,10 @@ export function DomainsSection({
                   <Button
                     variant="outline"
                     size="sm"
-                    disabled={writing}
+                    disabled={blocked}
                     onClick={() => {
                       if (domain.status !== "active") {
-                        write.mutate({ kind: "update", domain, status: "active" })
+                        submit({ kind: "update", domain, status: "active" })
                         return
                       }
                       setPendingConfirm({
@@ -137,8 +145,7 @@ export function DomainsSection({
                         ),
                         confirmText: "停用域名",
                         action: "update",
-                        onConfirm: () =>
-                          write.mutate({ kind: "update", domain, status: "disabled" }),
+                        onConfirm: () => submit({ kind: "update", domain, status: "disabled" }),
                       })
                     }}
                   >
@@ -153,7 +160,7 @@ export function DomainsSection({
                       destructiveOutlineClass,
                       "dark:text-rose-300 dark:hover:text-rose-200"
                     )}
-                    disabled={writing}
+                    disabled={blocked}
                     onClick={() =>
                       setPendingConfirm({
                         title: uiText("删除域名？"),
@@ -163,7 +170,7 @@ export function DomainsSection({
                         ),
                         confirmText: "删除域名",
                         action: "remove",
-                        onConfirm: () => write.mutate({ kind: "delete", domain }),
+                        onConfirm: () => submit({ kind: "delete", domain }),
                       })
                     }
                   >
@@ -191,6 +198,7 @@ export function DomainsSection({
         confirmText={pendingConfirm?.confirmText || uiText("删除")}
         destructive={pendingConfirm?.action !== "update"}
         pending={write.isPending}
+        confirmDisabled={blocked}
         onOpenChange={(open) => {
           if (!open) setPendingConfirm(null)
         }}
@@ -217,18 +225,22 @@ function DomainDNSDialog({ domain }: { domain: Domain }) {
             {domain.name} DNS
           </DialogTitle>
         </DialogHeader>
-        <DNSPanel domain={domain} embedded />
+        <DNSPanel
+          key={JSON.stringify([domain.name, domain.dkimSelector])}
+          domain={domain}
+          embedded
+        />
       </DialogContent>
     </Dialog>
   )
 }
 
-function CreateDomainDialog() {
+function CreateDomainDialog({ writing }: { writing: boolean }) {
   useUiLanguage()
 
   const qc = useQueryClient()
   const [open, setOpen] = React.useState(false)
-  const mut = useMutation({
+  const mut = useSessionMutation({
     ...domainWriteOptions(qc),
     onSuccess: (_, _change, context) => {
       if (context.generation !== authSessionGeneration()) return
@@ -249,7 +261,7 @@ function CreateDomainDialog() {
       }}
     >
       <DialogTrigger asChild>
-        <Button variant="outline">
+        <Button variant="outline" disabled={writing}>
           <Plus className="h-4 w-4" />
           {uiText("域名")}
         </Button>
@@ -262,7 +274,7 @@ function CreateDomainDialog() {
           className="space-y-4"
           onSubmit={(e) => {
             e.preventDefault()
-            if (mut.isPending) return
+            if (qc.isMutating({ mutationKey: domainWriteKey })) return
             mut.mutate({
               kind: "create",
               name: String(new FormData(e.currentTarget).get("name") || ""),
@@ -270,14 +282,14 @@ function CreateDomainDialog() {
           }}
         >
           <Field
-            disabled={mut.isPending}
+            disabled={writing}
             name="name"
             label={uiText("域名")}
             placeholder="example.com"
             maxLength={253}
           />
           <DialogFooter>
-            <Button disabled={mut.isPending}>
+            <Button disabled={writing}>
               {mut.isPending ? uiText("创建中...") : uiText("创建")}
             </Button>
           </DialogFooter>
@@ -295,14 +307,29 @@ function DNSPanel({ domain, embedded = false }: { domain?: Domain; embedded?: bo
   const canCheckDNS = hasPermission(user, "admin.dns.check")
   const qc = useQueryClient()
   const records = useQuery({
-    queryKey: ["dns-records", domain?.id],
-    queryFn: () => api.dnsRecords(domain!.id),
+    queryKey: ["dns-records", domain?.id, domain?.name, domain?.dkimSelector],
+    queryFn: ({ signal }) => adminApi.dnsRecords(domain!.id, domain!.name, signal),
     enabled: !!domain,
   })
-  const check = useMutation({
-    mutationFn: () => api.checkDns(domain!.id),
+  // 检测会写入服务端域名状态。跨弹窗共用在途锁，离线时也不能排队重放。
+  const checkKey = ["admin-dns-check", domain?.id]
+  const checking = useIsMutating({ mutationKey: checkKey }) > 0
+  const check = useSessionMutation({
+    mutationKey: checkKey,
+    mutationFn: (target: Domain) => {
+      const state = domainListState(qc)
+      const current = state?.data?.items.find((row) => row.id === target.id)
+      if (
+        state?.status !== "success" ||
+        !current ||
+        current.name !== target.name ||
+        current.dkimSelector !== target.dkimSelector ||
+        current.createdAt !== target.createdAt
+      )
+        throw new ApiError(409, "域名状态已变化，请刷新后重试")
+      return adminApi.checkDns(target.id, target.name)
+    },
     onSuccess: (res) => {
-      qc.invalidateQueries({ queryKey: ["admin", "domains"] })
       toast({
         title:
           res.status === "ok"
@@ -316,6 +343,11 @@ function DNSPanel({ domain, embedded = false }: { domain?: Domain; embedded?: bo
       })
     },
     onError: (e) => toast({ title: uiText("DNS 检测失败"), description: errorMessage(e) }),
+    onSettled: (_, error) => {
+      // 即使回执丢失，检测结果也可能已保存。只刷新目录，不重新执行检测。
+      if (error instanceof ApiError && [400, 401, 403, 429].includes(error.status)) return
+      return refreshAfterWrite(qc, ["admin", "domains"])
+    },
   })
   if (!domain)
     return (
@@ -335,9 +367,8 @@ function DNSPanel({ domain, embedded = false }: { domain?: Domain; embedded?: bo
             <Empty state="error" text={uiText("无法加载 DNS 记录，请关闭后重试")} />
           </div>
         )}
-        {records.data?.items.map((r) => (
-          <DNSRecordRow key={`${r.type}-${r.name}`} record={r} />
-        ))}
+        {records.isSuccess &&
+          records.data.items.map((r) => <DNSRecordRow key={`${r.type}-${r.name}`} record={r} />)}
       </div>
       {check.data && (
         <>
@@ -374,9 +405,16 @@ function DNSPanel({ domain, embedded = false }: { domain?: Domain; embedded?: bo
     </>
   )
   const checkButton = canCheckDNS ? (
-    <Button variant="outline" size="sm" onClick={() => check.mutate()} disabled={check.isPending}>
-      <RefreshCcw className={cn("h-4 w-4", check.isPending && "motion-safe:animate-spin")} />
-      {check.isPending ? uiText("检测中...") : uiText("检测")}
+    <Button
+      variant="outline"
+      size="sm"
+      onClick={() => {
+        if (!qc.isMutating({ mutationKey: checkKey })) check.mutate(domain)
+      }}
+      disabled={checking}
+    >
+      <RefreshCcw className={cn("h-4 w-4", checking && "motion-safe:animate-spin")} />
+      {checking ? uiText("检测中...") : uiText("检测")}
     </Button>
   ) : null
   const header = (

@@ -818,8 +818,17 @@ type storedGroupGrant struct {
 // in the caller's transaction. Missing explicit groups must never trigger fallback.
 func (a *App) loadGroupGrants(ctx context.Context, tx *sql.Tx, ids []string) (map[string]storedGroupGrant, error) {
 	var db dbRowsQueryer = a.db
+	lock := ""
 	if tx != nil {
 		db = tx
+		// Registration and assignment must keep the validated definitions
+		// stable until commit. Shared locks allow concurrent assignments.
+		switch a.config().DBDriver {
+		case databaseDriverPostgres:
+			lock = " FOR SHARE"
+		case databaseDriverMySQL:
+			lock = " LOCK IN SHARE MODE"
+		}
 	}
 	grants := make(map[string]storedGroupGrant, len(ids))
 	for batch := range slices.Chunk(ids, permissionGroupBatchSize) {
@@ -828,7 +837,7 @@ func (a *App) loadGroupGrants(ctx context.Context, tx *sql.Tx, ids []string) (ma
 			args[i] = id
 		}
 		params := strings.TrimSuffix(strings.Repeat("?,", len(batch)), ",")
-		rows, err := db.QueryContext(ctx, "SELECT id,permissions_json,limits_json FROM permission_groups WHERE id IN ("+params+")", args...)
+		rows, err := db.QueryContext(ctx, "SELECT id,permissions_json,limits_json FROM permission_groups WHERE id IN ("+params+")"+lock, args...)
 		if err != nil {
 			return nil, err
 		}
@@ -1168,7 +1177,7 @@ func (a *App) validateAssignableGroupIDsTx(ctx context.Context, tx *sql.Tx, grou
 
 // The user list filter and the single-group response must include implicit
 // regular members and ignore legacy system-only assignments.
-const regularGroupMemberPredicate = "u.role<>'admin' AND NOT EXISTS (SELECT 1 FROM user_permission_groups g JOIN permission_groups pg ON pg.id=g.group_id WHERE g.user_id=u.id AND g.group_id NOT IN (?,?))"
+const regularGroupMemberPredicate = "u.role<>'admin' AND NOT EXISTS (SELECT 1 FROM user_permission_groups g WHERE g.user_id=u.id AND g.group_id NOT IN (?,?))"
 
 func (a *App) permissionGroupByID(ctx context.Context, db dbQueryer, id string) (*PermissionGroup, error) {
 	systemColumn := "pg." + permissionGroupSystemColumnSQL(a.config().DBDriver)

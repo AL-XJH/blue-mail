@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bufio"
 	"context"
 	"database/sql"
 	"errors"
@@ -230,11 +231,19 @@ func lockNativeBackupTables(ctx context.Context, tx *sql.Tx, header nativedb.Hea
 		}
 		return nil
 	}
-	for _, name := range names {
-		rows, err := tx.QueryContext(ctx, "SELECT * FROM "+name+" LIMIT 0")
-		if err != nil || rows.Close() != nil {
-			return errNativeDatabaseBackup
-		}
+	// MySQL resolves every UNION branch before eliminating its empty result.
+	// This takes transaction-duration metadata locks without transferring each
+	// table's column descriptors or committing the repeatable-read snapshot.
+	for i, name := range names {
+		names[i] = "SELECT 1 FROM " + name + " WHERE 1=0"
+	}
+	rows, err := tx.QueryContext(ctx, strings.Join(names, " UNION ALL "))
+	if err != nil {
+		return errNativeDatabaseBackup
+	}
+	defer rows.Close()
+	if rows.Next() || rows.Err() != nil {
+		return errNativeDatabaseBackup
 	}
 	return nil
 }
@@ -284,17 +293,16 @@ func prepareNativeDatabaseCut(ctx context.Context, cfg Config, output string, ma
 	defer file.Close()
 	limits := nativedb.DefaultLimits()
 	limits.MaxBytes = maxBytes
-	writer, err := nativedb.NewWriter(file, cut.Header, limits)
+	buffer := bufio.NewWriterSize(file, 128<<10)
+	writer, err := nativedb.NewWriter(buffer, cut.Header, limits)
 	if err != nil {
 		return nil, errNativeDatabaseBackup
 	}
 	for _, table := range cut.Header.Tables {
 		name, _ := nativeIdentifier(cfg.DBDriver, table.Name)
-		columns := []nativedb.Column{}
 		quoted := []string{}
 		for _, column := range table.Columns {
 			if !column.Generated {
-				columns = append(columns, column)
 				q, _ := nativeIdentifier(cfg.DBDriver, column.Name)
 				quoted = append(quoted, q)
 			}
@@ -302,7 +310,7 @@ func prepareNativeDatabaseCut(ctx context.Context, cfg Config, output string, ma
 		where := ""
 		if table.Name == "system_settings" {
 			key, _ := nativeIdentifier(cfg.DBDriver, "key")
-			where = " WHERE " + key + " NOT IN ('backup.queue.v1','backup.schedules.v1') AND " + key + " NOT LIKE 'backup.job.v1.%' AND " + key + " NOT LIKE 'backup.transfer.v1.%' AND " + key + " NOT LIKE 'backup.discovery.v1.%' AND " + key + " NOT LIKE 'backup.drive.oauth.v1.%' AND " + key + " NOT LIKE 'backup.native.restore.%'"
+			where = " WHERE NOT (" + nativeBackupRuntimePredicate + ") AND " + key + " NOT LIKE 'backup.native.restore.%'"
 			if err := cut.Tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+name+" WHERE "+key+" LIKE 'backup.job.v1.%'").Scan(&cut.OmittedJobs); err != nil {
 				return nil, errNativeDatabaseBackup
 			}
@@ -311,8 +319,8 @@ func prepareNativeDatabaseCut(ctx context.Context, cfg Config, output string, ma
 		if err != nil {
 			return nil, errNativeDatabaseBackup
 		}
-		values := make([]any, len(columns))
-		pointers := make([]any, len(columns))
+		values := make([]any, len(quoted))
+		pointers := make([]any, len(quoted))
 		for i := range values {
 			pointers[i] = &values[i]
 		}
@@ -325,16 +333,7 @@ func prepareNativeDatabaseCut(ctx context.Context, cfg Config, output string, ma
 				rows.Close()
 				return nil, errNativeDatabaseBackup
 			}
-			cells := make([]nativedb.Cell, len(columns))
-			for i, value := range values {
-				cell, err := nativedb.EncodeCell(value, nativeColumnTextual(columns[i].Type), limits.MaxCellBytes)
-				if err != nil {
-					rows.Close()
-					return nil, errNativeDatabaseBackup
-				}
-				cells[i] = cell
-			}
-			if writer.Row(table.Name, cells) != nil {
+			if writer.SQLRow(table.Name, values) != nil {
 				rows.Close()
 				return nil, errNativeDatabaseBackup
 			}
@@ -346,13 +345,9 @@ func prepareNativeDatabaseCut(ctx context.Context, cfg Config, output string, ma
 			return nil, errNativeDatabaseBackup
 		}
 	}
-	if writer.Close() != nil || file.Sync() != nil || file.Close() != nil {
+	if writer.Close() != nil || buffer.Flush() != nil || file.Sync() != nil || file.Close() != nil {
 		return nil, errNativeDatabaseBackup
 	}
 	ok = true
 	return cut, nil
-}
-
-func nativeColumnTextual(kind string) bool {
-	return strings.Contains(kind, "char") || strings.Contains(kind, "text") || strings.Contains(kind, "json") || strings.Contains(kind, "enum") || strings.Contains(kind, "date") || strings.Contains(kind, "time")
 }

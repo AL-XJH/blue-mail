@@ -357,3 +357,125 @@ test("both layouts copy a supplied verification code without opening a message w
   assert.deepEqual(copies, ["123-456", "654321"])
   assert.deepEqual(opened, [])
 })
+
+test("selecting search results reuses formatted row text and still updates changed hits", async (t) => {
+  const root = createRoot(document.getElementById("root"))
+  t.after(async () => act(async () => root.unmount()))
+  let reads = 0
+  const rows = Array.from({ length: 30 }, (_, index) => ({
+    id: String(index),
+    get from() {
+      reads++
+      return "Team <team@example.org>"
+    },
+    subject: "Project " + index,
+    snippet: "Budget report for the next quarter. ".repeat(4),
+    isRead: false,
+    receivedAt: "2026-01-02T00:00:00Z",
+  }))
+  const checked = rows.map((row) => row.id)
+  const scheduledDraftIds = new Set()
+  for (const compact of [false, true]) {
+    const render = (selectedIds, messages = rows, searchQuery = "Team Project Budget") =>
+      act(async () =>
+        root.render(
+          h(MessageRows, {
+            compact,
+            messages,
+            searchQuery,
+            selectedIds,
+            scheduledDraftIds,
+            canOrganize: true,
+          })
+        )
+      )
+    await render([])
+    const row = document.querySelector("[data-mail-row-id]")
+    const selected = () => row.querySelector('[role="checkbox"]').getAttribute("aria-checked")
+    assert.equal(selected(), "false")
+    assert.ok(reads > 0)
+    reads = 0
+    await render(checked)
+    assert.equal(selected(), "true")
+    assert.equal(reads, 0)
+    const changed = { ...rows[0], from: "New <new@example.org>", subject: "Updated" }
+    await render(checked, [changed, ...rows.slice(1)], "New Updated")
+    assert.deepEqual(
+      [...row.querySelectorAll("mark")].map((mark) => mark.textContent),
+      ["New", "Updated"]
+    )
+    await render([], rows, "")
+    assert.equal(row.querySelector("mark"), null)
+    assert.match(row.getAttribute("aria-label"), /^Team Project 0/)
+  }
+})
+
+test("only valid local size searches add exact message sizes to both layouts", async (t) => {
+  const root = createRoot(document.getElementById("root"))
+  t.after(async () => act(async () => root.unmount()))
+  const messages = [1048577, 0, -1, undefined, "1024", Infinity].map((sizeBytes, index) => ({
+    id: String(index), sizeBytes, from: "sender@example.org", subject: "Report", snippet: "",
+    receivedAt: "2026-01-01T00:00:00Z",
+  }))
+  for (const compact of [true, false]) {
+    const render = (searchQuery, structuredSearch = true) =>
+      act(async () => root.render(h(MessageRows, {
+        compact, messages, searchQuery, structuredSearch, selectedIds: [], scheduledDraftIds: new Set(),
+      })))
+    for (const query of ['report LARGER:"1 MB"', '-attachment-smaller:20KB report']) {
+      await render(query)
+      const sizes = document.querySelectorAll('[title^="邮件大小 "]')
+      assert.deepEqual([...sizes].map((node) => node.textContent), ["邮件 1.0 MB", "邮件 0 B"])
+      const row = sizes[0].closest("[data-mail-row-id]")
+      assert.equal(sizes[0].title, "邮件大小 1,048,577 字节")
+      assert.ok(row.getAttribute("aria-label").includes(sizes[0].title))
+      assert.equal(row.querySelector("mark").textContent, "Report")
+    }
+    for (const query of ['"larger:1MB"', "smaller:2TB", "subject:larger:1MB", ""]) {
+      await render(query)
+      assert.equal(document.querySelector('[title^="邮件大小 "]'), null)
+    }
+    await render("larger:1KB", false)
+    assert.equal(document.querySelector('[title^="邮件大小 "]'), null)
+  }
+})
+
+test("S toggles a focused row once and respects permissions, IME, modifiers and inert lists", async (t) => {
+  const root = createRoot(document.getElementById("root"))
+  t.after(async () => act(async () => root.unmount()))
+  const message = { id: "s", from: "team@example.org", subject: "Report", snippet: "" }
+  const calls = []
+  const press = async (target, options = {}) => {
+    const event = new window.KeyboardEvent("keydown", {
+      key: "s", cancelable: true, bubbles: true, ...options,
+    })
+    await act(async () => target.dispatchEvent(event))
+    return event.defaultPrevented
+  }
+  for (const compact of [false, true]) {
+    const render = (canStar, inert = false) => act(async () => root.render(
+      h("div", { inert }, h(MessageRows, {
+        compact, messages: [message], selectedIds: [], scheduledDraftIds: new Set(),
+        canOrganize: false, onSelect: () => calls.push("opened"),
+        onStar: canStar ? (item) => calls.push(item.id) : undefined,
+      }))
+    ))
+    await render(true)
+    const row = document.querySelector("[data-mail-row-id]")
+    row.focus()
+    assert.ok(row.getAttribute("aria-keyshortcuts").split(" ").includes("S"))
+    for (const props of [
+      { ctrlKey: true }, { metaKey: true }, { altKey: true }, { shiftKey: true },
+      { keyCode: 229 }, { isComposing: true },
+    ]) assert.equal(await press(row, props), false)
+    assert.equal(await press(row.querySelector('[aria-label="添加星标"]')), false)
+    assert.equal(await press(row, { repeat: true }), true)
+    assert.equal(await press(row), true)
+    await render(true, true)
+    assert.equal(await press(row), false)
+    await render(false)
+    assert.ok(!row.getAttribute("aria-keyshortcuts").split(" ").includes("S"))
+    assert.equal(await press(row), false)
+    assert.deepEqual(calls.splice(0), ["s"])
+  }
+})

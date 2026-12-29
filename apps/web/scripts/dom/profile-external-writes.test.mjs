@@ -324,3 +324,42 @@ test("only active mailbox settings refresh once when a hidden tab resumes", asyn
   await visibility(false)
   assert.equal(reads.mock.callCount(), 2)
 })
+
+for (const [action, method] of [
+  ["同步", "syncExternalImapAccount"],
+  ["测试", "testExternalImapAccount"],
+  ["删除", "deleteExternalImapAccount"],
+  ["停用", "updateExternalImapAccount"],
+]) {
+  test(method + " checks the connection again when dispatch follows a cache change", async (t) => {
+    const write = t.mock.method(api, method, async () => ({ ok: true, folders: 1 }))
+    const { account, client, accounts, remote, sidebar } = await mountProfile(t)
+    const replacement = { ...account, username: "next@example.org" }
+    const reads = t.mock.method(api, "externalImapAccounts", async () => ({ items: [replacement] }))
+    if (action === "删除") await choose(action)
+    if (action === "停用") {
+      await act(async () =>
+        document
+          .querySelector('[data-external-account-actions] [aria-label="更多操作"]')
+          .dispatchEvent(new window.KeyboardEvent("keydown", { key: "Enter", bubbles: true }))
+      )
+    }
+    const submit =
+      action === "停用"
+        ? [...document.querySelectorAll("[role=menuitem]")].find(
+            (node) => node.textContent === action
+          )
+        : button(action)
+    await act(async () => {
+      submit.click()
+      assert.equal(client.isMutating(), 1)
+      client.setQueryData(accounts, { items: [replacement] })
+      await delay(20)
+    })
+    assert.equal(write.mock.callCount(), 0)
+    assert.equal(reads.mock.callCount(), 0)
+    assert.equal(client.getQueryData(accounts).items[0].username, replacement.username)
+    assert.equal(client.getQueryState(sidebar).isInvalidated, false)
+    assert.deepEqual(client.getQueryData(remote), { items: [] })
+  })
+}

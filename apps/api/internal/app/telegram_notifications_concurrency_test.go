@@ -142,6 +142,57 @@ func TestTelegramClaimErrorDoesNotStarveLaterJobs(t *testing.T) {
 	}
 }
 
+func TestTelegramSuccessPersistsAfterShutdown(t *testing.T) {
+	a := newTelegramTestApp(t)
+	user, mb := defaultAdminUserAndMailbox(t, a)
+	secret, err := a.encryptNotificationSecret(testTelegramBotToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := a.now().UTC()
+	stamp := queueTimestamp(now)
+	if _, err := a.db.Exec("INSERT INTO telegram_notification_settings(user_id,bot_token_ciphertext,chat_id,enabled,last_error,created_at,updated_at) VALUES(?,?,'123',1,'previous failure',?,?)", user.ID, secret, stamp, stamp); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.db.Exec(`INSERT INTO telegram_notification_outbox(id,event_key,user_id,mailbox_id,message_id,rule_id,payload_json,next_attempt_at,created_at,updated_at)
+ VALUES('out','key',?,?,'msg','rule','{"text":"hello"}',?,?,?)`, user.ID, mb.ID, stamp, stamp, stamp); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		io.WriteString(w, `{"ok":true,"result":{"message_id":42}}`)
+	}))
+	defer server.Close()
+	a.telegramAPIBaseURL = server.URL
+	// 在客户端读完成功响应、保存回执取时间时模拟 worker 停机。
+	a.setNow(func() time.Time {
+		if calls.Load() > 0 {
+			cancel()
+		}
+		return now
+	})
+	if err := a.processDueTelegramNotifications(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if ctx.Err() == nil {
+		t.Fatal("worker was not canceled during receipt processing")
+	}
+	if err := a.processDueTelegramNotifications(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	var delivered string
+	if err := a.db.QueryRow("SELECT delivered_at FROM telegram_notification_outbox WHERE id='out' AND lease_until IS NULL AND telegram_message_id=42").Scan(&delivered); err != nil || delivered != stamp || calls.Load() != 1 {
+		t.Fatalf("delivered=%q calls=%d err=%v", delivered, calls.Load(), err)
+	}
+	settings, err := a.telegramSettingsRecord(t.Context(), user.ID)
+	if err != nil || !settings.LastDeliveredAt.Equal(now) || settings.LastError != "" {
+		t.Fatalf("last delivery=%v last error=%q err=%v", settings.LastDeliveredAt, settings.LastError, err)
+	}
+}
+
 func TestTelegramFailurePersistsAfterShutdown(t *testing.T) {
 	a := newTelegramTestApp(t)
 	user, mb := defaultAdminUserAndMailbox(t, a)
@@ -190,6 +241,7 @@ func TestTelegramEnqueueRechecksBinding(t *testing.T) {
 		{"rotated-secret", `UPDATE telegram_notification_settings SET webhook_secret='new'`, true, false},
 		{"disabled", `UPDATE telegram_notification_settings SET enabled=0`, false, false},
 		{"deleted", `DELETE FROM telegram_notification_settings`, true, false},
+		{"mailbox-disabled", "UPDATE mailboxes SET status='disabled'", true, false},
 		{"delivery-progress", `UPDATE telegram_notification_settings SET updated_at='2025-01-01T00:00:00Z'`, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -210,6 +262,11 @@ func TestTelegramEnqueueRechecksBinding(t *testing.T) {
 			})
 			added, err := a.enqueueTelegramNotification(ctx, user.ID, mb.ID, id, tc.name, tc.manual)
 			a.setNow(func() time.Time { return at })
+			if tc.name == "mailbox-disabled" {
+				if _, err := a.db.Exec("UPDATE mailboxes SET status='active' WHERE id=?", mb.ID); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if err != nil || !changed || added != tc.want {
 				t.Errorf("changed=%t added=%t err=%v", changed, added, err)
 			}
@@ -497,6 +554,51 @@ func TestTelegramReceiptFailureDoesNotResendAcceptedMessage(t *testing.T) {
 				}
 			} else if !delivered || parts != 1 || attempts != 1 || mid != 42 || reason != "" {
 				t.Errorf("delivered=%v attempts=%d parts=%d id=%d error=%q", delivered, attempts, parts, mid, reason)
+			}
+		})
+	}
+}
+
+func TestTelegramRetriesFailureWritebackWithoutSendingAgain(t *testing.T) {
+	for _, mode := range []string{"permanent", "rate-limit", "preflight", "reclaimed"} {
+		t.Run(mode, func(t *testing.T) {
+			a := newTelegramTestApp(t)
+			now := a.now().UTC()
+			a.setNow(func() time.Time { return now })
+			item := seedTelegramPreflight(t, a)
+			// FAIL 保留触发器之前写入的计数。首次清租失败后模拟租约已被接管。
+			if _, err := a.db.Exec("CREATE TABLE failed_once(n INTEGER)"); err != nil {
+				t.Fatal(err)
+			}
+			takeover := ""
+			if mode == "reclaimed" {
+				takeover = "UPDATE telegram_notification_outbox SET lease_token='replacement' WHERE id=OLD.id;"
+			}
+			if _, err := a.db.Exec(`CREATE TRIGGER fail_release BEFORE UPDATE OF lease_token ON telegram_notification_outbox
+ WHEN NEW.lease_token='' AND NOT EXISTS (SELECT 1 FROM failed_once) BEGIN
+ INSERT INTO failed_once VALUES (1); ` + takeover + ` SELECT RAISE(FAIL,'temporary write error'); END`); err != nil {
+				t.Fatal(err)
+			}
+			wantAttempts, wantError, wantToken, wantNext := item.attempt, "rejected", "", now.Add(4*time.Minute)
+			if mode == "preflight" {
+				if err := a.deferTelegramPreflight(t.Context(), item); err != nil {
+					t.Fatal(err)
+				}
+				wantAttempts, wantError, wantNext = 0, "", now.Add(sendRetryDelay(1))
+			} else {
+				a.failTelegramNotification(t.Context(), item.id, item.userID, item.attempt, item.leaseToken, &telegramDeliveryError{message: "rejected", retryAfter: 4 * time.Minute, permanent: mode == "permanent"})
+				if mode == "permanent" {
+					wantAttempts = telegramNotificationMaxAttempts
+				}
+				if mode == "reclaimed" {
+					wantToken, wantError, wantNext = "replacement", "", now
+				}
+			}
+			var attempts int
+			var taskError, settingsError, token, next string
+			err := a.db.QueryRow(`SELECT o.attempt_count,o.last_error,s.last_error,o.lease_token,o.next_attempt_at FROM telegram_notification_outbox o JOIN telegram_notification_settings s ON s.user_id=o.user_id WHERE o.id=?`, item.id).Scan(&attempts, &taskError, &settingsError, &token, &next)
+			if err != nil || attempts != wantAttempts || taskError != wantError || settingsError != wantError || token != wantToken || next != queueTimestamp(wantNext) {
+				t.Fatalf("attempts=%d task=%q settings=%q lease matches=%t next=%s err=%v", attempts, taskError, settingsError, token == wantToken, next, err)
 			}
 		})
 	}

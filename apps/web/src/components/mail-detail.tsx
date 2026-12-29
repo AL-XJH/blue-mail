@@ -5,7 +5,6 @@ import {
   Archive,
   ArchiveRestore,
   ChevronDown,
-  ChevronUp,
   Copy,
   Ellipsis,
   FolderInput,
@@ -69,6 +68,7 @@ import {
   isArchiveFolder,
   labelDotColor,
   mailLabelMembership,
+  mailSizeLabel,
   normalizeTranslationLanguage,
   readerAddressInput,
   senderAddress,
@@ -78,10 +78,7 @@ import {
   translationTargetLabel,
 } from "@/lib/mail-format"
 import { mailMessageKey } from "@/lib/mail-message-cache"
-import type { ComposeToAddress } from "@/lib/mail-mailto"
-import { readerThreadWindow, threadUnread } from "@/lib/mail-selection"
-import { mailBodyFindTerms, senderSearchQuery } from "@/lib/mail-search"
-
+import { mailBodyFindTerms, mailRecipientPatterns, senderSearchQuery } from "@/lib/mail-search"
 import { stripHtml } from "@/lib/mail-html-text"
 import { requireMailTranslation, translationSnapshot } from "@/lib/mail-translation"
 import { shouldOfferTranslation } from "@/lib/translation-offer"
@@ -182,9 +179,7 @@ export function MessageDetailError({
 }
 
 export function CompactMessageDetail({
-  searchTerm,
   searchQuery = "",
-
   selected,
   threadMessages,
   loading,
@@ -223,9 +218,7 @@ export function CompactMessageDetail({
   language,
 }: {
   selected?: MailMessage
-  searchTerm?: string
   searchQuery?: string
-
   threadMessages: MailMessage[]
   loading: boolean
   failure?: React.ReactNode
@@ -594,10 +587,9 @@ export function CompactMessageDetail({
                 )}
               </div>
               <MessageMetaPanel
-                searchTerm={
-                  searchTerm ?? mailBodyFindTerms(searchQuery, attachmentsStoredLocally)[0]
-                }
+                searchTerm={searchTerm}
                 message={selected}
+                recipientQuery={attachmentsStoredLocally ? searchQuery : ""}
                 onSearchSender={onSearchSender}
                 onComposeTo={onComposeTo}
                 attachmentTarget={canDownloadAttachments ? attachmentTarget : undefined}
@@ -621,9 +613,7 @@ export function CompactMessageDetail({
                 />
               )}
               <MessageContent
-                onComposeTo={onComposeTo}
                 searchQuery={searchQuery}
-
                 selected={selected}
                 attachmentTarget={attachmentTarget}
                 language={language}
@@ -638,8 +628,59 @@ export function CompactMessageDetail({
   )
 }
 
-// 星标、已读和侧栏刷新不会改变会话成员。只复用列表元素，不缓存页面操作，
-// 以免切换权限后点击会话草稿仍调用上一次渲染的处理函数。
+// 单封已读、星标补丁会替换会话数组。复用未变的成员，避免重新解码发件人和格式化时间。
+const ThreadMessageRow = React.memo(function ThreadMessageRow({
+  item,
+  language,
+  onOpen,
+}: {
+  item: MailMessage
+  language: Language
+  onOpen: (item: MailMessage) => void
+}) {
+  return (
+    <Button
+      type="button"
+      variant="ghost"
+      onClick={() => onOpen(item)}
+      className="relative grid h-auto min-h-9 w-full min-w-0 grid-cols-[minmax(0,1fr)_auto] items-baseline gap-x-3 gap-y-0.5 py-2 pr-2 pl-5 text-left text-sm font-normal hover:bg-brand-soft/70 focus-visible:bg-brand-soft focus-visible:ring-inset focus-visible:ring-offset-0 @lg/reader:grid-cols-[min(25%,12rem)_minmax(0,1fr)_auto]"
+    >
+      {item.isRead === false && (
+        <span className="absolute top-[15px] left-2 size-1.5 rounded-full bg-brand ring-2 ring-brand/10">
+          <span className="sr-only">{uiText("未读")}</span>
+        </span>
+      )}
+      <span
+        className={cn("truncate", item.isRead === false ? "font-semibold" : "font-medium")}
+        title={senderTitle(item)}
+      >
+        {senderDisplayName(item)}
+      </span>
+      <span
+        className={cn(
+          "col-span-full truncate @lg/reader:col-span-1",
+          item.isRead === false ? "font-semibold" : "text-foreground/85"
+        )}
+      >
+        {item.subject || uiText("(无主题)")}
+      </span>
+      {item.snippet && (
+        <span className="col-span-full truncate text-xs text-muted-foreground @lg/reader:col-start-2">
+          {item.snippet}
+        </span>
+      )}
+      <span
+        className={cn(
+          "-col-start-2 row-start-1 text-xs tabular-nums",
+          item.isRead === false ? "font-medium text-brand-strong" : "text-muted-foreground"
+        )}
+      >
+        {formatDate(item.receivedAt, language)}
+      </span>
+    </Button>
+  )
+})
+
 function ThreadMessages({
   selectedId,
   threadMessages,
@@ -651,89 +692,62 @@ function ThreadMessages({
   onSelect: (id: string | null, message?: MailMessage) => void
   language: Language
 }) {
+  // 已复用的行也要按最新权限处理打开草稿等操作。
   const select = React.useRef(onSelect)
   React.useLayoutEffect(() => {
     select.current = onSelect
   }, [onSelect])
+  const open = React.useCallback((item: MailMessage) => select.current(item.id, item), [])
   const [expanded, setExpanded] = React.useState(threadMessages.length <= 4)
-  const [limit, setLimit] = React.useState(4)
   const listId = React.useId()
-  return React.useMemo(() => {
-    const { rows, remaining } = readerThreadWindow(threadMessages, selectedId, limit)
-    if (!rows.length) return null
-    const { count, next } = threadUnread(threadMessages, selectedId)
-    return (
-      <div className="mb-5 min-w-0 rounded-xl border border-border/80 bg-muted/30 p-1">
-        <div className="flex flex-wrap items-center justify-between gap-x-1">
+  const others = React.useMemo(
+    () => threadMessages.filter((item) => item.id !== selectedId),
+    [threadMessages, selectedId]
+  )
+  const unread = React.useMemo(() => others.filter((item) => item.isRead === false), [others])
+  const rows = React.useMemo(
+    () =>
+      expanded &&
+      others.map((item) => (
+        <ThreadMessageRow key={item.id} item={item} language={language} onOpen={open} />
+      )),
+    [expanded, others, language, open]
+  )
+  return (
+    <div className="mb-4 min-w-0 rounded-lg border border-border/80 bg-card p-1.5 shadow-[var(--control-shadow)]">
+      <div className="flex flex-wrap items-center justify-between gap-1">
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          aria-controls={listId}
+          aria-expanded={expanded}
+          onClick={() => setExpanded((value) => !value)}
+        >
+          <ChevronDown className={cn("transition-transform", !expanded && "-rotate-90")} />
+          {uiText("同会话邮件 ({0})", [threadMessages.length])}
+        </Button>
+        {unread.length > 0 && (
           <Button
             type="button"
             variant="ghost"
             size="sm"
-            className="flex-1 justify-start px-2 text-xs text-muted-foreground"
-            aria-controls={listId}
-            aria-expanded={expanded}
-            onClick={() => {
-              setExpanded(!expanded)
-              setLimit(4)
-            }}
+            className="border-brand/15 bg-brand-soft px-2 text-brand-strong hover:bg-brand/15 hover:text-brand-strong"
+            onClick={() => onSelect(unread[0].id, unread[0])}
           >
-            <ChevronDown className={cn("size-4", !expanded && "-rotate-90")} />
-            {uiText("同会话邮件 ({0})", [threadMessages.length])}
+            {uiText("首封未读 ({0})", [unread.length])}
           </Button>
-          {next && (
-            <Button
-              type="button"
-              variant="link"
-              size="sm"
-              className="h-8 px-2 text-xs text-brand-strong"
-              title={uiText("本会话下一封未读 · {0}", [next.subject || uiText("(无主题)")])}
-              onClick={() => select.current(next.id, next)}
-            >
-              {uiText("下一封未读（{0}）", [count])}
-            </Button>
-          )}
-        </div>
-        <div id={listId} hidden={!expanded} className="max-h-64 space-y-0.5 overflow-y-auto">
-          {expanded &&
-            rows.map((item) => (
-              <Button
-                type="button"
-                variant="ghost"
-                key={item.id}
-                onClick={() => select.current(item.id, item)}
-                className="flex h-auto min-h-10 w-full min-w-0 justify-between gap-3 px-2 py-1 text-left font-normal hover:bg-card hover:text-brand-strong hover:shadow-[var(--control-shadow)]"
-              >
-                <span className="min-w-0">
-                  <span className="block truncate text-xs font-medium" title={senderTitle(item)}>
-                    {item.folder === "Drafts" && (
-                      <span className="mr-1 text-brand-strong">{uiText("草稿")}</span>
-                    )}
-                    {item.isRead === false && item.folder !== "Drafts" && (
-                      <span className="mr-1 font-semibold text-brand-strong">{uiText("未读")}</span>
-                    )}
-                    <bdi>{senderDisplayName(item)}</bdi>
-                  </span>
-                  <span className="block truncate text-xs text-muted-foreground">
-                    {item.subject || uiText("(无主题)")}
-                  </span>
-                </span>
-                <span
-                  title={formatDateTime(item.receivedAt, language)}
-                  className="shrink-0 text-xs tabular-nums text-muted-foreground"
-                >
-                  {formatDate(item.receivedAt, language)}
-                </span>
-              </Button>
-            ))}
-          {expanded && remaining > 0 && (
-            <Button type="button" variant="link" size="sm" onClick={() => setLimit(limit + 10)}>
-              {uiText("显示更多（剩余 {0} 项）", [remaining])}
-            </Button>
-          )}
-        </div>
+        )}
       </div>
-    )
-  }, [selectedId, threadMessages, language, expanded, limit, listId])
+      <div
+        id={listId}
+        hidden={!expanded}
+        className="mt-1 max-h-60 space-y-0.5 overflow-y-auto border-t border-border/70 pt-1"
+      >
+        {rows}
+      </div>
+    </div>
+  )
 }
 
 export function DetailedMessageContent({
@@ -747,12 +761,14 @@ export function DetailedMessageContent({
   placeholder,
   children,
   ...labels
-}: Omit<React.ComponentProps<typeof MessageMetaPanel>, "message" | "attachmentTarget"> & {
+}: Omit<
+  React.ComponentProps<typeof MessageMetaPanel>,
+  "message" | "attachmentTarget" | "recipientQuery"
+> & {
   message?: MailMessage
   searchQuery?: string
   threadMessages: MailMessage[]
   onSelect: (id: string | null, message?: MailMessage) => void
-
   language: Language
   canDownloadAttachments: boolean
   attachmentsStoredLocally: boolean
@@ -770,8 +786,8 @@ export function DetailedMessageContent({
         {children}
         <MessageMetaPanel
           message={message}
+          recipientQuery={attachmentsStoredLocally ? searchQuery : ""}
           attachmentTarget={canDownloadAttachments ? attachmentTarget : undefined}
-          searchTerm={mailBodyFindTerms(searchQuery, attachmentsStoredLocally)[0]}
           {...labels}
         />
       </div>
@@ -786,9 +802,7 @@ export function DetailedMessageContent({
             />
           )}
           <MessageContent
-            onComposeTo={labels.onComposeTo}
             searchQuery={searchQuery}
-
             selected={message}
             attachmentTarget={attachmentTarget}
             language={language}
@@ -837,9 +851,7 @@ const MessageContent = React.memo(function MessageContent({
     <>
       <div ref={bodyTarget} tabIndex={-1} className="scroll-mt-4">
         <TranslatableMailBody
-          onComposeTo={onComposeTo}
           findTerms={findTerms}
-
           key={selected.id}
           message={selected}
           language={language}
@@ -882,9 +894,8 @@ const MessageContent = React.memo(function MessageContent({
   )
 })
 
-type MailBodyProps = AddressActions & {
+type MailBodyProps = {
   findTerms: readonly string[]
-
   message: MailMessage
   language: Language
   canDownloadAttachments: boolean
@@ -900,9 +911,7 @@ function TranslatableMailBody(props: MailBodyProps) {
   const key = JSON.stringify([message.externalAccountId, message.id, language, next.revision])
   return (
     <MailTranslationView
-      onComposeTo={props.onComposeTo}
       findTerms={props.findTerms}
-
       key={key}
       language={language}
       id={message.id}
@@ -917,9 +926,7 @@ function TranslatableMailBody(props: MailBodyProps) {
 
 // 已读、星标和标签更新无需重新解析正文或重建 iframe 文档。
 const MailTranslationView = React.memo(function MailTranslationView({
-  onComposeTo,
   findTerms,
-
   id,
   externalAccountId,
   bodyHtml,
@@ -930,11 +937,10 @@ const MailTranslationView = React.memo(function MailTranslationView({
 }: Pick<
   MailMessage,
   "id" | "externalAccountId" | "bodyHtml" | "bodyText" | "snippet" | "attachments"
-> &
-  AddressActions & {
-    findTerms: readonly string[]
-    language: Language
-  }) {
+> & {
+  findTerms: readonly string[]
+  language: Language
+}) {
   useUiLanguage()
 
   const [translatedText, setTranslatedText] = React.useState("")
@@ -1060,10 +1066,8 @@ const MailTranslationView = React.memo(function MailTranslationView({
         />
       ) : (
         <MailHtmlFrame
-          onComposeTo={onComposeTo}
           findQuery={findTerms[0] ?? ""}
           findTerms={findTerms}
-
           key={id}
           bodyHtml={bodyHtml}
           bodyText={bodyText}
@@ -1093,12 +1097,20 @@ function ReaderAddress({
   to,
   onComposeTo,
   truncate,
-}: AddressActions & { address: string; to?: string; truncate?: boolean }) {
+  matched,
+}: AddressActions & { address: string; to?: string; truncate?: boolean; matched?: boolean }) {
   const className = truncate ? "min-w-0 truncate" : "max-w-full break-all whitespace-normal"
+  const content = matched ? (
+    <mark className="rounded-sm bg-amber-200 text-amber-950 dark:bg-amber-400/30 dark:text-amber-100">
+      {address}
+    </mark>
+  ) : (
+    address
+  )
   if (!to || !onComposeTo) {
     return (
       <bdi dir="ltr" className={className} title={address}>
-        {address}
+        {content}
       </bdi>
     )
   }
@@ -1116,7 +1128,7 @@ function ReaderAddress({
       aria-label={label}
       onClick={() => onComposeTo(to)}
     >
-      {address}
+      {content}
     </Button>
   )
 }
@@ -1127,9 +1139,12 @@ const MessageRecipients = React.memo(function MessageRecipients({
   cc: rawCc,
   bcc: rawBcc,
   deliveredTo: rawDeliveredTo,
+  query,
   onComposeTo,
-}: Pick<MailMessage, "to" | "cc" | "bcc"> & AddressActions & { deliveredTo: string }) {
+}: Pick<MailMessage, "to" | "cc" | "bcc"> &
+  AddressActions & { deliveredTo: string; query: string }) {
   useUiLanguage()
+  const patterns = React.useMemo(() => (query ? mailRecipientPatterns(query) : undefined), [query])
   const to = cleanAddressList(rawTo)
   const cc = cleanAddressList(rawCc)
   const bcc = cleanAddressList(rawBcc)
@@ -1140,26 +1155,41 @@ const MessageRecipients = React.memo(function MessageRecipients({
     ![to, cc, bcc].some((list) => list.some((address) => sameEmailAddress(address, deliveredTo)))
   return (
     <>
-      <div className="flex min-w-0 items-start gap-1.5">
+      <div className="flex min-w-0 items-start gap-1.5 @max-lg/reader:contents">
         <span className="shrink-0 leading-6 text-muted-foreground">{uiText("收件人")}</span>
-        <AddressList values={to} label={uiText("收件人")} onComposeTo={onComposeTo} />
+        <AddressList
+          values={to}
+          pattern={patterns?.to}
+          label={uiText("收件人")}
+          onComposeTo={onComposeTo}
+        />
       </div>
       {cc.length > 0 && (
-        <div className="flex min-w-0 items-start gap-1.5">
+        <div className="flex min-w-0 items-start gap-1.5 @max-lg/reader:contents">
           <span className="shrink-0 leading-6 text-muted-foreground">{uiText("抄送")}</span>
-          <AddressList values={cc} label={uiText("抄送")} onComposeTo={onComposeTo} />
+          <AddressList
+            values={cc}
+            pattern={patterns?.cc}
+            label={uiText("抄送")}
+            onComposeTo={onComposeTo}
+          />
         </div>
       )}
       {bcc.length > 0 && (
-        <div className="flex min-w-0 items-start gap-1.5">
+        <div className="flex min-w-0 items-start gap-1.5 @max-lg/reader:contents">
           <span className="shrink-0 leading-6 text-muted-foreground">{uiText("密送")}</span>
-          <AddressList values={bcc} label={uiText("密送")} onComposeTo={onComposeTo} />
+          <AddressList
+            values={bcc}
+            pattern={patterns?.bcc}
+            label={uiText("密送")}
+            onComposeTo={onComposeTo}
+          />
         </div>
       )}
       {showDeliveredTo && (
-        <div className="flex min-w-0 items-start gap-1.5">
+        <div className="flex min-w-0 items-start gap-1.5 @max-lg/reader:contents">
           <span className="shrink-0 leading-6 text-muted-foreground">{uiText("投递邮箱")}</span>
-          <span className="break-all text-foreground/80">{deliveredTo}</span>
+          <span className="break-all leading-6 text-foreground/80">{deliveredTo}</span>
         </div>
       )}
     </>
@@ -1169,6 +1199,7 @@ const MessageRecipients = React.memo(function MessageRecipients({
 const MessageMetaPanel = React.memo(function MessageMetaPanel({
   searchTerm,
   message,
+  recipientQuery,
   onSearchSender,
   onComposeTo,
   attachmentTarget,
@@ -1178,7 +1209,7 @@ const MessageMetaPanel = React.memo(function MessageMetaPanel({
   labelPending,
 }: AddressActions & {
   message: MailMessage
-  searchTerm?: string
+  recipientQuery: string
   attachmentTarget?: React.RefObject<HTMLDivElement | null>
   onSearchSender: (query: string) => void
   availableLabels?: MailLabel[]
@@ -1199,6 +1230,7 @@ const MessageMetaPanel = React.memo(function MessageMetaPanel({
         : 0,
     [attachmentTarget, message.id, message.externalAccountId, message.attachments]
   )
+  const size = mailSizeLabel(message.sizeBytes)
   const fromName = senderDisplayName(message)
   const fromAddressRaw = senderAddress(message)
   const fromInput = readerAddressInput([fromAddressRaw])
@@ -1245,18 +1277,21 @@ const MessageMetaPanel = React.memo(function MessageMetaPanel({
           )}
         </div>
       </div>
-      <div className="col-span-full min-w-0 space-y-1.5 @sm/reader:col-start-2">
+      <div className="col-span-full grid min-w-0 grid-cols-[fit-content(32%)_minmax(0,1fr)] items-start gap-x-2 gap-y-1 text-xs leading-6 @sm/reader:col-start-2 @lg/reader:flex @lg/reader:flex-wrap @lg/reader:gap-x-4 @lg/reader:gap-y-1.5">
         {replyTo && (
-          <div className="flex min-w-0 items-center gap-1.5 text-xs">
+          <div className="flex min-w-0 items-start gap-1.5 @max-lg/reader:contents">
             <span className="shrink-0 text-muted-foreground" title="Reply-To">
               {uiText("回复地址")}
             </span>
-            <ReaderAddress address={replyTo} to={replyTo} onComposeTo={onComposeTo} />
-            <CopyAddress label={uiText("复制回复地址")} value={replyTo} />
+            <div className="flex min-w-0 items-center gap-1">
+              <ReaderAddress address={replyTo} to={replyTo} onComposeTo={onComposeTo} />
+              <CopyAddress label={uiText("复制回复地址")} value={replyTo} />
+            </div>
           </div>
         )}
-        <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs leading-5">
+        <div className="contents">
           <MessageRecipients
+            query={recipientQuery}
             onComposeTo={onComposeTo}
             to={message.to}
             cc={message.cc}
@@ -1273,7 +1308,7 @@ const MessageMetaPanel = React.memo(function MessageMetaPanel({
                   className="h-6 gap-1 px-1 text-xs text-muted-foreground [&_svg]:size-3.5"
                 >
                   <Search />
-                  {uiText("查找原文")}
+                  {uiText("查找正文")}
                 </Button>
               </DialogTrigger>
               <DialogContent
@@ -1296,7 +1331,7 @@ const MessageMetaPanel = React.memo(function MessageMetaPanel({
               type="button"
               variant="link"
               size="sm"
-              className="h-6 gap-1 rounded-md bg-brand-soft px-2 text-xs text-brand-strong hover:bg-brand/15 hover:no-underline [&_svg]:size-3.5"
+              className="col-span-full h-6 justify-self-start gap-1 rounded-md bg-brand-soft px-2 text-xs text-brand-strong hover:bg-brand/15 hover:no-underline [&_svg]:size-3.5"
               aria-label={uiText("跳转到附件，共 {0} 个", [attachmentCount])}
               onClick={() => focusReaderSection(attachmentTarget.current)}
             >
@@ -1304,8 +1339,13 @@ const MessageMetaPanel = React.memo(function MessageMetaPanel({
               {uiText("{0} 个附件", [attachmentCount])}
             </Button>
           )}
+          {size && (
+            <span className="col-span-full text-muted-foreground tabular-nums" title={size.exact}>
+              {size.text}
+            </span>
+          )}
           {showSentAt && (
-            <div className="flex min-w-0 items-baseline gap-1.5">
+            <div className="flex min-w-0 items-baseline gap-1.5 @max-lg/reader:contents">
               <span className="shrink-0 text-muted-foreground">{uiText("发送时间")}</span>
               <span className="tabular-nums text-foreground/80">
                 {formatDateTime(message.sentAt)}
@@ -1313,7 +1353,7 @@ const MessageMetaPanel = React.memo(function MessageMetaPanel({
             </div>
           )}
           {(labels.length > 0 || canManageLabels) && (
-            <div className="flex min-w-0 max-w-full flex-wrap items-center gap-1.5">
+            <div className="col-span-full flex min-w-0 max-w-full flex-wrap items-center gap-1.5">
               <span className="text-muted-foreground">{uiText("标签")}</span>
               {labels.map((label) => {
                 return (
@@ -1439,24 +1479,35 @@ function CopyAddress({ label, value }: { label: string; value: string | undefine
 
 function AddressList({
   values,
+  pattern,
   label,
   onComposeTo,
-}: AddressActions & { values: string[]; label: string }) {
+}: AddressActions & { values: string[]; label: string; pattern?: RegExp }) {
   const [expanded, setExpanded] = React.useState(false)
   const listId = React.useId()
   if (!values.length) {
     return <span className="text-muted-foreground">{uiText("未填写收件人")}</span>
   }
   const foldable = values.length > 2
-  const visible = foldable && !expanded ? values.slice(0, 1) : values
+  // 折叠时优先展示命中的地址。完整顺序、复制和写信目标始终以原始名单为准。
+  const folded = foldable && !expanded
+  const first =
+    folded && pattern
+      ? Math.max(
+          0,
+          values.findIndex((value) => value.search(pattern) >= 0)
+        )
+      : 0
+  const visible = folded ? [values[first]] : values
   return (
     <div className="flex min-w-0 items-start gap-1">
       <span id={listId} className="min-w-0 break-all text-foreground/80 leading-6">
         {visible.map((address, index) => (
-          <React.Fragment key={index}>
+          <React.Fragment key={first + index}>
             {index > 0 && ", "}
             <ReaderAddress
               address={address}
+              matched={pattern && address.search(pattern) >= 0}
               to={readerAddressInput([address])}
               onComposeTo={onComposeTo}
             />

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { click } from "./setup.mjs"
+import { click, input } from "./setup.mjs"
 import { act, createElement as h, useState } from "react"
 import { createRoot } from "react-dom/client"
 
@@ -373,4 +373,142 @@ test("active typeahead does not rescan unchanged items with a stable label callb
   assert.equal(labelCalls, 0)
   await press("r")
   assert.deepEqual(changes, [[0, "beta"], [6, "bravo"]])
+})
+
+const directory = Array.from({ length: 120 }, (_, index) => ({ id: "box-" + index + "@example.test" }))
+const findButton = () => document.querySelector('button[aria-label="搜索选项"]')
+const searchInput = () => document.querySelector('[role="dialog"] input')
+const results = () => [...document.querySelectorAll('[role="dialog"] button[aria-pressed]')]
+const pressKey = (node, key, options = {}) => act(() => node.dispatchEvent(
+  new window.KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...options })
+))
+
+test("directory search reuses normalized labels until the directory changes", async (t) => {
+  const root = createRoot(document.getElementById("root"))
+  t.after(() => act(() => root.unmount()))
+  const items = Array.from({ length: 2000 }, (_, index) => ({ id: "box-" + index, label: "Café dept-" + index }))
+  const render = (entries) => act(() => root.render(h(DirectorySelect, {
+    items: entries, itemLabel: (item) => item.label, value: "", onValueChange: () => {},
+  })))
+  const normalize = String.prototype.normalize
+  let normalizedLabels = 0
+  t.mock.method(String.prototype, "normalize", function (form) {
+    if (String(this).startsWith("Café dept-") || String(this).startsWith("Café dept-")) normalizedLabels++
+    return normalize.call(this, form)
+  })
+
+  await render(items)
+  await click(findButton())
+  const field = searchInput()
+  for (const query of ["ｄｅｐｔ", "dept-1", "dept-18", "dept-180", "ＣＡＦÉ dept-1800"]) await input(field, query)
+  t.diagnostic("label normalizations across five searches: " + normalizedLabels)
+  assert.equal(normalizedLabels, items.length)
+  assert.deepEqual(results().map((result) => result.textContent), ["Café dept-1800"])
+
+  const renamed = items.with(1800, { ...items[1800], label: "Café dept-9000" })
+  await render(renamed)
+  assert.equal(results().length, 0)
+  await input(field, "dept-9000 café")
+  assert.deepEqual(results().map((result) => result.textContent), ["Café dept-9000"])
+})
+
+test("directory search filters labels locally, keeps form edits separate and respects IME", async (t) => {
+  const root = createRoot(document.getElementById("root"))
+  t.after(() => act(() => root.unmount()))
+  const picks = []
+  const edits = []
+  function Form() {
+    const [value, setValue] = useState(directory[0].id)
+    return h("form", { onChange: (event) => edits.push(event.target.value) }, h(DirectorySelect, {
+      items: directory,
+      itemLabel: (item) => item.id + (item === directory[113] ? "（客服）" : ""),
+      value,
+      onValueChange: (id) => { picks.push(id); setValue(id) },
+    }))
+  }
+  await act(() => root.render(h(Form)))
+  const nativeChanges = []
+  document.querySelector("form").addEventListener("change", (event) => {
+    nativeChanges.push([event.target.tagName, event.target.value])
+  })
+  await click(findButton())
+  const field = searchInput()
+  assert.ok(field)
+  assert.equal(document.activeElement, field)
+  assert.ok(results().length < directory.length)
+  assert.equal(results()[0].getAttribute("aria-pressed"), "true")
+  assert.equal(document.querySelectorAll("select option").length, 1)
+  await input(field, "missing")
+  assert.equal(results().length, 0)
+  await pressKey(field, "Enter")
+  assert.ok(searchInput())
+  await input(field, "客服 ＥＸＡＭＰＬＥ")
+  assert.deepEqual(results().map((el) => el.textContent), ["box-113@example.test（客服）"])
+  await pressKey(field, "Enter", { isComposing: true })
+  await pressKey(field, "Enter", { keyCode: 229 })
+  assert.deepEqual(picks, [])
+  assert.deepEqual(edits, [])
+  await pressKey(field, "Enter")
+  assert.deepEqual(picks, [directory[113].id])
+  assert.deepEqual(edits, picks)
+  assert.equal(searchInput(), null)
+  assert.equal(document.querySelector('[role="combobox"]').textContent, "box-113@example.test（客服）")
+  await click(findButton())
+  assert.equal(searchInput().value, "")
+  await input(searchInput(), "box-11")
+  await pressKey(searchInput(), "ArrowDown")
+  assert.equal(document.activeElement, results()[0])
+  await pressKey(document.activeElement, "ArrowDown")
+  assert.equal(document.activeElement, results()[1])
+  await click(document.activeElement)
+  assert.deepEqual(picks, [directory[113].id, directory[110].id])
+  assert.deepEqual(edits, picks)
+  assert.equal(document.querySelectorAll("select option").length, 1)
+  await click(findButton())
+  await input(searchInput(), "box-110@")
+  await pressKey(searchInput(), "Enter")
+  assert.equal(picks.length, 2)
+  assert.deepEqual(edits, picks)
+  assert.deepEqual(nativeChanges, picks.map((id) => ["SELECT", id]))
+})
+
+test("directory search follows live results and blocks selection after a fieldset lock", async (t) => {
+  const { render, changes } = mount(t)
+  await render()
+  assert.equal(findButton(), null)
+  await render({ options: directory })
+  await click(findButton())
+  await input(searchInput(), "box-10@")
+  assert.equal(results().length, 1)
+  await render({ options: directory.slice(20) })
+  assert.equal(results().length, 0)
+  await render({ options: directory })
+  const fieldset = document.querySelector("fieldset")
+  await act(async () => {
+    fieldset.disabled = true
+    results()[0].click()
+  })
+  assert.deepEqual(changes, [])
+  assert.equal(searchInput(), null)
+  await act(async () => { fieldset.disabled = false })
+  assert.equal(searchInput(), null)
+  await click(findButton())
+  await render({ options: directory, disabled: true })
+  assert.equal(searchInput(), null)
+  assert.ok(findButton().disabled)
+})
+
+test("closing search after a directory shrinks returns focus to the surviving combobox", async (t) => {
+  const { render, trigger, changes } = mount(t)
+  await render({ options: directory })
+  await act(() => findButton().focus())
+  await click(findButton())
+  await render({ options: directory.slice(0, 3) })
+  assert.equal(results().length, 3)
+  await click(results()[1])
+  await act(async () => new Promise((resolve) => setTimeout(resolve, 0)))
+  assert.deepEqual(changes, [directory[1].id])
+  assert.equal(findButton(), null)
+  assert.equal(searchInput(), null)
+  assert.ok(document.activeElement === trigger())
 })

@@ -346,3 +346,33 @@ func TestTwoFactorLoginReturnsCurrentAccountAndGrants(t *testing.T) {
 		})
 	}
 }
+
+func TestLoginSkippedCredentialInserts(t *testing.T) {
+	a := newTestApp(t)
+	_, challenge, code := loginChallengeFixture(t, a)
+	for _, table := range []string{"login_challenges", "sessions"} {
+		if _, err := a.db.Exec("CREATE TRIGGER skip_login BEFORE INSERT ON " + table + " BEGIN SELECT RAISE(IGNORE); END"); err != nil {
+			t.Fatal(err)
+		}
+		var w *httptest.ResponseRecorder
+		if table == "login_challenges" {
+			cfg := a.config()
+			body := jsonEncode(map[string]string{"email": cfg.AdminEmail, "password": cfg.AdminPassword})
+			w = httptest.NewRecorder()
+			a.handleLogin(w, httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(body)))
+		} else {
+			w = submitLoginChallenge(a, challenge, code)
+		}
+		var response struct{ ChallengeToken string }
+		if w.Code != http.StatusInternalServerError || len(w.Result().Cookies()) != 0 || json.Unmarshal(w.Body.Bytes(), &response) != nil || response.ChallengeToken != "" {
+			t.Errorf("skipped %s insert returned status %d or published a credential", table, w.Code)
+		}
+		if _, err := a.db.Exec("DROP TRIGGER skip_login"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A failed session write rolls back the consumed challenge and TOTP step.
+	if w := submitLoginChallenge(a, challenge, code); w.Code != http.StatusOK || len(w.Result().Cookies()) != 1 {
+		t.Fatalf("retry status=%d", w.Code)
+	}
+}

@@ -4,7 +4,7 @@
 
 ## 最简单部署：单容器镜像版
 
-服务器上不需要源码构建，一条命令装完（自动装缺少的 Docker、生成 `.env` 与密钥、拉镜像、等就绪）：
+安装脚本会生成 `.env` 与密钥，拉取镜像并等待服务就绪。交互安装时，脚本会在缺少 Docker 时询问是否安装。无控制终端的自动化任务需要预装 Docker Engine 和 Compose v2。
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/AL-XJH/blue-mail/main/install.sh | bash
@@ -18,11 +18,15 @@ curl -fsSL https://raw.githubusercontent.com/AL-XJH/blue-mail/main/install.sh | 
 ```
 
 默认目录为 `/opt/blue-mail`（`BLUE_MAIL_DIR` 可改），默认镜像版本见 [install.sh](../install.sh) 中的 `VERSION`（`BLUE_MAIL_VERSION` 可改）。可设 `BLUE_MAIL_PUBLIC_BASE_URL` 和 `BLUE_MAIL_ADMIN_PASSWORD` 覆盖自动选择的值。
-安装器在生成配置前检查本机 TCP 监听和 Docker 已发布端口，拉取镜像后再次检查。宿主 `80` 或 `443` 被占用时，分别从 `8080–8179`、`8443–8542` 选择可用端口。请按汇总中的实际地址访问，按需调整防火墙和反向代理。容器内部仍使用 `80` 和 `443`，邮件端口不变。HTTPS 在证书生效后可用。
+Web 默认占用宿主 `80` 与 `443`：80 既是网页也是 ACME HTTP-01 的验证入口，443 在证书签好后自动提供 https。宿主端口被占用时用 `BLUE_MAIL_HTTP_PORT` / `BLUE_MAIL_HTTPS_PORT` 改，安装脚本会生成 override 覆盖端口映射。若已有自定义 override，安装器不会覆盖，请手动合并端口设置。
 
 安装器管理 `docker-compose.yml`。请为每个实例使用独立目录。若目录中有优先级更高的 `compose.yaml` 或 `compose.yml`，安装器会在写入前停止。升级时请先核对正在运行的项目及其数据目录，避免切换到空目录启动新实例。
 
-安装器会备份并保留单个自定义覆盖文件，支持 `compose.override.yml`、`compose.override.yaml`、`docker-compose.override.yml` 和 `docker-compose.override.yaml`。当前标准模板下，仅增加挂载或普通环境变量的覆盖文件也能随安装器自动切换端口。若同时存在多个覆盖文件，请先手动合并，并用 `docker compose config --quiet` 校验。
+> **升级前核对 Compose 项目名**
+>
+> 安装器忽略调用环境中的 `COMPOSE_PROJECT_NAME` 和 `COMPOSE_REMOVE_ORPHANS`。如果旧部署用 `docker compose -p` 或导出的环境变量指定项目名，先用 `docker compose ls` 确认原名，再将 `COMPOSE_PROJECT_NAME=原项目名` 写入安装目录的 `.env`。切换项目名会改变容器和 Postfix 队列卷，可能导致待投递邮件留在旧卷中。
+
+默认端口下，安装器会备份并保留单个自定义覆盖文件，支持 `compose.override.yml`、`compose.override.yaml`、`docker-compose.override.yml` 和 `docker-compose.override.yaml`。若同时存在多个覆盖文件，或非默认端口需要新增端口映射且已有自定义覆盖文件，请先手动合并，并用 `docker compose config --quiet` 校验。
 
 也可以完全手工：
 
@@ -75,27 +79,6 @@ docker compose down
 ```bash
 curl -fsSL https://raw.githubusercontent.com/AL-XJH/blue-mail/main/install.sh | bash -s -- upgrade v1.1.52
 ```
-
-### 端口与配置回退
-
-升级会识别当前项目已发布的端口，沿用 `.env` 中的映射。若非默认端口被其他程序占用，安装器会停止，请通过 `BLUE_MAIL_HTTP_PORT` 或 `BLUE_MAIL_HTTPS_PORT` 重新指定。自定义访问地址会保留，需自行核对代理、后台访问地址和端口是否一致。
-
-使用自定义覆盖文件时，安装器在拉取镜像前核对 Compose 合并结果。例如选定 8080 和 8443 后，`blue-mail` 必须保留 TCP 映射 `8080:80` 和 `8443:443`，容器中的 `BLUE_MAIL_HTTP_PORT` 和 `BLUE_MAIL_HTTPS_PORT` 也应分别为 8080 和 8443。若不一致，安装器会回退配置。请移除覆盖文件中写死的网页端口和相应环境变量，让标准模板读取 `.env` 后重试。
-
-安装和升级会在拉取镜像前和启动前，检查 `blue-mail` 发布到所有地址的固定 TCP 端口，包括邮件端口 25、465、587、993、995 和自定义端口。例如将 `25:25` 替换为 `2525:25` 后，安装器检查宿主端口 2525。若端口已被其他程序占用，或配置将同一宿主端口重复映射到不同容器端口，安装器会提示冲突并回退本次配置。邮件端口不会自动改号。请用 `ss -ltn` 和 `docker ps` 确认占用方，或调整覆盖文件后重试。
-
-宿主占用检查按 TCP 端口号判断。指定 `0.0.0.0` 或 `[::]` 时，另一地址族的监听也可能触发占用提示。仅绑定特定地址的额外映射、由 Docker 动态分配的端口和其他服务的映射请自行核对。
-
-当前标准模板直接从 `.env` 读取网页端口。升级到该模板时，安装器会把旧版自动生成且未经修改的 `docker-compose.override.yml` 备份为同目录下的 `docker-compose.override.yml.bak-*` 并停用。原有备用端口会保留，今后修改 `.env` 后执行 `docker compose up -d` 即可更新映射。如果手动改端口，请同步核对 `BLUE_MAIL_PUBLIC_BASE_URL`。升级到固定端口的旧模板时，使用备用端口仍需 Compose 支持 `!override`。
-
-释放宿主 80 和 443 后，可在有安装脚本的目录执行以下命令。自定义目录、镜像或版本请同时传入原有参数。脚本会同步更新 `.env` 中的端口和默认访问地址。
-
-```bash
-BLUE_MAIL_HTTP_PORT=80 BLUE_MAIL_HTTPS_PORT=443 bash install.sh upgrade
-bash install.sh status
-```
-
-配置校验、拉取镜像或启动前复检失败时，安装器会回退本次已发布的配置。若文件被其他进程修改，请按报错核对保留下来的文件。执行过 `docker compose up -d` 后，容器或数据库可能已经更新，此时保留现场。在安装目录执行 `docker compose ps --all blue-mail` 和 `docker compose logs --tail 40 blue-mail` 排查。若需回退，先确认旧镜像与数据兼容，再从提示的备份目录恢复原配置。如果备份中没有本次新增的 `docker-compose.override.yml`，核对后将它移走。检查原端口可用后执行 `docker compose config --quiet && docker compose up -d`。配置备份不含邮件和数据库。
 
 ## 备份与恢复（宿主 cron 完整恢复集）
 
@@ -408,18 +391,6 @@ Client Secret 保存在现有 `system_settings` 中，接口和前端只显示�
 - 续期：保存 ACME 设置后需点击「续期」立即申请。启用自动续期后，服务启动时检查一次，此后每天检查，进入到期前 30 天窗口时续期。ACME 只能签发给域名，不能给 IP。
 - 证书私钥与 DNS Token 需要 `BLUE_MAIL_NOTIFICATION_SECRET_KEY`。未配置时保存会被 400 拒绝。
 - 手动上传或签发成功后，证书链与私钥写到宿主机 `./data/tls/fullchain.pem` 与 `./data/tls/privkey.pem`（私钥权限 0600），随即由容器内的 `blue-mail-tls-apply` 渲染 nginx 配置、reload nginx，并把同一份证书写给 Postfix 与 Dovecot。
-
-### HTTP-01 端口检测
-
-Web 内部接口 `GET /api/admin/domain-certificate/port-status` 需要登录和 `admin.settings.view` 权限。无需参数，每次请求重新检测，响应禁止缓存。未登录返回 401，权限不足返回 403。检测未通过仍返回 200，例如
-
-```json
-{"httpPort":8080,"httpsPort":8443,"http01Available":false,"reason":"port_80_required"}
-```
-
-`httpPort` 和 `httpsPort` 是配置的宿主端口。每次检测尝试从 80 端口读回临时挑战文件，随后清理文件。默认映射检查本机回环地址，失败时 `reason` 为 `challenge_unreachable`。HTTP 已改端口时，须将公网 80 的 `/.well-known/acme-challenge/` 路径转发到实际 HTTP 入口，并配置可公开解析的站点域名。无法确认转发时返回 `port_80_required`。检测通过时 `http01Available` 为 `true`，`reason` 为空字符串。前端可在证书页定期复查，恢复后重新启用 HTTP-01。
-
-本机检测无法验证外部防火墙，代理不支持从内网访问公网地址时也可能检测失败。检测不会发起签发或改变续期策略。裸机继续使用原有 Nginx 和证书工具，端口设置只用于描述 Web 入口，API 监听地址仍由 `BLUE_MAIL_ADDR` 控制。
 
 ### 443 与证书的生效方式
 

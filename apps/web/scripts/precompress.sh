@@ -9,7 +9,22 @@ test -s "$root/index.html"
 find "$root" -type f \( \
   -name '*.js' -o -name '*.css' -o -name '*.html' -o -name '*.svg' -o \
   -name '*.json' -o -name '*.txt' \
-\) \( -size +512c -exec gzip -9 -n -k -f -- {} + -o -exec sh -ec '
+\) \( -size +512c -exec sh -ec '
+  staged=
+  cleanup() { if [ -n "$staged" ]; then rm -f -- "$staged"; fi; }
+  trap cleanup EXIT
+  trap "exit 1" HUP INT TERM
+  for file do
+    # gzip -f can remove an existing copy before successfully creating its
+    # replacement. Keep the old entry until the whole stream is ready.
+    staged=$(mktemp -- "${file%/*}/.blue-mail-gzip.XXXXXX")
+    gzip -9 -n -c -- "$file" > "$staged"
+    chmod --reference="$file" -- "$staged"
+    touch --reference="$file" -- "$staged"
+    mv -fT -- "$staged" "$file.gz"
+    staged=
+  done
+' sh {} + -o -exec sh -ec '
   for file do
     if [ -f "$file.gz" ]; then rm -f -- "$file.gz"; fi
   done

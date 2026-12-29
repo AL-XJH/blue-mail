@@ -33,7 +33,7 @@ func (a *App) holdMaildirPaths() func() {
 }
 
 func (a *App) buildStoredMessageMIME(ctx context.Context, msg storedMessage, attachments []AttachmentInput) ([]byte, error) {
-	// 仅有密送地址时才需判断是否为私有副本。写入目标仍由锁内的 maildirWriteState 校验。
+	// 仅有密送地址时才需判断是否为私有副本。
 	var folder string
 	if len(msg.BCC) > 0 {
 		var err error
@@ -60,17 +60,45 @@ func buildStoredMIMEForFolder(msg storedMessage, attachments []AttachmentInput, 
 }
 
 func (a *App) writeStoredMessageToMaildir(ctx context.Context, messageID string, msg storedMessage, attachments []AttachmentInput, stableFilename ...string) error {
+	return a.publishStoredMessage(ctx, messageID, msg, attachments, nil, stableFilename...)
+}
+
+func (a *App) publishStoredMessage(ctx context.Context, messageID string, msg storedMessage, attachments []AttachmentInput, draft *draftCreation, stableFilename ...string) error {
 	if strings.TrimSpace(a.config().MaildirRoot) == "" || strings.TrimSpace(msg.MailboxID) == "" || strings.TrimSpace(msg.FolderID) == "" {
 		return nil
 	}
-	raw, err := a.buildStoredMessageMIME(ctx, msg, attachments)
+	// 无密送头时，编码与目标目录无关，不必在编码大附件期间阻塞改名。
+	if draft == nil && len(msg.BCC) == 0 {
+		raw, err := buildStoredMIMEForFolder(msg, attachments, "")
+		if err != nil {
+			return err
+		}
+		return a.writeRawMessageToMaildirFolder(ctx, messageID, "", raw, false, false, stableFilename...)
+	}
+	// 首次发布也可能等在移动操作之后。与重建路径一样，密送头和
+	// 落盘位置必须取自同一次锁内查询，不能沿用投递时的 FolderID。
+	defer a.lockMaildirMessage(messageID)()
+	defer a.holdMaildirPaths()()
+	state, base, folderName, err := a.maildirWriteState(ctx, messageID, "")
 	if err != nil {
 		return err
 	}
-	if len(stableFilename) > 0 {
-		return a.writeRawMessageToMaildirFolder(ctx, messageID, "", raw, false, false, stableFilename[0])
+	if state.MailboxID != msg.MailboxID {
+		return errMessageSourceChanged
 	}
-	return a.writeRawMessageToMaildir(ctx, messageID, raw, false)
+	if draft != nil {
+		// 初版正文来自插入前的请求。等锁期间提交的新版本不能配上旧原文，
+		// 即使新版本还没有写出自己的 raw_path。
+		if state.FolderID != msg.FolderID || state.IMAPUID != draft.UID || state.IMAPModSeq != draft.ModSeq || !strings.EqualFold(folderName, "Drafts") {
+			return errMessageSourceChanged
+		}
+		state.moveScope.localMessage = true
+	}
+	raw, err := buildStoredMIMEForFolder(msg, attachments, folderName)
+	if err != nil {
+		return err
+	}
+	return a.publishMaildirFileLocked(ctx, messageID, "", state, base, folderName, raw, false, false, stableFilename...)
 }
 
 func (a *App) rewriteMessageMaildir(ctx context.Context, messageID string) error {
@@ -374,6 +402,19 @@ func (a *App) commitMaildirPath(ctx context.Context, id string, state maildirMes
 		if state.FolderID != "" && state.FolderID != folderID {
 			if _, err := a.bumpFolderModSeqWithDB(ctx, tx, state.FolderID); err != nil {
 				return err
+			}
+		}
+		if scope := state.moveScope; scope.sourceName != "" {
+			// 删除文件夹时，每一封仍须来自原来选中的本地目录。上面的 MODSEQ
+			// 更新已锁定源目录行，复核失败时连同文件移动一起回滚。
+			var unchanged bool
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM folders f WHERE f.id=? AND f.mailbox_id=? AND f.name=? AND f.role=?
+ AND NOT EXISTS (SELECT 1 FROM external_imap_folder_states fs WHERE fs.local_folder_id=f.id))`,
+				state.FolderID, state.MailboxID, scope.sourceName, scope.sourceRole).Scan(&unchanged); err != nil {
+				return err
+			}
+			if !unchanged {
+				return errMessageSourceChanged
 			}
 		}
 		meta, errMeta := a.nextIMAPMetadata(ctx, tx, state.MailboxID, folderID)
@@ -977,9 +1018,10 @@ func (a *App) backfillSQLiteMessagesToMaildir(ctx context.Context) (int, []strin
 
 // 移动目标和来源分别复核。软删除使用系统 Trash，旧库可能已把它同时绑定为镜像。
 type maildirMoveScope struct {
-	localMessage bool
-	localTarget  bool
-	snooze       *snoozeMove
+	sourceName, sourceRole string
+	localMessage           bool
+	localTarget            bool
+	snooze                 *snoozeMove
 }
 
 type maildirMessageState struct {
@@ -1105,12 +1147,17 @@ func (a *App) readMessageAttachments(ctx context.Context, messageID string, raw 
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if ok, err := pathIsUnderRoot(root, path); err != nil || !ok {
-			return nil, fmt.Errorf("attachment %q path outside attachments root", out[i].Filename)
-		}
-		data, err := os.ReadFile(path)
+		file, info, err := openAttachmentWithInfo(root, path)
 		if err != nil {
 			return nil, err
+		}
+		data, err := readMaildirRawBytes(file, info.Size(), info.Size())
+		file.Close()
+		if err != nil {
+			return nil, err
+		}
+		if int64(len(data)) != info.Size() {
+			return nil, io.ErrUnexpectedEOF
 		}
 		if raw {
 			out[i].decodedContent, out[i].contentDecoded = data, true

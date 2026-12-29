@@ -1,28 +1,5 @@
-// 修改静态离线壳时递增版本并更新对应的完整性摘要（pwa-shell.test.tsx 校验）。
-const cachePrefix = "blue-mail-offline-"
-const cacheName = cachePrefix + "v6"
-// 只预缓存完整性校验通过的静态资源。
-const shell = new Map([
-  ["/apple-touch-icon.png", "sha256-N6d/FLTUr81Rk6+PuEMCwnWQCrppxRre6U2fZgl5+b8="],
-  ["/icon-192.png", "sha256-8JkhdCnwkgioHznuUcMX+JLvBjX/OqGRUwZOtpLWTcU="],
-  ["/icon-512.png", "sha256-Lu6YntZdqrnmwG9BzbeHehZdAeMqzWy6esH7r6ios5M="],
-  ["/manifest.webmanifest", "sha256-xl+WsDdq+utJuUjMf5YDl++FeCTbbL/ZPh7bgRApBPA="],
-  ["/maskable-512.png", "sha256-n0YaAUYqUqupr6B7/8FRLgyIpAjcVsucTDUiQsTnVwA="],
-  ["/offline.html", "sha256-GvJgxMk52l/rhb3HHQEFOKIfviPR8Pm3yYlJ7De57eY="],
-  ["/offline.js", "sha256-SdVqrqpG7ov/YtNAwpBy8hAIULQRQkW1haow2w5bGRA="],
-  ["/pwa-192.png", "sha256-8JkhdCnwkgioHznuUcMX+JLvBjX/OqGRUwZOtpLWTcU="],
-  ["/pwa-512.png", "sha256-Lu6YntZdqrnmwG9BzbeHehZdAeMqzWy6esH7r6ios5M="],
-])
-const pages = new Set([
-  "/",
-  "/index.html",
-  "/login",
-  "/register",
-  "/mail",
-  "/mail/starred",
-  "/profile",
-  "/admin",
-])
+// 仅在打开普通网页时提供断网提示。不存储页面、请求地址、邮件或 API 响应。
+const pages = new Set(["/", "/mail", "/mail/starred", "/login", "/register", "/profile", "/admin"])
 
 function matchesPage(pathname) {
   try {
@@ -39,71 +16,14 @@ function matchesPage(pathname) {
   }
 }
 
-self.addEventListener("install", (event) => {
-  // 唯一的缓存写入点。固定 URL、无凭据、拒绝重定向，整组成功才安装。
-  const requests = Array.from(
-    shell,
-    ([path, integrity]) =>
-      new Request(new URL(path, self.location.origin), {
-        cache: "no-store",
-        integrity,
-        credentials: "omit",
-        mode: "same-origin",
-        redirect: "error",
-        referrerPolicy: "no-referrer",
-      })
-  )
-  event.waitUntil(caches.open(cacheName).then((cache) => cache.addAll(requests)))
-})
-
-self.addEventListener("activate", (event) => {
-  event.waitUntil(
-    (async () => {
-      const keys = await caches.keys()
-      await Promise.all(
-        keys
-          .filter((key) => key.startsWith(cachePrefix) && key !== cacheName)
-          .map((key) => caches.delete(key))
-      )
-      await self.clients.claim()
-    })()
-  )
-})
-
 self.addEventListener("fetch", (event) => {
   const { request } = event
-  if (request.method !== "GET") return
+  if (request.method !== "GET" || request.mode !== "navigate" || request.destination !== "document")
+    return
   const url = new URL(request.url)
-  if (url.origin !== self.location.origin) return
-
-  // 只兜底应用的顶层导航。API、附件、邮件 iframe、Telegram 和未知路径均交给浏览器。
-  const page =
-    request.mode === "navigate" &&
-    request.destination === "document" &&
-    matchesPage(url.pathname)
-  if (!page && (url.search || !shell.has(url.pathname))) return
-
-  // 不掩盖 HTTP 错误，不将响应或带邮箱参数的 URL 写入缓存。
-  event.respondWith(
-    fetch(request).catch(async () => {
-      try {
-        const fallback = await caches.match(page ? "/offline.html" : url.pathname, { cacheName })
-        if (fallback && !page) return fallback
-        if (fallback) return new Response(fallback.body, {
-          status: 503,
-          headers: {
-            "Content-Type": "text/html; charset=utf-8",
-            "Cache-Control": "no-store",
-            "Referrer-Policy": "no-referrer",
-            "Content-Security-Policy": "default-src 'none'; script-src 'self'; connect-src 'self'; img-src 'self'; manifest-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
-          },
-        })
-      } catch {
-        // 缓存被清理或暂不可用时，仍提供自包含的重试页面。
-      }
-      return page ? offlinePage() : Response.error()
-    })
-  )
+  if (url.origin !== self.location.origin || !matchesPage(url.pathname)) return
+  // 保留服务器原始响应，包括重定向、认证错误与维护页面。只有网络失败才兜底。
+  event.respondWith(fetch(request).catch(offlinePage))
 })
 
 function offlinePage() {
@@ -113,6 +33,8 @@ function offlinePage() {
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" media="(prefers-color-scheme: light) and (forced-colors: none)" content="#f6f8fc">
+  <meta name="theme-color" media="(prefers-color-scheme: dark) and (forced-colors: none)" content="#11141d">
   <title>暂时无法连接 · BlueMail</title>
   <style>
     :root {
@@ -151,14 +73,14 @@ function offlinePage() {
       display: grid;
       place-items: center;
       padding: 1rem;
-      background: var(--background);
+      background: radial-gradient(ellipse at top, var(--accent-soft), transparent 65%), var(--background);
       color: var(--text);
     }
     main {
       display: grid;
       justify-items: center;
       width: min(100%, 24rem);
-      padding: clamp(1rem, 5vw, 2rem);
+      padding: clamp(1.5rem, 5vw, 2rem) clamp(1rem, 5vw, 2rem);
       border: 1px solid var(--border);
       border-radius: .875rem;
       background: var(--surface);
@@ -170,14 +92,14 @@ function offlinePage() {
       place-items: center;
       width: 3rem;
       height: 3rem;
-      margin-bottom: .875rem;
+      margin-bottom: 1.25rem;
       border: 1px solid var(--border);
       border-radius: .625rem;
       background: var(--accent-soft);
       color: var(--accent);
     }
-    h1 { font-size: clamp(1.125rem, 5vw, 1.375rem); line-height: 1.4; margin: 0; text-wrap: balance }
-    p { margin: .5rem 0 1.25rem; color: var(--muted); text-wrap: balance }
+    h1 { font-size: clamp(1.125rem, 5vw, 1.25rem); line-height: 1.5; font-weight: 600; margin: 0; text-wrap: balance }
+    p { margin: .375rem 0 1.5rem; font-size: .875rem; color: var(--muted); text-wrap: balance }
     a {
       display: block;
       width: 100%;
@@ -196,13 +118,24 @@ function offlinePage() {
       justify-content: center;
       gap: .5rem;
       width: 100%;
-      margin-top: .625rem;
+      margin-top: .75rem;
       padding: .75rem .5rem;
       border: 1px solid var(--border);
       border-radius: .5rem;
       color: var(--muted);
       font-size: .875rem;
       cursor: pointer;
+    }
+    @media (prefers-reduced-motion: no-preference) {
+      a, label { transition: background-color .15s ease, border-color .15s ease, color .15s ease }
+    }
+    @media (hover: hover) {
+      label:hover { background: var(--accent-soft); color: var(--text) }
+    }
+    label:has(:checked) {
+      background: var(--accent-soft);
+      border-color: var(--accent);
+      color: var(--text);
     }
     input { flex: none; margin: 0; width: 1rem; height: 1rem; accent-color: var(--accent) }
     :focus-visible { outline: 2px solid var(--accent); outline-offset: 3px }
@@ -226,6 +159,7 @@ function offlinePage() {
   </main>
   <script>
     const message = document.querySelector("p")
+    const manual = document.querySelector("a")
     const retry = document.querySelector("input")
     const option = document.querySelector("label")
     function reload() {
@@ -237,12 +171,13 @@ function offlinePage() {
         message.textContent = "设备已离线，请检查网络连接。"
         option.hidden = false
       } else if (!option.hidden) {
+        if (document.activeElement === retry) manual.focus()
         option.hidden = true
         message.textContent = "设备已联网，可以重新加载邮箱。"
         if (retry.checked) reload()
       }
     }
-    document.querySelector("a").addEventListener("click", event => {
+    manual.addEventListener("click", event => {
       event.preventDefault()
       reload()
     })
@@ -261,7 +196,7 @@ function offlinePage() {
         "Referrer-Policy": "no-referrer",
         // 仅授权上面的固定脚本。用 reload 保留片段，地址无需拼入页面。
         "Content-Security-Policy":
-          "default-src 'none'; script-src 'sha256-HkNZP8b+aKmuiav7wENj8PbyULo9hFWv85BcuIHSFhQ='; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+          "default-src 'none'; script-src 'sha256-zzcpbIKYyjZ2291I8aCt1j2++JlkkI60TzfoBf/X8OU='; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
       },
     }
   )

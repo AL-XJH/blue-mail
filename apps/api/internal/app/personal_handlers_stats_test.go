@@ -68,12 +68,14 @@ func BenchmarkAllMailboxStatsHTTP(b *testing.B) {
 	if _, err := a.db.Exec("ANALYZE"); err != nil {
 		b.Fatal(err)
 	}
+	reads := countMailQueries(b, a)
 	for _, tc := range []struct {
 		name    string
 		handler http.HandlerFunc
 	}{{"summary", a.handleMailStatsSummary}, {"full", a.handleMailStats}} {
 		req := allMailboxStatsRequest(owner, "/api/me/stats")
 		b.Run(tc.name, func(b *testing.B) {
+			reads.Store(0)
 			for i := 0; i < b.N; i++ {
 				rec := httptest.NewRecorder()
 				tc.handler(rec, req)
@@ -81,6 +83,7 @@ func BenchmarkAllMailboxStatsHTTP(b *testing.B) {
 					b.Fatal(rec.Body.String())
 				}
 			}
+			b.ReportMetric(float64(reads.Load())/float64(b.N), "reads/op")
 		})
 	}
 }
@@ -88,6 +91,12 @@ func BenchmarkAllMailboxStatsHTTP(b *testing.B) {
 func BenchmarkOwnedMailStatsHTTP(b *testing.B) {
 	for _, n := range []int{0, 5000} {
 		a, _, mb := benchSeed(b, n)
+		// benchSeed also creates a welcome message.
+		if n == 0 {
+			if _, err := a.db.Exec("DELETE FROM messages WHERE mailbox_id=?", mb); err != nil {
+				b.Fatal(err)
+			}
+		}
 		user := benchUser(b, a)
 		reads := countMailQueries(b, a)
 		for _, tc := range []struct {
@@ -133,7 +142,7 @@ func TestOwnedMailStatsReadsAndVisibility(t *testing.T) {
 		return got
 	}
 	summary := check(a.handleMailStatsSummary, user.ID, mb, 200, 1)
-	full := check(a.handleMailStats, user.ID, mb, 200, 4)
+	full := check(a.handleMailStats, user.ID, mb, 200, 3)
 	for _, got := range []MailStats{summary, full} {
 		if got.TotalMessages != want.TotalMessages || got.StarredMessages != want.StarredMessages || got.UnreadMessages != want.UnreadMessages || got.StorageBytes != want.StorageBytes || got.QuotaBytes != 1<<20 || got.QuotaUsedPct != float64(want.StorageBytes)*100/(1<<20) {
 			t.Fatal(got)
@@ -142,7 +151,7 @@ func TestOwnedMailStatsReadsAndVisibility(t *testing.T) {
 	if full.AttachmentCount != attachments || full.AttachmentBytes != attachments*42 {
 		t.Fatal(full)
 	}
-	all := check(a.handleMailStats, user.ID, "", 200, 3)
+	all := check(a.handleMailStats, user.ID, "", 200, 2)
 	if all.AttachmentCount != attachments+1 || all.TotalMessages != want.TotalMessages+1 || all.StarredMessages != 1 {
 		t.Fatal(all)
 	}
@@ -175,5 +184,80 @@ func TestOwnedMailStatsRecheckAfterTransfer(t *testing.T) {
 	a.handleMailStats(w, allMailboxStatsRequest(user.ID, "/api/me/stats?mailboxId="+mb))
 	if w.Code != 404 {
 		t.Fatalf("mailbox transferred during stats: status %d", w.Code)
+	}
+}
+
+func TestProfileFolderStatsHiddenAndUnfiledMessages(t *testing.T) {
+	a, ctx, mb, _ := seedAttachmentTotals(t, 12, 1)
+	user := benchUser(t, a)
+	hidden, err := a.ensureFolder(ctx, mb, "Hidden mirror")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.ensureFolder(ctx, mb, "Empty local"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.db.Exec("INSERT INTO external_imap_folder_states(account_id,remote_folder,local_folder_id,created_at,updated_at) VALUES('stats-remote','Hidden',?,'','')", hidden); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.db.Exec("UPDATE messages SET folder_id=CASE WHEN id='bench-msg-3' THEN ? ELSE NULL END WHERE id IN ('bench-msg-3','bench-msg-5')", hidden); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{mb, ""} {
+		want, err := a.mailStatsSummary(ctx, user.ID, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec := httptest.NewRecorder()
+		a.handleMailStats(rec, allMailboxStatsRequest(user.ID, "/api/me/stats?mailboxId="+id))
+		var got MailStats
+		if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &got) != nil || got.ByFolder == nil {
+			t.Fatal(rec.Code)
+		}
+		if got.TotalMessages != want.TotalMessages || got.UnreadMessages != want.UnreadMessages || got.StorageBytes != want.StorageBytes || got.StarredMessages != want.StarredMessages {
+			t.Fatalf("full=%+v summary=%+v", got, want)
+		}
+		var visible int64
+		empty := false
+		for _, folder := range got.ByFolder {
+			switch folder.Folder {
+			case "Hidden mirror":
+				t.Fatal("hidden folder disclosed")
+			case "Empty local":
+				empty = folder.Count == 0 && folder.Unread == 0 && folder.Bytes == 0
+			}
+			visible += folder.Count
+		}
+		excluded := int64(2)
+		if id == "" {
+			excluded++
+		} // The second mailbox also has one unfiled message.
+		if !empty || visible+excluded != got.TotalMessages {
+			t.Fatalf("visible=%d total=%d empty=%t", visible, got.TotalMessages, empty)
+		}
+	}
+}
+
+func TestProfileFolderStatsEmptyMailbox(t *testing.T) {
+	a, ctx, mb := benchSeed(t, 0)
+	stopTestWorkers(a)
+	if _, err := a.db.Exec("DELETE FROM messages WHERE mailbox_id=?", mb); err != nil {
+		t.Fatal(err)
+	}
+	user := benchUser(t, a)
+	want, err := a.loadFolderBreakdown(ctx, mb)
+	if err != nil || len(want) == 0 {
+		t.Fatal(err)
+	}
+	w := httptest.NewRecorder()
+	a.handleMailStats(w, allMailboxStatsRequest(user.ID, "/api/me/stats?mailboxId="+mb))
+	var got MailStats
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &got) != nil || got.TotalMessages != 0 || got.StorageBytes != 0 || got.StarredMessages != 0 || len(got.ByFolder) != len(want) {
+		t.Fatalf("status=%d stats=%+v", w.Code, got)
+	}
+	for _, folder := range got.ByFolder {
+		if folder.Count != 0 || folder.Unread != 0 || folder.Bytes != 0 || folder.Folder == "" {
+			t.Fatal(folder)
+		}
 	}
 }

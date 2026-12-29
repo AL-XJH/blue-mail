@@ -59,34 +59,12 @@ async function checkConnection(next = 0) {
   else schedule(next)
 }
 
-const retry = document.querySelector("input")
-const option = document.querySelector("label")
-const message = document.querySelector("p")
-let manual = false
-function updateConnection() {
-  if (!navigator.onLine) {
-    stopChecks()
-    message.textContent = "设备已离线，请检查网络连接。"
-    option.hidden = false
-    manual = true
-  } else if (!option.hidden) {
-    option.hidden = true
-    message.textContent = "设备已联网，可以重新加载邮箱。"
-    if (retry.checked) {
-      retry.checked = false
-      manual = false
-    }
-    if (!manual) void checkConnection()
-  }
-}
-window.addEventListener("offline", updateConnection)
-window.addEventListener("online", updateConnection)
-window.addEventListener("pageshow", updateConnection)
-if (!navigator.onLine) updateConnection()
+window.addEventListener("offline", stopChecks)
+window.addEventListener("online", () => checkConnection())
 window.addEventListener("pagehide", stopChecks)
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) stopChecks()
-  else if (!manual) void checkConnection()
+  else void checkConnection()
 })
 
 // 首次导航才自动探测，避免 HEAD 成功但页面 GET 仍失败时循环刷新。

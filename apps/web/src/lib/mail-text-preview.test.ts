@@ -3,9 +3,34 @@ import { test } from "node:test"
 import {
   decodeTextAttachment,
   isPlainTextAttachment,
+  indexTextPreviewLines,
   textPreviewMatches,
   textPreviewEncoding,
 } from "./mail-text-preview.js"
+
+test("line lookup uses source offsets and strips only the physical line separator", () => {
+  const text = "  first\t\r\n\r\n  📨second \rthird\nend\u2028new\u2029last"
+  const lineAt = indexTextPreviewLines(text)
+  for (const [needle, number, value] of [
+    ["first", 1, "  first\t"],
+    ["second", 3, "  📨second "],
+    ["third", 4, "third"],
+    ["end", 5, "end"],
+    ["new", 6, "new"],
+    ["last", 7, "last"],
+  ] as const) {
+    const line = lineAt(text.indexOf(needle))
+    assert.equal(line.number, number)
+    assert.equal(text.slice(line.start, line.end), value)
+  }
+  assert.deepEqual(indexTextPreviewLines("x")(0), { number: 1, start: 0, end: 1 })
+  const dense = "a\n".repeat(524288)
+  assert.deepEqual(indexTextPreviewLines(dense)(dense.length - 2), {
+    number: 524288,
+    start: dense.length - 2,
+    end: dense.length - 1,
+  })
+})
 
 test("plain text fallback respects explicit MIME types", () => {
   assert.equal(isPlainTextAttachment("notes", "TEXT/PLAIN; charset=utf-8"), true)
@@ -134,4 +159,16 @@ test("byte order marks override declarations and unsupported charsets keep UTF-8
   ]) {
     assert.equal(textPreviewEncoding(new ArrayBuffer(0), value), "UTF-8")
   }
+})
+
+test("uncased literal searches preserve Unicode folding and surrogate boundaries", () => {
+  const text = "2026 中文📨中文📨 [0.0] kKsſΣσς 𐐀𐐨\ud83d"
+  for (const query of ["中文", "📨", "中文📨", "2026", "[0.0]", "k", "s", "σ", "𐐨", "\ud83d"]) {
+    const escaped = query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+    const expected = Array.from(text.matchAll(new RegExp(escaped, "giu")), (match) => match.index)
+    assert.deepEqual([...textPreviewMatches(text, query)], expected, query)
+  }
+  const dense = textPreviewMatches("0".repeat(1024 * 1024), "00")
+  assert.equal(dense.length, 524288)
+  assert.equal(dense.at(-1), 1048574)
 })

@@ -11,7 +11,7 @@ import (
 )
 
 func TestBackupCancellationClosesOnlyKnownIncompleteMultipartSessions(t *testing.T) {
-	for _, scenario := range []string{"cancel", "cleanup-failed", "shutdown", "changed-destination", "completed-session"} {
+	for _, scenario := range []string{"cancel", "cleanup-failed", "shutdown", "shutdown-after-abort", "shutdown-during-abort", "changed-destination", "completed-session"} {
 		t.Run(scenario, func(t *testing.T) {
 			a := newTestApp(t)
 			entry, records, _ := backupJobFixture(t, a)
@@ -30,6 +30,14 @@ func TestBackupCancellationClosesOnlyKnownIncompleteMultipartSessions(t *testing
 				abortCalls++
 				if d.ID != records[0].Config.ID || d.Type != "s3" || state.UploadID != "synthetic-cleanup-session" || sha != entry.SHA256 || size != entry.Bytes || c.SecretAccessKey != "s3-synthetic-secret" {
 					t.Fatal("cleanup crossed source or credential boundary")
+				}
+				if scenario == "shutdown-after-abort" {
+					stop()
+					return nil // The remote abort was confirmed before shutdown.
+				}
+				if scenario == "shutdown-during-abort" {
+					stop()
+					return ctx.Err()
 				}
 				if scenario == "cleanup-failed" {
 					return errors.New("synthetic-provider-secret-must-not-be-returned")
@@ -74,7 +82,7 @@ func TestBackupCancellationClosesOnlyKnownIncompleteMultipartSessions(t *testing
 				t.Fatal(err)
 			}
 			wantCalls := 0
-			if scenario == "cancel" || scenario == "cleanup-failed" {
+			if scenario == "cancel" || scenario == "cleanup-failed" || strings.HasPrefix(scenario, "shutdown-") {
 				wantCalls = 1
 			}
 			if abortCalls != wantCalls {
@@ -85,14 +93,14 @@ func TestBackupCancellationClosesOnlyKnownIncompleteMultipartSessions(t *testing
 			if _, err := a.backupRead(t.Context(), key, &state); err != nil {
 				t.Fatal(err)
 			}
-			if scenario == "cancel" && (state.Phase != "aborted" || finished.Transfers[records[0].Config.ID].Phase != "aborted" || state.Offset != 0) {
+			if (scenario == "cancel" || scenario == "shutdown-after-abort") && (finished.Status != "cancelled" || state.Phase != "aborted" || finished.Transfers[records[0].Config.ID].Phase != "aborted" || state.Offset != 0) {
 				t.Fatal("cleanup did not persist closure")
 			}
 			if scenario == "shutdown" && (state.Phase != "uploading" || finished.Status != "interrupted" || !canResumeBackupUpload(finished)) {
 				t.Fatal("shutdown destroyed resumable state")
 			}
-			if scenario == "cleanup-failed" || scenario == "changed-destination" {
-				if finished.Transfers[records[0].Config.ID].CleanupError == "" {
+			if scenario == "cleanup-failed" || scenario == "changed-destination" || scenario == "shutdown-during-abort" {
+				if finished.Status != "cancelled" || state.Phase != "uploading" || state.CleanupError == "" || finished.Transfers[records[0].Config.ID].CleanupError != state.CleanupError {
 					t.Fatal("cleanup failure was hidden")
 				}
 			}
@@ -103,5 +111,64 @@ func TestBackupCancellationClosesOnlyKnownIncompleteMultipartSessions(t *testing
 				t.Fatal("cleanup details leaked into report")
 			}
 		})
+	}
+}
+
+func TestBackupCancellationRechecksEachMultipartDestination(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	ctx := t.Context()
+	entry, records, _ := backupJobFixture(t, a)
+	first, second := records[0].Config.ID, "bkd_s3_second"
+	other := records[0]
+	other.Config.ID, other.Config.Name = second, "second"
+	vault, raw, err := a.loadBackupDestinationState(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vault.Items = append(vault.Items, other)
+	if err := a.saveBackupDestinationState(ctx, raw, vault); err != nil {
+		t.Fatal(err)
+	}
+	job, err := a.enqueueBackupUpload(ctx, "actor", "cancel-multiple-s3-uploads", entry.ID, []string{first, second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease, err := a.claimBackupUpload(ctx)
+	if err != nil || lease == nil {
+		t.Fatal("claim", err)
+	}
+	store := backupTransferStore{app: a, lease: *lease}
+	for _, id := range []string{first, second} {
+		cp := storage.Checkpoint{Version: 1, Type: "s3", SHA256: entry.SHA256, Bytes: entry.Bytes, Phase: "uploading", Offset: 1, UploadID: "synthetic-" + id}
+		if err := store.Save(ctx, id, cp); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := a.cancelBackupUpload(ctx, job.ID); err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	a.backupAbortTransfer = func(ctx context.Context, dest storage.Destination, _ storage.Checkpoint, _ string, _ int64, _ storage.Credentials) error {
+		calls++
+		if dest.ID != first {
+			t.Fatal("abort used a destination disabled during the preceding provider call")
+		}
+		vault, raw, err := a.loadBackupDestinationState(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := range vault.Items {
+			if vault.Items[i].Config.ID == second {
+				vault.Items[i].Config.Disabled = true
+			}
+		}
+		return a.saveBackupDestinationState(ctx, raw, vault)
+	}
+	a.runBackupUpload(ctx, *lease)
+	done, _, err := a.backupReadJob(ctx, job.ID)
+	if err != nil || done.Status != "cancelled" || calls != 1 || done.Transfers[first].Phase != "aborted" ||
+		done.Transfers[second].Phase != "uploading" || done.Transfers[second].CleanupError != "multipart_cleanup_failed" {
+		t.Fatal("unexpected cancellation result", done.Status, calls, done.Transfers, err)
 	}
 }

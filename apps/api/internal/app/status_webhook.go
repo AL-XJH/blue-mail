@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const statusWebhookMaxAttempts = 10
@@ -233,20 +234,9 @@ func (a *App) processDueStatusWebhooks(ctx context.Context) error {
 func (a *App) persistStatusWebhookOutbox(parent context.Context, query string, args ...any) bool {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), 5*time.Second)
 	defer cancel()
-	var err error
-	for attempt := 0; attempt < 3; attempt++ {
-		if _, err = a.db.ExecContext(ctx, query, args...); err == nil {
-			return true
-		}
-		if attempt == 2 || ctx.Err() != nil {
-			break
-		}
-		select {
-		case <-time.After(time.Duration(attempt+1) * 50 * time.Millisecond):
-		case <-ctx.Done():
-		}
-	}
-	if a.log != nil {
+	if _, err := a.persistOutboxResult(ctx, query, args...); err == nil {
+		return true
+	} else if a.log != nil {
 		a.log.Warn("failed to persist status webhook outbox state", "error", err)
 	}
 	return false
@@ -416,9 +406,16 @@ func validatePublicWebhookHost(ctx context.Context, host string) error {
 }
 
 func truncateWebhookError(value string) string {
-	value = strings.TrimSpace(value)
+	// 网关的 JSON 描述可能含 NUL。数据库文本列需要完整的 UTF-8，
+	// Telegram 还会在拼接前缀后再次按同一字节上限截断。
+	value = strings.ToValidUTF8(strings.TrimSpace(value), "�")
+	value = strings.ReplaceAll(value, "\x00", "�")
 	if len(value) > 1000 {
-		return value[:1000]
+		end := 1000
+		for !utf8.RuneStart(value[end]) {
+			end--
+		}
+		return value[:end]
 	}
 	return value
 }

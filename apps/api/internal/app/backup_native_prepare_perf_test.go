@@ -1,6 +1,7 @@
 package app
 
 import (
+	"database/sql"
 	"strconv"
 	"testing"
 
@@ -29,6 +30,12 @@ func TestNativePreparedWorkRejectsEachLiveSource(t *testing.T) {
 	// Shadow one table at a time on the transaction connection to include
 	// legacy token rows and test every independent reason to block activation.
 	for _, tc := range []struct{ table, fields string }{
+		{"system_settings", "'backup.queue.v1' AS key"},
+		{"system_settings", "'backup.schedules.v1' AS key"},
+		{"system_settings", "'backup.job.v1.a' AS key"},
+		{"system_settings", "'backup.transfer.v1.b' AS key"},
+		{"system_settings", "'backup.discovery.v1.c' AS key"},
+		{"system_settings", "'backup.drive.oauth.v1.d' AS key"},
 		{"sessions", "'session' AS id"}, {"login_challenges", "'challenge' AS id"},
 		{"api_tokens", "0 AS disabled"}, {"api_tokens", "NULL AS disabled"},
 		{"external_imap_accounts", "1 AS enabled"}, {"send_queue", "'queued' AS status"},
@@ -149,11 +156,15 @@ func TestNativeRestoreReferences(t *testing.T) {
 		limits.MaxEntries = limit
 		*counts = adminSQLCounts{}
 		err := mapNativeReferences(ctx, tx, report, "/new/data", "/new/mail", limits, prepared, &NativeInstallationPlan{})
-		if err != want || counts.writes != writes || (want == nil && counts.reads != 2) {
+		reads := 2 // attachment and message scans
+		if prepared {
+			reads++ // verify the saved Maildir override
+		}
+		if err != want || counts.writes != writes || (want == nil && counts.reads != reads) {
 			t.Fatalf("prepared=%t error=%v SQL=%+v", prepared, err, counts)
 		}
 	}
-	check(false, 135, nil, 6)
+	check(false, 135, nil, 7)
 	var n int
 	if err := tx.QueryRow("SELECT COUNT(*) FROM messages m JOIN attachments a ON a.message_id=m.id WHERE m.raw_path='/new/mail/cur/'||m.id AND a.storage_path='/new/data/attachments/'||m.id").Scan(&n); err != nil || n != 135 {
 		t.Fatal(n, err)
@@ -259,5 +270,88 @@ func TestNativePreparedWorkAllowsCanceledLocalDelivery(t *testing.T) {
 	}
 	if err := checkNativePreparedWork(ctx, tx); err != errNativeDatabaseBackup {
 		t.Fatalf("accepted unknown status: %v", err)
+	}
+}
+
+func BenchmarkDisableNativeRuntime(b *testing.B) {
+	for _, driver := range []string{databaseDriverPostgres, databaseDriverMySQL} {
+		b.Run(driver, func(b *testing.B) {
+			var conn *sql.Conn
+			if driver == databaseDriverPostgres {
+				conn, _ = isolatedPostgresSchema(b)
+			} else {
+				conn = isolatedMySQLSchema(b)
+			}
+			ctx := b.Context()
+			tx, err := conn.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelSerializable})
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer tx.Rollback()
+			for b.Loop() {
+				var plan NativeInstallationPlan
+				if err := disableNativeRuntime(ctx, tx, driver, 100, &plan); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func TestDisableNativeRuntime(t *testing.T) {
+	a, counts := countedAdminApp(t)
+	ctx := t.Context()
+	tx, err := a.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	for _, q := range []string{
+		"CREATE TEMP TABLE sessions AS SELECT 1 AS id",
+		"CREATE TEMP TABLE login_challenges AS SELECT 2 AS id",
+		"CREATE TEMP TABLE api_tokens(disabled INTEGER)", "INSERT INTO api_tokens VALUES(0),(NULL),(1)",
+		"CREATE TEMP TABLE external_imap_accounts AS SELECT 1 AS enabled",
+		"CREATE TEMP TABLE status_webhook_outbox(delivered_at TEXT,next_attempt_at TEXT)",
+		"INSERT INTO status_webhook_outbox VALUES(NULL,'now'),('sent','sent'),(NULL,'9999-12-31T23:59:59Z')",
+		"CREATE TEMP TABLE telegram_notification_outbox AS SELECT NULL AS delivered_at,'now' AS next_attempt_at",
+		"CREATE TEMP TABLE system_settings(key TEXT PRIMARY KEY)",
+		"INSERT INTO system_settings VALUES('backup.queue.v1'),('backup.schedules.v1'),('backup.job.v1.a'),('backup.transfer.v1.b'),('backup.discovery.v1.c'),('backup.drive.oauth.v1.d'),('backup.native.restore.pending.v1'),('maildirRoot')",
+	} {
+		if _, err := tx.ExecContext(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var plan NativeInstallationPlan
+	*counts = adminSQLCounts{}
+	if err := disableNativeRuntime(ctx, tx, databaseDriverMySQL, 5, &plan); err != errNativeDatabaseBackup || counts.writes != 0 {
+		t.Errorf("limit: error=%v counts=%+v", err, counts)
+	}
+	*counts = adminSQLCounts{}
+	if err := disableNativeRuntime(ctx, tx, databaseDriverPostgres, 6, &plan); err != nil || counts.reads != 1 || counts.writes != 7 {
+		t.Fatalf("disable: error=%v counts=%+v", err, counts)
+	}
+	if plan.SessionsRevoked != 1 || plan.LoginChallengesRevoked != 1 || plan.APITokensDisabled != 2 || plan.ExternalAccountsDisabled != 1 || plan.WebhookNotificationsHeld != 2 || plan.TelegramNotificationsHeld != 1 || plan.BackupRuntimeRemoved != 6 {
+		t.Fatal("incorrect installation counts")
+	}
+	if err := checkNativePreparedWork(ctx, tx); err != nil {
+		t.Fatal(err)
+	}
+	var kept int
+	if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM system_settings WHERE key IN ('backup.native.restore.pending.v1','maildirRoot')").Scan(&kept); err != nil || kept != 2 {
+		t.Fatal(kept, err)
+	}
+}
+
+func TestDisableNativeRuntimeEmpty(t *testing.T) {
+	a, counts := countedAdminApp(t)
+	ctx := t.Context()
+	tx, err := a.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	*counts = adminSQLCounts{}
+	if err := disableNativeRuntime(ctx, tx, databaseDriverPostgres, 0, &NativeInstallationPlan{}); err != nil || counts.reads != 1 || counts.writes != 0 {
+		t.Fatalf("empty: error=%v counts=%+v", err, counts)
 	}
 }

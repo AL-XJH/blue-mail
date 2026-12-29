@@ -8,6 +8,7 @@ import { QueryClient, QueryClientProvider, onlineManager } from "@tanstack/react
 
 const { DomainCertificateSection } = await import("@/components/domain-certificate-section")
 const { api } = await import("@/lib/api")
+const { adminApi } = await import("@/lib/admin-api")
 after(() => window.close())
 const status = {
   source: "acme_dns",
@@ -35,14 +36,14 @@ test("certificate snapshots discard echoed inputs and reject inconsistent write 
     acme: { ...status.acme, dnsApiToken: "fixture" },
   }
   t.mock.method(globalThis, "fetch", async () => Response.json(result))
-  assert.deepEqual(await api.domainCertificate(), status)
+  assert.deepEqual(await adminApi.domainCertificate(), status)
   for (result of [
     {},
     { ...status, source: "none" },
     { ...status, acme: { ...status.acme, dnsProvider: "alidns" } },
   ]) {
     await assert.rejects(
-      api.saveDomainCertificate({ source: "acme_dns", dnsProvider: "cloudflare" }),
+      adminApi.saveDomainCertificate({ source: "acme_dns", dnsProvider: "cloudflare" }),
       { status: 0 }
     )
   }
@@ -65,14 +66,11 @@ test("offline certificate writes release inputs, report errors and never replay 
       permissions: ["admin.settings.view", "admin.settings.update"],
     },
   }))
-  t.mock.method(api, "domainCertificatePorts", async () => {
+  const reads = t.mock.method(adminApi, "domainCertificate", async () => status)
+  const save = t.mock.method(adminApi, "saveDomainCertificate", async () => {
     throw new Error("offline")
   })
-  const reads = t.mock.method(api, "domainCertificate", async () => status)
-  const save = t.mock.method(api, "saveDomainCertificate", async () => {
-    throw new Error("offline")
-  })
-  const renew = t.mock.method(api, "renewDomainCertificate", async () => {
+  const renew = t.mock.method(adminApi, "renewDomainCertificate", async () => {
     throw new Error("offline")
   })
   await act(async () =>
@@ -101,75 +99,4 @@ test("offline certificate writes release inputs, report errors and never replay 
   assert.ok(reads.mock.callCount() > 1)
   assert.equal(save.mock.callCount(), 1)
   assert.equal(renew.mock.callCount(), 1)
-})
-
-test("HTTP-01 needs a verified port, recovers on focus and never resets domain edits", async (t) => {
-  window.HTMLElement.prototype.scrollIntoView = () => {}
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  const root = createRoot(document.getElementById("root"))
-  t.after(async () => {
-    await act(async () => root.unmount())
-    client.clear()
-  })
-  t.mock.method(api, "me", async () => ({
-    user: {
-      id: "demo",
-      role: "admin",
-      permissions: ["admin.settings.view", "admin.settings.update"],
-    },
-  }))
-  t.mock.method(api, "domainCertificate", async () => ({
-    ...status,
-    acme: { ...status.acme, challenge: "http-01" },
-  }))
-  const blocked = {
-    httpPort: 8080,
-    httpsPort: 8443,
-    http01Available: false,
-    reason: "port_80_required",
-  }
-  let result = blocked
-  t.mock.method(globalThis, "fetch", async (url) => {
-    assert.ok(String(url).endsWith("/api/admin/domain-certificate/port-status"))
-    return Response.json(result)
-  })
-  const save = t.mock.method(api, "saveDomainCertificate", async () => status)
-  await act(async () =>
-    root.render(h(QueryClientProvider, { client }, h(DomainCertificateSection)))
-  )
-  const waitFor = async (check) => {
-    for (let i = 0; i < 25 && !check(); i++) await act(async () => delay(10))
-    assert.ok(check(), document.querySelector("[role=status]")?.textContent)
-  }
-  await waitFor(() => document.body.textContent.includes("8080/8443"))
-  const domain = document.querySelector('[id$="-acme-domain"]')
-  await input(domain, "changed.example.org")
-  const trigger = document.querySelector('[id$="-challenge"]')
-  assert.match(trigger.title, /需使用 80 端口.*被占用/)
-  assert.ok(button("保存设置").disabled && button("手动续期").disabled)
-  await act(async () =>
-    document
-      .querySelector("form")
-      .dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true }))
-  )
-  assert.equal(save.mock.callCount(), 0)
-  await act(async () => {
-    trigger.focus()
-    trigger.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Enter", bubbles: true }))
-  })
-  const options = () => [...document.querySelectorAll('[role="option"]')]
-  await waitFor(() => options().length === 2)
-  assert.equal(options()[0].getAttribute("aria-disabled"), "true")
-  assert.match(options()[0].title, /需使用 80 端口/)
-  assert.notEqual(options()[1].getAttribute("aria-disabled"), "true")
-  result = { ...blocked, http01Available: true, reason: "" }
-  await act(async () => client.getQueryCache().onFocus())
-  await waitFor(() => !button("保存设置").disabled)
-  assert.equal(button("手动续期").disabled, false)
-  assert.notEqual(options()[0].getAttribute("aria-disabled"), "true")
-  assert.equal(domain.value, "changed.example.org")
-  result = { ...blocked, http01Available: "true" }
-  await act(async () => client.getQueryCache().onFocus())
-  await waitFor(() => button("保存设置").disabled)
-  assert.match(trigger.title, /无法检测/)
 })

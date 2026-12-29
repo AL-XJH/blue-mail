@@ -44,3 +44,31 @@ func TestSettingsRejectsHostnameWithPortOrSpaces(t *testing.T) {
 		}
 	}
 }
+
+func TestSettingsPublicBaseURLBrowserOrigin(t *testing.T) {
+	a, admin, _ := newAdminPaginationTest(t)
+	const path = "/api/admin/settings"
+	save := func(value string) int {
+		t.Helper()
+		return admin.do("POST", path, map[string]string{"publicBaseUrl": value}, nil)
+	}
+	for _, tc := range []struct{ input, origin string }{
+		{"https://mail.example.test:00443/", "https://mail.example.test"},
+		{"https://mail.example.test:08443", "https://mail.example.test:8443"},
+		{"https://[2001:0db8:0:0:0:0:0:1]:443", "https://[2001:db8::1]"},
+		{"https://bücher.example:8080", "https://xn--bcher-kva.example:8080"},
+	} {
+		if code := save(tc.input); code != 200 || a.config().PublicBaseURL != tc.origin || !a.allowedCORSOrigin(tc.origin) {
+			t.Errorf("save %q status=%d, origin=%q want %q", tc.input, code, a.config().PublicBaseURL, tc.origin)
+		}
+	}
+	before := a.config().PublicBaseURL
+	for _, raw := range []string{"https://:443", "https://example.test:65536", "https://example.test:0", "https://[mail.example.test]", "https://[fe80::1%25eth0]"} {
+		if code := save(raw); code != 400 || a.config().PublicBaseURL != before {
+			t.Errorf("invalid origin %q returned %d or changed settings", raw, code)
+		}
+	}
+	if err := a.loadPersistedSystemSettings(t.Context()); err != nil || a.config().PublicBaseURL != before {
+		t.Fatalf("reloaded origin=%q err=%v", a.config().PublicBaseURL, err)
+	}
+}

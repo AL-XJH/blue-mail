@@ -1,11 +1,11 @@
 import * as React from "react"
-import { calendarTimeProblem } from "@/lib/compose-calendar"
 import { CalendarDays } from "lucide-react"
 import { cn } from "@/lib/utils"
 import { ComposerDialogHeading } from "@/components/mail-composer-parts"
 import {
   type ScheduleDraft,
   durationLabel,
+  lunarStartNote,
   normalizeSchedule,
   reminderLabel,
   repeatLabel,
@@ -51,6 +51,7 @@ const durationOptions = [
   { value: "1440", label: "1天" },
 ]
 const reminderOptions = [
+  { value: "none", label: "不提醒" },
   { value: "0", label: "准时" },
   { value: "5", label: "5分钟前" },
   { value: "15", label: "15分钟前" },
@@ -83,8 +84,11 @@ export default function ScheduleDialog({
   const [allDay, setAllDay] = React.useState(false)
   const [customDuration, setCustomDuration] = React.useState(false)
   const [customReminder, setCustomReminder] = React.useState(false)
+  const [durationInput, setDurationInput] = React.useState("60")
+  const [reminderInput, setReminderInput] = React.useState("15")
   const [lunar, setLunar] = React.useState(false)
   const [startValue, setStartValue] = React.useState("")
+  const lunarNote = React.useMemo(() => lunar && lunarStartNote(startValue), [lunar, startValue])
 
   React.useEffect(() => {
     if (open) setStartValue(defaultScheduleStartValue())
@@ -101,28 +105,24 @@ export default function ScheduleDialog({
 
   function submit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault()
+    event.stopPropagation()
     const form = new FormData(event.currentTarget)
     const title = String(form.get("title") || "").trim()
     if (!title) {
       toast({ title: uiText("请输入日程主题") })
       return
     }
-    const time = {
-      start: startValue,
-      allDay,
-      durationMinutes: customDuration ? Number(form.get("customDuration")) : Number(duration),
-      reminderMinutes: customReminder
-        ? Number(form.get("customReminder") || NaN)
-        : Number(reminder),
-    }
-    const problem = calendarTimeProblem(time)
-    if (problem) {
-      toast({ title: uiText(problem) })
-      return
-    }
+    const durationMinutes = Number(customDuration ? durationInput : duration)
+    const reminderMinutes = customReminder
+      ? Number(reminderInput)
+      : reminder === "none"
+        ? null
+        : Number(reminder)
     const schedule = {
       title,
-      ...time,
+      start: startValue,
+      durationMinutes,
+      reminderMinutes,
       repeat,
       customDuration,
       customReminder,
@@ -132,6 +132,10 @@ export default function ScheduleDialog({
     }
     if (!scheduleDates(schedule)) {
       toast({ title: uiText("请检查日程的开始时间、持续时间和提醒时间。") })
+      return
+    }
+    if (lunar && !lunarNote) {
+      toast({ title: uiText("无法显示农历，请取消勾选后重试。") })
       return
     }
     const normalized = normalizeSchedule(schedule)
@@ -145,12 +149,17 @@ export default function ScheduleDialog({
     setAllDay(false)
     setCustomDuration(false)
     setCustomReminder(false)
+    setDurationInput("60")
+    setReminderInput("15")
     setLunar(false)
   }
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="w-[min(94vw,36rem)] max-w-none gap-3 bg-card p-4 sm:gap-4 sm:p-5">
+      <DialogContent
+        aria-describedby={undefined}
+        className="w-[min(94vw,36rem)] max-w-none gap-3 bg-card p-4 sm:gap-4 sm:p-5"
+      >
         <ComposerDialogHeading icon={<CalendarDays />}>{uiText("新建日程")}</ComposerDialogHeading>
         <form className="min-w-0 space-y-3 sm:space-y-4" onSubmit={submit}>
           <Input
@@ -164,6 +173,7 @@ export default function ScheduleDialog({
             <ScheduleRow label={uiText("开始")}>
               <Input
                 name="start"
+                aria-label={uiText("开始")}
                 required
                 type={allDay ? "date" : "datetime-local"}
                 value={allDay ? startValue.slice(0, 10) : startValue}
@@ -180,10 +190,18 @@ export default function ScheduleDialog({
             <fieldset hidden={allDay} disabled={allDay} className="min-w-0">
               <ScheduleRow label={uiText("持续")}>
                 {customDuration ? (
-                  <Input name="customDuration" required type="number" min={1} defaultValue="60" />
+                  <Input
+                    name="customDuration"
+                    required
+                    type="number"
+                    min={1}
+                    aria-label={uiText("持续时间（分钟）")}
+                    value={durationInput}
+                    onChange={(event) => setDurationInput(event.target.value)}
+                  />
                 ) : (
                   <Select value={duration} onValueChange={setDuration}>
-                    <SelectTrigger>
+                    <SelectTrigger aria-label={uiText("持续")}>
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
@@ -205,10 +223,18 @@ export default function ScheduleDialog({
             </fieldset>
             <ScheduleRow label={uiText("提醒")}>
               {customReminder ? (
-                <Input name="customReminder" required type="number" min={0} defaultValue="15" />
+                <Input
+                  name="customReminder"
+                  required
+                  type="number"
+                  min={0}
+                  aria-label={uiText("提前提醒（分钟）")}
+                  value={reminderInput}
+                  onChange={(event) => setReminderInput(event.target.value)}
+                />
               ) : (
                 <Select value={reminder} onValueChange={setReminder}>
-                  <SelectTrigger>
+                  <SelectTrigger aria-label={uiText("提醒")}>
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
@@ -232,7 +258,7 @@ export default function ScheduleDialog({
                 value={repeat}
                 onValueChange={(value) => setRepeat(value as ScheduleDraft["repeat"])}
               >
-                <SelectTrigger>
+                <SelectTrigger aria-label={uiText("重复")}>
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
@@ -245,16 +271,34 @@ export default function ScheduleDialog({
               </Select>
               <CheckLabel
                 id="schedule-lunar"
-                label={uiText("农历")}
+                label={uiText("标注农历")}
                 checked={lunar}
                 onCheckedChange={setLunar}
               />
             </ScheduleRow>
+            {lunar && (
+              <p
+                role="status"
+                className="rounded-lg bg-muted px-3 py-2 text-xs leading-5 text-muted-foreground"
+              >
+                {lunarNote
+                  ? uiText("{0}。标注将写入日程卡片和附件描述，重复仍按公历计算。", [lunarNote])
+                  : uiText("无法显示农历，请检查开始日期或取消勾选。")}
+              </p>
+            )}
             <ScheduleRow label={uiText("位置")}>
-              <Input name="location" placeholder={uiText("请输入位置")} />
+              <Input
+                name="location"
+                aria-label={uiText("位置")}
+                placeholder={uiText("请输入位置")}
+              />
             </ScheduleRow>
             <ScheduleRow label={uiText("描述")}>
-              <Input name="description" placeholder={uiText("输入描述")} />
+              <Input
+                name="description"
+                aria-label={uiText("描述")}
+                placeholder={uiText("输入描述")}
+              />
             </ScheduleRow>
           </div>
           <DialogFooter className="flex-row justify-end border-t pt-3 [&>button]:flex-1 sm:[&>button]:flex-none">

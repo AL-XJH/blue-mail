@@ -978,3 +978,142 @@ func TestBackupRestoreAndDiscoveryFinishWithUnreadableDestinations(t *testing.T)
 		})
 	}
 }
+
+func TestBackupRestoreShutdownSettlesBufferedLease(t *testing.T) {
+	for _, scenario := range []string{"waiting", "cancelled", "replaced"} {
+		t.Run(scenario, func(t *testing.T) {
+			a := newTestApp(t)
+			stopTestWorkers(a)
+			ctx := t.Context()
+			source, req, _ := restoreJobFixture(t, a)
+			job, execution, err := a.admitBackupRestore(ctx, "actor", req)
+			if err != nil || execution == nil || !a.offerBackupRestore(*execution) {
+				t.Fatal("restore handoff", err)
+			}
+			// Observe committed state independently of the closing pool.
+			observer := cloneTestApp(a)
+			observer.db, err = sql.Open("sqlite", sqliteDSN(a.config().DBPath))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer observer.db.Close()
+			wantStatus, wantCode := "interrupted", "server_shutdown"
+			var replacement *backupRestoreExecution
+			switch scenario {
+			case "cancelled":
+				if err := a.cancelBackupUpload(ctx, job.ID); err != nil {
+					t.Fatal(err)
+				}
+				wantStatus, wantCode = "cancelled", "user_cancelled"
+			case "replaced":
+				a.setNow(func() time.Time { return execution.Lease.Until })
+				if lease, err := a.claimBackupUpload(ctx); err != nil || lease != nil {
+					t.Fatal("expire queued restore", err)
+				}
+				req.RequestID += "-replacement"
+				observer.backupRestoreRequests = make(chan backupRestoreExecution, 1)
+				_, replacement, err = observer.admitBackupRestore(ctx, "actor", req)
+				if err != nil || replacement == nil {
+					t.Fatal("replacement admission", err)
+				}
+				defer replacement.clearSecrets()
+				wantCode = "lease_expired"
+			}
+			closed := make(chan error, 2)
+			for range 2 {
+				go func() { closed <- a.Close() }()
+			}
+			for range 2 {
+				if err := <-closed; err != nil {
+					t.Fatal(err)
+				}
+			}
+			if !bytes.Equal(execution.Identity, make([]byte, len(execution.Identity))) {
+				t.Fatal("queued secret retained after shutdown")
+			}
+			stored, _, err := observer.backupReadJob(ctx, job.ID)
+			if err != nil || stored.Status != wantStatus || stored.ErrorCode != wantCode || stored.CompletedAt == nil ||
+				stored.WorkerToken != "" || stored.Restore.Ready || stored.Restore.Directory != "" {
+				t.Fatal("unexpected restore state", stored.Status, stored.ErrorCode, err)
+			}
+			registry, _, err := observer.backupRegistry(ctx)
+			if err != nil || registry.Success[req.DestinationID].JobID != source.ID {
+				t.Fatal("lost source success", err)
+			}
+			if replacement != nil {
+				if registry.Active == nil || registry.Active.Token != replacement.Lease.Token {
+					t.Fatal("shutdown disturbed replacement worker")
+				}
+			} else if registry.Active != nil {
+				t.Fatal("buffered restore still occupies the queue")
+			}
+		})
+	}
+}
+
+func TestBackupRestoreRemapsPersistedMaildirRoot(t *testing.T) {
+	source := newTestApp(t)
+	stopTestWorkers(source)
+	ctx := t.Context()
+	oldRoot := t.TempDir()
+	source.updateConfig(func(cfg *Config) { cfg.MaildirRoot = oldRoot })
+	if err := source.saveSystemSettings(ctx, *source.config()); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := source.backfillSQLiteMessagesToMaildir(ctx); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := PrepareOnlineBackup(ctx, *source.config(), privateBackupTestDir(t), DefaultOnlineBackupOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer snapshot.Close()
+	identity, err := age.GenerateX25519Identity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var archive bytes.Buffer
+	limits := backup.DefaultLimits()
+	if _, err := backup.WriteOnline(ctx, snapshot.Path, &archive, identity.Recipient().String(), limits); err != nil {
+		t.Fatal(err)
+	}
+	digest := sha256.Sum256(archive.Bytes())
+	stage := filepath.Join(privateBackupTestDir(t), "stage")
+	if _, err := backup.Restore(ctx, &archive, stage, identity.String(), hex.EncodeToString(digest[:]), limits); err != nil {
+		t.Fatal(err)
+	}
+	receipt, err := backup.StagedOnlineReportSHA256(ctx, stage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const mail = "/runtime/mail"
+	prepared, err := install.Prepare(ctx, stage, privateBackupTestDir(t), "/runtime/data", mail, limits, receipt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer prepared.Close()
+	// Load persisted settings exactly as startup does, without starting any
+	// worker against the old or the staged tree.
+	for _, tc := range []struct{ name, root, want string }{
+		{"installed", prepared.Path, mail}, {"archive", filepath.Join(stage, "snapshot"), oldRoot},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := *source.config()
+			cfg.MaildirRoot = mail
+			cfg.DBPath = filepath.Join(tc.root, "data", "blue-mail.db")
+			app := newAppWithConfigOnly(cfg)
+			db, err := sql.Open("sqlite", cfg.DBPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			app.db = db
+			if err := app.loadPersistedSystemSettings(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if app.config().MaildirRoot != tc.want {
+				t.Fatal("persisted settings redirected mail delivery away from the expected root")
+			}
+		})
+	}
+}

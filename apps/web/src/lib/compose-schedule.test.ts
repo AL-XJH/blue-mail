@@ -193,18 +193,9 @@ test("a lost receipt preserves the batch so every recipient can be confirmed on 
     async () => assert.fail("replaying this batch must not cancel its rows"),
     () => assert.fail("the batch ID must remain unchanged")
   )
-  assert.deepEqual(actions, [
-    "create batch-a",
-    "create batch-b",
-    "replay batch-a",
-    "replay batch-b",
-    "replay batch-c",
-  ])
+  assert.deepEqual(actions, ["create batch-a", "create batch-b", "replay batch-a", "replay batch-b", "replay batch-c"])
   assert.deepEqual(result, [...rows.values()])
-  assert.deepEqual(
-    result.map((row) => row.draftId),
-    ["draft", undefined, undefined]
-  )
+  assert.deepEqual(result.map((row) => row.draftId), ["draft", undefined, undefined])
 })
 
 test("a partial rollback warns and keeps the batch identity", async () => {

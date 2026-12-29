@@ -470,3 +470,210 @@ func TestContactImportFillFiles(t *testing.T) {
 		t.Fatal("file merge changed populated fields")
 	}
 }
+
+func TestContactImportSkipMissingEmail(t *testing.T) {
+	const path = "/api/me/contacts"
+	const header = "sep=;\nName;Email;Email 2;Notes\n"
+	const absent = "Phone only;;;\"two\nlines\"\n"
+	const pair = "Both;A@example.org;b@example.org;\n"
+	const card = "BEGIN:VCARD\nVERSION:3.0\n"
+	const empty = card + "FN:Phone only\nTEL:123\nEND:VCARD\n"
+	const both = card + "FN:Both\nEMAIL:A@example.org\nEMAIL:b@example.org\nEND:VCARD\n"
+	for _, tc := range []struct {
+		format, data, moved, malformed, invalid, noEmails string
+		records, missing                                  []int
+	}{
+		{"csv", header + absent + pair + absent, header + pair + absent + absent, "bad;row\n", "Bad;invalid;;\n", header + absent, []int{3, 3}, []int{2, 4}},
+		{"vCard", empty + both + card + "EMAIL: \nEND:VCARD\n", both + empty + empty, "BEGIN:VCARD\nEND:VCARD\n", card + "EMAIL:invalid\nEND:VCARD\n", empty, []int{2, 2}, []int{1, 3}},
+	} {
+		t.Run(tc.format, func(t *testing.T) {
+			_, client, _ := newAdminPaginationTest(t)
+			req := map[string]any{tc.format: tc.data}
+			if status := client.do("POST", path, req, nil); status != 400 {
+				t.Fatalf("default status=%d", status)
+			}
+			req["skipMissingEmail"] = true
+			for _, data := range []string{tc.noEmails, tc.data + tc.malformed, tc.data + tc.invalid} {
+				req[tc.format] = data
+				if status := client.do("POST", path, req, nil); status != 400 {
+					t.Fatalf("invalid file status=%d", status)
+				}
+			}
+			req[tc.format] = tc.data
+			req["dryRun"] = true
+			check := func(created, skipped int) string {
+				t.Helper()
+				var result contactImportResult
+				if status := client.do("POST", path, req, &result); status != 200 || result.Skipped != skipped || result.Created != created ||
+					!slices.Equal(result.SourceRecords, tc.records) || !slices.Equal(result.MissingEmailRecords, tc.missing) ||
+					!slices.Equal(result.Emails, []string{"a@example.org", "b@example.org"}) {
+					t.Fatalf("status=%d result=%+v", status, result)
+				}
+				return result.PreviewRevision
+			}
+			rev := check(2, 0)
+			delete(req, "dryRun")
+			req["previewRevision"] = rev
+			req[tc.format] = tc.moved
+			if status := client.do("POST", path, req, nil); status != 409 {
+				t.Fatalf("record positions changed, status=%d", status)
+			}
+			var list struct{ Items []Contact }
+			if status := client.do("GET", path, nil, &list); status != 200 || len(list.Items) != 0 {
+				t.Fatal("unexpected writes before confirmation")
+			}
+			req[tc.format] = tc.data
+			check(2, 0)
+			delete(req, "previewRevision")
+			check(0, 2)
+			if status := client.do("GET", path, nil, &list); status != 200 || len(list.Items) != 2 || list.Items[0].Name != "Both" || list.Items[1].Name != "Both" {
+				t.Fatal("wrong contacts after confirmation")
+			}
+		})
+	}
+}
+
+func TestContactImportSkipMissingEmailLimits(t *testing.T) {
+	_, client, _ := newAdminPaginationTest(t)
+	const path = "/api/me/contacts"
+	const header = "Name,Email\n"
+	const good = "One,one@example.org\n"
+	for _, req := range []map[string]any{
+		{"email": "one@example.org", "skipMissingEmail": true},
+		{"items": []map[string]string{{"email": "one@example.org"}}, "skipMissingEmail": true},
+		{"csv": header + good, "skipMissingEmail": "yes"},
+		{"csv": header + good + strings.Repeat("No email,\n", 501), "skipMissingEmail": true},
+	} {
+		if status := client.do("POST", path, req, nil); status != 400 {
+			t.Fatalf("invalid request status=%d", status)
+		}
+	}
+	var result contactImportResult
+	req := map[string]any{"csv": header + strings.Repeat("No email,\n", 500) + good, "skipMissingEmail": true}
+	if status := client.do("POST", path, req, &result); status != 200 || result.Created != 1 || len(result.MissingEmailRecords) != 500 || !slices.Equal(result.SourceRecords, []int{502}) {
+		t.Fatalf("boundary status=%d", status)
+	}
+}
+
+func TestContactImportMergeDuplicateFileRows(t *testing.T) {
+	_, client, _ := newAdminPaginationTest(t)
+	const path = "/api/me/contacts"
+	var original Contact
+	if status := client.do("POST", path, map[string]string{"email": "a@example.org", "name": "Saved"}, &original); status != 201 {
+		t.Fatal(status)
+	}
+	const data = "Email,Email 2,Name,Note\nA@example.org,b@example.org,Shared,\n,,Phone only,\n a@example.org ,,,From A\nb@example.org,,Shared,From B\nc@example.org,,,\nC@example.org,,Third,\n"
+	req := map[string]any{"csv": data, "onConflict": "fill", "skipMissingEmail": true}
+	if status := client.do("POST", path, req, nil); status != 400 {
+		t.Fatalf("strict status=%d", status)
+	}
+	req["onDuplicate"] = "merge"
+	req["dryRun"] = true
+	wantActions := []string{"update", "create", "merge", "merge", "create", "merge"}
+	check := func(actions []string) contactImportResult {
+		t.Helper()
+		var got contactImportResult
+		if status := client.do("POST", path, req, &got); status != 200 || got.Merged != 3 ||
+			!slices.Equal(got.Actions, actions) || !slices.Equal(got.MergedInto, []int{0, 0, 1, 2, 0, 5}) ||
+			!slices.Equal(got.SourceRecords, []int{2, 2, 4, 5, 6, 7}) || !slices.Equal(got.MissingEmailRecords, []int{3}) ||
+			!slices.Equal(got.Emails, []string{"a@example.org", "b@example.org", "a@example.org", "b@example.org", "c@example.org", "c@example.org"}) {
+			t.Fatalf("status=%d result=%+v", status, got)
+		}
+		return got
+	}
+	plan := check(wantActions)
+	if plan.Created != 2 || plan.Updated != 1 || plan.PreviewRevision == "" || len(plan.ChangedFields) != 6 {
+		t.Fatalf("plan=%+v", plan)
+	}
+	for i, want := range [][]string{{"note"}, {"email", "name", "note"}, {}, {}, {"email", "name"}, {}} {
+		if !slices.Equal(plan.ChangedFields[i], want) {
+			t.Errorf("fields[%d]=%v", i, plan.ChangedFields[i])
+		}
+	}
+	delete(req, "dryRun")
+	req["previewRevision"] = plan.PreviewRevision
+	// Remove a redundant name. The final writes are identical but the
+	// confirmed inputs must still match the preview.
+	req["csv"] = strings.Replace(data, "Shared,From B", ",From B", 1)
+	if status := client.do("POST", path, req, nil); status != 409 {
+		t.Fatalf("stale status=%d", status)
+	}
+	list := func() []Contact {
+		t.Helper()
+		var got struct{ Items []Contact }
+		if status := client.do("GET", path+"?sortBy=email", nil, &got); status != 200 {
+			t.Fatal(status)
+		}
+		return got.Items
+	}
+	if !slices.Equal(list(), []Contact{original}) {
+		t.Fatal("preview or rejection persisted writes")
+	}
+	req["csv"] = data
+	if result := check(wantActions); result.Created != 2 || result.Updated != 1 || result.Skipped != 0 {
+		t.Fatal("incorrect counts")
+	}
+	delete(req, "previewRevision")
+	if repeat := check([]string{"skip", "skip", "merge", "merge", "skip", "merge"}); repeat.Skipped != 3 {
+		t.Fatal("incorrect replay count")
+	}
+	original.Note = "From A"
+	if got := list(); len(got) != 3 || got[0] != original || got[1].Name != "Shared" || got[1].Note != "From B" || got[2].Name != "Third" {
+		t.Fatal("incorrect merged contacts")
+	}
+}
+
+func TestContactImportMergeDuplicateConflicts(t *testing.T) {
+	_, client, _ := newAdminPaginationTest(t)
+	const path = "/api/me/contacts"
+	const email = "one@example.org"
+	for _, req := range []map[string]any{
+		{"items": []map[string]string{{"email": email}}, "onDuplicate": "last"},
+		{"email": email, "onDuplicate": "merge"},
+		{"csv": "email,name\na@example.org,A\nb@example.org,B\nB@example.org,C", "onDuplicate": "merge"},
+		{"items": []map[string]string{{"email": email, "note": ""}, {"email": email, "note": "Another"}}, "onDuplicate": "merge", "onConflict": "update"},
+		{"items": []map[string]string{{"email": email}, {"email": email, "name": "A"}, {"email": email, "name": "B"}}, "onDuplicate": "merge"},
+		{"items": []map[string]string{{"email": email}, {"email": email, "name": "bad\nname"}}, "onDuplicate": "merge"},
+		{"csv": "email\n" + strings.Repeat(email+"\n", 501), "onDuplicate": "merge"},
+	} {
+		if status := client.do("POST", path, req, nil); status != 400 {
+			t.Fatalf("bad duplicate status=%d", status)
+		}
+	}
+	var listed struct{ Items []Contact }
+	if status := client.do("GET", path, nil, &listed); status != 200 || len(listed.Items) != 0 {
+		t.Fatal("conflict wrote contacts")
+	}
+	dup := map[string]any{"items": []map[string]string{{"email": email}, {"email": email, "name": " Name "}, {"email": email, "name": "Name", "note": "Original"}}, "onDuplicate": "merge"}
+	var result contactImportResult
+	if status := client.do("POST", path, dup, &result); status != 200 || result.Created != 1 || result.Merged != 2 || !slices.Equal(result.MergedInto, []int{0, 1, 1}) {
+		t.Fatalf("merge status=%d", status)
+	}
+	const data = "BEGIN:VCARD\nVERSION:4.0\nEMAIL:one@example.org\nEMAIL:ONE@example.org\nEND:VCARD\nBEGIN:VCARD\nVERSION:4.0\nEMAIL:one@example.org\nNOTE:Updated\nEND:VCARD"
+	req := map[string]string{"vCard": data, "onDuplicate": "merge", "onConflict": "update"}
+	if status := client.do("POST", path, req, &result); status != 200 || result.Updated != 1 || result.Merged != 2 {
+		t.Fatalf("update status=%d", status)
+	}
+	if status := client.do("GET", path, nil, &listed); status != 200 || len(listed.Items) != 1 || listed.Items[0].Name != "Name" || listed.Items[0].Note != "Updated" {
+		t.Fatal("omitted name was lost")
+	}
+}
+
+func TestContactImportReportsConflictingSourcePositions(t *testing.T) {
+	_, client, _ := newAdminPaginationTest(t)
+	const path = "/api/me/contacts"
+	for _, tc := range []struct {
+		req  map[string]any
+		want string
+	}{
+		{map[string]any{"csv": "Email,Email 2\na@example.org,A@example.org\n"}, "CSV record 2 address 2 duplicates CSV record 2 address 1"},
+		{map[string]any{"vCard": "BEGIN:VCARD\nVERSION:3.0\nEMAIL:one@example.org\nEMAIL:invalid\nEND:VCARD"}, "vCard 1 address 2: invalid email"},
+		{map[string]any{"onDuplicate": "merge", "skipMissingEmail": true, "csv": "Email,Name,Note\na@example.org,,\n,,phone\na@example.org,,private\na@example.org,,other\n"}, "CSV record 5 conflicts with CSV record 4 on note"},
+		{map[string]any{"onDuplicate": "merge", "items": []map[string]string{{"email": "one@example.org"}, {"email": "one@example.org", "name": "First"}, {"email": "one@example.org", "note": "Note"}, {"email": "one@example.org", "name": "Other"}}}, "contact 4 conflicts with contact 2 on name"},
+	} {
+		var got struct{ Error string }
+		if status := client.do("POST", path, tc.req, &got); status != 400 || got.Error != tc.want {
+			t.Errorf("status=%d error=%q want=%q", status, got.Error, tc.want)
+		}
+	}
+}

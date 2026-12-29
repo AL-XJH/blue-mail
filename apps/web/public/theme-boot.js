@@ -3,21 +3,31 @@
 // 必须放在 <head> 里用普通 <script src> 同步加载：生产 CSP 是
 // script-src 'self' ...，没有 'unsafe-inline'，内联脚本会被直接拦掉。
 try {
-  const root = document.documentElement
-  const get = key => localStorage.getItem("blue-mail:" + key)
-  if (get("theme") === "dark") {
-    root.classList.add("dark")
-    root.style.colorScheme = "dark"
+  if (localStorage.getItem("blue-mail:theme") === "dark") {
+    document.documentElement.classList.add("dark")
+    document.documentElement.style.colorScheme = "dark"
   }
-  const [saved, shape, contrast, motion] = (get("appearance") || "").split(":")
-  const data = root.dataset
-  // 按顺序映射旧偏好，首帧只接收内置色名。
-  const colors = "matcha fuji kaki kohaku sakura kon blue graphite".split(" ")
-  const palette = colors["jade violet clay amber rose lagoon".split(" ").indexOf(saved)] || saved
-  if (colors.includes(palette)) data.palette = palette
-  if (["classic", "soft", "raised", "flat"].includes(shape)) data.shape = shape
-  if (contrast === "more") data.contrast = contrast
-  if (motion === "reduce") data.motion = motion
+} catch (error) {
+  /* localStorage 被禁用时忽略，跟随后续 React 初始化 */
+}
+
+// 只允许内置配色与样式名，不把存储内容当成 CSS。
+try {
+  const [palette, shape, contrast, motion, darkPalette] = (localStorage.getItem("blue-mail:appearance") || "").split(":")
+  const { dataset } = document.documentElement
+  const palettes = [
+    "blue", "jade", "violet", "clay", "amber", "rose", "lagoon", "graphite",
+    "pine", "cyan", "plum", "vermilion",
+  ]
+  if (palettes.includes(palette)) dataset.palette = palette
+  if (palettes.includes(darkPalette)) {
+    dataset.lightPalette = palettes.includes(palette) ? palette : "blue"
+    dataset.darkPalette = darkPalette
+    dataset.palette = document.documentElement.classList.contains("dark") ? darkPalette : dataset.lightPalette
+  }
+  if (["classic", "soft", "raised", "flat"].includes(shape)) dataset.shape = shape
+  if (contrast === "more") dataset.contrast = contrast
+  if (motion === "reduce") dataset.motion = motion
 } catch {
   /* 保留默认配色与样式 */
 }

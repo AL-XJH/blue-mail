@@ -16,7 +16,8 @@ spec.loader.exec_module(check)
 
 
 class DNSCheckTest(unittest.TestCase):
-    def reply(self, flags=0x81A0, answers=1, wrong_id=False, records=None):
+    def reply(self, flags=0x81A0, answers=1, wrong_id=False, records=None,
+              authority=0, additional=0, tail=b""):
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         sock.bind(("127.0.0.1", 0))
         sock.settimeout(3)
@@ -32,7 +33,8 @@ class DNSCheckTest(unittest.TestCase):
                 name = b"\x01a\x0croot-servers\x03net\0"
                 rr = b"\xc0\x0c" + struct.pack("!HHIH", 2, 1, 60, len(name)) + name
                 payload = records if records is not None else (rr if answers else b"")
-                sock.sendto(struct.pack("!6H", ident, flags, 1, answers, 0, 0) + data[12:17] + payload, peer)
+                header = struct.pack("!6H", ident, flags, 1, answers, authority, additional)
+                sock.sendto(header + data[12:17] + payload + tail, peer)
             finally:
                 sock.close()
 
@@ -66,6 +68,24 @@ class DNSCheckTest(unittest.TestCase):
     def test_dns_error_rejected(self):
         with self.assertRaises(ValueError):
             check.probe(self.reply(flags=0x81A2))
+
+    def test_complete_response_required_after_the_answer_section(self):
+        glue = b"\xc0\x1d" + struct.pack("!HHIH", 1, 1, 60, 4) + b"\xc0\x00\x02\x01"
+        opt = b"\0" + struct.pack("!HHIH", 41, 1232, 0x8000, 0)
+        check.probe(self.reply(additional=2, tail=glue + opt))
+        for kwargs in ({"authority": 1}, {"additional": 1, "tail": glue[:-1]},
+                       {"additional": 2, "tail": glue + opt[:-1]}, {"tail": glue},
+                       {"additional": 2, "tail": opt * 2}, {"authority": 1, "tail": opt}):
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                check.probe(self.reply(**kwargs))
+
+    def test_requires_recursion_and_checks_extended_error_code(self):
+        with self.assertRaises(ValueError):
+            check.probe(self.reply(flags=0x8120))
+        # BADVERS has a zero low RCODE in the DNS header.
+        opt = b"\0" + struct.pack("!HHIH", 41, 1232, 1 << 24, 0)
+        with self.assertRaises(ValueError):
+            check.probe(self.reply(additional=1, tail=opt))
 
     def test_unvalidated_answer_rejected(self):
         with self.assertRaises(ValueError):

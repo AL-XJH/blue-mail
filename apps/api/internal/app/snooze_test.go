@@ -91,7 +91,6 @@ func TestSnoozeMaildirRoundTrip(t *testing.T) {
 func TestSnoozeFolderChanges(t *testing.T) {
 	a, user, mb := snoozeFixture(t)
 	ctx := context.Background()
-	reconcileTestFolder(t, a, mb.ID, "Snoozed", "")
 	inbox := reconcileTestFolder(t, a, mb.ID, "Inbox", "")
 	for _, action := range []string{"rename", "move", "delete message", "delete folder"} {
 		t.Run(action, func(t *testing.T) {
@@ -106,7 +105,6 @@ func TestSnoozeFolderChanges(t *testing.T) {
 			case "rename":
 				_, err = a.db.Exec("UPDATE folders SET name='Renamed' WHERE id=?", original)
 			case "move":
-				want = inbox
 				if err := a.moveMessageMaildir(ctx, id, inbox); err != nil {
 					t.Fatal(err)
 				}
@@ -160,6 +158,7 @@ func TestSnoozeMoveFailures(t *testing.T) {
 	if err := os.Remove(block); err != nil {
 		t.Fatal(err)
 	}
+	until = a.now().Add(10 * time.Second)
 	s, err := a.snoozeMessage(ctx, user.ID, id, until)
 	if err != nil {
 		t.Fatal(err)
@@ -175,7 +174,8 @@ func TestSnoozeMoveFailures(t *testing.T) {
 	if err := os.Remove(block); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := a.restoreSnooze(ctx, user.ID, id, time.Time{}); err != nil {
+	a.setNow(func() time.Time { return until })
+	if err := a.processDueSnoozes(ctx); err != nil {
 		t.Fatal(err)
 	}
 	checkSnoozeCount(t, a, 0)
@@ -259,62 +259,4 @@ func TestSnoozeLegacyVersionMigration(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkSnoozeCount(t, a, 0)
-}
-
-func TestSnoozeMigrateExistingReminder(t *testing.T) {
-	a, user, mb := snoozeFixture(t)
-	ctx := t.Context()
-	inbox := reconcileTestFolder(t, a, mb.ID, "Inbox", "")
-	id := insertPaginationTestMessage(t, a, mb, inbox, a.now(), false)
-	s, err := a.snoozeMessage(ctx, user.ID, id, a.now().Add(time.Hour))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := a.db.Exec(`ALTER TABLE message_snoozes DROP COLUMN folder_uid;
-	 CREATE TRIGGER snoozes_move AFTER UPDATE OF folder_id ON messages BEGIN SELECT 1; END;
-	 CREATE TRIGGER snoozes_transfer AFTER UPDATE OF user_id ON mailboxes BEGIN SELECT 1; END;`); err != nil {
-		t.Fatal(err)
-	}
-	for range 2 {
-		if err := a.migrateSnoozes(ctx); err != nil {
-			t.Fatal(err)
-		}
-	}
-	var uid int64
-	var wake string
-	if err := a.db.QueryRow("SELECT s.folder_uid,s.wake_at"+activeSnoozes+" AND s.message_id=?", id).Scan(&uid, &wake); err != nil || uid <= 0 || wake != s.Until {
-		t.Fatalf("migrated UID=%d wake=%s err=%v", uid, wake, err)
-	}
-	var remaining int
-	if err := a.db.QueryRow(`SELECT COUNT(*) FROM sqlite_schema WHERE type='trigger' AND name IN ('snoozes_move','snoozes_transfer')`).Scan(&remaining); err != nil || remaining != 0 {
-		t.Fatalf("obsolete triggers=%d err=%v", remaining, err)
-	}
-}
-
-func TestSnoozeConcurrentCancellationAndDisconnect(t *testing.T) {
-	a, user, mb := snoozeFixture(t)
-	inbox := reconcileTestFolder(t, a, mb.ID, "Inbox", "")
-	id := insertPaginationTestMessage(t, a, mb, inbox, a.now(), false)
-	unlock := sync.OnceFunc(a.lockMaildirMessage(id))
-	defer unlock()
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	done := make(chan error, 1)
-	go func() {
-		_, err := a.snoozeMessage(ctx, user.ID, id, a.now().Add(time.Hour))
-		done <- err
-	}()
-	waitForMaildirLockWaiters(t, a, id, 1)
-	if _, err := a.restoreSnooze(t.Context(), user.ID, id, time.Time{}); !errors.Is(err, errSnoozeBusy) {
-		t.Fatalf("cancellation during first move: %v", err)
-	}
-	cancel()
-	unlock()
-	if err := <-done; !errors.Is(err, context.Canceled) {
-		t.Fatalf("disconnected request: %v", err)
-	}
-	checkSnoozeCount(t, a, 0)
-	if messageFolderID(t, a, id) != inbox {
-		t.Fatal("disconnected request moved the message")
-	}
 }

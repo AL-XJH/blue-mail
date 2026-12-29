@@ -408,7 +408,11 @@ func senderLogoPaintValue(value string) senderLogoPaint {
 	return logoOther
 }
 
-type senderLogoScope struct{ fill, stroke, color senderLogoPaint }
+type senderLogoScope struct {
+	namespace           string
+	fill, stroke, color senderLogoPaint
+	displayNone, hidden bool
+}
 type senderLogoPalette struct{ dark, light, currentColor, other, custom bool }
 
 // currentColor 随 fill/stroke 继承，直到真正绘制时才取该元素的 color。
@@ -438,13 +442,22 @@ func (s *senderLogoScope) apply(key, value string, inline bool, p *senderLogoPal
 		if color := senderLogoPaintValue(value); color != logoCurrentColor {
 			s.color = color
 		}
+	case "display":
+		s.displayNone = strings.EqualFold(strings.TrimSpace(value), "none")
+	case "visibility":
+		switch strings.ToLower(strings.TrimSpace(value)) {
+		case "hidden", "collapse":
+			s.hidden = true
+		case "visible", "initial":
+			s.hidden = false
+		}
 	case "stop-color":
 		p.observe(senderLogoPaintValue(value), s.color)
-	case "opacity", "fill-opacity", "stroke-opacity":
+	case "fill-opacity", "stroke-opacity":
 		p.custom = p.custom || !senderLogoOpaque(value)
 	case "fill-rule", "clip-rule", "stroke-width", "stroke-linecap", "stroke-linejoin",
 		"stroke-miterlimit", "stroke-dasharray", "stroke-dashoffset", "paint-order",
-		"flex", "flex-shrink", "vertical-align", "line-height", "width", "height", "display":
+		"flex", "flex-shrink", "vertical-align", "line-height", "width", "height":
 		// 几何与布局属性不影响衬底颜色。
 	default:
 		if inline {
@@ -473,6 +486,17 @@ func senderLogoNeutral(value string) (dark, light bool) {
 		return false, false
 	}
 	return hi <= 0x55, lo >= 0xdd
+}
+
+// Recognize only unambiguous decimal zeroes. Unknown CSS values must not
+// cause a potentially visible logo to be discarded.
+func senderLogoZeroOpacity(value string) bool {
+	value = strings.TrimSuffix(strings.TrimSpace(value), "%")
+	if len(value) == 0 || len(value) > 32 || strings.HasSuffix(value, ".") {
+		return false
+	}
+	whole, fraction, _ := strings.Cut(value, ".")
+	return strings.Trim(whole, "0") == "" && strings.Trim(fraction, "0") == ""
 }
 
 func senderLogoOpaque(value string) bool {
@@ -617,7 +641,26 @@ func sanitizeSenderLogoSVG(data []byte) ([]byte, error) {
 			if !root {
 				scope = scopes[len(scopes)-1]
 			}
-			var inlineStyle string
+			// xml.Encoder 为每个带 Space 的元素写出完整 xmlns。相同的
+			// 默认命名空间可从父级继承，切换命名空间时仍须显式声明。
+			if clean.Name.Space == scope.namespace {
+				clean.Name.Space = ""
+			} else if clean.Name.Space != "" {
+				scope.namespace = clean.Name.Space
+			}
+			// visibility 可在子元素恢复，display:none 则隐藏整棵子树。
+			ancestorNotDisplayed := scope.displayNone
+			localPalette := palette
+			var inlineStyle, opacity string
+			apply := func(key, value string, inline bool) {
+				if key == "opacity" {
+					// Resolve the cascade before deciding whether this whole
+					// group is invisible or uses a custom translucent palette.
+					opacity = value
+					return
+				}
+				scope.apply(key, value, inline, &localPalette)
+			}
 			for _, attr := range t.Attr {
 				// Go 的 xml.Encoder 会按 Name.Space 自动补命名空间声明；原文件里的
 				// xmlns 再保留一份就会拼出重复属性，浏览器判定 XML 非法后整张图标
@@ -632,16 +675,13 @@ func sanitizeSenderLogoSVG(data []byte) ([]byte, error) {
 				if tag == "use" && attr.Name.Local == "href" && len(strings.TrimSpace(attr.Value)) > 1 {
 					drawable = true
 				}
-				if maskDepth == 0 && !palette.custom {
+				if maskDepth == 0 {
 					if attr.Name.Local == "style" {
 						inlineStyle = attr.Value
 					} else {
-						scope.apply(attr.Name.Local, attr.Value, false, &palette)
+						apply(attr.Name.Local, attr.Value, false)
 					}
 				}
-			}
-			if drawable && definitionDepth == 0 {
-				hasDrawable = true
 			}
 			// 行内样式优先于表现属性，与 XML 属性顺序无关。
 			if inlineStyle != "" {
@@ -650,11 +690,23 @@ func sanitizeSenderLogoSVG(data []byte) ([]byte, error) {
 						continue
 					}
 					key, value, _ := strings.Cut(decl, ":")
-					scope.apply(strings.ToLower(strings.TrimSpace(key)), value, true, &palette)
+					apply(strings.ToLower(strings.TrimSpace(key)), value, true)
 				}
 			}
+			scope.displayNone = ancestorNotDisplayed || scope.displayNone || senderLogoZeroOpacity(opacity)
+			if opacity != "" && !senderLogoOpaque(opacity) && !scope.displayNone {
+				localPalette.custom = true
+			}
 			scopes = append(scopes, scope)
-			if drawable && maskDepth == 0 {
+			// 定义区可能被外部可见的 use 引用，仍保守地保留其配色。
+			if !scope.displayNone || definitionDepth != 0 {
+				palette = localPalette
+			}
+			visible := !scope.displayNone && !scope.hidden
+			if drawable && visible && definitionDepth == 0 {
+				hasDrawable = true
+			}
+			if drawable && maskDepth == 0 && (visible || definitionDepth != 0) {
 				if tag != "line" {
 					palette.observe(scope.fill, scope.color)
 				}
@@ -685,6 +737,9 @@ func sanitizeSenderLogoSVG(data []byte) ([]byte, error) {
 				maskDepth = 0
 			}
 			scopes = scopes[:len(scopes)-1]
+			if len(scopes) > 0 && t.Name.Space == scopes[len(scopes)-1].namespace {
+				t.Name.Space = ""
+			}
 			if err := encoder.EncodeToken(t); err != nil {
 				return nil, err
 			}

@@ -10,25 +10,8 @@ addgroup --system --gid 5000 vmail 2>/dev/null || true
 adduser --system --uid 5000 --gid 5000 --home /var/mail/vhosts --no-create-home vmail 2>/dev/null || true
 mkdir -p /data /var/mail/vhosts
 chown -R 5000:5000 /var/mail/vhosts
-AUTH_POLICY_NONCE_FILE="${BLUE_MAIL_AUTH_POLICY_NONCE_FILE:-${BLUE_MAIL_DATA_DIR:-/data}/dovecot-auth-policy-nonce}"
-mkdir -p "$(dirname "$AUTH_POLICY_NONCE_FILE")"
-if [ ! -s "$AUTH_POLICY_NONCE_FILE" ]; then
-	(umask 077; od -An -tx1 -N32 /dev/urandom | tr -d ' \n' >"$AUTH_POLICY_NONCE_FILE")
-fi
-chmod 600 "$AUTH_POLICY_NONCE_FILE" 2>/dev/null || true
-AUTH_POLICY_HASH_NONCE="$(cat "$AUTH_POLICY_NONCE_FILE")"
-AUTH_POLICY_SECRET_FILE="${BLUE_MAIL_AUTH_POLICY_SECRET_FILE:-${BLUE_MAIL_DATA_DIR:-/data}/auth-policy-secret}"
-if [ -n "${BLUE_MAIL_AUTH_POLICY_SECRET:-}" ]; then
-	AUTH_POLICY_SECRET="$BLUE_MAIL_AUTH_POLICY_SECRET"
-elif [ -s "$AUTH_POLICY_SECRET_FILE" ]; then
-	AUTH_POLICY_SECRET="$(cat "$AUTH_POLICY_SECRET_FILE")"
-else
-	mkdir -p "$(dirname "$AUTH_POLICY_SECRET_FILE")"
-	(umask 077; od -An -tx1 -N32 /dev/urandom | tr -d ' \n' >"$AUTH_POLICY_SECRET_FILE")
-	chmod 600 "$AUTH_POLICY_SECRET_FILE" 2>/dev/null || true
-	AUTH_POLICY_SECRET="$(cat "$AUTH_POLICY_SECRET_FILE")"
-fi
-export BLUE_MAIL_AUTH_POLICY_SECRET="$AUTH_POLICY_SECRET"
+# shellcheck source=deploy/dovecot/auth-policy-credentials.sh
+. /usr/local/bin/blue-mail-auth-policy-credentials
 
 TLS_CERT=/etc/ssl/certs/ssl-cert-snakeoil.pem
 TLS_KEY=/etc/ssl/private/ssl-cert-snakeoil.key

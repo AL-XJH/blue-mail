@@ -57,3 +57,30 @@ func TestApplyMailboxUsesTransactionalCredentialsAndLimits(t *testing.T) {
 		})
 	}
 }
+
+func TestApplyMailboxExpiryRollsBackQuotaAndFolders(t *testing.T) {
+	a, counts := countedAdminApp(t)
+	user, box := defaultAdminUserAndMailbox(t, a)
+	a.updateConfig(func(cfg *Config) { cfg.UserMailboxApplyEnabled = true; cfg.UserMailboxDomainIDs = box.DomainID })
+	call := sessionWriteRequests(t, a, counts, user.ID)
+	read := func() [4]int {
+		t.Helper()
+		var s [4]int
+		err := a.db.QueryRow(`SELECT mailboxes_created_total,(SELECT COUNT(*) FROM mailboxes),
+  (SELECT COUNT(*) FROM folders),(SELECT COUNT(*) FROM mailbox_creation_events) FROM users WHERE id=?`, user.ID).Scan(&s[0], &s[1], &s[2], &s[3])
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	before := read()
+	const path = "/api/me/mailboxes/apply"
+	body := jsonEncode(map[string]string{"domainId": box.DomainID, "localPart": "deadline"})
+	call("POST", path, body, true)
+	if got := read(); got != before {
+		t.Fatalf("expired request changed counts from %v to %v", before, got)
+	}
+	if w := call("POST", path, body, false); w.Code != 201 {
+		t.Fatalf("retry status=%d", w.Code)
+	}
+}

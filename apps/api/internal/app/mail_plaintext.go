@@ -1,6 +1,7 @@
 package app
 
 import (
+	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -27,36 +28,20 @@ func mailHTMLText(source string, includeLinks bool) string {
 	if err != nil {
 		return strings.Join(strings.Fields(stripTags(source)), " ")
 	}
-	return renderMailText(doc, includeLinks, true)
+	return renderMailText(doc, includeLinks, mailTextBlocks)
 }
 
-// 邮件模板常用 display:none 放预览文案。只处理节点自身的明确隐藏声明，
-// 不解析外部或嵌入样式表。相同优先级取最后一条 display 声明。
-func mailTextHidden(n *html.Node) bool {
-	var hidden, important bool
-	for _, attr := range n.Attr {
-		switch attr.Key {
-		case "hidden":
-			return true
-		case "style":
-			for declaration := range strings.SplitSeq(attr.Val, ";") {
-				key, value, ok := strings.Cut(declaration, ":")
-				if !ok || !strings.EqualFold(strings.TrimSpace(key), "display") {
-					continue
-				}
-				value, priority, marked := strings.Cut(value, "!")
-				if marked && !strings.EqualFold(strings.TrimSpace(priority), "important") || important && !marked {
-					continue
-				}
-				hidden = strings.EqualFold(strings.TrimSpace(value), "none")
-				important = marked
-			}
-		}
-	}
-	return hidden
-}
+// 旧邮件的 body_text 可能保留了早期的列表和块分隔。通知补链接时
+// 必须先按对应版本核对可见正文，不能覆盖独立的 text/plain。
+type mailTextFormat uint8
 
-func renderMailText(doc *html.Node, includeLinks, numberLists bool) string {
+const (
+	mailTextBullets mailTextFormat = iota
+	mailTextNumbered
+	mailTextBlocks
+)
+
+func renderMailText(doc *html.Node, includeLinks bool, format mailTextFormat) string {
 	var b strings.Builder
 	lineBreak := func() {
 		if b.Len() > 0 && b.String()[b.Len()-1] != '\n' {
@@ -108,12 +93,24 @@ func renderMailText(doc *html.Node, includeLinks, numberLists bool) string {
 				} else {
 					b.WriteByte('\n')
 					b.WriteString("• ")
+					if format == mailTextBlocks {
+						markerEnd = b.Len()
+					}
 				}
 			case "ol":
 				b.WriteByte('\n')
-				if numberLists {
+				if format != mailTextBullets {
 					list := newMailOrderedList(n)
 					childList = &list
+				}
+			case "dl":
+				if format == mailTextBlocks && markerEnd != b.Len() {
+					b.WriteByte('\n')
+				}
+			case "dt", "dd", "pre", "figure", "figcaption", "hr":
+				// 压缩的收据和账单中，字段名与字段值之间通常只有标签。
+				if format == mailTextBlocks && markerEnd != b.Len() {
+					lineBreak()
 				}
 			case "td", "th":
 				// 压缩过的表格邮件里 <td> 之间没有空白，直接拼接会把
@@ -128,11 +125,7 @@ func renderMailText(doc *html.Node, includeLinks, numberLists bool) string {
 			if includeLinks && tag == "a" {
 				for _, attr := range n.Attr {
 					if strings.EqualFold(attr.Key, "href") {
-						anchorHref = strings.TrimSpace(attr.Val)
-						lower := strings.ToLower(anchorHref)
-						if !strings.HasPrefix(lower, "http://") && !strings.HasPrefix(lower, "https://") {
-							anchorHref = ""
-						}
+						anchorHref = mailPlainLinkTarget(strings.TrimSpace(attr.Val))
 						break
 					}
 				}
@@ -149,7 +142,7 @@ func renderMailText(doc *html.Node, includeLinks, numberLists bool) string {
 			}
 		}
 		for c := n.FirstChild; c != nil; c = c.NextSibling {
-			if childList != nil && c.Type == html.TextNode && strings.TrimSpace(c.Data) == "" {
+			if (childList != nil || (format == mailTextBlocks && n.Data == "dl")) && c.Type == html.TextNode && strings.TrimSpace(c.Data) == "" {
 				continue
 			}
 			walk(c, childList)
@@ -170,6 +163,10 @@ func renderMailText(doc *html.Node, includeLinks, numberLists bool) string {
 				}
 			}
 			switch tag {
+			case "dt", "dd", "pre", "figure", "figcaption", "hr", "dl":
+				if format == mailTextBlocks {
+					lineBreak()
+				}
 			case "li":
 				if orderedItem {
 					lineBreak()
@@ -184,6 +181,31 @@ func renderMailText(doc *html.Node, includeLinks, numberLists bool) string {
 	}
 	walk(doc, nil)
 	return normalizePlainBody(b.String())
+}
+
+func mailPlainLinkTarget(href string) string {
+	scheme, target, ok := strings.Cut(href, ":")
+	if !ok {
+		return ""
+	}
+	switch strings.ToLower(scheme) {
+	case "http", "https":
+		if strings.HasPrefix(target, "//") {
+			return href
+		}
+	case "mailto":
+		// 只补充单个联系地址。丢弃主题、正文、抄送和密送等参数。
+		// PathUnescape 保留邮箱中的加号，解码后再检查控制字符。
+		raw, _, _ := strings.Cut(target, "?")
+		if len(raw) > 3*320 || strings.HasPrefix(raw, "//") || strings.Contains(raw, "#") {
+			return ""
+		}
+		address, err := url.PathUnescape(raw)
+		if err == nil && validateDisplayText(address, 320, false) == nil && validRecipientAddress(strings.ToLower(address)) {
+			return address
+		}
+	}
+	return ""
 }
 
 // URL 可能只是另一个地址的路径前缀或参数。仅在独立显示完整地址时去重。
@@ -331,6 +353,8 @@ func plainTextLooksDerivedFromRich(text, rich string) bool {
 // 不应决定纯文本通知能否补全链接，实际地址仍由 renderMailText 筛选。
 var mailAnchorPattern = regexp.MustCompile(`<[aA][ \t\r\n\f]`)
 
+var mailLegacyBlockPattern = regexp.MustCompile(`(?i)<(?:dl|dt|dd|pre|figure|figcaption|hr)\b`)
+
 // emailPlainBody 优先保留原始纯文本。旧版剥标签产生的单行正文仍从 HTML 恢复段落。
 func emailPlainBody(bodyText, bodyHTML, snippet string) string {
 	text := normalizePlainBody(bodyText)
@@ -347,17 +371,20 @@ func emailPlainBody(bodyText, bodyHTML, snippet string) string {
 		if err != nil {
 			return text
 		}
-		if renderMailText(doc, false, true) == text {
-			return renderMailText(doc, true, true)
+		if renderMailText(doc, false, mailTextBlocks) == text {
+			return renderMailText(doc, true, mailTextBlocks)
 		}
-		// 旧版将有序列表写成圆点。兼容已入库的纯文本，继续补全通知链接。
-		if strings.ContainsRune(text, '•') && renderMailText(doc, false, false) == text {
-			return renderMailText(doc, true, false)
+		bullets := strings.ContainsRune(text, '•')
+		if (bullets || mailLegacyBlockPattern.MatchString(bodyHTML)) && renderMailText(doc, false, mailTextNumbered) == text {
+			return renderMailText(doc, true, mailTextNumbered)
+		}
+		if bullets && renderMailText(doc, false, mailTextBullets) == text {
+			return renderMailText(doc, true, mailTextBullets)
 		}
 		if multiline {
 			return text
 		}
-		rich = renderMailText(doc, true, true)
+		rich = renderMailText(doc, true, mailTextBlocks)
 	} else {
 		rich = htmlToPlainText(bodyHTML)
 	}

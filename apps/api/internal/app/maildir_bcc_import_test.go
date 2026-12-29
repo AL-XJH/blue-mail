@@ -133,3 +133,27 @@ func TestMaildirPrivateDraftImportLeavesRecipientsEmpty(t *testing.T) {
 		}
 	}
 }
+
+func TestMaildirRepeatedRecipientHeaders(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	const raw = "From: sender@example.test\r\n" +
+		"To: One <one@EXAMPLE.TEST>\r\nto: Two <two@example.test>,\r\n three@example.test\r\n" +
+		"Cc: broken address\r\nCc: copy@example.test\r\n" +
+		"Bcc: first@example.test\r\nBcc: second@example.test\r\n\r\nDraft"
+	msg, _, err := a.parseMaildirMessage([]byte(raw), "owner@example.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(msg.To, []string{"one@example.test", "two@example.test", "three@example.test"}) || !slices.Equal(msg.CC, []string{"copy@example.test"}) || !slices.Equal(msg.BCC, []string{"first@example.test", "second@example.test"}) {
+		t.Errorf("To=%v Cc=%v Bcc=%v", msg.To, msg.CC, msg.BCC)
+	}
+	if !msg.SuppressVacation {
+		t.Error("ambiguous recipient headers should not trigger vacation replies")
+	}
+	const private = "From: sender@example.test\r\nTo: undisclosed-recipients:;\r\nBcc:\r\nBcc: hidden@example.test\r\n\r\nDraft"
+	msg, _, err = a.parseMaildirMessage([]byte(private), "owner@example.test")
+	if err != nil || len(msg.To) != 0 || !slices.Equal(msg.BCC, []string{"hidden@example.test"}) || !msg.SuppressVacation {
+		t.Errorf("private draft To=%v Bcc=%v suppress=%t err=%v", msg.To, msg.BCC, msg.SuppressVacation, err)
+	}
+}

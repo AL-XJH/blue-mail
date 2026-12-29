@@ -135,7 +135,8 @@ const SidebarProvider = React.forwardRef<
         if (
           !event.defaultPrevented &&
           !event.isComposing &&
-          event.key === SIDEBAR_KEYBOARD_SHORTCUT &&
+          event.keyCode !== 229 &&
+          event.key.toLowerCase() === SIDEBAR_KEYBOARD_SHORTCUT &&
           (event.metaKey || event.ctrlKey) &&
           !event.shiftKey &&
           !event.altKey

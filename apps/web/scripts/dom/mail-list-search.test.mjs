@@ -164,6 +164,22 @@ test("advanced search drafts stay private until apply and never become direct IM
   await open()
   assert.equal(field("subject").value, "Plan A")
   assert.equal(field("keywords").value, "-from:b is:starred")
+  assert.equal(document.activeElement, field("keywords"))
+  await act(async () => {
+    const keywords = field("keywords")
+    keywords.dispatchEvent(new window.CompositionEvent("compositionstart", { bubbles: true }))
+    keywords.dispatchEvent(
+      new window.KeyboardEvent("keydown", {
+        bubbles: true,
+        cancelable: true,
+        key: "Escape",
+      })
+    )
+    keywords.form.requestSubmit()
+    keywords.dispatchEvent(new window.CompositionEvent("compositionend", { bubbles: true }))
+  })
+  assert.ok(field("keywords"))
+  assert.equal(search.getInput(), initial)
   await input(field("start"), "2026-05-02")
   await input(field("end"), "2026-05-01")
   assert.equal(button("搜索").disabled, true)
@@ -191,4 +207,42 @@ test("advanced search drafts stay private until apply and never become direct IM
   await click(button("重置"))
   await click(button("搜索"))
   assert.equal(search.getRequest(), "")
+})
+
+test("advanced search locates errors off screen and submits separate Cc and Bcc conditions", async (t) => {
+  const root = createRoot(document.getElementById("root"))
+  t.after(async () => act(async () => root.unmount()))
+  const inputRef = createRef()
+  const search = createMailSearch('cc:"Blue Team" -bcc:other')
+  await act(async () => root.render(h(MailListSearch, {
+    compact: true, pending: false, search, inputRef, filter: "all",
+    onFilterChange: () => {}, attachmentsStoredLocally: true,
+  })))
+  await act(async () => {
+    inputRef.current.focus()
+    inputRef.current.dispatchEvent(
+      new window.KeyboardEvent("keydown", { key: "Enter", ctrlKey: true, bubbles: true })
+    )
+  })
+  const field = (name) => document.querySelector('input[name="' + name + '"]')
+  assert.equal(field("cc").value, "Blue Team")
+  assert.equal(field("keywords").value, "-bcc:other")
+  const scrolled = []
+  for (const name of ["bcc", "keywords"]) {
+    field(name).scrollIntoView = (options) => scrolled.push([name, options.block])
+  }
+  await input(field("bcc"), 'name" example')
+  await click(button("定位条件"))
+  assert.equal(document.activeElement, field("bcc"))
+  assert.equal(button("搜索").disabled, true)
+  await input(field("bcc"), "blue+test@example.org")
+  await input(field("attachment-smaller"), "1MB")
+  await input(field("keywords"), "a".repeat(250))
+  await click(button("定位条件"))
+  assert.equal(document.activeElement, field("keywords"))
+  assert.deepEqual(scrolled, [["bcc", "center"], ["keywords", "center"]])
+  await input(field("keywords"), "-bcc:other")
+  assert.equal(button("定位条件"), undefined)
+  await click(button("搜索"))
+  assert.equal(search.getRequest(), 'cc:"Blue Team" bcc:blue+test@example.org attachment-smaller:1MB -bcc:other')
 })

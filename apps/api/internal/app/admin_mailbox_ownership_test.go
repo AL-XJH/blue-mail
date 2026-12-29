@@ -116,6 +116,47 @@ func TestAdminMailboxOwnershipChangeRemovesExternalMaildirAndAttachmentFiles(t *
 		t.Fatal(err)
 	}
 
+	// Failed transfer attempts must keep both the import mapping and the
+	// files. Retry through the other route to exercise the shared handler.
+	api := &testClient{t: t, server: admin.server, bearer: createTestAPITokenWithScopes(t, admin, "transfer", []string{"mailboxes:write"})}
+	if _, err := a.db.Exec(`INSERT INTO scheduled_sends(id,user_id,mailbox_id,payload_json,send_at,status,created_at,updated_at)
+  VALUES('handover',?,?,'{}','2099-01-01','pending','','')`, owner.ID, mailbox.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.db.Exec(`INSERT INTO mailbox_shares(id,mailbox_id,owner_user_id,shared_with_user_id,scope,created_at,updated_at)
+  VALUES('handover',?,?,?,'all','','')`, mailbox.ID, owner.ID, newOwnerID); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ name, trigger string }{
+		{"message", `BEFORE DELETE ON messages BEGIN SELECT RAISE(IGNORE); END`},
+		{"mapping", `BEFORE DELETE ON external_imap_accounts BEGIN SELECT RAISE(IGNORE); END`},
+		{"schedule", `BEFORE UPDATE ON scheduled_sends BEGIN SELECT RAISE(IGNORE); END`},
+		{"grant", `BEFORE UPDATE ON mailbox_shares BEGIN SELECT RAISE(IGNORE); END`},
+		{"credentials", `AFTER UPDATE OF user_id ON mailboxes BEGIN UPDATE mailboxes SET password_hash=OLD.password_hash || 'changed' WHERE id=NEW.id; END`},
+		{"readback", `AFTER UPDATE OF user_id ON mailboxes BEGIN UPDATE mailboxes SET quota_mb='invalid' WHERE id=NEW.id; END`},
+	} {
+		if _, err := a.db.Exec("CREATE TRIGGER partial_transfer " + tc.trigger); err != nil {
+			t.Fatal(err)
+		}
+		code := api.do("POST", "/api/open/v1/mailboxes/"+mailbox.ID, map[string]string{"userId": newOwnerID}, nil)
+		if _, err := a.db.Exec("DROP TRIGGER partial_transfer"); err != nil {
+			t.Fatal(err)
+		}
+		var intact int
+		err := a.db.QueryRow(`SELECT COUNT(*) FROM mailboxes mb JOIN messages m ON m.mailbox_id=mb.id JOIN attachments att ON att.message_id=m.id
+    JOIN external_imap_messages em ON em.local_message_id=m.id JOIN external_imap_accounts ea ON ea.id=em.account_id
+    JOIN scheduled_sends ss ON ss.mailbox_id=mb.id JOIN mailbox_shares ms ON ms.mailbox_id=mb.id
+    WHERE mb.id=? AND mb.user_id=? AND ss.status='pending' AND ms.revoked_at IS NULL`, mailbox.ID, owner.ID).Scan(&intact)
+		if code != 500 || err != nil || intact != 1 {
+			t.Fatalf("%s: status=%d intact=%d err=%v", tc.name, code, intact, err)
+		}
+		for _, path := range []string{rawPath, attachPath} {
+			if _, err := os.Stat(path); err != nil {
+				t.Fatalf("%s lost file: %v", tc.name, err)
+			}
+		}
+	}
+
 	if code := admin.do("POST", "/api/admin/mailboxes/"+mailbox.ID, map[string]any{
 		"displayName": "Ext files",
 		"quotaMb":     1024,

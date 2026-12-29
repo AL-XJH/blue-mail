@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 )
@@ -345,5 +346,283 @@ func TestAdminUserWritesRecheckAuthority(t *testing.T) {
 				t.Fatalf("interleaved=%v status=%d want=%d unexpected writes=%d", changed, w.Code, want, n)
 			}
 		})
+	}
+}
+
+func TestAdminSelfAssignmentRechecksGroupInsideTransaction(t *testing.T) {
+	a, admin, _ := newAdminPaginationTest(t)
+	current := createPermissionGroupAsAdmin(t, admin, "Current", []string{PermissionUsersUpdate, PermissionUsersView})
+	next := createPermissionGroupAsAdmin(t, admin, "Next", []string{PermissionUsersView})
+	id := createUserWithGroups(t, admin, "operator@example.test", []string{current})
+	req := httptest.NewRequest(http.MethodPost, "/api/admin/users/"+id, strings.NewReader(jsonEncode(map[string]any{"permissionGroupIds": []string{next}, "displayName": "Edited"})))
+	req.Header.Set("Content-Type", "application/json")
+	cookie, err := a.insertSession(req, a.db, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.AddCookie(cookie)
+	changed := false
+	instance := interleaveBeforeTransaction(t, a, func() {
+		if _, err := a.db.Exec("UPDATE permission_groups SET permissions_json='[]' WHERE id=?", next); err != nil {
+			t.Fatal(err)
+		}
+		changed = true
+	})
+	w := httptest.NewRecorder()
+	instance.Router().ServeHTTP(w, req)
+	after, err := a.userByID(t.Context(), id)
+	if !changed || w.Code != 400 || err != nil || after.DisplayName == "Edited" || len(after.PermissionGroupIDs) != 1 || after.PermissionGroupIDs[0] != current || !userHasAdminAccess(after) {
+		t.Fatalf("changed=%v status=%d err=%v or self assignment persisted", changed, w.Code, err)
+	}
+	if _, err := a.db.Exec("UPDATE permission_groups SET permissions_json=? WHERE id=?", encodePermissions([]string{PermissionUsersView}), next); err != nil {
+		t.Fatal(err)
+	}
+	client := &testClient{t: t, server: admin.server, cookie: cookie}
+	var saved AdminUser
+	if code := client.do("POST", req.URL.Path, map[string]any{"permissionGroupIds": []string{next}}, &saved); code != 200 || len(saved.PermissionGroupIDs) != 1 || saved.PermissionGroupIDs[0] != next {
+		t.Fatalf("valid switch status=%d or unexpected membership", code)
+	}
+}
+
+// An independent writer can select the target after preflight, including
+// while an administrator is reauthenticating for a destructive request.
+func TestAdminMutationsRecheckNewCollectionTarget(t *testing.T) {
+	for _, op := range []string{"disable-user", "disable-mailbox", "transfer", "delete-user", "delete-mailbox", "api-transfer", "api-delete"} {
+		t.Run(op, func(t *testing.T) {
+			a, admin, user, owner, domain := setupQuotaTest(t)
+			box := createTestMailbox(t, admin, domain.ID, "target", "Target", "", map[string]any{"userId": owner.ID})
+			actor, source := defaultAdminUserAndMailbox(t, a)
+			method, path, body := "POST", "/api/admin/mailboxes/"+box.ID, `{"status":"disabled"}`
+			switch op {
+			case "disable-user":
+				path, body = "/api/admin/users/"+owner.ID, `{"disabled":true}`
+			case "transfer", "api-transfer":
+				body = jsonEncode(map[string]string{"userId": actor.ID})
+			case "delete-user", "delete-mailbox", "api-delete":
+				method, body = "DELETE", jsonEncode(map[string]string{"currentPassword": admin.password})
+				if op == "delete-user" {
+					path = "/api/admin/users/" + owner.ID
+				}
+				if op == "api-delete" {
+					body = ""
+				}
+			}
+			var token string
+			if strings.HasPrefix(op, "api-") {
+				token = createTestAPITokenWithScopes(t, admin, "collection", []string{"mailboxes:write"})
+				path = "/api/open/v1/mailboxes/" + box.ID
+			}
+			selected := false
+			instance := interleaveBeforeTransaction(t, a, func() {
+				setCollection(t, admin, source.DomainID, box.ID)
+				selected = true
+			})
+			req := httptest.NewRequest(method, path, strings.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			if token != "" {
+				req.Header.Set("Authorization", "Bearer "+token)
+			} else {
+				req.AddCookie(admin.cookie)
+			}
+			w := httptest.NewRecorder()
+			instance.Router().ServeHTTP(w, req)
+			var intact int
+			err := a.db.QueryRow(`SELECT COUNT(*) FROM domain_collections c JOIN mailboxes m ON m.id=c.target_mailbox_id JOIN users u ON u.id=m.user_id
+    WHERE c.domain_id=? AND m.id=? AND u.id=? AND m.status='active' AND u.disabled=0`, source.DomainID, box.ID, owner.ID).Scan(&intact)
+			if !selected || w.Code != http.StatusConflict || err != nil || intact != 1 {
+				t.Errorf("selected=%v status=%d intact=%d err=%v", selected, w.Code, intact, err)
+			}
+			if code := user.do("GET", "/api/me", nil, nil); code != 200 {
+				t.Errorf("target session lost, status=%d", code)
+			}
+		})
+	}
+}
+
+func TestAdminCredentialExpiryDuringMutation(t *testing.T) {
+	for _, operation := range []string{"create-user", "disable-user", "delete-user", "password", "two-factor", "create-mailbox", "edit-mailbox", "delete-mailbox", "api-create", "api-edit", "api-delete", "api-password", "api-alias", "domain"} {
+		t.Run(operation, func(t *testing.T) {
+			a, counts := countedAdminApp(t)
+			actor, mb := defaultAdminUserAndMailbox(t, a)
+			seedAdminTarget(t, a, 0)
+			if _, err := a.db.Exec(`UPDATE mailboxes SET user_id='target',password_hash='unused' WHERE id=?`, mb.ID); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := a.db.Exec(`UPDATE users SET two_factor_enabled=1 WHERE id='target'`); err != nil {
+				t.Fatal(err)
+			}
+			now := a.now().UTC()
+			a.setNow(func() time.Time { return now })
+			api := strings.HasPrefix(operation, "api-")
+			method, path, body := "POST", "users/target", map[string]any{}
+			switch operation {
+			case "create-user":
+				path = "users"
+				body["email"] = "created@example.test"
+				body["password"] = randomToken() + "Az7!"
+			case "disable-user":
+				body["disabled"] = true
+			case "password", "api-password":
+				path += "/password"
+				body["password"] = randomToken() + "Az7!"
+				if api {
+					path = "mailboxes/" + mb.ID + "/password"
+				}
+			case "two-factor":
+				path += "/two-factor/reset"
+			case "delete-user":
+				method = "DELETE"
+			case "create-mailbox", "api-create":
+				path = "mailboxes"
+				body["domainId"] = mb.DomainID
+				body["localPart"] = "other"
+				if api {
+					body["password"] = randomToken() + "Az7!"
+				} else {
+					body["userId"] = "target"
+				}
+			case "edit-mailbox", "api-edit":
+				path = "mailboxes/" + mb.ID
+				body["status"] = "disabled"
+			case "delete-mailbox", "api-delete":
+				method, path = "DELETE", "mailboxes/"+mb.ID
+			case "api-alias":
+				path = "aliases"
+				body = map[string]any{"domainId": mb.DomainID, "source": "team", "destination": "team@example.test"}
+			case "domain":
+				path = "domains/" + mb.DomainID
+				body["status"] = "disabled"
+			}
+			prefix := "/api/admin/"
+			reauth := !api && (method == "DELETE" || operation == "create-user" || operation == "two-factor" || operation == "password")
+			if reauth {
+				body["currentPassword"] = a.config().AdminPassword
+			}
+			if api {
+				prefix = "/api/open/v1/"
+			}
+			req := httptest.NewRequest(method, prefix+path, strings.NewReader(jsonEncode(body)))
+			req.Header.Set("Content-Type", "application/json")
+			cookie, err := a.insertSession(req, a.db, actor.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.AddCookie(cookie)
+			if _, err := a.insertSession(req, a.db, "target"); err != nil {
+				t.Fatal(err)
+			}
+			expires := cookie.Expires
+			wantHeader := "expired"
+			if api {
+				// Keep a valid cookie on the request and last_used_at current. The
+				// route must honor only the bearer deadline and leave the cookie alone.
+				expires = now.Add(time.Minute)
+				wantHeader = ""
+				token := randomToken()
+				req.Header.Set("Authorization", "Bearer "+token)
+				if _, err := a.db.Exec(`INSERT INTO api_tokens(id,user_id,name,token_hash,expires_at,last_used_at,scopes_json,created_at,updated_at)
+     VALUES('operator',?,'operator',?,?,?,'["users:reset-password","mailboxes:write","aliases:write"]','','')`, actor.ID, hashToken(token), queueTimestamp(expires), queueTimestamp(now)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// Successful password reauthentication clears a rate-limit row before
+			// the mutation. Only cross the deadline after a transactional write.
+			deadline := counts.writes + 1 + boolInt(reauth)
+			a.setNow(func() time.Time {
+				if counts.writes >= deadline {
+					return expires
+				}
+				return now
+			})
+			w := httptest.NewRecorder()
+			a.Router().ServeHTTP(w, req)
+			if counts.writes < deadline || w.Code != 401 || w.Header().Get("X-BlueMail-Session") != wantHeader {
+				t.Errorf("writes=%d threshold=%d status=%d session=%q", counts.writes, deadline, w.Code, w.Header().Get("X-BlueMail-Session"))
+			}
+			var intact int
+			err = a.db.QueryRow(`SELECT COUNT(*) FROM users u JOIN mailboxes m ON m.user_id=u.id JOIN domains d ON d.id=m.domain_id
+    WHERE u.id='target' AND u.two_factor_enabled=1 AND u.disabled=0 AND u.password_hash='unused' AND m.password_hash=u.password_hash
+    AND m.status='active' AND d.status='active' AND EXISTS (SELECT 1 FROM sessions WHERE user_id=u.id)
+    AND (SELECT COUNT(*) FROM users)=2 AND (SELECT COUNT(*) FROM mailboxes)=1 AND NOT EXISTS (SELECT 1 FROM aliases)`).Scan(&intact)
+			if err != nil || intact != 1 {
+				t.Errorf("expired request changed state: intact=%d err=%v", intact, err)
+			}
+		})
+	}
+}
+
+func BenchmarkAdminSessionWriteGuard(b *testing.B) {
+	a, counts := countedAdminApp(b)
+	user := benchUser(b, a)
+	req := benchHandlerReq(b, user, "/api/me/contacts")
+	cookie, err := a.insertSession(req, a.db, user.ID)
+	if err != nil {
+		b.Fatal(err)
+	}
+	req.AddCookie(cookie)
+	*counts = adminSQLCounts{}
+	for b.Loop() {
+		w := httptest.NewRecorder()
+		tx, actor, session := a.beginAdminSessionWriteWithSession(w, req, PermissionMailContacts)
+		if tx == nil || actor == nil || !session.expiresAt.Equal(cookie.Expires) {
+			b.Fatal(w.Code)
+		}
+		if err := tx.Rollback(); err != nil {
+			b.Fatal(err)
+		}
+	}
+	b.ReportMetric(float64(counts.reads)/float64(b.N), "reads/op")
+}
+
+func TestAdminSessionWriteGuardReads(t *testing.T) {
+	a, counts := countedAdminApp(t)
+	user := benchUser(t, a)
+	seedAdminTarget(t, a, 0)
+	req := benchHandlerReq(t, user, "/api/me/contacts")
+	cookie, err := a.insertSession(req, a.db, user.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := a.insertSession(req, a.db, "target")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, profile := range []bool{false, true} {
+		for _, tc := range []struct {
+			name          string
+			cookies       []*http.Cookie
+			status, reads int
+		}{
+			{"own", []*http.Cookie{cookie}, 200, 1},
+			{"foreign", []*http.Cookie{other}, 401, 1},
+			{"ambiguous", []*http.Cookie{cookie, other}, 401, 0},
+			{"missing", nil, 401, 0},
+		} {
+			r := req.Clone(req.Context())
+			for _, c := range tc.cookies {
+				r.AddCookie(c)
+			}
+			w := httptest.NewRecorder()
+			*counts = adminSQLCounts{}
+			var tx *sql.Tx
+			var session lockedSession
+			if profile {
+				tx, session = a.beginProfileWrite(w, r)
+			} else {
+				tx, _, session = a.beginAdminSessionWriteWithSession(w, r, PermissionMailContacts)
+			}
+			if tx != nil {
+				tx.Rollback()
+			}
+			if w.Code != tc.status || (tx != nil) != (tc.status == 200) || counts.reads != tc.reads || counts.writes != 0 {
+				t.Fatalf("profile=%t %s status=%d reads=%d writes=%d", profile, tc.name, w.Code, counts.reads, counts.writes)
+			}
+			if tx != nil && (!session.expiresAt.Equal(cookie.Expires) || session.tokenHash != hashToken(cookie.Value)) {
+				t.Fatal("session mismatch")
+			}
+			if tx == nil && w.Header().Get("X-BlueMail-Session") != "expired" {
+				t.Fatal("missing expiry header")
+			}
+		}
 	}
 }

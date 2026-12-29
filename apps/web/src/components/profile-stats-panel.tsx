@@ -8,7 +8,8 @@ import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { DirectorySelect } from "@/components/ui/directory-select"
 import { Skeleton } from "@/components/ui/skeleton"
-import type { api, Mailbox, MailStats } from "@/lib/api"
+import { cleanupScope, type CleanupPayload } from "@/lib/profile-stats"
+import type { Mailbox, MailStats } from "@/lib/api"
 import { uiText, useLanguage as useUiLanguage } from "@/lib/language"
 import { folderLabel } from "@/lib/profile-helpers"
 import { cn } from "@/lib/utils"
@@ -18,7 +19,8 @@ type CleanupConfirmation = {
   description: string
   confirmText: string
   destructive: boolean
-  onConfirm: () => void
+  target: CleanupPayload["target"]
+  review: string
 }
 
 export default function StatsSection({
@@ -42,7 +44,7 @@ export default function StatsSection({
   onRefresh: () => Promise<unknown>
   canCleanup: boolean
   cleanupPending: boolean
-  onCleanup: (payload: Parameters<typeof api.cleanupMail>[0]) => void
+  onCleanup: (payload: CleanupPayload, review: string) => void
 }) {
   useUiLanguage()
 
@@ -84,7 +86,7 @@ export default function StatsSection({
       ) : failed ? (
         <div
           role="alert"
-          className="flex items-center gap-3 rounded-lg border border-destructive/30 bg-destructive/5 p-4 text-sm text-destructive"
+          className="flex items-center gap-3 rounded-lg border border-destructive/30 bg-destructive/5 p-4 text-sm text-destructive dark:text-rose-300"
         >
           <CircleAlert aria-hidden="true" className="size-4 shrink-0" />
           {uiText("统计加载失败，请刷新重试")}
@@ -142,14 +144,14 @@ function CleanupSection({
   pending,
   onCleanup,
 }: {
-  mailbox?: Mailbox
-  stats?: MailStats
+  mailbox: Mailbox
+  stats: MailStats
   pending: boolean
-  onCleanup: (payload: Parameters<typeof api.cleanupMail>[0]) => void
+  onCleanup: (payload: CleanupPayload, review: string) => void
 }) {
   useUiLanguage()
 
-  const folderStats = (role: string) => stats?.byFolder?.find((item) => item.role === role)
+  const folderStats = (role: string) => stats.byFolder.find((item) => item.role === role)
   const inboxStats = folderStats("inbox")
   const readInboxCount =
     inboxStats && inboxStats.count > inboxStats.unread
@@ -158,13 +160,19 @@ function CleanupSection({
   const spamCount = folderStats("spam")?.count
   const trashCount = folderStats("trash")?.count
   const [pendingConfirm, setPendingConfirm] = React.useState<CleanupConfirmation | null>(null)
+  const stale =
+    !!pendingConfirm &&
+    pendingConfirm.review !== cleanupScope(mailbox, stats, pendingConfirm.target)
+  React.useEffect(() => {
+    if (stale) setPendingConfirm(null)
+  }, [stale])
   function confirmCleanup(
-    target: "empty-trash" | "empty-spam" | "archive-read-inbox",
+    target: CleanupPayload["target"],
     title: string,
     destructive = false,
     note?: string
   ) {
-    if (pending || !mailbox) return
+    if (pending) return
     setPendingConfirm({
       title,
       description: [uiText("将对 {0} 执行此清理操作。", [mailbox.address]), note]
@@ -172,11 +180,8 @@ function CleanupSection({
         .join(" "),
       confirmText: destructive ? "确认清空" : "确认处理",
       destructive,
-      onConfirm: () => {
-        if (pending) return
-        onCleanup({ target, mailboxId: mailbox.id })
-        setPendingConfirm(null)
-      },
+      target,
+      review: cleanupScope(mailbox, stats, target),
     })
   }
   return (
@@ -192,7 +197,7 @@ function CleanupSection({
             detail={
               readInboxCount !== undefined ? uiText("{0} 封已读", [readInboxCount]) : undefined
             }
-            disabled={!mailbox || pending}
+            disabled={pending}
             onClick={() => confirmCleanup("archive-read-inbox", "归档已读收件箱？")}
           />
           <CleanupButton
@@ -200,7 +205,7 @@ function CleanupSection({
             title={uiText("清空垃圾邮件")}
             detail={spamCount !== undefined ? uiText("{0} 封邮件", [spamCount]) : undefined}
             danger
-            disabled={!mailbox || pending}
+            disabled={pending}
             onClick={() => confirmCleanup("empty-spam", "清空垃圾邮件？", true)}
           />
           <CleanupButton
@@ -208,7 +213,7 @@ function CleanupSection({
             title={uiText("清空回收站")}
             detail={trashCount !== undefined ? uiText("{0} 封邮件", [trashCount]) : undefined}
             danger
-            disabled={!mailbox || pending}
+            disabled={pending}
             onClick={() =>
               confirmCleanup(
                 "empty-trash",
@@ -221,16 +226,20 @@ function CleanupSection({
         </CardContent>
       </Card>
       <ConfirmDialog
-        open={!!pendingConfirm}
+        open={!!pendingConfirm && !stale}
         title={pendingConfirm?.title || ""}
         description={pendingConfirm?.description}
         confirmText={pendingConfirm?.confirmText || uiText("确认")}
         destructive={!!pendingConfirm?.destructive}
-        pending={pending}
+        confirmDisabled={pending}
         onOpenChange={(open) => {
           if (!open) setPendingConfirm(null)
         }}
-        onConfirm={() => pendingConfirm?.onConfirm()}
+        onConfirm={() => {
+          if (!pendingConfirm || stale || pending) return
+          onCleanup({ target: pendingConfirm.target, mailboxId: mailbox.id }, pendingConfirm.review)
+          setPendingConfirm(null)
+        }}
       />
     </div>
   )
@@ -268,13 +277,15 @@ function CleanupButton({
       <div
         className={cn(
           "shrink-0 rounded-lg p-2",
-          danger ? "bg-destructive/10 text-destructive" : "bg-stats-soft text-stats-strong"
+          danger
+            ? "bg-destructive/10 text-destructive dark:text-rose-300"
+            : "bg-stats-soft text-stats-strong"
         )}
       >
         {icon}
       </div>
       <div className="min-w-0">
-        <div className={cn("text-sm font-medium", danger && "text-destructive")}>
+        <div className={cn("text-sm font-medium", danger && "text-destructive dark:text-rose-300")}>
           {uiText(title)}
         </div>
         {detail && (

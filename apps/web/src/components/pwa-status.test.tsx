@@ -20,10 +20,7 @@ function setup(t: TestContext, online = true) {
   )
   Object.defineProperty(window, "isSecureContext", { configurable: true, value: true })
   Object.defineProperties(window.navigator, {
-    serviceWorker: {
-      configurable: true,
-      value: { register, getRegistration: async () => undefined },
-    },
+    serviceWorker: { configurable: true, value: { register } },
     onLine: { configurable: true, get: () => online },
   })
   t.after(async () => {
@@ -68,7 +65,7 @@ test("StrictMode mounts one manifest, one worker and updates live network status
   )
   assert.equal(
     document.head.querySelector('link[rel="apple-touch-icon"]')?.getAttribute("href"),
-    "/apple-touch-icon.png"
+    "/pwa-192.png"
   )
   assert.equal(app.status(), "")
   await app.connect(false)
@@ -79,8 +76,8 @@ test("StrictMode mounts one manifest, one worker and updates live network status
   assert.match(app.status()!, /已离线/)
   assert.equal(app.register.mock.callCount(), 1)
   assert.deepEqual(app.register.mock.calls[0].arguments, [
-    new URL("/service-worker.js", window.location.origin).href,
-    { scope: "/", updateViaCache: "none" },
+    "/service-worker.js",
+    { updateViaCache: "none" },
   ])
 })
 

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import { input } from "./setup.mjs"
-import { act, createElement, useState } from "react"
+import { act, createElement, Profiler, useState } from "react"
 import { createRoot } from "react-dom/client"
 const { RecipientInput } = await import("@/components/recipient-input")
 
@@ -9,7 +9,7 @@ const alice = { id: "alice", name: "Alice", email: "alice@example.org" }
 const alex = { id: "alex", name: "Alex", email: "alex@example.org" }
 const alan = { id: "alan", name: "Alan", email: "alan@example.org" }
 
-async function mount(t) {
+async function mount(t, onRender) {
   const root = createRoot(document.getElementById("root"))
   t.after(async () => {
     await act(async () => root.unmount())
@@ -23,7 +23,11 @@ async function mount(t) {
       createElement(RecipientInput, { contacts, value, onChange: setValue })
     )
   }
-  const render = (contacts) => act(async () => root.render(createElement(Form, { contacts })))
+  const render = (contacts) =>
+    act(async () => {
+      const form = createElement(Form, { contacts })
+      root.render(onRender ? createElement(Profiler, { id: "recipient", onRender }, form) : form)
+    })
   await render([alice, alex])
   const field = document.querySelector('input[role="combobox"]')
   await act(async () => field.focus())
@@ -166,17 +170,15 @@ test("arrow navigation keeps the selected contact visible across wraparound and 
   assert.equal(field.value, "Alice <alice@example.org>, ")
 })
 
-test("a middle suggestion excludes the following address and restores the caret before it", async (t) => {
-  const { field, key } = await mount(t)
-  await input(field, "al, alex@example.org")
-  await act(async () => {
-    field.setSelectionRange(2, 2)
-    field.dispatchEvent(new window.KeyboardEvent("keyup", { key: "ArrowLeft", bubbles: true }))
-  })
-  assert.equal(document.querySelectorAll('[role="option"]').length, 1)
-  assert.ok(document.querySelector('[role="option"]').textContent.includes(alice.email))
+test("typing commits once per change and pins the first suggestion across refreshes", async (t) => {
+  const renders = t.mock.fn()
+  const { field, render, key } = await mount(t, renders)
+  renders.mock.resetCalls()
+  for (const value of ["a", "al", "ale", "al"]) await input(field, value)
+  assert.equal(renders.mock.callCount(), 4)
+  await render([alan, alice, alex])
+  const selected = document.getElementById(field.getAttribute("aria-activedescendant"))
+  assert.ok(selected.textContent.includes(alex.email))
   await key("Enter")
-  assert.ok(field.value.includes(alice.email))
-  assert.equal(field.value.slice(field.selectionStart), ", alex@example.org")
-  assert.equal(field.selectionStart, field.selectionEnd)
+  assert.equal(field.value, "Alex <alex@example.org>, ")
 })

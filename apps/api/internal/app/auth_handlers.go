@@ -824,32 +824,16 @@ func (a *App) respondMePayload(w http.ResponseWriter, r *http.Request, user *Use
 	respondJSON(w, http.StatusOK, map[string]any{"user": u, "preferences": preferences})
 }
 
-// Lock the account before its session, after decoding the body. In particular,
-// a preference has no foreign key and must not reappear after an account purge.
-func (a *App) beginAccountSessionWrite(w http.ResponseWriter, r *http.Request) (*sql.Tx, lockedSession) {
-	ctx := r.Context()
-	tx, err := a.db.BeginTx(ctx, nil)
+// Lock in the same order as account changes. Preferences live outside the
+// users FK tree, so a write after account deletion could recreate orphan keys.
+func (a *App) beginProfileWrite(w http.ResponseWriter, r *http.Request) (*sql.Tx, lockedSession) {
+	tx, err := a.db.BeginTx(r.Context(), nil)
 	if err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to start transaction")
+		respondError(w, http.StatusInternalServerError, "failed to start profile update")
 		return nil, lockedSession{}
 	}
-	query := "SELECT 1 FROM users WHERE id=? AND disabled=0"
-	switch a.config().DBDriver {
-	case databaseDriverMySQL, databaseDriverPostgres:
-		query += " FOR UPDATE"
-	}
-	userID := currentUser(r).ID
-	var found int
-	if err := tx.QueryRowContext(ctx, query, userID).Scan(&found); err != nil {
-		tx.Rollback()
-		if errors.Is(err, sql.ErrNoRows) {
-			respondExpiredSession(w)
-		} else {
-			respondError(w, http.StatusInternalServerError, "failed to load user")
-		}
-		return nil, lockedSession{}
-	}
-	session, ok := a.requireLockedSessionTx(w, r, tx, userID)
+	id := currentUser(r).ID
+	_, session, ok := a.requireSessionActorTx(w, r, tx, id, "")
 	if !ok {
 		tx.Rollback()
 		return nil, lockedSession{}
@@ -873,13 +857,17 @@ func (a *App) handleUpdatePreferences(w http.ResponseWriter, r *http.Request) {
 	if tx == nil {
 		return
 	}
+	tx, session := a.beginProfileWrite(w, r)
+	if tx == nil {
+		return
+	}
 	defer tx.Rollback()
 	driver := a.config().DBDriver
 	column := keyColumnSQL(driver)
 	query := upsertSQL(driver, "INSERT INTO system_settings("+column+",value,updated_at) VALUES(?,?,?)", "("+column+")",
 		"value=excluded.value,updated_at=excluded.updated_at", "value=VALUES(value),updated_at=VALUES(updated_at)")
 	now := a.now().UTC().Format(time.RFC3339Nano)
-	_, err := tx.ExecContext(r.Context(), query, userPreferenceShowRemoteImagesKey(currentUser(r).ID), strconv.FormatBool(*req.ShowRemoteImages), now)
+	_, err := tx.ExecContext(r.Context(), query, userPreferenceShowRemoteImagesKey(currentUser(r).ID), value, now)
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to update preferences")
 		return
@@ -892,7 +880,6 @@ func (a *App) handleUpdatePreferences(w http.ResponseWriter, r *http.Request) {
 	if !a.commitSessionWrite(w, tx, session, "failed to update preferences") {
 		return
 	}
-	respondJSON(w, http.StatusOK, map[string]any{"preferences": preferences})
 }
 
 func (a *App) handleUpdateProfile(w http.ResponseWriter, r *http.Request) {
@@ -917,7 +904,7 @@ func (a *App) handleUpdateProfile(w http.ResponseWriter, r *http.Request) {
 		badRequest(w, errors.New("显示名称不能超过 80 个字符"))
 		return
 	}
-	tx, session := a.beginAccountSessionWrite(w, r)
+	tx, session := a.beginProfileWrite(w, r)
 	if tx == nil {
 		return
 	}
@@ -943,6 +930,23 @@ func (a *App) handleUpdateProfile(w http.ResponseWriter, r *http.Request) {
 	}
 	updated.AvatarURL = a.userAvatarURL(updated.ID)
 	respondJSON(w, http.StatusOK, map[string]any{"user": updated, "preferences": preferences})
+}
+
+// Check the final state under the account lock. A successful UPDATE can
+// still skip a mailbox, leaving the old password usable after recovery.
+// An account without mailboxes is valid for self-service and admin resets.
+func verifyPasswordChangeTx(ctx context.Context, tx *sql.Tx, userID, hash string) (int64, error) {
+	var total, matched int64
+	err := tx.QueryRowContext(ctx, `SELECT COUNT(m.id),COUNT(CASE WHEN m.password_hash=u.password_hash THEN 1 END)
+ FROM users u LEFT JOIN mailboxes m ON m.user_id=u.id
+ WHERE u.id=? AND u.password_hash=? GROUP BY u.id`, userID, hash).Scan(&total, &matched)
+	if err != nil {
+		return 0, err
+	}
+	if total != matched {
+		return 0, errors.New("incomplete mailbox password update")
+	}
+	return total, nil
 }
 
 func (a *App) handleChangePassword(w http.ResponseWriter, r *http.Request) {
@@ -1042,6 +1046,10 @@ func (a *App) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 	// 失败计数必须与密码在同一事务里提交：否则密码没改成功，账户锁定计数却被清掉。
 	if err := clearLoginAccountFailures(r.Context(), tx, user.Email); err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to clear reauthentication failures")
+		return
+	}
+	if _, err := verifyPasswordChangeTx(r.Context(), tx, user.ID, string(newHash)); err != nil {
+		respondError(w, http.StatusInternalServerError, "failed to verify password update")
 		return
 	}
 	if !a.commitSessionWrite(w, tx, session, "failed to save password") {

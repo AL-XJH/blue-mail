@@ -1,5 +1,5 @@
 import * as React from "react"
-import { Node } from "@tiptap/core"
+import { Node, type EditorOptions } from "@tiptap/core"
 import { Fragment, Slice, type ResolvedPos } from "@tiptap/pm/model"
 import { closeHistory, redoDepth, undoDepth } from "@tiptap/pm/history"
 import { type Editor, EditorContent, useEditor, useEditorState } from "@tiptap/react"
@@ -33,7 +33,7 @@ import {
   Undo2,
   X,
 } from "lucide-react"
-import { uiText, useLanguage as useUiLanguage } from "@/lib/language"
+import { type Language, uiText, useLanguage as useUiLanguage } from "@/lib/language"
 import type { Mailbox } from "@/lib/api"
 import { MAX_ATTACHMENT_COUNT, MAX_TOTAL_ATTACHMENT_BYTES } from "@/lib/mail-size"
 import { cn, formatBytes } from "@/lib/utils"
@@ -63,6 +63,7 @@ import {
   normalizeInsertUrl,
   selectedImageAttributes,
 } from "@/lib/composer-helpers"
+import { attachmentPreviewPolicy } from "@/lib/mail-attachment-preview"
 import { applyComposeLink } from "@/lib/compose-link"
 import { editableQuoteClass } from "@/lib/compose-draft-body"
 import {
@@ -71,8 +72,10 @@ import {
   activeToolClass,
   ComposerDialogHeading,
   ComposerSkeleton,
+  composerToolbarClass,
+  FormatToolbarSkeleton,
   InsertContentDialog,
-  RenameAttachmentDialog,
+  TemplateDialog,
   ToolbarButton,
   ToolbarTextButton,
 } from "@/components/mail-composer-parts"
@@ -82,7 +85,6 @@ const MailHtmlFrame = React.lazy(() =>
 )
 const FormatToolbar = React.lazy(() => import("@/components/mail-composer-format"))
 const ScheduleDialog = React.lazy(() => import("@/components/mail-composer-schedule"))
-const TemplateDialog = React.lazy(() => import("@/lib/compose-template-dialog"))
 
 function plainTextSlice(text: string, context: ResolvedPos, marks = context.marks()) {
   const { schema } = context.parent.type
@@ -121,6 +123,45 @@ function readScheduleCard(element: HTMLElement) {
     attrs[field[0]] = row.textContent.slice(label.length)
   }
   return attrs.time && attrs.duration && attrs.reminder && attrs.repeat ? attrs : false
+}
+
+const AttachmentPreviewContent = React.lazy(() =>
+  import("@/components/mail-attachment").then(({ AttachmentPreviewContent }) => ({
+    default: AttachmentPreviewContent,
+  }))
+)
+
+function ComposeFilePreview({ file }: { file: File }) {
+  const [selected, setSelected] = React.useState<File>()
+  const { previewable, tooLarge } = attachmentPreviewPolicy(file)
+  if (!previewable || tooLarge) return null
+  return (
+    <Dialog open={selected === file} onOpenChange={(open) => setSelected(open ? file : undefined)}>
+      <DialogTrigger asChild>
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon"
+          className="size-6 shrink-0"
+          title={uiText("预览附件")}
+          aria-label={uiText("预览附件 {0}", [file.name])}
+        >
+          <Eye />
+        </Button>
+      </DialogTrigger>
+      {selected === file && (
+        <React.Suspense
+          fallback={
+            <DialogContent aria-describedby={undefined}>
+              <DialogTitle>{uiText("正在加载附件…")}</DialogTitle>
+            </DialogContent>
+          }
+        >
+          <AttachmentPreviewContent source={file} />
+        </React.Suspense>
+      )}
+    </Dialog>
+  )
 }
 
 const ScheduleCardNode = Node.create({
@@ -172,6 +213,74 @@ const ScheduleCardNode = Node.create({
   },
 })
 
+// Tiptap 逐项比较扩展及配置引用，变化时会重设 ProseMirror 视图。
+// 每个编辑器单独创建配置，工具栏和附件变化复用它，事件回调仍由 useEditor 更新。
+function composerOptions(
+  language: Language
+): Pick<EditorOptions, "extensions" | "parseOptions" | "editorProps"> {
+  return {
+    extensions: [
+      StarterKit.configure({
+        link: false,
+        blockquote: { HTMLAttributes: { class: editableQuoteClass } },
+      }),
+      TextStyle,
+      Color,
+      BackgroundColor,
+      FontFamily,
+      FontSize,
+      LinkExtension.configure({
+        openOnClick: false,
+        enableClickSelection: true,
+        HTMLAttributes: { target: "_blank", rel: "noopener noreferrer" },
+      }),
+      ImageExtension.configure({
+        allowBase64: true,
+        HTMLAttributes: { style: "max-width:100%;height:auto;border-radius:8px;margin:12px 0;" },
+      }),
+      TextAlign.configure({ types: ["heading", "paragraph", "bulletList", "orderedList"] }),
+      Placeholder.configure({ placeholder: () => uiText("输入正文") }),
+      ScheduleCardNode,
+    ],
+    parseOptions: { preserveWhitespace: true },
+    editorProps: {
+      attributes: {
+        class:
+          "mail-html min-h-[240px] min-w-0 flex-1 overflow-y-auto px-4 py-4 text-base leading-7 outline-none sm:min-h-[280px] sm:px-6 sm:py-5",
+        "aria-label": uiText("正文", [], language),
+      },
+      // 外部拖放和粘贴共用 ProseMirror 的 HTML 解析入口。内部拖动直接移动节点。
+      transformPastedHTML(html) {
+        const container = new DOMParser().parseFromString(
+          sanitizeComposerHtml(html),
+          "text/html"
+        ).body
+        container.querySelectorAll("img").forEach((img) => {
+          const src = (img.getAttribute("src") || "").trim().toLowerCase()
+          if (!src.startsWith("data:") && !src.startsWith("cid:") && !src.startsWith("blob:"))
+            img.remove()
+        })
+        container.querySelectorAll("[srcset]").forEach((el) => el.removeAttribute("srcset"))
+        // 禁止从剪贴板元数据重新构造已经移除的节点属性。
+        container
+          .querySelectorAll("[data-pm-slice]")
+          .forEach((el) => el.removeAttribute("data-pm-slice"))
+        return container.innerHTML
+      },
+      // 默认解析器把多个连续换行当成一个分段符。按行构造正文节点，保留
+      // 空行和缩进，纯文本中的尖括号始终按字面量处理。
+      clipboardTextParser: (text, context) => plainTextSlice(text, context),
+      handlePaste(view, event, slice) {
+        if (slice.size) return false
+        // 空切片会删除选区。只剩被过滤的图片时优先使用纯文本，仍为空则保留原文。
+        const text = event.clipboardData?.getData("text/plain")
+        if (text && event.clipboardData?.getData("text/html")) view.pasteText(text)
+        return true
+      },
+    },
+  }
+}
+
 // 仅读取历史栈是否为空。选区和格式变化不应重绘附件、引用或整个编辑器。
 function historyButtons({ editor }: { editor: Editor }) {
   return { canUndo: undoDepth(editor.state) > 0, canRedo: redoDepth(editor.state) > 0 }
@@ -201,6 +310,7 @@ function HistoryButtons({ editor }: { editor: Editor }) {
 
 export const MailBodyComposer = React.memo(function MailBodyComposer({
   templateMailbox,
+  onFillSubject,
   currentDraftId,
   defaultValue,
   initialDraftBody,
@@ -225,6 +335,7 @@ export const MailBodyComposer = React.memo(function MailBodyComposer({
   onUndoFileRemoval,
 }: {
   templateMailbox?: Mailbox
+  onFillSubject?: (subject: string) => void
   currentDraftId?: string
   defaultValue: string
   /** Editable body already sanitized by the compose dialog. */
@@ -278,70 +389,13 @@ export const MailBodyComposer = React.memo(function MailBodyComposer({
     }
   }, [defaultValue, initialDraftBody])
   const lastDefaultRef = React.useRef(initialBody)
+  const options = React.useMemo(() => composerOptions(composerLanguage), [composerLanguage])
   const editor = useEditor({
     // 等 React 提交后再创建编辑器。首次加载时渲染可能被丢弃，提前创建会
     // 重复解析整份草稿，并让废弃实例的 onCreate 回写正文。
     immediatelyRender: false,
-    extensions: [
-      StarterKit.configure({
-        link: false,
-        blockquote: { HTMLAttributes: { class: editableQuoteClass } },
-      }),
-      TextStyle,
-      Color,
-      BackgroundColor,
-      FontFamily,
-      FontSize,
-      LinkExtension.configure({
-        openOnClick: false,
-        enableClickSelection: true,
-        HTMLAttributes: { target: "_blank", rel: "noopener noreferrer" },
-      }),
-      ImageExtension.configure({
-        allowBase64: true,
-        HTMLAttributes: { style: "max-width:100%;height:auto;border-radius:8px;margin:12px 0;" },
-      }),
-      TextAlign.configure({ types: ["heading", "paragraph", "bulletList", "orderedList"] }),
-      Placeholder.configure({ placeholder: () => uiText("输入正文") }),
-      ScheduleCardNode,
-    ],
+    ...options,
     content: initialBody,
-    parseOptions: { preserveWhitespace: true },
-    editorProps: {
-      attributes: {
-        class:
-          "mail-html min-h-[240px] min-w-0 flex-1 overflow-y-auto px-4 py-4 text-base leading-7 outline-none sm:min-h-[280px] sm:px-6 sm:py-5",
-        "aria-label": uiText("正文"),
-      },
-      // 外部拖放和粘贴共用 ProseMirror 的 HTML 解析入口。内部拖动直接移动节点。
-      transformPastedHTML(html) {
-        const container = new DOMParser().parseFromString(
-          sanitizeComposerHtml(html),
-          "text/html"
-        ).body
-        container.querySelectorAll("img").forEach((img) => {
-          const src = (img.getAttribute("src") || "").trim().toLowerCase()
-          if (!src.startsWith("data:") && !src.startsWith("cid:") && !src.startsWith("blob:"))
-            img.remove()
-        })
-        container.querySelectorAll("[srcset]").forEach((el) => el.removeAttribute("srcset"))
-        // 禁止从剪贴板元数据重新构造已经移除的节点属性。
-        container
-          .querySelectorAll("[data-pm-slice]")
-          .forEach((el) => el.removeAttribute("data-pm-slice"))
-        return container.innerHTML
-      },
-      // 默认解析器把多个连续换行当成一个分段符。按行构造正文节点，保留
-      // 空行和缩进，纯文本中的尖括号始终按字面量处理。
-      clipboardTextParser: (text, context) => plainTextSlice(text, context),
-      handlePaste(view, event, slice) {
-        if (slice.size) return false
-        // 空切片会删除选区。只剩被过滤的图片时优先使用纯文本，仍为空则保留原文。
-        const text = event.clipboardData?.getData("text/plain")
-        if (text && event.clipboardData?.getData("text/html")) view.pasteText(text)
-        return true
-      },
-    },
     onCreate({ editor }) {
       const next = composerValueFromEditor(editor)
       onChange(next)
@@ -358,15 +412,6 @@ export const MailBodyComposer = React.memo(function MailBodyComposer({
 
   React.useEffect(() => {
     if (!editor || editor.isDestroyed) return
-    editor.setOptions({
-      editorProps: {
-        ...editor.options.editorProps,
-        attributes: {
-          ...(editor.options.editorProps.attributes as Record<string, string>),
-          "aria-label": uiText("正文"),
-        },
-      },
-    })
     editor.view.dispatch(editor.state.tr.setMeta("language", composerLanguage))
   }, [editor, composerLanguage])
 
@@ -469,7 +514,6 @@ export const MailBodyComposer = React.memo(function MailBodyComposer({
     editor.view.dispatch(tr.scrollIntoView())
     // 插入后的第一笔键入也应能独立撤销。
     editor.view.dispatch(closeHistory(editor.state.tr))
-    editor.commands.focus()
     return true
   }
 
@@ -490,9 +534,9 @@ export const MailBodyComposer = React.memo(function MailBodyComposer({
         className="hidden"
         onChange={handlePickedFiles}
       />
-      <div className="flex min-h-12 shrink-0 items-center gap-0.5 overflow-x-auto border-b bg-background px-2 py-2 sm:gap-1 sm:px-5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+      <div className={composerToolbarClass}>
         <HistoryButtons editor={editor} />
-        <Separator orientation="vertical" className="mx-0.5 h-5 shrink-0 sm:mx-2" />
+        <Separator orientation="vertical" className="mx-0.5 h-5 shrink-0 md:mx-2" />
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
             <Button
@@ -591,7 +635,7 @@ export const MailBodyComposer = React.memo(function MailBodyComposer({
           active={formatOpen}
           onClick={() => setFormatOpen((value) => !value)}
         />
-        <Separator orientation="vertical" className="mx-0.5 h-5 shrink-0 sm:mx-2" />
+        <Separator orientation="vertical" className="mx-0.5 h-5 shrink-0 md:mx-2" />
         <div className="ml-auto flex shrink-0 items-center gap-0.5 sm:gap-1">
           <ToolbarTextButton
             label={uiText("预览")}
@@ -608,18 +652,7 @@ export const MailBodyComposer = React.memo(function MailBodyComposer({
         </div>
       </div>
       {formatOpen && (
-        <React.Suspense
-          fallback={
-            <div
-              className="flex min-h-12 shrink-0 gap-2 border-b bg-muted/45 px-3 py-2 sm:px-6"
-              aria-busy="true"
-            >
-              <Skeleton className="h-8 w-28" />
-              <Skeleton className="h-8 w-20" />
-              <Skeleton className="h-8 w-32" />
-            </div>
-          }
-        >
+        <React.Suspense fallback={<FormatToolbarSkeleton />}>
           <FormatToolbar editor={editor} />
         </React.Suspense>
       )}
@@ -662,7 +695,11 @@ export const MailBodyComposer = React.memo(function MailBodyComposer({
             )}
           </div>
           <div className="max-h-[360px] overflow-y-auto overflow-x-hidden border-t border-border/70 bg-white px-2 py-2 sm:px-4">
-            <React.Suspense fallback={<Skeleton className="min-h-[60px]" aria-busy="true" />}>
+            <React.Suspense
+              fallback={
+                <Skeleton className="min-h-[60px] motion-reduce:animate-none!" aria-busy="true" />
+              }
+            >
               <MailHtmlFrame
                 key={quotedHtml.slice(0, 64)}
                 bodyHtml={quotedHtml}
@@ -693,9 +730,6 @@ export const MailBodyComposer = React.memo(function MailBodyComposer({
       {(files.length > 0 || removedFiles) && (
         <ComposeAttachments
           files={files}
-          maxAttachmentBytes={maxAttachmentBytes}
-          messageSizeWarning={messageSizeWarning}
-          onRenameFile={onRenameFile}
           onReplaceFile={onReplaceFile}
           replacement={replacement}
           removedFiles={removedFiles}
@@ -704,16 +738,18 @@ export const MailBodyComposer = React.memo(function MailBodyComposer({
         />
       )}
       {templateTarget && (
-        <React.Suspense fallback={null}>
-          <TemplateDialog
-            key={templateMailbox?.id ?? ""}
-            mailbox={templateMailbox}
-            currentDraftId={currentDraftId}
-            replacing={!templateTarget.selection.empty}
-            onInsert={insertTemplate}
-            onClose={() => setTemplateTarget(undefined)}
-          />
-        </React.Suspense>
+        <TemplateDialog
+          key={templateMailbox?.id ?? ""}
+          mailbox={templateMailbox}
+          onFillSubject={onFillSubject}
+          currentDraftId={currentDraftId}
+          replacing={!templateTarget.selection.empty}
+          onInsert={insertTemplate}
+          onClose={() => {
+            setTemplateTarget(undefined)
+            editor.commands.focus()
+          }}
+        />
       )}
       <InsertContentDialog
         state={insertDialog}
@@ -738,7 +774,14 @@ export const MailBodyComposer = React.memo(function MailBodyComposer({
               直接 innerHTML 会把样式作用到整个应用（伪装登录框）。 */}
           <div className="max-h-[60vh] min-w-0 overflow-y-auto rounded-lg border bg-white p-2 sm:p-4">
             {previewHtml !== null && (
-              <React.Suspense fallback={<Skeleton className="min-h-[240px]" aria-busy="true" />}>
+              <React.Suspense
+                fallback={
+                  <Skeleton
+                    className="min-h-[240px] motion-reduce:animate-none!"
+                    aria-busy="true"
+                  />
+                }
+              >
                 <MailHtmlFrame
                   bodyHtml={sanitizeComposerHtml(previewHtml + (quotedHtml || "")) || "<p></p>"}
                   bodyText={stripHtml(previewHtml)}
@@ -767,7 +810,7 @@ function AttachmentAlert({ children }: { children: React.ReactNode }) {
 
 function AttachmentFilename({ file }: { file: File }) {
   return (
-    <bdi className="min-w-0 max-w-48 truncate" title={file.name}>
+    <bdi className="min-w-0 flex-1 truncate text-[13px] font-medium" title={file.name}>
       {file.name}
     </bdi>
   )
@@ -781,10 +824,7 @@ const ComposeAttachmentName = React.lazy(() =>
 )
 
 const ComposeAttachments = React.memo(function ComposeAttachments({
-  maxAttachmentBytes,
-  messageSizeWarning,
   files,
-  onRenameFile,
   onReplaceFile,
   replacement,
   removedFiles,
@@ -792,9 +832,6 @@ const ComposeAttachments = React.memo(function ComposeAttachments({
   onUndoFileRemoval,
 }: {
   files: File[]
-  maxAttachmentBytes: number
-  messageSizeWarning?: string
-  onRenameFile: (index: number, file: File, name: string) => boolean
   onReplaceFile?: (index: number, replacement: File) => boolean
   replacement?: File
   removedFiles?: File[]
@@ -870,24 +907,30 @@ const ComposeAttachments = React.memo(function ComposeAttachments({
           </Button>
         )}
       </div>
-      {!!files.length && messageSizeWarning && (
-        <p role="status" className="mb-2 text-xs text-destructive">
-          {messageSizeWarning}
-        </p>
-      )}
       {removedFiles && (
-        <div className="mb-2 flex items-center justify-between gap-2 rounded-md border border-brand/15 bg-brand-soft px-2 py-1 text-xs">
-          <span className="min-w-0 truncate text-muted-foreground" role="status">
+        <div className="mb-2 flex items-center justify-between gap-2 rounded-lg border border-brand/20 bg-brand-soft px-2.5 py-1.5 text-xs leading-5">
+          <span
+            className="flex min-w-0 flex-col text-brand-strong sm:flex-row sm:items-center sm:gap-2"
+            role="status"
+          >
             {removedFiles.length === 1 ? (
               <>
-                {uiText(replacement ? "已替换附件" : "已移除附件")}{" "}
-                <bdi title={removedFiles[0].name}>{removedFiles[0].name}</bdi>
-                {replacement && (
-                  <>
-                    {" "}
-                    → <bdi title={replacement.name}>{replacement.name}</bdi>
-                  </>
-                )}
+                <span className="shrink-0 font-medium">
+                  {uiText(replacement ? "已替换附件" : "已移除附件")}
+                </span>
+                <span className="flex min-w-0 items-center gap-1.5 text-foreground">
+                  <bdi className="truncate" title={removedFiles[0].name}>
+                    {removedFiles[0].name}
+                  </bdi>
+                  {replacement && (
+                    <>
+                      <span className="shrink-0 text-brand-strong">→</span>
+                      <bdi className="truncate font-medium" title={replacement.name}>
+                        {replacement.name}
+                      </bdi>
+                    </>
+                  )}
+                </span>
               </>
             ) : (
               uiText("已移除 {0} 个附件", [removedFiles.length])
@@ -909,29 +952,19 @@ const ComposeAttachments = React.memo(function ComposeAttachments({
           </Button>
         </div>
       )}
-      <div className="flex flex-wrap gap-2">
+      <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,18rem),1fr))] gap-2">
         {files.map((file, index) => (
           <Badge
             key={`${file.name}-${file.size}-${index}`}
             variant="outline"
-            className="h-10 min-w-0 max-w-full gap-2 rounded-lg bg-card pr-1 pl-2.5 font-normal shadow-[var(--control-shadow)] focus-within:border-brand/50 hover:border-brand/30"
+            className="h-11 min-w-0 gap-1 rounded-lg border-border bg-card pr-1 pl-2.5 font-normal shadow-[var(--control-shadow)] hover:border-brand/30 focus-within:border-brand/50 focus-within:shadow-[var(--control-shadow-hover)]"
           >
             <React.Suspense fallback={<AttachmentFilename file={file} />}>
-              <ComposeAttachmentName file={file} />
+              <ComposeAttachmentName file={file} files={files} index={index} />
             </React.Suspense>
-            {maxAttachmentBytes > 0 && file.size > maxAttachmentBytes ? (
-              <span className="shrink-0 tabular-nums text-destructive">
-                {uiText("{0} · 超限", [formatBytes(file.size)])}
-              </span>
-            ) : (
-              <span className="shrink-0 tabular-nums text-muted-foreground">
-                {formatBytes(file.size)}
-              </span>
-            )}
-            <RenameAttachmentDialog
-              file={file}
-              onRename={(name) => onRenameFile(index, file, name)}
-            />
+            <span className="mx-1 shrink-0 tabular-nums text-muted-foreground">
+              {formatBytes(file.size)}
+            </span>
             {onReplaceFile && (
               <Button
                 type="button"

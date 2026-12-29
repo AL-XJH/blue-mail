@@ -258,6 +258,9 @@ func BenchmarkVerificationScan(b *testing.B) {
 	for _, tc := range []struct{ name, subject, body string }{
 		{"newsletter", "Activity 2026", strings.Repeat("This week 2026 brings more news and releases.\r\n", 200)},
 		{"no_digits", "Weekly update", strings.Repeat("No announcements this week.\n", 320)},
+		{"dated_subject", "Weekly update 2026", strings.Repeat("No announcements this week.\n", 250)},
+		{"fullwidth_punctuation", "通知", strings.Repeat("您的订单已经送达，请确认收货。\n", 400)},
+		{"subject_code", "验证码：１２３４５６", strings.Repeat("您好，请确认是否由您本人操作。\n", 400)},
 		{"early_code", "Sign in", "Verification code: 583921\r\n" + strings.Repeat("Footer\r\n", 1000)},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
@@ -336,6 +339,25 @@ func TestVerificationCodeKeepsAddressAndURLDigitsOutOfBadges(t *testing.T) {
 		if got := extractVerificationCode("", tc.body); got != tc.want {
 			t.Errorf("%q got %q want %q", tc.body, got, tc.want)
 		}
+	}
+}
+
+func TestVerificationCodeFullWidthDigitDetection(t *testing.T) {
+	for _, text := range []string{"通知，确认：", "／：", "\xef\xbc", "\xef\xbc\x9a"} {
+		if hasFullWidthDigit(text) {
+			t.Errorf("false digit in %q", text)
+		}
+	}
+	for r := '０'; r <= '９'; r++ {
+		if !hasFullWidthDigit("通知，确认：" + string(r)) {
+			t.Errorf("missed %q", r)
+		}
+	}
+	if got := extractVerificationCode("验证码：９８７６５４", strings.Repeat("订单，请确认。\n", 400)); got != "987654" {
+		t.Errorf("subject fallback=%q", got)
+	}
+	if got := extractVerificationCode("验证码：９８７６５４", "请确认，验证码：\n０１２３４５"); got != "012345" {
+		t.Errorf("body priority=%q", got)
 	}
 }
 

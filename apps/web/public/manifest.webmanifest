@@ -3,7 +3,6 @@
   "name": "BlueMail 邮箱",
   "short_name": "BlueMail",
   "lang": "zh-CN",
-  "description": "收发和管理邮件",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",

@@ -1,5 +1,6 @@
 import { MAX_SEARCH_QUERY_LENGTH } from "./mail-pagination"
 import { extractAddress, readerAddressInput } from "./mail-format"
+import { parseRuleSizeBytes } from "./rule-size"
 
 // 只用真实 From 地址，避免把姓名、Reply-To
 // 或截断后的地址作为另一个人的搜索词。
@@ -59,6 +60,18 @@ export function mailSearchPattern(query: string) {
   return term ? new RegExp(escapeLiteral(term), "giu") : undefined
 }
 
+export const mailSizeFields = [
+  "larger",
+  "smaller",
+  "attachment-larger",
+  "attachment-smaller",
+] as const
+
+// 大小与邮件规则共用 1024 进制和 int64 边界，但搜索词里的 BOM 不是空白。
+export function mailSearchSizeBytes(value: string) {
+  return value.includes("\uFEFF") ? null : parseRuleSizeBytes(value)
+}
+
 // webmailSearchFilter 会把无效条件（含前导减号）当作普通搜索词。
 // 仅对有效的元数据条件跳过高亮和正文查找，不改写传给服务端的查询。
 export function metadataFilter(field: string, value: string) {
@@ -93,13 +106,8 @@ export function metadataFilter(field: string, value: string) {
     case "larger":
     case "smaller":
     case "attachment-larger":
-    case "attachment-smaller": {
-      const size = /^([+-]?\d+)\p{White_Space}*([kmg]?)b?$/iu.exec(value)
-      if (!size) return false
-      const unit = ["", "k", "m", "g"].indexOf(size[2].toLowerCase())
-      const bytes = BigInt(size[1]) * 1024n ** BigInt(unit)
-      return bytes >= 0n && bytes <= 0x7fffffffffffffffn
-    }
+    case "attachment-smaller":
+      return mailSearchSizeBytes(value) !== null
     case "message-id": {
       const id = value.startsWith("<") && value.endsWith(">") ? value.slice(1, -1) : value
       return !/[<>,;\p{White_Space}\p{Cc}]/u.test(id) && /^[^@]+@[^@]+$/.test(id)
@@ -131,8 +139,12 @@ export function calendarDate(value: string) {
 
 function listTerms(query: string) {
   const terms = {
+    showSize: false,
     plain: [] as string[],
     sender: [] as string[],
+    to: [] as string[],
+    cc: [] as string[],
+    bcc: [] as string[],
     subject: [] as string[],
     body: [] as string[],
   }
@@ -143,7 +155,14 @@ function listTerms(query: string) {
       const field = token.slice(excluded ? 1 : 0, colon).toLowerCase()
       const value = unquote(token.slice(colon + 1))
       if (value) {
-        if (metadataFilter(field, value)) continue
+        if (!excluded) {
+          if (field === "participant" || field === "to") terms.to.push(value)
+          if (field === "cc" || field === "bcc") terms[field].push(value)
+        }
+        if (metadataFilter(field, value)) {
+          if (mailSizeFields.some((name) => name === field)) terms.showSize = true
+          continue
+        }
         if (field === "from" || field === "participant") {
           if (!excluded) terms.sender.push(value)
           continue
@@ -173,21 +192,39 @@ export function mailBodyFindTerm(query: string, structured: boolean) {
 }
 
 export function mailListPatterns(query: string, structured: boolean) {
+  const { sender, subject, snippet } = mailListPresentation(query, structured)
+  return { sender, subject, snippet }
+}
+
+function pattern(terms: string[]) {
+  if (!terms.length) return
+  // 同一起点优先完整短语，避免短词遮住长词。
+  const literals = [...new Set(terms)].sort((a, b) => b.length - a.length)
+  return new RegExp(literals.map(escapeLiteral).join("|"), "giu")
+}
+
+// 本地 to: 与 participant: 都覆盖抄送和密送，cc: 和 bcc: 只查各自的列。
+export function mailRecipientPatterns(query: string) {
+  const recipients = listTerms(query)
+  const common = [...recipients.plain, ...recipients.to]
+  const to = pattern(common)
+  return {
+    to,
+    cc: recipients.cc.length ? pattern([...common, ...recipients.cc]) : to,
+    bcc: recipients.bcc.length ? pattern([...common, ...recipients.bcc]) : to,
+  }
+}
+
+export function mailListPresentation(query: string, structured: boolean) {
   // 直连 IMAP 不支持 Webmail 字段，保留空格和引号。
   if (!structured) {
     const literal = mailSearchPattern(query)
-    return { sender: literal, subject: literal, snippet: literal }
+    return { sender: literal, subject: literal, snippet: literal, showSize: false }
   }
-  const { plain, sender, subject, body } = listTerms(query)
-  function pattern(terms: string[]) {
-    if (!terms.length) return
-    // 同一起点优先完整短语，避免短词遮住长词。每页只编译一次。
-    const literals = [...new Set(terms)].sort((a, b) => b.length - a.length)
-    return new RegExp(literals.map(escapeLiteral).join("|"), "giu")
-  }
+  const { plain, sender, subject, body, showSize } = listTerms(query)
   const common = pattern(plain)
   const combine = (terms: string[]) => (terms.length ? pattern([...plain, ...terms]) : common)
-  return { sender: combine(sender), subject: combine(subject), snippet: combine(body) }
+  return { sender: combine(sender), subject: combine(subject), snippet: combine(body), showSize }
 }
 
 // 每个邮件页持有自己的搜索框。输入框订阅完整文本，列表只需要知道请求词和

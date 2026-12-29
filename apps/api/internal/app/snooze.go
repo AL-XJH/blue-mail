@@ -47,24 +47,6 @@ func (a *App) migrateSnoozes(ctx context.Context) error {
 			return err
 		}
 	}
-	// Upgrade a database opened by the initial trigger-based implementation.
-	var hasUID bool
-	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pragma_table_info('message_snoozes') WHERE name='folder_uid')`).Scan(&hasUID); err != nil {
-		return err
-	}
-	if !hasUID {
-		for _, statement := range []string{
-			"DROP TRIGGER IF EXISTS snoozes_move",
-			"DROP TRIGGER IF EXISTS snoozes_transfer",
-			"ALTER TABLE message_snoozes ADD COLUMN folder_uid INTEGER NOT NULL DEFAULT 0",
-			`UPDATE message_snoozes AS s SET folder_uid=m.imap_uid FROM messages m
-			 WHERE m.id=s.message_id AND m.mailbox_id=s.mailbox_id AND m.folder_id=s.folder_id`,
-		} {
-			if _, err := tx.ExecContext(ctx, statement); err != nil {
-				return err
-			}
-		}
-	}
 	// Each schedule has its own version, even after cancellation and
 	// recreation at the same deadline. Preserve legacy UIDs and retry state.
 	var hasVersion bool
@@ -364,12 +346,16 @@ func (a *App) restoreSnoozeIfVersion(ctx context.Context, userID, id string, cut
 	var target, name, role string
 	err = tx.QueryRowContext(ctx, `SELECT id,name,role FROM folders f WHERE id=? AND mailbox_id=?
 	 AND NOT EXISTS (SELECT 1 FROM external_imap_folder_states fs WHERE fs.local_folder_id=f.id)`, original, mailboxID).Scan(&target, &name, &role)
-	if errors.Is(err, sql.ErrNoRows) || (err == nil && !snoozeSourceAllowed(name, role)) {
-		err = tx.QueryRowContext(ctx, `SELECT id FROM folders WHERE mailbox_id=? AND lower(name)='inbox'`, mailboxID).Scan(&target)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && (target == folderID || !snoozeSourceAllowed(name, role))) {
+		err = tx.QueryRowContext(ctx, `SELECT id FROM folders f WHERE mailbox_id=? AND lower(name)='inbox' AND id<>?
+		 AND NOT EXISTS (SELECT 1 FROM external_imap_folder_states fs WHERE fs.local_folder_id=f.id)`, mailboxID, folderID).Scan(&target)
 	}
 	if errors.Is(err, sql.ErrNoRows) {
+		// The original folder and Inbox can both be unavailable. A worker
+		// must yield its batch slot even when no move could be attempted.
 		if !cutoff.IsZero() {
-			if err := checkSnoozeWrite(tx.ExecContext(ctx, "UPDATE message_snoozes SET next_attempt_at=MAX(wake_at,?) WHERE message_id=? AND version=?", queueTimestamp(now.Add(time.Minute)), id, version)); err != nil {
+			if err := checkSnoozeWrite(tx.ExecContext(ctx, `UPDATE message_snoozes SET next_attempt_at=? WHERE message_id=? AND version=?`,
+				queueTimestamp(now.Add(time.Minute)), id, version)); err != nil {
 				return "", err
 			}
 			if err := tx.Commit(); err != nil {
@@ -395,13 +381,33 @@ func (a *App) restoreSnoozeIfVersion(ctx context.Context, userID, id string, cut
 		defer cancel()
 		// Keep the displayed deadline. Back off failed moves so a batch of
 		// inaccessible files cannot starve subsequent reminders.
-		nextAttempt := ""
-		if !cutoff.IsZero() {
-			nextAttempt = queueTimestamp(a.now().Add(time.Minute))
-		}
 		_, releaseErr := a.db.ExecContext(cleanup, `UPDATE message_snoozes SET lease_until='',next_attempt_at=MAX(wake_at,?)
-		 WHERE message_id=? AND user_id=? AND lease_until=? AND version=?`, nextAttempt, id, userID, lease, version)
+		 WHERE message_id=? AND user_id=? AND lease_until=? AND version=?`, queueTimestamp(a.now().Add(time.Minute)), id, userID, lease, version)
 		return "", errors.Join(err, releaseErr)
 	}
 	return mailboxID, nil
+}
+
+func (a *App) snoozeRestoreTarget(ctx context.Context, mailboxID, current, original string) (string, error) {
+	rows, err := a.db.QueryContext(ctx, `SELECT id,name,role FROM folders f WHERE mailbox_id=? AND id<>?
+ AND (id=? OR lower(name)='inbox')
+ AND NOT EXISTS (SELECT 1 FROM external_imap_folder_states fs WHERE fs.local_folder_id=f.id)
+ ORDER BY (id=?) DESC, id`, mailboxID, current, original, original)
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id, name, role string
+		if err := rows.Scan(&id, &name, &role); err != nil {
+			return "", err
+		}
+		if snoozeSourceAllowed(name, role) {
+			return id, nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return "", err
+	}
+	return "", errSnoozeFolder
 }

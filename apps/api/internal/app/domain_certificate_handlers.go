@@ -601,10 +601,28 @@ func (a *App) withCertificateUpdate(ctx context.Context, expected map[string]str
 	if err != nil {
 		return err
 	}
-	current, err := a.lockedSettingValues(ctx, tx, certificateSettingKeys())
+	// General settings can change on another instance without touching a
+	// certificate row. Compare the persisted transport settings with the
+	// local configuration used for validation before writing files or
+	// copying any unchanged transport fields back to the database.
+	keys := append(certificateSettingKeys(), "publicHostname", "publicBaseUrl", "allowInsecureHttp")
+	current, err := a.lockedSettingValues(ctx, tx, keys)
 	if err != nil {
 		return err
 	}
+	cfg := a.config()
+	if host, ok := current["publicHostname"]; ok && normalizeHostname(host) != normalizeHostname(cfg.PublicHostname) {
+		return errCertificateSettingsChanged
+	}
+	if url, ok := current["publicBaseUrl"]; ok && currentPublicBaseURLOrigin(url) != currentPublicBaseURLOrigin(cfg.PublicBaseURL) {
+		return errCertificateSettingsChanged
+	}
+	if insecure, ok := current["allowInsecureHttp"]; ok && insecure != strconv.FormatBool(cfg.AllowInsecureHTTP) {
+		return errCertificateSettingsChanged
+	}
+	delete(current, "publicHostname")
+	delete(current, "publicBaseUrl")
+	delete(current, "allowInsecureHttp")
 	if !exists {
 		delete(current, certKeySource)
 	}

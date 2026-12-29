@@ -15,18 +15,50 @@ export function stripHtml(html: string) {
   const clean: unknown = DOMPurify.sanitize(html, textOptions)
   const body =
     typeof clean === "string" ? new DOMParser().parseFromString(clean, "text/html").body : clean
-  if (!(body instanceof Element)) return ""
-  // DOMPurify 允许正文内的样式。翻译判断和引用的纯文本部分都不应包含 CSS。
-  body.querySelectorAll("style, script, title, template").forEach((node) => node.remove())
-  // textContent 会把块级边界吃掉（<p>a</p><p>b</p> → "ab"），摘要里的
-  // 词边界和段落关系都会粘连；按阅读顺序补回换行。
-  body.querySelectorAll("br").forEach((node) => node.replaceWith("\n"))
-  body
-    .querySelectorAll("p, div, blockquote, pre, li, tr, h1, h2, h3, h4, h5, h6")
-    .forEach((node) => {
-      node.append("\n")
-    })
-  return (body.textContent || "").trim()
+  return body instanceof Element ? elementPlainText(body) : ""
+}
+
+// 翻译、纯文本引用和阅读器折叠引用共用换行规则。只读遍历净化后的节点，
+// 避免逐个替换 br、给每个块插入文本节点，或为长邮件反复运行选择器。
+const textBlocks = new Set([
+  "p",
+  "div",
+  "blockquote",
+  "pre",
+  "li",
+  "tr",
+  "h1",
+  "h2",
+  "h3",
+  "h4",
+  "h5",
+  "h6",
+])
+const skipText = new Set(["style", "script", "title", "template"])
+
+export function elementPlainText(root: Element) {
+  const parts: string[] = []
+  const walker = root.ownerDocument.createTreeWalker(
+    root,
+    NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT
+  )
+  function readChildren() {
+    if (!walker.firstChild()) return
+    do {
+      const node = walker.currentNode
+      if (node.nodeType === Node.TEXT_NODE) {
+        parts.push(node.nodeValue || "")
+        continue
+      }
+      const tag = (node as Element).localName
+      if (skipText.has(tag)) continue
+      readChildren()
+      if (tag === "br" || textBlocks.has(tag)) parts.push("\n")
+    } while (walker.nextSibling())
+    walker.parentNode()
+  }
+  readChildren()
+  return parts.join("").trim()
 }
 
 // 只索引阅读器里已经净化的可见文本。跨行内样式匹配，不跨段落、表格单元或折叠的引用。

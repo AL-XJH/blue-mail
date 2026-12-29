@@ -35,6 +35,18 @@ func (a *App) userAvatarURL(userID string) string {
 	return "/api/me/avatar?v=" + info.ModTime().UTC().Format("20060102150405.000000000")
 }
 
+func validAvatarFile(info os.FileInfo) bool {
+	return info.Mode().IsRegular() && info.Size() > 0 && info.Size() <= maxAvatarBytes
+}
+
+func avatarContentType(data []byte) string {
+	switch mimeType := http.DetectContentType(data); mimeType {
+	case "image/jpeg", "image/png", "image/gif", "image/webp":
+		return mimeType
+	}
+	return ""
+}
+
 func (a *App) handleGetAvatar(w http.ResponseWriter, r *http.Request) {
 	path := a.avatarPath(currentUser(r).ID)
 	if path == "" {

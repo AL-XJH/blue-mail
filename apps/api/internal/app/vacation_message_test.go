@@ -96,6 +96,7 @@ func TestVacationReplyHTMLRoundTrip(t *testing.T) {
 		{"personal", "您好，\r\n\r\n  {{subject}}\n祝好", "ltr", "system-ui"},
 		{"rtl", "شكراً على رسالتك\n{{subject}}", "rtl", "system-ui"},
 		{"columns", "Day\tTime\nMon\t09:00\nTue\t17:00", "ltr", "monospace"},
+		{"link", "如需帮助，请访问 https://example.test/help?q=a&lang=zh", "ltr", "system-ui"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			settings := vacationSettings{Subject: "Away", Body: tc.body}
@@ -114,6 +115,16 @@ func TestVacationReplyHTMLRoundTrip(t *testing.T) {
 			}
 			if mailHTMLText(got.BodyHTML, false) != mailHTMLText(plainMailHTML(want), false) || strings.Contains(got.BodyHTML, "<img") || strings.Contains(got.BodyHTML, "<script") {
 				t.Error("letter must contain only the original reply as text")
+			}
+			if tc.name == "link" {
+				if strings.Contains(got.BodyHTML, "<a ") || !strings.Contains(got.BodyHTML, "https://example.test/help?q=a&amp;lang=zh") {
+					t.Error("URLs must remain plain text until the reader links them")
+				}
+				for _, style := range []string{".bm-away-letter a {", "light-dark(#154da1,#9dc5ff)", "text-decoration:underline", ".bm-away-letter a:focus-visible"} {
+					if !strings.Contains(got.BodyHTML, style) {
+						t.Errorf("reader link style lost on import: %q", style)
+					}
+				}
 			}
 			for _, part := range []string{"dir=\"" + tc.dir + "\"", tc.font, "pre-wrap", "light-dark(", "border-radius", "max-width", "padding:clamp(", "text-align:start", "tab-size:4"} {
 				if !strings.Contains(got.BodyHTML, part) {

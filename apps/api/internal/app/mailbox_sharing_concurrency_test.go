@@ -173,7 +173,7 @@ func TestMailboxShareExpiryDuringSave(t *testing.T) {
 				}
 				return
 			}
-			share, err := a.mailboxShareByID(t.Context(), "shared", owner.ID)
+			share, err := a.ownedMailboxShare(t.Context(), a.db, "shared", owner.ID)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -382,74 +382,65 @@ func TestMailboxShareWritesRollBackWhenSessionExpires(t *testing.T) {
 	}
 }
 
-func TestMailboxShareWritesRecheckAuthorization(t *testing.T) {
-	for _, tc := range []struct {
-		action, change string
-		want           int
-	}{
-		{"create", "logout", 401}, {"update", "logout", 401}, {"revoke", "logout", 401}, {"leave", "logout", 401},
-		{"leave", "permissions", 403}, {"create", "permissions", 400}, {"revive", "disabled", 400},
+func TestMailboxShareExpirationUTCYearBoundary(t *testing.T) {
+	a, client, mb := newAdminPaginationTest(t)
+	seedAdminTarget(t, a, 1)
+	const path = "/api/me/mailbox-shares"
+	payload := map[string]any{
+		"mailboxId": mb.ID, "sharedWithUserId": "target", "scope": "all",
+		"expiresAt": "9999-12-31T23:59:59-01:00",
+	}
+	if code := client.do("POST", path, payload, nil); code != 400 {
+		t.Fatalf("unrepresentable UTC deadline status=%d", code)
+	}
+	var n int
+	if err := a.db.QueryRow("SELECT COUNT(*) FROM mailbox_shares").Scan(&n); err != nil || n != 0 {
+		t.Fatal(n, err)
+	}
+	payload["expiresAt"] = "9999-12-31T23:59:59.999999999+01:00"
+	var share MailboxShare
+	if code := client.do("POST", path, payload, &share); code != 201 || share.ExpiresAt == nil || queueTimestamp(*share.ExpiresAt) != "9999-12-31T22:59:59.999999999Z" {
+		t.Fatalf("valid deadline status=%d expiry=%v", code, share.ExpiresAt)
+	}
+}
+
+func TestMailboxShareRejectsIncompleteScopeChanges(t *testing.T) {
+	a, client, _ := newAdminPaginationTest(t)
+	_, scope := seedShareScopes(t, a)
+	const path = "/api/me/mailbox-shares/share"
+	if _, err := a.db.Exec("INSERT INTO mailbox_share_folders(share_id,folder_id) VALUES('share',?)", scope.FolderIDs[0]); err != nil {
+		t.Fatal(err)
+	}
+	// Readback order is the mailbox display order, independent of input order.
+	payload := map[string]any{
+		"version": 1, "scope": "custom", "allowAttachments": false,
+		"folderIds": []string{scope.FolderIDs[2], scope.FolderIDs[1]},
+		"labelIds":  []string{scope.LabelIDs[1], scope.LabelIDs[0]},
+	}
+	for _, trigger := range []string{
+		"BEFORE DELETE ON mailbox_share_folders BEGIN SELECT RAISE(IGNORE); END",
+		"BEFORE INSERT ON mailbox_share_labels WHEN NEW.label_id='l001' BEGIN SELECT RAISE(IGNORE); END",
+		"AFTER INSERT ON mailbox_share_audit_events BEGIN UPDATE mailbox_shares SET allow_attachments=1 WHERE id=NEW.share_id; END",
 	} {
-		t.Run(tc.action+"/"+tc.change, func(t *testing.T) {
-			a := newTestApp(t)
-			owner, mb := defaultAdminUserAndMailbox(t, a)
-			group := seedAdminTarget(t, a, 1)[0]
-			path, method, actor := "/api/me/mailbox-shares", http.MethodPost, owner.ID
-			payload := map[string]any{"scope": "all", "expiresInDays": 7}
-			wantShares := 1
-			if tc.action == "create" {
-				wantShares = 0
-				payload["mailboxId"], payload["sharedWithUserId"] = mb.ID, "target"
-			} else {
-				path += "/shared"
-				payload["version"] = 1
-				var revoked any
-				if tc.action == "revive" {
-					revoked = queueTimestamp(a.now())
-				}
-				if _, err := a.db.Exec("INSERT INTO mailbox_shares(id,mailbox_id,owner_user_id,shared_with_user_id,scope,created_at,updated_at,revoked_at) VALUES('shared',?,?,'target','all','','',?)", mb.ID, owner.ID, revoked); err != nil {
-					t.Fatal(err)
-				}
-				if tc.action == "revoke" || tc.action == "leave" {
-					method = http.MethodDelete
-				}
-				if tc.action == "leave" {
-					path += "/leave"
-					actor = "target"
-				}
-			}
-			req := httptest.NewRequest(method, path, strings.NewReader(jsonEncode(payload)))
-			req.Header.Set("Content-Type", "application/json")
-			cookie, err := a.insertSession(req, a.db, actor)
-			if err != nil {
-				t.Fatal(err)
-			}
-			req.AddCookie(cookie)
-			worker := interleaveBeforeTransaction(t, a, func() {
-				var err error
-				switch tc.change {
-				case "logout":
-					_, err = a.db.Exec("DELETE FROM sessions WHERE user_id=?", actor)
-				case "permissions":
-					_, err = a.db.Exec("UPDATE permission_groups SET permissions_json=? WHERE id=?", encodePermissions([]string{PermissionMailAccess}), group)
-				case "disabled":
-					_, err = a.db.Exec("UPDATE users SET disabled=1 WHERE id='target'")
-				}
-				if err != nil {
-					t.Fatal(err)
-				}
-			})
-			w := httptest.NewRecorder()
-			worker.Router().ServeHTTP(w, req)
-			if w.Code != tc.want {
-				t.Errorf("got %d, want %d", w.Code, tc.want)
-			}
-			for query, want := range map[string]int{"SELECT COUNT(*) FROM mailbox_shares WHERE version=1": wantShares, "SELECT COUNT(*) FROM mailbox_share_audit_events": 0, "SELECT COUNT(*) FROM user_notifications": 0} {
-				var n int
-				if err := a.db.QueryRow(query).Scan(&n); err != nil || n != want {
-					t.Errorf("%s got %d want %d err=%v", query, n, want, err)
-				}
-			}
-		})
+		if _, err := a.db.Exec("CREATE TRIGGER change_scope " + trigger); err != nil {
+			t.Fatal(err)
+		}
+		code := client.do("POST", path, payload, nil)
+		var version, original, events, notices int
+		err := a.db.QueryRow(`SELECT version,
+			(SELECT COUNT(*) FROM mailbox_share_folders WHERE share_id='share' AND folder_id='f000'),
+			(SELECT COUNT(*) FROM mailbox_share_audit_events WHERE share_id='share'),
+			(SELECT COUNT(*) FROM user_notifications WHERE user_id='viewer')
+			FROM mailbox_shares WHERE id='share'`).Scan(&version, &original, &events, &notices)
+		if err != nil || code != 500 || version != 1 || original != 1 || events != 0 || notices != 0 {
+			t.Fatalf("status=%d version=%d original=%d events=%d notices=%d err=%v", code, version, original, events, notices, err)
+		}
+		if _, err := a.db.Exec("DROP TRIGGER change_scope"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var saved MailboxShare
+	if code := client.do("POST", path, payload, &saved); code != 200 || saved.AllowAttachments || saved.Version != 2 || len(saved.LabelIDs) != 2 || len(saved.FolderIDs) != 2 || saved.FolderIDs[0] != "f001" {
+		t.Fatalf("retry status=%d version=%d folders=%v labels=%v", code, saved.Version, saved.FolderIDs, saved.LabelIDs)
 	}
 }

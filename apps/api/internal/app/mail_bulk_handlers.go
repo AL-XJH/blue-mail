@@ -1147,15 +1147,19 @@ func unreadFolderScope(mailboxID, folderID string) readAllFolderScope {
 
 func (a *App) handleReadAllFolder(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		MailboxID mailActionScopeValue  `json:"mailboxId"`
-		Folder    mailActionScopeValue  `json:"folder"`
-		LabelID   mailActionScopeValue  `json:"labelId"`
-		ThreadID  mailActionScopeValue  `json:"threadId"`
-		Q         mailActionScopeValue  `json:"q"`
-		Filter    mailActionScopeValue  `json:"filter"`
-		Limit     mailActionField[int]  `json:"limit"`
-		Read      mailActionField[bool] `json:"read"`
-		Preview   mailActionField[bool] `json:"preview"`
+		MailboxID        mailActionScopeValue  `json:"mailboxId"`
+		Folder           mailActionScopeValue  `json:"folder"`
+		LabelID          mailActionScopeValue  `json:"labelId"`
+		ThreadID         mailActionScopeValue  `json:"threadId"`
+		Q                mailActionScopeValue  `json:"q"`
+		Filter           mailActionScopeValue  `json:"filter"`
+		ReceivedTimeZone mailActionScopeValue  `json:"receivedTimeZone"`
+		On               mailActionScopeValue  `json:"on"`
+		After            mailActionScopeValue  `json:"after"`
+		Before           mailActionScopeValue  `json:"before"`
+		Limit            mailActionField[int]  `json:"limit"`
+		Read             mailActionField[bool] `json:"read"`
+		Preview          mailActionField[bool] `json:"preview"`
 	}
 	req.Read.value = true
 	req.Limit.value = readAllFolderBatch
@@ -1181,7 +1185,12 @@ func (a *App) handleReadAllFolder(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// 标回未读只作用于本地列表可见的邮件。原有整文件夹标为已读仍同步远端。
-	localOnly := !req.Read.value || req.Q != "" || req.Filter != "" || req.LabelID != "" || req.ThreadID != ""
+	hasReceivedDate := req.On != "" || req.After != "" || req.Before != ""
+	if req.ReceivedTimeZone != "" && !hasReceivedDate && req.Q == "" {
+		badRequest(w, errors.New("receivedTimeZone requires a search query or received date filter"))
+		return
+	}
+	localOnly := hasReceivedDate || !req.Read.value || req.Q != "" || req.Filter != "" || req.LabelID != "" || req.ThreadID != ""
 	// 路由只要求整理权限，查询结果数量还需要读取权限。
 	if (localOnly || req.Preview.value) && !userHasPermission(currentUser(r), PermissionMailRead) {
 		respondError(w, http.StatusForbidden, "permission required")
@@ -1232,7 +1241,14 @@ func (a *App) handleReadAllFolder(w http.ResponseWriter, r *http.Request) {
 		}
 		// 与本地列表保持相同的可见范围。只解析一次，保证选取和剩余计数
 		// 对 newer_than 等相对时间条件使用同一时刻。
-		filters, args, _, err := a.mailListFilters(url.Values{"q": {string(req.Q)}, "filter": {filter}}, nil)
+		criteria := url.Values{
+			"q": {string(req.Q)}, "filter": {filter},
+			"on": {string(req.On)}, "after": {string(req.After)}, "before": {string(req.Before)},
+		}
+		if req.ReceivedTimeZone != "" {
+			criteria.Set("receivedTimeZone", string(req.ReceivedTimeZone))
+		}
+		filters, args, _, err := a.mailListFilters(criteria, nil)
 		if err != nil {
 			badRequest(w, err)
 			return

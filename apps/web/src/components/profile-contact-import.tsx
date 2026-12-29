@@ -148,11 +148,11 @@ export default function ContactImport({
         <DialogTitle>{uiText("导入联系人")}</DialogTitle>
       </DialogHeader>
       <div className="min-w-0 space-y-2">
-        <Label htmlFor={fileId}>{uiText("选择 vCard 文件 (.vcf)")}</Label>
+        <Label htmlFor={fileId}>{uiText("选择 vCard (.vcf) 或 CSV (.csv) 文件")}</Label>
         <Input
           id={fileId}
           type="file"
-          accept=".vcf,text/vcard"
+          accept=".vcf,text/vcard,.csv,text/csv"
           disabled={reading || busy}
           onChange={(event) => {
             const file = event.currentTarget.files?.[0]
@@ -162,15 +162,18 @@ export default function ContactImport({
         />
         <p className="text-xs text-muted-foreground">
           {uiText(
-            "支持 Blue Mail 导出的 UTF-8 名片，每张一个邮箱。文件最多 2 MB、500 张名片。已有邮箱将跳过。"
+            "使用 UTF-8 编码，每个文件最多 2 MB、500 条记录。每张名片一个邮箱，已有邮箱将跳过。"
           )}
+        </p>
+        <p className="text-xs text-muted-foreground">
+          {uiText("CSV 用英文逗号分隔。首行需包含邮箱（Email），可选姓名（Name）和备注（Notes）。")}
         </p>
       </div>
       {reading && <p role="status">{uiText("正在读取文件…")}</p>}
       {preview && !busy && (
         <div className="min-w-0 space-y-2 text-sm">
           <p role="status">
-            {uiText("可新增 {0} 人，已有 {1} 人，重复或格式不支持 {2} 张。", [
+            {uiText("可新增 {0} 人，已有 {1} 人，重复或格式不支持 {2} 条。", [
               available.length,
               preview.items.length - available.length,
               preview.skipped,

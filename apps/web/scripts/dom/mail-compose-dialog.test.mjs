@@ -70,14 +70,28 @@ async function openComposer(t, overrides = {}) {
     onSent: t.mock.fn(),
     ...overrides,
   }
-  await act(async () =>
-    root.render(createElement(QueryClientProvider, { client }, createElement(ComposeDialog, props)))
-  )
+  const rerender = (changes) =>
+    act(async () =>
+      root.render(
+        createElement(
+          QueryClientProvider,
+          { client },
+          createElement(ComposeDialog, { ...props, ...changes })
+        )
+      )
+    )
+  await rerender()
   const runTimers = () =>
     act(async () => {
       for (const [id, fn] of [...timers]) if (timers.delete(id)) fn()
     })
-  return { props, client, runTimers, subject: document.querySelector('input[name="subject"]') }
+  return {
+    props,
+    client,
+    runTimers,
+    rerender,
+    subject: document.querySelector('input[name="subject"]'),
+  }
 }
 
 test("the schedule form loads on demand, preserves the draft on failure, and restores focus", async (t) => {
@@ -139,6 +153,38 @@ test("failed close cannot silently retry an autosave under the discard dialog", 
   await click(button("仍然关闭"))
   assert.deepEqual(props.onOpenChange.mock.calls[0].arguments, [false])
 })
+
+for (const discard of [true, false]) {
+  test("restoring draft permission waits for the discard decision, discard=" + discard, async (t) => {
+    const save = t.mock.method(api, "saveDraft", async (payload) => ({
+      ...payload,
+      id: "saved",
+      folder: "Drafts",
+      imapModseq: 1,
+      bodyText: payload.text,
+    }))
+    const { props, subject, rerender, runTimers } = await openComposer(t, { canManageDrafts: false })
+    await input(subject, "unsaved")
+    await click(button("取消"))
+    const confirm = button("仍然关闭")
+    assert.ok(confirm)
+    await rerender({ canManageDrafts: true })
+    await runTimers()
+    assert.equal(save.mock.callCount(), 0)
+    assert.ok(unloadBlocked())
+    const cancel = [...confirm.closest("form").querySelectorAll("button")].find(
+      (item) => item.textContent === "取消"
+    )
+    await click(discard ? confirm : cancel)
+    await runTimers()
+    assert.equal(props.onOpenChange.mock.callCount(), Number(discard))
+    assert.equal(save.mock.callCount(), Number(!discard))
+    if (!discard) {
+      assert.equal(save.mock.calls[0].arguments[0].subject, "unsaved")
+      assert.equal(unloadBlocked(), false)
+    }
+  })
+}
 
 test("slow manual save consumes old timers while later edits still schedule a follow-up", async (t) => {
   const gate = Promise.withResolvers()
@@ -261,7 +307,7 @@ test("a reader abort unblocks the composer without uploading a partial file", as
     imapModseq: 1,
     bodyText: payload.text,
   }))
-  t.mock.method(window.FileReader.prototype, "readAsDataURL", function () {
+  const read = t.mock.method(window.FileReader.prototype, "readAsDataURL", function () {
     this.dispatchEvent(new Event("abort"))
   })
   await openComposer(t, {
@@ -275,17 +321,23 @@ test("a reader abort unblocks the composer without uploading a partial file", as
   assert.ok(button("重试保存"))
   assert.ok(unloadBlocked())
   await click(button("重试保存"))
-  assert.equal(save.mock.callCount(), 2)
+  assert.equal(read.mock.callCount(), 3)
   await click(button("取消"))
   assert.ok(button("仍然关闭"))
+  assert.equal(save.mock.callCount(), 1, "the body is already saved, only retry the file")
 })
 
 test("a forwarded attachment rejected by the server stays dirty until an explicit retry uploads it", async (t) => {
   const file = new window.File(["hello"], "note.txt")
   const fallback = Promise.withResolvers()
+  const rejected = Promise.withResolvers()
   const retry = Promise.withResolvers()
+  let overLimit = true
   const save = t.mock.method(api, "saveDraft", async (payload, id) => {
-    if (!id && payload.attachments) throw new ApiError(413, "too large")
+    if (overLimit && payload.attachments) {
+      if (id) rejected.resolve()
+      throw new ApiError(413, "too large")
+    }
     if (!id) fallback.resolve()
     else retry.resolve()
     return {
@@ -311,9 +363,16 @@ test("a forwarded attachment rejected by the server stays dirty until an explici
   assert.ok(unloadBlocked())
   await act(async () => {
     button("重试保存").click()
+    await rejected.promise
+  })
+  assert.equal(save.mock.callCount(), 3, "no second body-only write after another 413")
+  assert.ok(unloadBlocked())
+  overLimit = false
+  await act(async () => {
+    button("重试保存").click()
     await retry.promise
   })
-  const [payload, id] = save.mock.calls[2].arguments
+  const [payload, id] = save.mock.calls[3].arguments
   assert.equal(id, "draft")
   assert.equal(payload.baseModseq, 1)
   assert.equal(payload.attachments[0].contentBase64, btoa("hello"))
@@ -908,7 +967,7 @@ for (const close of [true, false]) {
   )
 }
 
-test("contacts load only for an active single segment and stop refreshing on blur", async (t) => {
+test("contacts load only for an active final segment and stop refreshing on blur", async (t) => {
   const contacts = t.mock.method(api, "contacts", async () => ({
     items: [{ id: "one", name: "Alice", email: "alice@example.org" }],
   }))
@@ -931,7 +990,7 @@ test("contacts load only for an active single segment and stop refreshing on blu
   assert.equal(contacts.mock.callCount(), 2)
   assert.equal(field.getAttribute("aria-expanded"), "true")
   await act(async () => {
-    field.setSelectionRange(1, field.value.length)
+    field.setSelectionRange(1, 1)
     document.dispatchEvent(new Event("selectionchange"))
   })
   await act(async () => client.invalidateQueries({ queryKey: ["contacts"] }))
@@ -1769,6 +1828,40 @@ for (const scheduled of [false, true]) {
   )
 }
 
+test("recipient review loads only when expanded and can recover without losing edits", async (t) => {
+  let loads = 0
+  const hook = registerHooks({
+    resolve(specifier, context, next) {
+      if (specifier === "@/lib/compose-recipient-review" && ++loads === 1)
+        throw new Error("review chunk unavailable")
+      return next(specifier, context)
+    },
+  })
+  t.after(() => hook.deregister())
+  const { subject } = await openComposer(t, {
+    draft: { key: "deferred-review", to: "one@example.org, two@example.org" },
+  })
+  await input(subject, "unsaved")
+  const field = document.querySelector('input[name="to"]')
+  await input(field, "one@example.org, two@example.org, broken")
+  const review = [...document.querySelectorAll("button")].find((node) =>
+    node.textContent.includes("核对收件人")
+  )
+  assert.match(review.textContent, /1 项格式不完整/)
+  assert.equal(loads, 0)
+  await click(review)
+  assert.equal(loads, 1)
+  assert.ok(review.parentElement.querySelector('[role="alert"]'))
+  await click(review)
+  await input(field, "one@example.org, two@example.org, three@example.org")
+  await click(review)
+  const remove = document.querySelector('[aria-label="从收件人移除 three@example.org"]')
+  await click(remove)
+  assert.equal(field.value, "one@example.org, two@example.org")
+  assert.equal(subject.value, "unsaved")
+  assert.ok(unloadBlocked())
+})
+
 test("a filtered recipient move reports all matching copies and collapses them into the chosen field", async (t) => {
   await openComposer(t, {
     draft: {
@@ -1852,6 +1945,7 @@ test("replacement at the attachment cap preserves order and sends only the selec
 test("replacing a loaded original never clears a missing namesake or overwrites server attachments", async (t) => {
   HTMLElement.prototype.scrollIntoView ??= () => {}
   const files = [new window.File(["old"], "note.txt")]
+  const schedules = t.mock.method(api, "scheduledSends", async () => ({ items: [] }))
   const save = t.mock.method(api, "saveDraft", async (payload) => ({
     ...payload,
     id: "d",
@@ -1860,7 +1954,8 @@ test("replacing a loaded original never clears a missing namesake or overwrites 
     bodyText: payload.text,
     attachments: ["a", "b"].map((id) => ({ id, messageId: "d" })),
   }))
-  const { runTimers } = await openComposer(t, {
+  const { subject, runTimers } = await openComposer(t, {
+    canSchedule: true,
     draft: {
       key: "d",
       id: "d",
@@ -1877,6 +1972,14 @@ test("replacing a loaded original never clears a missing namesake or overwrites 
   await chooseFiles(replacementPicker(), [new window.File(["new"], "note.txt")])
   assert.ok(document.body.textContent.includes("1 个附件无法加载"))
   await click(button("存草稿"))
+  assert.ok(button("重试保存"))
+  assert.ok(unloadBlocked())
+  await click(button("重试保存"))
+  assert.deepEqual([schedules.mock.callCount(), save.mock.callCount()], [0, 0])
+  await input(subject, "updated")
+  await runTimers()
+  assert.equal(schedules.mock.callCount(), 1)
+  assert.equal(save.mock.calls[0].arguments[0].subject, "updated")
   assert.equal(save.mock.calls[0].arguments[0].attachments, undefined)
   assert.ok(unloadBlocked())
   await click(button("撤销替换"))
@@ -2044,6 +2147,130 @@ for (const scheduled of [false, true]) {
   )
 }
 
+test("a reduced attachment limit during confirmation stops delivery before reading files", async (t) => {
+  const file = new window.File([new Uint8Array(1024 * 1024 + 1)], "large.txt")
+  const read = t.mock.method(window.FileReader.prototype, "readAsDataURL", () => {})
+  const send = t.mock.method(api, "send", async () => assert.fail())
+  const { rerender, props } = await openComposer(t, {
+    canManageDrafts: false,
+    draft: { key: "limit-confirm", to: "a@example.org", text: "note", files: [file] },
+    limits: { maxAttachmentMb: 2 },
+  })
+  await click(button("发送"))
+  const confirm = button("继续发送")
+  assert.ok(confirm)
+  await rerender({ limits: { maxAttachmentMb: 1 } })
+  await click(confirm)
+  assert.equal(read.mock.callCount(), 0)
+  assert.equal(send.mock.callCount(), 0)
+  assert.equal(props.onSent.mock.callCount(), 0)
+  assert.equal(button("发送").disabled, false)
+  assert.ok(document.querySelector('[aria-label="移除附件 large.txt"]'))
+})
+
+for (const scheduled of [false, true]) {
+  test("a reduced attachment limit during preflight stops delivery, scheduled=" + scheduled, async (t) => {
+    const file = new window.File([new Uint8Array(1024 * 1024 + 1)], "large.txt")
+    t.mock.method(window.FileReader.prototype, "readAsDataURL", function () {
+      const bytes = btoa("a".repeat(file.size))
+      Object.defineProperty(this, "result", { value: "data:text/plain;base64," + bytes })
+      this.dispatchEvent(new Event("load"))
+    })
+    const gate = Promise.withResolvers()
+    const preflight = t.mock.method(api, "scheduledSends", () => gate.promise)
+    const submit = t.mock.method(api, scheduled ? "scheduleSend" : "send", async () => assert.fail())
+    const draft = {
+      key: "limit-preflight",
+      id: "d",
+      mailboxId: "box",
+      imapModseq: 1,
+      subject: "subject",
+      text: "note",
+      to: "a@example.org",
+      files: [file],
+    }
+    t.mock.method(api, "message", async () => ({ ...draft, folder: "Drafts" }))
+    const { rerender, props } = await openComposer(t, {
+      draft,
+      canSchedule: true,
+      canManageDrafts: false,
+      limits: { maxAttachmentMb: 2 },
+    })
+    if (scheduled) await click(button("定时"))
+    await click(button(scheduled ? "确认定时" : "发送"))
+    assert.equal(preflight.mock.callCount(), 1)
+    await rerender({ limits: { maxAttachmentMb: 1 } })
+    await act(async () => gate.resolve({ items: [] }))
+    assert.equal(submit.mock.callCount(), 0)
+    assert.equal(props.onSent.mock.callCount(), 0)
+    assert.ok(document.querySelector('[aria-label="移除附件 large.txt"]'))
+  })
+}
+
+for (const stage of ["encoding", "preflight"]) {
+  test("a reduced draft attachment limit preserves the edited body and original files during " + stage, async (t) => {
+    const original = new window.File(["old"], "old.txt")
+    const large = new window.File([new Uint8Array(1024 * 1024 + 1)], "large.txt")
+    const readers = []
+    t.mock.method(window.FileReader.prototype, "readAsDataURL", function (file) {
+      readers.push({ reader: this, file })
+    })
+    const finishReads = () => act(async () => {
+      for (const { reader, file } of readers.splice(0)) {
+        const bytes = file === original ? btoa("old") : btoa("a".repeat(file.size))
+        Object.defineProperty(reader, "result", { value: "data:text/plain;base64," + bytes })
+        reader.dispatchEvent(new Event("load"))
+      }
+    })
+    const gate = Promise.withResolvers()
+    const preflight = t.mock.method(api, "scheduledSends", () => gate.promise)
+    const attachments = [{ id: "original", messageId: "d", filename: original.name, sizeBytes: original.size }]
+    const save = t.mock.method(api, "saveDraft", async (payload) => {
+      if (payload.attachments?.some((item) => item.filename === large.name)) {
+        throw new ApiError(400, "attachment size exceeds permission limit: max 1 MB")
+      }
+      return { ...payload, id: "d", folder: "Drafts", imapModseq: 2, bodyText: payload.text, attachments }
+    })
+    const { rerender, subject } = await openComposer(t, {
+      canSchedule: true,
+      limits: { maxAttachmentMb: 2 },
+      draft: {
+        key: "draft-limit",
+        id: "d",
+        mailboxId: "box",
+        imapModseq: 1,
+        text: "keep this body",
+        subject: "original",
+        files: [original],
+        attachmentIds: ["original"],
+      },
+    })
+    await chooseFiles(attachmentPicker(), [large])
+    await input(subject, "edited")
+    await click(button("存草稿"))
+    assert.equal(readers.length, 2)
+    if (stage === "preflight") {
+      await finishReads()
+      assert.equal(preflight.mock.callCount(), 1)
+    }
+    await rerender({ limits: { maxAttachmentMb: 1 } })
+    if (stage === "encoding") await finishReads()
+    await act(async () => gate.resolve({ items: [] }))
+
+    assert.equal(save.mock.callCount(), 1)
+    assert.equal(preflight.mock.callCount(), 1)
+    const [payload, id] = save.mock.calls[0].arguments
+    assert.equal(id, "d")
+    assert.equal(payload.baseModseq, 1)
+    assert.equal(payload.subject, "edited")
+    assert.equal(payload.text, "keep this body")
+    assert.equal(payload.attachments, undefined)
+    assert.ok(button("重试保存"))
+    assert.ok(unloadBlocked())
+    assert.ok(document.querySelector('[aria-label="移除附件 large.txt"]'))
+  })
+}
+
 test("switching accounts unmounts the previous message and aborts a pending attachment read", async (t) => {
   const read = t.mock.method(window.FileReader.prototype, "readAsDataURL", () => {})
   const abort = t.mock.method(window.FileReader.prototype, "abort")
@@ -2068,7 +2295,7 @@ const templateMailbox = { id: "box", address: "me@example.org", status: "active"
 const templatePermissions = ["mail.access", "mail.messages.read", "mail.messages.drafts"]
 async function openTemplates(
   t,
-  { mailbox = templateMailbox, permissions = templatePermissions, draft, verified = true } = {}
+  { mailbox = templateMailbox, permissions = templatePermissions, draft, verified = true, selection } = {}
 ) {
   const result = await openComposer(t, { mailbox, draft })
   const identity = { user: { id: "owner", role: "user", permissions } }
@@ -2077,6 +2304,10 @@ async function openTemplates(
     const { fetchMe } = await import("@/hooks/use-me")
     await result.client.fetchQuery({ queryKey: ["me"], queryFn: fetchMe })
   } else result.client.setQueryData(["me"], identity)
+  if (selection) {
+    const editor = document.querySelector(".ProseMirror").editor
+    await act(async () => editor.commands.setTextSelection(selection))
+  }
   await click(document.querySelector('[aria-label="模板"]'))
   return result
 }
@@ -2088,12 +2319,102 @@ const templateRow = (id) => ({
   subject: id,
   from: "me@example.org",
   snippet: "sample",
-  receivedAt: "2026-01-02T00:00:00Z",
   isRead: false,
   isStarred: false,
   imapModseq: 2,
 })
 const previewDraft = (id) => document.querySelector('[aria-label="预览草稿 ' + id + '"]')
+const useDraftSubject = () => document.querySelector('[role="checkbox"][aria-label="同时填入草稿主题"]')
+
+test("draft template subject is opt-in and uses only the verified detail when inserted", async (t) => {
+  const rows = [templateRow("source"), templateRow("untitled")]
+  t.mock.method(api, "messages", async () => ({ items: rows }))
+  t.mock.method(api, "message", async (id) => ({
+    ...templateRow(id),
+    subject: id === "source" ? "  更新\r\n  计划\tQ1  " : "(无主题)",
+    to: ["other@example.org"],
+    bcc: ["private@example.org"],
+    hasAttachments: true,
+    bodyText: "draft body",
+  }))
+  const save = t.mock.method(api, "saveDraft", async (payload) => ({
+    ...payload, id: "copy", imapModseq: 1, folder: "Drafts", bodyText: payload.text,
+  }))
+  const { subject, runTimers } = await openTemplates(t, {
+    draft: { key: "use-subject", to: "me@example.org" },
+  })
+  await click(button("从当前邮箱的草稿中选择"))
+  await click(previewDraft("untitled"))
+  assert.equal(useDraftSubject(), null)
+  await click(button("返回列表"))
+  await click(previewDraft("source"))
+  assert.equal(useDraftSubject().getAttribute("aria-checked"), "false")
+  await click(useDraftSubject())
+  await runTimers()
+  assert.equal(subject.value, "")
+  assert.equal(save.mock.callCount(), 0)
+  await click(button("返回列表"))
+  await click(previewDraft("source"))
+  assert.equal(useDraftSubject().getAttribute("aria-checked"), "false")
+  await click(useDraftSubject())
+  await click(button("插入正文"))
+  assert.equal(subject.value, "更新 计划 Q1")
+  await runTimers()
+  assert.equal(save.mock.callCount(), 1)
+  const [payload, id] = save.mock.calls[0].arguments
+  assert.equal(id, undefined)
+  assert.equal(payload.subject, subject.value)
+  assert.equal(payload.text, "draft body")
+  assert.deepEqual(payload.to, ["me@example.org"])
+  assert.deepEqual(payload.bcc, [])
+  assert.equal(payload.attachments, undefined)
+  assert.equal(unloadBlocked(), false)
+})
+
+test("replacing a selection with identical draft text still saves the chosen subject", async (t) => {
+  const row = templateRow("subject")
+  t.mock.method(api, "messages", async () => ({ items: [row] }))
+  t.mock.method(api, "message", async () => ({ ...row, bodyText: "same" }))
+  const save = t.mock.method(api, "saveDraft", async (payload) => ({
+    ...payload, id: "new", imapModseq: 1, folder: "Drafts", bodyText: payload.text,
+  }))
+  const { subject, runTimers } = await openTemplates(t, {
+    draft: { key: "same", text: "same" },
+    selection: { from: 1, to: 5 },
+  })
+  const editor = document.querySelector(".ProseMirror").editor
+  await click(button("从当前邮箱的草稿中选择"))
+  await click(previewDraft("subject"))
+  await click(useDraftSubject())
+  await click(button("替换选中文本"))
+  assert.equal(subject.value, "subject")
+  assert.equal(editor.getText(), "same")
+  assert.ok(unloadBlocked())
+  await runTimers()
+  assert.equal(save.mock.callCount(), 1)
+  assert.equal(save.mock.calls[0].arguments[0].subject, "subject")
+})
+
+for (const change of ["late subject", "body changed", "no opt-in"]) {
+  test("draft template protects the current subject on " + change, async (t) => {
+    t.mock.method(api, "messages", async () => ({ items: [templateRow("source")] }))
+    t.mock.method(api, "message", async () => ({ ...templateRow("source"), bodyText: "template" }))
+    const { subject } = await openTemplates(t)
+    await click(button("从当前邮箱的草稿中选择"))
+    await click(previewDraft("source"))
+    assert.ok(useDraftSubject())
+    if (change !== "no opt-in") await click(useDraftSubject())
+    if (change === "late subject") {
+      await input(subject, "keep me")
+      assert.equal(useDraftSubject(), null)
+    }
+    const editor = document.querySelector(".ProseMirror").editor
+    if (change === "body changed") await act(async () => editor.commands.insertContent("new"))
+    await click(button("插入正文"))
+    assert.equal(subject.value, change === "late subject" ? "keep me" : "")
+    assert.equal(editor.getText(), change === "body changed" ? "new" : "template")
+  })
+}
 
 test("search and page through own draft templates, preview only the authored text and save into the current draft", async (t) => {
   const list = t.mock.method(api, "messages", async (_folder, q, cursor) => {
@@ -2146,6 +2467,7 @@ test("search and page through own draft templates, preview only the authored tex
   await click(previewDraft("source"))
   assert.equal(detail.mock.calls[0].arguments[1].markRead, false)
   assert.equal(document.getElementById("compose-template-text").value, "hello <tag>")
+  assert.equal(useDraftSubject(), null)
   assert.equal(save.mock.callCount(), 0)
   await click(button("插入正文"))
   await runTimers()
@@ -2521,7 +2843,11 @@ test("draft template focus follows search, preview and return without reloading 
     editor.dispatchEvent(new Event("input", { bubbles: true }))
   })
   assert.ok(document.activeElement === editor, "editing keeps focus in the preview editor")
+  assert.ok(unloadBlocked())
   await click(button("返回列表"))
+  assert.equal(editor.value, "reviewed")
+  await click(button("放弃修改"))
+  assert.equal(unloadBlocked(), false)
   assert.ok(document.activeElement === source, "returning to the list focuses the source row")
   assert.equal(list.mock.callCount(), 1)
   await click(button("返回模板"))
@@ -2614,6 +2940,65 @@ test("draft template searches share the pending first page and expire old summar
   await click(button("上一页"))
   assert.equal(list.mock.callCount(), 3)
   assert.ok(previewDraft("start"))
+})
+
+test("a calendar can omit reminders, restore custom minutes and reset after insertion", async (t) => {
+  const scroll = HTMLElement.prototype.scrollIntoView
+  HTMLElement.prototype.scrollIntoView = () => {}
+  t.after(() => {
+    if (scroll) HTMLElement.prototype.scrollIntoView = scroll
+    else delete HTMLElement.prototype.scrollIntoView
+  })
+  await openComposer(t)
+  const calendar = document.querySelector('[aria-label="日程"]')
+  await click(calendar)
+  await input(document.querySelector('input[name="title"]'), "Quiet event")
+  const reminder = () => document.querySelector('[role="combobox"][aria-label="提醒"]')
+  const key = (element, key) => act(async () => {
+    element.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }))
+  })
+  await key(reminder(), "Enter")
+  const none = [...document.querySelectorAll('[role="option"]')].find((el) => el.textContent === "不提醒")
+  await key(none, "Enter")
+  assert.equal(reminder().textContent, "不提醒")
+  for (const name of ["Duration", "Reminder"]) {
+    const toggle = document.getElementById("schedule-custom-" + name.toLowerCase())
+    const minutes = () => document.querySelector('input[name="custom' + name + '"]')
+    await click(toggle)
+    await input(minutes(), "47")
+    await click(toggle)
+    await click(toggle)
+    assert.equal(minutes().value, "47")
+    if (name === "Reminder") await click(toggle)
+  }
+  assert.equal(reminder().textContent, "不提醒")
+  await click(button("确定"))
+  const card = document.querySelector("[data-schedule-card]")
+  assert.match(card.textContent, /提醒：不提醒/)
+  assert.match(card.textContent, /持续：47分钟/)
+  assert.ok(document.body.textContent.includes("Quiet-event.ics"))
+  await click(calendar)
+  assert.equal(reminder().textContent, "15分钟前")
+  await click(document.getElementById("schedule-custom-duration"))
+  assert.equal(document.querySelector('input[name="customDuration"]').value, "60")
+})
+
+test("calendar lunar reference updates with the first day and clearly labels Gregorian recurrence", async (t) => {
+  await openComposer(t)
+  await click(document.querySelector('[aria-label="日程"]'))
+  await input(document.querySelector('input[name="title"]'), "Holiday")
+  await click(document.getElementById("schedule-all-day"))
+  const start = document.querySelector('input[name="start"]')
+  await input(start, "2026-02-18")
+  await click(document.getElementById("schedule-lunar"))
+  const note = () => start.form.querySelector('[role="status"]').textContent
+  assert.match(note(), /公历/)
+  const first = note()
+  await input(start, "2026-02-17")
+  assert.notEqual(note(), first)
+  assert.match(note(), /正月/)
+  await click(button("确定"))
+  assert.match(document.querySelector("[data-schedule-card]").textContent, /首日农历.*正月/)
 })
 
 test("an unused custom duration cannot block an all-day calendar attachment", async (t) => {

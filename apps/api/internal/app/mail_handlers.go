@@ -166,7 +166,8 @@ func (a *App) handleMailFolders(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusNotFound, "mailbox not found")
 		return
 	}
-	items, err := a.loadMailFolderCounts(r.Context(), access.Mailbox.ID, access.ShareID, !access.Owner && access.Scope == "custom")
+	from, args := a.readableMailboxSQL(r, access)
+	items, err := a.queryFolderCounts(r.Context(), "SELECT mb.id,mb.address "+from, args, access.ShareID, !access.Owner && access.Scope == "custom")
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to load folders")
 		return
@@ -213,21 +214,23 @@ func (a *App) handleReorderMailFolders(w http.ResponseWriter, r *http.Request) {
 		badRequest(w, errors.New("folderIds is required"))
 		return
 	}
-	rows, err := a.db.QueryContext(r.Context(), `SELECT f.id,f.name FROM folders f WHERE f.mailbox_id=? AND NOT EXISTS (SELECT 1 FROM external_imap_folder_states efs WHERE efs.local_folder_id=f.id)`, mb.ID)
+	rows, err := a.db.QueryContext(r.Context(), `SELECT f.id,f.name,f.role FROM folders f WHERE f.mailbox_id=? AND NOT EXISTS (SELECT 1 FROM external_imap_folder_states efs WHERE efs.local_folder_id=f.id)`, mb.ID)
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to load folders")
 		return
 	}
-	customIDs := map[string]bool{}
+	type folderIdentity struct{ name, role string }
+	customIDs := map[string]folderIdentity{}
 	for rows.Next() {
-		var id, name string
-		if err := rows.Scan(&id, &name); err != nil {
+		var id string
+		var folder folderIdentity
+		if err := rows.Scan(&id, &folder.name, &folder.role); err != nil {
 			rows.Close()
 			respondError(w, http.StatusInternalServerError, "failed to scan folders")
 			return
 		}
-		if !isSystemFolderName(name) {
-			customIDs[id] = true
+		if !isSystemFolderName(folder.name) && !isSystemFolderName(folder.role) {
+			customIDs[id] = folder
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -239,7 +242,7 @@ func (a *App) handleReorderMailFolders(w http.ResponseWriter, r *http.Request) {
 	// 只校验「提交的每个 id 都是这个邮箱的自定义文件夹」：要求请求必须
 	// 包含全部文件夹时，另一个标签页新建一个文件夹就会让拖拽排序直接 400。
 	for _, item := range req.Folders {
-		if !customIDs[item.ID] {
+		if _, ok := customIDs[item.ID]; !ok {
 			badRequest(w, errors.New("invalid folder order"))
 			return
 		}
@@ -251,13 +254,17 @@ func (a *App) handleReorderMailFolders(w http.ResponseWriter, r *http.Request) {
 	}
 	defer tx.Rollback()
 	for _, item := range req.Folders {
-		res, err := tx.ExecContext(r.Context(), `UPDATE folders SET sort_order=? WHERE id=? AND mailbox_id=?`, item.SortOrder, item.ID, mb.ID)
+		folder := customIDs[item.ID]
+		res, err := tx.ExecContext(r.Context(), `UPDATE folders SET sort_order=? WHERE `+mutableFolderSQL, item.SortOrder, item.ID, mb.ID, folder.name, folder.role, mb.UserID)
 		if err != nil {
 			respondError(w, http.StatusInternalServerError, "failed to reorder folders")
 			return
 		}
-		if affected, err := res.RowsAffected(); err != nil || affected != 1 {
-			badRequest(w, errors.New("invalid folder order"))
+		if affected, err := res.RowsAffected(); err != nil {
+			respondError(w, http.StatusInternalServerError, "failed to reorder folders")
+			return
+		} else if affected != 1 {
+			respondError(w, http.StatusConflict, "文件夹已变化，请刷新后重试")
 			return
 		}
 	}
@@ -293,38 +300,64 @@ func (a *App) handleCreateMailFolder(w http.ResponseWriter, r *http.Request) {
 		badRequest(w, errors.New("system folder already exists"))
 		return
 	}
-	var externalFolder int
-	switch err := a.db.QueryRowContext(r.Context(), `SELECT COUNT(*) FROM external_imap_folder_states efs JOIN folders f ON f.id=efs.local_folder_id WHERE f.mailbox_id=? AND lower(f.name)=lower(?)`, mb.ID, name).Scan(&externalFolder); {
-	case err != nil:
-		respondError(w, http.StatusInternalServerError, "failed to check folder")
-		return
-	case externalFolder > 0:
-		badRequest(w, errors.New("folder name is reserved"))
-		return
-	}
-	// 同名（大小写不敏感）文件夹已存在时必须明确报错：ensureCustomFolder 会直接
-	// 复用旧行，以前接口仍返回 201，前端提示「文件夹已创建」并跳到老文件夹，
-	// 用户以为新建成功了。UNIQUE(mailbox_id,name) 区分大小写，不能代替这次检查。
-	var existingFolder string
-	switch err := a.db.QueryRowContext(r.Context(), `SELECT id FROM folders WHERE mailbox_id=? AND lower(name)=lower(?)`, mb.ID, name).Scan(&existingFolder); {
-	case err == nil:
+	folder, err := a.createCustomFolder(r.Context(), mb, name)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		respondError(w, http.StatusNotFound, "mailbox not found")
+	case errors.Is(err, errReservedMirrorFolder):
+		badRequest(w, err)
+	case errors.Is(err, errCustomFolderExists), isUniqueViolation(err):
 		respondError(w, http.StatusConflict, "同名文件夹已存在")
-		return
-	case !errors.Is(err, sql.ErrNoRows):
-		respondError(w, http.StatusInternalServerError, "failed to check folder")
-		return
-	}
-	folderID, err := a.ensureCustomFolder(r.Context(), mb.ID, name)
-	if err != nil {
+	case err != nil:
 		respondError(w, http.StatusInternalServerError, "failed to create folder")
-		return
+	default:
+		respondJSON(w, http.StatusCreated, folder)
 	}
-	folder, err := a.folderByID(r.Context(), folderID, mb.ID)
+}
+
+var (
+	errReservedMirrorFolder = errors.New("folder name is reserved")
+	errCustomFolderExists   = errors.New("folder already exists")
+)
+
+// ensureFolder 允许复用已有行。显式创建只有在本次插入成功时才能返回 201。
+func (a *App) createCustomFolder(ctx context.Context, mb *Mailbox, name string) (*MailFolder, error) {
+	tx, err := a.db.BeginTx(ctx, nil)
 	if err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to load folder")
-		return
+		return nil, err
 	}
-	respondJSON(w, http.StatusCreated, folder)
+	defer tx.Rollback()
+	// 分配 UIDVALIDITY 会更新同一个计数器。先取得写锁再查重，避免两个
+	// 大小写不同的名称都通过检查。冲突时计数器随事务回滚。
+	validity, err := a.folderUIDValidity(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
+	var mirror bool
+	err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM external_imap_folder_states fs WHERE fs.local_folder_id=f.id)
+ FROM folders f WHERE f.mailbox_id=? AND lower(f.name)=lower(?)`, mb.ID, name).Scan(&mirror)
+	switch {
+	case err == nil && mirror:
+		return nil, errReservedMirrorFolder
+	case err == nil:
+		return nil, errCustomFolderExists
+	case !errors.Is(err, sql.ErrNoRows):
+		return nil, err
+	}
+	order, err := nextCustomFolderSortOrder(ctx, tx, mb.ID)
+	if err != nil {
+		return nil, err
+	}
+	var f MailFolder
+	err = tx.QueryRowContext(ctx, `INSERT INTO folders(id,mailbox_id,name,role,sort_order,uid_validity,uid_next,highest_modseq,created_at)
+ SELECT ?,mb.id,?,?,?,?,1,1,? FROM mailboxes mb JOIN domains d ON d.id=mb.domain_id
+ WHERE mb.id=? AND mb.user_id=? AND mb.status='active' AND d.status='active'
+ RETURNING id,name,role,sort_order,uid_validity,uid_next,highest_modseq`, newID("fld"), name, strings.ToLower(name), order, validity, a.now().UTC().Format(time.RFC3339Nano), mb.ID, mb.UserID).
+		Scan(&f.ID, &f.Name, &f.Role, &f.SortOrder, &f.UIDValidity, &f.UIDNext, &f.HighestModSeq)
+	if err != nil {
+		return nil, err
+	}
+	return &f, tx.Commit()
 }
 
 func (a *App) handleRenameMailFolder(w http.ResponseWriter, r *http.Request) {
@@ -456,10 +489,15 @@ func (a *App) handleRenameMailFolder(w http.ResponseWriter, r *http.Request) {
 		return rollbackDir()
 	}
 	var renamedID string
-	if err := tx.QueryRowContext(r.Context(), `UPDATE folders SET name=?,role=? WHERE id=? AND mailbox_id=? AND name=? AND role=?
- AND NOT EXISTS (SELECT 1 FROM external_imap_folder_states WHERE local_folder_id=folders.id) RETURNING id`,
-		name, strings.ToLower(name), folderID, mb.ID, oldName, oldRole).Scan(&renamedID); err != nil {
-		respondRenameFailure("failed to rename folder", rollback())
+	if err := tx.QueryRowContext(r.Context(), `UPDATE folders SET name=?,role=? WHERE `+mutableFolderSQL+`
+ AND NOT EXISTS (SELECT 1 FROM folders other WHERE other.mailbox_id=folders.mailbox_id AND other.id<>folders.id AND lower(other.name)=lower(?)) RETURNING id`,
+		name, strings.ToLower(name), folderID, mb.ID, oldName, oldRole, mb.UserID, name).Scan(&renamedID); err != nil {
+		rollbackErr := rollback()
+		if rollbackErr == nil && (errors.Is(err, sql.ErrNoRows) || isUniqueViolation(err)) {
+			respondError(w, http.StatusConflict, "文件夹已变化，请刷新后重试")
+			return
+		}
+		respondRenameFailure("failed to rename folder", rollbackErr)
 		return
 	}
 	if movedDir {
@@ -494,6 +532,13 @@ func (a *App) handleRenameMailFolder(w http.ResponseWriter, r *http.Request) {
 	}
 	respondJSON(w, http.StatusOK, folder)
 }
+
+// 扫描、请求体读取和 Maildir 目录改名都可能等待。在写入语句中复核
+// 所有者、启用状态和选中时的本地目录，避免按过期快照修改目录。
+const mutableFolderSQL = `id=? AND mailbox_id=? AND name=? AND role=?
+ AND NOT EXISTS (SELECT 1 FROM external_imap_folder_states WHERE local_folder_id=folders.id)
+ AND EXISTS(SELECT 1 FROM mailboxes mb JOIN domains d ON d.id=mb.domain_id
+ WHERE mb.id=folders.mailbox_id AND mb.user_id=? AND mb.status='active' AND d.status='active')`
 
 func (a *App) handleDeleteMailFolder(w http.ResponseWriter, r *http.Request) {
 	mb, err := a.mailboxForCurrentUser(r)
@@ -561,7 +606,9 @@ func (a *App) handleDeleteMailFolder(w http.ResponseWriter, r *http.Request) {
 	for _, member := range members {
 		messageID := member.id
 		selected := &MailMessage{ID: messageID, MailboxID: mb.ID, FolderID: folderID, IMAPUID: member.uid, IMAPModSeq: member.modSeq}
-		err := a.moveMessageMaildirChecked(r.Context(), messageID, inboxID, selected, maildirMoveScope{localMessage: true, localTarget: true})
+		err := a.moveMessageMaildirChecked(r.Context(), messageID, inboxID, selected, maildirMoveScope{
+			localMessage: true, localTarget: true, sourceName: folderName, sourceRole: folderRole,
+		})
 		if errors.Is(err, errMessageSourceChanged) || errors.Is(err, sql.ErrNoRows) {
 			// 已离开源文件夹的行不计入移动数量，最后仍由条件 DELETE 检查是否为空。
 			continue
@@ -580,7 +627,7 @@ func (a *App) handleDeleteMailFolder(w http.ResponseWriter, r *http.Request) {
 	// 删除文件夹不能裸 DELETE：messages.folder_id 是 ON DELETE CASCADE，扫描列表
 	// 之后新投递/规则搬进来的邮件会被级联删掉（文件成为孤儿，发件人已收到 250）。
 	// 条件删除把「仍有一行指向这个文件夹」变成 409，文件夹与邮件都保留，用户可重试。
-	deleted, err := a.deleteEmptyMailFolder(r.Context(), mb.ID, folderID, folderName, folderRole)
+	deleted, err := a.deleteEmptyMailFolder(r.Context(), mb.ID, mb.UserID, folderID, folderName, folderRole)
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to delete folder")
 		return
@@ -598,16 +645,15 @@ func (a *App) handleDeleteMailFolder(w http.ResponseWriter, r *http.Request) {
 
 // 批量搬信可能耗时，只在最后删除目录时与同步和改名互斥，防止扫描器在
 // 删行和清理空目录之间重新发现旧目录。期间改名或绑定为外部镜像则保留。
-func (a *App) deleteEmptyMailFolder(ctx context.Context, mailboxID, folderID, name, role string) (bool, error) {
+func (a *App) deleteEmptyMailFolder(ctx context.Context, mailboxID, userID, folderID, name, role string) (bool, error) {
 	a.maildirSyncMu.Lock()
 	defer a.maildirSyncMu.Unlock()
 	if strings.TrimSpace(a.config().MaildirRoot) != "" {
 		maildirPathsMu.Lock()
 		defer maildirPathsMu.Unlock()
 	}
-	result, err := a.db.ExecContext(ctx, `DELETE FROM folders WHERE id=? AND mailbox_id=? AND name=? AND role=?
-    AND NOT EXISTS (SELECT 1 FROM messages WHERE folder_id=folders.id)
-    AND NOT EXISTS (SELECT 1 FROM external_imap_folder_states WHERE local_folder_id=folders.id)`, folderID, mailboxID, name, role)
+	result, err := a.db.ExecContext(ctx, `DELETE FROM folders WHERE `+mutableFolderSQL+`
+    AND NOT EXISTS (SELECT 1 FROM messages WHERE folder_id=folders.id)`, folderID, mailboxID, name, role, userID)
 	if err != nil {
 		return false, err
 	}
@@ -618,13 +664,13 @@ func (a *App) deleteEmptyMailFolder(ctx context.Context, mailboxID, folderID, na
 	return true, nil
 }
 
-func (a *App) ensureCustomFolder(ctx context.Context, mailboxID, name string) (string, error) {
-	return a.ensureFolder(ctx, mailboxID, name)
+func (a *App) nextCustomFolderSortOrder(ctx context.Context, mailboxID string) (int, error) {
+	return nextCustomFolderSortOrder(ctx, a.db, mailboxID)
 }
 
-func (a *App) nextCustomFolderSortOrder(ctx context.Context, mailboxID string) (int, error) {
+func nextCustomFolderSortOrder(ctx context.Context, db dbQueryer, mailboxID string) (int, error) {
 	var maxOrder int
-	if err := a.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(sort_order),0) FROM folders WHERE mailbox_id=? AND lower(name) NOT IN ('inbox','sent','drafts','archive','spam','trash')`, mailboxID).Scan(&maxOrder); err != nil {
+	if err := db.QueryRowContext(ctx, `SELECT COALESCE(MAX(sort_order),0) FROM folders WHERE mailbox_id=? AND lower(name) NOT IN ('inbox','sent','drafts','archive','spam','trash')`, mailboxID).Scan(&maxOrder); err != nil {
 		return 0, err
 	}
 	if maxOrder < customFolderDefaultSortOrderBase {
@@ -637,13 +683,20 @@ func (a *App) nextCustomFolderSortOrder(ctx context.Context, mailboxID string) (
 // checked before opening the read transaction may have been revoked or
 // narrowed. The scalar subquery is independent of the message rows.
 func (a *App) mailboxPageSQL(r *http.Request, access *mailboxReadAccess) (string, []any) {
-	where := `m.mailbox_id=(SELECT mb.id FROM mailboxes mb JOIN domains d ON d.id=mb.domain_id
+	from, args := a.readableMailboxSQL(r, access)
+	return "m.mailbox_id=(SELECT mb.id " + from + ")", args
+}
+
+// 文件夹、标签和邮件都在读取时绑定同一版授权。旧的 all 范围不能用于
+// 已收窄的共享，即使共享 ID 和收件人仍相同。
+func (a *App) readableMailboxSQL(r *http.Request, access *mailboxReadAccess) (string, []any) {
+	where := `FROM mailboxes mb JOIN domains d ON d.id=mb.domain_id
  WHERE mb.id=? AND mb.status='active' AND d.status='active' AND mb.user_id=?`
 	userID := currentUser(r).ID
 	if access.Owner {
-		return where + ")", []any{access.Mailbox.ID, userID}
+		return where, []any{access.Mailbox.ID, userID}
 	}
-	where += ` AND EXISTS (SELECT 1 FROM mailbox_shares ms WHERE ms.id=? AND ms.version=? AND ` + localMessageGrant + "))"
+	where += ` AND EXISTS (SELECT 1 FROM mailbox_shares ms WHERE ms.id=? AND ms.version=? AND ` + localMessageGrant + ")"
 	return where, []any{access.Mailbox.ID, access.Mailbox.UserID, access.ShareID, access.shareVersion, userID, queueTimestamp(a.now())}
 }
 
@@ -1030,6 +1083,10 @@ func (a *App) mailListFilters(values url.Values, access *mailboxReadAccess) (str
 }
 
 func (a *App) mailListFiltersAt(values url.Values, access *mailboxReadAccess, now time.Time) (string, []any, bool, error) {
+	loc, err := receivedSearchLocation(values)
+	if err != nil {
+		return "", nil, false, err
+	}
 	var where string
 	var args []any
 	var reuseMatches bool
@@ -1048,7 +1105,7 @@ func (a *App) mailListFiltersAt(values url.Values, access *mailboxReadAccess, no
 		if err := validateMessageSearchQuery(q); err != nil {
 			return "", nil, false, err
 		}
-		clause, params, reuse, err := a.webmailSearchFilter(q, access, now)
+		clause, params, reuse, err := a.webmailSearchFilterInLocation(q, access, now, loc)
 		if err != nil {
 			return "", nil, false, err
 		}
@@ -1056,7 +1113,13 @@ func (a *App) mailListFiltersAt(values url.Values, access *mailboxReadAccess, no
 		where += clause
 		args = append(args, params...)
 	}
-	for _, key := range []string{"inFolder", "from", "to", "cc", "bcc", "participant", "fromDomain", "toDomain", "participantDomain", "replyTo", "subject", "body", "attachment", "filetype", "mime", "on", "after", "before", "newerThan", "olderThan", "larger", "smaller", "attachmentLarger", "attachmentSmaller", "headerMessageId", "spf", "dkim", "dmarc"} {
+	for _, key := range []string{
+		"inFolder", "from", "to", "cc", "bcc", "participant",
+		"fromAddress", "toAddress", "headerToAddress", "ccAddress", "bccAddress", "participantAddress",
+		"fromDomain", "toDomain", "participantDomain", "replyTo", "subject", "body", "attachment", "filetype", "mime",
+		"on", "after", "before", "newerThan", "olderThan", "larger", "smaller", "attachmentLarger", "attachmentSmaller",
+		"headerMessageId", "spf", "dkim", "dmarc",
+	} {
 		value := strings.TrimSpace(values.Get(key))
 		if value == "" {
 			continue
@@ -1065,7 +1128,7 @@ func (a *App) mailListFiltersAt(values url.Values, access *mailboxReadAccess, no
 			return "", nil, false, err
 		}
 		field := canonicalMessageSearchField(key)
-		clause, params, err := a.messageFieldPredicate(field, value, access, now)
+		clause, params, err := a.messageFieldPredicate(field, value, access, now, loc)
 		if err != nil {
 			return "", nil, false, err
 		}
@@ -1248,7 +1311,9 @@ func (a *App) handleMailLabels(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusNotFound, "mailbox not found")
 		return
 	}
-	labels, err := a.visibleMailboxLabels(r.Context(), access.Mailbox.ID, access)
+	from, args := a.readableMailboxSQL(r, access)
+	filter, args := sharedLabelFilter(access, args)
+	labels, err := a.queryMailboxLabels(r.Context(), "WHERE l.mailbox_id=(SELECT mb.id "+from+")"+filter+" ORDER BY ", args...)
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to load labels")
 		return
@@ -2105,19 +2170,38 @@ func respondComposeDecodeError(w http.ResponseWriter, err error) {
 // openAttachmentUnderRoot 通过 os.Root 打开附件，校验与打开之间路径被替换成
 // 指向根外的符号链接时也无法逃逸（消除 TOCTOU）。
 func openAttachmentUnderRoot(rootDir, path string) (*os.File, error) {
+	file, _, err := openAttachmentWithInfo(rootDir, path)
+	return file, err
+}
+
+// Use a nonblocking open on Unix before checking the actual file handle.
+// A restored directory or pipe cannot be used as a seekable attachment.
+func openAttachmentWithInfo(rootDir, path string) (*os.File, os.FileInfo, error) {
 	rel, ok, err := pathRelUnderRoot(rootDir, path)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if !ok {
-		return nil, os.ErrNotExist
+		return nil, nil, os.ErrNotExist
 	}
 	root, err := os.OpenRoot(rootDir)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer root.Close()
-	return root.Open(rel)
+	file, err := openMaildirMessage(root, rel)
+	if err != nil {
+		return nil, nil, err
+	}
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		file.Close()
+		if err != nil {
+			return nil, nil, err
+		}
+		return nil, nil, os.ErrNotExist
+	}
+	return file, info, nil
 }
 
 func validateAttachmentLimit(attachments []AttachmentInput, limits PermissionLimits) error {
@@ -2518,8 +2602,13 @@ func (a *App) handleSaveDraft(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		stored := storedMessage{DraftToken: clientToken, MailboxID: mb.ID, FolderID: draftsFolderID, MessageUID: newID("uid"), MessageID: messageID, InReplyTo: compose.InReplyTo, References: compose.References, Subject: subject, From: mb.Address, FromName: mb.DisplayName, To: compose.To, CC: compose.CC, BCC: compose.BCC, SentAt: now, ReceivedAt: now, Snippet: snippetFrom(compose.Text, compose.HTML), BodyText: compose.Text, BodyHTML: compose.HTML, IsRead: true}
-		draftID, err = a.insertMessage(r.Context(), stored, attachments)
+		created := draftCreation{userID: currentUser(r).ID}
+		draftID, err = a.insertMessageInPool(r.Context(), a.db, stored, attachments, &created)
 		if err != nil {
+			if errors.Is(err, errMessageSourceChanged) || errors.Is(err, sql.ErrNoRows) {
+				respondError(w, http.StatusConflict, "邮箱状态已变化，请刷新后重试")
+				return
+			}
 			if errors.Is(err, errMailboxQuotaExceeded) {
 				respondError(w, http.StatusInsufficientStorage, err.Error())
 				return
@@ -2531,12 +2620,18 @@ func (a *App) handleSaveDraft(w http.ResponseWriter, r *http.Request) {
 			respondError(w, http.StatusInternalServerError, "failed to save draft")
 			return
 		}
-		if err := a.writeStoredMessageToMaildir(r.Context(), draftID, stored, attachments); err != nil {
-			a.deleteMessage(context.WithoutCancel(r.Context()), draftID)
+		if err := a.publishStoredMessage(r.Context(), draftID, stored, attachments, &created); err != nil {
+			if cleanupErr := a.discardUnpublishedDraft(context.WithoutCancel(r.Context()), draftID, mb.ID, draftsFolderID, created); cleanupErr != nil {
+				a.log.Warn("failed to clean up unpublished draft", "draft", draftID, "error", cleanupErr)
+			}
+			if errors.Is(err, errMessageSourceChanged) || errors.Is(err, sql.ErrNoRows) {
+				respondError(w, http.StatusConflict, "草稿已变化，请刷新后重试")
+				return
+			}
 			respondError(w, http.StatusInternalServerError, "failed to save draft")
 			return
 		}
-		msg, err := a.messageByID(r.Context(), draftID, true)
+		msg, err := a.loadMessageForRequest(r, draftID, true)
 		if err != nil {
 			// 草稿已经落库，读回失败不能让 201 带 null 响应；500 让客户端重试，
 			// 带 clientToken 的重试会落到更新分支，不会产生第二份草稿。
@@ -2715,13 +2810,47 @@ func (a *App) handleSaveDraft(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusInternalServerError, "failed to update draft")
 		return
 	}
-	msg, err := a.messageByID(r.Context(), draftID, true)
+	msg, err := a.loadMessageForRequest(r, draftID, true)
 	if err != nil {
 		a.log.Warn("failed to reload saved draft", "draft", draftID, "error", err)
 		respondError(w, http.StatusInternalServerError, "failed to load saved draft")
 		return
 	}
 	respondJSON(w, http.StatusOK, msg)
+}
+
+// 只回收创建事务写入的初版。另一窗口可能已保存或排期，或者原文
+// 已经发布但提交回执丢失。以上情况都应保留草稿与附件。
+type draftCreation struct {
+	userID string
+	imapMetadata
+}
+
+func (a *App) discardUnpublishedDraft(ctx context.Context, id, mailboxID, folderID string, created draftCreation) error {
+	defer a.lockMaildirMessage(id)()
+	tx, err := a.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	result, err := execMaildirMutation(ctx, tx, true, `DELETE FROM messages WHERE id=? AND mailbox_id=? AND folder_id=?
+ AND imap_uid=? AND imap_modseq=? AND raw_path=''
+ AND NOT EXISTS (SELECT 1 FROM scheduled_sends WHERE draft_id=messages.id)
+ AND NOT EXISTS (SELECT 1 FROM external_imap_messages WHERE local_message_id=messages.id)`, id, mailboxID, folderID, created.UID, created.ModSeq)
+	if err != nil {
+		return err
+	}
+	if n, err := result.RowsAffected(); err != nil || n != 1 {
+		return err
+	}
+	if _, err := a.bumpFolderModSeqWithDB(ctx, tx, folderID); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	a.removeMessageAttachmentDir(id)
+	return nil
 }
 
 func (a *App) handleDeleteDraft(w http.ResponseWriter, r *http.Request) {
@@ -4463,17 +4592,12 @@ func (a *App) handleAttachment(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusNotFound, "attachment not found")
 		return
 	}
-	f, err := openAttachmentUnderRoot(filepath.Join(a.config().DataDir, "attachments"), path)
+	f, info, err := openAttachmentWithInfo(filepath.Join(a.config().DataDir, "attachments"), path)
 	if err != nil {
 		respondError(w, http.StatusNotFound, "attachment file missing")
 		return
 	}
 	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		respondError(w, http.StatusNotFound, "attachment file missing")
-		return
-	}
 	serveAttachmentFile(w, r, f, info, filename, contentType, inline)
 }
 
@@ -4515,17 +4639,12 @@ func (a *App) handleAdminAttachment(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusNotFound, "attachment not found")
 		return
 	}
-	f, err := openAttachmentUnderRoot(filepath.Join(a.config().DataDir, "attachments"), path)
+	f, info, err := openAttachmentWithInfo(filepath.Join(a.config().DataDir, "attachments"), path)
 	if err != nil {
 		respondError(w, http.StatusNotFound, "attachment file missing")
 		return
 	}
 	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		respondError(w, http.StatusNotFound, "attachment file missing")
-		return
-	}
 	serveAttachmentFile(w, r, f, info, filename, contentType, inline)
 }
 
@@ -4685,7 +4804,11 @@ func (a *App) publishSyncEventForMailboxes(ctx context.Context, mailboxIDs []str
 	if !listening {
 		return
 	}
-	users, err := a.usersForMailboxes(ctx, mailboxIDs)
+	// These changes have committed. A disconnect or worker cancellation must
+	// not turn the audience lookup into a broadcast to unrelated clients.
+	publishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	users, err := a.usersForMailboxes(publishCtx, mailboxIDs)
 	if err != nil {
 		// A failed lookup must not cost anyone their live refresh.
 		a.log.Warn("failed to resolve sync event audience", "error", err)
@@ -4817,9 +4940,7 @@ func (a *App) localMessageReadAccess(r *http.Request, id string) (*mailboxReadAc
 		if access.ShareID == "" {
 			return nil, sql.ErrNoRows
 		}
-		if err := a.recordMailboxShareAccess(r.Context(), access.ShareID, mb.ID, user.ID, access.shareVersion); err != nil {
-			return nil, err
-		}
+		a.recordMailboxShareAccess(r.Context(), access.ShareID, mb.ID, user.ID)
 	}
 	return access, nil
 }
@@ -4918,12 +5039,16 @@ func (a *App) insertMessage(ctx context.Context, msg storedMessage, attachments 
 func (a *App) insertMessageWithDB(ctx context.Context, db dbExecutor, msg storedMessage, attachments []AttachmentInput) (string, error) {
 	// 已有投递事务由调用方提交。连接池调用也必须走完整的事务路径。
 	if tx, ok := db.(*sql.Tx); ok {
-		return a.insertMessageTx(ctx, tx, msg, attachments)
+		return a.insertMessageTx(ctx, tx, msg, attachments, nil)
 	}
 	pool, ok := db.(*sql.DB)
 	if !ok {
 		return "", errors.New("message insert requires a database or transaction")
 	}
+	return a.insertMessageInPool(ctx, pool, msg, attachments, nil)
+}
+
+func (a *App) insertMessageInPool(ctx context.Context, pool *sql.DB, msg storedMessage, attachments []AttachmentInput, draft *draftCreation) (string, error) {
 	// 配额快照、UID/MODSEQ 和所有附件行必须一起提交。否则读者可能看到
 	// 半封邮件，并发投递也可能同时用掉同一份剩余配额。
 	tx, err := pool.BeginTx(ctx, nil)
@@ -4931,7 +5056,7 @@ func (a *App) insertMessageWithDB(ctx context.Context, db dbExecutor, msg stored
 		return "", err
 	}
 	defer tx.Rollback()
-	id, err := a.insertMessageTx(ctx, tx, msg, attachments)
+	id, err := a.insertMessageTx(ctx, tx, msg, attachments, draft)
 	if err != nil {
 		return "", err
 	}
@@ -4958,7 +5083,7 @@ type dbQueryer interface {
 	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
 }
 
-func (a *App) insertMessageTx(ctx context.Context, db *sql.Tx, msg storedMessage, attachments []AttachmentInput) (string, error) {
+func (a *App) insertMessageTx(ctx context.Context, db *sql.Tx, msg storedMessage, attachments []AttachmentInput, draft *draftCreation) (string, error) {
 	id := newID("mail")
 	now := a.now().UTC().Format(time.RFC3339Nano)
 	hasAttachments := len(attachments) > 0
@@ -4990,6 +5115,19 @@ func (a *App) insertMessageTx(ctx context.Context, db *sql.Tx, msg storedMessage
 			return "", err
 		}
 		imapUID, imapModSeq = meta.UID, meta.ModSeq
+	}
+	if draft != nil {
+		var active bool
+		if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM folders f JOIN mailboxes mb ON f.mailbox_id=mb.id
+ JOIN domains d ON d.id=mb.domain_id WHERE f.id=? AND mb.id=? AND mb.user_id=? AND lower(f.name)='drafts'
+ AND mb.status='active' AND d.status='active'
+ AND NOT EXISTS (SELECT 1 FROM external_imap_folder_states fs WHERE fs.local_folder_id=f.id))`, msg.FolderID, msg.MailboxID, draft.userID).Scan(&active); err != nil {
+			return "", err
+		}
+		if !active {
+			return "", errMessageSourceChanged
+		}
+		draft.imapMetadata = imapMetadata{UID: imapUID, ModSeq: imapModSeq}
 	}
 	recipientAddr := normalizeEmail(msg.RecipientAddr)
 	auth := normalizeMailAuthentication(msg.Authentication)
@@ -5132,7 +5270,7 @@ func attachmentsForMessage(ctx context.Context, db dbRowsQueryer, messageID stri
 }
 
 func (a *App) labelsForMailbox(ctx context.Context, mailboxID string) ([]MailLabel, error) {
-	return a.visibleMailboxLabels(ctx, mailboxID, nil)
+	return a.queryMailboxLabels(ctx, `WHERE l.mailbox_id=? ORDER BY `, mailboxID)
 }
 
 // 将共享标签权限与标签一起查询，避免对同一页的每个标签逐一鉴权。
@@ -5141,11 +5279,6 @@ func sharedLabelFilter(access *mailboxReadAccess, args []any) (string, []any) {
 		return "", args
 	}
 	return ` AND l.id IN (SELECT label_id FROM mailbox_share_labels WHERE share_id=?)`, append(args, access.ShareID)
-}
-
-func (a *App) visibleMailboxLabels(ctx context.Context, mailboxID string, access *mailboxReadAccess) ([]MailLabel, error) {
-	filter, args := sharedLabelFilter(access, []any{mailboxID})
-	return a.queryMailboxLabels(ctx, `WHERE l.mailbox_id=?`+filter+` ORDER BY `, args...)
 }
 
 func (a *App) queryMailboxLabels(ctx context.Context, scopeAndOrder string, args ...any) ([]MailLabel, error) {

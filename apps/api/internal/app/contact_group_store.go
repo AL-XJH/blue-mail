@@ -100,7 +100,7 @@ func (a *App) loadContactGroups(ctx context.Context, db userQueryer, userID stri
 }
 
 func (a *App) beginContactWrite(w http.ResponseWriter, r *http.Request) (*sql.Tx, lockedSession) {
-	tx, s := a.beginAccountSessionWrite(w, r)
+	tx, s := a.beginProfileWrite(w, r)
 	if tx == nil {
 		return nil, lockedSession{}
 	}

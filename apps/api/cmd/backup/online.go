@@ -146,12 +146,15 @@ func snapshotReceipt(summary *app.OnlineBackupSummary, digest string, terminal b
 			"Unindexed delivery candidates remain quarantined for restore reconciliation.\n"+
 			"Keep this receipt separately trusted: sha256=%s\n", summary.Messages, summary.Drafts, summary.Attachments, summary.Unindexed, summary.DKIMKeys, summary.Attempts, summary.ExternalCachedMessagesOnly, digest)
 	}
-	receipt := "\nStore this receipt in a separate trusted location.\nsha256=" + digest + "\n"
+	receipt := "\nCiphertext digest\n  Store this receipt in a separate trusted location.\nsha256=" + digest + "\n"
 	if summary == nil {
-		return "Encrypted offline data snapshot created.\nDeployment secrets and the Postfix queue are NOT included.\n" + receipt
+		return "Encrypted offline data snapshot created\n\n" +
+			"Snapshot scope\n  Excludes deployment secrets and the Postfix queue.\n" + receipt
 	}
-	return fmt.Sprintf(`Encrypted online data snapshot created. No services were stopped.
+	return fmt.Sprintf(`Encrypted online data snapshot created
+  No services were stopped.
 
+Capture summary
   Messages                %10d
   Drafts                  %10d
   Attachments             %10d
@@ -161,8 +164,8 @@ func snapshotReceipt(summary *app.OnlineBackupSummary, digest string, terminal b
   Capture attempts        %10d
 
 Snapshot scope
-  Deployment secrets, the Postfix queue and remote-only IMAP are NOT included.
-  Cached external records include database entries and attachments only.
+  Excludes deployment secrets, the Postfix queue and remote-only IMAP.
+  Cached external records contain database entries and attachments only.
   Original upstream MIME is excluded from those records.
   Unindexed deliveries remain quarantined for restore reconciliation.
 `, summary.Messages, summary.Drafts, summary.Attachments, summary.Unindexed, summary.DKIMKeys, summary.ExternalCachedMessagesOnly, summary.Attempts) + receipt

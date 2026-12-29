@@ -35,7 +35,7 @@ func TestAdminPurgeMailboxBatches(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if counts.reads != 5 || counts.writes != 3 {
+	if counts.reads != 4 || counts.writes != 3 {
 		t.Fatalf("purge reads=%d writes=%d", counts.reads, counts.writes)
 	}
 	cleanup()

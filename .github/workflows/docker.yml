@@ -67,10 +67,51 @@ jobs:
         working-directory: apps/api
         run: sudo env "PATH=$PATH" TMPDIR=/tmp go test ./internal/backup/maintenancehost -count=1 -timeout=2m
 
+  deployment-checks:
+    name: Check deployment and recovery
+    # The shipped HTTPS configurations use http2 on, which requires Nginx 1.25.1 or newer.
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install and verify deployment test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nginx redis-server redis-tools sqlite3
+          # Local test runs can skip optional tools. Release checks must exercise them.
+          for tool in python3 curl gzip openssl sqlite3 redis-server redis-cli redis-check-rdb; do
+            if ! command -v "$tool" >/dev/null; then
+              echo "::error::Missing deployment test dependency: $tool"
+              exit 1
+            fi
+          done
+          /usr/sbin/nginx -v
+          docker compose version
+
+      - name: Test container deployment scripts and proxy configurations
+        run: python3 -B -m unittest discover -s deploy/all-in-one/tests -p '*_test.py'
+
+      - name: Test installer migrations with Compose
+        run: python3 -B scripts/test-install.py
+
+      - name: Test backup and recovery
+        run: python3 -B deploy/backup/recovery_test.py
+
+      - name: Smoke test SQLite FTS5
+        run: sh deploy/all-in-one/tests/sqlite-fts5.sh
+
   release:
     name: Resolve release tag
     runs-on: ubuntu-latest
-    needs: checks
+    needs:
+      - checks
+      - deployment-checks
     outputs:
       tag: ${{ steps.release.outputs.tag }}
       version: ${{ steps.release.outputs.version }}

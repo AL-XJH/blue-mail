@@ -75,6 +75,31 @@ func deliveryQueueTimeBound(raw string) (string, error) {
 	return queueTimestamp(t), nil
 }
 
+// 创建和更新时间可独立限定。左闭右开便于按相邻窗口排查，重试只改变更新时间。
+func deliveryTimeFilter(params url.Values) (string, []any, error) {
+	var clause string
+	var args []any
+	for _, field := range []string{"updated", "created"} {
+		from, err := deliveryQueueTimeBound(params.Get(field + "From"))
+		if err != nil {
+			return "", nil, errors.New("invalid " + field + "From")
+		}
+		before, err := deliveryQueueTimeBound(params.Get(field + "Before"))
+		if err != nil || (before != "" && before <= from) {
+			return "", nil, errors.New("invalid " + field + "Before")
+		}
+		if from != "" {
+			clause += " AND " + field + "_at>=?"
+			args = append(args, from)
+		}
+		if before != "" {
+			clause += " AND " + field + "_at<?"
+			args = append(args, before)
+		}
+	}
+	return clause, args, nil
+}
+
 // 按已尝试次数筛选，包含两端。显式的 0 可以单独查出还没尝试过的任务。
 // column 只由调用方传入固定列名，所有请求值均绑定为整数。
 func deliveryAttemptFilter(params url.Values, column string) (string, []any, error) {
@@ -244,14 +269,9 @@ func (a *App) handleAdminDeliveryQueue(w http.ResponseWriter, r *http.Request) {
 		badRequest(w, errors.New("invalid inFlight filter"))
 		return
 	}
-	updatedFrom, err := deliveryQueueTimeBound(params.Get("updatedFrom"))
+	timeClause, timeArgs, err := deliveryTimeFilter(params)
 	if err != nil {
-		badRequest(w, errors.New("invalid updatedFrom"))
-		return
-	}
-	updatedBefore, err := deliveryQueueTimeBound(params.Get("updatedBefore"))
-	if err != nil || (updatedBefore != "" && updatedBefore <= updatedFrom) {
-		badRequest(w, errors.New("invalid updatedBefore"))
+		badRequest(w, err)
 		return
 	}
 	attemptClause, attemptArgs, err := deliveryAttemptFilter(params, "attempt_count")
@@ -378,15 +398,8 @@ func (a *App) handleAdminDeliveryQueue(w http.ResponseWriter, r *http.Request) {
 				whereArgs = append(whereArgs, nowText)
 			}
 		}
-		// 左闭右开，相邻窗口不会重复计入边界任务。保留 updated_at 上的索引范围扫描。
-		if updatedFrom != "" {
-			source.where += " AND updated_at>=?"
-			whereArgs = append(whereArgs, updatedFrom)
-		}
-		if updatedBefore != "" {
-			source.where += " AND updated_at<?"
-			whereArgs = append(whereArgs, updatedBefore)
-		}
+		source.where += timeClause
+		whereArgs = append(whereArgs, timeArgs...)
 		source.where += attemptClause
 		whereArgs = append(whereArgs, attemptArgs...)
 		listArgs = append(listArgs, whereArgs...)

@@ -21,6 +21,7 @@ globalThis.EventSource = class extends EventTarget {
 globalThis.DOMParser = window.DOMParser
 const { MailPage } = await import("@/pages/mail")
 const { api } = await import("@/lib/api")
+const { ApiError } = await import("@/lib/ui-errors")
 const { useToasts } = await import("@/hooks/use-toast")
 after(() => window.close())
 
@@ -301,6 +302,86 @@ test("a star refresh can replace an in-flight next page without reporting a fail
   assert.deepEqual(cursors(), ["", "old-cursor", "", "new-cursor", "new-cursor"])
 })
 
+for (const status of [401, 403, 404]) {
+  test("a next-page " + status + " hides cached results until the list is reauthorized", async (t) => {
+    let denied = false
+    let recovered = false
+    await mountMail(t, {
+      desktop: true,
+      permissions: ["mail.messages.organize"],
+      mailboxes: async () => ({ items: [{ id: "box", userId: "u", address: "me@example.org" }] }),
+      messages: async (_folder, _query, cursor) => {
+        if (cursor || denied) {
+          denied = true
+          throw new ApiError(status, "访问权限已变化")
+        }
+        return recovered
+          ? { items: [inboxRow("reauthorized")] }
+          : { items: [inboxRow("cached")], nextCursor: "protected-cursor" }
+      },
+    })
+    const row = (id) => document.querySelector('[data-mail-row-id="' + id + '"]')
+    const next = document.querySelector('button[aria-label="下一页"]')
+    await click(row("cached").querySelector('[role="checkbox"]'))
+    await click(next)
+    await waitForMailPage(() => document.querySelector('[role="alert"]'))
+    assert.match(document.querySelector('[role="alert"]').textContent, /访问权限已变化/)
+    assert.equal(row("cached"), null)
+    denied = false
+    recovered = true
+    await click(button("重试"))
+    await waitForMailPage(() => row("reauthorized"))
+    assert.equal(document.querySelector('[role="alert"]'), null)
+    assert.deepEqual(api.messages.mock.calls.map(({ arguments: args }) => args[2]), [
+      "", "protected-cursor", "",
+    ])
+  })
+}
+
+test("an unread row menu survives auto-read but closes when pagination loses access", async (t) => {
+  const message = inboxRow("opened-from-menu")
+  const another = inboxRow("still-unread")
+  let read = false
+  let denied = false
+  t.mock.method(api, "message", async () => ({ ...message, isRead: read, bodyText: "Message body" }))
+  t.mock.method(api, "markRead", async () => {
+    read = true
+    return { ok: true, read }
+  })
+  await mountMail(t, {
+    desktop: true,
+    navigation: { query: "is:unread" },
+    permissions: ["mail.messages.organize"],
+    mailboxes: async () => ({ items: [{ id: "box", userId: "u", address: "me@example.org" }] }),
+    messages: async (_folder, _query, cursor) => {
+      if (cursor && denied) throw new ApiError(403, "访问权限已变化")
+      return { items: read ? [another] : [message, another], nextCursor: "protected-cursor" }
+    },
+  })
+  const row = (id) => document.querySelector('[data-mail-row-id="' + id + '"]')
+  const menu = () => document.querySelector('[role="menu"][aria-label="邮件操作"]')
+  const next = () => document.querySelector('button[aria-label="下一页"]:enabled')
+  await act(async () => {
+    row(message.id).dispatchEvent(new window.MouseEvent("contextmenu", { bubbles: true }))
+  })
+  await waitForMailPage(() => !row(message.id) && menu() && next())
+  assert.match(menu().textContent, /标为未读/)
+  assert.ok(row(another.id))
+  const reader = document.querySelector("[data-message-meta]")
+  assert.ok(reader)
+
+  denied = true
+  await click(next())
+  await waitForMailPage(() => document.querySelector('[role="alert"]'))
+  assert.match(document.querySelector('[role="alert"]').textContent, /访问权限已变化/)
+  assert.ok(!menu(), "the row menu must close when the list becomes unavailable")
+  assert.ok(document.querySelector("[data-message-meta]") === reader)
+
+  await click(button("重试"))
+  await waitForMailPage(() => row(another.id))
+  assert.ok(!menu(), "retrying the list must not reopen the old menu")
+})
+
 test("direct IMAP stars use the account endpoint without enabling local bulk operations", async (t) => {
   const message = {
     id: "uid",
@@ -328,7 +409,7 @@ test("direct IMAP stars use the account endpoint without enabling local bulk ope
   }))
   t.mock.method(api, "externalFolders", async () => ({ items: [] }))
   t.mock.method(api, "externalMessages", async () => ({ items: [message] }))
-  t.mock.method(api, "externalStar", async () => ({ ok: true, starred: true }))
+  t.mock.method(api, "externalStar", async (_account, _id, starred) => ({ ok: true, starred }))
   t.mock.method(api, "star", async () => ({ ok: true, starred: true }))
   await mountMail(t, {
     view: "external",
@@ -351,6 +432,18 @@ test("direct IMAP stars use the account endpoint without enabling local bulk ope
   )
   assert.equal(api.star.mock.callCount(), 0)
   assert.ok(row.querySelector('[aria-label="取消星标"]'))
+  row.focus()
+  await act(async () => {
+    row.dispatchEvent(new window.KeyboardEvent("keydown", { key: "s", bubbles: true }))
+  })
+  await settle()
+  assert.deepEqual(api.externalStar.mock.calls.map((call) => call.arguments), [
+    ["remote", "uid", true], ["remote", "uid", false],
+  ])
+  assert.equal(api.star.mock.callCount(), 0)
+  assert.ok(row.querySelector('[aria-label="添加星标"]'))
+  assert.ok(document.activeElement === row)
+  assert.equal(document.querySelector("[data-message-meta]"), null)
 })
 
 test("a starred search rejects rows from another mailbox and can retry the same term", async (t) => {
@@ -405,91 +498,6 @@ test("a mailbox lookup failure offers retry before showing the no-mailbox state"
 })
 
 for (const view of ["scheduled", "sendQueue"]) {
-  for (const desktop of [false, true]) {
-    test(
-      view +
-        " shares page selection, range selection and search on " +
-        (desktop ? "desktop" : "mobile"),
-      async (t) => {
-        const scheduled = view === "scheduled"
-        const items = [scheduled ? "pending" : "queued", "sending", "failed"].map((status, i) => ({
-          id: "task" + i,
-          mailboxId: "box",
-          subject: "invoice " + i,
-          status,
-          source: "webmail",
-          recipients: [],
-          to: [],
-          createdAt: "2026-01-01T00:00:00Z",
-          sendAt: "2026-01-02T00:00:00Z",
-        }))
-        await mountMail(t, {
-          view,
-          desktop,
-          permissions: ["mail.messages.send", "mail.messages.schedule"],
-          mailboxes: async () => ({
-            items: [{ id: "box", userId: "u", address: "me@example.org" }],
-          }),
-          [scheduled ? "scheduledSends" : "sendQueue"]: async () => ({
-            items,
-            total: items.length,
-          }),
-        })
-        const row = (i) => document.querySelector('[data-mail-row-id="task' + i + '"]')
-        await waitForMailPage(() => row(0))
-        const key = async (el, key, shiftKey = false) =>
-          act(async () => {
-            el.focus()
-            el.dispatchEvent(
-              new window.KeyboardEvent("keydown", {
-                key,
-                shiftKey,
-                bubbles: true,
-                cancelable: true,
-              })
-            )
-          })
-        const choose = async (label) => {
-          await key(document.querySelector('[aria-label="按条件选择本页任务"]'), "Enter")
-          await click(
-            [...document.querySelectorAll('[role="menuitem"]')].find((item) =>
-              item.textContent.startsWith(label)
-            )
-          )
-          await settle()
-        }
-        const state = () =>
-          document.querySelector('[aria-label="选择当前页任务"]').getAttribute("aria-checked")
-        const picks = () =>
-          items.map(
-            (_, i) =>
-              row(i).querySelector('[role="checkbox"]').getAttribute("aria-checked") === "true"
-          )
-        await choose("可取消的任务")
-        assert.equal(state(), "mixed")
-        assert.deepEqual(picks(), [true, false, true])
-        await choose("反选")
-        assert.deepEqual(picks(), [false, true, false])
-        if (!scheduled) {
-          await choose("可重试的任务")
-          assert.deepEqual(picks(), [false, false, true])
-        }
-        await choose("取消选择")
-        assert.equal(state(), "false")
-        await key(row(0), "x")
-        await key(row(2), "X", true)
-        assert.equal(state(), "true")
-        await choose("取消选择")
-        const field = document.querySelector("[data-mail-search]")
-        await key(field, "ArrowDown")
-        assert.equal(document.activeElement, row(0))
-        await input(field, "invoice")
-        await click(document.querySelector('[aria-label="清除搜索"]'))
-        assert.equal(field.value, "")
-        assert.equal(document.activeElement, field)
-      }
-    )
-  }
   test("foreground refresh skips disabled " + view + " queries", async (t) => {
     await mountMail(t, {
       view,
@@ -860,6 +868,45 @@ async function mountRemoteReader(t, path, unread = false) {
   }
 }
 
+test("a deep link skips restored searches while switching mailboxes and folders", async (t) => {
+  const linked = { ...inboxRow("linked"), mailboxId: "other", isRead: true }
+  t.mock.method(api, "message", async () => ({ ...linked, bodyText: "Linked body" }))
+  await mountMail(t, {
+    desktop: true,
+    path: "/?mailboxId=other&messageId=linked",
+    navigation: { folder: "Archive", query: "previous", mailFilter: "unread" },
+    settings: { mailAutoRefresh: true },
+    mailboxes: async () => ({
+      items: ["box", "other"].map((id) => ({ id, userId: "u", address: id + "@example.org" })),
+    }),
+    messages: async () => ({ items: [linked] }),
+  })
+  await waitForMailPage(() => document.querySelector("[data-message-meta]"))
+  assert.deepEqual(
+    api.messages.mock.calls.map(({ arguments: args }) => args.slice(0, 6)),
+    [["Inbox", "", "", "other", 30, "all"]]
+  )
+  assert.equal(api.message.mock.callCount(), 1)
+  assert.equal(document.querySelector("[data-mail-search]").value, "")
+  assert.ok(document.querySelector('[data-mail-row-id="linked"]'))
+})
+
+test("a rejected deep link keeps the saved search and never requests the target", async (t) => {
+  t.mock.method(api, "message", async () => inboxRow("linked"))
+  await mountMail(t, {
+    path: "/?mailboxId=missing&messageId=linked",
+    navigation: { folder: "Archive", query: "previous", mailFilter: "unread" },
+    mailboxes: async () => ({ items: [{ id: "box", userId: "u", address: "me@example.org" }] }),
+    messages: async () => ({ items: [inboxRow("saved")] }),
+  })
+  await waitForMailPage(() => document.querySelector('[data-mail-row-id="saved"]'))
+  assert.deepEqual(
+    api.messages.mock.calls.map(({ arguments: args }) => args.slice(0, 6)),
+    [["Archive", "previous", "", "box", 30, "unread"]]
+  )
+  assert.equal(api.message.mock.callCount(), 0)
+})
+
 test("an IMAP deep link binds the reader to the verified connection", async (t) => {
   const { update } = await mountRemoteReader(
     t,
@@ -868,6 +915,11 @@ test("an IMAP deep link binds the reader to the verified connection", async (t) 
   await settle()
   assert.ok(document.querySelector("[data-message-meta]"))
   assert.equal(api.externalMessage.mock.callCount(), 1)
+  assert.deepEqual(
+    api.externalMessages.mock.calls.map(({ arguments: args }) => args.slice(0, 6)),
+    [["imap", "INBOX", "", "", 30, "all"]]
+  )
+  assert.equal(api.messages.mock.callCount(), 0)
   await update({ storageMode: "local" })
   assert.ok(!document.querySelector("[data-message-meta]"))
   assert.equal(api.externalMessage.mock.callCount(), 1)
@@ -1123,6 +1175,55 @@ for (const [action, label, missing] of [
   })
 }
 
+for (const [action, label, missing] of [
+  ["star", "添加星标", false],
+  ["unread", "标为未读", false],
+  ["star", "添加星标", true],
+]) {
+  test("a bulk " + action + " keeps an existing reader unless the message is missing, missing=" + missing, async (t) => {
+    const row = { ...inboxRow("bulk-reader"), isRead: true }
+    let removed = false
+    const response = Promise.withResolvers()
+    t.after(() => response.resolve())
+    t.mock.method(api, "bulkMessageAction", async (ids, operation) => {
+      assert.deepEqual(ids, [row.id])
+      assert.equal(operation, action)
+      await response.promise
+      if (missing) removed = true
+      else if (action === "star") row.isStarred = true
+      else row.isRead = false
+      return { ok: true, updated: missing ? 0 : 1, missing: missing ? ids : [], failed: [] }
+    })
+    t.mock.method(api, "markRead", async () => ({ ok: true, read: true }))
+    t.mock.method(api, "message", async () => ({ ...row, bodyText: "Bulk message body" }))
+    const { client } = await mountMail(t, {
+      desktop: true,
+      permissions: ["mail.messages.organize"],
+      mailboxes: async () => ({ items: [{ id: "box", userId: "u", address: "me@example.org" }] }),
+      messages: async () => ({ items: removed ? [] : [{ ...row }] }),
+    })
+    const mailRow = () => document.querySelector('[data-mail-row-id="bulk-reader"]')
+    const reader = () => document.querySelector("[data-message-meta]")
+    await click(mailRow())
+    await waitForMailPage(reader)
+    await submitBulkAction(mailRow(), label)
+    assert.equal(api.bulkMessageAction.mock.callCount(), 1)
+    await act(async () => response.resolve())
+    await waitForMailPage(() => api.messages.mock.callCount() === 2 && !button("批量操作"))
+    if (missing) {
+      assert.equal(reader(), null)
+      assert.equal(mailRow(), null)
+    } else {
+      assert.ok(reader())
+      await waitForMailPage(() => api.message.mock.callCount() === 2)
+      const [[, detail]] = client.getQueriesData({ queryKey: ["message", row.id] })
+      assert.equal(detail.isStarred, action === "star")
+      assert.equal(detail.isRead, action !== "unread")
+      assert.equal(api.markRead.mock.callCount(), 0)
+    }
+  })
+}
+
 for (const [action, label, query] of [
   ["star", "添加星标", "subject:bulk"],
   ["unread", "标为未读", ""],
@@ -1183,25 +1284,33 @@ for (const [action, label, query] of [
 for (const [flag, query, bulk] of [
   ["star", "is:unstarred"],
   ["read", "is:unread"],
-  ["star", "is:unstarred", true],
+  ["move", "subject:original"],
+  ["read", "is:unread", "page"],
+  ["read", "", "folder"],
+  ["star", "is:unstarred", "bulk"],
 ]) {
   test(
-    "a late " + (bulk ? "bulk " : "") + flag + " write only refreshes the original mailbox and aggregate scope",
+    "a late " + (bulk ? bulk + " " : "") + flag + " write only refreshes the original mailbox and aggregate scope",
     async (t) => {
-      const original = inboxRow("original")
+      const original = { ...inboxRow("original"), isRead: flag === "move" }
       const other = { ...inboxRow("other"), mailboxId: "other" }
       const { promise, resolve } = Promise.withResolvers()
       t.after(resolve)
-      const write = t.mock.method(api, flag === "star" ? "star" : "markRead", async (id) => {
+      const write = t.mock.method(api, flag === "read" ? "markRead" : flag, async (id) => {
         assert.equal(id, original.id)
         await promise
         return { ok: true, starred: true, read: true }
       })
       const bulkWrite = t.mock.method(api, "bulkMessageAction", async (ids, operation) => {
         assert.deepEqual(ids, [original.id])
-        assert.equal(operation, "star")
+        assert.equal(operation, flag)
         await promise
         return { ok: true, updated: 1, missing: [], failed: [] }
+      })
+      const folderWrite = t.mock.method(api, "readAllFolder", async (mailbox, folder) => {
+        assert.deepEqual([mailbox, folder], ["box", "Inbox"])
+        await promise
+        return { updated: 1, remaining: 0 }
       })
       t.mock.method(api, "message", async () => ({ ...original, bodyText: "Original body" }))
       t.mock.method(api, "mailStatsSummary", async () => ({
@@ -1214,7 +1323,7 @@ for (const [flag, query, bulk] of [
       const { client } = await mountMail(t, {
         navigation: { query },
         desktop: true,
-        permissions: ["mail.messages.organize", "mail.stats.view"],
+        permissions: ["mail.messages.organize", "mail.stats.view", "mail.messages.schedule"],
         mailboxes: async () => ({
           items: [
             { id: "box", userId: "u", address: "me@example.org", status: "active" },
@@ -1244,13 +1353,29 @@ for (const [flag, query, bulk] of [
       await switchTo("me@example.org", "全部邮件")
       await switchTo("全部邮件", "me@example.org")
       const row = document.querySelector('[data-mail-row-id="original"]')
-      if (bulk) await submitBulkAction(row, "添加星标")
+      if (bulk === "page") {
+        await click(document.querySelector('[aria-label="本页标为已读（1 封）"]'))
+      } else if (bulk === "folder") {
+        await click(document.querySelector('[aria-label="全部已读"]'))
+        await click(button("全部已读"))
+      } else if (flag === "move") {
+        await click(row)
+        await waitForMailPage(() => !!button("归档"))
+        await click(button("归档"))
+      } else if (bulk) await submitBulkAction(row, "添加星标")
       else await click(flag === "star" ? row.querySelector('[aria-label="添加星标"]') : row)
       await settle()
-      assert.equal((bulk ? bulkWrite : write).mock.callCount(), 1)
+      const submitted = bulk === "folder" ? folderWrite : bulk ? bulkWrite : write
+      assert.equal(submitted.mock.callCount(), 1)
       await switchTo("me@example.org", "other@example.org")
       const calls = () =>
-        [api.messages, api.mailStatsSummary, api.folders].map((fn) => fn.mock.callCount())
+        [api.messages, api.mailStatsSummary, api.folders, api.labels, api.scheduledSends].map(
+          (fn) => fn.mock.callCount()
+        )
+      const thread = ["message-thread", "owned", "other", "conversation"]
+      client.setQueryData(thread, { items: [] })
+      const otherDetail = ["message", "other", "owned", "other", "u"]
+      client.setQueryData(otherDetail, other)
       const before = calls()
       assert.ok(document.querySelector('[data-mail-row-id="other"]'))
 
@@ -1265,8 +1390,15 @@ for (const [flag, query, bulk] of [
       assert.equal(searches("__all_mailboxes__").state.isInvalidated, true)
       assert.equal(searches("other").state.isInvalidated, false)
       assert.equal(client.getQueryState(["mail-stats", "box"]).isInvalidated, true)
-      assert.equal(client.getQueryState(["folders", "box"]).isInvalidated, flag === "read")
-      assert.equal(client.getQueryState(["folders-all"]).isInvalidated, flag === "read")
+      assert.equal(client.getQueryState(["folders", "box"]).isInvalidated, flag !== "star")
+      assert.equal(client.getQueryState(thread).isInvalidated, false)
+      assert.equal(client.getQueryState(otherDetail).isInvalidated, false)
+      if (flag === "move") {
+        assert.equal(client.getQueryState(["labels", "box"]).isInvalidated, true)
+        assert.equal(client.getQueryState(["labels-all"]).isInvalidated, true)
+        assert.equal(client.getQueryState(["scheduled-sends", "box"]).isInvalidated, true)
+      }
+      assert.equal(client.getQueryState(["folders-all"]).isInvalidated, flag !== "star")
     }
   )
 }
@@ -1546,6 +1678,59 @@ test("the filter menu applies an advanced query once, retaining folder and filte
   assert.ok(document.querySelector('button[aria-label="筛选 · 未读邮件"]'))
 })
 
+test("size filters validate locally, submit once and reopen from saved mail navigation", async (t) => {
+  const { remount } = await mountMail(t, {
+    desktop: true,
+    navigation: { query: "larger:1K -smaller:0", mailFilter: "attachments" },
+    mailboxes: async () => ({ items: [{ id: "box", userId: "u", address: "me@example.org" }] }),
+    messages: async () => ({ items: [{ ...inboxRow("report"), hasAttachments: true }] }),
+  })
+  const field = (name) => document.querySelector('[role="dialog"] input[name="' + name + '"]')
+  const open = async () => {
+    const search = document.querySelector("[data-mail-search]")
+    await act(async () => {
+      search.focus()
+      search.dispatchEvent(
+        new window.KeyboardEvent("keydown", { key: "Enter", ctrlKey: true, bubbles: true })
+      )
+    })
+    await waitForMailPage(() => field("larger"))
+  }
+  await open()
+  assert.equal(field("larger").value, "1K")
+  assert.equal(field("keywords").value, "-smaller:0")
+  await input(field("larger"), "9223372036854775807")
+  assert.equal(field("larger").getAttribute("aria-invalid"), "true")
+  assert.equal(button("搜索").disabled, true)
+  await input(field("larger"), "1K")
+  await input(field("smaller"), "1025")
+  assert.equal(field("smaller").getAttribute("aria-invalid"), "true")
+  assert.equal(button("搜索").disabled, true)
+  await input(field("smaller"), "8 MB")
+  await input(field("attachment-larger"), "1.5 MB")
+  assert.equal(field("attachment-larger").getAttribute("aria-invalid"), "true")
+  await act(async () => field("larger").form.requestSubmit())
+  assert.equal(api.messages.mock.callCount(), 1)
+  await input(field("attachment-larger"), "1536 KB")
+  await input(field("attachment-smaller"), "500K")
+  await click(button("搜索"))
+  await settle()
+  const query = 'larger:1K smaller:"8 MB" attachment-larger:"1536 KB" attachment-smaller:500K -smaller:0'
+  assert.equal(api.messages.mock.callCount(), 2)
+  assert.deepEqual(api.messages.mock.calls.at(-1).arguments.slice(0, 6), [
+    "Inbox", query, "", "box", 30, "attachments",
+  ])
+  await remount()
+  await open()
+  assert.equal(field("attachment-larger").value, "1536 KB")
+  assert.equal(field("attachment-smaller").value, "500K")
+  await click(button("重置"))
+  assert.equal(field("larger").value, "")
+  assert.equal(field("attachment-smaller").value, "")
+  await click(button("取消"))
+  assert.equal(document.querySelector("[data-mail-search]").value, query)
+})
+
 test("a late next page cannot advance a new search or reset its selection and reader", async (t) => {
   const { promise, resolve } = Promise.withResolvers()
   t.after(resolve)
@@ -1691,3 +1876,82 @@ test("direct IMAP can advance through a page emptied while fetching summaries", 
     ]
   )
 })
+
+test("slash reaches an empty list from page focus without stealing keys from controls or overlays", async (t) => {
+  for (const desktop of [false, true]) {
+    await t.test(desktop ? "split" : "compact", async (t) => {
+      await mountMail(t, {
+        desktop,
+        navigation: { query: "no matches", mailFilter: "starred" },
+        mailboxes: async () => ({ items: [{ id: "box", userId: "u", address: "me@example.org" }] }),
+      })
+      const field = document.querySelector("[data-mail-search]")
+      assert.ok(field)
+      assert.equal(document.querySelector("[data-mail-row-id]"), null)
+      const slash = async (target, options = {}) => {
+        const event = new window.KeyboardEvent("keydown", {
+          key: "/", bubbles: true, cancelable: true, ...options,
+        })
+        await act(async () => target.dispatchEvent(event))
+        return event.defaultPrevented
+      }
+      const filter = document.querySelector('button[aria-label="筛选 · 星标邮件"]')
+      filter.focus()
+      assert.equal(await slash(filter), false)
+      assert.ok(document.activeElement === filter)
+      filter.blur()
+      for (const options of [
+        { isComposing: true }, { keyCode: 229 }, { repeat: true },
+        { ctrlKey: true }, { altKey: true }, { metaKey: true },
+      ]) assert.equal(await slash(document.body, options), false)
+      const overlay = document.createElement("div")
+      document.body.appendChild(overlay)
+      try {
+        for (const role of ["dialog", "alertdialog", "menu", "listbox"]) {
+          overlay.setAttribute("role", role)
+          assert.equal(await slash(document.body), false)
+        }
+      } finally {
+        overlay.remove()
+      }
+      assert.ok(document.activeElement === document.body)
+      assert.equal(await slash(document.body), true)
+      assert.ok(document.activeElement === field)
+      assert.equal(await slash(field), false)
+      assert.equal(field.value, "no matches")
+      assert.equal(api.messages.mock.callCount(), 1)
+      assert.ok(filter.isConnected)
+    })
+  }
+})
+
+for (const desktop of [false, true]) {
+  test("sidebar counts leave the reader header untouched, desktop=" + desktop, async (t) => {
+    const row = { ...inboxRow("header"), isRead: true }
+    const readName = t.mock.fn(() => "Reader Sender")
+    t.mock.method(api, "message", async () => ({
+      ...row,
+      get fromName() { return readName() },
+      bodyText: "Mail body",
+    }))
+    t.mock.method(api, "mailStatsSummary", async () => ({ starredMessages: 0 }))
+    const { client } = await mountMail(t, {
+      desktop,
+      permissions: ["mail.stats.view"],
+      mailboxes: async () => ({ items: [{ id: "box", userId: "u", address: "me@example.org" }] }),
+      messages: async () => ({ items: [row] }),
+    })
+    await click(document.querySelector('[data-mail-row-id="header"]'))
+    await waitForMailPage(() => document.querySelector("[data-message-meta]")?.textContent.includes("Reader Sender"))
+    assert.ok(readName.mock.callCount() > 0)
+    readName.mock.resetCalls()
+    for (const starredMessages of [1, 2, 3]) {
+      await act(async () => { client.setQueryData(["mail-stats", "box"], { starredMessages }) })
+      await settle()
+    }
+    assert.equal(readName.mock.callCount(), 0)
+    await click(document.querySelector('[aria-label="搜索发件人地址"]'))
+    await waitForMailPage(() => document.querySelector("[data-mail-search]")?.value === "from:sender@example.org")
+    assert.equal(api.messages.mock.callCount(), 2)
+  })
+}

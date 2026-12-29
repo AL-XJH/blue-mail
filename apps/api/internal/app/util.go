@@ -328,14 +328,8 @@ func NewHTMLPolicy() *HTMLPolicy {
 	p.AllowAttrs("width", "height").Matching(bluemonday.NumberOrPercent).Globally()
 	p.AllowAttrs("bgcolor", "color").Matching(regexp.MustCompile(`(?i)^#[0-9a-f]{3,8}$|^[a-z][a-z0-9 -]{0,31}$`)).Globally()
 	p.AllowAttrs("border", "cellpadding", "cellspacing").Matching(bluemonday.Number).OnElements("table")
-	p.AllowStyles("table-layout").MatchingEnum("auto", "fixed").OnElements("table")
-	// 表格分隔线和引用竖线常只设置一侧边框，沿用 border 的值过滤规则。
 	p.AllowStyles(
 		"background", "background-color", "background-image", "border", "border-collapse", "border-color",
-		"border-top", "border-top-color", "border-top-style", "border-top-width",
-		"border-right", "border-right-color", "border-right-style", "border-right-width",
-		"border-bottom", "border-bottom-color", "border-bottom-style", "border-bottom-width",
-		"border-left", "border-left-color", "border-left-style", "border-left-width",
 		"border-radius", "border-spacing", "border-style", "border-width", "box-shadow", "color", "display",
 		"font", "font-family", "font-size", "font-style", "font-weight", "height", "letter-spacing",
 		"line-height", "margin", "margin-bottom", "margin-left", "margin-right", "margin-top", "max-width",

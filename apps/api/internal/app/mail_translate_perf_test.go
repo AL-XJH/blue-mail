@@ -335,3 +335,16 @@ func TestTranslationCacheByteLimitAndUpdates(t *testing.T) {
 		t.Fatal("rotation dropped a live key")
 	}
 }
+
+func BenchmarkTranslateRepeatedStyles(b *testing.B) {
+	a := &App{policy: NewHTMLPolicy()}
+	translateCachePut(translateProviderBuiltin, "en", "配送详情", "Delivery details")
+	const row = `<tr><td style="height:24px;white-space:nowrap;color:#123456">配送详情</td><td><a href="https://example.test/" style="height:24px;white-space:nowrap;color:#123456">配送详情</a></td></tr>`
+	src := a.policy.Sanitize("<table>" + strings.Repeat(row, 200) + "</table>")
+	for b.Loop() {
+		result, err := a.translateHTMLTextNodes(b.Context(), a.policy, src, "en", 4000)
+		if err != nil || strings.Count(result.TranslatedHTML, "height: auto") != 200 || strings.Count(result.TranslatedHTML, "height: 24px") != 200 || strings.Count(result.TranslatedHTML, "white-space: normal") != 400 {
+			b.Fatalf("incorrect translation: %v", err)
+		}
+	}
+}

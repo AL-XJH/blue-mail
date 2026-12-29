@@ -31,17 +31,17 @@ import hashlib
 import io
 import json
 import re
-import urllib3
 from collections import Counter
 from pathlib import Path
 
 import requests
 from PIL import Image
 
-urllib3.disable_warnings()
 UA = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"}
 DEFAULT_SHARE_THRESHOLD = 25
 FAVICONS_PAGE = "https://favicons.page/color/{domain}"
+MAX_ICON_BYTES = 2_000_000
+MAX_ICON_SIDE = 2048  # Bound pixel allocations across concurrent favicon decoders.
 
 
 def raster_sources(domain: str):
@@ -50,19 +50,28 @@ def raster_sources(domain: str):
     yield f"https://{domain}/favicon.ico"
 
 
+def download_icon(url: str, timeout: int) -> bytes | None:
+    with requests.get(url, headers=UA, timeout=(6, timeout), stream=True) as response:
+        if response.status_code != 200 or response.headers.get("x-icon-fallback", "").lower() == "true":
+            return None
+        # Count decoded bytes, including chunked and gzip responses. Slicing
+        # response.content buffers the full download and can publish a prefix.
+        data = bytearray()
+        for chunk in response.iter_content(64 * 1024):
+            if len(data) + len(chunk) > MAX_ICON_BYTES:
+                return None
+            data.extend(chunk)
+        return bytes(data)
+
+
 def fetch_vector(domain: str, min_bytes: int = 200):
     """Return SVG bytes from favicons.page, or None when it only has a placeholder."""
     try:
-        r = requests.get(FAVICONS_PAGE.format(domain=domain), headers=UA, timeout=(6, 20))
-        if r.status_code != 200:
-            return None
-        if (r.headers.get("x-icon-fallback") or "").lower() == "true":
-            return None
-        raw = r.content[:2_000_000]
-        if len(raw) < min_bytes or b"<svg" not in raw[:600]:
+        raw = download_icon(FAVICONS_PAGE.format(domain=domain), 20)
+        if not raw or len(raw) < min_bytes or b"<svg" not in raw[:600]:
             return None
         return raw
-    except Exception:  # noqa: BLE001 - dead domains are expected
+    except requests.RequestException:
         return None
 
 
@@ -70,24 +79,15 @@ def fetch_raster(domain: str, min_px: int):
     best = None  # (side, png_bytes)
     for url in raster_sources(domain):
         try:
-            r = requests.get(url, headers=UA, timeout=(6, 12), verify=False, stream=True)
-            if r.status_code != 200:
-                r.close()
+            raw = download_icon(url, 12)
+            if not raw or len(raw) < 100:
                 continue
-            raw = r.content[:2_000_000]
-            r.close()
-            if len(raw) < 100:
-                continue
-            im = Image.open(io.BytesIO(raw))
-            im.load()
-            side = max(im.size)
-            if side < min_px:
-                continue
-            if im.mode != "RGBA":
-                im = im.convert("RGBA")
-            if best is None or side > best[0]:
+            with Image.open(io.BytesIO(raw)) as im:
+                side = min(im.size)
+                if side < min_px or max(im.size) > MAX_ICON_SIDE or (best and side <= best[0]):
+                    continue
                 buf = io.BytesIO()
-                im.save(buf, format="PNG", optimize=True)
+                im.convert("RGBA").save(buf, format="PNG", optimize=True)
                 best = (side, buf.getvalue())
             if side >= 96:
                 break

@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"iter"
 	"mime"
+	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -72,6 +74,12 @@ func (a *App) ensureMessageSearchFTS(ctx context.Context) error {
  ON messages(mailbox_id,folder_id,received_at DESC,id DESC)
  WHERE cc_addrs NOT IN ('[]','null') OR bcc_addrs NOT IN ('[]','null')`); err != nil {
 		return fmt.Errorf("create Cc/Bcc filter index: %w", err)
+	}
+	// 精确发件人查询在数据库中对两端做同样的大小写折叠。按邮箱和地址
+	// 先缩小候选范围，不在索引里重复存储文件夹、时间及邮件 ID。
+	if _, err := a.db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_messages_mailbox_sender
+ ON messages(mailbox_id,lower(from_addr)) WHERE mailbox_id IS NOT NULL`); err != nil {
+		return fmt.Errorf("create sender address index: %w", err)
 	}
 	// Message-ID 引用查找需忽略大小写与尖括号，普通 message_id 索引无法匹配。
 	// 在 SQLite 搜索索引初始化时单独建立，FTS5 不可用回滚时也能保留。
@@ -538,6 +546,35 @@ func messageCalendarPeriod(now time.Time, value string) (time.Time, time.Time, e
 	return start, start.AddDate(years, months, days).Add(-time.Nanosecond), nil
 }
 
+func receivedSearchLocation(values url.Values) (*time.Location, error) {
+	zones, ok := values["receivedTimeZone"]
+	if !ok {
+		return time.UTC, nil
+	}
+	if len(zones) != 1 || zones[0] == "" || zones[0] == "Local" || len(zones[0]) > 128 {
+		return nil, errors.New("invalid receivedTimeZone")
+	}
+	loc, err := time.LoadLocation(zones[0])
+	if err != nil {
+		return nil, errors.New("invalid receivedTimeZone")
+	}
+	return loc, nil
+}
+
+// A local calendar boundary can fall beyond the four-digit UTC years
+// representable by the sortable column.
+func receivedCalendarBoundary(at time.Time) string {
+	at = at.UTC()
+	switch {
+	case at.Year() < 0:
+		return "0000-01-01T00:00:00.000000000Z"
+	case at.Year() > 9999:
+		return "9999-12-31T23:59:59.999999999Z"
+	default:
+		return at.Format(messageTimestampLayout)
+	}
+}
+
 // 结构化参数与搜索框共用字段匹配规则。未知字段返回空条件，留给普通全文搜索。
 func (a *App) replyToSearchPredicate(predicate string) string {
 	if a.config().DBDriver == databaseDriverSQLite {
@@ -563,6 +600,10 @@ func canonicalMessageSearchField(field string) string {
 		return "older_than"
 	case "replyto":
 		return "reply-to"
+	case "fromaddress", "toaddress", "ccaddress", "bccaddress", "participantaddress":
+		return strings.TrimSuffix(field, "address") + "-address"
+	case "headertoaddress":
+		return "header-to-address"
 	case "fromdomain":
 		return "from-domain"
 	case "todomain":
@@ -607,7 +648,52 @@ func (a *App) addressDomainPredicate(field, value string) (string, []any, error)
 	return "(" + strings.Join(clauses, " OR ") + ")", args, nil
 }
 
-func (a *App) messageFieldPredicate(field, value string, access *mailboxReadAccess, now time.Time) (string, []any, error) {
+// 与模糊匹配共用收件人范围。to 指任一收件人，header-to 限定 To 头。
+func messageRecipientColumns(field string) []string {
+	switch field {
+	case "header-to":
+		return []string{"m.to_addrs"}
+	case "cc":
+		return []string{"m.cc_addrs"}
+	case "bcc":
+		return []string{"m.bcc_addrs"}
+	}
+	return []string{"m.to_addrs", "m.cc_addrs", "m.bcc_addrs"}
+}
+
+// 精确地址不查显示名，不改写本地部分，也不把 % 和 _ 当成通配符。
+func (a *App) exactAddressPredicate(field, address string) (string, []any, error) {
+	// Fold both operands in the database. SQLite LOWER only changes ASCII,
+	// so lowercasing just the parameter in Go loses exact matches such as É.
+	if !validRecipientAddress(strings.ToLower(address)) {
+		return "", nil, errors.New("invalid email address")
+	}
+	var clauses []string
+	var args []any
+	if field == "from" || field == "participant" {
+		const sender = "LOWER(m.from_addr)=LOWER(?)"
+		if field == "from" {
+			return sender, []any{address}, nil
+		}
+		clauses = append(clauses, sender)
+		args = append(args, address)
+	}
+	sqlite := a.config().DBDriver == databaseDriverSQLite
+	for _, col := range messageRecipientColumns(field) {
+		present := col + " NOT IN ('[]','null') AND "
+		if sqlite {
+			clauses = append(clauses, present+decodedRecipientExists(col, "LOWER(addr.value)=LOWER(?)"))
+			args = append(args, address)
+		} else {
+			// 地址以 JSON 字符串存储，两端引号限定整个地址。
+			clauses = append(clauses, present+"POSITION(LOWER(?) IN LOWER("+col+"))>0")
+			args = append(args, jsonEncode(address))
+		}
+	}
+	return "(" + strings.Join(clauses, " OR ") + ")", args, nil
+}
+
+func (a *App) messageFieldPredicate(field, value string, access *mailboxReadAccess, now time.Time, loc *time.Location) (string, []any, error) {
 	switch field {
 	case "in":
 		// 在已有的可见范围内按目录名精确匹配。单邮箱可一次查出目录 ID，
@@ -654,19 +740,33 @@ func (a *App) messageFieldPredicate(field, value string, access *mailboxReadAcce
 		}
 		return "m.received_at<?", []any{messageTimestamp(cutoff)}, nil
 	case "on":
-		// 与 after/before 共用 UTC 日历。只在 Go 中计算边界，保留 received_at
-		// 上的索引范围查询。闭区间也能表示 9999 年最后一纳秒。
-		start, end, err := messageCalendarPeriod(now, value)
+		// Resolve both local midnights separately to account for DST and
+		// skipped dates while keeping an index range on received_at.
+		year, month, day := now.In(loc).Date()
+		date := time.Date(year, month, day, 0, 0, 0, 0, time.UTC)
+		start, end, err := messageCalendarPeriod(date, value)
 		if err != nil {
 			return "", nil, err
 		}
-		return "m.received_at BETWEEN ? AND ?", []any{start.Format(messageTimestampLayout), end.Format(messageTimestampLayout)}, nil
-	case "after", "before":
-		if _, err := time.Parse("2006-01-02", value); err != nil {
-			return "", nil, fmt.Errorf("invalid %s date", field)
+		start = snoozeDayStart(start, loc)
+		end = snoozeDayStart(end.Add(time.Nanosecond), loc).Add(-time.Nanosecond)
+		if end.Before(start) || start.Year() > 9999 || end.Year() < 0 {
+			return "1=0", nil, nil
 		}
-		// 定宽小数确保午夜的第一秒也按时间顺序比较。
-		boundary := value + "T00:00:00.000000000Z"
+		return "m.received_at BETWEEN ? AND ?", []any{receivedCalendarBoundary(start), receivedCalendarBoundary(end)}, nil
+	case "after", "before":
+		layout := time.DateOnly
+		if mailTimestampPattern.MatchString(value) {
+			layout = time.RFC3339Nano
+		}
+		at, err := time.Parse(layout, value)
+		if err != nil || (layout == time.RFC3339Nano && (at.UTC().Year() < 1 || !mailTimeInRange(at))) {
+			return "", nil, fmt.Errorf("invalid %s date or timestamp", field)
+		}
+		if layout == time.DateOnly {
+			at = snoozeDayStart(at, loc)
+		}
+		boundary := receivedCalendarBoundary(at)
 		if field == "after" {
 			return "m.received_at>=?", []any{boundary}, nil
 		}
@@ -735,6 +835,8 @@ func (a *App) messageFieldPredicate(field, value string, access *mailboxReadAcce
 	case "reply-to":
 		// Reply-To 是独立保存的原始头，可包含多个地址。不要回退到 From 或正文。
 		return a.replyToSearchPredicate(`LOWER(COALESCE(m.reply_to,'')) LIKE LOWER(?) ESCAPE '\'`), []any{"%" + escapeLike(value) + "%"}, nil
+	case "from-address", "to-address", "header-to-address", "cc-address", "bcc-address", "participant-address":
+		return a.exactAddressPredicate(strings.TrimSuffix(field, "-address"), value)
 	case "from-domain", "to-domain", "participant-domain":
 		return a.addressDomainPredicate(field, value)
 	case "from", "to", "header-to", "cc", "bcc", "participant":
@@ -751,15 +853,7 @@ func (a *App) messageFieldPredicate(field, value string, access *mailboxReadAcce
 			clauses = append(clauses, sender)
 		}
 		// 三列都是 JSON 地址列表。按入库时的转义匹配 a&b 等地址，排除空列表和 nil 切片。
-		columns := []string{"m.to_addrs", "m.cc_addrs", "m.bcc_addrs"}
-		// to: 保留任一收件人的语义。header-to: 只查 To 头。
-		if field == "header-to" {
-			columns = columns[:1]
-		} else if field == "cc" {
-			columns = columns[1:2]
-		} else if field == "bcc" {
-			columns = columns[2:]
-		}
+		columns := messageRecipientColumns(field)
 		like, decode, err := a.recipientLikePattern(value)
 		if err != nil {
 			return "", nil, err
@@ -866,7 +960,7 @@ func (a *App) messageSearchLike(term string, searchAttachments bool) (string, []
 // instead let each query choose its own index and let the page stop at LIMIT.
 func shouldReuseSearchMatches(field, value string, access *mailboxReadAccess) bool {
 	switch field {
-	case "body", "to-domain", "participant-domain":
+	case "body", "to-domain", "participant-domain", "to-address", "header-to-address", "cc-address", "bcc-address", "participant-address":
 		return true
 	case "has":
 		return (isSpecialAttachmentKind(value) || reportPartFilter(value) != "" || attachmentPartFilter(value) != "") && canSearchAttachmentMetadata(access)
@@ -877,45 +971,135 @@ func shouldReuseSearchMatches(field, value string, access *mailboxReadAccess) bo
 	}
 }
 
+const maxWebmailSearchTerms = 64
+
+// 未识别的前缀、空值、无效日期或大小仍按普通文本搜索。只对有效字段应用排除。
+func (a *App) webmailFieldToken(token string, access *mailboxReadAccess, now time.Time, loc *time.Location) (string, []any, bool, error) {
+	raw, exclude := strings.CutPrefix(token, "-")
+	field, raw, ok := strings.Cut(raw, ":")
+	if !ok {
+		return "", nil, false, nil
+	}
+	value := strings.TrimSpace(strings.ReplaceAll(raw, `"`, ""))
+	if value == "" {
+		return "", nil, false, nil
+	}
+	field = canonicalMessageSearchField(field)
+	clause, args, err := a.messageFieldPredicate(field, value, access, now, loc)
+	if errors.Is(err, errSearchPatternTooLong) {
+		return "", nil, false, err
+	}
+	if err != nil || clause == "" {
+		return "", nil, false, nil
+	}
+	if exclude {
+		clause = "NOT (" + clause + ")"
+	}
+	return clause, args, shouldReuseSearchMatches(field, value, access), nil
+}
+
+type webmailFieldGroup struct {
+	clause   string
+	args     []any
+	reuse    bool
+	terms    int
+	consumed int
+}
+
+// {from:alice cc:bob} 命中任一条件，-{...} 排除整组。仅识别至少两个
+// 有效字段组成的非嵌套分组，其他输入继续按原来的逐词规则处理。
+func (a *App) webmailAlternatives(tokens []string, access *mailboxReadAccess, now time.Time, loc *time.Location) (webmailFieldGroup, error) {
+	first, exclude := strings.CutPrefix(tokens[0], "-")
+	first, ok := strings.CutPrefix(first, "{")
+	if !ok {
+		return webmailFieldGroup{}, nil
+	}
+	var group webmailFieldGroup
+	var clauses []string
+	for i, raw := range tokens {
+		if i == 0 {
+			raw = first
+		}
+		raw, last := strings.CutSuffix(raw, "}")
+		if strings.ContainsAny(raw, "{}") || strings.Count(raw, `"`)%2 != 0 {
+			break
+		}
+		if raw != "" {
+			clause, args, reuse, err := a.webmailFieldToken(raw, access, now, loc)
+			if err != nil || clause == "" {
+				return webmailFieldGroup{}, err
+			}
+			clauses = append(clauses, "("+clause+")")
+			group.args = append(group.args, args...)
+			group.reuse = group.reuse || reuse
+			if len(clauses) > maxWebmailSearchTerms {
+				return webmailFieldGroup{}, fmt.Errorf("too many search terms (maximum %d)", maxWebmailSearchTerms)
+			}
+		}
+		if last {
+			if len(clauses) < 2 {
+				break
+			}
+			group.clause = "(" + strings.Join(clauses, " OR ") + ")"
+			if exclude {
+				group.clause = "NOT " + group.clause
+			}
+			group.terms = len(clauses)
+			group.consumed = i + 1
+			return group, nil
+		}
+	}
+	return webmailFieldGroup{}, nil
+}
+
+func (a *App) webmailSearchFilter(q string, access *mailboxReadAccess, now time.Time) (string, []any, bool, error) {
+	return a.webmailSearchFilterInLocation(q, access, now, time.UTC)
+}
+
 // 每个词都要命中，但可以分布在不同字段和可见附件名中。短词不能交给 trigram，
 // 也不能因其它词走了全文索引就忽略它。引号短语在两条路径中都按一个词处理。
-func (a *App) webmailSearchFilter(q string, access *mailboxReadAccess, now time.Time) (string, []any, bool, error) {
+func (a *App) webmailSearchFilterInLocation(q string, access *mailboxReadAccess, now time.Time, loc *time.Location) (string, []any, bool, error) {
 	searchAttachments := canSearchAttachmentMetadata(access)
 	var where strings.Builder
 	var likeTerms, ftsPhrases []string
 	var args []any
 	reuseMatches := false
 	seen := map[string]bool{}
-	for token := range messageSearchTokens(q) {
-		term := strings.TrimSpace(strings.ReplaceAll(token, "\"", ""))
+	terms := 0
+	tokens := slices.Collect(messageSearchTokens(q))
+	for len(tokens) > 0 {
+		group, err := a.webmailAlternatives(tokens, access, now, loc)
+		if err != nil {
+			return "", nil, false, err
+		}
+		token := tokens[0]
+		if group.consumed > 0 {
+			token = strings.Join(tokens[:group.consumed], " ")
+			tokens = tokens[group.consumed:]
+		} else {
+			tokens = tokens[1:]
+		}
+		term := strings.TrimSpace(strings.ReplaceAll(token, `"`, ""))
 		if term == "" || seen[token] {
 			continue
 		}
 		seen[token] = true
-		// 每个不同的词都会增加 SQL 表达式深度、参数和子查询数量。
-		if len(seen) > 64 {
-			return "", nil, false, fmt.Errorf("too many search terms (maximum 64)")
+		// 分组中的每个分支同样消耗 SQL 表达式和参数预算。
+		terms += max(1, group.terms)
+		if terms > maxWebmailSearchTerms {
+			return "", nil, false, fmt.Errorf("too many search terms (maximum %d)", maxWebmailSearchTerms)
 		}
-		// 仅识别未被引号包裹的字段名。空值、未知前缀和无效日期或大小保留字面搜索语义。
-		fieldToken, fieldExclude := strings.CutPrefix(token, "-")
-		if field, raw, ok := strings.Cut(fieldToken, ":"); ok {
-			if value := strings.TrimSpace(strings.ReplaceAll(raw, "\"", "")); value != "" {
-				// 只对有效字段应用排除。-42、-unknown:x 和整段带引号的词仍按原文检索。
-				field = canonicalMessageSearchField(field)
-				clause, params, err := a.messageFieldPredicate(field, value, access, now)
-				if errors.Is(err, errSearchPatternTooLong) {
-					return "", nil, false, err
-				}
-				if err == nil && clause != "" {
-					reuseMatches = reuseMatches || shouldReuseSearchMatches(field, value, access)
-					if fieldExclude {
-						clause = "NOT (" + clause + ")"
-					}
-					where.WriteString(" AND " + clause)
-					args = append(args, params...)
-					continue
-				}
+		if group.consumed == 0 {
+			group.clause, group.args, group.reuse, err = a.webmailFieldToken(token, access, now, loc)
+			if err != nil {
+				return "", nil, false, err
 			}
+		}
+		if group.clause != "" {
+			reuseMatches = reuseMatches || group.reuse
+			where.WriteString(" AND " + group.clause)
+			args = append(args, group.args...)
+			continue
 		}
 		// FTS 也索引了空地址列表的 JSON null。其子串需逐列排除空列表。
 		if !a.messageSearchFTS || utf8.RuneCountInString(term) < 3 || (len(term) <= 4 && strings.Contains("null", strings.ToLower(term))) {

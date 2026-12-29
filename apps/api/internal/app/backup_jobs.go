@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"crypto/cipher"
 	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
@@ -296,15 +297,41 @@ func (a *App) backupSeal(key string, value any) (string, error) {
 }
 
 func (a *App) backupOpen(key, raw string, dst any) error {
-	crypt, err := a.backupCipher()
-	if err != nil || len(raw) > maxBackupDestinationCiphertext || !strings.HasPrefix(raw, "v1:") {
+	var decoder backupRowDecoder
+	return decoder.open(a, key, raw, dst)
+}
+
+// Scoped to one sequential scan. Keep ciphertext strings intact for CAS and
+// authenticate each row with its own settings key before decoding any JSON.
+type backupRowDecoder struct {
+	aead   cipher.AEAD
+	buffer []byte
+}
+
+func (d *backupRowDecoder) open(a *App, key, raw string, dst any) error {
+	if len(raw) > maxBackupDestinationCiphertext || !strings.HasPrefix(raw, "v1:") {
 		return errBackupKey
 	}
-	data, err := base64.StdEncoding.DecodeString(raw[3:])
-	if err != nil || len(data) < crypt.NonceSize()+crypt.Overhead() {
+	if d.aead == nil {
+		crypt, err := a.backupCipher()
+		if err != nil {
+			return errBackupKey
+		}
+		d.aead = crypt
+	}
+	size := base64.StdEncoding.DecodedLen(len(raw) - 3)
+	if cap(d.buffer) < size {
+		d.buffer = make([]byte, size)
+	}
+	data := d.buffer[:size]
+	defer clear(data)
+	n, err := base64.StdEncoding.Decode(data, []byte(raw[3:]))
+	nonceSize := d.aead.NonceSize()
+	if err != nil || n < nonceSize+d.aead.Overhead() {
 		return errBackupKey
 	}
-	plain, err := crypt.Open(nil, data[:crypt.NonceSize()], data[crypt.NonceSize():], []byte(key))
+	ciphertext := data[nonceSize:n]
+	plain, err := d.aead.Open(ciphertext[:0], data[:nonceSize], ciphertext, []byte(key))
 	if err != nil || json.Unmarshal(plain, dst) != nil {
 		return errBackupKey
 	}

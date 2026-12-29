@@ -182,6 +182,11 @@ func (a *App) translateMailContent(w http.ResponseWriter, r *http.Request, bodyT
 	}
 	if strings.TrimSpace(bodyHTML) != "" {
 		result, err := a.translateHTMLTextNodes(r.Context(), a.policy, bodyHTML, target, maxChars)
+		if errors.Is(err, errNoMailTranslation) {
+			// 正文和摘要可能来自同一份 HTML，不能通过回退绕过免译标记。
+			respondError(w, http.StatusBadRequest, err.Error())
+			return
+		}
 		if err != nil {
 			fail(err)
 			return
@@ -197,8 +202,8 @@ func (a *App) translateMailContent(w http.ResponseWriter, r *http.Request, bodyT
 	if text == "" {
 		text = strings.TrimSpace(snippet)
 	}
-	if text == "" {
-		respondError(w, http.StatusBadRequest, "message has no translatable text")
+	if text == "" || mailTranslationAddress(text) {
+		respondError(w, http.StatusBadRequest, errNoMailTranslation.Error())
 		return
 	}
 	text, truncated := truncateRunes(text, maxChars)
@@ -545,6 +550,23 @@ func googleDictTranslate(ctx context.Context, texts []string, target string) ([]
 	return results, source, nil
 }
 
+// Validate the whole response before caching any translated text. A single
+// Decoder.Decode can succeed before a short HTTP read or trailing error, and
+// encoding/json silently replaces malformed UTF-8 in strings.
+func decodeBuiltinTranslation(body io.Reader, limit int64, dst any) error {
+	data, err := io.ReadAll(io.LimitReader(body, limit+1))
+	if err != nil {
+		return errors.New("incomplete translation response")
+	}
+	if int64(len(data)) > limit {
+		return errors.New("translation response too large")
+	}
+	if !utf8.Valid(data) || json.Unmarshal(data, dst) != nil {
+		return errors.New("invalid translation response")
+	}
+	return nil
+}
+
 func googleDictBatch(ctx context.Context, texts []string, target string) ([]string, string, error) {
 	reqCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
@@ -576,7 +598,7 @@ func googleDictBatch(ctx context.Context, texts []string, target string) ([]stri
 		return nil, "", fmt.Errorf("dict endpoint status %d", res.StatusCode)
 	}
 	var raw any
-	if err := json.NewDecoder(io.LimitReader(res.Body, 8*1024*1024)).Decode(&raw); err != nil {
+	if err := decodeBuiltinTranslation(res.Body, 8<<20, &raw); err != nil {
 		return nil, "", err
 	}
 	return parseChromeDictResponse(raw)
@@ -655,7 +677,7 @@ func googleGTXTranslate(ctx context.Context, text, target string) (string, strin
 		return "", "", gtxStatusError(res.StatusCode)
 	}
 	var raw any
-	if err := json.NewDecoder(io.LimitReader(res.Body, 8*1024*1024)).Decode(&raw); err != nil {
+	if err := decodeBuiltinTranslation(res.Body, 8<<20, &raw); err != nil {
 		return "", "", err
 	}
 	translated, source := parseGoogleTranslateResponse(raw)
@@ -701,7 +723,7 @@ func myMemoryTranslate(ctx context.Context, text, target string) (string, error)
 		} `json:"responseData"`
 		ResponseStatus any `json:"responseStatus"`
 	}
-	if err := json.NewDecoder(io.LimitReader(res.Body, 2*1024*1024)).Decode(&payload); err != nil {
+	if err := decodeBuiltinTranslation(res.Body, 2<<20, &payload); err != nil {
 		return "", err
 	}
 	// 免费额度用尽时 MyMemory 仍回 HTTP 200，正文是
@@ -741,7 +763,49 @@ func myMemoryLang(target string) string {
 	}
 }
 
-// translateHTMLTextNodes 从译后 HTML 生成纯文本。没有可译节点时返回 nil, nil。
+var errNoMailTranslation = errors.New("message has no translatable text")
+
+// 仅跳过独立地址，链接的自然语言标题仍可翻译。按原文判断，避免预算
+// 截断 URL 或邮箱后把半个地址发给翻译服务。
+func mailTranslationAddress(text string) bool {
+	if len(text) <= 320 && strings.Contains(text, "@") && validRecipientAddress(strings.ToLower(text)) {
+		return true
+	}
+	scheme, _, ok := strings.Cut(text, "://")
+	if !ok || !(strings.EqualFold(scheme, "https") || strings.EqualFold(scheme, "http")) || strings.ContainsFunc(text, unicode.IsSpace) {
+		return false
+	}
+	u, err := url.Parse(text)
+	return err == nil && u.Hostname() != ""
+}
+
+// notranslate 是常用的品牌和产品名标记。兼容仍带 translate 属性的
+// 已存邮件，子节点可显式恢复翻译，不改变兄弟节点。
+func mailTranslationDisabled(n *html.Node, inherited bool) bool {
+	for _, attr := range n.Attr {
+		if attr.Namespace != "" {
+			continue
+		}
+		switch attr.Key {
+		case "class":
+			for class := range strings.FieldsSeq(attr.Val) {
+				if class == "notranslate" {
+					return true
+				}
+			}
+		case "translate":
+			switch strings.ToLower(attr.Val) {
+			case "no":
+				inherited = true
+			case "", "yes":
+				inherited = false
+			}
+		}
+	}
+	return inherited
+}
+
+// translateHTMLTextNodes 从译后 HTML 生成纯文本。仅在允许回退时返回 nil, nil。
 func (a *App) translateHTMLTextNodes(ctx context.Context, policy *HTMLPolicy, bodyHTML, target string, maxChars int) (*translateMailMessageResponse, error) {
 	nodes, err := html.ParseFragment(strings.NewReader(bodyHTML), nil)
 	if err != nil {
@@ -756,10 +820,14 @@ func (a *App) translateHTMLTextNodes(ctx context.Context, policy *HTMLPolicy, bo
 	var targets []translationTarget
 	var containers []*html.Node
 	var snippets []string
-	var walk func(*html.Node)
-	walk = func(n *html.Node) {
-		if n.Type == html.ElementNode && shouldSkipHTMLTranslationElement(n.Data) {
-			return
+	var protected bool
+	var walk func(*html.Node, bool)
+	walk = func(n *html.Node, disabled bool) {
+		if n.Type == html.ElementNode {
+			if shouldSkipHTMLTranslationElement(n.Data) {
+				return
+			}
+			disabled = mailTranslationDisabled(n, disabled)
 		}
 		// 图片关闭加载时 alt 是读者能看到的正文。只翻译该属性，
 		// 不读取图片，也不将图片地址或其他属性发送给翻译服务。
@@ -777,6 +845,10 @@ func (a *App) translateHTMLTextNodes(ctx context.Context, policy *HTMLPolicy, bo
 		if content != nil {
 			text := strings.TrimSpace(*content)
 			if containsTranslatableLetter(text) {
+				if disabled || mailTranslationAddress(text) {
+					protected = true
+					return
+				}
 				if remaining <= 0 {
 					truncated = true
 					return
@@ -793,7 +865,7 @@ func (a *App) translateHTMLTextNodes(ctx context.Context, policy *HTMLPolicy, bo
 		}
 		before := len(targets)
 		for c := n.FirstChild; c != nil && !truncated; c = c.NextSibling {
-			walk(c)
+			walk(c, disabled)
 		}
 		// 只记录含翻译目标的祖先，按从内到外的顺序处理嵌套的行内格式。
 		if len(targets) > before && n.Type == html.ElementNode {
@@ -801,12 +873,15 @@ func (a *App) translateHTMLTextNodes(ctx context.Context, policy *HTMLPolicy, bo
 		}
 	}
 	for _, n := range nodes {
-		walk(n)
+		walk(n, false)
 		if truncated {
 			break
 		}
 	}
 	if len(snippets) == 0 {
+		if protected {
+			return nil, errNoMailTranslation
+		}
 		return nil, nil
 	}
 	translated, source, provider, err := a.translateTexts(ctx, snippets, target)
@@ -837,8 +912,9 @@ func (a *App) translateHTMLTextNodes(ctx context.Context, policy *HTMLPolicy, bo
 			}
 		}
 	}
+	styles := make(map[translatedMailStyle]string)
 	for _, n := range containers {
-		markTranslatedMailLanguage(n, target, fullyTranslated)
+		markTranslatedMailLanguage(n, target, fullyTranslated, styles)
 	}
 	var b bytes.Buffer
 	for _, n := range nodes {
@@ -866,7 +942,7 @@ func (a *App) translateHTMLTextNodes(ctx context.Context, policy *HTMLPolicy, bo
 
 // 仅给整段已翻译的文本标注朗读语言。保留混排、截断及含代码或图片的
 // 容器原有语言，不改变表格列序、列表标记或未翻译的双向文本。
-func markTranslatedMailLanguage(n *html.Node, target string, fullyTranslated map[*html.Node]bool) {
+func markTranslatedMailLanguage(n *html.Node, target string, fullyTranslated map[*html.Node]bool, styles map[translatedMailStyle]string) {
 	paragraph, inline := false, false
 	switch n.Data {
 	case "body", "article", "aside", "section", "summary", "center",
@@ -906,10 +982,18 @@ func markTranslatedMailLanguage(n *html.Node, target string, fullyTranslated map
 	}
 	setTranslatedMailAttribute(n, "lang", target)
 	// 短按钮或表头翻译后可能长达一整句。只放开完整译文自身的
-	// nowrap 和链接的固定高度，保留周围邮件的布局设置。
+	// nowrap 和文本的固定高度，保留周围邮件的布局设置。
 	for i, attr := range n.Attr {
 		if attr.Namespace == "" && attr.Key == "style" {
-			n.Attr[i].Val = wrapTranslatedMailStyle(attr.Val, n.DataAtom == atom.A)
+			key := translatedMailStyle{attr.Val, n.DataAtom}
+			wrapped, ok := styles[key]
+			if !ok {
+				wrapped = wrapTranslatedMailStyle(key.css, key.tag)
+				if len(styles) < 64 {
+					styles[key] = wrapped
+				}
+			}
+			n.Attr[i].Val = wrapped
 		}
 	}
 	// 目前支持的目标语言（简繁中文、英文）均为从左至右。bdo 会强制反转
@@ -955,11 +1039,23 @@ func translatedMailDirection(n *html.Node) string {
 	return ""
 }
 
-var translatedLinkHeight = regexp.MustCompile(`(?i)^(?:[0-9]*[1-9][0-9]*(?:\.[0-9]*)?|[0-9]*\.[0-9]*[1-9][0-9]*)(?:px|em|rem|pt|pc|cm|mm|in|ex|ch)$`)
+var translatedFixedLength = regexp.MustCompile(`(?i)^(?:[0-9]*[1-9][0-9]*(?:\.[0-9]*)?|[0-9]*\.[0-9]*[1-9][0-9]*)(?:px|em|rem|pt|pc|cm|mm|in|ex|ch)$`)
 
-func wrapTranslatedMailStyle(style string, link bool) string {
+// 同一封模板邮件的单元格和按钮常重复相同的声明。仅在本次翻译内
+// 复用解析结果，同一声明在文本、链接与表格上的处理不同。
+type translatedMailStyle struct {
+	css string
+	tag atom.Atom
+}
+
+func wrapTranslatedMailStyle(style string, tag atom.Atom) string {
+	var resize bool
+	switch tag {
+	case atom.A, atom.P, atom.H1, atom.H2, atom.H3, atom.H4, atom.H5, atom.H6:
+		resize = true
+	}
 	lower := strings.ToLower(style)
-	if !strings.Contains(lower, "nowrap") && !(link && strings.Contains(lower, "height")) {
+	if !strings.Contains(lower, "nowrap") && !((resize || tag == atom.Span) && strings.Contains(lower, "height")) {
 		return style
 	}
 	// Use the same declaration parser as the HTML policy to preserve quoted
@@ -972,6 +1068,14 @@ func wrapTranslatedMailStyle(style string, link bool) string {
 	if err != nil {
 		return style
 	}
+	// 邮件按钮常在链接中嵌套有独立高度的标签。普通行内 span 不参与高度计算。
+	if tag == atom.Span {
+		for _, declaration := range declarations {
+			if strings.EqualFold(declaration.Property, "display") {
+				resize = strings.EqualFold(declaration.Value, "block") || strings.EqualFold(declaration.Value, "inline-block")
+			}
+		}
+	}
 	changed := false
 	for _, declaration := range declarations {
 		switch strings.ToLower(declaration.Property) {
@@ -980,9 +1084,9 @@ func wrapTranslatedMailStyle(style string, link bool) string {
 				declaration.Value, changed = "normal", true
 			}
 		case "height":
-			// Fixed-height links can overlap the next paragraph when translated
+			// Fixed-height text can overlap the next paragraph when translated
 			// text wraps. Keep zero and percentage heights used by the sender.
-			if link && translatedLinkHeight.MatchString(declaration.Value) {
+			if resize && translatedFixedLength.MatchString(declaration.Value) {
 				declaration.Value, changed = "auto", true
 			}
 		}

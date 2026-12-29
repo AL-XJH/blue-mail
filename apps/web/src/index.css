@@ -7,7 +7,6 @@
 @custom-variant dark (&:where(.dark, .dark *));
 
 @theme inline {
-  --font-sans: "MiSans VF", system-ui, "PingFang SC", "Microsoft YaHei", sans-serif;
   --color-border: hsl(var(--border));
   --color-input: hsl(var(--input));
   --color-ring: hsl(var(--ring));
@@ -32,6 +31,7 @@
   --color-brand-soft: hsl(var(--brand-soft));
   --color-brand-strong: hsl(var(--brand-strong));
   --color-stats: hsl(var(--stats));
+  --color-stats-track: hsl(var(--stats-track));
   --color-stats-soft: hsl(var(--stats-soft));
   --color-stats-strong: hsl(var(--stats-strong));
   --color-success: hsl(var(--success));
@@ -110,9 +110,11 @@
     --brand-foreground: 0 0% 100%;
     --brand-soft: 221 90% 96%;
     --brand-strong: 221 72% 42%;
+    /* 图表、图例和统计卡片共用当前主题。接近容量上限仍保留告警色。 */
     --stats: var(--brand);
     --stats-strong: var(--brand-strong);
     --stats-soft: var(--brand-soft);
+    --stats-track: var(--hue, 221) var(--accent-saturation, 38%) 87%;
     /* 全站统一的「成功/已复制」绿：NIPPON COLORS 常磐緑 #1B813E。 */
     --success: 140 65% 31%;
     --success-strong: 140 70% 24%;
@@ -123,6 +125,7 @@
     --warning-soft: 48 100% 96%;
     --warning-border: 48 97% 77%;
     --radius: 4px;
+    --control-hover-border: hsl(var(--brand) / 0.72);
     --button-ink: 222 30% 13%;
     --button-ink-hover: 222 26% 24%;
     --button-ink-active: 222 28% 19%;
@@ -154,7 +157,7 @@
     @apply border-border;
   }
   body {
-    @apply bg-background font-sans text-foreground antialiased;
+    @apply bg-background text-foreground antialiased;
     font-feature-settings:
       "cv02" 1,
       "cv03" 1,
@@ -204,6 +207,7 @@
     --brand-foreground: 224 30% 10%;
     --brand-soft: 221 40% 18%;
     --brand-strong: 217 91% 72%;
+    --stats-track: var(--hue, 221) var(--accent-saturation, 26%) 23%;
     --success: 140 45% 55%;
     --success-strong: 140 50% 72%;
     --success-soft: 145 28% 15%;
@@ -212,10 +216,10 @@
     --warning-strong: 46 97% 65%;
     --warning-soft: 21 92% 15%;
     --warning-border: 22 78% 27%;
-    --button-ink: 220 14% 20%;
-    --button-ink-hover: 220 12% 31%;
-    --button-ink-active: 220 14% 25%;
-    --button-ink-foreground: 210 25% 96%;
+    --button-ink: var(--brand);
+    --button-ink-hover: var(--brand-strong);
+    --button-ink-active: 217 90% 61%;
+    --button-ink-foreground: var(--brand-foreground);
     --button-ink-shadow: 0 1px 2px hsl(0 0% 0% / 0.5);
     --button-ink-shadow-hover: 0 3px 10px -2px hsl(0 0% 0% / 0.6);
     --sidebar-background: 224 24% 9.5%;
@@ -244,46 +248,47 @@
     --swatch: var(--blue);
     --hue: 221;
   }
-  :root[data-palette="matcha"],
-  [data-swatch="matcha"] {
-    --hue: 90;
-    --tone: 30%;
-    --accent-saturation: 25%;
-    --swatch: var(--hue) var(--accent-saturation) var(--tone);
-  }
-  :root[data-palette="fuji"],
-  [data-swatch="fuji"] {
-    --hue: 266;
-    --tone: 41%;
-    --accent-saturation: 24%;
-    --swatch: var(--hue) var(--accent-saturation) var(--tone);
-  }
-  :root[data-palette="kaki"],
-  [data-swatch="kaki"] {
-    --hue: 19;
-    --tone: 36%;
-    --accent-saturation: 36%;
-    --swatch: var(--hue) var(--accent-saturation) var(--tone);
-  }
-  :root[data-palette="kohaku"],
-  [data-swatch="kohaku"] {
-    --hue: 36;
+  /* 沿用已保存的键。每套色板单独控制色相、饱和度和浅色主色亮度。 */
+  :root[data-palette="jade"],
+  [data-swatch="jade"] {
+    --hue: 89;
+    --accent-saturation: 28%;
     --tone: 31%;
-    --accent-saturation: 46%;
     --swatch: var(--hue) var(--accent-saturation) var(--tone);
   }
-  :root[data-palette="sakura"],
-  [data-swatch="sakura"] {
-    --hue: 345;
-    --tone: 41%;
-    --accent-saturation: 30%;
+  :root[data-palette="violet"],
+  [data-swatch="violet"] {
+    --hue: 259;
+    --accent-saturation: 26%;
+    --tone: 44%;
     --swatch: var(--hue) var(--accent-saturation) var(--tone);
   }
-  :root[data-palette="kon"],
-  [data-swatch="kon"] {
-    --hue: 212;
+  :root[data-palette="clay"],
+  [data-swatch="clay"] {
+    --hue: 17;
+    --accent-saturation: 38%;
+    --tone: 38%;
+    --swatch: var(--hue) var(--accent-saturation) var(--tone);
+  }
+  :root[data-palette="amber"],
+  [data-swatch="amber"] {
+    --hue: 38;
+    --accent-saturation: 44%;
     --tone: 32%;
-    --accent-saturation: 32%;
+    --swatch: var(--hue) var(--accent-saturation) var(--tone);
+  }
+  :root[data-palette="rose"],
+  [data-swatch="rose"] {
+    --hue: 345;
+    --accent-saturation: 31%;
+    --tone: 40%;
+    --swatch: var(--hue) var(--accent-saturation) var(--tone);
+  }
+  :root[data-palette="lagoon"],
+  [data-swatch="lagoon"] {
+    --hue: 211;
+    --accent-saturation: 36%;
+    --tone: 33%;
     --swatch: var(--hue) var(--accent-saturation) var(--tone);
   }
   :root[data-palette="graphite"],
@@ -293,7 +298,35 @@
     --swatch: var(--hue) 10% var(--tone);
     --accent-saturation: 10%;
   }
-  /* 石墨只降低自身的饱和度，不影响其他深色色样。 */
+  :root[data-palette="pine"],
+  [data-swatch="pine"] {
+    --hue: 151;
+    --accent-saturation: 49%;
+    --tone: 28%;
+    --swatch: var(--hue) var(--accent-saturation) var(--tone);
+  }
+  :root[data-palette="cyan"],
+  [data-swatch="cyan"] {
+    --hue: 188;
+    --accent-saturation: 57%;
+    --tone: 31%;
+    --swatch: var(--hue) var(--accent-saturation) var(--tone);
+  }
+  :root[data-palette="plum"],
+  [data-swatch="plum"] {
+    --hue: 305;
+    --accent-saturation: 38%;
+    --tone: 39%;
+    --swatch: var(--hue) var(--accent-saturation) var(--tone);
+  }
+  :root[data-palette="vermilion"],
+  [data-swatch="vermilion"] {
+    --hue: 3;
+    --accent-saturation: 56%;
+    --tone: 41%;
+    --swatch: var(--hue) var(--accent-saturation) var(--tone);
+  }
+  /* 预览不继承当前配色的饱和度。 */
   :where([data-swatch]) {
     --accent-saturation: initial;
   }
@@ -360,27 +393,43 @@
     --muted-foreground: 222 20% 24%;
     --border: 222 12% 50%;
     --input: 222 18% 37%;
+    --brand-strong: var(--hue, 221) var(--accent-saturation, 68%) 15%;
+    --button-ink-hover: var(--hue, 221) var(--accent-saturation, 68%) 22%;
+    --button-ink-active: var(--hue, 221) var(--accent-saturation, 68%) 10%;
+    --stats-track: var(--hue, 221) 18% 93%;
   }
   :root.dark[data-contrast="more"] {
     --foreground: 0 0% 100%;
     --muted-foreground: 210 20% 87%;
     --border: 215 12% 54%;
     --input: 215 18% 68%;
+    --brand-strong: var(--hue, 221) var(--accent-saturation, 68%) 90%;
+    --button-ink-hover: var(--hue, 221) var(--accent-saturation, 68%) 96%;
+    --button-ink-active: var(--hue, 221) var(--accent-saturation, 68%) 82%;
+    --stats-track: var(--hue, 221) 14% 15%;
   }
   :root[data-contrast="more"] {
+    --stats: var(--stats-strong);
+    --button-ink: var(--brand-strong);
+    --control-hover-border: hsl(var(--brand-strong));
     --sidebar-foreground: var(--foreground);
     --card-foreground: var(--foreground);
     --popover-foreground: var(--foreground);
     --sidebar-border: var(--border);
     --secondary-foreground: var(--foreground);
-    --stats: var(--brand-strong);
-    --stats-strong: var(--foreground);
     --ring: var(--foreground);
     --scroll-thumb: var(--muted-foreground);
   }
   :root[data-contrast="more"] :focus-visible {
     outline: 2px solid hsl(var(--ring));
     outline-offset: 2px;
+  }
+  /* 高对比度下主操作和统计图使用加深或提亮的色调，预览同步展示。 */
+  :root[data-contrast="more"]:not(.dark) [data-swatch] {
+    --swatch: var(--hue) var(--accent-saturation, 68%) 15%;
+  }
+  :root.dark[data-contrast="more"] [data-swatch] {
+    --swatch: var(--hue) var(--accent-saturation, 68%) 90%;
   }
   [data-shape="classic"] {
     --radius: 4px;
@@ -417,14 +466,22 @@
   }
 }
 
-/* 原生表单与 Radix 选择器共用边框状态，页面仍可通过工具类覆盖。 */
 @layer components {
+  /* 按下位移也遵循应用内的减少动态设置，保留颜色反馈。 */
+  @media (prefers-reduced-motion: no-preference) {
+    :root:not([data-motion="reduce"]) .ui-button:active:not(:disabled) {
+      translate: 0 1px;
+      scale: 0.99;
+    }
+  }
+
+  /* 原生表单与 Radix 选择器共用边框状态，页面仍可通过工具类覆盖。 */
   .ui-field {
     @apply border-input;
   }
   @media (hover: hover) {
     .ui-field:where(:enabled:hover) {
-      @apply border-muted-foreground/60;
+      border-color: var(--control-hover-border);
     }
   }
   .ui-field:focus-visible,
@@ -433,6 +490,16 @@
   }
   .ui-field[aria-invalid="true"] {
     @apply border-destructive ring-destructive/25;
+  }
+}
+
+/* 控件和工具类会在基础层之后隐藏原生轮廓。高对比度下恢复实线，
+   强制色模式继续使用系统配色和各控件自己的轮廓位置。 */
+@media (forced-colors: none) {
+  :root[data-contrast="more"]
+    :is(.ui-field, .ui-button, .ui-switch, .ui-checkbox, .ui-badge):focus-visible {
+    outline: 2px solid hsl(var(--ring));
+    outline-offset: 2px;
   }
 }
 
@@ -446,12 +513,6 @@
     outline-offset: 2px;
   }
 
-  .stats-bar-grow,
-  [data-stats-fill] {
-    forced-color-adjust: none;
-    background-color: Highlight;
-    color: Highlight;
-  }
   /* 为自绘开关和复选框配对系统颜色，保留轨道、滑块和禁用态。 */
   .ui-switch,
   .ui-checkbox {
@@ -542,6 +603,38 @@ html.theme-transition::before {
   }
 }
 
+/* 不确定时长的路由加载，不显示虚假的完成比例。减少动效时只留下静态色带。 */
+.route-loading-track::before {
+  content: "";
+  display: block;
+  width: 40%;
+  height: 100%;
+  margin-inline: auto;
+  background: hsl(var(--stats));
+  border-radius: inherit;
+}
+
+@media (prefers-reduced-motion: no-preference) and (forced-colors: none) {
+  :root:not([data-motion="reduce"]) .route-loading-track::before {
+    animation: route-loading 1.2s ease-in-out infinite alternate;
+  }
+}
+
+@keyframes route-loading {
+  from {
+    transform: translateX(-75%);
+  }
+  to {
+    transform: translateX(75%);
+  }
+}
+
+@media (forced-colors: active) {
+  .route-loading-track {
+    border: 2px dotted CanvasText;
+  }
+}
+
 .auth-card {
   animation: ui-rise-in 200ms var(--ease-out-quart) both;
   box-shadow: var(--panel-shadow);
@@ -571,6 +664,18 @@ html.theme-transition::before {
 [data-sidebar="menu-button"][data-active="true"]::before {
   height: 16px;
   opacity: 1;
+}
+
+/* 系统强制色会隐藏焦点阴影和选中背景。内描边在折叠侧栏中也不会被裁掉。 */
+@media (forced-colors: active) {
+  [data-sidebar="menu-button"]:focus-visible {
+    outline: 2px solid CanvasText;
+    outline-offset: -2px;
+  }
+  [data-sidebar="menu-button"][data-active="true"]::before {
+    left: 3px;
+    border-left: 2px solid CanvasText;
+  }
 }
 
 /* 邮件行：hover 只加底色与左侧细线，不占布局 */

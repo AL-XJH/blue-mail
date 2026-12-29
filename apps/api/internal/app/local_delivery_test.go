@@ -338,3 +338,34 @@ func TestLocalDeliveryTerminalReceiptsRollbackTogether(t *testing.T) {
 	a.processLocalDelivery(t.Context(), "fail-job")
 	check("failed", localDeliveryMaxAttempts, len(recipients))
 }
+
+func TestLocalDeliveryRejectsInconsistentSnapshots(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	_, mb := defaultAdminUserAndMailbox(t, a)
+	now := a.now().UTC()
+	msg := storedMessage{MessageID: "<wrong-route@example.test>", From: mb.Address, To: []string{mb.Address}, BodyText: "body", SentAt: now, ReceivedAt: now}
+	for _, tc := range []struct{ name, target, payload string }{
+		{"null", mb.ID, "null"},
+		{"empty", mb.ID, "{}"},
+		{"misrouted", mb.ID, jsonEncode(localDeliveryPayload{Message: msg, CatchAll: []string{"other@blue-mail.local"}})},
+		{"rewritten", localCatchAllJobTarget, jsonEncode(localDeliveryPayload{Message: msg, CatchAll: []string{"o'brien@blue-mail.local"}})},
+		{"partial", localCatchAllJobTarget, jsonEncode(localDeliveryPayload{Message: msg, CatchAll: []string{"one@blue-mail.local", ""}})},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			id := newID("job")
+			if _, err := a.db.Exec(`INSERT INTO local_delivery_jobs(id,source_id,target_mailbox_id,payload,status,attempts,next_attempt_at,created_at,updated_at)
+ VALUES(?,?,?,?,'queued',?,'','','')`, id, id, tc.target, tc.payload, localDeliveryMaxAttempts-1); err != nil {
+				t.Fatal(err)
+			}
+			a.processLocalDelivery(t.Context(), id)
+			var status, payload string
+			var invalidReceipts, copies int
+			err := a.db.QueryRow(`SELECT status,payload,(SELECT COUNT(*) FROM delivery_events WHERE sent_message_id=? AND (status='delivered' OR recipient<>?)),
+ (SELECT COUNT(*) FROM messages WHERE message_id=? OR id=j.message_id) FROM local_delivery_jobs j WHERE id=?`, id, mb.Address, msg.MessageID, id).Scan(&status, &payload, &invalidReceipts, &copies)
+			if err != nil || status != "failed" || payload != tc.payload || invalidReceipts != 0 || copies != 0 {
+				t.Errorf("state=%s receipts=%d copies=%d err=%v", status, invalidReceipts, copies, err)
+			}
+		})
+	}
+}

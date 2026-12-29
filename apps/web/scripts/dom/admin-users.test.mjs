@@ -8,6 +8,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
 
 const { default: UsersSection } = await import("@/components/admin-users")
 const { api } = await import("@/lib/api")
+const { adminApi } = await import("@/lib/admin-api")
 const { startAuthSession } = await import("@/lib/auth-session")
 after(() => window.close())
 
@@ -112,8 +113,8 @@ async function manageUsers(t) {
   })
   t.mock.method(api, "me", async () => ({ user: { id: "viewer", role: "admin", permissions: [] } }))
   const receipt = Promise.withResolvers()
-  const update = t.mock.method(api, "updateUser", () => receipt.promise)
-  const remove = t.mock.method(api, "deleteUser", async () => ({ ok: true }))
+  const update = t.mock.method(adminApi, "updateUser", () => receipt.promise)
+  const remove = t.mock.method(adminApi, "deleteUser", async () => ({ ok: true }))
   async function show(users, key = "list") {
     if (users) client.setQueryData(directory, { items: users })
     await act(async () =>
@@ -193,7 +194,7 @@ test("removing a user requires the same reviewed account and mailbox list", asyn
 })
 
 test("admin filters by exact permission group across pages without reading the full permission catalog", async (t) => {
-  const catalog = t.mock.method(api, "permissionGroups", async () => ({ items: [] }))
+  const catalog = t.mock.method(adminApi, "permissionGroups", async () => ({ items: [] }))
   const { show } = await manageUsers(t)
   const support = { id: "support", name: "Support" }
   const billing = { id: "billing", name: "Billing" }
@@ -237,4 +238,14 @@ test("admin filters by exact permission group across pages without reading the f
   await act(async () => delay(330))
   assert.equal(rows().length, 50)
   assert.equal(catalog.mock.callCount(), 0)
+})
+
+test("a confirmed status change cannot run in a replacement administrator session", async (t) => {
+  const { client, update } = await manageUsers(t)
+  await click(disable())
+  await act(async () => {
+    button("停用用户").click()
+    startAuthSession(client)
+  })
+  assert.equal(update.mock.callCount(), 0)
 })

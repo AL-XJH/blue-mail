@@ -846,3 +846,55 @@ func TestBackupRetentionConfirmedOutcomeDuringConcurrentChange(t *testing.T) {
 		})
 	}
 }
+
+func TestBackupRetentionPolicyChangeBeforeIntentCommit(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	ctx := t.Context()
+	entry, records, _ := backupJobFixture(t, a)
+	old := retentionHistoryFixture(t, a, entry, records, 1)
+	id := records[0].Config.ID
+	setKeep := func(keep int) {
+		t.Helper()
+		_, raw, err := a.loadBackupDestinationState(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := a.saveBackupRetention(ctx, id, backupRetentionRequest{Revision: backupRevision(raw), KeepLast: keep, Confirm: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setKeep(1)
+	job, err := a.enqueueBackupUpload(ctx, "actor", "retention-policy-commit", entry.ID, []string{id})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease, err := a.claimBackupUpload(ctx)
+	if err != nil || lease == nil {
+		t.Fatal("claim", err)
+	}
+	now := a.now().UTC()
+	result := storage.Result{DestinationID: id, State: "succeeded", ObjectKey: "synthetic/new.age", CompletedAt: &now}
+	if err := a.mutateBackupRetention(ctx, *lease, job.ID, func(current *backupJob) error {
+		current.Results, current.Phase = []storage.Result{result}, "retaining"
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// A second connection increases the minimum after planning but before the
+	// worker starts the transaction that marks the only historical copy pending.
+	worker := interleaveBeforeTransaction(t, a, func() { setKeep(2) })
+	worker.backupVerifyRemote = func(context.Context, storage.Destination, string, string, int64, storage.Credentials) error {
+		return nil
+	}
+	readbacks := 0
+	worker.backupDeleteRemote = func(ctx context.Context, _ storage.Destination, _, _ string, _ int64, _ storage.Credentials, guard func(context.Context) error) error {
+		readbacks++
+		return guard(ctx)
+	}
+	deleted, code := worker.pruneBackupDestination(ctx, *lease, job, job.Targets[0], result)
+	stored, _, err := a.backupReadJob(ctx, old.ID)
+	if err != nil || deleted != 0 || code != "retention_configuration_changed" || readbacks != 0 || stored.Pruned[id].State != "" {
+		t.Fatalf("changed minimum left receipt=%q readbacks=%d deleted=%d code=%q err=%v", stored.Pruned[id].State, readbacks, deleted, code, err)
+	}
+}

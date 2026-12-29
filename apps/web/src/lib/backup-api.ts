@@ -1,4 +1,6 @@
 import { BULK_ACTION_TIMEOUT_MS, request } from "./api"
+import { readMaintenanceStatus } from "./backup-maintenance"
+import type { MaintenanceAttempt } from "./backup-maintenance-attempt"
 import { readBackupJob } from "./backup-job"
 import { ApiError } from "./ui-errors"
 import type {
@@ -117,24 +119,51 @@ export const backupApi = {
         sha256: payload.expectedSHA256,
       }
     ),
-  backupMaintenancePlans: () =>
-    request<BackupMaintenancePlans>("/api/admin/backups/maintenance/plans"),
-  createBackupMaintenance: (payload: {
-    sourceJobId: string
-    planId: string
-    templateSHA256: string
-    requestId: string
-    password: string
-    twoFactorCode?: string
-    confirm: boolean
-  }) =>
-    request<BackupMaintenanceStatus>("/api/admin/backups/maintenance/requests", {
-      method: "POST",
-      body: JSON.stringify(payload),
-    }),
-  backupMaintenanceStatus: (requestId: string) =>
-    request<BackupMaintenanceStatus>(
-      `/api/admin/backups/maintenance/requests/${encodeURIComponent(requestId)}`
+  backupMaintenancePlans: async () => {
+    const data = await request<BackupMaintenancePlans>("/api/admin/backups/maintenance/plans")
+    if (
+      typeof data?.available !== "boolean" ||
+      !Array.isArray(data.items) ||
+      data.items.length > 64 ||
+      data.items.some(
+        (plan) =>
+          typeof plan?.id !== "string" ||
+          !/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(plan.id) ||
+          typeof plan.templateSHA256 !== "string" ||
+          !/^[a-f0-9]{64}$/.test(plan.templateSHA256) ||
+          !["sqlite", "mysql", "postgres"].includes(plan.driver) ||
+          typeof plan.queueQuarantine !== "boolean"
+      ) ||
+      new Set(data.items.map((plan) => plan.id)).size !== data.items.length
+    )
+      throw new ApiError(0, "响应内容格式错误")
+    return data
+  },
+  createBackupMaintenance: async (
+    payload: {
+      sourceJobId: string
+      planId: string
+      templateSHA256: string
+      requestId: string
+      password: string
+      twoFactorCode?: string
+      confirm: boolean
+    },
+    attempt: MaintenanceAttempt
+  ) =>
+    readMaintenanceStatus(
+      await request<BackupMaintenanceStatus>("/api/admin/backups/maintenance/requests", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }),
+      attempt
+    ),
+  backupMaintenanceStatus: async (attempt: MaintenanceAttempt) =>
+    readMaintenanceStatus(
+      await request<BackupMaintenanceStatus>(
+        `/api/admin/backups/maintenance/requests/${encodeURIComponent(attempt.statusId)}`
+      ),
+      attempt
     ),
   createBackupDiscovery: async (payload: {
     destinationId: string
@@ -153,11 +182,41 @@ export const backupApi = {
         sourceFolderId: payload.sourceFolderId,
       }
     ),
-  backupDiscoveryEntries: (id: string, cursor = "", signal?: AbortSignal) =>
-    request<BackupDiscoveryPage>(
+  backupDiscoveryEntries: async (id: string, cursor = "", signal?: AbortSignal) => {
+    const page = await request<BackupDiscoveryPage>(
       `/api/admin/backups/jobs/${encodeURIComponent(id)}/discovery${cursor ? `?cursor=${encodeURIComponent(cursor)}` : ""}`,
       { signal }
-    ),
+    )
+    const invalid = () => new ApiError(0, "响应内容格式错误")
+    if (
+      !Array.isArray(page?.items) ||
+      typeof page.nextCursor !== "string" ||
+      (page.nextCursor !== "" &&
+        (!page.nextCursor.trim() || !page.items.length || page.nextCursor === cursor))
+    )
+      throw invalid()
+    const seen = new Set<string>()
+    for (const entry of page.items) {
+      if (
+        typeof entry?.id !== "string" ||
+        !/^bdi_[a-f0-9]{64}$/.test(entry.id) ||
+        seen.has(entry.id) ||
+        typeof entry.objectKey !== "string" ||
+        !entry.objectKey.trim() ||
+        typeof entry.originalDestinationId !== "string" ||
+        !entry.originalDestinationId.trim() ||
+        typeof entry.sha256 !== "string" ||
+        !/^[a-f0-9]{64}$/i.test(entry.sha256) ||
+        !Number.isSafeInteger(entry.bytes) ||
+        entry.bytes <= 0 ||
+        typeof entry.completedAt !== "string" ||
+        !Number.isFinite(Date.parse(entry.completedAt))
+      )
+        throw invalid()
+      seen.add(entry.id)
+    }
+    return page
+  },
   createBackupSnapshot: async (payload: {
     destinationIds: string[]
     requestId: string

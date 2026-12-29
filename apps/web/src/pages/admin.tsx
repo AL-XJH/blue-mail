@@ -20,7 +20,8 @@ import {
   Copy,
   Mail,
 } from "lucide-react"
-import { api, AdminOverview, Domain, SystemSettings } from "@/lib/api"
+import { adminApi } from "@/lib/admin-api"
+import type { AdminOverview, Domain, SystemSettings } from "@/lib/api-types"
 import { cn, formatBytes } from "@/lib/utils"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
@@ -110,37 +111,37 @@ export function AdminPage() {
     canTemplatesView
   const overview = useSectionQuery({
     queryKey: ["admin", "overview"],
-    queryFn: ({ signal }) => api.adminOverview(signal),
+    queryFn: ({ signal }) => adminApi.adminOverview(signal),
     enabled: !!user && canOverview && section === "overview",
   })
   const users = useSectionQuery({
     queryKey: ["admin", "users"],
-    queryFn: ({ signal }) => api.users(signal),
+    queryFn: ({ signal }) => adminApi.users(signal),
     enabled: !!user && section === "users" && canUsersView,
   })
   const permissionGroups = useSectionQuery({
     queryKey: ["admin", "permission-groups"],
-    queryFn: ({ signal }) => api.permissionGroups(signal),
+    queryFn: ({ signal }) => adminApi.permissionGroups(signal),
     enabled: !!user && section === "permissionGroups" && canPermissionGroupsView,
   })
   const domains = useSectionQuery({
     queryKey: ["admin", "domains"],
-    queryFn: ({ signal }) => api.domains(signal),
+    queryFn: ({ signal }) => adminApi.domains(signal),
     enabled: !!user && needsDomains && canListDomains,
   })
   const mailboxes = useSectionQuery({
     queryKey: ["admin", "mailboxes"],
-    queryFn: ({ signal }) => api.mailboxes(signal),
+    queryFn: ({ signal }) => adminApi.mailboxes(signal),
     enabled: !!user && section === "mailboxes" && canMailboxesView,
   })
   const aliases = useSectionQuery({
     queryKey: ["admin", "aliases"],
-    queryFn: ({ signal }) => api.aliases(signal),
+    queryFn: ({ signal }) => adminApi.aliases(signal),
     enabled: !!user && canAliasesView && section === "aliases",
   })
   const settings = useSectionQuery({
     queryKey: ["admin", "settings"],
-    queryFn: ({ signal }) => api.systemSettings(signal),
+    queryFn: ({ signal }) => adminApi.systemSettings(signal),
     enabled: !!user && canSettingsView && (section === "overview" || section === "settings"),
   })
 
@@ -415,9 +416,9 @@ function OverviewMetrics({ overview }: { overview?: AdminOverview }) {
               index < 4 && "@min-[36rem]:border-t-0"
             )}
           >
-            <div className="flex items-center justify-between gap-2 text-xs font-medium leading-5 text-muted-foreground @min-[50rem]:text-sm">
-              {uiText(metric.label)}
-              <metric.icon aria-hidden="true" className="size-4 shrink-0 text-stats-strong" />
+            <div className="text-xs leading-4 text-muted-foreground">{uiText(metric.label)}</div>
+            <div className="mt-1 truncate text-lg font-semibold tracking-tight text-stats-strong tabular-nums sm:text-xl xl:text-2xl">
+              {typeof metric.value === "string" ? metric.value : uiText("{0}", [metric.value])}
             </div>
             {overview ? (
               <div className="mt-1 text-xl font-semibold tracking-tight tabular-nums wrap-anywhere @min-[50rem]:text-2xl">

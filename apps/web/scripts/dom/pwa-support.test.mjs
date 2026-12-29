@@ -20,16 +20,16 @@ test("install metadata and worker registration respect the page environment and 
     register: async (...args) => registered.push(args),
   }
   const secure = Object.getOwnPropertyDescriptor(window, "isSecureContext")
-  const worker = Object.getOwnPropertyDescriptor(window.navigator, "serviceWorker")
+  const worker = Object.getOwnPropertyDescriptor(navigator, "serviceWorker")
   t.after(async () => {
     await act(() => root.unmount())
     window.history.replaceState({}, "", "/")
-    delete window.navigator.serviceWorker
+    delete navigator.serviceWorker
     delete window.isSecureContext
     if (secure) Object.defineProperty(window, "isSecureContext", secure)
-    if (worker) Object.defineProperty(window.navigator, "serviceWorker", worker)
+    if (worker) Object.defineProperty(navigator, "serviceWorker", worker)
   })
-  Object.defineProperty(window.navigator, "serviceWorker", { configurable: true, value: workers })
+  Object.defineProperty(navigator, "serviceWorker", { configurable: true, value: workers })
   const render = async (path, enabled = true) => {
     await act(() => root.render(null))
     Object.defineProperty(window, "isSecureContext", { configurable: true, value: enabled })
@@ -40,8 +40,11 @@ test("install metadata and worker registration respect the page environment and 
   }
   await render("/login", false)
   assert.ok(!manifest())
-  await render("/tg/")
-  assert.ok(!manifest())
+  for (const path of ["/tg/", "/TG/", "/TG/view", "/%74%47/view"]) {
+    await render(path)
+    assert.ok(!manifest(), path)
+    assert.equal(registered.length, 0)
+  }
   current = { waiting: { scriptURL: "http://localhost/other.js" } }
   await render("/profile")
   assert.equal(new URL(manifest().href).pathname, "/manifest.webmanifest")
@@ -64,20 +67,20 @@ test("a route change withdraws install links and cancels a late worker lookup in
     getRegistration: () => { checks++; return lookup.promise },
     register: async () => { registrations++ },
   }
-  Object.defineProperty(window.navigator, "serviceWorker", { configurable: true, value: workers })
+  Object.defineProperty(navigator, "serviceWorker", { configurable: true, value: workers })
   Object.defineProperty(window, "isSecureContext", { configurable: true, value: true })
   t.after(async () => {
     await act(async () => root.unmount())
     router.dispose()
     window.history.replaceState({}, "", "/")
-    delete window.navigator.serviceWorker
+    delete navigator.serviceWorker
     delete window.isSecureContext
   })
   const manifest = () => document.head.querySelector('link[rel="manifest"]')
   await act(async () => root.render(h(PwaSupport, { router })))
   assert.ok(manifest())
   assert.equal(checks, 1)
-  await act(async () => router.navigate("/TG/"))
+  await act(async () => router.navigate("/%74G/view"))
   assert.ok(!manifest())
   assert.equal(document.head.querySelector('link[rel="apple-touch-icon"]'), null)
   await act(async () => lookup.resolve(undefined))
@@ -138,4 +141,47 @@ test("the offline response authorizes only its fixed script and retries once on 
   page.querySelector("a").dispatchEvent(click)
   assert.equal(click.defaultPrevented, true)
   assert.equal(reloads, 2)
+})
+
+test("the app toolbar tracks palette and mode changes without taking over a host or mini app", async (t) => {
+  const root = createRoot(document.getElementById("root"))
+  const html = document.documentElement
+  const css = document.createElement("style")
+  css.textContent = ":root { --background: 210 25% 98% } :root[data-palette=jade] { --background: 89 24% 98% } :root.dark[data-palette=jade] { --background: 89 16% 8% }"
+  document.head.append(css)
+  const secure = Object.getOwnPropertyDescriptor(window, "isSecureContext")
+  Object.defineProperty(window, "isSecureContext", { configurable: true, value: true })
+  const router = createRouter()
+  const toolbar = () => document.head.querySelector('meta[name="theme-color"]')
+  const host = document.createElement("meta")
+  host.name = "theme-color"
+  host.content = "#abcdef"
+  t.after(async () => {
+    await act(() => root.unmount())
+    router.dispose()
+    css.remove()
+    host.remove()
+    html.classList.remove("dark")
+    delete html.dataset.palette
+    delete window.isSecureContext
+    if (secure) Object.defineProperty(window, "isSecureContext", secure)
+    window.history.replaceState({}, "", "/")
+  })
+  await act(() => root.render(h(PwaSupport, { router })))
+  assert.equal(toolbar()?.content, "hsl(210 25% 98%)")
+  const meta = toolbar()
+  await act(() => { html.dataset.palette = "jade" })
+  assert.equal(meta.content, "hsl(89 24% 98%)")
+  await act(() => { html.classList.add("dark") })
+  assert.equal(meta.content, "hsl(89 16% 8%)")
+  assert.equal(document.head.querySelectorAll('meta[name="theme-color"]').length, 1)
+  await act(() => router.navigate("/tg"))
+  assert.equal(toolbar(), null)
+  document.head.append(host)
+  await act(() => router.navigate("/profile"))
+  await act(() => { html.classList.remove("dark") })
+  assert.equal(meta.content, "hsl(89 16% 8%)")
+  assert.equal(document.head.querySelectorAll('meta[name="theme-color"]').length, 1)
+  assert.equal(toolbar(), host)
+  assert.equal(host.content, "#abcdef")
 })

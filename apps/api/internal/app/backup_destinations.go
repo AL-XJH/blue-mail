@@ -130,6 +130,11 @@ func (a *App) loadBackupDestinationState(ctx context.Context) (backupDestination
 	if err != nil {
 		return state, "", err
 	}
+	return a.openBackupDestinationState(raw, policy)
+}
+
+func (a *App) openBackupDestinationState(raw string, policy *storage.NetworkPolicy) (backupDestinationState, string, error) {
+	state := backupDestinationState{Version: 1, Items: []backupDestinationRecord{}}
 	aead, err := a.backupCipher()
 	if err != nil {
 		return state, "", errBackupKey

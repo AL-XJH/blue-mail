@@ -1,7 +1,7 @@
 import * as React from "react"
 import { useQuery, type UseInfiniteQueryResult } from "@tanstack/react-query"
 import { RefreshCcw } from "lucide-react"
-import { api } from "@/lib/api"
+import { adminApi } from "@/lib/admin-api"
 import { uiText } from "@/lib/language"
 import { useMinSpin } from "@/lib/use-min-spin"
 import { cn } from "@/lib/utils"
@@ -113,7 +113,7 @@ export const AdminMailboxFilter = React.memo(function AdminMailboxFilter({
   const [open, setOpen] = React.useState(false)
   const mailboxes = useQuery({
     queryKey: ["admin", "mailboxes"],
-    queryFn: ({ signal }) => api.mailboxes(signal),
+    queryFn: ({ signal }) => adminApi.mailboxes(signal),
     enabled: open,
   })
   // Radix 在关闭时也会挂载选项以生成触发器文案，此时只保留当前项。

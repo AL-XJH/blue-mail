@@ -195,3 +195,38 @@ test("a newer Linux.do link is rechecked after an older unlink returns", async (
   assert.equal(reads.mock.callCount(), 2)
   assert.deepEqual(client.getQueryData(identity), next)
 })
+
+test("password credentials cannot dispatch if the session changes immediately after submit", async (t) => {
+  const { client, save } = await setup(t)
+  const submit = button("更新密码")
+  const { elements } = submit.form
+  await input(elements.namedItem("currentPassword"), "example-test-0")
+  for (const name of ["newPassword", "confirmPassword"])
+    await input(elements.namedItem(name), "example-test-1")
+  await act(async () => {
+    submit.click()
+    startAuthSession(client)
+  })
+  assert.equal(save.mock.callCount(), 0)
+  assert.equal(notices(), "")
+})
+
+test("offline avatar removal is attempted once and never replayed after reconnect", async (t) => {
+  const { onlineManager } = await import("@tanstack/react-query")
+  const { client } = await setup(t)
+  t.after(() => onlineManager.setOnline(true))
+  const remove = t.mock.method(api, "deleteAvatar", async () => {
+    throw new Error("offline")
+  })
+  await act(async () => {
+    client.setQueryData(["me"], ({ user }) => ({ user: { ...user, avatarUrl: "/avatar" } }))
+    await delay(30)
+  })
+  await click(button("移除头像"))
+  onlineManager.setOnline(false)
+  await click(button("移除"))
+  assert.equal(remove.mock.callCount(), 1)
+  assert.equal(client.isMutating(), 0)
+  await act(async () => onlineManager.setOnline(true))
+  assert.equal(remove.mock.callCount(), 1)
+})

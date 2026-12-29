@@ -20,6 +20,7 @@ const inviteCreatorIndex = "idx_registration_invites_creator_page ON registratio
 const aliasDomainIndex = "idx_aliases_domain_page ON aliases(domain_id,source,id)"
 const userRoleIndex = "idx_users_role_page ON users(role,created_at DESC,id DESC)"
 const mailboxDomainIndex = "idx_mailboxes_domain_page ON mailboxes(domain_id,address,id)"
+const mailboxActiveIndex = "idx_mailboxes_domain_status_created ON mailboxes(domain_id,status,created_at)"
 const shareOwnerIndex = "idx_mailbox_shares_owner ON mailbox_shares(owner_user_id,expires_at,mailbox_id)"
 const mailboxUserIndex = "idx_mailboxes_user_page ON mailboxes(user_id,address,id)"
 
@@ -42,11 +43,11 @@ func ensureAdminPageIndexes(ctx context.Context, conn *sql.Conn, driver string) 
 	if driver == databaseDriverPostgres {
 		// pgx executes parameter-free statements together in a single round trip.
 		_, err := conn.ExecContext(ctx, "CREATE INDEX IF NOT EXISTS "+strings.Join([]string{
-			inviteCreatorIndex, aliasDomainIndex, mailboxDomainIndex, mailboxUserIndex, shareOwnerIndex, userRoleIndex, externalIMAPLocalFolderIndex,
+			inviteCreatorIndex, aliasDomainIndex, mailboxDomainIndex, mailboxActiveIndex, mailboxUserIndex, shareOwnerIndex, userRoleIndex, externalIMAPLocalFolderIndex,
 		}, ";CREATE INDEX IF NOT EXISTS "))
 		return err
 	}
-	var invites, aliases, domains, owners, shareOwners, roles int
+	var invites, aliases, domains, active, owners, shareOwners, roles int
 	var recipient, pending, pendingColumn, localFolder int
 	if driver != databaseDriverMySQL {
 		return errors.New("unsupported index dialect")
@@ -57,13 +58,14 @@ func ensureAdminPageIndexes(ctx context.Context, conn *sql.Conn, driver string) 
     EXISTS(SELECT 1 FROM information_schema.statistics WHERE table_schema=DATABASE() AND table_name='registration_invites' AND index_name='idx_registration_invites_creator_page'),
     EXISTS(SELECT 1 FROM information_schema.statistics WHERE table_schema=DATABASE() AND table_name='aliases' AND index_name='idx_aliases_domain_page'),
     EXISTS(SELECT 1 FROM information_schema.statistics WHERE table_schema=DATABASE() AND table_name='mailboxes' AND index_name='idx_mailboxes_domain_page'),
+    EXISTS(SELECT 1 FROM information_schema.statistics WHERE table_schema=DATABASE() AND table_name='mailboxes' AND index_name='idx_mailboxes_domain_status_created'),
     EXISTS(SELECT 1 FROM information_schema.statistics WHERE table_schema=DATABASE() AND table_name='mailboxes' AND index_name='idx_mailboxes_user_page'),
     EXISTS(SELECT 1 FROM information_schema.statistics WHERE table_schema=DATABASE() AND table_name='mailbox_shares' AND index_name='idx_mailbox_shares_owner'),
     EXISTS(SELECT 1 FROM information_schema.statistics WHERE table_schema=DATABASE() AND table_name='users' AND index_name='idx_users_role_page'),
     EXISTS(SELECT 1 FROM information_schema.statistics WHERE table_schema=DATABASE() AND table_name='mailbox_push_requests' AND index_name='idx_mailbox_push_recipient'),
     EXISTS(SELECT 1 FROM information_schema.statistics WHERE table_schema=DATABASE() AND table_name='mailbox_push_requests' AND index_name='idx_mailbox_push_one_pending'),
     EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='mailbox_push_requests' AND column_name='pending_mailbox_id'),
-    EXISTS(SELECT 1 FROM information_schema.statistics WHERE table_schema=DATABASE() AND table_name='external_imap_folder_states' AND index_name='idx_external_imap_folder_local')`).Scan(&invites, &aliases, &domains, &owners, &shareOwners, &roles, &recipient, &pending, &pendingColumn, &localFolder)
+    EXISTS(SELECT 1 FROM information_schema.statistics WHERE table_schema=DATABASE() AND table_name='external_imap_folder_states' AND index_name='idx_external_imap_folder_local')`).Scan(&invites, &aliases, &domains, &active, &owners, &shareOwners, &roles, &recipient, &pending, &pendingColumn, &localFolder)
 	if err != nil {
 		return err
 	}
@@ -82,7 +84,7 @@ func ensureAdminPageIndexes(ctx context.Context, conn *sql.Conn, driver string) 
 		present    int
 	}{
 		{inviteCreatorIndex, invites}, {aliasDomainIndex, aliases},
-		{mailboxDomainIndex, domains}, {mailboxUserIndex, owners},
+		{mailboxDomainIndex, domains}, {mailboxActiveIndex, active}, {mailboxUserIndex, owners},
 		{shareOwnerIndex, shareOwners}, {userRoleIndex, roles},
 		{"idx_mailbox_push_recipient ON mailbox_push_requests(to_user_id,status,created_at DESC)", recipient},
 		{externalIMAPLocalFolderIndex, localFolder},
@@ -222,9 +224,6 @@ func initializeExternalSchemaOnConn(ctx context.Context, conn *sql.Conn, driver 
 	}
 	if len(tables) != 0 {
 		if err := applyExternalSchemaMigrations(ctx, conn, driver, tables, migrationName); err != nil {
-			return err
-		}
-		if err := ensureOutboundWebhookSchema(ctx, conn, driver); err != nil {
 			return err
 		}
 		if !slices.Contains(tables, "mailbox_push_requests") {
@@ -561,10 +560,6 @@ func incompleteMySQLFreshSchema(ctx context.Context, conn *sql.Conn, tables []st
 	for _, table := range externalSchemaTables {
 		known[table] = true
 	}
-	// mailbox_push_requests is created via mailboxPushExternalTable and is
-	// not part of the versioned table set.
-	known["mailbox_push_requests"] = true
-	known[outboundSettingsTable], known[outboundOutboxTable] = true, true
 	hasHistory := false
 	for _, table := range tables {
 		if !known[table] {

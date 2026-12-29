@@ -100,7 +100,7 @@ func (a *App) respondSearchList(w http.ResponseWriter, r *http.Request, items an
 
 func (a *App) lockSearchWriter(w http.ResponseWriter, r *http.Request) (*sql.Tx, lockedSession) {
 	if a.config().DBDriver != databaseDriverSQLite {
-		return a.beginAccountSessionWrite(w, r)
+		return a.beginProfileWrite(w, r)
 	}
 	// A deferred SQLite transaction cannot upgrade a stale read snapshot
 	// after another instance commits. Reserve the writer before any read

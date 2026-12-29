@@ -6,6 +6,11 @@ import { attachmentLimitProblem, MAX_ATTACHMENT_COUNT } from "./mail-size"
 const MAX_DRAFT_ATTACHMENT_BYTES = 45 * 1024 * 1024
 
 type EncodedAttachment = SendPayload["attachments"][number]
+type PreparedDraftAttachments = {
+  attachments?: EncodedAttachment[]
+  saved: boolean
+  overLimit?: boolean
+}
 
 export type DeliveryAttachments = {
   files: File[]
@@ -55,6 +60,16 @@ export function isIncompleteDraftCopy(
   return Boolean(incompleteOriginals && savedId && !draftAttachmentTarget(originalId, savedId))
 }
 
+export function draftAttachmentsOverLimit(files: File[], maxFileBytes: number) {
+  return Boolean(
+    attachmentLimitProblem(files, {
+      maxCount: MAX_ATTACHMENT_COUNT,
+      maxFileBytes,
+      maxTotalBytes: MAX_DRAFT_ATTACHMENT_BYTES,
+    })
+  )
+}
+
 // 更新草稿时 attachments 整组替换，省略才会保留服务器上的原件。
 // 未能下载全部原件时，不能因为用户另加一个文件就覆盖整组附件。
 export async function prepareDraftAttachments(
@@ -64,18 +79,12 @@ export async function prepareDraftAttachments(
   encode: (file: File) => Promise<EncodedAttachment>,
   maxFileBytes = 0,
   delivery?: DeliveryAttachments
-): Promise<{ attachments?: EncodedAttachment[]; saved: boolean; overLimit?: boolean }> {
+): Promise<PreparedDraftAttachments> {
   if (files === lastSaved) return { saved: true }
   if (incompleteOriginals) return { saved: false }
   // 转发预载和权限变化可能绕过添加附件时的检查。超限时省略整组，
   // 保住正文和服务器原件，用户删减后再提交完整附件。
-  if (
-    attachmentLimitProblem(files, {
-      maxCount: MAX_ATTACHMENT_COUNT,
-      maxFileBytes,
-      maxTotalBytes: MAX_DRAFT_ATTACHMENT_BYTES,
-    })
-  )
+  if (draftAttachmentsOverLimit(files, maxFileBytes))
     return { saved: false, overLimit: true }
   // 仅复用本次投递失败后立即补存的完整编码。文件名和大小不能证明是同一组文件，
   // 也不能绕过上面的原件保护或当前权限上限。后续重试仍重新读取。
@@ -89,11 +98,43 @@ export async function prepareDraftAttachments(
   }
 }
 
+// 413 在落库前返回。省略 attachments 保留原件，不能用 [] 清除；两次提交
+// 都经过相同的权限、排期和版本检查，结果不明时不重试。
+export async function savePreparedDraft<T>(
+  base: DraftPayload,
+  prepared: PreparedDraftAttachments,
+  submit: (payload: DraftPayload) => Promise<T>,
+  checks?: {
+    beforeSubmit: (replacesAttachments: boolean) => Promise<void>
+    attachmentsOverLimit: () => boolean
+  }
+) {
+  function withinCurrentLimit(candidate: PreparedDraftAttachments): PreparedDraftAttachments {
+    return candidate.attachments?.length && checks?.attachmentsOverLimit()
+      ? { saved: false, overLimit: true }
+      : candidate
+  }
+  let current = withinCurrentLimit(prepared)
+  if (checks) await checks.beforeSubmit(current.attachments !== undefined)
+  // 权限组可能在读取附件或排期预检期间更新。最终提交时仍可保留服务器原件。
+  current = withinCurrentLimit(current)
+  const { attachments } = current
+  try {
+    const saved = await submit(attachments ? { ...base, attachments } : base)
+    return { saved, prepared: current }
+  } catch (error) {
+    if (!(error instanceof ApiError && error.status === 413 && attachments?.length)) throw error
+    if (checks) await checks.beforeSubmit(false)
+    const saved = await submit(base)
+    return { saved, prepared: { saved: false, overLimit: true } }
+  }
+}
+
 // 只在现有草稿的整组附件替换已经被服务端确认后解除缺件保护。
 // 正文单独保存、附件编码失败或转发另存草稿都不会补齐原件。
 export function confirmedDraftReplacement(
   originalDraftId: string | undefined,
-  prepared: Awaited<ReturnType<typeof prepareDraftAttachments>>
+  prepared: PreparedDraftAttachments
 ) {
   return Boolean(originalDraftId && prepared.saved && prepared.attachments !== undefined)
 }

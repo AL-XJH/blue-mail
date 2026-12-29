@@ -63,16 +63,41 @@ func (a *App) issueSession(w http.ResponseWriter, r *http.Request, userID string
 	return nil
 }
 
+// A trigger can silently skip an insert. Do not publish a cookie or
+// challenge, or commit other login changes, without its backing row.
+func verifyLoginInsert(result sql.Result, err error) error {
+	if err != nil {
+		return err
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return errors.New("login credential was not stored")
+	}
+	return nil
+}
+
+// Apply the settings limit to environment and legacy database values as
+// well. Multiplying an unchecked hour count by time.Hour can wrap negative.
+func sessionTTLHours(hours int) int {
+	if hours <= 0 {
+		return 24 * 7
+	}
+	return min(hours, 24*365)
+}
+
 // Transactional callers must publish the cookie only after commit.
 func (a *App) insertSession(r *http.Request, db sqlExecer, userID string) (*http.Cookie, error) {
 	token := randomToken()
 	sessionID := newID("ses")
 	created := a.now().UTC()
-	expires := created.Add(time.Duration(a.config().SessionTTLHours) * time.Hour)
+	expires := created.Add(time.Duration(sessionTTLHours(a.config().SessionTTLHours)) * time.Hour)
 	// expires_at/created_at 存定宽 UTC：清理和过期判断都会把这些 TEXT 列按
 	// 字典序比较，RFC3339Nano 裁掉尾部零后同秒小数位宽度不同，顺序会反转。
-	if _, err := db.ExecContext(r.Context(), `INSERT INTO sessions(id,user_id,token_hash,expires_at,created_at) VALUES(?,?,?,?,?)`,
-		sessionID, userID, hashToken(token), messageTimestamp(expires), messageTimestamp(created)); err != nil {
+	if err := verifyLoginInsert(db.ExecContext(r.Context(), `INSERT INTO sessions(id,user_id,token_hash,expires_at,created_at) VALUES(?,?,?,?,?)`,
+		sessionID, userID, hashToken(token), messageTimestamp(expires), messageTimestamp(created))); err != nil {
 		return nil, err
 	}
 	return &http.Cookie{
@@ -326,6 +351,52 @@ type lockedSession struct {
 	expiresAt time.Time
 }
 
+// SQLite can read the active account and its session in one snapshot.
+// On row-locking databases keep the user-before-session lock order used
+// by password changes and revocation. Only reauthentication needs the hash.
+func (a *App) requireSessionActorTx(w http.ResponseWriter, r *http.Request, tx *sql.Tx, userID, verifiedHash string) (string, lockedSession, bool) {
+	columns := "u.role,''"
+	if verifiedHash != "" {
+		columns = "u.role,u.password_hash"
+	}
+	var role, hash string
+	var session lockedSession
+	var err error
+	if a.config().DBDriver == databaseDriverSQLite {
+		cookie, cookieErr := a.sessionCookieValue(r)
+		if cookieErr != nil {
+			respondExpiredSession(w)
+			return "", lockedSession{}, false
+		}
+		session.tokenHash = hashToken(cookie.Value)
+		var raw string
+		err = tx.QueryRowContext(r.Context(), "SELECT "+columns+`,s.expires_at FROM users u JOIN sessions s ON s.user_id=u.id
+   WHERE u.id=? AND u.disabled=0 AND s.token_hash=?`, userID, session.tokenHash).Scan(&role, &hash, &raw)
+		session.expiresAt = parseTime(raw)
+		if err == nil && !session.expiresAt.After(a.now()) {
+			err = errAuthenticationFailed
+		}
+	} else {
+		err = tx.QueryRowContext(r.Context(), "SELECT "+columns+" FROM users u WHERE u.id=? AND u.disabled=0"+a.permissionGroupWriteLock(), userID).Scan(&role, &hash)
+		if err == nil {
+			session, err = a.lockSessionTx(r, tx, userID)
+		}
+	}
+	if errors.Is(err, sql.ErrNoRows) || errors.Is(err, errAuthenticationFailed) {
+		respondExpiredSession(w)
+		return "", lockedSession{}, false
+	}
+	if err != nil {
+		respondError(w, http.StatusInternalServerError, "failed to verify session")
+		return "", lockedSession{}, false
+	}
+	if verifiedHash != "" && hash != verifiedHash {
+		respondError(w, http.StatusConflict, "account changed concurrently, refresh and try again")
+		return "", lockedSession{}, false
+	}
+	return role, session, true
+}
+
 // Call after locking the user row. Keep the initiating session locked until
 // commit so a concurrent logout or revocation cannot race the credential write.
 func (a *App) lockSessionTx(r *http.Request, tx *sql.Tx, userID string) (lockedSession, error) {
@@ -345,11 +416,6 @@ func (a *App) lockSessionTx(r *http.Request, tx *sql.Tx, userID string) (lockedS
 		return lockedSession{}, errAuthenticationFailed
 	}
 	return lockedSession{tokenHash: tokenHash, expiresAt: expiry}, err
-}
-
-func (a *App) requireSessionTx(w http.ResponseWriter, r *http.Request, tx *sql.Tx, userID string) (string, bool) {
-	session, ok := a.requireLockedSessionTx(w, r, tx, userID)
-	return session.tokenHash, ok
 }
 
 // Callers defer rollback. The row lock prevents revocation but does not
@@ -382,17 +448,6 @@ func (a *App) requireLockedSessionTx(w http.ResponseWriter, r *http.Request, tx 
 		return lockedSession{}, false
 	}
 	return session, true
-}
-
-// Account-wide counts are independent of the current list filters. Never
-// expose challenge IDs, token hashes or remaining verification attempts.
-type sessionSummary struct {
-	ActiveSessions         int       `json:"activeSessions"`
-	OtherSessions          int       `json:"otherSessions"`
-	CurrentExpiresAt       time.Time `json:"currentExpiresAt"`
-	PendingChallenges      int       `json:"pendingChallenges"`
-	LatestChallengeAt      time.Time `json:"latestChallengeAt,omitzero"`
-	NextChallengeExpiresAt time.Time `json:"nextChallengeExpiresAt,omitzero"`
 }
 
 // Account inventory filters use [from, before) so adjacent ranges never
@@ -428,10 +483,10 @@ func (bounds accountTimeRange) contains(stamp time.Time) bool {
 }
 
 type sessionListFilter struct {
-	limit, offset              int
-	othersOnly, includeSummary bool
-	created, expires           accountTimeRange
-	sortBy, sortOrder          string
+	limit, offset     int
+	othersOnly        bool
+	created, expires  accountTimeRange
+	sortBy, sortOrder string
 }
 
 func parseSessionListFilter(r *http.Request) (sessionListFilter, error) {
@@ -440,7 +495,7 @@ func parseSessionListFilter(r *http.Request) (sessionListFilter, error) {
 	if err != nil {
 		return f, errors.New("invalid session list query")
 	}
-	for _, name := range []string{"limit", "offset", "othersOnly", "includeSummary", "sortBy", "sortOrder"} {
+	for _, name := range []string{"limit", "offset", "othersOnly", "sortBy", "sortOrder"} {
 		if len(q[name]) > 1 {
 			return f, errors.New("invalid session list query")
 		}
@@ -553,6 +608,7 @@ func (a *App) handleListSessions(w http.ResponseWriter, r *http.Request) {
 	}
 	items := []sessionView{}
 	total := 0
+	otherSessionCount := 0
 	foundCurrent := false
 	var id, created, raw string
 	var kind int
@@ -583,7 +639,8 @@ func (a *App) handleListSessions(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 		} else {
-			summary.OtherSessions++
+			// The all-others action applies across pages and time filters.
+			otherSessionCount++
 		}
 		if !filter.expires.contains(expires) {
 			continue
@@ -620,11 +677,7 @@ func (a *App) handleListSessions(w http.ResponseWriter, r *http.Request) {
 	if hasMore {
 		items = items[:filter.limit]
 	}
-	out := map[string]any{"items": items, "total": total, "hasMore": hasMore, "otherSessionCount": summary.OtherSessions}
-	if filter.includeSummary {
-		out["summary"] = summary
-	}
-	respondJSON(w, http.StatusOK, out)
+	respondJSON(w, http.StatusOK, map[string]any{"items": items, "total": total, "hasMore": hasMore, "otherSessionCount": otherSessionCount})
 }
 
 func (a *App) handleRevokeSessions(w http.ResponseWriter, r *http.Request) {

@@ -180,6 +180,7 @@ func postgresFreshSchema() []string {
 			UNIQUE(domain_id,local_part)
 		)`,
 		"CREATE INDEX " + mailboxDomainIndex,
+		"CREATE INDEX " + mailboxActiveIndex,
 		"CREATE INDEX " + mailboxUserIndex,
 		`CREATE TABLE mailbox_shares (
 			id VARCHAR(64) PRIMARY KEY,

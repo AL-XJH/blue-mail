@@ -1,7 +1,7 @@
 import type { ComponentProps } from "react"
-import { useIsMutating, useMutation, useMutationState, useQueryClient } from "@tanstack/react-query"
+import { useIsMutating, useMutationState, useQueryClient } from "@tanstack/react-query"
 import { MailboxManagement } from "@/components/profile-mailboxes"
-import { useCredentialMutation } from "@/hooks/use-credential-mutation"
+import { useCredentialMutation, useSessionMutation } from "@/hooks/use-credential-mutation"
 import { toast } from "@/hooks/use-toast"
 import { api, type ExternalImapAccount, type ExternalImapAccountPayload } from "@/lib/api"
 import { authSessionGeneration } from "@/lib/auth-session"
@@ -15,6 +15,8 @@ import {
   externalTargetReady,
 } from "@/lib/external-account"
 import { removeCachedExternalAccount } from "@/lib/mail-message-cache"
+
+class ChangedConnection extends Error {}
 
 type MailboxSettingsProps = Omit<
   ComponentProps<typeof MailboxManagement>,
@@ -32,19 +34,17 @@ export default function MailboxSettings(props: MailboxSettingsProps) {
   const qc = useQueryClient()
   const externalWrites = {
     mutationKey: externalAccountWriteKey,
-    networkMode: "always" as const,
-    retry: false,
     onMutate: authSessionGeneration,
   }
   // 切走再返回时原来的 mutation observer 已卸载。按共享写入键恢复锁和同步进度，
   // 不订阅创建或修改账号时提交的凭据。
   const pendingAccounts = useMutationState({
     filters: { mutationKey: externalAccountWriteKey, status: "pending" },
-    select: (mutation) =>
-      mutation.options.mutationKey?.at(-1) === "sync" &&
-      typeof mutation.state.variables === "string"
-        ? mutation.state.variables
-        : "",
+    select: (mutation) => {
+      if (mutation.options.mutationKey?.at(-1) !== "sync") return ""
+      const account = mutation.state.variables as ExternalImapAccount
+      return account.id
+    },
   })
   const folderPending = useIsMutating({ mutationKey: externalFolderWriteKey }) > 0
   function canWriteExternal(account?: ExternalImapAccount) {
@@ -56,11 +56,20 @@ export default function MailboxSettings(props: MailboxSettingsProps) {
     }
     return true
   }
+  // 点击后到 mutationFn 执行前轮询仍可能替换同一 ID 的连接。
+  function reviewedId(account: ExternalImapAccount) {
+    if (!externalTargetReady(qc, account)) {
+      toast({ title: uiText("邮箱配置已变化，请关闭窗口重新打开后重试"), variant: "destructive" })
+      throw new ChangedConnection()
+    }
+    return account.id
+  }
   function reconcileExternalWrite(
     error: Error | null,
     account?: ExternalImapAccount,
     payload?: ExternalImapAccountPayload
   ) {
+    if (error instanceof ChangedConnection) return
     const uncertain =
       error &&
       (!(error instanceof ApiError) || [0, 408].includes(error.status) || error.status >= 500)
@@ -100,29 +109,30 @@ export default function MailboxSettings(props: MailboxSettingsProps) {
     }: {
       account: ExternalImapAccount
       payload: ExternalImapAccountPayload
-    }) => api.updateExternalImapAccount(account.id, payload),
+    }) => api.updateExternalImapAccount(reviewedId(account), payload),
     onSettled: (_, error, { account, payload }, generation) => {
       if (generation !== authSessionGeneration()) return
       reconcileExternalWrite(error, account, payload)
       if (!error) toast({ title: uiText("外部 IMAP 已更新") })
     },
   })
-  const deleteExternalImap = useMutation({
+  const deleteExternalImap = useSessionMutation({
     ...externalWrites,
-    mutationFn: (account: ExternalImapAccount) => api.deleteExternalImapAccount(account.id),
+    mutationFn: (account: ExternalImapAccount) =>
+      api.deleteExternalImapAccount(reviewedId(account)),
     onSettled: (_, error, account, generation) => {
       if (generation !== authSessionGeneration()) return
       reconcileExternalWrite(error, account)
       if (!error) toast({ title: uiText("外部 IMAP 已删除") })
     },
   })
-  const testExternalImap = useMutation({
+  const testExternalImap = useSessionMutation({
     ...externalWrites,
-    mutationFn: api.testExternalImapAccount,
+    mutationFn: (account: ExternalImapAccount) => api.testExternalImapAccount(reviewedId(account)),
     // 测试会写入连接状态，成功时还会更新远端文件夹快照。
-    onSettled: (result, error, id, generation) => {
-      if (generation !== authSessionGeneration()) return
-      refreshExternalImap(qc, id, "test")
+    onSettled: (result, error, account, generation) => {
+      if (generation !== authSessionGeneration() || error instanceof ChangedConnection) return
+      refreshExternalImap(qc, account.id, "test")
       if (result) toast({ title: uiMessage("连接成功，发现 {0} 个文件夹", [result.folders]) })
       else
         toast({
@@ -132,14 +142,14 @@ export default function MailboxSettings(props: MailboxSettingsProps) {
         })
     },
   })
-  const syncExternalImap = useMutation({
+  const syncExternalImap = useSessionMutation({
     ...externalWrites,
     mutationKey: [...externalAccountWriteKey, "sync"],
-    mutationFn: api.syncExternalImapAccount,
+    mutationFn: (account: ExternalImapAccount) => api.syncExternalImapAccount(reviewedId(account)),
     // 部分文件夹导入后仍可能收到 400，失败也要更新状态和已导入的邮件。
-    onSettled: (run, error, id, generation) => {
-      if (generation !== authSessionGeneration()) return
-      refreshExternalImap(qc, id, "sync")
+    onSettled: (run, error, account, generation) => {
+      if (generation !== authSessionGeneration() || error instanceof ChangedConnection) return
+      refreshExternalImap(qc, account.id, "sync")
       if (run)
         toast({ title: uiMessage("同步完成：导入 {0}，跳过 {1}", [run.imported, run.skipped]) })
       else
@@ -179,10 +189,10 @@ export default function MailboxSettings(props: MailboxSettingsProps) {
         return true
       }}
       onTestExternal={(account) => {
-        if (canWriteExternal(account)) testExternalImap.mutate(account.id)
+        if (canWriteExternal(account)) testExternalImap.mutate(account)
       }}
       onSyncExternal={(account) => {
-        if (canWriteExternal(account)) syncExternalImap.mutate(account.id)
+        if (canWriteExternal(account)) syncExternalImap.mutate(account)
       }}
     />
   )

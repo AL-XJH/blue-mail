@@ -28,12 +28,7 @@ async function appContext(t, users = [], identity = {}) {
       ...identity,
     }
     if (path === "/api/admin/permission-groups") {
-      const catalog = ["mail.access", "mail.messages.read"].map((key) => ({
-        key,
-        category: "邮箱前台",
-        label: key,
-        description: "",
-      }))
+      const catalog = ["mail.access", "mail.messages.read"].map((key) => ({ key }))
       return route.fulfill({ json: { items: [], catalog } })
     }
     const json = path === "/api/me" ? { user } : { items: path === "/api/admin/users" ? users : [] }
@@ -102,19 +97,17 @@ test("profile presets keep keyboard focus visible and apply consistent shapes", 
     }
     const colors = new Set()
     const previews = () =>
-      dialog
-        .locator("[data-swatch]")
-        .evaluateAll((nodes) =>
-          nodes.map((node) =>
-            [node, ...Array.from(node.children).slice(1)].map(
-              (part) => getComputedStyle(part).backgroundColor
-            )
+      dialog.locator("[data-swatch]").evaluateAll((nodes) =>
+        nodes.map((node) =>
+          [node, ...Array.from(node.children).slice(1)].map(
+            (part) => getComputedStyle(part).backgroundColor
           )
         )
+      )
     const initial = await previews()
-    assert.equal(new Set(initial.map(([fill]) => fill)).size, 8)
+    assert.equal(new Set(initial.map(([fill]) => fill)).size, 12)
     assert.ok(initial.every((parts) => new Set(parts).size === 3))
-    for (const label of ["海蓝", "抹茶", "藤紫", "琥珀", "樱色", "藏青", "石墨", "柿茶"]) {
+    for (const label of ["海蓝", "抹茶", "藤紫", "琥珀", "樱粉", "藏青", "石墨", "松绿", "浅葱", "梅紫", "朱红", "柿染"]) {
       await button(label).click()
       const { backgroundColor, color } = await style(done)
       colors.add(backgroundColor)
@@ -125,16 +118,61 @@ test("profile presets keep keyboard focus visible and apply consistent shapes", 
       }
       const a = luminance(backgroundColor)
       const b = luminance(color)
+      const surface = luminance((await style(dialog)).backgroundColor)
       assert.ok((Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05) >= 4.5, label)
+      assert.ok((Math.max(a, surface) + 0.05) / (Math.min(a, surface) + 0.05) >= 3, label)
     }
-    assert.equal(colors.size, 8)
+    assert.equal(colors.size, 12)
   }
   await done.click()
   await page.reload()
   await button("主题外观").click()
-  assert.equal(await button("柿茶").getAttribute("aria-pressed"), "true")
+  assert.equal(await button("柿染").getAttribute("aria-pressed"), "true")
   assert.equal(await toggle.getAttribute("aria-checked"), "true")
   assert.equal((await style(dialog)).borderRadius, "0px")
+})
+
+test("appearance previews retain their colors and shapes under system forced colors", async (t) => {
+  const open = await appContext(t)
+  const page = await open({ width: 320, height: 568 }, "/profile", (page) =>
+    page.emulateMedia({ forcedColors: "active" })
+  )
+  await page.getByRole("button", { name: "主题外观" }).click()
+  const picker = page.getByRole("dialog")
+  const motion = picker.getByRole("switch", { name: "减少动态效果" })
+  const previews = picker.locator("[data-swatch]")
+  for (const dark of [false, true]) {
+    if (dark) {
+      await picker.getByRole("switch", { name: "深色模式" }).click()
+      await page.locator("html.dark").waitFor({ state: "attached" })
+    }
+    const colors = await previews.evaluateAll((nodes) =>
+      nodes.map((node) => getComputedStyle(node).backgroundColor)
+    )
+    assert.equal(new Set(colors).size, 12)
+    const radii = await picker.locator("[data-shape]").evaluateAll((nodes) =>
+      nodes.map((node) => getComputedStyle(node).borderRadius)
+    )
+    assert.equal(new Set(radii).size, 4)
+    for (const option of await picker.locator("[aria-pressed=true]").all()) {
+      assert.equal(await option.evaluate((node) => getComputedStyle(node).forcedColorAdjust), "auto")
+      // Sample the check and its background in the same frame during a scheme change.
+      const [stroke, surface] = await option.evaluate((node) => [
+        getComputedStyle(node.querySelector("svg")).stroke,
+        getComputedStyle(node.querySelector("[data-swatch], [data-shape] > :first-child")).backgroundColor,
+      ])
+      const ink = luminance(stroke)
+      const fill = luminance(surface)
+      assert.ok((Math.max(ink, fill) + 0.05) / (Math.min(ink, fill) + 0.05) >= 4.5, [stroke, surface].join(" "))
+    }
+    const visible = await motion.evaluate((node) => {
+      const { left, top, right, bottom } = node.getBoundingClientRect()
+      return [[left + 2, top + 2], [right - 2, bottom - 2]].every(([x, y]) =>
+        node.contains(document.elementFromPoint(x, y))
+      )
+    })
+    assert.ok(visible, "the motion preference is visible above the footer without scrolling")
+  }
 })
 
 test("mobile and desktop tabs share appearance even while the mobile drawer is closed", async (t) => {
@@ -146,7 +184,7 @@ test("mobile and desktop tabs share appearance even while the mobile drawer is c
   await desktop.getByRole("button", { name: "主题外观" }).click()
   await desktop.getByRole("button", { name: "藤紫" }).click()
   await desktop.getByRole("switch", { name: "深色模式" }).click()
-  await mobile.locator('html.dark[data-palette="fuji"]').waitFor({ state: "attached" })
+  await mobile.locator('html.dark[data-palette="violet"]').waitFor({ state: "attached" })
   assert.equal(await nav.getAttribute("aria-expanded"), "false")
   await mobile.getByRole("button", { name: "主题外观" }).click()
   const picker = mobile.getByRole("dialog", { name: "主题外观" })
@@ -175,7 +213,7 @@ test("mobile and desktop tabs share appearance even while the mobile drawer is c
   await desktop.getByRole("switch", { name: "高对比度", checked: true }).waitFor()
   await picker.getByRole("button", { name: "柔和" }).click()
   await desktop
-    .locator('html.dark[data-palette="fuji"][data-shape="soft"]')
+    .locator('html.dark[data-palette="violet"][data-shape="soft"]')
     .waitFor({ state: "attached" })
   await desktop.getByRole("button", { name: "柔和", pressed: true }).waitFor()
   await desktop.getByRole("button", { name: "恢复默认" }).click()
@@ -200,23 +238,13 @@ function luminance(rgb) {
 
 test("switches and checkbox states stay visible with system forced colors", async (t) => {
   const open = await appContext(t)
-  const page = await open(undefined, "/profile", (page) =>
-    page.emulateMedia({ forcedColors: "active" })
-  )
-  const read = (locator) =>
-    locator.evaluate((el) => {
-      const { backgroundColor, borderTopColor, outlineColor, outlineStyle, outlineWidth } =
-        getComputedStyle(el)
-      const borderWidth = getComputedStyle(el).borderTopWidth
-      return {
-        backgroundColor,
-        borderTopColor,
-        borderWidth,
-        outlineColor,
-        outlineStyle,
-        outlineWidth,
-      }
-    })
+  const page = await open(undefined, "/profile", (page) => page.emulateMedia({ forcedColors: "active" }))
+  const read = (locator) => locator.evaluate((el) => {
+    const { backgroundColor, borderTopColor, outlineColor, outlineStyle, outlineWidth } =
+      getComputedStyle(el)
+    const borderWidth = getComputedStyle(el).borderTopWidth
+    return { backgroundColor, borderTopColor, borderWidth, outlineColor, outlineStyle, outlineWidth }
+  })
   // Chromium's emulated Highlight is translucent over the light system canvas.
   const composite = (color) => {
     const [r, g, b, alpha = 1] = color.match(/[\d.]+/g).map(Number)
@@ -247,10 +275,7 @@ test("switches and checkbox states stay visible with system forced colors", asyn
   const on = await read(toggle)
   assert.equal(await toggle.getAttribute("aria-checked"), "true")
   assert.ok(contrast(on.backgroundColor, off.backgroundColor) >= 3, "on switch track")
-  assert.ok(
-    contrast((await read(thumb)).backgroundColor, on.backgroundColor) >= 3,
-    "on switch thumb"
-  )
+  assert.ok(contrast((await read(thumb)).backgroundColor, on.backgroundColor) >= 3, "on switch thumb")
   await checkFocus(toggle, off.backgroundColor)
   await toggle.press("Space")
   await page.keyboard.press("Escape")
@@ -281,9 +306,7 @@ test("switches and checkbox states stay visible with system forced colors", asyn
 test("loading skeletons retain a static outline in both system forced-color palettes", async (t) => {
   const open = await appContext(t)
   let releaseIdentity
-  const pendingIdentity = new Promise((resolve) => {
-    releaseIdentity = resolve
-  })
+  const pendingIdentity = new Promise((resolve) => { releaseIdentity = resolve })
   try {
     const page = await open({ width: 375, height: 667 }, undefined, async (page) => {
       await page.emulateMedia({ reducedMotion: "no-preference" })
@@ -297,13 +320,12 @@ test("loading skeletons retain a static outline in both system forced-color pale
     })
     const bar = loading.locator("main .skeleton-shimmer:visible").first()
     await bar.waitFor()
-    const read = () =>
-      bar.evaluate((el) => {
-        const { borderRadius, outlineColor, outlineStyle, outlineWidth } = getComputedStyle(el)
-        const surface = getComputedStyle(el.closest('[aria-busy="true"]')).backgroundColor
-        const animation = getComputedStyle(el, "::after").animationName
-        return { borderRadius, outlineColor, outlineStyle, outlineWidth, surface, animation }
-      })
+    const read = () => bar.evaluate((el) => {
+      const { borderRadius, outlineColor, outlineStyle, outlineWidth } = getComputedStyle(el)
+      const surface = getComputedStyle(el.closest('[aria-busy="true"]')).backgroundColor
+      const animation = getComputedStyle(el, "::after").animationName
+      return { borderRadius, outlineColor, outlineStyle, outlineWidth, surface, animation }
+    })
     assert.equal((await read()).animation, "ui-shimmer")
     const geometry = await bar.boundingBox()
     const radius = (await read()).borderRadius
@@ -441,24 +463,46 @@ test("high contrast strengthens muted text and control borders in both modes", a
       ])
       assert.ok(ratio(luminance(background), luminance(text)) >= 7, label)
       assert.ok(ratio(luminance(background), luminance(border)) >= 3, label)
+      const done = await style(dialog.getByRole("button", { name: "完成" }))
+      assert.ok(ratio(luminance(done.backgroundColor), luminance(done.color)) >= 7, label)
+      const option = dialog.locator("button[aria-pressed=false]").first()
+      await option.hover()
+      const hover = await option.evaluate((el) => getComputedStyle(el).borderTopColor)
+      assert.ok(ratio(luminance(background), luminance(hover)) >= 3, label)
     }
   }
   await dialog.getByRole("button", { name: "完成" }).click()
   const admin = await open()
   const search = admin.getByPlaceholder("搜索用户或邮箱")
   await search.waitFor()
-  const inputContrast = () =>
-    search.evaluate((el) => {
-      const { borderTopColor, backgroundColor } = getComputedStyle(el)
-      return { borderTopColor, backgroundColor }
-    })
+  const inputContrast = () => search.evaluate(async (el) => {
+    await Promise.all(el.getAnimations().map((animation) => animation.finished))
+    const { borderTopColor, backgroundColor } = getComputedStyle(el)
+    return { borderTopColor, backgroundColor }
+  })
   const strong = await inputContrast()
+  // Keyboard focus must survive the component and utility layers' outline resets.
+  await admin.keyboard.press("Tab")
+  for (const dark of [false, true]) {
+    await admin.locator("html").evaluate((el, on) => el.classList.toggle("dark", on), dark)
+    for (const control of [search, admin.getByRole("button", { name: "主题外观" })]) {
+      await control.focus()
+      const focus = await control.evaluate(async (el) => {
+        const body = document.body
+        await Promise.all([...body.getAnimations(), ...el.getAnimations()].map((animation) => animation.finished))
+        const { outlineStyle, outlineWidth, outlineColor } = getComputedStyle(el)
+        const background = getComputedStyle(body).backgroundColor
+        return [el.matches(":focus-visible"), outlineStyle, outlineWidth, outlineColor, background]
+      })
+      assert.deepEqual(focus.slice(0, 3), [true, "solid", "2px"])
+      assert.ok(ratio(luminance(focus[3]), luminance(focus[4])) >= 7, focus.join(" "))
+    }
+  }
+  await search.blur()
   // Simulate booting a preference that contains only the high-contrast flag.
   await admin.locator("html").evaluate((el) => el.removeAttribute("data-palette"))
   assert.equal((await inputContrast()).borderTopColor, strong.borderTopColor)
-  await admin.locator("html").evaluate((el) => {
-    delete el.dataset.contrast
-  })
+  await admin.locator("html").evaluate((el) => { delete el.dataset.contrast })
   const normal = await inputContrast()
   assert.ok(luminance(strong.borderTopColor) > luminance(normal.borderTopColor))
   await page.reload()
@@ -484,9 +528,7 @@ test("the picker has one tab stop per grid and displays the keyboard hint on foc
   assert.ok(await focused("平直"))
   await page.keyboard.press("Shift+Tab")
   assert.ok(await focused("琥珀"))
-  await page
-    .locator('html[data-shape="flat"][data-palette="kohaku"]')
-    .waitFor({ state: "attached" })
+  await page.locator('html[data-shape="flat"][data-palette="amber"]').waitFor({ state: "attached" })
 })
 
 test("in-app reduced motion stops CSS effects even without an OS preference", async (t) => {
@@ -500,11 +542,17 @@ test("in-app reduced motion stops CSS effects even without an OS preference", as
   assert.notEqual(await duration(), "0s")
   await motion.press("Space")
   assert.equal(await duration(), "0s")
+  const done = page.getByRole("button", { name: "完成" })
+  await done.hover()
+  const before = await done.boundingBox()
+  const idle = (await style(done)).backgroundColor
+  await page.mouse.down()
+  assert.deepEqual(await done.boundingBox(), before)
+  assert.notEqual((await style(done)).backgroundColor, idle)
+  await page.mouse.move(0, 0)
+  await page.mouse.up()
   await page.getByRole("switch", { name: "深色模式" }).click()
-  assert.equal(
-    await page.locator("html.dark").evaluate((el) => el.classList.contains("theme-transition")),
-    false
-  )
+  assert.equal(await page.locator("html.dark").evaluate((el) => el.classList.contains("theme-transition")), false)
   await page.keyboard.press("Escape")
   await page.getByRole("dialog").waitFor({ state: "hidden" })
   await page.reload()
@@ -578,14 +626,7 @@ test("profile moves the admin entry into the expanded and collapsed desktop side
   await entry.press("Enter")
   await page.waitForURL(/\/admin(?:[?#]|$)/)
   await page.getByRole("heading", { name: "概览", exact: true }).waitFor()
-  const account = page.locator('[data-sidebar="header"]').getByRole("link", { name: "个人中心" })
-  await account.waitFor()
-  assert.ok((await account.textContent()).includes("Demo"))
-  await page.keyboard.press("Control+b")
-  await page.locator('[data-state="collapsed"] [data-sidebar="header"]').waitFor()
-  assert.ok(await account.isVisible())
-  assert.equal(await account.getAttribute("href"), "/profile")
-  assert.equal(await page.getByRole("button", { name: "主题外观", exact: true }).count(), 0)
+  await page.locator('[data-sidebar="header"]').getByRole("button", { name: "主题外观" }).waitFor()
 })
 
 test("only users with admin access can open admin from the mobile profile drawer", async (t) => {
@@ -602,12 +643,6 @@ test("only users with admin access can open admin from the mobile profile drawer
       await page.waitForURL(/\/admin(?:[?#]|$)/)
       await drawer.waitFor({ state: "hidden" })
       await page.getByPlaceholder("搜索用户或邮箱").waitFor()
-      await page.getByRole("button", { name: "打开导航" }).click()
-      await page
-        .locator('[data-sidebar="header"]')
-        .getByRole("link", { name: "个人中心" })
-        .waitFor()
-      await page.keyboard.press("Escape")
       await page.goBack()
       await page.waitForURL(/\/profile$/)
       await page.getByRole("button", { name: "打开导航", expanded: false }).waitFor()
@@ -617,78 +652,234 @@ test("only users with admin access can open admin from the mobile profile drawer
   }
 })
 
-test("personal Telegram settings follow mail.rules.manage independently of admin access", async (t) => {
-  for (const allowed of [true, false]) {
-    const open = await appContext(t, [], {
-      role: "user",
-      permissions: allowed ? ["mail.rules.manage"] : [],
+test("admin account stays in the header on desktop, collapsed and inside the mobile sheet", async (t) => {
+  const open = await appContext(t)
+  const page = await open()
+  const header = page.locator('[data-sidebar="header"]')
+  const account = header.getByRole("link", { name: "个人中心" })
+  await account.waitFor()
+  assert.match(await account.textContent(), /Demo/)
+  assert.equal(await page.locator('[data-sidebar="footer"] a[href="/profile"]').count(), 0)
+  await header.getByRole("button", { name: "返回邮箱" }).waitFor()
+  await page.keyboard.press("Control+b")
+  await page.locator('[data-state="collapsed"] [data-sidebar="header"]').waitFor()
+  assert.equal(await account.textContent(), "D")
+  assert.equal((await account.boundingBox()).width, 32)
+  await page.setViewportSize({ width: 320, height: 568 })
+  await page.getByRole("button", { name: "打开导航" }).click()
+  await account.waitFor()
+  assert.match(await account.textContent(), /Demo/)
+  assert.ok(await header.evaluate((el) => el.scrollWidth <= el.clientWidth))
+  await account.click()
+  await page.waitForURL(/\/profile$/)
+  await page.getByRole("button", { name: "主题外观" }).waitFor()
+})
+
+test("login branding follows mode and only a decodable custom icon replaces the default", async (t) => {
+  const open = await appContext(t)
+  for (const custom of [true, false]) {
+    const page = await open({ width: 320, height: 568 }, "/login", async (page) => {
+      await page.route("**/api/me", (route) => route.fulfill({ status: 401, json: {} }))
+      await page.route("**/api/favicon.ico*", (route) => custom
+        ? route.fulfill({ path: "public/favicon.ico", contentType: "image/x-icon" })
+        : route.fulfill({ status: 204 }))
     })
-    let reads = 0
-    const page = await open(undefined, "/profile?tab=telegram", (page) =>
-      page.route("**/api/me/telegram", (route) => {
-        reads++
-        return route.fulfill({
-          json: {
-            available: true,
-            configured: false,
-            botUsername: "",
-            tokenSet: false,
-            enabled: false,
-            chatId: "",
-          },
-        })
-      })
-    )
-    await page.getByRole("button", { name: "账户资料" }).waitFor()
-    if (allowed) await page.getByRole("switch", { name: "启用 Telegram 通知" }).waitFor()
-    else await page.getByRole("button", { name: "保存资料" }).waitFor()
-    assert.equal(await page.getByRole("button", { name: "Telegram 通知" }).count(), Number(allowed))
-    assert.equal(await page.getByRole("button", { name: "后台管理" }).count(), 0)
-    assert.equal(reads, Number(allowed))
+    const logo = page.locator('img[src="/blue-mail-horizontal.png"]')
+    await logo.waitFor()
+    await logo.evaluate((el) => el.decode())
+    await page.waitForFunction(() => document.title.includes("登录"))
+    const href = custom ? new URL("/api/favicon.ico?site", page.url()).href : "/favicon.ico"
+    await page.locator('link[rel="icon"][href="' + href + '"]').waitFor({ state: "attached" })
+    await page.evaluate(() => document.documentElement.classList.add("dark"))
+    await page.locator('img[src="/blue-mail-logo.svg"]:visible').evaluate((el) => el.decode())
+    assert.ok(!await logo.isVisible())
   }
 })
 
-test("statistic fills and captions follow the live palette and contrast", async (t) => {
+test("profile charts and admin metrics track all palettes and contrast changes across tabs", async (t) => {
   const open = await appContext(t)
-  const page = await open(undefined, "/profile")
-  await page.getByRole("button", { name: "主题外观" }).waitFor()
-  const samples = await page.evaluate(() => {
-    const root = document.documentElement
-    const sample = document.createElement("span")
-    root.dataset.motion = "reduce"
-    sample.className = "bg-stats text-stats-strong"
-    document.body.append(sample)
-    const colors = []
-    for (const dark of [false, true]) {
-      root.classList.toggle("dark", dark)
-      for (const palette of [
-        "blue",
-        "matcha",
-        "fuji",
-        "kaki",
-        "kohaku",
-        "sakura",
-        "kon",
-        "graphite",
-      ]) {
-        root.dataset.palette = palette
-        for (const contrast of ["", "more"]) {
-          root.dataset.contrast = contrast
-          const { backgroundColor, color } = getComputedStyle(sample)
-          colors.push([backgroundColor, color, getComputedStyle(document.body).backgroundColor])
-        }
-      }
-    }
-    return colors
+  const profile = await open(undefined, "/profile?tab=stats", async (page) => {
+    await page.route("**/api/mail/mailboxes?*", (route) => route.fulfill({
+      json: { items: [{ id: "local", address: "demo@example.test" }] },
+    }))
+    await page.route("**/api/me/stats?*", (route) => route.fulfill({
+      json: {
+        totalMessages: 10, unreadMessages: 4, storageBytes: 100, quotaBytes: 200,
+        attachmentCount: 0, attachmentBytes: 0,
+        byFolder: [{ folder: "Inbox", count: 10, unread: 4, bytes: 100 }],
+      },
+    }))
   })
-  assert.equal(new Set(samples.map(([fill]) => fill)).size, 32)
-  for (const [fill, text, bg] of samples) {
-    for (const [color, threshold] of [
-      [fill, 3],
-      [text, 4.5],
-    ]) {
-      const [a, b] = [color, bg].map(luminance)
-      assert.ok((Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05) >= threshold)
+  const admin = await open(undefined, "/admin")
+  const metric = admin.locator("[data-overview-metric]").first().locator("div").last()
+  const bar = profile.locator(".stats-bar-grow").first()
+  await bar.waitFor()
+  await metric.waitFor()
+  await profile.getByRole("button", { name: "主题外观" }).click()
+  const picker = profile.getByRole("dialog", { name: "主题外观" })
+  const ratio = (a, b) => {
+    const [hi, lo] = [luminance(a), luminance(b)].sort((a, b) => b - a)
+    return (hi + 0.05) / (lo + 0.05)
+  }
+  for (const dark of [false, true]) {
+    if (dark) await picker.getByRole("switch", { name: "深色模式" }).click()
+    for (const more of [false, true]) {
+      const contrast = picker.getByRole("switch", { name: "高对比度" })
+      if ((await contrast.getAttribute("aria-checked") === "true") !== more) await contrast.click()
+      const fills = new Set()
+      for (const swatch of await picker.locator("[data-swatch]").all()) {
+        const palette = await swatch.getAttribute("data-swatch")
+        await swatch.click()
+        await admin.waitForFunction(({ palette, dark, more }) => {
+          const root = document.documentElement
+          return root.dataset.palette === palette && root.classList.contains("dark") === dark &&
+            (root.dataset.contrast === "more") === more
+        }, { palette, dark, more })
+        const fill = (await style(bar)).backgroundColor
+        assert.equal((await style(swatch)).backgroundColor, fill, palette)
+        const track = (await style(bar.locator(".."))).backgroundColor
+        const ring = profile.locator("[data-read-state-card] circle").last()
+        assert.equal((await style(ring)).color, fill)
+        assert.ok(ratio(fill, track) >= 3, [palette, fill, track].join(" "))
+        const selected = await style(profile.locator('[data-stats-split] button[aria-pressed="true"]'))
+        assert.equal((await style(metric)).color, selected.color)
+        assert.ok(ratio(selected.color, selected.backgroundColor) >= (more ? 7 : 4.5), palette)
+        fills.add(fill)
+      }
+      assert.equal(fills.size, 12)
     }
+  }
+})
+
+test("admin can edit appearance in place from expanded, collapsed and mobile navigation", async (t) => {
+  const open = await appContext(t, [], { displayName: "Long account name ".repeat(8) })
+  const page = await open()
+  const url = page.url()
+  const header = page.locator('[data-sidebar="header"]')
+  const trigger = header.getByRole("button", { name: "主题外观" })
+  const dialog = page.getByRole("dialog", { name: "主题外观" })
+  const edit = async (name, key) => {
+    await trigger.waitFor()
+    assert.ok(await header.evaluate((el) => el.scrollWidth <= el.clientWidth))
+    await trigger.press("Enter")
+    await dialog.getByRole("button", { name, exact: true }).click()
+    await page.locator('html[data-palette="' + key + '"]').waitFor({ state: "attached" })
+    await page.keyboard.press("Escape")
+    await dialog.waitFor({ state: "hidden" })
+    await page.waitForFunction(() => document.activeElement?.getAttribute("aria-label") === "主题外观")
+    assert.equal(page.url(), url)
+  }
+  await edit("抹茶", "jade")
+  await page.keyboard.press("Control+b")
+  await page.locator('[data-state="collapsed"] [data-sidebar="header"]').waitFor()
+  await edit("柿染", "clay")
+  await page.setViewportSize({ width: 320, height: 568 })
+  const nav = page.getByRole("button", { name: "打开导航" })
+  await nav.click()
+  await edit("樱粉", "rose")
+  assert.ok(await trigger.isVisible())
+  await page.keyboard.press("Escape")
+  await nav.waitFor()
+  await page.reload()
+  await page.locator('html[data-palette="rose"]').waitFor({ state: "attached" })
+})
+
+test("split colors sync between admin and mobile profile and survive a dark reload", async (t) => {
+  const open = await appContext(t)
+  const admin = await open()
+  const mobile = await open({ width: 320, height: 568 }, "/profile")
+  for (const page of [admin, mobile]) {
+    await page.getByRole("button", { name: "主题外观" }).click()
+  }
+  const split = (page) => page.getByRole("switch", { name: "分开设置明暗配色" })
+  const mode = (page) => page.getByRole("switch", { name: "深色模式" })
+  const swatch = (page, name) => page.getByRole("button", { name, exact: true })
+  const selected = (page, name) => page.getByRole("button", { name, pressed: true, exact: true }).waitFor()
+  await swatch(admin, "抹茶").click()
+  await split(mobile).click()
+  await admin.getByText("浅色模式配色", { exact: false }).waitFor()
+  await mode(admin).click()
+  await mobile.getByText("深色模式配色", { exact: false }).waitFor()
+  await swatch(mobile, "藤紫").click()
+  await selected(admin, "藤紫")
+  await admin.reload()
+  await admin.locator('html.dark[data-palette="violet"]').waitFor({ state: "attached" })
+  await admin.getByRole("button", { name: "主题外观" }).click()
+  await selected(admin, "藤紫")
+  await mode(mobile).click()
+  await selected(admin, "抹茶")
+  await split(mobile).click()
+  await admin.getByRole("switch", { name: "分开设置明暗配色", checked: false }).waitFor()
+  await mode(admin).click()
+  await mobile.locator('html.dark[data-palette="jade"]').waitFor({ state: "attached" })
+  assert.ok(await mobile.getByRole("dialog").evaluate((el) => el.scrollWidth <= el.clientWidth))
+})
+
+test("mobile directory search filters locally and only loads stats for a confirmed mailbox", async (t) => {
+  const open = await appContext(t)
+  const requests = []
+  const items = Array.from({ length: 120 }, (_, index) => ({
+    id: "box-" + index,
+    address: "mailbox-" + index + "@example.test",
+  }))
+  items[113].address = "long".repeat(12) + "113@example.test"
+  const page = await open({ width: 320, height: 568 }, "/profile?tab=stats", async (page) => {
+    await page.route("**/api/mail/mailboxes?*", (route) => route.fulfill({ json: { items } }))
+    await page.route("**/api/me/stats?*", (route) => {
+      requests.push(new URL(route.request().url()).searchParams.get("mailboxId"))
+      return route.fulfill({ json: { totalMessages: 0, byFolder: [] } })
+    })
+  })
+  const search = page.getByRole("button", { name: "搜索选项" })
+  const select = page.getByRole("combobox", { name: "选择邮箱" })
+  const dialog = page.getByRole("dialog", { name: "搜索选项" })
+  const field = dialog.getByRole("searchbox")
+  await search.click()
+  await dialog.getByRole("button", { name: "显示更多" }).click()
+  assert.equal(await dialog.locator("[aria-pressed]").count(), 80)
+  assert.equal(await page.evaluate(() => document.activeElement.textContent), items[40].address)
+  await dialog.getByRole("button", { name: "显示更多" }).click()
+  assert.equal(await page.evaluate(() => document.activeElement.textContent), items[80].address)
+  await field.fill("zzzz")
+  await dialog.getByText("未找到匹配的选项").waitFor()
+  await field.press("Enter")
+  await field.fill("ＥＸＡＭＰＬＥ 113")
+  await field.press("ArrowDown")
+  const pick = dialog.getByRole("button", { name: items[113].address })
+  assert.ok(await pick.evaluate((node) => node === document.activeElement))
+  assert.ok(await dialog.evaluate((node) => node.scrollWidth <= node.clientWidth))
+  assert.deepEqual(requests, ["box-0"])
+  const requested = page.waitForRequest("**/api/me/stats?mailboxId=box-113")
+  await page.keyboard.press("Enter")
+  await requested
+  await dialog.waitFor({ state: "hidden" })
+  await page.waitForFunction(() => document.activeElement?.getAttribute("aria-label") === "搜索选项")
+  assert.equal(await select.textContent(), items[113].address)
+  assert.ok(await select.evaluate((node) => node.parentElement.scrollWidth <= node.parentElement.clientWidth))
+  await search.click()
+  assert.equal(await field.inputValue(), "")
+  await field.press("Escape")
+  await dialog.waitFor({ state: "hidden" })
+  assert.deepEqual(requests, ["box-0", "box-113"])
+})
+
+test("admin sidebar keeps keyboard focus and current section distinct in forced colors", async (t) => {
+  const open = await appContext(t)
+  for (const colorScheme of ["light", "dark"]) {
+    const page = await open(undefined, "/admin?section=users", (page) =>
+      page.emulateMedia({ forcedColors: "active", colorScheme }))
+    const selected = page.locator('[data-sidebar="menu-button"][data-active="true"]').first()
+    const next = page.locator('[data-sidebar="menu-button"][data-active="false"]').first()
+    await selected.waitFor()
+    await page.keyboard.press("Tab")
+    await next.focus()
+    const focus = await next.evaluate((el) => {
+      const style = getComputedStyle(el)
+      return [el.matches(":focus-visible"), style.outlineStyle, style.outlineWidth]
+    })
+    assert.deepEqual(focus, [true, "solid", "2px"])
+    const indicator = await selected.evaluate((el) => getComputedStyle(el, "::before").borderLeftWidth)
+    assert.ok(parseFloat(indicator) >= 2)
+    await page.close()
   }
 })

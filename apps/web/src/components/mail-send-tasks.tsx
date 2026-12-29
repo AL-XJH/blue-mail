@@ -5,27 +5,23 @@ import {
   Clock3,
   History,
   MailOpen,
+  RefreshCcw,
   RotateCcw,
+  Search,
   SlidersHorizontal,
   Trash2,
   X,
 } from "lucide-react"
 import {
   MailEmptyState,
-  MailListTitle,
-  MailRefreshButton,
-  MailPageSelection,
-  MailListScrollArea,
   MailPagination,
   MessageSkeleton,
   ReaderEmptyState,
 } from "@/components/mail-list-parts"
-import { MessageRows } from "@/components/mail-message-row"
+import { CompactMessageRow, MessageRow } from "@/components/mail-message-row"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
-import { MailListSearch } from "@/components/mail-list-search"
-import { mailPageSelections, toggleMailSelection } from "@/lib/mail-selection"
-import { canRunDeliveryTask } from "@/lib/mail-delivery-tasks"
+import { Checkbox } from "@/components/ui/checkbox"
 import {
   Dialog,
   DialogContent,
@@ -52,21 +48,17 @@ import type {
   SendQueueStatus,
 } from "@/lib/api-types"
 import { uiText, useLanguage as useUiLanguage } from "@/lib/language"
-import { type MailPageSize } from "@/lib/mail-pagination"
+import { MAX_SEARCH_QUERY_LENGTH, type MailPageSize } from "@/lib/mail-pagination"
 import { deliveryErrorMessage } from "@/lib/ui-errors"
 import { cn, formatDateTime } from "@/lib/utils"
 
 type ScheduledStatusFilter = "all" | ScheduledSend["status"]
 
-type TaskMailRow = { id: string; message: MailMessage; raw: ScheduledSend | SendQueueItem }
-const noDrafts = new Set<string>()
-type TaskSearch = Pick<React.ComponentProps<typeof MailListSearch>, "search" | "inputRef">
+type TaskMailRow = { id: string; message: MailMessage; raw: unknown }
 
 // 双栏共享 React Query 返回的不可变任务。轮询只替换变化的对象，按对象复用
 // 摘要可让其余 TaskRow 命中 memo；相同 ID 的新状态和批量操作仍取新对象。
-function taskRowMapper<T extends ScheduledSend | SendQueueItem>(
-  messageFor: (item: T) => MailMessage
-) {
+function taskRowMapper<T extends { id: string }>(messageFor: (item: T) => MailMessage) {
   const cache = new WeakMap<T, TaskMailRow>()
   return (item: T) => {
     const cached = cache.get(item)
@@ -134,8 +126,7 @@ export function ScheduledSendView(props: {
   refreshing: boolean
   loadError?: string
   query: string
-  search: TaskSearch["search"]
-  inputRef: TaskSearch["inputRef"]
+  onQueryChange: (value: string) => void
   statusFilter: ScheduledStatusFilter
   onStatusFilterChange: (value: ScheduledStatusFilter) => void
   onRefresh: () => void
@@ -157,7 +148,6 @@ export function ScheduledSendView(props: {
     { value: "sending", label: "发送中" },
     { value: "failed", label: "发送失败" },
     { value: "sent", label: "已发送" },
-    { value: "canceled", label: "已取消" },
   ]
 
   const rows = React.useMemo(() => props.items.map(scheduledRow), [props.items])
@@ -266,9 +256,7 @@ export function ScheduledSendView(props: {
       refreshing={props.refreshing}
       loadError={props.loadError}
       query={props.query}
-      search={props.search}
-      inputRef={props.inputRef}
-      onClearFilters={() => props.onStatusFilterChange("all")}
+      onQueryChange={props.onQueryChange}
       filterActive={props.statusFilter !== "all"}
       filterLabel={statusOptions.find((o) => o.value === props.statusFilter)?.label || "筛选"}
       filterOptions={statusOptions.map((o) => ({ value: o.value, label: o.label }))}
@@ -424,8 +412,7 @@ export function SendQueueView({
   activeCount,
   canMutate,
   searchQuery,
-  search,
-  inputRef,
+  onSearchQueryChange,
   pageIndex,
   pageSize,
   onPreviousPage,
@@ -466,8 +453,7 @@ export function SendQueueView({
   activeCount: number
   canMutate: boolean
   searchQuery: string
-  search: TaskSearch["search"]
-  inputRef: TaskSearch["inputRef"]
+  onSearchQueryChange: (value: string) => void
   pageIndex: number
   pageSize: MailPageSize
   onPreviousPage: () => void
@@ -647,8 +633,7 @@ export function SendQueueView({
         refreshing={refreshing}
         loadError={loadError}
         query={searchQuery}
-        search={search}
-        inputRef={inputRef}
+        onQueryChange={onSearchQueryChange}
         filterActive={status !== "all" || !!messageId || !!recipient || !!from || !!to}
         filterLabel={
           status !== "all"
@@ -764,6 +749,44 @@ export function SendQueueView({
 // MailboxStyleListView 与收件箱共用同一套页面骨架：顶部搜索+筛选、标题行+工具按钮、
 // ResizablePanel 双栏、MessageRow / CompactMessageRow 列表行、MailPagination 分页。
 
+// 只把稳定的状态更新函数传给行。任务可以勾选，没有星标或邮件长按菜单。
+const TaskRow = React.memo(function TaskRow({
+  message,
+  compact,
+  active,
+  checked,
+  canOrganize,
+  onSelect,
+  setCheckedIds,
+}: {
+  message: MailMessage
+  compact: boolean
+  active: boolean
+  checked: boolean
+  canOrganize: boolean
+  today: string
+  onSelect: (id: string) => void
+  setCheckedIds: React.Dispatch<React.SetStateAction<string[]>>
+}) {
+  const Row = compact ? CompactMessageRow : MessageRow
+  const { id } = message
+  return (
+    <Row
+      message={message}
+      active={active}
+      checked={checked}
+      onCheckedChange={(value) =>
+        setCheckedIds((prev) =>
+          value ? [...new Set([...prev, id])] : prev.filter((x) => x !== id)
+        )
+      }
+      onClick={() => onSelect(id)}
+      onContextMenu={(event) => event.preventDefault()}
+      canOrganize={canOrganize}
+    />
+  )
+})
+
 function MailboxStyleListView({
   part = "both",
   selectedTaskId,
@@ -777,8 +800,7 @@ function MailboxStyleListView({
   refreshing,
   loadError,
   query,
-  search,
-  inputRef,
+  onQueryChange,
   filterActive,
   filterLabel,
   filterOptions,
@@ -813,8 +835,7 @@ function MailboxStyleListView({
   refreshing: boolean
   loadError?: string
   query: string
-  search: TaskSearch["search"]
-  inputRef: TaskSearch["inputRef"]
+  onQueryChange: (value: string) => void
   filterActive: boolean
   filterLabel: string
   filterOptions: { value: string; label: string }[]
@@ -872,49 +893,12 @@ function MailboxStyleListView({
   const checkedRows = loadError ? [] : rows.filter((row) => checked.has(row.id))
   const checkedCount = checkedRows.length
   const batchPending = clearing || checkedRows.some((row) => pendingIds.has(row.id))
-  const messages = React.useMemo(() => rows.map((row) => row.message), [rows])
-  const choices = React.useMemo(
-    () => mailPageSelections(messages, checkedIds),
-    [messages, checkedIds]
-  )
-  const cancelAction = onBatchRetry ? "cancel" : "cancelSchedule"
-  const options: [string, string[]][] = [
-    [
-      "可取消的任务",
-      rows.filter((row) => canRunDeliveryTask(row.raw, cancelAction)).map((row) => row.id),
-    ],
-  ]
-  if (onBatchRetry)
-    options.push([
-      "可重试的任务",
-      rows.filter((row) => canRunDeliveryTask(row.raw, "retry")).map((row) => row.id),
-    ])
-  const anchor = React.useRef<{ ids: string[]; anchor?: string }>({ ids: [] })
-  const toggle = (id: string, value: boolean, extend: boolean) => {
-    if (!canOrganize || clearing || loading) return
-    const next = toggleMailSelection(
-      {
-        ids: checkedIds,
-        anchor: anchor.current.ids === checkedIds ? anchor.current.anchor : undefined,
-      },
-      new Set(choices.all),
-      id,
-      value,
-      extend
-    )
-    anchor.current = next
-    setCheckedIds(next.ids)
+  const allChecked = rows.length > 0 && checkedCount === rows.length
+  const someChecked = checkedCount > 0 && !allChecked
+  const today = new Date().toDateString()
+  const toggleSelectAll = (checked: boolean) => {
+    setCheckedIds(checked ? rows.map((row) => row.id) : [])
   }
-  const selection = canOrganize && (
-    <MailPageSelection
-      tasks
-      all={choices.all}
-      inverse={choices.inverse}
-      options={options}
-      disabled={!!clearing || loading || batchPending}
-      onChange={setCheckedIds}
-    />
-  )
 
   const batchActionMenu =
     checkedCount > 0 ? (
@@ -934,9 +918,7 @@ function MailboxStyleListView({
         <DropdownMenuContent align="end">
           {onBatchRetry && (
             <DropdownMenuItem
-              disabled={
-                batchPending || !checkedRows.some((row) => canRunDeliveryTask(row.raw, "retry"))
-              }
+              disabled={batchPending}
               onSelect={() => {
                 onBatchRetry(checkedRows)
               }}
@@ -948,10 +930,7 @@ function MailboxStyleListView({
           {onBatchCancel && (
             <DropdownMenuItem
               className="text-destructive dark:[--destructive:346_78%_76%]"
-              disabled={
-                batchPending ||
-                !checkedRows.some((row) => canRunDeliveryTask(row.raw, cancelAction))
-              }
+              disabled={batchPending}
               onSelect={() => {
                 onBatchCancel(checkedRows)
               }}
@@ -1003,17 +982,32 @@ function MailboxStyleListView({
   )
 
   const searchInput = (
-    <MailListSearch
-      compact={compactMode}
-      search={search}
-      inputRef={inputRef}
-      pending={loading}
-      taskFilter={filterMenu}
-    />
+    <div className="group relative min-w-0 flex-1">
+      <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground transition-colors duration-200 group-focus-within:text-brand-strong" />
+      <Input
+        value={query}
+        onChange={(event) => onQueryChange(event.target.value)}
+        placeholder={uiText("搜索主题、收件人...")}
+        aria-label={uiText("搜索主题、收件人...")}
+        maxLength={MAX_SEARCH_QUERY_LENGTH}
+        className="h-9 min-w-0 bg-muted/50 py-2 pl-9 pr-2 text-sm shadow-none hover:border-brand/35 focus-visible:bg-card"
+      />
+    </div>
   )
+
   const toolbarActions = (
     <>
-      <MailRefreshButton onRefresh={onRefresh} disabled={refreshing} label={uiText("刷新")} />
+      <Button
+        variant="ghost"
+        size="icon"
+        className="size-8 flex-none text-muted-foreground hover:bg-brand-soft hover:text-brand-strong"
+        onClick={onRefresh}
+        disabled={refreshing}
+        title={uiText("刷新")}
+        aria-label={uiText("刷新")}
+      >
+        <RefreshCcw className={cn("h-4 w-4", refreshing && "animate-spin")} />
+      </Button>
       {onClearFilters && filterActive && (
         <Button
           variant="ghost"
@@ -1044,30 +1038,27 @@ function MailboxStyleListView({
   )
 
   const listContent = (
-    <MailListScrollArea
-      scope={JSON.stringify([pageSize, filterLabel, query])}
-      page={pageIndex}
-      pending={loading && !loadError}
+    <ScrollArea
+      key={`task-mail-list-${pageIndex}-${pageSize}-${filterLabel}`}
+      className="@container/mail min-h-0 flex-1 bg-card"
     >
       {loadError && <TaskLoadError message={loadError} retrying={refreshing} onRetry={onRefresh} />}
       {loading && <MessageSkeleton compact={compactMode} />}
-      {!loading && !loadError && (
-        <MessageRows
-          messages={messages}
-          compact={compactMode}
-          searchQuery={query}
-          structuredSearch={false}
-          selectedId={selectedId}
-          selectedIds={checkedIds}
-          scheduledDraftIds={noDrafts}
-          canOrganize={canOrganize}
-          selectionDisabled={clearing}
-          onSelect={setSelectedId}
-          onToggleSelected={toggle}
-          onContextMenu={(event) => event.preventDefault()}
-          onLongPressMenu={(_x, _y, message) => toggle(message.id, !checked.has(message.id), false)}
-        />
-      )}
+      {!loading &&
+        !loadError &&
+        rows.map((row) => (
+          <TaskRow
+            key={row.id}
+            today={today}
+            message={row.message}
+            compact={compactMode}
+            active={selectedId === row.id}
+            checked={checked.has(row.id)}
+            onSelect={setSelectedId}
+            setCheckedIds={setCheckedIds}
+            canOrganize={canOrganize}
+          />
+        ))}
       {!loading && !loadError && rows.length === 0 && (
         <MailEmptyState
           text={emptyText}
@@ -1087,7 +1078,7 @@ function MailboxStyleListView({
           }
         />
       )}
-    </MailListScrollArea>
+    </ScrollArea>
   )
 
   const pagination = !loadError && (
@@ -1106,25 +1097,27 @@ function MailboxStyleListView({
   )
 
   const singlePane = (
-    <div data-mail-list className="@container/tools flex min-h-0 flex-1 flex-col bg-card">
+    <div className="@container/tools flex min-h-0 flex-1 flex-col bg-card">
       <div className="flex min-h-12 shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border/80 px-3 py-2 sm:px-4">
         <div className="flex min-w-0 flex-[1_1_10rem] items-center gap-2">
-          {selection}
-          <span className="hidden max-w-[25%] truncate font-semibold @sm/tools:inline">
-            {title}
-          </span>
+          {canOrganize && (
+            <Checkbox
+              aria-label={uiText("选择当前页任务")}
+              checked={allChecked ? true : someChecked ? "indeterminate" : false}
+              onCheckedChange={(value) => toggleSelectAll(value === true)}
+              className="flex-none"
+            />
+          )}
           {searchInput}
         </div>
         <div className="ml-auto flex shrink-0 items-center gap-1">
           {checkedCount > 0 ? (
-            <>
-              <span className="text-xs tabular-nums text-muted-foreground">
-                {uiText("已选 {0}", [checkedCount])}
-              </span>
-              {batchActionMenu}
-            </>
+            batchActionMenu
           ) : (
-            <>{toolbarActions}</>
+            <>
+              {filterMenu}
+              {toolbarActions}
+            </>
           )}
         </div>
       </div>
@@ -1145,15 +1138,27 @@ function MailboxStyleListView({
   }
 
   const leftPane = (
-    <div data-mail-list className="@container/tools flex h-full min-h-0 flex-col bg-card">
+    <div className="@container/tools flex h-full min-h-0 flex-col bg-card">
       <div className="relative z-20 shrink-0 px-2 pt-3 @xs/tools:px-3 @sm/tools:px-4">
-        <div className="flex items-center gap-2">{searchInput}</div>
+        <div className="flex items-center gap-2">
+          {searchInput}
+          {filterMenu}
+        </div>
       </div>
       <div className="shrink-0 border-b border-border/80 px-2 py-2 @xs/tools:px-3 @sm/tools:px-4">
         <div className="flex items-center justify-between gap-2">
           <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1 @xs/tools:gap-2">
-            {selection}
-            <MailListTitle title={title} />
+            {canOrganize && (
+              <Checkbox
+                aria-label={uiText("选择当前页任务")}
+                checked={allChecked ? true : someChecked ? "indeterminate" : false}
+                onCheckedChange={(value) => toggleSelectAll(value === true)}
+                className="h-4 w-4 flex-none"
+              />
+            )}
+            <h1 className="min-w-0 flex-[1_1_4rem] truncate text-base font-semibold tracking-tight @xs/tools:text-lg">
+              {title}
+            </h1>
             {checkedCount > 0 ? (
               <>
                 <span className="text-xs tabular-nums text-muted-foreground">

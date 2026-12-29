@@ -104,7 +104,12 @@ func (a *App) insertFailedLocalDeliveryEvents(ctx context.Context, db deliveryEv
 		attempt.readReceiptFields(raw)
 	}
 	recipients := attempt.catchAll
-	if len(recipients) == 0 {
+	if attempt.target == localCatchAllJobTarget {
+		if !validLocalCatchAll(recipients) {
+			// 缺少可信的收件地址时保留失败任务，不写错误的回执。
+			return nil
+		}
+	} else {
 		var address string
 		if err := db.QueryRowContext(ctx, `SELECT address FROM mailboxes WHERE id=?`, attempt.target).Scan(&address); errors.Is(err, sql.ErrNoRows) {
 			// 目标邮箱已删除，无法恢复原地址；不能为此永久阻止任务收尾。

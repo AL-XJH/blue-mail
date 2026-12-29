@@ -34,12 +34,7 @@ const StatusBadge = React.memo(function StatusBadge({
       className={cn("min-h-5 shrink-0 gap-1.5 px-1.5 py-0 text-xs leading-4", className)}
       {...props}
     >
-      {dot && (
-        <span
-          aria-hidden="true"
-          className="status-badge-dot size-1.5 shrink-0 rounded-full bg-current"
-        />
-      )}
+      {dot && <span aria-hidden="true" className="status-badge-dot size-1.5 shrink-0 rounded-full bg-current" />}
       {children}
     </Badge>
   )

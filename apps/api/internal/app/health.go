@@ -63,15 +63,16 @@ func (a *App) handleReadiness(w http.ResponseWriter, r *http.Request) {
 	}
 	ready := true
 	errs := map[string]string{}
-	if err := a.checkDatabaseReady(ctx); err != nil {
-		checks["database"] = "unavailable"
-		errs["database"] = err.Error()
-		ready = false
-	}
+	// A completed schema query already proves connectivity. Ping on failure
+	// to distinguish a broken schema from an unreachable database.
 	if err := a.checkSchemaReady(ctx); err != nil {
 		checks["schema"] = "unavailable"
 		errs["schema"] = err.Error()
 		ready = false
+		if dbErr := a.checkDatabaseReady(ctx); dbErr != nil {
+			checks["database"] = "unavailable"
+			errs["database"] = dbErr.Error()
+		}
 	}
 	if err := <-storageResult; err != nil {
 		checks["storage"] = "unavailable"

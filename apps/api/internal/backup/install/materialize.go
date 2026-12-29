@@ -652,6 +652,13 @@ func remapDatabase(ctx context.Context, database string, report collectionReport
 		return plan, errInvalid
 	}
 	plan.Unindexed += unindexed
+	// Startup loads this setting over the deployment configuration. Keep
+	// it aligned with the rewritten message paths in the private copy.
+	if tables["system_settings"] {
+		if _, err := tx.ExecContext(ctx, `UPDATE system_settings SET value=? WHERE "key"='maildirRoot'`, mailRoot); err != nil {
+			return plan, errInvalid
+		}
+	}
 	plan.SendQueue, err = pauseWork(ctx, tx, "send_queue", []string{"queued", "sending", "failed", "pending"}, []string{"delivered", "canceled"}, "canceled", limits.MaxEntries)
 	if err != nil {
 		return plan, err

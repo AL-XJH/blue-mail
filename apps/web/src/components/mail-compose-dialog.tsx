@@ -58,7 +58,6 @@ import {
 } from "@/components/mail-content"
 import { prepareDraftBody } from "@/lib/compose-draft-body"
 import { planComposeAttachments } from "@/lib/compose-attachment-intake"
-import { composeSizeProblem } from "@/lib/compose-size"
 import { singleLineSubject } from "@/lib/compose-subject"
 import { stripHtml } from "@/lib/mail-html-text"
 import {
@@ -76,7 +75,7 @@ import {
   verifyScheduledDraft,
 } from "@/lib/compose-delivery"
 import { refreshMailDelivery, refreshSavedDraft } from "@/lib/mail-message-cache"
-import { addedDraftFileNames, originalDraftFile, renameDraftFile } from "@/lib/draft-file-name"
+import { addedDraftFileNames, renameDraftFile } from "@/lib/draft-file-name"
 import { DraftRevision, settleDraftBeforeClose } from "@/lib/draft-revision"
 import { cleanupSentDraft } from "@/lib/draft-cleanup"
 import { checkDraftSchedules, refreshDraftSchedules } from "@/lib/draft-schedule"
@@ -84,7 +83,7 @@ import {
   type DeliveryAttachments,
   confirmedDraftReplacement,
   draftAttachmentTarget,
-  draftPayloadHasContent,
+  draftAttachmentsOverLimit,
   isIncompleteDraftCopy,
   prepareDraftAttachments,
   prepareDraftSave,
@@ -133,6 +132,8 @@ import {
 import {
   MAX_ATTACHMENT_COUNT,
   MAX_TOTAL_ATTACHMENT_BYTES,
+  attachmentLimitProblem,
+  estimatedMIMEBytes,
   resolveMaxEncodedMessageBytes,
 } from "@/lib/mail-size"
 
@@ -401,6 +402,14 @@ function ComposeSession({
     if (!preparingRef.current) setSendIntent(null)
     userEditedRef.current = true
   }, [])
+  const fillTemplateSubject = React.useCallback(
+    (subject: string) => {
+      // 同样的文字替换原选区不会触发正文更新，主题仍须单独标为已编辑。
+      markEdited()
+      setSubjectValue((current) => current || subject)
+    },
+    [markEdited]
+  )
   const [showCc, setShowCc] = React.useState(Boolean(draft?.cc))
   const [showBcc, setShowBcc] = React.useState(Boolean(draft?.bcc))
   const recipientFieldToFocusRef = React.useRef<"cc" | "bcc" | null>(null)
@@ -469,14 +478,16 @@ function ComposeSession({
   }, [activeMailboxId, open, canSend, canSchedule, canManageDrafts])
   const maxAttachmentBytes = attachmentLimitBytes(limits)
   const maxAttachmentText = maxAttachmentBytes > 0 ? formatBytes(maxAttachmentBytes) : "不限"
+  const deliverySizeLimitsRef = React.useRef({ maxAttachmentBytes, maxEncodedMessageBytes })
+  React.useLayoutEffect(() => {
+    deliverySizeLimitsRef.current = { maxAttachmentBytes, maxEncodedMessageBytes }
+  }, [maxAttachmentBytes, maxEncodedMessageBytes])
   const [initialClientToken] = React.useState(newDraftClientToken)
   const draftClientTokenRef = React.useRef(initialClientToken)
   // 另存草稿会换创建令牌。发送重试仍需沿用同一个幂等键。
   const sendClientTokenRef = React.useRef(draftClientTokenRef.current)
   const scheduleTokenRef = React.useRef(initialClientToken)
-  const scheduleUncertainRef = React.useRef<{ attempt: ScheduleAttempt; count: number } | null>(
-    null
-  )
+  const scheduleUncertainRef = React.useRef<{ attempt: ScheduleAttempt; count: number } | null>(null)
   const composed = React.useMemo(
     () => composeMessageBody(body, quotedText, quotedHtml),
     [body, quotedText, quotedHtml]
@@ -560,6 +571,18 @@ function ComposeSession({
     dirtyRef.current = false
     cancelDraftTimers()
   }, [cancelDraftTimers])
+  function draftPayloadHasContent(payload: DraftPayload) {
+    return (
+      payload.to.length > 0 ||
+      payload.cc.length > 0 ||
+      payload.bcc.length > 0 ||
+      !!payload.subject.trim() ||
+      !!payload.text.trim() ||
+      !!payload.html.trim() ||
+      (payload.attachments?.length || 0) > 0
+    )
+  }
+
   // 所有自动保存都走这一个串行入口：
   // - 两次保存不会并发 POST 出两份草稿（第二次拿到第一次的 draftId）；
   // - 保存期间又有新输入时，等当前请求结束再补一次；
@@ -637,7 +660,7 @@ function ComposeSession({
                   lastSavedFilesRef.current,
                   preserveOriginals,
                   encode,
-                  maxAttachmentBytes,
+                  deliverySizeLimitsRef.current.maxAttachmentBytes,
                   delivery
                 )
               )
@@ -662,12 +685,29 @@ function ComposeSession({
             )
               throw new Error("无法确认草稿的保存权限。")
           }
+          // 缺件、读取失败或 413 后只会提交正文。若正文已经确认，重试附件
+          // 不应重复检查排期、递增草稿版本或刷新列表。[] 是明确删除，仍须提交。
+          const canSkipBodySave = () =>
+            !!submittedId &&
+            revision.canReuseSnapshot &&
+            draftPayloadKeyEquals(key, lastSavedPayloadRef.current)
           const { saved, prepared } = await savePreparedDraft(
             basePayload,
             preparedAttachments,
             async (payload) => {
               checkAccess()
-              if (submittedId && scheduleAccess) {
+              if (payload.attachments === undefined && canSkipBodySave()) return
+              return revision.save(
+                () => api.saveDraft(payload, submittedId || undefined),
+                payload,
+                submittedId
+              )
+            },
+            {
+              beforeSubmit: async (replacesAttachments) => {
+                checkAccess()
+                if (!submittedId || !scheduleAccess || (!replacesAttachments && canSkipBodySave()))
+                  return
                 // 另一窗口创建排期不会递增草稿版本，每次写入前重新查询。
                 // 查询 404 也不能当作草稿被删除。
                 const schedules = await api.scheduledSends(mailboxId).catch(() => undefined)
@@ -676,19 +716,21 @@ function ComposeSession({
                   revision.protectSchedule("linked")
                   throw new Error("原草稿已关联定时发送。")
                 }
-              }
-              return revision.save(
-                () => api.saveDraft(payload, submittedId || undefined),
-                payload,
-                submittedId
-              )
+              },
+              attachmentsOverLimit: () =>
+                draftAttachmentsOverLimit(
+                  latest.files,
+                  deliverySizeLimitsRef.current.maxAttachmentBytes
+                ),
             }
           )
           if (!sameAccount()) return false
-          void refreshSavedDraft(qc, mailboxId, saved.id, {
-            id: saved.threadId,
-            newReply: !submittedId && Boolean(basePayload.inReplyTo || basePayload.references),
-          })
+          if (saved) {
+            void refreshSavedDraft(qc, mailboxId, saved.id, {
+              id: saved.threadId,
+              newReply: !submittedId && Boolean(basePayload.inReplyTo || basePayload.references),
+            })
+          }
           if (composeSessionRef.current !== session) return true
           const current = latestDraftRef.current
           // 只写正文时服务端保留了旧附件。请求期间若已撤销移除，当前文件正是
@@ -699,18 +741,20 @@ function ComposeSession({
           if (!attachmentFilesSaved && !attachmentFailureToastRef.current) {
             attachmentFailureToastRef.current = true
             toast({
-              title: uiText("草稿已保存，附件修改未保存"),
+              title: uiText("附件保存失败"),
               description: prepared.overLimit
-                ? uiText("附件数量或邮件大小超限，请删减附件后再保存。")
+                ? uiText("附件数量或大小超限，本次只尝试保存正文。请删减附件后再保存。")
                 : preserveOriginals
                   ? uiText("原附件未完整加载，请补齐缺失的附件后再保存。")
                   : uiText("无法读取附件，请重新添加附件后再保存。"),
             })
           }
-          draftIdRef.current = saved.id
-          setDraftId(saved.id)
-          draftRecreateTriedRef.current = false
-          lastSavedPayloadRef.current = draftPayloadKey(latest.payload, saved.id)
+          if (saved) {
+            draftIdRef.current = saved.id
+            setDraftId(saved.id)
+            draftRecreateTriedRef.current = false
+            lastSavedPayloadRef.current = draftPayloadKey(latest.payload, saved.id)
+          }
           // 正文可能在编码期间发生了变化，文件没有变化时无需再上传一次。
           if (prepared.saved) lastSavedFilesRef.current = latest.files
           if (attachmentFilesSaved) attachmentFailureToastRef.current = false
@@ -728,13 +772,13 @@ function ComposeSession({
             (restored || current.files === latest.files) &&
             (current.payload === latest.payload ||
               draftPayloadKeyEquals(
-                draftPayloadKey(current.payload, saved.id),
+                draftPayloadKey(current.payload, draftIdRef.current),
                 lastSavedPayloadRef.current
               ))
           ) {
             if (attachmentFilesSaved) {
-              setLastSavedAt(new Date())
-              setDraftStatus("saved")
+              if (saved) setLastSavedAt(new Date())
+              setDraftStatus(saved ? "saved" : "idle")
               markDraftClean()
             } else {
               // 只保存了正文，关闭和离开页面仍需提示，不可丢掉未保存的附件。
@@ -803,7 +847,6 @@ function ComposeSession({
       markDraftClean,
       draft?.id,
       draft?.missingAttachments?.length,
-      maxAttachmentBytes,
     ]
   )
 
@@ -1102,13 +1145,19 @@ function ComposeSession({
     mutationFn: async ({
       payloads,
       separate,
+      files,
+      estimatedBytes,
     }: {
       payloads: SendPayload[]
       separate: boolean
       files: File[]
+      estimatedBytes: number
     }) => {
       await verifyDelivery(payloads[0]?.mailboxId, false)
-      const submit = guardComposeDelivery(currentDeliveryState, false, api.send)
+      const submit = guardComposeDelivery(currentDeliveryState, false, (payload: SendPayload) => {
+        checkDeliverySize(files, estimatedBytes)
+        return api.send(payload)
+      })
       // 跨重试保留地址和回执 ID，一封已发送邮件只能确认一位收件人。
       const confirmedIds = new Set(sentRecipientsRef.current.values())
       for (const payload of payloads) {
@@ -1194,9 +1243,11 @@ function ComposeSession({
     mutationFn: async ({
       payloads,
       attempt,
+      estimatedBytes,
     }: {
       payloads: ScheduleSendPayload[]
       attempt: ScheduleAttempt
+      estimatedBytes: number
     }) => {
       const revision = draftRevisionRef.current
       const previous = scheduleUncertainRef.current
@@ -1216,6 +1267,7 @@ function ComposeSession({
         payloads,
         guardComposeDelivery(currentDeliveryState, true, (payload: ScheduleSendPayload) => {
           checkTime()
+          checkDeliverySize(attempt.files, estimatedBytes)
           return api.scheduleSend(payload)
         }),
         api.cancelScheduledSend,
@@ -1348,6 +1400,7 @@ function ComposeSession({
     draft?.files,
   ])
 
+  const confirmingDiscard = !!sendIntent && !preparing
   React.useEffect(() => {
     if (!open) return
     // 只比较实际提交的字段。继续输入未完成的地址不改变已存内容，仍须保留
@@ -1360,8 +1413,10 @@ function ComposeSession({
       incompleteOriginals: missingAttachments.length > 0 || attachmentsDetailUnavailable,
       files,
     }
-    if (!canManageDrafts) cancelDraftTimers()
-    if (sendStartedRef.current) return
+    // 丢弃确认期间可能恢复草稿权限或刷新附件额度。保留最新快照，
+    // 只有用户返回编辑后才能重新排队，不能在等待决定时偷偷写入。
+    if (!canManageDrafts || confirmingDiscard) cancelDraftTimers()
+    if (sendStartedRef.current || confirmingDiscard) return
     const attachmentsUnchanged = files === lastSavedFilesRef.current
     if (!userEditedRef.current) {
       // 转发预载的附件和编辑器规范化的正文都不是用户修改。预载附件仍未上传，
@@ -1386,7 +1441,7 @@ function ComposeSession({
       return
     }
     dirtyRef.current = true
-    setDraftStatus((status) => (status === "saved" || status === "partial" ? "idle" : status))
+    setDraftStatus((status) => (status === "saved" ? "idle" : status))
     if (
       !canManageDrafts ||
       draftRevisionRef.current.requiresCopy ||
@@ -1412,8 +1467,10 @@ function ComposeSession({
     markDraftClean,
     composePayload,
     draftRecipients,
+    confirmingDiscard,
     canManageDrafts,
     flushDraft,
+    maxAttachmentBytes,
     files,
     draft?.id,
     missingAttachments.length,
@@ -1599,7 +1656,7 @@ function ComposeSession({
       if (!next) return false
       if (next !== files) {
         markEdited()
-        setFileChange(undefined)
+        setFileRemoval(undefined)
         filesRef.current = next
         setFiles(next)
       }
@@ -1658,7 +1715,7 @@ function ComposeSession({
       )
         return false
       // 原位替换只更新这一项，不能同时抵消另一份同名缺件。
-      if (originalFiles.has(originalDraftFile(files[index]))) originalFiles.add(replacement)
+      if (originalFiles.has(files[index])) originalFiles.add(replacement)
       markEdited()
       setFileChange(change)
       filesRef.current = change.remaining
@@ -1700,34 +1757,56 @@ function ComposeSession({
     [addFiles, rejectedFiles, setRejectedFiles]
   )
 
-  // 大段正文编码会产生临时缓冲区。附件区延迟到停笔后估算，发送始终校验当前快照。
-  const [sizeWarning, setSizeWarning] = React.useState<{ files: File[]; message: string }>()
-  React.useEffect(() => {
-    if (!open || !files.length) {
-      setSizeWarning(undefined)
-      return
+  function deliverySizeError(deliveryFiles: File[], estimatedBytes: number) {
+    const limits = deliverySizeLimitsRef.current
+    const problem = attachmentLimitProblem(deliveryFiles, {
+      maxCount: MAX_ATTACHMENT_COUNT,
+      maxFileBytes: limits.maxAttachmentBytes,
+      maxTotalBytes: MAX_TOTAL_ATTACHMENT_BYTES,
+    })
+    if (problem === "count") {
+      return {
+        title: uiText("附件数量已达上限"),
+        description: uiMessage("每封邮件最多 {0} 个附件，请先删掉多余的附件。", [
+          MAX_ATTACHMENT_COUNT,
+        ]),
+      }
     }
-    const timer = window.setTimeout(() => {
-      const issue = composeSizeProblem(files, composed, maxAttachmentBytes, maxEncodedMessageBytes)
-      setSizeWarning(
-        issue
-          ? {
-              files,
-              message: sizeProblemMessage(issue, maxAttachmentBytes, maxEncodedMessageBytes)
-                .description,
-            }
-          : undefined
-      )
-    }, 350)
-    return () => window.clearTimeout(timer)
-  }, [open, files, composed, maxAttachmentBytes, maxEncodedMessageBytes])
+    if (problem === "file-size") {
+      return {
+        title: uiText("附件超过权限组上限"),
+        description: uiMessage("当前单个附件上限 {0}", [formatBytes(limits.maxAttachmentBytes)]),
+      }
+    }
+    if (problem === "total-size") {
+      return {
+        title: uiText("附件总大小超限"),
+        description: uiMessage("每封邮件附件合计最多 {0}，请删减后再发送。", [
+          formatBytes(MAX_TOTAL_ATTACHMENT_BYTES),
+        ]),
+      }
+    }
+    if (estimatedBytes > limits.maxEncodedMessageBytes) {
+      return {
+        title: uiText("整封邮件大小超限"),
+        description: uiMessage(
+          "正文和附件编码后预计超过 {0}，请删减内容；确切大小以服务器校验为准。",
+          [formatBytes(limits.maxEncodedMessageBytes)]
+        ),
+      }
+    }
+  }
 
-  function attachmentsWithinLimit() {
-    const issue = composeSizeProblem(files, composed, maxAttachmentBytes, maxEncodedMessageBytes)
-    if (!issue) return true
-    const message = sizeProblemMessage(issue, maxAttachmentBytes, maxEncodedMessageBytes)
-    toast(message)
-    return false
+  function checkDeliverySize(deliveryFiles: File[], estimatedBytes: number) {
+    const error = deliverySizeError(deliveryFiles, estimatedBytes)
+    if (error) throw new ComposeDeliveryInterrupted(uiText(error.description))
+  }
+
+  function reportDeliverySizeError(estimatedBytes: number) {
+    const error = deliverySizeError(files, estimatedBytes)
+    if (!error) return false
+    toast(error)
+    return true
   }
 
   const locateRecipient = React.useCallback(
@@ -1768,7 +1847,9 @@ function ComposeSession({
       toast({ title: uiText("请选择发件邮箱") })
       return
     }
-    if (!recipientsValid() || !attachmentsWithinLimit()) return
+    if (!recipientsValid()) return
+    const estimatedBytes = estimatedMIMEBytes(files, composed.text, composed.html)
+    if (reportDeliverySizeError(estimatedBytes)) return
     // 空列表不能证明回执丢失的请求未落库，另存草稿也不能解除本窗口的投递保护。
     if (scheduleUncertainRef.current && !matchingScheduleRetry(composePayload, sendAt)) {
       reportUncertainSchedule()
@@ -1834,17 +1915,21 @@ function ComposeSession({
           : "继续发送",
       defaultDescription: sendAt ? uiMessage("发送时间：{0}", [{ date: sendAt }]) : undefined,
       warnings,
-      onConfirm: () => void encodeAndSend(seq, mailboxId, sendAt),
+      onConfirm: () => void encodeAndSend(seq, mailboxId, estimatedBytes, sendAt),
     })
   }
 
-  async function encodeAndSend(intent: number, mailboxId: string, sendAt?: string) {
+  async function encodeAndSend(intent: number, mailboxId: string, estimatedBytes: number, sendAt?: string) {
     if (intent !== prepareSeqRef.current || !preparingRef.current || sendStartedRef.current) return
     const seq = ++prepareSeqRef.current
     setSendIntent(null)
     try {
       if (reportDeliveryBlock(deliveryBlock(seq, mailboxId, sendAt))) return
       if (sendAt && reportInvalidScheduleTime(sendAt)) return
+      if (reportDeliverySizeError(estimatedBytes)) {
+        setPreparingSend(false)
+        return
+      }
       // 预填内容在打开时只作为编辑器基线。用户确认发送后，即使从未输入，
       // 编码或投递失败也要补存新信，无草稿权限时至少保留离页保护。
       if (!draftIdRef.current && latestDraftRef.current?.hasContent) {
@@ -1856,7 +1941,7 @@ function ComposeSession({
         Promise.all(files.map(encode))
       )
       if (seq !== prepareSeqRef.current) return
-      await startDelivery(seq, { ...composePayload, mailboxId, attachments }, sendAt)
+      await startDelivery(seq, { ...composePayload, mailboxId, attachments }, estimatedBytes, sendAt)
     } catch (error) {
       if (seq === prepareSeqRef.current && deliveryAccessRef.current.open) {
         setPreparingSend(false)
@@ -1910,18 +1995,23 @@ function ComposeSession({
     return true
   }
 
-  async function startDelivery(seq: number, payload: SendPayload, sendAt?: string) {
+  async function startDelivery(seq: number, payload: SendPayload, estimatedBytes: number, sendAt?: string) {
     // 等待在途保存确定最终草稿 ID。提交前再次核对权限、发件邮箱和草稿冲突。
     const block = await deliverAfterDraftSaves(
       () => deliveryBlock(seq, payload.mailboxId, sendAt),
       () => savingRef.current?.task ?? null,
-      () => submitDelivery(payload, sendAt)
+      () => submitDelivery(payload, estimatedBytes, sendAt)
     )
     if (seq === prepareSeqRef.current && deliveryAccessRef.current.open) reportDeliveryBlock(block)
   }
 
-  function submitDelivery(payload: SendPayload, sendAt?: string) {
+  function submitDelivery(payload: SendPayload, estimatedBytes: number, sendAt?: string) {
     if (sendAt && reportInvalidScheduleTime(sendAt)) {
+      void flushDraft({ delivery: { files, attachments: payload.attachments } })
+      return
+    }
+    if (reportDeliverySizeError(estimatedBytes)) {
+      setPreparingSend(false)
       void flushDraft({ delivery: { files, attachments: payload.attachments } })
       return
     }
@@ -1949,10 +2039,12 @@ function ComposeSession({
       scheduleSend.mutate({
         payloads: scheduledRecipientPayloads(current, sendSeparately, attempt.token, id, sendAt),
         attempt,
+        estimatedBytes,
       })
     } else {
       send.mutate({
         files,
+        estimatedBytes,
         ...composeSendSubmission(
           separateRecipientPayloads(current, sendSeparately, token, sentRecipientsRef.current),
           sendSeparately
@@ -2281,8 +2373,7 @@ function ComposeSession({
     draftStatus === "error" || draftStatus === "conflict" || draftStatus === "protected"
   const saved = draftStatus === "saved" && lastSavedAt
   const partialSave =
-    draftStatus === "partial" ||
-    (draftRecipients.invalid !== undefined && (saved || (draftStatus === "idle" && draftId)))
+    draftRecipients.invalid !== undefined && (saved || (draftStatus === "idle" && draftId))
 
   return (
     <Dialog
@@ -2425,12 +2516,6 @@ function ComposeSession({
                       }),
                     ])
                   )
-                ) : draftStatus === "partial" ? (
-                  uiText(
-                    draftRecipients.invalid !== undefined
-                      ? "附件修改和格式不完整的收件人未保存"
-                      : "草稿已保存，附件修改未保存"
-                  )
                 ) : draftStatus === "idle" && draftId && draftRecipients.invalid !== undefined ? (
                   uiText("部分收件人未保存")
                 ) : draftStatus === "error" ? (
@@ -2537,6 +2622,7 @@ function ComposeSession({
             <React.Suspense fallback={<ComposerSkeleton />}>
               <MailBodyComposer
                 templateMailbox={canManageDrafts ? selectedMailbox : undefined}
+                onFillSubject={subjectValue ? undefined : fillTemplateSubject}
                 currentDraftId={draftId}
                 defaultValue={composerText}
                 initialDraftBody={draftSplit.usePlainText ? undefined : draftBody}
@@ -2554,7 +2640,6 @@ function ComposeSession({
                 onUserEdit={markEdited}
                 onPickFiles={addFiles}
                 onRemoveFile={removeFile}
-                onRenameFile={renameFile}
                 onReplaceFile={replaceFile}
                 replacement={fileChange?.replacement}
                 removedFiles={fileChange?.removed}
@@ -2589,13 +2674,7 @@ function ComposeSession({
                 ) : (
                   <Save aria-hidden="true" className="hidden sm:block" />
                 )}
-                {uiText(
-                  offerCopy
-                    ? "另存草稿"
-                    : draftStatus === "error" || draftStatus === "partial"
-                      ? "重试保存"
-                      : "存草稿"
-                )}
+                {uiText(offerCopy ? "另存草稿" : draftStatus === "error" ? "重试保存" : "存草稿")}
               </Button>
             )}
             <Button

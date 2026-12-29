@@ -11,6 +11,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 const testTelegramBotToken = "123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijk"
@@ -125,8 +126,10 @@ func TestTelegramSettingsEncryptsTokenAndSupportsTestDelivery(t *testing.T) {
 	if len(requests) != 3 {
 		t.Fatalf("Telegram request count=%d, want 3", len(requests))
 	}
-	if requests[2]["chat_id"] != "@blue_mail_channel" || !strings.Contains(requests[2]["text"].(string), "测试成功") {
-		t.Fatalf("test request=%v", requests[2])
+	testMessage := requests[2]
+	if testMessage["chat_id"] != "@blue_mail_channel" || testMessage["parse_mode"] != "HTML" ||
+		testMessage["text"] != "<b>BlueMail Email</b>\n\nTelegram 通知测试成功。" || testMessage["reply_markup"] != nil {
+		t.Errorf("test notification should have a distinct heading and success text, with no actions")
 	}
 }
 
@@ -379,7 +382,7 @@ func TestTelegramWorkerHandlesTransientAndPermanentFailuresWithoutLeakingContent
 			_, _ = io.WriteString(w, `{"ok":false,"description":"temporary rejection"}`)
 		case 2:
 			w.WriteHeader(http.StatusInternalServerError)
-			_, _ = io.WriteString(w, `{"ok":false,"description":"upstream failure"}`)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "description": "upstream failure\x00" + strings.Repeat("错", 400)})
 		default:
 			w.WriteHeader(http.StatusUnauthorized)
 			_, _ = io.WriteString(w, `{"ok":false,"description":"invalid credentials"}`)
@@ -425,8 +428,12 @@ func TestTelegramWorkerHandlesTransientAndPermanentFailuresWithoutLeakingContent
 	if err := a.db.QueryRow(`SELECT attempt_count,last_error FROM telegram_notification_outbox WHERE id=?`, "tgn_failures").Scan(&attempts, &lastError); err != nil {
 		t.Fatal(err)
 	}
-	if attempts != 2 || !strings.Contains(lastError, "upstream failure") {
-		t.Fatalf("second failure attempts=%d error=%q", attempts, lastError)
+	if attempts != 2 || !strings.Contains(lastError, "upstream failure") || len(lastError) > 1000 || !utf8.ValidString(lastError) || strings.IndexByte(lastError, 0) >= 0 {
+		t.Fatalf("second failure attempts=%d bytes=%d validUTF8=%t hasNUL=%t", attempts, len(lastError), utf8.ValidString(lastError), strings.IndexByte(lastError, 0) >= 0)
+	}
+	var settingsError string
+	if err := a.db.QueryRow("SELECT last_error FROM telegram_notification_settings WHERE user_id=?", user.ID).Scan(&settingsError); err != nil || settingsError != lastError {
+		t.Fatalf("settings error differs from outbox: %v", err)
 	}
 
 	if _, err := a.db.Exec(`UPDATE telegram_notification_outbox SET next_attempt_at=? WHERE id=?`, nowText, "tgn_failures"); err != nil {
@@ -499,13 +506,13 @@ func TestTelegramReplyMarkup(t *testing.T) {
 	if len(rows) != 3 {
 		t.Fatalf("expected 3 button rows, got %d: %#v", len(rows), markup)
 	}
-	if rows[0][0]["text"] != "展开" || rows[0][0]["callback_data"] != "p:tgn_test" {
+	if rows[0][0]["text"] != "展开全文" || rows[0][0]["callback_data"] != "p:tgn_test" {
 		t.Fatalf("展开 button wrong: %#v", rows[0])
 	}
-	if rows[0][1]["text"] != "摘要" || rows[0][1]["callback_data"] != "s:tgn_test" {
+	if rows[0][1]["text"] != "AI 摘要" || rows[0][1]["callback_data"] != "s:tgn_test" {
 		t.Fatalf("summary button wrong: %#v", rows[0])
 	}
-	if rows[1][0]["url"] != payload.URL {
+	if rows[1][0]["text"] != "打开邮件" || rows[1][0]["url"] != payload.URL {
 		t.Fatalf("open button missing url: %#v", rows[1][0])
 	}
 	copyButton := rows[2][0]
@@ -718,6 +725,17 @@ func TestTelegramManualResendCooldownHint(t *testing.T) {
 	check(http.StatusConflict, "")
 	if _, err := a.db.Exec("INSERT INTO telegram_notification_settings(user_id,bot_token_ciphertext,chat_id,enabled,created_at,updated_at) VALUES(?,?,'123',1,?,?)", user.ID, secret, queueTimestamp(now), queueTimestamp(now)); err != nil {
 		t.Fatal(err)
+	}
+	for _, target := range []struct{ table, id string }{{"mailboxes", mb.ID}, {"domains", mb.DomainID}} {
+		setStatus := func(status string) {
+			t.Helper()
+			if _, err := a.db.Exec("UPDATE "+target.table+" SET status=? WHERE id=?", status, target.id); err != nil {
+				t.Fatal(err)
+			}
+		}
+		setStatus("disabled")
+		check(http.StatusConflict, "")
+		setStatus("active")
 	}
 	check(http.StatusOK, "")
 	check(http.StatusTooManyRequests, "10")

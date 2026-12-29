@@ -8,9 +8,10 @@ RUN go mod download
 COPY apps/api ./
 ARG TARGETOS
 ARG TARGETARCH
-# Resolve shared dependencies once and let Go schedule both links in one build.
+# Omit DWARF and the symbol table in the shipped binaries. Go keeps runtime
+# stack traces and build metadata. Local builds retain debugger support.
 RUN --mount=type=cache,target=/root/.cache/go-build \
-    CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -o /out/ ./cmd/server ./cmd/backup
+    CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -ldflags='-s -w' -o /out/ ./cmd/server ./cmd/backup
 
 FROM debian:trixie-slim AS sqlite-build
 ARG SQLITE_VERSION=3540100
@@ -72,7 +73,7 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
   curl -fsSL "https://repo.dovecot.org/DOVECOT-REPO-GPG-2.4" | gpg --dearmor > /etc/apt/keyrings/dovecot.gpg && \
   echo "deb [signed-by=/etc/apt/keyrings/dovecot.gpg] $DOVECOT_REPO trixie main" > /etc/apt/sources.list.d/dovecot.list && \
   apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates tzdata curl sqlite3 supervisor nginx \
+    ca-certificates tzdata curl sqlite3 supervisor nginx util-linux \
     postfix postfix-sqlite \
     dovecot-core dovecot-imapd dovecot-pop3d dovecot-lmtpd dovecot-sieve dovecot-sqlite ssl-cert \
     rspamd \
@@ -103,6 +104,7 @@ COPY deploy/postfix/main.cf /etc/postfix/main.cf
 COPY deploy/postfix/master.cf /etc/postfix/master.cf
 COPY deploy/postfix/sqlite-*.cf /etc/postfix/
 COPY deploy/postfix/configure-db.sh /usr/local/bin/blue-mail-postfix-configure-db
+COPY deploy/dovecot/auth-policy-credentials.sh /usr/local/bin/blue-mail-auth-policy-credentials
 COPY deploy/dovecot/configure-auth-policy.sh /usr/local/bin/blue-mail-configure-auth-policy
 COPY deploy/dovecot/dovecot.conf /etc/dovecot/dovecot.conf
 COPY deploy/dovecot/dovecot-sql.conf.ext /etc/dovecot/dovecot-sql.conf.ext

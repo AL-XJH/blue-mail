@@ -168,11 +168,7 @@ func TestBackupLeaseExpiresWhileReadingWorkerState(t *testing.T) {
 	// before loading the job or multipart checkpoint will still see a live lease.
 	for _, action := range []string{"dispatch", "index", "checkpoint"} {
 		t.Run(action, func(t *testing.T) {
-			reads := 1 // registry, job and optional checkpoint in one snapshot
-			if action != "dispatch" {
-				reads++ // destination
-			}
-			expireAt := counts.reads + reads
+			expireAt := counts.reads + 1 // one snapshot including transfer credentials
 			a.setNow(func() time.Time {
 				if counts.reads >= expireAt {
 					return lease.Until
@@ -254,5 +250,136 @@ func TestBackupFinishRechecksDestinationAtCommit(t *testing.T) {
 				t.Fatal("finish changed vault revision", err)
 			}
 		})
+	}
+}
+
+func TestBackupUploadFailureReleasesLeaseWithoutDestinations(t *testing.T) {
+	a, counts := countedAdminApp(t)
+	ctx := t.Context()
+	entry, records, _ := backupJobFixture(t, a)
+	id := records[0].Config.ID
+	claim := func(request string) backupLease {
+		t.Helper()
+		job, err := a.enqueueBackupUpload(ctx, "actor", request, entry.ID, []string{id})
+		if err != nil {
+			t.Fatal(err)
+		}
+		lease, err := a.claimBackupUpload(ctx)
+		if err != nil || lease == nil || lease.ID != job.ID {
+			t.Fatal("claim", err)
+		}
+		return *lease
+	}
+	first := claim("finish-previous-success")
+	now := a.now().UTC()
+	receipt := storage.Result{DestinationID: id, State: "succeeded", CompletedAt: &now, ObjectKey: "synthetic/upload.age"}
+	if err := a.finishBackupUpload(ctx, first, []storage.Result{receipt}, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	failed := claim("finish-failed-target")
+	*counts = adminSQLCounts{}
+	if err := a.finishBackupUpload(ctx, failed, []storage.Result{{DestinationID: id, State: "failed"}}, "upload_failed"); err != nil {
+		t.Fatal(err)
+	}
+	if counts.reads != 1 || counts.writes != 2 {
+		t.Errorf("failed upload finish SQL: reads=%d writes=%d, want 1 read and 2 writes", counts.reads, counts.writes)
+	}
+
+	lease := claim("finish-broken-destinations")
+	const malformed = "synthetic invalid destination state"
+	if _, err := a.db.ExecContext(ctx, "UPDATE system_settings SET value=? WHERE key=?", malformed, backupDestinationSetting); err != nil {
+		t.Fatal(err)
+	}
+	a.runBackupUpload(ctx, lease)
+	stored, _, err := a.backupReadJob(ctx, lease.ID)
+	if err != nil || stored.Status != "failed" || stored.ErrorCode != "credentials_unavailable" || stored.WorkerToken != "" || stored.CompletedAt == nil {
+		t.Errorf("expected terminal credentials failure, got %q %q err=%v", stored.Status, stored.ErrorCode, err)
+	}
+	registry, _, err := a.backupRegistry(ctx)
+	if err != nil || registry.Active != nil || registry.Success[id].JobID != first.ID {
+		t.Fatal("lease still active or previous success changed", err)
+	}
+	if raw, err := a.backupRaw(ctx, backupDestinationSetting); err != nil || raw != malformed {
+		t.Fatal("failed upload changed destination state", err)
+	}
+}
+
+func TestBackupFinishKeepsReceiptWhenDestinationBecomesUnreadable(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	ctx := t.Context()
+	previous, req, _ := restoreJobFixture(t, a)
+	id := req.DestinationID
+	job, err := a.enqueueBackupUpload(ctx, "actor", "upload-during-vault-change", previous.Artifact.ID, []string{id})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease, err := a.claimBackupUpload(ctx)
+	if err != nil || lease == nil || lease.ID != job.ID {
+		t.Fatal("claim", err)
+	}
+	// The worker has a real receipt and a readable destination at first.
+	// Invalidate the vault between its initial read and the commit fence.
+	const malformed = "synthetic unreadable destination state"
+	worker := interleaveBeforeTransaction(t, a, func() {
+		if _, err := a.db.ExecContext(ctx, "UPDATE system_settings SET value=? WHERE key=?", malformed, backupDestinationSetting); err != nil {
+			t.Fatal(err)
+		}
+	})
+	now := a.now().UTC()
+	receipt := storage.Result{DestinationID: id, State: "succeeded", CompletedAt: &now, ObjectKey: "synthetic/new-copy.age"}
+	if err := worker.finishBackupUpload(ctx, *lease, []storage.Result{receipt}, ""); err != nil {
+		t.Fatal("cannot persist confirmed upload", err)
+	}
+	stored, _, err := a.backupReadJob(ctx, job.ID)
+	if err != nil || stored.Status != "succeeded" || len(stored.Results) != 1 || stored.Results[0].ObjectKey != receipt.ObjectKey || stored.WorkerToken != "" {
+		t.Fatal("lost provider receipt", stored.Status, err)
+	}
+	registry, _, err := a.backupRegistry(ctx)
+	if err != nil || registry.Active != nil || registry.Success[id].JobID != previous.ID {
+		t.Fatal("lease still active or unverifiable success binding", err)
+	}
+	if raw, err := a.backupRaw(ctx, backupDestinationSetting); err != nil || raw != malformed {
+		t.Fatal("finish changed destination state", err)
+	}
+}
+
+func TestBackupCheckpointCannotCombineCancelledJobWithReenabledDestination(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	ctx := t.Context()
+	store, id, _ := seedBackupCheckpoint(t, a)
+	vault, raw, err := a.loadBackupDestinationState(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vault.Items[0].Config.Disabled = true
+	if err := a.saveBackupDestinationState(ctx, raw, vault); err != nil {
+		t.Fatal(err)
+	}
+	// Cancel before re-enabling. There is no point in time at which the
+	// worker owns an uncancelled job AND the destination is enabled.
+	worker := cloneTestApp(a)
+	store.app = worker
+	changed := false
+	worker.setNow(func() time.Time {
+		worker.setNow(a.now)
+		if err := a.cancelBackupUpload(ctx, store.lease.ID); err != nil {
+			t.Fatal(err)
+		}
+		current, raw, err := a.loadBackupDestinationState(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		current.Items[0].Config.Disabled = false
+		if err := a.saveBackupDestinationState(ctx, raw, current); err != nil {
+			t.Fatal(err)
+		}
+		changed = true
+		return a.now()
+	})
+	if cp, err := store.Load(ctx, id); !changed || cp != nil || !errors.Is(err, errBackupConflict) {
+		t.Fatalf("inconsistent checkpoint authorization: changed=%t loaded=%t err=%v", changed, cp != nil, err)
 	}
 }

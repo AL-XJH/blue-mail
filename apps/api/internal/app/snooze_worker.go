@@ -128,11 +128,7 @@ func (a *App) processDueSnoozes(ctx context.Context) error {
 		for id := range changed {
 			ids = append(ids, id)
 		}
-		// Restores already committed must reach their audience even if the
-		// scan was canceled. A canceled lookup would broadcast to all users.
-		publishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		defer cancel()
-		a.publishSyncEventForMailboxes(publishCtx, ids)
+		a.publishSyncEventForMailboxes(ctx, ids)
 	}
 	return ctx.Err()
 }

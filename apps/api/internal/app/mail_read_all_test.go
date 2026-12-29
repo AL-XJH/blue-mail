@@ -214,7 +214,7 @@ func TestReadAllRejectsInvalidOrUnauthorizedFilters(t *testing.T) {
 			t.Errorf("%v status=%d", req, code)
 		}
 	}
-	for _, fields := range []string{`"read":true,"Read":false`, `"threadId":"one","ThreadID":"two"`, `"preview":true,"Preview":false`, fmt.Sprintf(`"MailboxID":%q`, mb.ID)} {
+	for _, fields := range []string{`"read":true,"Read":false`, `"threadId":"one","ThreadID":"two"`, `"preview":true,"Preview":false`, `"after":"2025-03-09","After":"2025-03-10"`, fmt.Sprintf(`"MailboxID":%q`, mb.ID)} {
 		body := fmt.Sprintf(`{"mailboxId":%q,"folder":"Inbox",%s}`, mb.ID, fields)
 		r := httptest.NewRequest("POST", endpoint, strings.NewReader(body))
 		rec := httptest.NewRecorder()
@@ -224,7 +224,7 @@ func TestReadAllRejectsInvalidOrUnauthorizedFilters(t *testing.T) {
 		}
 	}
 	user := &User{ID: mb.UserID, Role: "user", Permissions: []string{PermissionMailOrganize}}
-	for _, field := range []string{`"read":false`, `"q":"Invoice"`, `"filter":"unread"`, `"preview":true`, `"labelId":"private"`, `"threadId":"private"`} {
+	for _, field := range []string{`"read":false`, `"q":"Invoice"`, `"filter":"unread"`, `"preview":true`, `"labelId":"private"`, `"threadId":"private"`, `"on":"2025-03-09"`, `"after":"2025-03-09","receivedTimeZone":"America/New_York"`} {
 		body := fmt.Sprintf(`{"mailboxId":%q,"folder":"Inbox",%s}`, mb.ID, field)
 		r := httptest.NewRequest("POST", endpoint, strings.NewReader(body))
 		rec := httptest.NewRecorder()

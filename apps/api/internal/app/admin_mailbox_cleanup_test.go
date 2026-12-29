@@ -305,7 +305,7 @@ func TestAdminPurgePartialQuarantineRestoresEarlierMaildirs(t *testing.T) {
 
 func TestAdminDeleteRechecksMailboxOwnershipAndSession(t *testing.T) {
 	for _, kind := range []string{"mailbox", "user"} {
-		for _, change := range []string{"transfer", "logout", "rollback"} {
+		for _, change := range []string{"transfer", "logout", "rollback", "ignored"} {
 			t.Run(kind+"/"+change, func(t *testing.T) {
 				a := newTestApp(t)
 				stopTestWorkers(a)
@@ -350,6 +350,8 @@ func TestAdminDeleteRechecksMailboxOwnershipAndSession(t *testing.T) {
 						_, err = a.db.Exec("UPDATE mailboxes SET user_id=? WHERE id=?", actor.ID, mb.ID)
 					case "logout":
 						_, err = a.db.Exec("DELETE FROM sessions WHERE user_id=?", actor.ID)
+					case "ignored":
+						_, err = a.db.Exec("CREATE TRIGGER fail_purge BEFORE DELETE ON " + table + " BEGIN SELECT RAISE(IGNORE); END")
 					case "rollback":
 						_, err = a.db.Exec("CREATE TRIGGER fail_purge BEFORE DELETE ON " + table + " BEGIN SELECT RAISE(ABORT,'synthetic'); END")
 					}
@@ -366,11 +368,11 @@ func TestAdminDeleteRechecksMailboxOwnershipAndSession(t *testing.T) {
 				if change == "logout" {
 					want = http.StatusUnauthorized
 				}
-				if change == "rollback" {
+				if change == "ignored" || change == "rollback" {
 					want = http.StatusInternalServerError
 				}
 				if !changed || w.Code != want {
-					t.Fatalf("interleaved=%v returned %d want %d", changed, w.Code, want)
+					t.Errorf("interleaved=%v returned %d want %d", changed, w.Code, want)
 				}
 				if data, err := os.ReadFile(path); err != nil || string(data) != "mail" {
 					t.Fatal("mail disappeared", err)
@@ -390,32 +392,24 @@ func TestAdminDeleteRechecksMailboxOwnershipAndSession(t *testing.T) {
 
 func TestPurgeUserKeepsSimilarSettingKeys(t *testing.T) {
 	a := newTestApp(t)
-	const target = "usr_A_b"
-	if _, err := a.db.Exec("INSERT INTO users(id,email,display_name,role,password_hash,created_at,updated_at) VALUES (?, 'purge@example.test', 'Target', 'user','unused','','')", target); err != nil {
+	const id = "usr_A1"
+	if _, err := a.db.Exec(`INSERT INTO users(id,email,display_name,role,password_hash,created_at,updated_at) VALUES(?, 'purge@example.test','test','user','unused','','')`, id); err != nil {
 		t.Fatal(err)
 	}
-	ids := []string{target, "usr_Axb", "usr_a_b", "usr_A_bx"}
-	for _, id := range ids {
-		for _, key := range []string{userPreferenceShowRemoteImagesKey(id), forwardAddressSettingPrefix + id + ":abc"} {
-			if _, err := a.db.Exec("INSERT INTO system_settings(key,value,updated_at) VALUES(?,?,'')", key, id); err != nil {
+	for _, owner := range []string{id, "usrXA1", "usr_a1", "usr_A10"} {
+		for _, prefix := range []string{"userPreference:", forwardAddressSettingPrefix} {
+			if _, err := a.db.Exec("INSERT INTO system_settings(key,value,updated_at) VALUES(?,?,'')", prefix+owner+":purge_test", owner); err != nil {
 				t.Fatal(err)
 			}
 		}
 	}
-	if err := a.purgeUserMailData(t.Context(), target); err != nil {
+	if err := a.purgeUserMailData(t.Context(), id); err != nil {
 		t.Fatal(err)
 	}
-	for _, id := range ids {
-		var n int
-		if err := a.db.QueryRow("SELECT COUNT(*) FROM system_settings WHERE value=?", id).Scan(&n); err != nil {
-			t.Fatal(err)
-		}
-		want := 2
-		if id == target {
-			want = 0
-		}
-		if n != want {
-			t.Errorf("%s retained %d keys, want %d", id, n, want)
+	for owner, want := range map[string]int{id: 0, "usrXA1": 2, "usr_a1": 2, "usr_A10": 2} {
+		var got int
+		if err := a.db.QueryRow("SELECT COUNT(*) FROM system_settings WHERE value=?", owner).Scan(&got); err != nil || got != want {
+			t.Errorf("owner=%s settings=%d want=%d err=%v", owner, got, want, err)
 		}
 	}
 }

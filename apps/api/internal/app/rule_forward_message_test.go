@@ -49,7 +49,7 @@ func TestForwardVerificationMailPresentation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var headings, codes, localizedCards, notices, durations int
+	var headings, codes, localizedCards, notices, durations, safetyNotes int
 	var theme string
 	for n := range doc.Descendants() {
 		if n.Type != html.ElementNode {
@@ -66,12 +66,19 @@ func TestForwardVerificationMailPresentation(t *testing.T) {
 				headings++
 			}
 		case "div":
-			if verificationAttr(n, "class") == "bm-verify-card" && verificationAttr(n, "lang") == "zh-CN" {
+			if verificationAttr(n, "class") == "bm-verify-card" && verificationAttr(n, "lang") == "zh-CN" && verificationAttr(n, "dir") == "ltr" {
 				localizedCards++
 			}
 		case "p":
-			if verificationAttr(n, "class") == "bm-verify-note" && strings.Contains(verificationAttr(n, "style"), "border-width: 1px 0 0") {
-				notices++
+			switch verificationAttr(n, "class") {
+			case "bm-verify-note":
+				if strings.Contains(verificationAttr(n, "style"), "border-width: 1px 0 0") && renderMailText(n, false, false) == "验证码 10 分钟内有效。" {
+					notices++
+				}
+			case "bm-verify-safety":
+				if renderMailText(n, false, false) == "若非本人操作，请忽略此邮件。" {
+					safetyNotes++
+				}
 			}
 		case "b":
 			if n.Parent != nil && verificationAttr(n.Parent, "class") == "bm-verify-note" &&
@@ -90,11 +97,11 @@ func TestForwardVerificationMailPresentation(t *testing.T) {
 		t.Error("verification mail lost adaptive colors or narrow-screen code sizing on import")
 	}
 	visible := renderMailText(doc, false, false)
-	if headings != 1 || codes != 1 || strings.Count(visible, code) != 1 || !strings.Contains(visible, "10 分钟内有效") || !strings.Contains(visible, "若非本人操作，请忽略此邮件。") {
-		t.Errorf("verification mail lost heading, code or safety notice (headings=%d codes=%d)", headings, codes)
+	if headings != 1 || codes != 1 || strings.Count(visible, code) != 1 || strings.Count(visible, "你正在验证此邮箱作为自动转发目标。") != 1 {
+		t.Errorf("verification mail lost heading, purpose or code (headings=%d codes=%d)", headings, codes)
 	}
-	if localizedCards != 1 || notices != 1 || durations != 1 {
-		t.Errorf("verification card lost its language, notice separator or expiration badge (cards=%d notices=%d durations=%d)", localizedCards, notices, durations)
+	if localizedCards != 1 || notices != 1 || durations != 1 || safetyNotes != 1 {
+		t.Errorf("expected one localized card with expiry badge and separate safety paragraph (cards=%d notices=%d durations=%d safety=%d)", localizedCards, notices, durations, safetyNotes)
 	}
 }
 

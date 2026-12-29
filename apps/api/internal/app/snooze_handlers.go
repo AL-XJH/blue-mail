@@ -158,9 +158,41 @@ func snoozeWakePeriod(now time.Time, value string) (time.Time, time.Time, error)
 	return messageCalendarPeriod(now, period)
 }
 
+// day 用 UTC 表示日历日期。按时区的实际偏移区间寻找最早到达该日期的
+// 时刻，处理午夜跳时和重复；整天跳过时，与下一天得到相同边界。
+func snoozeDayStart(day time.Time, loc *time.Location) time.Time {
+	if loc == time.UTC {
+		return day
+	}
+	for cursor := day.Add(-24 * time.Hour); ; {
+		local := cursor.In(loc)
+		_, offset := local.Zone()
+		candidate := day.Add(-time.Duration(offset) * time.Second)
+		if candidate.Before(cursor) {
+			return cursor
+		}
+		_, end := local.ZoneBounds()
+		if end.IsZero() || !end.After(cursor) || candidate.Before(end) {
+			return candidate
+		}
+		cursor = end.UTC()
+	}
+}
+
+func snoozeWakeCalendar(now time.Time, value string, loc *time.Location) (time.Time, time.Time, error) {
+	year, month, date := now.In(loc).Date()
+	today := time.Date(year, month, date, 0, 0, 0, 0, time.UTC)
+	start, end, err := snoozeWakePeriod(today, value)
+	if err != nil {
+		return time.Time{}, time.Time{}, err
+	}
+	// 分别解析两个午夜，不能假设一个本地日始终是 24 小时。
+	return snoozeDayStart(start, loc), snoozeDayStart(end.Add(time.Nanosecond), loc).Add(-time.Nanosecond), nil
+}
+
 // As with received dates, wakeAfter is inclusive and wakeBefore exclusive.
 // Explicit offsets let clients express a local day lasting 23 or 25 hours.
-func snoozeWakeBound(q url.Values, key string) (string, error) {
+func snoozeWakeBound(q url.Values, key string, loc *time.Location) (string, error) {
 	if !q.Has(key) {
 		return "", nil
 	}
@@ -170,6 +202,9 @@ func snoozeWakeBound(q url.Values, key string) (string, error) {
 		layout = time.RFC3339Nano
 	}
 	at, err := time.Parse(layout, raw)
+	if err == nil && layout == time.DateOnly {
+		at = snoozeDayStart(at, loc)
+	}
 	if err != nil || at.UTC().Year() < 1 || at.UTC().Year() > 9999 {
 		return "", errors.New("invalid " + key + " date or timestamp")
 	}
@@ -225,12 +260,27 @@ func (a *App) handleListSnoozed(w http.ResponseWriter, r *http.Request) {
 		where += " AND s.original_folder_id=?"
 		args = append(args, folderID)
 	}
-	after, err := snoozeWakeBound(q, "wakeAfter")
+	// 仅影响提醒日历与无时分秒的提醒边界。显式偏移、收件日期和
+	// 游标继续按原有的绝对时间处理。
+	loc := time.UTC
+	if q.Has("wakeTimeZone") {
+		zone := q.Get("wakeTimeZone")
+		if zone == "" || zone == "Local" || len(zone) > 128 {
+			badRequest(w, errors.New("invalid wakeTimeZone"))
+			return
+		}
+		loc, err = time.LoadLocation(zone)
+		if err != nil {
+			badRequest(w, errors.New("invalid wakeTimeZone"))
+			return
+		}
+	}
+	after, err := snoozeWakeBound(q, "wakeAfter", loc)
 	if err != nil {
 		badRequest(w, err)
 		return
 	}
-	before, err := snoozeWakeBound(q, "wakeBefore")
+	before, err := snoozeWakeBound(q, "wakeBefore", loc)
 	if err != nil {
 		badRequest(w, err)
 		return
@@ -249,7 +299,7 @@ func (a *App) handleListSnoozed(w http.ResponseWriter, r *http.Request) {
 	}
 	now := a.now()
 	if q.Has("wakeOn") {
-		start, end, err := snoozeWakePeriod(now, q.Get("wakeOn"))
+		start, end, err := snoozeWakeCalendar(now, q.Get("wakeOn"), loc)
 		if err != nil || start.Year() < 1 || end.Year() > 9999 {
 			badRequest(w, errors.New("invalid wakeOn date"))
 			return

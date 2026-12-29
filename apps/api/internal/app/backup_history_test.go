@@ -371,3 +371,41 @@ func TestBackupHistoryByteRange(t *testing.T) {
 		}
 	}
 }
+
+func TestBackupRowDecoderAcrossRows(t *testing.T) {
+	a, _ := countedAdminApp(t)
+	a.updateConfig(func(c *Config) { c.BackupSecretKey = backupTestKey })
+	var decoder backupRowDecoder
+	const key = "synthetic.row"
+	var saved string
+	for i, size := range []int{12000, 1, 24000, 0} {
+		want := strings.Repeat("x", size)
+		raw, err := a.backupSeal(key, want)
+		if err != nil {
+			t.Fatal(err)
+		}
+		check := func(name, ciphertext string, expected error) {
+			t.Helper()
+			var got string
+			if err := decoder.open(a, name, ciphertext, &got); err != expected || expected == nil && got != want {
+				t.Fatalf("row %d err=%v length=%d", i, err, len(got))
+			}
+			for _, v := range decoder.buffer {
+				if v != 0 {
+					t.Fatal("row retained in scratch space")
+				}
+			}
+			if i == 0 && expected == nil {
+				saved = got
+			}
+		}
+		check(key, raw, nil)
+		check("different.row", raw, errBackupKey)
+		check(key, raw[:len(raw)-4]+"****", errBackupKey)
+		check(key, raw[:len(raw)-4], errBackupKey)
+		check(key, raw, nil)
+	}
+	if saved != strings.Repeat("x", 12000) {
+		t.Fatal("earlier result changed when buffer was reused")
+	}
+}

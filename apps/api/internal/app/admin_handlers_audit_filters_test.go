@@ -1,6 +1,7 @@
 package app
 
 import (
+	"encoding/base64"
 	"net/url"
 	"strings"
 	"testing"
@@ -107,5 +108,24 @@ func TestAdminSendAuditDomainsAndErrorText(t *testing.T) {
 		if code := client.do("GET", path+query, nil, nil); code != 400 {
 			t.Fatalf("%s status=%d", query, code)
 		}
+	}
+}
+
+func TestAdminSendAuditRejectsUnrepresentableUTCBounds(t *testing.T) {
+	a, client, box := newAdminPaginationTest(t)
+	const path = "/api/admin/send-audit?"
+	insertAuditPaginationEvents(t, a, box.ID, sendAuditQueued, time.Now().UTC(), 1)
+	for _, query := range []string{
+		"from=9999-12-31T23:59:59-01:00",
+		"to=0000-01-01T00:00:00%2B01:00",
+		"cursor=" + base64.RawURLEncoding.EncodeToString([]byte(jsonEncode(sendQueueCursor{CreatedAt: "9999-12-31T23:59:59-01:00", ID: "row"}))),
+	} {
+		if code := client.do("GET", path+query+"&includeSummary=true", nil, nil); code != 400 {
+			t.Errorf("invalid time query returned %d for %s", code, query)
+		}
+	}
+	page := getSendAuditPage(t, client, path+"from=0000-01-01&to=9999-12-31T23:59:59%2B01:00")
+	if len(page.Items) != 1 {
+		t.Fatalf("valid range returned %d events", len(page.Items))
 	}
 }

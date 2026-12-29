@@ -52,9 +52,19 @@ type knownMaildirFile struct {
 	IsStarred bool
 }
 
+type mailPartSelection uint8
+
+const (
+	allMailParts mailPartSelection = iota
+	mailHTMLAndCID
+	mailHTMLOnly
+)
+
 type parsedMail struct {
+	selection   mailPartSelection
 	Text        string
 	HTML        string
+	Markdown    string
 	Attachments []AttachmentInput
 	// DroppedParts 记录因超长或解码失败被丢弃的部件数（#47），调用方据此记日志。
 	DroppedParts int
@@ -261,10 +271,7 @@ func (a *App) syncMaildirOnceTracked(ctx context.Context, interval time.Duration
 	// 即使本轮清理报错，已经导入的邮件也必须广播出去；否则客户端要等到
 	// 下一次完全成功的扫描才看得见新邮件（可能是几分钟后）。
 	if counts.clientVisibleChanges() > 0 {
-		// Audience lookup still needs a live connection after a canceled scan.
-		publishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		defer cancel()
-		a.publishSyncEventForCounts(publishCtx, counts)
+		a.publishSyncEventForCounts(ctx, counts)
 	}
 	return counts, err
 }
@@ -1798,29 +1805,43 @@ func (a *App) parseMaildirMessage(raw []byte, fallbackTo string) (storedMessage,
 		subject = "(no subject)"
 	}
 	from, fromName := firstAddressParts(m.Header.Get("From"))
-	to := addressList(m.Header.Get("To"))
-	cc := addressList(m.Header.Get("Cc"))
-	bcc := addressList(m.Header.Get("Bcc"))
-	// 收件人回退只用于展示，不能据此对密送、统一收件或列表副本自动回复。
-	suppressVacation := len(to)+len(cc) == 0 || vacationHeadersSuppressed(m.Header, from)
+	// Some clients write one header per recipient. Parse each independently
+	// so a malformed or empty field cannot hide a later draft recipient.
+	recipients := func(key string) []string {
+		values := m.Header[key]
+		if len(values) == 1 {
+			return addressList(values[0])
+		}
+		var out []string
+		for _, value := range values {
+			out = append(out, addressList(value)...)
+		}
+		return out
+	}
+	to, cc, bcc := recipients("To"), recipients("Cc"), recipients("Bcc")
+	// Display fallback and repeated headers cannot establish an unambiguous
+	// recipient for an automatic vacation reply.
+	suppressVacation := len(to)+len(cc) == 0 || len(m.Header["To"]) > 1 || len(m.Header["Cc"]) > 1 || len(m.Header["Bcc"]) > 1 || vacationHeadersSuppressed(m.Header, from)
 	if len(to) == 0 && len(cc) == 0 && len(bcc) == 0 && strings.TrimSpace(fallbackTo) != "" {
 		// Cc-only and Bcc-only drafts have no explicit To address.
 		// Adding the mailbox owner here would silently copy them on the next send.
 		to = []string{fallbackTo}
 	}
 	sentAt := parseMailDate(m.Header.Get("Date"))
-	parsed := &parsedMail{}
-	if err := parseMailPart(textproto.MIMEHeader(m.Header), m.Body, parsed); err != nil {
+	parsed, err := a.parseMaildirParts(m, allMailParts)
+	if err != nil {
 		return storedMessage{}, nil, err
-	}
-	if parsed.DroppedParts > 0 && a.log != nil {
-		a.log.Warn("dropped oversized or undecodable MIME parts", "count", parsed.DroppedParts, "limit_bytes", maxMIMEPartBytes)
 	}
 	bodyHTML := a.policy.Sanitize(parsed.HTML)
 	bodyText := parsed.Text
 	// 无纯文本或误将 CSS 填进 text/plain 时，从清洗后的 HTML 提取可见文字。
 	if strings.TrimSpace(bodyText) == "" || (strings.TrimSpace(bodyHTML) != "" && looksLikeStyleSheet(bodyText)) {
 		bodyText = mailHTMLText(bodyHTML, false)
+	}
+	// RFC 7763 的 Markdown 仅作最后的正文候选。按纯文本转义展示，
+	// 不执行其中的 HTML，也不替换发件人给出的纯文本或富文本版本。
+	if bodyText == "" && parsed.Markdown != "" && strings.TrimSpace(bodyHTML) == "" {
+		bodyText = parsed.Markdown
 	}
 	if strings.TrimSpace(bodyHTML) == "" && strings.TrimSpace(bodyText) != "" {
 		bodyHTML = plainMailHTML(bodyText)
@@ -1859,6 +1880,31 @@ func (a *App) parseMaildirMessage(raw []byte, fallbackTo string) (storedMessage,
 
 		SuppressVacation: suppressVacation,
 	}, parsed.Attachments, nil
+}
+
+// 图片修复只需要清洗后的 HTML 和用于比对的 CID 部件。纯文本生成的 HTML
+// 已转义所有标记，无法产生图片引用，也无需生成摘要或解析收发件人。
+func (a *App) parseImageMigration(raw []byte, selection mailPartSelection) (string, []AttachmentInput, error) {
+	m, err := netmail.ReadMessage(bytes.NewReader(raw))
+	if err != nil {
+		return "", nil, err
+	}
+	parsed, err := a.parseMaildirParts(m, selection)
+	if err != nil {
+		return "", nil, err
+	}
+	return a.policy.Sanitize(parsed.HTML), parsed.Attachments, nil
+}
+
+func (a *App) parseMaildirParts(m *netmail.Message, selection mailPartSelection) (parsedMail, error) {
+	parsed := parsedMail{selection: selection}
+	if err := parseMailPart(textproto.MIMEHeader(m.Header), m.Body, &parsed); err != nil {
+		return parsedMail{}, err
+	}
+	if parsed.DroppedParts > 0 && a.log != nil {
+		a.log.Warn("dropped oversized or undecodable MIME parts", "count", parsed.DroppedParts, "limit_bytes", maxMIMEPartBytes)
+	}
+	return parsed, nil
 }
 
 func parseMailPart(header textproto.MIMEHeader, body io.Reader, parsed *parsedMail) error {
@@ -1918,6 +1964,8 @@ func mailPartParameters(header string) iter.Seq2[string, string] {
 // decoded original bytes for download, separate from display and snippets.
 func unnamedTextAttachment(mediaType string) string {
 	switch mediaType {
+	case "text/markdown", "text/x-markdown":
+		return "notes.md"
 	case "text/csv":
 		return "report.csv"
 	case "text/tab-separated-values":
@@ -1928,6 +1976,30 @@ func unnamedTextAttachment(mediaType string) string {
 		return "original-headers.txt"
 	}
 	return ""
+}
+
+// 无文件名的 PDF 和照片只有在类型与文件头一致时才补扩展名。编号采用
+// 原附件顺序，便于区分同封邮件的多张扫描件。CID 资源沿用旧名，历史
+// 内嵌图迁移需要按原文件名匹配。
+func unnamedMailDownload(mediaType string, data []byte, position int) string {
+	var ext string
+	switch mediaType {
+	case "application/pdf":
+		if bytes.HasPrefix(data, []byte("%PDF-")) {
+			ext = "pdf"
+		}
+	case "image/jpeg", "image/png", "image/gif", "image/webp", "image/avif", "image/bmp":
+		if inlineImageDetectedType(data[:min(len(data), inlineImageHeaderBytes)]) == mediaType {
+			ext = strings.TrimPrefix(mediaType, "image/")
+			if ext == "jpeg" {
+				ext = "jpg"
+			}
+		}
+	}
+	if ext == "" {
+		return "attachment.bin"
+	}
+	return "attachment-" + strconv.Itoa(position) + "." + ext
 }
 
 func parseMailPartDepth(header textproto.MIMEHeader, body io.Reader, parsed *parsedMail, depth int, partsRemaining *int, bytesRemaining *int64, resourcePart, namedBodyAllowed bool) error {
@@ -1998,18 +2070,32 @@ func parseMailPartDepth(header textproto.MIMEHeader, body io.Reader, parsed *par
 	// Body selection keeps the first nonempty part of each type. Consume
 	// redundant alternatives without retaining their bytes, while charging the
 	// same decoded budget and recording the same decoding failures.
-	isBody := !isAttachment && isBodyType
-	discardBody := isBody && ((mediaType == "text/html" && parsed.HTML != "") || (mediaType == "text/plain" && parsed.Text != ""))
+	// 仅在正文位置接受未命名的 Markdown。mixed 中的独立文档、
+	// related 资源和带文件名的部件均按附件保留原始字节。
+	markdownBody := namedBodyAllowed && (mediaType == "text/markdown" || mediaType == "text/x-markdown")
+	isBody := !isAttachment && (isBodyType || markdownBody)
+	discardBody := isBody && ((mediaType == "text/html" && parsed.HTML != "") ||
+		(mediaType == "text/plain" && parsed.Text != "") ||
+		(markdownBody && (parsed.Markdown != "" || parsed.Text != "")))
 	// 未命名且不会生成附件名的其它 text/* 部件只消耗解码预算。
 	// related 资源、显式附件和带文件名的文本仍需保留原字节。
 	discardText := !isAttachment && !isBody && strings.HasPrefix(mediaType, "text/") &&
 		mediaType != "text/calendar" && unnamedTextAttachment(mediaType) == ""
+	// 迁移不保留无关部件，仍完整扣减解码预算，避免改变后续 HTML 的可见性。
+	discard := discardBody || discardText
+	var contentID string
+	if isBody {
+		discard = discard || (parsed.selection != allMailParts && mediaType != "text/html")
+	} else if !discard {
+		contentID = normalizeContentID(header.Get("Content-ID"))
+		discard = parsed.selection == mailHTMLOnly || (parsed.selection == mailHTMLAndCID && contentID == "")
+	}
 	readLimit := min(int64(maxMIMEPartBytes), *bytesRemaining)
 	limited := io.LimitReader(transferReader(header.Get("Content-Transfer-Encoding"), body), readLimit+1)
 	var decoded []byte
 	var size int64
 	var decodeErr error
-	if discardBody || discardText {
+	if discard {
 		size, decodeErr = io.Copy(io.Discard, limited)
 	} else {
 		decoded, decodeErr = io.ReadAll(limited)
@@ -2021,7 +2107,7 @@ func parseMailPartDepth(header textproto.MIMEHeader, body io.Reader, parsed *par
 		parsed.DroppedParts++
 		return nil
 	}
-	if discardBody || discardText {
+	if discard {
 		return nil
 	}
 	if isBody {
@@ -2034,14 +2120,17 @@ func parseMailPartDepth(header textproto.MIMEHeader, body io.Reader, parsed *par
 		if strings.TrimSpace(strings.TrimPrefix(value, "\ufeff")) == "" {
 			return nil
 		}
-		if mediaType == "text/html" {
+		switch mediaType {
+		case "text/html":
 			parsed.HTML = value
-		} else {
+		case "text/plain":
 			parsed.Text = value
+			parsed.Markdown = ""
+		default:
+			parsed.Markdown = value
 		}
 		return nil
 	}
-	contentID := normalizeContentID(header.Get("Content-ID"))
 	if filename == "" && len(decoded) > 0 {
 		// 会议邀请常作为 multipart/alternative 的第三个部件，没有文件名或
 		// disposition。保留原字节，便于下载导入，不能把它当成正文丢弃。
@@ -2075,6 +2164,9 @@ func parseMailPartDepth(header textproto.MIMEHeader, body io.Reader, parsed *par
 		// 附件跳过，正文已在上面按可读部分保留。
 		parsed.DroppedParts++
 		return nil
+	}
+	if filename == "" && contentID == "" {
+		filename = unnamedMailDownload(mediaType, decoded, len(parsed.Attachments)+1)
 	}
 	if filename == "" {
 		filename = "attachment.bin"
@@ -2345,7 +2437,7 @@ func normalizeAddressHeader(value string) string {
 // 在解析地址结构时解码显示名。若先解码整个头，GBK 等编码词中的逗号
 // 会被当成地址分隔符，可能使整组收件人解析失败。
 func parseAddressHeader(value string) ([]*netmail.Address, error) {
-	parser := netmail.AddressParser{WordDecoder: &mime.WordDecoder{CharsetReader: headerCharsetReader}}
+	parser := netmail.AddressParser{WordDecoder: &mime.WordDecoder{CharsetReader: charsetReader}}
 	return parser.ParseList(value)
 }
 
@@ -2376,7 +2468,7 @@ func firstAddressParts(value string) (string, string) {
 // stripped before decoding.
 func decodeMIMEHeader(value string) string {
 	// WordDecoder 只在相邻两个词都解码成功时移除折行空白。普通文本也可能以 ?= 结尾。
-	decoder := mime.WordDecoder{CharsetReader: headerCharsetReader}
+	decoder := mime.WordDecoder{CharsetReader: charsetReader}
 	decoded, err := decoder.DecodeHeader(value)
 	if err != nil {
 		return value
@@ -2384,41 +2476,11 @@ func decodeMIMEHeader(value string) string {
 	return decoded
 }
 
-// WordDecoder 给每个编码词传入独立的 bytes.Reader。短词直接转换，避免为每个词
-// 分配流式转换缓冲区和 io.Copy 的临时缓冲区。超长词和未知长度仍走流式路径。
-func headerCharsetReader(charset string, input io.Reader) (io.Reader, error) {
-	src, ok := input.(*bytes.Reader)
-	if !ok || src.Len() > 1024 {
-		return charsetReader(charset, input)
-	}
-	decoder, err := mailCharsetDecoder(charset)
-	if err != nil || decoder == nil {
-		return input, err
-	}
-	word := make([]byte, src.Len())
-	if _, err := io.ReadFull(src, word); err != nil {
-		return nil, err
-	}
-	decoded, err := decoder.Bytes(word)
-	if err != nil {
-		return nil, err
-	}
-	return bytes.NewReader(decoded), nil
-}
-
+// charsetReader converts a non-UTF-8 charset stream into UTF-8 using x/text encodings.
 func charsetReader(charset string, input io.Reader) (io.Reader, error) {
-	decoder, err := mailCharsetDecoder(charset)
-	if err != nil || decoder == nil {
-		return input, err
-	}
-	return decoder.Reader(input), nil
-}
-
-// UTF-8 和 ASCII 的原始字节可直接读取，无需转换。
-func mailCharsetDecoder(charset string) (*encoding.Decoder, error) {
 	charset = strings.ToLower(strings.TrimSpace(charset))
 	if charset == "utf-8" || charset == "us-ascii" {
-		return nil, nil
+		return input, nil
 	}
 	// IANA lists GB2312 but x/text has no decoder for that entry. GBK is
 	// compatible with GB2312 and also handles GBK bytes mislabeled as GB2312.
@@ -2433,7 +2495,7 @@ func mailCharsetDecoder(charset string) (*encoding.Decoder, error) {
 	if enc == nil || enc == encoding.Nop || enc == encoding.Replacement {
 		return nil, fmt.Errorf("unsupported charset %q", charset)
 	}
-	return enc.NewDecoder(), nil
+	return enc.NewDecoder().Reader(input), nil
 }
 
 // splitNameAndEmail attempts to extract a display name and email address from

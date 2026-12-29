@@ -50,23 +50,31 @@ def read_name(data, offset):
     raise ValueError("invalid DNS name")
 
 
-def check_answers(data, offset, answers):
+def check_records(data, offset, answers, authority, additional):
     found = False
-    for _ in range(answers):
+    seen_opt = False
+    for index in range(answers + authority + additional):
         offset, root = read_name(data, offset)
         if offset + 10 > len(data):
             raise ValueError("truncated DNS record")
-        kind, cls, _, length = struct.unpack_from("!HHIH", data, offset)
+        kind, cls, ttl, length = struct.unpack_from("!HHIH", data, offset)
         offset += 10
         end = offset + length
         if end > len(data):
             raise ValueError("truncated DNS record")
-        if root and kind == 2 and cls == 1:
+        if kind == 41:
+            # EDNS can report an error even when the header RCODE is zero.
+            if index < answers + authority or not root or seen_opt or ttl >> 24:
+                raise ValueError("invalid or unsuccessful EDNS response")
+            seen_opt = True
+        elif index < answers and root and kind == 2 and cls == 1:
             name_end, empty = read_name(data, offset)
             if name_end != end or empty:
                 raise ValueError("invalid root NS record")
             found = True
         offset = end
+    if offset != len(data):
+        raise ValueError("unexpected trailing DNS data")
     if not found:
         raise ValueError("missing root NS record")
 
@@ -102,7 +110,7 @@ def probe(value):
     family, host, port = endpoint(value)
     ident = secrets.randbelow(65536)
     # Root NS is independent of any third-party probe domain. DO requests DNSSEC;
-    # Require the resolver’s AD bit and a complete root NS answer.
+    # Require recursion available (RA), authenticated data (AD) and a complete root NS answer.
     question = b"\0" + struct.pack("!HH", 2, 1)
     edns = b"\0" + struct.pack("!HHIH", 41, 1232, 0x8000, 0)
     packet = struct.pack("!6H", ident, 0x0100, 1, 0, 0, 1) + question + edns
@@ -116,12 +124,12 @@ def probe(value):
         data = tcp_reply(family, (host, port), packet)
     if len(data) < 12 + len(question):
         raise ValueError("truncated DNS reply")
-    reply_id, flags, questions, answers, _, _ = struct.unpack("!6H", data[:12])
+    reply_id, flags, questions, answers, authority, additional = struct.unpack("!6H", data[:12])
     if (reply_id != ident or flags & 0xF800 != 0x8000 or flags & 0x0200
-            or flags & 0x000F or flags & 0x0020 == 0
+            or flags & 0x000F or flags & 0x00A0 != 0x00A0
             or questions != 1 or answers == 0 or data[12:12 + len(question)] != question):
         raise ValueError("recursive DNS returned no validated root NS answer")
-    check_answers(data, 12 + len(question), answers)
+    check_records(data, 12 + len(question), answers, authority, additional)
 
 
 def main():

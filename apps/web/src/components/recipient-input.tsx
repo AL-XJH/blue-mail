@@ -38,9 +38,8 @@ export function RecipientInput({
   contacts,
 }: RecipientInputProps) {
   const [open, setOpen] = React.useState(false)
-  const [selection, setSelection] = React.useState<{ start: number; end: number }>()
-  const pendingCaret = React.useRef<{ value: string; caret: number } | null>(null)
-  const [active, setActive] = React.useState<{ value: string; start?: number; email: string }>()
+  const [selectionStart, setSelectionStart] = React.useState<number | null>(null)
+  const [active, setActive] = React.useState<{ value: string; email: string }>()
   const composingRef = React.useRef(false)
   const inputRef = React.useRef<HTMLInputElement>(null)
   const activeOption = React.useRef<HTMLButtonElement>(null)
@@ -48,18 +47,11 @@ export function RecipientInput({
   const listboxId = React.useId()
   const optionId = (index: number) => `${listboxId}-option-${index}`
 
-  function trackSelection(input: HTMLInputElement) {
-    const { selectionStart: start, selectionEnd: end } = input
-    if (start === null || end === null) return
-    setSelection((prev) => (prev?.start === start && prev.end === end ? prev : { start, end }))
-  }
-
-  const segment = React.useMemo(
-    () => selection && selectedRecipientSegment(value, selection.start, selection.end),
-    [selection, value]
-  )
+  const segment = React.useMemo(() => currentRecipientSegment(value), [value])
+  // 联想和替换只操作最后一段。光标在前面的收件人内，或选区跨段时不能提交末尾建议。
+  const inLastSegment = selectionStart !== null && selectionStart >= segment.start
   // 只在列表可见且存在查询词时订阅通讯录。收起后仍可用方向键从缓存重新打开。
-  const searching = open && !!segment?.text.trim()
+  const searching = open && inLastSegment && !!segment.text.trim()
   React.useEffect(() => {
     if (!searching || !onSearchChange) return
     onSearchChange(true)
@@ -67,11 +59,14 @@ export function RecipientInput({
   }, [searching, onSearchChange])
   const suggestions = React.useMemo(
     () =>
-      searching && segment && contacts.length
-        ? contactSuggestions(contacts, value, undefined, segment)
-        : [],
+      searching && contacts.length ? contactSuggestions(contacts, value, undefined, segment) : [],
     [contacts, searching, segment, value]
   )
+  const suggestions = React.useMemo(
+    () => (segment ? contactSuggestions(contacts, value, undefined, segment) : []),
+    [contacts, segment, value]
+  )
+
   React.useLayoutEffect(() => {
     const next = pendingCaret.current
     pendingCaret.current = null
@@ -81,12 +76,9 @@ export function RecipientInput({
   // 通讯录重取后顺序可能改变。按地址保留当前选项，地址消失时关闭列表，
   // 不把同一行的新联系人当成用户刚选中的人。
   const activeIndex =
-    active?.value === value && active.start === segment?.start
-      ? suggestions.findIndex((contact) => contact.email === active.email)
-      : 0
+    active?.value === value ? suggestions.findIndex((contact) => contact.email === active.email) : 0
   const expanded = open && suggestions.length > 0 && activeIndex >= 0
-  const activate = (index: number) =>
-    setActive({ value, start: segment?.start, email: suggestions[index].email })
+  const activate = (index: number) => setActive({ value, email: suggestions[index].email })
   React.useLayoutEffect(() => {
     // 焦点留在输入框，只滚动候选列表。鼠标移到半露出的行时不要挪动点击目标。
     const row = activeOption.current
@@ -101,12 +93,14 @@ export function RecipientInput({
       list.scrollTop = bottom - list.clientHeight
   }, [activeIndex, expanded, suggestions])
 
-  React.useEffect(() => {
-    if (activeIndex < 0) setOpen(false)
-    if (!open || activeIndex < 0) setActive(undefined)
-    else if (suggestions.length && (active?.value !== value || active.start !== segment?.start))
-      setActive({ value, start: segment?.start, email: suggestions[0].email })
-  }, [activeIndex, active?.value, active?.start, segment?.start, open, suggestions, value])
+  // 在提交本次输入前锁定默认候选。用 effect 事后补选会让每次键入都提交两遍，
+  // 刷新通讯录时仍须按已显示的地址查找，不能直接跟随新的首行。
+  if (active && (!open || activeIndex < 0)) {
+    setOpen(false)
+    setActive(undefined)
+  } else if (expanded && active?.value !== value) {
+    activate(0)
+  }
 
   const commit = (contact: Contact) => {
     // 鼠标选择和键盘提交都核对实时选区，避免 selectionchange 尚未派发时误替换。
@@ -156,10 +150,8 @@ export function RecipientInput({
           )
         }}
         onSelect={(event) => trackSelection(event.currentTarget)}
-        onKeyUp={(event) => trackSelection(event.currentTarget)}
-        onMouseUp={(event) => trackSelection(event.currentTarget)}
         onFocus={(event) => {
-          trackSelection(event.currentTarget)
+          setSelectionStart(event.currentTarget.selectionStart)
           setOpen(!composingRef.current)
         }}
         onCompositionStart={() => {
@@ -169,7 +161,7 @@ export function RecipientInput({
         }}
         onCompositionEnd={(event) => {
           composingRef.current = false
-          trackSelection(event.currentTarget)
+          setSelectionStart(event.currentTarget.selectionStart)
           // 最终输入可能只在 compositionend 到达。与普通输入一样，先标记
           // 用户编辑，再更新收件人，否则草稿会把新地址当作初始值。
           if (event.currentTarget.value !== value) {
@@ -195,7 +187,7 @@ export function RecipientInput({
               return
             }
             if (event.key === "ArrowDown" || event.key === "ArrowUp") {
-              if (!segment || !contacts.length) return
+              if (!inLastSegment || !contacts.length) return
               // 收起时不随通讯录刷新重复匹配，方向键按需读取最新缓存。
               const choices = open
                 ? suggestions
@@ -204,7 +196,7 @@ export function RecipientInput({
               event.preventDefault()
               setOpen(true)
               const choice = choices[event.key === "ArrowDown" ? 0 : choices.length - 1]
-              setActive({ value, start: segment?.start, email: choice.email })
+              setActive({ value, email: choice.email })
             }
             return
           }
@@ -272,27 +264,7 @@ export function RecipientInput({
                   "border-brand/25 bg-brand-soft text-brand-strong hover:bg-brand-soft hover:text-brand-strong"
               )}
             >
-              <span
-                aria-hidden="true"
-                className={cn(
-                  "grid size-7 shrink-0 place-items-center rounded-lg transition-colors",
-                  index === activeIndex
-                    ? "bg-card text-brand-strong shadow-[var(--control-shadow)]"
-                    : "bg-muted text-muted-foreground"
-                )}
-              >
-                {index === activeIndex ? <UserRoundCheck /> : <UserRound />}
-              </span>
-              <span className="flex min-w-0 flex-1 flex-col gap-0.5 lg:flex-row lg:items-baseline lg:gap-2">
-                {contact.name && (
-                  <bdi className="truncate font-medium lg:max-w-[40%]">{contact.name}</bdi>
-                )}
-                <bdi
-                  className={cn("truncate", contact.name && "text-[13px] text-muted-foreground")}
-                >
-                  {contact.email}
-                </bdi>
-              </span>
+              <ContactLabel contact={contact} selected={index === activeIndex} />
             </Button>
           ))}
         </div>
@@ -300,3 +272,34 @@ export function RecipientInput({
     </div>
   )
 }
+
+// 候选仍是同一条通讯录记录时，键入和方向键只需更新选中状态变化的图标与名称。
+const ContactLabel = React.memo(function ContactLabel({
+  contact,
+  selected,
+}: {
+  contact: Contact
+  selected: boolean
+}) {
+  return (
+    <>
+      <span
+        aria-hidden="true"
+        className={cn(
+          "grid size-7 shrink-0 place-items-center rounded-lg transition-colors",
+          selected
+            ? "bg-card text-brand-strong shadow-[var(--control-shadow)]"
+            : "bg-muted text-muted-foreground"
+        )}
+      >
+        {selected ? <UserRoundCheck /> : <UserRound />}
+      </span>
+      <span className="flex min-w-0 flex-1 flex-col gap-0.5 lg:flex-row lg:items-baseline lg:gap-2">
+        {contact.name && <bdi className="truncate font-medium lg:max-w-[40%]">{contact.name}</bdi>}
+        <bdi className={cn("truncate", contact.name && "text-[13px] text-muted-foreground")}>
+          {contact.email}
+        </bdi>
+      </span>
+    </>
+  )
+})

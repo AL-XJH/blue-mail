@@ -86,8 +86,7 @@ func TestTwoFactorLoginQueries(t *testing.T) {
 	if u.ID != "target" || !u.TwoFactorEnabled || !userHasPermission(u, PermissionUsersView) || len(u.PermissionGroupIDs) != 2 || u.MailboxesCreatedTotal != 7 || u.MailboxQuotaBonus != 3 || u.MailboxCount != 0 {
 		t.Fatal("incorrect account, grants or mailbox counters")
 	}
-// Successful logins also write the login attempt and administrator audit records.
-	if counts.reads != 6 || counts.writes != 6 {
+	if counts.reads != 6 || counts.writes != 4 {
 		t.Fatalf("login SQL: %+v", *counts)
 	}
 	// Only the two IP counters and the other client's pair remain.
@@ -128,8 +127,7 @@ func TestPasswordLoginQueries(t *testing.T) {
 	if u.ID != "target" || !userHasPermission(u, PermissionUsersView) || len(u.PermissionGroupIDs) != 2 || u.MailboxesCreatedTotal != 7 || u.MailboxQuotaBonus != 3 || u.MailboxCount != 0 {
 		t.Fatal("incorrect login response")
 	}
-// Successful logins also write the login attempt and administrator audit records.
-	if counts.reads != 4 || counts.writes != 4 {
+	if counts.reads != 4 || counts.writes != 2 {
 		t.Fatalf("password login SQL: %+v", *counts)
 	}
 }

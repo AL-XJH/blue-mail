@@ -547,3 +547,73 @@ func TestDomainCertificateWildcardRequiresDNSChallenge(t *testing.T) {
 		t.Fatal("invalid update changed stored challenge", err)
 	}
 }
+
+func TestDomainCertificateConflictsWithConcurrentTransportChange(t *testing.T) {
+	for _, scenario := range []string{"hostname-before-restore", "hostname-during-restore", "access-during-edit", "unrelated"} {
+		t.Run(scenario, func(t *testing.T) {
+			a := newTestApp(t)
+			stopTestWorkers(a)
+			ctx := t.Context()
+			installTestDomainCertificate(t, a)
+			view, err := a.domainCertificateSnapshot(ctx)
+			if err != nil || view.Certificate == nil {
+				t.Fatal("missing saved certificate", err)
+			}
+			if err := removeTLSFiles(a.config().DataDir); err != nil {
+				t.Fatal(err)
+			}
+			// Another instance writes the general settings without editing
+			// the certificate rows that are already guarded at publication.
+			winner := *a.config()
+			switch scenario {
+			case "unrelated":
+				winner.SiteTitle = "updated title"
+			case "access-during-edit":
+				winner.PublicBaseURL = "https://winner.example.test"
+				winner.AllowInsecureHTTP = false
+			default:
+				winner.PublicHostname = "winner.example.test"
+			}
+			save := func() {
+				if err := a.saveSystemSettings(ctx, winner); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var stale *App
+			if scenario == "hostname-before-restore" {
+				stale = cloneTestApp(a)
+				save()
+			} else {
+				stale = interleaveBeforeTransaction(t, a, save)
+			}
+			w := httptest.NewRecorder()
+			if scenario == "access-during-edit" {
+				r := adminMutationRequest(&User{Role: "admin"}, "/", jsonEncode(domainCertificateUpdate{Source: certSourceNone, PublicHostname: "edited.example.test"}))
+				stale.handleUpdateDomainCertificate(w, r)
+			} else {
+				body := jsonEncode(map[string]any{"expectedFingerprintSHA256": view.Certificate.FingerprintSHA256, "confirm": true})
+				stale.handleRestoreDomainCertificateFiles(w, httptest.NewRequest(http.MethodPost, restoreCertificateRoute, strings.NewReader(body)))
+			}
+			if scenario == "unrelated" {
+				if w.Code != http.StatusOK || managedTLSFileState(a.config().DataDir) != "present" {
+					t.Fatal("unrelated settings blocked restoration", w.Code)
+				}
+				return
+			}
+			if w.Code != http.StatusConflict || managedTLSFileState(a.config().DataDir) != "missing" {
+				t.Errorf("stale publication returned %d", w.Code)
+			}
+			if err := a.loadPersistedSystemSettings(ctx); err != nil {
+				t.Fatal(err)
+			}
+			cfg := a.config()
+			if cfg.PublicHostname != winner.PublicHostname || cfg.PublicBaseURL != winner.PublicBaseURL || cfg.AllowInsecureHTTP != winner.AllowInsecureHTTP {
+				t.Fatal("concurrent transport change was lost")
+			}
+			stored, err := a.readCertificateSettings(ctx)
+			if err != nil || stored[certKeySource] != certSourceManual {
+				t.Fatal("saved certificate was removed", err)
+			}
+		})
+	}
+}

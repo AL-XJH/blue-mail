@@ -7,6 +7,7 @@ import (
 	"net/textproto"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestParseMailPartSkipsDeepMultipartNesting(t *testing.T) {
@@ -252,6 +253,9 @@ func TestParseIgnoredMIMETextBudgetAndAttachmentExceptions(t *testing.T) {
 		{"explicit", "text/xml", "attachment", "YWJj", false, 5, 2, 0, "attachment.bin"},
 		{"filename fallback", "text/xml; name=data.xml", "inline; filename=a; filename=b", "YWJj", false, 5, 2, 0, "data.xml"},
 		{"filename priority", "text/xml; name=data.xml", "inline; filename=other.xml", "YWJj", false, 5, 2, 0, "other.xml"},
+		{"markdown over budget", "text/markdown", "", "YWJj", false, 2, 0, 1, ""},
+		{"markdown attachment", "text/markdown", "attachment", "YWJj", false, 5, 2, 0, "notes.md"},
+		{"markdown resource corrupt", "text/markdown", "", "YWJj!!!!", true, 5, 2, 1, ""},
 		{"csv", "text/csv", "", "YWJj", false, 5, 2, 0, "report.csv"},
 		{"tsv", "text/tab-separated-values", "inline", "YWJj", false, 5, 2, 0, "report.tsv"},
 		{"csv over budget", "text/csv", "", "YWJj", false, 2, 0, 1, ""},
@@ -265,7 +269,7 @@ func TestParseIgnoredMIMETextBudgetAndAttachmentExceptions(t *testing.T) {
 			if err := parseMailPartDepth(header, strings.NewReader(tc.encoded), &parsed, 0, &parts, &remaining, tc.related, true); err != nil {
 				t.Fatal(err)
 			}
-			if remaining != tc.remaining || parsed.DroppedParts != tc.dropped || parsed.Text != "" || parsed.HTML != "" {
+			if remaining != tc.remaining || parsed.DroppedParts != tc.dropped || parsed.Text != "" || parsed.HTML != "" || parsed.Markdown != "" {
 				t.Fatalf("remaining=%d parsed=%+v", remaining, parsed)
 			}
 			if tc.filename == "" {
@@ -296,5 +300,90 @@ func TestMIMEBlankAlternativesDoNotHideLaterBody(t *testing.T) {
 	}
 	if len(files) != 1 || string(files[0].decodedContent) != " \t" {
 		t.Fatalf("attachment changed: %+v", files)
+	}
+}
+
+func migrationMIMEFixture(tb testing.TB, size int) []byte {
+	tb.Helper()
+	raw, err := BuildMIME(MIMEMessage{
+		From: "sender@example.test", To: []string{"reader@example.test"},
+		Text: "text alternative", HTML: "<p>Photo</p><script>unsafe()</script><img src=\"cid:logo@example.test\">",
+		Attachments: []AttachmentInput{
+			{Filename: "download.bin", ContentType: "application/octet-stream", decodedContent: make([]byte, size), contentDecoded: true},
+			{Filename: "logo.png", ContentType: "image/png", ContentID: "logo@example.test", decodedContent: []byte("logo"), contentDecoded: true},
+		},
+	})
+	if err != nil {
+		tb.Fatal(err)
+	}
+	return raw
+}
+
+func TestImageMigrationKeepsOnlySelectedParts(t *testing.T) {
+	a := &App{policy: NewHTMLPolicy()}
+	raw := migrationMIMEFixture(t, 4096)
+	a.setNow(time.Now)
+	msg, files, err := a.parseMaildirMessage(raw, "")
+	if err != nil || len(files) != 2 || msg.BodyText != "text alternative" || strings.Contains(msg.BodyHTML, "unsafe") || !strings.Contains(msg.BodyHTML, "cid:logo@example.test") {
+		t.Fatalf("ordinary parse: %q files=%d err=%v", msg.BodyHTML, len(files), err)
+	}
+	for _, mode := range []mailPartSelection{mailHTMLOnly, mailHTMLAndCID} {
+		body, parts, err := a.parseImageMigration(raw, mode)
+		if err != nil || body != msg.BodyHTML {
+			t.Fatalf("mode=%d body=%q err=%v", mode, body, err)
+		}
+		if mode == mailHTMLOnly && len(parts) != 0 {
+			t.Fatal("retained attachments during data URI migration")
+		}
+		if mode == mailHTMLAndCID && (len(parts) != 1 || parts[0].ContentID != "logo@example.test" || string(parts[0].decodedContent) != "logo") {
+			t.Fatal("wrong CID parts")
+		}
+	}
+}
+
+func TestImageMigrationChargesDiscardedParts(t *testing.T) {
+	header := textproto.MIMEHeader{"Content-Type": {"multipart/mixed; boundary=b"}}
+	body := strings.Join([]string{"--b", "Content-Type: application/octet-stream; name=x.bin", "Content-Transfer-Encoding: base64", "", "YWJjZA==", "--b", "Content-Type: text/plain", "", "abc", "--b", "Content-Type: text/html", "", "<p>x</p>", "--b--", ""}, "\r\n")
+	for _, mode := range []mailPartSelection{mailHTMLOnly, mailHTMLAndCID} {
+		for _, budget := range []int64{14, 15} {
+			parts, remaining := maxMIMEParts, budget
+			parsed := parsedMail{selection: mode}
+			if err := parseMailPartDepth(header, strings.NewReader(body), &parsed, 0, &parts, &remaining, false, true); err != nil {
+				t.Fatal(err)
+			}
+			if remaining != 0 || len(parsed.Attachments) != 0 || parsed.Text != "" || (budget == 14 && (parsed.HTML != "" || parsed.DroppedParts != 1)) || (budget == 15 && (parsed.HTML != "<p>x</p>" || parsed.DroppedParts != 0)) {
+				t.Fatalf("mode=%d budget=%d remaining=%d result=%+v", mode, budget, remaining, parsed)
+			}
+		}
+	}
+}
+
+func BenchmarkImageMigrationMIME(b *testing.B) {
+	a := &App{policy: NewHTMLPolicy()}
+	a.setNow(time.Now)
+	raw := migrationMIMEFixture(b, 4<<20)
+	for _, tc := range []struct {
+		name string
+		mode mailPartSelection
+		want int
+	}{{"full", allMailParts, 2}, {"cid", mailHTMLAndCID, 1}, {"dataURI", mailHTMLOnly, 0}} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.SetBytes(int64(len(raw)))
+			for b.Loop() {
+				var body string
+				var files []AttachmentInput
+				var err error
+				if tc.mode == allMailParts {
+					var msg storedMessage
+					msg, files, err = a.parseMaildirMessage(raw, "")
+					body = msg.BodyHTML
+				} else {
+					body, files, err = a.parseImageMigration(raw, tc.mode)
+				}
+				if err != nil || !strings.Contains(body, "cid:logo@example.test") || len(files) != tc.want {
+					b.Fatalf("files=%d err=%v", len(files), err)
+				}
+			}
+		})
 	}
 }

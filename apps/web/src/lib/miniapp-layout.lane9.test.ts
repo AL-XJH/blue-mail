@@ -248,7 +248,7 @@ test(
     const main = page.getByRole("main")
     const compose = page.getByRole("button", { name: "写信" })
     await page.getByRole("heading", { name: "收件箱" }).waitFor()
-    const skeleton = main.locator(".skeleton-shimmer")
+    const skeleton = main.locator(".animate-pulse")
     await skeleton.first().waitFor()
     assert.ok((await skeleton.first().evaluate(motion)).duration < 0.001)
     const fixed = { header: await header.evaluate(bounds), compose: await compose.evaluate(bounds) }
@@ -292,7 +292,10 @@ test(
     const unreadWeight = await senderWeight()
     const unreadBox = await row.evaluate(bounds)
     assert.ok(
-      (await header.getByRole("combobox", { name: "选择邮箱" }).evaluate(contrast)) >= 4.5,
+      (await header
+        .getByRole("paragraph")
+        .filter({ hasText: mailbox.address })
+        .evaluate(contrast)) >= 4.5,
       "mailbox address contrast"
     )
     assert.ok(await main.evaluate(noHorizontalScroll))
@@ -382,138 +385,5 @@ test(
     // Leave room for small UI changes while catching an eager viewer or editor dependency.
     assert.ok(inboxBytes <= 235_000, "Mini App inbox over gzip budget")
     assert.ok(readerBytes <= 32_000, "Mini App reader over gzip budget")
-  }
-)
-
-test(
-  "external folders and plain messages fit a 320px high-contrast WebView",
-  { skip: !process.env.CHROMIUM_PATH },
-  async (t) => {
-    const { chromium } = createRequire(import.meta.url)("playwright-core")
-    const server = await preview({ configFile: false, preview: { host: "127.0.0.1", port: 0 } })
-    t.after(() => server.close())
-    const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH })
-    t.after(() => browser.close())
-    const page = await browser.newPage({
-      viewport: { width: 320, height: 600 },
-      isMobile: true,
-      hasTouch: true,
-      colorScheme: "dark",
-    })
-    page.setDefaultTimeout(6000)
-    await page.addInitScript(() => {
-      if (window !== window.top) return
-      localStorage.setItem("blue-mail:theme", "dark")
-      localStorage.setItem("blue-mail:appearance", "kon:soft:more")
-    })
-    const remote = {
-      ...message,
-      externalAccountId: "imap",
-      bodyText: "مرحبا · 蓝色邮件 · " + "x".repeat(300),
-    }
-    const root = "/api/mail/external-accounts"
-    const responses = new Map<string, unknown>([
-      ["/api/public/settings", { externalImapEnabled: true }],
-      [
-        "/api/me",
-        {
-          user: {
-            id: "user",
-            role: "user",
-            permissions: ["mail.access", "mail.messages.read", "mail.messages.send"],
-          },
-        },
-      ],
-      ["/api/mail/mailboxes", { items: [mailbox] }],
-      ["/api/mail/messages", { items: [] }],
-      [
-        root,
-        {
-          items: [
-            {
-              id: "imap",
-              name: "LongName".repeat(10),
-              enabled: true,
-              mailboxId: mailbox.id,
-              storageMode: "remote",
-            },
-          ],
-        },
-      ],
-      [root + "/imap/folders", { items: [{ name: "Team".repeat(20), role: "Inbox" }] }],
-      [root + "/imap/messages", { items: [remote] }],
-      [root + "/imap/messages/" + remote.id, remote],
-    ])
-    await page.route(
-      "**/api/**",
-      (route: {
-        request(): { url(): string }
-        fulfill(options: { json: unknown; status: number }): Promise<void>
-      }) => {
-        const path = new URL(route.request().url()).pathname
-        return route.fulfill({
-          json: responses.get(path) ?? {},
-          status: responses.has(path) ? 200 : 404,
-        })
-      }
-    )
-    await page.goto(new URL("tg", server.resolvedUrls!.local[0]).href)
-    await page.getByRole("combobox", { name: "选择邮箱" }).selectOption("external:imap")
-    const fits = (element: Element) => element.scrollWidth <= element.clientWidth + 1
-    await page.getByText(subject, { exact: true }).click()
-    const frame = page.frameLocator('iframe[title="邮件正文"]')
-    const plain = frame.locator("pre")
-    await plain.waitFor()
-    assert.ok(await frame.locator("body").evaluate(fits))
-    assert.ok((await plain.evaluate(contrast)) >= 7)
-    assert.doesNotMatch(
-      await plain.evaluate((el: Element) => getComputedStyle(el).fontFamily),
-      /MiSans/
-    )
-    assert.equal(await page.locator("html").getAttribute("data-contrast"), "more")
-    const frameColors = () =>
-      plain.evaluate((el: Element) => {
-        const style = getComputedStyle(el)
-        return ["--brand-strong", "--muted-foreground"].map((key) =>
-          style.getPropertyValue(key).trim()
-        )
-      })
-    const original = await frameColors()
-    await page.evaluate(() => {
-      document.documentElement.dataset.palette = "sakura"
-    })
-    assert.notEqual((await frameColors())[0], original[0])
-    await page.evaluate(() => {
-      delete document.documentElement.dataset.contrast
-    })
-    assert.notEqual((await frameColors())[1], original[1])
-    assert.ok((await plain.evaluate(contrast)) >= 4.5)
-    await page.getByRole("button", { name: "返回" }).click()
-    await page.getByRole("combobox", { name: "外部文件夹" }).waitFor()
-    assert.ok(await page.getByRole("banner").evaluate(fits))
-    assert.ok(await page.getByRole("main").evaluate(fits))
-    assert.ok(
-      await page.evaluate(async () => {
-        await document.fonts.ready
-        return Array.from(document.fonts).some(
-          (face) => face.family.includes("MiSans") && face.status === "loaded"
-        )
-      })
-    )
-    await page.route("**/fonts/misans/*.woff2", (route: { abort(): Promise<void> }) =>
-      route.abort()
-    )
-    await page.reload()
-    await page.getByRole("combobox", { name: "选择邮箱" }).waitFor()
-    assert.ok(
-      await page.evaluate(async () => {
-        await document.fonts.ready
-        return Array.from(document.fonts).some(
-          (face) => face.family.includes("MiSans") && face.status === "error"
-        )
-      })
-    )
-    assert.ok(await page.getByRole("banner").evaluate(fits))
-    assert.ok(await page.getByRole("button", { name: "写信" }).isVisible())
   }
 )

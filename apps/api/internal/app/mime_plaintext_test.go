@@ -157,6 +157,31 @@ func TestPlainMailHTMLMixedReports(t *testing.T) {
 	}
 }
 
+func TestPlainMailHTMLNarrowReportSpacing(t *testing.T) {
+	policy := NewHTMLPolicy()
+	const report = "Product     Units    Total\nCoffee         24    32.50"
+	for _, tc := range []struct{ name, text, border string }{
+		{"mixed", "Hello\n" + report + "\nThanks", "2px"},
+		{"quoted", "Hello\n> Product   Units    Total\n> Coffee       24    32.50\nThanks", "3px"},
+		{"long value", "Hello\nRef  " + strings.Repeat("W", 450) + "\nID   789\nThanks", "2px"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := plainMailHTML(tc.text)
+			for range 2 {
+				body = policy.Sanitize(body)
+				if mailHTMLText(body, false) != normalizePlainBody(tc.text) || strings.Count(body, "<span ") != 1 {
+					t.Fatal("report content or structure changed")
+				}
+				for _, want := range []string{"font-size: 0.9375rem", "min(0.75em, 3.125%)", "calc(100% - min(1.5em, 6.25%) - " + tc.border + ")", "white-space: pre-wrap"} {
+					if !strings.Contains(body, want) {
+						t.Fatalf("missing %q in %s", want, body)
+					}
+				}
+			}
+		})
+	}
+}
+
 func TestPlainMailHTMLMixedBlockLayout(t *testing.T) {
 	policy := NewHTMLPolicy()
 	for _, tc := range []struct{ text, outer, inner string }{

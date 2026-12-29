@@ -312,12 +312,16 @@ export function TelegramSettingsCard({
         pending={pending}
         onOpenChange={setConfirmOpen}
         onConfirm={async () => {
+          if (pending || saving.current) return
+          saving.current = true
           try {
             await onDelete()
             resetFields()
             setConfirmOpen(false)
           } catch {
             // 失败提示由 mutation 的 onError 统一处理。
+          } finally {
+            saving.current = false
           }
         }}
       />

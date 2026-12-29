@@ -139,8 +139,9 @@ test("leaving the overview aborts the summary and returning loads it again", asy
 })
 
 test("an incomplete report cannot suppress the overview request", async (t) => {
-  const { client, complete } = await setup(t)
-  await complete({ ...full, quotaUsedPct: undefined })
+  const { client, request } = await setup(t)
+  await act(async () => request.resolve({ ...full, quotaUsedPct: undefined }))
+  await until(() => client.getQueryState(fullKey)?.status === "error")
   assert.equal(client.getQueryData(summaryKey), undefined)
 })
 
@@ -150,4 +151,16 @@ test("summary invalidation during aggregation survives the late full response", 
   await complete()
   assert.equal(client.getQueryState(summaryKey).isInvalidated, true)
   assert.equal(client.getQueryData(summaryKey), undefined)
+})
+
+test("a malformed folder breakdown cannot enter the stats page or seed its summary", async (t) => {
+  const { client, request } = await setup(t)
+  await act(async () => {
+    request.resolve({ ...full, byFolder: [{ folder: "Trash", role: "trash", count: 1, unread: 2, bytes: 0 }] })
+    await delay(25)
+  })
+  assert.equal(client.getQueryState(fullKey).status, "error")
+  assert.equal(client.getQueryData(summaryKey), undefined)
+  await until(() => document.querySelector('[role="alert"]'))
+  assert.ok(button("刷新"))
 })

@@ -198,25 +198,8 @@ func prepareNativeDatabaseInstallation(ctx context.Context, cfg Config, snapshot
 		if err != nil {
 			return nil, err
 		}
-		key, _ := nativeIdentifier(cfg.DBDriver, "key")
-		for _, change := range []struct {
-			table, predicate, statement string
-			count                       *int
-		}{
-			{"sessions", "", "DELETE FROM sessions", &plan.SessionsRevoked},
-			{"login_challenges", "", "DELETE FROM login_challenges", &plan.LoginChallengesRevoked},
-			{"api_tokens", " WHERE disabled<>1 OR disabled IS NULL", "UPDATE api_tokens SET disabled=1 WHERE disabled<>1 OR disabled IS NULL", &plan.APITokensDisabled},
-			{"external_imap_accounts", " WHERE enabled<>0", "UPDATE external_imap_accounts SET enabled=0 WHERE enabled<>0", &plan.ExternalAccountsDisabled},
-			{"status_webhook_outbox", " WHERE delivered_at IS NULL", "UPDATE status_webhook_outbox SET next_attempt_at='9999-12-31T23:59:59Z' WHERE delivered_at IS NULL", &plan.WebhookNotificationsHeld},
-			{"telegram_notification_outbox", " WHERE delivered_at IS NULL", "UPDATE telegram_notification_outbox SET next_attempt_at='9999-12-31T23:59:59Z' WHERE delivered_at IS NULL", &plan.TelegramNotificationsHeld},
-			{"system_settings", " WHERE " + key + " IN ('backup.queue.v1','backup.schedules.v1') OR " + key + " LIKE 'backup.job.v1.%' OR " + key + " LIKE 'backup.transfer.v1.%' OR " + key + " LIKE 'backup.discovery.v1.%' OR " + key + " LIKE 'backup.drive.oauth.v1.%'", "DELETE FROM system_settings WHERE " + key + " IN ('backup.queue.v1','backup.schedules.v1') OR " + key + " LIKE 'backup.job.v1.%' OR " + key + " LIKE 'backup.transfer.v1.%' OR " + key + " LIKE 'backup.discovery.v1.%' OR " + key + " LIKE 'backup.drive.oauth.v1.%'", &plan.BackupRuntimeRemoved},
-		} {
-			if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+change.table+change.predicate).Scan(change.count); err != nil || *change.count < 0 || *change.count > limits.MaxEntries {
-				return nil, errNativeDatabaseBackup
-			}
-			if _, err := tx.ExecContext(ctx, change.statement); err != nil {
-				return nil, errNativeDatabaseBackup
-			}
+		if err := disableNativeRuntime(ctx, tx, cfg.DBDriver, limits.MaxEntries, &plan); err != nil {
+			return nil, err
 		}
 	}
 	if validateNativeForeignKeys(ctx, tx, cfg.DBDriver, keys) != nil {
@@ -260,8 +243,20 @@ func mapNativeReferences(ctx context.Context, tx *sql.Tx, report OnlineBackupRep
 	if err != nil {
 		return errNativeDatabaseBackup
 	}
+	// The settings loader overrides the configured Maildir after startup
+	// validation. Rewrite only an existing override on first preparation.
+	column := keyColumnSQL(plan.Driver)
 	if !prepared {
+		if _, err := tx.ExecContext(ctx, "UPDATE system_settings SET value=? WHERE "+column+"=?", mailRoot, "maildirRoot"); err != nil {
+			return errNativeDatabaseBackup
+		}
 		plan.Unindexed += unindexed
+		return nil
+	}
+	var saved string
+	err = tx.QueryRowContext(ctx, "SELECT value FROM system_settings WHERE "+column+"=?", "maildirRoot").Scan(&saved)
+	if err != sql.ErrNoRows && (err != nil || saved != mailRoot) {
+		return errNativeDatabaseBackup
 	}
 	return nil
 }
@@ -274,11 +269,20 @@ func pauseNativeWork(ctx context.Context, tx *sql.Tx, table string, active, term
 	return counts, nil
 }
 
+// Use the same exclusion list for export, cleanup and the final activation
+// check. Qualifying key keeps the predicate portable to MySQL.
+const nativeBackupRuntimePredicate = `system_settings.key IN ('` + backupRegistryKey + `','` + backupSchedulesKey + `')
+ OR system_settings.key LIKE '` + backupJobPrefix + `%'
+ OR system_settings.key LIKE '` + backupTransferPrefix + `%'
+ OR system_settings.key LIKE '` + backupDiscoveryPrefix + `%'
+ OR system_settings.key LIKE '` + backupDriveOAuthPrefix + `%'`
+
 // Preparation and activation both require a clean snapshot. Only the
 // existence of unsafe rows matters here. Keep exact counts in the plan.
 func checkNativePreparedWork(ctx context.Context, db backupSnapshotQuery) error {
 	const query = `SELECT EXISTS(SELECT 1 FROM sessions)
   OR EXISTS(SELECT 1 FROM login_challenges)
+  OR EXISTS(SELECT 1 FROM system_settings WHERE ` + nativeBackupRuntimePredicate + `)
   OR EXISTS(SELECT 1 FROM api_tokens WHERE disabled<>1 OR disabled IS NULL)
   OR EXISTS(SELECT 1 FROM external_imap_accounts WHERE enabled<>0)
   OR EXISTS(SELECT 1 FROM send_queue WHERE status NOT IN ('delivered','canceled'))
@@ -289,6 +293,54 @@ func checkNativePreparedWork(ctx context.Context, db backupSnapshotQuery) error 
 	var unsafe bool
 	if err := db.QueryRowContext(ctx, query).Scan(&unsafe); err != nil || unsafe {
 		return errNativeDatabaseBackup
+	}
+	return nil
+}
+
+// Count all affected rows in the serializable restore transaction before
+// making changes. MySQL RowsAffected would omit already-held notifications.
+func disableNativeRuntime(ctx context.Context, tx *sql.Tx, driver string, maxEntries int, plan *NativeInstallationPlan) error {
+	if _, err := nativeIdentifier(driver, "key"); err != nil {
+		return errNativeDatabaseBackup
+	}
+	runtimeSettings := " WHERE " + nativeBackupRuntimePredicate
+	changes := []struct {
+		table, predicate, assignment string
+		count                        *int
+	}{
+		{"sessions", "", "", &plan.SessionsRevoked},
+		{"login_challenges", "", "", &plan.LoginChallengesRevoked},
+		{"api_tokens", " WHERE disabled<>1 OR disabled IS NULL", "disabled=1", &plan.APITokensDisabled},
+		{"external_imap_accounts", " WHERE enabled<>0", "enabled=0", &plan.ExternalAccountsDisabled},
+		{"status_webhook_outbox", " WHERE delivered_at IS NULL", "next_attempt_at='9999-12-31T23:59:59Z'", &plan.WebhookNotificationsHeld},
+		{"telegram_notification_outbox", " WHERE delivered_at IS NULL", "next_attempt_at='9999-12-31T23:59:59Z'", &plan.TelegramNotificationsHeld},
+		{"system_settings", runtimeSettings, "", &plan.BackupRuntimeRemoved},
+	}
+	counts := make([]string, len(changes))
+	dest := make([]any, len(changes))
+	for i, c := range changes {
+		counts[i] = "(SELECT COUNT(*) FROM " + c.table + c.predicate + ")"
+		dest[i] = c.count
+	}
+	if err := tx.QueryRowContext(ctx, "SELECT "+strings.Join(counts, ",")).Scan(dest...); err != nil {
+		return errNativeDatabaseBackup
+	}
+	for _, c := range changes {
+		if *c.count < 0 || *c.count > maxEntries {
+			return errNativeDatabaseBackup
+		}
+	}
+	for _, c := range changes {
+		if *c.count == 0 {
+			continue
+		}
+		stmt := "DELETE FROM " + c.table
+		if c.assignment != "" {
+			stmt = "UPDATE " + c.table + " SET " + c.assignment
+		}
+		if _, err := tx.ExecContext(ctx, stmt+c.predicate); err != nil {
+			return errNativeDatabaseBackup
+		}
 	}
 	return nil
 }

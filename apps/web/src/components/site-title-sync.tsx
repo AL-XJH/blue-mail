@@ -26,7 +26,9 @@ export function SiteTitleSync({ router }: { router?: ReturnType<typeof createBro
     queryFn: api.publicSettings,
     // 与邮件列表共用五分钟内的公开设置。登录、注册等观察者仍按各自的时效刷新。
     staleTime: 5 * 60_000,
-    select: (settings) => settings?.siteTitle || DEFAULT_SITE_TITLE,
+    // 首帧可能来自旧快照。避免 document.title 隐式转换异常值时卸载全局效果。
+    select: (settings) =>
+      (typeof settings?.siteTitle === "string" && settings.siteTitle.trim()) || DEFAULT_SITE_TITLE,
   })
   React.useEffect(() => {
     const site = title ?? DEFAULT_SITE_TITLE

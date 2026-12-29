@@ -4,7 +4,9 @@ import gzip
 import http.client
 import os
 from pathlib import Path
+import resource
 import shutil
+import signal
 import socket
 import ssl
 import subprocess
@@ -15,6 +17,15 @@ import unittest
 DEPLOY = Path(__file__).resolve().parents[2]
 COMPRESS = DEPLOY.parent / "apps/web/scripts/precompress.sh"
 NGINX = shutil.which("nginx", path=os.environ.get("PATH", os.defpath) + ":/usr/sbin:/usr/local/sbin")
+
+
+def stop_nginx(process, timeout=5):
+    process.terminate()
+    try:
+        process.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait(timeout=5)
 
 
 class WebAssetsTest(unittest.TestCase):
@@ -51,7 +62,52 @@ class WebAssetsTest(unittest.TestCase):
         self.assertFalse(compressed.exists())
         self.assertEqual(self.asset.read_bytes(), b"x" * 512)
 
-    def serve(self, config, tls):
+    def test_recompress_preserves_open_gzip_while_publishing_new_bytes(self):
+        self.compress()
+        compressed = self.asset.with_suffix(".js.gz")
+        original = self.asset.read_bytes()
+        with compressed.open("rb") as previous:
+            self.asset.write_bytes(b"console.log('updated');\n" * 100)
+            self.asset.chmod(0o644)
+            os.utime(self.asset, (100000, 100000))
+            self.compress()
+            self.assertEqual(gzip.decompress(previous.read()), original)
+        self.assertEqual(gzip.decompress(compressed.read_bytes()), self.asset.read_bytes())
+        self.assertEqual(compressed.stat().st_mode & 0o777, 0o644)
+        self.assertEqual(compressed.stat().st_mtime_ns, self.asset.stat().st_mtime_ns)
+
+    def test_compression_failure_keeps_previous_copy_and_propagates(self):
+        self.compress()
+        compressed = self.asset.with_suffix(".js.gz")
+        previous = compressed.read_bytes()
+        self.asset.write_bytes(os.urandom(4096))
+
+        def limit_output_file():
+            # Make real gzip fail after writing part of the new stream.
+            resource.setrlimit(resource.RLIMIT_FSIZE, (1024, 1024))
+
+        result = subprocess.run(["sh", COMPRESS, self.dist], timeout=10,
+                                capture_output=True, preexec_fn=limit_output_file)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(compressed.read_bytes(), previous)
+        self.assertEqual(set(compressed.parent.iterdir()), {self.asset, compressed})
+
+    def test_incremental_build_drops_orphaned_precompressed_files(self):
+        retired = [self.asset, self.dist / "theme-boot.js", self.dist / "old data.json"]
+        for source in retired:
+            source.write_bytes(b"retired" * 100)
+        unrelated = self.dist / "download.tar.gz"
+        unrelated.write_bytes(b"unrelated")
+        self.compress()
+        for source in retired:
+            self.assertTrue(Path(str(source) + ".gz").is_file())
+            source.unlink()
+        self.compress()
+        for source in retired:
+            self.assertFalse(Path(str(source) + ".gz").exists())
+        self.assertEqual(unrelated.read_bytes(), b"unrelated")
+
+    def serve(self, config, tls, *, shutdown_timeout=5):
         # Bind only on loopback. Use the shipping locations, headers and gzip settings.
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
@@ -73,8 +129,7 @@ class WebAssetsTest(unittest.TestCase):
                 types { application/javascript js; text/html html; }
         """ + config + "\n}")
         proc = subprocess.Popen([NGINX, "-e", "stderr", "-p", str(self.root), "-c", str(config_path)])
-        self.addCleanup(proc.wait, timeout=5)
-        self.addCleanup(proc.terminate)
+        self.addCleanup(stop_nginx, proc, shutdown_timeout)
         if tls:
             context = ssl.create_default_context(cafile=str(self.root / "fullchain.pem"))
             conn = http.client.HTTPSConnection("127.0.0.1", port, timeout=3, context=context)
@@ -90,22 +145,30 @@ class WebAssetsTest(unittest.TestCase):
                 time.sleep(0.02)
         self.fail("nginx did not start")
 
-    def check_private_access_log(self, conn, api=False):
+    def check_private_access_log(self, conn, api=False, split=False):
+        log_path = self.root / "access.log"
+        previous_size = log_path.stat().st_size if log_path.exists() else 0
         paths = ["/tg?tgWebAppData=private-launch", "/theme-boot.js?v=private-query"]
+        expected = [b"GET /tg HTTP/1.1" if split else b"GET /index.html HTTP/1.1",
+                    b"GET /theme-boot.js HTTP/1.1"]
         if api:
             paths += ["/api/auth/linuxdo/callback?code=private-code&state=private-state",
                       "/api/telegram/webhook/private-path"]
+            expected += [b"GET /api/auth/linuxdo/callback HTTP/1.1",
+                         b"GET /api/telegram/webhook/[redacted] HTTP/1.1"]
         for path in paths:
             conn.request("GET", path, headers={"Referer": "https://example.test/tg?tgWebAppData=private-ref"})
             response = conn.getresponse()
             response.read()
             self.assertEqual(response.status, 200)
-        log = (self.root / "access.log").read_text()
-        self.assertNotIn("private-", log)
-        self.assertIn("GET /theme-boot.js HTTP/1.1", log)
-        if api:
-            self.assertIn("GET /api/auth/linuxdo/callback HTTP/1.1", log)
-            self.assertIn("GET /api/telegram/webhook/[redacted] HTTP/1.1", log)
+        # The log handler can run after the client has received the full body.
+        for _ in range(100):
+            log = log_path.read_bytes()[previous_size:] if log_path.exists() else b""
+            self.assertFalse(b"private-" in log, "access log exposed request credentials")
+            if all(entry in log for entry in expected):
+                return
+            time.sleep(0.02)
+        self.fail("access log did not record all expected requests")
 
     def check_site(self, config, security_headers=False, tls=False):
         self.compress()
@@ -198,6 +261,18 @@ class WebAssetsTest(unittest.TestCase):
         self.check_site((DEPLOY / "nginx/web.conf").read_text())
 
     @unittest.skipUnless(NGINX, "nginx unavailable")
+    def test_shutdown_reaps_an_unresponsive_nginx(self):
+        conn = self.serve("server { listen 80; return 200 'ok'; }", tls=False, shutdown_timeout=0.1)
+        conn.request("GET", "/")
+        self.assertEqual(conn.getresponse().read(), b"ok")
+        pid_file, = self.root.glob("nginx-*.pid")
+        pid = int(pid_file.read_text())
+        os.kill(pid, signal.SIGSTOP)
+        self.doCleanups()
+        with self.assertRaises(ProcessLookupError):
+            os.kill(pid, 0)
+
+    @unittest.skipUnless(NGINX, "nginx unavailable")
     def test_acme_challenge_tracks_creation_and_removal(self):
         settings = (DEPLOY / "all-in-one/nginx-map.conf").read_text()
         app = (DEPLOY / "all-in-one/nginx-app.conf").read_text()
@@ -248,7 +323,7 @@ class WebAssetsTest(unittest.TestCase):
         }"""
         conn = self.serve(config, tls)
         (self.dist / "theme-boot.js").write_bytes(b"void 123;")
-        self.check_private_access_log(conn, api=True)
+        self.check_private_access_log(conn, api=True, split=split)
         for incoming in (None, "https", "http", "invalid"):
             headers = {"X-Forwarded-Proto": incoming} if incoming else {}
             conn.request("GET", "/api/me", headers=headers)
@@ -294,6 +369,12 @@ class WebAssetsTest(unittest.TestCase):
     @unittest.skipUnless(NGINX and shutil.which("openssl"), "nginx or openssl unavailable")
     def test_http_redirect_uses_published_https_port(self):
         self.create_cert()
+        data = self.root / "mail & certs"
+        data.mkdir()
+        for name in ("fullchain.pem", "privkey.pem"):
+            (self.root / name).rename(data / name)
+        dovecot = self.root / "dovecot.conf"
+        shutil.copyfile(DEPLOY / "dovecot/dovecot.conf", dovecot)
         bin_dir = self.root / "bin"
         bin_dir.mkdir()
         # Isolate the installer from system mail daemons. The rendered redirect
@@ -303,7 +384,12 @@ class WebAssetsTest(unittest.TestCase):
             "postfix": "exit 0",
             "doveadm": "exit 0",
             "nginx": "exit 0",
-            "sed": 'for arg do [ "$arg" = /etc/dovecot/dovecot.conf ] && exit 0; done; exec /bin/sed "$@"',
+            "sed": '''for arg do
+                shift
+                if [ "$arg" = /etc/dovecot/dovecot.conf ]; then arg="$TEST_DOVECOT"; fi
+                set -- "$@" "$arg"
+            done
+            exec /bin/sed "$@"''',
             "cat": 'case "$1" in *.pid) exit 1;; esac; exec /bin/cat "$@"',
         }.items():
             script = bin_dir / name
@@ -313,12 +399,13 @@ class WebAssetsTest(unittest.TestCase):
         env = {
             **os.environ,
             "PATH": str(bin_dir) + os.pathsep + os.defpath,
-            "BLUE_MAIL_DATA_DIR": str(self.root),
+            "BLUE_MAIL_DATA_DIR": str(data),
+            "TEST_DOVECOT": str(dovecot),
             "BLUE_MAIL_PUBLIC_HOSTNAME": "mail.example.test",
             "BLUE_MAIL_NGINX_CONF": str(target),
             "BLUE_MAIL_NGINX_TEMPLATES": str(DEPLOY / "all-in-one"),
-            "BLUE_MAIL_TLS_CERT_FILE": str(self.root / "fullchain.pem"),
-            "BLUE_MAIL_TLS_KEY_FILE": str(self.root / "privkey.pem"),
+            "BLUE_MAIL_TLS_CERT_FILE": str(data / "fullchain.pem"),
+            "BLUE_MAIL_TLS_KEY_FILE": str(data / "privkey.pem"),
         }
         for published, suffix in (("", ""), ("8443", ":8443"), ("443", "")):
             with self.subTest(port=published):
@@ -334,13 +421,25 @@ class WebAssetsTest(unittest.TestCase):
                 self.assertEqual(response.status, 301)
                 self.assertEqual(response.getheader("Location"),
                                  f"https://mail.example.test{suffix}/profile?tab=sharing")
-                challenge = self.root / "acme/.well-known/acme-challenge/token"
+                challenge = data / "acme/.well-known/acme-challenge/token"
                 challenge.parent.mkdir(parents=True, exist_ok=True)
                 challenge.write_text("challenge")
                 conn.request("GET", "/.well-known/acme-challenge/token")
                 response = conn.getresponse()
                 self.assertEqual(response.status, 200)
                 self.assertEqual(response.read(), b"challenge")
+
+        # Load the rendered certificate and key using the actual target paths.
+        lines = dovecot.read_text().splitlines()
+        self.assertIn(f"ssl_server_cert_file = {data}/fullchain.pem", lines)
+        self.assertIn(f"ssl_server_key_file = {data}/privkey.pem", lines)
+        server = "server {" + target.read_text().rsplit("server {", 1)[1]
+        server = server.replace("443 ssl default_server", "443 ssl")
+        server = server.replace("include /etc/nginx/snippets/nginx-app.conf;", "return 200 'ok';")
+        shutil.copyfile(data / "fullchain.pem", self.root / "fullchain.pem")
+        conn = self.serve(server, tls=True)
+        conn.request("GET", "/")
+        self.assertEqual(conn.getresponse().read(), b"ok")
 
     @unittest.skipUnless(NGINX and shutil.which("openssl"), "nginx or openssl unavailable")
     def test_all_in_one_https(self):

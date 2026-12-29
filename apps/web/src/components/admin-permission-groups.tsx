@@ -7,7 +7,8 @@ import { useDebouncedValue } from "@/lib/use-debounced-value"
 import * as React from "react"
 import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { MoreHorizontal, Plus, RefreshCcw, Search } from "lucide-react"
-import { api, PermissionGroup, PermissionInfo, PermissionLimits } from "@/lib/api"
+import { adminApi } from "@/lib/admin-api"
+import type { PermissionGroup, PermissionInfo, PermissionLimits } from "@/lib/api-types"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
@@ -41,12 +42,12 @@ import { toast } from "@/hooks/use-toast"
 import { hasPermission } from "@/lib/permissions"
 import { authSessionGeneration } from "@/lib/auth-session"
 import type { PermissionKey, User } from "@/lib/api-types"
-import { invalidateAdmin } from "@/lib/admin-cache"
+import { groupListState, invalidateAdmin, refreshPermissionGroups } from "@/lib/admin-cache"
 import { Field } from "@/components/admin-form-fields"
 import { Empty, ListSkeleton, PaginationBar } from "@/components/admin-fields"
 
 const writeKey = ["admin-permission-group-write"]
-type GroupInput = Parameters<typeof api.createPermissionGroup>[0]
+type GroupInput = Parameters<typeof adminApi.createPermissionGroup>[0]
 type GroupChange =
   | { kind: "save"; group?: PermissionGroup; payload: GroupInput }
   | { kind: "delete"; group: PermissionGroup }
@@ -81,7 +82,7 @@ function useGroupWrite(onSuccess: () => void) {
     mutationFn: async ({ change, generation }: { change: GroupChange; generation: number }) => {
       if (generation !== authSessionGeneration()) throw new ApiError(401, "unauthorized")
       // 弹窗打开后，列表或成员资格可能已刷新，React 还没渲染出新快照。
-      const latest = qc.getQueryState<{ items: PermissionGroup[] }>(["admin", "permission-groups"])
+      const latest = groupListState(qc)
       const identity = qc.getQueryState<{ user: User }>(["me"])
       const actor = identity?.status === "success" ? identity.data?.user : undefined
       const { group } = change
@@ -100,15 +101,19 @@ function useGroupWrite(onSuccess: () => void) {
         (group && !latest.data?.items.includes(group))
       )
         throw new ApiError(409, "权限组或操作权限已变化，请刷新后重新核对")
-      if (change.kind === "delete") return api.deletePermissionGroup(change.group.id)
-      return group
-        ? api.updatePermissionGroup(group.id, change.payload)
-        : api.createPermissionGroup(change.payload)
+      if (change.kind === "delete") {
+        await adminApi.deletePermissionGroup(change.group.id)
+        return { before: latest, saved: null }
+      }
+      const saved = group
+        ? await adminApi.updatePermissionGroup(group.id, change.payload)
+        : await adminApi.createPermissionGroup(change.payload)
+      return { before: latest, saved }
     },
-    onSuccess: (_, { change, generation }) => {
+    onSuccess: ({ before, saved }, { change, generation }) => {
       if (generation !== authSessionGeneration()) return
       onSuccess()
-      invalidateAdmin(qc)
+      refreshPermissionGroups(qc, before, change.group, saved)
       toast({
         title: uiText(
           change.kind === "delete" ? "权限组已删除" : change.group ? "权限组已更新" : "权限组已创建"
@@ -195,7 +200,7 @@ export default function PermissionGroupsSection({
   // 当前接口返回每个组的限额。仅旧数据缺失时整页共用一次兜底查询。
   const defaults = useQuery({
     queryKey: ["admin", "permission-limits", "defaults"],
-    queryFn: api.defaultPermissionLimits,
+    queryFn: adminApi.defaultPermissionLimits,
     enabled: groupSlice.rows.some((group) => !group.limits),
   })
   const grantable = React.useMemo(
@@ -373,7 +378,7 @@ function PermissionGroupDialog({
   const setDialogOpen = onOpenChange ?? setInternalOpen
   const defaultLimitsQuery = useQuery({
     queryKey: ["admin", "permission-limits", "defaults"],
-    queryFn: api.defaultPermissionLimits,
+    queryFn: adminApi.defaultPermissionLimits,
     enabled: dialogOpen && !group?.limits,
   })
   const limits = group?.limits || defaultLimitsQuery.data || defaultPermissionLimits

@@ -21,8 +21,13 @@ function mergePending(key: string, pending: Pending, raw: string | null) {
   const base = parseAppearance(pending.base)
   const local = parseAppearance(pending.value)
   const latest = parseAppearance(raw)
+  // 深色下关闭分色会把深色值提升为共用色。若另一页已更新深色，
+  // 这次合并操作整体失效，不能只把旧深色写进仍独立的浅色栏。
+  const supersededMerge =
+    base.darkPalette && !local.darkPalette && latest.darkPalette !== base.darkPalette
   return serializeAppearance({
-    palette: latest.palette === base.palette ? local.palette : latest.palette,
+    palette: !supersededMerge && latest.palette === base.palette ? local.palette : latest.palette,
+    darkPalette: latest.darkPalette === base.darkPalette ? local.darkPalette : latest.darkPalette,
     shape: latest.shape === base.shape ? local.shape : latest.shape,
     contrast: latest.contrast === base.contrast ? local.contrast : latest.contrast,
     motion: latest.motion === base.motion ? local.motion : latest.motion,
@@ -33,10 +38,12 @@ function mergePending(key: string, pending: Pending, raw: string | null) {
 // 避免远端值改回原值后，之前已解决的冲突再次出现。
 type Sync = { changedKey?: string | null }
 let lastAppearance: string | null | undefined
+let lastTheme: string | null | undefined
 function readPreference(key: string, sync?: Sync) {
   const pending = unsaved.get(key)
   const raw = readStorage(key)
   if (sync && key === APPEARANCE_KEY && raw !== undefined) lastAppearance = raw
+  if (sync && key === THEME_KEY && raw !== undefined) lastTheme = raw
   if (!pending || raw === undefined) return pending?.value ?? raw
   // clear 通知也可能晚于本页编辑。有基准时按实际存储变化合并，只有无基准时才依赖通知。
   const reset =
@@ -53,11 +60,17 @@ function savePreference(key: string, value: string, base?: string | null) {
   try {
     window.localStorage.setItem(key, value)
     if (key === APPEARANCE_KEY) lastAppearance = value
+    if (key === THEME_KEY) lastTheme = value
     unsaved.delete(key)
     return true
   } catch {
     const raw = base === undefined ? readStorage(key) : base
-    unsaved.set(key, { value, base: raw === undefined ? unsaved.get(key)?.base : raw })
+    // 同时失去读写权限时保留最近确认的基准，避免延迟通知撤销本地修改。
+    const previous = key === THEME_KEY ? lastTheme : lastAppearance
+    unsaved.set(key, {
+      value,
+      base: raw !== undefined ? raw : unsaved.has(key) ? unsaved.get(key)?.base : previous,
+    })
     return false
   }
 }
@@ -118,6 +131,9 @@ function renderTheme(dark: boolean, animated = false, preserveTransition = false
   }
   root.classList.toggle("dark", dark)
   root.style.colorScheme = scheme
+  // 邮箱页的明暗开关只调用 applyTheme，也要同时切换到对应配色。
+  const palette = dark ? root.dataset.darkPalette : root.dataset.lightPalette
+  if (palette && palette !== root.dataset.palette) root.dataset.palette = palette
 }
 
 export function applyTheme(dark: boolean, animated = false) {
@@ -129,25 +145,22 @@ export function applyTheme(dark: boolean, animated = false) {
 const APPEARANCE_KEY = "blue-mail:appearance"
 export const palettes = [
   "blue",
-  "matcha",
-  "fuji",
-  "kaki",
-  "kohaku",
-  "sakura",
-  "kon",
+  "jade",
+  "violet",
+  "clay",
+  "amber",
+  "rose",
+  "lagoon",
   "graphite",
+  "pine",
+  "cyan",
+  "plum",
+  "vermilion",
 ] as const
-const legacyPalettes = new Map<string, Appearance["palette"]>([
-  ["jade", "matcha"],
-  ["violet", "fuji"],
-  ["clay", "kaki"],
-  ["amber", "kohaku"],
-  ["rose", "sakura"],
-  ["lagoon", "kon"],
-])
 export const shapes = ["classic", "soft", "raised", "flat"] as const
 export type Appearance = {
   palette: (typeof palettes)[number]
+  darkPalette?: (typeof palettes)[number]
   shape: (typeof shapes)[number]
   contrast?: "more"
   motion?: "reduce"
@@ -161,23 +174,44 @@ export function getAppearance(): Appearance {
 function parseAppearance(raw: string | null | undefined): Appearance {
   // 读取临时被拒时保留首帧或上次成功应用的样式。null 则表示偏好已被删除。
   const { dataset } = document.documentElement
-  const [palette, shape, contrast, motion] =
+  const [palette, shape, contrast, motion, dark] =
     raw === undefined
-      ? [dataset.palette, dataset.shape, dataset.contrast, dataset.motion]
+      ? [
+          dataset.lightPalette ?? dataset.palette,
+          dataset.shape,
+          dataset.contrast,
+          dataset.motion,
+          dataset.darkPalette,
+        ]
       : (raw ?? "").split(":")
+  const darkPalette = palettes.find((name) => name === dark)
   return {
-    palette:
-      palettes.find((name) => name === palette) ??
-      legacyPalettes.get(palette ?? "") ??
-      defaultAppearance.palette,
+    palette: palettes.find((name) => name === palette) ?? defaultAppearance.palette,
+    ...(darkPalette && { darkPalette }),
     ...(contrast === "more" && { contrast }),
     ...(motion === "reduce" && { motion }),
     shape: shapes.find((name) => name === shape) ?? defaultAppearance.shape,
   }
 }
 
-function renderAppearance({ palette, shape, contrast, motion }: Appearance) {
+export function activePalette({ palette, darkPalette }: Appearance, dark: boolean) {
+  return dark && darkPalette ? darkPalette : palette
+}
+
+function renderAppearance(
+  next: Appearance,
+  dark = document.documentElement.classList.contains("dark")
+) {
+  const { darkPalette, shape, contrast, motion } = next
   const { dataset } = document.documentElement
+  const palette = activePalette(next, dark)
+  if (darkPalette) {
+    if (dataset.lightPalette !== next.palette) dataset.lightPalette = next.palette
+    if (dataset.darkPalette !== darkPalette) dataset.darkPalette = darkPalette
+  } else if (dataset.darkPalette) {
+    delete dataset.lightPalette
+    delete dataset.darkPalette
+  }
   if (dataset.palette !== palette) dataset.palette = palette
   if (dataset.shape !== shape) dataset.shape = shape
   if (motion) finishThemeTransition()
@@ -192,15 +226,17 @@ function renderAppearance({ palette, shape, contrast, motion }: Appearance) {
 }
 
 function serializeAppearance(next: Appearance) {
-  // 默认保持旧格式。第四段启用时保留第三段空位，旧版仍可按位置读取。
-  const preset = [next.palette, next.shape].join(":")
-  if (next.motion) return [preset, next.contrast ?? "", next.motion].join(":")
-  return next.contrast ? preset + ":more" : preset
+  // 保留中间的空位，末尾未启用的字段不写入，兼容旧版的两至四段格式。
+  const parts = [next.palette, next.shape, next.contrast, next.motion, next.darkPalette]
+  while (parts.length > 2 && parts.at(-1) === undefined) parts.pop()
+  return parts.join(":")
 }
 
 // 只改一个字段时必须先读到完整偏好。读取被拒时仅预览，并沿用首次编辑前的
 // 基准，避免直接写入或稍后重试时覆盖其他标签页对不同字段的修改。
-export function patchAppearance(patch: Partial<Appearance>) {
+export function patchAppearance(
+  patch: Partial<Appearance> | ((current: Appearance) => Partial<Appearance>)
+) {
   const raw = readStorage(APPEARANCE_KEY)
   const pending = unsaved.get(APPEARANCE_KEY)
   const snapshot =
@@ -208,7 +244,7 @@ export function patchAppearance(patch: Partial<Appearance>) {
       ? mergePending(APPEARANCE_KEY, pending, raw)
       : (pending?.value ?? raw)
   const current = parseAppearance(snapshot)
-  const next = { ...current, ...patch }
+  const next = { ...current, ...(typeof patch === "function" ? patch(current) : patch) }
   const value = serializeAppearance(next)
   renderAppearance(next)
   if (raw !== undefined) return savePreference(APPEARANCE_KEY, value, raw)
@@ -244,7 +280,7 @@ function readThemePreferences(sync?: Sync) {
 // 使用同一份快照，重复通知也不应提前结束刚启动的模式过渡。
 export function syncThemePreferences(sync: Sync = {}) {
   const next = readThemePreferences(sync)
-  renderAppearance(next.appearance)
+  renderAppearance(next.appearance, next.dark)
   renderTheme(next.dark, false, true)
   return next
 }

@@ -1,5 +1,5 @@
 import * as React from "react"
-import { keepPreviousData, useQuery } from "@tanstack/react-query"
+import { useQuery } from "@tanstack/react-query"
 import { backupApi } from "@/lib/backup-api"
 import type { BackupDestination, BackupUploadJob } from "@/lib/api-types"
 import { uiText, useLanguage } from "@/lib/language"
@@ -34,11 +34,12 @@ export function BackupDiscoveryResults({
   const entries = useQuery({
     queryKey: ["admin", "backup-discovery-entries", userId, source.id, cursor],
     queryFn: ({ signal }) => backupApi.backupDiscoveryEntries(source.id, cursor, signal),
-    placeholderData: keepPreviousData,
     enabled: ready,
     retry: false,
   })
   if (!ready) return null
+  // 翻页或刷新失败时，不允许从上一页或失效缓存启动恢复。
+  const page = entries.isSuccess ? entries.data : undefined
 
   return (
     <section
@@ -75,12 +76,12 @@ export function BackupDiscoveryResults({
           </Button>
         </div>
       )}
-      {entries.data && !entries.data.items.length && (
+      {page && !page.items.length && (
         <div role="status">
           <Empty text="未发现可验证的云端备份索引" />
         </div>
       )}
-      {entries.data?.items.map((entry) => (
+      {page?.items.map((entry) => (
         <div
           key={entry.id}
           className="min-w-0 space-y-4 rounded-lg border border-border/75 bg-muted/20 p-3 @sm:p-4"
@@ -119,7 +120,7 @@ export function BackupDiscoveryResults({
           />
         </div>
       ))}
-      {(cursors.length > 1 || entries.data?.nextCursor) && (
+      {(cursors.length > 1 || page?.nextCursor) && (
         <div className="flex flex-wrap gap-2">
           <Button
             variant="outline"
@@ -132,9 +133,9 @@ export function BackupDiscoveryResults({
           </Button>
           <Button
             variant="outline"
-            disabled={!entries.data?.nextCursor || entries.isFetching}
+            disabled={!page?.nextCursor || entries.isFetching}
             onClick={() => {
-              const next = entries.data?.nextCursor
+              const next = page?.nextCursor
               if (next)
                 setCursors((current) =>
                   current[current.length - 1] === next ? current : [...current, next]

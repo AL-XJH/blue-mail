@@ -10,9 +10,7 @@ import (
 const (
 	outboxLeaseDuration    = time.Minute
 	sendQueueLeaseDuration = 15 * time.Minute
-	// 投递期间按这个间隔续租。租约 15 分钟短于大附件在慢链路上的实际投递时间，
-	// 不续租时 recoverStaleSendQueueItems 会把仍在发信的行重置成 queued 并二次
-	// 投递，收件人收到两封一模一样的邮件。
+	// Keep the SMTP worker's writeback lease current while a relay session is active.
 	sendQueueLeaseRenewalInterval = time.Minute
 )
 
@@ -71,6 +69,11 @@ func (a *App) migrateQueueLeases(ctx context.Context) error {
 		`CREATE INDEX IF NOT EXISTS idx_webhook_ready ON status_webhook_outbox(delivered_at,next_attempt_at,created_at) WHERE ` + webhookReadyWhere,
 		// 回复定位先按聊天和 Telegram 消息号精确查找，旧推送再按创建时间限定七天。
 		`CREATE INDEX IF NOT EXISTS idx_telegram_reply ON telegram_notification_outbox(user_id,chat_id,telegram_message_id,created_at DESC)`,
+		`CREATE TABLE IF NOT EXISTS telegram_reply_claims (
+			reply_hash TEXT PRIMARY KEY,
+			created_at TEXT NOT NULL
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_telegram_reply_claims_created ON telegram_reply_claims(created_at)`,
 		// Cooldown checks seek a single message even when the user has recent notifications for many others.
 		`CREATE INDEX IF NOT EXISTS idx_telegram_cooldown ON telegram_notification_outbox(user_id,message_id,created_at DESC)`,
 		`CREATE INDEX IF NOT EXISTS idx_telegram_ready ON telegram_notification_outbox(delivered_at,next_attempt_at,created_at) WHERE ` + telegramReadyWhere,
@@ -106,6 +109,11 @@ func (a *App) migrateQueueLeases(ctx context.Context) error {
 		`CREATE INDEX IF NOT EXISTS idx_local_delivery_cleanup ON local_delivery_jobs(status,updated_at) WHERE status IN ('delivered','failed')`,
 		// 诊断列表按创建时间和 ID 翻页，支持全局和指定目标两种查询。
 		`CREATE INDEX IF NOT EXISTS idx_local_delivery_history ON local_delivery_jobs(created_at,id)`,
+		`CREATE INDEX IF NOT EXISTS idx_local_delivery_updated ON local_delivery_jobs(updated_at)`,
+		`CREATE INDEX IF NOT EXISTS idx_send_queue_created ON send_queue(created_at)`,
+		`CREATE INDEX IF NOT EXISTS idx_status_outbox_created ON status_webhook_outbox(created_at)`,
+		`CREATE INDEX IF NOT EXISTS idx_telegram_outbox_created ON telegram_notification_outbox(created_at)`,
+		`CREATE INDEX IF NOT EXISTS idx_local_delivery_status_history ON local_delivery_jobs(status,created_at,id)`,
 		`CREATE INDEX IF NOT EXISTS idx_local_delivery_target_history ON local_delivery_jobs(target_mailbox_id,created_at,id)`,
 		`CREATE INDEX IF NOT EXISTS idx_local_delivery_error_history ON local_delivery_jobs(last_error,created_at,id) WHERE ` + localDeliveryHasError,
 		// 兜底收件人没有邮箱，查重时无需扫描普通邮件或其他 Message-ID 的历史副本。
@@ -114,6 +122,7 @@ func (a *App) migrateQueueLeases(ctx context.Context) error {
 		`CREATE INDEX IF NOT EXISTS idx_delivery_events_queue ON delivery_events(queue_id)`,
 		// 只维护 SMTP 永久拒收记录，管理端从索引统计，避免读取回执正文。
 		`CREATE INDEX IF NOT EXISTS idx_delivery_events_smtp_rejected ON delivery_events(queue_id) WHERE ` + smtpRejectionWhere,
+		`CREATE INDEX IF NOT EXISTS idx_telegram_miniapp_chat ON telegram_notification_settings(chat_id) WHERE ` + telegramMiniAppEligible,
 		`CREATE INDEX IF NOT EXISTS idx_telegram_miniapp_replays_created_at ON telegram_miniapp_replays(created_at)`,
 	} {
 		if _, err := a.db.ExecContext(ctx, statement); err != nil {
@@ -199,4 +208,25 @@ func (a *App) migrateSubmissionReplayGuard(ctx context.Context) error {
 		return err
 	}
 	return tx.Commit()
+}
+
+// 仅重试按原租约清空 token 的写回，不重发通知。若上次实际已提交或
+// 已由其他实例接管，再次 UPDATE 命中零行，也不能重复退还尝试次数。
+func (a *App) persistOutboxResult(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	var err error
+	var res sql.Result
+	for attempt := 0; attempt < 3; attempt++ {
+		if res, err = a.db.ExecContext(ctx, query, args...); err == nil {
+			return res, nil
+		}
+		if attempt == 2 || ctx.Err() != nil {
+			break
+		}
+		select {
+		case <-time.After(time.Duration(attempt+1) * 50 * time.Millisecond):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return nil, err
 }

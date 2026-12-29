@@ -55,7 +55,7 @@ func (a *App) handleGetQuickReply(w http.ResponseWriter, r *http.Request) {
 // Serialize quota checks and partial edits on the owning user, and recheck
 // grants and the session after the request body has finished arriving.
 func (a *App) beginQuickReplyWrite(w http.ResponseWriter, r *http.Request) (*sql.Tx, lockedSession) {
-	tx, session := a.beginAccountSessionWrite(w, r)
+	tx, session := a.beginProfileWrite(w, r)
 	if tx == nil {
 		return nil, lockedSession{}
 	}

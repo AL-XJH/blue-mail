@@ -83,10 +83,13 @@ async function waitFor(check) {
   assert.ok(check())
 }
 async function pickFile(items) {
+  await chooseFile(file(contactsToVCard(items, true)))
+}
+async function chooseFile(upload) {
   const input = dialog().querySelector("input[type=file]")
   Object.defineProperty(input, "files", {
     configurable: true,
-    value: [file(contactsToVCard(items, true))],
+    value: [upload],
   })
   await act(async () => input.dispatchEvent(new Event("change", { bubbles: true })))
 }
@@ -135,8 +138,8 @@ async function mount(t, existing = []) {
       )
     )
   )
-  await waitFor(() => button("导入 vCard") && !button("导入 vCard").disabled)
-  await click(button("导入 vCard"))
+  await waitFor(() => button("导入 vCard 或 CSV") && !button("导入 vCard 或 CSV").disabled)
+  await click(button("导入 vCard 或 CSV"))
   await waitFor(() => dialog()?.querySelector("input[type=file]"))
   return { server, client, root }
 }
@@ -144,7 +147,7 @@ async function mount(t, existing = []) {
 test("preview stays local, skips existing and newly taken addresses, and omits notes by default", async (t) => {
   const { server, client } = await mount(t, [third])
   await pickFile([first, second, third, first])
-  assert.ok(dialog().textContent.includes("可新增 2 人，已有 1 人，重复或格式不支持 1 张"))
+  assert.ok(dialog().textContent.includes("可新增 2 人，已有 1 人，重复或格式不支持 1 条"))
   assert.equal(byLabel("导入 c@example.org"), null)
   assert.equal(server.reads, 1)
   assert.deepEqual(server.writes, [])
@@ -223,4 +226,93 @@ test("closing the import on logout never sends the next contact or replaces the 
   assert.equal(server.writes.length, 1)
   assert.deepEqual(client.getQueryData(["contacts"]), { items: [record(third)] })
   assert.equal(client.getQueryState(["contacts"]).isInvalidated, false)
+})
+
+const csv = (text) => new File([text], "通讯录.CSV", { type: "text/csv" })
+
+test("CSV maps columns by header and keeps quoted notes, punctuation and embedded rows together", async () => {
+  const upload = csv(
+    "\ufeffEmail,unused,Notes,Name\r\n" +
+      ' A@Example.org ,ignore,"first, ""line""\r\nother@example.org,,,X","李,四"\r\n' +
+      "\r\nb@example.org,,,\r\n"
+  )
+  assert.deepEqual(await readContactFile(upload), {
+    items: [
+      { email: first.email, name: "李,四", note: 'first, "line"\nother@example.org,,,X' },
+      { email: second.email, name: second.email, note: "" },
+    ],
+    skipped: 0,
+  })
+  assert.deepEqual(
+    await readContactFile(csv("First Name,Last Name,E-mail Address\nA,B,a@example.org")),
+    {
+      items: [{ name: "A B", email: first.email, note: "" }],
+      skipped: 0,
+    }
+  )
+})
+
+test("CSV shares validation and conflict handling with vCard and rejects broken file structure", async () => {
+  const rows = [
+    "姓名,邮箱,备注",
+    "A,a@example.org,one",
+    "A,A@example.org,one",
+    "B,b@example.org,two",
+    "B,B@example.org,changed",
+    "C,c@-example.org,three",
+    "D\u200b,d@example.org,four",
+    "E,e@example.org," + "x".repeat(2001),
+  ]
+  assert.deepEqual(await readContactFile(csv(rows.join("\n"))), {
+    items: [{ email: first.email, name: "A", note: "one" }],
+    skipped: 6,
+  })
+  for (const bad of [
+    "Name,Note\nA,a@example.org",
+    "邮箱,Email\na@example.org,b@example.org",
+    "Name,Email,姓名\nA,a@example.org,B",
+    "Email\n\n",
+    'Email,Name\na@example.org,"open',
+    'Email,Name\na@example.org,"finished"oops',
+    'Email,Name\na@example.org,b"c',
+    "Email,Name\na@example.org,A\nb@example.org,B,C",
+    "Email,Name\na@example.org,A\nb@example.org",
+    "Email" + ",".repeat(50000),
+  ])
+    await assert.rejects(readContactFile(csv(bad)), /CSV/)
+  await assert.rejects(readContactFile(csv("Email\n" + "a@example.org\n".repeat(501))), /500/)
+  await assert.rejects(readContactFile(csv(new Uint8Array([0xff]))), /UTF-8/)
+})
+
+test("CSV preview is local, resets note consent and only saves new selected addresses once", async (t) => {
+  const { server } = await mount(t, [third])
+  assert.match(dialog().querySelector("input[type=file]").accept, /[.]csv/)
+  const upload = csv(
+    "姓名,邮箱,备注\nA,a@example.org,private\nSecond,b@example.org,two\nThird,c@example.org,three"
+  )
+  const notes = () =>
+    [...dialog().querySelectorAll("label")].find((node) => node.textContent === "同时导入备注")
+  await chooseFile(upload)
+  await click(notes())
+  assert.ok(dialog().textContent.includes("private"))
+  await chooseFile(csv("Email\na@example.org\ninvalid,extra"))
+  assert.match(dialog().querySelector('[role="alert"]').textContent, /CSV/)
+  assert.ok(button("导入已选（0）").disabled)
+  await chooseFile(upload)
+  assert.ok(!dialog().textContent.includes("private"))
+  assert.equal(byLabel("导入 c@example.org"), null)
+  assert.equal(server.reads, 1)
+  assert.deepEqual(server.writes, [])
+  await click(byLabel("导入 a@example.org"))
+  await click(button("导入已选（1）"))
+  await waitFor(() => dialog().textContent.includes("导入完成"))
+  assert.deepEqual(server.writes, [{ ...second, note: "" }])
+  await chooseFile(upload)
+  await click(notes())
+  await click(button("导入已选（1）"))
+  await waitFor(() => dialog().textContent.includes("导入完成") && button("导入已选（0）"))
+  assert.deepEqual(server.writes, [
+    { ...second, note: "" },
+    { name: "A", email: first.email, note: "private" },
+  ])
 })

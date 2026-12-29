@@ -1,8 +1,14 @@
 import React from "react"
 import ReactDOM from "react-dom/client"
-import { Mail } from "lucide-react"
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
-import { Navigate, RouterProvider, createBrowserRouter, useLocation } from "react-router-dom"
+import {
+  Navigate,
+  Outlet,
+  RouterProvider,
+  createBrowserRouter,
+  useLocation,
+  useMatch,
+} from "react-router-dom"
 import { getInitialLanguage, translateUiText } from "@/lib/language"
 import {
   IndexedQueryCache,
@@ -91,20 +97,15 @@ function lazyPage(element: React.ReactNode) {
           aria-busy="true"
           className="grid min-h-dvh place-items-center px-4 py-8"
         >
-          <div className="grid w-full max-w-44 justify-items-center gap-3 rounded-xl border bg-card p-5 text-center shadow-[var(--panel-shadow)]">
-            <div
-              aria-hidden="true"
-              className="grid size-12 place-items-center rounded-lg border border-brand/30 bg-brand-soft text-brand-strong"
-            >
-              <Mail className="size-5" strokeWidth={1.75} />
-            </div>
-            <div className="flex items-center gap-2 text-sm font-medium text-muted-foreground">
-              <span
-                aria-hidden="true"
-                className="size-3.5 rounded-[50%] border-2 border-brand/30 border-t-brand motion-safe:animate-spin"
-              />
+          <div className="grid w-full max-w-48 justify-items-center gap-3 rounded-xl border bg-card p-6 text-center shadow-[var(--panel-shadow)]">
+            <img src="/blue-mail-logo.svg" alt="" className="size-12" />
+            <span className="text-sm font-medium leading-5 text-card-foreground">
               {translateUiText("加载中…", getInitialLanguage())}
-            </div>
+            </span>
+            <span
+              aria-hidden="true"
+              className="route-loading-track h-1 w-full overflow-hidden rounded-full bg-stats-track"
+            />
           </div>
         </div>
       }
@@ -118,6 +119,16 @@ function lazyPage(element: React.ReactNode) {
 function RedirectToRoot() {
   const location = useLocation()
   return <Navigate to={{ pathname: "/", search: location.search, hash: location.hash }} replace />
+}
+
+function AppLayout() {
+  const miniApp = useMatch("/tg")
+  return (
+    <>
+      {!miniApp && window.top === window && <PwaStatus production={import.meta.env.PROD} />}
+      <Outlet />
+    </>
+  )
 }
 
 const queryClient = new QueryClient({
@@ -138,8 +149,9 @@ persistQueryCache(queryClient)
 setUnauthorizedHandler(() => clearAccountCache(queryClient, "registration"))
 const router = createBrowserRouter([
   {
-    // 无路径的父路由兜住子路由的渲染错误：懒加载分块失效时
+    // 无路径的父路由挂载全局状态并兜住子路由的渲染错误：懒加载分块失效时
     // React Router 默认会显示英文错误页，用户没有任何恢复入口。
+    element: <AppLayout />,
     errorElement: <RouteErrorPage />,
     children: [
       { path: "/login", element: lazyPage(<LoginPage />) },

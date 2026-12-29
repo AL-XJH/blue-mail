@@ -2,7 +2,11 @@ import * as React from "react"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { RefreshCcw, TriangleAlert } from "lucide-react"
 import { backupApi } from "@/lib/backup-api"
-import type { BackupMaintenanceStatus, BackupUploadJob } from "@/lib/api-types"
+import type {
+  BackupMaintenancePlans,
+  BackupMaintenanceStatus,
+  BackupUploadJob,
+} from "@/lib/api-types"
 import { formatDateTime } from "@/lib/utils"
 import {
   forgetAttempt,
@@ -300,33 +304,62 @@ export function BackupMaintenancePanel({
   const client = useQueryClient()
   const id = React.useId()
   const [open, setOpen] = React.useState(false)
-  const [planId, setPlanId] = React.useState("")
+  const [review, setReview] = React.useState<{
+    sourceId: string
+    plan: BackupMaintenancePlans["items"][number]
+  } | null>(null)
   const [confirmed, setConfirmed] = React.useState(false)
   const [quarantineConfirmed, setQuarantineConfirmed] = React.useState(false)
   const [error, setError] = React.useState("")
   const [submitting, setSubmitting] = React.useState(false)
   const busy = React.useRef(false)
   const [attempt, setAttempt] = React.useState(initialAttempt)
-  React.useEffect(() => {
-    setConfirmed(false)
-    setQuarantineConfirmed(false)
-  }, [source?.id])
+  const plansKey = ["admin", "backup-maintenance-plans", userId]
   const ready =
     source?.kind === "restore" && source.status === "succeeded" && !!source.restore?.ready
   const plans = useQuery({
-    queryKey: ["admin", "backup-maintenance-plans", userId],
+    queryKey: plansKey,
+    staleTime: 0,
     queryFn: backupApi.backupMaintenancePlans,
     enabled: !!userId && ready,
     retry: false,
   })
-  const choices = (plans.data?.available ? plans.data.items : []).filter(
+  const choices = (plans.isSuccess && plans.data.available ? plans.data.items : []).filter(
     (plan) => plan.driver === source?.restore?.manifest?.driver
   )
-  const selected = choices.find((plan) => plan.id === planId)
-  const statusKey = ["admin", "backup-maintenance-status", userId, attempt?.requestId]
+  const selected = review?.plan
+  const stale =
+    !!review &&
+    (!ready ||
+      source?.id !== review.sourceId ||
+      !choices.some(
+        (plan) =>
+          plan.id === review.plan.id &&
+          plan.templateSHA256 === review.plan.templateSHA256 &&
+          plan.queueQuarantine === review.plan.queueQuarantine &&
+          plan.driver === review.plan.driver
+      ))
+  React.useLayoutEffect(() => {
+    if (!stale || attempt) return
+    setOpen(false)
+    setReview(null)
+    setConfirmed(false)
+    setQuarantineConfirmed(false)
+  }, [stale, attempt])
+  function currentPlan() {
+    const state = client.getQueryState(plansKey)
+    return (
+      !stale &&
+      state?.status === "success" &&
+      !state.isInvalidated &&
+      state.fetchStatus === "idle" &&
+      state.data === plans.data
+    )
+  }
+  const statusKey = ["admin", "backup-maintenance-status", userId, attempt]
   const status = useQuery({
     queryKey: statusKey,
-    queryFn: () => backupApi.backupMaintenanceStatus(attempt!.statusId),
+    queryFn: () => backupApi.backupMaintenanceStatus(attempt!),
     enabled: !!userId && !!attempt && !submitting,
     retry: false,
     refetchInterval: (query) =>
@@ -347,6 +380,7 @@ export function BackupMaintenancePanel({
       !ready ||
       !source ||
       !selected ||
+      !currentPlan() ||
       !confirmed ||
       (selected.queueQuarantine && !quarantineConfirmed) ||
       tracking ||
@@ -399,6 +433,11 @@ export function BackupMaintenancePanel({
       // Match the server's opaque actor/nonce binding before sending the POST.
       const statusId = await backupMaintenanceRequestId(userId, payload.requestId)
       if (!form.isConnected || generation !== authSessionGeneration()) return
+      // 计算查询编号期间也可能刷新计划。不能把旧确认用于新模板或不同的队列隔离策略。
+      if (!currentPlan()) {
+        setError("恢复计划已变化或正在刷新，请重新核对")
+        return
+      }
       const pending = {
         requestId: payload.requestId,
         statusId,
@@ -409,11 +448,12 @@ export function BackupMaintenancePanel({
       saveAttempt(userId, pending)
       setAttempt(pending)
       requestSent = true
-      const result = await backupApi.createBackupMaintenance(payload)
+      const result = await backupApi.createBackupMaintenance(payload, pending)
       if (generation === authSessionGeneration()) {
-        client.setQueryData(
-          ["admin", "backup-maintenance-status", userId, payload.requestId],
-          result
+        // 再次打开页面可能已通过 GET 确认进度。迟到的受理回执只填充空缓存。
+        client.setQueryData<BackupMaintenanceStatus>(
+          ["admin", "backup-maintenance-status", userId, pending],
+          (current) => (current ? undefined : result)
         )
       }
     } catch (cause) {
@@ -479,10 +519,10 @@ export function BackupMaintenancePanel({
         <Label>{uiText("覆盖恢复")}</Label>
         <Button
           variant="outline"
-          disabled={!attempt && (!ready || !choices.length || plans.isFetching)}
+          disabled={!attempt && (!ready || !choices.length || plans.fetchStatus !== "idle")}
           onClick={() => {
-            if (!tracking) {
-              setPlanId(choices[0]?.id || "")
+            if (!attempt && source && choices[0]) {
+              setReview({ sourceId: source.id, plan: choices[0] })
               setConfirmed(false)
               setQuarantineConfirmed(false)
               setError("")
@@ -533,9 +573,11 @@ export function BackupMaintenancePanel({
               <div className="space-y-2">
                 <Label htmlFor={`${id}-plan`}>{uiText("主机已批准的恢复计划")}</Label>
                 <Select
-                  value={planId}
+                  value={selected?.id || ""}
                   onValueChange={(value) => {
-                    setPlanId(value)
+                    const plan = choices.find((item) => item.id === value)
+                    if (!source || !plan) return
+                    setReview({ sourceId: source.id, plan })
                     setConfirmed(false)
                     setQuarantineConfirmed(false)
                   }}
@@ -624,6 +666,8 @@ export function BackupMaintenancePanel({
                   variant="destructive"
                   disabled={
                     !selected ||
+                    stale ||
+                    plans.fetchStatus !== "idle" ||
                     !confirmed ||
                     (selected.queueQuarantine && !quarantineConfirmed) ||
                     submitting

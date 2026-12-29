@@ -389,52 +389,24 @@ func (a *App) readBackupDiscoveryPages(ctx context.Context, job backupJob) ([]ba
 		return nil, errBackupRestoreSource
 	}
 	keys := make([]string, job.Discovery.Pages)
-	placeholders := make([]string, len(keys))
-	args := make([]any, len(keys))
 	for page := range keys {
 		keys[page] = backupDiscoveryPageKey(job.ID, page)
-		placeholders[page] = "?"
-		args[page] = keys[page]
 	}
-	rows, err := a.db.QueryContext(ctx, "SELECT "+keyColumnSQL(a.config().DBDriver)+",value FROM system_settings WHERE "+keyColumnSQL(a.config().DBDriver)+" IN ("+strings.Join(placeholders, ",")+")", args...)
-	if err != nil {
+	// Release the database connection before authenticating and decoding pages.
+	// system_settings has a unique key. Require the complete ordered inventory.
+	rows, err := a.readSettingValues(ctx, keys)
+	if err != nil || len(rows) != len(keys) {
 		return nil, errBackupRestoreSource
 	}
-	defer rows.Close()
 	pages := make([]backupDiscoveryPageGuard, len(keys))
-	found := make([]bool, len(keys))
-	for rows.Next() {
-		var key, raw string
-		if err := rows.Scan(&key, &raw); err != nil {
-			return nil, errBackupRestoreSource
-		}
-		page := -1
-		for index, expected := range keys {
-			if key == expected {
-				page = index
-				break
-			}
-		}
-		if page < 0 || found[page] {
-			return nil, errBackupRestoreSource
-		}
+	var decoder backupRowDecoder
+	for page, key := range keys {
+		raw, ok := rows[key]
 		var value backupDiscoveryPage
-		if err := a.backupOpen(key, raw, &value); err != nil {
-			return nil, errBackupRestoreSource
-		}
-		if !value.matches(job, page) {
+		if !ok || decoder.open(a, key, raw, &value) != nil || !value.matches(job, page) {
 			return nil, errBackupRestoreSource
 		}
 		pages[page] = backupDiscoveryPageGuard{key: key, raw: raw, value: value}
-		found[page] = true
-	}
-	if err := rows.Err(); err != nil {
-		return nil, errBackupRestoreSource
-	}
-	for _, ok := range found {
-		if !ok {
-			return nil, errBackupRestoreSource
-		}
 	}
 	return pages, nil
 }

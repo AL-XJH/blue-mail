@@ -15,7 +15,6 @@ func (a *App) cleanupCancelledTransfers(parent context.Context, lease backupLeas
 	ctx, cancel := context.WithTimeout(parent, 10*time.Second)
 	defer cancel()
 	store := &backupTransferStore{app: a, lease: lease, allowCancellation: true}
-	vault, _, vaultErr := a.loadBackupDestinationState(ctx)
 	abort := a.backupAbortTransfer
 	if abort == nil {
 		abort = storage.AbortCheckpoint
@@ -27,6 +26,9 @@ func (a *App) cleanupCancelledTransfers(parent context.Context, lease backupLeas
 		if target.Config.Type != "s3" {
 			continue
 		}
+		// A preceding abort can take seconds. Reload credentials for this
+		// destination, then verify the active lease before using them.
+		vault, _, vaultErr := a.loadBackupDestinationState(ctx)
 		state, err := store.Load(ctx, target.ID)
 		if err != nil || state == nil || state.Phase == "completed" || state.Phase == "aborted" {
 			continue
@@ -56,7 +58,13 @@ func (a *App) cleanupCancelledTransfers(parent context.Context, lease backupLeas
 				state.CleanupError = storage.CleanupErrorCode(err)
 			}
 		}
-		if err := store.Save(ctx, target.ID, *state); err != nil {
+		// Shutdown or the abort deadline can race the provider response.
+		// Only persist this outcome after cancellation. Save still fences
+		// the write against lease expiry and a replacement worker.
+		finish, stop := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		err = store.Save(finish, target.ID, *state)
+		stop()
+		if err != nil {
 			if errors.Is(err, errBackupConflict) {
 				return
 			}

@@ -2,11 +2,7 @@ import * as React from "react"
 import { Maximize, RotateCw, ZoomIn, ZoomOut } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { uiText } from "@/lib/language"
-import {
-  imagePreviewLayout,
-  imagePreviewShortcut,
-  imageDoubleClick,
-} from "@/lib/mail-image-preview"
+import { imagePreviewLayout } from "@/lib/mail-image-preview"
 import { cn } from "@/lib/utils"
 
 export function ImageAttachmentPreview({
@@ -19,7 +15,6 @@ export function ImageAttachmentPreview({
   onError: () => void
 }) {
   const viewport = React.useRef<HTMLDivElement>(null)
-  const frame = React.useRef<HTMLDivElement>(null)
   const center = React.useRef<{ x: number; y: number } | null>(null)
   const drag = React.useRef<{ x: number; y: number } | null>(null)
   const [size, setSize] = React.useState({ width: 0, height: 0 })
@@ -62,46 +57,15 @@ export function ImageAttachmentPreview({
   }, [turns, zoom])
 
   const controls = [
-    {
-      action: "zoomOut",
-      shortcut: "-",
-      label: "缩小图片",
-      icon: <ZoomOut />,
-      zoom: layout?.zoomOut,
-    },
-    { action: "zoomIn", shortcut: "+", label: "放大图片", icon: <ZoomIn />, zoom: layout?.zoomIn },
-    {
-      action: "actual",
-      shortcut: "1",
-      label: "原始大小",
-      icon: "1:1",
-      zoom: 1,
-      active: zoom === 1,
-    },
-    {
-      action: "fit",
-      shortcut: "0",
-      label: "适应窗口",
-      icon: <Maximize />,
-      zoom: null,
-      active: zoom === null,
-    },
-    { action: "rotate", shortcut: "R", label: "顺时针旋转 90°", icon: <RotateCw />, zoom },
+    { label: "缩小图片", icon: <ZoomOut />, zoom: layout?.zoomOut },
+    { label: "放大图片", icon: <ZoomIn />, zoom: layout?.zoomIn },
+    { label: "原始大小", icon: "1:1", zoom: 1, active: zoom === 1 },
+    { label: "适应窗口", icon: <Maximize />, zoom: null, active: zoom === null },
+    { label: "顺时针旋转 90°", icon: <RotateCw />, zoom, rotate: true },
   ]
   const pannable = layout && (layout.width > size.width || layout.height > size.height)
   return (
-    <div
-      className="flex h-full min-w-0 flex-col"
-      onKeyDown={(event) => {
-        if (event.defaultPrevented || !layout) return
-        const action = imagePreviewShortcut(event.nativeEvent)
-        const item = controls.find((control) => control.action === action)
-        if (!item) return
-        event.preventDefault()
-        event.stopPropagation()
-        if (action !== "rotate" || !event.repeat) changeView(item.zoom, action === "rotate")
-      }}
-    >
+    <div className="flex h-full min-w-0 flex-col">
       <div className="flex shrink-0 flex-wrap items-center justify-center gap-1 border-b bg-card p-1.5">
         {controls.map((item) => (
           <Button
@@ -113,12 +77,10 @@ export function ImageAttachmentPreview({
               "size-8 text-xs hover:bg-brand-soft hover:text-brand-strong",
               layout && item.active && "border-brand/30 bg-brand-soft text-brand-strong"
             )}
-            title={uiText("{0} ({1})", [item.label, item.shortcut])}
-            aria-keyshortcuts={item.shortcut === "+" ? "Plus =" : item.shortcut}
-
+            title={uiText(item.label)}
             aria-label={uiText(item.label)}
             disabled={!layout || item.zoom === undefined}
-            onClick={() => changeView(item.zoom, item.action === "rotate")}
+            onClick={() => changeView(item.zoom, item.rotate)}
           >
             {item.icon}
           </Button>
@@ -136,20 +98,7 @@ export function ImageAttachmentPreview({
         role="region"
         aria-label={uiText("图片预览")}
         className="flex min-h-0 flex-1 overflow-auto overscroll-contain bg-muted/60 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-brand"
-        title={uiText("双击放大或适应窗口，放大后可拖动查看")}
         style={{ cursor: pannable ? "grab" : undefined }}
-        onDoubleClick={(event) => {
-          if (!layout || !frame.current || event.button !== 0) return
-          const point = imageDoubleClick(
-            layout,
-            frame.current.getBoundingClientRect(),
-            event.clientX,
-            event.clientY
-          )
-          if (!point) return
-          center.current = point
-          setZoom(point.zoom)
-        }}
         onPointerDown={(event) => {
           if (!pannable || event.pointerType !== "mouse" || event.button !== 0) return
           const node = event.currentTarget
@@ -166,13 +115,8 @@ export function ImageAttachmentPreview({
         }}
       >
         <div
-          ref={frame}
           className="relative m-auto shrink-0 overflow-hidden bg-card bg-[repeating-conic-gradient(hsl(var(--foreground)/0.08)_0_25%,transparent_0_50%)] bg-size-[16px_16px] shadow-[var(--panel-shadow)] ring-1 ring-foreground/10"
-          style={{
-            width: layout?.width ?? 0,
-            height: layout?.height ?? 0,
-            cursor: !pannable ? "zoom-in" : undefined,
-          }}
+          style={{ width: layout?.width ?? 0, height: layout?.height ?? 0 }}
         >
           <img
             src={url}

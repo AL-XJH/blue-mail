@@ -82,6 +82,7 @@ type App struct {
 	policy                         *HTMLPolicy
 	workerCancel                   context.CancelFunc
 	workerWG                       sync.WaitGroup
+	stopWorkersOnce                sync.Once
 	health                         *appHealthState
 	maildirHealth                  *maildirSyncHealthTracker
 	maildirSyncMu                  sync.Mutex
@@ -225,8 +226,10 @@ func New(cfg Config, logger *slog.Logger) (*App, error) {
 		return nil, err
 	}
 	a.warnMailboxLocalPartsWithRecipientDelimiter(context.Background())
+	var active *nativeRestoreMarker
 	if cfg.DBDriver != databaseDriverSQLite {
-		if err := checkNativeRestoreActivation(context.Background(), db, cfg.DBDriver, cfg.DataDir, cfg.MaildirRoot); err != nil {
+		active, err = validatedNativeActivation(context.Background(), db, cfg.DBDriver, cfg.DataDir, cfg.MaildirRoot)
+		if err != nil {
 			db.Close()
 			return nil, err
 		}
@@ -242,6 +245,12 @@ func New(cfg Config, logger *slog.Logger) (*App, error) {
 	if err := a.loadPersistedSystemSettings(context.Background()); err != nil {
 		db.Close()
 		return nil, err
+	}
+	// A concurrent settings write may have committed after the activation
+	// snapshot. Check the actual root workers will use before starting them.
+	if active != nil && a.config().MaildirRoot != active.Plan.RuntimeMailRoot {
+		db.Close()
+		return nil, errNativeDatabaseBackup
 	}
 	if err := a.sealPersistedSettingSecrets(context.Background()); err != nil {
 		db.Close()
@@ -308,6 +317,13 @@ func (a *App) Close() error {
 	if a == nil || a.db == nil {
 		return nil
 	}
+	// Concurrent callers must not close the pool while another caller
+	// is settling a restore that never reached the worker.
+	a.stopWorkersOnce.Do(a.stopWorkers)
+	return a.db.Close()
+}
+
+func (a *App) stopWorkers() {
 	a.backupRestoreMu.Lock()
 	a.backupRestoreClosed = true
 	a.backupRestoreMu.Unlock()
@@ -321,20 +337,14 @@ func (a *App) Close() error {
 		a.workerWG.Wait()
 		close(done)
 	}()
+	timeout := time.NewTimer(15 * time.Second)
+	defer timeout.Stop()
+	a.drainBackupRestores()
 	select {
 	case <-done:
-	case <-time.After(15 * time.Second):
+	case <-timeout.C:
 		a.log.Warn("timed out waiting for background workers to stop", "timeout", "15s")
 	}
-	for a.backupRestoreRequests != nil {
-		select {
-		case execution := <-a.backupRestoreRequests:
-			execution.clearSecrets()
-		default:
-			return a.db.Close()
-		}
-	}
-	return a.db.Close()
 }
 
 func (a *App) configureSQLite(ctx context.Context) error {
@@ -558,6 +568,7 @@ func (a *App) migrate(ctx context.Context) error {
 			UNIQUE(domain_id, local_part)
 		)`,
 		"CREATE INDEX IF NOT EXISTS " + mailboxDomainIndex,
+		"CREATE INDEX IF NOT EXISTS " + mailboxActiveIndex,
 		"CREATE INDEX IF NOT EXISTS " + mailboxUserIndex,
 		`CREATE TABLE IF NOT EXISTS mailbox_shares (
 			id TEXT PRIMARY KEY,
@@ -2888,7 +2899,7 @@ body:has(> .bm-welcome:only-child) { background-color: transparent; }
   background-color: #eef4fc;
   background-color: light-dark(#eef4fc, #111b2b);
   padding: .75rem;
-  padding: clamp(.5rem, 4vw, 2rem);
+  padding: clamp(.5rem, 4vw, 2rem) clamp(6px, 3vw, 2rem);
   color: #344762;
   color: light-dark(#344762, #dbe6f5);
   font: 1rem/1.65 system-ui, sans-serif;
@@ -2896,7 +2907,7 @@ body:has(> .bm-welcome:only-child) { background-color: transparent; }
 }
 .bm-welcome-card {
   box-sizing: border-box; max-width: 34rem; margin: 0 auto; padding: 1rem;
-  padding: clamp(.75rem, 5vw, 2rem) clamp(.625rem, 4vw, 2rem);
+  padding: clamp(.75rem, 5vw, 2rem) clamp(8px, 4vw, 2rem);
   background-color: #fff;
   background-color: light-dark(#fff, #19263a);
   border: 1px solid #d7e2f0; border-color: light-dark(#d7e2f0, #3b506d);
@@ -2939,18 +2950,28 @@ body:has(> .bm-welcome:only-child) { background-color: transparent; }
   color: #773c0d; color: light-dark(#773c0d, #ffc98f);
 }
 .bm-welcome ol {
-  margin: 1.125em 0 0; padding: .125em 0 0 1.375em;
-  border-top: 1px solid #d7e2f0; border-top-color: light-dark(#d7e2f0, #3b506d);
+  margin: 1em 0 0;
+  padding: 0 0 0 1.3em;
 }
-.bm-welcome li { padding: .625em 0 .625em .1875em; }
-.bm-welcome li + li {
-  border-top: 1px solid #d7e2f0; border-color: light-dark(#d7e2f0, #3b506d);
-  line-height: 1.9;
-  padding-bottom: .125em;
+.bm-welcome li {
+  padding: .45em clamp(4px, 1.5vw, .75em);
+  border: 1px solid #d7e2f0;
+  border-color: light-dark(#d7e2f0, #3b506d);
+  border-radius: .5em;
+  background-color: #f6f9fd;
+  background-color: light-dark(#f6f9fd, #152235);
 }
+.bm-welcome li:first-child {
+  border-color: #e8c694;
+  border-color: light-dark(#e8c694, #866241);
+  background-color: #fff7e9;
+  background-color: light-dark(#fff7e9, #34271d);
+}
+.bm-welcome li:first-child::marker { color: #773c0d; color: light-dark(#773c0d, #ffc98f); }
+.bm-welcome li + li { margin-top: .5em; line-height: 1.75; }
 .bm-welcome abbr {
   font-size: .875em; letter-spacing: .015em;
-  padding: .15em .3em; border-radius: .375em;
+  padding: .1em .25em; border-radius: .3em;
   box-decoration-break: clone;
   text-decoration: underline dotted; text-underline-offset: .2em;
   cursor: help;

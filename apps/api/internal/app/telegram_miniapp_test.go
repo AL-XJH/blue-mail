@@ -198,3 +198,82 @@ func TestTelegramMiniAppRejects2FAAndReplay(t *testing.T) {
 		t.Fatalf("replayed initData with alternate encoding code=%d, want 401", replayCode)
 	}
 }
+
+func seedTelegramMiniAppCandidates(tb testing.TB, a *App, n int) {
+	tb.Helper()
+	stamp := queueTimestamp(a.now())
+	if _, err := a.db.Exec(`WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<?)
+ INSERT INTO users(id,email,display_name,role,password_hash,created_at,updated_at)
+ SELECT 'candidate-'||i,'candidate-'||i||'@example.test','','user','',?,? FROM seq`, n, stamp, stamp); err != nil {
+		tb.Fatal(err)
+	}
+	if _, err := a.db.Exec(`INSERT INTO telegram_notification_settings(user_id,bot_token_ciphertext,chat_id,enabled,created_at,updated_at)
+ SELECT id,CASE WHEN id='candidate-2' THEN '' ELSE 'fixture' END,
+ CASE WHEN id IN ('candidate-1','candidate-2','candidate-3','candidate-4') THEN '123' ELSE '9'||substr(id,11) END,
+ id<>'candidate-1',?,? FROM users WHERE id LIKE 'candidate-%'`, stamp, stamp); err != nil {
+		tb.Fatal(err)
+	}
+}
+
+func countTelegramMiniAppCandidates(tb testing.TB, a *App, chat string) int {
+	tb.Helper()
+	rows, err := a.db.QueryContext(tb.Context(), telegramMiniAppCandidatesSQL, chat)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	defer rows.Close()
+	var count int
+	for rows.Next() {
+		var user, ciphertext, id string
+		if err := rows.Scan(&user, &ciphertext, &id); err != nil {
+			tb.Fatal(err)
+		}
+		if id != chat || ciphertext == "" || user == "candidate-1" {
+			tb.Fatal("ineligible binding")
+		}
+		count++
+	}
+	if err := rows.Err(); err != nil {
+		tb.Fatal(err)
+	}
+	return count
+}
+
+func BenchmarkTelegramMiniAppCandidates(b *testing.B) {
+	a := benchNewApp(b)
+	calls := countDeliverySQL(b, a)
+	seedTelegramMiniAppCandidates(b, a, 30000)
+	for _, tc := range []struct {
+		name, chat string
+		want       int
+	}{{"shared", "123", 2}, {"missing", "456", 0}} {
+		b.Run(tc.name, func(b *testing.B) {
+			calls.Store(0)
+			for b.Loop() {
+				if got := countTelegramMiniAppCandidates(b, a, tc.chat); got != tc.want {
+					b.Fatalf("candidates=%d", got)
+				}
+			}
+			b.ReportMetric(float64(calls.Load())/float64(b.N), "sql/op")
+		})
+	}
+}
+
+func TestTelegramMiniAppCandidateIndex(t *testing.T) {
+	a := newTelegramTestApp(t)
+	stopTestWorkers(a)
+	seedTelegramMiniAppCandidates(t, a, 10)
+	if got := countTelegramMiniAppCandidates(t, a, "123"); got != 2 {
+		t.Fatalf("shared chat candidates=%d", got)
+	}
+	if _, err := a.db.Exec("UPDATE telegram_notification_settings SET enabled=0 WHERE user_id='candidate-3'"); err != nil {
+		t.Fatal(err)
+	}
+	if got := countTelegramMiniAppCandidates(t, a, "123"); got != 1 {
+		t.Fatalf("candidates after disable=%d", got)
+	}
+	plan := adminDeliveryQueuePlan(t, a, telegramMiniAppCandidatesSQL, "123")
+	if !strings.Contains(plan, "idx_telegram_miniapp_chat (chat_id=?)") {
+		t.Fatalf("candidate plan=%s", plan)
+	}
+}

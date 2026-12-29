@@ -8,11 +8,7 @@ import { runInNewContext } from "node:vm"
 const origin = "https://mail.example"
 const assets = new URL("../../public/", import.meta.url)
 const paths = [
-  "/apple-touch-icon.png",
-  "/icon-192.png",
-  "/icon-512.png",
   "/manifest.webmanifest",
-  "/maskable-512.png",
   "/offline.html",
   "/offline.js",
   "/pwa-192.png",
@@ -166,18 +162,14 @@ function offlineDocument(type: string, responses: (number | "hang")[], onLine = 
   function listen(name: string, callback: () => void) {
     actions[name] = callback
   }
-  const retry = { checked: false }
   const document = {
     hidden: false,
     addEventListener: listen,
-    querySelector: (selector: string) =>
-      selector === "input"
-        ? retry
-        : {
-            addEventListener: (_name: string, handler: (event: object) => void) => {
-              actions.click = () => handler({ preventDefault() {} })
-            },
-          },
+    querySelector: () => ({
+      addEventListener: (_name: string, handler: (event: object) => void) => {
+        actions.click = () => handler({ preventDefault() {} })
+      },
+    }),
   }
   runInNewContext(readFileSync(new URL("offline.js", assets), "utf8"), {
     AbortController,
@@ -213,7 +205,7 @@ function offlineDocument(type: string, responses: (number | "hang")[], onLine = 
     }
     await new Promise((resolve) => setImmediate(resolve))
   }
-  return { retry, actions, probes, reloads: () => reloads, tick, document, navigator, timers }
+  return { actions, probes, reloads: () => reloads, tick, document, navigator, timers }
 }
 
 test("offline document recovers when the browser never reports a connection change", async () => {
@@ -249,19 +241,8 @@ test("offline retry stays bounded, never loops on reload and still accepts a cli
   assert.equal(offline.reloads(), 1)
 })
 
-test("reconnecting waits for consent on the offline page", async () => {
-  const page = offlineDocument("reload", [200], false)
-  page.navigator.onLine = true
-  page.actions.online()
-  page.actions.visibilitychange()
-  await page.tick()
-  assert.equal(page.probes.length, 0)
-  assert.equal(page.reloads(), 0)
-})
-
 test("online waits for the site, retries a stalled probe and recovers without another event", async () => {
   const page = offlineDocument("reload", [503, "hang", 200], false)
-  page.retry.checked = true
   page.navigator.onLine = true
   page.actions.online()
   await new Promise((resolve) => setImmediate(resolve))

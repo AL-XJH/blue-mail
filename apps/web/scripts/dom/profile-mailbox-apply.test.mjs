@@ -15,7 +15,7 @@ const { api } = await import("@/lib/api")
 
 after(() => window.close())
 
-test("an offline mailbox application fails immediately and is never replayed on reconnect", async (t) => {
+async function setup(t) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false, staleTime: 60000 } },
   })
@@ -57,6 +57,11 @@ test("an offline mailbox application fails immediately and is never replayed on 
   assert.ok(button("申请邮箱"))
   await click(button("申请邮箱"))
   await input(document.querySelector("[role=dialog] input[name=localPart]"), "newbox")
+  return { client, request }
+}
+
+test("an offline mailbox application fails immediately and is never replayed on reconnect", async (t) => {
+  const { request } = await setup(t)
   onlineManager.setOnline(false)
   await click(button("申请"))
   for (let i = 0; i < 40 && request.mock.callCount() === 0; i++) await act(async () => delay(10))
@@ -69,4 +74,58 @@ test("an offline mailbox application fails immediately and is never replayed on 
   onlineManager.setOnline(true)
   await act(async () => delay(30))
   assert.equal(request.mock.callCount(), 1)
+})
+
+test("a removed application domain requires a new selection and keeps the local part", async (t) => {
+  const { client, request } = await setup(t)
+  await act(async () => {
+    client.setQueryData(["mailbox-apply-options"], {
+      enabled: true, domains: [{ id: "other", name: "other.org" }],
+    })
+    await delay(25)
+  })
+  assert.ok(button("申请").disabled)
+  assert.equal(document.querySelector("[role=dialog] input[name=localPart]").value, "newbox")
+  assert.ok(document.querySelector('[role=dialog] [role=alert]'))
+  await click(button("申请"))
+  assert.equal(request.mock.callCount(), 0)
+  await click(button("取消"))
+  await click(button("申请邮箱"))
+  assert.equal(button("申请").disabled, false)
+  await input(document.querySelector("[role=dialog] input[name=localPart]"), "next")
+  await click(button("申请"))
+  assert.equal(request.mock.calls[0].arguments[0].domainId, "other")
+})
+
+test("a stale application cannot dispatch after a domain rename or account switch", async (t) => {
+  const { client, request } = await setup(t)
+  const { startAuthSession } = await import("@/lib/auth-session")
+  await act(async () => {
+    button("申请").click()
+    client.setQueryData(["mailbox-apply-options"], {
+      enabled: true, domains: [{ id: "domain", name: "changed.org" }],
+    })
+    await delay(20)
+  })
+  assert.equal(request.mock.callCount(), 0)
+  await click(button("取消"))
+  await click(button("申请邮箱"))
+  await input(document.querySelector("[role=dialog] input[name=localPart]"), "second")
+  await act(async () => {
+    button("申请").click()
+    startAuthSession(client)
+  })
+  assert.equal(request.mock.callCount(), 0)
+})
+
+test("a lost mailbox creation receipt refreshes options and quota without replaying the request", async (t) => {
+  const { request } = await setup(t)
+  const reads = api.mailboxApplyOptions.mock.callCount()
+  const checks = api.me.mock.callCount()
+  await click(button("申请"))
+  await act(async () => delay(25))
+  assert.equal(request.mock.callCount(), 1)
+  assert.equal(api.mailboxApplyOptions.mock.callCount(), reads + 1)
+  assert.equal(api.me.mock.callCount(), checks + 1)
+  assert.equal(document.querySelector("[role=dialog] input[name=localPart]").value, "newbox")
 })

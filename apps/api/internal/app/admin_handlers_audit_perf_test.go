@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -164,4 +165,43 @@ func TestAdminSendAuditMixedPrecisionPages(t *testing.T) {
 		t.Fatal("unexpected trailing cursor")
 	}
 	page("2", "cb")
+}
+
+func TestAdminSendAuditOffsetAcrossSeconds(t *testing.T) {
+	a, user, _ := seedQueuePage(t, 1, 32)
+	_, err := a.db.Exec(`WITH RECURSIVE seq(n) AS (VALUES(0) UNION ALL SELECT n+1 FROM seq WHERE n<76)
+ INSERT INTO send_audit_events(id,queue_id,source,event,status,created_at)
+ SELECT printf('audit-%03d',n),'entry-000001','webmail','queued','queued',
+ printf('2026-01-01T00:00:%02d',n/11)||CASE n%4 WHEN 0 THEN 'Z' WHEN 1 THEN '.2Z' WHEN 2 THEN '.200000000Z' ELSE '.000000001Z' END FROM seq`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reads := countMailQueries(t, a)
+	read := func(q string) sendAuditPage {
+		t.Helper()
+		w := httptest.NewRecorder()
+		reads.Store(0)
+		a.handleAdminSendAudit(w, benchHandlerReq(t, user, "/api/admin/send-audit?"+q))
+		var page sendAuditPage
+		if w.Code != 200 || reads.Load() != 1 || json.Unmarshal(w.Body.Bytes(), &page) != nil {
+			t.Fatalf("%s status=%d queries=%d", q, w.Code, reads.Load())
+		}
+		return page
+	}
+	all := read("limit=100").Items
+	if len(all) != 77 {
+		t.Fatal(len(all))
+	}
+	for _, offset := range []int{8, 11, 21, 33, 56, 69, 70, 76, 77, 10000} {
+		page := read("limit=7&cursor=" + strconv.Itoa(offset))
+		want := all[min(offset, len(all)):min(offset+7, len(all))]
+		if len(page.Items) != len(want) || (page.NextCursor != "") != (offset+7 < len(all)) {
+			t.Fatalf("offset=%d count=%d", offset, len(page.Items))
+		}
+		for i, item := range want {
+			if item.ID != page.Items[i].ID {
+				t.Fatalf("offset=%d index=%d got=%s want=%s", offset, i, page.Items[i].ID, item.ID)
+			}
+		}
+	}
 }

@@ -395,8 +395,9 @@ func validatedNativeActivation(ctx context.Context, db backupSnapshotQuery, driv
 	// from one statement snapshot so the checks cannot straddle that commit.
 	lookup := " FROM system_settings WHERE " + key + "=?"
 	var pending bool
-	var raw sql.NullString
-	if err := db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1"+lookup+"),(SELECT value"+lookup+")", nativeRestorePendingKey, nativeRestoreActiveKey).Scan(&pending, &raw); err != nil {
+	var raw, mailRoot sql.NullString
+	if err := db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1"+lookup+"),(SELECT value"+lookup+"),(SELECT value"+lookup+")",
+		nativeRestorePendingKey, nativeRestoreActiveKey, "maildirRoot").Scan(&pending, &raw, &mailRoot); err != nil {
 		return nil, errNativeDatabaseBackup
 	}
 	if pending {
@@ -407,6 +408,9 @@ func validatedNativeActivation(ctx context.Context, db backupSnapshotQuery, driv
 			return nil, errNativeDatabaseBackup
 		}
 		return nil, nil
+	}
+	if err := checkRestoreActivation(roots[0]); err != nil {
+		return nil, err
 	}
 	planBytes, planErr := nativeFileBytes(filepath.Join(roots[0], "restore-install-plan.json"), 32<<10)
 	if !raw.Valid {
@@ -419,13 +423,17 @@ func validatedNativeActivation(ctx context.Context, db backupSnapshotQuery, driv
 	if err != nil || planErr != nil || active.Phase != "active" || active.Plan == nil || !sameNativePlan(active, active.Plan.Targets) || active.Plan.RuntimeDataRoot != roots[0] || active.Plan.RuntimeMailRoot != roots[1] {
 		return nil, errNativeDatabaseBackup
 	}
-	digest := sha256.Sum256(planBytes)
-	if hex.EncodeToString(digest[:]) != active.PlanSHA256 {
-		return nil, errNativeDatabaseBackup
-	}
-	var plan NativeInstallationPlan
-	if json.Unmarshal(planBytes, &plan) != nil || !reflect.DeepEqual(&plan, active.Plan) {
+	if mailRoot.Valid && mailRoot.String != active.Plan.RuntimeMailRoot || !active.matchesInstalledPlan(planBytes) {
 		return nil, errNativeDatabaseBackup
 	}
 	return &active, nil
+}
+
+// The digest binds the file to the journal. The embedded plan must also
+// match before activation clears the guard and whenever services start.
+func (marker nativeRestoreMarker) matchesInstalledPlan(data []byte) bool {
+	digest := sha256.Sum256(data)
+	var plan NativeInstallationPlan
+	return hex.EncodeToString(digest[:]) == marker.PlanSHA256 &&
+		json.Unmarshal(data, &plan) == nil && reflect.DeepEqual(&plan, marker.Plan)
 }

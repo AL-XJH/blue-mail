@@ -85,7 +85,7 @@ test("admin message searches with equivalent whitespace reuse the same query", a
   assert.deepEqual(calls, [{}, { q: "sample" }])
 })
 
-const { api } = await import("@/lib/api")
+const { adminApi } = await import("@/lib/admin-api")
 for (const [section, method, dateField] of [
   [AdminMessagesSection, "adminMessages", "receivedAt"],
   [AdminSendAuditSection, "adminSendAudit", "createdAt"],
@@ -108,7 +108,7 @@ for (const [section, method, dateField] of [
         return date
       },
     }))
-    const query = t.mock.method(api, method, async ({ cursor }) =>
+    const query = t.mock.method(adminApi, method, async ({ cursor }) =>
       cursor ? { items: [row("latest-page")] } : { items: history, nextCursor: "next" }
     )
     const { advance } = await mount(t, section)

@@ -95,3 +95,93 @@ test("default dialogs leave room for the close control and wrap long titles", as
     await page.close()
   }
 })
+
+test("long notices scroll within the viewport and keep close separate from opening mail", async (t) => {
+  const open = await visualFixture(
+    t,
+    `
+    import { Toaster } from "/src/components/ui/toaster.tsx"
+    import { toast } from "/src/hooks/use-toast.ts"
+    document.documentElement.classList.toggle("dark", matchMedia("(prefers-color-scheme: dark)").matches)
+    createRoot(document.getElementById("root")).render(h(Toaster))
+    window.notify = () => toast({
+      title: "Delivery report",
+      description: "LongUnbrokenDetail".repeat(80) + "end",
+      duration: Infinity,
+      variant: "destructive",
+      onClick() { document.title = "Opened" }
+    })
+  `
+  )
+  for (const offline of [false, true]) {
+    const page = await open({
+      viewport: { width: 320, height: 400 },
+      hasTouch: true,
+      colorScheme: offline ? "dark" : "light",
+    })
+    if (offline) await page.route("**/ui/toast.tsx*", (route) => route.abort())
+    await page.waitForFunction(() => Boolean(window.notify))
+    await page.evaluate(() => { window.notify() })
+    const card = page.locator("li").filter({ hasText: "Delivery report" })
+    const close = card.getByRole("button", { name: "关闭" })
+    await close.waitFor()
+    assert.equal(await card.evaluate((node) => node.parentElement.tagName), offline ? "UL" : "OL")
+    const title = card.getByText("Delivery report", { exact: true })
+    const message = title.locator("..")
+    const box = await card.boundingBox()
+    const initial = await close.boundingBox()
+    assert.ok(box.y >= 0 && box.y + box.height <= 400)
+    assert.ok((await title.boundingBox()).y > box.y)
+    assert.ok(await message.evaluate((node) =>
+      node.scrollWidth <= node.clientWidth && node.scrollHeight > node.clientHeight
+    ))
+    const { x, y, height } = await message.boundingBox()
+    const session = await page.context().newCDPSession(page)
+    for (const [type, offset] of [["touchStart", 0], ["touchMove", 50], ["touchMove", 100], ["touchEnd", 100]]) {
+      const touchPoints = type === "touchEnd" ? [] : [{ x: x + 10, y: y + height - 10 - offset }]
+      await session.send("Input.dispatchTouchEvent", { type, touchPoints })
+    }
+    await page.waitForFunction((node) => node.scrollTop > 0, await message.elementHandle())
+    await message.evaluate((node) => { node.scrollTop = node.scrollHeight })
+    assert.ok(await message.evaluate((node) =>
+      node.lastElementChild.getBoundingClientRect().bottom <= node.getBoundingClientRect().bottom + 1
+    ))
+    assert.deepEqual(await close.boundingBox(), initial)
+    await close.press("Enter")
+    await card.waitFor({ state: "hidden" })
+    assert.notEqual(await page.title(), "Opened")
+    await page.close()
+  }
+})
+
+test("directory search commits only once even if a second key arrives during dialog exit", async (t) => {
+  const open = await visualFixture(t,
+    `
+    import { useState } from "react"
+    import { DirectorySelect } from "/src/components/ui/directory-select.tsx"
+    const items = Array.from({ length: 120 }, (_, i) => ({ id: "box-" + i }))
+    window.edits = []
+    function Form() {
+      const [value, setValue] = useState("box-0")
+      return h("form", { onChange: (e) => window.edits.push(e.target.value) },
+        h(DirectorySelect, { items, value, itemLabel: (item) => item.id, onValueChange: setValue }))
+    }
+    createRoot(document.getElementById("root")).render(h(Form))
+    `
+  )
+  const page = await open({ reducedMotion: "no-preference" })
+  await page.addStyleTag({ content: '[role="dialog"][data-state="closed"] { animation-duration: 4s !important }' })
+  await page.getByRole("button", { name: "搜索选项" }).click()
+  const input = page.getByRole("searchbox")
+  await input.fill("box-11")
+  await input.press("ArrowDown")
+  await page.keyboard.press("Enter")
+  const closing = page.locator('[role="dialog"][data-state="closed"]')
+  await closing.waitFor({ state: "attached" })
+  await page.keyboard.press("ArrowDown")
+  await page.keyboard.press("Enter")
+  await closing.evaluate((node) => node.getAnimations().forEach((animation) => animation.finish()))
+  await closing.waitFor({ state: "detached" })
+  assert.deepEqual(await page.evaluate(() => window.edits), ["box-11"])
+  assert.equal(await page.getByRole("combobox").textContent(), "box-11")
+})

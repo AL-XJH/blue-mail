@@ -85,3 +85,62 @@ func TestMailboxCreationRechecksOwnerAndAuthority(t *testing.T) {
 		})
 	}
 }
+
+func TestMailboxCreationRollsBackIncompleteState(t *testing.T) {
+	a, admin, user, owner, domain := setupQuotaTest(t)
+	api := &testClient{t: t, server: admin.server, bearer: createTestAPITokenWithScopes(t, admin, "create", []string{"mailboxes:write"})}
+	type state struct{ users, boxes, folders, events, total int }
+	read := func() state {
+		t.Helper()
+		var s state
+		err := a.db.QueryRow(`SELECT (SELECT COUNT(*) FROM users), (SELECT COUNT(*) FROM mailboxes),
+    (SELECT COUNT(*) FROM folders), (SELECT COUNT(*) FROM mailbox_creation_events),
+    (SELECT SUM(mailboxes_created_total) FROM users)`).Scan(&s.users, &s.boxes, &s.folders, &s.events, &s.total)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	for _, tc := range []struct {
+		client               *testClient
+		path, local, trigger string
+	}{
+		{user, "/api/me/mailboxes/apply", "applybox", "AFTER INSERT ON mailboxes BEGIN UPDATE mailboxes SET quota_mb='invalid' WHERE id=NEW.id; END"},
+		{admin, "/api/admin/mailboxes", "panelbox", "BEFORE INSERT ON folders WHEN NEW.role='sent' BEGIN SELECT RAISE(IGNORE); END"},
+		{api, "/api/open/v1/mailboxes", "openbox", "BEFORE INSERT ON mailbox_creation_events BEGIN SELECT RAISE(IGNORE); END"},
+		{api, "/api/open/v1/mailboxes", "renamedbox", "AFTER INSERT ON mailboxes BEGIN UPDATE mailboxes SET display_name='changed' WHERE id=NEW.id; END"},
+	} {
+		t.Run(tc.local, func(t *testing.T) {
+			payload := map[string]string{"domainId": domain.ID, "localPart": tc.local}
+			switch tc.client {
+			case admin:
+				payload["userId"] = owner.ID
+			case api:
+				payload["password"] = randomToken() + "Az7!"
+			}
+			before := read()
+			if _, err := a.db.Exec("CREATE TRIGGER incomplete_create " + tc.trigger); err != nil {
+				t.Fatal(err)
+			}
+			code := tc.client.do("POST", tc.path, payload, nil)
+			if _, err := a.db.Exec("DROP TRIGGER incomplete_create"); err != nil {
+				t.Fatal(err)
+			}
+			if after := read(); code != 500 || after != before {
+				t.Fatalf("status=%d before=%+v after=%+v", code, before, after)
+			}
+			var saved Mailbox
+			if code := tc.client.do("POST", tc.path, payload, &saved); code != 201 || saved.ID == "" || saved.Address != tc.local+"@"+domain.Name || saved.DisplayName != saved.Address || saved.UserEmail == "" {
+				t.Fatalf("retry status=%d or inconsistent mailbox response", code)
+			}
+			before.users += boolInt(tc.client == api)
+			before.boxes++
+			before.folders += len(defaultFolderDefs())
+			before.events++
+			before.total++
+			if after := read(); after != before {
+				t.Fatalf("retry state=%+v want=%+v", after, before)
+			}
+		})
+	}
+}

@@ -1,8 +1,10 @@
 package app
 
 import (
+	"math"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -143,5 +145,41 @@ func TestSettingsSaveRechecksAuthorization(t *testing.T) {
 				t.Fatalf("rejected save changed the database or running configuration, err=%v", err)
 			}
 		})
+	}
+}
+
+func TestSettingsRejectOverflowingIntervals(t *testing.T) {
+	a, admin, _ := newAdminPaginationTest(t)
+	const path = "/api/admin/settings"
+	good := map[string]int{"maildirScanSeconds": 12, "externalImapSyncSeconds": 64, "mailRefreshSeconds": 15}
+	if code := admin.do("POST", path, good, nil); code != 200 {
+		t.Fatal(code)
+	}
+	for key := range good {
+		if strconv.IntSize == 32 && key != "mailRefreshSeconds" {
+			continue // all int32 seconds fit in time.Duration
+		}
+		if code := admin.do("POST", path, map[string]int{key: math.MaxInt}, nil); code != 400 {
+			t.Errorf("%s returned %d", key, code)
+		}
+	}
+	if err := a.loadPersistedSystemSettings(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	var public PublicSettings
+	if code := admin.do("GET", "/api/public/settings", nil, &public); code != 200 || public.MailRefreshMs != 15000 ||
+		a.maildirScanInterval() != 12*time.Second || a.externalIMAPSyncInterval() != 64*time.Second {
+		t.Fatalf("status=%d refresh=%d scan=%v sync=%v", code, public.MailRefreshMs, a.maildirScanInterval(), a.externalIMAPSyncInterval())
+	}
+	// Old installations can already have overflowing values on disk.
+	if _, err := a.db.Exec("UPDATE system_settings SET value=? WHERE key IN ('mailRefreshSeconds','maildirScanSeconds','externalImapSyncSeconds')", strconv.Itoa(math.MaxInt)); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.loadPersistedSystemSettings(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	cfg := a.config()
+	if cfg.MailRefreshSeconds != 30 || strconv.IntSize == 64 && (cfg.MaildirScanSeconds != defaultMaildirScanSeconds || cfg.ExternalIMAPSyncSeconds != 300) {
+		t.Error("overflowing persisted intervals were not reset to defaults")
 	}
 }

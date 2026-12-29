@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -438,5 +439,111 @@ func TestBackupManualDeleteSavesConfirmationDuringRestoreFromAnotherCopy(t *test
 	registry, _, err := a.backupRegistry(ctx)
 	if err != nil || registry.Active == nil || registry.Active.ID != restoreID {
 		t.Fatal("restore lease was changed", err)
+	}
+}
+
+func seedDriveDeletionPreview(tb testing.TB, a *App) backupJob {
+	tb.Helper()
+	ctx := tb.Context()
+	entry, _, _ := backupJobFixture(tb, a)
+	a.updateConfig(func(cfg *Config) {
+		cfg.PublicBaseURL = "https://mail.example.test"
+		cfg.BackupDriveClientID = ""
+		cfg.BackupDriveClientSecret = ""
+	})
+	if err := a.saveBackupDriveClient(ctx, "0", "synthetic-client", "synthetic-value"); err != nil {
+		tb.Fatal(err)
+	}
+	client, err := a.backupDriveClient(ctx)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	_, raw, err := a.loadBackupDestinationState(ctx)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	vault := backupDestinationState{Version: 1}
+	job := backupJob{Version: 1, ID: "bkj_" + strings.Repeat("1", 32), Status: "succeeded", Artifact: entry, CreatedAt: a.now()}
+	for i := range 16 {
+		id := fmt.Sprintf("bkd_drive_%02d", i)
+		r := backupDestinationRecord{
+			Config:      storage.Destination{ID: id, Name: id, Type: "drive", Drive: &storage.DriveConfig{FolderID: id + "_folder", AccessTokenEnv: "BACKUP_DRIVE_TOKEN"}},
+			Credentials: backupCredentials{DriveClientID: client.ClientID, DriveClientGeneration: client.Generation, DriveAuthID: id + "_grant", DriveRefreshToken: id + "_synthetic"},
+		}
+		vault.Items = append(vault.Items, r)
+		job.Targets = append(job.Targets, backupTarget{ID: id, Fingerprint: backupTargetFingerprint(r)})
+		job.Results = append(job.Results, storage.Result{DestinationID: id, State: "succeeded", ObjectKey: "synthetic.age"})
+	}
+	if err := a.saveBackupDestinationState(ctx, raw, vault); err != nil {
+		tb.Fatal(err)
+	}
+	if err := a.backupCAS(ctx, a.db, backupJobPrefix+job.ID, "", job); err != nil {
+		tb.Fatal(err)
+	}
+	return job
+}
+
+func BenchmarkBackupDriveDeletionPreview(b *testing.B) {
+	a, counts := countedAdminApp(b)
+	job := seedDriveDeletionPreview(b, a)
+	*counts = adminSQLCounts{}
+	for b.Loop() {
+		_, plan, err := a.planBackupDeletion(b.Context(), job.ID)
+		if err != nil || plan.Blocked || len(plan.Copies) != 16 {
+			b.Fatal(err)
+		}
+	}
+	b.ReportMetric(float64(counts.reads)/float64(b.N), "reads/op")
+}
+
+func TestBackupDeletePreviewDriveSnapshot(t *testing.T) {
+	a, counts := countedAdminApp(t)
+	job := seedDriveDeletionPreview(t, a)
+	ctx := t.Context()
+	check := func(blocked bool) {
+		t.Helper()
+		*counts = adminSQLCounts{}
+		_, plan, err := a.planBackupDeletion(ctx, job.ID)
+		if err != nil || plan.Blocked != blocked || len(plan.Copies) != 16 || counts.reads != 1 || counts.writes != 0 {
+			t.Fatalf("blocked=%v copies=%d queries=%+v err=%v", plan.Blocked, len(plan.Copies), counts, err)
+		}
+		for _, copy := range plan.Copies {
+			if (copy.Action == "blocked") != blocked {
+				t.Fatal(copy.Action)
+			}
+		}
+	}
+	check(false)
+	client, err := a.backupDriveClient(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.saveBackupDriveClient(ctx, client.Revision, client.ClientID, "synthetic-rotation"); err != nil {
+		t.Fatal(err)
+	}
+	check(true)
+	if _, err := a.db.Exec("DELETE FROM system_settings WHERE key=?", backupDriveClientSetting); err != nil {
+		t.Fatal(err)
+	}
+	check(true)
+}
+
+func TestBackupDeleteReadbackOneQuery(t *testing.T) {
+	a, counts := countedAdminApp(t)
+	ctx := t.Context()
+	entry, records, _ := backupJobFixture(t, a)
+	job := retentionHistoryFixture(t, a, entry, records, 1)
+	calls := 0
+	a.backupDeleteRemote = func(ctx context.Context, _ storage.Destination, _, _ string, _ int64, _ storage.Credentials, guard func(context.Context) error) error {
+		calls++
+		*counts = adminSQLCounts{}
+		err := guard(ctx)
+		if counts.reads != 1 || counts.writes != 0 {
+			t.Fatalf("readback guard SQL=%+v", counts)
+		}
+		return err
+	}
+	if err := a.deleteBackupUpload(ctx, job.ID); err != nil || calls != 2 {
+		t.Fatalf("calls=%d err=%v", calls, err)
 	}
 }

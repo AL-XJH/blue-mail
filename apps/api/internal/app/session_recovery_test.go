@@ -4,6 +4,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+
+	"golang.org/x/crypto/bcrypt"
 )
 
 func TestPasswordRecoveryRollsBackIncompleteBindingRevocation(t *testing.T) {
@@ -102,6 +104,61 @@ func TestPasswordRecoveryRollsBackIncompleteBindingRevocation(t *testing.T) {
 					}
 					assertBindingCount(0)
 				})
+			}
+		})
+	}
+}
+
+func TestPasswordRecoveryRequiresAllMailboxCredentials(t *testing.T) {
+	for _, operation := range []string{"self", "admin", "open", "open-skipped-user"} {
+		t.Run(operation, func(t *testing.T) {
+			a, admin, user, owner, domain := setupQuotaTest(t)
+			primary := createTestMailbox(t, admin, domain.ID, "first", "First", "", map[string]any{"userId": owner.ID})
+			createTestMailbox(t, admin, domain.ID, "second", "Second", "", map[string]any{"userId": owner.ID})
+			other := loginAs(t, admin.server, owner.Email, user.password)
+			original := user.password
+			replacement := randomToken() + "Az7!"
+			client, path, body := admin, "/api/admin/users/"+owner.ID+"/password", map[string]string{"password": replacement}
+			trigger := `BEFORE UPDATE OF password_hash ON mailboxes WHEN OLD.local_part='second'`
+			switch operation {
+			case "self":
+				client, path, body = user, "/api/me/password", map[string]string{"currentPassword": original, "newPassword": replacement}
+			case "open", "open-skipped-user":
+				client = &testClient{t: t, server: admin.server, bearer: createTestAPITokenWithScopes(t, admin, "reset", []string{"users:reset-password"})}
+				path = "/api/open/v1/mailboxes/" + primary.ID + "/password"
+				if operation == "open-skipped-user" {
+					trigger = "BEFORE UPDATE OF password_hash ON users"
+				}
+			}
+			check := func(want string) {
+				t.Helper()
+				var stored string
+				var matching int
+				err := a.db.QueryRow(`SELECT u.password_hash,(SELECT COUNT(*) FROM mailboxes m WHERE m.user_id=u.id AND m.password_hash=u.password_hash) FROM users u WHERE u.id=?`, owner.ID).Scan(&stored, &matching)
+				if err != nil || matching != 2 || bcrypt.CompareHashAndPassword([]byte(stored), []byte(want)) != nil {
+					t.Fatalf("password mismatch, matching mailboxes=%d err=%v", matching, err)
+				}
+			}
+			if _, err := a.db.Exec("CREATE TRIGGER skip_password " + trigger + " BEGIN SELECT RAISE(IGNORE); END"); err != nil {
+				t.Fatal(err)
+			}
+			if code := client.do("POST", path, body, nil); code != 500 {
+				t.Errorf("incomplete reset status=%d", code)
+			}
+			if code := other.do("GET", "/api/me", nil, nil); code != 200 {
+				t.Errorf("session revoked on failed reset status=%d", code)
+			}
+			check(original)
+			if _, err := a.db.Exec("DROP TRIGGER skip_password"); err != nil {
+				t.Fatal(err)
+			}
+			var result struct{ AffectedMailboxes int }
+			if code := client.do("POST", path, body, &result); code != 200 || client.bearer != "" && result.AffectedMailboxes != 2 {
+				t.Fatalf("retry status=%d affected=%d", code, result.AffectedMailboxes)
+			}
+			check(replacement)
+			if code := other.do("GET", "/api/me", nil, nil); code != 401 {
+				t.Errorf("session survived reset status=%d", code)
 			}
 		})
 	}

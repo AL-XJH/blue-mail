@@ -313,3 +313,71 @@ func TestSubmissionClearedReceiptSeeksSentCopy(t *testing.T) {
 		t.Fatalf("unrelated receipt found=%t err=%v", found, err)
 	}
 }
+
+func seedSubmissionLocalFailures(tb testing.TB, a *App) {
+	tb.Helper()
+	if _, err := a.db.Exec(`WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<100)
+ INSERT INTO local_delivery_jobs(id,source_id,target_mailbox_id,payload,status,next_attempt_at,created_at,updated_at)
+ SELECT 'job-'||i,'original',printf('target-%03d',i),'',CASE WHEN i%2=0 THEN 'failed' ELSE 'canceled' END,'','','' FROM seq`); err != nil {
+		tb.Fatal(err)
+	}
+}
+
+func BenchmarkSubmissionLocalRequeue(b *testing.B) {
+	a := benchNewApp(b)
+	calls := countDeliverySQL(b, a)
+	a.updateConfig(func(c *Config) { c.SMTPHost = "smtp.example.test" })
+	seedSubmissionLocalFailures(b, a)
+	for _, tc := range []struct{ name, id string }{
+		{"all-failed", ""}, {"last-active", "job-100"}, {"first-active", "job-1"},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			if _, err := a.db.Exec("UPDATE local_delivery_jobs SET status=CASE WHEN id=? THEN 'queued' ELSE 'failed' END", tc.id); err != nil {
+				b.Fatal(err)
+			}
+			calls.Store(0)
+			for b.Loop() {
+				requeue, err := a.localDeliveryNeedsRequeue(b.Context(), "original")
+				if err != nil || requeue != (tc.id == "") {
+					b.Fatalf("requeue=%t err=%v", requeue, err)
+				}
+			}
+			b.ReportMetric(float64(calls.Load())/float64(b.N), "sql/op")
+		})
+	}
+}
+
+func TestSubmissionLocalRequeueDecision(t *testing.T) {
+	a := newTestApp(t)
+	calls := countDeliverySQL(t, a)
+	check := func(want bool) {
+		t.Helper()
+		calls.Store(0)
+		got, err := a.localDeliveryNeedsRequeue(t.Context(), "original")
+		if err != nil || got != want || calls.Load() != 1 {
+			t.Fatalf("requeue=%t want=%t SQL=%d err=%v", got, want, calls.Load(), err)
+		}
+	}
+	a.updateConfig(func(c *Config) { c.SMTPHost = "smtp.example.test" })
+	check(true)
+	a.updateConfig(func(c *Config) { c.SMTPHost = "" })
+	check(false)
+	seedSubmissionLocalFailures(t, a)
+	check(true)
+	for _, status := range []string{"queued", "sending", "delivered", "restore_paused", "failed"} {
+		if _, err := a.db.Exec("UPDATE local_delivery_jobs SET status=? WHERE id='job-100'", status); err != nil {
+			t.Fatal(err)
+		}
+		check(status == "failed")
+	}
+	a.updateConfig(func(c *Config) { c.SMTPHost = "smtp.example.test" })
+	if _, err := a.db.Exec(`INSERT INTO delivery_events(id,external_id,provider,sent_message_id,recipient,status,occurred_at,created_at)
+ VALUES ('receipt','receipt','local','original','target@example.test','delivered','','')`); err != nil {
+		t.Fatal(err)
+	}
+	check(false)
+	if _, err := a.db.Exec("DELETE FROM local_delivery_jobs WHERE source_id='original'"); err != nil {
+		t.Fatal(err)
+	}
+	check(false)
+}

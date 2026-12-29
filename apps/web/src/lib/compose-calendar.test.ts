@@ -1,8 +1,8 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { calendarTimeProblem } from "./compose-calendar"
 import {
   type ScheduleDraft,
+  reminderLabel,
   scheduleDates,
   scheduleTimeLabel,
   scheduleToFile,
@@ -22,40 +22,6 @@ const event: ScheduleDraft = {
   description: "",
 }
 
-const meeting = { ...event, title: "Meeting", start: "2026-03-08T01:30", customDuration: true }
-
-test("calendar invitations reject missing, normalized or unrepresentable times and lengths", () => {
-  for (const start of ["", "bad", "2026-02-29T13:00", "2026-04-31T09:00", "2026-01-02T24:00"]) {
-    assert.ok(calendarTimeProblem({ ...meeting, start }))
-  }
-  for (const durationMinutes of [0, -1, 1.2, Number.MAX_SAFE_INTEGER, NaN]) {
-    assert.ok(calendarTimeProblem({ ...meeting, durationMinutes }))
-  }
-  for (const reminderMinutes of [-1, Infinity, 1.2])
-    assert.ok(calendarTimeProblem({ ...meeting, reminderMinutes }))
-  assert.ok(calendarTimeProblem({ ...meeting, start: "9999-12-31T12:00", allDay: true }))
-})
-
-test("DST gaps are rejected for timed events while all-day invitations keep the chosen day", async (t) => {
-  const prior = process.env.TZ
-  process.env.TZ = "America/New_York"
-  t.after(() => {
-    if (prior === undefined) delete process.env.TZ
-    else process.env.TZ = prior
-  })
-  const gap = { ...meeting, start: "2026-03-08T02:30" }
-  assert.ok(calendarTimeProblem(gap))
-  assert.equal(calendarTimeProblem(meeting), undefined)
-  const timed = await scheduleToFile(meeting).text()
-  assert.ok(timed.includes("DTSTART:20260308T063000Z"))
-  assert.ok(timed.includes("DTEND:20260308T073000Z"))
-  const day = { ...gap, allDay: true }
-  assert.equal(calendarTimeProblem(day), undefined)
-  const file = await scheduleToFile(day).text()
-  assert.ok(file.includes("DTSTART;VALUE=DATE:20260308"))
-  assert.ok(file.includes("DTEND;VALUE=DATE:20260309"))
-})
-
 test("calendar attachments include an on-time alarm for zero minutes and preserve lead times", async () => {
   for (const allDay of [false, true]) {
     for (const reminderMinutes of [0, 15, 1440]) {
@@ -71,6 +37,47 @@ test("calendar attachments include an on-time alarm for zero minutes and preserv
         "END:VALARM",
       ])
     }
+  }
+})
+
+test("no reminder exports no alarm, including on recurring all-day events", async () => {
+  assert.equal(reminderLabel(null), "不提醒")
+  assert.equal(reminderLabel(0), "准时")
+  for (const allDay of [true, false]) {
+    const file = scheduleToFile({ ...event, allDay, repeat: "weekly", reminderMinutes: null })
+    const text = await file.text()
+    assert.doesNotMatch(text, /VALARM|TRIGGER|ACTION:DISPLAY/)
+    assert.match(text, /RRULE:FREQ=WEEKLY/)
+    assert.ok(text.endsWith("END:VEVENT\r\nEND:VCALENDAR\r\n"))
+  }
+})
+
+test("lunar annotations follow the selected local day without changing recurrence or event time", async (t) => {
+  const previous = process.env.TZ
+  process.env.TZ = "Asia/Shanghai"
+  t.after(() => {
+    if (previous === undefined) delete process.env.TZ
+    else process.env.TZ = previous
+  })
+  const schedule: ScheduleDraft = {
+    ...event,
+    start: "2026-02-17T00:15",
+    lunar: true,
+    repeat: "yearly",
+    description: "Family",
+  }
+  for (const allDay of [false, true]) {
+    const selected = { ...schedule, allDay }
+    const file = (await scheduleToFile(selected).text()).replaceAll("\r\n ", "")
+    const label = scheduleTimeLabel(selected)
+    const note = label.match(/首日农历[^）]+/)?.[0]
+    assert.ok(note?.includes("正月"))
+    assert.ok(file.includes("DESCRIPTION:Family\\n" + note + "\r\n"))
+    const original = await scheduleToFile({ ...selected, lunar: false }).text()
+    assert.doesNotMatch(original, /农历/)
+    const times = (text: string) =>
+      text.split("\r\n").filter((line) => /^(DTSTART|DTEND|RRULE)/.test(line))
+    assert.deepEqual(times(file), times(original))
   }
 })
 

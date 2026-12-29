@@ -168,3 +168,168 @@ func TestContactImportVCardStructuredNameFallback(t *testing.T) {
 		t.Fatalf("repeat status=%d result=%+v", status, applied)
 	}
 }
+
+func TestContactImportVCard21MobileAddressBook(t *testing.T) {
+	_, client, _ := newAdminPaginationTest(t)
+	const path = "/api/me/contacts"
+	const data = "BEGIN:VCARD\r\nVERSION:2.1\r\n" +
+		"N;CHARSET=UTF-8;ENCODING=QUOTED-PRINTABLE:Other;Name;;;\r\n" +
+		"FN;CHARSET=UTF-8;ENCODING=QUOTED-PRINTABLE:=E5=BC=\r\n=A0=E4=B8=\r\n=89\r\n" +
+		"EMAIL;HOME;INTERNET;PREF:A@EXAMPLE.ORG\r\n" +
+		"item2.email;internet;work;encoding=quoted-printable:b=40example.org\r\n" +
+		"NOTE;ENCODING=QUOTED-PRINTABLE;CHARSET=utf-8:before=0D=0Aafter=3D=5Cn\r\nEND:VCARD\r\n" +
+		"BEGIN:VCARD\nVERSION:2.1\nN;ENCODING=QUOTED-PRINTABLE:Du=3bPont;Anne=2CMarie;;;\n" +
+		"NOTE;ALTREP=\"cid:ENCODING=QUOTED-PRINTABLE\":literal=\nEMAIL:c@example.org\nEND:VCARD\n" +
+		"BEGIN:VCARD\nVERSION:4.0\nFN:Modern=3D\nEMAIL:d@example.org\nEND:VCARD"
+	req := map[string]any{"vCard": data, "dryRun": true}
+	var preview contactImportResult
+	if status := client.do("POST", path, req, &preview); status != 200 || preview.PreviewRevision == "" || preview.Created != 4 ||
+		!slices.Equal(preview.SourceRecords, []int{1, 1, 2, 3}) || !slices.Equal(preview.Emails, []string{"a@example.org", "b@example.org", "c@example.org", "d@example.org"}) {
+		t.Fatalf("preview status=%d result=%+v", status, preview)
+	}
+	delete(req, "dryRun")
+	req["previewRevision"] = preview.PreviewRevision
+	req["vCard"] = strings.Replace(data, "=89", "=80", 1)
+	if status := client.do("POST", path, req, nil); status != 409 {
+		t.Fatalf("changed name status=%d", status)
+	}
+	req["vCard"] = data
+	var result contactImportResult
+	if status := client.do("POST", path, req, &result); status != 200 || result.Created != 4 {
+		t.Fatalf("apply status=%d", status)
+	}
+	delete(req, "previewRevision")
+	if status := client.do("POST", path, req, &result); status != 200 || result.Skipped != 4 {
+		t.Fatalf("replay status=%d", status)
+	}
+	var list struct{ Items []Contact }
+	if status := client.do("GET", path+"?sortBy=email", nil, &list); status != 200 || len(list.Items) != 4 {
+		t.Fatal("unexpected list")
+	}
+	for i, c := range list.Items {
+		wantName := []string{"张三", "张三", "Anne,Marie Du;Pont", "Modern=3D"}[i]
+		wantNote := []string{"before\r\nafter=\\n", "before\r\nafter=\\n", "literal=", ""}[i]
+		if c.Email != preview.Emails[i] || c.Name != wantName || c.Note != wantNote {
+			t.Errorf("contact %d=%+v", i, c)
+		}
+	}
+}
+
+func TestContactImportVCard21RejectsBrokenTextAtomically(t *testing.T) {
+	_, client, _ := newAdminPaginationTest(t)
+	const path = "/api/me/contacts"
+	const first = "BEGIN:VCARD\nVERSION:2.1\nEMAIL;INTERNET:a@example.org\nEND:VCARD\n"
+	const qp = ";ENCODING=QUOTED-PRINTABLE:"
+	for i, field := range []string{
+		"FN" + qp + "=GG", "FN" + qp + "=FF", "NOTE" + qp + "=C2", "NOTE" + qp + "=00", "NOTE" + qp + "=A",
+		"FN" + qp + "A=0AB", "EMAIL" + qp + "x@example.org=0D=0A", "EMAIL;BASE64:invalid",
+		"NOTE;CHARSET=UTF-16" + qp + "=E9", "FN;ENCODING=BASE64:YWJj", "NOTE;ENCODING=QUOTED-PRINTABLE" + qp + "note",
+		"NOTE;CHARSET=ISO-8859-1:é", "NOTE;CHARSET=WINDOWS-1252" + qp + "=81", "NOTE;CHARSET=ISO-8859-1" + qp + "é",
+		"FN;CHARSET=ISO-8859-1;CHARSET=UTF-8" + qp + "=E9", "NOTE;CHARSET=ISO-8859-1" + qp + "=00",
+		"NOTE" + qp + strings.Repeat("ab=\n", 8193) + "end",
+	} {
+		data := first + "BEGIN:VCARD\nVERSION:2.1\n" + field + "\nEMAIL:b@example.org\nEND:VCARD"
+		if status := client.do("POST", path, map[string]string{"vCard": data}, nil); status != 400 {
+			t.Errorf("invalid case %d status=%d", i, status)
+		}
+	}
+	for _, version := range []string{"3.0", "4.0"} {
+		for _, field := range []string{"FN" + qp + "=41", "NOTE;CHARSET=WINDOWS-1252" + qp + "=E9", "EMAIL;INTERNET:c@example.org"} {
+			data := first + "BEGIN:VCARD\nVERSION:" + version + "\n" + field + "\nEMAIL:b@example.org\nEND:VCARD"
+			if status := client.do("POST", path, map[string]string{"vCard": data}, nil); status != 400 {
+				t.Errorf("legacy parameter in %s status=%d", version, status)
+			}
+		}
+	}
+	var list struct{ Items []Contact }
+	if status := client.do("GET", path, nil, &list); status != 200 || len(list.Items) != 0 {
+		t.Fatal("invalid file wrote contacts")
+	}
+}
+
+func TestContactImportVCard21WesternCharacterSets(t *testing.T) {
+	_, client, _ := newAdminPaginationTest(t)
+	const path = "/api/me/contacts"
+	const data = "BEGIN:VCARD\r\nVERSION:2.1\r\n" +
+		"FN;CHARSET=iso-8859-1;ENCODING=QUOTED-PRINTABLE:Jos=E9 =\r\nM=FCller\r\n" +
+		"NOTE;ENCODING=QUOTED-PRINTABLE;CHARSET=\"Windows-1252\":Caf=E9 =96 =80\r\n" +
+		"EMAIL;INTERNET:one@example.org\r\nEND:VCARD\r\n" +
+		"BEGIN:VCARD\nVERSION:2.1\n" +
+		"N;ENCODING=QUOTED-PRINTABLE;CHARSET=ISO-8859-1:Du=3BPont;Andr=E9;;;\n" +
+		"EMAIL:two@example.org\nEND:VCARD\n" +
+		"BEGIN:VCARD\nVERSION:4.0\nFN:UTF-8 你好\nEMAIL:three@example.org\nEND:VCARD"
+	var preview contactImportResult
+	if status := client.do("POST", path, map[string]any{"vCard": data, "dryRun": true}, &preview); status != 200 || preview.Created != 3 || preview.PreviewRevision == "" || !slices.Equal(preview.SourceRecords, []int{1, 2, 3}) {
+		t.Fatalf("preview status=%d created=%d", status, preview.Created)
+	}
+	var result contactImportResult
+	if status := client.do("POST", path, map[string]any{"vCard": data, "previewRevision": preview.PreviewRevision}, &result); status != 200 || result.Created != 3 {
+		t.Fatalf("apply status=%d created=%d", status, result.Created)
+	}
+	var out struct{ Items []Contact }
+	if status := client.do("GET", path+"?sortBy=email", nil, &out); status != 200 || len(out.Items) != 3 {
+		t.Fatalf("list status=%d count=%d", status, len(out.Items))
+	}
+	for i, want := range []struct{ email, name, note string }{
+		{"one@example.org", "José Müller", "Café – €"},
+		{"three@example.org", "UTF-8 你好", ""},
+		{"two@example.org", "André Du;Pont", ""},
+	} {
+		if got := out.Items[i]; got.Email != want.email || got.Name != want.name || got.Note != want.note {
+			t.Errorf("unexpected decoded contact at position %d", i)
+		}
+	}
+	if status := client.do("POST", path, map[string]any{"vCard": data}, &result); status != 200 || result.Skipped != 3 {
+		t.Fatalf("replay status=%d skipped=%d", status, result.Skipped)
+	}
+}
+
+func TestContactImportVCardSkipsLargePhotos(t *testing.T) {
+	_, client, _ := newAdminPaginationTest(t)
+	const path = "/api/me/contacts"
+	const start = "BEGIN:VCARD\r\nVERSION:"
+	const end = "\r\nEND:VCARD\r\n"
+	chunk := strings.Repeat("abcd", 18)
+	data := start + "2.1\r\nPHOTO;ENCODING=BASE64;JPEG:\r\n" + strings.Repeat(chunk+"\r\n", 300) + "AA==\r\nEMAIL;INTERNET:a@example.org" + end +
+		start + "3.0\r\nFN:Second\r\nitem1.photo;ENCODING=b;TYPE=JPEG:" + strings.Repeat("\r\n "+chunk, 300) + "\r\n EMAIL:folded@example.org\r\nEMAIL:b@example.org" + end +
+		start + "4.0\r\nEMAIL:c@example.org\r\nPHOTO:data:image/png;base64," + strings.Repeat(chunk, 300) + "\r\nNOTE:After photo" + end
+	var plan contactImportResult
+	if status := client.do("POST", path, map[string]any{"vCard": data, "dryRun": true}, &plan); status != 200 || plan.Created != 3 || plan.PreviewRevision == "" || !slices.Equal(plan.Emails, []string{"a@example.org", "b@example.org", "c@example.org"}) {
+		t.Fatalf("preview status=%d plan=%+v", status, plan)
+	}
+	for _, bad := range []string{
+		"PHOTO:data\r\n" + data,
+		data + start + "4.0\r\nPHOTO:data\r\nEMAIL:invalid" + end,
+		data + start + "2.1\r\nPHOTO;ENCODING=BASE64:\r\n" + chunk + "\r\nBEGIN:VCARD\r\nEMAIL:d@example.org" + end,
+		data + start + "4.0\r\nEMAIL:d@example.org\r\nNOTE:PHOTO:" + strings.Repeat(chunk, 300) + end,
+	} {
+		if status := client.do("POST", path, map[string]string{"vCard": bad}, nil); status != 400 {
+			t.Fatalf("invalid photo boundary status=%d", status)
+		}
+	}
+	if status := client.do("POST", path, map[string]string{"vCard": data, "previewRevision": plan.PreviewRevision}, nil); status != 200 {
+		t.Fatalf("confirmation status=%d", status)
+	}
+	var list struct{ Items []Contact }
+	if status := client.do("GET", path+"?sortBy=email", nil, &list); status != 200 || len(list.Items) != 3 || list.Items[1].Name != "Second" || list.Items[2].Note != "After photo" {
+		t.Fatal("lost contact data around photo")
+	}
+}
+
+func TestContactImportVCard21IgnoredPropertySoftBreaks(t *testing.T) {
+	_, client, _ := newAdminPaginationTest(t)
+	const path = "/api/me/contacts"
+	const start = "BEGIN:VCARD\r\nVERSION:2.1\r\n"
+	const end = "\r\nEND:VCARD\r\n"
+	for _, tc := range []struct{ field, email string }{
+		{"ADR;HOME;ENCODING=QUOTED-PRINTABLE:;;Line=\r\nEMAIL:continuation@example.org", "one@example.org"},
+		{"item1.ORG;encoding=\"quoted-printable\":First=\r\nSecond=\r\nThird", "two@example.org"},
+		{"TITLE;X-LABEL=\"a;ENCODING=QUOTED-PRINTABLE:b\":literal=", "three@example.org"},
+	} {
+		data := start + tc.field + "\r\nEMAIL:" + tc.email + end
+		var plan contactImportResult
+		if status := client.do("POST", path, map[string]any{"vCard": data, "dryRun": true}, &plan); status != 200 || plan.Created != 1 || !slices.Equal(plan.Emails, []string{tc.email}) {
+			t.Errorf("status=%d emails=%v want only %s", status, plan.Emails, tc.email)
+		}
+	}
+}

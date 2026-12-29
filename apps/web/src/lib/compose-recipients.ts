@@ -367,15 +367,12 @@ export function currentRecipientSegment(value: string): RecipientSegment {
   return { start, text: value.slice(start) }
 }
 
-// 编辑中间一项时，光标前后的已填地址都应排除。
-function completedRecipientKeys(value: string, segment: RecipientSegment): Set<string> {
+// 已经填在框里的收件人（不含正在输入的这段）不该再出现在联想里。
+function completedRecipientKeys(prefix: string): Set<string> {
   const keys = new Set<string>()
-  const end = segment.start + segment.text.length
-  for (const part of [value.slice(0, segment.start), value.slice(end + 1)]) {
-    for (const address of splitEmails(part)) {
-      const key = recipientKey(address)
-      if (key) keys.add(key)
-    }
+  for (const part of splitEmails(prefix)) {
+    const key = recipientKey(part)
+    if (key) keys.add(key)
   }
   return keys
 }
@@ -396,7 +393,7 @@ type ContactIndex = {
   groups: ContactGroup[]
   recent: Map<string, RankedContact[]>
   previous?: { query: string; matches: ContactGroup[] }
-  completed?: { prefix: string; suffix: string; keys: Set<string> }
+  completed?: { prefix: string; keys: Set<string> }
 }
 const contactIndexes = new WeakMap<Contact[], ContactIndex>()
 
@@ -439,7 +436,7 @@ export function contactSuggestions(
   contacts: Contact[],
   value: string,
   limit = suggestionLimit,
-  segment: RecipientSegment = currentRecipientSegment(value)
+  segment: { start: number; text: string } = currentRecipientSegment(value)
 ): Contact[] {
   const query = mailboxAddressKey(segment.text)
   if (!query || limit <= 0 || !Array.isArray(contacts)) return []
@@ -450,12 +447,11 @@ export function contactSuggestions(
   const narrowed = previous && query.startsWith(previous.query) ? previous.matches : undefined
   if (narrowed?.length === 0) return []
   const prefix = value.slice(0, segment.start)
-  const suffix = value.slice(segment.start + segment.text.length)
-  // 只在当前段以外的地址都没变化时复用排除列表。
+  // 连续编辑最后一段时复用前面地址的解析结果。通讯录索引只保留一份有界的前缀。
   let completed = index.completed
-  if (completed?.prefix !== prefix || completed.suffix !== suffix) {
-    completed = { prefix, suffix, keys: completedRecipientKeys(value, segment) }
-    if (prefix.length + suffix.length <= 16_384) index.completed = completed
+  if (completed?.prefix !== prefix) {
+    completed = { prefix, keys: completedRecipientKeys(prefix) }
+    if (prefix.length <= 16_384) index.completed = completed
   }
   const present = completed.keys
   // 退格、切换收件栏和继续添加联系人时，已选地址集合会变化。缓存排好序的

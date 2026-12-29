@@ -1,12 +1,69 @@
-import type { QueryClient } from "@tanstack/react-query"
-import type { AdminUser, Alias, Domain, ListResponse } from "./api-types"
+import type { QueryClient, QueryFilters } from "@tanstack/react-query"
+import type {
+  AdminUser,
+  Alias,
+  Domain,
+  ListResponse,
+  PermissionGroup,
+  PermissionInfo,
+} from "./api-types"
 import { authSessionGeneration } from "./auth-session"
 import { refreshAfterWrite } from "./query-cache"
 
-export function invalidateAdmin(qc: QueryClient) {
-  refreshAfterWrite(qc, ["admin"])
+export function invalidateAdmin(qc: QueryClient, preserved?: "permission-groups") {
+  const filters: QueryFilters = {
+    queryKey: ["admin"],
+    predicate: ({ queryKey }) => !preserved || queryKey.length !== 2 || queryKey[1] !== preserved,
+  }
+  void qc.cancelQueries(filters)
+  void qc.invalidateQueries(filters)
   refreshAfterWrite(qc, ["mailboxes"])
   qc.invalidateQueries({ queryKey: ["me"] })
+}
+
+const groupsKey = ["admin", "permission-groups"]
+type GroupDirectory = ListResponse<PermissionGroup> & { catalog: PermissionInfo[] }
+
+export function groupListState(qc: QueryClient) {
+  return qc.getQueryState<GroupDirectory>(groupsKey)
+}
+
+// 列表汇总所有用户的组成员关系。未改名的自定义组可复用单组回执，删除空组
+// 也不影响其余计数。系统组含隐式成员，新增或改名要由服务端重新排序。
+export function refreshPermissionGroups(
+  qc: QueryClient,
+  before: ReturnType<typeof groupListState>,
+  group: PermissionGroup | undefined,
+  saved: PermissionGroup | null
+) {
+  const data = before?.data
+  if (
+    !group ||
+    group.system ||
+    !data ||
+    before !== groupListState(qc) ||
+    before.status !== "success" ||
+    before.fetchStatus !== "idle" ||
+    before.isInvalidated ||
+    data.nextCursor ||
+    data.totalCount !== undefined ||
+    !data.items.includes(group) ||
+    (saved === null
+      ? group.userCount !== 0
+      : saved.system ||
+        saved.id !== group.id ||
+        saved.name !== group.name ||
+        saved.userCount !== group.userCount ||
+        saved.permissions.some((key) => !data.catalog.some((entry) => entry.key === key)))
+  )
+    return invalidateAdmin(qc)
+
+  const items =
+    saved === null
+      ? data.items.filter((item) => item !== group)
+      : data.items.map((item) => (item === group ? saved : item))
+  qc.setQueryData(groupsKey, { ...data, items }, { updatedAt: before.dataUpdatedAt })
+  invalidateAdmin(qc, "permission-groups")
 }
 
 // 创建接口与列表返回相同的 AdminUser，列表按创建时间倒序。只补齐已有的完整列表，

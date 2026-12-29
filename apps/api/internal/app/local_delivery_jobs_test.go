@@ -181,6 +181,8 @@ func TestLocalDeliveryJobsHistoryIndexMigration(t *testing.T) {
 		args          []any
 	}{
 		{"", "idx_local_delivery_history", nil},
+		{"status=? AND ", "idx_local_delivery_status_history", []any{"delivered"}},
+		{"status=? AND ", "idx_local_delivery_status_history", []any{"failed"}},
 		{"target_mailbox_id='mailbox' AND ", "idx_local_delivery_target_history", nil},
 		{localDeliveryErrorFilter + " AND ", "idx_local_delivery_error_history", []any{localDeliveryErrorQuota}},
 	} {
@@ -271,5 +273,77 @@ func TestLocalDeliveryJobsFiltersReadyAge(t *testing.T) {
 	}
 	if code := reader.do("GET", path+"-10", nil, nil); code != 400 {
 		t.Errorf("negative age returned %d", code)
+	}
+}
+
+func BenchmarkLocalDeliveryJobsByStatus(b *testing.B) {
+	a := benchNewApp(b)
+	calls := countDeliverySQL(b, a)
+	stamp := localDeliveryTimestamp(a.now())
+	if _, err := a.db.Exec(`WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<30000)
+ INSERT INTO local_delivery_jobs(id,source_id,target_mailbox_id,payload,status,next_attempt_at,created_at,updated_at)
+ SELECT printf('job-%05d',i),'src-'||i,'target','',CASE WHEN i%100=0 THEN 'failed' ELSE 'delivered' END,?,?,? FROM seq`, stamp, stamp, stamp); err != nil {
+		b.Fatal(err)
+	}
+	for _, tc := range []struct{ status, first string }{
+		{"delivered", "job-14999"}, {"failed", "job-14900"},
+	} {
+		b.Run(tc.status, func(b *testing.B) {
+			cursor := url.QueryEscape(encodeOpenAPIListCursor(stamp, "job-15000"))
+			req := httptest.NewRequest("GET", "/api/admin/local-delivery-jobs?limit=50&status="+tc.status+"&cursor="+cursor, nil)
+			calls.Store(0)
+			var rec *httptest.ResponseRecorder
+			for b.Loop() {
+				rec = httptest.NewRecorder()
+				a.handleLocalDeliveryJobs(rec, req)
+				if rec.Code != http.StatusOK {
+					b.Fatal(rec.Code)
+				}
+			}
+			b.ReportMetric(float64(calls.Load())/float64(b.N), "sql/op")
+			var page struct {
+				Items   []localDeliveryJobInfo
+				HasMore bool
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &page); err != nil || len(page.Items) != 50 || page.Items[0].ID != tc.first || !page.HasMore {
+				b.Fatalf("page size=%d more=%v err=%v", len(page.Items), page.HasMore, err)
+			}
+		})
+	}
+}
+
+func TestLocalDeliveryJobsTimeWindows(t *testing.T) {
+	a := newTelegramTestApp(t)
+	_, admin := loginTelegramTestAdmin(t, a)
+	reader := &testClient{t: t, server: admin.server, bearer: createTestAPITokenWithScopes(t, admin, "jobs-reader", []string{"domains:read"})}
+	start := time.Date(2025, 6, 1, 0, 0, 0, 0, time.UTC)
+	for _, item := range []struct {
+		id               string
+		created, updated time.Duration
+	}{
+		{"old", -1, time.Hour}, {"untouched", 0, 0}, {"first", 0, time.Hour}, {"second", time.Hour, 2*time.Hour - 1}, {"later", time.Hour, 2 * time.Hour}, {"outside", 2 * time.Hour, 2 * time.Hour},
+	} {
+		if _, err := a.db.Exec(`INSERT INTO local_delivery_jobs(id,source_id,target_mailbox_id,payload,status,next_attempt_at,created_at,updated_at)
+			VALUES(?,?, 'target','{}','failed','',?,?)`, item.id, item.id, queueTimestamp(start.Add(item.created)), queueTimestamp(start.Add(item.updated))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const query = "/local-delivery-jobs?status=failed&createdFrom=2025-06-01&createdBefore=2025-06-01T02:00:00Z&updatedFrom=2025-06-01T09:00:00%2B08:00&updatedBefore=2025-06-01T02:00:00Z&limit=1"
+	type page struct {
+		Items      []localDeliveryJobInfo
+		HasMore    bool
+		NextCursor string
+	}
+	var first, second page
+	if code := admin.do("GET", "/api/admin"+query, nil, &first); code != 200 || len(first.Items) != 1 || first.Items[0].ID != "second" || !first.HasMore || first.NextCursor == "" {
+		t.Fatalf("code=%d first=%+v", code, first)
+	}
+	if code := reader.do("GET", "/api/open/v1"+query+"&cursor="+url.QueryEscape(first.NextCursor), nil, &second); code != 200 || len(second.Items) != 1 || second.Items[0].ID != "first" || second.HasMore {
+		t.Fatalf("code=%d second=%+v", code, second)
+	}
+	for _, params := range []string{"updatedFrom=bad", "updatedBefore=2025-04-31", "createdFrom=2025-06-02&createdBefore=2025-06-01"} {
+		if code := reader.do("GET", "/api/open/v1/local-delivery-jobs?"+params, nil, nil); code != 400 {
+			t.Errorf("%s status=%d", params, code)
+		}
 	}
 }

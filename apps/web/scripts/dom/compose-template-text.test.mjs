@@ -32,3 +32,33 @@ test("draft templates extract text from one sanitized document without reviving 
     assert.equal(sanitize.mock.callCount(), source ? 1 : 0)
   }
 })
+
+test("template text separates inline text from blocks and only separates visible table cells", (t) => {
+  const sanitize = t.mock.method(purify, "sanitize")
+  const rows = "<tr><td>A<br>B</td><td hidden>skip</td><td>2</td><td hidden>end</td></tr>"
+  const source = [
+    "lead<!-- ignore -->",
+    "<div><p>one<br>two</p><p></p><span>three</span></div>",
+    "<table><tr><th>name</th><th>count</th></tr>",
+    rows.repeat(300),
+    "</table>tail",
+  ].join("")
+  assert.equal(
+    templateText(source),
+    "lead\none\ntwo\n\nthree\nname\tcount\n" + "A\nB\t2\n".repeat(300) + "tail"
+  )
+  const clean = sanitize.mock.calls[0].result
+  assert.equal(clean.querySelectorAll("br").length, 301)
+  assert.equal(clean.querySelectorAll("[hidden]").length, 600)
+})
+
+test("template block starts preserve explicit breaks and cells containing blocks", () => {
+  assert.equal(
+    templateText("<div><strong>before</strong><p>details</p>after<br><p>next</p></div>"),
+    "before\ndetails\nafter\nnext"
+  )
+  assert.equal(
+    templateText("table follows<table><tr><td>first</td><td><div>second</div></td></tr></table>"),
+    "table follows\nfirst\tsecond"
+  )
+})

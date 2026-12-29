@@ -93,22 +93,59 @@ func (f onlineCLITestFixture) args(extra ...string) []string {
 func TestSnapshotReceiptTerminalLayout(t *testing.T) {
 	digest := strings.Repeat("a", 64)
 	summary := &app.OnlineBackupSummary{Messages: 123456, Drafts: 2, Attachments: 450, Unindexed: 9, DKIMKeys: 3, ExternalCachedMessagesOnly: 65, Attempts: 1}
-	for _, input := range []*app.OnlineBackupSummary{nil, summary} {
-		out := snapshotReceipt(input, digest, true)
-		if !strings.HasSuffix(out, "\nsha256="+digest+"\n") || !strings.Contains(out, "NOT included") {
-			t.Fatal("receipt needs a standalone digest and a scope warning")
-		}
-		for line := range strings.SplitSeq(out, "\n") {
-			if len(line) > 80 {
-				t.Fatalf("receipt wraps on an 80-column terminal: %q", line)
-			}
-		}
+	terminalReceipt := "\nCiphertext digest\n  Store this receipt in a separate trusted location.\nsha256=" + digest + "\n"
+	redirectedReceipt := "Keep this receipt separately trusted: sha256=" + digest + "\n"
+	cases := []struct {
+		name     string
+		summary  *app.OnlineBackupSummary
+		terminal bool
+		want     string
+	}{
+		{name: "offline terminal", terminal: true, want: `Encrypted offline data snapshot created
+
+Snapshot scope
+  Excludes deployment secrets and the Postfix queue.
+` + terminalReceipt},
+		{name: "online terminal", summary: summary, terminal: true, want: `Encrypted online data snapshot created
+  No services were stopped.
+
+Capture summary
+  Messages                    123456
+  Drafts                           2
+  Attachments                    450
+  Unindexed candidates             9
+  DKIM keys                        3
+  External cached only            65
+  Capture attempts                 1
+
+Snapshot scope
+  Excludes deployment secrets, the Postfix queue and remote-only IMAP.
+  Cached external records contain database entries and attachments only.
+  Original upstream MIME is excluded from those records.
+  Unindexed deliveries remain quarantined for restore reconciliation.
+` + terminalReceipt},
+		{name: "offline redirected", want: "Encrypted offline DATA snapshot created; deployment secrets and Postfix queue are NOT included.\n" + redirectedReceipt},
+		{name: "online redirected", summary: summary, want: `Encrypted online DATA snapshot created; no services were stopped.
+Captured messages=123456 drafts=2 attachments=450 unindexed=9 dkim_keys=3 attempts=1 external_cached_only=65
+Postfix queue, deployment secrets and remote-only IMAP content are NOT included.
+External cached-only records include database/attachment data, not original upstream MIME.
+Unindexed delivery candidates remain quarantined for restore reconciliation.
+` + redirectedReceipt},
 	}
-	lines := strings.Split(snapshotReceipt(summary, digest, true), "\n")
-	for i, count := range []string{"123456", "2", "450", "9", "3", "65", "1"} {
-		if len(lines) <= i+2 || len(lines[i+2]) != len(lines[2]) || !strings.HasSuffix(lines[i+2], " "+count) {
-			t.Fatalf("misaligned or incorrect snapshot count at row %d", i+1)
-		}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := snapshotReceipt(tc.summary, digest, tc.terminal)
+			if got != tc.want {
+				t.Fatalf("receipt = %q, want %q", got, tc.want)
+			}
+			if tc.terminal {
+				for line := range strings.SplitSeq(got, "\n") {
+					if len(line) > 80 {
+						t.Fatalf("receipt wraps on an 80-column terminal: %q", line)
+					}
+				}
+			}
+		})
 	}
 }
 

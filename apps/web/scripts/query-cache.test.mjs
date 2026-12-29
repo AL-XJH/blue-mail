@@ -521,46 +521,6 @@ test("contact insertion and renaming preserve the SQLite address book order", as
   }
 })
 
-test("IMAP replacement removes local mirrors, scheduled drafts and late reads from snapshots", async (t) => {
-  const storage = mountStorage(t)
-  const client = new QueryClient()
-  persistQueryCache(client)
-  const message = mailRow("box", "m")
-  const page = { items: [message] }
-  const empty = { pages: [{ items: [] }], pageParams: [""] }
-  const keys = [
-    ["messages", "box", "folder", "Inbox"],
-    ["messages", "__all_mailboxes__", "folder", "Inbox"],
-    ["mail-notifications", "box"],
-    ["scheduled-sends", "box"],
-    ["folders-all"],
-    ["labels-all"],
-    ["message-thread", "owned", "box", "conversation"],
-  ]
-  for (const key of keys) client.setQueryData(key, key[0] === "messages" ? { pages: [page], pageParams: [""] } : page)
-  const detail = ["message", "m", "owned", "box", "user"]
-  client.setQueryData(detail, message)
-  const other = ["messages", "unrelated", "folder", "Inbox"]
-  client.setQueryData(other, empty)
-  const late = ["message", "reading", "owned", "box", "user"]
-  const read = watch(t, client, late)
-  read.stop()
-  window.dispatchEvent(new Event("pagehide"))
-  assert.ok(storage.getItem("blue-mail:query-cache"))
-  refreshExternalImap(client, "a", "replace", "box")
-  assert.equal(storage.getItem("blue-mail:query-cache"), null)
-  read.requests[0](message)
-  await new Promise((resolve) => setImmediate(resolve))
-  window.dispatchEvent(new Event("pagehide"))
-  const restored = new QueryClient()
-  restoreQueryCache(restored)
-  for (const cache of [client, restored]) {
-    for (const key of [...keys, detail, late]) assert.equal(cache.getQueryData(key), undefined, key.join("/"))
-    assert.deepEqual(cache.getQueryData(other), empty)
-    assert.equal(cache.getQueryState(other).isInvalidated, false)
-  }
-})
-
 function mailRow(mailboxId, id, extra = {}) {
   return { id, mailboxId, folder: "Inbox", from: "test", subject: "Normal", isRead: false, isStarred: false, ...extra }
 }
@@ -601,6 +561,7 @@ test("restore drops invalid entries without losing valid siblings", (t) => {
     (query) => (query.state.dataUpdatedAt = Date.now() + 60_000),
     (query) => (query.state.dataUpdatedAt = "invalid"),
     (query) => (query.queryKey = ["folders"]),
+    (query) => (query.queryKey = [{ toString: null }]),
     (query) => (query.promise = {}),
     (query) => (query.state = null),
   ]) {
@@ -613,6 +574,20 @@ test("restore drops invalid entries without losing valid siblings", (t) => {
     assert.deepEqual(after.getQueryData(fresh), { title: "current" })
     assert.equal(storage.getItem(key), null)
   }
+})
+
+test("invalid query namespaces cannot interrupt cache notifications or discard sibling snapshots", (t) => {
+  const storage = mountStorage(t)
+  const client = new QueryClient({ queryCache: new IndexedQueryCache() })
+  persistQueryCache(client)
+  client.setQueryData(["folders", "box"], ["Inbox"])
+  for (const key of [[], [null], [{ toString: null }], [""], [["admin"], "other"]]) {
+    client.setQueryData(key, ["unrecognized"])
+    assert.deepEqual(client.getQueryData(key), ["unrecognized"])
+  }
+  window.dispatchEvent(new Event("pagehide"))
+  const { state } = JSON.parse(storage.getItem("blue-mail:query-cache"))
+  assert.deepEqual(state.queries.map((q) => q.queryKey), [["folders", "box"]])
 })
 
 test("message lists with extracted codes or full bodies stay in memory on write and restore", (t) => {
@@ -631,6 +606,10 @@ test("message lists with extracted codes or full bodies stay in memory on write 
       { snippet: "Your verification code: ۱۲۳ ۴۵۶" },
       { subject: "验证码 123 456" },
       { subject: "登录验证码", snippet: "012345" },
+      { subject: "登录验证码", snippet: "A2B3C4" },
+      { subject: "Your login code", snippet: "Welcome\n**ABC-123**\nExpires soon" },
+      { subject: "确认码", snippet: "•０１２ ３４５•" },
+      { subject: "验证码：12-34-56" },
     ].map((fields, index) => [
       ["mail-notifications", "inbox", index],
       { items: [mailRow("inbox", "localized", fields)] },
@@ -671,6 +650,32 @@ test("message lists with extracted codes or full bodies stay in memory on write 
   restoreQueryCache(restored)
   assert.deepEqual(restored.getQueryData(ordinary), ordinaryData)
   for (const [queryKey] of sensitive) assert.equal(restored.getQueryData(queryKey), undefined)
+  assert.equal(storage.getItem(key), null)
+})
+
+test("empty mail searches cannot persist verification codes in query keys or hashes", (t) => {
+  const client = new QueryClient()
+  let stop
+  t.after(() => stop?.())
+  const storage = mountStorage(t)
+  stop = persistQueryCache(client)
+  const empty = { pages: [{ items: [] }], pageParams: [""] }
+  const ordinary = ["messages", "box", "folder", "Inbox", "", "Invoice 123456", 50, "all"]
+  const sensitive = [
+    ["messages", "box", "folder", "Inbox", "", "验证码：123456", 50, "all"],
+    ["external-messages", "account", "Inbox", "１２３ ４５６", 50, "all", "direct"],
+    ["admin", "messages", "all", "all", "Your login code: ABC-123"],
+  ]
+  for (const key of [ordinary, ...sensitive]) client.setQueryData(key, empty)
+  window.dispatchEvent(new Event("pagehide"))
+  const key = "blue-mail:query-cache"
+  const saved = JSON.parse(storage.getItem(key))
+  assert.deepEqual(saved.state.queries.map((query) => query.queryKey), [ordinary])
+  storage.setItem(key, JSON.stringify({ at: Date.now(), state: dehydrate(client) }))
+  const restored = new QueryClient()
+  restoreQueryCache(restored)
+  assert.deepEqual(restored.getQueryData(ordinary), empty)
+  for (const queryKey of sensitive) assert.equal(restored.getQueryData(queryKey), undefined)
   assert.equal(storage.getItem(key), null)
 })
 
@@ -1235,14 +1240,109 @@ test("a single candidate still checks any prefix segments beyond the index", () 
   }
 })
 
-test("Mini App external account and folder lists stay in memory only", (t) => {
+for (const warm of [false, true]) {
+  test("write between network settlement and cache publication supersedes " + (warm ? "background reads" : "initial reads"), async (t) => {
+    const client = new QueryClient({ queryCache: new IndexedQueryCache() })
+    const prefix = ["folders"]
+    const activeKey = [...prefix, "active"]
+    const hiddenKey = [...prefix, "hidden"]
+    const previous = warm ? ["cached"] : undefined
+    if (warm) {
+      client.setQueryData(activeKey, previous)
+      client.setQueryData(hiddenKey, previous)
+    }
+    const active = watch(t, client, activeKey)
+    const hidden = watch(t, client, hiddenKey)
+    if (warm) void client.refetchQueries({ queryKey: prefix })
+    hidden.stop()
+    active.requests[0](["obsolete"])
+    hidden.requests[0](["obsolete"])
+    // Both transports have settled, but Query has not yet committed either result.
+    await Promise.resolve()
+    assert.equal(client.getQueryState(activeKey).fetchStatus, "fetching")
+    const refreshing = refreshAfterWrite(client, prefix)
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(active.requests.length, 2)
+    assert.equal(hidden.requests.length, 1)
+    for (const key of [activeKey, hiddenKey]) {
+      assert.deepEqual(client.getQueryData(key), previous)
+      assert.equal(client.getQueryState(key).isInvalidated, true)
+    }
+    assert.equal(client.getQueryState(activeKey).fetchStatus, "fetching")
+    active.requests[1](["current"])
+    await refreshing
+    assert.deepEqual(client.getQueryData(activeKey), ["current"])
+    assert.equal(client.getQueryState(hiddenKey).isInvalidated, true)
+  })
+}
+
+test("a deferred refresh cannot invalidate a replacement query after a session switch", async (t) => {
+  const client = new QueryClient({ queryCache: new IndexedQueryCache() })
+  const key = ["contacts"]
+  const old = watch(t, client, key)
+  old.requests[0](["previous"])
+  await Promise.resolve()
+  const refreshing = refreshAfterWrite(client, key)
+  startAuthSession(client)
+  client.setQueryData(key, ["current"])
+  const next = watch(t, client, key)
+  await refreshing
+  assert.equal(next.requests.length, 0)
+  assert.deepEqual(client.getQueryData(key), ["current"])
+  assert.equal(client.getQueryState(key).isInvalidated, false)
+})
+
+test("a second receipt during a settled read keeps the latest local patch and starts one replacement", async (t) => {
+  const client = new QueryClient({ queryCache: new IndexedQueryCache() })
+  const key = ["contacts"]
+  const active = watch(t, client, key)
+  active.requests[0](["obsolete"])
+  await Promise.resolve()
+  const first = refreshAfterWrite(client, key)
+  client.setQueryData(key, ["confirmed"])
+  const second = refreshAfterWrite(client, key)
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(active.requests.length, 2)
+  assert.deepEqual(client.getQueryData(key), ["confirmed"])
+  active.requests[1](["current"])
+  await Promise.all([first, second])
+  assert.deepEqual(client.getQueryData(key), ["current"])
+})
+
+test("outgoing mail filters, subjects and scheduled previews follow the same snapshot rules on save and reload", (t) => {
   const storage = mountStorage(t)
-  const client = new QueryClient()
-  persistQueryCache(client)
-  client.setQueryData(["miniapp-external", "reader"], { items: [] })
-  client.setQueryData(["miniapp-folders", "reader", "box"], { items: [] })
-  client.setQueryData(["public-settings"], { externalImapEnabled: true })
+  const client = new QueryClient({ queryCache: new IndexedQueryCache() })
+  const stop = persistQueryCache(client)
+  const queue = (mailboxId, q) => ["send-queue", { mailboxId, q, limit: 30, cursor: "" }]
+  const scheduled = (id) => ["scheduled-sends", id]
+  const row = (mailboxId, fields = {}) => ({ id: "sample", mailboxId, subject: "Meeting", ...fields })
+  const safe = [
+    [["send-queue", { mailboxId: "a", limit: 1 }], { items: [row("a")], activeCount: 2 }],
+    [queue("a", "Invoice 123456"), { items: [], total: 0 }],
+    [scheduled("a"), { items: [row("a", { snippet: "Postal code: 123456" })] }],
+  ]
+  const skipped = [
+    [queue("a", "１２３ ４５６"), { items: [] }],
+    [queue("a", "Login code: ABC-123"), { items: [] }],
+    [queue("a", ""), { items: [row("a", { subject: "验证码：１２３ ４５６" })] }],
+    [scheduled("b"), { items: [row("b", { subject: "Your login code", snippet: "ABC-123" })] }],
+    [scheduled("c"), { items: [row("c", { bodyText: "not a preview" })] }],
+    [scheduled("d"), { items: [row("other")] }],
+    [queue("b", ""), { items: [row("other")] }],
+  ]
+  for (const [key, data] of [...safe, ...skipped]) client.setQueryData(key, data)
   window.dispatchEvent(new Event("pagehide"))
-  const snapshot = JSON.parse(storage.getItem("blue-mail:query-cache"))
-  assert.deepEqual(snapshot.state.queries.map((q) => q.queryKey), [["public-settings"]])
+  stop()
+  const key = "blue-mail:query-cache"
+  const saved = JSON.parse(storage.getItem(key))
+  assert.deepEqual(saved.state.queries.map((q) => q.queryKey), safe.map(([key]) => key))
+  storage.setItem(key, JSON.stringify({ at: Date.now(), state: dehydrate(client) }))
+  const after = new QueryClient()
+  restoreQueryCache(after)
+  for (const [key, data] of safe) assert.deepEqual(after.getQueryData(key), data)
+  for (const [key, data] of skipped) {
+    assert.deepEqual(client.getQueryData(key), data)
+    assert.equal(after.getQueryData(key), undefined)
+  }
+  assert.equal(storage.getItem(key), null)
 })

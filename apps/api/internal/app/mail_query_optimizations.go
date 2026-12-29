@@ -13,20 +13,19 @@ const mailboxQuotaSQL = `SELECT mb.quota_mb,CASE WHEN mb.quota_mb>0 THEN
  ELSE 0 END FROM mailboxes mb WHERE mb.id=? AND mb.status='active'`
 
 func (a *App) loadMailFolderCounts(ctx context.Context, mailboxID, shareID string, customScope bool) ([]MailFolder, error) {
-	return a.queryFolderCounts(ctx, `SELECT id,address FROM mailboxes WHERE id=?`, mailboxID, shareID, customScope)
+	return a.queryFolderCounts(ctx, `SELECT id,address FROM mailboxes WHERE id=?`, []any{mailboxID}, shareID, customScope)
 }
 
 func (a *App) loadOwnedFolderCounts(ctx context.Context, userID string) ([]MailFolder, error) {
 	return a.queryFolderCounts(ctx, `SELECT mb.id,mb.address FROM mailboxes mb JOIN domains d ON d.id=mb.domain_id
-  WHERE mb.user_id=? AND mb.status='active' AND d.status='active'`, userID, "", false)
+  WHERE mb.user_id=? AND mb.status='active' AND d.status='active'`, []any{userID}, "", false)
 }
 
-func (a *App) queryFolderCounts(ctx context.Context, mailboxesSQL, scopeID, shareID string, customScope bool) ([]MailFolder, error) {
+func (a *App) queryFolderCounts(ctx context.Context, mailboxesSQL string, args []any, shareID string, customScope bool) ([]MailFolder, error) {
 	// 所有镜像文件夹（包括被隐藏的镜像）都由 folder_states 排除，无需再逐邮箱查隐藏列表。
 	where := `NOT EXISTS (SELECT 1 FROM external_imap_folder_states efs WHERE efs.local_folder_id=f.id)`
 	with := `WITH scoped_mailboxes AS (` + mailboxesSQL + `)`
 	messageScope := `m.mailbox_id IN (SELECT id FROM scoped_mailboxes)`
-	args := []any{scopeID}
 	if customScope {
 		// 先按授权文件夹定位邮件再分组，外层同样过滤文件夹并保留共享的空目录。
 		with += `, shared_folders AS (SELECT folder_id FROM mailbox_share_folders WHERE share_id=?)`

@@ -11,6 +11,7 @@ HTMLElement.prototype.scrollIntoView = () => {}
 globalThis.FormData = window.FormData
 const { AliasesSection } = await import("@/components/admin-aliases")
 const { api } = await import("@/lib/api")
+const { adminApi } = await import("@/lib/admin-api")
 const { startAuthSession } = await import("@/lib/auth-session")
 after(() => window.close())
 const directory = ["admin", "aliases"]
@@ -36,10 +37,10 @@ async function waitFor(predicate) {
   assert.ok(predicate())
 }
 function List() {
-  const request = useQuery({ queryKey: directory, queryFn: ({ signal }) => api.aliases(signal) })
+  const request = useQuery({ queryKey: directory, queryFn: ({ signal }) => adminApi.aliases(signal) })
   const domains = useQuery({
     queryKey: ["admin", "domains"],
-    queryFn: ({ signal }) => api.domains(signal),
+    queryFn: ({ signal }) => adminApi.domains(signal),
   })
   return h(AliasesSection, {
     aliases: request.data?.items ?? [],
@@ -58,11 +59,11 @@ async function setup(t, item = alias) {
     client.clear()
   })
   t.mock.method(api, "me", async () => ({ user: { id: "viewer", role: "admin", permissions: [] } }))
-  t.mock.method(api, "domains", async () => ({ items: [domain] }))
-  const list = t.mock.method(api, "aliases", async () => ({ items: [{ ...item }] }))
-  const update = t.mock.method(api, "updateAlias", async (_, patch) => ({ ...item, ...patch }))
-  const create = t.mock.method(api, "createAlias", async () => ({ ...item, enabled: true }))
-  const remove = t.mock.method(api, "deleteAlias", async () => ({ ok: true }))
+  t.mock.method(adminApi, "domains", async () => ({ items: [domain] }))
+  const list = t.mock.method(adminApi, "aliases", async () => ({ items: [{ ...item }] }))
+  const update = t.mock.method(adminApi, "updateAlias", async (_, patch) => ({ ...item, ...patch }))
+  const create = t.mock.method(adminApi, "createAlias", async () => ({ ...item, enabled: true }))
+  const remove = t.mock.method(adminApi, "deleteAlias", async () => ({ ok: true }))
   const show = (key) =>
     act(async () => root.render(h(QueryClientProvider, { client }, key && h(List, { key }))))
   await show("list")

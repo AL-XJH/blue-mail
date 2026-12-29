@@ -3,7 +3,7 @@ import { isPlausibleRecipient, mailboxAddressKey, storedRecipientInput } from ".
 
 import type { AllowedSender, Attachment, MailMessage } from "@/lib/api-types"
 import type { Language } from "@/lib/language"
-import { decodeMimeHeader, generateLabelColor } from "@/lib/utils"
+import { decodeMimeHeader, formatBytes, generateLabelColor } from "@/lib/utils"
 
 // 标签颜色优先用服务端存的值（seek.li 就是这么做的），缺失时才按名字哈希兜底。
 export function labelDotColor(label: { name: string; color?: string | null }): string {
@@ -20,6 +20,15 @@ export function mailLabelMembership(labels: MailMessage["labels"]) {
   }
   return (label: { id: string; name: string }) =>
     ids.has(label.id) || names.has(label.name.trim().toLowerCase())
+}
+
+// 格式化后可能恰好舍入到过滤边界，保留精确字节数供核对。
+export function mailSizeLabel(bytes: number) {
+  if (!Number.isSafeInteger(bytes) || bytes < 0) return
+  return {
+    text: uiText("邮件 {0}", [formatBytes(bytes)]),
+    exact: uiText("邮件大小 {0} 字节", [bytes]),
+  }
 }
 
 export function senderDisplayName(message: MailMessage) {

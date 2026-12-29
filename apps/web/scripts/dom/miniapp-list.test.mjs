@@ -15,8 +15,6 @@ const row = {
   mailboxId: "box",
   folder: "Inbox",
   from: "sender@example.org",
-  receivedAt: "2026-01-02T00:00:00Z",
-  snippet: "",
   subject: "First message",
   to: [],
   cc: [],
@@ -41,6 +39,7 @@ async function mount(t, messages) {
     client.clear()
   })
   t.mock.method(api, "publicSettings", async () => ({}))
+  t.mock.method(api, "me", async () => ({ user: { id: "u", role: "user", permissions: [] } }))
   t.mock.method(api, "myMailboxes", async () => ({
     items: [
       { id: "box", address: "me@example.org" },
@@ -209,4 +208,85 @@ test("Mini App ignores a previous reader's failure and cancels auto-read on mail
   await act(async () => second.resolve({ ...other, isRead: true }))
   assert.equal(document.querySelector("article"), null)
   assert.ok(!document.body.textContent.includes(other.subject))
+})
+
+test("Mini App reconciles a lost unstar receipt without marking read or reviving the row on refresh", async (t) => {
+  const lookup = Promise.withResolvers()
+  const refresh = Promise.withResolvers()
+  const post = Promise.withResolvers()
+  const calls = []
+  t.mock.method(globalThis, "fetch", (path, init) => {
+    calls.push([init.method || "GET", path])
+    if (init.method === "POST") return post.promise
+    if (path.endsWith("?markRead=0")) return lookup.promise
+    return Response.json({ ...row, isRead: true })
+  })
+  let reads = 0
+  await mount(t, async () => (++reads === 3 ? refresh.promise : { items: [row] }))
+  await select("筛选邮件", "starred")
+  await click(document.querySelector("main button"))
+  await click(byLabel("星标"))
+  await click(byLabel("返回"))
+  await click(byLabel("刷新"))
+  await act(async () => post.reject(new TypeError("lost")))
+  assert.deepEqual(calls, [
+    ["GET", "/api/mail/messages/first"],
+    ["POST", "/api/mail/messages/first/star"],
+    ["GET", "/api/mail/messages/first?markRead=0"],
+  ])
+  await act(async () => lookup.resolve(Response.json({ ...row, isStarred: false })))
+  await act(async () => refresh.resolve({ items: [row] }))
+  assert.ok(!document.body.textContent.includes(row.subject))
+  assert.equal(calls.length, 3)
+})
+
+test("an ambiguous star result holds the control until a matching read confirms the flag", async (t) => {
+  const lookup = Promise.withResolvers()
+  const detail = t.mock.method(api, "message", async (_id, options) =>
+    options.markRead === false ? lookup.promise : row
+  )
+  const post = t.mock.method(globalThis, "fetch", () => Response.json({ ok: true }))
+  await mount(t, async () => ({ items: [row] }))
+  await click(document.querySelector("main button"))
+  await click(byLabel("星标"))
+  assert.equal(detail.mock.callCount(), 2)
+  assert.ok(byLabel("星标").disabled)
+  await click(byLabel("星标"))
+  await act(async () => lookup.resolve({ ...row, mailboxId: "shared", isStarred: false }))
+  assert.equal(byLabel("星标").getAttribute("aria-pressed"), "true")
+  assert.ok(!byLabel("星标").disabled)
+  assert.equal(post.mock.callCount(), 1)
+})
+
+test("switching Mini App mailboxes stops an outstanding star lookup", async (t) => {
+  const lookup = Promise.withResolvers()
+  let signal
+  t.mock.method(api, "message", async (_id, options) => {
+    if (options.markRead !== false) return row
+    signal = options.signal
+    return lookup.promise
+  })
+  t.mock.method(api, "star", async () => {
+    throw new TypeError("lost")
+  })
+  await mount(t, async (_folder, _q, _cursor, id) => ({ items: id === "box" ? [row] : [] }))
+  await click(document.querySelector("main button"))
+  await click(byLabel("星标"))
+  await click(byLabel("返回"))
+  await select("选择邮箱", "shared")
+  assert.equal(signal?.aborted, true)
+  await act(async () => lookup.resolve({ ...row, isStarred: false }))
+  assert.equal(document.querySelector('[role="alert"]'), null)
+  assert.ok(!document.body.textContent.includes(row.subject))
+})
+
+test("a rejected star change rolls back without an extra detail read", async (t) => {
+  const detail = t.mock.method(api, "message", async () => row)
+  const post = t.mock.method(globalThis, "fetch", () => new Response(null, { status: 403 }))
+  await mount(t, async () => ({ items: [row] }))
+  await click(document.querySelector("main button"))
+  await click(byLabel("星标"))
+  assert.equal(byLabel("星标").getAttribute("aria-pressed"), "true")
+  assert.equal(post.mock.callCount(), 1)
+  assert.equal(detail.mock.callCount(), 1)
 })

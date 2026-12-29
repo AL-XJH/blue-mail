@@ -144,3 +144,24 @@ test("fractional resize reports round at the limits, collapsed and invalid sizes
     assert.equal(getSidebarWidth(), SIDEBAR_MAX_WIDTH)
   }
 })
+
+test("IME confirmation leaves pointer focus and sidebar state untouched, Caps Lock keeps shortcuts usable", async (t) => {
+  const { InputModalitySync } = await import("@/components/input-modality-sync")
+  const { render, shortcut, container } = mount(t)
+  const html = document.documentElement
+  t.after(() => { delete html.dataset.input })
+  await render("icon", {}, h(InputModalitySync))
+  window.dispatchEvent(new Event("pointerdown"))
+  assert.equal(html.dataset.input, "pointer")
+  for (const composition of [{ isComposing: true }, { keyCode: 229 }]) {
+    assert.equal(await shortcut(container, composition), false)
+    await shortcut(container, { ...composition, key: "Enter", ctrlKey: false })
+    assert.equal(html.dataset.input, "pointer")
+  }
+  assert.equal(document.cookie, "sidebar_state=true")
+  assert.equal(await shortcut(container, { key: "B", shiftKey: true }), false)
+  assert.equal(await shortcut(container, { key: "B" }), true)
+  assert.equal(document.cookie, "sidebar_state=false")
+  await shortcut(container, { key: "Tab", ctrlKey: false })
+  assert.equal(html.dataset.input, "keyboard")
+})

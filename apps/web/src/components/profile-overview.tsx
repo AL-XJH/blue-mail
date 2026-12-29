@@ -1,13 +1,15 @@
+import { useSessionMutation } from "@/hooks/use-credential-mutation"
 import { CREDENTIAL_WRITE_KEY, PASSWORD_WRITE_KEY } from "@/lib/profile-cache"
 import { clearQueryCacheSnapshot, refreshAfterWrite } from "@/lib/query-cache"
 import { NewPasswordInput } from "@/components/new-password-input"
 import { getInitialLanguage, uiText, useLanguage as useUiLanguage } from "@/lib/language"
-import { authSessionGeneration, credentialMutationOptions } from "@/lib/auth-session"
+import { authSessionGeneration } from "@/lib/auth-session"
 import { ApiError, errorMessage } from "@/lib/ui-errors"
 import { safeExternalRedirectUrl } from "@/lib/safe-redirect"
 import { StatsSummary } from "@/components/profile-stats-summary"
 import * as React from "react"
-import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
+import { useIsMutating, useQuery, useQueryClient } from "@tanstack/react-query"
+import { useNavigate } from "react-router-dom"
 import {
   Camera,
   CircleUserRound,
@@ -17,6 +19,7 @@ import {
   Link2,
   LockKeyhole,
   Monitor,
+  Settings,
   ShieldCheck,
   TriangleAlert,
 } from "lucide-react"
@@ -103,7 +106,7 @@ export default function ProfileOverview({
   // 切换标签再返回时也要等上一笔头像写入结束，避免上传和移除乱序覆盖。
   const avatarKey = ["profile-avatar", user.id]
   const avatarPending = useIsMutating({ mutationKey: avatarKey }) > 0
-  const uploadAvatar = useMutation({
+  const uploadAvatar = useSessionMutation({
     mutationKey: avatarKey,
     mutationFn: api.updateAvatar,
     onSuccess: ({ avatarUrl }) => {
@@ -118,7 +121,7 @@ export default function ProfileOverview({
       }),
   })
   const [confirmRemoveAvatar, setConfirmRemoveAvatar] = React.useState(false)
-  const removeAvatar = useMutation({
+  const removeAvatar = useSessionMutation({
     mutationKey: avatarKey,
     mutationFn: api.deleteAvatar,
     onSuccess: () => {
@@ -136,14 +139,12 @@ export default function ProfileOverview({
   // 看到旧请求的密钥。同时等在途写入结束，避免两次生成互相覆盖服务端密钥。
   const twoFactorKey = [...CREDENTIAL_WRITE_KEY, "two-factor"]
   const twoFactorBusy = useIsMutating({ mutationKey: twoFactorKey }) > 0 || password.isPending
-  const setupTwoFactor = useMutation({
+  const setupTwoFactor = useSessionMutation({
     mutationKey: twoFactorKey,
-    ...credentialMutationOptions,
     mutationFn: api.setupTwoFactor,
   })
-  const setTwoFactor = useMutation({
+  const setTwoFactor = useSessionMutation({
     mutationKey: twoFactorKey,
-    ...credentialMutationOptions,
     onMutate: authSessionGeneration,
     mutationFn: ({ form, enabled }: { form: FormData; enabled: boolean }) =>
       api.setTwoFactor(
@@ -661,10 +662,9 @@ function LinuxDoAuthSection({
   })
   const write = {
     mutationKey,
-    ...credentialMutationOptions,
     onMutate: () => ({ generation: authSessionGeneration(), before: identity.data }),
   }
-  const link = useMutation({
+  const link = useSessionMutation({
     ...write,
     mutationFn: (form: FormData) =>
       api.startLinuxDoLink({
@@ -680,7 +680,7 @@ function LinuxDoAuthSection({
       })
     },
   })
-  const unlink = useMutation({
+  const unlink = useSessionMutation({
     ...write,
     mutationFn: (form: FormData) =>
       api.unlinkLinuxDo({

@@ -104,3 +104,31 @@ test("an unavailable selection API does not prevent copying with a textarea", as
   assert.equal(await copyToClipboard("test"), true)
   assert.equal(document.querySelector("textarea"), null)
 })
+
+test("legacy copy restores input and textarea ranges even when refocusing selects everything", async (t) => {
+  window.isSecureContext = false
+  for (const tag of ["input", "textarea"]) {
+    const editor = document.createElement(tag)
+    editor.value = "draft text"
+    document.body.appendChild(editor)
+    t.after(() => editor.remove())
+    editor.addEventListener("focus", () => editor.select())
+    editor.focus()
+    editor.setSelectionRange(2, 5, "backward")
+    document.execCommand = () => true
+    assert.equal(await copyToClipboard("copy"), true)
+    assert.equal(document.activeElement, editor)
+    assert.deepEqual([editor.selectionStart, editor.selectionEnd, editor.selectionDirection], [2, 5, "backward"])
+  }
+})
+
+test("a partial fallback selection cannot copy an incomplete value or report success", async (t) => {
+  window.isSecureContext = false
+  const prototype = window.HTMLTextAreaElement.prototype
+  const setRange = prototype.setSelectionRange
+  t.mock.method(prototype, "setSelectionRange", function () { setRange.call(this, 0, 1) })
+  document.execCommand = t.mock.fn(() => true)
+  assert.equal(await copyToClipboard("whole value"), false)
+  assert.equal(document.execCommand.mock.callCount(), 0)
+  assert.equal(document.querySelector("textarea"), null)
+})

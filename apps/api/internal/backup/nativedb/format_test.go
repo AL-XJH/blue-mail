@@ -221,3 +221,75 @@ func TestFormatUTF8ValidationWithoutMaterializing(t *testing.T) {
 		t.Fatal("text was not materialized", err)
 	}
 }
+
+func TestSQLRowMatchesTypedSnapshot(t *testing.T) {
+	header := headerFixture()
+	header.Tables = append(header.Tables, Table{Name: "parts", Columns: []Column{
+		{Name: "blob", Type: "bytea"}, {Name: "derived", Type: "text", Generated: true}, {Name: "flag", Type: "boolean"}, {Name: "ratio", Type: "float"}, {Name: "stamp", Type: "timestamp"},
+	}})
+	limits := DefaultLimits()
+	var old, updated bytes.Buffer
+	reference, err := NewWriter(&old, header, limits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writer, err := NewWriter(&updated, header, limits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range []struct {
+		table  string
+		values []any
+	}{
+		{"messages", []any{[]byte("合成邮件\n"), int64(math.MaxInt64), nil}},
+		{"parts", []any{[]byte{0xff, 0, 1}, true, 1.25, time.Date(2026, 1, 1, 0, 0, 0, 123, time.UTC)}},
+		{"messages", []any{"", []byte("123"), "附件"}},
+	} {
+		cells := make([]Cell, len(row.values))
+		for i, v := range row.values {
+			cells[i], err = EncodeCell(v, row.table == "messages" && i != 1, limits.MaxCellBytes)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := reference.Row(row.table, cells); err != nil {
+			t.Fatal(err)
+		}
+		if err := writer.SQLRow(row.table, row.values); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if writer.Close() != nil || reference.Close() != nil || !bytes.Equal(old.Bytes(), updated.Bytes()) {
+		t.Fatal("SQL rows changed the snapshot encoding or digest")
+	}
+	if _, n, err := Read(t.Context(), bytes.NewReader(updated.Bytes()), limits, nil, nil); err != nil || n != 3 {
+		t.Fatal(n, err)
+	}
+}
+
+func TestSQLRowRejectsInvalidValues(t *testing.T) {
+	limits := DefaultLimits()
+	limits.MaxRows = 1
+	limits.MaxCellBytes = 4
+	var output bytes.Buffer
+	w, err := NewWriter(&output, headerFixture(), limits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	valid := []any{"good", int64(1), nil}
+	size := output.Len()
+	for _, row := range [][]any{nil, valid[:2], {nil, int64(1), nil}, {[]byte{0xff}, int64(1), nil}, {"large", int64(1), nil}, {"abc", []byte("large"), nil}, {"abc", math.NaN(), nil}, {"abc", time.Time{}, nil}, {"abc", struct{}{}, nil}} {
+		if err := w.SQLRow("messages", row); err != ErrInvalid {
+			t.Fatal("accepted invalid database row")
+		}
+	}
+	if w.SQLRow("unknown", valid) != ErrInvalid || output.Len() != size {
+		t.Fatal("invalid rows modified the snapshot")
+	}
+	if w.SQLRow("messages", valid) != nil || w.SQLRow("messages", valid) != ErrInvalid || w.Close() != nil {
+		t.Fatal("row limit or footer failed")
+	}
+	if _, n, err := Read(t.Context(), bytes.NewReader(output.Bytes()), limits, nil, nil); err != nil || n != 1 {
+		t.Fatal(n, err)
+	}
+}

@@ -15,8 +15,6 @@ function message(id: number) {
     mailboxId: "mine",
     subject: "Letter " + id,
     from: "desk@example.test",
-    folder: "Inbox",
-    snippet: "",
     to: [],
     cc: [],
     receivedAt: "2026-01-05T08:00:00Z",
@@ -60,15 +58,13 @@ test("Mini App search edits and pending pagination avoid rereading rendered mail
   const readMessages = api.messages
   t.mock.method(api, "messages", async (...args: Parameters<typeof api.messages>) => {
     const result = await readMessages(...args)
-    // The row reads the timestamp after response validation. Exclude the first
-    // read used to validate its type, and count all subsequent reads.
+    // receivedAt is formatted by the real row. Observe these reads after the API
+    // has parsed the response to count renders that leave the DOM unchanged.
     for (const item of result.items) {
       const receivedAt = item.receivedAt
-      let validated = false
       Object.defineProperty(item, "receivedAt", {
         get() {
-          if (validated) rendered.push(item.id)
-          validated = true
+          rendered.push(item.id)
           return receivedAt
         },
       })

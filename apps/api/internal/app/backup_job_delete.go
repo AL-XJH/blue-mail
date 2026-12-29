@@ -57,28 +57,78 @@ func (a *App) handlePreviewBackupDeletion(w http.ResponseWriter, r *http.Request
 	respondJSON(w, http.StatusOK, preview)
 }
 
+// Read the job, queue, destination vault and independently rotated Drive
+// client together. The vault stays sealed for jobs with no remaining copies.
+// A provider readback must always obtain a new snapshot before deletion.
+func (a *App) readBackupDeletionSnapshot(ctx context.Context, id string) (backupJob, backupRegistry, map[string]string, error) {
+	var job backupJob
+	var registry backupRegistry
+	if !backupJobIDPattern.MatchString(id) {
+		return job, registry, nil, errBackupJobMissing
+	}
+	key := backupJobPrefix + id
+	rows, err := a.readSettingValues(ctx, []string{key, backupRegistryKey, backupDestinationSetting, backupDriveClientSetting})
+	if err != nil {
+		return job, registry, nil, err
+	}
+	// A non-binary collation may match a differently spelled settings key.
+	// Do not interpret an unrecognized registry key as an empty queue.
+	for name := range rows {
+		switch name {
+		case key, backupRegistryKey, backupDestinationSetting, backupDriveClientSetting:
+		default:
+			return job, registry, nil, errBackupInvalid
+		}
+	}
+	raw, ok := rows[key]
+	if !ok {
+		return job, registry, nil, errBackupJobMissing
+	}
+	job, _, err = a.openBackupJob(id, raw)
+	if err != nil {
+		return job, registry, nil, err
+	}
+	if job.Kind == "restore" {
+		return job, registry, nil, errBackupRestoreKept
+	}
+	if !backupJobTerminal(job.Status) {
+		return job, registry, nil, errBackupJobActive
+	}
+	if raw, ok := rows[backupRegistryKey]; ok {
+		registry, _, err = a.openBackupRegistry(raw)
+		if err != nil {
+			return job, registry, nil, err
+		}
+		if err := a.checkBackupDeletionRegistry(ctx, id, registry); err != nil {
+			return job, registry, nil, err
+		}
+	}
+	return job, registry, rows, nil
+}
+
+func (a *App) backupDeletionVault(rows map[string]string) (backupDestinationState, error) {
+	policy, err := a.backupNetworkPolicy()
+	if err != nil {
+		return backupDestinationState{}, err
+	}
+	raw, ok := rows[backupDestinationSetting]
+	if !ok {
+		return backupDestinationState{}, nil
+	}
+	state, _, err := a.openBackupDestinationState(raw, policy)
+	return state, err
+}
+
 // Resolve all outstanding receipts before deleting the first copy. A stale
 // destination must not cause a predictable partial delete. This only reads
 // local configuration, never refreshes OAuth or probes remote storage.
 func (a *App) planBackupDeletion(ctx context.Context, id string) (backupJob, backupDeletePreview, error) {
 	var plan backupDeletePreview
-	job, _, err := a.backupReadJob(ctx, id)
-	if err != nil {
-		if errors.Is(err, errBackupMissing) {
-			err = errBackupJobMissing
-		}
-		return job, plan, err
-	}
-	if job.Kind == "restore" {
-		return job, plan, errBackupRestoreKept
-	}
-	if !backupJobTerminal(job.Status) {
-		return job, plan, errBackupJobActive
-	}
-	registry, _, err := a.backupDeletionGuard(ctx, id)
+	job, registry, rows, err := a.readBackupDeletionSnapshot(ctx, id)
 	if err != nil {
 		return job, plan, err
 	}
+	drive := backupDriveGuard{snapshot: rows}
 	plan = backupDeletePreview{JobID: id, Kind: backupJobKind(job), Copies: []backupDeleteCopy{}}
 	var vault *backupDestinationState
 	for _, result := range job.Results {
@@ -92,13 +142,13 @@ func (a *App) planBackupDeletion(ctx context.Context, id string) (backupJob, bac
 			item.Action = "skip"
 		} else {
 			if vault == nil {
-				current, _, err := a.loadBackupDestinationState(ctx)
+				current, err := a.backupDeletionVault(rows)
 				if err != nil {
 					return job, plan, err
 				}
 				vault = &current
 			}
-			_, _, ok := a.resolveBackupDeletionTarget(ctx, *vault, job, dest)
+			_, _, ok := a.resolveBackupDeletionTarget(ctx, *vault, job, dest, &drive)
 			if !ok {
 				plan.Blocked = true
 				item.Action = "blocked"
@@ -143,24 +193,28 @@ func (a *App) backupDeletionGuard(ctx context.Context, id string) (backupRegistr
 	if err != nil {
 		return registry, "", err
 	}
+	return registry, raw, a.checkBackupDeletionRegistry(ctx, id, registry)
+}
+
+func (a *App) checkBackupDeletionRegistry(ctx context.Context, id string, registry backupRegistry) error {
 	for _, pending := range registry.Pending {
 		if pending == id {
-			return registry, "", errBackupJobActive
+			return errBackupJobActive
 		}
 	}
 	if registry.Active != nil {
 		if registry.Active.ID == id {
-			return registry, "", errBackupJobActive
+			return errBackupJobActive
 		}
 		active, _, err := a.backupReadJob(ctx, registry.Active.ID)
 		if err != nil {
-			return registry, "", err
+			return err
 		}
 		if active.Restore != nil && active.Restore.SourceJobID == id {
-			return registry, "", errBackupJobActive
+			return errBackupJobActive
 		}
 	}
-	return registry, raw, nil
+	return nil
 }
 
 func (a *App) deleteBackupJobObject(ctx context.Context, job backupJob, result storage.Result) error {
@@ -168,7 +222,7 @@ func (a *App) deleteBackupJobObject(ctx context.Context, job backupJob, result s
 	if err != nil {
 		return err
 	}
-	target, record, ok := a.resolveBackupDeletionTarget(ctx, vault, job, result.DestinationID)
+	target, record, ok := a.resolveBackupDeletionTarget(ctx, vault, job, result.DestinationID, &backupDriveGuard{})
 	if !ok {
 		return errBackupDeleteTarget
 	}
@@ -193,23 +247,20 @@ func (a *App) deleteBackupJobObject(ctx context.Context, job backupJob, result s
 		remove = storage.DeleteVerifiedGuarded
 	}
 	guard := func(ctx context.Context) error {
-		if _, _, err := a.backupDeletionGuard(ctx, job.ID); err != nil {
-			return err
-		}
-		current, _, err := a.backupReadJob(ctx, job.ID)
+		current, _, rows, err := a.readBackupDeletionSnapshot(ctx, job.ID)
 		if err != nil {
 			return err
 		}
-		if !sameBackupAttempt(job, current) || !backupJobTerminal(current.Status) || current.Pruned[target.ID].State != "pending" {
+		if !sameBackupAttempt(job, current) || current.Pruned[target.ID].State != "pending" {
 			return errBackupConflict
 		}
 		// Readback can take minutes. The destination or its grant may have
 		// been replaced since we opened the remote object.
-		latest, _, err := a.loadBackupDestinationState(ctx)
+		latest, err := a.backupDeletionVault(rows)
 		if err != nil {
 			return err
 		}
-		if _, _, ok := a.resolveBackupDeletionTarget(ctx, latest, current, target.ID); !ok {
+		if _, _, ok := a.resolveBackupDeletionTarget(ctx, latest, current, target.ID, &backupDriveGuard{snapshot: rows}); !ok {
 			return errBackupDeleteTarget
 		}
 		return ctx.Err()
@@ -236,7 +287,7 @@ func (a *App) deleteBackupJobObject(ctx context.Context, job backupJob, result s
 
 // Disabled S3 and WebDAV destinations remain deletable. Drive refresh
 // requires an enabled destination and a grant for the current OAuth client.
-func (a *App) resolveBackupDeletionTarget(ctx context.Context, vault backupDestinationState, job backupJob, id string) (backupTarget, backupDestinationRecord, bool) {
+func (a *App) resolveBackupDeletionTarget(ctx context.Context, vault backupDestinationState, job backupJob, id string, grant *backupDriveGuard) (backupTarget, backupDestinationRecord, bool) {
 	for _, target := range job.Targets {
 		if target.ID != id {
 			continue
@@ -246,7 +297,6 @@ func (a *App) resolveBackupDeletionTarget(ctx context.Context, vault backupDesti
 				continue
 			}
 			if record.Config.Type == "drive" {
-				var grant backupDriveGuard
 				if record.Config.Disabled || !grant.accepts(ctx, a, record) {
 					break
 				}

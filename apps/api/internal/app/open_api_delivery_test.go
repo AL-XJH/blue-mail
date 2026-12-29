@@ -167,3 +167,40 @@ func TestOpenAPIDeliveryOutboxPreservesEventPairs(t *testing.T) {
 		t.Fatalf("notifications=%d longest key=%d err=%v", count, longest, err)
 	}
 }
+
+func TestOpenAPIDeliveryWebhookSameTimeQueueSelection(t *testing.T) {
+	a, events := deliveryBatchFixture(t, 2)
+	// A second queue with the same creation instant must win the same
+	// tie-break as the send detail and list endpoints.
+	if _, err := a.db.Exec("UPDATE send_queue SET sent_message_id='sent-1',message_id='<m1@example.test>',source='open_api' WHERE id='entry-000002'"); err != nil {
+		t.Fatal(err)
+	}
+	events[0].QueueID, events[0].MessageID = "", "sent-1"
+	events[1].QueueID, events[1].RFCMessageID = "", "<m1@example.test>"
+	if got := submitDeliveryBatch(t, a, events, 200); got.Accepted != 2 {
+		t.Fatal(got)
+	}
+	var count int
+	if err := a.db.QueryRow("SELECT COUNT(*) FROM delivery_events WHERE queue_id='entry-000002'").Scan(&count); err != nil || count != 2 {
+		t.Fatalf("receipts on latest queue = %d, want 2, err = %v", count, err)
+	}
+}
+
+func TestOpenAPIDeliveryWebhookProviderNamedLocal(t *testing.T) {
+	a, events := deliveryBatchFixture(t, 2)
+	events[1].Provider = "Local"
+	events[1].Status = "bounced"
+	if got := submitDeliveryBatch(t, a, events[1:], 200); got.Accepted != 1 {
+		t.Fatal(got)
+	}
+	status := openAPISendStatus{
+		MessageID: "sent-2", QueueID: events[1].QueueID, Status: "relayed",
+		Recipients: []string{"to@example.test"},
+	}
+	if err := a.applyDeliveryStatus(t.Context(), &status); err != nil {
+		t.Fatal(err)
+	}
+	if status.Status != "bounced" || len(status.RecipientStatuses) != 1 || status.RecipientStatuses[0].Provider != "local" {
+		t.Fatalf("status=%s receipts=%+v", status.Status, status.RecipientStatuses)
+	}
+}

@@ -1,5 +1,7 @@
 import * as React from "react"
 import {
+  ChevronLeft,
+  ChevronRight,
   CircleAlert,
   Download,
   Eye,
@@ -12,8 +14,14 @@ import {
   RotateCcw,
   Search,
 } from "lucide-react"
-import { attachmentPreviewPolicy, prepareAttachmentPreview } from "@/lib/mail-attachment-preview"
-import { AttachmentPreviewError, checkAttachmentSession } from "@/lib/mail-attachment-blob"
+import { AttachmentPreviewError } from "@/lib/mail-attachment-download"
+import {
+  AttachmentPreviewError,
+  checkAttachmentSession,
+  loadAttachmentBlob,
+  isPdfAttachment,
+  previewImageMime,
+} from "@/lib/mail-attachment-blob"
 import type { Attachment, MailMessage } from "@/lib/api-types"
 import { attachmentHref, indexMailAttachments } from "@/lib/mail-format"
 import { formatBytes } from "@/lib/utils"
@@ -21,8 +29,11 @@ import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { uiText, useLanguage } from "@/lib/language"
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog"
+import { isPlainTextAttachment, MAX_TEXT_PREVIEW_BYTES } from "@/lib/mail-text-preview-type"
 import { authSessionGeneration, useAuthSession } from "@/lib/auth-session"
 
+const MAX_PREVIEW_BYTES = 25 * 1024 * 1024
+const RECENT_TEXT_PREVIEWS = 3
 function previewStatusText(allowed: boolean, tooLarge: boolean, previewable: boolean) {
   if (!allowed) return "无附件访问权限"
   if (tooLarge) return "超过 {0} MB，请下载查看"
@@ -73,6 +84,13 @@ type MessageAttachmentProps = Pick<MailMessage, "id" | "externalAccountId"> & {
   storedLocally: boolean
   allowed: boolean
 }
+
+// 只有打开的预览订阅筛选结果。筛选时无需重渲染所有附件行。
+const PreviewList = React.createContext<{
+  rows: { attachment: Attachment; href: string }[]
+  visible?: Set<Attachment>
+  storedLocally: boolean
+} | null>(null)
 
 export const MessageAttachments = React.memo(function MessageAttachments(
   props: MessageAttachmentProps
@@ -190,33 +208,68 @@ function MessageAttachmentList({
           {uiText("{0} 个附件信息异常，无法加载。", [invalidCount])}
         </p>
       )}
-      {rows.map(({ attachment, href, content }) => (
-        <div key={href} hidden={visible && !visible.has(attachment)}>
-          {content}
-        </div>
-      ))}
+      <PreviewList.Provider value={{ rows, visible, storedLocally }}>
+        {rows.map(({ attachment, href, content }) => (
+          <div key={href} hidden={visible && !visible.has(attachment)}>
+            {content}
+          </div>
+        ))}
+      </PreviewList.Provider>
     </div>
   )
 }
 
 function previewOptions(filename: string, contentType: string) {
   const mime = contentType.split(";")[0].trim().toLowerCase()
-  const {
-    mime: previewMime,
-    text: isText,
-    previewable,
-    maxBytes,
-  } = attachmentPreviewPolicy({ name: filename, type: contentType })
-  return { mime, isPdf: previewMime === "application/pdf", isText, previewable, maxBytes }
+  const isPdf = isPdfAttachment(filename, mime)
+  // 后端 inlineImageContentType 白名单和 cid 内嵌图都含 avif，预览白名单要一致。
+  const imageMime = previewImageMime(filename, mime)
+  const isText = !isPdf && !imageMime && isPlainTextAttachment(filename, mime)
+  const previewable = isPdf || !!imageMime || isText
+  const maxBytes = isText ? MAX_TEXT_PREVIEW_BYTES : MAX_PREVIEW_BYTES
+  return { mime, isPdf, imageMime, isText, previewable, maxBytes }
 }
 
-export function ComposeAttachmentName({ file }: { file: File }) {
+type PreviewItem = {
+  source: string | File
+  filename: string
+  contentType: string
+  sizeBytes: number
+  storedSize?: number
+  position?: number
+}
+
+function localItem(file: File, position: number): PreviewItem {
+  return {
+    source: file,
+    position,
+    filename: file.name,
+    contentType: file.type || "",
+    sizeBytes: file.size,
+    storedSize: file.size,
+  }
+}
+
+function canPreview(item: PreviewItem) {
+  const { previewable, maxBytes } = previewOptions(item.filename, item.contentType)
+  return previewable && (item.storedSize === undefined || item.storedSize <= maxBytes)
+}
+
+export function ComposeAttachmentName({
+  file,
+  files,
+  index = 0,
+}: {
+  file: File
+  files?: File[]
+  index?: number
+}) {
   const trigger = React.useRef<HTMLButtonElement>(null)
   const dialogId = React.useId()
   const [selected, setSelected] = React.useState<File | null>(null)
   const options = previewOptions(file.name, file.type || "")
   const name = (
-    <bdi className="min-w-0 max-w-48 truncate" title={file.name}>
+    <bdi className="min-w-0 truncate text-[13px] font-medium" title={file.name}>
       {file.name}
     </bdi>
   )
@@ -224,7 +277,15 @@ export function ComposeAttachmentName({ file }: { file: File }) {
   // 否则撤销移除后会在没有点击的情况下重新展示旧文件。
   const open = selected === file
   if (selected && !open) setSelected(null)
-  if (!options.previewable || file.size > options.maxBytes) return name
+  if (!options.previewable || file.size > options.maxBytes)
+    return (
+      <span className="flex min-w-0 flex-1 items-center gap-1.5">
+        <span aria-hidden="true" className="shrink-0 text-muted-foreground">
+          {attachmentGlyph(file.name, options.mime)}
+        </span>
+        {name}
+      </span>
+    )
   return (
     <>
       <Button
@@ -232,7 +293,7 @@ export function ComposeAttachmentName({ file }: { file: File }) {
         type="button"
         size="sm"
         variant="link"
-        className="h-8 min-w-0 shrink gap-1.5 px-0 text-xs font-medium text-brand-strong"
+        className="h-8 min-w-0 flex-1 justify-start gap-1.5 px-0 text-brand-strong"
         aria-haspopup="dialog"
         aria-label={uiText("预览附件 {0}", [file.name])}
         aria-expanded={open}
@@ -251,12 +312,10 @@ export function ComposeAttachmentName({ file }: { file: File }) {
         >
           <AttachmentPreview
             dialogId={dialogId}
-            open
             trigger={trigger}
-            filename={file.name}
-            source={file}
-            options={options}
-            contentType={file.type}
+            initial={localItem(file, index)}
+            files={files}
+            onInvalid={() => setSelected(null)}
           />
         </Dialog>
       )}
@@ -282,17 +341,17 @@ export const MailAttachment = React.memo(function MailAttachment({
   const [language] = useLanguage()
   const trigger = React.useRef<HTMLButtonElement>(null)
   const dialogId = React.useId()
-  // 首次点击才挂载弹窗。关闭时让 Radix 完成退场动画和焦点恢复。
-  const [open, setOpen] = React.useState<boolean | null>(null)
+  const [open, setOpen] = React.useState(false)
   const options = previewOptions(filename, contentType)
   const { mime, previewable, maxBytes } = options
   // 直连 IMAP 的 BODYSTRUCTURE 可能是 Base64 编码后的长度，按实际下载字节限制预览。
   const storedSize = storedLocally ? sizeBytes : undefined
   const tooLarge = storedSize !== undefined && storedSize > maxBytes
   const t = (value: string) => uiText(value, [maxBytes / (1024 * 1024)], language)
+  const canPreview = allowed && previewable && !tooLarge
 
   React.useEffect(() => {
-    if (!allowed || !previewable || tooLarge) setOpen(null)
+    if (!allowed || !previewable || tooLarge) setOpen(false)
   }, [allowed, previewable, tooLarge])
 
   return (
@@ -339,18 +398,14 @@ export const MailAttachment = React.memo(function MailAttachment({
           </div>
         )}
       </div>
-      {open !== null && allowed && previewable && !tooLarge && (
+      {open && allowed && previewable && !tooLarge && (
         <Dialog open={open} onOpenChange={setOpen}>
           <AttachmentPreview
             key={href}
             dialogId={dialogId}
-            open={open}
             trigger={trigger}
-            filename={filename}
-            source={href}
-            storedSize={storedSize}
-            options={options}
-            contentType={contentType}
+            initial={{ source: href, filename, sizeBytes, storedSize, contentType }}
+            onInvalid={() => setOpen(false)}
           />
         </Dialog>
       )}
@@ -358,36 +413,26 @@ export const MailAttachment = React.memo(function MailAttachment({
   )
 })
 
-function AttachmentPreview({
-  dialogId,
-  open,
-  trigger,
-  filename,
-  source,
-  storedSize,
-  options,
-  contentType,
+function PreviewBody({
+  item,
+  searchRef,
+  recentText,
 }: {
-  dialogId: string
-  open: boolean
-  trigger: React.RefObject<HTMLButtonElement | null>
-  filename: string
-  source: string | File
-  storedSize?: number
-  options: ReturnType<typeof previewOptions>
-  contentType: string
+  item: PreviewItem
+  searchRef: React.RefObject<HTMLInputElement | null>
+  recentText: Map<string, ArrayBuffer>
 }) {
-  const { maxBytes, isPdf, isText } = options
+  const { source, filename, contentType, storedSize } = item
+  const options = previewOptions(filename, contentType)
+  const { maxBytes, isPdf, imageMime, isText } = options
   const [language] = useLanguage()
   const t = (value: string) => uiText(value, [maxBytes / (1024 * 1024)], language)
   const [preview, setPreview] = React.useState<React.ReactNode>(null)
-  const searchRef = React.useRef<HTMLInputElement>(null)
   const [error, setError] = React.useState("")
   const [retryVersion, setRetryVersion] = React.useState(0)
   React.useEffect(() => {
     setPreview(null)
     setError("")
-    if (!open) return
     const controller = new AbortController()
     const generation = authSessionGeneration()
     function checkActive() {
@@ -397,14 +442,20 @@ function AttachmentPreview({
     let objectUrl = ""
     void (async () => {
       try {
+        // 只复用当前弹窗中已核对大小的本地存储文本，最多 3 MiB。
+        // 直连 IMAP 可能复用分件号，返回上一件时仍需重新下载。
+        const cacheKey =
+          isText && typeof source === "string" && storedSize !== undefined
+            ? JSON.stringify([source, filename, contentType, storedSize])
+            : undefined
+        const cached = cacheKey ? recentText.get(cacheKey) : undefined
         // 非 PDF 文件的预览控件与附件并行下载，模块加载失败也可通过重试恢复。
-        const [result, viewer] = await Promise.all([
-          prepareAttachmentPreview(
-            typeof source === "string"
-              ? { href: source, name: filename, type: contentType, size: storedSize }
-              : source,
-            controller.signal
-          ),
+        const [data, viewer] = await Promise.all([
+          cached
+            ? null
+            : typeof source === "string"
+              ? loadAttachmentBlob(source, maxBytes, storedSize, controller.signal)
+              : { blob: source },
           isPdf
             ? null
             : isText
@@ -416,18 +467,38 @@ function AttachmentPreview({
                 })),
         ])
         checkActive()
-        if (result.kind === "text") {
-          if (!viewer || !("TextAttachmentPreview" in viewer)) throw new Error("无法加载文本预览")
+        if (viewer && "TextAttachmentPreview" in viewer) {
+          const bytes = cached ?? (await data?.blob.arrayBuffer())
+          checkActive()
+          if (!bytes) return
+          if (cacheKey) {
+            recentText.delete(cacheKey)
+            recentText.set(cacheKey, bytes)
+            if (recentText.size > RECENT_TEXT_PREVIEWS) {
+              const oldest = recentText.keys().next().value
+              if (oldest !== undefined) recentText.delete(oldest)
+            }
+          }
           setPreview(
             <viewer.TextAttachmentPreview
-              bytes={result.bytes}
+              bytes={bytes}
               contentType={contentType}
               searchRef={searchRef}
             />
           )
           return
         }
-        objectUrl = URL.createObjectURL(result.blob)
+        if (!data) return
+        const { blob } = data
+        // PDF 规范允许文件头出现在前 1024 字节内（可带前导字节）。
+        if (isPdf && !(await blob.slice(0, 1024).text()).includes("%PDF-")) {
+          throw new AttachmentPreviewError("文件不是有效的 PDF，请下载后检查。")
+        }
+        checkActive()
+        // 只使用白名单内的 MIME，禁止渲染附件自带的 HTML 或 SVG。
+        objectUrl = URL.createObjectURL(
+          new Blob([blob], { type: isPdf ? "application/pdf" : imageMime })
+        )
         setPreview(
           viewer && "ImageAttachmentPreview" in viewer ? (
             <viewer.ImageAttachmentPreview
@@ -458,15 +529,17 @@ function AttachmentPreview({
       if (objectUrl) URL.revokeObjectURL(objectUrl)
     }
   }, [
-    open,
     filename,
     contentType,
     language,
     source,
     isPdf,
+    imageMime,
     isText,
     maxBytes,
     storedSize,
+    searchRef,
+    recentText,
     retryVersion,
   ])
 
@@ -485,6 +558,98 @@ function AttachmentPreview({
     </p>
   )
   return (
+    <div className="min-h-0 flex-1 overflow-auto rounded-xl border border-border/80 bg-muted/30">
+      {error ? (
+        <div
+          role="alert"
+          className="flex min-h-full flex-col items-center justify-center gap-3 p-5 text-center text-sm leading-6"
+        >
+          <span
+            aria-hidden="true"
+            className="grid size-11 place-items-center rounded-xl border border-destructive/25 bg-destructive/10 text-destructive dark:text-rose-300"
+          >
+            <CircleAlert className="size-5" />
+          </span>
+          <p className="max-w-sm text-muted-foreground">
+            {typeof source === "string"
+              ? t(error)
+              : t("无法预览此附件，请检查文件内容或重新添加。")}
+          </p>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => setRetryVersion((version) => version + 1)}
+          >
+            <RotateCcw aria-hidden="true" />
+            {t("重试")}
+          </Button>
+        </div>
+      ) : (
+        (preview ?? loading)
+      )}
+    </div>
+  )
+}
+
+function AttachmentPreview({
+  dialogId,
+  trigger,
+  initial,
+  files,
+  onInvalid,
+}: {
+  dialogId: string
+  trigger: React.RefObject<HTMLButtonElement | null>
+  initial: PreviewItem
+  files?: File[]
+  onInvalid: () => void
+}) {
+  const list = React.useContext(PreviewList)
+  const searchRef = React.useRef<HTMLInputElement>(null)
+  const previous = React.useRef<HTMLButtonElement>(null)
+  const next = React.useRef<HTMLButtonElement>(null)
+  const [recentText] = React.useState(() => new Map<string, ArrayBuffer>())
+  const [selected, setSelected] = React.useState(initial)
+  const items = React.useMemo(() => {
+    if (files) return files.map(localItem).filter(canPreview)
+    if (!list || typeof initial.source !== "string") return [initial]
+    const result: PreviewItem[] = []
+    for (const { attachment, href } of list.rows) {
+      if (list.visible && !list.visible.has(attachment)) continue
+      const { filename, contentType, sizeBytes } = attachment
+      const item = {
+        source: href,
+        filename,
+        contentType,
+        sizeBytes,
+        storedSize: list.storedLocally ? sizeBytes : undefined,
+      }
+      if (canPreview(item)) result.push(item)
+    }
+    return result
+  }, [files, list, initial])
+  // 列表刷新后只允许继续查看同一个附件。远程分件号可能复用，本地同名文件按对象和位置区分。
+  const index = items.findIndex(
+    (item) =>
+      item.source === selected.source &&
+      item.position === selected.position &&
+      item.filename === selected.filename &&
+      item.contentType === selected.contentType &&
+      item.sizeBytes === selected.sizeBytes &&
+      item.storedSize === selected.storedSize
+  )
+  React.useLayoutEffect(() => {
+    if (index < 0) onInvalid()
+  }, [index, onInvalid])
+  if (index < 0) return null
+  const { filename, source, contentType } = selected
+  const options = previewOptions(filename, contentType)
+  const multiple = items.length > 1
+  function step(direction: number) {
+    setSelected(items[(index + direction + items.length) % items.length])
+  }
+  return (
     <DialogContent
       id={dialogId}
       onCloseAutoFocus={(event) => {
@@ -495,21 +660,40 @@ function AttachmentPreview({
       }}
       data-blue-mail-i18n-ignore
       aria-describedby={undefined}
-      closeLabel={t("关闭")}
+      closeLabel={uiText("关闭")}
       className="flex h-[85dvh] w-[95vw] max-w-5xl flex-col gap-3 rounded-2xl bg-card p-3 text-card-foreground sm:p-5 motion-reduce:animate-none [&>div.absolute>button]:grid [&>div.absolute>button]:size-8 [&>div.absolute>button]:place-items-center"
       onKeyDown={(event) => {
         const input = searchRef.current
         if (
-          !input ||
           event.defaultPrevented ||
           event.nativeEvent.isComposing ||
           event.nativeEvent.keyCode === 229 ||
-          !(event.ctrlKey || event.metaKey) ||
           event.altKey ||
-          event.shiftKey ||
-          event.key.toLowerCase() !== "f"
+          event.shiftKey
         )
           return
+        // 给查找框、文本和可滚动图片保留方向键。
+        if (
+          multiple &&
+          !event.ctrlKey &&
+          !event.metaKey &&
+          (event.key === "ArrowLeft" || event.key === "ArrowRight") &&
+          (event.target === event.currentTarget ||
+            (event.target instanceof Element &&
+              event.target.closest("button:not([role=combobox])")))
+        ) {
+          event.preventDefault()
+          event.stopPropagation()
+          if (!event.repeat) {
+            const backward = event.key === "ArrowLeft"
+            // 切换会卸载当前文件的工具栏，先移交键盘焦点。
+            const target = backward ? previous : next
+            target.current?.focus({ preventScroll: true })
+            step(backward ? -1 : 1)
+          }
+          return
+        }
+        if (!input || !(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== "f") return
         event.preventDefault()
         event.stopPropagation()
         input.focus()
@@ -518,10 +702,9 @@ function AttachmentPreview({
       onEscapeKeyDown={(event) => {
         const input = searchRef.current
         if (
-          event.isComposing ||
-          event.keyCode === 229 ||
-          event.repeat ||
-          (input?.value && event.target === input)
+          input &&
+          event.target === input &&
+          (input.value || event.isComposing || event.keyCode === 229)
         )
           event.preventDefault()
       }}
@@ -539,43 +722,69 @@ function AttachmentPreview({
           </bdi>
         </DialogTitle>
       </DialogHeader>
-      <div className="min-h-0 flex-1 overflow-auto rounded-xl border border-border/80 bg-muted/30">
-        {error ? (
-          <div
-            role="alert"
-            className="flex min-h-full flex-col items-center justify-center gap-3 p-5 text-center text-sm leading-6"
-          >
-            <span
-              aria-hidden="true"
-              className="grid size-11 place-items-center rounded-xl border border-destructive/25 bg-destructive/10 text-destructive dark:text-rose-300"
-            >
-              <CircleAlert className="size-5" />
-            </span>
-            <p className="max-w-sm text-muted-foreground">
-              {typeof source === "string"
-                ? t(error)
-                : t("无法预览此附件，请检查文件内容或重新添加。")}
-            </p>
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              onClick={() => setRetryVersion((version) => version + 1)}
-            >
-              <RotateCcw aria-hidden="true" />
-              {t("重试")}
-            </Button>
-          </div>
-        ) : (
-          (preview ?? loading)
-        )}
-      </div>
-      {typeof source === "string" && (
-        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/80 pt-3">
-          <p className="min-w-0 flex-1 text-xs leading-5 text-muted-foreground">
-            {t("无法显示或浏览器不支持预览？可下载后查看。")}
-          </p>
-          <AttachmentDownloadButton href={source} filename={filename} label={t("下载附件")} icon />
+      <PreviewBody
+        key={typeof source === "string" ? source : selected.position}
+        item={selected}
+        searchRef={searchRef}
+        recentText={recentText}
+      />
+      {(multiple || typeof source === "string") && (
+        <div className="flex flex-wrap items-center justify-center gap-2 border-t border-border/80 pt-3">
+          {multiple && (
+            <div role="group" aria-label={uiText("切换附件")} className="flex items-center gap-1">
+              <Button
+                ref={previous}
+                type="button"
+                variant="outline"
+                size="icon"
+                className="size-8"
+                aria-keyshortcuts="ArrowLeft"
+                title={uiText("上一个附件 (←)")}
+                aria-label={uiText("上一个附件")}
+                onClick={() => step(-1)}
+              >
+                <ChevronLeft aria-hidden="true" />
+              </Button>
+              <span role="status" className="min-w-12 text-center text-xs font-medium tabular-nums">
+                {uiText("{0} / {1}", [index + 1, items.length])}
+                <span className="sr-only"> {filename}</span>
+              </span>
+              <Button
+                ref={next}
+                type="button"
+                variant="outline"
+                size="icon"
+                className="size-8"
+                aria-keyshortcuts="ArrowRight"
+                title={uiText("下一个附件 (→)")}
+                aria-label={uiText("下一个附件")}
+                onClick={() => step(1)}
+              >
+                <ChevronRight aria-hidden="true" />
+              </Button>
+            </div>
+          )}
+          {typeof source === "string" && (
+            <>
+              <p
+                className={
+                  multiple
+                    ? "sr-only sm:not-sr-only sm:flex-1 sm:text-center sm:text-xs sm:text-muted-foreground"
+                    : "min-w-0 flex-1 text-xs leading-5 text-muted-foreground"
+                }
+              >
+                {uiText("无法显示或浏览器不支持预览？可下载后查看。")}
+              </p>
+              <div className="ml-auto">
+                <AttachmentDownloadButton
+                  href={source}
+                  filename={filename}
+                  label={uiText("下载附件")}
+                  icon
+                />
+              </div>
+            </>
+          )}
         </div>
       )}
     </DialogContent>

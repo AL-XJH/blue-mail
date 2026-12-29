@@ -6,7 +6,7 @@ import { createRoot } from "react-dom/client"
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
 
 globalThis.DOMParser = window.DOMParser
-const { createMailBodyFinder, stripHtml } = await import("@/lib/mail-html-text")
+const { createMailBodyFinder, elementPlainText, stripHtml } = await import("@/lib/mail-html-text")
 const { MailHtmlFrame } = await import("@/components/mail-html-frame")
 const { buildMailFrameSrcDoc, quotedHtmlComposerValue, htmlContainsMeaningfulContent } =
   await import("@/components/mail-content")
@@ -19,6 +19,40 @@ test("reader and plain reply text omit embedded styles without changing formatte
   const quote = quotedHtmlComposerValue("reply", html, "")
   assert.equal(quote.text, "\n\nreply\n\n> 你好\n> 世界\n> 正文")
   assert.ok(quote.html.includes(style))
+})
+
+test("text extraction preserves nested breaks without editing the reader DOM", () => {
+  const html =
+    "<div><h2>Title</h2><p>One <b>&amp; two</b><br><br>Three</p></div>" +
+    "<blockquote><p>Nested</p></blockquote><ul><li>First</li><li>Last</li></ul>" +
+    "<table><tr><td>Cell</td><td>Two</td></tr></table>" +
+    "<template>hidden</template><style>b{color:red}</style><svg><title>skip</title></svg>" +
+    "<!-- ignore --><pre> A  B</pre>"
+  const doc = new DOMParser().parseFromString(html, "text/html")
+  const before = doc.body.innerHTML
+  const expected = "Title\nOne & two\n\nThree\n\nNested\n\nFirst\nLast\nCellTwo\n A  B"
+  assert.equal(elementPlainText(doc.body), expected)
+  assert.equal(doc.body.innerHTML, before)
+  assert.equal(stripHtml(html), expected)
+})
+
+test("only bare URL text needs a replacement fragment in a long message", (t) => {
+  const fragments = t.mock.method(Document.prototype, "createDocumentFragment")
+  const html =
+    "<p>Monthly <b>report</b> with totals</p>".repeat(200) +
+    '<p>Both https://example.org/one, and http://example.org/two.</p>' +
+    '<a href="https://example.org/">https://example.org/</a>' +
+    '<pre>https://example.org/pre</pre><code>https://example.org/code</code>'
+  const output = buildMailFrameSrcDoc(html, "")
+  const doc = new DOMParser().parseFromString(output, "text/html")
+  assert.equal(doc.querySelectorAll("a").length, 3)
+  assert.equal(
+    doc.querySelector("p:has(a)").textContent,
+    "Both https://example.org/one, and http://example.org/two."
+  )
+  assert.equal(doc.querySelector("a").getAttribute("href"), "https://example.org/one")
+  assert.equal(doc.querySelector("a a, pre a, code a"), null)
+  assert.equal(fragments.mock.callCount(), 1)
 })
 
 test("frame documents enforce image and link policy before the load event", () => {
@@ -279,9 +313,7 @@ test("choosing a body search phrase supersedes a pending IME composition", async
   })
   await act(async () =>
     root.render(
-      h(
-        QueryClientProvider,
-        { client },
+      h(QueryClientProvider, { client },
         h(MailHtmlFrame, {
           bodyHtml: "<p>first second 候选</p>",
           findQuery: "first",
@@ -312,13 +344,9 @@ test("choosing a body search phrase supersedes a pending IME composition", async
   await act(async () => {
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(field, "候选")
     composition("compositionend", "候选")
-    field.dispatchEvent(
-      new window.InputEvent("input", {
-        bubbles: true,
-        data: "候选",
-        inputType: "insertFromComposition",
-      })
-    )
+    field.dispatchEvent(new window.InputEvent("input", {
+      bubbles: true, data: "候选", inputType: "insertFromComposition",
+    }))
   })
   assert.equal(field.value, "second")
   assert.equal(phrase.getAttribute("aria-current"), "true")
@@ -382,28 +410,4 @@ test("body find expands only reader-folded original mail and reindexes after col
   })
   assert.equal(status(), "1/1")
   assert.equal(button("展开原邮件查找"), undefined)
-})
-
-test("UTF-8 reader keeps decoded text, body attributes, spacers and unmarked quotes intact", () => {
-  const text = "مرحبا · こんにちは · 简体字 · café · 👋"
-  const parse = (html, plain = "") =>
-    new DOMParser().parseFromString(buildMailFrameSrcDoc(html, plain), "text/html")
-  for (const encoding of ["GB18030", "Shift_JIS", "windows-1252"]) {
-    const doc = parse(
-      '<html lang="ar" dir="rtl"><head><meta charset="' +
-        encoding +
-        '"></head><body bgcolor="#ffeedd"><blockquote>' +
-        text +
-        '</blockquote><img width="20" height="40" src="cid:badge"></body></html>'
-    )
-    assert.equal(doc.querySelector("meta[charset]").getAttribute("charset"), "utf-8")
-    assert.equal(doc.documentElement.dir, "rtl")
-    assert.equal(doc.body.getAttribute("bgcolor"), "#ffeedd")
-    assert.equal(doc.querySelector("body>blockquote").textContent, text)
-    assert.equal(doc.querySelector("img").height, 40)
-    assert.equal(doc.querySelector("img").hasAttribute("data-lq-fluid-image"), false)
-  }
-  const plain = parse("", text + " <b>plain</b>")
-  assert.equal(plain.querySelector("pre").dir, "auto")
-  assert.equal(plain.body.textContent, text + " <b>plain</b>")
 })

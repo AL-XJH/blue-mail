@@ -761,6 +761,13 @@ func htmlEscape(s string) string {
 	return mailTextEscaper.Replace(s)
 }
 
+// 窄窗格内把每侧留白限制在容器的 1/32，保留等宽字号。最大宽度同步
+// 扣除两侧留白，兼容 content-box。旧客户端仍可使用前面的固定值。
+const (
+	plainMailInset  = "min(0.75em, 3.125%)"
+	plainMailInsets = "min(1.5em, 6.25%)"
+)
+
 // plainMailHTML 仅用于没有富文本的邮件。保留 p/br 结构供引用折叠和不支持
 // CSS 的客户端使用。pre-wrap 会把残留的 CR 也显示为换行，须先统一行尾。
 func plainMailHTML(text string) string {
@@ -778,12 +785,12 @@ func plainMailHTML(text string) string {
 	// 仅报表行使用中西文宽度为 2:1 的等宽字体，问候和签名仍按普通正文排版。
 	const prose = "line-height:1.65;font-family:system-ui,Segoe UI,Arial,sans-serif;font-size:1rem"
 	const columns = "line-height:1.55;font-family:Sarasa Mono SC,Noto Sans Mono CJK SC,ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:0.9375rem"
-	const frame = ";border:1px solid rgba(100,116,139,0.48);border-radius:0.5em;padding:0.55em 0.75em"
+	const frame = ";border:1px solid rgba(100,116,139,0.48);border-radius:0.5em;padding:0.55em 0.75em;padding:0.55em " + plainMailInset
 	// 清洗后可能只继承 break-word，长编号仍会撑大 inline-block 的最小内容宽度。
 	// 扣除两侧 padding 和边框，不依赖客户端保留 box-sizing。
 	// 报表和引用独立排版，紧邻正文时也留出间距，不插入额外换行。
 	const blockStyle = `" style="display:inline-block;vertical-align:top;text-align:start;margin:0.18em 0;`
-	const reportStyle = `max-width:calc(100% - 1.5em - 2px);` + columns + frame + `">`
+	const reportStyle = `max-width:calc(100% - 1.5em - 2px);max-width:calc(100% - ` + plainMailInsets + ` - 2px);` + columns + frame + `">`
 	const spanEnd = "</span>"
 	typography := prose
 	blocks := plainMailColumnBlocks(text)
@@ -917,7 +924,8 @@ func plainMailQuotedReport(text string) bool {
 // 仅包住行首有明确引用前缀的连续行。保留符号，关闭样式、复制或重新
 // 提取纯文本时仍能区分层级。按引文本身的阅读方向放置起始侧竖线。
 func plainMailQuoteStyle(dir string) string {
-	const style = `max-width:calc(100% - 1.5em - 3px);padding:0.4em 0.75em;border-radius:0.45em;background-color:rgba(100,116,139,0.12);border-style:solid;border-color:rgba(90,136,197,0.9);border-width:`
+	const style = `max-width:calc(100% - 1.5em - 3px);max-width:calc(100% - ` + plainMailInsets + ` - 3px);` +
+		`padding:0.4em 0.75em;padding:0.4em ` + plainMailInset + `;border-radius:0.45em;background-color:rgba(100,116,139,0.12);border-style:solid;border-color:rgba(90,136,197,0.9);border-width:`
 	if dir == "rtl" {
 		return style + `0 3px 0 0`
 	}

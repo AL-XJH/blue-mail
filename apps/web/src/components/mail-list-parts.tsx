@@ -2,25 +2,13 @@ import * as React from "react"
 import { Input } from "@/components/ui/input"
 import { SidebarMenuButton } from "@/components/ui/sidebar"
 import { ScrollArea } from "@/components/ui/scroll-area"
-import {
-  Check,
-  ChevronDown,
-  ChevronLeft,
-  ChevronRight,
-  RefreshCcw,
-  Mail,
-  MailOpen,
-  Plus,
-} from "lucide-react"
-import { Checkbox } from "@/components/ui/checkbox"
+import { Check, ChevronDown, ChevronLeft, ChevronRight, Mail, MailOpen, Plus } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Skeleton } from "@/components/ui/skeleton"
 import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
-  DropdownMenuLabel,
-  DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu"
 import { uiText, useLanguage as useUiLanguage } from "@/lib/language"
@@ -31,13 +19,11 @@ import { cn } from "@/lib/utils"
 export function MailListScrollArea({
   scope,
   pending,
-
   page,
   children,
 }: {
   scope: string
   pending: boolean
-
   page: number
   children: React.ReactNode
 }) {
@@ -51,7 +37,7 @@ export function MailListScrollArea({
       ref={root}
       aria-busy={pending}
       inert={pending}
-      className="@container/mail min-h-0 flex-1 bg-card transition-opacity aria-busy:opacity-60"
+      className="@container/mail min-h-0 flex-1 bg-card transition-opacity aria-busy:opacity-60 [&_[data-radix-scroll-area-viewport]>div:has(.mail-empty)]:min-h-full [&_[data-radix-scroll-area-viewport]>div:has(.mail-empty)]:content-center"
     >
       {children}
     </ScrollArea>
@@ -178,11 +164,11 @@ export function MailEmptyState({
   tone?: "brand" | "danger"
 }) {
   return (
-    <div className="mail-empty flex min-h-60 flex-col items-center justify-center gap-4 px-3 py-10 @xs/mail:px-6 text-center">
+    <div className="mail-empty flex min-h-44 flex-col items-center justify-center gap-3 px-3 py-6 text-center @xs/mail:px-6">
       <div
         aria-hidden="true"
         className={cn(
-          "flex size-12 shrink-0 items-center justify-center rounded-lg border ring-4",
+          "mb-1 flex size-12 shrink-0 items-center justify-center rounded-lg border shadow-[var(--control-shadow)] ring-4",
           tone === "danger"
             ? "border-destructive/25 bg-destructive/10 text-destructive dark:[--destructive:346_78%_76%] ring-destructive/5"
             : "border-brand/20 bg-brand-soft text-brand-strong ring-brand/5"
@@ -190,7 +176,7 @@ export function MailEmptyState({
       >
         {icon ?? <MailOpen className="h-6 w-6" />}
       </div>
-      <div className="max-w-full text-sm leading-6 font-medium text-balance text-foreground/85 [overflow-wrap:anywhere] sm:max-w-[min(100%,24rem)]">
+      <div className="max-w-[min(100%,24rem)] text-sm leading-6 font-medium text-balance text-foreground/85 [overflow-wrap:anywhere]">
         {text}
       </div>
       {action}
@@ -238,7 +224,7 @@ export function MailPagination({
     itemCount > 0 ? `${rangeStart}–${rangeEnd} / ${totalCount ?? ""}` : `0 / ${totalCount ?? 0}`
   return (
     <div className="@container/footer shrink-0 border-t border-border/80 bg-card text-xs text-muted-foreground tabular-nums">
-      <div className="flex min-h-12 flex-wrap items-center justify-between gap-x-1 gap-y-1 px-2 py-1.5 @xs/footer:px-3 @sm/footer:px-4">
+      <div className="flex min-h-12 flex-wrap items-center justify-between gap-x-1 gap-y-1.5 px-2 py-1.5 @xs/footer:px-3 @sm/footer:px-4">
         <div className="min-w-0 flex-auto [overflow-wrap:anywhere]">
           {typeof totalCount === "number" ? rangeLabel : uiText("第 {0} 页", [pageNumber])}
         </div>
@@ -249,11 +235,11 @@ export function MailPagination({
               <Button
                 type="button"
                 variant="outline"
-                className="h-8 w-14 justify-between gap-1 bg-background px-1.5 text-xs text-foreground hover:border-brand/40 @sm/footer:w-16"
+                className="group/size h-8 w-14 justify-between gap-1 bg-card px-1.5 text-xs text-foreground hover:border-brand/40 data-[state=open]:border-brand/45 data-[state=open]:bg-brand-soft data-[state=open]:text-brand-strong @sm/footer:w-16"
                 aria-label={uiText("每页邮件数") + " " + pageSize}
               >
                 {pageSize}
-                <ChevronDown className="opacity-50" />
+                <ChevronDown className="text-muted-foreground transition-transform group-data-[state=open]/size:rotate-180" />
               </Button>
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end" aria-label={uiText("每页邮件数")} className="min-w-20">
@@ -263,7 +249,7 @@ export function MailPagination({
                   role="menuitemradio"
                   aria-checked={pageSize === size}
                   disabled={loading}
-                  className="min-h-9 justify-between"
+                  className="min-h-9 justify-between tabular-nums aria-checked:bg-brand-soft aria-checked:font-medium aria-checked:text-brand-strong"
                   onSelect={() => {
                     if (size !== pageSize) onPageSizeChange(size)
                   }}
@@ -275,12 +261,12 @@ export function MailPagination({
             </DropdownMenuContent>
           </DropdownMenu>
         </div>
-        <div className="flex min-w-0 items-center gap-0.5 @max-[14rem]/footer:w-full @max-[14rem]/footer:justify-between @sm/footer:ml-2">
+        <div className="ml-auto flex min-w-0 items-center justify-between gap-0.5 rounded-lg bg-muted/60 @max-[16rem]/footer:w-full @sm/footer:ml-2">
           <Button
             type="button"
             variant="ghost"
             size="icon"
-            className="size-8 shrink-0 hover:bg-brand-soft hover:text-brand-strong disabled:opacity-35"
+            className="size-8 shrink-0 hover:bg-brand-soft hover:text-brand-strong focus-visible:ring-inset focus-visible:ring-offset-0 disabled:opacity-40"
             disabled={!hasPreviousPage || loading}
             onClick={onPreviousPage}
             title={uiText("上一页")}
@@ -296,7 +282,7 @@ export function MailPagination({
             type="button"
             variant="ghost"
             size="icon"
-            className="size-8 shrink-0 hover:bg-brand-soft hover:text-brand-strong disabled:opacity-35"
+            className="size-8 shrink-0 hover:bg-brand-soft hover:text-brand-strong focus-visible:ring-inset focus-visible:ring-offset-0 disabled:opacity-40"
             disabled={!hasNextPage || loading}
             onClick={onNextPage}
             title={uiText("下一页")}
@@ -375,119 +361,5 @@ export function NewLabelButton({
       <Plus className="h-4 w-4" />
       <span>{uiText("新建标签")}</span>
     </SidebarMenuButton>
-  )
-}
-
-export function MailListTitle({ title }: { title: string }) {
-  return (
-    <h1
-      className="min-w-0 flex-[1_1_4rem] truncate text-base font-semibold tracking-tight @xs/tools:text-lg"
-      title={title}
-    >
-      {title}
-    </h1>
-  )
-}
-
-export function MailRefreshButton({
-  label,
-  onRefresh,
-  disabled,
-  spinning = disabled,
-}: {
-  label: string
-  onRefresh: () => void
-  disabled: boolean
-  spinning?: boolean
-}) {
-  return (
-    <Button
-      type="button"
-      variant="ghost"
-      size="icon"
-      className="size-8 flex-none text-muted-foreground hover:bg-brand-soft hover:text-brand-strong"
-      onClick={onRefresh}
-      disabled={disabled}
-      title={label}
-      aria-label={label}
-    >
-      <RefreshCcw
-        className={cn("h-4 w-4", spinning && "animate-spin motion-reduce:animate-none")}
-      />
-    </Button>
-  )
-}
-
-export function MailPageSelection({
-  tasks = false,
-  all,
-  inverse,
-  options: extra,
-  disabled,
-  onChange,
-}: {
-  tasks?: boolean
-  all: string[]
-  inverse: string[]
-  options: ReadonlyArray<readonly [string, string[]]>
-  disabled: boolean
-  onChange: (ids: string[]) => void
-}) {
-  useUiLanguage()
-  const selectLabel = uiText(tasks ? "选择当前页任务" : "选择当前页邮件")
-  const menuLabel = uiText(tasks ? "按条件选择本页任务" : "按条件选择本页邮件")
-  const selected = inverse.length !== all.length
-  const unavailable = disabled || !all.length
-  const options = [[tasks ? "全部任务" : "全部邮件", all], ...extra] as const
-  return (
-    <div className="flex shrink-0 items-center gap-0.5">
-      <Checkbox
-        aria-label={selectLabel}
-        checked={!selected ? false : inverse.length ? "indeterminate" : true}
-        disabled={unavailable}
-        onCheckedChange={(value) => onChange(value === true ? all : [])}
-        className="h-4 w-4"
-      />
-      <DropdownMenu>
-        <DropdownMenuTrigger asChild>
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon"
-            className="h-8 w-6"
-            disabled={unavailable}
-            title={menuLabel}
-            aria-label={menuLabel}
-          >
-            <ChevronDown className="h-4 w-4" />
-          </Button>
-        </DropdownMenuTrigger>
-        <DropdownMenuContent align="start" className="min-w-44">
-          <DropdownMenuLabel>{selectLabel}</DropdownMenuLabel>
-          {options.map(([label, ids]) => (
-            <DropdownMenuItem
-              key={label}
-              disabled={unavailable || !ids.length}
-              onSelect={() => onChange(ids)}
-            >
-              {uiText(label)}
-              <span className="ml-auto pl-3 text-xs tabular-nums text-muted-foreground">
-                {uiText(tasks ? "{0} 项" : "{0} 封", [ids.length])}
-              </span>
-            </DropdownMenuItem>
-          ))}
-          <DropdownMenuSeparator />
-          <DropdownMenuItem disabled={unavailable} onSelect={() => onChange(inverse)}>
-            {uiText("反选")}
-            <span className="ml-auto pl-3 text-xs tabular-nums text-muted-foreground">
-              {uiText(tasks ? "{0} 项" : "{0} 封", [inverse.length])}
-            </span>
-          </DropdownMenuItem>
-          <DropdownMenuItem disabled={unavailable || !selected} onSelect={() => onChange([])}>
-            {uiText("取消选择")}
-          </DropdownMenuItem>
-        </DropdownMenuContent>
-      </DropdownMenu>
-    </div>
   )
 }

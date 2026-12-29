@@ -120,6 +120,7 @@ func (s vacationSettings) replyTo(msg storedMessage, mailbox, sender string, now
 // 只给用户的原文加信纸边框，不重复主题或添加固定语言的落款。继续由
 // plainMailHTML 处理转义、段落方向和等宽列。把基础样式与媒体查询分开，
 // 收件端过滤 @media 后仍能折行，并可在支持 light-dark 的阅读器中跟随主题。
+// 阅读器会把纯文本网址转成链接。仅为信纸内这些链接配色，不改原文或添加跳转。
 func vacationReplyHTML(body string) string {
 	return `<!doctype html>
 <html><head>
@@ -130,11 +131,14 @@ func vacationReplyHTML(body string) string {
 .bm-away { color-scheme:light dark; background-color:light-dark(#f4f7fb,#101827) !important; padding:clamp(12px,4vw,24px) !important; }
 .bm-away-letter { background-color:light-dark(#ffffff,#192538) !important; color:light-dark(#172b47,#f1f5f9) !important; border-color:light-dark(#dce5f0,#465976) !important; border-top-color:light-dark(#3469c5,#85b4ff) !important; padding:clamp(14px,5vw,28px) !important; box-shadow:0 4px 16px light-dark(rgba(23,43,71,0.08),rgba(0,0,0,0.2)) !important; }
 .bm-away-letter p { overflow-wrap:anywhere; unicode-bidi:plaintext; text-align:start; tab-size:4; }
+.bm-away-letter a { color:#154da1; color:light-dark(#154da1,#9dc5ff) !important; text-decoration:underline; text-underline-offset:0.18em; overflow-wrap:anywhere; }
+.bm-away-letter a:focus-visible { outline:2px solid currentColor; outline-offset:2px; border-radius:2px; }
 </style>
 <style>
 @media (prefers-color-scheme:dark) {
   .bm-away { background-color:#101827 !important; }
   .bm-away-letter { background-color:#192538 !important; color:#f1f5f9 !important; border-color:#465976 !important; border-top-color:#85b4ff !important; box-shadow:0 4px 16px rgba(0,0,0,0.2) !important; }
+  .bm-away-letter a { color:#9dc5ff !important; }
 }
 </style></head>
 <body style="margin:0">

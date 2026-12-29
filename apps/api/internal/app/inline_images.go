@@ -66,6 +66,7 @@ func containsFoldBytes(data, needle []byte) bool {
 type legacyAttachmentRow struct {
 	id          string
 	filename    string
+	contentType string
 	size        int64
 	storagePath string
 	used        bool
@@ -189,18 +190,12 @@ func (a *App) restoreImageBody(ctx context.Context, item legacyInlineImageRow, b
 }
 
 // attachmentFileMatchesBytes 比对磁盘上的附件与刚从原文解出的字节。
-// 迁移的候选只能按 filename+size 缩小范围（旧库没有 content_id），
+// 迁移的候选只能按 filename+type+size 缩小范围（旧库没有 content_id），
 // 同名同大小的两张内嵌图必须再比内容才不会张冠李戴。
 // 路径先过附件根目录校验：数据库里的路径写脏时不能拿来做任意文件读取。
 func (a *App) attachmentFileMatchesBytes(storagePath string, want []byte) (bool, error) {
 	root := filepath.Join(a.config().DataDir, "attachments")
-	rel, ok, err := pathRelUnderRoot(root, storagePath)
-	if err != nil || !ok {
-		return false, errors.New("attachment path outside attachments root")
-	}
-	// Enforce containment again during open, since a symlink can change after
-	// the initial path check.
-	f, err := os.OpenInRoot(root, rel)
+	f, err := openAttachmentUnderRoot(root, storagePath)
 	if err != nil {
 		return false, err
 	}
@@ -230,7 +225,7 @@ func (a *App) attachmentFileMatchesBytes(storagePath string, want []byte) (bool,
 //  2. attachments 表没有 content_id，阅读器无法把 cid 映射到具体附件。
 //
 // 只处理 raw_path 非空且有附件的邮件：重新解析原始 MIME，把 body_html 换回
-// 保留 cid 的版本，并按 filename+size 给缺失 content_id 的附件行补值。
+// 保留 cid 的版本，并按 filename+type+size 给缺失 content_id 的附件行补值。
 // marker 写入后不再执行；单封坏信只跳过该封，不阻塞启动。
 func (a *App) migrateInlineImageContentIDs(ctx context.Context) error {
 	var marker string
@@ -262,15 +257,25 @@ func (a *App) migrateInlineImageContentIDs(ctx context.Context) error {
 	}
 	rows.Close()
 
+	// A non-directory mount placeholder can fail even the symlink check
+	// below. Do not classify every message as permanently outside the root.
+	if rootPath := strings.TrimSpace(a.config().MaildirRoot); len(candidates) > 0 && rootPath != "" {
+		root, err := os.OpenRoot(rootPath)
+		if err != nil {
+			if a.log != nil {
+				a.log.Warn("inline image migration deferred: maildir root unavailable", "error", err)
+			}
+			return nil
+		}
+		root.Close()
+	}
+
 	updatedMessages, updatedAttachments := 0, 0
 	deferred, skipped := 0, 0
 	now := a.now().UTC().Format(time.RFC3339Nano)
 	for _, item := range candidates {
 		if ok, err := a.pathIsUnderMaildirRoot(item.rawPath); err != nil || !ok {
-			// 这里只做字符串判断，不访问磁盘：判不进去说明 raw_path 已经永久
-			// 落在当前 MaildirRoot 之外（管理员改过根目录、邮件由别的根导入或
-			// 脏行），重试不会变好。和 raw 文件永久缺失一样按单封跳过，不能因此
-			// 永远不写 marker；真正的挂载未就绪由下面的 os.Stat(MaildirRoot) 处理。
+			// 当前根目录以外的历史路径跳过，不因单封邮件阻塞迁移。
 			skipped++
 			if a.log != nil {
 				if err != nil {
@@ -288,7 +293,7 @@ func (a *App) migrateInlineImageContentIDs(ctx context.Context) error {
 			// 只有 Maildir 根目录本身不可用才可能是挂载还没就绪；根目录在、
 			// 单个 raw 文件不见了属于永久缺失（清理、部分恢复），重试也不会
 			// 变好，不能因此让这次一次性迁移永远不写 marker。
-			if _, rootErr := os.Stat(a.config().MaildirRoot); rootErr != nil {
+			if info, rootErr := os.Stat(a.config().MaildirRoot); rootErr != nil || !info.IsDir() {
 				deferred++
 			} else {
 				skipped++
@@ -302,7 +307,7 @@ func (a *App) migrateInlineImageContentIDs(ctx context.Context) error {
 		if !containsFoldBytes(raw, contentIDHeaderName) {
 			continue
 		}
-		parsed, attachments, err := a.parseMaildirMessage(raw, "")
+		body, attachments, err := a.parseImageMigration(raw, mailHTMLAndCID)
 		if err != nil {
 			// 文件读得到、但 MIME 解析不了：重试也不会变好，因此不拦 marker，
 			// 但必须留痕——以前这里静默 continue，那封信的内嵌图修不回来也
@@ -313,7 +318,13 @@ func (a *App) migrateInlineImageContentIDs(ctx context.Context) error {
 			}
 			continue
 		}
-		attRows, err := a.db.QueryContext(ctx, `SELECT id,filename,size_bytes,storage_path,COALESCE(content_id,'') FROM attachments WHERE message_id=?`, item.id)
+		// 原文中的 Content-ID 也可能只标识 related 根正文。没有要比对的
+		// CID 附件且正文不引用图片时，无需为每封邮件查询附件表。
+		refs := cidReferencesInHTML(body)
+		if len(attachments) == 0 && len(refs) == 0 {
+			continue
+		}
+		attRows, err := a.db.QueryContext(ctx, `SELECT id,filename,content_type,size_bytes,storage_path,COALESCE(content_id,'') FROM attachments WHERE message_id=?`, item.id)
 		if err != nil {
 			return err
 		}
@@ -322,7 +333,7 @@ func (a *App) migrateInlineImageContentIDs(ctx context.Context) error {
 		for attRows.Next() {
 			var row legacyAttachmentRow
 			var contentID string
-			if err := attRows.Scan(&row.id, &row.filename, &row.size, &row.storagePath, &contentID); err != nil {
+			if err := attRows.Scan(&row.id, &row.filename, &row.contentType, &row.size, &row.storagePath, &contentID); err != nil {
 				attRows.Close()
 				return err
 			}
@@ -338,10 +349,12 @@ func (a *App) migrateInlineImageContentIDs(ctx context.Context) error {
 			return err
 		}
 		attRows.Close()
-		findMatch := func(rows []legacyAttachmentRow, name string, decoded []byte) int {
+		// A download may have exactly the same name and bytes as a logo.
+		// Its MIME type still determines whether the reader can display it.
+		findMatch := func(rows []legacyAttachmentRow, name, kind string, decoded []byte) int {
 			for i := range rows {
 				row := &rows[i]
-				if row.used || row.filename != name || row.size != int64(len(decoded)) {
+				if row.used || row.filename != name || row.size != int64(len(decoded)) || safeOutboundAttachmentContentType(row.contentType) != kind {
 					continue
 				}
 				same, err := a.attachmentFileMatchesBytes(row.storagePath, decoded)
@@ -372,19 +385,20 @@ func (a *App) migrateInlineImageContentIDs(ctx context.Context) error {
 				continue
 			}
 			name := sanitizeAttachmentFilename(attachment.Filename)
+			kind := safeOutboundAttachmentContentType(attachment.ContentType)
 			// Consume matches from a previous run first. Different CIDs can
 			// have the same filename and bytes (for example repeated logos).
-			if findMatch(assigned[strings.ToLower(contentID)], name, decoded) >= 0 {
+			if findMatch(assigned[strings.ToLower(contentID)], name, kind, decoded) >= 0 {
 				continue
 			}
-			i := findMatch(existing, name, decoded)
+			i := findMatch(existing, name, kind, decoded)
 			if i < 0 {
 				continue
 			}
 			result, err := a.db.ExecContext(ctx, `UPDATE attachments SET content_id=?
-				WHERE id=? AND message_id=? AND storage_path=? AND COALESCE(content_id,'')=''
+				WHERE id=? AND message_id=? AND storage_path=? AND content_type=? AND COALESCE(content_id,'')=''
 				AND EXISTS (SELECT 1 FROM messages WHERE id=? AND raw_path=? AND updated_at=?)`,
-				contentID, existing[i].id, item.id, existing[i].storagePath, item.id, item.rawPath, item.updatedAt)
+				contentID, existing[i].id, item.id, existing[i].storagePath, existing[i].contentType, item.id, item.rawPath, item.updatedAt)
 			if err != nil {
 				return err
 			}
@@ -394,11 +408,10 @@ func (a *App) migrateInlineImageContentIDs(ctx context.Context) error {
 			}
 			updatedAttachments += int(n)
 		}
-		refs := cidReferencesInHTML(parsed.BodyHTML)
 		if len(refs) == 0 {
 			continue
 		}
-		n, err := a.restoreImageBody(ctx, item, parsed.BodyHTML, now, refs)
+		n, err := a.restoreImageBody(ctx, item, body, now, refs)
 		if err != nil {
 			return err
 		}

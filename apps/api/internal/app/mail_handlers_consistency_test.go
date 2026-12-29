@@ -1077,3 +1077,286 @@ func TestDraftEditRechecksSnapshotBeforeWriting(t *testing.T) {
 		})
 	}
 }
+
+func TestDeleteMailFolderRechecksScopeDuringEvacuation(t *testing.T) {
+	for _, tc := range []struct {
+		name, change string
+		second       bool
+	}{
+		{"renamed before second move", "UPDATE folders SET name='Keep',role='keep' WHERE id=OLD.folder_id", true},
+		{"disabled after last move", "UPDATE mailboxes SET status='disabled' WHERE id=OLD.mailbox_id", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := newTestApp(t)
+			stopTestWorkers(a)
+			a.updateConfig(func(c *Config) { c.MaildirRoot = t.TempDir() })
+			_, client := testServerClient(t, a)
+			_, mb := defaultAdminUserAndMailbox(t, a)
+			folder := reconcileTestFolder(t, a, mb.ID, "TempWork", "")
+			inbox := reconcileTestFolder(t, a, mb.ID, "Inbox", "")
+			insertBulkTestMessage(t, a, mb.ID, folder, "first", 100, false, false)
+			var before maildirMessageState
+			if tc.second {
+				insertBulkTestMessage(t, a, mb.ID, folder, "second", 101, false, false)
+				var err error
+				before, err = a.maildirMessageState(t.Context(), "second")
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := a.db.Exec("CREATE TRIGGER change_scope AFTER UPDATE OF folder_id ON messages WHEN NEW.id='first' BEGIN " + tc.change + "; END"); err != nil {
+				t.Fatal(err)
+			}
+			if code := client.do("DELETE", "/api/mail/folders/"+folder, nil, nil); code != http.StatusConflict {
+				t.Errorf("stale delete returned %d", code)
+			}
+			if got := messageFolderID(t, a, "first"); got != inbox {
+				t.Fatalf("first move lost, folder=%q", got)
+			}
+			if _, err := a.folderByID(t.Context(), folder, mb.ID); err != nil {
+				t.Fatalf("source folder lost: %v", err)
+			}
+			if tc.second {
+				if after, err := a.maildirMessageState(t.Context(), "second"); err != nil || after != before {
+					t.Fatalf("second message changed: %+v err=%v", after, err)
+				}
+			}
+		})
+	}
+}
+
+func TestCreateMailFolderConcurrentNames(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	user, mb := defaultAdminUserAndMailbox(t, a)
+	const requests = 12
+	ready := sync.WaitGroup{}
+	ready.Add(requests)
+	start := make(chan struct{})
+	codes := make(chan int, requests)
+	for i := range requests {
+		name := []string{"Projects", "projects"}[i%2]
+		req := httptest.NewRequest(http.MethodPost, "/api/mail/folders?mailboxId="+mb.ID, strings.NewReader(jsonEncode(map[string]string{"name": name}))).WithContext(context.WithValue(t.Context(), userContextKey, user))
+		go func() {
+			rec := httptest.NewRecorder()
+			ready.Done()
+			<-start
+			a.handleCreateMailFolder(rec, req)
+			codes <- rec.Code
+		}()
+	}
+	ready.Wait()
+	close(start)
+	counts := map[int]int{}
+	for range requests {
+		counts[<-codes]++
+	}
+	var n int
+	if err := a.db.QueryRow("SELECT COUNT(*) FROM folders WHERE mailbox_id=? AND lower(name)='projects'", mb.ID).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if counts[http.StatusCreated] != 1 || counts[http.StatusConflict] != requests-1 || n != 1 {
+		t.Fatalf("response codes=%v saved folders=%d", counts, n)
+	}
+}
+
+type folderMutationBody struct {
+	*strings.Reader
+	beforeRead func()
+}
+
+func (b *folderMutationBody) Read(p []byte) (int, error) { b.beforeRead(); return b.Reader.Read(p) }
+func (*folderMutationBody) Close() error                 { return nil }
+
+func TestCreateMailFolderRejectsDisabledMailboxDuringRequest(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	user, mb := defaultAdminUserAndMailbox(t, a)
+	req := httptest.NewRequest(http.MethodPost, "/api/mail/folders?mailboxId="+mb.ID, nil).WithContext(context.WithValue(t.Context(), userContextKey, user))
+	req.Body = &folderMutationBody{strings.NewReader(`{"name":"Projects"}`), sync.OnceFunc(func() {
+		if _, err := a.db.Exec("UPDATE mailboxes SET status='disabled' WHERE id=?", mb.ID); err != nil {
+			t.Fatal(err)
+		}
+	})}
+	rec := httptest.NewRecorder()
+	a.handleCreateMailFolder(rec, req)
+	var n int
+	if err := a.db.QueryRow("SELECT COUNT(*) FROM folders WHERE mailbox_id=? AND name='Projects'", mb.ID).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if rec.Code != http.StatusNotFound || n != 0 {
+		t.Fatalf("status=%d saved folders=%d", rec.Code, n)
+	}
+}
+
+func TestRenameMailFolderRejectsStaleOwnerBeforeCommit(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	root := t.TempDir()
+	a.updateConfig(func(c *Config) { c.MaildirRoot = root })
+	user, mb := defaultAdminUserAndMailbox(t, a)
+	folder := reconcileTestFolder(t, a, mb.ID, "Projects", "")
+	box, err := a.maildirMailboxByID(t.Context(), mb.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := filepath.Join(root, box.Domain, box.LocalPart, "Maildir")
+	original := filepath.Join(base, ".Projects", "cur", "original")
+	if err := os.MkdirAll(filepath.Dir(original), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(original, []byte("original"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	req := withChiParam(benchHandlerReq(t, user, "/api/mail/folders/"+folder+"?mailboxId="+mb.ID), "id", folder)
+	req.Method = http.MethodPost
+	req.Body = &folderMutationBody{strings.NewReader(`{"name":"Later"}`), sync.OnceFunc(func() {
+		if _, err := a.db.Exec("UPDATE domains SET status='disabled' WHERE id=?", mb.DomainID); err != nil {
+			t.Fatal(err)
+		}
+	})}
+	rec := httptest.NewRecorder()
+	a.handleRenameMailFolder(rec, req)
+	f, err := a.folderByID(t.Context(), folder, mb.ID)
+	if rec.Code != http.StatusConflict || err != nil || f.Name != "Projects" {
+		t.Errorf("status=%d folder=%+v err=%v", rec.Code, f, err)
+	}
+	if _, err := os.Stat(original); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(base, ".Later")); !os.IsNotExist(err) {
+		t.Fatalf("unexpected rename target: %v", err)
+	}
+}
+
+func TestReorderMailFoldersRollsBackChangedScope(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	user, mb := defaultAdminUserAndMailbox(t, a)
+	one := reconcileTestFolder(t, a, mb.ID, "One", "")
+	two := reconcileTestFolder(t, a, mb.ID, "Two", "")
+	if _, err := a.db.Exec("UPDATE folders SET sort_order=10 WHERE id IN (?,?)", one, two); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.db.Exec(`CREATE TRIGGER change_second_folder AFTER UPDATE OF sort_order ON folders WHEN NEW.name='One'
+ BEGIN UPDATE folders SET role='drafts' WHERE name='Two' AND mailbox_id=NEW.mailbox_id; END`); err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/api/mail/folders/reorder?mailboxId="+mb.ID, strings.NewReader(jsonEncode(map[string]any{"folderIds": []string{one, two}}))).WithContext(context.WithValue(t.Context(), userContextKey, user))
+	rec := httptest.NewRecorder()
+	a.handleReorderMailFolders(rec, req)
+	if rec.Code != http.StatusConflict {
+		t.Errorf("stale reorder status=%d", rec.Code)
+	}
+	for _, id := range []string{one, two} {
+		if f, err := a.folderByID(t.Context(), id, mb.ID); err != nil || f.SortOrder != 10 || f.Role == "drafts" {
+			t.Errorf("partially reordered folder=%+v err=%v", f, err)
+		}
+	}
+}
+
+func TestDraftCreateFailureOnlyRemovesOriginalVersion(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		edited, writable bool
+	}{
+		{"original", false, false},
+		{"edited", true, false},
+		{"edited with writable Maildir", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			edited := tc.edited
+			a := newTestApp(t)
+			stopTestWorkers(a)
+			user, mb := defaultAdminUserAndMailbox(t, a)
+			root := t.TempDir()
+			if !tc.writable {
+				root = filepath.Join(root, "not-a-directory")
+				if err := os.WriteFile(root, []byte("unavailable"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			a.updateConfig(func(c *Config) { c.MaildirRoot = root })
+			payload := map[string]any{"mailboxId": mb.ID, "subject": "initial", "text": "first", "clientToken": "draft-window", "attachments": []map[string]string{{"filename": "note.txt", "contentBase64": "YWJj"}}}
+			req := httptest.NewRequest(http.MethodPost, "/api/mail/drafts", strings.NewReader(jsonEncode(payload))).WithContext(context.WithValue(t.Context(), userContextKey, user))
+			rec := httptest.NewRecorder()
+			// Hold publication after the initial INSERT has committed. A second writer
+			// can save a new version while the original request is waiting for disk.
+			maildirPathsMu.Lock()
+			unlock := sync.OnceFunc(maildirPathsMu.Unlock)
+			defer unlock()
+			done := make(chan struct{})
+			go func() { defer close(done); a.handleSaveDraft(rec, req) }()
+			var id, path string
+			deadline := time.Now().Add(5 * time.Second)
+			for {
+				err := a.db.QueryRow("SELECT m.id,a.storage_path FROM messages m JOIN attachments a ON a.message_id=m.id WHERE m.draft_token='draft-window'").Scan(&id, &path)
+				if err == nil {
+					break
+				}
+				if err != sql.ErrNoRows || time.Now().After(deadline) {
+					t.Fatalf("draft did not reach publication: %v", err)
+				}
+				select {
+				case <-done:
+					t.Fatalf("early status=%d", rec.Code)
+				case <-time.After(time.Millisecond):
+				}
+			}
+			if edited {
+				if _, err := a.db.Exec("UPDATE messages SET subject='saved elsewhere',imap_modseq=imap_modseq+1 WHERE id=?", id); err != nil {
+					t.Fatal(err)
+				}
+			}
+			unlock()
+			<-done
+			want := http.StatusInternalServerError
+			if edited {
+				want = http.StatusConflict
+			}
+			if rec.Code != want {
+				t.Errorf("status=%d want %d", rec.Code, want)
+			}
+			var subject string
+			err := a.db.QueryRow("SELECT subject FROM messages WHERE id=?", id).Scan(&subject)
+			data, readErr := os.ReadFile(path)
+			if edited {
+				if got := trackedRawPath(t, a, id); got != "" {
+					t.Error("stale initial MIME published over a newer edit")
+				}
+				if err != nil || subject != "saved elsewhere" || readErr != nil || string(data) != "abc" {
+					t.Fatalf("newer draft lost, query=%v file=%v", err, readErr)
+				}
+			} else if err != sql.ErrNoRows || !os.IsNotExist(readErr) {
+				t.Fatalf("original was not cleaned up: query=%v file=%v", err, readErr)
+			}
+		})
+	}
+}
+
+func TestDraftCreateRechecksMailboxAfterTokenWait(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	user, mb := defaultAdminUserAndMailbox(t, a)
+	payload := map[string]any{"mailboxId": mb.ID, "text": "first", "clientToken": "waiting-window"}
+	req := httptest.NewRequest(http.MethodPost, "/api/mail/drafts", strings.NewReader(jsonEncode(payload))).WithContext(context.WithValue(t.Context(), userContextKey, user))
+	rec := httptest.NewRecorder()
+	key := "draft-token:" + mb.ID + ":waiting-window"
+	unlock := sync.OnceFunc(a.lockMaildirMessage(key))
+	defer unlock()
+	done := make(chan struct{})
+	go func() { defer close(done); a.handleSaveDraft(rec, req) }()
+	waitForMaildirLockWaiters(t, a, key, 1)
+	if _, err := a.db.Exec("UPDATE domains SET status='disabled' WHERE id=?", mb.DomainID); err != nil {
+		t.Fatal(err)
+	}
+	unlock()
+	<-done
+	var n int
+	if err := a.db.QueryRow("SELECT COUNT(*) FROM messages WHERE draft_token='waiting-window'").Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if rec.Code != http.StatusConflict || n != 0 {
+		t.Fatalf("status=%d saved drafts=%d", rec.Code, n)
+	}
+}

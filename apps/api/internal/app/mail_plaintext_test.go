@@ -189,52 +189,91 @@ func TestNormalizeMailBodyCanonical(t *testing.T) {
 	}
 }
 
-func TestMailParseIgnoresHiddenPreviewInPlainText(t *testing.T) {
+func TestMailParseHTMLOnlyReceiptSections(t *testing.T) {
 	a := newTestApp(t)
-	stopTestWorkers(a)
-	client := audit118Client(t, a)
-	_, mb := defaultAdminUserAndMailbox(t, a)
-	inbox := reconcileTestFolder(t, a, mb.ID, "Inbox", "inbox")
-	const raw = "From: notes@example.test\r\nMessage-ID: <preview@example.test>\r\nContent-Type: text/html; charset=utf-8\r\n\r\n" +
-		`<div style="color:red;display:none"><a href="https://example.test/hidden">OTP: 112233</a><img alt="preheaderonly" src="cid:wrong"></div>` +
-		`<p>Verification code: 765432</p><p><a href="https://example.test/open">Sign in</a></p>`
-	msg, files, err := a.parseMaildirMessage([]byte(raw), mb.Address)
+	const link = "https://example.test/order"
+	const rich = "<p>Receipt</p><dl><dt>Order</dt><dd><a href='" + link + "'>AB42</a></dd><dt>Amount</dt><dd>25 USD</dd><dd>paid</dd></dl><p>Thanks</p>"
+	raw := "From: shop@example.test\r\nContent-Type: text/html; charset=utf-8\r\n\r\n" + rich
+	msg, _, err := a.parseMaildirMessage([]byte(raw), "reader@example.test")
 	if err != nil {
 		t.Fatal(err)
 	}
-	const want = "Verification code: 765432\n\nSign in"
-	if msg.BodyText != want || msg.Snippet != "Verification code: 765432 Sign in" {
-		t.Errorf("body=%q preview=%q", msg.BodyText, msg.Snippet)
+	const want = "Receipt\n\nOrder\nAB42\nAmount\n25 USD\npaid\n\nThanks"
+	if msg.BodyText != want || msg.Snippet != "Receipt Order AB42 Amount 25 USD paid Thanks" {
+		t.Errorf("body=%q snippet=%q", msg.BodyText, msg.Snippet)
 	}
-	if got := emailPlainBody(msg.BodyText, msg.BodyHTML, msg.Snippet); got != want+" (https://example.test/open)" {
-		t.Errorf("notification=%q", got)
-	}
-	msg.MailboxID, msg.FolderID = mb.ID, inbox
-	id, err := a.insertMessage(t.Context(), msg, files)
-	if err != nil {
-		t.Fatal(err)
-	}
-	base := "/api/mail/messages?mailboxId=" + mb.ID + "&q=body:"
-	page := getMailMessagePage(t, client, base+"765432")
-	if len(page.Items) != 1 || page.Items[0].ID != id || page.Items[0].VerificationCode != "765432" {
-		t.Error("visible verification code missing from mail list")
-	}
-	if page := getMailMessagePage(t, client, base+"preheaderonly"); page.TotalCount != 0 {
-		t.Error("hidden image appeared in search")
+	const old = "Receipt\nOrderAB42Amount25 USDpaid\nThanks"
+	for _, body := range []string{want, old} {
+		expected := strings.Replace(body, "AB42", "AB42 ("+link+")", 1)
+		if got := emailPlainBody(body, msg.BodyHTML, ""); got != expected {
+			t.Errorf("notification=%q want=%q", got, expected)
+		}
 	}
 }
 
-func TestMailPlainTextInlineDisplayPrecedence(t *testing.T) {
-	for _, tc := range []struct{ attrs, want string }{
-		{`hidden`, "AB"}, {`style="DISPLAY : None !important; display:block"`, "AB"},
-		{`style="display:none; display:inline"`, "AXB"},
-		{`style="display:block!important;display:none"`, "AXB"},
-		{`style="font-family:'display:none'"`, "AXB"},
-		{`style="--display:none"`, "AXB"},
-		{`style="display : none ! important"`, "AB"},
+func TestMailHTMLTextBlockBoundaries(t *testing.T) {
+	for _, tc := range []struct{ rich, want string }{
+		{"Before<hr>After", "Before\nAfter"},
+		{"<dl>\n  <dt>库存</dt>\n <dd>8</dd>\n</dl>", "库存\n8"},
+		{"Total<pre>one\ntwo</pre>End", "Total\none\ntwo\nEnd"},
+		{"<table><caption>Invoice</caption><tr><td>Item</td><td>Price</td></tr></table>", "Invoice\nItem Price"},
+		{"<figure>Report<figcaption>Q1</figcaption></figure>Next", "Report\nQ1\nNext"},
+		{"<ul>\n<li><p>First</p></li>\n<li>\n<div>Second</div></li></ul>", "• First\n• Second"},
 	} {
-		if got := htmlToPlainText("A<span " + tc.attrs + "><b>X</b></span>B"); got != tc.want {
-			t.Errorf("%s got %q want %q", tc.attrs, got, tc.want)
+		if got := mailHTMLText(tc.rich, false); got != tc.want {
+			t.Errorf("html=%q body=%q want=%q", tc.rich, got, tc.want)
+		}
+	}
+}
+
+func TestEmailPlainBodyLegacyBulletBlocks(t *testing.T) {
+	const rich = "<ol><li>Start</li></ol><ul><li><p><a href='https://example.test/go'>Continue</a></p></li></ul>"
+	for _, body := range []string{"1. Start\n• Continue", "1. Start\n\n•\nContinue", "• Start\n\n•\nContinue"} {
+		if got := emailPlainBody(body, rich, ""); got != body+" (https://example.test/go)" {
+			t.Errorf("body=%q notification=%q", body, got)
+		}
+	}
+}
+
+func TestMailParseHTMLOnlyContactLinks(t *testing.T) {
+	a := newTestApp(t)
+	const rich = `<p>Questions?</p><p><a href="mailto:Support%2Bplans@example.test?subject=Review&amp;bcc=hidden@example.test&amp;body=extra">Write to us</a></p>`
+	raw := "From: service@example.test\r\nContent-Type: text/html; charset=utf-8\r\n\r\n" + rich
+	msg, _, err := a.parseMaildirMessage([]byte(raw), "reader@example.test")
+	if err != nil || msg.BodyText != "Questions?\n\nWrite to us" || msg.Snippet != "Questions? Write to us" {
+		t.Fatalf("body=%q snippet=%q err=%v", msg.BodyText, msg.Snippet, err)
+	}
+	if got := emailPlainBody(msg.BodyText, msg.BodyHTML, msg.Snippet); got != "Questions?\n\nWrite to us (Support+plans@example.test)" {
+		t.Errorf("notification=%q", got)
+	}
+	if got := emailPlainBody("Separate\ntext", msg.BodyHTML, msg.Snippet); got != "Separate\ntext" {
+		t.Errorf("changed original text=%q", got)
+	}
+}
+
+func TestMailPlainTextContactTargets(t *testing.T) {
+	for _, tc := range []struct{ target, label, want string }{
+		{"MAILTO:help@example.test", "Help", "Help (help@example.test)"},
+		{"mailto:help@example.test?subject=Offer", "help@example.test", "help@example.test"},
+		{"mailto:other@example.test", "help@example.test", "help@example.test (other@example.test)"},
+		{"mailto:a+b@example.test", "", "a+b@example.test"},
+		{"mailto:r%26d%40example.test", "Team", "Team (r&d@example.test)"},
+		{"mailto:?to=help@example.test", "Ask", "Ask"},
+		{"mailto://example.test/other", "Ask", "Ask"},
+		{"mailto://user@example.test", "Ask", "Ask"},
+		{"mailto:first@example.test,second@example.test", "Ask", "Ask"},
+		{"mailto:a%0d%0aBcc:other@example.test", "Ask", "Ask"},
+		{"mailto:a%E2%80%AEb@example.test", "Ask", "Ask"},
+		{"mailto:bad%XX@example.test", "Ask", "Ask"},
+		{"mailto:help@example.test#fragment", "Ask", "Ask"},
+		{"javascript:noop()", "Ask", "Ask"},
+	} {
+		rich := `<a href="` + tc.target + `">` + tc.label + `</a>`
+		if got := htmlToPlainText(rich); got != tc.want {
+			t.Errorf("target=%q got=%q want=%q", tc.target, got, tc.want)
+		}
+		if got := mailHTMLText(rich, false); got != tc.label {
+			t.Errorf("stored=%q want=%q", got, tc.label)
 		}
 	}
 }

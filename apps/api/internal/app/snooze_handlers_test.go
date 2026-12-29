@@ -383,3 +383,89 @@ func TestSnoozeVersionConflicts(t *testing.T) {
 	cancel(first.Version, 409)
 	cancel(recreated.Version, 200)
 }
+
+func TestSnoozeWakeTimeZone(t *testing.T) {
+	a, client, mb, inbox := snoozeHTTPFixture(t)
+	now := time.Date(2026, 3, 8, 1, 0, 0, 0, time.UTC)
+	a.setNow(func() time.Time { return now })
+	spring := time.Date(2026, 3, 8, 5, 0, 0, 0, time.UTC)
+	autumn := time.Date(2026, 11, 1, 4, 0, 0, 0, time.UTC)
+	var ids []string
+	for _, at := range []time.Time{spring.Add(-time.Nanosecond), spring, spring.Add(23*time.Hour - time.Nanosecond), spring.Add(23 * time.Hour), autumn, autumn.Add(90 * time.Minute), autumn.Add(150 * time.Minute), autumn.Add(25*time.Hour - time.Nanosecond), autumn.Add(25 * time.Hour)} {
+		id := insertPaginationTestMessage(t, a, mb, inbox, now, true)
+		if code := client.do("POST", "/api/mail/messages/"+id+"/snooze", map[string]time.Time{"until": at}, nil); code != 200 {
+			t.Fatal(code)
+		}
+		ids = append(ids, id)
+	}
+	const ny = "wakeTimeZone=America%2FNew_York&"
+	check := func(q string, want []string) string {
+		t.Helper()
+		var page struct {
+			Items      []snoozeListItem
+			NextCursor string
+		}
+		if code := client.do("GET", "/api/mail/snoozed?"+q, nil, &page); code != 200 || len(page.Items) != len(want) {
+			t.Errorf("query=%s status=%d count=%d want=%d", q, code, len(page.Items), len(want))
+			return ""
+		}
+		for i, msg := range page.Items {
+			if msg.MessageID != want[i] {
+				t.Errorf("%s wrong item %d", q, i)
+			}
+		}
+		return page.NextCursor
+	}
+	check("wakeOn=today", ids[:2])
+	check(ny+"wakeOn=today", ids[:1])
+	check(ny+"wakeOn=tomorrow&on=today", ids[1:3])
+	check(ny+"wakeOn=2026-03-08", ids[1:3])
+	check(ny+"wakeAfter=2026-03-08&wakeBefore=2026-03-09", ids[1:3])
+	check(ny+"wakeOn=2026-11-01", ids[4:8])
+	check(ny+"wakeAfter=2026-11-01T01:30:00-05:00&wakeBefore=2026-11-02", ids[6:8])
+	query := ny + "wakeOn=2026-11-01&limit=2"
+	cursor := check(query, ids[4:6])
+	if cursor == "" || check(query+"&cursor="+cursor, ids[6:8]) != "" {
+		t.Fatal("incorrect autumn pagination")
+	}
+	for _, bad := range []string{"", "Local", "Mars/Test", "America/New_York&wakeTimeZone=UTC", "Asia/Shanghai&wakeOn=0001-01-01", "America/New_York&wakeBefore=9999-12-31T23:00:00-05:00"} {
+		if code := client.do("GET", "/api/mail/snoozed?wakeTimeZone="+bad, nil, nil); code != 400 {
+			t.Errorf("invalid zone or range %q status=%d", bad, code)
+		}
+	}
+}
+
+func TestSnoozeWakeZoneCalendarBoundaries(t *testing.T) {
+	a, client, mb, inbox := snoozeHTTPFixture(t)
+	now := time.Date(2025, 12, 31, 17, 0, 0, 0, time.UTC)
+	a.setNow(func() time.Time { return now })
+	for _, at := range []time.Time{now.Add(time.Hour), time.Date(2026, 1, 31, 16, 0, 0, 0, time.UTC)} {
+		id := insertPaginationTestMessage(t, a, mb, inbox, now, false)
+		if code := client.do("POST", "/api/mail/messages/"+id+"/snooze", map[string]time.Time{"until": at}, nil); code != 200 {
+			t.Fatal(code)
+		}
+	}
+	for period, want := range map[string]int{"this-year": 2, "this-month": 1, "next-month": 1, "next-year": 0, "today": 1, "2026-02": 1} {
+		var page struct{ Items []snoozeListItem }
+		if code := client.do("GET", "/api/mail/snoozed?wakeTimeZone=Asia/Shanghai&wakeOn="+period, nil, &page); code != 200 || len(page.Items) != want {
+			t.Errorf("period=%s status=%d count=%d want=%d", period, code, len(page.Items), want)
+		}
+	}
+}
+
+func TestSnoozeWakeMidnightTransitions(t *testing.T) {
+	for _, tc := range []struct{ zone, day, start, end string }{
+		{"America/Sao_Paulo", "2018-11-04", "2018-11-04T03:00:00Z", "2018-11-05T02:00:00Z"},
+		{"America/Havana", "2020-11-01", "2020-11-01T04:00:00Z", "2020-11-02T05:00:00Z"},
+		{"Pacific/Apia", "2011-12-30", "2011-12-30T10:00:00Z", "2011-12-30T10:00:00Z"},
+	} {
+		loc, err := time.LoadLocation(tc.zone)
+		if err != nil {
+			t.Fatal(err)
+		}
+		start, end, err := snoozeWakeCalendar(time.Now(), tc.day, loc)
+		if err != nil || start.Format(time.RFC3339Nano) != tc.start || end.Add(time.Nanosecond).Format(time.RFC3339Nano) != tc.end {
+			t.Errorf("%s %s start=%s end=%s err=%v", tc.zone, tc.day, start, end, err)
+		}
+	}
+}

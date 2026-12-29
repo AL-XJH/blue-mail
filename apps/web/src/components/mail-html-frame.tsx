@@ -1,7 +1,5 @@
 import * as React from "react"
 import { buildMailFrameSrcDoc, mailQuoteSelector } from "@/components/mail-content"
-import { openReaderMailto, type ComposeToAddress } from "@/lib/mail-mailto"
-
 import { stripRemoteCss } from "@/lib/mail-remote-css"
 import { rebuildSrcsetWithoutRemote } from "@/lib/srcset"
 import { translateUiText, uiText, useLanguage } from "@/lib/language"
@@ -128,7 +126,7 @@ function stylePlainMessage(event: React.SyntheticEvent<HTMLIFrameElement>) {
   const style = doc.createElement("style")
   style.textContent = `html, body { background: hsl(var(--card)); color: hsl(var(--foreground)); }
     body { padding: 16px; font-size: 15px; line-height: 1.8; }
-    pre { margin: 0; font: inherit; unicode-bidi: plaintext; }
+    pre { margin: 0; font: inherit; }
     a { color: hsl(var(--brand-strong)); text-underline-offset: 3px; }
     blockquote, .mail-quoted-history > summary { color: hsl(var(--muted-foreground)); }
     blockquote { border-color: hsl(var(--border)); }`
@@ -145,10 +143,8 @@ export function MailHtmlFrame({
   cidImages,
   onComposeTo,
 }: {
-  onComposeTo?: ComposeToAddress
   findQuery?: string
   findTerms?: readonly string[]
-
   bodyHtml?: string
   bodyText?: string
   className?: string
@@ -196,15 +192,12 @@ export function MailHtmlFrame({
     [activeHtml, bodyText, language, showRemote, cidImages]
   )
 
-  const plainReader = !activeHtml.trim()
+  const plainReader = findQuery !== undefined && !activeHtml.trim()
   React.useEffect(() => {
     const frame = iframeRef.current
     if (!plainReader || !frame) return
     const observer = new MutationObserver(() => syncPlainTheme(frame))
-    observer.observe(document.documentElement, {
-      attributes: true,
-      attributeFilter: ["class", "data-palette", "data-contrast"],
-    })
+    observer.observe(document.documentElement, { attributes: true, attributeFilter: ["class"] })
     return () => observer.disconnect()
   }, [plainReader])
 
@@ -263,21 +256,18 @@ export function MailHtmlFrame({
     ]
     // 邮件里的「中文 / English」切换按钮是 <a href="#zh">。frame 的高度等于内容高度，
     // 它自己没得滚，所以要把父页面的滚动容器滚到锚点位置，用户才看得到效果。
-    const handleFrameClick = (event: MouseEvent) => {
+    const handleFrameClick = (event: Event) => {
       const target = event.target as Element | null
-      const anchor = target?.closest?.("a, area")
+      const anchor = target?.closest?.("a[href], area[href]")
       if (!anchor) return
-      const href = (anchor.getAttribute("href") || anchor.getAttribute("xlink:href") || "").trim()
+      const href = anchor.getAttribute("href") || ""
       if (!href.startsWith("#")) {
-        openReaderMailto(event, href, compose.current)
-        if (event.defaultPrevented) return
         // 一些浏览器不遵循 SVG 链接的 target，沿用显式的新标签打开方式。
         if (anchor.namespaceURI === "http://www.w3.org/2000/svg") {
           event.preventDefault()
           if (/^(?:https?:|mailto:|tel:)/i.test(href))
             window.open(href, "_blank", "noopener,noreferrer")
         }
-
         return
       }
       const frame = iframeRef.current
@@ -321,7 +311,6 @@ export function MailHtmlFrame({
       observedDocument = doc
       doc.addEventListener("toggle", resize, true)
       doc.addEventListener("click", handleFrameClick, true)
-
       observer?.disconnect()
       resize()
       if ("ResizeObserver" in window) {
@@ -339,7 +328,6 @@ export function MailHtmlFrame({
       observer?.disconnect()
       observedDocument?.removeEventListener("toggle", resize, true)
       observedDocument?.removeEventListener("click", handleFrameClick, true)
-
       timers.forEach((timer) => window.clearTimeout(timer))
       if (rafRef.current !== null) {
         window.cancelAnimationFrame(rafRef.current)

@@ -69,7 +69,7 @@ type adminListParams struct {
 // Use a non-backslash escape for MySQL with either string literal mode.
 var adminLikeEscape = strings.NewReplacer("!", "!!", "%", "!%", "_", "!_")
 
-func parseAdminListFilters(r *http.Request, filters ...string) (adminListParams, error) {
+func parseAdminListParams(r *http.Request, filters ...string) (adminListParams, error) {
 	var p adminListParams
 	q, err := url.ParseQuery(r.URL.RawQuery)
 	if err != nil {
@@ -116,15 +116,6 @@ func (p adminListParams) pageSQL(query string, args []any) (string, []any) {
 		return query, args
 	}
 	return query + " LIMIT ? OFFSET ?", append(args, p.limit+1, p.offset)
-}
-
-type adminUserSummary struct {
-	Total                        int64 `json:"total"`
-	Active                       int64 `json:"active"`
-	Disabled                     int64 `json:"disabled"`
-	ActiveWithoutTwoFactor       int64 `json:"activeWithoutTwoFactor"`
-	ActiveAdminsWithoutTwoFactor int64 `json:"activeAdminsWithoutTwoFactor"`
-	WithoutMailbox               int64 `json:"withoutMailbox"`
 }
 
 // A page and its follow-up lookups must observe the same committed state.
@@ -219,18 +210,20 @@ func (a *App) handleListUsers(w http.ResponseWriter, r *http.Request) {
 	var db dbRowsQueryer = a.db
 	var tx *sql.Tx
 	var summary adminUserSummary
-	if details {
+	if includeSummary {
 		// Read counters, page and effective groups from the same snapshot.
 		// The ordinary owner selector still issues just one statement.
-		tx, err = a.beginAdminReadSnapshot(r.Context())
+		var opts *sql.TxOptions
+		if a.config().DBDriver != databaseDriverSQLite {
+			opts = &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}
+		}
+		tx, err = a.db.BeginTx(r.Context(), opts)
 		if err != nil {
 			respondError(w, http.StatusInternalServerError, "failed to load user summary")
 			return
 		}
 		defer tx.Rollback()
 		db = tx
-	}
-	if includeSummary {
 		err = tx.QueryRowContext(r.Context(), `SELECT COUNT(*),
 			COUNT(CASE WHEN u.disabled=0 THEN 1 END),
 			COUNT(CASE WHEN u.disabled=0 AND u.two_factor_enabled=0 THEN 1 END),
@@ -249,6 +242,20 @@ func (a *App) handleListUsers(w http.ResponseWriter, r *http.Request) {
 	query := "SELECT u.*,COALESCE(m.cnt,0),COALESCE(m.addresses,'') FROM (" + selected + ") u LEFT JOIN (SELECT mb.user_id,COUNT(*) AS cnt," + a.mailboxAddressAggregate() + " AS addresses FROM mailboxes mb GROUP BY mb.user_id) m ON m.user_id=u.id ORDER BY u.created_at DESC,u.id DESC"
 	if p.limit > 0 {
 		query = "SELECT u.*,(SELECT COUNT(*) FROM mailboxes mb WHERE mb.user_id=u.id),COALESCE((SELECT " + a.mailboxAddressAggregate() + " FROM mailboxes mb WHERE mb.user_id=u.id),'') FROM (" + selected + ") u ORDER BY u.created_at DESC,u.id DESC"
+	}
+	// A membership change between selection and grant loading could return
+	// users who no longer match their own group filter. Owner selectors only
+	// issue one statement and need no transaction.
+	var db dbRowsQueryer = a.db
+	var tx *sql.Tx
+	if details {
+		tx, err = a.beginAdminReadSnapshot(r.Context())
+		if err != nil {
+			respondError(w, http.StatusInternalServerError, "failed to list users")
+			return
+		}
+		defer tx.Rollback()
+		db = tx
 	}
 	rows, err := db.QueryContext(r.Context(), query, args...)
 	if err != nil {
@@ -283,8 +290,8 @@ func (a *App) handleListUsers(w http.ResponseWriter, r *http.Request) {
 	if hasMore {
 		items = items[:p.limit]
 	}
-	if details {
-		if err := a.attachUsersAuthorizationBatch(r.Context(), db, items); err != nil {
+	if tx != nil {
+		if err := a.attachUsersAuthorizationBatch(r.Context(), tx, items); err != nil || tx.Commit() != nil {
 			respondError(w, http.StatusInternalServerError, "failed to load user permissions")
 			return
 		}
@@ -295,8 +302,6 @@ func (a *App) handleListUsers(w http.ResponseWriter, r *http.Request) {
 			respondError(w, http.StatusInternalServerError, "failed to load user summary")
 			return
 		}
-	}
-	if includeSummary {
 		out["summary"] = summary
 	}
 	respondJSON(w, http.StatusOK, out)
@@ -338,28 +343,8 @@ func (a *App) adminReauthHash(w http.ResponseWriter, r *http.Request, password s
 func (a *App) adminSessionActorTx(w http.ResponseWriter, r *http.Request, tx *sql.Tx, permission, verifiedHash, targetID string) (*User, lockedSession) {
 	ctx := r.Context()
 	actor := currentUser(r)
-	query := "SELECT role,password_hash FROM users WHERE id=? AND disabled=0"
-	switch a.config().DBDriver {
-	case databaseDriverMySQL, databaseDriverPostgres:
-		query += " FOR UPDATE"
-	}
-	var role, hash string
-	err := tx.QueryRowContext(ctx, query, actor.ID).Scan(&role, &hash)
-	if errors.Is(err, sql.ErrNoRows) {
-		w.Header().Set("X-BlueMail-Session", "expired")
-		respondError(w, http.StatusUnauthorized, "authentication required")
-		return nil, lockedSession{}
-	}
-	if err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to verify administrator")
-		return nil, lockedSession{}
-	}
-	session, ok := a.requireLockedSessionTx(w, r, tx, actor.ID)
+	role, session, ok := a.requireSessionActorTx(w, r, tx, actor.ID, verifiedHash)
 	if !ok {
-		return nil, lockedSession{}
-	}
-	if verifiedHash != "" && hash != verifiedHash {
-		respondError(w, http.StatusConflict, "account changed concurrently, refresh and try again")
 		return nil, lockedSession{}
 	}
 	if role != actor.Role {
@@ -398,11 +383,6 @@ func (a *App) adminSessionActorTx(w http.ResponseWriter, r *http.Request, tx *sq
 
 // Call only after decoding the request. A slow body must not hold the
 // database connection or extend the lifetime of a previously checked grant.
-func (a *App) beginAdminSessionWrite(w http.ResponseWriter, r *http.Request, permission string) (*sql.Tx, *User) {
-	tx, actor, _ := a.beginAdminSessionWriteWithSession(w, r, permission)
-	return tx, actor
-}
-
 func (a *App) beginAdminSessionWriteWithSession(w http.ResponseWriter, r *http.Request, permission string) (*sql.Tx, *User, lockedSession) {
 	if currentUser(r) == nil {
 		respondError(w, http.StatusUnauthorized, "authentication required")
@@ -482,7 +462,7 @@ func (a *App) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer tx.Rollback()
-	actor, _ = a.adminSessionActorTx(w, r, tx, PermissionUsersCreate, verifiedHash, "")
+	actor, session := a.adminSessionActorTx(w, r, tx, PermissionUsersCreate, verifiedHash, "")
 	if actor == nil {
 		return
 	}
@@ -497,7 +477,7 @@ func (a *App) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusInternalServerError, "failed to create user")
 		return
 	}
-	permissionGroupIDs := req.PermissionGroupIDs
+	permissionGroupIDs := cleanIDList(req.PermissionGroupIDs)
 	if role == "admin" {
 		permissionGroupIDs = nil
 	}
@@ -505,7 +485,7 @@ func (a *App) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 		respondGroupAssignmentError(w, err)
 		return
 	}
-	a.commitAdminUserResponse(w, r, tx, id, http.StatusCreated, func() { a.auditAdmin(r, "user.create", id) })
+	a.commitAdminUserResponse(w, r, tx, session, id, permissionGroupIDs, http.StatusCreated)
 }
 
 func (a *App) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
@@ -608,41 +588,21 @@ func (a *App) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 	roleChanged := req.Role != nil && role != existing.Role
 	shouldUpdatePermissionGroups := roleChanged || req.PermissionGroupIDs != nil
 	var permissionGroupIDs []string
-	if role == "user" {
+	if shouldUpdatePermissionGroups && role == "user" {
+		// An explicit empty selection (including demotion without groups)
+		// requests the regular group. Nil leaves existing membership alone.
+		permissionGroupIDs = []string{}
 		if req.PermissionGroupIDs != nil {
-			permissionGroupIDs = *req.PermissionGroupIDs
-		} else if existing.Role == "user" {
-			for _, groupID := range existing.PermissionGroupIDs {
-				if isAssignablePermissionGroupID(groupID) {
-					permissionGroupIDs = append(permissionGroupIDs, groupID)
-				}
-			}
+			permissionGroupIDs = cleanIDList(*req.PermissionGroupIDs)
 		}
 	}
 	if current != nil && current.ID != id && shouldUpdatePermissionGroups && !a.canAdministerTarget(r, id) {
 		respondError(w, http.StatusForbidden, "cannot change permission groups of an account with permissions you do not hold")
 		return
 	}
-	if current != nil && current.ID == id {
-		next := *existing
-		next.Role = role
-		next.Disabled = disabled
-		if shouldUpdatePermissionGroups {
-			if role == "admin" {
-				next.Permissions = allPermissionKeys()
-			} else {
-				permissions, err := a.effectivePermissionsForUserGroups(r.Context(), nil, permissionGroupIDs)
-				if err != nil {
-					respondGroupAssignmentError(w, err)
-					return
-				}
-				next.Permissions = permissions
-			}
-		}
-		if next.Disabled || !userHasAdminAccess(&next) {
-			badRequest(w, errors.New("cannot remove your own admin access"))
-			return
-		}
+	if current.ID == id && disabled {
+		badRequest(w, errors.New("cannot remove your own admin access"))
+		return
 	}
 	tx, err := a.db.BeginTx(r.Context(), nil)
 	if err != nil {
@@ -652,9 +612,22 @@ func (a *App) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 	defer tx.Rollback()
 	// Check before UPDATE so a permitted change of the actor's own role
 	// is not mistaken for a concurrent demotion.
-	current, _ = a.adminSessionActorTx(w, r, tx, PermissionUsersUpdate, verifiedHash, id)
+	current, session := a.adminSessionActorTx(w, r, tx, PermissionUsersUpdate, verifiedHash, id)
 	if current == nil {
 		return
+	}
+	// Check the proposed grants under the same group locks as the write.
+	// A group can lose its last admin permission during request validation.
+	if current.ID == id && permissionGroupIDs != nil {
+		permissions, err := a.effectivePermissionsForUserGroups(r.Context(), tx, permissionGroupIDs)
+		if err != nil {
+			respondGroupAssignmentError(w, err)
+			return
+		}
+		if !userHasAdminAccess(&User{Role: role, Permissions: permissions}) {
+			badRequest(w, errors.New("cannot remove your own admin access"))
+			return
+		}
 	}
 	// 角色和停用状态决定前面的再认证、权限组和收件检查。仅当两者仍与
 	// 检查时一致才写回，省略的显示名直接沿用当前值。
@@ -703,8 +676,8 @@ func (a *App) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 	// 停用是 containment 动作：不撤销现有会话的话，被停用的账号在管理员
 	// 重新启用时，所有旧 Cookie 和 90 天 API token 会一起复活。
 	if disabled && !existing.Disabled {
-		// The UPDATE now holds the same user row that collection admission
-		// locks. Another instance may have bound a target after preflight.
+		// Collection selection also locks the owner. Recheck after the
+		// UPDATE so a different instance cannot select a disabled account.
 		if err := a.collectionTargetInUseWith(r.Context(), tx, "user", id); err != nil {
 			respondCollectionGuardError(w, err)
 			return
@@ -728,51 +701,84 @@ func (a *App) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	a.commitAdminUserResponse(w, r, tx, id, http.StatusOK, func() {
-		a.auditAdminUpdate(r, "user.update", id, map[string]bool{
-			"displayName":        displayNameOverride != nil,
-			"disabled":           disabled != existing.Disabled,
-			"role":               roleChanged,
-			"permissionGroupIds": shouldUpdatePermissionGroups,
-		})
-	})
+	a.commitAdminUserResponse(w, r, tx, session, id, permissionGroupIDs, http.StatusOK)
 }
 
-func (a *App) guardAdminResetTx(w http.ResponseWriter, r *http.Request, tx *sql.Tx, targetID, checkedEmail string) bool {
+// Locking a session or API token prevents concurrent revocation, but its
+// deadline can pass during a write. Retain the deadline of the credential
+// actually checked, even if the request also carried a cookie.
+type adminWriteTx struct {
+	*sql.Tx
+	now       func() time.Time
+	expiresAt time.Time
+	bearer    bool
+}
+
+func (tx *adminWriteTx) Commit() error {
+	if !tx.expiresAt.After(tx.now()) {
+		return errAuthenticationFailed
+	}
+	return tx.Tx.Commit()
+}
+
+func (tx *adminWriteTx) respondExpired(w http.ResponseWriter) {
+	if tx.bearer {
+		respondError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	respondExpiredSession(w)
+}
+
+func (tx *adminWriteTx) commitOrRespond(w http.ResponseWriter, failure string) bool {
+	err := tx.Commit()
+	if errors.Is(err, errAuthenticationFailed) {
+		tx.respondExpired(w)
+		return false
+	}
+	if err != nil {
+		respondError(w, http.StatusInternalServerError, failure)
+		return false
+	}
+	return true
+}
+
+func (a *App) guardAdminResetTx(w http.ResponseWriter, r *http.Request, tx *sql.Tx, targetID, checkedEmail string) *adminWriteTx {
 	return a.guardAdminTargetTx(w, r, tx, targetID, checkedEmail, PermissionUsersResetPassword, "users:reset-password")
 }
 
 // guardAdminResetReauthTx binds the password checked before transaction start
 // to the locked actor row used for the sensitive write. A concurrent password
 // change must invalidate the stale reauthentication result.
-func (a *App) guardAdminResetReauthTx(w http.ResponseWriter, r *http.Request, tx *sql.Tx, targetID, checkedEmail, verifiedHash string) bool {
-	if !a.guardAdminResetTx(w, r, tx, targetID, checkedEmail) {
-		return false
+func (a *App) guardAdminResetReauthTx(w http.ResponseWriter, r *http.Request, tx *sql.Tx, targetID, checkedEmail, verifiedHash string) *adminWriteTx {
+	write := a.guardAdminResetTx(w, r, tx, targetID, checkedEmail)
+	if write == nil {
+		return nil
 	}
 	var currentHash string
 	if err := tx.QueryRowContext(r.Context(), "SELECT password_hash FROM users WHERE id=?", currentUser(r).ID).Scan(&currentHash); err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to verify administrator")
-		return false
+		return nil
 	}
 	if currentHash != verifiedHash {
 		respondError(w, http.StatusConflict, "account changed concurrently, refresh and try again")
-		return false
+		return nil
 	}
-	return true
+	return write
 }
 
 // Lock the actor and the credential selected by the route. A bearer
 // request must never fall back to a cookie. Callers also check live grants.
-func (a *App) guardAdminCredentialTx(w http.ResponseWriter, r *http.Request, tx *sql.Tx, scope string) bool {
+func (a *App) guardAdminCredentialTx(w http.ResponseWriter, r *http.Request, tx *sql.Tx, scope string) *adminWriteTx {
 	ctx := r.Context()
 	actor := currentUser(r)
 	_, api := ctx.Value(apiTokenScopesContextKey).(map[string]bool)
-	unauthorized := func() bool {
+	unauthorized := func() *adminWriteTx {
 		if !api {
-			w.Header().Set("X-BlueMail-Session", "expired")
+			respondExpiredSession(w)
+		} else {
+			respondError(w, http.StatusUnauthorized, "authentication required")
 		}
-		respondError(w, http.StatusUnauthorized, "authentication required")
-		return false
+		return nil
 	}
 	if actor == nil {
 		return unauthorized()
@@ -799,32 +805,34 @@ func (a *App) guardAdminCredentialTx(w http.ResponseWriter, r *http.Request, tx 
 	}
 	var role, expires, scopes string
 	err := tx.QueryRowContext(ctx, query+lock, actor.ID, hashToken(token)).Scan(&role, &expires, &scopes)
-	if errors.Is(err, sql.ErrNoRows) || err == nil && !parseTime(expires).After(a.now()) {
+	expiry := parseTime(expires)
+	if errors.Is(err, sql.ErrNoRows) || err == nil && !expiry.After(a.now()) {
 		return unauthorized()
 	}
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to verify administrator")
-		return false
+		return nil
 	}
 	// A demoted administrator may still have delegated update privileges,
 	// which do not permit transferring a mailbox to another owner.
 	if role != actor.Role {
 		respondError(w, http.StatusForbidden, "administrator role changed")
-		return false
+		return nil
 	}
 	if api {
 		granted := jsonDecodeSlice(scopes)
 		if !slices.Contains(granted, "*") && !slices.Contains(granted, scope) {
 			respondError(w, http.StatusForbidden, "api token scope required: "+scope)
-			return false
+			return nil
 		}
 	}
-	return true
+	return &adminWriteTx{Tx: tx, now: a.now, expiresAt: expiry, bearer: api}
 }
 
-func (a *App) guardAdminTargetTx(w http.ResponseWriter, r *http.Request, tx *sql.Tx, targetID, checkedEmail, permission, scope string) bool {
-	if !a.guardAdminCredentialTx(w, r, tx, scope) {
-		return false
+func (a *App) guardAdminTargetTx(w http.ResponseWriter, r *http.Request, tx *sql.Tx, targetID, checkedEmail, permission, scope string) *adminWriteTx {
+	write := a.guardAdminCredentialTx(w, r, tx, scope)
+	if write == nil {
+		return nil
 	}
 	ctx := r.Context()
 	actor := currentUser(r)
@@ -838,35 +846,35 @@ func (a *App) guardAdminTargetTx(w http.ResponseWriter, r *http.Request, tx *sql
 	err := tx.QueryRowContext(ctx, "SELECT email FROM users WHERE id=?"+lock, targetID).Scan(&email)
 	if errors.Is(err, sql.ErrNoRows) {
 		respondError(w, http.StatusNotFound, "user not found")
-		return false
+		return nil
 	}
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to load user")
-		return false
+		return nil
 	}
 	if checkedEmail != "" && email != checkedEmail {
 		respondError(w, http.StatusConflict, "user changed, reload and retry")
-		return false
+		return nil
 	}
 	if role == "admin" {
-		return true
+		return write
 	}
 	auth, err := authorizationForUserWith(ctx, tx, actor.ID, role)
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to load permissions")
-		return false
+		return nil
 	}
 	current := &User{ID: actor.ID, Role: role, Permissions: auth.Permissions}
 	allowed, err := adminTargetAccessWith(ctx, tx, current, targetID)
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to load target permissions")
-		return false
+		return nil
 	}
 	if !userHasPermission(current, permission) || !allowed {
 		respondError(w, http.StatusForbidden, "cannot manage this account")
-		return false
+		return nil
 	}
-	return true
+	return write
 }
 
 func (a *App) handleResetUserPassword(w http.ResponseWriter, r *http.Request) {
@@ -907,7 +915,8 @@ func (a *App) handleResetUserPassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer tx.Rollback()
-	if !a.guardAdminResetReauthTx(w, r, tx, id, targetEmail, verifiedHash) {
+	write := a.guardAdminResetReauthTx(w, r, tx, id, targetEmail, verifiedHash)
+	if write == nil {
 		return
 	}
 	res, err := tx.ExecContext(r.Context(), `UPDATE users SET password_hash=?, updated_at=? WHERE id=?`, string(hash), now, id)
@@ -915,9 +924,8 @@ func (a *App) handleResetUserPassword(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusInternalServerError, "failed to reset password")
 		return
 	}
-	affected, _ := res.RowsAffected()
-	if affected == 0 {
-		respondError(w, http.StatusNotFound, "user not found")
+	if n, err := res.RowsAffected(); err != nil || n != 1 {
+		respondError(w, http.StatusInternalServerError, "failed to reset password")
 		return
 	}
 	if _, err := tx.ExecContext(r.Context(), `UPDATE mailboxes SET password_hash=?, updated_at=? WHERE user_id=?`, string(hash), now, id); err != nil {
@@ -931,8 +939,11 @@ func (a *App) handleResetUserPassword(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusInternalServerError, "failed to revoke sessions")
 		return
 	}
-	if err := tx.Commit(); err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to save password")
+	if _, err := verifyPasswordChangeTx(r.Context(), tx, id, string(hash)); err != nil {
+		respondError(w, http.StatusInternalServerError, "failed to verify password update")
+		return
+	}
+	if !write.commitOrRespond(w, "failed to save password") {
 		return
 	}
 	a.auditAdmin(r, "user.password.reset", id)
@@ -961,14 +972,14 @@ func (a *App) adminDeleteReauth(w http.ResponseWriter, r *http.Request) (string,
 
 // Lock the actor and target before reading the delivery paths. The caller
 // owns the transaction and must roll it back on every early return.
-func (a *App) beginAdminDelete(w http.ResponseWriter, r *http.Request, permission, verifiedHash, targetID string) *sql.Tx {
+func (a *App) beginAdminDelete(w http.ResponseWriter, r *http.Request, permission, verifiedHash, targetID string) *adminWriteTx {
 	ctx := r.Context()
 	tx, err := a.db.BeginTx(ctx, nil)
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to start transaction")
 		return nil
 	}
-	actor, _ := a.adminSessionActorTx(w, r, tx, permission, verifiedHash, targetID)
+	actor, session := a.adminSessionActorTx(w, r, tx, permission, verifiedHash, targetID)
 	if actor == nil {
 		tx.Rollback()
 		return nil
@@ -1008,7 +1019,7 @@ func (a *App) beginAdminDelete(w http.ResponseWriter, r *http.Request, permissio
 			return nil
 		}
 	}
-	return tx
+	return &adminWriteTx{Tx: tx, now: a.now, expiresAt: session.expiresAt}
 }
 
 func (a *App) handleDeleteUser(w http.ResponseWriter, r *http.Request) {
@@ -1055,10 +1066,6 @@ func (a *App) handleDeleteUser(w http.ResponseWriter, r *http.Request) {
 		badRequest(w, err)
 		return
 	}
-	if err := a.collectionTargetInUse(r.Context(), "user", id); err != nil {
-		respondCollectionGuardError(w, err)
-		return
-	}
 	// 删用户不能只靠外键级联：messages/attachments 行会消失，但磁盘上的
 	// 邮件原文和附件目录没有任何行再指向它们，永远留在服务器上。先把每个
 	// 邮箱的邮件文件和 maildir 树清掉，再删用户。
@@ -1071,9 +1078,13 @@ func (a *App) handleDeleteUser(w http.ResponseWriter, r *http.Request) {
 		badRequest(w, err)
 		return
 	}
-	removeFiles, err := a.purgeUserMailDataTx(r.Context(), tx, id)
-	if errors.Is(err, errCollectionTargetInUse) {
+	if err := a.collectionTargetInUseWith(r.Context(), tx, "user", id); err != nil {
 		respondCollectionGuardError(w, err)
+		return
+	}
+	removeFiles, err := a.purgeUserMailDataTx(r.Context(), tx, id)
+	if errors.Is(err, errAuthenticationFailed) {
+		tx.respondExpired(w)
 		return
 	}
 	if err != nil {
@@ -1229,6 +1240,16 @@ func mailboxMessageIDs(ctx context.Context, db dbRowsQueryer, mailboxes []mailbo
 	return ids, nil
 }
 
+// Both internal cleanup and authenticated deletes commit only after the
+// maildir has been isolated. An expired write follows the same restore path
+// as a database failure.
+type mailPurgeTx interface {
+	dbQueryer
+	dbRowsQueryer
+	dbExecutor
+	Commit() error
+}
+
 // deleteMailboxRecord 先收集文件路径，再删邮箱行（级联清库），最后返回删磁盘的回调。
 // 反过来的话 DELETE 失败时邮箱还在、邮件已经没了。调用方可在释放集合锁后再执行回调。
 func (a *App) deleteMailboxRecord(ctx context.Context, mailboxID, expectedUserID string) (func(), error) {
@@ -1240,7 +1261,7 @@ func (a *App) deleteMailboxRecord(ctx context.Context, mailboxID, expectedUserID
 	return a.deleteMailboxTx(ctx, tx, mailboxID, expectedUserID)
 }
 
-func (a *App) deleteMailboxTx(ctx context.Context, tx *sql.Tx, mailboxID, expectedUserID string) (func(), error) {
+func (a *App) deleteMailboxTx(ctx context.Context, tx mailPurgeTx, mailboxID, expectedUserID string) (func(), error) {
 	var domain, localPart, ownerID string
 	query := "SELECT d.name,m.local_part,m.user_id FROM mailboxes m JOIN domains d ON d.id=m.domain_id WHERE m.id=?"
 	switch a.config().DBDriver {
@@ -1302,8 +1323,8 @@ func (a *App) deleteMailboxTx(ctx context.Context, tx *sql.Tx, mailboxID, expect
 	}
 	if n, err := res.RowsAffected(); err != nil {
 		return nil, err
-	} else if n == 0 {
-		return nil, errNotFound
+	} else if n != 1 {
+		return nil, errors.New("mailbox deletion did not remove exactly one mailbox")
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
@@ -1325,7 +1346,7 @@ func (a *App) purgeUserMailDataRecord(ctx context.Context, userID string) (func(
 	return a.purgeUserMailDataTx(ctx, tx, userID)
 }
 
-func (a *App) purgeUserMailDataTx(ctx context.Context, tx *sql.Tx, userID string) (func(), error) {
+func (a *App) purgeUserMailDataTx(ctx context.Context, tx mailPurgeTx, userID string) (func(), error) {
 	query := "SELECT m.id,d.name,m.local_part FROM mailboxes m JOIN domains d ON d.id=m.domain_id WHERE m.user_id=? ORDER BY m.id"
 	switch a.config().DBDriver {
 	case databaseDriverMySQL, databaseDriverPostgres:
@@ -1375,22 +1396,28 @@ func (a *App) purgeUserMailDataTx(ctx context.Context, tx *sql.Tx, userID string
 	if _, err := tx.ExecContext(ctx, `DELETE FROM external_imap_pending_fetches WHERE account_id IN (SELECT id FROM external_imap_accounts WHERE user_id=?)`, userID); err != nil {
 		return nil, err
 	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM users WHERE id=?`, userID); err != nil {
+	// A skipped delete leaves the account live. Never discard its maildir,
+	// attachments, avatar or settings unless the locked row was removed.
+	result, err := tx.ExecContext(ctx, `DELETE FROM users WHERE id=?`, userID)
+	if err != nil {
 		return nil, err
 	}
-	// 偏好与转发验证状态挂在 system_settings 的 `<前缀><userID>:` 键上，用户删了
-	// 也不会被外键带走；不清理会一直留在库里（换同名 id 时会复活）。
-	// Use binary prefix ranges. LIKE treats underscores in IDs as wildcards
-	// and folds case on SQLite, so it can erase another user's settings.
-	keyColumn := keyColumnSQL(a.config().DBDriver)
-	if a.config().DBDriver == databaseDriverPostgres {
-		keyColumn += ` COLLATE "C"`
+	if n, err := result.RowsAffected(); err != nil {
+		return nil, err
+	} else if n != 1 {
+		return nil, errors.New("user deletion did not remove exactly one account")
 	}
-	pref := "userPreference:" + userID
+	// IDs are case-sensitive and can contain underscores. Use the same
+	// literal prefix bounds as the forwarding address lookup.
+	driver := a.config().DBDriver
+	key := keyColumnSQL(driver)
+	if driver == databaseDriverPostgres {
+		key += ` COLLATE "C"`
+	}
+	inRange := "(" + key + ">=? AND " + key + "<?)"
+	preferences := "userPreference:" + userID
 	lo, hi := forwardAddressKeyRange(userID)
-	within := "(" + keyColumn + ">=? AND " + keyColumn + "<?)"
-	if _, err := tx.ExecContext(ctx, "DELETE FROM system_settings WHERE "+within+" OR "+within,
-		pref+":", pref+";", lo, hi); err != nil {
+	if _, err := tx.ExecContext(ctx, "DELETE FROM system_settings WHERE "+inRange+" OR "+inRange, preferences+":", preferences+";", lo, hi); err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -1525,14 +1552,13 @@ func (a *App) handleCreateDomain(w http.ResponseWriter, r *http.Request) {
 	commitDomainResponse(w, r, tx, id, http.StatusCreated)
 }
 
-func commitDomainResponse(w http.ResponseWriter, r *http.Request, tx *sql.Tx, id string, status int) {
+func commitDomainResponse(w http.ResponseWriter, r *http.Request, tx *adminWriteTx, id string, status int) {
 	d, err := domainByIDWith(r.Context(), tx, id)
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to load domain")
 		return
 	}
-	if err := tx.Commit(); err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to save domain")
+	if !tx.commitOrRespond(w, "failed to save domain") {
 		return
 	}
 	respondJSON(w, status, d)
@@ -1540,12 +1566,12 @@ func commitDomainResponse(w http.ResponseWriter, r *http.Request, tx *sql.Tx, id
 
 // Serialize with mailbox creation and collection target selection. On MySQL
 // the grant query can predate the domain lock, so use current reads below.
-func (a *App) beginDomainChange(w http.ResponseWriter, r *http.Request, id, permission string, checkTarget bool) *sql.Tx {
+func (a *App) beginDomainChange(w http.ResponseWriter, r *http.Request, id, permission string, checkTarget bool) *adminWriteTx {
 	tx := a.beginAdminMutation(w, r, permission, "domains:write")
 	if tx == nil {
 		return nil
 	}
-	if _, err := a.lockAddressDomainTx(r.Context(), tx, id, false); err != nil {
+	if _, err := a.lockAddressDomainTx(r.Context(), tx.Tx, id, false); err != nil {
 		tx.Rollback()
 		if errors.Is(err, sql.ErrNoRows) {
 			respondError(w, http.StatusNotFound, "domain not found")
@@ -1620,8 +1646,7 @@ func (a *App) handleDeleteDomain(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusInternalServerError, "failed to delete domain")
 		return
 	}
-	if err := tx.Commit(); err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to delete domain")
+	if !tx.commitOrRespond(w, "failed to delete domain") {
 		return
 	}
 	respondJSON(w, http.StatusOK, map[string]any{"ok": true})
@@ -1760,7 +1785,8 @@ func (a *App) handleCreateMailbox(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer tx.Rollback()
-	if !a.guardAdminTargetTx(w, r, tx, userID, "", PermissionMailboxesCreate, "mailboxes:write") {
+	write := a.guardAdminTargetTx(w, r, tx, userID, "", PermissionMailboxesCreate, "mailboxes:write")
+	if write == nil {
 		return
 	}
 	var passwordHash string
@@ -1789,16 +1815,15 @@ func (a *App) handleCreateMailbox(w http.ResponseWriter, r *http.Request) {
 		badRequest(w, err)
 		return
 	}
-	if err := tx.Commit(); err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to create mailbox")
-		return
-	}
-	m, err := a.mailboxByID(r.Context(), mailboxID)
+	mailbox, err := createdMailboxTx(r.Context(), tx, Mailbox{ID: mailboxID, UserID: userID, DomainID: req.DomainID, LocalPart: local, DisplayName: displayName, QuotaMB: quotaMB})
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to load mailbox")
 		return
 	}
-	respondJSON(w, http.StatusCreated, m)
+	if !write.commitOrRespond(w, "failed to create mailbox") {
+		return
+	}
+	respondJSON(w, http.StatusCreated, mailbox)
 }
 
 func (a *App) handleUpdateMailbox(w http.ResponseWriter, r *http.Request) {
@@ -1914,8 +1939,8 @@ func (a *App) updateMailbox(w http.ResponseWriter, r *http.Request, openAPI bool
 		respondError(w, http.StatusForbidden, "cannot reassign this mailbox")
 		return
 	}
-	changesTarget := (status != nil && *status != "active") || userID != existingMailbox.UserID
-	if changesTarget {
+	checkCollection := (status != nil && *status != "active") || userID != existingMailbox.UserID
+	if checkCollection {
 		if err := a.collectionTargetInUse(r.Context(), "mailbox", id); err != nil {
 			respondCollectionGuardError(w, err)
 			return
@@ -1930,7 +1955,8 @@ func (a *App) updateMailbox(w http.ResponseWriter, r *http.Request, openAPI bool
 		return
 	}
 	defer tx.Rollback()
-	if !a.guardAdminTargetTx(w, r, tx, existingMailbox.UserID, "", PermissionMailboxesUpdate, "mailboxes:write") {
+	write := a.guardAdminTargetTx(w, r, tx, existingMailbox.UserID, "", PermissionMailboxesUpdate, "mailboxes:write")
+	if write == nil {
 		return
 	}
 	// Omitted values may have changed since validation on another instance.
@@ -1987,14 +2013,17 @@ func (a *App) updateMailbox(w http.ResponseWriter, r *http.Request, openAPI bool
 		}
 		return
 	}
-	// The mailbox row is locked by UPDATE. Check the latest references
-	// before detaching anything from the previous owner.
-	if changesTarget {
+	// The mailbox row is now locked. Reject a newly selected target
+	// before detaching any data from the previous owner.
+	if checkCollection {
 		if err := a.collectionTargetInUseWith(r.Context(), tx, "mailbox", id); err != nil {
 			respondCollectionGuardError(w, err)
 			return
 		}
 	}
+	// Build the response while the mailbox is still locked. A transfer
+	// cannot expose imports or active grants belonging to the former owner.
+	readback := "SELECT " + mailboxResponseColumns + " FROM mailboxes mb JOIN users u ON u.id=mb.user_id WHERE mb.id=? AND mb.user_id=?"
 	var detached detachedMailboxFiles
 	if userID != existingMailbox.UserID {
 		detached, err = a.detachMailboxOwnerArtifactsTx(r.Context(), tx, id, stamp)
@@ -2002,23 +2031,22 @@ func (a *App) updateMailbox(w http.ResponseWriter, r *http.Request, openAPI bool
 			respondError(w, http.StatusInternalServerError, "failed to detach mailbox owner artifacts")
 			return
 		}
+		readback += ` AND mb.password_hash=u.password_hash AND u.disabled=0
+    AND NOT EXISTS (SELECT 1 FROM external_imap_accounts ea WHERE ea.mailbox_id=mb.id)
+    AND NOT EXISTS (SELECT 1 FROM mailbox_shares ms WHERE ms.mailbox_id=mb.id AND ms.revoked_at IS NULL)
+    AND NOT EXISTS (SELECT 1 FROM scheduled_sends ss WHERE ss.mailbox_id=mb.id AND ss.status IN ('pending','failed'))`
 	}
-	if err := tx.Commit(); err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to update mailbox")
+	m, err := scanMailbox(tx.QueryRowContext(r.Context(), readback, id, userID))
+	if err != nil || displayName != nil && m.DisplayName != *displayName || req.QuotaMB != nil && m.QuotaMB != *req.QuotaMB || status != nil && m.Status != *status {
+		respondError(w, http.StatusInternalServerError, "failed to verify mailbox update")
 		return
 	}
-	m, err := a.mailboxByID(r.Context(), id)
+	if !write.commitOrRespond(w, "failed to update mailbox") {
+		return
+	}
 	a.collectionMu.Unlock()
 	collectionLocked = false
 	a.removeDetachedMailboxFiles(detached)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			respondError(w, http.StatusNotFound, "mailbox not found")
-		} else {
-			respondError(w, http.StatusInternalServerError, "failed to load mailbox")
-		}
-		return
-	}
 	respondJSON(w, http.StatusOK, m)
 }
 
@@ -2034,14 +2062,14 @@ func (a *App) handleDeleteMailbox(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	a.deleteAuthorizedMailbox(w, r, id, func(owner string) *sql.Tx {
+	a.deleteAuthorizedMailbox(w, r, id, func(owner string) *adminWriteTx {
 		return a.beginAdminDelete(w, r, PermissionMailboxesDelete, verifiedHash, owner)
 	})
 }
 
 // Both routes must delete the owner they authorized, with the route-specific
 // credential checked in the same transaction as the destructive write.
-func (a *App) deleteAuthorizedMailbox(w http.ResponseWriter, r *http.Request, id string, begin func(owner string) *sql.Tx) {
+func (a *App) deleteAuthorizedMailbox(w http.ResponseWriter, r *http.Request, id string, begin func(owner string) *adminWriteTx) {
 	a.collectionMu.Lock()
 	collectionLocked := true
 	defer func() {
@@ -2056,10 +2084,6 @@ func (a *App) deleteAuthorizedMailbox(w http.ResponseWriter, r *http.Request, id
 		return
 	}
 	if !a.adminTargetGuard(w, r, owner) {
-		return
-	}
-	if err := a.collectionTargetInUse(r.Context(), "mailbox", id); err != nil {
-		respondCollectionGuardError(w, err)
 		return
 	}
 	tx := begin(owner)
@@ -2079,11 +2103,15 @@ func (a *App) deleteAuthorizedMailbox(w http.ResponseWriter, r *http.Request, id
 		}
 	}
 	removeFiles, err := a.deleteMailboxTx(r.Context(), tx, id, owner)
-	if errors.Is(err, errCollectionTargetInUse) {
-		respondCollectionGuardError(w, err)
+	if errors.Is(err, errAuthenticationFailed) {
+		tx.respondExpired(w)
 		return
 	}
 	if err != nil {
+		if errors.Is(err, errCollectionTargetInUse) {
+			respondCollectionGuardError(w, err)
+			return
+		}
 		if errors.Is(err, errMailboxOwnerChanged) {
 			respondError(w, http.StatusConflict, "mailbox was re-assigned by another request; reload and retry")
 			return
@@ -2443,11 +2471,13 @@ func (a *App) handleAdminSendAudit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if from != "" && to != "" && parseTime(from).After(parseTime(to)) {
-		badRequest(w, errors.New("invalid time range"))
+		badRequest(w, errors.New("from must not be later than to"))
 		return
 	}
-	cursorCreatedAt, cursorID, offset, err := parseSendQueueCursor(q.Get("cursor"))
-	if err != nil || strings.ContainsRune(cursorID, 0) {
+	cursorCreatedAt, cursorID, offset, err := parseSendCursorWithLayout(q.Get("cursor"), messageTimestampLayout)
+	// A UTC offset at a year boundary can produce a signed or five-digit
+	// year. Such cursors cannot be compared to fixed-width audit times.
+	if err != nil || cursorCreatedAt != "" && len(cursorCreatedAt) != len(messageTimestampLayout) {
 		badRequest(w, errors.New("invalid cursor"))
 		return
 	}
@@ -2569,8 +2599,6 @@ func (a *App) handleAdminSendAudit(w http.ResponseWriter, r *http.Request) {
 		where = append(where, "sae.queue_id=?")
 		args = append(args, queueID)
 	}
-	source := strings.TrimSpace(q.Get("source"))
-	status := strings.TrimSpace(q.Get("status"))
 	switch source {
 	case "", "all":
 	case sendSourceRuleForward:
@@ -2654,19 +2682,25 @@ func (a *App) handleAdminSendAudit(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if cursorCreatedAt != "" {
-		bound := parseTime(cursorCreatedAt).UTC().Format(messageTimestampLayout)
 		where = append(where, "sae.created_at<=?", "("+stamp+",sae.id) < (?,?)")
-		args = append(args, bound[:19]+"Z", bound, cursorID)
+		args = append(args, cursorCreatedAt[:19]+"Z", cursorCreatedAt, cursorID)
 	}
 	// 跨秒顺序与原索引一致。先用索引找出本页多取一条时的最后一秒，
 	// 再对包含该整秒的候选行精排，避免每页都排序全部审计记录。
 	// Exact queue and message lookups typically yield only a few events.
 	// Avoid a second scan for a boundary, especially for joined message IDs.
+	// For unfiltered SQLite offsets the covering index also gives us the
+	// first second on the page. Skip whole seconds without normalizing or
+	// sorting their timestamps. The remaining offset is within that second.
+	trimPrefix := offset > limit && len(where) == 1 && a.config().DBDriver == databaseDriverSQLite
 	if messageID == "" && queueID == "" {
 		boundary := "SELECT SUBSTR(sae.created_at,1,19) FROM send_audit_events sae WHERE " + strings.Join(where, " AND ") + " ORDER BY sae.created_at DESC,sae.id DESC LIMIT 1 OFFSET ?"
 		where = append(where, "sae.created_at>=COALESCE(("+boundary+"),'')")
 		args = append(args, args...)
 		args = append(args, offset+limit)
+	}
+	if trimPrefix {
+		where = append(where, "sae.created_at<=(SELECT upper_bound FROM first_second)")
 	}
 	args = append(args, limit+1)
 
@@ -2674,7 +2708,15 @@ func (a *App) handleAdminSendAudit(w http.ResponseWriter, r *http.Request) {
 	// index covers unfiltered candidates even for a large same-second burst.
 	page := `SELECT sae.id,` + stamp + ` AS sort_time FROM send_audit_events sae
   WHERE ` + strings.Join(where, " AND ") + ` ORDER BY sort_time DESC,sae.id DESC LIMIT ?`
-	if offset > 0 {
+	if trimPrefix {
+		page = `WITH first_second AS (
+ SELECT SUBSTR(created_at,1,19)||'Z' AS upper_bound FROM send_audit_events
+ ORDER BY created_at DESC,id DESC LIMIT 1 OFFSET ?
+ ) ` + page + ` OFFSET (? - (SELECT COUNT(*) FROM send_audit_events
+ WHERE created_at>(SELECT upper_bound FROM first_second)))`
+		args = append([]any{offset}, args...)
+		args = append(args, offset)
+	} else if offset > 0 {
 		page += " OFFSET ?"
 		args = append(args, offset)
 	}
@@ -2729,7 +2771,11 @@ func adminAuditTimeParam(value string, endOfDay bool) (string, error) {
 		return "", nil
 	}
 	if t, err := time.Parse(time.RFC3339Nano, value); err == nil {
-		return t.UTC().Format(time.RFC3339Nano), nil
+		t = t.UTC()
+		if t.Year() < 0 || t.Year() > 9999 {
+			return "", errors.New("time filter is outside the RFC3339 UTC range")
+		}
+		return t.Format(time.RFC3339Nano), nil
 	}
 	if t, err := time.Parse("2006-01-02", value); err == nil {
 		if endOfDay {
@@ -2751,13 +2797,14 @@ func isSendAuditEvent(event string) bool {
 
 // Admin and OpenAPI routes share domain and alias handlers. Recheck the credential
 // selected by the route and the actor's current grants in the same transaction.
-func (a *App) beginAdminMutation(w http.ResponseWriter, r *http.Request, permission, scope string) *sql.Tx {
+func (a *App) beginAdminMutation(w http.ResponseWriter, r *http.Request, permission, scope string) *adminWriteTx {
 	tx, err := a.db.BeginTx(r.Context(), nil)
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to start transaction")
 		return nil
 	}
-	if !a.guardAdminCredentialTx(w, r, tx, scope) {
+	write := a.guardAdminCredentialTx(w, r, tx, scope)
+	if write == nil {
 		tx.Rollback()
 		return nil
 	}
@@ -2773,19 +2820,19 @@ func (a *App) beginAdminMutation(w http.ResponseWriter, r *http.Request, permiss
 		respondError(w, http.StatusForbidden, "permission required")
 		return nil
 	}
-	return tx
+	return write
 }
 
-func (a *App) beginAliasWrite(w http.ResponseWriter, r *http.Request, permission, domainID, source string) *sql.Tx {
+func (a *App) beginAliasWrite(w http.ResponseWriter, r *http.Request, permission, domainID, source string) *adminWriteTx {
 	tx := a.beginAdminMutation(w, r, permission, "aliases:write")
 	if tx == nil {
 		return nil
 	}
 	ctx := r.Context()
-	_, err := a.lockAddressDomainTx(ctx, tx, domainID, false)
+	_, err := a.lockAddressDomainTx(ctx, tx.Tx, domainID, false)
 	if err == nil {
 		var occupied bool
-		occupied, err = a.addressExistsTx(ctx, tx, "SELECT 1 FROM mailboxes WHERE domain_id=? AND LOWER(address)=?", domainID, normalizeEmail(source))
+		occupied, err = a.addressExistsTx(ctx, tx.Tx, "SELECT 1 FROM mailboxes WHERE domain_id=? AND LOWER(address)=?", domainID, normalizeEmail(source))
 		if err == nil && !occupied {
 			return tx
 		}
@@ -2873,8 +2920,7 @@ func (a *App) handleCreateAlias(w http.ResponseWriter, r *http.Request) {
 		badRequest(w, err)
 		return
 	}
-	if err := tx.Commit(); err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to save alias")
+	if !tx.commitOrRespond(w, "failed to save alias") {
 		return
 	}
 	respondJSON(w, http.StatusCreated, Alias{ID: id, DomainID: req.DomainID, Source: source, Destination: destination, Enabled: enabled, CreatedAt: parseTime(now)})
@@ -2975,8 +3021,7 @@ func (a *App) handleUpdateAlias(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusConflict, "alias changed, reload and retry")
 		return
 	}
-	if err := tx.Commit(); err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to save alias")
+	if !tx.commitOrRespond(w, "failed to save alias") {
 		return
 	}
 	respondJSON(w, http.StatusOK, Alias{ID: id, DomainID: domainID, Source: source, Destination: destination, Enabled: enabled, CreatedAt: parseTime(existingCreated)})
@@ -3003,8 +3048,7 @@ func (a *App) handleDeleteAlias(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusNotFound, "alias not found")
 		return
 	}
-	if err := tx.Commit(); err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to delete alias")
+	if !tx.commitOrRespond(w, "failed to delete alias") {
 		return
 	}
 	respondJSON(w, http.StatusOK, map[string]any{"ok": true})
@@ -3024,7 +3068,7 @@ func domainByIDWith(ctx context.Context, db dbQueryer, id string) (*Domain, erro
 
 // Build the response while the user row is still locked. An incomplete
 // readback must also roll back membership changes and any session revocation.
-func (a *App) commitAdminUserResponse(w http.ResponseWriter, r *http.Request, tx *sql.Tx, id string, status int, audit func()) {
+func (a *App) commitAdminUserResponse(w http.ResponseWriter, r *http.Request, tx *sql.Tx, session lockedSession, id string, expectedGroups []string, status int) {
 	ctx := r.Context()
 	row := tx.QueryRowContext(ctx, "SELECT "+authUserColumns+",COALESCE((SELECT "+a.mailboxAddressAggregate()+" FROM mailboxes mb WHERE mb.user_id=u.id),'') FROM users u WHERE u.id=?", id)
 	var addresses string
@@ -3036,11 +3080,24 @@ func (a *App) commitAdminUserResponse(w http.ResponseWriter, r *http.Request, tx
 		respondError(w, http.StatusInternalServerError, "failed to load user")
 		return
 	}
-	if err := tx.Commit(); err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to save user")
+	// A skipped DELETE can leave a former group active even when all
+	// INSERT counts match. Compare the effective IDs without changing the
+	// response's display order or inferring an edit from an omitted field.
+	if expectedGroups != nil {
+		if len(expectedGroups) == 0 {
+			expectedGroups = []string{PermissionGroupRegular}
+		}
+		actual := slices.Clone(user.PermissionGroupIDs)
+		slices.Sort(actual)
+		slices.Sort(expectedGroups)
+		if !slices.Equal(actual, expectedGroups) {
+			respondError(w, http.StatusInternalServerError, "failed to save user permission groups")
+			return
+		}
+	}
+	if !a.commitSessionWrite(w, tx, session, "failed to save user") {
 		return
 	}
-	audit()
 	respondJSON(w, status, AdminUser{User: *user, Mailboxes: splitCSV(addresses)})
 }
 
@@ -3083,16 +3140,39 @@ func splitCSV(s string) []string {
 	return out
 }
 
+const mailboxResponseColumns = `mb.id,mb.user_id,u.email,mb.domain_id,mb.local_part,mb.address,mb.display_name,mb.quota_mb,mb.status,mb.created_at`
+
 func (a *App) mailboxByID(ctx context.Context, id string) (*Mailbox, error) {
-	row := a.db.QueryRowContext(ctx, `SELECT mb.id,mb.user_id,u.email,mb.domain_id,mb.local_part,mb.address,mb.display_name,mb.quota_mb,mb.status,mb.created_at
-		FROM mailboxes mb JOIN users u ON u.id=mb.user_id WHERE mb.id=?`, id)
-	var m Mailbox
-	var created string
-	if err := row.Scan(&m.ID, &m.UserID, &m.UserEmail, &m.DomainID, &m.LocalPart, &m.Address, &m.DisplayName, &m.QuotaMB, &m.Status, &created); err != nil {
+	m, err := scanMailbox(a.db.QueryRowContext(ctx, "SELECT "+mailboxResponseColumns+" FROM mailboxes mb JOIN users u ON u.id=mb.user_id WHERE mb.id=?", id))
+	if err != nil {
 		return nil, err
 	}
-	m.CreatedAt = parseTime(created)
 	return &m, nil
+}
+
+// Read the response before releasing the owner and mailbox locks. A skipped
+// folder or quota event must roll back the entire creation, including any
+// owner created by the Open API. Both subqueries use the new row's keys.
+func createdMailboxTx(ctx context.Context, tx *sql.Tx, want Mailbox) (Mailbox, error) {
+	const query = `SELECT ` + mailboxResponseColumns + `,d.name
+ FROM mailboxes mb JOIN users u ON u.id=mb.user_id JOIN domains d ON d.id=mb.domain_id
+ WHERE mb.id=? AND mb.password_hash=u.password_hash
+ AND EXISTS (SELECT 1 FROM mailbox_creation_events e WHERE e.user_id=mb.user_id AND e.created_at=mb.created_at AND e.mailbox_id=mb.id)
+ AND (SELECT COUNT(*) FROM folders f WHERE f.mailbox_id=mb.id)=?`
+	var domain string
+	m, err := scanMailboxWith(tx.QueryRowContext(ctx, query, want.ID, len(defaultFolderDefs())), &domain)
+	if err != nil {
+		return Mailbox{}, err
+	}
+	address := want.LocalPart + "@" + domain
+	if want.DisplayName == "" {
+		want.DisplayName = address
+	}
+	if m.UserID != want.UserID || m.DomainID != want.DomainID || m.LocalPart != want.LocalPart || m.Address != address ||
+		m.DisplayName != want.DisplayName || m.QuotaMB != want.QuotaMB || m.Status != "active" {
+		return Mailbox{}, errors.New("stored mailbox differs from creation request")
+	}
+	return m, nil
 }
 
 func (a *App) mailboxForUser(ctx context.Context, userID string) (*Mailbox, error) {
@@ -3235,8 +3315,14 @@ func (a *App) detachMailboxOwnerArtifactsTx(ctx context.Context, tx *sql.Tx, mai
 	// Only delete the messages whose files we collected. Bound the number of SQL parameters.
 	for batch := range slices.Chunk(ids, 500) {
 		params := strings.TrimSuffix(strings.Repeat("?,", len(batch)), ",")
-		if _, err := tx.ExecContext(ctx, `DELETE FROM messages WHERE mailbox_id=? AND id IN (`+params+`)`, append([]any{mailboxID}, batch...)...); err != nil {
+		result, err := tx.ExecContext(ctx, `DELETE FROM messages WHERE mailbox_id=? AND id IN (`+params+`)`, append([]any{mailboxID}, batch...)...)
+		if err != nil {
 			return files, err
+		}
+		if n, err := result.RowsAffected(); err != nil {
+			return files, err
+		} else if n != int64(len(batch)) {
+			return files, errors.New("incomplete imported message removal")
 		}
 	}
 	// Use the mirror mappings before account deletion cascades to folder states.

@@ -11,7 +11,8 @@ import { uiMessage, uiText, useLanguage as useUiLanguage } from "@/lib/language"
 import * as React from "react"
 import { useIsMutating, useMutation, useQuery } from "@tanstack/react-query"
 import { MoreHorizontal, Plus } from "lucide-react"
-import { api, Mailbox as MailboxType } from "@/lib/api"
+import { adminApi } from "@/lib/admin-api"
+import type { Mailbox as MailboxType } from "@/lib/api-types"
 import { Button } from "@/components/ui/button"
 import { Label } from "@/components/ui/label"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
@@ -296,7 +297,7 @@ function EditMailboxDialog({
     mutationFn: async ({ patch, owner }: { patch: MailboxEdit; owner: MailboxOwner }) => ({
       patch,
       owner,
-      impact: await api.mailboxTransferImpact(mailbox.id),
+      impact: await adminApi.mailboxTransferImpact(mailbox.id),
     }),
   })
   const preview = transferImpact.data
@@ -459,7 +460,7 @@ function EditMailboxDialog({
 function useMailboxOwners(open: boolean) {
   return useQuery({
     queryKey: ["admin", "users"],
-    queryFn: ({ signal }) => api.users(signal),
+    queryFn: ({ signal }) => adminApi.users(signal),
     enabled: open,
   })
 }
@@ -483,7 +484,7 @@ function CreateMailboxDialog({ disabled }: { disabled: boolean }) {
   const ownerId = React.useId()
   const dialogDomains = useQuery({
     queryKey: ["admin", "domains"],
-    queryFn: ({ signal }) => api.domains(signal),
+    queryFn: ({ signal }) => adminApi.domains(signal),
     enabled: open,
     staleTime: 60_000,
   })

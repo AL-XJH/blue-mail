@@ -1,4 +1,6 @@
 import type { BackupMaintenanceStatus } from "./api-types"
+import type { MaintenanceAttempt } from "./backup-maintenance-attempt"
+import { ApiError } from "./ui-errors"
 
 // Stable opaque ID shared with the host handoff protocol; it is not authorization.
 // 跨语言协议：apps/api/internal/app/backup_maintenance.go 的
@@ -56,6 +58,51 @@ const maintenanceSteps: Record<MaintenanceStep, { label: string; milestone: numb
   "rolling-back": { label: "回退尚未提交的数据切换", milestone: -1 },
   "recovering-original": { label: "恢复原有邮件服务", milestone: -1 },
   completed: completedStep,
+}
+
+const maintenancePhases: Record<BackupMaintenanceStatus["state"], string[]> = {
+  queued: ["queued"],
+  preparing: ["preparing", "importing"],
+  maintaining: ["maintenance"],
+  succeeded: ["completed"],
+  failed: ["completed"],
+  needsRecovery: ["completed", "interrupted"],
+}
+
+function timestamp(value: string) {
+  return typeof value === "string" ? Date.parse(value) : NaN
+}
+
+// POST 回执和后续 GET 都必须属于同一次交接，才能停止轮询并允许清除记录。
+export function readMaintenanceStatus(
+  status: BackupMaintenanceStatus,
+  attempt: MaintenanceAttempt
+) {
+  const invalid = () => new ApiError(0, "响应内容格式错误")
+  if (
+    status?.version !== 1 ||
+    status.id !== attempt.statusId ||
+    status.webJob !== attempt.sourceJobId ||
+    status.planId !== attempt.planId ||
+    typeof status.state !== "string" ||
+    !Object.hasOwn(maintenancePhases, status.state) ||
+    !maintenancePhases[status.state].includes(status.phase) ||
+    (status.errorCode !== undefined &&
+      (typeof status.errorCode !== "string" ||
+        (status.errorCode !== "" && status.state !== "failed" && status.state !== "needsRecovery")))
+  )
+    throw invalid()
+  const created = timestamp(status.createdAt)
+  const updated = timestamp(status.updatedAt)
+  if (!(created <= updated)) throw invalid()
+  const { progress } = status
+  if (progress !== undefined) {
+    if (typeof progress?.step !== "string" || !Object.hasOwn(maintenanceSteps, progress.step))
+      throw invalid()
+    const started = timestamp(progress.startedAt)
+    if (!(created <= started && started <= updated)) throw invalid()
+  }
+  return status
 }
 
 export function backupMaintenanceStep(status?: BackupMaintenanceStatus) {

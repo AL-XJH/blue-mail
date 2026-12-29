@@ -3,8 +3,8 @@ import {
   isPdfAttachment,
   loadAttachmentBlob,
   previewImageMime,
-} from "./mail-attachment-blob"
-import { isPlainTextAttachment, MAX_TEXT_PREVIEW_BYTES } from "./mail-text-preview-type"
+} from "./mail-attachment-download"
+import { isPlainTextAttachment, MAX_TEXT_PREVIEW_BYTES } from "./mail-text-preview"
 
 // 直连 IMAP 的 size 可能是传输编码长度，只有本地附件传入已知的字节数。
 export type PreviewSource = File | { href: string; name: string; type: string; size?: number }

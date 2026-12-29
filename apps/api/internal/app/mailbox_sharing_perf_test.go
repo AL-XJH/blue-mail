@@ -71,7 +71,7 @@ func TestMailboxShareScopeBatches(t *testing.T) {
 		t.Errorf("scope validation and save used %+v", *counts)
 	}
 	share := &MailboxShare{ID: "share"}
-	if err := loadMailboxShareScopesWith(ctx, a.db, []*MailboxShare{share}); err != nil || !slices.Equal(share.FolderIDs, folders) || !slices.Equal(share.LabelIDs, labels) {
+	if err := loadMailboxShareScopes(ctx, a.db, []*MailboxShare{share}); err != nil || !slices.Equal(share.FolderIDs, folders) || !slices.Equal(share.LabelIDs, labels) {
 		t.Fatalf("scope round trip failed: %v", err)
 	}
 	for _, test := range []mailboxShareRequest{
@@ -303,4 +303,35 @@ func TestMailboxShareScopeListBatches(t *testing.T) {
 		t.Fatal(err)
 	}
 	read(owner, 2, 2)
+}
+
+func TestMailboxShareAuditTimelineMixedPrecision(t *testing.T) {
+	a, counts := countedAdminApp(t)
+	owner := benchUser(t, a)
+	mb, _ := seedShareScopes(t, a)
+	for id, stamp := range map[string]string{
+		"a": "2026-05-01T12:00:00Z",
+		"b": "2026-05-01T12:00:00.1Z",
+		"c": "2026-05-01T12:00:00.100000000Z",
+		"d": "2026-05-01T12:00:00.120000000Z",
+	} {
+		if _, err := a.db.Exec("INSERT INTO mailbox_share_audit_events(id,share_id,mailbox_id,event,created_at) VALUES(?,'share',?,'updated',?)", id, mb, stamp); err != nil {
+			t.Fatal(err)
+		}
+	}
+	req := withChiParam(benchHandlerReq(t, owner, "/api/me/mailbox-shares/share/audit"), "id", "share")
+	*counts = adminSQLCounts{}
+	w := httptest.NewRecorder()
+	a.handleMailboxShareAudit(w, req)
+	var out struct{ Items []MailboxShareAuditEvent }
+	if w.Code != 200 || counts.reads != 1 || json.Unmarshal(w.Body.Bytes(), &out) != nil {
+		t.Fatal(w.Code, counts.reads)
+	}
+	var ids string
+	for _, event := range out.Items {
+		ids += event.ID
+	}
+	if ids != "dcba" {
+		t.Errorf("audit order = %q want dcba", ids)
+	}
 }

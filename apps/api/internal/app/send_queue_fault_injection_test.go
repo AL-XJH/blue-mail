@@ -3,6 +3,8 @@ package app
 import (
 	"bufio"
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"net"
 	"net/textproto"
@@ -388,7 +390,7 @@ func TestSendQueueStaleMarkerDoesNotCompleteNewLease(t *testing.T) {
 	if err := a.recoverStaleSendQueueItems(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if status, attempts, _, _ := queueRow(t, a, id); status != "queued" || attempts != 1 {
+	if status, attempts, _, _ := queueRow(t, a, id); status != "queued" || attempts != 0 {
 		t.Fatalf("before late marker: %s attempts=%d", status, attempts)
 	}
 	if err := a.writeSendQueueMarker(old.ID, sendQueueMarkerPayload{LeaseToken: old.LeaseToken}); err != nil {
@@ -401,8 +403,8 @@ func TestSendQueueStaleMarkerDoesNotCompleteNewLease(t *testing.T) {
 	if status != sendQueueStatusDelivered {
 		t.Fatalf("status=%q want delivered after retry", status)
 	}
-	if attempts != 2 {
-		t.Fatalf("attempt_count=%d want 2", attempts)
+	if attempts != 1 {
+		t.Fatalf("attempt_count=%d want 1", attempts)
 	}
 	if sessions, accepted := smtp.snapshot(); len(sessions) != 1 || accepted != 1 {
 		t.Fatalf("SMTP sessions=%d accepted=%d, want one new delivery", len(sessions), accepted)
@@ -726,65 +728,69 @@ func TestSendQueueDeliveredMarkerSurvivesRepeatedTakeover(t *testing.T) {
 	}
 }
 
-// A reply from a superseded SMTP session can arrive after the next attempt's
-// DATA succeeded but its database write failed. Recovery must not send a third DATA.
-func TestSendQueueLateReplyCannotReplaceCurrentMarker(t *testing.T) {
-	smtp := startQueueFakeSMTP(t)
-	a, id := queueFixture(t, smtp)
-	ctx := t.Context()
-	waiting, reply, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
-	release := sync.OnceFunc(func() { close(reply) })
-	defer release()
-	smtp.mu.Lock()
-	smtp.beforeReply = func() { close(waiting); <-reply }
-	smtp.mu.Unlock()
-	go func() { defer close(done); a.processSendQueueItem(ctx, id) }()
-	select {
-	case <-waiting:
-	case <-time.After(4 * time.Second):
-		t.Fatal("first session did not reach DATA")
-	}
-	smtp.mu.Lock()
-	smtp.beforeReply = nil
-	smtp.mu.Unlock()
-	expire := func() {
-		t.Helper()
-		if _, err := a.db.Exec("UPDATE send_queue SET lease_until='' WHERE id=?", id); err != nil {
-			t.Fatal(err)
-		}
-		if err := a.recoverStaleSendQueueItems(ctx); err != nil {
-			t.Fatal(err)
-		}
-	}
-	expire()
-	if _, err := a.db.Exec(`CREATE TRIGGER hold_delivery BEFORE UPDATE ON send_queue WHEN NEW.status='delivered' BEGIN SELECT RAISE(ABORT,'offline'); END`); err != nil {
-		t.Fatal(err)
-	}
-	a.processSendQueueItem(ctx, id)
-	if status, tries, _, _ := queueRow(t, a, id); status != "sending" || tries != 2 {
-		t.Fatalf("second attempt status=%s attempts=%d", status, tries)
-	}
-	if _, err := a.db.Exec("DROP TRIGGER hold_delivery"); err != nil {
-		t.Fatal(err)
-	}
-	release()
-	select {
-	case <-done:
-	case <-time.After(4 * time.Second):
-		t.Fatal("late reply did not finish")
-	}
-	expire()
-	if err := a.processDueSendQueue(ctx); err != nil {
-		t.Fatal(err)
-	}
-	status, tries, _, _ := queueRow(t, a, id)
-	sessions, accepted := smtp.snapshot()
-	if status != "delivered" || tries != 2 || len(sessions) != 2 || accepted != 2 {
-		t.Fatalf("status=%s attempts=%d SMTP sessions=%d accepted=%d", status, tries, len(sessions), accepted)
-	}
-	files, err := os.ReadDir(filepath.Join(a.config().DataDir, sendQueueDeliveredMarkerDir))
-	if err != nil || len(files) != 0 {
-		t.Fatalf("marker cleanup: files=%d err=%v", len(files), err)
+// Recovery must leave the original SMTP transaction as the only possible delivery.
+func TestSendQueueTakeoverWaitsForLateSMTPReply(t *testing.T) {
+	for _, final := range []int{250, 451} {
+		t.Run(fmt.Sprint(final), func(t *testing.T) {
+			smtp := startQueueFakeSMTP(t)
+			smtp.setFinal(final)
+			a, id := queueFixture(t, smtp)
+			db := sql.OpenDB(&deliverySQLCounter{driver: a.db.Driver(), dsn: sqliteDSN(a.config().DBPath)})
+			defer db.Close()
+			recovery := &App{db: db, log: a.log, workerID: "recovery-worker"}
+			recovery.cfgPtr.Store(a.config())
+			ctx := t.Context()
+			waiting, reply, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			release := sync.OnceFunc(func() { close(reply) })
+			defer release()
+			smtp.mu.Lock()
+			smtp.beforeReply = func() { close(waiting); <-reply }
+			smtp.mu.Unlock()
+			go func() { defer close(done); a.processSendQueueItem(ctx, id) }()
+			select {
+			case <-waiting:
+			case <-time.After(4 * time.Second):
+				t.Fatal("first session did not reach DATA")
+			}
+			smtp.mu.Lock()
+			smtp.beforeReply = nil
+			smtp.mu.Unlock()
+			expire := func() {
+				t.Helper()
+				if _, err := a.db.Exec("UPDATE send_queue SET lease_until='' WHERE id=?", id); err != nil {
+					t.Fatal(err)
+				}
+				if err := recovery.processDueSendQueue(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			expire()
+			if status, tries, _, _ := queueRow(t, a, id); status != sendQueueStatusSending || tries != 1 {
+				t.Errorf("takeover status=%s attempts=%d", status, tries)
+			}
+			release()
+			select {
+			case <-done:
+			case <-time.After(4 * time.Second):
+				t.Fatal("late reply did not finish")
+			}
+			expire()
+			status, tries, reason, next := queueRow(t, a, id)
+			sessions, accepted := smtp.snapshot()
+			if tries != 1 || len(sessions) != 1 {
+				t.Fatalf("status=%s attempts=%d SMTP sessions=%d accepted=%d", status, tries, len(sessions), accepted)
+			}
+			if final == 250 && (status != sendQueueStatusDelivered || accepted != 1) {
+				t.Errorf("late acceptance: status=%s accepted=%d", status, accepted)
+			}
+			if final == 451 && (status != sendQueueStatusFailed || accepted != 0 || !strings.HasPrefix(reason, "451") || !next.After(a.now())) {
+				t.Errorf("late temporary rejection: status=%s accepted=%d reason=%q next=%v", status, accepted, reason, next)
+			}
+			files, err := os.ReadDir(filepath.Join(a.config().DataDir, sendQueueDeliveredMarkerDir))
+			if err != nil || len(files) != 0 {
+				t.Fatalf("marker cleanup: files=%d err=%v", len(files), err)
+			}
+		})
 	}
 }
 
@@ -959,7 +965,7 @@ func TestSendQueueUnsentRefundCannotReleaseNewOwner(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := a.db.Exec("UPDATE send_queue SET lease_until=updated_at WHERE id=?", id); err != nil {
+	if _, err := a.db.Exec("UPDATE send_queue SET max_attempts=1,lease_until=updated_at WHERE id=?", id); err != nil {
 		t.Fatal(err)
 	}
 	if err := a.recoverStaleSendQueueItems(ctx); err != nil {
@@ -970,8 +976,14 @@ func TestSendQueueUnsentRefundCannotReleaseNewOwner(t *testing.T) {
 		t.Fatal(err)
 	}
 	a.releaseUnsentClaim(ctx, id, first.LeaseToken)
+	if _, err := a.beginSendQueueSMTP(ctx, first, a.now()); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("expired claim could start SMTP: %v", err)
+	}
+	if _, err := a.beginSendQueueSMTP(ctx, current, a.now()); err != nil {
+		t.Fatalf("current claim could not start SMTP: %v", err)
+	}
 	status, attempts, _, _ := queueRow(t, a, id)
-	if !a.sendQueueLeaseHeld(ctx, current) || status != "sending" || attempts != 2 {
+	if status != "sending" || attempts != 1 {
 		t.Fatalf("status=%s attempts=%d", status, attempts)
 	}
 }
@@ -1004,5 +1016,98 @@ func TestSendQueueClaimReadFailurePreservesFinalAttempt(t *testing.T) {
 	status, attempts, _, _ = queueRow(t, a, id)
 	if calls, n := smtp.snapshot(); len(calls) != 1 || n != 1 || status != "delivered" || attempts != 5 {
 		t.Fatalf("SMTP=%v accepted=%d status=%s attempts=%d", calls, n, status, attempts)
+	}
+}
+
+func TestSendQueueNoReplayAfterMarkerAndResultWriteFailure(t *testing.T) {
+	for _, partial := range []bool{false, true} {
+		t.Run(fmt.Sprintf("partial=%t", partial), func(t *testing.T) {
+			smtp := startQueueFakeSMTP(t)
+			a, id := queueFixture(t, smtp)
+			trigger := "UPDATE OF delivered_at"
+			if partial {
+				smtp.setRcptCode("later@example.test", 451)
+				if _, err := a.db.Exec("UPDATE send_queue SET recipients_json=? WHERE id=?", jsonEncode([]string{"ok@example.test", "later@example.test"}), id); err != nil {
+					t.Fatal(err)
+				}
+				trigger = "UPDATE OF recipients_json"
+			}
+			failure := "RAISE(ABORT,'result unavailable')"
+			if partial {
+				failure = "RAISE(IGNORE)" // zero rows affected
+			}
+			if _, err := a.db.Exec("CREATE TRIGGER fail_result BEFORE " + trigger + " ON send_queue BEGIN SELECT " + failure + "; END"); err != nil {
+				t.Fatal(err)
+			}
+			// Only fail marker creation after the worker has checked for earlier results.
+			markerDir := filepath.Join(a.config().DataDir, sendQueueDeliveredMarkerDir)
+			smtp.mu.Lock()
+			smtp.beforeReply = func() {
+				if err := os.RemoveAll(markerDir); err != nil {
+					t.Error(err)
+				}
+				if err := os.WriteFile(markerDir, []byte("unavailable"), 0600); err != nil {
+					t.Error(err)
+				}
+			}
+			smtp.mu.Unlock()
+			a.processSendQueueItem(t.Context(), id)
+			if err := os.Remove(markerDir); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := a.db.Exec("DROP TRIGGER fail_result"); err != nil {
+				t.Fatal(err)
+			}
+			later := a.now().Add(2 * sendQueueLeaseDuration)
+			a.setNow(func() time.Time { return later })
+			if err := a.processDueSendQueue(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			status, n, reason, _ := queueRow(t, a, id)
+			if sessions, accepted := smtp.snapshot(); len(sessions) != 1 || accepted != 1 || n != 1 || status != "failed" || !sendQueueFailureOutcomeUnknown(reason) {
+				t.Fatalf("sessions=%d accepted=%d attempts=%d state=%s reason=%q", len(sessions), accepted, n, status, reason)
+			}
+		})
+	}
+}
+
+// A crash after entering SMTP with no saved result cannot turn into a fresh attempt.
+func TestSendQueueInterruptedSMTPWithoutResultBlocksReplay(t *testing.T) {
+	smtp := startQueueFakeSMTP(t)
+	a, id := queueFixture(t, smtp)
+	ctx := t.Context()
+	if _, err := a.db.Exec("UPDATE send_queue SET source=? WHERE id=?", sendSourceSubmission, id); err != nil {
+		t.Fatal(err)
+	}
+	item, err := a.claimSendQueueItem(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = a.beginSendQueueSMTP(ctx, item, a.now()); err != nil {
+		t.Fatal(err)
+	}
+	now := a.now().Add(2 * sendQueueLeaseDuration)
+	a.setNow(func() time.Time { return now })
+	if err := a.processDueSendQueue(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if state, n, _, _ := queueRow(t, a, id); state != sendQueueStatusSending || n != 1 {
+		t.Fatalf("first recovery state=%s attempts=%d", state, n)
+	}
+	now = now.Add(2 * sendQueueRecoveryLease)
+	if err := a.processDueSendQueue(ctx); err != nil {
+		t.Fatal(err)
+	}
+	state, n, reason, _ := queueRow(t, a, id)
+	if state != sendQueueStatusFailed || n != 1 || !sendQueueFailureOutcomeUnknown(reason) {
+		t.Fatalf("after recovery state=%s attempts=%d reason=%q", state, n, reason)
+	}
+	var replayBlocked int
+	var mime string
+	if err := a.db.QueryRow("SELECT submission_replay_blocked,mime_base64 FROM send_queue WHERE id=?", id).Scan(&replayBlocked, &mime); err != nil || replayBlocked != 1 || mime != "" {
+		t.Fatalf("replay_blocked=%d payload_length=%d err=%v", replayBlocked, len(mime), err)
+	}
+	if calls, _ := smtp.snapshot(); len(calls) != 0 {
+		t.Fatalf("recovery dialed relay %d times", len(calls))
 	}
 }

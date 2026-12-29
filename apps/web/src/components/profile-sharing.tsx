@@ -1,5 +1,5 @@
 import { clearLeftMailbox } from "@/lib/profile-cache"
-import { authSessionGeneration, credentialMutationOptions } from "@/lib/auth-session"
+import { authSessionGeneration, credentialMutationOptions, useAuthSession } from "@/lib/auth-session"
 import { refreshAfterWrite } from "@/lib/query-cache"
 import { getInitialLanguage, uiText, useLanguage as useUiLanguage } from "@/lib/language"
 import { ApiError, errorMessage } from "@/lib/ui-errors"
@@ -384,6 +384,13 @@ function ShareUserSearch({
 }
 
 export function MailboxSharingSection({ mailboxes }: { mailboxes: Mailbox[] }) {
+  const { generation, expired } = useAuthSession()
+  return expired ? null : (
+    <SharingForm key={generation} generation={generation} mailboxes={mailboxes} />
+  )
+}
+
+function SharingForm({ generation, mailboxes }: { generation: number; mailboxes: Mailbox[] }) {
   useUiLanguage()
 
   const qc = useQueryClient()
@@ -449,8 +456,7 @@ export function MailboxSharingSection({ mailboxes }: { mailboxes: Mailbox[] }) {
   }
   const create = useMutation({
     ...credentialMutationOptions,
-    onMutate: authSessionGeneration,
-    onSettled: (item, error, _, generation) => {
+    onSettled: (item, error) => {
       const switched = creating.current === "switched"
       creating.current = null
       if (generation !== authSessionGeneration()) return
@@ -473,35 +479,18 @@ export function MailboxSharingSection({ mailboxes }: { mailboxes: Mailbox[] }) {
       setExpiration("0")
       setCustomExpiresAt("")
     },
-    mutationFn: (payload: MailboxSharePayload) => api.createMailboxShare(payload),
-  })
-  const remove = useMutation({
-    ...credentialMutationOptions,
-    onMutate: authSessionGeneration,
-    mutationFn: api.deleteMailboxShare,
-    onSettled: (_, error, id, generation) => {
-      removing.current = false
-      if (generation !== authSessionGeneration()) return
-      reconcileShare(id)
-      void refreshAfterWrite(qc, ["mailboxes"])
-      setRemoval(null)
-      if (error) {
-        toast({
-          title: uiText("撤销失败"),
-          description: errorMessage(error),
-          variant: "destructive",
-        })
-        return
-      }
-      toast({ title: uiText("共享已撤销") })
+    mutationFn: (payload: MailboxSharePayload) => {
+      if (generation !== authSessionGeneration()) throw new ApiError(401, "unauthorized")
+      return api.createMailboxShare(payload)
     },
   })
   const update = useMutation({
     ...credentialMutationOptions,
-    onMutate: authSessionGeneration,
-    mutationFn: ({ share, payload }: { share: MailboxShare; payload: MailboxShareUpdatePayload }) =>
-      api.updateMailboxShare(share, payload),
-    onSettled: (_, error, { share }, generation) => {
+    mutationFn: ({ share, payload }: { share: MailboxShare; payload: MailboxShareUpdatePayload }) => {
+      if (generation !== authSessionGeneration()) throw new ApiError(401, "unauthorized")
+      return api.updateMailboxShare(share, payload)
+    },
+    onSettled: (_, error, { share }) => {
       savingEdit.current = false
       if (generation !== authSessionGeneration()) return
       reconcileShare(share.id)
@@ -521,30 +510,54 @@ export function MailboxSharingSection({ mailboxes }: { mailboxes: Mailbox[] }) {
       toast({ title: uiText("共享设置已更新") })
     },
   })
-  const leave = useMutation({
+  function removalCurrent(target: ShareRemoval) {
+    const state = qc.getQueryState<ListResponse<MailboxShare>>(sharesKey)
+    return (
+      generation === authSessionGeneration() &&
+      target.view === view &&
+      state?.status === "success" &&
+      state.fetchStatus === "idle" &&
+      !state.isInvalidated &&
+      hasReviewedShare(target.share, state.data?.items)
+    )
+  }
+  const remove = useMutation({
     ...credentialMutationOptions,
-    mutationFn: (share: MailboxShare) => api.leaveMailboxShare(share.id),
-    onMutate: () => authSessionGeneration(),
-    onSettled: (_, error, share, generation) => {
+    mutationFn: async (target: ShareRemoval) => {
+      // 确认与派发之间仍可能收到刷新结果。两个 DELETE 都只接受 ID，需在此再次核对。
+      if (!removalCurrent(target)) return null
+      return target.view === "sent"
+        ? api.deleteMailboxShare(target.share.id)
+        : api.leaveMailboxShare(target.share.id)
+    },
+    onSettled: (result, error, { share, view }) => {
       removing.current = false
       if (generation !== authSessionGeneration()) return
-      // 即使响应丢失，服务端也可能已完成退出。由新列表恢复仍有权查看的邮箱。
-      clearLeftMailbox(qc, share.mailboxId, generation)
-      void refreshAfterWrite(qc, ["mailbox-shares", "received"])
-      void refreshAfterWrite(qc, ["notifications"])
       setRemoval(null)
-      // 409 也可能是授权版本变化，不能据此断定已退出。
+      if (result === null) {
+        // 未发出请求，不应清理仍然有效的邮箱缓存。
+        toast({ title: uiText("共享记录已变化或无法核实，请取消后重新核对。"), variant: "destructive" })
+        return
+      }
+      if (view === "sent") {
+        reconcileShare(share.id)
+        void refreshAfterWrite(qc, ["mailboxes"])
+      } else {
+        // 即使响应丢失，服务端也可能已完成退出。由新列表恢复仍有权查看的邮箱。
+        clearLeftMailbox(qc, share.mailboxId, generation)
+        void refreshAfterWrite(qc, ["mailbox-shares", "received"])
+        void refreshAfterWrite(qc, ["notifications"])
+      }
       if (error) {
+        const conflict = error instanceof ApiError && error.status === 409
         toast({
-          title: uiText(
-            error instanceof ApiError && error.status === 409 ? "未能确认退出共享" : "退出失败"
-          ),
+          title: uiText(view === "sent" ? "撤销失败" : conflict ? "未能确认退出共享" : "退出失败"),
           description: errorMessage(error),
           variant: "destructive",
         })
         return
       }
-      toast({ title: uiText("已退出邮箱共享") })
+      toast({ title: uiText(view === "sent" ? "共享已撤销" : "已退出邮箱共享") })
     },
   })
   const removalStale =
@@ -554,19 +567,9 @@ export function MailboxSharingSection({ mailboxes }: { mailboxes: Mailbox[] }) {
       !hasReviewedShare(removal.share, shares.data.items))
   const removalDisabled = shares.fetchStatus !== "idle" || !!removalStale
   function confirmRemoval() {
-    if (!removal || removalDisabled || removing.current) return
-    // 缓存先于 React 观察者更新，不能只依赖上一帧的按钮状态。
-    const state = qc.getQueryState<ListResponse<MailboxShare>>(sharesKey)
-    if (
-      state?.status !== "success" ||
-      state.fetchStatus !== "idle" ||
-      state.isInvalidated ||
-      !hasReviewedShare(removal.share, state.data?.items)
-    )
-      return
+    if (!removal || removalDisabled || removing.current || !removalCurrent(removal)) return
     removing.current = true
-    if (removal.view === "sent") remove.mutate(removal.share.id)
-    else leave.mutate(removal.share)
+    remove.mutate(removal)
   }
   function submit() {
     if (!canSubmit || !selectedUser || creating.current) return
@@ -785,7 +788,7 @@ export function MailboxSharingSection({ mailboxes }: { mailboxes: Mailbox[] }) {
         }
         confirmText={uiText(view === "sent" ? "撤销共享" : "退出共享")}
         destructive
-        pending={remove.isPending || leave.isPending}
+        pending={remove.isPending}
         confirmDisabled={removalDisabled}
         onOpenChange={(open) => {
           if (!open && !removing.current) setRemoval(null)
@@ -1254,6 +1257,126 @@ function MailboxShareEditDialog({
   )
 }
 
+const auditLabels: Record<MailboxShareAuditEvent["event"], string> = {
+  created: "创建共享",
+  updated: "更新权限",
+  renewed: "续期或恢复",
+  revoked: "撤销共享",
+  left: "接收人退出",
+  accessed: "访问邮箱",
+}
+
+const auditPageSize = 20
+
+function ShareAuditHistory({ items }: { items: MailboxShareAuditEvent[] }) {
+  useUiLanguage()
+  const [actor, setActor] = React.useState("")
+  const [eventType, setEventType] = React.useState("all")
+  const [page, setPage] = React.useState(1)
+  const search = React.useRef<HTMLInputElement>(null)
+  const keyword = actor.trim().toLowerCase()
+  const filtered = React.useMemo(() => {
+    if (!keyword && eventType === "all") return items
+    return items.filter(
+      (item) =>
+        (eventType === "all" || item.event === eventType) &&
+        (!keyword || item.actorEmail?.toLowerCase().includes(keyword))
+    )
+  }, [items, keyword, eventType])
+  const pages = Math.max(1, Math.ceil(filtered.length / auditPageSize))
+  const current = Math.min(page, pages)
+  React.useEffect(() => setPage((previous) => Math.min(previous, pages)), [pages])
+  return (
+    <>
+      <div className="grid gap-2 sm:grid-cols-[minmax(0,1fr)_9rem]">
+        <Input
+          ref={search}
+          type="search"
+          aria-label={uiText("搜索操作人邮箱")}
+          placeholder={uiText("搜索操作人邮箱")}
+          value={actor}
+          onChange={(event) => {
+            setActor(event.currentTarget.value)
+            setPage(1)
+          }}
+        />
+        <NativeSelect
+          aria-label={uiText("审计事件类型")}
+          value={eventType}
+          onChange={(event) => {
+            setEventType(event.currentTarget.value)
+            setPage(1)
+          }}
+        >
+          <option value="all">{uiText("全部事件")}</option>
+          {Object.entries(auditLabels).map(([value, label]) => (
+            <option key={value} value={value}>
+              {uiText(label)}
+            </option>
+          ))}
+        </NativeSelect>
+      </div>
+      {(actor || eventType !== "all") && (
+        <div className="flex items-center justify-between gap-2">
+          <span role="status" className="text-sm tabular-nums text-muted-foreground">
+            {filtered.length
+              ? uiText("显示 {0} / {1} 条审计记录", [filtered.length, items.length])
+              : uiText("没有匹配的审计记录")}
+          </span>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            onClick={() => {
+              setActor("")
+              setEventType("all")
+              setPage(1)
+              search.current?.focus()
+            }}
+          >
+            {uiText("清除筛选")}
+          </Button>
+        </div>
+      )}
+      {filtered.length > 0 && (
+        <div
+          key={[eventType, current, keyword].join(":")}
+          className="max-h-[42svh] space-y-1 overflow-y-auto border-y py-2"
+        >
+          {filtered.slice((current - 1) * auditPageSize, current * auditPageSize).map((item) => (
+            <div
+              key={item.id}
+              className="grid grid-cols-[0.5rem_minmax(0,1fr)] items-start gap-x-3 gap-y-1 px-2 py-2 sm:grid-cols-[0.5rem_minmax(0,1fr)_auto]"
+            >
+              <span className="mt-1.5 size-2 rounded-full bg-brand" />
+              <span className="min-w-0">
+                <span className="block wrap-anywhere text-sm font-medium">
+                  {uiText(auditLabels[item.event] ?? item.event)}
+                </span>
+                <span
+                  className="block wrap-anywhere text-xs text-muted-foreground"
+                  title={item.actorEmail}
+                >
+                  {item.actorEmail}
+                </span>
+              </span>
+              <span className="col-start-2 text-xs tabular-nums text-muted-foreground sm:col-start-3">
+                {formatDateTimeFull(item.createdAt, getInitialLanguage())}
+              </span>
+            </div>
+          ))}
+        </div>
+      )}
+      <PaginationBar
+        page={current}
+        totalPages={pages}
+        totalItems={filtered.length}
+        onPageChange={setPage}
+      />
+    </>
+  )
+}
+
 function MailboxShareAuditDialog({
   share,
   open,
@@ -1270,17 +1393,9 @@ function MailboxShareAuditDialog({
     queryFn: ({ signal }) => api.mailboxShareAudit(share?.id || "", signal),
     enabled: open && !!share,
   })
-  const labels: Record<MailboxShareAuditEvent["event"], string> = {
-    created: "创建共享",
-    updated: "更新权限",
-    renewed: "续期或恢复",
-    revoked: "撤销共享",
-    left: "接收人退出",
-    accessed: "访问邮箱",
-  }
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-lg">
+      <DialogContent className="w-[calc(100%-2rem)] grid-cols-[minmax(0,1fr)] bg-card p-4 sm:max-w-lg sm:p-6">
         <DialogHeader>
           <DialogTitle>{uiText("共享审计")}</DialogTitle>
         </DialogHeader>
@@ -1289,53 +1404,30 @@ function MailboxShareAuditDialog({
             {share.mailboxAddress} · {share.sharedWithEmail}
           </div>
         )}
-        <div className="max-h-[55vh] space-y-1 overflow-y-auto border-y py-3">
-          {audit.isLoading ? (
-            <div className="py-8 text-center text-sm text-muted-foreground">
-              {uiText("加载中...")}
-            </div>
-          ) : audit.isError ? (
-            <div role="alert" className="flex items-center justify-center gap-2 py-8 text-sm">
-              {uiText("共享审计加载失败")}
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                disabled={audit.isFetching}
-                onClick={() => void audit.refetch()}
-              >
-                {uiText("重试")}
-              </Button>
-            </div>
-          ) : (audit.data?.items || []).length === 0 ? (
-            <div className="py-8 text-center text-sm text-muted-foreground">
-              {uiText("暂无审计记录")}
-            </div>
-          ) : (
-            (audit.data?.items || []).map((item) => (
-              <div
-                key={item.id}
-                className="grid grid-cols-[0.5rem_minmax(0,1fr)_auto] items-start gap-3 px-2 py-2"
-              >
-                <span className="mt-1.5 h-2 w-2 rounded-full bg-brand" />
-                <span className="min-w-0">
-                  <span className="block break-words text-sm font-medium">
-                    {uiText(labels[item.event])}
-                  </span>
-                  <span
-                    className="block truncate text-xs text-muted-foreground"
-                    title={item.actorEmail}
-                  >
-                    {item.actorEmail}
-                  </span>
-                </span>
-                <span className="shrink-0 text-xs text-muted-foreground">
-                  {formatDateTimeFull(item.createdAt, getInitialLanguage())}
-                </span>
-              </div>
-            ))
-          )}
-        </div>
+        {audit.isLoading ? (
+          <div className="py-8 text-center text-sm text-muted-foreground">
+            {uiText("加载中...")}
+          </div>
+        ) : audit.isError ? (
+          <div role="alert" className="flex items-center justify-center gap-2 py-8 text-sm">
+            {uiText("共享审计加载失败")}
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={audit.isFetching}
+              onClick={() => void audit.refetch()}
+            >
+              {uiText("重试")}
+            </Button>
+          </div>
+        ) : !audit.data?.items?.length ? (
+          <div className="py-8 text-center text-sm text-muted-foreground">
+            {uiText("暂无审计记录")}
+          </div>
+        ) : (
+          <ShareAuditHistory key={share?.id} items={audit.data.items} />
+        )}
         <DialogFooter>
           <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
             {uiText("关闭")}

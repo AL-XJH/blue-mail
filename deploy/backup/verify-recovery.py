@@ -290,11 +290,17 @@ def main():
         assert command(["docker", "exec", cid, "redis-cli", "set", "audit:recovery", "preserved"]) == "OK"
         command(["docker", "exec", cid, "redis-cli", "-n", "3", "hset", "audit:hash", "field", "preserved"])
         env = dict(os.environ, APP_DIR=str(app), BACKUP_DIR=str(root / "sets"), CONTAINER=cid)
+        started = command(["docker", "inspect", cid, "--format", "{{.State.StartedAt}}"])
+        live = json.loads(command(["bash", str(tools / "blue-mail-backup.sh"), "--dry-run", "--json"], env=env))
+        assert live["status"] == "preflight-passed" and live["sqlite_input_bytes"] and live["redis_input_bytes"]
+        assert not (root / "sets").exists()
+        assert command(["docker", "inspect", cid, "--format", "{{.State.StartedAt}}"]) == started
         print(command(["bash", str(tools / "blue-mail-backup.sh")], env=env))
         sets = [p for p in (root / "sets").iterdir() if p.is_dir()]
         assert len(sets) == 1
         backup = sets[0]
         print(command(["python3", str(tools / "blue-mail-backup.py"), "verify", "--backup-dir", str(backup)]))
+        print(command(["python3", str(tools / "blue-mail-backup.py"), "verify", "--deep", "--backup-dir", str(backup)]))
         # Use cwd so sha256sum resolves strict relative component names.
         hashes = subprocess.run(["sha256sum", "-c", "SHA256SUMS"], cwd=backup, text=True, capture_output=True)
         assert hashes.returncode == 0, hashes.stderr
@@ -308,6 +314,12 @@ def main():
         image_identity_cases(root, backup, tools, args.image)
         print("PASS private permissions, symlink materialization, no native artifact recursion or historical DB")
         restored = root / "restored-on-new-host"
+        rehearsal = json.loads(command(["bash", str(backup / "blue-mail-restore.sh"), "--backup-dir", str(backup),
+                                        "--app-dir", str(restored), "--dry-run", "--json"]))
+        files = [m for m in members if m.isfile()]
+        assert rehearsal == {"status": "rehearsal-passed", "files": len(files),
+                             "unpacked_bytes": sum(m.size for m in files)}
+        assert not restored.exists() and not list(root.glob(".blue-mail-restore-*"))
         print(command(["bash", str(backup / "blue-mail-restore.sh"), "--backup-dir", str(backup), "--app-dir", str(restored)]))
         for path in ("nginx/site-80.conf", "nginx/ssl-443.conf", "certs/fullchain.pem", "certs/privkey.pem",
                      "docker-compose.override.yml", "data/avatars/user", "data/attachments/fixture", "dkim/example.test.key"):
@@ -358,6 +370,8 @@ def main():
                     item.size = 1
                     tar.addfile(item, io.BytesIO(b"x"))
             checksum_set(malicious)
+            command(["python3", str(tools / "blue-mail-backup.py"), "verify", "--deep",
+                     "--backup-dir", str(malicious)], fail=True)
             command(["bash", str(tools / "blue-mail-restore.sh"), "--backup-dir", str(malicious), "--app-dir", str(rejected)], fail=True)
             assert not rejected.exists()
         command(["bash", str(tools / "blue-mail-restore.sh"), "--backup-dir", str(backup), "--app-dir", str(app)], fail=True)
@@ -369,6 +383,7 @@ def main():
         (app / ".env").write_text(env_text)
         # A real one-dollar/two-dollar change must not be collapsed by comparison.
         for key, before, after in (
+            ("removed-root-key", "BLUE_MAIL_BACKUP_SECRET_KEY=synthetic-backup-secret\n", ""),
             ("root-key", "synthetic-$secret$$pair${name} space", "synthetic-$$secret$$pair${name} space"),
             ("ordinary-env", "single$dollar", "single$$dollar"),
             ("unset-to-empty", "BLUE_MAIL_TEST_ENV_UNSET\n", "BLUE_MAIL_TEST_ENV_UNSET=\n"),
@@ -389,6 +404,17 @@ def main():
                 expected="compose environment differs")
         compose_path.write_text(original_compose)
         print("PASS genuine direct environment drift rejected")
+        # The container retains the old directory even if inspect still reports
+        # the same host pathname. Never archive a replacement empty mail tree.
+        old_mail = (app / "mail").rename(app / "moved-mail")
+        (app / "mail").mkdir()
+        try:
+            command(["bash", str(tools / "blue-mail-backup.sh")], env=env, fail=True,
+                    expected="directory bind inode differs")
+            assert command(["docker", "inspect", cid, "--format", "{{.State.Running}}"] ) == "true"
+        finally:
+            (app / "mail").rmdir()
+            old_mail.rename(app / "mail")
         # A missing bind file must fail discovery before the live container is stopped.
         external_file.unlink()
         command(["bash", str(tools / "blue-mail-backup.sh")], env=env, fail=True)
@@ -411,13 +437,18 @@ def main():
         assert len([p for p in (root / "sets").iterdir() if p.is_dir()]) == 1
         command(["docker", "exec", cid, "/bin/sh", "-c",
                  "mkdir -p /var/spool/postfix/deferred; printf queued-fixture > /var/spool/postfix/deferred/synthetic"])
+        started = ["docker", "inspect", cid, "--format", "{{.State.StartedAt}}"]
+        before_queue_checks = command(started)
+        command(["bash", str(tools / "blue-mail-backup.sh"), "--dry-run"], env=env, fail=True,
+                expected="Postfix has queued mail")
         time.sleep(1.1)
         command(["bash", str(tools / "blue-mail-backup.sh")], env=env, fail=True,
                 expected="Postfix has queued mail")
+        assert command(started) == before_queue_checks
         assert command(["docker", "inspect", cid, "--format", "{{.State.Running}}"] ) == "true"
         assert len([p for p in (root / "sets").iterdir() if p.is_dir()]) == 1
         redis_expiry_cases(root, tools, args.image)
-        print("PASS missing bind fail-closed; failed snapshot/queued mail resumes source; no incomplete recovery set")
+        print("PASS missing bind and queued mail avoid downtime; failed snapshot resumes source; no incomplete recovery set")
         print(f"ALL PASS; evidence: {root}; valid recovery set: {backup}")
     finally:
         for container in (restored_cid, cid):

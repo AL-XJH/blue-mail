@@ -240,6 +240,7 @@ func TestQueueLeaseMigrationRunsBeforeTimestampNormalization(t *testing.T) {
 		"idx_webhook_pending", "idx_telegram_pending",
 		"idx_webhook_scheduled", "idx_telegram_scheduled",
 		"idx_webhook_retention", "idx_telegram_retention",
+		"idx_telegram_miniapp_chat",
 		"idx_delivery_events_smtp_rejected",
 	}
 	for _, index := range indexes {

@@ -2,7 +2,7 @@ import { useQueryClient, type QueryClient } from "@tanstack/react-query"
 import { toast } from "@/hooks/use-toast"
 import { useCredentialMutation } from "@/hooks/use-credential-mutation"
 import { invalidateAdmin } from "@/lib/admin-cache"
-import { api } from "@/lib/api"
+import { adminApi } from "@/lib/admin-api"
 import type { AdminUser, Domain, ListResponse, Mailbox, User } from "@/lib/api-types"
 import { authSessionGeneration } from "@/lib/auth-session"
 import { uiText } from "@/lib/language"
@@ -14,8 +14,8 @@ import { ApiError, errorMessage } from "@/lib/ui-errors"
 export const mailboxWriteKey = ["admin-mailbox-write"]
 const directory = ["admin", "mailboxes"]
 export type MailboxOwner = Pick<AdminUser, "id" | "email">
-export type MailboxEdit = Omit<Parameters<typeof api.updateMailbox>[1], "userId">
-type Impact = Awaited<ReturnType<typeof api.mailboxTransferImpact>>
+export type MailboxEdit = Omit<Parameters<typeof adminApi.updateMailbox>[1], "userId">
+type Impact = Awaited<ReturnType<typeof adminApi.mailboxTransferImpact>>
 type MailboxChange =
   | {
       kind: "create"
@@ -103,7 +103,7 @@ export function useAdminMailboxWrite(onSuccess: () => void, onError?: () => void
       checkChange(qc, change, generation)
       if (change.kind === "create") {
         const { domain, owner, localPart, displayName, quotaMb } = change
-        return api.createMailbox({
+        return adminApi.createMailbox({
           domainId: domain.id,
           userId: owner.id,
           localPart,
@@ -115,8 +115,8 @@ export function useAdminMailboxWrite(onSuccess: () => void, onError?: () => void
       if (change.kind === "delete" || change.owner) {
         // 独立读取，避免列表取消或回滚缓存影响确认结果。
         const [fresh, current] = await Promise.all([
-          api.mailboxes(),
-          change.kind === "update" ? api.mailboxTransferImpact(change.mailbox.id) : undefined,
+          adminApi.mailboxes(),
+          change.kind === "update" ? adminApi.mailboxTransferImpact(change.mailbox.id) : undefined,
         ]).catch(() => {
           throw new ApiError(409, "未能核对最新邮箱信息，操作未提交，请刷新后重试")
         })
@@ -134,8 +134,8 @@ export function useAdminMailboxWrite(onSuccess: () => void, onError?: () => void
         checkChange(qc, change, generation)
       }
       const { mailbox } = change
-      if (change.kind === "delete") return api.deleteMailbox(mailbox.id, change.password)
-      const saved = await api.updateMailbox(
+      if (change.kind === "delete") return adminApi.deleteMailbox(mailbox.id, change.password)
+      const saved = await adminApi.updateMailbox(
         mailbox.id,
         change.owner ? { ...change.patch, userId: change.owner.id } : change.patch
       )

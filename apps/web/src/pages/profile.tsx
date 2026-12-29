@@ -1,6 +1,6 @@
-import { useCredentialMutation } from "@/hooks/use-credential-mutation"
+import { useCredentialMutation, useSessionMutation } from "@/hooks/use-credential-mutation"
 import { authSessionGeneration } from "@/lib/auth-session"
-import { fetchProfileStats } from "@/lib/profile-stats"
+import { cleanupScope, fetchProfileStats, type CleanupPayload } from "@/lib/profile-stats"
 import { refreshAfterWrite } from "@/lib/query-cache"
 import { uiMessage, uiText, useLanguage as useUiLanguage } from "@/lib/language"
 import { ApiError, errorMessage } from "@/lib/ui-errors"
@@ -8,7 +8,7 @@ import { SELECTED_MAILBOX_STORAGE_KEY } from "@/lib/mail-storage"
 import { copyToClipboard } from "@/lib/clipboard"
 import * as React from "react"
 import { useSectionQuery } from "@/hooks/use-section-query"
-import { useIsMutating, useMutation, useQueryClient } from "@tanstack/react-query"
+import { useIsMutating, useQueryClient } from "@tanstack/react-query"
 import type { PanelImperativeHandle } from "react-resizable-panels"
 import { useLocation, useNavigate, useSearchParams } from "react-router-dom"
 import {
@@ -23,13 +23,11 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   Settings,
-  Send,
   Share2,
-  Signature,
   Shield,
   SlidersHorizontal,
 } from "lucide-react"
-import { api, Mailbox, type ListResponse } from "@/lib/api"
+import { api, Mailbox, type MailStats, type ListResponse } from "@/lib/api"
 import { cn } from "@/lib/utils"
 import {
   getSidebarWidth,
@@ -45,7 +43,7 @@ import { useIsMobile } from "@/hooks/use-mobile"
 import { newPasswordProblem, validatePasswordConfirm } from "@/lib/validation"
 import { Button } from "@/components/ui/button"
 import { AppearancePicker } from "@/components/ui/appearance-picker"
-import { AccountHeader } from "@/components/account-header"
+import { AccountHeader } from "@/components/ui/account-header"
 import { Sheet, SheetContent, SheetTitle, SheetTrigger } from "@/components/ui/sheet"
 import { Skeleton } from "@/components/ui/skeleton"
 import { Separator } from "@/components/ui/separator"
@@ -79,7 +77,6 @@ const MailboxSharingSection = React.lazy(() =>
     default: module.MailboxSharingSection,
   }))
 )
-const TelegramTab = React.lazy(() => import("@/components/profile-telegram-tab"))
 const RulesSection = React.lazy(() => import("@/components/profile-rules-tab"))
 const MailboxSettings = React.lazy(() => import("@/components/profile-mailbox-settings"))
 
@@ -98,7 +95,6 @@ type Tab =
   | "signatures"
   | "contacts"
   | "rules"
-  | "telegram"
   | "blocked"
   | "stats"
 const tabs: Record<Tab, { label: string; icon: React.ReactNode }> = {
@@ -110,7 +106,6 @@ const tabs: Record<Tab, { label: string; icon: React.ReactNode }> = {
   signatures: { label: "签名管理", icon: <Signature className="h-4 w-4" /> },
   contacts: { label: "联系人管理", icon: <Contact className="h-4 w-4" /> },
   rules: { label: "收件规则", icon: <SlidersHorizontal className="h-4 w-4" /> },
-  telegram: { label: "Telegram 通知", icon: <Send className="size-4" /> },
   blocked: { label: "被拦截邮件", icon: <Ban className="h-4 w-4" /> },
   stats: { label: "数据统计", icon: <BarChart3 className="h-4 w-4" /> },
 }
@@ -232,7 +227,7 @@ export function ProfilePage() {
     if (key === "clients") return canAccessMail
     if (key === "signatures") return canManageSignatures
     if (key === "contacts") return canManageContacts
-    if (key === "rules" || key === "telegram") return canManageRules
+    if (key === "rules") return canManageRules
     if (key === "blocked") return canManageBlocked
     if (key === "stats") return canViewStats
     return false
@@ -242,11 +237,10 @@ export function ProfilePage() {
   const needsMailboxFallback = !user?.displayName || !user.email
   const needsMailboxes =
     tab !== "apiTokens" &&
-    (needsMailboxFallback ||
-      (tab !== "contacts" && tab !== "telegram" && (tab !== "profile" || canViewStats)))
+    (needsMailboxFallback || (tab !== "contacts" && (tab !== "profile" || canViewStats)))
   const mailboxes = useSectionQuery({
     queryKey: ["mailboxes", "owned"],
-    queryFn: api.myOwnedMailboxes,
+    queryFn: () => api.myOwnedMailboxes(user!.id),
     enabled: canAccessMail && needsMailboxes,
   })
   const mailboxApplyOptions = useSectionQuery({
@@ -288,7 +282,7 @@ export function ProfilePage() {
   const telegramSettings = useSectionQuery({
     queryKey: ["telegram-settings"],
     queryFn: api.telegramSettings,
-    enabled: canManageRules && (tab === "rules" || tab === "telegram"),
+    enabled: canManageRules && tab === "rules",
   })
   const allowed = useSectionQuery({
     queryKey: ["allowed-senders"],
@@ -345,8 +339,6 @@ export function ProfilePage() {
   })
   // 同一字段跨路由共享写入锁，名称和图片偏好仍可独立保存。
   const profileWrite = {
-    networkMode: "always" as const,
-    retry: false,
     onMutate: authSessionGeneration,
   }
   const nameWrites = { mutationKey: ["profile-name", user?.id] }
@@ -359,7 +351,7 @@ export function ProfilePage() {
     if (!(error instanceof ApiError) || [0, 408].includes(error.status) || error.status >= 500)
       return refreshAfterWrite(qc, ["me"])
   }
-  const profile = useMutation({
+  const profile = useSessionMutation({
     ...profileWrite,
     ...nameWrites,
     mutationFn: (form: FormData) => {
@@ -387,7 +379,7 @@ export function ProfilePage() {
     },
     onError: (error, _, generation) => profileFailure(error, "保存失败", generation),
   })
-  const updatePreferences = useMutation({
+  const updatePreferences = useSessionMutation({
     ...profileWrite,
     ...imageWrites,
     mutationFn: api.updatePreferences,
@@ -445,13 +437,31 @@ export function ProfilePage() {
   // 断网后不能把清空操作推迟到重连时执行，届时文件夹可能已有新邮件。
   const cleanupWrites = { mutationKey: ["profile-cleanup"] }
   const cleanupPending = useIsMutating(cleanupWrites) > 0
-  const cleanup = useMutation({
+  const cleanup = useSessionMutation({
     ...cleanupWrites,
-    networkMode: "always",
-    retry: false,
     onMutate: authSessionGeneration,
-    mutationFn: api.cleanupMail,
-    onSettled: (res, error, { mailboxId }, generation) => {
+    mutationFn: ({ payload, review }: { payload: CleanupPayload; review: string }) => {
+      const directory = qc.getQueryState<ListResponse<Mailbox>>(["mailboxes", "owned"])
+      const mailbox = directory?.data?.items.find((item) => item.id === payload.mailboxId)
+      const report = qc.getQueryState<MailStats>(["mail-stats-full", payload.mailboxId])
+      if (
+        !mailbox ||
+        mailbox.access === "read" ||
+        mailbox.status === "disabled" ||
+        mailbox.userId !== user?.id ||
+        directory?.status !== "success" ||
+        directory.isInvalidated ||
+        directory.fetchStatus !== "idle" ||
+        report?.status !== "success" ||
+        report.fetchStatus !== "idle" ||
+        report.isInvalidated ||
+        !report.data ||
+        cleanupScope(mailbox, report.data, payload.target) !== review
+      )
+        throw new ApiError(409, "邮箱或文件夹已变化，请重新核对")
+      return api.cleanupMail(payload)
+    },
+    onSettled: (res, error, { payload: { mailboxId } }, generation) => {
       if (generation !== authSessionGeneration()) return
       // 逐封清理可能只完成了一部分，回执丢失也要丢弃旧列表与统计。
       if (
@@ -470,12 +480,30 @@ export function ProfilePage() {
         })
     },
   })
-  const applyMailbox = useMutation({
+  const applications = { mutationKey: ["mailbox-apply", user?.id] }
+  const applying = useIsMutating(applications) > 0
+  const applyMailbox = useSessionMutation({
+    ...applications,
     // 邮箱申请是有副作用的提交，断网时应立刻报错，不能等重连后迟发。
-    networkMode: "always",
-    retry: false,
-    mutationFn: api.applyMailbox,
+    mutationFn: (payload: Parameters<typeof api.applyMailbox>[0]) => {
+      if (!user || me.generation !== authSessionGeneration()) throw new ApiError(401, "unauthorized")
+      const options = mailboxApplyOptions.data
+      const domain = options?.domains.find((item) => item.id === payload.domainId)
+      const current = qc.getQueryState(["mailbox-apply-options"])
+      if (
+        !canApplyMailbox ||
+        !options?.enabled ||
+        !domain ||
+        current?.status !== "success" ||
+        current.fetchStatus !== "idle" ||
+        current.isInvalidated ||
+        current.data !== options
+      )
+        throw new ApiError(409, "可用域名已变化，请重新核对")
+      return api.applyMailbox(payload, user.id, domain.name)
+    },
     onSuccess: (mailbox) => {
+      if (me.generation !== authSessionGeneration()) return
       // 新 ID 必须和列表一起生效，否则下方的身份校验会在回刷完成前选回旧邮箱。
       // 邮件页也会校验同一个本地选择，只补齐已有的两份列表，不能用单条响应冒充全量。
       const lists = { queryKey: ["mailboxes"] }
@@ -492,12 +520,23 @@ export function ProfilePage() {
       qc.invalidateQueries({ queryKey: ["me"] })
       toast({ title: uiText("邮箱已申请") })
     },
-    onError: (error) =>
+    onError: (error) => {
+      if (me.generation !== authSessionGeneration()) return
+      const status = error instanceof ApiError ? error.status : 0
+      const uncertain = status === 0 || status === 408 || status >= 500
+      if (uncertain || status === 403 || status === 409) {
+        void refreshAfterWrite(qc, ["mailbox-apply-options"])
+        if (uncertain) {
+          void refreshAfterWrite(qc, ["mailboxes"])
+          void refreshAfterWrite(qc, ["me"])
+        }
+      }
       toast({
-        title: uiText("申请失败"),
+        title: uiText(uncertain ? "无法确认申请结果，请核对邮箱列表" : "申请失败"),
         description: errorMessage(error),
         variant: "destructive",
-      }),
+      })
+    },
   })
   React.useEffect(() => {
     if (!mailboxes.isSuccess) return
@@ -755,9 +794,9 @@ export function ProfilePage() {
             <ResizableHandle />
             <ResizablePanel defaultSize="85%" minSize="60%">
               <section className="flex h-full min-h-0 flex-col">
-                <header className="flex h-16 shrink-0 items-center border-b border-border/70 bg-card">
+                <header className="flex h-20 shrink-0 items-center border-b border-border/70">
                   <div className="mx-auto flex w-full max-w-4xl items-center justify-between gap-3 px-6">
-                    <div className="text-xl font-semibold tracking-tight">
+                    <div className="text-2xl font-semibold tracking-tight">
                       {uiText(tabs[tab].label)}
                     </div>
                     <AppearancePicker />
@@ -789,8 +828,8 @@ export function ProfilePage() {
             if (canAccessMail) void mailboxes.refetch()
           }}
           mailboxes={canAccessMail ? mailboxes.data?.items || [] : []}
-          applyOptions={mailboxApplyOptions.data}
-          applyPending={applyMailbox.isPending}
+          applyOptions={canApplyMailbox ? mailboxApplyOptions.data : undefined}
+          applyPending={applying}
           mailboxQuota={
             user
               ? {
@@ -815,7 +854,10 @@ export function ProfilePage() {
             setMailboxId(id)
             navigate("/")
           }}
-          onApply={(payload) => applyMailbox.mutateAsync(payload).then(() => undefined)}
+          onApply={async (payload) => {
+            if (qc.isMutating(applications)) throw new Error("申请中")
+            await applyMailbox.mutateAsync(payload)
+          }}
         />
       )
     if (tab === "sharing") return <MailboxSharingSection mailboxes={mailboxes.data?.items || []} />
@@ -894,14 +936,6 @@ export function ProfilePage() {
           directory={canManageForwardAddresses ? forwardDirectory : undefined}
           telegram={passwordPending || telegramSettings.isError ? undefined : telegramSettings.data}
           telegramPending={passwordPending || telegramSettings.isFetching}
-        />
-      )
-    if (tab === "telegram")
-      return (
-        <TelegramTab
-          key={authSessionGeneration()}
-          telegram={passwordPending || telegramSettings.isError ? undefined : telegramSettings.data}
-          pending={passwordPending || telegramSettings.isFetching}
           telegramFailed={telegramSettings.isError}
           onRetryTelegram={() => void telegramSettings.refetch()}
           twoFactorEnabled={Boolean(user?.twoFactorEnabled)}
@@ -932,15 +966,22 @@ export function ProfilePage() {
           onMailboxChange={setStatsMailboxId}
           mailbox={statsMailbox}
           onRefresh={() => stats.refetch()}
-          canCleanup={canOrganizeMail}
-          cleanupPending={cleanupPending}
-          onCleanup={(payload) => {
+          canCleanup={
+            canOrganizeMail &&
+            mailboxes.isSuccess &&
+            statsMailbox?.access !== "read" &&
+            statsMailbox?.userId === user?.id
+          }
+          cleanupPending={
+            cleanupPending || mailboxes.fetchStatus !== "idle" || stats.fetchStatus !== "idle"
+          }
+          onCleanup={(payload, review) => {
             if (
               canOrganizeMail &&
               payload.mailboxId === statsMailbox?.id &&
               !qc.isMutating(cleanupWrites)
             )
-              cleanup.mutate(payload)
+              cleanup.mutate({ payload, review })
           }}
         />
       )
@@ -970,35 +1011,4 @@ export function ProfilePage() {
       />
     )
   }
-}
-
-function ProfileTabSkeleton() {
-  return (
-    <div
-      role="status"
-      aria-busy="true"
-      className="@container rounded-lg border border-border/80 bg-card p-4 shadow-[var(--panel-shadow)] sm:p-5"
-    >
-      <span className="sr-only">{uiText("加载中...")}</span>
-      <div aria-hidden="true" className="space-y-5">
-        <Skeleton className="h-5 w-24" />
-        <div className="flex items-center gap-3">
-          <Skeleton className="size-14 shrink-0 @lg:size-16" />
-          <div className="min-w-0 flex-1 space-y-2">
-            <Skeleton className="h-7 w-24" />
-            <Skeleton className="h-3 w-2/3 max-w-60" />
-          </div>
-        </div>
-        <div className="grid gap-4 @lg:grid-cols-2">
-          {[0, 1].map((index) => (
-            <div key={index} className="space-y-2">
-              <Skeleton className="h-4 w-16" />
-              <Skeleton className="h-9 w-full" />
-            </div>
-          ))}
-        </div>
-        <Skeleton className="ml-auto h-10 @sm:h-9 @sm:w-24" />
-      </div>
-    </div>
-  )
 }

@@ -33,7 +33,12 @@ export async function copyToClipboard(text: string): Promise<boolean> {
     area.focus({ preventScroll: true })
     area.select()
     area.setSelectionRange(0, area.value.length)
-    return document.activeElement === area && document.execCommand("copy")
+    return (
+      document.activeElement === area &&
+      area.selectionStart === 0 &&
+      area.selectionEnd === area.value.length &&
+      document.execCommand("copy")
+    )
   } catch {
     return false
   } finally {
@@ -53,6 +58,13 @@ export async function copyToClipboard(text: string): Promise<boolean> {
 
 function captureSelection(active: HTMLElement | null) {
   try {
+    // 文档选区不包含输入框内部的光标。重新聚焦时控件还可能自动全选。
+    if (active instanceof window.HTMLInputElement || active instanceof window.HTMLTextAreaElement) {
+      const { selectionStart, selectionEnd, selectionDirection } = active
+      if (selectionStart === null || selectionEnd === null) return
+      return () =>
+        active.setSelectionRange(selectionStart, selectionEnd, selectionDirection ?? "none")
+    }
     const selection = document.getSelection()
     if (!selection?.rangeCount) return
     const { anchorNode, anchorOffset, focusNode, focusOffset } = selection

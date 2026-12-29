@@ -33,9 +33,6 @@ test("Mini App retries an overlapping search page and discards a late page after
     id,
     subject,
     from: "desk@example.test",
-    folder: "Inbox",
-    snippet: "",
-    receivedAt: "2026-01-05T08:00:00Z",
     to: [],
     cc: [],
     isRead: true,
@@ -71,7 +68,7 @@ test("Mini App retries an overlapping search page and discards a late page after
     if (cursor === retryCursor) {
       if (++attempts === 1) return Response.json({}, { status: 503 })
       const outdated = { ...first, subject: "Outdated invoice", isRead: false }
-      return Response.json({ items: [outdated, second], nextCursor: lateCursor })
+      return Response.json({ items: [outdated, second, second], nextCursor: lateCursor })
     }
     assert.equal(cursor, lateCursor)
     lateSignal = init.signal

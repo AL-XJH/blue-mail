@@ -3,10 +3,12 @@ package app
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -337,5 +339,178 @@ func TestMaildirTabularExportsSurviveStorageAndSearch(t *testing.T) {
 	}
 	for _, query := range []string{"filetype=csv", "filetype=tsv", "q=mime:text/tab-separated-values+filename:report.csv"} {
 		assertSearchResult(t, client, "/api/mail/messages?mailboxId="+mb.ID+"&"+query, id)
+	}
+}
+
+func TestMaildirUnnamedDownloadsHaveUsableExtensions(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	user, mb := defaultAdminUserAndMailbox(t, a)
+	ctx := context.WithValue(t.Context(), userContextKey, user)
+	client := audit118Client(t, a)
+	const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
+	const pdf = "%PDF-1.7\r\n1 0 obj\r\n<<>>\r\nendobj\r\n%%EOF"
+	raw := strings.Join([]string{
+		"From: exports@example.test", "Subject: Receipts", "Content-Type: multipart/mixed; boundary=parts", "",
+		"--parts", "Content-Type: text/plain", "", "See receipts",
+		"--parts", "Content-Type: application/pdf", "Content-Disposition: attachment", "", pdf,
+		"--parts", "Content-Type: image/png", "Content-Transfer-Encoding: base64", "", png,
+		"--parts", "Content-Type: image/png", "Content-Transfer-Encoding: base64", "", png,
+		"--parts--", ""}, "\r\n")
+	msg, parts, err := a.parseMaildirMessage([]byte(raw), mb.Address)
+	if err != nil || msg.BodyText != "See receipts" || len(parts) != 3 {
+		t.Fatalf("body=%q parts=%d err=%v", msg.BodyText, len(parts), err)
+	}
+	msg.MailboxID, msg.FolderID = mb.ID, reconcileTestFolder(t, a, mb.ID, "Inbox", "inbox")
+	id, err := a.insertMessage(ctx, msg, parts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	image, err := base64.StdEncoding.DecodeString(png)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string][]byte{"attachment-1.pdf": []byte(pdf), "attachment-2.png": image, "attachment-3.png": image} {
+		var attID string
+		if err := a.db.QueryRow("SELECT id FROM attachments WHERE message_id=? AND filename=?", id, name).Scan(&attID); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/api/mail/attachments/"+attID, nil)
+		rec := httptest.NewRecorder()
+		a.handleAttachment(rec, withChiParam(req, "id", attID))
+		if rec.Code != http.StatusOK || !bytes.Equal(rec.Body.Bytes(), want) || !strings.Contains(rec.Header().Get("Content-Disposition"), name) || rec.Header().Get("X-Content-Type-Options") != "nosniff" {
+			t.Errorf("%s status=%d size=%d headers=%v", name, rec.Code, rec.Body.Len(), rec.Header())
+		}
+	}
+	for _, extension := range []string{"png", "pdf"} {
+		assertSearchResult(t, client, "/api/mail/messages?mailboxId="+mb.ID+"&filetype="+extension, id)
+	}
+	wire, err := a.buildStoredMessageMIME(ctx, msg, parts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, rebuilt, err := a.parseMaildirMessage(wire, mb.Address)
+	if err != nil || len(rebuilt) != len(parts) {
+		t.Fatalf("parts=%d err=%v", len(rebuilt), err)
+	}
+	for i, part := range rebuilt {
+		if part.Filename != parts[i].Filename {
+			t.Errorf("changed name %q to %q", parts[i].Filename, part.Filename)
+		}
+	}
+}
+
+func TestMaildirUnnamedDownloadTypeChecks(t *testing.T) {
+	a := &App{policy: NewHTMLPolicy()}
+	for _, tc := range []struct{ media, extra, body, want string }{
+		{"image/jpeg", "", "\xff\xd8\xff\x01", "attachment-1.jpg"},
+		{"image/webp", "", "RIFF1234WEBP", "attachment-1.webp"},
+		{"image/png", "", "GIF89a", "attachment.bin"},
+		{"image/gif", "Content-ID: <logo@example.test>\r\n", "GIF89a", "attachment.bin"},
+		{"image/gif", "Content-Disposition: attachment; filename=brand.gif\r\n", "GIF89a", "brand.gif"},
+		{"application/pdf", "", "<html>Not a PDF</html>", "attachment.bin"},
+		{"application/pdf", "Content-Disposition: attachment; filename=a; filename=b\r\n", "%PDF-1.4", "attachment.bin"},
+		{"application/octet-stream", "", "%PDF-1.4", "attachment.bin"},
+		{"image/svg+xml", "", "<svg/>", "attachment.bin"},
+	} {
+		raw := "From: sender@example.test\r\nContent-Type: " + tc.media + "\r\n" + tc.extra + "\r\n" + tc.body
+		_, parts, err := a.parseMaildirMessage([]byte(raw), "reader@example.test")
+		if err != nil || len(parts) != 1 || parts[0].Filename != tc.want {
+			t.Errorf("type=%s want=%s parts=%v err=%v", tc.media, tc.want, parts, err)
+		}
+	}
+}
+
+func TestMaildirMarkdownBodyFallback(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	client := audit118Client(t, a)
+	_, mb := defaultAdminUserAndMailbox(t, a)
+	const source = "# Café\r\nReview **quartz**\r\n<img src=x>"
+	raw := "From: reports@example.test\r\nContent-Type: text/markdown; charset=iso-8859-1\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n" + strings.ReplaceAll(strings.ReplaceAll(source, "é", "=E9"), "src=", "src=3D")
+	msg, parts, err := a.parseMaildirMessage([]byte(raw), mb.Address)
+	if err != nil || len(parts) != 0 || msg.BodyText != source || !strings.Contains(msg.Snippet, "quartz") || strings.Contains(msg.BodyHTML, "<img") || !strings.Contains(msg.BodyHTML, "&lt;img src=x&gt;") {
+		t.Fatalf("text=%q html=%q preview=%q files=%d err=%v", msg.BodyText, msg.BodyHTML, msg.Snippet, len(parts), err)
+	}
+	msg.MailboxID, msg.FolderID = mb.ID, reconcileTestFolder(t, a, mb.ID, "Inbox", "inbox")
+	id, err := a.insertMessage(t.Context(), msg, parts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertSearchResult(t, client, "/api/mail/messages?mailboxId="+mb.ID+"&q=body:quartz+-has:attachment", id)
+}
+
+func TestMaildirMarkdownAlternativesAndFiles(t *testing.T) {
+	a := &App{policy: NewHTMLPolicy()}
+	const markdown = "Content-Type: text/markdown\r\n\r\n# Notes"
+	const plain = "Content-Type: text/plain\r\n\r\nPlain notes"
+	const rich = "Content-Type: text/html\r\n\r\n<p>Rich notes</p>"
+	for _, tc := range []struct{ name, kind, first, second, wantText, wantName string }{
+		{"only alternative", "alternative", markdown, "Content-Type: text/plain\r\n\r\n ", "# Notes", ""},
+		{"prefer plain", "alternative", markdown, plain, "Plain notes", ""},
+		{"prefer HTML", "alternative", markdown, rich, "Rich notes", ""},
+		{"plain first", "alternative", plain, markdown, "Plain notes", ""},
+		{"legacy type", "alternative", "Content-Type: text/x-markdown\r\n\r\n# Legacy", markdown, "# Legacy", ""},
+		{"mixed export", "mixed", markdown, plain, "Plain notes", "notes.md"},
+		{"sibling resource", "related", rich, markdown, "Rich notes", "notes.md"},
+		{"explicit attachment", "alternative", "Content-Disposition: attachment\r\n" + markdown, plain, "Plain notes", "notes.md"},
+		{"preserve name", "alternative", "Content-Disposition: inline; filename=README.md\r\n" + markdown, plain, "Plain notes", "README.md"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := "From: reports@example.test\r\nContent-Type: multipart/" + tc.kind + "; boundary=m\r\n\r\n--m\r\n" + tc.first + "\r\n--m\r\n" + tc.second + "\r\n--m--\r\n"
+			msg, parts, err := a.parseMaildirMessage([]byte(raw), "reader@example.test")
+			if err != nil || msg.BodyText != tc.wantText || (tc.wantName == "" && len(parts) != 0) {
+				t.Fatalf("text=%q parts=%d err=%v", msg.BodyText, len(parts), err)
+			}
+			if tc.wantName != "" && (len(parts) != 1 || parts[0].Filename != tc.wantName || string(parts[0].decodedContent) != "# Notes") {
+				t.Fatalf("attachments=%+v", parts)
+			}
+		})
+	}
+}
+
+func TestMaildirInitialBccUsesLockedDestination(t *testing.T) {
+	a, ctx, mb := benchSeed(t, 2)
+	stopTestWorkers(a)
+	root := t.TempDir()
+	a.updateConfig(func(c *Config) { c.MaildirRoot = root })
+	inbox := reconcileTestFolder(t, a, mb, "Inbox", "")
+	drafts := reconcileTestFolder(t, a, mb, "Drafts", "")
+	for _, tc := range []struct {
+		id, from, to string
+		private      bool
+	}{
+		{"bench-msg-0", drafts, inbox, false},
+		{"bench-msg-1", inbox, drafts, true},
+	} {
+		t.Run(tc.id, func(t *testing.T) {
+			if _, err := a.db.Exec(`UPDATE messages SET folder_id=?, bcc_addrs='["hidden@example.test"]' WHERE id=?`, tc.from, tc.id); err != nil {
+				t.Fatal(err)
+			}
+			msg, err := a.storedMessageByID(ctx, tc.id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			unlock := sync.OnceFunc(a.lockMaildirMessage(tc.id))
+			defer unlock()
+			done := make(chan error, 1)
+			go func() { done <- a.writeStoredMessageToMaildir(ctx, tc.id, msg, nil) }()
+			waitForMaildirLockWaiters(t, a, tc.id, 1)
+			// A database-only move completed before the first MIME publication.
+			if _, err := a.db.Exec("UPDATE messages SET folder_id=?,imap_uid=imap_uid+100,imap_modseq=imap_modseq+1 WHERE id=?", tc.to, tc.id); err != nil {
+				t.Fatal(err)
+			}
+			unlock()
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+			raw, err := os.ReadFile(trackedRawPath(t, a, tc.id))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if bytes.Contains(raw, []byte("hidden@example.test")) != tc.private {
+				t.Fatalf("Bcc does not match destination, private=%v", tc.private)
+			}
+		})
 	}
 }

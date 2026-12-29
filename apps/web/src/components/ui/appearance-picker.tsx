@@ -12,9 +12,11 @@ import {
 import { Switch } from "@/components/ui/switch"
 import { uiText, useLanguage } from "@/lib/language"
 import {
+  activePalette,
   applyAppearance,
   applyTheme,
   defaultAppearance,
+  getInitialTheme,
   getThemePreferences,
   patchAppearance,
   retryThemePreferences,
@@ -22,27 +24,33 @@ import {
   watchAppearance,
   palettes,
   shapes,
-  type Appearance,
 } from "@/lib/theme"
 import { cn } from "@/lib/utils"
 
 const paletteLabels = {
   blue: "海蓝",
-  matcha: "抹茶",
-  fuji: "藤紫",
-  kaki: "柿茶",
-  kohaku: "琥珀",
-  sakura: "樱色",
-  kon: "藏青",
+  jade: "抹茶",
+  violet: "藤紫",
+  clay: "柿染",
+  amber: "琥珀",
+  rose: "樱粉",
+  lagoon: "藏青",
   graphite: "石墨",
+  pine: "松绿",
+  cyan: "浅葱",
+  plum: "梅紫",
+  vermilion: "朱红",
 }
 const shapeLabels = { classic: "经典", soft: "柔和", raised: "立体", flat: "平直" }
 
-const option = "h-[4.25rem] min-w-0 flex-col gap-1.5 px-1.5 text-[0.8125rem]"
+const option =
+  "h-auto min-h-11 min-w-0 flex-col gap-0.5 px-1.5 py-0.5 text-[0.8125rem] leading-4 sm:min-h-14 sm:gap-1 sm:py-1"
+const preview =
+  "flex h-5 w-full max-w-14 shrink-0 overflow-hidden border sm:h-7 forced-colors:forced-color-adjust-none"
 const selectedOption =
-  "border-brand bg-brand-soft font-semibold text-brand-strong shadow-none hover:border-brand hover:bg-brand-soft hover:text-brand-strong hover:shadow-none"
+  "border-brand bg-brand-soft font-semibold text-brand-strong shadow-none hover:border-brand hover:bg-brand-soft hover:text-brand-strong hover:shadow-none forced-colors:underline forced-colors:underline-offset-2"
 const preferenceTile =
-  "flex min-w-0 cursor-pointer items-center gap-2 rounded-lg border bg-muted/50 px-2.5 py-2.5 transition-colors hover:bg-accent/65 has-[[data-state=checked]]:border-brand/40 sm:px-3"
+  "flex min-w-0 cursor-pointer items-center gap-2 rounded-lg border bg-muted/50 px-2.5 py-2.5 transition-colors hover:bg-accent/65 has-[[data-state=checked]]:border-brand/50 has-[[data-state=checked]]:bg-brand-soft sm:px-3"
 
 // 键盘在当前网格内移动。复用点击路径，让跨标签页合并、保存失败提示保持一致。
 function moveOption(event: React.KeyboardEvent<HTMLDivElement>, columns: number) {
@@ -75,7 +83,7 @@ function moveOption(event: React.KeyboardEvent<HTMLDivElement>, columns: number)
   options[next].click()
 }
 
-export function AppearancePicker() {
+export function AppearancePicker({ compact = false }: { compact?: boolean }) {
   useLanguage()
   const [{ appearance, dark, saved }, setPreferences] = React.useReducer(
     reconcilePreferences,
@@ -91,13 +99,17 @@ export function AppearancePicker() {
   const motionId = React.useId()
   const motionLabelId = React.useId()
   const motionHintId = React.useId()
+  const splitId = React.useId()
+  const splitLabelId = React.useId()
+  const splitHintId = React.useId()
+  const selectedPalette = activePalette(appearance, dark)
   const label = uiText("主题外观")
 
   function update() {
     setPreferences(syncThemePreferences())
   }
 
-  function change(patch: Partial<Appearance>) {
+  function change(patch: Parameters<typeof patchAppearance>[0]) {
     setRetryFailed(false)
     patchAppearance(patch)
     update()
@@ -111,9 +123,16 @@ export function AppearancePicker() {
   return (
     <Dialog open={open} onOpenChange={setOpen}>
       <DialogTrigger asChild>
-        <Button type="button" variant="outline" className="shrink-0 px-2.5 sm:px-4">
+        <Button
+          type="button"
+          variant={compact ? "ghost" : "outline"}
+          size={compact ? "icon" : "default"}
+          aria-label={compact ? label : undefined}
+          title={compact ? label : undefined}
+          className={compact ? "size-8 shrink-0" : "shrink-0 px-2.5 sm:px-4"}
+        >
           <Palette aria-hidden="true" className="text-brand-strong" />
-          {label}
+          {!compact && label}
         </Button>
       </DialogTrigger>
       <DialogContent
@@ -121,14 +140,14 @@ export function AppearancePicker() {
         aria-describedby={undefined}
       >
         <DialogHeader>
-          <DialogTitle className="flex items-center gap-2.5 pr-8">
+          <DialogTitle className="flex items-center gap-2.5">
             <span className="grid size-8 place-items-center rounded-lg bg-brand-soft text-brand-strong">
               <Palette aria-hidden="true" className="size-[1.125rem]" />
             </span>
             {label}
           </DialogTitle>
         </DialogHeader>
-        <div className="-mx-1 min-h-0 space-y-3.5 overflow-y-auto px-1 py-1 sm:space-y-5">
+        <div className="-mx-1 min-h-0 space-y-2.5 overflow-y-auto px-1 py-1 sm:space-y-5">
           <div className="grid grid-cols-2 gap-2 text-[0.8125rem] font-medium">
             <label htmlFor={switchId} className={preferenceTile}>
               <Moon
@@ -152,8 +171,8 @@ export function AppearancePicker() {
             </label>
           </div>
           <fieldset className="group/options min-w-0">
-            <legend className="mb-2 text-sm font-semibold">
-              {uiText("配色")}
+            <legend className="mb-1.5 text-sm font-semibold sm:mb-2">
+              {uiText(appearance.darkPalette ? (dark ? "深色模式配色" : "浅色模式配色") : "配色")}
               <span
                 aria-hidden="true"
                 className="ml-2 invisible text-xs font-normal text-muted-foreground group-has-[:focus-visible]/options:visible"
@@ -163,7 +182,7 @@ export function AppearancePicker() {
             </legend>
             <div className="grid grid-cols-4 gap-2" onKeyDown={(event) => moveOption(event, 4)}>
               {palettes.map((palette) => {
-                const selected = appearance.palette === palette
+                const selected = selectedPalette === palette
                 return (
                   <Button
                     key={palette}
@@ -173,12 +192,19 @@ export function AppearancePicker() {
                     aria-keyshortcuts="ArrowLeft ArrowRight ArrowUp ArrowDown Home End"
                     tabIndex={selected ? 0 : -1}
                     className={cn(option, selected && selectedOption)}
-                    onClick={() => change({ palette })}
+                    onClick={() =>
+                      change((current) =>
+                        // 模式可能已在另一标签页切换，storage 通知还在排队。
+                        current.darkPalette && getInitialTheme()
+                          ? { darkPalette: palette }
+                          : { palette }
+                      )
+                    }
                   >
                     <span
                       aria-hidden="true"
                       data-swatch={palette}
-                      className="flex h-7 w-full max-w-14 overflow-hidden rounded-md border border-foreground/10 bg-clip-padding"
+                      className={cn(preview, "rounded-md border-foreground/15 bg-clip-padding")}
                     >
                       <span className="grid min-w-0 flex-1 place-items-center">
                         {selected && <Check strokeWidth={2.5} />}
@@ -193,7 +219,7 @@ export function AppearancePicker() {
             </div>
           </fieldset>
           <fieldset className="group/options min-w-0">
-            <legend className="mb-2 text-sm font-semibold">
+            <legend className="mb-1.5 text-sm font-semibold sm:mb-2">
               {uiText("界面样式")}
               <span
                 aria-hidden="true"
@@ -219,9 +245,12 @@ export function AppearancePicker() {
                     <span
                       aria-hidden="true"
                       data-shape={shape}
-                      className="flex h-7 w-full max-w-14 items-center overflow-hidden rounded-lg border border-brand/50 bg-card data-[shape=raised]:shadow-[var(--control-shadow)]"
+                      className={cn(
+                        preview,
+                        "items-center rounded-lg border-brand/60 bg-card data-[shape=raised]:shadow-[var(--control-shadow)]"
+                      )}
                     >
-                      <span className="grid h-full w-2/5 place-items-center bg-brand text-brand-foreground">
+                      <span className="grid h-full w-2/5 min-w-4 place-items-center bg-brand text-brand-foreground">
                         {selected && <Check strokeWidth={2.5} />}
                       </span>
                       <span className="grid min-w-0 flex-1 gap-1 px-1.5">
@@ -250,6 +279,34 @@ export function AppearancePicker() {
               aria-describedby={motionHintId}
               checked={appearance.motion === "reduce"}
               onCheckedChange={(checked) => change({ motion: checked ? "reduce" : undefined })}
+            />
+          </label>
+          <label htmlFor={splitId} className={preferenceTile}>
+            <span className="grid flex-1 gap-0.5">
+              <span id={splitLabelId} className="text-[0.8125rem] font-medium">
+                {uiText("分开设置明暗配色")}
+              </span>
+              <span id={splitHintId} className="text-xs text-muted-foreground">
+                {appearance.darkPalette
+                  ? uiText("浅色用{0}，深色用{1}。关闭后共用当前配色。", [
+                      paletteLabels[appearance.palette],
+                      paletteLabels[appearance.darkPalette],
+                    ])
+                  : uiText("开启后，切换深色模式可单独选色")}
+              </span>
+            </span>
+            <Switch
+              id={splitId}
+              aria-labelledby={splitLabelId}
+              aria-describedby={splitHintId}
+              checked={!!appearance.darkPalette}
+              onCheckedChange={(checked) =>
+                change((current) =>
+                  checked
+                    ? { darkPalette: current.darkPalette ?? current.palette }
+                    : { palette: activePalette(current, getInitialTheme()), darkPalette: undefined }
+                )
+              }
             />
           </label>
           <div className="flex items-center gap-2">
@@ -320,6 +377,7 @@ function reconcilePreferences(current: Preferences, next: Preferences) {
     current.saved === next.saved &&
     current.appearance.contrast === next.appearance.contrast &&
     current.appearance.palette === next.appearance.palette &&
+    current.appearance.darkPalette === next.appearance.darkPalette &&
     current.appearance.motion === next.appearance.motion &&
     current.appearance.shape === next.appearance.shape
     ? current

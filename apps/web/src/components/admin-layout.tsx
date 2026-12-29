@@ -17,7 +17,7 @@ import {
   Users,
 } from "lucide-react"
 import type { User } from "@/lib/api"
-import { AccountHeader } from "@/components/account-header"
+import { AccountHeader } from "@/components/ui/account-header"
 import { useLogout } from "@/hooks/use-logout"
 import { Button } from "@/components/ui/button"
 import { adminSectionLabels, type AdminSection } from "@/components/admin-config"
@@ -72,7 +72,7 @@ export function AdminLayout({
     <SidebarProvider>
       <Sidebar collapsible="icon" className="border-r border-border/70">
         <AdminAccount user={user} />
-        <SidebarContent className="group-data-[collapsible=icon]:overflow-y-auto">
+        <SidebarContent>
           {sections.length > 0 && (
             <SidebarGroup className="py-3">
               <SidebarGroupContent>
@@ -83,15 +83,17 @@ export function AdminLayout({
             </SidebarGroup>
           )}
         </SidebarContent>
-        <SidebarFooter className="shrink-0 border-t border-sidebar-border">
+        <SidebarFooter className="border-t">
           <Button
-            variant="outline"
+            variant="ghost"
             size="sm"
-            className="h-9 w-full text-sm group-data-[collapsible=icon]:size-8 group-data-[collapsible=icon]:p-0"
+            aria-label={uiText("退出登录")}
+            title={uiText("退出登录")}
+            className="justify-start text-muted-foreground group-data-[collapsible=icon]:size-8 group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:p-0"
             onClick={logout}
           >
-            <LogOut aria-hidden="true" />
-            <span className="group-data-[collapsible=icon]:sr-only">{uiText("退出登录")}</span>
+            <LogOut className="size-4" />
+            <span className="group-data-[collapsible=icon]:hidden">{uiText("退出登录")}</span>
           </Button>
         </SidebarFooter>
         <SidebarRail />
@@ -108,6 +110,24 @@ export function AdminLayout({
         </div>
       </SidebarInset>
     </SidebarProvider>
+  )
+}
+
+function AdminAccount({ user }: { user: User }) {
+  const { isMobile, state } = useSidebar()
+  const navigate = useNavigate()
+  const collapsed = !isMobile && state === "collapsed"
+  return (
+    <SidebarHeader className="border-b border-border/70 px-3 py-3 group-data-[collapsible=icon]:px-2">
+      <AccountHeader
+        collapsed={collapsed}
+        name={user.displayName || user.email || "BlueMail"}
+        email={user.email}
+        avatarUrl={user.avatarUrl}
+        linkToProfile
+        onBack={() => navigate("/")}
+      />
+    </SidebarHeader>
   )
 }
 
@@ -144,21 +164,4 @@ function AdminSectionItems({
       </SidebarMenuButton>
     </SidebarMenuItem>
   ))
-}
-
-function AdminAccount({ user }: { user: User }) {
-  const { state, isMobile } = useSidebar()
-  const navigate = useNavigate()
-  return (
-    <SidebarHeader className="h-14 shrink-0 justify-center border-b border-border/70 px-3 group-data-[collapsible=icon]:px-2 md:h-16">
-      <AccountHeader
-        collapsed={!isMobile && state === "collapsed"}
-        name={user.displayName}
-        email={user.email}
-        avatarUrl={user.avatarUrl}
-        profileLink
-        onBack={() => navigate("/")}
-      />
-    </SidebarHeader>
-  )
 }

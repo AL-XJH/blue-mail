@@ -1,7 +1,8 @@
 import * as React from "react"
 import { useInfiniteQuery, useQuery } from "@tanstack/react-query"
 import { Search } from "lucide-react"
-import { api, type ListResponse, type MailMessage } from "@/lib/api"
+import { adminApi } from "@/lib/admin-api"
+import type { ListResponse, MailMessage } from "@/lib/api-types"
 import { uiText, useLanguage as useUiLanguage } from "@/lib/language"
 import { errorMessage } from "@/lib/ui-errors"
 import { MESSAGE_DETAIL_QUERY_KEY } from "@/lib/query-cache"
@@ -59,7 +60,7 @@ export function AdminMessagesSection({
   const messages = useInfiniteQuery({
     queryKey: ["admin", "messages", mailboxId, folder, debouncedQuery],
     queryFn: ({ pageParam, signal }) =>
-      api.adminMessages(
+      adminApi.adminMessages(
         {
           mailboxId: mailboxId === "all" ? "" : mailboxId,
           folder: folder === "all" ? "" : folder,
@@ -76,7 +77,7 @@ export function AdminMessagesSection({
     queryKey: [MESSAGE_DETAIL_QUERY_KEY, "admin", userId, selectedId],
     gcTime: 0,
     staleTime: 0,
-    queryFn: ({ signal }) => api.adminMessage(selectedId as string, signal),
+    queryFn: ({ signal }) => adminApi.adminMessage(selectedId as string, signal),
     enabled: canRead && !!selectedId,
   })
   const pages = messages.data?.pages
@@ -380,7 +381,7 @@ function folderName(folder: string) {
     Trash: "回收站",
     Unregistered: "未注册收件",
   }
-  return labels[folder] ? uiText(labels[folder]) : folder
+  return Object.hasOwn(labels, folder) ? uiText(labels[folder]) : folder
 }
 
 function adminSenderDisplayName(message: MailMessage) {

@@ -34,22 +34,9 @@ export function StatsSummary({
             key={c.id}
             className="flex min-w-0 items-center justify-between gap-3 py-2 @sm:block @sm:px-4 @sm:py-0 @sm:first:pl-0 @sm:last:pr-0"
           >
-            <div className="flex shrink-0 items-center gap-2 text-sm font-medium text-stats-strong @sm:text-xs">
-              {loading ? (
-                <Skeleton className="h-4 w-16 bg-stats/15" />
-              ) : (
-                <>
-                  <c.icon aria-hidden="true" className="size-4" />
-                  {uiText(c.label)}
-                </>
-              )}
-            </div>
-            <div className="min-w-0 wrap-anywhere text-base font-semibold tracking-tight tabular-nums @sm:mt-1.5 @sm:text-xl">
-              {loading ? (
-                <Skeleton className="h-6 w-16 bg-stats/15 @sm:h-7" />
-              ) : (
-                countFormatter.format(c.value)
-              )}
+            <div className="text-xs text-muted-foreground">{uiText(c.label)}</div>
+            <div className="mt-1 break-all text-lg font-semibold text-stats-strong tabular-nums tracking-tight">
+              {countFormatter.format(c.value)}
             </div>
           </div>
         ))}

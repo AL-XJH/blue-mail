@@ -109,22 +109,13 @@ type externalIMAPRemoteMessage struct {
 	Snippet     string
 	IsRead      bool
 	// IsStarred 只对远端直连列表有意义：来自 FETCH FLAGS 的 \\Flagged。
-	IsStarred bool
-	// HEADER、ENVELOPE 和完整 MIME 解析均已处理编码词，结果本身也可能长得像编码词。
-	subjectDecoded bool
-	SizeBytes      int64
-	Raw            []byte
-	Attachments    []Attachment
+	IsStarred   bool
+	SizeBytes   int64
+	Raw         []byte
+	Attachments []Attachment
 	// parsed 缓存同一份 raw 的完整解析结果：取正文时已经解析过一次，导入时
 	// 直接复用，避免同一封邮件做第二次 MIME 解析与 HTML 净化。
 	parsed *externalIMAPParsedMessage
-}
-
-func (m *externalIMAPRemoteMessage) displaySubject() string {
-	if m.subjectDecoded {
-		return m.Subject
-	}
-	return decodeMIMEHeader(m.Subject)
 }
 
 type externalIMAPParsedMessage struct {
@@ -1594,7 +1585,7 @@ func (a *App) handleExternalIMAPAttachment(w http.ResponseWriter, r *http.Reques
 		http.ServeContent(w, r, att.Filename, time.Time{}, bytes.NewReader(data))
 		return
 	}
-	raw, remote, err := client.FetchRaw(r.Context(), folder, uid)
+	raw, subject, err := fetchExternalIMAPDownload(r.Context(), client, folder, uid)
 	if err != nil {
 		if errors.Is(err, errExternalIMAPMessageTooLarge) {
 			respondError(w, http.StatusRequestEntityTooLarge, "邮件超过单封大小上限")
@@ -1603,7 +1594,7 @@ func (a *App) handleExternalIMAPAttachment(w http.ResponseWriter, r *http.Reques
 		respondError(w, http.StatusBadRequest, "failed to load remote message")
 		return
 	}
-	filename := safeExternalEMLFilename(remote.displaySubject())
+	filename := safeExternalEMLFilename(subject)
 	writeAttachmentHeaders(w, "message/rfc822", filename, int64(len(raw)))
 	http.ServeContent(w, r, filename, time.Time{}, bytes.NewReader(raw))
 }
@@ -3035,7 +3026,14 @@ func (a *App) externalIMAPMessageBody(ctx context.Context, client externalIMAPCl
 	if len(item.Raw) > 0 {
 		return item, item.Raw, nil
 	}
-	raw, fetched, err := client.FetchRaw(withExternalIMAPUIDValidity(ctx, item.UIDValidity), folder, item.UID)
+	ctx = withExternalIMAPUIDValidity(ctx, item.UIDValidity)
+	var opts externalIMAPRawOptions
+	// RFC822.SIZE is immutable for this folder, UIDVALIDITY and UID. The
+	// new SELECT must still confirm the generation before fetching the body.
+	if item.Folder == folder && item.UIDValidity != 0 {
+		opts.knownSize = item.SizeBytes
+	}
+	raw, fetched, err := fetchExternalIMAPRaw(ctx, client, folder, item.UID, opts)
 	if err != nil {
 		return item, nil, err
 	}
@@ -3119,8 +3117,23 @@ func (a *App) importExternalIMAPMessage(ctx context.Context, account externalIMA
 	return true, false, nil
 }
 
-// retryExternalIMAPPendingFetches 重试上一轮失败的 UID。用 FetchNew(uid-1, 1)
-// 精确取那一封：远端已经删掉/移动走时返回的是下一个 UID，据此丢弃待重试项。
+// A retry already has a UID. Range searches can return the entire tail of
+// the folder and download the next message when the requested one is gone.
+func fetchExternalIMAPPendingUID(ctx context.Context, client externalIMAPClient, folder externalIMAPRemoteFolder, uid uint32) ([]externalIMAPRemoteMessage, error) {
+	if remote, ok := client.(*goExternalIMAPClient); ok {
+		selected, err := remote.selectUIDFolder(withExternalIMAPUIDValidity(ctx, folder.UIDValidity), folder.Name)
+		if err != nil {
+			return nil, err
+		}
+		if selected.NumMessages == 0 || imap.UID(uid) > externalIMAPSearchUpperBound(selected) {
+			return nil, nil
+		}
+		return remote.fetchSyncUIDs(folder.Name, selected.UIDValidity, imap.UIDSetNum(imap.UID(uid)))
+	}
+	return fetchExternalIMAPSyncBatch(ctx, client, folder, uid-1, 1)
+}
+
+// retryExternalIMAPPendingFetches 重试上一轮失败的 UID。远端已经删除或移动的邮件无需再试。
 func (a *App) retryExternalIMAPPendingFetches(ctx context.Context, account externalIMAPAccountRecord, client externalIMAPClient, folder externalIMAPRemoteFolder, localFolderID string, rescanDedupe bool) (imported, skipped, failed int, stop bool, retryErr error) {
 	// 旧记录使用变宽 UTC 小数。先按下一秒缩小索引范围，再去掉 Z 比较，
 	// 以免整秒时提前领取本秒内尚未到期的任务，或错过刚到期的旧任务。
@@ -3180,7 +3193,7 @@ func (a *App) retryExternalIMAPPendingFetches(ctx context.Context, account exter
 		if err := ctx.Err(); err != nil {
 			return imported, skipped, failed, true, err
 		}
-		items, err := fetchExternalIMAPSyncBatch(ctx, client, folder, uid-1, 1)
+		items, err := fetchExternalIMAPPendingUID(ctx, client, folder, uid)
 		if errors.Is(err, errExternalIMAPUIDChanged) {
 			return imported, skipped, failed, true, err
 		}
@@ -4412,7 +4425,7 @@ func externalRemoteMessageToMailMessage(account externalIMAPAccountRecord, msg e
 		MessageUID:        id,
 		IMAPUID:           int64(msg.UID),
 		MessageID:         messageID,
-		Subject:           msg.displaySubject(),
+		Subject:           msg.Subject,
 		From:              msg.From,
 		FromName:          msg.FromName,
 		To:                msg.To,
@@ -4543,7 +4556,7 @@ func (a *App) externalIMAPClientOptions(host string) *imapclient.Options {
 	return &imapclient.Options{
 		Dialer:      a.externalIMAPDialer(),
 		TLSConfig:   &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12},
-		WordDecoder: &mime.WordDecoder{CharsetReader: headerCharsetReader},
+		WordDecoder: &mime.WordDecoder{CharsetReader: charsetReader},
 	}
 }
 
@@ -4962,12 +4975,20 @@ func (c *goExternalIMAPClient) FetchNew(ctx context.Context, folder string, afte
 	if err != nil {
 		return nil, err
 	}
-	uids := boundedSearchUIDs(data.All, limit, false)
+	matches, err := staticSearchUIDSet(data, "incremental")
+	if err != nil {
+		return nil, err
+	}
+	uids := boundedSearchUIDs(matches, limit, false)
 	if len(uids) == 0 {
 		return nil, nil
 	}
 	var set imap.UIDSet
 	set.AddNum(uids...)
+	return c.fetchSyncUIDs(folder, selected.UIDValidity, set)
+}
+
+func (c *goExternalIMAPClient) fetchSyncUIDs(folder string, validity uint32, set imap.UIDSet) ([]externalIMAPRemoteMessage, error) {
 	// 先只拉元数据（含 RFC822Size），再决定哪些信整封下载。
 	// 以前这里对整批 100 封直接 BODY.PEEK[]，碰上大附件就是几百 MB 同时驻留。
 	// 增量导入随后一定会解析正文。兼容模式只取 UID、标记、时间和大小，
@@ -5004,7 +5025,7 @@ func (c *goExternalIMAPClient) FetchNew(ctx context.Context, folder string, afte
 		// 服务器可能低报 RFC822.SIZE。按实际 literal 大小决定跳过超限信，
 		// 或在只超过内联阈值时改用 FetchRaw 逐封读取。
 		message.RFC822Size = max(message.RFC822Size, oversized[message.UID])
-		out = append(out, fetchBufferToExternalMessage(folder, selected.UIDValidity, message, bodies[message.UID]))
+		out = append(out, fetchBufferToExternalMessage(folder, validity, message, bodies[message.UID]))
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].UID < out[j].UID })
 	return out, nil
@@ -5041,12 +5062,20 @@ func staticSearchUIDSet(data *imap.SearchData, kind string) (imap.UIDSet, error)
 	if data == nil {
 		return nil, fmt.Errorf("external imap %s search returned no data", kind)
 	}
-	if data.All == nil {
-		return imap.UIDSet{}, nil
+	set := imap.UIDSet{}
+	if data.All != nil {
+		var ok bool
+		set, ok = data.All.(imap.UIDSet)
+		if !ok || set.Dynamic() {
+			return nil, fmt.Errorf("external imap %s search returned non-static uid set", kind)
+		}
 	}
-	set, ok := data.All.(imap.UIDSet)
-	if !ok || set.Dynamic() {
-		return nil, fmt.Errorf("external imap %s search returned non-static uid set", kind)
+	// 只有没有命中证据时，缺少 ALL 才表示空集。按不完整的集合回写
+	// 会把缺失 UID 的邮件全部标为已读或取消星标，也会提前结束重扫。
+	if (data.Count != 0 && uint64(data.Count) != uint64(staticUIDSetCount(set))) ||
+		(data.Min != 0 && (len(set) == 0 || data.Min != uint32(set[0].Start))) ||
+		(data.Max != 0 && (len(set) == 0 || data.Max != uint32(set[len(set)-1].Stop))) {
+		return nil, fmt.Errorf("external imap %s search returned incomplete uid set", kind)
 	}
 	return set, nil
 }
@@ -5179,14 +5208,59 @@ func readExternalIMAPLiteral(literal imap.LiteralReader, size int64) ([]byte, er
 	return data, err
 }
 
+type externalIMAPRawOptions struct {
+	downloadOnly bool
+	knownSize    int64
+}
+
+type externalIMAPRawFetcher interface {
+	fetchRaw(context.Context, string, uint32, externalIMAPRawOptions) ([]byte, externalIMAPRemoteMessage, error)
+}
+
+func fetchExternalIMAPRaw(ctx context.Context, client externalIMAPClient, folder string, uid uint32, opts externalIMAPRawOptions) ([]byte, externalIMAPRemoteMessage, error) {
+	if remote, ok := client.(externalIMAPRawFetcher); ok {
+		return remote.fetchRaw(ctx, folder, uid, opts)
+	}
+	return client.FetchRaw(ctx, folder, uid)
+}
+
+// A download needs the original bytes and a filename, never decoded MIME parts.
+func fetchExternalIMAPDownload(ctx context.Context, client externalIMAPClient, folder string, uid uint32) ([]byte, string, error) {
+	raw, remote, err := fetchExternalIMAPRaw(ctx, client, folder, uid, externalIMAPRawOptions{downloadOnly: true})
+	return raw, remote.Subject, err
+}
+
+func externalIMAPDownloadSubject(msg *imapclient.FetchMessageBuffer, raw []byte) string {
+	if msg.Envelope != nil && msg.Envelope.Subject != "" {
+		return msg.Envelope.Subject
+	}
+	// Some providers cannot return a usable ENVELOPE. Read only the headers,
+	// preserving the same decoded filename as the message detail view.
+	var subject string
+	if m, err := mail.ReadMessage(bytes.NewReader(raw)); err == nil {
+		subject = decodeMIMEHeader(m.Header.Get("Subject"))
+		if strings.TrimSpace(subject) == "" {
+			subject = "(no subject)"
+		}
+	}
+	return subject
+}
+
 func (c *goExternalIMAPClient) FetchRaw(ctx context.Context, folder string, uid uint32) ([]byte, externalIMAPRemoteMessage, error) {
+	return c.fetchRaw(ctx, folder, uid, externalIMAPRawOptions{})
+}
+
+func (c *goExternalIMAPClient) fetchRaw(ctx context.Context, folder string, uid uint32, opts externalIMAPRawOptions) ([]byte, externalIMAPRemoteMessage, error) {
 	selected, err := c.selectUIDFolder(ctx, folder)
 	if err != nil {
 		return nil, externalIMAPRemoteMessage{}, err
 	}
-	if c.maxMessageBytes > 0 {
-		// 先只取 RFC822.SIZE，确认体积再用 BODY[]；否则 Collect() 会在返回前
-		// 就把整封读进内存，限制写在后面已经来不及。
+	// Avoid transferring large messages. Always check the actual literal too,
+	// even if the size was already reported in an earlier FETCH.
+	if c.maxMessageBytes > 0 && opts.knownSize > c.maxMessageBytes {
+		return nil, externalIMAPRemoteMessage{}, errExternalIMAPMessageTooLarge
+	}
+	if c.maxMessageBytes > 0 && opts.knownSize <= 0 {
 		metas, err := c.collectFetchBuffersLimited(c.client.Fetch(imap.UIDSetNum(imap.UID(uid)), &imap.FetchOptions{UID: true, RFC822Size: true}))
 		if err != nil {
 			return nil, externalIMAPRemoteMessage{}, err
@@ -5199,7 +5273,7 @@ func (c *goExternalIMAPClient) FetchRaw(ctx context.Context, folder string, uid 
 		}
 	}
 	bodySection := &imap.FetchItemBodySection{Peek: true}
-	fetchOptions := &imap.FetchOptions{UID: true, Flags: true, InternalDate: true, RFC822Size: true, BodySection: []*imap.FetchItemBodySection{bodySection}}
+	fetchOptions := &imap.FetchOptions{UID: true, Flags: !opts.downloadOnly, InternalDate: !opts.downloadOnly, RFC822Size: !opts.downloadOnly, BodySection: []*imap.FetchItemBodySection{bodySection}}
 	if !c.headerOnly {
 		fetchOptions.Envelope = true
 	}
@@ -5214,6 +5288,9 @@ func (c *goExternalIMAPClient) FetchRaw(ctx context.Context, folder string, uid 
 	// A metadata-only FETCH or BODY[] NIL is distinct from a zero-byte literal.
 	if raw == nil {
 		return nil, externalIMAPRemoteMessage{}, sql.ErrNoRows
+	}
+	if opts.downloadOnly {
+		return raw, externalIMAPRemoteMessage{Subject: externalIMAPDownloadSubject(messages[0], raw)}, nil
 	}
 	return raw, fetchBufferToExternalMessage(folder, selected.UIDValidity, messages[0], raw), nil
 }
@@ -5549,7 +5626,6 @@ func fetchBufferHeadersToExternalMessage(folder string, uidValidity uint32, msg 
 	if len(header) > 0 {
 		if parsed, err := mail.ReadMessage(bytes.NewReader(header)); err == nil {
 			out.Subject = decodeMIMEHeader(parsed.Header.Get("Subject"))
-			out.subjectDecoded = true
 			out.MessageID = strings.Trim(strings.TrimSpace(parsed.Header.Get("Message-ID")), "<>")
 			if sent, err := parsed.Header.Date(); err == nil {
 				out.SentAt = sent
@@ -5570,7 +5646,6 @@ func fetchBufferToExternalMessage(folder string, uidValidity uint32, msg *imapcl
 	if msg.Envelope != nil {
 		out.MessageID = msg.Envelope.MessageID
 		out.Subject = msg.Envelope.Subject
-		out.subjectDecoded = true
 		out.SentAt = msg.Envelope.Date
 		out.From, out.FromName = firstIMAPAddress(msg.Envelope.From)
 		out.To = imapAddresses(msg.Envelope.To)
@@ -5595,7 +5670,6 @@ func fetchBufferToExternalMessage(folder string, uidValidity uint32, msg *imapcl
 			}
 			if out.Subject == "" {
 				out.Subject = stored.Subject
-				out.subjectDecoded = true
 			}
 			if out.MessageID == "" {
 				out.MessageID = strings.Trim(stored.MessageID, "<>")
@@ -5623,9 +5697,12 @@ func (a *App) externalIMAPMessageParts(item externalIMAPRemoteMessage, raw []byt
 	return a.parseMaildirMessage(raw, fallbackTo)
 }
 
+// The configured policy is safe for concurrent use. Keep message data and
+// parser state local to each fetch.
+var externalIMAPHTMLPolicy = sync.OnceValue(NewHTMLPolicy)
+
 func parseExternalIMAPRawForSnippet(raw []byte) (storedMessage, []AttachmentInput, error) {
-	tmp := &App{policy: NewHTMLPolicy()}
-	tmp.setNow(time.Now)
+	tmp := &App{policy: externalIMAPHTMLPolicy()}
 	return tmp.parseMaildirMessage(raw, "")
 }
 

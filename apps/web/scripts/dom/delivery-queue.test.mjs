@@ -172,7 +172,7 @@ test("cancel requires fresh confirmation after a new attempt and reconciles miss
 })
 
 test("typing an exact task ID leaves the loaded page untouched until submission", async (t) => {
-  const { api } = await import("@/lib/api")
+  const { adminApi } = await import("@/lib/admin-api")
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   const root = createRoot(document.getElementById("root"))
   t.after(async () => {
@@ -191,7 +191,7 @@ test("typing an exact task ID leaves the loaded page untouched until submission"
       return "2026-01-01T00:00:00Z"
     },
   }))
-  const reads = t.mock.method(api, "adminDeliveryQueue", async ({ queueId }) => ({
+  const reads = t.mock.method(adminApi, "adminDeliveryQueue", async ({ queueId }) => ({
     items: queueId ? items.filter((item) => item.id === queueId) : items,
   }))
   await act(async () => {
@@ -233,7 +233,7 @@ const task = {
 }
 
 async function mountQueue(t, item = task) {
-  const { api } = await import("@/lib/api")
+  const { adminApi } = await import("@/lib/admin-api")
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false, staleTime: 60000, gcTime: Infinity } },
   })
@@ -243,9 +243,9 @@ async function mountQueue(t, item = task) {
     await act(async () => root.unmount())
     client.clear()
   })
-  const reads = t.mock.method(api, "adminDeliveryQueue", async () => ({ items: [] }))
-  const retry = t.mock.method(api, "retryAdminDeliveryQueue", async () => ({ ok: true }))
-  const cancel = t.mock.method(api, "cancelAdminDeliveryQueue", async () => ({ ok: true }))
+  const reads = t.mock.method(adminApi, "adminDeliveryQueue", async () => ({ items: [] }))
+  const retry = t.mock.method(adminApi, "retryAdminDeliveryQueue", async () => ({ ok: true }))
+  const cancel = t.mock.method(adminApi, "cancelAdminDeliveryQueue", async () => ({ ok: true }))
   await act(async () => {
     root.render(h(QueryClientProvider, { client }, h(Queue, { enabled: true, canUpdate: true })))
   })

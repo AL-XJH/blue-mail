@@ -188,9 +188,8 @@ function StorageTrend({
           >
             <span
               aria-hidden
-              data-stats-fill
               className={cn(
-                "w-full max-w-12 rounded-t-sm bg-stats/80",
+                "w-full max-w-12 rounded-t-sm bg-stats/50",
                 selected === item.start && "bg-stats",
                 item[metric] && "min-h-0.5"
               )}
@@ -283,7 +282,6 @@ function StorageRanking({
             </span>
             <span aria-hidden className="h-1.5 overflow-hidden rounded-full bg-foreground/10">
               <span
-                data-stats-fill
                 className="block h-full rounded-full bg-stats"
                 style={{ width: ratio * 100 + "%" }}
               />

@@ -26,6 +26,10 @@ type telegramMiniAppUser struct {
 
 const telegramMiniAppMaxAge = time.Hour
 
+const telegramMiniAppEligible = "enabled=1 AND bot_token_ciphertext<>''"
+const telegramMiniAppCandidatesSQL = `SELECT user_id,bot_token_ciphertext,chat_id
+ FROM telegram_notification_settings WHERE ` + telegramMiniAppEligible + " AND chat_id=?"
+
 // verifyTelegramInitData 按 Telegram 的签名规则校验 initData：
 // secret_key = HMAC_SHA256("WebAppData", bot_token)，
 // hash = HMAC_SHA256(secret_key, 按 key 排序后的 data_check_string)。
@@ -136,10 +140,9 @@ func (a *App) handleTelegramMiniAppSession(w http.ResponseWriter, r *http.Reques
 		fail("Telegram 账号未绑定或 initData 无效")
 		return
 	}
-	// chat_id 与 Telegram 用户 ID 相同，优先后按 chat_id 缩小范围，避免每次请求
+	// chat_id 与 Telegram 用户 ID 相同，先按 chat_id 缩小范围，避免每次请求
 	// 解密全库所有用户的 bot token。
-	rows, err := a.db.QueryContext(r.Context(), `SELECT user_id,bot_token_ciphertext,chat_id
-		FROM telegram_notification_settings WHERE enabled=1 AND bot_token_ciphertext<>'' AND chat_id=?`, strconv.FormatInt(telegramUserID, 10))
+	rows, err := a.db.QueryContext(r.Context(), telegramMiniAppCandidatesSQL, strconv.FormatInt(telegramUserID, 10))
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to load Telegram settings")
 		return

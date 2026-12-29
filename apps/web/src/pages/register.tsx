@@ -6,7 +6,7 @@ import { Link, Navigate, useLocation, useSearchParams } from "react-router-dom"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { ArrowLeft, ArrowRight, AtSign, LockKeyhole, UserPlus } from "lucide-react"
 import { api } from "@/lib/api"
-import type { PublicDomain } from "@/lib/api"
+import type { LinuxDoPendingRegistration, PublicDomain } from "@/lib/api"
 import { useRetryAfter } from "@/hooks/use-retry-after"
 import { useMe } from "@/hooks/use-me"
 import { credentialMutationOptions, useAuthSubmission } from "@/lib/auth-session"
@@ -81,7 +81,8 @@ export function RegisterPage() {
     useAuthSubmission()
   const pendingLinuxDo = useQuery({
     queryKey: [PENDING_REGISTRATION_KEY],
-    queryFn: api.linuxDoPendingRegistration,
+    queryFn: ({ signal }) => api.linuxDoPendingRegistration(signal),
+    staleTime: 0,
     enabled: linuxDoRegistration && !destination,
     gcTime: 0,
     retry: false,
@@ -114,9 +115,30 @@ export function RegisterPage() {
   const formRef = React.useRef<HTMLFormElement>(null)
   // 保留完整粘贴内容，不能按截短后的前缀注册另一个邮箱。
   const [localPartTooLong, setLocalPartTooLong] = React.useState(false)
+  const identity = linuxDoRegistration ? pendingLinuxDo.data : undefined
+  const formKey = linuxDoRegistration ? `linuxdo:${identity?.username}` : "register"
+  const checkingIdentity = linuxDoRegistration && pendingLinuxDo.fetchStatus !== "idle"
+  // Cookie 可能在另一标签页重新授权。换人后不沿用旧的输入、域名选择或验证结果。
+  React.useLayoutEffect(() => {
+    setDomainId("")
+    setLocalPartTooLong(false)
+    setTurnstileToken("")
+  }, [formKey])
   const register = useMutation({
     ...credentialMutationOptions,
-    mutationFn: (form: FormData) => {
+    mutationFn: ({ form, reviewed }: { form: FormData; reviewed?: LinuxDoPendingRegistration }) => {
+      if (reviewed || linuxDoRegistration) {
+        const current = qc.getQueryState([PENDING_REGISTRATION_KEY])
+        if (
+          !reviewed ||
+          !linuxDoRegistration ||
+          current?.status !== "success" ||
+          current.fetchStatus !== "idle" ||
+          current.isInvalidated ||
+          current.data !== reviewed
+        )
+          throw new RegisterValidationError(uiText("注册信息已变化，请重新核对"), "localPart")
+      }
       const password = String(form.get("password") || "")
       const confirmPassword = String(form.get("confirmPassword") || "")
       // 按表单从上到下的顺序校验：密码放在邮箱前缀、域名、邀请码之后。
@@ -316,20 +338,21 @@ export function RegisterPage() {
         </div>
       ) : (
         <form
+          key={formKey}
           ref={formRef}
           className="space-y-4"
           // 关闭浏览器原生校验：其提示跟随浏览器 locale，改在提交时用 uiText 校验。
           noValidate
           onSubmit={(e) => {
             e.preventDefault()
-            if (pending || register.isPending || remaining > 0) return
+            if (pending || register.isPending || checkingIdentity || remaining > 0) return
             if (turnstileRequired && !turnstileToken) {
               toast({ title: uiText("请先完成人机验证"), variant: "destructive" })
               return
             }
             const values = new FormData(e.currentTarget)
             if (!beginSubmission()) return
-            register.mutate(values, { onSettled: () => register.reset() })
+            register.mutate({ form: values, reviewed: identity }, { onSettled: () => register.reset() })
           }}
         >
           {linuxDoRegistration && pendingLinuxDo.data && (
@@ -473,7 +496,7 @@ export function RegisterPage() {
           )}
           <Button
             className="group min-h-11 h-auto w-full whitespace-normal bg-brand-strong text-base font-semibold tabular-nums text-background hover:bg-brand-strong/90 active:bg-brand-strong/90 disabled:opacity-75"
-            disabled={pending || register.isPending || remaining > 0}
+            disabled={pending || register.isPending || checkingIdentity || remaining > 0}
           >
             {register.isPending && <AuthSpinner />}
             {remaining > 0

@@ -8,8 +8,10 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -17,6 +19,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"golang.org/x/net/idna"
 )
 
 type SystemSettings struct {
@@ -234,22 +238,36 @@ func (a *App) handleGetSystemSettings(w http.ResponseWriter, r *http.Request) {
 	respondJSON(w, http.StatusOK, a.systemSettingsSnapshot())
 }
 
+// Worker intervals become time.Duration and the public refresh interval
+// becomes an integer millisecond count. Check before either conversion.
+const maxWorkerSeconds = math.MaxInt64 / int64(time.Second)
+const maxRefreshSeconds = math.MaxInt / 1000
+
+func normalizeSettingsIntervals(cfg *Config) {
+	if cfg.MaildirScanSeconds <= 0 || int64(cfg.MaildirScanSeconds) > maxWorkerSeconds {
+		cfg.MaildirScanSeconds = defaultMaildirScanSeconds
+	}
+	if cfg.ExternalIMAPSyncSeconds <= 0 || int64(cfg.ExternalIMAPSyncSeconds) > maxWorkerSeconds {
+		cfg.ExternalIMAPSyncSeconds = 300
+	}
+	if cfg.MailRefreshSeconds <= 0 || cfg.MailRefreshSeconds > maxRefreshSeconds {
+		cfg.MailRefreshSeconds = 30
+	}
+}
+
 func (a *App) handlePublicSettings(w http.ResponseWriter, r *http.Request) {
 	// 只读一次快照：GET 不持有 settingsUpdateMu，逐字段调用 a.config() 会在并发
 	// 保存发布新快照时返回新旧混拼的响应（如 enabled 用新值、站点密钥用旧值）。
 	snap := *a.config()
 	enabled := snap.TurnstileEnabled && strings.TrimSpace(snap.TurnstileSiteKey) != "" && strings.TrimSpace(snap.TurnstileSecretKey) != ""
-	refreshSeconds := snap.MailRefreshSeconds
-	if refreshSeconds <= 0 {
-		refreshSeconds = 30
-	}
+	normalizeSettingsIntervals(&snap)
 	// 与 linuxDoEnabled 同口径，但基于本请求的快照，避免与其它字段撕裂。
 	linuxDoEnabled := snap.LinuxDoSSOEnabled && validateLinuxDoSettings(snap) == nil
 	// 只暴露「是否已配置」的布尔值：前端据此禁用 OAuth 按钮，避免用户点了才吃 400。
 	// OAuth 未配置时按钮仍应可见，否则管理员看不出还需要配什么。
 	gmailOAuthConfigured := strings.TrimSpace(snap.ExternalIMAPGmailClientID) != "" && strings.TrimSpace(snap.ExternalIMAPGmailClientSecret) != ""
 	outlookOAuthConfigured := strings.TrimSpace(snap.ExternalIMAPOutlookClientID) != "" && strings.TrimSpace(snap.ExternalIMAPOutlookClientSecret) != ""
-	settings := PublicSettings{OpenRegistration: snap.OpenRegistration, InviteRegistrationEnabled: snap.InviteRegistrationEnabled, TurnstileEnabled: enabled, TurnstileSiteKey: snap.TurnstileSiteKey, PublicHostname: snap.PublicHostname, SiteTitle: snap.SiteTitle, MailAutoRefresh: snap.MailAutoRefresh, MailRefreshMs: refreshSeconds * 1000, MailTranslateAuto: snap.MailTranslateAuto, MaxOutboundMessageBytes: outboundMessageSizeLimit(snap), ExternalIMAPEnabled: snap.ExternalIMAPEnabled, ExternalIMAPGmailOAuth: gmailOAuthConfigured, ExternalIMAPOutlookOAuth: outlookOAuthConfigured, LinuxDoSSOEnabled: linuxDoEnabled, LinuxDoRegistrationEnabled: linuxDoEnabled && snap.LinuxDoRegistrationEnabled, TwoFactorEnabled: snap.TwoFactorEnabled, TelegramMiniAppEnabled: snap.TelegramMiniAppEnabled}
+	settings := PublicSettings{OpenRegistration: snap.OpenRegistration, InviteRegistrationEnabled: snap.InviteRegistrationEnabled, TurnstileEnabled: enabled, TurnstileSiteKey: snap.TurnstileSiteKey, PublicHostname: snap.PublicHostname, SiteTitle: snap.SiteTitle, MailAutoRefresh: snap.MailAutoRefresh, MailRefreshMs: snap.MailRefreshSeconds * 1000, MailTranslateAuto: snap.MailTranslateAuto, MaxOutboundMessageBytes: outboundMessageSizeLimit(snap), ExternalIMAPEnabled: snap.ExternalIMAPEnabled, ExternalIMAPGmailOAuth: gmailOAuthConfigured, ExternalIMAPOutlookOAuth: outlookOAuthConfigured, LinuxDoSSOEnabled: linuxDoEnabled, LinuxDoRegistrationEnabled: linuxDoEnabled && snap.LinuxDoRegistrationEnabled, TwoFactorEnabled: snap.TwoFactorEnabled, TelegramMiniAppEnabled: snap.TelegramMiniAppEnabled}
 
 	settings.DefaultTheme = snap.DefaultTheme
 	settings.AvailableThemes = strings.Split(snap.AvailableThemes, ",")
@@ -484,7 +502,12 @@ func (a *App) handleUpdateSystemSettings(w http.ResponseWriter, r *http.Request)
 			badRequest(w, errors.New("publicBaseUrl 只接受源地址，不能带路径、查询参数或结尾斜杠"))
 			return
 		}
-		next.PublicBaseURL = publicBaseURLOrigin(parsed)
+		origin, err := settingsPublicOrigin(*parsed)
+		if err != nil {
+			badRequest(w, err)
+			return
+		}
+		next.PublicBaseURL = origin
 	}
 	next.SiteTitle = strings.TrimSpace(req.SiteTitle)
 	if next.SiteTitle == "" {
@@ -574,19 +597,12 @@ func (a *App) handleUpdateSystemSettings(w http.ResponseWriter, r *http.Request)
 			}
 		}
 	}
-	if req.MaildirScanSeconds <= 0 {
-		req.MaildirScanSeconds = defaultMaildirScanSeconds
+	if int64(req.MaildirScanSeconds) > maxWorkerSeconds || int64(req.ExternalIMAPSyncSeconds) > maxWorkerSeconds || req.MailRefreshSeconds > maxRefreshSeconds {
+		badRequest(w, errors.New("mail scan, sync or refresh interval is too large"))
+		return
 	}
 	next.MaildirScanSeconds = req.MaildirScanSeconds
-	if req.SessionTTLHours <= 0 {
-		req.SessionTTLHours = 24 * 7
-	}
-	// time.Duration(hours)*time.Hour 在 ~256 万小时会溢出成负数，
-	// 结果是登录成功但 cookie 一写出来就过期。上限一年足够用。
-	if req.SessionTTLHours > 24*365 {
-		req.SessionTTLHours = 24 * 365
-	}
-	next.SessionTTLHours = req.SessionTTLHours
+	next.SessionTTLHours = sessionTTLHours(req.SessionTTLHours)
 	next.AllowInsecureHTTP = req.AllowInsecureHTTP
 	// 传输安全与出站身份同样是实例级边界：allowInsecureHttp 会让会话 cookie
 	// 失去 Secure、把 http 源放进 CORS/CSRF 白名单；publicBaseUrl/publicHostname
@@ -597,7 +613,9 @@ func (a *App) handleUpdateSystemSettings(w http.ResponseWriter, r *http.Request)
 	currentPublicBaseURL := strings.TrimSpace(snapshot.PublicBaseURL)
 	if currentPublicBaseURL != "" {
 		if parsed, parseErr := url.Parse(currentPublicBaseURL); parseErr == nil && parsed != nil {
-			currentPublicBaseURL = publicBaseURLOrigin(parsed)
+			if origin, err := settingsPublicOrigin(*parsed); err == nil {
+				currentPublicBaseURL = origin
+			}
 		}
 	}
 	if next.AllowInsecureHTTP != snapshot.AllowInsecureHTTP ||
@@ -668,9 +686,6 @@ func (a *App) handleUpdateSystemSettings(w http.ResponseWriter, r *http.Request)
 	}
 	next.CatchAllEnabled = req.CatchAllEnabled
 	next.MailAutoRefresh = req.MailAutoRefresh
-	if req.MailRefreshSeconds <= 0 {
-		req.MailRefreshSeconds = 30
-	}
 	next.MailRefreshSeconds = req.MailRefreshSeconds
 	next.UserMailboxApplyEnabled = req.UserMailboxApplyEnabled
 	next.UserMailboxDomainIDs = strings.Join(cleanIDList(req.UserMailboxDomainIDs), ",")
@@ -679,10 +694,8 @@ func (a *App) handleUpdateSystemSettings(w http.ResponseWriter, r *http.Request)
 	if strings.TrimSpace(req.ExternalIMAPSecretKey) != "" {
 		next.ExternalIMAPSecretKey = strings.TrimSpace(req.ExternalIMAPSecretKey)
 	}
-	if req.ExternalIMAPSyncSeconds <= 0 {
-		req.ExternalIMAPSyncSeconds = 300
-	}
 	next.ExternalIMAPSyncSeconds = req.ExternalIMAPSyncSeconds
+	normalizeSettingsIntervals(&next)
 	next.ExternalIMAPAllowPrivateHosts = req.ExternalIMAPAllowPrivateHosts
 	next.ExternalIMAPGmailClientID = strings.TrimSpace(req.ExternalIMAPGmailClientID)
 	if strings.TrimSpace(req.ExternalIMAPGmailClientSecret) != "" {
@@ -1028,7 +1041,7 @@ func (a *App) systemSettingsSnapshot() SystemSettings {
 		SMTPRequireTLS:                      snap.SMTPRequireTLS,
 		MaildirRoot:                         snap.MaildirRoot,
 		MaildirScanSeconds:                  snap.MaildirScanSeconds,
-		SessionTTLHours:                     snap.SessionTTLHours,
+		SessionTTLHours:                     sessionTTLHours(snap.SessionTTLHours),
 		AllowInsecureHTTP:                   snap.AllowInsecureHTTP,
 		OpenRegistration:                    snap.OpenRegistration,
 		InviteRegistrationEnabled:           snap.InviteRegistrationEnabled,
@@ -1239,6 +1252,8 @@ func (a *App) loadPersistedSystemSettings(ctx context.Context) error {
 			cfg.SummaryAIThinking = normalizeTranslateAIThinking(value)
 		}
 	}
+	normalizeSettingsIntervals(&cfg)
+	cfg.SessionTTLHours = sessionTTLHours(cfg.SessionTTLHours)
 	a.setConfig(cfg)
 	return nil
 }
@@ -1531,6 +1546,44 @@ func normalizeHostname(value string) string {
 		value = value[:i]
 	}
 	return value
+}
+
+// net/url preserves the spelling of ports and hosts. Match the browser's
+// serialized Origin before saving or comparing a settings update.
+func settingsPublicOrigin(parsed url.URL) (string, error) {
+	host := parsed.Hostname()
+	invalidHost := errors.New("publicBaseUrl 主机地址无效")
+	if host == "" {
+		return "", invalidHost
+	}
+	if strings.HasPrefix(parsed.Host, "[") {
+		addr, err := netip.ParseAddr(host)
+		if err != nil || !addr.Is6() || addr.Zone() != "" {
+			return "", invalidHost
+		}
+		host = "[" + addr.String() + "]"
+	} else {
+		if strings.ContainsAny(host, "[]:%") {
+			return "", invalidHost
+		}
+		if strings.IndexFunc(host, func(r rune) bool { return r > 127 }) >= 0 {
+			ascii, err := idna.Lookup.ToASCII(host)
+			if err != nil || ascii == "" {
+				return "", invalidHost
+			}
+			host = ascii
+		}
+		host = strings.ToLower(host)
+	}
+	if port := parsed.Port(); port != "" {
+		n, err := strconv.ParseUint(port, 10, 16)
+		if err != nil || n == 0 {
+			return "", errors.New("publicBaseUrl 端口必须在 1 到 65535 之间")
+		}
+		host += ":" + strconv.FormatUint(n, 10)
+	}
+	parsed.Host = host
+	return publicBaseURLOrigin(&parsed), nil
 }
 
 // publicBaseURLOrigin 生成与浏览器 Origin 同形的源地址：不带默认端口。

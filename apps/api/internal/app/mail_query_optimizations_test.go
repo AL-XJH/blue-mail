@@ -2,7 +2,10 @@ package app
 
 import (
 	"database/sql"
+	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 )
@@ -141,4 +144,87 @@ func TestMailboxQuotaUsagePlanAndLimits(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(0, 1, sql.ErrNoRows)
+}
+
+func TestMailListsRecheckGrantAtCount(t *testing.T) {
+	for _, list := range []string{"folders", "labels"} {
+		for _, change := range []string{"revoked", "narrowed", "mailbox disabled", "active"} {
+			t.Run(list+"/"+change, func(t *testing.T) {
+				a, mb := seedCustomFolderCounts(t, 24)
+				if list == "labels" {
+					for _, name := range []string{"first", "second", "private"} {
+						l, err := a.ensureLabel(t.Context(), mb, name, "")
+						if err != nil {
+							t.Fatal(err)
+						}
+						if name != "private" {
+							if _, err := a.db.Exec("INSERT INTO mailbox_share_labels VALUES('limited',?)", l.ID); err != nil {
+								t.Fatal(err)
+							}
+						}
+					}
+				}
+				user := &User{ID: "reader"}
+				writer := a.db
+				if change == "mailbox disabled" {
+					user = benchUser(t, a)
+				}
+				if change == "narrowed" {
+					if _, err := writer.Exec("UPDATE mailbox_shares SET scope='all' WHERE id='limited'"); err != nil {
+						t.Fatal(err)
+					}
+				}
+				// 在授权查询之后、统计查询之前，用另一条连接提交变更。
+				checked := false
+				connector := &mailQueryConnector{inner: writer.Driver(), dsn: sqliteDSN(a.config().DBPath), beforeQuery: func(n int64) {
+					want := int64(3)
+					if change == "mailbox disabled" {
+						want = 2
+					}
+					if n != want {
+						return
+					}
+					checked = true
+					var err error
+					switch change {
+					case "revoked":
+						_, err = writer.Exec("UPDATE mailbox_shares SET revoked_at='now' WHERE id='limited'")
+					case "narrowed":
+						_, err = writer.Exec("UPDATE mailbox_shares SET scope='custom',version=version+1 WHERE id='limited'")
+					case "mailbox disabled":
+						_, err = writer.Exec("UPDATE mailboxes SET status='disabled' WHERE id=?", mb)
+					}
+					if err != nil {
+						t.Fatal(err)
+					}
+				}}
+				a.db = sql.OpenDB(connector)
+				a.db.SetMaxOpenConns(1)
+				t.Cleanup(func() { a.db.Close(); a.db = writer })
+				load := func() int {
+					rec := httptest.NewRecorder()
+					handler := a.handleMailFolders
+					if list == "labels" {
+						handler = a.handleMailLabels
+					}
+					handler(rec, benchHandlerReq(t, user, "/api/mail/"+list+"?mailboxId="+mb))
+					var result struct{ Items []json.RawMessage }
+					if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil || rec.Code != http.StatusOK {
+						t.Fatalf("status=%d err=%v", rec.Code, err)
+					}
+					return len(result.Items)
+				}
+				want := 0
+				if change == "active" {
+					want = 2
+				}
+				if got := load(); !checked || got != want {
+					t.Fatalf("checked=%v got %d items, want %d", checked, got, want)
+				}
+				if change == "narrowed" && load() != 2 {
+					t.Fatal("new request did not see updated scope")
+				}
+			})
+		}
+	}
 }

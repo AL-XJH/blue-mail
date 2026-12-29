@@ -487,51 +487,75 @@ func TestSnoozeWorkerPublishesCommittedMovesOnCancellation(t *testing.T) {
 	}
 }
 
-func TestSnoozeWorkerMissingDestinationDoesNotStarveBatch(t *testing.T) {
+func TestSnoozePublishAfterRequestCancellation(t *testing.T) {
+	a, user, mb := snoozeFixture(t)
+	inbox := reconcileTestFolder(t, a, mb.ID, "Inbox", "")
+	id := insertPaginationTestMessage(t, a, mb, inbox, a.now(), false)
+	owner, stop := a.subscribeSyncEvents(user.ID)
+	defer stop()
+	other, stopOther := a.subscribeSyncEvents("unrelated")
+	defer stopOther()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	info, err := a.snoozeMessage(ctx, user.ID, id, a.now().Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The client disconnects after the move commits but before the handler publishes it.
+	cancel()
+	a.publishSyncEventForMailboxes(ctx, []string{info.MailboxID})
+	if len(owner) != 1 || len(other) != 0 {
+		t.Fatalf("owner events=%d unrelated events=%d", len(owner), len(other))
+	}
+}
+
+func TestSnoozeWorkerMissingRestoreFolderDoesNotStarveNextBatch(t *testing.T) {
 	a, user, mb := snoozeFixture(t)
 	ctx := t.Context()
+	now := a.now().UTC().Truncate(time.Second)
+	a.setNow(func() time.Time { return now })
 	inbox := reconcileTestFolder(t, a, mb.ID, "Inbox", "")
 	archive := reconcileTestFolder(t, a, mb.ID, "Archive", "")
-	first := a.now().Add(time.Hour)
-	var blocked string
+	due := now.Add(time.Hour)
+	// A full batch loses both its original folder and the Inbox fallback.
+	var first string
 	for range 50 {
-		blocked = insertPaginationTestMessage(t, a, mb, inbox, a.now(), false)
-		if _, err := a.snoozeMessage(ctx, user.ID, blocked, first); err != nil {
+		id := insertPaginationTestMessage(t, a, mb, inbox, now, false)
+		if first == "" {
+			first = id
+		}
+		if _, err := a.snoozeMessage(ctx, user.ID, id, due); err != nil {
 			t.Fatal(err)
 		}
 	}
-	ready := insertPaginationTestMessage(t, a, mb, archive, a.now(), false)
-	due := first.Add(time.Second)
-	if _, err := a.snoozeMessage(ctx, user.ID, ready, due); err != nil {
+	ready := insertPaginationTestMessage(t, a, mb, archive, now, false)
+	if _, err := a.snoozeMessage(ctx, user.ID, ready, due.Add(time.Second)); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := a.db.Exec("DELETE FROM folders WHERE id=?", inbox); err != nil {
 		t.Fatal(err)
 	}
-	a.setNow(func() time.Time { return due })
+	now = due.Add(time.Second)
 	for range 2 {
 		if err := a.processDueSnoozes(ctx); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if messageFolderID(t, a, ready) != archive {
-		t.Fatal("missing fallback kept the next batch from running")
+	if got := messageFolderID(t, a, ready); got != archive {
+		t.Fatal("unrestorable first batch blocked the next due reminder")
 	}
 	checkSnoozeCount(t, a, 50)
-	var wake, next, lease string
-	if err := a.db.QueryRow("SELECT wake_at,next_attempt_at,lease_until FROM message_snoozes WHERE message_id=?", blocked).Scan(&wake, &next, &lease); err != nil || wake != queueTimestamp(first) || next <= queueTimestamp(due) || lease != "" {
-		t.Fatalf("wake=%s next=%s lease=%s err=%v", wake, next, lease, err)
+	var wake, next string
+	if err := a.db.QueryRow("SELECT wake_at,next_attempt_at FROM message_snoozes WHERE message_id=?", first).Scan(&wake, &next); err != nil || wake != queueTimestamp(due) || next != queueTimestamp(now.Add(time.Minute)) {
+		t.Fatalf("wake=%q next=%q err=%v", wake, next, err)
 	}
-	if _, err := a.restoreSnooze(ctx, user.ID, blocked, time.Time{}); !errors.Is(err, errSnoozeFolder) {
-		t.Fatalf("missing fallback: %v", err)
-	}
-	restored := reconcileTestFolder(t, a, mb.ID, "Inbox", "")
-	a.setNow(func() time.Time { return due.Add(time.Minute) })
+	inbox = reconcileTestFolder(t, a, mb.ID, "Inbox", "")
+	now = now.Add(time.Minute)
 	if err := a.processDueSnoozes(ctx); err != nil {
 		t.Fatal(err)
 	}
 	checkSnoozeCount(t, a, 0)
-	if messageFolderID(t, a, blocked) != restored {
-		t.Fatal("did not retry after inbox recovery")
+	if got := messageFolderID(t, a, first); got != inbox {
+		t.Fatal("retry did not use the recreated Inbox")
 	}
 }

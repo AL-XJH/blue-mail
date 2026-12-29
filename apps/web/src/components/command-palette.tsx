@@ -57,7 +57,7 @@ export function CommandPalette({
     if (view || !singleKeys || shortcutBlocked(event)) return
     const input = mail?.searchInput?.current
     if (shortcut === "compose" && !mail?.onCompose) return
-    if (shortcut === "search" && (!input || event.repeat)) return
+    if (shortcut === "search" && !input) return
     event.preventDefault()
     if (event.repeat) return
     if (shortcut === "help") setView("help")
@@ -70,7 +70,6 @@ export function CommandPalette({
   // Radix handles initial focus. Switching views inside the same dialog
   // replaces the focused control, so focus the new view's first control.
   const previousView = React.useRef<typeof view>(null)
-  if (disabled && view) setView(null)
   React.useLayoutEffect(() => {
     if (previousView.current && view && previousView.current !== view) {
       dialog.current?.querySelector<HTMLElement>("input, button")?.focus()
@@ -292,6 +291,9 @@ function CommandSearch({
               <kbd className="ml-auto text-xs text-muted-foreground">
                 {entry.id === "compose" ? "C" : "?"}
               </kbd>
+            )}
+            {entry.id.startsWith("folder:") && (
+              <span className="ml-auto text-xs text-muted-foreground">文件夹</span>
             )}
           </Button>
         ))}

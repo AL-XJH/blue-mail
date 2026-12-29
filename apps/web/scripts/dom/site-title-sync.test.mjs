@@ -121,3 +121,18 @@ test("tab labels follow matched routes, never reflecting URL data or refetching 
   assert.equal(document.title, "[离线] Inbox")
   assert.equal(page.requests(), 0)
 })
+
+test("malformed cached site titles fall back without breaking global effects and recover on update", async (t) => {
+  const page = mount(t)
+  page.client.setQueryData(queryKey, { siteTitle: { toString: null } })
+  await page.render()
+  assert.equal(document.title, DEFAULT_SITE_TITLE)
+  for (const [siteTitle, expected] of [["   ", DEFAULT_SITE_TITLE], [42, DEFAULT_SITE_TITLE], ["  Demo   ", "Demo"]]) {
+    await act(async () => {
+      page.client.setQueryData(queryKey, { siteTitle })
+      await flush()
+    })
+    assert.equal(document.title, expected)
+  }
+  assert.equal(page.requests(), 0)
+})

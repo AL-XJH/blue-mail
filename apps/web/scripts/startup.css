@@ -2,6 +2,7 @@
 #bm-startup {
   --bm-pad: min(1rem, 4vmin);
   --bm-depth: hsl(222 32% 12% / 0.18);
+  --bm-glow: hsl(221 80% 46% / 0.24);
   position: fixed;
   inset: 0;
   display: grid;
@@ -25,6 +26,7 @@
 :where(.dark) #bm-startup {
   --bm-tile-end: #3156e8;
   --bm-depth: #0008;
+  --bm-glow: hsl(217 90% 58% / 0.32);
   --bm-accent: hsl(var(--brand, 217 91% 65%));
   background: hsl(var(--background, 224 24% 8.5%));
   color: hsl(var(--muted-foreground, 215 16% 70%));
@@ -40,28 +42,58 @@
   margin-inline: auto;
   width: min(3.5rem, 22vmin);
   height: auto;
-  border-radius: 28%;
+  border-radius: 29%;
   color: white;
   background:
     radial-gradient(ellipse 80% 70% at 0 0, #49c9ff, transparent),
     linear-gradient(145deg, #287dea, #155fea 48%, var(--bm-tile-end, #203bca));
   box-shadow:
-    inset 0 1px 1px #ffffff70,
-    inset 0 0 0 1px #ffffff24,
+    inset 0 1px 0 #ffffff66,
+    inset 0 0 0 1px #ffffff30,
     0 2px 4px -1px var(--bm-depth),
-    0 10px 18px -9px var(--bm-depth);
+    0 9px 18px -7px var(--bm-glow);
+}
+
+/* 先给加载文字留出实际行高，再把信封放进上方的空白。放大字号或
+   文字折行时，图标不能把中心行挤向底边。禁用脚本的提示单独排版。 */
+@media (scripting: enabled) {
+  #bm-startup {
+    grid-template-rows: minmax(0, 1fr) auto minmax(0, 1fr);
+  }
+
+  #bm-startup > div {
+    container: bm-logo / size;
+    place-self: stretch;
+    display: grid;
+    place-items: end center;
+  }
+
+  #bm-startup svg {
+    max-width: 100cqmin;
+  }
+}
+
+@container bm-logo (height < 18px) or (width < 18px) {
+  #bm-startup svg {
+    display: none;
+  }
 }
 
 /* 轨道和滑块叠放在第三行。仅慢启动时淡入，三次滑动后一起收起。 */
 @media (prefers-reduced-motion: no-preference) and (scripting: enabled) {
+  #bm-startup {
+    --bm-track: min(6rem, 48vmin, 70%);
+  }
+
   #bm-startup::before,
   #bm-startup::after {
     content: "";
     grid-area: 3 / 1;
     align-self: start;
     /* 小窗里跟随信封等比缩短，同时限制在安全区内。 */
-    width: min(6rem, 48vmin, 70%);
+    width: var(--bm-track);
     height: clamp(2px, 2.4vmin, 4px);
+    max-height: 100%;
     border-radius: 4px;
     background: var(--bm-accent, hsl(var(--brand, 221 83% 58%)));
     opacity: 0;
@@ -69,6 +101,8 @@
   }
 
   #bm-startup::after {
+    /* 用同一轨道宽度定位滑块，平移时两端保持圆弧。 */
+    width: calc(var(--bm-track) * 0.4);
     animation: bm-mail-loading 1.5s ease-in-out 0.4s 3;
   }
 }
@@ -82,14 +116,14 @@
 
 @keyframes bm-mail-loading {
   from {
-    transform: translateX(-42%) scaleX(0.16);
+    transform: translateX(-75%);
   }
-  50% {
+  30%,
+  70% {
     opacity: 1;
-    transform: scaleX(0.44);
   }
   to {
-    transform: translateX(42%) scaleX(0.16);
+    transform: translateX(75%);
   }
 }
 
@@ -105,6 +139,7 @@
 
 #bm-startup noscript span {
   display: inline-block;
+  max-width: 100%;
 }
 
 #bm-startup:has(noscript strong) {
@@ -119,14 +154,16 @@
 }
 
 /* 按扣除安全区后的空间和实际字号排版，放大文字时优先保留正文空间。 */
-@container bm-notice (min-width: 18rem) and (min-height: 14rem) {
+@container bm-notice (min-width: 14rem) and (min-height: 11.5rem) {
   #bm-startup > div {
     box-sizing: border-box;
     width: min(21rem, 100%);
-    padding: min(2.25rem, 10vh) min(1.5rem, 7vw);
+    padding: min(2.25rem, 10cqh) min(1.5rem, 7cqw);
     border: 1px solid var(--bm-border, hsl(var(--border, 215 20% 89%)));
-    border-radius: calc(var(--radius, 4px) + 0.5rem);
-    background: var(--bm-card, hsl(var(--card, 0 0% 100%)));
+    border-radius: calc(var(--radius, 4px) + 0.75rem);
+    background:
+      radial-gradient(ellipse 70% 60% at 50% 0, var(--bm-wash, #2563eb0d), transparent),
+      var(--bm-card, hsl(var(--card, 0 0% 100%)));
     box-shadow:
       0 2px 4px -3px var(--bm-depth),
       0 16px 36px -22px var(--bm-depth);
@@ -140,17 +177,31 @@
 }
 
 /* 宽高同时受限时，让提示优先占用空间，保留用户字号。 */
-@container bm-notice ((width < 12rem) and (height < 8rem)) or ((width < 16rem) and (height < 5rem)) {
+@container bm-notice ((width < 7rem) and (height < 11rem)) or ((width < 12rem) and (height < 8rem)) or ((width < 16rem) and (height < 5rem)) {
   #bm-startup svg {
     display: none;
   }
   #bm-startup noscript {
     display: block;
-    line-height: 1.25;
+    line-height: 1.2;
   }
   #bm-startup noscript strong {
-    margin-block: 0 0.25rem;
+    margin-block: 0 min(0.25rem, 3cqh);
     line-height: 1.2;
+  }
+}
+
+/* 标题至少保留根字号。极窄时先按单词边界折行，正文按整句平衡行宽。 */
+@container bm-notice (width < 6.25rem) {
+  #bm-startup noscript > span {
+    display: inline;
+  }
+}
+
+@container bm-notice (width < 7rem) or ((width < 12rem) and (height < 5.5rem)) {
+  #bm-startup noscript strong {
+    font-size: 1rem;
+    line-height: 1.15;
   }
 }
 
@@ -178,6 +229,8 @@
     --bm-border: hsl(224 16% 20%);
     --bm-tile-end: #3156e8;
     --bm-depth: #0008;
+    --bm-glow: hsl(217 90% 58% / 0.32);
+    --bm-wash: #609aff1a;
     color-scheme: dark;
     background: hsl(224 24% 8.5%);
     color: hsl(215 16% 70%);
@@ -200,6 +253,7 @@
     --bm-card: Canvas;
     --bm-border: CanvasText;
     --bm-depth: transparent;
+    --bm-wash: transparent;
     color: CanvasText;
     background: Canvas;
   }

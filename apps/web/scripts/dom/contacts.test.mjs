@@ -183,3 +183,68 @@ test("export requires a new review and note consent if the directory changes at 
   await click(button("下载 vCard (.vcf)"))
   assert.ok((await download.text()).includes("NOTE:confidential"))
 })
+
+test("CSV download respects selection, requires fresh note consent and escapes spreadsheet cells", async (t) => {
+  const { readContactFile } = await import("@/lib/profile-contact-import")
+  const root = createRoot(document.getElementById("root"))
+  t.after(async () => act(async () => root.unmount()))
+  let download, filename
+  t.mock.method(URL, "createObjectURL", (file) => {
+    download = file
+    return "blob:csv"
+  })
+  t.mock.method(window.HTMLAnchorElement.prototype, "click", function () {
+    filename = this.download
+  })
+  const selected = { name: '=1+1,"测试"', email: "+first@example.org", note: "@start\nnext,field" }
+  const render = (person) =>
+    act(async () =>
+      root.render(
+        createElement(ContactsSection, {
+          items: [
+            { id: "one", ...person },
+            { id: "two", email: "other@example.org", name: "Other" },
+          ],
+        })
+      )
+    )
+  const notes = () => document.querySelector("[role=dialog] [role=checkbox]")
+  const save = () => button("下载 CSV (.csv)")
+  await render(selected)
+  await click(document.querySelector('[role=checkbox][aria-label$="first@example.org"]'))
+  await click(button("导出已选"))
+  assert.ok(save())
+  await click(notes())
+  await render({ ...selected, note: "changed" })
+  assert.equal(save(), undefined)
+  await click(button("重新核对"))
+  await click(save())
+  assert.equal(filename, "blue-mail-contacts.csv")
+  assert.equal(download.type, "text/csv;charset=utf-8")
+  assert.deepEqual([...new Uint8Array(await download.slice(0, 3).arrayBuffer())], [239, 187, 191])
+  assert.equal(await download.text(), '姓名,邮箱\r\n"\'=1+1,""测试""","\'+first@example.org"\r\n')
+  const reimport = () => readContactFile(new File([download], filename))
+  assert.deepEqual(await reimport(), { items: [{ ...selected, note: "" }], skipped: 0 })
+  await render(selected)
+  await click(button("导出已选"))
+  await click(notes())
+  await click(save())
+  assert.ok((await download.text()).includes('"\'@start\r\nnext,field"'))
+  assert.deepEqual(await reimport(), { items: [selected], skipped: 0 })
+})
+
+test("CSV treats formula-like prefixes as text without losing apostrophes or changing unrelated columns", async () => {
+  const { contactsToCsv } = await import("@/lib/profile-contact-csv")
+  const { readContactFile } = await import("@/lib/profile-contact-import")
+  const read = (text) => readContactFile(new File([text], "contacts.csv"))
+  for (const prefix of ["=", "+", "-", "@", "＝", "＋", "－", "＠", "'", "'="]) {
+    const draft = { name: prefix + "sample", email: "-mail@example.org", note: prefix + "text" }
+    const content = contactsToCsv([draft], true)
+    assert.ok(
+      content.includes("\"'" + draft.name + '","\'-mail@example.org","\'' + draft.note + '"')
+    )
+    assert.deepEqual(await read(content), { items: [draft], skipped: 0 })
+  }
+  const thirdParty = await read("Email,Name\ntest@example.org,'=literal")
+  assert.equal(thirdParty.items[0].name, "'=literal")
+})

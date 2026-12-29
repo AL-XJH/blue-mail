@@ -62,6 +62,12 @@ func driveClientGeneration(clientID, secret string) string {
 // environment field is present, the environment owns this setting: a partial
 // environment is locked and unavailable, never a silent database fallback.
 func (a *App) backupDriveClient(ctx context.Context) (effectiveDriveClient, error) {
+	return a.backupDriveClientFrom(ctx, nil)
+}
+
+// A non-nil snapshot must contain all settings needed for the operation.
+// Never fall back to a newer database client if the row was absent.
+func (a *App) backupDriveClientFrom(ctx context.Context, snapshot map[string]string) (effectiveDriveClient, error) {
 	cfg := a.config()
 	id := strings.TrimSpace(cfg.BackupDriveClientID)
 	secret := strings.TrimSpace(cfg.BackupDriveClientSecret)
@@ -75,11 +81,20 @@ func (a *App) backupDriveClient(ctx context.Context) (effectiveDriveClient, erro
 		return effectiveDriveClient{Source: "none", Editable: true}, errBackupDriveClientUnavailable
 	}
 	var config backupDriveClientSecret
-	raw, err := a.backupRead(ctx, backupDriveClientSetting, &config)
+	var raw string
+	var err error
+	if snapshot == nil {
+		raw, err = a.backupRaw(ctx, backupDriveClientSetting)
+	} else {
+		var ok bool
+		if raw, ok = snapshot[backupDriveClientSetting]; !ok {
+			err = sql.ErrNoRows
+		}
+	}
 	if errors.Is(err, sql.ErrNoRows) {
 		return effectiveDriveClient{Source: "none", Editable: true, Revision: "0"}, nil
 	}
-	if err != nil || config.Version != 1 || !backupDriveClientIDPattern.MatchString(config.ClientID) || strings.TrimSpace(config.ClientSecret) == "" || config.ClientSecret != strings.TrimSpace(config.ClientSecret) || len(config.ClientSecret) > 4096 || strings.IndexFunc(config.ClientSecret, unicode.IsControl) >= 0 || !backupDriveClientGenerationPattern.MatchString(config.Generation) {
+	if err != nil || a.backupOpen(backupDriveClientSetting, raw, &config) != nil || config.Version != 1 || !backupDriveClientIDPattern.MatchString(config.ClientID) || strings.TrimSpace(config.ClientSecret) == "" || config.ClientSecret != strings.TrimSpace(config.ClientSecret) || len(config.ClientSecret) > 4096 || strings.IndexFunc(config.ClientSecret, unicode.IsControl) >= 0 || !backupDriveClientGenerationPattern.MatchString(config.Generation) {
 		current := effectiveDriveClient{Source: "database", Editable: true}
 		if raw != "" {
 			// Keep the damaged row addressable so an administrator can replace it
@@ -224,6 +239,7 @@ func (a *App) driveClientGenerationCurrent(ctx context.Context, generation strin
 // Load one client per request, even for a multi-destination job. The vault
 // revision does not change when the OAuth client rotates independently.
 type backupDriveGuard struct {
+	snapshot                  map[string]string
 	loaded                    bool
 	clientID, generation, raw string
 }
@@ -237,7 +253,7 @@ func (g *backupDriveGuard) accepts(ctx context.Context, a *App, record backupDes
 	}
 	if !g.loaded {
 		g.loaded = true
-		client, err := a.backupDriveClient(ctx)
+		client, err := a.backupDriveClientFrom(ctx, g.snapshot)
 		_, redirectErr := backupDriveRedirectURI(a.config().PublicBaseURL)
 		if err == nil && redirectErr == nil {
 			g.clientID, g.generation, g.raw = client.ClientID, client.Generation, client.raw

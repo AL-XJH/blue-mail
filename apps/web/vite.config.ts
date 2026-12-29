@@ -91,21 +91,6 @@ export default defineConfig({
             // 合并同一页面会一起请求的小模块。只收录列出的文件，防止把它们
             // 依赖的通用组件、React Query 或图标一起移入某个页面的分块。
             {
-              name: "query-hooks",
-              test: /[\\/]@tanstack[\\/](?:react-query|query-core)[\\/]/,
-              includeDependenciesRecursively: false,
-            },
-            {
-              name: "mail-validation",
-              test: /[\\/]src[\\/]lib[\\/](?:mail-validation|draft-identity)\.ts$/,
-              includeDependenciesRecursively: false,
-            },
-            {
-              name: "list-tools",
-              test: /[\\/]src[\\/]lib[\\/](?:clipboard|display-mode|display-preference|mail-storage|permissions|use-min-spin|use-debounced-value|command-palette)\.tsx?$/,
-              includeDependenciesRecursively: false,
-            },
-            {
               name: "form-fields",
               test: /[\\/]src[\\/]components[\\/]ui[\\/](?:input|password-input|label)\.tsx$/,
               includeDependenciesRecursively: false,
@@ -116,13 +101,8 @@ export default defineConfig({
               includeDependenciesRecursively: false,
             },
             {
-              name: "mail-reader-tools",
-              test: /[\\/]src[\\/]lib[\\/]mail-(?:format|search)\.ts$/,
-              includeDependenciesRecursively: false,
-            },
-            {
               name: "mail-state",
-              test: /[\\/]src[\\/]lib[\\/]mail-(?:selection|message-cache)\.ts$/,
+              test: /[\\/]src[\\/]lib[\\/]mail-(?:selection|message-cache|format)\.ts$/,
               includeDependenciesRecursively: false,
             },
             {
@@ -142,11 +122,11 @@ export default defineConfig({
             // 两者都无需为邮件列表下载整套图标。
             {
               name: "inbox-icons",
-              test: /[\\/]lucide-react[\\/]dist[\\/]esm[\\/]icons[\\/](?:inbox|search|send|star|paperclip)\.mjs$/,
+              test: /[\\/]lucide-react[\\/]dist[\\/]esm[\\/]icons[\\/](?:inbox|search|send|star)\.mjs$/,
             },
             {
               name: "action-icons",
-              test: /[\\/]lucide-react[\\/]dist[\\/]esm[\\/]icons[\\/](?:circle|copy|shield-check|mail-open|check|chevron-down)\.mjs$/,
+              test: /[\\/]lucide-react[\\/]dist[\\/]esm[\\/]icons[\\/](?:circle|copy|shield-check)\.mjs$/,
             },
             {
               name: "message-icons",

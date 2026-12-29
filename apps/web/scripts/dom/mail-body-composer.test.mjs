@@ -1,4 +1,5 @@
 import { test } from "node:test"
+import { registerHooks } from "node:module"
 import assert from "node:assert/strict"
 import { button, click } from "./setup.mjs"
 import { act, createElement } from "react"
@@ -269,6 +270,45 @@ test("composer previews exactly the selected local file without fetching or edit
   assert.equal(edit.mock.callCount(), 0)
 })
 
+test("local preview navigation distinguishes namesakes, releases images and ignores keys in search", async (t) => {
+  const fetch = t.mock.method(globalThis, "fetch", async () => assert.fail())
+  const revoke = t.mock.method(URL, "revokeObjectURL")
+  const edit = t.mock.fn()
+  const files = [
+    new File(["first"], "same.txt"),
+    new File(["icon"], "icon.svg", { type: "image/svg+xml" }),
+    new File(["third"], "same.txt"),
+    new File(["photo"], "photo.jpg"),
+  ]
+  const { rerender } = await mountComposer(t, { files, onUserEdit: edit })
+  await click(button("same.txt"))
+  const next = document.querySelector('[aria-label="下一个附件"]')
+  const right = (target, options = {}) => act(async () => {
+    target.dispatchEvent(new KeyboardEvent("keydown", {
+      key: "ArrowRight", bubbles: true, cancelable: true, ...options,
+    }))
+  })
+  await right(document.querySelector("input[type=search]"))
+  await right(next, { keyCode: 229 })
+  await right(next, { altKey: true })
+  assert.equal(document.querySelector("pre").textContent, "first")
+  await right(button("自动换行"))
+  assert.ok(document.activeElement === next)
+  assert.equal(document.querySelector("pre").textContent, "third")
+  await click(next)
+  const url = document.querySelector('img[alt="photo.jpg"]').src
+  await click(document.querySelector('[aria-label="上一个附件"]'))
+  assert.deepEqual(revoke.mock.calls.map((call) => call.arguments[0]), [url])
+  assert.equal(document.querySelector("pre").textContent, "third")
+  assert.equal(document.querySelector("a[download]"), null)
+  await rerender({ files: files.with(2, new File(["other"], "same.txt")) })
+  assert.equal(document.querySelector('[role="dialog"]'), null)
+  await rerender({ files })
+  assert.equal(document.querySelector('[role="dialog"]'), null)
+  assert.equal(fetch.mock.callCount(), 0)
+  assert.equal(edit.mock.callCount(), 0)
+})
+
 test("composer applies preview limits, rejects invalid PDFs and revokes local image URLs", async (t) => {
   const revoke = t.mock.method(URL, "revokeObjectURL")
   const create = t.mock.method(URL, "createObjectURL")
@@ -373,6 +413,71 @@ async function editTemplate(value) {
   })
 }
 
+test("template import failure keeps the editor and selection intact for retry", async (t) => {
+  let loads = 0
+  const hook = registerHooks({
+    resolve(specifier, context, next) {
+      if (specifier === "@/lib/compose-template-dialog" && ++loads === 1)
+        throw new Error("template chunk unavailable")
+      return next(specifier, context)
+    },
+  })
+  t.after(() => hook.deregister())
+  const { editor } = await mountComposer(t)
+  await act(async () => editor.commands.insertContentAt(9, " note"))
+  await act(async () => editor.commands.setTextSelection({ from: 10, to: 14 }))
+  assert.equal(loads, 0)
+  const trigger = document.querySelector('[aria-label="模板"]')
+  await click(trigger)
+  assert.match(document.querySelector('[role="alert"]').textContent, /模板加载失败/)
+  assert.equal(editor.getText(), "original note")
+  await click(button("重试"))
+  assert.equal(loads, 2)
+  await click(document.querySelector('[aria-label="会议纪要"]'))
+  await editTemplate("recovered")
+  await click(button("替换选中文本"))
+  assert.equal(editor.getText(), "original recovered")
+  await act(async () => editor.commands.undo())
+  assert.equal(editor.getText(), "original note")
+})
+
+test("template edits survive IME cancellation and accidental dismissals until explicitly discarded", async (t) => {
+  const edits = t.mock.fn()
+  const { editor } = await mountComposer(t, { onUserEdit: edits })
+  await click(document.querySelector('[aria-label="模板"]'))
+  await click(document.querySelector('[aria-label="确认收悉"]'))
+  const area = document.getElementById("compose-template-text")
+  const original = area.value
+  const escape = (options = {}) => act(async () => {
+    area.dispatchEvent(new KeyboardEvent("keydown", {
+      key: "Escape", bubbles: true, cancelable: true, ...options,
+    }))
+  })
+  await escape({ isComposing: true })
+  await escape({ keyCode: 229 })
+  assert.ok(area.isConnected)
+  await editTemplate("work in progress")
+  await escape()
+  assert.ok(button("放弃修改"))
+  await click(button("继续编辑"))
+  assert.equal(area.value, "work in progress")
+  assert.ok(document.activeElement === area)
+  await click(button("还原模板"))
+  await click(button("确认还原"))
+  assert.equal(area.value, original)
+  await editTemplate("temporary")
+  await editTemplate(original)
+  await click(button("返回列表"))
+  assert.ok(!area.isConnected)
+  await click(document.querySelector('[aria-label="跟进进度"]'))
+  await editTemplate("")
+  await click(button("关闭"))
+  await click(button("放弃修改"))
+  assert.equal(document.querySelector('[role="dialog"]'), null)
+  assert.equal(editor.getText(), "original")
+  assert.equal(edits.mock.callCount(), 0)
+})
+
 test("a reviewed template replaces only the original selection as literal text and undoes separately", async (t) => {
   const edits = t.mock.fn()
   const { editor } = await mountComposer(t, { defaultValue: "before old after", onUserEdit: edits })
@@ -423,4 +528,24 @@ test("templates inserted within a link keep surrounding links separate and undo 
   assert.equal(editor.getText(), "AplainB")
   await act(async () => editor.commands.undo())
   assert.equal(editor.getText(), "AB")
+})
+
+test("toolbar changes and attachment updates leave the editor configuration intact", async (t) => {
+  const { editor, rerender } = await mountComposer(t)
+  const configure = t.mock.method(editor, "setOptions")
+  const updated = t.mock.fn()
+  const edit = t.mock.fn()
+  const format = document.querySelector('[aria-label="格式"]')
+  await click(format)
+  await click(format)
+  await rerender({
+    files: [new File(["content"], "new.txt")],
+    onChange: updated,
+    onUserEdit: edit,
+  })
+  assert.equal(configure.mock.callCount(), 0)
+  assert.equal(document.querySelector(".ProseMirror").editor, editor)
+  await act(async () => editor.commands.insertContent("test"))
+  assert.equal(edit.mock.callCount(), 1)
+  assert.equal(updated.mock.calls.at(-1).arguments[0].text, "testoriginal")
 })

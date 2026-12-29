@@ -237,7 +237,7 @@ func (c Cell) decode(limit int, materialize bool) (any, error) {
 type Writer struct {
 	dst         io.Writer
 	digest      hash.Hash
-	header      Header
+	cells       []Cell
 	tables      map[string][]Column
 	limits      Limits
 	bytes, rows int64
@@ -248,7 +248,7 @@ func NewWriter(dst io.Writer, header Header, limits Limits) (*Writer, error) {
 	if dst == nil || !limits.valid() || header.Validate() != nil {
 		return nil, ErrInvalid
 	}
-	writer := &Writer{dst: dst, digest: sha256.New(), header: header, tables: baseColumns(header), limits: limits}
+	writer := &Writer{dst: dst, digest: sha256.New(), tables: baseColumns(header), limits: limits}
 	if err := writer.write(Record{Kind: "header", Header: &header}, true); err != nil {
 		return nil, err
 	}
@@ -284,6 +284,47 @@ func (w *Writer) Row(table string, values []Cell) error {
 	if w.closed || w.rows >= w.limits.MaxRows || validateRow(w.tables[table], values, w.limits.MaxCellBytes) != nil {
 		return ErrInvalid
 	}
+	return w.writeRow(table, values)
+}
+
+// SQLRow encodes base columns in header order directly from database/sql.
+// EncodeCell checks lengths and UTF-8 before encoding. Only Row, which takes
+// arbitrary pre-encoded cells, needs to decode base64 to validate the bytes.
+func (w *Writer) SQLRow(table string, values []any) error {
+	columns := w.tables[table]
+	if w.closed || w.rows >= w.limits.MaxRows || len(columns) == 0 || len(values) != len(columns) {
+		return ErrInvalid
+	}
+	if cap(w.cells) < len(values) {
+		w.cells = make([]Cell, len(values))
+	}
+	cells := w.cells[:len(values)]
+	defer clear(cells)
+	for i, v := range values {
+		if v == nil && !columns[i].Nullable {
+			return ErrInvalid
+		}
+		_, bytesValue := v.([]byte)
+		cell, err := EncodeCell(v, bytesValue && nativeColumnTextual(columns[i].Type), w.limits.MaxCellBytes)
+		if err != nil {
+			return err
+		}
+		// A driver can supply a time with an unrepresentable zone offset.
+		if cell.Kind == "time" {
+			if _, err := cell.decode(w.limits.MaxCellBytes, false); err != nil {
+				return err
+			}
+		}
+		cells[i] = cell
+	}
+	return w.writeRow(table, cells)
+}
+
+func nativeColumnTextual(kind string) bool {
+	return strings.Contains(kind, "char") || strings.Contains(kind, "text") || strings.Contains(kind, "json") || strings.Contains(kind, "enum") || strings.Contains(kind, "date") || strings.Contains(kind, "time")
+}
+
+func (w *Writer) writeRow(table string, values []Cell) error {
 	if err := w.write(Record{Kind: "row", Table: table, Values: values}, true); err != nil {
 		return err
 	}

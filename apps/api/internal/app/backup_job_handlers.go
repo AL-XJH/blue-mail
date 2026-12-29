@@ -378,9 +378,10 @@ func (a *App) handleListBackupUploads(w http.ResponseWriter, r *http.Request) {
 	for _, status := range backupHistoryStatuses {
 		statusCounts[status] = 0
 	}
+	var decoder backupRowDecoder
 	for _, v := range saved {
 		var job backupJob
-		if err := a.backupOpen(v.key, v.raw, &job); err != nil {
+		if err := decoder.open(a, v.key, v.raw, &job); err != nil {
 			unreadable++
 			continue
 		}

@@ -11,6 +11,7 @@ HTMLElement.prototype.scrollIntoView = () => {}
 globalThis.FormData = window.FormData
 const { MailboxesSection } = await import("@/components/admin-mailboxes")
 const { api } = await import("@/lib/api")
+const { adminApi } = await import("@/lib/admin-api")
 const { startAuthSession } = await import("@/lib/auth-session")
 after(() => window.close())
 
@@ -57,7 +58,7 @@ async function preview() {
   assert.ok(button("确认转移").closest("[role=dialog]").textContent.includes(target.email))
 }
 function List() {
-  const request = useQuery({ queryKey: directory, queryFn: ({ signal }) => api.mailboxes(signal) })
+  const request = useQuery({ queryKey: directory, queryFn: ({ signal }) => adminApi.mailboxes(signal) })
   return h(MailboxesSection, { mailboxes: request.data?.items ?? [], request })
 }
 async function setup(t, role = "admin") {
@@ -73,18 +74,18 @@ async function setup(t, role = "admin") {
   t.mock.method(api, "me", async () => ({
     user: { id: "viewer", role, permissions: ["admin.mailboxes.update"] },
   }))
-  const list = t.mock.method(api, "mailboxes", async () => ({ items: [{ ...mailbox }] }))
-  const users = t.mock.method(api, "users", async () => ({ items: [oldOwner, target] }))
-  t.mock.method(api, "domains", async () => ({ items: [domain] }))
-  const impact = t.mock.method(api, "mailboxTransferImpact", async () => ({
+  const list = t.mock.method(adminApi, "mailboxes", async () => ({ items: [{ ...mailbox }] }))
+  const users = t.mock.method(adminApi, "users", async () => ({ items: [oldOwner, target] }))
+  t.mock.method(adminApi, "domains", async () => ({ items: [domain] }))
+  const impact = t.mock.method(adminApi, "mailboxTransferImpact", async () => ({
     importedMessages: 1,
     externalAccounts: 2,
     scheduledSends: 3,
     activeShares: 0,
   }))
-  const update = t.mock.method(api, "updateMailbox", async (_, patch) => ({ ...mailbox, ...patch }))
-  const create = t.mock.method(api, "createMailbox", async () => mailbox)
-  const remove = t.mock.method(api, "deleteMailbox", async () => ({ ok: true }))
+  const update = t.mock.method(adminApi, "updateMailbox", async (_, patch) => ({ ...mailbox, ...patch }))
+  const create = t.mock.method(adminApi, "createMailbox", async () => mailbox)
+  const remove = t.mock.method(adminApi, "deleteMailbox", async () => ({ ok: true }))
   const show = (key) =>
     act(async () => root.render(h(QueryClientProvider, { client }, key && h(List, { key }))))
   await show("list")

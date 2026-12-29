@@ -101,28 +101,22 @@ func (a *App) dnsRecordsForContext(ctx context.Context, d *Domain) []DNSRecord {
 	)
 }
 
-// dmarcReportAddressContext 用请求的 ctx：这个函数在 DNS 记录生成路径上，
-// 客户端断开后不值得再占着一条查询。
+// The first lookup uses UNIQUE(domain_id,local_part). The fallback can stop
+// at the first active mailbox without sorting all addresses in the domain.
+const dmarcReportAddressSQL = `SELECT COALESCE(
+ (SELECT address FROM mailboxes WHERE domain_id=? AND local_part='postmaster' AND status='active'),
+ (SELECT address FROM mailboxes WHERE domain_id=? AND status='active' ORDER BY created_at LIMIT 1))`
+
 func (a *App) dmarcReportAddressContext(ctx context.Context, d *Domain) string {
-	name := strings.TrimSuffix(d.Name, ".")
-	rows, err := a.db.QueryContext(ctx, `SELECT address FROM mailboxes WHERE domain_id=? AND status='active' ORDER BY CASE WHEN local_part='postmaster' THEN 0 ELSE 1 END, created_at LIMIT 1`, d.ID)
-	if err == nil {
-		defer rows.Close()
-		if rows.Next() {
-			var address string
-			if rows.Scan(&address) == nil && strings.TrimSpace(address) != "" {
-				return strings.TrimSpace(address)
-			}
+	var address sql.NullString
+	if err := a.db.QueryRowContext(ctx, dmarcReportAddressSQL, d.ID, d.ID).Scan(&address); err != nil {
+		if a.log != nil {
+			a.log.Warn("failed to query dmarc report address", "domain", d.ID, "error", err)
 		}
-		// 游标中途出错时不能当成「没有可用邮箱」静默回退。
-		if err := rows.Err(); err != nil && a.log != nil {
-			a.log.Warn("failed to scan dmarc report address", "domain", d.ID, "error", err)
-		}
-	} else if a.log != nil {
-		// #43：查询失败不能无痕回退，至少留下日志供排查。
-		a.log.Warn("failed to query dmarc report address", "domain", d.ID, "error", err)
+	} else if value := strings.TrimSpace(address.String); address.Valid && value != "" {
+		return value
 	}
-	return "postmaster@" + name
+	return "postmaster@" + strings.TrimSuffix(d.Name, ".")
 }
 
 func checkDNS(ctx context.Context, d *Domain, host string) DNSCheckResult {

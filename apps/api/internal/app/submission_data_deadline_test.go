@@ -4,10 +4,13 @@ import (
 	"bufio"
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -125,5 +128,50 @@ func TestSubmissionSlowDataBodyOutlivesServerReadTimeout(t *testing.T) {
 	}
 	if !strings.Contains(body, "slow part two") {
 		t.Fatalf("stored body lost its tail: %q", body)
+	}
+}
+
+func TestSubmissionDataDeadlineDuringContinuousUpload(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		gap, total time.Duration
+		timeout    bool
+	}{
+		{"steady", 10 * time.Second, submissionDataTotalTimeout, false},
+		{"stalled", 2 * time.Minute, submissionDataTotalTimeout, true},
+		{"total", 10 * time.Second, 75 * time.Second, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				conn, peer := net.Pipe()
+				done := make(chan struct{})
+				defer func() { conn.Close(); <-done }()
+				const count = 20
+				chunk := strings.Repeat("x", 16<<10)
+				go func() {
+					defer close(done)
+					defer peer.Close()
+					for range count {
+						time.Sleep(tc.gap)
+						if _, err := io.WriteString(peer, chunk); err != nil {
+							return
+						}
+					}
+				}()
+				// go-smtp 会持续读取直到填满给定缓冲区或读到 DATA 结束符。
+				decoder := submissionReadFunc(func(p []byte) (int, error) { return io.ReadFull(conn, p) })
+				reader := submissionDeadlineReader{r: decoder, conn: conn, idle: submissionDataIdleTimeout, deadline: time.Now().Add(tc.total)}
+				buf := make([]byte, len(chunk)*count)
+				n, err := io.ReadFull(reader, buf)
+				if tc.timeout {
+					var timeout net.Error
+					if !errors.As(err, &timeout) || !timeout.Timeout() {
+						t.Fatalf("expected timeout after %d bytes, got %v", n, err)
+					}
+				} else if err != nil || string(buf[:n]) != strings.Repeat(chunk, count) {
+					t.Fatalf("steady upload stopped after %d bytes: %v", n, err)
+				}
+			})
+		})
 	}
 }

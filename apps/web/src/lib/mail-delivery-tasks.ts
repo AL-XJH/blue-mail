@@ -18,14 +18,12 @@ type DeliveryApi = {
 // 用户操作时的会话，避免直到恢复在线、真正开始请求时才读取当前账号。
 const batchSessions = new WeakMap<Task[], number>()
 
-export function canRunDeliveryTask(item: Task, action: DeliveryAction) {
-  if (action === "retry")
-    return item.status === "failed" && (!("retryable" in item) || item.retryable !== false)
-  return item.status === "failed" || item.status === (action === "cancel" ? "queued" : "pending")
-}
-
 export function eligibleDeliveryTasks<T extends Task>(items: T[], action: DeliveryAction) {
-  const eligible = items.filter((item) => canRunDeliveryTask(item, action))
+  const eligible = items.filter((item) => {
+    if (action === "retry")
+      return item.status === "failed" && (!("retryable" in item) || item.retryable !== false)
+    return item.status === "failed" || item.status === (action === "cancel" ? "queued" : "pending")
+  })
   batchSessions.set(eligible, authSessionGeneration())
   return eligible
 }

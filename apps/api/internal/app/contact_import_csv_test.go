@@ -188,7 +188,7 @@ func TestParseContactCSVSeparatorDeclaration(t *testing.T) {
 		"sep=,\nemail,name\na@example.org,Display Name\n",
 		"SEP=\t\nemail\tname\na@example.org\tDisplay Name\n",
 	} {
-		items, err := parseContactCSV(data)
+		items, err := new(contactImportSource).parseContactCSV(data)
 		if err != nil || len(items) != 1 || items[0].Email == nil || *items[0].Email != "a@example.org" || items[0].Name == nil || *items[0].Name != "Display Name" {
 			t.Errorf("parse %q: items=%+v err=%v", data, items, err)
 		}
@@ -199,7 +199,7 @@ func TestParseContactCSVSeparatorDeclaration(t *testing.T) {
 		"sep=|\nemail|name\na@example.org|Display Name\n",
 		"sep=,\n",
 	} {
-		if _, err := parseContactCSV(data); err == nil {
+		if _, err := new(contactImportSource).parseContactCSV(data); err == nil {
 			t.Errorf("expected rejection of %q", data)
 		}
 	}
@@ -251,6 +251,60 @@ func TestContactImportCSVThunderbirdEmailColumns(t *testing.T) {
 	for _, header := range []string{"Email,Primary Email", "Email 2,Secondary Email"} {
 		if code := client.do("POST", path, map[string]string{"csv": header + "\na@example.org,b@example.org\n"}, nil); code != 400 {
 			t.Errorf("conflicting columns %q status=%d", header, code)
+		}
+	}
+}
+
+func TestContactImportCSVOutlookLocalizedAddresses(t *testing.T) {
+	_, client, _ := newAdminPaginationTest(t)
+	const path = "/api/me/contacts"
+	const data = "电子邮件 2 地址,电子邮件2显示名称,电子邮件地址,电子邮件显示名称,电子邮件 3 地址,姓名,备注\r\n" +
+		"b@example.org,工作,a@example.org,家庭,c@example.org,,第一组\r\n" +
+		",,d@example.org,忽略,,指定姓名,第二组\r\n"
+	req := map[string]any{"csv": data, "dryRun": true}
+	var plan contactImportResult
+	if status := client.do("POST", path, req, &plan); status != 200 || plan.Created != 4 || plan.PreviewRevision == "" ||
+		!slices.Equal(plan.Emails, []string{"b@example.org", "a@example.org", "c@example.org", "d@example.org"}) ||
+		!slices.Equal(plan.SourceRecords, []int{2, 2, 2, 3}) {
+		t.Fatalf("preview status=%d plan=%+v", status, plan)
+	}
+	delete(req, "dryRun")
+	req["previewRevision"] = plan.PreviewRevision
+	req["csv"] = strings.Replace(data, "工作", "改名", 1)
+	if status := client.do("POST", path, req, nil); status != 409 {
+		t.Fatalf("changed address label status=%d", status)
+	}
+	req["csv"] = data
+	var result contactImportResult
+	if status := client.do("POST", path, req, &result); status != 200 || result.Created != 4 {
+		t.Fatalf("apply status=%d", status)
+	}
+	for _, csv := range []string{
+		"電子郵件地址;電子郵件 3 地址;電子郵件3顯示名稱;備註\n;e@example.org;友人;記錄\n",
+		"E-mail Address,E-mail Display Name,E-mail 2 Address,E-mail 2 Display Name\nf@example.org,Home,g@example.org,Office\n",
+	} {
+		if status := client.do("POST", path, map[string]string{"csv": csv}, nil); status != 200 {
+			t.Fatalf("import status=%d", status)
+		}
+	}
+	for _, csv := range []string{
+		"电子邮件 2 地址,Secondary Email\nh@example.org,i@example.org\n",
+		"电子邮件地址,电子邮件 3 地址\nh@example.org,invalid\n",
+		"電子郵件 2 顯示名稱,電子郵件 2 類型\nh@example.org,SMTP\n",
+	} {
+		if status := client.do("POST", path, map[string]string{"csv": csv}, nil); status != 400 {
+			t.Fatalf("invalid CSV status=%d", status)
+		}
+	}
+	var listed struct{ Items []Contact }
+	if status := client.do("GET", path+"?sortBy=email", nil, &listed); status != 200 || len(listed.Items) != 7 {
+		t.Fatalf("list status=%d count=%d", status, len(listed.Items))
+	}
+	for i, item := range listed.Items {
+		wantName := []string{"家庭", "工作", "c@example.org", "指定姓名", "友人", "Home", "Office"}[i]
+		wantNote := []string{"第一组", "第一组", "第一组", "第二组", "記錄", "", ""}[i]
+		if item.Name != wantName || item.Note != wantNote {
+			t.Errorf("contact %d got=%+v", i, item)
 		}
 	}
 }

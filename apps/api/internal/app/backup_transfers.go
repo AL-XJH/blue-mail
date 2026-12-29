@@ -103,7 +103,11 @@ func (s *backupTransferStore) Load(ctx context.Context, id string) (*storage.Che
 	if err != nil {
 		return nil, err
 	}
-	state, err := s.active(ctx, key)
+	keys := []string{key}
+	if !s.allowCancellation {
+		keys = append(keys, backupDestinationSetting, backupDriveClientSetting)
+	}
+	state, err := s.active(ctx, keys...)
 	if err != nil {
 		return nil, err
 	}
@@ -129,11 +133,10 @@ func (s *backupTransferStore) Load(ctx context.Context, id string) (*storage.Che
 	// new transfer. Credentials may have changed during staging or backoff.
 	// Cancellation cleanup reads old state and checks abort credentials itself.
 	if !s.allowCancellation {
-		if err := s.app.checkBackupTransferTarget(ctx, *target); err != nil {
+		if err := s.app.checkBackupTransferTarget(ctx, state, *target); err != nil {
 			return nil, err
 		}
-	}
-	if !state.registry.Active.Until.After(s.app.now()) {
+	} else if !state.registry.Active.Until.After(s.app.now()) {
 		return nil, errBackupConflict
 	}
 	if !found {

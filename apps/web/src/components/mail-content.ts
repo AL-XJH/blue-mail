@@ -1,5 +1,5 @@
 import DOMPurify from "dompurify"
-import { stripHtml } from "@/lib/mail-html-text"
+import { elementPlainText, stripHtml } from "@/lib/mail-html-text"
 import { mobileFlushSelectors, paddingNeedsMobileFlush } from "@/lib/mobile-padding"
 import { parseSrcset } from "@/lib/srcset"
 import { translateUiText, type Language } from "@/lib/language"
@@ -124,13 +124,12 @@ export function quotedHtmlComposerValue(
 // 否则收件人只能看到一串不可点的文本。
 const bareURLPattern = /https?:\/\/[^\s<>"']+/g
 
-function linkifyBareURLsInDocument(doc: Document, reader = false) {
+function linkifyBareURLsInDocument(doc: Document) {
   const walker = doc.createTreeWalker(doc.body, NodeFilter.SHOW_TEXT, {
     acceptNode(node) {
+      // 绝大多数文本不含链接。先排除它们，避免逐个向上查找祖先并保留节点引用。
+      if (!node.nodeValue?.includes("http")) return NodeFilter.FILTER_REJECT
       const parent = node.parentElement
-      // 只对连续长文本放宽最小列宽，普通状态列仍保留单词宽度。
-      if (reader && parent?.localName !== "style" && /[^\s\u200b]{32}/u.test(node.nodeValue || ""))
-        parent?.setAttribute("data-lq-wrap", "")
       if (!parent || parent.closest("a, style, script, textarea, pre, code")) {
         return NodeFilter.FILTER_REJECT
       }
@@ -144,13 +143,13 @@ function linkifyBareURLsInDocument(doc: Document, reader = false) {
     bareURLPattern.lastIndex = 0
     let match: RegExpExecArray | null
     let last = 0
-    let changed = false
-    const fragment = doc.createDocumentFragment()
+    let fragment: DocumentFragment | undefined
     while ((match = bareURLPattern.exec(text))) {
       let url = match[0]
       const trailing = url.match(/[).,;!?]+$/)
       if (trailing) url = url.slice(0, -trailing[0].length)
       if (!url) continue
+      fragment ??= doc.createDocumentFragment()
       const start = match.index
       const end = start + url.length
       if (start > last) fragment.append(text.slice(last, start))
@@ -161,9 +160,8 @@ function linkifyBareURLsInDocument(doc: Document, reader = false) {
       anchor.textContent = url
       fragment.append(anchor)
       last = end
-      changed = true
     }
-    if (!changed) continue
+    if (!fragment) continue
     if (last < text.length) fragment.append(text.slice(last))
     node.replaceWith(fragment)
   }
@@ -243,13 +241,6 @@ function normalizeMailFrameLayout(doc: Document) {
       }
     }
   }
-  // 宽幅图片缩小时解除内联固定高度。保留小图标、占位图和签名的指定高度。
-  for (const image of doc.images) {
-    const width = image.style.width || image.getAttribute("width") || ""
-    const pixels = /^(\d+(?:\.\d+)?)(?:px)?$/i.exec(width.trim())
-    if ((pixels && Number(pixels[1]) >= 160) || width.endsWith("%"))
-      image.setAttribute("data-lq-fluid-image", "")
-  }
   for (const el of Array.from(doc.querySelectorAll<HTMLElement>("[style]"))) {
     // 只按左右分量判断：`padding: 32px 16px` 的横向 16px 不该被清零。
     if (paddingNeedsMobileFlush(el.getAttribute("style") || "")) {
@@ -288,7 +279,7 @@ export function buildMailFrameSrcDoc(
   cidImages: Record<string, string> = {},
   allowRemoteImages = false
 ) {
-  const rawBody = bodyHtml.trim() ? bodyHtml : `<pre dir="auto">${escapeHtml(bodyText || "")}</pre>`
+  const rawBody = bodyHtml.trim() ? bodyHtml : `<pre>${escapeHtml(bodyText || "")}</pre>`
   const sanitized = DOMPurify.sanitize(rawBody, {
     ADD_ATTR: [
       "style",
@@ -303,10 +294,16 @@ export function buildMailFrameSrcDoc(
       "height",
     ],
     ADD_TAGS: ["html", "head", "body", "style", "center", "font"],
-    // 片段开头的样式也会进入 head。只取 body 会丢掉模板字体和响应式布局。
-    WHOLE_DOCUMENT: true,
+    WHOLE_DOCUMENT: /<html[\s>]/i.test(rawBody) || /<body[\s>]/i.test(rawBody),
   })
-  const doc = new DOMParser().parseFromString(sanitized, "text/html")
+  // 消毒只解析一次：折叠引用、改写 cid 图片、布局规范化都在同一份文档上完成，
+  // 长邮件打开时不再把整份正文重复解析四遍。
+  const wholeDocument = /<html[\s>]|<body[\s>]/i.test(sanitized)
+  // 片段包一层显式 body，保持 <style> 留在 body 里的旧行为。
+  const doc = new DOMParser().parseFromString(
+    wholeDocument ? sanitized : `<html><body>${sanitized}</body></html>`,
+    "text/html"
+  )
   foldMailQuotes(doc, language)
   rewriteCIDImages(doc, cidImages)
   normalizeMailFrameLayout(doc)
@@ -357,64 +354,6 @@ function ensureMailFrameHead(doc: Document) {
   return head
 }
 
-// 折叠引用只需要纯文本做分隔行判断，不必对每个节点都跑一遍
-// DOMPurify + DOMParser。这里直接在已解析的文档上取文本，换行规则与
-// stripHtml 对齐（<br> 和块级元素后补换行），并跳过消毒器会移除的脚本/样式。
-const plainTextBlockTags = new Set([
-  "P",
-  "DIV",
-  "BLOCKQUOTE",
-  "PRE",
-  "LI",
-  "TR",
-  "H1",
-  "H2",
-  "H3",
-  "H4",
-  "H5",
-  "H6",
-])
-
-function elementPlainText(root: Element) {
-  const parts: string[] = []
-  const walk = (node: Node) => {
-    if (node.nodeType === Node.TEXT_NODE) {
-      parts.push(node.nodeValue || "")
-      return
-    }
-    if (node.nodeType !== Node.ELEMENT_NODE) return
-    const element = node as Element
-    if (element.tagName === "BR") {
-      parts.push("\n")
-      return
-    }
-    if (element.tagName === "SCRIPT" || element.tagName === "STYLE") return
-    element.childNodes.forEach(walk)
-    if (plainTextBlockTags.has(element.tagName)) parts.push("\n")
-  }
-  walk(root)
-  return parts.join("").trim()
-}
-
-// 只在用户打开正文查找时提取 HTML 文本。使用净化后的惰性文档，绝不把邮件
-// 节点挂到主页面，也不依赖 iframe 的加载状态或远程图片设置。
-export function searchableMailHtml(html: string) {
-  const options = {
-    WHOLE_DOCUMENT: false,
-    RETURN_DOM: true,
-    FORBID_TAGS: ["style", "script", "template", "noscript"],
-  }
-  const clean: unknown = DOMPurify.sanitize(html, options)
-  const body =
-    typeof clean === "string" ? new DOMParser().parseFromString(clean, "text/html").body : clean
-  if (!(body instanceof Element)) return ""
-  body
-    .querySelectorAll("[hidden], style, script, template, noscript")
-    .forEach((node) => node.remove())
-  // 复制表格内容时保留列边界，避免相邻的金额和账号拼成一串数字。
-  body.querySelectorAll("td + td, th + td, td + th, th + th").forEach((cell) => cell.before("\t"))
-  return elementPlainText(body)
-}
 export const mailQuoteSelector = "details[data-mail-quoted-history]"
 
 // Only fold our own recognizable reply header, not arbitrary blockquotes (which
@@ -494,7 +433,7 @@ function foldMailQuotes(doc: Document, language: Language) {
     siblings.forEach((node) => node.remove())
     if (hasContentBefore(quote)) fold(quote)
   }
-  linkifyBareURLsInDocument(doc, true)
+  linkifyBareURLsInDocument(doc)
 }
 
 function rewriteCIDImages(doc: Document, sources: Record<string, string>) {
@@ -529,11 +468,7 @@ function rewriteCIDImages(doc: Document, sources: Record<string, string>) {
 
 function mailFrameBaseStyle() {
   return `<style>
-  html, body { margin: 0; padding: 0; }
-  html { background: #fff; color: #111827; }
-  :where(body, div, section, article, main, center, figure, blockquote, pre) { max-width: 100%; min-width: 0 !important; }
-  [data-lq-wrap] { overflow-wrap: anywhere; }
-  [data-lq-wrap]:is(td, th, a) { white-space: normal !important; }
+  html, body { margin: 0; padding: 0; background: #fff; color: #111827; }
   body {
     box-sizing: border-box;
     /* 不能写 anywhere：它会参与 min-content 计算，让邮件里的自动布局表格（GitHub
@@ -546,18 +481,18 @@ function mailFrameBaseStyle() {
     line-height: 1.5;
   }
   *, *::before, *::after { box-sizing: border-box; }
-  img { max-width: 100% !important; }
-  img[src][data-lq-fluid-image] { height: auto !important; }
+  img { max-width: 100%; height: auto; }
   /* 保留按钮、签名和正文表格的声明宽度，只限制超过阅读区的部分。 */
   table { max-width: 100% !important; }
   :where(table[data-lq-fixed-width]) { width: min(var(--lq-table-width), 100%); }
   table[data-lq-fixed-width] { min-width: 0 !important; }
-  td, th { max-width: 100% !important; min-width: 0 !important; }
+  td, th { max-width: 100% !important; }
+  tr, td, th { white-space: normal !important; }
   pre { white-space: pre-wrap; word-break: break-word; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
   a { color: #2563eb; }
   ::highlight(mail-find) { color: #422006; background-color: #fde68a; }
   ::highlight(mail-current) { color: #fff; background-color: #1d4ed8; }
-  blockquote { margin: 16px 0; padding-inline-start: 16px; border-inline-start: 3px solid #d1d5db; }
+  blockquote { margin: 16px 0; padding-left: 16px; border-left: 3px solid #d1d5db; color: #6b7280; }
   .mail-quoted-history { margin-top: 20px; }
   .mail-quoted-history > summary { cursor: pointer; color: #6b7280; font-size: 13px; }
   @media (max-width: 640px) {

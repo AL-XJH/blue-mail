@@ -3,9 +3,10 @@ import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { uiMessage, uiText, useLanguage as useUiLanguage } from "@/lib/language"
 import { toast } from "@/hooks/use-toast"
-import { useIsMutating, useMutation, useQueryClient } from "@tanstack/react-query"
-import { api, type MailTemplate } from "@/lib/api"
-import { authSessionGeneration, credentialMutationOptions } from "@/lib/auth-session"
+import { useIsMutating, useQueryClient } from "@tanstack/react-query"
+import { adminApi } from "@/lib/admin-api"
+import type { MailTemplate } from "@/lib/api-types"
+import { useSessionMutation } from "@/hooks/use-credential-mutation"
 import { refreshAfterWrite } from "@/lib/query-cache"
 import { ApiError, errorMessage } from "@/lib/ui-errors"
 import { Empty } from "@/components/admin-fields"
@@ -16,7 +17,7 @@ import { Label } from "@/components/ui/label"
 import { Textarea } from "@/components/ui/textarea"
 
 const templateKey = ["admin", "mail-templates"]
-type TemplateList = Awaited<ReturnType<typeof api.mailTemplates>>
+type TemplateList = Awaited<ReturnType<typeof adminApi.mailTemplates>>
 type TemplateWrite = { kind: "save" | "reset"; template: MailTemplate }
 
 const MailTemplatesPanel = React.memo(function MailTemplatesPanel({
@@ -47,18 +48,32 @@ const MailTemplatesPanel = React.memo(function MailTemplatesPanel({
   const busy = useIsMutating({ mutationKey: templateKey }) > 0
   const currentList = () => qc.getQueryState<TemplateList>(templateKey)
   const reload = () => void refreshAfterWrite(qc, templateKey)
-  const write = useMutation({
-    ...credentialMutationOptions,
+  function reviewed(template: MailTemplate) {
+    const state = currentList()
+    return (
+      state?.status === "success" &&
+      state.fetchStatus === "idle" &&
+      !state.isInvalidated &&
+      !!template.revision &&
+      state.data?.items.some((item) => item.key === template.key && item.revision === template.revision)
+    )
+  }
+  const write = useSessionMutation({
     mutationKey: templateKey,
-    onMutate: () => ({ generation: authSessionGeneration(), before: currentList() }),
-    mutationFn: ({ kind, template }: TemplateWrite) => {
+    onMutate: () => ({ before: currentList() }),
+    mutationFn: async ({ kind, template }: TemplateWrite) => {
+      // 点击后到请求派发前可能已刷新，不能用旧确认覆盖新版本。
+      if (!reviewed(template)) return null
       const { key, revision, subject, bodyText, bodyHtml } = template
       return kind === "reset"
-        ? api.resetMailTemplate(key, revision)
-        : api.updateMailTemplate(key, { revision, subject, bodyText, bodyHtml })
+        ? adminApi.resetMailTemplate(key, revision)
+        : adminApi.updateMailTemplate(key, { revision, subject, bodyText, bodyHtml })
     },
     onSettled: (saved, failure, { kind, template }, context) => {
-      if (!context || context.generation !== authSessionGeneration()) return
+      if (saved === null) {
+        toast({ title: uiText("邮件模板已更改，请核对最新版本"), variant: "destructive" })
+        return
+      }
       if (!saved) {
         if (
           !(failure instanceof ApiError) ||
@@ -77,7 +92,7 @@ const MailTemplatesPanel = React.memo(function MailTemplatesPanel({
       const state = currentList()
       if (
         state?.data &&
-        state === context.before &&
+        state === context?.before &&
         state.status === "success" &&
         state.fetchStatus === "idle" &&
         !state.isInvalidated &&
@@ -103,17 +118,6 @@ const MailTemplatesPanel = React.memo(function MailTemplatesPanel({
   function submit(kind: TemplateWrite["kind"], template: MailTemplate) {
     if (qc.isMutating({ mutationKey: templateKey }) || (kind === "reset" ? !canReset : !canUpdate))
       return
-    const state = currentList()
-    const current = state?.data?.items.find((item) => item.key === template.key)
-    if (
-      state?.status !== "success" ||
-      state.isInvalidated ||
-      !template.revision ||
-      current?.revision !== template.revision
-    ) {
-      toast({ title: uiText("邮件模板已更改，请核对最新版本"), variant: "destructive" })
-      return
-    }
     write.mutate({ kind, template })
   }
   React.useEffect(() => {

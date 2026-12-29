@@ -2,7 +2,8 @@ import * as React from "react"
 import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { useSearchParams } from "react-router-dom"
 import { Copy, RefreshCcw } from "lucide-react"
-import { api, type AdminDeliveryQueueItem } from "@/lib/api"
+import { adminApi } from "@/lib/admin-api"
+import type { AdminDeliveryQueueItem } from "@/lib/api-types"
 import { uiMessage, uiText, useLanguage as useUiLanguage } from "@/lib/language"
 import { authSessionGeneration, useAuthSession } from "@/lib/auth-session"
 import { refreshAfterWrite } from "@/lib/query-cache"
@@ -76,7 +77,7 @@ const label = (value: string) =>
 
 // 这些视图互斥。通知的自动重试任务属于 pending，发信的则属于 failed，
 // 不能再叠加默认的失败筛选。精确 ID 查询同样跨类型和状态检索。
-function queueFilter(view: string): Parameters<typeof api.adminDeliveryQueue>[0] {
+function queueFilter(view: string): Parameters<typeof adminApi.adminDeliveryQueue>[0] {
   switch (view) {
     case "scheduled":
     case "terminal":
@@ -309,7 +310,7 @@ function QueueView({ canUpdate, enabled, generation }: QueueProps & { generation
   const queryKey = ["admin", "delivery-queue", filter, page] as const
   const queue = useQuery({
     queryKey,
-    queryFn: ({ signal }) => api.adminDeliveryQueue({ ...filter, page, limit }, signal),
+    queryFn: ({ signal }) => adminApi.adminDeliveryQueue({ ...filter, page, limit }, signal),
     enabled,
     refetchInterval: enabled && isVisible && autoRefresh && !detail ? 15000 : false,
   })
@@ -346,7 +347,7 @@ function QueueView({ canUpdate, enabled, generation }: QueueProps & { generation
     mutationFn: ({ item, retry, session, key }: QueueWrite) => {
       if (session !== authSessionGeneration()) throw new ApiError(401, "unauthorized")
       // 自动刷新可以先更新缓存，随后 React 才收到通知。按提交时所在页核对任务及租约。
-      const state = qc.getQueryState<Awaited<ReturnType<typeof api.adminDeliveryQueue>>>(key)
+      const state = qc.getQueryState<Awaited<ReturnType<typeof adminApi.adminDeliveryQueue>>>(key)
       const current = state?.data?.items.find((row) => sameAttempt(row, item))
       if (
         !current ||
@@ -357,8 +358,8 @@ function QueueView({ canUpdate, enabled, generation }: QueueProps & { generation
       )
         throw new ApiError(409, "任务状态已变化，请刷新后重新核对。")
       return retry
-        ? api.retryAdminDeliveryQueue(item.queueType, item.id)
-        : api.cancelAdminDeliveryQueue(item.queueType, item.id)
+        ? adminApi.retryAdminDeliveryQueue(item.queueType, item.id)
+        : adminApi.cancelAdminDeliveryQueue(item.queueType, item.id)
     },
     onSettled: (_, error, { retry, item, session }) => {
       if (session !== authSessionGeneration()) return
@@ -651,18 +652,14 @@ function QueueView({ canUpdate, enabled, generation }: QueueProps & { generation
             </TableBody>
           </Table>
         )}
-        {(queue.isLoading || items.length === 0) && (
-          <div className="grid min-h-52">
-            {queue.isLoading ? (
-              <ListSkeleton />
-            ) : queue.isError ? (
-              <div role="alert" className="grid">
-                <Empty state="error" text={uiText("无法加载队列任务，请刷新重试")} />
-              </div>
-            ) : (
-              <Empty text={uiText(queueId ? "未找到该任务，请核对完整任务 ID" : "暂无队列任务")} />
-            )}
+        {queue.isLoading && <ListSkeleton />}
+        {!queue.isLoading && queue.isError && items.length === 0 && (
+          <div role="alert">
+            <Empty state="error" text={uiText("无法加载队列任务，请刷新重试")} />
           </div>
+        )}
+        {!queue.isLoading && !queue.isError && items.length === 0 && (
+          <Empty text={uiText(queueId ? "未找到该任务，请核对完整任务 ID" : "暂无队列任务")} />
         )}
         {lastPage !== undefined && total !== undefined && lastPage > 1 ? (
           <PaginationBar
@@ -683,7 +680,7 @@ function QueueView({ canUpdate, enabled, generation }: QueueProps & { generation
             >
               {uiText("上一页")}
             </Button>
-            <span className="text-center text-xs tabular-nums text-muted-foreground sm:min-w-28">
+            <span className="text-xs tabular-nums text-muted-foreground">
               {lastPage === undefined
                 ? uiText("第 {0} 页", [page])
                 : uiText("共 {0} 条，第 {1}/{2} 页", [total, page, lastPage])}

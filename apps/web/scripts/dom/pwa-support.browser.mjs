@@ -6,6 +6,23 @@ import { preview } from "vite"
 
 const { chromium } = createRequire(import.meta.url)("playwright-core")
 
+async function checkToolbar(page) {
+  const [toolbar, surface] = await page.evaluate(async () => {
+    await Promise.all(document.body.getAnimations().map((animation) => animation.finished))
+    const active = Array.from(document.head.querySelectorAll('meta[name="theme-color"]'))
+      .filter((meta) => matchMedia(meta.media).matches)
+    if (active.length !== 1) throw new Error("expected a single toolbar color")
+    const probe = document.createElement("span")
+    probe.style.backgroundColor = active[0].content
+    document.body.append(probe)
+    const color = getComputedStyle(probe).backgroundColor
+    probe.remove()
+    return [color, getComputedStyle(document.body).backgroundColor]
+  })
+  assert.equal(toolbar, surface)
+  return toolbar
+}
+
 test(
   "the production app exposes install icons, recovers the same offline route and stores no pages",
   { timeout: 45000 },
@@ -22,6 +39,13 @@ test(
     await page.goto(url)
     const manifest = page.locator('head link[rel="manifest"]')
     await manifest.waitFor({ state: "attached" })
+    await page.locator('head meta[name="theme-color"]').waitFor({ state: "attached" })
+    const initial = await checkToolbar(page)
+    await page.evaluate(() => { document.documentElement.dataset.palette = "rose" })
+    const rose = await checkToolbar(page)
+    assert.notEqual(rose, initial)
+    await page.evaluate(() => { document.documentElement.classList.add("dark") })
+    assert.notEqual(await checkToolbar(page), rose)
     const result = await page.evaluate(async () => {
       const link = document.querySelector('link[rel="manifest"]')
       const config = await (await fetch(link.href)).json()
@@ -57,6 +81,7 @@ test(
     const surfaces = new Set()
     for (const colorScheme of ["light", "dark"]) {
       await page.emulateMedia({ colorScheme })
+      await checkToolbar(page)
       surfaces.add(
         await page.locator("main").evaluate((el) => getComputedStyle(el).backgroundColor)
       )
@@ -64,14 +89,24 @@ test(
         await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
         true
       )
-      for (const control of [reload, page.locator("label")]) {
+      const option = page.locator("label")
+      const readOption = () => option.evaluate(async (node) => {
+        await Promise.all(node.getAnimations().map((animation) => animation.finished))
+        return getComputedStyle(node).borderTopColor
+      })
+      const initial = await readOption()
+      await retry.check()
+      assert.notEqual(await readOption(), initial)
+      await retry.uncheck()
+      assert.equal(await readOption(), initial)
+      for (const control of [reload, option]) {
         const { x, y, width, height } = await control.boundingBox()
         assert.ok(height >= 44 && x >= 0 && x + width <= 320 && y >= 0 && y + height <= 568)
       }
     }
     assert.equal(surfaces.size, 2)
     for (const control of [reload, retry]) {
-      await page.keyboard.press("Tab")
+      await page.keyboard.press(control === reload ? "Shift+Tab" : "Tab")
       assert.ok(
         await control.evaluate(
           (el) => el.matches(":focus-visible") && parseFloat(getComputedStyle(el).outlineWidth) >= 2
@@ -80,8 +115,10 @@ test(
     }
     await retry.check()
     await retry.uncheck()
+    await retry.focus()
     await context.setOffline(false)
     await page.getByRole("status").filter({ hasText: "设备已联网" }).waitFor()
+    assert.ok(await reload.evaluate((el) => el === document.activeElement))
     await reload.click()
     await manifest.waitFor({ state: "attached" })
     assert.equal(page.url(), url)
@@ -91,12 +128,7 @@ test(
     await context.setOffline(false)
     await manifest.waitFor({ state: "attached" })
     assert.equal(page.url(), url)
-    const cached = await page.evaluate(async () => {
-      const names = await caches.keys()
-      const requests = await (await caches.open(names[0])).keys()
-      return requests.map(({ url }) => url).sort()
-    })
-    assert.deepEqual(cached, ["apple-touch-icon.png", "icon-192.png", "icon-512.png", "manifest.webmanifest", "maskable-512.png", "offline.html", "offline.js", "pwa-192.png", "pwa-512.png"].map(name => new URL("/" + name, url).href))
+    assert.deepEqual(await page.evaluate(() => caches.keys()), [])
   }
 )
 
@@ -111,19 +143,43 @@ test("a failed lazy route reloads its deep link once only after explicit offline
   const url = new URL("/login?next=/profile#return", server.resolvedUrls.local[0]).href
   await context.route("**/api/**", (route) => route.fulfill({ json: {} }))
   let attempts = 0
-  await context.route("**/assets/login-*.js", (route) => {
-    attempts++
-    return attempts === 1 ? route.abort("internetdisconnected") : route.continue()
+  const pending = Promise.withResolvers()
+  await context.route("**/assets/login-*.js", async (route) => {
+    if (++attempts > 1) return route.continue()
+    await pending.promise
+    await route.abort("internetdisconnected")
   })
-  await page.goto(url)
+  await page.goto(url, { waitUntil: "domcontentloaded" })
+  const loading = page.getByRole("status").filter({ hasText: "加载中" })
+  const track = loading.locator(".route-loading-track")
+  const animation = () => track.evaluate((el) => getComputedStyle(el, "::before").animationName)
+  assert.equal(await animation(), "route-loading")
+  await page.emulateMedia({ reducedMotion: "reduce" })
+  assert.equal(await animation(), "none")
+  await page.emulateMedia({ reducedMotion: "no-preference", forcedColors: "active" })
+  assert.equal(await animation(), "none")
+  assert.equal(await track.evaluate((el) => getComputedStyle(el).borderTopStyle), "dotted")
+  await page.emulateMedia({ forcedColors: "none" })
+  await page.locator("html").evaluate((el) => { el.dataset.motion = "reduce" })
+  assert.equal(await animation(), "none")
+  pending.resolve()
   const manual = page.getByRole("heading", { name: "页面资源加载失败，请重新加载" })
   await manual.waitFor()
   const retry = page.getByRole("checkbox", { name: "联网后自动重试一次" })
   await context.setOffline(true)
+  const label = page.locator("label")
+  await retry.hover()
+  const bounds = await label.boundingBox()
+  const fill = () => label.evaluate((node) => getComputedStyle(node).backgroundColor)
+  const idle = await fill()
   await retry.check()
+  assert.notEqual(await fill(), idle)
+  assert.deepEqual(await label.boundingBox(), bounds)
   await retry.uncheck()
+  await retry.focus()
   await context.setOffline(false)
   await manual.waitFor()
+  assert.ok(await page.getByRole("button", { name: "重新加载" }).evaluate((el) => el === document.activeElement))
   assert.equal(attempts, 1)
   await context.setOffline(true)
   await retry.waitFor()

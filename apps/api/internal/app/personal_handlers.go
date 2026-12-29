@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/hex"
@@ -16,6 +17,7 @@ import (
 	"sync/atomic"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/go-chi/chi/v5"
 )
@@ -109,7 +111,8 @@ func (a *App) handleApplyMailbox(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusInternalServerError, "failed to load user")
 		return
 	}
-	if _, ok := a.requireSessionTx(w, r, tx, user.ID); !ok {
+	session, ok := a.requireLockedSessionTx(w, r, tx, user.ID)
+	if !ok {
 		return
 	}
 	if err := a.attachUserGrants(ctx, tx, fresh); err != nil {
@@ -161,13 +164,12 @@ func (a *App) handleApplyMailbox(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusInternalServerError, "failed to create mailbox")
 		return
 	}
-	if err := tx.Commit(); err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to create mailbox")
-		return
-	}
-	mailbox, err := a.mailboxByID(r.Context(), mailboxID)
+	mailbox, err := createdMailboxTx(ctx, tx, Mailbox{ID: mailboxID, UserID: user.ID, DomainID: domainID, LocalPart: localPart, DisplayName: displayName, QuotaMB: 1024})
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to load mailbox")
+		return
+	}
+	if !a.commitSessionWrite(w, tx, session, "failed to create mailbox") {
 		return
 	}
 	respondJSON(w, http.StatusCreated, mailbox)
@@ -234,12 +236,27 @@ func validContactRevision(value string) bool {
 func (a *App) handleListContacts(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	user := currentUser(r)
-	page, err := parseAdminListParams(r, "hasNote", "sortBy", "sortOrder", "includeRevision")
+	page, err := parseAdminListParams(r, "hasNote", "sortBy", "sortOrder", "includeRevision", "format", "includeNotes")
 	if err != nil {
 		badRequest(w, err)
 		return
 	}
+	format := page.values.Get("format")
+	vcard := format == "vcard"
+	if !vcard && format != "" && format != "json" {
+		badRequest(w, errors.New("format must be json or vcard"))
+		return
+	}
+	notes := page.values.Get("includeNotes")
+	if page.values.Has("includeNotes") && (!vcard || (notes != "true" && notes != "false")) {
+		badRequest(w, errors.New("includeNotes requires vcard format and must be true or false"))
+		return
+	}
 	withRevision := page.values.Get("includeRevision") == "true"
+	if vcard && withRevision {
+		badRequest(w, errors.New("includeRevision requires json format"))
+		return
+	}
 	if page.values.Has("includeRevision") && !withRevision && page.values.Get("includeRevision") != "false" {
 		badRequest(w, errors.New("includeRevision must be true or false"))
 		return
@@ -249,7 +266,15 @@ func (a *App) handleListContacts(w http.ResponseWriter, r *http.Request) {
 		badRequest(w, errors.New("search query is too long"))
 		return
 	}
-	query := contactSelect
+	projection := contactColumns
+	if vcard {
+		// A note may still participate in filtering without being exported.
+		projection = "SELECT name,email,''"
+		if notes == "true" {
+			projection = "SELECT name,email,note"
+		}
+	}
+	query := contactSource
 	args := []any{user.ID}
 	if q != "" {
 		like := "%" + strings.NewReplacer("!", "!!", "%", "!%", "_", "!_").Replace(q) + "%"
@@ -275,17 +300,25 @@ func (a *App) handleListContacts(w http.ResponseWriter, r *http.Request) {
 		badRequest(w, errors.New("sortOrder must be asc or desc"))
 		return
 	}
+	var orderBy string
 	switch page.values.Get("sortBy") {
 	case "", "name":
-		query += " ORDER BY LOWER(name)" + order + ",LOWER(email)" + order + ",id" + order
+		orderBy = " ORDER BY LOWER(name)" + order + ",LOWER(email)" + order + ",id" + order
 	case "email":
-		query += " ORDER BY LOWER(email)" + order + ",id" + order
+		orderBy = " ORDER BY LOWER(email)" + order + ",id" + order
 	default:
 		badRequest(w, errors.New("sortBy must be name or email"))
 		return
 	}
 	// The composer reads the full address book unless pagination is requested.
-	query, args = page.pageSQL(query, args)
+	query, args = page.pageSQL(query+orderBy, args)
+	if page.limit > 0 && (!vcard || notes == "true") && a.config().DBDriver == databaseDriverSQLite {
+		// Keep notes out of SQLite's temporary sort, including rows skipped
+		// by OFFSET. Fetch only the user-scoped page via rowid within this
+		// statement. IN does not preserve the order of the selected rows.
+		query = " FROM contacts WHERE rowid IN (SELECT rowid" + query + ")" + orderBy
+	}
+	query = projection + query
 	rows, err := a.db.QueryContext(r.Context(), query, args...)
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to load contacts")
@@ -293,7 +326,22 @@ func (a *App) handleListContacts(w http.ResponseWriter, r *http.Request) {
 	}
 	defer rows.Close()
 	items := []contactView{}
+	var download bytes.Buffer
+	scanned := 0
 	for rows.Next() {
+		if vcard {
+			scanned++
+			// The extra row only signals the next page.
+			if page.limit == 0 || scanned <= page.limit {
+				var item Contact
+				if err := rows.Scan(&item.Name, &item.Email, &item.Note); err != nil {
+					respondError(w, http.StatusInternalServerError, "failed to scan contacts")
+					return
+				}
+				writeContactVCard(&download, item, notes == "true")
+			}
+			continue
+		}
 		item, err := scanContact(rows)
 		if err != nil {
 			respondError(w, http.StatusInternalServerError, "failed to scan contacts")
@@ -309,11 +357,70 @@ func (a *App) handleListContacts(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusInternalServerError, "failed to load items")
 		return
 	}
+	if vcard {
+		// Do not send a partial address book on a scan error.
+		writeAttachmentHeaders(w, "text/vcard", "blue-mail-contacts.vcf", int64(download.Len()))
+		if page.limit > 0 {
+			w.Header().Set("X-BlueMail-Has-More", strconv.FormatBool(scanned > page.limit))
+		}
+		_, _ = download.WriteTo(w)
+		return
+	}
 	if page.limit > 0 {
 		respondAdminPage(w, items, page.limit)
 		return
 	}
 	respondJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+// Match the web export. RFC 6350 folds physical lines at 75 octets,
+// including the continuation space, without splitting UTF-8 characters.
+func writeContactVCard(out *bytes.Buffer, item Contact, includeNotes bool) {
+	property := func(key, value string) {
+		out.WriteString(key)
+		out.WriteByte(':')
+		width := len(key) + 1
+		value = strings.ReplaceAll(value, "\r\n", "\n")
+		for _, ch := range value {
+			var escape string
+			switch ch {
+			case '\\', ',', ';':
+				escape = "\\" + string(ch)
+			case '\r', '\n', '\u2028', '\u2029':
+				escape = "\\n"
+			default:
+				if ch != '\t' && unicode.IsControl(ch) {
+					continue
+				}
+			}
+			size := len(escape)
+			if size == 0 {
+				size = utf8.RuneLen(ch)
+			}
+			if width+size > 75 {
+				out.WriteString("\r\n ")
+				width = 1
+			}
+			if escape != "" {
+				out.WriteString(escape)
+			} else {
+				out.WriteRune(ch)
+			}
+			width += size
+		}
+		out.WriteString("\r\n")
+	}
+	out.WriteString("BEGIN:VCARD\r\nVERSION:4.0\r\n")
+	name := item.Name
+	if name == "" {
+		name = item.Email
+	}
+	property("FN", name)
+	property("EMAIL", item.Email)
+	if includeNotes && item.Note != "" {
+		property("NOTE", item.Note)
+	}
+	out.WriteString("END:VCARD\r\n")
 }
 
 type contactFields struct {
@@ -371,7 +478,11 @@ func (f contactFields) apply(item Contact) (Contact, error) {
 	return item, nil
 }
 
-const contactSelect = "SELECT id,user_id,name,email,note,created_at FROM contacts WHERE user_id=?"
+const (
+	contactColumns = "SELECT id,user_id,name,email,note,created_at"
+	contactSource  = " FROM contacts WHERE user_id=?"
+	contactSelect  = contactColumns + contactSource
+)
 const contactInsert = "INSERT INTO contacts(id,user_id,name,email,note,created_at,updated_at) VALUES "
 const contactValues = "(?,?,?,?,?,?,?)"
 
@@ -411,7 +522,7 @@ func (a *App) handleCreateContact(w http.ResponseWriter, r *http.Request) {
 		badRequest(w, err)
 		return
 	}
-	if req.PreviewRevision != nil || req.VCard != nil || req.CSV != nil || req.Items != nil || req.OnConflict != "" || req.DryRun != nil {
+	if req.PreviewRevision != nil || req.VCard != nil || req.CSV != nil || req.Items != nil || req.OnConflict != "" || req.OnDuplicate != "" || req.DryRun != nil || req.SkipMissingEmail != nil {
 		if req.ID != nil || req.Revision != nil || req.CreateOnly != nil || req.contactFields != (contactFields{}) {
 			badRequest(w, errors.New("cannot combine contact import and single save"))
 			return
@@ -1165,7 +1276,7 @@ func (a *App) mailStatsSummary(ctx context.Context, userID, mailboxID string) (M
  FROM owned mb CROSS JOIN (SELECT COUNT(*) AS total,
  COALESCE(SUM(CASE WHEN m.is_read=0 THEN 1 ELSE 0 END),0) AS unread,
  COALESCE(SUM(m.size_bytes),0) AS bytes
- FROM messages m WHERE m.mailbox_id=(SELECT id FROM owned) AND `+a.localStatsMessageSQL()+`) mc`, mailboxID, userID).
+ FROM messages m WHERE m.mailbox_id=(SELECT id FROM owned) AND `+localStatsMessage+`) mc`, mailboxID, userID).
 		Scan(&quotaMB, &out.TotalMessages, &out.UnreadMessages, &out.StarredMessages, &out.StorageBytes)
 	if err != nil {
 		return out, err
@@ -1194,74 +1305,110 @@ func (a *App) handleMailStatsSummary(w http.ResponseWriter, r *http.Request) {
 	respondJSON(w, http.StatusOK, out)
 }
 
+// Use the same grouped local messages for the totals and the visible folder
+// rows. A message can have no folder or be in a hidden IMAP folder, so summing
+// only the displayed rows would undercount it. Empty folders still need a row.
+func (a *App) loadProfileFolderStats(ctx context.Context, userID, mailboxID string, empty bool, stats *MailStats) error {
+	scope, key := " IN (SELECT id FROM mailboxes WHERE user_id=?)", userID
+	stars := "SUM(CASE WHEN m.is_starred=1 THEN 1 ELSE 0 END)"
+	if mailboxID != "" {
+		scope, key = "=?", mailboxID
+		// The single-mailbox star count also includes imported messages.
+		stars = "0"
+	}
+	const position = "CASE f.role WHEN 'inbox' THEN 1 WHEN 'sent' THEN 2 WHEN 'drafts' THEN 3 WHEN 'archive' THEN 4 WHEN 'spam' THEN 5 WHEN 'trash' THEN 6 ELSE 99 END"
+	visible := "f.mailbox_id" + scope + " AND NOT EXISTS (SELECT 1 FROM external_imap_folder_states efs WHERE efs.local_folder_id=f.id)"
+	var rows *sql.Rows
+	var err error
+	if empty {
+		// An indexed existence check in the ownership query lets empty mailboxes
+		// skip preparing and materializing both aggregates.
+		rows, err = a.db.QueryContext(ctx, "SELECT "+position+",f.name,f.role,0,0,0,0 FROM folders f WHERE "+visible+" ORDER BY 1", key)
+	} else {
+		rows, err = a.db.QueryContext(ctx, `WITH grouped AS (
+ SELECT m.mailbox_id,m.folder_id,COUNT(*) AS total,
+ SUM(CASE WHEN m.is_read=0 THEN 1 ELSE 0 END) AS unread,SUM(m.size_bytes) AS bytes,
+ `+stars+` AS starred FROM messages m WHERE m.mailbox_id`+scope+" AND "+localStatsMessage+`
+ GROUP BY m.mailbox_id,m.folder_id
+ ) SELECT 0 AS position_key,'','',COALESCE(SUM(total),0),COALESCE(SUM(unread),0),COALESCE(SUM(bytes),0),COALESCE(SUM(starred),0) FROM grouped
+ UNION ALL
+ SELECT `+position+`,
+ f.name,f.role,COALESCE(mc.total,0),COALESCE(mc.unread,0),COALESCE(mc.bytes,0),0
+ FROM folders f LEFT JOIN grouped mc ON mc.mailbox_id=f.mailbox_id AND mc.folder_id=f.id
+ WHERE `+visible+`
+ ORDER BY position_key`, key, key)
+	}
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var item MailStatsFolderCount
+		var position int
+		var starred int64
+		if err := rows.Scan(&position, &item.Folder, &item.Role, &item.Count, &item.Unread, &item.Bytes, &starred); err != nil {
+			return err
+		}
+		if position == 0 {
+			stats.TotalMessages, stats.UnreadMessages, stats.StorageBytes = item.Count, item.Unread, item.Bytes
+			if mailboxID == "" {
+				stats.StarredMessages = starred
+			}
+		} else {
+			stats.ByFolder = append(stats.ByFolder, item)
+		}
+	}
+	return rows.Err()
+}
+
 func (a *App) handleMailStats(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	userID := currentUser(r).ID
 	mailboxID := strings.TrimSpace(r.URL.Query().Get("mailboxId"))
-	summary, err := a.mailStatsSummary(ctx, userID, mailboxID)
-	if err != nil {
-		respondMailStatsError(w, err)
+	stats := MailStats{ByFolder: []MailStatsFolderCount{}}
+	empty := false
+	if mailboxID != "" {
+		// Check ownership before loading any details. The attachment aggregate
+		// must return zeroes for an empty mailbox and no row for a foreign one.
+		var quotaMB int64
+		err := a.db.QueryRowContext(ctx, `WITH owned AS (
+ SELECT mb.id,mb.quota_mb FROM mailboxes mb JOIN domains d ON d.id=mb.domain_id
+ WHERE mb.id=? AND mb.user_id=? AND mb.status='active' AND d.status='active'
+ ) SELECT mb.quota_mb,(SELECT COUNT(*) FROM messages s WHERE s.mailbox_id=mb.id AND s.is_starred=1),att.total,att.bytes,
+ NOT EXISTS (SELECT 1 FROM messages m WHERE m.mailbox_id=mb.id)
+ FROM owned mb CROSS JOIN (SELECT COUNT(*) AS total,COALESCE(SUM(a.size_bytes),0) AS bytes
+ FROM attachments a JOIN messages m ON m.id=a.message_id
+ WHERE m.mailbox_id=(SELECT id FROM owned) AND `+localStatsMessage+`) att`, mailboxID, userID).Scan(&quotaMB, &stats.StarredMessages, &stats.AttachmentCount, &stats.AttachmentBytes, &empty)
+		if err != nil {
+			respondMailStatsError(w, err)
+			return
+		}
+		stats.QuotaBytes = quotaMB * 1024 * 1024
+	} else {
+		err := a.db.QueryRowContext(ctx, `SELECT COUNT(*),COALESCE(SUM(a.size_bytes),0),
+ (SELECT COUNT(*) FROM spam_interceptions WHERE user_id=?)
+ FROM attachments a JOIN messages m ON m.id=a.message_id JOIN mailboxes mb ON mb.id=m.mailbox_id
+ WHERE mb.user_id=? AND `+localStatsMessage, userID, userID).Scan(&stats.AttachmentCount, &stats.AttachmentBytes, &stats.AutoSpamCount)
+		if err != nil {
+			respondMailStatsError(w, err)
+			return
+		}
+	}
+	if err := a.loadProfileFolderStats(ctx, userID, mailboxID, empty, &stats); err != nil {
+		respondError(w, http.StatusInternalServerError, "failed to load folder stats")
 		return
 	}
-	stats := MailStats{
-		TotalMessages: summary.TotalMessages, UnreadMessages: summary.UnreadMessages,
-		StarredMessages: summary.StarredMessages, StorageBytes: summary.StorageBytes,
-		QuotaBytes: summary.QuotaBytes, QuotaUsedPct: summary.QuotaUsedPct,
-		ByFolder: []MailStatsFolderCount{},
-	}
-	// 垃圾判定次数来自独立明细，邮件删除后仍保留。
 	if mailboxID != "" {
-		stats.AttachmentCount, stats.AttachmentBytes, err = a.loadMailboxAttachmentTotals(ctx, mailboxID)
-		if err != nil {
-			respondError(w, http.StatusInternalServerError, "failed to load attachment stats")
-			return
-		}
-		stats.ByFolder, err = a.loadFolderBreakdown(ctx, mailboxID)
-		if err != nil {
-			respondError(w, http.StatusInternalServerError, "failed to load folder stats")
-			return
-		}
-		// 附件和文件夹分别读取后，再次核对邮箱归属，避免并发改派泄露统计。
-		err = a.db.QueryRowContext(ctx, `SELECT (SELECT COUNT(*) FROM spam_interceptions si WHERE si.user_id=mb.user_id AND si.mailbox_id=mb.id)
+		// Recheck ownership after reading the breakdown to reject concurrent transfers.
+		err := a.db.QueryRowContext(ctx, `SELECT (SELECT COUNT(*) FROM spam_interceptions si WHERE si.user_id=mb.user_id AND si.mailbox_id=mb.id)
  FROM mailboxes mb JOIN domains d ON d.id=mb.domain_id
  WHERE mb.id=? AND mb.user_id=? AND mb.status='active' AND d.status='active'`, mailboxID, userID).Scan(&stats.AutoSpamCount)
 		if err != nil {
 			respondMailStatsError(w, err)
 			return
 		}
-	} else {
-		err = a.db.QueryRowContext(ctx, `SELECT COUNT(*),COALESCE(SUM(a.size_bytes),0),
- (SELECT COUNT(*) FROM spam_interceptions WHERE user_id=?)
- FROM attachments a JOIN messages m ON m.id=a.message_id JOIN mailboxes mb ON mb.id=m.mailbox_id
- WHERE mb.user_id=? AND `+a.localStatsMessageSQL(), userID, userID).Scan(&stats.AttachmentCount, &stats.AttachmentBytes, &stats.AutoSpamCount)
-		if err != nil {
-			respondMailStatsError(w, err)
-			return
-		}
-		rows, err := a.db.QueryContext(ctx, `SELECT f.name,f.role,COALESCE(mc.total,0),COALESCE(mc.unread,0),COALESCE(mc.bytes,0)
- FROM mailboxes mb JOIN folders f ON f.mailbox_id=mb.id
- LEFT JOIN (SELECT m.mailbox_id,m.folder_id,COUNT(*) AS total,
- SUM(CASE WHEN m.is_read=0 THEN 1 ELSE 0 END) AS unread,SUM(m.size_bytes) AS bytes
- FROM messages m WHERE m.mailbox_id IN (SELECT id FROM mailboxes WHERE user_id=?) AND `+a.localStatsMessageSQL()+`
- GROUP BY m.mailbox_id,m.folder_id) mc ON mc.mailbox_id=mb.id AND mc.folder_id=f.id
- WHERE mb.user_id=? AND NOT EXISTS (SELECT 1 FROM external_imap_folder_states efs WHERE efs.local_folder_id=f.id)
- ORDER BY CASE f.role WHEN 'inbox' THEN 1 WHEN 'sent' THEN 2 WHEN 'drafts' THEN 3 WHEN 'archive' THEN 4 WHEN 'spam' THEN 5 WHEN 'trash' THEN 6 ELSE 99 END`, userID, userID)
-		if err != nil {
-			respondError(w, http.StatusInternalServerError, "failed to load folder stats")
-			return
-		}
-		defer rows.Close()
-		for rows.Next() {
-			var item MailStatsFolderCount
-			if err := rows.Scan(&item.Folder, &item.Role, &item.Count, &item.Unread, &item.Bytes); err != nil {
-				respondError(w, http.StatusInternalServerError, "failed to scan folder stats")
-				return
-			}
-			stats.ByFolder = append(stats.ByFolder, item)
-		}
-		if err := rows.Err(); err != nil {
-			respondError(w, http.StatusInternalServerError, "failed to load folder stats")
-			return
+		if stats.QuotaBytes > 0 {
+			stats.QuotaUsedPct = float64(stats.StorageBytes) / float64(stats.QuotaBytes) * 100
 		}
 	}
 	respondJSON(w, http.StatusOK, stats)
@@ -2706,7 +2853,7 @@ func (a *App) insertExistingRuleLabels(ctx context.Context, userID, mailboxID, l
  SELECT m.id,?,? FROM messages m WHERE m.id IN (`+params+`)
  AND EXISTS (SELECT 1 FROM mail_labels l JOIN mailboxes mb ON mb.id=l.mailbox_id
  WHERE l.id=? AND l.mailbox_id=? AND mb.user_id=? AND mb.id=m.mailbox_id)
- AND `+a.localStatsMessageSQL(), `(message_id,label_id)`)
+ AND `+localStatsMessage, `(message_id,label_id)`)
 	_, err := a.db.ExecContext(ctx, query, args...)
 	return err
 }

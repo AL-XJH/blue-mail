@@ -411,6 +411,8 @@ test("share notifications page and mark only the visible unread IDs while keepin
     mark().click()
     mark().click()
   })
+  // useIsMutating notifies observers asynchronously. Keep the receipt pending until the UI catches up.
+  await settle()
   assert.equal(batch.mock.callCount(), 1)
   assert.ok(mark().disabled)
   await act(async () => receipt.resolve())
@@ -565,4 +567,112 @@ test("a notification receipt from the previous account does not invalidate the n
   assert.equal(list.mock.callCount(), 2)
   assert.ok(document.body.textContent.includes(current.title))
   assert.ok(!document.body.textContent.includes(item.title))
+})
+
+test("share audit filters the entire history by actor and event before paging, without refetching", async (t) => {
+  t.mock.method(api, "mailboxShares", async () => ({ items: [shareRow] }))
+  const items = Array.from({ length: 51 }, (_, i) => ({
+    id: "audit" + i,
+    event: i % 2 ? "accessed" : "updated",
+    actorEmail: i === 0 ? "" : "actor" + i + "@example.org",
+    createdAt: "2026-03-01T00:00:00Z",
+  }))
+  const audit = t.mock.method(api, "mailboxShareAudit", async () => ({ items }))
+  const client = await mountSharing(t)
+  const dialog = () => document.querySelector('[role="dialog"]')
+  const actors = () => [...dialog().querySelectorAll("span[title]")].map((el) => el.title)
+  const search = () => dialog().querySelector('input[type="search"]')
+  const eventType = () => dialog().querySelector("select")
+  const open = async () => {
+    await click(actions("查看审计")[0])
+    await settle()
+  }
+  await open()
+  assert.equal(actors().length, 20)
+  await click(button("下一页"))
+  assert.equal(actors()[0], items[20].actorEmail)
+  await act(async () => {
+    eventType().value = "updated"
+    eventType().dispatchEvent(new Event("change", { bubbles: true }))
+  })
+  assert.deepEqual(
+    actors(),
+    items
+      .filter((item) => item.event === "updated")
+      .slice(0, 20)
+      .map((item) => item.actorEmail)
+  )
+  await click(button("下一页"))
+  assert.equal(actors().length, 6)
+  await input(search(), " ACTOR5 ")
+  assert.deepEqual(actors(), [items[50].actorEmail])
+  await input(search(), "actor51")
+  assert.match(dialog().textContent, /没有匹配的审计记录/)
+  await click(button("清除筛选"))
+  assert.equal(document.activeElement, search())
+  assert.equal(eventType().value, "all")
+  await click(button("下一页"))
+  await click(button("下一页"))
+  assert.equal(actors().length, 11)
+  await act(async () => {
+    client.setQueryData(["mailbox-share-audit", shareRow.id], { items: items.slice(0, 2) })
+  })
+  await settle()
+  assert.deepEqual(actors(), ["", items[1].actorEmail])
+  await input(search(), "missing")
+  await click(button("关闭"))
+  await open()
+  assert.equal(search().value, "")
+  assert.equal(actors().length, 2)
+  assert.equal(audit.mock.callCount(), 1)
+})
+
+for (const received of [false, true]) {
+  const label = received ? "退出共享" : "撤销共享"
+  test(label + " rechecks a restored grant after confirmation and before dispatch", async (t) => {
+    let row = shareRow
+    t.mock.method(api, "mailboxShares", async () => ({ items: [row] }))
+    t.mock.method(api, "receivedMailboxShares", async () => ({ items: [row] }))
+    const remove = t.mock.method(api, received ? "leaveMailboxShare" : "deleteMailboxShare", async () => ({ ok: true }))
+    const client = await mountSharing(t)
+    if (received) {
+      await click(button("共享给我"))
+      await settle()
+    }
+    const directory = { items: [{ id: shareRow.mailboxId, access: "shared" }] }
+    client.setQueryData(["mailboxes", "mine"], directory)
+    const key = received ? ["mailbox-shares", "received"] : ["mailbox-shares"]
+    await click(actions(label)[0])
+    await act(async () => {
+      button(label).click()
+      row = { ...shareRow, version: 2 }
+      client.setQueryData(key, { items: [row] })
+    })
+    await settle()
+    assert.equal(remove.mock.callCount(), 0)
+    assert.equal(document.querySelector('[role="dialog"]'), null)
+    assert.deepEqual(client.getQueryData(["mailboxes", "mine"]), directory)
+    await click(actions(label)[0])
+    await click(button(label))
+    await settle()
+    assert.equal(remove.mock.callCount(), 1)
+  })
+}
+
+test("an account change after share confirmation drops the write and closes the old dialog", async (t) => {
+  const { startAuthSession } = await import("@/lib/auth-session")
+  let rows = [shareRow]
+  t.mock.method(api, "mailboxShares", async () => ({ items: rows }))
+  const remove = t.mock.method(api, "deleteMailboxShare", async () => ({ ok: true }))
+  const client = await mountSharing(t)
+  await click(actions("撤销共享")[0])
+  await act(async () => {
+    button("撤销共享").click()
+    rows = []
+    startAuthSession(client)
+  })
+  await settle()
+  assert.equal(remove.mock.callCount(), 0)
+  assert.equal(document.querySelector('[role="dialog"]'), null)
+  assert.ok(!document.body.textContent.includes(shareRow.sharedWithEmail))
 })

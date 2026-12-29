@@ -1,5 +1,5 @@
 import type { QueryFunctionContext } from "@tanstack/react-query"
-import { api, type MailStatsSummary } from "./api"
+import { api, type Mailbox, type MailStats, type MailStatsSummary } from "./api"
 import { authSessionGeneration } from "./auth-session"
 
 // 单邮箱完整统计与轻量摘要共用同一组计数。只从新请求补齐摘要，避免把水合的
@@ -40,4 +40,24 @@ export async function fetchProfileStats({
     client.setQueryData(key, summary, { updatedAt: started })
   }
   return stats
+}
+
+export type CleanupPayload = Parameters<typeof api.cleanupMail>[0]
+
+// 只比较清理目标，不让其它文件夹收信或更新已读状态打断确认。
+export function cleanupScope(mailbox: Mailbox, stats: MailStats, target: CleanupPayload["target"]) {
+  const role = target === "empty-trash" ? "trash" : target === "empty-spam" ? "spam" : "inbox"
+  const folder = stats.byFolder.find((row) => row.role === role)
+  return JSON.stringify([
+    mailbox.id,
+    mailbox.address,
+    mailbox.userId,
+    mailbox.access,
+    mailbox.status,
+    mailbox.createdAt,
+    folder?.folder,
+    folder?.count,
+    folder?.bytes,
+    role === "inbox" ? folder?.unread : undefined,
+  ])
 }

@@ -1,14 +1,5 @@
 import * as React from "react"
-import {
-  CalendarClock,
-  ChevronDown,
-  CircleAlert,
-  Image,
-  Link,
-  Pencil,
-  Search,
-  SearchX,
-} from "lucide-react"
+import { CalendarClock, ChevronDown, CircleAlert, FileText, Image, Link } from "lucide-react"
 
 import { Button } from "@/components/ui/button"
 import {
@@ -24,16 +15,10 @@ import { Label } from "@/components/ui/label"
 import { Skeleton } from "@/components/ui/skeleton"
 import { toast } from "@/hooks/use-toast"
 import { uiText, useLanguage as useUiLanguage } from "@/lib/language"
-import { draftFilenameError, filenameStemEnd } from "@/lib/draft-file-name"
 import { cn, formatBytes } from "@/lib/utils"
 import { MAX_TOTAL_ATTACHMENT_BYTES } from "@/lib/mail-size"
 import { composeAttachmentProblem } from "@/lib/compose-attachment-intake"
-import {
-  filterReviewedRecipients,
-  reviewRecipients,
-  type RecipientRange,
-  type ReviewedRecipient,
-} from "@/lib/compose-recipients"
+import type { ReviewProps } from "@/lib/compose-recipient-review"
 
 export const RejectedAttachments = React.memo(function RejectedAttachments({
   files,
@@ -146,20 +131,49 @@ export const RejectedAttachments = React.memo(function RejectedAttachments({
   )
 })
 
+export const composerToolbarClass =
+  "flex min-h-12 shrink-0 items-center gap-0.5 overflow-x-auto border-b bg-background px-2 py-2 max-[344px]:gap-0 max-[344px]:px-1 md:gap-1 md:px-5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+
+// 骨架与格式面板共用分栏断点，避免异步加载时正文跳动。
+export const formatToolbarClass =
+  "grid min-h-12 shrink-0 gap-1 border-b bg-muted/45 px-3 py-2 min-[520px]:grid-cols-2 sm:px-6 lg:flex lg:gap-3"
+
+export function FormatToolbarSkeleton() {
+  return (
+    <div
+      aria-busy="true"
+      className={cn(formatToolbarClass, "motion-reduce:[&_.skeleton-shimmer]:animate-none!")}
+    >
+      <div className="flex items-center gap-1">
+        <Skeleton className="size-8" />
+        <Skeleton className="h-8 w-28" />
+        <Skeleton className="h-8 w-20" />
+      </div>
+      {[6, 4, 6].map((count, group) => (
+        <div key={group} className="flex items-center gap-1 lg:border-l lg:pl-3">
+          {Array.from({ length: count }, (_, index) => (
+            <Skeleton key={index} className="size-8" />
+          ))}
+        </div>
+      ))}
+    </div>
+  )
+}
+
 export function ComposerSkeleton() {
   return (
-    <div aria-busy="true" className="min-h-[330px] flex-auto shrink-0 bg-card sm:min-h-[420px]">
-      <div
-        aria-hidden="true"
-        className="flex h-12 items-center gap-2 border-b bg-background px-3 sm:px-6"
-      >
-        <Skeleton className="size-7" />
-        <Skeleton className="size-7" />
-        <Skeleton className="h-7 w-16" />
-        <Skeleton className="h-7 w-12" />
-        <Skeleton className="ml-auto h-7 w-16" />
+    <div
+      aria-busy="true"
+      className="min-h-[330px] min-w-0 flex-auto shrink-0 bg-card sm:min-h-[420px] motion-reduce:[&_.skeleton-shimmer]:animate-none!"
+    >
+      <div aria-hidden="true" className={composerToolbarClass}>
+        <Skeleton className="size-8" />
+        <Skeleton className="size-8" />
+        <Skeleton className="mx-2 h-8 w-12 sm:w-20" />
+        <Skeleton className="h-8 w-16 sm:w-32" />
+        <Skeleton className="ml-auto h-8 w-16 sm:w-32" />
       </div>
-      <div aria-hidden="true" className="space-y-4 px-4 py-5 sm:px-6">
+      <div aria-hidden="true" className="space-y-4 px-4 py-4 sm:px-6 sm:py-5">
         <Skeleton className="h-3 w-1/4" />
         <Skeleton className="h-3 w-4/5" />
         <Skeleton className="h-3 w-3/5" />
@@ -192,75 +206,26 @@ export function ComposeField({
   )
 }
 
-const recipientLabels = { to: "收件人", cc: "抄送", bcc: "密送" }
-
 export function RecipientReview({
-  to,
-  cc,
-  bcc,
   count,
-  invalid,
-  duplicates,
-  onLocate,
-  onMove,
-  onRemove,
-}: {
-  to: string
-  cc: string
-  bcc: string
-  count: number
-  invalid: number
-  duplicates: number
-  onLocate: (range: RecipientRange) => void
-  onMove: (item: ReviewedRecipient, target: RecipientRange["name"]) => void
-  onRemove: (item: ReviewedRecipient) => void
-}) {
+  ...props
+}: Omit<ReviewProps, "setOpen"> & { count: number }) {
+  const { invalid, duplicates } = props
   const [open, setOpen] = React.useState(false)
-  const [moving, setMoving] = React.useState<ReviewedRecipient>()
-  const [limit, setLimit] = React.useState(50)
-  const [query, setQuery] = React.useState("")
-  const [duplicatesOnly, setDuplicatesOnly] = React.useState(false)
-  const searchRef = React.useRef<HTMLInputElement>(null)
-  const resultsRef = React.useRef<HTMLDivElement>(null)
-  // 筛选时回到顶部，保留仍可见的行和按钮。展开更多时保持滚动位置。
-  React.useLayoutEffect(() => {
-    if (resultsRef.current) resultsRef.current.scrollTop = 0
-  }, [query, duplicatesOnly])
-  function updateFilter(text: string, repeated: boolean) {
-    setQuery(text)
-    setDuplicatesOnly(repeated)
-    setMoving(undefined)
-    setLimit(50)
-  }
-  // 未展开时不重扫地址。展开后优先显示需核对的项，原输入和实际投递顺序不变。
-  const items = React.useMemo(() => {
-    if (!open) return []
-    const rows = reviewRecipients({ to, cc, bcc })
-    return rows.sort(
-      (a, b) => Number(a.valid) - Number(b.valid) || Number(b.duplicate) - Number(a.duplicate)
-    )
-  }, [open, to, cc, bcc])
-  const visible = React.useMemo(
-    () => filterReviewedRecipients(items, query, duplicatesOnly),
-    [items, query, duplicatesOnly]
-  )
   return (
     <div className="shrink-0 border-b border-border/70 bg-muted/35 px-3 py-1 text-xs sm:px-6">
       <Button
         type="button"
         variant="ghost"
         size="sm"
-        className="h-auto min-h-8 max-w-full flex-wrap justify-start gap-x-2 gap-y-1 px-1 py-1 text-xs tabular-nums aria-expanded:text-brand-strong"
+        className="h-auto min-h-8 max-w-full flex-wrap justify-start gap-x-2 gap-y-1 px-1 py-1 text-left text-xs whitespace-normal tabular-nums aria-expanded:text-brand-strong"
         aria-expanded={open}
-        onClick={() => {
-          setOpen(!open)
-          updateFilter("", false)
-        }}
+        onClick={() => setOpen(!open)}
       >
         <span className="inline-flex items-center gap-1.5">
           <ChevronDown
             aria-hidden="true"
-            className={cn("size-3.5 transition-transform", open && "rotate-180")}
+            className={cn("size-3.5 motion-safe:transition-transform", open && "rotate-180")}
           />
           {uiText("核对收件人 · {0} 个不同地址", [count])}
         </span>
@@ -279,303 +244,89 @@ export function RecipientReview({
           </span>
         )}
       </Button>
-      {open && (items.length >= 6 || duplicates > 0 || query || duplicatesOnly) && (
-        <div className="flex flex-wrap items-center gap-1.5 py-1.5">
-          <div className="relative min-w-0 flex-1 basis-full sm:basis-44">
-            <Search
-              aria-hidden="true"
-              className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground"
-            />
-            <Input
-              ref={searchRef}
-              className="h-8 bg-card pl-8 shadow-none placeholder:text-sm"
-              role="searchbox"
-              aria-label={uiText("筛选收件人姓名或邮箱")}
-              placeholder={uiText("筛选姓名或邮箱")}
-              autoComplete="off"
-              spellCheck={false}
-              maxLength={256}
-              data-recipient-filter={query || duplicatesOnly ? "active" : "idle"}
-              value={query}
-              onChange={(event) => updateFilter(event.target.value, duplicatesOnly)}
-              onKeyDown={(event) => {
-                if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return
-                if (event.key === "Enter") event.preventDefault()
-                if (event.key === "Escape" && (query || duplicatesOnly)) {
-                  event.preventDefault()
-                  event.stopPropagation()
-                  updateFilter("", false)
-                }
-              }}
-            />
-          </div>
-          {(duplicates > 0 || duplicatesOnly) && (
-            <Button
-              type="button"
-              size="sm"
-              className="h-8 px-2 aria-pressed:border-brand/30 aria-pressed:bg-brand-soft aria-pressed:text-brand-strong"
-              variant={duplicatesOnly ? "secondary" : "outline"}
-              aria-pressed={duplicatesOnly}
-              onClick={() => updateFilter(query, !duplicatesOnly)}
-            >
-              {uiText("只看重复")}
-            </Button>
-          )}
-          <span
-            role="status"
-            className="inline-flex items-center gap-1 px-1 tabular-nums text-muted-foreground"
-          >
-            {!visible.length && <SearchX aria-hidden="true" className="size-4" />}
-            {visible.length
-              ? uiText("{0} / {1} 项", [visible.length, items.length])
-              : uiText("无匹配")}
-          </span>
-          {(query || duplicatesOnly) && (
-            <Button
-              type="button"
-              size="sm"
-              variant="ghost"
-              className="ml-auto h-8 px-2 text-brand-strong"
-              onClick={() => {
-                updateFilter("", false)
-                searchRef.current?.focus()
-              }}
-            >
-              {uiText("清除筛选")}
-            </Button>
-          )}
-        </div>
-      )}
-      {open && visible.length > 0 && (
-        <div
-          ref={resultsRef}
-          className="my-1 max-h-56 divide-y divide-border/70 overflow-y-auto rounded-lg border bg-card px-1.5"
-        >
-          <p className="px-1 py-1.5 leading-5 text-muted-foreground">
-            {uiText(
-              invalid ? "点击地址可定位并编辑，修正格式后可移动地址" : "点击地址可定位并编辑"
-            )}
-          </p>
-          {visible.slice(0, limit).map((item) => (
-            <RecipientReviewRow
-              key={item.range.name + item.range.start}
-              item={item}
-              moving={moving === item}
-              canMove={!invalid}
-              setMoving={setMoving}
-              setOpen={setOpen}
-              onLocate={onLocate}
-              onMove={onMove}
-              onRemove={onRemove}
-            />
-          ))}
-          {visible.length > limit && (
-            <Button type="button" variant="link" size="sm" onClick={() => setLimit(limit + 50)}>
-              {uiText("显示更多（剩余 {0} 项）", [visible.length - limit])}
-            </Button>
-          )}
-        </div>
+      {open && (
+        <DeferredRecipientReview
+          {...props}
+          total={count + invalid + duplicates}
+          setOpen={setOpen}
+        />
       )}
     </div>
   )
 }
 
-const RecipientReviewRow = React.memo(function RecipientReviewRow({
-  item,
-  moving,
-  canMove,
-  setMoving,
-  setOpen,
-  onLocate,
-  onMove,
-  onRemove,
-}: Pick<React.ComponentProps<typeof RecipientReview>, "onLocate" | "onMove" | "onRemove"> & {
-  item: ReviewedRecipient
-  moving: boolean
-  canMove: boolean
-  setMoving: (item?: ReviewedRecipient) => void
-  setOpen: (open: boolean) => void
-}) {
-  useUiLanguage()
-  const { address, range, valid, duplicate } = item
-  const copies = item.group?.count ?? 0
-  return (
-    <div>
-      <div className="flex items-center gap-1 py-1">
-        <Button
-          type="button"
-          variant="ghost"
-          size="sm"
-          className="h-auto min-h-8 min-w-0 flex-1 justify-start gap-1.5 px-1 py-1 text-left text-xs font-normal sm:gap-2"
-          onClick={() => {
-            setOpen(false)
-            setMoving(undefined)
-            onLocate(range)
-          }}
-        >
-          <span className="shrink-0 rounded bg-muted px-1 py-0.5 text-muted-foreground">
-            {uiText(recipientLabels[range.name])}
-          </span>
-          <bdi className="min-w-0 flex-1 text-[13px] leading-5 break-all whitespace-normal">
-            {address}
-          </bdi>
-          {!valid && (
-            <span className="shrink-0 text-destructive dark:text-rose-300">
-              {uiText("格式不完整")}
-            </span>
-          )}
-          {duplicate && <span className="shrink-0 text-warning-strong">{uiText("重复")}</span>}
-        </Button>
-        {canMove && (
-          <Button
-            type="button"
-            variant="link"
-            size="sm"
-            className="h-8 shrink-0 px-1.5 text-brand-strong"
-            aria-expanded={moving}
-            aria-label={uiText("移动{0}中的 {1}", [uiText(recipientLabels[range.name]), address])}
-            onClick={() => setMoving(moving ? undefined : item)}
-          >
-            {uiText(moving ? "取消" : "移动")}
-          </Button>
-        )}
-        <Button
-          type="button"
-          variant="ghost"
-          size="sm"
-          className="h-8 shrink-0 px-1.5 text-muted-foreground hover:bg-destructive/10 hover:text-destructive dark:hover:text-rose-300"
-          aria-label={uiText("从{0}移除 {1}", [uiText(recipientLabels[range.name]), address])}
-          onClick={() => {
-            setMoving(undefined)
-            onRemove(item)
-          }}
-        >
-          {uiText("移除")}
-        </Button>
-      </div>
-      {moving && (
-        <div className="mb-1 rounded-lg border border-brand/15 bg-brand-soft/50 px-2 py-1 leading-5">
-          {copies > 1 && <p>{uiText("同一邮箱的 {0} 项会合并为选中的地址。", [copies])}</p>}
-          {range.name === "bcc" && (
-            <p className="flex gap-1.5 text-warning-strong">
-              <CircleAlert aria-hidden="true" className="mt-0.5 size-4 shrink-0" />
-              {uiText("移出密送后，普通群发时其他收件人可见此地址。")}
-            </p>
-          )}
-          {(["to", "cc", "bcc"] as const).map(
-            (target) =>
-              target !== range.name && (
-                <Button
-                  key={target}
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  className="h-8 px-2 text-brand-strong"
-                  onClick={() => {
-                    setMoving(undefined)
-                    setOpen(false)
-                    onMove(item, target)
-                  }}
-                >
-                  {uiText("移至{0}", [uiText(recipientLabels[target])])}
-                </Button>
-              )
-          )}
-        </div>
-      )}
-    </div>
-  )
-})
+// 每次展开都可重试失败的导入。只保留模块，异步加载完成后仍使用最新表单参数。
+function useComposerModule<T extends object>(load: () => Promise<T>) {
+  const [loaded, setLoaded] = React.useState<T | null>()
+  const [attempt, setAttempt] = React.useState(0)
+  React.useEffect(() => {
+    let active = true
+    void load().then(
+      (module) => {
+        if (active) setLoaded(module)
+      },
+      () => {
+        if (active) setLoaded(null)
+      }
+    )
+    return () => {
+      active = false
+    }
+  }, [load, attempt])
+  function retry() {
+    setLoaded(undefined)
+    setAttempt((value) => value + 1)
+  }
+  return { loaded, retry }
+}
 
-export function RenameAttachmentDialog({
-  file,
-  onRename,
-}: {
-  file: File
-  onRename: (name: string) => boolean
-}) {
-  const [editing, setEditing] = React.useState<File>()
-  const [value, setValue] = React.useState("")
-  const input = React.useRef<HTMLInputElement>(null)
-  const id = React.useId()
-  const open = editing === file
-  const error = open ? draftFilenameError(file, value) : ""
-  return (
-    <Dialog
-      open={open}
-      onOpenChange={(next) => {
-        setEditing(next ? file : undefined)
-        if (next) setValue(file.name)
-      }}
-    >
-      <DialogTrigger asChild>
-        <Button
-          type="button"
-          variant="ghost"
-          size="icon"
-          className="size-6 shrink-0"
-          title={uiText("重命名附件")}
-          aria-label={uiText("重命名附件 {0}", [file.name])}
+const loadRecipientReview = () => import("@/lib/compose-recipient-review")
+
+// 收起时只展示人数和风险提示，筛选、移动与逐项操作在首次展开时加载。
+function DeferredRecipientReview({ total, ...props }: ReviewProps & { total: number }) {
+  const { loaded: panel } = useComposerModule(loadRecipientReview)
+  if (panel === null)
+    return (
+      <p
+        role="alert"
+        className="my-1 flex items-start gap-2 rounded-lg border border-destructive/20 bg-destructive/10 px-3 py-2 leading-5 text-destructive dark:text-rose-300"
+      >
+        <CircleAlert aria-hidden="true" className="mt-0.5 size-4 shrink-0" />
+        {uiText("收件人列表加载失败，请收起后重试。")}
+      </p>
+    )
+  if (!panel)
+    return (
+      <div role="status" className="motion-reduce:[&_.skeleton-shimmer]:animate-none!">
+        <span className="sr-only">{uiText("加载中...")}</span>
+        {/* 与核对面板的筛选栏及列表高度对齐，长名单只占首屏。 */}
+        {(total >= 6 || props.duplicates > 0) && (
+          <div aria-hidden="true" className="flex flex-wrap items-center gap-2 py-1.5">
+            <Skeleton className="h-8 flex-1 basis-full sm:basis-44" />
+            {props.duplicates > 0 && <Skeleton className="h-8 w-16" />}
+            <Skeleton className="h-6 w-14" />
+          </div>
+        )}
+        <div
+          aria-hidden="true"
+          className="@container my-1 max-h-56 divide-y divide-border/80 overflow-hidden rounded-xl border bg-card px-3"
         >
-          <Pencil />
-        </Button>
-      </DialogTrigger>
-      {open && (
-        <DialogContent
-          className="sm:max-w-md"
-          aria-describedby={undefined}
-          onOpenAutoFocus={(event) => {
-            event.preventDefault()
-            input.current?.focus()
-            input.current?.setSelectionRange(0, filenameStemEnd(file.name))
-          }}
-          onEscapeKeyDown={(event) => {
-            if (event.isComposing || event.keyCode === 229 || event.repeat) event.preventDefault()
-          }}
-        >
-          <form
-            className="grid gap-4"
-            onSubmit={(event) => {
-              event.preventDefault()
-              event.stopPropagation()
-              if (!error && onRename(value)) setEditing(undefined)
-            }}
-          >
-            <DialogHeader>
-              <DialogTitle>{uiText("重命名附件")}</DialogTitle>
-            </DialogHeader>
-            <div className="grid gap-2">
-              <Label htmlFor={id}>{uiText("文件名")}</Label>
-              <Input
-                id={id}
-                ref={input}
-                value={value}
-                autoComplete="off"
-                aria-describedby={id + "-hint"}
-                aria-invalid={!!error}
-                onChange={(event) => setValue(event.target.value)}
-              />
-              <p
-                id={id + "-hint"}
-                role="status"
-                className={cn("text-sm", error ? "text-destructive" : "text-muted-foreground")}
-              >
-                {uiText(error || "仅更改这封邮件中的附件名称，本地文件不受影响。")}
-              </p>
+          <div className="flex h-8 items-center">
+            <Skeleton className="h-3 w-36" />
+          </div>
+          {Array.from({ length: Math.min(total, 5) }, (_, index) => (
+            <div key={index} className="flex h-16 items-center gap-3 @md:h-11">
+              <div className="flex flex-1 flex-col gap-2 @md:flex-row @md:items-center">
+                <Skeleton className="h-5 w-12" />
+                <Skeleton className="h-3 w-4/5 max-w-64" />
+              </div>
+              <Skeleton className="h-4 w-16" />
             </div>
-            <DialogFooter>
-              <Button type="button" variant="outline" onClick={() => setEditing(undefined)}>
-                {uiText("取消")}
-              </Button>
-              <Button type="submit" disabled={!!error || value.trim() === file.name}>
-                {uiText("重命名")}
-              </Button>
-            </DialogFooter>
-          </form>
-        </DialogContent>
-      )}
-    </Dialog>
-  )
+          ))}
+        </div>
+      </div>
+    )
+  return <panel.default {...props} />
 }
 
 export function ComposerDialogHeading({
@@ -641,25 +392,12 @@ export function ScheduleSendDialog({
   )
 }
 
-type ScheduleModule = typeof import("@/lib/compose-schedule-form")
+const loadScheduleForm = () => import("@/lib/compose-schedule-form")
+type ScheduleModule = Awaited<ReturnType<typeof loadScheduleForm>>
 
 // 先打开弹窗锁住焦点，再加载表单。加载失败时保留未保存的草稿，关闭重开可重试。
 function DeferredScheduleForm(props: React.ComponentProps<ScheduleModule["default"]>) {
-  const [loaded, setLoaded] = React.useState<ScheduleModule | null>()
-  React.useEffect(() => {
-    let active = true
-    void import("@/lib/compose-schedule-form").then(
-      (module) => {
-        if (active) setLoaded(module)
-      },
-      () => {
-        if (active) setLoaded(null)
-      }
-    )
-    return () => {
-      active = false
-    }
-  }, [])
+  const { loaded } = useComposerModule(loadScheduleForm)
   if (loaded === null)
     return (
       <p
@@ -699,6 +437,51 @@ function DeferredScheduleForm(props: React.ComponentProps<ScheduleModule["defaul
       </div>
     )
   return <loaded.default {...props} />
+}
+
+const loadTemplates = () => import("@/lib/compose-template-dialog")
+type TemplateModule = Awaited<ReturnType<typeof loadTemplates>>
+
+export function TemplateDialog(props: React.ComponentProps<TemplateModule["default"]>) {
+  const { loaded, retry } = useComposerModule(loadTemplates)
+  if (loaded) return <loaded.default {...props} />
+  return (
+    <Dialog
+      open
+      onOpenChange={(open) => {
+        if (!open) props.onClose()
+      }}
+    >
+      <DialogContent
+        className="w-[min(94vw,34rem)] rounded-2xl bg-card p-4 sm:p-5 motion-reduce:animate-none!"
+        aria-describedby={undefined}
+        // 加载完成时焦点由模板菜单接管，不能再跳回编辑器。
+        onCloseAutoFocus={(event) => event.preventDefault()}
+      >
+        <ComposerDialogHeading icon={<FileText />}>{uiText("正文模板")}</ComposerDialogHeading>
+        {loaded === null ? (
+          <div className="grid gap-3">
+            <p role="alert" className="text-sm text-destructive dark:text-rose-300">
+              {uiText("正文模板加载失败，请重试。")}
+            </p>
+            <Button type="button" variant="outline" className="justify-self-end" onClick={retry}>
+              {uiText("重试")}
+            </Button>
+          </div>
+        ) : (
+          <div
+            role="status"
+            className="grid gap-2.5 sm:grid-cols-2 motion-reduce:[&_.skeleton-shimmer]:animate-none!"
+          >
+            <span className="sr-only">{uiText("加载中...")}</span>
+            {[0, 1, 2, 3].map((key) => (
+              <Skeleton key={key} className="h-16 rounded-xl sm:h-22" />
+            ))}
+          </div>
+        )}
+      </DialogContent>
+    </Dialog>
+  )
 }
 
 export const activeToolClass =

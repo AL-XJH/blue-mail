@@ -5,7 +5,7 @@ export type ScheduleDraft = {
   title: string
   start: string
   durationMinutes: number
-  reminderMinutes: number
+  reminderMinutes: number | null
   repeat: "none" | "daily" | "weekly" | "monthly" | "yearly"
   allDay: boolean
   customDuration: boolean
@@ -49,6 +49,9 @@ export function scheduleToFile(schedule: ScheduleDraft) {
 
 function scheduleToIcs(schedule: ScheduleDraft) {
   const { start, end } = requireScheduleDates(schedule)
+  const description = [schedule.description, schedule.lunar && lunarStartNote(schedule.start)]
+    .filter(Boolean)
+    .join("\n")
   const uid = `${Date.now()}-${Math.random().toString(36).slice(2)}@blue-mail`
   const lines = [
     "BEGIN:VCALENDAR",
@@ -63,17 +66,18 @@ function scheduleToIcs(schedule: ScheduleDraft) {
     schedule.allDay ? `DTEND;VALUE=DATE:${toIcsDate(end)}` : `DTEND:${toIcsDateTime(end)}`,
     `SUMMARY:${escapeIcs(schedule.title)}`,
     schedule.location ? `LOCATION:${escapeIcs(schedule.location)}` : "",
-    schedule.description ? `DESCRIPTION:${escapeIcs(schedule.description)}` : "",
+    description ? `DESCRIPTION:${escapeIcs(description)}` : "",
     schedule.repeat !== "none" ? `RRULE:FREQ=${schedule.repeat.toUpperCase()}` : "",
   ].filter(Boolean)
-  // 0 对应「准时」，日历客户端需要显式的零偏移提醒。
-  lines.push(
-    "BEGIN:VALARM",
-    schedule.reminderMinutes === 0 ? "TRIGGER:PT0M" : `TRIGGER:-PT${schedule.reminderMinutes}M`,
-    "ACTION:DISPLAY",
-    `DESCRIPTION:${escapeIcs(schedule.title)}`,
-    "END:VALARM"
-  )
+  // null 表示不附带提醒。0 对应「准时」，需要显式的零偏移提醒。
+  if (schedule.reminderMinutes !== null)
+    lines.push(
+      "BEGIN:VALARM",
+      schedule.reminderMinutes === 0 ? "TRIGGER:PT0M" : `TRIGGER:-PT${schedule.reminderMinutes}M`,
+      "ACTION:DISPLAY",
+      `DESCRIPTION:${escapeIcs(schedule.title)}`,
+      "END:VALARM"
+    )
   lines.push("END:VEVENT", "END:VCALENDAR")
   return `${lines.map(foldIcsLine).join("\r\n")}\r\n`
 }
@@ -84,8 +88,7 @@ export function scheduleDates(schedule: ScheduleDraft) {
   const { start: value, durationMinutes, reminderMinutes, allDay } = schedule
   if (
     !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(value) ||
-    !Number.isSafeInteger(reminderMinutes) ||
-    reminderMinutes < 0 ||
+    (reminderMinutes !== null && (!Number.isSafeInteger(reminderMinutes) || reminderMinutes < 0)) ||
     (!allDay && (!Number.isSafeInteger(durationMinutes) || durationMinutes < 1))
   )
     return
@@ -108,7 +111,32 @@ function requireScheduleDates(schedule: ScheduleDraft) {
   return dates
 }
 
+// 用所选本地日期核对农历。按日历日构造 UTC 正午，避免跨时区或夏令时改变日期。
+export function lunarStartNote(start: string) {
+  const day = start.slice(0, 10)
+  const date = new Date(day + "T12:00:00Z")
+  if (!Number.isFinite(date.getTime()) || date.toISOString().slice(0, 10) !== day) return ""
+  try {
+    const formatter = new Intl.DateTimeFormat("zh-CN-u-ca-chinese", {
+      timeZone: "UTC",
+      year: "numeric",
+      month: "long",
+      day: "numeric",
+    })
+    if (formatter.resolvedOptions().calendar !== "chinese") return ""
+    return "首日农历 " + formatter.format(date) + "日"
+  } catch {
+    return ""
+  }
+}
+
 export function scheduleTimeLabel(schedule: ScheduleDraft, language: Language = "zh-CN") {
+  const label = gregorianTimeLabel(schedule, language)
+  const note = schedule.lunar && lunarStartNote(schedule.start)
+  return note ? label + "（" + note + "）" : label
+}
+
+function gregorianTimeLabel(schedule: ScheduleDraft, language: Language) {
   const { start, end } = requireScheduleDates(schedule)
   if (schedule.allDay) {
     return start.toLocaleDateString(language, {
@@ -142,7 +170,8 @@ export function durationLabel(minutes: number) {
   return `${minutes}分钟`
 }
 
-export function reminderLabel(minutes: number) {
+export function reminderLabel(minutes: number | null) {
+  if (minutes === null) return "不提醒"
   if (minutes <= 0) return "准时"
   return `${durationLabel(minutes)}前`
 }

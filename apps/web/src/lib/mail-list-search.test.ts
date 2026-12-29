@@ -65,3 +65,83 @@ test("invalid or oversized drafts never produce a truncated or misinterpreted re
   ])
     assert.ok("error" in buildMailSearchQuery({ ...parseMailSearchDraft(""), ...change }))
 })
+
+test("size filters round-trip without consuming duplicate, excluded or literal terms", () => {
+  const rest = 'larger:3K -smaller:1G "smaller:4" attachment-larger:1.5MB larger:2TB'
+  const draft = parseMailSearchDraft(
+    'LARGER:"2 KB" smaller:1m ATTACHMENT-LARGER:5MB attachment-smaller:512 ' + rest
+  )
+  assert.equal(draft.larger, "2 KB")
+  assert.equal(draft.smaller, "1m")
+  assert.equal(draft["attachment-larger"], "5MB")
+  assert.equal(draft["attachment-smaller"], "512")
+  assert.equal(draft.keywords, rest)
+  const query = 'larger:"2 KB" smaller:1m attachment-larger:5MB attachment-smaller:512 ' + rest
+  assert.deepEqual(buildMailSearchQuery(draft), { query })
+  assert.deepEqual(parseMailSearchDraft(query), draft)
+  assert.equal(mailBodyFindTerm(query, true), "smaller:4")
+})
+
+test("size fields check exclusive whole-byte bounds and int64 overflow before applying", () => {
+  const empty = parseMailSearchDraft("")
+  for (const [field, value] of [
+    ["larger", "-1"],
+    ["larger", "1.5 MB"],
+    ["attachment-larger", "2GB is:unread"],
+    ["smaller", "0"],
+    ["attachment-smaller", "0B"],
+    ["attachment-smaller", "8589934592 GB"],
+    ["larger", "9223372036854775808"],
+    ["larger", "\uFEFF2K"],
+    ["smaller", "1".repeat(20000)],
+  ]) {
+    const result = buildMailSearchQuery({ ...empty, [field]: value })
+    assert.ok("error" in result && result.field === field, value.slice(0, 24))
+  }
+  for (const smaller of ["1023", "1024", "1025"]) {
+    const result = buildMailSearchQuery({ ...empty, larger: "1KB", smaller })
+    assert.ok("error" in result && result.field === "smaller")
+  }
+  assert.deepEqual(buildMailSearchQuery({ ...empty, larger: "1KB", smaller: "1026" }), {
+    query: "larger:1KB smaller:1026",
+  })
+  assert.deepEqual(
+    buildMailSearchQuery({ ...empty, larger: "9007199254740993", smaller: "9007199254740995" }),
+    {
+      query: "larger:9007199254740993 smaller:9007199254740995",
+    }
+  )
+})
+
+test("recipient scopes remain independent when editing a saved search", () => {
+  const rest = '-cc:other bcc:again "cc:literal" is:read'
+  const draft = parseMailSearchDraft('TO:team CC:"Blue List" BCC:user+tag@example.org ' + rest)
+  assert.equal(draft.to, "team")
+  assert.equal(draft.cc, "Blue List")
+  assert.equal(draft.bcc, "user+tag@example.org")
+  assert.equal(draft.keywords, rest)
+  draft.cc = "other group"
+  draft.bcc = ""
+  assert.deepEqual(buildMailSearchQuery(draft), { query: 'to:team cc:"other group" ' + rest })
+  draft.bcc = 'test" is:starred'
+  const invalid = buildMailSearchQuery(draft)
+  assert.ok("error" in invalid && invalid.field === "bcc")
+})
+
+test("exclusive byte minimums must leave a representable message or attachment size", () => {
+  const empty = parseMailSearchDraft("")
+  for (const field of ["larger", "attachment-larger"] as const) {
+    const result = buildMailSearchQuery({ ...empty, [field]: "9223372036854775807" })
+    assert.ok("error" in result && result.field === field)
+    assert.deepEqual(buildMailSearchQuery({ ...empty, [field]: "9223372036854775806" }), {
+      query: field + ":9223372036854775806",
+    })
+  }
+  assert.deepEqual(buildMailSearchQuery({ ...empty, smaller: "9223372036854775807" }), {
+    query: "smaller:9223372036854775807",
+  })
+  assert.deepEqual(
+    buildMailSearchQuery({ ...empty, "attachment-larger": "2KB", "attachment-smaller": "1KB" }),
+    { query: "attachment-larger:2KB attachment-smaller:1KB" }
+  )
+})

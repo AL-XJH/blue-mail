@@ -143,8 +143,8 @@ func (a *App) insertLoginChallenge(ctx context.Context, db sqlExecer, userID str
 	token := randomToken()
 	now := a.now().UTC()
 	expires := now.Add(5 * time.Minute)
-	_, err := db.ExecContext(ctx, `INSERT INTO login_challenges(id,user_id,token_hash,expires_at,created_at) VALUES(?,?,?,?,?)`,
-		newID("lch"), userID, hashToken(token), messageTimestamp(expires), messageTimestamp(now))
+	err := verifyLoginInsert(db.ExecContext(ctx, `INSERT INTO login_challenges(id,user_id,token_hash,expires_at,created_at) VALUES(?,?,?,?,?)`,
+		newID("lch"), userID, hashToken(token), messageTimestamp(expires), messageTimestamp(now)))
 	if err != nil {
 		return "", err
 	}
@@ -532,9 +532,7 @@ func (a *App) handleTwoFactorEnable(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusInternalServerError, "failed to revoke other sessions")
 		return
 	}
-	if a.commitTwoFactorChange(w, r, tx, session, user.ID, true) {
-		a.auditAdmin(r, "auth.two_factor.enable", user.ID)
-	}
+	a.commitTwoFactorChange(w, r, tx, session, user.ID, true)
 }
 
 func (a *App) handleTwoFactorDisable(w http.ResponseWriter, r *http.Request) {
@@ -738,7 +736,8 @@ func (a *App) handleAdminResetTwoFactor(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	defer tx.Rollback()
-	if !a.guardAdminResetReauthTx(w, r, tx, id, "", verifiedHash) {
+	write := a.guardAdminResetReauthTx(w, r, tx, id, "", verifiedHash)
+	if write == nil {
 		return
 	}
 	res, err := tx.ExecContext(r.Context(), `UPDATE users SET two_factor_secret='', two_factor_enabled=0, two_factor_last_counter=0, updated_at=? WHERE id=?`, now, id)
@@ -759,8 +758,7 @@ func (a *App) handleAdminResetTwoFactor(w http.ResponseWriter, r *http.Request) 
 		respondError(w, http.StatusInternalServerError, "failed to revoke sessions")
 		return
 	}
-	if err := tx.Commit(); err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to reset two-factor authentication")
+	if !write.commitOrRespond(w, "failed to reset two-factor authentication") {
 		return
 	}
 	a.auditAdmin(r, "user.two_factor.reset", id)

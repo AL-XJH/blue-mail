@@ -5,7 +5,7 @@ import { cva, type VariantProps } from "class-variance-authority"
 import { cn } from "@/lib/utils"
 
 const buttonVariants = cva(
-  "inline-flex items-center justify-center gap-2 whitespace-nowrap rounded-lg text-sm font-medium transition-[color,background-color,border-color,box-shadow,translate,scale] duration-150 ease-out-quart focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background disabled:pointer-events-none disabled:opacity-50 disabled:active:translate-y-0 disabled:active:scale-100 motion-safe:active:translate-y-px motion-safe:active:scale-[0.99] active:shadow-none active:duration-75 [&_svg]:pointer-events-none [&_svg]:size-4 [&_svg]:shrink-0",
+  "ui-button inline-flex items-center justify-center gap-2 whitespace-nowrap rounded-lg text-sm font-medium transition-[color,background-color,border-color,box-shadow,translate,scale] duration-150 ease-out-quart focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background disabled:pointer-events-none disabled:opacity-50 active:shadow-none active:duration-75 [&_svg]:pointer-events-none [&_svg]:size-4 [&_svg]:shrink-0",
   {
     variants: {
       variant: {
@@ -14,12 +14,12 @@ const buttonVariants = cva(
         destructive:
           "border border-transparent bg-destructive text-destructive-foreground shadow-none hover:bg-[hsl(var(--destructive-hover))] hover:shadow-none active:bg-[hsl(var(--destructive-active))]",
         outline:
-          "border border-input bg-card text-foreground shadow-[var(--control-shadow)] hover:border-brand/30 hover:bg-accent/70 hover:text-accent-foreground hover:shadow-[var(--control-shadow-hover)] active:border-brand/40 active:bg-accent",
+          "border border-input bg-card text-foreground shadow-[var(--control-shadow)] hover:border-[color:var(--control-hover-border)] hover:bg-accent/70 hover:text-accent-foreground hover:shadow-[var(--control-shadow-hover)] active:border-brand active:bg-accent",
         secondary:
           "border border-transparent bg-secondary text-secondary-foreground shadow-[var(--control-shadow)] hover:bg-secondary/75 hover:shadow-[var(--control-shadow-hover)] active:bg-secondary",
         ghost:
           "border border-transparent hover:bg-accent/80 hover:text-accent-foreground active:bg-accent",
-        link: "text-primary underline-offset-4 hover:underline motion-safe:active:translate-y-0 motion-safe:active:scale-100",
+        link: "text-primary underline-offset-4 hover:underline active:translate-y-0 active:scale-100",
       },
       size: {
         default: "h-9 px-4 py-2",

@@ -77,6 +77,7 @@ test("both readers start body find with a useful local term and preserve direct 
   })
   const message = {
     id: "match",
+    sizeBytes: 1536,
     folder: "Inbox",
     from: "team@example.org",
     subject: "Report",
@@ -108,6 +109,8 @@ test("both readers start body find with a useful local term and preserve direct 
           )
         )
       )
+      const size = document.querySelector('[data-message-meta] [title="邮件大小 1,536 字节"]')
+      assert.equal(size.textContent, "邮件 1.5 KB")
       const frame = document.querySelector("iframe")
       const doc = frame.contentDocument
       doc.open()
@@ -150,7 +153,7 @@ test("both readers start body find with a useful local term and preserve direct 
   }
 })
 
-test("both readers collapse long threads, page through neighbors and skip drafts on unread navigation", async (t) => {
+test("both readers collapse long threads and open the first other unread message with its folder", async (t) => {
   const root = createRoot(document.getElementById("root"))
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false, staleTime: Infinity, gcTime: Infinity } },
@@ -206,12 +209,9 @@ test("both readers collapse long threads, page through neighbors and skip drafts
     assert.ok(!list.textContent.includes("message 0"))
     const select = (...args) => selected.push(args)
     await render(select)
-    await click(button("下一封未读（2）"))
-    await click(list.children[1])
-    await click(button("显示更多（剩余 1 项）"))
+    await click(button("首封未读 (3)"))
     await click(list.lastElementChild)
     assert.deepEqual(selected, [
-      ["4", threadMessages[4]],
       ["2", threadMessages[2]],
       ["5", threadMessages[5]],
     ])
@@ -219,7 +219,7 @@ test("both readers collapse long threads, page through neighbors and skip drafts
       select,
       threadMessages.map((m) => ({ ...m, isRead: true }))
     )
-    assert.ok(!button("下一封未读（2）"))
+    assert.ok(!button("首封未读 (3)"))
     await render(select, [])
     assert.equal(toggle.isConnected, false)
   }
@@ -278,4 +278,136 @@ test("sender actions never promote a display name into the From mailbox", async 
   assert.ok(action("复制发件人地址"))
   assert.ok(action("搜索发件人地址"))
   assert.ok(action("复制回复地址"))
+})
+
+test("one changed thread member leaves other expanded rows untouched and uses current actions", async (t) => {
+  const root = createRoot(document.getElementById("root"))
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false, staleTime: Infinity, gcTime: Infinity } },
+  })
+  client.setQueryData(["me"], { user: { id: "u" } })
+  client.setQueryData(["public-settings"], {})
+  t.after(async () => {
+    await act(async () => root.unmount())
+    client.clear()
+  })
+  const reads = new Set()
+  const items = Array.from({ length: 101 }, (_, index) => ({
+    id: String(index),
+    from: "Person <sender@example.org>",
+    subject: "Thread " + index,
+    get receivedAt() {
+      reads.add(index)
+      return "2026-01-02T00:00:00Z"
+    },
+    folder: "Inbox",
+    to: [],
+    cc: [],
+    isRead: true,
+    bodyText: "text",
+  }))
+  const render = (threadMessages, onSelect) =>
+    act(async () =>
+      root.render(
+        h(
+          QueryClientProvider,
+          { client },
+          h(DetailedMessageContent, {
+            message: items[0],
+            threadMessages,
+            onSelect,
+            language: "zh-CN",
+            labels: [],
+            folders: [],
+            externalRoles: new Set(),
+          })
+        )
+      )
+    )
+  await render(items, () => assert.fail("stale action"))
+  const toggle = button("同会话邮件 (101)")
+  await click(toggle)
+  const list = document.getElementById(toggle.getAttribute("aria-controls"))
+  assert.equal(list.childElementCount, 100)
+  assert.ok(reads.has(100))
+  const select = t.mock.fn()
+  const updated = { ...items[1], isRead: false, subject: "Updated" }
+  reads.clear()
+  await render([items[0], updated, ...items.slice(2)], select)
+  assert.match(list.firstElementChild.textContent, /Updated/)
+  assert.deepEqual(
+    [...reads].filter((index) => index > 1),
+    []
+  )
+  await click(button("首封未读 (1)"))
+  await click(list.lastElementChild)
+  assert.deepEqual(
+    select.mock.calls.map((call) => call.arguments),
+    [
+      ["1", updated],
+      ["100", items[100]],
+    ]
+  )
+})
+
+test("both readers reveal folded recipient hits without changing copy or compose targets", async (t) => {
+  const root = createRoot(document.getElementById("root"))
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity } } })
+  client.setQueryData(["public-settings"], {})
+  const copied = []
+  const original = document.execCommand
+  document.execCommand = () => {
+    copied.push(document.activeElement.value)
+    return true
+  }
+  t.after(async () => {
+    await act(async () => root.unmount())
+    client.clear()
+    if (original) document.execCommand = original
+    else delete document.execCommand
+  })
+  const addresses = ["first@example.org", "second@example.org", "team+blue@example.org"]
+  const message = {
+    id: "recipients", folder: "Inbox", from: "sender@example.org", subject: "Report",
+    receivedAt: "2026-01-01T00:00:00Z", bodyText: "Report",
+    to: addresses, cc: [addresses[0], addresses[1], '"Alias <fake@example.org>" <' + addresses[2] + '>'],
+    bcc: addresses,
+  }
+  const action = (label) => document.querySelector('[aria-label="' + label + '"]')
+  const hits = () => [...document.querySelectorAll("[data-message-meta] mark")]
+  for (const component of [DetailedMessageContent, CompactMessageDetail]) {
+    const composed = []
+    const render = (searchQuery, local = true, compose = true) =>
+      act(async () => root.render(h(QueryClientProvider, { client }, h(component, {
+        message, selected: message, threadMessages: [], labels: [], folders: [],
+        externalRoles: new Set(), language: "zh-CN", attachmentsStoredLocally: local,
+        searchQuery, onComposeTo: compose ? (value) => composed.push(value) : undefined,
+      }))))
+    await render('CC:"TEAM+blue" -bcc:team subject:team')
+    assert.deepEqual(hits().map((node) => node.textContent), [addresses[2]])
+    const toggle = action("展开全部3个抄送地址")
+    const list = document.getElementById(toggle.getAttribute("aria-controls"))
+    assert.equal(list.textContent, addresses[2])
+    await click(hits()[0])
+    assert.deepEqual(composed, [addresses[2]])
+    await click(action("复制全部抄送地址"))
+    assert.equal(copied.at(-1), addresses.join(", "))
+    await click(toggle)
+    assert.equal(list.textContent, addresses.join(", "))
+    assert.equal(hits().length, 1)
+    await click(toggle)
+    for (const query of ["to:team+blue", "participant:team+blue", "team+blue"]) {
+      await render(query, true, false)
+      assert.deepEqual(hits().map((node) => node.textContent), Array(3).fill(addresses[2]))
+      assert.ok(hits().every((node) => !node.closest("button")))
+    }
+    await render("bcc:team+blue")
+    assert.equal(hits().length, 1)
+    assert.equal(list.textContent, addresses[0])
+    await render('cc:fake -to:team from:team body:team "cc:team"')
+    assert.equal(hits().length, 0)
+    await render("cc:team", false)
+    assert.equal(hits().length, 0)
+    assert.equal(list.textContent, addresses[0])
+  }
 })

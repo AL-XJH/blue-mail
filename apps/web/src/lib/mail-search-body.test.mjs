@@ -57,7 +57,7 @@ for (const compact of [true, false]) {
       const frame = document.querySelector("iframe")
       const original = frame.srcdoc
       assert.ok(original.includes("Content-Security-Policy"))
-      await click(button("查找原文"))
+      await click(button("查找正文"))
       const field = byLabel("在正文中查找")
       const mark = () => document.querySelector("pre mark")?.textContent
       const count = () => document.querySelector('[role="dialog"] [role="status"]').textContent
@@ -99,7 +99,7 @@ for (const compact of [true, false]) {
       assert.equal(frame.srcdoc, original)
       await render({ ...message, id: "second", bodyText: undefined }, "Mail")
       assert.equal(document.querySelector('[role="dialog"]'), null)
-      await click(button("查找原文"))
+      await click(button("查找正文"))
       assert.equal(mark(), "Mail")
       assert.equal(button("查看纯文本"), undefined)
       await click(button("关闭"))

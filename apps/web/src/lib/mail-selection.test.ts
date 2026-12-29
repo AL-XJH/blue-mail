@@ -20,7 +20,12 @@ import {
 
 test("partial bulk results keep failures open and selected, and drop missing messages", () => {
   const submitted = { ids: ["ok", "failed", "gone", "hidden"] }
-  const result = finishBulkSelection(submitted, ["ok", "failed", "gone"], ["failed"])
+  const result = finishBulkSelection(
+    submitted,
+    ["ok", "failed", "gone"],
+    { failed: ["failed"], missing: ["gone"] },
+    true
+  )
   assert.deepEqual([...result.completed], ["ok", "gone"])
   assert.deepEqual(result.selection(submitted), { ids: ["failed"] })
   const failed = { id: "failed" }
@@ -33,7 +38,7 @@ test("partial bulk results keep failures open and selected, and drop missing mes
 
 test("late bulk results leave a new reader and a subsequent selection untouched", () => {
   const submitted = { ids: ["a"] }
-  const result = finishBulkSelection(submitted, submitted.ids)
+  const result = finishBulkSelection(submitted, submitted.ids, { failed: [], missing: [] }, true)
   const current = { ids: ["b"], anchor: "b" }
   assert.equal(result.selection(current), current)
   const started = { id: "a" }
@@ -47,7 +52,12 @@ test("late bulk results leave a new reader and a subsequent selection untouched"
 
 test("a same-page selection change keeps new picks and does not restore an unchecked failure", () => {
   const submitted = { ids: ["ok", "failed", "gone"] }
-  const result = finishBulkSelection(submitted, submitted.ids, ["failed"])
+  const result = finishBulkSelection(
+    submitted,
+    submitted.ids,
+    { failed: ["failed"], missing: ["gone"] },
+    false
+  )
   assert.deepEqual(result.selection({ ids: ["ok", "gone", "new"], anchor: "new" }), {
     ids: ["new"],
     anchor: "new",
@@ -305,79 +315,6 @@ test("next unread after auto-read respects the anchor scope and current flags", 
   assert.equal(nextUnreadOnPage(rows, "a", {}, anchor), undefined)
 })
 
-test("thread preview stays chronological around the reader and fills from either end", () => {
-  const items = Array.from({ length: 9 }, (_, i) => ({
-    id: String(i),
-    folder: i === 3 ? "Drafts" : "INBOX",
-  }))
-  const preview = (id: string) => readerThreadWindow(items, id, 4).rows.map((row) => row.id)
-  assert.deepEqual(preview("0"), ["1", "2", "3", "4"])
-  assert.deepEqual(preview("1"), ["0", "2", "3", "4"])
-  assert.deepEqual(preview("4"), ["2", "3", "5", "6"])
-  assert.deepEqual(preview("8"), ["4", "5", "6", "7"])
-  const { rows, remaining } = readerThreadWindow(items, "4", 4)
-  assert.equal(remaining, 4)
-  assert.equal(rows[1], items[3])
-  assert.equal(rows[1].folder, "Drafts")
-})
-
-test("expanding a long conversation keeps the current neighbors and never repeats the reader", () => {
-  const items = Array.from({ length: 61 }, (_, i) => ({ id: String(i) }))
-  for (const { id } of items) {
-    let previous: typeof items = []
-    for (const limit of [4, 14, 24, 34, 44, 54, 64]) {
-      const { rows, remaining } = readerThreadWindow(items, id, limit)
-      assert.equal(rows.length, Math.min(limit, 60))
-      assert.equal(remaining, 60 - rows.length)
-      assert.equal(
-        rows.some((row) => row.id === id),
-        false
-      )
-      assert.deepEqual(
-        rows.filter((row) => previous.includes(row)),
-        previous
-      )
-      previous = rows
-    }
-    assert.deepEqual(
-      previous,
-      items.filter((row) => row.id !== id)
-    )
-  }
-  assert.deepEqual(readerThreadWindow(items, "missing", 4), { rows: [], remaining: 0 })
-  assert.deepEqual(readerThreadWindow([items[0]], "0", 4), { rows: [], remaining: 0 })
-})
-
-test("modified row clicks and row keys select without repurposing normal activation or cut", () => {
-  const plain = { altKey: false, ctrlKey: false, metaKey: false, shiftKey: false }
-  for (const key of ["x", "X"]) assert.equal(mailRowSelectionAction({ ...plain, key }), "toggle")
-  for (const mod of [{ ctrlKey: true }, { metaKey: true }]) {
-    assert.equal(mailRowSelectionAction({ ...plain, ...mod }), "toggle")
-    assert.equal(mailRowSelectionAction({ ...plain, ...mod, key: "x" }), undefined)
-    assert.equal(mailRowSelectionAction({ ...plain, ...mod, key: " " }), undefined)
-  }
-  const shift = { ...plain, shiftKey: true }
-  assert.equal(mailRowSelectionAction(shift), "range")
-  assert.equal(mailRowSelectionAction({ ...shift, key: " " }), "range")
-  assert.equal(mailRowSelectionAction({ ...shift, altKey: true }), undefined)
-  assert.equal(mailRowSelectionAction(plain), undefined)
-  for (const key of ["Enter", " ", "ArrowUp", "Home", "Escape"]) {
-    assert.equal(mailRowSelectionAction({ ...plain, key }), undefined)
-  }
-})
-
-test("conversation unread navigation includes hidden neighbors but skips drafts and this message", () => {
-  const items = Array.from({ length: 25 }, (_, i) => ({
-    id: String(i),
-    folder: i === 12 ? "Drafts" : "Inbox",
-    isRead: ![0, 10, 12, 23].includes(i),
-  }))
-  assert.deepEqual(threadUnread(items, "10"), { count: 2, next: items[23] })
-  assert.deepEqual(threadUnread(items, "23"), { count: 2, next: items[0] })
-  assert.deepEqual(threadUnread(items, "24"), { count: 3, next: items[0] })
-  assert.deepEqual(threadUnread(items, "missing"), { count: 0, next: undefined })
-  assert.deepEqual(threadUnread([items[10], items[12]], "10"), { count: 0, next: undefined })
-})
 test("only an unsearched concrete folder or its unread filter can use read-all", () => {
   const base = {
     view: "folder",
@@ -393,10 +330,13 @@ test("only an unsearched concrete folder or its unread filter can use read-all",
   }
   for (const filter of ["all", "unread"] as const) {
     assert.deepEqual(planMailRead({ ...base, filter }), { mailboxId: "box", folder: "Inbox" })
-    assert.deepEqual(planMailRead({ ...base, filter, query: "receipt" }), { ids: ["unread"] })
+    assert.deepEqual(planMailRead({ ...base, filter, query: "receipt" }), {
+      ids: ["unread"],
+      mailboxId: "box",
+    })
   }
   for (const filter of ["starred", "attachments"] as const) {
-    assert.deepEqual(planMailRead({ ...base, filter }), { ids: ["unread"] })
+    assert.deepEqual(planMailRead({ ...base, filter }), { ids: ["unread"], mailboxId: "box" })
   }
   for (const view of ["folder", "starred", "label"]) {
     assert.deepEqual(planMailRead({ ...base, view, aggregate: true, mailboxId: "" }), {
@@ -429,6 +369,7 @@ test("page read submits a fixed set of visible unread IDs after the view changes
       rows,
     })
     assert.ok(target && "ids" in target)
+    assert.equal(target.mailboxId, view === "external" ? undefined : "box")
     rows[0].id = "other-page"
     rows[2].isRead = false
     const result = await markMailPageRead(

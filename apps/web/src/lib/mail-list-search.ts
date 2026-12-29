@@ -1,9 +1,18 @@
 import { MAX_SEARCH_QUERY_LENGTH } from "./mail-pagination"
-import { calendarDate, metadataFilter, searchTerm, searchTokens } from "./mail-search"
+import {
+  calendarDate,
+  mailSearchSizeBytes,
+  mailSizeFields,
+  metadataFilter,
+  searchTerm,
+  searchTokens,
+} from "./mail-search"
 
 const textFields = [
   "from",
   "to",
+  "cc",
+  "bcc",
   "participant",
   "label",
   "subject",
@@ -12,7 +21,7 @@ const textFields = [
   "filetype",
 ] as const
 export type MailSearchDraft = Record<
-  (typeof textFields)[number] | "keywords" | "start" | "end",
+  (typeof textFields)[number] | (typeof mailSizeFields)[number] | "keywords" | "start" | "end",
   string
 >
 
@@ -29,21 +38,32 @@ export function parseMailSearchDraft(query: string): MailSearchDraft {
     keywords: "",
     from: "",
     to: "",
+    cc: "",
+    bcc: "",
     participant: "",
     label: "",
     subject: "",
     body: "",
     filename: "",
     filetype: "",
+    larger: "",
+    smaller: "",
+    "attachment-larger": "",
+    "attachment-smaller": "",
     start: "",
     end: "",
   }
   const remaining: string[] = []
   for (const token of searchTokens(query)) {
-    const match = /^([a-z]+):(?:"([^"]+)"|([^"\p{White_Space}]+))$/iu.exec(token)
+    const match = /^([a-z-]+):(?:"([^"]+)"|([^"\p{White_Space}]+))$/iu.exec(token)
     if (match) {
       const name = match[1].toLowerCase()
       const value = searchTerm(match[2] ?? match[3])
+      const size = mailSizeFields.find((key) => key === name)
+      if (size && !draft[size] && mailSearchSizeBytes(value) !== null) {
+        draft[size] = value
+        continue
+      }
       const field = textFields.find((key) => key === name)
       if (
         field &&
@@ -76,6 +96,11 @@ export function parseMailSearchDraft(query: string): MailSearchDraft {
 }
 
 type MailSearchResult = { query: string } | { error: string; field: keyof MailSearchDraft }
+const maxSearchSizeBytes = (1n << 63n) - 1n
+
+function fieldToken(field: string, value: string) {
+  return field + ":" + (/\p{White_Space}/u.test(value) ? '"' + value + '"' : value)
+}
 
 export function buildMailSearchQuery(draft: MailSearchDraft): MailSearchResult {
   const tokens: string[] = []
@@ -87,7 +112,29 @@ export function buildMailSearchQuery(draft: MailSearchDraft): MailSearchResult {
     if (field === "filetype" && !metadataFilter(field, value)) {
       return { error: "请输入文件扩展名，如 pdf 或 tar.gz", field }
     }
-    tokens.push(field + ":" + (/\p{White_Space}/u.test(value) ? '"' + value + '"' : value))
+    tokens.push(fieldToken(field, value))
+  }
+  // 整封邮件只有一个字节数，两个开区间之间必须容得下整数。
+  // 两个附件条件则可以分别由不同附件满足。
+  let minimum = 0n
+  for (const field of mailSizeFields) {
+    const value = searchTerm(draft[field])
+    if (!value) continue
+    const bytes = mailSearchSizeBytes(value)
+    if (bytes === null) {
+      return { error: "请输入 0 至 2⁶³−1 字节范围内的整数，可用 B、KB、MB 或 GB", field }
+    }
+    if ((field === "larger" || field === "attachment-larger") && bytes === maxSearchSizeBytes) {
+      return { error: "大小下限必须小于 2⁶³−1 字节", field }
+    }
+    if (field === "larger") minimum = bytes + 1n
+    if (field === "smaller" && bytes <= minimum) {
+      return { error: "该范围内没有可匹配的邮件大小，请提高上限", field }
+    }
+    if (field === "attachment-smaller" && bytes === 0n) {
+      return { error: "附件大小上限必须大于 0", field }
+    }
+    tokens.push(fieldToken(field, value))
   }
   const { start, end } = draft
   for (const field of ["start", "end"] as const) {

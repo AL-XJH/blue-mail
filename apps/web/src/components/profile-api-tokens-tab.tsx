@@ -1,11 +1,12 @@
+import { useSessionMutation } from "@/hooks/use-credential-mutation"
 import type { ComponentProps } from "react"
-import { useIsMutating, useMutation, useQueryClient } from "@tanstack/react-query"
+import { useIsMutating, useQueryClient } from "@tanstack/react-query"
 import { toast } from "@/hooks/use-toast"
 import { uiText } from "@/lib/language"
 import { refreshAfterWrite } from "@/lib/query-cache"
 import { ApiError, errorMessage } from "@/lib/ui-errors"
 import { api, type APIToken, type ListResponse } from "@/lib/api"
-import { authSessionGeneration, credentialMutationOptions } from "@/lib/auth-session"
+import { authSessionGeneration } from "@/lib/auth-session"
 import { CREDENTIAL_WRITE_KEY } from "@/lib/profile-cache"
 import ApiTokensSection from "@/components/profile-api-tokens"
 
@@ -46,10 +47,9 @@ export default function ApiTokensTab({ passwordPending, ...props }: Props) {
   }
   const tokenWriteKey = [...CREDENTIAL_WRITE_KEY, "api-tokens"]
   const tokenPending = useIsMutating({ mutationKey: tokenWriteKey }) > 0
-  const createApiToken = useMutation({
+  const createApiToken = useSessionMutation({
     mutationKey: tokenWriteKey,
     onMutate: authSessionGeneration,
-    ...credentialMutationOptions,
     mutationFn: api.createApiToken,
     onSuccess: ({ item }, _input, generation) => {
       if (generation !== authSessionGeneration()) return
@@ -58,10 +58,9 @@ export default function ApiTokensTab({ passwordPending, ...props }: Props) {
     },
     onError: (error, _, generation) => handleTokenError(error, "创建失败", generation),
   })
-  const updateApiToken = useMutation({
+  const updateApiToken = useSessionMutation({
     mutationKey: tokenWriteKey,
     onMutate: authSessionGeneration,
-    ...credentialMutationOptions,
     mutationFn: ({
       id,
       payload,
@@ -76,8 +75,7 @@ export default function ApiTokensTab({ passwordPending, ...props }: Props) {
     },
     onError: (error, _, generation) => handleTokenError(error, "更新失败", generation),
   })
-  const deleteApiToken = useMutation({
-    ...credentialMutationOptions,
+  const deleteApiToken = useSessionMutation({
     mutationKey: tokenWriteKey,
     onMutate: authSessionGeneration,
     mutationFn: api.deleteApiToken,

@@ -61,6 +61,14 @@ func newDeliveryIMAPClientWithOptions(t testing.TB, caps imap.CapSet, options *i
 }
 
 func BenchmarkExternalIMAPFetchRaw(b *testing.B) {
+	benchmarkExternalIMAPFetch(b, false)
+}
+
+func BenchmarkExternalIMAPDownload(b *testing.B) {
+	benchmarkExternalIMAPFetch(b, true)
+}
+
+func benchmarkExternalIMAPFetch(b *testing.B, download bool) {
 	for _, size := range []int{4 << 10, externalIMAPInlineBodyMaxBytes} {
 		b.Run(fmt.Sprintf("%dKiB", size>>10), func(b *testing.B) {
 			client := newDeliveryIMAPClient(b, nil)
@@ -80,7 +88,13 @@ func BenchmarkExternalIMAPFetchRaw(b *testing.B) {
 			b.SetBytes(int64(size))
 			b.ReportAllocs()
 			for b.Loop() {
-				got, _, err := remote.FetchRaw(b.Context(), "INBOX", 1)
+				var got []byte
+				var err error
+				if download {
+					got, _, err = fetchExternalIMAPDownload(b.Context(), remote, "INBOX", 1)
+				} else {
+					got, _, err = remote.FetchRaw(b.Context(), "INBOX", 1)
+				}
 				if err != nil || len(got) != size {
 					b.Fatalf("FetchRaw: bytes=%d err=%v", len(got), err)
 				}
@@ -129,7 +143,8 @@ func TestExternalIMAPFetchRejectsTruncatedLiteral(t *testing.T) {
 }
 
 func TestFetchNewInlinesSmallBodiesOnly(t *testing.T) {
-	client := newDeliveryIMAPClient(t, nil)
+	trace := &remoteAttachmentTestTrace{}
+	client := newDeliveryIMAPClientWithOptions(t, nil, &imapclient.Options{DebugWriter: trace})
 	small := []byte("From: small@example.com\r\nSubject: small\r\n\r\nshort body\r\n")
 	bigBody := bytes.Repeat([]byte("x"), int(externalIMAPInlineBodyMaxBytes)+1024)
 	big := append([]byte("From: big@example.com\r\nSubject: big\r\n\r\n"), bigBody...)
@@ -148,7 +163,7 @@ func TestFetchNewInlinesSmallBodiesOnly(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	wrapper := &goExternalIMAPClient{client: client}
+	wrapper := &goExternalIMAPClient{client: client, maxMessageBytes: int64(len(big))}
 	messages, err := wrapper.FetchNew(ctx, "INBOX", 0, 10)
 	if err != nil {
 		t.Fatalf("FetchNew: %v", err)
@@ -183,19 +198,43 @@ func TestFetchNewInlinesSmallBodiesOnly(t *testing.T) {
 	if batch[1].SizeBytes != int64(len(big)) || len(batch[1].Raw) != 0 {
 		t.Errorf("compat large size=%d raw=%d", batch[1].SizeBytes, len(batch[1].Raw))
 	}
-	// 大邮件应该能通过 FetchRaw 单独取回，且内容完整。
-	var bigUID uint32
-	for _, msg := range messages {
-		if msg.Subject == "big" {
-			bigUID = msg.UID
-		}
+	// Large bodies are fetched separately, using the size just obtained by FetchNew.
+	a := &App{}
+	a.setConfig(Config{ExternalIMAPMaxMessageMB: 3})
+	large := messages[1]
+	bigUID := large.UID
+	trace.takeCommands()
+	fetched, raw, err := a.externalIMAPMessageBody(ctx, wrapper, "INBOX", large)
+	if err != nil || !bytes.Equal(raw, big) || fetched.Subject != "big" || fetched.SizeBytes != int64(len(big)) || fetched.parsed == nil {
+		t.Fatalf("large message bytes=%d subject=%q size=%d err=%v", len(raw), fetched.Subject, fetched.SizeBytes, err)
 	}
-	raw, _, err := wrapper.FetchRaw(ctx, "INBOX", bigUID)
-	if err != nil {
-		t.Fatalf("FetchRaw: %v", err)
+	commands := trace.takeCommands()
+	if len(commands) != 2 || !strings.HasPrefix(commands[0], "SELECT ") || !strings.Contains(commands[1], "BODY.PEEK[]") {
+		t.Errorf("expected one SELECT and one body FETCH after batch size check, got %q", commands)
 	}
-	if !bytes.Equal(raw, big) {
-		t.Fatalf("FetchRaw returned a different body, got %d bytes, want %d", len(raw), len(big))
+	// Underreported metadata never bypasses the literal limit.
+	underreported := large
+	underreported.SizeBytes--
+	wrapper.maxMessageBytes--
+	if _, raw, err := a.externalIMAPMessageBody(ctx, wrapper, "INBOX", underreported); !errors.Is(err, errExternalIMAPMessageTooLarge) || raw != nil {
+		t.Fatalf("underreported size bytes=%d err=%v", len(raw), err)
+	}
+	trace.takeCommands()
+	// No known generation means no size reuse. Reject before requesting the literal.
+	underreported.UIDValidity = 0
+	if _, _, err := a.externalIMAPMessageBody(ctx, wrapper, "INBOX", underreported); !errors.Is(err, errExternalIMAPMessageTooLarge) {
+		t.Fatal(err)
+	}
+	if commands := trace.takeCommands(); len(commands) != 2 || !strings.Contains(commands[1], "RFC822.SIZE") || strings.Contains(commands[1], "BODY") {
+		t.Errorf("missing size preflight for unknown UIDVALIDITY: %q", commands)
+	}
+	wrapper.maxMessageBytes++
+	large.UIDValidity++
+	if _, _, err := a.externalIMAPMessageBody(ctx, wrapper, "INBOX", large); !errors.Is(err, errExternalIMAPUIDChanged) {
+		t.Fatalf("changed generation: %v", err)
+	}
+	if commands := trace.takeCommands(); len(commands) != 1 || !strings.HasPrefix(commands[0], "SELECT ") {
+		t.Errorf("unexpected FETCH after generation change: %q", commands)
 	}
 	// 旧游标已经越过最后一封时，仍须先核对 SELECT 的 UIDVALIDITY。
 	stale := withExternalIMAPUIDValidity(ctx, messages[0].UIDValidity+1)
@@ -411,5 +450,112 @@ func TestExternalIMAPEmptyListCannotDetachMirrors(t *testing.T) {
 	state, err := a.loadExternalIMAPFolderState(t.Context(), account.ID, "Archive")
 	if err != nil || state.LocalFolderID != id || !a.externalIMAPRemoteMessageExists(t.Context(), account.ID, "Archive", 37, 52) {
 		t.Fatalf("archive state=%+v err=%v", state, err)
+	}
+}
+
+func TestExternalIMAPConcurrentHTMLParsing(t *testing.T) {
+	for i := range 12 {
+		t.Run(fmt.Sprint(i), func(t *testing.T) {
+			t.Parallel()
+			marker := fmt.Sprintf("mail-%02d", i)
+			raw := []byte("Subject: " + marker + "\r\nContent-Type: text/html; charset=utf-8\r\n\r\n" +
+				"<p onclick=\"unsafe()\">" + marker + "</p><img src=\"cid:" + marker + "\"><script>unsafe()</script>")
+			msg, _, err := parseExternalIMAPRawForSnippet(raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if msg.Subject != marker || !strings.Contains(msg.BodyHTML, "cid:"+marker) ||
+				strings.Contains(msg.BodyHTML, "unsafe") || strings.Contains(msg.BodyHTML, "onclick") ||
+				strings.Contains(msg.BodyHTML, "<script") || strings.TrimSpace(msg.BodyText) != marker {
+				t.Fatalf("subject=%q html=%q text=%q", msg.Subject, msg.BodyHTML, msg.BodyText)
+			}
+		})
+	}
+}
+
+func TestExternalIMAPDownloadSizeAndSubject(t *testing.T) {
+	trace := &remoteAttachmentTestTrace{}
+	client := newDeliveryIMAPClientWithOptions(t, nil, &imapclient.Options{DebugWriter: trace})
+	const raw = "Subject: =?UTF-8?B?5rWL6K+V6YKu5Lu2?=\r\nContent-Type: text/html\r\n\r\n<b>original</b>\r\n"
+	cmd := client.Append("INBOX", int64(len(raw)), nil)
+	if _, err := io.WriteString(cmd, raw); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cmd.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	remote := &goExternalIMAPClient{client: client, headerOnly: true, maxMessageBytes: int64(len(raw) - 1)}
+	got, _, err := fetchExternalIMAPDownload(t.Context(), remote, "INBOX", 1)
+	commands := trace.takeCommands()
+	if got != nil || !errors.Is(err, errExternalIMAPMessageTooLarge) || len(commands) != 2 ||
+		!strings.Contains(commands[1], "RFC822.SIZE") || strings.Contains(commands[1], "BODY") {
+		t.Fatalf("oversize bytes=%d err=%v commands=%q", len(got), err, commands)
+	}
+	remote.maxMessageBytes++
+	got, subject, err := fetchExternalIMAPDownload(t.Context(), remote, "INBOX", 1)
+	commands = trace.takeCommands()
+	if err != nil || string(got) != raw || subject != "测试邮件" || len(commands) != 3 || strings.Contains(commands[2], "ENVELOPE") {
+		t.Fatalf("download bytes=%d subject=%q err=%v commands=%q", len(got), subject, err, commands)
+	}
+}
+
+func TestExternalIMAPPendingFetchTargetsOnlyRequestedUID(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	_, mb := defaultAdminUserAndMailbox(t, a)
+	account := insertExternalIMAPPendingTestAccount(t, a, "pending-exact", mb.UserID, mb.ID)
+	trace := &remoteAttachmentTestTrace{}
+	client := newDeliveryIMAPClientWithOptions(t, imap.CapSet{imap.CapIMAP4rev1: {}, imap.CapUIDPlus: {}}, &imapclient.Options{DebugWriter: trace})
+	for i := range 3 {
+		raw := submissionRaw("sender@example.test", "receiver@example.test", fmt.Sprintf("<retry-%d@example.test>", i))
+		cmd := client.Append("INBOX", int64(len(raw)), nil)
+		if _, err := io.WriteString(cmd, raw); err != nil {
+			t.Fatal(err)
+		}
+		if err := cmd.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := cmd.Wait(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	selected, err := client.Select("INBOX", nil).Wait()
+	if err != nil {
+		t.Fatal(err)
+	}
+	remote := &goExternalIMAPClient{client: client, maxMessageBytes: 1 << 20}
+	if err := remote.DeleteMessage(t.Context(), "INBOX", 1); err != nil {
+		t.Fatal(err)
+	}
+	local, err := a.ensureFolder(t.Context(), mb.ID, "Retry")
+	if err != nil {
+		t.Fatal(err)
+	}
+	folder := externalIMAPRemoteFolder{Name: "INBOX", UIDValidity: selected.UIDValidity}
+	retry := func(uid uint32, wantImported, wantSkipped int) []string {
+		t.Helper()
+		seedExternalIMAPPendingRow(t, a, account.ID, folder.UIDValidity, uid, a.now().Add(-time.Minute))
+		trace.takeCommands()
+		imported, skipped, failed, stop, err := a.retryExternalIMAPPendingFetches(t.Context(), account, remote, folder, local, false)
+		if err != nil || stop || failed != 0 || imported != wantImported || skipped != wantSkipped {
+			t.Fatalf("uid=%d imported=%d skipped=%d failed=%d stop=%t err=%v", uid, imported, skipped, failed, stop, err)
+		}
+		var left int
+		if err := a.db.QueryRow("SELECT COUNT(*) FROM external_imap_pending_fetches WHERE account_id=?", account.ID).Scan(&left); err != nil || left != 0 {
+			t.Fatalf("pending=%d err=%v", left, err)
+		}
+		return trace.takeCommands()
+	}
+	if commands := retry(1, 0, 1); len(commands) != 2 || !strings.HasPrefix(commands[0], "SELECT ") || !strings.HasPrefix(commands[1], "UID FETCH 1 ") || strings.Contains(commands[1], "BODY") {
+		t.Errorf("deleted UID must not fetch its successor: %q", commands)
+	}
+	if commands := retry(2, 1, 0); len(commands) != 3 || !strings.HasPrefix(commands[0], "SELECT ") || !strings.HasPrefix(commands[1], "UID FETCH 2 ") || !strings.Contains(commands[1], "RFC822.SIZE") || !strings.HasPrefix(commands[2], "UID FETCH 2 ") || !strings.Contains(commands[2], "BODY.PEEK[]") {
+		t.Errorf("retry should fetch size and body directly: %q", commands)
+	}
+	if !a.externalIMAPRemoteMessageExists(t.Context(), account.ID, folder.Name, folder.UIDValidity, 2) || a.externalIMAPRemoteMessageExists(t.Context(), account.ID, folder.Name, folder.UIDValidity, 3) {
+		t.Fatal("retry imported the wrong UID")
 	}
 }

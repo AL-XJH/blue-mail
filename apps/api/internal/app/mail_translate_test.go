@@ -771,3 +771,194 @@ func TestTranslateHTMLLetsFixedHeightLinksGrow(t *testing.T) {
 		}
 	}
 }
+
+func TestTranslateHTMLPreservesNamesAndAddresses(t *testing.T) {
+	resetTranslateCache(t)
+	defer resetTranslateCache(t)
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		if err := r.ParseForm(); err != nil {
+			t.Error(err)
+		}
+		if got := strings.Join(r.Form["q"], "|"); got != "Contact|Details|Open" {
+			t.Errorf("unexpected provider input %q", got)
+		}
+		var rows [][]string
+		for _, input := range r.Form["q"] {
+			rows = append(rows, []string{"译" + input, "en"})
+		}
+		_ = json.NewEncoder(w).Encode(rows)
+	}))
+	defer srv.Close()
+	overrideEndpoints(t, srv.URL, srv.URL, srv.URL)
+	app := &App{policy: NewHTMLPolicy()}
+	const link = "https://example.test/order?ref=AB42"
+	raw := "From: shop@example.test\r\nContent-Type: text/html; charset=utf-8\r\n\r\n" +
+		`<p lang="en">Contact <span class="brand notranslate logo"><strong>Blue Mail</strong><img alt="Blue Logo" src="cid:logo"></span></p>` +
+		`<p>user+list@example.test</p><a href="` + link + `">` + link + `</a><div class="notranslated">Details</div><a href="` + link + `">Open</a>`
+	msg, _, err := app.parseMaildirMessage([]byte(raw), "reader@example.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := app.translateHTMLTextNodes(t.Context(), app.policy, msg.BodyHTML, "zh-CN", len("ContactDetailsOpen"))
+	if err != nil || result == nil || result.Truncated || hits.Load() != 1 {
+		t.Fatalf("result=%+v err=%v hits=%d", result, err, hits.Load())
+	}
+	for _, want := range []string{`<p lang="en">译Contact`, `<strong>Blue Mail</strong>`, `alt="Blue Logo"`, "user+list@example.test", ">" + link + "</a>", "译Details", "译Open"} {
+		if !strings.Contains(result.TranslatedHTML, want) {
+			t.Errorf("missing %q in %s", want, result.TranslatedHTML)
+		}
+	}
+}
+
+func TestTranslateMailProtectedOnlySkipsFallback(t *testing.T) {
+	resetTranslateCache(t)
+	defer resetTranslateCache(t)
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		_ = json.NewEncoder(w).Encode([]any{[]any{"译文", "en"}})
+	}))
+	defer srv.Close()
+	overrideEndpoints(t, srv.URL, srv.URL, srv.URL)
+	app := &App{policy: NewHTMLPolicy()}
+	for _, text := range []string{"User@Example.TEST", "HTTPS://example.test/report"} {
+		w := httptest.NewRecorder()
+		app.translateMailContent(w, httptest.NewRequest(http.MethodPost, "/", nil), text, "", "", "zh-CN")
+		if w.Code != http.StatusBadRequest || hits.Load() != 0 {
+			t.Errorf("plain address status=%d requests=%d", w.Code, hits.Load())
+		}
+	}
+	for _, rich := range []string{`<p class="notranslate">Blue Mail</p>`, `<p translate="no">Order AB42</p>`, `<img class="notranslate" src="cid:logo" alt="Blue Logo">`, `<p>https://example.test/only</p>`, "<p>user@example.test</p>"} {
+		for _, text := range []string{"", mailHTMLText(rich, false)} {
+			w := httptest.NewRecorder()
+			app.translateMailContent(w, httptest.NewRequest(http.MethodPost, "/", nil), text, rich, "fallback", "zh-CN")
+			if w.Code != http.StatusBadRequest || hits.Load() != 0 {
+				t.Errorf("html=%q status=%d requests=%d", rich, w.Code, hits.Load())
+			}
+		}
+	}
+}
+
+func TestTranslateHTMLNestedOptIn(t *testing.T) {
+	resetTranslateCache(t)
+	defer resetTranslateCache(t)
+	translateCachePut(translateProviderBuiltin, "en", "查看", "View")
+	translateCachePut(translateProviderBuiltin, "en", "更多", "More")
+	app := &App{policy: NewHTMLPolicy()}
+	const source = `<p translate="NO">品牌<span translate="yes">查看</span>系列</p><p>更多</p>`
+	result, err := app.translateHTMLTextNodes(t.Context(), app.policy, source, "en", 4)
+	if err != nil || result == nil || result.Truncated || result.TranslatedText != "品牌View系列\n\nMore" {
+		t.Fatalf("result=%+v err=%v", result, err)
+	}
+}
+
+func TestTranslateRejectsIncompleteBuiltinResponses(t *testing.T) {
+	for _, tc := range []struct {
+		name, source, tail string
+		wantFailure        bool
+	}{
+		{"second JSON value", "dict", "\n{}", false},
+		{"invalid UTF-8", "gtx", "", false},
+		{"short HTTP body", "memory", "", true},
+		{"over response limit", "memory", strings.Repeat(" ", 2<<20), true},
+		{"trailing whitespace", "memory", "\r\n ", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resetTranslateCache(t)
+			defer resetTranslateCache(t)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/dict":
+					if tc.source == "dict" {
+						_, _ = w.Write([]byte("[[\"incomplete\",\"en\"]]" + tc.tail))
+						return
+					}
+				case "/gtx":
+					if tc.source == "gtx" {
+						_, _ = w.Write([]byte("[[[\"broken\xff\",\"source\"]],null,\"en\"]"))
+						return
+					}
+				case "/memory":
+					tail := ""
+					if tc.source == "memory" {
+						tail = tc.tail
+						if tail == "" {
+							w.Header().Set("Content-Length", "500")
+						}
+					}
+					_, _ = w.Write([]byte("{\"responseData\":{\"translatedText\":\"complete\"}}" + tail))
+					return
+				}
+				w.WriteHeader(http.StatusServiceUnavailable)
+			}))
+			defer server.Close()
+			overrideEndpoints(t, server.URL+"/dict", server.URL+"/gtx", server.URL+"/memory")
+			out, _, _, err := (&App{}).translateTexts(t.Context(), []string{"source"}, "en")
+			cached, found := translateCacheGet(translateProviderBuiltin, "en", "source")
+			if tc.wantFailure {
+				if err == nil || found || out[0] != "source" {
+					t.Fatalf("incomplete response accepted: out=%q cached=%t err=%v", out, found, err)
+				}
+			} else if err != nil || out[0] != "complete" || cached != "complete" {
+				t.Fatalf("out=%q cache=%q err=%v", out, cached, err)
+			}
+		})
+	}
+}
+
+func TestTranslateHTMLRepeatedStyleSeparatesLinks(t *testing.T) {
+	resetTranslateCache(t)
+	defer resetTranslateCache(t)
+	a := &App{policy: NewHTMLPolicy()}
+	translateCachePut(translateProviderBuiltin, "en", "详情", "Details")
+	const style = ` style="height:24px;white-space:nowrap"`
+	const link = `<a href="https://example.test/"` + style + `>详情</a>`
+	const span = `<span` + style + `>详情</span>`
+	for _, src := range []string{link + span + link, span + link + span} {
+		result, err := a.translateHTMLTextNodes(t.Context(), a.policy, a.policy.Sanitize(src), "en", 100)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Count(result.TranslatedHTML, "height: auto; white-space: normal") != strings.Count(src, "<a ") || strings.Count(result.TranslatedHTML, "height: 24px; white-space: normal") != strings.Count(src, "<span ") {
+			t.Fatal(result.TranslatedHTML)
+		}
+	}
+}
+
+func TestTranslateHTMLExpandsTextBlocks(t *testing.T) {
+	resetTranslateCache(t)
+	defer resetTranslateCache(t)
+	a := &App{policy: NewHTMLPolicy()}
+	const title = "View the full delivery schedule for your upcoming order"
+	translateCachePut(translateProviderBuiltin, "en", "详情", title)
+	translateCachePut(translateProviderBuiltin, "en", "原文", "原文")
+	const fixed = ` style="height:24px;line-height:20px;white-space:nowrap"`
+	const label = ` style="height:24px;display:inline-block;line-height:20px"`
+	for _, src := range []string{
+		`<h2` + fixed + `><strong>详情</strong></h2><span` + fixed + `>详情</span>`,
+		`<span` + fixed + `>详情</span><p` + fixed + `>详情</p>`,
+		`<a href="https://example.test/"><span` + label + `>详情</span></a><table><tr><td` + label + `>详情</td></tr></table>`,
+	} {
+		r, err := a.translateHTMLTextNodes(t.Context(), a.policy, a.policy.Sanitize(src), "en", 100)
+		if err != nil {
+			t.Fatal(err)
+		}
+		clean := a.policy.Sanitize(r.TranslatedHTML)
+		if strings.Count(clean, "height: auto") != 1 || strings.Count(clean, "height: 24px") != 1 ||
+			strings.Count(clean, "line-height: 20px") != 2 || strings.Count(r.TranslatedText, title) != 2 ||
+			strings.Contains(clean, `<span style="height: auto; line-height`) || strings.Contains(clean, `<td style="height: auto`) {
+			t.Errorf("unexpected translated block sizing: %s", clean)
+		}
+	}
+	const preserved = `<h3 style="height:0px">详情</h3><h4 style="height:100%">详情</h4><h2 style="height:25px">详情 <i>原文</i></h2><p style="height:26px">详情后缀</p>`
+	r, err := a.translateHTMLTextNodes(t.Context(), a.policy, a.policy.Sanitize(preserved), "en", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !r.Truncated || strings.Contains(r.TranslatedHTML, "height: auto") ||
+		!strings.Contains(r.TranslatedHTML, "height: 25px") || !strings.Contains(r.TranslatedHTML, "height: 26px") {
+		t.Errorf("mixed text resized: %s", r.TranslatedHTML)
+	}
+}

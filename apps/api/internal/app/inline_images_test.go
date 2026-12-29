@@ -395,16 +395,26 @@ func TestInlineImageMigrationDefersWhenMaildirRootUnavailable(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := a.migrateInlineImageContentIDs(ctx); err != nil {
-		t.Fatalf("migration: %v", err)
+	checkDeferred := func() {
+		t.Helper()
+		if err := a.migrateInlineImageContentIDs(ctx); err != nil {
+			t.Fatal(err)
+		}
+		var markerRows int
+		if err := a.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM system_settings WHERE key=?", inlineImageMigrationMarker).Scan(&markerRows); err != nil {
+			t.Fatal(err)
+		}
+		if markerRows != 0 {
+			t.Fatal("marker written while the maildir root was unavailable")
+		}
 	}
-	var markerRows int
-	if err := a.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM system_settings WHERE key=?`, inlineImageMigrationMarker).Scan(&markerRows); err != nil {
+	checkDeferred()
+	// A mount placeholder exists but cannot be opened as a Maildir.
+	if err := os.WriteFile(root, nil, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if markerRows != 0 {
-		t.Fatalf("marker written while the maildir root was unavailable")
-	}
+	defer os.Remove(root)
+	checkDeferred()
 }
 
 func BenchmarkInlineAttachmentComparison(b *testing.B) {
@@ -547,5 +557,83 @@ func TestInlineImageMigrationResumesWithIdenticalAttachmentBytes(t *testing.T) {
 	}
 	if got := readState(); got != state {
 		t.Fatalf("replay changed message state: %+v, want %+v", got, state)
+	}
+}
+
+func TestInlineImageMigrationDistinguishesIdenticalDownloads(t *testing.T) {
+	a, ctx, box := invariantFixture(t)
+	stopTestWorkers(a)
+	_, parts, err := a.parseMaildirMessage([]byte(inlineImageRawMail), "")
+	if err != nil || len(parts) != 1 {
+		t.Fatalf("parts=%d err=%v", len(parts), err)
+	}
+	for _, withImage := range []bool{false, true} {
+		id, _, _ := insertInboxMessage(t, a, ctx, box, "<"+newID("inline")+"@example.test>", true)
+		if err := os.WriteFile(trackedRawPath(t, a, id), []byte(inlineImageRawMail), 0600); err != nil {
+			t.Fatal(err)
+		}
+		// A download and a separate inline image have the same name and bytes.
+		// The image row may also have been removed since the original import.
+		part := parts[0]
+		part.ContentID = ""
+		part.ContentType = "application/octet-stream"
+		if _, err := a.storeAttachmentWithDB(ctx, a.db, id, part); err != nil {
+			t.Fatal(err)
+		}
+		if withImage {
+			part.ContentType = "image/png"
+			if _, err := a.storeAttachmentWithDB(ctx, a.db, id, part); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := a.db.Exec("UPDATE messages SET has_attachments=1,body_html='<p>legacy</p>' WHERE id=?", id); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.db.Exec("DELETE FROM system_settings WHERE key=?", inlineImageMigrationMarker); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.migrateInlineImageContentIDs(ctx); err != nil {
+			t.Fatal(err)
+		}
+		var body, cid string
+		if err := a.db.QueryRow("SELECT m.body_html,coalesce(a.content_id,'') FROM messages m JOIN attachments a ON a.message_id=m.id WHERE m.id=? AND a.content_type='application/octet-stream'", id).Scan(&body, &cid); err != nil {
+			t.Fatal(err)
+		}
+		if cid != "" || strings.Contains(body, "cid:logo@example.test") != withImage {
+			t.Errorf("withImage=%t download CID=%q body=%q", withImage, cid, body)
+		}
+	}
+}
+
+func TestInlineImageMigrationSkipsUnrelatedContentIDs(t *testing.T) {
+	a, ctx, mb := invariantFixture(t)
+	stopTestWorkers(a)
+	// A multipart/related root can itself have a Content-ID. The accompanying
+	// download has none, so there is no attachment to compare on disk.
+	const raw = "Content-Type: multipart/related; boundary=b\r\n\r\n" +
+		"--b\r\nContent-Type: text/html\r\nContent-ID: <body@example.test>\r\n\r\n<p>Text</p>\r\n" +
+		"--b\r\nContent-Type: application/pdf; name=invoice.pdf\r\n\r\nPDF\r\n--b--\r\n"
+	for range 12 {
+		id, _, _ := insertInboxMessage(t, a, ctx, mb, "<"+newID("invoice")+"@example.test>", true)
+		if err := os.WriteFile(trackedRawPath(t, a, id), []byte(raw), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.db.Exec("UPDATE messages SET has_attachments=1 WHERE id=?", id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := a.db.Exec("DELETE FROM system_settings WHERE key=?", inlineImageMigrationMarker); err != nil {
+		t.Fatal(err)
+	}
+	queries := countMailQueries(t, a)
+	if err := a.migrateInlineImageContentIDs(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if n := queries.Load(); n != 2 {
+		t.Fatalf("got %d reads, want only marker and candidate list", n)
+	}
+	var marker string
+	if err := a.db.QueryRow("SELECT value FROM system_settings WHERE key=?", inlineImageMigrationMarker).Scan(&marker); err != nil || marker != "v1" {
+		t.Fatalf("marker=%q err=%v", marker, err)
 	}
 }

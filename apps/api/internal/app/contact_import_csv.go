@@ -13,27 +13,58 @@ import (
 func contactCSVColumn(header string) string {
 	label := strings.ToLower(strings.Join(strings.Fields(header), " "))
 	switch label {
-	case "name", "display name", "full name", "姓名", "显示名称", "名称":
+	case "name", "display name", "full name", "姓名", "显示名称", "名称", "顯示名稱", "名稱":
 		return "name"
 	case "first name", "given name", "名":
 		return "first"
 	case "last name", "family name", "姓":
 		return "last"
-	case "note", "notes", "备注":
+	case "note", "notes", "备注", "備註":
 		return "note"
-	case "email", "e-mail", "email address", "e-mail address", "primary email", "邮箱", "电子邮箱", "邮件地址", "电子邮件地址":
+	case "email", "e-mail", "email address", "e-mail address", "primary email", "邮箱", "邮箱地址", "电子邮箱", "邮件地址", "郵箱", "郵箱地址", "電子郵箱", "郵件地址":
 		return "email1"
 	case "secondary email":
 		return "email2"
 	}
+	// Outlook uses an unnumbered first address and independent display
+	// names. Localized headers can omit spaces around the number.
+	for _, prefix := range []string{"电子邮件", "電子郵件"} {
+		rest, ok := strings.CutPrefix(label, prefix)
+		if !ok {
+			continue
+		}
+		for _, suffix := range []string{"地址", "显示名称", "顯示名稱"} {
+			if index, ok := strings.CutSuffix(rest, suffix); ok {
+				return contactCSVNumberedColumn(strings.TrimSpace(index), suffix)
+			}
+		}
+		return ""
+	}
 	// E-mail 1 - Value, Email 2 - Value, E-mail 2 Address, etc.
 	label = strings.Replace(label, "e-mail ", "email ", 1)
+	if label == "email display name" {
+		return "display1"
+	}
 	if rest, ok := strings.CutPrefix(label, "email "); ok {
 		index, suffix, _ := strings.Cut(rest, " ")
-		n, err := strconv.Atoi(index)
-		if err == nil && n > 0 && n <= 256 && strconv.Itoa(n) == index && (suffix == "- value" || suffix == "address" || suffix == "") {
-			return "email" + index
-		}
+		return contactCSVNumberedColumn(index, suffix)
+	}
+	return ""
+}
+
+func contactCSVNumberedColumn(index, suffix string) string {
+	if index == "" {
+		index = "1"
+	}
+	n, err := strconv.Atoi(index)
+	if err != nil || n < 1 || n > 256 || strconv.Itoa(n) != index {
+		return ""
+	}
+	switch suffix {
+	case "- value", "address", "", "地址":
+		return "email" + index
+	case "display name", "显示名称", "顯示名稱":
+		return "display" + index
 	}
 	return ""
 }
@@ -89,7 +120,7 @@ func readContactCSVHeader(data string) (*csv.Reader, []string, error) {
 
 // CSV is UTF-8 with a required header. An empty name or note cell is omitted,
 // so importing a sparse spreadsheet cannot erase it.
-func parseContactCSV(data string) ([]contactFields, error) {
+func (src *contactImportSource) parseContactCSV(data string) ([]contactFields, error) {
 	// encoding/csv allocates per field before checking record width. Bound
 	// delimiter-heavy input even within the JSON body limit.
 	separatorCount := strings.Count(data, ",") + strings.Count(data, ";") + strings.Count(data, "\t")
@@ -105,7 +136,7 @@ func parseContactCSV(data string) ([]contactFields, error) {
 		return nil, errors.New("invalid CSV header")
 	}
 	columns := make(map[string]int)
-	var addresses []int
+	var addresses []string
 	for i, h := range header {
 		key := contactCSVColumn(h)
 		if key == "" {
@@ -116,7 +147,7 @@ func parseContactCSV(data string) ([]contactFields, error) {
 		}
 		columns[key] = i
 		if strings.HasPrefix(key, "email") {
-			addresses = append(addresses, i)
+			addresses = append(addresses, key)
 		}
 	}
 	var items []contactFields
@@ -146,18 +177,25 @@ func parseContactCSV(data string) ([]contactFields, error) {
 			fields.Note = &note
 		}
 		before := len(items)
-		for _, col := range addresses {
+		for _, key := range addresses {
+			col := columns[key]
 			if strings.TrimSpace(row[col]) == "" {
 				continue
 			}
 			if len(items) >= maxContactImportItems {
 				return nil, errors.New("too many CSV email addresses")
 			}
-			fields.Email = &row[col]
-			items = append(items, fields)
+			contact := fields
+			contact.Email = &row[col]
+			if contact.Name == nil {
+				if display := field("display" + strings.TrimPrefix(key, "email")); display != "" {
+					contact.Name = &display
+				}
+			}
+			items = append(items, contact)
 		}
-		if len(items) == before {
-			return nil, fmt.Errorf("CSV record %d requires an email", record)
+		if err := src.record(record, len(items)-before); err != nil {
+			return nil, fmt.Errorf("CSV record %d: %w", record, err)
 		}
 	}
 	return items, nil

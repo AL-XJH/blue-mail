@@ -59,12 +59,12 @@ export function BackupRestoreDialog({
         )
   // 恢复大小预检对所有入口生效：发现结果看索引记录，普通任务看归档本身。
   // 非正数视为未知并按失败关闭处理，避免 0 字节同时绕过上下限判断。
-  const reportedBytes = discoveryEntry?.bytes ?? source.artifact.bytes
+  const reportedBytes = discoveryEntry ? discoveryEntry.bytes : source.artifact.bytes
   const effectiveBytes =
-    typeof reportedBytes === "number" && Number.isFinite(reportedBytes) && reportedBytes > 0
+    typeof reportedBytes === "number" && Number.isSafeInteger(reportedBytes) && reportedBytes > 0
       ? reportedBytes
       : 0
-  const effectiveSha256 = discoveryEntry?.sha256 || source.artifact.sha256
+  const effectiveSha256 = discoveryEntry ? discoveryEntry.sha256 : source.artifact.sha256
   const restoreLimitBytes =
     typeof maxBytes === "number" && Number.isFinite(maxBytes) && maxBytes > 0 ? maxBytes : undefined
   const sizeUnknown = effectiveBytes <= 0
@@ -73,13 +73,15 @@ export function BackupRestoreDialog({
   const limitLabel = restoreLimitBytes === undefined ? "" : formatBytes(restoreLimitBytes)
   const blockedMessage = !available
     ? uiText("服务器尚未配置私有恢复工作区")
-    : sizeUnknown
-      ? uiText("无法确认此备份的大小，请刷新后重试")
-      : exceedsLimit
-        ? uiText("此备份超过本实例恢复上限 {0}；请使用独立 CLI", [limitLabel])
-        : unknownLimit
-          ? uiText("无法确认本实例恢复大小上限，请刷新后重试")
-          : ""
+    : typeof effectiveSha256 !== "string" || !/^[a-f0-9]{64}$/i.test(effectiveSha256)
+      ? uiText("备份任务已变化，请刷新后重试")
+      : sizeUnknown
+        ? uiText("无法确认此备份的大小，请刷新后重试")
+        : exceedsLimit
+          ? uiText("此备份超过本实例恢复上限 {0}；请使用独立 CLI", [limitLabel])
+          : unknownLimit
+            ? uiText("无法确认本实例恢复大小上限，请刷新后重试")
+            : ""
   const restorable =
     source.kind !== "restore" &&
     (source.kind !== "discover" || (!!discoveryEntry && !!source.discovery?.ready)) &&
@@ -256,7 +258,9 @@ export function BackupRestoreDialog({
                 <div>
                   <dt>{uiText(discoveryEntry ? "索引记录完成时间" : "归档发布时间")}</dt>
                   <dd>
-                    {formatDateTime(discoveryEntry?.completedAt || source.artifact.publishedAt)}
+                    {formatDateTime(
+                      discoveryEntry ? discoveryEntry.completedAt : source.artifact.publishedAt
+                    )}
                   </dd>
                 </div>
                 <div>

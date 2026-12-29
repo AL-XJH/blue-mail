@@ -25,8 +25,6 @@ test("Mini App replies preserve address boundaries from message headers through 
     mailboxId: "box",
     folder: "Inbox",
     from: "sender@example.org",
-    receivedAt: "2026-01-02T00:00:00Z",
-    snippet: "",
     subject: "Hello",
     to: ["、sales@example.org", "other@example.org"],
     cc: [],
@@ -44,12 +42,11 @@ test("Mini App replies preserve address boundaries from message headers through 
   const sent = []
   const attempts = []
   let mismatch = true
-  t.mock.method(api, "send", async (payload) => {
-    const { mailboxId, to, clientToken } = payload
+  t.mock.method(api, "send", async ({ mailboxId, to, clientToken }) => {
     attempts.push(clientToken)
     if (mismatch) return { id: "other", mailboxId, to: ["unrelated@example.org"] }
     sent.push(to)
-    return { ...payload, id: "sent", folder: "Sent", subject: payload.subject || "(no subject)", bodyText: payload.text }
+    return { id: "sent", mailboxId, to, cc: [] }
   })
   await act(async () => root.render(h(QueryClientProvider, { client }, h(MiniAppPage))))
   async function reply() {
@@ -100,8 +97,6 @@ test("Mini App rejects ambiguous rows, repeated cursors and a detail from anothe
     mailboxId: "box",
     folder: "Inbox",
     from: "sender@example.org",
-    receivedAt: "2026-01-02T00:00:00Z",
-    snippet: "",
     subject: "Example",
     to: [],
     cc: [],
@@ -151,7 +146,7 @@ test("Mini App protects copy-only drafts, blocks exposed Bcc and verifies all se
   const sends = []
   t.mock.method(api, "send", async (payload) => {
     sends.push(payload)
-    return { ...payload, id: "sent", folder: "Sent", subject: payload.subject || "(no subject)", bodyText: payload.text, bcc: sends.length === 1 ? [] : payload.bcc }
+    return { ...payload, id: "sent", bcc: sends.length === 1 ? [] : payload.bcc }
   })
   await act(async () => root.render(h(QueryClientProvider, { client }, h(MiniAppPage))))
   const field = (name) => document.querySelector('input[name="' + name + '"]')

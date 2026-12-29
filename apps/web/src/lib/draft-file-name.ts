@@ -3,11 +3,11 @@ import { utf8ByteLength } from "./compose-address"
 // 一次或多次重命名都要记住最初选取的文件。只有真正补加的同名文件能抵消缺件。
 const originals = new WeakMap<File, File>()
 
-export function originalDraftFile(file: File) {
+function originalDraftFile(file: File) {
   return originals.get(file) ?? file
 }
 
-export function addedDraftFileNames(files: File[], initial: Pick<ReadonlySet<File>, "has">) {
+export function addedDraftFileNames(files: File[], initial: ReadonlySet<File>) {
   return files
     .map(originalDraftFile)
     .filter((file) => !initial.has(file))

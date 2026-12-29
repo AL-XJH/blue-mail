@@ -209,8 +209,22 @@ var verificationDigitGroups = regexp.MustCompile(`\b[0-9]+(?:[\p{Zs}\t]+[0-9]+)+
 
 const fullWidthDigitPrefix = "\xef\xbc" // 全角数字 U+FF10 到 U+FF19 的 UTF-8 前缀
 
+// 全角逗号、冒号等也有同样的前两个字节。只在确有数字时才做转换。
+func hasFullWidthDigit(s string) bool {
+	for {
+		_, rest, found := strings.Cut(s, fullWidthDigitPrefix)
+		if !found || rest == "" {
+			return false
+		}
+		if rest[0] >= 0x90 && rest[0] <= 0x99 {
+			return true
+		}
+		s = rest
+	}
+}
+
 func normalizeVerificationDigits(line string) string {
-	if strings.Contains(line, fullWidthDigitPrefix) {
+	if hasFullWidthDigit(line) {
 		line = strings.Map(func(r rune) rune {
 			if r >= '０' && r <= '９' {
 				return '0' + r - '０'
@@ -244,11 +258,11 @@ func extractVerificationCode(subject, text string) string {
 	// 先截断正文再拼主题，否则长正文会把末尾的主题（兜底来源）整体截掉。
 	text = clipRunes(text, verificationScanLimit)
 	const digits = "0123456789"
-	if !strings.ContainsAny(text, digits) && !strings.ContainsAny(subject, digits) &&
-		!strings.Contains(text, fullWidthDigitPrefix) && !strings.Contains(subject, fullWidthDigitPrefix) {
-		return ""
-	}
 	for _, part := range []string{text, subject} {
+		// 正文和主题各自独立。主题里的日期不能让整篇无数字的正文进入逐行匹配。
+		if !strings.ContainsAny(part, digits) && !hasFullWidthDigit(part) {
+			continue
+		}
 		// A body hint must not turn an unrelated numeric subject into a code.
 		keywordLine, index := -1, -1
 		for line := range strings.SplitSeq(strings.TrimSpace(part), "\n") {

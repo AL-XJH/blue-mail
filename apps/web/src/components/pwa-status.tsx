@@ -26,7 +26,6 @@ function useOfflineShell(enabled: boolean) {
       stopped = true
       worker?.removeEventListener("statechange", checkInstall)
       window.removeEventListener("online", register)
-      window.removeEventListener("load", register)
       stopObserving()
     }
     function failed() {
@@ -42,7 +41,7 @@ function useOfflineShell(enabled: boolean) {
       else stop()
     }
     async function register() {
-      if (stopped || document.readyState !== "complete" || !window.navigator.onLine) return
+      if (stopped || !window.navigator.onLine) return
       if (pending) {
         retry = true
         // 页面冻结期间可能错过 statechange，恢复时以当前安装状态为准。
@@ -52,19 +51,9 @@ function useOfflineShell(enabled: boolean) {
       pending = true
       retry = false
       try {
-        const workers = window.navigator.serviceWorker
-        const current = await workers.getRegistration("/")
-        if (stopped) return
-        const url = new URL("/service-worker.js", window.location.origin).href
-        // 不能替换同域其他应用的根作用域 worker。
-        if (
-          current &&
-          [current.installing, current.waiting, current.active].some(
-            (worker) => worker && worker.scriptURL !== url
-          )
-        )
-          return stop()
-        const registration = await workers.register(url, { scope: "/", updateViaCache: "none" })
+        const registration = await window.navigator.serviceWorker.register("/service-worker.js", {
+          updateViaCache: "none",
+        })
         if (stopped) return
         // register() 可在 install 的 waitUntil 结束前返回，预缓存失败会变为 redundant。
         worker = registration.installing
@@ -79,8 +68,7 @@ function useOfflineShell(enabled: boolean) {
       }
     }
     // StrictMode 首次 effect 清理后再启动，避免重复注册。
-    if (document.readyState === "complete") queueMicrotask(register)
-    else window.addEventListener("load", register, { once: true })
+    queueMicrotask(register)
     window.addEventListener("online", register)
     const stopObserving = observeResume(register)
     return stop
@@ -127,8 +115,8 @@ export function PwaStatus({ production }: { production: boolean }) {
       {enabled && (
         <>
           <link rel="manifest" href="/manifest.webmanifest" />
-          <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
-          <meta name="theme-color" content="#1d56d3" />
+          <link rel="apple-touch-icon" href="/pwa-192.png" />
+          <meta name="theme-color" content="#176af9" />
           <PwaInstall online={!offline} />
         </>
       )}

@@ -185,36 +185,22 @@ export function samePageBoundaries(previous: MessagePage, next: MessagePage): bo
   )
 }
 
-// 轮询绕过 Query.fetch。若探测开始时缓存已经是乐观值，成功回执不会再改变
-// 查询引用。只给当时在途的探测记下确认值，保留新邮件和其他字段的变化。
-type ProbeFlags = Partial<Pick<MailMessage, "isRead" | "isStarred">>
-type ActiveProbe = { queryKey: QueryKey; flags: Map<string, ProbeFlags> }
-const probes = new WeakMap<QueryClient, Set<ActiveProbe>>()
-
-export function confirmMailProbeFlag(
-  client: QueryClient,
-  matches: (key: QueryKey) => boolean,
-  id: string,
-  field: keyof ProbeFlags,
-  value: boolean
-) {
-  for (const probe of probes.get(client) ?? []) {
-    if (matches(probe.queryKey)) probe.flags.set(id, { ...probe.flags.get(id), [field]: value })
-  }
+// QueryCache.find 即使指定完整键也会复制并扫描所有查询。沿用 QueryClient
+// 的默认选项解析哈希，与 getQueryState 一样直接命中缓存索引。
+export function indexedMailQuery<T>(client: QueryClient, queryKey: QueryKey) {
+  const { queryHash } = client.defaultQueryOptions({ queryKey })
+  return client.getQueryCache().get<T>(queryHash)
 }
 
-function applyProbeFlags(pages: MessagePage[], flags: Map<string, ProbeFlags>) {
-  if (!flags.size) return pages
-  return pages.map((page) => {
-    if (!page.items?.some((row) => flags.has(row.id))) return page
-    return {
-      ...page,
-      items: page.items.map((row) => {
-        const patch = flags.get(row.id)
-        return patch ? { ...row, ...patch } : row
-      }),
-    }
-  })
+// 探测不经过 React Query。乐观更新后才发出的探测，可能在写入确认后才返回，
+// 此时缓存引用并没有变化。单独撤销这些探测的写回资格，不影响下一次刷新。
+type MailProbe = { queryKey: QueryKey }
+const activeProbes = new WeakMap<QueryClient, Set<MailProbe>>()
+
+export function supersedeMailProbes(client: QueryClient, matches: (key: QueryKey) => boolean) {
+  const probes = activeProbes.get(client)
+  if (!probes) return
+  for (const probe of probes) if (matches(probe.queryKey)) probes.delete(probe)
 }
 
 // 探测期间若已翻页、切换查询或有乐观更新，旧响应不能盖过新状态。
@@ -236,9 +222,10 @@ export async function probeMailPages(
     onStart: () => void
   }
 ) {
-  const before = client.getQueryState<InfiniteData<MessagePage>>(queryKey)
-  const current = before?.data
-  if (signal.aborted || before?.fetchStatus !== "idle") return
+  const query = indexedMailQuery<InfiniteData<MessagePage>>(client, queryKey)
+  if (signal.aborted || !query || query.state.fetchStatus !== "idle") return
+  const before = query.state
+  const current = before.data
   // 刷新失败时仍可能保留旧分页。只探测首页再 setQueryData 会清除错误和失效
   // 标记，连未重新验证的后续页也会恢复显示。交由原查询重建完整游标链。
   if (before.status === "error" || before.isInvalidated) {
@@ -251,13 +238,15 @@ export async function probeMailPages(
   const cursor = current.pageParams[pageIndex]
   const previous = current.pages[pageIndex]
   const visibleCursor = pageIndex > 0 && previous && typeof cursor === "string" ? cursor : ""
+  const probes = activeProbes.get(client) ?? new Set<MailProbe>()
+  activeProbes.set(client, probes)
+  const probe = { queryKey }
+  probes.add(probe)
   const stillCurrent = () =>
-    !signal.aborted && active.has(probe) && client.getQueryState(queryKey) === before
-  const active = probes.get(client) ?? new Set<ActiveProbe>()
-  const probe: ActiveProbe = { queryKey, flags: new Map() }
-  active.add(probe)
-  probes.set(client, active)
-
+    !signal.aborted &&
+    probes.has(probe) &&
+    query.state === before &&
+    client.getQueryCache().get(query.queryHash) === query
   const speculative = parallel && visibleCursor ? new AbortController() : undefined
   try {
     const firstRequest = loadPage("", signal)
@@ -290,11 +279,10 @@ export async function probeMailPages(
       const pageParams = [""]
       const seen = new Set(pageParams)
       const last = clampPageIndex(pageIndex, current.pages.length)
-      const query = client.getQueryCache().find({ queryKey, exact: true })
       for (let index = 1; index < current.pages.length; index++) {
         // 另一个阅读器可能在补页期间订阅同一列表。此时保留整条链，
         // 直接沿当前游标继续，避免从首页重新请求已补过的页。
-        if (index > last && (query?.getObserversCount() ?? 0) <= 1) break
+        if (index > last && query.getObserversCount() <= 1) break
         const param = pages[index - 1].nextCursor
         if (!param) break
         // 可见页也已探测过时，只有新链仍指向相同游标才能复用这次响应。
@@ -327,6 +315,7 @@ export async function probeMailPages(
     // against newer data or interrupt an in-progress page load.
     if (stillCurrent()) throw error
   } finally {
+    probes.delete(probe)
     // A failed head or a changed cursor can leave the speculative read unused.
     active.delete(probe)
     speculative?.abort()

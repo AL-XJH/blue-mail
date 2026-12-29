@@ -62,6 +62,30 @@ func (a *App) offerBackupRestore(execution backupRestoreExecution) bool {
 	return false
 }
 
+// Admission already owns a database lease before the local handoff. Once
+// offers have stopped, either the worker or this drain owns each execution.
+func (a *App) drainBackupRestores() {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	for {
+		select {
+		case execution, ok := <-a.backupRestoreRequests:
+			if !ok {
+				return
+			}
+			execution.clearSecrets()
+			if execution.Lease.ID == "" {
+				continue
+			}
+			if err := a.finishBackupUpload(ctx, execution.Lease, nil, "server_shutdown"); err != nil && !errors.Is(err, errBackupConflict) {
+				a.log.Warn("failed to finalize buffered restore during shutdown", "job", execution.Lease.ID, "error", err)
+			}
+		default:
+			return
+		}
+	}
+}
+
 type backupRestoreRequest struct {
 	SourceJobID          string `json:"sourceJobId"`
 	DestinationID        string `json:"destinationId"`
@@ -772,10 +796,8 @@ func (a *App) executeBackupRestore(ctx context.Context, execution backupRestoreE
 	// Credential refresh can outlive cancellation or the worker lease. Verify
 	// the current grant against the selected destination, even when the object
 	// belongs to a historical Drive folder discovered on another instance.
-	if err := a.checkBackupTransferTarget(ctx, job.Targets[0]); err != nil {
-		return "restore_interrupted"
-	}
-	if current, err := a.activeBackupJob(ctx, execution.Lease, false); err != nil || current.job.Kind != "restore" || ctx.Err() != nil {
+	current, err := a.activeBackupJob(ctx, execution.Lease, false, backupDestinationSetting, backupDriveClientSetting)
+	if err != nil || current.job.Kind != "restore" || a.checkBackupTransferTarget(ctx, current, job.Targets[0]) != nil {
 		return "restore_interrupted"
 	}
 	receipt, err := download(ctx, config, job.Restore.ObjectKey, job.Artifact.SHA256, output, opts, credentials)

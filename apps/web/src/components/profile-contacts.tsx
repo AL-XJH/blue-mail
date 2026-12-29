@@ -5,6 +5,7 @@ import { type Contact as AddressBookContact } from "@/lib/api"
 import { Button } from "@/components/ui/button"
 import { contactProblems } from "@/lib/profile-contact-input"
 import { sameContact } from "@/lib/profile-contact"
+import { contactsToCsv } from "@/lib/profile-contact-csv"
 import { contactsToVCard } from "@/lib/contact-vcard"
 import { PaginationBar } from "@/components/ui/pagination-bar"
 import { Checkbox } from "@/components/ui/checkbox"
@@ -172,7 +173,7 @@ export default function ContactsSection({
               <DialogTrigger asChild>
                 <Button type="button" size="sm" variant="outline" disabled={actionsDisabled}>
                   <Upload />
-                  {uiText("导入 vCard")}
+                  {uiText("导入 vCard 或 CSV")}
                 </Button>
               </DialogTrigger>
               {importing && (
@@ -705,17 +706,19 @@ function ExportContacts({
     setFailed(false)
     setReviewed(next ? items : null)
   }
-  function download() {
+  function download(format: "vcf" | "csv") {
     if (!reviewed || changed || disabled) return
     try {
-      const file = new Blob([contactsToVCard(reviewed, includeNotes)], {
-        type: "text/vcard;charset=utf-8",
+      const csv = format === "csv"
+      const serialize = csv ? contactsToCsv : contactsToVCard
+      const file = new Blob([serialize(reviewed, includeNotes)], {
+        type: csv ? "text/csv;charset=utf-8" : "text/vcard;charset=utf-8",
       })
       const link = document.createElement("a")
       const url = URL.createObjectURL(file)
       window.setTimeout(() => URL.revokeObjectURL(url), 30_000)
       link.href = url
-      link.download = "blue-mail-contacts.vcf"
+      link.download = "blue-mail-contacts." + format
       link.click()
       review(false)
     } catch {
@@ -779,9 +782,19 @@ function ExportContacts({
               {uiText("重新核对")}
             </Button>
           ) : (
-            <Button type="button" disabled={disabled} onClick={download}>
-              {uiText("下载 vCard (.vcf)")}
-            </Button>
+            <>
+              <Button
+                type="button"
+                variant="outline"
+                disabled={disabled}
+                onClick={() => download("csv")}
+              >
+                {uiText("下载 CSV (.csv)")}
+              </Button>
+              <Button type="button" disabled={disabled} onClick={() => download("vcf")}>
+                {uiText("下载 vCard (.vcf)")}
+              </Button>
+            </>
           )}
         </DialogFooter>
       </DialogContent>

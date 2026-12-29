@@ -7,8 +7,7 @@ import (
 )
 
 func BenchmarkLoginFailureWithRecentRows(b *testing.B) {
-	a := benchNewApp(b)
-	stopTestWorkers(a)
+	a, counts := countedAdminApp(b)
 	ctx := b.Context()
 	now := time.Date(2026, 2, 1, 12, 34, 56, 123000000, time.UTC)
 	a.setNow(func() time.Time { return now })
@@ -18,11 +17,13 @@ func BenchmarkLoginFailureWithRecentRows(b *testing.B) {
  SELECT 'account',printf('%064x',n),1,?,'',? FROM batch`, stamp, stamp); err != nil {
 		b.Fatal(err)
 	}
+	*counts = adminSQLCounts{}
 	for b.Loop() {
 		if _, err := a.recordLoginFailure(ctx, "recent@example.test", "192.0.2.91"); err != nil {
 			b.Fatal(err)
 		}
 	}
+	b.ReportMetric(float64(counts.reads+counts.writes)/float64(b.N), "statements/op")
 }
 
 func TestLoginRateLimitPruneCutoff(t *testing.T) {
@@ -154,4 +155,50 @@ func TestLoginRateLimitProbesUseOneRead(t *testing.T) {
 		t.Fatal(err)
 	}
 	reserve(errReauthRateLimited)
+}
+
+func TestLoginRateLimitBatchBoundaries(t *testing.T) {
+	a, counts := countedAdminApp(t)
+	ctx := t.Context()
+	now := time.Date(2026, 2, 1, 12, 34, 56, 123456789, time.UTC)
+	a.setNow(func() time.Time { return now })
+	const email, ip = "batch@example.test", "192.0.2.99"
+	attempt := func(account, address string, retry time.Duration, maxStatements int) {
+		t.Helper()
+		*counts = adminSQLCounts{}
+		got, err := a.recordLoginFailure(ctx, account, address)
+		if err != nil || got != retry || counts.reads+counts.writes > maxStatements {
+			t.Fatalf("retry=%v want=%v counts=%+v err=%v", got, retry, *counts, err)
+		}
+	}
+	for i := 1; i < loginRateLimitAccountFailures; i++ {
+		attempt(email, ip, 0, 3)
+	}
+	attempt(email, ip, loginRateLimitLockDuration, 5)
+	attempt(email, "192.0.2.100", 0, 3) // plain account is audit-only
+	attempt("", ip, 0, 3)
+	now = now.Add(loginRateLimitWindow)
+	attempt(email, ip, 0, 6)
+	for _, subject := range loginRateLimitSubjects(email, ip) {
+		var n int
+		var blocked, window string
+		err := a.db.QueryRow("SELECT failure_count,blocked_until,window_started_at FROM login_rate_limits WHERE scope=? AND subject_hash=?", subject.scope, subject.hash).Scan(&n, &blocked, &window)
+		if err != nil || n != 1 || blocked != "" || !parseTime(window).Equal(now) {
+			t.Fatalf("window did not restart: count=%d err=%v", n, err)
+		}
+	}
+}
+
+func TestLoginRateLimitSkippedCounterRollsBack(t *testing.T) {
+	a, _ := countedAdminApp(t)
+	if _, err := a.db.Exec("CREATE TRIGGER skip_ip BEFORE INSERT ON login_rate_limits WHEN NEW.scope='ip' BEGIN SELECT RAISE(IGNORE); END"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.recordLoginFailure(t.Context(), "batch@example.test", "192.0.2.99"); err == nil {
+		t.Fatal("skipped IP counter accepted")
+	}
+	var n int
+	if err := a.db.QueryRow("SELECT COUNT(*) FROM login_rate_limits").Scan(&n); err != nil || n != 0 {
+		t.Fatal(n, err)
+	}
 }

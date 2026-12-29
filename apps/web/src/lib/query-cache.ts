@@ -5,6 +5,7 @@ import {
   hashKey,
   hydrate,
   matchQuery,
+  notifyManager,
   QueryCache,
   type DefaultError,
   type QueryFilters,
@@ -164,18 +165,15 @@ const MESSAGE_BODY_QUERY_KEY_PREFIXES = new Set<string>([
 ])
 
 function shouldPersistQueryKey(queryKey: readonly unknown[]) {
+  // 应用查询均以字符串标识模块。不要强制转换未知对象，损坏的单条键不能中止整批读写。
+  const prefix = queryKey[0]
+  if (typeof prefix !== "string" || !prefix.trim()) return false
   return (
     // 补全注册的身份由短期 Cookie 决定，旧快照不能代表本次授权。
-    queryKey[0] !== PENDING_REGISTRATION_KEY &&
-    // Mini App 的账号和目录只能在当前 Telegram 登录会话中复用。
-    queryKey[0] !== "miniapp-external" &&
-    queryKey[0] !== "miniapp-folders" &&
-    !MESSAGE_BODY_QUERY_KEY_PREFIXES.has(String(queryKey[0])) &&
+    prefix !== PENDING_REGISTRATION_KEY &&
+    !MESSAGE_BODY_QUERY_KEY_PREFIXES.has(prefix) &&
     // 邀请码可直接用于注册并授予指定的权限组，不能把明文随查询快照落盘。
-    !(
-      queryKey[0] === "admin" &&
-      (queryKey[1] === "message" || queryKey[1] === "registration-invites")
-    )
+    !(prefix === "admin" && (queryKey[1] === "message" || queryKey[1] === "registration-invites"))
   )
 }
 
@@ -208,6 +206,31 @@ function validPreviewFields(row: Partial<MailMessage>) {
 // 列表有时携带从正文提取的验证码。整条查询跳过持久化，避免删行后游标、
 // 未读统计或分页位置错位，也避免仅去掉字段却留下同一邮件的含码摘要。
 function safeMessageList(key: QueryKey, data: unknown) {
+  // 发件队列复用邮箱顶部搜索框，但把搜索词放在请求对象中。定时发送还带有
+  // 草稿摘要。两者都是单页响应，不能按收件箱的无限分页结构检查。
+  if (key[0] === "send-queue" || key[0] === "scheduled-sends") {
+    let mailboxId = key[1]
+    if (key[0] === "send-queue") {
+      const params = key[1]
+      if (!params || typeof params !== "object" || !("mailboxId" in params)) return false
+      if ("q" in params && params.q !== undefined && !safeMailSearch(params.q)) return false
+      mailboxId = params.mailboxId
+    }
+    return (
+      typeof mailboxId === "string" &&
+      !!mailboxId.trim() &&
+      !!data &&
+      typeof data === "object" &&
+      "items" in data &&
+      Array.isArray(data.items) &&
+      data.items.every(
+        (row: Partial<MailMessage>) =>
+          row?.mailboxId === mailboxId &&
+          typeof row.subject === "string" &&
+          safePreview(row, row.subject)
+      )
+    )
+  }
   if (
     key[0] !== "messages" &&
     key[0] !== "external-messages" &&
@@ -218,6 +241,10 @@ function safeMessageList(key: QueryKey, data: unknown) {
   if (!data || typeof data !== "object") return false
   const ids = new Set<string>()
   if (key[0] === "mail-notifications") return safeMessagePage(data, key, ids)
+  // 即使没有命中任何邮件，搜索词仍会同时出现在 queryKey 与 queryHash 中。
+  // 本地、直连和后台列表的搜索词分别位于第六、四、五项。
+  const search = key[key[0] === "messages" ? 5 : key[0] === "external-messages" ? 3 : 4]
+  if (search !== undefined && !safeMailSearch(search)) return false
   // useInfiniteQuery 和可见页探测按同一下标读取 pages 与 pageParams。
   // 旧的单页格式、断链或循环游标均需从首页重新加载。
   if (!("pages" in data) || !("pageParams" in data) || "items" in data) return false
@@ -247,10 +274,19 @@ const checkedPreviews = new WeakMap<Partial<MailMessage>, { subject: string; sni
 // 仅用于判断是否含码，不改写邮件。提取器匹配 ASCII 数字，其他十进制数字用占位符，
 // 同时兼容输入框接受的空格和排版连字符分组。
 function previewForCodeCheck(text: string) {
-  return text.replace(/(?!\d)\p{Nd}/gu, "0").replace(/(\d)[\p{Zs}\t‐‑]+(?=\d)/gu, "$1")
+  return text.replace(/(?!\d)\p{Nd}/gu, "0").replace(/(\d)[\p{Zs}\t‐‑-]+(?=\d)/gu, "$1")
+}
+
+function safeMailSearch(search: unknown) {
+  if (typeof search !== "string" || search.length > 2048) return false
+  if (!/\p{Nd}/u.test(search)) return true
+  const normalized = previewForCodeCheck(search.trim())
+  if (/^\d{4,8}$/.test(normalized) || extractVerificationCode(search, "")) return false
+  return normalized === search || !extractVerificationCode(normalized, "")
 }
 
 function safePreview(row: Partial<MailMessage>, subject: string) {
+  if (row.verificationCode || row.bodyText || row.bodyHtml) return false
   const snippet = row.snippet ?? ""
   // 长文本不能截断后再检查，否则可能漏掉后面的码。
   if (typeof snippet !== "string" || subject.length + snippet.length > 2048) return false
@@ -262,9 +298,9 @@ function safePreview(row: Partial<MailMessage>, subject: string) {
   const preview = previewForCodeCheck(snippet)
   if ((title !== subject || preview !== snippet) && extractVerificationCode(title, preview))
     return false
-  // 提取器默认将正文排在主题前。主题给出提示、摘要首行单独放码时也按阅读顺序检查。
-  if (/^\s*\d{3,4}[-–—]?\d{2,4}\s*$/m.test(preview) && extractVerificationCode(preview, title))
-    return false
+  // 提取器默认将正文排在主题前。摘要有含数字的独立词时也按阅读顺序检查，
+  // 由提取器统一判断混合码、分组和装饰字符，普通多词摘要无需重复扫描。
+  if (/^\s*\S*\d\S*\s*$/m.test(preview) && extractVerificationCode(preview, title)) return false
   checkedPreviews.set(row, { subject, snippet })
   return true
 }
@@ -312,9 +348,6 @@ function safeMessagePage(
       typeof row.subject !== "string" ||
       typeof row.isRead !== "boolean" ||
       typeof row.isStarred !== "boolean" ||
-      row.verificationCode ||
-      row.bodyText ||
-      row.bodyHtml ||
       !safePreview(row, row.subject)
     )
       return false
@@ -424,6 +457,7 @@ export function persistQueryCache(client: QueryClient) {
   const mutations = client.getMutationCache()
   const pending = new Set(mutations.getAll().filter((item) => item.state.status === "pending"))
   const patched = new Set<Query>()
+  let restorePhase: "frozen" | "waiting" | "verifying" | undefined
   let timer: number | undefined
   const write = () => {
     // visibilitychange、pagehide 和定时器可能连续触发，同一批变更只写一次。
@@ -433,6 +467,9 @@ export function persistQueryCache(client: QueryClient) {
     refreshing = new WeakMap()
     if (timer !== undefined) window.clearTimeout(timer)
     timer = undefined
+    // 同一标签的下一份文档可能已换号并写入新快照。旧文档冻结后到身份
+    // 复核成功前，既不能写回旧账号数据，也不能清掉新文档留下的快照。
+    if (restorePhase) return
     try {
       const at = Date.now()
       const state = dehydrate(client, {
@@ -469,6 +506,20 @@ export function persistQueryCache(client: QueryClient) {
   })
   const unsubscribe = client.getQueryCache().subscribe((event) => {
     if (event.type === "removed") patched.delete(event.query)
+    if (
+      restorePhase &&
+      restorePhase !== "frozen" &&
+      event.type === "updated" &&
+      event.query.queryKey.length === 1 &&
+      event.query.queryKey[0] === "me" &&
+      client.getQueryCache().get(event.query.queryHash) === event.query
+    ) {
+      // 冻结前的结果仍可能排在微任务队列中，资料回执也能写入 me。
+      // 必须先看到恢复后发起的请求，再接受它的成功结果。
+      if (event.action.type === "fetch") restorePhase = "verifying"
+      if (restorePhase === "verifying" && event.action.type === "success" && !event.action.manual)
+        restorePhase = undefined
+    }
     if (
       pending.size &&
       event.type === "updated" &&
@@ -519,18 +570,24 @@ export function persistQueryCache(client: QueryClient) {
   function onVisibilityChange() {
     if (document.visibilityState === "hidden") write()
   }
+  function onPageHide(event: PageTransitionEvent) {
+    write()
+    if (event.persisted) restorePhase = "frozen"
+  }
   function onPageShow(event: PageTransitionEvent) {
     // 从往返缓存恢复时 useMe 不会重新挂载，冻结前的验证也不能代表当前身份。
     // 保留旧身份供 fetchMe 比较换号和降权，仅重查活跃的身份查询。
-    if (event.persisted) void refreshAfterWrite(client, ["me"])
+    if (!event.persisted) return
+    restorePhase = "waiting"
+    void refreshAfterWrite(client, ["me"])
   }
-  window.addEventListener("pagehide", write)
+  window.addEventListener("pagehide", onPageHide)
   window.addEventListener("pageshow", onPageShow)
   document.addEventListener("visibilitychange", onVisibilityChange)
   return () => {
     unsubscribe()
     unsubscribeMutations()
-    window.removeEventListener("pagehide", write)
+    window.removeEventListener("pagehide", onPageHide)
     window.removeEventListener("pageshow", onPageShow)
     document.removeEventListener("visibilitychange", onVisibilityChange)
     if (timer !== undefined) window.clearTimeout(timer)
@@ -548,6 +605,51 @@ export function clearQueryCacheSnapshot() {
 // invalidateQueries 会复用没有数据的首次请求，而且不会重拉已离开的页面。
 // 先同步取消写入前的读取，再让活跃列表重查，其他列表保持失效直到下次打开。
 export function refreshAfterWrite(client: QueryClient, queryKey: QueryKey) {
-  void client.cancelQueries({ queryKey })
-  return client.invalidateQueries({ queryKey })
+  const cache = client.getQueryCache()
+  return notifyManager.batch(() => {
+    const settling = new Map<Query, Query["state"]>()
+    const busy = cache.findAll({ queryKey, predicate: (q) => q.state.fetchStatus !== "idle" })
+    for (const query of busy) {
+      const { state, promise } = query
+      void query.cancel({ revert: true })
+      // 通常取消会同步回到 idle。但请求已完成、结果还在微任务队列中时，
+      // 取消已无效，立即重拉会复用旧请求或被旧回执重置为 idle。
+      if (query.state.fetchStatus !== "idle" && query.promise === promise) {
+        settling.set(query, state)
+        query.invalidate()
+      }
+    }
+    if (!settling.size) return client.invalidateQueries({ queryKey })
+    // 等待旧结果发布的这一轮中，后续写入仍可同步调用 setQueryData。
+    // 与正常取消一样，回退到最后一次本地写入，不能撤销已确认的修改。
+    const stop = cache.subscribe((event) => {
+      if (
+        event.type === "updated" &&
+        event.action.type === "success" &&
+        event.action.manual &&
+        settling.has(event.query)
+      )
+        settling.set(event.query, event.query.state)
+    })
+    const deferred = Promise.resolve().then(() => {
+      stop()
+      for (const [query, state] of settling) {
+        // 换号、重新挂载或另一次写入可能已经替换查询或发起新请求。
+        if (cache.get(query.queryHash) !== query || query.state.fetchStatus !== "idle") {
+          settling.delete(query)
+          continue
+        }
+        if (
+          query.state.dataUpdateCount === state.dataUpdateCount + 1 ||
+          query.state.errorUpdateCount === state.errorUpdateCount + 1
+        ) {
+          query.setState({ ...state, fetchStatus: "idle", isInvalidated: true })
+        }
+      }
+      if (settling.size)
+        return client.invalidateQueries({ queryKey, predicate: (q) => settling.has(q) })
+    })
+    const immediate = client.invalidateQueries({ queryKey, predicate: (q) => !settling.has(q) })
+    return Promise.all([immediate, deferred]).then(() => {})
+  })
 }

@@ -517,3 +517,52 @@ func TestAdminDeliveryQueueFiltersReadyAge(t *testing.T) {
 		}
 	}
 }
+
+func TestAdminDeliveryQueueCreationWindow(t *testing.T) {
+	a := newTelegramTestApp(t)
+	_, admin := loginTelegramTestAdmin(t, a)
+	seedDueSendQueue(t, a, 3)
+	start := time.Date(2025, 6, 1, 0, 0, 0, 0, time.UTC)
+	from := queueTimestamp(start)
+	before := queueTimestamp(start.Add(24 * time.Hour))
+	if _, err := a.db.Exec(`UPDATE send_queue SET created_at=CASE id WHEN 'due-000001' THEN ? WHEN 'due-000002' THEN ? ELSE ? END,updated_at=?`, from, before, queueTimestamp(start.Add(-time.Nanosecond)), before); err != nil {
+		t.Fatal(err)
+	}
+	for _, query := range []string{
+		`INSERT INTO status_webhook_outbox(id,event_key,event_type,mailbox_id,payload_json,next_attempt_at,created_at,updated_at)
+		SELECT id,id,'send.queued',mailbox_id,'{}',next_attempt_at,created_at,updated_at FROM send_queue`,
+		`INSERT INTO telegram_notification_outbox(id,event_key,user_id,mailbox_id,message_id,rule_id,payload_json,next_attempt_at,created_at,updated_at)
+		SELECT id,id,user_id,mailbox_id,'msg','rule','{}',next_attempt_at,created_at,updated_at FROM send_queue`,
+	} {
+		if _, err := a.db.Exec(query); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const path = "/api/admin/delivery-queue?"
+	const window = "createdFrom=2025-06-01T08:00:00%2B08:00&createdBefore=2025-06-02&updatedFrom=2025-06-02&limit=1"
+	for _, tc := range []struct {
+		query, source string
+		count         int
+		more          bool
+	}{
+		{window, "send", 3, true}, {window + "&page=2", "telegram", 3, true},
+		{window + "&queueId=due-000001&page=3", "webhook", 3, false},
+		{window + "&queueId=due-000002", "", 0, false},
+		{window + "&queueType=send&minAttempts=1", "send", 1, false},
+		{"createdFrom=2025-06-01&updatedBefore=2025-06-02", "", 0, false},
+	} {
+		var page struct {
+			Items      []AdminDeliveryQueueItem
+			TotalCount int
+			HasMore    bool
+		}
+		if code := admin.do("GET", path+tc.query, nil, &page); code != 200 || page.TotalCount != tc.count || page.HasMore != tc.more || len(page.Items) != min(1, tc.count) || (tc.count > 0 && (page.Items[0].QueueType != tc.source || page.Items[0].ID != "due-000001")) {
+			t.Fatalf("%s code=%d page=%+v", tc.query, code, page)
+		}
+	}
+	for _, query := range []string{"createdFrom=bad", "createdBefore=2025-02-29", "createdFrom=2025-06-01&createdBefore=2025-06-01", "updatedFrom=2025-06-01&updatedBefore=2025-05-01"} {
+		if code := admin.do("GET", path+query, nil, nil); code != 400 {
+			t.Errorf("%s status=%d", query, code)
+		}
+	}
+}

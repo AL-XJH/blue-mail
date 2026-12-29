@@ -310,7 +310,12 @@ func (d submissionDeadlineReader) Read(p []byte) (int, error) {
 		if !d.deadline.IsZero() && d.deadline.Before(limit) {
 			limit = d.deadline
 		}
-		_ = d.conn.SetReadDeadline(limit)
+		if err := d.conn.SetReadDeadline(limit); err != nil {
+			return 0, err
+		}
+		// go-smtp 在 DATA 结束前会尽量填满 p。io.ReadAll 扩容后一次
+		// 可能要求数 MiB，慢速上传即使持续收包也来不及刷新空闲期限。
+		p = p[:min(len(p), 8<<10)]
 	}
 	return d.r.Read(p)
 }
@@ -1677,36 +1682,27 @@ func smtpError(code int, enhanced smtpserver.EnhancedCode, message string) *smtp
 
 // 已有本地任务时以任务状态为准。全部失败或取消才重新计费并投递。
 func (a *App) localDeliveryNeedsRequeue(ctx context.Context, sourceID string) (bool, error) {
-	query := `SELECT status FROM local_delivery_jobs WHERE source_id=?`
+	// Stop at the first job that prevents replay, without passing each target's
+	// status through the SQL driver. Unknown states must also block replay.
+	const job = `SELECT 1 FROM local_delivery_jobs WHERE source_id=? AND status NOT IN ('failed','canceled')`
+	const receipt = ` UNION ALL SELECT 1 FROM delivery_events
+ WHERE sent_message_id=? AND provider='local' AND status='delivered'`
+	query := "SELECT NOT EXISTS(" + job + ")"
 	args := []any{sourceID}
 	// 成功回执与本地交付在同一事务中写入，保留期可长于任务本身。
 	if a.config().DBDriver == databaseDriverSQLite && sourceID != "" {
-		query += ` UNION ALL SELECT 'delivered' WHERE EXISTS (SELECT 1 FROM delivery_events
- WHERE sent_message_id=? AND provider='local' AND status='delivered')`
+		query = "SELECT NOT EXISTS(" + job + receipt + ")"
 		args = append(args, sourceID)
 	}
-	rows, err := a.db.QueryContext(ctx, query, args...)
-	if err != nil {
-		return false, err
+	// Local-only installations may already have pruned the jobs. Only
+	// requeue there if the failed or canceled jobs still exist.
+	if strings.TrimSpace(a.config().SMTPHost) == "" {
+		query += ` AND EXISTS(SELECT 1 FROM local_delivery_jobs WHERE source_id=?)`
+		args = append(args, sourceID)
 	}
-	defer rows.Close()
-	found := false
-	for rows.Next() {
-		var status string
-		if err := rows.Scan(&status); err != nil {
-			return false, err
-		}
-		if status != "failed" && status != "canceled" {
-			return false, nil
-		}
-		found = true
-	}
-	if err := rows.Err(); err != nil {
-		return false, err
-	}
-	// 没有本地任务时沿用原策略。纯本地部署可能已按保留期清理，
-	// 配置中继时仍允许恢复尚未建立外发队列的提交。
-	return found || strings.TrimSpace(a.config().SMTPHost) != "", nil
+	var requeue bool
+	err := a.db.QueryRowContext(ctx, query, args...).Scan(&requeue)
+	return requeue, err
 }
 
 func (a *App) smtpResubmitNeedsRequeue(ctx context.Context, sentMessageID string) (bool, error) {

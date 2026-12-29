@@ -473,7 +473,7 @@ func (tr *remoteAttachmentTestTrace) takeCommands() []string {
 		if tag == "" || tag[0] != 'T' {
 			continue
 		}
-		if strings.HasPrefix(command, "SELECT ") || strings.HasPrefix(command, "UID FETCH ") {
+		if strings.HasPrefix(command, "SELECT ") || strings.HasPrefix(command, "UID FETCH ") || strings.HasPrefix(command, "UID SEARCH ") {
 			commands = append(commands, command)
 		}
 	}
@@ -515,6 +515,17 @@ func TestExternalIMAPRemoteAttachmentRange(t *testing.T) {
 	} {
 		rec := externalAttachmentRequest(t, a, user.ID, account, encodeExternalRemoteID("INBOX", 1), tc.part, tc.requested)
 		commands := trace.takeCommands()
+		if tc.part == "raw" {
+			if len(commands) != 3 || !strings.HasPrefix(commands[0], "SELECT ") ||
+				!strings.HasPrefix(commands[1], "UID FETCH 1 ") || !strings.Contains(commands[1], "RFC822.SIZE") || strings.Contains(commands[1], "BODY") ||
+				!strings.HasPrefix(commands[2], "UID FETCH 1 ") || !strings.Contains(commands[2], "BODY.PEEK[]") ||
+				strings.Contains(commands[2], "FLAGS") || strings.Contains(commands[2], "INTERNALDATE") || strings.Contains(commands[2], "RFC822.SIZE") {
+				t.Fatalf("expected size preflight then raw download, got %q", commands)
+			}
+			if !strings.Contains(rec.Header().Get("Content-Disposition"), "report.eml") {
+				t.Fatalf("unexpected raw filename: %q", rec.Header().Get("Content-Disposition"))
+			}
+		}
 		if tc.part != "raw" && (len(commands) != 3 || !strings.HasPrefix(commands[0], "SELECT ") ||
 			!strings.HasPrefix(commands[1], "UID FETCH 1 ") || !strings.Contains(commands[1], "BODYSTRUCTURE") ||
 			!strings.HasPrefix(commands[2], "UID FETCH 1 ") || !strings.Contains(commands[2], "BODY.PEEK[2]")) {

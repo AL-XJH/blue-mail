@@ -137,7 +137,7 @@ func (a *App) handleCreatePermissionGroup(w http.ResponseWriter, r *http.Request
 		respondError(w, http.StatusInternalServerError, "failed to create permission group")
 		return
 	}
-	a.commitPermissionGroupResponse(w, r, tx, session, id, http.StatusCreated, func() { a.auditAdmin(r, "permission_group.create", id) })
+	a.commitPermissionGroupResponse(w, r, tx, session, id, http.StatusCreated)
 }
 
 func (a *App) handleUpdatePermissionGroup(w http.ResponseWriter, r *http.Request) {
@@ -285,19 +285,12 @@ func (a *App) handleUpdatePermissionGroup(w http.ResponseWriter, r *http.Request
 			return
 		}
 	}
-	a.commitPermissionGroupResponse(w, r, tx, session, id, http.StatusOK, func() {
-		a.auditAdminUpdate(r, "permission_group.update", id, map[string]bool{
-			"name":        name != existing.name,
-			"description": strings.TrimSpace(req.Description) != existing.description,
-			"permissions": encodePermissions(permissions) != existing.permissions,
-			"limits":      encodePermissionLimits(limits) != existing.limits,
-		})
-	})
+	a.commitPermissionGroupResponse(w, r, tx, session, id, http.StatusOK)
 }
 
 // Read the edited group before releasing its lock. A failed read must
 // never leave a committed edit behind a 500 response.
-func (a *App) commitPermissionGroupResponse(w http.ResponseWriter, r *http.Request, tx *sql.Tx, session lockedSession, id string, status int, audit func()) {
+func (a *App) commitPermissionGroupResponse(w http.ResponseWriter, r *http.Request, tx *sql.Tx, session lockedSession, id string, status int) {
 	group, err := a.permissionGroupByID(r.Context(), tx, id)
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to load permission group")
@@ -306,7 +299,6 @@ func (a *App) commitPermissionGroupResponse(w http.ResponseWriter, r *http.Reque
 	if !a.commitSessionWrite(w, tx, session, "failed to save permission group") {
 		return
 	}
-	audit()
 	respondJSON(w, status, group)
 }
 

@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -81,6 +82,46 @@ func TestSanitizeSenderLogoSVGWellFormedNamespaces(t *testing.T) {
 		t.Fatalf("sanitized svg lost root namespace: %s", out)
 	}
 	assertWellFormedSVG(t, out)
+}
+
+func TestSanitizeSenderLogoSVGInheritsNamespaces(t *testing.T) {
+	const svg = "http://www.w3.org/2000/svg"
+	const xlink = "http://www.w3.org/1999/xlink"
+	input := `<svg xmlns="` + svg + `" xmlns:xlink="` + xlink + `"><defs><path id="p"/></defs><g><use xlink:href="#p"/></g>` +
+		`<g xmlns="urn:other"><path xmlns="` + svg + `"/></g><circle/></svg>`
+	clean, err := sanitizeSenderLogoSVG([]byte(input))
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoder := xml.NewDecoder(bytes.NewReader(clean))
+	var declarations int
+	var seen []string
+	var href string
+	for {
+		token, err := decoder.Token()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		start, ok := token.(xml.StartElement)
+		if !ok {
+			continue
+		}
+		seen = append(seen, start.Name.Space)
+		for _, attr := range start.Attr {
+			if attr.Name.Local == "xmlns" {
+				declarations++
+			}
+			if attr.Name.Space == xlink && attr.Name.Local == "href" {
+				href = attr.Value
+			}
+		}
+	}
+	if !slices.Equal(seen, []string{svg, svg, svg, svg, svg, "urn:other", svg, svg}) || href != "#p" || declarations != 3 {
+		t.Fatalf("namespaces=%v href=%q declarations=%d", seen, href, declarations)
+	}
 }
 
 // TestSanitizeSenderLogoSVGRejectsInvisibleSVG：清洗后不含任何可绘制元素的
@@ -164,6 +205,16 @@ func TestSanitizeSenderLogoSVGViewport(t *testing.T) {
 
 func TestSanitizeSenderLogoSVGContrast(t *testing.T) {
 	for _, tc := range []struct{ name, attrs, shapes, want string }{
+		{"transparent group", "", `<g opacity="0"><path fill="#26b" opacity="1"/></g><path fill="white"/>`, "light-dark(#334155,transparent)"},
+		{"transparent inline sibling", "", `<path style="opacity: 0.0%" fill="white"/><path/>`, "light-dark(transparent,#e2e8f0)"},
+		{"opacity overridden by inline style", "", `<path style="opacity:1" opacity="0" fill="white"/>`, "light-dark(#334155,transparent)"},
+		{"last opacity declaration wins", "", `<path style="opacity:0;opacity:1" fill="white"/>`, "light-dark(#334155,transparent)"},
+		{"hidden dark layer", "", `<g display="none"><path/></g><path fill="white"/>`, "light-dark(#334155,transparent)"},
+		{"hidden inline layer", "", `<g style="DISPLAY: none"><path style="display:block" fill="#26b"/></g><path fill="white"/>`, "light-dark(#334155,transparent)"},
+		{"hidden brand", "", `<g visibility="hidden"><rect fill="#26b"/></g><path/>`, "light-dark(transparent,#e2e8f0)"},
+		{"visible child overrides hidden", `visibility="hidden"`, `<path/><path style="visibility:visible" fill="white"/>`, "light-dark(#334155,transparent)"},
+		{"inline display wins", "", `<path style="display: inline" display="none" fill="white"/>`, "light-dark(#334155,transparent)"},
+		{"last declaration wins", "", `<path style="visibility:hidden;visibility:visible" fill="white"/>`, "light-dark(#334155,transparent)"},
 		{"default black", "", `<path d="M0 0h4v4z"/>`, "light-dark(transparent,#e2e8f0)"},
 		{"black through white clip", `fill="none"`, `<g clip-path="url(#a)"><path fill="#000"/></g><defs><clipPath id="a"><path fill="#fff"/></clipPath></defs>`, "light-dark(transparent,#e2e8f0)"},
 		{"white through mask", "", `<defs><mask id="m" style="mask-type:luminance"><rect fill="white"/><g><circle/></g></mask></defs><path mask="url(#m)" fill="white"/>`, "light-dark(#334155,transparent)"},
@@ -354,6 +405,14 @@ func TestSenderAvatarFallsBackFromUnrenderedSVG(t *testing.T) {
 		"<svg><defs><g>" + shape + "</g></defs></svg>",
 		"<svg>" + symbol + "</svg>", "<svg><clipPath>" + shape + "</clipPath></svg>",
 		`<svg><use href="https://example.test/logo"/></svg>`,
+		`<svg><g opacity="0"><g opacity="1">` + shape + `</g></g></svg>`,
+		`<svg style="opacity: .00%">` + shape + `</svg>`,
+		`<svg><g opacity="1" style="opacity:0">` + shape + `</g></svg>`,
+		`<svg><g display="none"><g style="display:block">` + shape + `</g></g></svg>`,
+		`<svg><g style="display: none;">` + shape + `</g></svg>`,
+		`<svg><g style="visibility: hidden;">` + shape + `</g></svg>`,
+		`<svg><g style="background:white"><g visibility="collapse">` + shape + `</g></g></svg>`,
+		`<svg><defs>` + symbol + `</defs><use display="none" href="#icon"/></svg>`,
 		"<g>" + shape + "</g>", "<svg>" + shape + "</svg><svg/>",
 	} {
 		if err := os.WriteFile(svg, []byte(source), 0600); err != nil {

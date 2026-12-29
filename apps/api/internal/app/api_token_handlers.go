@@ -109,7 +109,7 @@ func (a *App) checkAPITokenCutoffsTx(ctx context.Context, tx *sql.Tx, userID str
 	defer rows.Close()
 	found, matches := 0, true
 	for rows.Next() {
-		item, err := scanAPIToken(rows)
+		item, err := scanAPITokenFields(rows)
 		if err != nil {
 			return false, err
 		}
@@ -164,16 +164,6 @@ func (a *App) handleRevokeAPITokens(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		ids = []string{id}
-	}
-	var before time.Time
-	if req.InactiveBefore != nil && (req.All || json.Unmarshal(req.InactiveBefore, &before) != nil || before.IsZero() || before.After(a.now())) {
-		respondError(w, http.StatusBadRequest, "inactiveBefore 仅适用于指定的 API Token，须为不晚于当前时间的 RFC3339 时间")
-		return
-	}
-	var expiresBefore time.Time
-	if req.ExpiresBefore != nil && (req.All || json.Unmarshal(req.ExpiresBefore, &expiresBefore) != nil || expiresBefore.IsZero()) {
-		respondError(w, http.StatusBadRequest, "expiresBefore 仅适用于指定的 API Token，须为 RFC3339 时间")
-		return
 	}
 	seen := make(map[string]bool, len(ids))
 	for _, id := range ids {
@@ -330,15 +320,6 @@ func (item apiTokenSnapshot) lastActivityAt() time.Time {
 	return latest
 }
 
-func (item apiTokenSnapshot) inactiveBefore(before time.Time) bool {
-	activity := item.lastActivityAt()
-	return !activity.IsZero() && activity.Before(before)
-}
-
-func (item apiTokenSnapshot) expiresBefore(before time.Time) bool {
-	return item.ExpiresAt != nil && item.ExpiresAt.Before(before)
-}
-
 func (bounds accountTimeRange) containsOptional(stamp *time.Time) bool {
 	if stamp == nil {
 		return bounds == (accountTimeRange{})
@@ -351,7 +332,7 @@ func (f apiTokenListFilter) matchesExceptStatus(item apiTokenSnapshot) bool {
 	if !f.created.contains(item.CreatedAt) || !f.lastUsed.containsOptional(item.LastUsedAt) || !f.expires.containsOptional(item.ExpiresAt) {
 		return false
 	}
-	if f.usage != "" && f.usage != item.usage() {
+	if f.usage != "" && (item.invalidLastUsed || (f.usage == "used") != (item.LastUsedAt != nil)) {
 		return false
 	}
 	if f.scope != "" && !slices.Contains(item.Scopes, "*") && !slices.Contains(item.Scopes, f.scope) {
@@ -386,7 +367,6 @@ func (a *App) handleListAPITokens(w http.ResponseWriter, r *http.Request) {
 	defer rows.Close()
 	type tokenView struct {
 		APIToken
-		Usage               string     `json:"usage"`
 		Status              string     `json:"status"`
 		LastActivityAt      *time.Time `json:"lastActivityAt,omitempty"`
 		ExpiringSoon        bool       `json:"expiringSoon"`
@@ -401,12 +381,18 @@ func (a *App) handleListAPITokens(w http.ResponseWriter, r *http.Request) {
 		switch filter.sortBy {
 		case "name":
 			c = strings.Compare(a.sortName, b.sortName)
-		case "lastUsedAt", "lastActivityAt", "expiresAt":
+		case "lastActivityAt":
+			if a.LastActivityAt.IsZero() != b.LastActivityAt.IsZero() {
+				if a.LastActivityAt.IsZero() {
+					return 1
+				}
+				return -1
+			}
+			c = a.LastActivityAt.Compare(b.LastActivityAt)
+		case "lastUsedAt", "expiresAt":
 			left, right := a.LastUsedAt, b.LastUsedAt
 			if filter.sortBy == "expiresAt" {
 				left, right = a.ExpiresAt, b.ExpiresAt
-			} else if filter.sortBy == "lastActivityAt" {
-				left, right = a.LastActivityAt, b.LastActivityAt
 			}
 			switch {
 			case left == nil && right != nil:
@@ -478,9 +464,7 @@ func (a *App) handleListAPITokens(w http.ResponseWriter, r *http.Request) {
 		}
 		var activity *time.Time
 		if filter.activity != (accountTimeRange{}) || filter.sortBy == "lastActivityAt" {
-			if t := snapshot.lastActivityAt(); !t.IsZero() {
-				activity = &t
-			}
+			activity = snapshot.lastActivityAt()
 			if !filter.activity.containsOptional(activity) {
 				continue
 			}
@@ -509,7 +493,7 @@ func (a *App) handleListAPITokens(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		total++
-		view := tokenView{APIToken: snapshot.APIToken, Status: status, Usage: snapshot.usage(), ExpiringSoon: soon, LastActivityAt: activity, LastUsedUnknown: snapshot.invalidLastUsed, rawScopes: snapshot.rawScopes}
+		view := tokenView{APIToken: snapshot.APIToken, Status: status, ExpiringSoon: soon, LastActivityAt: activity, LastUsedUnknown: snapshot.invalidLastUsed, rawScopes: snapshot.rawScopes}
 		if filter.sortBy == "name" {
 			view.sortName = strings.ToLower(view.Name)
 		}
@@ -541,9 +525,7 @@ func (a *App) handleListAPITokens(w http.ResponseWriter, r *http.Request) {
 			items[i].Scopes = jsonDecodeSlice(items[i].rawScopes)
 		}
 		if items[i].LastActivityAt == nil && !items[i].LastUsedUnknown {
-			if t := (apiTokenSnapshot{APIToken: items[i].APIToken}).lastActivityAt(); !t.IsZero() {
-				items[i].LastActivityAt = &t
-			}
+			items[i].LastActivityAt = apiTokenSnapshot{APIToken: items[i].APIToken}.lastActivityAt()
 		}
 	}
 	out := map[string]any{"items": items, "total": total, "hasMore": hasMore, "statusCounts": statusCounts, "expiringSoonCount": expiringSoonCount}
@@ -656,7 +638,6 @@ func (a *App) handleCreateAPIToken(w http.ResponseWriter, r *http.Request) {
 	if !a.writeAPITokenWithReauth(w, r, user, req.CurrentPassword, req.TwoFactorCode, scopes, create) {
 		return
 	}
-	a.auditAdmin(r, "api_token.create", id)
 	respondJSON(w, http.StatusCreated, map[string]any{"token": token, "item": item})
 }
 
@@ -845,7 +826,7 @@ func (a *App) handleUpdateAPIToken(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	} else {
-		tx, session := a.beginAccountSessionWrite(w, r)
+		tx, session := a.beginProfileWrite(w, r)
 		if tx == nil {
 			return
 		}
@@ -854,7 +835,6 @@ func (a *App) handleUpdateAPIToken(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	a.auditAdminUpdate(r, "api_token.update", id, map[string]bool{"name": item.Name != current.Name, "disabled": item.Disabled != current.Disabled, "scopes": !sameAPITokenScopeSet(item.Scopes, current.Scopes), "expiresAt": nextExpiresAt != nil && (current.ExpiresAt == nil || !nextExpiresAt.Equal(*current.ExpiresAt))})
 	respondJSON(w, http.StatusOK, item)
 }
 
@@ -950,7 +930,7 @@ func verifyIssuedAPIToken(ctx context.Context, tx *sql.Tx, userID, id, tokenHash
 
 func (a *App) handleDeleteAPIToken(w http.ResponseWriter, r *http.Request) {
 	user := currentUser(r)
-	tx, session := a.beginAccountSessionWrite(w, r)
+	tx, session := a.beginProfileWrite(w, r)
 	if tx == nil {
 		return
 	}
@@ -970,7 +950,6 @@ func (a *App) handleDeleteAPIToken(w http.ResponseWriter, r *http.Request) {
 	if !a.commitSessionWrite(w, tx, session, "failed to delete api token") {
 		return
 	}
-	a.auditAdmin(r, "api_token.delete", chi.URLParam(r, "id"))
 	respondJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 

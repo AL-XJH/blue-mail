@@ -43,25 +43,8 @@ elif id rspamd >/dev/null 2>&1; then
 	chown -R rspamd:rspamd /run/rspamd /var/lib/rspamd 2>/dev/null || true
 fi
 
-AUTH_POLICY_NONCE_FILE="${BLUE_MAIL_AUTH_POLICY_NONCE_FILE:-${BLUE_MAIL_DATA_DIR:-/data}/dovecot-auth-policy-nonce}"
-mkdir -p "$(dirname "$AUTH_POLICY_NONCE_FILE")"
-if [ ! -s "$AUTH_POLICY_NONCE_FILE" ]; then
-	(umask 077; od -An -tx1 -N32 /dev/urandom | tr -d ' \n' >"$AUTH_POLICY_NONCE_FILE")
-fi
-chmod 600 "$AUTH_POLICY_NONCE_FILE" 2>/dev/null || true
-AUTH_POLICY_HASH_NONCE="$(cat "$AUTH_POLICY_NONCE_FILE")"
-AUTH_POLICY_SECRET_FILE="${BLUE_MAIL_AUTH_POLICY_SECRET_FILE:-${BLUE_MAIL_DATA_DIR:-/data}/auth-policy-secret}"
-if [ -n "${BLUE_MAIL_AUTH_POLICY_SECRET:-}" ]; then
-	AUTH_POLICY_SECRET="$BLUE_MAIL_AUTH_POLICY_SECRET"
-elif [ -s "$AUTH_POLICY_SECRET_FILE" ]; then
-	AUTH_POLICY_SECRET="$(cat "$AUTH_POLICY_SECRET_FILE")"
-else
-	mkdir -p "$(dirname "$AUTH_POLICY_SECRET_FILE")"
-	(umask 077; od -An -tx1 -N32 /dev/urandom | tr -d ' \n' >"$AUTH_POLICY_SECRET_FILE")
-	chmod 600 "$AUTH_POLICY_SECRET_FILE" 2>/dev/null || true
-	AUTH_POLICY_SECRET="$(cat "$AUTH_POLICY_SECRET_FILE")"
-fi
-export BLUE_MAIL_AUTH_POLICY_SECRET="$AUTH_POLICY_SECRET"
+# shellcheck source=deploy/dovecot/auth-policy-credentials.sh
+. /usr/local/bin/blue-mail-auth-policy-credentials
 
 /usr/local/bin/blue-mail-postfix-configure-db
 /usr/local/bin/blue-mail-dovecot-configure-db
@@ -151,7 +134,7 @@ fi
 
 # 选定 nginx 配置（http / https）并把证书路径写进 Postfix 与 Dovecot。
 # 此时服务都还没启动，脚本只落配置不 reload。
-/usr/local/bin/blue-mail-tls-apply
+/usr/local/bin/blue-mail-tls-apply --startup
 
 postfix check
 rm -f /var/spool/postfix/pid/master.pid

@@ -58,9 +58,9 @@ export function decodeTextAttachment(
 // 最坏情况 1 MiB 的单字符日志也只保留约 4 MiB 的位置索引，不创建逐项高亮节点。
 export function textPreviewMatches(text: string, query: string, caseSensitive = false) {
   if (!query || query.length > text.length) return new Uint32Array()
-  // 区分大小写时直接按字面量查找。查询含孤立代理码元时仍使用 Unicode
-  // 正则，避免把完整字符的一半标为匹配（例如搜索框在长度上限处截断）。
-  const exact = caseSensitive && !/[\uD800-\uDFFF]/u.test(query)
+  // 数字、中文等没有大小写的查询也可以直接按字面量查找。孤立代理码元
+  // 仍使用 Unicode 正则，避免把完整字符的一半标为匹配。
+  const exact = (caseSensitive || !/\p{Cased}/u.test(query)) && !/\p{Cs}/u.test(query)
   const pattern = exact
     ? null
     : new RegExp(query.replace(/[.*+?^{}$()|[\]\\]/g, "\\$&"), caseSensitive ? "gu" : "giu")
@@ -84,4 +84,22 @@ export function textPreviewMatches(text: string, query: string, caseSensitive = 
     offset = next(offset + query.length)
   } while (offset >= 0)
   return offsets.subarray(0, count)
+}
+
+// 仅为定位换行建立索引。保持 UTF-16 偏移不变，复制时从原文截取，保留缩进和制表符。
+export function indexTextPreviewLines(text: string) {
+  const breaks = textPreviewMatches(text.replace(/\r(?!\n)|[\u2028\u2029]/g, "\n"), "\n", true)
+  return (offset: number) => {
+    let low = 0
+    let high = breaks.length
+    while (low < high) {
+      const mid = (low + high) >>> 1
+      if (breaks[mid] < offset) low = mid + 1
+      else high = mid
+    }
+    const start = low === 0 ? 0 : breaks[low - 1] + 1
+    let end = breaks[low] ?? text.length
+    if (text[end] === "\n" && text[end - 1] === "\r") end--
+    return { number: low + 1, start, end }
+  }
 }

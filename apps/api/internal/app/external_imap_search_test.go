@@ -4,9 +4,11 @@ import (
 	"bufio"
 	"context"
 	"fmt"
+	"io"
 	"net"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/emersion/go-imap/v2"
 	"github.com/emersion/go-imap/v2/imapclient"
@@ -25,7 +27,7 @@ func TestStaticSearchUIDSetHandlesEmptyESearchResult(t *testing.T) {
 
 	uidSet := imap.UIDSet{}
 	uidSet.AddRange(imap.UID(3), imap.UID(5))
-	set, err = staticSearchUIDSet(&imap.SearchData{All: uidSet}, "flagged")
+	set, err = staticSearchUIDSet(&imap.SearchData{All: uidSet, Count: 3, Min: 3, Max: 5}, "flagged")
 	if err != nil {
 		t.Fatalf("static uid set rejected: %v", err)
 	}
@@ -49,7 +51,7 @@ func TestStaticSearchUIDSetRejectsWrongKinds(t *testing.T) {
 }
 
 // 通过真实的 go-imap 客户端读取范围压缩的 ESEARCH 响应。
-func flagSearchClient(tb testing.TB, ranges string) *goExternalIMAPClient {
+func externalESearchClient(tb testing.TB, result string) *goExternalIMAPClient {
 	tb.Helper()
 	conn, peer := net.Pipe()
 	client := imapclient.New(conn, nil)
@@ -64,7 +66,7 @@ func flagSearchClient(tb testing.TB, ranges string) *goExternalIMAPClient {
 			case strings.HasPrefix(cmd, "SELECT "):
 				fmt.Fprintf(peer, "* 1000000 EXISTS\r\n* OK [UIDVALIDITY 7] selected\r\n%s OK selected\r\n", tag)
 			case strings.HasPrefix(cmd, "UID SEARCH "):
-				fmt.Fprintf(peer, "* ESEARCH (TAG %q) UID ALL %s\r\n%s OK searched\r\n", tag, ranges, tag)
+				fmt.Fprintf(peer, "* ESEARCH (TAG %q) %s\r\n%s OK searched\r\n", tag, result, tag)
 			default:
 				fmt.Fprintf(peer, "%s BAD unexpected command\r\n", tag)
 			}
@@ -76,8 +78,42 @@ func flagSearchClient(tb testing.TB, ranges string) *goExternalIMAPClient {
 	return &goExternalIMAPClient{client: client}
 }
 
+func TestExternalIMAPIncompleteESearchPreservesFlags(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	user, mb := defaultAdminUserAndMailbox(t, a)
+	id, local, ids := seedExternalReadSyncAccount(t, a, mb.ID, user.ID, true, []uint32{42})
+	account := externalIMAPAccountRecord{ExternalIMAPAccount: ExternalIMAPAccount{ID: id, MailboxID: mb.ID, StorageMode: externalIMAPStorageLocal, SyncReadState: true}}
+	folder := externalIMAPRemoteFolder{Name: "INBOX", UIDValidity: 7}
+	for _, result := range []string{"UID COUNT 1", "UID MIN 42 MAX 42", "UID COUNT 2 ALL 41", "UID MAX 42 ALL 41"} {
+		t.Run(result, func(t *testing.T) {
+			if _, err := a.db.Exec("UPDATE messages SET updated_at=?,is_read=0,is_starred=1 WHERE id=?", queueTimestamp(a.now().Add(-time.Hour)), ids[0]); err != nil {
+				t.Fatal(err)
+			}
+			client := externalESearchClient(t, result)
+			n, err := a.reconcileExternalIMAPFlags(t.Context(), account, client, folder, local)
+			if err == nil || n != 0 {
+				t.Errorf("incomplete search changed %d messages, err=%v", n, err)
+			}
+			var read, star int
+			if err := a.db.QueryRow("SELECT is_read,is_starred FROM messages WHERE id=?", ids[0]).Scan(&read, &star); err != nil || read != 0 || star != 1 {
+				t.Fatalf("read=%d star=%d err=%v", read, star, err)
+			}
+		})
+	}
+}
+
+func TestExternalIMAPIncrementalESearchRequiresUIDs(t *testing.T) {
+	for _, result := range []string{"ALL 1:3", "UID COUNT 2"} {
+		client := externalESearchClient(t, result)
+		if _, err := client.FetchNew(t.Context(), "INBOX", 0, 10); err == nil {
+			t.Errorf("treated %q as a completed scan", result)
+		}
+	}
+}
+
 func BenchmarkExternalIMAPCompressedFlags(b *testing.B) {
-	c := flagSearchClient(b, "1:1000000")
+	c := externalESearchClient(b, "UID ALL 1:1000000")
 	ctx := withExternalIMAPUIDValidity(b.Context(), 7)
 	for b.Loop() {
 		unseen, err := c.FetchUnseenUIDs(ctx, "INBOX")
@@ -88,7 +124,7 @@ func BenchmarkExternalIMAPCompressedFlags(b *testing.B) {
 }
 
 func TestExternalIMAPCompressedFlagRanges(t *testing.T) {
-	c := flagSearchClient(t, "1:999998,4294967294:4294967295")
+	c := externalESearchClient(t, "UID ALL 1:999998,4294967294:4294967295")
 	ctx := withExternalIMAPUIDValidity(t.Context(), 7)
 	for _, fetch := range []func(context.Context, string) (imap.UIDSet, error){c.FetchUnseenUIDs, c.FetchFlaggedUIDs} {
 		set, err := fetch(ctx, "INBOX")
@@ -244,7 +280,7 @@ func TestExternalIMAPStructuredSearchPage(t *testing.T) {
 }
 
 func TestExternalIMAPStructuredSearchLiteralsAndRecipients(t *testing.T) {
-	for _, raw := range []string{"two   words", "https://example.test/path", "from:", "-42", "is:pending", "before:bad", "has:attachment"} {
+	for _, raw := range []string{"two   words", "https://example.test/path", "from:", "-42", "is:pending", "before:bad", "after:2024", "on:2023-02-29", "larger:-1", "smaller:9223372036854775807GB", "has:attachment"} {
 		got := externalIMAPSummarySearchCriteria(raw, "")
 		if len(got.Text) != 1 || got.Text[0] != raw {
 			t.Fatalf("literal %q lost: %+v", raw, got)
@@ -278,6 +314,61 @@ func TestExternalIMAPStructuredSearchLiteralsAndRecipients(t *testing.T) {
 		visit(got.Not[0])
 		if strings.Join(headers, " ") != tc.headers {
 			t.Fatalf("%s headers=%v", tc.query, headers)
+		}
+	}
+}
+
+func TestExternalIMAPCalendarAndSizeSearch(t *testing.T) {
+	client := newDeliveryIMAPClient(t, nil)
+	remote := &goExternalIMAPClient{client: client}
+	for i, size := range []int{1023, 1024, 1025, 2048, 2049} {
+		day := time.Date(2024, 2, 27+i, 12, 0, 0, 0, time.UTC)
+		const header = "Subject: invoice\r\nDate: Thu, 01 Jan 1970 00:00:00 +0000\r\n\r\n"
+		raw := header + strings.Repeat("x", size-len(header)-2) + "\r\n"
+		cmd := client.Append("INBOX", int64(len(raw)), &imap.AppendOptions{Time: day})
+		if _, err := io.WriteString(cmd, raw); err != nil {
+			t.Fatal(err)
+		}
+		if err := cmd.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := cmd.Wait(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		query, cursor, want string
+		total               int
+	}{
+		{"on:2024-02-29", "", "[3]", 1},
+		{"on:2024-02 after:2024-02-28", "", "[3 2]", 2},
+		{"on:2024 before:2024-03-02 -on:2024-02", "", "[4]", 1},
+		{"larger:1KB smaller:2k", "", "[3]", 1},
+		{"subject:invoice -larger:1024", "", "[2 1]", 2},
+		{"larger:1 larger:1k smaller:1MB smaller:2049", "uid:3", "[3]", 2},
+		{"smaller:0", "", "[]", 0},
+		{"larger:0 -smaller:0", "", "[5 4 3 2 1]", 5},
+		{"after:2024-03-01 before:2024-03-01", "", "[]", 0},
+	} {
+		t.Run(tc.query, func(t *testing.T) {
+			items, next, total, err := remote.FetchSummaries(t.Context(), "INBOX", tc.query, tc.cursor, 20, "")
+			var ids []uint32
+			for _, item := range items {
+				ids = append(ids, item.UID)
+			}
+			if err != nil || next != "" || total != tc.total || fmt.Sprint(ids) != tc.want {
+				t.Fatalf("uids=%v next=%q total=%d err=%v", ids, next, total, err)
+			}
+		})
+	}
+}
+
+func TestExternalIMAPRelativeCalendarSearch(t *testing.T) {
+	now := time.Date(2024, 3, 1, 1, 0, 0, 0, time.FixedZone("east", 8*3600))
+	for value, want := range map[string]string{"TODAY": "2024-02-29", "yesterday": "2024-02-28"} {
+		got, ok := externalIMAPFieldSearch("on", value, now)
+		if !ok || got.Since.Format(time.DateOnly) != want || got.Before.Sub(got.Since) != 24*time.Hour {
+			t.Fatalf("%s: %+v", value, got)
 		}
 	}
 }

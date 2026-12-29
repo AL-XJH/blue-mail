@@ -6,12 +6,10 @@ import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
 import { toast } from "@/hooks/use-toast"
 import type { MailLabel, MailMessage } from "@/lib/api-types"
-import { uiText, useLanguage as useUiLanguage } from "@/lib/language"
+import { translateUiText, uiText, useLanguage as useUiLanguage } from "@/lib/language"
 import { copyToClipboard } from "@/lib/clipboard"
-import { labelDotColor, senderDisplayName, senderTitle } from "@/lib/mail-format"
-import { mailRowSelectionAction } from "@/lib/mail-selection"
-import { mailListPatterns, senderSearchQuery } from "@/lib/mail-search"
-
+import { labelDotColor, mailSizeLabel, senderDisplayName, senderTitle } from "@/lib/mail-format"
+import { type mailListPatterns, mailListPresentation, senderSearchQuery } from "@/lib/mail-search"
 import { cn, formatDate, formatListDate } from "@/lib/utils"
 import { extractVerificationCode } from "@/lib/verification-code"
 
@@ -54,8 +52,9 @@ function highlightMatches(text: string, pattern?: RegExp, preview = false) {
 }
 
 type MessageRowProps = {
-  patterns?: ReturnType<typeof mailListPatterns>
+  patterns?: ReturnType<typeof mailListPatterns> & { showSize?: boolean }
   message: MailMessage
+  highlight?: RegExp
   active: boolean
   checked: boolean
   scheduled?: boolean
@@ -147,59 +146,82 @@ function useLongPressMenu(onLongPress?: (x: number, y: number) => void) {
   }
 }
 
-// 行组件的派生展示值，桌面 MessageRow 与手机 CompactMessageRow 共用。
-function useRowDerived(message: MailMessage, pattern?: RegExp) {
-  useUiLanguage()
-  const visibleLabels = (message.labels || []).slice(0, 2)
-  const hiddenLabelCount = Math.max((message.labels?.length || 0) - visibleLabels.length, 0)
-  const name = senderDisplayName(message)
-  const address = pattern && name.search(pattern) < 0 ? senderSearchQuery(message.from) : undefined
-  const senderName = address && pattern && address.search(pattern) >= 0 ? address : name
-
-  const readStateLabel = message.isRead ? uiText("已读") : uiText("未读")
-  const verificationCode =
-    message.verificationCode || extractVerificationCode(message.subject, message.snippet)
-  return {
-    visibleLabels,
-    hiddenLabelCount,
-    senderName,
-    readStateLabel,
-    verificationCode,
-  }
+// 勾选和阅读位置切换会重绘行外观，复用发件人解码、验证码识别和高亮节点。
+// 状态、日期与交互仍由行组件按当前属性和当天时间计算。
+function useRowDerived(message: MailMessage, patterns: MessageRowProps["patterns"]) {
+  const [language] = useUiLanguage()
+  return React.useMemo(() => {
+    const visibleLabels = (message.labels || []).slice(0, 2)
+    const hiddenLabelCount = Math.max((message.labels?.length || 0) - visibleLabels.length, 0)
+    const name = senderDisplayName(message)
+    const pattern = patterns?.sender
+    const address =
+      pattern && name.search(pattern) < 0 ? senderSearchQuery(message.from) : undefined
+    const senderName = address && pattern && address.search(pattern) >= 0 ? address : name
+    const starLabel = message.isStarred ? translateUiText("已加星标", language) : undefined
+    const size = patterns?.showSize ? mailSizeLabel(message.sizeBytes) : undefined
+    return {
+      sizeBadge: size && (
+        <span
+          className="max-w-full truncate rounded bg-brand-soft px-1.5 text-[11px] leading-5 tabular-nums text-brand-strong"
+          title={size.exact}
+        >
+          {size.text}
+        </span>
+      ),
+      visibleLabels,
+      hiddenLabelCount,
+      senderName,
+      title: senderTitle(message),
+      sender: highlightMatches(senderName, pattern),
+      subject: highlightMatches(message.subject, patterns?.subject),
+      snippet: highlightMatches(message.snippet, patterns?.snippet, true),
+      statusLabel: [
+        translateUiText(message.isRead ? "已读" : "未读", language),
+        starLabel,
+        size?.exact,
+      ]
+        .filter(Boolean)
+        .join(" "),
+      verificationCode:
+        message.verificationCode || extractVerificationCode(message.subject, message.snippet),
+    }
+  }, [message, patterns, language])
 }
 
 // 行交互（长按菜单、键盘打开）桌面与手机共用，避免两处守卫逻辑漂移。
-function useRowInteraction(
-  {
-    checked,
-    onCheckedChange,
-    rangeEnabled,
-    selectionDisabled,
-    canOrganize,
-    onClick,
-    onContextMenu,
-    onLongPress,
-  }: MessageRowProps,
+function useRowInteraction({
+  ariaLabel,
+  checked,
+  onStar,
+  onCheckedChange,
+  onClick,
+  onContextMenu,
+  onLongPress,
+}: {
   ariaLabel: string
-) {
-  const selectable = canOrganize && rangeEnabled
-
+  checked: boolean
+  onStar?: MessageRowProps["onStar"]
+  onCheckedChange?: MessageRowProps["onCheckedChange"]
+  onClick: () => void
+  onContextMenu: (event: React.MouseEvent) => void
+  onLongPress?: (x: number, y: number) => void
+}) {
   const longPress = useLongPressMenu(onLongPress)
-  const navigationKeys = "ArrowUp ArrowDown Home End /"
+  const navigationKeys = "ArrowUp ArrowDown Home End /" + (onStar ? " S" : "")
   return {
     role: "button" as const,
     tabIndex: 0,
-    "aria-label": selectable && checked ? uiText("已选择") + " " + ariaLabel : ariaLabel,
-    "aria-keyshortcuts":
-      selectable && !selectionDisabled ? navigationKeys + " X Shift+X Shift+Space" : navigationKeys,
-    "aria-description":
-      selectable && !selectionDisabled
-        ? uiText(checked ? "已选择，按 X 取消选择" : "按 X 选择，按 Shift+空格连续选择")
-        : undefined,
-
+    "aria-label": ariaLabel,
+    "aria-keyshortcuts": onCheckedChange
+      ? navigationKeys + " X Shift+X Shift+Space"
+      : navigationKeys,
+    "aria-description": onCheckedChange
+      ? uiText(checked ? "已选择，按 X 取消选择" : "按 X 选择，按 Shift+空格连续选择")
+      : undefined,
     ...longPress.handlers,
     onClick: (event: React.MouseEvent<HTMLDivElement>) => {
-      if (event.currentTarget.closest("[inert]") || longPress.consumeClick()) return
+      if (longPress.consumeClick()) return
       if (event.target instanceof Element && event.target.closest('[role="checkbox"]')) return
       const action = selectable && mailRowSelectionAction(event)
       if (action) {
@@ -222,18 +244,22 @@ function useRowInteraction(
         if (!search) return
         event.preventDefault()
         search.focus({ preventScroll: true })
-        search.select()
         return
       }
-      const action = selectable && mailRowSelectionAction(event)
-      if (action) {
+      if (event.key.toLowerCase() === "s") {
+        if (!onStar || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return
         event.preventDefault()
-        if (!event.repeat && !selectionDisabled) onCheckedChange(!checked, action === "range")
+        if (!event.repeat) onStar()
         return
       }
-      if (event.key === " " && (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey))
+      // 行焦点下与复选框共用 Shift 区间选择，不能顺带打开邮件并标为已读。
+      if (event.key.toLowerCase() === "x" || (event.shiftKey && event.key === " ")) {
+        if (!onCheckedChange || event.altKey || event.ctrlKey || event.metaKey) return
+        event.preventDefault()
+        if (!event.repeat) onCheckedChange(!checked, event.shiftKey)
         return
-
+      }
+      if (event.key === " " && (event.altKey || event.ctrlKey || event.metaKey)) return
       if (event.key === "Enter" || event.key === " ") {
         event.preventDefault()
         if (!event.repeat) onClick()
@@ -241,7 +267,7 @@ function useRowInteraction(
       }
       // 方向键只移动焦点，不打开邮件或触发自动已读。
       if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return
-      if (!["ArrowUp", "ArrowDown", "Home", "End"].includes(event.key)) return
+      if (!["ArrowUp", "ArrowDown", "Home", "End", "/"].includes(event.key)) return
       const row = event.currentTarget
       const rows = row.parentElement?.querySelectorAll<HTMLElement>(":scope > [data-mail-row-id]")
       if (!rows?.length) return
@@ -252,7 +278,6 @@ function useRowInteraction(
           .closest("[data-mail-list]")
           ?.querySelector<HTMLInputElement>("[data-mail-search]")
           ?.focus({ preventScroll: true })
-
         return
       }
       const target =
@@ -280,13 +305,7 @@ function MessageCheckbox({
   return (
     <Checkbox
       aria-label={uiText("选择邮件")}
-      disabled={selectionDisabled}
-      title={
-        rangeEnabled
-          ? uiText("选择邮件") + " (X) · " + uiText("按住 Shift 连续选择邮件")
-          : undefined
-      }
-
+      title={rangeEnabled ? uiText("聚焦邮件行后按 X 选择，按住 Shift 连续选择") : undefined}
       aria-keyshortcuts={rangeEnabled ? "Shift+Space" : undefined}
       className={className}
       checked={checked}
@@ -328,27 +347,31 @@ export function CompactMessageRow({
   onStar,
   canOrganize,
   onLongPress,
-  selectionDisabled,
 }: MessageRowProps) {
-  const { visibleLabels, hiddenLabelCount, senderName, readStateLabel, verificationCode } =
-    useRowDerived(message, patterns?.sender)
-  const snippet = highlightMatches(message.snippet, patterns?.snippet, true)
-  const rowInteraction = useRowInteraction(
-    {
-      message,
-      active,
-      checked,
-      onCheckedChange,
-      canOrganize,
-      rangeEnabled,
-      selectionDisabled,
-      onClick,
-      onContextMenu,
-      onLongPress,
-    },
-    `${senderName} ${message.subject} ${readStateLabel}`.trim()
-  )
-
+  const {
+    sizeBadge,
+    visibleLabels,
+    hiddenLabelCount,
+    senderName,
+    title,
+    sender,
+    subject,
+    snippet,
+    statusLabel,
+    verificationCode,
+  } = useRowDerived(message, patterns)
+  const rowInteraction = useRowInteraction({
+    ariaLabel: `${senderName} ${message.subject} ${statusLabel}`.trim(),
+    checked,
+    onStar,
+    onCheckedChange: canOrganize && rangeEnabled ? onCheckedChange : undefined,
+    onClick,
+    onContextMenu,
+    onLongPress,
+  })
+  // 命中摘要时 highlightMatches 返回带 mark 的节点数组。给它独立一行，
+  // 避免长主题和右侧标签把命中位置挤出可见范围。
+  const stackPreview = Boolean(verificationCode) || Array.isArray(snippet)
   return (
     <div
       {...rowInteraction}
@@ -392,9 +415,9 @@ export function CompactMessageRow({
                 "min-w-0 truncate",
                 message.isRead ? "font-medium text-foreground/80" : "font-semibold text-foreground"
               )}
-              title={senderTitle(message)}
+              title={title}
             >
-              {highlightMatches(senderName, patterns?.sender)}
+              {sender}
             </div>
             <div className="flex shrink-0 items-center gap-1 @xl/mail:hidden">
               <span
@@ -411,6 +434,9 @@ export function CompactMessageRow({
                   variant="ghost"
                   size="icon"
                   aria-label={message.isStarred ? uiText("取消星标") : uiText("添加星标")}
+                  title={uiText(
+                    message.isStarred ? "聚焦邮件行后按 S 取消星标" : "聚焦邮件行后按 S 添加星标"
+                  )}
                   className="h-7 w-7 text-muted-foreground mail-star-hover"
                   onClick={(event) => {
                     event.stopPropagation()
@@ -432,15 +458,16 @@ export function CompactMessageRow({
             <span
               className={cn(
                 "flex min-w-0 max-w-full flex-[1_1_8rem] items-center gap-1.5",
-                verificationCode && "@xl/mail:grid @xl/mail:basis-64 @xl/mail:gap-y-0.5",
-                verificationCode &&
-                  (message.hasAttachments
+                verificationCode && "basis-64",
+                stackPreview && "@xl/mail:grid @xl/mail:basis-64 @xl/mail:gap-y-0.5",
+                stackPreview &&
+                  (verificationCode && message.hasAttachments
                     ? "@xl/mail:grid-cols-[minmax(0,1fr)_auto_auto]"
                     : "@xl/mail:grid-cols-[minmax(0,1fr)_auto]")
               )}
             >
               <span className={cn("truncate", message.isRead ? "font-normal" : "font-semibold")}>
-                {highlightMatches(message.subject, patterns?.subject)}
+                {subject}
               </span>
               {message.hasAttachments && (
                 <Paperclip className="size-3.5 shrink-0 text-muted-foreground" />
@@ -449,20 +476,16 @@ export function CompactMessageRow({
                 <VerificationCodeChip key={verificationCode} code={verificationCode} />
               )}
               {message.snippet && (
-                <span
-                  className={cn(
-                    "hidden min-w-0 flex-1 truncate text-[13px] text-muted-foreground @xl/mail:block",
-                    verificationCode ? "col-span-full" : "has-[mark]:min-w-[40%]"
-                  )}
-                >
+                <span className="col-span-full hidden min-w-0 flex-1 truncate text-[13px] text-muted-foreground @xl/mail:block">
                   {snippet}
                 </span>
               )}
             </span>
             <div className="flex min-w-0 max-w-full flex-wrap items-center gap-1 empty:hidden">
+              {sizeBadge}
               {message.mailboxAddress && (
                 <span
-                  className="max-w-32 truncate rounded bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground"
+                  className="h-5 max-w-32 truncate rounded bg-muted px-1.5 text-[11px] leading-5 text-muted-foreground"
                   title={message.mailboxAddress}
                 >
                   {message.mailboxAddress}
@@ -518,6 +541,9 @@ export function CompactMessageRow({
             variant="ghost"
             size="icon"
             aria-label={message.isStarred ? uiText("取消星标") : uiText("添加星标")}
+            title={uiText(
+              message.isStarred ? "聚焦邮件行后按 S 取消星标" : "聚焦邮件行后按 S 添加星标"
+            )}
             className="size-7 text-muted-foreground mail-star-hover"
             onClick={(event) => {
               event.stopPropagation()
@@ -558,8 +584,10 @@ const VerificationCodeChip = React.memo(function VerificationCodeChip({ code }: 
       aria-label={copied ? uiText("已复制") : uiText("复制验证码")}
       className={cn(
         "verification-code-chip group/code inline-flex h-[22px] min-w-0 max-w-full shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-md border px-2 py-0 text-[13px]",
-        "duration-75 ease-out",
-        "active:bg-accent/70",
+        "duration-75 ease-out [&_svg]:size-3",
+        // 纯 CSS :active 伪类兜底：鼠标刚按下、React 还没重绘的那一刻就已经变绿底绿字，绝不闪灰底。
+        "active:border-success-border active:bg-success-soft active:text-success-strong dark:active:text-success",
+        "active:[&_svg]:opacity-100",
         copied
           ? "border-success-border bg-success-soft text-success-strong hover:bg-success-soft hover:text-success-strong dark:text-success"
           : "border-brand/20 bg-brand-soft/70 text-brand-strong hover:border-brand/40 hover:bg-brand-soft hover:text-brand-strong"
@@ -588,7 +616,7 @@ const VerificationCodeChip = React.memo(function VerificationCodeChip({ code }: 
         {copied ? (
           <Check className="size-3 text-success-strong dark:text-success" />
         ) : (
-          <Copy className="size-3 opacity-40 transition-opacity group-hover/code:opacity-80" />
+          <Copy className="size-3 opacity-75 transition-opacity group-hover/code:opacity-100 group-focus-visible/code:opacity-100" />
         )}
       </span>
     </Button>
@@ -608,26 +636,28 @@ export function MessageRow({
   onStar,
   canOrganize,
   onLongPress,
-  selectionDisabled,
 }: MessageRowProps) {
-  const { visibleLabels, hiddenLabelCount, senderName, readStateLabel, verificationCode } =
-    useRowDerived(message, patterns?.sender)
-  const rowInteraction = useRowInteraction(
-    {
-      message,
-      active,
-      checked,
-      onCheckedChange,
-      canOrganize,
-      rangeEnabled,
-      selectionDisabled,
-      onClick,
-      onContextMenu,
-      onLongPress,
-    },
-    `${senderName} ${message.subject} ${readStateLabel}`.trim()
-  )
-
+  const {
+    sizeBadge,
+    visibleLabels,
+    hiddenLabelCount,
+    senderName,
+    title,
+    sender,
+    subject,
+    snippet,
+    statusLabel,
+    verificationCode,
+  } = useRowDerived(message, patterns)
+  const rowInteraction = useRowInteraction({
+    ariaLabel: `${senderName} ${message.subject} ${statusLabel}`.trim(),
+    checked,
+    onStar,
+    onCheckedChange: canOrganize && rangeEnabled ? onCheckedChange : undefined,
+    onClick,
+    onContextMenu,
+    onLongPress,
+  })
   return (
     <div
       {...rowInteraction}
@@ -651,7 +681,7 @@ export function MessageRow({
                 "hidden h-4 w-4 transition-opacity duration-150 focus-visible:opacity-100 md:block",
                 checked
                   ? "opacity-100"
-                  : "opacity-0 group-hover:opacity-100 pointer-coarse:opacity-100"
+                  : "opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 pointer-coarse:opacity-100"
               )}
             />
           )}
@@ -677,9 +707,9 @@ export function MessageRow({
                     ? "font-medium text-foreground/80"
                     : "font-semibold text-foreground"
                 )}
-                title={senderTitle(message)}
+                title={title}
               >
-                {highlightMatches(senderName, patterns?.sender)}
+                {sender}
               </span>
               {message.hasAttachments && (
                 <Paperclip className="size-3.5 shrink-0 text-muted-foreground" />
@@ -700,11 +730,14 @@ export function MessageRow({
                   variant="ghost"
                   size="icon"
                   aria-label={message.isStarred ? uiText("取消星标") : uiText("添加星标")}
+                  title={uiText(
+                    message.isStarred ? "聚焦邮件行后按 S 取消星标" : "聚焦邮件行后按 S 添加星标"
+                  )}
                   className={cn(
-                    "h-5 w-5 shrink-0 text-muted-foreground mail-star-hover",
+                    "size-5 shrink-0 text-muted-foreground mail-star-hover [&_svg]:size-3.5",
                     message.isStarred
                       ? "opacity-100"
-                      : "opacity-0 group-hover:opacity-100 pointer-coarse:opacity-100 focus-visible:opacity-100"
+                      : "opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 pointer-coarse:opacity-100"
                   )}
                   onClick={(e) => {
                     e.stopPropagation()
@@ -724,7 +757,7 @@ export function MessageRow({
           </div>
           <div className="mb-1 flex items-center gap-1.5 text-sm leading-5">
             <span className={cn("truncate", message.isRead ? "font-normal" : "font-semibold")}>
-              {highlightMatches(message.subject, patterns?.subject)}
+              {subject}
             </span>
             {scheduled && (
               <Badge
@@ -736,20 +769,26 @@ export function MessageRow({
             )}
           </div>
           <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-            <div className="mail-list-row-preview flex min-w-0 flex-[1_1_6rem] items-center gap-2 text-[13px] leading-[18px] text-muted-foreground empty:hidden">
+            <div
+              className={cn(
+                "mail-list-row-preview flex min-w-0 flex-[1_1_6rem] items-center gap-x-2 gap-y-1 text-[13px] leading-[18px] text-muted-foreground empty:hidden has-[mark]:basis-full",
+                verificationCode && "flex-wrap basis-52"
+              )}
+            >
               {verificationCode && (
                 <VerificationCodeChip key={verificationCode} code={verificationCode} />
               )}
               {message.snippet && (
-                <span className="min-w-0 truncate">
-                  {highlightMatches(message.snippet, patterns?.snippet, true)}
+                <span className="min-w-0 flex-1 truncate has-[mark]:basis-56 @max-xs/mail:has-[mark]:line-clamp-2 @max-xs/mail:has-[mark]:whitespace-normal @max-xs/mail:has-[mark]:break-all">
+                  {snippet}
                 </span>
               )}
             </div>
             <div className="flex min-w-0 max-w-full flex-wrap items-center gap-1 empty:hidden">
+              {sizeBadge}
               {message.mailboxAddress && (
                 <span
-                  className="max-w-32 truncate rounded bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground"
+                  className="h-5 max-w-32 truncate rounded bg-muted px-1.5 text-[11px] leading-5 text-muted-foreground"
                   title={message.mailboxAddress}
                 >
                   {message.mailboxAddress}
@@ -804,7 +843,6 @@ export function MessageRows({
   compact = false,
   searchQuery = "",
   structuredSearch = true,
-
   selectedId,
   selectedIds,
   scheduledDraftIds,
@@ -816,7 +854,6 @@ export function MessageRows({
   compact?: boolean
   searchQuery?: string
   structuredSearch?: boolean
-
   selectedId: string | null
   selectedIds: string[]
   scheduledDraftIds: ReadonlySet<string>
@@ -824,7 +861,7 @@ export function MessageRows({
   selectionDisabled?: boolean
 }) {
   const patterns = React.useMemo(
-    () => mailListPatterns(searchQuery, structuredSearch),
+    () => mailListPresentation(searchQuery, structuredSearch),
     [searchQuery, structuredSearch]
   )
   const canStar = !!actions.onStar
@@ -832,6 +869,11 @@ export function MessageRows({
   React.useLayoutEffect(() => {
     handlers.current = actions
   })
+  const highlight = React.useMemo(
+    () =>
+      searchTerm ? new RegExp(searchTerm.replace(/[.*+?^{}$()|[\]\\]/g, "\\$&"), "giu") : undefined,
+    [searchTerm]
+  )
   // 跨天后需要重新计算“昨天”和当天时间。
   const today = new Date().toDateString()
   return React.useMemo(() => {
@@ -841,31 +883,25 @@ export function MessageRows({
         key={message.id}
         today={today}
         patterns={patterns}
-
         message={message}
         compact={compact}
         active={selectedId === message.id}
         checked={checked.has(message.id)}
         scheduled={scheduledDraftIds.has(message.id)}
         canOrganize={canOrganize}
-        selectionDisabled={selectionDisabled}
         canStar={canStar}
-
         handlers={handlers}
       />
     ))
   }, [
     messages,
     patterns,
-
     selectedIds,
     selectedId,
     scheduledDraftIds,
     compact,
     canOrganize,
-    selectionDisabled,
     canStar,
-
     today,
   ])
 }
@@ -874,17 +910,15 @@ const ListMessageRow = React.memo(function ListMessageRow({
   compact,
   message,
   patterns,
-
   handlers,
   active,
   checked,
   scheduled,
   canOrganize,
-  selectionDisabled,
   canStar,
 }: Pick<
   MessageRowProps,
-  "patterns" | "message" | "active" | "checked" | "scheduled" | "canOrganize" | "selectionDisabled"
+  "patterns" | "message" | "active" | "checked" | "scheduled" | "canOrganize"
 > & {
   compact: boolean
   canStar: boolean
@@ -896,6 +930,7 @@ const ListMessageRow = React.memo(function ListMessageRow({
     <Row
       patterns={patterns}
       message={message}
+      highlight={highlight}
       active={active}
       checked={checked}
       scheduled={scheduled}

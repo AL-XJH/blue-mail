@@ -174,3 +174,42 @@ test("registration completed on the login screen still leads to the profile", as
   await settle()
   assert.equal(document.querySelector("output")?.textContent, "/profile")
 })
+
+test("a different verified Linux.do identity cannot inherit a registration draft", async (t) => {
+  const { PENDING_REGISTRATION_KEY } = await import("@/lib/query-cache")
+  const first = {
+    username: "first", displayName: "First",
+    domains: [{ id: "domain", name: "example.org" }],
+  }
+  t.mock.method(api, "linuxDoPendingRegistration", async () => first)
+  const client = await setup(t, "/register?linuxdo=complete")
+  const field = (name) => document.getElementById(name)
+  await input(field("localPart"), "sample")
+  await input(field("password"), "example")
+  await input(field("confirmPassword"), "example")
+  await act(async () =>
+    client.setQueryData([PENDING_REGISTRATION_KEY], { ...first, username: "second", displayName: "Second" })
+  )
+  await settle()
+  assert.ok(document.body.textContent.includes("@second"))
+  for (const name of ["localPart", "password", "confirmPassword"]) assert.equal(field(name).value, "")
+  assert.equal(field("displayName").value, "Second")
+})
+
+test("a registration identity change between submit and dispatch cannot create an account", async (t) => {
+  const { PENDING_REGISTRATION_KEY } = await import("@/lib/query-cache")
+  const first = { username: "first", displayName: "First", domains: [{ id: "domain", name: "example.org" }] }
+  t.mock.method(api, "linuxDoPendingRegistration", async () => first)
+  const register = t.mock.method(api, "linuxDoRegister", async () => ({ user: { id: "user" } }))
+  const client = await setup(t, "/register?linuxdo=complete")
+  await input(document.getElementById("localPart"), "sample")
+  for (const name of ["password", "confirmPassword"])
+    await input(document.getElementById(name), "Example01234")
+  await act(async () => {
+    button("完成注册").click()
+    client.setQueryData([PENDING_REGISTRATION_KEY], { ...first, username: "second" })
+  })
+  await settle()
+  assert.equal(register.mock.callCount(), 0)
+  assert.ok(document.body.textContent.includes("@second"))
+})

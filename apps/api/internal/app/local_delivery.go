@@ -748,6 +748,18 @@ type localDeliveryAttempt struct {
 	catchAll                       []string
 }
 
+// 任务行决定投递类型。损坏的快照不能把普通邮件改投兜底箱，
+// 也不能靠宽松归一化把错误地址变成另一个实际收件人。
+func validLocalCatchAll(recipients []string) bool {
+	for _, raw := range recipients {
+		addr, err := normalizeEmailStrict(raw)
+		if err != nil || !validRecipientAddress(addr) {
+			return false
+		}
+	}
+	return len(recipients) != 0
+}
+
 func (a *App) completeLocalDelivery(ctx context.Context, id, token string, attempt *localDeliveryAttempt) error {
 	var raw []byte
 	// 兜底任务没有目标邮箱。使用左连接保留信封，普通任务同时取得活跃邮箱和已有收件箱。
@@ -768,7 +780,13 @@ func (a *App) completeLocalDelivery(ctx context.Context, id, token string, attem
 		return err
 	}
 	attempt.rfcMessageID, attempt.catchAll = payload.Message.MessageID, payload.CatchAll
-	if len(payload.CatchAll) > 0 {
+	if strings.TrimSpace(payload.Message.From) == "" || (target == localCatchAllJobTarget) != (len(payload.CatchAll) > 0) {
+		return errors.New("inconsistent local delivery envelope")
+	}
+	if target == localCatchAllJobTarget {
+		if !validLocalCatchAll(payload.CatchAll) {
+			return errors.New("invalid catch-all recipients")
+		}
 		return a.completeCatchAllDelivery(ctx, id, token, sourceID, payload)
 	}
 	if address == "" || owner == "" {
@@ -1040,6 +1058,13 @@ func (a *App) handleLocalDeliveryJobs(w http.ResponseWriter, r *http.Request) {
 	query := `SELECT id,target_mailbox_id,status,attempts,last_error,created_at,updated_at,next_attempt_at,COALESCE(lease_until,''),` + stateExpr + ` AS delivery_state FROM local_delivery_jobs WHERE 1=1`
 	var args []any
 	args = append(args, now, now)
+	timeClause, timeArgs, err := deliveryTimeFilter(params)
+	if err != nil {
+		badRequest(w, err)
+		return
+	}
+	query += timeClause
+	args = append(args, timeArgs...)
 	attemptClause, attemptArgs, err := deliveryAttemptFilter(params, "attempts")
 	if err != nil {
 		badRequest(w, err)

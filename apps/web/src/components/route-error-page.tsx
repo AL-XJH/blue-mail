@@ -1,15 +1,18 @@
 import * as React from "react"
 import { isRouteErrorResponse, useLocation, useRouteError } from "react-router-dom"
 import { Home, RefreshCcw, TriangleAlert, WifiOff, X } from "lucide-react"
-import { NativeCheckbox } from "@/components/ui/native-checkbox"
 import { Button } from "@/components/ui/button"
 import { uiText } from "@/lib/language"
 import { useOnline } from "@/lib/use-online"
+import { cn } from "@/lib/utils"
 
 // 重新部署后，浏览器里旧页面的 hash 分块可能已经不存在。此时硬刷新会重新
 // 拉取入口文件并指向新分块，是唯一能真正恢复的操作。
 function isChunkLoadError(error: unknown): boolean {
   if (!(error instanceof Error)) return false
+  // Vite 在执行懒加载模块前等待关联样式，样式请求失败也会拒绝整个 import。
+  if (error.name === "ChunkLoadError" || /^Unable to preload CSS for /i.test(error.message))
+    return true
   return /Failed to fetch dynamically imported module|Importing a module script failed|error loading dynamically imported module|ChunkLoadError/i.test(
     error.message
   )
@@ -26,6 +29,14 @@ function errorTitle(error: unknown, online: boolean): string {
 function ErrorPanel({ error }: { error: unknown }) {
   const online = useOnline()
   const offline = !online && isChunkLoadError(error)
+  const reloadButton = React.useRef<HTMLButtonElement>(null)
+  const retryFocused = React.useRef(false)
+  React.useLayoutEffect(() => {
+    // 网络恢复会卸载复选框。只接回因此落到页面上的焦点，不打断其他操作。
+    if (online && retryFocused.current && document.activeElement === document.body)
+      reloadButton.current?.focus()
+    retryFocused.current = false
+  }, [online])
   // 只在当前错误页保留授权。先清掉选择，即使刷新被阻止也不会反复重试。
   const retry = React.useRef(false)
   function reload() {
@@ -37,35 +48,36 @@ function ErrorPanel({ error }: { error: unknown }) {
   }, [online, error])
   return (
     <div
-      className="grid min-h-dvh place-items-center bg-muted/20 px-4 py-8"
+      className="grid min-h-dvh place-items-center bg-muted/20 px-4 py-5 sm:py-8"
       data-blue-mail-i18n-ignore
     >
       <div className="auth-card w-full min-w-0 max-w-sm rounded-xl border bg-card px-4 py-6 text-center text-card-foreground sm:p-8">
         <div
           aria-hidden="true"
-          className={
+          className={cn(
+            "mx-auto mb-5 grid size-12 place-items-center rounded-lg border shadow-[var(--control-shadow)]",
             offline
-              ? "mx-auto mb-4 grid size-12 place-items-center rounded-lg border border-warning-border bg-warning-soft text-warning-strong"
-              : "mx-auto mb-4 grid size-12 place-items-center rounded-lg border border-destructive/25 bg-destructive/10 text-destructive"
-          }
+              ? "border-warning-border bg-warning-soft text-warning-strong"
+              : "border-destructive/25 bg-destructive/10 text-destructive"
+          )}
         >
           {offline ? <WifiOff className="size-6" /> : <TriangleAlert className="size-6" />}
         </div>
         <h1
           aria-live="polite"
-          className="mb-6 text-balance text-lg font-semibold leading-snug tracking-tight sm:text-xl"
+          className="mb-5 text-balance text-lg font-semibold leading-relaxed sm:mb-6 sm:text-xl"
         >
           {uiText(errorTitle(error, online))}
         </h1>
         <div className="grid gap-2 min-[320px]:grid-cols-2 sm:gap-3">
-          <Button type="button" className="px-2" onClick={reload}>
+          <Button ref={reloadButton} type="button" className="h-11 px-2" onClick={reload}>
             <RefreshCcw aria-hidden="true" />
             {uiText("重新加载")}
           </Button>
           <Button
             variant="outline"
             type="button"
-            className="px-2"
+            className="h-11 px-2"
             onClick={() => {
               retry.current = false
               window.location.assign("/")
@@ -76,8 +88,17 @@ function ErrorPanel({ error }: { error: unknown }) {
           </Button>
         </div>
         {offline && (
-          <label className="mt-3 flex min-h-11 cursor-pointer items-center justify-center gap-2 rounded-lg border bg-muted/40 px-2 text-sm hover:bg-accent">
-            <NativeCheckbox
+          <label className="mt-3 flex min-h-11 cursor-pointer items-center justify-center gap-2 rounded-lg border bg-muted/40 px-2 text-sm text-muted-foreground transition-colors hover:bg-accent hover:text-accent-foreground has-checked:border-brand has-checked:bg-brand-soft has-checked:text-brand-strong">
+            <input
+              type="checkbox"
+              onFocus={() => {
+                retryFocused.current = true
+              }}
+              onBlur={() => {
+                retryFocused.current = false
+              }}
+              autoComplete="off"
+              className="size-4 shrink-0 accent-brand focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
               onChange={(event) => {
                 retry.current = event.currentTarget.checked
               }}

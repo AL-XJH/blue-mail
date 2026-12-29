@@ -36,6 +36,7 @@ const hook = registerHooks({
 const { toast, useToasts } = await import("../src/hooks/use-toast.ts")
 const { fetchMe, patchMe } = await import("../src/hooks/use-me.ts")
 const { api } = await import("../src/lib/api.ts")
+const { adminApi } = await import("../src/lib/admin-api.ts")
 const { backupApi } = await import("../src/lib/backup-api.ts")
 const { domainWriteOptions } = await import("../src/lib/admin-domain-write.ts")
 const { ruleWriteOptions } = await import("../src/lib/rule-write.ts")
@@ -209,7 +210,7 @@ test("old share conflicts and invite misses cannot reconcile a new account's cac
   const pending = []
   mockRequest(t, () => new Promise((resolve) => pending.push(resolve)))
   const leave = api.leaveMailboxShare("share")
-  const remove = api.deleteRegistrationInvite("invite")
+  const remove = adminApi.deleteRegistrationInvite("invite")
   const settings = api.publicSettings()
   startAuthSession(client)
   pending[0](new Response(null, { status: 409 }))
@@ -223,6 +224,33 @@ test("old share conflicts and invite misses cannot reconcile a new account's cac
   const current = api.leaveMailboxShare("share")
   pending[3](new Response(null, { status: 409 }))
   await assert.rejects(current, { status: 409 })
+})
+
+test("stale transport and malformed response errors are isolated from the next account", async (t) => {
+  const client = new QueryClient()
+  const pending = []
+  mockRequest(t, () => {
+    const reply = Promise.withResolvers()
+    pending.push(reply)
+    return reply.promise
+  })
+  const oldRead = api.mailboxShares()
+  const oldWrite = api.leaveMailboxShare("share")
+  startAuthSession(client)
+  const rejected = [
+    assert.rejects(oldRead, { name: "ApiError", status: 401 }),
+    assert.rejects(oldWrite, { name: "ApiError", status: 401 }),
+  ]
+  pending[0].resolve(new Response("<html>unexpected response</html>"))
+  pending[1].reject(new TypeError("offline"))
+  await Promise.all(rejected)
+
+  const currentRead = api.mailboxShares()
+  pending[2].resolve(new Response("<html>unexpected response</html>"))
+  await assert.rejects(currentRead, { name: "ApiError", status: 0 })
+  const currentWrite = api.leaveMailboxShare("share")
+  pending[3].reject(new TypeError("offline"))
+  await assert.rejects(currentWrite, { name: "Error", message: "网络请求失败" })
 })
 
 test("logout requires explicit server confirmation before clearing the session", async (t) => {
@@ -294,7 +322,7 @@ test("identity verification drops privileged reads and pending responses on a sa
     { ...user, role: "user", permissions: ["admin.overview.view"] },
   ]) {
     const generation = authSessionGeneration()
-    const pending = api.systemSettings()
+    const pending = adminApi.systemSettings()
     client.setQueryData(key, { smtpHost: "internal" })
     user = reduced
     await verify()
@@ -564,23 +592,23 @@ test("invite creation verifies the code, use limit and granted groups before con
     { usedCount: 1, remainingUses: 1 },
   ]) {
     reply = { ...item, ...patch }
-    await assert.rejects(api.createRegistrationInvite(payload), { status: 0 })
+    await assert.rejects(adminApi.createRegistrationInvite(payload), { status: 0 })
   }
   reply = item
-  assert.deepEqual(await api.createRegistrationInvite(payload), item)
-  assert.deepEqual(await api.createRegistrationInvite({ ...payload, code: undefined }), item)
+  assert.deepEqual(await adminApi.createRegistrationInvite(payload), item)
+  assert.deepEqual(await adminApi.createRegistrationInvite({ ...payload, code: undefined }), item)
   reply = { items: [null] }
-  await assert.rejects(api.registrationInvites(0, 10), { status: 0 })
+  await assert.rejects(adminApi.registrationInvites(0, 10), { status: 0 })
   for (const patch of [{ unavailableGroupIds: ["other"] }, { usedCount: 3, remainingUses: -1 }]) {
     reply = { items: [{ ...item, ...patch }] }
-    await assert.rejects(api.registrationInvites(0, 10), { status: 0 })
+    await assert.rejects(adminApi.registrationInvites(0, 10), { status: 0 })
   }
   reply = { items: [item] }
-  assert.deepEqual(await api.registrationInvites(0, 10), reply)
+  assert.deepEqual(await adminApi.registrationInvites(0, 10), reply)
   for (reply of [null, {}, { ok: false }, { ok: "true" }])
-    await assert.rejects(api.deleteRegistrationInvite(item.id), { status: 0 })
+    await assert.rejects(adminApi.deleteRegistrationInvite(item.id), { status: 0 })
   reply = { ok: true }
-  assert.deepEqual(await api.deleteRegistrationInvite(item.id), reply)
+  assert.deepEqual(await adminApi.deleteRegistrationInvite(item.id), reply)
 })
 
 test("Telegram settings expose only metadata and saves confirm the requested destination", async (t) => {
@@ -962,11 +990,13 @@ test("domain writes verify the target and reconcile uncertain results without ov
   const client = new QueryClient()
   t.after(() => client.clear())
   const key = ["admin", "domains"]
-  const domain = { id: "a", name: "mail.example", status: "active", dnsStatus: "ok" }
+  const domain = { id: "a", name: "mail.example", status: "active", dnsStatus: "ok", dkimSelector: "mail", createdAt: "2026-03-01T00:00:00Z" }
   const write = new MutationObserver(client, domainWriteOptions(client))
   const disable = { kind: "update", domain, status: "disabled" }
   let body
-  const { fetch } = mockRequest(t, () => Response.json(body))
+  const { fetch } = mockRequest(t, (path, init) =>
+    Response.json(path === "/api/admin/domains" && !init.method ? { items: [domain] } : body)
+  )
   for (body of [{ ...domain, status: "disabled", id: "b" }, domain, {}]) {
     client.setQueryData(key, { items: [domain] })
     client.setQueryData(["mailboxes", "mine"], {})
@@ -981,7 +1011,8 @@ test("domain writes verify the target and reconcile uncertain results without ov
   assert.deepEqual(client.getQueryData(key).items, [{ ...domain, status: "disabled" }])
   assert.equal(client.getQueryState(key).isInvalidated, false)
   await assert.rejects(write.mutate({ kind: "delete", domain }), { status: 409 })
-  assert.equal(fetch.mock.callCount(), 4)
+  assert.equal(fetch.mock.calls.filter(({ arguments: [, init] }) => init.method === "POST").length, 4)
+  assert.equal(fetch.mock.callCount(), 8)
   client.setQueryData(key, { items: [domain] })
   client.setQueryData(["admin", "aliases"], {})
   body = { ok: false }
@@ -1000,11 +1031,12 @@ test("offline domain deletion is not queued and a late failure cannot refresh a 
     onlineManager.setOnline(previous)
     client.clear()
   })
-  const domain = { id: "a", name: "mail.example", status: "disabled" }
+  const domain = { id: "a", name: "mail.example", status: "disabled", dnsStatus: "ok", dkimSelector: "mail", createdAt: "2026-03-01T00:00:00Z" }
   const key = ["admin", "domains"]
   client.setQueryData(key, { items: [domain] })
   let rejectRequest
-  const { fetch } = mockRequest(t, () => {
+  const { fetch } = mockRequest(t, (path) => {
+    if (path === "/api/admin/domains") return Response.json({ items: [domain] })
     if (!onlineManager.isOnline()) throw new TypeError("offline")
     return new Promise((_, reject) => { rejectRequest = reject })
   })
@@ -1013,7 +1045,8 @@ test("offline domain deletion is not queued and a late failure cannot refresh a 
   await assert.rejects(writer.mutate({ kind: "delete", domain }), /网络请求失败/)
   onlineManager.setOnline(true)
   await client.resumePausedMutations()
-  assert.equal(fetch.mock.callCount(), 1)
+  assert.deepEqual(fetch.mock.calls.map(({ arguments: [, init] }) => init.method || "GET"), ["GET", "DELETE"])
+  client.setQueryData(key, { items: [domain] })
   const pending = assert.rejects(writer.mutate({ kind: "delete", domain }))
   await new Promise(setImmediate)
   startAuthSession(client)
@@ -1029,7 +1062,7 @@ test("queue filters preserve explicit false and cannot turn task IDs into extra 
     paths.push(new URL(path, "https://example.org"))
     return Response.json({ items: [], totalCount: 0, truncated: true })
   })
-  const data = await api.adminDeliveryQueue({
+  const data = await adminApi.adminDeliveryQueue({
     queueId: "  test#1&status=delivered  ",
     hasSmtpRejections: false,
     queueType: "send",
@@ -1043,7 +1076,7 @@ test("queue filters preserve explicit false and cannot turn task IDs into extra 
     queueId: "test#1&status=delivered", hasSmtpRejections: "false", queueType: "send",
     deliveryState: "backoff", page: "1",
   })
-  await api.adminDeliveryQueue({ queueId: " ", queueType: "all", retryState: "terminal" })
+  await adminApi.adminDeliveryQueue({ queueId: " ", queueType: "all", retryState: "terminal" })
   assert.equal(paths[1].search, "?retryState=terminal")
 })
 
@@ -1087,53 +1120,19 @@ test("token write receipts must confirm the requested grants, expiry and enabled
   assert.deepEqual(await api.createApiToken(request), body)
 })
 
-test("signature forms only reset after a matching receipt, including partial edits", async (t) => {
-  const form = { name: "Work", content: "Ada\nBlue", mailboxId: "box", isDefault: false }
-  const item = { ...form, id: "s1" }
-  let response
-  mockRequest(t, () => response)
-  for (const write of [
-    () => api.createSignature(form),
-    () => api.updateSignature(item.id, { content: form.content }),
-    () => api.setDefaultSignature(item.id),
-    () => api.deleteSignature(item.id),
-  ]) {
-    response = new Response(null, { status: 204 })
-    await assert.rejects(write(), { status: 0 })
-    response = Response.json({ ok: false })
-    await assert.rejects(write(), { status: 0 })
-  }
-  for (const change of [{ mailboxId: "" }, { isDefault: true }, { content: "Different" }, { name: "" }]) {
-    response = Response.json({ ...item, ...change })
-    await assert.rejects(api.createSignature(form), { status: 0 })
-  }
-  response = Response.json(item)
-  await assert.rejects(api.setDefaultSignature(item.id), { status: 0 })
-  response = Response.json(item)
-  await assert.rejects(api.updateSignature("s2", form), { status: 0 })
-  response = Response.json(item)
-  assert.deepEqual(await api.createSignature({ ...form, name: " Work ", content: "\nAda\nBlue " }), item)
-  response = Response.json(item)
-  assert.deepEqual(await api.updateSignature(item.id, { isDefault: false }), item)
-  response = Response.json({ ...item, isDefault: true })
-  assert.equal((await api.setDefaultSignature(item.id)).isDefault, true)
-  response = Response.json({ ok: true })
-  assert.equal((await api.deleteSignature(item.id)).ok, true)
-})
-
 test("queue writes require explicit confirmation for both retry and cancellation", async (t) => {
   let receipt
   const { fetch } = mockRequest(t, () =>
     receipt === undefined ? new Response(null, { status: 204 }) : Response.json(receipt)
   )
-  for (const write of [api.retryAdminDeliveryQueue, api.cancelAdminDeliveryQueue]) {
+  for (const write of [adminApi.retryAdminDeliveryQueue, adminApi.cancelAdminDeliveryQueue]) {
     for (receipt of [undefined, null, {}, { ok: false }, { ok: "true" }]) {
       await assert.rejects(write("send", "job+1"), { name: "ApiError", status: 0 })
     }
     receipt = { ok: true }
     assert.deepEqual(await write("send", "job+1"), receipt)
     const [path, init] = fetch.mock.calls.at(-1).arguments
-    const retry = write === api.retryAdminDeliveryQueue
+    const retry = write === adminApi.retryAdminDeliveryQueue
     assert.equal(path, "/api/admin/delivery-queue/send/job%2B1" + (retry ? "/retry" : ""))
     assert.equal(init.method, retry ? "POST" : "DELETE")
   }
@@ -1368,20 +1367,20 @@ test("mail template writes require a revision and a matching new server version"
     response === undefined ? new Response(null, { status: 204 }) : Response.json(response)
   )
   for (const invalid of [undefined, "", " "]) {
-    await assert.rejects(api.updateMailTemplate(key, { ...change, revision: invalid }), {
+    await assert.rejects(adminApi.updateMailTemplate(key, { ...change, revision: invalid }), {
       status: 409,
     })
-    await assert.rejects(api.resetMailTemplate(key, invalid), { status: 409 })
+    await assert.rejects(adminApi.resetMailTemplate(key, invalid), { status: 409 })
   }
   assert.equal(fetch.mock.callCount(), 0)
   response = { items: [original] }
-  assert.deepEqual(await api.mailTemplates(), response)
+  assert.deepEqual(await adminApi.mailTemplates(), response)
   for (response of [
     {},
     { items: [original, original] },
     { items: [{ ...original, revision: null }] },
   ]) {
-    await assert.rejects(api.mailTemplates(), { status: 0 })
+    await assert.rejects(adminApi.mailTemplates(), { status: 0 })
   }
   const result = { ...original, revision: "v2", updatedAt: "2026-01-02T00:00:00Z" }
   for (response of [
@@ -1391,15 +1390,15 @@ test("mail template writes require a revision and a matching new server version"
     { ...result, bodyHtml: null },
     { ...result, revision: "" },
   ]) {
-    await assert.rejects(api.updateMailTemplate(key, change), { status: 0 })
-    await assert.rejects(api.resetMailTemplate(key, revision), { status: 0 })
+    await assert.rejects(adminApi.updateMailTemplate(key, change), { status: 0 })
+    await assert.rejects(adminApi.resetMailTemplate(key, revision), { status: 0 })
   }
   response = { ...result, customized: true }
-  await assert.rejects(api.resetMailTemplate(key, revision), { status: 0 })
-  assert.deepEqual(await api.updateMailTemplate(key, change), response)
+  await assert.rejects(adminApi.resetMailTemplate(key, revision), { status: 0 })
+  assert.deepEqual(await adminApi.updateMailTemplate(key, change), response)
   assert.deepEqual(JSON.parse(fetch.mock.calls.at(-1).arguments[1].body), change)
   response = result
-  assert.deepEqual(await api.resetMailTemplate(key, revision), result)
+  assert.deepEqual(await adminApi.resetMailTemplate(key, revision), result)
   assert.deepEqual(JSON.parse(fetch.mock.calls.at(-1).arguments[1].body), { revision })
 })
 
@@ -1423,10 +1422,10 @@ test("invite cursor pages reject ambiguous boundaries and duplicate rows", async
     { items: [row], hasMore: true, nextCursor: " " },
     { items: [], hasMore: true, nextCursor: "other" },
   ]) {
-    await assert.rejects(api.registrationInvites("same", 1), { status: 0 })
+    await assert.rejects(adminApi.registrationInvites("same", 1), { status: 0 })
   }
   page = { items: [row, row], hasMore: false }
-  await assert.rejects(api.registrationInvites("", 2), { status: 0 })
+  await assert.rejects(adminApi.registrationInvites("", 2), { status: 0 })
 })
 
 test("signature writes require a matching receipt before clearing edits or reporting success", async (t) => {
@@ -1654,8 +1653,8 @@ test("admin user changes verify the exact target, submitted fields and effective
   }
   let body = user
   mockRequest(t, () => Response.json(body))
-  assert.deepEqual(await api.createUser(create), user)
-  assert.deepEqual(await api.updateUser(user.id, { disabled: false }), user)
+  assert.deepEqual(await adminApi.createUser(create), user)
+  assert.deepEqual(await adminApi.updateUser(user.id, { disabled: false }), user)
   for (const change of [
     { email: "other@example.org" },
     { displayName: "Other" },
@@ -1664,28 +1663,28 @@ test("admin user changes verify the exact target, submitted fields and effective
     { permissionGroupIds: ["a", "a"] },
   ]) {
     body = { ...user, ...change }
-    await assert.rejects(api.createUser(create), { status: 0 })
+    await assert.rejects(adminApi.createUser(create), { status: 0 })
   }
   body = { ...user, id: "other" }
-  await assert.rejects(api.updateUser(user.id, { disabled: false }), { status: 0 })
+  await assert.rejects(adminApi.updateUser(user.id, { disabled: false }), { status: 0 })
   body = user
   for (const patch of [{ role: "admin" }, { disabled: true }, { displayName: "New" }, { permissionGroupIds: [] }]) {
-    await assert.rejects(api.updateUser(user.id, patch), { status: 0 })
+    await assert.rejects(adminApi.updateUser(user.id, patch), { status: 0 })
   }
   body = { ...user, permissionGroupIds: ["pg_regular_user"] }
-  assert.deepEqual(await api.updateUser(user.id, { permissionGroupIds: [] }), body)
+  assert.deepEqual(await adminApi.updateUser(user.id, { permissionGroupIds: [] }), body)
   body = { ...user, role: "admin", permissionGroupIds: ["pg_super_admin"] }
-  assert.deepEqual(await api.updateUser(user.id, { role: "admin" }), body)
-  await assert.rejects(api.updateUser(user.id, { permissionGroupIds: ["a"] }), { status: 0 })
+  assert.deepEqual(await adminApi.updateUser(user.id, { role: "admin" }), body)
+  await assert.rejects(adminApi.updateUser(user.id, { permissionGroupIds: ["a"] }), { status: 0 })
 })
 
 test("admin account deletion and resets require positive acknowledgement", async (t) => {
   let response
   mockRequest(t, () => response)
   for (const write of [
-    () => api.deleteUser("account"),
-    () => api.resetUserPassword("account", "", ""),
-    () => api.resetUserTwoFactor("account", ""),
+    () => adminApi.deleteUser("account"),
+    () => adminApi.resetUserPassword("account", "", ""),
+    () => adminApi.resetUserTwoFactor("account", ""),
   ]) {
     for (response of [new Response(null, { status: 204 }), Response.json({ ok: false }), Response.json({ ok: 1 })]) {
       await assert.rejects(write(), { status: 0 })
@@ -1784,7 +1783,7 @@ test("permission group reads reject ambiguous grants and partial quotas", async 
   const catalog = team.permissions.map((key) => ({ key, category: "Mail", label: key, description: "" }))
   let body = { items: [team], catalog }
   mockRequest(t, () => Response.json(body))
-  assert.deepEqual(await api.permissionGroups(), body)
+  assert.deepEqual(await adminApi.permissionGroups(), body)
   for (const items of [
     [team, team],
     [{ ...team, permissions: null }],
@@ -1795,14 +1794,14 @@ test("permission group reads reject ambiguous grants and partial quotas", async 
     [{ ...team, id: "pg_regular_user" }],
   ]) {
     body = { items, catalog }
-    await assert.rejects(api.permissionGroups(), { status: 0 })
+    await assert.rejects(adminApi.permissionGroups(), { status: 0 })
   }
   body = { items: [team], catalog: [...catalog, catalog[0]] }
-  await assert.rejects(api.permissionGroups(), { status: 0 })
+  await assert.rejects(adminApi.permissionGroups(), { status: 0 })
   body = groupLimits
-  assert.deepEqual(await api.defaultPermissionLimits(), groupLimits)
+  assert.deepEqual(await adminApi.defaultPermissionLimits(), groupLimits)
   body = { ...groupLimits, smtpDailyLimit: null }
-  await assert.rejects(api.defaultPermissionLimits(), { status: 0 })
+  await assert.rejects(adminApi.defaultPermissionLimits(), { status: 0 })
 })
 
 test("group receipts match normalized text, exact grants and explicit unlimited quotas", async (t) => {
@@ -1811,10 +1810,10 @@ test("group receipts match normalized text, exact grants and explicit unlimited 
   }
   let body = team
   const { fetch } = mockRequest(t, () => Response.json(body))
-  assert.deepEqual(await api.createPermissionGroup(input), team)
-  assert.deepEqual(await api.updatePermissionGroup(team.id, input), team)
+  assert.deepEqual(await adminApi.createPermissionGroup(input), team)
+  assert.deepEqual(await adminApi.updatePermissionGroup(team.id, input), team)
   body = { ...team, permissions: [] }
-  assert.deepEqual(await api.updatePermissionGroup(team.id, { ...input, permissions: [] }), body)
+  assert.deepEqual(await adminApi.updatePermissionGroup(team.id, { ...input, permissions: [] }), body)
   for (const change of [
     { id: "other" }, { name: "Other" }, { description: "Changed" }, { permissions: [] },
     { permissions: ["mail.access", "mail.access"] },
@@ -1823,18 +1822,18 @@ test("group receipts match normalized text, exact grants and explicit unlimited 
     { limits: { ...groupLimits, smtpMinuteLimit: 0 } },
   ]) {
     body = { ...team, ...change }
-    await assert.rejects(api.updatePermissionGroup(team.id, input), { status: 0 })
+    await assert.rejects(adminApi.updatePermissionGroup(team.id, input), { status: 0 })
   }
   body = { ...team, system: true }
-  await assert.rejects(api.createPermissionGroup(input), { status: 0 })
+  await assert.rejects(adminApi.createPermissionGroup(input), { status: 0 })
   body = { ok: false }
-  await assert.rejects(api.deletePermissionGroup(team.id), { status: 0 })
+  await assert.rejects(adminApi.deletePermissionGroup(team.id), { status: 0 })
   body = { ok: true }
-  await api.deletePermissionGroup("a/b")
+  await adminApi.deletePermissionGroup("a/b")
   assert.equal(fetch.mock.calls.at(-1).arguments[0], "/api/admin/permission-groups/a%2Fb")
   const count = fetch.mock.callCount()
-  await assert.rejects(api.deletePermissionGroup(".."), { status: 400 })
-  await assert.rejects(api.updatePermissionGroup("", input), { status: 400 })
+  await assert.rejects(adminApi.deletePermissionGroup(".."), { status: 400 })
+  await assert.rejects(adminApi.updatePermissionGroup("", input), { status: 400 })
   assert.equal(fetch.mock.callCount(), count)
 })
 
@@ -1842,12 +1841,12 @@ test("mailbox transfer requires all four valid counts, including explicit zeroes
   const counts = { importedMessages: 0, externalAccounts: 1, scheduledSends: 2, activeShares: 3 }
   let body = counts
   const { fetch } = mockRequest(t, () => Response.json(body))
-  assert.deepEqual(await api.mailboxTransferImpact("mail/box"), counts)
+  assert.deepEqual(await adminApi.mailboxTransferImpact("mail/box"), counts)
   assert.equal(fetch.mock.calls[0].arguments[0], "/api/admin/mailboxes/mail%2Fbox/transfer-impact")
   for (const key of Object.keys(counts)) {
     for (const value of [undefined, null, "0", -1, 0.5, Number.MAX_SAFE_INTEGER + 1]) {
       body = { ...counts, [key]: value }
-      await assert.rejects(api.mailboxTransferImpact("box"), { status: 0 })
+      await assert.rejects(adminApi.mailboxTransferImpact("box"), { status: 0 })
     }
   }
 })
@@ -1857,30 +1856,30 @@ test("admin mailbox writes confirm ownership, quota, address, status and deletio
   const row = { ...input, id: "box", localPart: "team", address: "team@example.org", displayName: "Inbox", status: "active" }
   let body = row
   const { fetch } = mockRequest(t, () => Response.json(body))
-  assert.deepEqual(await api.createMailbox(input), row)
-  assert.deepEqual(await api.updateMailbox(row.id, { quotaMb: 0 }), row)
+  assert.deepEqual(await adminApi.createMailbox(input), row)
+  assert.deepEqual(await adminApi.updateMailbox(row.id, { quotaMb: 0 }), row)
   for (const change of [{ userId: "other" }, { quotaMb: 1024 }, { status: "disabled" }, { displayName: "Other" }]) {
-    await assert.rejects(api.updateMailbox(row.id, change), { status: 0 })
+    await assert.rejects(adminApi.updateMailbox(row.id, change), { status: 0 })
     body = { ...row, ...change }
-    await assert.rejects(api.createMailbox(input), { status: 0 })
+    await assert.rejects(adminApi.createMailbox(input), { status: 0 })
     body = row
   }
-  await assert.rejects(api.updateMailbox("other", {}), { status: 0 })
-  await assert.rejects(api.createMailbox({ ...input, domainId: "another" }), { status: 0 })
-  await assert.rejects(api.createMailbox({ ...input, localPart: "another" }), { status: 0 })
+  await assert.rejects(adminApi.updateMailbox("other", {}), { status: 0 })
+  await assert.rejects(adminApi.createMailbox({ ...input, domainId: "another" }), { status: 0 })
+  await assert.rejects(adminApi.createMailbox({ ...input, localPart: "another" }), { status: 0 })
   body = { items: [row] }
-  assert.deepEqual(await api.mailboxes(), body)
+  assert.deepEqual(await adminApi.mailboxes(), body)
   for (const items of [[row, row], [{ ...row, userId: "" }], [{ ...row, address: "another@example.org" }]]) {
     body = { items }
-    await assert.rejects(api.mailboxes(), { status: 0 })
+    await assert.rejects(adminApi.mailboxes(), { status: 0 })
   }
   body = { ok: false }
-  await assert.rejects(api.deleteMailbox(row.id), { status: 0 })
+  await assert.rejects(adminApi.deleteMailbox(row.id), { status: 0 })
   body = { ok: true }
-  assert.deepEqual(await api.deleteMailbox(row.id), body)
+  assert.deepEqual(await adminApi.deleteMailbox(row.id), body)
   const count = fetch.mock.callCount()
-  await assert.rejects(api.deleteMailbox(".."), { status: 400 })
-  await assert.rejects(api.mailboxTransferImpact(""), { status: 400 })
+  await assert.rejects(adminApi.deleteMailbox(".."), { status: 400 })
+  await assert.rejects(adminApi.mailboxTransferImpact(""), { status: 400 })
   assert.equal(fetch.mock.callCount(), count)
 })
 
@@ -1893,7 +1892,7 @@ test("queue pages bind actionable rows to the requested page, filters and task i
   const page = { items: [row], page: 1, limit: 50, hasMore: false, totalCount: 1 }
   let reply
   mockRequest(t, () => Response.json(reply))
-  const read = () => api.adminDeliveryQueue({ queueId: " job ", queueType: "send", status: "failed" })
+  const read = () => adminApi.adminDeliveryQueue({ queueId: " job ", queueType: "send", status: "failed" })
   for (reply of [
     null, {}, { ...page, items: [null] }, { ...page, page: 2 }, { ...page, limit: 1 },
     { ...page, hasMore: "false" }, { ...page, totalCount: -1 }, { ...page, items: [row, row] },
@@ -1906,7 +1905,7 @@ test("queue pages bind actionable rows to the requested page, filters and task i
   reply = page
   assert.deepEqual(await read(), page)
   reply = { ...page, totalCount: 2, items: [row, { ...row, queueType: "webhook" }] }
-  assert.deepEqual(await api.adminDeliveryQueue({ queueId: "job" }), reply)
+  assert.deepEqual(await adminApi.adminDeliveryQueue({ queueId: "job" }), reply)
   // The count and page reads can race a worker. A changed count is not an identity mismatch.
   reply = { ...page, totalCount: 0 }
   assert.deepEqual(await read(), reply)
@@ -1920,27 +1919,27 @@ test("alias receipts preserve the selected domain, source and ordered list of de
   const input = { domainId: row.domainId, source: " Sales ", destination: " A@example.org, B+Team@EXAMPLE.ORG ", enabled: true }
   let body = row
   mockRequest(t, () => Response.json(body))
-  assert.deepEqual(await api.createAlias(input), row)
-  assert.deepEqual(await api.createAlias({ ...input, source: "SALES@example.org" }), row)
+  assert.deepEqual(await adminApi.createAlias(input), row)
+  assert.deepEqual(await adminApi.createAlias({ ...input, source: "SALES@example.org" }), row)
   for (const change of [
     { domainId: "other" }, { source: "s@example.org" }, { destination: "a@example.org" },
     { destination: "b+team@example.org,a@example.org" }, { enabled: false },
   ]) {
     body = { ...row, ...change }
-    await assert.rejects(api.createAlias(input), { status: 0 })
+    await assert.rejects(adminApi.createAlias(input), { status: 0 })
   }
   body = { ...row, source: "invalid", destination: "", enabled: false }
-  assert.deepEqual(await api.updateAlias(row.id, { enabled: false }), body)
-  await assert.rejects(api.updateAlias("other", { enabled: false }), { status: 0 })
-  await assert.rejects(api.updateAlias(row.id, { enabled: true }), { status: 0 })
+  assert.deepEqual(await adminApi.updateAlias(row.id, { enabled: false }), body)
+  await assert.rejects(adminApi.updateAlias("other", { enabled: false }), { status: 0 })
+  await assert.rejects(adminApi.updateAlias(row.id, { enabled: true }), { status: 0 })
   body = { items: [body] }
-  assert.deepEqual(await api.aliases(), body)
+  assert.deepEqual(await adminApi.aliases(), body)
   body = { items: [row, row] }
-  await assert.rejects(api.aliases(), { status: 0 })
+  await assert.rejects(adminApi.aliases(), { status: 0 })
   body = { ok: false }
-  await assert.rejects(api.deleteAlias(row.id), { status: 0 })
+  await assert.rejects(adminApi.deleteAlias(row.id), { status: 0 })
   body = { ok: true }
-  assert.deepEqual(await api.deleteAlias(row.id), body)
+  assert.deepEqual(await adminApi.deleteAlias(row.id), body)
 })
 
 test("notification pages preserve legacy reads and encode unread cursors with cancellation", async (t) => {
@@ -2025,19 +2024,233 @@ test("admin branding writes require explicit success and valid pack metadata", a
   let body
   const { fetch } = mockRequest(t, () => body ? Response.json(body) : new Response(null, { status: 204 }))
   for (body of [undefined, {}, { ok: false }]) {
-    await assert.rejects(api.deleteFavicon(), { status: 0 })
-    await assert.rejects(api.uploadFavicon(new File([], "sample.ico")), { status: 0 })
-    await assert.rejects(api.updateSenderLogoPack(), { status: 0 })
+    await assert.rejects(adminApi.deleteFavicon(), { status: 0 })
+    await assert.rejects(adminApi.uploadFavicon(new File([], "sample.ico")), { status: 0 })
+    await assert.rejects(adminApi.updateSenderLogoPack(), { status: 0 })
   }
   for (const patch of [{ version: "" }, { files: 0 }, { bytes: -1 }, { durationMs: null }]) {
     body = { ...pack, ...patch }
-    await assert.rejects(api.updateSenderLogoPack(), { status: 0 })
+    await assert.rejects(adminApi.updateSenderLogoPack(), { status: 0 })
   }
   body = pack
-  assert.deepEqual(await api.updateSenderLogoPack(), pack)
+  assert.deepEqual(await adminApi.updateSenderLogoPack(), pack)
   body = { ok: true }
-  await api.uploadFavicon(new File([], "sample.ico"))
+  await adminApi.uploadFavicon(new File([], "sample.ico"))
   const upload = fetch.mock.calls.at(-1).arguments[1]
   assert.equal(upload.body.get("file").name, "sample.ico")
   assert.equal(upload.headers["Content-Type"], undefined)
+})
+
+const adminMail = {
+  id: "mail-1",
+  mailboxId: "box-1",
+  folder: "Inbox",
+  receivedAt: "2026-01-01T00:00:00Z",
+  from: "sender@example.org",
+  to: null,
+  cc: null,
+  subject: "subject",
+  snippet: "summary",
+  isRead: true,
+  isStarred: false,
+  bodyText: "full text",
+  bodyHtml: "<p>full text</p>",
+  attachments: [{ id: "file-1", messageId: "mail-1", filename: "a.txt", sizeBytes: 1 }],
+}
+
+test("admin message summaries omit details and reject broken or misdirected pages", async (t) => {
+  let page = { items: [adminMail], nextCursor: "next" }
+  mockRequest(t, () => Response.json(page))
+  const { items: [summary] } = await adminApi.adminMessages({ mailboxId: "box-1" })
+  for (const key of ["bodyText", "bodyHtml", "attachments"]) assert.equal(key in summary, false)
+  assert.deepEqual(summary.to, [])
+  for (page of [
+    {},
+    { items: [adminMail, adminMail] },
+    { items: [{ ...adminMail, from: null }] },
+    { items: [{ ...adminMail, mailboxId: "other" }] },
+    { items: [adminMail], nextCursor: "previous" },
+  ]) {
+    await assert.rejects(adminApi.adminMessages({ mailboxId: "box-1", cursor: "previous" }), { status: 0 })
+  }
+  page = { items: [{ ...adminMail, mailboxId: undefined, folder: "Unregistered" }] }
+  assert.equal((await adminApi.adminMessages({ mailboxId: "unregistered" })).items.length, 1)
+})
+
+test("admin message detail binds the body and attachments to the requested message", async (t) => {
+  let item = adminMail
+  const { fetch } = mockRequest(t, () => Response.json(item))
+  const detail = await adminApi.adminMessage("mail-1")
+  assert.equal(detail.bodyText, adminMail.bodyText)
+  assert.deepEqual(detail.attachments, adminMail.attachments)
+  for (item of [
+    { ...adminMail, id: "other" },
+    { ...adminMail, bodyHtml: {} },
+    { ...adminMail, attachments: [{ ...adminMail.attachments[0], messageId: "other" }] },
+    { ...adminMail, attachments: [null] },
+  ]) await assert.rejects(adminApi.adminMessage("mail-1"), { status: 0 })
+  const before = fetch.mock.callCount()
+  await assert.rejects(adminApi.adminMessage(".."), { status: 400 })
+  assert.equal(fetch.mock.callCount(), before)
+})
+
+test("settings probes require positive confirmation and a result from the requested engine", async (t) => {
+  let result
+  mockRequest(t, () => result ? Response.json(result) : new Response(null, { status: 204 }))
+  for (result of [undefined, { ok: false }, { ok: "true" }]) {
+    await assert.rejects(adminApi.testSmtp("test@example.org"), { status: 0 })
+    await assert.rejects(adminApi.testTranslate(), { status: 0 })
+  }
+  result = { ok: true }
+  await adminApi.testSmtp("test@example.org")
+  const valid = { ok: true, provider: "ai", translatedText: "测试" }
+  for (result of [{ ok: true }, { ...valid, translatedText: " " }, { ...valid, provider: "builtin" }]) {
+    await assert.rejects(adminApi.testTranslate({ provider: "ai" }), { status: 0 })
+  }
+  result = valid
+  assert.deepEqual(await adminApi.testTranslate({ provider: "ai" }), valid)
+})
+
+test("settings snapshots exclude write-only fields and confirm changed switches and deletions", async (t) => {
+  const snapshot = {
+    siteTitle: "Test", publicHostname: "example.org", publicBaseUrl: "",
+    smtpHost: "", smtpPort: "25", smtpPasswordSet: false,
+    sessionTtlHours: 168, maildirScanSeconds: 5,
+    openRegistration: false, inviteRegistrationEnabled: false, twoFactorEnabled: true,
+    turnstileEnabled: false, allowInsecureHttp: false, smtpRequireTls: false,
+  }
+  let reply = { ...snapshot, smtpPassword: "unexpected", summaryAiKey: "unexpected" }
+  mockRequest(t, () => reply ? Response.json(reply) : new Response(null, { status: 204 }))
+  const changes = { twoFactorEnabled: true, clearSecrets: ["smtpPassword"] }
+  assert.deepEqual(await adminApi.systemSettings(), snapshot)
+  assert.deepEqual(await adminApi.updateSystemSettings(changes), snapshot)
+  for (reply of [
+    undefined, { ok: true }, { ...snapshot, twoFactorEnabled: false },
+    { ...snapshot, smtpPasswordSet: true }, { ...snapshot, sessionTtlHours: "168" },
+  ]) await assert.rejects(adminApi.updateSystemSettings(changes), { status: 0 })
+})
+
+test("pending registration requires a verified identity and unambiguous domain options", async (t) => {
+  const domain = { id: "domain", name: "example.org" }
+  const valid = { username: "sample", displayName: "Sample", domains: [domain] }
+  let reply = valid
+  mockRequest(t, () => Response.json(reply))
+  assert.deepEqual(await api.linuxDoPendingRegistration(), valid)
+  for (reply of [
+    null, { ...valid, username: " " }, { ...valid, domains: {} },
+    { ...valid, domains: [null] }, { ...valid, domains: [domain, { ...domain, name: "other.org" }] },
+  ]) await assert.rejects(api.linuxDoPendingRegistration(), { status: 0 })
+})
+
+test("mailbox application receipts must match the applicant and reviewed address", async (t) => {
+  const payload = { domainId: "domain", localPart: " NewBox ", displayName: "" }
+  const saved = {
+    id: "new", domainId: "domain", userId: "user", localPart: "newbox",
+    address: "newbox@example.org", displayName: "newbox@example.org", quotaMb: 1024, status: "active",
+  }
+  let reply = saved
+  mockRequest(t, (_path, init) => {
+    assert.deepEqual(JSON.parse(init.body), payload)
+    return Response.json(reply)
+  })
+  const apply = () => api.applyMailbox(payload, "user", "example.org")
+  assert.deepEqual(await apply(), saved)
+  for (reply of [
+    {}, { ...saved, userId: "other" }, { ...saved, address: "newbox@other.org" },
+    { ...saved, domainId: "other" }, { ...saved, status: "disabled" }, { ...saved, access: "read" },
+  ]) await assert.rejects(apply(), { status: 0 })
+})
+
+test("the admin domain directory rejects malformed and ambiguous delivery targets", async (t) => {
+  const row = { id: "d", name: "mail.example", status: "active", dnsStatus: "unchecked", dkimSelector: "mail", createdAt: "2026-04-02T00:00:00Z" }
+  let body
+  mockRequest(t, () => Response.json(body))
+  for (body of [
+    {}, { items: [null] }, { items: [row, row] }, { items: [row, { ...row, id: "other" }] },
+    { items: [{ ...row, id: ".." }] }, { items: [{ ...row, status: "other" }] },
+    { items: [{ ...row, name: [] }] }, { items: [{ ...row, dnsStatus: "other" }] },
+  ]) await assert.rejects(adminApi.domains(), { status: 0 })
+  body = { items: [row] }
+  assert.deepEqual(await adminApi.domains(), body)
+})
+
+test("admin DNS checks match the requested domain, individual verdicts and aggregate status", async (t) => {
+  let body
+  const { fetch } = mockRequest(t, () => Response.json(body))
+  const read = () => adminApi.checkDns("domain/one", "example.org")
+  const checks = Object.fromEntries(["mx", "spf", "helo_spf", "dkim", "dmarc"].map((key) => [key, { ok: true, message: "OK" }]))
+  const valid = { domain: "example.org", status: "ok", checks }
+  const missed = { ok: false, message: "Missing" }
+  const uncertain = { ...missed, uncertain: true }
+  for (body of [
+    {}, { ...valid, domain: "other.example" }, { ...valid, checks: {} },
+    { ...valid, checks: { ...checks, mx: null } },
+    { ...valid, checks: { ...checks, dkim: { ok: true, message: {} } } },
+    { ...valid, checks: { ...checks, mx: missed } },
+    { ...valid, checks: { ...checks, spf: uncertain } },
+    { ...valid, status: "unknown" }, { ...valid, status: "error" },
+  ]) await assert.rejects(read(), { status: 0 })
+  for (body of [
+    valid,
+    { ...valid, status: "unknown", checks: { ...checks, spf: uncertain } },
+    { ...valid, status: "error", checks: { ...checks, spf: uncertain, mx: missed } },
+  ]) assert.deepEqual(await read(), body)
+  const [path, init] = fetch.mock.calls.at(-1).arguments
+  assert.equal(path, "/api/admin/domains/domain%2Fone/check-dns")
+  assert.equal(init.method, "POST")
+})
+
+test("DNS record lists require usable fields and the requested MX domain", async (t) => {
+  const mx = { type: "MX", name: "example.org", value: "10 mail.example.org.", ttl: 300 }
+  let body
+  mockRequest(t, () => Response.json(body))
+  const read = () => adminApi.dnsRecords("domain", mx.name)
+  for (body of [
+    {}, { items: [] }, { items: [{ ...mx, name: "other.example" }] },
+    { items: [mx, { type: "TXT", name: null, value: {} }] }, { items: [{ ...mx, ttl: -1 }] },
+  ]) await assert.rejects(read(), { status: 0 })
+  body = { items: [mx, { ...mx, type: "TXT", name: "mail.example.org", value: "v=spf1 a -all" }] }
+  assert.deepEqual(await read(), body)
+})
+
+test("mailbox directories reject duplicate identities and cannot promote shares to owned mailboxes", async (t) => {
+  const owned = { id: "a", address: "a@example.org", access: "owner", userId: "u", status: "active" }
+  const shared = { id: "b", address: "b@example.org", access: "read", userId: "v", sharedBy: "v@example.org" }
+  let items
+  const { fetch } = mockRequest(t, () => Response.json({ items }))
+  for (items of [
+    [owned, { ...shared, id: owned.id }], [owned, { ...shared, address: owned.address }],
+    [{ ...owned, status: "disabled" }], [{ ...shared, access: "owner" }],
+    [{ ...shared, access: undefined }], [{ ...owned, shareScope: "custom" }],
+  ]) await assert.rejects(api.myMailboxes(), { status: 0 })
+  items = [owned, shared]
+  assert.deepEqual(await api.myMailboxes(), { items })
+  for (items of [[shared], [owned, owned], [{ ...owned, userId: "v" }], [{ ...owned, userId: undefined }]])
+    await assert.rejects(api.myOwnedMailboxes("u"), { status: 0 })
+  items = [owned]
+  assert.deepEqual(await api.myOwnedMailboxes("u"), { items })
+  assert.equal(fetch.mock.calls.at(-1).arguments[0], "/api/mail/mailboxes?owned=1")
+})
+
+test("statistics reject unusable counts and folder lists without rejecting over-quota mailboxes", async (t) => {
+  let body
+  mockRequest(t, () => Response.json(body))
+  const summary = {
+    totalMessages: 3, unreadMessages: 2, starredMessages: 1,
+    storageBytes: 125, quotaBytes: 100, quotaUsedPct: 125,
+  }
+  const folder = { folder: "Inbox", role: "inbox", count: 2, unread: 1, bytes: 100 }
+  const full = { ...summary, autoSpamCount: 4, attachmentCount: 0, attachmentBytes: 0, byFolder: [folder] }
+  for (const field of [{ unreadMessages: 4 }, { starredMessages: -1 }, { totalMessages: 2.5 }, { quotaUsedPct: "0" }]) {
+    body = { ...full, ...field }
+    await assert.rejects(api.mailStats("box"), { status: 0 })
+    await assert.rejects(api.mailStatsSummary("box"), { status: 0 })
+  }
+  for (const byFolder of [null, {}, [null], [{ ...folder, bytes: -1 }], [{ ...folder, folder: {} }]]) {
+    body = { ...full, byFolder }
+    await assert.rejects(api.mailStats("box"), { status: 0 })
+  }
+  body = full
+  assert.deepEqual(await api.mailStats("box"), full)
+  assert.deepEqual(await api.mailStatsSummary("box"), summary)
 })
