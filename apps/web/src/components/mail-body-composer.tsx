@@ -155,7 +155,7 @@ const ScheduleCardNode = Node.create({
         "data-schedule-card": "true",
         class: "blue-mail-schedule",
         style:
-          "border:1px solid #d4d4d8;border-radius:8px;padding:14px 16px;margin:16px 0;background:#fafafa;",
+          "border:1px solid #c8cefa;border-radius:8px;padding:14px 16px;margin:16px 0;background:#f3f4ff;",
       },
       [
         "div",
@@ -165,7 +165,7 @@ const ScheduleCardNode = Node.create({
       ...rows.map(([label, value]) => [
         "div",
         { style: "margin:6px 0;" },
-        ["span", { style: "color:#71717a;" }, `${label}：`],
+        ["span", { style: "color:#414c94;" }, `${label}：`],
         value,
       ]),
     ]

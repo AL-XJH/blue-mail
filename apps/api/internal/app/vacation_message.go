@@ -128,18 +128,18 @@ func vacationReplyHTML(body string) string {
 <meta name="color-scheme" content="light dark">
 <style>
 .bm-away { color-scheme:light dark; background-color:light-dark(#f4f7fb,#101827) !important; padding:clamp(12px,4vw,24px) !important; }
-.bm-away-letter { background-color:light-dark(#ffffff,#192538) !important; color:light-dark(#172b47,#f1f5f9) !important; border-color:light-dark(#dce5f0,#465976) !important; border-top-color:light-dark(#3469c5,#85b4ff) !important; padding:clamp(14px,5vw,28px) !important; box-shadow:0 4px 16px light-dark(rgba(23,43,71,0.08),rgba(0,0,0,0.2)) !important; }
+.bm-away-letter { background-color:light-dark(#ffffff,#192538) !important; color:light-dark(#172b47,#f1f5f9) !important; border-color:light-dark(#dce5f0,#465976) !important; border-top-color:light-dark(#4338ca,#a5b4fc) !important; padding:clamp(14px,5vw,28px) !important; box-shadow:0 4px 16px light-dark(rgba(23,43,71,0.08),rgba(0,0,0,0.2)) !important; }
 .bm-away-letter p { overflow-wrap:anywhere; unicode-bidi:plaintext; text-align:start; tab-size:4; }
 </style>
 <style>
 @media (prefers-color-scheme:dark) {
   .bm-away { background-color:#101827 !important; }
-  .bm-away-letter { background-color:#192538 !important; color:#f1f5f9 !important; border-color:#465976 !important; border-top-color:#85b4ff !important; box-shadow:0 4px 16px rgba(0,0,0,0.2) !important; }
+  .bm-away-letter { background-color:#192538 !important; color:#f1f5f9 !important; border-color:#465976 !important; border-top-color:#a5b4fc !important; box-shadow:0 4px 16px rgba(0,0,0,0.2) !important; }
 }
 </style></head>
 <body style="margin:0">
 <div class="bm-away" style="padding:16px 12px;background-color:#f4f7fb">
-<div class="bm-away-letter" style="max-width:36rem;margin:0 auto;padding:16px;background-color:#ffffff;color:#172b47;border:1px solid #dce5f0;border-width:3px 1px 1px;border-color:#3469c5 #dce5f0 #dce5f0;border-radius:14px;box-shadow:0 4px 16px rgba(23,43,71,0.08)">` + plainMailHTML(body) + `</div>
+<div class="bm-away-letter" style="max-width:36rem;margin:0 auto;padding:16px;background-color:#ffffff;color:#172b47;border:1px solid #dce5f0;border-width:3px 1px 1px;border-color:#4338ca #dce5f0 #dce5f0;border-radius:14px;box-shadow:0 4px 16px rgba(23,43,71,0.08)">` + plainMailHTML(body) + `</div>
 </div></body></html>`
 }
 

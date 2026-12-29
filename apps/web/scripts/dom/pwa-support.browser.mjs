@@ -39,12 +39,14 @@ test(
       )
       return { config, sizes }
     })
+    assert.equal(result.config.name, "LapisMail")
+    assert.equal(result.config.short_name, "LapisMail")
     assert.equal(result.config.start_url, "/")
     assert.equal(result.config.scope, "/")
     assert.equal(result.config.display, "standalone")
     assert.deepEqual(result.sizes, ["192x192", "512x512", "512x512", "180x180"])
     await page.waitForFunction(
-      async () => (await navigator.serviceWorker.getRegistration())?.active?.state === "activated"
+      () => navigator.serviceWorker.controller?.state === "activated"
     )
     await context.setOffline(true)
     const offline = await page.reload()
@@ -88,7 +90,7 @@ test(
     await context.setOffline(true)
     await page.reload()
     await retry.check()
-    await context.setOffline(false)
+    await Promise.all([page.waitForEvent("load"), context.setOffline(false)])
     await manifest.waitFor({ state: "attached" })
     assert.equal(page.url(), url)
     const cached = await page.evaluate(async () => {

@@ -37,7 +37,7 @@ function AvatarContent({
   return (
     <Avatar
       className={cn(
-        "bg-muted transition-colors duration-200 after:pointer-events-none after:absolute after:inset-0 after:rounded-[inherit] after:border after:border-foreground/10",
+        "bg-muted transition-colors after:pointer-events-none after:absolute after:inset-0 after:rounded-[inherit] after:border after:border-foreground/10",
         showFallback && "bg-brand-soft font-semibold text-brand-strong",
         className
       )}
@@ -47,7 +47,7 @@ function AvatarContent({
           src={src}
           alt={name}
           className={cn(
-            "object-cover motion-safe:animate-in motion-safe:fade-in-0 motion-safe:duration-200",
+            "object-cover ui-motion motion-safe:animate-in motion-safe:fade-in-0",
             imageClassName
           )}
           onLoadingStatusChange={(status) => {

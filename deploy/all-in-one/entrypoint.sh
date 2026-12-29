@@ -109,7 +109,7 @@ bootstrap_pid=$!
 bootstrap_ready=0
 for i in $(seq 1 900); do
 	if ! kill -0 "$bootstrap_pid" 2>/dev/null; then
-		echo "error: BlueMail API bootstrap exited before becoming ready" >&2
+		echo "error: LapisMail API bootstrap exited before becoming ready" >&2
 		cat /tmp/blue-mail-api-bootstrap.log >&2 || true
 		exit 1
 	fi
@@ -120,7 +120,7 @@ for i in $(seq 1 900); do
 	sleep 1
 done
 if [ "$bootstrap_ready" -ne 1 ]; then
-	echo "error: BlueMail API database bootstrap did not become ready" >&2
+	echo "error: LapisMail API database bootstrap did not become ready" >&2
 	cat /tmp/blue-mail-api-bootstrap.log >&2 || true
 	kill "$bootstrap_pid" 2>/dev/null || true
 	wait "$bootstrap_pid" 2>/dev/null || true

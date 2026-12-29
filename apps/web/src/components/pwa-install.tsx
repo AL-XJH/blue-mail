@@ -104,20 +104,20 @@ export function PwaInstall({ online }: { online: boolean }) {
   if (!offer || !online) return null
   return (
     <section
-      aria-label="安装 Blue Mail"
+      aria-label="安装 LapisMail"
       className="fixed inset-x-3 bottom-[max(0.75rem,env(safe-area-inset-bottom))] z-40 mx-auto flex w-fit max-w-[calc(100%-1.5rem)] items-center gap-2 rounded-lg border bg-card p-2 pl-3 text-sm text-card-foreground shadow-[var(--overlay-shadow)]"
     >
       <img src="/pwa-192.png" alt="" width={32} height={32} />
       {offer === "ios" ? (
         <div>
-          <p className="font-medium">将 Blue Mail 添加到主屏幕</p>
+          <p className="font-medium">将 LapisMail 添加到主屏幕</p>
           <p className="text-xs text-muted-foreground">轻点“分享”，再选“添加到主屏幕”</p>
         </div>
       ) : offer === "error" ? (
         <p role="status">无法打开安装窗口，请尝试从浏览器菜单安装。</p>
       ) : (
         <>
-          <span className="pr-1 font-medium">安装 Blue Mail</span>
+          <span className="pr-1 font-medium">安装 LapisMail</span>
           <Button type="button" size="sm" onClick={() => void install(offer)}>
             安装
           </Button>

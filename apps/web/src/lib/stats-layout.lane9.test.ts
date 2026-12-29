@@ -180,8 +180,13 @@ for (const narrow of [false, true]) {
     async (t) => {
       const { page, load, refresh, requests, folder } = await openStats(t, narrow)
       const main = page.getByRole("main")
-      const loading = main.getByRole("status").filter({ hasText: "正在加载统计数据" })
+      const loading = page.locator("#bm-startup")
       await loading.waitFor()
+      await page
+        .locator('#root [role="status"]')
+        .filter({ hasText: "正在加载统计数据" })
+        .waitFor({ state: "attached" })
+      assert.equal(await main.isVisible(), false)
       assert.ok((await loading.evaluate(contrast)) >= 4.5)
       const panel = main.locator("[data-stats-split]")
       assert.equal(await panel.count(), 0)

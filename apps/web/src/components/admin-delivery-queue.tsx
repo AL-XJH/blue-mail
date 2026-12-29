@@ -1,3 +1,4 @@
+import { StartupReady } from "@/components/route-startup"
 import * as React from "react"
 import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { useSearchParams } from "react-router-dom"
@@ -418,6 +419,7 @@ function QueueView({ canUpdate, enabled, generation }: QueueProps & { generation
   return (
     <Card>
       <CardContent className="space-y-4 p-6">
+        <StartupReady waiting={queue.isLoading} />
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="grid flex-1 grid-cols-2 gap-3 sm:flex sm:items-center">
             <Select

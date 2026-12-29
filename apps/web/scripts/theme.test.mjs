@@ -35,7 +35,7 @@ async function mount(t, initial = {}) {
     window,
     document,
     localStorage,
-    getComputedStyle: () => ({ backgroundColor: "white" }),
+    getComputedStyle: () => ({ backgroundColor: "white", getPropertyValue: () => "150ms" }),
     requestAnimationFrame: () => 1,
   })) {
     const descriptor = Object.getOwnPropertyDescriptor(globalThis, name)
@@ -93,7 +93,7 @@ test("the synchronous boot script and the picker agree on every saved preset", a
   values.set("blue-mail:appearance", "unknown:unsupported")
   root.dataset = {}
   runInNewContext(boot, window)
-  assert.deepEqual(root.dataset, {})
+  assert.deepEqual(root.dataset, { palette: "blue" })
   assert.deepEqual(theme.getAppearance(), theme.defaultAppearance)
 })
 

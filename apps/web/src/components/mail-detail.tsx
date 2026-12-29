@@ -28,7 +28,7 @@ import {
 
 import { useMutation, useQuery } from "@tanstack/react-query"
 
-import { searchableMailHtml } from "@/components/mail-content"
+import { searchableMailHtml } from "@/components/mail-frame-document"
 import { Dialog, DialogContent, DialogTitle, DialogTrigger } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 import { MAX_SEARCH_QUERY_LENGTH } from "@/lib/mail-pagination"
@@ -391,13 +391,7 @@ export function CompactMessageDetail({
                     )}
                     {onStar && (
                       <DropdownMenuItem onSelect={() => onStar(selected)}>
-                        <Star
-                          className={cn(
-                            "h-4 w-4",
-                            selected.isStarred &&
-                              "mail-star-active stroke-warning-strong dark:stroke-current"
-                          )}
-                        />
+                        <Star className={cn("h-4 w-4", selected.isStarred && "mail-star-active")} />
                         {selected.isStarred ? uiText("取消星标") : uiText("添加星标")}
                       </DropdownMenuItem>
                     )}
@@ -583,13 +577,7 @@ export function CompactMessageDetail({
                     className="shrink-0 text-muted-foreground mail-star-hover [&_svg]:size-5"
                     onClick={() => onStar(selected)}
                   >
-                    <Star
-                      className={cn(
-                        "h-5 w-5",
-                        selected.isStarred &&
-                          "mail-star-active stroke-warning-strong dark:stroke-current"
-                      )}
-                    />
+                    <Star className={cn("h-5 w-5", selected.isStarred && "mail-star-active")} />
                   </Button>
                 )}
               </div>

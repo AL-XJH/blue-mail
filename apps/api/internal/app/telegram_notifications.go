@@ -375,7 +375,7 @@ func (a *App) handleTestTelegramSettings(w http.ResponseWriter, r *http.Request)
 		}
 		return
 	}
-	sendErr := a.deliverTelegramMessage(r.Context(), settings, telegramNotificationPayload{Text: "BlueMail Email Telegram 通知测试成功。"}, "", "", 0)
+	sendErr := a.deliverTelegramMessage(r.Context(), settings, telegramNotificationPayload{Text: ProductName + " Telegram 通知测试成功。"}, "", "", 0)
 	stamp := a.now().UTC().Format(time.RFC3339Nano)
 	var lastError string
 	if sendErr != nil {
@@ -1505,7 +1505,7 @@ func (a *App) callTelegramAPI(ctx context.Context, token, method string, payload
 		return telegramAPIResponse{}, &telegramDeliveryError{message: "failed to create Telegram request", permanent: true}
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", "BlueMail-Telegram/1.0")
+	req.Header.Set("User-Agent", ProductName+"-Telegram/1.0")
 	resp, err := telegramAPIClient.Do(req)
 	if err != nil {
 		return telegramAPIResponse{}, &telegramDeliveryError{message: "Telegram request failed"}

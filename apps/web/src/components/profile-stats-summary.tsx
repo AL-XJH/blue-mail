@@ -1,4 +1,4 @@
-import { Mail, MailOpen, ShieldAlert, Star, type LucideIcon } from "lucide-react"
+import { Mail, ShieldAlert, Star, type LucideIcon } from "lucide-react"
 import { Skeleton } from "@/components/ui/skeleton"
 import { Card, CardContent } from "@/components/ui/card"
 import type { MailStats } from "@/lib/api"
@@ -7,24 +7,14 @@ import { uiText, useLanguage as useUiLanguage } from "@/lib/language"
 
 const countFormatter = numberFormatter("zh-CN")
 
-export function StatsSummary({
-  stats,
-  loading = false,
-}: {
-  stats?: Partial<MailStats>
-  loading?: boolean
-}) {
+export function StatsSummary({ stats, loading = false }: { stats?: MailStats; loading?: boolean }) {
   useUiLanguage()
 
-  // 只放「别处没有」的指标：未读在「阅读状态」卡、附件与容量在「存储用量」卡，
-  // 这里再列一遍就是同一屏里同一数字出现两次。概览页轻量 summary 不含 autoSpamCount 时展示未读。
-  const hasSpamCount = typeof stats?.autoSpamCount === "number"
+  // 未读数只在阅读状态卡展示。
   const cards: { id: string; label: string; value: number; icon: LucideIcon }[] = [
     { id: "total", icon: Mail, label: "总邮件", value: stats?.totalMessages || 0 },
     { id: "starred", icon: Star, label: "星标", value: stats?.starredMessages || 0 },
-    hasSpamCount
-      ? { id: "spam", icon: ShieldAlert, label: "垃圾判定", value: stats?.autoSpamCount || 0 }
-      : { id: "unread", icon: MailOpen, label: "未读邮件", value: stats?.unreadMessages || 0 },
+    { id: "spam", icon: ShieldAlert, label: "垃圾判定", value: stats?.autoSpamCount || 0 },
   ]
   return (
     <Card className="@container bg-stats-soft/50" aria-hidden={loading || undefined}>

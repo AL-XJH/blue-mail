@@ -138,6 +138,9 @@ export function useMe(
     get isError() {
       return query.isError
     },
+    get isPaused() {
+      return query.isPaused
+    },
     get isLoading() {
       return query.isLoading
     },

@@ -2,7 +2,7 @@ import * as React from "react"
 import type { createBrowserRouter } from "react-router-dom"
 import { useQuery } from "@tanstack/react-query"
 import { api } from "@/lib/api"
-import { DEFAULT_SITE_TITLE } from "@/lib/constants"
+import { DEFAULT_SITE_TITLE, displaySiteTitle } from "@/lib/constants"
 import { uiText } from "@/lib/language"
 import { useOnline } from "@/lib/use-online"
 
@@ -26,7 +26,7 @@ export function SiteTitleSync({ router }: { router?: ReturnType<typeof createBro
     queryFn: api.publicSettings,
     // 与邮件列表共用五分钟内的公开设置。登录、注册等观察者仍按各自的时效刷新。
     staleTime: 5 * 60_000,
-    select: (settings) => settings?.siteTitle || DEFAULT_SITE_TITLE,
+    select: (settings) => displaySiteTitle(settings?.siteTitle),
   })
   React.useEffect(() => {
     const site = title ?? DEFAULT_SITE_TITLE

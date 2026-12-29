@@ -235,9 +235,7 @@ for (const mobile of [false, true]) {
     browserOptions,
     async (t) => {
       const { inbox, page, errors } = await openInbox(t, mobile, mobile)
-      const loading = page
-        .getByRole("status")
-        .filter({ has: page.locator('main[aria-hidden="true"]') })
+      const loading = page.locator("#bm-startup")
       await loading.waitFor()
       assert.equal(await loading.getAttribute("role"), "status")
       assert.equal(await loading.getAttribute("aria-busy"), "true")
@@ -247,9 +245,12 @@ for (const mobile of [false, true]) {
       )
       inbox.auth.resolve()
       const search = page.getByRole("textbox", { name: "搜索邮件" })
-      await search.waitFor()
       const skeletons = page.locator('[data-mail-skeleton="row"]')
-      await skeletons.first().waitFor()
+      await skeletons.first().waitFor({ state: "attached" })
+      assert.equal(await skeletons.first().isVisible(), false)
+      assert.equal(await search.isVisible(), false)
+      assert.ok(await loading.isVisible())
+      assert.equal(await loading.locator("img, svg").count(), 0)
       const before: { w: number; h: number; animated: boolean; hidden: boolean }[] =
         await skeletons.evaluateAll((rows: HTMLElement[]) =>
           rows.map((row) => ({
@@ -269,6 +270,8 @@ for (const mobile of [false, true]) {
       inbox.list.resolve()
       const rows = page.locator("[data-mail-row-id]")
       await rows.last().waitFor()
+      await search.waitFor()
+      assert.equal(await loading.count(), 0)
       assert.equal(await rows.count(), messages.length)
       assert.equal(await skeletons.count(), 0)
       const after = await rows.evaluateAll((rows: HTMLElement[]) =>
@@ -355,6 +358,8 @@ for (const mobile of [false, true]) {
       assert.ok((await retry.evaluate(contrast)) >= 4.5)
       await retry.click()
       await rows.last().waitFor()
+      await search.waitFor()
+      assert.equal(await loading.count(), 0)
       assert.equal(await alert.count(), 0)
       assert.equal(await rows.count(), messages.length)
       assert.deepEqual(errors, [])
@@ -403,7 +408,7 @@ for (const mobile of [false, true]) {
         assert.equal(layout.overflow, 0)
         assert.equal(layout.outer, Math.min(720, layout.width))
         assert.equal(layout.button, 144)
-        const pad = mobile ? "0px" : "80px"
+        const pad = mobile ? "24px" : "80px"
         assert.deepEqual(layout.horizontal, [pad, pad])
         assert.deepEqual(layout.vertical, ["16px", "16px"])
         assert.deepEqual(layout.inset, ["16px", "16px"])

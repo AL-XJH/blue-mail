@@ -229,7 +229,7 @@ func TestDriveFolderCreationIsScopedAndBounded(t *testing.T) {
 				if err := json.NewDecoder(r.Body).Decode(&metadata); err != nil {
 					t.Error(err)
 				}
-				if r.Host != "www.googleapis.com" || r.URL.Path != "/drive/v3/files" || r.Method != "POST" || r.URL.Query().Get("fields") != "id" || metadata.Name != "BlueMail Backups - Synthetic" || metadata.MIME != "application/vnd.google-apps.folder" || metadata.Properties["blueMailDestination"] != "first" || r.Header.Get("Authorization") != "Bearer synthetic-access-token" {
+				if r.Host != "www.googleapis.com" || r.URL.Path != "/drive/v3/files" || r.Method != "POST" || r.URL.Query().Get("fields") != "id" || metadata.Name != "LapisMail Backups - Synthetic" || metadata.MIME != "application/vnd.google-apps.folder" || metadata.Properties["blueMailDestination"] != "first" || r.Header.Get("Authorization") != "Bearer synthetic-access-token" {
 					t.Error("folder request crossed provider/destination boundary")
 				}
 				switch scenario {

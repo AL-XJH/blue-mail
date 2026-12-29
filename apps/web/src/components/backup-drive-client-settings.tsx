@@ -1,6 +1,6 @@
 import * as React from "react"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
-import { Check, Copy, KeyRound, Pencil, RefreshCcw, ShieldCheck } from "lucide-react"
+import { Check, Copy, KeyRound, PencilLine, RefreshCcw, ShieldCheck } from "lucide-react"
 import { backupApi } from "@/lib/backup-api"
 import type { BackupDriveClientConfiguration } from "@/lib/api-types"
 import { copyToClipboard } from "@/lib/clipboard"
@@ -182,7 +182,7 @@ export function BackupDriveClientSettings({ userId }: { userId: string }) {
             }
             onClick={() => setDialog(true)}
           >
-            {configured ? <Pencil className="h-4 w-4" /> : <KeyRound className="h-4 w-4" />}
+            {configured ? <PencilLine className="h-4 w-4" /> : <KeyRound className="h-4 w-4" />}
             {uiText(configured ? "编辑 OAuth 客户端" : "配置 OAuth 客户端")}
           </Button>
           {configuration.isError && (

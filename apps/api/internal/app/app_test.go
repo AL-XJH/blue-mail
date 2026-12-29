@@ -1271,10 +1271,11 @@ func TestSeedWelcomeMessageLayout(t *testing.T) {
 		t.Fatal(err)
 	}
 	subject, plain, body, snippet := read(t)
-	if subject != tpl.Subject || plain != tpl.BodyText || snippet != snippetFrom(plain, "") {
+	if subject != "欢迎使用 LapisMail" || subject != tpl.Subject || plain != tpl.BodyText || snippet != snippetFrom(plain, "") || !strings.Contains(body, "#3730a3") {
 		t.Fatal("welcome layout changed the subject, plain text or preview")
 	}
-	clean := a.policy.Sanitize(body)
+	// The full welcome card with DNS definitions is used when the template is missing.
+	clean := a.policy.Sanitize(welcomeMessageHTML)
 	doc, err := html.Parse(strings.NewReader(clean))
 	if err != nil {
 		t.Fatal(err)
@@ -1342,13 +1343,13 @@ func TestSeedWelcomeMessageLayout(t *testing.T) {
 	if err := html.Render(&unstyled, doc); err != nil {
 		t.Fatal(err)
 	}
-	if got := strings.Join(strings.Fields(htmlToPlainText(unstyled.String())), " "); got != "BlueMail Email Webmail 初始化完成 1. 请尽快修改默认管理员密码。 2. 配置 MX、SPF、DKIM 和 DMARC 记录。" {
+	if got := strings.Join(strings.Fields(htmlToPlainText(unstyled.String())), " "); got != "LapisMail Webmail 初始化完成 1. 请尽快修改默认管理员密码。 2. 配置 MX、SPF、DKIM 和 DMARC 记录。" {
 		t.Fatalf("unexpected reading order or decorative content in welcome text: %q", got)
 	}
 	for _, tc := range []struct{ name, setup, want string }{
 		{"custom", "UPDATE mail_templates SET body_html='<p>{{publicHostname}}</p>' WHERE key='welcome'", "<p>" + a.config().PublicHostname + "</p>"},
 		{"plain only", "UPDATE mail_templates SET body_html='' WHERE key='welcome'", ""},
-		{"missing", "DELETE FROM mail_templates WHERE key='welcome'", body},
+		{"missing", "DELETE FROM mail_templates WHERE key='welcome'", welcomeMessageHTML},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if _, err := a.db.ExecContext(ctx, "DELETE FROM messages WHERE mailbox_id=?", mb.ID); err != nil {

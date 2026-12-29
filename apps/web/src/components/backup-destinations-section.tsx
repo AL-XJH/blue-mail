@@ -1,3 +1,4 @@
+import { StartupReady } from "@/components/route-startup"
 import * as React from "react"
 import { useQuery } from "@tanstack/react-query"
 import { useSearchParams } from "react-router-dom"
@@ -14,7 +15,7 @@ import {
   MapPin,
   MoreHorizontal,
   Network,
-  Pencil,
+  PencilLine,
   Plus,
   RefreshCcw,
   ShieldCheck,
@@ -224,12 +225,19 @@ export function BackupDestinationsSection() {
     )
   }
 
-  if (!allowed) return <div role="alert">{uiText("只有超级管理员可以管理备份地点")}</div>
+  if (!allowed)
+    return (
+      <div role="alert">
+        <StartupReady />
+        {uiText("只有超级管理员可以管理备份地点")}
+      </div>
+    )
 
   const editable =
     !!data?.encryptionConfigured && !destinations.isError && !pending && !destinations.isFetching
   return (
     <div className="space-y-4" data-blue-mail-i18n-ignore>
+      <StartupReady waiting={destinations.isLoading} />
       <BackupEncryptionSettings
         key={me.data?.user.id || ""}
         userId={me.data?.user.id || ""}
@@ -404,15 +412,9 @@ export function BackupDestinationsSection() {
                     <div className="flex min-w-0 items-center gap-3">
                       <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-muted/50 text-foreground ring-1 ring-inset ring-border/50 sm:h-12 sm:w-12">
                         {selected.type === "s3" ? (
-                          <Cloud
-                            aria-hidden="true"
-                            className="h-5 w-5 stroke-[1.5] sm:h-6 sm:w-6"
-                          />
+                          <Cloud aria-hidden="true" className="h-5 w-5 sm:h-6 sm:w-6" />
                         ) : (
-                          <HardDrive
-                            aria-hidden="true"
-                            className="h-5 w-5 stroke-[1.5] sm:h-6 sm:w-6"
-                          />
+                          <HardDrive aria-hidden="true" className="h-5 w-5 sm:h-6 sm:w-6" />
                         )}
                       </span>
                       <div className="min-w-0 space-y-1.5">
@@ -438,7 +440,7 @@ export function BackupDestinationsSection() {
                         aria-label={uiText(uiMessage("编辑备份地点 {0}", [selected.name]))}
                         onClick={() => openEditor(selected)}
                       >
-                        <Pencil className="h-4 w-4" />
+                        <PencilLine className="h-4 w-4" />
                         {uiText("编辑")}
                       </Button>
                       <DropdownMenu>
@@ -579,7 +581,7 @@ export function BackupDestinationsSection() {
                 </div>
               ) : (
                 <div className="flex min-h-72 flex-col items-center justify-center gap-4 text-muted-foreground">
-                  <Cloud className="h-8 w-8 stroke-1" />
+                  <Cloud className="h-8 w-8" />
                   <div className="text-sm">{uiText("请选择或新增备份地点")}</div>
                 </div>
               )}

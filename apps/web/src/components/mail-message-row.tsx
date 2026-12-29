@@ -417,13 +417,7 @@ export function CompactMessageRow({
                     onStar()
                   }}
                 >
-                  <Star
-                    className={cn(
-                      "h-4 w-4",
-                      message.isStarred &&
-                        "mail-star-active stroke-warning-strong dark:stroke-current"
-                    )}
-                  />
+                  <Star className={cn("h-4 w-4", message.isStarred && "mail-star-active")} />
                 </Button>
               )}
             </div>
@@ -524,12 +518,7 @@ export function CompactMessageRow({
               onStar()
             }}
           >
-            <Star
-              className={cn(
-                "h-4 w-4",
-                message.isStarred && "mail-star-active stroke-warning-strong dark:stroke-current"
-              )}
-            />
+            <Star className={cn("h-4 w-4", message.isStarred && "mail-star-active")} />
           </Button>
         )}
       </div>
@@ -558,7 +547,6 @@ const VerificationCodeChip = React.memo(function VerificationCodeChip({ code }: 
       aria-label={copied ? uiText("已复制") : uiText("复制验证码")}
       className={cn(
         "verification-code-chip group/code inline-flex h-[22px] min-w-0 max-w-full shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-md border px-2 py-0 text-[13px]",
-        "duration-75 ease-out",
         "active:bg-accent/70",
         copied
           ? "border-success-border bg-success-soft text-success-strong hover:bg-success-soft hover:text-success-strong dark:text-success"
@@ -648,7 +636,7 @@ export function MessageRow({
               selectionDisabled={selectionDisabled}
               onCheckedChange={onCheckedChange}
               className={cn(
-                "hidden h-4 w-4 transition-opacity duration-150 focus-visible:opacity-100 md:block",
+                "hidden h-4 w-4 transition-opacity focus-visible:opacity-100 md:block",
                 checked
                   ? "opacity-100"
                   : "opacity-0 group-hover:opacity-100 pointer-coarse:opacity-100"
@@ -711,13 +699,7 @@ export function MessageRow({
                     onStar()
                   }}
                 >
-                  <Star
-                    className={cn(
-                      "h-3.5 w-3.5",
-                      message.isStarred &&
-                        "mail-star-active stroke-warning-strong dark:stroke-current"
-                    )}
-                  />
+                  <Star className={cn("h-3.5 w-3.5", message.isStarred && "mail-star-active")} />
                 </Button>
               )}
             </div>

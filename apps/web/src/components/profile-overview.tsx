@@ -5,7 +5,6 @@ import { getInitialLanguage, uiText, useLanguage as useUiLanguage } from "@/lib/
 import { authSessionGeneration, credentialMutationOptions } from "@/lib/auth-session"
 import { ApiError, errorMessage } from "@/lib/ui-errors"
 import { safeExternalRedirectUrl } from "@/lib/safe-redirect"
-import { StatsSummary } from "@/components/profile-stats-summary"
 import * as React from "react"
 import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import {
@@ -20,7 +19,7 @@ import {
   ShieldCheck,
   TriangleAlert,
 } from "lucide-react"
-import { api, type MailStats, type User } from "@/lib/api"
+import { api, type User } from "@/lib/api"
 import { cn } from "@/lib/utils"
 import { DisplayMode, useDisplayMode } from "@/lib/display-mode"
 import { useShowSenderAvatars } from "@/lib/sender-avatars"
@@ -71,9 +70,6 @@ export default function ProfileOverview({
   profile,
   password,
   passwordFormRef,
-  stats,
-  statsLoading,
-  showStats,
   twoFactorAvailable,
   showRemoteImages,
   updatePreferences,
@@ -83,9 +79,6 @@ export default function ProfileOverview({
   profile: { mutate: (form: FormData) => void; isPending: boolean }
   password: { mutate: (form: FormData) => void; isPending: boolean }
   passwordFormRef: React.RefObject<HTMLFormElement | null>
-  stats?: Partial<MailStats>
-  statsLoading: boolean
-  showStats: boolean
   twoFactorAvailable: boolean
   showRemoteImages: boolean
   updatePreferences: {
@@ -355,8 +348,6 @@ export default function ProfileOverview({
           </div>
         </CardContent>
       </Card>
-
-      {showStats && <StatsSummary stats={stats} loading={!stats && statsLoading} />}
 
       <Card>
         <CardHeader className="p-4 @lg:p-5">

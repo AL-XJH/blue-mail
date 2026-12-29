@@ -1,3 +1,4 @@
+import { StartupReady } from "@/components/route-startup"
 import * as React from "react"
 import { isRouteErrorResponse, useLocation, useRouteError } from "react-router-dom"
 import { Home, RefreshCcw, TriangleAlert, WifiOff, X } from "lucide-react"
@@ -40,6 +41,7 @@ function ErrorPanel({ error }: { error: unknown }) {
       className="grid min-h-dvh place-items-center bg-muted/20 px-4 py-8"
       data-blue-mail-i18n-ignore
     >
+      <StartupReady />
       <div className="auth-card w-full min-w-0 max-w-sm rounded-xl border bg-card px-4 py-6 text-center text-card-foreground sm:p-8">
         <div
           aria-hidden="true"

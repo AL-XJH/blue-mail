@@ -1,212 +1,53 @@
-/* 两侧等高，文字与路由加载提示同心。矮屏上为图标保留空间，避免盖住文字。 */
-#bm-startup {
-  --bm-pad: min(1rem, 4vmin);
-  --bm-depth: hsl(222 32% 12% / 0.18);
+/* Keep the first paint outside React until the destination is ready. */
+#bm-startup,
+.route-loading {
   position: fixed;
   inset: 0;
   display: grid;
-  grid-template-rows: 1fr auto 1fr;
-  place-items: center;
-  gap: min(1rem, 5vmin);
-  padding: max(var(--bm-pad), env(safe-area-inset-top))
-    max(var(--bm-pad), env(safe-area-inset-right)) max(var(--bm-pad), env(safe-area-inset-bottom))
-    max(var(--bm-pad), env(safe-area-inset-left));
+  place-content: safe center;
+  padding: max(1rem, env(safe-area-inset-top)) max(1rem, env(safe-area-inset-right))
+    max(1rem, env(safe-area-inset-bottom)) max(1rem, env(safe-area-inset-left));
   overflow: auto;
   background: hsl(var(--background, 210 25% 98%));
   color: hsl(var(--muted-foreground, 215 15% 40%));
-  font:
-    0.875rem/1.25rem system-ui,
-    sans-serif;
+  font: 0.875rem/1.5 system-ui, sans-serif;
   text-align: center;
-  text-wrap: balance;
   overflow-wrap: anywhere;
 }
-
-:where(.dark) #bm-startup {
-  --bm-tile-end: #3156e8;
-  --bm-depth: #0008;
-  --bm-accent: hsl(var(--brand, 217 91% 65%));
+#bm-startup {
+  z-index: 100;
+}
+#root[inert] {
+  visibility: hidden;
+}
+.dark :is(#bm-startup, .route-loading) {
   background: hsl(var(--background, 224 24% 8.5%));
   color: hsl(var(--muted-foreground, 215 16% 70%));
 }
-
-#bm-startup > div {
-  align-self: end;
-}
-
-/* 首帧内联简化的品牌信封，无需额外资源请求。 */
-#bm-startup svg {
-  display: block;
-  margin-inline: auto;
-  width: min(3.5rem, 22vmin);
-  height: auto;
-  border-radius: 28%;
-  color: white;
-  background:
-    radial-gradient(ellipse 80% 70% at 0 0, #49c9ff, transparent),
-    linear-gradient(145deg, #287dea, #155fea 48%, var(--bm-tile-end, #203bca));
-  box-shadow:
-    inset 0 1px 1px #ffffff70,
-    inset 0 0 0 1px #ffffff24,
-    0 2px 4px -1px var(--bm-depth),
-    0 10px 18px -9px var(--bm-depth);
-}
-
-/* 轨道和滑块叠放在第三行。仅慢启动时淡入，三次滑动后一起收起。 */
-@media (prefers-reduced-motion: no-preference) and (scripting: enabled) {
-  #bm-startup::before,
-  #bm-startup::after {
-    content: "";
-    grid-area: 3 / 1;
-    align-self: start;
-    /* 小窗里跟随信封等比缩短，同时限制在安全区内。 */
-    width: min(6rem, 48vmin, 70%);
-    height: clamp(2px, 2.4vmin, 4px);
-    border-radius: 4px;
-    background: var(--bm-accent, hsl(var(--brand, 221 83% 58%)));
-    opacity: 0;
-    animation: bm-mail-track 4.5s ease 0.4s;
-  }
-
-  #bm-startup::after {
-    animation: bm-mail-loading 1.5s ease-in-out 0.4s 3;
-  }
-}
-
-@keyframes bm-mail-track {
-  5%,
-  95% {
-    opacity: 0.16;
-  }
-}
-
-@keyframes bm-mail-loading {
-  from {
-    transform: translateX(-42%) scaleX(0.16);
-  }
-  50% {
-    opacity: 1;
-    transform: scaleX(0.44);
-  }
-  to {
-    transform: translateX(42%) scaleX(0.16);
-  }
-}
-
 #bm-startup noscript strong {
   display: block;
-  word-break: keep-all;
-  margin-block: min(1.25rem, 6vmin) min(0.5rem, 3vmin);
-  color: var(--bm-heading, hsl(var(--foreground, 222 32% 12%)));
-  font-size: 1.125rem;
-  font-weight: 600;
-  line-height: 1.4;
+  font-size: 1rem;
+  margin-bottom: 0.375rem;
 }
-
-#bm-startup noscript span {
-  display: inline-block;
-}
-
-#bm-startup:has(noscript strong) {
-  container: bm-notice / size;
-  grid-template-rows: auto;
-  align-content: safe center;
-  line-height: 1.6;
-}
-
 #bm-startup:has(noscript strong) > span {
   display: none;
 }
-
-/* 按扣除安全区后的空间和实际字号排版，放大文字时优先保留正文空间。 */
-@container bm-notice (min-width: 18rem) and (min-height: 14rem) {
-  #bm-startup > div {
-    box-sizing: border-box;
-    width: min(21rem, 100%);
-    padding: min(2.25rem, 10vh) min(1.5rem, 7vw);
-    border: 1px solid var(--bm-border, hsl(var(--border, 215 20% 89%)));
-    border-radius: calc(var(--radius, 4px) + 0.5rem);
-    background: var(--bm-card, hsl(var(--card, 0 0% 100%)));
-    box-shadow:
-      0 2px 4px -3px var(--bm-depth),
-      0 16px 36px -22px var(--bm-depth);
-  }
-}
-
-@container bm-notice (max-height: 10rem) and (max-width: 16rem) {
-  #bm-startup svg {
-    width: max(1rem, 15cqh);
-  }
-}
-
-/* 宽高同时受限时，让提示优先占用空间，保留用户字号。 */
-@container bm-notice ((width < 12rem) and (height < 8rem)) or ((width < 16rem) and (height < 5rem)) {
-  #bm-startup svg {
-    display: none;
-  }
-  #bm-startup noscript {
-    display: block;
-    line-height: 1.25;
-  }
-  #bm-startup noscript strong {
-    margin-block: 0 0.25rem;
-    line-height: 1.2;
-  }
-}
-
-/* 横屏小窗里让图标与两行提示并排。 */
-@container bm-notice (max-height: 10rem) and (min-width: 16rem) {
-  #bm-startup > div {
-    display: flex;
-    align-items: center;
-    gap: 1rem;
-    text-align: start;
-  }
-  #bm-startup svg {
-    width: min(3rem, 50cqh);
-  }
-  #bm-startup noscript strong {
-    margin-block-start: 0;
-  }
-}
-
-/* 脚本停用时主题引导也不会执行。 */
 @media (prefers-color-scheme: dark) {
-  #bm-startup:where(:has(noscript strong)) {
-    --bm-heading: hsl(210 25% 96%);
-    --bm-card: hsl(224 22% 10.5%);
-    --bm-border: hsl(224 16% 20%);
-    --bm-tile-end: #3156e8;
-    --bm-depth: #0008;
+  #bm-startup:has(noscript strong) {
     color-scheme: dark;
     background: hsl(224 24% 8.5%);
-    color: hsl(215 16% 70%);
+    color: hsl(210 25% 96%);
   }
 }
-
-@media (max-width: 145px), (max-height: 145px), (prefers-contrast: more), (forced-colors: active) {
-  #bm-startup svg g {
-    display: none;
-  }
+[data-contrast="more"] :is(#bm-startup, .route-loading) {
+  color: hsl(var(--foreground, 222 40% 5%));
 }
-
+.dark[data-contrast="more"] :is(#bm-startup, .route-loading) {
+  color: hsl(var(--foreground, 0 0% 100%));
+}
 @media (prefers-contrast: more), (forced-colors: active) {
-  #bm-startup::before,
-  #bm-startup::after {
-    display: none;
-  }
-  #bm-startup {
-    --bm-heading: CanvasText;
-    --bm-card: Canvas;
-    --bm-border: CanvasText;
-    --bm-depth: transparent;
+  :root :is(#bm-startup, .route-loading) {
     color: CanvasText;
     background: Canvas;
-  }
-  #bm-startup svg {
-    color: CanvasText;
-    background: none;
-    box-shadow: none;
-    outline: 2px solid;
   }
 }

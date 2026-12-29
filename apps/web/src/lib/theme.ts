@@ -1,4 +1,3 @@
-const THEME_TRANSITION_MS = 180
 const THEME_KEY = "blue-mail:theme"
 let themeTimer: number | undefined
 
@@ -112,9 +111,11 @@ function renderTheme(dark: boolean, animated = false, preserveTransition = false
   if (unchanged) return
   if (animated && !prefersReducedMotion()) {
     // 先读取旧背景触发样式计算。只延迟清理动画，路由切换和刷新立即可见新主题。
-    root.style.setProperty("--theme-fade-bg", getComputedStyle(document.body).backgroundColor)
+    const style = getComputedStyle(document.body)
+    const duration = parseFloat(style.getPropertyValue("--motion-feedback")) || 0
+    root.style.setProperty("--theme-fade-bg", style.backgroundColor)
     root.classList.add("theme-transition")
-    themeTimer = window.setTimeout(finishThemeTransition, THEME_TRANSITION_MS)
+    themeTimer = window.setTimeout(finishThemeTransition, duration)
   }
   root.classList.toggle("dark", dark)
   root.style.colorScheme = scheme

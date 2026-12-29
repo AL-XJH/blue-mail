@@ -1,3 +1,4 @@
+import { StartupReady } from "@/components/route-startup"
 import * as React from "react"
 import { useIsMutating, useQuery, useQueryClient } from "@tanstack/react-query"
 import { RefreshCcw } from "lucide-react"
@@ -216,11 +217,12 @@ export function DomainCertificateSection() {
     },
   })
 
-  if (!canView) return null
+  if (!canView) return <StartupReady />
   if (!status.data || !draft) {
     if (status.isError && !writing) {
       return (
         <div role="alert" className="flex items-center gap-3 text-sm text-destructive">
+          <StartupReady />
           {errorMessage(status.error)}
           <Button
             type="button"
@@ -235,6 +237,9 @@ export function DomainCertificateSection() {
     }
     return (
       <p role="status" className="text-sm text-muted-foreground">
+        <StartupReady
+          waiting={!status.isPaused && (status.isLoading || (status.isSuccess && !draft))}
+        />
         加载中...
       </p>
     )
@@ -292,6 +297,7 @@ export function DomainCertificateSection() {
 
   return (
     <div className="space-y-6">
+      <StartupReady />
       <Card>
         <CardHeader className="flex-row items-center justify-between space-y-0">
           <CardTitle>当前状态</CardTitle>

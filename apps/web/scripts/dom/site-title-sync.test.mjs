@@ -121,3 +121,15 @@ test("tab labels follow matched routes, never reflecting URL data or refetching 
   assert.equal(document.title, "[离线] Inbox")
   assert.equal(page.requests(), 0)
 })
+
+test("legacy default names use LapisMail while custom names stay intact", async (t) => {
+  const page = mount(t)
+  for (const name of ["Blue Mail", "Blue-MAIL", "BlueMail Email", "BlueMail", "", "Blue Mail Lab"]) {
+    await act(async () => {
+      page.client.setQueryData(queryKey, { siteTitle: name })
+      await flush()
+    })
+    await page.render()
+    assert.equal(document.title, name === "Blue Mail Lab" ? name : "LapisMail")
+  }
+})

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# BlueMail 一键安装脚本（单容器版）
+# LapisMail 一键安装脚本（单容器版）
 #
 # 干净主机上直接执行：
 #   curl -fsSL https://raw.githubusercontent.com/AL-XJH/blue-mail/main/install.sh | bash
@@ -34,7 +34,7 @@ umask 077
 unset CDPATH
 
 REPO="AL-XJH/blue-mail"
-VERSION="${BLUE_MAIL_VERSION:-v1.4.1}"
+VERSION="${BLUE_MAIL_VERSION:-v1.5.0}"
 DIR="${BLUE_MAIL_DIR:-/opt/blue-mail}"
 if [[ $DIR != /* ]]; then DIR="./$DIR"; fi
 HTTP_PORT="${BLUE_MAIL_HTTP_PORT:-80}"
@@ -68,6 +68,8 @@ step() {
 
 usage() {
 	cat <<'HELP'
+LapisMail 一键安装
+
 用法：bash install.sh [install | upgrade [版本] | status]
   install             在安装目录生成或更新配置，拉取镜像并启动（默认）
   upgrade [版本]      升级已有安装，保留 .env，备份配置并重启
@@ -272,31 +274,61 @@ select_container() {
 	[[ $container_id != *$'\n'* ]] || die "检测到多个 blue-mail 容器，请检查 docker compose ps"
 }
 
-# 状态查询使用正在运行的映射，不能信任尚未生效的 .env 或调用者的端口。
-# 只允许访问回环地址，双栈发布优先 IPv4。
-published_http_port() {
+# 安装和升级只探测本次选定的端口，不能被额外的映射或其他进程的响应误导。
+# status 不信任尚未生效的 .env 或调用者的端口。双栈回退仅限同一端口。
+published_http_bindings() {
 	local bindings binding port ipv4="" ipv6=""
-	bindings="$($SUDO docker port "$container_id" 80/tcp 2>/dev/null)" || return 1
+	if ! bindings="$($SUDO docker port "$container_id" 80/tcp 2>/dev/null)" || [[ -z $bindings ]]; then
+		ready_detail="容器健康，但无法读取容器 80/tcp 的宿主映射，请检查 docker compose ps。"
+		return 1
+	fi
+	ready_detail="容器健康，但无法确定唯一的本机 HTTP 端口，请用 docker compose port blue-mail 80 核对回环映射。"
 	while IFS= read -r binding; do
 		port="${binding##*:}"
+		[[ $ACTION == status || $port == "$HTTP_PORT" ]] || continue
 		case "${binding%:*}" in
 		0.0.0.0 | 127.0.0.1)
 			[[ -z $ipv4 || $ipv4 == "$port" ]] || return 1
 			ipv4="$port" ;;
-		'[::]' | '[::1]')
+		'[::]' | '[::1]' | :: | ::1)
 			[[ -z $ipv6 || $ipv6 == "$port" ]] || return 1
 			ipv6="$port" ;;
 		esac
 	done <<< "$bindings"
-	HTTP_PORT="${ipv4:-$ipv6}"
-	[[ $HTTP_PORT =~ ^[1-9][0-9]{0,4}$ && $HTTP_PORT -le 65535 ]] || return 1
-	published_host=127.0.0.1
-	if [[ -z $ipv4 ]]; then published_host='[::1]'; fi
+	if [[ $ACTION == status ]]; then
+		HTTP_PORT="${ipv4:-$ipv6}"
+		[[ $HTTP_PORT =~ ^[1-9][0-9]{0,4}$ && $HTTP_PORT -le 65535 ]] || return 1
+	elif [[ -z $ipv4 && -z $ipv6 ]]; then
+		# 已发布的映射不会随健康检查重试而改变。
+		ready_detail="容器健康，但宿主 HTTP 端口 $HTTP_PORT 没有可从回环地址访问的 80/tcp 映射。请检查 docker compose port blue-mail 80 和端口绑定地址。"
+		return 2
+	fi
+	published_hosts=()
+	if [[ $ipv4 == "$HTTP_PORT" ]]; then published_hosts+=(127.0.0.1); fi
+	if [[ $ipv6 == "$HTTP_PORT" ]]; then published_hosts+=('[::1]'); fi
+}
+
+probe_host_http() {
+	local url=$1 status
+	if status="$(curl -q --noproxy '*' -s -m 3 -o /dev/null -w '%{http_code}' "$url" 2>/dev/null)"; then
+		case "$status" in
+		200) ready_detail="容器健康，本机 $url 返回 HTTP 200。"; return 0 ;;
+		[1-5][0-9][0-9]) ready_detail="本机 $url 返回 HTTP $status。" ;;
+		*) ready_detail="无法识别本机 $url 的响应。" ;;
+		esac
+	else
+		case $? in
+		28) ready_detail="本机 $url 响应超时。" ;;
+		*) ready_detail="无法访问本机 $url。" ;;
+		esac
+	fi
+	return 1
 }
 
 # 容器健康检查还覆盖邮件服务、Redis 与 DNS。仅凭 HTTP 可访问不能判定安装成功。
+# 返回 1 表示可重试，2 表示运行中的端口映射与本次安装配置不符。
 ready() {
-	local status host=127.0.0.1
+	local host failures=""
 	if ! health="$($SUDO docker inspect --format '{{if ne .State.Status "running"}}{{.State.Status}}{{else if .State.Health}}{{.State.Health.Status}}{{else}}no_healthcheck{{end}}' "$container_id" 2>/dev/null)"; then
 		health=""
 		ready_detail="无法读取容器状态，请检查 Docker 连接以及容器是否仍存在。"
@@ -322,25 +354,12 @@ ready() {
 		ready_detail="容器健康。未安装 curl，已跳过宿主 HTTP 检查。"
 		return 0
 	fi
-	if [[ $ACTION == status ]]; then
-		if ! published_http_port; then
-			ready_detail="容器健康，但无法确定唯一的本机 HTTP 端口，请检查 docker compose ps。"
-			return 1
-		fi
-		host="$published_host"
-	fi
-	if status="$(curl -q --noproxy '*' -s -m 3 -o /dev/null -w '%{http_code}' "http://$host:${HTTP_PORT}/readyz" 2>/dev/null)"; then
-		case "$status" in
-		200) ready_detail="容器健康，宿主 HTTP 端口 $HTTP_PORT 的 /readyz 返回 HTTP 200。"; return 0 ;;
-		[1-5][0-9][0-9]) ready_detail="容器健康，但宿主 HTTP 端口 $HTTP_PORT 的 /readyz 返回 HTTP $status。" ;;
-		*) ready_detail="容器健康，但宿主 HTTP 端口 $HTTP_PORT 的 /readyz 响应无法识别。" ;;
-		esac
-	else
-		case $? in
-		28) ready_detail="容器健康，但宿主 HTTP 端口 $HTTP_PORT 的 /readyz 响应超时。" ;;
-		*) ready_detail="容器健康，但无法访问宿主 HTTP 端口 $HTTP_PORT 的 /readyz。" ;;
-		esac
-	fi
+	published_http_bindings || return $?
+	for host in "${published_hosts[@]}"; do
+		if probe_host_http "http://$host:$HTTP_PORT/readyz"; then return 0; fi
+		failures+="$ready_detail"
+	done
+	ready_detail="容器健康，但宿主 HTTP 检查失败。$failures"
 	return 1
 }
 
@@ -352,8 +371,8 @@ read_last_probe() {
 		# Only print the fixed diagnostic format emitted by the bundled probe.
 		# shellcheck disable=SC2016 # $last belongs to the Docker template.
 		last_probe="$($SUDO docker inspect --format '{{ $last := "" }}{{ with .State.Health }}{{ range .Log }}{{ $last = .Output }}{{ end }}{{ end }}{{ $last }}' "$container_id" 2>/dev/null)" || last_probe=""
-		if [[ $last_probe =~ ^blue-mail-healthcheck:\ (api|nginx|postfix|dovecot|rspamd|redis|dns)\ (http_[1-5][0-9][0-9]|timeout|connection_failed|unexpected_reply|failed)$ ]]; then
-			probe_detail="${BASH_REMATCH[1]} ${BASH_REMATCH[2]}"
+		if [[ $last_probe =~ ^(LapisMail\ healthcheck|blue-mail-healthcheck):\ (api|nginx|postfix|dovecot|rspamd|redis|dns)\ (http_[1-5][0-9][0-9]|timeout|connection_failed|unexpected_reply|failed)$ ]]; then
+			probe_detail="${BASH_REMATCH[2]} ${BASH_REMATCH[3]}"
 		fi
 	fi
 }
@@ -364,11 +383,11 @@ if [[ $ACTION == status ]]; then
 	reset_compose_env
 	select_container
 	if ready; then
-		say "${success}服务已就绪。${reset}$ready_detail"
+		say "${success}LapisMail 服务已就绪。${reset}$ready_detail"
 		exit 0
 	fi
 	read_last_probe
-	say "服务未就绪。$ready_detail" >&2
+	say "LapisMail 服务未就绪。$ready_detail" >&2
 	if [[ -n $probe_detail ]]; then say "最近一次容器健康检查：$probe_detail" >&2; fi
 	exit 1
 fi
@@ -434,15 +453,66 @@ validate_port "$HTTP_PORT" BLUE_MAIL_HTTP_PORT
 validate_port "$HTTPS_PORT" BLUE_MAIL_HTTPS_PORT
 [ "$HTTP_PORT" != "$HTTPS_PORT" ] || die "HTTP 与 HTTPS 不能使用相同的宿主端口"
 
-# ss 覆盖 IPv4、IPv6 和仅绑定单个地址的进程。精简系统直接读取内核 TCP 表。
+# Compose、Docker 和本机监听共用地址格式。* 表示地址族未知，4:* 和 6:* 分别匹配本族。
+tcp_addresses='
+	function endpoint_key(endpoint) {
+		sub(/:[^:]*$/, "", endpoint)
+		return address_key(endpoint)
+	}
+	# Compose 保留 IPv6 原文。转成定长十六进制，统一压缩写法和 IPv4 映射地址。
+	function address_key(ip,    tail, octets, words, n, i, j, key) {
+		if (ip == "" || ip == "*") return "*"
+		gsub(/[][]/, "", ip)
+		sub(/%.*/, "", ip)
+		if (ip ~ /[.]/) {
+			tail = ip
+			sub(/^.*:/, "", tail)
+			split(tail, octets, /[.]/)
+			ip = substr(ip, 1, length(ip) - length(tail)) \
+				sprintf("%02x%02x:%02x%02x", octets[1], octets[2], octets[3], octets[4])
+		}
+		sub(/^:/, "0:", ip)
+		sub(/:$/, ":0", ip)
+		n = split(tolower(ip), words, ":")
+		for (i = 1; i <= n; i++) {
+			if (words[i] == "") {
+				for (j = n; j <= 8; j++) key = key "0000"
+			} else key = key substr("0000" words[i], length(words[i]) + 1)
+		}
+		return binding_key(key)
+	}
+	function binding_key(key,    family) {
+		sub(/^00000000000000000000ffff/, "", key)
+		family = (length(key) == 8 ? 4 : 6)
+		return family ":" (key ~ /^0+$/ ? "*" : key)
+	}
+'
+
 listening_ports() {
-	local sockets port tables=(/proc/net/tcp)
+	local sockets port addr order tables=(/proc/net/tcp)
 	if sockets="$(ss -H -ltn 2>/dev/null)"; then
-		awk '$1 == "LISTEN" { sub(/^.*:/, "", $4); print $4 }' <<< "$sockets"
+		LC_ALL=C awk "$tcp_addresses"'
+			$1 == "LISTEN" {
+				addr = endpoint_key($4); sub(/^.*:/, "", $4)
+				print "listener", $4, addr
+			}
+		' <<< "$sockets"
 	else
 		if [[ -r /proc/net/tcp6 ]]; then tables+=(/proc/net/tcp6); fi
-		awk '$4 == "0A" { sub(/^.*:/, "", $2); print $2 }' "${tables[@]}" |
-			while read -r port; do printf '%d\n' "0x$port"; done
+		# 内核按本机字节序输出每个 32 位字。无法判断时保守地按端口匹配。
+		order="$(printf '\001\000' | od -An -tu2 2>/dev/null)" || order=0
+		LC_ALL=C awk -v order="$order" "$tcp_addresses"'
+			$4 == "0A" {
+				split(tolower($2), local_addr, ":")
+				hex = local_addr[1]
+				if (order + 0 == 1) {
+					hex = ""
+					for (i = 1; i <= length(local_addr[1]); i += 8)
+						for (j = 6; j >= 0; j -= 2) hex = hex substr(local_addr[1], i+j, 2)
+				}
+				print local_addr[2], (order + 0 ? binding_key(hex) : "*")
+			}
+		' "${tables[@]}" | while read -r port addr; do printf 'listener %d %s\n' "0x$port" "$addr"; done
 	fi
 }
 
@@ -458,23 +528,26 @@ busy_ports() {
 	published="$($SUDO docker ps --no-trunc --format '{{.ID}} {{.Ports}}')" || return 1
 	listeners="$(listening_ports)" || return 1
 	# 只取 -> 左侧的宿主端口，兼容双栈、连续区间和单独暴露的容器端口。
-	LC_ALL=C awk -v current="$current" '
-		NF == 1 && $1 ~ /^[0-9]+$/ { listening[$1] = 1; next }
+	LC_ALL=C awk -v current="$current" "$tcp_addresses"'
+		# Docker 记录在前。只扣除本项目对应的监听，保留同端口其他地址的占用。
+		$1 == "listener" {
+			if (!(($2, $3) in own) && !($3 == "*" && wildcard[$2])) print $2, $3
+			next
+		}
 		{
 			for (i = 2; i <= NF; i++) {
 				if ($i !~ /->[0-9-]+\/tcp,?$/) continue
-				sub(/->.*/, "", $i); sub(/^.*:/, "", $i)
+				sub(/->.*/, "", $i)
+				addr = endpoint_key($i); sub(/^.*:/, "", $i)
 				n = split($i, ports, "-")
 				last = ports[n] + 0
 				for (p = ports[1] + 0; p <= last && p <= 65535; p++) {
-					if ($1 == current) own[p] = 1
-					else other[p] = 1
+					if ($1 == current) {
+						own[p, addr] = 1
+						if (addr ~ /[*]$/) wildcard[p] = 1
+					} else print p, addr
 				}
 			}
-		}
-		END {
-			for (p in listening) if (!(p in own)) other[p] = 1
-			for (p in other) print p
 		}
 	' <<< "$published
 $listeners"
@@ -484,7 +557,18 @@ check_ports() {
 	ports="$(busy_ports)" || die "无法确认宿主端口，请检查 Docker 项目、ss 或 /proc/net 后重试"
 	busy=$'\n'"$ports"$'\n'
 }
-port_busy() { [[ $busy == *$'\n'"$1"$'\n'* ]]; }
+port_busy() {
+	# 每行是“端口 地址键”。主网页端口在加载模板之前选择，仍检查所有地址。
+	local prefix=$'\n'"$1 " addr=${2:-*} family
+	[[ $busy == *"$prefix"* ]] || return 1
+	[[ $addr == '*' || $busy == *"$prefix*"* ]] && return 0
+	family=${addr%%:*}:
+	if [[ $addr == "$family*" ]]; then
+		[[ $busy == *"$prefix$family"* ]]
+	else
+		[[ $busy == *"$prefix$family*"* || $busy == *"$prefix$addr"$'\n'* ]]
+	fi
+}
 choose_port() {
 	local protocol=$1 requested=$2 standard=$3 start=$4 reserved=$5 candidate
 	port_busy "$requested" || return 0
@@ -901,29 +985,31 @@ done
 # 仅处理 Compose 规范化后的 blue-mail 配置，不输出其他环境变量。
 # 自定义覆盖文件可能改变网页映射或容器内供 HTTP-01 检测和 HTTPS 跳转使用的端口。
 compose_ports() {
-	LC_ALL=C awk -v custom="$custom_override" -v http="$HTTP_PORT" -v https="$HTTPS_PORT" '
+	LC_ALL=C awk -v custom="$custom_override" -v http="$HTTP_PORT" -v https="$HTTPS_PORT" "$tcp_addresses"'
 		function matches_scalar(value, expected) {
 			return value "" == expected "" || value == "\"" expected "\"" || value == "\047" expected "\047"
 		}
-		# 未指定宿主地址的映射同时占用两族。显式的 IPv4 和 IPv6 可分别发布同一端口。
-		function record_target(family) {
-			if ((family, published) in targets && targets[family, published] != target)
-				duplicate = published
-			targets[family, published] = target
+		# 未指定宿主地址时占用两族。通配地址与同族任一地址重叠，不受映射顺序影响。
+		function record_binding(family, addr) {
+			if ((family, published, "*") in bindings || (family, published, addr) in bindings ||
+			    (addr == "*" && (family, published) in occupied)) duplicate = published
+			bindings[family, published, addr] = occupied[family, published] = 1
 		}
-		function check_binding() {
+		function check_binding(    addr) {
 			# 省略端口、0 和可选范围由 Docker 分配，无固定的宿主端口可检查。
 			if (protocol != "tcp" || published !~ /^[1-9][0-9]*$/) return
 			if (published == http || published == https) {
 				if (target == (published == http ? 80 : 443)) mapped[target] = 1
 				else duplicate = published
 			}
-			if (host != "" && host != "0.0.0.0" && host != "::") return
-			if (host != "::") record_target(4)
-			if (host != "0.0.0.0") record_target(6)
-			if (published == http || published == https || checked[published]++) return
-			if (target ~ /^(25|465|587|993|995)$/) print "mail", published
-			else print "extra", published
+			addr = address_key(host)
+			if (addr == "*") {
+				record_binding(4, "*")
+				record_binding(6, "*")
+			} else record_binding(substr(addr, 1, 1), substr(addr, 3))
+			if (published == http || published == https) return
+			if (target ~ /^(25|465|587|993|995)$/) print "mail", published, addr
+			else print "extra", published, addr
 		}
 		function finish() {
 			check_binding()
@@ -958,20 +1044,22 @@ compose_ports() {
 	'
 }
 check_compose_ports() {
-	local kind port conflicts=""
-	while read -r kind port; do
+	local kind port addr conflicts=""
+	while read -r kind port addr; do
 		case "$kind" in
 		duplicate)
-			die "合并 $existing_override 后，TCP 端口 $port 被重复映射到不同服务端口。请调整 Compose 端口映射后重试。"
+			die "合并 $existing_override 后，TCP 端口 $port 被重复映射。请检查全地址与指定地址的绑定是否重叠，移除重复映射或使用 !override 明确列出所需端口后重试。"
 			;;
 		mismatch)
 			die "合并 $existing_override 后网页端口不一致。请核对 TCP 映射 $HTTP_PORT:80、$HTTPS_PORT:443 和容器环境变量 BLUE_MAIL_HTTP_PORT、BLUE_MAIL_HTTPS_PORT，或手动管理自定义映射。"
 			;;
 		extra)
-			if port_busy "$port"; then die "$existing_override 额外发布的 TCP 端口 $port 已被占用，请调整映射或释放端口后重试"; fi
+			if port_busy "$port" "$addr"; then die "$existing_override 额外发布的 TCP 端口 $port 已被占用，请调整映射或释放端口后重试"; fi
 			;;
 		mail)
-			if port_busy "$port"; then conflicts+="${conflicts:+、}$port"; fi
+			if port_busy "$port" "$addr" && [[ 、$conflicts、 != *"、$port、"* ]]; then
+				conflicts+="${conflicts:+、}$port"
+			fi
 			;;
 		esac
 	done <<< "$configured_ports"
@@ -1043,24 +1131,26 @@ for attempt in $(seq 1 40); do
 	if ready; then
 		ok=1
 		break
+	elif [[ $? == 2 ]]; then
+		break
 	fi
 	if [[ -n $bold ]]; then
 		printf '\r  就绪检查  %2d / 40' "$attempt"
 	fi
-	sleep 3
+	if (( attempt < 40 )); then sleep 3; fi
 done
 if [[ -n $bold && $attempt != 1 ]]; then printf '\r\033[K'; fi
 if [ -z "$ok" ]; then
 	read_last_probe
 	# 故障提示走标准错误，独立于标准输出上的进度和汇总样式。
 	if installer_tty 2; then
-		printf '\n\033[1;33m服务未就绪。\033[0m\n  %s\n' "$ready_detail" >&2
+		printf '\n\033[1;33mLapisMail 服务未就绪。\033[0m\n  %s\n' "$ready_detail" >&2
 		if [[ -n $probe_detail ]]; then
 			printf '\n\033[1m最近一次容器健康检查\033[0m\n  %s\n' "$probe_detail" >&2
 		fi
 		printf '\n\033[1m查看容器状态和日志\033[0m\n  安装目录：%s\n' "$DIR" >&2
 	else
-		say "服务未就绪。$ready_detail" >&2
+		say "LapisMail 服务未就绪。$ready_detail" >&2
 		if [[ -n $probe_detail ]]; then say "最近一次容器健康检查：$probe_detail" >&2; fi
 		say "在安装目录 ${DIR} 下查看容器状态和日志：" >&2
 	fi
@@ -1068,6 +1158,7 @@ if [ -z "$ok" ]; then
 	say "  ${SUDO:+$SUDO }docker compose logs --tail 40 blue-mail" >&2
 	die "启动失败"
 fi
+say "$ready_detail"
 
 # ---------- 7. 汇总 ----------
 # 只查看标准输出的窗口尺寸。管道安装时标准输入仍是脚本，不能从中读取。
@@ -1104,7 +1195,7 @@ summary_field() {
 
 if [ "$ACTION" = "upgrade" ]; then
 	say
-	say "${success}升级完成。${reset}"
+	say "${success}LapisMail 升级完成。${reset}"
 	say
 	summary_field 安装目录 "$DIR"
 	if [[ -n $bold ]]; then
@@ -1123,7 +1214,7 @@ if [ "$ACTION" = "upgrade" ]; then
 fi
 
 say
-say "${success}安装完成。${reset}"
+say "${success}LapisMail 安装完成。${reset}"
 say
 summary_field 安装目录 "$DIR"
 summary_field 镜像 "$IMAGE"

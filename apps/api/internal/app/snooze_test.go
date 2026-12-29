@@ -98,7 +98,7 @@ func TestSnoozeFolderChanges(t *testing.T) {
 			original := reconcileTestFolder(t, a, mb.ID, "Snoozed", "")
 			id := insertPaginationTestMessage(t, a, mb, original, a.now(), true)
 			s, err := a.snoozeMessage(ctx, user.ID, id, a.now().Add(time.Hour))
-			if err != nil || s.FolderID == original || s.Folder != "Snoozed (Blue Mail)" {
+			if err != nil || s.FolderID == original || s.Folder != "Snoozed (LapisMail)" {
 				t.Fatalf("snooze=%+v err=%v", s, err)
 			}
 			want := original
@@ -140,6 +140,28 @@ func TestSnoozeFolderChanges(t *testing.T) {
 			}
 			checkSnoozeCount(t, a, 0)
 		})
+	}
+}
+
+func TestSnoozeReusesLegacyFolder(t *testing.T) {
+	a, user, mb := snoozeFixture(t)
+	ctx := t.Context()
+	a.updateConfig(func(c *Config) { c.MaildirRoot = t.TempDir() })
+	const legacyName = "Snoozed (Blue Mail)"
+	if _, err := a.db.ExecContext(ctx, `INSERT INTO folders(id,mailbox_id,name,role,created_at)
+		VALUES('snz_legacy',?,?,'snoozed',CURRENT_TIMESTAMP)`, mb.ID, legacyName); err != nil {
+		t.Fatal(err)
+	}
+	id, _, inbox := insertInboxMessage(t, a, ctx, mb.ID, "<legacy-snooze@example.test>", false)
+	s, err := a.snoozeMessage(ctx, user.ID, id, a.now().Add(time.Hour))
+	if err != nil || s.FolderID != "snz_legacy" || s.Folder != legacyName {
+		t.Fatalf("snooze=%+v err=%v", s, err)
+	}
+	if _, err := a.restoreSnooze(ctx, user.ID, id, time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	if state, err := a.maildirMessageState(ctx, id); err != nil || state.FolderID != inbox {
+		t.Fatalf("restored state=%+v err=%v", state, err)
 	}
 }
 

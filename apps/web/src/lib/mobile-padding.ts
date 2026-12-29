@@ -1,148 +1,78 @@
-// 手机上把「横向留白过大」的正文元素压平。关键在取 left/right 分量：
-// `padding: 32px 16px` 的纵向 32px 不该触发横向清零，否则 12–16px 的正常
-// 留白也被抹掉、正文贴边。1/2/3/4 值 shorthand 按 CSS 规则取左右。
-const PADDING = /(?:^|;)\s*padding(?:-(left|right))?\s*:\s*([^;]+)/gi
+// Keep each declaration in place so the sender's cascade, media queries and
+// !important still decide which padding applies. The limit is set on narrow frames.
+const declaration =
+  /^(?:\s|\/\*[^*]*\*+(?:[^/*][^*]*\*+)*\/)*padding(-left|-right|-inline(?:-start|-end)?)?(?:\s|\/\*[^*]*\*+(?:[^/*][^*]*\*+)*\/)*:/i
+const length = /^(?:0|(?:\d+\.?\d*|\.\d+)(?:px|pt|pc|in|cm|mm|q|em|rem|%))$/i
+const absoluteLength = /(?:px|pt|pc|in|cm|mm|q)$/i
 
-// 邮件里的 padding 常用 em/rem/pt 写，百分比和 calc() 无法在解析阶段换算成
-// 像素；em 依赖元素自身字号、rem 依赖根字号，邮件可覆盖字体大小，同样无法
-// 在解析阶段确定，这类值返回 NaN，由调用方跳过，避免拿「2rem」当「32px」误判。
-const LENGTH = /^([+-]?(?:\d+\.?\d*|\.\d+))(px|pt|pc|in|cm|mm|q|em|rem)?$/i
-const UNIT_TO_PX: Record<string, number> = {
-  px: 1,
-  pt: 96 / 72,
-  pc: 16,
-  in: 96,
-  cm: 96 / 2.54,
-  mm: 96 / 25.4,
-  q: 96 / 101.6,
+function cap(token: string) {
+  if (!absoluteLength.test(token)) return token
+  if (token.toLowerCase().endsWith("px") && parseFloat(token) <= 24) return token
+  return "min(" + token + ", var(--lq-reader-padding-limit, " + token + "))"
 }
 
-function paddingLengthToPx(token: string): number {
-  const match = LENGTH.exec(token)
-  if (!match) return Number.NaN
-  const amount = Number.parseFloat(match[1])
-  const unit = (match[2] || "").toLowerCase()
-  if (!unit) return amount === 0 ? 0 : Number.NaN
-  if (unit === "em" || unit === "rem") return Number.NaN
-  return amount * UNIT_TO_PX[unit]
-}
-
-// 保留顶层的分隔符；函数整体算一个未知长度，字符串中的分号和括号不参与解析。
-function maskCssValues(css: string) {
-  // 只在语法边界切片。普通行内样式直接返回，长 URL 不逐字符复制或拆分。
-  const boundary = /[\\'"()]|\/\*/g
+function constrainDeclaration(css: string) {
+  const property = declaration.exec(css)
+  if (!property) return css
+  const value = css.slice(property[0].length)
+  const parts = Array.from(value.matchAll(/\/\*[\s\S]*?\*\/|[!/]|[^\s!/]+/g)).filter(
+    ([token]) => !token.startsWith("/*")
+  )
+  if (parts.at(-2)?.[0] === "!" && /^important$/i.test(parts.at(-1)?.[0] || "")) parts.length -= 2
+  const side = property[1]?.toLowerCase()
+  if (!parts.length || parts.length > (side === "-inline" ? 2 : side ? 1 : 4)) return css
+  if (!parts.every(([token]) => length.test(token))) return css
   let result = ""
   let start = 0
-  let depth = 0
-  let quote = ""
-  let match
-  while ((match = boundary.exec(css))) {
-    const ch = match[0]
-    if (!quote && !depth) {
-      if (ch === ")") continue
-      result += css.slice(start, match.index)
-    }
-    if (ch === "\\") {
-      if (!quote && !depth) result += "?"
-      boundary.lastIndex++
-    } else if (quote) {
-      if (ch === quote) quote = ""
-    } else if (ch === "/*") {
-      const end = css.indexOf("*/", boundary.lastIndex)
-      if (end < 0) return result
-      if (!depth) result += " "
-      boundary.lastIndex = end + 2
-    } else if (ch === '"' || ch === "'") {
-      quote = ch
-      if (!depth) result += "?"
-    } else if (ch === "(") {
-      if (!depth) result += "()"
-      depth++
-    } else {
-      depth--
-    }
-    start = boundary.lastIndex
+  for (const [i, part] of parts.entries()) {
+    if (!side && parts.length > 1 && i % 2 === 0) continue
+    const [token] = part
+    const next = cap(token)
+    if (next === token) continue
+    result +=
+      value.slice(start, part.index) + (!side && parts.length === 1 ? token + " " : "") + next
+    start = part.index + token.length
   }
-  return depth || quote ? result : result + css.slice(start)
+  return start ? property[0] + result + value.slice(start) : css
 }
 
-type Side = { px: number; important: boolean }
-type Padding = { left?: Side; right?: Side }
-
-function readPadding(style: string) {
-  const padding: Padding = {}
-  for (const match of style.matchAll(PADDING)) {
-    const side = match[1]?.toLowerCase()
-    const priority = /!\s*important\s*$/i
-    const important = priority.test(match[2])
-    const value = match[2].replace(priority, "").trim()
-    if (!value) continue
-    const tokens = value.split(/\s+/)
-    if (tokens.length > (side ? 1 : 4)) continue
-    const values = tokens.map(paddingLengthToPx)
-    if (values.some((px) => px < 0)) continue
-    const right = values[1] ?? values[0]
-    if (side !== "left" && (important || !padding.right?.important)) {
-      padding.right = { px: right, important }
-    }
-    if (side !== "right" && (important || !padding.left?.important)) {
-      padding.left = { px: values[3] ?? right, important }
-    }
-  }
-  return padding
-}
-
-function needsFlush(padding: Padding, threshold: number) {
-  return [padding.left, padding.right].some(
-    (side) => side && Number.isFinite(side.px) && side.px > threshold
-  )
-}
-
-export function paddingNeedsMobileFlush(style: string, threshold = 24): boolean {
-  if (!/padding/i.test(style)) return false
-  return needsFlush(readPadding(maskCssValues(style)), threshold)
-}
-
-// 只处理顶层的单个 class、id、标签名。忽略媒体查询、嵌套规则和复合选择器。
-const SIMPLE_SELECTOR = /^(?:[.#][A-Za-z0-9_-]+|[a-zA-Z][A-Za-z0-9]*)$/
-
-export function mobileFlushSelectors(css: string, threshold = 24): string[] {
-  if (!/padding/i.test(css)) return []
-  const rules = new Map<string, Padding>()
-  const source = maskCssValues(css)
+export function constrainMobilePadding(css: string, inline = false) {
+  if (!/padding/i.test(css)) return css
+  const boundary =
+    /\/\*[\s\S]*?(?:\*\/|$)|"(?:\\[\s\S]|[^"\\\r\n\f])*"?|'(?:\\[\s\S]|[^'\\\r\n\f])*'?|\\[\s\S]|[{};()[\]]/g
+  let depth = inline ? 1 : 0
+  let brackets = 0
+  let customBlock = 0
   let start = 0
-  let open = 0
-  let depth = 0
-  let nested = false
-  for (let i = 0; i < source.length; i++) {
-    const ch = source[i]
-    if (ch === ";" && !depth) start = i + 1
-    if (ch === "{") {
-      if (!depth) open = i
-      nested = depth > 0
+  let lastChange = 0
+  let result = ""
+  const rewrite = (end: number) => {
+    if (!depth) return
+    const raw = css.slice(start, end)
+    const next = constrainDeclaration(raw)
+    if (next === raw) return
+    result += css.slice(lastChange, start) + next
+    lastChange = end
+  }
+  for (const match of css.matchAll(boundary)) {
+    const [token] = match
+    const index = match.index
+    if (token === "(" || token === "[") brackets++
+    else if (token === ")" || token === "]") brackets = Math.max(brackets - 1, 0)
+    if (brackets || token.length !== 1) continue
+    if (token === "{" && (customBlock || /^\s*--[^:]+:/.test(css.slice(start, index)))) {
+      customBlock++
+    } else if (customBlock) {
+      if (token === "}") customBlock--
+    } else if (token === "{") {
       depth++
-    }
-    if (ch !== "}" || !depth) continue
-    depth--
-    if (depth) continue
-    const selectorList = source.slice(start, open).trim()
-    start = i + 1
-    if (nested || selectorList.startsWith("@")) continue
-    const next = readPadding(source.slice(open + 1, i))
-    if (!next.left && !next.right) continue
-    for (const raw of selectorList.split(",")) {
-      const selector = raw.trim()
-      if (!SIMPLE_SELECTOR.test(selector)) continue
-      const padding = rules.get(selector) ?? {}
-      for (const side of ["left", "right"] as const) {
-        if (next[side] && (next[side].important || !padding[side]?.important)) {
-          padding[side] = next[side]
-        }
-      }
-      rules.set(selector, padding)
+      start = index + 1
+    } else if (token === ";" || token === "}") {
+      rewrite(index)
+      if (token === "}") depth = Math.max(depth - 1, 0)
+      start = index + 1
     }
   }
-  return Array.from(rules)
-    .filter(([, padding]) => needsFlush(padding, threshold))
-    .map(([selector]) => selector)
+  if (!brackets && !customBlock) rewrite(css.length)
+  return result + css.slice(lastChange)
 }

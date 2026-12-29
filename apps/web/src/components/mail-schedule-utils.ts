@@ -53,7 +53,7 @@ function scheduleToIcs(schedule: ScheduleDraft) {
   const lines = [
     "BEGIN:VCALENDAR",
     "VERSION:2.0",
-    "PRODID:-//BlueMail Email//Webmail//CN",
+    "PRODID:-//LapisMail//Webmail//CN",
     "CALSCALE:GREGORIAN",
     "METHOD:PUBLISH",
     "BEGIN:VEVENT",

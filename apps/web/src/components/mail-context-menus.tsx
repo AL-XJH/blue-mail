@@ -550,12 +550,7 @@ export function MessageContextMenu({
           )}
           {item(
             message.isStarred ? uiText("取消星标") : uiText("添加星标"),
-            <Star
-              className={cn(
-                "h-4 w-4",
-                message.isStarred && "mail-star-active stroke-warning-strong dark:stroke-current"
-              )}
-            />,
+            <Star className={cn("h-4 w-4", message.isStarred && "mail-star-active")} />,
             "star"
           )}
           {canManageBlocked && (

@@ -93,7 +93,20 @@ exec "{curl}" "$@" --connect-to ::127.0.0.1:{server.server_port}
                 self.assertEqual(result.returncode == 0, ready, result.stderr)
 
     def test_healthy_api_and_http_redirect(self):
-        self.assertEqual(self.check(TEST_PROXY_STATUS="301").returncode, 0)
+        result = self.check(TEST_PROXY_STATUS="301")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "LapisMail ready\n")
+        self.assertEqual(self.check("--api-only").stdout, "LapisMail API ready\n")
+
+    def test_failure_identifies_component_and_reason(self):
+        for overrides, reason in [({"TEST_API_STATUS": "503"}, "api http_503"),
+                                  ({"TEST_PROXY_EXIT": "28"}, "nginx timeout"),
+                                  ({"TEST_API_EXIT": "7"}, "api connection_failed"),
+                                  ({"TEST_REDIS_REPLY": "LOADING"}, "redis unexpected_reply")]:
+            with self.subTest(reason=reason):
+                result = self.check(**overrides)
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(result.stderr, f"LapisMail healthcheck: {reason}\n")
 
     def test_proxy_redirect_must_not_hide_unready_api(self):
         self.assertNotEqual(self.check(TEST_API_STATUS="503", TEST_PROXY_STATUS="301").returncode, 0)

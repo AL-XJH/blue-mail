@@ -52,11 +52,9 @@ async function setup(t) {
   t.mock.method(api, "publicSettings", async () => ({}))
   t.mock.method(api, "linuxDoIdentity", async () => ({ linked: false }))
   const request = Promise.withResolvers()
-  let readSummary = async () => Response.json(summary)
   const reads = t.mock.method(globalThis, "fetch", async (path) => {
     if (path === "/api/me/stats?mailboxId=box") return Response.json(await request.promise)
-    assert.equal(path, "/api/me/stats/summary?mailboxId=box")
-    return readSummary()
+    assert.fail("unexpected request " + path)
   })
   await act(async () =>
     root.render(
@@ -77,23 +75,25 @@ async function setup(t) {
     reads,
     request,
     complete,
-    setSummaryReader: (read) => {
-      readSummary = read
-    },
   }
 }
 
-test("stats to overview reuses only the six summary fields until invalidated", async (t) => {
+const mainText = () => document.querySelector("main")?.textContent ?? ""
+
+test("only the report shows mailbox totals, while the inbox can reuse its six fields", async (t) => {
   const { client, reads, complete } = await setup(t)
   await complete()
+  await until(() => mainText().includes("垃圾判定"))
+  for (const label of ["总邮件", "星标", "未读", "垃圾判定"]) {
+    assert.equal(mainText().split(label).length - 1, 1, label)
+  }
   await click(button("账户资料"))
-  await until(() => document.querySelector("main")?.textContent.includes("未读邮件"))
-  assert.equal(reads.mock.callCount(), 1)
+  await until(() => mainText().includes("账户信息"))
+  assert.doesNotMatch(mainText(), /总邮件|星标|未读|垃圾判定/)
   assert.deepEqual(client.getQueryData(summaryKey), summary)
   assert.equal(client.getQueryData(["mail-stats", ""]), undefined)
   await act(async () => client.invalidateQueries({ queryKey: summaryKey }))
-  assert.equal(reads.mock.callCount(), 2)
-  assert.equal(reads.mock.calls[1].arguments[0], "/api/me/stats/summary?mailboxId=box")
+  assert.equal(reads.mock.callCount(), 1)
 })
 
 test("a slow full report cannot replace a concurrent summary update", async (t) => {
@@ -112,33 +112,16 @@ test("cancelling the report aborts HTTP and prevents an obsolete summary", async
   assert.equal(client.getQueryData(summaryKey), undefined)
 })
 
-test("leaving the overview aborts the summary and returning loads it again", async (t) => {
-  const { client, reads, setSummaryReader } = await setup(t)
-  const pending = Promise.withResolvers()
-  setSummaryReader(() => pending.promise)
+test("leaving a pending report for account details issues no summary request", async (t) => {
+  const { client, reads } = await setup(t)
   await click(button("账户资料"))
-  await until(() => reads.mock.callCount() === 2)
-  const signal = reads.mock.calls[1].arguments[1].signal
-  assert.equal(signal.aborted, false)
-  await click(button("数据统计"))
-  assert.equal(signal.aborted, true)
-  setSummaryReader(async () => Response.json(summary))
-  await click(button("账户资料"))
-  await until(() => client.getQueryData(summaryKey))
-  assert.deepEqual(
-    reads.mock.calls.map(({ arguments: [path] }) => path),
-    [
-      "/api/me/stats?mailboxId=box",
-      "/api/me/stats/summary?mailboxId=box",
-      "/api/me/stats?mailboxId=box",
-      "/api/me/stats/summary?mailboxId=box",
-    ]
-  )
-  await act(async () => pending.resolve(Response.json({ ...summary, unreadMessages: 99 })))
-  assert.deepEqual(client.getQueryData(summaryKey), summary)
+  await until(() => mainText().includes("账户信息"))
+  assert.equal(reads.mock.calls[0].arguments[1].signal.aborted, true)
+  assert.equal(reads.mock.callCount(), 1)
+  assert.equal(client.getQueryData(summaryKey), undefined)
 })
 
-test("an incomplete report cannot suppress the overview request", async (t) => {
+test("an incomplete report cannot suppress an inbox summary request", async (t) => {
   const { client, complete } = await setup(t)
   await complete({ ...full, quotaUsedPct: undefined })
   assert.equal(client.getQueryData(summaryKey), undefined)
@@ -146,6 +129,8 @@ test("an incomplete report cannot suppress the overview request", async (t) => {
 
 test("summary invalidation during aggregation survives the late full response", async (t) => {
   const { client, complete } = await setup(t)
+  client.setQueryDefaults(summaryKey, { staleTime: 10000 })
+  client.getQueryCache().build(client, client.defaultQueryOptions({ queryKey: summaryKey }))
   await act(async () => client.invalidateQueries({ queryKey: summaryKey }))
   await complete()
   assert.equal(client.getQueryState(summaryKey).isInvalidated, true)

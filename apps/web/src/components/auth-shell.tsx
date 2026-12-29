@@ -1,13 +1,8 @@
+import { LoaderCircle } from "lucide-react"
 import type { ReactNode } from "react"
 
-// Keep the loading indicator in the existing auth chunk on the critical sign-in path.
 export function AuthSpinner() {
-  return (
-    <span
-      aria-hidden="true"
-      className="size-4 shrink-0 rounded-full border-2 border-current border-t-transparent motion-safe:animate-spin"
-    />
-  )
+  return <LoaderCircle aria-hidden="true" className="size-4 shrink-0 motion-safe:animate-spin" />
 }
 
 // Shared frame for /login and /register: one compact brand lockup, one hairline

@@ -128,7 +128,7 @@ export function PwaStatus({ production }: { production: boolean }) {
         <>
           <link rel="manifest" href="/manifest.webmanifest" />
           <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
-          <meta name="theme-color" content="#1d56d3" />
+          <meta name="theme-color" content="#293bc7" />
           <PwaInstall online={!offline} />
         </>
       )}

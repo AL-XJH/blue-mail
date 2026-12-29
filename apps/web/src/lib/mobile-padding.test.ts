@@ -1,62 +1,62 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { mobileFlushSelectors, paddingNeedsMobileFlush } from "./mobile-padding"
+import { constrainMobilePadding } from "./mobile-padding"
 
-test("mobile padding follows the final left and right declarations and their priorities", () => {
-  for (const style of [
-    "padding: 48px; padding: 40px 12px",
-    "padding-left: 48px; padding: 0 12px 0 8px",
-    "padding: 12px !important; padding-right: 48px",
-    "padding: 60px; padding-left: 8px; padding-right: 12px",
-    "padding: 48px; padding: 1rem",
-    "padding: 0 24px",
-  ])
-    assert.equal(paddingNeedsMobileFlush(style), false, style)
-  for (const style of [
-    "padding: 48px; padding-left: 8px",
-    "padding-left: 36pt !important; padding: 12px",
-    "padding: 12px !important; padding-right: 2pc !important",
-    "padding: 12px 0 16px 28px",
-    "padding: 0 /* right */ 30px",
-  ])
-    assert.equal(paddingNeedsMobileFlush(style), true, style)
+const capped = (value: string) =>
+  "min(" + value + ", var(--lq-reader-padding-limit, " + value + "))"
+
+test("caps only oversized horizontal components of physical and logical padding", () => {
+  for (const [input, expected] of [
+    ["padding: 48px", "padding: 48px " + capped("48px")],
+    ["padding: 32px 16px", "padding: 32px 16px"],
+    ["padding: 32px 24px", "padding: 32px 24px"],
+    ["padding: 12px 48px 8px", "padding: 12px " + capped("48px") + " 8px"],
+    ["padding: 32px 12px 16px 36pt", "padding: 32px 12px 16px " + capped("36pt")],
+    ["padding-inline: 32pc 12px", "padding-inline: " + capped("32pc") + " 12px"],
+    ["padding-block: 70px", "padding-block: 70px"],
+    [
+      "padding: 1rem 10%; padding-left: calc(12px + 1rem)",
+      "padding: 1rem 10%; padding-left: calc(12px + 1rem)",
+    ],
+  ]) {
+    assert.equal(constrainMobilePadding(input, true), expected, input)
+    assert.equal(constrainMobilePadding(expected, true), expected, "can be applied twice")
+  }
 })
 
-test("function arguments and quoted strings cannot become padding components", () => {
-  assert.equal(paddingNeedsMobileFlush('content: "; padding: 80px;"'), false)
-  assert.equal(paddingNeedsMobileFlush("padding: 2px var(--pad, 8px) 60px 16px"), false)
-  assert.equal(paddingNeedsMobileFlush("padding: calc(100% - 2em) 48px"), true)
-  assert.equal(paddingNeedsMobileFlush("padding: 0 calc(10% + 38px)"), false)
-})
-
-test("mobile stylesheet marking skips nested rules and respects later identical selectors", () => {
+test("leaves the cascade and original selectors in place", () => {
   const css = [
-    '@import url("test;css");',
-    ".narrow, .wide { padding: 52px; }",
-    ".narrow { padding: 8px 12px }",
-    '@media screen { .a { content: "}"; } .skip { padding: 88px } }',
-    '.other { content: "{ "; padding-right: 25px }',
-    ".wide { padding-left: 32px }",
-    ".complex :is(.inner, .nested) { padding: 96px }",
+    '.wide[data-title="; padding: 100px"] { padding: 72px; padding-inline-start: 8px }',
+    "@media screen { table .wide { padding-right: 64px /* gap */ !important; padding-inline: 8px 12px } }",
+    ".wide { padding-inline-end: 42px; padding-left: 8px }",
   ].join("\n")
-  assert.deepEqual(mobileFlushSelectors(css), [".wide", ".other"])
+  assert.equal(
+    constrainMobilePadding(css),
+    css
+      .replace("padding: 72px", "padding: 72px " + capped("72px"))
+      .replace("padding-right: 64px", "padding-right: " + capped("64px"))
+      .replace("padding-inline-end: 42px", "padding-inline-end: " + capped("42px"))
+  )
 })
 
-test("inline image data, escapes and unfinished comments cannot leak declarations", () => {
+test("keeps strings, comments, custom property blocks, functions and image data intact", () => {
   const image = "data:image/png;base64," + "abcd".repeat(65536)
-  assert.deepEqual(
-    mobileFlushSelectors(
-      [
-        '.image { background: url("' + image + '"); padding-left: 36px }',
-        '.quote { content: "\\"; padding: 70px; }"; padding: 0 }',
-        ".escape { content: a\\;padding: 70px; }",
-        ".skip { background: url(x\\);padding: 80px;); padding: 2px }",
-        ".after { padding: 0 /* note */ 32px }",
-        "/* .broken { padding: 100px }",
-      ].join("\n")
-    ),
-    [".image", ".after"]
+  const css = [
+    '.image { background: url("' + image + '"); padding-left: 36px }',
+    '.quote { content: "\\"; padding: 70px; }"; padding: 0 }',
+    ".escape { content: a\\;padding: 70px; }",
+    ".skip { background: url(x\\);padding: 80px;); padding: 2px; --block: {padding: 44px;} }",
+    ".after { padding: 0 /* note */ 32px ! important }",
+    "/* .broken { padding: 100px }",
+  ].join("\n")
+  assert.equal(
+    constrainMobilePadding(css),
+    css
+      .replace("padding-left: 36px", "padding-left: " + capped("36px"))
+      .replace("/* note */ 32px", "/* note */ " + capped("32px"))
   )
-  assert.equal(paddingNeedsMobileFlush("padding: 30px; /* padding: 0"), true)
-  assert.equal(paddingNeedsMobileFlush("padding: var(--x, calc(1px + 10%)) 40px"), true)
+  assert.equal(
+    constrainMobilePadding("padding: 30px; /* padding: 0", true),
+    "padding: 30px " + capped("30px") + "; /* padding: 0"
+  )
 })

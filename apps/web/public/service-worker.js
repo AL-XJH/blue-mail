@@ -1,14 +1,14 @@
 // 修改静态离线壳时递增版本并更新对应的完整性摘要（pwa-shell.test.tsx 校验）。
 const cachePrefix = "blue-mail-offline-"
-const cacheName = cachePrefix + "v6"
+const cacheName = cachePrefix + "v7"
 // 只预缓存完整性校验通过的静态资源。
 const shell = new Map([
   ["/apple-touch-icon.png", "sha256-N6d/FLTUr81Rk6+PuEMCwnWQCrppxRre6U2fZgl5+b8="],
   ["/icon-192.png", "sha256-8JkhdCnwkgioHznuUcMX+JLvBjX/OqGRUwZOtpLWTcU="],
   ["/icon-512.png", "sha256-Lu6YntZdqrnmwG9BzbeHehZdAeMqzWy6esH7r6ios5M="],
-  ["/manifest.webmanifest", "sha256-xl+WsDdq+utJuUjMf5YDl++FeCTbbL/ZPh7bgRApBPA="],
+  ["/manifest.webmanifest", "sha256-3Ut27PXuSQ9veDs0mWFiuoOfI2TfMhzuk+Xqr0CzmZ0="],
   ["/maskable-512.png", "sha256-n0YaAUYqUqupr6B7/8FRLgyIpAjcVsucTDUiQsTnVwA="],
-  ["/offline.html", "sha256-GvJgxMk52l/rhb3HHQEFOKIfviPR8Pm3yYlJ7De57eY="],
+  ["/offline.html", "sha256-6ovEG/VjOtnSRqOxadFBPfcFOEsDjj+IOUAegq39igE="],
   ["/offline.js", "sha256-SdVqrqpG7ov/YtNAwpBy8hAIULQRQkW1haow2w5bGRA="],
   ["/pwa-192.png", "sha256-8JkhdCnwkgioHznuUcMX+JLvBjX/OqGRUwZOtpLWTcU="],
   ["/pwa-512.png", "sha256-Lu6YntZdqrnmwG9BzbeHehZdAeMqzWy6esH7r6ios5M="],
@@ -113,7 +113,7 @@ function offlinePage() {
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>暂时无法连接 · BlueMail</title>
+  <title>暂时无法连接 · LapisMail</title>
   <style>
     :root {
       color-scheme: light dark;
@@ -123,10 +123,10 @@ function offlinePage() {
       --text: #182235;
       --muted: #4e5c72;
       --border: #d7deea;
-      --accent: #1d56d3;
-      --accent-hover: #1746ad;
+      --accent: #293bc7;
+      --accent-hover: #2332a9;
       --on-accent: #fff;
-      --accent-soft: #ecf2ff;
+      --accent-soft: #eceeff;
       --shadow: 0 12px 32px -20px #18284f59;
     }
     @media (prefers-color-scheme: dark) {
@@ -136,10 +136,10 @@ function offlinePage() {
         --text: #f3f5fa;
         --muted: #b0bace;
         --border: #3a455b;
-        --accent: #93b4ff;
-        --accent-hover: #b4ccff;
+        --accent: #8e9bfa;
+        --accent-hover: #b0b9ff;
         --on-accent: #111d38;
-        --accent-soft: #242f49;
+        --accent-soft: #1f2447;
         --shadow: 0 16px 32px -18px #000b;
       }
     }

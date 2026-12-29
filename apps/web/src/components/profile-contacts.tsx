@@ -715,7 +715,7 @@ function ExportContacts({
       const url = URL.createObjectURL(file)
       window.setTimeout(() => URL.revokeObjectURL(url), 30_000)
       link.href = url
-      link.download = "blue-mail-contacts.vcf"
+      link.download = "LapisMail-contacts.vcf"
       link.click()
       review(false)
     } catch {

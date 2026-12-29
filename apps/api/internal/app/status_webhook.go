@@ -277,7 +277,7 @@ func (a *App) deliverStatusWebhook(ctx context.Context, item statusWebhookOutbox
 		return fmt.Errorf("%w: failed to create status webhook request", errStatusWebhookNotSent)
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", "BlueMail-Webhook/1.0")
+	req.Header.Set("User-Agent", ProductName+"-Webhook/1.0")
 	req.Header.Set("X-BlueMail-Webhook-Id", item.id)
 	req.Header.Set("X-BlueMail-Timestamp", timestamp)
 	req.Header.Set("X-BlueMail-Signature", "sha256="+hex.EncodeToString(mac.Sum(nil)))

@@ -107,7 +107,9 @@ const pendingSnoozeUID int64 = -1
 // Never adopt a pre-existing custom folder, which could be shared with
 // someone else. A user rename leaves existing reminders tied to their ID.
 func (a *App) snoozeFolder(ctx context.Context, tx *sql.Tx, s *snoozeInfo) error {
-	for _, name := range []string{"Snoozed", "Snoozed (Blue Mail)"} {
+	const legacyName = "Snoozed (Blue Mail)"
+	var availableName string
+	for _, name := range []string{"Snoozed", "Snoozed (" + ProductName + ")", legacyName} {
 		var mirror bool
 		err := tx.QueryRowContext(ctx, `SELECT id,name,EXISTS(SELECT 1 FROM external_imap_folder_states fs WHERE fs.local_folder_id=f.id)
 		 FROM folders f WHERE mailbox_id=? AND lower(name)=lower(?)`, s.MailboxID, name).Scan(&s.FolderID, &s.Folder, &mirror)
@@ -120,17 +122,23 @@ func (a *App) snoozeFolder(ctx context.Context, tx *sql.Tx, s *snoozeInfo) error
 		if !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
-		validity, err := a.folderUIDValidity(ctx, tx)
-		if err != nil {
-			return err
+		// Reuse a legacy system folder by ID without renaming its IMAP path.
+		if availableName == "" && name != legacyName {
+			availableName = name
 		}
-		s.FolderID, s.Folder = newID("snz"), name
-		_, err = tx.ExecContext(ctx, `INSERT INTO folders(id,mailbox_id,name,role,sort_order,uid_validity,created_at)
-		 SELECT ?,?,?,'snoozed',MAX(?,COALESCE(MAX(sort_order),0))+1,?,? FROM folders WHERE mailbox_id=?`,
-			s.FolderID, s.MailboxID, name, customFolderDefaultSortOrderBase, validity, s.SnoozedAt, s.MailboxID)
+	}
+	if availableName == "" {
+		return errSnoozeFolder
+	}
+	validity, err := a.folderUIDValidity(ctx, tx)
+	if err != nil {
 		return err
 	}
-	return errSnoozeFolder
+	s.FolderID, s.Folder = newID("snz"), availableName
+	_, err = tx.ExecContext(ctx, `INSERT INTO folders(id,mailbox_id,name,role,sort_order,uid_validity,created_at)
+		 SELECT ?,?,?,'snoozed',MAX(?,COALESCE(MAX(sort_order),0))+1,?,? FROM folders WHERE mailbox_id=?`,
+		s.FolderID, s.MailboxID, s.Folder, customFolderDefaultSortOrderBase, validity, s.SnoozedAt, s.MailboxID)
+	return err
 }
 
 func snoozeSourceAllowed(name, role string) bool {

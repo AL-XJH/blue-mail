@@ -152,7 +152,7 @@ test("history restores without changes leave root attributes untouched and recon
     )
   await restore()
   assert.deepEqual(changes, [])
-  assert.equal(button("海蓝").getAttribute("aria-pressed"), "true")
+  assert.equal(button("群青").getAttribute("aria-pressed"), "true")
   storage.setItem("blue-mail:appearance", "matcha:classic")
   await restore()
   assert.equal(html.dataset.palette, "matcha")
@@ -357,7 +357,7 @@ test("keyboard users can traverse palette rows and styles without tabbing throug
       2
     )
   }
-  button("海蓝").focus()
+  button("群青").focus()
   assert.equal(await press("ArrowDown"), true)
   check("琥珀")
   await press("ArrowRight")
@@ -365,7 +365,7 @@ test("keyboard users can traverse palette rows and styles without tabbing throug
   await press("ArrowUp")
   check("抹茶")
   await press("Home")
-  check("海蓝")
+  check("群青")
   await press("ArrowLeft")
   check("石墨")
   for (const options of [{ ctrlKey: true }, { altKey: true }, { isComposing: true }]) {

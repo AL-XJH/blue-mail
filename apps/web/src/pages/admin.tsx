@@ -1,3 +1,4 @@
+import { StartupReady } from "@/components/route-startup"
 import { AdminLayout } from "@/components/admin-layout"
 import { dnsStatusLabel } from "@/lib/diagnostic-messages"
 import { uiText, useLanguage as useUiLanguage } from "@/lib/language"
@@ -6,7 +7,7 @@ import { useSearchParams } from "react-router-dom"
 import { useSectionQuery } from "@/hooks/use-section-query"
 import {
   ArrowRight,
-  CheckCircle2,
+  CircleCheck,
   Circle,
   ListChecks,
   Activity,
@@ -221,6 +222,22 @@ export function AdminPage() {
             </>
           )}
           <React.Suspense fallback={<ListSkeleton />}>
+            {/* Sections with their own queries release the startup screen themselves. */}
+            {!["messages", "sendAudit", "deliveryQueue", "domainCertificate", "backups"].includes(
+              section
+            ) && (
+              <StartupReady
+                waiting={
+                  (section === "overview" && overviewQueries.some((query) => query.isLoading)) ||
+                  (section === "users" && users.isLoading) ||
+                  (section === "domains" && domains.isLoading) ||
+                  (section === "mailboxes" && mailboxes.isLoading) ||
+                  (section === "aliases" && aliases.isLoading) ||
+                  (section === "permissionGroups" && permissionGroups.isLoading) ||
+                  (section === "settings" && settings.isLoading)
+                }
+              />
+            )}
             {section === "users" && canUsersView && (
               <UsersSection
                 users={users.data?.items || []}
@@ -349,7 +366,7 @@ function OverviewSection({
                 onClick={() => onSectionChange(item.section)}
               >
                 {item.done ? (
-                  <CheckCircle2 className="h-4 w-4 shrink-0 fill-success-soft text-success-strong" />
+                  <CircleCheck className="h-4 w-4 shrink-0 text-success-strong" />
                 ) : (
                   <Circle className="h-4 w-4 shrink-0 text-muted-foreground" />
                 )}

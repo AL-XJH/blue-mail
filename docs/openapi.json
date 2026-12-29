@@ -1,7 +1,7 @@
 {
   "openapi": "3.1.0",
   "info": {
-    "title": "BlueMail Email Open API",
+    "title": "LapisMail Open API",
     "version": "1.0.0",
     "description": "Versioned integration API. The /api/open compatibility aliases cover bearer-token operations. Delivery events use signed requests at /api/open/v1/delivery-events only."
   },

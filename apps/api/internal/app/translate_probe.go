@@ -9,7 +9,7 @@ import (
 )
 
 const (
-	translateProbeDefaultText = "Hello, this is a translation test from BlueMail."
+	translateProbeDefaultText = "Hello, this is a translation test from " + ProductName + "."
 	translateProbeMaxRunes    = 500
 )
 

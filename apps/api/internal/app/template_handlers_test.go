@@ -38,7 +38,7 @@ func TestMailTemplateMissingSMTPUsesCompactLayout(t *testing.T) {
 		t.Fatal(err)
 	}
 	msg := deliverSMTPTestMail(t, a, client, "recipient@example.test")
-	if msg.Subject != "BlueMail Email SMTP 测试" || msg.BodyText != "这是一封 SMTP 测试邮件。" {
+	if msg.Subject != "LapisMail SMTP 测试" || msg.BodyText != "这是一封 SMTP 测试邮件。" {
 		t.Fatal("unexpected fallback content")
 	}
 	if !strings.Contains(msg.BodyHTML, "bm-card") || !strings.Contains(msg.BodyHTML, msg.BodyText) ||
@@ -118,7 +118,7 @@ func TestMailTemplateNoticesWithoutStylesheet(t *testing.T) {
 				t.Fatal("notice branding should work with images blocked")
 			}
 		}
-		if brand != "BlueMail Email" || title == "" || !strings.Contains(base.Subject, title) {
+		if brand != "LapisMail" || title == "" || !strings.Contains(base.Subject, title) || !strings.Contains(inline, "#3730a3") {
 			t.Fatalf("%s lost the accessible wordmark or heading", base.Key)
 		}
 		if base.Key == "welcome" {
@@ -207,14 +207,15 @@ func TestMailTemplateLegacyLayoutPreservesRevisionsAndCustomizations(t *testing.
 	}
 	for _, base := range defaultMailTemplates() {
 		old := base
+		old.Subject = strings.Replace(base.Subject, "LapisMail", "BlueMail Email", 1)
 		old.BodyHTML = legacy[base.Key]
 		view := templateView(old)
-		if view.Revision != hashToken(jsonEncode(old)) || view.Customized || view.BodyHTML != base.BodyHTML {
+		if view.Revision != hashToken(jsonEncode(old)) || view.Customized || view.Subject != base.Subject || view.BodyHTML != base.BodyHTML {
 			t.Fatalf("unexpected legacy view for %s", base.Key)
 		}
 		data := templateRenderData{To: "a&b@example.test"}
 		rendered := renderMailTemplate(old, data)
-		if rendered.HTML != renderMailTemplate(base, data).HTML {
+		if rendered.Subject != base.Subject || rendered.HTML != renderMailTemplate(base, data).HTML {
 			t.Fatalf("legacy layout used for %s", base.Key)
 		}
 		if base.Key == smtpTestTemplateKey && !strings.Contains(rendered.HTML, "a&amp;b@example.test") {
@@ -233,7 +234,7 @@ func TestMailTemplateLegacyLayoutPreservesRevisionsAndCustomizations(t *testing.
 				custom.BodyHTML += "!"
 			}
 			view := templateView(custom)
-			if !view.Customized || view.BodyHTML != custom.BodyHTML || strings.Contains(renderMailTemplate(custom, data).HTML, "bm-notice") {
+			if !view.Customized || view.Subject != custom.Subject || view.BodyHTML != custom.BodyHTML || strings.Contains(renderMailTemplate(custom, data).HTML, "bm-notice") {
 				t.Fatalf("custom %s ignored for %s", field, base.Key)
 			}
 		}
@@ -252,7 +253,7 @@ func TestMailTemplateSingleFormatAlternatives(t *testing.T) {
 			name:     "aligned plain report",
 			text:     "{{to}}\r\n\r\nPlan    10\r\nMail    20\r</p><img src=x>",
 			wantText: to + "\r\n\r\nPlan    10\r\nMail    20\r</p><img src=x>",
-			wantHTML: []string{"monospace", "pre-wrap", to + "<br><br>Plan    10<br>Mail    20<br>&lt;/p&gt;&lt;img src=x&gt;"},
+			wantHTML: []string{"monospace", "pre-wrap", to + "<br><br><span ", ">Plan    10<br>Mail    20</span><br>&lt;/p&gt;&lt;img src=x&gt;"},
 		},
 		{
 			name:     "right to left prose",
@@ -288,6 +289,10 @@ func TestMailTemplateSingleFormatAlternatives(t *testing.T) {
 				t.Fatalf("unexpected preview text %q or unsanitized HTML", preview.BodyText)
 			}
 			if tc.rich == "" {
+				text := strings.NewReplacer("\r\n", "\n", "\r", "\n").Replace(preview.BodyText)
+				if got, want := mailHTMLText(preview.BodyHTML, false), normalizePlainBody(text); got != want {
+					t.Fatalf("generated HTML text %q, want %q", got, want)
+				}
 				for _, want := range []string{`<body class="bm-plain"`, "color-scheme: light dark", "unicode-bidi: plaintext", "overflow-wrap: anywhere"} {
 					if !strings.Contains(preview.BodyHTML, want) {
 						t.Fatalf("generated alternative lost %q after sanitization", want)
@@ -416,7 +421,7 @@ func TestMailTemplatePreviewSavedDraftAndDefault(t *testing.T) {
 	if status := client.do("POST", preview, map[string]any{"to": to, "draft": draft}, &out); status != 200 || out.Subject != "hello "+to || out.BodyText != a.config().AdminEmail+" & "+to || strings.Contains(out.BodyHTML, "bad") || !strings.Contains(out.BodyHTML, "dev&amp;ops@example.org") {
 		t.Fatal(status, out)
 	}
-	if status := client.do("POST", preview, map[string]bool{"defaults": true}, &out); status != 200 || out.Subject != "BlueMail Email SMTP 测试" || strings.Contains(out.BodyText, "{{") {
+	if status := client.do("POST", preview, map[string]bool{"defaults": true}, &out); status != 200 || out.Subject != "LapisMail SMTP 测试" || strings.Contains(out.BodyText, "{{") {
 		t.Fatal(status, out)
 	}
 	for _, req := range []map[string]any{{"draft": draft, "defaults": true}, {"draft": map[string]string{"subject": "unsafe", "bodyHtml": "<script>x</script>"}}, {"to": "not-email"}, {"to": "one@example.org\r\nBcc: two@example.org"}, {"smtpPassword": "unknown"}} {

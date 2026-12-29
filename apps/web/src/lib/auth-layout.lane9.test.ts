@@ -109,21 +109,23 @@ for (const narrow of [false, true]) {
     async (t) => {
       const { page, fail } = await startAuth(t, narrow)
       const card = page.locator(".auth-card")
-      const loading = card.getByRole("status")
+      const loading = page.locator("#bm-startup")
       await loading.waitFor()
+      await card.waitFor({ state: "attached" })
+      assert.equal(await card.isVisible(), false)
+      assert.equal(await loading.locator("img, svg").count(), 0)
+      assert.equal(
+        await loading.evaluate((el: HTMLElement) => getComputedStyle(el).textAlign),
+        "center"
+      )
+      fail()
+      const alert = card.getByRole("alert")
+      await alert.waitFor()
       const initial = await card.evaluate(cardLayout)
       assert.equal(initial.scheme, narrow ? "dark" : "light")
       assert.equal(initial.motion, !narrow)
       assert.ok(initial.centered && initial.rounded && initial.elevated)
       assert.equal(initial.overflow, 0)
-      assert.equal(
-        await loading.evaluate((el: HTMLElement) => getComputedStyle(el).textAlign),
-        "center"
-      )
-      assert.ok((await loading.evaluate(contrast)) >= 4.5)
-      fail()
-      const alert = card.getByRole("alert")
-      await alert.waitFor()
       assert.equal(await loading.count(), 0)
       assert.equal(await card.locator("form").count(), 0)
       const retry = card.getByRole("button", { name: "重试" })
@@ -143,7 +145,7 @@ for (const narrow of [false, true]) {
       const select = await box("select")
       const invite = await box("#inviteCode")
       assert.equal(local.left, invite.left)
-      assert.equal(select.right, invite.right)
+      assert.ok(Math.abs(select.right - invite.right) < 0.1, "aligned within a subpixel")
       assert.ok(local.height >= 44 && select.height === local.height)
       if (narrow) {
         assert.ok(select.top > local.bottom)

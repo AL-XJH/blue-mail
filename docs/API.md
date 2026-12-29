@@ -1,6 +1,6 @@
-# BlueMail Email API
+# LapisMail API
 
-BlueMail Email exposes versioned integration APIs under `/api/open/v1`. The original `/api/open` paths remain compatibility aliases.
+LapisMail exposes versioned integration APIs under `/api/open/v1`. The original `/api/open` paths remain compatibility aliases.
 
 这些接口用于外部系统集成，稳定版本入口为 `/api/open/v1`。原 `/api/open` 路径继续作为兼容别名。它们不是匿名公开接口，集成接口使用 API Token，投递事件回调使用签名且没有不带版本的别名。会话认证接口单独列出。
 
@@ -10,9 +10,9 @@ Machine-readable OpenAPI 3.1 contract: [`docs/openapi.json`](./openapi.json).
 
 ## Base URL
 
-All API endpoints are relative to your BlueMail Email instance:
+All API endpoints are relative to your LapisMail instance:
 
-所有接口地址都相对于你的 BlueMail Email 实例：
+所有接口地址都相对于你的 LapisMail 实例：
 
 ```
 https://your-instance.example.com
@@ -473,7 +473,7 @@ Content-Type: application/json
 
 **Owner resolution:**
 - If `userId` is provided, the mailbox is bound to that existing user (must be an active user).
-- Otherwise, if `ownerEmail` is provided, BlueMail Email looks up an active user with that email.
+- Otherwise, if `ownerEmail` is provided, LapisMail looks up an active user with that email.
 - If `ownerEmail` is omitted, the mailbox address is used as the owner email.
 - Creating a new owner requires `admin.users.create`. An existing owner retains their mailbox password.
 
@@ -815,6 +815,18 @@ Outbound requests include `X-BlueMail-Webhook-Id`, `X-BlueMail-Timestamp`, and `
 The target must be a public HTTPS URL by default. Redirects, URL credentials, loopback, private, link-local, and unspecified addresses are rejected. `BLUE_MAIL_STATUS_WEBHOOK_ALLOW_PRIVATE_HOSTS=true` relaxes this for explicitly trusted private deployments and also permits HTTP.
 
 目标地址默认必须是公网 HTTPS。重定向、URL 用户信息、loopback、私网、链路本地和未指定地址都会被拒绝。只有明确可信的私有部署才应设置 `BLUE_MAIL_STATUS_WEBHOOK_ALLOW_PRIVATE_HOSTS=true`；开启后也允许 HTTP。
+
+## Webmail Settings and Mail Stats / Webmail 设置与邮箱统计
+
+前端内置接口仍使用原路径与字段名。
+
+| 接口 | 契约 |
+| --- | --- |
+| `GET /api/public/settings`、`GET /api/admin/settings` | 默认 `siteTitle` 为 `LapisMail`，默认主题 ID 为 `ultramarine`。旧配置中的 `blue` 读取时映射为 `ultramarine`，管理设置写入仍接受 `blue`。同一请求的 `availableThemes` 不能同时包含两个别名。 |
+| `GET /api/me/stats/summary` | 提供总数、未读、星标、存储与配额，供个人概览及邮件页复用。 |
+| `GET /api/me/stats` | 同一范围的公共计数与轻量接口口径一致，另有附件、邮件拦截计数 `autoSpamCount` 和文件夹明细 `byFolder`。省略 `mailboxId` 时按 `(folder, role)` 合并文件夹行，累加邮件数、未读数和字节数。 |
+
+统计请求需要登录及原有统计权限。指定 `mailboxId` 时仅返回指定自有邮箱的统计。对于相同邮箱范围和数据状态，选择一种响应作为公共计数的来源，避免重复展示或相加。
 
 ## Webmail Message Threads / Webmail 邮件会话
 

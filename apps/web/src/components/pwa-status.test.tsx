@@ -187,7 +187,7 @@ test("development and insecure origins retain offline status without PWA side ef
   assert.equal(document.head.querySelector('link[rel="manifest"]'), null)
 })
 
-const banner = () => document.querySelector('section[aria-label="安装 Blue Mail"]')
+const banner = () => document.querySelector('section[aria-label="安装 LapisMail"]')
 
 async function invite(outcome = "accepted", prompt = async () => {}) {
   const event = Object.assign(new Event("beforeinstallprompt", { cancelable: true }), {

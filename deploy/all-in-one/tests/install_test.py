@@ -18,6 +18,7 @@ class InstallTest(unittest.TestCase):
         self.install = self.root / "instance"
         self.stub("docker", """case "$1 $2" in
   'compose ps') echo container-id ;;
+  'port container-id') awk -F= '/^BLUE_MAIL_HTTP_PORT=/ { print "0.0.0.0:" $2; exit }' .env ;;
   'inspect --format') [ "$4" = container-id ] || exit 1
     echo "${TEST_HEALTH:-healthy}" ;;
 esac""")
@@ -82,6 +83,7 @@ esac""")
             (self.root / cmd).symlink_to("/usr/bin/" + cmd)
         result = self.run_script(PATH=str(self.root))
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue("已跳过宿主 HTTP 检查" in result.stdout)
 
     def test_default_url_uses_route_source_with_or_without_gateway(self):
         self.stub("hostname", "echo '2001:db8::5 192.0.2.12'")

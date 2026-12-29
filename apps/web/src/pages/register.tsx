@@ -1,3 +1,4 @@
+import { StartupReady } from "@/components/route-startup"
 import { NewPasswordInput } from "@/components/new-password-input"
 import { ApiError, errorMessage } from "@/lib/ui-errors"
 import { uiText, useLanguage as useUiLanguage } from "@/lib/language"
@@ -11,7 +12,7 @@ import { useRetryAfter } from "@/hooks/use-retry-after"
 import { useMe } from "@/hooks/use-me"
 import { credentialMutationOptions, useAuthSubmission } from "@/lib/auth-session"
 import { PENDING_REGISTRATION_KEY } from "@/lib/query-cache"
-import { DEFAULT_SITE_TITLE } from "@/lib/constants"
+import { displaySiteTitle } from "@/lib/constants"
 import { AuthShell, AuthSpinner } from "@/components/auth-shell"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -220,7 +221,7 @@ export function RegisterPage() {
     !publicSettings.data.inviteRegistrationEnabled
   return (
     <AuthShell
-      siteTitle={publicSettings.data?.siteTitle || DEFAULT_SITE_TITLE}
+      siteTitle={displaySiteTitle(publicSettings.data?.siteTitle)}
       icon={<UserPlus className="h-4 w-4" />}
       heading={linuxDoRegistration ? uiText("补全 Linux.do 注册信息") : uiText("注册账号")}
       footer={
@@ -240,6 +241,13 @@ export function RegisterPage() {
       }
     >
       {/* 必须先确定注册方式、可用域名与验证码开关，加载失败不能当成无域名。 */}
+      <StartupReady
+        waiting={
+          (!me.isUnauthorized && !me.isError && !me.isFetchedAfterMount && !me.isPaused) ||
+          publicSettings.isLoading ||
+          (linuxDoRegistration && pendingLinuxDo.isLoading)
+        }
+      />
       {publicSettings.isPending ? (
         <RegistrationLoading message={uiText("正在加载注册设置…")} />
       ) : !publicSettings.data ? (

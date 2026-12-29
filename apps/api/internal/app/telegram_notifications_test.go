@@ -53,6 +53,9 @@ func TestTelegramSettingsEncryptsTokenAndSupportsTestDelivery(t *testing.T) {
 	var mu sync.Mutex
 	requests := []map[string]any{}
 	telegram := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.UserAgent(); got != "LapisMail-Telegram/1.0" {
+			t.Errorf("unexpected Telegram User-Agent %q", got)
+		}
 		w.Header().Set("Content-Type", "application/json")
 		if strings.HasSuffix(r.URL.Path, "/setWebhook") || strings.HasSuffix(r.URL.Path, "/setChatMenuButton") {
 			_, _ = io.WriteString(w, `{"ok":true,"result":true}`)
@@ -125,7 +128,7 @@ func TestTelegramSettingsEncryptsTokenAndSupportsTestDelivery(t *testing.T) {
 	if len(requests) != 3 {
 		t.Fatalf("Telegram request count=%d, want 3", len(requests))
 	}
-	if requests[2]["chat_id"] != "@blue_mail_channel" || !strings.Contains(requests[2]["text"].(string), "测试成功") {
+	if requests[2]["chat_id"] != "@blue_mail_channel" || requests[2]["text"] != "LapisMail Telegram 通知测试成功。" {
 		t.Fatalf("test request=%v", requests[2])
 	}
 }

@@ -1,9 +1,10 @@
+import { RouteLoading } from "@/components/route-startup"
 import React from "react"
 import { Navigate, useLocation } from "react-router-dom"
 import { useMe } from "@/hooks/use-me"
 import { hasAdminAccess } from "@/lib/permissions"
 import { ApiError, errorMessage } from "@/lib/ui-errors"
-import { AuthError, AuthLoading } from "@/components/auth-states"
+import { AuthError } from "@/components/auth-states"
 
 export function AdminOnly({ children }: { children: React.ReactNode }) {
   const me = useMe()
@@ -16,7 +17,7 @@ export function AdminOnly({ children }: { children: React.ReactNode }) {
   )
     return <AuthError message={errorMessage(me.error)} onRetry={() => void me.refetch()} />
   // data 为空即仍在等本次 /api/me（未登录时由外层 AuthGuard 处理）。
-  if (!me.data && !me.isUnauthorized && !me.isError) return <AuthLoading />
+  if (!me.data && !me.isUnauthorized && !me.isError) return <RouteLoading />
   if (!me.data?.user)
     return (
       <Navigate

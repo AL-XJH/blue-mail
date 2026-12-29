@@ -154,8 +154,10 @@ for (const dark of [false, true]) {
       const main = page.getByRole("main")
       const text = (name: string) => main.getByText(name, { exact: true })
       const button = (name: string) => main.getByRole("button", { name, exact: true })
-      const busy = button("刷新中...")
-      await busy.waitFor()
+      const busy = page.locator("main button").filter({ hasText: "刷新中..." })
+      await busy.waitFor({ state: "attached" })
+      assert.ok(await page.locator("#bm-startup").isVisible())
+      assert.equal(await busy.isVisible(), false)
       assert.equal(await busy.isDisabled(), true)
       assert.equal(
         await page.evaluate(() => getComputedStyle(document.documentElement).colorScheme),
@@ -167,14 +169,17 @@ for (const dark of [false, true]) {
           svg.getAnimations().some((a) => a.effect?.getComputedTiming().iterations === Infinity)
         )
       assert.equal(spinning, !dark)
-      // The skeleton announces its state via sr-only text. Measure the visible
-      // pagination control directly below the results in both states.
-      await main
+      // The first page is laid out behind the startup screen.
+      await page
+        .locator("main")
         .locator('[role="status"][aria-busy="true"]')
         .filter({ hasText: "加载中..." })
-        .waitFor()
+        .waitFor({ state: "attached" })
       await page.evaluate(() => document.fonts.ready)
-      const loading = await button("上一页").boundingBox()
+      const loading = await page
+        .locator("main button")
+        .filter({ hasText: "上一页" })
+        .evaluate((el: Element) => el.getBoundingClientRect().toJSON())
       release()
       await text("暂无队列任务").waitFor()
       const empty = await button("上一页").boundingBox()

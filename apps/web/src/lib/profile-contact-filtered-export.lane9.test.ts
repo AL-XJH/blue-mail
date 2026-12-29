@@ -122,7 +122,7 @@ test(
       const downloaded = page.waitForEvent("download")
       await dialog.getByRole("button", { name: "下载 vCard (.vcf)" }).click()
       const file = await downloaded
-      assert.equal(file.suggestedFilename(), "blue-mail-contacts.vcf")
+      assert.equal(file.suggestedFilename(), "LapisMail-contacts.vcf")
       const chunks: Buffer[] = []
       for await (const chunk of await file.createReadStream()) chunks.push(chunk)
       await dialog.waitFor({ state: "hidden" })

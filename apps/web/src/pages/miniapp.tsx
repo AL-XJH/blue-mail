@@ -1,3 +1,4 @@
+import { StartupReady } from "@/components/route-startup"
 import {
   type ComponentProps,
   lazy,
@@ -21,8 +22,8 @@ import {
   LoaderCircle,
   MailWarning,
   Paperclip,
-  PenLine,
-  RefreshCw,
+  PencilLine,
+  RefreshCcw,
   Search,
   Send,
   Star,
@@ -278,9 +279,7 @@ const MiniAppMessageRow = memo(function MiniAppMessageRow({
               <span className={message.isRead ? "truncate font-medium" : "truncate font-semibold"}>
                 {sender}
               </span>
-              {message.isStarred ? (
-                <Star className="size-3 shrink-0 fill-[hsl(var(--star))] text-warning-strong" />
-              ) : null}
+              {message.isStarred ? <Star className="size-3 shrink-0 mail-star-active" /> : null}
             </span>
             <span className="shrink-0 text-xs tabular-nums text-muted-foreground">
               {formatStamp(message.receivedAt || message.sentAt)}
@@ -360,6 +359,7 @@ export function MiniAppPage() {
 function MiniAppError({ error, retry }: { error: string; retry: () => void }) {
   return (
     <div className="flex min-h-dvh items-center justify-center bg-background px-4">
+      <StartupReady />
       <div
         role="alert"
         className="auth-card w-full min-w-0 max-w-sm rounded-lg border border-border/80 bg-card p-6 text-center"
@@ -1057,6 +1057,7 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
       // 优先用客户端注入的稳定视口高度，老客户端退回 100dvh。
       style={{ height: "var(--tg-viewport-stable-height, 100dvh)" }}
     >
+      <StartupReady waiting={listActivity === "initial"} />
       <header className="z-10 shrink-0 border-b border-border/80 bg-card pt-[max(env(safe-area-inset-top),var(--tg-content-safe-area-inset-top,0px))] shadow-[var(--control-shadow)]">
         <div className="flex items-center gap-2.5 px-3 py-2.5">
           {view.kind !== "list" ? (
@@ -1133,7 +1134,7 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
                 onClick={() => void loadMessages(mailboxId, folder, "refresh")}
                 aria-label={uiText("刷新")}
               >
-                <RefreshCw
+                <RefreshCcw
                   className={refreshSpin ? "size-3.5 motion-safe:animate-spin" : "size-3.5"}
                 />
               </Button>
@@ -1343,19 +1344,13 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
                     type="button"
                     variant="outline"
                     size="icon"
-                    className="size-10 shrink-0"
+                    className="size-10 shrink-0 text-muted-foreground mail-star-hover"
                     disabled={starring.has(open.id) || !canOrganize}
                     onClick={() => void toggleStar(open)}
                     aria-label={uiText("星标")}
                     aria-pressed={open.isStarred}
                   >
-                    <Star
-                      className={
-                        open.isStarred
-                          ? "size-4 fill-[hsl(var(--star))] text-warning-strong"
-                          : "size-4 text-muted-foreground"
-                      }
-                    />
+                    <Star className={open.isStarred ? "size-4 mail-star-active" : "size-4"} />
                   </Button>
                 </div>
                 <div className="mt-3 flex items-center gap-2">
@@ -1533,7 +1528,7 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
             className="h-11 w-full gap-2 bg-brand-strong text-base font-semibold text-background hover:bg-brand-strong/90 active:bg-brand-strong/90"
             onClick={() => startCompose()}
           >
-            <PenLine className="size-4" /> {uiText("写信")}
+            <PencilLine className="size-4" /> {uiText("写信")}
           </Button>
         </div>
       ) : null}

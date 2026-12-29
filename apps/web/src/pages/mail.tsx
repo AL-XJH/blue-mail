@@ -1,3 +1,4 @@
+import { StartupReady } from "@/components/route-startup"
 import {
   uiMessage,
   type UiText,
@@ -40,7 +41,6 @@ import {
   Moon,
   PanelLeftClose,
   PanelLeftOpen,
-  Pencil,
   PencilLine,
   Reply,
   ReplyAll,
@@ -308,9 +308,9 @@ const folderIcons: Record<string, React.ReactNode> = {
   sent: <Send className="h-4 w-4" />,
   已发送: <Send className="h-4 w-4" />,
   已发邮件: <Send className="h-4 w-4" />,
-  drafts: <Pencil className="h-4 w-4" />,
-  草稿: <Pencil className="h-4 w-4" />,
-  草稿箱: <Pencil className="h-4 w-4" />,
+  drafts: <PencilLine className="h-4 w-4" />,
+  草稿: <PencilLine className="h-4 w-4" />,
+  草稿箱: <PencilLine className="h-4 w-4" />,
   archive: <Archive className="h-4 w-4" />,
   存档: <Archive className="h-4 w-4" />,
   归档: <Archive className="h-4 w-4" />,
@@ -4544,7 +4544,7 @@ export function MailPage() {
       >
         <AccountHeader
           collapsed={sidebarCollapsed}
-          name={me.data?.user.displayName || selectedMailbox?.address || "BlueMail"}
+          name={me.data?.user.displayName || selectedMailbox?.address || "LapisMail"}
           email={me.data?.user.email || selectedMailbox?.address}
           avatarUrl={me.data?.user.avatarUrl}
           darkMode={darkMode}
@@ -5138,11 +5138,36 @@ export function MailPage() {
       <span className="hidden @xl/reader:inline">{uiText("下一封未读")}</span>
     </Button>
   )
+  // 受限共享视图要依靠目录确认可见范围。目录读取失败不能展示旧正文，
+  // 也不能把禁用的邮件查询显示成空文件夹。重试真正失败的依赖查询。
+  const lookupFailure = (() => {
+    if (mailboxList.isError && !hasMailboxes) return mailboxList
+    if (mailView === "external") {
+      if (publicSettings.isError) return publicSettings
+      if (externalImapEnabled && externalMailAccounts.isError) return externalMailAccounts
+      return
+    }
+    if (mailboxList.isError && !localMailboxReady) return mailboxList
+    if (sharedSelectionReady) return
+    if (mailView === "label" && labels.isError) return labels
+    if (folders.isError) return folders
+    if (labels.isError) return labels
+  })()
+  const startupPending =
+    !lookupFailure &&
+    canAccessMail &&
+    (mailboxList.isLoading ||
+      (canReadMail &&
+        (messageListLoading ||
+          (readerEnabled && detail.isLoading) ||
+          (mailView === "scheduled" && scheduledSends.isLoading) ||
+          (mailView === "sendQueue" && sendQueue.isLoading))))
   const normalMailRightPane = (
     <section className="h-full min-h-0">
       {!selectedId && <ReaderEmptyState text={uiText("选择一封邮件以查看详情")} />}
       {selectedId && (
         <React.Suspense fallback={<DetailSkeleton />}>
+          <StartupReady waiting={startupPending} />
           {detailFailure || (
             <DetailedMessageContent
               searchQuery={listSearchQuery}
@@ -5393,21 +5418,6 @@ export function MailPage() {
       />
     ) : null
 
-  // 受限共享视图要依靠目录确认可见范围。目录读取失败不能展示旧正文，
-  // 也不能把禁用的邮件查询显示成空文件夹。重试真正失败的依赖查询。
-  const lookupFailure = (() => {
-    if (mailboxList.isError && !hasMailboxes) return mailboxList
-    if (mailView === "external") {
-      if (publicSettings.isError) return publicSettings
-      if (externalImapEnabled && externalMailAccounts.isError) return externalMailAccounts
-      return
-    }
-    if (mailboxList.isError && !localMailboxReady) return mailboxList
-    if (sharedSelectionReady) return
-    if (mailView === "label" && labels.isError) return labels
-    if (folders.isError) return folders
-    if (labels.isError) return labels
-  })()
   const contentView = !canAccessMail ? (
     <PermissionEmptyState
       title={uiText("无邮箱前台权限")}
@@ -5584,7 +5594,6 @@ export function MailPage() {
       }
     : undefined
   const fallback = <MessageSkeleton compact={isMobile || displayMode === "compact"} />
-
   return (
     <div className="h-svh overflow-hidden bg-background">
       <SidebarProvider className="h-full min-h-0 w-full flex-col">
@@ -5638,7 +5647,10 @@ export function MailPage() {
               </header>
             )}
             <section className="flex min-h-0 flex-1 flex-col">
-              <React.Suspense fallback={fallback}>{contentView}</React.Suspense>
+              <React.Suspense fallback={fallback}>
+                <StartupReady waiting={startupPending} />
+                {contentView}
+              </React.Suspense>
             </section>
           </div>
         ) : (
@@ -5649,6 +5661,7 @@ export function MailPage() {
               onCollapseChange={setSidebarCollapsed}
               split={split}
               fallback={fallback}
+              startupPending={startupPending || (!!split && !taskView && !!selectedId)}
             >
               {contentView}
             </MailDesktop>

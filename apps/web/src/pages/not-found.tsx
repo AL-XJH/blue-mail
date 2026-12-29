@@ -1,3 +1,4 @@
+import { StartupReady } from "@/components/route-startup"
 import { uiText, useLanguage as useUiLanguage } from "@/lib/language"
 import { Link } from "react-router-dom"
 import { Button } from "@/components/ui/button"
@@ -8,6 +9,7 @@ export function NotFoundPage() {
 
   return (
     <div className="grid min-h-dvh place-items-center bg-muted/25 px-4 py-8">
+      <StartupReady />
       <div className="auth-card w-full min-w-0 max-w-sm rounded-lg border border-border/90 bg-card px-5 py-8 text-center sm:p-8">
         <div className="mb-5 flex justify-center">
           <div className="flex size-14 items-center justify-center rounded-lg border border-brand/20 bg-brand-soft">

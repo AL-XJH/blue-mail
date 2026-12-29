@@ -165,9 +165,7 @@ func New(cfg Config, logger *slog.Logger) (*App, error) {
 		return nil, err
 	}
 
-	if strings.TrimSpace(cfg.SiteTitle) == "" {
-		cfg.SiteTitle = "BlueMail Email"
-	}
+	cfg.SiteTitle = siteTitleOrDefault(cfg.SiteTitle)
 	// 规则「日期」条件的解释时区：容器里进程时区多为 UTC，不显式指定就会
 	// 把用户本地凌晨的邮件算到前一天。空值表示跟随进程时区。
 	if zone := strings.TrimSpace(cfg.RuleTimezone); zone == "" {
@@ -1028,6 +1026,7 @@ func (a *App) migrate(ctx context.Context) error {
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_spam_interceptions_mailbox_created ON spam_interceptions(mailbox_id, created_at)`,
 		`CREATE INDEX IF NOT EXISTS idx_spam_interceptions_user_created ON spam_interceptions(user_id, created_at)`,
+		`CREATE INDEX IF NOT EXISTS idx_spam_interceptions_user_mailbox ON spam_interceptions(user_id, mailbox_id)`,
 		`CREATE TABLE IF NOT EXISTS mail_labels (
 			id TEXT PRIMARY KEY,
 			mailbox_id TEXT NOT NULL REFERENCES mailboxes(id) ON DELETE CASCADE,
@@ -2419,7 +2418,7 @@ func (a *App) seed(ctx context.Context) error {
 		return errors.New("invalid admin email")
 	}
 	if _, err := a.db.ExecContext(ctx, `INSERT INTO users(id,email,display_name,role,password_hash,disabled,created_at,updated_at)
-		VALUES(?,?,?,?,?,?,?,?)`, userID, adminEmail, "BlueMail Admin", "admin", string(passwordHash), 0, now, now); err != nil {
+		VALUES(?,?,?,?,?,?,?,?)`, userID, adminEmail, ProductName+" Admin", "admin", string(passwordHash), 0, now, now); err != nil {
 		return err
 	}
 	a.log.Warn("created default administrator; change BLUE_MAIL_ADMIN_PASSWORD in production", "email", adminEmail)
@@ -2900,14 +2899,14 @@ body:has(> .bm-welcome:only-child) { background-color: transparent; }
   background-color: #fff;
   background-color: light-dark(#fff, #19263a);
   border: 1px solid #d7e2f0; border-color: light-dark(#d7e2f0, #3b506d);
-  border-top: .25rem solid #275cab;
-  border-top-color: light-dark(#275cab, #87b7fa);
+  border-top: .25rem solid #3730a3;
+  border-top-color: light-dark(#3730a3, #a5b4fc);
   border-radius: 1rem;
   box-shadow: 0 .5rem 1.5rem rgba(16, 42, 82, .09);
   box-shadow: 0 .5rem 1.5rem light-dark(rgba(16, 42, 82, .09), rgba(0, 0, 0, .23));
 }
 .bm-welcome-brand, .bm-welcome li::marker, .bm-welcome abbr {
-  color: #174c96; color: light-dark(#174c96, #bcd8ff); font-weight: 700;
+  color: #3730a3; color: light-dark(#3730a3, #c7d2fe); font-weight: 700;
 }
 .bm-welcome-brand {
   margin: 0 0 .75rem; display: flex; align-items: center; gap: .625rem;
@@ -2916,8 +2915,8 @@ body:has(> .bm-welcome:only-child) { background-color: transparent; }
 .bm-welcome-icon {
   position: relative; box-sizing: border-box; flex: 0 0 auto;
   width: 2rem; height: 2rem; border-radius: .625rem;
-  background-color: #e3edfb;
-  background-color: light-dark(#e3edfb, #233b60);
+  background-color: #e0e7ff;
+  background-color: light-dark(#e0e7ff, #312e5e);
 }
 .bm-welcome-icon::before, .bm-welcome-icon::after {
   content: ""; position: absolute; box-sizing: border-box; border: 2px solid;
@@ -2954,12 +2953,12 @@ body:has(> .bm-welcome:only-child) { background-color: transparent; }
   box-decoration-break: clone;
   text-decoration: underline dotted; text-underline-offset: .2em;
   cursor: help;
-  background-color: #e3edfb;
-  background-color: light-dark(#e3edfb, #233b60);
+  background-color: #e0e7ff;
+  background-color: light-dark(#e0e7ff, #312e5e);
 }
 </style></head><body>
 <div class="bm-welcome" lang="zh-CN"><div class="bm-welcome-card">
-  <p class="bm-welcome-brand" lang="en"><span class="bm-welcome-icon" aria-hidden="true"></span>BlueMail Email</p>
+  <p class="bm-welcome-brand" lang="en"><span class="bm-welcome-icon" aria-hidden="true"></span>` + ProductName + `</p>
   <h1><span lang="en">Webmail</span> <span>初始化完成</span></h1>
   <ol>
     <li>请尽快修改<strong>默认管理员密码。</strong></li>
@@ -2974,7 +2973,7 @@ func (a *App) seedWelcomeMessage(ctx context.Context, mailboxID string) error {
 		return err
 	}
 	now := a.now().UTC()
-	subject := "欢迎使用 BlueMail Email"
+	subject := "欢迎使用 " + ProductName
 	bodyText := "你的自建邮箱 Webmail 已经初始化完成。请尽快修改默认管理员密码，并配置 MX/SPF/DKIM/DMARC。"
 	bodyHTML := welcomeMessageHTML
 	if tpl, err := a.mailTemplate(ctx, "welcome"); err == nil {
@@ -2997,7 +2996,7 @@ func (a *App) seedWelcomeMessage(ctx context.Context, mailboxID string) error {
 		MessageID:  fmt.Sprintf("<%s@blue-mail.local>", newID("msg")),
 		Subject:    subject,
 		From:       "system@blue-mail.local",
-		FromName:   "BlueMail Email",
+		FromName:   ProductName,
 		To:         []string{a.config().AdminEmail},
 		SentAt:     now,
 		ReceivedAt: now,

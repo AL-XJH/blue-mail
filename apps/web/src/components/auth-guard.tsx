@@ -1,8 +1,9 @@
+import { RouteLoading } from "@/components/route-startup"
 import { REQUEST_TIMEOUT_MESSAGE, errorMessage } from "@/lib/ui-errors"
 import React from "react"
 import { Navigate, useLocation } from "react-router-dom"
 import { useMe } from "@/hooks/use-me"
-import { AuthLoading, AuthError } from "@/components/auth-states"
+import { AuthError } from "@/components/auth-states"
 import { REQUEST_TIMEOUT_MS } from "@/lib/api"
 
 export function AuthGuard({ children }: { children: React.ReactNode }) {
@@ -34,7 +35,7 @@ export function AuthGuard({ children }: { children: React.ReactNode }) {
 
   // 持久化缓存里的 ["me"] 会让 isLoading=false；必须等本次挂载后的
   // /api/me 返回，否则上一个账号的邮箱/邮件会在鉴权前先渲染出来。
-  if (waitingForMe && !waitTimedOut) return <AuthLoading />
+  if (waitingForMe && !waitTimedOut) return <RouteLoading />
   if (me.isUnauthorized) return redirectToLogin
   // 5xx、网络中断、JSON 解析失败等临时故障不能当成登出，给用户重试入口。
   if (me.isError || (waitTimedOut && !me.data))

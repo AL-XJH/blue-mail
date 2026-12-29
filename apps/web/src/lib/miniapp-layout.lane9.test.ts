@@ -212,7 +212,7 @@ test(
       })
     })
     await page.goto(new URL("tg#tgWebAppVersion=8.0&tgWebAppData=fixture-launch", base).href)
-    const booting = page.getByText("正在打开邮箱…", { exact: true })
+    const booting = page.locator("#bm-startup")
     await booting.waitFor()
     await page.waitForFunction(() => sessionStorage.getItem("web_app_set_background_color"))
     const chromeMatches = await page.evaluate(() => {
@@ -230,13 +230,11 @@ test(
       "dark"
     )
     assert.ok((await booting.evaluate(contrast)) >= 4.5, "launch label contrast")
-    const spinner = booting.locator("svg")
-    const reduced = await spinner.evaluate(motion)
-    assert.equal(reduced.repeats, "1")
-    assert.ok(reduced.duration < 0.001, "reduced-motion spinner ends within 1 ms")
-    await page.emulateMedia({ reducedMotion: "no-preference" })
-    assert.equal((await spinner.evaluate(motion)).repeats, "infinite")
-    await page.emulateMedia({ reducedMotion: "reduce" })
+    assert.equal(await booting.locator("img, svg").count(), 0)
+    assert.equal(
+      await booting.evaluate((el: Element) => getComputedStyle(el).animationName),
+      "none"
+    )
 
     await page.evaluate(() => {
       const receive = Reflect.get(window, "TelegramGameProxy_receiveEvent")
@@ -247,10 +245,14 @@ test(
     const header = page.getByRole("banner")
     const main = page.getByRole("main")
     const compose = page.getByRole("button", { name: "写信" })
-    await page.getByRole("heading", { name: "收件箱" }).waitFor()
-    const skeleton = main.locator(".skeleton-shimmer")
-    await skeleton.first().waitFor()
+    const skeleton = page.locator("main .skeleton-shimmer")
+    await skeleton.first().waitFor({ state: "attached" })
+    assert.ok(await booting.isVisible())
+    assert.equal(await skeleton.first().isVisible(), false)
     assert.ok((await skeleton.first().evaluate(motion)).duration < 0.001)
+    list.release()
+    await page.getByRole("heading", { name: "收件箱" }).waitFor()
+    assert.equal(await booting.count(), 0)
     const fixed = { header: await header.evaluate(bounds), compose: await compose.evaluate(bounds) }
     assert.ok(fixed.compose.height >= 44)
     assert.ok(600 - fixed.compose.bottom >= 24, "compose clears the host safe area")
@@ -271,7 +273,6 @@ test(
       fixed.compose,
       "unstable host height must not move the footer"
     )
-    list.release()
     const row = main.getByRole("button", { name: /QuarterlyDesignReview/ })
     await row.waitFor()
     await skeleton.first().waitFor({ state: "detached" })

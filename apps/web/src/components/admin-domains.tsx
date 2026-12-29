@@ -6,7 +6,7 @@ import { copyToClipboard } from "@/lib/clipboard"
 import * as React from "react"
 import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import {
-  CheckCircle2,
+  CircleCheck,
   CircleHelp,
   CircleX,
   ClipboardList,
@@ -360,7 +360,7 @@ function DNSPanel({ domain, embedded = false }: { domain?: Domain; embedded?: bo
                 )}
               >
                 <span className="mt-1 shrink-0 [&>svg]:size-4" aria-hidden="true">
-                  {v.uncertain ? <CircleHelp /> : v.ok ? <CheckCircle2 /> : <CircleX />}
+                  {v.uncertain ? <CircleHelp /> : v.ok ? <CircleCheck /> : <CircleX />}
                 </span>
                 <div className="min-w-0">
                   <span className="font-semibold">{uiText(dnsCheckLabel(k))}:</span>{" "}

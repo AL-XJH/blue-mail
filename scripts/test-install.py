@@ -33,7 +33,12 @@ class InstallTest(unittest.TestCase):
             "ip": "echo '1.1.1.1 dev eth0 src 192.0.2.12 uid 1000'",
             "ss": '''printf '%s\n' "${LISTENERS:-}"
                 if [ -f "$HOME/pulled" ]; then printf '%s\n' "${LATE_LISTENER:-}"; fi''',
-            "curl": "printf 200",
+            "curl": '''for arg do url=$arg; done
+                printf '%s\n' "$url" >> "$HOME/probes"
+                if [ "$url" = "${FAILED_URL:-}" ]; then printf 503; exit 0; fi
+                [ "$url" = "${EXPECTED_URL:-$url}" ] || exit 7
+                printf 200''',
+            "sleep": 'echo "$1" >> "$HOME/sleeps"',
             "docker": '''case "$*" in
                 info|"compose version") ;;
                 "ps --no-trunc --format "*) printf '%s\n' "${PUBLISHED:-}"; exit "${PS_EXIT:-0}" ;;
@@ -45,7 +50,12 @@ class InstallTest(unittest.TestCase):
                     exec "$REAL_DOCKER" compose config ;;
                 "compose pull") test -z "${COMPOSE_REMOVE_ORPHANS:-}" || exit 2; touch "$HOME/pulled"; exit "${PULL_EXIT:-0}" ;;
                 "compose ps --all --quiet blue-mail") echo test-id ;;
-                "inspect --format "*" test-id") echo healthy ;;
+                "port test-id 80/tcp")
+                    if [ -f "$HOME/port-unavailable" ]; then rm "$HOME/port-unavailable"; exit 1; fi
+                    if [ "${HTTP_BINDINGS+x}" ]; then printf '%s\n' "$HTTP_BINDINGS"
+                    else awk -F= '/^BLUE_MAIL_HTTP_PORT=/ { print "0.0.0.0:" $2; exit }' .env; fi ;;
+                "inspect --format "*".State.Health"*".Log"*" test-id") printf '%s\n' "${HEALTH_LOG:-}" ;;
+                "inspect --format "*" test-id") printf '%s\n' "${HEALTH_STATUS:-healthy}" ;;
                 *) echo "unexpected docker invocation: $*" >&2; exit 2 ;;
             esac''',
         }.items():
@@ -141,6 +151,127 @@ class InstallTest(unittest.TestCase):
         self.upgrade(CURRENT_ID="mine", PUBLISHED="mine 0.0.0.0:80->80/tcp, [::]:443->443/tcp",
                      LISTENERS="LISTEN 0 128 *:80 *:*\nLISTEN 0 128 *:443 *:*")
         self.assertFalse((self.target / "docker-compose.override.yml").exists())
+
+    def test_readiness_uses_selected_ipv6_binding_after_port_fallback(self):
+        self.config.unlink()
+        (self.target / "compose.override.yaml").write_text('''services:
+  blue-mail:
+    ports: !override
+      - "[::1]:${BLUE_MAIL_HTTP_PORT}:80"
+      - "127.0.0.1:9080:80"
+      - "443:443"
+''')
+        expected = "http://[::1]:8080/readyz"
+        options = dict(HTTP_BINDINGS="127.0.0.1:9080\n[::1]:8080", EXPECTED_URL=expected,
+                       LISTENERS="LISTEN 0 128 *:80 *:*")
+        result = subprocess.run(
+            ["bash", str(ROOT / "install.sh"), "install"],
+            env={**self.env, **options, "BLUE_MAIL_ADMIN_EMAIL": "admin@example.test"},
+            capture_output=True, text=True, timeout=15, start_new_session=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue("自动改用 8080" in result.stdout)
+        self.assertTrue(expected in result.stdout)
+        self.assertEqual([p["host_ip"] for p in self.service()["ports"] if p["published"] == "8080"], ["::1"])
+        self.assertTrue(expected in self.upgrade(**options).stdout)
+        self.assertEqual((self.target.parent / "probes").read_text().splitlines(), [expected, expected])
+        self.assertFalse((self.target.parent / "sleeps").exists())
+
+    def test_readiness_rejects_unrelated_http_listener_after_start(self):
+        for bindings in ("0.0.0.0:9080", "192.0.2.12:8080", "[::1]:8081\n127.0.0.1:8081"):
+            with self.subTest(bindings=bindings):
+                result = self.upgrade(success=False, HTTP_BINDINGS=bindings)
+                self.assertIn("8080", result.stderr)
+                self.assertIn("回环", result.stderr)
+                self.assertIn("恢复原配置", result.stderr)
+                self.assertTrue((self.target.parent / "started").exists())
+                self.assertFalse((self.target.parent / "probes").exists())
+                self.assertFalse((self.target.parent / "sleeps").exists())
+
+    def test_readiness_retries_port_query_before_probing(self):
+        (self.target.parent / "port-unavailable").touch()
+        expected = "http://[::1]:8080/readyz"
+        self.upgrade(HTTP_BINDINGS=":::8080", EXPECTED_URL=expected)
+        self.assertEqual((self.target.parent / "sleeps").read_text().splitlines(), ["3"])
+        self.assertEqual((self.target.parent / "probes").read_text().splitlines(), [expected])
+
+    def test_readiness_falls_back_to_ipv6_on_the_same_port(self):
+        ipv4 = "http://127.0.0.1:8080/readyz"
+        ipv6 = "http://[::1]:8080/readyz"
+        options = dict(HTTP_BINDINGS="[::]:8080\n0.0.0.0:8080", FAILED_URL=ipv4, EXPECTED_URL=ipv6)
+        result = self.upgrade(**options)
+        self.assertIn(f"{ipv6} 返回 HTTP 200", result.stdout)
+        result = subprocess.run(
+            ["bash", str(ROOT / "install.sh"), "status"],
+            env={**self.env, **options, "BLUE_MAIL_HTTP_PORT": "9999"},
+            capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"{ipv6} 返回 HTTP 200", result.stdout)
+        self.assertEqual((self.target.parent / "probes").read_text().splitlines(), [ipv4, ipv6] * 2)
+        self.assertFalse((self.target.parent / "sleeps").exists())
+
+    def test_readiness_reports_both_failed_loopback_checks(self):
+        ipv4 = "http://127.0.0.1:8080/readyz"
+        ipv6 = "http://[::1]:8080/readyz"
+        (self.target / "docker-compose.yml").write_text("services: {}\n")
+        result = subprocess.run(
+            ["bash", str(ROOT / "install.sh"), "status"],
+            env={**self.env, "HTTP_BINDINGS": "0.0.0.0:8080\n[::1]:8080", "FAILED_URL": ipv4,
+                 "EXPECTED_URL": "http://[::1]:9080/readyz"},
+            capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(f"{ipv4} 返回 HTTP 503", result.stderr)
+        self.assertIn(f"无法访问本机 {ipv6}", result.stderr)
+        self.assertEqual((self.target.parent / "probes").read_text().splitlines(), [ipv4, ipv6])
+
+    def test_readiness_does_not_fall_back_to_another_published_port(self):
+        ipv4 = "http://127.0.0.1:8080/readyz"
+        (self.target / "docker-compose.yml").write_text("services: {}\n")
+        result = subprocess.run(
+            ["bash", str(ROOT / "install.sh"), "status"],
+            env={**self.env, "HTTP_BINDINGS": "0.0.0.0:8080\n[::1]:9080", "FAILED_URL": ipv4},
+            capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(f"{ipv4} 返回 HTTP 503", result.stderr)
+        self.assertEqual((self.target.parent / "probes").read_text().splitlines(), [ipv4])
+
+    def test_readiness_missing_bindings_never_probe_by_guessing(self):
+        result = self.upgrade(success=False, HTTP_BINDINGS="")
+        self.assertIn("无法读取容器 80/tcp", result.stderr)
+        self.assertIn("恢复原配置", result.stderr)
+        self.assertFalse((self.target.parent / "probes").exists())
+        self.assertEqual((self.target.parent / "sleeps").read_text().splitlines(), ["3"] * 39)
+
+    def test_status_accepts_both_healthcheck_prefixes(self):
+        (self.target / "docker-compose.yml").write_text("services: {}\n")
+        for prefix in ("LapisMail healthcheck", "blue-mail-healthcheck"):
+            with self.subTest(prefix=prefix):
+                result = subprocess.run(
+                    ["bash", str(ROOT / "install.sh"), "status"],
+                    env={**self.env, "HEALTH_STATUS": "unhealthy", "HEALTH_LOG": f"{prefix}: api http_503"},
+                    capture_output=True, text=True, timeout=15)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn("LapisMail 服务未就绪", result.stderr)
+                self.assertIn("最近一次容器健康检查：api http_503", result.stderr)
+
+    def test_readiness_status_uses_runtime_port_and_ignores_caller(self):
+        (self.target / "docker-compose.yml").write_text("services: {}\n")
+        original = self.config.read_bytes()
+        for bindings, host in (("[::]:8181", "[::1]"), ("[::1]:8181\n0.0.0.0:8181", "127.0.0.1"),
+                               ("127.0.0.1:8181\n0.0.0.0:9191", None)):
+            with self.subTest(bindings=bindings):
+                result = subprocess.run(
+                    ["bash", str(ROOT / "install.sh"), "status"],
+                    env={**self.env, "BLUE_MAIL_HTTP_PORT": "9999", "HTTP_BINDINGS": bindings,
+                         "EXPECTED_URL": f"http://{host}:8181/readyz"},
+                    capture_output=True, text=True, timeout=15)
+                self.assertEqual(result.returncode, 0 if host else 1, result.stderr)
+                if host:
+                    self.assertIn(f"http://{host}:8181/readyz", result.stdout)
+                else:
+                    self.assertIn("docker compose port blue-mail 80", result.stderr)
+        self.assertEqual(len((self.target.parent / "probes").read_text().splitlines()), 2)
+        self.assertTrue(self.config.read_bytes() == original)
+        self.assertFalse((self.target.parent / "started").exists())
 
     def test_conflicts_respect_reserved_port_and_custom_origin(self):
         result = self.upgrade(BLUE_MAIL_HTTP_PORT="80", BLUE_MAIL_HTTPS_PORT="8080",
@@ -300,6 +431,90 @@ class InstallTest(unittest.TestCase):
                 self.assertFalse((self.target.parent / "started").exists())
                 self.assertTrue({p.name: p.read_bytes() for p in self.target.iterdir()} == original)
 
+    def test_scoped_tcp_conflict_restores_configuration(self):
+        override = self.target / "compose.override.yaml"
+        override.write_text('''services:
+  blue-mail:
+    ports:
+      - "127.0.0.1:2525:25"
+      - "[2001:db8::1]:2525:587"
+      - "[::1]:9080:80"
+''')
+        original = {p.name: p.read_bytes() for p in self.target.iterdir()}
+        for port, options in (
+            (2525, {"LISTENERS": "LISTEN 0 128 127.0.0.1:2525 0.0.0.0:*"}),
+            (2525, {"PUBLISHED": "other 0.0.0.0:2524-2526->9000-9002/tcp"}),
+            (2525, {"PUBLISHED": "other [2001:0DB8:0:0:0:0:0:1]:2525->9000/tcp"}),
+            (2525, {"LISTENERS": "LISTEN 0 128 [::ffff:127.0.0.1]:2525 *:*"}),
+            (9080, {"LISTENERS": "LISTEN 0 128 *:9080 *:*"}),
+            (9080, {"LATE_LISTENER": "LISTEN 0 128 [::]:9080 [::]:*"}),
+        ):
+            with self.subTest(options=options):
+                result = self.upgrade(success=False, **options)
+                self.assertIn(f"TCP 端口 {port} 已被占用", result.stderr)
+                self.assertIn("已回退本次配置变更", result.stderr)
+                self.assertEqual((self.target.parent / "pulled").exists(), "LATE_LISTENER" in options)
+                self.assertFalse((self.target.parent / "started").exists())
+                self.assertTrue({p.name: p.read_bytes() for p in self.target.iterdir()} == original)
+
+    def test_scoped_tcp_upgrade_switches_web_ports_when_other_addresses_are_busy(self):
+        self.upgrade(BLUE_MAIL_HTTP_PORT="80")
+        result = self.upgrade(
+            CURRENT_ID="mine", PUBLISHED="mine 127.0.0.1:80->80/tcp, [::1]:443->443/tcp",
+            LISTENERS="LISTEN 0 128 127.0.0.1:80 *:*\nLISTEN 0 128 [::1]:443 *:*\n"
+                      "LISTEN 0 128 192.0.2.12:80 *:*\nLISTEN 0 128 127.0.0.1:443 *:*",
+        )
+        self.assertIn("自动改用 8080", result.stdout)
+        self.assertIn("自动改用 8443", result.stdout)
+        self.assertIn("HTTP-01", result.stdout)
+        self.assertEqual({p["target"]: int(p["published"]) for p in self.service()["ports"]
+                          if p["target"] in (80, 443)}, {80: 8080, 443: 8443})
+
+    def test_scoped_tcp_own_binding_does_not_hide_another_listener(self):
+        self.upgrade()
+        override = self.target / "compose.override.yaml"
+        override.write_text('''services:
+  blue-mail:
+    ports:
+      - "127.0.0.1:2525:25"
+      - "[::1]:2525:587"
+      - "0.0.0.0:1993:993"
+      - "[::]:1995:995"
+''')
+        options = dict(CURRENT_ID="mine", PUBLISHED=(
+            "mine 127.0.0.1:2525->25/tcp\nother 192.0.2.12:2525->25/tcp, [::1]:2525->53/udp, "
+            "[::1]:1993->993/tcp, 0.0.0.0:1995->995/tcp"))
+        listeners = "LISTEN 0 128 127.0.0.1:2525 *:*\nLISTEN 0 128 [2001:db8::1]:2525 *:*"
+        self.upgrade(LISTENERS=listeners, **options)
+        for marker in ("pulled", "started"):
+            (self.target.parent / marker).unlink()
+        result = self.upgrade(success=False, LISTENERS=listeners + "\nLISTEN 0 128 [::1]:2525 *:*", **options)
+        self.assertIn("TCP 端口 2525 已被占用", result.stderr)
+        self.assertFalse((self.target.parent / "pulled").exists())
+
+    def test_scoped_tcp_proc_fallback_matches_only_the_bound_address(self):
+        (self.target.parent / "ss").write_text("#!/bin/sh\nexit 1\n")
+        override = self.target / "compose.override.yaml"
+        with socket.socket() as listener, socket.socket() as http, socket.socket() as https:
+            # Reserve two unused web ports independently of services on the test host.
+            for sock in (http, https):
+                sock.bind(("127.0.0.1", 0))
+            web = dict(BLUE_MAIL_HTTP_PORT=str(http.getsockname()[1]),
+                       BLUE_MAIL_HTTPS_PORT=str(https.getsockname()[1]))
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            port = listener.getsockname()[1]
+            for address in ("127.0.0.1", "127.0.0.2"):
+                override.write_text('services:\n  blue-mail:\n    ports: !override\n'
+                                    '      - "${BLUE_MAIL_HTTP_PORT}:80"\n      - "${BLUE_MAIL_HTTPS_PORT}:443"\n'
+                                    f'      - "{address}:{port}:25"\n')
+                if address == "127.0.0.1":
+                    result = self.upgrade(success=False, **web)
+                    self.assertIn(f"TCP 端口 {port} 已被占用", result.stderr)
+                    self.assertFalse((self.target.parent / "pulled").exists())
+                else:
+                    self.upgrade(**web)
+
     def test_remapped_tcp_duplicate_targets_stop_before_pull(self):
         override = self.target / "compose.override.yaml"
         for port, extra in ((25, '"25:80"'), (2525, '"2525:25"\n      - "0.0.0.0:2525:587"')):
@@ -311,6 +526,47 @@ class InstallTest(unittest.TestCase):
                 self.assertFalse((self.target.parent / "pulled").exists())
                 self.assertFalse((self.target.parent / "started").exists())
                 self.assertTrue({p.name: p.read_bytes() for p in self.target.iterdir()} == original)
+
+    def test_overlapping_tcp_addresses_roll_back_before_pull(self):
+        override = self.target / "compose.override.yaml"
+        for port, bindings in (
+            (8080, ["127.0.0.1:8080:80"]),  # Compose also keeps the template's 8080:80.
+            (443, ["[::1]:443:443"]),
+            (25, ["127.0.0.1:25:587"]),
+            (2525, ["127.0.0.1:2525:25", "0.0.0.0:2525:587"]),
+            (2525, ["[::]:2525:25", "[::1]:2525:25"]),
+            (2525, ["127.0.0.1:2525:25", "127.0.0.1:2525:587"]),
+            (2525, ["[2001:0DB8::1]:2525:25", "[2001:db8:0:0:0:0:0:1]:2525:587"]),
+            (2525, ["[::ffff:127.0.0.1]:2525:25", "127.0.0.1:2525:587"]),
+        ):
+            with self.subTest(bindings=bindings):
+                override.write_text("services:\n  blue-mail:\n    ports:\n" +
+                                    "".join(f'      - "{binding}"\n' for binding in bindings))
+                before = {p.name: p.read_bytes() for p in self.target.iterdir()}
+                result = self.upgrade(success=False)
+                self.assertIn(f"TCP 端口 {port} 被重复映射", result.stderr)
+                self.assertIn(override.name, result.stderr)
+                self.assertIn("已回退本次配置变更", result.stderr)
+                self.assertFalse((self.target.parent / "pulled").exists())
+                self.assertFalse((self.target.parent / "started").exists())
+                self.assertTrue({p.name: p.read_bytes() for p in self.target.iterdir()} == before)
+
+    def test_disjoint_tcp_addresses_with_explicit_web_bindings(self):
+        override = self.target / "compose.override.yaml"
+        override.write_text('''services:
+  blue-mail:
+    ports: !override
+      - "127.0.0.1:8080:80"
+      - "[::1]:8080:80"
+      - "127.0.0.1:443:443"
+      - "192.0.2.12:443:443"
+      - "[2001:db8::1]:2525:25"
+      - "[2001:db8::2]:2525:587"
+      - "0.0.0.0:2525:25"
+      - "[::]:2525:53/udp"
+''')
+        self.upgrade()
+        self.assertEqual(len(self.service()["ports"]), 8)
 
     def test_remapped_tcp_ignores_own_dynamic_and_disjoint_bindings(self):
         self.upgrade()

@@ -1,5 +1,5 @@
 import { useMemo } from "react"
-import { Paperclip, PenLine } from "lucide-react"
+import { Paperclip, Reply } from "lucide-react"
 import type { MailMessage } from "@/lib/api"
 import { isPlausibleRecipient, storedRecipientInput } from "@/lib/compose-address"
 import { uiText } from "@/lib/language"
@@ -80,7 +80,7 @@ export default function MiniAppMessageBody({
             className="h-11 w-full bg-brand-strong text-base font-semibold text-background hover:bg-brand-strong/90 active:bg-brand-strong/90"
             onClick={() => onReply(replyTarget(message, sent))}
           >
-            <PenLine className="size-4" /> {uiText("回复")}
+            <Reply className="size-4" /> {uiText("回复")}
           </Button>
         </div>
       )}

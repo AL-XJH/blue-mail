@@ -75,13 +75,42 @@
    same tokens so hovers, reveals and overlays decelerate together. */
 @theme {
   --ease-out-quart: cubic-bezier(0.22, 1, 0.36, 1);
-  --ease-spring: cubic-bezier(0.34, 1.4, 0.64, 1);
-  --default-transition-duration: 200ms;
+  --motion-feedback: 150ms;
+  --motion-surface: 200ms;
+  --motion-shimmer: 1800ms;
+  --motion-spin: 1s;
+  --animate-spin: spin var(--motion-spin) linear infinite;
+  --animate-pulse: pulse var(--motion-shimmer) var(--ease-out-quart) infinite;
+  --default-transition-duration: var(--motion-feedback);
   --default-transition-timing-function: var(--ease-out-quart);
 }
 
 @layer base {
+  /* 图标继承所在控件的前景色，反色按钮和危险操作也共用这套线条。 */
+  .lucide {
+    width: var(--icon-size);
+    height: var(--icon-size);
+    stroke-width: var(--icon-stroke);
+    stroke: currentColor;
+    fill: none;
+  }
+  :where(button, [role="button"], [role="menuitem"], [role="option"], a) {
+    transition:
+      color var(--motion-feedback) var(--ease-out-quart),
+      background-color var(--motion-feedback) var(--ease-out-quart),
+      border-color var(--motion-feedback) var(--ease-out-quart);
+  }
+  :where(button, [role="button"], a):focus-visible {
+    outline: 2px solid hsl(var(--ring));
+    outline-offset: 2px;
+  }
+
   :root {
+    --icon-size: 1rem;
+    --icon-stroke: 1.75;
+    --icon-muted: var(--muted-foreground);
+    --icon-hover: var(--brand-strong);
+    --icon-selected: var(--brand-strong);
     --background: 210 25% 98%;
     --foreground: 222 32% 12%;
     --card: 0 0% 100%;
@@ -100,16 +129,14 @@
     --destructive-foreground: 0 0% 98%;
     --destructive-hover: 348 52% 43%;
     --destructive-active: 345.4 47% 32.5%;
-    --star: 49.5 91.4% 63.3%;
-    --star-hover: 49.5 95% 70%;
     --border: 215 20% 89%;
     --input: 215 20% 81%;
-    --blue: 221 76% 47%;
+    --blue: 233 66% 47%;
     --brand: var(--blue);
     --ring: var(--brand);
     --brand-foreground: 0 0% 100%;
-    --brand-soft: 221 90% 96%;
-    --brand-strong: 221 72% 42%;
+    --brand-soft: 233 90% 96%;
+    --brand-strong: 233 66% 40%;
     --stats: var(--brand);
     --stats-strong: var(--brand-strong);
     --stats-soft: var(--brand-soft);
@@ -196,14 +223,12 @@
     --destructive-foreground: 346 52% 13%;
     --destructive-hover: 348 92% 80%;
     --destructive-active: 348 84% 68%;
-    --star: 49.5 91.4% 63.3%;
-    --star-hover: 49.5 95% 70%;
     --border: 224 16% 20%;
     --input: 224 16% 32%;
-    --blue: 217 91% 65%;
+    --blue: 233 92% 77%;
     --brand-foreground: 224 30% 10%;
-    --brand-soft: 221 40% 18%;
-    --brand-strong: 217 91% 72%;
+    --brand-soft: 233 40% 20%;
+    --brand-strong: 233 96% 84%;
     --success: 140 45% 55%;
     --success-strong: 140 50% 72%;
     --success-soft: 145 28% 15%;
@@ -240,9 +265,27 @@
   }
 
   /* 用同一组色相生成控件、选中态和侧栏，不改动危险、成功等状态色。 */
+  :root:where(:not([data-palette]), [data-palette="blue"]) {
+    --primary: var(--brand);
+    --primary-foreground: var(--brand-foreground);
+    --button-ink: var(--brand);
+    --button-ink-foreground: var(--brand-foreground);
+    --button-ink-hover: var(--brand-strong);
+    --button-ink-active: 233 66% 35%;
+    --accent: var(--brand-soft);
+    --accent-foreground: var(--brand-strong);
+    --sidebar-primary: var(--primary);
+    --sidebar-primary-foreground: var(--primary-foreground);
+    --sidebar-accent: var(--accent);
+    --sidebar-accent-foreground: var(--accent-foreground);
+    --table-row-hover: hsl(var(--accent));
+  }
+  :root.dark:where(:not([data-palette]), [data-palette="blue"]) {
+    --button-ink-active: 233 92% 71%;
+  }
   [data-swatch="blue"] {
     --swatch: var(--blue);
-    --hue: 221;
+    --hue: 233;
   }
   :root[data-palette="matcha"],
   [data-swatch="matcha"] {
@@ -368,6 +411,9 @@
     --input: 215 18% 68%;
   }
   :root[data-contrast="more"] {
+    --icon-stroke: 2;
+    --icon-hover: var(--foreground);
+    --icon-selected: var(--foreground);
     --sidebar-foreground: var(--foreground);
     --card-foreground: var(--foreground);
     --popover-foreground: var(--foreground);
@@ -486,10 +532,29 @@
   }
 }
 
+/* 保留 Radix 的进出场动画名，退出动画结束后再卸载。 */
+.ui-motion {
+  animation-duration: var(--motion-surface);
+  animation-timing-function: var(--ease-out-quart);
+}
+.ui-motion:is([data-state="closed"], [data-swipe="end"]) {
+  animation-duration: var(--motion-feedback);
+}
+[data-sidebar="menu-button"] > .lucide {
+  color: hsl(var(--icon-muted));
+  transition: color var(--motion-feedback) var(--ease-out-quart);
+}
+[data-sidebar="menu-button"]:is(:hover, :focus-visible) > .lucide {
+  color: hsl(var(--icon-hover));
+}
+[data-sidebar="menu-button"][data-active="true"] > .lucide {
+  color: hsl(var(--icon-selected));
+}
+
 html.theme-transition body {
   transition:
-    background-color 180ms ease,
-    color 180ms ease;
+    background-color var(--motion-feedback) var(--ease-out-quart),
+    color var(--motion-feedback) var(--ease-out-quart);
 }
 
 html.theme-transition::before {
@@ -499,7 +564,7 @@ html.theme-transition::before {
   z-index: 2147483647;
   pointer-events: none;
   background: var(--theme-fade-bg, hsl(var(--background)));
-  animation: theme-fade-out 180ms ease-out both;
+  animation: theme-fade-out var(--motion-feedback) var(--ease-out-quart) both;
   will-change: opacity;
 }
 
@@ -543,7 +608,7 @@ html.theme-transition::before {
 }
 
 .auth-card {
-  animation: ui-rise-in 200ms var(--ease-out-quart) both;
+  animation: ui-rise-in var(--motion-surface) var(--ease-out-quart) both;
   box-shadow: var(--panel-shadow);
 }
 
@@ -564,8 +629,8 @@ html.theme-transition::before {
   opacity: 0;
   transform: translateY(-50%);
   transition:
-    height 180ms var(--ease-out-quart),
-    opacity 180ms ease;
+    height var(--motion-feedback) var(--ease-out-quart),
+    opacity var(--motion-feedback) var(--ease-out-quart);
 }
 
 [data-sidebar="menu-button"][data-active="true"]::before {
@@ -574,17 +639,31 @@ html.theme-transition::before {
 }
 
 /* 邮件行：hover 只加底色与左侧细线，不占布局 */
-.mail-star-color {
-  color: hsl(var(--star));
+.mail-star-color,
+.mail-star-hover:is(:hover, :focus-visible) {
+  color: hsl(var(--icon-hover));
 }
-
-.mail-star-hover:hover {
-  color: hsl(var(--star));
-}
-
 .mail-star-active {
-  color: hsl(var(--star));
-  fill: hsl(var(--star));
+  color: hsl(var(--icon-selected));
+  background: hsl(var(--brand-soft));
+  border-radius: var(--radius);
+}
+@media (forced-colors: active) {
+  .mail-star-active {
+    outline: 1px solid Highlight;
+  }
+}
+
+.mail-list-row {
+  transition:
+    background-color var(--motion-feedback) var(--ease-out-quart),
+    color var(--motion-feedback) var(--ease-out-quart),
+    opacity var(--motion-feedback) var(--ease-out-quart);
+}
+@starting-style {
+  .mail-list-row {
+    opacity: 0;
+  }
 }
 
 .mail-list-row::before {
@@ -599,8 +678,8 @@ html.theme-transition::before {
   opacity: 0;
   transform: scaleY(0.35);
   transition:
-    opacity 180ms ease,
-    transform 220ms var(--ease-out-quart);
+    opacity var(--motion-feedback) var(--ease-out-quart),
+    transform var(--motion-feedback) var(--ease-out-quart);
 }
 
 .mail-list-row:hover::before {
@@ -639,6 +718,7 @@ html[data-input="pointer"] .mail-focus-row:focus-visible {
 /* 强制色模式会移除渐变。用系统文字色勾勒占位条，不占布局空间。 */
 @media (forced-colors: active) {
   .skeleton-shimmer {
+    transition: none !important;
     outline: 1px dashed CanvasText;
     outline-offset: -1px;
   }
@@ -646,13 +726,13 @@ html[data-input="pointer"] .mail-focus-row:focus-visible {
 
 /* 只移动高光层，保留各处骨架条自定义的底色和透明度。 */
 @media (prefers-reduced-motion: no-preference) and (forced-colors: none) {
-  :root:not([data-motion="reduce"]) .skeleton-shimmer::after {
+  :root:not([data-motion="reduce"], [data-contrast="more"]) .skeleton-shimmer::after {
     content: "";
     position: absolute;
     inset: 0;
     pointer-events: none;
     background: linear-gradient(105deg, transparent 10%, hsl(var(--brand) / 0.09), transparent 90%);
-    animation: ui-shimmer 1.8s ease-in-out infinite;
+    animation: ui-shimmer var(--motion-shimmer) var(--ease-out-quart) infinite;
   }
 }
 
@@ -669,12 +749,12 @@ html[data-input="pointer"] .mail-focus-row:focus-visible {
 }
 
 .ui-popover-enter {
-  animation: ui-pop-in 140ms var(--ease-out-quart) both;
+  animation: ui-pop-in var(--motion-feedback) var(--ease-out-quart) both;
 }
 
 /* 空状态：列表空掉时给图标一点浮入，避免整块留白显得像加载失败 */
 .mail-empty {
-  animation: mail-empty-in 260ms var(--ease-out-quart) both;
+  animation: mail-empty-in var(--motion-surface) var(--ease-out-quart) both;
 }
 
 @keyframes mail-empty-in {
@@ -706,7 +786,7 @@ html[data-input="pointer"] .mail-focus-row:focus-visible {
 .mail-detail-empty-inner {
   font-weight: 500;
   text-wrap: balance;
-  animation: mail-empty-in 320ms var(--ease-out-quart) both;
+  animation: mail-empty-in var(--motion-surface) var(--ease-out-quart) both;
 }
 
 .mail-detail-empty-icon {
@@ -725,7 +805,7 @@ html[data-input="pointer"] .mail-focus-row:focus-visible {
 }
 
 .data-table tbody tr {
-  transition: background-color 160ms var(--ease-out-quart);
+  transition: background-color var(--motion-feedback) var(--ease-out-quart);
 }
 
 .data-table tbody tr:has(:focus-visible) {
@@ -734,7 +814,7 @@ html[data-input="pointer"] .mail-focus-row:focus-visible {
 
 .data-table tbody td[data-sticky-column] {
   background-color: hsl(var(--card));
-  transition: background-color 160ms var(--ease-out-quart);
+  transition: background-color var(--motion-feedback) var(--ease-out-quart);
 }
 
 .data-table tbody tr:has(:focus-visible) td[data-sticky-column] {
@@ -884,9 +964,9 @@ vue-devtools-anchor,
   overflow: hidden;
   opacity: 0;
   transition:
-    width 0.1s,
-    padding 0.1s,
-    opacity 0.15s;
+    width var(--motion-feedback) var(--ease-out-quart),
+    padding var(--motion-feedback) var(--ease-out-quart),
+    opacity var(--motion-feedback) var(--ease-out-quart);
 }
 .label-badge:hover .label-badge-delete,
 .label-badge:focus-within .label-badge-delete {
@@ -904,22 +984,6 @@ vue-devtools-anchor,
   }
 }
 
-/* 复制验证码按钮：点下去弹一下勾，给出明确的「已复制」反馈 */
-@keyframes verification-code-pop {
-  0% {
-    transform: scale(0.4);
-    opacity: 0;
-  }
-  60% {
-    transform: scale(1.2);
-    opacity: 1;
-  }
-  100% {
-    transform: scale(1);
-    opacity: 1;
-  }
-}
-
 /* 统计条每次切换指标都从左侧重新生长：仅靠 width 过渡时，占比 100% 的条
    （通常是收件箱/归档）宽度不变，看起来像没动效。 */
 @keyframes stats-bar-grow {
@@ -933,14 +997,14 @@ vue-devtools-anchor,
 
 .stats-bar-grow {
   transform-origin: left center;
-  animation: stats-bar-grow 480ms cubic-bezier(0.25, 1, 0.5, 1) both;
+  animation: stats-bar-grow var(--motion-surface) var(--ease-out-quart) both;
 }
 
 .verification-code-chip[data-copied="true"] svg {
-  animation: verification-code-pop 200ms cubic-bezier(0.34, 1.56, 0.64, 1);
+  animation: ui-pop-in var(--motion-feedback) var(--ease-out-quart);
 }
 
-@media (prefers-reduced-motion: reduce) {
+@media (prefers-reduced-motion: reduce), (forced-colors: active) {
   *,
   *::before,
   *::after {

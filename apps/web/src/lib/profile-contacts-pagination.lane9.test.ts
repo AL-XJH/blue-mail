@@ -115,10 +115,18 @@ test(
     await page.addInitScript(() => localStorage.setItem("blue-mail:theme", "dark"))
     await page.goto(new URL("profile?tab=contacts", server.resolvedUrls!.local[0]).href)
     const loading = page.getByText("加载中...", { exact: true })
-    await loading.waitFor()
+    await loading.waitFor({ state: "attached" })
+    assert.ok(await page.locator("#bm-startup").isVisible())
+    assert.equal(await loading.isVisible(), false)
     assert.equal(await loading.getAttribute("role"), "status")
     assert.equal(await page.getByText("暂无联系人", { exact: true }).count(), 0)
-    assert.equal(await page.getByRole("button", { name: "导出", exact: true }).isDisabled(), true)
+    assert.equal(
+      await page
+        .locator("button")
+        .filter({ hasText: /^导出$/ })
+        .isDisabled(),
+      true
+    )
     assert.equal(
       await page.evaluate(() => getComputedStyle(document.documentElement).colorScheme),
       "dark"
@@ -135,7 +143,9 @@ test(
     await select(first).check()
     const jump = navigation.getByRole("textbox", { name: "跳转页码" })
     await jump.fill("４")
-    const invalidPage = navigation.getByText("请输入 1 到 3 之间的整数", { exact: true })
+    const invalidPage = navigation
+      .getByRole("status")
+      .filter({ hasText: "请输入 1 到 3 之间的整数" })
     await invalidPage.waitFor()
     assert.equal(await jump.getAttribute("aria-invalid"), "true")
     assert.equal(await jump.getAttribute("aria-describedby"), await invalidPage.getAttribute("id"))
@@ -171,7 +181,7 @@ test(
     const download = page.waitForEvent("download")
     await exportDialog.getByRole("button", { name: "下载 vCard (.vcf)" }).click()
     const file = await download
-    assert.equal(file.suggestedFilename(), "blue-mail-contacts.vcf")
+    assert.equal(file.suggestedFilename(), "LapisMail-contacts.vcf")
     const stream = await file.createReadStream()
     const chunks: Buffer[] = []
     for await (const chunk of stream) chunks.push(chunk)

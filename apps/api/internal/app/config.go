@@ -127,7 +127,17 @@ type Config struct {
 	StatusWebhookAllowPrivateHosts bool
 }
 
-const defaultSiteTitle = "BlueMail Email"
+const ProductName = "LapisMail"
+const defaultSiteTitle = ProductName
+
+func siteTitleOrDefault(title string) string {
+	switch title = strings.TrimSpace(title); title {
+	case "", "BlueMail Email":
+		return defaultSiteTitle
+	default:
+		return title
+	}
+}
 
 func LoadConfig() Config {
 	dataDir := getenv("BLUE_MAIL_DATA_DIR", "./data")
@@ -150,7 +160,7 @@ func LoadConfig() Config {
 		PublicBaseURL:                   getenv("BLUE_MAIL_PUBLIC_BASE_URL", "http://localhost:5173"),
 		HTTPPort:                        getenvPort("BLUE_MAIL_HTTP_PORT", 80),
 		HTTPSPort:                       getenvPort("BLUE_MAIL_HTTPS_PORT", 443),
-		SiteTitle:                       getenv("BLUE_MAIL_SITE_TITLE", defaultSiteTitle),
+		SiteTitle:                       siteTitleOrDefault(getenv("BLUE_MAIL_SITE_TITLE", defaultSiteTitle)),
 		RuleTimezone:                    getenv("BLUE_MAIL_RULE_TIMEZONE", ""),
 		SMTPHost:                        getenv("BLUE_MAIL_SMTP_HOST", ""),
 		SMTPPort:                        getenv("BLUE_MAIL_SMTP_PORT", "25"),

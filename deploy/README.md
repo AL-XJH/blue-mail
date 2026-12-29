@@ -1,4 +1,4 @@
-# BlueMail Email Docker 部署说明
+# LapisMail Docker 部署说明
 
 不使用 Docker、需要完整自建邮件服务时，见[Debian 13 / SQLite 原生部署指南](../docs/native-deployment.md)，包含 API、Nginx、Postfix、Dovecot、Rspamd 和 systemd 配置及验收步骤。原生指南尚未完成真实 Linux 端到端验收。
 
@@ -82,9 +82,17 @@ curl -fsSL https://raw.githubusercontent.com/AL-XJH/blue-mail/main/install.sh | 
 
 使用自定义覆盖文件时，安装器在拉取镜像前核对 Compose 合并结果。例如选定 8080 和 8443 后，`blue-mail` 必须保留 TCP 映射 `8080:80` 和 `8443:443`，容器中的 `BLUE_MAIL_HTTP_PORT` 和 `BLUE_MAIL_HTTPS_PORT` 也应分别为 8080 和 8443。若不一致，安装器会回退配置。请移除覆盖文件中写死的网页端口和相应环境变量，让标准模板读取 `.env` 后重试。
 
-安装和升级会在拉取镜像前和启动前，检查 `blue-mail` 发布到所有地址的固定 TCP 端口，包括邮件端口 25、465、587、993、995 和自定义端口。例如将 `25:25` 替换为 `2525:25` 后，安装器检查宿主端口 2525。若端口已被其他程序占用，或配置将同一宿主端口重复映射到不同容器端口，安装器会提示冲突并回退本次配置。邮件端口不会自动改号。请用 `ss -ltn` 和 `docker ps` 确认占用方，或调整覆盖文件后重试。
+安装器会检查 `blue-mail` 合并后的固定 TCP 映射。即使指向同一容器端口，绑定范围重叠也会在拉取镜像前停止并回退配置。例如，直接追加 `127.0.0.1:8080:80` 时，Compose 可能仍保留模板的 `8080:80`，使网页入口继续面向所有地址。若只需本机访问，请在支持 `!override` 的 Compose 中用 `ports: !override` 替换整个端口列表，列全所需的网页和邮件映射。不同具体地址可以复用同一端口。
 
-宿主占用检查按 TCP 端口号判断。指定 `0.0.0.0` 或 `[::]` 时，另一地址族的监听也可能触发占用提示。仅绑定特定地址的额外映射、由 Docker 动态分配的端口和其他服务的映射请自行核对。
+安装和升级会在拉取镜像前和启动前，检查 `blue-mail` 的固定 TCP 端口，包括邮件端口 25、465、587、993、995 和自定义端口。若端口已被其他程序占用，安装器会提示冲突并回退本次配置。邮件端口不会自动改号。请用 `ss -ltn` 和 `docker ps` 确认占用方，或调整覆盖文件后重试。
+
+例如将 `25:25` 替换为 `127.0.0.1:2525:25` 后，安装器会检查宿主的 `127.0.0.1:2525`。其他程序监听 `0.0.0.0:2525` 会阻止启动，仅监听 `127.0.0.2:2525` 则可以共存。未指定地址的 `2525:25` 会检查 IPv4 和 IPv6 两类监听。升级时只忽略本项目已发布的对应监听，同端口其他地址上的占用仍会参与检查。
+
+主网页端口在读取新模板之前选定，仍按所有地址检查。系统无法区分监听地址时，安装器也会按整个端口判断。由 Docker 动态分配的端口和其他服务的映射请自行核对。
+
+容器健康后，安装和升级会用 `docker port` 核对容器 `80/tcp` 的实际映射，只在本次选定的宿主端口检查 `/readyz`。若同一端口发布了双栈，先访问 `127.0.0.1`，失败后再访问 `[::1]`。两次都失败时会显示两个地址各自的失败原因。仅发布 IPv6 时直接使用 `[::1]`。输出中的回环地址仅供本机检查，外部访问请使用配置的站点地址。运行 `bash install.sh status` 时以运行中的映射为准，也只在同一端口内回退。宿主机没有 `curl` 时，脚本只检查容器健康状态并提示已跳过 HTTP 检查。
+
+如果脚本暂时读不到端口映射，安装和升级会自动重试。如果实际端口不符或只绑定了局域网地址，脚本会立即提示无法从回环地址确认就绪。此时容器可能已经启动。请在安装目录运行 `docker compose port blue-mail 80` 核对绑定，按需给同一端口增加回环映射。修改后执行 `docker compose up -d`，再用 `bash install.sh status` 复查。
 
 当前标准模板直接从 `.env` 读取网页端口。升级到该模板时，安装器会把旧版自动生成且未经修改的 `docker-compose.override.yml` 备份为同目录下的 `docker-compose.override.yml.bak-*` 并停用。原有备用端口会保留，今后修改 `.env` 后执行 `docker compose up -d` 即可更新映射。如果手动改端口，请同步核对 `BLUE_MAIL_PUBLIC_BASE_URL`。升级到固定端口的旧模板时，使用备用端口仍需 Compose 支持 `!override`。
 
@@ -393,8 +401,8 @@ Client Secret 保存在现有 `system_settings` 中，接口和前端只显示�
 - 后台“别名转发”是 Postfix 地址别名投递；用户收件箱保留邮件后再自动转发，请先在“个人设置 → 收件规则”中通过验证码验证目标邮箱，再添加“自动转发到”动作。历史邮件、自动生成邮件和已自动转发邮件不会再次转发。
 - Go API 是 Webmail 和管理后台入口；浏览器不直接连接 SMTP/IMAP/POP3。
 - Go API 会读取 `BLUE_MAIL_MAILDIR_ROOT=/var/mail/vhosts`，周期扫描 Maildir，把 Postfix/Dovecot 入站邮件同步成 Webmail 索引。
-- 第三方客户端可通过 BlueMail API 提供的 SMTP `465/587` 发信；Webmail/API 和第三方客户端的“已发送”都由 API 写入，外发投递进入发送队列并由 API worker relay/retry，客户端后续 IMAP APPEND 到 Sent 会按 `Message-ID` 去重。
-- 用户可在个人邮箱管理中接入外部 IMAP 账号；默认关闭，可在后台“系统设置 > 外部 IMAP”开启并配置密钥/OAuth。本地存储模式会同步到 BlueMail，远端直连模式每次从远端读取。启用前必须配置外部 IMAP 密码加密密钥，默认不允许连接 localhost / 内网 / link-local IMAP 主机。Gmail / Microsoft 365 / Outlook OAuth2 需要在对应控制台配置回调地址：`/api/external-imap-oauth/gmail/callback` 或 `/api/external-imap-oauth/outlook/callback`。
+- 第三方客户端可通过 LapisMail API 提供的 SMTP `465/587` 发信；Webmail/API 和第三方客户端的“已发送”都由 API 写入，外发投递进入发送队列并由 API worker relay/retry，客户端后续 IMAP APPEND 到 Sent 会按 `Message-ID` 去重。
+- 用户可在个人邮箱管理中接入外部 IMAP 账号；默认关闭，可在后台“系统设置 > 外部 IMAP”开启并配置密钥/OAuth。本地存储模式会同步到 LapisMail，远端直连模式每次从远端读取。启用前必须配置外部 IMAP 密码加密密钥，默认不允许连接 localhost / 内网 / link-local IMAP 主机。Gmail / Microsoft 365 / Outlook OAuth2 需要在对应控制台配置回调地址：`/api/external-imap-oauth/gmail/callback` 或 `/api/external-imap-oauth/outlook/callback`。
 - send-as v1 支持本人邮箱、启用的别名转发 source 指向本人邮箱，或数据库表 `send_as_grants` 中显式授权的地址。
 
 ## 域名与证书（后台配置）
@@ -479,7 +487,7 @@ BLUE_MAIL_NOTIFICATION_SECRET_KEY=replace-with-a-long-random-secret
 
 ```bash
 docker compose exec blue-mail postconf -M smtp/inet
-# SMTP 提交 465/587 由 BlueMail API 提供，不再由 Postfix 监听。
+# SMTP 提交 465/587 由 LapisMail API 提供，不再由 Postfix 监听。
 docker compose exec blue-mail sqlite3 /data/blue-mail.db "select key,value from system_settings where key in ('smtpHost','smtpPort','smtpRequireTls') order by key;"
 docker compose exec blue-mail sqlite3 /data/blue-mail.db "select status,attempt_count,last_error from send_queue order by created_at desc limit 10;"
 docker compose logs --tail=200 blue-mail

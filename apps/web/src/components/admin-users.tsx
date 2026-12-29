@@ -8,7 +8,7 @@ import { useDebouncedValue } from "@/lib/use-debounced-value"
 import * as React from "react"
 import { useIsMutating, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query"
 import {
-  CheckCircle2,
+  CircleCheck,
   Circle,
   MoreHorizontal,
   Plus,
@@ -262,7 +262,7 @@ export default function UsersSection({
         <div className="grid auto-rows-fr grid-cols-2 gap-3 xl:grid-cols-4">
           <Stat icon={<Users />} label={uiText("用户总数")} value={uiText("{0}", [users.length])} />
           <Stat
-            icon={<CheckCircle2 />}
+            icon={<CircleCheck />}
             label={uiText("正常用户")}
             value={uiText("{0}", [users.length - counts.disabled])}
           />

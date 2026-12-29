@@ -3,7 +3,7 @@ import { api, type MailStatsSummary } from "./api"
 import { authSessionGeneration } from "./auth-session"
 
 // 单邮箱完整统计与轻量摘要共用同一组计数。只从新请求补齐摘要，避免把水合的
-// 旧报告标为新鲜，也不能把文件夹明细或垃圾判定计数带到资料概览和邮件页。
+// 旧报告标为新鲜，也不能把文件夹明细或垃圾判定计数带到邮件页。
 export async function fetchProfileStats({
   client,
   queryKey: [, mailboxId],

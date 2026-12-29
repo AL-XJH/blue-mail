@@ -60,11 +60,10 @@ export default function AboutProjectCard() {
         <CardTitle>{uiText("我们的项目")}</CardTitle>
       </CardHeader>
       <CardContent className="space-y-4 text-sm">
-        <img
-          src="/blue-mail-horizontal.png"
-          alt="Blue Mail"
-          className="w-40 max-w-full rounded-lg bg-white p-2"
-        />
+        <div className="flex items-center gap-2 text-xl font-semibold tracking-tight">
+          <img src="/blue-mail-logo.svg" alt="" className="size-10" />
+          LapisMail
+        </div>
         <AboutRow label={uiText("版本")}>
           {projectTag ? (
             <div className="flex flex-wrap items-center gap-2">

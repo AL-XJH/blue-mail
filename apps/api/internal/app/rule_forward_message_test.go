@@ -41,7 +41,7 @@ func TestForwardVerificationMailPresentation(t *testing.T) {
 		t.Fatal(err)
 	}
 	const plain = "你正在验证此邮箱作为自动转发目标。\n\n验证码：" + code + "\n\n验证码 10 分钟内有效。若非本人操作，请忽略此邮件。"
-	if msg.Subject != "BlueMail Email 自动转发验证" || strings.TrimSpace(msg.BodyText) != plain {
+	if msg.Subject != "LapisMail 自动转发验证" || msg.FromName != "LapisMail" || strings.TrimSpace(msg.BodyText) != plain || !strings.Contains(msg.BodyHTML, "#3730a3") {
 		t.Fatal("verification subject or plain text changed")
 	}
 	// 通过收件端清洗后，关闭样式仍要能辨认标题、完整复制带前导零的验证码。

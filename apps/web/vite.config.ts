@@ -70,7 +70,10 @@ export default defineConfig({
       transformIndexHtml: {
         order: "pre",
         handler: (html) => ({
-          html: html.replace('<div id="root"></div>', `<div id="root">${startupScreen}</div>`),
+          html: html.replace(
+            '<div id="root"></div>',
+            `${startupScreen}<div id="root" inert></div>`
+          ),
           tags: [{ tag: "style", children: startupStyles, injectTo: "head" }],
         }),
       },
@@ -97,7 +100,7 @@ export default defineConfig({
             },
             {
               name: "mail-validation",
-              test: /[\\/]src[\\/]lib[\\/](?:mail-validation|draft-identity)\.ts$/,
+              test: /[\\/]src[\\/]lib[\\/](?:mail-validation|mail-pagination|draft-identity)\.ts$/,
               includeDependenciesRecursively: false,
             },
             {
@@ -136,13 +139,13 @@ export default defineConfig({
             // 登录、注册共享的导航和认证图标原本各占一个数百字节的请求。
             {
               name: "auth-icons",
-              test: /[\\/]lucide-react[\\/]dist[\\/]esm[\\/]icons[\\/](?:arrow-left|arrow-right|key-round|link-horizontal|lock-keyhole|mail|user-plus|eye|eye-off)\.mjs$/,
+              test: /[\\/]lucide-react[\\/]dist[\\/]esm[\\/]icons[\\/](?:arrow-left|arrow-right|key-round|link-horizontal|lock-keyhole|mail|user-plus|eye|eye-off|loader-circle)\.mjs$/,
             },
             // 只合并原本独立下发的小图标。小程序复用收件箱图标，管理页复用操作图标，
             // 两者都无需为邮件列表下载整套图标。
             {
               name: "inbox-icons",
-              test: /[\\/]lucide-react[\\/]dist[\\/]esm[\\/]icons[\\/](?:inbox|search|send|star|paperclip)\.mjs$/,
+              test: /[\\/]lucide-react[\\/]dist[\\/]esm[\\/]icons[\\/](?:inbox|search|send|star|paperclip|pencil-line)\.mjs$/,
             },
             {
               name: "action-icons",
@@ -150,7 +153,7 @@ export default defineConfig({
             },
             {
               name: "message-icons",
-              test: /[\\/]lucide-react[\\/]dist[\\/]esm[\\/]icons[\\/](?:clock-3|rotate-ccw-clock|mail-check|pencil|pencil-line|trash|plus)\.mjs$/,
+              test: /[\\/]lucide-react[\\/]dist[\\/]esm[\\/]icons[\\/](?:clock-3|rotate-ccw-clock|mail-check|reply|trash|plus)\.mjs$/,
             },
           ],
         },

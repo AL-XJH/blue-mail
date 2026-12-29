@@ -57,7 +57,7 @@ func CreateDriveBackupFolder(ctx context.Context, client *http.Client, token, na
 	if client == nil || token == "" || !identifierPattern.MatchString(destination) || len(name) > 128 {
 		return "", errors.New("invalid Drive folder request")
 	}
-	data, _ := json.Marshal(map[string]any{"name": "BlueMail Backups - " + name, "mimeType": "application/vnd.google-apps.folder", "appProperties": map[string]string{"blueMailDestination": destination}})
+	data, _ := json.Marshal(map[string]any{"name": "LapisMail Backups - " + name, "mimeType": "application/vnd.google-apps.folder", "appProperties": map[string]string{"blueMailDestination": destination}})
 	r, err := driveRequest(ctx, client, "POST", driveFiles+"?fields=id", token, bytes.NewReader(data))
 	if err != nil {
 		return "", err

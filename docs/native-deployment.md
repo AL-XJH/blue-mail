@@ -1,6 +1,6 @@
 # 非 Docker 完整邮件服务部署（Debian 13 / SQLite）
 
-本指南说明在宿主机运行 Nginx、BlueMail API、Postfix、Dovecot 和 Rspamd，由 systemd 管理。入站链路为 Postfix → Rspamd → Dovecot LMTP → Maildir → API 同步；出站链路为 Webmail 或 API SMTP submission → API 队列 → 本机 Postfix → 收件服务器。
+本指南说明在宿主机运行 Nginx、LapisMail API、Postfix、Dovecot 和 Rspamd，由 systemd 管理。入站链路为 Postfix → Rspamd → Dovecot LMTP → Maildir → API 同步；出站链路为 Webmail 或 API SMTP submission → API 队列 → 本机 Postfix → 收件服务器。
 
 适用范围是**全新、专用的 Debian 13 主机和 SQLite 数据库**，配置基于仓库的 Debian trixie 镜像与 Dovecot 2.4。不要直接覆盖已有邮件服务器、宝塔/Hestia 邮件服务或生产数据库的配置。Ubuntu、旧版 Dovecot、MySQL/PostgreSQL 需要另行适配；外部数据库不能只修改 API 的 DSN，邮件映射和 DKIM 导出也必须同步修改。
 
@@ -152,7 +152,7 @@ BLUE_MAIL_EXTERNAL_IMAP_ENABLED=false
 
 ```ini
 [Unit]
-Description=BlueMail Email API and SMTP submission
+Description=LapisMail API and SMTP submission
 Wants=network-online.target
 After=network-online.target
 
@@ -266,7 +266,7 @@ Debian 13 软件包使用 `_rspamd`；先用 `id _rspamd` 确认。编辑 `/etc/
 
 ```ini
 [Unit]
-Description=Export BlueMail DKIM keys for Rspamd
+Description=Export LapisMail DKIM keys for Rspamd
 After=blue-mail-api.service
 
 [Service]
@@ -289,7 +289,7 @@ ReadWritePaths=/data /var/lib/rspamd/dkim
 
 ```ini
 [Unit]
-Description=Periodically export BlueMail DKIM keys
+Description=Periodically export LapisMail DKIM keys
 
 [Timer]
 OnBootSec=30s

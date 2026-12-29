@@ -18,7 +18,7 @@ func TestLane9TemplatePreviewToSMTPReader(t *testing.T) {
 	const to = "design+qa@example.test"
 	const title = "投递状态 · "
 	fallback := func(recipient string) string {
-		return "投递成功 收件人：" + recipient + " 查看报告 & 明细"
+		return "LapisMail 徽标\n\n投递成功\n\n收件人：" + recipient + "\n\n查看报告 & 明细"
 	}
 	// Deliberately omit bodyText. A text-only client and the inbox preview must
 	// get the words in reading order without style rules or HTML entity syntax.
@@ -27,7 +27,7 @@ func TestLane9TemplatePreviewToSMTPReader(t *testing.T) {
 		"bodyHtml": `<style>.notice { font-weight: 600; }</style>
 <table width="600" cellpadding="0" cellspacing="0" bgcolor="#ffffff">
 <tr><td align="left" style="padding: 24px 32px; color: #172554; line-height: 1.6">
-<img src="https://assets.example.test/logo.png" alt="Blue Mail 徽标" width="40" height="40">
+<img src="https://assets.example.test/logo.png" alt="LapisMail 徽标" width="40" height="40">
 <h2 class="notice">投递成功</h2>
 <p>收件人：<strong>{{to}}</strong></p>
 <a href="https://mail.example.test/report?view=full&amp;lang=zh" style="background-color: #1e40af; color: #ffffff; border-radius: 8px; padding: 10px 18px">查看报告 &amp; 明细</a>
@@ -74,7 +74,7 @@ func TestLane9TemplatePreviewToSMTPReader(t *testing.T) {
 	if err := parseMailPart(textproto.MIMEHeader(msg.Header), msg.Body, &parts); err != nil {
 		t.Fatal(err)
 	}
-	if strings.TrimSpace(parts.Text) != fallback(to) || parts.DroppedParts != 0 {
+	if strings.TrimSpace(strings.ReplaceAll(parts.Text, "\r\n", "\n")) != fallback(to) || parts.DroppedParts != 0 {
 		t.Fatalf("SMTP text=%q dropped=%d", parts.Text, parts.DroppedParts)
 	}
 	lane9CheckNotice(t, parts.HTML, to)
@@ -82,7 +82,7 @@ func TestLane9TemplatePreviewToSMTPReader(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(files) != 0 || read.Subject != title+to || read.Snippet != fallback(to) || strings.TrimSpace(read.BodyText) != fallback(to) {
+	if len(files) != 0 || read.Subject != title+to || read.Snippet != strings.Join(strings.Fields(fallback(to)), " ") || strings.TrimSpace(strings.ReplaceAll(read.BodyText, "\r\n", "\n")) != fallback(to) {
 		t.Fatalf("reader title=%q snippet=%q files=%d", read.Subject, read.Snippet, len(files))
 	}
 	lane9CheckNotice(t, read.BodyHTML, to)
@@ -132,7 +132,7 @@ func lane9CheckNotice(t *testing.T, body, to string) {
 		"h2":    {"class": "notice"},
 		"table": {"width": "600", "cellpadding": "0", "cellspacing": "0", "bgcolor": "#ffffff"},
 		"td":    {"align": "left"},
-		"img":   {"src": "https://assets.example.test/logo.png", "width": "40", "height": "40", "alt": "Blue Mail 徽标"},
+		"img":   {"src": "https://assets.example.test/logo.png", "width": "40", "height": "40", "alt": "LapisMail 徽标"},
 		"a":     {"href": "https://mail.example.test/report?view=full&lang=zh"},
 	} {
 		for key, want := range expected {

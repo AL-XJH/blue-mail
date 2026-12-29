@@ -1,3 +1,4 @@
+import { StartupReady } from "@/components/route-startup"
 import * as React from "react"
 import { useInfiniteQuery } from "@tanstack/react-query"
 import { Link } from "react-router-dom"
@@ -89,6 +90,7 @@ export function AdminSendAuditSection({ canViewQueue = false }: { canViewQueue?:
   return (
     <Card>
       <CardContent className="space-y-4 p-6">
+        <StartupReady waiting={audit.isLoading} />
         <div className="flex flex-col gap-3 xl:flex-row xl:items-center">
           <div className="flex items-center gap-2 xl:flex-1">
             <div className="relative flex-1">

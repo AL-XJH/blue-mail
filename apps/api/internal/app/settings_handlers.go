@@ -486,10 +486,7 @@ func (a *App) handleUpdateSystemSettings(w http.ResponseWriter, r *http.Request)
 		}
 		next.PublicBaseURL = publicBaseURLOrigin(parsed)
 	}
-	next.SiteTitle = strings.TrimSpace(req.SiteTitle)
-	if next.SiteTitle == "" {
-		next.SiteTitle = "BlueMail Email"
-	}
+	next.SiteTitle = siteTitleOrDefault(req.SiteTitle)
 	if len([]rune(next.SiteTitle)) > 80 {
 		badRequest(w, errors.New("siteTitle must be 80 characters or fewer"))
 		return
@@ -975,7 +972,7 @@ func (a *App) handleTestSMTP(w http.ResponseWriter, r *http.Request) {
 		domain = "blue-mail.local"
 	}
 	now := a.now().UTC()
-	subject := "BlueMail Email SMTP 测试"
+	subject := ProductName + " SMTP 测试"
 	bodyText := "这是一封 SMTP 测试邮件。"
 	bodyHTML := smtpTestIntro + noticeEnd
 	if tpl, err := a.mailTemplate(r.Context(), smtpTestTemplateKey); err == nil {
@@ -1130,7 +1127,7 @@ func (a *App) loadPersistedSystemSettings(ctx context.Context) error {
 		case "publicBaseUrl":
 			cfg.PublicBaseURL = value
 		case "siteTitle":
-			cfg.SiteTitle = value
+			cfg.SiteTitle = siteTitleOrDefault(value)
 		case "smtpHost":
 			cfg.SMTPHost = value
 		case "smtpPort":
@@ -1381,8 +1378,8 @@ func systemSettingValues(cfg Config, seal func(string) string) map[string]string
 		"publicHostname":                  cfg.PublicHostname,
 		"publicBaseUrl":                   cfg.PublicBaseURL,
 		"siteTitle":                       cfg.SiteTitle,
-		"availableThemes":                 cfg.AvailableThemes,
-		"defaultTheme":                    cfg.DefaultTheme,
+		"availableThemes":                 persistedThemeIDs(cfg.AvailableThemes),
+		"defaultTheme":                    persistedThemeIDs(cfg.DefaultTheme),
 		"smtpHost":                        cfg.SMTPHost,
 		"smtpPort":                        cfg.SMTPPort,
 		"smtpUsername":                    cfg.SMTPUsername,

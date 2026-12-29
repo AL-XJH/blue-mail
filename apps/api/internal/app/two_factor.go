@@ -452,7 +452,7 @@ func (a *App) handleTwoFactorSetup(w http.ResponseWriter, r *http.Request) {
 	_ = a.clearLoginAccountFailures(r.Context(), user.Email)
 	respondJSON(w, http.StatusOK, map[string]any{
 		"secret":     secret,
-		"otpauthUrl": totpProvisioningURI("BlueMail Email", current.Email, secret),
+		"otpauthUrl": totpProvisioningURI(ProductName, current.Email, secret),
 	})
 }
 

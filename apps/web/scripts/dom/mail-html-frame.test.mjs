@@ -1,3 +1,4 @@
+import { registerHooks } from "node:module"
 import { after, test } from "node:test"
 import assert from "node:assert/strict"
 import { button, click, input } from "./setup.mjs"
@@ -6,9 +7,11 @@ import { createRoot } from "react-dom/client"
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
 
 globalThis.DOMParser = window.DOMParser
-const { createMailBodyFinder, stripHtml } = await import("@/lib/mail-html-text")
+const { createMailBodyFinder } = await import("@/lib/mail-body-finder")
+const { stripHtml } = await import("@/lib/mail-html-text")
 const { MailHtmlFrame } = await import("@/components/mail-html-frame")
-const { buildMailFrameSrcDoc, quotedHtmlComposerValue, htmlContainsMeaningfulContent } =
+const { buildMailFrameSrcDoc } = await import("@/components/mail-frame-document")
+const { quotedHtmlComposerValue, htmlContainsMeaningfulContent } =
   await import("@/components/mail-content")
 
 test("reader and plain reply text omit embedded styles without changing formatted mail", () => {
@@ -217,6 +220,20 @@ test("reader find moves through visible text, refreshes after toggles and reload
   assert.ok(!frame.getAttribute("sandbox").split(" ").includes("allow-scripts"))
   assert.equal(doc.querySelector("img").hasAttribute("src"), false)
   assert.ok(doc.querySelector('meta[http-equiv="Content-Security-Policy"]'))
+  const hook = registerHooks({
+    resolve(specifier, context, next) {
+      if (specifier === "@/components/mail-body-find") throw new Error("offline")
+      return next(specifier, context)
+    },
+  })
+  try {
+    await click(button("查找正文"))
+    assert.match(document.querySelector("[role=status]").textContent, /查找正文加载失败/)
+    await click(button("关闭查找"))
+    assert.equal(document.querySelector("iframe").contentDocument, doc)
+  } finally {
+    hook.deregister()
+  }
   await click(button("查找正文"))
   const field = document.querySelector('input[aria-label="查找可见正文"]')
   const status = () => document.querySelector("[role=search] [role=status]").textContent

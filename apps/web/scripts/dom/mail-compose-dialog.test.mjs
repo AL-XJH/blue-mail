@@ -390,6 +390,35 @@ test("rejecting a calendar file at the attachment cap leaves the card out and th
   assert.equal(document.querySelector('input[name="title"]').value, "Meeting with QA")
 })
 
+async function chooseOption(label, value) {
+  const control = document.querySelector('select[aria-label="' + label + '"]')
+  assert.ok(control)
+  await act(async () => {
+    control.value = value
+    control.dispatchEvent(new Event("change", { bubbles: true }))
+  })
+  assert.equal(control.value, value)
+}
+
+test("switching the sender preserves the current compose subject and updates draft ownership", async (t) => {
+  const save = t.mock.method(api, "saveDraft", async (payload) => ({
+    ...payload,
+    id: "draft",
+    imapModseq: 1,
+  }))
+  const { subject, runTimers } = await openComposer(t, {
+    mailboxes: [
+      { id: "box", address: "me@example.org" },
+      { id: "other", address: "other@example.org" },
+    ],
+  })
+  await input(subject, "Draft subject")
+  await chooseOption("发件邮箱", "other")
+  assert.equal(subject.value, "Draft subject")
+  await runTimers()
+  assert.equal(save.mock.calls.at(-1)?.arguments[0].mailboxId, "other")
+})
+
 test("accepting a calendar adds one matching attachment and one card without sending", async (t) => {
   const send = t.mock.method(api, "send", async () => assert.fail())
   await openComposer(t, {
@@ -398,8 +427,12 @@ test("accepting a calendar adds one matching attachment and one card without sen
   const editor = document.querySelector(".ProseMirror").editor
   await click(document.querySelector('[aria-label="日程"]'))
   await input(document.querySelector('input[name="title"]'), "Review")
+  await chooseOption("持续", "30")
+  await chooseOption("提醒", "5")
+  await chooseOption("重复", "weekly")
   await click(button("确定"))
   assert.ok(editor.getText().includes("Review"))
+  assert.match(editor.getText(), /30分钟[\s\S]*5分钟前[\s\S]*每周/)
   assert.equal(document.querySelectorAll("[data-schedule-card]").length, 1)
   assert.equal(document.querySelector('input[name="title"]'), null)
   assert.ok(document.body.textContent.includes("Review.ics"))

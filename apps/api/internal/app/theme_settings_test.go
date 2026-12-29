@@ -6,6 +6,28 @@ import (
 	"testing"
 )
 
+func TestLegacyDefaultSiteTitleUsesProductName(t *testing.T) {
+	a := newTestApp(t)
+	ts, _ := testServerClient(t, a)
+	visitor := &testClient{t: t, server: ts}
+	for title, want := range map[string]string{"BlueMail Email": "LapisMail", "": "LapisMail", "BlueMail Email Team": "BlueMail Email Team"} {
+		t.Setenv("BLUE_MAIL_SITE_TITLE", title)
+		if got := LoadConfig().SiteTitle; got != want {
+			t.Fatalf("configured title %q, want %q", got, want)
+		}
+		if _, err := a.db.Exec("INSERT OR REPLACE INTO system_settings(key,value,updated_at) VALUES('siteTitle',?,CURRENT_TIMESTAMP)", title); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.loadPersistedSystemSettings(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		var settings PublicSettings
+		if code := visitor.do("GET", "/api/public/settings", nil, &settings); code != http.StatusOK || settings.SiteTitle != want {
+			t.Fatalf("public settings status %d, title %q, want %q", code, settings.SiteTitle, want)
+		}
+	}
+}
+
 func TestThemeSettingsPersistence(t *testing.T) {
 	a := newTestApp(t)
 	ts, admin := testServerClient(t, a)
@@ -21,13 +43,29 @@ func TestThemeSettingsPersistence(t *testing.T) {
 			t.Fatalf("admin %d: %q %v", code, private.DefaultTheme, private.AvailableThemes)
 		}
 	}
-	check("blue", "blue", "jade", "iris", "amber")
+	check("ultramarine", "ultramarine", "jade", "iris", "amber")
 	post := func(body map[string]any, want int) {
 		t.Helper()
 		if code := admin.do("POST", "/api/admin/settings", body, nil); code != want {
 			t.Fatalf("%v: got %d, want %d", body, code, want)
 		}
 	}
+	post(map[string]any{"defaultTheme": "blue", "availableThemes": []string{"jade", "blue"}}, http.StatusOK)
+	check("ultramarine", "jade", "ultramarine")
+	post(map[string]any{"defaultTheme": "ultramarine", "availableThemes": []string{"ultramarine", "blue"}}, http.StatusBadRequest)
+	check("ultramarine", "jade", "ultramarine")
+	post(map[string]any{"defaultTheme": "ultramarine", "availableThemes": []string{"ultramarine", "jade"}}, http.StatusOK)
+	for key, want := range map[string]string{"defaultTheme": "blue", "availableThemes": "blue,jade"} {
+		var got string
+		if err := a.db.QueryRow("SELECT value FROM system_settings WHERE key=?", key).Scan(&got); err != nil || got != want {
+			t.Fatalf("stored %s = %q, want %q (error %v)", key, got, want, err)
+		}
+	}
+	a.updateConfig(func(cfg *Config) { cfg.DefaultTheme = ""; cfg.AvailableThemes = "" })
+	if err := a.loadPersistedSystemSettings(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	check("ultramarine", "ultramarine", "jade")
 	post(map[string]any{"defaultTheme": "jade", "availableThemes": []string{"iris", "jade"}}, http.StatusOK)
 	check("jade", "iris", "jade")
 	for _, invalid := range []map[string]any{

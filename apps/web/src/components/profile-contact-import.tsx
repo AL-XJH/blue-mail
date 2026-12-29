@@ -162,7 +162,7 @@ export default function ContactImport({
         />
         <p className="text-xs text-muted-foreground">
           {uiText(
-            "支持 Blue Mail 导出的 UTF-8 名片，每张一个邮箱。文件最多 2 MB、500 张名片。已有邮箱将跳过。"
+            "支持 LapisMail 导出的 UTF-8 名片，每张一个邮箱。文件最多 2 MB、500 张名片。已有邮箱将跳过。"
           )}
         </p>
       </div>

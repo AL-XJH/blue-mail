@@ -43,7 +43,7 @@ export function MailStatistics({
       <Card className="overflow-hidden" data-stats-empty>
         <CardContent className="flex min-h-44 flex-col items-center justify-center gap-3 py-10 text-center">
           <span className="flex h-10 w-10 items-center justify-center rounded-lg border border-border/70 bg-muted/40 text-muted-foreground">
-            <Inbox className="h-5 w-5" strokeWidth={1.5} aria-hidden />
+            <Inbox className="h-5 w-5" aria-hidden />
           </span>
           <p className="text-sm text-muted-foreground">{uiText("暂无邮件数据")}</p>
         </CardContent>
@@ -170,7 +170,7 @@ export function MailStatistics({
                       pathLength="100"
                       strokeDasharray={`${readRatio * 100} 100`}
                       data-stats-fill
-                      className="text-stats transition-[stroke-dasharray] duration-500 ease-out-quart motion-reduce:transition-none"
+                      className="text-stats transition-[stroke-dasharray] motion-reduce:transition-none"
                     />
                   </svg>
                   <div className="absolute inset-0 flex flex-col items-center justify-center">
@@ -236,7 +236,7 @@ export function MailStatistics({
                   <div
                     data-stats-fill
                     className={cn(
-                      "h-full rounded-full transition-[width] duration-500 ease-out-quart motion-reduce:transition-none",
+                      "h-full rounded-full transition-[width] motion-reduce:transition-none",
                       quotaRatio >= 0.9 ? "bg-destructive" : "bg-stats"
                     )}
                     style={{ width: `${Math.min(100, Math.max(0, quotaRatio * 100))}%` }}

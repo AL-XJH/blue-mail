@@ -1,9 +1,8 @@
+import { RouteLoading } from "@/components/route-startup"
 import React from "react"
 import ReactDOM from "react-dom/client"
-import { Mail } from "lucide-react"
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
 import { Navigate, RouterProvider, createBrowserRouter, useLocation } from "react-router-dom"
-import { getInitialLanguage, translateUiText } from "@/lib/language"
 import {
   IndexedQueryCache,
   persistQueryCache,
@@ -82,36 +81,7 @@ const MiniAppPage = React.lazy(async () => {
 })
 
 function lazyPage(element: React.ReactNode) {
-  return (
-    <React.Suspense
-      fallback={
-        <div
-          role="status"
-          aria-live="polite"
-          aria-busy="true"
-          className="grid min-h-dvh place-items-center px-4 py-8"
-        >
-          <div className="grid w-full max-w-44 justify-items-center gap-3 rounded-xl border bg-card p-5 text-center shadow-[var(--panel-shadow)]">
-            <div
-              aria-hidden="true"
-              className="grid size-12 place-items-center rounded-lg border border-brand/30 bg-brand-soft text-brand-strong"
-            >
-              <Mail className="size-5" strokeWidth={1.75} />
-            </div>
-            <div className="flex items-center gap-2 text-sm font-medium text-muted-foreground">
-              <span
-                aria-hidden="true"
-                className="size-3.5 rounded-[50%] border-2 border-brand/30 border-t-brand motion-safe:animate-spin"
-              />
-              {translateUiText("加载中…", getInitialLanguage())}
-            </div>
-          </div>
-        </div>
-      }
-    >
-      {element}
-    </React.Suspense>
-  )
+  return <React.Suspense fallback={<RouteLoading />}>{element}</React.Suspense>
 }
 
 // 旧的 /mail 深链（书签、通知）带 mailboxId/messageId 查询参数，重定向时必须保留。

@@ -3,11 +3,12 @@ package app
 import (
 	"bufio"
 	"context"
-	smtpserver "github.com/emersion/go-smtp"
 	"net"
 	"strings"
 	"testing"
 	"time"
+
+	smtpserver "github.com/emersion/go-smtp"
 )
 
 func TestSubmissionShutdownStopsBothListenersBeforeDrain(t *testing.T) {
@@ -32,7 +33,7 @@ func TestSubmissionShutdownStopsBothListenersBeforeDrain(t *testing.T) {
 		defer conn.Close()
 		conns = append(conns, conn)
 		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
-		if line := readSMTPReply(t, bufio.NewReader(conn)); !strings.HasPrefix(line, "220 ") {
+		if line := readSMTPReply(t, bufio.NewReader(conn)); !strings.HasPrefix(line, "220 "+a.config().PublicHostname+" LapisMail ") {
 			t.Fatal(line)
 		}
 	}

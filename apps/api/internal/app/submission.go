@@ -74,7 +74,13 @@ func (a *App) newSubmissionServer(addr string, tlsConfig *tls.Config) *smtpserve
 	}
 	s := smtpserver.NewServer(submissionBackend{app: a})
 	s.Addr = addr
-	s.Domain = a.config().PublicHostname
+	// go-smtp uses Domain as the prefix of its 220 greeting. Keep the
+	// SMTP hostname first and use the rest as the greeting's text.
+	hostname := strings.TrimSpace(a.config().PublicHostname)
+	if hostname == "" {
+		hostname = "localhost"
+	}
+	s.Domain = hostname + " " + ProductName
 	s.TLSConfig = tlsConfig
 	s.AllowInsecureAuth = false
 	s.MaxRecipients = defaultSubmissionMaxRecipients

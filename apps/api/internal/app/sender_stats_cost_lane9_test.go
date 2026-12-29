@@ -101,8 +101,29 @@ func TestLane9SenderPolicyStatsCost(t *testing.T) {
 			}
 		}
 		t.Logf("events=%d reads=%d elapsed=%v plan=%v", stats.AutoSpamCount, len(trace.reads), elapsed, plans)
-		if len(trace.reads) > tc.budget || len(plans) != 1 || !strings.Contains(plans[0], "SEARCH spam_interceptions ") {
+		if len(trace.reads) > tc.budget || len(plans) != 1 || strings.Count(plans[0], "SEARCH spam_interceptions ") != 1 {
 			t.Fatalf("expected one indexed history lookup within %d reads", tc.budget)
+		}
+		if tc.scope != "" && !strings.Contains(plans[0], "USING COVERING INDEX idx_spam_interceptions_user_mailbox (user_id=? AND mailbox_id=?)") {
+			t.Fatalf("mailbox lookup must skip other mailboxes of the same user: %s", plans[0])
+		}
+	}
+}
+
+func TestSpamInterceptionStatsIndexUpgrade(t *testing.T) {
+	a, user, _ := lane9SpamHistory(t, 32)
+	if _, err := a.db.Exec("DROP INDEX idx_spam_interceptions_user_mailbox"); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := a.migrate(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		var count int
+		err := a.db.QueryRow(`SELECT COUNT(*) FROM spam_interceptions INDEXED BY idx_spam_interceptions_user_mailbox
+ WHERE user_id=? AND mailbox_id='history'`, user.ID).Scan(&count)
+		if err != nil || count != 32 {
+			t.Fatalf("indexed history after migration: count=%d err=%v", count, err)
 		}
 	}
 }
@@ -136,12 +157,16 @@ func BenchmarkLane9SparseInterceptionStats(b *testing.B) {
 			b.ReportMetric(float64(reads.Load())/float64(b.N), "queries/op")
 		})
 	}
+	const dropIndex = "DROP INDEX idx_spam_interceptions_user_mailbox"
+	if _, err := a.db.Exec(dropIndex); err != nil {
+		b.Fatal(err)
+	}
 	run("baseline")
-	if _, err := a.db.Exec("CREATE INDEX lane9_owner_box ON spam_interceptions(user_id,mailbox_id)"); err != nil {
+	if err := a.migrate(b.Context()); err != nil {
 		b.Fatal(err)
 	}
 	run("owner_mailbox")
-	if _, err := a.db.Exec("DROP INDEX lane9_owner_box"); err != nil {
+	if _, err := a.db.Exec(dropIndex); err != nil {
 		b.Fatal(err)
 	}
 	run("baseline_again")

@@ -30,7 +30,7 @@ export const composerFontSizeValueByKey: Record<string, string> = Object.fromEnt
 export const composerTextColors = [
   ["#111827", "默认"],
   ["#dc2626", "红色"],
-  ["#2563eb", "蓝色"],
+  ["#293bc7", "群青"],
   ["#16a34a", "绿色"],
   ["#9333ea", "紫色"],
 ] as const
@@ -38,7 +38,7 @@ export const composerHighlightColors = [
   ["transparent", "无高亮"],
   ["#fef3c7", "黄色"],
   ["#dcfce7", "绿色"],
-  ["#dbeafe", "蓝色"],
+  ["#e0e4ff", "群青"],
   ["#fce7f3", "粉色"],
 ] as const
 export const composerEmojiOptions = [

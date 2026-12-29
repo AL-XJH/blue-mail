@@ -1,3 +1,4 @@
+import { StartupReady } from "@/components/route-startup"
 import * as React from "react"
 import { useInfiniteQuery, useQuery } from "@tanstack/react-query"
 import { Search } from "lucide-react"
@@ -83,6 +84,7 @@ export function AdminMessagesSection({
   return (
     <Card>
       <CardContent className="space-y-4 p-6">
+        <StartupReady waiting={messages.isLoading} />
         <div className="flex flex-col gap-3 xl:flex-row xl:items-center">
           <div className="flex items-center gap-2 xl:flex-1">
             <div className="relative flex-1">

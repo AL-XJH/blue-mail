@@ -27,7 +27,7 @@ import {
 import { cn } from "@/lib/utils"
 
 const paletteLabels = {
-  blue: "海蓝",
+  blue: "群青",
   matcha: "抹茶",
   fuji: "藤紫",
   kaki: "柿茶",
@@ -181,7 +181,7 @@ export function AppearancePicker() {
                       className="flex h-7 w-full max-w-14 overflow-hidden rounded-md border border-foreground/10 bg-clip-padding"
                     >
                       <span className="grid min-w-0 flex-1 place-items-center">
-                        {selected && <Check strokeWidth={2.5} />}
+                        {selected && <Check />}
                       </span>
                       <span className="w-1/5 bg-[hsl(var(--swatch-soft))]" />
                       <span className="w-1/5 bg-[hsl(var(--swatch-surface))]" />
@@ -222,7 +222,7 @@ export function AppearancePicker() {
                       className="flex h-7 w-full max-w-14 items-center overflow-hidden rounded-lg border border-brand/50 bg-card data-[shape=raised]:shadow-[var(--control-shadow)]"
                     >
                       <span className="grid h-full w-2/5 place-items-center bg-brand text-brand-foreground">
-                        {selected && <Check strokeWidth={2.5} />}
+                        {selected && <Check />}
                       </span>
                       <span className="grid min-w-0 flex-1 gap-1 px-1.5">
                         <span className="h-1 rounded-sm bg-brand/55" />

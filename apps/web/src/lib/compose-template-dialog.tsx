@@ -11,6 +11,7 @@ import { checkedMailPage, matchesMailDetail, usableComposeBody } from "@/lib/mai
 import { hasPermission } from "@/lib/permissions"
 import { cn } from "@/lib/utils"
 import { ComposerDialogHeading } from "@/components/mail-composer-parts"
+import { Skeleton } from "@/components/ui/skeleton"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogFooter } from "@/components/ui/dialog"
 import { Label } from "@/components/ui/label"
@@ -448,9 +449,9 @@ const DraftTemplates = React.memo(function DraftTemplates({
           <p role="status" className="text-sm text-muted-foreground">
             {uiText("正在加载草稿…")}
           </p>
-          <div aria-hidden="true" className="grid gap-2 motion-safe:animate-pulse">
-            <div className="h-2 w-2/5 rounded-full bg-border" />
-            <div className="h-2 w-3/5 rounded-full bg-border" />
+          <div aria-hidden="true" className="grid gap-2">
+            <Skeleton className="h-2 w-2/5 rounded-full bg-border" />
+            <Skeleton className="h-2 w-3/5 rounded-full bg-border" />
           </div>
         </div>
       )}

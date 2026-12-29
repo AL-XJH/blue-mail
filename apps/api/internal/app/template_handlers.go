@@ -7,6 +7,7 @@ import (
 	"html"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -63,31 +64,31 @@ type templateRenderData struct {
 
 // The envelope is decorative. Empty spans keep the wordmark readable in
 // text extracts and draw the flap even when a client strips the stylesheet.
-const noticeEmblem = `<span class="bm-emblem" style="display: inline-block; width: 32px; height: 32px; margin-right: 10px; vertical-align: middle; border-radius: 10px; background-color: #1761cd; box-shadow: 0 2px 5px rgba(20,83,172,0.2)">` +
+const noticeEmblem = `<span class="bm-emblem" style="display: inline-block; width: 32px; height: 32px; margin-right: 10px; vertical-align: middle; border-radius: 10px; background-color: #4338ca; box-shadow: 0 2px 5px rgba(55,48,163,0.2)">` +
 	`<span style="display: block; margin: 9px 6px; height: 14px; border-radius: 3px; background-color: #ffffff">` +
-	`<span style="display: block; width: 0; border-style: solid; border-width: 8px 10px 0; border-color: #1761cd transparent transparent">` +
+	`<span style="display: block; width: 0; border-style: solid; border-width: 8px 10px 0; border-color: #4338ca transparent transparent">` +
 	`<span style="display: block; width: 0; margin: -8px 0 0 -8px; border-style: solid; border-width: 6px 8px 0; border-color: #ffffff transparent transparent"></span></span></span></span>`
 
 // Inline styles provide the light fallback. Keep responsive and dark styles
 // scoped and free of media rules for the sanitizer. The explicit body keeps
 // the stylesheet in the reader's document mode.
-const noticeStart = `<style type="text/css">body.bm-mail, html:has(> body.bm-mail) { color-scheme: light dark; background-color: light-dark(#f2f6fc, #0d1626) !important; }
+const noticeStart = `<style type="text/css">body.bm-mail, html:has(> body.bm-mail) { color-scheme: light dark; background-color: light-dark(#f5f5ff, #0d1626) !important; }
 .bm-notice { color-scheme: light dark; overflow-wrap: anywhere; padding: clamp(12px, 4vw, 32px) clamp(8px, 2.5vw, 20px) !important; }
 .bm-notice .bm-card { box-sizing: border-box; padding: clamp(20px, 5vw, 32px) clamp(12px, 4vw, 32px) !important; background-color: light-dark(#ffffff, #162438) !important; color: light-dark(#132e50, #f1f6ff) !important; border-color: light-dark(#d7e3f2, #364c67) !important; }
-.bm-notice .bm-brand, .bm-notice strong, .bm-notice caption { color: light-dark(#1155aa, #a3d1ff) !important; }
-.bm-notice .bm-emblem { background-image: linear-gradient(145deg, #3186f5, #114ab7); }
+.bm-notice .bm-brand, .bm-notice strong, .bm-notice caption { color: light-dark(#3730a3, #c7d2fe) !important; }
+.bm-notice .bm-emblem { background-image: linear-gradient(145deg, #6366f1, #3730a3); }
 .bm-notice h1 { font-size: clamp(24px, 4vw, 28px) !important; }
 .bm-notice .bm-intro { color: light-dark(#405a78, #c3d5ec) !important; text-wrap: balance; }
-.bm-notice .bm-panel { background-color: light-dark(#f0f6ff, #203550) !important; padding-inline: clamp(10px, 3vw, 18px) !important; }
-.bm-notice .bm-advice { border-color: light-dark(#2870da, #83bbff) !important; text-wrap: balance; }
+.bm-notice .bm-panel { background-color: light-dark(#eef2ff, #312e5e) !important; padding-inline: clamp(10px, 3vw, 18px) !important; }
+.bm-notice .bm-advice { border-color: light-dark(#4f46e5, #a5b4fc) !important; text-wrap: balance; }
 .bm-notice table { table-layout: fixed; font-variant-numeric: tabular-nums; }
 .bm-notice tr { border-color: light-dark(#cfdef1, #425d7c) !important; }
 .bm-notice th { width: clamp(3.8em, 15vw, 5.5em) !important; color: light-dark(#405c7e, #b7cde7) !important; }
 .bm-notice td { text-wrap: balance; unicode-bidi: isolate; }</style>
-<body class="bm-mail" lang="zh-CN" style="margin: 0; background-color: #f2f6fc">
+<body class="bm-mail" lang="zh-CN" style="margin: 0; background-color: #f5f5ff">
 <div class="bm-notice" lang="zh-CN" dir="ltr" style="padding: 16px 8px; font-family: system-ui, Segoe UI, Arial, sans-serif; font-size: 16px; line-height: 1.65; text-align: left">
   <div class="bm-card" style="max-width: 560px; margin: 0 auto; padding: 20px 12px; border: 1px solid #d7e3f2; border-radius: 20px; background-color: #ffffff; color: #132e50; box-shadow: 0 8px 24px rgba(21,49,85,0.08)">
-    <p class="bm-brand" lang="en" style="margin: 0 0 20px; color: #1155aa; font-size: 15px; font-weight: 700; letter-spacing: 0.2px; line-height: 32px">` + noticeEmblem + `BlueMail Email</p>
+    <p class="bm-brand" lang="en" style="margin: 0 0 20px; color: #3730a3; font-size: 15px; font-weight: 700; letter-spacing: 0.2px; line-height: 32px">` + noticeEmblem + ProductName + `</p>
     <h1 style="margin: 0 0 6px; font-size: 24px; line-height: 1.35">`
 
 const noticeEnd = `
@@ -97,7 +98,7 @@ const noticeEnd = `
 
 const welcomeHTML = noticeStart + `欢迎使用</h1>
     <p class="bm-intro" style="margin: 0; color: #405a78">你的自建邮箱 <span lang="en">Webmail</span> 已经初始化完成。</p>
-    <p class="bm-panel bm-advice" style="margin: 20px 0 0; padding: 14px 10px; border: 1px solid #2870da; border-width: 0 0 0 4px; border-radius: 12px; background-color: #f0f6ff">请尽快<span style="display: inline-block"><strong>修改默认管理员密码</strong>，</span><span style="display: inline-block">并配置 <span lang="en" style="font-size: 15px; font-weight: 500">MX/<wbr>SPF/<wbr>DKIM/<wbr>DMARC</span>。</span></p>` + noticeEnd
+    <p class="bm-panel bm-advice" style="margin: 20px 0 0; padding: 14px 10px; border: 1px solid #4f46e5; border-width: 0 0 0 4px; border-radius: 12px; background-color: #eef2ff">请尽快<span style="display: inline-block"><strong>修改默认管理员密码</strong>，</span><span style="display: inline-block">并配置 <span lang="en" style="font-size: 15px; font-weight: 500">MX/<wbr>SPF/<wbr>DKIM/<wbr>DMARC</span>。</span></p>` + noticeEnd
 
 const smtpTestIntro = noticeStart + `SMTP 测试</h1>
     <p class="bm-intro" style="margin: 0; color: #405a78">这是一封 SMTP 测试邮件。</p>`
@@ -106,9 +107,9 @@ const smtpRowStart = `<tr style="border: 1px solid #cfdef1; border-width: 1px 0 
 const smtpRowValue = `</th><td dir="ltr" style="padding: 10px 0; vertical-align: top">`
 
 const smtpTestHTML = smtpTestIntro + `
-    <div class="bm-panel" style="margin: 20px 0 0; padding: 4px 6px; border-radius: 14px; background-color: #f0f6ff">
+    <div class="bm-panel" style="margin: 20px 0 0; padding: 4px 6px; border-radius: 14px; background-color: #eef2ff">
       <table width="100%" cellpadding="0" cellspacing="0" style="width: 100%; border-collapse: collapse; font-size: 15px; line-height: 1.6; color: inherit">
-        <caption style="padding: 10px 0; text-align: left; font-size: 16px; font-weight: 700; color: #1155aa">投递信息</caption>
+        <caption style="padding: 10px 0; text-align: left; font-size: 16px; font-weight: 700; color: #3730a3">投递信息</caption>
         <tbody>
           ` + smtpRowStart + "发件人" + smtpRowValue + `{{from}}</td></tr>
           ` + smtpRowStart + "收件人" + smtpRowValue + `{{to}}</td></tr>
@@ -121,36 +122,37 @@ const smtpTestHTML = smtpTestIntro + `
 // Existing installations seed templates with INSERT IGNORE. Display the new
 // layout only for untouched defaults, keeping stored content and revisions intact.
 func withDefaultMailLayout(tpl MailTemplate) MailTemplate {
-	const oldWelcome = "<p>你的自建邮箱 Webmail 已经初始化完成。</p><p>请尽快修改默认管理员密码，并配置 MX/SPF/DKIM/DMARC。</p>"
 	const oldSMTP = "<p>这是一封 SMTP 测试邮件。</p><p>发件人：{{from}}<br>收件人：{{to}}<br>时间：{{time}}<br>主机：{{publicHostname}}</p>"
-	// Match only the exact built-in cards from a9e9b877 and 3148a876.
-	// A class or text match could overwrite an administrator's styling.
-	var current, original, firstCard, secondCard string
+	// These fingerprints identify exact built-in HTML from earlier releases.
+	var original, legacySubject string
+	var legacyCards []string
 	switch tpl.Key {
 	case "welcome":
-		current, original = welcomeHTML, oldWelcome
-		firstCard = "96e0007d8a8caa0a753d3cfb494c3336bd516b51b792c3f1d1ba5407a407238c"
-		secondCard = "292842212eef9ae3c8e44dfa9dd4f39699335a07116ea80be252471594f49e89"
+		original, legacySubject = originalWelcomeHTML, "欢迎使用 BlueMail Email"
+		legacyCards = []string{
+			"96e0007d8a8caa0a753d3cfb494c3336bd516b51b792c3f1d1ba5407a407238c",
+			"292842212eef9ae3c8e44dfa9dd4f39699335a07116ea80be252471594f49e89",
+			"5fc03995c9402cc0ab8dea8fe97e089fdb14349535b641e632ffc8f4ff86abb2",
+		}
 	case smtpTestTemplateKey:
-		current, original = smtpTestHTML, oldSMTP
-		firstCard = "56949d5b503e02adce73ebc3edbaee0a01a32c33a96d863a51c1e2c1e686cd27"
-		secondCard = "4e85cc2c43ba464f5be9ecbb5281232d291675c18f1a15e7c249a7cad7d33186"
+		original, legacySubject = oldSMTP, "BlueMail Email SMTP 测试"
+		legacyCards = []string{
+			"56949d5b503e02adce73ebc3edbaee0a01a32c33a96d863a51c1e2c1e686cd27",
+			"4e85cc2c43ba464f5be9ecbb5281232d291675c18f1a15e7c249a7cad7d33186",
+			"47bc5017a932b900a71d734f8737e5a7b83fe6d12ce9251697186c85c006b8d1",
+		}
 	default:
 		return tpl
 	}
-	if tpl.BodyHTML == current {
-		return tpl
-	}
-	if tpl.BodyHTML != original {
-		if digest := hashToken(tpl.BodyHTML); digest != firstCard && digest != secondCard {
-			return tpl
-		}
-	}
 	for _, base := range defaultMailTemplates() {
-		if tpl.Key == base.Key && tpl.Name == base.Name && tpl.Subject == base.Subject && tpl.BodyText == base.BodyText {
-			tpl.BodyHTML = base.BodyHTML
-			break
+		if tpl.Key != base.Key || tpl.Name != base.Name || tpl.Subject != legacySubject || tpl.BodyText != base.BodyText {
+			continue
 		}
+		if tpl.BodyHTML == original || slices.Contains(legacyCards, hashToken(tpl.BodyHTML)) {
+			tpl.Subject = base.Subject
+			tpl.BodyHTML = base.BodyHTML
+		}
+		break
 	}
 	return tpl
 }
@@ -161,7 +163,7 @@ func defaultMailTemplates() []MailTemplate {
 		{
 			Key:       "welcome",
 			Name:      "欢迎邮件",
-			Subject:   "欢迎使用 BlueMail Email",
+			Subject:   "欢迎使用 " + ProductName,
 			BodyText:  "你的自建邮箱 Webmail 已经初始化完成。\n\n请尽快修改默认管理员密码，并配置 MX/SPF/DKIM/DMARC。",
 			BodyHTML:  welcomeHTML,
 			UpdatedAt: &now,
@@ -169,7 +171,7 @@ func defaultMailTemplates() []MailTemplate {
 		{
 			Key:       smtpTestTemplateKey,
 			Name:      "SMTP 测试",
-			Subject:   "BlueMail Email SMTP 测试",
+			Subject:   ProductName + " SMTP 测试",
 			BodyText:  "这是一封 SMTP 测试邮件。\n\n发件人：{{from}}\n收件人：{{to}}\n时间：{{time}}\n主机：{{publicHostname}}",
 			BodyHTML:  smtpTestHTML,
 			UpdatedAt: &now,
@@ -267,7 +269,7 @@ func plainTemplateHTML(text string) string {
 	const start = `<style type="text/css">body.bm-plain, html:has(> body.bm-plain) { color-scheme: light dark; background-color: light-dark(#ffffff, #162438); color: light-dark(#132e50, #f1f6ff); }
 body.bm-plain { padding: clamp(12px, 4vw, 28px) !important; }
 body.bm-plain > p { unicode-bidi: plaintext; overflow-wrap: anywhere; }
-body.bm-plain > p a[href] { color: light-dark(#1155aa, #a3d1ff); text-decoration: underline; text-underline-offset: 0.18em; }
+body.bm-plain > p a[href] { color: light-dark(#3730a3, #c7d2fe); text-decoration: underline; text-underline-offset: 0.18em; }
 body.bm-plain > p a[href]:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }</style>
 <body class="bm-plain" style="margin: 0; padding: 12px">`
 	return start + plainMailHTML(text) + "</body>"

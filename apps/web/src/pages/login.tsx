@@ -1,3 +1,4 @@
+import { StartupReady } from "@/components/route-startup"
 import { ApiError, errorMessage } from "@/lib/ui-errors"
 import { uiText, useLanguage as useUiLanguage } from "@/lib/language"
 import * as React from "react"
@@ -6,7 +7,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { ArrowRight, KeyRound, Link2, LockKeyhole } from "lucide-react"
 import { api } from "@/lib/api"
 import { credentialMutationOptions, useAuthSubmission } from "@/lib/auth-session"
-import { DEFAULT_SITE_TITLE } from "@/lib/constants"
+import { displaySiteTitle } from "@/lib/constants"
 import { safeInternalRedirectPath } from "@/lib/safe-redirect"
 import { useRetryAfter } from "@/hooks/use-retry-after"
 import { useMe } from "@/hooks/use-me"
@@ -130,7 +131,7 @@ export function LoginPage() {
   }
   return (
     <AuthShell
-      siteTitle={publicSettings.data?.siteTitle || DEFAULT_SITE_TITLE}
+      siteTitle={displaySiteTitle(publicSettings.data?.siteTitle)}
       icon={verifying ? <KeyRound className="h-4 w-4" /> : <LockKeyhole className="h-4 w-4" />}
       heading={verifying ? uiText("双因素验证") : uiText("账号登录")}
       footer={
@@ -148,6 +149,12 @@ export function LoginPage() {
         )
       }
     >
+      <StartupReady
+        waiting={
+          (!me.isUnauthorized && !me.isError && !me.isFetchedAfterMount && !me.isPaused) ||
+          loadingSettings
+        }
+      />
       <form
         className="space-y-4"
         // 关闭浏览器原生校验：其提示跟随浏览器 locale，改在提交时用 uiText 校验。

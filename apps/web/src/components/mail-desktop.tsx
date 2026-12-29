@@ -1,3 +1,4 @@
+import { StartupReady } from "@/components/route-startup"
 import * as React from "react"
 import type { PanelImperativeHandle } from "react-resizable-panels"
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@/components/ui/resizable"
@@ -13,6 +14,7 @@ export default function MailDesktop({
   sidebarPanelRef,
   onCollapseChange,
   fallback,
+  startupPending,
   split,
   children,
 }: {
@@ -20,6 +22,7 @@ export default function MailDesktop({
   sidebarPanelRef: React.RefObject<PanelImperativeHandle | null>
   onCollapseChange: (collapsed: boolean) => void
   fallback: React.ReactNode
+  startupPending: boolean
   split?: { left: React.ReactNode; right: React.ReactNode }
   children: React.ReactNode
 }) {
@@ -55,6 +58,7 @@ export default function MailDesktop({
       <ResizablePanel defaultSize="85%" minSize="60%">
         <section className="flex h-full min-h-0 flex-col">
           <React.Suspense fallback={fallback}>
+            <StartupReady waiting={startupPending} />
             {split ? (
               <ResizablePanelGroup direction="horizontal" className="min-h-0 flex-1">
                 <ResizablePanel defaultSize="28%" minSize="22%" maxSize="38%">

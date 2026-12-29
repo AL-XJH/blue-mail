@@ -17,15 +17,8 @@ import {
 import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
 import { Dialog, DialogContent, DialogFooter } from "@/components/ui/dialog"
-import { Input } from "@/components/ui/input"
+import { Input, NativeSelect } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select"
 import { toast } from "@/hooks/use-toast"
 import { type Language, uiText, useLanguage as useUiLanguage } from "@/lib/language"
 
@@ -182,18 +175,17 @@ export default function ScheduleDialog({
                 {customDuration ? (
                   <Input name="customDuration" required type="number" min={1} defaultValue="60" />
                 ) : (
-                  <Select value={duration} onValueChange={setDuration}>
-                    <SelectTrigger>
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      {durationOptions.map((item) => (
-                        <SelectItem key={item.value} value={item.value}>
-                          {uiText(item.label)}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
+                  <NativeSelect
+                    aria-label={uiText("持续")}
+                    value={duration}
+                    onChange={(event) => setDuration(event.currentTarget.value)}
+                  >
+                    {durationOptions.map((item) => (
+                      <option key={item.value} value={item.value}>
+                        {uiText(item.label)}
+                      </option>
+                    ))}
+                  </NativeSelect>
                 )}
                 <CheckLabel
                   id="schedule-custom-duration"
@@ -207,18 +199,17 @@ export default function ScheduleDialog({
               {customReminder ? (
                 <Input name="customReminder" required type="number" min={0} defaultValue="15" />
               ) : (
-                <Select value={reminder} onValueChange={setReminder}>
-                  <SelectTrigger>
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {reminderOptions.map((item) => (
-                      <SelectItem key={item.value} value={item.value}>
-                        {uiText(item.label)}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
+                <NativeSelect
+                  aria-label={uiText("提醒")}
+                  value={reminder}
+                  onChange={(event) => setReminder(event.currentTarget.value)}
+                >
+                  {reminderOptions.map((item) => (
+                    <option key={item.value} value={item.value}>
+                      {uiText(item.label)}
+                    </option>
+                  ))}
+                </NativeSelect>
               )}
               <CheckLabel
                 id="schedule-custom-reminder"
@@ -228,21 +219,19 @@ export default function ScheduleDialog({
               />
             </ScheduleRow>
             <ScheduleRow label={uiText("重复")}>
-              <Select
+              <NativeSelect
+                aria-label={uiText("重复")}
                 value={repeat}
-                onValueChange={(value) => setRepeat(value as ScheduleDraft["repeat"])}
+                onChange={(event) =>
+                  setRepeat(event.currentTarget.value as ScheduleDraft["repeat"])
+                }
               >
-                <SelectTrigger>
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  {repeatOptions.map((item) => (
-                    <SelectItem key={item.value} value={item.value}>
-                      {uiText(item.label)}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
+                {repeatOptions.map((item) => (
+                  <option key={item.value} value={item.value}>
+                    {uiText(item.label)}
+                  </option>
+                ))}
+              </NativeSelect>
               <CheckLabel
                 id="schedule-lunar"
                 label={uiText("农历")}

@@ -1222,7 +1222,7 @@ func (a *App) handleMailStats(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		// 附件和文件夹分别读取后，再次核对邮箱归属，避免并发改派泄露统计。
-		err = a.db.QueryRowContext(ctx, `SELECT (SELECT COUNT(*) FROM spam_interceptions si WHERE si.user_id=mb.user_id AND si.mailbox_id=mb.id)
+		err = a.db.QueryRowContext(ctx, `SELECT (SELECT COUNT(*) FROM spam_interceptions WHERE user_id=mb.user_id AND mailbox_id=mb.id)
  FROM mailboxes mb JOIN domains d ON d.id=mb.domain_id
  WHERE mb.id=? AND mb.user_id=? AND mb.status='active' AND d.status='active'`, mailboxID, userID).Scan(&stats.AutoSpamCount)
 		if err != nil {
@@ -1238,14 +1238,17 @@ func (a *App) handleMailStats(w http.ResponseWriter, r *http.Request) {
 			respondMailStatsError(w, err)
 			return
 		}
-		rows, err := a.db.QueryContext(ctx, `SELECT f.name,f.role,COALESCE(mc.total,0),COALESCE(mc.unread,0),COALESCE(mc.bytes,0)
+		// The all-mailbox response identifies rows by name and role. Combine
+		// matching folders across mailboxes so clients can render each row once.
+		rows, err := a.db.QueryContext(ctx, `SELECT f.name,f.role,COALESCE(SUM(mc.total),0),COALESCE(SUM(mc.unread),0),COALESCE(SUM(mc.bytes),0)
  FROM mailboxes mb JOIN folders f ON f.mailbox_id=mb.id
  LEFT JOIN (SELECT m.mailbox_id,m.folder_id,COUNT(*) AS total,
  SUM(CASE WHEN m.is_read=0 THEN 1 ELSE 0 END) AS unread,SUM(m.size_bytes) AS bytes
  FROM messages m WHERE m.mailbox_id IN (SELECT id FROM mailboxes WHERE user_id=?) AND `+a.localStatsMessageSQL()+`
  GROUP BY m.mailbox_id,m.folder_id) mc ON mc.mailbox_id=mb.id AND mc.folder_id=f.id
  WHERE mb.user_id=? AND NOT EXISTS (SELECT 1 FROM external_imap_folder_states efs WHERE efs.local_folder_id=f.id)
- ORDER BY CASE f.role WHEN 'inbox' THEN 1 WHEN 'sent' THEN 2 WHEN 'drafts' THEN 3 WHEN 'archive' THEN 4 WHEN 'spam' THEN 5 WHEN 'trash' THEN 6 ELSE 99 END`, userID, userID)
+ GROUP BY f.name,f.role
+ ORDER BY CASE f.role WHEN 'inbox' THEN 1 WHEN 'sent' THEN 2 WHEN 'drafts' THEN 3 WHEN 'archive' THEN 4 WHEN 'spam' THEN 5 WHEN 'trash' THEN 6 ELSE 99 END,f.name,f.role`, userID, userID)
 		if err != nil {
 			respondError(w, http.StatusInternalServerError, "failed to load folder stats")
 			return

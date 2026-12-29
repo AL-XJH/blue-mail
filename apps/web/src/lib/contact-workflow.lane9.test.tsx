@@ -103,7 +103,13 @@ test("duplicate autofill opens the original record and only a confirmed retry ch
   await render(items())
   assert.deepEqual(contactSuggestions(items(), "acc"), [initial])
   const draft = element<HTMLInputElement>('#root input[name="name"]')
-  draft.value = "Unsaved person"
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")!.set!.call(
+      draft,
+      "Unsaved person"
+    )
+    draft.dispatchEvent(new window.Event("input", { bubbles: true }))
+  })
   // Autofill did not dispatch input. Submit must recheck before the upsert.
   element<HTMLInputElement>('#root input[name="email"]').value = initial.email.toUpperCase()
   await click(button("保存联系人"))
@@ -178,9 +184,14 @@ test("retry exports the refreshed selection and never carries note consent into 
   await render([initial, other], true)
   assert.equal(download().disabled, true)
   await render([refreshed, other])
+  assert.equal(notes().getAttribute("aria-checked"), "false")
+  assert.equal(notes().disabled, true)
+  await click(button("重新核对"))
+  assert.equal(notes().getAttribute("aria-checked"), "false")
+  await click(notes())
   assert.equal(notes().getAttribute("aria-checked"), "true")
   await click(download())
-  assert.deepEqual(links, [["blob:contacts-2", "blue-mail-contacts.vcf"]])
+  assert.deepEqual(links, [["blob:contacts-2", "LapisMail-contacts.vcf"]])
   assert.equal(downloads[0].type, "text/vcard;charset=utf-8")
   assert.deepEqual((await downloads[0].text()).split("\r\n"), [
     "BEGIN:VCARD",

@@ -5,7 +5,7 @@ import {
   CircleAlert,
   Image,
   Link,
-  Pencil,
+  PencilLine,
   Search,
   SearchX,
 } from "lucide-react"
@@ -517,7 +517,7 @@ export function RenameAttachmentDialog({
           title={uiText("重命名附件")}
           aria-label={uiText("重命名附件 {0}", [file.name])}
         >
-          <Pencil />
+          <PencilLine />
         </Button>
       </DialogTrigger>
       {open && (

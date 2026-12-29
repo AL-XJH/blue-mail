@@ -116,7 +116,7 @@ export function ReaderEmptyState({ text }: { text: string }) {
         <div aria-hidden="true" className="relative mx-auto mb-5 size-16">
           <span className="absolute inset-0 -rotate-12 rounded-lg border border-brand/15 bg-brand-soft" />
           <div className="mail-detail-empty-icon relative flex size-full items-center justify-center rounded-lg border border-brand/20 bg-card text-brand-strong">
-            <Mail className="size-8" strokeWidth={1.6} />
+            <Mail className="size-8" />
           </div>
         </div>
         <p className="text-sm font-medium text-muted-foreground">{text}</p>

@@ -1,3 +1,4 @@
+import { StartupReady, RouteLoading } from "@/components/route-startup"
 import { useCredentialMutation } from "@/hooks/use-credential-mutation"
 import { authSessionGeneration } from "@/lib/auth-session"
 import { fetchProfileStats } from "@/lib/profile-stats"
@@ -111,7 +112,7 @@ const tabs: Record<Tab, { label: string; icon: React.ReactNode }> = {
   contacts: { label: "联系人管理", icon: <Contact className="h-4 w-4" /> },
   rules: { label: "收件规则", icon: <SlidersHorizontal className="h-4 w-4" /> },
   telegram: { label: "Telegram 通知", icon: <Send className="size-4" /> },
-  blocked: { label: "被拦截邮件", icon: <Ban className="h-4 w-4" /> },
+  blocked: { label: "邮件拦截", icon: <Ban className="h-4 w-4" /> },
   stats: { label: "数据统计", icon: <BarChart3 className="h-4 w-4" /> },
 }
 const tabKeys = Object.keys(tabs) as Tab[]
@@ -238,12 +239,11 @@ export function ProfilePage() {
     return false
   })
   const tab: Tab = rawTab && visibleTabKeys.includes(rawTab) ? rawTab : "profile"
-  // 联系人和无统计权限的资料页仅在侧栏缺少身份信息时才需要自有邮箱兜底。
+  // 联系人和资料页仅在侧栏缺少身份信息时才需要自有邮箱兜底。
   const needsMailboxFallback = !user?.displayName || !user.email
   const needsMailboxes =
     tab !== "apiTokens" &&
-    (needsMailboxFallback ||
-      (tab !== "contacts" && tab !== "telegram" && (tab !== "profile" || canViewStats)))
+    (needsMailboxFallback || (tab !== "contacts" && tab !== "telegram" && tab !== "profile"))
   const mailboxes = useSectionQuery({
     queryKey: ["mailboxes", "owned"],
     queryFn: api.myOwnedMailboxes,
@@ -305,7 +305,9 @@ export function ProfilePage() {
     [mailboxes.data?.items, mailboxId]
   )
   const statsMailbox = React.useMemo(
-    () => mailboxes.data?.items.find((m) => m.id === (statsMailboxId || mailboxId)),
+    () =>
+      mailboxes.data?.items.find((m) => m.id === (statsMailboxId || mailboxId)) ??
+      mailboxes.data?.items[0],
     [mailboxes.data?.items, statsMailboxId, mailboxId]
   )
   const clientsMailbox = React.useMemo(
@@ -330,18 +332,9 @@ export function ProfilePage() {
     refetchInterval: pageVisible && watchExternalAccounts ? 30_000 : false,
   })
   const stats = useSectionQuery({
-    // 完整统计（含按文件夹明细）只在「数据统计」页展示；个人中心概览改用轻量 summary，
-    // 避免一进个人中心就拉全量按文件夹聚合。
     queryKey: ["mail-stats-full", statsMailbox?.id || ""],
     queryFn: fetchProfileStats,
     enabled: tab === "stats" && !!statsMailbox?.id && canViewStats,
-  })
-  const overviewStats = useSectionQuery({
-    // 与邮件页共用 summary 缓存键（mail.tsx 也是 ["mail-stats", mailboxId] + mailStatsSummary），
-    // 只取总数/星标等计数，不拉按文件夹聚合。
-    queryKey: ["mail-stats", selectedMailbox?.id || ""],
-    queryFn: ({ signal }) => api.mailStatsSummary(selectedMailbox?.id || "", signal),
-    enabled: tab === "profile" && !!selectedMailbox?.id && canViewStats,
   })
   // 同一字段跨路由共享写入锁，名称和图片偏好仍可独立保存。
   const profileWrite = {
@@ -565,15 +558,11 @@ export function ProfilePage() {
     setParams(visibleNext === "profile" ? {} : { tab: visibleNext })
     setMobileSidebarOpen(false)
   }
-  if (me.isLoading)
-    return (
-      <div className="grid h-svh place-items-center text-muted-foreground">
-        {uiText("加载中...")}
-      </div>
-    )
+  if (me.isLoading) return <RouteLoading />
   if (me.isError || !user)
     return (
       <div className="grid h-svh place-items-center text-muted-foreground">
+        <StartupReady />
         {uiText("登录状态已失效")}
       </div>
     )
@@ -588,7 +577,7 @@ export function ProfilePage() {
       >
         <AccountHeader
           collapsed={sidebarCollapsed}
-          name={user.displayName || selectedMailbox?.address || "BlueMail"}
+          name={user.displayName || selectedMailbox?.address || "LapisMail"}
           email={user.email || selectedMailbox?.address}
           avatarUrl={user.avatarUrl}
           onBack={() => navigate("/")}
@@ -774,7 +763,27 @@ export function ProfilePage() {
     </div>
   )
   function renderTab() {
-    return <React.Suspense fallback={<ProfileTabSkeleton />}>{tabContent()}</React.Suspense>
+    const waiting = [
+      mailboxes,
+      mailboxApplyOptions,
+      publicSettings,
+      apiTokens,
+      contacts,
+      signatures,
+      rules,
+      forwardDirectory,
+      telegramSettings,
+      allowed,
+      blocked,
+      externalImapAccounts,
+      stats,
+    ].some((query) => query.isEnabled && query.isLoading)
+    return (
+      <React.Suspense fallback={<ProfileTabSkeleton />}>
+        <StartupReady waiting={waiting} />
+        {tabContent()}
+      </React.Suspense>
+    )
   }
 
   function tabContent() {
@@ -955,9 +964,6 @@ export function ProfilePage() {
         }}
         password={{ mutate: submitPassword, isPending: passwordPending }}
         passwordFormRef={passwordFormRef}
-        stats={overviewStats.data}
-        statsLoading={mailboxes.isLoading || overviewStats.isLoading}
-        showStats={canViewStats}
         twoFactorAvailable={publicSettings.data?.twoFactorEnabled !== false}
         showRemoteImages={me.data?.preferences?.showRemoteImages === true}
         updatePreferences={{

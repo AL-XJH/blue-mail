@@ -51,7 +51,6 @@ test("2FA setup releases the submitted password on success and error while keepi
               password: idle,
               updatePreferences: idle,
               twoFactorAvailable: available,
-              showStats: false,
               showRemoteImages: false,
             })
           )

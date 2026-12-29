@@ -109,7 +109,7 @@ for (const compact of [true, false]) {
 }
 
 test("text extraction retains HTML table boundaries and never returns active content", async () => {
-  const { searchableMailHtml } = await import("@/components/mail-content")
+  const { searchableMailHtml } = await import("@/components/mail-frame-document")
   assert.equal(
     searchableMailHtml(
       "<table><tr><th>金额</th><th>编号</th></tr><tr><td>10</td><td>23</td></tr></table>"

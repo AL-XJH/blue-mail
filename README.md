@@ -1,7 +1,7 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/readme/cover-dark.svg">
-    <img src="docs/readme/cover.svg" width="100%" alt="Blue Mail">
+    <img src="docs/readme/cover.svg" width="100%" alt="LapisMail">
   </picture>
 </p>
 
@@ -36,7 +36,7 @@
   <a href="docs/screenshots/webmail-detail.png">
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="docs/readme/webmail-dark.png">
-      <img src="docs/readme/webmail.png" width="100%" alt="Blue Mail 网页邮箱，左侧切换文件夹，中间查看收件箱，右侧阅读正文和下载附件">
+      <img src="docs/readme/webmail.png" width="100%" alt="LapisMail 网页邮箱，左侧切换文件夹，中间查看收件箱，右侧阅读正文和下载附件">
     </picture>
   </a>
 </p>
@@ -58,7 +58,7 @@
 
 ## 快速开始
 
-Blue Mail 适合部署在一台干净的 Linux 服务器上。首次安装不需要准备域名，先用服务器地址登录，之后再在后台完成域名和证书配置。
+LapisMail 适合部署在一台干净的 Linux 服务器上。首次安装不需要准备域名，先用服务器地址登录，之后再在后台完成域名和证书配置。
 
 ### 一键安装
 
@@ -98,7 +98,7 @@ curl -fsSL https://raw.githubusercontent.com/AL-XJH/blue-mail/main/install.sh | 
 <details>
 <summary><strong>自定义安装</strong>　指定版本、修改端口或进行自动化部署</summary>
 
-安装器默认将 Blue Mail 放在 `/opt/blue-mail`。需要脚本化部署时，可以把配置项放在命令前面传给安装脚本。
+安装器默认将 LapisMail 放在 `/opt/blue-mail`。需要脚本化部署时，可以把配置项放在命令前面传给安装脚本。
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/AL-XJH/blue-mail/main/install.sh | \
@@ -162,7 +162,7 @@ curl -fsSL https://raw.githubusercontent.com/AL-XJH/blue-mail/main/install.sh | 
 
 邮件、附件、账号配置和密钥都保存在服务器上。正式使用前请设置定期备份，并把备份复制到另一台安全的主机。
 
-Blue Mail 提供两种备份方式，按你的恢复目标选择即可。
+LapisMail 提供两种备份方式，按你的恢复目标选择即可。
 
 #### 加密备份与远端存储
 
@@ -285,10 +285,10 @@ docker build -f deploy/all-in-one/Dockerfile -t blue-mail:test .
 
 ## 许可与致谢
 
-Blue Mail 派生自 [LanQin996/LanQin-Email](https://github.com/LanQin996/LanQin-Email)，原项目版权归 LanQin996 所有。本仓库的修改同样按 [GNU GPL v3 only](LICENSE) 发布。第三方组件保留各自的许可证与版权声明。
+LapisMail 派生自 [LanQin996/LanQin-Email](https://github.com/LanQin996/LanQin-Email)，原项目版权归 LanQin996 所有。本仓库的修改同样按 [GNU GPL v3 only](LICENSE) 发布。第三方组件保留各自的许可证与版权声明。
 
 <p align="center">
-  <a href="#快速开始">快速开始 ↑</a>　·　<a href="assets/brand/blue-mail-logo.svg">查看 Blue Mail 标志</a>
+  <a href="#快速开始">快速开始 ↑</a>　·　<a href="assets/brand/blue-mail-logo.svg">查看 LapisMail 标志</a>
 </p>
 
 

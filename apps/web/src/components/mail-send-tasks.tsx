@@ -973,7 +973,7 @@ function MailboxStyleListView({
           aria-label={uiText(filterLabel)}
           title={uiText(filterLabel)}
           className={cn(
-            "relative inline-flex h-9 flex-none items-center gap-1.5 rounded-lg border px-2.5 text-xs font-normal transition-[border-color,background-color,color,box-shadow] duration-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/20",
+            "relative inline-flex h-9 flex-none items-center gap-1.5 rounded-lg border px-2.5 text-xs font-normal transition-[border-color,background-color,color,box-shadow] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/20",
             filterActive
               ? "border-brand/30 bg-brand-soft text-brand-strong"
               : "border-input bg-card text-muted-foreground shadow-[var(--control-shadow)] hover:border-brand/30 hover:bg-accent/70 hover:text-foreground"

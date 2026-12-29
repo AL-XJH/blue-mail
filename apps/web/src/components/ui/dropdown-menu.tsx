@@ -5,7 +5,7 @@ import { Check, ChevronRight } from "lucide-react"
 import { cn } from "@/lib/utils"
 
 const contentClass =
-  "z-50 max-h-[var(--radix-dropdown-menu-content-available-height)] min-w-[8rem] max-w-[min(calc(100vw-1rem),var(--radix-dropdown-menu-content-available-width))] overflow-y-auto overflow-x-hidden wrap-anywhere rounded-xl border border-border/70 bg-popover p-1 text-popover-foreground shadow-[var(--overlay-shadow)] data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:zoom-out-95 data-[state=open]:zoom-in-95 origin-[var(--radix-dropdown-menu-content-transform-origin)]"
+  "z-50 max-h-[var(--radix-dropdown-menu-content-available-height)] min-w-[8rem] max-w-[min(calc(100vw-1rem),var(--radix-dropdown-menu-content-available-width))] overflow-y-auto overflow-x-hidden wrap-anywhere rounded-xl border border-border/70 bg-popover p-1 text-popover-foreground shadow-[var(--overlay-shadow)] ui-motion data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:zoom-out-95 data-[state=open]:zoom-in-95 origin-[var(--radix-dropdown-menu-content-transform-origin)]"
 const itemClass =
   "text-sm outline-none transition-colors focus-visible:outline-solid focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
 

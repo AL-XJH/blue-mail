@@ -9,10 +9,7 @@ import (
 	"time"
 )
 
-// 不带 mailboxId 的 /me/stats 走多邮箱 LEFT JOIN 聚合。空邮箱在 LEFT JOIN 里
-// 产出一行 m.*=NULL，而 NOT EXISTS 对 NULL 行恒真，SUM 会给每个空邮箱白算
-// 一封；同一用户的 /me/stats/summary 用 COUNT(m.id) 不会。两个接口对不上时，
-// 资料页与邮件页会显示不同的总数。
+// 空邮箱不能额外计数。两个邮箱都有邮件时，同名同角色文件夹只返回一行。
 func TestMailStatsMultiMailboxIgnoresEmptyMailboxPlaceholder(t *testing.T) {
 	a, ctx, mailboxID := invariantFixture(t)
 	insertInboxMessage(t, a, ctx, mailboxID, "<multi-1@example.test>", false)
@@ -63,5 +60,35 @@ func TestMailStatsMultiMailboxIgnoresEmptyMailboxPlaceholder(t *testing.T) {
 	}
 	if full.UnreadMessages != baselineUnread || summary.UnreadMessages != baselineUnread {
 		t.Fatalf("unread stats=%d summary=%d, want %d", full.UnreadMessages, summary.UnreadMessages, baselineUnread)
+	}
+
+	id, _, _ := insertInboxMessage(t, a, ctx, "mbx_stats_empty", "<multi-3@example.test>", false)
+	if _, err := a.db.ExecContext(ctx, "UPDATE messages SET is_starred=1 WHERE id=?", id); err != nil {
+		t.Fatal(err)
+	}
+	for _, query := range []string{"", "?mailboxId=mbx_stats_empty"} {
+		var detail MailStats
+		var totals MailStatsSummary
+		call(a.handleMailStats, "/api/me/stats"+query, &detail)
+		call(a.handleMailStatsSummary, "/api/me/stats/summary"+query, &totals)
+		want := MailStatsFolderCount{Folder: "Inbox", Role: "inbox"}
+		if err := a.db.QueryRowContext(ctx, `SELECT COUNT(*),SUM(1-is_read),SUM(size_bytes) FROM messages
+			WHERE (mailbox_id='mbx_stats_empty' OR (?='' AND mailbox_id=?)) AND folder_id IN (SELECT id FROM folders WHERE role='inbox')`,
+			query, mailboxID).Scan(&want.Count, &want.Unread, &want.Bytes); err != nil {
+			t.Fatal(err)
+		}
+		var inboxes []MailStatsFolderCount
+		for _, folder := range detail.ByFolder {
+			if folder.Role == "inbox" {
+				inboxes = append(inboxes, folder)
+			}
+		}
+		if len(inboxes) != 1 || inboxes[0] != want {
+			t.Fatalf("scope %q: inboxes=%+v, want one %+v", query, inboxes, want)
+		}
+		if detail.TotalMessages != totals.TotalMessages || detail.UnreadMessages != totals.UnreadMessages ||
+			detail.StorageBytes != totals.StorageBytes || detail.StarredMessages != totals.StarredMessages || totals.StarredMessages != 1 {
+			t.Fatalf("scope %q: detail=%+v, summary=%+v", query, detail, totals)
+		}
 	}
 }

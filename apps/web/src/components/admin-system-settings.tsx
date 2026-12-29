@@ -4,7 +4,7 @@ import { uiText, useLanguage as useUiLanguage } from "@/lib/language"
 import { authSessionGeneration } from "@/lib/auth-session"
 import { ApiError, errorMessage } from "@/lib/ui-errors"
 import { refreshAfterWrite } from "@/lib/query-cache"
-import { DEFAULT_SITE_TITLE } from "@/lib/constants"
+import { displaySiteTitle } from "@/lib/constants"
 import * as React from "react"
 import { useIsMutating, useQuery, useQueryClient } from "@tanstack/react-query"
 import { Download, Trash2, Upload } from "lucide-react"
@@ -287,7 +287,8 @@ export default function SystemSettingsSection({ settings }: { settings?: SystemS
       "summaryAiModel",
     ] as const) {
       const value = form.get(name)
-      if (typeof value === "string" && value !== base[name]) changes[name] = value
+      const original = name === "siteTitle" ? displaySiteTitle(base.siteTitle) : base[name]
+      if (typeof value === "string" && value !== original) changes[name] = value
     }
     for (const name of [
       "maildirScanSeconds",
@@ -468,7 +469,7 @@ export default function SystemSettingsSection({ settings }: { settings?: SystemS
                 <Field
                   name="siteTitle"
                   label={uiText("网站标题")}
-                  defaultValue={settings?.siteTitle || DEFAULT_SITE_TITLE}
+                  defaultValue={displaySiteTitle(settings?.siteTitle)}
                   maxLength={80}
                 />
                 <Field

@@ -16,7 +16,7 @@ import {
   CloudCheck,
   LoaderCircle,
   Paperclip,
-  PenLine,
+  PencilLine,
   Save,
   Send,
   Undo2,
@@ -32,7 +32,7 @@ import {
 import { cn, formatBytes } from "@/lib/utils"
 import { Button } from "@/components/ui/button"
 import { RecipientInput } from "@/components/recipient-input"
-import { Input } from "@/components/ui/input"
+import { Input, NativeSelect } from "@/components/ui/input"
 import { Checkbox } from "@/components/ui/checkbox"
 import {
   Dialog,
@@ -42,13 +42,6 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog"
 import { Label } from "@/components/ui/label"
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select"
 import { ConfirmDialog } from "@/components/confirm-dialog"
 import {
   type ComposerValue,
@@ -172,7 +165,7 @@ type ScheduleAttempt = {
   token: string
 }
 
-// Radix Select 即使收起仍会挂载所有邮箱选项。输入收件人时复用整个发件栏。
+// 复用界面已有的原生选择器，输入收件人时不重复渲染发件栏。
 const SenderField = React.memo(function SenderField({
   composeMailboxes,
   selectedMailbox,
@@ -189,21 +182,23 @@ const SenderField = React.memo(function SenderField({
     <ComposeField label={uiText("发件邮箱")}>
       {(composeMailboxes.length > 1 || (!selectedMailbox && composeMailboxes.length > 0)) &&
       !senderLocked ? (
-        <Select value={selectedMailbox?.id || ""} onValueChange={changeSenderMailbox}>
-          <SelectTrigger
-            className="min-w-0 bg-background px-2.5 shadow-none hover:border-brand/40 focus-visible:bg-card sm:flex-1 [&>svg]:shrink-0"
-            aria-label={uiText("发件邮箱")}
-          >
-            <SelectValue placeholder={uiText("选择发件邮箱")} />
-          </SelectTrigger>
-          <SelectContent>
-            {composeMailboxes.map((item) => (
-              <SelectItem key={item.id} value={item.id}>
-                {item.address}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
+        <NativeSelect
+          value={selectedMailbox?.id || ""}
+          onChange={(event) => changeSenderMailbox(event.currentTarget.value)}
+          className="bg-background px-2.5 shadow-none hover:border-brand/40 focus-visible:bg-card sm:flex-1"
+          aria-label={uiText("发件邮箱")}
+        >
+          {!selectedMailbox && (
+            <option value="" disabled>
+              {uiText("选择发件邮箱")}
+            </option>
+          )}
+          {composeMailboxes.map((item) => (
+            <option key={item.id} value={item.id}>
+              {item.address}
+            </option>
+          ))}
+        </NativeSelect>
       ) : (
         <Input
           value={selectedMailbox?.address || uiText("未选择")}
@@ -2366,7 +2361,7 @@ function ComposeSession({
             <div className="pointer-events-none absolute inset-2 z-50 flex flex-col items-center justify-center gap-3 rounded-xl border-2 border-dashed border-brand bg-brand-soft/95 text-base font-medium text-brand-strong">
               <span
                 aria-hidden="true"
-                className="grid size-14 place-items-center rounded-lg border border-brand/20 bg-card shadow-[var(--panel-shadow)] motion-safe:animate-in motion-safe:zoom-in-90"
+                className="grid size-14 place-items-center rounded-lg border border-brand/20 bg-card shadow-[var(--panel-shadow)] ui-motion motion-safe:animate-in motion-safe:zoom-in-90"
               >
                 <Paperclip className="size-7" />
               </span>
@@ -2380,7 +2375,7 @@ function ComposeSession({
                   aria-hidden="true"
                   className="grid size-8 place-items-center rounded-lg border border-brand/15 bg-brand-soft text-brand-strong"
                 >
-                  <PenLine className="size-4" />
+                  <PencilLine className="size-4" />
                 </span>
                 {draftId ? uiText("编辑草稿") : uiText("写信")}
               </span>

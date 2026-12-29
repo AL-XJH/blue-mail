@@ -48,6 +48,22 @@ async function appContext(t, users = [], identity = {}) {
   }
 }
 
+test("startup releases the destination after auth redirects and server failures", async (t) => {
+  const open = await appContext(t)
+  for (const status of [401, 500]) {
+    const page = await open(undefined, "/profile", (page) =>
+      page.route("**/api/me", (route) => route.fulfill({ status, json: { error: "unavailable" } }))
+    )
+    await page
+      .locator(status === 401 ? 'input[type="password"]' : '[role="alert"]')
+      .first()
+      .waitFor()
+    assert.equal(new URL(page.url()).pathname, status === 401 ? "/login" : "/profile")
+    assert.equal(await page.locator("#bm-startup, #root[inert], .route-loading").count(), 0)
+    await page.close()
+  }
+})
+
 const style = (locator) =>
   locator.evaluate(async (el) => {
     await Promise.all(el.getAnimations().map((animation) => animation.finished))
@@ -114,12 +130,12 @@ test("profile presets keep keyboard focus visible and apply consistent shapes", 
     const initial = await previews()
     assert.equal(new Set(initial.map(([fill]) => fill)).size, 8)
     assert.ok(initial.every((parts) => new Set(parts).size === 3))
-    for (const label of ["海蓝", "抹茶", "藤紫", "琥珀", "樱色", "藏青", "石墨", "柿茶"]) {
+    for (const label of ["群青", "抹茶", "藤紫", "琥珀", "樱色", "藏青", "石墨", "柿茶"]) {
       await button(label).click()
       const { backgroundColor, color } = await style(done)
       colors.add(backgroundColor)
       assert.deepEqual(await previews(), initial)
-      if (label !== "海蓝") {
+      if (label !== "群青") {
         const swatch = button(label).locator("[data-swatch]")
         assert.equal((await style(swatch)).backgroundColor, backgroundColor, label)
       }
@@ -179,7 +195,7 @@ test("mobile and desktop tabs share appearance even while the mobile drawer is c
     .waitFor({ state: "attached" })
   await desktop.getByRole("button", { name: "柔和", pressed: true }).waitFor()
   await desktop.getByRole("button", { name: "恢复默认" }).click()
-  await picker.getByRole("button", { name: "海蓝", pressed: true }).waitFor()
+  await picker.getByRole("button", { name: "群青", pressed: true }).waitFor()
   await picker.getByRole("switch", { name: "深色模式", checked: false }).waitFor()
   await picker.getByRole("switch", { name: "高对比度", checked: false }).waitFor()
   await close.click()
@@ -280,23 +296,25 @@ test("switches and checkbox states stay visible with system forced colors", asyn
 
 test("loading skeletons retain a static outline in both system forced-color palettes", async (t) => {
   const open = await appContext(t)
-  let releaseIdentity
-  const pendingIdentity = new Promise((resolve) => {
-    releaseIdentity = resolve
+  let releaseUsers
+  const pendingUsers = new Promise((resolve) => {
+    releaseUsers = resolve
   })
   try {
     const page = await open({ width: 375, height: 667 }, undefined, async (page) => {
       await page.emulateMedia({ reducedMotion: "no-preference" })
-      await page.route("**/api/me", async (route) => {
-        await pendingIdentity
+      await page.route("**/api/admin/users", async (route) => {
+        await pendingUsers
         await route.fallback()
       })
     })
     const loading = page.locator('[role="status"][aria-busy="true"]').filter({
-      has: page.locator("main .skeleton-shimmer"),
+      has: page.locator(".skeleton-shimmer"),
     })
-    const bar = loading.locator("main .skeleton-shimmer:visible").first()
-    await bar.waitFor()
+    const bar = loading.locator(".skeleton-shimmer").first()
+    await bar.waitFor({ state: "attached" })
+    assert.ok(await page.locator("#bm-startup").isVisible())
+    assert.equal(await bar.isVisible(), false)
     const read = () =>
       bar.evaluate((el) => {
         const { borderRadius, outlineColor, outlineStyle, outlineWidth } = getComputedStyle(el)
@@ -305,7 +323,8 @@ test("loading skeletons retain a static outline in both system forced-color pale
         return { borderRadius, outlineColor, outlineStyle, outlineWidth, surface, animation }
       })
     assert.equal((await read()).animation, "ui-shimmer")
-    const geometry = await bar.boundingBox()
+    const geometry = () => bar.evaluate((el) => el.getBoundingClientRect().toJSON())
+    const original = await geometry()
     const radius = (await read()).borderRadius
     const surfaces = new Set()
     for (const colorScheme of ["light", "dark"]) {
@@ -319,15 +338,16 @@ test("loading skeletons retain a static outline in both system forced-color pale
       assert.ok((Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05) >= 3, colorScheme)
       assert.equal(forced.animation, "none", colorScheme)
       assert.equal(forced.borderRadius, radius, colorScheme)
-      assert.deepEqual(await bar.boundingBox(), geometry, colorScheme)
+      assert.deepEqual(await geometry(), original, colorScheme)
     }
     assert.equal(surfaces.size, 2, "the emulation used distinct light and dark canvases")
     await page.emulateMedia({ forcedColors: "none", reducedMotion: "reduce" })
     assert.equal((await read()).animation, "none")
-    releaseIdentity()
-    await loading.waitFor({ state: "hidden" })
+    releaseUsers()
+    await loading.waitFor({ state: "detached" })
+    await page.locator("#root").waitFor()
   } finally {
-    releaseIdentity()
+    releaseUsers()
   }
 })
 
@@ -432,7 +452,7 @@ test("high contrast strengthens muted text and control borders in both modes", a
   const ratio = (x, y) => (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05)
   for (const dark of [false, true]) {
     if (dark) await dialog.getByRole("switch", { name: "深色模式" }).click()
-    for (const label of ["海蓝", "石墨", "抹茶"]) {
+    for (const label of ["群青", "石墨", "抹茶"]) {
       await dialog.getByRole("button", { name: label }).click()
       const [background, text, border] = await dialog.evaluate((el) => [
         getComputedStyle(el).backgroundColor,
@@ -474,7 +494,7 @@ test("the picker has one tab stop per grid and displays the keyboard hint on foc
   await page.getByRole("switch", { name: "高对比度" }).focus()
   await page.keyboard.press("Tab")
   const focused = (name) => button(name).evaluate((el) => document.activeElement === el)
-  assert.ok(await focused("海蓝"))
+  assert.ok(await focused("群青"))
   await page.getByText("方向键切换").first().waitFor({ state: "visible" })
   await page.keyboard.press("ArrowDown")
   assert.ok(await focused("琥珀"))
@@ -495,6 +515,17 @@ test("in-app reduced motion stops CSS effects even without an OS preference", as
   await page.emulateMedia({ reducedMotion: "no-preference" })
   const picker = page.getByRole("button", { name: "主题外观" })
   await picker.click()
+  const dialog = page.getByRole("dialog")
+  const icon = dialog.locator(".lucide").first()
+  const iconStyle = () =>
+    icon.evaluate((el) => {
+      const { strokeWidth, fill, stroke, color } = getComputedStyle(el)
+      return [parseFloat(strokeWidth), fill, stroke === color]
+    })
+  assert.deepEqual(await iconStyle(), [1.75, "none", true])
+  assert.equal(await dialog.evaluate((el) => getComputedStyle(el).animationDuration), "0.2s")
+  await dialog.getByRole("switch", { name: "高对比度" }).click()
+  assert.deepEqual(await iconStyle(), [2, "none", true])
   const motion = page.getByRole("switch", { name: "减少动态效果" })
   const duration = () => motion.evaluate((el) => getComputedStyle(el).transitionDuration)
   assert.notEqual(await duration(), "0s")
