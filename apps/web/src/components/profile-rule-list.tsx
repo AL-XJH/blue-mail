@@ -63,6 +63,18 @@ export function ProfileRuleList({
     () => new Map(mailboxes.map((m) => [m.id, m.address])),
     [mailboxes]
   )
+  // 查询结果使用不可变行。目录变化时丢弃摘要，翻页和搜索共用同一份条件与动作文本。
+  const summaryFor = React.useMemo(() => {
+    const cache = new WeakMap<MailRule, ReturnType<typeof summarizeRule>>()
+    return (item: MailRule) => {
+      let summary = cache.get(item)
+      if (!summary) {
+        summary = summarizeRule(item, addresses)
+        cache.set(item, summary)
+      }
+      return summary
+    }
+  }, [addresses])
   const mailboxOptions = React.useMemo(
     () =>
       mailboxes.map((m) => (
@@ -78,10 +90,10 @@ export function ProfileRuleList({
   const searchText = React.useMemo(() => {
     if (!searching) return undefined
     return items.map((item) => {
-      const { conditions, actions } = summarizeRule(item, addresses)
+      const { conditions, actions } = summaryFor(item)
       return [item.name, conditions, actions].join("\n").toLowerCase()
     })
-  }, [items, addresses, searching])
+  }, [items, summaryFor, searching])
   const filtering = Boolean(query || status || scope)
   const filtered = React.useMemo(() => {
     if (!filtering) return undefined
@@ -232,7 +244,7 @@ export function ProfileRuleList({
                 key={items[index].id}
                 item={items[index]}
                 position={index + 1}
-                addresses={addresses}
+                summaryFor={summaryFor}
                 onDelete={onDelete}
                 deleting={deleting}
               />
@@ -247,14 +259,15 @@ export function ProfileRuleList({
 const RuleListItem = React.memo(function RuleListItem({
   item,
   position,
-  addresses,
+  summaryFor,
   onDelete,
   deleting,
-}: { item: MailRule; position: number; addresses: ReadonlyMap<string, string> } & RuleDeleteProps) {
-  const { conditions, actions } = React.useMemo(
-    () => summarizeRule(item, addresses),
-    [item, addresses]
-  )
+}: {
+  item: MailRule
+  position: number
+  summaryFor: (item: MailRule) => ReturnType<typeof summarizeRule>
+} & RuleDeleteProps) {
+  const { conditions, actions } = summaryFor(item)
   const [confirmOpen, setConfirmOpen] = React.useState(false)
   const [expanded, setExpanded] = React.useState(false)
   const detailClass = expanded ? "min-w-0 wrap-anywhere whitespace-pre-wrap" : "truncate"

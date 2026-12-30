@@ -1,9 +1,10 @@
+import { adminApi } from "@/lib/admin-api"
 import { StartupReady } from "@/components/route-startup"
 import * as React from "react"
 import { useInfiniteQuery } from "@tanstack/react-query"
 import { Link } from "react-router-dom"
 import { Copy, Search } from "lucide-react"
-import { api, type ListResponse, type SendQueueAuditEvent } from "@/lib/api"
+import type { ListResponse, SendQueueAuditEvent } from "@/lib/api-types"
 import { copyToClipboard } from "@/lib/clipboard"
 import { uiText, useLanguage as useUiLanguage } from "@/lib/language"
 import { errorMessage } from "@/lib/ui-errors"
@@ -74,7 +75,7 @@ export function AdminSendAuditSection({ canViewQueue = false }: { canViewQueue?:
     ],
     enabled: !invalidRange,
     queryFn: ({ pageParam, signal }) =>
-      api.adminSendAudit(
+      adminApi.adminSendAudit(
         {
           mailboxId: mailboxId === "all" ? "" : mailboxId,
           event: event === "all" ? "" : event,

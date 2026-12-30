@@ -11,6 +11,7 @@ Object.defineProperty(globalThis, "localStorage", { value: window.localStorage }
 const desktop = new window.EventTarget()
 desktop.matches = false
 window.matchMedia = () => desktop
+const { authApi } = await import("@/lib/auth-api")
 const { ProfilePage } = await import("@/pages/profile")
 const { api } = await import("@/lib/api")
 
@@ -45,7 +46,7 @@ test("profile shortcuts operate the visible drawer and panel without changing ot
     client.clear()
     window.close()
   })
-  t.mock.method(api, "me", async () => ({
+  t.mock.method(authApi, "me", async () => ({
     user: {
       id: "u",
       role: "user",
@@ -54,7 +55,7 @@ test("profile shortcuts operate the visible drawer and panel without changing ot
       permissions: ["mail.contacts.manage"],
     },
   }))
-  const settings = t.mock.method(api, "publicSettings", async () => ({}))
+  const settings = t.mock.method(authApi, "publicSettings", async () => ({}))
   const tokens = t.mock.method(api, "apiTokens", async () => ({ items: [] }))
   const contacts = t.mock.method(api, "contacts", async () => ({
     items: [{ id: "contact", email: "test@example.org", name: "Test", note: "" }],
@@ -120,7 +121,16 @@ test("profile shortcuts operate the visible drawer and panel without changing ot
   assert.ok(button("联系人管理"))
   await shortcut(document.body, { repeat: true })
   assert.ok(drawer())
-  await shortcut(document.body, { ctrlKey: false, metaKey: true })
+  await click(button("主题外观"))
+  for (let i = 0; i < 20 && !button("完成"); i++) await act(async () => delay(10))
+  assert.ok(button("完成"))
+  assert.equal(await shortcut(button("完成")), false)
+  assert.ok(button("完成"))
+  await click(button("完成"))
+  const contactNav = button("联系人管理")
+  assert.ok(drawer().contains(contactNav))
+  await act(() => contactNav.focus())
+  assert.equal(await shortcut(document.activeElement, { ctrlKey: false, metaKey: true }), true)
   assert.equal(drawer(), null)
   await click(document.querySelector('[aria-label="打开导航"]'))
   await resize(true)

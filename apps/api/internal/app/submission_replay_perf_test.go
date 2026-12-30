@@ -83,7 +83,7 @@ func TestSubmissionBatchesAuditAndIsolatesFailures(t *testing.T) {
 		wantAudits, wantHooks int
 		wantSQL               int64
 	}{
-		{name: "batched", wantAudits: 2, wantHooks: 2, wantSQL: 15},
+		{name: "batched", wantAudits: 2, wantHooks: 2, wantSQL: 14},
 		{name: "accepted audit fails", trigger: `CREATE TRIGGER deny_accepted BEFORE INSERT ON send_audit_events
  WHEN NEW.event='accepted' BEGIN SELECT RAISE(ABORT,'audit unavailable'); END `, wantAudits: 1, wantHooks: 1},
 		{name: "queued webhook fails", trigger: `CREATE TRIGGER deny_queued_hook BEFORE INSERT ON status_webhook_outbox

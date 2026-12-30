@@ -1,7 +1,7 @@
 import * as React from "react"
 import type { MailMessage } from "@/lib/api"
 import { MailHtmlFrame } from "@/components/mail-html-frame"
-import { inlineImageSources } from "@/lib/mail-format"
+import { inlineImageSources } from "@/lib/mail-inline-images"
 
 export default function AdminMessageBody({
   message,

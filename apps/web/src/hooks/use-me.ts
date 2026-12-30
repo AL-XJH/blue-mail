@@ -1,3 +1,4 @@
+import { authApi } from "@/lib/auth-api"
 import {
   useQuery,
   useQueryClient,
@@ -5,7 +6,6 @@ import {
   type QueryFunctionContext,
   type UseQueryOptions,
 } from "@tanstack/react-query"
-import { api } from "@/lib/api"
 import type { User, UserPreferences } from "@/lib/api"
 import { authSessionGeneration, startAuthSession, useAuthSession } from "@/lib/auth-session"
 import { clearQueryCacheSnapshot } from "@/lib/query-cache"
@@ -41,7 +41,7 @@ export async function fetchMe(context: QueryFunctionContext) {
   const { client } = context
   const generation = authSessionGeneration()
   const previous = client.getQueryData<MeResponse>(["me"])
-  const data = await api.me(context.signal)
+  const data = await authApi.me(context.signal)
   context.signal.throwIfAborted()
   if (generation !== authSessionGeneration()) throw new ApiError(401, "unauthorized")
   if (!validIdentity(data?.user)) throw new ApiError(0, "响应内容格式错误")

@@ -7,8 +7,8 @@ import "./setup.mjs"
 import { act, createElement as h } from "react"
 import { createRoot } from "react-dom/client"
 const { PwaSupport } = await import("@/components/pwa-support")
-const { createBrowserRouter } = await import("react-router-dom")
-const createRouter = () => createBrowserRouter([{ path: "/tg" }, { path: "*" }], { window })
+const { BrowserRouter } = await import("react-router-dom")
+const app = () => h(BrowserRouter, { window }, h(PwaSupport))
 
 test("install metadata and worker registration respect the page environment and existing ownership", async (t) => {
   const root = createRoot(document.getElementById("root"))
@@ -34,9 +34,7 @@ test("install metadata and worker registration respect the page environment and 
     await act(() => root.render(null))
     Object.defineProperty(window, "isSecureContext", { configurable: true, value: enabled })
     window.history.replaceState({}, "", path)
-    const router = createRouter()
-    t.after(() => router.dispose())
-    await act(() => root.render(h(PwaSupport, { router })))
+    await act(() => root.render(app()))
   }
   await render("/login", false)
   assert.ok(!manifest())
@@ -55,7 +53,10 @@ test("install metadata and worker registration respect the page environment and 
 })
 
 test("a route change withdraws install links and cancels a late worker lookup in the mini app", async (t) => {
-  const router = createRouter()
+  const go = (path) => act(async () => {
+    window.history.pushState({}, "", path)
+    window.dispatchEvent(new window.PopStateEvent("popstate"))
+  })
   const root = createRoot(document.getElementById("root"))
   const lookup = Promise.withResolvers()
   let checks = 0
@@ -68,27 +69,29 @@ test("a route change withdraws install links and cancels a late worker lookup in
   Object.defineProperty(window, "isSecureContext", { configurable: true, value: true })
   t.after(async () => {
     await act(async () => root.unmount())
-    router.dispose()
     window.history.replaceState({}, "", "/")
     delete window.navigator.serviceWorker
     delete window.isSecureContext
   })
   const manifest = () => document.head.querySelector('link[rel="manifest"]')
-  await act(async () => root.render(h(PwaSupport, { router })))
+  await act(async () => root.render(app()))
   assert.ok(manifest())
   assert.equal(checks, 1)
-  await act(async () => router.navigate("/TG/"))
+  await go("/TG/")
   assert.ok(!manifest())
   assert.equal(document.head.querySelector('link[rel="apple-touch-icon"]'), null)
   await act(async () => lookup.resolve(undefined))
   assert.equal(registrations, 0)
-  await act(async () => router.navigate("/profile"))
+  await go("/profile")
   assert.ok(manifest())
   assert.equal(registrations, 1)
-  await act(async () => router.navigate("/profile?section=overview"))
+  await go("/profile?section=overview")
   assert.equal(checks, 2)
-  await act(async () => router.navigate("/%74g"))
+  await go("/%74g")
   assert.ok(!manifest())
+  await go("/%74G/deep-link")
+  assert.ok(!manifest())
+  assert.equal(checks, 2)
 })
 
 test("the offline response authorizes only its fixed script and retries once on request", async () => {

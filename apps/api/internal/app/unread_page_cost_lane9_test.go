@@ -88,18 +88,21 @@ func TestLane9SparseUnreadInboxCursorCost(t *testing.T) {
 					for _, read := range trace.reads {
 						plan := read.plan(t, db)
 						plans = append(plans, plan)
-						// The page's CTEs also do bounded sorting and grouping.
-						// Only the partial-index search needs the cursor range.
+						// The cursor needs time ordering. The separate count can also
+						// seek exactly the unread range on the covering usage index.
+						counting := strings.HasPrefix(read.statement, "SELECT COUNT(*) FROM messages m WHERE ")
 						for _, step := range strings.Split(plan, " | ") {
-							if !strings.Contains(step, index) {
-								continue
+							const partial = "SEARCH m USING COVERING INDEX " + index + " ("
+							const usage = "SEARCH m USING COVERING INDEX idx_messages_mailbox_usage ("
+							if counting {
+								countIndexed = countIndexed || step == partial+rangeKey+")" || step == usage+rangeKey+" AND is_read=?)"
+							} else {
+								pageIndexed = pageIndexed || strings.HasPrefix(step, partial+seekKey)
 							}
-							pageIndexed = pageIndexed || strings.Contains(step, seekKey)
-							countIndexed = countIndexed || strings.HasSuffix(step, "("+rangeKey+")")
 						}
 					}
 					if !pageIndexed || !countIndexed {
-						t.Fatalf("partial index missing for page=%t or count=%t: %v", !pageIndexed, !countIndexed, plans)
+						t.Fatalf("covering range missing for page=%t or count=%t: %v", !pageIndexed, !countIndexed, plans)
 					}
 				}
 				if len(page.Items) == 0 {
@@ -111,6 +114,28 @@ func TestLane9SparseUnreadInboxCursorCost(t *testing.T) {
 					// removed. An empty page still reports the full filter total.
 					last := page.Items[len(page.Items)-1]
 					cursor = encodeMessageListCursor(last.ReceivedAt, last.ID)
+				}
+			}
+		})
+	}
+}
+
+// Compare the two covering ranges SQLite may use for the count. The page
+// still needs the partial index because it also seeks on received_at and id.
+func BenchmarkUnreadFolderCountRanges(b *testing.B) {
+	a, mb, inbox := seedSparseFolderFilters(b, 8000)
+	for _, index := range []string{"idx_messages_unread_folder_received_id", "idx_messages_mailbox_usage"} {
+		b.Run(index, func(b *testing.B) {
+			query := `SELECT COUNT(*) FROM messages m INDEXED BY ` + index + ` WHERE m.mailbox_id=? AND m.folder_id=? AND m.is_read=0 AND ` + localListMessageSQLite
+			stmt, err := a.db.Prepare(query)
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer stmt.Close()
+			for b.Loop() {
+				var n int
+				if err := stmt.QueryRow(mb, inbox).Scan(&n); err != nil || n != 80 {
+					b.Fatal(n, err)
 				}
 			}
 		})

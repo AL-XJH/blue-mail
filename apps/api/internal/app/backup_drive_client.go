@@ -62,6 +62,12 @@ func driveClientGeneration(clientID, secret string) string {
 // environment field is present, the environment owns this setting: a partial
 // environment is locked and unavailable, never a silent database fallback.
 func (a *App) backupDriveClient(ctx context.Context) (effectiveDriveClient, error) {
+	return a.backupDriveClientWith(func(config *backupDriveClientSecret) (string, error) {
+		return a.backupRead(ctx, backupDriveClientSetting, config)
+	})
+}
+
+func (a *App) backupDriveClientWith(load func(*backupDriveClientSecret) (string, error)) (effectiveDriveClient, error) {
 	cfg := a.config()
 	id := strings.TrimSpace(cfg.BackupDriveClientID)
 	secret := strings.TrimSpace(cfg.BackupDriveClientSecret)
@@ -75,7 +81,7 @@ func (a *App) backupDriveClient(ctx context.Context) (effectiveDriveClient, erro
 		return effectiveDriveClient{Source: "none", Editable: true}, errBackupDriveClientUnavailable
 	}
 	var config backupDriveClientSecret
-	raw, err := a.backupRead(ctx, backupDriveClientSetting, &config)
+	raw, err := load(&config)
 	if errors.Is(err, sql.ErrNoRows) {
 		return effectiveDriveClient{Source: "none", Editable: true, Revision: "0"}, nil
 	}
@@ -229,6 +235,10 @@ type backupDriveGuard struct {
 }
 
 func (g *backupDriveGuard) accepts(ctx context.Context, a *App, record backupDestinationRecord) bool {
+	return g.acceptsWith(a, record, func() (effectiveDriveClient, error) { return a.backupDriveClient(ctx) })
+}
+
+func (g *backupDriveGuard) acceptsWith(a *App, record backupDestinationRecord, load func() (effectiveDriveClient, error)) bool {
 	if record.Config.Type != "drive" {
 		return true
 	}
@@ -237,7 +247,7 @@ func (g *backupDriveGuard) accepts(ctx context.Context, a *App, record backupDes
 	}
 	if !g.loaded {
 		g.loaded = true
-		client, err := a.backupDriveClient(ctx)
+		client, err := load()
 		_, redirectErr := backupDriveRedirectURI(a.config().PublicBaseURL)
 		if err == nil && redirectErr == nil {
 			g.clientID, g.generation, g.raw = client.ClientID, client.Generation, client.raw

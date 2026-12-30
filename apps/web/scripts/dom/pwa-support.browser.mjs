@@ -82,8 +82,10 @@ test(
     }
     await retry.check()
     await retry.uncheck()
+    await retry.focus()
     await context.setOffline(false)
     await page.getByRole("status").filter({ hasText: "设备已联网" }).waitFor()
+    assert.equal(await reload.evaluate((el) => el === document.activeElement), true)
     await reload.click()
     await manifest.waitFor({ state: "attached" })
     assert.equal(page.url(), url)
@@ -99,6 +101,15 @@ test(
       return requests.map(({ url }) => url).sort()
     })
     assert.deepEqual(cached, ["apple-touch-icon.png", "icon-192.png", "icon-512.png", "manifest.webmanifest", "maskable-512.png", "offline.html", "offline.js", "pwa-192.png", "pwa-512.png"].map(name => new URL("/" + name, url).href))
+    await page.evaluate(async () => {
+      for (const key of await caches.keys()) await caches.delete(key)
+    })
+    await context.setOffline(true)
+    await page.reload()
+    await retry.focus()
+    await context.setOffline(false)
+    await page.getByRole("status").filter({ hasText: "设备已联网" }).waitFor()
+    assert.equal(await reload.evaluate((el) => el === document.activeElement), true)
   }
 )
 
@@ -124,8 +135,11 @@ test("a failed lazy route reloads its deep link once only after explicit offline
   await context.setOffline(true)
   await retry.check()
   await retry.uncheck()
+  await retry.focus()
   await context.setOffline(false)
   await manual.waitFor()
+  const reload = page.getByRole("button", { name: "重新加载" })
+  assert.equal(await reload.evaluate((el) => el === document.activeElement), true)
   assert.equal(attempts, 1)
   await context.setOffline(true)
   await retry.waitFor()

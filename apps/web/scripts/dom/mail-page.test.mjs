@@ -19,8 +19,10 @@ globalThis.EventSource = class extends EventTarget {
   close() {}
 }
 globalThis.DOMParser = window.DOMParser
+const { authApi } = await import("@/lib/auth-api")
 const { MailPage } = await import("@/pages/mail")
 const { api } = await import("@/lib/api")
+const { ApiError } = await import("@/lib/ui-errors")
 const { useToasts } = await import("@/hooks/use-toast")
 after(() => window.close())
 
@@ -66,14 +68,14 @@ async function mountMail(
     await act(async () => root.unmount())
     client.clear()
   })
-  t.mock.method(api, "me", async () => ({
+  t.mock.method(authApi, "me", async () => ({
     user: {
       id: "u",
       role: "user",
       permissions: ["mail.access", "mail.messages.read", ...permissions],
     },
   }))
-  t.mock.method(api, "publicSettings", async () => settings)
+  t.mock.method(authApi, "publicSettings", async () => settings)
   t.mock.method(api, "myMailboxes", mailboxes)
   const empty = async () => ({ items: [] })
   t.mock.method(api, "folders", folders ?? empty)
@@ -300,6 +302,89 @@ test("a star refresh can replace an in-flight next page without reporting a fail
   await waitForMailPage(() => row("fresh-next") && !previous().disabled)
   assert.deepEqual(cursors(), ["", "old-cursor", "", "new-cursor", "new-cursor"])
 })
+
+for (const [request, status] of [
+  ["pagination", 401],
+  ["pagination", 403],
+  ["pagination", 404],
+  ["refresh", 403],
+]) {
+  test(`an unread row menu survives auto-read but closes on a ${request} ${status}`, async (t) => {
+    const opened = inboxRow("opened-from-menu")
+    const remaining = inboxRow("still-unread")
+    const refreshed = inboxRow("after-retry")
+    let read = false
+    let failure
+    t.mock.method(api, "message", async () => ({
+      ...opened,
+      isRead: read,
+      bodyText: "Message body",
+    }))
+    t.mock.method(api, "markRead", async () => {
+      read = true
+      return { ok: true, read }
+    })
+    const { client } = await mountMail(t, {
+      desktop: true,
+      navigation: { query: "is:unread" },
+      permissions: ["mail.messages.organize"],
+      mailboxes: async () => ({ items: [{ id: "box", userId: "u", address: "me@example.org" }] }),
+      messages: async (_folder, _query, cursor) => {
+        if (failure && (cursor || request === "refresh")) {
+          throw new ApiError(failure, "邮件列表暂时无法读取")
+        }
+        return { items: read ? [remaining] : [opened, remaining], nextCursor: "older" }
+      },
+    })
+    const row = (id) => document.querySelector('[data-mail-row-id="' + id + '"]')
+    const menu = () => document.querySelector('[role="menu"][aria-label="邮件操作"]')
+    const next = () => document.querySelector('button[aria-label="下一页"]:enabled')
+    const reader = () => document.querySelector("[data-message-meta]")
+    const alert = () => document.querySelector('[role="alert"]')
+    const cursors = () => api.messages.mock.calls.map(({ arguments: args }) => args[2])
+    await act(async () => {
+      row(opened.id).dispatchEvent(
+        new window.MouseEvent("contextmenu", { bubbles: true, cancelable: true })
+      )
+    })
+    await waitForMailPage(() => !row(opened.id) && row(remaining.id) && reader() && menu() && next())
+    assert.match(menu().textContent, /标为未读/)
+    assert.equal(api.markRead.mock.callCount(), 1)
+    const originalReader = reader()
+
+    if (request === "pagination" && status === 403) {
+      failure = 503
+      await click(next())
+      await waitForMailPage(() => cursors().at(-1) === "older" && next())
+      assert.ok(row(remaining.id))
+      assert.ok(menu())
+      assert.ok(!alert())
+    }
+
+    failure = status
+    if (request === "pagination") {
+      await click(next())
+    } else {
+      await act(async () => client.invalidateQueries({ queryKey: ["messages"] }))
+    }
+    await waitForMailPage(alert)
+    assert.ok(!row(remaining.id), "cached rows must be hidden")
+    assert.ok(!menu(), "the cached reader must no longer supply the row menu")
+    assert.match(alert()?.textContent || "", /邮件列表暂时无法读取/)
+    assert.ok(reader() === originalReader, "the reader should stay mounted")
+
+    failure = undefined
+    api.messages.mock.mockImplementation(async () => ({ items: [refreshed] }))
+    await click(button("重试"))
+    await waitForMailPage(() => row(refreshed.id))
+    assert.ok(!row(remaining.id))
+    assert.ok(!alert())
+    assert.ok(!menu())
+    assert.ok(reader() === originalReader, "the reader should stay mounted")
+    assert.equal(api.message.mock.callCount(), 1)
+    assert.equal(cursors().at(-1), "")
+  })
+}
 
 test("direct IMAP stars use the account endpoint without enabling local bulk operations", async (t) => {
   const message = {
@@ -697,6 +782,96 @@ for (const view of ["scheduled", "sendQueue"]) {
     assert.equal(api.sendQueue.mock.callCount(), 0)
   })
 }
+
+function queueTask(id, status = "delivered") {
+  return {
+    id,
+    mailboxId: "box",
+    status,
+    subject: id,
+    source: "webmail",
+    recipients: ["to@example.org"],
+    createdAt: "2026-01-01T00:00:00Z",
+  }
+}
+
+test("the send queue follows a next cursor without displaying an invented total", async (t) => {
+  const cursors = []
+  await mountMail(t, {
+    view: "sendQueue",
+    mailboxes: async () => ({ items: [{ id: "box", userId: "u", address: "me@example.org" }] }),
+    sendQueue: async ({ cursor }) => {
+      cursors.push(cursor)
+      return cursor
+        ? { items: [queueTask("second")], activeCount: 0 }
+        : { items: [queueTask("first")], nextCursor: "older", activeCount: 0 }
+    },
+  })
+  const row = (id) => document.querySelector('[data-mail-row-id="' + id + '"]')
+  const next = () => document.querySelector('[aria-label="下一页"]')
+  const previous = () => document.querySelector('[aria-label="上一页"]')
+  await waitForMailPage(() => row("first") && next())
+  assert.equal(next().disabled, false)
+  assert.match(document.body.textContent, /第 1 页/)
+  assert.doesNotMatch(document.body.textContent, /1–1 \/ 1/)
+  await click(next())
+  await waitForMailPage(() => row("second"))
+  assert.match(document.body.textContent, /第 2 页/)
+  assert.equal(next().disabled, true)
+  assert.equal(previous().disabled, false)
+  await click(previous())
+  await waitForMailPage(() => row("first"))
+  assert.deepEqual(cursors, ["", "older"])
+})
+
+test("an empty filtered send queue can still clear history for the whole mailbox", async (t) => {
+  const requests = []
+  const writes = []
+  let cleared = false
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    writes.push([String(url), init.method])
+    cleared = true
+    return Response.json({ ok: true, canceled: 0, cleared: 1, sending: 0 })
+  })
+  await mountMail(t, {
+    view: "sendQueue",
+    permissions: ["mail.messages.send"],
+    mailboxes: async () => ({ items: [{ id: "box", userId: "u", address: "me@example.org" }] }),
+    sendQueue: async ({ status }) => {
+      requests.push(status)
+      const items = !cleared && status === "all" ? [queueTask("sent-history")] : []
+      return { items, total: items.length, activeCount: 0 }
+    },
+  })
+  const clear = () => document.querySelector('button[aria-label="清空发送队列"]')
+  const row = () => document.querySelector('[data-mail-row-id="sent-history"]')
+  await waitForMailPage(row)
+  assert.equal(clear().disabled, false)
+  const searchField = document.querySelector('input[aria-label="搜索主题、收件人..."]')
+  const filter = searchField.parentElement.parentElement.querySelector('[aria-haspopup="menu"]')
+  await act(async () =>
+    filter.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Enter", bubbles: true }))
+  )
+  await click(
+    [...document.querySelectorAll('[role="menuitem"]')].find((el) => el.textContent === "排队中")
+  )
+  await waitForMailPage(() => document.body.textContent.includes("当前筛选没有匹配的发送任务"))
+  assert.equal(clear().disabled, false)
+  await click(clear())
+  const confirm = document.querySelector('[role="dialog"]')
+  assert.match(confirm.textContent, /me@example\.org/)
+  assert.match(confirm.textContent, /已发送和已取消的历史记录/)
+  assert.deepEqual(writes, [])
+  await click(
+    [...confirm.querySelectorAll("button")].find((el) => el.textContent === "清空发送队列")
+  )
+  await waitForMailPage(() => requests.length === 3)
+  assert.deepEqual(writes, [["/api/mail/send-queue/clear?mailboxId=box", "POST"]])
+  assert.deepEqual(requests, ["all", "queued", "queued"])
+  await click(document.querySelector('button[aria-label="重置筛选"]'))
+  await waitForMailPage(() => document.body.textContent.includes("发送队列为空"))
+  assert.equal(clear().disabled, true)
+})
 
 test("typing a queue search locks old task actions until the new results arrive", async (t) => {
   const requests = []
@@ -1313,6 +1488,58 @@ for (const [action, label, missing] of [
       counts(),
       missing ? [2, 2, 2, 2, 2, 2] : [2, 2, action === "read" ? 2 : 1, 1, 1, 1]
     )
+  })
+}
+
+for (const [action, label, outcome] of [
+  ["star", "添加星标", "updated"],
+  ["unstar", "取消星标", "updated"],
+  ["unread", "标为未读", "updated"],
+  ["star", "添加星标", "missing"],
+  ["trash", "移入回收站", "moved"],
+]) {
+  test(`an open reader survives bulk flag changes but closes for a removed message: ${action} ${outcome}`, async (t) => {
+    const current = { ...inboxRow("current"), isRead: true, isStarred: action === "unstar" }
+    const row = () => document.querySelector('[data-mail-row-id="current"]')
+    const keep = outcome === "updated"
+    let committed = false
+    t.mock.method(api, "bulkMessageAction", async (ids, operation) => {
+      assert.equal(operation, action)
+      assert.deepEqual(ids, ["current"])
+      committed = true
+      if (outcome === "missing") return { ok: true, updated: 0, failed: [], missing: ids }
+      if (operation === "unread") current.isRead = false
+      else current.isStarred = operation === "star"
+      return { ok: true, updated: 1, failed: [], missing: [] }
+    })
+    t.mock.method(api, "markRead", async () => ({ ok: true, read: true }))
+    t.mock.method(api, "message", async () => ({ ...current, bodyText: "Keep this body" }))
+    const { client } = await mountMail(t, {
+      desktop: true,
+      permissions: ["mail.messages.organize"],
+      mailboxes: async () => ({ items: [{ id: "box", userId: "u", address: "me@example.org" }] }),
+      messages: async () => ({ items: committed && !keep ? [] : [{ ...current }] }),
+    })
+    await click(row())
+    await waitForMailPage(
+      () => document.querySelector("[data-message-meta]") && document.querySelector("iframe")
+    )
+    const frame = document.querySelector("iframe")
+    await submitBulkAction(row(), label)
+    await waitForMailPage(() => api.messages.mock.callCount() === 2 && !button("批量操作"))
+    assert.equal(api.bulkMessageAction.mock.callCount(), 1)
+    assert.equal(frame.isConnected, keep)
+    if (!keep) {
+      await waitForMailPage(() => !row() && !document.querySelector("[data-message-meta]"))
+      return
+    }
+    const detail = () => client.getQueriesData({ queryKey: ["message", current.id] })[0]?.[1]
+    await waitForMailPage(
+      () => detail()?.isRead === current.isRead && detail()?.isStarred === current.isStarred
+    )
+    assert.ok(document.querySelector("iframe") === frame)
+    assert.equal(api.message.mock.callCount(), 2)
+    assert.equal(api.markRead.mock.callCount(), 0)
   })
 }
 

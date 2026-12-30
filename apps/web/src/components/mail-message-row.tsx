@@ -6,8 +6,19 @@ import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
 import { toast } from "@/hooks/use-toast"
 import type { MailLabel, MailMessage } from "@/lib/api-types"
+import {
+  focusMailSearch,
+  keyboardShortcut,
+  shortcutBlocked,
+  useSingleKeys,
+} from "@/lib/keyboard-shortcuts"
 import { uiText, useLanguage as useUiLanguage } from "@/lib/language"
 import { copyToClipboard } from "@/lib/clipboard"
+import {
+  isContextMenuKey,
+  isTouchContextMenu,
+  type MailContextTrigger,
+} from "@/lib/mail-context-trigger"
 import { labelDotColor, senderDisplayName, senderTitle } from "@/lib/mail-format"
 import { mailRowSelectionAction } from "@/lib/mail-selection"
 import { mailListPatterns, senderSearchQuery } from "@/lib/mail-search"
@@ -63,7 +74,7 @@ type MessageRowProps = {
   rangeEnabled?: boolean
   selectionDisabled?: boolean
   onClick: () => void
-  onContextMenu: (event: React.MouseEvent) => void
+  onContextMenu: (event: MailContextTrigger) => void
   onStar?: () => void
   canOrganize: boolean
   onLongPress?: (x: number, y: number) => void
@@ -89,6 +100,8 @@ function useLongPressMenu(onLongPress?: (x: number, y: number) => void) {
     [onLongPress]
   )
   return {
+    handlesContextMenu: (event: React.MouseEvent) =>
+      !!onLongPress && isTouchContextMenu(event, timer.current !== undefined || fired.current),
     handlers: {
       onTouchStart: (event: React.TouchEvent) => {
         // 第二根手指落下（双指缩放/双指点击）要取消尚未触发的长按计时器，
@@ -185,7 +198,8 @@ function useRowInteraction(
   const selectable = canOrganize && rangeEnabled
 
   const longPress = useLongPressMenu(onLongPress)
-  const navigationKeys = "ArrowUp ArrowDown Home End /"
+  const singleKeys = useSingleKeys()
+  const navigationKeys = "ArrowUp ArrowDown Home End" + (singleKeys ? " /" : "")
   return {
     role: "button" as const,
     tabIndex: 0,
@@ -214,15 +228,16 @@ function useRowInteraction(
       if (event.target !== event.currentTarget || event.defaultPrevented) return
       if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return
       if (event.currentTarget.closest("[inert]")) return
-      if (event.key === "/") {
-        if (event.altKey || event.ctrlKey || event.metaKey || event.repeat) return
+      if (isContextMenuKey(event)) {
+        if (!event.repeat) onContextMenu(event)
+        return
+      }
+      if (event.key === "/" && keyboardShortcut(event.nativeEvent) === "search") {
+        if (!singleKeys || shortcutBlocked(event.nativeEvent)) return
         const search = event.currentTarget
           .closest("[data-mail-list]")
           ?.querySelector<HTMLInputElement>("[data-mail-search]")
-        if (!search) return
-        event.preventDefault()
-        search.focus({ preventScroll: true })
-        search.select()
+        focusMailSearch(event.nativeEvent, search)
         return
       }
       const action = selectable && mailRowSelectionAction(event)
@@ -264,7 +279,15 @@ function useRowInteraction(
       target?.focus({ preventScroll: true })
       target?.scrollIntoView({ block: "nearest" })
     },
-    onContextMenu,
+    onContextMenu: (event: React.MouseEvent<HTMLDivElement>) => {
+      if (event.currentTarget.closest("[inert]")) return
+      if (longPress.handlesContextMenu(event)) {
+        event.preventDefault()
+        event.stopPropagation()
+        return
+      }
+      onContextMenu(event)
+    },
   }
 }
 
@@ -774,8 +797,8 @@ function MailLabelBadge({ label }: { label: MailLabel }) {
 type RowActions = {
   onToggleSelected: (id: string, checked: boolean, extend: boolean) => void
   onSelect: (id: string) => void
-  onContextMenu: (event: React.MouseEvent, message: MailMessage) => void
-  onLongPressMenu: (x: number, y: number, message: MailMessage) => void
+  onContextMenu: (event: MailContextTrigger, message: MailMessage) => void
+  onLongPressMenu?: (x: number, y: number, message: MailMessage) => void
   onStar?: (message: MailMessage) => void
 }
 
@@ -810,6 +833,7 @@ export function MessageRows({
     [searchQuery, structuredSearch]
   )
   const canStar = !!actions.onStar
+  const canLongPress = !!actions.onLongPressMenu
   const handlers = React.useRef(actions)
   React.useLayoutEffect(() => {
     handlers.current = actions
@@ -832,6 +856,7 @@ export function MessageRows({
         canOrganize={canOrganize}
         selectionDisabled={selectionDisabled}
         canStar={canStar}
+        canLongPress={canLongPress}
 
         handlers={handlers}
       />
@@ -847,6 +872,7 @@ export function MessageRows({
     canOrganize,
     selectionDisabled,
     canStar,
+    canLongPress,
 
     today,
   ])
@@ -864,12 +890,14 @@ const ListMessageRow = React.memo(function ListMessageRow({
   canOrganize,
   selectionDisabled,
   canStar,
+  canLongPress,
 }: Pick<
   MessageRowProps,
   "patterns" | "message" | "active" | "checked" | "scheduled" | "canOrganize" | "selectionDisabled"
 > & {
   compact: boolean
   canStar: boolean
+  canLongPress: boolean
   today: string
   handlers: React.RefObject<RowActions>
 }) {
@@ -889,7 +917,9 @@ const ListMessageRow = React.memo(function ListMessageRow({
       }
       onClick={() => handlers.current.onSelect(message.id)}
       onContextMenu={(event) => handlers.current.onContextMenu(event, message)}
-      onLongPress={(x, y) => handlers.current.onLongPressMenu(x, y, message)}
+      onLongPress={
+        canLongPress ? (x, y) => handlers.current.onLongPressMenu?.(x, y, message) : undefined
+      }
       onStar={canStar ? () => handlers.current.onStar?.(message) : undefined}
     />
   )

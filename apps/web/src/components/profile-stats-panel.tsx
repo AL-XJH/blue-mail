@@ -116,10 +116,8 @@ export default function StatsSection({
       ) : (
         <>
           {stats.totalMessages > 0 && <StatsSummary stats={stats} />}
-          {/* 个人中心内容区最多 53rem，三等分后右栏放不下圆环和长计数。 */}
           <div
             className={cn(
-              "xl:[&_[data-stats-split]]:grid-cols-[1fr_1fr_22rem]",
               "@max-[22rem]:[&_[data-stats-split]>div:first-child>div]:px-4",
               "@max-[22rem]:[&_[data-read-state-card]_div:has(>dl)]:flex-col",
               "@max-[22rem]:[&_[data-read-state-card]_dl]:w-full"

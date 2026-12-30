@@ -7,6 +7,7 @@ import { createRoot } from "react-dom/client"
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
 import { MemoryRouter } from "react-router-dom"
 
+const { authApi } = await import("@/lib/auth-api")
 const { default: ProfileOverview } = await import("@/components/profile-overview")
 const { api } = await import("@/lib/api")
 test("2FA setup releases the submitted password on success and error while keeping manual setup available", async (t) => {
@@ -27,7 +28,7 @@ test("2FA setup releases the submitted password on success and error while keepi
     permissions: [],
     twoFactorEnabled: false,
   }
-  t.mock.method(api, "me", async () => ({ user }))
+  t.mock.method(authApi, "me", async () => ({ user }))
   t.mock.method(api, "linuxDoIdentity", async () => ({ linked: false }))
   const secret = "A".repeat(32)
   let fail = true

@@ -17,7 +17,11 @@ import {
 } from "lucide-react"
 import type { User } from "@/lib/api"
 import { AccountHeader } from "@/components/account-header"
-import { SidebarAccountActions } from "@/components/sidebar-account-actions"
+import {
+  SidebarCollapse,
+  SidebarAccountActions,
+  SidebarAppearance,
+} from "@/components/sidebar-account-actions"
 import { adminSectionLabels, type AdminSection } from "@/components/admin-config"
 import {
   Sidebar,
@@ -31,7 +35,6 @@ import {
   SidebarMenuButton,
   SidebarMenuItem,
   SidebarProvider,
-  SidebarRail,
   SidebarTrigger,
   useSidebar,
 } from "@/components/ui/sidebar"
@@ -66,7 +69,7 @@ export function AdminLayout({
   useUiLanguage()
 
   return (
-    <SidebarProvider>
+    <SidebarProvider className="h-svh">
       <Sidebar collapsible="icon" className="border-r border-border/70">
         <AdminAccount user={user} />
         <SidebarContent className="group-data-[collapsible=icon]:overflow-y-auto">
@@ -81,7 +84,6 @@ export function AdminLayout({
           )}
         </SidebarContent>
         <AdminSidebarFooter />
-        <SidebarRail />
       </Sidebar>
       <SidebarInset>
         <div className="flex min-h-svh flex-col bg-muted/20">
@@ -151,9 +153,13 @@ function AdminAccount({ user }: { user: User }) {
 }
 
 function AdminSidebarFooter() {
-  const { state, isMobile } = useSidebar()
+  const { state, isMobile, toggleSidebar } = useSidebar()
   return (
     <SidebarFooter className="shrink-0 gap-1 border-t border-sidebar-border pb-[max(0.5rem,env(safe-area-inset-bottom))]">
+      <SidebarAppearance collapsed={!isMobile && state === "collapsed"} />
+      {!isMobile && (
+        <SidebarCollapse shortcut collapsed={state === "collapsed"} onClick={toggleSidebar} />
+      )}
       <SidebarAccountActions collapsed={!isMobile && state === "collapsed"} />
     </SidebarFooter>
   )

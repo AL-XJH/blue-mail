@@ -315,6 +315,7 @@ func postgresFreshSchema() []string {
 			auth_dmarc VARCHAR(32) NOT NULL DEFAULT 'unknown',
 			received_spf TEXT NOT NULL DEFAULT '',
 			raw_path TEXT NOT NULL DEFAULT '',
+			` + externalMessageColumnDefinitions + `,
 			imap_uid BIGINT NOT NULL DEFAULT 0,
 			imap_modseq BIGINT NOT NULL DEFAULT 1,
 			created_at VARCHAR(35) NOT NULL,
@@ -330,6 +331,7 @@ func postgresFreshSchema() []string {
 		`CREATE UNIQUE INDEX idx_messages_unregistered_raw_path ON messages(md5(raw_path)) WHERE raw_path<>'' AND mailbox_id IS NULL`,
 		`CREATE INDEX idx_messages_maildir_backfill ON messages(created_at) WHERE raw_path='' AND mailbox_id IS NOT NULL AND mailbox_id<>'' AND folder_id IS NOT NULL AND folder_id<>''`,
 		`CREATE INDEX idx_messages_maildir_cleanup ON messages(updated_at) WHERE raw_path<>'' AND mailbox_id IS NOT NULL AND mailbox_id<>''`,
+		"CREATE UNIQUE INDEX " + postgresDraftTokenIndex,
 		`CREATE UNIQUE INDEX idx_messages_folder_imap_uid ON messages(folder_id,imap_uid) WHERE folder_id IS NOT NULL AND imap_uid>0`,
 		`CREATE TABLE sent_message_dedupe_keys (
 			mailbox_id VARCHAR(64) NOT NULL REFERENCES mailboxes(id) ON DELETE CASCADE,
@@ -437,7 +439,8 @@ func postgresFreshSchema() []string {
 			content_type VARCHAR(255) NOT NULL,
 			size_bytes BIGINT NOT NULL,
 			storage_path TEXT NOT NULL,
-			created_at VARCHAR(35) NOT NULL
+			created_at VARCHAR(35) NOT NULL,
+			content_id TEXT NOT NULL DEFAULT ''
 		)`,
 		`CREATE INDEX idx_attachments_message_filename ON attachments(message_id,filename)`,
 		`CREATE TABLE scheduled_sends (
@@ -451,8 +454,10 @@ func postgresFreshSchema() []string {
 			error TEXT NOT NULL DEFAULT '',
 			created_at VARCHAR(35) NOT NULL,
 			updated_at VARCHAR(35) NOT NULL,
-			sent_at VARCHAR(35)
+			sent_at VARCHAR(35),
+			` + scheduledBatchColumn + `
 		)`,
+		`CREATE INDEX ` + scheduledBatchIndex + ` ON scheduled_sends(batch_id)`,
 		`CREATE INDEX idx_scheduled_sends_due ON scheduled_sends(status,send_at)`,
 		`CREATE TABLE smtp_send_events (
 			id VARCHAR(64) PRIMARY KEY,
@@ -606,6 +611,7 @@ func postgresFreshSchema() []string {
 			color VARCHAR(32) NOT NULL DEFAULT '#64748b',
 			created_at VARCHAR(35) NOT NULL,
 			updated_at VARCHAR(35) NOT NULL,
+			sort_order INTEGER NOT NULL DEFAULT 0,
 			UNIQUE(mailbox_id,name)
 		)`,
 		`CREATE TABLE mailbox_share_labels (

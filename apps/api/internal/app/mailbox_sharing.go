@@ -50,8 +50,6 @@ type mailboxShareRequest struct {
 	Version          int      `json:"version"`
 }
 
-var shareUserLikeEscape = strings.NewReplacer("!", "!!", "%", "!%", "_", "!_")
-
 func (a *App) handleSearchShareUsers(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	params, err := url.ParseQuery(r.URL.RawQuery)
@@ -70,7 +68,7 @@ func (a *App) handleSearchShareUsers(w http.ResponseWriter, r *http.Request) {
 		respondJSON(w, http.StatusOK, map[string]any{"items": items})
 		return
 	}
-	like := "%" + strings.NewReplacer("!", "!!", "%", "!%", "_", "!_").Replace(query) + "%"
+	like := "%" + escapeLike(query) + "%"
 	// Check effective permissions before applying the ten-result cap. Keep
 	// memberships for a candidate together and use the regular group only if
 	// no existing custom group is assigned, all in one statement snapshot.
@@ -1565,10 +1563,4 @@ func uniqueNonEmpty(values []string) []string {
 		}
 	}
 	return out
-}
-
-func escapeLike(value string) string {
-	value = strings.ReplaceAll(value, `\`, `\\`)
-	value = strings.ReplaceAll(value, `%`, `\%`)
-	return strings.ReplaceAll(value, `_`, `\_`)
 }

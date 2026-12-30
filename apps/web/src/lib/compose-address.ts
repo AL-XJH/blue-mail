@@ -131,3 +131,13 @@ export function utf8ByteLength(value: string): number {
   }
   return bytes
 }
+
+// 复制出的地址也可能直接粘贴进写信框。每个已解析的地址只允许占一个收件人位置。
+export function readerAddressInput(addresses: string[]) {
+  if (
+    !addresses.length ||
+    addresses.some((item) => item.includes("<") || !isPlausibleRecipient(item))
+  )
+    return undefined
+  return storedRecipientInput(addresses)
+}

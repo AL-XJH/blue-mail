@@ -13,6 +13,7 @@ globalThis.EventSource = class extends window.EventTarget {
 }
 window.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} })
 window.HTMLElement.prototype.scrollTo = () => {}
+const { authApi } = await import("@/lib/auth-api")
 const { MailPage } = await import("@/pages/mail")
 const { api } = await import("@/lib/api")
 
@@ -66,9 +67,9 @@ test("empty results can clear the restored search and filter together in the sam
     receivedAt: "2026-01-01T10:00:00Z",
   }
   const requests = []
+  t.mock.method(authApi, "me", async () => ({ user }))
+  t.mock.method(authApi, "publicSettings", async () => ({}))
   for (const [name, value] of Object.entries({
-    me: { user },
-    publicSettings: {},
     myMailboxes: { items: [box] },
     folders: { items: [{ id: "sent", name: "Sent" }] },
     labels: { items: [] },
@@ -94,8 +95,9 @@ test("empty results can clear the restored search and filter together in the sam
   assert.deepEqual(requests.at(-1), ["Sent", "needle", "", "box", "unread"])
   await click(button("清除搜索和筛选"))
   await until(() => document.querySelector("[data-mail-row-id]"))
-  const field = document.querySelector("[data-mail-list-search]")
-  assert.equal(document.activeElement, field)
+  const field = document.querySelector('[data-mail-list] input[aria-label="搜索邮件"]')
+  assert.ok(field, "mail search input is present")
+  assert.ok(document.activeElement === field, "clearing the filters returns focus to search")
   assert.equal(field.value, "")
   assert.deepEqual(requests.at(-1), ["Sent", "", "", "box", "all"])
   await input(field, "needle")

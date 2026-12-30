@@ -122,7 +122,7 @@ func BenchmarkResolveThreadReference(b *testing.B) {
 func TestThreadReferenceQueryPlan(t *testing.T) {
 	a, ctx, mb := benchSeed(t, 500)
 	stopTestWorkers(a)
-	rows, err := a.db.QueryContext(ctx, "EXPLAIN QUERY PLAN "+threadReferenceQuery("?,?"), mb, "bench-120@example.test", "missing@example.test")
+	rows, err := a.db.QueryContext(ctx, "EXPLAIN QUERY PLAN "+threadReferenceQuery(databaseDriverSQLite, "?,?"), mb, "bench-120@example.test", "missing@example.test")
 	if err != nil {
 		t.Fatal(err)
 	}

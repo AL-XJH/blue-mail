@@ -1811,9 +1811,9 @@ func (a *App) parseMaildirMessage(raw []byte, fallbackTo string) (storedMessage,
 	}
 	subject := messageHeaderSubject(m.Header)
 	from, fromName := firstAddressParts(m.Header.Get("From"))
-	to := addressList(m.Header.Get("To"))
-	cc := addressList(m.Header.Get("Cc"))
-	bcc := addressList(m.Header.Get("Bcc"))
+	to := recipientAddresses(m.Header["To"])
+	cc := recipientAddresses(m.Header["Cc"])
+	bcc := recipientAddresses(m.Header["Bcc"])
 	// 收件人回退只用于展示，不能据此对密送、统一收件或列表副本自动回复。
 	suppressVacation := len(to)+len(cc) == 0 || vacationHeadersSuppressed(m.Header, from)
 	if len(to) == 0 && len(cc) == 0 && len(bcc) == 0 && strings.TrimSpace(fallbackTo) != "" {
@@ -2504,6 +2504,19 @@ func splitNameAndEmail(value string) (string, string) {
 		return value, ""
 	}
 	return value, ""
+}
+
+// Some clients emit a separate field for each recipient. Parse independently
+// so a broken field cannot invalidate another field's address list.
+func recipientAddresses(fields []string) []string {
+	if len(fields) == 0 {
+		return nil
+	}
+	out := addressList(fields[0])
+	for _, field := range fields[1:] {
+		out = append(out, addressList(field)...)
+	}
+	return out
 }
 
 func addressList(value string) []string {

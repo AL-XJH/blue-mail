@@ -9,6 +9,7 @@ import { MemoryRouter } from "react-router-dom"
 
 Object.defineProperty(globalThis, "localStorage", { value: window.localStorage })
 window.matchMedia = () => Object.assign(new window.EventTarget(), { matches: true })
+const { authApi } = await import("@/lib/auth-api")
 const { ProfilePage } = await import("@/pages/profile")
 const { api } = await import("@/lib/api")
 const { ApiError } = await import("@/lib/ui-errors")
@@ -41,7 +42,7 @@ async function setup(t, initial = []) {
     request.resolve(rule)
     client.clear()
   })
-  t.mock.method(api, "me", async () => ({
+  t.mock.method(authApi, "me", async () => ({
     user: {
       id: "u",
       displayName: "Ada",
@@ -88,6 +89,8 @@ test("a newly conflicting opposite rule requires review even before React render
 
 test("same-ID sender upserts between review and dispatch invalidate a removal", async (t) => {
   const { client, drop, readBlocked } = await setup(t, [rule])
+  // The query can finish before React commits the row containing its remove button.
+  await until(remove)
   await click(remove())
   const changed = { ...rule, reason: "updated" }
   readBlocked.mock.mockImplementation(async () => ({ items: [changed] }))

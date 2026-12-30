@@ -4,7 +4,7 @@ import React from "react"
 import { Navigate, useLocation } from "react-router-dom"
 import { useMe } from "@/hooks/use-me"
 import { AuthError } from "@/components/auth-states"
-import { REQUEST_TIMEOUT_MS } from "@/lib/api"
+import { REQUEST_TIMEOUT_MS } from "@/lib/api-request"
 
 export function AuthGuard({ children }: { children: React.ReactNode }) {
   const me = useMe()

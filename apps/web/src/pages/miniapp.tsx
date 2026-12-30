@@ -1,3 +1,4 @@
+import { authApi } from "@/lib/auth-api"
 import { StartupReady } from "@/components/route-startup"
 import {
   type ComponentProps,
@@ -31,7 +32,7 @@ import {
 } from "lucide-react"
 import { api, type MailMessage, type Mailbox } from "@/lib/api"
 import { useMiniAppExternal } from "@/hooks/use-miniapp-external"
-import { availableMailFilters, type MailFilter } from "@/lib/mail-pagination"
+import { availableMailFilters, externalMailFilter, type MailFilter } from "@/lib/mail-pagination"
 import {
   checkedMailPage,
   externalMailScope,
@@ -505,9 +506,12 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
   const [folderName, setFolderName] = useState("")
   const external = useMiniAppExternal(externalEnabled, mailboxes, selection, folderName)
   const remoteFolder = external.folder?.name
+  const hasRemoteFolder = !!remoteFolder
   const externalAccount = external.account
   const { refreshFolders } = external
-  const [filter, setFilter] = useState<MailFilter>("all")
+  const [requestedFilter, setFilter] = useState<MailFilter>("all")
+  const local = !accountId || externalAccount?.storageMode === "local"
+  const filter = externalMailFilter(requestedFilter, local ? "local" : "remote")
   const [rows, setRows] = useState<MailMessage[]>([])
   // 服务端负责整箱筛选。保留原页，读信后隐藏已读项，取消星标失败时原位恢复。
   const messages = useMemo(() => {
@@ -526,6 +530,7 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
   const refreshSpin = useMinSpin(refreshing)
   // 刷新列表时仍可写信。迟到的列表响应只能更新列表提示，不能覆盖发送结果。
   const [listError, setListError] = useState("")
+  const [listStarError, setListStarError] = useState("")
   const [error, setError] = useState("")
   const [booting, setBooting] = useState(true)
   const [bootAttempt, setBootAttempt] = useState(0)
@@ -566,7 +571,7 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
         const publicSettings = await client
           .fetchQuery({
             queryKey: ["public-settings"],
-            queryFn: api.publicSettings,
+            queryFn: authApi.publicSettings,
             staleTime: bootAttempt ? 0 : 10_000,
             retry: false,
           })
@@ -635,8 +640,8 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
     }
   }, [authenticate, bootAttempt, client, onReady])
 
-  // 仅在写入期间保护星标。写入结束后发起的读请求可以看到其他客户端的更改。
-  const pendingStars = useRef(new Map<string, { value: boolean }>())
+  // 写入和回查期间保护星标。确认后发起的读请求可以看到其他客户端的更改。
+  const pendingStars = useRef(new Map<string, { value: boolean; lookup: AbortController }>())
   const [starring, setStarring] = useState<ReadonlySet<string>>(new Set())
   const listRequest = useRef<{ controller: AbortController; readIds: Set<string> } | null>(null)
   const loadMessages = useCallback(
@@ -652,6 +657,7 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
       setListActivity(action)
       setMoreError("")
       setListError("")
+      if (!cursor) setListStarError("")
       if (action === "initial") {
         setRows([])
         setNextCursor("")
@@ -783,21 +789,23 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
   useLayoutEffect(() => {
     const reads = pendingReads.current
     const stars = pendingStars.current
+    setListStarError("")
     setStarring((previous) => (previous.size ? new Set() : previous))
     return () => {
       detailRequest.current?.abort()
       for (const request of reads.values()) request.abort()
       reads.clear()
+      for (const star of stars.values()) star.lookup.abort()
       stars.clear()
     }
-  }, [mailboxId, accountId, externalAccount?.id])
+  }, [mailboxId, accountId, externalAccount?.id, hasRemoteFolder])
   // 同一账号更换连接后可以复用 UID。关闭旧正文，不把星标、附件或回复带到新连接。
   useLayoutEffect(() => {
-    if (accountId && !externalAccount && view.kind === "read") {
+    if (accountId && !hasRemoteFolder && view.kind === "read") {
       setOpen(null)
       setView({ kind: "list" })
     }
-  }, [accountId, externalAccount, view.kind])
+  }, [accountId, hasRemoteFolder, view.kind])
   const reconcileRead = useCallback((id: string) => {
     // 同时刷新的列表可能是更早的快照，仅修正这一次请求。
     listRequest.current?.readIds.add(id)
@@ -818,6 +826,7 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
       detailRequest.current = request
       setOpen(null)
       setListError("")
+      setListStarError("")
       setError("")
       setView({ kind: "read", id })
       try {
@@ -880,11 +889,16 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
   const toggleStar = async (message: MailMessage) => {
     const { id, isStarred } = message
     if (!canOrganize || pendingStars.current.has(id)) return
-    const star = { value: !isStarred }
+    const generation = authSessionGeneration()
+    const star = { value: !isStarred, lookup: new AbortController() }
+    const isCurrent = () =>
+      pendingStars.current.get(id) === star && generation === authSessionGeneration()
+    const identity = { id, mailboxId, externalAccountId: accountId || undefined }
     pendingStars.current.set(id, star)
     setStarring(new Set(pendingStars.current.keys()))
     const update = (value: boolean) => {
-      const patch = (item: MailMessage) => (item.id === id ? { ...item, isStarred: value } : item)
+      const patch = (item: MailMessage) =>
+        item.id === id && matchesMailDetail(item, identity) ? { ...item, isStarred: value } : item
       setOpen((current) => current && patch(current))
       setRows((current) => current.map(patch))
     }
@@ -893,14 +907,35 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
     try {
       if (accountId) await api.externalStar(accountId, id, star.value)
       else await api.star(id, star.value)
-      if (pendingStars.current.get(id) !== star) return
-      if (mainRef.current) impact("light")
+      if (isCurrent()) impact("light")
     } catch (err) {
-      if (pendingStars.current.get(id) !== star) return
+      if (!isCurrent()) return
+      let failure = errorMessage(err, "星标操作失败")
+      // 写入可能已经生效。回查期间继续保护乐观值，不重发写入，也不触发自动已读。
+      if (!(err instanceof ApiError) || [0, 408].includes(err.status) || err.status >= 500) {
+        const { signal } = star.lookup
+        const detail = await (
+          accountId
+            ? api.externalMessage(accountId, id, signal)
+            : api.message(id, { markRead: false, signal })
+        ).catch(() => undefined)
+        if (!isCurrent()) return
+        if (
+          detail &&
+          matchesMailDetail(detail, identity) &&
+          typeof detail.isStarred === "boolean"
+        ) {
+          if (detail.isStarred === star.value) return
+          failure = "星标操作失败"
+        } else {
+          failure = "未能确认星标状态，请刷新后核对。"
+        }
+      }
       star.value = isStarred
       update(isStarred)
       const active = currentView.current
-      if (active.kind === "read" && active.id === id) setError(errorMessage(err, "星标操作失败"))
+      if (active.kind === "read" && active.id === id) setError(failure)
+      else if (active.kind === "list") setListStarError(failure)
     } finally {
       if (pendingStars.current.get(id) === star) {
         pendingStars.current.delete(id)
@@ -1049,7 +1084,7 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
     )
   }
 
-  const visibleError = view.kind === "list" ? listError : error
+  const visibleError = view.kind === "list" ? listError || listStarError : error
   return (
     <div
       className="mx-auto flex max-w-3xl flex-col overflow-hidden bg-background text-foreground sm:border-x sm:border-border/70"
@@ -1181,7 +1216,7 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
           )}
           <MiniAppSearch
             key={JSON.stringify([mailboxId, folder, accountId, remoteFolder])}
-            local={externalAccount?.storageMode !== "remote"}
+            local={local}
             query={query}
             onSearch={setQuery}
             filter={filter}

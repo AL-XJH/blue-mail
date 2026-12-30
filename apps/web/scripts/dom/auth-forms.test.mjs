@@ -7,9 +7,9 @@ import { createRoot } from "react-dom/client"
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
 import { MemoryRouter, Routes, Route, useLocation } from "react-router-dom"
 
+const { authApi } = await import("@/lib/auth-api")
 const { LoginPage } = await import("@/pages/login")
 const { RegisterPage } = await import("@/pages/register")
-const { api } = await import("@/lib/api")
 const { authSessionGeneration, expireAuthSession, clearAccountCache } =
   await import("@/lib/auth-session")
 globalThis.FormData = window.FormData
@@ -34,8 +34,8 @@ async function setup(
     await act(async () => root.unmount())
     client.clear()
   })
-  t.mock.method(api, "me", () => new Promise(() => {}))
-  t.mock.method(api, "publicSettings", settings)
+  t.mock.method(authApi, "me", () => new Promise(() => {}))
+  t.mock.method(authApi, "publicSettings", settings)
   await act(async () =>
     root.render(
       h(
@@ -67,10 +67,22 @@ async function login() {
   await click(button("登录"))
 }
 
+for (const [path, siteTitle, expected] of [
+  ["/login", " Email ", "LapisMail"],
+  ["/register", "EMAIL", "LapisMail"],
+  ["/login", "Blue-MAIL", "LapisMail"],
+  ["/login", "Team Email", "Team Email"],
+]) {
+  test(path + " displays the product title for " + siteTitle, async (t) => {
+    await setup(t, path, undefined, async () => ({ openRegistration: true, siteTitle }))
+    assert.equal(document.querySelector(".auth-card").previousElementSibling.textContent, expected)
+  })
+}
+
 test("an in-flight login still blocks registration after an anonymous check and navigation", async (t) => {
   const client = await setup(t)
   const pending = Promise.withResolvers()
-  t.mock.method(api, "login", () => pending.promise)
+  t.mock.method(authApi, "login", () => pending.promise)
   await login()
   await act(async () =>
     expireAuthSession(authSessionGeneration(), () => clearAccountCache(client, "registration"))
@@ -86,7 +98,7 @@ test("an in-flight login still blocks registration after an anonymous check and 
 test("registration blocks login until the original request settles, even after leaving", async (t) => {
   await setup(t, "/register")
   const pending = Promise.withResolvers()
-  const registration = t.mock.method(api, "register", () => pending.promise)
+  const registration = t.mock.method(authApi, "register", () => pending.promise)
   await input(document.getElementById("email"), "test@example.org")
   for (const name of ["password", "confirmPassword"])
     await input(document.getElementById(name), "Example01234")
@@ -104,7 +116,7 @@ test("a detour through registration retains the safe post-login destination thro
   await click(document.querySelector('a[href="/register"]'))
   await settle()
   await click(document.querySelector('a[href="/login"]'))
-  t.mock.method(api, "login", async (payload) =>
+  t.mock.method(authApi, "login", async (payload) =>
     payload.challengeToken
       ? { user: { id: "user" } }
       : { twoFactorRequired: true, challengeToken: "fixture" }
@@ -119,7 +131,7 @@ test("a detour through registration retains the safe post-login destination thro
 
 test("post-login navigation still rejects an external destination", async (t) => {
   await setup(t, "/login", "//external.example.org")
-  t.mock.method(api, "login", async () => ({ user: { id: "user" } }))
+  t.mock.method(authApi, "login", async () => ({ user: { id: "user" } }))
   await login()
   await settle()
   assert.equal(document.querySelector("output").textContent, "/")
@@ -128,7 +140,7 @@ test("post-login navigation still rejects an external destination", async (t) =>
 test("registration announces both loading steps before exposing the verified account form", async (t) => {
   const settings = Promise.withResolvers()
   const identity = Promise.withResolvers()
-  t.mock.method(api, "linuxDoPendingRegistration", () => identity.promise)
+  t.mock.method(authApi, "linuxDoPendingRegistration", () => identity.promise)
   await setup(t, "/register?linuxdo=complete", undefined, () => settings.promise)
   const status = () => document.querySelector('[role="status"]')?.textContent
   assert.equal(status(), "正在加载注册设置…")
@@ -148,7 +160,7 @@ test("registration announces both loading steps before exposing the verified acc
 test("login completed on the registration screen forwards to the original destination", async (t) => {
   const client = await setup(t)
   const pending = Promise.withResolvers()
-  t.mock.method(api, "login", () => pending.promise)
+  t.mock.method(authApi, "login", () => pending.promise)
   await login()
   await act(async () =>
     expireAuthSession(authSessionGeneration(), () => clearAccountCache(client, "registration"))
@@ -163,7 +175,7 @@ test("login completed on the registration screen forwards to the original destin
 test("registration completed on the login screen still leads to the profile", async (t) => {
   await setup(t, "/register")
   const pending = Promise.withResolvers()
-  t.mock.method(api, "register", () => pending.promise)
+  t.mock.method(authApi, "register", () => pending.promise)
   await input(document.getElementById("email"), "test@example.org")
   for (const name of ["password", "confirmPassword"])
     await input(document.getElementById(name), "Example01234")

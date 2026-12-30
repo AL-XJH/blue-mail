@@ -6,6 +6,7 @@ import { act, createElement as h } from "react"
 import { createRoot } from "react-dom/client"
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
 
+const { authApi } = await import("@/lib/auth-api")
 const { api } = await import("@/lib/api")
 const { startAuthSession } = await import("@/lib/auth-session")
 const button = (text) =>
@@ -20,7 +21,7 @@ async function mount(t) {
     await act(async () => root.unmount())
     client.clear()
   })
-  t.mock.method(api, "publicSettings", async () => ({}))
+  t.mock.method(authApi, "publicSettings", async () => ({}))
   t.mock.method(api, "myMailboxes", async () => ({
     items: [{ id: "box", address: "me@example.org" }],
   }))

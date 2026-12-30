@@ -34,7 +34,7 @@ const empty: MailStats = {
   attachmentCount: 0,
   attachmentBytes: 0,
   storageBytes: 0,
-  quotaBytes: 0,
+  quotaBytes: 8 * mb,
   quotaUsedPct: 0,
   byFolder: [],
 }
@@ -273,6 +273,7 @@ for (const narrow of [false, true]) {
         const ratio = card.querySelector("svg + div")!.getBoundingClientRect()
         return {
           scheme: getComputedStyle(document.documentElement).colorScheme,
+          aligned: Math.abs(read.right - el.getBoundingClientRect().right) < 1,
           fits: el.scrollWidth <= el.clientWidth + 1 && read.right <= window.innerWidth,
           stacked: chart.bottom < read.top && chart.left === read.left,
           adjacent: chart.right < read.left && chart.top === read.top,
@@ -288,6 +289,7 @@ for (const narrow of [false, true]) {
       })
       assert.deepEqual(layout, {
         scheme: narrow ? "dark" : "light",
+        aligned: true,
         fits: true,
         stacked: narrow,
         adjacent: !narrow,
@@ -359,6 +361,11 @@ for (const narrow of [false, true]) {
       assert.ok((await label.evaluate(contrast)) >= 4.5)
       assert.equal(await panel.count(), 0)
       assert.equal(await main.getByText("总邮件").count(), 0)
+      assert.match(
+        await main.locator("[data-stats-empty]").innerText(),
+        /存储用量\s+0 B \/ 8\.0 MB/
+      )
+      assert.ok((await main.locator("[data-stats-empty]").boundingBox()).height < 140)
       assert.ok(
         await label.evaluate((el: HTMLElement) => {
           const icon = el

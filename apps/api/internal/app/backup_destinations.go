@@ -130,26 +130,35 @@ func (a *App) loadBackupDestinationState(ctx context.Context) (backupDestination
 	if err != nil {
 		return state, "", err
 	}
+	state, err = a.decodeBackupDestinationState(raw, policy)
+	if err != nil {
+		return state, "", err
+	}
+	return state, raw, nil
+}
+
+func (a *App) decodeBackupDestinationState(raw string, policy *storage.NetworkPolicy) (backupDestinationState, error) {
+	state := backupDestinationState{Version: 1, Items: []backupDestinationRecord{}}
 	aead, err := a.backupCipher()
 	if err != nil {
-		return state, "", errBackupKey
+		return state, errBackupKey
 	}
 	if len(raw) > maxBackupDestinationCiphertext || !strings.HasPrefix(raw, "v1:") {
-		return state, "", errBackupStore
+		return state, errBackupStore
 	}
 	data, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(raw, "v1:"))
 	if err != nil || len(data) < aead.NonceSize()+aead.Overhead() {
-		return state, "", errBackupStore
+		return state, errBackupStore
 	}
 	plain, err := aead.Open(nil, data[:aead.NonceSize()], data[aead.NonceSize():], []byte(backupDestinationSetting))
 	if err != nil {
-		return backupDestinationState{}, "", fmt.Errorf("%w: %w", errBackupKey, err)
+		return backupDestinationState{}, fmt.Errorf("%w: %w", errBackupKey, err)
 	}
 	if err := json.Unmarshal(plain, &state); err != nil {
-		return backupDestinationState{}, "", fmt.Errorf("%w: %w", errBackupStore, err)
+		return backupDestinationState{}, fmt.Errorf("%w: %w", errBackupStore, err)
 	}
 	if state.Version != 1 || len(state.Items) > 64 {
-		return backupDestinationState{}, "", errBackupStore
+		return backupDestinationState{}, errBackupStore
 	}
 	for i := range state.Items {
 		state.Items[i].Config.NetworkPolicy = nil
@@ -157,7 +166,7 @@ func (a *App) loadBackupDestinationState(ctx context.Context) (backupDestination
 			state.Items[i].Config.NetworkPolicy = policy
 		}
 	}
-	return state, raw, nil
+	return state, nil
 }
 
 func (a *App) backupNetworkPolicy() (*storage.NetworkPolicy, error) {

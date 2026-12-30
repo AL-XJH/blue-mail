@@ -5,7 +5,8 @@ import { useSyncExternalStore } from "react"
 export function createDisplayPreference<T extends boolean | string>(
   key: string,
   eventName: string,
-  parse: (raw: string | null) => T
+  parse: (raw: string | null) => T,
+  removeWhen?: T
 ) {
   const listeners = new Set<() => void>()
   const emitted = new WeakSet<Event>()
@@ -91,8 +92,10 @@ export function createDisplayPreference<T extends boolean | string>(
 
   function set(next: T) {
     try {
-      window.localStorage.setItem(key, String(next))
-      lastStored = String(next)
+      const raw = next === removeWhen ? null : String(next)
+      if (raw === null) window.localStorage.removeItem(key)
+      else window.localStorage.setItem(key, raw)
+      lastStored = raw
       unsaved = false
     } catch {
       try {

@@ -1,3 +1,4 @@
+import { authApi } from "@/lib/auth-api"
 import { StartupReady, RouteLoading } from "@/components/route-startup"
 import { useCredentialMutation } from "@/hooks/use-credential-mutation"
 import { authSessionGeneration } from "@/lib/auth-session"
@@ -10,7 +11,6 @@ import { copyToClipboard } from "@/lib/clipboard"
 import * as React from "react"
 import { useSectionQuery } from "@/hooks/use-section-query"
 import { useIsMutating, useMutation, useQueryClient } from "@tanstack/react-query"
-import type { PanelImperativeHandle } from "react-resizable-panels"
 import { useLocation, useNavigate, useSearchParams } from "react-router-dom"
 import {
   ArrowLeft,
@@ -20,7 +20,6 @@ import {
   KeyRound,
   Laptop,
   Mail,
-  PanelLeftClose,
   PanelLeftOpen,
   Settings,
   Send,
@@ -29,26 +28,24 @@ import {
   Shield,
   SlidersHorizontal,
 } from "lucide-react"
-import { api, Mailbox, type ListResponse } from "@/lib/api"
+import { api, Mailbox, type ListResponse, type MailboxApplyOptions } from "@/lib/api"
 import { cn } from "@/lib/utils"
-import {
-  getSidebarWidth,
-  saveSidebarWidth,
-  SIDEBAR_MAX_WIDTH,
-  SIDEBAR_MIN_WIDTH,
-} from "@/lib/sidebar-width"
 import { patchMe, useMe } from "@/hooks/use-me"
 import { hasAdminAccess, hasPermission } from "@/lib/permissions"
 import { usePageVisible } from "@/hooks/use-page-visible"
 import { useIsMobile } from "@/hooks/use-mobile"
 import { newPasswordProblem, validatePasswordConfirm } from "@/lib/validation"
 import { Button } from "@/components/ui/button"
-import { SidebarAccountActions } from "@/components/sidebar-account-actions"
+import {
+  SidebarCollapse,
+  SidebarAccountActions,
+  SidebarAppearance,
+} from "@/components/sidebar-account-actions"
 import { AccountHeader } from "@/components/account-header"
 import { Sheet, SheetContent, SheetTitle, SheetTrigger } from "@/components/ui/sheet"
 import { Skeleton } from "@/components/ui/skeleton"
 import { ScrollArea } from "@/components/ui/scroll-area"
-import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@/components/ui/resizable"
+import { DesktopSidebar } from "@/components/desktop-sidebar"
 import {
   Sidebar,
   SidebarContent,
@@ -152,10 +149,6 @@ export function ProfilePage() {
     return () => window.removeEventListener("pageshow", onPageShow)
   }, [qc])
   const passwordFormRef = React.useRef<HTMLFormElement>(null)
-  const sidebarPanelRef = React.useRef<PanelImperativeHandle>(null)
-  const sidebarWidthRef = React.useRef(0)
-  const sidebarSaveTimerRef = React.useRef<number | null>(null)
-  const [sidebarDefaultWidth] = React.useState(getSidebarWidth)
   const [desktopCollapsed, setDesktopCollapsed] = React.useState(false)
   const [mailboxId, setMailboxId] = React.useState(readSelectedMailboxId)
   const [blockedMailboxId, setBlockedMailboxId] = React.useState("all")
@@ -178,35 +171,10 @@ export function ProfilePage() {
       return
     if (isMobile) {
       setMobileSidebarOpen((value) => !value)
-    } else if (desktopCollapsed) {
-      sidebarPanelRef.current?.expand()
-      setDesktopCollapsed(false)
     } else {
-      sidebarPanelRef.current?.collapse()
-      setDesktopCollapsed(true)
+      setDesktopCollapsed((value) => !value)
     }
-  }, [isMobile, desktopCollapsed, mobileSidebarOpen])
-  // 与邮箱页同一口径：优先恢复浏览器缓存的像素宽度，没有缓存时用 255px。
-  React.useEffect(() => {
-    if (isMobile) return
-    const frame = window.requestAnimationFrame(() => {
-      const panel = sidebarPanelRef.current
-      if (!panel || panel.isCollapsed()) return
-      const width = sidebarDefaultWidth
-      if (Math.abs(panel.getSize().inPixels - width) > 1) panel.resize(width)
-    })
-    return () => window.cancelAnimationFrame(frame)
-  }, [isMobile, sidebarDefaultWidth])
-  // 拖动时 onResize 每帧都会触发，localStorage 同步写入不适合逐帧执行；
-  // 拖完再落盘，卸载时把待写入的宽度补上。
-  React.useEffect(() => {
-    return () => {
-      if (sidebarSaveTimerRef.current === null) return
-      window.clearTimeout(sidebarSaveTimerRef.current)
-      sidebarSaveTimerRef.current = null
-      if (sidebarWidthRef.current) saveSidebarWidth(sidebarWidthRef.current)
-    }
-  }, [])
+  }, [isMobile, mobileSidebarOpen])
 
   const rawTab = params.get("tab") as Tab | null
   const user = me.data?.user
@@ -254,7 +222,7 @@ export function ProfilePage() {
   })
   const publicSettings = useSectionQuery({
     queryKey: ["public-settings"],
-    queryFn: api.publicSettings,
+    queryFn: authApi.publicSettings,
     enabled: !!user && (tab === "profile" || tab === "mailboxes" || tab === "clients"),
   })
   const apiTokens = useSectionQuery({
@@ -461,12 +429,39 @@ export function ProfilePage() {
         })
     },
   })
+  const applications = { mutationKey: ["mailbox-apply", user?.id] }
+  const applying = useIsMutating(applications) > 0
   const applyMailbox = useMutation({
+    ...applications,
     // 邮箱申请是有副作用的提交，断网时应立刻报错，不能等重连后迟发。
     networkMode: "always",
     retry: false,
-    mutationFn: api.applyMailbox,
-    onSuccess: (mailbox) => {
+    mutationFn: ({
+      payload,
+      domainName,
+      generation,
+    }: {
+      payload: Parameters<typeof api.applyMailbox>[0]
+      domainName: string
+      generation: number
+    }) => {
+      if (!user || generation !== authSessionGeneration()) throw new ApiError(401, "unauthorized")
+      const current = qc.getQueryState<MailboxApplyOptions>(["mailbox-apply-options"])
+      if (
+        !canApplyMailbox ||
+        current?.status !== "success" ||
+        current.fetchStatus !== "idle" ||
+        current.isInvalidated ||
+        !current.data?.enabled ||
+        !current.data.domains.some(
+          (domain) => domain.id === payload.domainId && domain.name === domainName
+        )
+      )
+        throw new ApiError(409, "可用域名已变化，请重新核对")
+      return api.applyMailbox(payload, user.id, domainName)
+    },
+    onSuccess: (mailbox, { generation }) => {
+      if (generation !== authSessionGeneration()) return
       // 新 ID 必须和列表一起生效，否则下方的身份校验会在回刷完成前选回旧邮箱。
       // 邮件页也会校验同一个本地选择，只补齐已有的两份列表，不能用单条响应冒充全量。
       const lists = { queryKey: ["mailboxes"] }
@@ -483,12 +478,22 @@ export function ProfilePage() {
       qc.invalidateQueries({ queryKey: ["me"] })
       toast({ title: uiText("邮箱已申请") })
     },
-    onError: (error) =>
+    onError: (error, { generation }) => {
+      if (generation !== authSessionGeneration()) return
+      const status = error instanceof ApiError ? error.status : 0
+      const uncertain = status === 0 || status === 408 || status >= 500
+      if (uncertain || status === 403 || status === 409)
+        void refreshAfterWrite(qc, ["mailbox-apply-options"])
+      if (uncertain) {
+        void refreshAfterWrite(qc, ["mailboxes"])
+        void refreshAfterWrite(qc, ["me"])
+      }
       toast({
-        title: uiText("申请失败"),
+        title: uiText(uncertain ? "无法确认申请结果，请核对邮箱列表" : "申请失败"),
         description: errorMessage(error),
         variant: "destructive",
-      }),
+      })
+    },
   })
   React.useEffect(() => {
     if (!mailboxes.isSuccess) return
@@ -635,24 +640,9 @@ export function ProfilePage() {
           sidebarCollapsed && "items-center"
         )}
       >
+        <SidebarAppearance collapsed={sidebarCollapsed} />
         {!isMobile && (
-          <Button
-            type="button"
-            variant="ghost"
-            size={sidebarCollapsed ? "icon" : "sm"}
-            className={cn("h-9 gap-3 text-sm", !sidebarCollapsed && "w-full justify-start")}
-            aria-label={sidebarCollapsed ? uiText("展开侧栏") : undefined}
-            aria-expanded={!sidebarCollapsed}
-            aria-keyshortcuts="Control+b Meta+b"
-            onClick={toggleSidebar}
-          >
-            {sidebarCollapsed ? (
-              <PanelLeftOpen className="h-4 w-4" />
-            ) : (
-              <PanelLeftClose className="h-4 w-4" />
-            )}
-            {!sidebarCollapsed && <span>{uiText("收起侧栏")}</span>}
-          </Button>
+          <SidebarCollapse shortcut collapsed={sidebarCollapsed} onClick={toggleSidebar} />
         )}
         <SidebarAccountActions collapsed={sidebarCollapsed} />
       </SidebarFooter>
@@ -673,6 +663,8 @@ export function ProfilePage() {
                 </SheetTrigger>
                 <SheetContent
                   side="left"
+                  data-sidebar="sidebar"
+                  data-mobile="true"
                   className="w-[86vw] max-w-80 p-0 [&>button]:hidden"
                   aria-describedby={undefined}
                 >
@@ -698,47 +690,23 @@ export function ProfilePage() {
             </ScrollArea>
           </div>
         ) : (
-          <ResizablePanelGroup direction="horizontal" className="h-full min-h-0 w-full">
-            <ResizablePanel
-              panelRef={sidebarPanelRef}
-              collapsible
-              collapsedSize={56}
-              defaultSize={sidebarDefaultWidth}
-              minSize={SIDEBAR_MIN_WIDTH}
-              maxSize={SIDEBAR_MAX_WIDTH}
-              groupResizeBehavior="preserve-pixel-size"
-              onResize={({ inPixels }) => {
-                setDesktopCollapsed(inPixels <= 60)
-                const width = inPixels || sidebarPanelRef.current?.getSize().inPixels
-                if (!width || width <= 60) return
-                sidebarWidthRef.current = width
-                if (sidebarSaveTimerRef.current !== null) {
-                  window.clearTimeout(sidebarSaveTimerRef.current)
-                }
-                sidebarSaveTimerRef.current = window.setTimeout(() => {
-                  sidebarSaveTimerRef.current = null
-                  saveSidebarWidth(width)
-                }, 250)
-              }}
-            >
+          <div className="flex h-full min-h-0 w-full">
+            <DesktopSidebar collapsed={sidebarCollapsed} onCollapseChange={setDesktopCollapsed}>
               {sidebarContent}
-            </ResizablePanel>
-            <ResizableHandle />
-            <ResizablePanel defaultSize="85%" minSize="60%">
-              <section className="flex h-full min-h-0 flex-col">
-                <header className="flex h-16 shrink-0 items-center border-b border-border/70 bg-card">
-                  <div className="mx-auto flex w-full max-w-4xl items-center justify-between gap-3 px-6">
-                    <div className="text-xl font-semibold tracking-tight">
-                      {uiText(tabs[tab].label)}
-                    </div>
+            </DesktopSidebar>
+            <section className="flex h-full min-h-0 min-w-0 flex-1 flex-col">
+              <header className="flex h-16 shrink-0 items-center border-b border-border/70 bg-card">
+                <div className="mx-auto flex w-full max-w-4xl items-center justify-between gap-3 px-6">
+                  <div className="text-xl font-semibold tracking-tight">
+                    {uiText(tabs[tab].label)}
                   </div>
-                </header>
-                <ScrollArea className="min-h-0 flex-1">
-                  <main className="mx-auto w-full max-w-4xl p-6">{renderTab()}</main>
-                </ScrollArea>
-              </section>
-            </ResizablePanel>
-          </ResizablePanelGroup>
+                </div>
+              </header>
+              <ScrollArea className="min-h-0 flex-1">
+                <main className="mx-auto w-full max-w-4xl p-6">{renderTab()}</main>
+              </ScrollArea>
+            </section>
+          </div>
         )}
       </SidebarProvider>
     </div>
@@ -779,8 +747,8 @@ export function ProfilePage() {
             if (canAccessMail) void mailboxes.refetch()
           }}
           mailboxes={canAccessMail ? mailboxes.data?.items || [] : []}
-          applyOptions={mailboxApplyOptions.data}
-          applyPending={applyMailbox.isPending}
+          applyOptions={canApplyMailbox ? mailboxApplyOptions.data : undefined}
+          applyPending={applying}
           mailboxQuota={
             user
               ? {
@@ -805,7 +773,10 @@ export function ProfilePage() {
             setMailboxId(id)
             navigate("/")
           }}
-          onApply={(payload) => applyMailbox.mutateAsync(payload).then(() => undefined)}
+          onApply={async (payload, domainName) => {
+            if (qc.isMutating(applications)) throw new Error("申请中")
+            await applyMailbox.mutateAsync({ payload, domainName, generation: me.generation })
+          }}
         />
       )
     if (tab === "sharing") return <MailboxSharingSection mailboxes={mailboxes.data?.items || []} />

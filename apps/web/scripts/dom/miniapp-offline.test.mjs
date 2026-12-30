@@ -29,7 +29,8 @@ test("the inbox skips the discard dialog and an unavailable chunk never discards
   })
   const { MiniAppPage } = await import("@/pages/miniapp")
   const { api } = await import("@/lib/api")
-  t.mock.method(api, "publicSettings", async () => ({}))
+  const { authApi } = await import("@/lib/auth-api")
+  t.mock.method(authApi, "publicSettings", async () => ({}))
   t.mock.method(api, "myMailboxes", async () => ({
     items: [{ id: "box", address: "me@example.org" }],
   }))

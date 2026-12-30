@@ -98,17 +98,17 @@ type ThreadMember = MailIdentity & Pick<MailMessage, "threadId">
 class InvalidMailPagesError extends ApiError {}
 
 // 禁用查询不会清掉缓存，迟到的首载也可能仍然成功。权限收回后，旧结果
-// 不能继续驱动阅读器自动已读、右键菜单或通知。翻页失败仍可使用已有页。
+// 不能继续驱动阅读器自动已读、右键菜单或通知。
 export function readableMailData<T>(
   enabled: boolean,
   result: { data?: T; isError: boolean; isFetchNextPageError?: boolean; error?: unknown }
 ) {
-  if (
-    !enabled ||
-    (result.isError &&
-      (!result.isFetchNextPageError || result.error instanceof InvalidMailPagesError))
-  )
-    return undefined
+  if (!enabled) return undefined
+  if (!result.isError) return result.data
+  const { error } = result
+  if (!result.isFetchNextPageError || error instanceof InvalidMailPagesError) return undefined
+  // 翻页时邮箱或目录可能已不可访问。暂时的网络错误仍允许从当前页重试。
+  if (error instanceof ApiError && [401, 403, 404].includes(error.status)) return undefined
   return result.data
 }
 

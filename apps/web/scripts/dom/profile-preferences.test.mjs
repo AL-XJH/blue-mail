@@ -9,6 +9,7 @@ import { MemoryRouter } from "react-router-dom"
 
 Object.defineProperty(globalThis, "localStorage", { value: window.localStorage })
 window.matchMedia = () => Object.assign(new window.EventTarget(), { matches: true })
+const { authApi } = await import("@/lib/auth-api")
 const { ProfilePage } = await import("@/pages/profile")
 const { api } = await import("@/lib/api")
 
@@ -23,7 +24,7 @@ test("remote image changes stay locked across navigation and reconcile uncertain
     window.close()
   })
   let reads = 0
-  t.mock.method(api, "me", async () => ({
+  t.mock.method(authApi, "me", async () => ({
     user: {
       id: "user",
       role: "user",
@@ -33,7 +34,7 @@ test("remote image changes stay locked across navigation and reconcile uncertain
     },
     preferences: { showRemoteImages: ++reads === 1 },
   }))
-  t.mock.method(api, "publicSettings", async () => ({}))
+  t.mock.method(authApi, "publicSettings", async () => ({}))
   t.mock.method(api, "linuxDoIdentity", async () => ({ linked: false }))
   t.mock.method(api, "telegramSettings", async () => ({ available: false }))
   const save = Promise.withResolvers()

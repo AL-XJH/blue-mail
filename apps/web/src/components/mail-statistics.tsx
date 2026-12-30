@@ -41,11 +41,17 @@ export function MailStatistics({
   if (total === 0) {
     return (
       <Card className="overflow-hidden" data-stats-empty>
-        <CardContent className="flex min-h-44 flex-col items-center justify-center gap-3 py-10 text-center">
+        <CardContent className="flex flex-col items-center justify-center gap-2 py-4 text-center">
           <span className="flex h-10 w-10 items-center justify-center rounded-lg border border-border/70 bg-muted/40 text-muted-foreground">
             <Inbox className="h-5 w-5" aria-hidden />
           </span>
           <p className="text-sm text-muted-foreground">{uiText("暂无邮件数据")}</p>
+          {stats.quotaBytes > 0 && (
+            <p className="text-xs tabular-nums text-muted-foreground">
+              {uiText("存储用量")} {formatBytes(stats.storageBytes)} /{" "}
+              {formatBytes(stats.quotaBytes)}
+            </p>
+          )}
         </CardContent>
       </Card>
     )
@@ -53,7 +59,7 @@ export function MailStatistics({
   return (
     <div className="@container/stats" data-blue-mail-i18n-ignore>
       <div
-        className="grid grid-cols-1 gap-4 @[48rem]/stats:grid-cols-[minmax(0,1fr)_19rem]"
+        className="grid grid-cols-1 items-start gap-4 @[48rem]/stats:grid-cols-[minmax(0,1fr)_19rem]"
         data-stats-split
       >
         <Card className="@container/folders">

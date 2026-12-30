@@ -35,7 +35,7 @@ export function textPreviewEncoding(bytes: ArrayBuffer, contentType = ""): TextP
     if (!match) continue
     const label = (match[1] || match[2]).trim().toLowerCase()
     if (["gbk", "gb2312", "cp936", "x-gbk"].includes(label)) return "GB18030"
-    if (label === "shift-jis" || label === "sjis") return "Shift_JIS"
+    if (label === "shift-jis" || label === "sjis" || label === "windows-31j") return "Shift_JIS"
     if (label === "iso-8859-1") return "Windows-1252"
     return textPreviewEncodings.find((name) => name.toLowerCase() === label) ?? "UTF-8"
   }
@@ -58,9 +58,9 @@ export function decodeTextAttachment(
 // 最坏情况 1 MiB 的单字符日志也只保留约 4 MiB 的位置索引，不创建逐项高亮节点。
 export function textPreviewMatches(text: string, query: string, caseSensitive = false) {
   if (!query || query.length > text.length) return new Uint32Array()
-  // 区分大小写时直接按字面量查找。查询含孤立代理码元时仍使用 Unicode
-  // 正则，避免把完整字符的一半标为匹配（例如搜索框在长度上限处截断）。
-  const exact = caseSensitive && !/[\uD800-\uDFFF]/u.test(query)
+  // 数字、中文等没有大小写的查询也可以直接按字面量查找。孤立代理码元
+  // 仍使用 Unicode 正则，避免把完整字符的一半标为匹配。
+  const exact = (caseSensitive || !/\p{Cased}/u.test(query)) && !/\p{Cs}/u.test(query)
   const pattern = exact
     ? null
     : new RegExp(query.replace(/[.*+?^{}$()|[\]\\]/g, "\\$&"), caseSensitive ? "gu" : "giu")

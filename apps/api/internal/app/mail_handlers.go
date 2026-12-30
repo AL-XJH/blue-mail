@@ -1077,7 +1077,8 @@ func (a *App) mailListFiltersAt(values url.Values, access *mailboxReadAccess, no
 }
 
 func (a *App) respondMailMessageListInternal(w http.ResponseWriter, r *http.Request, access *mailboxReadAccess, where string, args []any, includeExternal bool, externalAccountID string) {
-	sqlite := a.config().DBDriver == databaseDriverSQLite
+	dbDriver := a.config().DBDriver
+	sqlite := dbDriver == databaseDriverSQLite
 	if !includeExternal {
 		if sqlite {
 			where += " AND " + localListMessageSQLite
@@ -1187,7 +1188,11 @@ func (a *App) respondMailMessageListInternal(w http.ResponseWriter, r *http.Requ
 		args = append(threadCountArgs, args...)
 	}
 	// 分页、计数和标签共用同一读取快照，响应前释放连接。
-	tx, err := a.db.BeginTx(r.Context(), nil)
+	var opts *sql.TxOptions
+	if dbDriver == databaseDriverPostgres {
+		opts = &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}
+	}
+	tx, err := a.db.BeginTx(r.Context(), opts)
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to start mail query")
 		return
@@ -1357,7 +1362,7 @@ func (a *App) handleCreateMailLabel(w http.ResponseWriter, r *http.Request) {
 	}
 	label, err := a.ensureLabel(r.Context(), mb.ID, req.Name, req.Color)
 	if err != nil {
-		badRequest(w, err)
+		respondEnsureLabelError(w, err)
 		return
 	}
 	respondJSON(w, http.StatusCreated, label)
@@ -1458,20 +1463,29 @@ func (a *App) handleDeleteMailLabel(w http.ResponseWriter, r *http.Request) {
 	respondJSON(w, http.StatusOK, map[string]any{"labels": labels})
 }
 
-func (a *App) handleAddMessageLabel(w http.ResponseWriter, r *http.Request) {
-	msg, err := a.loadMessageForRequest(r, chi.URLParam(r, "id"), false)
+// Label views exclude imported messages. Check that and active ownership
+// together without loading headers or authentication data.
+func (a *App) messageLabelTarget(w http.ResponseWriter, r *http.Request) *MailMessage {
+	msg := &MailMessage{}
+	err := a.db.QueryRowContext(r.Context(), `SELECT m.id,m.mailbox_id FROM messages m
+ WHERE m.id=? AND `+activeFlagOwner+` AND NOT EXISTS (
+ SELECT 1 FROM external_imap_messages em WHERE em.local_message_id=m.id)`, chi.URLParam(r, "id"), currentUser(r).ID).Scan(&msg.ID, &msg.MailboxID)
 	if err != nil {
-		respondError(w, http.StatusNotFound, "message not found")
-		return
+		respondMailScopeLookupError(w, "message", err)
+		return nil
 	}
-	// 外部邮箱导入件只在外部视图里出现，标签视图按设计排除导入件；给它们打标签
-	// 会变成「行上有色点、点标签却 0 封、计数又算进去」。详情接口早已对导入件
-	// 返回 404，这里用同一口径拒绝，前端也已在外部视图隐藏标签入口。
-	if external, err := a.messageIsExternalImport(r.Context(), msg.ID); err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to load message")
-		return
-	} else if external {
-		respondError(w, http.StatusNotFound, "message not found")
+	return msg
+}
+
+func (a *App) addMessageLabel(ctx context.Context, messageID, labelID string) error {
+	query := insertIgnoreSQL(a.config().DBDriver, `INSERT INTO message_labels(message_id,label_id,created_at) VALUES(?,?,?)`, `(message_id,label_id)`)
+	_, err := a.db.ExecContext(ctx, query, messageID, labelID, a.now().UTC().Format(time.RFC3339Nano))
+	return err
+}
+
+func (a *App) handleAddMessageLabel(w http.ResponseWriter, r *http.Request) {
+	msg := a.messageLabelTarget(w, r)
+	if msg == nil {
 		return
 	}
 	var req struct {
@@ -1484,12 +1498,10 @@ func (a *App) handleAddMessageLabel(w http.ResponseWriter, r *http.Request) {
 	}
 	label, err := a.ensureLabel(r.Context(), msg.MailboxID, req.Name, req.Color)
 	if err != nil {
-		badRequest(w, err)
+		respondEnsureLabelError(w, err)
 		return
 	}
-	query := insertIgnoreSQL(databaseDriverSQLite, `INSERT INTO message_labels(message_id,label_id,created_at) VALUES(?,?,?)`, `(message_id,label_id)`)
-	_, err = a.db.ExecContext(r.Context(), query, msg.ID, label.ID, a.now().UTC().Format(time.RFC3339Nano))
-	if err != nil {
+	if err := a.addMessageLabel(r.Context(), msg.ID, label.ID); err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to add label")
 		return
 	}
@@ -1502,16 +1514,8 @@ func (a *App) handleAddMessageLabel(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) handleRemoveMessageLabel(w http.ResponseWriter, r *http.Request) {
-	msg, err := a.loadMessageForRequest(r, chi.URLParam(r, "id"), false)
-	if err != nil {
-		respondError(w, http.StatusNotFound, "message not found")
-		return
-	}
-	if external, err := a.messageIsExternalImport(r.Context(), msg.ID); err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to load message")
-		return
-	} else if external {
-		respondError(w, http.StatusNotFound, "message not found")
+	msg := a.messageLabelTarget(w, r)
+	if msg == nil {
 		return
 	}
 	labelID := strings.TrimSpace(chi.URLParam(r, "labelID"))
@@ -2426,6 +2430,61 @@ func (a *App) releaseSMTPRateCharge(ctx context.Context, chargeID string) {
 	}
 }
 
+func draftAttachmentTotalsSQL(driver string) string {
+	headers := `length(CAST(COALESCE(content_type,'') AS BLOB)) + length(CAST(COALESCE(content_id,'') AS BLOB))`
+	if driver == databaseDriverPostgres || driver == databaseDriverMySQL {
+		headers = `OCTET_LENGTH(COALESCE(content_type,'')) + OCTET_LENGTH(COALESCE(content_id,''))`
+	}
+	return `SELECT COALESCE(SUM(size_bytes),0), COUNT(*), COALESCE(SUM(` + headers + `),0) FROM attachments WHERE message_id=?`
+}
+
+// Return only paths removed by this transaction. The caller reclaims files
+// after committing both the replacement and any scheduled snapshots.
+func deleteDraftAttachmentRows(ctx context.Context, tx *sql.Tx, driver, draftID string) ([]string, error) {
+	const remove = "DELETE FROM attachments WHERE message_id=?"
+	query := remove + " RETURNING storage_path"
+	if driver == databaseDriverMySQL {
+		query = "SELECT storage_path FROM attachments WHERE message_id=? FOR UPDATE"
+	}
+	rows, err := tx.QueryContext(ctx, query, draftID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var paths []string
+	for rows.Next() {
+		var path string
+		if err := rows.Scan(&path); err != nil {
+			return nil, err
+		}
+		paths = append(paths, path)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if driver == databaseDriverMySQL {
+		res, err := tx.ExecContext(ctx, remove, draftID)
+		if err != nil {
+			return nil, err
+		}
+		if n, err := res.RowsAffected(); err != nil {
+			return nil, err
+		} else if n != int64(len(paths)) {
+			return nil, errors.New("draft attachments changed during replacement")
+		}
+	} else {
+		// A trigger may skip a deletion without returning that row.
+		var remaining bool
+		if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM attachments WHERE message_id=?)", draftID).Scan(&remaining); err != nil {
+			return nil, err
+		}
+		if remaining {
+			return nil, errors.New("draft attachment deletion skipped")
+		}
+	}
+	return paths, nil
+}
+
 func (a *App) handleSaveDraft(w http.ResponseWriter, r *http.Request) {
 	var req mailDraftInput
 	if err := a.decodeComposeJSON(r, &req); err != nil {
@@ -2483,8 +2542,9 @@ func (a *App) handleSaveDraft(w http.ResponseWriter, r *http.Request) {
 		// 否则会把旧草稿当成本次新内容已保存返回。
 		defer a.lockMaildirMessage("draft-token:" + mb.ID + ":" + clientToken)()
 		// 与草稿令牌部分唯一索引的非空条件一致，避免为一次重试扫描整个邮箱。
+		query, args := draftTokenLookup(a.config().DBDriver, mb.ID, clientToken)
 		var existingID string
-		err := a.db.QueryRowContext(r.Context(), `SELECT id FROM messages WHERE mailbox_id=? AND draft_token<>'' AND draft_token=? LIMIT 1`, mb.ID, clientToken).Scan(&existingID)
+		err := a.db.QueryRowContext(r.Context(), query, args...).Scan(&existingID)
 		switch {
 		case err == nil:
 			// 同一个写信会话的重试。客户端可能已经继续编辑（首次保存的响应丢了/
@@ -2578,7 +2638,7 @@ func (a *App) handleSaveDraft(w http.ResponseWriter, r *http.Request) {
 	} else {
 		var storedAttachmentBytes int64
 		var storedAttachmentCount int
-		if err := a.db.QueryRowContext(r.Context(), `SELECT COALESCE(SUM(size_bytes),0), COUNT(*), COALESCE(SUM(length(CAST(COALESCE(content_type,'') AS BLOB)) + length(CAST(COALESCE(content_id,'') AS BLOB))),0) FROM attachments WHERE message_id=?`, draftID).Scan(&storedAttachmentBytes, &storedAttachmentCount, &attachmentHeaderBytes); err != nil {
+		if err := a.db.QueryRowContext(r.Context(), draftAttachmentTotalsSQL(a.config().DBDriver), draftID).Scan(&storedAttachmentBytes, &storedAttachmentCount, &attachmentHeaderBytes); err != nil {
 			// 统计失败时不能按 0 字节放行大小/数量校验（BUG-040，fail-closed）。
 			a.log.Warn("failed to load draft attachment totals", "draft", draftID, "error", err)
 			respondError(w, http.StatusInternalServerError, "failed to load draft attachments")
@@ -2661,30 +2721,8 @@ func (a *App) handleSaveDraft(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if req.Attachments != nil {
-		rows, err := tx.QueryContext(r.Context(), `DELETE FROM attachments WHERE message_id=? RETURNING storage_path`, draftID)
+		replacedPaths, err = deleteDraftAttachmentRows(r.Context(), tx, a.config().DBDriver, draftID)
 		if err != nil {
-			respondError(w, http.StatusInternalServerError, "failed to replace draft attachments")
-			return
-		}
-		for rows.Next() {
-			var path string
-			if err := rows.Scan(&path); err != nil {
-				rows.Close()
-				respondError(w, http.StatusInternalServerError, "failed to replace draft attachments")
-				return
-			}
-			replacedPaths = append(replacedPaths, path)
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
-			respondError(w, http.StatusInternalServerError, "failed to replace draft attachments")
-			return
-		}
-		rows.Close()
-		// DELETE RETURNING 只列出真正删掉的行。若旧行被跳过，不能继续
-		// 按新附件集计费并把旧文件也写入草稿原文。
-		var remaining bool
-		if err := tx.QueryRowContext(r.Context(), "SELECT EXISTS(SELECT 1 FROM attachments WHERE message_id=?)", draftID).Scan(&remaining); err != nil || remaining {
 			respondError(w, http.StatusInternalServerError, "failed to replace draft attachments")
 			return
 		}
@@ -2860,9 +2898,15 @@ func (a *App) handleSendQueue(w http.ResponseWriter, r *http.Request) {
 		where += ` AND (sq.message_id=? OR sq.sent_message_id=? OR m.message_id=?)`
 		args = append(args, messageID, messageID, messageID)
 	}
-	if recipient := normalizeEmail(r.URL.Query().Get("recipient")); recipient != "" {
-		where += ` AND sq.recipients_json LIKE ? ESCAPE '\'`
-		args = append(args, "%"+escapeLike(recipient)+"%")
+	if recipient := normalizeRecipientAddress(r.URL.Query().Get("recipient")); recipient != "" {
+		// External addresses retain punctuation and are stored as JSON strings.
+		like, err := apiMessageSearchLike(recipientSearchLiteral(recipient))
+		if err != nil {
+			badRequest(w, err)
+			return
+		}
+		where += ` AND LOWER(sq.recipients_json) LIKE LOWER(?) ESCAPE '!'`
+		args = append(args, like)
 	}
 	if from := strings.TrimSpace(r.URL.Query().Get("from")); from != "" {
 		t, err := parseTimeQuery(from)
@@ -2884,9 +2928,18 @@ func (a *App) handleSendQueue(w http.ResponseWriter, r *http.Request) {
 	}
 	if q := strings.TrimSpace(r.URL.Query().Get("q")); q != "" {
 		countJoin = sentJoin
-		like := "%" + escapeLike(q) + "%"
-		where += ` AND (COALESCE(m.subject,'') LIKE ? ESCAPE '\' OR sq.recipients_json LIKE ? ESCAPE '\' OR COALESCE(sq.message_id,'') LIKE ? ESCAPE '\')`
-		args = append(args, like, like, like)
+		like, err := apiMessageSearchLike(q)
+		if err != nil {
+			badRequest(w, err)
+			return
+		}
+		address, err := apiMessageSearchLikePattern(recipientSearchLiteral(q))
+		if err != nil {
+			badRequest(w, err)
+			return
+		}
+		where += ` AND (COALESCE(m.subject,'') LIKE ? ESCAPE '!' OR LOWER(sq.recipients_json) LIKE LOWER(?) ESCAPE '!' OR COALESCE(sq.message_id,'') LIKE ? ESCAPE '!')`
+		args = append(args, like, address, like)
 	}
 	// 计数只带筛选条件：游标与 limit 一旦进总数，「已加载 / 总数」就永远是 30 / 30。
 	filterWhere, filterArgs := where, args
@@ -5234,10 +5287,20 @@ func attachMessageLabelBatch(ctx context.Context, tx *sql.Tx, items []MailMessag
 	return rows.Err()
 }
 
+var errLabelNameRequired = errors.New("label name is required")
+
+func respondEnsureLabelError(w http.ResponseWriter, err error) {
+	if errors.Is(err, errLabelNameRequired) {
+		badRequest(w, err)
+		return
+	}
+	respondError(w, http.StatusInternalServerError, "failed to save label")
+}
+
 func (a *App) ensureLabel(ctx context.Context, mailboxID, name, color string) (MailLabel, error) {
 	name = normalizeLabelName(name)
 	if name == "" {
-		return MailLabel{}, errors.New("label name is required")
+		return MailLabel{}, errLabelNameRequired
 	}
 	color = normalizeLabelColor(color)
 	now := a.now().UTC().Format(time.RFC3339Nano)
@@ -5267,8 +5330,9 @@ func (a *App) ensureLabel(ctx context.Context, mailboxID, name, color string) (M
 		return MailLabel{}, err
 	}
 	// 两个请求同时提交同名标签时，唯一约束会让其中一个 INSERT 失败。
-	// 用 OR IGNORE 后再读一次，让重复提交也按幂等成功返回已有标签。
-	if _, err := a.db.ExecContext(ctx, `INSERT OR IGNORE INTO mail_labels(id,mailbox_id,name,color,sort_order,created_at,updated_at) VALUES(?,?,?,?,?,?,?)`, id, mailboxID, name, color, nextOrder, now, now); err != nil {
+	// 忽略唯一键冲突后再读一次，让重复提交也按幂等成功返回已有标签。
+	query := insertIgnoreSQL(a.config().DBDriver, `INSERT INTO mail_labels(id,mailbox_id,name,color,sort_order,created_at,updated_at) VALUES(?,?,?,?,?,?,?)`, `(mailbox_id,name)`)
+	if _, err := a.db.ExecContext(ctx, query, id, mailboxID, name, color, nextOrder, now, now); err != nil {
 		return MailLabel{}, err
 	}
 	row = a.db.QueryRowContext(ctx, `SELECT id,mailbox_id,name,color,sort_order FROM mail_labels WHERE mailbox_id=? AND lower(name)=lower(?)`, mailboxID, name)

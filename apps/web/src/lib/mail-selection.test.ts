@@ -20,7 +20,9 @@ import {
 
 test("partial bulk results keep failures open and selected, and drop missing messages", () => {
   const submitted = { ids: ["ok", "failed", "gone", "hidden"] }
-  const result = finishBulkSelection(submitted, ["ok", "failed", "gone"], ["failed"])
+  const ids = ["ok", "failed", "gone"]
+  const receipt = { failed: ["failed"], missing: ["gone"] }
+  const result = finishBulkSelection(submitted, ids, receipt, "bulk")
   assert.deepEqual([...result.completed], ["ok", "gone"])
   assert.deepEqual(result.selection(submitted), { ids: ["failed"] })
   const failed = { id: "failed" }
@@ -29,11 +31,18 @@ test("partial bulk results keep failures open and selected, and drop missing mes
   assert.equal(result.reader(failed, failed), failed)
   assert.equal(result.reader(gone, gone), null)
   assert.equal(result.reader(ok, ok), null)
+  for (const change of ["star", "read"] as const) {
+    const flags = finishBulkSelection(submitted, ids, receipt, change)
+    assert.equal(flags.reader(ok, ok), ok)
+    assert.equal(flags.reader(failed, failed), failed)
+    assert.equal(flags.reader(gone, gone), null)
+    assert.deepEqual(flags.selection(submitted), { ids: ["failed"] })
+  }
 })
 
 test("late bulk results leave a new reader and a subsequent selection untouched", () => {
   const submitted = { ids: ["a"] }
-  const result = finishBulkSelection(submitted, submitted.ids)
+  const result = finishBulkSelection(submitted, submitted.ids, { failed: [], missing: [] }, "bulk")
   const current = { ids: ["b"], anchor: "b" }
   assert.equal(result.selection(current), current)
   const started = { id: "a" }
@@ -47,7 +56,12 @@ test("late bulk results leave a new reader and a subsequent selection untouched"
 
 test("a same-page selection change keeps new picks and does not restore an unchecked failure", () => {
   const submitted = { ids: ["ok", "failed", "gone"] }
-  const result = finishBulkSelection(submitted, submitted.ids, ["failed"])
+  const result = finishBulkSelection(
+    submitted,
+    submitted.ids,
+    { failed: ["failed"], missing: ["gone"] },
+    "star"
+  )
   assert.deepEqual(result.selection({ ids: ["ok", "gone", "new"], anchor: "new" }), {
     ids: ["new"],
     anchor: "new",

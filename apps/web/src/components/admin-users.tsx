@@ -1,3 +1,4 @@
+import { adminApi } from "@/lib/admin-api"
 import { useCredentialMutation } from "@/hooks/use-credential-mutation"
 import { newPasswordProblem } from "@/lib/validation"
 import { NewPasswordInput } from "@/components/new-password-input"
@@ -17,7 +18,7 @@ import {
   ShieldCheck,
   Users,
 } from "lucide-react"
-import { api, AdminUser } from "@/lib/api"
+import type { AdminUser, User } from "@/lib/api-types"
 import { cn, formatDateTime } from "@/lib/utils"
 import { useMinSpin } from "@/lib/use-min-spin"
 import { Button } from "@/components/ui/button"
@@ -68,11 +69,11 @@ import { StatusBadge } from "@/components/status-badge"
 import { useMe } from "@/hooks/use-me"
 import { toast } from "@/hooks/use-toast"
 import { hasPermission } from "@/lib/permissions"
-import type { User } from "@/lib/api-types"
 import { authSessionGeneration } from "@/lib/auth-session"
 import { refreshAfterWrite } from "@/lib/query-cache"
 import { cacheCreatedUser, invalidateAdmin } from "@/lib/admin-cache"
-import { Empty, ListSkeleton, PaginationBar } from "@/components/admin-fields"
+import { Empty, ListSkeleton } from "@/components/admin-fields"
+import { PaginationBar } from "@/components/ui/pagination-bar"
 import { Field, SelectField } from "@/components/admin-form-fields"
 
 function userWriteFailure(qc: QueryClient, error: Error, title: string, generation?: number) {
@@ -245,7 +246,7 @@ export default function UsersSection({
     removal && (!users.includes(removal) || removal.protected || !canDelete || failed)
   const remove = useUserWrite(removal, {
     mutationFn: (input: { id: string; password?: string }) =>
-      api.deleteUser(input.id, input.password),
+      adminApi.deleteUser(input.id, input.password),
     onSuccess: () => {
       setRemoval(null)
       toast({ title: uiText("用户已删除") })
@@ -765,7 +766,7 @@ function assignableUserGroupIDs(user: AdminUser) {
 
 // 列表与详情直接显示用户接口的组摘要。仅在需要分配权限组时查询完整目录，
 // select 只转换当前观察者的结果，权限组管理页仍可复用原始目录和权限清单。
-function assignableGroups(data: Awaited<ReturnType<typeof api.permissionGroups>>) {
+function assignableGroups(data: Awaited<ReturnType<typeof adminApi.permissionGroups>>) {
   return (data.items || []).filter(
     (group) => group.id !== "pg_super_admin" && group.id !== "pg_regular_user"
   )
@@ -774,7 +775,7 @@ function assignableGroups(data: Awaited<ReturnType<typeof api.permissionGroups>>
 function useAssignableGroups(enabled: boolean) {
   return useQuery({
     queryKey: ["admin", "permission-groups"],
-    queryFn: ({ signal }) => api.permissionGroups(signal),
+    queryFn: ({ signal }) => adminApi.permissionGroups(signal),
     enabled,
     select: assignableGroups,
   })
@@ -897,7 +898,7 @@ function UserActions({
   const canChangeRole = canUpdate && currentUser?.role === "admin"
   const canResetPassword = hasPermission(currentUser, "admin.users.reset_password")
   const resetTwoFactor = useUserWrite(target, {
-    mutationFn: (currentPassword: string) => api.resetUserTwoFactor(user.id, currentPassword),
+    mutationFn: (currentPassword: string) => adminApi.resetUserTwoFactor(user.id, currentPassword),
     onSuccess: () => {
       setConfirmation(null)
       toast({
@@ -908,7 +909,8 @@ function UserActions({
     failure: "重置失败",
   })
   const update = useUserWrite(target, {
-    mutationFn: (payload: Parameters<typeof api.updateUser>[1]) => api.updateUser(user.id, payload),
+    mutationFn: (payload: Parameters<typeof adminApi.updateUser>[1]) =>
+      adminApi.updateUser(user.id, payload),
     onSuccess: () => {
       setConfirmation(null)
       toast({ title: uiText("用户已更新") })
@@ -1084,7 +1086,7 @@ function CreateUserDialog() {
       const password = String(form.get("password") || "")
       const problem = newPasswordProblem(password)
       if (problem) throw new ApiError(400, uiText(problem))
-      return api.createUser({
+      return adminApi.createUser({
         email: String(form.get("email") || ""),
         displayName: String(form.get("displayName") || ""),
         password,
@@ -1218,7 +1220,7 @@ function EditUserDialog({
     mutationFn: (form: FormData) => {
       const displayName = String(form.get("displayName") || "").trim()
       const isDisabled = disabled === "disabled"
-      return api.updateUser(user.id, {
+      return adminApi.updateUser(user.id, {
         displayName: displayName !== initial.displayName ? displayName : undefined,
         role: roleChanged ? role : undefined,
         disabled: isDisabled !== initial.disabled ? isDisabled : undefined,
@@ -1331,7 +1333,11 @@ function ResetPasswordDialog({
       const password = String(form.get("password") || "")
       const problem = newPasswordProblem(password)
       if (problem) throw new ApiError(400, uiText(problem))
-      return api.resetUserPassword(user.id, password, String(form.get("currentPassword") || ""))
+      return adminApi.resetUserPassword(
+        user.id,
+        password,
+        String(form.get("currentPassword") || "")
+      )
     },
     onSuccess: () => {
       onOpenChange(false)

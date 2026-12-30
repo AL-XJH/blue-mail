@@ -1,23 +1,28 @@
 // Run with playwright-core on NODE_PATH and CHROMIUM_PATH set. Set APPEARANCE_TEST_DEV=1 to test source without a build.
 import assert from "node:assert/strict"
+import { readFile } from "node:fs/promises"
 import { createRequire } from "node:module"
 import { test } from "node:test"
 import { createServer, preview } from "vite"
 
 const { chromium } = createRequire(import.meta.url)("playwright-core")
 
-async function appContext(t, users = [], identity = {}) {
+async function appContext(t, users = [], identity = {}, configure) {
   const options = { host: "127.0.0.1", port: 0 }
+  const plugins = configure
+    ? [{ name: "test-site-icon", configureServer: configure, configurePreviewServer: configure }]
+    : []
   const server = process.env.APPEARANCE_TEST_DEV
-    ? await createServer({ server: options })
-    : await preview({ configFile: false, preview: options })
+    ? await createServer({ server: options, plugins })
+    : await preview({ configFile: false, preview: options, plugins })
   if ("listen" in server) await server.listen()
   t.after(() => server.close())
   const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH })
   t.after(() => browser.close())
   const context = await browser.newContext({ reducedMotion: "reduce" })
   context.setDefaultTimeout(8000)
-  await context.route("**/api/**", (route) => {
+  // Playwright aborts URLs ending in /favicon.ico when interception is active.
+  if (!configure) await context.route("**/api/**", (route) => {
     const path = new URL(route.request().url()).pathname
     const user = {
       id: "demo",
@@ -48,6 +53,67 @@ async function appContext(t, users = [], identity = {}) {
   }
 }
 
+test("fast reload shows one text-only startup and only the configured favicon", async (t) => {
+  const favicon = await readFile(new URL("../../public/favicon.ico", import.meta.url))
+  const defaults = []
+  let iconRequests = 0
+  const open = await appContext(t, [], {}, ({ middlewares }) => {
+    middlewares.use((request, response, next) => {
+      const path = new URL(request.url, "http://localhost").pathname
+      if (/^\/favicon[.-]/.test(path)) defaults.push(path)
+      if (!path.startsWith("/api/")) return next()
+      if (path === "/api/favicon.ico") {
+        iconRequests++
+        response.writeHead(200, { "Content-Type": "image/x-icon", "Cache-Control": "no-store" })
+        return response.end(favicon)
+      }
+      const user = { id: "demo", role: "user", displayName: "Demo", email: "demo@example.test", permissions: [] }
+      response.writeHead(200, { "Content-Type": "application/json" })
+      response.end(JSON.stringify(path === "/api/me" ? { user } : { items: [] }))
+    })
+  })
+  const page = await open(undefined, "/profile", async (page) => {
+    await page.addInitScript(() => {
+      const frames = (window.startupFrames = [])
+      function sample() {
+        const root = document.getElementById("root")
+        if (root) {
+          const visible = (node) => node?.checkVisibility({ visibilityProperty: true })
+          const loading = [...document.querySelectorAll("#bm-startup, .route-loading")].filter(visible)
+          const icons = [...document.querySelectorAll('link[rel="icon"]')].map((link) => link.getAttribute("href"))
+          const frame = {
+            loading: loading.map((node) => node.innerText.trim()),
+            logo: loading.some((node) => node.querySelector("img, svg")),
+            content: visible(root) && !!root.childElementCount,
+            icons,
+          }
+          if (JSON.stringify(frames.at(-1)) !== JSON.stringify(frame)) frames.push(frame)
+        }
+        requestAnimationFrame(sample)
+      }
+      requestAnimationFrame(sample)
+    })
+  })
+  const session = await page.context().newCDPSession(page)
+  for (const reload of [false, true]) {
+    const previousRequests = reload ? iconRequests : 0
+    if (reload) {
+      await Promise.all([
+        page.waitForNavigation(),
+        session.send("Page.reload", { ignoreCache: true }),
+      ])
+    }
+    await page.waitForFunction(() => window.startupFrames.at(-1)?.content)
+    await page.waitForLoadState("networkidle")
+    assert.deepEqual(await page.evaluate(() => window.startupFrames), [
+      { loading: ["加载中…"], logo: false, content: false, icons: ["/api/favicon.ico"] },
+      { loading: [], logo: false, content: true, icons: ["/api/favicon.ico"] },
+    ])
+    assert.deepEqual(defaults, [])
+    assert.ok(iconRequests > previousRequests)
+  }
+})
+
 test("startup releases the destination after auth redirects and server failures", async (t) => {
   const open = await appContext(t)
   for (const status of [401, 500]) {
@@ -62,6 +128,34 @@ test("startup releases the destination after auth redirects and server failures"
     assert.equal(await page.locator("#bm-startup, #root[inert], .route-loading").count(), 0)
     await page.close()
   }
+})
+
+test("the deferred command palette restores focus and follows browser history", async (t) => {
+  const open = await appContext(t)
+  let requests = 0
+  const page = await open(undefined, "/profile", (page) => {
+    page.on("request", (request) => {
+      if (request.url().includes("/command-palette-content-")) requests++
+    })
+  })
+  const appearance = page.getByRole("button", { name: "主题外观", exact: true })
+  await appearance.focus()
+  if (!process.env.APPEARANCE_TEST_DEV) assert.equal(requests, 0)
+  for (let i = 0; i < 2; i++) {
+    await page.keyboard.press("Control+k")
+    await page.waitForFunction(() => document.activeElement?.getAttribute("aria-label") === "搜索命令")
+    if (i === 0) {
+      await page.keyboard.press("Escape")
+      await page.waitForFunction(() => document.activeElement?.textContent.includes("主题外观"))
+    }
+  }
+  if (!process.env.APPEARANCE_TEST_DEV) assert.equal(requests, 1)
+  await page.keyboard.press("Enter")
+  await page.waitForURL("**/")
+  await page.goBack()
+  await appearance.waitFor()
+  await page.waitForFunction(() => document.title === "个人设置 · LapisMail")
+  assert.equal(await page.locator("#bm-startup, #root[inert], .route-loading").count(), 0)
 })
 
 const style = (locator) =>
@@ -136,7 +230,26 @@ test("profile presets keep keyboard focus visible and apply consistent shapes", 
       colors.add(backgroundColor)
       assert.deepEqual(await previews(), initial)
       const swatch = button(label).locator("[data-swatch]")
-      assert.equal((await style(swatch)).backgroundColor, backgroundColor, label)
+      const preview = (await style(swatch)).backgroundColor
+      if (label === "海蓝") {
+        assert.notEqual(preview, backgroundColor)
+        assert.deepEqual(
+          await swatch.evaluate((el) =>
+            ["--brand", "--swatch", "--button-ink", "--accent", "--brand-soft", "--brand-strong", "--sidebar-accent"].map(
+              (key) => getComputedStyle(el).getPropertyValue(key).trim()
+            )
+          ),
+          dark
+            ? ["217 91% 65%", "217 91% 65%", "220 14% 20%", "224 22% 17%", "221 40% 18%", "217 91% 72%", "224 22% 16%"]
+            : ["221 76% 47%", "221 76% 47%", "222 30% 13%", "214 55% 95%", "221 90% 96%", "221 72% 42%", "214 45% 94%"]
+        )
+      } else assert.equal(preview, backgroundColor, label)
+      if (label === "柿茶" || label === "琥珀") {
+        assert.equal(
+          await swatch.evaluate((el) => getComputedStyle(el).getPropertyValue("--swatch").trim()),
+          label === "柿茶" ? (dark ? "5 32% 79%" : "5 32% 40%") : (dark ? "36 46% 74%" : "36 46% 31%")
+        )
+      }
       if (label === "海蓝" || label === "群青") {
         const expected =
           label === "海蓝" ? ["221 76% 47%", "217 91% 65%"] : ["233 66% 47%", "233 92% 77%"]
@@ -336,7 +449,11 @@ test("loading skeletons retain a static outline in both system forced-color pale
         const animation = getComputedStyle(el, "::after").animationName
         return { borderRadius, outlineColor, outlineStyle, outlineWidth, surface, animation }
       })
-    assert.equal((await read()).animation, "ui-shimmer")
+    // Chromium may need a frame after the skeleton is attached to compute its pseudo-element.
+    await page.waitForFunction(() => {
+      const el = document.querySelector('[aria-busy="true"] .skeleton-shimmer')
+      return el && getComputedStyle(el, "::after").animationName === "ui-shimmer"
+    })
     const geometry = () => bar.evaluate((el) => el.getBoundingClientRect().toJSON())
     const original = await geometry()
     const radius = (await read()).borderRadius
@@ -510,6 +627,17 @@ test("the picker has one tab stop per grid and displays the keyboard hint on foc
   const focused = (name) => button(name).evaluate((el) => document.activeElement === el)
   assert.ok(await focused("海蓝"))
   await page.getByText("方向键切换").first().waitFor({ state: "visible" })
+  const candidateKeyAllowed = await button("海蓝").evaluate((el) =>
+    el.dispatchEvent(new KeyboardEvent("keydown", {
+      key: "ArrowDown",
+      keyCode: 229,
+      bubbles: true,
+      cancelable: true,
+    })),
+  )
+  assert.ok(candidateKeyAllowed)
+  assert.ok(await focused("海蓝"))
+  assert.equal(await page.locator("html").getAttribute("data-palette"), "blue")
   await page.keyboard.press("ArrowDown")
   assert.ok(await focused("藤紫"))
   await page.keyboard.press("Tab")
@@ -591,7 +719,7 @@ test("table focus and pane separators provide visual feedback without changing t
   await separator.evaluate((el) => el.blur())
   // The resizer tracks a hit region wider than its one-pixel separator.
   await profile.mouse.move(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2)
-  await profile.locator('[role="separator"][data-separator="hover"]').waitFor()
+  assert.ok(await separator.evaluate((el) => el.matches(":hover")))
   const grip = await separator.evaluate(async (el) => {
     await Promise.all(el.getAnimations({ subtree: true }).map((animation) => animation.finished))
     const { width, backgroundColor } = getComputedStyle(el, "::after")
@@ -619,7 +747,7 @@ test("profile moves the admin entry into the expanded and collapsed desktop side
   assert.equal(upper.x, lower.x)
   assert.equal(upper.width, lower.width)
   assert.ok(upper.y + upper.height <= lower.y)
-  assert.equal(await appearance.evaluate((el) => el.nextElementSibling?.textContent), "退出登录")
+  assert.equal(await appearance.evaluate((el) => el.nextElementSibling?.textContent), "收起侧栏")
   await page.getByRole("button", { name: "收起侧栏", exact: true }).click()
   await page.getByRole("button", { name: "展开侧栏", exact: true }).waitFor()
   assert.equal(await entry.textContent(), "")
@@ -753,5 +881,90 @@ test("statistic fills and captions follow the live palette and contrast", async 
       const [a, b] = [color, bg].map(luminance)
       assert.ok((Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05) >= threshold)
     }
+  }
+})
+
+test("admin, profile and inbox restore one sidebar width across drags and keyboard changes", async (t) => {
+  const open = await appContext(t)
+  const page = await open({ width: 1200, height: 740 })
+  const sidebar = page.locator("[data-desktop-sidebar]")
+  const handle = sidebar.locator("+ [role=separator]")
+  const width = async (expected) => {
+    await sidebar.waitFor()
+    assert.equal((await sidebar.boundingBox()).width, expected)
+    assert.equal(await handle.getAttribute("aria-valuenow"), String(expected))
+  }
+  await width(255)
+  const box = await handle.boundingBox()
+  await page.mouse.move(box.x + 0.5, 200)
+  await page.mouse.down()
+  await page.mouse.move(box.x + 50.5, 200, { steps: 5 })
+  await page.mouse.up()
+  await width(305)
+  await page.mouse.down()
+  await page.mouse.move(90, 200, { steps: 8 })
+  await page.mouse.up()
+  await width(56)
+  await handle.press("Enter")
+  await width(305)
+  for (const [route, expected] of [["/profile", 305], ["/", 315], ["/admin", 325]]) {
+    await page.goto(new URL(route, page.url()).href)
+    await width(expected)
+    await page.getByRole("button", { name: "收起侧栏" }).click()
+    await width(56)
+    await page.getByRole("button", { name: "展开侧栏" }).click()
+    await width(expected)
+    await handle.press("ArrowRight")
+    await width(expected + 10)
+    assert.equal(await page.evaluate(() => localStorage.getItem("blue-mail:sidebar-width")), String(expected + 10))
+  }
+  await handle.press("End")
+  await width(367)
+  await handle.press("Home")
+  await width(231)
+})
+
+test("forced colors distinguish sidebar keyboard focus from the current section", async (t) => {
+  const open = await appContext(t)
+  for (const [colorScheme, route] of [
+    ["light", "/admin?section=users"],
+    ["dark", "/profile"],
+    ["light", "/"],
+  ]) {
+    const page = await open({ width: 1200, height: 740 }, route, (page) =>
+      page.emulateMedia({ forcedColors: "active", colorScheme })
+    )
+    const sidebar = page.locator("[data-desktop-sidebar]")
+    const selected = sidebar.locator('[data-sidebar="menu-button"][data-active="true"]').first()
+    const next = sidebar.locator('[data-sidebar="menu-button"][data-active="false"]').first()
+    await selected.waitFor()
+    for (const collapsed of [false, true]) {
+      if (collapsed) {
+        await sidebar.getByRole("button", { name: "收起侧栏" }).click()
+        await sidebar.getByRole("button", { name: "展开侧栏" }).waitFor()
+      }
+      await page.keyboard.press("Tab")
+      await next.focus()
+      assert.deepEqual(
+        await next.evaluate((el) => {
+          const style = getComputedStyle(el)
+          return [el.matches(":focus-visible"), style.outlineStyle, style.outlineWidth, style.outlineOffset]
+        }),
+        [true, "solid", "2px", "-2px"]
+      )
+      assert.deepEqual(
+        await selected.evaluate((el) => {
+          const indicator = getComputedStyle(el, "::before")
+          return [
+            indicator.opacity,
+            indicator.borderLeftStyle,
+            indicator.borderLeftWidth,
+            parseFloat(indicator.height) > 0 && parseFloat(indicator.left) > 2,
+          ]
+        }),
+        ["1", "solid", "2px", true]
+      )
+    }
+    await page.close()
   }
 })

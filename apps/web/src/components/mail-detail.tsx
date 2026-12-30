@@ -1,3 +1,4 @@
+import { authApi } from "@/lib/auth-api"
 import * as React from "react"
 import {
   ArrowLeft,
@@ -11,6 +12,7 @@ import {
   FolderInput,
   Forward,
   History,
+  Languages,
   MailCheck,
   MailX,
   Paperclip,
@@ -19,6 +21,7 @@ import {
   Reply,
   ReplyAll,
   Search,
+  Text,
   ShieldCheck,
   Star,
   Trash2,
@@ -940,7 +943,7 @@ const MailTranslationView = React.memo(function MailTranslationView({
   }, [bodyHtml, bodyText, language, snippet, targetLanguage])
   const publicSettings = useQuery({
     queryKey: ["public-settings"],
-    queryFn: api.publicSettings,
+    queryFn: authApi.publicSettings,
     staleTime: 5 * 60_000,
   })
   const autoTranslateEnabled = publicSettings.data?.mailTranslateAuto === true
@@ -956,23 +959,28 @@ const MailTranslationView = React.memo(function MailTranslationView({
       return requireMailTranslation(result, targetLanguage)
     },
   })
-  const translate = React.useCallback(() => {
-    // 仅当前仍挂载的观察者消费结果，离开邮件后不弹旧请求的错误。
-    requestTranslation(undefined, {
-      onSuccess: (result) => {
-        setTranslatedText(result.translatedText)
-        setTranslatedHtml(result.translatedHtml || "")
-        setTranslatedProvider(result.provider || "builtin")
-        setTruncated(result.truncated)
-        setShowTranslated(true)
-      },
-      onError: (error) =>
-        toast({
-          title: "翻译失败",
-          description: errorMessage(error),
-        }),
-    })
-  }, [requestTranslation])
+  const findingOriginal = React.useRef(false)
+  const translate = React.useCallback(
+    (mode: "auto" | "manual") => {
+      // 仅当前仍挂载的观察者消费结果，离开邮件后不弹旧请求的错误。
+      requestTranslation(undefined, {
+        onSuccess: (result) => {
+          setTranslatedText(result.translatedText)
+          setTranslatedHtml(result.translatedHtml || "")
+          setTranslatedProvider(result.provider || "builtin")
+          setTruncated(result.truncated)
+          // 自动翻译返回时保留正在查找的原文，避免重建正文框架并丢失当前命中。
+          if (mode === "manual" || !findingOriginal.current) setShowTranslated(true)
+        },
+        onError: (error) =>
+          toast({
+            title: "翻译失败",
+            description: errorMessage(error),
+          }),
+      })
+    },
+    [requestTranslation]
+  )
 
   // 管理员打开「外文邮件自动翻译」后，进入一封外文邮件就自动翻一次；同一封
   // 邮件同一界面语言只自动尝试一次，失败后不自动重试（还可用按钮手动重试）。
@@ -983,7 +991,7 @@ const MailTranslationView = React.memo(function MailTranslationView({
     const attemptKey = `${id}:${language}`
     if (autoTranslateAttemptRef.current === attemptKey) return
     autoTranslateAttemptRef.current = attemptKey
-    translate()
+    translate("auto")
   }, [
     autoTranslateEnabled,
     shouldShow,
@@ -1011,10 +1019,11 @@ const MailTranslationView = React.memo(function MailTranslationView({
       {translatedText && (
         <Button
           type="button"
-          variant="ghost"
+          variant="outline"
           size="sm"
           onClick={() => setShowTranslated((value) => !value)}
         >
+          <Text />
           {showTranslated ? uiText("显示原文") : uiText("显示译文")}
         </Button>
       )}
@@ -1023,8 +1032,9 @@ const MailTranslationView = React.memo(function MailTranslationView({
         variant="outline"
         size="sm"
         disabled={translationPending}
-        onClick={translate}
+        onClick={() => translate("manual")}
       >
+        <Languages />
         {translationPending
           ? uiText("翻译中...")
           : translatedText
@@ -1038,6 +1048,9 @@ const MailTranslationView = React.memo(function MailTranslationView({
     <MailHtmlFrame
       key={translated ? `${id}:translated` : id}
       onComposeTo={onComposeTo}
+      onFindOpenChange={(open) => {
+        findingOriginal.current = open
+      }}
       findQuery={translated ? "" : (findTerms[0] ?? "")}
       findTerms={translated ? undefined : findTerms}
       bodyHtml={translated ? translatedHtml : bodyHtml}

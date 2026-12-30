@@ -10,6 +10,7 @@ import { MemoryRouter } from "react-router-dom"
 Object.defineProperty(globalThis, "localStorage", { value: window.localStorage })
 window.matchMedia = () => Object.assign(new window.EventTarget(), { matches: true })
 globalThis.Option = window.Option
+const { authApi } = await import("@/lib/auth-api")
 const { ProfilePage } = await import("@/pages/profile")
 const { api } = await import("@/lib/api")
 const { startAuthSession } = await import("@/lib/auth-session")
@@ -48,7 +49,7 @@ async function setup(t, initial = [row]) {
     client.clear()
     onlineManager.setOnline(true)
   })
-  t.mock.method(api, "me", async () => ({
+  t.mock.method(authApi, "me", async () => ({
     user: {
       id: "u",
       role: "user",

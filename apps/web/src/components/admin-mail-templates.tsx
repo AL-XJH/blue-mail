@@ -1,10 +1,11 @@
+import { adminApi } from "@/lib/admin-api"
 import * as React from "react"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { uiMessage, uiText, useLanguage as useUiLanguage } from "@/lib/language"
 import { toast } from "@/hooks/use-toast"
 import { useIsMutating, useMutation, useQueryClient } from "@tanstack/react-query"
-import { api, type MailTemplate } from "@/lib/api"
+import type { MailTemplate } from "@/lib/api-types"
 import { authSessionGeneration, credentialMutationOptions } from "@/lib/auth-session"
 import { refreshAfterWrite } from "@/lib/query-cache"
 import { ApiError, errorMessage } from "@/lib/ui-errors"
@@ -16,7 +17,7 @@ import { Label } from "@/components/ui/label"
 import { Textarea } from "@/components/ui/textarea"
 
 const templateKey = ["admin", "mail-templates"]
-type TemplateList = Awaited<ReturnType<typeof api.mailTemplates>>
+type TemplateList = Awaited<ReturnType<typeof adminApi.mailTemplates>>
 type TemplateWrite = { kind: "save" | "reset"; template: MailTemplate }
 
 const MailTemplatesPanel = React.memo(function MailTemplatesPanel({
@@ -54,8 +55,8 @@ const MailTemplatesPanel = React.memo(function MailTemplatesPanel({
     mutationFn: ({ kind, template }: TemplateWrite) => {
       const { key, revision, subject, bodyText, bodyHtml } = template
       return kind === "reset"
-        ? api.resetMailTemplate(key, revision)
-        : api.updateMailTemplate(key, { revision, subject, bodyText, bodyHtml })
+        ? adminApi.resetMailTemplate(key, revision)
+        : adminApi.updateMailTemplate(key, { revision, subject, bodyText, bodyHtml })
     },
     onSettled: (saved, failure, { kind, template }, context) => {
       if (!context || context.generation !== authSessionGeneration()) return

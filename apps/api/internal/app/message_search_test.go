@@ -525,6 +525,22 @@ func TestWebmailSearchOperatorsInMessagesAndThreads(t *testing.T) {
 	}
 }
 
+func TestWebmailSearchPatternByteLimit(t *testing.T) {
+	for _, char := range []string{"!", "%", "_", `\`, "é"} {
+		atLimit := strings.Repeat(char, 24999)
+		if err := validateMessageSearchQuery(atLimit); err != nil {
+			t.Errorf("at limit for %q: %v", char, err)
+		}
+		if err := validateMessageSearchQuery(atLimit + "x"); err != errSearchPatternTooLong {
+			t.Errorf("above limit for %q: %v", char, err)
+		}
+	}
+	// Each pattern doubles only its own escape character.
+	if err := validateMessageSearchQuery(strings.Repeat(`!\`, 16666)); err != nil {
+		t.Errorf("mixed escape characters: %v", err)
+	}
+}
+
 func TestWebmailSearchRejectsInvalidFieldPatterns(t *testing.T) {
 	a := newTestApp(t)
 	stopTestWorkers(a)
@@ -539,7 +555,7 @@ func TestWebmailSearchRejectsInvalidFieldPatterns(t *testing.T) {
 			{"participant", strings.Repeat("&", 8000)}, {"q", "-participant:" + strings.Repeat("&", 8000)},
 			{"to", strings.Repeat("&", 8000)}, {"q", "-to:" + strings.Repeat("&", 8000)},
 			{"cc", strings.Repeat("&", 8000)}, {"q", "-bcc:" + strings.Repeat("&", 8000)},
-			{"subject", strings.Repeat("_", 26000)}, {"q", "subject:" + strings.Repeat("%", 26000)}, {"q", string([]byte{0xff, 0xfe})},
+			{"subject", strings.Repeat("!", 25000)}, {"subject", strings.Repeat("_", 26000)}, {"q", "subject:" + strings.Repeat("%", 26000)}, {"q", string([]byte{0xff, 0xfe})},
 		} {
 			req := benchHandlerReq(t, user, "/api/mail/"+endpoint+"?mailboxId="+mb.ID+"&"+tc.field+"="+url.QueryEscape(tc.value))
 			rec := httptest.NewRecorder()

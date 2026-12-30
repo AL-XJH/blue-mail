@@ -110,12 +110,35 @@ export default defineConfig({
             },
             {
               name: "form-fields",
-              test: /[\\/]src[\\/]components[\\/]ui[\\/](?:input|password-input|label)\.tsx$/,
+              test: /[\\/]src[\\/]components[\\/]ui[\\/](?:input|password-input|label|native-select)\.tsx$/,
+              includeDependenciesRecursively: false,
+            },
+            {
+              // 登录、注册和全局标题同步都会读取公开设置及默认站点名。
+              name: "auth-api",
+              test: /[\\/]src[\\/]lib[\\/](?:api-request|auth-api|constants|ui-errors)\.ts$/,
               includeDependenciesRecursively: false,
             },
             {
               name: "auth-challenge",
               test: /[\\/]src[\\/](?:components[\\/]turnstile-box\.tsx|hooks[\\/]use-retry-after\.ts)$/,
+              includeDependenciesRecursively: false,
+            },
+            {
+              // 审计和邮件摘要共用查询与筛选控件，正文仍在打开详情时加载。
+              name: "admin-mail-activity",
+              test: /[\\/]src[\\/](?:components[\\/]admin-(?:messages|send-audit|activity-controls)\.tsx|hooks[\\/]use-admin-activity-filters\.ts)$/,
+              includeDependenciesRecursively: false,
+            },
+            {
+              name: "status-badge",
+              test: /[\\/]src[\\/]components[\\/](?:status-badge|ui[\\/]badge)\.tsx$/,
+              includeDependenciesRecursively: false,
+            },
+            {
+              // 正文内嵌图和 mailto 只需这些校验，后台阅读器无需下载收件箱的查找与回复逻辑。
+              name: "mail-message-links",
+              test: /[\\/]src[\\/]lib[\\/](?:mail-inline-images|compose-address)\.ts$/,
               includeDependenciesRecursively: false,
             },
             {
@@ -149,7 +172,7 @@ export default defineConfig({
             },
             {
               name: "action-icons",
-              test: /[\\/]lucide-react[\\/]dist[\\/]esm[\\/]icons[\\/](?:circle|copy|shield-check|mail-open|check|chevron-down)\.mjs$/,
+              test: /[\\/]lucide-react[\\/]dist[\\/]esm[\\/]icons[\\/](?:circle|copy|shield-check|mail-open|check|chevron-down|chevron-up)\.mjs$/,
             },
             // 个人资料和邮件界面的重试、提示图标共用一次请求。
             {

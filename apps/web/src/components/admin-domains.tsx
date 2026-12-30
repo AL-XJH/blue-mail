@@ -1,3 +1,4 @@
+import { adminApi } from "@/lib/admin-api"
 import { DomainCollectionDialog } from "@/components/domain-collection-dialog"
 import { dnsCheckMessage, dnsStatusLabel } from "@/lib/diagnostic-messages"
 import { uiMessage, uiText, useLanguage as useUiLanguage } from "@/lib/language"
@@ -15,7 +16,7 @@ import {
   RefreshCcw,
   Trash2,
 } from "lucide-react"
-import { api, DNSRecord, Domain } from "@/lib/api"
+import type { DNSRecord, Domain } from "@/lib/api-types"
 import { cn } from "@/lib/utils"
 import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
@@ -37,7 +38,8 @@ import { toast } from "@/hooks/use-toast"
 import { hasPermission } from "@/lib/permissions"
 import { authSessionGeneration } from "@/lib/auth-session"
 import { domainWriteKey, domainWriteOptions } from "@/lib/admin-domain-write"
-import { Empty, ListSkeleton, PaginationBar } from "@/components/admin-fields"
+import { Empty, ListSkeleton } from "@/components/admin-fields"
+import { PaginationBar } from "@/components/ui/pagination-bar"
 import { Field } from "@/components/admin-form-fields"
 import { useAddressList, type AddressListRequest } from "@/hooks/use-admin-address-list"
 import { AddressListFilters } from "@/components/admin-addresses"
@@ -296,11 +298,11 @@ function DNSPanel({ domain, embedded = false }: { domain?: Domain; embedded?: bo
   const qc = useQueryClient()
   const records = useQuery({
     queryKey: ["dns-records", domain?.id],
-    queryFn: () => api.dnsRecords(domain!.id),
+    queryFn: () => adminApi.dnsRecords(domain!.id),
     enabled: !!domain,
   })
   const check = useMutation({
-    mutationFn: () => api.checkDns(domain!.id),
+    mutationFn: () => adminApi.checkDns(domain!.id),
     onSuccess: (res) => {
       qc.invalidateQueries({ queryKey: ["admin", "domains"] })
       toast({

@@ -66,7 +66,7 @@ func TestSMTPFinalDATAReplyClassification(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer client.Close()
-			_, err = sendSMTPMessage(client, nil, "sender@example.test", []string{"recipient@example.test"}, []byte("Subject: hello\r\n\r\nsmall body\r\n"))
+			_, err = sendSMTPMessage(client, nil, "sender@example.test", []string{"recipient@example.test"}, []byte("Subject: hello\r\n\r\nsmall body\r\n"), nil)
 			if err == nil {
 				t.Fatal("expected final DATA failure")
 			}

@@ -123,7 +123,7 @@ func TestSendSMTPLoopbackVerifiesCertificateByPublicHostname(t *testing.T) {
 		SMTPRequireTLS: false,
 		PublicHostname: "mail.example.test",
 	}
-	_, err := sendSMTPWithConfig(cfg, "a@example.test", []string{"b@remote.test"}, []byte("Subject: t\r\n\r\nhi\r\n"))
+	_, err := sendSMTPWithConfig(cfg, "a@example.test", []string{"b@remote.test"}, []byte("Subject: t\r\n\r\nhi\r\n"), nil)
 	if err == nil {
 		t.Fatal("expected self-signed verification error")
 	}
@@ -148,9 +148,9 @@ func TestSMTPAuthenticatedLoopbackTLS(t *testing.T) {
 			raw := []byte("Subject: test\r\n\r\nhello\r\n")
 			var err error
 			if implicit {
-				_, err = sendSMTPImplicitTLS(addr, host, tc, auth, from, to, raw)
+				_, err = sendSMTPImplicitTLS(addr, host, tc, auth, from, to, raw, nil)
 			} else {
-				_, err = sendSMTPWithSTARTTLS(addr, host, tc, true, auth, from, to, raw)
+				_, err = sendSMTPWithSTARTTLS(addr, host, tc, true, auth, from, to, raw, nil)
 			}
 			if err != nil {
 				t.Fatal(err)

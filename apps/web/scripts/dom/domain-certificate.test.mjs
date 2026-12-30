@@ -6,8 +6,9 @@ import { act, createElement as h } from "react"
 import { createRoot } from "react-dom/client"
 import { QueryClient, QueryClientProvider, onlineManager } from "@tanstack/react-query"
 
+const { authApi } = await import("@/lib/auth-api")
+const { adminApi } = await import("@/lib/admin-api")
 const { DomainCertificateSection } = await import("@/components/domain-certificate-section")
-const { api } = await import("@/lib/api")
 after(() => window.close())
 const status = {
   source: "acme_dns",
@@ -35,14 +36,14 @@ test("certificate snapshots discard echoed inputs and reject inconsistent write 
     acme: { ...status.acme, dnsApiToken: "fixture" },
   }
   t.mock.method(globalThis, "fetch", async () => Response.json(result))
-  assert.deepEqual(await api.domainCertificate(), status)
+  assert.deepEqual(await adminApi.domainCertificate(), status)
   for (result of [
     {},
     { ...status, source: "none" },
     { ...status, acme: { ...status.acme, dnsProvider: "alidns" } },
   ]) {
     await assert.rejects(
-      api.saveDomainCertificate({ source: "acme_dns", dnsProvider: "cloudflare" }),
+      adminApi.saveDomainCertificate({ source: "acme_dns", dnsProvider: "cloudflare" }),
       { status: 0 }
     )
   }
@@ -58,21 +59,21 @@ test("offline certificate writes release inputs, report errors and never replay 
     onlineManager.setOnline(true)
     client.clear()
   })
-  t.mock.method(api, "me", async () => ({
+  t.mock.method(authApi, "me", async () => ({
     user: {
       id: "operator",
       role: "user",
       permissions: ["admin.settings.view", "admin.settings.update"],
     },
   }))
-  t.mock.method(api, "domainCertificatePorts", async () => {
+  t.mock.method(adminApi, "domainCertificatePorts", async () => {
     throw new Error("offline")
   })
-  const reads = t.mock.method(api, "domainCertificate", async () => status)
-  const save = t.mock.method(api, "saveDomainCertificate", async () => {
+  const reads = t.mock.method(adminApi, "domainCertificate", async () => status)
+  const save = t.mock.method(adminApi, "saveDomainCertificate", async () => {
     throw new Error("offline")
   })
-  const renew = t.mock.method(api, "renewDomainCertificate", async () => {
+  const renew = t.mock.method(adminApi, "renewDomainCertificate", async () => {
     throw new Error("offline")
   })
   await act(async () =>
@@ -111,14 +112,14 @@ test("HTTP-01 needs a verified port, recovers on focus and never resets domain e
     await act(async () => root.unmount())
     client.clear()
   })
-  t.mock.method(api, "me", async () => ({
+  t.mock.method(authApi, "me", async () => ({
     user: {
       id: "demo",
       role: "admin",
       permissions: ["admin.settings.view", "admin.settings.update"],
     },
   }))
-  t.mock.method(api, "domainCertificate", async () => ({
+  t.mock.method(adminApi, "domainCertificate", async () => ({
     ...status,
     acme: { ...status.acme, challenge: "http-01" },
   }))
@@ -133,7 +134,7 @@ test("HTTP-01 needs a verified port, recovers on focus and never resets domain e
     assert.ok(String(url).endsWith("/api/admin/domain-certificate/port-status"))
     return Response.json(result)
   })
-  const save = t.mock.method(api, "saveDomainCertificate", async () => status)
+  const save = t.mock.method(adminApi, "saveDomainCertificate", async () => status)
   await act(async () =>
     root.render(h(QueryClientProvider, { client }, h(DomainCertificateSection)))
   )

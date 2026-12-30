@@ -81,8 +81,9 @@ func TestBackupRetentionPassQueries(t *testing.T) {
 	*counts = adminSQLCounts{}
 	run()
 	// Save the new receipt, scan history, mark pending, check the guard and
-	// persist the terminal receipt. Both historical writes still lock the active row.
-	if counts.reads != 11 || counts.writes != 6 {
+	// persist the terminal receipt. The pending write and delete guard read the
+	// policy alongside the lease and receipts.
+	if counts.reads != 9 || counts.writes != 6 {
 		t.Fatalf("retention SQL=%+v", *counts)
 	}
 }

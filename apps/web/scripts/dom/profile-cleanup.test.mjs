@@ -9,6 +9,7 @@ import { MemoryRouter } from "react-router-dom"
 
 Object.defineProperty(globalThis, "localStorage", { value: window.localStorage })
 window.matchMedia = () => Object.assign(new window.EventTarget(), { matches: true })
+const { authApi } = await import("@/lib/auth-api")
 const { ProfilePage } = await import("@/pages/profile")
 const { api } = await import("@/lib/api")
 
@@ -33,7 +34,7 @@ test("cleanup cannot be queued offline or run twice, and a lost response drops s
   const box = { id: "box", address: "box@example.org", access: "owner" }
   const key = ["messages", box.id, "folder", "Trash"]
   client.setQueryData(key, ["old"])
-  t.mock.method(api, "me", async () => ({ user }))
+  t.mock.method(authApi, "me", async () => ({ user }))
   t.mock.method(api, "myOwnedMailboxes", async () => ({ items: [box] }))
   const reads = t.mock.method(api, "mailStats", async () => ({ totalMessages: 0, byFolder: [] }))
   const save = Promise.withResolvers()

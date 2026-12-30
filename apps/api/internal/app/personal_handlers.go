@@ -2672,9 +2672,7 @@ func (a *App) applyRuleLabel(ctx context.Context, mailboxID, messageID string, a
 			return err
 		}
 	}
-	query := insertIgnoreSQL(databaseDriverSQLite, `INSERT INTO message_labels(message_id,label_id,created_at) VALUES(?,?,?)`, `(message_id,label_id)`)
-	_, err := a.db.ExecContext(ctx, query, messageID, label.ID, a.now().UTC().Format(time.RFC3339Nano))
-	return err
+	return a.addMessageLabel(ctx, messageID, label.ID)
 }
 
 // resolveRuleLabelTargets 在建规则时校验 label 动作指向的标签真实存在于

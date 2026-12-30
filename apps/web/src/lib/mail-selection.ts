@@ -52,14 +52,19 @@ export function mailPageSelections(
 export function finishBulkSelection(
   submitted: MailSelection,
   ids: readonly string[],
-  failed: readonly string[] = []
+  { failed, missing }: Pick<BulkReceipt, "failed" | "missing">,
+  change: "read" | "star" | "bulk"
 ) {
   const failures = new Set(failed)
   const completed = new Set(ids.filter((id) => !failures.has(id)))
   return {
     completed,
-    reader: (current: MailReaderSelection | null, started: MailReaderSelection | null) =>
-      current && current === started && completed.has(current.id) ? null : current,
+    reader: (current: MailReaderSelection | null, started: MailReaderSelection | null) => {
+      if (!current || current !== started) return current
+      // 改标记时即使当前邮件不再匹配筛选，也保留正文。移走或缺失时才关闭。
+      const removed = change === "bulk" ? completed.has(current.id) : missing.includes(current.id)
+      return removed ? null : current
+    },
     // 调用方已核对页面作用域。同页内保留用户的新选择和取消勾选，只移除已结算项。
     selection: (current: MailSelection): MailSelection => {
       if (current === submitted) return { ids: ids.filter((id) => failures.has(id)) }

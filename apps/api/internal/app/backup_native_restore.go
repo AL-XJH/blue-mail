@@ -218,6 +218,43 @@ func insertNativeSnapshot(ctx context.Context, tx *sql.Tx, input io.Reader, head
 	return rows, flush()
 }
 
+// Compare the complete archive with the trusted target, allowing only
+// known additive differences in v14. Keep both headers intact for import.
+// Missing mail columns use target defaults. Labels also need a backfill.
+func compareNativeSnapshotSchema(target, archive nativedb.Header) (matches, backfillLabels bool) {
+	if reflect.DeepEqual(target, archive) {
+		return true, false
+	}
+	if target.SchemaVersion != 14 || len(target.Tables) != len(archive.Tables) {
+		return false, false
+	}
+	target.Tables = slices.Clone(target.Tables)
+	optional := map[string][]string{
+		"messages":        {"reply_to", "in_reply_to", "msg_references", "draft_token", "draft_token_key"},
+		"mail_labels":     {"sort_order"},
+		"attachments":     {"content_id"},
+		"scheduled_sends": {"batch_id"},
+	}
+	for i, table := range target.Tables {
+		if table.Name != archive.Tables[i].Name || optional[table.Name] == nil {
+			continue
+		}
+		target.Tables[i].Columns = slices.DeleteFunc(slices.Clone(table.Columns), func(col nativedb.Column) bool {
+			if !slices.Contains(optional[table.Name], col.Name) || slices.ContainsFunc(archive.Tables[i].Columns, func(c nativedb.Column) bool { return c.Name == col.Name }) {
+				return false
+			}
+			if table.Name == "mail_labels" {
+				backfillLabels = true
+			}
+			return true
+		})
+	}
+	if !reflect.DeepEqual(target, archive) {
+		return false, false
+	}
+	return true, backfillLabels
+}
+
 // restoreNativeDatabaseRows imports only into an explicitly selected EMPTY
 // same-engine database. Tables are created by the trusted application schema,
 // never from archived DDL. It does not activate the database or start workers.
@@ -292,7 +329,8 @@ func restoreNativeDatabaseRows(ctx context.Context, cfg Config, input string, ma
 	if err != nil {
 		return empty, 0, nativeTargetDatabaseError(ctx, err)
 	}
-	if jsonEncode(actual) != jsonEncode(header) {
+	matches, backfillLabels := compareNativeSnapshotSchema(actual, header)
+	if !matches {
 		return empty, 0, errNativeTargetDatabase
 	}
 	keys, err := readNativeForeignKeys(ctx, conn, cfg.DBDriver)
@@ -336,6 +374,11 @@ func restoreNativeDatabaseRows(ctx context.Context, cfg Config, input string, ma
 	}
 	if rows != expectedRows || hex.EncodeToString(firstDigest.Sum(nil)) != hex.EncodeToString(secondDigest.Sum(nil)) {
 		return empty, 0, errNativeDatabaseBackup
+	}
+	if backfillLabels {
+		if _, err := tx.ExecContext(ctx, externalLabelOrderSQL(cfg.DBDriver)); err != nil {
+			return empty, 0, nativeTargetDatabaseError(ctx, err)
+		}
 	}
 	if err := validateNativeForeignKeys(ctx, tx, cfg.DBDriver, keys); err != nil {
 		return empty, 0, err

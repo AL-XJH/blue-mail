@@ -431,15 +431,32 @@ for (const mobile of [false, true]) {
             getComputedStyle(document.activeElement).opacity === "1"
         )
         assert.ok(await checkbox.evaluate((el: HTMLElement) => el === document.activeElement))
-        await page.getByRole("button", { name: "主题外观" }).click()
-        await page.getByRole("switch", { name: "深色模式" }).click()
-        await page.getByRole("button", { name: "完成", exact: true }).click()
+        assert.equal(await page.getByRole("button", { name: "主题外观" }).count(), 0)
+        const commands = page.getByRole("button", { name: "命令面板" })
+        const font = (el: HTMLElement) => getComputedStyle(el).fontSize
+        const menuSize = await page.getByRole("button", { name: "收起侧栏" }).evaluate(font)
+        assert.equal(await commands.evaluate(font), menuSize)
+        await commands.click()
+        const dialog = page.getByRole("dialog", { name: "命令面板" })
+        assert.equal(await dialog.getByRole("option").first().evaluate(font), menuSize)
+        assert.equal(await dialog.getByRole("heading").evaluate(font), menuSize)
+        await page.keyboard.press("Escape")
+        await dialog.waitFor({ state: "hidden" })
+        await page.evaluate(() => {
+          const key = "blue-mail:theme"
+          localStorage.setItem(key, "dark")
+          window.dispatchEvent(new StorageEvent("storage", { key, newValue: "dark" }))
+        })
         await page.waitForFunction(
           () =>
             getComputedStyle(document.documentElement).colorScheme === "dark" &&
             !document.documentElement.classList.contains("theme-transition")
         )
         assert.equal(await page.evaluate(() => localStorage.getItem("blue-mail:theme")), "dark")
+        await snippet.evaluate(async (el: HTMLElement) => {
+          for (let node: HTMLElement | null = el; node; node = node.parentElement)
+            await Promise.allSettled(node.getAnimations().map((animation) => animation.finished))
+        })
         assert.ok((await snippet.evaluate(contrast)) >= 4.5)
       }
       await search.fill("absent")

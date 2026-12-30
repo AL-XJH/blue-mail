@@ -1,7 +1,8 @@
+import { adminApi } from "@/lib/admin-api"
 import * as React from "react"
 import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { Copy, Plus, Trash2 } from "lucide-react"
-import { api, type PermissionGroup, type RegistrationInvite } from "@/lib/api"
+import type { PermissionGroup, RegistrationInvite } from "@/lib/api-types"
 import { uiText, useLanguage as useUiLanguage } from "@/lib/language"
 import { ApiError, errorMessage } from "@/lib/ui-errors"
 import {
@@ -39,7 +40,7 @@ import {
 } from "@/components/ui/table"
 
 const inviteKey = ["admin", "registration-invites"]
-type InvitePage = Awaited<ReturnType<typeof api.registrationInvites>>
+type InvitePage = Awaited<ReturnType<typeof adminApi.registrationInvites>>
 
 function usableInvite(item: RegistrationInvite) {
   return item.remainingUses > 0 && !item.unavailableGroupIds?.length
@@ -61,7 +62,7 @@ function InviteList({ generation }: { generation: number }) {
   const pageKey = [...inviteKey, cursor]
   const invites = useQuery({
     queryKey: pageKey,
-    queryFn: ({ signal }) => api.registrationInvites(cursor, clientPageSize, signal),
+    queryFn: ({ signal }) => adminApi.registrationInvites(cursor, clientPageSize, signal),
   })
   const nextCursor = invites.data?.nextCursor
   // 刷新被拒绝时 React Query 仍保留旧页数据，不能继续显示或复制邀请码。
@@ -127,7 +128,7 @@ function InviteList({ generation }: { generation: number }) {
         !page.data?.items.some((row) => row.id === id && row.revision === revision)
       )
         throw new ApiError(409, "邀请码已变更或删除，请取消后重新核对。")
-      return api.deleteRegistrationInvite(id)
+      return adminApi.deleteRegistrationInvite(id)
     },
     onSettled: (_, error, { id }) => {
       if (generation !== authSessionGeneration()) return
@@ -332,7 +333,7 @@ function InviteList({ generation }: { generation: number }) {
 }
 
 const groupKey = ["admin", "permission-groups"]
-type GroupDirectory = Awaited<ReturnType<typeof api.permissionGroups>>
+type GroupDirectory = Awaited<ReturnType<typeof adminApi.permissionGroups>>
 
 // 不因其他成员加入而丢掉选择，但同一 ID 的授权与限额也可能变化。
 function sameGrant(reviewed: PermissionGroup, current?: PermissionGroup) {
@@ -377,7 +378,7 @@ function CreateInviteDialog({
   const [selected, setSelected] = React.useState<PermissionGroup>()
   const groups = useQuery({
     queryKey: groupKey,
-    queryFn: ({ signal }) => api.permissionGroups(signal),
+    queryFn: ({ signal }) => adminApi.permissionGroups(signal),
     enabled: createOpen,
   })
   // pg_super_admin and pg_regular_user are not assignable: the former would let a
@@ -426,7 +427,7 @@ function CreateInviteDialog({
         )
           throw new ApiError(409, "用户组已变化，请重新核对。")
       }
-      return api.createRegistrationInvite({
+      return adminApi.createRegistrationInvite({
         code,
         maxUses,
         permissionGroupIds: group ? [group.id] : [],

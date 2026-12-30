@@ -2,7 +2,14 @@ import { RouteLoading } from "@/components/route-startup"
 import React from "react"
 import ReactDOM from "react-dom/client"
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
-import { Navigate, RouterProvider, createBrowserRouter, useLocation } from "react-router-dom"
+import {
+  BrowserRouter,
+  Navigate,
+  matchRoutes,
+  useLocation,
+  useRoutes,
+  type RouteObject,
+} from "react-router-dom"
 import {
   IndexedQueryCache,
   persistQueryCache,
@@ -10,11 +17,7 @@ import {
   shouldRetryQuery,
 } from "@/lib/query-cache"
 import { clearAccountCache, setUnauthorizedHandler } from "@/lib/auth-session"
-import {
-  GlobalEffectsBoundary,
-  RootErrorBoundary,
-  RouteErrorPage,
-} from "@/components/route-error-page"
+import { GlobalEffectsBoundary, RootErrorBoundary } from "@/components/route-error-page"
 import "./index.css"
 
 const GlobalEffects = React.lazy(() =>
@@ -106,45 +109,53 @@ persistQueryCache(queryClient)
 // Register session cleanup before any route effect can issue an API request.
 // The callback module is tiny, so this keeps the API implementation deferred.
 setUnauthorizedHandler(() => clearAccountCache(queryClient, "registration"))
-const router = createBrowserRouter([
+// 数据和重试由 React Query 管理。声明式路由只负责匹配页面和浏览器历史。
+const routes: RouteObject[] = [
+  { path: "/login", element: lazyPage(<LoginPage />) },
+  // Telegram Mini App：由 initData 换会话，不经过 AuthGuard 的登录跳转。
+  { path: "/tg", element: lazyPage(<MiniAppPage />) },
+  { path: "/register", element: lazyPage(<RegisterPage />) },
   {
-    // 无路径的父路由兜住子路由的渲染错误：懒加载分块失效时
-    // React Router 默认会显示英文错误页，用户没有任何恢复入口。
-    errorElement: <RouteErrorPage />,
+    path: "/",
+    element: lazyPage(<AuthenticatedLayout />),
     children: [
-      { path: "/login", element: lazyPage(<LoginPage />) },
-      // Telegram Mini App：由 initData 换会话，不经过 AuthGuard 的登录跳转。
-      { path: "/tg", element: lazyPage(<MiniAppPage />) },
-      { path: "/register", element: lazyPage(<RegisterPage />) },
+      { index: true, element: lazyPage(<MailPage />) },
+      { path: "mail", element: <RedirectToRoot /> },
+      { path: "mail/starred", element: <RedirectToRoot /> },
+      { path: "profile", element: lazyPage(<ProfilePage />) },
       {
-        path: "/",
-        element: lazyPage(<AuthenticatedLayout />),
-        children: [
-          { index: true, element: lazyPage(<MailPage />) },
-          { path: "mail", element: <RedirectToRoot /> },
-          { path: "mail/starred", element: <RedirectToRoot /> },
-          { path: "profile", element: lazyPage(<ProfilePage />) },
-          {
-            path: "admin",
-            element: lazyPage(<AdminRoute>{lazyPage(<AdminPage />)}</AdminRoute>),
-          },
-        ],
+        path: "admin",
+        element: lazyPage(<AdminRoute>{lazyPage(<AdminPage />)}</AdminRoute>),
       },
-      { path: "*", element: lazyPage(<NotFoundPage />) },
     ],
   },
-])
+  { path: "*", element: lazyPage(<NotFoundPage />) },
+]
+
+function App() {
+  const location = useLocation()
+  const page = useRoutes(routes)
+  // 只把匹配的固定路由传给全局组件，查询参数变化不会重建页面或刷新标题。
+  const route = matchRoutes(routes, location)?.at(-1)?.route
+  return (
+    <>
+      <RootErrorBoundary resetKey={location.key}>{page}</RootErrorBoundary>
+      <GlobalEffectsBoundary>
+        <React.Suspense fallback={null}>
+          <GlobalEffects path={route?.index ? "/" : route?.path} />
+        </React.Suspense>
+      </GlobalEffectsBoundary>
+    </>
+  )
+}
 
 ReactDOM.createRoot(document.getElementById("root")!).render(
   <React.StrictMode>
     <RootErrorBoundary>
       <QueryClientProvider client={queryClient}>
-        <RouterProvider router={router} />
-        <GlobalEffectsBoundary>
-          <React.Suspense fallback={null}>
-            <GlobalEffects router={router} />
-          </React.Suspense>
-        </GlobalEffectsBoundary>
+        <BrowserRouter>
+          <App />
+        </BrowserRouter>
       </QueryClientProvider>
     </RootErrorBoundary>
   </React.StrictMode>

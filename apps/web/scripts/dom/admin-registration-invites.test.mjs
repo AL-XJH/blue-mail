@@ -8,6 +8,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
 
 const { default: RegistrationInvitesPanel } =
   await import("@/components/admin-registration-invites")
+const { adminApi } = await import("@/lib/admin-api")
 const { clientPageSize } = await import("@/components/admin-config")
 const makeRow = (id) => ({
   id: String(id),
@@ -207,7 +208,6 @@ test("exhausted invites and grants with missing groups are not offered for copyi
 
 test("typing a new invite skips existing rows and closed group options", async (t) => {
   HTMLElement.prototype.scrollIntoView = () => {}
-  const { api } = await import("@/lib/api")
   let dates = 0
   let names = 0
   const items = Array.from({ length: clientPageSize }, (_, i) => ({
@@ -224,15 +224,15 @@ test("typing a new invite skips existing rows and closed group options", async (
       return "Group " + i
     },
   }))
-  t.mock.method(api, "registrationInvites", async () => ({ items, hasMore: false }))
-  const directory = t.mock.method(api, "permissionGroups", async () => ({
+  t.mock.method(adminApi, "registrationInvites", async () => ({ items, hasMore: false }))
+  const directory = t.mock.method(adminApi, "permissionGroups", async () => ({
     items: [
       { id: "pg_super_admin", name: "Super" },
       { id: "pg_regular_user", name: "Regular" },
       ...groups,
     ],
   }))
-  const create = t.mock.method(api, "createRegistrationInvite", async () => makeRow(1))
+  const create = t.mock.method(adminApi, "createRegistrationInvite", async () => makeRow(1))
   await mount(t, () => {
     throw new Error("Unexpected request")
   })
@@ -287,9 +287,8 @@ async function chooseTeam() {
 }
 async function createDialog(t) {
   HTMLElement.prototype.scrollIntoView = () => {}
-  const { api } = await import("@/lib/api")
-  t.mock.method(api, "permissionGroups", async () => ({ items: [team] }))
-  const create = t.mock.method(api, "createRegistrationInvite", async () => makeRow(1))
+  t.mock.method(adminApi, "permissionGroups", async () => ({ items: [team] }))
+  const create = t.mock.method(adminApi, "createRegistrationInvite", async () => makeRow(1))
   const client = await mount(t, () => Response.json({ items: [], hasMore: false }))
   await click(button("创建邀请码"))
   await settle()

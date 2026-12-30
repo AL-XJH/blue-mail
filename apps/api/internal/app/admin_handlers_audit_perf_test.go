@@ -2,6 +2,7 @@ package app
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http/httptest"
 	"net/url"
 	"strings"
@@ -164,4 +165,44 @@ func TestAdminSendAuditMixedPrecisionPages(t *testing.T) {
 		t.Fatal("unexpected trailing cursor")
 	}
 	page("2", "cb")
+}
+
+// A whole-second string sorts after its fractional variants in the raw
+// index. Use the known chronological order, including ties broken by ID.
+func TestAdminSendAuditLegacyOffsetWindow(t *testing.T) {
+	a, user, _ := seedQueuePage(t, 1, 32)
+	var ids []string
+	for second := 12; second >= 0; second-- {
+		for _, part := range []struct{ id, frac string }{{"a", ".100000001"}, {"d", ".1"}, {"c", ".100000000"}, {"f", ""}, {"b", ".000000000"}} {
+			id := fmt.Sprintf("%02d-%s", second, part.id)
+			stamp := fmt.Sprintf("2026-02-01T11:59:%02d%sZ", second, part.frac)
+			if _, err := a.db.Exec(`INSERT INTO send_audit_events(id,queue_id,source,event,status,created_at) VALUES(?,'entry-000001','webmail','queued','queued',?)`, id, stamp); err != nil {
+				t.Fatal(err)
+			}
+			ids = append(ids, id)
+		}
+	}
+	trace, db := lane9TraceReads(t, a)
+	const limit = 6
+	for _, offset := range []int{0, 6, 7, 9, 10, 11, 38, 58, 59, 61, 64, 65, 99999} {
+		req := benchHandlerReq(t, user, fmt.Sprintf("/api/admin/send-audit?limit=%d&cursor=%d", limit, offset))
+		w := httptest.NewRecorder()
+		trace.reads = nil
+		a.handleAdminSendAudit(w, req)
+		var page sendAuditPage
+		if w.Code != 200 || len(trace.reads) != 1 || json.Unmarshal(w.Body.Bytes(), &page) != nil {
+			t.Fatalf("offset %d: status %d, %d reads", offset, w.Code, len(trace.reads))
+		}
+		end := min(offset+limit, len(ids))
+		assertSendAuditIDs(t, page.Items, ids[min(offset, end):end])
+		if (page.NextCursor != "") != (end < len(ids)) {
+			t.Fatalf("wrong continuation at %d", offset)
+		}
+		if offset > limit {
+			plan := trace.reads[0].plan(t, db)
+			if !strings.Contains(plan, "idx_send_audit_events_created_id (created_at>? AND created_at<?)") {
+				t.Fatalf("offset %d lacks a bounded page: %s", offset, plan)
+			}
+		}
+	}
 }

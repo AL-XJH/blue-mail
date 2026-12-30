@@ -1,3 +1,4 @@
+import { adminApi } from "@/lib/admin-api"
 import { setSiteIcon } from "@/lib/site-icon"
 import { useCredentialMutation } from "@/hooks/use-credential-mutation"
 import { uiText, useLanguage as useUiLanguage } from "@/lib/language"
@@ -8,14 +9,13 @@ import { displaySiteTitle } from "@/lib/constants"
 import * as React from "react"
 import { useIsMutating, useQuery, useQueryClient } from "@tanstack/react-query"
 import { Download, Trash2, Upload } from "lucide-react"
-import {
-  api,
+import type {
   MailTemplate,
   SmtpTestOverrides,
   TranslateTestOverrides,
   SystemSettings,
   SystemSettingsPayload,
-} from "@/lib/api"
+} from "@/lib/api-types"
 import { cn, formatBytes, formatDateTime } from "@/lib/utils"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -94,7 +94,7 @@ export default function SystemSettingsSection({ settings }: { settings?: SystemS
   // 隐藏挂载的 MailTemplatesPanel 继续拿到原 props，不会丢未保存编辑。
   const templates = useQuery({
     queryKey: ["admin", "mail-templates"],
-    queryFn: api.mailTemplates,
+    queryFn: adminApi.mailTemplates,
     enabled: canViewTemplates && settingsTab === "templates",
   })
   // 有未保存修改时待确认切换的目标标签（替代原生 window.confirm）。
@@ -115,7 +115,7 @@ export default function SystemSettingsSection({ settings }: { settings?: SystemS
   // 一进设置页就会打出一条必然 403 的请求。
   const settingsPermissionGroups = useQuery({
     queryKey: ["admin", "permission-groups"],
-    queryFn: ({ signal }) => api.permissionGroups(signal),
+    queryFn: ({ signal }) => adminApi.permissionGroups(signal),
     enabled:
       settingsTab === "security" &&
       isSuperAdmin &&
@@ -148,7 +148,7 @@ export default function SystemSettingsSection({ settings }: { settings?: SystemS
     mutationKey: faviconKey,
     mutationFn: ({ file, generation }: { file?: File; generation: number }) => {
       if (generation !== authSessionGeneration()) throw new ApiError(401, "unauthorized")
-      return file ? api.uploadFavicon(file) : api.deleteFavicon()
+      return file ? adminApi.uploadFavicon(file) : adminApi.deleteFavicon()
     },
     onSuccess: (_, { file, generation }) => {
       if (generation !== authSessionGeneration()) return
@@ -169,7 +169,7 @@ export default function SystemSettingsSection({ settings }: { settings?: SystemS
   }
   const logoPack = useQuery({
     queryKey: logoPackKey,
-    queryFn: api.senderLogoPack,
+    queryFn: adminApi.senderLogoPack,
     enabled: canSettingsView && settingsTab === "base",
   })
   const [logoPackConfirmOpen, setLogoPackConfirmOpen] = React.useState(false)
@@ -178,7 +178,7 @@ export default function SystemSettingsSection({ settings }: { settings?: SystemS
     mutationKey: logoPackKey,
     mutationFn: (generation: number) => {
       if (generation !== authSessionGeneration()) throw new ApiError(401, "unauthorized")
-      return api.updateSenderLogoPack()
+      return adminApi.updateSenderLogoPack()
     },
     onSettled: (_, __, generation) => {
       if (generation === authSessionGeneration()) void refreshAfterWrite(qc, logoPackKey)
@@ -320,7 +320,7 @@ export default function SystemSettingsSection({ settings }: { settings?: SystemS
   const saving = React.useRef(false)
   const [savedRevision, setSavedRevision] = React.useState(0)
   const save = useCredentialMutation({
-    mutationFn: api.updateSystemSettings,
+    mutationFn: adminApi.updateSystemSettings,
     onSettled: () => {
       saving.current = false
     },
@@ -1319,7 +1319,7 @@ function MaildirHealthSection({ fallbackRoot }: { fallbackRoot: string }) {
   })
   const maildirHealth = useQuery({
     queryKey: ["admin", "maildir-sync", "health"],
-    queryFn: api.maildirSyncHealth,
+    queryFn: adminApi.maildirSyncHealth,
     refetchInterval: (query) => (isPageVisible && query.state.data?.running ? 2000 : false),
   })
   return (
@@ -1345,7 +1345,7 @@ function ApplicationDomains({
 }) {
   const query = useQuery({
     queryKey: ["admin", "domains"],
-    queryFn: ({ signal }) => api.domains(signal),
+    queryFn: ({ signal }) => adminApi.domains(signal),
   })
   const domains = query.data?.items || []
   const selectedIds = new Set(selected)
@@ -1462,7 +1462,7 @@ function TestTranslateButton({
   useUiLanguage()
 
   const test = useCredentialMutation({
-    mutationFn: () => api.testTranslate(overrides()),
+    mutationFn: () => adminApi.testTranslate(overrides()),
     onSuccess: (result) => {
       toast({
         title: uiText("翻译测试成功"),
@@ -1500,7 +1500,7 @@ function TestSMTPDialog({
       sending.current = false
     },
     mutationFn: (form: FormData) =>
-      api.testSmtp(String(form.get("to") || ""), overrides ? overrides() : undefined),
+      adminApi.testSmtp(String(form.get("to") || ""), overrides ? overrides() : undefined),
     onSuccess: () => {
       setOpen(false)
       toast({ title: uiText("测试邮件已发送") })

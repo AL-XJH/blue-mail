@@ -9,6 +9,7 @@ import { MemoryRouter } from "react-router-dom"
 
 Object.defineProperty(globalThis, "localStorage", { value: window.localStorage })
 window.matchMedia = () => Object.assign(new window.EventTarget(), { matches: true })
+const { authApi } = await import("@/lib/auth-api")
 const { ProfilePage } = await import("@/pages/profile")
 const { api } = await import("@/lib/api")
 
@@ -43,7 +44,7 @@ async function mountProfile(t) {
   const remote = ["external-messages", account.id, "Inbox"]
   for (const key of [accounts, sidebar]) client.setQueryData(key, { items: [account] })
   client.setQueryData(remote, { items: [] })
-  t.mock.method(api, "me", async () => ({
+  t.mock.method(authApi, "me", async () => ({
     user: {
       id: "u",
       role: "user",
@@ -53,7 +54,7 @@ async function mountProfile(t) {
       limits: {},
     },
   }))
-  client.setQueryData(["me"], await api.me())
+  client.setQueryData(["me"], await authApi.me())
   client.setQueryData(["public-settings"], { externalImapEnabled: true })
   client.setQueryData(["mailboxes", "owned"], {
     items: [{ id: "box", address: "box@example.org" }],

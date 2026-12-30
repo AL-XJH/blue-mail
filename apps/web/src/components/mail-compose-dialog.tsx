@@ -1,3 +1,4 @@
+import { authApi } from "@/lib/auth-api"
 import {
   type UiText,
   uiMessage,
@@ -422,7 +423,7 @@ function ComposeSession({
   // 服务端上限随部署配置变化；公开设置取不到或尚未加载时回退到默认值。
   const publicSettings = useQuery({
     queryKey: ["public-settings"],
-    queryFn: api.publicSettings,
+    queryFn: authApi.publicSettings,
     staleTime: 5 * 60_000,
   })
   const maxEncodedMessageBytes = resolveMaxEncodedMessageBytes(

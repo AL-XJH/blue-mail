@@ -267,13 +267,12 @@
   }
 
   /* 用同一组色相生成控件、选中态和侧栏，不改动危险、成功等状态色。 */
-  :root:where(:not([data-palette]), [data-palette="blue"], [data-palette="ultramarine"]) {
+  :root:where([data-palette="ultramarine"]) {
     --primary: var(--brand);
     --primary-foreground: var(--brand-foreground);
     --button-ink: var(--brand);
     --button-ink-foreground: var(--brand-foreground);
     --button-ink-hover: var(--brand-strong);
-    --button-ink-active: 221 72% 35%;
     --accent: var(--brand-soft);
     --accent-foreground: var(--brand-strong);
     --sidebar-primary: var(--primary);
@@ -281,9 +280,6 @@
     --sidebar-accent: var(--accent);
     --sidebar-accent-foreground: var(--accent-foreground);
     --table-row-hover: hsl(var(--accent));
-  }
-  :root.dark:where(:not([data-palette]), [data-palette="blue"], [data-palette="ultramarine"]) {
-    --button-ink-active: 217 91% 60%;
   }
   [data-swatch="blue"] {
     --swatch: var(--blue);
@@ -320,9 +316,10 @@
   }
   :root[data-palette="kaki"],
   [data-swatch="kaki"] {
-    --hue: 19;
-    --tone: 36%;
-    --accent-saturation: 36%;
+    --hue: 5;
+    --tone: 40%;
+    --accent-saturation: 32%;
+    --dark-tone: 79%;
     --swatch: var(--hue) var(--accent-saturation) var(--tone);
   }
   :root[data-palette="kohaku"],
@@ -356,6 +353,7 @@
   /* 石墨只降低自身的饱和度，不影响其他深色色样。 */
   :where([data-swatch]) {
     --accent-saturation: initial;
+    --dark-tone: initial;
   }
   [data-swatch] {
     --swatch-soft: var(--hue) var(--accent-saturation, 54%) 88%;
@@ -369,7 +367,7 @@
   }
   .dark [data-swatch]:not([data-swatch="blue"], [data-swatch="ultramarine"]),
   :root.dark[data-palette]:not([data-palette="blue"], [data-palette="ultramarine"]) {
-    --swatch: var(--hue) var(--accent-saturation, 74%) 74%;
+    --swatch: var(--hue) var(--accent-saturation, 74%) var(--dark-tone, 74%);
   }
   :root:where([data-palette]:not([data-palette="blue"], [data-palette="ultramarine"])) {
     --brand: var(--swatch);
@@ -653,6 +651,18 @@ html.theme-transition::before {
 [data-sidebar="menu-button"][data-active="true"]::before {
   height: 16px;
   opacity: 1;
+}
+
+@media (forced-colors: active) {
+  /* 折叠时也要看得到焦点框。当前项的竖线与框之间留出间距。 */
+  [data-sidebar="menu-button"]:focus-visible {
+    outline: 2px solid ButtonText;
+    outline-offset: -2px;
+  }
+  [data-sidebar="menu-button"][data-active="true"]::before {
+    left: 4px;
+    border-left: 2px solid ButtonText;
+  }
 }
 
 /* 邮件行：hover 只加底色与左侧细线，不占布局 */
@@ -1027,7 +1037,7 @@ vue-devtools-anchor,
   *::after {
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
-    transition-duration: 0.01ms !important;
+    transition-duration: 0ms !important;
     scroll-behavior: auto !important;
   }
 

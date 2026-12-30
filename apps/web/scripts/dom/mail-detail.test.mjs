@@ -1,6 +1,6 @@
 import { after, test } from "node:test"
 import assert from "node:assert/strict"
-import { button, click } from "./setup.mjs"
+import { button, click, input } from "./setup.mjs"
 import { act, createElement as h } from "react"
 import { createRoot } from "react-dom/client"
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
@@ -339,6 +339,13 @@ test("translation engine and body find share one wrapping toolbar in both reader
       await click(button(provider === "ai" ? "翻译" : "重新翻译"))
       const toolbar = button("查找正文").parentElement.parentElement
       assert.ok(toolbar.classList.contains("flex-wrap"))
+      const actions = button("查找正文").parentElement
+      assert.ok(actions.classList.contains("ml-auto") && actions.classList.contains("justify-end"))
+      assert.ok(actions.lastElementChild === button("查找正文"))
+      for (const label of ["重新翻译", "显示原文", "查找正文"]) {
+        assert.equal(button(label).className, button("重新翻译").className)
+        assert.ok(button(label).querySelector("svg.lucide"))
+      }
       assert.equal(
         toolbar.querySelector('[role="status"]').textContent,
         "已翻译，当前使用" + engine
@@ -349,3 +356,85 @@ test("translation engine and body find share one wrapping toolbar in both reader
     assert.ok(document.querySelector('[aria-label="查找可见正文"]'))
   }
 })
+
+for (const keepOpen of [true, false]) {
+  test(
+    keepOpen
+      ? "late automatic translation preserves the active original body match"
+      : "automatic translation switches normally if body find already closed",
+    async (t) => {
+      const root = createRoot(document.getElementById("root"))
+      const client = new QueryClient({
+        defaultOptions: { queries: { retry: false, staleTime: Infinity, gcTime: Infinity } },
+      })
+      client.setQueryData(["me"], { user: { id: "u" } })
+      client.setQueryData(["public-settings"], { mailTranslateAuto: true })
+      t.after(async () => {
+        await act(async () => root.unmount())
+        client.clear()
+      })
+      const { api } = await import("@/lib/api")
+      const pending = Promise.withResolvers()
+      const translate = t.mock.method(api, "translateMessage", () => pending.promise)
+      const message = {
+        id: "automatic",
+        folder: "Inbox",
+        from: "team@example.org",
+        subject: "Report",
+        bodyText: "Please read the plan and let us know what you think about this plan.",
+        receivedAt: "2026-01-02T00:00:00Z",
+        to: [],
+        cc: [],
+      }
+      await act(async () =>
+        root.render(
+          h(
+            QueryClientProvider,
+            { client },
+            h(CompactMessageDetail, {
+              selected: message,
+              threadMessages: [],
+              language: "zh-CN",
+              labels: [],
+              folders: [],
+              externalRoles: new Set(),
+            })
+          )
+        )
+      )
+      assert.equal(translate.mock.callCount(), 1)
+      const frame = document.querySelector("iframe")
+      frame.contentDocument.body.textContent = message.bodyText
+      await click(button("查找正文"))
+      const field = document.querySelector('[aria-label="查找可见正文"]')
+      await input(field, "plan")
+      const enter = () =>
+        act(async () => {
+          field.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Enter", bubbles: true }))
+        })
+      await enter()
+      await enter()
+      const status = () => document.querySelector("[role=search] [role=status]")?.textContent
+      assert.equal(status(), "2/2")
+      if (!keepOpen) await click(document.querySelector('[aria-label="关闭查找"]'))
+      await act(async () =>
+        pending.resolve({
+          translatedText: "测试译文",
+          targetLanguage: translate.mock.calls[0].arguments[1],
+          truncated: false,
+          provider: "ai",
+        })
+      )
+      if (keepOpen) {
+        assert.ok(button("显示译文"))
+        assert.ok(frame.isConnected && field.isConnected && document.activeElement === field)
+        assert.equal(field.value, "plan")
+        assert.equal(status(), "2/2")
+        await click(button("显示译文"))
+      }
+      assert.ok(button("显示原文"))
+      assert.match(document.querySelector("iframe").srcdoc, /测试译文/)
+      assert.equal(translate.mock.callCount(), 1)
+    }
+  )
+}

@@ -1,6 +1,5 @@
 // 修改静态离线壳时递增版本并更新对应的完整性摘要（pwa-shell.test.tsx 校验）。
 const cachePrefix = "blue-mail-offline-"
-const cacheName = cachePrefix + "v8"
 // 只预缓存完整性校验通过的静态资源。
 const shell = new Map([
   ["/apple-touch-icon.png", "sha256-N6d/FLTUr81Rk6+PuEMCwnWQCrppxRre6U2fZgl5+b8="],
@@ -9,10 +8,12 @@ const shell = new Map([
   ["/manifest.webmanifest", "sha256-TsV4sTXHuqNJq2Ek73pozTqosO850qM1rdgwOI/J16I="],
   ["/maskable-512.png", "sha256-n0YaAUYqUqupr6B7/8FRLgyIpAjcVsucTDUiQsTnVwA="],
   ["/offline.html", "sha256-Quqm8wR0vG3BXLjPBFmIrt0T6XqI7I77ftGT625AS6A="],
-  ["/offline.js", "sha256-SdVqrqpG7ov/YtNAwpBy8hAIULQRQkW1haow2w5bGRA="],
+  ["/offline.js", "sha256-IwA10WVELa8vVQUbF+xJjZIC1v7S30HBN28lBYQjMzk="],
   ["/pwa-192.png", "sha256-8JkhdCnwkgioHznuUcMX+JLvBjX/OqGRUwZOtpLWTcU="],
   ["/pwa-512.png", "sha256-Lu6YntZdqrnmwG9BzbeHehZdAeMqzWy6esH7r6ios5M="],
 ])
+// 离线脚本变更时隔离新旧缓存，避免安装中的 worker 覆盖仍在使用的脚本。
+const cacheName = cachePrefix + "v8-" + shell.get("/offline.js")
 const pages = new Set([
   "/",
   "/index.html",
@@ -226,6 +227,7 @@ function offlinePage() {
   </main>
   <script>
     const message = document.querySelector("p")
+    const reloadLink = document.querySelector("a")
     const retry = document.querySelector("input")
     const option = document.querySelector("label")
     function reload() {
@@ -237,12 +239,13 @@ function offlinePage() {
         message.textContent = "设备已离线，请检查网络连接。"
         option.hidden = false
       } else if (!option.hidden) {
+        if (document.activeElement === retry) reloadLink.focus()
         option.hidden = true
         message.textContent = "设备已联网，可以重新加载邮箱。"
         if (retry.checked) reload()
       }
     }
-    document.querySelector("a").addEventListener("click", event => {
+    reloadLink.addEventListener("click", event => {
       event.preventDefault()
       reload()
     })
@@ -261,7 +264,7 @@ function offlinePage() {
         "Referrer-Policy": "no-referrer",
         // 仅授权上面的固定脚本。用 reload 保留片段，地址无需拼入页面。
         "Content-Security-Policy":
-          "default-src 'none'; script-src 'sha256-HkNZP8b+aKmuiav7wENj8PbyULo9hFWv85BcuIHSFhQ='; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+          "default-src 'none'; script-src 'sha256-BtX9P6pGzWklJX7pvaExpKhKpULl8blLGXHOaeik8vU='; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
       },
     }
   )

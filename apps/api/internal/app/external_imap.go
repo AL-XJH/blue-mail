@@ -5634,8 +5634,8 @@ func fetchBufferHeadersToExternalMessage(folder string, uidValidity uint32, msg 
 				out.SentAt = sent
 			}
 			out.From, out.FromName = firstAddressParts(parsed.Header.Get("From"))
-			out.To = addressList(parsed.Header.Get("To"))
-			out.CC = addressList(parsed.Header.Get("Cc"))
+			out.To = recipientAddresses(parsed.Header["To"])
+			out.CC = recipientAddresses(parsed.Header["Cc"])
 		}
 	}
 	if out.SentAt.IsZero() {

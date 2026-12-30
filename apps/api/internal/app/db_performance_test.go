@@ -21,13 +21,13 @@ func TestPerformanceIndexesCoverHotMailboxQueries(t *testing.T) {
 		{
 			name:      "delivery receipt by sent message",
 			indexName: "idx_send_queue_sent_message",
-			query:     `SELECT id FROM send_queue WHERE sent_message_id=? ORDER BY created_at DESC LIMIT 1`,
+			query:     deliveryQueueSelect + `sent_message_id=? ORDER BY created_at DESC,id DESC LIMIT 1`,
 			args:      []any{"mail_test"},
 		},
 		{
 			name:      "delivery receipt by rfc message id",
 			indexName: "idx_send_queue_message_id",
-			query:     `SELECT id FROM send_queue WHERE message_id=? ORDER BY created_at DESC LIMIT 1`,
+			query:     deliveryQueueSelect + `message_id=? ORDER BY created_at DESC,id DESC LIMIT 1`,
 			args:      []any{"<id@example.test>"},
 		},
 		{

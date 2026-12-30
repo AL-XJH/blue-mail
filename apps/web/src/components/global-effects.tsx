@@ -1,8 +1,8 @@
 import { watchSiteIcon } from "@/lib/site-icon"
-import { useEffect, useSyncExternalStore } from "react"
+import { memo, useEffect } from "react"
 import { watchAppearance } from "@/lib/theme"
 import { InputModalitySync } from "@/components/input-modality-sync"
-import { PwaSupport, type PwaSupportProps } from "@/components/pwa-support"
+import { PwaSupport } from "@/components/pwa-support"
 import { Toaster } from "@/components/ui/toaster"
 import { LanguageDomSync } from "@/lib/language"
 import { SiteTitleSync } from "@/components/site-title-sync"
@@ -12,12 +12,8 @@ import { SiteTitleSync } from "@/components/site-title-sync"
 // query and toast dependencies in the public entry chunk.
 const syncSidebarTheme = () => {}
 
-export function GlobalEffects({ router }: PwaSupportProps) {
-  const hasAppearancePicker = useSyncExternalStore(router.subscribe, () =>
-    router.state.matches.some(
-      ({ route }) => route.index || route.path === "profile" || route.path === "admin"
-    )
-  )
+export const GlobalEffects = memo(function GlobalEffects({ path }: { path?: string }) {
+  const hasAppearancePicker = path === "/" || path === "profile" || path === "admin"
   useEffect(watchSiteIcon, [])
   useEffect(
     () => watchAppearance(hasAppearancePicker ? syncSidebarTheme : undefined),
@@ -25,11 +21,11 @@ export function GlobalEffects({ router }: PwaSupportProps) {
   )
   return (
     <>
-      <SiteTitleSync router={router} />
-      <PwaSupport router={router} production={import.meta.env.PROD} />
+      <SiteTitleSync path={path} />
+      <PwaSupport production={import.meta.env.PROD} />
       <Toaster />
       <LanguageDomSync />
       <InputModalitySync />
     </>
   )
-}
+})

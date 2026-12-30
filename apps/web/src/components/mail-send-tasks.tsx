@@ -486,7 +486,7 @@ export function SendQueueView({
   checkedTaskIds: string[]
   onCheckedTaskIdsChange: React.Dispatch<React.SetStateAction<string[]>>
   items: SendQueueItem[]
-  total: number
+  total?: number
   nextCursor: string
   onAdvancePage: (cursor: string) => void
   loading: boolean
@@ -525,6 +525,13 @@ export function SendQueueView({
   useUiLanguage()
 
   const [filterDialogOpen, setFilterDialogOpen] = React.useState(false)
+  const filterActive = status !== "all" || !!messageId || !!recipient || !!from || !!to
+  const filtered = filterActive || !!searchQuery.trim()
+  // 活动任务数不含投递历史。只有未筛选的结果才能确认整个邮箱没有可清理的记录。
+  const queueEmpty =
+    !filtered &&
+    activeCount === 0 &&
+    (total === 0 || (total === undefined && pageIndex === 0 && !items.length && !nextCursor))
 
   const renderDetail = (item: SendQueueItem, onClose: () => void) => {
     const canRetry = item.status === "failed" && item.retryable !== false
@@ -717,7 +724,7 @@ export function SendQueueView({
         query={searchQuery}
         search={search}
         inputRef={inputRef}
-        filterActive={status !== "all" || !!messageId || !!recipient || !!from || !!to}
+        filterActive={filterActive}
         filterLabel={
           status !== "all"
             ? sendQueueStatusOptions.find((o) => o.value === status)?.label || "筛选"
@@ -737,20 +744,18 @@ export function SendQueueView({
           canMutate
             ? {
                 onClear: onClearQueue,
-                disabled: clearing || pendingIds.size > 0 || (activeCount === 0 && total === 0),
+                disabled: loading || clearing || pendingIds.size > 0 || queueEmpty,
                 label: uiText("清空发送队列"),
               }
             : undefined
         }
-        emptyText={
-          searchQuery.trim() || status !== "all" || messageId || recipient || from || to
-            ? uiText("当前筛选没有匹配的发送任务")
-            : uiText("发送队列为空")
-        }
+        emptyText={filtered ? uiText("当前筛选没有匹配的发送任务") : uiText("发送队列为空")}
         pageIndex={pageIndex}
         pageSize={pageSize}
         onPageSizeChange={onPageSizeChange}
-        hasNextPage={pageIndex + 1 < Math.max(1, Math.ceil(total / pageSize)) && !!nextCursor}
+        hasNextPage={
+          !!nextCursor && (total === undefined || pageIndex + 1 < Math.ceil(total / pageSize))
+        }
         onNextPage={() => {
           if (nextCursor) onAdvancePage(nextCursor)
         }}
@@ -872,7 +877,7 @@ function MailboxStyleListView<T extends DeliveryTask>({
   title: string
   items: T[]
   mapRow: (item: T) => TaskMailRow<T>
-  total: number
+  total?: number
   loading: boolean
   refreshing: boolean
   loadError?: string

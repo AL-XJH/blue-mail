@@ -58,6 +58,9 @@ test("admin reader closes on permission loss and discards a late body during rev
   const path = "/api/admin/messages"
   const summary = {
     id: "letter",
+    mailboxId: "box",
+    isRead: false,
+    isStarred: false,
     from: "sender@example.test",
     folder: "Inbox",
     mailboxAddress: "reader@example.test",
@@ -77,7 +80,7 @@ test("admin reader closes on permission loss and discards a late body during rev
   const unexpected: string[] = []
   t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
     if (url === "/api/me") return Response.json({ user, preferences: { showRemoteImages: false } })
-    if (url === "/api/public/settings") return Response.json({ siteTitle: "Blue Mail" })
+    if (url === "/api/public/settings") return Response.json({ siteTitle: "LapisMail" })
     if (url === path)
       return Response.json({ items: [{ ...summary, subject: "Summary " + ++lists }] })
     if (url === path + "/letter") {

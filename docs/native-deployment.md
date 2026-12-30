@@ -433,3 +433,5 @@ systemctl stop blue-mail-api dovecot rspamd
 确认服务已退出后再做文件系统快照/备份，包括可能尚存的 SQLite WAL/SHM；不能在运行中只复制 `blue-mail.db`。不停机的数据库备份需使用 SQLite backup API，并另行协调附件/Maildir 快照。恢复或维护完成后先启动 API，等待 `/readyz`，导出 DKIM，再启动 Rspamd、Dovecot、Postfix、Nginx 和 timer。
 
 升级前记录旧提交并备份完整状态，在隔离环境构建和验证新版本；维护窗口安装同版本 API/Web/邮件配置，不运行容器 entrypoint，也不在宿主机运行 `supervisord`。API 启动会自动迁移数据库，**不能假设换回旧二进制即可回滚 schema**。需要退回时恢复配套数据库、Maildir、附件、密钥和配置的快照；明确快照后的新邮件与排队邮件如何保留/重放，避免丢信或重复发送。上线前确认回滚窗口和数据保留方案。
+
+切换版本前停止处理同一出站队列的所有 API 实例。回滚前用当前版本处理仍在投递的任务，并核对投递结果未知的任务，见[升级说明](../deploy/README.md)。

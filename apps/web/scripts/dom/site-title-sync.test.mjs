@@ -4,12 +4,12 @@ import "./setup.mjs"
 import { act, createElement as h, Profiler } from "react"
 import { createRoot } from "react-dom/client"
 import { QueryClient, QueryClientProvider, QueryObserver } from "@tanstack/react-query"
+const { authApi } = await import("@/lib/auth-api")
 const { SiteTitleSync } = await import("@/components/site-title-sync")
 const { DEFAULT_SITE_TITLE } = await import("@/lib/constants")
-const { api } = await import("@/lib/api")
 const queryKey = ["public-settings"]
 
-function mount(t, router) {
+function mount(t) {
   const client = new QueryClient({
     defaultOptions: { queries: { gcTime: Infinity, staleTime: 10_000, retry: false } },
   })
@@ -20,8 +20,12 @@ function mount(t, router) {
     await act(() => root.unmount())
     client.clear()
   })
-  const render = () => act(() => root.render(h(QueryClientProvider, { client },
-    h(Profiler, { id: "title", onRender: () => renders++ }, h(SiteTitleSync, { router })))))
+  const render = (path) => act(() =>
+    root.render(
+      h(QueryClientProvider, { client },
+        h(Profiler, { id: "title", onRender: () => renders++ }, h(SiteTitleSync, { path })))
+    )
+  )
   return { client, render, renders: () => renders, requests: () => fetch.mock.callCount() }
 }
 
@@ -33,10 +37,10 @@ test("the title reuses recent mail settings while stricter observers still refre
   await page.render()
   assert.equal(page.requests(), 0)
   assert.equal(document.title, "Recent")
-  const login = new QueryObserver(page.client, { queryKey, queryFn: api.publicSettings })
+  const login = new QueryObserver(page.client, { queryKey, queryFn: authApi.publicSettings })
   await act(async () => {
     t.after(login.subscribe(() => {}))
-await page.client.getQueryCache().find({ queryKey }).promise
+    await page.client.getQueryCache().find({ queryKey }).promise
     await flush()
   })
   assert.equal(page.requests(), 1)
@@ -87,26 +91,23 @@ test("the offline title follows renames and history restores without refetching 
 })
 
 test("tab labels follow matched routes, never reflecting URL data or refetching on navigation", async (t) => {
-  const { createBrowserRouter } = await import("react-router-dom")
-  const router = createBrowserRouter([
+  const { matchRoutes } = await import("react-router-dom")
+  const routes = [
     { path: "/login" }, { path: "/register" }, { path: "/tg" },
     { path: "/", children: [{ index: true }, { path: "admin" }, { path: "profile" }] },
     { path: "*" },
-  ], { window })
-  t.after(() => {
-    router.dispose()
-    window.history.replaceState({}, "", "/")
-  })
-  const page = mount(t, router)
+  ]
+  const page = mount(t)
   page.client.setQueryData(queryKey, { siteTitle: "Inbox" })
   await page.render()
-  const go = (path) => act(async () => router.navigate(path))
+  const go = (path) => page.render(matchRoutes(routes, path).at(-1).route.path)
   assert.equal(document.title, "Inbox")
   await go("/ADMIN/?section=users#details")
   assert.equal(document.title, "管理后台 · Inbox")
-  const before = page.renders()
+  const writes = t.mock.setter(document, "title")
   await go("/admin?section=settings")
-  assert.equal(page.renders(), before)
+  assert.equal(writes.mock.callCount(), 0)
+  assert.equal(document.title, "管理后台 · Inbox")
   await go("/profile")
   assert.equal(document.title, "个人设置 · Inbox")
   t.mock.getter(window.navigator, "onLine", () => false)

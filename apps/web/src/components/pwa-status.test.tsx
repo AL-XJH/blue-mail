@@ -265,6 +265,98 @@ for (const action of ["dismiss", "decline"]) {
 
 const reminder = "blue-mail:pwa-remind-after"
 
+test("an open tab restores its unused invitation at expiry without prompting automatically", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() })
+  const app = setup(t)
+  await app.render()
+  const prompt = t.mock.fn(async () => {})
+  await invite("accepted", prompt)
+  await act(async () =>
+    banner()!.querySelector<HTMLButtonElement>('[aria-label="暂不提示安装"]')!.click()
+  )
+  await act(async () => t.mock.timers.tick(7 * 86400000 - 1))
+  assert.ok(!banner())
+  await act(async () => t.mock.timers.tick(1))
+  assert.ok(banner())
+  assert.equal(prompt.mock.callCount(), 0)
+  await act(async () => banner()!.querySelector("button")!.click())
+  assert.equal(prompt.mock.callCount(), 1)
+})
+
+test("a remote extension keeps the offer hidden until the newer deadline", async (t) => {
+  const now = Date.now()
+  const day = 86400000
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now })
+  const app = setup(t)
+  window.localStorage.setItem(reminder, String(now + day))
+  await app.render()
+  await invite()
+  window.localStorage.setItem(reminder, String(now + 2 * day))
+  await act(async () => t.mock.timers.tick(day))
+  assert.ok(!banner())
+  await act(async () => t.mock.timers.tick(day))
+  assert.ok(banner())
+})
+
+test("a storage failure preserves the local pause until its deadline", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() })
+  const app = setup(t)
+  t.mock.method(window.Storage.prototype, "setItem", () => {
+    throw new Error("storage unavailable")
+  })
+  await app.render()
+  await invite()
+  await act(async () =>
+    banner()!.querySelector<HTMLButtonElement>('[aria-label="暂不提示安装"]')!.click()
+  )
+  await act(async () => t.mock.timers.tick(7 * 86400000 - 1))
+  await app.connect(true, "pageshow")
+  assert.ok(!banner())
+  await act(async () => t.mock.timers.tick(1))
+  assert.ok(banner())
+})
+
+test("returning after a remote snooze offers only the latest invitation", async (t) => {
+  const app = setup(t)
+  const now = Date.now()
+  window.localStorage.setItem(reminder, String(now + 86400000))
+  await app.render()
+  const first = t.mock.fn(async () => {})
+  const latest = t.mock.fn(async () => {})
+  await invite("accepted", first)
+  await invite("accepted", latest)
+  assert.ok(!banner())
+  t.mock.method(Date, "now", () => now + 2 * 86400000)
+  await app.visibility(false, true)
+  assert.ok(banner())
+  await act(async () => banner()!.querySelector("button")!.click())
+  assert.equal(first.mock.callCount(), 0)
+  assert.equal(latest.mock.callCount(), 1)
+})
+
+test("declining consumes the invitation and installation cancels a snoozed replacement", async (t) => {
+  const app = setup(t)
+  await app.render()
+  await invite("dismissed")
+  await act(async () => banner()!.querySelector("button")!.click())
+  const expiry = Number(window.localStorage.getItem(reminder))
+  t.mock.method(Date, "now", () => expiry)
+  await app.connect(true, "pageshow")
+  assert.ok(!banner())
+  await invite()
+  assert.ok(banner())
+  await act(async () =>
+    banner()!.querySelector<HTMLButtonElement>('[aria-label="暂不提示安装"]')!.click()
+  )
+  await act(async () => {
+    window.dispatchEvent(new Event("appinstalled"))
+  })
+  window.localStorage.clear()
+  await app.connect(true, "pageshow")
+  await invite()
+  assert.ok(!banner())
+})
+
 for (const type of ["storage", "pageshow"]) {
   test(type + " retires a visible offer dismissed in another tab", async (t) => {
     const app = setup(t)

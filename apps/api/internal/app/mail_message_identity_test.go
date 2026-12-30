@@ -11,7 +11,7 @@ import (
 )
 
 // 搜索的 FTS 分支对附件名用的 LIKE 以前没有 ESCAPE，escapeLike() 加进去的
-// 反斜杠被当成普通字符，文件名里带 `_`/`%` 的附件永远搜不到（少字符的 LIKE
+// 转义符被当成普通字符，文件名里带 `_`/`%` 的附件永远搜不到（少字符的 LIKE
 // 分支反而是对的）。IMG_1234.jpg、发票_2026.pdf 这类名字很常见。
 func TestMailSearchMatchesAttachmentFilenameWithEscapedCharacters(t *testing.T) {
 	a := newTestApp(t)

@@ -11,6 +11,7 @@ Object.defineProperty(globalThis, "localStorage", { value: window.localStorage }
 window.matchMedia = () => ({ matches: true, addEventListener() {}, removeEventListener() {} })
 globalThis.HTMLTextAreaElement = window.HTMLTextAreaElement
 globalThis.FormData = window.FormData
+const { authApi } = await import("@/lib/auth-api")
 const { ProfilePage } = await import("@/pages/profile")
 const { api } = await import("@/lib/api")
 
@@ -24,10 +25,10 @@ test("lost signature receipts preserve the form and refresh defaults without rep
     client.clear()
     window.close()
   })
-  t.mock.method(api, "me", async () => ({
+  t.mock.method(authApi, "me", async () => ({
     user: { id: "u", role: "user", permissions: ["mail.signatures.manage"] },
   }))
-  t.mock.method(api, "publicSettings", async () => ({}))
+  t.mock.method(authApi, "publicSettings", async () => ({}))
   t.mock.method(api, "myOwnedMailboxes", async () => ({ items: [] }))
   const list = t.mock.method(api, "signatures", async () => ({ items: [] }))
   const writes = t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 204 }))

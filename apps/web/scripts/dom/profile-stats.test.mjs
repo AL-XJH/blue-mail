@@ -9,6 +9,7 @@ import { MemoryRouter } from "react-router-dom"
 
 window.matchMedia = () => Object.assign(new window.EventTarget(), { matches: true })
 Object.defineProperty(globalThis, "localStorage", { value: window.localStorage })
+const { authApi } = await import("@/lib/auth-api")
 const { ProfilePage } = await import("@/pages/profile")
 const { api } = await import("@/lib/api")
 after(() => window.close())
@@ -37,7 +38,7 @@ async function setup(t) {
     await act(async () => root.unmount())
     client.clear()
   })
-  t.mock.method(api, "me", async () => ({
+  t.mock.method(authApi, "me", async () => ({
     user: {
       id: "user",
       role: "user",
@@ -49,7 +50,7 @@ async function setup(t) {
   t.mock.method(api, "myOwnedMailboxes", async () => ({
     items: [{ id: "box", address: "test@example.org", access: "owner" }],
   }))
-  t.mock.method(api, "publicSettings", async () => ({}))
+  t.mock.method(authApi, "publicSettings", async () => ({}))
   t.mock.method(api, "linuxDoIdentity", async () => ({ linked: false }))
   const request = Promise.withResolvers()
   const reads = t.mock.method(globalThis, "fetch", async (path) => {
@@ -93,6 +94,14 @@ test("only the report shows mailbox totals, while the inbox can reuse its six fi
   assert.deepEqual(client.getQueryData(summaryKey), summary)
   assert.equal(client.getQueryData(["mail-stats", ""]), undefined)
   await act(async () => client.invalidateQueries({ queryKey: summaryKey }))
+  assert.equal(reads.mock.callCount(), 1)
+})
+
+test("an empty mailbox without a quota keeps a single compact empty state", async (t) => {
+  const { complete, reads } = await setup(t)
+  await complete({ ...Object.fromEntries(Object.keys(full).map((key) => [key, 0])), byFolder: [] })
+  await until(() => document.querySelector("[data-stats-empty]"))
+  assert.equal(document.querySelector("[data-stats-empty]").textContent, "暂无邮件数据")
   assert.equal(reads.mock.callCount(), 1)
 })
 

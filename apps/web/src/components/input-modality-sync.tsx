@@ -1,4 +1,5 @@
 import * as React from "react"
+import { isComposing } from "@/lib/utils"
 
 type InputModality = "keyboard" | "pointer"
 
@@ -31,7 +32,7 @@ export function InputModalitySync() {
       "Escape",
     ])
     const onKeyDown = (event: KeyboardEvent) => {
-      if (!navigationKeys.has(event.key)) return
+      if (!navigationKeys.has(event.key) || isComposing(event)) return
       setModality("keyboard")
     }
 

@@ -183,7 +183,8 @@ func lane9CheckPagePlan(t *testing.T, db *sql.DB, reads []lane9Read, route strin
 	// Check the seek and related lookups in the SAME statement. A separate
 	// total-count query can use the folder index even if the page regresses.
 	seek := "mailbox_id=? AND (received_at,id)<"
-	if route == "inbox" {
+	// Both Inbox routes resolve the unique folder ID before seeking the page.
+	if route == "inbox" || route == "open" {
 		seek = "mailbox_id=? AND folder_id=? AND (received_at,id)<"
 	}
 	var plans []string

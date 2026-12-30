@@ -8,6 +8,8 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
 import { MemoryRouter, useNavigate } from "react-router-dom"
 
 window.matchMedia = () => ({ matches: true, addEventListener() {}, removeEventListener() {} })
+const { authApi } = await import("@/lib/auth-api")
+const { adminApi } = await import("@/lib/admin-api")
 const { AdminMessagesSection } = await import("@/components/admin-messages")
 const { AdminSendAuditSection } = await import("@/components/admin-send-audit")
 after(() => window.close())
@@ -85,7 +87,6 @@ test("admin message searches with equivalent whitespace reuse the same query", a
   assert.deepEqual(calls, [{}, { q: "sample" }])
 })
 
-const { api } = await import("@/lib/api")
 for (const [section, method, dateField] of [
   [AdminMessagesSection, "adminMessages", "receivedAt"],
   [AdminSendAuditSection, "adminSendAudit", "createdAt"],
@@ -108,7 +109,7 @@ for (const [section, method, dateField] of [
         return date
       },
     }))
-    const query = t.mock.method(api, method, async ({ cursor }) =>
+    const query = t.mock.method(adminApi, method, async ({ cursor }) =>
       cursor ? { items: [row("latest-page")] } : { items: history, nextCursor: "next" }
     )
     const { advance } = await mount(t, section)
@@ -193,7 +194,6 @@ for (const canViewQueue of [true, false]) {
     "send audit links to a matching send task only with queue access: " + canViewQueue,
     async (t) => {
       const { AdminPage } = await import("@/pages/admin")
-      const { api } = await import("@/lib/api")
       const client = new QueryClient({
         defaultOptions: { queries: { retry: false, staleTime: 60000, gcTime: Infinity } },
       })
@@ -204,7 +204,7 @@ for (const canViewQueue of [true, false]) {
       })
       const queueId = "send+1&status=failed"
       const createdAt = "2026-01-01T00:00:00Z"
-      t.mock.method(api, "me", async () => ({
+      t.mock.method(authApi, "me", async () => ({
         user: {
           id: "operator",
           displayName: "Operator",

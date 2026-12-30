@@ -127,6 +127,8 @@ These session-authenticated routes require an actual super administrator (`user.
 
 逐地点结果可包含 `index_state`（`succeeded` 或 `failed`）和安全分类 `index_error_code`，表示密文完整回读后认证云端恢复索引的发布结果；它们与密文的 `state/object_key/completed_at` 分开。索引失败仍保留成功密文收据，任务报告 `partial` 和 `recovery_index_publish_failed`，该地点不执行本轮旧备份清理。旧任务没有这些字段，不追认为已发布独立恢复索引。索引主密钥和 HMAC 派生材料不进入响应。
 
+自动清理和清理预览按同一规则选取要保留的历史副本。已确认发布恢复索引的副本优先，未记录索引状态的旧回执可补足剩余保留名额。索引明确失败或删除结果未确认的副本不占名额。合格副本不足以达到 `keepLast` 时，跳过自动清理。写入待删除回执前和发起远端删除前均复核当前策略与授权。检测到变更时停止清理；已经确认的远端结果仍会记账。
+
 发现任务复用队列、跨进程租约、取消和中断处理，`phase=queued/discovering/completed`，返回 `discovery:{count,ready,sourceFolderId?}`。结果按 32 条独立加密分页，只在成功完成后开放，失败不返回部分库存。发现不改变最近上传成功时间或触发清理；从其条目恢复仍验证当前地点配置、签名来源、摘要/字节数和重新认证。Drive 保留索引原地点 ID 与原 folder，用当前已授权凭据下载，不把新配置 ID 当作旧媒体归属。索引认证仅证明观察到历史收据，不证明列表完整、最新或文件当前仍存在。
 
 维护请求的 host ID 是 `SHA256(UTF8(user.id + ":" + requestId))` 的前 16 字节小写 hex，不带前缀；客户端应在 POST 前持有它，响应丢失后查询同一 ID，不自动重新 POST。`409 backup_maintenance_conflict` 表示原批准摘要/请求不匹配，`404 backup_maintenance_not_found` 不表示已回滚或安全失败，未知 helper 错误统一 `503 backup_maintenance_unavailable`。状态 `state` 仅为 `queued/preparing/maintaining/succeeded/failed/needsRecovery`，`phase` 仅为 `queued/preparing/importing/maintenance/completed/interrupted`；不能把已排队或 Web 验证完成当成生产切换成功。可选 `progress` 只返回固定阶段 `step` 与该阶段起始时间 `startedAt`，不返回执行器日志、主机路径或文件名；旧 helper/历史记录省略时以 `phase` 降级显示。阶段为 `queued/checking-source/copying/checking-copy/importing/preflight/stopping/installing/validating/committing/starting/health-check/rolling-back/recovering-original/completed`；数据库类型和失败恢复路径可跳过不适用阶段，阶段序号不代表百分比或剩余时间。主机停服会导致 API 短时不可达，安装会撤销旧会话；断连时客户端应明确显示最后已知状态与时间，不能把本地计时器当作实时进度。仅重试 GET，重新登录后才可继续认证查询；401、404 或网络恢复均不能视为切换成功。默认 Compose 的挂载不满足当前维护预检要求，详见[主机维护计划](./backup.md#主机维护计划)。
@@ -519,9 +521,11 @@ Content-Type: application/json
 }
 ```
 
-**Status:** `200 OK` or `404 Not Found`
+**Status:** `200 OK`, `400`, `401`, `403`, `404`, `409` or `500`
 
-所有字段均可选。省略字段或传空字符串保留原值。`quotaMb=0` 为不限额，负值返回 400。`status` 为 `active` 或 `disabled`。转移归属时，新拥有者须已启用，操作者须有权管理两方账号，邮箱密码随归属更新。停用或转移统一收件目标返回 409。
+所有字段均可选，省略时保留原值。`displayName`、`status` 和 `userId` 传空字符串也保留原值。`quotaMb=0` 为不限额，负值返回 400。`status` 为 `active` 或 `disabled`。转移归属时，新拥有者须已启用，操作者须有权管理两方账号，邮箱密码随归属更新。停用或转移统一收件目标返回 409。
+
+转移会移除原拥有者的外部 IMAP 账号及导入邮件、撤销共享，并取消待发或失败的定时邮件。若清理不完整或提交前无法核实更新结果，服务返回 500 并回滚，保留原归属、邮件和附件。仅在提交成功后才清理对应文件。此行为也适用于 `POST /api/open/mailboxes/{id}`。
 
 **Response:** Updated mailbox object.
 
@@ -792,6 +796,10 @@ Response:
 | `POST /aliases/{id}` | 局部更新 `{source?,destination?,enabled?}`，返回更新后的别名。并发变更或违反统一收件引用保护返回 409 |
 | `DELETE /aliases/{id}` | 返回 `{ok:true}`，不存在返回 404 |
 
+SMTP recovery waits briefly for the original result when a lease expires after DATA has started. If no result is available after that wait, the send is marked failed with an unknown outcome. Automatic and manual retries are blocked to avoid duplicate delivery.
+
+SMTP 租约在正文传输开始后过期时，恢复流程会短暂等待原投递结果。等待结束仍无结果时，任务标记为失败且投递结果未知，并禁止自动和手动重试，以免重复发送。
+
 域名名称和邮箱地址创建后固定。涉及重命名时需另外迁移存储路径和身份信息。
 
 ## Delivery Event Webhook / 投递事件回调
@@ -801,6 +809,10 @@ Configure `BLUE_MAIL_DELIVERY_WEBHOOK_SECRET`, then post up to 100 events to `PO
 配置 `BLUE_MAIL_DELIVERY_WEBHOOK_SECRET` 后，可向 `POST /api/open/v1/delivery-events` 一次提交最多 100 条事件。该接口不接受 API Token。将 Unix 时间戳放入 `X-BlueMail-Timestamp`，计算 `HMAC-SHA256(secret, timestamp + "." + 原始请求体)`，再以 `X-BlueMail-Signature: sha256=<小写十六进制>` 发送。超过五分钟的时间戳会被拒绝；`(provider, event id)` 具备幂等性。
 
 请求体为 `{events:[...]}`，共 1–100 条，最大 1 MiB。每条必填 `id/provider/recipient/status/occurredAt`（RFC 3339），另至少填一个 `queueId/messageId/rfcMessageId`，可填 `reason`。状态为 `delivered/bounced/complained/rejected/deferred`。成功返回 `{ok,accepted,skipped,duplicates}`，匹配不到发送记录或收件人的事件计入 `skipped`。非法事件返回 400 并回滚整批，签名或时间不符返回 401，未配置密钥返回 503。
+
+The webhook uses `queueId` when present. Otherwise it looks up `messageId` if supplied, or `rfcMessageId`, and chooses the newest send by creation time and then by descending queue ID. Any additional identifiers must match that send. To address a specific send, supply its `queueId`.
+
+回调优先按 `queueId` 查找。缺少时，按已提供的 `messageId` 或 `rfcMessageId` 查找，取创建时间最新的发送记录，同一时间取队列 ID 降序首条。其余已提供的标识必须与该记录一致。指定某条发送记录时，请传它的 `queueId`。
 
 ## Outbound Status Webhook / 主动状态推送
 

@@ -6,8 +6,9 @@ import { act, createElement as h } from "react"
 import { createRoot } from "react-dom/client"
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
 
+const { authApi } = await import("@/lib/auth-api")
+const { adminApi } = await import("@/lib/admin-api")
 const { default: UsersSection } = await import("@/components/admin-users")
-const { api } = await import("@/lib/api")
 const { startAuthSession } = await import("@/lib/auth-session")
 after(() => window.close())
 
@@ -20,7 +21,7 @@ test("admin search reuses user and mailbox text until the directory changes", as
     await act(async () => root.unmount())
     client.clear()
   })
-  t.mock.method(api, "me", async () => ({
+  t.mock.method(authApi, "me", async () => ({
     user: { id: "viewer", role: "user", permissions: ["admin.users.view"] },
   }))
   let ids = 0
@@ -110,10 +111,10 @@ async function manageUsers(t) {
     await act(async () => root.unmount())
     client.clear()
   })
-  t.mock.method(api, "me", async () => ({ user: { id: "viewer", role: "admin", permissions: [] } }))
+  t.mock.method(authApi, "me", async () => ({ user: { id: "viewer", role: "admin", permissions: [] } }))
   const receipt = Promise.withResolvers()
-  const update = t.mock.method(api, "updateUser", () => receipt.promise)
-  const remove = t.mock.method(api, "deleteUser", async () => ({ ok: true }))
+  const update = t.mock.method(adminApi, "updateUser", () => receipt.promise)
+  const remove = t.mock.method(adminApi, "deleteUser", async () => ({ ok: true }))
   async function show(users, key = "list") {
     if (users) client.setQueryData(directory, { items: users })
     await act(async () =>
@@ -193,7 +194,7 @@ test("removing a user requires the same reviewed account and mailbox list", asyn
 })
 
 test("admin filters by exact permission group across pages without reading the full permission catalog", async (t) => {
-  const catalog = t.mock.method(api, "permissionGroups", async () => ({ items: [] }))
+  const catalog = t.mock.method(adminApi, "permissionGroups", async () => ({ items: [] }))
   const { show } = await manageUsers(t)
   const support = { id: "support", name: "Support" }
   const billing = { id: "billing", name: "Billing" }

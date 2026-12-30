@@ -1,6 +1,5 @@
-export function isComposing(event: KeyboardEvent) {
-  return event.isComposing || event.keyCode === 229
-}
+import { createDisplayPreference } from "@/lib/display-preference"
+import { isComposing } from "@/lib/utils"
 
 export function keyboardShortcut(event: KeyboardEvent) {
   if (event.defaultPrevented || isComposing(event) || event.altKey) return
@@ -15,23 +14,34 @@ export function keyboardShortcut(event: KeyboardEvent) {
   if (event.key.toLowerCase() === "c") return "compose"
 }
 
-const singleKeysPreference = "blue-mail:command-single-keys"
+// 保留原有存储格式，关闭写 off，开启删除该键。列表和面板共享同一份快照。
+const singleKeys = createDisplayPreference(
+  "blue-mail:command-single-keys",
+  "blue-mail:command-single-keys",
+  (raw) => (raw === "off" ? "off" : "on"),
+  "on"
+)
 
-export function readSingleKeys() {
-  try {
-    return window.localStorage.getItem(singleKeysPreference) !== "off"
-  } catch {
-    return true
-  }
+export function useSingleKeys() {
+  return singleKeys.useValue() === "on"
 }
 
 export function saveSingleKeys(enabled: boolean) {
-  try {
-    if (enabled) window.localStorage.removeItem(singleKeysPreference)
-    else window.localStorage.setItem(singleKeysPreference, "off")
-  } catch {
-    // The in-memory setting still works when browser storage is unavailable.
-  }
+  singleKeys.set(enabled ? "on" : "off")
+}
+
+export function focusMailSearch(event: KeyboardEvent, input?: HTMLInputElement | null) {
+  if (
+    !input ||
+    event.repeat ||
+    document.activeElement !== event.target ||
+    input.closest('[inert], [hidden], [aria-hidden="true"], [data-composing]')
+  )
+    return
+  input.focus({ preventScroll: true })
+  if (document.activeElement !== input) return
+  event.preventDefault()
+  input.select()
 }
 
 // Inspect the path as well as the target for nested and shadow-DOM editors.
@@ -42,6 +52,6 @@ export function shortcutBlocked(event: KeyboardEvent) {
     return true
   }
   return !!document.querySelector(
-    'dialog[open], [role="dialog"], [role="alertdialog"], [role="menu"], [data-radix-popper-content-wrapper] [role="listbox"]'
+    'dialog[open], [role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"]'
   )
 }

@@ -3,6 +3,8 @@ const delays = [3000, 10000, 30000]
 let timer
 let probe
 let reconnecting = false
+// 只有首次导航默认允许探测。重载或历史恢复后必须重新取得同意。
+let manual = performance.getEntriesByType("navigation")[0]?.type !== "navigate"
 
 function stopChecks() {
   window.clearTimeout(timer)
@@ -13,6 +15,8 @@ function stopChecks() {
 function reconnect() {
   if (reconnecting) return
   stopChecks()
+  manual = true
+  retry.checked = false
   reconnecting = true
   // 导航可能被用户中止。只防止连点，不永久禁用手动重试。
   window.setTimeout(() => (reconnecting = false), 1500)
@@ -20,7 +24,8 @@ function reconnect() {
   else location.reload()
 }
 
-document.querySelector("a").addEventListener("click", (event) => {
+const reload = document.querySelector("a")
+reload.addEventListener("click", (event) => {
   event.preventDefault()
   reconnect()
 })
@@ -33,7 +38,7 @@ function schedule(index) {
 
 // online 只表示网络接口可用。先确认站点恢复，且不向探测请求附加深链或凭据。
 async function checkConnection(next = 0) {
-  if (reconnecting || probe || !navigator.onLine || document.hidden) return
+  if (manual || reconnecting || probe || !navigator.onLine || document.hidden) return
   window.clearTimeout(timer)
   const controller = new AbortController()
   probe = controller
@@ -62,7 +67,6 @@ async function checkConnection(next = 0) {
 const retry = document.querySelector("input")
 const option = document.querySelector("label")
 const message = document.querySelector("p")
-let manual = false
 function updateConnection() {
   if (!navigator.onLine) {
     stopChecks()
@@ -70,6 +74,7 @@ function updateConnection() {
     option.hidden = false
     manual = true
   } else if (!option.hidden) {
+    if (document.activeElement === retry) reload.focus()
     option.hidden = true
     message.textContent = "设备已联网，可以重新加载邮箱。"
     if (retry.checked) {
@@ -90,4 +95,4 @@ document.addEventListener("visibilitychange", () => {
 })
 
 // 首次导航才自动探测，避免 HEAD 成功但页面 GET 仍失败时循环刷新。
-if (performance.getEntriesByType("navigation")[0]?.type === "navigate") schedule(0)
+if (!manual) schedule(0)

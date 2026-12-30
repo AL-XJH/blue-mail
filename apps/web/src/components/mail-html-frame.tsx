@@ -170,6 +170,7 @@ function stylePlainMessage(event: React.SyntheticEvent<HTMLIFrameElement>) {
 export function MailHtmlFrame({
   findQuery,
   findTerms,
+  onFindOpenChange,
   bodyHtml,
   bodyText,
   className,
@@ -182,6 +183,7 @@ export function MailHtmlFrame({
   toolbarStatus?: React.ReactNode
   toolbarActions?: React.ReactNode
   onComposeTo?: ComposeToAddress
+  onFindOpenChange?: (open: boolean) => void
   findQuery?: string
   findTerms?: readonly string[]
 
@@ -206,6 +208,10 @@ export function MailHtmlFrame({
   const iframeRef = React.useRef<HTMLIFrameElement>(null)
   const findTrigger = React.useRef<HTMLButtonElement>(null)
   const [finding, setFinding] = React.useState(false)
+  function toggleFind(open: boolean) {
+    setFinding(open)
+    onFindOpenChange?.(open)
+  }
   const [height, setHeight] = React.useState(260)
   const defaultShowRemote = me.data?.preferences?.showRemoteImages === true
   const [showRemote, setShowRemote] = React.useState(defaultShowRemote)
@@ -383,24 +389,16 @@ export function MailHtmlFrame({
 
   return (
     <div className="relative min-w-0">
-      {(toolbarStatus || findQuery !== undefined || (blocked.count > 0 && !showRemote)) && (
-        <div
-          className={cn(
-            "mb-3 flex flex-wrap items-center justify-between gap-2",
-            toolbarStatus && "rounded-lg border border-brand/20 bg-brand-soft/60 px-3 py-2 text-sm"
-          )}
-        >
+      {(toolbarStatus ||
+        toolbarActions ||
+        findQuery !== undefined ||
+        (blocked.count > 0 && !showRemote)) && (
+        <div data-reader-toolbar className="mb-3 flex flex-wrap items-center gap-2 text-sm">
           {toolbarStatus}
-          <div className="flex min-w-0 flex-wrap items-center gap-2">
+          <div className="ml-auto flex min-w-0 flex-wrap items-center justify-end gap-2">
             {toolbarActions}
             {blocked.count > 0 && !showRemote && (
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                onClick={() => setShowRemote(true)}
-                className="h-8 gap-1.5 border-warning-border bg-warning-soft px-2 text-xs text-warning-strong shadow-none hover:border-warning/50 hover:bg-warning-soft hover:text-warning-strong [&_svg]:size-3.5"
-              >
+              <Button type="button" variant="outline" size="sm" onClick={() => setShowRemote(true)}>
                 <ImageOff />
                 {uiText("显示远程图片")}
               </Button>
@@ -412,7 +410,7 @@ export function MailHtmlFrame({
                   initial={findQuery}
                   terms={findTerms}
                   onClose={() => {
-                    setFinding(false)
+                    toggleFind(false)
                     window.requestAnimationFrame(() =>
                       findTrigger.current?.focus({ preventScroll: true })
                     )
@@ -422,12 +420,11 @@ export function MailHtmlFrame({
                 <Button
                   ref={findTrigger}
                   type="button"
-                  variant="ghost"
+                  variant="outline"
                   size="sm"
-                  className="h-8 gap-1.5 border-border/80 bg-card px-2 text-xs text-muted-foreground hover:border-brand/30 hover:bg-brand-soft hover:text-brand-strong [&_svg]:size-3.5"
-                  onClick={() => setFinding(true)}
+                  onClick={() => toggleFind(true)}
                 >
-                  <Search className="size-3.5" />
+                  <Search />
                   {uiText("查找正文")}
                 </Button>
               ))}

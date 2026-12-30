@@ -1,4 +1,4 @@
-import { readerAddressInput } from "./mail-format"
+import { readerAddressInput } from "./compose-address"
 
 type MailtoFields = { subject?: string; text?: string }
 export type ComposeToAddress = (to: string, fields?: MailtoFields) => void

@@ -167,3 +167,37 @@ func TestOpenAPIDeliveryOutboxPreservesEventPairs(t *testing.T) {
 		t.Fatalf("notifications=%d longest key=%d err=%v", count, longest, err)
 	}
 }
+
+func TestOpenAPIDeliveryWebhookQueueSelectionOnTimestampTie(t *testing.T) {
+	a, events := deliveryBatchFixture(t, 4)
+	const first, newest = "entry-000001", "entry-000003"
+	const tiedAt, olderAt = "2026-01-01T00:00:01.000000000Z", "2026-01-01T00:00:00.000000000Z"
+	// The same RFC Message-ID can appear under different send sources.
+	for _, row := range []struct{ id, source, stamp string }{
+		{first, sendSourceWebmail, tiedAt},
+		{"entry-000002", sendSourceSubmission, tiedAt},
+		{newest, sendSourceOpenAPI, tiedAt},
+		{"entry-000004", sendSourceRuleForward, olderAt},
+	} {
+		if _, err := a.db.Exec("UPDATE send_queue SET sent_message_id='sent-1',message_id='<m1@example.test>',source=?,created_at=? WHERE id=?", row.source, row.stamp, row.id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	events = events[:3]
+	events[0].QueueID, events[0].MessageID = "", "sent-1"
+	events[1].QueueID, events[1].RFCMessageID = "", "<m1@example.test>"
+	events[2].QueueID = first
+	reads := countMailQueries(t, a)
+	if got := submitDeliveryBatch(t, a, events, 200); got.Accepted != len(events) {
+		t.Fatalf("accepted %d events, want %d", got.Accepted, len(events))
+	}
+	if got := reads.Load(); got != 3 {
+		t.Errorf("delivery webhook made %d reads, want one queue prefetch and two fallback lookups", got)
+	}
+	for i, want := range []string{newest, newest, first} {
+		var got string
+		if err := a.db.QueryRow("SELECT queue_id FROM delivery_events WHERE provider=? AND external_id=?", events[i].Provider, events[i].ID).Scan(&got); err != nil || got != want {
+			t.Errorf("event %d: queue %q, want %q, error %v", i, got, want, err)
+		}
+	}
+}

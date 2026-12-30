@@ -66,9 +66,6 @@ type adminListParams struct {
 	limit, offset int
 }
 
-// Use a non-backslash escape for MySQL with either string literal mode.
-var adminLikeEscape = strings.NewReplacer("!", "!!", "%", "!%", "_", "!_")
-
 func parseAdminListFilters(r *http.Request, filters ...string) (adminListParams, error) {
 	var p adminListParams
 	q, err := url.ParseQuery(r.URL.RawQuery)
@@ -85,7 +82,7 @@ func parseAdminListFilters(r *http.Request, filters ...string) (adminListParams,
 		if len([]rune(raw)) > 254 {
 			return p, errors.New("invalid search query")
 		}
-		p.like = "%" + adminLikeEscape.Replace(strings.ToLower(raw)) + "%"
+		p.like = "%" + escapeLike(strings.ToLower(raw)) + "%"
 	}
 	return p, nil
 }
@@ -1888,7 +1885,8 @@ func (a *App) updateMailbox(w http.ResponseWriter, r *http.Request, openAPI bool
 	}
 	// 只有换归属时才要求新主人处于启用状态。主人被停用后，超管仍要能改这个
 	// 邮箱的显示名/配额/状态；以前无条件拒绝，连改名都返回 400。
-	if userID != existingMailbox.UserID {
+	transferring := userID != existingMailbox.UserID
+	if transferring {
 		var disabled int
 		if err := a.db.QueryRowContext(r.Context(), `SELECT disabled FROM users WHERE id=?`, userID).Scan(&disabled); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
@@ -1906,15 +1904,15 @@ func (a *App) updateMailbox(w http.ResponseWriter, r *http.Request, openAPI bool
 	if !a.adminTargetGuard(w, r, existingMailbox.UserID) {
 		return
 	}
-	if userID != existingMailbox.UserID && !a.canAdministerTarget(r, userID) {
+	if transferring && !a.canAdministerTarget(r, userID) {
 		respondError(w, http.StatusForbidden, "cannot manage an account with permissions you do not hold")
 		return
 	}
-	if userID != existingMailbox.UserID && !a.mailboxReassignAllowed(r, existingMailbox.UserID, userID) {
+	if transferring && !a.mailboxReassignAllowed(r, existingMailbox.UserID, userID) {
 		respondError(w, http.StatusForbidden, "cannot reassign this mailbox")
 		return
 	}
-	changesTarget := (status != nil && *status != "active") || userID != existingMailbox.UserID
+	changesTarget := (status != nil && *status != "active") || transferring
 	if changesTarget {
 		if err := a.collectionTargetInUse(r.Context(), "mailbox", id); err != nil {
 			respondCollectionGuardError(w, err)
@@ -1936,7 +1934,7 @@ func (a *App) updateMailbox(w http.ResponseWriter, r *http.Request, openAPI bool
 	// Omitted values may have changed since validation on another instance.
 	query := `UPDATE mailboxes SET display_name=COALESCE(?,display_name),quota_mb=COALESCE(?,quota_mb),status=COALESCE(?,status),updated_at=?`
 	args := []any{displayName, req.QuotaMB, status, stamp}
-	if userID != existingMailbox.UserID {
+	if transferring {
 		// 新主人要能立刻用这个地址认证：mailboxes.password_hash 必须和
 		// 新主人的登录口令一致。以前写 randomToken() 会把新旧主人都锁在门外。
 		var ownerHash string
@@ -1995,30 +1993,36 @@ func (a *App) updateMailbox(w http.ResponseWriter, r *http.Request, openAPI bool
 			return
 		}
 	}
+	// 在事务内读回响应。转移还要确认新主人已启用、口令一致且旧授权已清理。
+	const updatedMailbox = openAPIMailboxesSelect + " WHERE mb.id=? AND mb.user_id=?"
+	readback := updatedMailbox
 	var detached detachedMailboxFiles
-	if userID != existingMailbox.UserID {
+	if transferring {
 		detached, err = a.detachMailboxOwnerArtifactsTx(r.Context(), tx, id, stamp)
 		if err != nil {
 			respondError(w, http.StatusInternalServerError, "failed to detach mailbox owner artifacts")
 			return
 		}
+		readback = updatedMailbox + ` AND u.disabled=0 AND mb.password_hash=u.password_hash
+			AND NOT EXISTS (SELECT 1 FROM external_imap_accounts WHERE mailbox_id=mb.id)
+			AND NOT EXISTS (SELECT 1 FROM mailbox_shares WHERE mailbox_id=mb.id AND revoked_at IS NULL)
+			AND NOT EXISTS (SELECT 1 FROM scheduled_sends WHERE mailbox_id=mb.id AND status IN ('pending','failed'))`
+	}
+	m, err := scanMailbox(tx.QueryRowContext(r.Context(), readback, id, userID))
+	if err != nil ||
+		(displayName != nil && m.DisplayName != *displayName) ||
+		(req.QuotaMB != nil && m.QuotaMB != *req.QuotaMB) ||
+		(status != nil && m.Status != *status) {
+		respondError(w, http.StatusInternalServerError, "failed to verify mailbox update")
+		return
 	}
 	if err := tx.Commit(); err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to update mailbox")
 		return
 	}
-	m, err := a.mailboxByID(r.Context(), id)
 	a.collectionMu.Unlock()
 	collectionLocked = false
 	a.removeDetachedMailboxFiles(detached)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			respondError(w, http.StatusNotFound, "mailbox not found")
-		} else {
-			respondError(w, http.StatusInternalServerError, "failed to load mailbox")
-		}
-		return
-	}
 	respondJSON(w, http.StatusOK, m)
 }
 
@@ -2224,8 +2228,6 @@ func adminMessageFolderIDs(ctx context.Context, tx *sql.Tx, mailboxID, folder st
 	return ids, nil
 }
 
-// apiMessageSearchLike also checks SQLite's pattern limit after escaping with '!'.
-// validateMessageSearchQuery checks the webmail pattern, which escapes backslashes.
 func apiMessageSearchLike(q string) (string, error) {
 	if err := validateMessageSearchQuery(q); err != nil {
 		return "", err
@@ -2235,7 +2237,7 @@ func apiMessageSearchLike(q string) (string, error) {
 
 func apiMessageSearchLikePattern(literal string) (string, error) {
 	const maxPatternBytes = 50000 // SQLite LIKE pattern limit, including wildcards.
-	pattern := "%" + adminLikeEscape.Replace(literal) + "%"
+	pattern := "%" + escapeLike(literal) + "%"
 	if len(pattern) > maxPatternBytes {
 		return "", errSearchPatternTooLong
 	}
@@ -2463,8 +2465,8 @@ func (a *App) handleAdminSendAudit(w http.ResponseWriter, r *http.Request) {
 	where := []string{"1=1"}
 	args := []any{}
 	queueID := strings.TrimSpace(q.Get("queueId"))
-	if queueID != "" {
-		if len(queueID) > 64 || validateDisplayText(queueID, 64, false) != nil {
+	if q.Has("queueId") {
+		if queueID == "" || len(queueID) > 64 || validateDisplayText(queueID, 64, false) != nil {
 			badRequest(w, errors.New("invalid queueId"))
 			return
 		}
@@ -2510,7 +2512,7 @@ func (a *App) handleAdminSendAudit(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		where = append(where, "LOWER(sae.error) LIKE LOWER(?) ESCAPE '!'")
-		args = append(args, "%"+adminLikeEscape.Replace(term)+"%")
+		args = append(args, "%"+escapeLike(term)+"%")
 	}
 	// Match the domains recorded on the event, even if the mailbox or queue
 	// no longer exists. The @ and closing delimiter exclude lookalike names
@@ -2551,56 +2553,13 @@ func (a *App) handleAdminSendAudit(w http.ResponseWriter, r *http.Request) {
 		}
 		// recordSendAudit stores canonical JSON. Include both string delimiters
 		// so a suffix of a different address cannot match. Escape LIKE wildcards.
-		token := adminLikeEscape.Replace(jsonEncode(recipient))
+		token := escapeLike(jsonEncode(recipient))
 		where = append(where, "LOWER(sae.recipients_json) LIKE ? ESCAPE '!'")
 		args = append(args, "%"+token+"%")
 	}
 	if mailboxID != "" && mailboxID != "all" {
 		where = append(where, "sae.mailbox_id=?")
 		args = append(args, mailboxID)
-	}
-	// Keep historical lookups independent of the current queue, which may
-	// already be purged or have moved on to another status.
-	if q.Has("queueId") {
-		if queueID == "" || len(queueID) > 64 {
-			badRequest(w, errors.New("invalid queueId"))
-			return
-		}
-		where = append(where, "sae.queue_id=?")
-		args = append(args, queueID)
-	}
-	source := strings.TrimSpace(q.Get("source"))
-	status := strings.TrimSpace(q.Get("status"))
-	switch source {
-	case "", "all":
-	case sendSourceRuleForward:
-		// Rule forwarding queues may carry a per-rule suffix.
-		where = append(where, "(sae.source=? OR SUBSTR(sae.source,1,?)=?)")
-		args = append(args, source, len(source)+1, source+":")
-	case sendSourceWebmail, sendSourceSubmission, sendSourceOpenAPI, sendSourceForwardVerification, "unknown":
-		where = append(where, "sae.source=?")
-		args = append(args, source)
-	default:
-		badRequest(w, errors.New("invalid audit source"))
-		return
-	}
-	if status != "" && status != "all" {
-		if !validSendQueueStatus(status) {
-			badRequest(w, errors.New("invalid audit status"))
-			return
-		}
-		where = append(where, "sae.status=?")
-		args = append(args, status)
-	}
-	switch q.Get("hasError") {
-	case "":
-	case "true":
-		where = append(where, "sae.error<>''")
-	case "false":
-		where = append(where, "sae.error=''")
-	default:
-		badRequest(w, errors.New("hasError must be true or false"))
-		return
 	}
 	if messageID != "" {
 		where = append(where, adminAuditMessageFilter)
@@ -2658,25 +2617,38 @@ func (a *App) handleAdminSendAudit(w http.ResponseWriter, r *http.Request) {
 		where = append(where, "sae.created_at<=?", "("+stamp+",sae.id) < (?,?)")
 		args = append(args, bound[:19]+"Z", bound, cursorID)
 	}
-	// 跨秒顺序与原索引一致。先用索引找出本页多取一条时的最后一秒，
-	// 再对包含该整秒的候选行精排，避免每页都排序全部审计记录。
-	// Exact queue and message lookups typically yield only a few events.
-	// Avoid a second scan for a boundary, especially for joined message IDs.
-	if messageID == "" && queueID == "" {
-		boundary := "SELECT SUBSTR(sae.created_at,1,19) FROM send_audit_events sae WHERE " + strings.Join(where, " AND ") + " ORDER BY sae.created_at DESC,sae.id DESC LIMIT 1 OFFSET ?"
-		where = append(where, "sae.created_at>=COALESCE(("+boundary+"),'')")
-		args = append(args, args...)
-		args = append(args, offset+limit)
-	}
-	args = append(args, limit+1)
-
-	// Sort only keys, then fetch the page and its display joins. The time
-	// index covers unfiltered candidates even for a large same-second burst.
-	page := `SELECT sae.id,` + stamp + ` AS sort_time FROM send_audit_events sae
-  WHERE ` + strings.Join(where, " AND ") + ` ORDER BY sort_time DESC,sae.id DESC LIMIT ?`
-	if offset > 0 {
-		page += " OFFSET ?"
-		args = append(args, offset)
+	// Raw UTC timestamps agree across seconds, but not within one second.
+	// Keep the extra row for the continuation cursor inside the sort window.
+	var page string
+	sqlite := a.config().DBDriver == databaseDriverSQLite
+	if sqlite && offset > limit && len(where) == 1 {
+		// Take just the two second boundaries from a covering-index page. All
+		// rows strictly newer than that window can be skipped before normalizing
+		// timestamps. An out-of-range offset produces NULL bounds and no rows.
+		page = `WITH bounds AS MATERIALIZED (
+    SELECT SUBSTR(MIN(created_at),1,19) AS lo, SUBSTR(MAX(created_at),1,19)||'Z' AS hi
+    FROM (SELECT created_at FROM send_audit_events ORDER BY created_at DESC,id DESC LIMIT ? OFFSET ?)
+  ) SELECT sae.id,` + stamp + ` AS sort_time FROM send_audit_events sae
+    WHERE sae.created_at BETWEEN (SELECT lo FROM bounds) AND (SELECT hi FROM bounds)
+    ORDER BY sort_time DESC,sae.id DESC LIMIT ? OFFSET
+    (? - (SELECT COUNT(*) FROM send_audit_events WHERE created_at>(SELECT hi FROM bounds)))`
+		args = []any{limit + 1, offset, limit + 1, offset}
+	} else {
+		// The SQLite queue index covers both the probe and the exact sort.
+		// Avoid duplicating the joined Message-ID filter in the boundary probe.
+		if messageID == "" && (queueID == "" || sqlite) {
+			boundary := "SELECT SUBSTR(sae.created_at,1,19) FROM send_audit_events sae WHERE " + strings.Join(where, " AND ") + " ORDER BY sae.created_at DESC,sae.id DESC LIMIT 1 OFFSET ?"
+			where = append(where, "sae.created_at>=COALESCE(("+boundary+"),'')")
+			args = append(args, args...)
+			args = append(args, offset+limit)
+		}
+		page = `SELECT sae.id,` + stamp + ` AS sort_time FROM send_audit_events sae
+    WHERE ` + strings.Join(where, " AND ") + ` ORDER BY sort_time DESC,sae.id DESC LIMIT ?`
+		args = append(args, limit+1)
+		if offset > 0 {
+			page += " OFFSET ?"
+			args = append(args, offset)
+		}
 	}
 	query := `SELECT sae.id,sae.queue_id,sae.mailbox_id,COALESCE(mb.address,''),sae.sent_message_id,COALESCE(sq.message_id,m.message_id,''),sae.source,sae.event,sae.status,sae.mail_from,sae.header_from,sae.recipients_json,sae.error,sae.created_at
   FROM (` + page + `) p JOIN send_audit_events sae ON sae.id=p.id
@@ -3084,14 +3056,10 @@ func splitCSV(s string) []string {
 }
 
 func (a *App) mailboxByID(ctx context.Context, id string) (*Mailbox, error) {
-	row := a.db.QueryRowContext(ctx, `SELECT mb.id,mb.user_id,u.email,mb.domain_id,mb.local_part,mb.address,mb.display_name,mb.quota_mb,mb.status,mb.created_at
-		FROM mailboxes mb JOIN users u ON u.id=mb.user_id WHERE mb.id=?`, id)
-	var m Mailbox
-	var created string
-	if err := row.Scan(&m.ID, &m.UserID, &m.UserEmail, &m.DomainID, &m.LocalPart, &m.Address, &m.DisplayName, &m.QuotaMB, &m.Status, &created); err != nil {
+	m, err := scanMailbox(a.db.QueryRowContext(ctx, openAPIMailboxesSelect+" WHERE mb.id=?", id))
+	if err != nil {
 		return nil, err
 	}
-	m.CreatedAt = parseTime(created)
 	return &m, nil
 }
 
@@ -3235,8 +3203,17 @@ func (a *App) detachMailboxOwnerArtifactsTx(ctx context.Context, tx *sql.Tx, mai
 	// Only delete the messages whose files we collected. Bound the number of SQL parameters.
 	for batch := range slices.Chunk(ids, 500) {
 		params := strings.TrimSuffix(strings.Repeat("?,", len(batch)), ",")
-		if _, err := tx.ExecContext(ctx, `DELETE FROM messages WHERE mailbox_id=? AND id IN (`+params+`)`, append([]any{mailboxID}, batch...)...); err != nil {
+		deleted, err := tx.ExecContext(ctx, `DELETE FROM messages WHERE mailbox_id=? AND id IN (`+params+`)`, append([]any{mailboxID}, batch...)...)
+		if err != nil {
 			return files, err
+		}
+		// 删除外部账号会级联清掉映射，此后无法再识别漏删的导入件。
+		n, err := deleted.RowsAffected()
+		if err != nil {
+			return files, err
+		}
+		if n != int64(len(batch)) {
+			return files, fmt.Errorf("detached %d of %d imported messages", n, len(batch))
 		}
 	}
 	// Use the mirror mappings before account deletion cascades to folder states.

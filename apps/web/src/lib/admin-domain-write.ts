@@ -1,5 +1,6 @@
+import { adminApi } from "./admin-api"
 import type { QueryClient } from "@tanstack/react-query"
-import { api, type Domain } from "./api"
+import type { Domain } from "./api-types"
 import { domainListState, refreshDomains } from "./admin-cache"
 import { authSessionGeneration } from "./auth-session"
 import { ApiError } from "./ui-errors"
@@ -23,7 +24,7 @@ export function domainWriteOptions(client: QueryClient) {
         const name = change.name.trim().toLowerCase().replace(/\.$/, "")
         if (!name || name.length > 253 || name.split(".").some((part) => !part || part.length > 63))
           throw new ApiError(400, "域名过长或格式无效（总长不超过 253，每段不超过 63 个字符）")
-        const result = await api.createDomain(name)
+        const result = await adminApi.createDomain(name)
         if (
           typeof result?.id !== "string" ||
           !result.id.trim() ||
@@ -38,11 +39,11 @@ export function domainWriteOptions(client: QueryClient) {
       if (!current || current.name !== domain.name || current.status !== domain.status)
         throw new ApiError(409, "域名状态已变化，请刷新后重试")
       if (change.kind === "delete") {
-        const result = await api.deleteDomain(domain.id)
+        const result = await adminApi.deleteDomain(domain.id)
         if (result?.ok !== true) throw new ApiError(0, "响应内容格式错误")
         return domain
       }
-      const result = await api.updateDomain(domain.id, { status: change.status })
+      const result = await adminApi.updateDomain(domain.id, { status: change.status })
       if (
         result?.id !== domain.id ||
         result.name !== domain.name ||

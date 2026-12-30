@@ -378,32 +378,169 @@ func TestInlineImageMigrationKeepsBodyWhenNoAttachmentRows(t *testing.T) {
 	}
 }
 
-// Maildir 根目录本身读不到时才是挂载未就绪，此时不能写 marker，等下一次启动重试。
-func TestInlineImageMigrationDefersWhenMaildirRootUnavailable(t *testing.T) {
-	a, ctx, mailboxID := invariantFixture(t)
-	messageID, _, _ := insertInboxMessage(t, a, ctx, mailboxID, "<deferred-root@example.test>", true)
-	if _, err := a.db.ExecContext(ctx, `UPDATE messages SET has_attachments=1,body_html='<html><body><img alt="logo"></body></html>' WHERE id=?`, messageID); err != nil {
-		t.Fatal(err)
+func TestInlineImageMigrationAttachmentReads(t *testing.T) {
+	const legacy = "<p>legacy</p>"
+	const cid = "logo@example.test"
+	const image = `<img src="cid:logo@example.test" alt="logo">`
+	// The related root identifies the HTML itself. The image part may have
+	// lost its CID even when the database still holds a valid mapping.
+	root := strings.Replace(inlineImageRawMail, "Content-ID: <"+cid+">\n", "", 1)
+	root = strings.Replace(root, "Content-Type: text/html", "Content-ID: <root@example.test>\nContent-Type: text/html", 1)
+	for _, tc := range []struct {
+		name, raw, storedCID, wantCID string
+		messages, reads               int
+		restoreBody                   bool
+	}{
+		{"rootOnly", strings.Replace(root, image, "cid:logo@example.test", 1), "", "", 10, 2, false},
+		{"storedMapping", root, cid, cid, 1, 3, true},
+		{"missingMapping", root, "", "", 1, 3, false},
+		{"attachmentOnly", strings.Replace(inlineImageRawMail, image, "", 1), "", cid, 1, 3, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, ctx, mailbox := invariantFixture(t)
+			stopTestWorkers(a)
+			_, parts, err := a.parseMaildirMessage([]byte(tc.raw), "")
+			if err != nil || len(parts) != 1 {
+				t.Fatalf("MIME fixture: parts=%d err=%v", len(parts), err)
+			}
+			parts[0].ContentID = tc.storedCID
+			var ids []string
+			for range tc.messages {
+				id, _, _ := insertInboxMessage(t, a, ctx, mailbox, "<"+newID("cid")+"@example.test>", true)
+				ids = append(ids, id)
+				if err := os.WriteFile(trackedRawPath(t, a, id), []byte(tc.raw), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := a.storeAttachmentWithDB(ctx, a.db, id, parts[0]); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := a.db.ExecContext(ctx, "UPDATE messages SET has_attachments=1,body_html=? WHERE id=?", legacy, id); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := a.db.ExecContext(ctx, "DELETE FROM system_settings WHERE key=?", inlineImageMigrationMarker); err != nil {
+				t.Fatal(err)
+			}
+			reads := countMailQueries(t, a)
+			if err := a.migrateInlineImageContentIDs(ctx); err != nil {
+				t.Fatal(err)
+			}
+			// Marker and candidate list, then only the required attachment reads.
+			if got := reads.Load(); got != int64(tc.reads) {
+				t.Errorf("%d messages: got %d reads, want %d", tc.messages, got, tc.reads)
+			}
+			for _, id := range ids {
+				var body, mapping string
+				if err := a.db.QueryRowContext(ctx, `SELECT m.body_html,a.content_id FROM messages m
+					JOIN attachments a ON a.message_id=m.id WHERE m.id=?`, id).Scan(&body, &mapping); err != nil {
+					t.Fatal(err)
+				}
+				if mapping != tc.wantCID || (tc.restoreBody && !strings.Contains(body, `src="cid:`+cid+`"`)) || (!tc.restoreBody && body != legacy) {
+					t.Errorf("unexpected migration result: body=%q CID=%q", body, mapping)
+				}
+			}
+			reads.Store(0)
+			if err := a.migrateInlineImageContentIDs(ctx); err != nil || reads.Load() != 1 {
+				t.Errorf("expected only marker read on replay, got %d reads, err=%v", reads.Load(), err)
+			}
+		})
 	}
-	root := a.config().MaildirRoot
-	moved := root + ".off"
-	if err := os.Rename(root, moved); err != nil {
-		t.Fatalf("move maildir root: %v", err)
-	}
-	defer os.Rename(moved, root)
-	if _, err := a.db.ExecContext(ctx, `DELETE FROM system_settings WHERE key=?`, inlineImageMigrationMarker); err != nil {
-		t.Fatal(err)
-	}
+}
 
-	if err := a.migrateInlineImageContentIDs(ctx); err != nil {
-		t.Fatalf("migration: %v", err)
-	}
-	var markerRows int
-	if err := a.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM system_settings WHERE key=?`, inlineImageMigrationMarker).Scan(&markerRows); err != nil {
-		t.Fatal(err)
-	}
-	if markerRows != 0 {
-		t.Fatalf("marker written while the maildir root was unavailable")
+func TestInlineImageMigrationDefersWhenMaildirRootUnavailable(t *testing.T) {
+	const legacy = `<p>Legacy image</p><img alt="logo">`
+	const cid = "logo@example.test"
+	for _, state := range []string{"missing", "regular-file", "replaced-during-migration"} {
+		t.Run(state, func(t *testing.T) {
+			a, ctx, mailboxID := invariantFixture(t)
+			stopTestWorkers(a)
+			id, _, _ := insertInboxMessage(t, a, ctx, mailboxID, "<deferred-root@example.test>", true)
+			raw := []byte(inlineImageRawMail)
+			if err := os.WriteFile(trackedRawPath(t, a, id), raw, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			_, parts, err := a.parseMaildirMessage(raw, "")
+			if err != nil || len(parts) != 1 || parts[0].ContentID != cid {
+				t.Fatalf("unexpected MIME fixture, parts=%d err=%v", len(parts), err)
+			}
+			parts[0].ContentID = ""
+			if _, err := a.storeAttachmentWithDB(ctx, a.db, id, parts[0]); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := a.db.ExecContext(ctx, `UPDATE messages SET has_attachments=1,body_html=? WHERE id=?`, legacy, id); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := a.db.ExecContext(ctx, `DELETE FROM system_settings WHERE key=?`, inlineImageMigrationMarker); err != nil {
+				t.Fatal(err)
+			}
+
+			root := a.config().MaildirRoot
+			moved := filepath.Join(t.TempDir(), "offline")
+			firstRun := a
+			if state == "replaced-during-migration" {
+				// 原件已读取，正文事务即将开始。即使新挂载点也是目录，
+				// 也不能让旧目录的修复结果阻止下一次启动重试。
+				firstRun = interleaveBeforeTransaction(t, a, func() {
+					if err := os.Rename(root, moved); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Mkdir(root, 0o700); err != nil {
+						t.Fatal(err)
+					}
+				})
+				firstRun.policy = a.policy
+			} else {
+				if err := os.Rename(root, moved); err != nil {
+					t.Fatal(err)
+				}
+				if state == "regular-file" {
+					if err := os.WriteFile(root, nil, 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			readImageState := func() (body, mapping string) {
+				t.Helper()
+				if err := a.db.QueryRowContext(ctx, `SELECT body_html,COALESCE(content_id,'') FROM messages m
+					JOIN attachments a ON a.message_id=m.id WHERE m.id=?`, id).Scan(&body, &mapping); err != nil {
+					t.Fatal(err)
+				}
+				return body, mapping
+			}
+			if err := firstRun.migrateInlineImageContentIDs(ctx); err != nil {
+				t.Fatal(err)
+			}
+			var markerRows int
+			if err := a.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM system_settings WHERE key=?`, inlineImageMigrationMarker).Scan(&markerRows); err != nil {
+				t.Fatal(err)
+			}
+			if markerRows != 0 {
+				t.Errorf("wrote %d completion markers with an unavailable Maildir root", markerRows)
+			}
+			if state != "replaced-during-migration" {
+				if body, mapping := readImageState(); body != legacy || mapping != "" {
+					t.Errorf("changed legacy message with an unavailable root: body=%q CID=%q", body, mapping)
+				}
+			}
+			if state != "missing" {
+				if err := os.Remove(root); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.Rename(moved, root); err != nil {
+				t.Fatal(err)
+			}
+			if err := a.migrateInlineImageContentIDs(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if body, mapping := readImageState(); !strings.Contains(body, `src="cid:`+cid+`"`) || mapping != cid {
+				t.Errorf("retry did not restore image: body=%q CID=%q", body, mapping)
+			}
+			var marker string
+			if err := a.db.QueryRowContext(ctx, `SELECT value FROM system_settings WHERE key=?`, inlineImageMigrationMarker).Scan(&marker); err != nil || marker != "v1" {
+				t.Errorf("marker after retry=%q err=%v", marker, err)
+			}
+		})
 	}
 }
 

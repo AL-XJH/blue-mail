@@ -21,6 +21,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu"
 import { Input } from "@/components/ui/input"
+import { useSingleKeys } from "@/lib/keyboard-shortcuts"
 import { uiText } from "@/lib/language"
 import {
   availableMailFilters,
@@ -68,6 +69,8 @@ export const MailListSearch = React.memo(function MailListSearch({
     }
 )) {
   const query = React.useSyncExternalStore(search.subscribe, search.getEditingInput)
+  const composing = React.useSyncExternalStore(search.subscribe, search.isComposing)
+  const singleKeys = useSingleKeys()
   // 切换布局可能直接卸载输入框，浏览器不会再触发 compositionend。
   React.useEffect(() => search.cancelComposition, [search])
   const trigger = React.useRef<HTMLButtonElement>(null)
@@ -98,12 +101,15 @@ export const MailListSearch = React.memo(function MailListSearch({
         <Input
           ref={inputRef}
           data-mail-search
+          data-composing={composing || undefined}
           aria-keyshortcuts={
-            attachmentsStoredLocally ? "/ ArrowDown Control+Enter Meta+Enter" : "/ ArrowDown"
+            (singleKeys ? "/ " : "") +
+            (attachmentsStoredLocally ? "ArrowDown Control+Enter Meta+Enter" : "ArrowDown")
           }
           aria-busy={pending}
-          title={uiText("按 ↓ 聚焦首封邮件，列表中按 / 返回搜索")}
-
+          title={uiText(
+            singleKeys ? "按 ↓ 聚焦首封邮件，列表中按 / 返回搜索" : "按 ↓ 聚焦首封邮件"
+          )}
           value={query}
           enterKeyHint="search"
           onCompositionStart={(event) => search.setComposition(event.currentTarget.value)}
@@ -166,10 +172,11 @@ export const MailListSearch = React.memo(function MailListSearch({
             "h-9 min-w-0 text-ellipsis bg-muted/40 shadow-none hover:border-brand/45 focus-visible:bg-card focus-visible:border-brand focus-visible:ring-brand/30",
             query && "border-brand/40 bg-card",
             compact ? "pl-8" : "pl-9",
-            query ? "pr-9" : "pr-2 @min-[20rem]/search:pr-8"
+            query ? "pr-9" : "pr-2",
+            !query && singleKeys && "@min-[20rem]/search:pr-8"
           )}
         />
-        {!query && (
+        {!query && singleKeys && (
           <kbd
             aria-hidden="true"
             className="pointer-events-none absolute inset-y-0 right-2 my-auto hidden size-5 place-items-center rounded border bg-muted font-sans text-xs text-muted-foreground group-focus-within:hidden @min-[20rem]/search:grid"

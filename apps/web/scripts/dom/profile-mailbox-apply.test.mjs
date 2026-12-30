@@ -10,6 +10,7 @@ import { MemoryRouter } from "react-router-dom"
 Object.defineProperty(globalThis, "localStorage", { value: window.localStorage })
 globalThis.FormData = window.FormData
 window.matchMedia = () => Object.assign(new window.EventTarget(), { matches: true })
+const { authApi } = await import("@/lib/auth-api")
 const { ProfilePage } = await import("@/pages/profile")
 const { api } = await import("@/lib/api")
 
@@ -25,7 +26,7 @@ test("an offline mailbox application fails immediately and is never replayed on 
     client.clear()
     onlineManager.setOnline(true)
   })
-  t.mock.method(api, "me", async () => ({
+  t.mock.method(authApi, "me", async () => ({
     user: {
       id: "u",
       role: "user",
@@ -35,7 +36,7 @@ test("an offline mailbox application fails immediately and is never replayed on 
       limits: {},
     },
   }))
-  t.mock.method(api, "publicSettings", async () => ({}))
+  t.mock.method(authApi, "publicSettings", async () => ({}))
   t.mock.method(api, "mailboxApplyOptions", async () => ({
     enabled: true,
     domains: [{ id: "domain", name: "example.org" }],

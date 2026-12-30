@@ -602,8 +602,15 @@ func TestLinuxDoBoundLoginQueries(t *testing.T) {
 	if redirectResult(t, w) != "success" || len(w.Result().Cookies()) != 1 {
 		t.Fatal("bound login failed")
 	}
-	// Identity and account lookup, then independent locks on the user and binding.
-	if counts.reads != 3 || counts.writes != 2 {
+	// Three login reads plus two reads for the audit actor and grants.
+	// The identity refresh and session insert are followed by audit schema
+	// initialization and the audit insert.
+	if counts.reads != 5 || counts.writes != 4 {
 		t.Fatalf("bound sign-in SQL: %+v", *counts)
+	}
+	var audits int
+	if err := a.db.QueryRow("SELECT COUNT(*) FROM admin_audit_logs WHERE actor_id=? AND action=? AND source=?",
+		"target", "auth.login", "linuxdo").Scan(&audits); err != nil || audits != 1 {
+		t.Fatalf("bound sign-in audit rows=%d err=%v", audits, err)
 	}
 }

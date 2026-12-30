@@ -58,8 +58,6 @@ export function Empty({
   )
 }
 
-export { PaginationBar } from "@/components/ui/pagination-bar"
-
 export function ListSkeleton({ text = "加载中..." }: { text?: string }) {
   return (
     <div

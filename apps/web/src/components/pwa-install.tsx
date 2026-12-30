@@ -1,6 +1,7 @@
 import * as React from "react"
 import { X } from "lucide-react"
 import { Button } from "@/components/ui/button"
+import { observeResume } from "@/lib/observe-resume"
 
 type InstallEvent = Event & {
   prompt: () => Promise<void>
@@ -12,18 +13,35 @@ type InstallDialog = { replacement: InstallEvent | null }
 const remindAfterKey = "blue-mail:pwa-remind-after"
 const week = 7 * 24 * 60 * 60 * 1000
 
-function snoozed() {
+function activeReminder(current = 0) {
+  let next = current
   try {
-    return Number(window.localStorage.getItem(remindAfterKey)) > Date.now()
+    const stored = Number(window.localStorage.getItem(remindAfterKey))
+    if (Number.isFinite(stored) && stored > next) next = stored
   } catch {
-    return false
+    // 存储不可用时保留本页设置的截止时间。
   }
+  return next > Date.now() ? next : 0
 }
 
 export function PwaInstall({ online }: { online: boolean }) {
   const [offer, setOffer] = React.useState<InstallEvent | "ios" | "error" | null>(null)
   const closed = React.useRef(false)
   const prompting = React.useRef<InstallDialog | null>(null)
+  const [until, setUntil] = React.useState(activeReminder)
+
+  // 暂停只隐藏入口。未使用的邀请留到期满，仍需用户亲自点击。
+  React.useEffect(() => {
+    if (!until) return
+    let timer: number
+    function expire() {
+      const remaining = until - Date.now()
+      if (remaining > 0) timer = window.setTimeout(expire, Math.min(remaining, week))
+      else setUntil(activeReminder)
+    }
+    expire()
+    return () => window.clearTimeout(timer)
+  }, [until])
 
   function close() {
     closed.current = true
@@ -32,9 +50,11 @@ export function PwaInstall({ online }: { online: boolean }) {
   }
 
   function dismiss() {
-    close()
+    const next = Date.now() + week
+    setUntil(next)
+    if (offer === "error") setOffer(null)
     try {
-      window.localStorage.setItem(remindAfterKey, String(Date.now() + week))
+      window.localStorage.setItem(remindAfterKey, String(next))
     } catch {
       // 禁用存储时仍在当前页面生效。
     }
@@ -45,21 +65,21 @@ export function PwaInstall({ online }: { online: boolean }) {
     const navigator = window.navigator as Navigator & { standalone?: boolean }
     if (display?.matches || navigator.standalone) return
     // iOS Safari 不派发 beforeinstallprompt，只在浏览器中给出手动入口。
-    if (navigator.standalone === false && navigator.userAgent.includes("Safari") && !snoozed())
-      setOffer("ios")
+    if (navigator.standalone === false && navigator.userAgent.includes("Safari")) setOffer("ios")
     function receive(event: Event) {
       const invitation = event as InstallEvent
       if (typeof invitation.prompt !== "function") return
       // 暂停提醒期间仍需拦截浏览器默认提示。
       event.preventDefault()
-      if (closed.current || snoozed()) return
+      if (closed.current) return
+      refresh()
       // 旧弹窗失败前浏览器可能已派发新事件。保留最后一次，仍需用户重新点击。
       if (prompting.current) prompting.current.replacement = invitation
       else setOffer(invitation)
     }
     function refresh() {
       if (display?.matches || navigator.standalone) close()
-      else if (snoozed()) setOffer(null)
+      else setUntil(activeReminder)
     }
     function storageChanged(event: StorageEvent) {
       if (event.key === remindAfterKey) refresh()
@@ -67,41 +87,42 @@ export function PwaInstall({ online }: { online: boolean }) {
     window.addEventListener("beforeinstallprompt", receive)
     window.addEventListener("appinstalled", close)
     window.addEventListener("storage", storageChanged)
-    window.addEventListener("pageshow", refresh)
-    document.addEventListener("visibilitychange", refresh)
+    const stopObserving = observeResume(refresh)
     display?.addEventListener?.("change", refresh)
     return () => {
       prompting.current = null
       window.removeEventListener("beforeinstallprompt", receive)
       window.removeEventListener("appinstalled", close)
       window.removeEventListener("storage", storageChanged)
-      window.removeEventListener("pageshow", refresh)
-      document.removeEventListener("visibilitychange", refresh)
+      stopObserving()
       display?.removeEventListener?.("change", refresh)
     }
   }, [])
 
   async function install(event: InstallEvent) {
     if (closed.current || prompting.current || !window.navigator.onLine) return
+    if (activeReminder(until)) return setUntil(activeReminder)
     setOffer(null)
-    if (snoozed()) return
     const dialog: InstallDialog = { replacement: null }
     prompting.current = dialog
     try {
       // 每个事件只能用一次，且 prompt 必须在用户点击的同步调用栈内执行。
       await event.prompt()
       const choice = await event.userChoice
-      if (prompting.current !== dialog || snoozed()) return
-      if (choice.outcome === "dismissed") dismiss()
-      else close()
+      if (prompting.current !== dialog) return
+      if (choice.outcome === "accepted") close()
+      else {
+        setOffer(dialog.replacement)
+        dismiss()
+      }
     } catch {
-      if (prompting.current === dialog && !snoozed()) setOffer(dialog.replacement ?? "error")
+      if (prompting.current === dialog) setOffer(dialog.replacement ?? "error")
     } finally {
       if (prompting.current === dialog) prompting.current = null
     }
   }
 
-  if (!offer || !online) return null
+  if (!offer || !online || until) return null
   return (
     <section
       aria-label="安装 LapisMail"

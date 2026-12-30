@@ -6,6 +6,7 @@ import { createRoot } from "react-dom/client"
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
 
 globalThis.DOMParser = window.DOMParser
+const { authApi } = await import("@/lib/auth-api")
 const { MiniAppPage } = await import("@/pages/miniapp")
 const { api } = await import("@/lib/api")
 const button = (text) =>
@@ -34,8 +35,8 @@ test("Mini App replies preserve address boundaries from message headers through 
     isStarred: false,
     replyTo: "、team@example.org",
   }
-  t.mock.method(api, "publicSettings", async () => ({}))
-  t.mock.method(api, "me", async () => ({ user: { id: "u", role: "user", permissions: [] } }))
+  t.mock.method(authApi, "publicSettings", async () => ({}))
+  t.mock.method(authApi, "me", async () => ({ user: { id: "u", role: "user", permissions: [] } }))
   t.mock.method(api, "myMailboxes", async () => ({
     items: [{ id: "box", address: "me@example.org" }],
   }))
@@ -108,7 +109,7 @@ test("Mini App rejects ambiguous rows, repeated cursors and a detail from anothe
     isRead: false,
     isStarred: false,
   }
-  t.mock.method(api, "publicSettings", async () => ({}))
+  t.mock.method(authApi, "publicSettings", async () => ({}))
   t.mock.method(api, "myMailboxes", async () => ({
     items: [{ id: "box", address: "me@example.org" }],
   }))
@@ -143,7 +144,7 @@ test("Mini App protects copy-only drafts, blocks exposed Bcc and verifies all se
     await act(async () => root.unmount())
     client.clear()
   })
-  t.mock.method(api, "publicSettings", async () => ({}))
+  t.mock.method(authApi, "publicSettings", async () => ({}))
   t.mock.method(api, "myMailboxes", async () => ({
     items: [{ id: "box", address: "me@example.org" }],
   }))

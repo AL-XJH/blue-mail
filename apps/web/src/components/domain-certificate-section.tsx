@@ -1,8 +1,8 @@
+import { adminApi } from "@/lib/admin-api"
 import { StartupReady } from "@/components/route-startup"
 import * as React from "react"
 import { useIsMutating, useQuery, useQueryClient } from "@tanstack/react-query"
 import { RefreshCcw } from "lucide-react"
-import { api } from "@/lib/api"
 import { refreshAfterWrite } from "@/lib/query-cache"
 import type {
   DomainACMEChallenge,
@@ -146,7 +146,7 @@ export function DomainCertificateSection() {
   const busy = () => qc.isMutating({ mutationKey: certificateQueryKey }) > 0
   const status = useQuery({
     queryKey: certificateQueryKey,
-    queryFn: api.domainCertificate,
+    queryFn: adminApi.domainCertificate,
     enabled: !!user && canView && !writing,
   })
   const [draft, setDraft] = React.useState<CertificateDraft | null>(null)
@@ -155,7 +155,7 @@ export function DomainCertificateSection() {
   // 独立检测，避免轮询覆盖草稿。反向代理也能通过公网 80 端口提供验证文件。
   const ports = useQuery({
     queryKey: ["admin", "domain-certificate-ports"],
-    queryFn: ({ signal }) => api.domainCertificatePorts(signal),
+    queryFn: ({ signal }) => adminApi.domainCertificatePorts(signal),
     enabled: !!user && canView && !writing && (draft?.source === "acme_dns" || renewViaHttp),
     retry: false,
     refetchInterval: 15000,
@@ -185,7 +185,7 @@ export function DomainCertificateSection() {
   const save = useCredentialMutation({
     mutationKey: certificateQueryKey,
     onMutate: authSessionGeneration,
-    mutationFn: (payload: DomainCertificatePayload) => api.saveDomainCertificate(payload),
+    mutationFn: (payload: DomainCertificatePayload) => adminApi.saveDomainCertificate(payload),
     onSuccess: (next, _, generation) => {
       if (generation !== authSessionGeneration()) return
       publishStatus(next)
@@ -204,7 +204,7 @@ export function DomainCertificateSection() {
   const renew = useCredentialMutation({
     mutationKey: certificateQueryKey,
     onMutate: authSessionGeneration,
-    mutationFn: () => api.renewDomainCertificate(),
+    mutationFn: () => adminApi.renewDomainCertificate(),
     onSuccess: (next, _, generation) => {
       if (generation !== authSessionGeneration()) return
       publishStatus(next)

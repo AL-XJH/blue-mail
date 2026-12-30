@@ -1,6 +1,6 @@
+import { adminApi } from "@/lib/admin-api"
 import { memo, useMemo, useRef, useState, type RefObject } from "react"
 import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
-import { api } from "@/lib/api"
 import { uiText, useLanguage } from "@/lib/language"
 import { ApiError, errorMessage } from "@/lib/ui-errors"
 import { authSessionGeneration } from "@/lib/auth-session"
@@ -20,7 +20,7 @@ import {
 } from "@/components/ui/dialog"
 import { DirectorySelect } from "@/components/ui/directory-select"
 
-type Collection = Awaited<ReturnType<typeof api.domainCollection>>
+type Collection = Awaited<ReturnType<typeof adminApi.domainCollection>>
 type Target = { id: string; address: string }
 
 function sameCollection(a: Collection | undefined, b: Collection) {
@@ -102,7 +102,7 @@ function CollectionEditor({ domainId, saving, onSaved }: EditorProps) {
   const writing = useIsMutating({ mutationKey: ["domain-collection-write", domainId] }) > 0
   const settings = useQuery({
     queryKey: ["domain-collection", domainId],
-    queryFn: () => api.domainCollection(domainId),
+    queryFn: () => adminApi.domainCollection(domainId),
     staleTime: 0,
     refetchOnWindowFocus: false,
   })
@@ -162,7 +162,7 @@ function CollectionForm({
   // 停用时无需下载全站邮箱。重新开启时必须等本次读取成功，不能使用上次打开的候选。
   const directory = useQuery({
     queryKey: targetKey,
-    queryFn: ({ signal }) => api.domainCollectionTargets(signal),
+    queryFn: ({ signal }) => adminApi.domainCollectionTargets(signal),
     enabled,
     staleTime: 0,
     refetchOnWindowFocus: false,
@@ -227,11 +227,11 @@ function CollectionForm({
       }
       checkCurrent()
       // 接口不接受版本号。保存前重新核对服务器上的原目标，防止旧表单覆盖他人修改。
-      const latest = await api.domainCollection(domainId)
+      const latest = await adminApi.domainCollection(domainId)
       const before = checkCurrent()
       if (!sameCollection(latest, reviewed))
         throw new ApiError(409, "统一收件设置已变化，请重新打开后核对")
-      const result = await api.setDomainCollection(domainId, payload)
+      const result = await adminApi.setDomainCollection(domainId, payload)
       return { result, before }
     },
     onSuccess: ({ result, before }, { generation }) => {
@@ -337,12 +337,12 @@ const DeliveryJobs = memo(function DeliveryJobs({ mailboxId }: { mailboxId: stri
   useLanguage()
   const failed = useQuery({
     queryKey: ["local-delivery-jobs", mailboxId, "failed"],
-    queryFn: ({ signal }) => api.localDeliveryJobs(mailboxId, "failed", signal),
+    queryFn: ({ signal }) => adminApi.localDeliveryJobs(mailboxId, "failed", signal),
     staleTime: 0,
   })
   const pending = useQuery({
     queryKey: ["local-delivery-jobs", mailboxId, "pending"],
-    queryFn: ({ signal }) => api.localDeliveryJobs(mailboxId, "pending", signal),
+    queryFn: ({ signal }) => adminApi.localDeliveryJobs(mailboxId, "pending", signal),
     staleTime: 0,
   })
   if (failed.isError || pending.isError)

@@ -81,7 +81,15 @@ func TestLane9MailboxTransferAfterMaildirRename(t *testing.T) {
 				}
 			}
 			transferred := false
-			instance := interleaveBeforeTransaction(t, a, func() {
+			instance := interleaveBeforeEachTransaction(t, a, func() {
+				// 打开邮件先用独立事务读取详情。按实际改名时机触发转移，
+				// 避免把详情读取误当成已读标记的写事务。
+				if transferred {
+					return
+				}
+				if _, err := os.Stat(target); os.IsNotExist(err) {
+					return
+				}
 				checkFiles(target, original.RawPath)
 				if code := admin.do("POST", "/api/admin/mailboxes/"+box.ID, map[string]string{"userId": primary.UserID}, nil); code != http.StatusOK {
 					t.Fatalf("transfer code=%d", code)

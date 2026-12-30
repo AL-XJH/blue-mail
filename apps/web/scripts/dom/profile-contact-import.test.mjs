@@ -1,6 +1,7 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
 import { button, click } from "./setup.mjs"
+const { authApi } = await import("@/lib/auth-api")
 const { readContactFile } = await import("@/lib/profile-contact-import")
 const { contactsToVCard } = await import("@/lib/contact-vcard")
 const file = (text) => new File([text], "contacts.vcf")
@@ -68,7 +69,6 @@ import { MemoryRouter } from "react-router-dom"
 Object.defineProperty(globalThis, "localStorage", { value: window.localStorage })
 window.matchMedia = () => Object.assign(new window.EventTarget(), { matches: true })
 const { ProfilePage } = await import("@/pages/profile")
-const { api } = await import("@/lib/api")
 const { startAuthSession } = await import("@/lib/auth-session")
 const third = { name: "Third", email: "c@example.org", note: "three" }
 const record = (draft) => ({
@@ -99,7 +99,7 @@ async function mount(t, existing = []) {
     await act(async () => root.unmount())
     client.clear()
   })
-  t.mock.method(api, "me", async () => ({
+  t.mock.method(authApi, "me", async () => ({
     user: {
       id: "u",
       role: "user",

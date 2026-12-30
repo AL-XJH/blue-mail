@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"slices"
 	"testing"
+
+	"github.com/emersion/go-imap/v2/imapclient"
 )
 
 // IMAP clients store Bcc in a private draft's RFC822 headers. Preserve it when
@@ -131,5 +133,65 @@ func TestMaildirPrivateDraftImportLeavesRecipientsEmpty(t *testing.T) {
 		if !slices.Equal(msg.To, want) || len(msg.CC) != 0 || len(msg.BCC) != 0 {
 			t.Errorf("%s To=%v Cc=%v Bcc=%v want To=%v", name, msg.To, msg.CC, msg.BCC, want)
 		}
+	}
+}
+
+func TestRepeatedRecipientFieldsAcrossMailReaders(t *testing.T) {
+	a, box, _, base, mb := maildirCrashFixture(t)
+	stopTestWorkers(a)
+	const headers = "From: writer@example.test\r\nMessage-ID: <multiple-fields@example.test>\r\n" +
+		"To: A <first@EXAMPLE.TEST>\r\ntO: second@example.test,\r\n third@example.test\r\n" +
+		"Cc: broken field\r\nCC: copy@example.test\r\n" +
+		"Bcc: blind@example.test\r\nbcc: other@example.test\r\n\r\n"
+	wantTo := []string{"first@example.test", "second@example.test", "third@example.test"}
+	wantCC := []string{"copy@example.test"}
+	wantBCC := []string{"blind@example.test", "other@example.test"}
+	preview := fetchBufferHeadersToExternalMessage("Drafts", 1, &imapclient.FetchMessageBuffer{UID: 1}, []byte(headers))
+	if !slices.Equal(preview.To, wantTo) || !slices.Equal(preview.CC, wantCC) {
+		t.Errorf("IMAP preview To=%v Cc=%v", preview.To, preview.CC)
+	}
+	folder := maildirFolder{ID: reconcileTestFolder(t, a, box, "Drafts", ""), Name: "Drafts"}
+	dir := filepath.Join(maildirFolderPath(base, folder.Name), "cur")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "repeated-fields"+maildirFlagSeparator()+"S")
+	if err := os.WriteFile(path, []byte(headers+"draft"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if added, _, err := a.syncMaildirFile(t.Context(), mb, folder, path); err != nil || !added {
+		t.Fatalf("import added=%v: %v", added, err)
+	}
+	var id string
+	if err := a.db.QueryRow("SELECT id FROM messages WHERE raw_path=?", path).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	msg, err := a.messageByID(t.Context(), id, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(msg.To, wantTo) || !slices.Equal(msg.CC, wantCC) || !slices.Equal(msg.BCC, wantBCC) {
+		t.Errorf("draft To=%v Cc=%v Bcc=%v", msg.To, msg.CC, msg.BCC)
+	}
+}
+
+func TestRepeatedRecipientFieldsSuppressVacation(t *testing.T) {
+	a := newTestAppWithConfigValue(Config{})
+	a.policy = NewHTMLPolicy()
+	const owner = "owner@example.test"
+	for _, key := range []string{"To", "Cc", "Bcc"} {
+		h := "To: " + owner + "\r\n"
+		if key != "To" {
+			h += key + ":\r\n"
+		}
+		raw := "From: writer@example.test\r\n" + h + key + ": extra@example.test\r\n\r\nbody"
+		msg, _, err := a.parseMaildirMessage([]byte(raw), owner)
+		if err != nil || !msg.SuppressVacation {
+			t.Errorf("duplicate %s must suppress vacation: %v", key, err)
+		}
+	}
+	msg, _, err := a.parseMaildirMessage([]byte("From: writer@example.test\r\nBcc:\r\nBcc: private@example.test\r\n\r\nbody"), owner)
+	if err != nil || len(msg.To) != 0 || !slices.Equal(msg.BCC, []string{"private@example.test"}) {
+		t.Errorf("unexpected owner fallback To=%v Bcc=%v err=%v", msg.To, msg.BCC, err)
 	}
 }

@@ -11,9 +11,15 @@ const assets = resolve(import.meta.dirname, "../dist/assets")
 const files = readdirSync(assets).filter((file) => file.endsWith(".js"))
 const modules = new Map()
 const sizes = new Map()
+const adminClients = new Set()
+const mailClients = new Set()
 for (const file of files) {
   const identifier = resolve(assets, file)
   const code = readFileSync(identifier)
+  // Match stable endpoints rather than chunk names, which can change when
+  // Rolldown merges an API object into one of its consumers.
+  if (code.includes("/api/admin/overview")) adminClients.add(identifier)
+  if (code.includes("/api/mail/mailboxes")) mailClients.add(identifier)
   modules.set(identifier, new SourceTextModule(code.toString(), { identifier }))
   // Match precompress.sh and Nginx's minimum length for tiny chunks.
   sizes.set(identifier, code.length > 512 ? gzipSync(code, { level: 9 }).length : code.length)
@@ -55,7 +61,7 @@ function graph(name) {
   } else {
     console.log(name, seen.size, "JS files,", bytes, "estimated transfer bytes")
   }
-  return { seen, bytes }
+  return { name, seen, bytes }
 }
 const initial = graph("index")
 checkStartupScripts(entry("index").identifier)
@@ -65,6 +71,27 @@ const profile = graph("profile")
 const admin = graph("admin")
 const mail = graph("mail")
 const miniapp = graph("miniapp")
+const effects = graph("global-effects")
+const layout = graph("auth-router-layout")
+const routes = [initial, effects, layout, login, register, profile, admin, mail, miniapp]
+for (const route of routes) {
+  assert.equal(
+    !route.seen.isDisjointFrom(adminClients),
+    route === admin,
+    "Admin API route boundary: " + route.name
+  )
+  assert.equal(
+    !route.seen.isDisjointFrom(mailClients),
+    [profile, mail, miniapp].includes(route),
+    "Mailbox API route boundary: " + route.name
+  )
+}
+for (const deferred of ["admin-overview", "admin-mail-activity", "command-palette-content"]) {
+  const { identifier } = entry(deferred)
+  for (const route of routes) {
+    assert.ok(!route.seen.has(identifier), route.name + " eagerly loaded " + deferred)
+  }
+}
 for (const deferred of ["dialogs", "miniapp-message-body"]) {
   assert.ok(!miniapp.seen.has(entry(deferred).identifier), deferred + " must load on demand")
 }

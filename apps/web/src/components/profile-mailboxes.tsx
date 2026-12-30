@@ -33,6 +33,7 @@ import { cn } from "@/lib/utils"
 import { Button } from "@/components/ui/button"
 import { PasswordInput } from "@/components/ui/password-input"
 import { Input } from "@/components/ui/input"
+import { Label } from "@/components/ui/label"
 import { PaginationBar } from "@/components/ui/pagination-bar"
 import {
   externalFolderChanges,
@@ -84,6 +85,11 @@ import {
 } from "@/lib/external-account"
 import { formatDateTime } from "@/lib/profile-helpers"
 
+type ApplyMailbox = (
+  payload: Parameters<typeof api.applyMailbox>[0],
+  domainName: string
+) => Promise<void>
+
 export function MailboxManagement({
   mailboxes,
   loading,
@@ -128,7 +134,7 @@ export function MailboxManagement({
   onSelect: (id: string) => void
   onCopy: (text: string) => void
   onOpen: (id: string) => void
-  onApply: (payload: { domainId: string; localPart: string; displayName: string }) => Promise<void>
+  onApply: ApplyMailbox
   onCreateExternal: (payload: ExternalImapAccountPayload) => Promise<boolean>
   onUpdateExternal: (
     account: ExternalImapAccount,
@@ -241,7 +247,7 @@ export function MailboxManagement({
                 ])}
               </Badge>
             )}
-            {canApply && (
+            {applyOptions?.enabled && (
               <ApplyMailboxDialog options={applyOptions} pending={applyPending} onApply={onApply} />
             )}
           </div>
@@ -676,34 +682,37 @@ function ApplyMailboxDialog({
 }: {
   options: MailboxApplyOptions
   pending: boolean
-  onApply: (payload: { domainId: string; localPart: string; displayName: string }) => Promise<void>
+  onApply: ApplyMailbox
 }) {
   useUiLanguage()
 
   const [open, setOpen] = React.useState(false)
   const submitting = React.useRef(false)
-  const [domainId, setDomainId] = React.useState(options.domains[0]?.id || "")
-  React.useEffect(() => {
-    if (!open) return
-    setDomainId((current) =>
-      options.domains.some((domain) => domain.id === current)
-        ? current
-        : options.domains[0]?.id || ""
-    )
-  }, [open, options.domains])
+  const triggerId = React.useId()
+  const warningId = React.useId()
+  const [reviewed, setReviewed] = React.useState<MailboxApplyOptions["domains"][number]>()
+  const selected = options.domains.find(
+    (domain) => domain.id === reviewed?.id && domain.name === reviewed.name
+  )
+  // 域名短暂下线后即使重新出现，也需要用户再次确认后缀。
+  if (reviewed && !selected) setReviewed(undefined)
+  const first = options.domains[0]
 
   async function submit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (pending || submitting.current || !domainId) return
+    if (pending || submitting.current || !selected) return
     const formElement = event.currentTarget
     const form = new FormData(formElement)
     submitting.current = true
     try {
-      await onApply({
-        domainId,
-        localPart: String(form.get("localPart") || ""),
-        displayName: String(form.get("displayName") || ""),
-      })
+      await onApply(
+        {
+          domainId: selected.id,
+          localPart: String(form.get("localPart") || ""),
+          displayName: String(form.get("displayName") || ""),
+        },
+        selected.name
+      )
       formElement.reset()
       setOpen(false)
     } catch {
@@ -720,10 +729,19 @@ function ApplyMailboxDialog({
         if (!submitting.current) setOpen(next)
       }}
     >
-      <Button type="button" disabled={pending} onClick={() => setOpen(true)}>
-        <Plus className="h-4 w-4" />
-        {uiText("申请邮箱")}
-      </Button>
+      {first && (
+        <Button
+          type="button"
+          disabled={pending}
+          onClick={() => {
+            setReviewed(first)
+            setOpen(true)
+          }}
+        >
+          <Plus className="h-4 w-4" />
+          {uiText("申请邮箱")}
+        </Button>
+      )}
       <DialogContent className="max-h-[92dvh] overflow-y-auto sm:max-w-lg">
         <DialogHeader>
           <DialogTitle>{uiText("申请邮箱")}</DialogTitle>
@@ -732,9 +750,20 @@ function ApplyMailboxDialog({
           <Field label={uiText("邮箱前缀")}>
             <Input name="localPart" disabled={pending} autoFocus required placeholder="your-name" />
           </Field>
-          <Field label={uiText("域名后缀")}>
-            <Select disabled={pending} value={domainId} onValueChange={setDomainId}>
-              <SelectTrigger>
+          <div className="space-y-2">
+            <Label htmlFor={triggerId}>{uiText("域名后缀")}</Label>
+            <Select
+              disabled={pending || !first}
+              value={selected?.id ?? ""}
+              onValueChange={(id) =>
+                setReviewed(options.domains.find((domain) => domain.id === id))
+              }
+            >
+              <SelectTrigger
+                id={triggerId}
+                aria-invalid={!selected}
+                aria-describedby={selected ? undefined : warningId}
+              >
                 <SelectValue placeholder={uiText("选择域名")} />
               </SelectTrigger>
               <SelectContent>
@@ -745,7 +774,12 @@ function ApplyMailboxDialog({
                 ))}
               </SelectContent>
             </Select>
-          </Field>
+            {!selected && (
+              <p id={warningId} role="alert" className="text-sm text-destructive">
+                {uiText(first ? "原邮箱域名已不可用，请重新选择" : "暂无可用域名，请稍后再试")}
+              </p>
+            )}
+          </div>
           <Field label={uiText("显示名称")}>
             <Input name="displayName" disabled={pending} placeholder={uiText("可选")} />
           </Field>
@@ -758,7 +792,7 @@ function ApplyMailboxDialog({
             >
               {uiText("取消")}
             </Button>
-            <Button disabled={pending || !domainId}>
+            <Button disabled={pending || !selected}>
               {pending ? uiText("申请中...") : uiText("申请")}
             </Button>
           </DialogFooter>

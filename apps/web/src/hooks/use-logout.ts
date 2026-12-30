@@ -1,8 +1,8 @@
+import { authApi } from "@/lib/auth-api"
 import { useCallback } from "react"
 import { useNavigate } from "react-router-dom"
 import { useQueryClient } from "@tanstack/react-query"
 import { toast } from "@/hooks/use-toast"
-import { api } from "@/lib/api"
 import { fetchMe } from "@/hooks/use-me"
 import {
   authSessionGeneration,
@@ -26,7 +26,7 @@ export function useLogout() {
       return
     pendingGeneration = generation
     try {
-      await api.logout()
+      await authApi.logout()
     } catch (error) {
       if (generation !== authSessionGeneration()) return
       // 服务端先清 Cookie 再撤销会话，即便返回 500，浏览器也可能已经退出。

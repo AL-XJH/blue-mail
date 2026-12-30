@@ -1,3 +1,4 @@
+import { adminApi } from "@/lib/admin-api"
 import {
   mailboxUnchanged,
   mailboxWriteKey,
@@ -11,7 +12,7 @@ import { uiMessage, uiText, useLanguage as useUiLanguage } from "@/lib/language"
 import * as React from "react"
 import { useIsMutating, useMutation, useQuery } from "@tanstack/react-query"
 import { MoreHorizontal, Plus } from "lucide-react"
-import { api, Mailbox as MailboxType } from "@/lib/api"
+import type { Mailbox as MailboxType } from "@/lib/api-types"
 import { Button } from "@/components/ui/button"
 import { Label } from "@/components/ui/label"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
@@ -44,7 +45,8 @@ import { useIsMobile } from "@/hooks/use-mobile"
 import { useMe } from "@/hooks/use-me"
 import { toast } from "@/hooks/use-toast"
 import { hasPermission } from "@/lib/permissions"
-import { Empty, ListSkeleton, PaginationBar } from "@/components/admin-fields"
+import { Empty, ListSkeleton } from "@/components/admin-fields"
+import { PaginationBar } from "@/components/ui/pagination-bar"
 import { Field, SelectField } from "@/components/admin-form-fields"
 import { useAddressList, type AddressListRequest } from "@/hooks/use-admin-address-list"
 import { AddressListFilters, DomainSelect } from "@/components/admin-addresses"
@@ -296,7 +298,7 @@ function EditMailboxDialog({
     mutationFn: async ({ patch, owner }: { patch: MailboxEdit; owner: MailboxOwner }) => ({
       patch,
       owner,
-      impact: await api.mailboxTransferImpact(mailbox.id),
+      impact: await adminApi.mailboxTransferImpact(mailbox.id),
     }),
   })
   const preview = transferImpact.data
@@ -459,7 +461,7 @@ function EditMailboxDialog({
 function useMailboxOwners(open: boolean) {
   return useQuery({
     queryKey: ["admin", "users"],
-    queryFn: ({ signal }) => api.users(signal),
+    queryFn: ({ signal }) => adminApi.users(signal),
     enabled: open,
   })
 }
@@ -483,7 +485,7 @@ function CreateMailboxDialog({ disabled }: { disabled: boolean }) {
   const ownerId = React.useId()
   const dialogDomains = useQuery({
     queryKey: ["admin", "domains"],
-    queryFn: ({ signal }) => api.domains(signal),
+    queryFn: ({ signal }) => adminApi.domains(signal),
     enabled: open,
     staleTime: 60_000,
   })

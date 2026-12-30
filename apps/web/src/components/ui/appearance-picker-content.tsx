@@ -15,7 +15,7 @@ import {
   type Appearance,
   type getThemePreferences,
 } from "@/lib/theme"
-import { cn } from "@/lib/utils"
+import { cn, isComposing } from "@/lib/utils"
 
 const paletteLabels = {
   blue: "海蓝",
@@ -40,7 +40,7 @@ const preferenceTile =
 function moveOption(event: React.KeyboardEvent<HTMLDivElement>, columns: number) {
   if (
     event.defaultPrevented ||
-    event.nativeEvent.isComposing ||
+    isComposing(event.nativeEvent) ||
     event.altKey ||
     event.ctrlKey ||
     event.metaKey ||

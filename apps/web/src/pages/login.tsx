@@ -1,3 +1,4 @@
+import { authApi } from "@/lib/auth-api"
 import { StartupReady } from "@/components/route-startup"
 import { ApiError, errorMessage } from "@/lib/ui-errors"
 import { uiText, useLanguage as useUiLanguage } from "@/lib/language"
@@ -5,7 +6,6 @@ import * as React from "react"
 import { Link, Navigate, useLocation, useSearchParams } from "react-router-dom"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { ArrowRight, KeyRound, Link2, LockKeyhole } from "lucide-react"
-import { api } from "@/lib/api"
 import { credentialMutationOptions, useAuthSubmission } from "@/lib/auth-session"
 import { displaySiteTitle } from "@/lib/constants"
 import { safeInternalRedirectPath } from "@/lib/safe-redirect"
@@ -27,7 +27,10 @@ export function LoginPage() {
   const qc = useQueryClient()
   const location = useLocation()
   const [params, setParams] = useSearchParams()
-  const publicSettings = useQuery({ queryKey: ["public-settings"], queryFn: api.publicSettings })
+  const publicSettings = useQuery({
+    queryKey: ["public-settings"],
+    queryFn: authApi.publicSettings,
+  })
   const [turnstileToken, setTurnstileToken] = React.useState("")
   // Turnstile token 是一次性的：密码错/请求失败后旧 token 已被消费，必须换一个新的
   // widget，否则用户看到「验证成功」，但下一次提交必然带失效 token 被人机验证拒绝。
@@ -46,8 +49,8 @@ export function LoginPage() {
     ...credentialMutationOptions,
     mutationFn: (form: FormData) =>
       challengeToken
-        ? api.login({ challengeToken, twoFactorCode: String(form.get("twoFactorCode") || "") })
-        : api.login({
+        ? authApi.login({ challengeToken, twoFactorCode: String(form.get("twoFactorCode") || "") })
+        : authApi.login({
             email: String(form.get("email") || ""),
             password: String(form.get("password") || ""),
             turnstileToken,
@@ -72,7 +75,8 @@ export function LoginPage() {
   const linuxDoTwoFactorRequired = params.get("linuxdo") === "2fa"
   const linuxDoTwoFactor = useMutation({
     ...credentialMutationOptions,
-    mutationFn: (form: FormData) => api.linuxDoTwoFactor(String(form.get("twoFactorCode") || "")),
+    mutationFn: (form: FormData) =>
+      authApi.linuxDoTwoFactor(String(form.get("twoFactorCode") || "")),
     onSuccess: completeLogin,
     onError: (e) =>
       toast({ title: uiText("验证失败"), description: errorMessage(e), variant: "destructive" }),

@@ -293,7 +293,7 @@
       },
       "post": {
         "summary": "Update a mailbox",
-        "description": "Requires admin access. Requires admin.mailboxes.update. Update a mailbox. Omitted fields and blank displayName, status, and userId leave their values unchanged. Reassigning requires permission over both users and changes the mailbox password.",
+        "description": "Requires admin access and admin.mailboxes.update. Omitted fields and blank displayName, status, and userId leave their values unchanged. Reassignment requires permission over both users and changes the mailbox password. It removes external IMAP accounts and imports, revokes shares and cancels pending or failed scheduled sends. Incomplete cleanup or failed pre-commit verification rolls back the update with HTTP 500. File removal starts only after commit.",
         "security": [{"bearerAuth": ["mailboxes:write"]}],
         "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/MailboxUpdate"}}}},
         "responses": {
@@ -512,7 +512,7 @@
       "parameters": [{"$ref": "#/components/parameters/ResourceId"}],
       "post": {
         "summary": "Requeue a failed send with a retained payload and a known prior outcome",
-        "description": "Requires mail.messages.send. Requeue a failed send with a retained payload and a known prior outcome. Resets the attempt counter.",
+        "description": "Requires mail.messages.send. Requeue a failed send with a retained payload and a known prior outcome. Resets the attempt counter. Returns 409 for an unknown outcome, including an interrupted SMTP DATA transfer without a recorded result.",
         "security": [{"bearerAuth": ["messages:manage"]}],
         "responses": {
           "200": {
@@ -675,7 +675,7 @@
     "/delivery-events": {
       "post": {
         "summary": "Accept signed recipient delivery events",
-        "description": "Accept signed recipient delivery events. Only available under /api/open/v1. Sign the timestamp, a dot, and the raw body using HMAC-SHA256. Maximum body size is 1 MiB. Unmatched events are skipped and duplicate provider plus event ID pairs are counted. Invalid events roll back the batch.",
+        "description": "Accept signed recipient delivery events. Only available under /api/open/v1. Sign the timestamp, a dot, and the raw body using HMAC-SHA256. Maximum body size is 1 MiB. When queueId is absent, lookup uses messageId if supplied, or rfcMessageId, with newest creation time first and queue ID descending for ties. All supplied identifiers must match the selected send. Unmatched events are skipped and duplicate provider plus event ID pairs are counted. Invalid events roll back the batch.",
         "security": [],
         "parameters": [
           {

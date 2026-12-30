@@ -1,3 +1,4 @@
+import { authApi } from "@/lib/auth-api"
 import { StartupReady } from "@/components/route-startup"
 import { NewPasswordInput } from "@/components/new-password-input"
 import { ApiError, errorMessage } from "@/lib/ui-errors"
@@ -6,7 +7,6 @@ import * as React from "react"
 import { Link, Navigate, useLocation, useSearchParams } from "react-router-dom"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { ArrowLeft, ArrowRight, AtSign, LockKeyhole, UserPlus } from "lucide-react"
-import { api } from "@/lib/api"
 import type { PublicDomain } from "@/lib/api"
 import { useRetryAfter } from "@/hooks/use-retry-after"
 import { useMe } from "@/hooks/use-me"
@@ -76,13 +76,16 @@ export function RegisterPage() {
   const qc = useQueryClient()
   const [params] = useSearchParams()
   const location = useLocation()
-  const publicSettings = useQuery({ queryKey: ["public-settings"], queryFn: api.publicSettings })
+  const publicSettings = useQuery({
+    queryKey: ["public-settings"],
+    queryFn: authApi.publicSettings,
+  })
   const linuxDoRegistration = params.get("linuxdo") === "complete"
   const { pending, beginSubmission, finishSubmission, completeSubmission, destination } =
     useAuthSubmission()
   const pendingLinuxDo = useQuery({
     queryKey: [PENDING_REGISTRATION_KEY],
-    queryFn: api.linuxDoPendingRegistration,
+    queryFn: authApi.linuxDoPendingRegistration,
     enabled: linuxDoRegistration && !destination,
     gcTime: 0,
     retry: false,
@@ -142,7 +145,7 @@ export function RegisterPage() {
           throw new RegisterValidationError(uiText("请选择邮箱域名并填写邮箱前缀"), "localPart")
         validateLocalPart(localPart)
         checkPassword()
-        return api.linuxDoRegister({
+        return authApi.linuxDoRegister({
           domainId,
           localPart,
           displayName: String(form.get("displayName") || ""),
@@ -158,7 +161,7 @@ export function RegisterPage() {
         if (inviteCodeRequired && !String(form.get("inviteCode") || "").trim())
           throw new RegisterValidationError(uiText("请输入邀请码"), "inviteCode")
         checkPassword()
-        return api.register({
+        return authApi.register({
           email: `${localPart}@${selectedDomain.name}`,
           displayName: String(form.get("displayName") || ""),
           password,
@@ -179,7 +182,7 @@ export function RegisterPage() {
       if (inviteCodeRequired && !String(form.get("inviteCode") || "").trim())
         throw new RegisterValidationError(uiText("请输入邀请码"), "inviteCode")
       checkPassword()
-      return api.register({
+      return authApi.register({
         email,
         displayName: String(form.get("displayName") || ""),
         password,

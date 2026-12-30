@@ -998,7 +998,7 @@ func (a *App) handleTestSMTP(w http.ResponseWriter, r *http.Request) {
 		badRequest(w, err)
 		return
 	}
-	if _, err := sendSMTPWithConfig(cfg, from, []string{to}, mimeBytes); err != nil {
+	if _, err := sendSMTPWithConfig(cfg, from, []string{to}, mimeBytes, nil); err != nil {
 		// r05 BUG-002：底层错误带内网地址/端口状态，只写日志，响应给固定文案。
 		a.log.Warn("smtp test failed", "host", cfg.SMTPHost, "port", cfg.SMTPPort, "error", err)
 		respondError(w, http.StatusBadGateway, smtpTestErrorMessage(err))

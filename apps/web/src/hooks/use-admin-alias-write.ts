@@ -1,8 +1,8 @@
+import { adminApi } from "@/lib/admin-api"
 import { useMutation, useQueryClient } from "@tanstack/react-query"
 import { toast } from "@/hooks/use-toast"
 import { aliasListState, domainListState, refreshAliases } from "@/lib/admin-cache"
-import { api, type Alias, type Domain } from "@/lib/api"
-import type { User } from "@/lib/api-types"
+import type { Alias, Domain, User } from "@/lib/api-types"
 import { authSessionGeneration } from "@/lib/auth-session"
 import { uiText } from "@/lib/language"
 import { hasPermission } from "@/lib/permissions"
@@ -53,7 +53,7 @@ export function useAdminAliasWrite(onSuccess: () => void) {
           !state.data?.items.some((item) => item.id === domain.id && item.name === domain.name)
         )
           throw new ApiError(409, "域名已变化，请重新核对")
-        const result = await api.createAlias({
+        const result = await adminApi.createAlias({
           domainId: domain.id,
           source,
           destination,
@@ -79,7 +79,7 @@ export function useAdminAliasWrite(onSuccess: () => void) {
       // 启用未知目标会改变邮件投递；删除也不能依据缓存中已经过时的地址。
       if (change.kind === "delete" || !change.alias.enabled) {
         // 列表取消查询时可能恢复旧缓存。写前核对只接受独立请求的实际响应。
-        const fresh = await api.aliases().catch(() => {
+        const fresh = await adminApi.aliases().catch(() => {
           throw new ApiError(409, "无法核对别名，操作未提交，请刷新后重试")
         })
         checkAccess()
@@ -89,12 +89,16 @@ export function useAdminAliasWrite(onSuccess: () => void) {
       }
       const { alias } = snapshot
       if (change.kind === "delete")
-        return { ...snapshot, kind: "delete" as const, result: await api.deleteAlias(alias.id) }
+        return {
+          ...snapshot,
+          kind: "delete" as const,
+          result: await adminApi.deleteAlias(alias.id),
+        }
       // 只提交状态，不能用旧地址覆盖并发修改。
       return {
         ...snapshot,
         kind: "toggle" as const,
-        result: await api.updateAlias(alias.id, { enabled: !alias.enabled }),
+        result: await adminApi.updateAlias(alias.id, { enabled: !alias.enabled }),
       }
     },
     onSuccess: (receipt, { generation }) => {

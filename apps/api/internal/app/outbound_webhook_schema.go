@@ -2,9 +2,11 @@ package app
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -15,7 +17,47 @@ const (
 	outboundOutboxTable   = "outbound_webhook_outbox"
 )
 
-func ensureOutboundWebhookSchema(ctx context.Context, db dbExecutor, driver string) error {
+var outboundWebhookIndexes = []string{
+	"idx_outbound_webhook_due ON outbound_webhook_outbox(state,next_attempt_at,created_at)",
+	"idx_outbound_webhook_history ON outbound_webhook_outbox(webhook_id,updated_at)",
+	"idx_outbound_webhook_cleanup ON outbound_webhook_outbox(state,updated_at)",
+}
+
+// MySQL lacks CREATE INDEX IF NOT EXISTS. On restart, avoid metadata
+// locks and duplicate-index errors on an already complete extension.
+func ensureMySQLWebhookSchema(ctx context.Context, conn *sql.Conn, tables []string) error {
+	if slices.Contains(tables, outboundSettingsTable) && slices.Contains(tables, outboundOutboxTable) {
+		rows, err := conn.QueryContext(ctx, `SELECT index_name FROM information_schema.statistics
+ WHERE table_schema=DATABASE() AND table_name='outbound_webhook_outbox' AND seq_in_index=1`)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		seen := map[string]bool{}
+		for rows.Next() {
+			var name string
+			if err := rows.Scan(&name); err != nil {
+				return err
+			}
+			seen[name] = true
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		for _, def := range outboundWebhookIndexes {
+			name, _, _ := strings.Cut(def, " ")
+			if !seen[name] {
+				if _, err := conn.ExecContext(ctx, "CREATE INDEX "+def); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	return ensureOutboundWebhookSchema(ctx, conn, databaseDriverMySQL)
+}
+
+func outboundWebhookSchemaStatements(driver string) []string {
 	const settings = `CREATE TABLE IF NOT EXISTS outbound_webhooks (
    id VARCHAR(64) PRIMARY KEY,
    user_id VARCHAR(64) NOT NULL UNIQUE REFERENCES users(id) ON DELETE CASCADE,
@@ -43,24 +85,25 @@ func ensureOutboundWebhookSchema(ctx context.Context, db dbExecutor, driver stri
    updated_at VARCHAR(35) NOT NULL,
    UNIQUE(webhook_id,event_key)
   )`
-	for _, stmt := range []string{settings, outbox} {
-		if driver == databaseDriverMySQL {
-			stmt = postgresTableToMySQL(stmt)
-		}
-		if _, err := db.ExecContext(ctx, stmt); err != nil {
-			return err
+	statements := []string{settings, outbox}
+	if driver == databaseDriverMySQL {
+		for i, stmt := range statements {
+			statements[i] = postgresTableToMySQL(stmt)
 		}
 	}
-	for _, def := range []string{
-		"idx_outbound_webhook_due ON outbound_webhook_outbox(state,next_attempt_at,created_at)",
-		"idx_outbound_webhook_history ON outbound_webhook_outbox(webhook_id,updated_at)",
-		"idx_outbound_webhook_cleanup ON outbound_webhook_outbox(state,updated_at)",
-	} {
+	for _, def := range outboundWebhookIndexes {
 		stmt := "CREATE INDEX IF NOT EXISTS " + def
 		if driver == databaseDriverMySQL {
 			stmt = strings.Replace(stmt, " IF NOT EXISTS", "", 1)
 		}
-		if _, err := db.ExecContext(ctx, stmt); err != nil && !externalSchemaStatementAlreadyApplied(driver, err) {
+		statements = append(statements, stmt)
+	}
+	return statements
+}
+
+func ensureOutboundWebhookSchema(ctx context.Context, db dbExecutor, driver string) error {
+	for _, stmt := range outboundWebhookSchemaStatements(driver) {
+		if _, err := db.ExecContext(ctx, stmt); err != nil && !(strings.HasPrefix(stmt, "CREATE INDEX ") && externalSchemaStatementAlreadyApplied(driver, err)) {
 			return err
 		}
 	}

@@ -42,9 +42,14 @@ func (c adminInterleavingConn) Begin() (driver.Tx, error) {
 
 func interleaveBeforeTransaction(t *testing.T, a *App, change func()) *App {
 	t.Helper()
+	return interleaveBeforeEachTransaction(t, a, sync.OnceFunc(change))
+}
+
+func interleaveBeforeEachTransaction(t *testing.T, a *App, beforeBegin func()) *App {
+	t.Helper()
 	stopTestWorkers(a)
 	instance := cloneTestApp(a)
-	instance.db = sql.OpenDB(adminInterleavingConnector{a.db.Driver(), sqliteDSN(a.config().DBPath), sync.OnceFunc(change)})
+	instance.db = sql.OpenDB(adminInterleavingConnector{a.db.Driver(), sqliteDSN(a.config().DBPath), beforeBegin})
 	instance.db.SetMaxOpenConns(1)
 	t.Cleanup(func() { instance.db.Close() })
 	return instance

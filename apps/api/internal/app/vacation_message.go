@@ -22,6 +22,11 @@ func vacationHeadersSuppressed(header mail.Header, from string) bool {
 			return true
 		}
 		switch name {
+		case "to", "cc", "bcc":
+			// 重复字段可用于恢复草稿，但不能据此判定应自动回复。
+			if len(values) > 1 {
+				return true
+			}
 		case "x-loop", "x-auto-response-suppress", "x-autoreply", "x-autorespond", "x-auto-reply",
 			"x-bluemail-auto-forwarded", "x-failed-recipients", "mailing-list", "x-mailing-list", "feedback-id":
 			return true

@@ -102,6 +102,99 @@ func retentionHistoryFixture(t testing.TB, a *App, entry catalog.Entry, records 
 	return stored
 }
 
+func TestBackupRetentionHistoricalRecoveryIndex(t *testing.T) {
+	for _, scenario := range []struct {
+		name       string
+		states     []string // Oldest first.
+		deleteLast bool
+	}{
+		{"indexed before failed", []string{"succeeded", "failed"}, true},
+		{"legacy before failed", []string{"", "failed"}, true},
+		{"indexed before legacy", []string{"succeeded", ""}, true},
+		{"only failed history", []string{"failed"}, false},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			a := newTestApp(t)
+			stopTestWorkers(a)
+			ctx := t.Context()
+			entry, records, _ := backupJobFixture(t, a)
+			id := records[0].Config.ID
+			var last backupJob
+			for i, indexState := range scenario.states {
+				job := retentionHistoryFixture(t, a, entry, records, i+1)
+				old, raw, err := a.backupReadJob(ctx, job.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				old.Results[0].RecoveryIndexState = indexState
+				if indexState == "failed" {
+					old.Status = "partial"
+					old.ErrorCode = "recovery_index_publish_failed"
+					old.Results[0].RecoveryIndexErrorCode = old.ErrorCode
+				}
+				if err := a.backupCAS(ctx, a.db, backupJobPrefix+old.ID, raw, old); err != nil {
+					t.Fatal(err)
+				}
+				last = old
+			}
+			_, raw, err := a.loadBackupDestinationState(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			revision := backupRevision(raw)
+			client := backupLoggedInAdmin(t, a)
+			var preview struct {
+				Items []struct{ JobID string }
+			}
+			req := backupRetentionRequest{Revision: revision, KeepLast: 2}
+			path := "/api/admin/backups/destinations/" + id + "/retention/preview"
+			if code := client.do(http.MethodPost, path, req, &preview); code != http.StatusOK {
+				t.Fatalf("preview status %d", code)
+			}
+			if !scenario.deleteLast && len(preview.Items) != 0 ||
+				scenario.deleteLast && (len(preview.Items) != 1 || preview.Items[0].JobID != last.ID) {
+				t.Errorf("preview chose the wrong deletion candidates: %+v", preview.Items)
+			}
+			req.Confirm = true
+			if err := a.saveBackupRetention(ctx, id, req); err != nil {
+				t.Fatal(err)
+			}
+			job, err := a.enqueueBackupUpload(ctx, "retention-actor", "retention-index-current", entry.ID, []string{id})
+			if err != nil {
+				t.Fatal(err)
+			}
+			lease, err := a.claimBackupUpload(ctx)
+			if err != nil || lease == nil {
+				t.Fatal("claim", err)
+			}
+			a.backupVerifyRemote = func(context.Context, storage.Destination, string, string, int64, storage.Credentials) error {
+				if !scenario.deleteLast {
+					t.Error("unexpected remote readback with insufficient eligible copies")
+				}
+				return nil
+			}
+			var deleted []string
+			a.backupDeleteRemote = func(ctx context.Context, _ storage.Destination, object, _ string, _ int64, _ storage.Credentials, guard func(context.Context) error) error {
+				if err := guard(ctx); err != nil {
+					return err
+				}
+				deleted = append(deleted, object)
+				return nil
+			}
+			now := a.now().UTC()
+			results := []storage.Result{{DestinationID: id, State: "succeeded", ObjectKey: "synthetic/new.age", CompletedAt: &now, RecoveryIndexState: "succeeded"}}
+			summary := a.runBackupRetention(ctx, *lease, job, results)
+			if len(summary) != 1 || summary[0].ErrorCode != "" || summary[0].Deleted != len(deleted) {
+				t.Fatalf("retention summary=%v, deleted %d copies", summary, len(deleted))
+			}
+			if !scenario.deleteLast && len(deleted) != 0 ||
+				scenario.deleteLast && (len(deleted) != 1 || deleted[0] != last.Results[0].ObjectKey) {
+				t.Errorf("retention deleted the wrong copies: %v", deleted)
+			}
+		})
+	}
+}
+
 func TestBackupRetentionWorkerProtectsSuccessAndIsolatesFailures(t *testing.T) {
 	for _, scenario := range []string{"success", "partial", "upload-failed", "verify-failed", "delete-failed", "missing", "configuration-changed", "changed-during-readback", "cancelled", "lease-lost", "corrupt-history", "off"} {
 		t.Run(scenario, func(t *testing.T) {
@@ -844,5 +937,51 @@ func TestBackupRetentionConfirmedOutcomeDuringConcurrentChange(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestBackupRetentionPolicyChangeBeforeIntentCommit(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	ctx := t.Context()
+	entry, records, _ := backupJobFixture(t, a)
+	old := retentionHistoryFixture(t, a, entry, records, 1)
+	id := records[0].Config.ID
+	setKeep := func(keep int) {
+		t.Helper()
+		_, raw, err := a.loadBackupDestinationState(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := a.saveBackupRetention(ctx, id, backupRetentionRequest{Revision: backupRevision(raw), KeepLast: keep, Confirm: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setKeep(1)
+	job, err := a.enqueueBackupUpload(ctx, "actor", "retention-policy-change", entry.ID, []string{id})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease, err := a.claimBackupUpload(ctx)
+	if err != nil || lease == nil {
+		t.Fatal("claim", err)
+	}
+	// Raise the minimum after the worker reads the candidate and policy,
+	// before the worker starts writing its pending deletion intent.
+	worker := interleaveBeforeTransaction(t, a, func() { setKeep(2) })
+	worker.backupVerifyRemote = func(context.Context, storage.Destination, string, string, int64, storage.Credentials) error {
+		return nil
+	}
+	deleteCalls := 0
+	worker.backupDeleteRemote = func(ctx context.Context, _ storage.Destination, _, _ string, _ int64, _ storage.Credentials, guard func(context.Context) error) error {
+		deleteCalls++
+		return guard(ctx)
+	}
+	now := a.now().UTC()
+	result := storage.Result{DestinationID: id, State: "succeeded", ObjectKey: "synthetic/new.age", CompletedAt: &now}
+	deleted, code := worker.pruneBackupDestination(ctx, *lease, job, job.Targets[0], result)
+	stored, _, err := a.backupReadJob(ctx, old.ID)
+	if err != nil || deleted != 0 || code != "retention_configuration_changed" || deleteCalls != 0 || stored.Pruned[id].State != "" {
+		t.Fatalf("policy change left receipt=%q delete calls=%d deleted=%d code=%q err=%v", stored.Pruned[id].State, deleteCalls, deleted, code, err)
 	}
 }

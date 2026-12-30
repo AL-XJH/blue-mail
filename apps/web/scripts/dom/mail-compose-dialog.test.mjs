@@ -27,6 +27,7 @@ for (const key of [
   globalThis[key] = window[key]
 Range.prototype.getClientRects = () => []
 Range.prototype.getBoundingClientRect = () => new DOMRect()
+const { authApi } = await import("@/lib/auth-api")
 const { ComposeDialog } = await import("@/components/mail-compose-dialog")
 const { api } = await import("@/lib/api")
 const { startAuthSession } = await import("@/lib/auth-session")
@@ -53,7 +54,7 @@ async function openComposer(t, overrides = {}) {
   t.mock.method(window, "clearTimeout", (id) => {
     if (!timers.delete(id) && typeof id !== "symbol") clearTimer(id)
   })
-  t.mock.method(api, "publicSettings", async () => ({}))
+  t.mock.method(authApi, "publicSettings", async () => ({}))
   t.after(async () => {
     await act(async () => root.unmount())
     client.clear()
@@ -2193,7 +2194,7 @@ async function openTemplates(
   const result = await openComposer(t, { mailbox, draft })
   const identity = { user: { id: "owner", role: "user", permissions } }
   if (verified) {
-    t.mock.method(api, "me", async () => identity)
+    t.mock.method(authApi, "me", async () => identity)
     const { fetchMe } = await import("@/hooks/use-me")
     await result.client.fetchQuery({ queryKey: ["me"], queryFn: fetchMe })
   } else result.client.setQueryData(["me"], identity)

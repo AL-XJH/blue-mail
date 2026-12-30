@@ -1,3 +1,4 @@
+import { adminApi } from "@/lib/admin-api"
 import { localizePermissionInfo } from "@/lib/permission-translations"
 import { createTextMatcher } from "@/lib/text-matcher"
 import { uiMessage, uiText, useLanguage as useUiLanguage } from "@/lib/language"
@@ -7,7 +8,13 @@ import { useDebouncedValue } from "@/lib/use-debounced-value"
 import * as React from "react"
 import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { MoreHorizontal, Plus, RefreshCcw, Search } from "lucide-react"
-import { api, PermissionGroup, PermissionInfo, PermissionLimits } from "@/lib/api"
+import type {
+  PermissionGroup,
+  PermissionInfo,
+  PermissionKey,
+  PermissionLimits,
+  User,
+} from "@/lib/api-types"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
@@ -40,13 +47,13 @@ import { useMe } from "@/hooks/use-me"
 import { toast } from "@/hooks/use-toast"
 import { hasPermission } from "@/lib/permissions"
 import { authSessionGeneration } from "@/lib/auth-session"
-import type { PermissionKey, User } from "@/lib/api-types"
 import { invalidateAdmin } from "@/lib/admin-cache"
 import { Field } from "@/components/admin-form-fields"
-import { Empty, ListSkeleton, PaginationBar } from "@/components/admin-fields"
+import { Empty, ListSkeleton } from "@/components/admin-fields"
+import { PaginationBar } from "@/components/ui/pagination-bar"
 
 const writeKey = ["admin-permission-group-write"]
-type GroupInput = Parameters<typeof api.createPermissionGroup>[0]
+type GroupInput = Parameters<typeof adminApi.createPermissionGroup>[0]
 type GroupChange =
   | { kind: "save"; group?: PermissionGroup; payload: GroupInput }
   | { kind: "delete"; group: PermissionGroup }
@@ -100,10 +107,10 @@ function useGroupWrite(onSuccess: () => void) {
         (group && !latest.data?.items.includes(group))
       )
         throw new ApiError(409, "权限组或操作权限已变化，请刷新后重新核对")
-      if (change.kind === "delete") return api.deletePermissionGroup(change.group.id)
+      if (change.kind === "delete") return adminApi.deletePermissionGroup(change.group.id)
       return group
-        ? api.updatePermissionGroup(group.id, change.payload)
-        : api.createPermissionGroup(change.payload)
+        ? adminApi.updatePermissionGroup(group.id, change.payload)
+        : adminApi.createPermissionGroup(change.payload)
     },
     onSuccess: (_, { change, generation }) => {
       if (generation !== authSessionGeneration()) return
@@ -195,7 +202,7 @@ export default function PermissionGroupsSection({
   // 当前接口返回每个组的限额。仅旧数据缺失时整页共用一次兜底查询。
   const defaults = useQuery({
     queryKey: ["admin", "permission-limits", "defaults"],
-    queryFn: api.defaultPermissionLimits,
+    queryFn: adminApi.defaultPermissionLimits,
     enabled: groupSlice.rows.some((group) => !group.limits),
   })
   const grantable = React.useMemo(
@@ -373,7 +380,7 @@ function PermissionGroupDialog({
   const setDialogOpen = onOpenChange ?? setInternalOpen
   const defaultLimitsQuery = useQuery({
     queryKey: ["admin", "permission-limits", "defaults"],
-    queryFn: api.defaultPermissionLimits,
+    queryFn: adminApi.defaultPermissionLimits,
     enabled: dialogOpen && !group?.limits,
   })
   const limits = group?.limits || defaultLimitsQuery.data || defaultPermissionLimits

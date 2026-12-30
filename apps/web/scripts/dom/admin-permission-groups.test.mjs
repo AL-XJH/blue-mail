@@ -6,9 +6,10 @@ import { act, createElement as h } from "react"
 import { createRoot } from "react-dom/client"
 import { onlineManager, QueryClient, QueryClientProvider } from "@tanstack/react-query"
 
+const { authApi } = await import("@/lib/auth-api")
+const { adminApi } = await import("@/lib/admin-api")
 const { default: Groups } = await import("@/components/admin-permission-groups")
 const { defaultPermissionLimits: limits } = await import("@/components/admin-config")
-const { api } = await import("@/lib/api")
 const { startAuthSession } = await import("@/lib/auth-session")
 after(() => window.close())
 const directory = ["admin", "permission-groups"]
@@ -44,12 +45,12 @@ async function manage(t, user = { id: "viewer", role: "admin", permissions: [] }
     client.clear()
     globalThis.FormData = oldForm
   })
-  t.mock.method(api, "me", async () => ({ user }))
-  t.mock.method(api, "defaultPermissionLimits", async () => limits)
+  t.mock.method(authApi, "me", async () => ({ user }))
+  t.mock.method(adminApi, "defaultPermissionLimits", async () => limits)
   const receipt = Promise.withResolvers()
-  const update = t.mock.method(api, "updatePermissionGroup", () => receipt.promise)
-  const remove = t.mock.method(api, "deletePermissionGroup", async () => ({ ok: true }))
-  const create = t.mock.method(api, "createPermissionGroup", async () => team)
+  const update = t.mock.method(adminApi, "updatePermissionGroup", () => receipt.promise)
+  const remove = t.mock.method(adminApi, "deletePermissionGroup", async () => ({ ok: true }))
+  const create = t.mock.method(adminApi, "createPermissionGroup", async () => team)
   const show = async (items, key = "list", props = {}) => {
     if (items) client.setQueryData(directory, { items, catalog })
     await act(async () =>

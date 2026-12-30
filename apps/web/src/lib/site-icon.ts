@@ -1,5 +1,5 @@
-// A missing upload is a successful 204. Only replace the packaged icons once
-// an actual ICO has decoded, and ignore a late probe after an admin write.
+// The HTML requests the configured icon first. A 204 cannot decode as an
+// image, so enable the packaged fallback only after the probe fails.
 let revision = 0
 export function setSiteIcon(custom: boolean, source = "/api/favicon.ico?v=" + Date.now()) {
   revision++
@@ -8,17 +8,22 @@ export function setSiteIcon(custom: boolean, source = "/api/favicon.ico?v=" + Da
   for (const alternate of document.querySelectorAll<HTMLLinkElement>("link[data-default-icon]")) {
     alternate.rel = custom ? "" : "icon"
   }
-  icon.href = custom ? source : "/favicon.ico"
+  const href = custom ? source : "/favicon.ico"
+  if (icon.getAttribute("href") !== href) icon.href = href
 }
 
 export function watchSiteIcon() {
   const current = revision
   const image = new Image()
+  const source = "/api/favicon.ico"
   image.onload = () => {
-    if (revision === current) setSiteIcon(true, image.src)
+    if (revision === current) setSiteIcon(true, source)
   }
-  image.src = "/api/favicon.ico"
+  image.onerror = () => {
+    if (revision === current) setSiteIcon(false)
+  }
+  image.src = source
   return () => {
-    image.onload = null
+    image.onload = image.onerror = null
   }
 }

@@ -14,6 +14,8 @@ function summary(id: string) {
     mailboxId: "box",
     folder: "Inbox",
     subject: id,
+    snippet: "",
+    receivedAt: "2026-06-15T07:00:00Z",
     from: "sender@example.test",
     to: [],
     cc: [],

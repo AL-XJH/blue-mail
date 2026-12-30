@@ -65,7 +65,7 @@ func TestSMTPTemporaryRejectionAfterAcceptedRecipientKeepsDelivery(t *testing.T)
 
 	result, err := sendSMTPMessage(client, nil, "sender@example.test",
 		[]string{"first@example.test", "second@example.test"},
-		[]byte("Subject: hello\r\n\r\nbody\r\n"))
+		[]byte("Subject: hello\r\n\r\nbody\r\n"), nil)
 	if err != nil {
 		t.Fatalf("accepted recipient must not be retried as whole-message failure: %v", err)
 	}
@@ -91,7 +91,7 @@ func TestSMTPTemporaryRejectionBeforeAcceptedRecipientFailsWholeMessage(t *testi
 
 	if _, err := sendSMTPMessage(client, nil, "sender@example.test",
 		[]string{"first@example.test", "second@example.test"},
-		[]byte("Subject: hello\r\n\r\nbody\r\n")); err == nil {
+		[]byte("Subject: hello\r\n\r\nbody\r\n"), nil); err == nil {
 		t.Fatal("temporary failure before any accepted recipient must remain retryable")
 	} else if permanentSMTPFailure(err) {
 		t.Fatalf("451 must stay retryable: %v", err)

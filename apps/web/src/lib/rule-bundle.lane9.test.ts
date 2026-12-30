@@ -68,7 +68,8 @@ test("sender lists defer rule code and label requests until the selected mailbox
                   ],
                 },
               })
-            if (path === "/public/settings") return send({ siteTitle: "Blue Mail" })
+            if (path === "/public/settings") return send({ siteTitle: "LapisMail" })
+            if (path === "/favicon.ico" && req.method === "GET") return res.writeHead(204).end()
             calls.push(req.method + " " + path)
             if (path === "/mail/mailboxes?owned=1") return send({ items: boxes })
             for (const kind of ["blocked", "allowed"])
@@ -148,7 +149,7 @@ test("sender lists defer rule code and label requests until the selected mailbox
     )
     assert.ok(gzip <= limit, stage + " over budget: " + paths.join(", "))
     start = performance.now()
-    return paths
+    return { paths, gzip }
   }
   function checkCalls(...expected: string[]) {
     assert.deepEqual(calls.splice(0).sort(), expected.map((path) => "GET " + path).sort())
@@ -157,7 +158,7 @@ test("sender lists defer rule code and label requests until the selected mailbox
   await page.goto(new URL("profile?tab=blocked", server.resolvedUrls!.local[0]).href)
   for (const kind of ["blocked", "allowed"])
     await page.getByText(kind + "@example.test", { exact: true }).waitFor()
-  const cold = await measure("sender lists", 282_000)
+  const { paths: cold } = await measure("sender lists", 282_000)
   assert.ok(cold.some((path) => path.endsWith(".css")))
   assert.ok(cold.some((path) => path.includes("/profile-blocked-")))
   assert.ok(!cold.some((path) => path.includes("/profile-rules-")))
@@ -165,15 +166,21 @@ test("sender lists defer rule code and label requests until the selected mailbox
   await page.getByRole("button", { name: "收件规则", exact: true }).click()
   await page.getByText("Delivery 50", { exact: true }).waitFor()
   assert.equal(await page.getByRole("button", { name: /^展开规则：Delivery / }).count(), 50)
-  const added = await measure("rule list", 19_000)
+  // 列表和编辑器共用原有的 19 KB 增量预算。编辑器分块只在首次新建时下载。
+  const { paths: added, gzip: listBytes } = await measure("rule list", 19_000)
+  assert.ok(![...cold, ...added].some((path) => path.includes("/profile-rule-form-")))
   assert.ok(added.some((path) => path.includes("/profile-rules-")))
   checkCalls("/me/rules", "/me/telegram")
   await page.getByRole("searchbox", { name: "搜索收件规则" }).fill("invoice.pdf")
   await page.getByText("Delivery 101", { exact: true }).waitFor()
   checkCalls()
-  await page.getByRole("button", { name: "新建规则", exact: true }).click()
+  await measure("local search", 0)
+  const create = page.getByRole("button", { name: "新建规则", exact: true })
+  await create.click()
   const dialog = page.getByRole("dialog")
   await dialog.getByRole("combobox").filter({ hasText: "Invoices-work" }).waitFor()
+  const editor = await measure("first rule editor", 19_000 - listBytes)
+  assert.ok(editor.paths.some((path) => path.includes("/profile-rule-form-")))
   checkCalls("/mail/labels?mailboxId=work")
   await dialog.getByLabel("适用邮箱").click()
   await page.getByRole("option", { name: boxes[1].address }).click()
@@ -183,6 +190,6 @@ test("sender lists defer rule code and label requests until the selected mailbox
   await page.keyboard.press("Escape")
   await dialog.waitFor({ state: "hidden" })
   await page.getByText("Delivery 101", { exact: true }).waitFor()
-  await measure("local search and rule editor", 0)
+  await measure("mailbox change and close", 0)
   checkCalls()
 })

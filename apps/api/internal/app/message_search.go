@@ -187,6 +187,14 @@ func (a *App) canUseMessageFTS(query string) bool {
 	return false
 }
 
+// MySQL interprets backslashes inside SQL string literals by default.
+// Pair this escaper with LIKE ... ESCAPE '!' on all three databases.
+var likePatternEscaper = strings.NewReplacer("!", "!!", "%", "!%", "_", "!_")
+
+func escapeLike(value string) string {
+	return likePatternEscaper.Replace(value)
+}
+
 var errSearchPatternTooLong = errors.New("search query is too long")
 
 // q 里的 NUL 会原样进入 FTS5 MATCH 的引号短语，SQLite 直接报语法错误
@@ -195,11 +203,18 @@ func validateMessageSearchQuery(query string) error {
 	if !utf8.ValidString(query) || strings.ContainsRune(query, 0) {
 		return fmt.Errorf("search query contains invalid control characters")
 	}
-	// SQLite 默认允许 50000 字节的 LIKE 模式。两端各有一个通配符，
-	// 字面量中的 %、_ 和反斜杠还需要额外的转义字节。
-	const maxPatternBytes = 50000
-	if len(query) > (maxPatternBytes-2)/2 && (len(query) > maxPatternBytes-2 || len(escapeLike(query)) > maxPatternBytes-2) {
+	// SQLite 的 50000 字节上限包含两端通配符。保留旧版反斜杠转义的
+	// 长度限制（含 JSON 地址），同时检查新转义符 !，无需分配长模式。
+	const maxLiteralBytes = 50000 - 2
+	if len(query) > maxLiteralBytes {
 		return errSearchPatternTooLong
+	}
+	if len(query) > maxLiteralBytes/2 {
+		extra := strings.Count(query, "%") + strings.Count(query, "_") +
+			max(strings.Count(query, "!"), strings.Count(query, `\`))
+		if len(query)+extra > maxLiteralBytes {
+			return errSearchPatternTooLong
+		}
 	}
 	return nil
 }
@@ -264,7 +279,7 @@ func decodedRecipientExists(column, condition string) string {
 }
 
 func decodedRecipientLike(column string) string {
-	return decodedRecipientExists(column, `LOWER(addr.value) LIKE LOWER(?) ESCAPE '\'`)
+	return decodedRecipientExists(column, `LOWER(addr.value) LIKE LOWER(?) ESCAPE '!'`)
 }
 
 // 与 cc:/bcc: 使用相同的非空条件，让 SQLite 可复用部分索引。
@@ -290,7 +305,7 @@ func (a *App) recipientLikePattern(term string) (string, bool, error) {
 }
 
 func recipientLike(column string, decode bool) string {
-	predicate := `LOWER(` + column + `) LIKE LOWER(?) ESCAPE '\'`
+	predicate := `LOWER(` + column + `) LIKE LOWER(?) ESCAPE '!'`
 	if decode {
 		predicate = decodedRecipientLike(column)
 	}
@@ -734,7 +749,7 @@ func (a *App) messageFieldPredicate(field, value string, access *mailboxReadAcce
 		return "COALESCE(NULLIF(LOWER(m.auth_" + field + "),''),'unknown')=?", []any{status}, nil
 	case "reply-to":
 		// Reply-To 是独立保存的原始头，可包含多个地址。不要回退到 From 或正文。
-		return a.replyToSearchPredicate(`LOWER(COALESCE(m.reply_to,'')) LIKE LOWER(?) ESCAPE '\'`), []any{"%" + escapeLike(value) + "%"}, nil
+		return a.replyToSearchPredicate(`LOWER(COALESCE(m.reply_to,'')) LIKE LOWER(?) ESCAPE '!'`), []any{"%" + escapeLike(value) + "%"}, nil
 	case "from-domain", "to-domain", "participant-domain":
 		return a.addressDomainPredicate(field, value)
 	case "from", "to", "header-to", "cc", "bcc", "participant":
@@ -742,7 +757,7 @@ func (a *App) messageFieldPredicate(field, value string, access *mailboxReadAcce
 		var clauses []string
 		var args []any
 		if field == "from" || field == "participant" {
-			const sender = `(LOWER(m.from_addr) LIKE LOWER(?) ESCAPE '\' OR LOWER(m.from_name) LIKE LOWER(?) ESCAPE '\')`
+			const sender = `(LOWER(m.from_addr) LIKE LOWER(?) ESCAPE '!' OR LOWER(m.from_name) LIKE LOWER(?) ESCAPE '!')`
 			like := "%" + escapeLike(value) + "%"
 			args = append(args, like, like)
 			if field == "from" {
@@ -775,7 +790,7 @@ func (a *App) messageFieldPredicate(field, value string, access *mailboxReadAcce
 		if a.messageSearchFTS && utf8.RuneCountInString(value) >= 3 && !strings.Contains(value, "\"") {
 			return `m.rowid IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?)`, []any{messageFTSPhrase(value, "body_text")}, nil
 		}
-		return `LOWER(m.body_text) LIKE LOWER(?) ESCAPE '\'`, []any{"%" + escapeLike(value) + "%"}, nil
+		return `LOWER(m.body_text) LIKE LOWER(?) ESCAPE '!'`, []any{"%" + escapeLike(value) + "%"}, nil
 	case "message-id":
 		// Match an original Message-ID header, using the same expression as
 		// the existing thread reference index. The caller still scopes visibility.
@@ -786,7 +801,7 @@ func (a *App) messageFieldPredicate(field, value string, access *mailboxReadAcce
 		// 先用表达式索引定位，再排除 trim 会误收的残缺和多重尖括号。
 		return "m.message_id<>'' AND lower(trim(m.message_id,'<>'))=lower(?) AND lower(m.message_id) IN (lower(?),lower(?))", []any{id, id, "<" + id + ">"}, nil
 	case "subject":
-		return `LOWER(m.subject) LIKE LOWER(?) ESCAPE '\'`, []any{"%" + escapeLike(value) + "%"}, nil
+		return `LOWER(m.subject) LIKE LOWER(?) ESCAPE '!'`, []any{"%" + escapeLike(value) + "%"}, nil
 	case "mime":
 		// 附件入库时已去掉参数。只接受完整类型或整类通配符（如 image/*），
 		// 不能把参数、半个子类型或文件扩展名当成 MIME 类型。
@@ -805,7 +820,7 @@ func (a *App) messageFieldPredicate(field, value string, access *mailboxReadAcce
 			return a.messageMIMEFilter("LOWER(sa.content_type)=?"), []any{mediaType}, nil
 		}
 		if subtype == "*" {
-			return `EXISTS (SELECT 1 FROM attachments sa WHERE sa.message_id=m.id AND LOWER(sa.content_type) LIKE ? ESCAPE '\')`, []any{escapeLike(major) + "/%"}, nil
+			return `EXISTS (SELECT 1 FROM attachments sa WHERE sa.message_id=m.id AND LOWER(sa.content_type) LIKE ? ESCAPE '!')`, []any{escapeLike(major) + "/%"}, nil
 		}
 		return `EXISTS (SELECT 1 FROM attachments sa WHERE sa.message_id=m.id AND LOWER(sa.content_type)=?)`, []any{mediaType}, nil
 	case "attachment", "filename", "filetype":
@@ -829,7 +844,7 @@ func (a *App) messageFieldPredicate(field, value string, access *mailboxReadAcce
 		if !canSearchAttachmentMetadata(access) {
 			return "0", nil, nil
 		}
-		return `EXISTS (SELECT 1 FROM attachments sa WHERE sa.message_id=m.id AND LOWER(sa.filename) LIKE LOWER(?) ESCAPE '\')`, []any{pattern}, nil
+		return `EXISTS (SELECT 1 FROM attachments sa WHERE sa.message_id=m.id AND LOWER(sa.filename) LIKE LOWER(?) ESCAPE '!')`, []any{pattern}, nil
 	}
 	return "", nil, nil
 }
@@ -844,7 +859,7 @@ func (a *App) messageSearchLike(term string, searchAttachments bool) (string, []
 	var clauses []string
 	var args []any
 	for _, column := range strings.Fields(webmailSearchColumns) {
-		clause := `LOWER(m.` + column + `) LIKE LOWER(?) ESCAPE '\'`
+		clause := `LOWER(m.` + column + `) LIKE LOWER(?) ESCAPE '!'`
 		switch column {
 		case "to_addrs", "cc_addrs", "bcc_addrs":
 			clause = recipientLike("m."+column, decode)
@@ -855,7 +870,7 @@ func (a *App) messageSearchLike(term string, searchAttachments bool) (string, []
 		clauses = append(clauses, clause)
 	}
 	if searchAttachments {
-		clauses = append(clauses, `EXISTS (SELECT 1 FROM attachments sa WHERE sa.message_id=m.id AND LOWER(sa.filename) LIKE LOWER(?) ESCAPE '\')`)
+		clauses = append(clauses, `EXISTS (SELECT 1 FROM attachments sa WHERE sa.message_id=m.id AND LOWER(sa.filename) LIKE LOWER(?) ESCAPE '!')`)
 		args = append(args, like)
 	}
 	return " AND (" + strings.Join(clauses, " OR ") + ")", args, nil
@@ -953,7 +968,7 @@ func (a *App) webmailSearchFilter(q string, access *mailboxReadAccess, now time.
 		if searchAttachments {
 			// CROSS JOIN 固定从附件出发，避免逐封邮件探测附件。IN 自带去重语义。
 			where.WriteString(` UNION ALL SELECT am.rowid FROM attachments sa CROSS JOIN messages am ON am.id=sa.message_id
- WHERE LOWER(sa.filename) LIKE LOWER(?) ESCAPE '\'`)
+ WHERE LOWER(sa.filename) LIKE LOWER(?) ESCAPE '!'`)
 			args = append(args, like)
 		}
 		where.WriteString(")")

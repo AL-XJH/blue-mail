@@ -249,6 +249,35 @@ test("offline retry stays bounded, never loops on reload and still accepts a cli
   assert.equal(offline.reloads(), 1)
 })
 
+test("returning to a reloaded offline document cannot start another automatic navigation", async () => {
+  const page = offlineDocument("reload", [200])
+  page.actions.pageshow()
+  page.document.hidden = true
+  page.actions.visibilitychange()
+  page.document.hidden = false
+  page.actions.visibilitychange()
+  await page.tick()
+  assert.equal(page.probes.length, 0)
+  assert.equal(page.reloads(), 0)
+  page.actions.click()
+  assert.equal(page.reloads(), 1)
+})
+
+test("a successful probe consumes retry consent even when navigation is cancelled", async () => {
+  const page = offlineDocument("reload", [200, 200], false)
+  page.retry.checked = true
+  page.navigator.onLine = true
+  page.actions.online()
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(page.reloads(), 1)
+  assert.equal(page.retry.checked, false)
+  await page.tick()
+  page.actions.visibilitychange()
+  await page.tick()
+  assert.equal(page.probes.length, 1)
+  assert.equal(page.reloads(), 1)
+})
+
 test("reconnecting waits for consent on the offline page", async () => {
   const page = offlineDocument("reload", [200], false)
   page.navigator.onLine = true

@@ -368,7 +368,7 @@ test("keyboard users can traverse palette rows and styles without tabbing throug
   check("海蓝")
   await press("ArrowLeft")
   check("石墨")
-  for (const options of [{ ctrlKey: true }, { altKey: true }, { isComposing: true }]) {
+  for (const options of [{ ctrlKey: true }, { altKey: true }, { isComposing: true }, { keyCode: 229 }]) {
     assert.equal(await press("ArrowRight", options), false)
     check("石墨")
   }

@@ -1,9 +1,10 @@
+import { adminApi } from "@/lib/admin-api"
 import { StartupReady } from "@/components/route-startup"
 import * as React from "react"
 import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { useSearchParams } from "react-router-dom"
 import { Copy, RefreshCcw } from "lucide-react"
-import { api, type AdminDeliveryQueueItem } from "@/lib/api"
+import type { AdminDeliveryQueueItem } from "@/lib/api-types"
 import { uiMessage, uiText, useLanguage as useUiLanguage } from "@/lib/language"
 import { authSessionGeneration, useAuthSession } from "@/lib/auth-session"
 import { refreshAfterWrite } from "@/lib/query-cache"
@@ -12,7 +13,8 @@ import { copyToClipboard } from "@/lib/clipboard"
 import { cn, formatDate, formatDateTime } from "@/lib/utils"
 import { destructiveOutlineClass } from "@/components/admin-config"
 import { Input } from "@/components/ui/input"
-import { Empty, ListSkeleton, PaginationBar } from "@/components/admin-fields"
+import { Empty, ListSkeleton } from "@/components/admin-fields"
+import { PaginationBar } from "@/components/ui/pagination-bar"
 import { ConfirmDialog } from "@/components/confirm-dialog"
 import { StatusBadge, type StatusTone } from "@/components/status-badge"
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog"
@@ -77,7 +79,7 @@ const label = (value: string) =>
 
 // 这些视图互斥。通知的自动重试任务属于 pending，发信的则属于 failed，
 // 不能再叠加默认的失败筛选。精确 ID 查询同样跨类型和状态检索。
-function queueFilter(view: string): Parameters<typeof api.adminDeliveryQueue>[0] {
+function queueFilter(view: string): Parameters<typeof adminApi.adminDeliveryQueue>[0] {
   switch (view) {
     case "scheduled":
     case "terminal":
@@ -310,7 +312,7 @@ function QueueView({ canUpdate, enabled, generation }: QueueProps & { generation
   const queryKey = ["admin", "delivery-queue", filter, page] as const
   const queue = useQuery({
     queryKey,
-    queryFn: ({ signal }) => api.adminDeliveryQueue({ ...filter, page, limit }, signal),
+    queryFn: ({ signal }) => adminApi.adminDeliveryQueue({ ...filter, page, limit }, signal),
     enabled,
     refetchInterval: enabled && isVisible && autoRefresh && !detail ? 15000 : false,
   })
@@ -347,7 +349,7 @@ function QueueView({ canUpdate, enabled, generation }: QueueProps & { generation
     mutationFn: ({ item, retry, session, key }: QueueWrite) => {
       if (session !== authSessionGeneration()) throw new ApiError(401, "unauthorized")
       // 自动刷新可以先更新缓存，随后 React 才收到通知。按提交时所在页核对任务及租约。
-      const state = qc.getQueryState<Awaited<ReturnType<typeof api.adminDeliveryQueue>>>(key)
+      const state = qc.getQueryState<Awaited<ReturnType<typeof adminApi.adminDeliveryQueue>>>(key)
       const current = state?.data?.items.find((row) => sameAttempt(row, item))
       if (
         !current ||
@@ -358,8 +360,8 @@ function QueueView({ canUpdate, enabled, generation }: QueueProps & { generation
       )
         throw new ApiError(409, "任务状态已变化，请刷新后重新核对。")
       return retry
-        ? api.retryAdminDeliveryQueue(item.queueType, item.id)
-        : api.cancelAdminDeliveryQueue(item.queueType, item.id)
+        ? adminApi.retryAdminDeliveryQueue(item.queueType, item.id)
+        : adminApi.cancelAdminDeliveryQueue(item.queueType, item.id)
     },
     onSettled: (_, error, { retry, item, session }) => {
       if (session !== authSessionGeneration()) return

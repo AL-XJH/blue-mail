@@ -53,7 +53,8 @@ test("admin audit and summaries share their code and defer the HTML reader until
                   permissions: [],
                 },
               })
-            if (path === "/public/settings") return send({ siteTitle: "Blue Mail" })
+            if (path === "/public/settings") return send({ siteTitle: "LapisMail" })
+            if (path === "/favicon.ico" && req.method === "GET") return res.writeHead(204).end()
             calls.push(path)
             if (path === "/admin/send-audit") return send({ items: [audit] })
             if (path === "/admin/messages") return send({ items: messages })

@@ -1,6 +1,6 @@
 import { StartupReady } from "@/components/route-startup"
 import * as React from "react"
-import { isRouteErrorResponse, useLocation, useRouteError } from "react-router-dom"
+import { isRouteErrorResponse } from "react-router-dom"
 import { Home, RefreshCcw, TriangleAlert, WifiOff, X } from "lucide-react"
 import { NativeCheckbox } from "@/components/ui/native-checkbox"
 import { Button } from "@/components/ui/button"
@@ -16,17 +16,25 @@ function isChunkLoadError(error: unknown): boolean {
   )
 }
 
-function errorTitle(error: unknown, online: boolean): string {
-  if (isChunkLoadError(error)) {
-    return online ? "页面资源加载失败，请重新加载" : "网络已断开，请联网后重新加载"
+// Move focus before React removes the retry control.
+function restoreReloadFocus(retry: HTMLLabelElement | null) {
+  return () => {
+    if (retry?.contains(document.activeElement))
+      retry.previousElementSibling?.querySelector("button")?.focus()
   }
-  if (isRouteErrorResponse(error) && error.status === 404) return "页面不存在"
-  return "页面加载失败"
 }
 
 function ErrorPanel({ error }: { error: unknown }) {
   const online = useOnline()
-  const offline = !online && isChunkLoadError(error)
+  const chunkError = isChunkLoadError(error)
+  const offline = chunkError && !online
+  const title = offline
+    ? "网络已断开，请联网后重新加载"
+    : chunkError
+      ? "页面资源加载失败，请重新加载"
+      : isRouteErrorResponse(error) && error.status === 404
+        ? "页面不存在"
+        : "页面加载失败"
   // 只在当前错误页保留授权。先清掉选择，即使刷新被阻止也不会反复重试。
   const retry = React.useRef(false)
   function reload() {
@@ -34,8 +42,8 @@ function ErrorPanel({ error }: { error: unknown }) {
     window.location.reload()
   }
   React.useEffect(() => {
-    if (online && retry.current && isChunkLoadError(error)) reload()
-  }, [online, error])
+    if (online && retry.current && chunkError) reload()
+  }, [online, chunkError])
   return (
     <div
       className="grid min-h-dvh place-items-center bg-muted/20 px-4 py-8"
@@ -57,7 +65,7 @@ function ErrorPanel({ error }: { error: unknown }) {
           aria-live="polite"
           className="mb-6 text-balance text-lg font-semibold leading-snug tracking-tight sm:text-xl"
         >
-          {uiText(errorTitle(error, online))}
+          {uiText(title)}
         </h1>
         <div className="grid gap-2 min-[320px]:grid-cols-2 sm:gap-3">
           <Button type="button" className="px-2" onClick={reload}>
@@ -78,7 +86,10 @@ function ErrorPanel({ error }: { error: unknown }) {
           </Button>
         </div>
         {offline && (
-          <label className="mt-3 flex min-h-11 cursor-pointer items-center justify-center gap-2 rounded-lg border bg-muted/40 px-2 text-sm hover:bg-accent">
+          <label
+            ref={restoreReloadFocus}
+            className="mt-3 flex min-h-11 cursor-pointer items-center justify-center gap-2 rounded-lg border bg-muted/40 px-2 text-sm hover:bg-accent"
+          >
             <NativeCheckbox
               onChange={(event) => {
                 retry.current = event.currentTarget.checked
@@ -92,19 +103,21 @@ function ErrorPanel({ error }: { error: unknown }) {
   )
 }
 
-export function RouteErrorPage() {
-  const error = useRouteError()
-  const location = useLocation()
-  return <ErrorPanel key={location.key} error={error} />
-}
-
-type RootErrorBoundaryState = { error: unknown; hasError: boolean }
+type RootErrorBoundaryState = { error: unknown; hasError: boolean; resetKey?: string }
 
 export class RootErrorBoundary extends React.Component<
-  { children: React.ReactNode; fallback?: React.ReactNode },
+  { children: React.ReactNode; fallback?: React.ReactNode; resetKey?: string },
   RootErrorBoundaryState
 > {
   state: RootErrorBoundaryState = { error: null, hasError: false }
+
+  // 只有失败后的导航才替换错误页，正常切换查询参数时保留编辑状态。
+  static getDerivedStateFromProps(
+    { resetKey }: { resetKey?: string },
+    state: RootErrorBoundaryState
+  ) {
+    return resetKey === state.resetKey ? null : { resetKey, error: null, hasError: false }
+  }
 
   static getDerivedStateFromError(error: unknown): RootErrorBoundaryState {
     return { error, hasError: true }

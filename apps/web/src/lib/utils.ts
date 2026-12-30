@@ -6,6 +6,11 @@ export function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs))
 }
 
+// 部分输入法在确认候选时已清除 isComposing，但仍会发送 229。
+export function isComposing(event: KeyboardEvent) {
+  return event.isComposing || event.keyCode === 229
+}
+
 // 固定格式各自按语言惰性缓存。翻页时不必为每一行重新创建和序列化选项。
 function dateFormat(options: Intl.DateTimeFormatOptions) {
   const formatters = new Map<Language, Intl.DateTimeFormat>()

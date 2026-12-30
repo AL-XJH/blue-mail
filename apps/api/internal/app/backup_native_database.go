@@ -230,11 +230,18 @@ func lockNativeBackupTables(ctx context.Context, tx *sql.Tx, header nativedb.Hea
 		}
 		return nil
 	}
-	for _, name := range names {
-		rows, err := tx.QueryContext(ctx, "SELECT * FROM "+name+" LIMIT 0")
-		if err != nil || rows.Close() != nil {
-			return errNativeDatabaseBackup
-		}
+	// MySQL resolves every UNION branch, taking transaction-duration
+	// metadata locks without reading rows or ending the snapshot transaction.
+	for i, name := range names {
+		names[i] = "SELECT 1 FROM " + name + " WHERE FALSE"
+	}
+	rows, err := tx.QueryContext(ctx, strings.Join(names, " UNION ALL "))
+	if err != nil {
+		return errNativeDatabaseBackup
+	}
+	defer rows.Close()
+	if rows.Next() || rows.Err() != nil {
+		return errNativeDatabaseBackup
 	}
 	return nil
 }

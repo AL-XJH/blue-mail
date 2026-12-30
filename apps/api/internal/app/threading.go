@@ -101,9 +101,13 @@ func formatMessageIDHeader(value string) string {
 // 查询和 SQLite 表达式索引必须使用相同的规范化规则。
 const threadMessageIDExpr = `lower(trim(message_id,'<>'))`
 
-func threadReferenceQuery(placeholders string) string {
+func threadReferenceQuery(driver, placeholders string) string {
+	expr := threadMessageIDExpr
+	if driver == databaseDriverMySQL {
+		expr = `lower(trim(trailing '>' from trim(leading '<' from message_id)))`
+	}
 	return `SELECT message_id, COALESCE(thread_id,'') FROM messages
- WHERE mailbox_id=? AND message_id<>'' AND ` + threadMessageIDExpr + ` IN (` + placeholders + `)`
+ WHERE mailbox_id=? AND message_id<>'' AND ` + expr + ` IN (` + placeholders + `)`
 }
 
 func (a *App) resolveThreadID(ctx context.Context, mailboxID, messageID, inReplyTo, references string) (string, error) {
@@ -130,7 +134,7 @@ func (a *App) resolveThreadIDWithDB(ctx context.Context, db dbExecutor, mailboxI
 			}
 			// 只查一次：References 由发件人控制，逐条查询会被单个发件人放大成
 			// 事务内的成千上万次往返。
-			rows, err := q.QueryContext(ctx, threadReferenceQuery(placeholders), args...)
+			rows, err := q.QueryContext(ctx, threadReferenceQuery(a.config().DBDriver, placeholders), args...)
 			if err != nil {
 				return "", err
 			}

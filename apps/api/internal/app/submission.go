@@ -926,10 +926,9 @@ func (a *App) prepareSubmittedMessage(ctx context.Context, user *User, raw []byt
 	}
 	msg.From = authAddress
 	msg.FromName = fromName
-	// parseMaildirMessage 已经解析了第一个字段。补齐其余可见地址后再推断密送，
-	// 避免重复解析长列表，也不要把仅出现在后续字段的收件人归入 Bcc。
-	msg.To = submissionVisibleAddresses(msg.To, header.Values("To"))
-	msg.CC = submissionVisibleAddresses(msg.CC, header.Values("Cc"))
+	// parseMaildirMessage 已解析全部可见收件人，去重后再从信封推断密送。
+	msg.To = dedupeEmails(msg.To)
+	msg.CC = dedupeEmails(msg.CC)
 	msg.BCC = deduceBCCRecipients(recipients, msg.To, msg.CC)
 	msg.IsRead = true
 	msg.RawPath = ""
@@ -1639,13 +1638,6 @@ func singleHeaderAddress(value string) (string, string, bool) {
 		return "", "", false
 	}
 	return address, strings.TrimSpace(decodeMIMEHeader(item.Name)), true
-}
-
-func submissionVisibleAddresses(first, fields []string) []string {
-	for i := 1; i < len(fields); i++ {
-		first = append(first, addressList(fields[i])...)
-	}
-	return dedupeEmails(first)
 }
 
 func deduceBCCRecipients(envelope, to, cc []string) []string {

@@ -3,6 +3,7 @@ import { useMe } from "@/hooks/use-me"
 import { api, type Mailbox, type ExternalImapFolder, type ListResponse } from "@/lib/api"
 import { checkedExternalAccounts, externalMailScope } from "@/lib/mail-validation"
 import { hasPermission } from "@/lib/permissions"
+import { ApiError } from "@/lib/ui-errors"
 
 function visibleFolders(page: ListResponse<ExternalImapFolder>) {
   const seen = new Set<string>()
@@ -46,14 +47,22 @@ export function useMiniAppExternal(
   )
   const directory = useQuery({
     queryKey: ["miniapp-folders", user?.id, externalMailScope(account)],
-    queryFn: () => api.externalFolders(account!.id),
-    select: visibleFolders,
+    queryFn: async () => {
+      try {
+        return visibleFolders(await api.externalFolders(account!.id))
+      } catch (error) {
+        // 临时故障交给查询保留同一连接的旧目录。明确拒绝时替换缓存，
+        // 避免随后重试遇到网络故障又显示已失去权限的目录。
+        if (error instanceof ApiError && [401, 403, 404].includes(error.status)) return null
+        throw error
+      }
+    },
     enabled: !!account,
     retry: false,
     staleTime: 60_000,
     gcTime: 0,
   })
-  const folders = account && directory.isSuccess ? directory.data : []
+  const folders = account ? (directory.data ?? []) : []
   const folder =
     folders.find((item) => item.name === folderName) ??
     folders.find((item) => item.role === "Inbox") ??
@@ -74,7 +83,7 @@ export function useMiniAppExternal(
           ? "无法加载外部邮箱"
           : accountId && !account && (list.isSuccess || (!!user && !allowed))
             ? "外部邮箱不可用，请切换邮箱"
-            : account && directory.isError
+            : account && (directory.isError || directory.data === null)
               ? "无法加载外部文件夹"
               : account && directory.isSuccess && !folder
                 ? "没有可用的外部文件夹"

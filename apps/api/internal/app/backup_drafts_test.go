@@ -368,9 +368,6 @@ func TestBackupDraftPostgresSnapshotWithThreadColumns(t *testing.T) {
 	conn, count := isolatedPostgresSchema(t)
 	ctx := t.Context()
 	for _, stmt := range []string{
-		// The base external schema only includes thread_id. Exercise snapshots
-		// that also have the three MIME header columns.
-		`ALTER TABLE messages ADD COLUMN reply_to TEXT, ADD COLUMN in_reply_to TEXT, ADD COLUMN msg_references TEXT`,
 		`INSERT INTO users(id,email,display_name,role,password_hash,created_at,updated_at) VALUES('u','user@example.test','','user','','','')`,
 		`INSERT INTO domains(id,name,dkim_selector,dkim_public_key,dkim_private_key,created_at,updated_at) VALUES('d','example.test','','','','','')`,
 		`INSERT INTO mailboxes(id,user_id,domain_id,local_part,address,display_name,password_hash,created_at,updated_at) VALUES('mb','u','d','user','user@example.test','','','','')`,

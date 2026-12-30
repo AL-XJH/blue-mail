@@ -10,6 +10,7 @@ import { MemoryRouter } from "react-router-dom"
 Object.defineProperty(globalThis, "localStorage", { value: window.localStorage })
 window.matchMedia = () => Object.assign(new window.EventTarget(), { matches: true })
 globalThis.FormData = window.FormData
+const { authApi } = await import("@/lib/auth-api")
 const { ProfilePage } = await import("@/pages/profile")
 const { api } = await import("@/lib/api")
 const { startAuthSession } = await import("@/lib/auth-session")
@@ -39,7 +40,7 @@ async function setup(t) {
     await act(async () => root.unmount())
     client.clear()
   })
-  t.mock.method(api, "me", async () => ({
+  t.mock.method(authApi, "me", async () => ({
     user: {
       id: "user",
       role: "user",
@@ -48,7 +49,7 @@ async function setup(t) {
       permissions: [],
     },
   }))
-  t.mock.method(api, "publicSettings", async () => ({}))
+  t.mock.method(authApi, "publicSettings", async () => ({}))
   const reads = t.mock.method(api, "linuxDoIdentity", async () => ({
     linked: true,
     username: "first",

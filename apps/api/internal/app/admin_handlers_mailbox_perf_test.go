@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/go-chi/chi/v5"
 )
 
 func seedAdminMailboxPages(tb testing.TB, a *App) {
@@ -168,4 +170,36 @@ func TestPostgresFolderUIDValidity(t *testing.T) {
 			t.Fatal(got, err)
 		}
 	}
+}
+
+func BenchmarkAdminMailboxTransfer(b *testing.B) {
+	a, counts := countedAdminApp(b)
+	admin := benchUser(b, a)
+	seedAdminTarget(b, a, 0)
+	box, err := a.mailboxForUser(b.Context(), admin.ID)
+	if err != nil {
+		b.Fatal(err)
+	}
+	path := "/api/admin/mailboxes/" + box.ID
+	cookie, err := a.insertSession(adminMutationRequest(admin, path, ""), a.db, admin.ID)
+	if err != nil {
+		b.Fatal(err)
+	}
+	router := chi.NewRouter()
+	router.Post("/api/admin/mailboxes/{id}", a.handleUpdateMailbox)
+	owner, next := admin.ID, "target"
+	*counts = adminSQLCounts{}
+	for b.Loop() {
+		r := adminMutationRequest(admin, path, jsonEncode(map[string]string{"userId": next}))
+		r.Header.Set("Content-Type", "application/json")
+		r.AddCookie(cookie)
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, r)
+		if w.Code != 200 || !strings.Contains(w.Body.String(), `"userId":"`+next+`"`) {
+			b.Fatalf("unexpected transfer response, status=%d", w.Code)
+		}
+		owner, next = next, owner
+	}
+	b.ReportMetric(float64(counts.reads)/float64(b.N), "reads/op")
+	b.ReportMetric(float64(counts.writes)/float64(b.N), "writes/op")
 }

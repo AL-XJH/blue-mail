@@ -59,7 +59,9 @@ const mysqlMessageGeneratedDefinitions = `mailbox_raw_path_key BINARY(32) GENERA
 			) VIRTUAL,
 			UNIQUE INDEX idx_messages_mailbox_raw_path (mailbox_id,mailbox_raw_path_key),
 			UNIQUE INDEX idx_messages_unregistered_raw_path (unregistered_raw_path_key),
-			UNIQUE INDEX idx_messages_folder_imap_uid (folder_id,positive_imap_uid)`
+			UNIQUE INDEX idx_messages_folder_imap_uid (folder_id,positive_imap_uid),
+			` + mysqlDraftTokenKeyColumn + `,
+			UNIQUE INDEX ` + mysqlDraftTokenIndex
 
 const mysqlSendQueueGeneratedDefinitions = `dedupe_message_id VARCHAR(512) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin GENERATED ALWAYS AS (
 				CASE WHEN message_id<>'' THEN message_id ELSE NULL END

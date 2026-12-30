@@ -181,13 +181,13 @@ func (a *App) storeDeliveryEvent(r *http.Request, tx *sql.Tx, event deliveryWebh
 	}
 	q, found := queues[event.QueueID]
 	if event.QueueID == "" {
-		// Without a primary key, retain the indexed newest-row lookup and
-		// verify all supplied identifiers against that same row below.
+		// Match the send detail ordering when timestamps tie and verify all
+		// supplied identifiers against that same row below.
 		field, value := "sent_message_id", event.MessageID
 		if value == "" {
 			field, value = "message_id", event.RFCMessageID
 		}
-		err := tx.QueryRowContext(r.Context(), deliveryQueueSelect+field+"=? ORDER BY created_at DESC LIMIT 1", value).Scan(&q.id, &q.sentID, &q.rfcID, &q.recipientsJSON, &q.mailboxID)
+		err := tx.QueryRowContext(r.Context(), deliveryQueueSelect+field+"=? ORDER BY created_at DESC,id DESC LIMIT 1", value).Scan(&q.id, &q.sentID, &q.rfcID, &q.recipientsJSON, &q.mailboxID)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return false, err
 		}

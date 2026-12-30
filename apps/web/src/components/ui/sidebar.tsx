@@ -5,7 +5,8 @@ import { cva, type VariantProps } from "class-variance-authority"
 import { PanelLeft } from "lucide-react"
 
 import { useIsMobile } from "@/hooks/use-mobile"
-import { cn } from "@/lib/utils"
+import { cn, isComposing } from "@/lib/utils"
+import { DesktopSidebar } from "@/components/desktop-sidebar"
 import { Button } from "@/components/ui/button"
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet"
 import type { SidebarTooltipProps } from "@/components/ui/sidebar-tooltip"
@@ -134,11 +135,11 @@ const SidebarProvider = React.forwardRef<
         const target = event.target
         if (
           !event.defaultPrevented &&
-          !event.isComposing &&
-          event.key === SIDEBAR_KEYBOARD_SHORTCUT &&
           (event.metaKey || event.ctrlKey) &&
           !event.shiftKey &&
-          !event.altKey
+          !event.altKey &&
+          !isComposing(event) &&
+          event.key.toLowerCase() === SIDEBAR_KEYBOARD_SHORTCUT
         ) {
           if (target instanceof Element) {
             if (target.closest("input, textarea, select, [role=textbox]")) return
@@ -232,7 +233,8 @@ const Sidebar = React.forwardRef<
     },
     ref
   ) => {
-    const { isMobile, state, openMobile, setOpenMobile, registerCollapsible } = useSidebar()
+    const { isMobile, state, openMobile, setOpenMobile, registerCollapsible, setOpen } =
+      useSidebar()
     React.useLayoutEffect(() => {
       if (collapsible !== "none") return registerCollapsible()
     }, [collapsible, registerCollapsible])
@@ -279,6 +281,31 @@ const Sidebar = React.forwardRef<
             <div className="flex h-full w-full flex-col">{children}</div>
           </SheetContent>
         </Sheet>
+      )
+    }
+
+    if (collapsible === "icon" && side === "left" && variant === "sidebar") {
+      return (
+        <DesktopSidebar
+          collapsed={state === "collapsed"}
+          onCollapseChange={(fold) => setOpen(!fold)}
+        >
+          <div
+            ref={ref}
+            data-state={state}
+            data-collapsible={state === "collapsed" ? "icon" : ""}
+            data-side={side}
+            data-variant={variant}
+            data-sidebar="sidebar"
+            className={cn(
+              "group flex h-full flex-col bg-sidebar text-sidebar-foreground",
+              className
+            )}
+            {...props}
+          >
+            {children}
+          </div>
+        </DesktopSidebar>
       )
     }
 

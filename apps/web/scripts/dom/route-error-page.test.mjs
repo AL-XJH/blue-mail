@@ -96,3 +96,56 @@ test("offline retry is limited to fatal chunk errors and never offered over an e
   assert.ok(host.querySelector('[role="alert"]'))
   assert.equal(host.querySelector("input"), null)
 })
+
+test("network recovery returns focus from the disappearing retry checkbox to reload", async (t) => {
+  let online = false
+  t.mock.getter(window.navigator, "onLine", () => online)
+  const host = document.getElementById("root")
+  const root = createRoot(host, { onCaughtError() {} })
+  t.after(() => act(() => root.unmount()))
+  function Failure() {
+    throw new Error("ChunkLoadError")
+  }
+  await act(() => root.render(h(RootErrorBoundary, null, h(Failure))))
+  const [reload, home] = host.querySelectorAll("button")
+  const retry = () => host.querySelector('input[type="checkbox"]')
+  const change = (next, type) => act(() => {
+    online = next
+    window.dispatchEvent(new Event(type))
+  })
+  retry().focus()
+  assert.ok(document.activeElement === retry())
+  await change(true, "pageshow")
+  assert.equal(retry(), null)
+  assert.ok(document.activeElement === reload, document.activeElement.tagName)
+  await change(false, "offline")
+  retry().focus()
+  home.focus()
+  await change(true, "online")
+  assert.ok(document.activeElement === home)
+})
+
+test("navigation recovers a failed route without remounting a working editor", async (t) => {
+  const host = document.getElementById("root")
+  const root = createRoot(host, { onCaughtError() {} })
+  t.after(() => act(() => root.unmount()))
+  function Page({ fail }) {
+    if (fail) throw new Error("ChunkLoadError")
+    return h("textarea")
+  }
+  const render = (resetKey, fail = false) =>
+    act(() => root.render(h(RootErrorBoundary, { resetKey }, h(Page, { fail }))))
+  await render("first")
+  const editor = host.querySelector("textarea")
+  editor.value = "draft"
+  await render("search")
+  assert.ok(editor === host.querySelector("textarea"))
+  assert.equal(editor.value, "draft")
+  await render("broken", true)
+  assert.ok(host.querySelector("h1"))
+  await render("broken")
+  assert.ok(host.querySelector("h1"))
+  await render("back")
+  assert.ok(host.querySelector("textarea"))
+  assert.ok(!host.querySelector("h1"))
+})

@@ -3,6 +3,7 @@ import assert from "node:assert/strict"
 import { after, test, type TestContext } from "node:test"
 import { setTimeout as delay } from "node:timers/promises"
 import { act } from "react"
+import { MemoryRouter } from "react-router-dom"
 import { createRoot } from "react-dom/client"
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
 import AdminDeliveryQueueSection from "../components/admin-delivery-queue"
@@ -62,7 +63,9 @@ async function mount(t: TestContext, desktop: boolean) {
   await act(async () =>
     root.render(
       <QueryClientProvider client={client}>
-        <AdminDeliveryQueueSection canUpdate enabled />
+        <MemoryRouter initialEntries={["/admin?section=deliveryQueue"]}>
+          <AdminDeliveryQueueSection canUpdate enabled />
+        </MemoryRouter>
         <Toaster />
       </QueryClientProvider>
     )
@@ -132,10 +135,15 @@ test("cancel confirmation follows the queue type and disables on a background re
   ])
 })
 
-// A manual refresh is still in transit when a worker takes the lease. A 409
+// A manual refresh starts while a retry is waiting for its receipt. A 409
 // must replace that read and keep row actions locked until the new GET settles.
 test("mobile retry conflict replaces the pending list and ignores its late success", async (t) => {
   const calls: string[] = []
+  let sendConflict!: () => void
+  const conflict = new Promise<Response>((resolve) => {
+    sendConflict = () =>
+      resolve(Response.json({ error: "delivery queue item changed" }, { status: 409 }))
+  })
   let oldSignal: AbortSignal | null | undefined
   let oldList!: (response: Response) => void
   let freshList!: (response: Response) => void
@@ -146,16 +154,16 @@ test("mobile retry conflict replaces the pending list and ignores its late succe
     freshList = resolve
   })
   t.after(() => {
+    sendConflict()
     oldList(page())
     freshList(page())
   })
   t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
     const method = init.method || "GET"
     calls.push(method + " " + url)
-    if (method === "POST")
-      return Response.json({ error: "delivery queue item changed" }, { status: 409 })
+    if (method === "POST") return conflict
     if (calls.length === 1) return page(job)
-    if (calls.length === 2) {
+    if (calls.length === 3) {
       oldSignal = init.signal
       return stale
     }
@@ -163,9 +171,13 @@ test("mobile retry conflict replaces the pending list and ignores its late succe
   })
   await mount(t, false)
   assert.equal(document.querySelector("table"), null)
+  await click("重试")
   await click("刷新")
   assert.equal(oldSignal?.aborted, false)
-  await click("重试")
+  assert.equal(button("重试")?.disabled, true)
+  await act(async () => {
+    sendConflict()
+  })
   await waitFor(
     "conflict and next read",
     () => calls.length === 4 && !!document.body.textContent?.includes("重试失败")
@@ -181,8 +193,8 @@ test("mobile retry conflict replaces the pending list and ignores its late succe
   assert.ok(button("other"))
   assert.deepEqual(calls, [
     "GET " + failed,
-    "GET " + failed,
     "POST " + queue + "/send/shared%2Bid/retry",
+    "GET " + failed,
     "GET " + failed,
   ])
 })

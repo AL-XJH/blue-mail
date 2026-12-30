@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -8,17 +9,52 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+
+	"github.com/go-sql-driver/mysql"
 )
 
 func TestMailboxShareUserSearchMatchesLiteralCharacters(t *testing.T) {
 	check := func(t *testing.T, a *App) {
 		t.Helper()
+		create := "CREATE TEMPORARY TABLE "
+		if a.config().DBDriver == databaseDriverMySQL {
+			// MySQL cannot reference one temporary table twice in a statement.
+			// Use regular tables in a private schema so the two
+			// permission_groups references work as in production.
+			cfg := *a.config()
+			dsn, err := mysql.ParseDSN(cfg.DBDSN)
+			if err != nil {
+				t.Fatal("invalid MySQL test DSN")
+			}
+			dsn.DBName = newID("test_share_search")
+			schema := "`" + dsn.DBName + "`"
+			adminDB := a.db
+			if _, err := adminDB.ExecContext(t.Context(), "CREATE DATABASE "+schema); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if _, err := adminDB.ExecContext(context.Background(), "DROP DATABASE "+schema); err != nil {
+					t.Error(err)
+				}
+			})
+			// Every connection must use the private schema, including after reconnects.
+			cfg.DBDSN = dsn.FormatDSN()
+			db, err := openDatabase(t.Context(), cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = db.Close() })
+			fixture := newTestAppWithConfigValue(cfg)
+			fixture.db, fixture.log = db, a.log
+			a = fixture
+			create = "CREATE TABLE "
+		}
 		for _, stmt := range []string{
-			"CREATE TEMPORARY TABLE users (id VARCHAR(64) PRIMARY KEY, email VARCHAR(320), display_name VARCHAR(255), role VARCHAR(16), disabled INTEGER)",
-			"CREATE TEMPORARY TABLE permission_groups (id VARCHAR(64), permissions_json TEXT)",
-			"CREATE TEMPORARY TABLE user_permission_groups (user_id VARCHAR(64), group_id VARCHAR(64))",
+			"users (id VARCHAR(64) PRIMARY KEY, email VARCHAR(320), display_name VARCHAR(255), role VARCHAR(16), disabled INTEGER)",
+			"permission_groups (id VARCHAR(64), permissions_json TEXT)",
+			"user_permission_groups (user_id VARCHAR(64), group_id VARCHAR(64))",
 		} {
-			if _, err := a.db.Exec(stmt); err != nil {
+			if _, err := a.db.Exec(create + stmt); err != nil {
 				t.Fatal(err)
 			}
 		}

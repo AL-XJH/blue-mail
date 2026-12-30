@@ -6,8 +6,8 @@ import { act, createElement as h } from "react"
 import { createRoot } from "react-dom/client"
 import { onlineManager, QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query"
 
+const { adminApi } = await import("@/lib/admin-api")
 const { default: MailTemplatesPanel } = await import("@/components/admin-mail-templates")
-const { api } = await import("@/lib/api")
 const key = ["admin", "mail-templates"]
 const initial = {
   key: "welcome",
@@ -31,7 +31,7 @@ const settle = () => act(async () => delay(20))
 after(() => window.close())
 
 function Panel({ canReset }) {
-  const query = useQuery({ queryKey: key, queryFn: api.mailTemplates })
+  const query = useQuery({ queryKey: key, queryFn: adminApi.mailTemplates })
   return h(MailTemplatesPanel, {
     templates: query.data?.items ?? [],
     loading: query.isLoading,

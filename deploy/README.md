@@ -76,6 +76,8 @@ docker compose down
 curl -fsSL https://raw.githubusercontent.com/AL-XJH/blue-mail/main/install.sh | bash -s -- upgrade v1.1.52
 ```
 
+升级或回滚时，先停止处理同一出站队列的所有 API 实例，再启动目标版本。旧版本无法识别正文传输阶段的租约。回滚到旧版本前，用当前版本处理完仍处于 `sending` 状态的任务，并核对投递结果未知的任务，避免重复发送。
+
 ### 端口与配置回退
 
 升级会识别当前项目已发布的端口，沿用 `.env` 中的映射。若非默认端口被其他程序占用，安装器会停止，请通过 `BLUE_MAIL_HTTP_PORT` 或 `BLUE_MAIL_HTTPS_PORT` 重新指定。自定义访问地址会保留，需自行核对代理、后台访问地址和端口是否一致。

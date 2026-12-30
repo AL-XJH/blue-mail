@@ -578,10 +578,10 @@ type smtpSendResult struct {
 }
 
 func (a *App) sendSMTP(from string, recipients []string, mimeBytes []byte) (smtpSendResult, error) {
-	return sendSMTPWithConfig(*a.config(), from, recipients, mimeBytes)
+	return sendSMTPWithConfig(*a.config(), from, recipients, mimeBytes, nil)
 }
 
-func sendSMTPWithConfig(cfg Config, from string, recipients []string, mimeBytes []byte) (smtpSendResult, error) {
+func sendSMTPWithConfig(cfg Config, from string, recipients []string, mimeBytes []byte, beforeData func() error) (smtpSendResult, error) {
 	host, tlsConfig := smtpRelayConfig(cfg)
 	addr := net.JoinHostPort(host, cfg.SMTPPort)
 	var auth smtp.Auth
@@ -589,9 +589,9 @@ func sendSMTPWithConfig(cfg Config, from string, recipients []string, mimeBytes 
 		auth = smtp.PlainAuth("", cfg.SMTPUsername, cfg.SMTPPassword, host)
 	}
 	if cfg.SMTPRequireTLS && cfg.SMTPPort == "465" {
-		return sendSMTPImplicitTLS(addr, host, tlsConfig, auth, from, recipients, mimeBytes)
+		return sendSMTPImplicitTLS(addr, host, tlsConfig, auth, from, recipients, mimeBytes, beforeData)
 	}
-	return sendSMTPWithSTARTTLS(addr, host, tlsConfig, cfg.SMTPRequireTLS, auth, from, recipients, mimeBytes)
+	return sendSMTPWithSTARTTLS(addr, host, tlsConfig, cfg.SMTPRequireTLS, auth, from, recipients, mimeBytes, beforeData)
 }
 
 // net/smtp 的客户端与 PlainAuth 必须使用相同的中继主机名。回环投递时
@@ -618,10 +618,10 @@ func isLoopbackSMTPHost(host string) bool {
 }
 
 func sendSMTPPlain(addr, host string, auth smtp.Auth, from string, recipients []string, mimeBytes []byte) (smtpSendResult, error) {
-	return sendSMTPWithSTARTTLS(addr, host, &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}, false, auth, from, recipients, mimeBytes)
+	return sendSMTPWithSTARTTLS(addr, host, &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}, false, auth, from, recipients, mimeBytes, nil)
 }
 
-func sendSMTPWithSTARTTLS(addr, host string, tlsConfig *tls.Config, requireTLS bool, auth smtp.Auth, from string, recipients []string, mimeBytes []byte) (smtpSendResult, error) {
+func sendSMTPWithSTARTTLS(addr, host string, tlsConfig *tls.Config, requireTLS bool, auth smtp.Auth, from string, recipients []string, mimeBytes []byte, beforeData func() error) (smtpSendResult, error) {
 	conn, err := net.DialTimeout("tcp", addr, 10*time.Second)
 	if err != nil {
 		return smtpSendResult{}, err
@@ -641,7 +641,7 @@ func sendSMTPWithSTARTTLS(addr, host string, tlsConfig *tls.Config, requireTLS b
 	} else if requireTLS {
 		return smtpSendResult{}, errors.New("smtp server does not support STARTTLS")
 	}
-	return sendSMTPMessage(client, auth, from, recipients, mimeBytes)
+	return sendSMTPMessage(client, auth, from, recipients, mimeBytes, beforeData)
 }
 
 // implicitTLSAuth 告诉 net/smtp 连接已经是 TLS：idleConn 嵌入 *tls.Conn 后，
@@ -656,7 +656,7 @@ func (a implicitTLSAuth) Start(server *smtp.ServerInfo) (string, []byte, error) 
 	return a.Auth.Start(&info)
 }
 
-func sendSMTPImplicitTLS(addr, host string, tlsConfig *tls.Config, auth smtp.Auth, from string, recipients []string, mimeBytes []byte) (smtpSendResult, error) {
+func sendSMTPImplicitTLS(addr, host string, tlsConfig *tls.Config, auth smtp.Auth, from string, recipients []string, mimeBytes []byte, beforeData func() error) (smtpSendResult, error) {
 	if auth != nil {
 		auth = implicitTLSAuth{Auth: auth}
 	}
@@ -671,10 +671,10 @@ func sendSMTPImplicitTLS(addr, host string, tlsConfig *tls.Config, auth smtp.Aut
 		return smtpSendResult{}, err
 	}
 	defer client.Close()
-	return sendSMTPMessage(client, auth, from, recipients, mimeBytes)
+	return sendSMTPMessage(client, auth, from, recipients, mimeBytes, beforeData)
 }
 
-func sendSMTPMessage(client *smtp.Client, auth smtp.Auth, from string, recipients []string, mimeBytes []byte) (smtpSendResult, error) {
+func sendSMTPMessage(client *smtp.Client, auth smtp.Auth, from string, recipients []string, mimeBytes []byte, beforeData func() error) (smtpSendResult, error) {
 	result := smtpSendResult{}
 	if auth != nil {
 		if err := client.Auth(auth); err != nil {
@@ -729,6 +729,13 @@ func sendSMTPMessage(client *smtp.Client, auth smtp.Auth, from string, recipient
 	wc, err := client.Data()
 	if err != nil {
 		return result, err
+	}
+	// DATA has received 354. If recording the attempt fails, the caller closes
+	// the connection without closing wc, which would submit the DATA terminator.
+	if beforeData != nil {
+		if err := beforeData(); err != nil {
+			return result, err
+		}
 	}
 	if _, err := wc.Write(mimeBytes); err != nil {
 		// Write 中途失败时仍要 Close：它会补发 DATA 结束符并读取服务器的最终应答。

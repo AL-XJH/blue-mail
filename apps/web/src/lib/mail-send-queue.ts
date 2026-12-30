@@ -1,4 +1,4 @@
-import { REQUEST_TIMEOUT_MS } from "./api"
+import { REQUEST_TIMEOUT_MS } from "./api-request"
 import { authSessionGeneration, expireAuthSession } from "./auth-session"
 import { ApiError, TimeoutError } from "./ui-errors"
 

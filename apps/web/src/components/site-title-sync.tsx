@@ -1,7 +1,6 @@
+import { authApi } from "@/lib/auth-api"
 import * as React from "react"
-import type { createBrowserRouter } from "react-router-dom"
 import { useQuery } from "@tanstack/react-query"
-import { api } from "@/lib/api"
 import { DEFAULT_SITE_TITLE, displaySiteTitle } from "@/lib/constants"
 import { uiText } from "@/lib/language"
 import { useOnline } from "@/lib/use-online"
@@ -14,16 +13,13 @@ const pageNames = new Map([
   ["profile", "个人设置"],
   ["*", "页面不存在"],
 ])
-const noSubscription = () => () => {}
 
-export function SiteTitleSync({ router }: { router?: ReturnType<typeof createBrowserRouter> }) {
-  const page = React.useSyncExternalStore(router?.subscribe ?? noSubscription, () =>
-    pageNames.get(router?.state.matches.at(-1)?.route.path ?? "")
-  )
+export function SiteTitleSync({ path }: { path?: string }) {
+  const page = pageNames.get(path ?? "")
   const online = useOnline()
   const { data: title } = useQuery({
     queryKey: ["public-settings"],
-    queryFn: api.publicSettings,
+    queryFn: authApi.publicSettings,
     // 与邮件列表共用五分钟内的公开设置。登录、注册等观察者仍按各自的时效刷新。
     staleTime: 5 * 60_000,
     select: (settings) => displaySiteTitle(settings?.siteTitle),

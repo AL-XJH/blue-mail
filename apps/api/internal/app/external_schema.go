@@ -38,12 +38,16 @@ const collectionTargetIndex = "CREATE INDEX IF NOT EXISTS idx_domain_collections
 // of this index. InnoDB already supplies a full index for the foreign key.
 const oauthStateUserIndex = "CREATE INDEX IF NOT EXISTS idx_oauth_login_states_user ON oauth_login_states(user_id) WHERE user_id IS NOT NULL"
 
+func postgresAdminPageIndexes() string {
+	return "CREATE INDEX IF NOT EXISTS " + strings.Join([]string{
+		inviteCreatorIndex, aliasDomainIndex, mailboxDomainIndex, mailboxUserIndex, shareOwnerIndex, userRoleIndex, externalIMAPLocalFolderIndex,
+	}, ";CREATE INDEX IF NOT EXISTS ")
+}
+
 func ensureAdminPageIndexes(ctx context.Context, conn *sql.Conn, driver string) error {
 	if driver == databaseDriverPostgres {
 		// pgx executes parameter-free statements together in a single round trip.
-		_, err := conn.ExecContext(ctx, "CREATE INDEX IF NOT EXISTS "+strings.Join([]string{
-			inviteCreatorIndex, aliasDomainIndex, mailboxDomainIndex, mailboxUserIndex, shareOwnerIndex, userRoleIndex, externalIMAPLocalFolderIndex,
-		}, ";CREATE INDEX IF NOT EXISTS "))
+		_, err := conn.ExecContext(ctx, postgresAdminPageIndexes())
 		return err
 	}
 	var invites, aliases, domains, owners, shareOwners, roles int
@@ -224,9 +228,6 @@ func initializeExternalSchemaOnConn(ctx context.Context, conn *sql.Conn, driver 
 		if err := applyExternalSchemaMigrations(ctx, conn, driver, tables, migrationName); err != nil {
 			return err
 		}
-		if err := ensureOutboundWebhookSchema(ctx, conn, driver); err != nil {
-			return err
-		}
 		if !slices.Contains(tables, "mailbox_push_requests") {
 			pushTable := strings.Replace(mailboxPushExternalTable(driver), "CREATE TABLE ", "CREATE TABLE IF NOT EXISTS ", 1)
 			if _, err := conn.ExecContext(ctx, pushTable); err != nil {
@@ -234,13 +235,18 @@ func initializeExternalSchemaOnConn(ctx context.Context, conn *sql.Conn, driver 
 			}
 		}
 		if driver == databaseDriverPostgres {
-			if _, err := conn.ExecContext(ctx, strings.Join([]string{
+			// Send the idempotent DDL as one pgx batch, leaving a separate
+			// catalog check for the v14 mail columns after validation.
+			ddl := append(outboundWebhookSchemaStatements(driver),
 				loginChallengeUserIndex, oauthStateUserIndex, collectionTargetIndex,
 				`CREATE INDEX IF NOT EXISTS idx_mailbox_push_recipient ON mailbox_push_requests(to_user_id,status,created_at DESC)`,
 				`CREATE UNIQUE INDEX IF NOT EXISTS idx_mailbox_push_one_pending ON mailbox_push_requests(mailbox_id) WHERE status='pending'`,
-			}, ";")); err != nil {
+				postgresAdminPageIndexes())
+			if _, err := conn.ExecContext(ctx, strings.Join(ddl, ";")); err != nil {
 				return err
 			}
+		} else if err := ensureMySQLWebhookSchema(ctx, conn, tables); err != nil {
+			return err
 		}
 		tables, err = listExternalSchemaTables(ctx, conn, driver)
 		if err != nil {
@@ -249,7 +255,13 @@ func initializeExternalSchemaOnConn(ctx context.Context, conn *sql.Conn, driver 
 		if err := validateExternalSchema(ctx, conn, tables, migrationName); err != nil {
 			return err
 		}
-		return ensureAdminPageIndexes(ctx, conn, driver)
+		if err := ensureExternalMailColumns(ctx, conn, driver); err != nil {
+			return fmt.Errorf("external schema: %w", err)
+		}
+		if driver == databaseDriverMySQL {
+			return ensureAdminPageIndexes(ctx, conn, driver)
+		}
+		return nil
 	}
 
 	var statements []string
@@ -287,6 +299,44 @@ func initializeExternalSchemaOnConn(ctx context.Context, conn *sql.Conn, driver 
 		}
 	}
 	return nil
+}
+
+// Some v14 installations and native snapshots predate sort_order. Repair
+// them under the schema lock without changing the migration history.
+func ensureExternalLabelOrder(ctx context.Context, conn *sql.Conn, driver string, exists bool) error {
+	const add = `ALTER TABLE mail_labels ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0`
+	if driver == databaseDriverPostgres {
+		if exists {
+			return nil
+		}
+		// A parameter-free pgx batch is one implicit transaction.
+		_, err := conn.ExecContext(ctx, add+";"+externalLabelOrderSQL(driver))
+		return err
+	}
+	// MySQL commits DDL before the backfill. Retry zero positions after an
+	// interrupted upgrade without rewriting positions already set by users.
+	if !exists {
+		if _, err := conn.ExecContext(ctx, add); err != nil {
+			return err
+		}
+	} else {
+		var pending bool
+		if err := conn.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM mail_labels WHERE sort_order=0)").Scan(&pending); err != nil || !pending {
+			return err
+		}
+	}
+	_, err := conn.ExecContext(ctx, externalLabelOrderSQL(driver))
+	return err
+}
+
+func externalLabelOrderSQL(driver string) string {
+	const positions = `SELECT l.id,p.last_order+ROW_NUMBER() OVER (PARTITION BY l.mailbox_id ORDER BY l.created_at,l.id) AS new_order
+ FROM mail_labels l JOIN (SELECT mailbox_id,MAX(sort_order) AS last_order FROM mail_labels GROUP BY mailbox_id) p
+ ON l.mailbox_id=p.mailbox_id WHERE l.sort_order=0`
+	if driver == databaseDriverMySQL {
+		return `UPDATE mail_labels l JOIN (` + positions + `) ranked ON l.id=ranked.id SET l.sort_order=ranked.new_order WHERE l.sort_order=0`
+	}
+	return `UPDATE mail_labels l SET sort_order=ranked.new_order FROM (` + positions + `) ranked WHERE l.id=ranked.id AND l.sort_order=0`
 }
 
 // Called under the schema lock. On a current database avoid one version

@@ -219,35 +219,57 @@ func (a *App) newUIDValidity(ctx context.Context, db dbQueryer) (int64, error) {
 	return next, nil
 }
 
-// imapClampSQL 返回「不小于某值」的 SQLite 写法。两参数 MAX 是标量函数。
-func imapClampSQL(_ string, column string, floor int) string {
-	return fmt.Sprintf("MAX(%s,%d)", column, floor)
+// MySQL lacks UPDATE RETURNING. Read the counters while the UPDATE still
+// holds the folder row lock. Message mutations must use their caller's tx.
+func updateIMAPCounters(ctx context.Context, db dbExecutor, driver, set, where, columns string, args, dest []any) error {
+	update := "UPDATE folders SET " + set + " WHERE " + where
+	if driver != databaseDriverMySQL {
+		q, ok := db.(dbQueryer)
+		if !ok {
+			return fmt.Errorf("imap metadata: unsupported database handle %T", db)
+		}
+		return q.QueryRowContext(ctx, update+" RETURNING "+columns, args...).Scan(dest...)
+	}
+	tx, ok := db.(*sql.Tx)
+	if !ok {
+		pool, ok := db.(*sql.DB)
+		if !ok {
+			return fmt.Errorf("imap metadata: unsupported database handle %T", db)
+		}
+		var err error
+		tx, err = pool.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+	}
+	result, err := tx.ExecContext(ctx, update, args...)
+	if err != nil {
+		return err
+	}
+	if n, err := result.RowsAffected(); err != nil {
+		return err
+	} else if n != 1 {
+		return sql.ErrNoRows
+	}
+	if err := tx.QueryRowContext(ctx, "SELECT "+columns+" FROM folders WHERE "+where+" FOR UPDATE", args...).Scan(dest...); err != nil {
+		return err
+	}
+	if _, own := db.(*sql.DB); own {
+		return tx.Commit()
+	}
+	return nil
 }
 
-// nextIMAPMetadata 领取一个新的 IMAP UID 与 MODSEQ。
-//
-// 老实现是「读 uid_next → 写回 +1 → 把读到的值写进 messages」三步，外面套一把进程内
-// 互斥锁。两个问题：
-//  1. 并发路径上仍然可能重复发号（批量删除第一次必然报错）；
-//  2. 锁会横在事务中间——事务占着唯一的 SQLite 连接等锁、持锁的协程等连接，互等之后
-//     整个进程的数据库连接被永久占死（删文件夹 / 发信事务 + 任意标记已读即可触发）。
-//
-// 现在用单条 UPDATE ... RETURNING，既不发重号也没有锁。
+// nextIMAPMetadata 在同一行更新中领取 UID 与 MODSEQ。
 func (a *App) nextIMAPMetadata(ctx context.Context, db dbExecutor, mailboxID, folderID string) (imapMetadata, error) {
 	if folderID == "" {
 		return imapMetadata{}, nil
 	}
-	rowDB, ok := db.(dbQueryer)
-	if !ok {
-		// 返回零值时调用方会插 imap_uid=0 的行并以为发号成功，之后一批邮件
-		// 全都是 UID 0；显式报错。
-		return imapMetadata{}, fmt.Errorf("imap metadata: unsupported database handle %T", db)
-	}
+	driver := a.config().DBDriver
 	var meta imapMetadata
-	query := `UPDATE folders SET uid_next=` + imapClampSQL(databaseDriverSQLite, "uid_next", 1) + `+1,` +
-		` highest_modseq=` + imapClampSQL(databaseDriverSQLite, "highest_modseq", 0) + `+1` +
-		` WHERE id=? AND mailbox_id=? RETURNING uid_next-1, highest_modseq`
-	if err := rowDB.QueryRowContext(ctx, query, folderID, mailboxID).Scan(&meta.UID, &meta.ModSeq); err != nil {
+	set := "uid_next=" + scalarMaxSQL(driver, "uid_next", "1") + "+1, highest_modseq=" + scalarMaxSQL(driver, "highest_modseq", "0") + "+1"
+	if err := updateIMAPCounters(ctx, db, driver, set, "id=? AND mailbox_id=?", "uid_next-1, highest_modseq", []any{folderID, mailboxID}, []any{&meta.UID, &meta.ModSeq}); err != nil {
 		return imapMetadata{}, err
 	}
 	return meta, nil
@@ -261,13 +283,10 @@ func (a *App) bumpFolderModSeqWithDB(ctx context.Context, db dbExecutor, folderI
 	if folderID == "" {
 		return 0, nil
 	}
-	rowDB, ok := db.(dbQueryer)
-	if !ok {
-		return 0, fmt.Errorf("imap modseq: unsupported database handle %T", db)
-	}
+	driver := a.config().DBDriver
 	var next int64
-	query := `UPDATE folders SET highest_modseq=` + imapClampSQL(databaseDriverSQLite, "highest_modseq", 0) + `+1 WHERE id=? RETURNING highest_modseq`
-	if err := rowDB.QueryRowContext(ctx, query, folderID).Scan(&next); err != nil {
+	set := "highest_modseq=" + scalarMaxSQL(driver, "highest_modseq", "0") + "+1"
+	if err := updateIMAPCounters(ctx, db, driver, set, "id=?", "highest_modseq", []any{folderID}, []any{&next}); err != nil {
 		// 文件夹行不存在（并发删除）不能返回 0：那会让下一次写入从 0 重新
 		// 起算，CONDSTORE 客户端看到的 MODSEQ 回退（RFC 7162 要求单调递增）。
 		if err == sql.ErrNoRows {
