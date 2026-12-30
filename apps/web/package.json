@@ -6,7 +6,8 @@
   "packageManager": "pnpm@12.29.0",
   "scripts": {
     "dev": "vite --host 0.0.0.0",
-    "build": "tsc -b && vite build",
+    "build": "node scripts/generate-offline.mjs && tsc -b && vite build",
+    "generate:offline": "node scripts/generate-offline.mjs --write",
     "preview": "vite preview --host 0.0.0.0",
     "check:shadcn": "node scripts/check-shadcn.mjs",
     "lint": "eslint . --ext ts,tsx --report-unused-disable-directives --max-warnings 0",

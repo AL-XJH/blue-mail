@@ -3,6 +3,7 @@ import { Command } from "lucide-react"
 import { RootErrorBoundary } from "@/components/route-error-page"
 import type { MailMenuItem } from "@/components/mail-context-menus"
 import { Button } from "@/components/ui/button"
+import { SidebarMenuButton } from "@/components/ui/sidebar"
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog"
 import {
   focusMailSearch,
@@ -26,10 +27,12 @@ export type MailCommands = {
 export function CommandPalette({
   mail,
   trigger,
+  sidebarCollapsed = false,
   disabled = false,
 }: {
   mail?: MailCommands
   trigger?: "icon" | "sidebar"
+  sidebarCollapsed?: boolean
   disabled?: boolean
 }) {
   const [view, setView] = React.useState<"commands" | "help" | null>(null)
@@ -63,14 +66,13 @@ export function CommandPalette({
     return () => window.removeEventListener("keydown", onKey)
   }, [])
 
+  const Trigger = trigger === "sidebar" ? SidebarMenuButton : MobilePaletteButton
+
   return (
     <>
       {trigger && (
-        <Button
+        <Trigger
           type="button"
-          variant="ghost"
-          size={trigger === "icon" ? "icon" : "sm"}
-          className={trigger === "sidebar" ? "h-9 w-full justify-start gap-3 text-sm" : undefined}
           aria-label="命令面板"
           aria-haspopup="dialog"
           aria-keyshortcuts="Control+k Meta+k"
@@ -79,13 +81,13 @@ export function CommandPalette({
           onClick={() => setView("commands")}
         >
           <Command />
-          {trigger === "sidebar" && (
+          {trigger === "sidebar" && !sidebarCollapsed && (
             <>
-              命令面板
-              <kbd className="ml-auto text-xs text-muted-foreground">Ctrl / ⌘ K</kbd>
+              <span>命令面板</span>
+              <kbd className="ml-auto shrink-0 text-xs text-muted-foreground">Ctrl / ⌘ K</kbd>
             </>
           )}
-        </Button>
+        </Trigger>
       )}
       {view && (
         <Dialog open onOpenChange={(open) => !open && setView(null)}>
@@ -125,4 +127,8 @@ export function CommandPalette({
       )}
     </>
   )
+}
+
+function MobilePaletteButton(props: React.ComponentProps<typeof Button>) {
+  return <Button variant="ghost" size="icon" {...props} />
 }

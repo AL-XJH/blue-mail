@@ -11,6 +11,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 const testTelegramBotToken = "123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijk"
@@ -382,7 +383,7 @@ func TestTelegramWorkerHandlesTransientAndPermanentFailuresWithoutLeakingContent
 			_, _ = io.WriteString(w, `{"ok":false,"description":"temporary rejection"}`)
 		case 2:
 			w.WriteHeader(http.StatusInternalServerError)
-			_, _ = io.WriteString(w, `{"ok":false,"description":"upstream failure"}`)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "description": "upstream failure\x00" + strings.Repeat("错", 400)})
 		default:
 			w.WriteHeader(http.StatusUnauthorized)
 			_, _ = io.WriteString(w, `{"ok":false,"description":"invalid credentials"}`)
@@ -428,8 +429,12 @@ func TestTelegramWorkerHandlesTransientAndPermanentFailuresWithoutLeakingContent
 	if err := a.db.QueryRow(`SELECT attempt_count,last_error FROM telegram_notification_outbox WHERE id=?`, "tgn_failures").Scan(&attempts, &lastError); err != nil {
 		t.Fatal(err)
 	}
-	if attempts != 2 || !strings.Contains(lastError, "upstream failure") {
-		t.Fatalf("second failure attempts=%d error=%q", attempts, lastError)
+	if attempts != 2 || !strings.Contains(lastError, "upstream failure") || len(lastError) > 1000 || !utf8.ValidString(lastError) || strings.IndexByte(lastError, 0) >= 0 {
+		t.Fatalf("second failure attempts=%d bytes=%d valid UTF-8=%v contains NUL=%v", attempts, len(lastError), utf8.ValidString(lastError), strings.IndexByte(lastError, 0) >= 0)
+	}
+	var settingsError string
+	if err := a.db.QueryRow(`SELECT last_error FROM telegram_notification_settings WHERE user_id=?`, user.ID).Scan(&settingsError); err != nil || settingsError != lastError {
+		t.Fatalf("settings error differs from the outbox: %v", err)
 	}
 
 	if _, err := a.db.Exec(`UPDATE telegram_notification_outbox SET next_attempt_at=? WHERE id=?`, nowText, "tgn_failures"); err != nil {

@@ -84,7 +84,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog"
-import { Sheet, SheetContent, SheetTitle, SheetTrigger } from "@/components/ui/sheet"
+import { Sheet, SheetTitle, SheetTrigger } from "@/components/ui/sheet"
 import { Label } from "@/components/ui/label"
 import {
   DropdownMenu,
@@ -95,7 +95,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu"
 import { Skeleton } from "@/components/ui/skeleton"
-import { UserAvatar } from "@/components/user-avatar"
+import { AccountHeader } from "@/components/account-header"
 import { ConfirmDialog } from "@/components/confirm-dialog"
 import { withPrefix } from "@/lib/compose-subject"
 import { draftRecipientInput } from "@/lib/compose-address"
@@ -105,12 +105,14 @@ import {
   SidebarFooter,
   SidebarGroup,
   SidebarGroupContent,
+  SidebarGroupHeading,
   SidebarGroupLabel,
   SidebarHeader,
   SidebarMenu,
   SidebarMenuButton,
   SidebarMenuItem,
   SidebarProvider,
+  SidebarSheetContent,
 } from "@/components/ui/sidebar"
 import { useMe } from "@/hooks/use-me"
 import { useIsMobile } from "@/hooks/use-mobile"
@@ -126,7 +128,6 @@ import {
 import {
   planMailDeletion,
   selectedBulkFolder,
-  cleanAccountName,
   isArchiveFolder,
   isSpamFolder,
   isTrashFolder,
@@ -4386,8 +4387,6 @@ export function MailPage() {
                   : mailView === "folder" && folder === item.folderName
           }
           className={cn(
-            "h-9 px-3 text-sm",
-            sidebarCollapsed && "justify-center px-0",
             item.type === "folder" &&
               item.custom &&
               canEditFolders &&
@@ -4463,7 +4462,6 @@ export function MailPage() {
             label={label.name}
             isActive={activeLabelId === label.id}
             className={cn(
-              sidebarCollapsed && "justify-center px-0",
               canManageSelectedLabels && !sidebarCollapsed && "cursor-grab active:cursor-grabbing",
               draggingLabelId === label.id && "opacity-50",
               labelDropTarget?.id === label.id && "bg-brand-soft/60",
@@ -4569,9 +4567,8 @@ export function MailPage() {
 
   const commandPalette = (
     <CommandPalette
-      trigger={
-        isMobile && selectedId ? undefined : isMobile || sidebarCollapsed ? "icon" : "sidebar"
-      }
+      trigger={isMobile ? (selectedId ? undefined : "icon") : "sidebar"}
+      sidebarCollapsed={sidebarCollapsed}
       disabled={composeOpen}
       mail={{
         items: canReadMail && hasMailboxes ? mailMenuItems : [],
@@ -4582,16 +4579,15 @@ export function MailPage() {
     />
   )
   const sidebarContent = (
-    <Sidebar collapsible="none" className="h-full w-full border-r border-border/70 bg-sidebar">
-      <SidebarHeader
-        className={cn("border-b border-border/70 py-3", sidebarCollapsed ? "px-2" : "px-3")}
-      >
+    <Sidebar collapsible="none" collapsed={sidebarCollapsed} className="w-full">
+      <SidebarHeader className="py-3">
         <AccountHeader
           collapsed={sidebarCollapsed}
           name={me.data?.user.displayName || selectedMailbox?.address || "LapisMail"}
           email={me.data?.user.email || selectedMailbox?.address}
           avatarUrl={me.data?.user.avatarUrl}
-          onSettings={openSettings}
+          action="settings"
+          onAction={openSettings}
         />
         <div className={cn("mt-2 flex gap-2", sidebarCollapsed && "justify-center")}>
           <MailboxSwitcher
@@ -4629,14 +4625,12 @@ export function MailPage() {
           </Button>
         )}
       </SidebarHeader>
-      <SidebarContent className="gap-0">
-        <SidebarGroup className="p-0">
+      <SidebarContent>
+        <SidebarGroup>
           {!sidebarCollapsed && (
-            <div className="flex items-center justify-between px-2 pb-1 pt-3">
-              <SidebarGroupLabel className="m-0 h-5 p-0 text-xs font-semibold uppercase text-muted-foreground">
-                {uiText("邮件")}
-              </SidebarGroupLabel>
-            </div>
+            <SidebarGroupHeading>
+              <SidebarGroupLabel>{uiText("邮件")}</SidebarGroupLabel>
+            </SidebarGroupHeading>
           )}
           <SidebarGroupContent>
             <SidebarMenu>{systemRows}</SidebarMenu>
@@ -4644,9 +4638,9 @@ export function MailPage() {
           </SidebarGroupContent>
         </SidebarGroup>
         {externalImapEnabled && (
-          <SidebarGroup className="p-0">
+          <SidebarGroup>
             {!sidebarCollapsed && (
-              <div className="flex items-center justify-between px-2 pb-1 pt-3">
+              <SidebarGroupHeading>
                 <Button
                   type="button"
                   variant="ghost"
@@ -4660,11 +4654,9 @@ export function MailPage() {
                       externalCollapsed && "-rotate-90"
                     )}
                   />
-                  <SidebarGroupLabel className="m-0 h-5 p-0 text-xs font-semibold uppercase text-muted-foreground">
-                    {uiText("外部邮箱")}
-                  </SidebarGroupLabel>
+                  <SidebarGroupLabel>{uiText("外部邮箱")}</SidebarGroupLabel>
                 </Button>
-              </div>
+              </SidebarGroupHeading>
             )}
             <SidebarGroupContent>
               {!externalCollapsed && (
@@ -4694,7 +4686,6 @@ export function MailPage() {
                             onDrop={(event) => handleExternalAccountDrop(event, account)}
                             onDragEnd={clearExternalAccountDragState}
                             className={cn(
-                              sidebarCollapsed && "justify-center px-0",
                               !sidebarCollapsed &&
                                 externalAccountItems.length > 1 &&
                                 "cursor-grab active:cursor-grabbing",
@@ -4817,9 +4808,9 @@ export function MailPage() {
             </SidebarGroupContent>
           </SidebarGroup>
         )}
-        <SidebarGroup className="p-0">
+        <SidebarGroup>
           {!sidebarCollapsed && (
-            <div className="flex items-center justify-between px-2 pb-1 pt-3">
+            <SidebarGroupHeading>
               <Button
                 type="button"
                 variant="ghost"
@@ -4842,9 +4833,7 @@ export function MailPage() {
                     foldersCollapsed && "-rotate-90"
                   )}
                 />
-                <SidebarGroupLabel className="m-0 h-5 p-0 text-xs font-semibold uppercase text-muted-foreground">
-                  {uiText("文件夹")}
-                </SidebarGroupLabel>
+                <SidebarGroupLabel>{uiText("文件夹")}</SidebarGroupLabel>
               </Button>
               {canEditFolders && (
                 <SidebarCreateButton
@@ -4852,7 +4841,7 @@ export function MailPage() {
                   onClick={() => setFolderDialog({ mailboxId: activeMailboxId })}
                 />
               )}
-            </div>
+            </SidebarGroupHeading>
           )}
           <SidebarGroupContent>
             {!foldersCollapsed && (
@@ -4868,9 +4857,9 @@ export function MailPage() {
           </SidebarGroupContent>
         </SidebarGroup>
         {canReadMail && (
-          <SidebarGroup className="p-0">
+          <SidebarGroup>
             {!sidebarCollapsed && (
-              <div className="flex items-center justify-between px-2 pb-1 pt-3">
+              <SidebarGroupHeading>
                 <Button
                   type="button"
                   variant="ghost"
@@ -4893,9 +4882,7 @@ export function MailPage() {
                       labelsCollapsed && "-rotate-90"
                     )}
                   />
-                  <SidebarGroupLabel className="m-0 h-5 p-0 text-xs font-semibold uppercase text-muted-foreground">
-                    {uiText("标签")}
-                  </SidebarGroupLabel>
+                  <SidebarGroupLabel>{uiText("标签")}</SidebarGroupLabel>
                 </Button>
                 {canManageSelectedLabels && (
                   <SidebarCreateButton
@@ -4903,7 +4890,7 @@ export function MailPage() {
                     onClick={() => setLabelDialog({ mailboxId: activeMailboxId })}
                   />
                 )}
-              </div>
+              </SidebarGroupHeading>
             )}
             <SidebarGroupContent>
               <SidebarMenu>
@@ -4935,12 +4922,7 @@ export function MailPage() {
           </SidebarGroup>
         )}
       </SidebarContent>
-      <SidebarFooter
-        className={cn(
-          "shrink-0 gap-1 border-t border-border/70 pb-[max(0.5rem,env(safe-area-inset-bottom))]",
-          sidebarCollapsed && "items-center"
-        )}
-      >
+      <SidebarFooter>
         {!isMobile && (
           <>
             {commandPalette}
@@ -5671,10 +5653,7 @@ export function MailPage() {
                       <PanelLeftOpen className="h-4 w-4" />
                     </Button>
                   </SheetTrigger>
-                  <SheetContent
-                    side="left"
-                    className="w-[86vw] max-w-80 p-0 [&>button]:hidden"
-                    aria-describedby={undefined}
+                  <SidebarSheetContent
                     onEscapeKeyDown={(event) => {
                       if (!sidebarContextMenu && !labelContextMenu && !externalAccountContextMenu)
                         return
@@ -5685,8 +5664,8 @@ export function MailPage() {
                     }}
                   >
                     <SheetTitle className="sr-only">{uiText("邮箱导航")}</SheetTitle>
-                    <div className="h-svh">{sidebarContent}</div>
-                  </SheetContent>
+                    {sidebarContent}
+                  </SidebarSheetContent>
                 </Sheet>
 
                 <div className="min-w-0 flex-1 truncate text-lg font-semibold">
@@ -6879,63 +6858,6 @@ function CompactMailView({
         onPreviousPage={onPreviousPage}
         onNextPage={onNextPage}
       />
-    </div>
-  )
-}
-
-function AccountHeader({
-  collapsed,
-  name,
-  email,
-  avatarUrl,
-  onSettings,
-}: {
-  collapsed: boolean
-  name: string
-  email?: string
-  avatarUrl?: string
-  onSettings: () => void
-}) {
-  useUiLanguage()
-
-  const displayName = cleanAccountName(name, email)
-  if (collapsed) {
-    return (
-      <div className="flex justify-center">
-        <UserAvatar
-          src={avatarUrl}
-          name={displayName}
-          className="size-8 rounded-full"
-          fallbackClassName="text-xs font-semibold"
-        />
-      </div>
-    )
-  }
-  return (
-    <div className="flex h-8 items-center justify-between gap-2">
-      <div className="flex min-w-0 items-center gap-2">
-        <UserAvatar
-          src={avatarUrl}
-          name={displayName}
-          className="size-8 shrink-0 rounded-full"
-          fallbackClassName="text-xs font-semibold"
-        />
-        <div className="min-w-0 text-sm">
-          <div className="truncate text-sm font-semibold leading-5">{displayName}</div>
-        </div>
-      </div>
-      <div className="flex shrink-0 items-center gap-1">
-        <Button
-          type="button"
-          variant="ghost"
-          size="icon"
-          className="size-8 rounded-lg text-muted-foreground"
-          aria-label={uiText("设置")}
-          onClick={onSettings}
-        >
-          <Settings className="h-4 w-4" />
-        </Button>
-      </div>
     </div>
   )
 }

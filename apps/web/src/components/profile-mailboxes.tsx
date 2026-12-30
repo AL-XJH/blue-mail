@@ -1231,6 +1231,7 @@ function ExternalFolderVisibilityDialog({
   const [draft, setDraft] = React.useState<ExternalImapFolder[] | null>(null)
   const [search, setSearch] = React.useState("")
   const [dragging, setDragging] = React.useState("")
+  const [dropTarget, setDropTarget] = React.useState("")
   const queryKey = [...externalFolderWriteKey, account.id]
   // 离开个人中心再回来时，旧实例的两步保存仍可能在执行。
   const saving = useIsMutating({ mutationKey: queryKey }) > 0
@@ -1303,7 +1304,11 @@ function ExternalFolderVisibilityDialog({
   // 重新打开时等待本次读取成功，不能用上次缓存初始化草稿。
   const loading = folders.fetchStatus !== "idle" || folders.isPending
   const original = folders.data?.items
-  React.useEffect(() => setDraft(null), [original])
+  React.useEffect(() => {
+    setDraft(null)
+    setDragging("")
+    setDropTarget("")
+  }, [original])
   const items = loading || folders.isError ? [] : (draft ?? original ?? [])
   const changes = externalFolderChanges(original ?? [], items)
   const changed = !!(changes.order || changes.hidden)
@@ -1312,6 +1317,10 @@ function ExternalFolderVisibilityDialog({
   const rows = filtering ? items.filter((item) => match(item.name, item.displayName || "")) : items
   const canSort = !saving && !filtering && items.length <= externalFolderLimit
   const hiddenLimit = changes.hiddenCount >= externalFolderLimit
+  function clearFolderDrag() {
+    setDragging("")
+    setDropTarget("")
+  }
   function moveFolder(from: string, to: string) {
     if (!canSort || !from || from === to) return
     setDraft((prev) => {
@@ -1335,7 +1344,10 @@ function ExternalFolderVisibilityDialog({
         className="max-w-lg"
         closeDisabled={saving}
         onEscapeKeyDown={(event) => {
-          if (search) {
+          if (dragging) {
+            event.preventDefault()
+            clearFolderDrag()
+          } else if (search) {
             event.preventDefault()
             if (!event.isComposing) setSearch("")
           }
@@ -1421,17 +1433,42 @@ function ExternalFolderVisibilityDialog({
                 key={item.name}
                 draggable={canSort}
                 onDragStart={(event) => {
+                  if (!canSort) {
+                    event.preventDefault()
+                    return
+                  }
                   setDragging(item.name)
                   event.dataTransfer.effectAllowed = "move"
+                  event.dataTransfer.setData("application/x-lapismail-folder-reorder", "1")
                 }}
                 onDragOver={(event) => {
+                  if (!canSort || !dragging || dragging === item.name) return
+                  event.preventDefault()
+                  event.dataTransfer.dropEffect = "move"
+                  setDropTarget(item.name)
+                }}
+                onDragLeave={(event) => {
+                  if (
+                    event.relatedTarget instanceof Node &&
+                    event.currentTarget.contains(event.relatedTarget)
+                  )
+                    return
+                  setDropTarget((target) => (target === item.name ? "" : target))
+                }}
+                onDrop={(event) => {
+                  if (!canSort || !dragging || dragging === item.name) return
                   event.preventDefault()
                   moveFolder(dragging, item.name)
+                  clearFolderDrag()
                 }}
-                onDragEnd={() => setDragging("")}
-                className={`flex items-center justify-between gap-3 rounded-md border border-border/70 bg-muted/20 px-3 py-2 ${
-                  dragging === item.name ? "opacity-50" : ""
-                }`}
+                onDragEnd={clearFolderDrag}
+                className={cn(
+                  "flex items-center justify-between gap-3 rounded-md border border-border/70 bg-muted/20 px-3 py-2",
+                  dragging === item.name && "opacity-50",
+                  canSort &&
+                    dropTarget === item.name &&
+                    "outline outline-2 -outline-offset-2 outline-brand"
+                )}
               >
                 <GripVertical
                   className={cn("h-4 w-4 shrink-0 text-muted-foreground", canSort && "cursor-grab")}

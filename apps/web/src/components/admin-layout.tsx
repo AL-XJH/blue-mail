@@ -70,11 +70,11 @@ export function AdminLayout({
 
   return (
     <SidebarProvider className="h-svh">
-      <Sidebar collapsible="icon" className="border-r border-border/70">
+      <Sidebar collapsible="icon">
         <AdminAccount user={user} />
-        <SidebarContent className="group-data-[collapsible=icon]:overflow-y-auto">
+        <SidebarContent>
           {sections.length > 0 && (
-            <SidebarGroup className="py-3">
+            <SidebarGroup>
               <SidebarGroupContent>
                 <SidebarMenu>
                   <AdminSectionItems activeSection={section} sections={sections} />
@@ -109,7 +109,8 @@ function AdminSectionItems({
 }) {
   useUiLanguage()
 
-  const { isMobile, setOpenMobile } = useSidebar()
+  const { isMobile, setOpenMobile, state } = useSidebar()
+  const collapsed = !isMobile && state === "collapsed"
 
   function closeMobile() {
     if (isMobile) setOpenMobile(false)
@@ -120,15 +121,15 @@ function AdminSectionItems({
         asChild
         isActive={activeSection === key}
         tooltip={uiText(adminSectionLabels[key])}
-        className="h-10 w-full gap-3 px-3 text-sm data-[active=true]:text-brand-strong md:h-9"
       >
         <Link
           to={`/admin?section=${key}`}
           aria-current={activeSection === key ? "page" : undefined}
+          aria-label={collapsed ? uiText(adminSectionLabels[key]) : undefined}
           onClick={closeMobile}
         >
           {adminSectionIcons[key]}
-          <span>{uiText(adminSectionLabels[key])}</span>
+          {!collapsed && <span>{uiText(adminSectionLabels[key])}</span>}
         </Link>
       </SidebarMenuButton>
     </SidebarMenuItem>
@@ -139,14 +140,14 @@ function AdminAccount({ user }: { user: User }) {
   const { state, isMobile } = useSidebar()
   const navigate = useNavigate()
   return (
-    <SidebarHeader className="h-14 shrink-0 justify-center border-b border-border/70 px-3 group-data-[collapsible=icon]:px-2 md:h-16">
+    <SidebarHeader>
       <AccountHeader
         collapsed={!isMobile && state === "collapsed"}
         name={user.displayName}
         email={user.email}
         avatarUrl={user.avatarUrl}
         profileLink
-        onBack={() => navigate("/")}
+        onAction={() => navigate("/")}
       />
     </SidebarHeader>
   )
@@ -155,7 +156,7 @@ function AdminAccount({ user }: { user: User }) {
 function AdminSidebarFooter() {
   const { state, isMobile, toggleSidebar } = useSidebar()
   return (
-    <SidebarFooter className="shrink-0 gap-1 border-t border-sidebar-border pb-[max(0.5rem,env(safe-area-inset-bottom))]">
+    <SidebarFooter>
       <SidebarAppearance collapsed={!isMobile && state === "collapsed"} />
       {!isMobile && (
         <SidebarCollapse shortcut collapsed={state === "collapsed"} onClick={toggleSidebar} />

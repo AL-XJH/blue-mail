@@ -2,7 +2,7 @@ import { uiText, useLanguage as useUiLanguage } from "@/lib/language"
 import * as React from "react"
 import { Slot } from "@radix-ui/react-slot"
 import { cva, type VariantProps } from "class-variance-authority"
-import { PanelLeft } from "lucide-react"
+import { PanelLeftOpen } from "lucide-react"
 
 import { useIsMobile } from "@/hooks/use-mobile"
 import { cn, isComposing } from "@/lib/utils"
@@ -14,7 +14,6 @@ import type { SidebarTooltipProps } from "@/components/ui/sidebar-tooltip"
 const SIDEBAR_COOKIE_NAME = "sidebar_state"
 const SIDEBAR_COOKIE_MAX_AGE = 60 * 60 * 24 * 7
 const SIDEBAR_WIDTH = "16rem"
-const SIDEBAR_WIDTH_MOBILE = "18rem"
 const SIDEBAR_WIDTH_ICON = "3rem"
 const SIDEBAR_KEYBOARD_SHORTCUT = "b"
 
@@ -214,12 +213,32 @@ const SidebarProvider = React.forwardRef<
 )
 SidebarProvider.displayName = "SidebarProvider"
 
+const SidebarSheetContent = React.forwardRef<
+  React.ElementRef<typeof SheetContent>,
+  React.ComponentProps<typeof SheetContent>
+>(({ className, side = "left", ...props }, ref) => (
+  <SheetContent
+    {...props}
+    ref={ref}
+    side={side}
+    data-sidebar="sidebar"
+    data-mobile="true"
+    className={cn(
+      "w-[86vw] max-w-80 bg-sidebar p-0 text-sidebar-foreground [&>button]:hidden",
+      className
+    )}
+    aria-describedby={undefined}
+  />
+))
+SidebarSheetContent.displayName = "SidebarSheetContent"
+
 const Sidebar = React.forwardRef<
   HTMLDivElement,
   React.ComponentProps<"div"> & {
     side?: "left" | "right"
     variant?: "sidebar" | "floating" | "inset"
     collapsible?: "offcanvas" | "icon" | "none"
+    collapsed?: boolean
   }
 >(
   (
@@ -227,6 +246,7 @@ const Sidebar = React.forwardRef<
       side = "left",
       variant = "sidebar",
       collapsible = "offcanvas",
+      collapsed = false,
       className,
       children,
       ...props
@@ -242,8 +262,11 @@ const Sidebar = React.forwardRef<
     if (collapsible === "none") {
       return (
         <div
+          data-sidebar="sidebar"
+          data-state={collapsed ? "collapsed" : "expanded"}
+          data-collapsible={collapsed ? "icon" : ""}
           className={cn(
-            "flex h-full w-[var(--sidebar-width)] flex-col bg-sidebar text-sidebar-foreground",
+            "group flex h-full w-[var(--sidebar-width)] flex-col bg-sidebar text-sidebar-foreground",
             className
           )}
           ref={ref}
@@ -257,29 +280,12 @@ const Sidebar = React.forwardRef<
     if (isMobile) {
       return (
         <Sheet open={openMobile} onOpenChange={setOpenMobile}>
-          <SheetContent
-            ref={ref}
-            {...props}
-            data-sidebar="sidebar"
-            data-mobile="true"
-            className={cn(
-              "w-[var(--sidebar-width)] bg-sidebar p-0 text-sidebar-foreground [&>button]:hidden",
-              className
-            )}
-            style={
-              {
-                "--sidebar-width": SIDEBAR_WIDTH_MOBILE,
-                ...props.style,
-              } as React.CSSProperties
-            }
-            side={side}
-            aria-describedby={undefined}
-          >
+          <SidebarSheetContent ref={ref} {...props} className={className} side={side}>
             <SheetHeader className="sr-only">
               <SheetTitle>{uiText("导航")}</SheetTitle>
             </SheetHeader>
             <div className="flex h-full w-full flex-col">{children}</div>
-          </SheetContent>
+          </SidebarSheetContent>
         </Sheet>
       )
     }
@@ -370,14 +376,14 @@ const SidebarTrigger = React.forwardRef<
       data-sidebar="trigger"
       variant="ghost"
       size="icon"
-      className={cn("h-7 w-7", className)}
+      className={className}
       onClick={(event) => {
         onClick?.(event)
         if (!event.defaultPrevented) toggleSidebar()
       }}
       {...props}
     >
-      <PanelLeft />
+      <PanelLeftOpen />
       <span className="sr-only">{uiText("切换侧栏")}</span>
     </Button>
   )
@@ -437,7 +443,10 @@ const SidebarHeader = React.forwardRef<HTMLDivElement, React.ComponentProps<"div
       <div
         ref={ref}
         data-sidebar="header"
-        className={cn("flex flex-col gap-2 p-2", className)}
+        className={cn(
+          "flex min-h-14 shrink-0 flex-col justify-center gap-2 border-b border-border/70 px-3 py-2 group-data-[collapsible=icon]:px-2 md:min-h-16",
+          className
+        )}
         {...props}
       />
     )
@@ -451,7 +460,10 @@ const SidebarFooter = React.forwardRef<HTMLDivElement, React.ComponentProps<"div
       <div
         ref={ref}
         data-sidebar="footer"
-        className={cn("flex flex-col gap-2 p-2", className)}
+        className={cn(
+          "flex shrink-0 flex-col gap-1 border-t border-border/70 px-1 pt-2 pb-[max(0.5rem,env(safe-area-inset-bottom))]",
+          className
+        )}
         {...props}
       />
     )
@@ -466,7 +478,7 @@ const SidebarContent = React.forwardRef<HTMLDivElement, React.ComponentProps<"di
         ref={ref}
         data-sidebar="content"
         className={cn(
-          "flex min-h-0 flex-1 flex-col gap-2 overflow-auto group-data-[collapsible=icon]:overflow-hidden",
+          "flex min-h-0 flex-1 flex-col overflow-x-hidden overflow-y-auto px-1 py-2 group-data-[collapsible=icon]:px-0 group-data-[collapsible=icon]:[scrollbar-gutter:stable_both-edges]",
           className
         )}
         {...props}
@@ -482,13 +494,19 @@ const SidebarGroup = React.forwardRef<HTMLDivElement, React.ComponentProps<"div"
       <div
         ref={ref}
         data-sidebar="group"
-        className={cn("relative flex w-full min-w-0 flex-col p-2", className)}
+        className={cn("relative flex w-full min-w-0 shrink-0 flex-col", className)}
         {...props}
       />
     )
   }
 )
 SidebarGroup.displayName = "SidebarGroup"
+
+function SidebarGroupHeading({ className, ...props }: React.ComponentProps<"div">) {
+  return (
+    <div className={cn("flex items-center justify-between px-2 pb-1 pt-1", className)} {...props} />
+  )
+}
 
 const SidebarGroupLabel = React.forwardRef<
   HTMLDivElement,
@@ -501,8 +519,7 @@ const SidebarGroupLabel = React.forwardRef<
       ref={ref}
       data-sidebar="group-label"
       className={cn(
-        "flex h-8 shrink-0 items-center rounded-lg px-2 text-xs font-medium text-sidebar-foreground/70 outline-none ring-sidebar-ring transition-[margin,opacity] focus-visible:ring-2 [&>svg]:size-4 [&>svg]:shrink-0",
-        "group-data-[collapsible=icon]:-mt-8 group-data-[collapsible=icon]:opacity-0",
+        "flex h-5 shrink-0 items-center text-xs font-semibold uppercase text-muted-foreground",
         className
       )}
       {...props}
@@ -548,7 +565,7 @@ const SidebarMenuItem = React.forwardRef<HTMLLIElement, React.ComponentProps<"li
 SidebarMenuItem.displayName = "SidebarMenuItem"
 
 const sidebarMenuButtonVariants = cva(
-  "peer/menu-button flex w-full items-center gap-2 overflow-hidden rounded-lg px-3 text-left text-sm outline-none ring-sidebar-ring transition-[width,height,padding,color,background-color,box-shadow] hover:bg-sidebar-accent/80 hover:text-sidebar-accent-foreground focus-visible:ring-2 active:bg-sidebar-accent active:text-sidebar-accent-foreground disabled:pointer-events-none disabled:opacity-50 aria-disabled:pointer-events-none aria-disabled:opacity-50 data-[active=true]:bg-brand-soft data-[active=true]:font-medium data-[active=true]:text-sidebar-accent-foreground data-[active=true]:shadow-[inset_0_0_0_1px_hsl(var(--brand)/0.08)] data-[state=open]:hover:bg-sidebar-accent data-[state=open]:hover:text-sidebar-accent-foreground group-data-[collapsible=icon]:!size-8 group-data-[collapsible=icon]:!p-2 [&>span:last-child]:truncate [&>svg]:size-4 [&>svg]:shrink-0",
+  "peer/menu-button flex w-full items-center gap-2 overflow-hidden rounded-lg px-2 text-left text-sm outline-none ring-sidebar-ring transition-[width,height,padding,color,background-color,box-shadow] hover:bg-sidebar-accent/80 hover:text-sidebar-accent-foreground focus-visible:ring-inset focus-visible:ring-2 active:bg-sidebar-accent active:text-sidebar-accent-foreground disabled:pointer-events-none disabled:opacity-50 aria-disabled:pointer-events-none aria-disabled:opacity-50 data-[active=true]:bg-brand-soft data-[active=true]:font-medium data-[active=true]:text-brand-strong data-[active=true]:shadow-[inset_0_0_0_1px_hsl(var(--brand)/0.08)] data-[state=open]:hover:bg-sidebar-accent data-[state=open]:hover:text-sidebar-accent-foreground group-data-[collapsible=icon]:mx-auto group-data-[collapsible=icon]:h-9 group-data-[collapsible=icon]:max-w-9 group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:px-0 [&>span:last-child]:truncate [&>svg]:size-4 [&>svg]:shrink-0",
   {
     variants: {
       variant: {
@@ -559,7 +576,7 @@ const sidebarMenuButtonVariants = cva(
       size: {
         default: "h-9 text-sm",
         sm: "h-7 text-xs",
-        lg: "h-12 text-sm group-data-[collapsible=icon]:!p-0",
+        lg: "h-12 text-sm",
       },
     },
     defaultVariants: {
@@ -624,6 +641,7 @@ export {
   SidebarFooter,
   SidebarGroup,
   SidebarGroupContent,
+  SidebarGroupHeading,
   SidebarGroupLabel,
   SidebarHeader,
   SidebarInset,
@@ -632,6 +650,7 @@ export {
   SidebarMenuItem,
   SidebarProvider,
   SidebarRail,
+  SidebarSheetContent,
   SidebarTooltipProvider,
   SidebarTrigger,
   useSidebar,

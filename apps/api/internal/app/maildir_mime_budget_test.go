@@ -104,7 +104,8 @@ func TestParseMailPartEnforcesAggregateDecodedByteBudget(t *testing.T) {
 func BenchmarkParseMIMEDuplicateAlternatives(b *testing.B) {
 	var raw bytes.Buffer
 	mw := multipart.NewWriter(&raw)
-	for _, body := range []string{"primary body", strings.Repeat("redundant alternative\r\n", 1<<18)} {
+	preferred := strings.Repeat("redundant alternative\r\n", 1<<18)
+	for _, body := range []string{"primary body", preferred} {
 		part, err := mw.CreatePart(textproto.MIMEHeader{"Content-Type": {"text/plain"}})
 		if err != nil {
 			b.Fatal(err)
@@ -121,13 +122,13 @@ func BenchmarkParseMIMEDuplicateAlternatives(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
 		var parsed parsedMail
-		if err := parseMailPart(header, bytes.NewReader(raw.Bytes()), &parsed); err != nil || parsed.Text != "primary body" || parsed.DroppedParts != 0 {
-			b.Fatalf("text=%q dropped=%d err=%v", parsed.Text, parsed.DroppedParts, err)
+		if err := parseMailPart(header, bytes.NewReader(raw.Bytes()), &parsed); err != nil || parsed.Text != preferred || parsed.DroppedParts != 0 {
+			b.Fatalf("text length=%d dropped=%d err=%v", len(parsed.Text), parsed.DroppedParts, err)
 		}
 	}
 }
 
-func TestParseMIMEDuplicateAlternativesPreserveByteBudget(t *testing.T) {
+func TestParseMIMESkippedBodyPreservesByteBudget(t *testing.T) {
 	for _, tc := range []struct {
 		name, encoded string
 		budget        int64
@@ -286,8 +287,6 @@ func TestMIMEBlankAlternativesDoNotHideLaterBody(t *testing.T) {
 		"--alt", "Content-Type: text/html; charset=utf-8", "", "\ufeff  \t",
 		"--alt", "Content-Type: text/plain; format=flowed", "", "first ", "body",
 		"--alt", "Content-Type: text/html", "", "<p>visible</p>",
-		"--alt", "Content-Type: text/plain", "", "late text",
-		"--alt", "Content-Type: text/html", "", "<p>late HTML</p>",
 		"--alt", "Content-Type: text/plain", "Content-Disposition: attachment; filename=spaces.txt", "", " \t",
 		"--alt--", ""}, "\r\n")
 	msg, files, err := parseExternalIMAPRawForSnippet([]byte(raw))
@@ -296,5 +295,85 @@ func TestMIMEBlankAlternativesDoNotHideLaterBody(t *testing.T) {
 	}
 	if len(files) != 1 || string(files[0].decodedContent) != " \t" {
 		t.Fatalf("attachment changed: %+v", files)
+	}
+}
+
+func alternativeWithRelatedResources() string {
+	return strings.Join([]string{
+		"Content-Type: multipart/mixed; boundary=mixed", "",
+		"--mixed", "Content-Type: image/png; name=outer.png", "Content-ID: <outer@example.test>", "", "outer resource",
+		"--mixed", "Content-Type: multipart/alternative; boundary=alt", "",
+		"--alt", "Content-Type: text/plain", "", "plain fallback",
+		"--alt", "Content-Type: multipart/related; boundary=basic", "",
+		"--basic", "Content-Type: text/html", "", "<p>basic</p><img src=\"cid:logo@example.test\">",
+		"--basic", "Content-Type: image/png; name=basic.png", "Content-ID: <logo@example.test>", "", "basic resource", "--basic--",
+		"--alt", "Content-Type: text/calendar", "", "BEGIN:VCALENDAR", "END:VCALENDAR",
+		"--alt", "Content-Type: multipart/related; boundary=complete; start=\"<root@example.test>\"", "",
+		"--complete", "Content-Type: image/png; name=complete.png", "Content-ID: <logo@example.test>", "", "complete resource",
+		"--complete", "Content-Type: text/html", "Content-ID: <root@example.test>", "", "<p>complete</p><img src=\"cid:logo@example.test\">", "--complete--",
+		"--alt", "Content-Type: multipart/related; boundary=blank", "",
+		"--blank", "Content-Type: text/html", "", "  ",
+		"--blank", "Content-Type: image/png; name=blank.png", "Content-ID: <logo@example.test>", "Content-Transfer-Encoding: base64", "", "!!!!", "--blank--",
+		"--alt", "Content-Type: text/html", "Content-Transfer-Encoding: base64", "", "!!!!",
+		"--alt--",
+		"--mixed", "Content-Type: application/octet-stream; name=download.bin", "", "download",
+		"--mixed--", "",
+	}, "\r\n")
+}
+
+func TestMIMEAlternativePrefersLaterBodyAndMatchingResources(t *testing.T) {
+	raw := []byte(alternativeWithRelatedResources())
+	a := &App{policy: NewHTMLPolicy()}
+	msg, files, err := a.parseMaildirMessage(raw, "")
+	if err != nil || msg.BodyText != "plain fallback" || !strings.Contains(msg.BodyHTML, "<p>complete</p>") {
+		t.Fatalf("text=%q html=%q err=%v", msg.BodyText, msg.BodyHTML, err)
+	}
+	for _, tc := range []struct {
+		selection mimeSelection
+		filenames []string
+	}{
+		{mimeFullMessage, []string{"outer.png", "invite.ics", "complete.png", "download.bin"}},
+		{mimeHTMLWithCID, []string{"outer.png", "complete.png"}},
+		{mimeHTMLOnly, nil},
+	} {
+		got, err := a.imageRepairParts(raw, tc.selection)
+		if err != nil || got.HTML != msg.BodyHTML || got.DroppedParts != 2 || len(got.Attachments) != len(tc.filenames) {
+			t.Fatalf("selection=%d html=%q dropped=%d files=%v err=%v", tc.selection, got.HTML, got.DroppedParts, got.Attachments, err)
+		}
+		for i, want := range tc.filenames {
+			att := got.Attachments[i]
+			if att.Filename != want || (want == "complete.png" && (att.ContentID != "logo@example.test" || string(att.decodedContent) != "complete resource")) {
+				t.Errorf("selection=%d file %d = %+v, want %q", tc.selection, i, att, want)
+			}
+		}
+	}
+	if len(files) != 4 {
+		t.Fatalf("full import files=%v", files)
+	}
+}
+
+func TestMIMEAlternativePrefersLaterPlainWithinBudget(t *testing.T) {
+	header := textproto.MIMEHeader{"Content-Type": {"multipart/alternative; boundary=alt"}}
+	body := strings.Join([]string{
+		"--alt", "Content-Type: text/plain", "", "first",
+		"--alt", "Content-Type: text/plain; format=flowed; delsp=yes", "", "seco ", "nd",
+		"--alt", "Content-Type: text/plain", "", "third",
+		"--alt--", "",
+	}, "\r\n")
+	for _, tc := range []struct {
+		budget  int64
+		text    string
+		dropped int
+	}{
+		{18, "second", 1},
+		{19, "third", 0},
+		{13, "first", 2},
+	} {
+		parts, remaining := maxMIMEParts, tc.budget
+		var got parsedMail
+		if err := parseMailPartDepth(header, strings.NewReader(body), &got, 0, &parts, &remaining, false, true); err != nil ||
+			got.Text != tc.text || got.DroppedParts != tc.dropped || remaining != 0 || parts != maxMIMEParts-3 {
+			t.Errorf("budget=%d remaining=%d parts=%d text=%q dropped=%d err=%v", tc.budget, remaining, parts, got.Text, got.DroppedParts, err)
+		}
 	}
 }

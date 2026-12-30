@@ -414,12 +414,14 @@ func TestExternalIMAPRemoteMessageKeepsAttachmentUIDValidity(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {
-		name     string
-		validity uint32
-		status   int
+		name         string
+		validity     uint32
+		status       int
+		alternatives bool
 	}{
-		{"unchanged", 7, http.StatusOK},
-		{"changed", 8, http.StatusConflict},
+		{"unchanged", 7, http.StatusOK, false},
+		{"changed", 8, http.StatusConflict, false},
+		{"selected alternative resources", 7, http.StatusOK, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			conn, peer := net.Pipe()
@@ -439,12 +441,29 @@ func TestExternalIMAPRemoteMessageKeepsAttachmentUIDValidity(t *testing.T) {
 						fmt.Fprintf(peer, "* 1 EXISTS\r\n* OK [UIDVALIDITY %d] selected\r\n%s OK selected\r\n", validity, tag)
 						validity = tc.validity
 					case strings.HasPrefix(cmd, "UID FETCH 1 ") && strings.Contains(cmd, "BODY.PEEK[]"):
-						const raw = "From: a@example.test\r\nSubject: original\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=xyz\r\n\r\n" +
+						raw := "From: a@example.test\r\nSubject: original\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=xyz\r\n\r\n" +
 							"--xyz\r\nContent-Type: text/plain\r\n\r\noriginal body\r\n" +
 							"--xyz\r\nContent-Type: application/octet-stream; name=report.bin\r\nContent-Transfer-Encoding: base64\r\n\r\naGVsbG8=\r\n--xyz--\r\n"
+						if tc.alternatives {
+							raw = alternativeWithRelatedResources()
+						}
 						fmt.Fprintf(peer, "* 1 FETCH (UID 1 BODY[] {%d}\r\n%s)\r\n%s OK fetched\r\n", len(raw), raw, tag)
 					case strings.HasPrefix(cmd, "UID FETCH 1 ") && strings.Contains(cmd, "BODYSTRUCTURE"):
 						attachmentFetches <- struct{}{}
+						if tc.alternatives {
+							const plain = `("TEXT" "PLAIN" NIL NIL NIL "7BIT" 14 1)`
+							const html = `("TEXT" "HTML" NIL NIL NIL "7BIT" 48 1)`
+							const outer = `("IMAGE" "PNG" ("NAME" "outer.png") "<outer@example.test>" NIL "7BIT" 14)`
+							const basic = `("IMAGE" "PNG" ("NAME" "basic.png") "<logo@example.test>" NIL "7BIT" 14)`
+							const complete = `("IMAGE" "PNG" ("NAME" "complete.png") "<logo@example.test>" NIL "7BIT" 17)`
+							const blank = `("IMAGE" "PNG" ("NAME" "blank.png") "<logo@example.test>" NIL "7BIT" 14)`
+							const calendar = `("TEXT" "CALENDAR" NIL NIL NIL "7BIT" 28 2)`
+							const download = `("APPLICATION" "OCTET-STREAM" ("NAME" "download.bin") NIL NIL "7BIT" 8)`
+							const alternative = "(" + plain + "(" + html + basic + ` "RELATED")` + calendar + "(" + complete + html + ` "RELATED")` +
+								"(" + html + blank + ` "RELATED")` + html + ` "ALTERNATIVE")`
+							fmt.Fprintf(peer, "* 1 FETCH (UID 1 BODYSTRUCTURE (%s%s%s %q))\r\n%s OK fetched\r\n", outer, alternative, download, "MIXED", tag)
+							continue
+						}
 						filename := "report.bin"
 						if tc.validity != 7 {
 							filename = "replacement.bin"
@@ -480,6 +499,17 @@ func TestExternalIMAPRemoteMessageKeepsAttachmentUIDValidity(t *testing.T) {
 			var msg MailMessage
 			if err := json.Unmarshal(rec.Body.Bytes(), &msg); err != nil {
 				t.Fatal(err)
+			}
+			if tc.alternatives {
+				if msg.ID != id || msg.BodyText != "plain fallback" || !strings.Contains(msg.BodyHTML, "<p>complete</p>") || !msg.HasAttachments || len(msg.Attachments) != 3 {
+					t.Fatalf("unexpected message: %+v", msg)
+				}
+				for i, want := range []struct{ id, filename string }{{"1", "outer.png"}, {"2.4.1", "complete.png"}, {"3", "download.bin"}} {
+					if got := msg.Attachments[i]; got.ID != want.id || got.Filename != want.filename || got.MessageID != id {
+						t.Errorf("attachment %d = %+v, want %+v", i, got, want)
+					}
+				}
+				return
 			}
 			if msg.ID != id || strings.TrimSpace(msg.BodyText) != "original body" || !msg.HasAttachments || len(msg.Attachments) != 1 || msg.Attachments[0].Filename != "report.bin" || msg.Attachments[0].ID != "2" {
 				t.Fatalf("unexpected message: %+v", msg)

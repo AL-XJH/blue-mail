@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
@@ -128,6 +129,15 @@ func nativeDatabaseFamily(ctx context.Context, query backupSnapshotQuery, driver
 	return family, nil
 }
 
+// The v9 MySQL ALTER used TEXT, while CREATE TABLE used LONGTEXT. These
+// are the only two layouts that can round-trip through a fresh v14 target.
+func nativeMySQLInviteColumns() (current, legacy nativedb.Column) {
+	current = nativedb.Column{Name: "permission_group_ids_json", Type: "longtext", MaxLength: 1<<32 - 1, Collation: "utf8mb4_bin"}
+	legacy = current
+	legacy.Type, legacy.MaxLength = "text", 1<<16-1
+	return current, legacy
+}
+
 func nativeSchemaHeaderForFamily(ctx context.Context, query backupSnapshotQuery, header nativedb.Header) (nativedb.Header, error) {
 	driver := header.Driver
 	where := "table_schema=current_schema()"
@@ -201,6 +211,13 @@ func nativeSchemaHeaderForFamily(ctx context.Context, query backupSnapshotQuery,
 		header.Tables[i].Columns = append(header.Tables[i].Columns, column)
 	}
 	for i := range header.Tables {
+		if driver == databaseDriverMySQL && header.Tables[i].Name == "registration_invites" {
+			current, legacy := nativeMySQLInviteColumns()
+			cols := header.Tables[i].Columns
+			if !slices.Contains(cols, current) && !slices.Contains(cols, legacy) {
+				return header, errNativeDatabaseBackup
+			}
+		}
 		sort.Slice(header.Tables[i].Columns, func(a, b int) bool { return header.Tables[i].Columns[a].Name < header.Tables[i].Columns[b].Name })
 	}
 	if rows.Err() != nil || header.Validate() != nil {

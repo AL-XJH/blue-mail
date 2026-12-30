@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const statusWebhookMaxAttempts = 10
@@ -416,9 +417,16 @@ func validatePublicWebhookHost(ctx context.Context, host string) error {
 }
 
 func truncateWebhookError(value string) string {
-	value = strings.TrimSpace(value)
-	if len(value) > 1000 {
-		return value[:1000]
+	const maxBytes = 1000
+	// PostgreSQL text rejects NUL even in a valid UTF-8 string. Keep the
+	// byte limit on the sanitized text and cut only at a rune boundary.
+	value = strings.ReplaceAll(validUTF8(strings.TrimSpace(value)), "\x00", "\uFFFD")
+	if len(value) > maxBytes {
+		end := maxBytes
+		for !utf8.RuneStart(value[end]) {
+			end--
+		}
+		return value[:end]
 	}
 	return value
 }

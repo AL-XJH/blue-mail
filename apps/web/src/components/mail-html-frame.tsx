@@ -329,7 +329,9 @@ export function MailHtmlFrame({
       } catch {
         // `#%E0%A4%A` 之类的坏转义会让 decodeURIComponent 抛异常，别让整次点击冒泡成页面错误。
       }
-      const destination = id ? doc.getElementById(id) : null
+      const destination = id
+        ? doc.getElementById(id) || doc.getElementsByName(id).item(0)
+        : doc.body || doc.documentElement
       event.preventDefault()
       if (!frame || !destination) return
       const offset = frame.getBoundingClientRect().top + destination.getBoundingClientRect().top

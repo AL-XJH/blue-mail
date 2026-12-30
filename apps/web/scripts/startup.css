@@ -10,12 +10,25 @@
   overflow: auto;
   background: hsl(var(--background, 210 25% 98%));
   color: hsl(var(--muted-foreground, 215 15% 40%));
-  font: 0.875rem/1.5 system-ui, sans-serif;
+  font:
+    0.875rem/1.5 system-ui,
+    sans-serif;
   text-align: center;
   overflow-wrap: anywhere;
 }
 #bm-startup {
+  --bm-pad: min(1rem, 4vmin);
+  --bm-depth: hsl(222 32% 12% / 0.18);
+  --bm-accent: hsl(var(--brand, 221 83% 58%));
   z-index: 100;
+  grid-template-columns: minmax(0, min(100%, 24rem));
+  grid-template-rows: 1fr auto 1fr;
+  place-items: center;
+  gap: min(1rem, 5vmin);
+  padding: max(var(--bm-pad), env(safe-area-inset-top))
+    max(var(--bm-pad), env(safe-area-inset-right)) max(var(--bm-pad), env(safe-area-inset-bottom))
+    max(var(--bm-pad), env(safe-area-inset-left));
+  text-wrap: balance;
 }
 #root[inert] {
   visibility: hidden;
@@ -23,6 +36,68 @@
 .dark :is(#bm-startup, .route-loading) {
   background: hsl(var(--background, 224 24% 8.5%));
   color: hsl(var(--muted-foreground, 215 16% 70%));
+}
+.dark #bm-startup {
+  --bm-tile-end: #3156e8;
+  --bm-depth: #0008;
+  --bm-accent: hsl(var(--brand, 217 91% 65%));
+}
+#bm-startup > div:first-child {
+  align-self: end;
+}
+/* The original envelope is inline so it can paint with the HTML. */
+#bm-startup svg {
+  display: block;
+  margin-inline: auto;
+  width: min(3.5rem, 22vmin);
+  height: auto;
+  border-radius: 28%;
+  color: white;
+  background:
+    radial-gradient(ellipse 80% 70% at 0 0, #49c9ff, transparent),
+    linear-gradient(145deg, #287dea, #155fea 48%, var(--bm-tile-end, #203bca));
+  box-shadow:
+    inset 0 1px 1px #ffffff70,
+    inset 0 0 0 1px #ffffff24,
+    0 2px 4px -1px var(--bm-depth),
+    0 10px 18px -9px var(--bm-depth);
+}
+/* Keep the original moving segment. The track and segment are also visible
+   before the animation starts and when reduced motion is enabled. */
+.bm-startup-progress {
+  align-self: start;
+  overflow: hidden;
+  width: min(6rem, 48vmin, 100%);
+  height: clamp(2px, 2.4vmin, 4px);
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--bm-accent) 20%, transparent);
+}
+.bm-startup-progress::after {
+  content: "";
+  display: block;
+  width: 100%;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--bm-accent);
+  transform: scaleX(0.44);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .bm-startup-progress::after {
+    animation: bm-mail-loading var(--motion-surface) var(--ease-out-quart) infinite;
+  }
+}
+@keyframes bm-mail-loading {
+  0%,
+  100% {
+    transform: translateX(-42%) scaleX(0.16);
+  }
+  25%,
+  75% {
+    transform: scaleX(0.44);
+  }
+  50% {
+    transform: translateX(42%) scaleX(0.16);
+  }
 }
 #bm-startup noscript:has(strong) {
   display: block;
@@ -33,9 +108,13 @@
 #bm-startup noscript strong {
   display: block;
   font-size: 1rem;
+  margin-block-start: min(0.75rem, 4vmin);
   margin-block-end: min(0.375rem, 3dvh);
 }
-#bm-startup:has(noscript strong) > span {
+#bm-startup:has(noscript strong) {
+  grid-template-rows: auto;
+}
+#bm-startup:has(noscript strong) > :is(span, .bm-startup-progress) {
   display: none;
 }
 @media (prefers-color-scheme: dark) {
@@ -43,6 +122,8 @@
     color-scheme: dark;
     background: hsl(224 24% 8.5%);
     color: hsl(210 25% 96%);
+    --bm-tile-end: #3156e8;
+    --bm-depth: #0008;
   }
 }
 [data-contrast="more"] :is(#bm-startup, .route-loading) {
@@ -55,5 +136,19 @@
   :root :is(#bm-startup, .route-loading) {
     color: CanvasText;
     background: Canvas;
+  }
+  #bm-startup svg {
+    color: CanvasText;
+    background: none;
+    box-shadow: none;
+    outline: 2px solid;
+  }
+  #bm-startup svg g {
+    display: none;
+  }
+  .bm-startup-progress {
+    --bm-accent: CanvasText;
+    outline: 1px solid CanvasText;
+    forced-color-adjust: none;
   }
 }

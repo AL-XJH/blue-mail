@@ -29,7 +29,6 @@ import {
   SlidersHorizontal,
 } from "lucide-react"
 import { api, Mailbox, type ListResponse, type MailboxApplyOptions } from "@/lib/api"
-import { cn } from "@/lib/utils"
 import { patchMe, useMe } from "@/hooks/use-me"
 import { hasAdminAccess, hasPermission } from "@/lib/permissions"
 import { usePageVisible } from "@/hooks/use-page-visible"
@@ -42,7 +41,7 @@ import {
   SidebarAppearance,
 } from "@/components/sidebar-account-actions"
 import { AccountHeader } from "@/components/account-header"
-import { Sheet, SheetContent, SheetTitle, SheetTrigger } from "@/components/ui/sheet"
+import { Sheet, SheetTitle, SheetTrigger } from "@/components/ui/sheet"
 import { Skeleton } from "@/components/ui/skeleton"
 import { ScrollArea } from "@/components/ui/scroll-area"
 import { DesktopSidebar } from "@/components/desktop-sidebar"
@@ -52,12 +51,14 @@ import {
   SidebarFooter,
   SidebarGroup,
   SidebarGroupContent,
+  SidebarGroupHeading,
   SidebarGroupLabel,
   SidebarHeader,
   SidebarMenu,
   SidebarMenuButton,
   SidebarMenuItem,
   SidebarProvider,
+  SidebarSheetContent,
 } from "@/components/ui/sidebar"
 import { toast } from "@/hooks/use-toast"
 import {
@@ -570,43 +571,33 @@ export function ProfilePage() {
     )
 
   const sidebarContent = (
-    <Sidebar collapsible="none" className="h-full w-full border-r bg-sidebar">
-      <SidebarHeader
-        className={cn(
-          "flex h-14 justify-center border-b border-border/70 md:h-16",
-          sidebarCollapsed ? "px-2" : "px-3"
-        )}
-      >
+    <Sidebar collapsible="none" collapsed={sidebarCollapsed} className="w-full">
+      <SidebarHeader>
         <AccountHeader
           collapsed={sidebarCollapsed}
           name={user.displayName || selectedMailbox?.address || "LapisMail"}
           email={user.email || selectedMailbox?.address}
           avatarUrl={user.avatarUrl}
-          onBack={() => navigate("/")}
+          onAction={() => navigate("/")}
         />
       </SidebarHeader>
       <SidebarContent>
-        <SidebarGroup className="px-2 py-3">
+        <SidebarGroup>
           {!sidebarCollapsed && (
-            <div className="flex items-center justify-between px-3 pb-2">
-              <SidebarGroupLabel className="m-0 h-5 p-0 text-xs font-semibold uppercase text-muted-foreground">
-                {uiText("个人中心")}
-              </SidebarGroupLabel>
-            </div>
+            <SidebarGroupHeading>
+              <SidebarGroupLabel>{uiText("个人中心")}</SidebarGroupLabel>
+            </SidebarGroupHeading>
           )}
           <SidebarGroupContent>
             <SidebarMenu>
               {visibleTabKeys.map((key) => (
                 <SidebarMenuItem key={key}>
                   <SidebarMenuButton
+                    type="button"
                     isActive={tab === key}
                     aria-current={tab === key ? "page" : undefined}
                     aria-label={sidebarCollapsed ? uiText(tabs[key].label) : undefined}
                     title={sidebarCollapsed ? uiText(tabs[key].label) : undefined}
-                    className={cn(
-                      "h-10 gap-3 px-3 text-sm data-[active=true]:text-brand-strong md:h-9",
-                      sidebarCollapsed && "justify-center px-0"
-                    )}
                     onClick={() => setTab(key)}
                   >
                     {tabs[key].icon}
@@ -617,9 +608,9 @@ export function ProfilePage() {
               {hasAdminAccess(user) && (
                 <SidebarMenuItem>
                   <SidebarMenuButton
+                    type="button"
                     aria-label={sidebarCollapsed ? uiText("后台管理") : undefined}
                     title={sidebarCollapsed ? uiText("后台管理") : undefined}
-                    className={cn("h-9 px-3 text-sm", sidebarCollapsed && "justify-center px-0")}
                     onClick={() => {
                       setMobileSidebarOpen(false)
                       navigate("/admin")
@@ -634,12 +625,7 @@ export function ProfilePage() {
           </SidebarGroupContent>
         </SidebarGroup>
       </SidebarContent>
-      <SidebarFooter
-        className={cn(
-          "shrink-0 gap-1 border-t pb-[max(0.5rem,env(safe-area-inset-bottom))]",
-          sidebarCollapsed && "items-center"
-        )}
-      >
+      <SidebarFooter>
         <SidebarAppearance collapsed={sidebarCollapsed} />
         {!isMobile && (
           <SidebarCollapse shortcut collapsed={sidebarCollapsed} onClick={toggleSidebar} />
@@ -661,16 +647,10 @@ export function ProfilePage() {
                     <PanelLeftOpen className="h-4 w-4" />
                   </Button>
                 </SheetTrigger>
-                <SheetContent
-                  side="left"
-                  data-sidebar="sidebar"
-                  data-mobile="true"
-                  className="w-[86vw] max-w-80 p-0 [&>button]:hidden"
-                  aria-describedby={undefined}
-                >
+                <SidebarSheetContent>
                   <SheetTitle className="sr-only">{uiText("个人中心导航")}</SheetTitle>
-                  <div className="h-svh">{sidebarContent}</div>
-                </SheetContent>
+                  {sidebarContent}
+                </SidebarSheetContent>
               </Sheet>
               <div className="min-w-0 flex-1 truncate text-lg font-semibold tracking-tight">
                 {uiText(tabs[tab].label)}

@@ -40,21 +40,26 @@ func draftTokenLookup(driver, mailboxID, token string) (string, []any) {
 const scheduledBatchColumn = "batch_id VARCHAR(128) NOT NULL DEFAULT ''"
 const scheduledBatchIndex = "idx_scheduled_sends_batch"
 
-// Existing v14 databases may lack these columns. Keep the repair under the
-// existing schema lock and retain the v14 markers for application rollback.
-func ensureExternalMailColumns(ctx context.Context, conn *sql.Conn, driver string) error {
-	// Probe all additive changes in one query to preserve the restart budget.
+// Existing v14 databases may lack columns or have the old MySQL invite type.
+// Repair under the existing schema lock and retain the v14 markers.
+func ensureExternalColumnRepairs(ctx context.Context, conn *sql.Conn, driver string) error {
+	// Probe all changes in one query to preserve the restart budget.
 	schema := "current_schema()"
+	legacyInvite := ""
 	indexes := `SELECT indexname FROM pg_indexes WHERE schemaname=current_schema() AND
   ((tablename='messages' AND indexname=?) OR (tablename='scheduled_sends' AND indexname=?))`
 	if driver == databaseDriverMySQL {
 		schema = "DATABASE()"
+		// Only the historical v9 ADD COLUMN used TEXT. Fresh installs and
+		// previously repaired databases already have LONGTEXT.
+		legacyInvite = ` OR (table_name='registration_invites' AND column_name='permission_group_ids_json'
+ AND data_type='text' AND is_nullable='NO' AND collation_name='utf8mb4_bin' AND generation_expression='')`
 		indexes = `SELECT DISTINCT index_name FROM information_schema.statistics WHERE table_schema=DATABASE() AND
    ((table_name='messages' AND index_name=?) OR (table_name='scheduled_sends' AND index_name=?))`
 	}
 	columns := `SELECT CONCAT(table_name,'.',column_name) FROM information_schema.columns WHERE table_schema=` + schema + ` AND
   (table_name='messages' OR (table_name='mail_labels' AND column_name='sort_order')
-   OR (table_name='attachments' AND column_name='content_id') OR (table_name='scheduled_sends' AND column_name='batch_id'))`
+   OR (table_name='attachments' AND column_name='content_id') OR (table_name='scheduled_sends' AND column_name='batch_id')` + legacyInvite + ")"
 	rows, err := conn.QueryContext(ctx, columns+" UNION ALL "+indexes, draftTokenIndexName, scheduledBatchIndex)
 	if err != nil {
 		return err
@@ -73,6 +78,11 @@ func ensureExternalMailColumns(ctx context.Context, conn *sql.Conn, driver strin
 		return err
 	}
 
+	if present["registration_invites.permission_group_ids_json"] {
+		if _, err := conn.ExecContext(ctx, "ALTER TABLE registration_invites MODIFY COLUMN "+mysqlInviteGroupsColumn); err != nil {
+			return fmt.Errorf("invite permission groups: %w", err)
+		}
+	}
 	var changes []string
 	for definition := range strings.SplitSeq(externalMessageColumnDefinitions, ",") {
 		definition = strings.TrimSpace(definition)

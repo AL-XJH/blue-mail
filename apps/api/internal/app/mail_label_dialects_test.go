@@ -259,3 +259,17 @@ func TestLegacyLabelSnapshotCompatibility(t *testing.T) {
 		t.Fatal("metadata mismatch accepted or target mutated")
 	}
 }
+
+func TestLegacySnapshotWithoutAllowedSendersTable(t *testing.T) {
+	current := nativedb.Header{
+		SchemaVersion: 14,
+		Tables: []nativedb.Table{
+			{Name: externalAllowedSendersTable, Columns: []nativedb.Column{{Name: "email"}}},
+			{Name: "users", Columns: []nativedb.Column{{Name: "id"}}},
+		},
+	}
+	legacy := nativedb.Header{SchemaVersion: 14, Tables: []nativedb.Table{{Name: "users", Columns: []nativedb.Column{{Name: "id"}}}}}
+	if matches, _ := compareNativeSnapshotSchema(current, legacy); !matches {
+		t.Fatal("v14 snapshot without the additive allowed sender table was rejected")
+	}
+}

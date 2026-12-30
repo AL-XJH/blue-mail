@@ -76,6 +76,8 @@ type AttachmentInput struct {
 
 	decodedContent []byte `json:"-"`
 	contentDecoded bool   `json:"-"`
+	// IMAP section of an inline resource inside multipart/alternative.
+	mimeAlternativeResource string
 }
 
 func (a *AttachmentInput) contentBytes() ([]byte, error) {
@@ -123,6 +125,8 @@ type storedMessage struct {
 	// 仅在本地投递快照中携带，原始 SMTP 头不会随收件副本存入 messages。
 	SuppressVacation bool `json:",omitempty"`
 	VacationReply    bool `json:",omitempty"`
+
+	discardedMIMEAlternativeResources []string
 }
 
 func (a *App) handleMyMailboxes(w http.ResponseWriter, r *http.Request) {
@@ -2106,22 +2110,34 @@ func respondComposeDecodeError(w http.ResponseWriter, err error) {
 	badRequest(w, err)
 }
 
-// openAttachmentUnderRoot 通过 os.Root 打开附件，校验与打开之间路径被替换成
-// 指向根外的符号链接时也无法逃逸（消除 TOCTOU）。
-func openAttachmentUnderRoot(rootDir, path string) (*os.File, error) {
+// Open through the configured root and check the handle before reading it.
+// On Unix, the nonblocking open also handles a path that has become a FIFO.
+func openRegularMailFile(rootDir, path string) (*os.File, os.FileInfo, error) {
 	rel, ok, err := pathRelUnderRoot(rootDir, path)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if !ok {
-		return nil, os.ErrNotExist
+		return nil, nil, os.ErrNotExist
 	}
-	root, err := os.OpenRoot(rootDir)
+	root, err := os.OpenRoot(rootDir + string(filepath.Separator) + ".")
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer root.Close()
-	return root.Open(rel)
+	file, err := openMaildirMessage(root, rel)
+	if err != nil {
+		return nil, nil, err
+	}
+	info, err := file.Stat()
+	if err == nil && !info.Mode().IsRegular() {
+		err = os.ErrNotExist
+	}
+	if err != nil {
+		file.Close()
+		return nil, nil, err
+	}
+	return file, info, nil
 }
 
 func validateAttachmentLimit(attachments []AttachmentInput, limits PermissionLimits) error {
@@ -3378,9 +3394,10 @@ func (a *App) refreshPendingScheduledSendContent(ctx context.Context, userID, dr
 
 // batch_id 由客户端提供，可能在同一用户的不同邮箱重复。保存与删除草稿
 // 只影响当前邮箱的直接排期和未直接绑定草稿的同批收件人。
-const draftScheduleScope = `(user_id,mailbox_id) IN (SELECT mb.user_id,mb.id FROM messages m JOIN mailboxes mb ON mb.id=m.mailbox_id WHERE m.id=?)
-    AND (draft_id=? OR (draft_id IS NULL AND (user_id,mailbox_id,batch_id) IN (
-        SELECT user_id,mailbox_id,batch_id FROM scheduled_sends WHERE draft_id=? AND batch_id<>'')))`
+const draftScheduleScopePrefix = `(user_id,mailbox_id) IN (SELECT mb.user_id,mb.id FROM messages m JOIN mailboxes mb ON mb.id=m.mailbox_id WHERE m.id=?)
+    AND (draft_id=? OR (draft_id IS NULL AND (user_id,mailbox_id,batch_id) IN (`
+const draftScheduleBatchKeys = `user_id,mailbox_id,batch_id FROM scheduled_sends WHERE draft_id=? AND batch_id<>''`
+const draftScheduleScope = draftScheduleScopePrefix + "SELECT " + draftScheduleBatchKeys + ")))"
 
 // 领取后 worker 使用内存快照，发送中的库内正文仅供后续重试。
 // 空正文表示草稿删除或移出后已撤销重试，保存也不能恢复。
@@ -4139,10 +4156,17 @@ func (a *App) cancelDraftSchedules(ctx context.Context, tx *sql.Tx, draftID, rea
 	if draftID == "" {
 		return nil
 	}
+	scope := retryableDraftSchedules
+	if a.config().DBDriver == databaseDriverMySQL {
+		// DISTINCT forces materialization of the batch keys so MySQL allows
+		// reading them from the table being updated.
+		scope = retryableSchedule + " AND " + draftScheduleScopePrefix +
+			"SELECT user_id,mailbox_id,batch_id FROM (SELECT DISTINCT " + draftScheduleBatchKeys + ") AS draft_batches)))"
+	}
 	_, err := tx.ExecContext(ctx, `UPDATE scheduled_sends SET error=?,payload_json='',
  updated_at=CASE WHEN status='sending' THEN updated_at ELSE ? END,
  status=CASE WHEN status='sending' THEN status ELSE 'canceled' END
- WHERE `+retryableDraftSchedules,
+ WHERE `+scope,
 		reason, queueTimestamp(a.now()), draftID, draftID, draftID)
 	if err != nil {
 		return err
@@ -4516,17 +4540,12 @@ func (a *App) handleAttachment(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusNotFound, "attachment not found")
 		return
 	}
-	f, err := openAttachmentUnderRoot(filepath.Join(a.config().DataDir, "attachments"), path)
+	f, info, err := openRegularMailFile(filepath.Join(a.config().DataDir, "attachments"), path)
 	if err != nil {
 		respondError(w, http.StatusNotFound, "attachment file missing")
 		return
 	}
 	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		respondError(w, http.StatusNotFound, "attachment file missing")
-		return
-	}
 	serveAttachmentFile(w, r, f, info, filename, contentType, inline)
 }
 
@@ -4568,17 +4587,12 @@ func (a *App) handleAdminAttachment(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusNotFound, "attachment not found")
 		return
 	}
-	f, err := openAttachmentUnderRoot(filepath.Join(a.config().DataDir, "attachments"), path)
+	f, info, err := openRegularMailFile(filepath.Join(a.config().DataDir, "attachments"), path)
 	if err != nil {
 		respondError(w, http.StatusNotFound, "attachment file missing")
 		return
 	}
 	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		respondError(w, http.StatusNotFound, "attachment file missing")
-		return
-	}
 	serveAttachmentFile(w, r, f, info, filename, contentType, inline)
 }
 

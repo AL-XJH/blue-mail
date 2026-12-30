@@ -116,15 +116,7 @@ export default function StatsSection({
       ) : (
         <>
           {stats.totalMessages > 0 && <StatsSummary stats={stats} />}
-          <div
-            className={cn(
-              "@max-[22rem]:[&_[data-stats-split]>div:first-child>div]:px-4",
-              "@max-[22rem]:[&_[data-read-state-card]_div:has(>dl)]:flex-col",
-              "@max-[22rem]:[&_[data-read-state-card]_dl]:w-full"
-            )}
-          >
-            <MailStatistics stats={stats} folderLabel={folderLabel} />
-          </div>
+          <MailStatistics stats={stats} folderLabel={folderLabel} />
           {canCleanup && (
             <CleanupSection
               key={mailbox.id}

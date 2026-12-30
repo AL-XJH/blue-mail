@@ -15,6 +15,89 @@ import (
 
 const externalSchemaVersion = 14
 
+// Keep additive v14 repairs out of the historical migration table sets.
+const (
+	externalIMAPDeletedMessagesTable = "external_imap_deleted_messages"
+	externalAllowedSendersTable      = "allowed_senders"
+	externalIMAPPendingFetchesTable  = "external_imap_pending_fetches"
+	externalIMAPFolderSnapshotsTable = "external_imap_folder_snapshots"
+)
+
+var externalAdditiveTables = []struct {
+	name string
+	ddl  func(string) string
+}{
+	{externalIMAPDeletedMessagesTable, externalIMAPDeletedMessagesDDL},
+	{externalAllowedSendersTable, externalAllowedSendersDDL},
+	{externalIMAPPendingFetchesTable, externalIMAPPendingFetchesDDL},
+	{externalIMAPFolderSnapshotsTable, externalIMAPFolderSnapshotsDDL},
+}
+
+func externalIMAPPendingFetchesDDL(driver string) string {
+	statement := `CREATE TABLE IF NOT EXISTS external_imap_pending_fetches (
+			account_id VARCHAR(64) NOT NULL REFERENCES external_imap_accounts(id) ON DELETE CASCADE,
+			remote_folder VARCHAR(255) NOT NULL,
+			uid_validity BIGINT NOT NULL,
+			uid BIGINT NOT NULL,
+			attempts INTEGER NOT NULL DEFAULT 0,
+			last_error TEXT NOT NULL DEFAULT '',
+			next_attempt_at VARCHAR(35) NOT NULL,
+			created_at VARCHAR(35) NOT NULL,
+			updated_at VARCHAR(35) NOT NULL,
+			PRIMARY KEY(account_id,remote_folder,uid_validity,uid)
+		)`
+	const due = `idx_external_imap_pending_due (account_id,remote_folder,uid_validity,next_attempt_at)`
+	if driver == databaseDriverMySQL {
+		return addMySQLTableDefinitions(postgresTableToMySQL(statement), "INDEX "+due)
+	}
+	return statement + `; CREATE INDEX IF NOT EXISTS idx_external_imap_pending_due
+		ON external_imap_pending_fetches(account_id,remote_folder,uid_validity,next_attempt_at)`
+}
+
+func externalIMAPFolderSnapshotsDDL(driver string) string {
+	statement := `CREATE TABLE IF NOT EXISTS external_imap_folder_snapshots (
+			account_id VARCHAR(64) PRIMARY KEY REFERENCES external_imap_accounts(id) ON DELETE CASCADE,
+			payload TEXT NOT NULL,
+			fetched_at VARCHAR(35) NOT NULL
+		)`
+	if driver == databaseDriverMySQL {
+		return postgresTableToMySQL(statement)
+	}
+	return statement
+}
+
+func externalIMAPDeletedMessagesDDL(driver string) string {
+	statement := `CREATE TABLE IF NOT EXISTS external_imap_deleted_messages (
+			account_id VARCHAR(64) NOT NULL REFERENCES external_imap_accounts(id) ON DELETE CASCADE,
+			remote_folder VARCHAR(255) NOT NULL,
+			uid_validity BIGINT NOT NULL DEFAULT 0,
+			uid BIGINT NOT NULL DEFAULT 0,
+			created_at VARCHAR(35) NOT NULL,
+			PRIMARY KEY(account_id,remote_folder,uid_validity,uid)
+		)`
+	if driver == databaseDriverMySQL {
+		return postgresTableToMySQL(statement)
+	}
+	return statement
+}
+
+func externalAllowedSendersDDL(driver string) string {
+	statement := `CREATE TABLE IF NOT EXISTS allowed_senders (
+			id VARCHAR(64) PRIMARY KEY,
+			user_id VARCHAR(64) NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			mailbox_id VARCHAR(64) NOT NULL DEFAULT '',
+			email VARCHAR(320) NOT NULL,
+			reason TEXT NOT NULL DEFAULT '',
+			created_at VARCHAR(35) NOT NULL,
+			updated_at VARCHAR(35) NOT NULL,
+			UNIQUE(user_id,mailbox_id,email)
+		)`
+	if driver == databaseDriverMySQL {
+		return postgresTableToMySQL(statement)
+	}
+	return statement
+}
+
 // Additive indexes preserve the native archive schema and column layout.
 const inviteCreatorIndex = "idx_registration_invites_creator_page ON registration_invites(created_by,created_at DESC,id DESC)"
 const aliasDomainIndex = "idx_aliases_domain_page ON aliases(domain_id,source,id)"
@@ -255,7 +338,14 @@ func initializeExternalSchemaOnConn(ctx context.Context, conn *sql.Conn, driver 
 		if err := validateExternalSchema(ctx, conn, tables, migrationName); err != nil {
 			return err
 		}
-		if err := ensureExternalMailColumns(ctx, conn, driver); err != nil {
+		for _, table := range externalAdditiveTables {
+			if !slices.Contains(tables, table.name) {
+				if _, err := conn.ExecContext(ctx, table.ddl(driver)); err != nil {
+					return fmt.Errorf("external schema: create %s: %w", table.name, err)
+				}
+			}
+		}
+		if err := ensureExternalColumnRepairs(ctx, conn, driver); err != nil {
 			return fmt.Errorf("external schema: %w", err)
 		}
 		if driver == databaseDriverMySQL {
@@ -269,6 +359,9 @@ func initializeExternalSchemaOnConn(ctx context.Context, conn *sql.Conn, driver 
 		statements = append(postgresFreshSchema(), loginChallengeUserIndex, oauthStateUserIndex, collectionTargetIndex)
 	} else {
 		statements = mysqlFreshSchema()
+	}
+	for _, table := range externalAdditiveTables {
+		statements = append(statements, table.ddl(driver))
 	}
 	var executor externalSchemaExecutor = conn
 	var tx *sql.Tx
@@ -614,6 +707,9 @@ func incompleteMySQLFreshSchema(ctx context.Context, conn *sql.Conn, tables []st
 	// mailbox_push_requests is created via mailboxPushExternalTable and is
 	// not part of the versioned table set.
 	known["mailbox_push_requests"] = true
+	for _, table := range externalAdditiveTables {
+		known[table.name] = true
+	}
 	known[outboundSettingsTable], known[outboundOutboxTable] = true, true
 	hasHistory := false
 	for _, table := range tables {
@@ -716,6 +812,11 @@ func validateExternalSchema(ctx context.Context, conn dbRowsQueryer, actual []st
 	expected := append([]string(nil), externalSchemaTables...)
 	if slices.Contains(actual, outboundSettingsTable) {
 		expected = append(expected, outboundSettingsTable, outboundOutboxTable)
+	}
+	for _, table := range externalAdditiveTables {
+		if slices.Contains(actual, table.name) {
+			expected = append(expected, table.name)
+		}
 	}
 	sort.Strings(expected)
 	actual = append([]string(nil), actual...)
@@ -1263,6 +1364,8 @@ func migrateExternalSchemaV8(ctx context.Context, conn *sql.Conn, driver string)
 	return nil
 }
 
+const mysqlInviteGroupsColumn = "permission_group_ids_json LONGTEXT NOT NULL DEFAULT ('[]')"
+
 // migrateExternalSchemaV9 adds the invite-to-permission-group binding and the
 // mailbox creation event log used by the per-day creation limit.
 //
@@ -1299,9 +1402,12 @@ func migrateExternalSchemaV9(ctx context.Context, conn *sql.Conn, driver string,
 	if !matches {
 		return fmt.Errorf("external schema: database does not match LapisMail schema v8 (found tables: %s)", strings.Join(got, ", "))
 	}
+	inviteGroups := `permission_group_ids_json TEXT NOT NULL DEFAULT ('[]')`
+	if driver == databaseDriverMySQL {
+		inviteGroups = mysqlInviteGroupsColumn
+	}
 	statements := []string{
-		// MySQL requires expression defaults for TEXT; parentheses also work in PostgreSQL.
-		`ALTER TABLE registration_invites ADD COLUMN permission_group_ids_json TEXT NOT NULL DEFAULT ('[]')`,
+		"ALTER TABLE registration_invites ADD COLUMN " + inviteGroups,
 		`CREATE TABLE mailbox_creation_events (
 			id VARCHAR(64) PRIMARY KEY,
 			user_id VARCHAR(64) NOT NULL REFERENCES users(id) ON DELETE CASCADE,

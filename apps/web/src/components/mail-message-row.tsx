@@ -383,19 +383,19 @@ export function CompactMessageRow({
       )}
     >
       <div className="flex gap-3 @xl/mail:contents">
-        <div className="relative flex min-h-4 w-4 shrink-0 flex-col items-center self-start @xl/mail:self-center">
+        <div className="relative flex min-h-4 w-4 shrink-0 flex-col items-center self-stretch @xl/mail:self-center">
           {canOrganize && (
             <MessageCheckbox
               checked={checked}
               rangeEnabled={rangeEnabled}
               selectionDisabled={selectionDisabled}
               onCheckedChange={onCheckedChange}
-              className="mt-1.5 shrink-0 @xl/mail:mt-0"
+              className="mt-0.5 shrink-0 @xl/mail:mt-0"
             />
           )}
           <span
             className={cn(
-              "pointer-events-none absolute left-1/2 top-full mt-3 flex h-4 w-4 -translate-x-1/2 items-center justify-center @xl/mail:top-1/2 @xl/mail:mt-0 @xl/mail:-translate-y-1/2",
+              "pointer-events-none absolute left-1/2 top-1/2 flex h-4 w-4 -translate-x-1/2 -translate-y-1/2 items-center justify-center",
               canOrganize && "@xl/mail:left-[calc(100%+10px)]"
             )}
             aria-hidden="true"
@@ -651,7 +651,7 @@ export function MessageRow({
       )}
     >
       <div className="relative z-10 flex items-start gap-2 @xs/mail:gap-3">
-        <div className="relative flex min-h-4 w-4 shrink-0 flex-col items-center pt-0.5">
+        <div className="relative flex min-h-4 w-4 shrink-0 flex-col items-center self-stretch pt-0.5">
           {canOrganize && (
             <MessageCheckbox
               checked={checked}
@@ -667,7 +667,7 @@ export function MessageRow({
             />
           )}
           <span
-            className="absolute left-1/2 top-full mt-[5px] flex h-4 w-4 -translate-x-1/2 items-center justify-center"
+            className="pointer-events-none absolute left-1/2 top-1/2 flex h-4 w-4 -translate-x-1/2 -translate-y-1/2 items-center justify-center"
             aria-hidden="true"
           >
             <span

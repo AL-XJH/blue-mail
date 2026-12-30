@@ -747,10 +747,21 @@ func (a *App) stageMaildirDeletion(path string) (string, error) {
 	return staged, nil
 }
 
+func (a *App) insertMessageMappingTombstones(ctx context.Context, tx *sql.Tx, id string) error {
+	query := `INSERT INTO external_imap_deleted_messages(account_id,remote_folder,uid_validity,uid,created_at)
+  SELECT account_id,remote_folder,uid_validity,uid,? FROM external_imap_messages WHERE local_message_id=?`
+	if a.config().DBDriver == databaseDriverMySQL {
+		// Preserve the original timestamp without suppressing other write errors.
+		query += " ON DUPLICATE KEY UPDATE created_at=external_imap_deleted_messages.created_at"
+	} else {
+		query += " ON CONFLICT(account_id,remote_folder,uid_validity,uid) DO NOTHING"
+	}
+	_, err := tx.ExecContext(ctx, query, a.now().UTC().Format(time.RFC3339Nano), id)
+	return err
+}
+
 func (a *App) tombstoneMessageMappings(ctx context.Context, tx *sql.Tx, id string) error {
-	if _, err := tx.ExecContext(ctx, `INSERT INTO external_imap_deleted_messages(account_id,remote_folder,uid_validity,uid,created_at)
-  SELECT account_id,remote_folder,uid_validity,uid,? FROM external_imap_messages WHERE local_message_id=?
-  ON CONFLICT(account_id,remote_folder,uid_validity,uid) DO NOTHING`, a.now().UTC().Format(time.RFC3339Nano), id); err != nil {
+	if err := a.insertMessageMappingTombstones(ctx, tx, id); err != nil {
 		return err
 	}
 	// 同一 UID 重试时墓碑可能已经存在，不能只核对 INSERT 影响行数。
@@ -1105,12 +1116,18 @@ func (a *App) readMessageAttachments(ctx context.Context, messageID string, raw 
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if ok, err := pathIsUnderRoot(root, path); err != nil || !ok {
-			return nil, fmt.Errorf("attachment %q path outside attachments root", out[i].Filename)
-		}
-		data, err := os.ReadFile(path)
+		file, info, err := openRegularMailFile(root, path)
 		if err != nil {
 			return nil, err
+		}
+		// Bound the read by the open file's size and reject a short read.
+		data, err := readMaildirRawBytes(file, info.Size(), info.Size())
+		file.Close()
+		if err != nil {
+			return nil, err
+		}
+		if int64(len(data)) != info.Size() {
+			return nil, io.ErrUnexpectedEOF
 		}
 		if raw {
 			out[i].decodedContent, out[i].contentDecoded = data, true

@@ -1110,8 +1110,9 @@ func (a *App) saveExternalIMAPFolderSnapshot(ctx context.Context, accountID stri
 		return
 	}
 	now := a.now().UTC().Format(time.RFC3339Nano)
-	if _, err := a.db.ExecContext(ctx, `INSERT INTO external_imap_folder_snapshots(account_id,payload,fetched_at) VALUES(?,?,?)
-		ON CONFLICT(account_id) DO UPDATE SET payload=excluded.payload,fetched_at=excluded.fetched_at`, accountID, string(payload), now); err != nil {
+	query := upsertSQL(a.config().DBDriver, `INSERT INTO external_imap_folder_snapshots(account_id,payload,fetched_at) VALUES(?,?,?)`,
+		"(account_id)", "payload=excluded.payload,fetched_at=excluded.fetched_at", "payload=VALUES(payload),fetched_at=VALUES(fetched_at)")
+	if _, err := a.db.ExecContext(ctx, query, accountID, string(payload), now); err != nil {
 		a.log.Debug("external imap folder snapshot save failed", "account", accountID, "error", err)
 	}
 }
@@ -1460,6 +1461,7 @@ func (a *App) handleExternalIMAPMessage(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if err == nil {
+		parts = visibleExternalIMAPAttachments(parts, stored.discardedMIMEAlternativeResources)
 		for i := range parts {
 			parts[i].MessageID = msg.ID
 		}
@@ -1470,6 +1472,30 @@ func (a *App) handleExternalIMAPMessage(w http.ResponseWriter, r *http.Request) 
 		msg.Attachments = []Attachment{{ID: "raw", MessageID: msg.ID, Filename: safeExternalEMLFilename(msg.Subject), ContentType: "message/rfc822", SizeBytes: int64(len(raw)), CreatedAt: a.now().UTC()}}
 	}
 	respondJSON(w, http.StatusOK, msg)
+}
+
+func visibleExternalIMAPAttachments(parts []Attachment, discardedSections []string) []Attachment {
+	if len(discardedSections) == 0 {
+		return parts
+	}
+	discarded := make(map[string]struct{}, len(discardedSections))
+	for _, section := range discardedSections {
+		discarded[section] = struct{}{}
+	}
+	return slices.DeleteFunc(parts, func(part Attachment) bool {
+		// BODYSTRUCTURE can list children of an attached multipart that
+		// the raw MIME parser handled as a single resource.
+		for section := part.ID; ; {
+			if _, ok := discarded[section]; ok {
+				return true
+			}
+			i := strings.LastIndexByte(section, '.')
+			if i < 0 {
+				return false
+			}
+			section = section[:i]
+		}
+	})
 }
 
 func (a *App) handleExternalIMAPAttachment(w http.ResponseWriter, r *http.Request) {
@@ -1499,17 +1525,12 @@ func (a *App) handleExternalIMAPAttachment(w http.ResponseWriter, r *http.Reques
 			// 数据库里的路径必须先证明落在附件目录里再打开：写脏一行就是任意
 			// 文件读取。常规附件接口一直有这道检查，外部导入件这边漏了。
 			// 经 os.Root 打开：校验与打开之间被换成根外符号链接也无法逃逸（r10 BUG-002）。
-			f, err := openAttachmentUnderRoot(filepath.Join(a.config().DataDir, "attachments"), path)
+			f, info, err := openRegularMailFile(filepath.Join(a.config().DataDir, "attachments"), path)
 			if err != nil {
 				respondError(w, http.StatusNotFound, "attachment file missing")
 				return
 			}
 			defer f.Close()
-			info, err := f.Stat()
-			if err != nil {
-				respondError(w, http.StatusNotFound, "attachment file missing")
-				return
-			}
 			w.Header().Set("Content-Type", safeAttachmentContentType(contentType))
 			w.Header().Set("X-Content-Type-Options", "nosniff")
 			if inline {
@@ -1539,17 +1560,12 @@ func (a *App) handleExternalIMAPAttachment(w http.ResponseWriter, r *http.Reques
 			return
 		}
 		// 原文同样经 os.Root（Maildir 根）打开，消除校验与打开之间的符号链接 TOCTOU（r10 BUG-002）。
-		f, err := openAttachmentUnderRoot(strings.TrimSpace(a.config().MaildirRoot), rawPath)
+		f, info, err := openRegularMailFile(strings.TrimSpace(a.config().MaildirRoot), rawPath)
 		if err != nil {
 			respondError(w, http.StatusNotFound, "message not found")
 			return
 		}
 		defer f.Close()
-		info, err := f.Stat()
-		if err != nil {
-			respondError(w, http.StatusNotFound, "message not found")
-			return
-		}
 		w.Header().Set("Content-Type", "message/rfc822")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Content-Disposition", attachmentDisposition(safeExternalEMLFilename(subject)))
@@ -2950,8 +2966,7 @@ func (a *App) recordExternalIMAPPendingFetch(ctx context.Context, accountID, fol
  SELECT ?,?,?,?,?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM external_imap_messages
  WHERE account_id=? AND remote_folder=? AND uid_validity=? AND uid=?)
  AND NOT EXISTS (SELECT 1 FROM external_imap_deleted_messages
- WHERE account_id=? AND remote_folder=? AND uid_validity=? AND uid=?) AND ` + externalIMAPGenerationGuard + `
- ON CONFLICT(account_id,remote_folder,uid_validity,uid) DO NOTHING`
+ WHERE account_id=? AND remote_folder=? AND uid_validity=? AND uid=?) AND ` + externalIMAPGenerationGuard
 		args = []any{accountID, folder, uidValidity, row.uid, attempts, message, next, stamp, stamp, accountID, folder, uidValidity, row.uid, accountID, folder, uidValidity, row.uid}
 	} else {
 		if attempts > externalIMAPPendingMaxAttempts {
@@ -2963,13 +2978,20 @@ func (a *App) recordExternalIMAPPendingFetch(ctx context.Context, accountID, fol
 		query += ` WHERE account_id=? AND remote_folder=? AND uid_validity=? AND uid=? AND attempts=? AND next_attempt_at=? AND ` + externalIMAPGenerationGuard
 		args = append(args, accountID, folder, uidValidity, row.uid, row.attempts, row.next)
 	}
-	res, err := a.db.ExecContext(ctx, query, append(args, guard...)...)
+	args = append(args, guard...)
+	var n int64
+	var err error
+	if !row.retry {
+		n, err = a.insertExternalIMAPUID(ctx, a.db, query, args...)
+	} else if res, execErr := a.db.ExecContext(ctx, query, args...); execErr != nil {
+		err = execErr
+	} else {
+		n, err = res.RowsAffected()
+	}
 	if err != nil {
 		return err
 	}
-	if n, err := res.RowsAffected(); err != nil {
-		return err
-	} else if n == 0 {
+	if n == 0 {
 		var current bool
 		if err := a.db.QueryRowContext(ctx, "SELECT "+externalIMAPGenerationGuard, guard...).Scan(&current); err != nil {
 			return err
@@ -2981,6 +3003,24 @@ func (a *App) recordExternalIMAPPendingFetch(ctx context.Context, accountID, fol
 		a.log.Error("external imap message import permanently failed", "account", accountID, "folder", folder, "uid", row.uid, "attempts", attempts-1, "error", message)
 	}
 	return nil
+}
+
+// These tables have a single unique key, the account/folder/UID tuple.
+// MySQL reports duplicate keys without aborting the transaction. Use that
+// error alone so bad data and foreign-key errors still reach the worker.
+func (a *App) insertExternalIMAPUID(ctx context.Context, db dbExecutor, query string, args ...any) (int64, error) {
+	mysql := a.config().DBDriver == databaseDriverMySQL
+	if !mysql {
+		query += " ON CONFLICT(account_id,remote_folder,uid_validity,uid) DO NOTHING"
+	}
+	res, err := db.ExecContext(ctx, query, args...)
+	if mysql && isUniqueViolation(err) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
 }
 
 var errExternalIMAPUIDChanged = errors.New("external imap UID or UIDVALIDITY changed during sync")
@@ -3131,9 +3171,13 @@ func (a *App) retryExternalIMAPPendingFetches(ctx context.Context, account exter
 	// 旧记录使用变宽 UTC 小数。先按下一秒缩小索引范围，再去掉 Z 比较，
 	// 以免整秒时提前领取本秒内尚未到期的任务，或错过刚到期的旧任务。
 	now := a.now().UTC()
+	due := `RTRIM(next_attempt_at,'Z')<=RTRIM(?,'Z')`
+	if a.config().DBDriver == databaseDriverMySQL {
+		due = `TRIM(TRAILING 'Z' FROM next_attempt_at)<=TRIM(TRAILING 'Z' FROM ?)`
+	}
 	rows, err := a.db.QueryContext(ctx, `SELECT uid,attempts,next_attempt_at FROM external_imap_pending_fetches
   WHERE account_id=? AND remote_folder=? AND uid_validity=? AND next_attempt_at<?
-    AND RTRIM(next_attempt_at,'Z')<=RTRIM(?,'Z') ORDER BY uid LIMIT ?`,
+    AND `+due+` ORDER BY uid LIMIT ?`,
 		account.ID, folder.Name, folder.UIDValidity, queueTimestamp(now.Truncate(time.Second).Add(time.Second)), queueTimestamp(now), externalIMAPPendingBatch)
 	if err != nil {
 		return 0, 0, 0, true, fmt.Errorf("list external imap pending fetches: %w", err)
@@ -3279,15 +3323,12 @@ func (a *App) recordExternalIMAPDeletion(ctx context.Context, messageID string) 
 		return
 	}
 	defer tx.Rollback()
-	now := a.now().UTC().Format(time.RFC3339Nano)
 	// 同一封信可能映射多个标签。写入墓碑和删除映射必须使用同一批 UID。
-	if _, err := tx.ExecContext(ctx, `INSERT INTO external_imap_deleted_messages(account_id,remote_folder,uid_validity,uid,created_at)
-  SELECT account_id,remote_folder,uid_validity,uid,? FROM external_imap_messages WHERE local_message_id=?
-  ON CONFLICT(account_id,remote_folder,uid_validity,uid) DO NOTHING`, now, messageID); err != nil {
+	if err := a.insertMessageMappingTombstones(ctx, tx, messageID); err != nil {
 		a.log.Warn("failed to record external imap tombstones", "message", messageID, "error", err)
 		return
 	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM external_imap_messages WHERE local_message_id=?`, messageID); err != nil {
+	if _, err := tx.ExecContext(ctx, "DELETE FROM external_imap_messages WHERE local_message_id=?", messageID); err != nil {
 		a.log.Warn("failed to drop external imap mapping after deletion", "message", messageID, "error", err)
 		return
 	}
@@ -3344,13 +3385,49 @@ func (a *App) externalIMAPAccountByID(ctx context.Context, id string) (externalI
 
 // 首次同步允许幂等保存同一个游标，不能覆盖另一实例已建立的不同映射或重扫进度。
 func (a *App) saveExternalIMAPFolderState(ctx context.Context, accountID, folderName, localFolderID string, uidValidity, lastUID uint32, now string) error {
-	return a.writeExternalIMAPCursor(ctx, accountID, folderName, `INSERT INTO external_imap_folder_states(account_id,remote_folder,local_folder_id,uid_validity,last_uid,last_sync_at,created_at,updated_at)
- VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(account_id,remote_folder) DO UPDATE SET
+	const insert = `INSERT INTO external_imap_folder_states(account_id,remote_folder,local_folder_id,uid_validity,last_uid,last_sync_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)`
+	if a.config().DBDriver == databaseDriverMySQL {
+		writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if _, err := a.db.ExecContext(writeCtx, insert, accountID, folderName, localFolderID, uidValidity, lastUID, now, now, now); !isUniqueViolation(err) {
+			return err
+		}
+		return a.updateExternalIMAPCursor(writeCtx, accountID, folderName, `UPDATE external_imap_folder_states SET last_sync_at=?,updated_at=?`+externalIMAPCursorGuard,
+			[]any{now, now}, localFolderID, uidValidity, lastUID, 0)
+	}
+	return a.writeExternalIMAPCursor(ctx, accountID, folderName, insert+` ON CONFLICT(account_id,remote_folder) DO UPDATE SET
  last_sync_at=excluded.last_sync_at,updated_at=excluded.updated_at
  WHERE external_imap_folder_states.local_folder_id=excluded.local_folder_id
  AND external_imap_folder_states.uid_validity=excluded.uid_validity
  AND external_imap_folder_states.last_uid=excluded.last_uid
  AND external_imap_folder_states.rescan_uid_validity=0`, accountID, folderName, localFolderID, uidValidity, lastUID, now, now, now)
+}
+
+func (a *App) updateExternalIMAPCursor(ctx context.Context, accountID, folderName, query string, args []any, localFolderID string, uidValidity, lastUID, rescanValidity uint32) error {
+	guard := []any{accountID, folderName, localFolderID, uidValidity, lastUID, rescanValidity}
+	if a.config().DBDriver != databaseDriverMySQL {
+		return a.writeExternalIMAPCursor(ctx, accountID, folderName, query, append(args, guard...)...)
+	}
+	// MySQL can report zero changed rows for a matching, unchanged cursor.
+	// Lock and verify the original state before updating, independent of DSN flags.
+	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	tx, err := a.db.BeginTx(writeCtx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var matched int
+	if err := tx.QueryRowContext(writeCtx, `SELECT 1 FROM external_imap_folder_states`+externalIMAPCursorGuard+` FOR UPDATE`, guard...).Scan(&matched); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return errExternalIMAPUIDChanged
+		}
+		return err
+	}
+	if _, err := tx.ExecContext(writeCtx, query, append(args, guard...)...); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // 网络预算到期后仍应保存已经导入的进度。写入必须命中读取时的游标，
@@ -3476,9 +3553,9 @@ func (a *App) syncExternalIMAPFolder(ctx context.Context, account externalIMAPAc
 		if !state.present {
 			return a.saveExternalIMAPFolderState(ctx, account.ID, folder.Name, localFolderID, folder.UIDValidity, lastUID, now)
 		}
-		return a.writeExternalIMAPCursor(ctx, account.ID, folder.Name, `UPDATE external_imap_folder_states
+		return a.updateExternalIMAPCursor(ctx, account.ID, folder.Name, `UPDATE external_imap_folder_states
  SET local_folder_id=?,uid_validity=?,last_uid=?,last_sync_at=?,updated_at=?`+externalIMAPCursorGuard,
-			localFolderID, folder.UIDValidity, lastUID, now, now, account.ID, folder.Name, state.LocalFolderID, state.UIDValidity, state.LastUID, state.RescanUIDValidity)
+			[]any{localFolderID, folder.UIDValidity, lastUID, now, now}, state.LocalFolderID, state.UIDValidity, state.LastUID, state.RescanUIDValidity)
 	}
 	for !pendingStop && processed < externalIMAPSyncMaxPerRun {
 		batchLimit := min(externalIMAPSyncBatchSize, externalIMAPSyncMaxPerRun-processed)
@@ -4132,22 +4209,24 @@ func (a *App) insertExternalIMAPMessageOnce(ctx context.Context, account externa
 	}()
 	// 批量预查之后还可能等待远端正文。此间另一轮导入的副本可能已被本地删除，
 	// 必须在同一条写语句中检查墓碑并占用 UID；未知 UIDVALIDITY 沿用预查语义。
-	const query = `INSERT INTO external_imap_messages(account_id,remote_folder,uid_validity,uid,message_id,is_read,is_starred,created_at,updated_at)
+	validityUnknown := "?=0"
+	if a.config().DBDriver == databaseDriverPostgres {
+		// A parameter compared only with 0 otherwise defaults to int4.
+		validityUnknown = "CAST(? AS BIGINT)=0"
+	}
+	query := `INSERT INTO external_imap_messages(account_id,remote_folder,uid_validity,uid,message_id,is_read,is_starred,created_at,updated_at)
  SELECT ?,?,?,?,?,?,?,?,?
- WHERE ` + externalIMAPGenerationGuard + ` AND (?=0 OR NOT EXISTS (SELECT 1 FROM external_imap_deleted_messages
- WHERE account_id=? AND remote_folder=? AND uid_validity=? AND uid=?))
- ON CONFLICT(account_id,remote_folder,uid_validity,uid) DO NOTHING`
+ WHERE ` + externalIMAPGenerationGuard + ` AND (` + validityUnknown + ` OR NOT EXISTS (SELECT 1 FROM external_imap_deleted_messages
+ WHERE account_id=? AND remote_folder=? AND uid_validity=? AND uid=?))`
 	guard := externalIMAPGenerationArgs(ctx, account.ID, folder, item.UIDValidity)
 	args := []any{account.ID, folder, item.UIDValidity, item.UID, msg.MessageID, boolInt(item.IsRead), boolInt(item.IsStarred), now, now}
 	args = append(args, guard...)
 	args = append(args, item.UIDValidity, account.ID, folder, item.UIDValidity, item.UID)
-	res, err := tx.ExecContext(ctx, query, args...)
+	n, err := a.insertExternalIMAPUID(ctx, tx, query, args...)
 	if err != nil {
 		return "", false, err
 	}
-	if n, err := res.RowsAffected(); err != nil {
-		return "", false, err
-	} else if n == 0 {
+	if n == 0 {
 		// 同代重复或墓碑仍可跳过。旧代结果必须结束本轮，不能再取下一批。
 		var current bool
 		if err := tx.QueryRowContext(ctx, "SELECT "+externalIMAPGenerationGuard, guard...).Scan(&current); err != nil {

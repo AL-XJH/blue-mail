@@ -134,12 +134,12 @@ export function MailboxesSection({
           <Table className="table-fixed wrap-anywhere @max-[40rem]:text-[13px] @max-[40rem]:[&_td]:px-1 @max-[40rem]:[&_th]:px-1">
             <TableHeader>
               <TableRow>
-                <TableHead>{uiText("地址")}</TableHead>
-                <TableHead>{uiText("归属用户")}</TableHead>
-                <TableHead className="w-1/5">{uiText("名称")}</TableHead>
-                <TableHead className="w-16 @min-[40rem]:w-20">{uiText("配额")}</TableHead>
-                <TableHead className="w-14 @min-[40rem]:w-16">{uiText("状态")}</TableHead>
-                <TableHead className="w-12 text-right">
+                <TableHead className="w-[31%]">{uiText("地址")}</TableHead>
+                <TableHead className="w-[20%]">{uiText("归属用户")}</TableHead>
+                <TableHead className="w-[15%]">{uiText("名称")}</TableHead>
+                <TableHead className="w-[13%] whitespace-nowrap">{uiText("配额")}</TableHead>
+                <TableHead className="w-[12%] whitespace-nowrap">{uiText("状态")}</TableHead>
+                <TableHead className="w-[9%] text-right">
                   <span className="sr-only">{uiText("操作")}</span>
                 </TableHead>
               </TableRow>
@@ -147,17 +147,27 @@ export function MailboxesSection({
             <TableBody>
               {slice.rows.map((mailbox) => (
                 <TableRow key={mailbox.id}>
-                  <TableCell className="font-medium">{mailbox.address}</TableCell>
-                  <TableCell className="text-muted-foreground">
-                    {mailbox.userEmail || mailbox.userId}
+                  <TableCell className="min-w-0 font-medium">
+                    <span className="block truncate" title={mailbox.address}>
+                      {mailbox.address}
+                    </span>
                   </TableCell>
-                  <TableCell>{mailbox.displayName}</TableCell>
-                  <TableCell>
+                  <TableCell className="min-w-0 text-muted-foreground">
+                    <span className="block truncate" title={mailbox.userEmail || mailbox.userId}>
+                      {mailbox.userEmail || mailbox.userId}
+                    </span>
+                  </TableCell>
+                  <TableCell className="min-w-0">
+                    <span className="block truncate" title={mailbox.displayName || undefined}>
+                      {mailbox.displayName || ""}
+                    </span>
+                  </TableCell>
+                  <TableCell className="whitespace-nowrap text-xs">
                     {mailbox.quotaMb > 0
                       ? `${uiText("{0}", [mailbox.quotaMb])} MB`
                       : uiText("不限")}
                   </TableCell>
-                  <TableCell>
+                  <TableCell className="whitespace-nowrap">
                     <StatusBadge tone={mailbox.status === "active" ? "success" : "muted"}>
                       {mailbox.status === "active" ? uiText("启用") : uiText("停用")}
                     </StatusBadge>

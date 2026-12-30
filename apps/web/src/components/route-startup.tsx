@@ -32,6 +32,10 @@ export function StartupReady({ waiting = false }: { waiting?: boolean }) {
 }
 
 export function RouteLoading() {
+  // The document shell already owns the initial loading state. Returning no
+  // second overlay keeps the logo and progress bar visible until StartupReady
+  // releases the destination in one transition.
+  if (document.getElementById("bm-startup")) return null
   return (
     <div className="route-loading" role="status" aria-busy="true">
       {uiText("加载中…")}

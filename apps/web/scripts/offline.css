@@ -1,0 +1,170 @@
+/* Standalone equivalents of Card and the default Button, using app tokens. */
+:root {
+  color-scheme: light;
+  font:
+    1rem/1.5 system-ui,
+    "PingFang SC",
+    "Microsoft YaHei",
+    sans-serif;
+}
+
+:root.dark {
+  color-scheme: dark;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  min-height: 100vh;
+  min-height: 100svh;
+  display: grid;
+  place-items: center;
+  padding: 1rem;
+  background: hsl(var(--background));
+  color: hsl(var(--foreground));
+}
+
+main {
+  display: grid;
+  justify-items: center;
+  width: min(100%, 24rem);
+  min-width: 0;
+  padding: clamp(1rem, 5vw, 2rem);
+  border: 1px solid hsl(var(--border) / 0.8);
+  border-radius: var(--radius);
+  background: hsl(var(--card));
+  color: hsl(var(--card-foreground));
+  box-shadow: var(--panel-shadow);
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+
+.icon {
+  display: grid;
+  place-items: center;
+  inline-size: 3rem;
+  block-size: 3rem;
+  margin-block-end: 1rem;
+  border: 1px solid hsl(var(--warning-border));
+  border-radius: var(--radius);
+  background: hsl(var(--warning-soft));
+  color: hsl(var(--warning-strong));
+}
+
+.icon svg {
+  display: block;
+  inline-size: 1.5rem;
+  block-size: 1.5rem;
+  stroke-width: var(--icon-stroke);
+}
+
+h1 {
+  font-size: clamp(1.125rem, 5vw, 1.25rem);
+  font-weight: 600;
+  line-height: 1.375;
+  letter-spacing: -0.025em;
+  margin: 0;
+  text-wrap: balance;
+}
+
+p {
+  margin: 0.5rem 0 1.25rem;
+  color: hsl(var(--muted-foreground));
+  font-size: 0.875rem;
+  text-wrap: balance;
+}
+
+a,
+label:not([hidden]) {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  inline-size: 100%;
+  min-block-size: 2.75rem;
+  padding: 0.5rem 1rem;
+  border: 1px solid transparent;
+  border-radius: var(--radius);
+  font-size: 0.875rem;
+}
+
+a {
+  color: hsl(var(--button-ink-foreground));
+  background: hsl(var(--button-ink));
+  box-shadow: var(--button-ink-shadow);
+  font-weight: 500;
+  text-decoration: none;
+}
+
+label:not([hidden]) {
+  margin-block-start: 0.75rem;
+  border-color: hsl(var(--border));
+  background: hsl(var(--muted) / 0.4);
+  cursor: pointer;
+}
+
+input {
+  flex: none;
+  margin: 0;
+  inline-size: var(--icon-size);
+  block-size: var(--icon-size);
+  accent-color: hsl(var(--brand));
+}
+
+:focus-visible {
+  outline: 2px solid hsl(var(--ring));
+  outline-offset: 2px;
+}
+
+@media (hover: hover) {
+  a:hover {
+    background: hsl(var(--button-ink-hover));
+    box-shadow: var(--button-ink-shadow-hover);
+  }
+  label:hover {
+    background: hsl(var(--accent));
+  }
+}
+
+a:active {
+  background: hsl(var(--button-ink-active));
+  box-shadow: none;
+}
+
+@media (prefers-reduced-motion: no-preference) and (forced-colors: none) and (prefers-contrast: no-preference) {
+  :root:not([data-motion="reduce"], [data-contrast="more"]) :is(a, label) {
+    transition:
+      background-color var(--motion-feedback) var(--ease-out-quart),
+      box-shadow var(--motion-feedback) var(--ease-out-quart);
+  }
+}
+
+@media (prefers-contrast: more), (forced-colors: active) {
+  body,
+  main,
+  .icon,
+  label:not([hidden]) {
+    background: Canvas;
+    color: CanvasText;
+    border-color: CanvasText;
+    box-shadow: none;
+  }
+  p {
+    color: CanvasText;
+  }
+  a:is(:link, :visited, :hover, :active) {
+    background: Canvas;
+    color: LinkText;
+    border-color: LinkText;
+    box-shadow: none;
+    text-decoration: underline;
+  }
+  :focus-visible {
+    outline-color: Highlight;
+  }
+}

@@ -303,6 +303,45 @@ func TestMailStatsEmptyScopedMailboxAndNoMailboxes(t *testing.T) {
 	}
 }
 
+func TestMailStatsIncludesDeletedAndEmptyFolders(t *testing.T) {
+	a, ctx, mailboxID := benchSeed(t, 0)
+	stopTestWorkers(a)
+	if _, err := a.db.ExecContext(ctx, "DELETE FROM messages WHERE mailbox_id=?", mailboxID); err != nil {
+		t.Fatal(err)
+	}
+	user := benchUser(t, a)
+	wantByFolder := map[string]int64{"Inbox": 1, "Trash": 2, "Deleted": 3, "已删除": 4, "Empty": 0}
+	for name := range wantByFolder {
+		if _, err := a.ensureFolder(ctx, mailboxID, name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, count := range wantByFolder {
+		for i := int64(0); i < count; i++ {
+			id, _, _ := insertInboxMessage(t, a, ctx, mailboxID, "<"+name+"-"+strconv.FormatInt(i, 10)+"@example.test>", false)
+			if _, err := a.db.ExecContext(ctx, "UPDATE messages SET folder_id=(SELECT id FROM folders WHERE mailbox_id=? AND name=?),size_bytes=123 WHERE id=?", mailboxID, name, id); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	for _, scope := range []string{mailboxID, ""} {
+		got := readDetailedMailStats(t, a, user.ID, scope)
+		if got.TotalMessages != 10 || got.StorageBytes != 10*123 {
+			t.Fatalf("scope %q totals count=%d bytes=%d", scope, got.TotalMessages, got.StorageBytes)
+		}
+		seen := make(map[string]MailStatsFolderCount, len(got.ByFolder))
+		for _, item := range got.ByFolder {
+			seen[item.Folder] = item
+		}
+		for name, count := range wantByFolder {
+			item, ok := seen[name]
+			if !ok || item.Count != count || item.Unread != count || item.Bytes != count*123 {
+				t.Errorf("scope %q folder %q = %+v present=%v, want count=%d bytes=%d", scope, name, item, ok, count, count*123)
+			}
+		}
+	}
+}
+
 func TestMailStatsExternalDatabases(t *testing.T) {
 	for _, driver := range []string{databaseDriverPostgres, databaseDriverMySQL} {
 		t.Run(driver, func(t *testing.T) {

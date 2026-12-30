@@ -201,13 +201,7 @@ func (a *App) restoreImageBody(ctx context.Context, item legacyInlineImageRow, b
 // 路径先过附件根目录校验：数据库里的路径写脏时不能拿来做任意文件读取。
 func (a *App) attachmentFileMatchesBytes(storagePath string, want []byte) (bool, error) {
 	root := filepath.Join(a.config().DataDir, "attachments")
-	rel, ok, err := pathRelUnderRoot(root, storagePath)
-	if err != nil || !ok {
-		return false, errors.New("attachment path outside attachments root")
-	}
-	// Enforce containment again during open, since a symlink can change after
-	// the initial path check.
-	f, err := os.OpenInRoot(root, rel)
+	f, _, err := openRegularMailFile(root, storagePath)
 	if err != nil {
 		return false, err
 	}

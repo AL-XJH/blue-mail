@@ -61,10 +61,11 @@ const (
 )
 
 type parsedMail struct {
-	selection   mimeSelection
-	Text        string
-	HTML        string
-	Attachments []AttachmentInput
+	selection                     mimeSelection
+	Text                          string
+	HTML                          string
+	Attachments                   []AttachmentInput
+	discardedAlternativeResources []string
 	// DroppedParts 记录因超长或解码失败被丢弃的部件数（#47），调用方据此记日志。
 	DroppedParts int
 }
@@ -1868,6 +1869,8 @@ func (a *App) parseMaildirMessage(raw []byte, fallbackTo string) (storedMessage,
 		SpamVerdict:    messageJudgedSpamHeader(m.Header.Get("X-Spam-Status")),
 
 		SuppressVacation: suppressVacation,
+
+		discardedMIMEAlternativeResources: parsed.discardedAlternativeResources,
 	}, parsed.Attachments, nil
 }
 
@@ -1963,6 +1966,11 @@ func unnamedTextAttachment(mediaType string) string {
 }
 
 func parseMailPartDepth(header textproto.MIMEHeader, body io.Reader, parsed *parsedMail, depth int, partsRemaining *int, bytesRemaining *int64, resourcePart, namedBodyAllowed bool) error {
+	var path [maxMIMEMultipartDepth]int
+	return parseMIMEPart(header, body, parsed, path[:0], depth, partsRemaining, bytesRemaining, resourcePart, namedBodyAllowed, false, false)
+}
+
+func parseMIMEPart(header textproto.MIMEHeader, body io.Reader, parsed *parsedMail, path []int, depth int, partsRemaining *int, bytesRemaining *int64, resourcePart, namedBodyAllowed, insideAlternative, relatedResource bool) error {
 	if depth >= maxMIMEMultipartDepth {
 		return nil
 	}
@@ -1990,9 +1998,12 @@ func parseMailPartDepth(header textproto.MIMEHeader, body io.Reader, parsed *par
 			return nil
 		}
 		mr := multipart.NewReader(body, boundary)
+		if mediaType == "multipart/alternative" {
+			return parseMIMEAlternatives(mr, parsed, path, depth, partsRemaining, bytesRemaining)
+		}
 		start := normalizeContentID(params["start"])
 		firstPart, foundRoot := true, false
-		for *partsRemaining > 0 {
+		for partNumber := 1; *partsRemaining > 0; partNumber++ {
 			part, err := mr.NextPart()
 			if errors.Is(err, io.EOF) {
 				break
@@ -2020,16 +2031,16 @@ func parseMailPartDepth(header textproto.MIMEHeader, body io.Reader, parsed *par
 				foundRoot = foundRoot || root
 			}
 			firstPart = false
-			allowNamedBody := mediaType == "multipart/alternative" || ((mediaType == "multipart/related" || mediaType == "multipart/report") && !resource)
-			if err := parseMailPartDepth(part.Header, part, parsed, depth+1, partsRemaining, bytesRemaining, resource, allowNamedBody); err != nil {
+			allowNamedBody := (mediaType == "multipart/related" || mediaType == "multipart/report") && !resource
+			if err := parseMIMEPart(part.Header, part, parsed, append(path, partNumber), depth+1, partsRemaining, bytesRemaining,
+				resource, allowNamedBody, insideAlternative, mediaType == "multipart/related" && resource); err != nil {
 				return err
 			}
 		}
 		return nil
 	}
-	// Body selection keeps the first nonempty part of each type. Consume
-	// redundant alternatives without retaining their bytes, while charging the
-	// same decoded budget and recording the same decoding failures.
+	// A body already chosen outside this alternative occupies its slot. Skipped
+	// parts still consume the same decoded budget and count decoding failures.
 	isBody := !isAttachment && isBodyType
 	discardBody := isBody && ((mediaType == "text/html" && parsed.HTML != "") || (mediaType == "text/plain" && parsed.Text != ""))
 	// 未命名且不会生成附件名的其它 text/* 部件只消耗解码预算。
@@ -2040,8 +2051,20 @@ func parseMailPartDepth(header textproto.MIMEHeader, body io.Reader, parsed *par
 	// repair could select HTML beyond the original message's decoded budget.
 	discard := discardBody || discardText
 	var contentID string
-	if !discard && !isBody && parsed.selection == mimeHTMLWithCID {
+	if !discard && !isBody && parsed.selection != mimeHTMLOnly {
 		contentID = normalizeContentID(header.Get("Content-ID"))
+	}
+	var alternativeResource string
+	if insideAlternative && parsed.selection != mimeHTMLOnly && (relatedResource || (contentID != "" && disposition != "attachment")) {
+		alternativeResource = encodeExternalIMAPPartID(path)
+		// Keep the section even if decoding rejects the resource. A remote
+		// BODYSTRUCTURE listing can still include it and reuse its Content-ID.
+		start := len(parsed.Attachments)
+		defer func() {
+			if len(parsed.Attachments) == start {
+				parsed.Attachments = append(parsed.Attachments, AttachmentInput{mimeAlternativeResource: alternativeResource})
+			}
+		}()
 	}
 	if parsed.selection != mimeFullMessage {
 		keepHTML := isBody && mediaType == "text/html"
@@ -2087,9 +2110,6 @@ func parseMailPartDepth(header textproto.MIMEHeader, body io.Reader, parsed *par
 		}
 		return nil
 	}
-	if parsed.selection == mimeFullMessage {
-		contentID = normalizeContentID(header.Get("Content-ID"))
-	}
 	if filename == "" && len(decoded) > 0 {
 		// 会议邀请常作为 multipart/alternative 的第三个部件，没有文件名或
 		// disposition。保留原字节，便于下载导入，不能把它当成正文丢弃。
@@ -2128,12 +2148,78 @@ func parseMailPartDepth(header textproto.MIMEHeader, body io.Reader, parsed *par
 		filename = "attachment.bin"
 	}
 	parsed.Attachments = append(parsed.Attachments, AttachmentInput{
-		Filename:       filename,
-		ContentType:    mediaType,
-		ContentID:      contentID,
-		decodedContent: decoded,
-		contentDecoded: true,
+		Filename:                filename,
+		ContentType:             mediaType,
+		ContentID:               contentID,
+		decodedContent:          decoded,
+		contentDecoded:          true,
+		mimeAlternativeResource: alternativeResource,
 	})
+	return nil
+}
+
+// RFC 2046 orders alternatives by increasing preference. Pick the last
+// readable representation of each type and keep plain text for fallback.
+// Only the displayed representation supplies inline resources. Standalone
+// downloads and calendar invitations remain in their original order.
+func parseMIMEAlternatives(mr *multipart.Reader, parsed *parsedMail, path []int, depth int, partsRemaining *int, bytesRemaining *int64) error {
+	type attachmentRange struct{ branch, start, end int }
+	var ranges []attachmentRange
+	var text, html string
+	var textBranch, htmlBranch int
+	firstAttachment := len(parsed.Attachments)
+	for branch := 1; *partsRemaining > 0; branch++ {
+		part, err := mr.NextPart()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return err
+		}
+		*partsRemaining = *partsRemaining - 1
+		start := len(parsed.Attachments)
+		candidate := parsedMail{
+			selection: parsed.selection, Text: parsed.Text, HTML: parsed.HTML,
+			Attachments: parsed.Attachments, discardedAlternativeResources: parsed.discardedAlternativeResources,
+		}
+		if err := parseMIMEPart(part.Header, part, &candidate, append(path, branch), depth+1, partsRemaining, bytesRemaining, false, true, true, false); err != nil {
+			return err
+		}
+		if parsed.Text == "" && candidate.Text != "" {
+			text, textBranch = candidate.Text, branch
+		}
+		if parsed.HTML == "" && candidate.HTML != "" {
+			html, htmlBranch = candidate.HTML, branch
+		}
+		parsed.DroppedParts += candidate.DroppedParts
+		parsed.discardedAlternativeResources = candidate.discardedAlternativeResources
+		parsed.Attachments = candidate.Attachments
+		if start != len(candidate.Attachments) {
+			ranges = append(ranges, attachmentRange{branch, start, len(candidate.Attachments)})
+		}
+	}
+	winner := htmlBranch
+	if parsed.HTML == "" && html == "" {
+		winner = textBranch
+	}
+	if text != "" {
+		parsed.Text = text
+	}
+	if html != "" {
+		parsed.HTML = html
+	}
+	kept := parsed.Attachments[:firstAttachment]
+	for _, span := range ranges {
+		for _, att := range parsed.Attachments[span.start:span.end] {
+			if att.mimeAlternativeResource != "" && (span.branch != winner || att.Filename == "") {
+				parsed.discardedAlternativeResources = append(parsed.discardedAlternativeResources, att.mimeAlternativeResource)
+				continue
+			}
+			kept = append(kept, att)
+		}
+	}
+	clear(parsed.Attachments[len(kept):])
+	parsed.Attachments = kept
 	return nil
 }
 

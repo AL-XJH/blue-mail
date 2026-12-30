@@ -26,6 +26,14 @@ install -d -m 0700 "$base" "$base/work"
 - 使用 age 公钥时，先用 `./backup-cli keygen --identity-file "$base/identity"` 生成密钥对。私钥离线保管，创建时用 `--recipient` 传入输出的 X25519 公钥，替换 `--password-file`。
 - 离线 `create` 要求先停止全部写入者，准备包含 `data/`、`mail/`、`dkim/` 的快照目录，再用 `--snapshot` 指向它并显式传入 `--confirm-offline-snapshot`。工具不会代为停服。
 
+## PostgreSQL 和 MySQL 原生快照的升级兼容性
+
+支持 IMAP 删除记录的 LapisMail 会在外部数据库中补建 `external_imap_deleted_messages`，schema 版本仍为 v14。升级前的 v14 原生快照可恢复到新版的空库，删除记录表初始为空。新版快照会保留这些记录，防止同步重新导入已删除的邮件。
+
+外部数据库启动时也会补建 `allowed_senders`、`external_imap_pending_fetches` 和 `external_imap_folder_snapshots`，分别保存允许发件人名单、待重试的取信 UID 和远端文件夹列表快照。恢复较早的 v14 原生快照时，其中缺少的表初始为空。
+
+升级前请保留可用于旧版本的完整恢复点。旧程序会拒绝带有新表的外部数据库和原生快照。需要回滚到旧版本时，请将升级前的恢复点恢复到隔离目标再切换服务，并单独处理升级之后的写入。直接删除新表会丢失其中的数据。删掉 IMAP 删除记录可能使已删除的邮件重新出现。
+
 ## 上传与回读
 
 将[地点示例](./backup-destinations.example.json)复制到 `$base/destinations.json` 后编辑。它供 `upload`、`fetch`、`discover` 和 `publish-index` 的 `--config` 使用，与后台保存的凭据独立。文件最大 1 MiB，`version` 为 1，含 1–64 个 ID 唯一的地点。未知字段或配置错误会导致校验失败，禁用的条目也要符合格式。

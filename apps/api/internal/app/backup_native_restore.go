@@ -51,6 +51,9 @@ func readNativeForeignKeys(ctx context.Context, db backupSnapshotQuery, driver s
 	defer rows.Close()
 	keys := []nativeForeignKey{}
 	allowed := map[string]bool{outboundSettingsTable: true, outboundOutboxTable: true}
+	for _, table := range externalAdditiveTables {
+		allowed[table.name] = true
+	}
 	for _, name := range externalSchemaTables {
 		allowed[name] = true
 	}
@@ -219,16 +222,25 @@ func insertNativeSnapshot(ctx context.Context, tx *sql.Tx, input io.Reader, head
 }
 
 // Compare the complete archive with the trusted target, allowing only
-// known additive differences in v14. Keep both headers intact for import.
+// known v14 upgrades. Keep both headers intact for import.
 // Missing mail columns use target defaults. Labels also need a backfill.
+// Additive tables missing from legacy snapshots start empty.
 func compareNativeSnapshotSchema(target, archive nativedb.Header) (matches, backfillLabels bool) {
 	if reflect.DeepEqual(target, archive) {
 		return true, false
 	}
-	if target.SchemaVersion != 14 || len(target.Tables) != len(archive.Tables) {
+	if target.SchemaVersion != 14 {
 		return false, false
 	}
 	target.Tables = slices.Clone(target.Tables)
+	for _, table := range externalAdditiveTables {
+		if !slices.ContainsFunc(archive.Tables, func(t nativedb.Table) bool { return t.Name == table.name }) {
+			target.Tables = slices.DeleteFunc(target.Tables, func(t nativedb.Table) bool { return t.Name == table.name })
+		}
+	}
+	if len(target.Tables) != len(archive.Tables) {
+		return false, false
+	}
 	optional := map[string][]string{
 		"messages":        {"reply_to", "in_reply_to", "msg_references", "draft_token", "draft_token_key"},
 		"mail_labels":     {"sort_order"},
@@ -236,7 +248,19 @@ func compareNativeSnapshotSchema(target, archive nativedb.Header) (matches, back
 		"scheduled_sends": {"batch_id"},
 	}
 	for i, table := range target.Tables {
-		if table.Name != archive.Tables[i].Name || optional[table.Name] == nil {
+		if table.Name != archive.Tables[i].Name {
+			return false, false
+		}
+		if target.Driver == databaseDriverMySQL && table.Name == "registration_invites" {
+			// The old v9 migration added TEXT instead of the fresh schema's
+			// LONGTEXT. Permit only that widening, keeping all other metadata.
+			current, legacy := nativeMySQLInviteColumns()
+			if j := slices.Index(table.Columns, current); j >= 0 && slices.Contains(archive.Tables[i].Columns, legacy) {
+				target.Tables[i].Columns = slices.Clone(table.Columns)
+				target.Tables[i].Columns[j] = legacy
+			}
+		}
+		if optional[table.Name] == nil {
 			continue
 		}
 		target.Tables[i].Columns = slices.DeleteFunc(slices.Clone(table.Columns), func(col nativedb.Column) bool {
@@ -352,7 +376,7 @@ func restoreNativeDatabaseRows(ctx context.Context, cfg Config, input string, ma
 		return empty, 0, nativeTargetDatabaseError(ctx, err)
 	}
 	defer tx.Rollback()
-	if err := checkNativeTargetEmpty(ctx, tx, cfg.DBDriver, header.Tables); err != nil {
+	if err := checkNativeTargetEmpty(ctx, tx, cfg.DBDriver, actual.Tables); err != nil {
 		return empty, 0, err
 	}
 	if _, err := tx.ExecContext(ctx, "DELETE FROM schema_migrations"); err != nil {

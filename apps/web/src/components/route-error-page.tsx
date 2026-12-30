@@ -11,6 +11,10 @@ import { useOnline } from "@/lib/use-online"
 // 拉取入口文件并指向新分块，是唯一能真正恢复的操作。
 function isChunkLoadError(error: unknown): boolean {
   if (!(error instanceof Error)) return false
+  // 懒加载模块依赖的样式预加载失败时，Vite 也会拒绝导入。
+  if (error.name === "ChunkLoadError" || error.message.startsWith("Unable to preload CSS for ")) {
+    return true
+  }
   return /Failed to fetch dynamically imported module|Importing a module script failed|error loading dynamically imported module|ChunkLoadError/i.test(
     error.message
   )

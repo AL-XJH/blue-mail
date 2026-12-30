@@ -1,4 +1,4 @@
-import { ArrowLeft } from "lucide-react"
+import { ArrowLeft, Settings } from "lucide-react"
 import { Link } from "react-router-dom"
 import { Button } from "@/components/ui/button"
 import { UserAvatar } from "@/components/user-avatar"
@@ -9,7 +9,8 @@ export function AccountHeader({
   name,
   email,
   avatarUrl,
-  onBack,
+  action = "back",
+  onAction,
   profileLink,
 }: {
   collapsed: boolean
@@ -17,7 +18,8 @@ export function AccountHeader({
   email?: string
   avatarUrl?: string
   profileLink?: boolean
-  onBack: () => void
+  action?: "back" | "settings"
+  onAction: () => void
 }) {
   useUiLanguage()
 
@@ -28,7 +30,7 @@ export function AccountHeader({
         src={avatarUrl}
         name={displayName}
         className="size-8 shrink-0 rounded-full"
-        fallbackClassName={collapsed ? "text-sm" : "text-xs"}
+        fallbackClassName="text-xs"
       />
       {!collapsed && (
         <span className="truncate text-sm font-semibold leading-5">{displayName}</span>
@@ -57,10 +59,10 @@ export function AccountHeader({
           variant="ghost"
           size="icon"
           className="size-8 rounded-lg text-muted-foreground"
-          aria-label={uiText("返回邮箱")}
-          onClick={onBack}
+          aria-label={uiText(action === "settings" ? "设置" : "返回邮箱")}
+          onClick={onAction}
         >
-          <ArrowLeft className="h-4 w-4" />
+          {action === "settings" ? <Settings /> : <ArrowLeft />}
         </Button>
       </div>
     </div>
