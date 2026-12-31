@@ -22,7 +22,7 @@ func TestCreateMailboxRejectsAnotherUsersLoginAddress(t *testing.T) {
 		t.Fatalf("admin login=%d", code)
 	}
 	domainID := mustDefaultDomainID(t, a)
-	// victim 只有登录账号，还没有邮箱（这正是可从创建接口绕过的窗口）。
+	// victim 只有登录账号，还没有邮箱（这正是可从创建接口跳过的窗口）。
 	var victim AdminUser
 	if code := admin.do("POST", "/api/admin/users", map[string]any{
 		"email": "ceo@blue-mail.local", "displayName": "CEO", "role": "user", "password": "Password123!",

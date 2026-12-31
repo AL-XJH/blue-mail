@@ -87,6 +87,7 @@ type App struct {
 	maildirSyncMu                  sync.Mutex
 	maildirMessageLocksMu          sync.Mutex
 	maildirMessageLocks            map[string]*maildirMessageLock
+	maildirScanRoot                string
 	maildirDirs                    map[string]maildirDirectorySignature
 	maildirSkippedFolders          map[string]bool
 	maildirRuns                    uint64

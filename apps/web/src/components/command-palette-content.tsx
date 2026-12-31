@@ -115,7 +115,7 @@ function CommandSearch({
   })
   for (const item of mail?.items ?? []) {
     commands.push({
-      id: item.type + ":" + item.key,
+      id: item.type + ":" + (item.type === "folder" ? item.folderName : item.key),
       label: item.label,
       aliases: [item.type === "folder" ? item.folderName : item.type, "文件夹", "folder"],
       icon: item.icon,
@@ -124,7 +124,9 @@ function CommandSearch({
   }
 
   const results = searchCommands(commands, query)
-  const index = selection ? results.findIndex((entry) => entry.id === selection) : 0
+  const selectedIndex = selection ? results.findIndex((entry) => entry.id === selection) : 0
+  if (selectedIndex < 0) setSelection(undefined)
+  const index = Math.max(0, selectedIndex)
   const active = results[index]
   const activeId = active ? listId + "-" + index : undefined
   React.useLayoutEffect(() => {

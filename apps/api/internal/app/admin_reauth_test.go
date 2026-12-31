@@ -6,7 +6,7 @@ import (
 	"testing"
 )
 
-// 管理端创建用户、重置口令、重置 2FA 都是「会话被盗即可持久化」的动作，
+// 管理端创建用户、重置口令、重置 2FA 都是「会话被他人控制即可持久化」的动作，
 // 必须再验证操作者当前密码；API token 创建/备份恢复早已如此。
 func TestAdminSensitiveActionsRequireCurrentPassword(t *testing.T) {
 	a := newTestApp(t)
@@ -14,7 +14,7 @@ func TestAdminSensitiveActionsRequireCurrentPassword(t *testing.T) {
 	defer ts.Close()
 	admin := loginAs(t, ts, "admin@blue-mail.local", "ChangeMe123!")
 
-	// 无 currentPassword 的原始客户端（不经过测试辅助自动注入）。
+	// 无 currentPassword 的原始客户端（不经过测试辅助自动填入）。
 	raw := &testClient{t: t, server: ts, cookie: admin.cookie}
 	var before int
 	if err := a.db.QueryRow(`SELECT COUNT(*) FROM users`).Scan(&before); err != nil {

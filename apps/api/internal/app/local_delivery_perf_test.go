@@ -303,8 +303,20 @@ func BenchmarkLocalDeliveryIdleWorker(b *testing.B) {
 func TestLocalDeliveryPollReturnsOldestEligibleJobs(t *testing.T) {
 	a := newTestApp(t)
 	stopTestWorkers(a)
+	checkLocalDeliveryPoll(t, a)
+}
+
+func checkLocalDeliveryPoll(t *testing.T, a *App) {
+	t.Helper()
 	now := a.now().UTC()
 	nowStamp := localDeliveryTimestamp(now)
+	future := localDeliveryTimestamp(now.Add(time.Hour))
+	for _, status := range []string{"queued", "sending"} {
+		if _, err := a.db.Exec(`INSERT INTO local_delivery_jobs(id,source_id,target_mailbox_id,payload,status,next_attempt_at,lease_until,created_at,updated_at)
+ VALUES(?,?,'target','',?,?,?,'','')`, status, status, status, future, future); err != nil {
+			t.Fatal(err)
+		}
+	}
 	for i := 0; i < 60; i++ {
 		queuedAt := localDeliveryTimestamp(now.Add(time.Duration(i*2) * time.Second))
 		sendingAt := localDeliveryTimestamp(now.Add(time.Duration(i*2+1) * time.Second))
@@ -671,8 +683,24 @@ func TestLocalDeliveryAttachmentQuotaAndRetry(t *testing.T) {
 }
 
 func TestLocalDeliveryReplayPreservesJobState(t *testing.T) {
-	a := newTestApp(t)
-	calls := countDeliverySQL(t, a)
+	checkLocalDeliveryReplay(t, newTestApp(t))
+}
+
+func TestLocalDeliveryQueueExternalDatabases(t *testing.T) {
+	for _, driver := range []string{databaseDriverPostgres, databaseDriverMySQL} {
+		t.Run(driver, func(t *testing.T) {
+			t.Run("poll", func(t *testing.T) { checkLocalDeliveryPoll(t, labelFixture(t, driver)) })
+			t.Run("enqueue", func(t *testing.T) { checkLocalDeliveryReplay(t, labelFixture(t, driver)) })
+		})
+	}
+}
+
+func checkLocalDeliveryReplay(t *testing.T, a *App) {
+	t.Helper()
+	var calls *atomic.Int64
+	if a.config().DBDriver == databaseDriverSQLite {
+		calls = countDeliverySQL(t, a)
+	}
 	now := a.now().UTC()
 	a.setNow(func() time.Time { return now })
 	old := localDeliveryTimestamp(now.Add(-31 * 24 * time.Hour))
@@ -687,29 +715,54 @@ func TestLocalDeliveryReplayPreservesJobState(t *testing.T) {
 		if status == "delivered" {
 			reason = ""
 		}
-		if _, err := a.db.Exec(`INSERT INTO local_delivery_jobs(id,source_id,target_mailbox_id,payload,status,attempts,next_attempt_at,last_error,lease_token,lease_until,created_at,updated_at)
- VALUES(?,'original',?,'old',?,2,?,?,?,?,?,?)`, status, status, status, later, reason, token, until, old, old); err != nil {
+		if _, err := a.db.Exec(`INSERT INTO local_delivery_jobs(id,source_id,target_mailbox_id,payload,status,attempts,next_attempt_at,last_error,lease_token,lease_until,created_at,updated_at,message_id)
+ VALUES(?,'original',?,'old',?,2,?,?,?,?,?,?,'copy')`, status, status, status, later, reason, token, until, old, old); err != nil {
 			t.Fatal(err)
 		}
-		jobs = append(jobs, localDeliveryJob{sourceID: "original", target: status, payload: "replacement"})
+		payload := "replacement"
+		switch status {
+		case "failed":
+			payload = "old " // MySQL 字符串比较可能忽略末尾空格，副本 ID 要按字节判断。
+		case "canceled":
+			payload = "old"
+		}
+		jobs = append(jobs, localDeliveryJob{sourceID: "original", target: status, payload: payload})
 	}
-	calls.Store(0)
-	if _, err := a.enqueueDelivery(t.Context(), nil, jobs); err != nil || calls.Load() != 1 {
-		t.Fatalf("enqueue SQL=%d err=%v", calls.Load(), err)
+	jobs = append(jobs, localDeliveryJob{sourceID: "new", target: "failed", payload: "fresh"})
+	if calls != nil {
+		calls.Store(0)
+	}
+	if _, err := a.enqueueDelivery(t.Context(), nil, jobs); err != nil {
+		t.Fatal(err)
+	}
+	if calls != nil && calls.Load() != 1 {
+		t.Fatalf("enqueue SQL=%d", calls.Load())
 	}
 	for _, job := range jobs {
-		var status, updated, reason, next, token, until string
+		var status, updated, reason, next, token, until, payload, messageID string
 		var attempts int
-		if err := a.db.QueryRow(`SELECT status,attempts,updated_at,last_error,next_attempt_at,lease_token,lease_until FROM local_delivery_jobs WHERE id=?`, job.id).Scan(&status, &attempts, &updated, &reason, &next, &token, &until); err != nil {
+		if err := a.db.QueryRow(`SELECT status,attempts,updated_at,last_error,next_attempt_at,lease_token,lease_until,payload,message_id
+ FROM local_delivery_jobs WHERE id=? AND source_id=? AND target_mailbox_id=?`, job.id, job.sourceID, job.target).
+			Scan(&status, &attempts, &updated, &reason, &next, &token, &until, &payload, &messageID); err != nil {
 			t.Fatal(err)
+		}
+		if job.sourceID == "original" && job.id != job.target {
+			t.Errorf("original ID changed for %s", job.target)
 		}
 		switch job.target {
 		case "failed", "canceled":
+			wantID := ""
+			if job.target == "canceled" {
+				wantID = "copy"
+			}
+			if payload != job.payload || messageID != wantID {
+				t.Errorf("%s payload or message ID mismatch", job.target)
+			}
 			if status != "queued" || attempts != 0 || updated != current || next != current || reason != "" || token != "" || until != "" {
 				t.Errorf("%s revival: status=%s attempts=%d updated=%q next=%q error=%q lease=%q/%q", job.target, status, attempts, updated, next, reason, token, until)
 			}
 		default:
-			if status != job.target || attempts != 2 || updated != old || next != later {
+			if status != job.target || attempts != 2 || updated != old || next != later || payload != "old" || messageID != "copy" {
 				t.Errorf("%s conflict: status=%s attempts=%d updated=%q next=%q", job.target, status, attempts, updated, next)
 			}
 			if status == "sending" && (token != "owner" || until != later) {

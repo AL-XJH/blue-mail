@@ -267,6 +267,10 @@ func lockNativeBackupTables(ctx context.Context, tx *sql.Tx, header nativedb.Hea
 // connection. Row export and later file-reference queries share this exact cut.
 // It never starts application workers or writes to the original database.
 func prepareNativeDatabaseCut(ctx context.Context, cfg Config, output string, maxBytes int64) (*nativeBackupCut, error) {
+	return prepareNativeBackupExport(ctx, cfg, output, maxBytes, nil)
+}
+
+func prepareNativeBackupExport(ctx context.Context, cfg Config, output string, maxBytes int64, attachments *backupAttachmentPlan) (*nativeBackupCut, error) {
 	cfg = normalizeDatabaseConfig(cfg)
 	db, err := openNativeBackupDatabase(ctx, cfg)
 	if err != nil {
@@ -301,6 +305,13 @@ func prepareNativeDatabaseCut(ctx context.Context, cfg Config, output string, ma
 	if err != nil || jsonEncode(confirmed) != jsonEncode(cut.Header) {
 		return nil, errNativeDatabaseBackup
 	}
+	var omitted map[string]bool
+	if attachments != nil {
+		if err := attachments.prepare(ctx, cut.Tx); err != nil {
+			return nil, err
+		}
+		omitted = attachments.omitted
+	}
 	file, err := os.OpenFile(output, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		return nil, errNativeDatabaseBackup
@@ -312,6 +323,7 @@ func prepareNativeDatabaseCut(ctx context.Context, cfg Config, output string, ma
 	if err != nil {
 		return nil, errNativeDatabaseBackup
 	}
+	skipped := 0
 	for _, table := range cut.Header.Tables {
 		name, _ := nativeIdentifier(cfg.DBDriver, table.Name)
 		columns := []nativedb.Column{}
@@ -324,6 +336,13 @@ func prepareNativeDatabaseCut(ctx context.Context, cfg Config, output string, ma
 			}
 		}
 		where := ""
+		attachmentID := -1
+		if table.Name == "attachments" && len(omitted) > 0 {
+			attachmentID = slices.IndexFunc(columns, func(c nativedb.Column) bool { return c.Name == "id" })
+			if attachmentID < 0 {
+				return nil, errNativeDatabaseBackup
+			}
+		}
 		if table.Name == "system_settings" {
 			key, _ := nativeIdentifier(cfg.DBDriver, "key")
 			where = " WHERE " + key + " NOT IN ('backup.queue.v1','backup.schedules.v1') AND " + key + " NOT LIKE 'backup.job.v1.%' AND " + key + " NOT LIKE 'backup.transfer.v1.%' AND " + key + " NOT LIKE 'backup.discovery.v1.%' AND " + key + " NOT LIKE 'backup.drive.oauth.v1.%' AND " + key + " NOT LIKE 'backup.native.restore.%'"
@@ -349,6 +368,17 @@ func prepareNativeDatabaseCut(ctx context.Context, cfg Config, output string, ma
 				rows.Close()
 				return nil, errNativeDatabaseBackup
 			}
+			if attachmentID >= 0 {
+				var id sql.NullString
+				if err := id.Scan(values[attachmentID]); err != nil || !id.Valid {
+					rows.Close()
+					return nil, errNativeDatabaseBackup
+				}
+				if omitted[id.String] {
+					skipped++
+					continue
+				}
+			}
 			cells := make([]nativedb.Cell, len(columns))
 			for i, value := range values {
 				cell, err := nativedb.EncodeCell(value, nativeColumnTextual(columns[i].Type), limits.MaxCellBytes)
@@ -370,7 +400,7 @@ func prepareNativeDatabaseCut(ctx context.Context, cfg Config, output string, ma
 			return nil, errNativeDatabaseBackup
 		}
 	}
-	if writer.Close() != nil || file.Sync() != nil || file.Close() != nil {
+	if skipped != len(omitted) || writer.Close() != nil || file.Sync() != nil || file.Close() != nil {
 		return nil, errNativeDatabaseBackup
 	}
 	ok = true

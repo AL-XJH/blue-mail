@@ -135,7 +135,7 @@ func secureClient(hosts ...string) (*http.Client, func()) {
 func secureClientWithPolicy(policy *NetworkPolicy, hosts ...string) (*http.Client, func()) {
 	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
 	transport := &http.Transport{
-		// No proxy environment: a proxy could bypass the validated-IP policy.
+		// No proxy environment: a proxy could skip the validated-IP policy.
 		Proxy: nil,
 		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
 			return policyDial(ctx, network, address, policy, net.DefaultResolver.LookupIP, dialer.DialContext)

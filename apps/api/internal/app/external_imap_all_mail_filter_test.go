@@ -200,6 +200,9 @@ func TestExternalIMAPAllMailUsesServerRoleForListAndCounts(t *testing.T) {
 		{Name: "INBOX", UIDValidity: 1},
 		{Name: allMail, Role: externalIMAPFolderRoleAll, UIDValidity: 2},
 		{Name: "Trash", Role: "Trash", UIDValidity: 3},
+		{Name: "Corbeille", Role: "Trash", UIDValidity: 4},
+		{Name: "Indésirables", Role: "Spam", UIDValidity: 5},
+		{Name: "Deleted", Role: "Archive", UIDValidity: 6},
 	})
 	for _, folder := range []struct {
 		remote, local, messageID string
@@ -208,6 +211,9 @@ func TestExternalIMAPAllMailUsesServerRoleForListAndCounts(t *testing.T) {
 		{"INBOX", "外部 · Inbox", "server-role-inbox", 1},
 		{allMail, "外部 · Gesamter Posteingang", "server-role-all", 2},
 		{"Trash", "外部 · Trash", "server-role-trash", 3},
+		{"Corbeille", "外部 · Test · Corbeille", "server-role-bin", 4},
+		{"Indésirables", "外部 · Test · Indésirables", "server-role-junk", 5},
+		{"Deleted", "外部 · Test · 已删除邮件", "server-role-archive", 6},
 	} {
 		id := reconcileTestFolder(t, a, mailbox.ID, folder.local, "")
 		reconcileTestState(t, a, account.ID, folder.remote, id, folder.validity)
@@ -226,20 +232,58 @@ func TestExternalIMAPAllMailUsesServerRoleForListAndCounts(t *testing.T) {
 	for _, message := range list.Items {
 		got[message.ID] = true
 	}
-	if list.TotalCount != 2 || len(list.Items) != 2 || !got["mail_server-role-inbox"] || !got["mail_server-role-all"] {
-		t.Errorf("all mail messages=%v total=%d, want inbox and all-mail copies only", got, list.TotalCount)
+	if list.TotalCount != 3 || len(list.Items) != 3 || !got["mail_server-role-inbox"] || !got["mail_server-role-all"] || !got["mail_server-role-archive"] {
+		t.Errorf("all mail messages=%v total=%d, want inbox, all-mail and archive", got, list.TotalCount)
 	}
 	var folders struct{ Items []ExternalIMAPFolder }
 	if code := admin.do("GET", base+"/folders", nil, &folders); code != http.StatusOK {
 		t.Fatalf("folders code=%d, want 200", code)
 	}
+	found := false
 	for _, folder := range folders.Items {
 		if folder.Name == allMail {
-			if folder.Role != externalIMAPFolderRoleAll || folder.TotalCount != 2 || folder.UnreadCount != 2 {
-				t.Fatalf("all mail folder=%+v, want role All and two unread messages", folder)
+			found = true
+			if folder.Role != externalIMAPFolderRoleAll || folder.TotalCount != 3 || folder.UnreadCount != 3 {
+				t.Errorf("all mail folder=%+v, want role All and three unread messages", folder)
 			}
-			return
+		} else if folder.TotalCount != 1 || folder.UnreadCount != 1 {
+			t.Errorf("folder=%+v, want each mirror to keep its own unread message", folder)
 		}
 	}
-	t.Fatal("missing server-designated All folder")
+	if !found {
+		t.Fatal("missing server-designated All folder")
+	}
+}
+
+func TestExternalIMAPAllMailAndRuleRolesExternalDatabases(t *testing.T) {
+	for _, driver := range []string{databaseDriverPostgres, databaseDriverMySQL} {
+		t.Run(driver, func(t *testing.T) {
+			a := labelFixture(t, driver)
+			ctx := t.Context()
+			account := insertExternalIMAPPendingTestAccount(t, a, "remote", "u", "a")
+			folders := []externalIMAPRemoteFolder{{Name: "Corbeille", Role: "Trash"}, {Name: "INBOX", Role: "Inbox"}}
+			a.saveExternalIMAPFolderSnapshot(ctx, account.ID, folders)
+			bin := reconcileTestFolder(t, a, "a", "外部 · A · Corbeille", "")
+			reconcileTestState(t, a, account.ID, "Corbeille", bin, 1)
+			reconcileTestState(t, a, account.ID, "INBOX", "f", 1)
+			reconcileTestMessage(t, a, "a", bin, "bin")
+			reconcileTestMapping(t, a, account.ID, "Corbeille", 1, 1, "bin")
+			reconcileTestMapping(t, a, account.ID, "INBOX", 1, 2, "bin")
+			reconcileTestMessage(t, a, "a", "f", "inbox")
+			reconcileTestMapping(t, a, account.ID, "INBOX", 1, 1, "inbox")
+			total, unread, err := a.externalIMAPAllMailCounts(ctx, account, folders)
+			if err != nil || total != 1 || unread != 1 {
+				t.Fatalf("all mail total=%d unread=%d err=%v", total, unread, err)
+			}
+			rule := MailRule{Conditions: []MailRuleCondition{{Field: "all"}}, Actions: []MailRuleAction{{Type: "mark-read"}}}
+			n, failed, err := a.applyRuleToExistingMessages(ctx, account.UserID, account.MailboxID, rule)
+			if err != nil || n != 2 || failed != 0 { // The fixture includes one extra local message.
+				t.Fatalf("applied=%d failed=%d err=%v", n, failed, err)
+			}
+			var read int
+			if err := a.db.QueryRow("SELECT is_read FROM messages WHERE id='mail_bin'").Scan(&read); err != nil || read != 0 {
+				t.Fatalf("bin read=%d err=%v", read, err)
+			}
+		})
+	}
 }

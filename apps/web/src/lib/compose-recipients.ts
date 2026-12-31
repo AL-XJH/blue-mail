@@ -167,15 +167,18 @@ export function normalizeRecipientPaste(text: string, before = "", after = ""): 
       (left && !isPlausibleRecipient(left)) ||
       (right && !isPlausibleRecipient(right))
     ) {
-      // 两端独立判断。一端补全半个地址时，另一端的完整地址仍可能与残片
-      // 拼成可投递的其他邮箱。只隔开会改投的那一端，保留原生补全。
-      const joined = splitEmails(leftSegment + text + rightSegment)
-      const redirects = (original: string, address: string) =>
-        isPlausibleRecipient(original) &&
-        isPlausibleRecipient(address) &&
-        recipientKey(address) !== recipientKey(original)
-      const prefix = left && redirects(pasted[0], joined[0])
-      const suffix = right && redirects(pasted[pasted.length - 1], joined[joined.length - 1])
+      // 粘贴带 @ 的地址会让右侧残片后的空格变成分隔符，末项可能是另一个同址收件人。
+      // 只核对跨过粘贴边界的地址，保留另一端的局部补全。
+      const joined = leftSegment + text + rightSegment
+      const segments = scanRecipientSegments(joined)
+      const redirects = (original: string, boundary: number) => {
+        const segment = segments.find(({ start, end }) => start < boundary && boundary < end)
+        if (!segment || !isPlausibleRecipient(original)) return false
+        const address = joined.slice(segment.start, segment.end)
+        return isPlausibleRecipient(address) && recipientKey(address) !== recipientKey(original)
+      }
+      const prefix = left && redirects(pasted[0], leftSegment.length)
+      const suffix = right && redirects(pasted[pasted.length - 1], leftSegment.length + text.length)
       return (prefix ? ", " : "") + text + (suffix ? ", " : "")
     }
     const prefix = left && !/^\s/.test(text) && !recipientSeparators.has(text[0])

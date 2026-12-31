@@ -23,5 +23,5 @@ func unlockStateFile(file *os.File) {
 }
 
 // Directory durability is exercised by Linux production; Windows only runs
-// callback/metadata tests and never exposes a production switching bypass.
+// callback/metadata tests and never exposes a production switching skip.
 func syncStateDirectory(string) error { return nil }

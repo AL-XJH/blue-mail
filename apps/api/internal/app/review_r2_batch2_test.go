@@ -230,7 +230,7 @@ func TestTrashFolderNameRequiresMirrorPrefix(t *testing.T) {
 	}
 }
 
-// R2-196：page 由客户端任意给，page*limit 溢出成负数时会绕过扫描上限，
+// R2-196：page 由客户端任意给，page*limit 溢出成负数时会跳过扫描上限，
 // 变成 LIMIT -1 的整表扫加负容量 make。越界的页必须直接 400。
 func TestAdminDeliveryQueueRejectsOverflowingPage(t *testing.T) {
 	a := newTestApp(t)

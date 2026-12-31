@@ -1,5 +1,5 @@
 import * as React from "react"
-import { Node } from "@tiptap/core"
+import { Extension, Node } from "@tiptap/core"
 import { Fragment, Slice, type ResolvedPos } from "@tiptap/pm/model"
 import { closeHistory, redoDepth, undoDepth } from "@tiptap/pm/history"
 import { type Editor, EditorContent, useEditor, useEditorState } from "@tiptap/react"
@@ -77,12 +77,36 @@ import {
   ToolbarTextButton,
 } from "@/components/mail-composer-parts"
 
-const MailHtmlFrame = React.lazy(() =>
-  import("@/components/mail-html-frame").then(({ MailHtmlFrame }) => ({ default: MailHtmlFrame }))
-)
-const FormatToolbar = React.lazy(() => import("@/components/mail-composer-format"))
-const ScheduleDialog = React.lazy(() => import("@/components/mail-composer-schedule"))
-const TemplateDialog = React.lazy(() => import("@/lib/compose-template-dialog"))
+const loadFormat = () => import("@/components/mail-composer-format")
+const loadSchedule = () => import("@/components/mail-composer-schedule")
+const loadTemplate = () => import("@/lib/compose-template-dialog")
+const loadFrame = () => import("@/components/mail-html-frame")
+
+// 只保留成功加载的模块。失败时留在写信窗口，下次打开工具时重新请求。
+function useComposerModule<T extends object>(
+  load: () => Promise<T>,
+  enabled: boolean,
+  onFailure: () => void
+) {
+  const [loaded, setLoaded] = React.useState<T>()
+  const fail = React.useEffectEvent(onFailure)
+  React.useEffect(() => {
+    if (!enabled || loaded) return
+    let active = true
+    void load().then(
+      (module) => {
+        if (active) setLoaded(module)
+      },
+      () => {
+        if (active) fail()
+      }
+    )
+    return () => {
+      active = false
+    }
+  }, [load, enabled, loaded])
+  return loaded
+}
 
 function plainTextSlice(text: string, context: ResolvedPos, marks = context.marks()) {
   const { schema } = context.parent.type
@@ -122,6 +146,26 @@ function readScheduleCard(element: HTMLElement) {
   }
   return attrs.time && attrs.duration && attrs.reminder && attrs.repeat ? attrs : false
 }
+
+// 逐段回复中的原信和用户新建的引用都在编辑器内。保留两者的区别，
+// 避免保存草稿后，模板把原信当成自写内容插入下一封邮件。
+const QuoteOrigin = Extension.create({
+  name: "quoteOrigin",
+  addGlobalAttributes() {
+    return [
+      {
+        types: ["blockquote"],
+        attributes: {
+          authored: {
+            default: true,
+            parseHTML: (element) => element.classList.contains(editableQuoteClass),
+            renderHTML: ({ authored }) => (authored ? { class: editableQuoteClass } : {}),
+          },
+        },
+      },
+    ]
+  },
+})
 
 const ScheduleCardNode = Node.create({
   name: "scheduleCard",
@@ -255,8 +299,7 @@ export const MailBodyComposer = React.memo(function MailBodyComposer({
   const dirtyRef = React.useRef(false)
   // 格式面板按需展开：默认收起，让写作面先于工具存在。
   const [formatOpen, setFormatOpen] = React.useState(false)
-  // Keep the dialog mounted after its first open to preserve its form options on cancel.
-  const [scheduleOpen, setScheduleOpen] = React.useState<boolean | null>(null)
+  const [scheduleOpen, setScheduleOpen] = React.useState(false)
   const [emojiOpen, setEmojiOpen] = React.useState(false)
   const [insertDialog, setInsertDialog] = React.useState<InsertDialogState | null>(null)
   const [templateTarget, setTemplateTarget] =
@@ -264,6 +307,25 @@ export const MailBodyComposer = React.memo(function MailBodyComposer({
   const [previewHtml, setPreviewHtml] = React.useState<string | null>(null)
   const previewOpen = previewHtml !== null
   const [empty, setEmpty] = React.useState(!defaultValue.trim())
+  const [failedTool, setFailedTool] = React.useState<string>()
+  const FormatToolbar = useComposerModule(loadFormat, formatOpen, () => {
+    setFormatOpen(false)
+    setFailedTool("格式")
+  })?.default
+  const TemplateDialog = useComposerModule(loadTemplate, !!templateTarget, () => {
+    setTemplateTarget(undefined)
+    setFailedTool("模板")
+  })?.default
+  const ScheduleDialog = useComposerModule(loadSchedule, scheduleOpen, () => {
+    setScheduleOpen(false)
+    setFailedTool("日程")
+  })?.default
+  const [frameFailed, setFrameFailed] = React.useState(false)
+  const MailHtmlFrame = useComposerModule(
+    loadFrame,
+    (!!quotedHtml || previewOpen) && !frameFailed,
+    () => setFrameFailed(true)
+  )?.MailHtmlFrame
 
   // 预填纯文本与粘贴一样逐行构造节点。经 HTML 段落转换会把连续空行合并，
   // 还会让编辑器首次回写时丢失缩进。草稿 HTML 已在写信窗口净化。
@@ -278,15 +340,24 @@ export const MailBodyComposer = React.memo(function MailBodyComposer({
     }
   }, [defaultValue, initialDraftBody])
   const lastDefaultRef = React.useRef(initialBody)
+  // 编辑器无法表示表格等排版。正文第一次实际编辑之前，预览和保存都沿用
+  // prepareDraftBody 已净化、已拆出文末引用的原稿。
+  const syncBody = React.useCallback(
+    (editor: Editor) => {
+      const next =
+        !dirtyRef.current && initialDraftBody ? initialDraftBody : composerValueFromEditor(editor)
+      onChange(next)
+      setEmpty(!next.html)
+    },
+    [initialDraftBody, onChange]
+  )
   const editor = useEditor({
     // 等 React 提交后再创建编辑器。首次加载时渲染可能被丢弃，提前创建会
     // 重复解析整份草稿，并让废弃实例的 onCreate 回写正文。
     immediatelyRender: false,
     extensions: [
-      StarterKit.configure({
-        link: false,
-        blockquote: { HTMLAttributes: { class: editableQuoteClass } },
-      }),
+      StarterKit.configure({ link: false }),
+      QuoteOrigin,
       TextStyle,
       Color,
       BackgroundColor,
@@ -319,6 +390,9 @@ export const MailBodyComposer = React.memo(function MailBodyComposer({
           sanitizeComposerHtml(html),
           "text/html"
         ).body
+        container.querySelectorAll("blockquote").forEach((quote) => {
+          quote.classList.add(editableQuoteClass)
+        })
         container.querySelectorAll("img").forEach((img) => {
           const src = (img.getAttribute("src") || "").trim().toLowerCase()
           if (!src.startsWith("data:") && !src.startsWith("cid:") && !src.startsWith("blob:"))
@@ -343,16 +417,14 @@ export const MailBodyComposer = React.memo(function MailBodyComposer({
       },
     },
     onCreate({ editor }) {
-      const next = composerValueFromEditor(editor)
-      onChange(next)
-      setEmpty(!next.html)
+      if (!dirtyRef.current) syncBody(editor)
     },
-    onUpdate({ editor }) {
+    onUpdate({ editor, transaction }) {
+      // 切换语言或选区时，StarterKit 也可能自动补一个末尾空段落。
+      if (!transaction.docChanged) return
       dirtyRef.current = true
       onUserEdit?.()
-      const next = composerValueFromEditor(editor)
-      onChange(next)
-      setEmpty(!next.html)
+      syncBody(editor)
     },
   })
 
@@ -382,11 +454,9 @@ export const MailBodyComposer = React.memo(function MailBodyComposer({
         .setMeta("addToHistory", false)
         .setContent(initialBody, { emitUpdate: false, parseOptions: { preserveWhitespace: true } })
         .run()
-      const next = composerValueFromEditor(editor)
-      onChange(next)
-      setEmpty(!next.html)
+      syncBody(editor)
     }
-  }, [editor, initialBody, onChange])
+  }, [editor, initialBody, syncBody])
 
   function openInsertDialog(kind: InsertDialogState["kind"]) {
     if (!editor) return
@@ -481,6 +551,17 @@ export const MailBodyComposer = React.memo(function MailBodyComposer({
 
   if (!editor) return <ComposerSkeleton />
 
+  const frameError = frameFailed && (
+    <div className="bg-card">
+      <ComposerAlert>
+        {uiText("邮件预览加载失败。")}
+        <Button type="button" variant="link" size="sm" onClick={() => setFrameFailed(false)}>
+          {uiText("重试")}
+        </Button>
+      </ComposerAlert>
+    </div>
+  )
+
   return (
     <div className="flex min-h-[330px] min-w-0 flex-auto shrink-0 flex-col bg-background sm:min-h-[420px]">
       <Input
@@ -541,6 +622,7 @@ export const MailBodyComposer = React.memo(function MailBodyComposer({
           icon={<FileText className="h-4 w-4" />}
           active={!!templateTarget}
           onClick={() => {
+            setFailedTool(undefined)
             const { doc, selection } = editor.state
             setTemplateTarget({ doc, selection })
           }}
@@ -548,7 +630,10 @@ export const MailBodyComposer = React.memo(function MailBodyComposer({
         <ToolbarTextButton
           label={uiText("日程")}
           icon={<Calendar className="h-4 w-4" />}
-          onClick={() => setScheduleOpen(true)}
+          onClick={() => {
+            setFailedTool(undefined)
+            setScheduleOpen(true)
+          }}
         />
         <DropdownMenu open={emojiOpen} onOpenChange={setEmojiOpen}>
           <DropdownMenuTrigger asChild>
@@ -589,7 +674,10 @@ export const MailBodyComposer = React.memo(function MailBodyComposer({
           label={uiText("格式")}
           icon={<Type className="h-4 w-4" />}
           active={formatOpen}
-          onClick={() => setFormatOpen((value) => !value)}
+          onClick={() => {
+            setFailedTool(undefined)
+            setFormatOpen((value) => !value)
+          }}
         />
         <Separator orientation="vertical" className="mx-0.5 h-5 shrink-0 sm:mx-2" />
         <div className="ml-auto flex shrink-0 items-center gap-0.5 sm:gap-1">
@@ -597,7 +685,11 @@ export const MailBodyComposer = React.memo(function MailBodyComposer({
             label={uiText("预览")}
             icon={<Eye className="h-4 w-4" />}
             active={previewOpen}
-            onClick={() => setPreviewHtml(editor?.getHTML() || "")}
+            onClick={() => {
+              setFrameFailed(false)
+              const original = dirtyRef.current ? undefined : initialDraftBody
+              setPreviewHtml(original?.html ?? editor.getHTML())
+            }}
           />
           <ToolbarTextButton
             label={uiText("签名")}
@@ -607,22 +699,22 @@ export const MailBodyComposer = React.memo(function MailBodyComposer({
           />
         </div>
       </div>
-      {formatOpen && (
-        <React.Suspense
-          fallback={
-            <div
-              className="flex min-h-12 shrink-0 gap-2 border-b bg-muted/45 px-3 py-2 sm:px-6"
-              aria-busy="true"
-            >
-              <Skeleton className="h-8 w-28" />
-              <Skeleton className="h-8 w-20" />
-              <Skeleton className="h-8 w-32" />
-            </div>
-          }
-        >
-          <FormatToolbar editor={editor} />
-        </React.Suspense>
+      {failedTool && (
+        <ComposerAlert>{uiText("「{0}」加载失败，请重新打开。", [failedTool])}</ComposerAlert>
       )}
+      {formatOpen &&
+        (FormatToolbar ? (
+          <FormatToolbar editor={editor} />
+        ) : (
+          <div
+            className="flex min-h-12 shrink-0 gap-2 border-b bg-muted/45 px-3 py-2 sm:px-6"
+            aria-busy="true"
+          >
+            <Skeleton className="h-8 w-28" />
+            <Skeleton className="h-8 w-20" />
+            <Skeleton className="h-8 w-32" />
+          </div>
+        ))}
       <div
         onPasteCapture={(event) => {
           // 截图和文件复用附件校验。复制富文本时，避免把系统提供的图片副本也发出去。
@@ -662,19 +754,21 @@ export const MailBodyComposer = React.memo(function MailBodyComposer({
             )}
           </div>
           <div className="max-h-[360px] overflow-y-auto overflow-x-hidden border-t border-border/70 bg-white px-2 py-2 sm:px-4">
-            <React.Suspense fallback={<Skeleton className="min-h-[60px]" aria-busy="true" />}>
+            {MailHtmlFrame ? (
               <MailHtmlFrame
                 key={quotedHtml.slice(0, 64)}
                 bodyHtml={quotedHtml}
                 bodyText={quotedText || ""}
                 minHeight={60}
               />
-            </React.Suspense>
+            ) : (
+              frameError || <Skeleton className="min-h-[60px]" aria-busy="true" />
+            )}
           </div>
         </div>
       )}
       {missingAttachments.length > 0 && (
-        <AttachmentAlert>
+        <ComposerAlert>
           {missingAttachments.length} 个附件无法加载，发送时不会包含：
           {missingAttachments.map((name, index) => (
             <React.Fragment key={index}>
@@ -683,12 +777,12 @@ export const MailBodyComposer = React.memo(function MailBodyComposer({
             </React.Fragment>
           ))}
           。请重新添加后再发送。
-        </AttachmentAlert>
+        </ComposerAlert>
       )}
       {attachmentsDetailUnavailable && (
-        <AttachmentAlert>
+        <ComposerAlert>
           原邮件有附件，但附件明细尚未加载，发送时不会包含这些附件。请重新添加后再发送。
-        </AttachmentAlert>
+        </ComposerAlert>
       )}
       {(files.length > 0 || removedFiles) && (
         <ComposeAttachments
@@ -703,17 +797,15 @@ export const MailBodyComposer = React.memo(function MailBodyComposer({
           onUndoFileRemoval={onUndoFileRemoval}
         />
       )}
-      {templateTarget && (
-        <React.Suspense fallback={null}>
-          <TemplateDialog
-            key={templateMailbox?.id ?? ""}
-            mailbox={templateMailbox}
-            currentDraftId={currentDraftId}
-            replacing={!templateTarget.selection.empty}
-            onInsert={insertTemplate}
-            onClose={() => setTemplateTarget(undefined)}
-          />
-        </React.Suspense>
+      {templateTarget && TemplateDialog && (
+        <TemplateDialog
+          key={templateMailbox?.id ?? ""}
+          mailbox={templateMailbox}
+          currentDraftId={currentDraftId}
+          replacing={!templateTarget.selection.empty}
+          onInsert={insertTemplate}
+          onClose={() => setTemplateTarget(undefined)}
+        />
       )}
       <InsertContentDialog
         state={insertDialog}
@@ -722,14 +814,13 @@ export const MailBodyComposer = React.memo(function MailBodyComposer({
         }}
         onConfirm={confirmInsert}
       />
-      {scheduleOpen !== null && (
-        <React.Suspense fallback={null}>
-          <ScheduleDialog
-            open={scheduleOpen}
-            onOpenChange={setScheduleOpen}
-            onConfirm={insertSchedule}
-          />
-        </React.Suspense>
+      {/* 首次成功加载后保持挂载，取消时保留表单选项。 */}
+      {ScheduleDialog && (
+        <ScheduleDialog
+          open={scheduleOpen}
+          onOpenChange={setScheduleOpen}
+          onConfirm={insertSchedule}
+        />
       )}
       <Dialog open={previewOpen} onOpenChange={(open) => !open && setPreviewHtml(null)}>
         <DialogContent className="w-[min(94vw,44rem)] max-w-none gap-3 bg-card p-3 sm:p-5">
@@ -737,15 +828,16 @@ export const MailBodyComposer = React.memo(function MailBodyComposer({
           {/* 预览必须走 iframe：引用进来的恶意邮件可以带 <style>，
               直接 innerHTML 会把样式作用到整个应用（伪装登录框）。 */}
           <div className="max-h-[60vh] min-w-0 overflow-y-auto rounded-lg border bg-white p-2 sm:p-4">
-            {previewHtml !== null && (
-              <React.Suspense fallback={<Skeleton className="min-h-[240px]" aria-busy="true" />}>
+            {previewHtml !== null &&
+              (MailHtmlFrame ? (
                 <MailHtmlFrame
                   bodyHtml={sanitizeComposerHtml(previewHtml + (quotedHtml || "")) || "<p></p>"}
                   bodyText={stripHtml(previewHtml)}
                   minHeight={240}
                 />
-              </React.Suspense>
-            )}
+              ) : (
+                frameError || <Skeleton className="min-h-[240px]" aria-busy="true" />
+              ))}
           </div>
         </DialogContent>
       </Dialog>
@@ -753,7 +845,7 @@ export const MailBodyComposer = React.memo(function MailBodyComposer({
   )
 })
 
-function AttachmentAlert({ children }: { children: React.ReactNode }) {
+function ComposerAlert({ children }: { children: React.ReactNode }) {
   return (
     <div
       role="alert"

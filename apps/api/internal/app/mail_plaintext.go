@@ -119,7 +119,7 @@ func renderMailText(doc *html.Node, includeLinks, numberLists bool) string {
 				// 压缩过的表格邮件里 <td> 之间没有空白，直接拼接会把
 				// 单元格糊成 "Price$10"，这里补一个分隔空格。
 				b.WriteByte(' ')
-			case "p", "div", "tr", "blockquote", "section", "article", "table", "ul",
+			case "p", "div", "center", "tr", "blockquote", "section", "article", "table", "ul",
 				"h1", "h2", "h3", "h4", "h5", "h6":
 				if markerEnd != b.Len() {
 					b.WriteByte('\n')
@@ -176,7 +176,7 @@ func renderMailText(doc *html.Node, includeLinks, numberLists bool) string {
 				} else {
 					b.WriteByte('\n')
 				}
-			case "p", "div", "tr", "blockquote", "section", "article", "table",
+			case "p", "div", "center", "tr", "blockquote", "section", "article", "table",
 				"h1", "h2", "h3", "h4", "h5", "h6":
 				b.WriteByte('\n')
 			}

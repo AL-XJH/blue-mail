@@ -1022,14 +1022,14 @@ func (a *App) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusInternalServerError, "failed to revoke other sessions")
 		return
 	}
-	// 自助改密同样是「怀疑账号被盗」后的恢复动作：长期 API token 也必须失效。
+	// 自助改密同样是「怀疑账号被他人控制」后的恢复动作：长期 API token 也必须失效。
 	// 管理员重置那条路径已经这么做了，这里以前只清 session，等于留着后门。
 	if err := a.revokeUserAPITokensTx(r.Context(), tx, now, user.ID); err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to revoke API tokens")
 		return
 	}
-	// Linux.do 是绕过密码的第二条登录通道。改密后保留绑定等于给攻击者留门：
-	// 攻击者只要在受害期间绑过自己的第三方身份，改密也踢不掉他。与管理员重置
+	// Linux.do 是不经密码的第二条登录通道。改密后保留绑定等于给外部调用方留门：
+	// 外部调用方只要在受影响期间绑过自己的第三方身份，改密也踢不掉他。与管理员重置
 	// 保持一致，自助改密也解除绑定，让用户重新授权一次。
 	if err := deleteUserOAuthBindingsTx(r.Context(), tx, user.ID); err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to revoke linked identities")

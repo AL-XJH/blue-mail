@@ -32,8 +32,8 @@ type resumeChildConfig struct {
 	Kind, Root, Input, SHA256, Address, Certificate, Report string
 }
 
-// Invoked in separate OS processes by the parent test. The TLS route injection
-// exists ONLY in tests; production has no private-IP or certificate bypass flag.
+// Invoked in separate OS processes by the parent test. The TLS route insertion
+// exists ONLY in tests; production has no private-IP or certificate skip flag.
 func TestResumeProcessHelper(t *testing.T) {
 	path := os.Getenv("BLUE_MAIL_SYNTHETIC_RESUME_HELPER")
 	if path == "" {

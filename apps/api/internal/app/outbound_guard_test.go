@@ -133,7 +133,7 @@ func TestAttachmentDispositionStripsHeaderBreakers(t *testing.T) {
 
 // TestValidRecipientAddressRejectsHeaderInjection covers the report's H1: a
 // recipient carrying CR/LF used to reach BuildMIME verbatim and split into extra
-// headers, letting an authenticated user forge Reply-To on locally delivered mail.
+// headers, letting an authenticated user mismatch Reply-To on locally delivered mail.
 func TestValidRecipientAddressRejectsHeaderInjection(t *testing.T) {
 	rejected := []string{
 		"victim@example.com\r\nReply-To: attacker@evil.example",
@@ -177,7 +177,7 @@ func TestDedupeEmailsDropsInjectedRecipients(t *testing.T) {
 	}
 }
 
-// TestBuildMIMEStripsHeaderBreaks is defence in depth: even if a caller bypasses
+// TestBuildMIMEStripsHeaderBreaks is defence in depth: even if a caller skips
 // dedupeEmails, no header value may introduce a new line.
 func TestBuildMIMEStripsHeaderBreaks(t *testing.T) {
 	raw, err := BuildMIME(MIMEMessage{

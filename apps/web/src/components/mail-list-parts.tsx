@@ -21,6 +21,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu"
 import { uiText, useLanguage as useUiLanguage } from "@/lib/language"
+import type { MailMessage } from "@/lib/api-types"
 import { clampPageIndex, type MailPageSize } from "@/lib/mail-pagination"
 import { cn } from "@/lib/utils"
 
@@ -163,6 +164,75 @@ export function MailReader({
         {header}
       </div>
       <MailReaderScrollArea messageKey={messageKey}>{children}</MailReaderScrollArea>
+    </div>
+  )
+}
+
+export function MailReaderNavigation({
+  layout,
+  previousMessage,
+  nextMessage,
+  nextUnread,
+  onSelect,
+}: {
+  layout: "desktop" | "tablet" | "mobile"
+  previousMessage?: MailMessage
+  nextMessage?: MailMessage
+  nextUnread?: MailMessage
+  onSelect: (id: string, message: MailMessage) => void
+}) {
+  const mobile = layout === "mobile"
+  const showLabels = layout === "tablet"
+  const button = {
+    type: "button",
+    variant: mobile ? "ghost" : "outline",
+    size: mobile ? "icon" : "sm",
+  } as const
+  const arrowClass = layout === "desktop" ? "size-8 p-0" : undefined
+  return (
+    <div
+      className={cn(
+        "flex max-w-full flex-wrap items-center",
+        mobile ? "gap-1 @xs/reader:gap-2" : "gap-1.5 @4xl/reader:gap-2",
+        showLabels && "ml-auto"
+      )}
+    >
+      <Button
+        {...button}
+        className={arrowClass}
+        disabled={!previousMessage}
+        title={previousMessage?.subject || uiText("上一封")}
+        aria-label={uiText("上一封")}
+        onClick={() => previousMessage && onSelect(previousMessage.id, previousMessage)}
+      >
+        <ChevronLeft />
+        {showLabels && uiText("上一封")}
+      </Button>
+      <Button
+        {...button}
+        className={arrowClass}
+        disabled={!nextMessage}
+        title={nextMessage?.subject || uiText("下一封")}
+        aria-label={uiText("下一封")}
+        onClick={() => nextMessage && onSelect(nextMessage.id, nextMessage)}
+      >
+        <ChevronRight />
+        {showLabels && uiText("下一封")}
+      </Button>
+      {nextUnread && (
+        <Button
+          {...button}
+          className={mobile ? undefined : "max-w-full @max-xl/reader:size-8 @max-xl/reader:p-0"}
+          title={uiText("本页下一封未读 · {0}", [nextUnread.subject || uiText("(无主题)")])}
+          aria-label={uiText("本页下一封未读")}
+          onClick={() => onSelect(nextUnread.id, nextUnread)}
+        >
+          <Mail />
+          {!mobile && (
+            <span className="hidden truncate @xl/reader:inline">{uiText("下一封未读")}</span>
+          )}
+        </Button>
+      )}
     </div>
   )
 }
@@ -311,7 +381,7 @@ export function MailPagination({
                   }}
                 >
                   {size}
-                  {pageSize === size && <Check className="text-brand-strong" />}
+                  {pageSize === size && <Check />}
                 </DropdownMenuItem>
               ))}
             </DropdownMenuContent>
@@ -385,9 +455,7 @@ export function MailRefreshButton({
       title={label}
       aria-label={label}
     >
-      <RefreshCcw
-        className={cn("h-4 w-4", spinning && "animate-spin motion-reduce:animate-none")}
-      />
+      <RefreshCcw className={cn(spinning && "motion-safe:animate-spin")} />
     </Button>
   )
 }

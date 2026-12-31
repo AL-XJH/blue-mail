@@ -39,17 +39,25 @@ func draftTokenLookup(driver, mailboxID, token string) (string, []any) {
 
 const scheduledBatchColumn = "batch_id VARCHAR(128) NOT NULL DEFAULT ''"
 const scheduledBatchIndex = "idx_scheduled_sends_batch"
+const sendQueueMarkerColumn = "marker_valid_after VARCHAR(35) NOT NULL DEFAULT ''"
 
-// Existing v14 databases may lack columns or have the old MySQL invite type.
+// Custom folders and IMAP mirrors use the entire lowercased name as their role.
+const externalFolderRoleType = "VARCHAR(255)"
+
+// Existing v14 databases may lack columns or have legacy column types.
 // Repair under the existing schema lock and retain the v14 markers.
 func ensureExternalColumnRepairs(ctx context.Context, conn *sql.Conn, driver string) error {
 	// Probe all changes in one query to preserve the restart budget.
 	schema := "current_schema()"
 	legacyInvite := ""
+	legacyRole := `data_type='character varying' AND collation_name IS NULL AND is_generated='NEVER'`
+	widenRole := "ALTER TABLE folders ALTER COLUMN role TYPE " + externalFolderRoleType
 	indexes := `SELECT indexname FROM pg_indexes WHERE schemaname=current_schema() AND
   ((tablename='messages' AND indexname=?) OR (tablename='scheduled_sends' AND indexname=?))`
 	if driver == databaseDriverMySQL {
 		schema = "DATABASE()"
+		legacyRole = `data_type='varchar' AND collation_name='utf8mb4_bin' AND generation_expression=''`
+		widenRole = "ALTER TABLE folders MODIFY COLUMN role " + externalFolderRoleType + " NOT NULL"
 		// Only the historical v9 ADD COLUMN used TEXT. Fresh installs and
 		// previously repaired databases already have LONGTEXT.
 		legacyInvite = ` OR (table_name='registration_invites' AND column_name='permission_group_ids_json'
@@ -59,7 +67,10 @@ func ensureExternalColumnRepairs(ctx context.Context, conn *sql.Conn, driver str
 	}
 	columns := `SELECT CONCAT(table_name,'.',column_name) FROM information_schema.columns WHERE table_schema=` + schema + ` AND
   (table_name='messages' OR (table_name='mail_labels' AND column_name='sort_order')
-   OR (table_name='attachments' AND column_name='content_id') OR (table_name='scheduled_sends' AND column_name='batch_id')` + legacyInvite + ")"
+   OR (table_name='folders' AND column_name='role' AND character_maximum_length=32
+       AND is_nullable='NO' AND column_default IS NULL AND ` + legacyRole + `)
+   OR (table_name='attachments' AND column_name='content_id') OR (table_name='scheduled_sends' AND column_name='batch_id')
+   OR (table_name='send_queue' AND column_name='marker_valid_after')` + legacyInvite + ")"
 	rows, err := conn.QueryContext(ctx, columns+" UNION ALL "+indexes, draftTokenIndexName, scheduledBatchIndex)
 	if err != nil {
 		return err
@@ -78,6 +89,11 @@ func ensureExternalColumnRepairs(ctx context.Context, conn *sql.Conn, driver str
 		return err
 	}
 
+	if present["folders.role"] {
+		if _, err := conn.ExecContext(ctx, widenRole); err != nil {
+			return fmt.Errorf("folder role: %w", err)
+		}
+	}
 	if present["registration_invites.permission_group_ids_json"] {
 		if _, err := conn.ExecContext(ctx, "ALTER TABLE registration_invites MODIFY COLUMN "+mysqlInviteGroupsColumn); err != nil {
 			return fmt.Errorf("invite permission groups: %w", err)
@@ -124,6 +140,11 @@ func ensureExternalColumnRepairs(ctx context.Context, conn *sql.Conn, driver str
 		}
 		if _, err := conn.ExecContext(ctx, "ALTER TABLE attachments ADD COLUMN "+definition); err != nil {
 			return fmt.Errorf("attachment content ID: %w", err)
+		}
+	}
+	if !present["send_queue.marker_valid_after"] {
+		if _, err := conn.ExecContext(ctx, "ALTER TABLE send_queue ADD COLUMN "+sendQueueMarkerColumn); err != nil {
+			return fmt.Errorf("send queue marker cutoff: %w", err)
 		}
 	}
 	if !present["scheduled_sends.batch_id"] {

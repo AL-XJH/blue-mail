@@ -41,7 +41,6 @@ import {
 } from "@/components/ui/table"
 import { ConfirmDialog } from "@/components/confirm-dialog"
 import { StatusBadge } from "@/components/status-badge"
-import { useIsMobile } from "@/hooks/use-mobile"
 import { useMe } from "@/hooks/use-me"
 import { toast } from "@/hooks/use-toast"
 import { hasPermission } from "@/lib/permissions"
@@ -60,7 +59,6 @@ export function MailboxesSection({
 }) {
   useUiLanguage()
 
-  const isMobile = useIsMobile()
   const [editing, setEditing] = React.useState<MailboxType | null>(null)
   const [removing, setRemoving] = React.useState<MailboxType | null>(null)
   const user = useMe().data?.user
@@ -97,87 +95,64 @@ export function MailboxesSection({
           placeholder={uiText("搜索邮箱地址、名称或归属用户")}
         />
         {loading && <ListSkeleton />}
-        {isMobile ? (
-          <div className="space-y-3">
+        {/* 按侧栏调整后的可用宽度排列同一组行。前三列可截断，其余列按内容留宽。 */}
+        <Table className="@max-xl:block">
+          <TableHeader className="whitespace-nowrap @max-xl:sr-only">
+            <TableRow>
+              <TableHead className="w-[31%]">{uiText("地址")}</TableHead>
+              <TableHead className="w-[20%]">{uiText("归属用户")}</TableHead>
+              <TableHead className="w-[15%]">{uiText("名称")}</TableHead>
+              <TableHead>{uiText("配额")}</TableHead>
+              <TableHead>{uiText("状态")}</TableHead>
+              <TableHead className="w-14 text-right">
+                <span className="sr-only">{uiText("操作")}</span>
+              </TableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody className="@max-xl:block @max-xl:space-y-3">
             {slice.rows.map((mailbox) => (
-              <div
+              <TableRow
                 key={mailbox.id}
-                className="min-w-0 rounded-lg border border-border/80 bg-muted/20 p-3 transition-colors focus-within:border-brand/40"
+                className="@max-xl:flex @max-xl:flex-wrap @max-xl:items-center @max-xl:gap-x-2 @max-xl:gap-y-1 @max-xl:rounded-lg @max-xl:border! @max-xl:border-border/80 @max-xl:bg-muted/20 @max-xl:p-3 @max-xl:focus-within:border-brand/40 @max-xl:[&>td]:p-0"
               >
-                <div className="flex items-start justify-between gap-3">
-                  <div className="min-w-0">
-                    <div className="wrap-anywhere text-sm font-semibold leading-5">
-                      {mailbox.address}
-                    </div>
-                    <div className="mt-1 wrap-anywhere text-xs leading-5 text-muted-foreground">
-                      {uiText("归属")} · {mailbox.userEmail || mailbox.userId}
-                    </div>
-                  </div>
-                  {renderActions(mailbox)}
-                </div>
-                <div className="mt-3 flex flex-wrap items-center gap-x-2 gap-y-1.5 border-t border-border/60 pt-2.5">
+                <TableCell className="min-w-0 font-medium @max-xl:flex-1 @max-xl:font-semibold @xl:max-w-0">
+                  <span className="block wrap-anywhere @xl:truncate" title={mailbox.address}>
+                    {mailbox.address}
+                  </span>
+                </TableCell>
+                <TableCell className="min-w-0 text-muted-foreground @max-xl:order-1 @max-xl:w-full @max-xl:text-xs @xl:max-w-0">
+                  <span
+                    className="block truncate @max-xl:mb-1 @max-xl:border-b @max-xl:border-border/60 @max-xl:pb-2"
+                    title={mailbox.userEmail || mailbox.userId}
+                  >
+                    <span className="@xl:hidden">{uiText("归属")} · </span>
+                    {mailbox.userEmail || mailbox.userId}
+                  </span>
+                </TableCell>
+                <TableCell className="min-w-0 @max-xl:order-4 @max-xl:flex-[1_1_4rem] @max-xl:text-right @max-xl:text-xs @max-xl:text-muted-foreground @xl:max-w-0">
+                  <span className="block truncate" title={mailbox.displayName || undefined}>
+                    {mailbox.displayName || <span className="@xl:hidden">{uiText("未命名")}</span>}
+                  </span>
+                </TableCell>
+                <TableCell className="whitespace-nowrap text-xs @max-xl:order-3 @max-xl:max-w-full @max-xl:truncate @max-xl:text-muted-foreground">
+                  {mailbox.quotaMb > 0 ? uiText("{0} MB", [mailbox.quotaMb]) : uiText("不限")}
+                  <span className="@xl:hidden">
+                    {mailbox.quotaMb > 0 && " "}
+                    {uiText("配额")}
+                  </span>
+                </TableCell>
+                <TableCell className="whitespace-nowrap @max-xl:order-2">
                   <StatusBadge tone={mailbox.status === "active" ? "success" : "muted"}>
                     {mailbox.status === "active" ? uiText("启用") : uiText("停用")}
                   </StatusBadge>
-                  <span className="min-w-0 wrap-anywhere text-xs leading-5 tabular-nums text-muted-foreground">
-                    {mailbox.displayName || uiText("未命名")}
-                    {" · "}
-                    {mailbox.quotaMb > 0
-                      ? uiText("{0} MB 配额", [mailbox.quotaMb])
-                      : uiText("不限配额")}
-                  </span>
-                </div>
-              </div>
-            ))}
-          </div>
-        ) : (
-          <Table className="table-fixed wrap-anywhere @max-[40rem]:text-[13px] @max-[40rem]:[&_td]:px-1 @max-[40rem]:[&_th]:px-1">
-            <TableHeader>
-              <TableRow>
-                <TableHead className="w-[31%]">{uiText("地址")}</TableHead>
-                <TableHead className="w-[20%]">{uiText("归属用户")}</TableHead>
-                <TableHead className="w-[15%]">{uiText("名称")}</TableHead>
-                <TableHead className="w-[13%] whitespace-nowrap">{uiText("配额")}</TableHead>
-                <TableHead className="w-[12%] whitespace-nowrap">{uiText("状态")}</TableHead>
-                <TableHead className="w-[9%] text-right">
-                  <span className="sr-only">{uiText("操作")}</span>
-                </TableHead>
+                </TableCell>
+                <TableCell className="text-right @max-xl:empty:hidden">
+                  {renderActions(mailbox)}
+                </TableCell>
               </TableRow>
-            </TableHeader>
-            <TableBody>
-              {slice.rows.map((mailbox) => (
-                <TableRow key={mailbox.id}>
-                  <TableCell className="min-w-0 font-medium">
-                    <span className="block truncate" title={mailbox.address}>
-                      {mailbox.address}
-                    </span>
-                  </TableCell>
-                  <TableCell className="min-w-0 text-muted-foreground">
-                    <span className="block truncate" title={mailbox.userEmail || mailbox.userId}>
-                      {mailbox.userEmail || mailbox.userId}
-                    </span>
-                  </TableCell>
-                  <TableCell className="min-w-0">
-                    <span className="block truncate" title={mailbox.displayName || undefined}>
-                      {mailbox.displayName || ""}
-                    </span>
-                  </TableCell>
-                  <TableCell className="whitespace-nowrap text-xs">
-                    {mailbox.quotaMb > 0
-                      ? `${uiText("{0}", [mailbox.quotaMb])} MB`
-                      : uiText("不限")}
-                  </TableCell>
-                  <TableCell className="whitespace-nowrap">
-                    <StatusBadge tone={mailbox.status === "active" ? "success" : "muted"}>
-                      {mailbox.status === "active" ? uiText("启用") : uiText("停用")}
-                    </StatusBadge>
-                  </TableCell>
-                  <TableCell className="text-right">{renderActions(mailbox)}</TableCell>
-                </TableRow>
-              ))}
-            </TableBody>
-          </Table>
-        )}
+            ))}
+          </TableBody>
+        </Table>
         {!loading && !request.isError && !filters.count && (
           <Empty text={uiText(filters.total ? "没有匹配的邮箱账号" : "暂无邮箱账号")} />
         )}

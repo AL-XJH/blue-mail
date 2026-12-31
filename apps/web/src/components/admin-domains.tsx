@@ -418,7 +418,7 @@ function dnsDescription(record: DNSRecord): string {
   if (record.type === "TXT" && record.value === "v=spf1 a -all")
     return "授权邮件服务器主机名用于 SMTP HELO，避免对方报告 HELO 未发布 SPF。"
   if (record.type === "TXT" && record.value.includes("spf1"))
-    return "声明哪些服务器有权使用你的域名发件，防止伪造。"
+    return "声明哪些服务器有权使用你的域名发件。"
   if (record.type === "MX")
     return uiText("确保 {0} 的 A 记录已指向你的服务器 IP，邮件才能到达。", [record.name])
   return ""

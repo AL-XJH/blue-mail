@@ -60,7 +60,7 @@ func runMaintenanceWithExecutor(ctx context.Context, mode string, args []string,
 		return ctx.Err()
 	}
 	// Plan/status do not control services; mutation gates precede all filesystem,
-	// environment or Docker access. There is no user-facing platform bypass.
+	// environment or Docker access. There is no user-facing platform fallback.
 	if mode == "maintain" || mode == "maintain-recover" {
 		if err := platform(); err != nil {
 			return err

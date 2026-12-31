@@ -58,7 +58,7 @@ export function BackupRestoreDialog({
             isRecoverableDestination(result.destination_id)
         )
   // 恢复大小预检对所有入口生效：发现结果看索引记录，普通任务看归档本身。
-  // 非正数视为未知并按失败关闭处理，避免 0 字节同时绕过上下限判断。
+  // 非正数视为未知并按失败关闭处理，避免 0 字节同时跳过上下限判断。
   const reportedBytes = discoveryEntry?.bytes ?? source.artifact.bytes
   const effectiveBytes =
     typeof reportedBytes === "number" && Number.isFinite(reportedBytes) && reportedBytes > 0

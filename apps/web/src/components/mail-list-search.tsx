@@ -93,8 +93,8 @@ export const MailListSearch = React.memo(function MailListSearch({
       <div className="group relative min-w-0 flex-1 @max-[11rem]/search:basis-full">
         <SearchIcon
           className={cn(
-            "pointer-events-none absolute top-1/2 z-10 -translate-y-1/2 text-muted-foreground transition-colors group-focus-within:text-brand-strong",
-            pending && "animate-spin text-brand-strong motion-reduce:animate-none",
+            "pointer-events-none absolute top-1/2 z-10 -translate-y-1/2 text-icon-muted transition-colors group-focus-within:text-icon-hover",
+            pending && "motion-safe:animate-spin text-icon-selected",
             compact ? "left-2.5 size-3.5" : "left-3 size-4"
           )}
         />
@@ -253,11 +253,9 @@ export const MailListSearch = React.memo(function MailListSearch({
                     )}
                     onSelect={() => onFilterChange(value)}
                   >
-                    <Icon
-                      className={value === filter ? "text-brand-strong" : "text-muted-foreground"}
-                    />
+                    <Icon />
                     {uiText(filterLabels[value])}
-                    {value === filter && <Check className="ml-auto text-brand-strong" />}
+                    {value === filter && <Check className="ml-auto" />}
                   </DropdownMenuItem>
                 )
               })}

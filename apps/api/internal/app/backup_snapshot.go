@@ -389,12 +389,14 @@ func collectOnlineBackup(ctx context.Context, cfg Config, directory string, data
 	}
 	database := filepath.Join(directory, filepath.FromSlash(databaseName))
 	report.Summary.SnapshotStarted = time.Now().UTC()
+	// Resolve omissions in the same database snapshot before recording its hash.
+	attachments := backupAttachmentPlan{data: dataRoot, dataDir: cfg.DataDir, limit: budget.entries - 1}
 	var frozen backupSnapshotQuery
 	if cfg.DBDriver == databaseDriverSQLite {
 		if err := online.SnapshotSQLite(ctx, cfg.DBPath, database, budget.bytes); err != nil {
 			return report, err
 		}
-		omitted, err := sanitizeBackupExportRuntime(ctx, database)
+		omitted, err := prepareSQLiteBackupExport(ctx, database, &attachments)
 		if err != nil {
 			return report, err
 		}
@@ -406,7 +408,7 @@ func collectOnlineBackup(ctx context.Context, cfg Config, directory string, data
 		defer db.Close()
 		frozen = db
 	} else {
-		cut, err := prepareNativeDatabaseCut(ctx, cfg, database, budget.bytes)
+		cut, err := prepareNativeBackupExport(ctx, cfg, database, budget.bytes, &attachments)
 		if err != nil {
 			return report, err
 		}
@@ -428,7 +430,7 @@ func collectOnlineBackup(ctx context.Context, cfg Config, directory string, data
 			return report, err
 		}
 	}
-	if err := collectBackupAttachments(ctx, frozen, cfg, dataRoot, root, &budget); err != nil {
+	if err := attachments.collect(ctx, root, &budget); err != nil {
 		return report, err
 	}
 	limits := online.DefaultMaildirLimits()
@@ -569,7 +571,22 @@ func (r backupSnapshotReader) Read(p []byte) (int, error) {
 	return r.r.Read(p)
 }
 
-func collectBackupAttachments(ctx context.Context, frozen backupSnapshotQuery, cfg Config, data, output *os.Root, budget *backupSnapshotBudget) error {
+type backupAttachmentPlan struct {
+	data     *os.Root
+	dataDir  string
+	limit    int
+	omitted  map[string]bool
+	orphaned int
+	mappings []online.FileMapping
+	owners   []backupAttachmentOwner
+}
+
+type backupAttachmentOwner struct{ id, message string }
+
+// Only files already missing at the initial check may be omitted. A draft
+// needs all its attachments for reconstruction. Changes after this check
+// require a new snapshot, including a fresh set of database references.
+func (p *backupAttachmentPlan) prepare(ctx context.Context, frozen backupSnapshotQuery) error {
 	rows, err := frozen.QueryContext(ctx, `SELECT a.id,a.message_id,a.storage_path,a.size_bytes,m.id,
 		CASE WHEN EXISTS(SELECT 1 FROM folders f WHERE f.id=m.folder_id AND f.mailbox_id=m.mailbox_id AND f.role='drafts') THEN 1 ELSE 0 END
 		FROM attachments a LEFT JOIN messages m ON m.id=a.message_id ORDER BY a.id`)
@@ -577,27 +594,25 @@ func collectBackupAttachments(ctx context.Context, frozen backupSnapshotQuery, c
 		return errBackupSnapshotInvalid
 	}
 	type attachment struct {
-		id, message, path string
-		size              int64
-		required          bool
+		backupAttachmentOwner
+		path     string
+		size     int64
+		required int
 	}
-	items := []attachment{}
-	orphaned := 0
+	var items []attachment
+	p.omitted = make(map[string]bool)
 	for rows.Next() {
 		var item attachment
 		var parent sql.NullString
-		var required int
-		if len(items) >= budget.entries || rows.Scan(&item.id, &item.message, &item.path, &item.size, &parent, &required) != nil || item.size < 0 {
+		if len(items)+p.orphaned >= p.limit || rows.Scan(&item.id, &item.message, &item.path, &item.size, &parent, &item.required) != nil || item.size < 0 || item.id == "" {
 			rows.Close()
 			return errBackupSnapshotInvalid
 		}
 		if !parent.Valid {
-			// 附件行还在、所属邮件已删（外部 IMAP 清理只删消息）：没有消息就
-			// 没有恢复对象，跳过并计数，别让这类既有垃圾永久卡住备份。
-			orphaned++
+			p.omitted[item.id] = true
+			p.orphaned++
 			continue
 		}
-		item.required = required != 0
 		items = append(items, item)
 	}
 	err = rows.Err()
@@ -605,53 +620,51 @@ func collectBackupAttachments(ctx context.Context, frozen backupSnapshotQuery, c
 	if err != nil {
 		return errBackupSnapshotInvalid
 	}
-	mappings := make([]online.FileMapping, 0, len(items))
-	owners := make([]attachment, 0, len(items))
-	missing := 0
+	p.mappings = make([]online.FileMapping, 0, len(items))
+	p.owners = make([]backupAttachmentOwner, 0, len(items))
 	for i := range items {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		item := &items[i]
-		rel, err := backupRelativePath(cfg.DataDir, item.path)
+		rel, err := backup.SourceRelative(p.dataDir, item.path, "data")
 		parts := strings.Split(rel, "/")
 		if err != nil || len(parts) != 3 || parts[0] != "attachments" || parts[1] != item.message || !strings.HasPrefix(parts[2], item.id+"_") {
 			return online.ErrUnsafePath
 		}
-		// 附件行还在、文件已丢是既有数据损坏（外部 IMAP 只缓存了元数据等）。
-		// 非草稿的这类缺失在收集开始时就能确定，不该让整份备份永久失败；跳过
-		// 并计数，让报告如实写出丢了几个。草稿的附件是重建 MIME 的输入，必须
-		// 保留失败语义。若文件在收集途中消失，CopyFiles 仍会报 ErrSourceMissing
-		// 并触发重试，不会被这里放过。
-		info, err := data.Stat(rel)
+		info, err := p.data.Stat(rel)
 		if errors.Is(err, fs.ErrNotExist) {
-			// 草稿要按附件重建 MIME，缺一个就无法忠实重建；交回 ErrSourceMissing
-			// 让上层换一代快照重试（并发删行时新快照里就没有这条了）。
-			if item.required {
+			if item.required != 0 {
 				return online.ErrSourceMissing
 			}
-			missing++
+			p.omitted[item.id] = true
 			continue
 		}
 		if err != nil || !info.Mode().IsRegular() {
 			return online.ErrFileIO
 		}
-		mapping := online.FileMapping{Source: rel, Destination: "data/" + rel, ExpectedInfo: info}
-		if info.Size() == item.size {
-			mapping.ExpectedBytes = &item.size
+		if info.Size() != item.size {
+			return online.ErrSourceChanged
 		}
-		mappings = append(mappings, mapping)
-		owners = append(owners, *item)
+		p.mappings = append(p.mappings, online.FileMapping{Source: rel, Destination: "data/" + rel, ExpectedInfo: info, ExpectedBytes: &item.size})
+		p.owners = append(p.owners, item.backupAttachmentOwner)
 	}
-	collected, err := budget.copy(ctx, data, output, mappings)
+	return nil
+}
+
+func (p *backupAttachmentPlan) collect(ctx context.Context, output *os.Root, budget *backupSnapshotBudget) error {
+	collected, err := budget.copy(ctx, p.data, output, p.mappings)
 	if err != nil {
 		return err
 	}
 	for i, file := range collected {
-		if err := budget.account("attachment", owners[i].message, owners[i].id, file); err != nil {
+		if err := budget.account("attachment", p.owners[i].message, p.owners[i].id, file); err != nil {
 			return err
 		}
 	}
-	budget.report.Summary.Attachments = len(owners)
-	budget.report.Summary.AttachmentsMissing = missing
-	budget.report.Summary.AttachmentsOrphaned = orphaned
+	budget.report.Summary.Attachments = len(collected)
+	budget.report.Summary.AttachmentsMissing = len(p.omitted) - p.orphaned
+	budget.report.Summary.AttachmentsOrphaned = p.orphaned
 	return nil
 }
 

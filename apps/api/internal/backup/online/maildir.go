@@ -273,7 +273,14 @@ func parseMaildirPath(relative string) (MaildirEntry, error) {
 		}
 	}
 	if sep >= 0 {
-		for _, flag := range filename[sep+3:] {
+		// Match splitMaildirName in the mail writer. Only the first field is
+		// flags. Keep client extensions in Path, outside the file identity.
+		flags, extra, _ := strings.Cut(filename[sep+3:], ",")
+		// maildirComponent already checked separators and control characters.
+		if strings.Contains(extra, ":") || !utf8.ValidString(extra) {
+			return empty, ErrUnsafePath
+		}
+		for _, flag := range flags {
 			if (flag < 'A' || flag > 'Z') && (flag < 'a' || flag > 'z') {
 				return empty, ErrUnsafePath
 			}

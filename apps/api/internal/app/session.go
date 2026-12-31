@@ -100,7 +100,7 @@ func revokeUserSessionsTx(ctx context.Context, tx *sql.Tx, userID, keepTokenHash
 func deleteUserSessionRowsTx(ctx context.Context, tx *sql.Tx, userID, keepTokenHash string) (int64, int64, error) {
 	// 待验证的 2FA 挑战是第三种登录凭据：只要持有 challengeToken + 验证码，
 	// POST /api/auth/login 就不再校验密码。密码重置/修改必须把它一并清掉，
-	// 否则攻击者能在「已封禁会话」之后拿旧挑战换一个新会话。
+	// 否则外部调用方能在「已封禁会话」之后拿旧挑战换一个新会话。
 	cancelled, err := deleteLoginChallengesTx(ctx, tx, userID)
 	if err != nil {
 		return 0, 0, err
@@ -205,7 +205,7 @@ func (a *App) containUserAfterAdminResetTx(ctx context.Context, tx *sql.Tx, user
 	if err := a.revokeUserAPITokensTx(ctx, tx, now, userID); err != nil {
 		return err
 	}
-	// Linux.do 是独立于密码的第二条登录通道；不解除绑定，攻击者重置完密码
+	// Linux.do 是独立于密码的第二条登录通道；不解除绑定，外部调用方重置完密码
 	// 还能用绑定的第三方身份直接登回来，2FA 被清掉后也不需要验证码。
 	if err := deleteUserOAuthBindingsTx(ctx, tx, userID); err != nil {
 		return err

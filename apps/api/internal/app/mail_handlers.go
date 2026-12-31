@@ -37,7 +37,7 @@ const localThreadCountSQL = `(CASE WHEN m.thread_id='' THEN 0 ELSE (SELECT COUNT
 
 // localThreadCountExpr 与 localThreadCountSQL 同口径，但会把共享范围条件带进
 // 计数子查询。custom 共享（只共享部分文件夹/标签）以前行上的「会话 N 封」按整个
-// 邮箱数，会把没共享的 Sent / 私人文件夹里的邮件数量也泄露出来，而且和
+// 邮箱数，会把没共享的 Sent / 私人文件夹里的邮件数量也暴露出来，而且和
 // /messages/{id}/thread 实际返回的封数对不上。
 func (a *App) localThreadCountExpr(access *mailboxReadAccess, alias string) (string, []any) {
 	clause, args := a.mailShareVisibilitySQL(access, alias+"t")
@@ -71,7 +71,7 @@ type AttachmentInput struct {
 	ContentType   string `json:"contentType"`
 	ContentBase64 string `json:"contentBase64"`
 	// ContentID 是 MIME 的 Content-ID（去掉尖括号），只对内嵌图有意义：
-	// 正文里的 cid: 引用靠它映射到附件行。客户端请求不能伪造这个字段。
+	// 正文里的 cid: 引用靠它映射到附件行。客户端请求不能来源异常这个字段。
 	ContentID string `json:"-"`
 
 	decodedContent []byte `json:"-"`
@@ -459,10 +459,8 @@ func (a *App) handleRenameMailFolder(w http.ResponseWriter, r *http.Request) {
 		_ = tx.Rollback()
 		return rollbackDir()
 	}
-	var renamedID string
-	if err := tx.QueryRowContext(r.Context(), `UPDATE folders SET name=?,role=? WHERE id=? AND mailbox_id=? AND name=? AND role=?
- AND NOT EXISTS (SELECT 1 FROM external_imap_folder_states WHERE local_folder_id=folders.id) RETURNING id`,
-		name, strings.ToLower(name), folderID, mb.ID, oldName, oldRole).Scan(&renamedID); err != nil {
+	driver := a.config().DBDriver
+	if err := renameMailFolderRow(r.Context(), tx, driver, folderID, mb.ID, oldName, oldRole, name); err != nil {
 		respondRenameFailure("failed to rename folder", rollback())
 		return
 	}
@@ -471,7 +469,11 @@ func (a *App) handleRenameMailFolder(w http.ResponseWriter, r *http.Request) {
 		prefix := oldDir + string(filepath.Separator)
 		n := utf8.RuneCountInString(prefix)
 		const inOldDir = ` WHERE mailbox_id=? AND folder_id=? AND substr(raw_path,1,?)=?`
-		if _, err := tx.ExecContext(r.Context(), `UPDATE messages SET raw_path=? || substr(raw_path,?)`+inOldDir,
+		pathExpr := `? || substr(raw_path,?)`
+		if driver == databaseDriverMySQL {
+			pathExpr = `CONCAT(?,substr(raw_path,?))`
+		}
+		if _, err := tx.ExecContext(r.Context(), `UPDATE messages SET raw_path=`+pathExpr+inOldDir,
 			newDir, n, mb.ID, folderID, n, prefix); err != nil {
 			respondRenameFailure("failed to update folder paths", rollback())
 			return
@@ -497,6 +499,28 @@ func (a *App) handleRenameMailFolder(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	respondJSON(w, http.StatusOK, folder)
+}
+
+func renameMailFolderRow(ctx context.Context, tx *sql.Tx, driver, folderID, mailboxID, oldName, oldRole, name string) error {
+	const match = ` WHERE id=? AND mailbox_id=? AND name=? AND role=?
+ AND NOT EXISTS (SELECT 1 FROM external_imap_folder_states WHERE local_folder_id=folders.id)`
+	role := strings.ToLower(name)
+	// MySQL 默认只统计值发生改变的行。同名重试时用相同条件锁定原行，
+	// 区分无需修改与文件夹已变更，持锁到 MODSEQ 更新完成。
+	if driver == databaseDriverMySQL && oldName == name && oldRole == role {
+		var id string
+		return tx.QueryRowContext(ctx, `SELECT id FROM folders`+match+` FOR UPDATE`, folderID, mailboxID, oldName, oldRole).Scan(&id)
+	}
+	result, err := tx.ExecContext(ctx, `UPDATE folders SET name=?,role=?`+match, name, role, folderID, mailboxID, oldName, oldRole)
+	if err != nil {
+		return err
+	}
+	if n, err := result.RowsAffected(); err != nil {
+		return err
+	} else if n != 1 {
+		return sql.ErrNoRows
+	}
+	return nil
 }
 
 func (a *App) handleDeleteMailFolder(w http.ResponseWriter, r *http.Request) {
@@ -605,11 +629,34 @@ func (a *App) handleDeleteMailFolder(w http.ResponseWriter, r *http.Request) {
 func (a *App) deleteEmptyMailFolder(ctx context.Context, mailboxID, folderID, name, role string) (bool, error) {
 	a.maildirSyncMu.Lock()
 	defer a.maildirSyncMu.Unlock()
-	if strings.TrimSpace(a.config().MaildirRoot) != "" {
+	cfg := a.config()
+	if strings.TrimSpace(cfg.MaildirRoot) != "" {
 		maildirPathsMu.Lock()
 		defer maildirPathsMu.Unlock()
 	}
-	result, err := a.db.ExecContext(ctx, `DELETE FROM folders WHERE id=? AND mailbox_id=? AND name=? AND role=?
+	var db dbExecutor = a.db
+	var tx *sql.Tx
+	if cfg.DBDriver == databaseDriverPostgres {
+		// PostgreSQL 的 DELETE 等待行锁后，NOT EXISTS 仍使用等待前的快照，
+		// 级联删除却能看到刚提交的邮件。FOR UPDATE 等待已开始的移入并
+		// 阻止新的外键引用，下一条语句再用新快照检查目录和邮件。
+		var err error
+		tx, err = a.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+		if err != nil {
+			return false, err
+		}
+		defer tx.Rollback()
+		var found int
+		err = tx.QueryRowContext(ctx, "SELECT 1 FROM folders WHERE id=? AND mailbox_id=? FOR UPDATE", folderID, mailboxID).Scan(&found)
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		db = tx
+	}
+	result, err := db.ExecContext(ctx, `DELETE FROM folders WHERE id=? AND mailbox_id=? AND name=? AND role=?
     AND NOT EXISTS (SELECT 1 FROM messages WHERE folder_id=folders.id)
     AND NOT EXISTS (SELECT 1 FROM external_imap_folder_states WHERE local_folder_id=folders.id)`, folderID, mailboxID, name, role)
 	if err != nil {
@@ -617,6 +664,11 @@ func (a *App) deleteEmptyMailFolder(ctx context.Context, mailboxID, folderID, na
 	}
 	if n, err := result.RowsAffected(); err != nil || n != 1 {
 		return false, err
+	}
+	if tx != nil {
+		if err := tx.Commit(); err != nil {
+			return false, err
+		}
 	}
 	a.removeMaildirFolderIfEmpty(mailboxID, name)
 	return true, nil
@@ -674,14 +726,14 @@ func (a *App) handleMailMessages(w http.ResponseWriter, r *http.Request) {
 	if folder == "" {
 		folder = "Inbox"
 	}
-	if normalized, err := normalizeFolderNameForUser(folder); err != nil {
+	if normalized, err := normalizeFolderNameForLookup(folder); err != nil {
 		badRequest(w, err)
 		return
 	} else {
 		folder = normalized
 	}
 	// 读列表不能顺手建文件夹：GET 必须幂等，否则任何 ?folder=xxx 都会变成
-	// 一个真实的文件夹（还会绕过创建接口的校验和配额）。
+	// 一个真实的文件夹（还会跳过创建接口的校验和配额）。
 	var folderID string
 	err = a.db.QueryRowContext(r.Context(), `SELECT id FROM folders WHERE mailbox_id=? AND lower(name)=lower(?)`, mb.ID, folder).Scan(&folderID)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -784,7 +836,7 @@ func (a *App) handleAllMailMessages(w http.ResponseWriter, r *http.Request) {
 	if folder == "" {
 		folder = "Inbox"
 	}
-	if normalized, err := normalizeFolderNameForUser(folder); err != nil {
+	if normalized, err := normalizeFolderNameForLookup(folder); err != nil {
 		badRequest(w, err)
 		return
 	} else {
@@ -2366,7 +2418,7 @@ func (a *App) handleAuthPolicy(w http.ResponseWriter, r *http.Request) {
 // recipients is the number of addresses the message carries. The daily allowance is a
 // volume budget, so it is charged per recipient: charging one unit per message let a
 // user with smtpDailyLimit=200 push maxRecipientsPerMessage times that many addresses
-// through it, which is both a quota bypass and an outbound-spam amplifier.
+// through it, which is both a quota skip and an outbound-spam amplifier.
 //
 // The per-minute allowance is deliberately still counted per message. It exists to
 // throttle request rate, not volume, and operators have already configured values in
@@ -3543,7 +3595,7 @@ func (a *App) handleScheduleSend(w http.ResponseWriter, r *http.Request) {
 	}
 	// R7 BUG-005：定时发送也接住 from/fromName，显示名同样过滤控制字符。
 	compose := mailComposeInput{MailboxID: req.MailboxID, From: strings.TrimSpace(req.From), FromName: strings.TrimSpace(normalizeMailSubject(req.FromName)), To: req.To, CC: req.CC, BCC: req.BCC, Subject: normalizeMailSubject(req.Subject), Text: req.Text, HTML: req.HTML, InReplyTo: req.InReplyTo, References: req.References, Attachments: req.Attachments}
-	// 入库前预校验发件地址（到点 sendMailWithSource 会再校验一次），与 /mail/send 一样未授权返回 403。
+	// 入库前预校验发件地址（到点 sendMailWithSource 会再校验一次），与 /mail/send 一样无权限返回 403。
 	previewFrom, previewFromName, err := a.authorizedSender(r.Context(), mb, compose.From)
 	if err != nil {
 		if errors.Is(err, errSenderNotAuthorized) {
@@ -3853,13 +3905,19 @@ func (a *App) cleanupStaleEvents(ctx context.Context) {
 	}
 	// 分别定时发送只有首行关联草稿。即使首行早已取消或失败，其余收件人
 	// 仍需通过它同步草稿编辑、删除和移动，直到本批最后一条排期结束。
-	if _, err := a.db.ExecContext(ctx, `DELETE FROM scheduled_sends
-		WHERE status IN ('sent','canceled','cancelled','failed') AND updated_at<?
-		AND NOT (draft_id IS NOT NULL AND batch_id<>'' AND EXISTS (
-			SELECT 1 FROM scheduled_sends sibling
-			WHERE sibling.batch_id=scheduled_sends.batch_id AND sibling.user_id=scheduled_sends.user_id
-			AND sibling.mailbox_id=scheduled_sends.mailbox_id AND sibling.draft_id IS NULL
-			AND sibling.status IN ('pending','sending')))`,
+	const expired = `scheduled_sends.status IN ('sent','canceled','cancelled','failed') AND scheduled_sends.updated_at<?`
+	const activeSibling = `sibling.batch_id=scheduled_sends.batch_id AND sibling.user_id=scheduled_sends.user_id
+		AND sibling.mailbox_id=scheduled_sends.mailbox_id AND sibling.draft_id IS NULL
+		AND sibling.status IN ('pending','sending')`
+	const isBatchHead = `scheduled_sends.draft_id IS NOT NULL AND scheduled_sends.batch_id<>''`
+	query := `DELETE FROM scheduled_sends WHERE ` + expired + ` AND NOT (` + isBatchHead + ` AND EXISTS (
+		SELECT 1 FROM scheduled_sends sibling WHERE ` + activeSibling + `))`
+	if a.config().DBDriver == databaseDriverMySQL {
+		// MySQL rejects reading the delete target in a subquery (error 1093).
+		query = `DELETE scheduled_sends FROM scheduled_sends LEFT JOIN scheduled_sends sibling
+			ON ` + isBatchHead + ` AND ` + activeSibling + ` WHERE ` + expired + ` AND sibling.id IS NULL`
+	}
+	if _, err := a.db.ExecContext(ctx, query,
 		queueTimestamp(a.now().UTC().Add(-30*24*time.Hour))); err != nil {
 		a.log.Warn("scheduled send cleanup failed", "error", err)
 	}
@@ -4402,6 +4460,20 @@ func (a *App) folderByID(ctx context.Context, folderID, mailboxID string) (*Mail
 }
 
 func normalizeCustomFolderName(raw string) (string, error) {
+	name, err := normalizeFolderNameForLookup(raw)
+	if err != nil {
+		return "", err
+	}
+	// 新建目录和移动目标不能使用系统文件夹的规范名或显示别名。
+	if reservedSystemFolderName(name) {
+		return "", errors.New("文件夹名称与系统文件夹冲突")
+	}
+	return name, nil
+}
+
+// List queries match the stored name case-insensitively, including reserved
+// aliases used by legacy folders. An alias never resolves to a system folder.
+func normalizeFolderNameForLookup(raw string) (string, error) {
 	name := strings.Join(strings.Fields(raw), " ")
 	if name == "" {
 		return "", errors.New("folder name is required")
@@ -4422,12 +4494,6 @@ func normalizeCustomFolderName(raw string) (string, error) {
 		if r < 32 || r == 127 {
 			return "", errors.New("folder name contains invalid characters")
 		}
-	}
-	// 系统文件夹与它们的常见显示别名不能给自定义文件夹用：侧栏会出现两个
-	// 「已删除」、移动目标与回收站/垃圾邮件/归档语义全部按名字判断，历史上
-	// 自建「已删除」文件夹里的删除会直接跳过 Trash 永久删信。
-	if reservedSystemFolderName(name) {
-		return "", errors.New("文件夹名称与系统文件夹冲突")
 	}
 	return name, nil
 }

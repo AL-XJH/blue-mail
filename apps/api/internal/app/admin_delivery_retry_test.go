@@ -6,7 +6,7 @@ import (
 	"testing"
 )
 
-// 管理端「投递队列 → 重试」以前直接 UPDATE，绕过了 webmail/OpenAPI 的
+// 管理端「投递队列 → 重试」以前直接 UPDATE，跳过了 webmail/OpenAPI 的
 // 两条守卫：结果未知的行重试会重复投递；报文已清理的行重试会发空信。
 func TestAdminDeliveryQueueRetryHonorsResendGuards(t *testing.T) {
 	a := newTestApp(t)

@@ -68,7 +68,7 @@ export function TelegramSettingsCard({
   }, [item])
 
   // 改令牌/聊天 ID 或启用通知等于重新指定「把邮件外发到哪里」，
-  // 需要当前密码确认；单纯停用不用密码，好让发现被篡改时能立刻掐断。
+  // 需要当前密码确认；单纯停用不用密码，好让发现被改动时能立刻掐断。
   const targetChanged =
     botToken.trim() !== "" || chatId.trim() !== (item?.configured ? item.chatId : "")
   const needsPassword = targetChanged || (enabled && !(item?.configured ? item.enabled : false))

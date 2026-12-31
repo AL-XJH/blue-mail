@@ -7,6 +7,7 @@ import {
   useLanguage as useUiLanguage,
 } from "@/lib/language"
 import { authSessionGeneration, useAuthSession } from "@/lib/auth-session"
+import { useComposeNavigation, type CloseBeforeNavigation } from "@/hooks/use-compose-navigation"
 import { ApiError, errorMessage } from "@/lib/ui-errors"
 import * as React from "react"
 import { flushSync } from "react-dom"
@@ -225,6 +226,7 @@ function ComposeSession({
   mailbox,
   mailboxes,
   open,
+  closeBeforeNavigation,
   draft,
   limits,
   canSend,
@@ -239,6 +241,7 @@ function ComposeSession({
   // 可在「发件邮箱」下拉里选择的邮箱（只应传可发送的自有邮箱）。
   mailboxes?: Mailbox[]
   open: boolean
+  closeBeforeNavigation?: React.Ref<CloseBeforeNavigation>
   draft?: ComposeDraft
   limits?: PermissionLimits
   canSend: boolean
@@ -448,8 +451,8 @@ function ComposeSession({
   )
   const composerText = draft?.text ?? (signatureText ? `\n\n-- \n${signatureText}` : "")
   const draftSplit = React.useMemo(
-    () => prepareDraftBody(draft?.html, draft?.text),
-    [draft?.html, draft?.text]
+    () => prepareDraftBody(draft?.html, draft?.text, draft?.quotedText, draft?.isDraft),
+    [draft?.html, draft?.text, draft?.quotedText, draft?.isDraft]
   )
   const draftBody = draftSplit.body
   const [quotedHtml, setQuotedHtml] = React.useState(draftSplit.quotedHtml)
@@ -887,8 +890,9 @@ function ComposeSession({
     })
   }
 
-  async function requestClose() {
+  async function requestClose(proceed?: () => void, atOrigin?: () => boolean) {
     if (sendStartedRef.current || confirmingDiscardRef.current) return
+    if (proceed && (sendIntent || scheduleDialogOpen || preparingRef.current)) return
     // 关闭确认期间不能让迟到的版本查询触发覆盖。取消关闭后仍可再次选择覆盖。
     overrideRequestRef.current?.abort()
     overrideRequestRef.current = null
@@ -903,16 +907,21 @@ function ComposeSession({
     const current = () =>
       closeSeq === prepareSeqRef.current &&
       interaction === interactionSeqRef.current &&
-      draftSaveAccessRef.current.open
-    const discard = () => {
-      if (current()) onOpenChange(false)
+      draftSaveAccessRef.current.open &&
+      sameAccount() &&
+      (!atOrigin || atOrigin())
+    // 导航只跟随本次关闭。继续编辑或取消确认后，后续关窗不会再跳走。
+    const finishClose = () => {
+      if (!current()) return
+      onOpenChange(false)
+      proceed?.()
     }
     if (!canManageDrafts && dirtyRef.current) {
       confirmDraftDiscard({
         title: uiText("草稿未保存"),
         description: { key: "", lines: ["当前账号没有保存草稿的权限。仍然关闭会丢失这次修改。"] },
         confirmText: "仍然关闭",
-        onConfirm: discard,
+        onConfirm: finishClose,
       })
       return
     }
@@ -938,9 +947,9 @@ function ComposeSession({
             lines: ["继续关闭会丢失当前编辑器里的修改。可点「另存草稿」保留两个版本。"],
           },
           confirmText: "仍然关闭",
-          onConfirm: discard,
+          onConfirm: finishClose,
         })
-      } else closeWithoutSaving(discard)
+      } else closeWithoutSaving(finishClose)
       return
     }
     // 副本重新打开时无法从服务端还原缺件提示，关闭前明确提示用户。
@@ -966,11 +975,11 @@ function ComposeSession({
           ],
         },
         confirmText: "仍然关闭",
-        onConfirm: discard,
+        onConfirm: finishClose,
       })
       return
     }
-    onOpenChange(false)
+    finishClose()
   }
 
   async function overrideDraftConflict() {
@@ -1434,27 +1443,23 @@ function ComposeSession({
     attachmentsDetailUnavailable,
   ])
 
-  // 有未保存内容时关标签页要拦一下，别让浏览器静默丢掉整封信。
-  React.useEffect(() => {
-    if (!open) return
-    const handler = (event: BeforeUnloadEvent) => {
-      // 请求可能尚在离线队列、等待排期核对或只提交了部分收件人。
-      // 收齐回执后才允许直接离开，不必等待草稿清理。
-      if (deliveryConfirmedRef.current) return
+  React.useImperativeHandle(closeBeforeNavigation, () => requestClose)
+  useComposeNavigation(
+    open,
+    () => {
+      // 收齐投递回执后不必等待草稿清理。离线队列和部分投递仍须保护。
+      if (deliveryConfirmedRef.current || !sameAccount()) return false
       const latest = latestDraftRef.current
-      if (
-        !sendStartedRef.current &&
-        !dirtyRef.current &&
-        latest?.invalidRecipient === undefined &&
-        !isIncompleteDraftCopy(draft?.id, draftIdRef.current, latest?.incompleteOriginals)
+      return (
+        sendStartedRef.current ||
+        dirtyRef.current ||
+        !!savingRef.current ||
+        latest?.invalidRecipient !== undefined ||
+        isIncompleteDraftCopy(draft?.id, draftIdRef.current, latest?.incompleteOriginals)
       )
-        return
-      event.preventDefault()
-      event.returnValue = ""
-    }
-    window.addEventListener("beforeunload", handler)
-    return () => window.removeEventListener("beforeunload", handler)
-  }, [open, draft?.id])
+    },
+    requestClose
+  )
 
   React.useEffect(
     () => () => {
@@ -2617,7 +2622,7 @@ function ComposeSession({
               variant="outline"
               className="min-h-10 gap-1.5 px-2 sm:px-3"
               disabled={send.isPending || scheduleSend.isPending}
-              onClick={requestClose}
+              onClick={() => void requestClose()}
             >
               {uiText("取消")}
             </Button>

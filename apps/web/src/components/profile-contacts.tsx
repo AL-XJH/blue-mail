@@ -5,7 +5,7 @@ import { type Contact as AddressBookContact } from "@/lib/api"
 import { Button } from "@/components/ui/button"
 import { contactProblems } from "@/lib/profile-contact-input"
 import { sameContact } from "@/lib/profile-contact"
-import { contactsToVCard } from "@/lib/contact-vcard"
+import { contactsToVCard, singleLineContactName } from "@/lib/contact-vcard"
 import { PaginationBar } from "@/components/ui/pagination-bar"
 import { Checkbox } from "@/components/ui/checkbox"
 import { Label } from "@/components/ui/label"
@@ -597,9 +597,10 @@ function ContactForm({
             value={name}
             aria-invalid={!!problems.name}
             aria-describedby={problems.name ? nameId : undefined}
-            onChange={({ currentTarget: { value } }) =>
-              setNameDraft(value === item?.name ? undefined : value)
-            }
+            onChange={({ currentTarget: { value } }) => {
+              const next = singleLineContactName(value)
+              setNameDraft(next === item?.name ? undefined : next)
+            }}
             placeholder={uiText("张三")}
           />
         </Field>

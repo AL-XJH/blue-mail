@@ -97,7 +97,8 @@ function finishThemeTransition() {
 export function prefersReducedMotion() {
   return (
     document.documentElement.dataset.motion === "reduce" ||
-    window.matchMedia?.("(prefers-reduced-motion: reduce)").matches === true
+    window.matchMedia?.("(prefers-reduced-motion: reduce)").matches === true ||
+    window.matchMedia?.("(forced-colors: active)").matches === true
   )
 }
 
@@ -112,7 +113,9 @@ function renderTheme(dark: boolean, animated = false, preserveTransition = false
   if (animated && !prefersReducedMotion()) {
     // 先读取旧背景触发样式计算。只延迟清理动画，路由切换和刷新立即可见新主题。
     const style = getComputedStyle(document.body)
-    const duration = parseFloat(style.getPropertyValue("--motion-feedback")) || 0
+    // 构建时会把 150ms 压缩为 .15s，定时器只接受毫秒。
+    const feedback = style.getPropertyValue("--motion-feedback").trim()
+    const duration = (parseFloat(feedback) || 0) * (feedback.endsWith("ms") ? 1 : 1000)
     root.style.setProperty("--theme-fade-bg", style.backgroundColor)
     root.classList.add("theme-transition")
     themeTimer = window.setTimeout(finishThemeTransition, duration)
@@ -154,6 +157,8 @@ export type Appearance = {
   contrast?: "more"
   motion?: "reduce"
 }
+// PWA 元数据和隔离的白底邮件正文不能继承页面的 --blue。
+export const defaultThemeColor = "#3b73ed"
 export const defaultAppearance: Appearance = { palette: "blue", shape: "classic" }
 
 export function getAppearance(): Appearance {

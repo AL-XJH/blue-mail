@@ -72,7 +72,7 @@ func vacationHeadersSuppressed(header mail.Header, from string) bool {
 }
 
 // 只有可见收件人才能从该邮箱收到回复。别名、统一收件和密送不能
-// 借自动回复泄露实际接收地址。自动回复始终只投给唯一的原作者。
+// 借自动回复暴露实际接收地址。自动回复始终只投给唯一的原作者。
 func vacationSender(msg storedMessage, mailbox string) string {
 	if msg.SuppressVacation || msg.VacationReply || msg.SpamVerdict || !validRecipientAddress(msg.From) {
 		return ""
@@ -103,7 +103,7 @@ func vacationSender(msg storedMessage, mailbox string) string {
 }
 
 // 只替换一轮白名单变量。原信主题是外部输入，不能执行其中的模板，
-// 也不能从编码词中注入换行，或在模板中放大任意长度的原文。
+// 也不能从编码词中带入换行，或在模板中放大任意长度的原文。
 func (s vacationSettings) replyTo(msg storedMessage, mailbox, sender string, now time.Time) storedMessage {
 	original, _ := truncateRunes(msg.Subject, 200)
 	replacer := strings.NewReplacer("{{subject}}", normalizeMailSubject(original), "{{sender}}", sender,

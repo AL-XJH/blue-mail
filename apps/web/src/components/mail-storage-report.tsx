@@ -26,9 +26,7 @@ const pageSize = 6
 type Dimension = "folder" | "sender"
 function label(dimension: Dimension, value: string) {
   if (dimension === "sender") return value || "未知发件人"
-  // Custom names can also be keys inherited from Object.prototype.
-  const translated = folderLabel(value)
-  return typeof translated === "string" ? translated : value
+  return folderLabel(value)
 }
 
 function comparison(current: number, previous: number, metric: StorageMetric) {

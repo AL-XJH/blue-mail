@@ -832,7 +832,6 @@ const mailListQueries = new Set([
   "mail-external-folders",
   "folders",
   "folders-all",
-  "mail-stats",
   "labels",
   "labels-all",
   MESSAGE_THREAD_QUERY_KEY,
@@ -841,6 +840,7 @@ const mailListQueries = new Set([
 function isMailSyncQuery(key: readonly unknown[]) {
   return (
     mailListQueries.has(String(key[0])) ||
+    key[0] === "mail-stats" ||
     key[0] === MESSAGE_DETAIL_QUERY_KEY ||
     key[0] === "mail-notifications"
   )
@@ -871,6 +871,27 @@ export function refreshSyncedMail(client: QueryClient, manual = false) {
   })
 }
 
+// 完整统计只会单向填充摘要。写入后两份缓存都要按提交时的邮箱失效。
+function matchesMailStats(key: readonly unknown[], mailboxId?: string) {
+  return (
+    (key[0] === "mail-stats" || key[0] === "mail-stats-full") &&
+    (!mailboxId || key[1] === mailboxId || !key[1])
+  )
+}
+
+// 单封移除写本地邮件或导入副本，无需重载直连 IMAP 列表或其它邮件的详情。
+export function refreshRemovedMail(client: QueryClient, { id, mailboxId }: MailIdentity) {
+  return invalidateMailQueries(client, (key) => {
+    if (!matchesMailAccount(key)) return false
+    if (key[0] === MESSAGE_DETAIL_QUERY_KEY) return key[1] === id
+    return (
+      matchesMailStats(key, mailboxId) ||
+      mailListQueries.has(String(key[0])) ||
+      key[0] === "scheduled-sends"
+    )
+  })
+}
+
 // 整箱处理没有逐封 ID，可能改变任一缓存页、会话或尚在首载的详情。
 // 勾选操作和当前页已读只重取提交过的详情。超时或部分失败时也可能已有写入。
 export function refreshMailBatch(
@@ -882,6 +903,7 @@ export function refreshMailBatch(
   return invalidateMailQueries(client, (key) => {
     if (!matchesMailAccount(key)) return false
     if (key[0] === MESSAGE_DETAIL_QUERY_KEY) return !ids || ids.has(String(key[1]))
+    if (matchesMailStats(key, mailboxId)) return true
     // 标志不改变标签成员和投递任务。只有已读会影响文件夹未读数。
     if (action === "read" || action === "star") {
       if (!matchesFlagRefreshMailbox(key, mailboxId)) return false
@@ -889,7 +911,6 @@ export function refreshMailBatch(
         key[0] === "messages" ||
         key[0] === "external-messages" ||
         key[0] === MESSAGE_THREAD_QUERY_KEY ||
-        key[0] === "mail-stats" ||
         (action === "read" &&
           (key[0] === "folders" || key[0] === "folders-all" || key[0] === "mail-external-folders"))
       )
@@ -942,7 +963,7 @@ export function mailListUsesFlag(key: readonly unknown[], flag: "read" | "starre
 function matchesFlagRefreshMailbox(key: readonly unknown[], mailboxId?: string) {
   if (!mailboxId) return true
   if (key[0] === "messages") return key[1] === mailboxId || key[1] === ALL_MAILBOXES_ID
-  if (key[0] === "folders" || key[0] === "mail-stats") return key[1] === mailboxId || !key[1]
+  if (key[0] === "folders") return key[1] === mailboxId || !key[1]
   return true
 }
 
@@ -969,7 +990,7 @@ export async function confirmMailRead(
     if (!matchesMailAccount(key, accountId)) return false
     if (!matchesFlagRefreshMailbox(key, mailboxId)) return false
     if (mailListUsesFlag(key, "read")) return true
-    return key[0] === "folders" || key[0] === "folders-all" || key[0] === "mail-stats"
+    return key[0] === "folders" || key[0] === "folders-all" || matchesMailStats(key, mailboxId)
   })
   await Promise.all([reconciliation, refresh])
 }
@@ -988,7 +1009,7 @@ export async function confirmMailStar(
   const refresh = invalidateMailQueries(client, (key) => {
     if (!matchesMailAccount(key, accountId)) return false
     if (!matchesFlagRefreshMailbox(key, mailboxId)) return false
-    return mailListUsesFlag(key, "starred") || key[0] === "mail-stats"
+    return mailListUsesFlag(key, "starred") || matchesMailStats(key, mailboxId)
   })
   await Promise.all([reconciliation, refresh])
 }

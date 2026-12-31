@@ -67,7 +67,7 @@ export async function prepareDraftAttachments(
 ): Promise<{ attachments?: EncodedAttachment[]; saved: boolean; overLimit?: boolean }> {
   if (files === lastSaved) return { saved: true }
   if (incompleteOriginals) return { saved: false }
-  // 转发预载和权限变化可能绕过添加附件时的检查。超限时省略整组，
+  // 转发预载和权限变化可能跳过添加附件时的检查。超限时省略整组，
   // 保住正文和服务器原件，用户删减后再提交完整附件。
   if (
     attachmentLimitProblem(files, {
@@ -78,7 +78,7 @@ export async function prepareDraftAttachments(
   )
     return { saved: false, overLimit: true }
   // 仅复用本次投递失败后立即补存的完整编码。文件名和大小不能证明是同一组文件，
-  // 也不能绕过上面的原件保护或当前权限上限。后续重试仍重新读取。
+  // 也不能跳过上面的原件保护或当前权限上限。后续重试仍重新读取。
   if (delivery?.files === files && delivery.attachments.length === files.length)
     return { attachments: delivery.attachments, saved: true }
   try {

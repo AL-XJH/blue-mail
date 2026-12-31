@@ -37,13 +37,15 @@
   --destructive-active: 345.4 47% 32.5%;
   --border: 215 20% 89%;
   --input: 215 20% 81%;
-  --blue: 221 76% 47%;
+  --blue: 221 83% 58%;
+  --blue-strong: 221 72% 42%;
+  --blue-soft: 221 90% 96%;
   --ultramarine: 233 66% 47%;
   --brand: var(--blue);
   --ring: var(--brand);
   --brand-foreground: 0 0% 100%;
-  --brand-soft: 221 90% 96%;
-  --brand-strong: 221 72% 42%;
+  --brand-soft: var(--blue-soft);
+  --brand-strong: var(--blue-strong);
   --stats: var(--brand);
   --stats-strong: var(--brand-strong);
   --stats-soft: var(--brand-soft);
@@ -106,10 +108,10 @@
   --border: 224 16% 20%;
   --input: 224 16% 32%;
   --blue: 217 91% 65%;
+  --blue-strong: 217 91% 72%;
+  --blue-soft: 221 40% 18%;
   --ultramarine: 233 92% 77%;
   --brand-foreground: 224 30% 10%;
-  --brand-soft: 221 40% 18%;
-  --brand-strong: 217 91% 72%;
   --success: 140 45% 55%;
   --success-strong: 140 50% 72%;
   --success-soft: 145 28% 15%;
@@ -158,10 +160,6 @@
   --sidebar-accent: var(--accent);
   --sidebar-accent-foreground: var(--accent-foreground);
   --table-row-hover: hsl(var(--accent));
-}
-[data-swatch="blue"] {
-  --swatch: var(--blue);
-  --hue: 221;
 }
 :root[data-palette="ultramarine"] {
   --brand: var(--ultramarine);
@@ -243,6 +241,12 @@
   --swatch-soft: var(--hue) var(--accent-saturation, 35%) 30%;
   --swatch-surface: var(--hue) var(--accent-saturation, 17%) 16%;
 }
+/* 即使当前选中其他色板，也按海蓝自身的主色、强调色和浅底色预览。 */
+:root [data-swatch="blue"] {
+  --swatch: var(--blue);
+  --swatch-soft: var(--blue-strong);
+  --swatch-surface: var(--blue-soft);
+}
 .dark [data-swatch]:not([data-swatch="blue"], [data-swatch="ultramarine"]),
 :root.dark[data-palette]:not([data-palette="blue"], [data-palette="ultramarine"]) {
   --swatch: var(--hue) var(--accent-saturation, 74%) var(--dark-tone, 74%);
@@ -291,6 +295,14 @@
   --sidebar-background: var(--hue) 17% 10%;
 }
 /* 增强界面文字、分隔线与控件边界，保留配色和状态色。 */
+@media (prefers-contrast: more), (forced-colors: active) {
+  :root {
+    --icon-stroke: 2;
+    --icon-muted: var(--foreground);
+    --icon-hover: var(--foreground);
+    --icon-selected: var(--foreground);
+  }
+}
 :root[data-contrast="more"]:not(.dark) {
   --foreground: 222 40% 5%;
   --muted-foreground: 222 20% 24%;

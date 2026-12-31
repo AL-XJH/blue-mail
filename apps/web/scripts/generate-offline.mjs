@@ -60,6 +60,7 @@ const worker =
   banner +
   "\n" +
   fill(read("offline-worker.js"), [
+    ["'MANIFEST_INTEGRITY'", JSON.stringify(sha256(read("../public/manifest.webmanifest")))],
     ["'OFFLINE_HTML_INTEGRITY'", JSON.stringify(sha256(offline))],
     ["'OFFLINE_JS_INTEGRITY'", JSON.stringify(sha256(offlineScript))],
     ["'OFFLINE_FALLBACK_CSP'", JSON.stringify(fallbackCsp)],

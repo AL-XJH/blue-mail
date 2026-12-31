@@ -14,3 +14,22 @@ func TestValidMaildirPathUsesCollectorFlagGrammar(t *testing.T) {
 		}
 	}
 }
+
+func TestMaildirFlagExtensions(t *testing.T) {
+	const prefix = "example.test/user/Maildir/cur/message"
+	for _, sep := range []string{":2,", "!2,"} {
+		for _, info := range []string{"S,extra", ",extra=FS", "DFRSat,extra=FS,tag=42"} {
+			name := prefix + sep + info
+			entry, err := parseMaildirPath(name)
+			if err != nil || entry.Identity != "message" || entry.Path != name || !ValidMaildirPath(name) {
+				t.Errorf("extension %q: entry=%+v err=%v", info, entry, err)
+			}
+		}
+		for _, info := range []string{"S0,extra", "S,extra:stream", "S,extra/child", "S,extra\\path", "S,extra\n", "S,extra\xff"} {
+			name := prefix + sep + info
+			if _, err := parseMaildirPath(name); err == nil || ValidMaildirPath(name) {
+				t.Errorf("invalid Maildir suffix accepted: %q", info)
+			}
+		}
+	}
+}

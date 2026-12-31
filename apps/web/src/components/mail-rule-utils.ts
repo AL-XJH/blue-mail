@@ -1,4 +1,5 @@
 import { uiText } from "@/lib/language"
+import { folderLabel } from "@/lib/profile-helpers"
 import type { MailLabel, MailRuleAction, MailRuleCondition } from "@/lib/api"
 
 export type RuleCreatePayload = {
@@ -162,16 +163,4 @@ export function actionSummary(action: MailRuleAction) {
   if (action.type === "forward")
     return `${uiText(ruleActionLabels[action.type])}：${action.value || ""}`
   return uiText(ruleActionLabels[action.type])
-}
-
-function folderLabel(folder: string) {
-  const labels: Record<string, string> = {
-    Inbox: "收件箱",
-    Sent: "已发送",
-    Drafts: "草稿箱",
-    Archive: "归档",
-    Spam: "垃圾邮件",
-    Trash: "回收站",
-  }
-  return labels[folder] ? uiText(labels[folder]) : folder
 }

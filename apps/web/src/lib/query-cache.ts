@@ -155,7 +155,7 @@ const MAX_AGE_MS = 24 * 60 * 60 * 1000
 export const PENDING_REGISTRATION_KEY = "linuxdo-pending-registration"
 
 // 邮件正文查询的 key 前缀。查询定义与持久化过滤共用这份清单，
-// 避免正文查询改名或新增后绕过 sessionStorage 的明文排除。
+// 避免正文查询改名或新增后跳过 sessionStorage 的明文排除。
 export const MESSAGE_DETAIL_QUERY_KEY = "message"
 export const MESSAGE_THREAD_QUERY_KEY = "message-thread"
 const MESSAGE_BODY_QUERY_KEY_PREFIXES = new Set<string>([

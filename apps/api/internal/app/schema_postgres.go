@@ -273,7 +273,7 @@ func postgresFreshSchema() []string {
 			id VARCHAR(64) PRIMARY KEY,
 			mailbox_id VARCHAR(64) NOT NULL REFERENCES mailboxes(id) ON DELETE CASCADE,
 			name VARCHAR(255) NOT NULL,
-			role VARCHAR(32) NOT NULL,
+			role ` + externalFolderRoleType + ` NOT NULL,
 			sort_order INTEGER NOT NULL DEFAULT 0,
 			uid_validity BIGINT NOT NULL DEFAULT 0,
 			uid_next BIGINT NOT NULL DEFAULT 1,
@@ -375,7 +375,8 @@ func postgresFreshSchema() []string {
 			delivered_at VARCHAR(35),
 			lease_owner VARCHAR(128) NOT NULL DEFAULT '',
 			lease_token VARCHAR(128) NOT NULL DEFAULT '',
-			lease_until VARCHAR(35)
+			lease_until VARCHAR(35),
+			` + sendQueueMarkerColumn + `
 		)`,
 		`CREATE INDEX idx_send_queue_due ON send_queue(status,next_attempt_at,created_at)`,
 		`CREATE UNIQUE INDEX idx_send_queue_mailbox_source_message_id ON send_queue(mailbox_id,source,message_id) WHERE message_id<>''`,

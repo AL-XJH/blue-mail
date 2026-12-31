@@ -299,12 +299,12 @@ func spfCheckStatus(ctx context.Context, lookups *spfLookup, records []string, l
 	if unresolved {
 		return DNSCheckStatus{OK: false, Uncertain: true, Message: label + "记录未能确认授权本机发信（含无法静态判定的机制或非法掩码，如 ptr/exists/redirect、a/33），请人工核对", Found: found}
 	}
-	return DNSCheckStatus{OK: false, Message: label + "记录没有授权本机发信地址 " + joinIPs(localIPs) + "，发出的邮件会被判为伪造", Found: found}
+	return DNSCheckStatus{OK: false, Message: label + "记录没有授权本机发信地址 " + joinIPs(localIPs) + "，发出的邮件可能被对方判为来源不符", Found: found}
 }
 
 // spfAuthorizes 顺着 include/redirect 链判断本机地址是否被授权。
 // 限定符（+ - ~ ?）必须参与判定：`-ip4:1.2.3.4` 的意思是「命中即 Fail」，
-// 剥掉限定符只按机制类型判授权，会把一条本该判伪造的记录当成已授权。
+// 剥掉限定符只按机制类型判授权，会把一条本该判来源不符的记录当成已授权。
 // unresolved=true 表示遇到了无法静态求值的机制，结论只能算「不知道」。
 func spfAuthorizes(ctx context.Context, lookups *spfLookup, record, domain string, localIPs []net.IP) (bool, bool) {
 	unresolved := false
@@ -369,7 +369,7 @@ func spfAuthorizes(ctx context.Context, lookups *spfLookup, record, domain strin
 				rest = qualified[1:]
 			}
 			// a/24、a:host/24 的掩码必须参与比对：忽略掩码只查域名的单个 A
-			// 记录，会把覆盖同网段的正确 SPF 报成「未授权」。
+			// 记录，会把覆盖同网段的正确 SPF 报成「无权限」。
 			host, mask, maskOK := spfSplitHostMask(rest, domain)
 			if !maskOK {
 				unresolved = true
@@ -623,7 +623,7 @@ func joinIPs(ips []net.IP) string {
 	return strings.Join(parts, "、")
 }
 
-// dmarcCheckStatus 不只看「有没有 DMARC」：p=none 只收集报告、不拦伪造邮件，
+// dmarcCheckStatus 不只看「有没有 DMARC」：p=none 只收集报告、不拦来源未验证邮件，
 // 等于对外宣称「我知道自己被冒名了」，标成失败让用户改。
 func dmarcCheckStatus(records []string) DNSCheckStatus {
 	found := append([]string{}, records...)
@@ -637,7 +637,7 @@ func dmarcCheckStatus(records []string) DNSCheckStatus {
 		case "quarantine", "reject":
 			return DNSCheckStatus{OK: true, Message: "DMARC 策略为 p=" + policy, Found: found}
 		case "none":
-			return DNSCheckStatus{OK: false, Message: "DMARC 策略为 p=none，只收集报告不拦截伪造邮件；建议改为 quarantine 或 reject", Found: found}
+			return DNSCheckStatus{OK: false, Message: "DMARC 策略为 p=none，只收集报告不拦截来源未验证邮件；建议改为 quarantine 或 reject", Found: found}
 		case "":
 			return DNSCheckStatus{OK: false, Message: "DMARC 记录缺少 p= 策略", Found: found}
 		default:

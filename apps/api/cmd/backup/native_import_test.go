@@ -61,7 +61,7 @@ func TestNativeImportPasswordCLIRejectsWrongScopeAndMixedSecrets(t *testing.T) {
 	args := []string{"import-native", "--driver=mysql", "--target-dsn-env=NATIVE_SYNTHETIC_PASSWORD_TARGET", "--in", f.out, "--password-file", file, "--expected-sha256", receipt, "--workspace", workspace, "--confirm-empty-target"}
 	output.Reset()
 	// The real password decryptor runs, but the SQLite archive is rejected
-	// before any native target access. This must not become a schema bypass.
+	// before any native target access. This must not become a schema fallback.
 	err := run(t.Context(), args, &output, &diagnostic)
 	if err == nil || !strings.Contains(err.Error(), "verified same-engine archive") || strings.Contains(err.Error(), password) || strings.Contains(err.Error(), "do-not-echo") || output.Len() != 0 {
 		t.Fatal("password import skipped archive scope or exposed secrets", err)

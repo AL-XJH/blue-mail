@@ -1,13 +1,90 @@
 package app
 
 import (
+	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
+
+func TestSendQueueExternalDatabases(t *testing.T) {
+	for _, driver := range []string{databaseDriverPostgres, databaseDriverMySQL} {
+		t.Run(driver, func(t *testing.T) {
+			ctx := t.Context()
+			a := labelFixture(t, driver)
+			cfg := *a.config()
+			cfg.DataDir = t.TempDir()
+			cfg.SMTPHost = "relay.example.test"
+			a.setConfig(cfg)
+			a.log = slog.Default()
+			now := time.Date(2026, 12, 30, 1, 2, 3, 0, time.UTC)
+			a.setNow(func() time.Time { return now })
+			if err := a.recoverStaleSendQueueItems(ctx); err != nil {
+				t.Error("empty queue recovery:", err)
+			}
+
+			in := sendQueueInput{
+				UserID: "u", MailboxID: "a", SentMessageID: "m", MessageID: "<queue@example.test>",
+				Source: sendSourceSubmission, MailFrom: "a@example.test", HeaderFrom: "a@example.test",
+				Recipients: []string{"first@example.test"}, MIMEBytes: []byte("original"),
+				expectedRelay: &submissionRelayVersion{},
+			}
+			id, err := a.enqueueSend(ctx, in)
+			if err != nil || id == "" {
+				t.Fatal("first enqueue:", err)
+			}
+			if _, err := a.enqueueSend(ctx, in); !errors.Is(err, errSendQueueInFlight) {
+				t.Fatal("duplicate with no prior relay:", err)
+			}
+			in.expectedRelay = &submissionRelayVersion{id: id, status: sendQueueStatusQueued, updatedAt: queueTimestamp(now)}
+			in.Recipients = []string{"second@example.test"}
+			in.MIMEBytes = []byte("replacement")
+			if got, err := a.enqueueSend(ctx, in); err != nil || got != id {
+				t.Fatal("replace existing relay:", got, err)
+			}
+			in.MIMEBytes = []byte("stale")
+			if _, err := a.enqueueSend(ctx, in); !errors.Is(err, errSendQueueInFlight) {
+				t.Fatal("stale relay version:", err)
+			}
+			if ids, err := a.dueSendQueueIDs(ctx); err != nil || !slices.Equal(ids, []string{id}) {
+				t.Fatal("due after resubmission:", ids, err)
+			}
+			// A marker left by the first submission must not complete the new payload after restart.
+			if err := a.writeSendQueueDeliveredMarker(id); err != nil {
+				t.Fatal(err)
+			}
+			if err := initializeExternalSchema(ctx, a.db, driver); err != nil {
+				t.Fatal(err)
+			}
+			item, err := a.claimSendQueueItem(ctx, id)
+			if err != nil || item.markerValidAfter != queueTimestamp(now.Add(time.Nanosecond)) ||
+				string(item.MIMEBytes) != "replacement" || !slices.Equal(item.Recipients, in.Recipients) {
+				t.Fatal("claim did not retain the replacement and its marker cutoff:", err)
+			}
+			in.expectedRelay = nil
+			if _, err := a.enqueueSend(ctx, in); !errors.Is(err, errSendQueueInFlight) {
+				t.Fatal("replace claimed relay:", err)
+			}
+			in.MessageID = ""
+			first, err := a.enqueueSend(ctx, in)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if second, err := a.enqueueSend(ctx, in); err != nil || second == first {
+				t.Fatal("empty Message-ID must not deduplicate:", err)
+			}
+			in.MessageID = strings.Repeat("x", 513)
+			if _, err := a.enqueueSend(ctx, in); err == nil || errors.Is(err, errSendQueueInFlight) {
+				t.Fatal("overlong Message-ID must return a write error:", err)
+			}
+		})
+	}
+}
 
 func TestSendQueuePollDialects(t *testing.T) {
 	for _, tc := range []struct{ driver, env string }{

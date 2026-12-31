@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"blue-mail-api/internal/backup"
+	"blue-mail-api/internal/backup/online"
 	"filippo.io/age"
 )
 
@@ -214,6 +215,44 @@ func TestPrepareOnlineBackupConcurrentMoveDraftAndRealEncryptedRecovery(t *testi
 	}
 }
 
+func TestPrepareOnlineBackupMaildirFlagExtensions(t *testing.T) {
+	f := snapshotFixture(t)
+	// A flag update preserves client metadata even when the message moves to cur/.
+	flagged := maildirPathWithFlags(f.raw+maildirFlagSeparator()+",extra=F,tag=42", true, false)
+	if err := os.MkdirAll(filepath.Dir(flagged), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(f.raw, flagged); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.Exec("UPDATE messages SET raw_path=? WHERE id='msg_received'", flagged); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(f.unindexed, f.unindexed+"!2,,extra"); err != nil {
+		t.Fatal(err)
+	}
+	prepared, err := prepareOnlineBackup(t.Context(), f.cfg, f.workspace, DefaultOnlineBackupOptions(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer prepared.Close()
+	summary := prepared.Report.Summary
+	if !prepared.Report.Complete || summary.Attempts != 1 || summary.Messages != 3 || summary.Unindexed != 1 {
+		t.Fatalf("unexpected Maildir collection: %+v", summary)
+	}
+	name := "received-stable" + maildirFlagSeparator() + "S,extra=F,tag=42"
+	data, err := os.ReadFile(filepath.Join(prepared.Path, "mail", "capture.example.test", "owner", "Maildir", "cur", name))
+	if err != nil || !bytes.Equal(data, f.rawBytes) {
+		t.Fatal("flagged message path or content changed", err)
+	}
+	db, err := sql.Open("sqlite", filepath.Join(prepared.Path, "data", "blue-mail.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	checkBackupRestoreReferences(t, db, prepared.Report)
+}
+
 func TestPrepareOnlineBackupRetriesScanReplacementAndDeletedAttachment(t *testing.T) {
 	for _, scenario := range []string{"same-size-replacement", "deleted-attachment"} {
 		t.Run(scenario, func(t *testing.T) {
@@ -275,7 +314,7 @@ func TestPrepareOnlineBackupRetriesScanReplacementAndDeletedAttachment(t *testin
 }
 
 func TestPrepareOnlineBackupFailureBoundsAndSourceOwnership(t *testing.T) {
-	for _, scenario := range []string{"missing-raw", "foreign-mailbox", "foreign-attachment", "entry-limit", "byte-limit", "mime-limit", "source-workspace", "cancelled"} {
+	for _, scenario := range []string{"missing-raw", "foreign-mailbox", "foreign-attachment", "attachment-trigger", "entry-limit", "byte-limit", "mime-limit", "source-workspace", "cancelled"} {
 		t.Run(scenario, func(t *testing.T) {
 			f := snapshotFixture(t)
 			opts := DefaultOnlineBackupOptions()
@@ -296,6 +335,11 @@ func TestPrepareOnlineBackupFailureBoundsAndSourceOwnership(t *testing.T) {
 			case "foreign-attachment":
 				_, err := f.db.Exec(`UPDATE attachments SET storage_path=?`, filepath.Join(t.TempDir(), "outside.txt"))
 				if err != nil {
+					t.Fatal(err)
+				}
+			case "attachment-trigger":
+				if _, err := f.db.Exec(`UPDATE attachments SET message_id='msg_gone';
+					CREATE TRIGGER unexpected AFTER DELETE ON attachments BEGIN SELECT 1; END`); err != nil {
 					t.Fatal(err)
 				}
 			case "entry-limit":
@@ -367,6 +411,161 @@ func TestPrepareOnlineBackupSkipsOrphanAttachmentRows(t *testing.T) {
 	summary := prepared.Report.Summary
 	if summary.Attachments != 0 || summary.AttachmentsOrphaned != 1 || summary.AttachmentsMissing != 0 {
 		t.Fatalf("wrong attachment accounting: %+v", summary)
+	}
+}
+
+func TestPrepareOnlineBackupAttachmentRestoreReferences(t *testing.T) {
+	f := snapshotFixture(t)
+	ctx := t.Context()
+	dir := filepath.Join(f.cfg.DataDir, "attachments", "msg_received")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "empty_file"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"empty", "missing"} {
+		name := filepath.Join(dir, id+"_file")
+		if _, err := f.db.Exec(`INSERT INTO attachments(id,message_id,storage_path,size_bytes) VALUES(?,'msg_received',?,0)`, id, name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The missing file disappears between the reference check and copying.
+	// A fresh snapshot must account for it alongside multiple batches of orphans.
+	missing := filepath.Join(dir, "missing_file")
+	if err := os.WriteFile(missing, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.Exec(`WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<256)
+		INSERT INTO attachments(id,message_id,storage_path,size_bytes) SELECT 'orphan'||n,'msg_deleted','',0 FROM seq`); err != nil {
+		t.Fatal(err)
+	}
+	hooks := &backupSnapshotHooks{afterSnapshot: func(attempt int, _ string) error {
+		if attempt == 1 {
+			return os.Remove(missing)
+		}
+		return nil
+	}}
+	prepared, err := prepareOnlineBackup(ctx, f.cfg, f.workspace, DefaultOnlineBackupOptions(), hooks)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer prepared.Close()
+	summary := prepared.Report.Summary
+	if !prepared.Report.Complete || summary.Attempts != 2 || summary.Attachments != 2 || summary.AttachmentsMissing != 1 || summary.AttachmentsOrphaned != 256 {
+		t.Fatalf("unexpected attachment summary %+v", summary)
+	}
+	var count int
+	if err := f.db.QueryRow("SELECT COUNT(*) FROM attachments").Scan(&count); err != nil || count != 259 {
+		t.Fatalf("live attachments changed, count=%d err=%v", count, err)
+	}
+	database := filepath.Join(prepared.Path, "data", "blue-mail.db")
+	data, err := os.ReadFile(database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest := sha256.Sum256(data)
+	for _, item := range prepared.Report.Files {
+		if item.Kind == "database" && (item.SHA256 != hex.EncodeToString(digest[:]) || item.Bytes != int64(len(data))) {
+			t.Fatal("database changed after recording the snapshot digest")
+		}
+	}
+	db, err := sql.Open("sqlite", database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	checkBackupRestoreReferences(t, db, prepared.Report)
+}
+
+func TestPrepareOnlineBackupAttachmentNativeRestore(t *testing.T) {
+	for _, driver := range []string{databaseDriverPostgres, databaseDriverMySQL} {
+		t.Run(driver, func(t *testing.T) {
+			a := labelFixture(t, driver)
+			cfg := *a.config()
+			cfg.DataDir, cfg.MaildirRoot = t.TempDir(), t.TempDir()
+			raw := filepath.Join(cfg.MaildirRoot, "example.test", "a", "Maildir", "new", "original")
+			dir := filepath.Join(cfg.DataDir, "attachments", "m")
+			for _, name := range []string{raw, filepath.Join(dir, "present_file")} {
+				if err := os.MkdirAll(filepath.Dir(name), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(name, []byte("mail"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := a.db.Exec("UPDATE domains SET status='disabled'"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := a.db.Exec("UPDATE messages SET raw_path=? WHERE id='m'", raw); err != nil {
+				t.Fatal(err)
+			}
+			for _, id := range []string{"missing", "present"} {
+				if _, err := a.db.Exec("INSERT INTO attachments(id,message_id,filename,content_type,size_bytes,storage_path,created_at) VALUES(?,'m','file','text/plain',4,?,'')", id, filepath.Join(dir, id+"_file")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			prepared, err := PrepareOnlineBackup(t.Context(), cfg, privateBackupTestDir(t), DefaultOnlineBackupOptions())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer prepared.Close()
+			if s := prepared.Report.Summary; !prepared.Report.Complete || s.Attachments != 1 || s.AttachmentsMissing != 1 {
+				t.Fatalf("unexpected attachment summary %+v", s)
+			}
+			var count int
+			if err := a.db.QueryRow("SELECT COUNT(*) FROM attachments").Scan(&count); err != nil || count != 2 {
+				t.Fatal("live attachments changed", count, err)
+			}
+			dst := labelTestDatabase(t, driver)
+			path := filepath.Join(prepared.Path, "data", "blue-mail-native.jsonl")
+			if _, _, err := restoreNativeDatabaseRows(t.Context(), *dst.config(), path, 1<<25); err != nil {
+				t.Fatal(err)
+			}
+			checkBackupRestoreReferences(t, dst.db, prepared.Report)
+		})
+	}
+}
+
+func checkBackupRestoreReferences(t *testing.T, db *sql.DB, report OnlineBackupReport) {
+	t.Helper()
+	ctx := t.Context()
+	var files []backup.ReferenceFile
+	for _, item := range report.Files {
+		files = append(files, backup.ReferenceFile{Kind: item.Kind, MessageID: item.MessageID, AttachmentID: item.AttachmentID, Destination: item.Destination, Bytes: item.Bytes})
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	for _, mapped := range []bool{false, true} {
+		if _, err := backup.MapRestoreReferences(ctx, tx, files, report.Sources.Data, report.Sources.Mail, "/new/data", "/new/mail", mapped, 100); err != nil {
+			t.Fatalf("complete backup failed restore reference check (mapped=%v): %v", mapped, err)
+		}
+	}
+}
+
+func TestPrepareOnlineBackupAttachmentSizeMismatch(t *testing.T) {
+	f := snapshotFixture(t)
+	name := filepath.Join(f.cfg.DataDir, "attachments", "msg_received", "short_file")
+	if err := os.MkdirAll(filepath.Dir(name), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(name, []byte("abc"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.Exec(`INSERT INTO attachments(id,message_id,storage_path,size_bytes) VALUES('short','msg_received',?,4)`, name); err != nil {
+		t.Fatal(err)
+	}
+	opts := DefaultOnlineBackupOptions()
+	opts.Attempts = 2
+	prepared, err := PrepareOnlineBackup(t.Context(), f.cfg, f.workspace, opts)
+	if prepared != nil || !errors.Is(err, online.ErrSourceChanged) {
+		t.Fatalf("expected size mismatch to prevent publication, got prepared=%t err=%v", prepared != nil, err)
+	}
+	if entries, err := os.ReadDir(f.workspace); err != nil || len(entries) != 0 {
+		t.Fatal("incomplete snapshot retained", err)
 	}
 }
 

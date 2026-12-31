@@ -706,7 +706,7 @@ func (a *App) submitSMTPBytes(ctx context.Context, user *User, mb *Mailbox, mail
 		}
 	}
 	// #13/#38：同一 Message-ID 的重投只能是「同一封信」。新增收件人时，本地侧会
-	// 绕过额度投递、外部侧会被静默丢弃却回 250；两者都不可接受，直接 554 让
+	// 跳过额度投递、外部侧会被静默丢弃却回 250；两者都不可接受，直接 554 让
 	// 客户端换新的 Message-ID。只在按去重处理（上一轮已投递/仍在队列）时检查：
 	// 上一轮失败/取消后改收件人重发会刷新 Sent 副本并重新入队、重新计费，属合法路径。
 	if duplicateSubmission {
@@ -897,7 +897,7 @@ func (a *App) prepareSubmittedMessage(ctx context.Context, user *User, raw []byt
 	header.Del("Bcc")
 	header.Del("Resent-Bcc")
 	// 显示名也换成邮箱/域名上的名字：客户端写什么就发什么，等于允许
-	// 「From: PayPal Security <me@example.com>」这种伪造，而落库的
+	// 「From: PayPal Security <me@example.com>」这种来源异常，而落库的
 	// msg.FromName 用的是真名，收件人看到的和 Sent 里存的、审计记的三份不一致。
 	header.Set("From", formatAddressHeader(fromName, authAddress))
 	prepared := serializeMessage(header, body)
@@ -912,7 +912,7 @@ func (a *App) prepareSubmittedMessage(ctx context.Context, user *User, raw []byt
 	if msg.MessageID == "" {
 		msg.MessageID = messageID
 	}
-	// SMTP 提交以前只受整封 35MB 限制，权限组的单附件/总附件额度完全绕过。
+	// SMTP 提交以前只受整封 35MB 限制，权限组的单附件/总附件额度完全跳过。
 	if err := validateAttachmentLimit(attachments, userLimits(user)); err != nil {
 		return nil, storedMessage{}, nil, smtpError(552, smtpserver.EnhancedCode{5, 3, 4}, "attachment limit exceeded")
 	}

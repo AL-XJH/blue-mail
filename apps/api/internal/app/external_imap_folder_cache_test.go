@@ -255,7 +255,7 @@ func BenchmarkExternalIMAPAllMailCounts(b *testing.B) {
 			}
 			calls.Store(0)
 			for b.Loop() {
-				total, unread, err := a.externalIMAPAllMailCounts(b.Context(), account)
+				total, unread, err := a.externalIMAPAllMailCounts(b.Context(), account, nil)
 				if err != nil || total != wantTotal || unread != wantUnread {
 					b.Fatalf("total=%d unread=%d err=%v", total, unread, err)
 				}
@@ -269,7 +269,10 @@ func TestExternalIMAPAllMailCountIndex(t *testing.T) {
 	a := newTestApp(t)
 	stopTestWorkers(a)
 	_, account := seedExternalIMAPUIDBatch(t, a, 2)
-	where, args := a.externalIMAPAllMailScope(t.Context(), account)
+	where, args, err := a.externalIMAPAllMailScope(t.Context(), account, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	rows, err := a.db.Query("EXPLAIN QUERY PLAN "+externalIMAPAllMailCountSQL+where, append([]any{account.ID}, args...)...)
 	if err != nil {
 		t.Fatal(err)

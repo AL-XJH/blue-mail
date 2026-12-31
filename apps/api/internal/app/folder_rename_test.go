@@ -2,13 +2,106 @@ package app
 
 import (
 	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 )
+
+func TestRenameMailFolderExternalDatabases(t *testing.T) {
+	for _, driver := range []string{databaseDriverPostgres, databaseDriverMySQL} {
+		t.Run(driver, func(t *testing.T) {
+			a := labelFixture(t, driver)
+			root := t.TempDir()
+			a.updateConfig(func(cfg *Config) { cfg.MaildirRoot = root })
+			rename := func(t *testing.T, id, name string, want int) MailFolder {
+				t.Helper()
+				r := adminMutationRequest(&User{ID: "u"}, "/api/mail/folders/"+id+"?mailboxId=a", jsonEncode(map[string]string{"name": name}))
+				w := httptest.NewRecorder()
+				a.handleRenameMailFolder(w, withChiParam(r, "id", id))
+				if w.Code != want {
+					t.Fatalf("rename to %q: HTTP %d, want %d", name, w.Code, want)
+				}
+				var got MailFolder
+				if want == http.StatusOK {
+					if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || got.ID != id || got.Name != name || got.Role != strings.ToLower(name) {
+						t.Fatalf("renamed folder: %+v, err=%v", got, err)
+					}
+				}
+				return got
+			}
+			t.Run("empty", func(t *testing.T) {
+				ctx := t.Context()
+				id, err := a.ensureFolder(ctx, "a", "Work")
+				if err != nil {
+					t.Fatal(err)
+				}
+				first := rename(t, id, "Team", http.StatusOK)
+				again := rename(t, id, "Team", http.StatusOK)
+				if first.TotalCount != 0 || first.HighestModSeq != 2 || again.HighestModSeq != 3 {
+					t.Fatalf("empty folder: first=%+v again=%+v", first, again)
+				}
+				// 仍持有旧名称的请求无论是否改名，都不能命中已更名的行。
+				tx, err := a.db.BeginTx(ctx, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer tx.Rollback()
+				for _, name := range []string{"Work", "Other"} {
+					if err := renameMailFolderRow(ctx, tx, driver, id, "a", "Work", "work", name); !errors.Is(err, sql.ErrNoRows) {
+						t.Fatalf("stale rename to %q: %v", name, err)
+					}
+				}
+			})
+			t.Run("maildir", func(t *testing.T) {
+				ctx := t.Context()
+				id, err := a.ensureFolder(ctx, "a", "项目")
+				if err != nil {
+					t.Fatal(err)
+				}
+				base := filepath.Join(root, "example.test", "a", "Maildir")
+				path := func(name string) string { return filepath.Join(base, "."+name, "cur", "原文:2,S") }
+				old := path("项目")
+				if err := os.MkdirAll(filepath.Dir(old), 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(old, []byte("raw"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				msg, err := a.insertMessage(ctx, storedMessage{MailboxID: "a", FolderID: id, MessageUID: "rename", RawPath: old}, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				// 目标路径已被另一封邮件占用，目录移动后数据库更新必须整体回滚。
+				if _, err := a.db.Exec("UPDATE messages SET raw_path=? WHERE id='m'", path("Blocked")); err != nil {
+					t.Fatal(err)
+				}
+				rename(t, id, "Blocked", http.StatusInternalServerError)
+				f, err := a.folderByID(ctx, id, "a")
+				if err != nil || f.Name != "项目" || f.HighestModSeq != 2 || trackedRawPath(t, a, msg) != old {
+					t.Fatalf("folder after rollback: %+v, err=%v", f, err)
+				}
+				if _, err := os.Stat(old); err != nil {
+					t.Fatal(err)
+				}
+				got := rename(t, id, "新 Project", http.StatusOK)
+				want := path(got.Name)
+				if got.TotalCount != 1 || got.HighestModSeq != 3 || trackedRawPath(t, a, msg) != want || trackedRawPath(t, a, "m") != path("Blocked") {
+					t.Fatalf("folder or paths after rename: %+v", got)
+				}
+				if data, err := os.ReadFile(want); err != nil || string(data) != "raw" {
+					t.Fatalf("renamed file: %q, err=%v", data, err)
+				}
+			})
+		})
+	}
+}
 
 // 自定义文件夹重命名必须同时改 Maildir 目录、folders.name 和 messages.raw_path。
 // 只改数据库的话，IMAP 客户端仍看到旧目录，下一轮扫描会把旧文件重新认领回来。

@@ -1,3 +1,4 @@
+import { singleLineContactName } from "./contact-vcard"
 import { contactProblems, type ContactDraft } from "./profile-contact-input"
 
 // 读取 Blue Mail 导出的 UTF-8 文本名片。未知字段（包括照片和外部 URL）不参与导入。
@@ -34,7 +35,7 @@ export async function readContactFile(file: File) {
       const email = (card.get("EMAIL") ?? "").trim().toLowerCase()
       const draft = {
         email,
-        name: card.get("FN")?.trim() || email,
+        name: singleLineContactName(card.get("FN") ?? "").trim() || email,
         note: card.get("NOTE")?.trim() ?? "",
       }
       if (

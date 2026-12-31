@@ -21,6 +21,8 @@ const (
 	externalAllowedSendersTable      = "allowed_senders"
 	externalIMAPPendingFetchesTable  = "external_imap_pending_fetches"
 	externalIMAPFolderSnapshotsTable = "external_imap_folder_snapshots"
+	externalIMAPAccountOrderTable    = "external_imap_account_order"
+	externalIMAPFolderOrderTable     = "external_imap_folder_order"
 )
 
 var externalAdditiveTables = []struct {
@@ -31,6 +33,36 @@ var externalAdditiveTables = []struct {
 	{externalAllowedSendersTable, externalAllowedSendersDDL},
 	{externalIMAPPendingFetchesTable, externalIMAPPendingFetchesDDL},
 	{externalIMAPFolderSnapshotsTable, externalIMAPFolderSnapshotsDDL},
+	{externalIMAPAccountOrderTable, externalIMAPAccountOrderDDL},
+	{externalIMAPFolderOrderTable, externalIMAPFolderOrderDDL},
+}
+
+func externalIMAPAccountOrderDDL(driver string) string {
+	statement := `CREATE TABLE IF NOT EXISTS external_imap_account_order (
+			user_id VARCHAR(64) NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			account_id VARCHAR(64) NOT NULL REFERENCES external_imap_accounts(id) ON DELETE CASCADE,
+			position INTEGER NOT NULL DEFAULT 0,
+			created_at VARCHAR(35) NOT NULL,
+			PRIMARY KEY(user_id,account_id)
+		)`
+	if driver == databaseDriverMySQL {
+		return postgresTableToMySQL(statement)
+	}
+	return statement
+}
+
+func externalIMAPFolderOrderDDL(driver string) string {
+	statement := `CREATE TABLE IF NOT EXISTS external_imap_folder_order (
+			account_id VARCHAR(64) NOT NULL REFERENCES external_imap_accounts(id) ON DELETE CASCADE,
+			remote_folder VARCHAR(255) NOT NULL,
+			position INTEGER NOT NULL DEFAULT 0,
+			created_at VARCHAR(35) NOT NULL,
+			PRIMARY KEY(account_id,remote_folder)
+		)`
+	if driver == databaseDriverMySQL {
+		return postgresTableToMySQL(statement)
+	}
+	return statement
 }
 
 func externalIMAPPendingFetchesDDL(driver string) string {

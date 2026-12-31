@@ -13,6 +13,7 @@ import {
   Forward,
   History,
   Languages,
+  Mail,
   MailCheck,
   MailX,
   Paperclip,
@@ -41,6 +42,7 @@ import {
   DetailSkeleton,
   MailEmptyState,
   MailReader,
+  MailReaderNavigation,
   MailReaderScrollArea,
 } from "@/components/mail-list-parts"
 import { SenderAvatar } from "@/components/sender-avatar"
@@ -199,7 +201,7 @@ export function CompactMessageDetail({
   labelPending,
   previousMessage,
   nextMessage,
-  nextUnreadButton,
+  nextUnread,
   onBack,
   onSelect,
   onStar,
@@ -239,7 +241,7 @@ export function CompactMessageDetail({
   labelPending: boolean
   previousMessage?: MailMessage
   nextMessage?: MailMessage
-  nextUnreadButton?: React.ReactNode
+  nextUnread?: MailMessage
   onBack: () => void
   onSelect: (id: string | null, message?: MailMessage) => void
   onStar?: (message: MailMessage) => void
@@ -311,25 +313,13 @@ export function CompactMessageDetail({
           <div className="min-w-0 flex-1 truncate text-sm font-semibold">
             {selected?.subject || uiText("邮件详情")}
           </div>
-          <Button
-            variant="ghost"
-            size="icon"
-            disabled={!previousMessage}
-            onClick={() => previousMessage && onSelect(previousMessage.id, previousMessage)}
-            aria-label={uiText("上一封")}
-          >
-            <ArrowLeft className="h-4 w-4" />
-          </Button>
-          <Button
-            variant="ghost"
-            size="icon"
-            disabled={!nextMessage}
-            onClick={() => nextMessage && onSelect(nextMessage.id, nextMessage)}
-            aria-label={uiText("下一封")}
-          >
-            <ArrowLeft className="h-4 w-4 rotate-180" />
-          </Button>
-          {nextUnreadButton}
+          <MailReaderNavigation
+            layout="mobile"
+            previousMessage={previousMessage}
+            nextMessage={nextMessage}
+            nextUnread={nextUnread}
+            onSelect={onSelect}
+          />
           {selected && (hasHeaderActions || (selected.folder !== "Drafts" && onStar)) && (
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
@@ -535,32 +525,20 @@ export function CompactMessageDetail({
               </Button>
             )}
           </div>
-          <div className="ml-auto flex items-center gap-1 rounded-lg bg-muted/60 text-muted-foreground">
-            <Button
-              variant="ghost"
-              size="sm"
-              disabled={!previousMessage}
-              onClick={() => previousMessage && onSelect(previousMessage.id, previousMessage)}
-            >
-              {uiText("上一封")}
-            </Button>
-            <Button
-              variant="ghost"
-              size="sm"
-              disabled={!nextMessage}
-              onClick={() => nextMessage && onSelect(nextMessage.id, nextMessage)}
-            >
-              {uiText("下一封")}
-            </Button>
-            {nextUnreadButton}
-          </div>
+          <MailReaderNavigation
+            layout="tablet"
+            previousMessage={previousMessage}
+            nextMessage={nextMessage}
+            nextUnread={nextUnread}
+            onSelect={onSelect}
+          />
         </div>
       </div>
       {loading && <DetailSkeleton compact />}
       {failure}
       {!loading && !selected && !failure && (
         <div className="grid flex-1 place-items-center">
-          <MailEmptyState text={uiText("邮件不存在")} icon={<MailX className="size-6" />} />
+          <MailEmptyState text={uiText("无法打开邮件")} icon={<MailX className="size-6" />} />
         </div>
       )}
       {selected && (
@@ -655,12 +633,12 @@ function ThreadMessages({
     const { count, next } = threadUnread(threadMessages, selectedId)
     return (
       <div className="mb-5 min-w-0 rounded-xl border border-border/80 bg-muted/30 p-1">
-        <div className="flex flex-wrap items-center justify-between gap-x-1">
+        <div className="flex flex-wrap items-center justify-between gap-1.5 @4xl/reader:gap-2">
           <Button
             type="button"
             variant="ghost"
             size="sm"
-            className="flex-1 justify-start px-2 text-xs text-muted-foreground"
+            className="max-w-full flex-auto justify-start px-2 text-muted-foreground"
             aria-controls={listId}
             aria-expanded={expanded}
             onClick={() => {
@@ -669,18 +647,19 @@ function ThreadMessages({
             }}
           >
             <ChevronDown className={cn("size-4", !expanded && "-rotate-90")} />
-            {uiText("同会话邮件 ({0})", [threadMessages.length])}
+            <span className="truncate">{uiText("同会话邮件 ({0})", [threadMessages.length])}</span>
           </Button>
           {next && (
             <Button
               type="button"
-              variant="link"
+              variant="outline"
               size="sm"
-              className="h-8 px-2 text-xs text-brand-strong"
+              className="max-w-full"
               title={uiText("本会话下一封未读 · {0}", [next.subject || uiText("(无主题)")])}
               onClick={() => select.current(next.id, next)}
             >
-              {uiText("下一封未读（{0}）", [count])}
+              <Mail />
+              <span className="truncate">{uiText("下一封未读（{0}）", [count])}</span>
             </Button>
           )}
         </div>
@@ -932,6 +911,8 @@ const MailTranslationView = React.memo(function MailTranslationView({
   const [translatedHtml, setTranslatedHtml] = React.useState("")
   const [translatedProvider, setTranslatedProvider] = React.useState<"ai" | "builtin" | "">("")
   const [showTranslated, setShowTranslated] = React.useState(false)
+  // 本视图按账号、邮件、语言和正文版本隔离。切换译文会重建框架，原文的放行选择留在这里。
+  const [originalImagesAllowed, setOriginalImagesAllowed] = React.useState(false)
   const [truncated, setTruncated] = React.useState(false)
   const targetLanguage = normalizeTranslationLanguage(language)
   // 判断用「界面上真正显示的那份正文」：有 HTML 就以 HTML 为准，
@@ -1047,6 +1028,11 @@ const MailTranslationView = React.memo(function MailTranslationView({
   return (
     <MailHtmlFrame
       key={translated ? `${id}:translated` : id}
+      remoteImageConsent={
+        translated
+          ? undefined
+          : { allowed: originalImagesAllowed, allow: () => setOriginalImagesAllowed(true) }
+      }
       onComposeTo={onComposeTo}
       onFindOpenChange={(open) => {
         findingOriginal.current = open
@@ -1109,7 +1095,7 @@ function ReaderAddress({
   )
 }
 
-// 星标、标签和列表勾选不影响收件人。按原始地址数组复用解析结果和展开状态。
+// 只在同一封邮件内复用收件人的展开状态，切换到已缓存的邮件也要重新折叠。
 const MessageRecipients = React.memo(function MessageRecipients({
   to: rawTo,
   cc: rawCc,
@@ -1245,6 +1231,7 @@ const MessageMetaPanel = React.memo(function MessageMetaPanel({
         )}
         <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs leading-5">
           <MessageRecipients
+            key={mailMessageKey(message.id, message.externalAccountId)}
             onComposeTo={onComposeTo}
             to={message.to}
             cc={message.cc}

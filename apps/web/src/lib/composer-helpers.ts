@@ -7,6 +7,8 @@ import {
   type ComposerValue,
 } from "@/components/mail-content"
 import type { InsertDialogState } from "@/components/mail-composer-parts"
+import type { ComposeDraft } from "./compose-types"
+import { quotedHtmlText } from "./mail-html-text"
 
 export const composerFontOptions = [
   "Arial",
@@ -70,6 +72,14 @@ export const composerEmojiOptions = [
 export const composerMenuItemClass =
   "min-h-9 rounded-lg px-3 text-sm transition-colors data-[highlighted]:bg-primary/10 data-[highlighted]:font-semibold data-[highlighted]:text-foreground hover:bg-primary/10 hover:font-semibold hover:text-foreground"
 
+const fontAliases: Record<string, string> = {
+  helvetica: "Arial",
+  "helvetica neue": "Arial",
+  times: "Times New Roman",
+  courier: "Courier New",
+  msyh: "Microsoft YaHei",
+}
+
 export function normalizeFontName(value: string) {
   const cleaned = value.replace(/["']/g, "").split(",")[0]?.trim() || ""
   if (!cleaned || cleaned === "默认字体") return ""
@@ -77,15 +87,8 @@ export function normalizeFontName(value: string) {
   const lower = cleaned.toLowerCase()
   const exact = composerFontOptions.find((font) => font.toLowerCase() === lower)
   if (exact) return exact
-  // 只接受明确的别名，避免 Arial Black 被当成 Arial、"new" 被当成 Courier New。
-  const aliases: Record<string, string> = {
-    helvetica: "Arial",
-    "helvetica neue": "Arial",
-    times: "Times New Roman",
-    courier: "Courier New",
-    msyh: "Microsoft YaHei",
-  }
-  return aliases[lower] || ""
+  // 只接受完整别名，粘贴或草稿中的 Constructor 等字体名不能命中原型属性。
+  return Object.hasOwn(fontAliases, lower) ? fontAliases[lower] : ""
 }
 
 export function normalizeFontSize(value: string) {
@@ -168,9 +171,8 @@ const QUOTED_MAIL_HEADER_RE =
  * 把「原始邮件」引用块从正文 HTML 里拆出来。
  *
  * 富文本编辑器（tiptap）的 schema 里没有 table/style，newsletter 那种表格排版的
- * 正文一旦放进编辑器就会被压成单列、颜色和列宽全丢。所以引用块干脆不进编辑器：
- * 自己写的正文照常编辑，引用块用只读 iframe 原样渲染，发信时再把原始 HTML
- * 原封不动拼回去。
+ * 正文一旦放进编辑器就会被压成单列、颜色和列宽全丢。文末原信单独用
+ * 只读 iframe 渲染，发信时再把原始 HTML 拼回去。
  */
 function isQuotedMailHeader(text: string | null | undefined) {
   return QUOTED_MAIL_HEADER_RE.test(text || "")
@@ -180,40 +182,75 @@ function isQuotedMailHeader(text: string | null | undefined) {
 const QUOTED_HEADER_MAX_SIBLINGS = 4
 const QUOTED_HEADER_MAX_TEXT_LENGTH = 200
 
+// 只跳过排版空白和注释。previousElementSibling 会越过没有段落标签的答复。
+function previousContent(node: ChildNode | null) {
+  while (
+    node &&
+    (node.nodeType === Node.COMMENT_NODE ||
+      (node.nodeType === Node.TEXT_NODE && !node.textContent?.trim()))
+  )
+    node = node.previousSibling
+  return node
+}
+
 /**
  * Outlook 等客户端把「原始邮件」抬头放在 blockquote 前面的同级节点里，
  * 这里向前找抬头，找到后把抬头到引用块之间的节点一并算作引用。
  */
-function quotedHeaderSiblings(quote: Element) {
+export function quotedHeaderSiblings(quote: Element) {
+  if (isQuotedMailHeader(quote.textContent)) return []
   const siblings: Element[] = []
-  let sibling = quote.previousElementSibling
-  for (let depth = 0; sibling && depth < QUOTED_HEADER_MAX_SIBLINGS; depth += 1) {
+  let sibling = previousContent(quote.previousSibling)
+  while (sibling instanceof Element && siblings.length < QUOTED_HEADER_MAX_SIBLINGS) {
     // 前一个引用块说明这里已经是另一段引用，不能再往前吞并。
-    if (sibling.tagName === "BLOCKQUOTE") return []
+    if (sibling.tagName === "BLOCKQUOTE" || sibling.querySelector("blockquote")) return []
     siblings.unshift(sibling)
     const text = sibling.textContent || ""
     if (isQuotedMailHeader(text)) return siblings
     // 抬头通常只有几行 From/Sent 信息，大段文字视为正常正文。
     if (text.trim().length > QUOTED_HEADER_MAX_TEXT_LENGTH) return []
-    sibling = sibling.previousElementSibling
+    sibling = previousContent(sibling.previousSibling)
   }
   return []
 }
 
-/** textContent 会把块级节点直接拼在一起，先补上换行再作为纯文本引用。 */
-function quotedBlockText(root: Element) {
-  const clone = root.cloneNode(true) as Element
-  clone.querySelectorAll("br").forEach((br) => br.replaceWith("\n"))
-  clone
-    .querySelectorAll("p, div, li, tr, td, th, table, blockquote, h1, h2, h3, h4, h5, h6")
-    .forEach((block) => block.append("\n"))
-  return (clone.textContent || "")
-    .replace(/[ \t]+\n/g, "\n")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim()
+// 只读区会在保存时拼到正文末尾。沿最末层容器找到连续的引用和抬头，
+// 遇到答复就停止，穿插在答复中的引用由编辑器按原顺序保留。
+function trailingQuotedNodes(body: HTMLElement) {
+  let node = previousContent(body.lastChild)
+  while (node instanceof Element && node.tagName !== "BLOCKQUOTE") {
+    node = previousContent(node.lastChild)
+  }
+  const nodes: Element[] = []
+  while (node instanceof Element && node.tagName === "BLOCKQUOTE") {
+    nodes.push(node, ...quotedHeaderSiblings(node).reverse())
+    node = previousContent(nodes[nodes.length - 1].previousSibling)
+  }
+  return nodes.reverse()
 }
 
-export function splitQuotedComposerHtml(html: string): {
+// 重开时服务器只返回完整正文。仅复用本应用生成的单个尾部引用，
+// 要求两种格式的抬头一致，且后面每一行都带引用标记。
+function savedQuoteText(nodes: Element[], text?: string) {
+  if (!text || nodes.length !== 1) return
+  const quote = nodes[0]
+  if (quote.tagName !== "BLOCKQUOTE" || quote !== quote.ownerDocument.body.lastChild) return
+  const heading = quote.firstElementChild
+  if (heading?.tagName !== "P" || !isQuotedMailHeader(heading.textContent)) return
+  const header = Array.from(heading.childNodes, (node) =>
+    node.nodeName === "BR" ? "\n" : node.textContent
+  ).join("")
+  const plain = text.replace(/\r\n/g, "\n")
+  const start = plain.lastIndexOf(`${header}\n\n> `)
+  if (start < 0 || (start > 0 && plain.slice(start - 2, start) !== "\n\n")) return
+  if (/\n(?!> )/.test(plain.slice(start + header.length + 2))) return
+  return plain.slice(start)
+}
+
+export function splitQuotedComposerHtml(
+  html: string,
+  source?: Pick<ComposeDraft, "text" | "quotedText">
+): {
   html: string
   quotedHtml: string
   quotedText: string
@@ -223,29 +260,13 @@ export function splitQuotedComposerHtml(html: string): {
     return { html: raw, quotedHtml: "", quotedText: "" }
   }
   const doc = new DOMParser().parseFromString(`<body>${raw}</body>`, "text/html")
-  // 应用自己只生成一个引用块，但导入的草稿可能有多个；全部拆出来，
-  // 否则剩下的引用块会进入 tiptap 被重新解析变形。
-  const quotedNodes: Element[] = []
-  const seenNodes = new Set<Element>()
-  const addQuotedNode = (node: Element) => {
-    if (seenNodes.has(node)) return
-    seenNodes.add(node)
-    quotedNodes.push(node)
-  }
-  doc.body.querySelectorAll("blockquote").forEach((quote) => {
-    if (quote.parentElement?.closest("blockquote")) return
-    if (isQuotedMailHeader(quote.textContent)) {
-      addQuotedNode(quote)
-      return
-    }
-    const headerSiblings = quotedHeaderSiblings(quote)
-    headerSiblings.forEach(addQuotedNode)
-    // 找不到可确认的抬头时仍单独拆出引用块，避免它进入 tiptap 被静默降级。
-    addQuotedNode(quote)
-  })
+  const quotedNodes = trailingQuotedNodes(doc.body)
   if (!quotedNodes.length) return { html: raw, quotedHtml: "", quotedText: "" }
   const quotedHtml = quotedNodes.map((node) => node.outerHTML).join("")
-  const quotedText = quotedNodes.map(quotedBlockText).filter(Boolean).join("\n\n")
+  const quotedText =
+    source?.quotedText ??
+    savedQuoteText(quotedNodes, source?.text) ??
+    quotedNodes.map(quotedHtmlText).filter(Boolean).join("\n\n")
   quotedNodes.forEach((node) => node.remove())
   return { html: doc.body.innerHTML, quotedHtml, quotedText }
 }

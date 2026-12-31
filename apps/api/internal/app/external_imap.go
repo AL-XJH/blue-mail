@@ -92,6 +92,8 @@ type externalIMAPRemoteFolder struct {
 	UnreadCount int    `json:"unreadCount,omitempty"`
 	TotalCount  int    `json:"totalCount,omitempty"`
 	UIDValidity uint32 `json:"uidValidity,omitempty"`
+	oldName     string // LIST OLDNAME 仅用于本次对账，不写入快照或接口。
+	deferSync   bool   // 目录可能由旧镜像改名而来，待下一轮确认后再导入。
 }
 
 type externalIMAPRemoteMessage struct {
@@ -494,7 +496,7 @@ func (a *App) handleUpdateExternalIMAPAccount(w http.ResponseWriter, r *http.Req
 func (a *App) handleDeleteExternalIMAPAccount(w http.ResponseWriter, r *http.Request) {
 	user := currentUser(r)
 	accountID := chi.URLParam(r, "id")
-	// 先校验归属再尝试加锁，避免通过冲突状态泄露其他账号的同步情况。
+	// 先校验归属再尝试加锁，避免通过冲突状态暴露其他账号的同步情况。
 	if _, err := a.externalIMAPAccountForUser(r.Context(), user.ID, accountID); err != nil {
 		respondError(w, http.StatusNotFound, "external account not found")
 		return
@@ -865,8 +867,8 @@ func (a *App) handleStartExternalIMAPOAuth(w http.ResponseWriter, r *http.Reques
 		a.respondExternalIMAPCipherError(w, err)
 		return
 	}
-	// 把 nonce 绑到发起请求的浏览器：否则攻击者可以把自己的 state 链接发给
-	// 受害者，受害者授权后 Gmail token 会落到攻击者账号下。
+	// 把 nonce 绑到发起请求的浏览器：否则外部调用方可以把自己的 state 链接发给
+	// 另一方，另一方授权后 Gmail token 会落到外部调用方账号下。
 	http.SetCookie(w, &http.Cookie{
 		Name:     externalIMAPOAuthNonceCookie,
 		Value:    state.Nonce,
@@ -1207,7 +1209,7 @@ func (a *App) handleExternalIMAPFolders(w http.ResponseWriter, r *http.Request) 
 	}
 	allMailTotal, allMailUnread := 0, 0
 	if needAllMail {
-		allMailTotal, allMailUnread, err = a.externalIMAPAllMailCounts(r.Context(), account)
+		allMailTotal, allMailUnread, err = a.externalIMAPAllMailCounts(r.Context(), account, folders)
 		if err != nil {
 			respondError(w, http.StatusInternalServerError, "failed to count external messages")
 			return
@@ -1297,21 +1299,30 @@ func (a *App) externalIMAPMirrorFolderCounts(ctx context.Context, account extern
 }
 
 // 计数和列表共用邮箱归属、系统文件夹和镜像文件夹的过滤条件。
-func (a *App) externalIMAPAllMailScope(ctx context.Context, account externalIMAPAccountRecord) (string, []any) {
+func (a *App) externalIMAPAllMailScope(ctx context.Context, account externalIMAPAccountRecord, folders []externalIMAPRemoteFolder) (string, []any, error) {
+	excluded, err := a.externalIMAPFolderExclusions(ctx, account.ID, folders)
+	if err != nil {
+		return "", nil, err
+	}
 	where := `m.mailbox_id=? AND m.folder_id NOT IN (SELECT id FROM folders WHERE mailbox_id=? AND lower(name) IN ('trash','spam'))`
 	args := []any{account.MailboxID, account.MailboxID}
-	for _, id := range a.externalIMAPExcludedFolderIDs(ctx, account.ID) {
-		where += ` AND m.folder_id<>?`
-		args = append(args, id)
+	for id, skip := range excluded {
+		if skip {
+			where += ` AND m.folder_id<>?`
+			args = append(args, id)
+		}
 	}
-	return where, args
+	return where, args, nil
 }
 
 // 列表沿邮件时间索引分页，逐条确认映射即可，避免每页读取整份映射。
-func (a *App) externalIMAPAllMailWhere(ctx context.Context, account externalIMAPAccountRecord) (string, []any) {
-	where, args := a.externalIMAPAllMailScope(ctx, account)
+func (a *App) externalIMAPAllMailWhere(ctx context.Context, account externalIMAPAccountRecord, folders []externalIMAPRemoteFolder) (string, []any, error) {
+	where, args, err := a.externalIMAPAllMailScope(ctx, account, folders)
+	if err != nil {
+		return "", nil, err
+	}
 	where += ` AND EXISTS (SELECT 1 FROM external_imap_messages em WHERE em.local_message_id=m.id AND em.account_id=? AND em.local_message_id<>'')`
-	return where, append(args, account.ID)
+	return where, append(args, account.ID), nil
 }
 
 // 侧栏统计从当前账号的映射开始，避免遍历同一邮箱里的其他邮件。
@@ -1320,10 +1331,13 @@ const externalIMAPAllMailCountSQL = `SELECT COUNT(*),COUNT(CASE WHEN m.is_read=0
  FROM (SELECT DISTINCT local_message_id FROM external_imap_messages WHERE account_id=? AND local_message_id<>'') em
  CROSS JOIN messages m WHERE m.id=em.local_message_id AND `
 
-func (a *App) externalIMAPAllMailCounts(ctx context.Context, account externalIMAPAccountRecord) (int, int, error) {
-	where, args := a.externalIMAPAllMailScope(ctx, account)
+func (a *App) externalIMAPAllMailCounts(ctx context.Context, account externalIMAPAccountRecord, folders []externalIMAPRemoteFolder) (int, int, error) {
+	where, args, err := a.externalIMAPAllMailScope(ctx, account, folders)
+	if err != nil {
+		return 0, 0, err
+	}
 	var total, unread int
-	err := a.db.QueryRowContext(ctx, externalIMAPAllMailCountSQL+where, append([]any{account.ID}, args...)...).Scan(&total, &unread)
+	err = a.db.QueryRowContext(ctx, externalIMAPAllMailCountSQL+where, append([]any{account.ID}, args...)...).Scan(&total, &unread)
 	return total, unread, err
 }
 
@@ -1350,11 +1364,13 @@ func (a *App) handleExternalIMAPMessages(w http.ResponseWriter, r *http.Request)
 		access := &mailboxReadAccess{Mailbox: &Mailbox{ID: account.MailboxID, UserID: account.UserID}, Owner: true}
 		// 「所有邮件」跨文件夹去重后，一封邮件只有一份本地副本，不能按 folder_id
 		// 过滤；但它也不该显示已经删进 Trash/Spam 的邮件。
-		if a.externalIMAPIsAllMailRemote(r.Context(), account.ID, folder) {
-			// 外部账号的回收站/垃圾邮件本地名是「外部 · Gmail · 已删除邮件」「… · 垃圾邮件」，
-			// 只按系统文件夹名 Trash/Spam 排除会让删进镜像文件夹的信继续出现在
-			// 「所有邮件」里（Gmail 自己的所有邮件不含这些）。按本账号的文件夹映射排除。
-			where, args := a.externalIMAPAllMailWhere(r.Context(), account)
+		folders, _, _ := a.externalIMAPFolderSnapshot(r.Context(), account.ID)
+		if externalIMAPSnapshotIsAllMail(folders, folder) {
+			where, args, err := a.externalIMAPAllMailWhere(r.Context(), account, folders)
+			if err != nil {
+				respondError(w, http.StatusInternalServerError, "failed to list external messages")
+				return
+			}
 			a.respondMailMessageListInternal(w, r, access, where, args, true, account.ID)
 			return
 		}
@@ -2418,31 +2434,42 @@ func (a *App) externalIMAPMoveTargetForMessage(ctx context.Context, mailboxID, m
 	return "", false
 }
 
-// externalIMAPExcludedFolderIDs 返回该账号镜像出来的回收站与垃圾邮件本地文件夹
-// id。「所有邮件」要像 Gmail 一样排除这两类；镜像文件夹名形如
-// 「外部 · Gmail · 已删除邮件」，只按系统名 Trash/Spam 过滤不够。
-// 直接读 folder_states，不依赖远端 LIST 快照（快照缺失时排除就失效了）。
-func (a *App) externalIMAPExcludedFolderIDs(ctx context.Context, accountID string) []string {
-	rows, err := a.db.QueryContext(ctx, `SELECT f.id,f.name FROM external_imap_folder_states fs
+// 「所有邮件」和「应用到已有邮件」都按当前镜像目录排除回收站和垃圾邮件。
+// LIST 角色按账号和远端原名关联，不能用翻译过的显示名或邮件的历史映射推断。
+func (a *App) externalIMAPFolderExclusions(ctx context.Context, accountID string, folders []externalIMAPRemoteFolder) (map[string]bool, error) {
+	roles := make(map[string]string, len(folders))
+	for _, folder := range folders {
+		roles[folder.Name] = folder.Role
+	}
+	rows, err := a.db.QueryContext(ctx, `SELECT f.id,f.name,fs.remote_folder FROM external_imap_folder_states fs
 		JOIN folders f ON f.id=fs.local_folder_id WHERE fs.account_id=?`, accountID)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	defer rows.Close()
-	ids := []string{}
+	excluded := make(map[string]bool)
 	for rows.Next() {
-		var id, name string
-		if err := rows.Scan(&id, &name); err != nil {
-			return ids
+		var id, name, remote string
+		if err := rows.Scan(&id, &name, &remote); err != nil {
+			return nil, err
 		}
-		if isTrashFolderName(name) || isSpamFolderName(name) {
-			ids = append(ids, id)
+		// 多个远端名可能翻译成同一个本地目录，不能因读取顺序而取消排除。
+		if excluded[id] {
+			continue
+		}
+		switch strings.ToLower(roles[remote]) {
+		case "trash", "spam", "junk":
+			excluded[id] = true
+		case "inbox", "sent", "drafts", "archive", "all":
+			// 只有镜像显示名可以被远端角色覆盖。旧库有时把本地系统
+			// Trash/Spam 也绑定到远端目录，仍需保留本地保护。
+			excluded[id] = !maildirFolderIsExternalMirror(name) && (isTrashFolderName(name) || isSpamFolderName(name))
+		default:
+			// 没有快照或服务端未声明特殊用途时，Role 也可能是普通目录名。
+			excluded[id] = isTrashFolderName(name) || isSpamFolderName(name)
 		}
 	}
-	if err := rows.Err(); err != nil {
-		a.log.Warn("excluded external folders read incompletely", "account", accountID, "error", err)
-	}
-	return ids
+	return excluded, rows.Err()
 }
 
 // externalIMAPFolderOrder 返回用户保存的文件夹顺序（按 position 升序）。
@@ -2738,12 +2765,10 @@ func (a *App) syncExternalIMAPAccount(ctx context.Context, accountID string) (Ex
 		return a.finishExternalIMAPRun(ctx, account, run, "failed", err)
 	}
 	defer client.Close()
-	folders, err := client.ListFolders(ctx)
+	folders, err := a.listExternalIMAPSyncFolders(ctx, account, client)
 	if err != nil {
 		return a.finishExternalIMAPRun(ctx, account, run, "failed", err)
 	}
-	a.saveExternalIMAPFolderSnapshot(ctx, account.ID, folders)
-	a.reconcileExternalIMAPFolders(ctx, account, folders)
 	// 客户端自己带命令级超时（响应 30s、字面量 5min、写 30s），但一次同步可能遍历
 	// 几十个文件夹，每轮都在超时内也可能跑很久。这里按 context 的 deadline 在文件夹之间
 	// 主动收手，别让 worker 的一个账号卡住整条定时链路。
@@ -2816,12 +2841,10 @@ func (a *App) syncExternalIMAPAccountFolder(ctx context.Context, accountID, fold
 		return a.finishExternalIMAPRun(ctx, account, run, "failed", err)
 	}
 	defer client.Close()
-	folders, err := client.ListFolders(ctx)
+	folders, err := a.listExternalIMAPSyncFolders(ctx, account, client)
 	if err != nil {
 		return a.finishExternalIMAPRun(ctx, account, run, "failed", err)
 	}
-	a.saveExternalIMAPFolderSnapshot(ctx, account.ID, folders)
-	a.reconcileExternalIMAPFolders(ctx, account, folders)
 	selected, found, ambiguous := selectExternalIMAPFolder(folders, folderName)
 	if ambiguous {
 		return a.finishExternalIMAPRun(ctx, account, run, "failed", errors.New("remote folder name is ambiguous; use its exact name"))
@@ -3120,7 +3143,7 @@ func (a *App) importExternalIMAPMessage(ctx context.Context, account externalIMA
 	stored.MailboxID = account.MailboxID
 	stored.FolderID = localFolderID
 	stored.RecipientAddr = account.Username
-	// 排序用 IMAP 的 InternalDate（真实到达时间），不要用发件人可伪造的 Date 头。
+	// 排序用 IMAP 的 InternalDate（真实到达时间），不要用发件人可来源不符的 Date 头。
 	// 统一转 UTC：分页游标和 after/before 都按 received_at 的字符串比较，
 	// 带 +08:00 的行会排在错误位置并让翻页跳过一整段时间。
 	if !item.ReceivedAt.IsZero() {
@@ -3457,6 +3480,9 @@ func checkExternalIMAPCursorWrite(res sql.Result) error {
 }
 
 func (a *App) syncExternalIMAPFolder(ctx context.Context, account externalIMAPAccountRecord, client externalIMAPClient, folder externalIMAPRemoteFolder) (int, int, int, error) {
+	if folder.deferSync {
+		return 0, 0, 0, errors.New("cannot confirm remote folder rename without UIDVALIDITY")
+	}
 	state, err := a.loadExternalIMAPFolderState(ctx, account.ID, folder.Name)
 	if err != nil {
 		a.log.Warn("failed to load external imap folder cursor; skipping folder", "account", account.ID, "folder", folder.Name, "error", err)
@@ -4817,7 +4843,7 @@ func (c *goExternalIMAPClient) ListFolders(ctx context.Context) ([]externalIMAPR
 		if strings.TrimSpace(item.Mailbox) == "" || mailboxHasNoSelect(item.Attrs) {
 			continue
 		}
-		f := externalIMAPRemoteFolder{Name: item.Mailbox, Role: externalIMAPFolderRoleFromAttrs(item.Attrs)}
+		f := externalIMAPRemoteFolder{Name: item.Mailbox, Role: externalIMAPFolderRoleFromAttrs(item.Attrs), oldName: item.OldName}
 		if f.Role == "" {
 			// Gmail 的垃圾邮件叫 [Gmail]/垃圾邮件，名字归一化认不出来；先剥前缀。
 			f.Role = normalizeExternalIMAPFolderName(externalIMAPStripFolderPrefix(item.Mailbox))
@@ -4858,7 +4884,7 @@ func (c *goExternalIMAPClient) ListFolders(ctx context.Context) ([]externalIMAPR
 		}
 	}
 	if len(folders) == 0 {
-		// 不能把空 LIST 伪造成只有 INBOX 的完整快照，否则对账会断开其余
+		// 不能把空 LIST 来源异常成只有 INBOX 的完整快照，否则对账会断开其余
 		// 镜像并删除待重试记录和墓碑。让调用方保留上一次快照并稍后重试。
 		return nil, errors.New("external imap LIST returned no selectable folders")
 	}
@@ -5950,10 +5976,8 @@ func (a *App) resetExternalIMAPAccount(ctx context.Context, accountID, userID st
 	return nil
 }
 
-// removeExternalMirrorMaildirDir 删掉某镜像文件夹对应的 Maildir++ 目录。
-// 只有文件夹行已经被删掉（没有邮件引用它）时才调用：残留目录会被
-// maildir 扫描当成客户端新建的文件夹重新采纳，账号删掉后侧栏仍挂着一个
-// 永远空着的「外部 · X · Y」。
+// 数据库只记录已入库的副本。客户端刚投递的邮件可能还在镜像或子目录中，
+// 删除镜像行后只能清理空目录，不能递归删除剩余文件。
 func (a *App) removeExternalMirrorMaildirDir(ctx context.Context, mailboxID, folderName string) {
 	root := strings.TrimSpace(a.config().MaildirRoot)
 	if root == "" || strings.TrimSpace(mailboxID) == "" || strings.TrimSpace(folderName) == "" {
@@ -5966,19 +5990,11 @@ func (a *App) removeExternalMirrorMaildirDir(ctx context.Context, mailboxID, fol
 	}
 	base := filepath.Join(root, mb.Domain, mb.LocalPart, "Maildir")
 	dir := maildirFolderPath(base, folderName)
-	// maildirFolderPath 对收件箱返回 base 本身；pathIsUnderRoot 会拒绝相等路径，
-	// 所以共享的邮箱根目录不可能被删。
-	if ok, err := pathIsUnderRoot(base, dir); err != nil || !ok {
+	if !a.removeEmptyMaildirDir(base, dir) {
+		a.log.Warn("keeping non-empty or inaccessible external mirror maildir directory", "mailbox", mailboxID, "folder", folderName)
 		return
 	}
-	if err := os.RemoveAll(dir); err != nil {
-		a.log.Warn("failed to remove external mirror maildir directory", "folder", folderName, "dir", dir, "error", err)
-		return
-	}
-	// 远端文件夹名带 "/" 时 dir 是 base/.外部 · Gmail · Work/2026 这样的多级
-	// 路径：RemoveAll 只删最里层，留下空的 `.外部 · Gmail · Work`，下一轮扫描
-	// 会把它当成客户端新建的文件夹采纳回来（账号都删了侧栏还挂着幽灵文件夹）。
-	// 从内往外删空目录，遇到非空就停（可能还放着其它镜像文件夹）。
+	// 远端层级标签会留下空的上级目录。遇到其它镜像或投递时停止。
 	for parent := filepath.Dir(dir); parent != base && strings.HasPrefix(parent, base+string(os.PathSeparator)); parent = filepath.Dir(parent) {
 		if err := os.Remove(parent); err != nil {
 			break

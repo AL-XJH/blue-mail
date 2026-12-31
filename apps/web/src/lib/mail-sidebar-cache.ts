@@ -45,15 +45,18 @@ export function confirmMailLabel(
   })
 }
 
-// MutationObserver 会在请求期间更新回调。回滚必须绑定原查询，且不能覆盖
-// 后续刷新、其他编辑或登出后重新创建的同名缓存。
+// 回滚只恢复本次写入的数据。目录刷新期间的请求状态变化不影响回滚，
+// 但新数据、其他编辑和重新创建的缓存必须保留。
 export function patchMailSidebar<T>(
   client: QueryClient,
   key: readonly ["folders" | "labels", string] | readonly ["mail-external-accounts"],
   update: (items: T[]) => T[]
 ) {
-  const before = client.getQueryState<ListResponse<T>>(key)
-  if (before?.status !== "success" || !before.data?.items) return
+  const cache = client.getQueryCache()
+  const query = cache.find<ListResponse<T>>({ queryKey: key, exact: true })
+  if (!query) return
+  const before = query.state
+  if (before.status !== "success" || !before.data?.items) return
   const original = before.data
   client.setQueryData(
     key,
@@ -62,9 +65,15 @@ export function patchMailSidebar<T>(
       updatedAt: before.dataUpdatedAt,
     }
   )
-  const patched = client.getQueryState(key)
+  const patched = query.state
   return () => {
-    if (!patched || client.getQueryState(key) !== patched) return
+    const current = query.state
+    if (
+      cache.get(query.queryHash) !== query ||
+      current.dataUpdateCount !== patched.dataUpdateCount ||
+      current.data !== patched.data
+    )
+      return
     client.setQueryData(key, original, { updatedAt: before.dataUpdatedAt })
   }
 }

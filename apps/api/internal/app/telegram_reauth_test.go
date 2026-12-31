@@ -9,7 +9,7 @@ import (
 )
 
 // LQ-050：Telegram 设置是「把邮件持续外发到第三方」的持久化通道，改目标
-// 必须再过一次当前密码，光有会话不算本人。只停用保持免密，便于被篡改时
+// 必须再过一次当前密码，光有会话不算本人。只停用保持免密，便于被改动时
 // 立刻掐断。
 func TestTelegramSettingsChangeRequiresCurrentPassword(t *testing.T) {
 	a := newTelegramTestApp(t)
@@ -63,7 +63,7 @@ func TestTelegramSettingsChangeRequiresCurrentPassword(t *testing.T) {
 		t.Fatalf("saved settings=%+v", saved)
 	}
 
-	// 停用：不改目标、只关开关，必须免密成功（被盗会话也要能掐断外发）。
+	// 停用：不改目标、只关开关，必须免密成功（他人持有的会话也要能掐断外发）。
 	if code := client.do("POST", "/api/me/telegram", map[string]any{
 		"botToken": "", "chatId": "-1001234567890", "enabled": false,
 	}, &saved); code != http.StatusOK || saved.Enabled {

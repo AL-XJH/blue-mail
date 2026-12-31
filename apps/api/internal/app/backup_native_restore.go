@@ -246,15 +246,28 @@ func compareNativeSnapshotSchema(target, archive nativedb.Header) (matches, back
 		"mail_labels":     {"sort_order"},
 		"attachments":     {"content_id"},
 		"scheduled_sends": {"batch_id"},
+		"send_queue":      {"marker_valid_after"},
 	}
 	for i, table := range target.Tables {
 		if table.Name != archive.Tables[i].Name {
 			return false, false
 		}
-		if target.Driver == databaseDriverMySQL && table.Name == "registration_invites" {
+		var current, legacy nativedb.Column
+		switch {
+		case table.Name == "folders":
+			// Older v14 snapshots stored the lowercased name in VARCHAR(32).
+			current = nativedb.Column{Name: "role", Type: "character varying", MaxLength: 255}
+			if target.Driver == databaseDriverMySQL {
+				current.Type, current.Collation = "varchar", "utf8mb4_bin"
+			}
+			legacy = current
+			legacy.MaxLength = 32
+		case target.Driver == databaseDriverMySQL && table.Name == "registration_invites":
 			// The old v9 migration added TEXT instead of the fresh schema's
-			// LONGTEXT. Permit only that widening, keeping all other metadata.
-			current, legacy := nativeMySQLInviteColumns()
+			// LONGTEXT.
+			current, legacy = nativeMySQLInviteColumns()
+		}
+		if current.Name != "" {
 			if j := slices.Index(table.Columns, current); j >= 0 && slices.Contains(archive.Tables[i].Columns, legacy) {
 				target.Tables[i].Columns = slices.Clone(table.Columns)
 				target.Tables[i].Columns[j] = legacy

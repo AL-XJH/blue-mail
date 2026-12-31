@@ -6,7 +6,7 @@ import (
 	"testing"
 )
 
-// 用户自助改密的语义是「账号可能被盗，结束攻击者的一切访问」。
+// 用户自助改密的语义是「账号可能被他人控制，结束外部调用方的一切访问」。
 // 以前只撤销 session，长期 API token 仍然有效，等于留了一把备用钥匙。
 func TestChangePasswordRevokesAPITokens(t *testing.T) {
 	a := newTestApp(t)

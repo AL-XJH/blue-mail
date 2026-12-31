@@ -3,7 +3,7 @@ package app
 import "testing"
 
 // 客服只有重置口令权限、目标账号能读全站邮件时，前者不能接管后者：
-// 否则「重置口令 → 登录目标账号」就是一条完整的越权读信链。
+// 否则「重置口令 → 登录目标账号」就是一条完整的跨权限读信链。
 func TestActorCannotGrantPermissionsItDoesNotHold(t *testing.T) {
 	helpdesk := &User{
 		Role:        "user",

@@ -4,15 +4,18 @@ const shell = new Map([
   ["/apple-touch-icon.png", "sha256-N6d/FLTUr81Rk6+PuEMCwnWQCrppxRre6U2fZgl5+b8="],
   ["/icon-192.png", "sha256-8JkhdCnwkgioHznuUcMX+JLvBjX/OqGRUwZOtpLWTcU="],
   ["/icon-512.png", "sha256-Lu6YntZdqrnmwG9BzbeHehZdAeMqzWy6esH7r6ios5M="],
-  ["/manifest.webmanifest", "sha256-TsV4sTXHuqNJq2Ek73pozTqosO850qM1rdgwOI/J16I="],
+  ["/manifest.webmanifest", 'MANIFEST_INTEGRITY'],
   ["/maskable-512.png", "sha256-n0YaAUYqUqupr6B7/8FRLgyIpAjcVsucTDUiQsTnVwA="],
   ["/offline.html", 'OFFLINE_HTML_INTEGRITY'],
   ["/offline.js", 'OFFLINE_JS_INTEGRITY'],
   ["/pwa-192.png", "sha256-8JkhdCnwkgioHznuUcMX+JLvBjX/OqGRUwZOtpLWTcU="],
   ["/pwa-512.png", "sha256-Lu6YntZdqrnmwG9BzbeHehZdAeMqzWy6esH7r6ios5M="],
 ])
-// 更换离线文档或脚本时隔离缓存，避免安装中的 worker 覆盖旧版资源。
-const cacheName = cachePrefix + "v8-" + shell.get("/offline.html") + "-" + shell.get("/offline.js")
+// 更换清单、离线文档或脚本时隔离缓存，避免安装中的 worker 覆盖旧版资源。
+const cacheName =
+  cachePrefix +
+  "v8-" +
+  ["/manifest.webmanifest", "/offline.html", "/offline.js"].map((path) => shell.get(path)).join("-")
 const pages = new Set([
   "/",
   "/index.html",

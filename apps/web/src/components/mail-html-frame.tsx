@@ -8,6 +8,7 @@ import { openReaderMailto, type ComposeToAddress } from "@/lib/mail-mailto"
 
 import { stripRemoteCss } from "@/lib/mail-remote-css"
 import { rebuildSrcsetWithoutRemote } from "@/lib/srcset"
+import { prefersReducedMotion } from "@/lib/theme"
 import { translateUiText, uiText, useLanguage } from "@/lib/language"
 import { Button } from "@/components/ui/button"
 import { ImageOff, Search } from "lucide-react"
@@ -167,10 +168,25 @@ function stylePlainMessage(event: React.SyntheticEvent<HTMLIFrameElement>) {
   doc.head.append(style)
 }
 
+function revealFragment(destination: Element) {
+  let expanded = false
+  let details = destination.parentElement?.closest("details")
+  while (details) {
+    // 每层折叠区的第一个直属摘要始终可见，包括摘要里的链接和行内元素。
+    if (!details.open && !details.querySelector(":scope > summary")?.contains(destination)) {
+      details.open = true
+      expanded = true
+    }
+    details = details.parentElement?.closest("details")
+  }
+  return expanded
+}
+
 export function MailHtmlFrame({
   findQuery,
   findTerms,
   onFindOpenChange,
+  remoteImageConsent,
   bodyHtml,
   bodyText,
   className,
@@ -184,6 +200,7 @@ export function MailHtmlFrame({
   toolbarActions?: React.ReactNode
   onComposeTo?: ComposeToAddress
   onFindOpenChange?: (open: boolean) => void
+  remoteImageConsent?: { allowed: boolean; allow: () => void }
   findQuery?: string
   findTerms?: readonly string[]
 
@@ -206,7 +223,10 @@ export function MailHtmlFrame({
     }
   }, [onComposeTo])
   const iframeRef = React.useRef<HTMLIFrameElement>(null)
+  const lastContent = React.useRef<{ doc: Document; srcDoc: string } | null>(null)
   const findTrigger = React.useRef<HTMLButtonElement>(null)
+  const findBar = React.useRef<HTMLDivElement>(null)
+  const pendingFragment = React.useRef<Element | null>(null)
   const [finding, setFinding] = React.useState(false)
   function toggleFind(open: boolean) {
     setFinding(open)
@@ -214,15 +234,11 @@ export function MailHtmlFrame({
   }
   const [height, setHeight] = React.useState(260)
   const defaultShowRemote = me.data?.preferences?.showRemoteImages === true
-  const [showRemote, setShowRemote] = React.useState(defaultShowRemote)
-  // 详情面板复用同一个 iframe 实例切邮件（mail-detail.tsx:655/661），所以
-  // 「允许远程图片」必须在切换的那一帧就归位。以前放在 effect 里，第一帧会
-  // 把上一封的放行状态套到这一封上。
-  const loadedBody = React.useRef(bodyHtml)
-  if (loadedBody.current !== bodyHtml) {
-    loadedBody.current = bodyHtml
-    setShowRemote(defaultShowRemote)
-  }
+  // 译文与独立预览只在当前框架内放行。复用框架时必须在新正文首次渲染前重置。
+  const [allowedHtml, setAllowedHtml] = React.useState<string>()
+  const allowedHere = allowedHtml !== undefined && allowedHtml === bodyHtml
+  if (allowedHtml !== undefined && (!allowedHere || defaultShowRemote)) setAllowedHtml(undefined)
+  const showRemote = defaultShowRemote || (remoteImageConsent?.allowed ?? allowedHere)
   // Stripping parses the whole message with DOMParser. Skip it entirely while
   // remote images are allowed: the result is only used for the "显示远程图片"
   // button and the blocked HTML, and that button never renders in this state.
@@ -230,8 +246,6 @@ export function MailHtmlFrame({
     () => (showRemote ? { html: bodyHtml || "", count: 0 } : stripRemoteContent(bodyHtml || "")),
     [bodyHtml, showRemote]
   )
-  // 偏好（showRemoteImages）可能在打开邮件之后才加载回来，那一路仍要跟随。
-  React.useEffect(() => setShowRemote(defaultShowRemote), [defaultShowRemote])
   const activeHtml = showRemote ? bodyHtml || "" : blocked.html
   const srcDoc = React.useMemo(
     () => buildMailFrameSrcDoc(activeHtml, bodyText || "", language, cidImages, showRemote),
@@ -294,6 +308,9 @@ export function MailHtmlFrame({
         raf = undefined
         if (observedDocument === frame.contentDocument) fitBanners?.()
         measureFrame()
+        const destination = pendingFragment.current
+        pendingFragment.current = null
+        if (destination) scrollToFragment(destination)
       })
     }
     const timers = [
@@ -304,6 +321,7 @@ export function MailHtmlFrame({
     // 邮件里的「中文 / English」切换按钮是 <a href="#zh">。frame 的高度等于内容高度，
     // 它自己没得滚，所以要把父页面的滚动容器滚到锚点位置，用户才看得到效果。
     const handleFrameClick = (event: MouseEvent) => {
+      if (event.currentTarget !== iframeRef.current?.contentDocument) return
       const target = event.target as Element | null
       const anchor = target?.closest?.("a, area")
       if (!anchor) return
@@ -320,7 +338,6 @@ export function MailHtmlFrame({
 
         return
       }
-      const frame = iframeRef.current
       const doc = anchor.ownerDocument
       const raw = href.slice(1)
       let id = raw
@@ -333,8 +350,23 @@ export function MailHtmlFrame({
         ? doc.getElementById(id) || doc.getElementsByName(id).item(0)
         : doc.body || doc.documentElement
       event.preventDefault()
-      if (!frame || !destination) return
-      const offset = frame.getBoundingClientRect().top + destination.getBoundingClientRect().top
+      if (!destination) return
+      // 折叠内容展开后，先更新 iframe 高度，再按新的可滚动范围定位。
+      if (revealFragment(destination) || pendingFragment.current) {
+        pendingFragment.current = destination
+        resize()
+      } else {
+        scrollToFragment(destination)
+      }
+    }
+    function scrollToFragment(destination: Element) {
+      const frame = iframeRef.current
+      if (!frame || frame.contentDocument !== destination.ownerDocument || !destination.isConnected)
+        return
+      const offset =
+        frame.getBoundingClientRect().top +
+        destination.getBoundingClientRect().top -
+        (findBar.current?.offsetHeight ?? 0)
       let scroller: HTMLElement | null = frame.parentElement
       while (scroller) {
         const style = window.getComputedStyle(scroller)
@@ -346,31 +378,52 @@ export function MailHtmlFrame({
         }
         scroller = scroller.parentElement
       }
+      const behavior = prefersReducedMotion() ? "instant" : "smooth"
       if (scroller) {
         scroller.scrollBy({
           top: offset - scroller.getBoundingClientRect().top - 16,
-          behavior: "smooth",
+          behavior,
         })
       } else {
-        window.scrollBy({ top: offset - 80, behavior: "smooth" })
+        window.scrollBy({ top: offset - 80, behavior })
       }
+    }
+    // 慢图片会推迟 load。只等浏览器用新正文替换初始空页或上一份 srcDoc。
+    let pendingClickFrame: number | undefined
+    let clickDocument: Document | null = null
+    const listenForClicks = (doc: Document | null) => {
+      if (pendingClickFrame !== undefined) window.cancelAnimationFrame(pendingClickFrame)
+      if (doc === clickDocument) return
+      clickDocument?.removeEventListener("click", handleFrameClick, true)
+      clickDocument = doc
+      if (!doc) return
+      lastContent.current = { doc, srcDoc }
+      doc.addEventListener("click", handleFrameClick, true)
+    }
+    const waitForContent = () => {
+      const doc = frame.contentDocument
+      const last = lastContent.current
+      if (!doc || doc.URL === "about:blank" || (doc === last?.doc && last.srcDoc !== srcDoc)) {
+        pendingClickFrame = window.requestAnimationFrame(waitForContent)
+        return
+      }
+      listenForClicks(doc)
     }
     const detach = () => {
       observer?.disconnect()
       observedDocument?.removeEventListener("toggle", resize, true)
       observedDocument?.removeEventListener("load", resize, true)
-      observedDocument?.removeEventListener("click", handleFrameClick, true)
     }
     const attach = () => {
-      detach()
       const doc = frame.contentDocument
-      if (!doc) return
+      listenForClicks(doc)
+      detach()
       observedDocument = doc
+      if (!doc) return
       constrainMailStyleSheets(doc)
       fitBanners = createMailBannerFitter(doc)
       doc.addEventListener("toggle", resize, true)
       doc.addEventListener("load", resize, true)
-      doc.addEventListener("click", handleFrameClick, true)
 
       resize()
       if ("ResizeObserver" in window) {
@@ -380,58 +433,66 @@ export function MailHtmlFrame({
       }
     }
     frame.addEventListener("load", attach)
+    waitForContent()
     return () => {
       frame.removeEventListener("load", attach)
+      listenForClicks(null)
       detach()
+      pendingFragment.current = null
 
       timers.forEach((timer) => window.clearTimeout(timer))
       if (raf !== undefined) window.cancelAnimationFrame(raf)
     }
   }, [measureFrame, srcDoc])
 
+  const showFindButton = findQuery !== undefined && !finding
+  const showImagesButton = blocked.count > 0 && !showRemote
   return (
     <div className="relative min-w-0">
-      {(toolbarStatus ||
-        toolbarActions ||
-        findQuery !== undefined ||
-        (blocked.count > 0 && !showRemote)) && (
+      {(toolbarStatus || toolbarActions || showFindButton || showImagesButton) && (
         <div data-reader-toolbar className="mb-3 flex flex-wrap items-center gap-2 text-sm">
           {toolbarStatus}
           <div className="ml-auto flex min-w-0 flex-wrap items-center justify-end gap-2">
             {toolbarActions}
-            {blocked.count > 0 && !showRemote && (
-              <Button type="button" variant="outline" size="sm" onClick={() => setShowRemote(true)}>
+            {showImagesButton && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={remoteImageConsent?.allow ?? (() => setAllowedHtml(bodyHtml))}
+              >
                 <ImageOff />
                 {uiText("显示远程图片")}
               </Button>
             )}
-            {findQuery !== undefined &&
-              (finding ? (
-                <DeferredBodyFind
-                  frameRef={iframeRef}
-                  initial={findQuery}
-                  terms={findTerms}
-                  onClose={() => {
-                    toggleFind(false)
-                    window.requestAnimationFrame(() =>
-                      findTrigger.current?.focus({ preventScroll: true })
-                    )
-                  }}
-                />
-              ) : (
-                <Button
-                  ref={findTrigger}
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  onClick={() => toggleFind(true)}
-                >
-                  <Search />
-                  {uiText("查找正文")}
-                </Button>
-              ))}
+            {showFindButton && (
+              <Button
+                ref={findTrigger}
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => toggleFind(true)}
+              >
+                <Search />
+                {uiText("查找正文")}
+              </Button>
+            )}
           </div>
         </div>
+      )}
+      {/* 让吸顶范围覆盖整封正文，翻译和图片操作仍随工具栏滚走。 */}
+      {finding && findQuery !== undefined && (
+        <DeferredBodyFind
+          frameRef={iframeRef}
+          barRef={findBar}
+          pendingFragment={pendingFragment}
+          initial={findQuery}
+          terms={findTerms}
+          onClose={() => {
+            toggleFind(false)
+            window.requestAnimationFrame(() => findTrigger.current?.focus({ preventScroll: true }))
+          }}
+        />
       )}
       <iframe
         ref={iframeRef}

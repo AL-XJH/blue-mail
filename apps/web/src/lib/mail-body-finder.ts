@@ -44,18 +44,14 @@ export function createMailBodyFinder(doc: Document) {
     if (element.matches("style,script,noscript,template,title,textarea,[hidden]")) return
     const style = doc.defaultView?.getComputedStyle(element)
     if (style?.display === "none") return
-    // 折叠后仍显示第一个直接子 summary。即便没有标题，也不能把两侧正文拼成命中。
-    const collapsed = element.localName === "details" && !element.hasAttribute("open")
-    if (
-      style?.opacity === "0" ||
-      style?.visibility === "hidden" ||
-      style?.visibility === "collapse"
-    ) {
+    const visibility = style?.visibility
+    if (style?.opacity === "0" || visibility === "collapse") {
       run = undefined
       return
     }
     const whiteSpace = style?.whiteSpace || inherited
-    if (collapsed) {
+    // 折叠后仍显示第一个直接子 summary。即便没有标题，也不能把两侧正文拼成命中。
+    if (element.localName === "details" && !element.hasAttribute("open")) {
       run = undefined
       const summary = element.querySelector(":scope > summary")
       if (summary) visit(summary, whiteSpace)
@@ -69,6 +65,11 @@ export function createMailBodyFinder(doc: Document) {
     for (const child of element.childNodes) {
       if (child.nodeType === Node.ELEMENT_NODE) visit(child as Element, whiteSpace)
       if (child.nodeType !== Node.TEXT_NODE || !child.nodeValue) continue
+      // 子元素可以恢复 visibility: visible。隐藏的直属文字仍占位，不能拼接两侧的命中。
+      if (visibility === "hidden") {
+        run = undefined
+        continue
+      }
       if (!run) {
         run = { text: "", nodes: [] }
         runs.push(run)

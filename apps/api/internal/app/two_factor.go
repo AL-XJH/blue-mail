@@ -418,7 +418,7 @@ func (a *App) handleTwoFactorSetup(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusBadRequest, "two-factor authentication is already enabled")
 		return
 	}
-	// 只凭会话就能生成新 secret，会让被盗会话直接把账号锁死；开启 2FA
+	// 只凭会话就能生成新 secret，会让他人持有的会话直接把账号锁死；开启 2FA
 	// 与关闭一样要求当前密码，并共用再认证限速。
 	verifiedHash, err := a.verifiedPasswordHash(r.Context(), user.ID, req.CurrentPassword)
 	if err != nil {
@@ -525,7 +525,7 @@ func (a *App) handleTwoFactorEnable(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	// 开启 2FA 之前就已存在的会话不能再继续用：如果其中一个是攻击者的，
+	// 开启 2FA 之前就已存在的会话不能再继续用：如果其中一个是外部调用方的，
 	// 他在用户启用第二因子后仍然握着有效 Cookie，2FA 就只防住了新登录。
 	// 保留当前会话，避免把正在操作的用户踢下线。
 	if err := revokeUserSessionsTx(r.Context(), tx, user.ID, session.tokenHash); err != nil {

@@ -23,7 +23,7 @@ func TestRuleFlagsBumpModSeqOnce(t *testing.T) {
 	}
 	for i, action := range []string{"star", "mark-read"} {
 		for attempt := range 2 {
-			if err := a.applyRuleAction(ctx, box.ID, id, "rule", MailRuleAction{Type: action}, false); err != nil {
+			if err := a.applyRuleAction(ctx, box.ID, id, "rule", MailRuleAction{Type: action}, false, nil); err != nil {
 				t.Fatal(err)
 			}
 			var read, star int

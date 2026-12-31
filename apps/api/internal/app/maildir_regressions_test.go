@@ -116,6 +116,399 @@ func TestMaildirSyncKeepsDuplicateMessageIDFiles(t *testing.T) {
 	}
 }
 
+func relativeMaildirPath(t *testing.T, path string) string {
+	t.Helper()
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rel, err := filepath.Rel(cwd, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return rel
+}
+
+// 根目录仅切换相对和绝对写法时，应用写出的原文不能当成崩溃副本删除，
+// 普通来信也不能重复导入。两份同 Message-ID 的独立来信须分别保留。
+func TestMaildirRootPathSpelling(t *testing.T) {
+	a, box, _, base, _ := maildirCrashFixture(t)
+	stopTestWorkers(a)
+	clearMailboxMessagesForTest(t, a, box)
+	ctx := t.Context()
+	abs := a.config().MaildirRoot
+	rel := relativeMaildirPath(t, abs)
+	a.updateConfig(func(cfg *Config) { cfg.MaildirRoot = rel })
+	sent, err := a.ensureFolder(ctx, box, "Sent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(base, "new"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	const shared = "<shared-path@example.test>"
+	outgoing, _ := insertCrashFixtureMessage(t, a, box, sent, "<sent-path@example.test>")
+	for _, name := range []string{"first", "second"} {
+		writeIncrementalMaildirMessage(t, filepath.Join(base, "new"), name, shared)
+	}
+	if counts, err := a.syncMaildirOnceDetailed(ctx); err != nil || counts.Imported != 2 || counts.FileErrors != 0 {
+		t.Fatalf("initial scan: %+v err=%v", counts, err)
+	}
+	ids := []string{outgoing}
+	for _, subject := range []string{"first", "second"} {
+		var id string
+		if err := a.db.QueryRow("SELECT id FROM messages WHERE mailbox_id=? AND subject=?", box, subject).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, id)
+	}
+	states := make(map[string]maildirMessageState)
+	files := make(map[string]os.FileInfo)
+	for _, id := range ids {
+		state, err := a.maildirMessageState(ctx, id)
+		if err != nil || filepath.IsAbs(state.RawPath) {
+			t.Fatalf("expected relative path, got %q err=%v", state.RawPath, err)
+		}
+		states[id] = state
+		files[id], err = os.Stat(state.RawPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, root := range []string{abs, rel, abs, abs} {
+		if root == a.config().MaildirRoot {
+			a.maildirRuns = maildirFullScanEvery - 1
+		}
+		a.updateConfig(func(cfg *Config) { cfg.MaildirRoot = root })
+		counts, err := a.syncMaildirOnceDetailed(ctx)
+		if err != nil || counts.FileErrors != 0 || counts.Imported != 0 || counts.Updated != 0 {
+			t.Errorf("rescan: %+v err=%v", counts, err)
+		}
+		if n := messageCountByID(t, a, box, shared); n != 2 {
+			t.Errorf("got %d incoming messages, want 2", n)
+		}
+		for id, want := range states {
+			if root == abs {
+				want.RawPath, err = filepath.Abs(want.RawPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			got, err := a.maildirMessageState(ctx, id)
+			if err != nil || got != want {
+				t.Errorf("state=%+v want %+v err=%v", got, want, err)
+			}
+			if info, err := os.Stat(want.RawPath); err != nil || !os.SameFile(files[id], info) {
+				t.Errorf("original file lost: %v", err)
+			}
+		}
+		if t.Failed() {
+			return
+		}
+	}
+}
+
+func TestMaildirRootPathSpellingRetriesSkippedUpdate(t *testing.T) {
+	a, box, inbox, _, _ := maildirCrashFixture(t)
+	stopTestWorkers(a)
+	clearMailboxMessagesForTest(t, a, box)
+	id, _ := insertCrashFixtureMessage(t, a, box, inbox, "<retry-path@example.test>")
+	path := trackedRawPath(t, a, id)
+	rel := relativeMaildirPath(t, a.config().MaildirRoot)
+	a.updateConfig(func(cfg *Config) { cfg.MaildirRoot = rel })
+	if _, err := a.db.Exec("CREATE TRIGGER skip_path BEFORE UPDATE OF raw_path ON messages BEGIN SELECT RAISE(IGNORE); END"); err != nil {
+		t.Fatal(err)
+	}
+	if c, err := a.syncMaildirOnceDetailed(t.Context()); err != nil || c.FileErrors != 1 || c.Imported != 0 || trackedRawPath(t, a, id) != path {
+		t.Fatalf("skipped update: %+v err=%v", c, err)
+	}
+	if _, err := a.db.Exec("DROP TRIGGER skip_path"); err != nil {
+		t.Fatal(err)
+	}
+	if c, err := a.syncMaildirOnceDetailed(t.Context()); err != nil || c.FileErrors != 0 || c.FilesScanned != 1 || c.Imported != 0 || trackedRawPath(t, a, id) != relativeMaildirPath(t, path) {
+		t.Fatalf("incremental retry: %+v err=%v", c, err)
+	}
+}
+
+func TestMaildirRootPathSpellingKeepsSeparateLinks(t *testing.T) {
+	a, mb, dir := prepareIncrementalMaildirTest(t)
+	stopTestWorkers(a)
+	root := a.config().MaildirRoot
+	rel := relativeMaildirPath(t, root)
+	a.updateConfig(func(cfg *Config) { cfg.MaildirRoot = rel })
+	const header = "<linked-path@example.test>"
+	first := writeIncrementalMaildirMessage(t, dir, "first", header)
+	if c, err := a.syncMaildirOnceDetailed(t.Context()); err != nil || c.Imported != 1 || c.FileErrors != 0 {
+		t.Fatalf("first scan: %+v err=%v", c, err)
+	}
+	// 两个不同目录项可以共享同一 inode，且内容和 Message-ID 完全相同。
+	second := filepath.Join(dir, "second.eml")
+	if err := os.Link(first, second); err != nil {
+		t.Fatal(err)
+	}
+	a.updateConfig(func(cfg *Config) { cfg.MaildirRoot = root })
+	if c, err := a.syncMaildirOnceDetailed(t.Context()); err != nil || c.FileErrors != 0 || c.Imported != 1 || c.Updated != 0 {
+		t.Fatalf("rescan: %+v err=%v", c, err)
+	}
+	if n := messageCountByID(t, a, mb.ID, header); n != 2 {
+		t.Fatalf("got %d rows for separate deliveries, want 2", n)
+	}
+}
+
+func TestMaildirRootPathSpellingCatchAll(t *testing.T) {
+	a, box, _, _, mb := maildirCrashFixture(t)
+	stopTestWorkers(a)
+	clearMailboxMessagesForTest(t, a, box)
+	root := a.config().MaildirRoot
+	rel := relativeMaildirPath(t, root)
+	dir := filepath.Join(root, mb.Domain, "__unregistered__", "Maildir", "new")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	const header = "<catch-path@example.test>"
+	path := writeIncrementalMaildirMessage(t, dir, "catch", header)
+	a.updateConfig(func(cfg *Config) { cfg.CatchAllEnabled, cfg.MaildirRoot = true, rel })
+	if c, err := a.syncMaildirOnceDetailed(t.Context()); err != nil || c.FileErrors != 0 || c.Imported != 1 {
+		t.Fatalf("first scan: %+v err=%v", c, err)
+	}
+	if _, err := a.db.Exec("CREATE TRIGGER skip_path BEFORE UPDATE OF raw_path ON messages BEGIN SELECT RAISE(IGNORE); END"); err != nil {
+		t.Fatal(err)
+	}
+	a.updateConfig(func(cfg *Config) { cfg.MaildirRoot = root })
+	if c, err := a.syncMaildirOnceDetailed(t.Context()); err != nil || c.FileErrors != 1 || c.Imported != 0 {
+		t.Fatalf("skipped update: %+v err=%v", c, err)
+	}
+	if _, err := a.db.Exec("DROP TRIGGER skip_path"); err != nil {
+		t.Fatal(err)
+	}
+	if c, err := a.syncMaildirOnceDetailed(t.Context()); err != nil || c.FileErrors != 0 || c.FilesScanned != 1 || c.Imported != 0 {
+		t.Fatalf("incremental retry: %+v err=%v", c, err)
+	}
+	var got string
+	if err := a.db.QueryRow("SELECT raw_path FROM messages WHERE mailbox_id IS NULL AND message_id=?", header).Scan(&got); err != nil || got != path {
+		t.Fatalf("catch-all path=%q err=%v", got, err)
+	}
+}
+
+// 客户端可以改写整个文件名，也可以先删除旧邮件再投递另一封同 Message-ID 的邮件。
+// 后者即使只替换了等长附件，也不能继承旧邮件的正文、附件和 UID。
+func TestMaildirSyncReusedMessageIDAfterRemoval(t *testing.T) {
+	for _, tc := range []struct {
+		name, sender, body, attachment string
+		rename                         bool
+	}{
+		{"sender", "two", "first", "AAA", false},
+		{"body", "one", "other", "AAA", false},
+		{"attachment", "one", "first", "BBB", false},
+		{"rename", "one", "first", "AAA", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, mb, dir := prepareIncrementalMaildirTest(t)
+			stopTestWorkers(a)
+			ctx := t.Context()
+			const headerID = "<reused@example.test>"
+			write := func(path, sender, body, attachment string) {
+				t.Helper()
+				raw := "From: " + sender + "@example.test\r\nTo: " + mb.Address + "\r\nMessage-ID: " + headerID + "\r\n" +
+					"Content-Type: multipart/mixed; boundary=parts\r\n\r\n" +
+					"--parts\r\nContent-Type: text/plain\r\n\r\n" + body + "\r\n" +
+					"--parts\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=file.bin\r\n\r\n" + attachment + "\r\n--parts--\r\n"
+				if err := os.WriteFile(path, []byte(raw), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			old, next := filepath.Join(dir, "old"), filepath.Join(dir, "next")
+			write(old, "one", "first", "AAA")
+			if counts, err := a.syncMaildirOnceDetailed(ctx); err != nil || counts.Imported != 1 {
+				t.Fatalf("initial import %+v, %v", counts, err)
+			}
+			var oldID string
+			var oldUID int64
+			if err := a.db.QueryRow("SELECT id,imap_uid FROM messages WHERE raw_path=?", old).Scan(&oldID, &oldUID); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := a.db.Exec("UPDATE messages SET updated_at='2000-01-01' WHERE id=?", oldID); err != nil {
+				t.Fatal(err)
+			}
+			if tc.rename {
+				if err := os.Rename(old, next); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if err := os.Remove(old); err != nil {
+					t.Fatal(err)
+				}
+				write(next, tc.sender, tc.body, tc.attachment)
+			}
+			forceDirectoryChange(t, dir)
+			counts, err := a.syncMaildirOnceDetailed(ctx)
+			if err != nil || counts.FileErrors != 0 || counts.Imported != boolInt(!tc.rename) || counts.Cleaned != counts.Imported || counts.Updated != boolInt(tc.rename) {
+				t.Errorf("replacement scan %+v, %v", counts, err)
+			}
+			a.maildirRuns = maildirFullScanEvery - 1
+			if full, err := a.syncMaildirOnceDetailed(ctx); err != nil || full.FileErrors != 0 || full.Imported != 0 || full.Updated != 0 || full.Cleaned != 0 {
+				t.Fatalf("full scan %+v, %v", full, err)
+			}
+			if n := messageCountByID(t, a, mb.ID, headerID); n != 1 {
+				t.Fatalf("got %d messages, want 1", n)
+			}
+			var id, sender, body string
+			var uid int64
+			if err := a.db.QueryRow("SELECT id,imap_uid,from_addr,body_text FROM messages WHERE raw_path=?", next).Scan(&id, &uid, &sender, &body); err != nil {
+				t.Fatal(err)
+			}
+			if (id == oldID) != tc.rename || (uid == oldUID) != tc.rename || sender != tc.sender+"@example.test" || body != tc.body {
+				t.Errorf("same id=%v same UID=%v sender=%q body=%q", id == oldID, uid == oldUID, sender, body)
+			}
+			parts, err := a.attachmentInputsForMessageRaw(ctx, id)
+			if err != nil || len(parts) != 1 || string(parts[0].decodedContent) != tc.attachment {
+				t.Errorf("unexpected attachment after full scan, count=%d err=%v", len(parts), err)
+			}
+		})
+	}
+}
+
+func TestMaildirRenameAfterDeletingEarlierDuplicate(t *testing.T) {
+	a, mb, dir := prepareIncrementalMaildirTest(t)
+	stopTestWorkers(a)
+	ctx := t.Context()
+	const header = "<rename-duplicate@example.test>"
+	first := writeIncrementalMaildirMessage(t, dir, "first", header)
+	second := writeIncrementalMaildirMessage(t, dir, "second", header)
+	if counts, err := a.syncMaildirOnceDetailed(ctx); err != nil || counts.Imported != 2 {
+		t.Fatalf("initial import %+v, %v", counts, err)
+	}
+	var id string
+	var uid int64
+	if err := a.db.QueryRow("SELECT id,imap_uid FROM messages WHERE raw_path=?", second).Scan(&id, &uid); err != nil {
+		t.Fatal(err)
+	}
+	label, err := a.ensureLabel(ctx, mb.ID, "keep", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.db.Exec("INSERT INTO message_labels(message_id,label_id,created_at) VALUES(?,?,'')", id, label.ID); err != nil {
+		t.Fatal(err)
+	}
+	// 固定候选顺序，并让两条旧记录都超过缺失清理的宽限期。
+	if _, err := a.db.Exec(`UPDATE messages SET created_at=CASE WHEN raw_path=? THEN '2000-01-01' ELSE '2000-01-02' END,
+ updated_at='2000-01-02' WHERE mailbox_id=? AND message_id=?`, first, mb.ID, header); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(first); err != nil {
+		t.Fatal(err)
+	}
+	next := filepath.Join(dir, "client-renamed")
+	if err := os.Rename(second, next); err != nil {
+		t.Fatal(err)
+	}
+	forceDirectoryChange(t, dir)
+	if counts, err := a.syncMaildirOnceDetailed(ctx); err != nil || counts.FileErrors != 0 || counts.Imported != 0 || counts.Updated != 1 || counts.Cleaned != 1 {
+		t.Errorf("rename scan %+v, %v", counts, err)
+	}
+	a.maildirRuns = maildirFullScanEvery - 1
+	if counts, err := a.syncMaildirOnceDetailed(ctx); err != nil || counts.FileErrors != 0 || counts.Imported != 0 || counts.Updated != 0 || counts.Cleaned != 0 {
+		t.Errorf("full scan %+v, %v", counts, err)
+	}
+	if n := messageCountByID(t, a, mb.ID, header); n != 1 {
+		t.Errorf("got %d messages, want only the renamed one", n)
+	}
+	var gotID string
+	var gotUID int64
+	var labeled bool
+	if err := a.db.QueryRow(`SELECT id,imap_uid,EXISTS(SELECT 1 FROM message_labels WHERE message_id=m.id AND label_id=?)
+ FROM messages m WHERE mailbox_id=? AND raw_path=?`, label.ID, mb.ID, next).Scan(&gotID, &gotUID, &labeled); err != nil {
+		t.Fatal(err)
+	}
+	if gotID != id || gotUID != uid || !labeled {
+		t.Errorf("renamed message kept ID=%v, UID=%v, label=%v", gotID == id, gotUID == uid, labeled)
+	}
+}
+
+func TestMaildirRenameRetriesUnresolvedDuplicates(t *testing.T) {
+	a, mb, dir := prepareIncrementalMaildirTest(t)
+	stopTestWorkers(a)
+	ctx := t.Context()
+	const header = "<identical@example.test>"
+	first := writeIncrementalMaildirMessage(t, dir, "first", header)
+	raw, err := os.ReadFile(first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second := filepath.Join(dir, "second")
+	if err := os.WriteFile(second, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if counts, err := a.syncMaildirOnceDetailed(ctx); err != nil || counts.Imported != 2 {
+		t.Fatalf("initial import %+v, %v", counts, err)
+	}
+	// 让内容比对的读取失败。身份未确定前两行都不能被缺失清理删除。
+	if _, err := a.db.Exec("UPDATE messages SET updated_at='2000-01-01',has_attachments='invalid' WHERE mailbox_id=? AND message_id=?", mb.ID, header); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(first); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(second, filepath.Join(dir, "renamed")); err != nil {
+		t.Fatal(err)
+	}
+	forceDirectoryChange(t, dir)
+	if counts, err := a.syncMaildirOnceDetailed(ctx); err != nil || counts.FileErrors != 1 || counts.Imported != 0 || counts.Updated != 0 || counts.Cleaned != 0 {
+		t.Fatalf("failed comparison %+v, %v", counts, err)
+	}
+	if _, err := a.db.Exec("UPDATE messages SET has_attachments=0 WHERE mailbox_id=? AND message_id=?", mb.ID, header); err != nil {
+		t.Fatal(err)
+	}
+	// 无需再次改动目录。两封内容完全相同且都缺少稳定文件名，不猜测原 ID。
+	if counts, err := a.syncMaildirOnceDetailed(ctx); err != nil || counts.FileErrors != 0 || counts.Imported != 1 || counts.Updated != 0 || counts.Cleaned != 2 {
+		t.Fatalf("retry scan %+v, %v", counts, err)
+	}
+	if n := messageCountByID(t, a, mb.ID, header); n != 1 {
+		t.Errorf("got %d messages, want 1", n)
+	}
+}
+
+func TestMaildirClientRenameLocalPlainText(t *testing.T) {
+	a, box, folder, base, mb := maildirCrashFixture(t)
+	stopTestWorkers(a)
+	id, _ := insertCrashFixtureMessage(t, a, box, folder, "<local-rename@example.test>")
+	path := filepath.Join(base, "cur", "client"+maildirFlagSeparator()+"S")
+	if err := os.Rename(trackedRawPath(t, a, id), path); err != nil {
+		t.Fatal(err)
+	}
+	added, changed, err := a.syncMaildirFile(t.Context(), mb, maildirFolder{ID: folder, Name: "Inbox"}, path)
+	if err != nil || added || !changed || trackedRawPath(t, a, id) != path {
+		t.Fatalf("renamed local message added=%v changed=%v err=%v", added, changed, err)
+	}
+}
+
+func TestMaildirRenameMatchesSameNameAttachmentsOnce(t *testing.T) {
+	a, box, folder, _, _ := maildirCrashFixture(t)
+	stopTestWorkers(a)
+	ctx := t.Context()
+	part := func(text string) AttachmentInput {
+		return AttachmentInput{Filename: "same.bin", ContentType: "application/octet-stream", contentDecoded: true, decodedContent: []byte(text)}
+	}
+	x, y := part("AAA"), part("BBB")
+	msg := storedMessage{MailboxID: box, FolderID: folder, MessageUID: newID("uid"), MessageID: "<same-name@example.test>", SentAt: a.now(), ReceivedAt: a.now()}
+	id, err := a.insertMessage(ctx, msg, []AttachmentInput{x, y})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		parts []AttachmentInput
+		want  bool
+	}{
+		{[]AttachmentInput{y, x}, true},
+		{[]AttachmentInput{x, x}, false},
+		{[]AttachmentInput{x}, false},
+	} {
+		if same, err := a.maildirAttachmentsMatch(ctx, id, tc.parts); err != nil || same != tc.want {
+			t.Errorf("attachment match=%v want=%v err=%v", same, tc.want, err)
+		}
+	}
+}
+
 // 在 Sent 文件夹里把邮件标为未读，不能被下一轮同步翻回已读。
 func TestMarkUnreadInSentSurvivesMaildirSync(t *testing.T) {
 	a := newTestApp(t)
@@ -245,7 +638,8 @@ func TestUnregisteredCatchAllAdoptsRenamedFile(t *testing.T) {
 		VALUES(?,NULL,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, newID("msg"), "catch@example.test", newID("uid"), "<catchall@example.test>", "catch-all", "sender@example.test", "[]", now, now, "", "body", "", oldPath, now, now); err != nil {
 		t.Fatal(err)
 	}
-	ok, err := a.unregisteredMaildirMessageExists(ctx, newPath, "<catchall@example.test>", "catch@example.test")
+	msg := storedMessage{RawPath: newPath, MessageID: "<catchall@example.test>", RecipientAddr: "catch@example.test", From: "sender@example.test"}
+	ok, err := a.unregisteredMaildirMessageExists(ctx, &msg)
 	if err != nil {
 		t.Fatalf("adopt renamed catch-all: %v", err)
 	}
@@ -492,8 +886,9 @@ func TestMaildirSyncRollsBackSkippedStateUpdate(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			msg.FolderID, msg.RawPath, msg.IsRead = folder, path, true
 			sync := func() (bool, error) {
-				return a.syncExistingMaildirMessageState(ctx, maildirMailbox{ID: mb}, folder, path, msg.MessageID, true, false, raw)
+				return a.syncExistingMaildirMessageState(ctx, maildirMailbox{ID: mb}, &msg, nil, raw)
 			}
 			if changed, err := sync(); changed || err == nil {
 				t.Errorf("skipped update changed=%v err=%v", changed, err)
@@ -621,6 +1016,62 @@ func TestMaildirRenamePreservesOccupiedDestination(t *testing.T) {
 	}
 }
 
+func TestUnregisteredCatchAllSeparatesSenders(t *testing.T) {
+	a, box, _, _, mb := maildirCrashFixture(t)
+	stopTestWorkers(a)
+	clearMailboxMessagesForTest(t, a, box)
+	a.updateConfig(func(c *Config) { c.CatchAllEnabled = true })
+	ctx := t.Context()
+	const header = "<shared@example.test>"
+	const remote = "remote@example.test"
+	recipient := "unknown@" + mb.Domain
+	now := a.now().UTC()
+	local := storedMessage{MessageID: header, From: mb.Address, To: []string{recipient}, BodyText: "local", SentAt: now, ReceivedAt: now}
+	if err := a.deliverLocalRecipients(ctx, "local-source", local.To, local, nil); err != nil {
+		t.Fatal(err)
+	}
+	check := func(sender, body, path string) {
+		t.Helper()
+		var n int
+		err := a.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM messages WHERE mailbox_id IS NULL
+ AND recipient_addr=? AND message_id=? AND from_addr=? AND body_text=? AND raw_path=?`, recipient, header, sender, body, path).Scan(&n)
+		if err != nil || n != 1 {
+			t.Errorf("%s copies with expected body and path = %d, err=%v", body, n, err)
+		}
+	}
+	check(local.From, local.BodyText, "")
+	base := filepath.Join(a.config().MaildirRoot, mb.Domain, internalCatchAllLocalPart, "Maildir")
+	write := func(dir, sender, body string) string {
+		t.Helper()
+		path := filepath.Join(base, dir, body)
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		raw := "From: Sender <" + sender + ">\r\nTo: " + recipient + "\r\nMessage-ID: " + header + "\r\n\r\n" + body
+		if err := os.WriteFile(path, []byte(raw), 0600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	scan := func(want int) {
+		t.Helper()
+		if got, err := a.syncMaildirOnceDetailed(ctx); err != nil || got.FileErrors != 0 || got.Imported != want {
+			t.Errorf("scan imported %d, want %d, file errors=%d err=%v", got.Imported, want, got.FileErrors, err)
+		}
+	}
+	remotePath := write("new", remote, "remote")
+	scan(1)
+	check(local.From, local.BodyText, "")
+	check(remote, "remote", remotePath)
+
+	// The local copy can still claim its own file after the other sender arrived.
+	localPath := write("cur", local.From, local.BodyText)
+	scan(0)
+	scan(0)
+	check(local.From, local.BodyText, localPath)
+	check(remote, "remote", remotePath)
+}
+
 func TestUnregisteredCatchAllClaimsOnePlaceholderPerFile(t *testing.T) {
 	a := newTestApp(t)
 	stopTestWorkers(a)
@@ -658,13 +1109,15 @@ func TestUnregisteredCatchAllRejectsSkippedClaim(t *testing.T) {
 	ctx := t.Context()
 	const recipient = "catch@example.test"
 	const header = "<claim@example.test>"
-	if _, err := a.insertMessage(ctx, storedMessage{RecipientAddr: recipient, MessageID: header, MessageUID: newID("uid"), ReceivedAt: a.now()}, nil); err != nil {
+	msg := storedMessage{RecipientAddr: recipient, MessageID: header, MessageUID: newID("uid"), ReceivedAt: a.now()}
+	if _, err := a.insertMessage(ctx, msg, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := a.db.Exec("CREATE TRIGGER skip_claim BEFORE UPDATE OF raw_path ON messages BEGIN SELECT RAISE(IGNORE); END"); err != nil {
 		t.Fatal(err)
 	}
-	if ok, err := a.unregisteredMaildirMessageExists(ctx, "new-path", header, recipient); err == nil || ok {
+	msg.RawPath = "new-path"
+	if ok, err := a.unregisteredMaildirMessageExists(ctx, &msg); err == nil || ok {
 		t.Fatalf("skipped update reported as claimed=%v err=%v", ok, err)
 	}
 }

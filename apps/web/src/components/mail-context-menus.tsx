@@ -401,7 +401,7 @@ export function ExternalAccountContextMenu({
 
 export function MessageContextMenu({
   state,
-  folderLabels,
+  folderLabel,
   folderIcons,
   labels,
   folders,
@@ -421,7 +421,7 @@ export function MessageContextMenu({
 }: {
   state: MessageContextMenuState
   onSearchSender: (query: string) => void
-  folderLabels: Record<string, string>
+  folderLabel: (folder: MailFolder) => string
   folderIcons: Record<string, React.ReactNode>
   labels: MailLabel[]
   folders: MailFolder[]
@@ -600,9 +600,7 @@ export function MessageContextMenu({
                   onClick={() => moveToFolder(folder.name)}
                 >
                   {folderIcons[(folder.role || "").toLowerCase()] || <Inbox className="h-4 w-4" />}
-                  <span className="min-w-0 flex-1 truncate text-left">
-                    {folderLabels[folder.name] ? uiText(folderLabels[folder.name]) : folder.name}
-                  </span>
+                  <span className="min-w-0 flex-1 truncate text-left">{folderLabel(folder)}</span>
                   {folder.totalCount > 0 && (
                     <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-xs text-muted-foreground tabular-nums">
                       {uiText("{0}", [folder.totalCount])}
@@ -651,9 +649,7 @@ export function MessageContextMenu({
                     <span className="min-w-0 flex-1 truncate text-left">
                       {active ? uiText("移除 {0}", [label.name]) : label.name}
                     </span>
-                    {active ? (
-                      <Check className="ml-auto h-4 w-4 shrink-0 text-brand-strong" />
-                    ) : null}
+                    {active ? <Check className="ml-auto shrink-0 text-icon-selected" /> : null}
                   </Button>
                 )
               })}

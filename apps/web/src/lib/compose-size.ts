@@ -5,7 +5,7 @@ import {
   MAX_TOTAL_ATTACHMENT_BYTES,
 } from "./mail-size"
 
-// 转发、草稿及权限变化都可能绕过添加文件时的检查。发送和附件区使用相同的优先级。
+// 转发、草稿及权限变化都可能跳过添加文件时的检查。发送和附件区使用相同的优先级。
 export function composeSizeProblem(
   files: readonly Pick<File, "size">[],
   body: { text: string; html: string },

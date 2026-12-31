@@ -185,7 +185,7 @@ export function samePageBoundaries(previous: MessagePage, next: MessagePage): bo
   )
 }
 
-// 轮询绕过 Query.fetch。若探测开始时缓存已经是乐观值，成功回执不会再改变
+// 轮询跳过 Query.fetch。若探测开始时缓存已经是乐观值，成功回执不会再改变
 // 查询引用。只给当时在途的探测记下确认值，保留新邮件和其他字段的变化。
 type ProbeFlags = Partial<Pick<MailMessage, "isRead" | "isStarred">>
 type ActiveProbe = { queryKey: QueryKey; flags: Map<string, ProbeFlags> }

@@ -193,6 +193,22 @@ func (a *App) enqueueDelivery(ctx context.Context, in *sendQueueInput, jobs []lo
 	return id, nil
 }
 
+func insertSendQueueRow(ctx context.Context, tx *sql.Tx, driver, query string, args []any) (int64, error) {
+	// MySQL 的 INSERT IGNORE 也会将字段截断等错误降为警告。正常插入，
+	// 仅在唯一键冲突时按未插入处理，交给原有的重投校验。
+	if driver != databaseDriverMySQL {
+		query = insertIgnoreSQL(driver, query, `(mailbox_id,source,message_id) WHERE message_id<>''`)
+	}
+	res, err := tx.ExecContext(ctx, query, args...)
+	if err != nil {
+		if driver == databaseDriverMySQL && isUniqueViolation(err) {
+			return 0, nil
+		}
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
 func (a *App) enqueueSendTx(ctx context.Context, tx *sql.Tx, in sendQueueInput, mimeBase64 string) (string, bool, error) {
 	if prior := in.expectedRelay; prior != nil && prior.adoptFolderID != "" {
 		if _, err := a.lockSubmissionCopy(ctx, tx, in.SentMessageID, in.MailboxID, prior.adoptFolderID, in.MessageID); err != nil {
@@ -210,18 +226,15 @@ func (a *App) enqueueSendTx(ctx context.Context, tx *sql.Tx, in sendQueueInput, 
 	query := `INSERT INTO send_queue(id,user_id,mailbox_id,sent_message_id,message_id,source,mail_from,header_from,recipients_json,mime_base64,status,next_attempt_at,created_at,updated_at)`
 	args := []any{id, in.UserID, in.MailboxID, in.SentMessageID, messageID, in.Source, normalizeEmail(in.MailFrom), normalizeEmail(in.HeaderFrom), recipientsJSON, mimeBase64, sendQueueStatusQueued, queueTimestamp(now), queueTimestamp(now), queueTimestamp(now)}
 	newRelay := in.expectedRelay != nil && in.expectedRelay.id == ""
-	if newRelay && messageID != "" && a.config().DBDriver == databaseDriverSQLite {
+	driver := a.config().DBDriver
+	if newRelay && messageID != "" && driver == databaseDriverSQLite {
 		query += ` SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,? WHERE ` + submissionLocalHandoffGuard
 		args = append(args, in.SentMessageID, in.MailboxID, messageID)
 	} else {
 		query += ` VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
 	}
-	insert, err := tx.ExecContext(ctx, insertIgnoreSQL(databaseDriverSQLite, query, `(mailbox_id,source,message_id) WHERE message_id<>''`), args...)
-	if err != nil {
-		return "", false, err
-	}
 	// 预检没有中继时必须新建成功。已有中继或有效的本地任务都表示预检已失效。
-	inserted, err := insert.RowsAffected()
+	inserted, err := insertSendQueueRow(ctx, tx, driver, query, args)
 	if err != nil {
 		return "", false, err
 	}

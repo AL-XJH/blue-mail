@@ -112,7 +112,7 @@ func TestDueExternalIMAPAccountsSkipsDisabledUsersAndReauth(t *testing.T) {
 	}
 }
 
-// 自助改密必须解除 Linux.do 绑定：否则攻击者绑定的第三方身份在改密后仍能登录。
+// 自助改密必须解除 Linux.do 绑定：否则外部调用方绑定的第三方身份在改密后仍能登录。
 func TestSelfPasswordChangeRevokesLinkedSSO(t *testing.T) {
 	a := newTestApp(t)
 	ts := httptest.NewServer(a.Router())
@@ -164,7 +164,7 @@ func TestSelfPasswordChangeRevokesLinkedSSO(t *testing.T) {
 	}
 }
 
-// 开启 2FA 时必须踢掉其它已有会话，否则攻击者的旧 Cookie 还能继续用。
+// 开启 2FA 时必须踢掉其它已有会话，否则外部调用方的旧 Cookie 还能继续用。
 func TestEnablingTwoFactorRevokesOtherSessions(t *testing.T) {
 	a := newTestApp(t)
 	a.updateConfig(func(cfg *Config) { cfg.TwoFactorEnabled = true })

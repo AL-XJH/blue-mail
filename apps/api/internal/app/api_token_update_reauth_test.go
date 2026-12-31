@@ -7,9 +7,9 @@ import (
 	"time"
 )
 
-// 创建 token 从 .171 起要求当前密码（被盗会话不能凭空铸 90 天全权 token）。
-// 更新路径以前只看会话：同一枚已泄露的低权 token 可以被改 scopes 升成 "*"、
-// 延长有效期或重新启用，等于绕过创建路径的再认证。
+// 创建 token 从 .171 起要求当前密码（他人持有的会话不能凭空铸 90 天全权 token）。
+// 更新路径以前只看会话：同一枚已暴露的低权 token 可以被改 scopes 升成 "*"、
+// 延长有效期或重新启用，等于不经创建路径的再认证。
 func TestAPITokenUpdateRequiresCurrentPasswordForEscalation(t *testing.T) {
 	a := newTestApp(t)
 	stopTestWorkers(a)

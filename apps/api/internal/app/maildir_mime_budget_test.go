@@ -280,6 +280,83 @@ func TestParseIgnoredMIMETextBudgetAndAttachmentExceptions(t *testing.T) {
 	}
 }
 
+func TestMIMEMixedPreservesInlineBodies(t *testing.T) {
+	for _, tc := range []struct {
+		media, first, last string
+	}{
+		{"text/plain", "first", "last"},
+		{"text/html", "<span>first</span>", "<span>last</span><script>bad()</script>"},
+	} {
+		t.Run(tc.media, func(t *testing.T) {
+			raw := []byte(strings.Join([]string{
+				"Content-Type: multipart/mixed; boundary=parts", "",
+				"--parts", "Content-Type: " + tc.media, "", tc.first,
+				"--parts", "Content-Type: " + tc.media, "Content-Disposition: attachment; filename=note", "", "download",
+				"--parts", "Content-Type: " + tc.media, "Content-Disposition: inline", "", tc.last,
+				"--parts--", "",
+			}, "\r\n"))
+			msg, files, err := parseExternalIMAPRawForSnippet(raw)
+			if err != nil || strings.Join(strings.Fields(msg.BodyText), " ") != "first last" || msg.Snippet != "first last" {
+				t.Fatalf("text=%q snippet=%q err=%v", msg.BodyText, msg.Snippet, err)
+			}
+			if !strings.Contains(msg.BodyHTML, "first") || !strings.Contains(msg.BodyHTML, "last") || strings.Contains(msg.BodyHTML, "bad()") || strings.Contains(msg.BodyHTML, "download") {
+				t.Errorf("html=%q", msg.BodyHTML)
+			}
+			if len(files) != 1 || files[0].Filename != "note" || string(files[0].decodedContent) != "download" {
+				t.Errorf("attachments=%v", files)
+			}
+		})
+	}
+}
+
+func TestMIMEMixedKeepsNestedAlternativeSelection(t *testing.T) {
+	raw := []byte(strings.Replace(alternativeWithRelatedResources(), "--mixed\r\n", strings.Join([]string{
+		"--mixed", "Content-Type: text/plain", "", "intro",
+		"--mixed", "Content-Type: text/html", "", "<p>intro</p>", "--mixed", "",
+	}, "\r\n"), 1))
+	a := &App{policy: NewHTMLPolicy()}
+	msg, files, err := a.parseMaildirMessage(raw, "")
+	if err != nil || msg.BodyText != "intro\r\nplain fallback" || !strings.Contains(msg.BodyHTML, "<p>intro</p><br><p>complete</p>") || strings.Contains(msg.BodyHTML, "basic") {
+		t.Fatalf("text=%q html=%q err=%v", msg.BodyText, msg.BodyHTML, err)
+	}
+	if len(files) != 4 || files[2].Filename != "complete.png" {
+		t.Fatalf("attachments=%v", files)
+	}
+	for _, selection := range []mimeSelection{mimeHTMLOnly, mimeHTMLWithCID} {
+		got, err := a.imageRepairParts(raw, selection)
+		if err != nil || got.HTML != msg.BodyHTML || got.Text != "" || got.DroppedParts != 2 {
+			t.Errorf("selection=%d got=%+v err=%v", selection, got, err)
+		}
+	}
+}
+
+func TestMIMEMixedInlineBodyBudget(t *testing.T) {
+	header := textproto.MIMEHeader{"Content-Type": {"multipart/mixed; boundary=b"}}
+	body := strings.Join([]string{
+		"--b", "", "one", "--b", "Content-Type: text/plain", "", " ",
+		"--b", "Content-Type: text/plain; format=flowed; delsp=yes", "", "tw ", "o",
+		"--b", "", "three", "--b--", "",
+	}, "\r\n")
+	parts, remaining := maxMIMEParts, int64(10)
+	var got parsedMail
+	if err := parseMailPartDepth(header, strings.NewReader(body), &got, 0, &parts, &remaining, false, true); err != nil ||
+		got.Text != "one\r\ntwo" || got.DroppedParts != 1 || remaining != 0 || parts != maxMIMEParts-4 {
+		t.Fatalf("text=%q dropped=%d bytes=%d parts=%d err=%v", got.Text, got.DroppedParts, remaining, parts, err)
+	}
+}
+
+func BenchmarkParseMIMEMixedInlineBodies(b *testing.B) {
+	header := textproto.MIMEHeader{"Content-Type": {"multipart/mixed; boundary=b"}}
+	body := strings.Repeat("--b\r\nContent-Type: text/plain\r\n\r\n"+strings.Repeat("x", 1024)+"\r\n", 100) + "--b--\r\n"
+	b.SetBytes(int64(len(body)))
+	for b.Loop() {
+		var got parsedMail
+		if err := parseMailPart(header, strings.NewReader(body), &got); err != nil || got.DroppedParts != 0 {
+			b.Fatalf("dropped=%d err=%v", got.DroppedParts, err)
+		}
+	}
+}
+
 func TestMIMEBlankAlternativesDoNotHideLaterBody(t *testing.T) {
 	raw := strings.Join([]string{
 		"Content-Type: multipart/alternative; boundary=alt", "",

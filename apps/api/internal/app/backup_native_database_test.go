@@ -680,7 +680,7 @@ func simulateNativeCommittedTrees(t *testing.T, prepared string, targets install
 			t.Fatal(err)
 		}
 		// CopyFS does not preserve INTERNALDATE; emulate the installer's copied
-		// file timestamps as well as bytes, without bypassing production gates.
+		// file timestamps as well as bytes, without skipping production gates.
 		if err := fs.WalkDir(os.DirFS(filepath.Join(prepared, name)), ".", func(path string, entry fs.DirEntry, err error) error {
 			if err != nil {
 				return err

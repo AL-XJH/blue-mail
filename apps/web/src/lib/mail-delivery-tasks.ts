@@ -14,8 +14,8 @@ type DeliveryApi = {
   cancelScheduledSend: (id: string) => Promise<{ ok: boolean }>
 }
 
-// 确认弹窗与离线队列会把筛选出的同一批数组交给 mutation。按批次记录
-// 用户操作时的会话，避免直到恢复在线、真正开始请求时才读取当前账号。
+// 确认弹窗将筛选后的同一批数组交给 mutation。记录发起操作时的会话，
+// 避免等待确认或分批请求期间切换账号后，继续提交旧账号的任务。
 const batchSessions = new WeakMap<Task[], number>()
 
 export function canRunDeliveryTask(item: Task, action: DeliveryAction) {
@@ -76,10 +76,24 @@ export async function runDeliveryTasks(items: Task[], action: DeliveryAction, ap
   return { completed, failed: items.length - completed.size, firstError }
 }
 
+// 轮询会剔除离开当前页的任务。只要某项一直勾选，就沿用它的标识；
+// 取消再选、切页后再选同一 ID 时，旧批次的回执不能清掉新勾选。
+type DeliverySelection = { ids: string[]; marks: ReadonlyMap<string, symbol> }
+
+export function deliverySelection(ids: string[], previous?: DeliverySelection): DeliverySelection {
+  if (ids === previous?.ids) return previous
+  const marks = new Map<string, symbol>()
+  for (const id of ids) marks.set(id, previous?.marks.get(id) ?? Symbol())
+  return { ids, marks }
+}
+
 export function finishDeliverySelection(
   current: string[],
   submitted: string[] | undefined,
-  completed: Set<string>
+  completed: Set<string>,
+  stillChecked: (id: string) => boolean = () => current === submitted
 ) {
-  return current === submitted ? current.filter((id) => !completed.has(id)) : current
+  if (!submitted || !completed.size) return current
+  const remaining = current.filter((id) => !completed.has(id) || !stillChecked(id))
+  return remaining.length === current.length ? current : remaining
 }

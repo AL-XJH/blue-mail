@@ -138,7 +138,7 @@ func writeMIME(buf *bytes.Buffer, m MIMEMessage, privateBCC []string, payload *m
 		}
 		// Defence in depth: recipients are validated upstream by dedupeEmails, but a
 		// header value that still carries CR or LF would split into extra headers.
-		// Folding whitespace is not produced here, so any such byte is an injection.
+		// Folding whitespace is not produced here, so any such byte is an insertion.
 		v = mimeHeaderBreaks.Replace(v)
 		writeFoldedMIMEHeader(buf, k, v)
 	}

@@ -42,7 +42,7 @@ var blockedOutboundCIDRs = func() []*net.IPNet {
 		"198.51.100.0/24", // TEST-NET-2
 		"203.0.113.0/24",  // TEST-NET-3
 		"240.0.0.0/4",     // 保留 + broadcast
-		// 内嵌 IPv4 的 IPv6 转换前缀：Go 视为 global unicast，可绕过回环/私网判断（BUG-036）
+		// 内嵌 IPv4 的 IPv6 转换前缀：Go 视为 global unicast，可跳过回环/私网判断（BUG-036）
 		"64:ff9b::/96",   // NAT64 well-known
 		"64:ff9b:1::/48", // NAT64 local-use
 		"2002::/16",      // 6to4
@@ -94,7 +94,7 @@ func safeAttachmentContentType(value string) string {
 }
 
 // downloadAttachmentContentType 用于下载响应头。R6 BUG-003：发件人可控的
-// 活动内容类型不原样回显，避免浏览器在绕过 attachment/nosniff 的场景下按
+// 活动内容类型不原样回显，避免浏览器在跳过 attachment/nosniff 的场景下按
 // 同源页面渲染执行。
 func downloadAttachmentContentType(value string) string {
 	mediaType := safeAttachmentContentType(value)
@@ -392,7 +392,7 @@ func safeEmailCSSBlock(value string) bool {
 	if value == "" || len(value) > 50000 {
 		return false
 	}
-	// CSS 允许反斜杠转义（@\69 mport、u\72 l），只查字面量会被绕过；
+	// CSS 允许反斜杠转义（@\69 mport、u\72 l），只查字面量会被跳过；
 	// 邮件 CSS 不需要 @ 规则或转义，直接拒绝这两个字符。
 	unsafe := []string{"expression", "javascript:", "vbscript:", "data:", "behavior", "-moz-binding", "@import", "</", "url(", "image-set(", "cross-fade(", "element(", "src(", "attr(", "\\", "@"}
 	for _, token := range unsafe {
@@ -961,7 +961,7 @@ func buildCommonWeakPasswords() map[string]struct{} {
 }
 
 // validatePasswordStrength 是最小强度规则：拒绝纯数字、单一字符重复和常见弱口令。
-// 邮箱账户同时开放 SMTP/IMAP/POP3，弱口令容易被撞库。
+// 邮箱账户同时开放 SMTP/IMAP/POP3，弱口令容易被批量尝试。
 func validatePasswordStrength(password string) error {
 	allDigits, allSame := true, true
 	var first rune

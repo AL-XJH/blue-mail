@@ -2033,7 +2033,7 @@ test("a verified thread index still checks reader, origin and ownership on every
   const key = mailThreadKey(first, true)
   client.setQueryData(key, thread)
   try {
-    // A patch-only lookup must not bypass the first full validation.
+    // A patch-only lookup must not skip the first full validation.
     patchMailCache(client, () => assert.fail(), "missing")
     checks = 0
     assert.equal(mailThreadForReader(first, thread).items, items)

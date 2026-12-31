@@ -7,7 +7,7 @@ import (
 	"testing"
 )
 
-// 显示名是发件人可任意伪造的文本，from 的精确类操作符不能拿它当候选。
+// 显示名是发件人可任意来源不符的文本，from 的精确类操作符不能拿它当候选。
 func TestRuleFromExactOperatorsIgnoreDisplayName(t *testing.T) {
 	msg := ruleMessage{FromAddress: "attacker@evil.test", FromName: "boss@example.com"}
 	cases := []struct {

@@ -894,7 +894,7 @@ function UserActions({
   // 后端必须有同等校验，这里只是不暴露入口。
   const canManageTarget = user.role !== "admin" || currentUser?.role === "admin"
   const canChangeStatus = canUpdate && canManageTarget
-  // 角色变更（提权/降权）仅限超级管理员。
+  // 角色变更（越级授权/降权）仅限超级管理员。
   const canChangeRole = canUpdate && currentUser?.role === "admin"
   const canResetPassword = hasPermission(currentUser, "admin.users.reset_password")
   const resetTwoFactor = useUserWrite(target, {

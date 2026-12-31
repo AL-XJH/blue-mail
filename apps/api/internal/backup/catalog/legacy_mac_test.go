@@ -47,7 +47,7 @@ func TestOpenArtifactAcceptsLegacyLanqinMAC(t *testing.T) {
 		t.Fatalf("entry mismatch: got %+v want %+v", got, entry)
 	}
 
-	// 篡改后必须仍然拒绝
+	// 改动后必须仍然拒绝
 	signed.Entry.Bytes++
 	raw, _ = json.Marshal(signed)
 	_ = os.WriteFile(filepath.Join(dir, id+".json"), raw, 0o600)

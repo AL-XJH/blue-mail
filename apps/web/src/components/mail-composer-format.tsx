@@ -1,5 +1,6 @@
 import type { Editor } from "@tiptap/core"
 import { useEditorState } from "@tiptap/react"
+import { useMemo } from "react"
 import {
   AlignCenter,
   AlignLeft,
@@ -45,6 +46,29 @@ import {
 import { uiText } from "@/lib/language"
 import { cn } from "@/lib/utils"
 
+const defaultTextColor = "#111827"
+const noHighlight = "transparent"
+
+function useColorPreset(
+  value: string,
+  presets: typeof composerTextColors | typeof composerHighlightColors
+) {
+  return useMemo(() => {
+    if (presets.some(([color]) => color === value)) return value
+
+    // 粘贴和重开草稿会保留原始 CSS 写法。只比较浏览器序列化的颜色，不改写正文。
+    const { style } = document.createElement("span")
+    style.color = value
+    const normalized = style.color
+    if (!normalized) return undefined
+    if (/^rgba\(\d+,\s*\d+,\s*\d+,\s*0\)$/.test(normalized)) return noHighlight
+    return presets.find(([color]) => {
+      style.color = color
+      return style.color === normalized
+    })?.[0]
+  }, [value, presets])
+}
+
 // 面板挂载期间才订阅选区。一次读取供比较和渲染共用，避免重复遍历大选区。
 function selectedFormat({ editor }: { editor: Editor }) {
   const style = editor.getAttributes("textStyle")
@@ -73,6 +97,8 @@ function selectedFormat({ editor }: { editor: Editor }) {
 export default function FormatToolbar({ editor }: { editor: Editor }) {
   const format = useEditorState({ editor, selector: selectedFormat })
   const { activeFont, activeFontSize, activeColor, activeHighlight } = format
+  const textPreset = useColorPreset(activeColor || defaultTextColor, composerTextColors)
+  const highlightPreset = useColorPreset(activeHighlight || noHighlight, composerHighlightColors)
 
   function applyFont(font: string) {
     editor.chain().focus().setFontFamily(font).run()
@@ -220,18 +246,13 @@ export default function FormatToolbar({ editor }: { editor: Editor }) {
                 key={color}
                 className={composerMenuItemClass}
                 onSelect={() =>
-                  color === "#111827"
+                  color === defaultTextColor
                     ? editor.chain().focus().unsetColor().run()
                     : editor.chain().focus().setColor(color).run()
                 }
               >
                 <Check
-                  className={cn(
-                    "h-4 w-4",
-                    activeColor === color || (!activeColor && color === "#111827")
-                      ? "opacity-100"
-                      : "opacity-0"
-                  )}
+                  className={cn("h-4 w-4", textPreset === color ? "opacity-100" : "opacity-0")}
                 />
                 <span
                   className="size-4 rounded-sm border border-foreground/20"
@@ -274,18 +295,13 @@ export default function FormatToolbar({ editor }: { editor: Editor }) {
                 key={color}
                 className={composerMenuItemClass}
                 onSelect={() =>
-                  color === "transparent"
+                  color === noHighlight
                     ? editor.chain().focus().unsetBackgroundColor().run()
                     : editor.chain().focus().setBackgroundColor(color).run()
                 }
               >
                 <Check
-                  className={cn(
-                    "h-4 w-4",
-                    activeHighlight === color || (!activeHighlight && color === "transparent")
-                      ? "opacity-100"
-                      : "opacity-0"
-                  )}
+                  className={cn("h-4 w-4", highlightPreset === color ? "opacity-100" : "opacity-0")}
                 />
                 <span
                   className="size-4 rounded-sm border border-foreground/20"

@@ -73,6 +73,25 @@ func TestMailParseHTMLOnlyReadableBodyAndPreview(t *testing.T) {
 	}
 }
 
+func TestMailParseHTMLOnlySeparatesCenteredBlocks(t *testing.T) {
+	a := newTestApp(t)
+	raw := "From: orders@example.test\r\nContent-Type: text/html; charset=utf-8\r\n\r\n" +
+		"<center>订单 12</center><center><span>3</span><strong>4</strong> 件</center>"
+	msg, _, err := a.parseMaildirMessage([]byte(raw), "reader@example.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const want = "订单 12\n\n34 件"
+	if msg.BodyText != want || msg.Snippet != "订单 12 34 件" {
+		t.Errorf("body=%q preview=%q", msg.BodyText, msg.Snippet)
+	}
+	for _, body := range []string{msg.BodyText, "", "订单 1234 件"} {
+		if got := emailPlainBody(body, msg.BodyHTML, msg.Snippet); got != want {
+			t.Errorf("notification for body %q = %q, want %q", body, got, want)
+		}
+	}
+}
+
 func TestMailParseImageOnlyLinkUsesAltText(t *testing.T) {
 	a := newTestApp(t)
 	raw := "From: notes@example.test\r\nContent-Type: text/html\r\n\r\n<a href=\"https://example.test/deal\"><img alt=\"Annual report\" src=\"https://example.test/banner\"></a>"

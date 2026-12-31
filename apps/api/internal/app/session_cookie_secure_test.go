@@ -62,7 +62,7 @@ func TestHTTPRequestSessionCookieOmitsSecureWhenBaseURLIsHTTPS(t *testing.T) {
 
 // Behind a trusted reverse proxy, the protocol comes from the rightmost
 // X-Forwarded-Proto entry, which the nearest proxy appended. Without a trusted
-// proxy the header is ignored, because a direct client could forge it.
+// proxy the header is ignored, because a direct client could mismatch it.
 func TestSessionCookieSecureFollowsRequestProtocol(t *testing.T) {
 	for _, tc := range []struct {
 		name    string

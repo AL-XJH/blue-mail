@@ -1085,7 +1085,7 @@ func (a *App) permissionLimitsForGroupsTx(ctx context.Context, tx *sql.Tx, group
 // writeUserPermissionGroups replaces a user's group membership without checking
 // an actor's authority to grant it.
 //
-// This bypasses actorCanGrantPermissions / actorCanGrantLimits, which is only
+// This skips actorCanGrantPermissions / actorCanGrantLimits, which is only
 // correct because self-registration has no actor at all: actorCanGrantPermissions
 // returns false for a nil actor, so setUserPermissionGroups can never be used on
 // the registration path. Do not call this from anything an authenticated user

@@ -349,7 +349,7 @@ export function MiniAppPage() {
   useLanguage()
   const session = useAuthSession()
   const [mailGeneration, setMailGeneration] = useState<number | null>(null)
-  // Mini App 绕过 AuthGuard，正文、草稿和列表都在本地状态里。会话变更时
+  // Mini App 跳过 AuthGuard，正文、草稿和列表都在本地状态里。会话变更时
   // 卸载整个邮箱，确保迟到的请求和下一次打开都无法复用旧账号内容。
   if (mailGeneration !== null && mailGeneration !== session.generation) {
     return <MiniAppError error="登录会话已失效，请重新登录" retry={() => setMailGeneration(null)} />
@@ -1247,6 +1247,7 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
 
       <main
         ref={mainRef}
+        data-mail-reader-viewport
         className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-3 py-3 [-ms-overflow-style:none] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
       >
         {view.kind === "list" ? (
@@ -1369,7 +1370,7 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
               {uiText("加载中…")}
             </div>
           ) : (
-            <article className="overflow-hidden rounded-lg border border-border/80 bg-card shadow-[var(--panel-shadow)]">
+            <article className="overflow-clip rounded-lg border border-border/80 bg-card shadow-[var(--panel-shadow)]">
               <div className="border-b border-border/60 px-3.5 py-3">
                 <div className="flex items-start gap-2">
                   <h2 className="min-w-0 flex-1 wrap-anywhere text-lg font-semibold leading-snug">

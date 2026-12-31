@@ -1,5 +1,5 @@
 import DOMPurify from "dompurify"
-import { stripHtml } from "@/lib/mail-html-text"
+import { quotedHtmlText, stripHtml } from "@/lib/mail-html-text"
 import { parseSrcset } from "@/lib/srcset"
 export type ComposerValue = { text: string; html: string }
 
@@ -11,11 +11,16 @@ export function withPrefix(subject: string, prefix: "Re:" | "Fwd:") {
   return `${prefix} ${subject.trim().replace(pattern, "")}`
 }
 
-export function quotedComposerValue(headers: string, body: string): ComposerValue {
-  const quote = quotePlainText(body)
+export function quotedComposerValue(headers: string, body: string) {
+  return composeQuote(headers, body, plainTextToHtml(body))
+}
+
+function composeQuote(headers: string, body: string, safeHtml: string) {
+  const quotedText = `${headers}\n\n${quotePlainText(body)}`
   return {
-    text: `\n\n${headers}\n\n${quote}`,
-    html: `<p><br></p><blockquote>${plainTextToHtml(headers)}${plainTextToHtml(body)}</blockquote>`,
+    quotedText,
+    text: `\n\n${quotedText}`,
+    html: `<p><br></p><blockquote>${plainTextToHtml(headers)}${safeHtml}</blockquote>`,
   }
 }
 
@@ -106,18 +111,10 @@ export function rewriteSrcsetCIDCandidates(
   })
 }
 
-export function quotedHtmlComposerValue(
-  headers: string,
-  bodyHtml: string,
-  bodyText: string
-): ComposerValue {
+export function quotedHtmlComposerValue(headers: string, bodyHtml: string, bodyText: string) {
   const safe = sanitizeQuotedMailHtml(linkifyBareURLsInHtml(bodyHtml || ""))
-  const text = bodyText.trim() ? bodyText : stripHtml(safe)
-  const quotedText = quotePlainText(text)
-  return {
-    text: `\n\n${headers}\n\n${quotedText}`,
-    html: `<p><br></p><blockquote>${plainTextToHtml(headers)}${safe || plainTextToHtml(text)}</blockquote>`,
-  }
+  const text = bodyText.trim() ? bodyText : quotedHtmlText(safe)
+  return composeQuote(headers, text, safe || plainTextToHtml(text))
 }
 
 // 有些老邮件/转发邮件正文里只有裸 URL，没有 <a>。显示和再次转发时补成真正的链接，

@@ -383,7 +383,7 @@ function folderName(folder: string) {
     Trash: "回收站",
     Unregistered: "未注册收件",
   }
-  return labels[folder] ? uiText(labels[folder]) : folder
+  return Object.hasOwn(labels, folder) ? uiText(labels[folder]) : folder
 }
 
 function adminSenderDisplayName(message: MailMessage) {

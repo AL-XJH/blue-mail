@@ -7,6 +7,15 @@
 
 @custom-variant dark (&:where(.dark, .dark *));
 
+/* 禁用过渡仍会让按下和悬停时的位移瞬间生效，所以也要限制变换本身。 */
+@custom-variant motion-safe {
+  @media (prefers-reduced-motion: no-preference) and (forced-colors: none) {
+    :where(:root:not([data-motion="reduce"])) & {
+      @slot;
+    }
+  }
+}
+
 @theme inline {
   --font-sans: "MiSans VF", system-ui, "PingFang SC", "Microsoft YaHei", sans-serif;
   --color-border: hsl(var(--border));
@@ -22,6 +31,9 @@
   --color-destructive-foreground: hsl(var(--destructive-foreground));
   --color-muted: hsl(var(--muted));
   --color-muted-foreground: hsl(var(--muted-foreground));
+  --color-icon-muted: hsl(var(--icon-muted));
+  --color-icon-hover: hsl(var(--icon-hover));
+  --color-icon-selected: hsl(var(--icon-selected));
   --color-accent: hsl(var(--accent));
   --color-accent-foreground: hsl(var(--accent-foreground));
   --color-popover: hsl(var(--popover));
@@ -85,6 +97,10 @@
 }
 
 @layer base {
+  :root {
+    --star: 49.5 91.4% 63.3%;
+  }
+
   /* 图标继承所在控件的前景色，反色按钮和危险操作也共用这套线条。 */
   .lucide {
     width: var(--icon-size);
@@ -209,15 +225,18 @@
 .ui-motion:is([data-state="closed"], [data-swipe="end"]) {
   animation-duration: var(--motion-feedback);
 }
-[data-sidebar="menu-button"] > .lucide {
-  color: hsl(var(--icon-muted));
-  transition: color var(--motion-feedback) var(--ease-out-quart);
-}
-[data-sidebar="menu-button"]:is(:hover, :focus-visible) > .lucide {
-  color: hsl(var(--icon-hover));
-}
-[data-sidebar="menu-button"][data-active="true"] > .lucide {
-  color: hsl(var(--icon-selected));
+/* 侧栏、命令面板、单选菜单的键盘选中状态由不同的属性表示。 */
+:is([data-sidebar="menu-button"], button[role="option"], [role="menuitemradio"]) {
+  & > .lucide {
+    color: hsl(var(--icon-muted));
+    transition: color var(--motion-feedback) var(--ease-out-quart);
+  }
+  &:is(:hover, :focus-visible, [data-highlighted]) > .lucide {
+    color: hsl(var(--icon-hover));
+  }
+  &:is([data-active="true"], [aria-selected="true"], [aria-checked="true"]) > .lucide {
+    color: hsl(var(--icon-selected));
+  }
 }
 
 html.theme-transition body {
@@ -319,22 +338,21 @@ html.theme-transition::before {
   }
 }
 
-/* 邮件行：hover 只加底色与左侧细线，不占布局 */
 .mail-star-color,
 .mail-star-hover:is(:hover, :focus-visible) {
-  color: hsl(var(--icon-hover));
+  color: hsl(var(--star));
 }
 .mail-star-active {
-  color: hsl(var(--icon-selected));
-  background: hsl(var(--brand-soft));
-  border-radius: var(--radius);
+  color: hsl(var(--star));
+  fill: hsl(var(--star));
 }
 @media (forced-colors: active) {
   .mail-star-active {
-    outline: 1px solid Highlight;
+    fill: currentColor;
   }
 }
 
+/* 邮件行：hover 只加底色与左侧细线，不占布局 */
 .mail-list-row {
   transition:
     background-color var(--motion-feedback) var(--ease-out-quart),
@@ -406,7 +424,7 @@ html[data-input="pointer"] .mail-focus-row:focus-visible {
 }
 
 /* 只移动高光层，保留各处骨架条自定义的底色和透明度。 */
-@media (prefers-reduced-motion: no-preference) and (forced-colors: none) {
+@media (prefers-reduced-motion: no-preference) and (forced-colors: none) and (prefers-contrast: no-preference) {
   :root:not([data-motion="reduce"], [data-contrast="more"]) .skeleton-shimmer::after {
     content: "";
     position: absolute;

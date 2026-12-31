@@ -72,6 +72,96 @@ func messageFolderID(t *testing.T, a *App, messageID string) string {
 	return folderID
 }
 
+func TestApplyRuleToExistingRespectsExternalFolderRoles(t *testing.T) {
+	a := newExternalOAuthTestApp(t)
+	stopTestWorkers(a)
+	server, admin := loginTelegramTestAdmin(t, a)
+	defer server.Close()
+	user, box := defaultAdminUserAndMailbox(t, a)
+	if _, err := a.db.Exec("DELETE FROM messages"); err != nil {
+		t.Fatal(err)
+	}
+	first := insertExternalIMAPPendingTestAccount(t, a, "ximap_first", user.ID, box.ID)
+	second := insertExternalIMAPPendingTestAccount(t, a, "ximap_second", user.ID, box.ID)
+	a.saveExternalIMAPFolderSnapshot(t.Context(), first.ID, []externalIMAPRemoteFolder{
+		{Name: "Corbeille", Role: "Trash"}, {Name: "Indésirables", Role: "Spam"},
+		{Name: "Deleted", Role: "Archive"}, {Name: "INBOX", Role: "Inbox"},
+	})
+	a.saveExternalIMAPFolderSnapshot(t.Context(), second.ID, []externalIMAPRemoteFolder{
+		{Name: "Corbeille", Role: "Archive"}, {Name: "Old archive", Role: "Archive"},
+	})
+	cases := []struct {
+		account, remote, local, id string
+		wantRead                   int
+	}{
+		{first.ID, "Corbeille", "外部 · A · Corbeille", "trash", 0},
+		{first.ID, "Indésirables", "外部 · A · Indésirables", "junk", 0},
+		{first.ID, "Deleted Messages", "外部 · A · Deleted Messages", "fallback", 0},
+		{first.ID, "Deleted", "外部 · A · 已删除邮件", "archive", 1},
+		{first.ID, "INBOX", "外部 · A · 收件箱", "inbox", 1},
+		{second.ID, "Corbeille", "外部 · B · Corbeille", "other", 1},
+		{second.ID, "Old archive", "Trash", "legacy", 0},
+	}
+	for _, tc := range cases {
+		folder := reconcileTestFolder(t, a, box.ID, tc.local, "")
+		reconcileTestState(t, a, tc.account, tc.remote, folder, 1)
+		reconcileTestMessage(t, a, box.ID, folder, tc.id)
+		reconcileTestMapping(t, a, tc.account, tc.remote, 1, 1, tc.id)
+	}
+	// An additional mapping must neither override the current folder nor duplicate an action.
+	reconcileTestMapping(t, a, first.ID, "INBOX", 1, 2, "trash")
+	reconcileTestMapping(t, a, first.ID, "Corbeille", 1, 2, "inbox")
+	for _, scope := range []string{box.ID, "all"} {
+		if _, err := a.db.Exec("UPDATE messages SET is_read=0"); err != nil {
+			t.Fatal(err)
+		}
+		var rule MailRule
+		code := admin.do("POST", "/api/me/rules", map[string]any{
+			"mailboxId": scope, "name": "Mark existing mail read", "applyToExisting": true,
+			"conditions": []MailRuleCondition{{Field: "all"}}, "actions": []MailRuleAction{{Type: "mark-read"}},
+		}, &rule)
+		if code != 201 || rule.AppliedExistingCount != 3 || rule.AppliedExistingFailed != 0 {
+			t.Errorf("scope=%s status=%d applied=%d failed=%d, want 201/3/0", scope, code, rule.AppliedExistingCount, rule.AppliedExistingFailed)
+		}
+		for _, tc := range cases {
+			var read int
+			if err := a.db.QueryRow("SELECT is_read FROM messages WHERE id=?", "mail_"+tc.id).Scan(&read); err != nil {
+				t.Fatal(err)
+			}
+			if read != tc.wantRead {
+				t.Errorf("scope=%s %s read=%d, want %d", scope, tc.id, read, tc.wantRead)
+			}
+		}
+	}
+}
+
+func TestApplyRuleToExistingReusesMirrorRolesAcrossBatches(t *testing.T) {
+	a, ctx, box := benchSeed(t, 2*ruleApplyScanBatch+1)
+	stopTestWorkers(a)
+	_, account := seedExternalIMAPUIDBatch(t, a, 0)
+	bin := reconcileTestFolder(t, a, box, "外部 · A · Corbeille", "")
+	reconcileTestState(t, a, account.ID, "Corbeille", bin, 1)
+	a.saveExternalIMAPFolderSnapshot(ctx, account.ID, []externalIMAPRemoteFolder{{Name: "Corbeille", Role: "Trash"}})
+	if _, err := a.db.Exec("DELETE FROM messages WHERE id NOT LIKE 'bench-msg-%'"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.db.Exec("UPDATE messages SET folder_id=?,is_read=0", bin); err != nil {
+		t.Fatal(err)
+	}
+	// The remote mapping may still be INBOX after a local move to the bin.
+	if _, err := a.db.Exec(`INSERT INTO external_imap_messages(account_id,remote_folder,uid_validity,uid,local_message_id,created_at,updated_at)
+ SELECT ?,'INBOX',1,rowid,id,created_at,updated_at FROM messages`, account.ID); err != nil {
+		t.Fatal(err)
+	}
+	reads := countMailQueries(t, a)
+	rule := MailRule{Conditions: []MailRuleCondition{{Field: "all"}}, Actions: []MailRuleAction{{Type: "mark-read"}}}
+	n, failed, err := a.applyRuleToExistingMessages(ctx, account.UserID, box, rule)
+	// One ID lookup, three batches, one snapshot and one mirror lookup.
+	if err != nil || n != 0 || failed != 0 || reads.Load() > 6 {
+		t.Fatalf("applied=%d failed=%d reads=%d err=%v", n, failed, reads.Load(), err)
+	}
+}
+
 // 规则把导入件搬出镜像文件夹后，外部视图按 folder_id 过滤会看不到这封信，
 // 映射还在、同步不会重导。规则动作必须保留原位。
 func TestRuleFolderMoveKeepsExternalImportInMirrorFolder(t *testing.T) {

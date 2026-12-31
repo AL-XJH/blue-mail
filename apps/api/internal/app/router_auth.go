@@ -387,7 +387,7 @@ func (a *App) registerOpenAPIRoutes(r chi.Router) {
 // configuration instead:
 //
 //   - TrustedProxyCount > 0: take the Nth-from-right X-Forwarded-For entry, which
-//     is the value the closest trusted proxy appended and a client cannot forge.
+//     is the value the closest trusted proxy appended and a client cannot mismatch.
 //   - otherwise: use the TCP peer address and ignore headers entirely.
 //
 // RemoteAddr is overwritten so existing callers keep working; new code may also

@@ -165,12 +165,13 @@ export function MailboxManagement({
   }, [folderVisibilityTarget, folderAccount])
   const canApply = !!applyOptions?.enabled && (applyOptions.domains || []).length > 0
   const selectedMailbox = mailboxes.find((item) => item.id === selectedMailboxId)
+  const externalMailbox = selectedMailbox ?? mailboxes[0]
   const qc = useQueryClient()
   const reauthorizing = React.useRef<ExternalImapAccount | null>(null)
   const oauth = useOAuthRedirect(
     externalImapEnabled
       ? JSON.stringify([
-          selectedMailbox?.id,
+          externalMailbox?.id,
           externalGmailOAuthConfigured,
           externalOutlookOAuthConfigured,
         ])
@@ -291,8 +292,8 @@ export function MailboxManagement({
               </div>
               <div className="shrink-0">
                 <ExternalImapDialog
-                  mailboxId={selectedMailboxId}
-                  disabled={!selectedMailbox}
+                  mailboxId={externalMailbox?.id || ""}
+                  disabled={!externalMailbox}
                   pending={externalPending}
                   onSubmit={onCreateExternal}
                 />
@@ -302,22 +303,22 @@ export function MailboxManagement({
               <span className="shrink-0">{uiText("或使用 OAuth")}</span>
               <div className="flex flex-wrap items-center gap-2">
                 <ExternalImapOAuthDialog
-                  key={"gmail:" + selectedMailbox?.id}
+                  key={"gmail:" + externalMailbox?.id}
                   provider="gmail"
-                  selectedMailbox={selectedMailbox}
+                  selectedMailbox={externalMailbox}
                   configured={externalGmailOAuthConfigured}
-                  disabled={!selectedMailbox}
+                  disabled={!externalMailbox}
                   pending={externalPending}
                   onStart={startOAuth}
                   onCancel={oauth.cancel}
                   compact
                 />
                 <ExternalImapOAuthDialog
-                  key={"outlook:" + selectedMailbox?.id}
+                  key={"outlook:" + externalMailbox?.id}
                   provider="outlook"
-                  selectedMailbox={selectedMailbox}
+                  selectedMailbox={externalMailbox}
                   configured={externalOutlookOAuthConfigured}
-                  disabled={!selectedMailbox}
+                  disabled={!externalMailbox}
                   pending={externalPending}
                   onStart={startOAuth}
                   onCancel={oauth.cancel}
@@ -425,9 +426,9 @@ export function MailboxManagement({
                             <ExternalImapDialog
                               account={account}
                               // 编辑必须提交账号自己的归属邮箱：列表不按当前选中邮箱
-                              // 过滤，把 selectedMailboxId 写回去会把账号改绑到另一个
+                              // 过滤，把默认接入邮箱写回去会把账号改绑到另一个
                               // 邮箱并删掉已同步的邮件。
-                              mailboxId={account.mailboxId || selectedMailboxId}
+                              mailboxId={account.mailboxId || externalMailbox?.id || ""}
                               pending={externalPending}
                               onSubmit={(payload) => onUpdateExternal(account, payload)}
                             />

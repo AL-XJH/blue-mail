@@ -7,7 +7,7 @@ import (
 )
 
 // GET /mail/messages 必须无副作用：以前 ?folder=NeverExisted 会顺手建一个
-// 文件夹，既绕过创建校验/配额，也让只读请求改了数据。
+// 文件夹，既跳过创建校验/配额，也让只读请求改了数据。
 func TestListMessagesUnknownFolderDoesNotCreateIt(t *testing.T) {
 	a := newTestApp(t)
 	ts := httptest.NewServer(a.Router())

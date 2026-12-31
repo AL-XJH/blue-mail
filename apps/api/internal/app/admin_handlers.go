@@ -601,7 +601,7 @@ func (a *App) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 	// 就重算」，于是管理员改别人的显示名时也会按 permissionGroupIDs 的零值
 	// 把权限组清空。
 	// 角色只在真的变了才算改动：前端常把当前 role 原样带回来，那种「改名」
-	// 不该被当成改权限组（否则委派管理员改同级账号的昵称会被判成越权）。
+	// 不该被当成改权限组（否则委派管理员改同级账号的昵称会被判为超出权限边界）。
 	roleChanged := req.Role != nil && role != existing.Role
 	shouldUpdatePermissionGroups := roleChanged || req.PermissionGroupIDs != nil
 	var permissionGroupIDs []string
@@ -3363,6 +3363,6 @@ func (a *App) mailboxReassignAllowed(r *http.Request, existingOwnerID, newOwnerI
 		return true
 	}
 	// 非管理员一律不能改归属。只挡「改到自己名下」不够：随便注册第二个账号，
-	// 把受害者邮箱挪过去，照样能用普通邮件接口读光全部内容。
+	// 把另一方邮箱挪过去，照样能用普通邮件接口读光全部内容。
 	return false
 }

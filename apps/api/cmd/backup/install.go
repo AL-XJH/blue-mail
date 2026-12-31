@@ -18,7 +18,7 @@ import (
 )
 
 // Private callbacks exercise CLI validation on Windows without exposing a
-// production platform bypass or pretending to perform filesystem switching.
+// production platform fallback or pretending to perform filesystem switching.
 type installPrepared struct {
 	path  string
 	close func() error

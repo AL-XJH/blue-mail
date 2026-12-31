@@ -148,7 +148,7 @@ function OverviewDetails({
                 </span>
                 <ArrowRight
                   aria-hidden="true"
-                  className="text-muted-foreground transition-[color,transform] group-hover:text-brand-strong group-focus-visible:text-brand-strong motion-safe:group-hover:translate-x-0.5"
+                  className="text-icon-muted transition-[color,translate] group-hover:text-icon-hover group-focus-visible:text-icon-hover motion-safe:group-hover:translate-x-0.5 motion-safe:group-focus-visible:translate-x-0.5"
                 />
               </Button>
             ))}

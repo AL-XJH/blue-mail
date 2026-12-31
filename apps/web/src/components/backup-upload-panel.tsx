@@ -337,8 +337,9 @@ export const BackupUploadPanel = React.memo(function BackupUploadPanel({
   const cursor = pageCursors[pageCursors.length - 1]
   const pageIndex = pageCursors.length - 1
   const [detailId, setDetailId] = React.useState("")
+  const jobsKey = ["admin", "backup-jobs", userId, cursor]
   const jobs = useQuery({
-    queryKey: ["admin", "backup-jobs", userId, cursor],
+    queryKey: jobsKey,
     queryFn: ({ signal }) => backupApi.backupUploadJobs(cursor, signal),
     enabled: !!userId,
     retry: false,
@@ -799,6 +800,8 @@ export const BackupUploadPanel = React.memo(function BackupUploadPanel({
               userId={userId}
               initialAttempt={initialAttempt}
               source={maintenanceSource}
+              jobsKey={jobsKey}
+              jobs={jobs.isSuccess ? jobs.data.items : undefined}
             />
           </React.Suspense>
         )}

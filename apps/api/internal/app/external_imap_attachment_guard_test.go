@@ -22,7 +22,7 @@ import (
 	"github.com/go-chi/chi/v5"
 )
 
-// externalAttachmentRequest 直接调 handler，绕过路由但保留 chi 参数与登录用户。
+// externalAttachmentRequest 直接调 handler，跳过路由但保留 chi 参数与登录用户。
 func externalAttachmentRequest(t *testing.T, a *App, userID, accountID, messageID, partID string, rangeHeader string) *httptest.ResponseRecorder {
 	t.Helper()
 	req := httptest.NewRequest(http.MethodGet, "/api/mail/external-accounts/"+accountID+"/attachments/"+messageID+"/"+partID, nil)

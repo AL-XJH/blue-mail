@@ -8,17 +8,25 @@ import {
   Language,
   useLanguage,
 } from "@/lib/language"
-import { checkedExternalAccounts, externalMailScope } from "@/lib/mail-validation"
+import {
+  checkedExternalAccounts,
+  externalMailScope,
+  type MailIdentity,
+} from "@/lib/mail-validation"
 import { ApiError, errorMessage } from "@/lib/ui-errors"
 import { copyToClipboard } from "@/lib/clipboard"
 
 import * as React from "react"
 import {
+  mutationOptions,
+  onlineManager,
+  type QueryKey,
   useInfiniteQuery,
   useMutation,
   useMutationState,
   useQuery,
   useQueryClient,
+  type UseQueryResult,
 } from "@tanstack/react-query"
 import { useNavigate, useSearchParams } from "react-router-dom"
 import {
@@ -27,8 +35,6 @@ import {
   Ban,
   Check,
   ChevronDown,
-  ChevronLeft,
-  ChevronRight,
   ChevronsUpDown,
   Clock3,
   Copy,
@@ -51,10 +57,12 @@ import {
   Tag,
   Trash2,
   TriangleAlert,
+  WifiOff,
 } from "lucide-react"
 import {
   api,
   ExternalImapAccount,
+  ExternalImapFolder,
   ListResponse,
   Mailbox,
   MailFolder,
@@ -116,9 +124,10 @@ import {
 } from "@/components/ui/sidebar"
 import { useMe } from "@/hooks/use-me"
 import { useIsMobile } from "@/hooks/use-mobile"
+import type { CloseBeforeNavigation } from "@/hooks/use-compose-navigation"
 import { useDebouncedValue } from "@/lib/use-debounced-value"
 
-import { MESSAGE_DETAIL_QUERY_KEY, MESSAGE_THREAD_QUERY_KEY } from "@/lib/query-cache"
+import { MESSAGE_DETAIL_QUERY_KEY, refreshAfterWrite } from "@/lib/query-cache"
 import {
   contextMenuAnchorPoint,
   isContextMenuKey,
@@ -222,12 +231,14 @@ import {
   refreshMailBatch,
   refreshMailDelivery,
   refreshMailLabels,
+  refreshRemovedMail,
   refreshSyncedMail,
   removeCachedExternalAccount,
   removeCachedMailLabel,
   addCachedMailLabel,
 } from "@/lib/mail-message-cache"
 import {
+  deliverySelection,
   eligibleDeliveryTasks,
   finishDeliverySelection,
   runDeliveryTasks,
@@ -248,6 +259,7 @@ import {
   MailRefreshButton,
   MailPageSelection,
   MailPagination,
+  MailReaderNavigation,
   MessageSkeleton,
   ReaderEmptyState,
 } from "@/components/mail-list-parts"
@@ -306,6 +318,43 @@ const SendQueueAuditDialog = React.lazy(() =>
   loadSendTasks().then((m) => ({ default: m.SendQueueAuditDialog }))
 )
 
+// 暂停的首查没有结果，后台刷新暂停时仍可展示上次成功的数据。
+function pausedTaskFetch(query: UseQueryResult, enabled = true) {
+  if (!enabled || !query.isPaused || query.isError) return
+  return query.isPending ? "initial" : "refresh"
+}
+
+function useSendQueueAuditRefresh(scope: string | undefined, items?: SendQueueItem[]) {
+  const qc = useQueryClient()
+  const lastPage = React.useRef<{ scope: string; items: SendQueueItem[] } | null>(null)
+  React.useEffect(() => {
+    if (!scope) {
+      lastPage.current = null
+      return
+    }
+    // 只比较同一邮箱、筛选和页码的成功结果，刷新失败不丢掉上次的快照。
+    if (!items) return
+    const previous = lastPage.current
+    lastPage.current = { scope, items }
+    if (previous?.scope !== scope || previous.items === items) return
+
+    const current = new Map(items.map((item) => [item.id, item]))
+    for (const item of previous.items) {
+      const next = current.get(item.id)
+      // 状态变化也可能使任务退出当前筛选，例如从「发送中」变成「已投递」。
+      if (
+        next &&
+        next.status === item.status &&
+        next.attemptCount === item.attemptCount &&
+        next.updatedAt === item.updatedAt
+      )
+        continue
+      const key = ["send-queue-audit", item.id]
+      if (qc.getQueryState(key)) void refreshAfterWrite(qc, key)
+    }
+  }, [qc, scope, items])
+}
+
 // 标签颜色优先用服务端存的值（seek.li 就是这么做的），缺失时才按名字哈希兜底。
 const folderIcons: Record<string, React.ReactNode> = {
   inbox: <Inbox className="h-4 w-4" />,
@@ -325,13 +374,17 @@ const folderIcons: Record<string, React.ReactNode> = {
   已删除: <Trash2 className="h-4 w-4" />,
   已删除邮件: <Trash2 className="h-4 w-4" />,
 }
-const folderLabels: Record<string, string> = {
+const localFolderLabels: Record<string, string> = {
   Inbox: "收件箱",
   Sent: "已发送",
   Drafts: "草稿箱",
   Archive: "已归档",
   Spam: "垃圾邮件",
   Trash: "已删除",
+}
+
+const externalFolderLabels: Record<string, string> = {
+  ...localFolderLabels,
   // Outlook/QQ 的回收站 SPECIAL-USE role 不一定是标准 Trash：QQ 是
   // "Deleted Messages"，Outlook 还有个 "Deleted" 别名。不补这几个键，
   // 同一个回收站在 Gmail/Outlook 显示「已删除」、QQ 却显示「已删除邮件」。
@@ -339,6 +392,22 @@ const folderLabels: Record<string, string> = {
   "Deleted Messages": "已删除",
   "Deleted Items": "已删除",
   Bin: "已删除",
+}
+
+function localFolderLabel(name: string, language?: Language) {
+  return Object.hasOwn(localFolderLabels, name)
+    ? uiText(localFolderLabels[name], undefined, language)
+    : name
+}
+
+function externalFolderLabel({
+  name,
+  role,
+  displayName,
+}: Pick<ExternalImapFolder, "name"> & Partial<Pick<ExternalImapFolder, "role" | "displayName">>) {
+  if (role && Object.hasOwn(externalFolderLabels, role)) return uiText(externalFolderLabels[role])
+  if (Object.hasOwn(externalFolderLabels, name)) return uiText(externalFolderLabels[name])
+  return displayName || name
 }
 
 // 外部账号的垃圾邮件文件夹名是「外部 · Gmail · 垃圾邮件」这种镜像名，
@@ -352,6 +421,19 @@ type PendingConfirm = {
   destructive?: boolean
   onConfirm: () => void
 }
+
+function isMailOffline() {
+  return !onlineManager.isOnline() || navigator.onLine === false
+}
+
+type OnlineWrite = {
+  listKey?: QueryKey
+  offlineHint?: string
+}
+
+// 提交后即使在 onMutate 期间断网，也不能把删除、整箱操作或投递指令留到重连后执行。
+const confirmedWrite = { networkMode: "always", retry: false } as const
+
 function showSystemNotification(title: string, options: NotificationOptions): Notification | null {
   if (typeof Notification === "undefined" || Notification.permission !== "granted") return null
   try {
@@ -552,6 +634,7 @@ export function MailPage() {
   const [mailView, setMailView] = React.useState<MailView>(
     () => savedNavigation?.mailView || "folder"
   )
+  const taskView = mailView === "scheduled" || mailView === "sendQueue"
   // 通知闭包（toast 是模块级稳定函数）读不到最新 mailView，用 ref 同步一份。
   const mailViewRef = React.useRef<MailView>(mailView)
   mailViewRef.current = mailView
@@ -574,12 +657,15 @@ export function MailPage() {
   const [messagePageSize, setMessagePageSize] = React.useState<MailPageSize>(getInitialMailPageSize)
   // 再次打开同一封信也是一次新的阅读操作，不能用 ID 结算旧请求。
   const [readerSelection, setReaderSelection] = React.useState<MailReaderSelection | null>(null)
+  const [readerAnchor, setReaderAnchor] = React.useState<MailReaderAnchor>()
   const selectedId = readerSelection?.id ?? null
   const setSelectedId = React.useCallback((id: string | null) => {
     setReaderSelection(id === null ? null : { id })
   }, [])
+  const [selectedTaskId, setSelectedTaskId] = React.useState<string | null>(null)
 
   const [composeOpen, setComposeOpen] = React.useState(false)
+  const closeBeforeNavigation = React.useRef<CloseBeforeNavigation>(null)
   const [composeDraft, setComposeDraft] = React.useState<ComposeDraft | undefined>()
   const composeGenerationRef = React.useRef(0)
   const composeOpenIntentRef = React.useRef<AbortController | null>(null)
@@ -599,42 +685,63 @@ export function MailPage() {
   const [language] = useLanguage()
   const [displayMode] = useDisplayMode()
   const isMobile = useIsMobile()
+  const compactLayout = isMobile || displayMode === "compact"
   const sidebarCollapsed = !isMobile && desktopSidebarCollapsed
 
-  // 手机端读邮件时往 history 里压一条记录：
-  // 从屏幕两侧滑一下触发的是浏览器「返回」，没有这条记录就会直接退出网页。
-  const readerHistoryPushed = React.useRef(false)
-  React.useEffect(() => {
-    if (!isMobile || !selectedId) return
-    if (
-      readerHistoryPushed.current ||
-      (window.history.state as { blueMailReader?: boolean } | null)?.blueMailReader
-    )
-      return
-    window.history.pushState({ ...(window.history.state || {}), blueMailReader: true }, "")
-    readerHistoryPushed.current = true
-  }, [isMobile, selectedId])
-
-  React.useEffect(() => {
-    if (!isMobile) return
-    function handleReaderPopState() {
-      if ((window.history.state as { blueMailReader?: boolean } | null)?.blueMailReader) return
-      // 我们压的那条被弹掉了 —— 回到列表，页面不离开。
-      readerHistoryPushed.current = false
-      setSelectedId(null)
-    }
-    window.addEventListener("popstate", handleReaderPopState)
-    return () => window.removeEventListener("popstate", handleReaderPopState)
-  }, [isMobile, setSelectedId])
-
-  // 点左上角返回也走 history，避免留下一条「幽灵」记录让下次返回卡住。
-  function closeReader() {
-    if (isMobile && (window.history.state as { blueMailReader?: boolean } | null)?.blueMailReader) {
-      window.history.back()
-      return
-    }
+  // 邮件与发送任务共用一条同页历史记录。换到另一封时沿用原记录。
+  const readerOpen = Boolean(taskView ? selectedTaskId : selectedId)
+  const readerHistory = React.useRef<{ href: string; closing: boolean } | null>(null)
+  const closeReader = React.useCallback(() => {
     setSelectedId(null)
-  }
+    setSelectedTaskId(null)
+  }, [setSelectedId])
+  const openReaderHistory = React.useCallback(() => {
+    if (readerHistory.current) return
+    const state: { blueMailReader?: boolean; idx?: number } | null = window.history.state
+    if (!state?.blueMailReader) {
+      // 保持 React Router 的历史位置连续，供站内导航和写信保护使用。
+      window.history.pushState({ ...state, idx: (state?.idx ?? 0) + 1, blueMailReader: true }, "")
+    }
+    readerHistory.current = { href: window.location.href, closing: false }
+  }, [])
+  const handleReaderPopState = React.useEffectEvent((event: PopStateEvent) => {
+    const entry = readerHistory.current
+    if (!entry || event.state?.blueMailReader) return
+    readerHistory.current = null
+    if (!entry.closing) closeReader()
+    // history.back() 是异步的。期间打开了新正文时保留这次选择。
+    else if (isMobile && readerOpen && window.location.href === entry.href) openReaderHistory()
+  })
+
+  React.useLayoutEffect(() => {
+    const onPopState = (event: PopStateEvent) => handleReaderPopState(event)
+    window.addEventListener("popstate", onPopState)
+    return () => window.removeEventListener("popstate", onPopState)
+  }, [])
+
+  React.useLayoutEffect(() => {
+    if (readerOpen) {
+      if (isMobile) openReaderHistory()
+      return
+    }
+    // 点返回、切换视图或轮询移除任务都退回原列表记录。
+    const entry = readerHistory.current
+    if (!entry || entry.closing) return
+    if (!window.history.state?.blueMailReader) {
+      readerHistory.current = null
+      return
+    }
+    entry.closing = true
+    window.history.back()
+  }, [isMobile, readerOpen, openReaderHistory])
+
+  const selectTask = React.useCallback(
+    (id: string | null) => {
+      if (id === null) closeReader()
+      else setSelectedTaskId(id)
+    },
+    [closeReader]
+  )
   // 保留当前邮箱、文件夹和筛选，重新搜索时从第一页开始。手机端沿用阅读器的返回路径。
   function searchSender(address: string) {
     focusSearch.current = !isMobile
@@ -730,8 +837,7 @@ export function MailPage() {
     nativeMove?: (event: TouchEvent) => void
   } | null>(null)
   const suppressTouchClickUntilRef = React.useRef(0)
-  // 详情自动补标的「已读」只应发生一次；用户手动标未读后要把 id 记下来，
-  // 否则详情重拉看到未读会立刻自动标回已读（右键标未读要点两次的根因）。
+  // 同一次阅读中，手动标为未读后即使详情刷新也不能自动改回已读。
   const autoRead = React.useRef(new MailAutoRead())
   const mailNotifyStateRef = React.useRef<Record<string, MailNotificationState>>({})
   const mailAudioContextRef = React.useRef<AudioContext | null>(null)
@@ -948,9 +1054,13 @@ export function MailPage() {
   })
   const navigationFoldersReady = allMailboxesView ? allFolders.isSuccess : folders.isSuccess
   const navigationLabelsReady = allMailboxesView ? allLabels.isSuccess : labels.isSuccess
+  const directoryFolders = allMailboxesView ? allFolders.data?.items : folders.data?.items
+  // 列表按名称查询，缺失的标准文件夹返回空页。侧栏和导航校验共用同一份目录，
+  // 自定义共享范围只使用接口明确返回的文件夹。
   const navigationFolders = React.useMemo(
-    () => (allMailboxesView ? allFolders.data?.items || [] : folders.data?.items || []),
-    [allMailboxesView, allFolders.data?.items, folders.data?.items]
+    () =>
+      restrictedSharedMailbox ? directoryFolders || [] : withStandardFolders(directoryFolders),
+    [directoryFolders, restrictedSharedMailbox]
   )
   const navigationLabels = React.useMemo(
     () => (allMailboxesView ? allLabels.data?.items || [] : labels.data?.items || []),
@@ -968,6 +1078,9 @@ export function MailPage() {
       setFolder(
         navigationFolders.find((item) => item.name === "Inbox")?.name || navigationFolders[0].name
       )
+      // 目录回退仍在 folder 视图，视图切换逻辑不会清理原正文。
+      setSelectedId(null)
+      setReaderAnchor(undefined)
     }
     if (
       mailView === "label" &&
@@ -990,6 +1103,7 @@ export function MailPage() {
     navigationLabels,
     navigationLabelsReady,
     selectedLabelId,
+    setSelectedId,
   ])
   React.useEffect(() => {
     if (
@@ -1040,8 +1154,9 @@ export function MailPage() {
     (page: ListResponse<ScheduledSend>) => checkedScheduledSends(page, activeMailboxId),
     [activeMailboxId]
   )
+  const scheduledKey = ["scheduled-sends", activeMailboxId] as const
   const scheduledSends = useQuery({
-    queryKey: ["scheduled-sends", activeMailboxId],
+    queryKey: scheduledKey,
     queryFn: () => api.scheduledSends(activeMailboxId),
     select: selectScheduled,
     enabled: scheduledEnabled,
@@ -1084,15 +1199,17 @@ export function MailPage() {
     (search.getListInput() === undefined ||
       sendQueueMessageId.trim() !== sendQueueFilters.messageId ||
       sendQueueRecipient.trim() !== sendQueueFilters.recipient)
-  const queueEnabled =
-    !resolvingMailLink && !!activeMailboxId && canViewSendQueue && !queueSearchPending
+  // 防抖期间仍可阅读已提交条件下的当前任务，但暂停查询和写操作。
+  const queueReadable = !resolvingMailLink && !!activeMailboxId && canViewSendQueue
+  const queueEnabled = queueReadable && !queueSearchPending
   const selectQueue = React.useCallback(
     (page: Awaited<ReturnType<typeof api.sendQueue>>) =>
       checkedSendQueue(page, activeMailboxId, sendQueueCursors),
     [activeMailboxId, sendQueueCursors]
   )
+  const sendQueueKey = ["send-queue", sendQueueRequest] as const
   const sendQueue = useQuery({
-    queryKey: ["send-queue", sendQueueRequest],
+    queryKey: sendQueueKey,
     queryFn: ({ signal }) => api.sendQueue(sendQueueRequest, { signal }),
     select: selectQueue,
     enabled: queueEnabled,
@@ -1359,12 +1476,12 @@ export function MailPage() {
     getNextPageParam: externalList.nextPageParam,
     enabled: externalListEnabled,
   })
+  // 显示模式只影响布局，跨标签页同步偏好时保留同一列表的页码和勾选。
   React.useEffect(() => {
     setMessagePageIndex(0)
     setSelection((current) => (current.ids.length || current.anchor ? { ids: [] } : current))
   }, [
     activeMailboxId,
-    displayMode,
     externalFolder,
     externalScope,
     folder,
@@ -1428,7 +1545,7 @@ export function MailPage() {
     // 透传 signal 以中止后台刷新。首载保留，写操作成功时再校正迟到的详情。
     queryFn: ({ signal }) =>
       mailView === "external"
-        ? api.externalMessage(selectedExternalAccountId, selectedId!)
+        ? api.externalMessage(selectedExternalAccountId, selectedId!, signal)
         : api.message(selectedId!, { markRead: false, signal }),
     enabled: readerEnabled,
   })
@@ -1568,6 +1685,7 @@ export function MailPage() {
     })
   }
   const deleteExternalAccount = useMutation({
+    ...confirmedWrite,
     mutationFn: async (id: string) => {
       requireMailMutationReceipt(await api.deleteExternalImapAccount(id))
     },
@@ -1707,6 +1825,7 @@ export function MailPage() {
     onSettled: (_, _error, { mailboxId }) => refreshMailLabels(qc, { mailboxId }),
   })
   const deleteLabel = useMutation({
+    ...confirmedWrite,
     mutationFn: async ({ id, mailboxId }: { id: string; mailboxId: string }) => {
       requireMailLabelReceipt(await api.deleteLabel(id, mailboxId), id, false, mailboxId)
     },
@@ -1734,26 +1853,11 @@ export function MailPage() {
     },
     onSettled: (_, _error, { mailboxId }) => refreshMailLabels(qc, { mailboxId }),
   })
-  function refreshAfterRemoval(ids: ReadonlySet<string>) {
-    return invalidateMailQueries(qc, (key) => {
-      // 单封移除写本地邮件或导入副本，无需重载正在浏览的直连 IMAP 列表。
-      if (!matchesMailAccount(key)) return false
-      if (key[0] === MESSAGE_DETAIL_QUERY_KEY) return ids.has(String(key[1]))
-      return [
-        "messages",
-        "external-messages",
-        MESSAGE_THREAD_QUERY_KEY,
-        "mail-external-folders",
-        "folders",
-        "folders-all",
-        "mail-stats",
-        "labels",
-        "labels-all",
-        "scheduled-sends",
-      ].includes(String(key[0]))
-    })
-  }
-  async function finishMessageRemoval(id: string, reader: MailReaderSelection | null | undefined) {
+  async function finishMessageRemoval(
+    target: MailIdentity,
+    reader: MailReaderSelection | null | undefined
+  ) {
+    const { id } = target
     setReaderSelection((current) => (current === reader && current?.id === id ? null : current))
     // 等待回执时用户可能已重新打开同一封信。保留活跃查询，让刷新校正文件夹和操作按钮。
     qc.removeQueries({
@@ -1761,54 +1865,43 @@ export function MailPage() {
       type: "inactive",
       predicate: ({ queryKey }) => matchesMailAccount(queryKey),
     })
-    await refreshAfterRemoval(new Set([id]))
+    await refreshRemovedMail(qc, target)
   }
   const del = useMutation({
+    ...confirmedWrite,
     mutationFn: async ({
       id,
       permanent,
       externalAccountId,
-    }: {
-      id: string
-      permanent: boolean
-      externalAccountId?: string
-    }) => {
+    }: MailIdentity & { permanent: boolean }) => {
       const result = permanent
         ? await api.delete(id)
         : await api.move(id, "Trash", externalAccountId)
       if (result?.ok !== true) throw new Error("无法确认删除结果，请检查邮件所在文件夹。")
     },
     onMutate: () => readerSelection,
-    onSuccess: async (_, { id }, reader) => {
-      await finishMessageRemoval(id, reader)
+    onSuccess: async (_, target, reader) => {
+      await finishMessageRemoval(target, reader)
       toast({ title: uiText("已删除") })
     },
-    onError: async (error, { id }) => {
-      await refreshAfterRemoval(new Set([id]))
+    onError: async (error, target) => {
+      await refreshRemovedMail(qc, target)
       toast({ title: uiText("请核对邮件位置后再删除"), description: errorMessage(error) })
     },
     // 超时前可能已移入回收站。沿用旧确认重试会变成永久删除。
     onSettled: () => setPendingConfirm(null),
   })
   const move = useMutation({
-    mutationFn: async ({
-      id,
-      folder,
-      externalAccountId,
-    }: {
-      id: string
-      folder: string
-      externalAccountId?: string
-    }) => {
+    mutationFn: async ({ id, folder, externalAccountId }: MailIdentity & { folder: string }) => {
       requireMailMutationReceipt(await api.move(id, folder, externalAccountId))
     },
     onMutate: () => readerSelection,
-    onSuccess: async (_, { id }, reader) => {
-      await finishMessageRemoval(id, reader)
+    onSuccess: async (_, target, reader) => {
+      await finishMessageRemoval(target, reader)
       toast({ title: uiText("已移动") })
     },
-    onError: async (error, { id }) => {
-      await refreshAfterRemoval(new Set([id]))
+    onError: async (error, target) => {
+      await refreshRemovedMail(qc, target)
       toast({ title: uiText("移动失败"), description: errorMessage(error) })
     },
   })
@@ -1931,6 +2024,7 @@ export function MailPage() {
     onSettled: () => qc.invalidateQueries({ queryKey: ["mail-external-accounts"] }),
   })
   const deleteFolder = useMutation({
+    ...confirmedWrite,
     mutationFn: async ({
       item,
       mailboxId,
@@ -1972,11 +2066,18 @@ export function MailPage() {
         description: errorMessage(error),
       }),
   })
-  const [checkedTaskIds, setCheckedTaskIds] = React.useState<string[]>([])
+  const [taskSelection, setTaskSelection] = React.useState(() => deliverySelection([]))
+  const checkedTaskIds = taskSelection.ids
+  const setCheckedTaskIds = React.useCallback((update: React.SetStateAction<string[]>) => {
+    setTaskSelection((current) => {
+      const ids = typeof update === "function" ? update(current.ids) : update
+      return deliverySelection(ids, current)
+    })
+  }, [])
   type DeliveryRequest = {
     items: (ScheduledSend | SendQueueItem)[]
     action: DeliveryAction
-    submitted?: string[]
+    submitted?: typeof taskSelection
   }
   // mutation.isPending 仅跟踪最后一次调用。切换到另一行并发操作时，每行独立等待刷新。
   const deliveryKey = ["mail-delivery-action"]
@@ -1988,11 +2089,20 @@ export function MailPage() {
     pendingDeliveries.flatMap(({ items }) => items.map((item) => item.id))
   )
   const delivery = useMutation({
+    ...confirmedWrite,
     mutationKey: deliveryKey,
     mutationFn: ({ items, action }: DeliveryRequest) => runDeliveryTasks(items, action, api),
     onSuccess: ({ completed, failed, firstError }, { action, items, submitted }) => {
       if (submitted) {
-        setCheckedTaskIds((current) => finishDeliverySelection(current, submitted, completed))
+        setTaskSelection((current) => {
+          const ids = finishDeliverySelection(
+            current.ids,
+            submitted.ids,
+            completed,
+            (id) => current.marks.get(id) === submitted.marks.get(id)
+          )
+          return deliverySelection(ids, current)
+        })
       }
       const retry = action === "retry"
       if (failed) {
@@ -2022,7 +2132,37 @@ export function MailPage() {
             (key) => key[0] === "send-queue" || key[0] === "send-queue-audit"
           ),
   })
+  function canSubmitOnline({ listKey, offlineHint }: OnlineWrite) {
+    if (isMailOffline()) {
+      if (listKey) void qc.invalidateQueries({ queryKey: listKey, exact: true })
+      toast({
+        title: uiText("网络已断开，操作未提交"),
+        description: offlineHint ?? uiText("请联网后核对最新列表，再重新确认。"),
+      })
+      return false
+    }
+    if (!listKey) return true
+    const state = qc.getQueryState(listKey)
+    if (!state || state.isInvalidated) {
+      toast({ title: uiText("列表尚未更新，请刷新后重新确认") })
+      return false
+    }
+    return true
+  }
+  function confirmOnline(confirmation: PendingConfirm & OnlineWrite) {
+    if (!canSubmitOnline(confirmation)) return
+    setPendingConfirm({
+      ...confirmation,
+      onConfirm: () => {
+        const ready = canSubmitOnline(confirmation)
+        // 单项删除提交后保留弹窗等待回执，整箱操作、批量取消或未提交时立即关闭。
+        if (!ready || confirmation.listKey) setPendingConfirm(null)
+        if (ready) confirmation.onConfirm()
+      },
+    })
+  }
   const clearSendQueue = useMutation({
+    ...confirmedWrite,
     mutationFn: (clear: ReturnType<typeof prepareQueueClear>) => clear(() => qc.clear()),
     // 服务端逐条取消后再删除历史，失败也可能已有部分写入。
     onSettled: () =>
@@ -2058,7 +2198,8 @@ export function MailPage() {
   const confirmClearSendQueue = () => {
     if (!selectedMailbox || !canSendSelectedMailbox || clearSendQueue.isPending) return
     const clear = prepareQueueClear(selectedMailbox.id)
-    setPendingConfirm({
+    confirmOnline({
+      listKey: sendQueueKey,
       destructive: true,
       title: uiText("清空发送队列？"),
       description: uiMessage(
@@ -2066,13 +2207,11 @@ export function MailPage() {
         [selectedMailbox.address]
       ),
       confirmText: "清空发送队列",
-      onConfirm: () => {
-        setPendingConfirm(null)
-        clearSendQueue.mutate(clear)
-      },
+      onConfirm: () => clearSendQueue.mutate(clear),
     })
   }
   const clearFolder = useMutation({
+    ...confirmedWrite,
     mutationFn: ({
       payload,
     }: {
@@ -2081,12 +2220,12 @@ export function MailPage() {
       reader: MailReaderSelection | null
       submitted: MailSelection
     }) => runFolderBatches("clear", () => api.clearFolder(payload), 200),
-    onSuccess: async ({ count, remaining }, { scope, reader, submitted }) => {
+    onSuccess: async ({ count, remaining }, { payload, scope, reader, submitted }) => {
       if (!remaining && mailListScopeRef.current === scope) {
         setSelection((current) => (current === submitted ? { ids: [] } : current))
         setReaderSelection((current) => (current === reader ? null : current))
       }
-      await refreshMailBatch(qc, "clear")
+      await refreshMailBatch(qc, "clear", undefined, payload.mailboxId)
       toast({
         title: remaining > 0 ? uiText("部分邮件未能清空") : uiText("已清空文件夹"),
         description:
@@ -2095,8 +2234,8 @@ export function MailPage() {
             : uiMessage("已永久删除 {0} 封邮件，无法恢复", [count]),
       })
     },
-    onError: async (error) => {
-      await refreshMailBatch(qc, "clear")
+    onError: async (error, { payload }) => {
+      await refreshMailBatch(qc, "clear", undefined, payload.mailboxId)
       toast({
         title:
           error instanceof FolderBatchError && error.completed > 0
@@ -2118,12 +2257,20 @@ export function MailPage() {
     }
     if (items.some((item) => pendingTaskIds.has(item.id))) return
     if (action !== "cancelSchedule" && clearSendQueue.isPending) return
-    const request = { items, action, submitted: batch ? checkedTaskIds : undefined }
+    const request = { items, action, submitted: batch ? taskSelection : undefined }
+    const guard = {
+      listKey: action === "cancelSchedule" ? scheduledKey : sendQueueKey,
+      offlineHint:
+        action === "cancelSchedule" && items.some((item) => item.status === "pending")
+          ? uiText("邮件仍可能按原计划发送。请联网后核对最新状态，再决定是否取消。")
+          : undefined,
+    }
     if (!batch || action === "retry") {
-      delivery.mutate(request)
+      if (canSubmitOnline(guard)) delivery.mutate(request)
       return
     }
-    setPendingConfirm({
+    confirmOnline({
+      ...guard,
       destructive: true,
       title: uiText(action === "cancelSchedule" ? "取消选中的定时邮件？" : "取消选中的发送任务？"),
       description: uiMessage("将取消 {0} 条任务，跳过 {1} 条不可取消的任务。", [
@@ -2131,14 +2278,11 @@ export function MailPage() {
         rows.length - items.length,
       ]),
       confirmText: "取消任务",
-      onConfirm: () => {
-        setPendingConfirm(null)
-        delivery.mutate(request)
-      },
+      onConfirm: () => delivery.mutate(request),
     })
   }
 
-  const markAllRead = useMutation({
+  const markReadOptions = mutationOptions({
     mutationFn: async (target: MailReadAction) => {
       // 确认时固定邮箱和文件夹，切换视图不能改变本次操作的范围。
       if ("folder" in target) {
@@ -2157,7 +2301,9 @@ export function MailPage() {
       return { ...result, folder: false }
     },
     onSettled: (_, _error, target) =>
-      refreshMailBatch(qc, "read", "ids" in target ? new Set(target.ids) : undefined),
+      "folder" in target
+        ? refreshMailBatch(qc, "read", undefined, target.mailboxId)
+        : refreshMailBatch(qc, "read", new Set(target.ids)),
     onSuccess: ({ count, remaining, folder: wholeFolder }) => {
       toast({
         title:
@@ -2179,6 +2325,10 @@ export function MailPage() {
         description: errorMessage(error instanceof FolderBatchError ? error.cause : error),
       }),
   })
+  const markAllRead = useMutation({ ...markReadOptions, ...confirmedWrite })
+  const markPageRead = useMutation(markReadOptions)
+  const markReadPending = markAllRead.isPending || markPageRead.isPending
+  const folderActionPending = clearFolder.isPending || markReadPending
 
   React.useEffect(() => {
     if (!mailboxList.isSuccess) return
@@ -2601,8 +2751,16 @@ export function MailPage() {
   // 刷新失败时查询仍可能带有缓存正文（例如共享权限刚被收回）。
   // 两种布局只展示当次错误，避免旧正文和操作按钮与错误页同时出现。
   const selected = readableMailData(readerEnabled, detail)
+  // 首次读取暂停时既不在加载也没有报错。后台刷新暂停时仍可阅读已校验的缓存。
   const detailFailure =
-    readerEnabled && detail.isError ? (
+    readerEnabled && detail.isPending && detail.isPaused ? (
+      <div role="status" className="grid h-full min-h-0 flex-1 place-items-center overflow-y-auto">
+        <MailEmptyState
+          text={uiText("网络连接已断开，联网后将继续打开邮件。")}
+          icon={<WifiOff className="size-6" />}
+        />
+      </div>
+    ) : readerEnabled && detail.isError ? (
       <MessageDetailError
         error={detail.error}
         retrying={detail.isFetching}
@@ -2610,11 +2768,18 @@ export function MailPage() {
       />
     ) : null
   const messageList = mailView === "external" ? externalMessages : messages
+  const searchPending = messageList.isPlaceholderData || query !== debouncedQuery
+  // React Query 把占位页也标为成功。请求暂停时只展示当前查询自己的缓存。
+  const messageListWaitingForNetwork =
+    !!refreshList &&
+    messageList.isPaused &&
+    (messageList.isPending || messageList.isPlaceholderData)
   const messageListLoading =
     messageList.isLoading ||
     (!sharedSelectionReady && (folders.isLoading || labels.isLoading)) ||
     (mailView === "external" && (publicSettings.isLoading || externalMailAccounts.isLoading))
-  const messagePages = readableMailData(!!refreshList, messageList)?.pages || []
+  const messagePages =
+    readableMailData(!!refreshList && !messageListWaitingForNetwork, messageList)?.pages || []
   // IMAP 先搜索 UID 再取摘要。期间邮件可能被移走，后续 UID 游标仍可用。
   const allowEmptyWithCursor = mailView === "external" && externalMode === "remote"
   const pagePosition = mailPagePosition(messagePages, messagePageIndex, allowEmptyWithCursor)
@@ -2625,8 +2790,23 @@ export function MailPage() {
     () => currentMessagePage?.items || [],
     [currentMessagePage?.items]
   )
-  // 详情通常没有 threadCount。只有当前有效页里同一邮箱、同一会话的行
-  // 明确为单封时才跳过查询。深链、跨页跳转和旧版响应仍按需取会话。
+  // 轮询同时更新首页和可见页。新回复可能把当前邮件挤出这一页，
+  // 此时仍能从同邮箱的其他会话成员取得封数。搜索占位页不参与判断。
+  const firstPageItems = messagePages[0]?.items
+  const { listedCount, singleMessage } = React.useMemo(() => {
+    if (messageList.isPlaceholderData || mailView === "external" || !selected?.threadId) return {}
+    const matches = (row: MailMessage) =>
+      row.mailboxId === selected.mailboxId &&
+      row.threadId === selected.threadId &&
+      !!row.threadCount
+    const current = allMessages.find((row) => row.id === selected.id && matches(row))
+    const member =
+      current ??
+      allMessages.find(matches) ??
+      (firstPageItems !== allMessages ? firstPageItems?.find(matches) : undefined)
+    return { listedCount: member?.threadCount, singleMessage: current?.threadCount === 1 }
+  }, [allMessages, firstPageItems, mailView, messageList.isPlaceholderData, selected])
+  // 只有当前页的所选邮件明确为单封时才跳过查询。
   const threadEnabled =
     !!selectedId &&
     canReadMail &&
@@ -2634,14 +2814,7 @@ export function MailPage() {
     !selected?.externalAccountId &&
     detail.isSuccess &&
     !!selected?.threadId &&
-    (messageList.isPlaceholderData ||
-      !allMessages.some(
-        (row) =>
-          row.id === selected.id &&
-          row.mailboxId === selected.mailboxId &&
-          row.threadId === selected.threadId &&
-          row.threadCount === 1
-      ))
+    !singleMessage
   const ownsThreadMailbox = React.useMemo(
     () =>
       threadEnabled &&
@@ -2668,13 +2841,34 @@ export function MailPage() {
   React.useEffect(() => {
     if (readerThread?.refetch && !thread.isFetching) void refetchThread()
   }, [readerThread?.refetch, thread.isFetching, refetchThread])
-  const messageTotalCount = currentMessagePage?.totalCount
+  // 事件同步和手动刷新可能已在重取会话。等它们完成后再核对，
+  // 同一次封数变化只补查一次，即使返回的成员数仍与列表不同。
+  const threadMailboxId = ownsThreadMailbox ? selected?.mailboxId : undefined
+  const threadId = selected?.threadId
+  const readerCount = readerThread?.items.length
+  const lastThreadCount = React.useRef<{
+    mailboxId: string
+    threadId: string
+    count?: number
+  } | null>(null)
+  React.useEffect(() => {
+    if (!threadMailboxId || !threadId) {
+      lastThreadCount.current = null
+      return
+    }
+    const previous = lastThreadCount.current
+    if (previous?.mailboxId !== threadMailboxId || previous.threadId !== threadId) {
+      lastThreadCount.current = { mailboxId: threadMailboxId, threadId, count: listedCount }
+      return
+    }
+    if (!listedCount || previous.count === listedCount || thread.fetchStatus !== "idle") return
+    previous.count = listedCount
+    if (readerCount && readerCount !== listedCount) void refetchThread({ cancelRefetch: false })
+  }, [threadMailboxId, threadId, listedCount, readerCount, thread.fetchStatus, refetchThread])
+  const resultPage = searchPending ? undefined : currentMessagePage
+  const messageTotalCount = resultPage?.totalCount
   // 搜索条件变化后，旧的选中邮件若不在新结果中就清空，避免详情区像是命中了搜索。
-  const messagesSettled =
-    query === debouncedQuery &&
-    !!currentMessagePage &&
-    !messageList.isFetching &&
-    !messageList.isPlaceholderData
+  const messagesSettled = !!resultPage && !messageList.isFetching
   React.useEffect(() => {
     if (selectionQueryRef.current === debouncedQuery || !messagesSettled) return
     selectionQueryRef.current = debouncedQuery
@@ -2693,17 +2887,14 @@ export function MailPage() {
     setMessagePageIndex,
     setSelection,
   ])
-  const readerRemote = readTarget?.remote
-  const readerKey = selectedId ? mailMessageKey(selectedId, readerRemote) : ""
+  const readerKey = selectedId ? mailMessageKey(selectedId, readTarget?.remote) : ""
 
-  // 深链（Telegram 推送里的「打开邮件」）与会话面板会直接 setSelectedId，绕过
-  // openMessage 的「列表行未读 → 标已读」分支；那条路拿不到行对象，正文读完
-  // 角标却不减、刷新后仍是未读。详情回来看服务端状态补一次；同一个 id 只补一次，
-  // 失败不自动重试（避免每轮渲染都打接口，切走再回来会重试）。
   React.useLayoutEffect(() => {
     // 暂时无法确认直连账号或已读权限时，不能把同一 UID 当成本地邮件重新计次。
     if (!selectedId || readTarget) autoRead.current.select(readerKey)
   }, [readerKey, selectedId, readTarget])
+  // 列表、会话和深链都等当前阅读器取得校验通过的详情后再自动标为已读。
+  // 加载失败或提前切走不消耗本次机会，写入失败则等重新打开后再试。
   React.useEffect(() => {
     const message = selected
     if (!message || message.isRead) return
@@ -2787,7 +2978,7 @@ export function MailPage() {
       ),
     [currentScheduledPage, filteredScheduledItems, scheduledPageSize]
   )
-  const queueData = readableMailData(queueEnabled, sendQueue)
+  const queueData = readableMailData(queueReadable, sendQueue)
   const sendQueueItems = queueData?.items || []
   const queueResultTotal = mailView === "sendQueue" ? queueData?.total : undefined
   React.useEffect(() => {
@@ -2814,7 +3005,6 @@ export function MailPage() {
         navigationFolders,
         allMailboxesView ? 0 : starredCount,
         allMailboxesView || includeStarredView,
-        !allMailboxesView && restrictedSharedMailbox,
         allMailboxesView || !canScheduleSelectedMailbox ? 0 : scheduledCount,
         !allMailboxesView && canScheduleSelectedMailbox,
         allMailboxesView || !canViewSendQueue ? 0 : sendQueueCount,
@@ -2826,7 +3016,6 @@ export function MailPage() {
       allMailboxesView,
       starredCount,
       includeStarredView,
-      restrictedSharedMailbox,
       canScheduleSelectedMailbox,
       scheduledCount,
       canViewSendQueue,
@@ -2843,17 +3032,9 @@ export function MailPage() {
     selectedExternalAccount?.name || "",
     selectedExternalFolderItem
   )
-  const externalFolderTitle = (() => {
-    if (selectedExternalFolderItem) {
-      const label =
-        folderLabels[selectedExternalFolderItem.role] ||
-        folderLabels[selectedExternalFolderItem.name]
-      return label
-        ? uiText(label)
-        : selectedExternalFolderItem.displayName || selectedExternalFolderItem.name
-    }
-    return folderLabels[externalFolder] ? uiText(folderLabels[externalFolder]) : externalFolder
-  })()
+  const externalFolderTitle = externalFolderLabel(
+    selectedExternalFolderItem ?? { name: externalFolder }
+  )
   const labelItems = navigationLabels
   const selectedLabel = labelItems.find((item) => item.id === selectedLabelId)
   const viewTitle =
@@ -2867,9 +3048,7 @@ export function MailPage() {
             ? uiText("星标邮件")
             : mailView === "label"
               ? selectedLabel?.name || uiText("标签")
-              : folderLabels[folder]
-                ? uiText(folderLabels[folder])
-                : folder
+              : localFolderLabel(folder, language)
   const emptyMessage = getEmptyMessage(
     mailView,
     mailView === "external" ? externalFolder : folder,
@@ -2912,7 +3091,7 @@ export function MailPage() {
     ]
   )
   const markAllReadDisabled =
-    !readAction || markAllRead.isPending || bulkPending || messageList.isFetchingNextPage
+    !readAction || folderActionPending || bulkPending || messageList.isFetchingNextPage
   const markAllReadTitle =
     readAction && "folder" in readAction
       ? uiText("全部已读")
@@ -2967,8 +3146,9 @@ export function MailPage() {
   })()
   function confirmClearCurrentFolder() {
     const target = clearableFolderTarget
-    if (!target || clearFolder.isPending) return
-    setPendingConfirm({
+    if (!target || !refreshList || folderActionPending) return
+    confirmOnline({
+      listKey: refreshList.queryKey,
       destructive: true,
       title: target.title,
       description: uiMessage(
@@ -2976,15 +3156,13 @@ export function MailPage() {
         [viewTitle, messageTotalCount ?? visibleMessages.length]
       ),
       confirmText: target.label,
-      onConfirm: () => {
-        setPendingConfirm(null)
+      onConfirm: () =>
         clearFolder.mutate({
           payload: target.payload,
           scope: pageRequestScope,
           reader: readerSelection,
           submitted: selection,
-        })
-      },
+        }),
     })
   }
   const visibleMessageIds = React.useMemo(
@@ -3057,46 +3235,42 @@ export function MailPage() {
     selectedLabelId,
     debouncedQuery,
     messagePageSize,
-    displayMode,
   ])
+  // 阅读位置跟随已提交的搜索和页码。取消防抖中的输入或输入法候选后，
+  // 已自动标为已读的邮件仍需按打开时的顺序定位前后封。
+  const readerPageScope = React.useMemo(
+    () => ({ mailListScope, messagePageIndex }),
+    [mailListScope, messagePageIndex]
+  )
   // 输入后到防抖请求发出前也要丢弃旧翻页结果，避免重挂载正在显示的列表。
   // 页码变化或切走再返回同一查询时，之前的请求也已过期。只在提交渲染后
   // 更新引用，避免被中断的渲染使仍在显示的页面失效。
   const pageRequestScope = React.useMemo(
-    () => ({ mailListScope, query, messagePageIndex }),
-    [mailListScope, query, messagePageIndex]
+    () => ({ readerPageScope, query }),
+    [readerPageScope, query]
   )
   const mailListScopeRef = React.useRef(pageRequestScope)
   React.useLayoutEffect(() => {
     mailListScopeRef.current = pageRequestScope
   }, [pageRequestScope])
-  const [readerAnchor, setReaderAnchor] = React.useState<MailReaderAnchor>()
   const { previousMessage, nextMessage, nextUnread } = React.useMemo<{
     previousMessage?: MailMessage
     nextMessage?: MailMessage
     nextUnread?: MailMessage
   }>(
     () =>
-      messageList.isPlaceholderData || query !== debouncedQuery
+      searchPending
         ? {}
         : {
-            ...mailReaderNeighbors(displayedMessages, selectedId, pageRequestScope, readerAnchor),
+            ...mailReaderNeighbors(displayedMessages, selectedId, readerPageScope, readerAnchor),
             nextUnread: nextUnreadOnPage(
               displayedMessages,
               selectedId,
-              pageRequestScope,
+              readerPageScope,
               readerAnchor
             ),
           },
-    [
-      messageList.isPlaceholderData,
-      query,
-      debouncedQuery,
-      displayedMessages,
-      selectedId,
-      pageRequestScope,
-      readerAnchor,
-    ]
+    [searchPending, displayedMessages, selectedId, readerPageScope, readerAnchor]
   )
   // 结构化搜索和筛选使用同一套失效条件。标志变更后当前行可能从新结果中消失。
   const listTracksRead = refreshList && mailListUsesFlag(refreshList.queryKey, "read")
@@ -3108,11 +3282,15 @@ export function MailPage() {
       !messageList.isPlaceholderData &&
         refreshList &&
         (listTracksRead || mailListUsesFlag(refreshList.queryKey, "starred"))
-        ? { scope: pageRequestScope, id, order: displayedMessages.map((row) => row.id) }
+        ? { scope: readerPageScope, id, order: displayedMessages.map((row) => row.id) }
         : undefined
     )
     setSelectedId(id)
   }
+  // 菜单坐标属于打开它的布局，列表切换单双栏后原位置已失效。
+  React.useLayoutEffect(() => {
+    setMessageContextMenu(null)
+  }, [compactLayout])
   const menuRow = currentMailMenuRow(
     pageActionsReady ? messageContextMenu : null,
     pageRequestScope,
@@ -3123,8 +3301,16 @@ export function MailPage() {
   React.useEffect(() => {
     if (messageContextMenu && !menuRow) setMessageContextMenu(null)
   }, [messageContextMenu, menuRow])
-  const searchPending = messageList.isPlaceholderData || query !== debouncedQuery
-  const messagePageLoading = messageList.fetchStatus !== "idle" || searchPending
+  const messagePageLoading =
+    searchPending || messageList.isFetching || (messageList.isPaused && !currentMessagePage)
+  // 请求途中断网时，重试仍可填充缓存，但不能在重连后替用户翻页或清空新勾选。
+  // 单独记录翻页请求，避免勾选变化影响批量操作和右键菜单的作用域。
+  const nextPageRequest = React.useRef(0)
+  React.useLayoutEffect(() => {
+    return () => {
+      nextPageRequest.current += 1
+    }
+  }, [pageRequestScope, selection, messageList.isPaused])
 
   function toggleCompactSelect(messageId: string, checked: boolean, extend: boolean) {
     if (!canOrganizeCurrentView || selectionDisabled) return
@@ -3146,18 +3332,25 @@ export function MailPage() {
   async function nextMessagePage() {
     if (!hasNextMessagePage || messagePageLoading || !refreshList) return
 
-    const scopeAtStart = pageRequestScope
+    const request = ++nextPageRequest.current
+    const current = () => nextPageRequest.current === request
     const nextIndex = messagePageIndex + 1
     try {
-      const next = await loadNextMailPage(
-        qc,
-        refreshList.queryKey,
-        nextIndex,
-        () => mailListScopeRef.current === scopeAtStart,
-        messageList.fetchNextPage
-      )
-      if (mailListScopeRef.current !== scopeAtStart) return
-      if (next && isNavigableMailPage(next, allowEmptyWithCursor)) {
+      // 只使用当前列表已校验的可读页，离线时不等待刷新，也不排队请求新游标。
+      const cacheOnly = messageList.isPaused || isMailOffline()
+      const next = cacheOnly
+        ? messagePages[nextIndex]
+        : await loadNextMailPage(
+            qc,
+            refreshList.queryKey,
+            nextIndex,
+            current,
+            messageList.fetchNextPage
+          )
+      if (!current()) return
+      if (cacheOnly && !next) {
+        toast({ title: uiText("下一页尚未缓存，请联网后重试") })
+      } else if (next && isNavigableMailPage(next, allowEmptyWithCursor)) {
         setMessagePageIndex(nextIndex)
         setSelection({ ids: [] })
       } else if (next) {
@@ -3165,7 +3358,7 @@ export function MailPage() {
         await qc.invalidateQueries({ queryKey: refreshList.queryKey, exact: true })
       }
     } catch (error) {
-      if (mailListScopeRef.current !== scopeAtStart) return
+      if (!current()) return
       toast({ title: uiText("加载下一页失败"), description: errorMessage(error) })
     }
   }
@@ -3281,7 +3474,7 @@ export function MailPage() {
     // 回收站里的「删除」是永久删除（行 + maildir 文件 + 附件），其它文件夹只是
     // 移入回收站。两者用同一句「将被删除」会让用户在不可恢复的操作前没有警觉。
     const permanent = isTrashFolder(message.folder)
-    setPendingConfirm({
+    confirmOnline({
       destructive: true,
       title: permanent ? "彻底删除这封邮件？" : "删除这封邮件？",
       description: permanent
@@ -3293,6 +3486,7 @@ export function MailPage() {
       onConfirm: () =>
         del.mutate({
           id: message.id,
+          mailboxId: message.mailboxId,
           permanent,
           externalAccountId: resolveMessageExternalAccountId(message),
         }),
@@ -3301,19 +3495,17 @@ export function MailPage() {
   function confirmMarkAllRead() {
     if (markAllReadDisabled || !readAction) return
     if ("ids" in readAction) {
-      markAllRead.mutate(readAction)
+      markPageRead.mutate(readAction)
       return
     }
-    setPendingConfirm({
+    confirmOnline({
+      listKey: localList.queryKey,
       title: uiText("全部标为已读？"),
       description: uiMessage("将把“{0}”中的全部未读邮件标为已读，包括不在当前页的邮件。", [
-        folderLabels[readAction.folder] || readAction.folder,
+        localFolderLabel(readAction.folder, language),
       ]),
       confirmText: "全部已读",
-      onConfirm: () => {
-        setPendingConfirm(null)
-        markAllRead.mutate(readAction)
-      },
+      onConfirm: () => markAllRead.mutate(readAction),
     })
   }
   // 取原文或附件期间可能切换邮箱或打开另一封邮件。旧请求不得在新上下文中
@@ -3361,7 +3553,7 @@ export function MailPage() {
       if (signal.aborted) return null
       if (current) return current
       const loaded = message.externalAccountId
-        ? await api.externalMessage(message.externalAccountId, message.id)
+        ? await api.externalMessage(message.externalAccountId, message.id, signal)
         : await api.message(message.id, { markRead: false, signal })
       return matchesMailDetail(loaded, message) && validMailRow(loaded) && usableComposeBody(loaded)
         ? loaded
@@ -3645,12 +3837,7 @@ export function MailPage() {
     event.preventDefault()
     event.stopPropagation()
     // 窄屏、紧凑布局和键盘菜单都留在当前列表位置。
-    if (
-      !isMobile &&
-      "clientX" in event &&
-      displayMode !== "compact" &&
-      message.folder !== "Drafts"
-    ) {
+    if (!compactLayout && "clientX" in event && message.folder !== "Drafts") {
       selectReaderMessage(message.id)
     }
     setMessageContextMenu({ scope: pageRequestScope, message, ...contextMenuAnchorPoint(event) })
@@ -3706,7 +3893,7 @@ export function MailPage() {
     setExternalAccountContextMenu(null)
   }
   function confirmDeleteExternalAccount(account: ExternalImapAccount) {
-    setPendingConfirm({
+    confirmOnline({
       destructive: true,
       title: uiMessage("删除外部邮箱“{0}”？", [externalAccountLabel(account)]),
       description: uiText("会删除这个账号的本地同步邮件和映射；远端邮箱本身不会被删除。"),
@@ -3751,8 +3938,7 @@ export function MailPage() {
   }
   function reorderCustomFolder(draggedId: string, target: FolderDropTarget) {
     if (!canEditFolders || reorderFolders.isPending) return
-    const foldersByID = new Map(navigationFolders.map((item) => [item.id, item]))
-    const dragged = foldersByID.get(draggedId)
+    const dragged = directoryFolders?.find((item) => item.id === draggedId)
     if (!dragged || !isCustomMailFolder(dragged)) return
     const menuWithoutDragged = mailMenuItems.filter(
       (item) => !(item.type === "folder" && item.folderId === draggedId)
@@ -3768,7 +3954,7 @@ export function MailPage() {
       key: dragged.id,
       folderId: dragged.id,
       folderName: dragged.name,
-      label: folderLabels[dragged.name] ? uiText(folderLabels[dragged.name]) : dragged.name,
+      label: dragged.name,
       icon: folderIcons[dragged.role] || <Inbox className="h-4 w-4" />,
       count: dragged.name === "Drafts" ? dragged.totalCount : dragged.unreadCount,
       custom: true,
@@ -3787,9 +3973,9 @@ export function MailPage() {
   }
   function confirmDeleteFolder(item: MailMenuItem) {
     if (item.type !== "folder" || !item.custom) return
-    setPendingConfirm({
+    confirmOnline({
       destructive: true,
-      title: uiMessage("删除文件夹“{0}”？", [item.label]),
+      title: uiMessage("删除文件夹“{0}”？", [item.folderName]),
       description: uiText("文件夹内的邮件会移回收件箱，不会被删除。"),
       confirmText: "删除文件夹",
       onConfirm: () => deleteFolder.mutate({ item, mailboxId: activeMailboxId }),
@@ -3798,7 +3984,7 @@ export function MailPage() {
   function confirmDeleteLabel(label: MailLabel) {
     // 删除标签会从所有邮件上摘掉它，且没有撤销入口；以前排序模式里点一下垃圾桶
     // 就直接删了，误点只能逐封重新打标。与文件夹删除同一套确认弹窗。
-    setPendingConfirm({
+    confirmOnline({
       destructive: true,
       title: uiMessage("删除标签“{0}”？", [label.name]),
       description: uiText("标签会从所有邮件上移除，邮件本身不会被删除。"),
@@ -3916,9 +4102,14 @@ export function MailPage() {
     setDraggingExternalAccountId("")
     setExternalAccountDropTarget(null)
   }
-  // 侧栏 Sheet 关闭后，留在状态里的菜单不能再等下一次打开时冒出来。
-  React.useEffect(() => {
-    if (!isMobile || mobileSidebarOpen) return
+  // 跨到桌面时 Sheet 会卸载，先清除它的打开状态和菜单。
+  React.useLayoutEffect(() => {
+    if (!isMobile) {
+      if (!mobileSidebarOpen) return
+      setMobileSidebarOpen(false)
+    } else if (mobileSidebarOpen) {
+      return
+    }
     setSidebarContextMenu(null)
     setLabelContextMenu(null)
     setExternalAccountContextMenu(null)
@@ -4122,7 +4313,6 @@ export function MailPage() {
     message: MailMessage
   ) {
     closeMessageContextMenu()
-    const externalAccountId = resolveMessageExternalAccountId(message)
     if (action === "open") {
       openMessage(message.id, message)
       return
@@ -4148,53 +4338,19 @@ export function MailPage() {
       return
     }
     if (action === "archive") {
-      if (mailView === "external" && !externalMessagesStoredLocally) return
-      if (mailView === "external" && !externalAccountId) return
-      move.mutate({
-        id: message.id,
-        folder: isArchiveFolder(message.folder) ? "Inbox" : "Archive",
-        externalAccountId,
-      })
+      moveMessageToFolder(message, isArchiveFolder(message.folder) ? "Inbox" : "Archive")
       return
     }
     if (action === "trash") {
-      if (mailView === "external" && !externalMessagesStoredLocally) return
-      if (mailView === "external" && !externalAccountId) return
-      move.mutate({
-        id: message.id,
-        folder: "Trash",
-        externalAccountId,
-      })
+      moveMessageToFolder(message, "Trash")
       return
     }
     if (action === "spam") {
-      if (mailView === "external" && !externalMessagesStoredLocally) return
-      if (mailView === "external" && !externalAccountId) return
-      move.mutate({
-        id: message.id,
-        folder: "Spam",
-        externalAccountId,
-      })
+      moveMessageToFolder(message, "Spam")
       return
     }
-    if (action === "notspam") {
-      if (mailView === "external" && !externalMessagesStoredLocally) return
-      if (mailView === "external" && !externalAccountId) return
-      move.mutate({
-        id: message.id,
-        folder: "Inbox",
-        externalAccountId,
-      })
-      return
-    }
-    if (action === "untrash") {
-      if (mailView === "external" && !externalMessagesStoredLocally) return
-      if (mailView === "external" && !externalAccountId) return
-      move.mutate({
-        id: message.id,
-        folder: "Inbox",
-        externalAccountId,
-      })
+    if (action === "notspam" || action === "untrash") {
+      moveMessageToFolder(message, "Inbox")
       return
     }
     if (action === "delete") {
@@ -4206,9 +4362,10 @@ export function MailPage() {
   }
   function moveMessageToFolder(message: MailMessage, folderName: string) {
     const externalAccountId = resolveMessageExternalAccountId(message)
-    if (mailView === "external" && !externalAccountId) return
+    if (mailView === "external" && (!externalMessagesStoredLocally || !externalAccountId)) return
     move.mutate({
       id: message.id,
+      mailboxId: message.mailboxId,
       folder: folderName,
       // 外部视图移动必须带账号，后端才会把 Spam/Trash/Archive 解析成
       // 该账号的镜像文件夹；漏了会落到普通文件夹并从外部视图消失。
@@ -4268,21 +4425,6 @@ export function MailPage() {
       return
     }
     selectReaderMessage(messageId)
-    if (message && !message.isRead && canOrganizeSelectedMailbox && readTarget) {
-      // 与详情自动已读 effect 共用守卫，避免同一封邮件发两次 mark-read。
-      const key = mailMessageKey(message.id, readerRemote)
-      autoRead.current.select(key)
-      if (autoRead.current.claim(key)) {
-        writeFlag({
-          session: revisions,
-          id: message.id,
-          mailboxId: message.mailboxId,
-          field: "isRead",
-          value: true,
-          ...readTarget,
-        })
-      }
-    }
   }
   async function refreshMail() {
     if (refreshing || autoRefreshing) return
@@ -4314,8 +4456,12 @@ export function MailPage() {
     const copied = await copyToClipboard(selectedMailbox.address)
     toast({ title: copied ? "邮箱地址已复制" : "复制失败，请手动选择地址" })
   }
+  function navigateToProfile(path: string) {
+    if (closeBeforeNavigation.current) closeBeforeNavigation.current(() => navigate(path))
+    else navigate(path)
+  }
   function openSettings() {
-    navigate("/profile")
+    navigateToProfile("/profile")
   }
   // 搜索输入、阅读和轮询状态变化不重建侧栏。事件始终使用最近一次提交的拖拽状态和权限。
   const sidebarActions = {
@@ -4553,7 +4699,7 @@ export function MailPage() {
         }}
         onSettings={() => {
           closeExternalAccountContextMenu()
-          navigate("/profile?tab=mailboxes")
+          navigateToProfile("/profile?tab=mailboxes")
         }}
         onDelete={() => {
           if (!externalAccountContextMenu) return
@@ -4565,9 +4711,9 @@ export function MailPage() {
     </MailMenuBoundary>
   )
 
-  const commandPalette = (
+  const renderPalette = (trigger?: React.ComponentProps<typeof CommandPalette>["trigger"]) => (
     <CommandPalette
-      trigger={isMobile ? (selectedId ? undefined : "icon") : "sidebar"}
+      trigger={trigger}
       sidebarCollapsed={sidebarCollapsed}
       disabled={composeOpen}
       mail={{
@@ -4767,11 +4913,7 @@ export function MailPage() {
                                 {folderIcons[item.role.toLowerCase()] || (
                                   <Inbox className="h-4 w-4" />
                                 )}
-                                <span>
-                                  {folderLabels[item.role] || folderLabels[item.name]
-                                    ? uiText(folderLabels[item.role] || folderLabels[item.name])
-                                    : item.displayName || item.name}
-                                </span>
+                                <span>{externalFolderLabel(item)}</span>
                                 {item.unreadCount > 0 && (
                                   <span className="ml-auto text-xs tabular-nums text-muted-foreground">
                                     {uiText("{0}", [item.unreadCount])}
@@ -4925,7 +5067,7 @@ export function MailPage() {
       <SidebarFooter>
         {!isMobile && (
           <>
-            {commandPalette}
+            {renderPalette("sidebar")}
             <SidebarCollapse collapsed={sidebarCollapsed} onClick={toggleSidebar} />
           </>
         )}
@@ -4969,7 +5111,7 @@ export function MailPage() {
 
   const taskSelectionScope =
     mailView === "sendQueue"
-      ? JSON.stringify([sendQueueFilterKey, sendQueuePageIndex, queueSearchPending])
+      ? JSON.stringify([sendQueueFilterKey, sendQueuePageIndex])
       : mailView === "scheduled"
         ? JSON.stringify([
             scheduledStatusFilter,
@@ -4978,16 +5120,29 @@ export function MailPage() {
             scheduledPageSize,
           ])
         : undefined
-  const [selectedTaskId, setSelectedTaskId] = React.useState<string | null>(null)
+  useSendQueueAuditRefresh(
+    mailView === "sendQueue" && queueReadable ? taskSelectionScope : undefined,
+    queueEnabled ? queueData?.items : undefined
+  )
 
   React.useEffect(() => {
     setSelectedTaskId(null)
-    setCheckedTaskIds([])
+    setTaskSelection(deliverySelection([]))
     setSendQueueAuditId("")
   }, [mailView, folder, activeMailboxId, selectedExternalAccountId, taskSelectionScope])
 
   const canResetSearch = pageActionsReady && (listSearchQuery !== "" || mailFilter !== "all")
-  const messageEmptyState = messageListError ? (
+  // 等待联网时解除滚动区的 inert，让读屏可以读到提示。重连后旧空页不表示新搜索无匹配。
+  const showSearchProgress = searchPending && !messageListWaitingForNetwork
+  const showMessageSkeleton = messageListLoading || (showSearchProgress && !visibleMessages.length)
+  const messageEmptyState = messageListWaitingForNetwork ? (
+    <div role="status">
+      <MailEmptyState
+        text={uiText("网络连接已断开，联网后将继续加载邮件列表。")}
+        icon={<WifiOff className="size-6" />}
+      />
+    </div>
+  ) : messageListError ? (
     <div role="alert">
       <MailEmptyState
         tone="danger"
@@ -5037,8 +5192,8 @@ export function MailPage() {
   const listSearch = (
     <MailListSearch
       inputRef={searchInput}
-      pending={searchPending || messageListLoading}
-      compact={isMobile || displayMode === "compact"}
+      pending={showSearchProgress || messageListLoading}
+      compact={compactLayout}
       search={search}
       filter={mailFilter}
       onFilterChange={setMailFilter}
@@ -5099,7 +5254,7 @@ export function MailPage() {
                   size="icon"
                   className="size-8 flex-none text-destructive dark:[--destructive:346_78%_76%] hover:bg-destructive/10 hover:text-destructive"
                   onClick={confirmClearCurrentFolder}
-                  disabled={clearFolder.isPending || (messageTotalCount ?? 0) === 0}
+                  disabled={folderActionPending || (messageTotalCount ?? 0) === 0}
                   title={clearableFolderTarget.label}
                   aria-label={clearableFolderTarget.label}
                 >
@@ -5109,8 +5264,12 @@ export function MailPage() {
             </div>
           </div>
         </div>
-        <MailListScrollArea pending={searchPending} scope={mailListScope} page={messagePageIndex}>
-          {messageListLoading && <MessageSkeleton />}
+        <MailListScrollArea
+          pending={showSearchProgress}
+          scope={mailListScope}
+          page={messagePageIndex}
+        >
+          {showMessageSkeleton && <MessageSkeleton />}
 
           <MessageRows
             structuredSearch={attachmentsStoredLocally}
@@ -5131,7 +5290,7 @@ export function MailPage() {
             onStar={canStarCurrentView ? toggleStar : undefined}
             canOrganize={canOrganizeCurrentView}
           />
-          {!messageListLoading && visibleMessages.length === 0 && messageEmptyState}
+          {!showMessageSkeleton && visibleMessages.length === 0 && messageEmptyState}
         </MailListScrollArea>
         <MailPagination
           pageIndex={messagePageIndex}
@@ -5147,20 +5306,6 @@ export function MailPage() {
         />
       </div>
     </div>
-  )
-  const nextUnreadButton = nextUnread && (
-    <Button
-      type="button"
-      variant="ghost"
-      size="sm"
-      className="h-8 gap-1.5 px-2 text-brand-strong hover:bg-brand-soft hover:text-brand-strong"
-      title={uiText("本页下一封未读 · {0}", [nextUnread.subject || uiText("(无主题)")])}
-      aria-label={uiText("本页下一封未读")}
-      onClick={() => openMessage(nextUnread.id, nextUnread)}
-    >
-      <Mail className="size-4" />
-      <span className="hidden @xl/reader:inline">{uiText("下一封未读")}</span>
-    </Button>
   )
   // 受限共享视图要依靠目录确认可见范围。目录读取失败不能展示旧正文，
   // 也不能把禁用的邮件查询显示成空文件夹。重试真正失败的依赖查询。
@@ -5228,33 +5373,13 @@ export function MailPage() {
                     {selected.subject || uiText("(无主题)")}
                   </h2>
                   <div className="flex max-w-full shrink-0 flex-wrap items-center gap-1.5 @4xl/reader:gap-2 @max-xl/reader:[&>button:not(.size-8)]:px-2">
-                    <div className="flex items-center rounded-lg bg-muted/60 text-muted-foreground">
-                      <Button
-                        variant="ghost"
-                        size="icon"
-                        className="size-8"
-                        disabled={!previousMessage}
-                        title={previousMessage?.subject || uiText("上一封")}
-                        aria-label={uiText("上一封")}
-                        onClick={() =>
-                          previousMessage && openMessage(previousMessage.id, previousMessage)
-                        }
-                      >
-                        <ChevronLeft />
-                      </Button>
-                      <Button
-                        variant="ghost"
-                        size="icon"
-                        className="size-8"
-                        disabled={!nextMessage}
-                        title={nextMessage?.subject || uiText("下一封")}
-                        aria-label={uiText("下一封")}
-                        onClick={() => nextMessage && openMessage(nextMessage.id, nextMessage)}
-                      >
-                        <ChevronRight />
-                      </Button>
-                      {nextUnreadButton}
-                    </div>
+                    <MailReaderNavigation
+                      layout="desktop"
+                      previousMessage={previousMessage}
+                      nextMessage={nextMessage}
+                      nextUnread={nextUnread}
+                      onSelect={openMessage}
+                    />
                     {canComposeMail && (
                       <Button variant="default" size="sm" onClick={() => openReply(selected)}>
                         <Reply className="h-4 w-4" />
@@ -5299,16 +5424,7 @@ export function MailPage() {
                         <Button
                           variant="outline"
                           size="sm"
-                          onClick={() =>
-                            move.mutate({
-                              id: selected.id,
-                              folder: "Inbox",
-                              externalAccountId:
-                                mailView === "external"
-                                  ? selectedExternalAccountId || ""
-                                  : undefined,
-                            })
-                          }
+                          onClick={() => moveMessageToFolder(selected, "Inbox")}
                         >
                           <ArchiveRestore className="h-4 w-4" />
                           {uiText("取消归档")}
@@ -5317,16 +5433,7 @@ export function MailPage() {
                         <Button
                           variant="outline"
                           size="sm"
-                          onClick={() =>
-                            move.mutate({
-                              id: selected.id,
-                              folder: "Archive",
-                              externalAccountId:
-                                mailView === "external"
-                                  ? selectedExternalAccountId || ""
-                                  : undefined,
-                            })
-                          }
+                          onClick={() => moveMessageToFolder(selected, "Archive")}
                         >
                           <Archive className="h-4 w-4" />
                           {uiText("归档")}
@@ -5368,12 +5475,13 @@ export function MailPage() {
       <ScheduledSendView
         part={part}
         selectedTaskId={selectedTaskId}
-        onSelectedTaskChange={setSelectedTaskId}
+        onSelectedTaskChange={selectTask}
         checkedTaskIds={checkedTaskIds}
         onCheckedTaskIdsChange={setCheckedTaskIds}
         items={visibleScheduledItems}
         total={filteredScheduledItems.length}
         loading={scheduledSends.isLoading}
+        pausedFetch={pausedTaskFetch(scheduledSends, scheduledEnabled)}
         refreshing={scheduledSends.isFetching}
         loadError={scheduledSends.isError ? errorMessage(scheduledSends.error) : undefined}
         query={query ?? ""}
@@ -5398,7 +5506,7 @@ export function MailPage() {
       <SendQueueView
         part={part}
         selectedTaskId={selectedTaskId}
-        onSelectedTaskChange={setSelectedTaskId}
+        onSelectedTaskChange={selectTask}
         checkedTaskIds={checkedTaskIds}
         onCheckedTaskIdsChange={setCheckedTaskIds}
         items={visibleSendQueueItems}
@@ -5406,6 +5514,7 @@ export function MailPage() {
         nextCursor={queueData?.nextCursor || ""}
         onAdvancePage={(cursor) => advanceSendQueueCursor(cursor)}
         loading={queueSearchPending || sendQueue.isLoading}
+        pausedFetch={pausedTaskFetch(sendQueue, queueEnabled)}
         refreshing={queueSearchPending || sendQueue.isFetching}
         loadError={queueEnabled && sendQueue.isError ? errorMessage(sendQueue.error) : undefined}
         onRefresh={() => void refreshTasks?.()}
@@ -5447,7 +5556,7 @@ export function MailPage() {
       />
     ) : null
 
-  const fallback = <MessageSkeleton compact={isMobile || displayMode === "compact"} />
+  const fallback = <MessageSkeleton compact={compactLayout} />
   const contentView = !canAccessMail ? (
     <PermissionEmptyState
       title={uiText("无邮箱前台权限")}
@@ -5509,7 +5618,7 @@ export function MailPage() {
       description={uiText("当前账号不能查看发送队列。")}
       onOpenSettings={openSettings}
     />
-  ) : isMobile || displayMode === "compact" ? (
+  ) : compactLayout ? (
     <CompactMailView
       mailListScope={mailListScope}
       title={viewTitle}
@@ -5517,7 +5626,7 @@ export function MailPage() {
       listSearch={listSearch}
       listSearchQuery={listSearchQuery}
 
-      searchPending={searchPending}
+      searchPending={showSearchProgress}
       currentFolder={currentBulkFolder}
       icon={
         mailView === "label" && selectedLabel ? (
@@ -5531,12 +5640,12 @@ export function MailPage() {
         ) : undefined
       }
       messages={displayedMessages}
-      pageItemCount={visibleMessages.length}
+      hasPage={!!resultPage}
       total={messageTotalCount}
       selectedIds={selectedIdsOnPage}
       pageSelection={pageSelection}
       selectionDisabled={selectionDisabled}
-      loading={messageListLoading}
+      loading={showMessageSkeleton}
 
       pageIndex={messagePageIndex}
       pageSize={messagePageSize}
@@ -5550,7 +5659,7 @@ export function MailPage() {
       selectedId={selectedId}
       previousMessage={previousMessage}
       nextMessage={nextMessage}
-      nextUnreadButton={nextUnreadButton}
+      nextUnread={nextUnread}
       selected={selected}
       detailLoading={detail.isLoading}
       detailFailure={detailFailure}
@@ -5560,19 +5669,17 @@ export function MailPage() {
       folders={folders.data?.items || []}
       externalRoles={externalMirrorRoles}
       archiveAvailable={externalArchiveAvailable}
-      folderLabel={(item) =>
-        folderLabels[item.name] ? uiText(folderLabels[item.name]) : item.name
-      }
+      folderLabel={(item) => localFolderLabel(item.name, language)}
       canManageBlocked={canManageBlocked}
       onMoveToFolder={moveMessageToFolder}
       onAllowSender={allowSender}
       onMarkAllRead={confirmMarkAllRead}
-      markAllReadPending={markAllRead.isPending}
+      markAllReadPending={markReadPending}
       onRefresh={() => void refreshMail()}
       refreshing={refreshing || autoRefreshing}
       onClearFolder={confirmClearCurrentFolder}
       clearFolderLabel={clearableFolderTarget?.label}
-      clearFolderPending={clearFolder.isPending}
+      clearFolderPending={folderActionPending}
       markAllReadDisabled={markAllReadDisabled}
       markAllReadTitle={markAllReadTitle}
       onSelect={openMessage}
@@ -5586,15 +5693,9 @@ export function MailPage() {
       onSearchSender={searchSender}
       onForward={openForward}
       onSendTimeline={canViewAudit ? openMessageSendTimeline : undefined}
-      onArchive={(message) => {
-        if (mailView !== "external" || externalMessagesStoredLocally)
-          move.mutate({
-            id: message.id,
-            folder: isArchiveFolder(message.folder) ? "Inbox" : "Archive",
-            externalAccountId:
-              mailView === "external" ? selectedExternalAccountId || "" : undefined,
-          })
-      }}
+      onArchive={(message) =>
+        moveMessageToFolder(message, isArchiveFolder(message.folder) ? "Inbox" : "Archive")
+      }
       onDelete={(message) => {
         if (mailView !== "external" || externalMessagesStoredLocally) confirmDeleteMessage(message)
       }}
@@ -5621,10 +5722,9 @@ export function MailPage() {
   )
 
   const desktopSplittable =
-    !isMobile &&
+    !compactLayout &&
     !resolvingMailLink &&
     !lookupFailure &&
-    displayMode !== "compact" &&
     canAccessMail &&
     canReadMail &&
     (mailboxList.isLoading || hasMailboxes) &&
@@ -5632,7 +5732,6 @@ export function MailPage() {
       (mailView === "sendQueue" && canViewSendQueue) ||
       (mailView !== "scheduled" && mailView !== "sendQueue"))
 
-  const taskView = mailView === "scheduled" || mailView === "sendQueue"
   const split = desktopSplittable
     ? {
         left: taskView ? renderTaskPane("left") : normalMailLeftPane,
@@ -5644,8 +5743,9 @@ export function MailPage() {
       <SidebarProvider className="h-full min-h-0 w-full flex-col">
         {isMobile ? (
           <div className="flex h-full min-h-0 flex-col">
-            {selectedId && !lookupFailure && commandPalette}
-            {(!selectedId || lookupFailure) && (
+            {selectedId && !lookupFailure ? (
+              renderPalette()
+            ) : (
               <header className="flex min-h-14 shrink-0 flex-wrap items-center gap-2 border-b border-border/70 px-3 py-2">
                 <Sheet open={mobileSidebarOpen} onOpenChange={setMobileSidebarOpen}>
                   <SheetTrigger asChild>
@@ -5683,7 +5783,7 @@ export function MailPage() {
                     viewTitle
                   )}
                 </div>
-                {commandPalette}
+                {renderPalette("icon")}
                 {canComposeMail && (
                   <Button
                     type="button"
@@ -5726,6 +5826,7 @@ export function MailPage() {
             mailbox={selectedMailbox}
             mailboxes={sendableMailboxes}
             open={composeOpen}
+            closeBeforeNavigation={closeBeforeNavigation}
             draft={composeDraft}
             limits={user?.limits}
             canSend={canComposeMail}
@@ -5757,6 +5858,7 @@ export function MailPage() {
             loading={
               sendQueueAudit.isLoading || (sendQueueAudit.isError && sendQueueAudit.isFetching)
             }
+            pausedFetch={pausedTaskFetch(sendQueueAudit)}
             loadError={sendQueueAudit.isError ? errorMessage(sendQueueAudit.error) : undefined}
             onRetry={() => void sendQueueAudit.refetch()}
             events={sendQueueAudit.data?.items || []}
@@ -5770,7 +5872,7 @@ export function MailPage() {
         <MailMenuBoundary onClose={closeMessageContextMenu}>
           <MessageContextMenu
             state={{ ...messageContextMenu, message: menuRow }}
-            folderLabels={folderLabels}
+            folderLabel={(item) => localFolderLabel(item.name, language)}
             folderIcons={folderIcons}
             labels={labelItems}
             folders={folders.data?.items || []}
@@ -5905,51 +6007,41 @@ export function MailPage() {
   )
 }
 
+function withStandardFolders(folders: MailFolder[] = []) {
+  const byName = new Map(folders.map((item) => [item.name, item]))
+  for (const name of ["Inbox", "Drafts", "Sent", "Archive", "Spam", "Trash"]) {
+    if (byName.has(name)) continue
+    byName.set(name, {
+      id: "virtual-" + name,
+      name,
+      role: name.toLowerCase(),
+      sortOrder: 0,
+      unreadCount: 0,
+      totalCount: 0,
+      uidValidity: 0,
+      uidNext: 1,
+      highestModseq: 1,
+    })
+  }
+  return [...byName.values()]
+}
+
 function buildMailMenuItems(
   folders: MailFolder[],
   starredCount: number,
   includeStarred: boolean,
-  restrictedFolders: boolean,
   scheduledCount: number,
   includeScheduled: boolean,
   sendQueueCount: number,
   includeSendQueue: boolean,
   language: Language
 ): MailMenuItem[] {
-  const normalizedFolders: MailFolder[] = restrictedFolders ? [...folders] : []
-  if (!restrictedFolders) {
-    const standardNames = ["Inbox", "Drafts", "Sent", "Archive", "Spam", "Trash"]
-    const byName = new Map(folders.map((item) => [item.name, item]))
-    const seen = new Set(standardNames)
-    for (const name of standardNames) {
-      normalizedFolders.push(
-        byName.get(name) || {
-          id: "virtual-" + name,
-          name,
-          role: name.toLowerCase(),
-          sortOrder: 0,
-          unreadCount: 0,
-          totalCount: 0,
-          uidValidity: 0,
-          uidNext: 1,
-          highestModseq: 1,
-        }
-      )
-    }
-    for (const item of folders) {
-      if (seen.has(item.name)) continue
-      seen.add(item.name)
-      normalizedFolders.push(item)
-    }
-  }
-  const folderItems: MailMenuItem[] = normalizedFolders.map((item) => ({
+  const folderItems: MailMenuItem[] = folders.map((item) => ({
     type: "folder",
     key: item.id,
     folderId: item.id,
     folderName: item.name,
-    label: folderLabels[item.name]
-      ? uiText(folderLabels[item.name], undefined, language)
-      : item.name,
+    label: localFolderLabel(item.name, language),
     icon: folderIcons[(item.role || "").toLowerCase()] || <Inbox className="h-4 w-4" />,
     count: item.name === "Drafts" ? item.totalCount : item.unreadCount,
     custom: isCustomMailFolder(item),
@@ -6488,6 +6580,7 @@ const CreateSidebarItemDialog = React.memo(
                 autoFocus
                 value={name}
                 onChange={(event) => setName(event.target.value)}
+                disabled={pending}
                 placeholder={uiText(kind === "folder" ? "例如：客户、账单、项目归档" : "标签名称")}
               />
             </div>
@@ -6518,7 +6611,7 @@ function CompactMailView({
   icon,
   currentFolder,
   messages,
-  pageItemCount,
+  hasPage,
   total,
   selectedIds,
   pageSelection,
@@ -6533,7 +6626,7 @@ function CompactMailView({
   selectedId,
   previousMessage,
   nextMessage,
-  nextUnreadButton,
+  nextUnread,
   selected,
   threadMessages,
   detailLoading,
@@ -6598,7 +6691,7 @@ function CompactMailView({
   icon?: React.ReactNode
   currentFolder: string | undefined
   messages: MailMessage[]
-  pageItemCount: number
+  hasPage: boolean
   total?: number
   selectedIds: string[]
   pageSelection: React.ReactNode
@@ -6613,7 +6706,7 @@ function CompactMailView({
   selectedId: string | null
   previousMessage?: MailMessage
   nextMessage?: MailMessage
-  nextUnreadButton: React.ReactNode
+  nextUnread?: MailMessage
   selected?: MailMessage
   threadMessages: MailMessage[]
   detailLoading: boolean
@@ -6636,7 +6729,7 @@ function CompactMailView({
   clearFolderPending: boolean
   markAllReadDisabled: boolean
   markAllReadTitle: string
-  onSelect: (id: string | null) => void
+  onSelect: (id: string | null, message?: MailMessage) => void
   onToggleSelected: (id: string, checked: boolean, extend: boolean) => void
   scheduledDraftIds: Set<string>
   onPageSizeChange: (size: MailPageSize) => void
@@ -6718,7 +6811,7 @@ function CompactMailView({
         labelPending={labelPending}
         previousMessage={previousMessage}
         nextMessage={nextMessage}
-        nextUnreadButton={nextUnreadButton}
+        nextUnread={nextUnread}
         onBack={onCloseReader}
         onSelect={onSelect}
         onStar={onStar}
@@ -6817,11 +6910,13 @@ function CompactMailView({
                   <Trash2 className="h-4 w-4" />
                 </Button>
               )}
-              <div className="ml-1 rounded bg-muted/70 px-2 py-1 text-xs text-muted-foreground tabular-nums">
-                {typeof total === "number"
-                  ? uiText("{0} / {1} 封", [messages.length, total])
-                  : uiText("{0} 封", [messages.length])}
-              </div>
+              {hasPage && (
+                <div className="ml-1 rounded bg-muted/70 px-2 py-1 text-xs text-muted-foreground tabular-nums">
+                  {typeof total === "number"
+                    ? uiText("{0} / {1} 封", [messages.length, total])
+                    : uiText("{0} 封", [messages.length])}
+                </div>
+              )}
             </>
           )}
         </div>
@@ -6849,7 +6944,7 @@ function CompactMailView({
       <MailPagination
         pageIndex={pageIndex}
         pageSize={pageSize}
-        itemCount={pageItemCount}
+        itemCount={messages.length}
         totalCount={total}
         hasPreviousPage={hasPreviousPage}
         hasNextPage={hasNextPage}

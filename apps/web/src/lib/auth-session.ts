@@ -93,7 +93,7 @@ export function expireAuthSession(generation: number, clearInMemoryCache: () => 
   // A delayed response from a previous account must not expire the new session.
   if (generation !== session.generation || session.expired) return
   session = { generation: generation + 1, expired: true }
-  // clearInMemoryCache 只负责丢弃内存态（QueryClient 或未授权回调），
+  // clearInMemoryCache 只负责丢弃内存态（QueryClient 或无权限回调），
   // 持久化快照由下面的 clearQueryCacheSnapshot() 统一清理；调用方不要自己再清一次。
   // 清缓存失败不能回滚会话状态，否则过期会话会重新被视为有效。
   try {

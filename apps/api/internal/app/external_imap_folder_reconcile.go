@@ -56,7 +56,50 @@ func externalIMAPDetachedFolderCandidate(ctx context.Context, q externalIMAPRowQ
 	}
 }
 
+// 只有旧目录消失且 LIST/STATUS 缺版本时才提前 SELECT。网络操作在对账锁外，
+// 补查后重新读取本地状态，避免持锁等待远端或按过期游标清理映射。
+func (a *App) listExternalIMAPSyncFolders(ctx context.Context, account externalIMAPAccountRecord, client externalIMAPClient) ([]externalIMAPRemoteFolder, error) {
+	folders, err := client.ListFolders(ctx)
+	if err != nil {
+		return nil, err
+	}
+	deferred, err := a.reconcileExternalIMAPFolders(ctx, account, folders)
+	if err != nil {
+		return nil, err
+	}
+	if remote, ok := client.(*goExternalIMAPClient); ok && len(deferred) > 0 {
+		resolved := false
+		for i, folder := range folders {
+			if folder.UIDValidity != 0 {
+				continue
+			}
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if selected, err := remote.selectUIDFolder(ctx, folder.Name); err == nil && selected.UIDValidity != 0 {
+				folders[i].UIDValidity = selected.UIDValidity
+				resolved = true
+			}
+		}
+		if resolved {
+			deferred, err = a.reconcileExternalIMAPFolders(ctx, account, folders)
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+	if len(deferred) == 0 {
+		a.saveExternalIMAPFolderSnapshot(ctx, account.ID, folders)
+	} else {
+		for i := range folders {
+			folders[i].deferSync = deferred[folders[i].Name]
+		}
+	}
+	return folders, nil
+}
+
 // reconcileExternalIMAPFolders 收敛「远端文件夹改名 / 删除」留下的陈旧状态。
+// 快照不完整时不改库，返回不能提前创建或覆盖镜像的远端目录名。
 //
 // 同步以前只按 remote_folder 名字找状态行，于是：
 //   - 远端改名：旧状态行永远留着、旧镜像文件夹冻结不再同步，新名字又被当成新文件夹
@@ -64,14 +107,13 @@ func externalIMAPDetachedFolderCandidate(ctx context.Context, q externalIMAPRowQ
 //   - 远端删除：状态行和映射都还在，之后对这封邮件做移动 / 删除 / 标已读一律打向
 //     一个已经不存在的文件夹，每次都报错，而且永远好不了。
 //
-// 这里在每次 LIST 之后对一次账。改名用 UIDVALIDITY 认：它由服务器在文件夹创建时
-// 随机生成，改名保持不变，删除后重建会换一个新的。只在「一个消失的名字 + 一个仍
-// 存在的名字共享同一个 UIDVALIDITY」时才认为是改名，其余一律按删除处理。
-func (a *App) reconcileExternalIMAPFolders(ctx context.Context, account externalIMAPAccountRecord, folders []externalIMAPRemoteFolder) {
+// UIDVALIDITY 只标识单个文件夹内的 UID 代次。不同文件夹可以具有相同的
+// UIDVALIDITY 和 UID，不能据此用消失的文件夹覆盖仍在同步的镜像。
+func (a *App) reconcileExternalIMAPFolders(ctx context.Context, account externalIMAPAccountRecord, folders []externalIMAPRemoteFolder) (map[string]bool, error) {
 	// 空 LIST 不可能是「用户把文件夹全删了」，多半是服务器返回空（Gmail 在并发
 	// 会话里偶发）。照它删状态会把几千封邮件的映射一起清掉，宁可这一轮不对账。
 	if len(folders) == 0 {
-		return
+		return nil, nil
 	}
 	// 后台同步与手动「立即同步」会同时进来：改名不是幂等的，两条路径交错会把
 	// 同一份状态行挪两次、把新名字的镜像文件夹删掉又重建。对账本身只有几条
@@ -80,11 +122,10 @@ func (a *App) reconcileExternalIMAPFolders(ctx context.Context, account external
 	defer a.externalIMAPFolderMu.Unlock()
 	states, err := a.externalIMAPFolderStates(ctx, account.ID)
 	if err != nil {
-		a.log.Warn("external imap folder reconcile skipped", "account", account.ID, "error", err)
-		return
+		return nil, fmt.Errorf("load external imap folder states: %w", err)
 	}
 	if len(states) == 0 {
-		return
+		return nil, nil
 	}
 	// 身份必须按原样字符串比较：external_imap_messages / external_imap_folder_states
 	// 里的 remote_folder 都是原样存的，SQLite 的 = 也区分大小写。这里如果按大写
@@ -112,11 +153,9 @@ func (a *App) reconcileExternalIMAPFolders(ctx context.Context, account external
 		}
 	}
 	if len(gone) == 0 {
-		return
+		return nil, nil
 	}
-	// 同一个 UIDVALIDITY 恰好一个消失、一个仍存在 => 改名。目标名字可能已经有
-	// 状态行（例如改名被识别前先同步过新名字），不能只从 fresh 里找，否则旧名
-	// 会被当成删除，映射一起清掉，而目标状态行和镜像文件夹原样留下。
+	// 先在完整 LIST 中检查唯一性。即使已有镜像不能作为目标，也要参与歧义判断。
 	renames := map[int]int{} // gone 下标 -> liveFolders 下标
 	if len(liveFolders) > 0 {
 		type pair struct{ gone, fresh []int }
@@ -132,8 +171,13 @@ func (a *App) reconcileExternalIMAPFolders(ctx context.Context, account external
 			}
 			entry.gone = append(entry.gone, i)
 		}
+		var deferred map[string]bool
 		for i, folder := range liveFolders {
 			if folder.UIDValidity == 0 {
+				if deferred == nil {
+					deferred = make(map[string]bool)
+				}
+				deferred[folder.Name] = true
 				continue
 			}
 			if entry, ok := byValidity[folder.UIDValidity]; ok {
@@ -141,9 +185,29 @@ func (a *App) reconcileExternalIMAPFolders(ctx context.Context, account external
 			}
 		}
 		for _, entry := range byValidity {
-			if len(entry.gone) == 1 && len(entry.fresh) == 1 {
-				renames[entry.gone[0]] = entry.fresh[0]
+			if len(entry.gone) != 1 || len(entry.fresh) != 1 {
+				continue
 			}
+			i, j := entry.gone[0], entry.fresh[0]
+			target := liveFolders[j]
+			if target.oldName != "" && target.oldName != gone[i].RemoteFolder {
+				continue
+			}
+			// 已有同代镜像可能是独立目录。只有服务器明确给出旧名才合并。
+			// 已知换代的目标则先解除旧代关联，保留旧代本地邮件。
+			if previous := current[target.Name]; previous != nil &&
+				(previous.UIDValidity == 0 || (previous.UIDValidity == target.UIDValidity && target.oldName == "")) {
+				continue
+			}
+			renames[i] = j
+		}
+		if len(deferred) != 0 {
+			// 缺版本的目录也可能匹配旧代次，已知候选暂时不能按唯一匹配改名，
+			// 也不能先建新镜像，否则下一轮会被误判为两个独立目录。
+			for _, j := range renames {
+				deferred[liveFolders[j].Name] = true
+			}
+			return deferred, nil
 		}
 	}
 	for i, state := range gone {
@@ -161,6 +225,7 @@ func (a *App) reconcileExternalIMAPFolders(ctx context.Context, account external
 		}
 		a.detachExternalIMAPFolder(ctx, account, state)
 	}
+	return nil, nil
 }
 
 func (a *App) externalIMAPFolderStates(ctx context.Context, accountID string) ([]externalIMAPFolderStateRow, error) {
@@ -247,7 +312,14 @@ func (a *App) renameExternalIMAPFolderState(ctx context.Context, account externa
 	}
 	defer func() { _ = tx.Rollback() }()
 	var orphanLocalFolderID string
-	if previous != nil {
+	if previous != nil && previous.UIDValidity != state.UIDValidity {
+		// 远端删除 B 后又把 A 改名为 B。旧 B 的邮件不能并入 A，解除旧 B
+		// 和迁移 A 必须一起提交，任一游标变化都应回滚整个操作。
+		if err := detachExternalIMAPFolderTx(ctx, tx, account, *previous); err != nil {
+			a.log.Warn("external imap rename target detach failed", "account", account.ID, "folder", target, "error", err)
+			return
+		}
+	} else if previous != nil {
 		if err := previous.mutate(ctx, tx, account.ID, "DELETE FROM external_imap_folder_states"); err != nil {
 			a.log.Warn("external imap rename target changed", "account", account.ID, "folder", target, "error", err)
 			return
@@ -447,51 +519,47 @@ func (a *App) detachExternalIMAPFolder(ctx context.Context, account externalIMAP
 		return
 	}
 	defer func() { _ = tx.Rollback() }()
-	if err := state.mutate(ctx, tx, account.ID, "DELETE FROM external_imap_folder_states"); err != nil {
+	if err := detachExternalIMAPFolderTx(ctx, tx, account, state); err != nil {
 		a.log.Warn("external imap folder detach skipped", "account", account.ID, "folder", state.RemoteFolder, "error", err)
 		return
-	}
-	var localName string
-	if state.LocalFolderID != "" {
-		err := tx.QueryRowContext(ctx, `SELECT name FROM folders WHERE id=? AND mailbox_id=?`, state.LocalFolderID, account.MailboxID).Scan(&localName)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			// 名字读不出来时不能继续：状态行一旦删掉就再也没有机会给镜像文件夹改名，
-			// 用户只会看到它停在外部名字下、怎么点都没有反应。留给下一轮重试。
-			a.log.Warn("external imap folder detach skipped", "account", account.ID, "folder", state.RemoteFolder, "error", err)
-			return
-		}
-	}
-	if localName != "" {
-		candidate, skip, err := externalIMAPDetachedFolderCandidate(ctx, tx, account.MailboxID, state.LocalFolderID, localName)
-		if err != nil {
-			a.log.Warn("external imap folder detach failed", "account", account.ID, "folder", state.RemoteFolder, "error", err)
-			return
-		}
-		if !skip {
-			if _, err := tx.ExecContext(ctx, `UPDATE folders SET name=? WHERE id=? AND mailbox_id=?`, candidate, state.LocalFolderID, account.MailboxID); err != nil {
-				a.log.Warn("external imap folder detach failed", "account", account.ID, "folder", state.RemoteFolder, "error", err)
-				return
-			}
-		}
-	}
-	statements := []struct {
-		query string
-		args  []any
-	}{
-		{`DELETE FROM external_imap_messages WHERE account_id=? AND remote_folder=?`, []any{account.ID, state.RemoteFolder}},
-		{`DELETE FROM external_imap_pending_fetches WHERE account_id=? AND remote_folder=?`, []any{account.ID, state.RemoteFolder}},
-		{`DELETE FROM external_imap_deleted_messages WHERE account_id=? AND remote_folder=?`, []any{account.ID, state.RemoteFolder}},
-		{`DELETE FROM external_imap_hidden_folders WHERE account_id=? AND remote_folder=?`, []any{account.ID, state.RemoteFolder}},
-	}
-	for _, statement := range statements {
-		if _, err := tx.ExecContext(ctx, statement.query, statement.args...); err != nil {
-			a.log.Warn("external imap folder detach failed", "account", account.ID, "folder", state.RemoteFolder, "error", err)
-			return
-		}
 	}
 	if err := tx.Commit(); err != nil {
 		a.log.Warn("external imap folder detach failed", "account", account.ID, "folder", state.RemoteFolder, "error", err)
 		return
 	}
 	a.log.Info("external imap folder disappeared on server, kept local copies", "account", account.ID, "folder", state.RemoteFolder, "messages_folder", state.LocalFolderID)
+}
+
+func detachExternalIMAPFolderTx(ctx context.Context, tx *sql.Tx, account externalIMAPAccountRecord, state externalIMAPFolderStateRow) error {
+	if err := state.mutate(ctx, tx, account.ID, "DELETE FROM external_imap_folder_states"); err != nil {
+		return err
+	}
+	var localName string
+	if state.LocalFolderID != "" {
+		// 多个远端目录可能共用同一镜像，最后一个关联解除后才能改名。
+		err := tx.QueryRowContext(ctx, `SELECT name FROM folders WHERE id=? AND mailbox_id=?
+ AND NOT EXISTS (SELECT 1 FROM external_imap_folder_states WHERE local_folder_id=folders.id)`, state.LocalFolderID, account.MailboxID).Scan(&localName)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			// 名字读不出来时不能继续：状态行一旦删掉就再也没有机会给镜像文件夹改名，
+			// 用户只会看到它停在外部名字下、怎么点都没有反应。留给下一轮重试。
+			return err
+		}
+	}
+	if localName != "" {
+		candidate, skip, err := externalIMAPDetachedFolderCandidate(ctx, tx, account.MailboxID, state.LocalFolderID, localName)
+		if err != nil {
+			return err
+		}
+		if !skip {
+			if _, err := tx.ExecContext(ctx, `UPDATE folders SET name=? WHERE id=? AND mailbox_id=?`, candidate, state.LocalFolderID, account.MailboxID); err != nil {
+				return err
+			}
+		}
+	}
+	for _, table := range []string{"external_imap_messages", "external_imap_pending_fetches", "external_imap_deleted_messages", "external_imap_hidden_folders", "external_imap_folder_order"} {
+		if _, err := tx.ExecContext(ctx, "DELETE FROM "+table+" WHERE account_id=? AND remote_folder=?", account.ID, state.RemoteFolder); err != nil {
+			return err
+		}
+	}
+	return nil
 }

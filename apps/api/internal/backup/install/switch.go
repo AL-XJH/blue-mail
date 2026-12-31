@@ -65,7 +65,7 @@ type switchOps struct {
 	owner   func(string, Owner) error
 	syncDir func(string) error
 	rename  func(string, string) error
-	// Tests inject deterministic failures without exposing a production bypass.
+	// Tests inject deterministic failures without exposing a production skip.
 	beforeStep func(string) error
 }
 

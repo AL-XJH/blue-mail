@@ -1,6 +1,6 @@
 import * as React from "react"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
-import { RefreshCcw, TriangleAlert } from "lucide-react"
+import { LoaderCircle, TriangleAlert } from "lucide-react"
 import { backupApi } from "@/lib/backup-api"
 import type { BackupMaintenanceStatus, BackupUploadJob } from "@/lib/api-types"
 import { formatDateTime } from "@/lib/utils"
@@ -287,19 +287,45 @@ export function BackupMaintenanceProgress({
   )
 }
 
+function matchesRestoreSource(source: BackupUploadJob, jobs?: BackupUploadJob[]) {
+  const current = jobs?.find((job) => job.id === source.id)
+  return (
+    current?.kind === "restore" &&
+    current.status === "succeeded" &&
+    current.restore?.ready === true &&
+    current.artifact.id === source.artifact.id &&
+    current.artifact.sha256 === source.artifact.sha256 &&
+    current.restore.sourceJobId === source.restore?.sourceJobId &&
+    current.restore.destinationId === source.restore?.destinationId &&
+    current.restore.discoveryEntryId === source.restore?.discoveryEntryId &&
+    current.restore.manifest?.driver === source.restore?.manifest?.driver &&
+    current.restore.manifest?.scope === source.restore?.manifest?.scope &&
+    current.restore.manifest?.version === source.restore?.manifest?.version &&
+    current.restore.manifest?.created === source.restore?.manifest?.created
+  )
+}
+
 export function BackupMaintenancePanel({
   userId,
-  source,
+  source: candidate,
+  jobsKey,
+  jobs,
   initialAttempt,
 }: {
   userId: string
   initialAttempt: MaintenanceAttempt | null
   source?: BackupUploadJob
+  jobsKey: string[]
+  jobs?: BackupUploadJob[]
 }) {
   useLanguage()
   const client = useQueryClient()
   const id = React.useId()
   const [open, setOpen] = React.useState(false)
+  const [target, setTarget] = React.useState<BackupUploadJob>()
+  // 轮询可能改变首条就绪任务。确认期间只核对打开时的任务，失效后需重新打开。
+  const source = open ? target : candidate
+  const ready = !!source && matchesRestoreSource(source, jobs)
   const [planId, setPlanId] = React.useState("")
   const [confirmed, setConfirmed] = React.useState(false)
   const [quarantineConfirmed, setQuarantineConfirmed] = React.useState(false)
@@ -308,11 +334,8 @@ export function BackupMaintenancePanel({
   const busy = React.useRef(false)
   const [attempt, setAttempt] = React.useState(initialAttempt)
   React.useEffect(() => {
-    setConfirmed(false)
-    setQuarantineConfirmed(false)
-  }, [source?.id])
-  const ready =
-    source?.kind === "restore" && source.status === "succeeded" && !!source.restore?.ready
+    if (open && !ready) setTarget(undefined)
+  }, [open, ready])
   const plans = useQuery({
     queryKey: ["admin", "backup-maintenance-plans", userId],
     queryFn: backupApi.backupMaintenancePlans,
@@ -344,8 +367,9 @@ export function BackupMaintenancePanel({
   async function submit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault()
     if (
+      !open ||
       !ready ||
-      !source ||
+      !target ||
       !selected ||
       !confirmed ||
       (selected.queueQuarantine && !quarantineConfirmed) ||
@@ -388,7 +412,7 @@ export function BackupMaintenancePanel({
     let requestSent = false
     try {
       payload = {
-        sourceJobId: source.id,
+        sourceJobId: target.id,
         planId: selected.id,
         templateSHA256: selected.templateSHA256,
         requestId: crypto.randomUUID(),
@@ -399,6 +423,16 @@ export function BackupMaintenancePanel({
       // Match the server's opaque actor/nonce binding before sending the POST.
       const statusId = await backupMaintenanceRequestId(userId, payload.requestId)
       if (!form.isConnected || generation !== authSessionGeneration()) return
+      // 生成请求编号期间列表可能已更新，提交前直接核对最新缓存。
+      const page = client.getQueryState<{ items: BackupUploadJob[] }>(jobsKey)
+      if (
+        page?.status !== "success" ||
+        page.isInvalidated ||
+        !matchesRestoreSource(target, page.data?.items)
+      ) {
+        setTarget(undefined)
+        return
+      }
       const pending = {
         requestId: payload.requestId,
         statusId,
@@ -444,7 +478,7 @@ export function BackupMaintenancePanel({
     }
   }
 
-  if (!ready && !attempt) return null
+  if (!open && !ready && !attempt) return null
 
   const progress = attempt && (
     <BackupMaintenanceProgress
@@ -479,9 +513,10 @@ export function BackupMaintenancePanel({
         <Label>{uiText("覆盖恢复")}</Label>
         <Button
           variant="outline"
-          disabled={!attempt && (!ready || !choices.length || plans.isFetching)}
+          disabled={!attempt && (!ready || !choices.length || plans.isFetching || submitting)}
           onClick={() => {
-            if (!tracking) {
+            if (!attempt) {
+              setTarget(candidate)
               setPlanId(choices[0]?.id || "")
               setConfirmed(false)
               setQuarantineConfirmed(false)
@@ -500,7 +535,7 @@ export function BackupMaintenancePanel({
       )}
       {!attempt && plans.isPending && (
         <div role="status" className="flex items-center gap-2">
-          <RefreshCcw className="h-4 w-4 animate-spin" />
+          <LoaderCircle aria-hidden="true" className="motion-safe:animate-spin" />
           {uiText("正在读取主机恢复计划")}
         </div>
       )}
@@ -528,8 +563,24 @@ export function BackupMaintenancePanel({
           </DialogHeader>
           {attempt ? (
             progress
+          ) : !ready || !target ? (
+            <div role="alert" className="text-sm text-destructive">
+              {uiText("无法确认原备份任务，请关闭窗口并刷新任务列表后重新选择。")}
+            </div>
           ) : (
             <form className="space-y-4" onSubmit={submit} autoComplete="off">
+              <dl className="grid gap-2 rounded-md bg-muted/60 p-3 text-sm">
+                <div>
+                  <dt className="text-muted-foreground">{uiText("恢复验证任务")}</dt>
+                  <dd className="break-all font-mono text-xs">{target.id}</dd>
+                </div>
+                {target.restore?.manifest?.created && (
+                  <div>
+                    <dt className="text-muted-foreground">{uiText("备份创建时间")}</dt>
+                    <dd>{formatDateTime(target.restore.manifest.created)}</dd>
+                  </div>
+                )}
+              </dl>
               <div className="space-y-2">
                 <Label htmlFor={`${id}-plan`}>{uiText("主机已批准的恢复计划")}</Label>
                 <Select

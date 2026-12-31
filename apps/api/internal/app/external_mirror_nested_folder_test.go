@@ -86,7 +86,7 @@ func TestNestedMirrorFolderDoesNotAdoptParentAsGhost(t *testing.T) {
 	}
 }
 
-func TestExistingGhostMirrorParentFolderIsCleanedOnScan(t *testing.T) {
+func TestNestedMirrorKeepsExistingLocalParentOnScan(t *testing.T) {
 	a := newTestApp(t)
 	maildirRoot := t.TempDir()
 	a.updateConfig(func(cfg *Config) { cfg.MaildirRoot = maildirRoot })
@@ -123,17 +123,11 @@ func TestExistingGhostMirrorParentFolderIsCleanedOnScan(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, folder := range adopted {
-		if strings.EqualFold(folder.Name, parentName) {
-			t.Fatalf("ghost parent %q survived scan: %v", parentName, adopted)
-		}
+	if len(adopted) != 2 || adopted[0].ID != parentID || adopted[1].ID != childID {
+		t.Fatalf("scan changed existing folders: %v", adopted)
 	}
-	var ghost int
-	if err := a.db.QueryRow(`SELECT COUNT(*) FROM folders WHERE id=?`, parentID).Scan(&ghost); err != nil {
-		t.Fatal(err)
-	}
-	if ghost != 0 {
-		t.Fatal("ghost parent folder row was not deleted")
+	if _, err := a.folderByID(ctx, parentID, mailbox.ID); err != nil {
+		t.Fatalf("lost existing local parent: %v", err)
 	}
 	if _, err := os.Stat(mailFile); err != nil {
 		t.Fatalf("nested mirror mail file was removed: %v", err)
@@ -165,7 +159,7 @@ func TestDeletingExternalAccountRemovesNestedMirrorDirs(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := a.db.ExecContext(ctx, `INSERT INTO external_imap_folder_states(account_id,remote_folder,local_folder_id,uid_validity,last_uid,created_at,updated_at)
-		VALUES(?,?,?,?,?,?,?)`, accountID, "Work/2026", folderID, 9, 2, now, now); err != nil {
+		VALUES(?,?,?,?,?,?,?)`, accountID, "Work/2026", folderID, 1, 1, now, now); err != nil {
 		t.Fatal(err)
 	}
 
@@ -175,12 +169,8 @@ func TestDeletingExternalAccountRemovesNestedMirrorDirs(t *testing.T) {
 	}
 	base := filepath.Join(maildirRoot, mb.Domain, mb.LocalPart, "Maildir")
 	dir := maildirFolderPath(base, mirrorName)
-	if err := os.MkdirAll(filepath.Join(dir, "cur"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "cur", "leftover.eml"), []byte("Subject: leftover\r\n\r\nbody"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	id := insertExternalMappedMessage(t, a, mailbox.ID, folderID, accountID, "Work/2026", "nested")
+	writeMirrorCleanupCopy(t, a, id)
 	parentDir := filepath.Dir(dir)
 
 	if err := a.deleteExternalIMAPLocalData(ctx, accountID, mailbox.UserID); err != nil {

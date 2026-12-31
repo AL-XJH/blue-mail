@@ -752,7 +752,7 @@ func (a *App) handleUpdateSystemSettings(w http.ResponseWriter, r *http.Request)
 		next.UserMailboxApplyEnabled != snapshot.UserMailboxApplyEnabled ||
 		next.ReservedMailboxPrefixes != currentReservedPrefixes ||
 		// clearSecrets 在门禁之后执行，且上面的门禁只看明文字段：不清点 ClearSecrets
-		// 就能用 {"clearSecrets":["translateAiKey"]} 绕过门禁把凭据清空。
+		// 就能用 {"clearSecrets":["translateAiKey"]} 跳过门禁把凭据清空。
 		touchesProtectedSettingSecrets(req.ClearSecrets) {
 		actor := currentUser(r)
 		if actor == nil || actor.Role != "admin" {
@@ -1285,7 +1285,7 @@ func (a *App) openSettingSecret(value string) string {
 }
 
 // sealPersistedSettingSecrets 把历史明文密钥原地加密；否则升级后只有再次保存
-// 设置才会加密，备份/数据库泄露仍然能看到 SMTP 口令和 IMAP 根密钥。
+// 设置才会加密，备份/数据库暴露仍然能看到 SMTP 口令和 IMAP 根密钥。
 var settingSecretKeys = []string{"smtpPassword", "turnstileSecretKey", "linuxDoClientSecret", "externalImapSecretKey", "externalImapGmailClientSecret", "externalImapOutlookClientSecret", "translateAiKey", "summaryAiKey"}
 
 func (a *App) sealPersistedSettingSecrets(ctx context.Context) error {

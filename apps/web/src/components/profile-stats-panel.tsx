@@ -26,6 +26,8 @@ export default function StatsSection({
   mailbox,
   mailboxes,
   onMailboxChange,
+  directoryLoading,
+  directoryFailed,
   loading,
   failed,
   onRefresh,
@@ -37,6 +39,8 @@ export default function StatsSection({
   mailbox?: Mailbox
   mailboxes: Mailbox[]
   onMailboxChange: (id: string) => void
+  directoryLoading: boolean
+  directoryFailed: boolean
   loading: boolean
   failed: boolean
   onRefresh: () => Promise<unknown>
@@ -47,8 +51,16 @@ export default function StatsSection({
   useUiLanguage()
 
   const [refreshing, setRefreshing] = React.useState(false)
+  const canRefresh = !!mailbox || (directoryFailed && !directoryLoading)
+  const directoryFailure =
+    directoryFailed &&
+    uiText(mailbox ? "邮箱列表刷新失败，当前显示上次加载的账号" : "邮箱账号加载失败，请刷新重试")
+  const statsFailure =
+    mailbox &&
+    failed &&
+    uiText(stats ? "统计刷新失败，当前显示上次结果" : "统计加载失败，请刷新重试")
   async function refresh() {
-    if (refreshing) return
+    if (refreshing || !canRefresh) return
     setRefreshing(true)
     try {
       await Promise.all([onRefresh(), new Promise((resolve) => window.setTimeout(resolve, 500))])
@@ -73,28 +85,37 @@ export default function StatsSection({
           variant="outline"
           className="ml-auto shrink-0"
           onClick={() => void refresh()}
-          disabled={refreshing || !mailbox}
+          disabled={refreshing || !canRefresh}
         >
           <RefreshCcw className={cn("h-4 w-4", refreshing && "motion-safe:animate-spin")} />
           {refreshing ? uiText("刷新中...") : uiText("刷新")}
         </Button>
       </div>
-      {mailbox && failed && (
+      {(directoryFailure || statsFailure) && (
         <div
           role="alert"
           className={cn(
             "flex items-center gap-3 rounded-lg border p-4 text-sm",
-            stats
+            mailbox && (!failed || stats)
               ? "border-warning-border bg-warning-soft text-warning-strong"
               : "border-destructive/30 bg-destructive/5 text-destructive"
           )}
         >
           <CircleAlert aria-hidden="true" className="size-4 shrink-0" />
-          {uiText(stats ? "统计刷新失败，当前显示上次结果" : "统计加载失败，请刷新重试")}
+          <div>
+            {directoryFailure && <p>{directoryFailure}</p>}
+            {statsFailure && <p>{statsFailure}</p>}
+          </div>
         </div>
       )}
       {!mailbox ? (
-        <EmptyState text={uiText("请先选择一个本地邮箱")} />
+        directoryLoading ? (
+          <p role="status" className="text-sm text-muted-foreground">
+            {uiText("正在加载邮箱账号...")}
+          </p>
+        ) : directoryFailed ? null : (
+          <EmptyState text="暂无邮箱账号" />
+        )
       ) : failed && !stats ? null : loading || !stats ? (
         <div role="status" aria-busy="true" className="space-y-4">
           <span className="sr-only">{uiText("正在加载统计数据...")}</span>

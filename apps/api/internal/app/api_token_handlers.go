@@ -555,7 +555,7 @@ func (a *App) handleListAPITokens(w http.ResponseWriter, r *http.Request) {
 
 // writeAPITokenWithReauth 是签发/加强 API token 前的统一再认证：密码 + 开了
 // 两步验证时的动态码，共用改密/2FA 的失败计数与锁定。只验密码等于给 2FA 用户
-// 留一条 90 天的绕过路径——偷到会话的人可以签一枚 token 然后彻底不需要 2FA。
+// 留一条 90 天的替代路径——持有他人会话的人可以签一枚 token 然后彻底不需要 2FA。
 func (a *App) writeAPITokenWithReauth(w http.ResponseWriter, r *http.Request, user *User, password, code string, scopes []string, write func(*sql.Tx) bool) bool {
 	authorize := func(tx *sql.Tx, role string) bool {
 		auth, err := authorizationForUserWith(r.Context(), tx, user.ID, role)
@@ -734,8 +734,8 @@ func (a *App) handleUpdateAPIToken(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	// 改权限、延长有效期、重新启用都是把一枚已存在的 token 变得更强；
-	// 只凭会话就能做等于绕过 .171 给创建路径加的再认证：被盗会话可以把
-	// 一枚已泄露的低权 token 升成 "*" 或让已撤销的 token 复活。降权、
+	// 只凭会话就能做等于跳过 .171 给创建路径加的再认证：他人持有的会话可以把
+	// 一枚已暴露的低权 token 升成 "*" 或让已撤销的 token 复活。降权、
 	// 改名、禁用是纯收敛操作，不要求密码。
 	// 无法解析的旧到期时间在鉴权时按过期处理，修复成未来时间也会恢复访问。
 	needsReauth := nextExpiresAt != nil && (current.ExpiresAt == nil || nextExpiresAt.After(*current.ExpiresAt))

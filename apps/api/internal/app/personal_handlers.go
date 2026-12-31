@@ -1514,21 +1514,14 @@ func (a *App) archiveReadInbox(ctx context.Context, mailboxID string) (int64, er
 	}
 	var moved int64
 	var firstErr error
+	scope := maildirMoveScope{localMessage: true, localTarget: true, requireRead: true}
 	for _, id := range ids {
 		if err := ctx.Err(); err != nil {
 			return moved, err
 		}
-		// The batch may take a while. Recheck flags before each move and let
-		// the Maildir writer enforce the selected source and local-only scope.
-		state, err := a.maildirMessageState(ctx, id)
-		if err == nil {
-			if !state.IsRead || state.MailboxID != mailboxID || state.FolderID != inboxID {
-				continue
-			}
-			selected := MailMessage{ID: id, MailboxID: mailboxID, FolderID: inboxID}
-			err = a.moveMessageMaildirChecked(ctx, id, archiveID, &selected, maildirMoveScope{localMessage: true, localTarget: true})
-		}
-		if errors.Is(err, sql.ErrNoRows) {
+		selected := MailMessage{ID: id, MailboxID: mailboxID, FolderID: inboxID}
+		err := a.moveMessageMaildirChecked(ctx, id, archiveID, &selected, scope)
+		if errors.Is(err, errMessageSourceChanged) || errors.Is(err, sql.ErrNoRows) {
 			continue
 		}
 		if err != nil {
@@ -1722,14 +1715,14 @@ func dropOppositeSenderRuleWith(ctx context.Context, db sqlExecer, table, userID
 }
 
 // messageAuthAllFailed 判断这封信的 SPF/DKIM/DMARC 是否「已检测且全不通过」。
-// 白名单是按发件人地址放行的，攻击者只要伪造 From 就能借名单直投收件箱；
+// 白名单是按发件人地址放行的，外部调用方只要来源不符的 From 就能借名单直投收件箱；
 // 所以命中白名单时仍要求至少有一项认证检查过且没有一项 pass。
 // 三项都是 unknown/none（本地没做认证）时返回 false，保持旧行为。
 func (a *App) messageAuthAllFailed(ctx context.Context, messageID string) bool {
 	var spf, dkim, dmarc string
 	if err := a.db.QueryRowContext(ctx, `SELECT LOWER(COALESCE(auth_spf,'')),LOWER(COALESCE(auth_dkim,'')),LOWER(COALESCE(auth_dmarc,'')) FROM messages WHERE id=?`, messageID).Scan(&spf, &dkim, &dmarc); err != nil {
-		// 读不到认证结果时不能给白名单开绿灯：白名单只是「允许绕过黑名单」，
-		// 不是「允许伪造 From」。数据库错误按「无法证明认证通过」处理。
+		// 读不到认证结果时不能给白名单开绿灯：白名单只是「允许跳过黑名单」，
+		// 不是「允许来源不符的 From」。数据库错误按「无法证明认证通过」处理。
 		a.log.Warn("failed to read message auth results for allowlist check", "message", messageID, "error", err)
 		return true
 	}
@@ -1775,7 +1768,7 @@ func (a *App) applyInboundControls(ctx context.Context, messageID, mailboxID, fr
 		return
 	}
 	if allowed && a.messageAuthAllFailed(ctx, messageID) {
-		// 地址在白名单但 SPF/DKIM/DMARC 全不通过：典型的伪造 From，
+		// 地址在白名单但 SPF/DKIM/DMARC 全不通过：典型的来源不符的 From，
 		// 不能因为名单里有这个名字就直投收件箱。
 		a.log.Warn("allowlisted sender failed all authentication checks", "mailbox", mailboxID, "from", from, "message", messageID)
 		allowed = false
@@ -1940,9 +1933,10 @@ func (a *App) recordSpamInterception(ctx context.Context, messageID, mailboxID, 
 }
 
 type ruleMessage struct {
+	maildirLocation
 	ID              string
-	MailboxID       string
 	FolderName      string
+	MirrorAccountID string
 	From            string
 	FromAddress     string
 	FromName        string
@@ -1991,13 +1985,14 @@ func ruleMessageColumns(rules []MailRule) (columns string, attachments bool) {
 	if len(rules) == 0 {
 		to, cc, body, attachments = "m.to_addrs", "m.cc_addrs", "m.snippet,m.body_text", true
 	}
-	return `m.id,COALESCE(m.mailbox_id,''),COALESCE(m.from_addr,''),COALESCE(m.from_name,''),` + to + "," + cc + ",m.subject," + body + ",m.size_bytes,m.received_at", attachments
+	return `m.id,COALESCE(m.mailbox_id,''),COALESCE(m.folder_id,''),m.imap_uid,COALESCE(m.from_addr,''),COALESCE(m.from_name,''),` + to + "," + cc + ",m.subject," + body + ",m.size_bytes,m.received_at", attachments
 }
 
 func scanRuleMessage(row messageSummaryScanner) (ruleMessage, error) {
 	var msg ruleMessage
 	var fromAddr, fromName, toAddrs, ccAddrs, receivedAt string
-	if err := row.Scan(&msg.ID, &msg.MailboxID, &fromAddr, &fromName, &toAddrs, &ccAddrs, &msg.Subject, &msg.Snippet, &msg.BodyText, &msg.SizeBytes, &receivedAt, &msg.FolderName); err != nil {
+	if err := row.Scan(&msg.ID, &msg.MailboxID, &msg.FolderID, &msg.IMAPUID, &fromAddr, &fromName,
+		&toAddrs, &ccAddrs, &msg.Subject, &msg.Snippet, &msg.BodyText, &msg.SizeBytes, &receivedAt, &msg.FolderName, &msg.MirrorAccountID); err != nil {
 		return ruleMessage{}, err
 	}
 	msg.ReceivedAt = parseTime(receivedAt)
@@ -2007,7 +2002,7 @@ func scanRuleMessage(row messageSummaryScanner) (ruleMessage, error) {
 
 func (a *App) ruleMessageByID(ctx context.Context, messageID string, rules ...MailRule) (ruleMessage, bool) {
 	columns, attachments := ruleMessageColumns(rules)
-	msg, err := scanRuleMessage(a.db.QueryRowContext(ctx, "SELECT "+columns+",'' FROM messages m WHERE m.id=?", messageID))
+	msg, err := scanRuleMessage(a.db.QueryRowContext(ctx, "SELECT "+columns+",'','' FROM messages m WHERE m.id=?", messageID))
 	if err != nil {
 		return ruleMessage{}, false
 	}
@@ -2359,10 +2354,10 @@ func ruleConditionMatches(condition MailRuleCondition, msg ruleMessage) bool {
 	if operator, exact := ruleExactTextOperator(condition.Operator); exact {
 		switch field {
 		case "from":
-			// 只比较地址，不比较显示名：显示名是发件人可任意伪造的文本，
+			// 只比较地址，不比较显示名：显示名是发件人可任意来源不符的文本，
 			// From: "boss@example.com" <attacker@evil.test> 会命中
 			// 「发件人 equals boss@example.com / ends-with @example.com」，
-			// 反过来「不等于」规则对这类伪造信又会漏掉。UI 字段名也是「发件人地址」。
+			// 反过来「不等于」规则对这类来源未验证的信又会漏掉。UI 字段名也是「发件人地址」。
 			return ruleAddressMatches([]string{msg.FromAddress}, operator, condition.Value)
 		case "to":
 			return ruleAddressMatches(msg.ToAddrs, operator, condition.Value)
@@ -2573,7 +2568,7 @@ func parseRuleDateValue(raw string) (time.Time, bool) {
 // applyRuleFolderMove 按规则把邮件挪到目标文件夹。外部导入件只允许留在该账号的
 // 镜像文件夹：规则以前直接建普通 Archive/自定义文件夹并搬过去，邮件随即从外部
 // 视图消失（列表按 folder_id 过滤），映射还在、同步也不会重导。不允许时保留原位。
-func (a *App) applyRuleFolderMove(ctx context.Context, mailboxID, messageID, desired string) error {
+func (a *App) applyRuleFolderMove(ctx context.Context, mailboxID, messageID, desired string, location *maildirLocation) error {
 	target, ok := a.externalIMAPMoveTargetForMessage(ctx, mailboxID, messageID, desired)
 	if !ok {
 		return nil
@@ -2582,15 +2577,26 @@ func (a *App) applyRuleFolderMove(ctx context.Context, mailboxID, messageID, des
 	if err != nil {
 		return err
 	}
-	return a.moveMessageMaildir(ctx, messageID, folderID)
+	return a.moveMessageMaildirChecked(ctx, messageID, folderID, nil, maildirMoveScope{location: location})
 }
 
 func (a *App) applyRuleActions(ctx context.Context, mailboxID, messageID, ruleID string, actions []MailRuleAction, allowExternalDelivery bool) error {
+	return a.applyRuleActionsFrom(ctx, mailboxID, messageID, ruleID, actions, allowExternalDelivery, nil)
+}
+
+func (a *App) applyRuleActionsFrom(ctx context.Context, mailboxID, messageID, ruleID string, actions []MailRuleAction, allowExternalDelivery bool, location *maildirLocation) error {
 	// 动作之间互不依赖：之前第一个动作失败就 return，后面的 star/label/forward
 	// 全部跳过，用户只看到规则「保存成功」。现在逐个执行、收集错误。
 	var actionErrs []error
 	for _, action := range normalizeRuleActions(actions, "") {
-		if err := a.applyRuleAction(ctx, mailboxID, messageID, ruleID, action, allowExternalDelivery); err != nil {
+		if err := a.applyRuleAction(ctx, mailboxID, messageID, ruleID, action, allowExternalDelivery, location); err != nil {
+			// 来源变化后停止处理此邮件，保留此前动作的实际失败。
+			if location != nil && errors.Is(err, errMessageSourceChanged) {
+				if len(actionErrs) > 0 {
+					return errors.Join(actionErrs...)
+				}
+				return errMessageSourceChanged
+			}
 			actionErrs = append(actionErrs, fmt.Errorf("%s: %w", action.Type, err))
 		}
 	}
@@ -2604,22 +2610,22 @@ func (a *App) applyRuleActions(ctx context.Context, mailboxID, messageID, ruleID
 	return errors.Join(actionErrs...)
 }
 
-func (a *App) applyRuleAction(ctx context.Context, mailboxID, messageID, ruleID string, action MailRuleAction, allowExternalDelivery bool) error {
+func (a *App) applyRuleAction(ctx context.Context, mailboxID, messageID, ruleID string, action MailRuleAction, allowExternalDelivery bool, location *maildirLocation) error {
 	switch action.Type {
 	case "archive":
-		return a.applyRuleFolderMove(ctx, mailboxID, messageID, "Archive")
+		return a.applyRuleFolderMove(ctx, mailboxID, messageID, "Archive", location)
 	case "trash":
-		return a.applyRuleFolderMove(ctx, mailboxID, messageID, "Trash")
+		return a.applyRuleFolderMove(ctx, mailboxID, messageID, "Trash", location)
 	case "move":
-		return a.applyRuleFolderMove(ctx, mailboxID, messageID, ruleTargetFolder(action.Value))
+		return a.applyRuleFolderMove(ctx, mailboxID, messageID, ruleTargetFolder(action.Value), location)
 	// The Maildir helper commits flags and MODSEQ under the message lock.
 	// A second write here could overwrite a later flag change after unlock.
 	case "star":
 		starred := true
-		return a.updateMessageMaildirFlags(ctx, messageID, nil, &starred)
+		return a.updateMessageMaildirFlagsFrom(ctx, messageID, nil, &starred, location)
 	case "mark-read":
 		read := true
-		return a.updateMessageMaildirFlags(ctx, messageID, &read, nil)
+		return a.updateMessageMaildirFlagsFrom(ctx, messageID, &read, nil, location)
 	case "label":
 		return a.applyRuleLabel(ctx, mailboxID, messageID, action)
 	case "telegram":
@@ -2820,6 +2826,7 @@ func (a *App) applyRuleToExistingMessages(ctx context.Context, userID, mailboxID
 	// Mixed actions keep their per-message execution order. Account-wide
 	// labels resolve by name in each mailbox and can require label creation.
 	batchLabel := mailboxID != "" && len(existingActions) == 1 && existingActions[0].Type == "label" && existingActions[0].LabelID != ""
+	mirrorExclusions := make(map[string]map[string]bool)
 	var matches []string
 	for start := 0; start < len(ids); start += ruleApplyScanBatch {
 		end := min(start+ruleApplyScanBatch, len(ids))
@@ -2832,7 +2839,17 @@ func (a *App) applyRuleToExistingMessages(ctx context.Context, userID, mailboxID
 			// 「应用到已有邮件」不动回收站/垃圾邮件里的信：这两处是用户已经
 			// 判定为待删除/垃圾的内容，规则再打标签/星标/移动会把它们拉回
 			// 正常视图，甚至改变「清空回收站」的预期。
-			if isTrashFolderName(msg.FolderName) || isSpamFolderName(msg.FolderName) {
+			// 详情游标已关闭，跨批次只为每个外部账号读取一次快照和镜像映射。
+			account := msg.MirrorAccountID
+			if account != "" && mirrorExclusions[account] == nil {
+				folders, _, _ := a.externalIMAPFolderSnapshot(ctx, account)
+				mirrorExclusions[account], err = a.externalIMAPFolderExclusions(ctx, account, folders)
+				if err != nil {
+					return applied, failed, err
+				}
+			}
+			skip, mapped := mirrorExclusions[account][msg.FolderID]
+			if skip || !mapped && (isTrashFolderName(msg.FolderName) || isSpamFolderName(msg.FolderName)) {
 				continue
 			}
 			if !ruleMatches(rule, msg) {
@@ -2841,7 +2858,11 @@ func (a *App) applyRuleToExistingMessages(ctx context.Context, userID, mailboxID
 			if batchLabel {
 				matches = append(matches, msg.ID)
 			} else {
-				record(msg.ID, a.applyRuleActions(ctx, msg.MailboxID, msg.ID, rule.ID, existingActions, false))
+				location := msg.maildirLocation
+				err := a.applyRuleActionsFrom(ctx, msg.MailboxID, msg.ID, rule.ID, existingActions, false, &location)
+				if !errors.Is(err, errMessageSourceChanged) {
+					record(msg.ID, err)
+				}
 			}
 		}
 		if len(matches) == 0 {
@@ -2857,7 +2878,7 @@ func (a *App) applyRuleToExistingMessages(ctx context.Context, userID, mailboxID
 			record(matches[0], err)
 		} else {
 			// The insert is idempotent. Isolate a failing row without losing the
-			// other matches or bypassing the scope checks on retry.
+			// other matches or skipping the scope checks on retry.
 			for _, id := range matches {
 				record(id, a.insertExistingRuleLabels(ctx, userID, mailboxID, labelID, []string{id}))
 			}
@@ -2883,7 +2904,12 @@ func (a *App) ruleMessagesByIDs(ctx context.Context, ids []string, rules ...Mail
 		args = append(args, id)
 	}
 	columns, attachments := ruleMessageColumns(rules)
-	rows, err := a.db.QueryContext(ctx, `SELECT `+columns+`,COALESCE(f.name,'')
+	// 只取当前目录所属的外部账号。一个本地副本可能有多条远端映射，直接
+	// JOIN 会让同一封信重复执行规则。移动后映射的远端名也可能仍是原目录。
+	rows, err := a.db.QueryContext(ctx, `SELECT `+columns+`,COALESCE(f.name,''),
+        COALESCE((SELECT fs.account_id FROM external_imap_folder_states fs
+          WHERE fs.local_folder_id=m.folder_id AND EXISTS (SELECT 1 FROM external_imap_messages em
+            WHERE em.local_message_id=m.id AND em.local_message_id<>'' AND em.account_id=fs.account_id) LIMIT 1),'')
         FROM messages m LEFT JOIN folders f ON f.id=m.folder_id WHERE m.id IN (`+placeholders+`)`, args...)
 	if err != nil {
 		return nil, err

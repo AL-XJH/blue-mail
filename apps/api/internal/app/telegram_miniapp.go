@@ -185,7 +185,7 @@ func (a *App) handleTelegramMiniAppSession(w http.ResponseWriter, r *http.Reques
 			return
 		}
 		// Mini App 的 initData 里没有 TOTP；已开启两步验证的账号必须走密码登录，
-		// 不能用机器人侧的签名直接绕过第二因素。
+		// 不能用机器人侧的签名直接跳过第二因素。
 		if account.TwoFactorEnabled {
 			respondError(w, http.StatusForbidden, "该账号已开启两步验证，请使用密码登录")
 			return

@@ -8,6 +8,7 @@ import {
 } from "@/components/mail-content"
 import { constrainMobilePadding } from "@/lib/mobile-padding"
 import { translateUiText, type Language } from "@/lib/language"
+import { defaultThemeColor } from "@/lib/theme"
 
 const fixedMailLength = /^\d+(?:\.\d+)?(?:px|pt|pc|in|cm|mm|em|rem)$/i
 
@@ -403,7 +404,7 @@ function mailFrameBaseStyle() {
   :where(table[data-lq-fixed-width]) { width: min(var(--lq-table-width), 100%); }
   td, th { max-width: 100% !important; min-width: 0 !important; }
   pre { white-space: pre-wrap; word-break: break-word; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
-  a { color: #1d56d3; }
+  a { color: ${defaultThemeColor}; }
   ::highlight(mail-find) { color: #422006; background-color: #fde68a; }
   ::highlight(mail-current) { color: #fff; background-color: #2332a9; }
   blockquote { margin: 16px 0; padding-inline-start: 16px; border-inline-start: 3px solid #d1d5db; }

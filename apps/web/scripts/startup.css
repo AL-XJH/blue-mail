@@ -81,9 +81,9 @@
   background: var(--bm-accent);
   transform: scaleX(0.44);
 }
-@media (prefers-reduced-motion: no-preference) {
-  .bm-startup-progress::after {
-    animation: bm-mail-loading var(--motion-surface) var(--ease-out-quart) infinite;
+@media (prefers-reduced-motion: no-preference) and (forced-colors: none) and (prefers-contrast: no-preference) {
+  :root:not([data-motion="reduce"], [data-contrast="more"]) .bm-startup-progress::after {
+    animation: bm-mail-loading var(--motion-shimmer) var(--ease-out-quart) infinite;
   }
 }
 @keyframes bm-mail-loading {

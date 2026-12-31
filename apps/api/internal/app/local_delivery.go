@@ -443,6 +443,7 @@ func prepareLocalJobs(sourceID string, plan localDeliveryPlan, base storedMessag
 
 func (a *App) enqueueLocalJobs(ctx context.Context, tx *sql.Tx, jobs []localDeliveryJob) error {
 	now := localDeliveryTimestamp(a.now())
+	mysql := a.config().DBDriver == databaseDriverMySQL
 	// 同一个 (source, target) 之前失败过时，重投必须能复活这条 job：
 	// 原样 upsert 只会更新 source_id（等于没改），队列里永远是一条 failed。
 	// 限制绑定参数和同批复制的正文总量。单封超出预算时仍可独立入队。
@@ -452,7 +453,7 @@ func (a *App) enqueueLocalJobs(ctx context.Context, tx *sql.Tx, jobs []localDeli
 			size += len(jobs[n].payload)
 			n++
 		}
-		if err := enqueueLocalJobBatch(ctx, tx, jobs[:n], now); err != nil {
+		if err := enqueueLocalJobBatch(ctx, tx, jobs[:n], now, mysql); err != nil {
 			return err
 		}
 		jobs = jobs[n:]
@@ -460,26 +461,45 @@ func (a *App) enqueueLocalJobs(ctx context.Context, tx *sql.Tx, jobs []localDeli
 	return nil
 }
 
-func enqueueLocalJobBatch(ctx context.Context, tx *sql.Tx, jobs []localDeliveryJob, now string) error {
+func enqueueLocalJobBatch(ctx context.Context, tx *sql.Tx, jobs []localDeliveryJob, now string, mysql bool) error {
 	// 只有失败或取消的任务开始新一轮尝试。重复交接其余任务时，
 	// 保留原来的退避、租约和更新时间，避免延长已交付任务的保留期。
 	const values = `(?,?,?,?,'queued',?,?,?)`
+	conflict := " ON CONFLICT(source_id,target_mailbox_id) DO UPDATE SET "
+	newPayload := "excluded.payload"
+	if mysql {
+		// 复用相同的更新表达式。MySQL 逐列赋值，必须先比较旧载荷，最后更新状态。
+		conflict = " AS excluded ON DUPLICATE KEY UPDATE "
+		newPayload = "CAST(excluded.payload AS BINARY)"
+	}
 	query := `INSERT INTO local_delivery_jobs(id,source_id,target_mailbox_id,payload,status,next_attempt_at,created_at,updated_at)
- VALUES ` + values + strings.Repeat(","+values, len(jobs)-1) + `
- ON CONFLICT(source_id,target_mailbox_id) DO UPDATE SET
-				message_id=CASE WHEN local_delivery_jobs.status IN ('failed','canceled') AND local_delivery_jobs.payload<>excluded.payload THEN '' ELSE local_delivery_jobs.message_id END,
-				status=CASE WHEN local_delivery_jobs.status IN ('failed','canceled') THEN 'queued' ELSE local_delivery_jobs.status END,
+ VALUES ` + values + strings.Repeat(","+values, len(jobs)-1) + conflict + `
+				message_id=CASE WHEN local_delivery_jobs.status IN ('failed','canceled') AND local_delivery_jobs.payload<>` + newPayload + ` THEN '' ELSE local_delivery_jobs.message_id END,
 				payload=CASE WHEN local_delivery_jobs.status IN ('failed','canceled') THEN excluded.payload ELSE local_delivery_jobs.payload END,
 				attempts=CASE WHEN local_delivery_jobs.status IN ('failed','canceled') THEN 0 ELSE local_delivery_jobs.attempts END,
 				next_attempt_at=CASE WHEN local_delivery_jobs.status IN ('failed','canceled') THEN excluded.next_attempt_at ELSE local_delivery_jobs.next_attempt_at END,
 				last_error=CASE WHEN local_delivery_jobs.status IN ('failed','canceled') THEN '' ELSE local_delivery_jobs.last_error END,
 				lease_token=CASE WHEN local_delivery_jobs.status IN ('failed','canceled') THEN '' ELSE local_delivery_jobs.lease_token END,
 				lease_until=CASE WHEN local_delivery_jobs.status IN ('failed','canceled') THEN '' ELSE local_delivery_jobs.lease_until END,
-				updated_at=CASE WHEN local_delivery_jobs.status IN ('failed','canceled') THEN excluded.updated_at ELSE local_delivery_jobs.updated_at END
- RETURNING source_id,target_mailbox_id,id`
+				updated_at=CASE WHEN local_delivery_jobs.status IN ('failed','canceled') THEN excluded.updated_at ELSE local_delivery_jobs.updated_at END,
+				status=CASE WHEN local_delivery_jobs.status IN ('failed','canceled') THEN 'queued' ELSE local_delivery_jobs.status END`
 	args := make([]any, 0, 7*len(jobs))
 	for _, job := range jobs {
 		args = append(args, newID("ldj"), job.sourceID, job.target, job.payload, now, now, now)
+	}
+	if mysql {
+		if _, err := tx.ExecContext(ctx, query, args...); err != nil {
+			return err
+		}
+		// MySQL 不支持 RETURNING。在同一事务中按唯一键批量读取本次写入或保留的 ID。
+		query = `SELECT source_id,target_mailbox_id,id FROM local_delivery_jobs
+ WHERE (source_id,target_mailbox_id) IN ((?,?)` + strings.Repeat(",(?,?)", len(jobs)-1) + ") FOR UPDATE"
+		args = args[:0]
+		for _, job := range jobs {
+			args = append(args, job.sourceID, job.target)
+		}
+	} else {
+		query += " RETURNING source_id,target_mailbox_id,id"
 	}
 	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -526,10 +546,10 @@ const localDeliveryLeaseDuration = 5 * time.Minute
 const localDeliveryLeaseRenewInterval = localDeliveryLeaseDuration / 3
 
 const localDeliveryPollSQL = `SELECT id FROM (
- SELECT id,created_at FROM (SELECT id,created_at FROM local_delivery_jobs WHERE status='queued' AND next_attempt_at<=? ORDER BY created_at LIMIT 50)
+ SELECT id,created_at FROM (SELECT id,created_at FROM local_delivery_jobs WHERE status='queued' AND next_attempt_at<=? ORDER BY created_at LIMIT 50) AS ready
  UNION ALL
- SELECT id,created_at FROM (SELECT id,created_at FROM local_delivery_jobs WHERE status='sending' AND lease_until<=? ORDER BY created_at LIMIT 50)
-) ORDER BY created_at LIMIT 50`
+ SELECT id,created_at FROM (SELECT id,created_at FROM local_delivery_jobs WHERE status='sending' AND lease_until<=? ORDER BY created_at LIMIT 50) AS expired
+) AS due ORDER BY created_at LIMIT 50`
 const localDeliveryCleanupSQL = `DELETE FROM local_delivery_jobs WHERE status IN ('delivered','failed') AND updated_at<?`
 
 func (a *App) localDeliveryWorker(ctx context.Context) {

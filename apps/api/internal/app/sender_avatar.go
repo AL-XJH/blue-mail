@@ -91,7 +91,7 @@ var genericSenderNameTokens = map[string]bool{
 // SVG 只保留静态图形所需的白名单元素和属性。黑名单漏掉 SMIL（set/animate
 // 可以在清洗后改写 href）以及 xml:base，静态 href 检查并不能兜住这些情况。
 // <style> 同样不在白名单内：它的内容走 CharData 分支，会被原样写回，
-// `@import url(...)` 之类的样式因此会绕过属性过滤。
+// `@import url(...)` 之类的样式因此会跳过属性过滤。
 var allowedSVGElements = map[string]bool{
 	"svg": true, "g": true, "defs": true, "symbol": true, "use": true,
 	"switch": true, "a": true, "view": true,

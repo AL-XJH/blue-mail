@@ -118,7 +118,7 @@ export async function readPreviewBlob(
   return new Blob(chunks)
 }
 
-// 附件使用原生 fetch，绕过了 JSON 请求层的会话检查。换号后整次加载作废。
+// 附件使用原生 fetch，跳过了 JSON 请求层的会话检查。换号后整次加载作废。
 export function checkAttachmentSession(generation: number) {
   if (authSessionGeneration() !== generation) throw new DOMException("会话已变化", "AbortError")
 }

@@ -8,7 +8,7 @@ import (
 	"time"
 )
 
-// API token 绕过 2FA、默认有效期 90 天，只凭会话就能签发等于给被盗会话
+// API token 跳过 2FA、默认有效期 90 天，只凭会话就能签发等于给他人持有的会话
 // 留一条比改密更长寿的后门。签发必须再认证，并沿用改密/2FA 的同一套限速。
 func TestAPITokenCreationRequiresCurrentPassword(t *testing.T) {
 	a := newTestApp(t)

@@ -1,10 +1,57 @@
 package app
 
 import (
+	"net/http"
 	"os"
 	"path/filepath"
 	"testing"
 )
+
+func TestMaildirScanKeepsEmptyLocalFoldersWithMirrorNames(t *testing.T) {
+	a, mb, dir := prepareIncrementalMaildirTest(t)
+	_, client := testServerClient(t, a)
+	names := []string{"外部 · 项目", "外部 · 工作 · 项目", "External team 123456789abc"}
+	ids := make(map[string]string)
+	for i, name := range names {
+		var folder MailFolder
+		if code := client.do("POST", "/api/mail/folders", map[string]any{"name": name}, &folder); code != http.StatusCreated {
+			t.Fatalf("create %q status=%d", name, code)
+		}
+		ids[name] = folder.ID
+		// A new folder may have no directory yet, or an empty Maildir on disk.
+		if i > 0 {
+			if err := os.MkdirAll(filepath.Join(maildirFolderPath(filepath.Dir(dir), name), "cur"), 0700); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	for range 2 {
+		if _, err := a.syncMaildirOnceDetailed(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i, name := range names {
+		if f, err := a.folderByID(t.Context(), ids[name], mb.ID); err != nil || f.Name != name {
+			t.Errorf("lost local folder %q after scan, err=%v", name, err)
+		}
+		if i > 0 {
+			if _, err := os.Stat(filepath.Join(maildirFolderPath(filepath.Dir(dir), name), "cur")); err != nil {
+				t.Errorf("lost Maildir for %q: %v", name, err)
+			}
+		}
+	}
+	for _, scope := range []string{mb.ID, ""} {
+		seen := make(map[string]bool)
+		for _, item := range readDetailedMailStats(t, a, mb.UserID, scope).ByFolder {
+			seen[item.Folder] = item.Count == 0 && item.Unread == 0 && item.Bytes == 0
+		}
+		for _, name := range names {
+			if !seen[name] {
+				t.Errorf("missing zero stats for %q (all=%t)", name, scope == "")
+			}
+		}
+	}
+}
 
 // 旧账号删掉后，Maildir 里可能还留着 `.External …` / `.外部 · 旧账号 · …`
 // 目录。.208 的“采纳 IMAP 客户端新建文件夹”逻辑曾把它们当成用户文件夹，
@@ -26,14 +73,7 @@ func TestMaildirScanDoesNotAdoptOrphanExternalMirrorFolders(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// Simulate the rows the old discovery path created for these directories.
-	// The cleanup must remove existing phantom rows, not only prevent new ones.
-	for _, name := range []string{"External acpH55rq88Ff 337b3d57dc78", "外部 · Gmail（dead） · INBOX"} {
-		if _, err := a.ensureFolder(t.Context(), mb.ID, name); err != nil {
-			t.Fatal(err)
-		}
-	}
-
+	// Only on-disk leftovers are unclaimed. Indexed names are covered above.
 	// A normal IMAP-created folder must still be adopted, proving the guard is
 	// narrow and does not disable folder discovery entirely.
 	projects := filepath.Join(base, ".Projects", "cur")

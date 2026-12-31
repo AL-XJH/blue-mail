@@ -42,7 +42,7 @@ func TestExternalMessageColumns(t *testing.T) {
 			}
 			// Omit the folder and attachments to exercise the message columns
 			// independently of the IMAP UID and attachment dialects. Use a
-			// known thread ID to bypass the separate thread lookup.
+			// known thread ID to skip the separate thread lookup.
 			ordinary := checkInsert(a, "a", "")
 			checkInsert(a, "a", "")
 			token := strings.Repeat("Token\\é", 450)
@@ -78,6 +78,8 @@ func TestExternalMessageColumns(t *testing.T) {
 			for _, query := range []string{
 				`INSERT INTO attachments(id,message_id,filename,content_type,size_bytes,storage_path,created_at,content_id) VALUES('att','m','a.png','image/png',1,'a.png','','logo')`,
 				`INSERT INTO scheduled_sends(id,user_id,mailbox_id,payload_json,send_at,created_at,updated_at,batch_id) VALUES('sched','u','a','{}','','','','group')`,
+				`INSERT INTO send_queue(id,user_id,mailbox_id,source,mail_from,header_from,recipients_json,mime_base64,next_attempt_at,created_at,updated_at,marker_valid_after)
+				 VALUES('send','u','a','submission','a@example.test','a@example.test','[]','eA==','','','','2026-01-01T00:00:00.000000001Z')`,
 			} {
 				if _, err := a.db.Exec(query); err != nil {
 					t.Fatal(err)
@@ -92,6 +94,14 @@ func TestExternalMessageColumns(t *testing.T) {
 				}
 			}
 			dst := restore()
+			checkQueueMarker := func(app *App, want string) {
+				t.Helper()
+				var got string
+				if err := app.db.QueryRow("SELECT marker_valid_after FROM send_queue WHERE id='send'").Scan(&got); err != nil || got != want {
+					t.Fatalf("queue marker cutoff = %q, want %q: %v", got, want, err)
+				}
+			}
+			checkQueueMarker(dst, "2026-01-01T00:00:00.000000001Z")
 			checkDraftColumns(dst, "logo", "group")
 			checkMessage(dst, ordinary, "reply@example.test", "<parent@example.test>", "<first@example.test> <parent@example.test>", "fixture body")
 			var restoredToken string
@@ -119,8 +129,10 @@ func TestExternalMessageColumns(t *testing.T) {
 			exec("ALTER TABLE mail_labels DROP COLUMN sort_order")
 			exec("ALTER TABLE attachments DROP COLUMN content_id")
 			exec("ALTER TABLE scheduled_sends DROP COLUMN batch_id")
+			exec("ALTER TABLE send_queue DROP COLUMN marker_valid_after")
 			exec("INSERT INTO mail_labels(id,mailbox_id,name,created_at,updated_at) VALUES('l','a','Legacy','','')")
 			dst = restore()
+			checkQueueMarker(dst, "")
 			checkDraftColumns(dst, "", "")
 			checkMessage(dst, ordinary, "", "", "", "fixture body")
 			var order int
@@ -133,6 +145,7 @@ func TestExternalMessageColumns(t *testing.T) {
 				}
 				checkMessage(a, ordinary, "", "", "", "fixture body")
 				checkDraftColumns(a, "", "")
+				checkQueueMarker(a, "")
 				index := "DROP INDEX idx_scheduled_sends_batch"
 				if driver == databaseDriverMySQL {
 					index += " ON scheduled_sends"

@@ -11,6 +11,8 @@ import (
 // 把历史行重写成定宽，且不可解析的行保留原值、不阻塞迁移标记。
 func TestQueueTimestampMigrationNormalizesLegacyRows(t *testing.T) {
 	a := newTestApp(t)
+	// 生产迁移先于队列消费者启动，避免后台轮询抢先领取模拟的过期记录。
+	stopTestWorkers(a)
 	ctx := context.Background()
 	exec := func(query string, args ...any) {
 		t.Helper()

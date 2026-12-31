@@ -49,7 +49,7 @@ export async function attachmentFilesFromMessage(
       message.attachments?.length === 1 &&
       message.attachments[0].messageId === message.id &&
       message.attachments[0].contentType === "message/rfc822"
-    // has_attachments=1 但明细为空（共享未授权、详情刚同步）时不能当成「没有附件」：
+    // has_attachments=1 但明细为空（共享无权限、详情刚同步）时不能当成「没有附件」：
     // 转发出去会静默少附件，收件人以为原信本来就没带。
     return {
       files: [] as File[],

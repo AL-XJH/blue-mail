@@ -59,7 +59,7 @@ func TestSPFCheckStatusVerifiesLocalHostAuthorization(t *testing.T) {
 		t.Fatalf("expected mx mechanism to authorize local IP, got %+v", status)
 	}
 
-	// 解析不到发信主机的地址时不能说「通过」，也不能硬判伪造。
+	// 解析不到发信主机的地址时不能说「通过」，也不能硬判来源异常。
 	lookups, _ = spfFakeLookups(t)
 	status = spfCheckStatus(ctx, lookups, []string{"v=spf1 a -all"}, "域名 SPF", "mail.example", "mail.example", nil)
 	if status.OK || status.Message != "域名 SPF记录存在，但无法解析发信主机 mail.example 的地址，无法确认是否授权本机" {

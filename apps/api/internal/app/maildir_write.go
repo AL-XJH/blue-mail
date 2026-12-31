@@ -368,6 +368,7 @@ func (a *App) commitMaildirPath(ctx context.Context, id string, state maildirMes
 	}
 	var result sql.Result
 	now := a.now().UTC().Format(time.RFC3339Nano)
+	uid := state.IMAPUID
 	// 同一文件夹的无文件消息也会经由移动流程补写原文。已分配的 UID
 	// 必须保留，只推进 MODSEQ，避免 IMAP 客户端把补写当作新邮件。
 	if updateFolder && (state.FolderID != folderID || state.IMAPUID == 0) {
@@ -380,6 +381,7 @@ func (a *App) commitMaildirPath(ctx context.Context, id string, state maildirMes
 		if errMeta != nil {
 			return errMeta
 		}
+		uid = meta.UID
 		if claim := state.moveScope.snooze; claim != nil {
 			if err := claim.finish(ctx, tx, id, state, folderID, meta.UID, a.now()); err != nil {
 				return err
@@ -419,7 +421,14 @@ func (a *App) commitMaildirPath(ctx context.Context, id string, state maildirMes
 			return err
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	// 同一规则可以连续移动。只采用本次提交的 UID，避免解锁后重读到其他移动。
+	if location := state.moveScope.location; location != nil {
+		location.FolderID, location.IMAPUID = folderID, uid
+	}
+	return nil
 }
 
 // 移出草稿箱即取消待发送的整批快照。若只等到发送时检查，恢复草稿
@@ -467,6 +476,13 @@ func (a *App) moveMessageMaildirChecked(ctx context.Context, messageID, targetFo
 		return err
 	}
 	if selected != nil && (state.MailboxID != selected.MailboxID || state.FolderID != selected.FolderID) {
+		return errMessageSourceChanged
+	}
+	if scope.location != nil && !scope.location.matches(state) {
+		return errMessageSourceChanged
+	}
+	// commitMaildirPath also compares the locked snapshot's is_read at write time.
+	if scope.requireRead && !state.IsRead {
 		return errMessageSourceChanged
 	}
 	// 移出后再移回会重新分配 UID。普通标记变化只推进 MODSEQ，仍可沿用
@@ -816,11 +832,18 @@ func (a *App) setUserMessageFlag(ctx context.Context, userID string, msg *MailMe
 }
 
 func (a *App) updateMessageMaildirFlags(ctx context.Context, messageID string, read, starred *bool) error {
+	return a.updateMessageMaildirFlagsFrom(ctx, messageID, read, starred, nil)
+}
+
+func (a *App) updateMessageMaildirFlagsFrom(ctx context.Context, messageID string, read, starred *bool, location *maildirLocation) error {
 	defer a.lockMaildirMessage(messageID)()
 	defer a.holdMaildirPaths()()
 	state, err := a.maildirMessageState(ctx, messageID)
 	if err != nil {
 		return err
+	}
+	if location != nil && !location.matches(state) {
+		return errMessageSourceChanged
 	}
 	newRead, newStarred := state.IsRead, state.IsStarred
 	if read != nil {
@@ -986,10 +1009,23 @@ func (a *App) backfillSQLiteMessagesToMaildir(ctx context.Context) (int, []strin
 	return count, failures, nil
 }
 
+// 移出再移回会更换 UID，标记变化只更新 MODSEQ。
+type maildirLocation struct {
+	MailboxID string
+	FolderID  string
+	IMAPUID   int64
+}
+
+func (l maildirLocation) matches(s maildirMessageState) bool {
+	return l.MailboxID == s.MailboxID && l.FolderID == s.FolderID && l.IMAPUID == s.IMAPUID
+}
+
 // 移动目标和来源分别复核。软删除使用系统 Trash，旧库可能已把它同时绑定为镜像。
 type maildirMoveScope struct {
+	location     *maildirLocation
 	localMessage bool
 	localTarget  bool
+	requireRead  bool
 	snooze       *snoozeMove
 }
 
@@ -1260,17 +1296,28 @@ func maildirFilename(messageID, headerMessageID string) string {
 	return fmt.Sprintf("%d.%s.%s", time.Now().UnixNano(), safeMaildirName(messageID), safeMaildirName(base))
 }
 
-// sameMaildirPath reports whether two Maildir paths denote the same file.
+// sameMaildirPath compares directory entries, not just file contents or inodes.
+// A Maildir root can be configured with a relative or absolute spelling. Two
+// different names may be independent deliveries even when they are hard links.
 //
 // Comparison is case-insensitive on Windows and macOS, whose filesystems are by default
 // too: a case-only difference there is the same file, and treating it as a different one
 // would delete what was just written.
 func sameMaildirPath(a, b string) bool {
-	a, b = strings.TrimSpace(a), strings.TrimSpace(b)
 	if a == "" || b == "" {
 		return false
 	}
-	a, b = filepath.Clean(a), filepath.Clean(b)
+	if a == b {
+		return true
+	}
+	a, err := filepath.Abs(a)
+	if err != nil {
+		return false
+	}
+	b, err = filepath.Abs(b)
+	if err != nil {
+		return false
+	}
 	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
 		return strings.EqualFold(a, b)
 	}
@@ -1422,35 +1469,42 @@ func (a *App) removeMaildirFolderIfEmpty(mailboxID, folderName string) {
 		return
 	}
 	base := filepath.Join(root, mb.Domain, mb.LocalPart, "Maildir")
-	folderBase := maildirFolderPath(base, folderName)
+	a.removeEmptyMaildirDir(base, maildirFolderPath(base, folderName))
+}
+
+// 普通文件夹和外部镜像共用同一套判空和清理逻辑。只有目标目录已移除或不存在，
+// 调用方才可以继续尝试移除空的上级目录。
+func (a *App) removeEmptyMaildirDir(base, folderBase string) bool {
 	if ok, err := pathIsUnderRoot(base, folderBase); err != nil || !ok {
-		return
+		return false
 	}
 	if ok, err := a.pathIsUnderMaildirRoot(folderBase); err != nil || !ok {
-		return
+		return false
 	}
 	entries, empty := emptyMaildirEntries(folderBase)
 	if !empty {
-		return
+		return false
 	}
 	dir, err := os.OpenRoot(folderBase)
 	if err != nil {
-		return
+		return errors.Is(err, os.ErrNotExist)
 	}
 	// 自底向上只尝试移除检查过的条目。检查后到达的投递和嵌套文件夹必须保留。
 	for _, rel := range slices.Backward(entries) {
 		if err := dir.Remove(rel); err != nil && !errors.Is(err, os.ErrNotExist) {
 			dir.Close()
-			return
+			return false
 		}
 	}
 	dir.Close()
 	parent, err := os.OpenRoot(filepath.Dir(folderBase))
 	if err != nil {
-		return
+		return errors.Is(err, os.ErrNotExist)
 	}
 	defer parent.Close()
 	if err := parent.Remove(filepath.Base(folderBase)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		a.log.Warn("failed to remove maildir folder after delete", "folder", folderBase, "error", err)
+		return false
 	}
+	return true
 }

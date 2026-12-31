@@ -8,6 +8,7 @@ import {
   RotateCcw,
   SlidersHorizontal,
   Trash2,
+  WifiOff,
   X,
 } from "lucide-react"
 import {
@@ -21,7 +22,7 @@ import {
   MessageSkeleton,
   ReaderEmptyState,
 } from "@/components/mail-list-parts"
-import { MessageRows } from "@/components/mail-message-row"
+import { MessageRows, type MessageRowData } from "@/components/mail-message-row"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { MailListSearch } from "@/components/mail-list-search"
@@ -44,7 +45,6 @@ import {
 import { Input } from "@/components/ui/input"
 import { Skeleton } from "@/components/ui/skeleton"
 import type {
-  MailMessage,
   ScheduledSend,
   SendQueueItem,
   SendQueueAuditEvent,
@@ -58,14 +58,15 @@ import { cn, formatDateTime } from "@/lib/utils"
 type ScheduledStatusFilter = "all" | ScheduledSend["status"]
 
 type DeliveryTask = ScheduledSend | SendQueueItem
-type TaskMailRow<T extends DeliveryTask> = { id: string; message: MailMessage; raw: T }
+type PausedFetch = "initial" | "refresh"
+type TaskMailRow<T extends DeliveryTask> = { id: string; message: MessageRowData; raw: T }
 const noDrafts = new Set<string>()
 const emptyTaskItems: [] = []
 type TaskSearch = Pick<React.ComponentProps<typeof MailListSearch>, "search" | "inputRef">
 
 // 双栏共享 React Query 返回的不可变任务。轮询只替换变化的对象，按对象复用
 // 摘要可让其余 TaskRow 命中 memo；相同 ID 的新状态和批量操作仍取新对象。
-function taskRowMapper<T extends DeliveryTask>(messageFor: (item: T) => MailMessage) {
+function taskRowMapper<T extends DeliveryTask>(messageFor: (item: T) => MessageRowData) {
   const cache = new WeakMap<T, TaskMailRow<T>>()
   return (item: T) => {
     const cached = cache.get(item)
@@ -96,7 +97,6 @@ const scheduledRow = taskRowMapper<ScheduledSend>((item) => {
           ? "hsl(var(--warning))"
           : "hsl(var(--muted-foreground))"
   const failure = item.status === "failed" && item.error ? deliveryErrorMessage(item.error) : ""
-  const recipients = item.to?.length ? item.to.join(", ") : "未填写收件人"
   return {
     id: item.id,
     folderId: "",
@@ -106,8 +106,8 @@ const scheduledRow = taskRowMapper<ScheduledSend>((item) => {
     imapModseq: 0,
     messageId: item.id,
     subject: item.subject || uiText("(无主题)"),
-    from: item.to?.[0] || "",
-    fromName: recipients,
+    from: "",
+    recipientLabel: item.to?.join(", ") || uiText("未填写收件人"),
     to: item.to || [],
     cc: [],
     sentAt: item.sendAt,
@@ -128,6 +128,7 @@ function useTaskSelection<T extends DeliveryTask>({
   selectedTaskId,
   part,
   loading,
+  pausedFetch,
   loadError,
   onSelectedTaskChange,
 }: {
@@ -135,16 +136,18 @@ function useTaskSelection<T extends DeliveryTask>({
   selectedTaskId: string | null
   part?: "left" | "right" | "both"
   loading: boolean
+  pausedFetch?: PausedFetch
   loadError?: string
   onSelectedTaskChange: (id: string | null) => void
 }) {
   const byId = React.useMemo(() => new Map(items.map((item) => [item.id, item])), [items])
   const selected = selectedTaskId && !loadError ? byId.get(selectedTaskId) : undefined
+  const pending = loading || pausedFetch === "initial"
   React.useEffect(() => {
-    if (part !== "right" && selectedTaskId && !selected && !loading && !loadError) {
+    if (part !== "right" && selectedTaskId && !selected && !pending && !loadError) {
       onSelectedTaskChange(null)
     }
-  }, [part, selectedTaskId, selected, loading, loadError, onSelectedTaskChange])
+  }, [part, selectedTaskId, selected, pending, loadError, onSelectedTaskChange])
   return selected
 }
 
@@ -152,9 +155,32 @@ function TaskReaderEmpty() {
   return <ReaderEmptyState text={uiText("点击一封任务以查看详情")} />
 }
 
-function CompactTaskReader({ children }: React.PropsWithChildren) {
+function TaskPauseNotice({ phase }: { phase: PausedFetch }) {
+  if (phase === "initial") {
+    return (
+      <div role="status">
+        <MailEmptyState
+          text={uiText("网络连接已断开，联网后将继续加载。")}
+          icon={<WifiOff className="size-6" />}
+        />
+      </div>
+    )
+  }
+  return (
+    <p role="status" className="flex items-center gap-2 px-3 py-2 text-sm text-muted-foreground">
+      <WifiOff aria-hidden="true" className="shrink-0" />
+      {uiText("网络连接已断开，当前显示上次结果。")}
+    </p>
+  )
+}
+
+function CompactTaskReader({
+  children,
+  pausedFetch,
+}: React.PropsWithChildren<{ pausedFetch?: PausedFetch }>) {
   return (
     <section data-mail-reader className="flex min-h-0 flex-1 flex-col">
+      {pausedFetch && <TaskPauseNotice phase={pausedFetch} />}
       {children}
     </section>
   )
@@ -169,6 +195,7 @@ export function ScheduledSendView(props: {
   items: ScheduledSend[]
   total: number
   loading: boolean
+  pausedFetch?: PausedFetch
   refreshing: boolean
   loadError?: string
   query: string
@@ -297,7 +324,7 @@ export function ScheduledSendView(props: {
   const compact = props.part !== "left"
   if (compact && selected)
     return (
-      <CompactTaskReader>
+      <CompactTaskReader pausedFetch={props.pausedFetch}>
         {renderDetail(selected, () => props.onSelectedTaskChange(null))}
       </CompactTaskReader>
     )
@@ -315,6 +342,7 @@ export function ScheduledSendView(props: {
       mapRow={scheduledRow}
       total={props.total}
       loading={props.loading}
+      pausedFetch={props.pausedFetch}
       refreshing={props.refreshing}
       loadError={props.loadError}
       query={props.query}
@@ -339,6 +367,7 @@ export function ScheduledSendView(props: {
       onPageSizeChange={(size) => {
         props.onPageSizeChange(size)
       }}
+      hasPreviousPage={!props.loadError && props.pageIndex > 0}
       hasNextPage={props.pageIndex + 1 < Math.max(1, Math.ceil(props.total / props.pageSize))}
       onNextPage={() =>
         props.onPageIndexChange(
@@ -408,11 +437,12 @@ const queueRow = taskRowMapper<SendQueueItem>((item) => {
   const info = labelMap[item.status] || labelMap.queued
   const failure = item.lastError || item.error || item.failureReason || ""
   const rejected = item.rejectedRecipients?.length || 0
+  const recipients = item.recipients?.join(", ") || ""
   const snippet = failure
     ? deliveryErrorMessage(failure)
     : rejected > 0
-      ? `${uiText("{0} 个收件人被拒收", [rejected])} · ${item.recipients?.join(", ") || ""}`
-      : `${uiText("发给 {0}", [item.recipients?.join(", ") || "未记录收件人"])} · ${uiText(sendQueueSourceLabel(item.source))}`
+      ? `${uiText("{0} 个收件人被拒收", [rejected])} · ${recipients}`
+      : `${uiText("发给 {0}", [recipients || "未记录收件人"])} · ${uiText(sendQueueSourceLabel(item.source))}`
   return {
     id: item.id,
     folderId: "",
@@ -423,7 +453,7 @@ const queueRow = taskRowMapper<SendQueueItem>((item) => {
     messageId: item.messageId || item.id,
     subject: item.subject || uiText("(无主题)"),
     from: item.headerFrom || item.mailFrom || "",
-    fromName: item.recipients?.join(", ") || uiText("未记录收件人"),
+    recipientLabel: recipients || uiText("未记录收件人"),
     to: item.recipients || [],
     cc: [],
     sentAt: item.createdAt,
@@ -448,6 +478,7 @@ export function SendQueueView({
   nextCursor,
   onAdvancePage,
   loading,
+  pausedFetch,
   refreshing,
   loadError,
   onRefresh,
@@ -490,6 +521,7 @@ export function SendQueueView({
   nextCursor: string
   onAdvancePage: (cursor: string) => void
   loading: boolean
+  pausedFetch?: PausedFetch
   refreshing: boolean
   loadError?: string
   onRefresh: () => void
@@ -562,7 +594,12 @@ export function SendQueueView({
                 </h2>
               </div>
               <div className="ml-auto flex max-w-full shrink-0 flex-wrap justify-end gap-2">
-                <Button variant="outline" size="sm" onClick={() => onAudit(item)}>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  disabled={loading}
+                  onClick={() => onAudit(item)}
+                >
                   <History className="h-4 w-4" />
                   {uiText("时间线")}
                 </Button>
@@ -691,6 +728,7 @@ export function SendQueueView({
     selectedTaskId,
     loadError,
     loading,
+    pausedFetch,
     part,
     onSelectedTaskChange,
   })
@@ -699,7 +737,7 @@ export function SendQueueView({
   const compact = part !== "left"
   if (compact && selected)
     return (
-      <CompactTaskReader>
+      <CompactTaskReader pausedFetch={pausedFetch}>
         {renderDetail(selected, () => onSelectedTaskChange(null))}
       </CompactTaskReader>
     )
@@ -715,10 +753,11 @@ export function SendQueueView({
         pendingIds={pendingIds}
         clearing={clearing}
         title={uiText("发送队列")}
-        items={loadError ? emptyTaskItems : items}
+        items={loading || loadError ? emptyTaskItems : items}
         mapRow={queueRow}
         total={total}
         loading={loading}
+        pausedFetch={pausedFetch}
         refreshing={refreshing}
         loadError={loadError}
         query={searchQuery}
@@ -744,7 +783,7 @@ export function SendQueueView({
           canMutate
             ? {
                 onClear: onClearQueue,
-                disabled: loading || clearing || pendingIds.size > 0 || queueEmpty,
+                disabled: clearing || pendingIds.size > 0 || queueEmpty,
                 label: uiText("清空发送队列"),
               }
             : undefined
@@ -753,6 +792,7 @@ export function SendQueueView({
         pageIndex={pageIndex}
         pageSize={pageSize}
         onPageSizeChange={onPageSizeChange}
+        hasPreviousPage={pageIndex > 0}
         hasNextPage={
           !!nextCursor && (total === undefined || pageIndex + 1 < Math.ceil(total / pageSize))
         }
@@ -843,6 +883,7 @@ function MailboxStyleListView<T extends DeliveryTask>({
   mapRow,
   total,
   loading,
+  pausedFetch,
   refreshing,
   loadError,
   query,
@@ -865,6 +906,7 @@ function MailboxStyleListView<T extends DeliveryTask>({
   pageIndex,
   pageSize,
   onPageSizeChange,
+  hasPreviousPage,
   hasNextPage,
   onNextPage,
   onPreviousPage,
@@ -879,6 +921,7 @@ function MailboxStyleListView<T extends DeliveryTask>({
   mapRow: (item: T) => TaskMailRow<T>
   total?: number
   loading: boolean
+  pausedFetch?: PausedFetch
   refreshing: boolean
   loadError?: string
   query: string
@@ -901,6 +944,7 @@ function MailboxStyleListView<T extends DeliveryTask>({
   pageIndex: number
   pageSize: MailPageSize
   onPageSizeChange: (size: MailPageSize) => void
+  hasPreviousPage: boolean
   hasNextPage: boolean
   onNextPage: () => void
   onPreviousPage: () => void
@@ -912,16 +956,17 @@ function MailboxStyleListView<T extends DeliveryTask>({
   const setSelectedId = onSelectedTaskChange
   const checkedIds = checkedTaskIds
   const setCheckedIds = onCheckedTaskIdsChange
+  const pending = loading || pausedFetch === "initial"
 
   React.useEffect(() => {
-    if (loading || loadError) return
+    if (pending || loadError) return
     // 分页会重新切出 rows 数组。只在勾选项超出当前页时更新，避免触发连续渲染。
     if (!checkedIds.length) return
     const visibleIds = new Set(rows.map((row) => row.id))
     if (checkedIds.some((id) => !visibleIds.has(id))) {
       setCheckedIds((prev) => prev.filter((id) => visibleIds.has(id)))
     }
-  }, [rows, loading, loadError, checkedIds, setCheckedIds])
+  }, [rows, pending, loadError, checkedIds, setCheckedIds])
 
   const canOrganize = !loadError && !!onBatchCancel
   const checked = new Set(checkedIds)
@@ -947,7 +992,7 @@ function MailboxStyleListView<T extends DeliveryTask>({
     ])
   const anchor = React.useRef<{ ids: string[]; anchor?: string }>({ ids: [] })
   const toggle = (id: string, value: boolean, extend: boolean) => {
-    if (!canOrganize || clearing || loading) return
+    if (!canOrganize || clearing || pending) return
     const next = toggleMailSelection(
       {
         ids: checkedIds,
@@ -967,7 +1012,7 @@ function MailboxStyleListView<T extends DeliveryTask>({
       all={choices.all}
       inverse={choices.inverse}
       options={options}
-      disabled={!!clearing || loading || batchPending}
+      disabled={!!clearing || pending || batchPending}
       onChange={setCheckedIds}
     />
   )
@@ -1069,7 +1114,12 @@ function MailboxStyleListView<T extends DeliveryTask>({
   )
   const toolbarActions = (
     <>
-      <MailRefreshButton onRefresh={onRefresh} disabled={refreshing} label={uiText("刷新")} />
+      <MailRefreshButton
+        onRefresh={onRefresh}
+        disabled={refreshing || !!pausedFetch}
+        spinning={refreshing}
+        label={uiText("刷新")}
+      />
       {onClearFilters && filterActive && (
         <Button
           variant="ghost"
@@ -1089,7 +1139,7 @@ function MailboxStyleListView<T extends DeliveryTask>({
           size="icon"
           className="size-8 flex-none text-destructive dark:[--destructive:346_78%_76%] hover:bg-destructive/10 hover:text-destructive"
           onClick={onClearAll.onClear}
-          disabled={onClearAll.disabled}
+          disabled={onClearAll.disabled || pending}
           title={onClearAll.label}
           aria-label={onClearAll.label}
         >
@@ -1106,8 +1156,9 @@ function MailboxStyleListView<T extends DeliveryTask>({
       pending={loading && !loadError}
     >
       {loadError && <TaskLoadError message={loadError} retrying={refreshing} onRetry={onRefresh} />}
+      {pausedFetch && <TaskPauseNotice phase={pausedFetch} />}
       {loading && <MessageSkeleton compact={compactMode} />}
-      {!loading && !loadError && (
+      {!pending && !loadError && (
         <MessageRows
           messages={messages}
           compact={compactMode}
@@ -1124,7 +1175,7 @@ function MailboxStyleListView<T extends DeliveryTask>({
           onLongPressMenu={(_x, _y, message) => toggle(message.id, !checked.has(message.id), false)}
         />
       )}
-      {!loading && !loadError && rows.length === 0 && (
+      {!pending && !loadError && rows.length === 0 && (
         <MailEmptyState
           text={emptyText}
           icon={<MailOpen className="h-6 w-6" />}
@@ -1146,14 +1197,15 @@ function MailboxStyleListView<T extends DeliveryTask>({
     </MailListScrollArea>
   )
 
-  const pagination = !loadError && (
+  // 队列可沿已保存的游标返回上一页，定时发送的本地分页则依赖整份列表。
+  const pagination = (!loadError || hasPreviousPage) && (
     <MailPagination
       pageIndex={pageIndex}
       pageSize={pageSize}
       itemCount={rows.length}
-      totalCount={total}
-      hasPreviousPage={pageIndex > 0}
-      hasNextPage={hasNextPage}
+      totalCount={pending || loadError ? undefined : total}
+      hasPreviousPage={hasPreviousPage}
+      hasNextPage={!loadError && hasNextPage}
       loading={loading || refreshing}
       onPageSizeChange={onPageSizeChange}
       onPreviousPage={onPreviousPage}
@@ -1284,6 +1336,7 @@ function TaskLoadError({
 export function SendQueueAuditDialog({
   open,
   loading,
+  pausedFetch,
   loadError,
   onRetry,
   events,
@@ -1291,12 +1344,14 @@ export function SendQueueAuditDialog({
 }: {
   open: boolean
   loading: boolean
+  pausedFetch?: PausedFetch
   loadError?: string
   onRetry: () => void
   events: SendQueueAuditEvent[]
   onOpenChange: (open: boolean) => void
 }) {
   useUiLanguage()
+  const showEvents = !loading && !loadError && pausedFetch !== "initial"
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -1306,6 +1361,7 @@ export function SendQueueAuditDialog({
         </DialogHeader>
         <div className="max-h-[60vh] overflow-auto pr-1">
           {loadError && <TaskLoadError message={loadError} retrying={loading} onRetry={onRetry} />}
+          {pausedFetch && <TaskPauseNotice phase={pausedFetch} />}
           {loading && !loadError && (
             <div className="space-y-3">
               {Array.from({ length: 4 }).map((_, index) => (
@@ -1313,12 +1369,12 @@ export function SendQueueAuditDialog({
               ))}
             </div>
           )}
-          {!loading && !loadError && events.length === 0 && (
+          {showEvents && events.length === 0 && (
             <div className="rounded-lg border border-dashed border-border/80 bg-muted/20 p-6 text-center text-sm text-muted-foreground">
               {uiText("暂无投递事件")}
             </div>
           )}
-          {!loading && !loadError && events.length > 0 && (
+          {showEvents && events.length > 0 && (
             <div className="ml-2 border-l border-border/70">
               {events.map((event) => (
                 <div key={event.id} className="relative pb-5 pl-5 last:pb-0">

@@ -8,7 +8,7 @@ import (
 )
 
 // R2-178：开了两步验证的账号签 API token 只验密码，等于留一条 90 天的
-// 2FA 绕过——偷到会话的人铸一枚 token 就再也不需要动态码。
+// 2FA 跳过——持有他人会话的人铸一枚 token 就再也不需要动态码。
 func TestAPITokenCreationRequiresTwoFactorWhenEnabled(t *testing.T) {
 	a := newTestApp(t)
 	stopTestWorkers(a)

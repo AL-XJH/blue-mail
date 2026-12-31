@@ -64,9 +64,12 @@ function highlightMatches(text: string, pattern?: RegExp, preview = false) {
   return parts
 }
 
+// 发送任务的首列展示收件人。这个标签仅用于列表，不属于邮件的 From 头。
+export type MessageRowData = MailMessage & { recipientLabel?: string }
+
 type MessageRowProps = {
   patterns?: ReturnType<typeof mailListPatterns>
-  message: MailMessage
+  message: MessageRowData
   active: boolean
   checked: boolean
   scheduled?: boolean
@@ -160,22 +163,30 @@ function useLongPressMenu(onLongPress?: (x: number, y: number) => void) {
   }
 }
 
+function rowContact(message: MessageRowData, pattern?: RegExp) {
+  if (message.recipientLabel) {
+    return { name: message.recipientLabel, title: message.recipientLabel }
+  }
+  const name = senderDisplayName(message)
+  const address = pattern && name.search(pattern) < 0 ? senderSearchQuery(message.from) : undefined
+  return {
+    name: address && pattern && address.search(pattern) >= 0 ? address : name,
+    title: senderTitle(message),
+  }
+}
+
 // 行组件的派生展示值，桌面 MessageRow 与手机 CompactMessageRow 共用。
-function useRowDerived(message: MailMessage, pattern?: RegExp) {
+function useRowDerived(message: MessageRowData, pattern?: RegExp) {
   useUiLanguage()
   const visibleLabels = (message.labels || []).slice(0, 2)
   const hiddenLabelCount = Math.max((message.labels?.length || 0) - visibleLabels.length, 0)
-  const name = senderDisplayName(message)
-  const address = pattern && name.search(pattern) < 0 ? senderSearchQuery(message.from) : undefined
-  const senderName = address && pattern && address.search(pattern) >= 0 ? address : name
-
   const readStateLabel = message.isRead ? uiText("已读") : uiText("未读")
   const verificationCode =
     message.verificationCode || extractVerificationCode(message.subject, message.snippet)
   return {
     visibleLabels,
     hiddenLabelCount,
-    senderName,
+    contact: rowContact(message, pattern),
     readStateLabel,
     verificationCode,
   }
@@ -353,7 +364,7 @@ export function CompactMessageRow({
   onLongPress,
   selectionDisabled,
 }: MessageRowProps) {
-  const { visibleLabels, hiddenLabelCount, senderName, readStateLabel, verificationCode } =
+  const { visibleLabels, hiddenLabelCount, contact, readStateLabel, verificationCode } =
     useRowDerived(message, patterns?.sender)
   const snippet = highlightMatches(message.snippet, patterns?.snippet, true)
   const rowInteraction = useRowInteraction(
@@ -369,7 +380,7 @@ export function CompactMessageRow({
       onContextMenu,
       onLongPress,
     },
-    `${senderName} ${message.subject} ${readStateLabel}`.trim()
+    `${contact.name} ${message.subject} ${readStateLabel}`.trim()
   )
 
   return (
@@ -415,9 +426,9 @@ export function CompactMessageRow({
                 "min-w-0 truncate",
                 message.isRead ? "font-medium text-foreground/80" : "font-semibold text-foreground"
               )}
-              title={senderTitle(message)}
+              title={contact.title}
             >
-              {highlightMatches(senderName, patterns?.sender)}
+              {highlightMatches(contact.name, patterns?.sender)}
             </div>
             <div className="flex shrink-0 items-center gap-1 @xl/mail:hidden">
               <span
@@ -621,7 +632,7 @@ export function MessageRow({
   onLongPress,
   selectionDisabled,
 }: MessageRowProps) {
-  const { visibleLabels, hiddenLabelCount, senderName, readStateLabel, verificationCode } =
+  const { visibleLabels, hiddenLabelCount, contact, readStateLabel, verificationCode } =
     useRowDerived(message, patterns?.sender)
   const rowInteraction = useRowInteraction(
     {
@@ -636,7 +647,7 @@ export function MessageRow({
       onContextMenu,
       onLongPress,
     },
-    `${senderName} ${message.subject} ${readStateLabel}`.trim()
+    `${contact.name} ${message.subject} ${readStateLabel}`.trim()
   )
 
   return (
@@ -688,9 +699,9 @@ export function MessageRow({
                     ? "font-medium text-foreground/80"
                     : "font-semibold text-foreground"
                 )}
-                title={senderTitle(message)}
+                title={contact.title}
               >
-                {highlightMatches(senderName, patterns?.sender)}
+                {highlightMatches(contact.name, patterns?.sender)}
               </span>
               {message.hasAttachments && (
                 <Paperclip className="size-3.5 shrink-0 text-muted-foreground" />
@@ -817,7 +828,7 @@ export function MessageRows({
   selectionDisabled,
   ...actions
 }: RowActions & {
-  messages: MailMessage[]
+  messages: MessageRowData[]
   compact?: boolean
   searchQuery?: string
   structuredSearch?: boolean

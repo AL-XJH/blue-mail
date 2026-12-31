@@ -279,11 +279,14 @@ func (a *App) externalIMAPIsAllMailRemote(ctx context.Context, accountID, remote
 	if strings.TrimSpace(remoteFolder) == "" {
 		return false
 	}
-	if folders, _, ok := a.externalIMAPFolderSnapshot(ctx, accountID); ok {
-		for _, folder := range folders {
-			if sameExternalIMAPMailbox(folder.Name, remoteFolder) {
-				return externalIMAPFolderIsAllMail(folder)
-			}
+	folders, _, _ := a.externalIMAPFolderSnapshot(ctx, accountID)
+	return externalIMAPSnapshotIsAllMail(folders, remoteFolder)
+}
+
+func externalIMAPSnapshotIsAllMail(folders []externalIMAPRemoteFolder, remoteFolder string) bool {
+	for _, folder := range folders {
+		if sameExternalIMAPMailbox(folder.Name, remoteFolder) {
+			return externalIMAPFolderIsAllMail(folder)
 		}
 	}
 	return externalIMAPFolderIsAllMail(externalIMAPRemoteFolder{Name: remoteFolder})

@@ -1,6 +1,11 @@
 package app
 
-import "testing"
+import (
+	"os"
+	"sync"
+	"testing"
+	"time"
+)
 
 func TestProfileCleanupKeepsRestoredMail(t *testing.T) {
 	a, client, box := newAdminPaginationTest(t)
@@ -108,6 +113,80 @@ func TestProfileCleanupArchiveSkipsChangedAndExternalMail(t *testing.T) {
 		if got := messageFolderID(t, a, id); got != want {
 			t.Errorf("message %s folder=%s want=%s", id, got, want)
 		}
+	}
+}
+
+func TestProfileCleanupArchiveKeepsMailMarkedUnreadWhileWaiting(t *testing.T) {
+	for _, storage := range []string{"database", "maildir"} {
+		t.Run(storage, func(t *testing.T) {
+			a := newTestApp(t)
+			stopTestWorkers(a)
+			_, box := defaultAdminUserAndMailbox(t, a)
+			if storage == "maildir" {
+				a.updateConfig(func(c *Config) { c.MaildirRoot = t.TempDir() })
+			}
+			ctx := t.Context()
+			id, _, inbox := insertInboxMessage(t, a, ctx, box.ID, "<archive-wait@example.test>", true)
+			unlock := sync.OnceFunc(a.lockMaildirMessage(id))
+			defer unlock()
+			finished := make(chan struct{})
+			var moved int64
+			var archiveErr error
+			go func() {
+				defer close(finished)
+				moved, archiveErr = a.archiveReadInbox(ctx, box.ID)
+			}()
+			t.Cleanup(func() { <-finished })
+
+			// Wait until archive has selected the message and is blocked on its lock.
+			ticker := time.NewTicker(time.Millisecond)
+			defer ticker.Stop()
+			deadline := time.NewTimer(5 * time.Second)
+			defer deadline.Stop()
+			for {
+				a.maildirMessageLocksMu.Lock()
+				waiting := a.maildirMessageLocks[id].refs == 2
+				a.maildirMessageLocksMu.Unlock()
+				if waiting {
+					break
+				}
+				select {
+				case <-ticker.C:
+				case <-finished:
+					t.Fatalf("archive finished before waiting for the lock: moved=%d err=%v", moved, archiveErr)
+				case <-deadline.C:
+					t.Fatal("archive did not wait for the message lock")
+				}
+			}
+			before, err := a.maildirMessageState(ctx, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Finish the flag write while holding the lock that archive is waiting for.
+			if err := a.persistMaildirFlagsLocked(ctx, id, before, false, before.IsStarred); err != nil {
+				t.Fatal(err)
+			}
+			unread, err := a.maildirMessageState(ctx, id)
+			if err != nil || unread.IsRead || unread.FolderID != inbox {
+				t.Fatalf("state after marking unread: %+v err=%v", unread, err)
+			}
+			unlock()
+			<-finished
+			if archiveErr != nil || moved != 0 {
+				t.Errorf("archive moved=%d err=%v, want 0 and no error", moved, archiveErr)
+			}
+			if after, err := a.maildirMessageState(ctx, id); err != nil || after != unread {
+				t.Errorf("archive changed unread mail: before=%+v after=%+v err=%v", unread, after, err)
+			}
+			if storage == "maildir" {
+				if unread.RawPath == "" || unread.RawPath == before.RawPath {
+					t.Fatalf("marking unread did not update the file path: %q", unread.RawPath)
+				}
+				if _, err := os.Stat(unread.RawPath); err != nil {
+					t.Errorf("unread file missing from inbox: %v", err)
+				}
+			}
+		})
 	}
 }
 

@@ -137,7 +137,7 @@ func TestClientIPUsesTrustedProxyHop(t *testing.T) {
 	req := httptest.NewRequest("GET", "/", nil)
 	req.RemoteAddr = "127.0.0.1:8080"
 	// What nginx produces from `$proxy_add_x_forwarded_for` when the client sent a
-	// forged entry of its own: the real peer is appended last.
+	// mismatched entry of its own: the real peer is appended last.
 	req.Header.Set("X-Forwarded-For", "9.9.9.9, 203.0.113.9")
 	handler.ServeHTTP(httptest.NewRecorder(), req)
 	if seen != "203.0.113.9" {
@@ -148,7 +148,7 @@ func TestClientIPUsesTrustedProxyHop(t *testing.T) {
 // TestRouterIgnoresSpoofedIPForRateLimit proves the wiring, not just the helper:
 // the previous test exercises clientIPMiddleware directly, so it would still pass if
 // the router went back to middleware.RealIP. Here the requests go through the real
-// router, and a spoofed per-request IP must not hand out fresh rate-limit buckets.
+// router, and a mismatched per-request IP must not hand out fresh rate-limit buckets.
 //
 // Distinct account names keep the 5-failure account dimension from tripping first,
 // leaving the 20-failure IP dimension as the only thing that can reject.
@@ -165,7 +165,7 @@ func TestRouterIgnoresSpoofedIPForRateLimit(t *testing.T) {
 			"email":    fmt.Sprintf("nobody%d@example.net", i),
 			"password": "WrongPassword123!",
 		}, map[string]string{
-			// A fresh forged address on every attempt: with middleware.RealIP each of
+			// A fresh mismatched address on every attempt: with middleware.RealIP each of
 			// these became its own bucket and the limit never applied.
 			"True-Client-IP":  fmt.Sprintf("9.9.9.%d", i+1),
 			"X-Real-IP":       fmt.Sprintf("9.9.8.%d", i+1),

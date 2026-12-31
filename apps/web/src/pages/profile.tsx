@@ -124,8 +124,7 @@ function readSelectedMailboxId() {
 
 function saveSelectedMailboxId(id: string) {
   try {
-    if (id) window.localStorage.setItem(SELECTED_MAILBOX_STORAGE_KEY, id)
-    else window.localStorage.removeItem(SELECTED_MAILBOX_STORAGE_KEY)
+    window.localStorage.setItem(SELECTED_MAILBOX_STORAGE_KEY, id)
   } catch {
     // 存储不可用时只保留内存中的选择，不能让整个页面挂载失败。
   }
@@ -271,6 +270,8 @@ export function ProfilePage() {
     () => mailboxes.data?.items.find((m) => m.id === mailboxId),
     [mailboxes.data?.items, mailboxId]
   )
+  // 邮件页可选聚合视图和共享邮箱。个人中心用自有邮箱兜底时，不改写邮件页选择。
+  const defaultOwnedMailbox = selectedMailbox ?? mailboxes.data?.items[0]
   const statsMailbox = React.useMemo(
     () =>
       mailboxes.data?.items.find((m) => m.id === (statsMailboxId || mailboxId)) ??
@@ -281,7 +282,6 @@ export function ProfilePage() {
     () => mailboxes.data?.items.find((m) => m.id === (clientsMailboxId || mailboxId)),
     [mailboxes.data?.items, clientsMailboxId, mailboxId]
   )
-  const activeMailboxId = selectedMailbox?.id || ""
   const externalImapEnabled = publicSettings.data?.externalImapEnabled ?? false
   // 服务端只在 OAuth 客户端 ID 与密钥都配好时返回 true；未配置则按钮置灰并说明原因。
   const externalGmailOAuthConfigured = publicSettings.data?.externalImapGmailOAuth ?? false
@@ -324,7 +324,7 @@ export function ProfilePage() {
     ...nameWrites,
     mutationFn: (form: FormData) => {
       const displayName = String(form.get("displayName") || "")
-      // 拒绝控制字符、双向格式字符（RLO 等）与零宽字符，防止伪造显示名；后端仍需权威校验。
+      // 拒绝控制字符、双向格式字符（RLO 等）与零宽字符，防止来源异常显示名；后端仍需权威校验。
       const hasUnsafeChar = Array.from(displayName).some((ch) => {
         const c = ch.codePointAt(0) ?? 0
         return (
@@ -463,8 +463,7 @@ export function ProfilePage() {
     },
     onSuccess: (mailbox, { generation }) => {
       if (generation !== authSessionGeneration()) return
-      // 新 ID 必须和列表一起生效，否则下方的身份校验会在回刷完成前选回旧邮箱。
-      // 邮件页也会校验同一个本地选择，只补齐已有的两份列表，不能用单条响应冒充全量。
+      // 只补齐已有的邮箱目录，不能用单条响应冒充全量，也不自动切换邮箱。
       const lists = { queryKey: ["mailboxes"] }
       void qc.cancelQueries(lists)
       if (canAccessMail) {
@@ -472,7 +471,6 @@ export function ProfilePage() {
           if (!current || current.items.some((item) => item.id === mailbox.id)) return undefined
           return { ...current, items: [...current.items, { ...mailbox, access: "owner" }] }
         })
-        setMailboxId(mailbox.id)
       }
       void qc.invalidateQueries(lists)
       refreshAfterWrite(qc, ["mailbox-apply-options"])
@@ -496,19 +494,10 @@ export function ProfilePage() {
       })
     },
   })
-  React.useEffect(() => {
-    if (!mailboxes.isSuccess) return
-    const items = mailboxes.data?.items || []
-    if (items.length === 0) {
-      if (mailboxId) setMailboxId("")
-      saveSelectedMailboxId("")
-      return
-    }
-    if (!mailboxId || !items.some((m) => m.id === mailboxId)) setMailboxId(items[0].id)
-  }, [mailboxId, mailboxes.isSuccess, mailboxes.data?.items])
-  React.useEffect(() => {
-    saveSelectedMailboxId(mailboxId)
-  }, [mailboxId])
+  function selectMailbox(id: string) {
+    saveSelectedMailboxId(id)
+    setMailboxId(id)
+  }
   React.useEffect(() => {
     const result = params.get("linuxdo")
     const externalImapAuthorized = params.get("externalImapOauth") === "ok"
@@ -575,8 +564,8 @@ export function ProfilePage() {
       <SidebarHeader>
         <AccountHeader
           collapsed={sidebarCollapsed}
-          name={user.displayName || selectedMailbox?.address || "LapisMail"}
-          email={user.email || selectedMailbox?.address}
+          name={user.displayName || defaultOwnedMailbox?.address || "LapisMail"}
+          email={user.email || defaultOwnedMailbox?.address}
           avatarUrl={user.avatarUrl}
           onAction={() => navigate("/")}
         />
@@ -740,17 +729,17 @@ export function ProfilePage() {
                 }
               : undefined
           }
-          selectedMailboxId={mailboxId}
+          selectedMailboxId={selectedMailbox?.id || ""}
           externalImapEnabled={externalImapEnabled}
           externalGmailOAuthConfigured={externalGmailOAuthConfigured}
           externalOutlookOAuthConfigured={externalOutlookOAuthConfigured}
           externalAccounts={externalImapAccounts.data?.items || []}
           externalFailed={externalImapAccounts.isError}
-          onSelect={setMailboxId}
+          onSelect={selectMailbox}
           onCopy={copy}
           onOpen={(id) => {
             if (!canAccessMail) return
-            setMailboxId(id)
+            selectMailbox(id)
             navigate("/")
           }}
           onApply={async (payload, domainName) => {
@@ -828,7 +817,7 @@ export function ProfilePage() {
           retrying={rules.isFetching}
           onRetry={() => void rules.refetch()}
           mailboxes={mailboxes.data?.items || []}
-          defaultMailboxId={activeMailboxId}
+          defaultMailboxId={defaultOwnedMailbox?.id || ""}
           canListLabels={canListRuleLabels}
           canNotify={canAccessMail && canReadMail}
           canForward={canManageForwardAddresses && canReadMail}
@@ -864,6 +853,7 @@ export function ProfilePage() {
         />
       )
     if (tab === "stats") {
+      const directoryFailed = mailboxes.isEnabled && mailboxes.isError
       // 访问被撤销或邮箱已移除时，不再展示该邮箱的缓存报告。
       const status = stats.error instanceof ApiError ? stats.error.status : 0
       const hasTransientError =
@@ -874,9 +864,16 @@ export function ProfilePage() {
           loading={stats.isPending}
           failed={stats.isError}
           mailboxes={mailboxes.data?.items || []}
+          directoryLoading={mailboxes.isEnabled && mailboxes.isPending}
+          directoryFailed={directoryFailed}
           onMailboxChange={setStatsMailboxId}
           mailbox={statsMailbox}
-          onRefresh={() => stats.refetch()}
+          onRefresh={() =>
+            Promise.all([
+              directoryFailed && mailboxes.refetch({ cancelRefetch: false }),
+              statsMailbox && stats.refetch(),
+            ])
+          }
           canCleanup={canOrganizeMail}
           cleanupPending={cleanupPending}
           onCleanup={(payload) => {

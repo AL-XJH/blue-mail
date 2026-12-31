@@ -158,7 +158,7 @@ func TestSharedListThreadCountHonorsShareScope(t *testing.T) {
 	}
 
 	// /api/mail/threads 的「会话 N 封」以前按整个邮箱数，共享接收方会看到
-	// 3 封、点进去只有 1 封，还泄露了未共享 Sent 里存在同会话邮件。
+	// 3 封、点进去只有 1 封，还暴露了未共享 Sent 里存在同会话邮件。
 	var ownerThreads struct {
 		Items []MailMessage `json:"items"`
 	}
